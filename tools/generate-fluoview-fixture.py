@@ -49,20 +49,20 @@ def page_value(series, frame):
 
 def mm_header(dimensions):
     """The MM header: the 284 bytes of fields before the dimensions, then ten
-    dimensions of 104 bytes (name, size, origin, resolution, units), the unused
+    dimensions of 100 packed bytes (name, size, origin, resolution, units), the unused
     ones unnamed and of size 0, then the rest of the header."""
     header = bytearray(284)
-    struct.pack_into('<h', header, 0, 284 + 10 * 104 + 132)
+    struct.pack_into('<h', header, 0, 284 + 10 * 100 + 172)
     header[4:4 + 9] = b'synthetic'
     padded = list(dimensions) + [('', 0, 0.0, 0.0)] * (10 - len(dimensions))
     for name, size, origin, resolution in padded:
-        record = bytearray(104)
+        record = bytearray(100)
         record[0:16] = name.encode().ljust(16, b'\0')
         struct.pack_into('<Idd', record, 16, size, origin, resolution)
         if name:
             record[36:38] = b"um"
         header += record
-    return bytes(header + bytearray(132))
+    return bytes(header + bytearray(172))
 
 
 def tiff(pages, first_extra):

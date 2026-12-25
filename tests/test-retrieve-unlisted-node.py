@@ -122,7 +122,7 @@ if judge >= 0:
 window = read('QueryController+Retrieve.swift')
 asked = block(window, 'func retrieve(_ sender: Any?, onlyIfNotAvailable: Bool, forViewing: Bool, items: [Any]!, showGUI: Bool)')
 stands = asked.find('if let inventory, inventory.standsByPeerCounters(reported: Int(reported)) {')
-check(0 <= stands < asked.find('wanted = !inventory.matchesReportedCount(Int(reported)) || !inventory.isSatisfied || listingShort')
+check(0 <= stands < asked.find('wanted = !inventory.matchesReportedCount(Int(reported)) || node?.leavesNothingToAsk(inventory) != true || listingShort')
       and 'wanted = false' in asked[stands:stands + 700],
       'a retrieve of what is missing still asks for a study the node\'s counters judged complete')
 ports = read('QueryWindowAutoQueryPorts.swift')

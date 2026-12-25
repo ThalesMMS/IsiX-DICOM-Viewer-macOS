@@ -141,7 +141,7 @@ extension DCMPix {
         "VOILUT_number": number({ $0.horos_VOILUT_number }, { $0.horos_VOILUT_number = $1.uint32Value }, { NSNumber(value: $0) }),
         "VOILUT_depth": number({ $0.horos_VOILUT_depth }, { $0.horos_VOILUT_depth = $1.uint32Value }, { NSNumber(value: $0) }),
         "blackIndex": number({ $0.horos_blackIndex }, { $0.horos_blackIndex = $1.int8Value }, { NSNumber(value: $0) }),
-        "hasSUV": number({ $0.horos_hasSUV }, { $0.horos_hasSUV = $1.boolValue }, { NSNumber(value: $0) }),
+        "hasSUV": number({ $0.hasSUV }, { $0.horos_hasSUV = $1.boolValue }, { NSNumber(value: $0) }),
         "philipsFactor": number({ $0.horos_philipsFactor }, { $0.horos_philipsFactor = $1.floatValue }, { NSNumber(value: $0) }),
         "flipAngle": object({ $0.horos_flipAngle }, { $0.horos_flipAngle = $1 }),
         "laterality": object({ $0.horos_laterality }, { $0.horos_laterality = $1 }),

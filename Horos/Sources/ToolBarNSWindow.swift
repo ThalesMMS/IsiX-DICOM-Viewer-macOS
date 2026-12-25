@@ -106,6 +106,7 @@ public final class ToolBarNSWindow: NSPanel {
     }
 
     public override func orderBack(_ sender: Any?) {
+        guard !ToolbarPolicy.viewerToolbarHidden else { return }
         let v = self.toolbar?.delegate as? ViewerController
         let viewerScreen = v?.window?.screen
 

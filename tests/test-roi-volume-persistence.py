@@ -11,12 +11,18 @@ Pixel resampling, DICOM SR encoding, and native event delivery remain app checks
 -deleteROI:, -loadROI:, -saveROI: and +areROIsArraysIdentical:with: are Swift
 façades in ViewerController+ROI.swift of ViewerROIArchives, which reads and
 writes the ROIs through the ROIStoring port (IsiXContracts), and of
-ViewerROIEdits. The façades, those two types and the slice lists
+ViewerROIEdits. ViewerUnsavedROIs, which asks about the ROIs that could not be
+written, runs with an alert that answers by itself. The save of a viewer that
+goes on showing its series (ViewerROIArchives.saveWhileShown) runs too: it
+announces nothing, waits for a drag, and leaves the viewer comparing with what
+it stored, so that a ROI saved by it and deleted since does not come back. The façades, those two types and the slice lists
 (ViewerROISlices, ViewerController+ROIState.swift) are taken from there as they
 stand, and compiled with swiftc as an extension of the Objective-C double of
 ViewerController, together with the port, its app adapter
 ViewerROIArchiveStore.swift, HistoricalArchive.swift and the real
-HorosObjCException; the viewer's graph, the preferences and the ingest are
+HorosObjCException; the ROIs of an image that is not DICOM (the double names
+their file, test-non-dicom-image-rois.py has the rule) come back from their file,
+which is never indexed; the viewer's graph, the preferences and the ingest are
 doubles that keep the names the code reads. The volume-length helpers, the archive reader
 (+volumeLengthArchiveROIsAtPath:) and the undo and redo are Swift too
 (ViewerController+VolumeLength.swift and +UndoQueue.swift), compiled the same
@@ -150,8 +156,13 @@ swift_methods = [
 # the removal of ViewerROIEdits that -deleteROI: uses, and the slice lists.
 state = sources.source_text('ViewerController+ROIState')
 storage = (swift_between('@MainActor final class ViewerROISaveSnapshot', '// MARK: - Creation')
-           + '@MainActor enum ViewerROIEdits {\n' + swift_static('post') + swift_static('remove') + '}\n\n'
+           + '@MainActor enum ViewerROIEdits {\n' + swift_static('post') + swift_static('remove') + swift_static('startWithoutROIs') + '}\n\n'
            + state[state.index('/// The ROI lists of one time point of a viewer'):])
+# The question about ROIs that could not be saved: what it does with the answer
+# is the app's, the alert that gives it a double.
+job, unsaved = sources.source_text('ROISaveJob').replace('import IsiXContracts\n', '').split('// MARK: - ROIs that could not be saved\n')
+unsaved = unsaved[:unsaved.index('// MARK: - Alert')]
+main_loop = re.search(r'\nfunc onMainRunLoop\(.*?\n}\n', sources.source_text('MainActorCallbacks'), re.S).group(0)
 # The ROI archive store of the app, without the module it imports: the port is
 # compiled beside it.
 store = (root / 'Horos/Sources/ViewerROIArchiveStore.swift').read_text().replace('import IsiXContracts\n', '')
@@ -159,7 +170,7 @@ extension = (('import Foundation\n\n' if objc_lengths else 'import AppKit\n\n')
              + '// NSManagedObject is the double of the Objective-C side (see Harness.h).\n'
              'typealias NSManagedObject = ProbeManagedObject\n\n'
              + ('' if objc_lengths else swift_globals)
-             + storage + '\n'
+             + storage + '\n' + unsaved + main_loop
              + '@MainActor extension ViewerController {\n' + ''.join(swift_method(*pair) for pair in swift_methods)
              + ('' if objc_lengths else swift_undo)
              # The volume length façades call ViewerVolumeLengths, on the main actor.
@@ -180,7 +191,11 @@ enum ReconstructionPreferences {
     static let undoQueueSize = TestIntegerPreferenceKey(name: "UndoQueueSize")
     static let doesNotUseUndoQueueForROIs = TestPreferenceKey(name: "DontUseUndoQueueForROIs")
 }
-struct TestPreferences {
+protocol PreferenceStore {
+    subscript(key: TestPreferenceKey) -> Bool { get }
+    subscript(key: TestIntegerPreferenceKey) -> Int { get }
+}
+struct TestPreferences: PreferenceStore {
     subscript(key: TestPreferenceKey) -> Bool { UserDefaults.standard.bool(forKey: key.name) }
     subscript(key: TestIntegerPreferenceKey) -> Int { UserDefaults.standard.integer(forKey: key.name) }
 }
@@ -198,6 +213,77 @@ extension ViewerController {
     @MainActor var sessionGraph: TestSessionGraph { testSessionGraph }
 }
 
+/// No slice here was corrected for a gantry tilt: test-dicom-tag-sorting.py
+/// has the ROIs of one that was.
+@MainActor enum GantryTiltROIs {
+    static func read(_ rois: [ROI], on pix: DCMPix?) {}
+    static func inFilePixels<Result>(_ rois: [ROI], of pix: DCMPix?, _ body: () -> Result) -> Result { body() }
+}
+
+// The alert about ROIs that could not be saved: it notes what it is asked and
+// answers the next of `answers`, after what the test does before the answer.
+@MainActor struct ViewerUnsavedROIsAlert {
+    static var asked: [String] = [], answers: [ViewerUnsavedROIs.Answer] = [], beforeAnswer: (() -> Void)?
+    let failures: ViewerUnsavedROIs.Failures, viewers: [ViewerController]
+    func run() -> ViewerUnsavedROIs.Answer {
+        let reasons = Set(failures.values.map { failure in
+            switch failure {
+            case .studyWithoutUID: "no study UID"
+            case .unreadableArchive: "unreadable"
+            case .folderNotWritable: "folder"
+            case .volumeFull: "full"
+            case .notWritten: "not written"
+            }
+        }).sorted().joined(separator: ",")
+        Self.asked.append("\(failures.count) \(reasons) \(viewers.count)")
+        Self.beforeAnswer?()
+        return Self.answers.isEmpty ? .discard : Self.answers.removeFirst()
+    }
+}
+/// What the driver asks of ViewerROIEdits, as a viewer made from another does.
+@objc(ProbeDerivedViewer) final class ProbeDerivedViewer: NSObject {
+    @MainActor @objc static func startWithoutROIs(_ viewer: ViewerController) { ViewerROIEdits.startWithoutROIs(viewer, sender: nil) }
+}
+/// Where the store writes the ROIs of an image whose ones are in the former ROIs folder.
+@objc(ProbeDestination) final class ProbeDestination: NSObject {
+    @MainActor @objc(replacesFormerFileOf:in:) static func replacesFormerFile(of image: DicomImage, in database: DicomDatabase) -> Bool {
+        let store = ViewerROIArchiveStore(images: [image], database: database, ingest: DatabaseIngest.process)
+        return store.destination(of: ViewerROIArchiveStore.reference(of: image))?.replacesFormerFile ?? false
+    }
+}
+/// What the driver asks of ViewerUnsavedROIs, as a viewer that closes does.
+@objc(ProbeUnsavedROIs) final class ProbeUnsavedROIs: NSObject {
+    /// "try" and "discard", in the order they are given.
+    @MainActor @objc static func answer(_ answers: [String], before: (() -> Void)?) {
+        ViewerUnsavedROIsAlert.answers = answers.map { $0 == "try" ? .tryAgain : .discard }
+        ViewerUnsavedROIsAlert.beforeAnswer = before
+        ViewerUnsavedROIsAlert.asked = []
+    }
+    /// "<images> <reasons> <viewers that still show them>" of each question.
+    @MainActor @objc static var asked: [String] { ViewerUnsavedROIsAlert.asked }
+    @MainActor @objc static func close(_ viewer: ViewerController, before others: [ViewerController]?) {
+        ViewerUnsavedROIs.save(closing: viewer, before: others)
+    }
+}
+
+/// The automatic save of a viewer, as ViewerROIAutosave asks for it.
+@objc(ProbeAutosave) final class ProbeAutosave: NSObject {
+    @MainActor @objc static var isDragging = false
+    /// The last file added to the database by each save that ended.
+    @MainActor @objc static var files: [String] = []
+    @MainActor @objc static func save(_ viewer: ViewerController) {
+        ViewerROIArchives.saveWhileShown(viewer, movieIndex: 0, isBusy: { isDragging }) { path, _ in files.append(path) }
+    }
+}
+
+/// The reports here are of the study of their image: test-merge-studies-report.py has those of a merged one.
+enum StudyMergeContents { static func archiveFile(_ path: String?, ofStudyWithUID studyUID: String?) -> String? { path } }
+/// No image here was calibrated after a measure between slices: test-roi-undo-calibration.py has those.
+enum ViewerIntersliceMeasure { static func expire(_ roi: ROI) {} }
+/// The study here finds the report by itself: test-selection-marked-images.py has the index.
+struct StudyROIReports { mutating func reports(of image: DicomImage) -> [DicomImage]? { nil } }
+/// None is linked: that test has those that are.
+extension DicomStudy { func roiFile(toWriteOver path: String) throws -> String { path } }
 enum IngestPreset { case generated, generatedQuiet }
 struct DatabaseIngest {
     static let process = DatabaseIngest()
@@ -272,12 +358,23 @@ void N2ManagedObjectContextPerformAndWait(ProbeContext *context, void (NS_NOESCA
 
 @class DCMPix;
 @interface ROI : NSObject <NSCopying, NSCoding>
+@property(copy) NSUUID *persistentID;
+@property BOOL isUnlistedCopy;
+@property BOOL isPresentationAnnotation; // no presentation state is applied here
+- (ROI *)undoCopy;
++ (void)releasingAnnounced:(void (NS_NOESCAPE ^)(void))body;
++ (void)decodingQuietly:(void (NS_NOESCAPE ^)(void))body;
 @property(copy) NSString *name;
 @property BOOL isAliased;
 @property int originalIndexForAlias;
 @property(assign) id curView;
 @property(retain) DCMPix *pix;
 @property(readonly) NSData *data;
+@property(copy) NSString *label; // the lines measured at each drawing, which the archive has
+// The archive without what showing the ROI writes in it: here, its label
+// (test-roi-shown-is-not-edited.py has the real one).
+- (nullable NSData *)editedContent;
+@property double pixelSpacingX, pixelSpacingY;
 // What the undo queue compares to tell an edit: here, what the double holds.
 @property(readonly) NSInteger editSignature;
 @end
@@ -287,7 +384,8 @@ void N2ManagedObjectContextPerformAndWait(ProbeContext *context, void (NS_NOESCA
 @property(readonly) NSString *volumeIdentifier;
 // The real one takes its positions back to the points clicked, once, with an
 // image of the series it enters (ROIPatientPositionRevision, covered by
-// IsiXROI's tests); the double records what it was asked.
+// IsiXROI's tests); the double records what it was asked, and takes back a
+// measure marked as former.
 - (void)bringPositionsUpToDateWith:(nullable DCMPix *)image;
 @end
 
@@ -302,6 +400,8 @@ void N2ManagedObjectContextPerformAndWait(ProbeContext *context, void (NS_NOESCA
 @property(retain) NSNumber *frameID;
 @property(retain) DicomSeries *series;
 - (NSString *)SRPath;
+@property(copy) NSString *formerPath; // the file of the former ROIs folder, which -SRPath answers
+@property(copy) NSString *roiFileName, *roiFilePath; // of an image that is not DICOM; nil for the others
 @end
 @interface DicomSeries : NSObject
 @property(retain) DicomStudy *study;
@@ -312,6 +412,7 @@ void N2ManagedObjectContextPerformAndWait(ProbeContext *context, void (NS_NOESCA
 // spelled here, and the array it takes as NSArray is an id.
 @interface DicomStudy : NSObject
 @property(retain) NSMutableDictionary *paths;
+@property(copy) NSString *studyInstanceUID;
 - (NSString *)roiPathForImage:(DicomImage *)image NS_SWIFT_NAME(roiPath(forImage:));
 - (NSString *)roiPathForImage:(DicomImage *)image inArray:(id)images NS_SWIFT_NAME(roiPath(forImage:inArray:));
 - (DicomSeries *)roiSRSeries;
@@ -319,12 +420,15 @@ void N2ManagedObjectContextPerformAndWait(ProbeContext *context, void (NS_NOESCA
 
 @interface DCMPix : NSObject
 @property BOOL generated;
+@property double pixelSpacingX, pixelSpacingY;
 @end
 
 @interface DicomDatabase : NSObject
 @property(copy) NSString *directory;
 @property(retain) ProbeContext *managedObjectContext;
-@property NSUInteger nextPath, writes, indexed;
+@property NSUInteger nextPath, writes, indexed, announced;
+@property BOOL isUnmounted; // the volume of the data folder is gone
+- (NSString *)dataDirPath;
 + (DicomDatabase *)databaseForContext:(ProbeContext *)context;
 - (NSString *)uniquePathForNewDataFileWithExtension:(NSString *)extension;
 - (void)addFilesAtPaths:(NSArray *)paths postNotifications:(BOOL)a dicomOnly:(BOOL)b rereadExistingItems:(BOOL)c generatedByOsiriX:(BOOL)d;
@@ -381,6 +485,7 @@ __METHOD_DECLARATIONS__
 @property(assign) short horos_curMovieIndex;
 @property(readonly) short horos_maxMovieIndex;
 @property(retain, nullable) ProbeView* horos_imageView;
+- (void)roiDeleteAll:(nullable id)sender;
 @end
 '''
 
@@ -412,6 +517,23 @@ static NSUInteger upToDateCount; static id upToDateROI, upToDateImage;
 @end
 @interface HorosROISaveJobs : NSObject
 + (NSInteger) runningCount;
++ (void) finishAll;
+@end
+@interface ProbeDerivedViewer : NSObject
++ (void) startWithoutROIs:(ViewerController *) viewer;
+@end
+@interface ProbeAutosave : NSObject
+@property(class) BOOL isDragging;
+@property(class, copy) NSArray<NSString *> *files;
++ (void) save:(ViewerController *) viewer;
+@end
+@interface ProbeDestination : NSObject
++ (BOOL) replacesFormerFileOf:(DicomImage *) image in:(DicomDatabase *) database;
+@end
+@interface ProbeUnsavedROIs : NSObject
++ (void) answer:(NSArray<NSString *> *) answers before:(void (^)(void)) before;
++ (NSArray<NSString *> *) asked;
++ (void) close:(ViewerController *) viewer before:(NSArray<ViewerController *> *) others;
 @end
 
 static NSUInteger contextQueueUnits;
@@ -427,32 +549,51 @@ void N2ManagedObjectContextPerformAndWait(ProbeContext *context, void (NS_NOESCA
 
 // Dependency doubles, deliberately separate from the extracted controller.
 @implementation ROI
+- (ROI *)undoCopy { return [[self copy] autorelease]; }
+// As the real one: every observer hears of a ROI as it is read and as it goes, unless told to be silent.
+static NSUInteger silentReads, silentReleases, noticesHeard;
++ (void)releasingAnnounced:(void (NS_NOESCAPE ^)(void))body { silentReleases++; body(); silentReleases--; }
++ (void)decodingQuietly:(void (NS_NOESCAPE ^)(void))body { silentReads++; body(); silentReads--; }
 - (id)copyWithZone:(NSZone *)zone {
     ROI *copy = [[[self class] allocWithZone:zone] init];
-    copy.name = self.name; copy.isAliased = self.isAliased;
+    copy.name = self.name; copy.isAliased = self.isAliased; copy.label = self.label;
     return copy;
 }
 - (void)encodeWithCoder:(NSCoder *)coder {
-    [coder encodeObject:self.name]; [coder encodeObject:@(self.isAliased)];
+    [coder encodeObject:self.name]; [coder encodeObject:@(self.isAliased)]; [coder encodeObject:self.label];
 }
 - (id)initWithCoder:(NSCoder *)coder {
-    if ((self = [super init])) { self.name = [coder decodeObject]; self.isAliased = [[coder decodeObject] boolValue]; }
+    if ((self = [super init])) { self.name = [coder decodeObject]; self.isAliased = [[coder decodeObject] boolValue]; self.label = [coder decodeObject]; }
+    if (!silentReads) noticesHeard++;
     return self;
 }
 - (NSData *)data { return [NSArchiver archivedDataWithRootObject:self]; }
+- (NSData *)editedContent {
+    NSString *shown = [[self.label retain] autorelease]; self.label = nil;
+    NSData *content = self.data; self.label = shown; return content;
+}
 - (NSInteger)editSignature { return (NSInteger)(self.name.hash ^ (NSUInteger)self.isAliased); }
-- (void)dealloc { [_name release]; [_pix release]; [super dealloc]; }
+- (void)dealloc { if (!silentReleases) noticesHeard++; [_name release]; [_pix release]; [_label release]; [super dealloc]; }
 @end
 
 @implementation HorosVolumeLengthROI
 - (NSString *)volumeIdentifier { return self.volumeLength[@"id"]; }
-- (void)bringPositionsUpToDateWith:(DCMPix *)image { upToDateCount++; upToDateROI = self; upToDateImage = image; }
+- (void)bringPositionsUpToDateWith:(DCMPix *)image { upToDateCount++; upToDateROI = self; upToDateImage = image;
+    if (!self.volumeLength[@"former"] || self.volumeLength[@"positionRevision"]) return;
+    NSMutableDictionary *payload = [[self.volumeLength mutableCopy] autorelease];
+    payload[@"a"] = @[@-0.5, @-0.5, @0]; payload[@"positionRevision"] = @2; self.volumeLength = payload;
+}
 - (id)copyWithZone:(NSZone *)zone {
     volumeCopyCount++;
     HorosVolumeLengthROI *copy = [super copyWithZone:zone]; copy.volumeLength = self.volumeLength;
     return copy;
 }
 - (void)encodeWithCoder:(NSCoder *)coder { [super encodeWithCoder:coder]; [coder encodeObject:self.volumeLength]; }
+// Without the payload, which is compared as a dictionary.
+- (NSData *)editedContent {
+    NSDictionary *payload = [[self.volumeLength retain] autorelease]; self.volumeLength = nil;
+    NSData *content = [super editedContent]; self.volumeLength = payload; return content;
+}
 - (id)initWithCoder:(NSCoder *)coder { if ((self = [super initWithCoder:coder])) self.volumeLength = [coder decodeObject]; return self; }
 - (void)dealloc { [_volumeLength release]; [super dealloc]; }
 @end
@@ -466,12 +607,12 @@ void N2ManagedObjectContextPerformAndWait(ProbeContext *context, void (NS_NOESCA
 }
 - (NSString *)sopInstanceUID { return sop; }
 - (void)setSopInstanceUID:(NSString *)uid { [sop release]; sop = [uid copy]; }
-- (NSString *)SRPath { return nil; }
+- (NSString *)SRPath { return [[NSFileManager defaultManager] fileExistsAtPath:self.roiFilePath ?: @""] ? self.roiFilePath : self.formerPath; }
 @end
 @implementation DicomSeries @end
 @implementation DicomStudy
-- (id)init { if ((self = [super init])) self.paths = [NSMutableDictionary dictionary]; return self; }
-- (NSString *)roiPathForImage:(DicomImage *)image { return self.paths[image.objectID]; }
+- (id)init { if ((self = [super init])) { self.paths = [NSMutableDictionary dictionary]; self.studyInstanceUID = @"synthetic-study"; } return self; }
+- (NSString *)roiPathForImage:(DicomImage *)image { return self.paths[image.objectID] ?: image.SRPath; }
 - (NSString *)roiPathForImage:(DicomImage *)image inArray:(id)images { return [self roiPathForImage:image]; }
 - (DicomSeries *)roiSRSeries {
     static DicomSeries *series;
@@ -486,10 +627,14 @@ static NSMutableDictionary *writtenImages;
 static DicomDatabase *database;
 @implementation DicomDatabase
 + (DicomDatabase *)databaseForContext:(id)context { return database; }
+- (NSString *)dataDirPath { return self.isUnmounted ? [self.directory stringByAppendingPathComponent:@"unmounted"] : self.directory; }
 - (NSString *)uniquePathForNewDataFileWithExtension:(NSString *)extension {
+    // As the application's: a data folder that cannot be made raises.
+    if (self.isUnmounted) [NSException raise:NSGenericException format:@"Cannot create directory"];
     return [self.directory stringByAppendingPathComponent:[NSString stringWithFormat:@"%lu.%@", (unsigned long)++_nextPath, extension]];
 }
 - (void)addFilesAtPaths:(NSArray *)paths postNotifications:(BOOL)a dicomOnly:(BOOL)b rereadExistingItems:(BOOL)c generatedByOsiriX:(BOOL)d {
+    if (a) self.announced++;
     for (NSString *path in paths) {
         DicomImage *image = writtenImages[path];
         CHECK(image != nil, "index only a successfully written archive");
@@ -524,6 +669,8 @@ static DicomDatabase *database;
 }
 - (void)setSeriesInstanceUID:(NSString *)uid {}
 - (BOOL)writeToFileAtPath:(NSString *)path {
+    // As the application's: the report of a study without its UID is not made.
+    if (!self.image.series.study.studyInstanceUID.length) return NO;
     NSData *archive = self.horos_dataEncapsulated ?: [NSArchiver archivedDataWithRootObject:self.rois];
     BOOL ok = [archive writeToFile:path atomically:YES];
     if (ok) { writtenImages[path] = self.image; database.writes++; } return ok;
@@ -547,6 +694,12 @@ __ARCHIVE_READER__
 - (NSMutableArray *)horos_pixListAt:(NSInteger)index { return pixList[index]; }
 - (NSMutableArray *)horos_roiListAt:(NSInteger)index { return roiList[index]; }
 - (NSMutableArray *)horos_copyRoiListAt:(NSInteger)index { return copyRoiList[index]; }
+// Takes every ROI off the images but the locked ones: here, by their name.
+- (void)roiDeleteAll:(id)sender {
+    for (NSInteger movie = 0; movie < maxMovieIndex; movie++)
+        for (NSMutableArray *slice in roiList[movie])
+            [slice filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(ROI *roi, NSDictionary *bindings) { return [roi.name hasPrefix:@"locked"]; }]];
+}
 - (short)horos_curMovieIndex { return curMovieIndex; }
 - (void)setHoros_curMovieIndex:(short)value { curMovieIndex = value; }
 - (short)horos_maxMovieIndex { return (short)maxMovieIndex; }
@@ -616,6 +769,10 @@ static HorosVolumeLengthROI *onlyVolume(ViewerController *v, NSInteger phase) {
     NSArray *rois = [v volumeLengthROIsForMovieIndex:phase];
     CHECK(rois.count == 1, "one canonical volume in phase"); return rois[0];
 }
+static HorosVolumeLengthROI *onlyNamed(ViewerController *v, NSString *identifier) {
+    for (HorosVolumeLengthROI *roi in [v volumeLengthROIsForMovieIndex:0]) if ([roi.volumeIdentifier isEqual:identifier]) return roi;
+    CHECK(NO, "the length is shown"); return nil;
+}
 static NSUInteger countNamed(NSArray *rois, NSString *name) {
     NSUInteger count = 0; for (ROI *roi in rois) if ([roi.name isEqual:name]) count++; return count;
 }
@@ -653,13 +810,28 @@ int main(int argc, char **argv) { @autoreleasepool {
     NSArray *snapshotPhases = [beforeEdit valueForKey:@"rois"];
     CHECK(snapshotPhases[0][0][1] == snapshotPhases[0][1][1], "undo preserves shared alias references");
     CHECK(snapshotPhases[0][0][1] != a, "undo data is independent from current objects");
+    CHECK([snapshotPhases[0][0][0] isUnlistedCopy] && [snapshotPhases[0][0][1] isUnlistedCopy],
+          "dropping an unused snapshot must not announce the removal of copies");
+    __block int restoredBatches = 0;
+    __block NSUInteger restoredCount = 0;
+    id observer = [[NSNotificationCenter defaultCenter] addObserverForName:@"IsiXRestoredROIs" object:v queue:nil
+        usingBlock:^(NSNotification *note) {
+            restoredBatches++;
+            restoredCount = [note.userInfo[@"rois"] count];
+        }];
     [v->undoQueue addObject:beforeEdit]; moveEnd(a, 30);
     v->curMovieIndex = 1; [v deleteROI:b]; v->curMovieIndex = 0;
     [v undo:nil];
+    CHECK(restoredBatches == 1 && restoredCount == 7, "one restoration batch includes all restored list entries");
+    CHECK([snapshotPhases[0][1][0] pix] == v->pixList[0][1], "restore the image of the off-screen ruler");
+    CHECK(![snapshotPhases[0][0][0] isUnlistedCopy] && ![snapshotPhases[0][0][1] isUnlistedCopy],
+          "restored ROIs must resume announcing removal");
     uniqueAliases(v, 0, @"length-A", 3); uniqueAliases(v, 1, @"length-B", 2);
     CHECK([onlyVolume(v, 0).volumeLength[@"b"][2] doubleValue] == 12, "undo restores physical endpoints");
     CHECK(v->imageView.cancellations == 1, "undo cancels an incomplete placement");
     [v redo:nil];
+    CHECK(restoredBatches == 2 && restoredCount == 5, "redo announces only remaining entries");
+    [[NSNotificationCenter defaultCenter] removeObserver:observer];
     CHECK([onlyVolume(v, 0).volumeLength[@"b"][2] doubleValue] == 30, "redo restores edited endpoint");
     CHECK([v volumeLengthROIsForMovieIndex:1].count == 0, "redo restores deletion in the other phase");
     [v undo:nil];
@@ -696,6 +868,458 @@ int main(int argc, char **argv) { @autoreleasepool {
         CHECK(countNamed(stored(leaving->fileList[0][i]), [NSString stringWithFormat:@"later %lu", (unsigned long)i]) == 1,
               "the ROIs the lists held when it was asked, not after");
 
+    // A filter change or quick return can reload a subset before the next
+    // run-loop turn. Different managed objects can refer to the same frame.
+    ViewerController *editing = viewer(); phase(editing, 0, 3, deferredSeries, nil);
+    [editing loadROI:0];
+    [editing->roiList[0][0] addObject:planar(@"added")];
+    [(ROI *)editing->roiList[0][1][0] setName:@"edited"];
+    [editing->roiList[0][2] removeAllObjects];
+    [editing saveROI:0 later:YES];
+    ViewerController *otherPhase = viewer(); phase(otherPhase, 1, 2, deferredSeries, nil);
+    [otherPhase loadROI:1];
+    CHECK([HorosROISaveJobs runningCount] == 1, "an unrelated series does not wait");
+    ViewerController *filtered = viewer(); phase(filtered, 0, 1, deferredSeries, nil);
+    [filtered loadROI:0];
+    CHECK([HorosROISaveJobs runningCount] == 0, "matching subset waits for the index");
+    CHECK(countNamed(filtered->roiList[0][0], @"added") == 1, "new ROI visible immediately");
+    [filtered->roiList[0][0] addObject:planar(@"second edit")];
+    [filtered saveROI:0 later:YES];
+    ViewerController *back = viewer(); phase(back, 0, 3, deferredSeries, nil);
+    [back loadROI:0];
+    CHECK(countNamed(back->roiList[0][0], @"added") == 1 &&
+          countNamed(back->roiList[0][0], @"second edit") == 1, "a second edit keeps both additions");
+    CHECK(countNamed(back->roiList[0][1], @"edited") == 1 && [back->roiList[0][2] count] == 0,
+          "edits and removals survive returning");
+
+    // Saves with the viewer still open (a volume measured, a send to a node),
+    // each compared with what the one before left in the file.
+    DicomSeries *midSession = [[DicomSeries new] autorelease]; midSession.study = [[DicomStudy new] autorelease];
+    ViewerController *open = viewer(); phase(open, 0, 2, midSession, nil);
+    NSMutableArray *slice = open->roiList[0][0], *savedArchives = open->copyRoiList[0]; DicomImage *drawnOn = open->fileList[0][0];
+    [open loadROI:0];
+    NSUInteger numbersGiven = database.nextPath;
+    [open saveROI:0];
+    CHECK(database.nextPath == numbersGiven, "images without a ROI ask for no new file: the first one asked for has the data folder read");
+    [slice addObject:planar(@"drawn")];
+    [open saveROI:0];
+    CHECK(database.nextPath == numbersGiven + 1, "one ROI on one image asks for one file");
+    CHECK(countNamed(stored(drawnOn), @"drawn") == 1, "the first save writes the ROI drawn");
+    [slice removeAllObjects];
+    [open saveROI:0];
+    CHECK(stored(drawnOn).count == 0, "a ROI saved and then deleted leaves the file at the next save");
+    [slice addObject:planar(@"kept")];
+    [open saveROI:0];
+    ViewerController *undone = viewer(); phase(undone, 0, 2, midSession, nil);
+    [undone loadROI:0];
+    slice = undone->roiList[0][0];
+    ROI *kept = [[[slice firstObject] retain] autorelease];
+    CHECK([kept.name isEqual:@"kept"], "the ROI of the file is loaded");
+    [slice removeAllObjects];
+    [undone saveROI:0];
+    CHECK(stored(drawnOn).count == 0, "deleted, then saved: the file is empty");
+    [slice addObject:kept];
+    [undone saveROI:0];
+    CHECK(countNamed(stored(drawnOn), @"kept") == 1, "a ROI deleted, saved and put back by an undo is in the file");
+    NSUInteger writesBeforeNothing = database.writes;
+    [undone saveROI:0]; [undone saveROI:0];
+    CHECK(database.writes == writesBeforeNothing, "a save without a change writes nothing again");
+    CHECK(open->copyRoiList[0] == savedArchives, "the list of archives a plugin may hold is changed, not replaced");
+
+    // The automatic save of a viewer that goes on showing the series.
+    void (^turns)(void) = ^{
+        for (int turn = 0; turn < 200 && [HorosROISaveJobs runningCount] > 0; turn++)
+            [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    };
+    DicomSeries *shownSeries = [[DicomSeries new] autorelease]; shownSeries.study = [[DicomStudy new] autorelease];
+    ViewerController *showing = viewer(); phase(showing, 0, 12, shownSeries, nil);
+    for (DicomImage *image in showing->fileList[0]) image.sopInstanceUID = @"synthetic-sop-shown";
+    [showing loadROI:0];
+    NSMutableArray *shownArchives = showing->copyRoiList[0], *third = showing->roiList[0][3];
+    NSUInteger writesBeforeAuto = database.writes, announcedBefore = database.announced, undoBefore = showing->undoQueue.count;
+    [ProbeAutosave save:showing]; turns();
+    CHECK(database.writes == writesBeforeAuto && ProbeAutosave.files.count == 0, "without an edit the automatic save writes nothing");
+    [third addObject:planar(@"measure")]; [showing->roiList[0][11] addObject:planar(@"brush")];
+    ROI *onEvery = planar(@"everywhere"); onEvery.isAliased = YES; onEvery.originalIndexForAlias = 0; onEvery.pix = showing->pixList[0][7];
+    for (NSMutableArray *slice in showing->roiList[0]) [slice addObject:onEvery];
+    ProbeAutosave.isDragging = YES;
+    [ProbeAutosave save:showing];
+    for (int turn = 0; turn < 10; turn++) [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    CHECK(database.writes == writesBeforeAuto && [HorosROISaveJobs runningCount] == 1, "nothing is written during a drag");
+    ProbeAutosave.isDragging = NO; turns();
+    CHECK(database.writes == writesBeforeAuto + 3 && [HorosROISaveJobs runningCount] == 0, "after it, the three images with ROIs are");
+    CHECK(countNamed(stored(showing->fileList[0][3]), @"measure") == 1 && countNamed(stored(showing->fileList[0][11]), @"brush") == 1 &&
+          countNamed(stored(showing->fileList[0][0]), @"everywhere") == 1 && countNamed(stored(showing->fileList[0][3]), @"everywhere") == 0,
+          "each ROI is in the report of its image while the series is open");
+    CHECK(database.announced == announcedBefore && ProbeAutosave.files.count == 1, "the index says nothing, and the save tells its last file");
+    CHECK(showing->undoQueue.count == undoBefore && onEvery.pix == showing->pixList[0][7], "the undo and the image of a shared ROI stay");
+    CHECK(showing->copyRoiList[0] == shownArchives, "the list of archives a plugin may hold stays");
+    NSUInteger noticesBefore = noticesHeard;
+    [ProbeAutosave save:showing]; turns();
+    CHECK(database.writes == writesBeforeAuto + 3, "saved again without an edit, nothing is written");
+    CHECK(noticesHeard == noticesBefore, "nobody hears of the stored ROIs it reads: taken for edits, they would make it save again without end");
+    ViewerController *afterCrash = viewer(); phase(afterCrash, 0, 12, shownSeries, nil);
+    for (DicomImage *image in afterCrash->fileList[0]) image.sopInstanceUID = @"synthetic-sop-shown";
+    [afterCrash loadROI:0];
+    CHECK(countNamed(afterCrash->roiList[0][3], @"measure") == 1, "the series opened again has the ROI");
+
+    // Saved, then deleted: at the close, and with a save still under way.
+    [third removeObjectAtIndex:0];
+    [showing saveROI:0];
+    CHECK(countNamed(stored(showing->fileList[0][3]), @"measure") == 0, "a ROI saved automatically and then deleted leaves the file");
+    [third insertObject:planar(@"short-lived") atIndex:0];
+    [ProbeAutosave save:showing];
+    [third removeObjectAtIndex:0];
+    [showing saveROI:0];
+    CHECK([HorosROISaveJobs runningCount] == 0 && countNamed(stored(showing->fileList[0][3]), @"short-lived") == 0,
+          "one deleted while its automatic save was under way too");
+
+    // The stack turned over while the save is under way.
+    [third insertObject:planar(@"turned") atIndex:0];
+    [ProbeAutosave save:showing];
+    for (NSMutableArray *list in @[showing->fileList[0], showing->pixList[0], showing->roiList[0], showing->copyRoiList[0]])
+        for (NSUInteger i = 0; i < list.count / 2; i++) [list exchangeObjectAtIndex:i withObjectAtIndex:list.count - 1 - i];
+    turns();
+    [third removeObjectAtIndex:0];
+    [showing saveROI:0];
+    CHECK(countNamed(stored(showing->fileList[0][8]), @"turned") == 0, "the archives follow their images");
+
+    // A file refused: nothing is asked, and the next save writes it.
+    [[NSFileManager defaultManager] setAttributes:@{NSFilePosixPermissions:@0500} ofItemAtPath:database.directory error:NULL];
+    [ProbeUnsavedROIs answer:@[] before:nil];
+    [showing->roiList[0][5] insertObject:planar(@"refused once") atIndex:0];
+    [ProbeAutosave save:showing]; turns();
+    [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    [[NSFileManager defaultManager] setAttributes:@{NSFilePosixPermissions:@0700} ofItemAtPath:database.directory error:NULL];
+    CHECK([ProbeUnsavedROIs asked].count == 0, "an automatic save that fails asks nothing");
+    [showing saveROI:0];
+    CHECK(countNamed(stored(showing->fileList[0][5]), @"refused once") == 1, "the save at the close writes what it could not");
+
+    // ROIs that cannot be written: told from ROIs that did not change, asked
+    // about once while the viewer still has them, and written by a second
+    // attempt once the cause is gone.
+    NSFileManager *files = [NSFileManager defaultManager]; NSString *folder = database.directory;
+    void (^refuse)(BOOL) = ^(BOOL refused) { [files setAttributes:@{NSFilePosixPermissions:@(refused ? 0500 : 0700)} ofItemAtPath:folder error:NULL]; };
+    DicomSeries *refusedSeries = [[DicomSeries new] autorelease]; refusedSeries.study = [[DicomStudy new] autorelease];
+    ViewerController *closing = viewer(); phase(closing, 0, 3, refusedSeries, nil);
+    [closing loadROI:0];
+    [ProbeUnsavedROIs answer:@[] before:nil];
+    [ProbeUnsavedROIs close:closing before:nil];
+    CHECK([ProbeUnsavedROIs asked].count == 0, "a save with nothing to write asks nothing");
+    [closing->roiList[0][0] addObject:planar(@"at risk")]; [closing->roiList[0][2] addObject:planar(@"at risk too")];
+    refuse(YES);
+    [ProbeUnsavedROIs answer:@[@"try", @"try"] before:^{ if ([ProbeUnsavedROIs asked].count == 2) refuse(NO); }];
+    [ProbeUnsavedROIs close:closing before:nil];
+    CHECK([[ProbeUnsavedROIs asked] isEqual:(@[@"2 folder 1", @"2 folder 1"])], "asked again while the folder refuses files");
+    CHECK(countNamed(stored(closing->fileList[0][0]), @"at risk") == 1 && countNamed(stored(closing->fileList[0][2]), @"at risk too") == 1,
+          "the second attempt writes them once the cause is gone");
+    [ProbeUnsavedROIs answer:@[] before:nil];
+    [ProbeUnsavedROIs close:closing before:nil];
+    CHECK([ProbeUnsavedROIs asked].count == 0, "a save without failures asks nothing");
+
+    // Looking is no edit. Drawing a ROI writes its label in its archive, in
+    // the language of the application, and a measure of a former revision has
+    // its positions brought up to date as it enters: none of it is saved, and
+    // what cannot be written is asked about for the images edited only.
+    DicomSeries *lookedAt = [[DicomSeries new] autorelease]; lookedAt.study = [[DicomStudy new] autorelease];
+    ViewerController *drawn = viewer(); phase(drawn, 0, 4, lookedAt, nil); NSArray *lookedImages = [[drawn->fileList[0] copy] autorelease];
+    for (DicomImage *image in lookedImages) image.sopInstanceUID = @"synthetic-sop-looked-at";
+    for (NSUInteger i = 0; i < 3; i++) [drawn->roiList[0][i] addObject:planar([NSString stringWithFormat:@"measure %lu", (unsigned long)i])];
+    [drawn saveROI:0];
+    HorosVolumeLengthROI *formerLength = length(@"former length", 0, 5);
+    NSMutableDictionary *formerPayload = [[formerLength.volumeLength mutableCopy] autorelease]; formerPayload[@"former"] = @YES; formerLength.volumeLength = formerPayload;
+    NSString *lengthPath = [folder stringByAppendingPathComponent:@"former-length.dcm"];
+    [SRAnnotation archiveROIsAsDICOM:@[formerLength] toPath:lengthPath forImage:lookedImages[3]]; lookedAt.study.paths[[lookedImages[3] objectID]] = lengthPath;
+    ViewerController *(^looking)(NSString *) = ^(NSString *label) {
+        ViewerController *w = viewer(); phase(w, 0, 4, lookedAt, nil); [w->fileList[0] setArray:lookedImages]; [w loadROI:0];
+        for (NSArray *slice in w->roiList[0]) for (ROI *roi in slice) roi.label = label;
+        return w;
+    };
+    NSUInteger writesBeforeLooking = database.writes;
+    for (NSString *label in @[@"Area: 1", @"Fl\u00e4che: 1"]) {
+        ViewerController *w = looking(label);
+        CHECK([w->roiList[0][0] count] == 2 && ![[w->roiList[0][0][0] data] isEqual:[stored(lookedImages[0])[0] data]], "the label changes the archive of the ROI");
+        CHECK(onlyVolume(w, 0).volumeLength[@"positionRevision"] != nil, "the former measure is brought up to date");
+        [ProbeAutosave save:w]; turns(); [w saveROI:0]; [w saveROI:0 later:YES]; turns();
+    }
+    CHECK(database.writes == writesBeforeLooking, "a viewer that only showed the ROIs writes no report, in any language");
+    ViewerController *oneEdited = looking(@"Area: 2");
+    [(ROI *)oneEdited->roiList[0][1][0] setName:@"renamed"];
+    [ProbeUnsavedROIs answer:@[@"discard"] before:nil];
+    refuse(YES); [ProbeUnsavedROIs close:oneEdited before:nil]; refuse(NO);
+    CHECK([[ProbeUnsavedROIs asked] isEqual:(@[@"1 folder 1"])], "the question counts the image edited, not those shown");
+    writesBeforeLooking = database.writes;
+    NSData *readable = [NSData dataWithContentsOfFile:lengthPath]; [[@"not an archive" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:lengthPath atomically:YES];
+    [ProbeUnsavedROIs answer:@[@"discard"] before:nil];
+    [ProbeUnsavedROIs close:oneEdited before:nil];
+    CHECK([ProbeUnsavedROIs asked].count == 0, "nor the image of a measure nobody touched, whose file cannot be read any more");
+    [readable writeToFile:lengthPath atomically:YES];
+    CHECK(database.writes == writesBeforeLooking + 1 && countNamed(stored(lookedImages[1]), @"renamed") == 1, "the ROI edited is saved, and it alone");
+    // An archive that cannot be read keeps none of the measures of the other
+    // images from theirs, and is asked about when its own was edited.
+    for (NSNumber *edits in @[@NO, @YES]) {
+        NSString *added = edits.boolValue ? @"added again" : @"added";
+        ViewerController *w = looking(@"Area: 3");
+        [w addVolumeLengthROI:length(added, 0, 5)];
+        if (edits.boolValue) moveEnd(onlyNamed(w, @"former length"), 9);
+        [[@"not an archive" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:lengthPath atomically:YES];
+        [ProbeUnsavedROIs answer:@[@"discard"] before:nil]; [ProbeUnsavedROIs close:w before:nil];
+        [readable writeToFile:lengthPath atomically:YES];
+        CHECK([[ProbeUnsavedROIs asked] isEqual:(edits.boolValue ? @[@"1 unreadable 1"] : @[])], "only an edited measure is asked about");
+        CHECK(countNamed(stored(lookedImages[0]), added) == 1, "a measure of another image is saved beside an archive that cannot be read");
+    }
+    ViewerController *deleting = looking(@"Area: 3");
+    [deleting deleteROI:onlyNamed(deleting, @"former length")]; [deleting saveROI:0];
+    CHECK(stored(lookedImages[3]).count == 0, "a former measure deleted leaves the file");
+
+    // Every viewer closes: one question for all, not one per window, and the
+    // series left for other slices are in it.
+    DicomSeries *firstSeries = [[DicomSeries new] autorelease], *secondSeries = [[DicomSeries new] autorelease], *leftSeries = [[DicomSeries new] autorelease];
+    for (DicomSeries *s in @[firstSeries, secondSeries, leftSeries]) s.study = [[DicomStudy new] autorelease];
+    ViewerController *one = viewer(), *two = viewer(), *left = viewer();
+    phase(one, 0, 1, firstSeries, nil); phase(two, 1, 2, secondSeries, nil); two->fileList[0] = nil; phase(left, 0, 2, leftSeries, nil);
+    for (DicomImage *image in two->fileList[1]) image.sopInstanceUID = @"synthetic-sop-two";
+    for (DicomImage *image in left->fileList[0]) image.sopInstanceUID = @"synthetic-sop-left";
+    [one->roiList[0][0] addObject:planar(@"one")]; [two->roiList[1][0] addObject:planar(@"two")]; [left->roiList[0][1] addObject:planar(@"left")];
+    refuse(YES);
+    [ProbeUnsavedROIs answer:@[@"discard"] before:nil];
+    [left saveROI:0 later:YES];
+    [ProbeUnsavedROIs close:one before:@[two]];
+    [ProbeUnsavedROIs close:two before:@[]];
+    [HorosROISaveJobs finishAll];
+    CHECK([[ProbeUnsavedROIs asked] isEqual:(@[@"3 folder 2"])], "one question for every viewer that closes");
+    [ProbeUnsavedROIs close:two before:nil];
+    CHECK([ProbeUnsavedROIs asked].count == 2, "a viewer closed later is asked about again");
+
+    // A series left for other slices has nobody to come back to: its save
+    // keeps the ROIs, asks at the end, once, and writes them again.
+    [ProbeUnsavedROIs answer:@[@"try"] before:^{ refuse(NO); }];
+    [left saveROI:0 later:YES];
+    [left->roiList[0][1] removeAllObjects];
+    for (int turn = 0; turn < 50 && [ProbeUnsavedROIs asked].count == 0; turn++)
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    CHECK([[ProbeUnsavedROIs asked] isEqual:(@[@"1 folder 0"])], "one question at the end of a later save");
+    CHECK(countNamed(stored(left->fileList[0][1]), @"left") == 1, "and its ROIs are written by the second attempt");
+
+    // The report of a study without its UID, and an archive that cannot be read.
+    secondSeries.study.studyInstanceUID = @"";
+    [ProbeUnsavedROIs answer:@[@"discard"] before:nil];
+    [ProbeUnsavedROIs close:two before:nil];
+    CHECK([[ProbeUnsavedROIs asked] isEqual:(@[@"1 no study UID 1"])], "the reason is the study's");
+    HorosVolumeLengthROI *through = length(@"through", 0, 9);
+    refuse(YES);
+    [one addVolumeLengthROI:through];
+    [one->roiList[0][0] removeObjectAtIndex:0];
+    [ProbeUnsavedROIs answer:@[@"try"] before:^{ refuse(NO); }];
+    [one saveROI:0 later:YES]; [one->roiList[0][0] removeAllObjects];
+    for (int turn = 0; turn < 50 && [ProbeUnsavedROIs asked].count == 0; turn++)
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    CHECK([[ProbeUnsavedROIs asked] isEqual:(@[@"1 folder 0"])], "a volume length that cannot be written is told");
+    CHECK(countNamed(stored(one->fileList[0][0]), @"through") == 1, "and written by the second attempt");
+
+    // The volume of the database is gone: asking for a file raises, for the
+    // ROIs of an image and for the volume lengths, and both are asked about.
+    DicomSeries *awaySeries = [[DicomSeries new] autorelease]; awaySeries.study = [[DicomStudy new] autorelease];
+    ViewerController *away = viewer(); phase(away, 0, 3, awaySeries, nil);
+    [away->roiList[0][2] addObject:planar(@"planar away")]; [away addVolumeLengthROI:length(@"length away", 0, 9)];
+    database.isUnmounted = YES;
+    [ProbeUnsavedROIs answer:@[@"try"] before:^{ database.isUnmounted = NO; }];
+    [ProbeUnsavedROIs close:away before:nil];
+    CHECK([[ProbeUnsavedROIs asked] isEqual:(@[@"2 folder 1"])], "ROIs and lengths of an unmounted volume are asked about, with the folder");
+    CHECK(countNamed(stored(away->fileList[0][2]), @"planar away") == 1 && countNamed(stored(away->fileList[0][0]), @"length away") == 1,
+          "and written once it is back");
+
+    // ROIs nobody changed, in a file of the former ROIs folder that cannot be
+    // put in a report yet, are still in it: nothing is lost, nothing is asked.
+    DicomSeries *formerSeries = [[DicomSeries new] autorelease]; formerSeries.study = [[DicomStudy new] autorelease];
+    ViewerController *former = viewer(); phase(former, 0, 1, formerSeries, nil); DicomImage *formerImage = former->fileList[0][0];
+    formerImage.formerPath = [folder stringByAppendingPathComponent:@"former.roi"];
+    [[NSArchiver archivedDataWithRootObject:@[planar(@"former")]] writeToFile:formerImage.formerPath atomically:YES];
+    [former loadROI:0];
+    CHECK(countNamed(former->roiList[0][0], @"former") == 1, "the ROI of the former file is loaded");
+    [ProbeUnsavedROIs answer:@[] before:nil];
+    database.isUnmounted = YES; [ProbeUnsavedROIs close:former before:nil]; database.isUnmounted = NO;
+    refuse(YES); [ProbeUnsavedROIs close:former before:nil]; refuse(NO);
+    CHECK([ProbeUnsavedROIs asked].count == 0 && [files fileExistsAtPath:formerImage.formerPath], "ROIs left in their former file are not at risk");
+    [former->roiList[0][0] addObject:planar(@"beside it")];
+    refuse(YES); [ProbeUnsavedROIs close:former before:nil]; refuse(NO);
+    CHECK([[ProbeUnsavedROIs asked] isEqual:(@[@"1 folder 1"])] && [files fileExistsAtPath:formerImage.formerPath], "one drawn beside them is");
+    [ProbeUnsavedROIs close:former before:nil];
+    CHECK(countNamed(stored(formerImage), @"former") == 1 && countNamed(stored(formerImage), @"beside it") == 1
+          && ![files fileExistsAtPath:formerImage.formerPath], "the former file goes once its ROIs are in a report");
+
+    // The files of the former ROIs folder one by one: asking where the ROIs go
+    // removes none, and only what was read, or what a report has now, goes.
+    NSData *formerArchive = [NSArchiver archivedDataWithRootObject:@[planar(@"old")]], *damaged = [@"not an archive" dataUsingEncoding:NSUTF8StringEncoding];
+    ViewerController *(^withFormer)(NSString *, NSData *) = ^(NSString *name, NSData *content) {
+        DicomSeries *itsSeries = [[DicomSeries new] autorelease]; itsSeries.study = [[DicomStudy new] autorelease];
+        ViewerController *w = viewer(); phase(w, 0, 1, itsSeries, nil);
+        DicomImage *image = w->fileList[0][0]; image.formerPath = [folder stringByAppendingPathComponent:name];
+        [content writeToFile:image.formerPath atomically:YES]; return w;
+    };
+    BOOL (^stays)(ViewerController *) = ^(ViewerController *w) { return [files fileExistsAtPath:[w->fileList[0][0] formerPath]]; };
+    NSUInteger writesBeforeFormer = database.writes;
+    ViewerController *asked = withFormer(@"asked.roi", formerArchive);
+    CHECK([ProbeDestination replacesFormerFileOf:asked->fileList[0][0] in:database] && [ProbeDestination replacesFormerFileOf:asked->fileList[0][0] in:database]
+          && stays(asked), "asking for the destination removes nothing");
+    // Not read as the series opened: damaged, or the ROIs were not saved then.
+    ViewerController *broken = withFormer(@"broken.roi", damaged); [broken loadROI:0]; [broken saveROI:0];
+    CHECK([broken->roiList[0][0] count] == 0 && [[NSData dataWithContentsOfFile:[broken->fileList[0][0] formerPath]] isEqual:damaged], "a former file that cannot be read stays");
+    ViewerController *switchedOn = withFormer(@"switched-on.roi", formerArchive);
+    [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"SAVEROIS"]; [switchedOn loadROI:0];
+    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"SAVEROIS"]; [switchedOn saveROI:0];
+    CHECK([switchedOn->roiList[0][0] count] == 0 && stays(switchedOn) && database.writes == writesBeforeFormer, "one the viewer never read stays");
+    [switchedOn->roiList[0][0] addObject:planar(@"new")]; [switchedOn saveROI:0];
+    CHECK(countNamed(stored(switchedOn->fileList[0][0]), @"old") == 1 && countNamed(stored(switchedOn->fileList[0][0]), @"new") == 1 && !stays(switchedOn),
+          "and its ROIs go with one drawn since");
+    // A ROI drawn over a file that the account may not read, or that is damaged, is not saved in its place.
+    writesBeforeFormer = database.writes;
+    ViewerController *denied = withFormer(@"denied.roi", formerArchive);
+    [files setAttributes:@{NSFilePosixPermissions:@0} ofItemAtPath:[denied->fileList[0][0] formerPath] error:nil];
+    for (ViewerController *w in @[denied, broken]) {
+        [w loadROI:0]; [w->roiList[0][0] addObject:planar(@"over it")];
+        [ProbeUnsavedROIs answer:@[@"discard"] before:nil]; [ProbeUnsavedROIs close:w before:nil];
+        CHECK([[ProbeUnsavedROIs asked] isEqual:(@[@"1 unreadable 1"])] && stays(w) && database.writes == writesBeforeFormer, "a former file that cannot be read is never replaced");
+    }
+    // Nor is one replaced by a length across slices, which its image keeps with its ROIs.
+    ViewerController *measured = withFormer(@"measured.roi", formerArchive); NSString *measuredFile = [measured->fileList[0][0] formerPath];
+    [files setAttributes:@{NSFilePosixPermissions:@0} ofItemAtPath:measuredFile error:nil];
+    [measured loadROI:0]; [measured addVolumeLengthROI:length(@"over a former file", 0, 5)];
+    [ProbeUnsavedROIs answer:@[@"discard"] before:nil]; [ProbeUnsavedROIs close:measured before:nil];
+    [files setAttributes:@{NSFilePosixPermissions:@0600} ofItemAtPath:measuredFile error:nil];
+    CHECK([[ProbeUnsavedROIs asked] isEqual:(@[@"1 not written 1"])] && [[NSData dataWithContentsOfFile:measuredFile] isEqual:formerArchive], "a length across slices never replaces a former file that cannot be read");
+    // The user deletes the ROIs of the former file: it goes, unless that cannot be written.
+    ViewerController *emptied = withFormer(@"emptied.roi", formerArchive); [emptied loadROI:0];
+    CHECK([emptied->roiList[0][0] count] == 1, "the ROI of the former file is shown");
+    [emptied->roiList[0][0] removeAllObjects];
+    refuse(YES); [emptied saveROI:0]; refuse(NO);
+    CHECK(stays(emptied), "a report that cannot be written leaves the former file");
+    [emptied saveROI:0];
+    CHECK(!stays(emptied) && [stored(emptied->fileList[0][0]) count] == 0, "the former file goes with the ROIs the user deleted");
+    ViewerController *afterwards = viewer(); phase(afterwards, 0, 1, [emptied->fileList[0][0] series], nil); [afterwards->fileList[0] setArray:emptied->fileList[0]]; [afterwards loadROI:0];
+    CHECK([afterwards->roiList[0][0] count] == 0, "and they do not come back");
+
+    // A 4D series left for other slices has a save for each time point, of
+    // different lengths: one question at the end of the last.
+    DicomSeries *leftInTime = [[DicomSeries new] autorelease]; leftInTime.study = [[DicomStudy new] autorelease];
+    ViewerController *moving = viewer(); phase(moving, 0, 2, leftInTime, nil); phase(moving, 1, 80, leftInTime, nil);
+    [moving->roiList[0][0] addObject:planar(@"first point")]; [moving->roiList[1][79] addObject:planar(@"second point")];
+    refuse(YES);
+    [ProbeUnsavedROIs answer:@[@"try"] before:^{ refuse(NO); }];
+    [moving saveROI:0 later:YES]; [moving saveROI:1 later:YES];
+    for (int turn = 0; turn < 50; turn++) [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    CHECK([[ProbeUnsavedROIs asked] isEqual:(@[@"2 folder 0"])], "one question for every time point of a series left");
+
+    // Two windows of one series, which do not see each other's ROIs: what each
+    // did is saved, whichever saves last.
+    DicomSeries *shared = [[DicomSeries new] autorelease]; shared.study = [[DicomStudy new] autorelease];
+    ViewerController *lung = viewer(), *bone = viewer();
+    phase(lung, 0, 2, shared, nil); DicomImage *both = lung->fileList[0][0], *further = lung->fileList[0][1];
+    for (NSString *name in @[@"removed", @"edited", @"left alone"]) [lung->roiList[0][0] addObject:planar(name)];
+    HorosVolumeLengthROI *moved = length(@"moved", 0, 5), *dropped = length(@"dropped", 0, 6), *still = length(@"still", 0, 7);
+    for (HorosVolumeLengthROI *measure in @[moved, dropped, still]) [lung addVolumeLengthROI:measure];
+    [lung saveROI:0];
+    phase(bone, 0, 2, shared, nil); [bone loadROI:0];
+    ViewerController *reader = viewer(); phase(reader, 0, 2, shared, nil); [reader loadROI:0];
+    NSUInteger writesBeforeReader = database.writes;
+    [reader saveROI:0]; [reader saveROI:0];
+    CHECK(database.writes == writesBeforeReader, "a window that changed nothing writes nothing");
+    [lung->roiList[0][0] addObject:planar(@"from the lung window")];
+    [lung->roiList[0][0] removeObjectAtIndex:0]; [(ROI *)lung->roiList[0][0][0] setName:@"edited in the lung window"];
+    moveEnd(moved, 55); [lung deleteROI:dropped];
+    [bone->roiList[0][0] addObject:planar(@"from the bone window")]; [bone->roiList[0][1] addObject:planar(@"further")];
+    [lung saveROI:0]; [bone saveROI:0];
+    for (int again = 0; again < 2; again++) {
+        NSArray *kept = stored(both);
+        CHECK(countNamed(kept, @"from the lung window") == 1 && countNamed(kept, @"from the bone window") == 1, "the ROI of each window is in the file");
+        CHECK(countNamed(kept, @"removed") == 0, "a ROI one window deleted does not come back from the other");
+        CHECK(countNamed(kept, @"edited") == 0 && countNamed(kept, @"edited in the lung window") == 1, "a ROI one window edited is there once");
+        CHECK(countNamed(kept, @"left alone") == 1 && countNamed(stored(further), @"further") == 1, "the others stay");
+        CHECK(countNamed(kept, @"dropped") == 0 && countNamed(kept, @"still") == 1 && countNamed(kept, @"moved") == 1, "so do the lengths");
+        for (ROI *roi in kept) if ([roi.name isEqual:@"moved"])
+            CHECK([[(HorosVolumeLengthROI *)roi volumeLength][@"b"][2] doubleValue] == 55, "a length one window moved is not moved back by the other");
+        // Each window saves again, still without the ROI of the other: it is not one it deleted.
+        NSUInteger writes = database.writes;
+        [lung saveROI:0]; [bone saveROI:0]; [reader saveROI:0];
+        CHECK(database.writes == writes, "nothing changed since, nothing is written");
+        [lung->roiList[0][0] addObject:planar(@"later")];
+        [lung saveROI:0];
+    }
+    CHECK(countNamed(stored(both), @"later") == 2, "a window goes on adding to what both saved");
+
+    // What is stored cannot be read any more: it is not written over.
+    NSString *bothPath = [shared.study roiPathForImage:both]; NSData *garbled = [@"not an archive" dataUsingEncoding:NSUTF8StringEncoding];
+    [garbled writeToFile:bothPath atomically:YES];
+    [bone->roiList[0][0] addObject:planar(@"unsafe")];
+    [ProbeUnsavedROIs answer:@[@"discard"] before:nil];
+    [ProbeUnsavedROIs close:bone before:nil];
+    CHECK([[ProbeUnsavedROIs asked] isEqual:(@[@"1 unreadable 1"])], "an archive that cannot be read is a failure");
+    CHECK([[NSData dataWithContentsOfFile:bothPath] isEqual:garbled], "and stays as it is");
+
+    // The same images opened as a time point of a 4D and by themselves: a
+    // measure through the volume goes with its image, not with the number the
+    // time point had where it was drawn.
+    DicomSeries *beating = [[DicomSeries new] autorelease]; beating.study = [[DicomStudy new] autorelease];
+    ViewerController *(^opened)(BOOL, NSArray *) = ^(BOOL in4D, NSArray *images) {
+        ViewerController *w = viewer(); NSInteger movie = in4D ? 1 : 0;
+        if (in4D) phase(w, 0, 2, beating, nil);
+        phase(w, movie, 2, beating, nil);
+        if (images) [w->fileList[movie] setArray:images];
+        if (in4D) [w loadROI:0];
+        [w loadROI:movie]; return w;
+    };
+    ViewerController *fourD = opened(YES, nil); NSArray *phaseImages = [[fourD->fileList[1] copy] autorelease];
+    [fourD->roiList[1][0] addObject:planar(@"flat")];
+    [fourD addVolumeLengthROI:length(@"in the 4D", 1, 14) movieIndex:1];
+    [fourD saveROI:0]; [fourD saveROI:1];
+    for (int again = 0; again < 2; again++) {
+        ViewerController *alone = opened(NO, phaseImages);
+        CHECK(countNamed(alone->roiList[0][0], @"flat") == 1, "the planar ROI shows in the series by itself");
+        uniqueAliases(alone, 0, @"in the 4D", 2);
+        CHECK([onlyVolume(alone, 0).volumeLength[@"temporalIndex"] integerValue] == 0, "the measure is of the time point its image has here");
+        NSUInteger writes = database.writes;
+        [alone saveROI:0];
+        ViewerController *in4D = opened(YES, phaseImages);
+        uniqueAliases(in4D, 1, @"in the 4D", 2); uniqueAliases(in4D, 0, @"in the 4D", 0);
+        [in4D saveROI:0]; [in4D saveROI:1];
+        CHECK(database.writes == writes && countNamed(stored(phaseImages[0]), @"in the 4D") == 1, "opening and closing it either way leaves the file as it is");
+    }
+    ViewerController *alone = opened(NO, phaseImages);
+    [alone deleteROI:onlyVolume(alone, 0)];
+    [alone addVolumeLengthROI:length(@"by itself", 0, 21)];
+    [alone saveROI:0];
+    CHECK(countNamed(stored(phaseImages[0]), @"in the 4D") == 0, "deleted in the series by itself, it leaves the file");
+    ViewerController *back4D = opened(YES, phaseImages);
+    uniqueAliases(back4D, 1, @"by itself", 2); uniqueAliases(back4D, 0, @"by itself", 0);
+    CHECK([onlyVolume(back4D, 1).volumeLength[@"temporalIndex"] integerValue] == 1, "a measure of the series by itself shows in its time point");
+    back4D->curMovieIndex = 1; [back4D deleteROI:onlyVolume(back4D, 1)]; [back4D saveROI:0]; [back4D saveROI:1];
+    CHECK(countNamed(stored(phaseImages[0]), @"by itself") == 0 && countNamed(stored(phaseImages[0]), @"flat") == 1, "and deleting it there removes it too");
+
+    // A viewer made from the images of another (gaps filled, a copy for a new
+    // series) opens without ROIs and closes last: the lengths it read as it
+    // opened are the original's.
+    DicomSeries *gapped = [[DicomSeries new] autorelease]; gapped.study = [[DicomStudy new] autorelease];
+    ViewerController *original = viewer(), *derived = viewer(); phase(original, 0, 3, gapped, nil);
+    DicomImage *source = original->fileList[0][0];
+    [original->roiList[0][0] addObject:planar(@"flat")];
+    [original addVolumeLengthROI:length(@"of the original", 0, 8)]; [original addVolumeLengthROI:length(@"locked", 0, 9)];
+    [original saveROI:0];
+    phase(derived, 0, 5, gapped, source); [derived loadROI:0];
+    uniqueAliases(derived, 0, @"of the original", 5);
+    [ProbeDerivedViewer startWithoutROIs:derived];
+    uniqueAliases(derived, 0, @"of the original", 0); uniqueAliases(derived, 0, @"locked", 5);
+    NSUInteger writesBeforeDerived = database.writes;
+    [original saveROI:0]; [derived saveROI:0];
+    CHECK(countNamed(stored(source), @"of the original") == 1 && database.writes == writesBeforeDerived, "closing the derived viewer last leaves the lengths of the original");
+    [derived addVolumeLengthROI:length(@"of the derived", 0, 10)]; moveEnd(onlyNamed(derived, @"locked"), 77);
+    [derived saveROI:0];
+    CHECK(countNamed(stored(source), @"of the original") == 1 && countNamed(stored(source), @"of the derived") == 1 && countNamed(stored(source), @"flat") == 1,
+          "a measure made in it is saved beside them");
+    for (ROI *roi in stored(source)) if ([roi.name isEqual:@"locked"])
+        CHECK([[(HorosVolumeLengthROI *)roi volumeLength][@"b"][2] doubleValue] == 77, "and so is the edit of one it kept");
+    [original deleteROI:onlyNamed(original, @"of the original")]; [original saveROI:0];
+    CHECK(countNamed(stored(source), @"of the original") == 0 && countNamed(stored(source), @"of the derived") == 1, "the original still deletes its own");
+
     // An archive that holds something else than ROIs (the restricted
     // unarchiver accepts strings) loads its ROIs, and the next images still
     // load: the string went into the slice, and the -isAliased sent to
@@ -714,6 +1338,34 @@ int main(int argc, char **argv) { @autoreleasepool {
     CHECK([mixed->roiList[0][0] count] == 1 && countNamed(mixed->roiList[0][0], @"after stray") == 1, "the ROI beside the string loads");
     CHECK([[mixed->roiList[0][0] firstObject] curView] == mixed->imageView, "the loaded ROI is set on the view");
     CHECK(countNamed(mixed->roiList[0][1], @"next image") == 1, "the next image still loads");
+
+    // The pages of a PDF, whose study no report can be filed in: closed and opened again, by each way of
+    // saving, they have the ROIs they were left with, and nothing is indexed.
+    DicomSeries *document = [[DicomSeries new] autorelease]; document.study = [[DicomStudy new] autorelease]; document.study.studyInstanceUID = @"scan.pdf";
+    ViewerController *pages = viewer(); phase(pages, 0, 3, document, nil);
+    NSArray *pageImages = [[pages->fileList[0] copy] autorelease];
+    for (DicomImage *page in pageImages) {
+        page.roiFileName = [NSString stringWithFormat:@"scan-%@.roi", page.frameID];
+        page.roiFilePath = [[database.directory stringByAppendingPathComponent:@"ROIs"] stringByAppendingPathComponent:page.roiFileName];
+    }
+    ViewerController *(^reopen)(void) = ^{ ViewerController *w = viewer(); phase(w, 0, 3, document, nil); [w->fileList[0] setArray:pageImages]; [w loadROI:0]; return w; };
+    NSUInteger reports = database.writes, indexedBefore = database.indexed;
+    [pages->roiList[0][1] addObject:planar(@"first")]; [pages->roiList[0][1] addObject:planar(@"second")];
+    [pages saveROI:0];
+    pages = reopen();
+    CHECK([pages->roiList[0][0] count] == 0 && [pages->roiList[0][1] count] == 2 && [pages->roiList[0][2] count] == 0, "the ROIs of a page come back on that page");
+    [pages->roiList[0][1] removeObjectAtIndex:0]; [pages->roiList[0][2] addObject:planar(@"third")];
+    [pages saveROI:0 later:YES]; [HorosROISaveJobs finishAll];
+    pages = reopen();
+    CHECK([pages->roiList[0][1] count] == 1 && countNamed(pages->roiList[0][1], @"second") == 1 && countNamed(pages->roiList[0][2], @"third") == 1, "the second edit is what comes back");
+    [pages->roiList[0][1] removeAllObjects]; [pages->roiList[0][2] removeAllObjects]; [pages->roiList[0][0] addObject:planar(@"fourth")];
+    [ProbeAutosave save:pages];
+    NSDate *patience = [NSDate dateWithTimeIntervalSinceNow:10];
+    while ([HorosROISaveJobs runningCount] && patience.timeIntervalSinceNow > 0) [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    pages = reopen();
+    CHECK(countNamed(pages->roiList[0][0], @"fourth") == 1 && [pages->roiList[0][1] count] == 0 && [pages->roiList[0][2] count] == 0, "the ROIs deleted do not come back");
+    CHECK(![[NSFileManager defaultManager] fileExistsAtPath:[pageImages[1] roiFilePath]], "a page without ROIs has no file");
+    CHECK(database.writes == reports && database.indexed == indexedBefore, "no report is written and nothing is indexed");
 
     // Run the actual inlined reslice snapshot block, then restore into generated
     // slice arrays. Pixel resampling itself is deliberately outside this test.
@@ -779,6 +1431,7 @@ with tempfile.TemporaryDirectory(prefix='horos-volume-persistence-') as director
     (folder / 'ROI.swift').write_text(extension)
     (folder / 'Doubles.swift').write_text(DOUBLES)
     (folder / 'Store.swift').write_text(store)
+    (folder / 'ROISaveJob.swift').write_text(job)
     include = ['-I', str(folder), '-I', str(root / 'Horos/Sources')]
     subprocess.run([
         'xcrun', 'clang', '-c', '-fno-objc-arc', '-fsanitize=undefined',
@@ -788,12 +1441,14 @@ with tempfile.TemporaryDirectory(prefix='horos-volume-persistence-') as director
     subprocess.run(['xcrun', 'clang', '-c', '-fobjc-arc', *include, str(root / 'Horos/Sources/HorosObjCException.m'),
                     '-o', str(folder / 'HorosObjCException.o')], check=True)
     subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-sanitize=undefined', *include, *([] if objc_lengths else ['-Xcc', '-DHARNESS_SWIFT']),
-                    '-import-objc-header', str(folder / 'Harness.h'), str(folder / 'ROI.swift'), str(folder / 'Doubles.swift'), str(root / 'Horos/Sources/ROISaveJob.swift'),
+                    '-import-objc-header', str(folder / 'Harness.h'), str(folder / 'ROI.swift'), str(folder / 'Doubles.swift'), str(folder / 'ROISaveJob.swift'),
                     # The port, its adapter and the typedstream writer of the reports.
                     str(folder / 'Store.swift'), str(root / 'Modules/IsiXContracts/Sources/ROIStoring.swift'),
                     str(root / 'Horos/Sources/HistoricalArchive.swift'),
                     # The size rule of the undo queue (IsiXROI), compiled beside it.
                     *([] if objc_lengths else [str(root / 'Modules/IsiXROI/Sources/ROIUndoQueuePolicy.swift')]),
+                    # The merge with what another window of the series saved.
+                    str(root / 'Modules/IsiXROI/Sources/ROIArchiveMerge.swift'),
                     str(folder / 'test.o'), str(folder / 'HorosObjCException.o'),
                     '-framework', 'Foundation', '-o', str(folder / 'test')], check=True)
     subprocess.run([str(folder / 'test'), str(folder)], check=True)

@@ -33,6 +33,7 @@ FILES = {
     'Horos/Sources/NetworkWorklistCommands.swift',
     'Horos/Sources/ModalityWorklistWindowController.swift',
     'Horos/Sources/ModalityWorklistService.swift',
+    'Horos/Sources/ModalityWorklistFilters.swift',
     'Horos/Sources/CFindKeysCoding.swift',
     'Preference Panes/OSILocationsPreferencePane/ModalityWorklistSettings.swift',
 }
@@ -79,12 +80,27 @@ if 'public static let modalityWorklist = "MWL"' not in node:
 # --- The window's query ------------------------------------------------------
 window = (root / 'Horos/Sources/ModalityWorklistWindowController.swift').read_text()
 for needed in ('NetworkPreferences.modalityWorklistRefreshMinutes', 'ModalityWorklistRefresh.interval(fromStored:',
+               'request == revision', 'receipt.includes(received:', 'reload(selecting: selectedID)',
                'ModalityWorklistService.refresh(filter:', 'ModalityWorklistService.matches(for:', '.OsirixAddToDBComplete'):
     if needed not in window:
         failures.append(f'the window no longer has {needed}')
+controls = (root / 'Horos/Sources/ModalityWorklistFilters.swift').read_text()
+for needed in ('search.sendsWholeSearchString = true', 'search.sendsSearchStringImmediately = false',
+               'filter.modalities =', 'filter.field =', 'filter.period =', 'stationAETitle: station.stringValue',
+               'selected.removeAll()', 'filter.dateWindow = .range(', 'filter.dateWindow = .specific(',
+               'selectedSources()', 'onReceipt?()'):
+    if needed not in controls:
+        failures.append(f'the worklist controls no longer use {needed}')
+for catalog in (root / 'Horos/Resources').glob('*.lproj/Localizable.strings'):
+    data = catalog.read_bytes()
+    text = data.decode('utf-16' if data.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8')
+    for key in set(re.findall(r'NSLocalizedString\("([^"]+)"', controls + window)):
+        if f'"{key}" =' not in text:
+            failures.append(f'{catalog.parent.name} lacks the worklist text {key!r}')
+
 service = (root / 'Horos/Sources/ModalityWorklistService.swift').read_text()
 for needed in ('PluginCFind.run(entry: node.propertyList, abstractSyntax: ModalityWorklistQuery.abstractSyntax',
-               'ModalityWorklistQuery.nodes(DICOMNodeService.store.dicomNodes())', 'CFindKeysCoding.identifier(for: keys)'):
+               'ModalityWorklistQuery.sources(DICOMNodeService.store.dicomNodes())', 'filter(filter.includes)', 'CFindKeysCoding.identifier(for: keys)'):
     if needed not in service:
         failures.append(f'the worklist service no longer has {needed}')
 if re.search(r'\.(save|setValue|delete|insertNewObject)\(', service):

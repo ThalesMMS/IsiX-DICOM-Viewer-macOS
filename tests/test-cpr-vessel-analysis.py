@@ -22,6 +22,14 @@ IsiXVolumeRendering and Nitrogen's N3 geometry, and run from the main actor:
   edit is open (a node pressed) waits for the edit's end, and is given then,
   or given up if the edit moved a node;
 - an airway is traced by the former assistant;
+- the branch of a mask is asked by a sheet: with it open at the end of the
+  trace the main queue and the main actor go on, Open gives the branch chosen
+  and Cancel none, and the window has no sheet by then; a window that closes
+  answers it as Cancel, and the volume its answer needs is let go;
+- a mask laid on slices whose positions were rounded in the file is taken, in
+  both orders, with the volume at the interval the viewer gives the stack, and
+  a point of the last slice is in the voxel of the last slice; a slice aside,
+  other columns, a tilted stack and the other order are still refused;
 - the volume is the data object's floats, refused when it holds fewer than
   the voxels;
 - the notice: a stretch out of the lumen over 2 mm, a faint lumen, a segment
@@ -110,6 +118,7 @@ open class CPRVolumeData: NSObject {
 
 DRIVER = r'''
 import AppKit
+import IsiXImaging
 import IsiXVolumeRendering
 
 var failures: [String] = []
@@ -178,6 +187,138 @@ spin(seconds: 120) { after != nil }
 spin(seconds: 0.5)
 check(cancelled == 0, "a cancelled trace gave its path \(cancelled) times")
 check(after != nil, "the trace started after a cancel gave no path")
+
+// A grid with anisotropic spacing and decreasing patient z. Reject one
+// wrong slice and a change in pixel size before reading the label volume.
+let maskDimensions = SIMD3(13, 9, 17)
+let maskOrigins = (0..<17).map { SIMD3(20.0, -10.0, 40 - 1.25 * Double($0)) }
+let maskTransform = N3AffineTransformConcat(N3AffineTransformMakeTranslation(-20, 10, -40), N3AffineTransformMakeScale(2.5, 1.25, -0.8))
+let maskColumn = SIMD3(0.4, 0, 0), maskRow = SIMD3(0, 0.8, 0)
+let maskGrid = CurvedMPRVesselTrace.MaskGrid(dimensions: maskDimensions, origins: maskOrigins, column: maskColumn, row: maskRow, transform: maskTransform)
+check(maskGrid != nil, "a regular decreasing stack was refused")
+var shiftedOrigins = maskOrigins
+shiftedOrigins[5].x += 0.5
+check(CurvedMPRVesselTrace.MaskGrid(dimensions: maskDimensions, origins: shiftedOrigins, column: maskColumn, row: maskRow, transform: maskTransform) == nil,
+      "one displaced mask slice was accepted")
+check(CurvedMPRVesselTrace.MaskGrid(dimensions: maskDimensions, origins: maskOrigins, column: maskColumn * 2, row: maskRow, transform: maskTransform) == nil,
+      "a wrong mask spacing was accepted")
+// The window turned the stack after the mask was laid: its volume counts the slices from the other end.
+let turnedTransform = N3AffineTransformConcat(N3AffineTransformMakeTranslation(-20, 10, -20), N3AffineTransformMakeScale(2.5, 1.25, 0.8))
+let turnedGrid = CurvedMPRVesselTrace.MaskGrid(dimensions: maskDimensions, origins: maskOrigins, column: maskColumn, row: maskRow,
+                                               transform: turnedTransform, turned: true)
+check(turnedGrid != nil, "a mask laid before the window turned the stack was refused")
+check(CurvedMPRVesselTrace.MaskGrid(dimensions: maskDimensions, origins: maskOrigins, column: maskColumn, row: maskRow, transform: turnedTransform) == nil,
+      "a mask was laid on a volume in the other order")
+if let maskGrid, let turnedGrid {
+    let apart = turnedGrid.voxel(N3VectorMake(22.4, -6.8, 38.75)) - maskGrid.voxel(N3VectorMake(22.4, -6.8, 38.75))
+    check((apart * apart).sum() < 1e-9 && N3VectorDistance(turnedGrid.patient(SIMD3(6, 4, 15)), maskGrid.patient(SIMD3(6, 4, 15))) < 0.0001,
+          "a turned stack moves the voxels of the mask")
+}
+// Positions rounded in the file, of a CT with three decimals and of an oblique acquisition with two and
+// three: the volume steps by the interval the viewer gives them, along the normal from the first slice.
+for (tilt, step, count, scale) in [(0.0, 2.0 / 3, 450, 1000.0), (1.0, 1.0, 176, 1000.0), (1.0, 1.0, 176, 100.0)] {
+    let (a, b) = (0.2 * tilt, -0.15 * tilt), label = "\(count) slices of \(step) mm rounded to 1/\(Int(scale)) mm"
+    let row = SIMD3(cos(a), sin(a), 0), column = SIMD3(-sin(a) * cos(b), cos(a) * cos(b), sin(b)), normal = SIMD3(sin(a) * sin(b), -cos(a) * sin(b), cos(b))
+    let origins = (0..<count).map { i -> SIMD3<Double> in
+        let origin = SIMD3(-83.417, -101.293, -62.8561) + normal * (step * Double(i))
+        return (origin * scale).rounded(.toNearestOrAwayFromZero) / scale
+    }
+    let orientation = [row.x, row.y, row.z, column.x, column.y, column.z, normal.x, normal.y, normal.z]
+    let stack = SliceStackOrder(origins: origins.map { [$0.x, $0.y, $0.z] }, orientations: origins.map { _ in orientation })
+    let apart = origins[2] - origins[1], measured = (apart * apart).sum().squareRoot(), interval = stack.volumeInterval(measured: measured)
+    func patientToVolume(interval: Double) -> N3AffineTransform {
+        var transform = N3AffineTransformIdentity
+        (transform.m11, transform.m12, transform.m13) = (row.x * 0.5, row.y * 0.5, row.z * 0.5)
+        (transform.m21, transform.m22, transform.m23) = (column.x * 0.5, column.y * 0.5, column.z * 0.5)
+        (transform.m31, transform.m32, transform.m33) = (normal.x * interval, normal.y * interval, normal.z * interval)
+        (transform.m41, transform.m42, transform.m43) = (origins[0].x, origins[0].y, origins[0].z)
+        return N3AffineTransformInvert(transform)
+    }
+    func grid(_ origins: [SIMD3<Double>], column step: Double = 0.5, turned: Bool = false, interval: Double) -> CurvedMPRVesselTrace.MaskGrid? {
+        CurvedMPRVesselTrace.MaskGrid(dimensions: SIMD3(64, 48, count), origins: origins, column: row * step, row: column * 0.5,
+                                      transform: patientToVolume(interval: interval), turned: turned)
+    }
+    check(grid(origins, interval: measured) == nil, "\(label): the step of slices 1 and 2 is as good as the mean one, and shows nothing")
+    let laid = grid(origins, interval: interval), turned = grid(origins.reversed(), turned: true, interval: interval)
+    check(laid != nil && turned != nil, "\(label): the mask is refused")
+    for (grid, slice, last) in [(laid, count - 1, origins[count - 1]), (turned, 0, origins[count - 1])] {
+        let point = last + row * 10 + column * 6
+        let voxel = grid?.voxel(N3VectorMake(point.x, point.y, point.z)).rounded(.toNearestOrAwayFromZero)
+        check(voxel == SIMD3(20, 12, Double(slice)), "\(label): a point of the last slice is in the voxel \(String(describing: voxel))")
+    }
+    var moved = origins
+    moved[count / 2] += row * 0.5
+    check(grid(moved, interval: interval) == nil, "\(label): a slice 0.5 mm aside is accepted")
+    check(grid(origins, column: 1, interval: interval) == nil, "\(label): columns twice as wide are accepted")
+    check(grid(origins.enumerated().map { $0.element + row * (0.05 * Double($0.offset)) }, interval: interval) == nil, "\(label): a tilted stack is accepted")
+    check(grid(origins.reversed(), interval: interval) == nil, "\(label): a stack in the other order is accepted")
+}
+if let maskGrid = turnedGrid {
+    let seed = N3VectorMake(22.4, -6.8, 38.75)
+    var mask = Data(count: 13 * 9 * 17)
+    for z in 1...15 { mask[6 + 13 * (4 + 9 * z)] = 2 }
+    var choices = [VesselMaskBranch]()
+    trace.startMask(labels: mask, bytesPerLabel: 1, value: 2, dimensions: maskDimensions, spacing: maskGrid.spacing,
+                    start: maskGrid.voxel(seed), window: nil) { _ in cancelled += 1 }
+    trace.cancel()
+    trace.startMask(labels: mask, bytesPerLabel: 1, value: 2, dimensions: maskDimensions, spacing: maskGrid.spacing,
+                    start: maskGrid.voxel(seed), window: nil) { result in choices = (try? result.get()) ?? [] }
+    spin(seconds: 20) { !trace.isRunning }
+    check(cancelled == 0 && choices.count == 1, "cancelled mask changed the path or the next one returned no choice")
+    if let path = choices.first {
+        let points = path.nodes.map(maskGrid.patient)
+        check(N3VectorDistance(points.first!, seed) < 0.001 && N3VectorDistance(points.last!, N3VectorMake(22.4, -6.8, 21.25)) < 0.001,
+              "a mask branch changed direction or shifted in patient space")
+        check(abs(path.lengthMM - 17.5) < 0.001, "a mask branch changed scale")
+    }
+}
+
+// The branches asked as a trace ends: the main queue and the main actor go on meanwhile.
+let application = NSApplication.shared
+application.setActivationPolicy(.prohibited)
+let host = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 500, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+host.isReleasedWhenClosed = false
+host.alphaValue = 0
+host.orderBack(nil)
+for button in 0...1 {
+    var answer: Int??, sheetAtAnswer = true, served = (queue: false, actor: false)
+    trace.startMask(labels: Data(repeating: 1, count: 27), bytesPerLabel: 1, value: 1, dimensions: SIMD3(3, 3, 3), spacing: SIMD3(1, 1, 1),
+                    start: SIMD3(0, 0, 0), window: nil) { _ in
+        let choice = CurvedMPRMaskChoice(title: "Branch", items: ["10 mm", "20 mm", "30 mm"])
+        choice.beginSheet(for: host) { answer = .some($0); sheetAtAnswer = host.attachedSheet != nil }
+        DispatchQueue.main.async { MainActor.assumeIsolated { served.queue = host.attachedSheet != nil } }
+        Task { @MainActor in served.actor = host.attachedSheet != nil }
+    }
+    spin(seconds: 20) { served.queue && served.actor }
+    check(served.queue && served.actor && answer == nil, "with the choice of a branch open the main queue or the main actor waits for it")
+    func views(_ view: NSView?) -> [NSView] { view.map { [$0] + $0.subviews.flatMap(views) } ?? [] }
+    let shown = views(host.attachedSheet?.contentView)
+    let popUp = shown.compactMap { $0 as? NSPopUpButton }.first
+    popUp?.selectItem(at: 2)
+    check(popUp?.itemTitles == ["1 · 10 mm", "2 · 20 mm", "3 · 30 mm"], "the choice of a branch does not list them: \(popUp?.itemTitles ?? [])")
+    shown.compactMap { $0 as? NSButton }.first { $0.title == ["Open", "Cancel"][button] }?.performClick(nil)
+    spin(seconds: 10) { answer != nil }
+    check(answer == .some(button == 0 ? 2 : nil), "\(["Open", "Cancel"][button]) gives \(String(describing: answer))")
+    check(!sheetAtAnswer, "the answer comes with the sheet still on the window, which a notice then does not show over")
+}
+
+// The window closes with the question open: answered as Cancel, and what its answer needs is let go.
+final class Needed {}
+var abandoned: Int??
+weak var needed: Needed?
+autoreleasepool {
+    let volume = Needed()
+    needed = volume
+    CurvedMPRMaskChoice(title: "Branch", items: ["10 mm"]).beginSheet(for: host) { [volume] in _ = volume; abandoned = .some($0) }
+}
+spin(seconds: 5) { host.attachedSheet != nil }
+check(host.attachedSheet != nil && needed != nil && abandoned == nil, "the question of a branch did not open")
+autoreleasepool { CurvedMPRMaskChoice.giveUp(in: host) }
+host.close()
+spin(seconds: 5) { abandoned != nil && needed == nil }
+check(abandoned == .some(nil) && host.attachedSheet == nil, "a window closed with the question of a branch open leaves it unanswered")
+check(needed == nil, "the question of a branch keeps the volume after its window closed")
+CurvedMPRMaskChoice.giveUp(in: host)
 
 // A path edited meanwhile: given up, with no path, and the window may trace its new points.
 var givenUp = 0, applied = 0
@@ -304,11 +445,29 @@ check('isEditing:' in assisted and 'delegateCurveViewDebugging()' in assisted an
       and 'traceIfVesselAnalysisAsks()' in assisted,
       'the traced path lands in a view whose node is pressed, or a trace given up for new points does not trace them')
 check('stenosisTool?.curvedPathDidChange()' in assisted, 'the stenosis tool is not told of the traced path')
+mask = block(controller, 'func chooseMaskPath(')
+grid = block(controller, 'func maskGrid(')
+check('chooseMaskPath()' in block(controller, 'func runFlyAssistant(') and 'vesselTrace.startMask(' in mask
+      and 'assistedCurvedPath(' not in mask, 'an explicit mask request can fall through to tracing through gaps')
+check('current.key.phase == phase' in grid and 'current.voxelRevision == layer.voxelRevision' in grid
+      and 'store.navigationImages(' in grid and 'turned: turned)' in grid and 'volume === cprVolumeData' in grid,
+      'the mask worker can deliver a path over different voxels, a different series or a different phase')
+branch = block(controller, 'func showMaskBranch(')
+check(mask.count('stillCurrent()') >= 3 and mask.rfind('.beginSheet(for: window)') < mask.rfind('stillCurrent()') < mask.rfind('self.showMaskBranch(')
+      and 0 < mask.rfind('CurvedMPRMaskChoice(') and 0 < branch.find('Self.followsMask(') < branch.find('self.add(toUndoQueue: "curvedPath")') < branch.find('self.curvedPath = path')
+      and 'self.showChangedCurvedPath()' in branch,
+      'a mask branch can skip confirmation, overwrite an edit, cross outside its mask or discard the previous path')
+closing = block(controller, 'func windowWillClose(')
+check(0 < closing.find('vesselTrace.cancel()') < closing.find('CurvedMPRMaskChoice.giveUp(in: self.window)'),
+      'closing the window leaves the question of a branch unanswered, with the volume it keeps')
 check('createCenterline' not in controller and re.search(r'\bFlyAssistant\(', controller) is None,
       'the window still builds the former assistant or traces with it on the main thread')
 closing = block(controller, 'func windowWillClose(')
 check('vesselTrace.cancel()' in closing, 'closing the window does not cancel the trace')
-check('vesselAnalysis == nil ||' in closing, 'Vessel Analysis closed before a path is marked replaces the saved path with none')
+# What the file then has is run in test-cpr-slab-path-thickness.py: the paths kept as they were, without the one that got no point.
+check(0 <= begin.find('cprViewWillEditCurvedPath(') < begin.find('pathLibrary.beginPath()') < begin.find('clearPath()')
+      and 'self.saveBezierPathToFile(path)' in closing and 'vesselAnalysis' not in closing,
+      'Vessel Analysis empties the path kept under the name shown, or a window closed in it does not keep the paths traced')
 traced = code(sources['CurvedMPRVesselTrace.swift'])
 check('await previous?.value' in traced and 'cancelledTask = task' in traced,
       'a trace started after a cancel does not wait for the cancelled one, whose distance map may still be kept')

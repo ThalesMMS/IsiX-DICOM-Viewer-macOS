@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXDICOMNetwork
 import PreferencePanes
 
 private let CURRENTVERSION: Int32 = 1
@@ -71,6 +72,10 @@ public final class OSIAutoroutingPreferencePanePref: NSPreferencePane, NSTableVi
     @IBOutlet var failurePopup: NSPopUpButton?
 
     private var routesArray: NSMutableArray?
+    /// The routes as the preferences had them when routesArray was read from
+    /// them or written to them: another list there was loaded, reset or
+    /// synchronized meanwhile.
+    private var storedRoutes: NSArray?
     private var serversArray: NSArray?
     @objc public dynamic var filterType: Int32 = 0
     @objc public dynamic var imagesOnly: Bool = false
@@ -89,9 +94,8 @@ public final class OSIAutoroutingPreferencePanePref: NSPreferencePane, NSTableVi
     /// The nib's top-level objects, kept for the pane's lifetime.
     private var _tlos: NSArray?
 
-    /// A file-level static of the former file: shared by every instance.
-    // Set and read by the pane's actions and table delegate, on the main thread.
-    private static var newRouteMode = false
+    private var newRouteMode = false
+    private var editingActivated = true
 
     /// -init as the former class inherited it: a pane without its nib.
     public override init() {
@@ -121,9 +125,22 @@ public final class OSIAutoroutingPreferencePanePref: NSPreferencePane, NSTableVi
     }
 
     private func mainViewDidLoadOnMainActor() {
-        let defaults = UserDefaults.standard
+        loadRoutes()
 
-        routesArray = (defaults.array(forKey: "AUTOROUTINGDICTIONARY") as NSArray?)?.mutableCopy() as? NSMutableArray
+        routesTable?.delegate = self
+        routesTable?.doubleAction = #selector(editRoute(_:))
+        routesTable?.target = self
+    }
+
+    private var preferredRoutes: NSArray? {
+        UserDefaults.standard.array(forKey: RoutingRule.preferenceKey) as NSArray?
+    }
+
+    /// Shows the routes of the preferences. The pane is made once for the
+    /// whole run, so it reads them each time it is shown.
+    private func loadRoutes() {
+        storedRoutes = preferredRoutes
+        routesArray = storedRoutes?.mutableCopy() as? NSMutableArray
         if routesArray == nil { routesArray = NSMutableArray(capacity: 0) }
 
         var i = 0
@@ -155,10 +172,33 @@ public final class OSIAutoroutingPreferencePanePref: NSPreferencePane, NSTableVi
         }
 
         routesTable?.reloadData()
+    }
 
-        routesTable?.delegate = self
-        routesTable?.doubleAction = #selector(editRoute(_:))
-        routesTable?.target = self
+    /// Puts `route` in the place of `former` and stores the routes, which the
+    /// routing reads at every import. Without a `former` it is a new route;
+    /// without a `route` the former one goes away. Routes that were loaded or
+    /// synchronized while the pane was open stay: the change is made to them,
+    /// and to none when the former route is not there any more, unless the
+    /// route was confirmed whole in the sheet.
+    private func store(_ route: NSDictionary?, replacing former: NSDictionary?, at row: Int, confirmedWhole: Bool = false) {
+        var row = row
+        if !(storedRoutes ?? NSArray()).isEqual(preferredRoutes ?? NSArray()) {
+            loadRoutes()
+            row = former.flatMap { routesArray?.index(of: $0) } ?? NSNotFound
+            if row == NSNotFound, confirmedWhole, let route {
+                routesArray?.add(route)
+            }
+        }
+        if row != NSNotFound {
+            if let route {
+                routesArray?.replaceObject(at: row, with: route)
+            } else {
+                routesArray?.removeObject(at: row)
+            }
+        }
+        UserDefaults.standard.set(routesArray, forKey: RoutingRule.preferenceKey)
+        storedRoutes = preferredRoutes
+        routesTable?.reloadData()
     }
 
     public override func willSelect() {
@@ -166,6 +206,7 @@ public final class OSIAutoroutingPreferencePanePref: NSPreferencePane, NSTableVi
     }
 
     private func willSelectOnMainActor() {
+        loadRoutes()
         serversArray = UserDefaults.standard.array(forKey: "SERVERS") as NSArray?
 
         var i = 0
@@ -195,8 +236,6 @@ public final class OSIAutoroutingPreferencePanePref: NSPreferencePane, NSTableVi
 
     private func willUnselectOnMainActor() {
         mainView.window?.makeFirstResponder(nil)
-
-        UserDefaults.standard.set(routesArray, forKey: "AUTOROUTINGDICTIONARY")
     }
 
     deinit {
@@ -220,11 +259,21 @@ public final class OSIAutoroutingPreferencePanePref: NSPreferencePane, NSTableVi
     }
 
     @IBAction public func endNewRoute(_ sender: Any?) {
+        guard let row = routesTable?.selectedRow, row >= 0, row < (routesArray?.count ?? 0) else { return }
         if objcTag(sender) == 1 {
-            let server = serversArray.map { ($0.object(at: serverPopup?.indexOfSelectedItem ?? 0) as? NSDictionary)?.object(forKey: "Description") } ?? nil
+            guard let server = selectedServer?["Description"] as? String, !server.isEmpty else {
+                _ = HorosAlertPanel.runCritical(title: NSLocalizedString("Unknown Server", comment: ""), message: NSLocalizedString("Select a destination server.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+                return
+            }
+            // An import would only find out, and the route send nothing.
+            if let problem = DatabaseRoutingCatalog.problem(ofFilter: newFilter?.stringValue ?? "", in: DicomDatabase.activeLocal()) {
+                _ = HorosAlertPanel.runCritical(title: NSLocalizedString("Routing Filter Error", comment: ""), message: String(format: NSLocalizedString("This filter cannot be applied: %@", comment: "Routing preferences, when a route is confirmed: why its filter cannot be read or evaluated"), problem), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+                return
+            }
+            guard let fromTimePicker, let toTimePicker else { return }
             let route = dictionaryWithObjectsAndKeys([
                 (newName?.stringValue, "name"),
-                (NSNumber(value: true), "activated"),
+                (NSNumber(value: editingActivated), "activated"),
                 (newDescription?.stringValue, "description"),
                 (newFilter?.stringValue, "filter"),
                 (server, "server"),
@@ -236,19 +285,17 @@ public final class OSIAutoroutingPreferencePanePref: NSPreferencePane, NSTableVi
                 (NSNumber(value: filterType), "filterType"),
                 (NSNumber(value: scheduleType), "scheduleType"),
                 (NSNumber(value: delayTime?.integerValue ?? 0), "delayTime"),
-                (fromTimePicker?.stringValue, "fromTime"),
-                (toTimePicker?.stringValue, "toTime"),
+                (RoutingSchedule.storedTime(fromTimePicker.dateValue), "fromTime"),
+                (RoutingSchedule.storedTime(toTimePicker.dateValue), "toTime"),
                 (NSNumber(value: Int32(imagesOnly ? 1 : 0)), "imagesOnly"),
                 (NSNumber(value: CURRENTVERSION), "version"),
             ], mutable: true)
-            routesArray?.replaceObject(at: routesTable?.selectedRow ?? 0, with: route)
-        } else {
-            if OSIAutoroutingPreferencePanePref.newRouteMode {
-                routesArray?.removeObject(at: routesTable?.selectedRow ?? 0)
-            }
+            store(route, replacing: newRouteMode ? nil : routesArray?.object(at: row) as? NSDictionary, at: row, confirmedWhole: true)
+        } else if newRouteMode {
+            routesArray?.removeObject(at: row)
+            routesTable?.reloadData()
         }
 
-        routesTable?.reloadData()
         newRoute?.orderOutAndEndSheet(returnCode: NSApplication.ModalResponse(rawValue: objcTag(sender)))
     }
 
@@ -262,22 +309,30 @@ public final class OSIAutoroutingPreferencePanePref: NSPreferencePane, NSTableVi
         }
     }
 
-    @IBAction public func selectServer(_ sender: Any?) {
-        let i = Int(Int32(truncatingIfNeeded: (sender as? NSPopUpButton)?.indexOfSelectedItem ?? 0))
+    private var selectedServer: NSDictionary? {
+        guard let i = serverPopup?.indexOfSelectedItem, i >= 0, i < (serversArray?.count ?? 0) else { return nil }
+        return serversArray?.object(at: i) as? NSDictionary
+    }
 
-        let server = serversArray?.object(at: i) as? NSDictionary
-        setObjCStringValue(addressAndPort, String(format: "%@ : %@", objcFormatArgument(server?.object(forKey: "Address")), objcFormatArgument(server?.object(forKey: "Port"))))
+    @IBAction public func selectServer(_ sender: Any?) {
+        guard let server = selectedServer else {
+            addressAndPort?.stringValue = ""
+            return
+        }
+        setObjCStringValue(addressAndPort, String(format: "%@ : %@", objcFormatArgument(server.object(forKey: "Address")), objcFormatArgument(server.object(forKey: "Port"))))
     }
 
     @IBAction func editRoute(_ sender: Any?) {
-        OSIAutoroutingPreferencePanePref.newRouteMode = false
+        newRouteMode = false
 
         if (serversArray?.count ?? 0) == 0 {
             _ = HorosAlertPanel.runCritical(title: NSLocalizedString("New Route", comment: ""), message: NSLocalizedString("No destination servers exist. Create at least one destination in the Locations preferences.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
         } else {
-            let selectedRoute = routesArray?.object(at: routesTable?.selectedRow ?? 0) as AnyObject?
+            guard let row = routesTable?.selectedRow, row >= 0, row < (routesArray?.count ?? 0) else { return }
+            let selectedRoute = routesArray?.object(at: row) as AnyObject?
 
-            if let selectedRoute {
+            if let selectedRoute, let rule = RoutingRule(propertyList: selectedRoute) {
+                editingActivated = rule.isActivated
                 var i = 0
                 serverPopup?.removeAllItems()
                 i = 0
@@ -306,12 +361,15 @@ public final class OSIAutoroutingPreferencePanePref: NSPreferencePane, NSTableVi
                 self.imagesOnly = objcBoolValue(selectedRoute.value(forKey: "imagesOnly"))
 
                 self.scheduleType = objcIntValue(selectedRoute.value(forKey: "scheduleType"))
-                if self.scheduleType == 1 {
-                    delayTime?.integerValue = objcIntegerValue(selectedRoute.value(forKey: "delayTime"))
-                } else if self.scheduleType == 2 {
-                    setObjCStringValue(fromTimePicker, selectedRoute.value(forKey: "fromTime"))
-                    setObjCStringValue(toTimePicker, selectedRoute.value(forKey: "toTime"))
+                delayTime?.integerValue = objcIntegerValue(selectedRoute.value(forKey: "delayTime"))
+                let from = RoutingSchedule.pickerDate(rule.fromTime)
+                let to = RoutingSchedule.pickerDate(rule.toTime)
+                if self.scheduleType == 2 && (from == nil || to == nil) {
+                    editingActivated = false
+                    _ = HorosAlertPanel.runCritical(title: NSLocalizedString("Invalid time window", comment: ""), message: NSLocalizedString("Check the times before saving. This route will be saved disabled.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
                 }
+                fromTimePicker?.dateValue = from ?? RoutingSchedule.pickerDate(.string("21:00"))!
+                toTimePicker?.dateValue = to ?? RoutingSchedule.pickerDate(.string("06:00"))!
 
                 var count = 0
                 i = 0
@@ -323,7 +381,10 @@ public final class OSIAutoroutingPreferencePanePref: NSPreferencePane, NSTableVi
                     i += 1
                 }
 
-                if count > 1 {
+                if count == 0 {
+                    // Never silently redirect an existing route to the first destination.
+                    serverPopup?.select(nil)
+                } else if count > 1 {
                     _ = HorosAlertPanel.runCritical(title: NSLocalizedString("Multiples Servers", comment: ""), message: String(format: NSLocalizedString("Warning, multiples destination servers have the same name: %@. Each destination should have a unique name.", comment: ""), objcFormatArgument(selectedRoute.value(forKey: "server"))), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
                 }
 
@@ -337,7 +398,15 @@ public final class OSIAutoroutingPreferencePanePref: NSPreferencePane, NSTableVi
     }
 
     @IBAction public func newRoute(_ sender: Any?) {
-        let server = (serversArray?.object(at: 0) as? NSDictionary)?.object(forKey: "Description")
+        // A node of Locations may have no name, which a route needs to find it.
+        let names = (serversArray ?? NSArray()).map { ($0 as? NSDictionary)?["Description"] as? String ?? "" }
+        guard let server = names.first(where: { !$0.isEmpty }) else {
+            let message = names.isEmpty
+                ? NSLocalizedString("No destination servers exist. Create at least one destination in the Locations preferences.", comment: "")
+                : NSLocalizedString("The servers in the Locations preferences have no name. Give a name to the destination there.", comment: "Routing preferences, Add new route: every node of the Locations pane has an empty Name")
+            _ = HorosAlertPanel.runCritical(title: NSLocalizedString("New Route", comment: ""), message: message, defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            return
+        }
         routesArray?.add(dictionaryWithObjectsAndKeys([
             ("new route", "name"), ("", "description"), ("(series.study.modality contains[c] \"CT\")", "filter"),
             (server, "server"), ("20", "failureRetry"), ("0", "filterType"), (NSNumber(value: false), "imagesOnly"), ("0", "scheduleType"),
@@ -350,14 +419,14 @@ public final class OSIAutoroutingPreferencePanePref: NSPreferencePane, NSTableVi
 
         self.editRoute(self)
 
-        OSIAutoroutingPreferencePanePref.newRouteMode = true
+        newRouteMode = true
     }
 
     @objc(deleteSelectedRow:)
     public func deleteSelectedRow(_ sender: Any?) {
         if objcTag(sender) == 0 {
-            routesArray?.removeObject(at: routesTable?.selectedRow ?? 0)
-            routesTable?.reloadData()
+            guard let row = routesTable?.selectedRow, row >= 0, row < (routesArray?.count ?? 0) else { return }
+            store(nil, replacing: routesArray?.object(at: row) as? NSDictionary, at: row)
         }
     }
 
@@ -388,8 +457,10 @@ public final class OSIAutoroutingPreferencePanePref: NSPreferencePane, NSTableVi
     }
 
     public func tableView(_ aTableView: NSTableView, setObjectValue anObject: Any?, for aTableColumn: NSTableColumn?, row rowIndex: Int) {
-        if aTableColumn?.identifier.rawValue == "activated" {
-            (routesArray?.object(at: rowIndex) as AnyObject?)?.setValue(anObject, forKey: aTableColumn!.identifier.rawValue)
+        if aTableColumn?.identifier.rawValue == "activated", rowIndex < (routesArray?.count ?? 0),
+           let former = routesArray?.object(at: rowIndex) as? NSDictionary, let route = former.mutableCopy() as? NSMutableDictionary {
+            route.setValue(anObject, forKey: "activated")
+            store(route, replacing: former, at: rowIndex)
         }
     }
 

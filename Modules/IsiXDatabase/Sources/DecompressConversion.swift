@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Foundation
+import IsiXContracts
 import IsiXPreferences
 
 // Compressing and decompressing files through the Decompress service, which
@@ -69,8 +70,9 @@ public enum DecompressConversion {
     public struct Summary: Equatable, Sendable {
         /// Every file was converted, or moved, as asked.
         public var succeeded = true
-        /// The service ended during a conversion; the files after it were not tried.
-        public var crashed = false
+        /// The service can be shared, so these requests still need an isolated retry.
+        public var interruptedFiles: [String] = []
+        public var crashed: Bool { !interruptedFiles.isEmpty }
         public init() {}
     }
 
@@ -81,11 +83,18 @@ public enum DecompressConversion {
                                                            DatabasePreferences.useJPEGColorSpace]
 
     /// The settings a conversion reads, from the application's preferences,
-    /// each as it is stored.
-    public static func settings(from defaults: any PreferenceStore) -> NSDictionary {
+    /// each as it is stored, but for the lists of compressions of a
+    /// conversion that brings its own.
+    public static func settings(from defaults: any PreferenceStore, compression: ConversionCompression = .preferences) -> NSDictionary {
         let settings = NSMutableDictionary()
         for key in settingsKeys {
             if let value = defaults.object(forKey: key.name) { settings[key.name] = value }
+        }
+        if compression == .losslessJPEG {
+            // A list of one row is every modality's (CompressionChoice).
+            let jpeg: [[String: Any]] = [["modality": "default", "compression": CompressionKind.jpeg, "quality": "0"]]
+            settings[DatabasePreferences.compressionSettings.name] = jpeg
+            settings[DatabasePreferences.compressionSettingsLowRes.name] = jpeg
         }
         return settings
     }
@@ -95,7 +104,7 @@ public enum DecompressConversion {
     /// archive is expanded instead. `moveIfUnreadable` (DecompressMoveIfFail)
     /// moves a file the service cannot read to the destination when
     /// compressing. Stops before the next file when `cancelled` says so, and
-    /// after a conversion the service did not survive.
+    /// after a failed decompression. Compression continues on a new connection.
     public static func run(_ files: [String], mode: Mode, destination: String?, settings: NSDictionary,
                            moveIfUnreadable: Bool, converter: DecompressConverting,
                            archiveBudget: ArchiveExpansionBudget = .imported,
@@ -130,14 +139,14 @@ public enum DecompressConversion {
                 summary.succeeded = false
             case .crashed:
                 summary.succeeded = false
-                summary.crashed = true
-                return summary
+                summary.interruptedFiles.append(file)
+                if mode != .compress { return summary }
             case .unchanged:
                 if destination != nil && !relocateDICOMFile(file, to: target) { summary.succeeded = false }
             case .unreadable:
                 summary.succeeded = false
                 if mode == .compress {
-                    if moveIfUnreadable {
+                    if destination != nil && moveIfUnreadable {
                         _ = relocateDICOMFile(file, to: target)
                     } else {
                         NSLog("compress : cannot read file: %@", file)
@@ -165,9 +174,13 @@ public enum DecompressConversion {
     /// the modality at the smaller of the rows and columns (CompressionChoice,
     /// the browser's choice too), unless that is none or the pixels are
     /// already compressed that way: JPEG lossless (process 14, first-order
-    /// prediction), JPEG-LS and JPEG 2000, each lossless at quality 0.
-    public static func targetSyntax(compress: Bool, settings: NSDictionary, modality: String?, rows: Int?, columns: Int?,
-                                    originalSyntax: String, pixelDataCompressed: Bool) -> (syntax: String, quality: Int32)? {
+    /// prediction), JPEG-LS and JPEG 2000, each lossless at quality 0. The
+    /// pixels of a PALETTE COLOR image are the numbers of the entries of its
+    /// table, whose neighbours can be any other colour: it is always
+    /// compressed without loss.
+    public static func targetSyntax(compress: Bool, settings: NSDictionary, modality: String?, photometricInterpretation: String?,
+                                    rows: Int?, columns: Int?, originalSyntax: String,
+                                    pixelDataCompressed: Bool) -> (syntax: String, quality: Int32)? {
         guard compress else { return (explicitLittleEndian, 0) }
         var resolution = 0
         for side in [rows, columns] {
@@ -178,7 +191,7 @@ public enum DecompressConversion {
                                               resolutionLimit: intValue(settings["CompressionResolutionLimit"]),
                                               settings: settings["CompressionSettings"] as? [Any],
                                               lowResolutionSettings: settings["CompressionSettingsLowRes"] as? [Any])
-        let quality = choice.quality ?? 0
+        let quality = photometricInterpretation == "PALETTE COLOR" ? 0 : choice.quality ?? 0
         let alreadyCompressed: Bool
         switch choice.compression {
         case CompressionKind.jpegLS: alreadyCompressed = [jpegLSLossless, jpegLSNearLossless].contains(originalSyntax)
@@ -245,6 +258,7 @@ public enum DecompressConversion {
                 placed = renameWithoutReplacing(temporary, destination)
             }
             guard let placed else { return .failed }
+            ImportedArchiveTracker.shared.moved(source, to: placed)
             reportRenamedDestination(placed, destination)
             if !inPlace && unlink(source) != 0 { return .failed }
             return .placed
@@ -273,18 +287,18 @@ public enum DecompressConversion {
 
     /// Renames `from` (beside the destination, on its volume) to the
     /// destination or, when that is taken, to the first free name beside it;
-    /// where it went, or nil with errno set. A file system without exclusive
-    /// rename gets a check before the rename instead.
+    /// where it went, or nil with errno set.
     static func renameWithoutReplacing(_ from: String, _ destination: String) -> String? {
+        // Whole when the incoming folder gets it: the scan need not wait to see it at rest.
+        IncomingArrivals.shared.published(from)
         for attempt in 0..<1000 {
             let candidate = freeNameCandidate(destination, attempt: attempt)
-            if renamex_np(from, candidate, UInt32(RENAME_EXCL)) == 0 { return candidate }
-            if errno == EEXIST { continue }
-            if errno != ENOTSUP && errno != EINVAL { return nil }
-            var existing = stat()
-            if lstat(candidate, &existing) == 0 { continue }
-            if rename(from, candidate) == 0 { return candidate }
-            return nil
+            let code = VolumeRename.system.withoutReplacing(from, candidate)
+            if code == 0 { return candidate }
+            guard code == EEXIST else {
+                errno = code
+                return nil
+            }
         }
         errno = EEXIST
         return nil
@@ -330,7 +344,9 @@ public enum DecompressConversion {
                   (source as NSString).lastPathComponent, (destination as NSString).deletingLastPathComponent)
             return .notExpandedForNow
         }
-        defer { try? manager.removeItem(atPath: staging) }
+        // Unless the archive could not be put back, and is only there.
+        var keepsStaging = false
+        defer { if !keepsStaging { try? manager.removeItem(atPath: staging) } }
 
         let output = (staging as NSString).appendingPathComponent("contents")
         let status: Int32
@@ -361,19 +377,30 @@ public enum DecompressConversion {
         // importer had not yet taken. Only the archive itself, expanded where
         // it is, is replaced by its contents.
         let inPlace = (source as NSString).standardizingPath == (destination as NSString).standardizingPath
+        // Listed before the import folder has them and the scan takes them away.
+        let tracker = ImportedArchiveTracker.shared
+        let contents = tracker.follows(source) ? ImportedArchiveTracker.contents(of: output) : []
         var placed: String?
         if !inPlace {
             placed = renameWithoutReplacing(output, destination)
-        } else if renamex_np(output, destination, UInt32(RENAME_SWAP)) == 0 {
-            placed = destination
+        } else {
+            switch VolumeRename.system.exchange(output, with: destination) {
+            case .exchanged: placed = destination
+            case .unchanged(let code): errno = code
+            case .displaced(let original, let code):
+                keepsStaging = true
+                NSLog("---- decompress: %@ could not be put back: it is now %@", (source as NSString).lastPathComponent, original)
+                errno = code
+            }
         }
         guard let placed else {
             NSLog("---- decompress: %@ was expanded but its contents could not be put in place: %s",
                   (source as NSString).lastPathComponent, strerror(errno))
             return .notExpandedForNow
         }
-        reportRenamedDestination(placed, destination)
         registry.record(share, expandedInto: placed)
+        tracker.expanded(source, to: contents, in: placed)
+        reportRenamedDestination(placed, destination)
         if inPlace { return .extracted }
         if (try? manager.removeItem(atPath: source)) != nil { return .extracted }
         NSLog("---- decompress: %@ was expanded but the archive itself could not be removed", (source as NSString).lastPathComponent)
@@ -400,6 +427,7 @@ public enum DecompressConversion {
                   (source as NSString).lastPathComponent)
             return false
         }
+        ImportedArchiveTracker.shared.moved(source, to: handBack)
         NSLog("---- decompress: %@ handed back as %@ so the import folder can report it",
               (source as NSString).lastPathComponent, (handBack as NSString).lastPathComponent)
         return true
@@ -420,6 +448,7 @@ public enum DecompressConversion {
             let candidate = freeNameCandidate(destination, attempt: attempt)
             do {
                 try FileManager.default.moveItem(atPath: source, toPath: candidate)
+                ImportedArchiveTracker.shared.moved(source, to: candidate)
                 NSLog("---- decompress: %@ put back as %@ for another attempt once there is room for it",
                       (source as NSString).lastPathComponent, (candidate as NSString).lastPathComponent)
                 return true
@@ -449,6 +478,7 @@ public enum DecompressConversion {
         let temporary = (staging as NSString).appendingPathComponent("file")
         guard (try? manager.copyItem(atPath: source, toPath: temporary)) != nil,
               let placed = renameWithoutReplacing(temporary, destination) else { return false }
+        ImportedArchiveTracker.shared.moved(source, to: placed)
         reportRenamedDestination(placed, destination)
         return (try? manager.removeItem(atPath: source)) != nil
     }
@@ -528,5 +558,11 @@ public final class DecompressConversionTask: CompressionHelperProcess, @unchecke
         lock.lock()
         defer { lock.unlock() }
         return summary.crashed && !cancelled
+    }
+
+    public var interruptedFiles: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return summary.interruptedFiles
     }
 }

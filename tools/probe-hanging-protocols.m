@@ -11,8 +11,10 @@
 //   probe-hanging-protocols check [pane.dylib]
 //       JSON: isolation of the edited copy from the stored value, mutability of every
 //       nested container, the value written back, type preservation, a stored value
-//       that is not a dictionary (a string, an array), no value at all, and memory
-//       retained over 500 visits to the pane
+//       that is not a dictionary (a string, an array), no value at all, the windows of
+//       the protocols and their tags in the WL/WW menu, also when a preset is made or
+//       removed in the pane or in a viewer, and memory retained over 500
+//       visits to the pane
 //   probe-hanging-protocols time <visits> [pane.dylib]
 //       JSON: {"select_small_us": [...], "unselect_small_us": [...], "select_large_us": [...],
 //       "unselect_large_us": [...]}, one per visit, alternating the registered protocols'
@@ -80,6 +82,12 @@
 
 static ProbeDefaults *defaults;
 static id standardDefaults(id self, SEL _cmd) { return defaults; }
+
+@interface NSObject (HangingPane)
+- (void)newHangingProtocol:(id)sender;
+- (void)endNameWLWW:(id)sender;
+- (void)deleteWLWW:(NSWindow *)sheet returnCode:(int)returnCode contextInfo:(void *)contextInfo;
+@end
 
 // --- helpers -------------------------------------------------------------------------------
 static NSData *plist(id object) {
@@ -186,6 +194,164 @@ static NSDictionary *visit(NSString *label, id stored, id registered, void (^edi
     return result;
 }
 
+// --- the windows of the protocols ----------------------------------------------------------
+static NSMutableDictionary *windowProtocol(NSString *name, float wl, float ww) {
+    return [[@{@"Study Description": name, @"WindowsTiling": @0, @"ImageTiling": @0, @"WL": @(wl), @"WW": @(ww)} mutableCopy] autorelease];
+}
+
+static NSString *window(NSDictionary *protocol) {
+    return [NSString stringWithFormat:@"%g/%g", [protocol[@"WL"] floatValue], [protocol[@"WW"] floatValue]];
+}
+
+// {modality: [window, ...]} of the stored protocols.
+static NSDictionary *storedWindows(void) {
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    NSDictionary *stored = defaults.stored[@"HANGINGPROTOCOLS"];
+    for (NSString *modality in stored) {
+        NSMutableArray *list = result[modality] = [NSMutableArray array];
+        for (NSDictionary *protocol in stored[modality]) [list addObject:window(protocol)];
+    }
+    return result;
+}
+
+static NSArray *tags(id pane, NSString *modality) {
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSDictionary *protocol in edited(pane)[modality]) [result addObject:protocol[@"WLWW"] ?: [NSNull null]];
+    return result;
+}
+
+static id ivarOf(id object, const char *name) {
+    return object_getIvar(object, class_getInstanceVariable([object class], name));
+}
+
+static NSDictionary *factoryPresets(void) {
+    return @{@"CT - Abdomen": @[@40, @350], @"CT - Bone": @[@300, @1500], @"CT - Brain": @[@50, @100],
+             @"CT - Bone Lung": @[@(-300), @700], @"CT - Pulmonary": @[@(-500), @1400]};
+}
+
+// A pane with these protocols and presets, and the array controller of the nib.
+static id windowPane(NSDictionary *protocols) {
+    [defaults.stored removeAllObjects];
+    [defaults.registered removeAllObjects];
+    defaults.stored[@"HANGINGPROTOCOLS"] = storedForm(protocols);
+    defaults.stored[@"WLWW3"] = storedForm(factoryPresets());
+    id pane = newPane();
+    NSArrayController *controller = [NSArrayController new];
+    [controller bind:@"contentArray" toObject:pane withKeyPath:@"currentHangingProtocol" options:nil];
+    [pane setValue:controller forKey:@"arrayController"];
+    [pane willSelect];
+    return pane;
+}
+
+// The array controller observes the pane.
+static void releaseWindowPane(id pane) {
+    NSArrayController *controller = [pane valueForKey:@"arrayController"];
+    [controller unbind:@"contentArray"];
+    [pane setValue:nil forKey:@"arrayController"];
+    [controller release];
+    [pane release];
+}
+
+// Protocols whose window is a preset's, no preset's, the default and full dynamic.
+static NSDictionary *windowsKept(void) {
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    id pane = windowPane(@{@"CR": @[windowProtocol(@"Default", 0, 0)],
+                           @"CT": @[windowProtocol(@"Default", -600, 1600), windowProtocol(@"none", 0, 0),
+                                    windowProtocol(@"full", 1, 1), windowProtocol(@"chest", -500, 1400)]});
+    // Looking at a modality is no edit, also where the row selected is on «Other».
+    [pane setValue:@"CT" forKey:@"modalityForHangingProtocols"];
+    result[@"selected"] = [[[[pane valueForKey:@"arrayController"] selectedObjects] firstObject] valueForKey:@"Study Description"] ?: [NSNull null];
+    result[@"asked_on_showing"] = @(ivarOf(pane, "currentWLWWProtocol") != nil);
+    [pane newHangingProtocol:nil];
+    result[@"asked_on_adding"] = @(ivarOf(pane, "currentWLWWProtocol") != nil);
+    [edited(pane)[@"CT"] removeLastObject];
+    result[@"tags"] = tags(pane, @"CT");
+    [pane willUnselect];
+    result[@"left"] = storedWindows();
+
+    // «Other» chosen for a protocol, and its sheet cancelled; «Default WL & WW» chosen.
+    [pane willSelect];
+    [pane setValue:@"CT" forKey:@"modalityForHangingProtocols"];
+    NSArray *ct = edited(pane)[@"CT"];
+    [[pane valueForKey:@"arrayController"] setSelectionIndex:3];
+    [ct[3] setValue:@0 forKey:@"WLWW"];
+    result[@"asked_on_other"] = @(ivarOf(pane, "currentWLWWProtocol") == ct[3]);
+    [pane endNameWLWW:nil];
+    [[pane valueForKey:@"arrayController"] setSelectionIndex:0];
+    [ct[0] setValue:@100 forKey:@"WLWW"];
+    [pane willUnselect];
+    result[@"cancelled"] = storedWindows();
+    releaseWindowPane(pane);
+    return result;
+}
+
+// {modality: [title of the item the menu shows, ...]}.
+static NSDictionary *shownItems(id pane) {
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    NSMenu *menu = [pane valueForKey:@"WLWWPopup"];
+    for (NSString *modality in edited(pane)) {
+        NSMutableArray *list = result[modality] = [NSMutableArray array];
+        for (NSNumber *tag in tags(pane, modality)) [list addObject:[menu itemWithTag:tag.integerValue].title ?: @"none"];
+    }
+    return result;
+}
+
+static id presetPane(void) {
+    id pane = windowPane(@{@"CR": @[windowProtocol(@"Default", 0, 0)],
+                           @"CT": @[windowProtocol(@"Default", 0, 0), windowProtocol(@"chest", -500, 1400),
+                                    windowProtocol(@"head", 50, 100), windowProtocol(@"own", -600, 1600)],
+                           @"PT": @[windowProtocol(@"Default", 1, 1), windowProtocol(@"body", 40, 350),
+                                    windowProtocol(@"head", 50, 100)]});
+    [pane setValue:[[NSMenu new] autorelease] forKey:@"WLWWPopup"];
+    [pane performSelector:@selector(buildWLWWMenu)];
+    [pane setValue:@"CT" forKey:@"modalityForHangingProtocols"];
+    return pane;
+}
+
+static void setPreset(NSString *name, NSArray *window) {
+    NSMutableDictionary *presets = [[defaults.stored[@"WLWW3"] mutableCopy] autorelease];
+    presets[name] = window;
+    defaults.stored[@"WLWW3"] = storedForm(presets);
+}
+
+// The presets change with the pane open: in its sheets, and in a viewer.
+static NSDictionary *presetsChanged(void) {
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    NSButton *ok = [[NSButton new] autorelease];
+    ok.tag = 1;
+
+    id pane = presetPane();
+    [edited(pane)[@"CT"][0] setValue:@0 forKey:@"WLWW"]; // the row selected, which asks for a window
+    [pane setValue:@300 forKey:@"WLnew"];
+    [pane setValue:@600 forKey:@"WWnew"];
+    [pane setValue:@"Angio" forKey:@"WLWWNewName"];
+    [pane endNameWLWW:ok];
+    result[@"created_shown"] = shownItems(pane);
+    [pane deleteWLWW:nil returnCode:1 contextInfo:[@"CT - Abdomen" retain]];
+    result[@"removed_shown"] = shownItems(pane);
+    result[@"asked"] = @(ivarOf(pane, "currentWLWWProtocol") != nil);
+    [pane willUnselect];
+    result[@"left"] = storedWindows();
+    releaseWindowPane(pane);
+
+    // A viewer tells the pane, or the news does not come before it is left.
+    for (int told = 0; told < 2; told++) {
+        pane = presetPane();
+        setPreset(@"Angio", @[@300, @600]);
+        setPreset(@"CT - Brain", told ? nil : @[@35, @80]);
+        if (told) [[NSNotificationCenter defaultCenter] postNotificationName:NSUserDefaultsDidChangeNotification object:nil];
+        if (told) result[@"viewer_shown"] = shownItems(pane);
+        [pane willUnselect];
+        result[told ? @"viewer_left" : @"viewer_untold_left"] = storedWindows();
+        // The next visit lists the presets there are.
+        [pane willSelect];
+        if (told) result[@"viewer_next"] = shownItems(pane);
+        [pane willUnselect];
+        releaseWindowPane(pane);
+    }
+    return result;
+}
+
 static size_t inUse(void) {
     malloc_statistics_t statistics;
     malloc_zone_statistics(NULL, &statistics);
@@ -231,7 +397,8 @@ int main(int argc, char **argv) {
             malloc_zone_pressure_relief(NULL, 0);
             size_t after = inUse();
             [pane release];
-            NSDictionary *output = @{@"cases": cases, @"visits": @500,
+            NSDictionary *output = @{@"cases": cases, @"visits": @500, @"windows": windowsKept(),
+                                     @"presets": presetsChanged(),
                                      @"retained_bytes_per_visit": @(((double)after - (double)before) / 500.0)};
             NSData *json = [NSJSONSerialization dataWithJSONObject:output options:0 error:NULL];
             fwrite(json.bytes, 1, json.length, stdout);

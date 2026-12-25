@@ -65,9 +65,9 @@ import IsiXVolumeRendering
     return cPixelCount(Double(value))
 }
 
-/// `(int) a.x == (int) b.x && (float) a.y == (float) b.y`, the test the editor
-/// uses everywhere to find the selected point.
-@inline(__always) private func sameEditorPoint(_ a: NSPoint, _ b: NSPoint) -> Bool {
+/// `(int) a.x == (int) b.x && (float) a.y == (float) b.y`: whether the selected
+/// position, in the view, is that of a curve's square.
+@inline(__always) private func sameSquare(_ a: NSPoint, _ b: NSPoint) -> Bool {
     return cInt(Double(a.x)) == cInt(Double(b.x)) && Float(a.y) == Float(b.y)
 }
 
@@ -106,6 +106,8 @@ public final class CLUTOpacityView: NSView {
     /// Hounsfield units bounds.
     private var HUmin: Float = -100000.0
     private var HUmax: Float = 100000.0
+    /// How close a curve's points may stand, from the range of the series, which the histogram's simplification does not change.
+    private var scale = CLUTEditorScale(minimum: -100000, maximum: 100000)
     private var selectedPoint = NSPoint(x: 0.0, y: -1.0)
     /// The index of the selected curve, -1 for none. It follows its curve
     /// when curves are inserted, removed or moved.
@@ -333,6 +335,7 @@ public final class CLUTOpacityView: NSView {
 
         HUmin = min
         HUmax = max
+        scale = CLUTEditorScale(minimum: Double(min), maximum: Double(max))
     }
 
     @objc public func callComputeHistogram() {
@@ -432,7 +435,7 @@ public final class CLUTOpacityView: NSView {
 
         if maxBin < histogramSize - 2 {
             if newHUmax >= HUmax { return }
-            setHUmin(HUmin, HUmax: newHUmax)
+            HUmax = max(newHUmax, HUmin + 1)
             computeHistogram()
         }
     }
@@ -659,7 +662,7 @@ public final class CLUTOpacityView: NSView {
                 let pt = point(aCurve, j)
                 var selected = false
                 if isAnyPointSelected() {
-                    if sameEditorPoint(selectedPoint, pt) {
+                    if samePoint(selectedPoint, pt) {
                         selected = true
                     }
                 }
@@ -1009,28 +1012,23 @@ public final class CLUTOpacityView: NSView {
 
     @objc(legalizePoint:inCurve:atIndex:)
     public func legalizePoint(_ point: NSPoint, inCurve aCurve: NSArray, at j: Int32) -> NSPoint {
-        var point = point
-        if point.y < 0.0 { point.y = 0.0 }
-        if point.y >= 0.999 { point.y = 0.999 }
-
-        if j > 0 {
-            let previous = self.point(aCurve, Int(j) - 1)
-            if point.x <= previous.x + 10 { point.x = previous.x + 10 }
-        }
-        if Int(j) < aCurve.count - 1 {
-            let next = self.point(aCurve, Int(j) + 1)
-            if point.x >= next.x - 10 { point.x = next.x - 10 }
-        }
-
-        return point
+        let previous = j > 0 ? Double(self.point(aCurve, Int(j) - 1).x) : nil
+        let next = Int(j) < aCurve.count - 1 ? Double(self.point(aCurve, Int(j) + 1).x) : nil
+        return NSPoint(x: scale.value(Double(point.x), after: previous, before: next), y: min(max(point.y, 0), 0.999))
     }
+
+    /// Whether two points of the curves are one, as the selected point is found.
+    private func samePoint(_ a: NSPoint, _ b: NSPoint) -> Bool { scale.isSameValue(Double(a.x), Double(b.x)) && Float(a.y) == Float(b.y) }
+
+    /// A label's format, with decimals when the editor shows a small range.
+    func labelFormat(_ format: String) -> String { CLUTEditorScale.labelFormat(format, range: Double(HUmax - HUmin)) }
 
     @objc(drawPointLabelAtPosition:)
     public func drawPointLabel(atPosition pt: NSPoint) {
         let attrsDictionary: [NSAttributedString.Key: Any] = [.foregroundColor: textLabelColor]
 
-        let label = NSAttributedString(string: String(format: NSLocalizedString("value : %.0f\nalpha : %1.3f", comment: "don't translate the 'backslash n' before 'alpha', it is a new line symbol!"), Double(pt.x), Double(pt.y * pt.y)), attributes: attrsDictionary)
-        let labelValue = NSAttributedString(string: String(format: NSLocalizedString("value : %.0f", comment: ""), Double(pt.x)), attributes: attrsDictionary)
+        let label = NSAttributedString(string: String(format: labelFormat(NSLocalizedString("value : %.0f\nalpha : %1.3f", comment: "don't translate the 'backslash n' before 'alpha', it is a new line symbol!")), Double(pt.x), Double(pt.y * pt.y)), attributes: attrsDictionary)
+        let labelValue = NSAttributedString(string: String(format: labelFormat(NSLocalizedString("value : %.0f", comment: "")), Double(pt.x)), attributes: attrsDictionary)
         let labelAlpha = NSAttributedString(string: String(format: NSLocalizedString("alpha : %1.3f", comment: ""), Double(pt.y * pt.y)), attributes: attrsDictionary)
 
         let transform = self.transform()
@@ -1335,7 +1333,7 @@ public final class CLUTOpacityView: NSView {
                 if !alternate {
                     for j in 0..<aCurve.count {
                         let pt = point(aCurve, j)
-                        if sameEditorPoint(pt, selectedPoint) {
+                        if samePoint(pt, selectedPoint) {
                             var newPoint = transformView2Coordinate.transform(convert(theEvent.locationInWindow, from: nil))
                             newPoint = legalizePoint(newPoint, inCurve: aCurve, at: Int32(j))
                             replacePoint(at: Int32(j), inCurveAt: ci, with: newPoint)
@@ -1348,8 +1346,8 @@ public final class CLUTOpacityView: NSView {
                 } else {
                     firstPoint = point(aCurve, 0)
                     lastPoint = point(aCurve, n - 1)
-                    let firstPointSelected = sameEditorPoint(firstPoint, selectedPoint)
-                    let lastPointSelected = sameEditorPoint(lastPoint, selectedPoint)
+                    let firstPointSelected = samePoint(firstPoint, selectedPoint)
+                    let lastPointSelected = samePoint(lastPoint, selectedPoint)
                     firstPoint = transformCoordinate2View.transform(firstPoint)
                     lastPoint = transformCoordinate2View.transform(lastPoint)
                     if firstPointSelected || lastPointSelected {
@@ -1385,7 +1383,7 @@ public final class CLUTOpacityView: NSView {
                 }
 
                 var controlPoint = controlPointForCurve(at: ci)
-                if sameEditorPoint(controlPoint, selectedPoint) {
+                if sameSquare(controlPoint, selectedPoint) {
                     let shiftX = Float(theEvent.deltaX)
                     var shiftY = Float(theEvent.deltaY)
 
@@ -1489,7 +1487,7 @@ public final class CLUTOpacityView: NSView {
         transformView2Coordinate.invert()
         let location = transformView2Coordinate.transform(mousePositionInView)
 
-        setCursorLabelWithText(String(format: "x: %d", cInt(Double(location.x))))
+        setCursorLabelWithText(CLUTEditorScale.cursorLabel(at: Double(location.x), range: Double(HUmax - HUmin)))
 
         mousePositionX = Float(location.x)
         updateView()
@@ -1592,7 +1590,7 @@ public final class CLUTOpacityView: NSView {
     /// The curve of the selected point and the point's index in it; nil for none.
     private func selectedPointIndexes() -> (curve: Int32, point: Int32)? {
         for i in 0..<curves.count {
-            if let j = (0..<curve(i).count).first(where: { sameEditorPoint(selectedPoint, point(curve(i), $0)) }) {
+            if let j = (0..<curve(i).count).first(where: { samePoint(selectedPoint, point(curve(i), $0)) }) {
                 return (Int32(truncatingIfNeeded: i), Int32(truncatingIfNeeded: j))
             }
         }
@@ -1796,7 +1794,7 @@ public final class CLUTOpacityView: NSView {
                     let aCurve = curve(i)
                     for j in 0..<aCurve.count {
                         let pt = point(aCurve, j)
-                        if sameEditorPoint(selectedPoint, pt) {
+                        if samePoint(selectedPoint, pt) {
                             // Compatibility: osirixCLUTOpacityPointColor readers expect typedstreams.
                             guard let colorData = try? HistoricalArchive.archivedData(withRootObject: colors(i).object(at: j)) else { return }
                             let pasteboard = NSPasteboard.general
@@ -1833,7 +1831,7 @@ public final class CLUTOpacityView: NSView {
                 selectedCurve = aCurve
             }
 
-            let shift: Float = 20
+            let shift = Float(2 * scale.pointSpacing)
             let delta = Float(Double(point(selectedCurve, 0).x) - Double(point(aCurve, 0).x) + Double(shift))
 
             let aNewCurve = NSMutableArray(capacity: aCurve.count)
@@ -1852,7 +1850,7 @@ public final class CLUTOpacityView: NSView {
                     let aCurve = curve(i)
                     for j in 0..<aCurve.count {
                         let pt = point(aCurve, j)
-                        if sameEditorPoint(selectedPoint, pt) {
+                        if samePoint(selectedPoint, pt) {
                             let colorData = pasteboard.data(forType: type!)
                             let color = RestrictedUnarchiver.unarchiveObjectOrNil(with: colorData,
                                                                                   allowedClassNames: RestrictedUnarchiver.colorClassNames) as? NSColor
@@ -1876,7 +1874,7 @@ public final class CLUTOpacityView: NSView {
                     let aCurve = curve(i)
                     for j in 0..<aCurve.count {
                         let pt = point(aCurve, j)
-                        if sameEditorPoint(selectedPoint, pt) {
+                        if samePoint(selectedPoint, pt) {
                             if aCurve.count <= 3 {
                                 deleteCurveAtIndex(Int32(truncatingIfNeeded: i))
                             } else {
@@ -1950,10 +1948,7 @@ public final class CLUTOpacityView: NSView {
     @objc(save:)
     @IBAction public func save(_ sender: Any?) {
         if ((sender as AnyObject?)?.tag ?? 0) == 1 {
-            if let name = clutSavedName?.stringValue, (name as NSString).length > 0 {
-                saveWithName(name)
-                chooseNameAndSaveWindow?.orderOutAndEndSheet()
-            }
+            if let name = clutSavedName?.stringValue, !name.isEmpty { saveFromSheet(as: name) }
         } else {
             chooseNameAndSaveWindow?.orderOutAndEndSheet()
         }
@@ -1961,21 +1956,13 @@ public final class CLUTOpacityView: NSView {
 
     @objc(saveWithName:)
     public func saveWithName(_ name: String) {
-        let clut = NSMutableDictionary(capacity: 2)
-        clut.setObject(convertCurvesForPlist(), forKey: "curves" as NSString)
-        clut.setObject(convertPointColorsForPlist(), forKey: "colors" as NSString)
+        do { try saveCLUT(as: name) } catch { NSLog("The 16-bit CLUT %@ was not saved: %@", name, error.localizedDescription) }
+    }
 
-        if var path = OSIWindowController.browserWindowGraph(serving: vrView)?.database?.clutsDirPath() {
-            var isDir: ObjCBool = true
-            if !FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue {
-                try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true, attributes: nil)
-            }
-
-            if let fileName = (name as NSString).appendingPathExtension("plist") {
-                path = (path as NSString).appendingPathComponent(fileName)
-                clut.write(toFile: path, atomically: true)
-            }
-        }
+    /// Saves the curves and names them in the menu, which keeps the name it has when they are not saved.
+    func saveCLUT(as name: String) throws {
+        guard let folder = savedCLUTFolder else { throw CocoaError(.fileNoSuchFile) }
+        try folder.save(["curves": convertCurvesForPlist(), "colors": convertPointColorsForPlist()], named: name)
         NotificationCenter.default.post(name: NSNotification.Name.OsirixUpdateCLUTMenu, object: name, userInfo: nil)
         volumeView?.controller()?.setCurCLUTMenu(name)
     }
@@ -2173,37 +2160,14 @@ public final class CLUTOpacityView: NSView {
         if curves.count == 0 { return }
 
         let theCurve = mutableCurve(windowingCurveIndex()), n = windowedCount(windowingCurveIndex())
-        let firstPoint = point(theCurve, 0)
-        let lastPoint = point(theCurve, n - 1)
-        let half = Float(Double(lastPoint.x - firstPoint.x) / 2.0)
-        let middle = Float(Double(firstPoint.x) + Double(half))
-
-        // wl
-        let shiftWL: Float = wl - middle
-
-        //ww
-        let shiftWW = Float(Double(firstPoint.x) + Double(shiftWL) - (Double(wl) - 0.5 * Double(ww)))
-
-        var pt: NSPoint
-        var factor: Float = 1.0
-        for i in 0..<n {
-            pt = point(theCurve, i)
-            factor = Float(abs(Double(pt.x) - Double(middle)) / Double(half))
-            if factor < 0.0 { factor = 0.0 }
-            pt.x += CGFloat(shiftWL)
-            if Double(i) < Double(n) / 2.0 {
-                pt.x -= CGFloat(shiftWW * factor)
-            } else {
-                pt.x += CGFloat(shiftWW * factor)
-            }
-            pt = legalizePoint(pt, inCurve: theCurve, at: Int32(i))
-            theCurve.replaceObject(at: i, with: NSValue(point: pt))
+        // All the points at once: one moved while its neighbours are still where they were would stop at them.
+        let values = scale.windowed((0..<n).map { Double(point(theCurve, $0).x) }, level: Double(wl), width: Double(ww))
+        for (i, x) in values.enumerated() {
+            theCurve.replaceObject(at: i, with: NSValue(point: NSPoint(x: x, y: min(max(point(theCurve, i).y, 0), 0.999))))
         }
-
-        for i in 0..<theCurve.count {
-            pt = point(theCurve, i)
-            pt = legalizePoint(pt, inCurve: theCurve, at: Int32(i))
-            theCurve.replaceObject(at: i, with: NSValue(point: pt))
+        // An open end stays where it is, or gives way to a window that reaches it.
+        if n < theCurve.count {
+            theCurve.replaceObject(at: n, with: NSValue(point: legalizePoint(point(theCurve, n), inCurve: theCurve, at: Int32(n))))
         }
         nothingChanged = false
         clutChanged = true

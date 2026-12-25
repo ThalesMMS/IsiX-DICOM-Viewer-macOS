@@ -78,17 +78,8 @@ def running_development_pids(app: Path = DEVELOPMENT_APP) -> list[int]:
 
 
 def stop_pid(pid: int, timeout: float = 20.0) -> None:
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
+    if development_process.terminate(pid, timeout):
         return
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
-        time.sleep(0.2)
     try:
         os.kill(pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -112,8 +103,15 @@ def launch(test_root: Path, log: Path, extra_arguments: list[str] = (), app: Pat
 
 
 def stop(process: subprocess.Popen, timeout: float = 20.0) -> int | None:
-    if process.poll() is None:
-        stop_pid(process.pid, timeout)
+    # A direct child answers kill(pid, 0) even after exiting until its
+    # parent collects the status. Wait on our handle during the grace period.
+    if process.poll() is not None:
+        return process.returncode
+    process.terminate()
+    try:
+        return process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
     try:
         return process.wait(timeout=5)
     except subprocess.TimeoutExpired:

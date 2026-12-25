@@ -114,13 +114,13 @@ public extension BezierCore {
         var start = cursor.next().endpoint
         var end = cursor.next().endpoint
         var previousSegment = end - start
-        var normal = Self.startNormal(initialNormal, along: previousSegment)
+        var normal = Self.startNormal(initialNormal, along: previousSegment.normalized)
         while !cursor.isAtEnd {
             start = end
             end = cursor.next().endpoint
             let segment = end - start
             normal = normal.bent(from: previousSegment, to: segment)
-            normal = (normal - normal.projected(onto: segment)).normalized
+            normal = (normal - normal.projected(onto: segment.normalized)).normalized
             previousSegment = segment
         }
         return normal

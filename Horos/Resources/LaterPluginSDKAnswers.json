@@ -1467,6 +1467,8 @@
   "DCMView": {
    "answered": {
     "-arrayOfROIsNames": "@@:",
+    "-roiGetInfo:": "v@:@",
+    "-roiHistogram:": "v@:@",
     "-roisWithName:": "@@:@",
     "-setWLWW::saveChanges:": "v@:ffB",
     "-syncOnLocationImpossible": "B@:",
@@ -1885,8 +1887,6 @@
     "-roiDeleteAll": "v@:",
     "-roiEdit3DROISettings:": "v@:@",
     "-roiExportMetaData:": "v@:@",
-    "-roiGetInfo:": "v@:@",
-    "-roiHistogram:": "v@:@",
     "-roiIntDeleteAllROIsWithSameName:": "v@:@",
     "-roiSaveCurrent:": "v@:@",
     "-roiXYPlot:": "v@:@",
@@ -1964,8 +1964,7 @@
     "+getMovieMetaInformationsForPath:withNumberOfFrames:": "@@:@B",
     "+getMovieMetaInformationsForPath:withNumberOfFrames:imageAtFrame:": "@@:@Bf",
     "-setBitmapImageRep:": "q@:@",
-    "-setPixelData:samplesPerPixel:bitsPerSample:width:height:alphaLast:": "q@:*iiqqB",
-    "-setSourceDicomImage:": "v@:@"
+    "-setPixelData:samplesPerPixel:bitsPerSample:width:height:alphaLast:": "q@:*iiqqB"
    }
   },
   "DICOMTLS": {
@@ -2226,7 +2225,6 @@
     "+excludedFileExtensions": "@@:",
     "+getDicomDataForGroup:element:forDcmFileFormat:": "@@:ii^v",
     "+getDicomDataForGroup:element:forFile:": "@@:ii@",
-    "+getDicomFieldForGroup:element:forFile:": "@@:ii@",
     "+getPixelDataForFrame:forFile:": "@@:i@",
     "+getTransferSyntaxForFile:": "@@:@",
     "+getVRForElement:group:": "S@:SS",

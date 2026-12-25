@@ -85,6 +85,18 @@ public struct IsiXImageGeometry: Hashable, Sendable {
         self.sliceLocation = sliceLocation
     }
 
+    /// Whether an image lies where `other` does: its first pixel within a
+    /// hundredth of a millimetre, its directions within rounding. The slice
+    /// interval is left out: the application measures it again when it opens
+    /// a reconstruction, on images that did not move.
+    func liesWhere(_ other: IsiXImageGeometry) -> Bool {
+        func near(_ a: IsiXVector3, _ b: IsiXVector3, _ tolerance: Double) -> Bool {
+            abs(a.x - b.x) <= tolerance && abs(a.y - b.y) <= tolerance && abs(a.z - b.z) <= tolerance
+        }
+        return near(imagePosition, other.imagePosition, 0.01) && near(rowDirection, other.rowDirection, 1e-4)
+            && near(columnDirection, other.columnDirection, 1e-4)
+    }
+
     /// Image Orientation (Patient): the row direction, then the column direction.
     public var imageOrientation: [Double] {
         [rowDirection.x, rowDirection.y, rowDirection.z, columnDirection.x, columnDirection.y, columnDirection.z]
@@ -293,6 +305,17 @@ public struct IsiXDerivedImage: Sendable, Equatable {
     }
 }
 
+/// The unit of the values of a series a plugin computed. Needs the
+/// `viewer.unit` capability.
+public enum IsiXValueUnit: Hashable, Sendable {
+    /// The unit of the images it was computed from: a filter or a resampling
+    /// of a CT still has Hounsfield units, and the application goes on
+    /// offering what it offers for them.
+    case source
+    /// Another unit, as the application writes it after a value: "ml/100 ml/min".
+    case named(String)
+}
+
 /// A series a plugin computed, to show in a new viewer with
 /// `IsiXViewer.openDerivedSeries(_:)`. Nothing is written to disk or to the
 /// database: the series lives in the new viewer's memory.
@@ -301,6 +324,17 @@ public struct IsiXDerivedSeries: Sendable, Equatable {
     public var images: [IsiXDerivedImage]
     /// The window level to show; the application chooses one from the pixels when nil.
     public var windowLevel: IsiXWindowLevel?
+    /// Where the source image of each of `images` lay when the plugin read
+    /// it, in the same order. With it, `openDerivedSeries(_:)` throws
+    /// `staleImage` when a source image lies elsewhere now. Needs the
+    /// `viewer.source` capability.
+    public var sourceGeometry: [IsiXImageGeometry]?
+    /// The unit of the values, which the labels of the ROIs, the value under
+    /// the mouse and the statistics are written with. Nil, for a ratio or an
+    /// index, writes the values alone: never in the unit of the source
+    /// images, as HU or SUV, which the application cannot know they kept.
+    /// Needs the `viewer.unit` capability.
+    public var valueUnit: IsiXValueUnit?
 
     public init(images: [IsiXDerivedImage], windowLevel: IsiXWindowLevel? = nil) {
         self.images = images

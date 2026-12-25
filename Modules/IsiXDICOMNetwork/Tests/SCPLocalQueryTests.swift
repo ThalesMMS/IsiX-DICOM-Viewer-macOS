@@ -174,10 +174,54 @@ struct SCPLocalQueryTests {
         // A date range: from day 140 up to the end of day 200.
         #expect(try uids(.study, [Self.element(.studyDate, "140-200")], keys: [.studyInstanceUID]) == ["1.1", "1.3"])
         #expect(try uids(.study, [Self.element(.studyDate, "-155")], keys: [.studyInstanceUID]) == ["1.1"])
-        // A list of Series Instance UIDs matches each of them.
+        // A repeated UID yields a single match. Prefixes and unrelated UIDs add nothing.
+        #expect(try uids(.study, [Self.element(.studyInstanceUID, "1.1\\1.3\\1.1\\1.4\\9.9")],
+                         keys: [.studyInstanceUID]) == ["1.1", "1.3"])
+        #expect(try uids(.study, [Self.element(.studyInstanceUID, "1\\1.10")], keys: [.studyInstanceUID]) == [])
+        #expect(try uids(.study, [Self.element(.studyInstanceUID, "1.3")], keys: [.studyInstanceUID]) == ["1.3"])
         #expect(try uids(.series, [Self.element(.seriesInstanceUID, "1.1.1\\1.1.3")], keys: [.seriesInstanceUID]) == ["1.1.1", "1.1.3"])
         // The maximum count stops the studies.
         #expect(try uids(.study, [], keys: [.studyInstanceUID], maximum: 2) == ["1.1", "1.2"])
+    }
+
+    @Test func timesApplyToEachDayBeforeCountingAndLimitingStudiesAndSeries() throws {
+        let calendar = Environment().calendar
+        func date(_ day: Int, _ hour: Int) -> Date {
+            calendar.date(from: DateComponents(year: 2026, month: 12, day: day, hour: hour))!
+        }
+        for level in [SCPQueryLevel.study, .series] {
+            let study = level == .study
+            let key: DICOMTag = study ? .studyInstanceUID : .seriesInstanceUID
+            let field = study ? "studyInstanceUID" : "seriesDICOMUID"
+            let dateForParent = date(19, 23)
+            let dates: [Date?] = [nil, date(18, 8), date(19, 7), date(19, 8), date(19, 12), date(20, 10), date(21, 15)]
+            let port = MemoryMetadata(records: dates.enumerated().map { index, date in
+                var attributes: [String: any Sendable] = [field: "1.\(index)"]
+                attributes["date"] = date
+                if study { attributes["hasDICOM"] = true }
+                else { attributes["study"] = ["hasDICOM": true, "date": dateForParent] as [String: any Sendable] }
+                return (level.metadataLevel, attributes)
+            })
+            func find(_ time: String?, day: String? = nil, maximum: Int = 0) throws -> ([String], Int) {
+                let elements = [Self.element(study ? .studyTime : .seriesTime, time),
+                                Self.element(study ? .studyDate : .seriesDate, day)]
+                let query = SCPLocalQuery.find(level: level, predicates: Self.predicates(level.rawValue, elements),
+                                               keys: [key], maximumCount: maximum)
+                let result = try port.records(matching: query) { _ in true }
+                return (result.records.compactMap { $0.object(at: field) as? String }, result.matchCount)
+            }
+            #expect(try find(nil).1 == 7)
+            #expect(try find(nil, day: "20261219").0 == ["1.2", "1.3", "1.4"])
+            #expect(try find("080000").0 == ["1.1", "1.3"])
+            #expect(try find("08", day: "20261219").0 == ["1.3"])
+            #expect(try find("080000-100000", day: "20261219").0 == ["1.3"])
+            #expect(try find("080000-100000", day: "20261219-20261220").0 == ["1.3", "1.5"])
+            #expect(try find("120000-", day: "20261219-").0 == ["1.4", "1.6"])
+            #expect(try find("-080000", day: "-20261219").0 == ["1.1", "1.2", "1.3"])
+            #expect(try find("090000-095959").1 == 0)
+            let limited = try find("080000-100000", day: "20261219-20261220", maximum: 1)
+            #expect(limited.0 == ["1.3"] && limited.1 == 2)
+        }
     }
 
     @Test func aRequestValueIsReadInItsCharacterSet() {
@@ -190,13 +234,10 @@ struct SCPLocalQueryTests {
             func patientNamePredicate(_ name: String?) -> NSPredicate? { NSPredicate(format: "name == %@", name ?? "") }
             func sopInstanceUIDPredicate(_ uid: String) -> NSPredicate { NSPredicate(value: true) }
             func date(_ string: String?) -> String? { nil }
-            func time(_ string: String?) -> String? { nil }
             func isQuery(_ value: String) -> Bool { false }
             func queryString(_ value: String) -> String? { nil }
             func startOfDay(_ value: String?) -> TimeInterval { 0 }
             func endOfDay(_ value: String?) -> TimeInterval { 0 }
-            func timeNumber(_ value: String) -> NSNumber? { nil }
-            func instant(date: String, time: String) -> TimeInterval { 0 }
             func log(_ message: String) {}
         }
         let name = SCPIdentifierElement(tag: .patientName, value: [0x4D, 0xDC, 0x4C, 0x4C, 0x45, 0x52], length: 6, name: "PatientName")

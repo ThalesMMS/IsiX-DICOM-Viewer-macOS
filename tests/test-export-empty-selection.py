@@ -27,6 +27,11 @@ final class Selection: NSObject {
  var selectedRowIndexes: IndexSet { selected ? IndexSet(integer: 0) : IndexSet() }
 }
 final class Browser { var horos_oMatrix: Selection? = Selection(), horos_databaseOutline: Selection? = Selection() }
+final class IncompleteStudyMarks {
+ nonisolated(unsafe) static let shared = IncompleteStudyMarks()
+ var goesOn = true
+ func confirmsLeaving(_ images: [Any], title: String) -> Bool { goesOn }
+}
 struct Files { var paths: [String]; var objects: [Any] }
 final class Peer {
  var alerts = 0, proceeded = 0
@@ -55,6 +60,12 @@ for files in [[], ["a"]] as [[String]] { for objects in [false, true] {
  let valid = !files.isEmpty && objects
  if p.alerts != (valid ? 0 : 1) || p.proceeded != (valid ? 1 : 0) { FileHandle.standardError.write("FAIL filtered selection\n".data(using: .utf8)!); exit(1) }
 }}
+do {
+ let p = Peer()
+ IncompleteStudyMarks.shared.goesOn = false
+ p.filtered(Files(paths: ["a"], objects: [1]))
+ if p.alerts != 0 || p.proceeded != 0 { FileHandle.standardError.write("FAIL an export of an incomplete study the user stopped\n".data(using: .utf8)!); exit(1) }
+}
 print("PASS: outline/matrix guards use the active selection; filtered empty batches stop before worker creation")
 '''.replace('PREFIX',prefix).replace('GUARD',guard)
 with tempfile.TemporaryDirectory(prefix='horos-empty-selection-') as folder:

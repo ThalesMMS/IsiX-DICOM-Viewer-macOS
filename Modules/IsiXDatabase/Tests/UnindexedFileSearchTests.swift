@@ -158,6 +158,7 @@ private let notDICOM = Data("Not an image, only some text that happens to sit in
         database.write("10000/3.dcm", notDICOM)
         let open = database.write("10000/4.dcm", part10)
         let recent = database.write("10000/5.dcm", part10)
+        let deleted = database.write("10000/16.dcm", part10)
         database.write("10000/abc.dcm", part10)
         database.write("20000/7.dcm", part10)
         database.write("9.dcm", part10)
@@ -183,7 +184,7 @@ private let notDICOM = Data("Not an image, only some text that happens to sit in
         let search = UnindexedFileSearch(dataFolder: data, folderSize: 10000, skippedFolders: [database.incoming, database.temp, errors])
         #expect(search.folders() == ["10000", "20000"])
         var steps: [Int] = []
-        let report = search.search(indexed: indexed, openFiles: OpenFileList.paths(under: data), now: now, progress: { done, _ in steps.append(done) })
+        let report = search.search(indexed: indexed, waiting: [deleted], openFiles: OpenFileList.paths(under: data), now: now, progress: { done, _ in steps.append(done) })
 
         #expect(report.unindexed == offered)
         #expect(report.indexedCount == 2)
@@ -191,14 +192,16 @@ private let notDICOM = Data("Not an image, only some text that happens to sit in
         #expect(report.count(.open) == 1)
         #expect(report.count(.recentlyChanged) == 1)
         #expect(report.count(.misplaced) == 3)
+        #expect(report.count(.waitingForDeletion) == 1)
         #expect(!report.cancelled)
         #expect(steps == [0, 1, 2])
         #expect(try FileManager.default.subpathsOfDirectory(atPath: database.base).sorted() == before)
 
-        // At the import, what was indexed, changed or taken away meanwhile is left out.
+        // At the import, what was indexed, deleted, changed or taken away meanwhile is left out.
         try database.index(pathNumber: 2)
         try FileManager.default.removeItem(atPath: offered[2])
-        let still = search.stillUnindexed(offered + [open, "/elsewhere/15.dcm"], indexed: try database.indexedPaths(),
+        let sinceDeleted = database.write("10000/17.dcm", part10)
+        let still = search.stillUnindexed(offered + [open, sinceDeleted, "/elsewhere/15.dcm"], indexed: try database.indexedPaths(), waiting: [sinceDeleted],
                                           openFiles: OpenFileList.paths(under: data), now: now)
         #expect(still == [offered[1]])
     }
@@ -207,7 +210,7 @@ private let notDICOM = Data("Not an image, only some text that happens to sit in
         let database = try DisposableDatabase()
         database.write("10000/2.dcm", part10)
         let search = UnindexedFileSearch(dataFolder: database.data, folderSize: 10000)
-        let report = search.search(indexed: [], openFiles: [], now: Date().addingTimeInterval(3600), isCancelled: { true })
+        let report = search.search(indexed: [], waiting: [], openFiles: [], now: Date().addingTimeInterval(3600), isCancelled: { true })
         #expect(report.cancelled)
         #expect(report.unindexed.isEmpty)
     }

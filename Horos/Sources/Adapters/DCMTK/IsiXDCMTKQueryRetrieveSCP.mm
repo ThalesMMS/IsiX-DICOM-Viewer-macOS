@@ -29,6 +29,7 @@
 #include <dcmtk/dcmdata/dcxfer.h>
 #include <dcmtk/dcmnet/assoc.h>
 #include <dcmtk/dcmnet/dcasccfg.h>
+#include <dcmtk/dcmnet/dcmlayer.h>
 #include <dcmtk/dcmnet/diutil.h>
 #include <dcmtk/dcmnet/scpthrd.h>
 #include <dcmtk/dcmqrdb/dcmqrcbf.h>
@@ -42,14 +43,17 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <netdb.h>
+#include <os/log.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -58,6 +62,16 @@
 #endif
 
 NSString * const IsiXDCMTKListenerFileKey = @"IsiXDCMTKListenerFile";
+
+// The system log shows the string arguments of NSLog as <private>. A line that
+// tells which peer was not served and why goes here, readable whole, beside
+// those of the listener's host (ListenerLog of IsiXDICOMNetwork): addresses, AE
+// titles, conditions and settings, never a value of a dataset.
+static void IsiXDCMTKListenerNotice(NSString* line)
+{
+    static os_log_t log = os_log_create("org.isix.DICOMListener", "Associations");
+    os_log(log, "%{public}@", line);
+}
 
 // MARK: - Configuration
 
@@ -127,8 +141,15 @@ static OFCondition IsiXDCMTKAddIncomingTransferSyntax(DcmAssociationConfiguratio
     return condition;
 }
 
-// The profile of incoming C-STOREs: every storage SOP class, in every transfer
-// syntax DCMTK can read, the preferred one first, then the uncompressed ones.
+// The profile of incoming C-STOREs, and of the C-STOREs a C-GET sends back:
+// every storage SOP class, in every transfer syntax DCMTK can read, the
+// preferred one first, then the uncompressed ones. A context takes the first of
+// these it proposes, before anything says which files it is for. A video is sent
+// in its own syntax or not at all, so of a context with several video syntaxes,
+// which is how a C-GET asks for videos, the one videos are mostly stored in is
+// taken: H.264 comes before the other video syntaxes, after those of images. A
+// peer that proposes a context for each video syntax has each accepted, and
+// takes a video in any of them.
 static OFCondition IsiXDCMTKConfigureIncomingAssociationProfile(DcmAssociationConfiguration &configuration,
                                                                 E_TransferSyntax preferredSyntax)
 {
@@ -140,16 +161,15 @@ static OFCondition IsiXDCMTKConfigureIncomingAssociationProfile(DcmAssociationCo
     memset(addedSyntaxes, 0, sizeof(addedSyntaxes));
 
     OFCondition condition = IsiXDCMTKAddIncomingTransferSyntax(configuration, addedSyntaxes, preferredSyntax);
-    if (condition.good())
-        condition = IsiXDCMTKAddIncomingTransferSyntax(configuration, addedSyntaxes, EXS_LittleEndianExplicit);
-    if (condition.good())
-        condition = IsiXDCMTKAddIncomingTransferSyntax(configuration, addedSyntaxes, EXS_BigEndianExplicit);
-    if (condition.good())
-        condition = IsiXDCMTKAddIncomingTransferSyntax(configuration, addedSyntaxes, EXS_LittleEndianImplicit);
-    for (int syntaxValue = OFstatic_cast(int, EXS_LittleEndianImplicit);
-         condition.good() && syntaxValue <= OFstatic_cast(int, EXS_HighThroughputJPEG2000); ++syntaxValue)
-        condition = IsiXDCMTKAddIncomingTransferSyntax(configuration, addedSyntaxes,
-                                                       OFstatic_cast(E_TransferSyntax, syntaxValue));
+    // From one syntax to another of DCMTK's enumeration, without those listed already.
+    const auto add = [&](E_TransferSyntax first, E_TransferSyntax last) {
+        for (int value = OFstatic_cast(int, first); condition.good() && value <= OFstatic_cast(int, last); ++value)
+            condition = IsiXDCMTKAddIncomingTransferSyntax(configuration, addedSyntaxes, OFstatic_cast(E_TransferSyntax, value));
+    };
+    add(EXS_LittleEndianExplicit, EXS_BigEndianExplicit);
+    add(EXS_LittleEndianImplicit, EXS_JPEG2000Multicomponent);
+    add(EXS_MPEG4HighProfileLevel4_1, EXS_FragmentableMPEG4StereoHighProfileLevel4_2);
+    add(EXS_MPEG2MainProfileAtMainLevel, EXS_HighThroughputJPEG2000);
 
     for (int index = 0; condition.good() && index < numberOfDcmAllStorageSOPClassUIDs; ++index) {
         const char *sopClass = dcmAllStorageSOPClassUIDs[index];
@@ -195,6 +215,83 @@ static std::mutex& IsiXDCMTKAdoptedSocketMutex()
 static std::atomic<NSInteger> IsiXDCMTKAssociationsInProgress{0};
 
 namespace {
+
+// DCMTK obtains the external descriptor before it calls createConnection
+// on this same worker. Withdraw it there, before the TLS handshake and the
+// first association PDU. On an earlier failure the scope releases it instead.
+class AdoptedSocket
+{
+public:
+    explicit AdoptedSocket(int descriptor) : lock(IsiXDCMTKAdoptedSocketMutex())
+    {
+        current = this;
+        dcmExternalSocketHandle.set(descriptor);
+    }
+    ~AdoptedSocket() { release(); }
+    static void release()
+    {
+        if (!current) return;
+        dcmExternalSocketHandle.set(DCMNET_INVALID_SOCKET);
+        current->lock.unlock();
+        current = nullptr;
+    }
+private:
+    std::unique_lock<std::mutex> lock;
+    static thread_local AdoptedSocket *current;
+};
+thread_local AdoptedSocket *AdoptedSocket::current = nullptr;
+
+class ListenerTransport final : public DcmTransportLayer
+{
+public:
+    explicit ListenerTransport(DcmTLSTransportLayer *layer) : tls(layer) {}
+    DcmTransportConnection *createConnection(DcmNativeSocketType socket, OFBool secure) override
+    {
+        AdoptedSocket::release();
+        if (secure) return tls ? tls->createConnection(socket, secure) : nullptr;
+        return DcmTransportLayer::createConnection(socket, secure);
+    }
+private:
+    DcmTLSTransportLayer *tls;
+};
+
+// A peer may keep restarting the per-read timeout. Bound the entire handshake
+// and request, even on TLS. Watch a duplicate to avoid acting on a descriptor
+// already closed and reused by another worker.
+class AssociationDeadline
+{
+public:
+    AssociationDeadline(int descriptor, std::chrono::steady_clock::time_point deadline,
+                        const std::atomic<bool>& stopping)
+    {
+        worker = std::thread([this, descriptor, deadline, &stopping] {
+            std::unique_lock<std::mutex> lock(mutex);
+            while (!done) {
+                const auto now = std::chrono::steady_clock::now();
+                if (stopping.load() || now >= deadline) {
+                    shutdown(descriptor, SHUT_RDWR);
+                    break;
+                }
+                changed.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(100)));
+            }
+            close(descriptor);
+        });
+    }
+    ~AssociationDeadline()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            done = true;
+        }
+        changed.notify_one();
+        worker.join();
+    }
+private:
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool done = false;
+    std::thread worker;
+};
 
 /// The association threads of one listener, and the connections it took whose
 /// association request has not been read yet.
@@ -248,6 +345,37 @@ bool Cancelled(const AssociationProcesses& processes)
     return processes.stopping || [NSThread currentThread].isCancelled || HorosDICOMGlobalAbortRequested();
 }
 
+void reportRetrieve(IsiXDCMTKSCPDatabaseHandle& database, NSUInteger completed, NSUInteger failed, Uint16 status)
+{
+    id<IsiXDCMTKSCPDatabase> session = database.database();
+    @try {
+        if ([session respondsToSelector:@selector(retrieveCompleted:failed:status:)])
+            [session retrieveCompleted:completed failed:failed status:status];
+    } @catch (NSException *exception) {
+        NSLog(@"DICOM listener: updating the retrieve log failed: %@", IsiXDCMTKLoggedException(exception));
+    }
+}
+
+// Why an instance has no context to go on: the syntax of its file, those the
+// contexts of its class were accepted in, and DCMTK's condition. Names of
+// classes and of syntaxes, never a value of the dataset.
+OFString UnsentReason(T_ASC_Association* association, const char* sopClass, DcmFileFormat& file, const OFCondition& condition)
+{
+    const auto named = [](const char* uid) { return OFString(dcmFindNameOfUID(uid, uid)); };
+    const E_TransferSyntax original = file.getDataset()->getOriginalXfer();
+    if (!DcmXfer(original).isValid()) return condition.text();
+    OFString accepted;
+    for (int index = 0; index < ASC_countPresentationContexts(association->params); ++index) {
+        T_ASC_PresentationContext context;
+        if (ASC_getPresentationContext(association->params, index, &context).bad() ||
+            context.resultReason != ASC_P_ACCEPTANCE || strcmp(context.abstractSyntax, sopClass) != 0) continue;
+        if (!accepted.empty()) accepted += ", ";
+        accepted += named(context.acceptedTransferSyntax);
+    }
+    return named(sopClass) + " in " + named(DcmXfer(original).getXferID()) + ", which the peer takes in " +
+        (accepted.empty() ? OFString("no transfer syntax") : accepted) + " on this association (" + condition.text() + ")";
+}
+
 /// The C-GET of one request: each pending response sends the next instance
 /// as a C-STORE sub-operation on the same association.
 class GetContext
@@ -258,8 +386,8 @@ public:
         : database_(database), options_(options), association_(association), presentationID_(presentationID), host_(host) {}
 
     static void callback(void* data, OFBool cancelled, T_DIMSE_C_GetRQ* request, DcmDataset* identifiers,
-                         int responseCount, T_DIMSE_C_GetRSP* response, DcmDataset** responseIdentifiers,
-                         DcmDataset** detail)
+                         int responseCount, T_DIMSE_C_GetRSP* response, DcmDataset** detail,
+                         DcmDataset** responseIdentifiers)
     {
         static_cast<GetContext*>(data)->respond(cancelled, request, identifiers, responseCount, response,
                                                 responseIdentifiers, detail);
@@ -284,7 +412,10 @@ private:
             result = database_.nextMoveResponse(sopClass, sizeof(sopClass), sopInstance, sizeof(sopInstance),
                                                 path, sizeof(path), &remaining_, &status);
             if (result.bad()) status.setStatus(STATUS_GET_Refused_OutOfResourcesSubOperations);
-            else if (status.status() == STATUS_Pending) sendImage(request, sopClass, sopInstance, path, status);
+            else if (status.status() == STATUS_Pending) {
+                if (!path[0]) failed(sopInstance);
+                else sendImage(request, sopClass, sopInstance, path, status);
+            }
         }
 
         // Do not turn a cancellation or database error into success/warning.
@@ -296,9 +427,10 @@ private:
         }
         response->DimseStatus = status.status();
         response->NumberOfRemainingSubOperations = remaining_;
-        response->NumberOfCompletedSubOperations = completed_;
-        response->NumberOfFailedSubOperations = failed_;
-        response->NumberOfWarningSubOperations = warnings_;
+        response->NumberOfCompletedSubOperations = MIN(completed_, UINT16_MAX);
+        response->NumberOfFailedSubOperations = MIN(failed_, UINT16_MAX);
+        response->NumberOfWarningSubOperations = MIN(warnings_, UINT16_MAX);
+        reportRetrieve(database_, completed_, failed_, status.status());
         *detail = status.extractStatusDetail();
     }
 
@@ -324,7 +456,15 @@ private:
         OFCondition result = source.prepare(association_, sopClass, path);
         if (result.bad()) {
             failed(sopInstance);
-            DCMQRDB_ERROR("Horos C-GET: cannot prepare instance " << sopInstance << ": " << result.text());
+            const OFString reason = UnsentReason(association_, sopClass, source.file, result);
+            DCMQRDB_ERROR("Horos C-GET: cannot prepare instance " << sopInstance << ": " << reason);
+            // Once for the instances of a request that are left for one reason.
+            if (reason != unsentReason_) {
+                unsentReason_ = reason;
+                const auto& parameters = association_->params->DULparams;
+                IsiXDCMTKListenerNotice([NSString stringWithFormat:@"DICOM listener: C-GET from %.64s (%.64s), not sent: %s",
+                    parameters.callingAPTitle, parameters.callingPresentationAddress, reason.c_str()]);
+            }
             return;
         }
         T_DIMSE_C_StoreRQ storeRequest = {};
@@ -364,8 +504,9 @@ private:
     T_ASC_Association* association_;
     T_ASC_PresentationContextID presentationID_;
     id<IsiXDCMTKListenerHost> host_;
-    unsigned short remaining_ = 0, completed_ = 0, failed_ = 0, warnings_ = 0;
-    OFString failedUIDs_;
+    unsigned short remaining_ = 0;
+    NSUInteger completed_ = 0, failed_ = 0, warnings_ = 0;
+    OFString failedUIDs_, unsentReason_;
 };
 
 void findCallback(void* data, OFBool cancelled, T_DIMSE_C_FindRQ* request, DcmDataset* identifiers,
@@ -383,7 +524,7 @@ struct MoveCallbackContext
 };
 
 void moveCallback(void* data, OFBool cancelled, T_DIMSE_C_MoveRQ* request, DcmDataset* identifiers,
-                  int count, T_DIMSE_C_MoveRSP* response, DcmDataset** responseIdentifiers, DcmDataset** detail)
+                  int count, T_DIMSE_C_MoveRSP* response, DcmDataset** detail, DcmDataset** responseIdentifiers)
 {
     auto* context = static_cast<MoveCallbackContext*>(data);
     // The destination the database's log names, given before the move asks it
@@ -391,7 +532,16 @@ void moveCallback(void* data, OFBool cancelled, T_DIMSE_C_MoveRQ* request, DcmDa
     if (count == 1) context->database->setMoveDestination(request->MoveDestination);
     context->move->callbackHandler(
         cancelled || [NSThread currentThread].isCancelled || HorosDICOMGlobalAbortRequested(),
-        request, identifiers, count, response, responseIdentifiers, detail);
+        request, identifiers, count, response, detail, responseIdentifiers);
+    reportRetrieve(*context->database, context->move->completedCount(), context->move->failedCount(), response->DimseStatus);
+}
+
+// Refused: Not Authorized (0124H), with the comment the peer may show.
+Uint16 NotAuthorized(DcmDataset** detail)
+{
+    *detail = new DcmDataset;
+    (*detail)->putAndInsertString(DCM_ErrorComment, "This node does not answer that request from this address");
+    return STATUS_MOVE_Refused_NotAuthorized;
 }
 
 IsiXDCMTKListenerCommand CommandOf(const T_DIMSE_Message* message)
@@ -520,9 +670,9 @@ protected:
         const auto& parameters = association_->params->DULparams;
         NSData* called = [NSData dataWithBytes:calledAE.c_str() length:calledAE.length()];
         if (![listener_.host isListenerAETitle:called])
-            NSLog(@"DICOM listener: association from %.64s (%.64s) calls AE title \"%s\", not \"%s\"; accepted",
-                  parameters.callingAPTitle, parameters.callingPresentationAddress, calledAE.c_str(),
-                  listener_.aeTitle.c_str());
+            IsiXDCMTKListenerNotice([NSString stringWithFormat:
+                @"DICOM listener: association from %.64s (%.64s) calls AE title \"%s\", not \"%s\"; accepted",
+                parameters.callingAPTitle, parameters.callingPresentationAddress, calledAE.c_str(), listener_.aeTitle.c_str()]);
         return listener_.config.peerInAETitle(IsiXDCMTKListenerConfigurationAETitle, parameters.callingAPTitle,
                                               parameters.callingPresentationAddress);
     }
@@ -619,7 +769,7 @@ protected:
             // Horos, closing its association is not an error to show. A timeout
             // inside a message comes back from the receive with the same
             // condition, which the host tells from the other failures.
-            if (closedForIdling) NSLog(@"%@ - closed as idle", endMessage(result));
+            if (closedForIdling) IsiXDCMTKListenerNotice([endMessage(result) stringByAppendingString:@" - closed as idle"]);
             else if (!cancelled()) notifyDIMSEError(result);
             ASC_closeTransportConnection(association_);
         }
@@ -630,11 +780,10 @@ protected:
     {
         if (message->CommandField == DIMSE_C_CANCEL_RQ) return EC_Normal; // Late cancellation.
         const IsiXDCMTKListenerCommand command = CommandOf(message);
-        if ((message->CommandField == DIMSE_C_GET_RQ || message->CommandField == DIMSE_C_FIND_RQ) &&
-            ![listener_.host answersCommand:command])
-            return DIMSE_BADCOMMANDTYPE;
-        [listener_.host association:[NSString stringWithUTF8String:association_->params->DULparams.callingPresentationAddress] ?: @""
-                          willServe:command secure:listener_.secureConnection ? YES : NO];
+        NSString* peer = [NSString stringWithUTF8String:association_->params->DULparams.callingPresentationAddress];
+        const bool answered = [listener_.host answersCommand:command fromAddress:peer];
+        if (answered)
+            [listener_.host association:peer ?: @"" willServe:command secure:listener_.secureConnection ? YES : NO];
         const char* sopClass = NULL;
         switch (message->CommandField) {
             case DIMSE_C_ECHO_RQ: sopClass = message->msg.CEchoRQ.AffectedSOPClassUID; break;
@@ -649,6 +798,7 @@ protected:
         if (ASC_findAcceptedPresentationContext(association_->params, context.presentationContextID, &accepted).bad() ||
             accepted.acceptedRole == ASC_SC_ROLE_SCP)
             return DIMSE_NOVALIDPRESENTATIONCONTEXTID;
+        if (!answered) return refuse(message, context.presentationContextID);
 
         if (!database_) {
             NSString* calling = [NSString stringWithUTF8String:association_->params->DULparams.callingAPTitle] ?: @"";
@@ -660,6 +810,33 @@ protected:
     }
 
 private:
+    // Refuses a C-FIND, C-MOVE or C-GET without opening the database: DCMTK's
+    // provider reads the identifier that follows the command, and the first
+    // response is the last.
+    OFCondition refuse(T_DIMSE_Message* message, T_ASC_PresentationContextID presentation)
+    {
+        const DcmQueryRetrieveOptions& options = listener_.options;
+        switch (message->CommandField) {
+            case DIMSE_C_FIND_RQ:
+                return DIMSE_findProvider(association_, presentation, &message->msg.CFindRQ,
+                    [](void*, OFBool, T_DIMSE_C_FindRQ*, DcmDataset*, int, T_DIMSE_C_FindRSP* response, DcmDataset**, DcmDataset** detail) {
+                        response->DimseStatus = NotAuthorized(detail);
+                    }, NULL, options.blockMode_, options.dimse_timeout_);
+            case DIMSE_C_MOVE_RQ:
+                return DIMSE_moveProvider(association_, presentation, &message->msg.CMoveRQ,
+                    [](void*, OFBool, T_DIMSE_C_MoveRQ*, DcmDataset*, int, T_DIMSE_C_MoveRSP* response, DcmDataset** detail, DcmDataset**) {
+                        response->DimseStatus = NotAuthorized(detail);
+                    }, NULL, options.blockMode_, options.dimse_timeout_);
+            case DIMSE_C_GET_RQ:
+                return DIMSE_getProvider(association_, presentation, &message->msg.CGetRQ,
+                    [](void*, OFBool, T_DIMSE_C_GetRQ*, DcmDataset*, int, T_DIMSE_C_GetRSP* response, DcmDataset** detail, DcmDataset**) {
+                        response->DimseStatus = NotAuthorized(detail);
+                    }, NULL, options.blockMode_, options.dimse_timeout_);
+            default:
+                return DIMSE_BADCOMMANDTYPE;
+        }
+    }
+
     OFCondition dispatch(T_DIMSE_Message* message, const DcmPresentationContextInfo& context)
     {
         const DcmQueryRetrieveOptions& options = listener_.options;
@@ -685,6 +862,12 @@ private:
                     });
                 move.setOurAETitle(calledAE);
                 move.setDumpsDatasets(listener_.dumpsDatasets);
+                id<IsiXDCMTKSCPDatabase> database = database_->database();
+                if ([database respondsToSelector:@selector(moveContextsWithTransferSyntaxes:sopClasses:)])
+                    move.setContextPlan(^NSArray<IsiXDCMTKPresentationContext *> *(NSArray<NSString *> *transferSyntaxes,
+                                                                                   NSArray<NSString *> *sopClasses) {
+                        return [database moveContextsWithTransferSyntaxes:transferSyntaxes sopClasses:sopClasses];
+                    });
                 MoveCallbackContext callback = {&move, database_.get()};
                 return DIMSE_moveProvider(association_, presentation, &request, moveCallback, &callback,
                                           options.blockMode_, options.dimse_timeout_);
@@ -834,7 +1017,7 @@ static void IsiXDCMTKReceiveAssociation(ListenerContext& listener, T_ASC_Network
         // Only the Study Root model.
         options.supportPatientRoot_ = OFFalse;
         options.supportPatientStudyOnly_ = OFFalse;
-        options.networkTransferSyntax_ = (E_TransferSyntax)settings.preferredTransferSyntax;
+        options.networkTransferSyntax_ = DcmXfer(settings.preferredTransferSyntax.UTF8String ?: UID_LittleEndianExplicitTransferSyntax).getXfer();
         options.networkTransferSyntaxOut_ = EXS_LittleEndianExplicit;
         options.acse_timeout_ = settings.timeout;
         options.dimse_timeout_ = settings.timeout;
@@ -1023,6 +1206,10 @@ static NSError *IsiXDCMTKTLSOutOfOrder(const char *operation)
                                    userInfo:info];
         }
         options.incomingProfile = IsiXDCMTKIncomingAssociationProfile;
+        auto transport = std::make_unique<ListenerTransport>(_layer);
+        condition = ASC_setTransportLayer(_network, transport.get(), 1);
+        if (condition.bad()) return IsiXDCMTKErrorFromCondition(condition);
+        transport.release(); // The network now owns the forwarding layer.
         return nil;
     });
 }
@@ -1050,8 +1237,9 @@ static NSError *IsiXDCMTKTLSOutOfOrder(const char *operation)
     getnameinfo((struct sockaddr*)&from, length, peer, sizeof(peer), NULL, 0, NI_NUMERICHOST);
     if (listener->processes.stopping || listener->processes.receiving.load() >= IsiXDCMTKMaximumUnreadConnections) {
         if (!listener->processes.stopping)
-            NSLog(@"DICOM listener: closed the connection from %s, %u others have not sent their association request yet",
-                  peer, listener->processes.receiving.load());
+            IsiXDCMTKListenerNotice([NSString stringWithFormat:
+                @"DICOM listener: closed the connection from %s, %u others have not sent their association request yet",
+                peer, listener->processes.receiving.load()]);
         close(descriptor);
         return;
     }
@@ -1082,7 +1270,8 @@ static void IsiXDCMTKReceiveAssociation(ListenerContext& listener, T_ASC_Network
     }
     if (!readable) {
         if (!listener.processes.stopping)
-            NSLog(@"DICOM listener: closed the connection from %s, which sent nothing in %d s", peer, limit);
+            IsiXDCMTKListenerNotice([NSString stringWithFormat:
+                @"DICOM listener: closed the connection from %s, which sent nothing in %d s", peer, limit]);
         close(descriptor);
         return;
     }
@@ -1091,14 +1280,17 @@ static void IsiXDCMTKReceiveAssociation(ListenerContext& listener, T_ASC_Network
     void *pdu = NULL;
     unsigned long pduSize = 0;
     OFCondition result;
-    {
-        // DCMTK adopts the socket named by a process-wide variable instead of
-        // accepting one. Something has arrived, so this read is short.
-        std::lock_guard<std::mutex> lock(IsiXDCMTKAdoptedSocketMutex());
-        dcmExternalSocketHandle.set(descriptor);
+    int watched = dup(descriptor);
+    if (watched < 0) { close(descriptor); return; }
+    try {
+        AssociationDeadline bound(watched, deadline, listener.processes.stopping);
+        watched = -1;
+        AdoptedSocket handoff(descriptor);
         result = ASC_receiveAssociation(network, &association, options.maxPDU_, &pdu, &pduSize,
                                         listener.secureConnection, DUL_BLOCK, options.acse_timeout_);
-        dcmExternalSocketHandle.set(DCMNET_INVALID_SOCKET);
+    } catch (...) {
+        if (watched >= 0) { close(watched); close(descriptor); }
+        throw;
     }
     if (result.good()) result = HorosDIMSEValidateAssociationPDU(pdu, pduSize);
     free(pdu);

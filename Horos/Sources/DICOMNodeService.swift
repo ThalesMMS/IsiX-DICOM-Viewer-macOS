@@ -13,6 +13,7 @@
 import AppKit
 import Darwin
 import IsiXDICOMNetwork
+import Synchronization
 
 /// The DICOM node list and DICOM Bonjour discovery.
 ///
@@ -109,21 +110,22 @@ public final class DICOMNodeService: NSObject, @unchecked Sendable {
     // list the nodes again; they see the normalized value and do not republish.
     // Keep read/normalize/publish serialized while permitting that reentry.
     private static let listLock = NSRecursiveLock()
-    private static let syncing = DispatchSemaphore(value: 1)
-    /// Where the syncs run, which wait for the list's file or server: a
-    /// queue of their own, concurrent so that a sync asked while one runs
-    /// still finds it running and is dropped.
-    private static let syncs = DispatchQueue(label: "Horos.DICOMNodesSync", qos: .utility, attributes: .concurrent)
+    /// Where the syncs run, which wait for the list's file or server: a queue
+    /// of their own, one after the other. The schedule asks for few of them, so
+    /// one asked while another runs is for an address given since, and waits.
+    private static let syncs = DispatchQueue(label: "Horos.DICOMNodesSync", qos: .utility)
+    /// Which listings sync: not each one, or a sync that writes the nodes would
+    /// have them listed, and synced, again.
+    private static let syncSchedule = Mutex(DICOMNodeSyncSchedule())
 
-    /// Replaces SERVERS with the list at syncDICOMNodesURL. One sync at a time;
-    /// a request while one runs is dropped. DICOMweb nodes have a list of their
+    /// Replaces SERVERS with the list at syncDICOMNodesURL, unless the address
+    /// changed while the list was read. DICOMweb nodes have a list of their
     /// own, so an entry of the former DICOMweb mode, or one without an
     /// AE title, is not taken into SERVERS.
     static func syncDICOMNodes() {
-        guard syncing.wait(timeout: .now()) == .success else { return }
-        defer { syncing.signal() }
         guard let url = store.syncURL, let data = try? Data(contentsOf: url),
-              let nodes = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [Any] else { return }
+              let nodes = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [Any],
+              store.syncURL == url else { return }
         store.replaceDICOMNodes(withSyncedList: nodes)
     }
 
@@ -137,11 +139,12 @@ public final class DICOMNodeService: NSObject, @unchecked Sendable {
         NSMutableArray(array: dicomNodes(sendOnly: send, queryRetrieveOnly: queryRetrieve).map(\.propertyList))
     }
 
-    /// `serversList(sendOnly:queryRetrieveOnly:)` as typed nodes.
-    static func dicomNodes(sendOnly send: Bool, queryRetrieveOnly queryRetrieve: Bool) -> [DICOMNode] {
+    /// `serversList(sendOnly:queryRetrieveOnly:)` as typed nodes; those of
+    /// Locations alone when `includesBonjour` is off.
+    static func dicomNodes(sendOnly send: Bool, queryRetrieveOnly queryRetrieve: Bool, includesBonjour: Bool = true) -> [DICOMNode] {
         listLock.lock()
         defer { listLock.unlock() }
-        if store.syncsDICOMNodes {
+        if syncSchedule.withLock({ $0.isDue(syncs: store.syncsDICOMNodes, url: store.syncURL) }) {
             syncs.async { syncDICOMNodes() }
         }
         // A list given as an argument of the launch is normalised here, for
@@ -149,7 +152,7 @@ public final class DICOMNodeService: NSObject, @unchecked Sendable {
         // preferences for good.
         var nodes = store.normalizedDICOMNodes()
 
-        if store.searchesBonjour {
+        if includesBonjour && store.searchesBonjour {
             for service in shared.dicomServices {
                 var port: Int32 = 0
                 guard let hostname = hostname(port: &port, for: service) else { continue }
@@ -260,6 +263,15 @@ public final class DICOMNodeService: NSObject, @unchecked Sendable {
             }
         }
         return nil
+    }
+
+    /// The addresses and the host name of the DICOM service `name`, as this list
+    /// of nodes resolved it: the Sources list resolves it apart, and may have it
+    /// at another of its addresses.
+    static func hosts(ofServiceNamed name: String) -> [String] {
+        shared.dicomServices.filter { $0.name == name }.flatMap { service in
+            (service.addresses ?? []).compactMap { socketAddress($0, port: nil) } + (service.hostName.map { [$0] } ?? [])
+        }
     }
 
     /// Numeric host (IPv6 with its scope) and port of a sockaddr, never a lookup.

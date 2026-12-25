@@ -44,6 +44,33 @@ public struct HotKeyMap: Sendable, Equatable {
         actions[key.lowercased()]
     }
 
+    /// The hot key a key press is: the characters typed, which a key the user
+    /// gave in any script is found by; then those of the key in the active
+    /// layout when it is a dead key, which types nothing; then those of the
+    /// key in a Latin layout, for the layouts without Latin letters. Nil when
+    /// none of them is a hot key.
+    public func key(typed: String?, withoutDeadKeys: @autoclosure () -> String?, latin: @autoclosure () -> String?) -> String? {
+        hotKey(typed) ?? hotKey(withoutDeadKeys()) ?? hotKey(latin())
+    }
+
+    /// `characters`, or their plain form, when they are a hot key.
+    private func hotKey(_ characters: String?) -> String? {
+        guard let characters, !characters.isEmpty else { return nil }
+        return [characters, Self.plainForm(characters)].first { action(forTyped: $0) != nil }
+    }
+
+    /// The accent of a dead key as the keyboard's plain character: a layout
+    /// gives the tilde, the circumflex and the grave accent alone as a spacing
+    /// or a combining accent, where a hot key is named by the ASCII one.
+    public static func plainForm(_ characters: String) -> String {
+        switch characters {
+        case "\u{02DC}", "\u{0303}": return "~"
+        case "\u{02C6}", "\u{0302}": return "^"
+        case "\u{02CB}", "\u{0300}": return "`"
+        default: return characters
+        }
+    }
+
     /// The command the key typed runs; nil when it is no hot key or its
     /// action is unknown.
     public func command(forTyped key: String) -> ViewerKeyCommand.HotKey? {
@@ -91,9 +118,11 @@ extension ViewerKeyCommand {
         static let setKeyImageAction: Int32 = 52
         static let resliceAxialAction: Int32 = 53
         static let resliceSagittalAction: Int32 = 55
+        static let cobbAngleAction: Int32 = 56
         /// The tools a 2D view's hot keys choose: the window level to the plain
-        /// brush, bone removal, the repulsor, the selector and the orthogonal MPR's cross.
-        static let toolActions: Set<Int32> = Set(13...29).union([33, 34, orthoMPRCrossAction])
+        /// brush, bone removal, the repulsor, the selector, the orthogonal MPR's cross
+        /// and the Cobb's Angle.
+        static let toolActions: Set<Int32> = Set(13...29).union([33, 34, orthoMPRCrossAction, cobbAngleAction])
 
         /// The command of a hot key action; nil for an action a 2D view does
         /// not run (the 3D rotation, camera and scissors).

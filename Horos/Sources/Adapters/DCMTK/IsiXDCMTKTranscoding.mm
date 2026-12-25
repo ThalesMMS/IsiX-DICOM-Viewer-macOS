@@ -54,12 +54,34 @@
 @property (readwrite) BOOL pixelDataCompressed;
 @property (readwrite, copy, nullable) NSString *modality;
 @property (readwrite, copy, nullable) NSString *SOPClassUID;
+@property (readwrite, copy, nullable) NSString *photometricInterpretation;
 @property (readwrite, nullable) NSNumber *rows;
 @property (readwrite, nullable) NSNumber *columns;
 @end
 
 @implementation IsiXDCMTKCompressionFacts
 @end
+
+/// What the dataset of a file read in `original` says of its compression.
+static IsiXDCMTKCompressionFacts *IsiXDCMTKFactsOfDataset(DcmDataset *dataset, const DcmXfer &original)
+{
+    IsiXDCMTKCompressionFacts *facts = [[IsiXDCMTKCompressionFacts alloc] init];
+    facts.pixelDataCompressed = original.usesEncapsulatedFormat() && original.isPixelDataCompressed();
+    const char *string = NULL;
+    facts.modality = @"OT";
+    if (dataset->findAndGetString(DCM_Modality, string, OFFalse).good() && string != NULL)
+        facts.modality = [NSString stringWithCString:string encoding:NSASCIIStringEncoding];
+    facts.SOPClassUID = @"";
+    if (dataset->findAndGetString(DCM_SOPClassUID, string, OFFalse).good() && string != NULL)
+        facts.SOPClassUID = [NSString stringWithCString:string encoding:NSASCIIStringEncoding];
+    OFString photometric;
+    dataset->findAndGetOFString(DCM_PhotometricInterpretation, photometric);
+    facts.photometricInterpretation = [NSString stringWithCString:photometric.c_str() encoding:NSASCIIStringEncoding];
+    Uint16 value = 0;
+    if (dataset->findAndGetUint16(DCM_Rows, value, OFFalse).good()) facts.rows = @(value);
+    if (dataset->findAndGetUint16(DCM_Columns, value, OFFalse).good()) facts.columns = @(value);
+    return facts;
+}
 
 @implementation IsiXDCMTKTranscoding
 
@@ -85,20 +107,7 @@
         OFCondition condition = fileformat.loadFile(fileSystemPath);
         if (condition.bad()) return IsiXDCMTKErrorFromCondition(condition);
         DcmDataset *dataset = fileformat.getDataset();
-        DcmXfer original(dataset->getOriginalXfer());
-        IsiXDCMTKCompressionFacts *found = [[IsiXDCMTKCompressionFacts alloc] init];
-        found.pixelDataCompressed = original.usesEncapsulatedFormat() && original.isPixelDataCompressed();
-        const char *string = NULL;
-        found.modality = @"OT";
-        if (dataset->findAndGetString(DCM_Modality, string, OFFalse).good() && string != NULL)
-            found.modality = [NSString stringWithCString:string encoding:NSASCIIStringEncoding];
-        found.SOPClassUID = @"";
-        if (dataset->findAndGetString(DCM_SOPClassUID, string, OFFalse).good() && string != NULL)
-            found.SOPClassUID = [NSString stringWithCString:string encoding:NSASCIIStringEncoding];
-        Uint16 value = 0;
-        if (dataset->findAndGetUint16(DCM_Rows, value, OFFalse).good()) found.rows = @(value);
-        if (dataset->findAndGetUint16(DCM_Columns, value, OFFalse).good()) found.columns = @(value);
-        facts = found;
+        facts = IsiXDCMTKFactsOfDataset(dataset, DcmXfer(dataset->getOriginalXfer()));
         return nil;
     });
     return read ? facts : nil;
@@ -165,24 +174,6 @@
     return outcome;
 }
 
-/// What a file read for the service says: as +compressionFactsOfFileAtPath:.
-static IsiXDCMTKCompressionFacts *IsiXDCMTKFactsOfDataset(DcmDataset *dataset, const DcmXfer &original)
-{
-    IsiXDCMTKCompressionFacts *facts = [[IsiXDCMTKCompressionFacts alloc] init];
-    facts.pixelDataCompressed = original.usesEncapsulatedFormat() && original.isPixelDataCompressed();
-    const char *string = NULL;
-    facts.modality = @"OT";
-    if (dataset->findAndGetString(DCM_Modality, string, OFFalse).good() && string != NULL)
-        facts.modality = [NSString stringWithCString:string encoding:NSASCIIStringEncoding];
-    facts.SOPClassUID = @"";
-    if (dataset->findAndGetString(DCM_SOPClassUID, string, OFFalse).good() && string != NULL)
-        facts.SOPClassUID = [NSString stringWithCString:string encoding:NSASCIIStringEncoding];
-    Uint16 value = 0;
-    if (dataset->findAndGetUint16(DCM_Rows, value, OFFalse).good()) facts.rows = @(value);
-    if (dataset->findAndGetUint16(DCM_Columns, value, OFFalse).good()) facts.columns = @(value);
-    return facts;
-}
-
 + (IsiXDCMTKConversionOutcome)convertFileAtPath:(NSString *)path
                                   workingFolder:(NSString *)workingFolder
                                     destination:(NSString *)destination
@@ -217,6 +208,12 @@ static IsiXDCMTKCompressionFacts *IsiXDCMTKFactsOfDataset(DcmDataset *dataset, c
         }
 
         E_TransferSyntax target = DcmXfer(syntax.UTF8String ? syntax.UTF8String : "").getXfer();
+        // A segmentation the Compression settings would compress with loss
+        // stays as it is, and goes on to where the converted file would have.
+        if (HorosRepresentationWouldChangeValues(dataset, target, quality)) {
+            outcome = IsiXDCMTKConversionOutcomeUnchanged;
+            return nil;
+        }
         DJ_RPLossless losslessParams(6, 0);
         DJ_RPLossy losslessQuality(0);
         DJ_RPLossy lossyQuality(quality);
@@ -227,11 +224,20 @@ static IsiXDCMTKCompressionFacts *IsiXDCMTKFactsOfDataset(DcmDataset *dataset, c
             params = &losslessQuality;
         else if (target == EXS_JPEGLSLossy || target == EXS_JPEG2000)
             params = &lossyQuality;
+        OFString instance, convertedInstance;
+        dataset->findAndGetOFString(DCM_SOPInstanceUID, instance);
         HorosChooseDICOMRepresentation(fileformat, target, params, quality);
 
         if (!dataset->canWriteXfer(target)) {
             outcome = IsiXDCMTKConversionOutcomeCannotWrite;
             return nil;
+        }
+        // The converted file takes the place of the original, which the
+        // database and other objects name by its UID.
+        dataset->findAndGetOFString(DCM_SOPInstanceUID, convertedInstance);
+        if (convertedInstance != instance) {
+            outcome = IsiXDCMTKConversionOutcomeSaveFailed;
+            return IsiXDCMTKFailure(@"The conversion changed the SOP Instance UID");
         }
         const char *output = IsiXDCMTKFileSystemPath(destination);
         condition = output ? fileformat.saveFile(output, target) : EC_IllegalParameter;

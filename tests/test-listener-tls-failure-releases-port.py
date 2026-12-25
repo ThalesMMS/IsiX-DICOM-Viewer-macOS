@@ -16,6 +16,15 @@ answers by showing the error, closing the adapter's listener and reporting it
 not listening because of its TLS settings; the adapter's close drops the
 network before it deletes the layer.
 
+The key, the certificate and the folder of trusted certificates that the listener
+exports from the Keychain have the same paths at every start, and the export keeps
+what it finds there. Left by a set-up that failed, they went with the identity
+chosen next: its key was checked against the former certificate, and refused,
+until the app was opened again. The listener's own code runs here over files, with
+stand-ins for DCMTK, the Keychain and the preferences: after each failure, and
+after a normal end, none of the three is left, and the next start loads the
+identity chosen meanwhile, also when files of another origin were there.
+
 The adapter itself runs here against the real DCMTK and OpenSSL archives,
 after the network has been opened on a port, once for each way the set-up can
 fail and once for success:
@@ -71,6 +80,130 @@ close = close[:close.index('\n}\n')]
 check(-1 < close.find('ASC_dropNetwork(&_network)') < close.find('delete _layer;') < close.find('_layer = NULL;'),
       'the adapter\'s close no longer drops the network, then frees the layer that it may still point at')
 
+# --- the exported files ------------------------------------------------------------
+LISTENER_STAND_INS = r'''
+import Foundation
+
+/// The Keychain: the identity chosen, whether its key can be exported, and the trusted certificate.
+nonisolated(unsafe) var identity = "A", keyIsExportable = true, authority = "CA1"
+/// The step that fails, and what the listener loaded when it last served.
+nonisolated(unsafe) var failing = "", loaded = [String](), served = 0, messages = [String]()
+let folder = CommandLine.arguments[1] + "/"
+
+struct Failure: Error {}
+let IsiXDCMTKListenerFileKey = "file", IsiXDCMTKOperationKey = "operation", IsiXDCMTKConditionTextKey = "text"
+enum IsiXDCMTKError { static func conditionDescription(ofError error: Error) -> String { "" } }
+final class IsiXDCMTKListener {
+    func step(_ name: String) throws { if failing == name { throw Failure() } }
+    func contents(_ path: String) throws -> String { try String(contentsOfFile: path, encoding: .utf8) }
+    func createTLSLayer() throws { loaded = []; try step("createTLSLayer") }
+    func addTrustedCertificateFiles(_ files: [String]) throws { try step("trusted"); loaded += try files.map(contents) }
+    func setPrivateKeyFile(_ key: String, certificateFile: String, password: String) throws {
+        let pair = [try contents(key), try contents(certificateFile)]
+        guard pair[0] == pair[1] else { throw Failure() }
+        loaded += pair
+    }
+    func setCipherSuites(_ suites: [String], verification: Int32) throws { try step("suites") }
+    func attachTLSLayer() throws { try step("attach") }
+    func configure() throws { try step("configure") }
+    func openNetwork() throws { try step("openNetwork") }
+    func serve(until: () -> Bool) { served += 1 }
+    func close() -> Error? { nil }
+}
+enum TLSVerificationPolicy { static let verify = 0, require = 1; static func normalise(_ value: Int) -> Int { value } }
+struct Suite { var stringValue: String?; var boolValue: Bool }
+enum Value { case dictionary([String: Suite]), number(Int); var intValue: Int? { 0 } }
+struct Preferences {
+    subscript(key: Int) -> Value? { nil }
+    subscript(key: String) -> [Value]? { nil }
+}
+enum NetworkPreferences { static let tlsListenerCertificateVerification = 0, tlsListenerCipherSuites = "" }
+struct PreferencesSource { let preferences = Preferences(); static let process = PreferencesSource() }
+let TLS_KEYCHAIN_IDENTITY_NAME_SERVER = "server"
+func export(_ text: String, _ path: String) {
+    if !FileManager.default.fileExists(atPath: path) { try! text.write(toFile: path, atomically: true, encoding: .utf8) }
+}
+enum DICOMTLS {
+    static func keyPath(forLabel label: String, withStringID id: String) -> String { folder + label + id + ".key" }
+    static func certificatePath(forLabel label: String, withStringID id: String) -> String { folder + label + id + ".pem" }
+    static func trustedCertificatesFolder(withStringID id: String) -> String { folder + "trusted" + id }
+    static func privateKeyPassword() -> String { "" }
+    static func generateCertificateAndKey(forLabel label: String, withStringID id: String) {
+        export(identity, certificatePath(forLabel: label, withStringID: id))
+        if keyIsExportable { export(identity, keyPath(forLabel: label, withStringID: id)) }
+    }
+}
+enum KeychainExport {
+    static func exportTrustedCertificates(toDirectory directory: String) {
+        if FileManager.default.fileExists(atPath: directory) { return }
+        try! FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: false)
+        export(authority, directory + "/0_0.pem")
+    }
+}
+enum ListenerAETitleRules { static let turnOffAdvice = ""; static func problem(with title: String) -> String? { nil } }
+enum ListenerStatus {
+    static let tlsSettingsReason = "", settingsReason = ""
+    static func setNotListening(reason: String, tls: Bool) {}
+    static func setListening(port: Int, tls: Bool) {}
+    static func setEnded(tls: Bool) {}
+}
+final class Serving { func withLock(_ body: (inout (plain: Bool, tls: Bool)) -> Void) { var state = (plain: false, tls: false); body(&state) } }
+
+final class SCP {
+    static let serving = Serving(), tlsStringID = "StoreSCPTLS"
+    static func displayListenerError(_ message: String) { messages.append(message) }
+    let secure = true, listenerPort: Int32 = 0, stateLock = NSLock()
+    var isRunning = false
+    var isAborted: Bool { true }
+    func run(_ listener: IsiXDCMTKListener) {
+        let settings = (aeTitle: "ISIX", port: 0)
+'''
+
+LISTENER_MAIN = r'''
+}
+
+var problems = 0
+func check(_ condition: Bool, _ what: String) { if !condition { problems += 1; print("FAIL: \(what)") } }
+func left() -> [String] { try! FileManager.default.contentsOfDirectory(atPath: folder).sorted() }
+func start(failing step: String = "") -> [String]? {
+    failing = step
+    let before = served
+    SCP().run(IsiXDCMTKListener())
+    return served > before ? loaded : nil
+}
+check(start() == ["CA1", "A", "A"] && left().isEmpty, "a normal end leaves \(left())")
+for step in ["createTLSLayer", "trusted", "suites", "attach", "configure"] {
+    (identity, authority) = ("A", "CA1")
+    check(start(failing: step) == nil, "\(step) does not fail")
+    check(left().isEmpty, "a failure of \(step) leaves \(left())")
+    (identity, authority) = ("B", "CA2")
+    let next = start()
+    check(next == ["CA2", "B", "B"], "after a failure of \(step) the next start loads \(next ?? messages.suffix(1))")
+}
+(identity, keyIsExportable) = ("C", false)
+check(start() == nil && left().isEmpty, "a key that cannot be exported leaves \(left())")
+(identity, keyIsExportable) = ("D", true)
+check(start() == ["CA2", "D", "D"], "the identity chosen after one whose key cannot be exported is not loaded: \(messages)")
+export("old", DICOMTLS.certificatePath(forLabel: TLS_KEYCHAIN_IDENTITY_NAME_SERVER, withStringID: SCP.tlsStringID))
+KeychainExport.exportTrustedCertificates(toDirectory: DICOMTLS.trustedCertificatesFolder(withStringID: SCP.tlsStringID))
+authority = "CA3"
+check(start() == ["CA3", "D", "D"], "files that were there before the start are loaded: \(loaded)")
+exit(problems == 0 ? 0 : 1)
+'''
+
+if not failures:
+    # From the comment before the first way out of the set-up to the end of the class's set-up methods.
+    after_open = listener.index('        // Every way out of the set-up closes')
+    methods = listener[after_open:listener.index('    /// Shown in the notices panel')]
+    with tempfile.TemporaryDirectory(prefix='isix-tls-files-') as directory:
+        p = Path(directory)
+        (p / 'main.swift').write_text(LISTENER_STAND_INS + methods + LISTENER_MAIN)
+        (p / 'files').mkdir()
+        subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-suppress-warnings', str(p / 'main.swift'), '-o', str(p / 'listener')], check=True)
+        ran = subprocess.run([str(p / 'listener'), str(p / 'files')], capture_output=True, text=True, timeout=60)
+        if ran.returncode:
+            failures.append('the exported TLS files:\n' + ran.stdout + ran.stderr[-2000:])
+
 DRIVER = r'''
 #import <Foundation/Foundation.h>
 #import "IsiXDCMTKQueryRetrieveSCP.h"
@@ -84,7 +217,7 @@ DRIVER = r'''
 @implementation Host
 - (id<IsiXDCMTKSCPDatabase>)databaseForCallingAETitle:(NSString *)callingAETitle { return nil; }
 - (IsiXDCMTKMoveDestination *)moveDestinationForAETitle:(NSString *)aeTitle peerAddress:(NSString *)peerAddress { return nil; }
-- (BOOL)answersCommand:(IsiXDCMTKListenerCommand)command { return YES; }
+- (BOOL)answersCommand:(IsiXDCMTKListenerCommand)command fromAddress:(NSString *)peerAddress { return YES; }
 - (NSUInteger)maximumConcurrentAssociations { return 1; }
 - (BOOL)isListenerAETitle:(NSData *)calledAETitle { return YES; }
 - (uint16_t)finalStatusOfGet:(uint16_t)proposed completed:(NSUInteger)completed failed:(NSUInteger)failed
@@ -211,4 +344,4 @@ if failures:
     for failure in failures:
         print('FAIL: ' + failure)
     sys.exit(1)
-print('PASS: each failure of the TLS set-up is an NSError naming its step, and closing the listener frees the port; success keeps it')
+print('PASS: each failure of the TLS set-up is an NSError naming its step, closing the listener frees the port, and no exported file is left; success keeps the port')

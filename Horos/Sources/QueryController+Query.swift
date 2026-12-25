@@ -78,9 +78,9 @@ extension QueryController {
     /// Queries with the filters of the window, on the main thread.
     @objc(queryWithDisplayingErrors:)
     public func queryWithDisplayingErrors(_ showError: Bool) -> Bool {
-        let filters = windowFilters(withDICOMNodes: true)
+        let run = windowRun()
         captureWindowState()
-        _ = queryAnswers(showError, run: queryRun(filters), showing: !autoQueryValue)
+        _ = queryAnswers(showError, run: run, showing: !autoQueryValue)
         return false
     }
 
@@ -93,6 +93,14 @@ extension QueryController {
         let filters = QueryWindowFilters(propertyList: instance as? [String: Any] ?? [:])
         _ = queryAnswers(showError, run: queryRun(filters), showing: !autoQueryValue)
         return false
+    }
+
+    /// The query of the window itself: its filters, and the very nodes
+    /// checked in it, or the selected one when none is.
+    func windowRun() -> QueryWindowRun {
+        var run = queryRun(windowFilters(withDICOMNodes: true))
+        run.checkedSources = currentWindowState().sourcesForPatientQuery()
+        return run
     }
 
     /// One query with `filters`, as the thread that runs it receives it; main
@@ -123,9 +131,10 @@ extension QueryController {
     }
 
     /// The answers of the nodes of `run`, queried with its filters, merged and
-    /// sorted; on any thread, and shown in the window when `showing`. The
-    /// automatic query runs it on a thread of its own.
-    nonisolated func queryAnswers(_ showError: Bool, run: QueryWindowRun, showing: Bool) -> [Any] {
+    /// sorted, and those of each node with whether it answered; on any thread,
+    /// and shown in the window when `showing`. The automatic query runs it on a
+    /// thread of its own.
+    nonisolated func queryAnswers(_ showError: Bool, run: QueryWindowRun, showing: Bool) -> QueryAnswers {
         let onMain = Thread.isMainThread
         let workers = self.workers
         let tempResultArray = NSMutableArray()
@@ -138,23 +147,34 @@ extension QueryController {
 
         autoQueryLock.lock()
 
-        var atLeastOneSource = false
+        let nodes = run.asked
+        var replies: [QueryNodeAnswers<AnyObject>.Reply] = []
+        // The query was refused here: the nodes it did not go to are not silent.
+        var refused = false
 
         do {
             try HorosObjCException.perform {
                 workers.isFirstNode = true
 
                 if onMain {
-                    MainActor.assumeIsolated { self.refreshList([]) } // Clean the list
+                    MainActor.assumeIsolated { // Clean the list
+                        self.answersByNode[self.windowRefreshID] = nil
+                        self.refreshList([])
+                    }
                 }
 
-                for server in run.servers {
+                for node in nodes {
+                    guard let server = node.server else { continue }
                     let manager = QueryArrayController(callingAET: UserDefaults.defaultAETitle(), distantServer: server.propertyList as NSDictionary)
                     queryManager = manager
 
-                    atLeastOneSource = true
-
                     let filters = self.addFilters(of: run, to: manager, showError: showError)
+                    // The next node would be asked in the same character set.
+                    if filters.givenUp {
+                        refused = true
+                        break
+                    }
+                    var answered = true
                     // The studies this node found, merged into those of the nodes before it.
                     var nodeAnswers: [Any]?
 
@@ -173,24 +193,33 @@ extension QueryController {
                             let steps = PatientNameQueryForms.steps(
                                 for: name, spellings: filters.nameAlternatives,
                                 anyWordOrder: self.preferences[NetworkPreferences.findsPatientNamesInAnyWordOrder])
+                            let encoding = NSString.encoding(forDICOMCharacterSet: self.preferences[NetworkPreferences.queryCharacterSet])
                             let found = PatientNameQueryForms.answers(of: steps, stops: { Thread.current.isCancelled }, ask: { (term: String) -> PatientNameQueryForms.Answer<Any> in
                                 if term != name {
                                     NSLog("Q&R: nothing found yet for the name, asking for %@",
                                           QueryLog.term(key: QueryWindowField.patientName.key, value: term))
                                 }
+                                // A form the character set cannot write finds nothing, and
+                                // a later one, without diacritics, may still be written.
+                                guard (term as NSString).canBeConverted(to: encoding) else {
+                                    NSLog("Q&R: a form of the name was not asked: the character set of the queries cannot write it")
+                                    return PatientNameQueryForms.Answer([], answered: true)
+                                }
                                 manager.addFilter(term + "*", forDescription: QueryWindowField.patientName.key)
-                                self.performQuery(NSNumber(value: showError))
-                                let answered = QueryController.answered(manager)
-                                if !answered {
+                                let answer = self.ask(manager, days: filters.days, showError: showError)
+                                if !answer.answered {
                                     NSLog("Q&R: the query for the name failed or was given up; the name is not asked again")
                                 }
-                                return PatientNameQueryForms.Answer((manager.queries() as? [Any]) ?? [], answered: answered)
+                                answered = answer.answered
+                                return PatientNameQueryForms.Answer(answer.studies, answered: answer.answered)
                             }, uid: { (study: Any) -> String? in QueryController.queryUID(study as AnyObject)?.base as? String })
                             NSLog("Q&R: %@ was asked %d quer%@ for the patient name",
                                   server.nodeDescription ?? server.aeTitle ?? "?", Int32(found.queries), found.queries == 1 ? "y" : "ies")
                             nodeAnswers = found.studies
                         } else {
-                            self.performQuery(NSNumber(value: showError))
+                            let answer = self.ask(manager, days: filters.days, showError: showError)
+                            nodeAnswers = answer.studies
+                            answered = answer.answered
                         }
                     } else {
                         // if filter is empty and there is no date the query may
@@ -219,9 +248,10 @@ extension QueryController {
                         }
 
                         if doit {
-                            self.performQuery(NSNumber(value: showError))
+                            answered = self.performQuery(NSNumber(value: showError)) && QueryController.answered(manager)
                         } else {
                             NSLog("The PACS query was not allowed.")
+                            refused = true
                             break
                         }
                     }
@@ -240,6 +270,8 @@ extension QueryController {
                     } else {
                         QueryController.mergeAnswers(answers, into: tempResultArray)
                     }
+                    replies.append(.init(node: node.reference, studies: answers.map { $0 as AnyObject },
+                                         answered: answered && !Thread.current.isCancelled, cutAt: manager.cutAt))
                 }
 
                 if tempResultArray.count > 0 {
@@ -254,11 +286,16 @@ extension QueryController {
 
         autoQueryLock.unlock()
 
+        for node in nodes.dropFirst(replies.count) {
+            replies.append(.init(node: node.reference, studies: [], answered: refused))
+        }
+        let found = QueryAnswers(items: tempResultArray.map { $0 }, replies: replies)
+
         if showing {
-            showResults(tempResultArray.map { $0 as AnyObject })
+            showResults(found, to: run.filters)
         }
 
-        if !atLeastOneSource && Thread.isMainThread && showError {
+        if nodes.isEmpty && Thread.isMainThread && showError {
             MainActor.assumeIsolated {
                 _ = HorosAlertPanel.runCritical(title: NSLocalizedString("Query", comment: ""),
                                                 message: NSLocalizedString("Please select a DICOM node (check box).", comment: ""),
@@ -270,16 +307,40 @@ extension QueryController {
         // be on its way through the main queue, and must not replace it.
         workers.endRealtimeAnswers()
 
-        return tempResultArray.map { $0 }
+        return found
+    }
+
+    /// What the node of `manager` answers to its filters, asked once for each
+    /// of `days` when the date choice needs several queries, and whether it
+    /// answered all of them. While they run, the answers of a day join those
+    /// of the days before it in the window.
+    private nonisolated func ask(_ manager: QueryArrayController, days: [QueryDateFilter.DayQuery],
+                                 showError: Bool) -> (studies: [Any], answered: Bool) {
+        guard !days.isEmpty else {
+            performQuery(NSNumber(value: showError))
+            return ((manager.queries() as? [Any]) ?? [], QueryController.answered(manager))
+        }
+        var first = true
+        return QueryController.answers(of: manager, days: days, ask: {
+            if !first && Thread.isMainThread {
+                workers.resetRealtimeUpdate()
+                self.realtimeCFindResults(Notification(name: Notification.Name("realtimeCFindResults"), object: manager.rootNode()))
+                workers.isFirstNode = false
+            }
+            first = false
+            return self.performQuery(NSNumber(value: showError))
+        })
     }
 
     /// Gives `manager` the filters of `run`, as each node receives them
     /// (QueryWindowFilters builds them): whether the query asks for something,
-    /// the patient's name as typed when it is sent, and the other spellings of
-    /// it to try when that one finds nothing. A value the character set cannot
-    /// write is reported on the main thread, with the offer to switch to UTF-8.
+    /// the queries by day that a period from an earlier day needs, the
+    /// patient's name as typed when it is sent, and the other spellings of it
+    /// to try when that one finds nothing. A value the character set cannot
+    /// write is reported on the main thread, with the offer to switch to UTF-8;
+    /// `givenUp` when the user declines it.
     nonisolated func addFilters(of run: QueryWindowRun, to manager: QueryArrayController, showError: Bool)
-        -> (asksForSomething: Bool, patientName: String?, nameAlternatives: [String]) {
+        -> (asksForSomething: Bool, days: [QueryDateFilter.DayQuery], patientName: String?, nameAlternatives: [String], givenUp: Bool) {
         let preferences = self.preferences
         let query = run.filters.query(settings: QueryWindowQuerySettings(defaults: preferences), customFieldKeyword: run.customFieldKeyword,
                                       now: Date(), timeZone: NSTimeZone.default)
@@ -294,24 +355,23 @@ extension QueryController {
             manager.addFilter(filter.value, forDescription: filter.key)
         }
 
-        if let field = query.field, field.checksEncoding, showError, Thread.isMainThread,
-           (query.typedValue as NSString?)?.cString(using: NSString.encoding(forDICOMCharacterSet: preferences[NetworkPreferences.queryCharacterSet])) == nil {
+        if let field = query.field, field.checksEncoding, showError, Thread.isMainThread, let typed = query.typedValue as NSString?,
+           typed.cString(using: NSString.encoding(forDICOMCharacterSet: preferences[NetworkPreferences.queryCharacterSet])) == nil {
             let switchToUTF8 = MainActor.assumeIsolated {
                 HorosAlertPanel.runCritical(title: NSLocalizedString("Query Encoding", comment: ""),
                                             message: NSLocalizedString("The query cannot be encoded in current character set. Should I switch to UTF-8 (ISO_IR 192) encoding?", comment: ""),
                                             defaultButton: NSLocalizedString("OK", comment: ""),
                                             alternateButton: NSLocalizedString("Cancel", comment: ""), otherButton: nil) == HorosAlertDefaultResponse
             }
-            if switchToUTF8 {
-                preferences.set("ISO_IR 192", for: NetworkPreferences.queryCharacterSet)
-                manager.addFilter(preferences[NetworkPreferences.queryCharacterSet], forDescription: "SpecificCharacterSet")
-            }
+            guard switchToUTF8 else { return (query.asksForSomething, query.days, nil, [], true) }
+            preferences.set("ISO_IR 192", for: NetworkPreferences.queryCharacterSet)
+            manager.addFilter(preferences[NetworkPreferences.queryCharacterSet], forDescription: "SpecificCharacterSet")
         }
 
-        guard let name = query.patientName else { return (query.asksForSomething, nil, []) }
+        guard let name = query.patientName else { return (query.asksForSomething, query.days, nil, [], false) }
         let alternatives = PatientNameMatching.alternativeRemoteTerms(
             for: name, encoding: NSString.encoding(forDICOMCharacterSet: preferences[NetworkPreferences.queryCharacterSet]))
-        return (query.asksForSomething, name, alternatives)
+        return (query.asksForSomething, query.days, name, alternatives, false)
     }
 
     /// The answers of one more node, merged into those of the nodes before it.
@@ -327,12 +387,18 @@ extension QueryController {
         QueryResultMerge.merge(answers, into: &results, indexingAdditions: false, uid: queryUID, images: queryImageCount)
     }
 
-    /// Shows `results`, the complete list of a query, in the window, from any
-    /// thread.
-    nonisolated func showResults(_ results: [AnyObject]) {
+    /// Shows `answers`, those of a whole query with `filters`, in the window,
+    /// from any thread. The query the user asks for, on the main thread, starts
+    /// a list with only what it found and its first study selected, for the
+    /// keys that act on it; a refresh keeps the studies of a node that did not
+    /// answer, and selects nothing by itself.
+    nonisolated func showResults(_ answers: QueryAnswers, to filters: QueryWindowFilters) {
         let controller = self
-        let handed = QueryAnswers(items: results)
-        onMainActor { controller.refreshList(handed.items) }
+        let asked = Thread.isMainThread
+        onMainActor {
+            let studies = controller.studiesToList(of: answers, to: filters, for: controller.windowRefreshID, startingOver: asked)
+            controller.showCompletedResults(studies, selectingFirst: asked)
+        }
     }
 
     /// Runs the query prepared in the query manager, on any thread; a query of
@@ -413,6 +479,46 @@ extension QueryController {
         }
     }
 
+    private func showCompletedResults(_ studies: [Any], selectingFirst: Bool) {
+        if outlineView?.isWaitingForChildren == true {
+            outlineView.holdUntilChildrenArrive { [weak self] in self?.showCompletedResults(studies, selectingFirst: selectingFirst) }
+            return
+        }
+        refreshList(studies)
+        if selectingFirst, let outlineView, outlineView.numberOfRows > 0, outlineView.selectedRowIndexes.isEmpty {
+            outlineView.selectRowIndexes([0], byExtendingSelection: false)
+        }
+        guard !autoQueryValue, let window, !studies.isEmpty else { return }
+        let modalities = StudyResultModalities(studies.map { ($0 as? DCMTKStudyQueryNode)?.modalityValue })
+        guard !modalities.choices.isEmpty else { return }
+
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        let label = NSLocalizedString("Modality", comment: "")
+        popup.addItem(withTitle: label + " · " + NSLocalizedString("All", comment: ""))
+        popup.addItems(withTitles: modalities.choices)
+        popup.setAccessibilityLabel(label)
+        popup.target = self
+        popup.action = #selector(filterReturnedStudies(_:))
+        popup.controlSize = .small
+        popup.sizeToFit()
+        let accessory = NSTitlebarAccessoryViewController()
+        accessory.layoutAttribute = .right
+        accessory.view = popup
+        window.addTitlebarAccessoryViewController(accessory)
+        resultFilter = (accessory, studies, modalities)
+    }
+
+    @objc private func filterReturnedStudies(_ sender: NSPopUpButton) {
+        guard let filter = resultFilter, filter.accessory.view === sender else { return }
+        if outlineView.isWaitingForChildren {
+            outlineView.holdUntilChildrenArrive { [weak self] in self?.filterReturnedStudies(sender) }
+            return
+        }
+        let choice = sender.indexOfSelectedItem > 0 ? sender.titleOfSelectedItem : nil
+        let indices = filter.modalities.indices(for: choice)
+        replaceDisplayedStudies(indices.map { filter.studies[$0] })
+    }
+
     /// Shows `l`, sorted as the outline is; main thread.
     @objc(refreshList:)
     public func refreshList(_ l: [Any]!) {
@@ -420,16 +526,44 @@ extension QueryController {
             outlineView.holdUntilChildrenArrive { [weak self] in self?.refreshList(l) }
             return
         }
-        let list = l ?? []
+        resultFilter?.accessory.removeFromParent()
+        resultFilter = nil
+        replaceDisplayedStudies(l ?? [])
+    }
+
+    /// Replaces the rows, whose nodes are new objects for the same studies. The
+    /// outline keeps the row numbers: the studies selected, and the one the
+    /// context menu is open on, are found again by their UIDs, and one that
+    /// left the list leaves nothing selected in its place.
+    private func replaceDisplayedStudies(_ list: [Any]) {
+        let selected = outlineView?.selectedRowIndexes.map { QueryController.resultRow(ofItem: outlineView.item(atRow: $0)) } ?? []
+        let hasContext = outlineView?.contextItem != nil
+        let clicked = QueryController.resultRow(ofItem: outlineView?.contextItem)
+
         resultArray.removeAllObjects()
         if !list.isEmpty {
             resultArray.addObjects(from: list)
             resultArray.sort(using: sortArray())
         }
         outlineView?.reloadData()
+        if let outlineView, !selected.isEmpty || hasContext {
+            let rows = (0..<outlineView.numberOfRows).map { QueryController.resultRow(ofItem: outlineView.item(atRow: $0)) }
+            outlineView.selectRowIndexes(QueryResultSelection.rows(of: selected, in: rows), byExtendingSelection: false)
+            if hasContext {
+                outlineView.replaceContextItem(with: QueryResultSelection.rows(of: [clicked], in: rows).first.flatMap { outlineView.item(atRow: $0) })
+            }
+        }
 
         updateStudyCountLabel()
         scheduleLocalSnapshot()
+    }
+
+    /// Which study or series `item`, a row of the results, is; nil without a UID.
+    static func resultRow(ofItem item: Any?) -> QueryResultSelection.Row? {
+        guard let node = item as? DCMTKQueryNode, let study = node.inventoryStudyUID, !study.isEmpty else { return nil }
+        guard node is DCMTKSeriesQueryNode else { return QueryResultSelection.Row(studyInstanceUID: study) }
+        let series = node.inventorySeriesUID
+        return series.isEmpty ? nil : QueryResultSelection.Row(studyInstanceUID: study, seriesInstanceUID: series)
     }
 
     // MARK: Asking for a patient
@@ -473,9 +607,11 @@ extension QueryController {
         return result
     }
 
+    /// All the studies of one patient: of the study clicked in the context
+    /// menu, else of the selected one.
     @objc(querySelectedStudy:)
     func querySelectedStudy(_ sender: Any?) {
-        let item = outlineView.item(atRow: outlineView.selectedRow)
+        let item = outlineView.item(atRow: outlineView.rowForSingleStudyCommand(from: sender))
 
         if let item = item as AnyObject?, type(of: item) == DCMTKStudyQueryNode.self {
             queryButtonPressed = true
@@ -492,17 +628,17 @@ extension QueryController {
     /// nodes are those of the last copy of the window.
     nonisolated func queryPatientIDwithoutGUI(_ patientID: String!) -> [Any]! {
         let state = Thread.isMainThread ? MainActor.assumeIsolated { self.currentWindowState() } : windowState
-        return QueryController.queryPatientID(patientID, sources: state.sourcesForPatientQuery())
+        return QueryController.queryPatientID(patientID, servers: state.sourcesForPatientQuery().compactMap(\.server))
     }
 
-    /// The studies of the patient `patientID` on `sources`, on the calling thread.
-    nonisolated static func queryPatientID(_ patientID: String?, sources: [QueryWindowSource]) -> [Any] {
+    /// The studies of the patient `patientID` on `servers`, on the calling thread.
+    nonisolated static func queryPatientID(_ patientID: String?, servers: [DICOMNode]) -> [Any] {
         let filterValue = (patientID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         var result: [Any] = []
 
         if (filterValue as NSString).length > 0 {
-            for source in sources {
-                let qm = QueryArrayController(callingAET: UserDefaults.defaultAETitle(), distantServer: source.server.map { $0.propertyList as NSDictionary })
+            for server in servers {
+                let qm = QueryArrayController(callingAET: UserDefaults.defaultAETitle(), distantServer: server.propertyList as NSDictionary)
 
                 qm.addFilter(filterValue, forDescription: QueryWindowField.patientID.key)
 
@@ -602,38 +738,36 @@ extension QueryController {
         didChangeValue(forKey: "sourcesArray")
     }
 
-    /// The node of `servers` that the saved source `savedServer` names: a
-    /// DICOMweb node by its identifier, whatever its name, address and paths
-    /// became in Locations; a DIMSE node by its AE title, address and port.
+    /// The node of `servers` that the saved source `savedServer` names
+    /// (QueryNodeReference): a DICOMweb node by its identifier, whatever its
+    /// name, address and paths became in Locations; a DIMSE node by its AE
+    /// title, address and port, or by its name when those changed.
     @objc(findCorrespondingServer:inServers:)
     func findCorrespondingServer(_ savedServer: NSDictionary!, inServers servers: [Any]!) -> NSDictionary! {
-        let servers = servers ?? []
-        if DICOMwebSources.isDICOMwebServer(savedServer?.object(forKey: "server") as? [AnyHashable: Any]) {
-            let identifier = (savedServer?.object(forKey: "server") as? NSDictionary)?.object(forKey: DICOMwebSources.nodeKey) as? NSObject
-            for case let server as NSDictionary in servers {
-                if let found = server.object(forKey: DICOMwebSources.nodeKey) as? NSObject, let identifier, found.isEqual(identifier) {
-                    return server
-                }
-            }
-            return nil
-        }
+        guard let savedServer else { return nil }
+        let servers = (servers ?? []).compactMap { $0 as? NSDictionary }
+        let row = QueryNodeReference.rows(of: [QueryController.source(ofRow: savedServer).reference],
+                                          among: servers.map { QueryController.reference(ofServer: $0) })[0]
+        return row.map { servers[$0] }
+    }
 
-        for case let server as NSDictionary in servers {
-            if DICOMwebSources.isDICOMwebServer(server as? [AnyHashable: Any]) {
-                continue
-            }
+    /// A node of Locations as its source, a preset and an instance name it.
+    static func reference(ofServer server: NSDictionary) -> QueryNodeReference {
+        QueryNodeReference(address: DicomNodeConfiguration.address(forServer: server as? [String: Any] ?? [:]),
+                           aeTitle: server.object(forKey: "AETitle") as? String,
+                           identifier: server.object(forKey: DICOMwebSources.nodeKey) as? String,
+                           name: server.object(forKey: "Description") as? String)
+    }
 
-            if (savedServer?.object(forKey: "AETitle") as? String) == (server.object(forKey: "AETitle") as? String) &&
-                (savedServer?.object(forKey: "AddressAndPort") as? String) == DicomNodeConfiguration.address(forServer: server as? [String: Any] ?? [:]) {
-                return server
-            }
-        }
-
-        return nil
+    // The local address only labels the first destination. Name resolution
+    // can take tens of seconds when offline and must not delay a retrieve.
+    private static let destinationAddress = Task.detached(priority: .utility) {
+        String(utf8String: GetPrivateIP()) ?? ""
     }
 
     /// The nodes of the window from Locations, keeping the activation saved
-    /// for each, and the destinations of the retrieve menu.
+    /// for each, and the destinations of the retrieve menu. The instances of
+    /// the automatic query follow a node that changed.
     @objc(refreshSources)
     public func refreshSources() {
         preferences.set(sourcesArray, forKey: queryArrayPrefs)
@@ -667,15 +801,19 @@ extension QueryController {
             return source
         }
 
-        for case let saved as NSDictionary in savedArray {
-            guard let server = findCorrespondingServer(saved, inServers: serversArray), queryRetrieve(server) else { continue }
+        // Each once. All the saved ones are looked for together, so that two
+        // nodes alike in what is compared do not become the same one.
+        let servers = NSOrderedSet(array: serversArray).array.compactMap { $0 as? NSDictionary }
+        let savedSources = savedArray.compactMap { $0 as? NSDictionary }
+        let change = QueryNodeChange(former: savedSources.map { QueryController.source(ofRow: $0).reference },
+                                     among: servers.map { QueryController.reference(ofServer: $0) })
 
-            sourcesArray.add(source(server, activated: saved.value(forKey: "activated")))
-
-            serversArray.removeAll { ($0 as? NSDictionary)?.isEqual(server) == true }
+        for (saved, row) in zip(savedSources, change.rows) {
+            guard let row, queryRetrieve(servers[row]) else { continue }
+            sourcesArray.add(source(servers[row], activated: saved.value(forKey: "activated")))
         }
 
-        for case let server as NSDictionary in serversArray where queryRetrieve(server) {
+        for (row, server) in servers.enumerated() where !change.rows.contains(row) && queryRetrieve(server) {
             sourcesArray.add(source(server, activated: NSNumber(value: false)))
         }
 
@@ -683,17 +821,30 @@ extension QueryController {
 
         didChangeValue(forKey: "sourcesArray")
 
+        if autoQueryValue {
+            followNodes(change)
+            checkNodesOfShownInstance()
+        }
+
         // *********** Update Send To popup menu
 
         guard let sendToPopup else { return }
 
         let previousItem = sendToPopup.selectedItem?.title
+        let previousNode = sendToPopup.selectedItem?.representedObject as? DICOMNode
 
         sendToPopup.removeAllItems()
 
-        let ip = String(utf8String: GetPrivateIP()) ?? ""
-        sendToPopup.addItem(withTitle: String(format: NSLocalizedString("This Computer - %@/%@:%d", comment: ""),
-                                              UserDefaults.defaultAETitle() ?? "", ip, Int32(UserDefaults.defaultAEPort())))
+        let ae = UserDefaults.defaultAETitle() ?? ""
+        let port = Int32(UserDefaults.defaultAEPort())
+        func localTitle(_ address: String) -> String {
+            String(format: NSLocalizedString("This Computer - %@/%@:%d", comment: ""), ae, address, port)
+        }
+        sendToPopup.addItem(withTitle: localTitle("…"))
+        Task { @MainActor [weak item = sendToPopup.lastItem] in
+            let address = await Self.destinationAddress.value
+            item?.title = localTitle(address)
+        }
 
         sendToPopup.menu?.addItem(NSMenuItem.separator())
 
@@ -708,9 +859,21 @@ extension QueryController {
             }
 
             sendToPopup.addItem(withTitle: title)
+            sendToPopup.lastItem?.representedObject = node
 
             if title == previousItem {
                 sendToPopup.selectItem(withTitle: title)
+            }
+        }
+        // Renamed, the destination stays chosen. Gone from the list, too, for
+        // the retrieve to say so: what was meant for it is not to come here.
+        if let previousNode, let previousItem, sendToPopup.indexOfSelectedItem == 0 {
+            if let same = sendToPopup.itemArray.first(where: { ($0.representedObject as? DICOMNode).map { Self.isSameNode($0, previousNode) } ?? false }) {
+                sendToPopup.select(same)
+            } else {
+                sendToPopup.addItem(withTitle: previousItem)
+                sendToPopup.lastItem?.representedObject = previousNode
+                sendToPopup.select(sendToPopup.lastItem)
             }
         }
         captureWindowState()

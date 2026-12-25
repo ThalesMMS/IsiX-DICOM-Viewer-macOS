@@ -12,7 +12,9 @@ A name is also found whatever the order of its words, when the preferences
 say so (PatientNameAnyWordOrder): in the database, the first word matches from
 the start of any word of the name, so that «Jan Kowalski» finds KOWALSKI^JAN,
 for the browser's search field and the patient-list album, while the
-listener's C-FIND and the web portal keep the order; remotely, the Query
+listener's C-FIND and the web portal keep the order; a name in ideograms, which
+follows the one in Latin letters and an "=", is found from its start too, in
+both; remotely, the Query
 window asks the steps of PatientNameQueryForms (IsiXContracts), whose module
 tests cover the forms, and merges the answers of a step.
 
@@ -120,6 +122,34 @@ for typed in ["Jan Kowalski", "Kowalski Jan", "kowalski, jan", "Jan^Kowalski", "
 // With Soundex, the code of the first word is found at the start of any word too.
 emit("soundex-any", fetch(M.namePredicate("Jaan Kowalskee", soundex: code, anyOrder: true)))
 emit("soundex-kept", fetch(M.namePredicate("Jaan Kowalskee", soundex: code)))
+
+// Names in groups, separated by "=": Latin letters, ideograms, phonetic script.
+for object in try! orderContext.fetch(NSFetchRequest<NSManagedObject>(entityName: "Named")) { orderContext.delete(object) }
+for name in ["YAMADA^TAROU=山田^太郎=やまだ^たろう", "WANG^XIAODONG=王^小东", "Hong^Gildong=洪^吉洞=홍^길동", "Nowak^Jan=Łuk^Øle", "KOWALSKI^JAN"] {
+    let object = NSManagedObject(entity: named, insertInto: orderContext)
+    object.setValue(name, forKey: "name")
+    object.setValue(" XX", forKey: "soundex")
+}
+try! orderContext.save(); orderContext.reset()
+for typed in ["山田", "山田 太郎", "山田*", "山?", "やまだ", "홍", "洪", "王", "太郎", "yamada", "xiaodong", "luk"] {
+    emit("group-any-" + typed, fetch(M.namePredicate(typed, soundex: nil, anyOrder: true)))
+    emit("group-kept-" + typed, fetch(M.namePredicate(typed, soundex: nil)))
+}
+// Words separated by the space of a Japanese keyboard (U+3000), in the search or in the name, and by other commas.
+let wide = NSManagedObject(entity: named, insertInto: orderContext)
+wide.setValue("鈴木\u{3000}一郎", forKey: "name")
+try! orderContext.save(); orderContext.reset()
+for (key, separator) in [("space", " "), ("wide", "\u{3000}"), ("both", " \u{3000}"), ("japanese", "\u{3001}"), ("chinese", "\u{FF0C}"),
+                         ("arabic", "\u{060C}"), ("arabic-space", "\u{060C} "), ("tab", "\t")] {
+    for (name, first, second) in [("yamada", "山田", "太郎"), ("suzuki", "鈴木", "一郎"), ("kowalski", "kowal*", "J?n")] {
+        for order in [true, false] {
+            emit("separator-\(key)-\(name)-\(order)", fetch(M.namePredicate(first + separator + second, soundex: nil, anyOrder: order)))
+        }
+    }
+}
+emit("spaced", M.spaced("山田\u{3000}太郎^x, y*"))
+emit("group-any-soundex", fetch(M.namePredicate("山田", soundex: code, anyOrder: true)))
+emit("group-kept-soundex", fetch(M.namePredicate("山田", soundex: code)))
 '''
 
 results = {}
@@ -188,6 +218,19 @@ expected = {
     'soundex-any': 'KOWALSKI^JAN',
     'soundex-kept': '',
 }
+# A word in ideograms or in the phonetic script is found from the start of its
+# group, in both searches; a given name alone, only in any order.
+YAMADA, WANG, HONG = 'YAMADA^TAROU=山田^太郎=やまだ^たろう', 'WANG^XIAODONG=王^小东', 'Hong^Gildong=洪^吉洞=홍^길동'
+for typed, found in {'山田': YAMADA, '山田 太郎': YAMADA, '山田*': YAMADA, '山?': YAMADA, 'やまだ': YAMADA, '홍': HONG, '洪': HONG,
+                     '王': WANG, 'yamada': YAMADA, 'luk': 'Nowak^Jan=Łuk^Øle', 'soundex': YAMADA}.items():
+    expected['group-any-' + typed] = expected['group-kept-' + typed] = found
+for typed, found in {'太郎': YAMADA, 'xiaodong': WANG}.items():
+    expected.update({'group-any-' + typed: found, 'group-kept-' + typed: ''})
+for separator in ('space', 'wide', 'both', 'japanese', 'chinese', 'arabic', 'arabic-space', 'tab'):
+    for typed, found in {'yamada': YAMADA, 'suzuki': '鈴木\u3000一郎', 'kowalski': 'KOWALSKI^JAN'}.items():
+        for order in ('true', 'false'):
+            expected['separator-%s-%s-%s' % (separator, typed, order)] = found
+expected['spaced'] = '山田 太郎^x, y*'
 if results or not failures:
     for key, want in expected.items():
         if results.get(key) != want:
@@ -205,6 +248,12 @@ if 'PatientNameMatching.namePredicate(s, soundex: soundex ? { DicomStudy.soundex
     failures.append('the browser\'s name search is not the database\'s')
 if 'anyOrder: PreferencesSource.process.preferences[NetworkPreferences.findsPatientNamesInAnyWordOrder])' not in method:
     failures.append('the browser\'s name search does not find a name in any word order when the preferences say so')
+# The web portal asks the nodes for the words the database is searched for.
+portal = read('Horos/Sources/WebPortalConnection+Data.swift')
+at = portal.index('else if self.parameter("search") != nil {')
+portal = portal[at:portal.index('PatientNameMatching.namePredicate(self.stringParameter("search")', at)]
+if 'let typed = PatientNameMatching.spaced(self.stringParameter("search")! as String)' not in portal or 'beginning(with: typed, isName: true)' not in portal:
+    failures.append('the web portal asks the nodes for a name typed with another space as one word')
 if '!component.contains("*")' not in names:
     failures.append('a wildcard component would be turned into a pattern too')
 at = query.find('if let name = filters.patientName {')
@@ -213,8 +262,8 @@ for needed in ('PatientNameQueryForms.steps(\n                                fo
                'anyWordOrder: self.preferences[NetworkPreferences.findsPatientNamesInAnyWordOrder])',
                'PatientNameQueryForms.answers(of: steps, stops: { Thread.current.isCancelled }',
                'manager.addFilter(term + "*", forDescription: QueryWindowField.patientName.key)',
-               'let answered = QueryController.answered(manager)',
-               'PatientNameQueryForms.Answer((manager.queries() as? [Any]) ?? [], answered: answered)',
+               'let answer = self.ask(manager, days: filters.days, showError: showError)',
+               'PatientNameQueryForms.Answer(answer.studies, answered: answer.answered)',
                'QueryController.queryUID(study as AnyObject)'):
     if needed not in retry:
         failures.append('a remote search that found nothing is not asked again in the steps of the name: ' + needed.strip())
@@ -238,7 +287,8 @@ if 'server: server.properties' not in one or 'answered: found.answered' not in o
     failures.append('a node of the distant search does not say whether it answered')
 at = network.find('nonisolated class func queryStudies(forFilters filters: [AnyHashable: Any], server: [String: Any],')
 node = network[at:network.find('\n    }\n', at)] if at >= 0 else ''
-if 'found = (studiesForThisNode as? [Any], answered(qm))' not in node:
+if ('found = (qm.queries() as? [Any], answered(qm))' not in node
+        or 'found = (qm.queries() == nil ? nil : joined.studies, joined.answered)' not in node):
     failures.append('the query of one node does not say whether it answered')
 if 'Int32(found.queries)' not in retry:
     failures.append('the log does not say how many queries each node was asked for the name')

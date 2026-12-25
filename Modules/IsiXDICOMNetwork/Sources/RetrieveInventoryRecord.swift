@@ -51,7 +51,11 @@ struct RetrieveInventoryRecord: Codable, Sendable, Equatable {
     /// Instances not fetched because the WADO server's certificate was not
     /// trusted, with the reason given. Cleared for an instance once it arrives.
     var tlsUntrusted: [String: String]? = [:]
+    /// What the peer answered to each C-MOVE and C-GET, those of
+    /// earlier attempts first, and how many those are; nil in an older
+    /// manifest, which does not tell its attempts apart.
     var peerResponses: [[String: String]]? = []
+    var earlierResponses: Int? = nil
     var peerFailed: Set<String>? = []
     /// Instances the peer named or counted as failed in a final response
     /// that does not give them up, success or sub-operations refused for want
@@ -59,6 +63,10 @@ struct RetrieveInventoryRecord: Codable, Sendable, Equatable {
     /// are asked for again. One the peer later fails for good moves to
     /// `peerFailed`.
     var peerDeferred: Set<String>? = nil
+    /// Whether `peerFailed` was cleared of the instances refused here. Earlier
+    /// versions put them there when the peer named them as failed; done once,
+    /// so that what the peer fails for good afterwards stays there.
+    var refusalsSetApart: Bool? = nil
     var imported: Set<String> = []
     var duplicateInventory: Set<String> = []
     var queried: Date? = Date()
@@ -103,4 +111,8 @@ struct RetrieveInventoryRecord: Codable, Sendable, Equatable {
     /// yet matched to a listed instance; once matched, they move to
     /// `derived`.
     var unreferenced: [String: [String]]? = nil
+    /// Reports and ROIs of the app whose place another version of them took as
+    /// they were imported, by UID: the instance of that version. A node keeps
+    /// every version it was sent, and the index only the last one.
+    var superseded: [String: String]? = nil
 }

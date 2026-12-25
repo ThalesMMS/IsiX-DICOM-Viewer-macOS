@@ -35,6 +35,20 @@ public final class StorageLocations: NSObject {
         case appStore = 1
     }
 
+    /// The folder to search for the database. Looking it up must also work
+    /// before the user has created it or granted write access to it.
+    public static func databaseFolder(for channel: Channel, mode: Int32, chosenFolder: String?) -> String? {
+        switch mode {
+        case 0:
+            let directory: FileManager.SearchPathDirectory = channel == .appStore ? .applicationSupportDirectory : .documentDirectory
+            return FileManager.default.urls(for: directory, in: .userDomainMask).first?.path
+        case 1:
+            return chosenFolder
+        default:
+            return nil
+        }
+    }
+
     /// The folder in Application Support the given build writes to.
     public static func supportFolderName(for channel: Channel) -> String {
         switch channel {

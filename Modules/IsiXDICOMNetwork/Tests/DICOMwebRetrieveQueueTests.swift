@@ -131,6 +131,71 @@ private func run(_ queue: DICOMwebRetrieveQueue, client: StandInClient, taken: @
         #expect(client.calls.map(\.path) == ["studies/s"])
     }
 
+    @Test func aSeriesTheNodeDoesNotSendLeavesTheOthersToCome() {
+        func path(_ series: Int) -> String { "studies/s/series/\(series)" }
+        let persistent = StandInClient.Outcome.failure(failure(.http, 500))
+        let client = StandInClient(script: [path(2): [.failure(failure(.notFound, 404))], path(5): [persistent, persistent, persistent]])
+        let queue = DICOMwebRetrieveQueue(limit: 1)
+        for series in 1...8 { queue.enqueue(path: path(series), series: "\(series)", besideOthers: true) }
+        run(queue, client: client)
+        #expect(!queue.failed)
+        #expect(queue.completedPaths == Set([1, 3, 4, 6, 7, 8].map(path)))
+        #expect(client.calls.filter { $0.path == path(2) }.count == 1)
+        #expect(client.calls.filter { $0.path == path(5) }.count == 3)
+        #expect(queue.refusedSeries.map(\.series) == ["2", "5"])
+        #expect(queue.refusedSeries.map(\.failure.code) == [404, 500])
+        // The retrieve still reports a failure.
+        #expect(queue.hasUnresolvedFailure && queue.failure?.code == 404)
+    }
+
+    @Test func aSeriesNothingOfWhichIsHereIsAskedForWhole() {
+        #expect(DICOMwebRetrieveQueue.asksWhole(listed: ["1", "2"], local: ["9"]))
+        #expect(!DICOMwebRetrieveQueue.asksWhole(listed: ["1", "2"], local: ["9", "2"]))
+        #expect(!DICOMwebRetrieveQueue.asksWhole(listed: [], local: ["9"]))
+        let request = DICOMwebRetrieveRequest.listedSeries("a", study: "s")
+        #expect(request.path == "studies/s/series/a" && request.series == "a" && request.uid == nil)
+    }
+
+    @Test func aListedSeriesTheNodeDoesNotSendWholeIsLeftToItsInstances() {
+        func path(_ series: String) -> String { "studies/s/series/\(series)" }
+        let persistent = StandInClient.Outcome.failure(failure(.http, 503))
+        let client = StandInClient(script: [path("1"): [.failure(failure(.http, 501))], path("2"): [persistent, persistent, persistent],
+                                            path("3"): [.failure(failure(.network, -1005, handedOver: 4))]])
+        let queue = DICOMwebRetrieveQueue(limit: 1)
+        for series in ["1", "2", "3", "4"] { queue.enqueue(.listedSeries(series, study: "s")) }
+        run(queue, client: client)
+        // The others came, and nothing is missing until the instances are too.
+        #expect(!queue.failed && !queue.hasUnresolvedFailure && queue.failure == nil && queue.refusedSeries.isEmpty)
+        #expect(client.calls.map(\.path) == [path("1"), path("2"), path("3"), path("4"), path("2"), path("2")])
+        #expect(queue.completedPaths == [path("4")])
+        #expect(queue.takeInterrupted().map(\.path) == [path("3")])
+        // A failure no request can get past still stops everything.
+        let refused = StandInClient(script: [path("1"): [.failure(failure(.authentication, 401))]])
+        let stopped = DICOMwebRetrieveQueue(limit: 1)
+        for series in ["1", "2"] { stopped.enqueue(.listedSeries(series, study: "s")) }
+        run(stopped, client: refused)
+        #expect(stopped.failed && refused.calls.count == 1)
+    }
+
+    @Test func authenticationInASeriesAmongOthersStopsThemAll() {
+        let client = StandInClient(script: ["studies/s/series/1": [.failure(failure(.authentication, 401))]])
+        let queue = DICOMwebRetrieveQueue(limit: 1)
+        for series in ["1", "2"] { queue.enqueue(path: "studies/s/series/\(series)", series: series, besideOthers: true) }
+        run(queue, client: client)
+        #expect(queue.failed && queue.refusedSeries.isEmpty)
+        #expect(client.calls.count == 1)
+    }
+
+    @Test func theOnlySeriesLeftMissingStopsTheRetrieve() {
+        let client = StandInClient(script: ["studies/s/series/1": [.failure(failure(.notFound, 404))]])
+        let queue = DICOMwebRetrieveQueue(limit: 1)
+        queue.enqueue(path: "studies/s/series/1", series: "1")
+        queue.requeue(DICOMwebRetrieveRequest(path: "studies/s/series/1/instances/i", uid: "i", series: "1"))
+        run(queue, client: client)
+        #expect(queue.failed && queue.refusedSeries.isEmpty)
+        #expect(client.calls.count == 1)
+    }
+
     @Test func authenticationStopsAtOnce() {
         let client = StandInClient(script: ["studies/s/series/a/instances/i": [.failure(failure(.authentication, 401))]])
         let queue = DICOMwebRetrieveQueue(limit: 1)
@@ -138,6 +203,26 @@ private func run(_ queue: DICOMwebRetrieveQueue, client: StandInClient, taken: @
         run(queue, client: client)
         #expect(queue.failed)
         #expect(client.calls.count == 1)
+    }
+
+    @Test func aFullDiskStopsTheRetrieveAndAsksForNothingMore() {
+        let full = NSError(domain: NSCocoaErrorDomain, code: 640,
+                           userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: 28)])
+        #expect(DiskSpaceShortage.explains(full))
+        func path(_ instance: Int) -> String { "studies/s/series/a/instances/\(instance)" }
+        for handedOver in [0, 3] {
+            let client = StandInClient(script: [path(2): [.failure(DICOMwebRequestFailure(kind: .diskFull, code: 7, objectsHandedOver: handedOver,
+                                                                                         underlying: full))]])
+            let queue = DICOMwebRetrieveQueue(limit: 1)
+            for instance in 1...5 { queue.enqueue(path: path(instance), uid: "\(instance)", series: "a") }
+            run(queue, client: client)
+            #expect(client.calls.map(\.path) == [path(1), path(2)])
+            #expect(queue.failed && queue.failure?.kind == .diskFull)
+            #expect(queue.takeInterrupted().isEmpty)
+        }
+        // An answer cut or invalid for any other reason is asked for three times.
+        #expect(DICOMwebRecovery.action(for: failure(.invalidResponse, 4), attempts: 2) == .retry)
+        #expect(DICOMwebRecovery.action(for: failure(.invalidResponse, 4), attempts: 3) == .skip)
     }
 
     @Test func aCutStudyIsKeptToResumeInTheFallbackSyntax() {
@@ -219,5 +304,14 @@ private func run(_ queue: DICOMwebRetrieveQueue, client: StandInClient, taken: @
         #expect(!belongs(instance, object: ""))
         #expect(!belongs(instance, study: nil))
         #expect(belongs(DICOMwebRetrieveRequest(path: "studies/s"), object: "anything"))
+    }
+
+    /// Many instances asked for one by one, of a node whose identity provider is unavailable: each needs the same token.
+    @Test func aProviderStillUnavailableAfterItsAttemptsEndsTheRetrieve() {
+        var outage = failure(.network, 3)
+        outage.isOfSignIn = true
+        #expect(DICOMwebRecovery.action(for: outage, attempts: 1) == .retry)
+        #expect(DICOMwebRecovery.action(for: outage, attempts: DICOMwebRecovery.maximumAttempts) == .stop)
+        #expect(DICOMwebRecovery.action(for: failure(.network, -1005), attempts: DICOMwebRecovery.maximumAttempts) == .skip)
     }
 }

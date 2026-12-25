@@ -111,7 +111,7 @@ __attribute__((used)) int FV_Read_MM_HEAD(const char* data, FV_MM_HEAD* head) //
 	for (i = 0; i < FV_SPATIAL_DIMENSION; i++)
 	{
 		FV_Read_DIM_INFO(data, &head->DimInfo[i]);
-		data += sizeof(FV_MM_DIM_INFO);
+		data += FV_FILE_DIM_INFO_SIZE;
 	}
 
 	return 1;

@@ -31,6 +31,10 @@ static NSString *defaultROIName = nil;
     BOOL adopting;
     /// A brush ROI's mask, textureWidth x textureHeight bytes from its top left corner.
     NSMutableData *texture;
+    /// A rectangle the plugin turned, not in a viewer yet: its sides stay straight.
+    BOOL straight;
+    /// Whether the application draws the outline of hostState straight, once asked.
+    NSNumber *hostStraight;
     int textureWidth, textureHeight, textureUpLeftCornerX, textureUpLeftCornerY;
 }
 
@@ -123,6 +127,7 @@ static NSString *defaultROIName = nil;
 #pragma mark Binding to the application's ROI
 
 - (IsiXLegacyROIState*) isixHostState { return hostState; }
+- (IsiXLegacyViewerSession*) isixSession { return session; }
 
 - (void) isixBindToSession: (IsiXLegacyViewerSession*) s state: (IsiXLegacyROIState*) state
 {
@@ -141,6 +146,7 @@ static NSString *defaultROIName = nil;
 {
     adopting = YES;
     hostState = state;
+    hostStraight = nil;
     if (state.toolMode >= 0) type = (ToolMode) state.toolMode;
     name = state.name;
     comments = state.comment;
@@ -180,11 +186,12 @@ static NSString *defaultROIName = nil;
     return state;
 }
 
-- (void) isixPush
+- (BOOL) isixPush
 {
-    if (adopting || !session || !hostState) return;
+    if (adopting || !session || !hostState) return YES;
     IsiXLegacyROIState *updated = [session updateROI: hostState to: [self isixWantedState]];
     if (updated) [self isixAdoptHostState: updated];
+    return updated != nil;
 }
 
 #pragma mark Properties
@@ -201,6 +208,26 @@ static NSString *defaultROIName = nil;
     rect = r;
     if (type == t2DPoint) [points setArray: @[[IsiXLegacyMyPoint point: r.origin]]];
     [self isixPush];
+}
+
+static NSArray<NSValue*> *cornersOf(NSArray<IsiXLegacyMyPoint*> *outline)
+{
+    NSMutableArray<NSValue*> *corners = [NSMutableArray arrayWithCapacity: outline.count + 1];
+    for (IsiXLegacyMyPoint *p in outline) [corners addObject: [NSValue valueWithPoint: p.point]];
+    return corners;
+}
+
+/// The signed area of the outline (NSValue of NSPoint) in pixels, by the shoelace formula.
+static double outlineArea(NSArray<NSValue*> *outline)
+{
+    double area = 0;
+    NSUInteger count = outline.count;
+    for (NSUInteger i = 0; i < count; i++)
+    {
+        NSPoint p = outline[i].pointValue, q = outline[(i + 1) % count].pointValue;
+        area += p.x * q.y - q.x * p.y;
+    }
+    return area / 2;
 }
 
 /// A rectangle's and an oval's outline; the points of the others, which the plugin may change.
@@ -236,17 +263,45 @@ static NSString *defaultROIName = nil;
     [self isixPush];
 }
 
+/// The smoothed outline through `corners` (NSValue of NSPoint), empty when it cannot be smoothed.
+static NSArray<NSValue*> *smoothedOutline(NSArray<NSValue*> *corners, BOOL closed)
+{
+    return [IsiXLegacySplineBridge smooth: closed ? [corners arrayByAddingObject: corners[0]] : corners scale: 5];
+}
+
+/// The area of the ROI in its viewer, in cm², as the application measures it;
+/// 0 when it is in none, or the application gives none.
+- (double) isixHostArea
+{
+    if (!hostState || !session.isOpen) return 0;
+    return [session statisticsOf: hostState slice: hostState.slice phase: hostState.phase].areaCM2;
+}
+
+/// Whether the sides of a closed polygon stay straight with the smoothing on.
+/// The application turns a rectangle into a polygon that it does not smooth,
+/// and the plugin API does not tell it from the others: its area does.
+- (BOOL) isixIsStraight
+{
+    if (type != tCPolygon) return NO;
+    if (!hostState) return straight;
+    if (!hostStraight)
+    {
+        NSArray<NSValue*> *corners = hostState.points;
+        double area = 100 * [self isixHostArea], scale = pixelSpacingX * pixelSpacingY;
+        hostStraight = @(area > 0 && scale > 0 && corners.count >= 3
+                         && fabs(area - scale * fabs(outlineArea(corners))) < fabs(area - scale * fabs(outlineArea(smoothedOutline(corners, YES)))));
+    }
+    return hostStraight.boolValue;
+}
+
 /// The outline as the application smooths it: an open or closed polygon or a
 /// pencil stroke of three points or more, while the viewer preference for
 /// smoothing is on; the points otherwise. A polygon being drawn is smoothed open.
 - (NSMutableArray*) splinePoints
 {
     if (type != tOPolygon && type != tCPolygon && type != tPencil) return self.points;
-    if (points.count < 3 || ![IsiXLegacySplineBridge smoothsOutlines]) return self.points;
-    NSMutableArray<NSValue*> *outline = [NSMutableArray arrayWithCapacity: points.count + 1];
-    for (IsiXLegacyMyPoint *p in points) [outline addObject: [NSValue valueWithPoint: p.point]];
-    if (type != tOPolygon && ROImode != ROI_drawing) [outline addObject: outline[0]];
-    NSArray<NSValue*> *smoothed = [IsiXLegacySplineBridge smooth: outline scale: 5];
+    if (points.count < 3 || ![IsiXLegacySplineBridge smoothsOutlines] || [self isixIsStraight]) return self.points;
+    NSArray<NSValue*> *smoothed = smoothedOutline(cornersOf(points), type != tOPolygon && ROImode != ROI_drawing);
     if (smoothed.count == 0) return self.points;
     NSMutableArray *result = [NSMutableArray arrayWithCapacity: smoothed.count];
     for (NSValue *v in smoothed) [result addObject: [IsiXLegacyMyPoint point: v.pointValue]];
@@ -295,19 +350,18 @@ static NSString *defaultROIName = nil;
     return [self LengthFrom: a to: b inPixel: NO];
 }
 
-/// The signed area of the outline in pixels, by the shoelace formula.
-static double outlineArea(NSArray *outline)
+/// The pixels painted in the mask the plugin made; 0 for one the user painted, which the kit does not read.
+- (double) isixPaintedPixels
 {
-    double area = 0;
-    NSUInteger count = outline.count;
-    for (NSUInteger i = 0; i < count; i++)
-    {
-        NSPoint p = [(IsiXLegacyMyPoint*) outline[i] point], q = [(IsiXLegacyMyPoint*) outline[(i + 1) % count] point];
-        area += p.x * q.y - q.x * p.y;
-    }
-    return area / 2;
+    const unsigned char *bytes = texture.bytes;
+    double painted = 0;
+    for (NSUInteger i = 0; i < texture.length; i++) if (bytes[i]) painted++;
+    return painted;
 }
 
+/// A polygon, open or closed, and a pencil stroke have the area of the
+/// outline the viewer shows, smoothed or not, and a brush the painted pixels:
+/// in a viewer, those the application counts.
 - (float) roiArea
 {
     if (pixelSpacingX == 0 && pixelSpacingY == 0) return 0;
@@ -316,7 +370,14 @@ static double outlineArea(NSArray *outline)
     {
         case tROI: pixels = fabs(rect.size.width * rect.size.height); break;
         case tOval: pixels = M_PI * fabs(rect.size.width * rect.size.height); break;
-        case tCPolygon: case tOPolygon: case tPencil: pixels = fabs(outlineArea(points)); break;
+        case tCPolygon: case tOPolygon: case tPencil: pixels = fabs(outlineArea(cornersOf(self.splinePoints))); break;
+        case tPlain:
+        {
+            double area = [self isixHostArea];
+            if (area > 0) return area;
+            pixels = [self isixPaintedPixels];
+            break;
+        }
         default: return 0;
     }
     return pixels * pixelSpacingX * pixelSpacingY / 100.0;
@@ -327,7 +388,7 @@ static double outlineArea(NSArray *outline)
     if (type == tROI || type == tOval) return rect.origin;
     NSUInteger count = points.count;
     if (count == 0) return NSZeroPoint;
-    double area = outlineArea(points), cx = 0, cy = 0;
+    double area = outlineArea(cornersOf(points)), cx = 0, cy = 0;
     if (fabs(area) > 1e-9)
     {
         for (NSUInteger i = 0; i < count; i++)
@@ -343,10 +404,15 @@ static double outlineArea(NSArray *outline)
     return NSMakePoint(cx / count, cy / count);
 }
 
+/// Measured as -[DCMPix computeROI::::::] does, on the ROI's image: the one it
+/// was given, or the viewer's it is on.
 - (IsiXLegacyROIStatistics*) isixStatistics
 {
-    if (!session || !hostState) return nil;
-    return [session statisticsOf: hostState slice: hostState.slice phase: hostState.phase];
+    IsiXLegacyDCMPix *image = pix;
+    if (!image && session && hostState)
+        image = [[IsiXLegacyDCMPix alloc] initWithIsiXSession: session slice: hostState.slice phase: hostState.phase];
+    if (!image) [[IsiXLegacyDatabaseBridge shared] fail: [NSString stringWithFormat: @"The ROI %@ cannot be measured: it has no image (-setPix:).", name ?: @""]];
+    return [image isixStatisticsOf: self];
 }
 
 - (float) mean { return [self isixStatistics].mean; }
@@ -392,6 +458,7 @@ static double outlineArea(NSArray *outline)
     if (type == tROI || type == tOval)
     {
         // A rotated rectangle or oval becomes the polygon of its outline.
+        straight = type == tROI;
         type = tCPolygon;
         [points setArray: outline];
     }

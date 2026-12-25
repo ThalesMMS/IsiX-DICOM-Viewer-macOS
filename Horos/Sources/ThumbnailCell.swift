@@ -168,6 +168,7 @@ public final class ThumbnailCell: NSButtonCell {
     /// the series' name.
     public override func draw(withFrame frame: NSRect, in controlView: NSView) {
         super.draw(withFrame: frame, in: controlView)
+        MRThumbnailLabels.draw(self, in: frame, flipped: controlView.isFlipped)
         guard seriesNumber > 0 else { return }
 
         let label = String(seriesNumber) as NSString

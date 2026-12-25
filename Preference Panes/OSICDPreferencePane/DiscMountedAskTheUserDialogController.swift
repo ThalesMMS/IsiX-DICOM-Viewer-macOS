@@ -88,6 +88,20 @@ public final class DiscMountedAskTheUserDialogController: NSWindowController {
                                     _mountedPath?.lastPathComponent ?? "(null)", Int32(truncatingIfNeeded: _filesCount))
     }
 
+    /// Adds `text` below the question, in a window as much taller as it needs.
+    func addToQuestion(_ text: String) {
+        guard let window, let content = window.contentView, let label else { return }
+        label.stringValue += "\n\n" + text
+        let width = NSRect(x: 0, y: 0, width: label.frame.width, height: .greatestFiniteMagnitude)
+        let growth = ceil((label.cell?.cellSize(forBounds: width).height ?? 0) - label.frame.height)
+        guard growth > 0 else { return }
+        // The buttons stay at the bottom: by themselves the views go up with the top.
+        content.autoresizesSubviews = false
+        window.setContentSize(NSSize(width: content.frame.width, height: content.frame.height + growth))
+        content.autoresizesSubviews = true
+        label.setFrameSize(NSSize(width: label.frame.width, height: label.frame.height + growth))
+    }
+
     @IBAction @objc(buttonAction:)
     public func buttonAction(_ sender: NSButton) {
         _choice = sender.tag

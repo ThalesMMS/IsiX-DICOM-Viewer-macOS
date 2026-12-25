@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Plugin roles, the "No plugins" items and the plugin window's update download.
 
-Six defects found while PluginManager and PluginManagerController moved to
+Defects found while PluginManager and PluginManagerController moved to
 Swift, which kept them:
 
 1. The "No plugins available for this menu" items target the PluginManager
@@ -16,13 +16,19 @@ Swift, which kept them:
    whose tests cover a missing pluginType; here the menus are built from the
    declarations of synthetic plugins made for Horos or OsiriX: each role's
    menu and message, and the submenu of a plugin with several items.
-3. The availability lookups checked `count >= 1` before reading index 1 and
-   `>= 2` before index 2. There are always three, so nothing failed, but the
-   guards now say `> 1` and `> 2`.
+3. An availability label can outlive a folder. The real move and deletion
+   lookups must reject unknown labels and indices outside the chosen list.
 4. +releaseInstanciedObjectsOfClass: had no caller, and +unloadPluginBundle:
    was empty, called only by a loop over the loaded bundles at discovery and
    by +unloadPluginWithName:. Both are gone; +unloadPluginWithName:, which
    plugins may call, stays and still does nothing.
+   The fusion menu and +fusionPlugins, which only the discovery emptied, had
+   every command once more after each +setMenus::::; and the fusion sheet
+   numbered the commands by the place of their plugin's item in the menu, so a
+   submenu ran its first command whatever was chosen and the plugins after it
+   ran another one's. The menus are built several times here, with fusion
+   plugins of one and of several commands, and each command of the sheet's
+   menu, prepared and answered by ViewerFusion's code, runs itself.
 5. and 6. The catalog's installed check and the catalog web views' navigation
    decision left the app with the Horos catalog tab of the Plugins Manager.
 
@@ -39,7 +45,6 @@ plugins folder or the network.
 """
 from pathlib import Path
 import plistlib
-import re
 import subprocess
 import sys
 import tempfile
@@ -129,6 +134,7 @@ def run(executable):
 
 manager = source('PluginManager.swift')
 controller = source('PluginManagerController.swift')
+viewer_fusion = source('ViewerFusion.swift')
 failures = 0
 
 # ---------------------------------------------------------------- 1 and 2
@@ -137,7 +143,19 @@ registry = block(manager, 'fileprivate enum Registry {')
 objc_helpers = block(manager, 'fileprivate enum ObjC {')
 set_menus = block(manager, '@objc(setMenus::::)')
 former_menus = block(manager, '    private class func addFormerPluginMenuItems(')
+filter_lookup = block(manager, '    class func filter(in bundle:')
+availability = block(manager, '@objc public class func availabilities()')
+offered = block(manager, '    public class func offeredAvailabilities()')
+move = block(manager, '@objc(changeAvailabilityOfPluginWithName:to:)')
+# Exercise the folder selection only. Finish before the first filesystem call.
+delete = block(manager, '@objc(deletePluginWithName:availability:isActive:)')
+delete = delete[:delete.index('        let pluginURL = ')] + '        return path\n        #endif\n    }'
 sort_menu = block(manager, '@objc(sortMenu:)')
+fusion_sheet = '\n'.join(block(viewer_fusion, marker) for marker in (
+    '    static func fusionCommands(in menu', '    static func prepareFusionCommands(in menu', '    func blendingSheetDidEnd('))
+if 'ViewerFusion.prepareFusionCommands(in: fusionPlugins, target: viewer,' not in block(viewer_fusion, '    func completeDragOperation('):
+    print('FAIL: the fusion sheet does not prepare the commands of its menu')
+    raise SystemExit(1)
 no_plugins_at = manager.find('@objc(noPlugins:)')
 no_plugins = manager[no_plugins_at:manager.index('{', no_plugins_at)] + '{ noPluginsCalls += 1 }'
 if no_plugins_at < 0:
@@ -186,15 +204,51 @@ enum MenuShortcutCatalog { static func applyStoredAssignments(to menus: [NSMenu]
                                       _ reportMenu: NSMenu?) {}
     // The Report menu belongs to the application's own Plugins menu, which this host does not build.
     class func reportMenu(beside menu: NSMenu?) -> NSMenu? { nil }
+    class func fusionPluginsMenu() -> NSMenu! { Registry.fusionPluginsMenu }
     private class func databaseWindow() -> AnyObject? { nil }
 
 FORMERMENUS
+
+    FILTERLOOKUP
+
+    static var active = ["/user", "/system", "/bundle"]
+    static var inactive = ["/disabled/user", "/disabled/system", "/disabled/bundle"]
+    static var source = "/user"
+    static var destination: String?
+    class func activeDirectories() -> [Any]! { active }
+    class func inactiveDirectories() -> [Any]! { inactive }
+    class func pluginToManage(_ name: String, in folders: [String]) -> String? {
+        folders.contains(source) ? source + "/" + name : nil
+    }
+    class func movePlugin(fromPath: String, toPath: String) -> Bool { destination = toPath; return false }
+    class func askForRestartAfterPluginChanges() { fatalError("no file was moved") }
+    class func noteDeletion(ofPluginAt path: String, identifier: String?) { fatalError("no plugin was deleted") }
+
+    AVAILABILITYMETHODS
 
     SORTMENU
 
     SETMENUS
 
     NOPLUGINS
+}
+
+// The viewer the fusion sheet belongs to: it notes what it is asked to run.
+final class FusionViewer: NSObject {
+    var horos_blendedWindow: NSObject?
+    var ran: [(plugin: Bundle?, title: String)] = []
+    var code = 0
+    func clear8bitRepresentations() {}
+    func executeFilter(from name: String!) { ran.append((nil, name)) }
+    func executeFilter(from bundle: Bundle!, title: String!) { ran.append((bundle, title)) }
+    @objc(endBlendingType:) func endBlendingType(_ sender: NSMenuItem) { code = sender.tag }
+}
+final class ViewerFusion {
+    let viewer = FusionViewer()
+    var blended: [Int32] = []
+    func blend(withViewer other: NSObject?, blendingType: Int32) { blended.append(blendingType) }
+
+    FUSIONSHEET
 }
 
 Registry.pluginsBundleDictionnary = NSMutableDictionary()
@@ -232,6 +286,11 @@ for menu in [rois, database] {
     }
 }
 
+let noFusion = Registry.fusionPluginsMenu?.items.map(\.title) ?? []
+PluginManager.setMenus(filters, rois, others, database)
+check(noFusion == ["No plugins available for this menu"] && Registry.fusionPluginsMenu?.items.map(\.title) == noFusion && Registry.fusionPlugins?.count == 0,
+      "without a fusion plugin the menu says so, once: \(noFusion), then \(Registry.fusionPluginsMenu?.items.map(\.title) ?? [])")
+
 // Plugins made for Horos or OsiriX: their items, from their Info.plist.
 let folder = FileManager.default.temporaryDirectory.appendingPathComponent("horos-roles-" + UUID().uuidString)
 defer { try? FileManager.default.removeItem(at: folder) }
@@ -250,11 +309,27 @@ let declared: [(String, [String: Any])] = [
     ("Data", ["pluginType": "Database", "MenuTitles": ["Data Item"]]),
     ("Report", ["pluginType": "Report", "MenuTitles": ["Report Item"]]),
     ("Several", ["pluginType": "imageFilter", "MenuTitles": ["One", "(-", "Two"]]),
+    ("Mixed", ["pluginType": "roiTool", "MenuTitles": [["title": "Start"], "(-", "Middle", "-", ["title": "Settings"]] as [Any],
+               "ToolbarNames": ["Start", "Bar"]]),
+    ("OtherTool", ["pluginType": "roiTool", "MenuTitles": [["title": "Settings"]]]),
+    ("OnlySeparator", ["pluginType": "imageFilter", "MenuTitles": ["-"], "ToolbarNames": ["Bar2"]]),
 ]
 let dict = NSMutableDictionary()
+var owners: [String: SyntheticFilter] = [:]
 for (name, info) in declared {
     let bundle = former(name, info)
-    for title in (info["MenuTitles"] as! [String]) where title != "(-" { dict[title] = bundle }
+    let filter = SyntheticFilter()
+    owners[name] = filter
+    guard case .filter(let titles) = LegacyPluginDeclaration(info: info).registration(answersFilterImage: true) else {
+        check(false, "missing filter registration for \(name)"); continue
+    }
+    var entries = Registry.value(\.formerFilters)
+    entries[bundle] = (filter, Set(titles))
+    Registry.set(\.formerFilters, entries)
+    for title in titles {
+        dict[title] = bundle
+        Registry.change(\.plugins) { $0?[title] = filter }
+    }
 }
 Registry.pluginsDict = dict
 Registry.fusionPlugins = NSMutableArray(capacity: 0)
@@ -273,6 +348,95 @@ check(several?.items.map(\.title) == ["One", "", "Two"] && several?.items[1].isS
       "a plugin with several items has a submenu named after its executable: \(several?.items.map(\.title) ?? [])")
 check(item(rois, "No plugins available for this menu") == nil && item(database, "No plugins available for this menu") == nil,
       "a menu with a plugin's item has no placeholder")
+let mixed = item(rois, "Mixed")?.submenu
+check(mixed?.items.map(\.title) == ["Start", "", "Middle", "", "Settings"] &&
+      mixed?.items.map(\.isSeparatorItem) == [false, true, false, true, false],
+      "mixed declarations keep the original command order and both separators")
+check(item(filters, "-") == nil && item(filters, "(-") == nil && item(filters, "OnlySeparator") == nil &&
+      PluginManager.filter(in: nil, title: "-") == nil && PluginManager.filter(in: nil, title: "(-") == nil,
+      "separators cannot be invoked, even when they are the only menu entry")
+for (menu, name) in [(mixed, "Mixed"), (rois, "OtherTool")] {
+    guard let action = item(menu, "Settings"), let bundle = action.representedObject as? Bundle,
+          let filter = PluginManager.filter(in: bundle, title: action.title) as? SyntheticFilter else {
+        check(false, "missing action owner for \(name)"); continue
+    }
+    check(filter === owners[name], "duplicate title selected another plugin's filter")
+    check(PluginManager.filter(in: bundle, title: "Data Item") == nil, "a bundle cannot invoke an unrelated command")
+}
+check(PluginManager.filter(in: nil, title: "Settings") as? SyntheticFilter === owners["OtherTool"] &&
+      PluginManager.filter(in: nil, title: "Bar") as? SyntheticFilter === owners["Mixed"],
+      "string and toolbar calls keep their unqualified lookup")
+
+// The fusion sheet, after the menus were built several times: one item per
+// command, and each runs itself, also in a submenu, after one, and when another
+// plugin has a command of the same title.
+let fusionMenu = Registry.fusionPluginsMenu
+let fusions: [(String, [String])] = [("Many", ["First", "(-", "Second", "Settings"]), ("Angio", ["Subtraction Angio-CT"]), ("Late", ["Settings"]), ("More", ["Third", "Fourth"])]
+var expected: [String: Set<String>] = ["Fusion": ["Fusion Item"]]
+for (name, titles) in fusions {
+    var entries = Registry.value(\.formerFilters)
+    let commands = titles.filter { $0 != "(-" }
+    entries[former(name, ["pluginType": "fusionFilter", "MenuTitles": titles])] = (SyntheticFilter(), Set(commands))
+    Registry.set(\.formerFilters, entries)
+    expected[name] = Set(commands)
+}
+for _ in 0..<3 { PluginManager.setMenus(filters, rois, others, database) }
+let commands = ViewerFusion.fusionCommands(in: fusionMenu)
+check(fusionMenu === Registry.fusionPluginsMenu && fusionMenu?.items.first?.title == "Select a fusion plug-in" && fusionMenu?.numberOfItems == 6,
+      "the fusion menu keeps its heading and one item per plugin: \(fusionMenu?.items.map(\.title) ?? [])")
+check(commands.count == 8 && (Registry.fusionPlugins as? [String]) == commands.map(\.title),
+      "one item per fusion command, in the menu and in the list: \(Registry.fusionPlugins ?? [])")
+let sheet = ViewerFusion()
+ViewerFusion.prepareFusionCommands(in: fusionMenu, target: sheet.viewer, action: #selector(FusionViewer.endBlendingType(_:)))
+func choose(_ item: NSMenuItem) {
+    sheet.viewer.code = 99
+    _ = (item.target as? NSObject)?.perform(item.action, with: item)
+    sheet.blendingSheetDidEnd(nil, returnCode: Int32(sheet.viewer.code), contextInfo: nil)
+}
+if let heading = fusionMenu?.items.first { choose(heading) }
+check(sheet.viewer.code == 0 && sheet.viewer.ran.isEmpty && sheet.blended.isEmpty, "the heading runs nothing")
+var ran: [String: Set<String>] = [:]
+for command in commands {
+    sheet.viewer.ran = []
+    sheet.blended = []
+    choose(command)
+    let owner = (command.representedObject as? Bundle)?.bundleURL.deletingPathExtension().lastPathComponent ?? "none"
+    if command.title == "Subtraction Angio-CT" {
+        check(sheet.blended == [9] && sheet.viewer.ran.isEmpty, "the angiographic subtraction is the application's own")
+    } else {
+        check(sheet.viewer.ran.count == 1 && sheet.blended.isEmpty && sheet.viewer.ran.first?.title == command.title
+              && sheet.viewer.ran.first?.plugin === command.representedObject as? Bundle,
+              "\(command.title) of \(owner) ran \(sheet.viewer.ran.map(\.title))")
+    }
+    ran[owner, default: []].insert(command.title)
+}
+check(ran == expected, "every fusion command can be chosen: \(ran)")
+
+let labels = PluginManager.availabilities() as! [String]
+let name = "Test.horosplugin"
+func destination(_ label: String) -> String? {
+    PluginManager.destination = nil
+    PluginManager.changeAvailabilityOfPlugin(withName: name, to: label)
+    return PluginManager.destination
+}
+func selected(_ label: String?, active: Bool) -> String? {
+    PluginManager.deletePlugin(withName: name, availability: label, isActive: active)
+}
+check(destination(labels[1]) == "/system/" + name, "an active plugin moves to the active system folder")
+check(destination(labels[2]) == nil && destination("Unknown") == nil, "no move into the app or an unknown location")
+check(selected(labels[0], active: true) == "/user/" + name && selected(labels[0], active: false) == nil,
+      "deletion selects only the requested activation state")
+check(selected("Unknown", active: true) == nil, "unknown deletion label refused")
+PluginManager.source = "/disabled/user"
+check(destination(labels[1]) == "/disabled/system/" + name, "a disabled plugin moves to the disabled system folder")
+PluginManager.source = "/disabled/bundle"
+check(selected(labels[2], active: false) == "/disabled/bundle/" + name,
+      "an old installation inside the app can still be selected")
+PluginManager.source = "/disabled/user"
+PluginManager.inactive = ["/disabled/user"]
+check(destination(labels[1]) == nil && selected(labels[1], active: false) == nil,
+      "a label with no corresponding folder is refused by both operations")
+check(selected(nil, active: true) == "/disabled/user/" + name, "a call without a label checks both sets of folders")
 if failed > 0 { exit(1) }
 '''
 
@@ -331,6 +495,7 @@ final class ThreadsManager {
 @MainActor final class DownloadController: NSObject {
     private nonisolated let downloadingPlugins = Mutex<[String: PluginPackageDownload]>([:])
     @objc nonisolated func fakeThread(_ object: Any?) {}
+    let downloadStatusTextField: NSTextField? = nil
     func statusControls(forPath path: String) -> (NSTextField?, NSProgressIndicator?) { (nil, nil) }
     private func finishDownload(_ download: PluginPackageDownload, atPath path: String, error: Error?) {}
 DOWNLOAD
@@ -347,13 +512,13 @@ HELPER
 MainActor.assumeIsolated {
     let downloader = DownloadController()
     defer { downloader.cancelAll() }
-    downloader.exercise("http://127.0.0.1:1/package%20%2B%2520.zip?ticket=%2F#fragment")
-    downloader.exercise("http://127.0.0.1:1/%E6%97%A5%E6%9C%AC.zip")
+    downloader.exercise("https://127.0.0.1:1/package%20%2B%2520.zip?ticket=%2F#fragment")
+    downloader.exercise("https://127.0.0.1:1/%E6%97%A5%E6%9C%AC.zip")
     let expected = ["/tmp/synthetic-plugins/package +%20.zip", "/tmp/synthetic-plugins/日本.zip"].sorted()
     precondition(downloader.paths == expected)
-    downloader.exercise("http://127.0.0.1:1/%2e%2e")
-    downloader.exercise("http://127.0.0.1:1/a%2Fb.zip")
-    downloader.exercise("http://127.0.0.1:1/folder/")
+    downloader.exercise("https://127.0.0.1:1/%2e%2e")
+    downloader.exercise("https://127.0.0.1:1/a%2Fb.zip")
+    downloader.exercise("https://127.0.0.1:1/folder/")
     precondition(downloader.paths == expected)
     print("PASS: actual plugin download uses one decoded path segment, excludes query/fragment and rejects directory escapes")
 }
@@ -369,32 +534,21 @@ with tempfile.TemporaryDirectory(prefix='horos-plugin-roles-') as temporary:
         print('FAIL: HorosObjCException does not build: ' + exception.stderr[-2000:])
         raise SystemExit(1)
 
-    code = (roles_swift.replace('REGISTRY', registry).replace('OBJC', objc_helpers, 1)
-            .replace('SORTMENU', sort_menu).replace('FORMERMENUS', former_menus).replace('SETMENUS', set_menus).replace('NOPLUGINS', no_plugins))
+    code = (roles_swift.replace('REGISTRY', registry).replace('OBJC', objc_helpers, 1).replace('FILTERLOOKUP', filter_lookup)
+            .replace('AVAILABILITYMETHODS', '\n'.join([availability, offered, move, delete]))
+            .replace('SORTMENU', sort_menu).replace('FUSIONSHEET', fusion_sheet).replace('FORMERMENUS', former_menus).replace('SETMENUS', set_menus).replace('NOPLUGINS', no_plugins))
             
     module = [str(path) for path in sorted((root / 'Modules/IsiXPluginLoading/Sources').glob('*.swift'))]
     status = run(build(work, 'roles', code, filters_objc, filters_impl, [str(work / 'exception.o')] + module))
     if status == 0:
-        print('PASS: the items of former plugins go where their pluginType says, and "No plugins" reaches +noPlugins:')
+        print('PASS: plugin menus, owner-specific command lookup, empty menus and availability folder selection')
     failures += status
 
     status = run(build(work, 'download', download_swift.replace('DOWNLOAD', download_plugin),
                        '#import <Foundation/Foundation.h>\n'))
     failures += status
 
-# ---------------------------------------------------------------- 3 and 4
-
-guards = re.findall(r'availabilities\.count (>=|>) (\d+) && [^\n]*?availabilities\[(\d+)\]', manager)
-unsafe = [g for g in guards if int(g[2]) >= (int(g[1]) if g[0] == '>=' else int(g[1]) + 1)]
-# Three: the deletion reads the second and the third name, and the change of
-# availability the second. It no longer reads the third: the application is not
-# a place to move a plugin to.
-if len(guards) < 3 or unsafe:
-    print(f'FAIL: {len(guards)} availability guards found, {len(unsafe)} checking a count that does not cover the index read: '
-          + ', '.join(f'count {op} {n} before [{i}]' for op, n, i in unsafe))
-    failures += 1
-else:
-    print('PASS: every availability guard covers the index it reads')
+# ---------------------------------------------------------------- 4
 
 dead = [code for code in ('@objc(releaseInstanciedObjectsOfClass:)', 'releaseInstanciedObjects(',
                           '@objc(unloadPluginBundle:)', 'unloadPluginBundle(')

@@ -17,9 +17,6 @@ NS_ASSUME_NONNULL_BEGIN
 @interface IsiXDCMTKTransferSyntax : NSObject
 /// The transfer syntax named by `uid`; DCMTK's unknown one for any other.
 - (instancetype)initWithUID:(NSString *)uid;
-/// The transfer syntax DCMTK numbers `value` (an E_TransferSyntax, as the
-/// listener's preferences store it).
-- (instancetype)initWithDCMTKValue:(NSInteger)value NS_SWIFT_NAME(init(dcmtkValue:));
 - (instancetype)init NS_UNAVAILABLE;
 /// "" for one DCMTK does not know.
 @property (readonly, copy) NSString *uid;
@@ -58,10 +55,26 @@ NS_ASSUME_NONNULL_BEGIN
 /// `quality` as the encoders take it). This file is left as it was read. NO
 /// when it cannot be encoded so or written.
 - (BOOL)writeCopyToPath:(NSString *)path transferSyntax:(NSString *)transferSyntax quality:(int)quality;
+/// The same, with why a copy that was encoded could not be written (a full
+/// disk, a volume that went): nil when the encoding is what failed.
+- (BOOL)writeCopyToPath:(NSString *)path transferSyntax:(NSString *)transferSyntax quality:(int)quality
+               notSaved:(NSString *_Nullable __autoreleasing *_Nullable)notSaved
+    NS_SWIFT_NAME(writeCopy(toPath:transferSyntax:quality:notSaved:));
 
 /// The storage SOP class of the file at `path`, read up to its Pixel Data;
 /// nil when it has no identity or the class is not a storage class.
 + (nullable NSString *)storageSOPClassOfFileAtPath:(NSString *)path NS_SWIFT_NAME(storageSOPClassOfFile(atPath:));
+/// The same, with the UID of the transfer syntax the file is held in, from the
+/// same read: nil when there is no class to answer or DCMTK does not know it.
++ (nullable NSString *)storageSOPClassOfFileAtPath:(NSString *)path
+                                    transferSyntax:(NSString *_Nullable __autoreleasing *_Nullable)transferSyntax
+    NS_SWIFT_NAME(storageSOPClassOfFile(atPath:transferSyntax:));
+/// The SOP class of the file at `path` as its dataset names it, a private one
+/// or one DCMTK does not know included, and the UID of the transfer syntax the
+/// file is held in; nil when it has none. Only the first elements are read.
++ (nullable NSString *)sopClassOfFileAtPath:(NSString *)path
+                             transferSyntax:(NSString *_Nullable __autoreleasing *_Nullable)transferSyntax
+    NS_SWIFT_NAME(sopClassOfFile(atPath:transferSyntax:));
 @end
 
 /// How a C-STORE ended.

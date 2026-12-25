@@ -18,11 +18,19 @@ x86_64, and checks:
   from the fixture generators' formulas: Invert Data negates every sample
   exactly (an odd width included) and inverts colour but not alpha; T2 Fit Map
   matches the application's own T2 engine pixel by pixel (Horos/Sources/T2FitMap.swift,
-  compiled into the harness) and does not open a map once the viewer closed;
+  compiled into the harness) and does not open a map once the viewer closed,
+  or once its stack was turned end for end during the fit, and its command
+  refuses a series without two positive echo times before a task starts;
   ROI Enhancement matches the application's ROI Enhancement engine, follows a
   moved ROI and stops when the viewer closes; PointsToLine puts ⌊distance⌋
   points on the nearest slices of an axial and an oblique stack; JPEG to
-  DICOM decodes PNG, TIFF and JPEG the right way up into the selected study.
+  DICOM decodes PNG, TIFF and JPEG the right way up into the one study
+  selected, whatever is selected later, names it in its panel, and refuses
+  several studies, a study whose UID another one has, one of a shared
+  database, and another database;
+  a folder of large photographs goes in batches of at most 256 MB of pixels,
+  one series numbered through, and a conversion that is cancelled or fails
+  halfway leaves none of its files and says what is already in the study.
 
 The in-app check, against the application's own viewers, ROIs, DICOM writer
 and database, is a separate run; these are the plugins' own contracts.
@@ -44,6 +52,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PILOTS = ROOT / 'Plugins' / 'Pilots'
 HARNESS = ROOT / 'tests' / 'fixtures' / 'isix-pilots' / 'PilotHarness.swift'
 NATIVE = [ROOT / 'Horos' / 'Sources' / 'T2FitMap.swift', ROOT / 'Horos' / 'Sources' / 'ROIEnhancement.swift']
+# What JPEG to DICOM's open panel says, which no test opens.
+PANEL = PILOTS / 'JPEGToDICOM' / 'Sources' / 'DestinationStudy.swift'
 NAMES = ['InvertData', 'T2FitMap', 'ROIEnhancement', 'PointsToLine', 'JPEGToDICOM']
 failures = []
 
@@ -90,6 +100,8 @@ check(pilot_builder.pilots() == sorted(NAMES), f'pilots found: {pilot_builder.pi
 
 
 def scan_sources():
+    check('panel.message = DestinationStudy.message(for: study)' in (PANEL.parent / 'JPEGToDICOMPlugin.swift').read_text(),
+          'the open panel of JPEG to DICOM does not name the study')
     for name in NAMES:
         for source in sorted((PILOTS / name / 'Sources').glob('*.swift')):
             body = source.read_text()
@@ -155,8 +167,13 @@ def verify(arch, report):
     for mean, nominal in zip(t2.get('compartmentMeans', []), [40, 80, 120, 200]):
         check(abs(mean - nominal) <= 0.01 * nominal, tag + f'T2 compartment mean {mean} not within 1% of {nominal}')
     check(t2.get('geometryEqual') is True, tag + 'the map does not keep the first echo geometry')
+    check(t2.get('viewersInOrder') == 2 and t2.get('viewersAfterTurn') == 1, tag + f'T2 with the stack turned during the fit: {t2}')
+    check('images of the source viewer moved while the fit ran: nothing opened' in t2.get('journal', ''), tag + 'T2 does not say why no map opened')
     check(t2.get('viewersAfterCancel') == 1 and t2.get('tasksAfterCancel') == 0, tag + f'T2 after closing mid-fit: {t2}')
     check('viewer closed: fit cancelled' in t2.get('journal', ''), tag + f'T2 journal: {t2.get("journal")}')
+
+    check(t2.get('echoTimeMessages') == ['T2 Fit Map needs at least two positive echo times (TE).'] * 3,
+          tag + f'T2 without two echo times: {t2.get("echoTimeMessages")}')
 
     roi = report['ROIEnhancement']
     check('error' not in roi, tag + f'ROI Enhancement: {roi.get("error")}')
@@ -185,6 +202,15 @@ def verify(arch, report):
     jpeg = report['JPEGToDICOM']
     check('error' not in jpeg, tag + f'JPEG to DICOM: {jpeg.get("error")}')
     check(jpeg.get('withoutSelection') == 0, tag + 'images were written without a selected study')
+    check(jpeg.get('withSeveralSelected') == 0, tag + 'images were written with two studies selected')
+    check(jpeg.get('severalMessage') == '2 studies are selected in the database window. Select only the one the images go to.',
+          tag + f'the command with two studies selected: {jpeg.get("severalMessage")}')
+    check(jpeg.get('withCopySelected') == 0, tag + 'images were written into one of two studies with the same UID')
+    check(jpeg.get('withSharedSelected') == 0, tag + 'images were written for a study selected in a shared database')
+    check(jpeg.get('afterDatabaseChange') == 0 and jpeg.get('failures') == 6, tag + f'refused conversions: {jpeg.get("journal")}')
+    start = 'Select images or folders of images to convert to DICOM in the study of '
+    check(jpeg.get('panelMessages') == [f'{start}RASTER^IMPORT (ID RASTER), {jpeg.get("studyDate")}, raster', start + 'a patient without a name'],
+          tag + f'panel messages: {jpeg.get("panelMessages")}')
     check(jpeg.get('series') == [{'study': '1.2.826.0.1.3680043.10.1188.7', 'description': 'loose', 'images': 1},
                                  {'study': '1.2.826.0.1.3680043.10.1188.7', 'description': 'Holiday pictures', 'images': 2}],
           tag + f'JPEG series: {jpeg.get("series")}')
@@ -201,6 +227,29 @@ def verify(arch, report):
             check(image['maxError'] == 0 and image['maxErrorFromPicture'] == 0, tag + f'lossless image {index} changed: {image}')
     check(jpeg.get('importedBatches') == [1, 2], tag + f'imports {jpeg.get("importedBatches")}')
     check(jpeg.get('temporaryFilesLeft') == 0, tag + 'the plugin left its written files behind')
+    small = jpeg.get('smallSeries', [])
+    check(len({one['uid'] for one in small}) == 2 and all(one['first'] == 1 for one in small), tag + f'two small series: {small}')
+
+    batches = jpeg.get('batches', {})
+    whole, cancelled, unreadable = (batches.get(name, {}) for name in ('whole', 'cancelled', 'unreadable'))
+    series = whole.get('requests', [])
+    check([one['first'] for one in series] == [1, 4], tag + f'numbering of the batches: {series}')
+    check(len({(one['uid'], one['number']) for one in series}) == 1 and series[0]['number'] > 0
+          and re.fullmatch(r'2\.25\.[1-9]\d{0,38}', series[0]['uid']), tag + f'the batches are not of one series: {series}')
+    check(whole.get('bytes') == [240_000_000, 160_000_000], tag + f'pixels held for each request: {whole.get("bytes")}')
+    shades = [shade for batch in whole.get('firstSamples', []) for shade in batch]
+    check(len(shades) == 5 and all(abs(shade - 40 * n) <= 3 for n, shade in enumerate(shades, 1)), tag + f'photographs in the batches: {shades}')
+    check(whole.get('imported') == [3, 2] and '5 images written, 5 imported' in whole.get('journal', ''), tag + f'batches: {whole}')
+    # Cancelled during the first batch, which is imported: nothing more is written.
+    check(cancelled.get('imported') == [3] and '3 of the 5 images' in cancelled.get('journal', ''), tag + f'cancelled: {cancelled}')
+    check(unreadable.get('imported') == [3] and re.search(r'failed: 6\.jpg is not an image .* 3 of the 6 images of "Photographs" were already added',
+                                                          unreadable.get('journal', '')), tag + f'unreadable photograph: {unreadable}')
+    check([one.get('temporaryFilesLeft') for one in (whole, cancelled, unreadable)] == [0, 0, 0], tag + f'files left behind: {batches}')
+    # What report() is given goes into the journal as "failed:", and into the alert.
+    check(jpeg.get('withoutImages') == 'failed: There are no images among the chosen files.', tag + f'a folder without images: {jpeg.get("withoutImages")}')
+    check('1 imported' in jpeg.get('refused', '') and jpeg.get('refused', '').endswith(
+          'failed: The database did not accept 1 of the images. The first reason: The file is not a DICOM file.'),
+          tag + f'an image the database refused: {jpeg.get("refused")}')
 
 
 scan_sources()
@@ -245,7 +294,7 @@ with tempfile.TemporaryDirectory(prefix='isix-pilots-') as temporary:
         subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', '-target', f'{arch}-apple-macos15.0', '-module-name', 'PilotHarness',
                         '-F', str(host_kit), '-framework', 'IsiXPluginKit', '-Xlinker', '-rpath', '-Xlinker', str(host_kit),
                         '-I', str(loading), '-L', str(loading), '-lIsiXPluginLoading',
-                        '-o', str(harness), str(main), *map(str, NATIVE)], check=True)
+                        '-o', str(harness), str(main), *map(str, NATIVE), str(PANEL)], check=True)
         command = [str(harness), *map(str, bundles), str(work / f'run-{arch}')]
         if arch == 'x86_64':
             command = ['arch', '-x86_64', *command]

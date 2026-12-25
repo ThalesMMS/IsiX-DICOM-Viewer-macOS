@@ -20,6 +20,7 @@ import IsiXContracts
     var formerFiles: [ROIImageReference: Data] = [:]
     var written: [String: Data] = [:]
     var indexed: [String] = []
+    var refusal: ROIArchiveFailure?
     private var made = 0
 
     func storedArchive(of image: ROIImageReference) -> StoredROIArchive? {
@@ -31,15 +32,16 @@ import IsiXContracts
         if reports[image] != nil {
             return ROIArchiveDestination(path: image.reportComment, exists: true, replacesFormerFile: false)
         }
-        let replaces = formerFiles.removeValue(forKey: image) != nil
         made += 1
-        return ROIArchiveDestination(path: "new-\(made)", exists: false, replacesFormerFile: replaces)
+        return ROIArchiveDestination(path: "new-\(made)", exists: false, replacesFormerFile: formerFiles[image] != nil)
     }
 
-    func write(_ archive: Data, to destination: ROIArchiveDestination, of image: ROIImageReference) -> Bool {
+    func write(_ archive: Data, to destination: ROIArchiveDestination, of image: ROIImageReference) throws(ROIArchiveFailure) -> String {
+        if let refusal { throw refusal }
         written[destination.path] = archive
         reports[image] = archive
-        return true
+        formerFiles[image] = nil
+        return destination.path
     }
 
     func index(_ paths: [String]) {
@@ -50,11 +52,15 @@ import IsiXContracts
 /// What the viewer does with the port: save an image's ROIs when they changed,
 /// read them back, and add the files written to the database.
 @MainActor private func save(_ archive: Data, roiCount: Int, unchanged: Bool, of image: ROIImageReference,
-                             in store: some ROIStoring) -> String? {
-    guard let destination = store.destination(of: image),
-          destination.needsWriting(roiCount: roiCount, unchanged: { unchanged }),
-          store.write(archive, to: destination, of: image) else { return nil }
-    return destination.path
+                             in store: some ROIStoring) -> ROIArchiveOutcome {
+    guard let destination = store.destination(of: image) else { return .failed(.notWritten) }
+    guard destination.needsWriting(roiCount: roiCount, unchanged: { unchanged }) else { return .unchanged }
+    do {
+        try store.write(archive, to: destination, of: image)
+        return .written(path: destination.path, archive: archive)
+    } catch {
+        return .failed(error)
+    }
 }
 
 @MainActor struct ROIStoringTests {
@@ -64,12 +70,6 @@ import IsiXContracts
         #expect(image.reportComment == "1.2.3.4-2")
         #expect(ROIImageReference(sopInstanceUID: "", frame: 0).reportComment == "-0")
         #expect(image != ROIImageReference(sopInstanceUID: "1.2.3.4", frame: 3))
-    }
-
-    @Test func onlyAReportIsWhatALaterSaveComparesWith() {
-        let archive = Data([1, 2, 3])
-        #expect(StoredROIArchive(archive: archive, isReport: true).savedArchive == archive)
-        #expect(StoredROIArchive(archive: archive, isReport: false).savedArchive.isEmpty)
     }
 
     @Test func nothingIsWrittenWithoutROIsOrAFileToEmpty() {
@@ -88,18 +88,17 @@ import IsiXContracts
         #expect(existing.needsWriting(roiCount: 2) { false })
         let moved = ROIArchiveDestination(path: "b", exists: false, replacesFormerFile: true)
         #expect(moved.needsWriting(roiCount: 2) { true })
-        #expect(!moved.needsWriting(roiCount: 0) { true }, "an empty former file is not written again")
+        #expect(moved.needsWriting(roiCount: 0) { false }, "ROIs that were all deleted leave the former folder too")
     }
 
     @Test func aSavedArchiveIsReadBackAsTheImagesReport() {
         let store = StandInStore()
         let archive = Data("rois".utf8)
-        let path = save(archive, roiCount: 1, unchanged: false, of: image, in: store)
-        #expect(path == "new-1")
+        #expect(save(archive, roiCount: 1, unchanged: false, of: image, in: store) == .written(path: "new-1", archive: archive))
         #expect(store.storedArchive(of: image) == StoredROIArchive(archive: archive, isReport: true))
         // Saved again unchanged: the report stays as it is.
-        #expect(save(archive, roiCount: 1, unchanged: true, of: image, in: store) == nil)
-        store.index([path].compactMap { $0 })
+        #expect(save(archive, roiCount: 1, unchanged: true, of: image, in: store) == .unchanged)
+        store.index(["new-1"])
         #expect(store.indexed == ["new-1"])
         #expect(store.storedArchive(of: ROIImageReference(sopInstanceUID: "1.2.3.4", frame: 0)) == nil, "another frame has none")
     }
@@ -109,10 +108,20 @@ import IsiXContracts
         store.formerFiles[image] = Data("old".utf8)
         let stored = store.storedArchive(of: image)
         #expect(stored?.isReport == false)
-        #expect(stored?.savedArchive.isEmpty == true)
-        #expect(save(Data("old".utf8), roiCount: 1, unchanged: true, of: image, in: store) == "new-1",
+        #expect(save(Data("old".utf8), roiCount: 1, unchanged: true, of: image, in: store) == .written(path: "new-1", archive: Data("old".utf8)),
                 "unchanged ROIs of the former folder are written to their report")
         #expect(store.formerFiles.isEmpty)
         #expect(store.storedArchive(of: image)?.isReport == true)
+    }
+
+    @Test func aRefusedWriteIsToldFromNoChangeAndKeepsWhatWasStored() {
+        let store = StandInStore()
+        store.formerFiles[image] = Data("old".utf8)
+        store.refusal = .volumeFull("/Volumes/Data")
+        #expect(save(Data("new".utf8), roiCount: 1, unchanged: false, of: image, in: store) == .failed(.volumeFull("/Volumes/Data")))
+        #expect(store.storedArchive(of: image)?.archive == Data("old".utf8), "the former file goes only once its ROIs are in a report")
+        store.refusal = nil
+        #expect(save(Data("new".utf8), roiCount: 1, unchanged: false, of: image, in: store) == .written(path: "new-2", archive: Data("new".utf8)))
+        #expect(store.storedArchive(of: image) == StoredROIArchive(archive: Data("new".utf8), isReport: true))
     }
 }

@@ -10,6 +10,11 @@ measure = (root / 'Horos/Sources/ViewerROIVolume.swift').read_text(encoding='utf
 job = (root / 'Modules/IsiXROI/Sources/ROIVolumeJob.swift').read_text(encoding='utf-8')
 points = (root / 'Modules/IsiXROI/Sources/ROIValueStatistics.swift').read_text(encoding='utf-8')
 volume = (root / 'Horos/Sources/ROIVolume.swift').read_text(encoding='utf-8')
+surface = (root / 'Horos/Sources/ROIVolumeView.swift').read_text(encoding='utf-8')
+actors = (root / 'Horos/Sources/VRController+Points.swift').read_text(encoding='utf-8')
+movie = (root / 'Horos/Sources/VRController+Movie.swift').read_text(encoding='utf-8')
+manager = (root / 'Horos/Sources/ROIVolumeManagerController.swift').read_text(encoding='utf-8')
+outline = (root / 'Horos/Sources/ROIManagerController.swift').read_text(encoding='utf-8')
 pbx = (root / 'Horos.xcodeproj/project.pbxproj').read_text(encoding='utf-8')
 xib = (root / 'Horos/Resources/en.lproj/Viewer.xib').read_text(encoding='latin1', errors='replace')
 start = controller.index('@objc(computeVolume:points:generateMissingROIs:generatedROIs:computeData:error:)')
@@ -51,6 +56,17 @@ if 'ROIVolumeGeometry.volume(from:' not in volume:
 if 'sliceLocation' in volume and 'ROIVolumeGeometry' not in volume:
     print('FAIL: ROIVolume still volumes from sliceLocation alone', file=sys.stderr)
     sys.exit(1)
+# The 2D and 3D windows can display different phases. Both the measurements
+# and the actor must use the contours of the requested phase, even when a
+# neighbouring phase does not contain a corresponding group.
+assert 'movie: m' in actors and 'volume.sourceMovie = m' in actors
+assert 'other.name() == changed.name()' in actors and 'object(at: index)' not in actors[actors.index('func updateROIVolume'):]
+assert 'old.matches(contours, excluding: edited)' in actors
+assert 'movie: sourceMovie' in volume and 'seriesOrigins = sourceImages.map' in volume
+assert 'phase: movie' in surface and 'vc.roiList(movie)' in surface and 'forMovieIndex: Int32(movie)' in surface
+assert 'notifyVolumeManager()' in movie and 'notifyVolumeManager()' in actors
+assert 'roiVolumesController?.content = volumes' in manager
+assert 'listedMovie != viewer?.curMovieIndex()' in outline
 if 'ROIVolumeGeometry.swift' not in pbx:
     print('FAIL: ROIVolumeGeometry.swift is not in the app target', file=sys.stderr)
     sys.exit(1)

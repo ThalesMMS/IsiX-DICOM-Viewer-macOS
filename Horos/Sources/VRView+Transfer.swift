@@ -80,8 +80,13 @@ extension VRView {
 
     // MARK: - The editors' notifications
 
+    /// The window the editors of this view are sheets of: its controller's, which
+    /// the view leaves in full screen.
+    private var editedWindow: NSWindow? { horos_controller?.window ?? window }
+
     @objc(CLUTChanged:)
     func clutChanged(_ note: Notification) {
+        guard TransferEditorSheet.shows(note.object, in: editedWindow) else { return }
         var r = [UInt8](repeating: 0, count: 256), g = [UInt8](repeating: 0, count: 256), b = [UInt8](repeating: 0, count: 256)
 
         (note.object as AnyObject).convertCLUT(&r, &g, &b)
@@ -91,6 +96,7 @@ extension VRView {
 
     @objc(OpacityChanged:)
     func opacityChanged(_ note: Notification) {
+        guard TransferEditorSheet.shows(note.object, in: editedWindow) else { return }
         let points = (note.object as AnyObject?)?.perform(NSSelectorFromString("getPoints"))?.takeUnretainedValue() as? [Any]
         setOpacity(points)
     }
@@ -125,11 +131,18 @@ extension VRView {
         horos_blendingWl = iwl
         horos_blendingWw = iww
 
+        buildBlendingFunctions()
+
+        needsDisplay = true
+    }
+
+    /// The fused series' opacity and colour over its window, on the scale of
+    /// its 16 bits. A full-depth capture has functions of its own, and finds
+    /// these when it ends.
+    @nonobjc func buildBlendingFunctions() {
         let bounds = blendingWindowBounds
         horos_vtk.buildBlendingOpacity(fromTable: horos_alpha, start: bounds.start, end: bounds.end)
         horos_vtk.buildBlendingColour(fromTable: horos_blendingtable, start: bounds.start, end: bounds.end)
-
-        needsDisplay = true
     }
 
     @objc(setBlendingFactor:)
@@ -143,7 +156,7 @@ extension VRView {
             horos_blendingFactor = a
             let alpha = horos_alpha
 
-            if horos_vtk.volumeBlendModeIsMaximumIntensity {
+            if horos_vtk.hasVolumeMapper && renderingMode == 1 { // Maximum intensity
                 a *= 2
 
                 for i in 0..<256 {

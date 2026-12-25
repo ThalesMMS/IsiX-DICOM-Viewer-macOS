@@ -706,6 +706,23 @@ public final class PreferencesWindowController: NSWindowController, NSWindowDele
         LaunchPreferenceMigrations.copyDefaultDatabaseLocation(in: processGraph.preferences)
         processGraph.currentBrowser?.resetToLocalDatabase()
     }
+
+    /// Quits and opens the application again, once the database window agrees,
+    /// for a default database that was chosen: what waits in the incoming
+    /// folder of the open one stays there. `stale` names the preferences whose
+    /// launch arguments no longer hold.
+    func reopenApplication(droppingArgumentsFor stale: Set<String>) {
+        guard let lifecycle = processGraph.appController?.lifecycle,
+              processGraph.currentBrowser?.shouldTerminate(nil) ?? true else { return }
+        if case .notScheduled(let reason) = lifecycle.restartAlreadyAgreed(self, droppingArgumentsFor: stale) {
+            // The database window agreed and let go of its database: the application cannot go on.
+            NSLog("Preferences: the application could not be scheduled to reopen: %@", reason as NSString)
+            HorosAlertPanel.runInformational(title: NSLocalizedString("Restart", comment: ""),
+                                             message: NSLocalizedString("Restart IsiX DICOM Viewer to apply this change.", comment: ""),
+                                             defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            lifecycle.finishTerminationToReopen(self)
+        }
+    }
 }
 
 // MARK: - Searching

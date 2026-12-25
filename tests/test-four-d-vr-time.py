@@ -1,6 +1,19 @@
 #!/usr/bin/env python3
-"""VR and the MIP panel open the aligned 4D time, not volume 0."""
+"""VR and the MIP panel open the aligned 4D time, not volume 0, and show one time of two fused series.
+
+The window's -setMovieFrame: and the view's change of volume are compiled as
+the sources have them, over stand-ins of the pipeline and of the 2D viewers:
+at each time the pipeline holds the voxels of that time of both series, the
+2D viewer of the fused one stays on its own, and a fused series of one time is
+the same at every time. The 4D and the rotation exports go through the same
+-setMovieFrame:.
+
+    python3 tests/test-four-d-vr-time.py [<git revision>]
+
+A revision reads the window and the view from it: the negative control.
+"""
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -78,6 +91,136 @@ with tempfile.TemporaryDirectory(prefix='horos-vr-4d-time-') as tmp:
         str(p / 'main.swift'), '-o', str(p / 'test')
     ], check=True)
     subprocess.run([str(p / 'test')], check=True)
+
+def method(name, declaration):
+    """A method of an extension, from `func` through its closing brace."""
+    path = 'Horos/Sources/' + name
+    text = subprocess.run(['git', '-C', str(root), 'show', sys.argv[1] + ':' + path], capture_output=True, check=True,
+                          text=True).stdout if len(sys.argv) > 1 else (root / path).read_text(encoding='utf-8')
+    found = re.search(r'\n    [^\n]*?(' + re.escape(declaration) + r'.*?\n    \})\n', text, re.S)
+    if not found:
+        sys.exit('FAIL: no %s in %s; this test needs a new look' % (declaration, name))
+    return found.group(1)
+
+
+FUSED = r"""
+import Foundation
+
+struct Buffer { var data: UnsafeMutableRawPointer? }
+/// The 2D viewer of a series whose every voxel is ten times its time, plus one.
+final class ViewerController {
+    let times: [UnsafeMutablePointer<Float>], shown: Int
+    init(times count: Int, shown: Int) {
+        times = (0..<count).map { let voxel = UnsafeMutablePointer<Float>.allocate(capacity: 1); voxel.pointee = Float($0 * 10 + 1); return voxel }
+        self.shown = shown
+    }
+    func maxMovieIndex() -> Int16 { Int16(times.count) }
+    func volumePtr() -> UnsafeMutablePointer<Float>? { times[shown] }
+    func volumePtr(_ time: Int) -> UnsafeMutablePointer<Float>? { times[FourDSeriesGuard.wrappedIndex(time, count: times.count)] }
+}
+enum BrowserController {
+    /// The 16 bits of a volume of one voxel.
+    static func multiThreadedImageConvert(_ what: String, _ from: UnsafeMutablePointer<Buffer>, _ to: UnsafeMutablePointer<Buffer>, _ offset: Float, _ scale: Float) {
+        to.pointee.data!.storeBytes(of: UInt16(from.pointee.data!.load(as: Float.self)), as: UInt16.self)
+    }
+}
+final class Pipeline {
+    var fusedVoxels: UnsafeMutableRawPointer?, hasVolumeMapper = true
+    func setImportVoxels(_ voxels: UnsafeMutableRawPointer) {}
+    func updateImport() throws {}
+    func discardVolumeMapper() {}
+    func attachVolumeMapper() {}
+    func setBlendingImportVoxels(_ voxels: UnsafeMutableRawPointer) { fusedVoxels = voxels }
+    func updateBlendingImport() {}
+    func discardBlendingMapper() {}
+}
+func buffer(_ data: UnsafeMutableRawPointer? = nil) -> UnsafeMutablePointer<Buffer> {
+    let made = UnsafeMutablePointer<Buffer>.allocate(capacity: 1)
+    made.initialize(to: Buffer(data: data))
+    return made
+}
+final class View {
+    unowned let horos_controller: VRController?
+    let horos_vtk = Pipeline(), horos_isRGB = false, horos_isBlendingRGB: Bool, horosFullDepthMode = false, horos_fusedFullDepth = false
+    var horos_data: UnsafeMutablePointer<Float>?, horos_data8: UnsafeMutablePointer<Int8>? = .allocate(capacity: 2), horos_data8IsCurrent = false
+    let horos_srcf = buffer(), horos_blendingSrcf = buffer(), horos_blendingDst8: UnsafeMutablePointer<Buffer>
+    var horos_blendingController: ViewerController?, horos_blendingData: UnsafeMutablePointer<Float>?
+    var horos_blendingData8: UnsafeMutablePointer<Int8>? = .allocate(capacity: 2)
+    let horos_blendingOFFSET16: Float = 0, horos_blendingValueFactor: Float = 1
+    var engine: Int32 = 2, horos_engine: Int32 = 2, lowResLODFactor: Float = 1, horos_LOD: Float = 2
+    let horosIsHiddenRenderer = false
+    func refreshBlendingScale() -> Bool { false }
+    func buildBlendingFunctions() {}
+    var horos_volumeAwaitsCast = false, horos_fusedAwaitsCast = false
+    init(_ controller: VRController, fused: ViewerController, colour: Bool) {
+        horos_controller = controller; horos_isBlendingRGB = colour
+        horos_blendingDst8 = buffer(horos_blendingData8)
+        // As -setBlendingPixSource: opens the fusion.
+        horos_blendingController = fused; horos_blendingData = fused.volumePtr()
+        horos_vtk.fusedVoxels = colour ? UnsafeMutableRawPointer(fused.volumePtr()!) : UnsafeMutableRawPointer(horos_blendingData8!)
+        if !colour { BrowserController.multiThreadedImageConvert("", buffer(horos_blendingData), horos_blendingDst8, 0, 1) }
+    }
+    func setLOD(_ value: Float) {}
+    func instantiateEngine(_ engine: Int32) {}
+    func setBlendingEngine(_ engine: Int, showWait: Bool) {}
+    func captureFullDepthInMappers() {}
+    func movieChangeSource(_ volume: UnsafeMutablePointer<Float>!, showWait: Bool) {
+        changeSource(volume, previousLOD: horos_LOD, previousLowResLODFactor: lowResLODFactor)
+    }
+    func showMovieFrame(_ volume: UnsafeMutablePointer<Float>!) { movieChangeSource(volume, showWait: false) }
+    CHANGE
+    /// The values of the time the pipeline holds, of the image and of the fused series.
+    var values: [Float] {
+        let fused = horos_vtk.fusedVoxels!
+        return [horos_data!.pointee, horos_isBlendingRGB ? fused.load(as: Float.self) : Float(fused.load(as: UInt16.self))]
+    }
+}
+final class Slider { var intValue: Int32 = 0 }
+final class VRController {
+    let volumeData: [NSData?], moviePosSlider: Slider? = Slider()
+    var maxMovieIndex: Int16, curMovieIndexStorage: Int16 = 0, vrView: View?
+    init(times: Int, fused: ViewerController, colour: Bool) {
+        volumeData = (0..<times).map { var voxel = Float($0 * 10 + 1); return NSData(bytes: &voxel, length: 4) }
+        maxMovieIndex = Int16(times)
+        vrView = View(self, fused: fused, colour: colour)
+    }
+    func curMovieIndex() -> Int16 { curMovieIndexStorage }
+    func movieFrames() -> Int { Int(maxMovieIndex) }
+    func displayROIVolumes() {}
+    func notifyVolumeManager() {}
+    func titleFollows(time: Int) {}
+    SHOW
+}
+
+var failed = false
+for colour in [false, true] {
+    for (fusedTimes, shown) in [(4, 0), (4, 2), (1, 0)] {
+        let fused = ViewerController(times: fusedTimes, shown: shown), window = VRController(times: 4, fused: fused, colour: colour)
+        // The opening, the player forwards and around, and the slider back.
+        for time in [0, 1, 2, 3, 0, 3, 1] {
+            window.setMovieFrame(time)
+            let expected = [Float(time * 10 + 1), Float(fusedTimes == 1 ? 1 : time * 10 + 1)]
+            if window.vrView!.values != expected {
+                failed = true
+                print("FAIL: a fused series of \(fusedTimes) times, its viewer on \(shown): at time \(time) the window shows \(window.vrView!.values), not \(expected)")
+            }
+        }
+    }
+}
+exit(failed ? 1 : 0)
+"""
+fused = FUSED.replace('CHANGE', method('VRView+Volume.swift', 'func changeSource('), 1) \
+    .replace('SHOW', method('VRController+Movie.swift', 'func setMovieFrame('), 1)
+with tempfile.TemporaryDirectory(prefix='horos-vr-4d-fused-') as tmp:
+    p = Path(tmp)
+    (p / 'main.swift').write_text(fused)
+    subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-suppress-warnings', str(root / 'Horos/Sources/FourDSeriesGuard.swift'),
+                    str(p / 'main.swift'), '-o', str(p / 'test')], check=True)
+    if subprocess.run([str(p / 'test')], timeout=60).returncode:
+        failures.append('the volume rendering of two fused 4D series does not show one time of both')
+exporting = (root / 'Horos/Sources/VRView+Export.swift').read_text(encoding='utf-8')
+check('windowController?.setMovieFrame(i)' in exporting and exporting.count('setMovieFrame(Int(movieIndex))') >= 2,
+      'the 4D and the rotation exports must show each time with setMovieFrame:')
 
 # The 3D viewers are opened by ThreeDViewerLauncher; the viewer's selectors are its façade.
 viewer = (root / 'Horos/Sources/ThreeDViewerLauncher.swift').read_text(encoding='utf-8')

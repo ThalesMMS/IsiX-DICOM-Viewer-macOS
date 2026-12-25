@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""A study's images are found by UID in one pass, with what the filter found.
+"""A study's images are found by UID and frame in one pass.
 
 -[DicomStudy roiImages] filtered every image of the study with a predicate
 once per ROI SR. StudyImageIndex.swift reads the images once; this compiles it
-as it stands and checks, against the predicates the method built:
+as it stands and checks, against predicates:
 
 - the same image, by identity, for every lookup: UIDs shared by several images
   (the first in the order given), frames, a frame no image has, a UID no image
   has, images without a UID and a lookup without one;
+- frame 0 is the image with frameID 0, wherever it is among the frames of its
+  file, which share one UID; and an image with no frameID when none has it;
 - each image's UID and frame are read once, however many lookups follow.
 
 Then, in DicomStudy.swift: the images with ROIs come from the index, no image
@@ -39,16 +41,13 @@ func check(_ condition: Bool, _ message: String) {
     if !condition { print("FAIL: " + message); exit(1) }
 }
 
-/// The predicate -roiImages built: a nil UID is the constant nil.
+/// The image of the UID and frame; for frame 0, or else the first of the UID.
+/// A nil UID is the constant nil.
 func filtered(_ images: NSArray, _ uid: String?, _ frame: Int32) -> AnyObject? {
-    let predicate: NSPredicate
-    switch (uid, frame != 0) {
-    case let (uid?, true): predicate = NSPredicate(format: "sopInstanceUID = %@ and frameID = %@", uid, NSNumber(value: frame))
-    case (nil, true): predicate = NSPredicate(format: "sopInstanceUID = nil and frameID = %@", NSNumber(value: frame))
-    case let (uid?, false): predicate = NSPredicate(format: "sopInstanceUID = %@", uid)
-    case (nil, false): predicate = NSPredicate(format: "sopInstanceUID = nil")
-    }
-    return (images.filtered(using: predicate) as NSArray).firstObject as AnyObject?
+    let ofUID = uid.map { NSPredicate(format: "sopInstanceUID = %@", $0) } ?? NSPredicate(format: "sopInstanceUID = nil")
+    let withUID = images.filtered(using: ofUID) as NSArray
+    let ofFrame = withUID.filtered(using: NSPredicate(format: "frameID = %@", NSNumber(value: frame))) as NSArray
+    return (ofFrame.firstObject ?? (frame == 0 ? withUID.firstObject : nil)) as AnyObject?
 }
 
 nonisolated(unsafe) var seed: UInt64 = 0x9E3779B97F4A7C15
@@ -76,6 +75,19 @@ for round in 0..<60 {
         }
     }
 }
+// The frames of a file share its UID and come in any order: each is found as itself.
+for turn in 0..<60 {
+    let frames = (0..<60).map { Image("1.2.3", Int32(($0 + turn) % 60)) }
+    let index = StudyImageIndex(images: NSArray(array: frames))
+    for frame: Int32 in [0, 1, 59] {
+        let found = index.image(sopInstanceUID: "1.2.3", frame: frame) as? Image
+        check(found?.frameID?.int32Value == frame, "frame \(frame) is answered with frame \(found?.frameID?.description ?? "nil")")
+    }
+}
+let single = Image("1.2.4", nil)
+check(StudyImageIndex(images: [Image("1.2.3", 0), single]).image(sopInstanceUID: "1.2.4", frame: 0) === single,
+      "an image with no frame number is not found at frame 0")
+
 check(StudyImageIndex(images: nil).image(sopInstanceUID: pool[0], frame: 0) == nil, "no images, and an image was found")
 
 // One reading of each image, whatever is asked afterwards.
@@ -120,7 +132,7 @@ with tempfile.TemporaryDirectory(prefix='horos-study-image-index-') as folder:
                     str(work / 'main.swift'), '-o', str(binary)], check=True, timeout=600)
     result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=120)
     print(result.stdout, end='')
-    check(result.returncode == 0, 'the index does not answer as the predicate filter did\n' + result.stderr)
+    check(result.returncode == 0, 'the index does not answer as the predicate filter does\n' + result.stderr)
 
 study = source_text('DicomStudy')
 listed = body(study, 'private func imagesWithROIs(atMost limit: Int?)')

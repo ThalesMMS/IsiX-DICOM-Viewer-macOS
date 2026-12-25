@@ -24,6 +24,7 @@
 #include "HorosDCMTKCompatibility.h"
 #include <dcmtk/config/osconfig.h>
 #include <dcmtk/dcmnet/dimse.h>
+#import <Foundation/Foundation.h>
 
 @protocol IsiXDCMTKSCPDatabase;
 
@@ -37,6 +38,15 @@ OFCondition HorosDIMSEGetUser(T_ASC_Association*, T_ASC_PresentationContextID,
     T_DIMSE_BlockingMode, int, T_ASC_Network*, DIMSE_SubOpProviderCallback, void*,
     T_DIMSE_C_GetRSP*, DcmDataset**, DcmDataset**,
     IsiXDCMTKIncomingCallback incoming, void *incomingData, id<IsiXDCMTKSCPDatabase> storage);
+/// `arrivals` changes while instances reach this end; nil when they go to
+/// another node. The non-blocking `timeout` is counted from the last response or
+/// arrival; `unseenTimeout` stands for it, when longer, until the first of
+/// either, and throughout without `arrivals`.
+OFCondition HorosDIMSEMoveUser(T_ASC_Association*, T_ASC_PresentationContextID,
+    T_DIMSE_C_MoveRQ*, DcmDataset*, DIMSE_MoveUserCallback, void*,
+    T_DIMSE_BlockingMode, int, T_ASC_Network*, DIMSE_SubOpProviderCallback, void*,
+    T_DIMSE_C_MoveRSP*, DcmDataset**, DcmDataset**, OFBool, NSUInteger (NS_NOESCAPE ^arrivals)(void), int unseenTimeout);
+/// Legacy callers have no local inventory. Only DIMSE activity resets their timer.
 OFCondition HorosDIMSEMoveUser(T_ASC_Association*, T_ASC_PresentationContextID,
     T_DIMSE_C_MoveRQ*, DcmDataset*, DIMSE_MoveUserCallback, void*,
     T_DIMSE_BlockingMode, int, T_ASC_Network*, DIMSE_SubOpProviderCallback, void*,

@@ -14,15 +14,32 @@ import IsiXDICOMNetwork
 
 extension DICOMSendSelection {
     /// The images chosen for a send, as values the send reads, on the thread
-    /// of their context. Whether each one's series is one the app keeps as
-    /// DICOM SR for itself is asked only when `markingAppSeries`, with the
-    /// predicates the send has always filtered them with.
-    static func items(of images: [DicomImage], markingAppSeries: Bool) -> [Item] {
-        let appSeries = markingAppSeries ? ExportSeriesFilter.predicates() : []
+    /// of their context. The series the app keeps as DICOM SR for itself are
+    /// told by the predicates the send has always filtered them with.
+    static func items(of images: [DicomImage]) -> [Item] {
+        let appSeries = ExportSeriesFilter.predicates(), keyImage = NSPredicate(format: "isKeyImage == YES")
         return images.map { image in
             let study = image.series?.study
             return Item(patientUID: study?.patientUID, patientName: study?.name, path: image.completePathResolved(),
-                        isAppSeries: !appSeries.allSatisfy { $0.evaluate(with: image) })
+                        isAppSeries: !appSeries.allSatisfy { $0.evaluate(with: image) }, isKeyImage: keyImage.evaluate(with: image),
+                        isSecondaryCapture: image.modality?.range(of: "SC", options: .caseInsensitive) != nil,
+                        study: study.map { "\($0.patientUID ?? "") \($0.studyInstanceUID ?? "")" }, sopInstanceUID: image.sopInstanceUID())
         }
+    }
+
+    /// What the app keeps as DICOM SR for the studies of `images`: the ROIs of
+    /// those images, the annotations as last written and the report.
+    static func companions(of images: [DicomImage]) -> [Companion] {
+        let annotated = Set(images.compactMap { $0.sopInstanceUID() })
+        var seen = Set<ObjectIdentifier>(), companions: [Companion] = []
+        for study in images.compactMap({ $0.series?.study }) where seen.insert(ObjectIdentifier(study)).inserted {
+            let rois = (study.roiSRSeries()?.images ?? []).compactMap { $0 as? DicomImage }
+                .compactMap { sr in annotatedImage(ofComment: sr.comment).map { (sr: sr, image: $0) } }
+                .filter { annotated.contains($0.image) }.sorted { ($0.sr.comment ?? "") < ($1.sr.comment ?? "") }
+            companions += zip(items(of: rois.map(\.sr)), rois).map { Companion(item: $0, annotates: $1.image) }
+            let whole = [study.annotationsSRImage(), study.reportImage()].compactMap { $0 }
+            companions += items(of: whole).map { Companion(item: $0, annotates: nil) }
+        }
+        return companions
     }
 }

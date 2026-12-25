@@ -14,7 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from dcmtk_build import BUILD, ROOT, dcmtk_flags
+from dcmtk_build import BUILD, ROOT, CONFIGURATION, dcmtk_flags
 
 ADAPTERS = ROOT / 'Horos/Sources/Adapters/DCMTK'
 SOURCES = [ADAPTERS / name for name in ('IsiXDCMTKError.mm', 'IsiXDCMTKDataset.mm', 'IsiXDCMTKQueryRetrieveSCP.mm',
@@ -46,8 +46,8 @@ extern "C" BOOL HorosDIMSEAssociationPDUIsValid(const unsigned char *, ptrdiff_t
 '''
 
 
-def build(folder, driver, extra=(), extra_mrc=()):
-    """`extra` and `extra_mrc` are more files of the adapter the driver calls:
+def build(folder, driver, extra=(), extra_mrc=(), stubs=STUBS):
+    """`stubs` answers for the application's Swift. `extra` and `extra_mrc` are more files of the adapter the driver calls:
     compiled with ARC and strict warnings, and without ARC, as the application
     compiles each."""
     folder = Path(folder)
@@ -62,9 +62,10 @@ def build(folder, driver, extra=(), extra_mrc=()):
     openjpeg = ['-I' + str(BUILD / 'OpenJPEG.build/Install/include'),
                 *['-I' + str(path) for path in sorted((BUILD / 'OpenJPEG.build/Install/include').glob('openjpeg-*'))]]
     (folder / 'Horos-Swift.h').write_text(SWIFT_HEADER)
-    (folder / 'stubs.mm').write_text(STUBS)
+    (folder / 'stubs.mm').write_text(stubs)
     (folder / 'driver.mm').write_text(driver)
-    includes = ['-I' + str(folder), '-I' + str(ADAPTERS), '-I' + str(OPENSSL / 'include'), *openjpeg]
+    includes = ['-O2' if CONFIGURATION == 'Release' else '-O0',
+                '-I' + str(folder), '-I' + str(ADAPTERS), '-I' + str(OPENSSL / 'include'), *openjpeg]
     objects = []
     for source in MRC_SOURCES + extra_mrc + [CODEC, folder / 'stubs.mm', folder / 'driver.mm']:
         language = 'c++' if source.suffix == '.cpp' else 'objective-c++'

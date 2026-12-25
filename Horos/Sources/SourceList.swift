@@ -141,12 +141,14 @@ private func literallyEqual(_ a: String?, _ b: String?) -> Bool {
 @MainActor
 final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainActor NetServiceDelegate {
     /// Nil once invalidated: what still arrives then does nothing.
-    private weak var browser: BrowserController?
+    private(set) weak var browser: BrowserController?
     let preferences: any PreferenceStore
     private let volumeDiscovery = HorosVolumeDiscovery()
     /// The volumes a medium is being written to, which are not read as discs that arrived.
     private var writtenVolumes = VolumesBeingWritten()
     private let deferred = DeferredCalls()
+    /// The ROIs and key images made on the discs of the list.
+    private(set) lazy var discAnnotations = DiscAnnotations(list: self)
 
     /// The browsers of the two Bonjour service types: shared databases and DICOM nodes.
     private(set) var sharedDatabaseBrowser: HorosBonjourBrowser?
@@ -156,6 +158,10 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
     private var bonjourEntries: [(service: NetService, source: DataNodeIdentifier)] = []
     /// The federated-search box of each local database, by its location.
     private var federatedCheckboxes: [String: NSButton] = [:]
+    /// The names of shared databases the resolver is being asked for.
+    private var namesLookedUp: Set<String> = []
+    /// The last drag over the list, with the sources its rows are of.
+    private var drag: (number: Int, sources: [DataNodeIdentifier])?
     /// Off while the list is rebuilt, so that the table's selection changes
     /// do not open databases.
     private var followsSelection = true
@@ -189,6 +195,8 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
     /// Sorts the list and puts the default database in it, before anything
     /// else is listed.
     func prepareList() {
+        // The list, and all that follows, count on a default database.
+        DefaultDatabaseQuestion.openOrAsk()
         guard let controller = arrayController else { return }
         controller.sortDescriptors = [NSSortDescriptor(key: "self", ascending: true)]
         controller.automaticallyRearrangesObjects = true
@@ -293,6 +301,19 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
     func remove(_ source: DataNodeIdentifier) {
         keepForAMinute(source)
         arrayController?.removeObject(source)
+        if let volume = source as? MountedDatabaseNodeIdentifier { discAnnotations.ended(volume) }
+        removeBoxesOfUnlistedDatabases()
+    }
+
+    /// Takes the federated-search box of each local database that left the list
+    /// off the table: a cell adds the box as it draws and never removes it, so
+    /// it would stay over the row that takes its place, and act on that one.
+    private func removeBoxesOfUnlistedDatabases() {
+        let listed = Set(content.compactMap { ($0 as? LocalDatabaseNodeIdentifier).map { $0.location ?? "" } })
+        for (key, box) in federatedCheckboxes where !listed.contains(key) {
+            box.removeFromSuperview()
+            federatedCheckboxes[key] = nil
+        }
     }
 
     /// Shows `database` after the event that asked for it: never in the middle
@@ -303,6 +324,9 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
 
     /// The mounted volume at `devicePath`, gone or ejected: it leaves the list,
     /// and the default database is shown if it was the one shown.
+    ///
+    /// The question for its access, or the panel that question opened, ends
+    /// with it when it is the one in front: there is nothing left to choose.
     func removeVolume(atDevicePath devicePath: String?) {
         guard let volume = arranged.lazy.compactMap({ $0 as? MountedDatabaseNodeIdentifier })
                 .first(where: { literallyEqual($0.devicePath, devicePath) }) else { return }
@@ -311,7 +335,14 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
         }
         remove(volume)
         volume.willUnmount()
+        if let question = accessQuestions.last, question.volume === volume, let modal = NSApp.modalWindow,
+           modal === question.window || modal is NSOpenPanel {
+            NSApp.stopModal(withCode: .abort)
+        }
     }
+
+    /// The questions of `askForAccess(to:)` on screen, the one in front last.
+    private var accessQuestions: [(volume: MountedDatabaseNodeIdentifier, window: NSWindow)] = []
 
     // MARK: Starting and stopping
 
@@ -446,10 +477,10 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
         }
     }
 
-    /// The listed source whose location is `location`.
-    private func listedSource(at location: String?) -> DataNodeIdentifier? {
+    /// The listed source of a kind whose location is `location`.
+    private func listedSource<Kind: DataNodeIdentifier>(_ kind: Kind.Type, at location: String?) -> Kind? {
         guard let location else { return nil }
-        return content.lazy.compactMap { $0 as? DataNodeIdentifier }.first { literallyEqual($0.location, location) }
+        return content.lazy.compactMap { $0 as? Kind }.first { literallyEqual($0.location, location) }
     }
 
     private func reloadLocalDatabases() {
@@ -460,7 +491,7 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
             // Listed already as the default database.
             if literallyEqual(DicomDatabase.baseDirPath(forPath: entry.path), defaultBase) { continue }
             let dictionary = entry.propertyList.object as? [AnyHashable: Any]
-            if let source = listedSource(at: entry.path) {
+            if let source = listedSource(LocalDatabaseNodeIdentifier.self, at: entry.path) {
                 source.entered = true
                 source.description = entry.name
                 source.dictionary = dictionary
@@ -486,27 +517,75 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
             // launch its resolution can take tens of seconds, and this runs on
             // the main thread from the nib's awaking, before the listener starts.
             Task {
-                let isThisComputer = await ActivityThread.runUnlisted(name: "Sources: shared database host") {
-                    SourceList.host(Host.host(withAddressOrName: (address ?? "") as NSString), isEqualTo: DefaultPreferences.currentHost())
+                let found = await ActivityThread.runUnlisted(name: "Sources: shared database host") {
+                    let host = Host.host(withAddressOrName: (address ?? "") as NSString)
+                    return (isThisComputer: SourceList.host(host, isEqualTo: DefaultPreferences.currentHost()),
+                            addresses: RemoteDatabaseNodeIdentifier.addresses(of: host, at: address))
                 }
-                if !isThisComputer { listSharedDatabase(entry, address: address) }
+                if !found.isThisComputer { listSharedDatabase(entry, address: address, answersAt: found.addresses) }
             }
         }
     }
 
-    private func listSharedDatabase(_ entry: [String: Any], address: String?) {
-        guard let arrayController else { return }
-        let name = entry["Description"] as? String
-        if let source = listedSource(at: address) {
-            source.entered = true
-            source.description = name
-            source.dictionary = entry
-        } else if let source = RemoteDatabaseNodeIdentifier.remoteDatabaseNodeIdentifier(
+    private func listSharedDatabase(_ entry: [String: Any], address: String?, answersAt addresses: [String]) {
+        guard let arrayController, let entered = RemoteDatabaseNodeIdentifier.remoteDatabaseNodeIdentifier(
                     withLocation: address, port: UInt(bitPattern: PropertyListValue(entry["Port"] ?? "")?.intValue ?? 0),
-                    description: name, dictionary: nil) as? DataNodeIdentifier {
-            source.dictionary = entry
-            source.entered = true
-            arrayController.addObject(source)
+                    description: nil, dictionary: nil) as? RemoteDatabaseNodeIdentifier else { return }
+        entered.addresses = addresses
+        sharedDatabase(enteredAs: address, answersAt: addresses)
+        var listed = listedSource(RemoteDatabaseNodeIdentifier.self, at: address)
+        if listed == nil, let announced = content.lazy.compactMap({ $0 as? RemoteDatabaseNodeIdentifier })
+            .first(where: { !$0.entered && $0.isEqual(to: entered) }) {
+            // Bonjour listed it by its address: the row takes the name entered.
+            announced.location = address
+            announced.port = entered.port
+            announced.addresses = addresses
+            listed = announced
+        }
+        let source = listed ?? entered
+        source.entered = true
+        source.description = entry["Description"] as? String
+        source.dictionary = entry
+        if listed == nil { arrayController.addObject(source) }
+    }
+
+    /// The shared database entered as `location` answers at `addresses`, which
+    /// the resolver was asked for on another thread. The row Bonjour listed by
+    /// one of them is the same database: the two become one, and the row of the
+    /// database shown is selected again.
+    func sharedDatabase(enteredAs location: String?, answersAt addresses: [String]) {
+        guard !addresses.isEmpty, let source = listedSource(RemoteDatabaseNodeIdentifier.self, at: location),
+              source.addresses != addresses else { return }
+        let follows = followsSelection
+        followsSelection = false
+        let announced = RemoteDatabaseNodeIdentifier.remoteDatabaseNodeIdentifier(withLocation: addresses[0], port: source.port, description: nil,
+                                                                                  dictionary: nil) as? RemoteDatabaseNodeIdentifier
+        announced?.addresses = addresses
+        for case let other as RemoteDatabaseNodeIdentifier in content
+            where other !== source && !other.entered && announced?.isEqual(to: other) == true {
+            // Before the two are equal, or both would leave the list.
+            remove(other)
+            source.detected = true
+            for index in bonjourEntries.indices where bonjourEntries[index].source === other { bonjourEntries[index].source = source }
+        }
+        source.addresses = addresses
+        followsSelection = follows
+        if let database = browser?.database, self.source(for: database)?.isEqual(to: source) == true { selectSource(for: database) }
+    }
+
+    /// Asks again, on other threads, where the shared databases entered by name
+    /// answer: Bonjour found one at an address of no row, and it may be one of
+    /// them, which did not resolve until now or has moved.
+    private func lookUpEnteredNames() {
+        for case let source as RemoteDatabaseNodeIdentifier in content where source.entered {
+            guard let location = source.location, namesLookedUp.insert(location).inserted else { continue }
+            Task {
+                let addresses = await ActivityThread.runUnlisted(name: "Sources: shared database host") {
+                    RemoteDatabaseNodeIdentifier.addresses(of: Host.host(withAddressOrName: location as NSString), at: location)
+                }
+                namesLookedUp.remove(location)
+                sharedDatabase(enteredAs: location, answersAt: addresses)
+            }
         }
     }
 
@@ -672,18 +751,25 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
             return
         }
 
-        if source.location == nil, let address = SourceListRules.preferredAddress(serviceAddresses(service)) {
-            if source is RemoteDatabaseNodeIdentifier || source is DicomNodeIdentifier {
-                source.location = address.host
-                source.port = UInt(bitPattern: address.port)
-            }
+        // Each time: the service may have moved to another address or port. A
+        // source the user entered keeps its own.
+        if !source.entered, source is RemoteDatabaseNodeIdentifier || source is DicomNodeIdentifier,
+           let address = SourceListRules.preferredAddress(serviceAddresses(service), servicePort: service.port, current: source.location) {
+            source.location = address.host
+            source.port = UInt(bitPattern: address.port)
             if source is DicomNodeIdentifier {
-                source.aetitle = source.description
+                source.aetitle = service.name
             }
+            (source as? RemoteDatabaseNodeIdentifier)?.addresses = []
         }
 
         // Already listed: the source of the list stands for the service.
-        if let known = content.lazy.compactMap({ $0 as? DataNodeIdentifier }).first(where: { $0.isEqual(source) }) {
+        if let known = content.lazy.compactMap({ $0 as? DataNodeIdentifier }).first(where: { $0 !== source && $0.isEqual(source) }) {
+            // It moved to where another row is: its own goes, not the one equal to it.
+            if let row = arranged.firstIndex(where: { $0 as? DataNodeIdentifier === source }) {
+                keepForAMinute(source)
+                arrayController?.remove(atArrangedObjectIndex: row)
+            }
             source = known
             bonjourEntries[index].source = known
         }
@@ -699,13 +785,18 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
 
         if source.location != nil && listsBonjour(source) {
             source.detected = true
-            if !listed(source) { arrayController?.addObject(source) }
+            if !listed(source) {
+                arrayController?.addObject(source)
+                if source is RemoteDatabaseNodeIdentifier { lookUpEnteredNames() }
+            }
         }
     }
 
     func netService(_ service: NetService, didNotResolve errorDict: [String: NSNumber]) {
         service.stop()
-        guard let index = entryIndex(of: service) else { return }
+        // One that has an address only failed to refresh: it stays, for the
+        // announcement that it left to find it.
+        guard let index = entryIndex(of: service), bonjourEntries[index].source.location == nil else { return }
         NSLog("Remove Service: %@", bonjourEntries[index].service)
         bonjourEntries.remove(at: index)
     }
@@ -717,6 +808,10 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
     func analyzeVolume(atPath path: String) {
         guard browser != nil, !path.isEmpty else { return }
         _ = volumeDiscovery.discoverPath(path, worker: {
+            // First the access an earlier session was given to what is on it.
+            SandboxFileAccess.restore(onVolume: path)
+            // Not the image a burn is being written to, which is mounted while it is filled.
+            guard SourceListRules.isMountedForTheUser(volumeAtPath: path) else { return nil }
             var failure: NSError?
             let output = HorosRunBoundedTask("/usr/sbin/diskutil", ["info", "-plist", path], 5.0, &failure)
             if let failure { NSLog("Volume metadata discovery failed: %@", failure.localizedDescription) }
@@ -775,7 +870,14 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
         if renamed { writtenVolumes.renamed(from: oldPath, to: path) }
         let written = writtenVolumes.contains(path)
         if unmounted { writtenVolumes.unmounted(path) }
-        guard SourceListRules.listsMountedVolumes(mountAction: mountAction) else { return }
+        if unmounted, let path { SandboxFileAccess.forget(onVolume: path) }
+        guard SourceListRules.listsMountedVolumes(mountAction: mountAction) else {
+            // The volume is not listed; a database on it may be.
+            if !unmounted, let path, SandboxFileAccess.isSandboxed {
+                Task { await ActivityThread.runUnlisted(name: "Sources: volume access") { SandboxFileAccess.restore(onVolume: path) } }
+            }
+            return
+        }
 
         redraw()
         if name == NSWorkspace.didMountNotification, let path, !written { analyzeVolume(atPath: path) }
@@ -800,12 +902,15 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
         writtenVolumes.end()
     }
 
-    /// A volume is about to be unmounted: its scan stops, and if it is the
-    /// database shown, the active local database is shown, or the default one.
+    /// A volume is about to be unmounted: its scan stops, the reports of its
+    /// databases are not checked any more, and if it is the database shown, the
+    /// active local database is shown, or the default one. The loads of files of
+    /// other volumes are not waited for.
     @objc(_observeVolumeWillUnmountNotification:)
     func volumeWillUnmount(_ notification: Notification) {
         let devicePath = notification.userInfo?["NSDevicePath"] as? String
-        DCMPix.purgeCachedDictionaries()
+        DCMPix.purgeCachedFiles(ofVolumeAt: devicePath)
+        if let devicePath { browser?.reports.leaveVolume(atPath: devicePath) }
         let volume = arranged.lazy.compactMap { $0 as? MountedDatabaseNodeIdentifier }.first { literallyEqual($0.devicePath, devicePath) }
         volume?.willUnmount()
         if let volume, let browser, source(for: browser.database)?.isEqual(to: volume) == true {
@@ -814,16 +919,56 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
         }
     }
 
+    /// A volume that was to be ejected stays mounted. One whose scan was stopped
+    /// for it is read again from the start, as one that has just arrived.
+    func volumeStays(_ volume: MountedDatabaseNodeIdentifier) {
+        redraw()
+        guard volume.wasInterrupted else { return }
+        remove(volume)
+        if let path = volume.devicePath { analyzeVolume(atPath: path) }
+    }
+
     /// A scanned volume found nothing to show: it leaves the list.
     func volumeScanFoundNothing(_ volume: MountedDatabaseNodeIdentifier) {
         remove(volume)
         volume.willUnmount()
     }
 
+    /// Asks for the access to a volume the App Sandbox keeps from the
+    /// application, in a panel opened on it, and reads it from the start once it
+    /// is given. Until then its row stays, says why it was not read, and asks
+    /// again when it is clicked.
+    func askForAccess(to volume: MountedDatabaseNodeIdentifier) {
+        redraw()
+        guard let path = volume.devicePath else { return }
+        let question = NSAlert()
+        question.messageText = String(format: NSLocalizedString("Allow IsiX DICOM Viewer to read “%@”?", comment: "App Store edition: a disc was mounted; its name"), volume.description ?? path)
+        question.informativeText = NSLocalizedString("macOS lets this edition of the application read only the disks and folders that you choose. In the window that opens, select the disk itself and click Allow.", comment: "App Store edition: a disc was mounted")
+        question.addButton(withTitle: NSLocalizedString("Choose Disk…", comment: "App Store edition: gives the access to a disc that was mounted"))
+        question.addButton(withTitle: NSLocalizedString("Not Now", comment: "App Store edition: a disc that was mounted is not read"))
+        let message = String(format: NSLocalizedString("To read %@, IsiX DICOM Viewer needs your permission: select the volume and click Allow.", comment: "App Store edition: open panel; the path of a disc"), path)
+        // Another folder chosen gives nothing of the disk: the question comes back.
+        // The disk may be ejected at any moment, and then nothing is asked.
+        let isListed = { self.content.contains { $0 as? DataNodeIdentifier === volume } }
+        accessQuestions.append((volume, question.window))
+        defer { accessQuestions.removeLast() }
+        while isListed(), question.runModal() == .alertFirstButtonReturn, isListed(),
+              SandboxFileAccess.ask(forVolume: path, message: message) != nil {
+            guard !SandboxFileAccess.isKept(path) else { continue }
+            guard isListed() else { return }
+            remove(volume)
+            volume.willUnmount()
+            analyzeVolume(atPath: path)
+            return
+        }
+    }
+
     /// A scanned volume is ready: it is shown when the rules say so, from the
     /// run loop in its default mode, else its row is drawn again.
     func volumeScanned(_ volume: MountedDatabaseNodeIdentifier, selects: Bool) {
-        if selects {
+        if listed(volume) { discAnnotations.began(volume) }
+        // One whose scan was stopped has part of its images, and is read again.
+        if selects && !volume.wasInterrupted {
             deferred.perform("scanned", after: 0) { [weak self] in self?.browser?.databaseOpener.show(source: volume) }
         } else {
             redraw()
@@ -840,6 +985,8 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
         cell.image = nil
         cell.font = NSFont.systemFont(ofSize: CGFloat(browser?.fontSize("dbSourceFont") ?? 0))
         cell.textColor = nil
+        cell.rightText = nil
+        cell.rightTextYields = false
         cell.rightSubviews?.removeAllObjects()
         let source = source(atRow: row)
         cell.title = source?.description ?? ""
@@ -858,7 +1005,7 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
         }()
         box.tag = row
         let included = FederatedSearch.isPath(source.location, includedIn: storedLocalDatabases(),
-                                              defaultPath: DicomDatabase.default().baseDirPath,
+                                              defaultPath: DefaultLocalDatabaseNodeIdentifier.identifier()?.location,
                                               defaultIncluded: FederatedSearch.isDefaultDatabaseIncluded)
         box.state = included ? .on : .off
         cell.rightSubviews?.add(box)
@@ -884,35 +1031,83 @@ final class SourceList: NSObject, @MainActor HorosBonjourBrowserDelegate, @MainA
         }
     }
 
-    func validateDrop(on table: NSTableView, proposedRow row: Int, operation: NSTableView.DropOperation) -> NSDragOperation {
+    /// A drop is taken by the source under it, or by the default database under
+    /// the last one, when it brings a row that source does not have.
+    func validateDrop(_ info: NSDraggingInfo, on table: NSTableView, proposedRow row: Int, operation: NSTableView.DropOperation) -> NSDragOperation {
         guard operation == .on, let browser else { return [] }
-        if row == self.row(for: browser.database) { return [] }
-        if row >= count && browser.database !== DicomDatabase.default() {
-            table.setDropRow(self.row(for: DicomDatabase.default()), dropOperation: .on)
-            return .copy
-        }
-        if row < count {
-            if source(atRow: row)?.isReadOnly() == true { return [] }
-            table.setDropRow(row, dropOperation: .on)
-            return .copy
-        }
-        return []
+        let pastEnd = row >= count && browser.database !== DicomDatabase.default()
+        let target = pastEnd ? self.row(for: DicomDatabase.default()) : row
+        guard let destination = source(atRow: target), !destination.isReadOnly(),
+              sources(draggedBy: info).contains(where: { !$0.isEqual(to: destination) }) else { return [] }
+        table.setDropRow(target, dropOperation: .on)
+        return .copy
     }
 
-    /// Copies the studies, series or images dropped on a row to its source.
+    /// Copies the studies, series or images dropped on a row to its source,
+    /// but those it already has.
     func acceptDrop(_ info: NSDraggingInfo, row: Int) -> Bool {
-        guard let browser else { return false }
-        let objects = (BrowserController.databaseObjectXIDs(on: info.draggingPasteboard) ?? []).compactMap { xid in
-            (xid as? String).flatMap { browser.database?.object(withID: NSManagedObject.uid(forXid: $0)) }
-        }
-        return copy(DicomImage.dicomImages(in: objects) as? [Any], to: source(atRow: row))
+        let dragged = rows(draggedBy: info)
+        // Before their images are listed: the ROIs of the open viewers go too.
+        ViewerROIAutosave.saveNow(studiesOf: dragged)
+        return copy(DicomImage.dicomImages(in: dragged) as? [Any], to: source(atRow: row))
     }
 
-    /// Copies images of the database shown to `destination`; false when there
-    /// is no way to.
+    /// The studies, series or images of a drag: rows of the database shown, or
+    /// of the others a search brought them from.
+    private func rows(draggedBy info: NSDraggingInfo) -> [Any] {
+        guard let browser else { return [] }
+        let open = DicomDatabase.allDatabases()
+        return (BrowserController.databaseObjectXIDs(on: info.draggingPasteboard) ?? []).compactMap { xid in
+            (xid as? String).flatMap { draggedDatabaseRow(named: $0, shown: browser.database, open: open) }
+        }
+    }
+
+    /// The sources of the databases the rows of a drag are of, each once. Read
+    /// once for each drag: the table asks at every movement of the mouse.
+    private func sources(draggedBy info: NSDraggingInfo) -> [DataNodeIdentifier] {
+        if let drag, drag.number == info.draggingSequenceNumber { return drag.sources }
+        let shown = browser?.database
+        let groups = FederatedListOrigins.grouped(rows(draggedBy: info)) { FederatedStudySearch.database(of: $0, shown: shown) }
+        let sources = groups.compactMap { source(for: $0.database) }
+        drag = (info.draggingSequenceNumber, sources)
+        return sources
+    }
+
+    /// Copies images to `destination`, those of each database from there; false
+    /// when there is nothing to copy or no way to.
+    ///
+    /// A copy to a Horos database not adopted, which a link under another name
+    /// leads to, opens it, and opening converts its index. The user reads that
+    /// first, once the drop is over, and an answer that does not open the
+    /// database copies nothing.
     func copy(_ images: [Any]?, to destination: DataNodeIdentifier?) -> Bool {
-        guard let browser else { return false }
-        return SourceCopyJob.initiate(images: images, to: destination, from: browser, preferences: preferences)
+        guard let browser, let images, let destination else { return false }
+        let shown = browser.database
+        let origins = FederatedListOrigins.grouped(images) { FederatedStudySearch.database(of: $0, shown: shown) }
+        // The send window takes them together, whatever local database each is of.
+        let together = destination is DicomNodeIdentifier && origins.allSatisfy { $0.database.isLocal() }
+        let groups = together ? origins.prefix(1).map { (database: $0.database, rows: images) } : origins
+        func start() -> Bool {
+            var started = false
+            for group in groups where source(for: group.database)?.isEqual(to: destination) != true {
+                if SourceCopyJob.initiate(images: group.rows, of: group.database, to: destination, from: browser, preferences: preferences) {
+                    started = true
+                }
+            }
+            return started
+        }
+        // Before the send window opens, the files of a shared database are
+        // downloaded behind a window of their own: once the drop is over.
+        if destination is DicomNodeIdentifier, !together, !groups.isEmpty {
+            deferred.perform("send", after: 0.01) { _ = start() }
+            return true
+        }
+        guard !groups.isEmpty, let local = destination as? LocalDatabaseNodeIdentifier, local.database() == nil,
+              DatabaseLocation.horosDataDirectory(openedAtPath: local.location) != nil else { return start() }
+        deferred.perform("ask", after: 0.01) {
+            if ForeignDatabaseChoice.confirmOpening(path: local.location) { _ = start() }
+        }
+        return true
     }
 
     func selectionDidChange(in table: NSTableView?) {

@@ -39,6 +39,7 @@
 
 import Cocoa
 import Darwin
+import IsiXDICOMNetwork
 import IsiXKeychain
 import IsiXPreferences
 import PreferencePanes
@@ -102,6 +103,9 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
 
     @IBOutlet var mainWindow: NSWindow?
 
+    /// The line saying whose queries and retrieves the DICOM listener answers.
+    @IBOutlet var listenerQueryStatusField: NSTextField?
+
     /// The XML-RPC box: the line saying who can send messages, and the password
     /// controls, which only apply while other computers are answered.
     @IBOutlet var xmlrpcStatusField: NSTextField?
@@ -110,6 +114,10 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
     /// Whether the settings shown last let other computers in without a
     /// password, so the warning is asked once, on the change that does it.
     private var xmlrpcWasOpen = false
+    private var xmlrpcPaneSelected = false
+    private var xmlrpcConfigured: Bool?
+    private var xmlrpcStatusRead: Task<Void, Never>?
+    private var addressRead: Task<Void, Never>?
 
     /// The nib's top-level objects, kept for the pane's lifetime.
     private var _tlos: NSArray?
@@ -128,28 +136,42 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
 
     private func finishInitOnMainActor() {
         var topLevelObjects: NSArray?
-        instantiatePaneNib(named: "OSIListenerPreferencePanePref", topLevelObjects: &topLevelObjects)
+        instantiatePaneNib(named: "OSIListenerPreferencePanePref", mirrors: false, topLevelObjects: &topLevelObjects)
         _tlos = topLevelObjects
 
         if let view = mainWindow?.contentView {
             self.mainView = view
+            // Whether the listener is listening, and why not: ticking its box used
+            // to show nothing either way. The line looks for the room to the right
+            // of the time-outs, where it is before the pane is mirrored.
+            ListenerStatusLine.install(in: view)
         }
+        PaneMirror.mirrorWindows(of: topLevelObjects)
         self.mainViewDidLoad()
     }
 
     @objc(IPv4Address)
     func IPv4Address() -> NSArray {
-        let r = NSMutableArray()
+        Self.hostAddresses() as NSArray
+    }
 
-        for addr in DefaultPreferences.currentHost().addresses {
-            if (addr as NSString).components(separatedBy: ".").count == 4 && addr != "127.0.0.1" {
-                r.add(addr)
-            }
+    nonisolated private static func hostAddresses() -> [String] {
+        let addresses = DefaultPreferences.currentHost().addresses.filter {
+            $0.components(separatedBy: ".").count == 4 && $0 != "127.0.0.1"
         }
+        return addresses.isEmpty ? ["127.0.0.1"] : addresses
+    }
 
-        if r.count == 0 { r.add(String(format: "127.0.0.1")) }
-
-        return r
+    private func displayHostAddresses() {
+        // Host resolution can block until the system's DNS timeout. Search
+        // indexes the nib without opening this pane or requesting addresses.
+        addressRead = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            let addresses = await Task.detached(priority: .utility) { Self.hostAddresses() }.value
+            guard !Task.isCancelled, let self else { return }
+            self.ipField?.stringValue = addresses.joined(separator: ", ")
+            self.addressRead = nil
+        }
     }
 
     /// The nib sends -awakeFromNib to its owner too. The former method did not call super.
@@ -184,15 +206,9 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
     private func mainViewDidLoadOnMainActor() {
         if let view = mainWindow?.contentView { installPortFormattersInView(view) }
         if let view = TLSSettingsWindow?.contentView { installPortFormattersInView(view) }
-        NotificationCenter.default.addObserver(self, selector: #selector(xmlrpcDefaultsChanged(_:)),
-                                               name: UserDefaults.didChangeNotification, object: nil)
-        xmlrpcWasOpen = XMLRPCAccessPolicy.policy(from: .standard).answersOtherComputersWithoutPassword
-        refreshXMLRPCAccess()
-        // Whether the listener is listening, and why not: ticking its box used
-        // to show nothing either way.
-        if let view = mainWindow?.contentView { ListenerStatusLine.install(in: view) }
         // Which application opens the links, and the choice of it: a sheet
-        // built in code, behind a button on the title line of the XML-RPC box.
+        // built in code, behind a button on the title line of the XML-RPC box,
+        // which places itself by the direction of the pane, mirrored by now.
         if let view = mainWindow?.contentView { LinkSchemeSettings.installButton(in: view) }
         let defaults = UserDefaults.standard
 
@@ -206,16 +222,31 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
 
         //setup GUI
 
-//	NSString *ip = [NSString stringWithUTF8String:GetPrivateIP()];
-        let ip = IPv4Address().componentsJoined(by: ", ")
         var hostname = [CChar](repeating: 0, count: Int(_POSIX_HOST_NAME_MAX) + 1)
         gethostname(&hostname, Int(_POSIX_HOST_NAME_MAX))
         let name = NSString(utf8String: hostname)
 
-        ipField?.stringValue = ip
+        ipField?.stringValue = ""
         setObjCStringValue(nameField, name)
 
         getTLSCertificate()
+    }
+
+    public override func willSelect() {
+        assumeMainActor(self) { $0.willSelectOnMainActor() }
+    }
+
+    private func willSelectOnMainActor() {
+        // Searching preferences loads every pane. Only a displayed Listener
+        // pane needs to observe changes or request the remote-access status.
+        guard !xmlrpcPaneSelected else { return }
+        xmlrpcPaneSelected = true
+        displayHostAddresses()
+        NotificationCenter.default.addObserver(self, selector: #selector(xmlrpcDefaultsChanged(_:)),
+                                               name: UserDefaults.didChangeNotification, object: nil)
+        xmlrpcWasOpen = XMLRPCAccessPolicy.policy(from: .standard).answersOtherComputersWithoutPassword
+        refreshXMLRPCAccess()
+        refreshListenerQueryScope()
     }
 
     public override func willUnselect() {
@@ -223,6 +254,11 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
     }
 
     private func willUnselectOnMainActor() {
+        xmlrpcPaneSelected = false
+        addressRead?.cancel()
+        addressRead = nil
+        NotificationCenter.default.removeObserver(self, name: UserDefaults.didChangeNotification, object: nil)
+        invalidateXMLRPCStatus()
         mainView.window?.makeFirstResponder(nil)
 
         if UserDefaults.standard.integer(forKey: "DICOMTimeout") < 1 {
@@ -234,6 +270,29 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
         }
     }
 
+    // MARK: - DICOM queries
+
+    /// Says who can list the patients and take the studies through the DICOM
+    /// listener, in the colour of the risk; dimmed while no listener is on.
+    private func refreshListenerQueryScope() {
+        let preferences = PreferencesSource.process.preferences
+        let text: String, color: NSColor
+        switch ListenerQueryScope(stored: preferences[NetworkPreferences.listenerQueryScope]) {
+        case .registeredNodes:
+            text = NSLocalizedString("Only this Mac and the active DICOM nodes listed in Locations can query the database and retrieve its studies.", comment: "Listener preferences: whose DICOM queries are answered")
+            color = .secondaryLabelColor
+        case .localNetwork:
+            text = NSLocalizedString("Any computer on the local network can list the patients in the database and retrieve their studies.", comment: "Listener preferences: whose DICOM queries are answered")
+            color = .systemOrange
+        case .anyAddress:
+            text = NSLocalizedString("Any computer that can reach this Mac can list the patients in the database and retrieve their studies.", comment: "Listener preferences: whose DICOM queries are answered")
+            color = .systemRed
+        }
+        let listens = preferences[NetworkPreferences.storeSCP] || preferences[NetworkPreferences.tlsListener]
+        listenerQueryStatusField?.stringValue = text
+        listenerQueryStatusField?.textColor = listens ? color : .disabledControlTextColor
+    }
+
     // MARK: - XML-RPC
 
     // Nonisolated: the defaults post their change on the thread that wrote
@@ -243,7 +302,10 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
         // Unsafe only for the compiler: the pane is used only on the main
         // queue, where this block runs.
         nonisolated(unsafe) weak let pane = self
-        DispatchQueue.main.async { pane?.refreshXMLRPCAccess() }
+        DispatchQueue.main.async {
+            pane?.refreshXMLRPCAccess()
+            pane?.refreshListenerQueryScope()
+        }
     }
 
     /// The options a link's request reads as a call of the server does:
@@ -267,11 +329,19 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
         for child in view.subviews { setRequestOptions(enabled: enabled, in: child) }
     }
 
+    private func invalidateXMLRPCStatus() {
+        xmlrpcStatusRead?.cancel()
+        xmlrpcStatusRead = nil
+        xmlrpcConfigured = nil
+    }
+
     /// Says who can send messages, in the colour of the risk, and enables the
     /// password controls only where they apply. The links and the server are
     /// two switches: what only the server reads follows the server, in the
     /// nib; what a link's request reads too is enabled here, with either.
     func refreshXMLRPCAccess() {
+        // A defaults notification may already be queued when the pane closes.
+        guard xmlrpcPaneSelected else { return }
         let defaults = UserDefaults.standard
         let policy = XMLRPCAccessPolicy.policy(from: defaults)
         let serverOn = defaults.bool(forKey: NetworkPreferences.xmlrpcServer.name)
@@ -282,7 +352,22 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
         xmlrpcPasswordCheckbox?.isEnabled = serverOn && othersAnswered
         xmlrpcPasswordButton?.isEnabled = serverOn && othersAnswered && policy.requirePassword
 
-        let summary = policy.summary(hasCredential: XMLRPCServerCredential.isConfigured)
+        if othersAnswered && policy.requirePassword && xmlrpcConfigured == nil {
+            // The helper's wait can spin a nested run loop. Never run it on
+            // the main thread, including while AppKit tears down a window.
+            xmlrpcStatusField?.stringValue = ""
+            guard xmlrpcStatusRead == nil else { return }
+            xmlrpcStatusRead = Task { @MainActor [weak self] in
+                guard !Task.isCancelled else { return }
+                let configured = await Task.detached(priority: .utility) { XMLRPCServerCredential.isConfigured }.value
+                guard !Task.isCancelled, let self else { return }
+                self.xmlrpcStatusRead = nil
+                self.xmlrpcConfigured = configured
+                self.refreshXMLRPCAccess()
+            }
+            return
+        }
+        let summary = policy.summary(hasCredential: xmlrpcConfigured ?? false)
         xmlrpcStatusField?.stringValue = summary.text
         switch (serverOn, summary.severity) {
         case (false, _): xmlrpcStatusField?.textColor = .disabledControlTextColor
@@ -315,7 +400,10 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
 
     @IBAction public func setXMLRPCPassword(_ sender: Any?) {
         guard let window = mainView.window else { return }
-        XMLRPCRemoteAccessPanel.editCredential(attachedTo: window) { [weak self] in self?.refreshXMLRPCAccess() }
+        XMLRPCRemoteAccessPanel.editCredential(attachedTo: window) { [weak self] in
+            self?.invalidateXMLRPCStatus()
+            self?.refreshXMLRPCAccess()
+        }
     }
 
     @IBAction func smartAlbumHelpButton(_ sender: Any?) {
@@ -366,18 +454,38 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
 
     // MARK: TLS
 
-    @IBAction public func editTLS(_ sender: Any?) {
-        let selectedCipherSuites = UserDefaults.standard.value(forKey: "TLSStoreSCPCipherSuites") as AnyObject?
+    /// The preferences that controls of the TLS sheet are bound to, as they are
+    /// before it opens: the others change with OK only, and these with each edit.
+    private struct TLSSheetPreferences {
+        private static let keys = [NetworkPreferences.tlsListener.name, NetworkPreferences.tlsListenerPort.name]
+        private let values: [String: Any?]
 
-        if (selectedCipherSuites?.count ?? 0) > 0 {
-            let mutableSelectedCipherSuites = NSMutableArray()
-            for suite in selectedCipherSuites as! NSArray {
-                mutableSelectedCipherSuites.add((suite as! NSObject).mutableCopy())
-            }
-            self.TLSSupportedCipherSuite = mutableSelectedCipherSuites
-        } else {
-            self.TLSSupportedCipherSuite = DICOMTLS.defaultCipherSuites() as NSArray?
+        init(in preferences: UserDefaults) {
+            values = Dictionary(uniqueKeysWithValues: Self.keys.map { ($0, preferences.object(forKey: $0)) })
         }
+
+        /// Puts back those that changed; one that was not stored is removed again.
+        func restore(in preferences: UserDefaults) {
+            for (key, value) in values where preferences.object(forKey: key) as? NSObject != value as? NSObject {
+                if let value { preferences.set(value, forKey: key) } else { preferences.removeObject(forKey: key) }
+            }
+        }
+    }
+
+    /// The user chose another certificate in the TLS sheet, which the running
+    /// listener does not present yet.
+    private var choseTLSIdentity = false
+
+    @IBAction public func editTLS(_ sender: Any?) {
+        // The Keychain has the choice whatever closes the sheet. Asked for at the
+        // end, the listeners take it with the settings that OK stores, and never
+        // with those that Cancel puts back.
+        choseTLSIdentity = false
+        defer { if choseTLSIdentity { PreferencesSource.process.processGraph.dicomListener.applyTLSIdentity() } }
+        let preferences = PreferencesSource.process.preferences
+        let before = TLSSheetPreferences(in: preferences)
+
+        self.TLSSupportedCipherSuite = DICOMTLS.cipherSuiteRows(saved: UserDefaults.standard.value(forKey: "TLSStoreSCPCipherSuites")) as NSArray
 
         self.TLSUseDHParameterFileURL = objcBoolValue(UserDefaults.standard.value(forKey: "TLSStoreSCPUseDHParameterFileURL"))
         var dhParameterFileURL = UserDefaults.standard.value(forKey: "TLSStoreSCPDHParameterFileURL") as? String
@@ -394,15 +502,15 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
 
         self.TLSUseSameAETITLE = objcBoolValue(UserDefaults.standard.value(forKey: "TLSUseSameAETITLE"))
         self.TLSStoreSCPAETITLE = UserDefaults.standard.value(forKey: "TLSStoreSCPAETITLE") as? String
+        self.TLSStoreSCPAETITLEIsDefaultAET = preferences.bool(forKey: "TLSStoreSCPAETITLEIsDefaultAET")
+        if self.TLSUseSameAETITLE || (self.TLSStoreSCPAETITLE?.utf16.count ?? 0) <= 0 {
+            self.TLSUseSameAETITLE = true
+            self.TLSStoreSCPAETITLE = UserDefaults.standard.object(forKey: "AETITLE") as? String
+        }
 
         updateTLSStoreSCPAETITLEIsDefaultAETButton()
 
         setObjCStringValue(TLSPreferredSyntaxTextField, preferredSyntaxPopUpButton?.selectedItem?.title)
-
-        if (self.TLSStoreSCPAETITLE?.utf16.count ?? 0) <= 0 {
-            self.TLSUseSameAETITLE = true
-            self.TLSStoreSCPAETITLE = UserDefaults.standard.object(forKey: "AETITLE") as? String
-        }
 
         if UserDefaults.standard.integer(forKey: "TLSStoreSCPAEPORT") <= 0 {
             UserDefaults.standard.set(DICOMNodeFormatter.alternativePort(to: UserDefaults.standard.integer(forKey: "AEPORT")), forKey: "TLSStoreSCPAEPORT")
@@ -414,7 +522,13 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
         }
 
         let result = NSApp.runModal(for: sheet)
+        if result != .stop {
+            // Ended as usual, the edit under way would store its text, and warn about its port.
+            ((sheet.firstResponder as? NSText)?.delegate as? NSControl)?.abortEditing()
+        }
         sheet.makeFirstResponder(nil)
+        // Before the run loop goes on, where the listeners take changed settings.
+        if result != .stop { before.restore(in: preferences) }
 
         sheet.sheetParent?.endSheet(sheet)
         sheet.orderOut(self)
@@ -449,7 +563,8 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
 
     @IBAction public func selectAllSuites(_ sender: Any?) {
         for suite in self.TLSSupportedCipherSuite ?? [] {
-            objcMutableDictionary(suite).setObject(NSNumber(value: true), forKey: "Supported" as NSString)
+            let row = objcMutableDictionary(suite)
+            row.setObject(NSNumber(value: TLSNodeSettings.selectAllMarks(row["Cipher"] as? String ?? "")), forKey: "Supported" as NSString)
         }
     }
 
@@ -468,7 +583,9 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
 
             if clickedButton == NSApplication.ModalResponse.OK.rawValue {
                 if let identity = SFChooseIdentityPanel.shared().identity() {
-                    KeychainIdentities.setPreferredIdentity(identity.takeUnretainedValue(), forName: TLS_KEYCHAIN_IDENTITY_NAME_SERVER)
+                    if KeychainIdentities.setPreferredIdentity(identity.takeUnretainedValue(), forName: TLS_KEYCHAIN_IDENTITY_NAME_SERVER) == errSecSuccess {
+                        choseTLSIdentity = true
+                    }
                     getTLSCertificate()
                 }
             } else if clickedButton == NSApplication.ModalResponse.cancel.rawValue {
@@ -521,18 +638,14 @@ public final class OSIListenerPreferencePanePref: NSPreferencePane {
         updateTLSStoreSCPAETITLEIsDefaultAETButton()
     }
 
+    /// Enables the box that makes the TLS title the default one, which has a
+    /// meaning only with two listeners and two titles. Its mark is the bound
+    /// property's, and stays while the box is dimmed: a state set here would show
+    /// what the property, which OK stores, does not have.
     @objc public func updateTLSStoreSCPAETITLEIsDefaultAETButton() {
-        // default state
-        TLSStoreSCPAETITLEIsDefaultAETButton?.isEnabled = false
-        TLSStoreSCPAETITLEIsDefaultAETButton?.state = .off
-
-        if UserDefaults.standard.bool(forKey: "STORESCP")
+        TLSStoreSCPAETITLEIsDefaultAETButton?.isEnabled = UserDefaults.standard.bool(forKey: "STORESCP")
             && UserDefaults.standard.bool(forKey: "STORESCPTLS")
-            && !objcStringEquals(TLSAETitleTextField?.stringValue, UserDefaults.standard.object(forKey: "AETITLE")) {
-            TLSStoreSCPAETITLEIsDefaultAETButton?.isEnabled = true
-            let state: NSControl.StateValue = UserDefaults.standard.bool(forKey: "TLSStoreSCPAETITLEIsDefaultAET") ? .on : .off
-            TLSStoreSCPAETITLEIsDefaultAETButton?.state = state
-        }
+            && !objcStringEquals(TLSAETitleTextField?.stringValue, UserDefaults.standard.object(forKey: "AETITLE"))
     }
 
     // MARK: NSControl Delegate Methods

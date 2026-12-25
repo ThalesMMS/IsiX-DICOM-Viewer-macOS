@@ -60,8 +60,17 @@ public struct DICOMwebNodeRecord: Sendable, Hashable {
     /// should take without throttling.
     public static let defaultMaximumRequests = 4
 
+    /// The most a node's limit may be.
+    public static let highestMaximumRequests = 16
+    /// The connections one session opens to a node over HTTP/1.1. The node's
+    /// limit holds the transfers back; what is above the highest limit leaves
+    /// room for what does not pass through it, as the listing of a study
+    /// beside its transfer (four searches at once) and the Query window: with
+    /// every connection taken by a transfer, those would time out unsent.
+    public static let connectionsPerHost = highestMaximumRequests + 8
+
     /// A stored limit, clamped into 1...16.
-    public static func validMaximumRequests(_ value: Int) -> Int { min(max(value, 1), 16) }
+    public static func validMaximumRequests(_ value: Int) -> Int { min(max(value, 1), highestMaximumRequests) }
 
     /// A syntax as saved: empty, and Implicit VR Little Endian, which earlier
     /// versions offered and DICOMweb does not carry, read as "As stored".

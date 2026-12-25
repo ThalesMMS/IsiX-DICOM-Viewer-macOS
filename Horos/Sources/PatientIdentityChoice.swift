@@ -11,6 +11,17 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import AppKit
+import IsiXDatabase
+import IsiXDICOMFile
+
+extension StudyMerge.PatientIdentity {
+    /// The patient of a study of the database, or of a node, as it is listed.
+    init(of study: NSObject) {
+        let patientUID = study.value(forKey: "patientUID")
+        self.init(name: study.value(forKey: "name"), patientID: study.value(forKey: "patientID"), patientUID: patientUID,
+                  birthDate: study.value(forKey: "dateOfBirth"), identifierDay: PatientUIDRule.birthDate(inUID: patientUID as? String))
+    }
+}
 
 /// The identity a patient unification keeps, chosen in the alert that asks
 /// for it.
@@ -79,10 +90,11 @@ public final class PatientIdentityChoice: NSObject {
                 studies].joined(separator: "  ·  ")
     }
 
-    private static func identity(of study: NSObject) -> Identity {
-        Identity(name: study.value(forKey: "name") as? String ?? "",
-                 patientID: study.value(forKey: "patientID") as? String ?? "",
-                 birthDate: study.value(forKey: "dateOfBirth") as? Date)
+    static func identity(of study: NSObject) -> Identity {
+        let patient = StudyMerge.PatientIdentity(of: study)
+        // One day is one date here, wherever each study was imported.
+        return Identity(name: patient.name, patientID: patient.patientID,
+                        birthDate: patient.birthDay.flatMap { StoredBirthDate.midnight(of: $0, in: .current) })
     }
 
     /// The studies a unification to `destination` changes, one line each:
@@ -99,15 +111,11 @@ public final class PatientIdentityChoice: NSObject {
 
     /// Whether a study already has the identity a unification gives it, in
     /// the database fields the unification writes: then there is nothing to
-    /// confirm nor to change.
+    /// confirm nor to change. A study whose date of birth alone is another
+    /// does not: a unification used to leave it with the date it had.
     @objc(study:hasIdentityOf:)
     public static func study(_ study: NSObject, hasIdentityOf destination: NSObject) -> Bool {
-        for key in ["name", "patientID", "patientUID"] {
-            let a = study.value(forKey: key) as? String ?? ""
-            let b = destination.value(forKey: key) as? String ?? ""
-            if a != b { return false }
-        }
-        return true
+        StudyMerge.PatientIdentity(of: study) == StudyMerge.PatientIdentity(of: destination)
     }
 
     /// Runs the Unify Patient Identity alert for the selected studies, with a

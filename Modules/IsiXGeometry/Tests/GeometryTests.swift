@@ -88,6 +88,54 @@ final class GeometryTests: XCTestCase {
         XCTAssertEqual(plane.normal, Vector3(0, 0, 1))
     }
 
+    func testCumulativeLengthsAreThoseOfEveryPrefix() {
+        let path = BezierCore(), empty = BezierCore()
+        path.add(.moveTo, endpoint: Vector3(1, 2, 3))
+        path.add(.curveTo, control1: Vector3(4, 9, 3), control2: Vector3(9, -5, 1), endpoint: Vector3(12, 2, 0))
+        path.add(.lineTo, endpoint: Vector3(12, 8, 1))
+        path.add(.curveTo, control1: Vector3(12, 12, 4), control2: Vector3(3, 14, 9), endpoint: Vector3(0.1, 0.7, 11))
+        path.add(.close, endpoint: Vector3(1, 2, 3))
+        path.add(.moveTo, endpoint: Vector3(40, 0, 0))
+        path.add(.curveTo, control1: Vector3(41, 9, 3), control2: Vector3(44, -5, 1), endpoint: Vector3(47, 2, 0))
+        for flatness in [0.0, 0.01, 0.6] {
+            XCTAssertEqual(path.cumulativeLengths(flatness: flatness),
+                           (0..<path.count).map { path.length(throughSegmentAt: $0, flatness: flatness) })
+        }
+        XCTAssertEqual(path.cumulativeLengths(flatness: 0).last, path.length)
+        XCTAssertEqual(empty.cumulativeLengths(flatness: 0), [])
+    }
+
+    /// The normal at the end is taken by normalAtEnd when the sampling has no
+    /// point there: it has to be the one the sampling was arriving at.
+    func testNormalAtEndIsNormalToThePathAndContinuesTheSamples() {
+        var state: UInt64 = 0x9E3779B97F4A7C15
+        func coordinate() -> Double {
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17
+            return Double(state >> 11) * 0x1p-53 * 80
+        }
+        func degrees(_ a: Vector3, _ b: Vector3) -> Double {
+            atan2(a.crossProduct(b).length, a.dotProduct(b)) * 180 / .pi
+        }
+        var worstTilt = 0.0, worstJump = 0.0
+        for index in 0..<300 {
+            let path = BezierCore.curve(through: (0..<(3 + index % 5)).map { _ in Vector3(coordinate(), coordinate(), coordinate()) },
+                                        style: .openEnds)
+            // As the curved reformat has it: normal to the tangent of the curve,
+            // not quite to the first segment once it is flattened.
+            let initialNormal = path.tangentAtStart.anyNormal
+            path.subdivide(BezierCore.defaultSubdivideSegmentLength)
+            path.flatten(BezierCore.defaultFlatness)
+            let end = path.normalAtEnd(initialNormal: initialNormal)
+            let before = path.samples(spacing: 0, startingDistance: 0.9999 * path.length, initialNormal: initialNormal, count: 1,
+                                      vectors: false, tangents: false, normals: true)
+            XCTAssertEqual(end.length, 1, accuracy: 1e-9)
+            worstTilt = max(worstTilt, abs(degrees(end, path.tangentAtEnd) - 90))
+            worstJump = max(worstJump, degrees(end, before.normals.first ?? .zero))
+        }
+        XCTAssertLessThan(worstTilt, 0.1)
+        XCTAssertLessThan(worstJump, 1)
+    }
+
     func testPackedVectors() {
         var values: [Double] = [1, 2, 3, 4, 5, 6]
         values.withUnsafeMutableBufferPointer { PackedVectors.scale($0.baseAddress!, count: 2, by: 2) }

@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXImaging
 
 // The OpenGL enumerants ROICanvasGL.h names, which Swift cannot import: that
 // header imports Horos-Swift.h.
@@ -84,15 +85,6 @@ private func debugAssert(_ condition: @autoclosure () -> Bool) {
     #if DEBUG
     precondition(condition())
     #endif
-}
-
-/// A float converted to int as the arm64 code of the former C did (fcvtzs):
-/// toward zero, saturated, NaN to 0; a Swift conversion traps instead.
-private func cInt32(_ x: Double) -> Int32 {
-    if x.isNaN { return 0 }
-    if x >= 2147483647.0 { return Int32.max }
-    if x <= -2147483648.0 { return Int32.min }
-    return Int32(x)
 }
 
 /// A double converted to NSUInteger as the arm64 code of the former C did
@@ -200,7 +192,7 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
         didSet { if oldValue != _generatedHeight { host?._generatedHeight = _generatedHeight } }
     }
 
-    private var _draggingTransverse = false {
+    private(set) var _draggingTransverse = false {
         didSet { if oldValue != _draggingTransverse { host?._draggingTransverse = _draggingTransverse } }
     }
     private var _draggingTransverseSpacing = false {
@@ -281,8 +273,6 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
         _mousePlanePointsInPix = NSMutableDictionary()
         _displayCrossLines = false
         _displayTransverseLines = true
-
-        NotificationCenter.default.addObserver(self, selector: #selector(_osirixUpdateVolumeDataNotification(_:)), name: NSNotification.Name.OsirixUpdateVolumeData, object: nil)
     }
 
     /// Not overridden by the former class: DCMView's -initWithFrame: sends it.
@@ -394,6 +384,7 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
             if volumeData !== _volumeData {
                 _generator?.delegate = nil
                 _volumeData = volumeData
+                lastRequest = nil
                 _generator = CPRGenerator(volumeData: _volumeData)
                 _generator?.delegate = self
                 self._setNeedsNewRequest()
@@ -430,16 +421,15 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
     @objc public dynamic var clippingRangeMode: CPRViewClippingRangeMode {
         get { return _clippingRangeMode }
         set {
-            let mode = newValue
-            if mode != _clippingRangeMode {
-                _clippingRangeMode = mode
-
-                if self.curDCM != nil {
+            guard newValue != _clippingRangeMode else { return }
+            _clippingRangeMode = newValue
+            if self.curDCM != nil {
+                ReconstructionRedraw.keepingROIs(of: self) {
                     self.setFusion(Int16(truncatingIfNeeded: type(of: self)._fusionMode(forCPRViewClippingRangeMode: _clippingRangeMode)),
                                    Int16(truncatingIfNeeded: self.curvedVolumeData?.pixelsDeep ?? 0))
                 }
-                self._setNeedsNewRequest()
             }
+            self._setNeedsNewRequest()
         }
     }
 
@@ -865,7 +855,7 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
             flattenedPath?.flatten(N3BezierDefaultFlatness)
 
             let curveLength = Float(flattenedPath?.length() ?? 0)
-            var noOfFrames = cInt32(Double(curveLength / exportTransverseSliceInterval))
+            var noOfFrames = mprInt32(Double(curveLength / exportTransverseSliceInterval))
             noOfFrames &+= 1
 
             var startingDistance: Float = curveLength - Float(noOfFrames &- 1) * exportTransverseSliceInterval
@@ -1198,6 +1188,7 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
     }
 
     public override dynamic func mouseDown(with event: NSEvent) {
+        self.cprWindowController?.pathSteps.end()
         // The Stenosis tool, when on, takes the drags of this view.
         if self.cprWindowController?.stenosisTool?.handleMouseDown(event, in: self) == true {
             return
@@ -1224,17 +1215,22 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
             exportTransverseSliceInterval = Float(cprWindowController?.exportTransverseSliceInterval ?? 0)
         }
 
-        if exportTransverseSliceInterval == 0 && _displayTransverseLines && (abs((pixVector.x / pixWidth) - (_curvedPath?.transverseSectionPosition ?? 0)) * pixWidth < 5.0) {
+        // Only the left button edits the path. The release of the right one
+        // does not reach mouseUp:, which ends an edit, and the other buttons
+        // have a tool of their own, over the lines and the nodes too.
+        let edits = event.type == .leftMouseDown
+
+        if edits && exportTransverseSliceInterval == 0 && _displayTransverseLines && (abs((pixVector.x / pixWidth) - (_curvedPath?.transverseSectionPosition ?? 0)) * pixWidth < 5.0) {
             self._sendWillEditCurvedPath()
             _draggingTransverse = true
             self.mouseMoved(with: event)
-        } else if exportTransverseSliceInterval == 0 && _displayTransverseLines && ((abs((pixVector.x / pixWidth) - (_curvedPath?.leftTransverseSectionPosition ?? 0)) * pixWidth < 10.0) || (abs((pixVector.x / pixWidth) - (_curvedPath?.rightTransverseSectionPosition ?? 0)) * pixWidth < 10.0)) {
+        } else if edits && exportTransverseSliceInterval == 0 && _displayTransverseLines && ((abs((pixVector.x / pixWidth) - (_curvedPath?.leftTransverseSectionPosition ?? 0)) * pixWidth < 10.0) || (abs((pixVector.x / pixWidth) - (_curvedPath?.rightTransverseSectionPosition ?? 0)) * pixWidth < 10.0)) {
             self._sendWillEditCurvedPath()
             _draggingTransverseSpacing = true
             self.mouseMoved(with: event)
         } else {
             i = 0
-            while i < (_curvedPath?.nodes.count ?? 0) {
+            while edits && i < (_curvedPath?.nodes.count ?? 0) {
                 relativePosition = _curvedPath?.relativePositionForNode(at: UInt(bitPattern: i)) ?? 0
 
                 if N3VectorDistance(N3VectorMakeFromNSPoint(viewPoint),
@@ -1258,41 +1254,12 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
                     var tempPt = self.convert(event.locationInWindow, from: nil)
                     tempPt = self.convert(fromNSView2GL: tempPt)
 
-                    let windowController = cprWindowController
-
                     let tool = self.getTool(event)
 
                     if self.roiTool(tool) && self.click(inROI: tempPt) != nil {
                         cprWindowController?.roiGetInfo(self)
-                    } else if frameZoomed.boolValue == false {
-                        let frame1 = windowController?.mprView1?.frame ?? NSZeroRect
-                        let frame3 = windowController?.mprView3?.frame ?? NSZeroRect
-                        splitPosition.0 = cInt32(Double(frame1.origin.x + frame1.size.width))  // vert
-                        splitPosition.1 = cInt32(Double(frame1.origin.y + frame1.size.height)) // hori12
-                        splitPosition.2 = cInt32(Double(frame3.origin.y + frame3.size.height)) // horiz2
-
-                        frameZoomed = ObjCBool(true)
-
-                        windowController?.verticalSplit?.setPosition(windowController?.verticalSplit?.minPossiblePositionOfDivider(at: 0) ?? 0, ofDividerAt: 0)
-                        windowController?.horizontalSplit1?.setPosition(windowController?.horizontalSplit1?.minPossiblePositionOfDivider(at: 0) ?? 0, ofDividerAt: 0)
-                        windowController?.horizontalSplit2?.setPosition(windowController?.horizontalSplit2?.minPossiblePositionOfDivider(at: 0) ?? 0, ofDividerAt: 0)
                     } else {
-                        frameZoomed = ObjCBool(false)
-                        windowController?.verticalSplit?.setPosition(CGFloat(splitPosition.0), ofDividerAt: 0)
-                        windowController?.horizontalSplit1?.setPosition(CGFloat(splitPosition.1), ofDividerAt: 0)
-                        windowController?.horizontalSplit2?.setPosition(CGFloat(splitPosition.2), ofDividerAt: 0)
-
-                        windowController?.mprView1?.restoreCamera()
-                        windowController?.mprView1?.camera?.forceUpdate = true
-                        windowController?.mprView1?.updateViewMPR()
-
-                        windowController?.mprView2?.restoreCamera()
-                        windowController?.mprView2?.camera?.forceUpdate = true
-                        windowController?.mprView2?.updateViewMPR()
-
-                        windowController?.mprView3?.restoreCamera()
-                        windowController?.mprView3?.camera?.forceUpdate = true
-                        windowController?.mprView3?.updateViewMPR()
+                        cprWindowController?.togglePaneZoom(ofPlane: nil)
                     }
                 } else {
                     if self.roiTool(self.horos_currentTool) {
@@ -1376,48 +1343,36 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
     }
 
     public override dynamic func scrollWheel(with theEvent: NSEvent) {
-        // Scroll/Move transverse lines
-        if theEvent.modifierFlags.contains(.option) {
-            let transverseSectionPosition = cMIN(cMAX((_curvedPath?.transverseSectionPosition ?? 0) + theEvent.deltaY * 0.002, 0.0), 1.0)
+        // A step that leaves the path as it is, as two fingers laid on the trackpad, is no edit.
+        guard let path = _curvedPath, theEvent.deltaY != 0 else { return }
 
-            self._sendWillEditCurvedPath()
-            _curvedPath?.transverseSectionPosition = transverseSectionPosition
-            self._sendDidEditCurvedPath()
-
-            self._setNeedsNewRequest()
-            self.needsDisplay = true
-        }
-
-        // Scroll/Move transverse lines
-        else if theEvent.modifierFlags.contains(.command) {
-            var factor: Float = 0.4
-
-            if (self.curDCM?.pixelSpacingX ?? 0) != 0 {
-                factor = Float(self.curDCM?.pixelSpacingX ?? 0)
-            }
-
-            let transverseSectionSpacing = cMIN(cMAX((_curvedPath?.transverseSectionSpacing ?? 0) + theEvent.deltaY * CGFloat(factor), 0.0), 300)
-
-            self._sendWillEditCurvedPath()
-            _curvedPath?.transverseSectionSpacing = transverseSectionSpacing
-            self._sendDidEditCurvedPath()
-
-            self._setNeedsNewRequest()
-            self.needsDisplay = true
+        if theEvent.modifierFlags.contains(.option) { // Scroll/Move transverse lines
+            let position = cMIN(cMAX(path.transverseSectionPosition + theEvent.deltaY * 0.002, 0.0), 1.0)
+            if position == path.transverseSectionPosition { return }
+            self._wheelStep(.sectionPosition, theEvent) { path.transverseSectionPosition = position }
+        } else if theEvent.modifierFlags.contains(.command) { // Scroll/Move transverse lines
+            let pixel = Float(self.curDCM?.pixelSpacingX ?? 0), factor: Float = pixel != 0 ? pixel : 0.4
+            let spacing = cMIN(cMAX(path.transverseSectionSpacing + theEvent.deltaY * CGFloat(factor), 0.0), 300)
+            if spacing == path.transverseSectionSpacing { return }
+            self._wheelStep(.sectionSpacing, theEvent) { path.transverseSectionSpacing = spacing }
         } else {
-            var initialNormal: N3Vector
-            var angle: CGFloat
-
-            angle = theEvent.deltaY * (CGFloat.pi / 180)
-
-            initialNormal = _curvedPath?.initialNormal ?? N3Vector()
-            initialNormal = N3VectorApplyTransform(initialNormal, N3AffineTransformMakeRotationAroundVector(angle, _curvedPath?.bezierPath?.tangentAtStart() ?? N3Vector()))
-
-            self._sendWillEditCurvedPath()
-            _curvedPath?.initialNormal = initialNormal
-            self._sendDidEditCurvedPath()
-            self._setNeedsNewRequest()
+            // Turn the curve about itself: a path without a direction does not turn.
+            let tangent = path.bezierPath?.tangentAtStart() ?? N3Vector()
+            if N3VectorIsZero(tangent) { return }
+            let turned = N3VectorApplyTransform(path.initialNormal, N3AffineTransformMakeRotationAroundVector(theEvent.deltaY * (CGFloat.pi / 180), tangent))
+            self._wheelStep(.turn, theEvent) { path.initialNormal = turned }
         }
+    }
+
+    /// A wheel step that changes the path. Those of one scroll are one edit to undo.
+    private func _wheelStep(_ adjustment: CurvedPathAdjustment, _ event: NSEvent, _ change: () -> Void) {
+        let controller = self.cprWindowController
+        controller?.pathSteps.beginStep(from: self, adjustment, at: event.timestamp)
+        self._sendWillEditCurvedPath()
+        change()
+        self._sendDidEditCurvedPath()
+        controller?.pathSteps.endStep()
+        self._setNeedsNewRequest()
     }
 
     public override dynamic func updatePresentationState(fromSeriesOnlyImageLevel onlyImage: Bool) {
@@ -1435,6 +1390,7 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
             return
         }
         _ = self.straightenedSession?.completeGeneration()
+        if (_curvedPath?.bezierPath?.elementCount() ?? 0) < 3 { return self.lastRequest = nil } // The path was cut short once this was made.
 
         var i: UInt
         var pixArray: NSMutableArray
@@ -1448,7 +1404,7 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
         let previousRotation = self.rotation
         let previousHeight = Int32(truncatingIfNeeded: self.curDCM?.pheight ?? 0), previousWidth = Int32(truncatingIfNeeded: self.curDCM?.pwidth ?? 0)
         // An internal snapshot, independent of the list setPixels clears.
-        let previousROIs = self.curRoiList?.compactMap { ($0 as? ROI)?.copy() as? ROI }
+        let previousPix = self.curDCM, previousROIs = self.curRoiList?.compactMap { ($0 as? ROI)?.copy() as? ROI }
 
         // make sure this is around long enough so that it doesn't disapear under the old DCMPix
         if let curvedVolumeData = self.curvedVolumeData {
@@ -1477,7 +1433,9 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
             newPix.imageObjectID = cprWindowController?.originalPix?.imageObjectID
             newPix.displayInverted = cprWindowController?.originalPix?.displayInverted ?? false
             newPix.srcFile = cprWindowController?.originalPix?.srcFile
-            newPix.annotationsDictionary = cprWindowController?.originalPix?.annotationsDictionary
+            newPix.transferFunction = cprWindowController?.reformationOpacityTable
+            newPix.takeAnnotations(from: cprWindowController?.originalPix, placed: false)
+            newPix.takeValueUnit(from: cprWindowController?.originalPix)
 
             pixArray.add(newPix)
             i += 1
@@ -1507,8 +1465,7 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
 
             let roiArray = previousROIs.map { NSArray(array: $0) }
             for case let r as ROI in roiArray ?? NSArray() {
-                r.pix = self.curDCM
-                r.setOriginAndSpacing(Float(self.curDCM?.pixelSpacingX ?? 0), Float(self.curDCM?.pixelSpacingY ?? 0), NSMakePoint(CGFloat(self.curDCM?.originX ?? 0), CGFloat(self.curDCM?.originY ?? 0)), false, false)
+                r.followPath(from: previousPix, to: self.curDCM)
                 r.curView = self
             }
 
@@ -1535,6 +1492,7 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
             return false
         }
         _generator?.cancelOutstandingRequests()
+        self.lastRequest = nil // Never shown: the same picture can be asked for again.
         return true
     }
 
@@ -1613,13 +1571,8 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
 
             request.interpolationMode = cprWindowController?.selectedInterpolationMode ?? 0
 
-            if (cprWindowController?.viewsPosition ?? 0) == ViewsPosition(VerticalPosition.rawValue) {
-                request.pixelsWide = cUInt(Double(self.bounds.size.height * 1.2))
-                request.pixelsHigh = cUInt(Double(self.bounds.size.width * 1.2))
-            } else {
-                request.pixelsWide = cUInt(Double(self.bounds.size.width * 1.2))
-                request.pixelsHigh = cUInt(Double(self.bounds.size.height * 1.2))
-            }
+            request.pixelsWide = cUInt(Double(pictureFrame.width * 1.2))
+            request.pixelsHigh = cUInt(Double(pictureFrame.height * 1.2))
             request.slabWidth = _curvedPath?.thickness ?? 0
 
             request.slabSampleDistance = 0
@@ -1653,6 +1606,10 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
                 self.lastRequest = request
             }
         } else {
+            // The same path asks again when it comes back, and what is being made is not shown.
+            self.lastRequest = nil
+            _ = self.straightenedSession?.cancel()
+            _generator?.cancelOutstandingRequests()
             self.setPixels(nil, files: nil, rois: nil, firstImage: 0, level: CChar(UInt8(ascii: "i")), reset: true)
         }
 
@@ -1675,11 +1632,13 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
         }
     }
 
+    /// The view's frame along and across the path, which the Vertical arrangement shows upright.
+    private var pictureFrame: CurvedReformatFrame {
+        CurvedReformatFrame(view: self.bounds.size, upright: cprWindowController?.viewsPosition == ViewsPosition(VerticalPosition.rawValue))
+    }
+
     private func _updateGeneratedHeight() {
-        var newGeneratedHeight: CGFloat
-
-        newGeneratedHeight = (curvedPathLength / NSWidth(self.bounds)) * NSHeight(self.bounds)
-
+        let newGeneratedHeight = pictureFrame.heightCovered(pathLength: curvedPathLength)
         if newGeneratedHeight != _generatedHeight {
             _generatedHeight = newGeneratedHeight
             if _delegate?.responds(to: #selector(CPRViewDelegate.cprViewDidChangeGeneratedHeight(_:))) ?? false {
@@ -2166,12 +2125,6 @@ public final class CPRStraightenedView: DCMView, @MainActor CPRGeneratorDelegate
             if let host { copyPlaneColors(to: host) }
         }
         return _planeColors?.value(forKey: planeName) as? NSColor
-    }
-
-    @objc(_osirixUpdateVolumeDataNotification:)
-    private dynamic func _osirixUpdateVolumeDataNotification(_ notification: Notification?) {
-        self.lastRequest = nil
-        self._setNeedsNewRequest()
     }
 }
 

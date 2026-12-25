@@ -51,6 +51,11 @@ func record(_ line: String) {
     @objc dynamic var name: String!
     // What the process graph reads of the studies the viewers show.
     @objc dynamic var studyInstanceUID: String!
+    // The SRs the application keeps for the study.
+    var rois: DicomSeries!, annotations: DicomImage!, report: DicomImage!
+    func roiSRSeries() -> DicomSeries! { rois }
+    func annotationsSRImage() -> DicomImage! { annotations }
+    func reportImage() -> DicomImage! { report }
     init(_ uid: String?, _ name: String?) { patientUID = uid; self.name = name }
 }
 
@@ -58,14 +63,17 @@ func record(_ line: String) {
     @objc dynamic var study: DicomStudy!
     @objc dynamic var name: String!
     @objc dynamic var id: NSNumber!
+    var images: Set<AnyHashable>!
     init(_ study: DicomStudy, _ name: String?, _ id: NSNumber?) { self.study = study; self.name = name; self.id = id }
 }
 
 @objc(DicomImage) final class DicomImage: NSObject {
     @objc dynamic var series: DicomSeries!
-    let path: String?
+    var path: String?
+    var comment: String!, uid: String!
+    func sopInstanceUID() -> String! { uid }
     @objc dynamic var isKeyImage = false
-    @objc dynamic var modality = "CT"
+    @objc dynamic var modality: String! = "CT"
     init(_ series: DicomSeries, _ path: String?) { self.series = series; self.path = path }
     @objc func completePath() -> String! { path }
     @objc func completePathResolved() -> String! { path }
@@ -79,6 +87,29 @@ final class HorosAlertPanel: NSObject {
         record("alert  \(title ?? "") | \(message ?? "")")
     }
 }
+
+/// The notice of a study a retrieve left incomplete, and its answer.
+nonisolated(unsafe) var goesOnIncomplete = true
+@MainActor final class IncompleteStudyMarks {
+    static let shared = IncompleteStudyMarks()
+    func confirmsLeaving(_ images: [DicomImage], title: String) -> Bool { goesOnIncomplete }
+}
+
+/// Where a sheet reads the SRs that go with its images: as they are when it opens, which the index it
+/// holds keeps for it. Each reading is recorded, with its thread, and waits at the gate when there is one.
+nonisolated(unsafe) var companionReadings: [String] = []
+nonisolated(unsafe) var companionGate: DispatchSemaphore?
+#if SEND_QUEUE // The revisions before the queue had no such reading.
+struct SendCompanionsSource: @unchecked Sendable {
+    private let kept: [DICOMSendSelection.Companion]
+    @MainActor init(images: [DicomImage]) { kept = DICOMSendSelection.companions(of: images) }
+    func read() -> [DICOMSendSelection.Companion] {
+        recordLock.lock(); companionReadings.append(Thread.isMainThread ? "main" : "worker"); recordLock.unlock()
+        companionGate?.wait()
+        return kept
+    }
+}
+#endif
 
 extension UserDefaults {
     class func defaultAETitle() -> String { return "HARNESS" }
@@ -94,7 +125,10 @@ extension NSUserDefaultsController {
     }
 }
 
-// No DIMSE node in the preferences: the sends name their node.
+// No DIMSE node in the preferences: the sends name their node, and a driver
+// of the sheet says which nodes and DICOMweb nodes it lists.
+nonisolated(unsafe) var listedNodes: [DICOMNode] = []
+nonisolated(unsafe) var listedWebNodes: [[String: Any]] = []
 struct NodePreferences: DICOMNodePreferences {
     func object(forKey key: String) -> Any? { nil }
     func bool(forKey key: String) -> Bool { false }
@@ -105,20 +139,26 @@ struct NodePreferences: DICOMNodePreferences {
 
 final class DICOMNodeService: NSObject {
     static let store = DICOMNodeStore(preferences: NodePreferences())
-    static func dicomNodes(sendOnly: Bool, queryRetrieveOnly: Bool) -> [DICOMNode] { return [] }
+    static func dicomNodes(sendOnly: Bool, queryRetrieveOnly: Bool) -> [DICOMNode] { return listedNodes }
 }
 
 // DICOMwebIntegration.swift: a node is DICOMweb when its dictionary names one.
 final class DICOMwebSources: NSObject {
-    static func sendDestinations() -> [[String: Any]] { return [] }
+    static func sendDestinations() -> [[String: Any]] { return listedWebNodes }
     static func isDICOMwebServer(_ server: [AnyHashable: Any]?) -> Bool { return server?["DICOMwebNode"] != nil }
-    static func storeURL(forServer server: [AnyHashable: Any]?) -> String { return "" }
+    static func storeURL(forServer server: [AnyHashable: Any]?) -> String { return "\(server?["Address"] ?? "")/studies" }
 }
 
 final class DICOMwebSendActivity: NSObject {
     static func send(files: [String], patientName: String?, to server: [AnyHashable: Any]?, thread: Thread) {
         let listed = thread === Thread.current && thread.supportsCancel
         record("stow   \(listed ? "activity" : "not listed") | \(server?["DICOMwebNode"] as? String ?? "") \(patientName ?? "(null)") | \(files.joined(separator: ","))")
+    }
+    struct Sent: Sendable { var failed = false, unsent: [String] = [], settled: DICOMSettledFiles? = nil, notice: (@Sendable () -> Void)? = nil }
+    static func tell(summary: String, detail: String) {}
+    static func sendHoldingNotice(files: [String], patientName: String?, to server: [AnyHashable: Any]?, thread: Thread) -> Sent {
+        send(files: files, patientName: patientName, to: server, thread: thread)
+        return Sent()
     }
 }
 
@@ -235,9 +275,18 @@ final class DCMTKStoreSCU: NSObject {
         }
     }
 
-    func sendReportingFailure(_ operation: Operation? = nil) -> StoreSendFailure? {
+    func sendReportingFailure(_ operation: Operation? = nil, holdsErrorNotice: Bool = false) -> StoreSendFailure? {
         return perform(operation)
     }
+    func errorNotice() -> @Sendable () -> Void { {} }
+    // No file is worth a new try: the drivers count what one try sends.
+    struct Report {
+        let failedCount = 0
+        func filesToTryAgain(of files: [String]) -> [String] { [] }
+        func settled() -> Report? { nil }
+        func localizedDetail(limit: Int) -> String { "" }
+    }
+    let report = Report()
 }
 
 // The singletons the process graph reads; the sends never reach them.
@@ -246,6 +295,16 @@ final class DCMTKStoreSCU: NSObject {
     nonisolated func isNetworkLogsActive() -> Bool { false }
     nonisolated var database: DicomDatabase! { nil }
     nonisolated func addFile(toDeleteQueue file: String!) {}
+    nonisolated let transferState = TransferState()
+    struct TransferState: Sendable { let deleteQueue = DatabaseDeleteQueue() }
+    // The reports a send archives first; no browser here.
+    let reports = StudyReports()
+}
+@MainActor final class StudyReports { func archivingReports(of images: [DicomImage]) -> [DicomImage] { images } }
+
+// The browser's queue of files to delete, which the process graph adds to.
+struct DatabaseDeleteQueue: Sendable {
+    func add(_ file: String, in folder: String?) {}
 }
 
 @MainActor final class AppController: NSObject {
@@ -322,8 +381,12 @@ enum BrowserOlderInstanceVariables {
     nonisolated init(processGraph: ProcessGraph) {}
     nonisolated var isSessionInactive: Bool { false }
 }
-@MainActor final class UserNotificationDelivery { nonisolated init() {} }
+@MainActor final class UserNotificationDelivery {
+    nonisolated init() {}
+    nonisolated func post(title: String?, description: String?, name: String?) {}
+}
 @MainActor final class ViewerWindowArranger { nonisolated init(processGraph: ProcessGraph) {} }
+@MainActor final class DatabaseWindowKeeper { nonisolated init(processGraph: ProcessGraph) {} }
 @MainActor final class ApplicationMenus {
     init(recentStudiesMenu: @escaping @MainActor () -> NSMenu?, processGraph: ProcessGraph) {}
 }

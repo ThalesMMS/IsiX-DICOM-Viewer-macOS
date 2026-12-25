@@ -105,6 +105,8 @@ if at < 0:
     failures.append('the entry lookup is gone')
 else:
     DRIVER = '''
+import Foundation
+
 // value, first mapped, entries -> entry
 for (value, first, entries) in [(0, 0, 256),         // the bottom
                                 (255, 0, 256),       // the top
@@ -115,6 +117,20 @@ for (value, first, entries) in [(0, 0, 256),         // the bottom
                                 (4095, 0, 4096),     // a 12-bit index
                                 (7, 0, 0)] {         // no table at all
     print(DCMPixelDataAttribute.paletteEntry(for: value, first: first, entries: entries))
+}
+
+// Segmented tables, and the entries they stand for (PS 3.3 C.7.9.2).
+for segments in [
+    // Two values, a ramp of four, both again, the ramp once more, one value.
+    [0, 2, 1000, 2000,  1, 4, 6000,  2, 2, 0, 0,  0, 1, 500,  2, 1, 8, 0,  0, 1, 9],
+    // The same table written out.
+    [0, 13, 1000, 2000, 3000, 4000, 5000, 6000, 1000, 2000, 3000, 4000, 5000, 6000, 500,  1, 4, 6000,  0, 1, 9],
+    // More than the table can take.
+    [0, 2, 1, 2,  2, 1, 0, 0,  0, 60, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3],
+] as [[UInt16]] {
+    var table = [UInt16](repeating: 0, count: 24)
+    let filled = DCMPixelDataAttribute.expandSegmentedPalette(segments.withUnsafeBytes { Data($0) } as NSData, into: &table)
+    print(([filled] + table.prefix(filled).map(Int.init)).map(String.init).joined(separator: ","))
 }
 '''
     with tempfile.TemporaryDirectory(prefix='horos-clut-') as directory:
@@ -127,8 +143,12 @@ for (value, first, entries) in [(0, 0, 256),         // the bottom
             run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
             got = run.stdout.split()
             want = ['0', '255', '255', '0', '255', '0', '4095', '0']
-            if got != want:
-                failures.append('the entry lookup answers %r, expected %r' % (got, want))
+            if got[:len(want)] != want:
+                failures.append('the entry lookup answers %r, expected %r' % (got[:len(want)], want))
+            repeated = '18,1000,2000,3000,4000,5000,6000,1000,2000,3000,4000,5000,6000,500,1875,3250,4625,6000,9'
+            expanded = [repeated, repeated, ','.join(['24', '1', '2', '1', '2'] + ['3'] * 20)]
+            if got[len(want):] != expanded:
+                failures.append('the segmented tables expand to %r, expected %r' % (got[len(want):], expanded))
 
 for failure in failures:
     print('FAIL: %s' % failure)

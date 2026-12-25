@@ -38,12 +38,45 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXDICOMFile
+import IsiXDatabase
 
-/// What the anonymization sheet hands back to its end: the selection's DICOM
-/// files and their images, in step.
-struct AnonymizationSelection {
-    let paths: [String]
-    let images: [DicomImage]
+/// The documents (PDF, CDA, structured reports) among the files about to be
+/// anonymized, and the question about them: the anonymizer replaces fields of
+/// the header, and the text of a document can have the patient's name.
+struct AnonymizationDocuments {
+    enum Choice { case leaveOut, include, cancel }
+
+    /// The positions of the files that are not documents.
+    let others: [Int]
+    let count: Int
+    /// The names of the series of the documents.
+    let seriesNames: [String]
+
+    /// From the database object of each file; one that is not known is not a document.
+    init(of images: [DicomImage?]) {
+        let separation = DocumentSeparation<DicomSeries>(seriesOfFiles: images.map { $0?.series }, modality: { $0.modality }, sopClass: { $0.seriesSOPClassUID })
+        others = separation.others
+        count = separation.documents.count
+        seriesNames = separation.series.map { series in
+            let name = series.name ?? ""
+            return name.isEmpty ? series.modality ?? "" : name
+        }
+    }
+
+    /// Asks whether the documents are anonymized with the images; they are left
+    /// out unless the user says otherwise.
+    @MainActor func choose() -> Choice {
+        let listed = seriesNames.prefix(10).joined(separator: "\n") + (seriesNames.count > 10 ? "\n\u{2026}" : "")
+        let message = String(format: NSLocalizedString("Documents in the selection, such as PDF files or structured reports: %ld\n\n%@\n\nAnonymization replaces fields of the header only. The text of these documents does not change and may identify the patient.", comment: "Anonymization: the number of documents and the names of their series"), count, listed)
+        switch HorosAlertPanel.run(title: NSLocalizedString("Anonymize the documents too?", comment: "Anonymization: title of the question"), message: message,
+                                   defaultButton: NSLocalizedString("Leave Out", comment: "Anonymization: without the documents"),
+                                   alternateButton: NSLocalizedString("Cancel", comment: ""), otherButton: NSLocalizedString("Include", comment: "")) {
+        case HorosAlertPanel.defaultResponse: return .leaveOut
+        case HorosAlertPanel.otherResponse: return .include
+        default: return .cancel
+        }
+    }
 }
 
 /// The anonymization of the browser's selection: the sheet, the anonymized
@@ -64,6 +97,10 @@ struct AnonymizationSelection {
     private final class Ledger {
         var fileFailures: [String: [String]] = [:]
         var retired = Set<DicomImage>()
+        /// The Study Instance UIDs of the originals that went.
+        var removedStudies: [String] = []
+        /// Whether an original stays, with the series that were not replaced.
+        var originalsRemain = false
     }
 
     // MARK: The sheet
@@ -83,18 +120,35 @@ struct AnonymizationSelection {
             _ = HorosAlertPanel.run(title: NSLocalizedString("Anonymize Error", comment: ""), message: NSLocalizedString("No DICOM files in this selection.", comment: ""),
                                     defaultButton: nil, alternateButton: nil, otherButton: nil)
         } else {
-            _ = Anonymization.showSavePanel(forDefaultsKey: "AnonymizationFields", modalFor: browser.window, modalDelegate: browser,
-                                        didEnd: didEnd, representedObject: AnonymizationSelection(paths: paths, images: images))
+            let documents = AnonymizationDocuments(of: images)
+            if documents.count > 0 {
+                switch documents.choose() {
+                case .leaveOut:
+                    paths = documents.others.map { paths[$0] }
+                    images = documents.others.map { images[$0] }
+                    if images.isEmpty { return }
+                case .include: break
+                case .cancel: return
+                }
+            }
+            let scope = TeachingCaseImport.scope(in: browser, thumbnails: thumbnails)
+            let selected = AnonymizationSelection(paths: paths, images: images, teachingScope: scope)
+            let panel = Anonymization.showSavePanel(forDefaultsKey: "AnonymizationFields", modalFor: browser.window, modalDelegate: browser,
+                                                    didEnd: didEnd, representedObject: selected)
+            if !scope.isEmpty { panel?.offerTeachingCases() }
         }
     }
 
     /// The sheet's end: "Save As" writes the anonymized files to the chosen
     /// folder; "Add" and "Replace" anonymize into a private staging folder,
     /// import from there, and the browser refreshes after a committed import.
+    /// Before either, the fields that would still identify the patient are asked about.
     func finish(_ panel: AnonymizationSavePanelController, refresh: () -> Void) {
-        guard let selection = panel.representedObject as? AnonymizationSelection else { return }
+        let writes = [AnonymizationSavePanelSaveAs, AnonymizationSavePanelAdd, AnonymizationSavePanelReplace]
+        guard let selection = panel.representedObject as? AnonymizationSelection, writes.contains(where: { Int32($0.rawValue) == panel.end }),
+              let tags = AnonymizationIdentityLeft.confirm(panel.anonymizationViewController.tagsValues() as NSArray?, paths: selection.paths,
+                                                           images: selection.images) else { return }
         let paths = selection.paths as NSArray, images = selection.images as NSArray
-        let tags = panel.anonymizationViewController.tagsValues() as NSArray?
 
         switch panel.end {
         case Int32(AnonymizationSavePanelSaveAs.rawValue):
@@ -121,9 +175,16 @@ struct AnonymizationSelection {
                 }
                 break
             }
+            let replace = panel.end == Int32(AnonymizationSavePanelReplace.rawValue)
+            if replace && replacementLosesContent(outputs, originals: selection.images) && !Self.acceptsLosingContent() { break }
             do {
-                try importFiles(outputs, originals: selection.images, replace: panel.end == Int32(AnonymizationSavePanelReplace.rawValue))
+                let originalsRemain = try importFiles(outputs, originals: selection.images, replace: replace)
                 refresh()
+                if originalsRemain {
+                    _ = HorosAlertPanel.run(title: NSLocalizedString("Original Exam Kept", comment: "Anonymization, Replace: title of the notice"),
+                                            message: NSLocalizedString("Some series of the original exam were not replaced. The original exam stays in the database and still identifies the patient.", comment: "Anonymization, Replace"),
+                                            defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+                }
             } catch let failure {
                 if !Self.isUserCancel(failure as NSError) {
                     AnonymizationErrorPresenter.present(error: failure as NSError)
@@ -135,6 +196,14 @@ struct AnonymizationSelection {
         }
     }
 
+    /// Asks before the replacement of images with a report, ROIs or annotations.
+    private static func acceptsLosingContent() -> Bool {
+        HorosAlertPanel.run(title: NSLocalizedString("Replace the original images?", comment: "Anonymization, Replace: title of the question"),
+                            message: NSLocalizedString("The reports, ROIs, segmentations, key images and comments of the original images are not copied to the anonymized images and will be lost.", comment: "Anonymization, Replace"),
+                            defaultButton: NSLocalizedString("Cancel", comment: ""), alternateButton: NSLocalizedString("Replace", comment: ""),
+                            otherButton: nil) == HorosAlertPanel.alternateResponse
+    }
+
     private static func isUserCancel(_ error: NSError?) -> Bool {
         error?.domain == NSCocoaErrorDomain && error?.code == NSUserCancelledError
     }
@@ -142,23 +211,56 @@ struct AnonymizationSelection {
     // MARK: The import
 
     /// Imports the anonymized files (original path -> anonymized copy) into
-    /// the database, and with `replace` removes the originals' images (and
-    /// series and studies left empty); the viewers that showed a removed
-    /// image close. All or nothing: on any failure, or when the user cancels,
-    /// nothing is imported, the copies are removed, and the error lists each
-    /// file's outcome.
-    func importFiles(_ files: [String: String], originals: [DicomImage], replace: Bool) throws {
-        let retired = try importBatch(files, originals: originals, replace: replace)
+    /// the database, and with `replace` removes the originals' images, the
+    /// series left empty, and the studies left without a series the list shows,
+    /// with their reports, ROIs and annotations; the viewers that showed a removed
+    /// image close. Without it, copies the database would take for the
+    /// originals are refused. All or nothing: on any failure, or when the user
+    /// cancels, nothing is imported, the copies are removed, and the error lists
+    /// each file's outcome. Answers whether an original study stays with the
+    /// series that were not replaced.
+    @discardableResult func importFiles(_ files: [String: String], originals: [DicomImage], replace: Bool,
+                     verify: (@MainActor (String, DicomImage) -> Bool)? = nil) throws -> Bool {
+        let done = try importBatch(files, originals: originals, replace: replace, verify: verify)
+        if let folder = database?.dataBaseDirPath, !folder.isEmpty {
+            // The placeholders of the series a node's rule left out go with their study, as in a deletion.
+            for uid in done.removedStudies { ExcludedSeries.forget(study: uid, database: folder) }
+        }
+        let retired = done.retired
+        guard !retired.isEmpty else { return done.originalsRemain }
         for case let viewer as ViewerController in ViewerController.getDisplayed2DViewers() ?? [] {
             for case let image as DicomImage in viewer.fileList() ?? [] where retired.contains(image) {
                 viewer.window?.close()
                 break
             }
         }
+        return done.originalsRemain
     }
 
-    /// The batch of the import; the images it retired.
-    private func importBatch(_ files: [String: String], originals: [DicomImage], replace: Bool) throws -> Set<DicomImage> {
+    /// Whether replacing the originals by these files (original path ->
+    /// anonymized copy) loses what was made of them here and the copies do not
+    /// have: the report and all the list does not show of an exam that goes, and
+    /// the ROIs and key images of the images replaced. An exam whose copies keep
+    /// its identity takes them in place and loses nothing.
+    func replacementLosesContent(_ files: [String: String], originals: [DicomImage]) -> Bool {
+        func isReplaced(_ image: Any) -> Bool { files[(image as? DicomImage)?.completePath() ?? ""] != nil }
+        return Dictionary(grouping: originals) { $0.series?.study }.contains { study, images in
+            guard let study, let image = images.first, let copy = files[image.completePath() ?? ""],
+                  case let elements = DicomFile(copy, dicomOnly: true)?.dicomElements(),
+                  !Self.isTakenForOriginal({ elements?[$0] }, image) else { return false }
+            let shown = study.imageSeries() as? [DicomSeries] ?? []
+            if shown.allSatisfy({ ($0.images ?? []).allSatisfy(isReplaced) }) {
+                let hidden = (study.series ?? []).compactMap { $0 as? DicomSeries }.filter { !shown.contains($0) }
+                if !(study.reportURL ?? "").isEmpty { return true }
+                if hidden.contains(where: { OwnReportKind(seriesDescription: $0.name) != .windowsState && Self.liveCount($0.images) > 0 }) { return true }
+            }
+            return (study.keyImages() ?? []).contains(where: isReplaced) || (study.roiImages() ?? []).contains(where: isReplaced)
+        }
+    }
+
+    /// The batch of the import; what it did, once committed.
+    private func importBatch(_ files: [String: String], originals: [DicomImage], replace: Bool,
+                             verify: (@MainActor (String, DicomImage) -> Bool)?) throws -> Ledger {
         let sources = Array(files.keys)
         let target = database
         let context = target?.managedObjectContext as? N2ManagedObjectContext
@@ -166,6 +268,7 @@ struct AnonymizationSelection {
         let ledger = Ledger()
         var copiedPaths: [String] = []
         var captured = Set<DicomImage>()
+        var originalImages: [String: DicomImage] = [:]
         var expectedCounts: [String: UInt] = [:]
         var committed = false
         var progress: Wait?
@@ -179,6 +282,9 @@ struct AnonymizationSelection {
         }
 
         func importAll() throws {
+            // A shared database sends each file to its server as it indexes it,
+            // which nothing here can undo.
+            if let target, !target.isLocal() { throw Self.destinationIsShared }
             guard let target, let context, !target.isReadOnly, HorosAnonymizationOutputsComplete(sources, files) else {
                 throw Refusal(reason: "The destination is read-only or the output files are incomplete.")
             }
@@ -195,6 +301,7 @@ struct AnonymizationSelection {
             for series in sourceSeries {
                 for case let frame as DicomImage in series.images ?? [] where sourcePaths.contains(frame.completePath() ?? "") {
                     captured.insert(frame)
+                    originalImages[frame.completePath() ?? ""] = frame
                 }
             }
             if replace && captured.isEmpty {
@@ -225,6 +332,9 @@ struct AnonymizationSelection {
                     ledger.fileFailures[original] = [NSLocalizedString("The anonymized file could not be parsed completely for import.", comment: "")]
                     throw Refusal(reason: "An anonymized file could not be parsed completely.")
                 }
+                if !replace, Self.isTakenForOriginal({ elements?[$0] }, originalImages[original]) {
+                    throw Self.copiesTakeTheOriginals
+                }
                 expectedCounts[destination] = UInt(frames) * seriesCount
                 progress?.increment(by: 1)
             }
@@ -235,7 +345,7 @@ struct AnonymizationSelection {
                         do {
                             try self.indexCopies(batch.copiedPaths, into: target, context: context, expectedCounts: batch.expectedCounts,
                                                  originalForCopy: batch.originalForCopy, ledger: ledger, captured: batch.captured, replace: replace,
-                                                 progress: batch.progress, throwIfCancelled: throwIfCancelled)
+                                                 progress: batch.progress, throwIfCancelled: throwIfCancelled, verify: verify)
                             return true
                         } catch is BatchRefused {
                             // A batch the index or the counts refused fails without an error.
@@ -288,20 +398,44 @@ struct AnonymizationSelection {
             info["HorosAnonymizationFileResults"] = HorosAnonymizationFileResults(sources, ledger.fileFailures, wasCancelled)
             throw NSError(domain: base.domain, code: base.code, userInfo: info)
         }
-        return ledger.retired
+        return ledger
     }
 
     /// A batch the index or the count of its records refused, which says no
     /// more than that: the import reports its own failure.
     private struct BatchRefused: Error {}
 
+    /// Whether the index would take a copy for its original: it has the same
+    /// study, image and patient, as the indexer compares them. The original's
+    /// row would then open the copy, and the original's file be deleted.
+    private static func isTakenForOriginal(_ copy: (String) -> Any?, _ original: DicomImage?) -> Bool {
+        guard let original, let study = original.series?.study,
+              let studyUID = copy("studyID") as? String, let instanceUID = copy("SOPUID") as? String else { return false }
+        return studyUID == study.studyInstanceUID && instanceUID == original.sopInstanceUID()
+            && ImportMatching.isSamePatient(file: copy("patientUID") as? String, study: study.patientUID)
+    }
+
+    /// The refusal to import into a database another computer shares.
+    private static var destinationIsShared: NSError {
+        NSError(domain: "HorosAnonymizationImport", code: 4, userInfo: [NSLocalizedDescriptionKey:
+            NSLocalizedString("Anonymized images can be added only to a local database, and this one is shared by another computer. Nothing was sent to it, and the originals were preserved. Save the anonymized files in a folder, or copy the exam to a local database first.", comment: "Anonymization, Add or Replace in a shared database")])
+    }
+
+    /// The refusal to add copies the database cannot tell from the originals.
+    private static var copiesTakeTheOriginals: NSError {
+        NSError(domain: "HorosAnonymizationImport", code: 3, userInfo: [NSLocalizedDescriptionKey:
+            NSLocalizedString("The chosen fields do not separate the copies from the originals, which were preserved. Use Replace, or change the patient's name or ID.", comment: "Anonymization, Add: the copies have the name, ID and date of birth of the originals")])
+    }
+
     /// The batch inside the atomic changes: index the copies by 32, check that
     /// each gave all its images, and retire the originals' images (and their
     /// emptied series and studies) on replace. Throws the cancel, the failed
-    /// lookup or the incomplete index, and BatchRefused for the others.
+    /// lookup, copies that took the originals' rows or the incomplete index, and
+    /// BatchRefused for the others.
     private func indexCopies(_ copiedPaths: [String], into target: DicomDatabase, context: N2ManagedObjectContext, expectedCounts: [String: UInt],
                              originalForCopy: [String: String], ledger: Ledger, captured: Set<DicomImage>, replace: Bool,
-                             progress: Wait?, throwIfCancelled: @MainActor () throws -> Void) throws {
+                             progress: Wait?, throwIfCancelled: @MainActor () throws -> Void,
+                             verify: (@MainActor (String, DicomImage) -> Bool)?) throws {
         var identifiers: [Any] = []
         for offset in stride(from: 0, to: copiedPaths.count, by: 32) {
             try throwIfCancelled()
@@ -313,13 +447,26 @@ struct AnonymizationSelection {
         try throwIfCancelled()
         var imported = Set<DicomImage>()
         var counts: [String: UInt] = [:]
+        var framesByFile = [String: Set<Int>]()
         for case let identifier as NSManagedObjectID in identifiers {
             guard let image = try context.existingObject(with: identifier) as? DicomImage, !image.isDeleted else { throw BatchRefused() }
             let path = image.completePath() ?? ""
-            if expectedCounts[path] == nil { throw BatchRefused() }
-            if imported.insert(image).inserted {
-                counts[path, default: 0] += 1
+            guard let expected = expectedCounts[path], let original = originalForCopy[path] else { throw BatchRefused() }
+            guard imported.insert(image).inserted else { continue }
+            if let verify {
+                // A teaching copy belongs to exactly one series. Equal counts
+                // and SOP UIDs can hide two records pointing to the same frame.
+                // Single-frame images normally have no stored frame index.
+                guard !captured.contains(image), image.numberOfFrames?.uintValue == expected,
+                      let frame = image.frameID?.intValue ?? (expected == 1 ? 0 : nil),
+                      frame >= 0, UInt(frame) < expected,
+                      framesByFile[path, default: []].insert(frame).inserted,
+                      verify(original, image) else { throw BatchRefused() }
             }
+            // Whatever the reason the index matched them, a copy that is added
+            // never takes the row of an original.
+            if !replace && captured.contains(image) { throw Self.copiesTakeTheOriginals }
+            counts[path, default: 0] += 1
         }
         if counts != expectedCounts {
             for (path, expected) in expectedCounts {
@@ -351,10 +498,16 @@ struct AnonymizationSelection {
             }
             context.processPendingChanges()
             for item in studies {
-                if Self.liveCount(item.series) == 0 {
+                // As in a deletion, what the list does not show does not keep a
+                // study: the app's own reports have the patient in their content.
+                let shown = (item.imageSeries() as? [DicomSeries])?.filter { !$0.isDeleted }
+                switch shown.map({ StudyDeletion.study(imagesOfImageSeries: $0.map { $0.images == nil ? nil : Self.liveCount($0.images) }) }) ?? .recount {
+                case .remove:
+                    if let uid = item.studyInstanceUID, !uid.isEmpty { ledger.removedStudies.append(uid) }
                     context.delete(item)
-                } else {
+                case .recount:
                     item.numberOfImages = NSNumber(value: 0)
+                    if !imported.contains(where: { $0.series?.study === item }) { ledger.originalsRemain = true }
                 }
             }
         }

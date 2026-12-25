@@ -88,6 +88,11 @@ STUBS = r'''
 @interface DCMCharacterSet : NSObject
 + (NSString *)characterSetWhenAbsent;
 + (NSStringEncoding)encodingForDICOMCharacterSet:(NSString *)characterSet;
++ (BOOL)writesOnlyASCIIDeclaring:(NSString *)characterSet;
++ (BOOL)isASCII:(NSString *)text inTextDeclaring:(NSString *)characterSet;
+@end
+@interface DCMAbstractSyntaxUID : NSObject
++ (BOOL)isEditableStorage:(NSString *)uid;
 @end
 '''
 
@@ -105,6 +110,7 @@ DRIVER = r'''
 #include <dcmtk/dcmdata/dctk.h>
 #include <dcmtk/dcmdata/dccodec.h>
 #include <dcmtk/dcmdata/dcdicdir.h>
+#include <dcmtk/dcmjpls/djencode.h>
 #include <dcmtk/dcmsr/dsrdoc.h>
 #include "HorosStructuredReportBridge.hpp"
 #include <cstdio>
@@ -121,6 +127,11 @@ DRIVER = r'''
 @implementation DCMCharacterSet
 + (NSString *)characterSetWhenAbsent { return @"ISO_IR 100"; }
 + (NSStringEncoding)encodingForDICOMCharacterSet:(NSString *)c { return [c isEqualToString:@"ISO_IR 192"] ? NSUTF8StringEncoding : NSISOLatin1StringEncoding; }
++ (BOOL)writesOnlyASCIIDeclaring:(NSString *)c { return NO; }
++ (BOOL)isASCII:(NSString *)text inTextDeclaring:(NSString *)c { return YES; }
+@end
+@implementation DCMAbstractSyntaxUID
++ (BOOL)isEditableStorage:(NSString *)uid { return [uid isEqualToString:@UID_CTImageStorage]; }
 @end
 
 static bool failNew = false;
@@ -209,6 +220,59 @@ static E_TransferSyntax syntaxOf(NSString *path)
     return file.getDataset()->getOriginalXfer();
 }
 
+// The UID of the image in the dataset and in the meta header, when they agree.
+static OFString instanceOf(NSString *path)
+{
+    DcmFileFormat file;
+    OFString inDataset, inHeader;
+    if (file.loadFile(path.fileSystemRepresentation).bad()) return "";
+    file.getDataset()->findAndGetOFString(DCM_SOPInstanceUID, inDataset);
+    file.getMetaInfo()->findAndGetOFString(DCM_MediaStorageSOPInstanceUID, inHeader);
+    return inDataset == inHeader ? inDataset : OFString("");
+}
+
+static bool planarRoundTrip(NSString *path, NSString *compressed)
+{
+    DcmFileFormat source;
+    DcmDataset *d = source.getDataset();
+    d->putAndInsertString(DCM_SOPClassUID, UID_MultiframeTrueColorSecondaryCaptureImageStorage);
+    d->putAndInsertString(DCM_SOPInstanceUID, "1.2.826.0.1.3680043.10.543.1489.4");
+    d->putAndInsertString(DCM_PhotometricInterpretation, "RGB");
+    d->putAndInsertString(DCM_NumberOfFrames, "3");
+    d->putAndInsertUint16(DCM_Rows, 8);
+    d->putAndInsertUint16(DCM_Columns, 8);
+    d->putAndInsertUint16(DCM_SamplesPerPixel, 3);
+    d->putAndInsertUint16(DCM_PlanarConfiguration, 1);
+    d->putAndInsertUint16(DCM_BitsAllocated, 8);
+    d->putAndInsertUint16(DCM_BitsStored, 8);
+    d->putAndInsertUint16(DCM_HighBit, 7);
+    d->putAndInsertUint16(DCM_PixelRepresentation, 0);
+    Uint8 planes[3 * 3 * 64];
+    for (int i = 0; i < sizeof planes; ++i) planes[i] = (i / 64) * 23 + i % 64;
+    d->putAndInsertUint8Array(DCM_PixelData, planes, sizeof planes);
+    if (source.saveFile(path.fileSystemRepresentation, EXS_LittleEndianExplicit).bad()) return false;
+    if ([IsiXDCMTKTranscoding transcodeFileAtPath:path toTransferSyntax:@"1.2.840.10008.1.2.4.70"
+         quality:0 destination:compressed servesOriginal:^BOOL(NSString *, NSString *) { return NO; }
+         error:NULL] != IsiXDCMTKTranscodeOutcomeWritten) return false;
+    DcmFileFormat file;
+    if (file.loadFile(compressed.fileSystemRepresentation).bad()) return false;
+    DcmDataset *result = file.getDataset();
+    const Uint8 *values = nullptr;
+    unsigned long count = 0;
+    Uint16 planar = 0;
+    if (result->getOriginalXfer() != EXS_JPEGProcess14SV1 ||
+        result->chooseRepresentation(EXS_LittleEndianExplicit, nullptr).bad() ||
+        result->findAndGetUint16(DCM_PlanarConfiguration, planar).bad() || planar > 1 ||
+        result->findAndGetUint8Array(DCM_PixelData, values, &count).bad() || count != sizeof planes) return false;
+    for (int frame = 0; frame < 3; ++frame)
+        for (int channel = 0; channel < 3; ++channel)
+            for (int pixel = 0; pixel < 64; ++pixel) {
+                int index = frame * 192 + channel * 64 + pixel;
+                if (values[planar ? index : frame * 192 + pixel * 3 + channel] != planes[index]) return false;
+            }
+    return true;
+}
+
 // DCMTK reads the SOP of each referenced file, relative to the current folder,
 // which the driver runs in.
 static void writeDicomDir(NSString *path, bool withIcon)
@@ -254,7 +318,7 @@ static void writeDicomDir(NSString *path, bool withIcon)
     dir.write(DICOMDIR_DEFAULT_TRANSFERSYNTAX, EET_UndefinedLength, EGL_withoutGL);
 }
 
-static void writeReport(NSString *path)
+static void writeReport(NSString *path, NSString *byReference, NSString *incompatible)
 {
     DSRDocument doc(DSRTypes::DT_ComprehensiveSR);
     doc.setPatientName("REPORT^TEST");
@@ -264,9 +328,23 @@ static void writeReport(NSString *path)
     doc.getTree().getCurrentContentItem().setImageReference(DSRImageReferenceValue(UID_CTImageStorage, "1.2.3.4.5"));
     doc.getTree().addContentItem(DSRTypes::RT_contains, DSRTypes::VT_Image, DSRTypes::AM_afterCurrent);
     doc.getTree().getCurrentContentItem().setImageReference(DSRImageReferenceValue(UID_CTImageStorage, "1.2.3.4.6"));
+    const auto target = doc.getTree().getNodeID();
     DcmFileFormat file;
     doc.write(*file.getDataset());
     file.saveFile(path.fileSystemRepresentation, EXS_LittleEndianExplicit);
+    DSRDocumentTree &tree = doc.getTree();
+    tree.addContentItem(DSRTypes::RT_contains, DSRTypes::VT_Text, DSRTypes::AM_afterCurrent);
+    tree.getCurrentContentItem().setConceptName(DSRCodedEntryValue("121071", "DCM", "Finding"));
+    tree.getCurrentContentItem().setStringValue("See image");
+    check(tree.addByReferenceRelationship(DSRTypes::RT_inferredFrom, target) > 0,
+          "report: a finding can refer to the second image");
+    DcmFileFormat referenced;
+    check(doc.write(*referenced.getDataset()).good() &&
+          referenced.saveFile(byReference.fileSystemRepresentation, EXS_LittleEndianExplicit).good(),
+          "report: the reference is written");
+    referenced.getDataset()->putAndInsertString(DCM_SOPClassUID, UID_EnhancedSRStorage);
+    check(referenced.saveFile(incompatible.fileSystemRepresentation, EXS_LittleEndianExplicit).good(),
+          "report: the same tree is saved with a document type that forbids references");
 }
 
 int main(int argc, char **argv)
@@ -312,13 +390,25 @@ int main(int argc, char **argv)
 
         // ---- IsiXDCMTKTranscoding
         writeImage(at(@"native.dcm"), "CT");
+        check(planarRoundTrip(at(@"planes.dcm"), at(@"planes-jpeg.dcm")),
+              "transcoding: lossless JPEG preserves every channel of three planar RGB frames");
+        NSMutableData *truncated = [NSMutableData dataWithContentsOfFile:at(@"native.dcm")];
+        [truncated setLength:truncated.length - 2];
+        [truncated writeToFile:at(@"short.dcm") atomically:NO];
+        error = nil;
+        check([IsiXDCMTKTranscoding transcodeFileAtPath:at(@"short.dcm") toTransferSyntax:@"1.2.840.10008.1.2.5"
+              quality:0 destination:at(@"partial.dcm") servesOriginal:^BOOL(NSString *, NSString *) { return NO; }
+              error:&error] == IsiXDCMTKTranscodeOutcomeUnreadable && [error.domain isEqualToString:IsiXDCMTKErrorDomain] &&
+              ![NSFileManager.defaultManager fileExistsAtPath:at(@"partial.dcm")],
+              "transcoding: a missing sample fails at read time without producing a file");
         writeImage(at(@"nomodality.dcm"), NULL);
         check([[IsiXDCMTKTranscoding nameOfUID:@"1.2.840.10008.1.2.1"] isEqualToString:@"LittleEndianExplicit"],
               "transcoding: a UID's name is DCMTK's");
         check([IsiXDCMTKTranscoding nameOfUID:@"1.2.3.4.5.6.7"] == nil, "transcoding: an unknown UID has none");
         IsiXDCMTKCompressionFacts *facts = [IsiXDCMTKTranscoding compressionFactsOfFileAtPath:at(@"native.dcm") error:&error];
         check(facts && !facts.pixelDataCompressed && [facts.modality isEqualToString:@"CT"] &&
-              [facts.SOPClassUID isEqualToString:@UID_CTImageStorage] && facts.rows.intValue == 4 && facts.columns.intValue == 6,
+              [facts.SOPClassUID isEqualToString:@UID_CTImageStorage] && facts.rows.intValue == 4 && facts.columns.intValue == 6 &&
+              [facts.photometricInterpretation isEqualToString:@"MONOCHROME2"],
               "transcoding: an uncompressed CT's facts");
         facts = [IsiXDCMTKTranscoding compressionFactsOfFileAtPath:at(@"nomodality.dcm") error:&error];
         check([facts.modality isEqualToString:@"OT"], "transcoding: a missing modality reads OT");
@@ -338,6 +428,28 @@ int main(int argc, char **argv)
             quality:0 destination:at(@"jls.dcm") servesOriginal:never error:&error];
         check(outcome == IsiXDCMTKTranscodeOutcomeWritten && syntaxOf(at(@"jls.dcm")) == EXS_JPEGLSLossless,
               "transcoding: a copy in JPEG-LS through the registered codec");
+        // The conversion that replaces a file, without loss and with it.
+        IsiXDCMTKConversionOutcome (^toJPEGLS)(int, NSString *) = ^(int quality, NSString *name) {
+            return [IsiXDCMTKTranscoding convertFileAtPath:at(@"native.dcm") workingFolder:NSTemporaryDirectory() destination:at(name)
+                choosing:^NSString *(IsiXDCMTKCompressionFacts *, NSString *, int *asked) {
+                    *asked = quality;
+                    return quality ? @"1.2.840.10008.1.2.4.81" : @"1.2.840.10008.1.2.4.80";
+                } error:NULL];
+        };
+        const OFString instance = instanceOf(at(@"native.dcm"));
+        check(toJPEGLS(0, @"jls80.dcm") == IsiXDCMTKConversionOutcomeWritten && syntaxOf(at(@"jls80.dcm")) == EXS_JPEGLSLossless &&
+              !instance.empty() && instanceOf(at(@"jls80.dcm")) == instance, "conversion: lossless JPEG-LS keeps the SOP Instance UID");
+        check(toJPEGLS(2, @"jls81.dcm") == IsiXDCMTKConversionOutcomeWritten && syntaxOf(at(@"jls81.dcm")) == EXS_JPEGLSLossy &&
+              instanceOf(at(@"jls81.dcm")) == instance && valueOf(at(@"jls81.dcm"), DCM_LossyImageCompression) == "01",
+              "conversion: JPEG-LS with loss keeps it too, and says that it lost");
+        // An encoder that gives what it codes a new UID, DCMTK's default.
+        DJLSEncoderRegistration::cleanup();
+        DJLSEncoderRegistration::registerCodecs();
+        check(toJPEGLS(2, @"renamed.dcm") == IsiXDCMTKConversionOutcomeSaveFailed &&
+              ![NSFileManager.defaultManager fileExistsAtPath:at(@"renamed.dcm")],
+              "conversion: a file whose UID the encoder changed is refused, and not written");
+        DJLSEncoderRegistration::cleanup();
+        DJLSEncoderRegistration::registerCodecs(0, 0, 0, 0, OFTrue, 0, OFTrue, EJLSUC_never);
         facts = [IsiXDCMTKTranscoding compressionFactsOfFileAtPath:at(@"rle.dcm") error:&error];
         check(facts.pixelDataCompressed, "transcoding: an RLE file's pixels are compressed");
         __block NSString *seen = nil;
@@ -397,7 +509,15 @@ int main(int argc, char **argv)
         check(records == nil && thrown(error), "dicomdir: std::bad_alloc while reading is an NSError");
 
         // ---- IsiXDCMTKStructuredReportReader
-        writeReport(at(@"report.dcm"));
+        writeReport(at(@"report.dcm"), at(@"comprehensive.dcm"), at(@"enhanced.dcm"));
+        error = nil;
+        check(![IsiXDCMTKStructuredReportReader canReadReportAtPath:at(@"enhanced.dcm") error:&error] &&
+              [error.domain isEqualToString:IsiXDCMTKErrorDomain] && error.code != IsiXDCMTKErrorCodeException,
+              "report: a by-reference relationship in Enhanced SR is rejected with a diagnostic");
+        printf("  %s\n", error.localizedDescription.UTF8String ?: "no diagnostic");
+        error = nil;
+        check([IsiXDCMTKStructuredReportReader canReadReportAtPath:at(@"comprehensive.dcm") error:&error],
+              "report: the same reference reads in Comprehensive SR");
         check([IsiXDCMTKStructuredReportReader canReadReportAtPath:at(@"report.dcm") error:&error], "report: it reads");
         NSString *title = [IsiXDCMTKStructuredReportReader titleMeaningOfReportAtPath:at(@"report.dcm") error:&error];
         NSString *formerTitle = formerKeyObjectType(at(@"report.dcm"));
@@ -445,6 +565,33 @@ int main(int argc, char **argv)
               [[NSData dataWithContentsOfFile:at(@"edit.dcm")] isEqualToData:before],
               "tags: std::bad_alloc while editing is a refusal, and the file is unchanged");
         printf("  %s\n", [reasons.lastObject UTF8String]);
+        NSDictionary *beforeWriting = [IsiXDCMTKTagEditor refusalsOfFiles:@[at(@"edit.dcm"), at(@"text.dcm"), at(@"missing.dcm")]];
+        check(beforeWriting.count == 2 && [beforeWriting[at(@"text.dcm")] containsString:@"text.dcm"] && [beforeWriting[at(@"missing.dcm")] containsString:@"missing.dcm"],
+              "tags: the files that take no edit are named before any is written");
+        // Of a class the editor takes: one cut short, and one in a transfer syntax DCMTK does not know.
+        NSData *whole = [NSData dataWithContentsOfFile:at(@"edit.dcm")];
+        [[whole subdataWithRange:NSMakeRange(0, whole.length - 1)] writeToFile:at(@"short.dcm") atomically:YES];
+        NSMutableData *unknown = [whole mutableCopy];
+        const NSRange syntax = [whole rangeOfData:[@"1.2.840.10008.1.2.1" dataUsingEncoding:NSASCIIStringEncoding] options:0 range:NSMakeRange(0, whole.length)];
+        check(syntax.location != NSNotFound, "tags: the fixture names its transfer syntax");
+        [unknown replaceBytesInRange:syntax withBytes:"1.2.840.99999.1.2.1"];
+        [unknown writeToFile:at(@"unknown.dcm") atomically:YES];
+        beforeWriting = [IsiXDCMTKTagEditor refusalsOfFiles:@[at(@"edit.dcm"), at(@"short.dcm"), at(@"unknown.dcm")]];
+        check(beforeWriting.count == 2 && beforeWriting[at(@"short.dcm")] && beforeWriting[at(@"unknown.dcm")],
+              "tags: and so are those of a listed class that cannot be read or written again");
+        for (NSString *name in @[@"short.dcm", @"unknown.dcm"]) {
+            reasons = nil;
+            NSData *former = [NSData dataWithContentsOfFile:at(name)];
+            modified = [IsiXDCMTKTagEditor modifyFiles:@[at(name)]
+                withEntries:@[@[[DCMAttributeTag tagWithGroup:0x0010 element:0x0010], @"X"]] reasons:&reasons];
+            check(!modified && [reasons.lastObject isEqual:beforeWriting[at(name)]] && [[NSData dataWithContentsOfFile:at(name)] isEqualToData:former],
+                  "tags: the reason is the one the edit gives, and the file stays as it was");
+            printf("  %s\n", [reasons.lastObject UTF8String]);
+        }
+        failNew = true;
+        beforeWriting = [IsiXDCMTKTagEditor refusalsOfFiles:@[at(@"edit.dcm")]];
+        failNew = false;
+        check(beforeWriting.count == 1 && [beforeWriting[at(@"edit.dcm")] containsString:@"could not be read"], "tags: and so is one DCMTK throws on");
         BOOL refused = YES;
         check([IsiXDCMTKTagEditor characterSetToDeclareForValues:@[@"ASCII"] inFileAtPath:at(@"edit.dcm") refused:&refused] == nil && !refused,
               "tags: ASCII text needs no character set");

@@ -65,7 +65,7 @@ public struct IsiXSendRequest: Hashable, Sendable {
 }
 
 /// How a send ended. A send that could not start (no association, nothing
-/// to send) throws instead.
+/// to send), or that lost the node before it took a file, throws instead.
 public struct IsiXSendResult: Hashable, Sendable {
     public var sent: Int
     public var failed: Int
@@ -181,14 +181,30 @@ public final class IsiXNetwork: Sendable {
     public func send(_ request: IsiXSendRequest, to nodeID: String) throws -> IsiXSendResult {
         try require(.networkSend)
         guard !request.isEmpty else { throw IsiXPluginError.invalidValue("Nothing to send.") }
-        return try backend.send(request, toNode: nodeID)
+        return try Self.send(request, to: nodeID, through: backend, tellsDisabled: capabilities.contains(.networkDisabled))
     }
 
+    /// Sending turned off in the application is a failure of the network for a
+    /// plugin that does not declare `network.disabled`, as it always was.
+    private static func send(_ request: IsiXSendRequest, to nodeID: String, through backend: any IsiXNetworkBackend,
+                             tellsDisabled: Bool) throws -> IsiXSendResult {
+        do {
+            return try backend.send(request, toNode: nodeID)
+        } catch IsiXPluginError.sendingDisabled(let reason) where !tellsDisabled {
+            throw IsiXPluginError.networkFailure(reason)
+        }
+    }
+
+    /// Sends without blocking the caller. Cancelling the task, as Cancel in
+    /// the Activity panel does, stops the send at its next file and throws
+    /// `CancellationError`: the files that had gone stay on the node.
     public func send(_ request: IsiXSendRequest, to nodeID: String) async throws -> IsiXSendResult {
         try require(.networkSend)
         guard !request.isEmpty else { throw IsiXPluginError.invalidValue("Nothing to send.") }
-        let backend = self.backend
-        return try await Task.detached { try backend.send(request, toNode: nodeID) }.value
+        let backend = self.backend, tellsDisabled = capabilities.contains(.networkDisabled)
+        return try await IsiXBlockingCall.run(named: "IsiX plugin send", leftWhenCancelled: false) {
+            try Self.send(request, to: nodeID, through: backend, tellsDisabled: tellsDisabled)
+        }
     }
 
     /// The matches of a C-FIND on the node.
@@ -198,11 +214,16 @@ public final class IsiXNetwork: Sendable {
         return Self.limited(try backend.find(query, onNode: nodeID), query.limit)
     }
 
+    /// Queries without blocking the caller. Cancelling the task throws
+    /// `CancellationError` at once; what the node still answers is dropped.
     public func find(_ query: IsiXNetworkQuery, on nodeID: String) async throws -> [IsiXQueryMatch] {
         try require(.networkQuery)
         try Self.validate(query)
         let backend = self.backend
-        return Self.limited(try await Task.detached { try backend.find(query, onNode: nodeID) }.value, query.limit)
+        let matches = try await IsiXBlockingCall.run(named: "IsiX plugin query", leftWhenCancelled: true) {
+            try backend.find(query, onNode: nodeID)
+        }
+        return Self.limited(matches, query.limit)
     }
 
     private static func validate(_ query: IsiXNetworkQuery) throws {
@@ -215,6 +236,77 @@ public final class IsiXNetwork: Sendable {
     private static func limited(_ matches: [IsiXQueryMatch], _ limit: Int?) -> [IsiXQueryMatch] {
         guard let limit else { return matches }
         return Array(matches.prefix(limit))
+    }
+}
+
+/// A call of the host that blocks until a node answers, on a thread of its
+/// own: a node that does not answer would hold a thread of the ones Swift's
+/// tasks share. Cancelling the task cancels the thread, which the host's
+/// sends check between files; a detached task would never hear of it.
+private final class IsiXBlockingCall<Value: Sendable>: @unchecked Sendable {
+    private typealias Waiting = CheckedContinuation<Result<Value, any Error>, Never>
+
+    // Guards what follows: the cancellation comes from any thread, before the
+    // call's own thread runs or after it.
+    private let lock = NSLock()
+    private var waiting: Waiting?
+    private var thread: Thread?
+    private var cancelled = false
+
+    /// The value of `body`, or `CancellationError` when the task was
+    /// cancelled: before `body` starts, without running it; later, once it
+    /// returns, or at once with `leftWhenCancelled`, which lets it end alone.
+    static func run(named name: String, leftWhenCancelled: Bool, _ body: @escaping @Sendable () throws -> Value) async throws -> Value {
+        let call = IsiXBlockingCall()
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { call.start(named: name, answering: $0, body) }
+        } onCancel: {
+            call.cancel(leaving: leftWhenCancelled)
+        }
+        try Task.checkCancellation()
+        return try result.get()
+    }
+
+    private func start(named name: String, answering continuation: Waiting, _ body: @escaping @Sendable () throws -> Value) {
+        let starts = lock.withLock {
+            guard !cancelled else { return false }
+            waiting = continuation
+            return true
+        }
+        guard starts else { return continuation.resume(returning: .failure(CancellationError())) }
+        let thread = Thread {
+            guard self.begin() else { return }
+            self.answer(Result(catching: body))
+        }
+        thread.name = name
+        thread.start()
+    }
+
+    /// False when the call was cancelled before its thread ran.
+    private func begin() -> Bool {
+        lock.withLock {
+            guard !cancelled else { return false }
+            thread = Thread.current
+            return true
+        }
+    }
+
+    private func cancel(leaving: Bool) {
+        let ends = lock.withLock {
+            cancelled = true
+            thread?.cancel()
+            return thread == nil || leaving
+        }
+        if ends { answer(.failure(CancellationError())) }
+    }
+
+    /// Answers the caller, once.
+    private func answer(_ result: Result<Value, any Error>) {
+        let continuation = lock.withLock {
+            defer { waiting = nil }
+            return waiting
+        }
+        continuation?.resume(returning: result)
     }
 }
 

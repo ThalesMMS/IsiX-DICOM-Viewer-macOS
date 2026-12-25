@@ -74,6 +74,8 @@ private func formatted(_ value: Any?) -> String {
         return wait?.aborted() ?? false
     }
 
+    var cancelled: Bool { wait?.aborted() ?? false }
+
     func close() {
         wait?.close()
     }
@@ -83,6 +85,21 @@ private func formatted(_ value: Any?) -> String {
 enum SelectionImageFormat: String {
     case jpeg = "jpg"
     case tiff = "tif"
+}
+
+/// An image of the selection that an export left out, or wrote with only part
+/// of its pixels, and why.
+struct ExportGap: Sendable {
+    let image: String
+    let reason: String
+
+    init(_ image: DicomImage, reason: String) {
+        let path: String? = image.completePath()
+        let file = path.map { " (" + ($0 as NSString).lastPathComponent + ")" } ?? ""
+        self.image = [image.series?.study?.name, image.series?.name, image.instanceNumber?.stringValue]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " / ") + file
+        self.reason = reason
+    }
 }
 
 /// The movies and images of the database window's selection.
@@ -95,59 +112,81 @@ struct SelectionMovieExport: Sendable {
 
     // MARK: Movies
 
-    /// An H.264 QuickTime movie of the images, at `fps` frames per second
-    /// (0: the preference, else 10), sized after the last image.
+    /// Keep the caller's previous file until every frame has been encoded.
     func writeMovie(to fileName: String, images: [NSImage], framesPerSecond fps: Int) {
-        autoreleasepool {
-            if let exception = HorosObjCException.caught({
-                var fps = fps
-                if fps <= 0 { fps = preferences[ApplicationPreferences.quicktimeExportRateValue] }
-                if fps <= 0 { fps = 10 }
-                let frameDuration = CMTimeMake(value: CMTimeValue(600 / fps), timescale: 600)
-
-                guard let writer = try? AVAssetWriter(outputURL: URL(fileURLWithPath: fileName), fileType: .mov) else { return }
-                let last = images.last
-                let bitsPerSecond = Double(last?.size.width ?? 0) * Double(last?.size.height ?? 0) * Double(fps) * 4
-                if let last, bitsPerSecond > 0 {
-                    let videoSettings: [String: Any] = [
-                        AVVideoCodecKey: AVVideoCodecType.h264,
-                        AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: NSNumber(value: bitsPerSecond),
-                                                          AVVideoMaxKeyFrameIntervalKey: NSNumber(value: 1)],
-                        AVVideoWidthKey: NSNumber(value: Int32(last.size.width)),
-                        AVVideoHeightKey: NSNumber(value: Int32(last.size.height)),
-                    ]
-                    let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
-                    let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: writerInput, sourcePixelBufferAttributes: nil)
-                    writer.add(writerInput)
-                    writer.startWriting()
-                    var presentationTime = CMTime.zero
-                    writer.startSession(atSourceTime: presentationTime)
-                    for image in images {
-                        var buffer: CVPixelBuffer?
-                        autoreleasepool {
-                            buffer = QuicktimeExport.CVPixelBufferFromNSImage(image)?.takeRetainedValue()
-                        }
-                        guard let buffer else { continue }
-                        CVPixelBufferLockBaseAddress(buffer, [])
-                        while !writerInput.isReadyForMoreMediaData {
-                            Thread.sleep(forTimeInterval: 0.1)
-                        }
-                        adaptor.append(buffer, withPresentationTime: presentationTime)
-                        CVPixelBufferUnlockBaseAddress(buffer, [])
-                        presentationTime = CMTimeAdd(presentationTime, frameDuration)
-                    }
-                    writerInput.markAsFinished()
-                } else {
-                    BrowserObjC.logStackTrace("********** bitsPerSecond == 0")
+        do {
+            guard !fileName.isEmpty else { throw CocoaError(.fileWriteInvalidFileName) }
+            _ = try ExportPublication.writeFile(at: URL(fileURLWithPath: fileName)) { draft in
+                try Self.checkExceptions {
+                    try encodeMovie(to: draft, images: images, framesPerSecond: fps, cancelled: { false })
                 }
-
-                let finished = DispatchSemaphore(value: 0)
-                writer.finishWriting { finished.signal() }
-                finished.wait()
-            }) {
-                BrowserObjC.log(exception, stack: true, "+[BrowserController writeMovieToPath:images:framesPerSecond:]")
+                return true
             }
+        } catch {
+            Self.report(error)
         }
+    }
+
+    /// Catch legacy Objective-C exceptions inside the publication boundary
+    /// so its cleanup and the progress window still unwind in Swift.
+    private static func checkExceptions(_ operation: () throws -> Void) throws {
+        var failure: Error?
+        if HorosObjCException.caught({
+            do { try operation() } catch { failure = error }
+        }) != nil {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        if let failure { throw failure }
+    }
+
+    private func encodeMovie(to destination: URL, images: [NSImage], framesPerSecond fps: Int,
+                             cancelled: () -> Bool) throws {
+        let timing = MovieTiming(framesPerSecond: fps > 0 ? fps : preferences[ApplicationPreferences.quicktimeExportRateValue])
+        guard let last = images.last, last.size.width > 0, last.size.height > 0 else { throw CocoaError(.fileReadCorruptFile) }
+        let bitsPerSecond = Double(last.size.width) * Double(last.size.height) * Double(timing.framesPerSecond) * 4
+        let writer = try AVAssetWriter(outputURL: destination, fileType: MovieContainer.fileType(of: destination))
+        writer.movieTimeScale = timing.framesPerSecond
+        let videoSettings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: NSNumber(value: bitsPerSecond),
+                                              AVVideoMaxKeyFrameIntervalKey: NSNumber(value: 1)],
+            AVVideoWidthKey: NSNumber(value: Int32(last.size.width)),
+            AVVideoHeightKey: NSNumber(value: Int32(last.size.height)),
+        ]
+        let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        writerInput.mediaTimeScale = timing.framesPerSecond
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: writerInput, sourcePixelBufferAttributes: nil)
+        guard writer.canAdd(writerInput) else { throw CocoaError(.fileWriteUnknown) }
+        writer.add(writerInput)
+        guard writer.startWriting() else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+        defer { if writer.status == .writing { writer.cancelWriting() } }
+        var presentationTime = CMTime.zero
+        writer.startSession(atSourceTime: presentationTime)
+        for image in images {
+            if cancelled() { throw CocoaError(.userCancelled) }
+            let deadline = ProcessInfo.processInfo.systemUptime + 60
+            while !writerInput.isReadyForMoreMediaData {
+                guard writer.status == .writing, ProcessInfo.processInfo.systemUptime < deadline else {
+                    throw writer.error ?? CocoaError(.fileWriteUnknown)
+                }
+                if cancelled() { throw CocoaError(.userCancelled) }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            try autoreleasepool {
+                guard let buffer = QuicktimeExport.CVPixelBufferFromNSImage(image)?.takeRetainedValue(),
+                      adaptor.append(buffer, withPresentationTime: presentationTime) else {
+                    throw writer.error ?? CocoaError(.fileWriteUnknown)
+                }
+            }
+            presentationTime = CMTimeAdd(presentationTime, timing.frameDuration)
+        }
+        guard writer.status == .writing else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+        writer.endSession(atSourceTime: presentationTime)
+        writerInput.markAsFinished()
+        let finished = DispatchSemaphore(value: 0)
+        writer.finishWriting { finished.signal() }
+        finished.wait()
+        guard writer.status == .completed else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
     }
 
     /// Records a written file of a series under its kind (mp4, jpg, pdf,
@@ -160,287 +199,283 @@ struct SelectionMovieExport: Sendable {
         MovieExportPaths.record(path, relativeTo: directory, seriesID: seriesID, kind: kind, in: seriesPaths)
     }
 
-    /// One movie per series (a JPEG for one image, a PDF for an encapsulated
-    /// document or a structured report) in patient/study folders, and an HTML
-    /// summary with thumbnails when `html`. The written files are recorded in
-    /// `seriesPaths` when given. Run from the main thread, it shows its
-    /// progress and asks before replacing a patient folder there.
+    /// The series written, with an alert for what keeps them from being so and
+    /// a notice about the images left out.
+    @discardableResult
     func exportSeries(of images: [DicomImage], to path: String, html createHTML: Bool, browser: BrowserController?,
-                      seriesPaths: NSMutableDictionary?) {
-        var imagesArray: [NSImage] = [], imagesArrayObjects: [DicomImage] = []
-        var previousPath: String?
-        var previousSeries = -1
-        var previousStudy: String? = "", previousPatientUID: String? = "", previousSeriesInstanceUID: String? = ""
-        // The HTML summary enumerates this dictionary: an NSMutableDictionary
-        // filled in the order of the images keeps the order it had.
-        let htmlExportDictionary = NSMutableDictionary()
-        let files = FileManager.default
+                      seriesPaths: NSMutableDictionary?) -> Bool {
+        do {
+            Self.present(try writeSeries(of: images, to: path, html: createHTML, browser: browser, seriesPaths: seriesPaths).gaps)
+            return true
+        } catch {
+            Self.report(error)
+            return false
+        }
+    }
 
+    /// Whether any file was written, and the images left out: the caller tells
+    /// the user of them, as of an error.
+    ///
+    /// Series numbers can repeat across studies. Use object identity to gather
+    /// interleaved frames, and pass the actual names to the HTML generator.
+    func writeSeries(of images: [DicomImage], to path: String, html createHTML: Bool, browser: BrowserController?,
+                     seriesPaths: NSMutableDictionary?) throws -> (wroteFiles: Bool, gaps: [ExportGap]) {
+        guard !images.isEmpty else { return (false, []) }
         let imageCount = images.count
         let progress: MovieExportProgress? = Thread.isMainThread
             ? MainActor.assumeIsolated { MovieExportProgress(count: imageCount, owner: browser) }
             : nil
-        /// One more image; whether the export was cancelled.
-        func stepIsCancelled() -> Bool {
-            guard let progress else { return false }
-            return MainActor.assumeIsolated { progress.step() }
+        func cancelled() -> Bool {
+            guard let progress else { return Thread.current.isCancelled }
+            return MainActor.assumeIsolated { progress.cancelled }
         }
 
-        /// Whether any series was written. The summary pages are made when one
-        /// was, whichever kind the last one is: a document leaves no images
-        /// behind, and the pages were skipped when the export ended with one.
-        var seriesWritten = false
-
-        /// The images gathered for the previous series: a PDF for a document,
-        /// a movie for several images, a JPEG for one.
-        func writePreviousSeries(framesPerSecond fps: Int) {
-            if !imagesArray.isEmpty { seriesWritten = true }
-            if let lastImage = imagesArray.last,
-               let representation = lastImage.bestRepresentation(for: NSRect(x: 0, y: 0, width: lastImage.size.width, height: lastImage.size.height), context: nil, hints: nil) as? NSPDFImageRep {
-                let fullPath = ((previousPath ?? "") as NSString).appendingPathExtension("pdf") ?? ""
-                try? representation.pdfRepresentation.write(to: URL(fileURLWithPath: fullPath), options: .atomic)
-                Self.record(fullPath, relativeTo: path, seriesID: Int32(truncatingIfNeeded: previousSeries), kind: "pdf", in: seriesPaths)
-                imagesArray.removeAll()
-                imagesArrayObjects.removeAll()
+        var gaps: [ExportGap] = []
+        defer { if let progress { MainActor.assumeIsolated { progress.close() } } }
+        let batch = try ExportPublication(directory: path)
+        // An Objective-C exception may leave references to it never released.
+        defer { batch.withdraw() }
+        let root = batch.staging.path
+        var written: [(path: String, seriesID: Int32, kind: String)] = []
+        try Self.checkExceptions {
+            var folders = MediaPatientFolders()
+            var patients: [String: [DicomSeries]] = [:]
+            var outputs: [ObjectIdentifier: QTExportHTMLSummary.SeriesFiles] = [:]
+            var groups: [ObjectIdentifier: [DicomImage]] = [:]
+            var ordered: [DicomSeries] = []
+            for image in images {
+                guard let series = image.series else { throw CocoaError(.fileReadCorruptFile) }
+                let key = ObjectIdentifier(series)
+                if groups[key] == nil { ordered.append(series) }
+                groups[key, default: []].append(image)
             }
-            if imagesArray.count > 1 {
-                var width: Int32 = 0, height: Int32 = 0
-                QTExportHTMLSummary.getMovieWidth(&width, height: &height, imagesArray: imagesArrayObjects as NSArray)
-                for index in imagesArray.indices {
-                    let image = imagesArray[index]
-                    if width != 0 && height != 0 && (Int32(image.size.width) != width || height != Int32(image.size.height)) {
-                        autoreleasepool {
-                            if let scaled = image.imageByScalingProportionally(toSize: NSSize(width: Int(width), height: Int(height))) {
-                                imagesArray[index] = scaled
+            var counts: [String: Int] = [:]
+            for series in ordered {
+                guard let study = series.study else { throw CocoaError(.fileReadCorruptFile) }
+                if cancelled() { throw CocoaError(.userCancelled) }
+                let folder = Self.patientFolder(study, in: &folders)
+                let directory = ExportNaming.mediaName("\(formatted(study.studyName)) - \(formatted(study.id))")
+                let studyFolder = batch.staging.appendingPathComponent(folder).appendingPathComponent(directory)
+                let name = ExportNaming.mediaName(series.name ?? "series")
+                let seriesKey = studyFolder.path.lowercased()
+                counts[seriesKey, default: 0] += 1
+                let base = "\(name)_\(formatted(series.id))_\(counts[seriesKey]!)"
+                let prefix = studyFolder.appendingPathComponent(base).path
+                let seriesID = series.id?.int32Value ?? 0
+                func record(_ fullPath: String, _ kind: String) {
+                    written.append((fullPath, seriesID, kind))
+                }
+                // Only for a file to put in it: a study of which nothing can be read leaves no folder.
+                func makeStudyFolder() throws {
+                    try FileManager.default.createDirectory(at: studyFolder, withIntermediateDirectories: true)
+                }
+                var output = QTExportHTMLSummary.SeriesFiles(folder: folder, base: directory + "/" + base)
+                var frames = [NSImage]()
+                var fps = 0
+                for curImage in groups[ObjectIdentifier(series)] ?? [] {
+                    try autoreleasepool {
+                        var document: Data?
+                        #if !OSIRIX_LIGHT
+                        if DICOMSOPClass.isPDF(series.seriesSOPClassUID) {
+                            guard let path = curImage.completePath(), let object = DCMObject.object(contentsOfFile: path),
+                                  let data = object.attributeValue(withName: "EncapsulatedDocument") as? Data,
+                                  (NSPDFImageRep(data: data)?.pageCount ?? 0) > 0 else {
+                                gaps.append(ExportGap(curImage, reason: CocoaError(.fileReadCorruptFile).localizedDescription))
+                                return
+                            }
+                            document = data
+                        } else if DICOMSOPClass.isStructuredReport(series.seriesSOPClassUID) {
+                            guard let image = Self.structuredReportImage(curImage),
+                                  let pdf = image.representations.compactMap({ $0 as? NSPDFImageRep }).first, pdf.pageCount > 0 else {
+                                gaps.append(ExportGap(curImage, reason: CocoaError(.fileReadCorruptFile).localizedDescription))
+                                return
+                            }
+                            document = pdf.pdfRepresentation
+                        }
+                        #endif
+                        if document == nil {
+                            guard let (dcmPix, image) = Self.picture(of: curImage, seriesID: Int(seriesID), gaps: &gaps) else { return }
+                            if let pdf = image.representations.compactMap({ $0 as? NSPDFImageRep }).first {
+                                document = pdf.pdfRepresentation
+                            } else {
+                                frames.append(image)
+                                if fps == 0, dcmPix.cineRate() > 0 { fps = Int(dcmPix.cineRate()) }
                             }
                         }
-                    }
-                }
-                let fullPath = ((previousPath ?? "") as NSString).appendingPathExtension("mp4") ?? ""
-                writeMovie(to: fullPath, images: imagesArray, framesPerSecond: fps)
-                Self.record(fullPath, relativeTo: path, seriesID: Int32(truncatingIfNeeded: previousSeries), kind: "mp4", in: seriesPaths)
-            } else if imagesArray.count == 1 {
-                let bitmapData = NSBitmapImageRep.representationOfImageReps(in: imagesArray[0].representations, using: .jpeg,
-                                                                           properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))])
-                let fullPath = ((previousPath ?? "") as NSString).appendingPathExtension("jpg") ?? ""
-                try? bitmapData?.write(to: URL(fileURLWithPath: fullPath), options: .atomic)
-                Self.record(fullPath, relativeTo: path, seriesID: Int32(truncatingIfNeeded: previousSeries), kind: "jpg", in: seriesPaths)
-            }
-        }
-
-        if let exception = HorosObjCException.caught({
-            var uniqueSeriesID: Int32 = 0
-            var first = true
-            var fps = 10
-
-            for curImage in images {
-                let series = curImage.series
-                let study = series?.study
-                let studyName = study?.name
-                var tempPath = (path as NSString).appendingPathComponent((studyName as NSString?)?.filenameString() as String? ?? "")
-
-                if let studyName {
-                    let seriesArray = htmlExportDictionary[studyName] as? NSMutableArray ?? NSMutableArray()
-                    if let series { seriesArray.add(series) }
-                    htmlExportDictionary[studyName] = seriesArray
-                }
-
-                // Find the PATIENT folder
-                if !files.fileExists(atPath: tempPath) {
-                    try? files.createDirectory(atPath: tempPath, withIntermediateDirectories: true, attributes: nil)
-                } else if first {
-                    let folder = (tempPath as NSString).lastPathComponent
-                    let replace: Bool = Self.onMainThread {
-                        HorosAlertPanel.runInformational(title: NSLocalizedString("Export", comment: ""),
-                                                         message: String(format: NSLocalizedString("A folder already exists. Should I replace it? It will delete the entire content of this folder (%@)", comment: ""), folder),
-                                                         defaultButton: NSLocalizedString("Replace", comment: ""), alternateButton: NSLocalizedString("Cancel", comment: ""),
-                                                         otherButton: nil) == HorosAlertPanel.defaultResponse
-                    }
-                    if !replace { break }
-                    try? files.removeItem(atPath: tempPath)
-                    try? files.createDirectory(atPath: tempPath, withIntermediateDirectories: true, attributes: nil)
-                }
-                first = false
-
-                let studyFolder = String(format: "%@ - %@", formatted(study?.studyName), formatted(study?.id))
-                tempPath = (tempPath as NSString).appendingPathComponent((studyFolder as NSString).filenameString() as String)
-                let studyID = study?.id
-                let patientUID = study?.patientUID as NSString?
-                if !BrowserObjC.literallyEqual(studyID, previousStudy)
-                    || (patientUID?.compare(previousPatientUID ?? "", options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) ?? .orderedSame) != .orderedSame {
-                    previousPatientUID = patientUID as String?
-                    previousStudy = studyID
-                    previousSeries = -1
-                    uniqueSeriesID = 0
-                    previousSeriesInstanceUID = ""
-                }
-
-                // Find the STUDY folder
-                if !files.fileExists(atPath: tempPath) {
-                    try? files.createDirectory(atPath: tempPath, withIntermediateDirectories: true, attributes: nil)
-                }
-
-                var seriesName = (series?.name as NSString?)?.filenameString() as String? ?? ""
-                if seriesName.isEmpty { seriesName = "series" }
-                let seriesStr = BrowserController.replaceNotAdmitted(NSMutableString(string: seriesName))! as String
-                tempPath = (tempPath as NSString).appendingPathComponent(seriesStr)
-                tempPath += "_" + formatted(series?.id)
-
-                let seriesID = Int(series?.id?.int32Value ?? 0)
-                let seriesInstanceUID = series?.seriesInstanceUID
-                if previousSeries != seriesID || !BrowserObjC.literallyEqual(seriesInstanceUID, previousSeriesInstanceUID) {
-                    previousSeriesInstanceUID = seriesInstanceUID
-                    uniqueSeriesID += 1
-
-                    // The previous series' files; the last series' are written after the loop.
-                    writePreviousSeries(framesPerSecond: 0)
-
-                    if createHTML {
-                        var thumbnail = series?.thumbnail.flatMap { NSImage(data: $0) }
-                        if thumbnail == nil, browser != nil {
-                            // The browser's -buildThumbnail: reads it again.
-                            autoreleasepool { _ = series?.thumbnail }
-                            thumbnail = series?.thumbnail.flatMap { NSImage(data: $0) }
+                        if let document {
+                            let number = output.documents.count + 1
+                            let suffix = number == 1 ? "" : "_\(number)"
+                            let file = prefix + suffix + ".pdf"
+                            try makeStudyFolder()
+                            try document.write(to: URL(fileURLWithPath: file), options: .withoutOverwriting)
+                            output.documents.append(output.base + suffix + ".pdf")
+                            record(file, "pdf" + suffix)
                         }
-                        if thumbnail == nil {
-                            thumbnail = NSImage(contentsOfFile: ((Bundle.main.resourcePath ?? "") as NSString).appendingPathComponent("/Empty.tif"))
-                        }
-                        if let thumbnail {
-                            let bitmapData = NSBitmapImageRep.representationOfImageReps(in: thumbnail.representations, using: .jpeg,
-                                                                                       properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))])
-                            // A thumbnail with no bitmap of its own, as that of a
-                            // document, is drawn into one. The page is told of
-                            // the file only when it was written.
-                            let jpegData = bitmapData ?? thumbnail.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) }?
-                                .representation(using: .jpeg, properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))])
-                            let fullPath = tempPath + String(format: "_%d", uniqueSeriesID) + "_thumb.jpg"
-                            if let jpegData, (try? jpegData.write(to: URL(fileURLWithPath: fullPath), options: .atomic)) != nil {
-                                Self.record(fullPath, relativeTo: path, seriesID: series?.id?.int32Value ?? 0, kind: "thumb", in: seriesPaths)
+                    }
+                    if let progress, MainActor.assumeIsolated({ progress.step() }) { throw CocoaError(.userCancelled) }
+                    if cancelled() { throw CocoaError(.userCancelled) }
+                }
+                guard !frames.isEmpty || !output.documents.isEmpty else { continue }
+                try makeStudyFolder()
+                output.frameCount = Int32(frames.count)
+                if frames.count > 1 {
+                    // Of the pictures as they leave, which may have more pixels than the files.
+                    let movie = QTExportHTMLSummary.movieSize(width: Int32(clamping: Int(frames.map(\.size.width).max() ?? 0)),
+                                                              height: Int32(clamping: Int(frames.map(\.size.height).max() ?? 0)))
+                    output.movieSize = movie
+                    for index in frames.indices where movie.width > 0 && movie.height > 0 {
+                        let size = NSSize(width: Int(movie.width), height: Int(movie.height))
+                        if frames[index].size != size {
+                            guard let scaled = frames[index].imageByScalingProportionally(toSize: size) else {
+                                throw CocoaError(.fileReadCorruptFile)
                             }
+                            frames[index] = scaled
                         }
                     }
-
-                    imagesArrayObjects.removeAll()
-                    imagesArray.removeAll()
-                    previousSeries = seriesID
+                    let file = prefix + ".mp4"
+                    try encodeMovie(to: URL(fileURLWithPath: file), images: frames, framesPerSecond: fps, cancelled: cancelled)
+                    record(file, "mp4")
+                } else if let image = frames.first {
+                    let file = prefix + ".jpg"
+                    try Self.writeJPEG(image, to: file)
+                    record(file, "jpg")
                 }
-
-                tempPath += String(format: "_%d", uniqueSeriesID)
-                previousPath = tempPath
-
-                let sopClassUID = series?.seriesSOPClassUID
-                #if !OSIRIX_LIGHT
-                if DICOMSOPClass.isPDF(sopClassUID) {
-                    let dcmObject = curImage.completePath().flatMap { DCMObject.object(contentsOfFile: $0) }
-                    if let exception = HorosObjCException.caught({
-                        if BrowserObjC.literallyEqual(dcmObject?.attributeValue(withName: "SOPClassUID") as? String, DICOMSOPClass.pdfStorageClassUID()),
-                           let pdfData = dcmObject?.attributeValue(withName: "EncapsulatedDocument") as? Data, let image = NSImage(data: pdfData) {
-                            imagesArray.append(image)
-                            imagesArrayObjects.append(curImage)
-                        }
-                    }) {
-                        BrowserObjC.log(exception, stack: true, "+[BrowserController exportQuicktime:::::]")
-                    }
-                    if stepIsCancelled() { break }
-                    continue
-                } else if DICOMSOPClass.isStructuredReport(sopClassUID) {
-                    if let image = Self.structuredReportImage(curImage) {
-                        imagesArray.append(image)
-                        imagesArrayObjects.append(curImage)
-                    }
-                    if stepIsCancelled() { break }
-                    continue
+                if createHTML {
+                    let thumbnail = series.thumbnail.flatMap { NSImage(data: $0) } ?? frames.first
+                        ?? NSImage(contentsOfFile: ((Bundle.main.resourcePath ?? "") as NSString).appendingPathComponent("Empty.tif"))
+                    guard let thumbnail else { throw CocoaError(.fileReadCorruptFile) }
+                    let file = prefix + "_thumb.jpg"
+                    try Self.writeJPEG(thumbnail, to: file)
+                    record(file, "thumb")
+                    patients[folder, default: []].append(series)
+                    outputs[ObjectIdentifier(series)] = output
                 }
-                #endif
-                autoreleasepool {
-                    if let exception = HorosObjCException.caught({
-                        // The image's own database says whether its file is a
-                        // shared database's: the images need not be rows of the
-                        // database the browser shows (the burner, a plugin).
-                        guard let dcmPix = DCMPix(path: curImage.completePathResolved(), 0, 1, nil, Int(curImage.frameID?.int32Value ?? 0),
-                                                  Int(series?.id?.int32Value ?? 0),
-                                                  isBonjour: RemoteDicomDatabase.database(of: curImage) != nil, imageObj: curImage) else { return }
-                        Self.applySeriesWindow(dcmPix, of: curImage)
-                        if let image = dcmPix.image() {
-                            imagesArray.append(image)
-                            imagesArrayObjects.append(curImage)
-                            if dcmPix.cineRate() != 0 {
-                                fps = Int(dcmPix.cineRate())
-                            }
-                        }
-                    }) {
-                        BrowserObjC.log(exception, stack: true, "+[BrowserController exportQuicktime:::::]")
-                    }
-                }
-
-                if stepIsCancelled() { break }
             }
-
-            writePreviousSeries(framesPerSecond: fps)
-
-            if createHTML && seriesWritten {
+            if !patients.isEmpty {
                 let htmlExport = QTExportHTMLSummary()
-                htmlExport.setPatientsDictionary(htmlExportDictionary)
-                htmlExport.setPath(path)
+                htmlExport.outputs = outputs
+                htmlExport.setPatientsDictionary(patients as NSDictionary)
+                htmlExport.setPath(root)
                 htmlExport.createHTMLfiles()
+                if let error = htmlExport.writeError { throw error }
             }
-        }) {
-            BrowserObjC.log(exception, stack: true, "+[BrowserController exportQuicktime:::::]")
         }
+        if !written.isEmpty { try Self.publish(batch, cancelled: cancelled) }
+        for file in written {
+            Self.record(file.path, relativeTo: root, seriesID: file.seriesID, kind: file.kind, in: seriesPaths)
+        }
+        return (!written.isEmpty, gaps)
+    }
 
-        if let progress { MainActor.assumeIsolated { progress.close() } }
+    private static func writeJPEG(_ image: NSImage, to path: String) throws {
+        let properties: [NSBitmapImageRep.PropertyKey: Any] = [.compressionFactor: 0.9]
+        guard let data = NSBitmapImageRep.representationOfImageReps(in: image.representations, using: .jpeg, properties: properties)
+                ?? image.tiffRepresentation.flatMap({ NSBitmapImageRep(data: $0) })?.representation(using: .jpeg, properties: properties),
+              !data.isEmpty else { throw CocoaError(.fileWriteUnknown) }
+        try data.write(to: URL(fileURLWithPath: path), options: .withoutOverwriting)
     }
 
     /// The PDF of a structured report, made with dsr2html then the Decompress
     /// service in the temporary folder, kept for the next export.
     private static func structuredReportImage(_ image: DicomImage) -> NSImage? {
-        let files = FileManager.default
-        let folder = (files.tmpDirPath() as NSString).appendingPathComponent("dicomsr_osirix")
-        files.confirmDirectory(atPath: folder)
-        let source = image.completePath() ?? ""
-        let htmlPath = ((folder as NSString).appendingPathComponent((source as NSString).lastPathComponent) as NSString).appendingPathExtension("xml") ?? ""
-        let resources = (Bundle.main.resourcePath ?? "") as NSString
-
-        if !files.fileExists(atPath: htmlPath) {
-            let task = Process()
-            task.environment = ["DCMDICTPATH": resources.appendingPathComponent("/dicom.dic")]
-            task.launchPath = resources.appendingPathComponent("/dsr2html")
-            task.arguments = ["+X1", "--unknown-relationship", "--ignore-constraints", "--ignore-item-errors", "--skip-invalid-items", source, htmlPath]
-            // -waitUntilExit would run the main run loop meanwhile, and a wait
-            // without a deadline never returns from a helper that never ends.
-            // What a stopped helper had written is not a rendering; the report
-            // is left out, as when no XML is made.
-            var taskError: NSError?
-            if !HorosRunTaskUntilExit(task, EncapsulatedDocument.conversionTimeout, &taskError) {
-                NSLog("****** dsr2html failed: %@", taskError?.localizedDescription ?? "(null)")
-                try? files.removeItem(atPath: htmlPath)
-            }
-        }
-        let pdfPath = (htmlPath as NSString).appendingPathExtension("pdf") ?? ""
-        if !files.fileExists(atPath: pdfPath) {
-            DecompressService.shared?.updateReportPDF(atPath: htmlPath, timeout: EncapsulatedDocument.renderingTimeout)
-        }
+        guard let pdfPath = StructuredReportRenderer.pdf(for: image.completePath()) else { return nil }
         return (try? Data(contentsOf: URL(fileURLWithPath: pdfPath))).flatMap { NSImage(data: $0) }
     }
 
-    /// The window of the series, when it has one, else the image's own.
-    static func applySeriesWindow(_ dcmPix: DCMPix, of image: DicomImage) {
-        var curWW: Float = 0, curWL: Float = 0
-        if let series = image.series, let width = series.windowWidth {
-            curWW = width.floatValue
-            curWL = dcmPix.calibratedWindowLevel(forStoredLevel: series.windowLevel?.floatValue ?? 0)
+    /// The image as it is exported, or nil when its file is missing or gives no
+    /// pixels: one image that cannot be read keeps no other from the export, and
+    /// `gaps` says why it is not there. A frame with part of its pixels is
+    /// exported, black where they end as in the viewer, which says so over it;
+    /// here `gaps` does.
+    private static func picture(of image: DicomImage, seriesID: Int, gaps: inout [ExportGap]) -> (DCMPix, NSImage)? {
+        let path: String? = image.completePathResolved()
+        guard let dcmPix = DCMPix(path: path, 0, 1, nil, Int(image.frameID?.int32Value ?? 0), seriesID,
+                                  isBonjour: RemoteDicomDatabase.database(of: image) != nil, imageObj: image) else {
+            let missing = path.map { !FileManager.default.fileExists(atPath: $0) } ?? true
+            gaps.append(ExportGap(image, reason: CocoaError(missing ? .fileReadNoSuchFile : .fileReadCorruptFile).localizedDescription))
+            return nil
         }
-        if curWW != 0 && curWW != curWL {
-            dcmPix.checkImageAvailble(curWW, curWL)
+        applyKeptWindow(dcmPix, of: image)
+        let problem: String? = dcmPix.missingPixelsReason ?? (dcmPix.notAbleToLoadImage ? MissingPixelsReason.reasonForUnreadableFrame() : nil)
+        if let problem {
+            gaps.append(ExportGap(image, reason: problem))
+            guard dcmPix.frameIsShort, !dcmPix.notAbleToLoadImage else { return nil }
+        }
+        guard let picture = dcmPix.deliveredImage() else {
+            if problem == nil { gaps.append(ExportGap(image, reason: MissingPixelsReason.reasonForUnreadableFrame())) }
+            return nil
+        }
+        return (dcmPix, picture)
+    }
+
+    /// The window the viewer shows the image with, as the database keeps it:
+    /// its own, or that of its series; nil for that of its file (KeptWindow).
+    static func keptWindow(of image: DicomImage) -> KeptWindow? {
+        let series = image.series
+        return KeptWindow.shown(image: KeptWindow(width: image.windowWidth?.floatValue, storedLevel: image.windowLevel?.floatValue),
+                                series: KeptWindow(width: series?.windowWidth?.floatValue, storedLevel: series?.windowLevel?.floatValue),
+                                ofEachImage: DCMViewSettings.windowIsOfEachImage(modality: series?.modality))
+    }
+
+    /// The image made with the window the viewer shows it with. For every
+    /// picture that leaves the database: these exports, the JPEG files of a
+    /// drag, and the pages and the movies of the web portal.
+    static func applyKeptWindow(_ dcmPix: DCMPix, of image: DicomImage) {
+        if let window = keptWindow(of: image) {
+            dcmPix.checkImageAvailble(window.width, dcmPix.calibratedWindowLevel(forStoredLevel: window.storedLevel))
         } else {
             dcmPix.checkImageAvailble(dcmPix.savedWW, dcmPix.savedWL)
         }
     }
 
-    /// `body` on the main thread, now: run there, or waited for.
-    private static func onMainThread<T: Sendable>(_ body: @escaping @MainActor () -> T) -> T {
-        if Thread.isMainThread { return MainActor.assumeIsolated { body() } }
-        return DispatchQueue.main.sync { MainActor.assumeIsolated { body() } }
+    private static func patientFolder(_ study: DicomStudy, in folders: inout MediaPatientFolders) -> String {
+        let uid = study.patientUID ?? ""
+        let key = uid.isEmpty ? "study-\(ObjectIdentifier(study))" : "patient-\(uid)"
+        return folders.folder(key: key, sanitizedName: ExportNaming.mediaName(study.name, patientID: study.patientID))
+    }
+
+    private static func publish(_ batch: ExportPublication, cancelled: () -> Bool) throws {
+        do { try batch.publishMedia(confirm: { name in
+            onMainRunLoopSync {
+                let alert = NSAlert()
+                alert.messageText = NSLocalizedString("Export", comment: "")
+                alert.informativeText = String(format: NSLocalizedString("Replace “%@” and all its contents?", comment: ""), name)
+                alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
+                alert.addButton(withTitle: NSLocalizedString("Replace", comment: ""))
+                return alert.runModal() == .alertSecondButtonReturn
+            }
+        }, cancelled: cancelled) } catch let error as ExportPublication.PreviousContentsLeft {
+            // The export itself is complete.
+            report(error)
+        }
+    }
+
+    /// What is missing from an export that ended, or is not whole in it. Not
+    /// waited for: a medium is written meanwhile, by a thread that has the
+    /// queues of the databases.
+    static func present(_ gaps: [ExportGap]) {
+        if gaps.isEmpty { return }
+        onMainRunLoop {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = NSLocalizedString("Some images were not exported, or not completely", comment: "JPEG, TIFF and movie export, HTML pages of a medium")
+            alert.informativeText = String(format: NSLocalizedString("Images that are missing or incomplete: %ld. The others were exported.", comment: "%ld is the number of images; the list follows"), gaps.count)
+            let list = NSTextView.scrollableTextView()
+            list.frame = NSRect(x: 0, y: 0, width: 480, height: 160)
+            if let text = list.documentView as? NSTextView {
+                text.string = gaps.map { $0.image + ": " + $0.reason }.joined(separator: "\n")
+                text.isEditable = false
+            }
+            alert.accessoryView = list
+            alert.runModal()
+        }
+    }
+
+    private static func report(_ error: Error) {
+        if (error as? CocoaError)?.code == .userCancelled { return }
+        let failure = error as NSError
+        // An export run off the main thread waits, but not the main queue.
+        onMainRunLoopSync { _ = NSAlert(error: failure).runModal() }
     }
 
     // MARK: The browser's commands
@@ -500,94 +535,75 @@ struct SelectionMovieExport: Sendable {
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK else { return }
 
-        let path = panel.url?.path ?? ""
+        guard let path = panel.url?.path, !images.isEmpty,
+              SelectionImageFormat(rawValue: format) != nil else { return }
         let files = FileManager.default
+        var folders = MediaPatientFolders()
         let splash = Wait(string: NSLocalizedString("Export...", comment: ""), true)
         splash?.setCancel(true)
         splash?.showWindow(browser)
         splash?.progress()?.maxValue = Double(fileCount)
-        let isBonjour = !(browser.database?.isLocal() ?? false)
+        var gaps: [ExportGap] = []
+        var exported = 0
+        do {
+            defer { splash?.close() }
+            let batch = try ExportPublication(directory: path)
+            defer { batch.withdraw() }
+            for curImage in images.prefix(fileCount) {
+                try autoreleasepool {
+                    defer { splash?.increment(by: 1) }
+                    guard let series = curImage.series, let study = series.study else { throw CocoaError(.fileReadCorruptFile) }
+                    let seriesID = Int(series.id?.int32Value ?? 0)
+                    guard let (_, image) = Self.picture(of: curImage, seriesID: seriesID, gaps: &gaps) else { return }
+                    let folder = Self.patientFolder(study, in: &folders)
+                    var tempPath = batch.staging.appendingPathComponent(folder).path
+                    let studyFolder = NSMutableString(format: "%@ - %@", formatted(study.studyName), formatted(study.id))
+                    tempPath = (tempPath as NSString).appendingPathComponent(BrowserController.replaceNotAdmitted(studyFolder)! as String)
 
-        for (i, curImage) in images.prefix(fileCount).enumerated() {
-            let stop: Bool = autoreleasepool {
-                let series = curImage.series
-                var tempPath = (path as NSString).appendingPathComponent(series?.study?.name ?? "")
+                    let seriesStr = NSMutableString(string: series.name ?? "series")
+                    _ = BrowserController.replaceNotAdmitted(seriesStr)
+                    let seriesFolder = HorosRasterSeriesFolder(seriesStr as String, series.id, tempPath,
+                                                               series, seriesFolderAssignments, reservedSeriesPaths)
+                    tempPath = (tempPath as NSString).appendingPathComponent(seriesFolder ?? "")
 
-                // Find the PATIENT folder
-                if !files.fileExists(atPath: tempPath) {
-                    try? files.createDirectory(atPath: tempPath, withIntermediateDirectories: true, attributes: nil)
-                } else if i == 0 {
-                    if HorosAlertPanel.runInformational(title: NSLocalizedString("Export", comment: ""),
-                                                        message: String(format: NSLocalizedString("A folder already exists. Should I replace it? It will delete the entire content of this folder (%@)", comment: ""), (tempPath as NSString).lastPathComponent),
-                                                        defaultButton: NSLocalizedString("Replace", comment: ""), alternateButton: NSLocalizedString("Cancel", comment: ""),
-                                                        otherButton: nil) == HorosAlertPanel.defaultResponse {
-                        try? files.removeItem(atPath: tempPath)
-                        try? files.createDirectory(atPath: tempPath, withIntermediateDirectories: true, attributes: nil)
-                    } else {
-                        return true
+                    // Find the SERIES folder
+                    if !files.fileExists(atPath: tempPath) {
+                        try files.createDirectory(atPath: tempPath, withIntermediateDirectories: true, attributes: nil)
                     }
-                }
 
-                let studyFolder = NSMutableString(format: "%@ - %@", formatted(series?.study?.studyName), formatted(series?.study?.id))
-                tempPath = (tempPath as NSString).appendingPathComponent(BrowserController.replaceNotAdmitted(studyFolder)! as String)
-
-                // Find the STUDY folder
-                if !files.fileExists(atPath: tempPath) {
-                    try? files.createDirectory(atPath: tempPath, withIntermediateDirectories: true, attributes: nil)
-                }
-
-                let seriesStr = NSMutableString(string: series?.name ?? "series")
-                _ = BrowserController.replaceNotAdmitted(seriesStr)
-                let seriesFolder = HorosRasterSeriesFolder(seriesStr as String, series?.id, tempPath,
-                                                           series, seriesFolderAssignments, reservedSeriesPaths)
-                tempPath = (tempPath as NSString).appendingPathComponent(seriesFolder ?? "")
-
-                // Find the SERIES folder
-                if !files.fileExists(atPath: tempPath) {
-                    try? files.createDirectory(atPath: tempPath, withIntermediateDirectories: true, attributes: nil)
-                }
-
-                let imageNo = curImage.instanceNumber?.int32Value ?? 0
-                let seriesID = Int(series?.id?.int32Value ?? 0)
-                if previousSeries != seriesID {
-                    previousSeries = seriesID
-                    serieCount += 1
-                }
-
-                var dest = ExportNaming.imageFile(folder: tempPath, seriesCount: serieCount, imageNumber: imageNo, pathExtension: format, addDICOMDIR: false)
-                var attempt: Int32 = 2
-                while files.fileExists(atPath: dest) {
-                    dest = ExportNaming.imageFile(folder: tempPath, seriesCount: serieCount, imageNumber: imageNo, pathExtension: format, addDICOMDIR: false, attempt: attempt)
-                    attempt += 1
-                }
-                if attempt != 2 {
-                    renames.append((ExportNaming.imageFile(folder: tempPath, seriesCount: serieCount, imageNumber: imageNo, pathExtension: format, addDICOMDIR: false),
-                                    ExportNaming.imageFile(folder: tempPath, seriesCount: serieCount, imageNumber: imageNo, pathExtension: format, addDICOMDIR: false, attempt: 1)))
-                }
-
-                if let dcmPix = DCMPix(path: curImage.completePathResolved(), 0, 1, nil, Int(curImage.frameID?.int32Value ?? 0),
-                                       seriesID, isBonjour: isBonjour, imageObj: curImage) {
-                    Self.applySeriesWindow(dcmPix, of: curImage)
-                    if format == SelectionImageFormat.jpeg.rawValue {
-                        let bitmapData = NSBitmapImageRep.representationOfImageReps(in: dcmPix.image()?.representations ?? [], using: .jpeg,
-                                                                                   properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))])
-                        try? bitmapData?.write(to: URL(fileURLWithPath: dest), options: .atomic)
-                    } else {
-                        try? dcmPix.image()?.tiffRepresentation?.write(to: URL(fileURLWithPath: dest), options: .atomic)
+                    let imageNo = curImage.instanceNumber?.int32Value ?? 0
+                    if previousSeries != seriesID {
+                        previousSeries = seriesID
+                        serieCount += 1
                     }
+
+                    var dest = ExportNaming.imageFile(folder: tempPath, seriesCount: serieCount, imageNumber: imageNo, pathExtension: format, addDICOMDIR: false)
+                    var attempt: Int32 = 2
+                    while files.fileExists(atPath: dest) {
+                        dest = ExportNaming.imageFile(folder: tempPath, seriesCount: serieCount, imageNumber: imageNo, pathExtension: format, addDICOMDIR: false, attempt: attempt)
+                        attempt += 1
+                    }
+                    if attempt == 3 {
+                        renames.append((ExportNaming.imageFile(folder: tempPath, seriesCount: serieCount, imageNumber: imageNo, pathExtension: format, addDICOMDIR: false),
+                                        ExportNaming.imageFile(folder: tempPath, seriesCount: serieCount, imageNumber: imageNo, pathExtension: format, addDICOMDIR: false, attempt: 1)))
+                    }
+
+                    let data = format == SelectionImageFormat.jpeg.rawValue
+                        ? NSBitmapImageRep.representationOfImageReps(in: image.representations, using: .jpeg, properties: [.compressionFactor: 0.9])
+                        : image.tiffRepresentation
+                    guard let data, !data.isEmpty else { throw CocoaError(.fileWriteUnknown) }
+                    try data.write(to: URL(fileURLWithPath: dest), options: .atomic)
+                    exported += 1
                 }
-
-                splash?.increment(by: 1)
-                return splash?.aborted() ?? false // aborted: no further file
-            } // Release decoded images and encoded data before the next file.
-            if stop { break }
+                if splash?.aborted() == true { throw CocoaError(.userCancelled) }
+            }
+            for rename in renames {
+                try files.moveItem(atPath: rename.old, toPath: rename.new)
+            }
+            if exported > 0 { try Self.publish(batch) { splash?.aborted() == true } }
+            Self.present(gaps)
+        } catch {
+            Self.report(error)
         }
-
-        for rename in renames {
-            try? files.moveItem(atPath: rename.old, toPath: rename.new)
-        }
-
-        // Close the progress window.
-        splash?.close()
     }
 }

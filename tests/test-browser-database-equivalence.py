@@ -28,9 +28,12 @@ same synthetic inputs:
   copied in on request; the rebuild sheet's estimate; the import refresh
   intervals.
 
-Every record must be identical, with one intended difference: a `.dcmURLs`
-list found inside a dropped folder was handed to the download as the folder,
-which the download then deleted; it is now the list itself.
+Every record must be identical, with two intended differences:
+
+* a `.dcmURLs` list found inside a dropped folder was handed to the download as
+  the folder, which the download then deleted; it is now the list itself;
+* a list was cut at one kind of line end, and ended at the first line that is
+  no URL: with CRLF only the first URL was read. Every URL is read now.
 
     python3 tests/test-browser-database-equivalence.py [--reference REV]
 """
@@ -212,6 +215,10 @@ ALBUMS = [('CT', []), ('CT', ['CT']), ('CT', ['CT', 'CT #2', 'CT #4']), ('ct', [
 URL_TEXTS = ['http://a/1\nhttp://a/2\n', 'http://a/1\rhttp://a/2\r', 'http://a/1\r\nhttp://a/2\r\n',
              '\n\nhttp://a/1\n\n', 'http://a/1', '', 'http://a/1\nhttp://[::1\nhttp://a/3\n',
              'http://a/1\rhttp://a/2\nhttp://a/3\n']
+# The lists the reference read in part, and all of their URLs.
+WHOLE_LISTS = {'http://a/1\r\nhttp://a/2\r\n': 'http://a/1 http://a/2',
+               'http://a/1\nhttp://[::1\nhttp://a/3\n': 'http://a/1 http://a/3',
+               'http://a/1\rhttp://a/2\nhttp://a/3\n': 'http://a/1 http://a/2 http://a/3'}
 COPY_PATHS = [['/Volumes/S/a.dcm', '/Volumes/S/b.dcm'], ['/volumes/S/a.dcm'], ['/Users/u/a.dcm'],
               ['/db/DATABASE.noindex/1/a.dcm'], ['/cd/a.dcm', '/db/DATABASE.noindex/a.dcm'], ['/'], ['a.dcm']]
 EXTENSIONS = ['dcm', '', 'jpg', 'jpeg', 'tiff2', 'gz', 'hdr', 'DCM', 'nii']
@@ -547,7 +554,7 @@ for m in moments {
             predicate = NSPredicate(value: true)
         } else {
             let variables = SmartAlbumDateVariables(now: now, timeZone: zone)
-            predicate = NSPredicate(format: variables.expandedFormat(f)).withSubstitutionVariables(variables.substitutionVariables)
+            predicate = variables.predicate(ofFormat: f)
         }
         var kept = ""
         for probe in probes {
@@ -572,7 +579,7 @@ for s in dates { for e in dates { for ds in dates { for de in dates {
     out.append("distant interval \(seconds(s)) \(seconds(e)) \(seconds(ds)) \(seconds(de)): \(flag(StudyDateInterval.needsDistantQuery(start: s, end: e, askedStart: ds, askedEnd: de)))")
 } } } }
 for length in 0...4 { for type in 0...11 {
-    out.append("distant search \(length) \(type): \(flag(StudySearchRules.queriesDistantNodes(searchLength: length, searchType: type)))")
+    out.append("distant search \(length) \(type): \(flag(StudySearchRules.queriesDistantNodes(searchText: String(repeating: "x", count: length), searchType: type)))")
 } }
 ALBUM_CASES
 let isArchive: (String) -> Bool = { ($0 as NSString).pathExtension.lowercased() == "zip" }
@@ -589,12 +596,7 @@ for action in DroppedItemsPlan.actions(forDroppedPaths: DROPPED_LIST, isArchive:
 }
 out.append("dropped copy " + files.joined(separator: "|"))
 for t in URL_LIST {
-    // As -asyncWADODownload: reads the list: the URLs up to the first that cannot be made.
-    var urls: [String] = []
-    for line in DownloadURLList.lines(of: t) {
-        guard let url = NSURL(string: line) else { break }
-        urls.append(url.absoluteString ?? "")
-    }
+    let urls = DownloadURLList(text: t).urls.map(\.absoluteString)
     out.append("urls \(t.replacingOccurrences(of: "\n", with: "\\n").replacingOccurrences(of: "\r", with: "\\r")): \(urls.joined(separator: " ").replacingOccurrences(of: "\n", with: "\\n").replacingOccurrences(of: "\r", with: "\\r"))")
 }
 for status in Int32(-1)...100 {
@@ -688,7 +690,15 @@ with tempfile.TemporaryDirectory() as tmp:
             args.dump.mkdir(parents=True, exist_ok=True)
             (args.dump / ('reference-%s.txt' % zone.replace('/', '-'))).write_text('\n'.join(objc_lines) + '\n')
             (args.dump / ('current-%s.txt' % zone.replace('/', '-'))).write_text('\n'.join(swift_lines) + '\n')
-        # The one intended change: the list found in a folder, not the folder.
+        # Intended: every URL of the lists the reference read in part.
+        for text, urls in WHOLE_LISTS.items():
+            prefix = 'urls %s: ' % text.replace('\n', '\\n').replace('\r', '\\r')
+            partial = [index for index, line in enumerate(objc_lines) if line.startswith(prefix)]
+            if len(partial) != 1 or objc_lines[partial[0]] == prefix + urls:
+                failures.append('%s: the reference already reads all of %r; check the intended change' % (zone, text))
+            for index in partial:
+                objc_lines[index] = prefix + urls
+        # Intended: the list found in a folder, not the folder.
         folder_list = dropped[0] + '/list.dcmURLs'
         expected = ['dropped wado ' + dropped[0]]
         if expected[0] not in objc_lines:

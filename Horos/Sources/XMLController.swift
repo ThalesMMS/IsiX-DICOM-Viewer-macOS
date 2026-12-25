@@ -138,8 +138,8 @@ private func fileSizeInKB(_ path: String?) -> Int32 {
 /// Implemented in Swift: the Objective-C name, the selectors and
 /// <Horos/XMLController.h> are those of the former class, the File's Owner of
 /// XMLViewer.xib. Its superclass, OSIWindowController, stays in Objective-C.
-/// Writing tag edits into files and the DICOM dictionary are in
-/// XMLController+DICOMEditing.swift.
+/// Writing tag edits into files, the text of a row and the DICOM dictionary are
+/// in XMLController+DICOMEditing.swift.
 @objc(XMLController)
 public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWindowDelegate {
     @IBOutlet private var table: NSOutlineView?
@@ -156,6 +156,9 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
     private var xmlDocument: XMLDocument? = nil
     private var dcmDocument: DCMObject? = nil
     private var _imObj: DicomImage? = nil
+    /// The image shown, by what it is, how many times its database replaced the
+    /// index, and whether the last one does not have it.
+    private var shownImage: MetadataWindowImage? = nil, indexesReplaced = 0, isImageGone = false
     /// The DICOM dictionary's tags and names, which -prepareDictionaryArray
     /// (XMLController+DICOMEditing.swift) fills.
     private(set) var dictionaryArray: NSMutableArray? = nil
@@ -295,27 +298,12 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
             var files: [Any] = []
             // The patient's studies in the image's own database, which the
             // browser may not show.
-            let context = _imObj?.managedObjectContext
-            N2ManagedObjectContextPerformAndWait(context) {
-            let patientID = _imObj?.series?.study?.patientID
-            let predicate = patientID.map { NSPredicate(format: "(patientID == %@)", argumentArray: [$0]) } ?? NSPredicate(format: "(patientID == nil)")
-            let dbRequest = NSFetchRequest<NSFetchRequestResult>(entityName: "Study")
-            dbRequest.predicate = predicate
-
-            var studies: [NSFetchRequestResult] = []
-
-            if let e = HorosObjCException.caught({
-                studies = (try? context?.fetch(dbRequest)) ?? []
-            }) {
-                _N2LogExceptionImpl(e, true, "-[XMLController arrayOfFiles]")
-            }
-
-            for study in studies {
-                for series in browser?.childrenArray(study) ?? [] {
-                    files += browser?.childrenArray(series) ?? []
+            N2ManagedObjectContextPerformAndWait(_imObj?.managedObjectContext) {
+                for study in MetadataPatientStudies(of: _imObj?.series?.study).edited {
+                    for series in browser?.childrenArray(study) ?? [] {
+                        files += browser?.childrenArray(series) ?? []
+                    }
                 }
-            }
-
             }
 
             return files as NSArray
@@ -327,13 +315,37 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
         return nil
     }
 
+    /// The database of the rows edited, else that of the image shown.
+    private func editedDatabase(_ objects: NSArray?) -> DicomDatabase? {
+        XMLController.database(ofEdited: objects as? [Any], image: _imObj,
+                               source: processGraph.map { BrowserDatabaseSource(processGraph: $0) } ?? .process)
+    }
+
+    /// Whether the image shown is in its database; once the index it was read
+    /// from is `replaced`, or gone, the image found again in the new one.
+    private func findImage(replaced: Bool = false) -> Bool {
+        if !replaced, !isImageGone, _imObj?.managedObjectContext != nil { return true }
+        let found = shownImage?.find()
+        isImageGone = found == nil
+        guard let found else { return false }
+        _imObj = found
+        if let path = found.completePath(), FileManager.default.fileExists(atPath: path) { srcFile = path }
+        return true
+    }
+
+    /// A shared database opened a new index: the edits not applied yet stay.
+    @objc private func indexReplaced(_ note: NSNotification) {
+        guard let database = shownImage?.database, note.object as AnyObject? === database else { return }
+        indexesReplaced += 1
+        _ = findImage(replaced: true)
+    }
+
     @objc(updateDB:objects:)
     @discardableResult
     func updateDB(_ files: NSArray?, objects: NSArray?) -> NSArray? {
         // The files go back into the database of the rows edited (`objects`,
         // else the image shown), which the browser may not show.
-        let database = XMLController.database(ofEdited: objects as? [Any], image: _imObj,
-                                              source: processGraph.map { BrowserDatabaseSource(processGraph: $0) } ?? .process)
+        let database = editedDatabase(objects)
         func indexed() -> [Any]? {
             DCMPix.purgeCachedDictionaries()
             return database.flatMap { $0.objects(withIDs: DatabaseIngest.process.index(files as? [Any], preset: .modify, in: $0)) }
@@ -341,48 +353,37 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
 
         dontClose = true
 
+        // A study whose images all changed patient takes the patient first, and is found again.
+        let studies = database.map { MetadataEditedStudies(rows: objects as? [Any], files: files as? [Any], database: $0) }
+        let filesOfFormerPatient = studies?.takePatient() ?? []
+
         let addedObjects = indexed() as NSArray?
 
-        if let objects = objects {
-            let previousSeries = NSMutableArray()
-            let newSeries = NSMutableArray()
+        if let database, let replaced = studies?.rowsReplaced(by: addedObjects as? [Any]), !replaced.isEmpty {
+            // The database structure changed because of these modifications -> Delete the previous objects WITHOUT deleting the files : we have the SAME original files
 
-            for image in objects {
-                if previousSeries.contains((image as AnyObject).value(forKey: "series") as Any) == false {
-                    addObject(previousSeries, (image as AnyObject).value(forKey: "series"))
-                }
+            // What was made here stays marked as such in the rows that took their place.
+            let madeHere = Set(replaced.filter { ($0.value(forKey: "generatedByOsiriX") as? Bool) == true }.compactMap { $0.completePath() })
+            for case let image as DicomImage in addedObjects ?? [] where madeHere.contains(image.completePath() ?? "") {
+                image.setValue(true, forKey: "generatedByOsiriX")
             }
 
-            for image in addedObjects ?? [] {
-                if newSeries.contains((image as AnyObject).value(forKey: "series") as Any) == false {
-                    addObject(newSeries, (image as AnyObject).value(forKey: "series"))
-                }
+            for image in replaced {
+                image.setValue(NSNumber(value: false), forKey: "inDatabaseFolder")
             }
 
-            for series in newSeries {
-                if previousSeries.contains(series) == false {
-                    previousSeries.removeAllObjects()
-                    break
-                }
-            }
+            XMLController.removeReplacedRows(replaced, from: database, browser: browser)
 
-            if previousSeries.count != newSeries.count {
-                // The database structure changed because of these modifications -> Delete the previous objects WITHOUT deleting the files : we have the SAME original files
+            dontClose = false
 
-                for image in objects {
-                    (image as AnyObject).setValue(NSNumber(value: false), forKey: "inDatabaseFolder")
-                }
-
-                if let database {
-                    XMLController.removeReplacedRows(objects as? [Any] ?? [], from: database, browser: browser)
-                }
-
-                _ = indexed()
-                dontClose = false
-
-                self.window?.close()
-            }
+            self.window?.close()
         }
+
+        browser?.patientHistory.studiesEdited()
+
+        PortalLinkFollowing.follow(studies?.identityChanges(readAgain: addedObjects as? [Any]) ?? [], savedIn: database?.managedObjectContext)
+
+        MetadataEditedStudies.tell(ofFilesThatKeepTheirPatient: filesOfFormerPatient.count)
 
         dontClose = false
 
@@ -403,14 +404,14 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
             element = UInt32(clamping: hexscanner.scanUInt64(representation: .hexadecimal) ?? 0)
 
             if group > 0 {
+                let tag = DICOMAttributeTag.tag(withGroup: Int32(bitPattern: group), element: Int32(bitPattern: element))
+                guard takesValue(addValue?.stringValue, valueRepresentation: tag?.vr) else { return }
+
                 let groupsAndElements = NSMutableArray()
 
                 let path = String(format: "(%@,%@)", String(format: "%04x", group), String(format: "%04x", element))
 
-                let encoding = NSString.encoding(forDICOMCharacterSet: (DicomFile.getEncodingArray(forFile: srcFile) as NSArray?)?.object(at: 0) as? String)
-
-                let value = (addValue?.stringValue as NSString?)?.data(using: encoding, allowLossyConversion: true).flatMap { NSString(data: $0, encoding: encoding) }
-                groupsAndElements.addObjects(from: Array(arrayWithObjects("-i", String(format: "%@=%@", path, value ?? "(null)"))))
+                groupsAndElements.addObjects(from: Array(arrayWithObjects("-i", String(format: "%@=%@", path, addValue?.stringValue ?? "(null)"))))
 
                 let params = NSMutableArray(array: Array(arrayWithObjects("dcmodify", "--verbose", "--ignore-errors")))
                 params.addObjects(from: Array(groupsAndElements))
@@ -430,7 +431,6 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
                 self.willChangeValue(forKey: "modificationsToApply")
                 modificationsToApplyArray?.addObjects(from: Array(groupsAndElements))
 
-                let tag = DICOMAttributeTag.tag(withGroup: Int32(bitPattern: group), element: Int32(bitPattern: element))
                 let dcmAttribute = DCMAttribute.attribute(with: tag) as DCMAttribute?
                 dcmAttribute?.values = NSMutableArray(array: Array(arrayWithObject(addValue?.stringValue)))
 
@@ -585,7 +585,8 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
                 return
             }
 
-            _ = try? self.xmlDocument?.xmlString.write(toFile: panel.url?.path ?? "", atomically: false, encoding: .utf8)
+            guard let text = self.xmlDocument?.xmlString else { return }
+            ExportedTextFile.write(text, to: panel.url, title: NSLocalizedString("Export XML", comment: ""))
         }
     }
 
@@ -603,7 +604,8 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
                 return
             }
 
-            _ = try? self.dcmDocument?.description.write(toFile: panel.url?.path ?? "", atomically: false, encoding: .utf8)
+            guard let text = self.dcmDocument?.description else { return }
+            ExportedTextFile.write(text, to: panel.url, title: NSLocalizedString("Export Text", comment: ""))
         }
     }
 
@@ -634,6 +636,7 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
         table?.deselectAll(self)
 
         _imObj = image
+        (shownImage, isImageGone) = (MetadataWindowImage(image, in: editedDatabase(nil)), false)
 
         srcFile = image?.value(forKey: "completePath") as? String
 
@@ -732,6 +735,7 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
 
         NotificationCenter.default.addObserver(self, selector: #selector(CloseViewerNotification(_:)), name: NSNotification.Name.OsirixCloseViewer, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(refresh(_:)), name: NSNotification.Name.OsirixDCMViewIndexChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(indexReplaced(_:)), name: .OsirixDicomDatabaseDidChangeContext, object: nil)
 
         self.setupToolbar()
     }
@@ -960,44 +964,6 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
         (cell as? NSCell)?.lineBreakMode = .byTruncatingMiddle
     }
 
-    @objc(traverse:string:)
-    public func traverse(_ node: XMLNode!, string: NSMutableString!) {
-        // The separator goes before every value but the first one appended,
-        // not whenever the string is still empty: an empty first value was
-        // dropped, \B\C read as B\C, and the index of a value row went
-        // past the values -setObject: and -keyDown: split from it.
-        var first = string.length == 0
-        self.appendLeafValues(node, to: string, first: &first)
-    }
-
-    private func appendLeafValues(_ node: XMLNode!, to string: NSMutableString!, first: inout Bool) {
-        var i = 0
-
-        while i < (node?.childCount ?? 0) {
-            if let value = node.child(at: i)?.stringValue, node.child(at: i)?.childCount == 0 {
-                if !first { string.appendFormat("\\%@", value as NSString) }
-                else { string.append(value) }
-                first = false
-            }
-
-            if (node.child(at: i)?.childCount ?? 0) > 0 {
-                self.appendLeafValues(node.child(at: i), to: string, first: &first)
-            }
-            i += 1
-        }
-    }
-
-    @objc(stringsSeparatedForNode:)
-    public func stringsSeparated(for node: XMLNode!) -> String! {
-        if (node?.childCount ?? 0) == 0 { return node?.value(forKey: "stringValue") as? String }
-
-        let string = NSMutableString()
-
-        self.traverse(node, string: string)
-
-        return string as String
-    }
-
     @objc(outlineView:objectValueForTableColumn:byItem:)
     func outlineView(_ outlineView: NSOutlineView, objectValueFor tableColumn: NSTableColumn?, byItem item: Any?) -> Any? {
         let identifier = tableColumn?.identifier.rawValue
@@ -1074,7 +1040,10 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
     @IBAction @objc(switchEditing:)
     func switchEditing(_ sender: Any?) {
         if self.editingActivated == false {
-            if isImageWritable() == false {
+            if findImage() == false {
+                MetadataWindowImage.tellGone()
+                _editingActivated = false
+            } else if isImageWritable() == false {
                 HorosAlertPanel.runCritical(title: NSLocalizedString("DICOM Editing", comment: ""), message: NSLocalizedString("This file is not editable. It is a read-only file.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
                 _editingActivated = false
             } else if preferences[DatabasePreferences.allowsDICOMEditing] == false {
@@ -1232,17 +1201,19 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
         let groupsAndElements = NSMutableArray()
 
         let item = array.object(at: 0)
-        var object: Any? = array.object(at: 1)
-
-        let encoding = NSString.encoding(forDICOMCharacterSet: (DicomFile.getEncodingArray(forFile: srcFile) as NSArray?)?.object(at: 0) as? String)
-
-        object = (object as? NSString)?.data(using: encoding, allowLossyConversion: true).flatMap { NSString(data: $0, encoding: encoding) }
+        // As typed: the writer refuses, with the reason, what a file cannot say.
+        let object = array.object(at: 1) as? String
+        // A value of a multi-valued element is of the element above it.
+        guard takesValue(object, valueRepresentation: attribute(item, "vr") ?? attribute((item as? XMLNode)?.parent, "vr")) else {
+            allowSelectionChange = true
+            return
+        }
 
         if (table?.row(forItem: item) ?? 0) > 0 {
             var path = self.getPath(item)
 
             if attribute(item, "group") != nil && attribute(item, "element") != nil {
-                groupsAndElements.addObjects(from: Array(arrayWithObjects("-i", String(format: "%@=%@", path, (object as? NSObject) ?? ("(null)" as NSString)))))
+                groupsAndElements.addObjects(from: Array(arrayWithObjects("-i", String(format: "%@=%@", path, object ?? "(null)"))))
             } else { // A multiple value or a sequence, not an element
                 if ((item as? XMLNode)?.children?.first?.children?.count ?? 0) == 0 {
                     let (valuePath, index) = valuePathAndIndex(path)
@@ -1308,19 +1279,19 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
     @IBAction @objc(applyModifications:)
     func applyModifications(_ sender: Any?) {
         if (modificationsToApplyArray?.count ?? 0) > 0 {
-
-            let objects = self.arrayOfFiles()
-            let files: NSMutableArray? = NSMutableArray(array: (objects?.value(forKey: "completePath") as? [Any]) ?? [])
+            guard findImage() else { return MetadataWindowImage.tellGone() }
+            let index = indexesReplaced, objects = self.arrayOfFiles()
+            // Of a shared database, the files are downloaded first; without all of them the modifications stay.
+            guard let paths = XMLController.editedFiles(of: objects as? [Any], in: editedDatabase(objects)) else { return }
+            guard !paths.isEmpty else { return MetadataWindowImage.tellGone() }
+            let files: NSMutableArray? = NSMutableArray(array: paths)
 
             if let files = files {
                 files.removeDuplicatedStrings()
 
 
                 var wait: WaitRendering? = nil
-                if files.count > 1 {
-                    wait = WaitRendering(NSLocalizedString("Updating Files...", comment: ""))
-                    wait?.showWindow(self)
-                }
+                var givenUp = false, asksAgain = false
 
                 // Kept alive through the edit, as [self retain] / [self autorelease] did.
                 _ = Unmanaged.passUnretained(self).retain()
@@ -1380,10 +1351,60 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
                         i += 1
                     }
 
+                    // Before anything is written: a file that cannot take another patient would part the exam.
+                    guard let taking = XMLController.filesTaking(tagAndValues as? [Any], among: files as? [String] ?? []) else {
+                        givenUp = true
+                        return
+                    }
+                    files.setArray(taking)
+
+                    // At the Patient level the edits reach other studies.
+                    if editingLevel == 3, !MetadataPatientStudies(of: _imObj?.series?.study).confirms(rows: objects as? [Any], files: files.count) {
+                        givenUp = true
+                        return
+                    }
+
+                    // And images that leave their study leave its report and ROIs.
+                    var studies = editedDatabase(objects).map { MetadataEditedStudies(rows: objects as? [Any], files: files as? [Any], database: $0) }
+                    if studies?.confirms(tagAndValues as [AnyObject]) == false {
+                        givenUp = true
+                        return
+                    }
+                    // The index was replaced while the person was asked, and the rows with it.
+                    if index != indexesReplaced {
+                        (givenUp, asksAgain) = (true, true)
+                        return
+                    }
+
+                    if files.count > 1 {
+                        wait = WaitRendering(NSLocalizedString("Updating Files...", comment: ""))
+                        wait?.showWindow(self)
+                    }
+
+                    // The app's own reports of the study take what is said of it; those of a shared database are downloaded too.
+                    let reports = studies?.ownReports(reachedBy: tagAndValues as [AnyObject]) ?? []
+                    var reportsNotEdited = 0
+                    if !reports.isEmpty, XMLController.editedFiles(of: reports, in: editedDatabase(objects)) == nil {
+                        givenUp = true
+                        return
+                    }
+
+                    // Files without a Study or a Series Instance UID get the one the index has, which came from the patient's name.
+                    if studies?.keepUIDs(tagAndValues as [AnyObject]) == false {
+                        givenUp = true
+                        return
+                    }
+
+                    // The computer that shares the database corrects the patient of its studies first.
+                    if studies?.correctAtServer(tagAndValues as [AnyObject]) == false {
+                        givenUp = true
+                        return
+                    }
+
                     // The result was discarded, so a file that could not be written
                     // looked exactly like a successful edit.
                     var reasons: NSArray? = nil
-                    if XMLController.modifyDicom(tagAndValues as? [Any], dicomFiles: files as? [Any], reasons: &reasons) == false {
+                    if XMLController.modifyDicom(tagAndValues as? [Any], dicomFiles: files as? [Any], declaresCharacterSet: true, reasons: &reasons) == false {
                         var detail = String(format: NSLocalizedString("Some requested edits could not be applied to the %d selected files. Review the results below before retrying.", comment: ""), Int32(truncatingIfNeeded: files.count))
 
                         // Naming the fields that were refused, and why, is the
@@ -1394,20 +1415,30 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
 
                         HorosAlertPanel.runCritical(title: NSLocalizedString("DICOM Editing", comment: ""),
                                                     message: detail, defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+                        files.removeObjects(in: studies?.filesOfFormerPatient() ?? [])
+                    } else if !reports.isEmpty, let written = studies?.write(tagAndValues as [AnyObject], in: reports) {
+                        files.addObjects(from: written.toSend)
+                        reportsNotEdited = written.refused
                     }
 
-
-
-                    for loopItem in files {
-                        try? FileManager.default.removeItem(atPath: (loopItem as! NSString).appending(".bak"))
-                    }
-
+                    studies?.namePartedImages()
                     self.updateDB(files, objects: objects)
+                    MetadataEditedStudies.tell(ofFilesThatKeepTheirPatient: studies?.filesLeftAtServer ?? 0)
+                    MetadataEditedStudies.tell(ofReportsNotEdited: reportsNotEdited)
+                    // The edits may have given the image other identifiers.
+                    if let image = _imObj, image.managedObjectContext != nil, !image.isDeleted { shownImage = MetadataWindowImage(image, in: editedDatabase(nil)) }
                 }) {
                     NSLog("xml setObject: %@", e)
                 }
                 wait?.close()
                 wait = nil
+
+                // The modifications stay, to be applied at another level.
+                if givenUp {
+                    _ = Unmanaged.passUnretained(self).autorelease()
+                    if asksAgain { applyModifications(sender) }
+                    return
+                }
 
                 if self.window?.isVisible ?? false { // If DB fields were modified : the database window will close the XML editor
                     self.reload(self)
@@ -1832,13 +1863,8 @@ public final class XMLController: OSIWindowController, NSToolbarDelegate, NSWind
         // Optional method:  This message is sent to us since we are the target of some toolbar item actions
         // (for example:  of the save items action)
 
-        var enable = true
-
-        if isEqualToString(toolbarItem.itemIdentifier.rawValue, SortSeriesToolbarItemIdentifier) {
-            if _viewer != nil { enable = true }
-        }
-
-        return enable
+        // The text is that of the DICOM dataset, which another file does not have.
+        return toolbarItem.itemIdentifier.rawValue != ExportTextToolbarItemIdentifier || dcmDocument != nil
     }
 
     @objc(expandAllItems:)

@@ -14,6 +14,25 @@ import Testing
 
 @Suite struct AnnotationsSRSuccessionTests {
 
+    @Test func archiveBlocksOnlyReentryForItsOwnStudy() {
+        let gate = StudyArchiveGate()
+        let a = URL(fileURLWithPath: "/db/a"), b = URL(fileURLWithPath: "/db/b")
+        #expect(gate.enter(a))
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue(label: "another archive").async {
+            defer { done.signal() }
+            #expect(gate.enter(b))
+            #expect(!gate.enter(a))
+            #expect(!gate.enter(b))
+            gate.leave(b)
+        }
+        #expect(done.wait(timeout: .now() + 5) == .success)
+        #expect(!gate.enter(a))
+        gate.leave(a)
+        #expect(gate.enter(a))
+        gate.leave(a)
+    }
+
     private typealias Row = AnnotationsSRSuccession.Row<String>
 
     private static let base = Date(timeIntervalSinceReferenceDate: 800_000_000)
@@ -31,6 +50,26 @@ import Testing
     @Test func theEarlierAnnotationsGoAndTheNewOneStays() {
         let rows = [annotations("a", seconds: 0, number: 10), annotations("b", seconds: 5, number: 11), annotations("c", seconds: 9, number: 12)]
         #expect(Set(AnnotationsSRSuccession.superseded(by: "c", among: rows)) == ["a", "b"])
+    }
+
+    @Test func anEarlierSRReceivedIsHeardBesideTheLaterOneOfTheStudy() {
+        let received = annotations("received", seconds: 0, number: 20), own = annotations("own", seconds: 5, number: 10)
+        #expect(AnnotationsSRSuccession.earlierArrival(of: ["received"], among: [own, received]) == "received")
+        // Of several, the most recent; an SR of another kind that came with it is none.
+        let older = annotations("older", seconds: -9, number: 21), roi = row("roi", series: 5002, name: "OsiriX ROI SR", sr: true, seconds: 1, number: 22)
+        #expect(AnnotationsSRSuccession.earlierArrival(of: ["older", "received", "roi"], among: [older, own, roi, received]) == "received")
+        // The latest one is applied whole, and nothing received, or no SR of the study, adds nothing.
+        let latest = annotations("latest", seconds: 9, number: 23)
+        #expect(AnnotationsSRSuccession.earlierArrival(of: ["latest"], among: [own, latest]) == nil)
+        #expect(AnnotationsSRSuccession.earlierArrival(of: [], among: [own, received]) == nil)
+        #expect(AnnotationsSRSuccession.earlierArrival(of: ["received"], among: [received]) == nil)
+        #expect(AnnotationsSRSuccession.earlierArrival(of: ["received"], among: []) == nil)
+    }
+
+    @Test func versionsThatComeTogetherAreOne() {
+        let versions = (0..<3).map { annotations("\($0)", seconds: Double($0), number: Int64($0)) }
+        #expect(AnnotationsSRSuccession.earlierArrival(of: ["0", "1", "2"], among: versions) == nil)
+        #expect(Set(AnnotationsSRSuccession.superseded(by: "2", among: versions)) == ["0", "1"])
     }
 
     @Test func otherSeriesAndOtherSRsStay() {
@@ -129,6 +168,20 @@ import Testing
         let rows = [annotations("latest", seconds: 9, number: 12, path: path), annotations("same file", seconds: 0, number: 12, path: path),
                     annotations("new", seconds: 5, number: 13)]
         #expect(AnnotationsSRSuccession.supersededOnceIndexed("new", among: rows) == ["new"])
+    }
+
+    @Test func whatIsWrittenOverAnSRIsLaterThanIt() {
+        let now = Self.base
+        #expect(AnnotationsSRSuccession.contentDate(writtenAt: now, over: nil) == now)
+        #expect(AnnotationsSRSuccession.contentDate(writtenAt: now, over: now - 60) == now)
+        #expect(AnnotationsSRSuccession.contentDate(writtenAt: now, over: now - 0.2) == now + 0.8)
+        #expect(AnnotationsSRSuccession.contentDate(writtenAt: now, over: now + 7200) == now + 7201)
+
+        // Received from a computer ahead of this one, it is the one that goes.
+        let received = annotations("received", seconds: 7200, number: 10)
+        let date = AnnotationsSRSuccession.contentDate(writtenAt: now, over: received.date)
+        let edit = annotations("edit", seconds: date.timeIntervalSince(now), number: 11)
+        #expect(AnnotationsSRSuccession.supersededOnceIndexed("edit", among: [received, edit]) == ["received"])
     }
 
     @Test func theSeriesIdentityIsTheAppsOwn() {

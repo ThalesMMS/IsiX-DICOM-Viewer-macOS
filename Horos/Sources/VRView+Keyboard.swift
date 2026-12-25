@@ -52,6 +52,13 @@ private func isDeleteKey(_ c: Int) -> Bool {
     return c == NSDeleteFunctionKey || c == NSDeleteCharacter || c == NSBackspaceCharacter || c == NSDeleteCharFunctionKey
 }
 
+/// The keys that erase what a tool drew, while it is there. Without it, and
+/// for every other key, the tool takes nothing: Escape leaves the full screen
+/// and the hot keys act, as with any tool.
+private func isEraseKey(_ c: Int) -> Bool {
+    return c == 27 || isDeleteKey(c)
+}
+
 extension VRView {
 
     // MARK: - Fly to
@@ -139,13 +146,16 @@ extension VRView {
     public override func keyDown(with event: NSEvent) {
         if eventToPlugins(event) { return }
 
-        guard let characters = event.characters as NSString?, characters.length > 0 else { return }
-
-        let c = Int(characters.character(at: 0))
+        // 0 for a dead key, which types nothing by itself but may be a hot key.
+        let c = Int(event.characters?.utf16.first ?? 0)
         let vtk = horos_vtk
         let currentTool = self.currentTool()
 
-        if c == Int(UInt8(ascii: "f")) {
+        if c == 27 && horosStereoMode() == StereoMode.twoScreens.rawValue {
+            // Before the tools, which take Escape for themselves: nothing else
+            // leaves the two screens.
+            horosSetStereoMode(StereoMode.off.rawValue)
+        } else if c == Int(UInt8(ascii: "f")) {
             if !vtk.cameraParallelProjection && !horos_flyto {
                 let mousePoint = VRInteractionGeometry.backingPoint(window?.mouseLocationOutsideOfEventStream ?? .zero, in: self)
                 var pix = [Int](repeating: 0, count: 3)
@@ -174,67 +184,34 @@ extension VRView {
                 description: String(format: NSLocalizedString("360 degree rotation - 100 images\rResult in [s] : %f", comment: ""),
                                     -now.timeIntervalSinceNow),
                 name: "result")
-        } else if c == 27 && currentTool == .t3DCut {
-            let scissorsCount = vtk.scissorsPointCount
-
-            if horos_bestRenderingWasGenerated {
-                horos_bestRenderingWasGenerated = false
-                display()
-            }
-
-            IsiXVTKVolumeView.volumeRenderingSuppressed = true
-
-            if scissorsCount != 0 {
-                // Delete current ROI
+        } else if c == 27 && currentTool == .t3DCut && vtk.scissorsPointCount != 0 {
+            // Delete current ROI
+            erasingOverTheRendering {
                 vtk.setScissorsOutline(nil, count: 0)
                 horos_ROIPoints?.removeAllObjects()
 
                 display()
             }
+        } else if isEraseKey(c) && currentTool == .tAngle && horos_angleMeasurementCount != 0 {
+            clearAngleMeasurement()
+            needsDisplay = true
+        } else if isEraseKey(c) && currentTool == .tMesure && vtk.activeLinePointCount != 0 && vtk.activeLineVisible {
+            // Delete current ROI
+            erasingOverTheRendering {
+                vtk.clearActiveLine()
 
-            IsiXVTKVolumeView.volumeRenderingSuppressed = false
-        } else if currentTool == .tAngle {
-            if c == 27 || isDeleteKey(c) {
-                clearAngleMeasurement()
-                needsDisplay = true
+                computeLength()
+
+                display()
             }
-        } else if currentTool == .tMesure || currentTool == .tOval {
-            if c == 27 || isDeleteKey(c) {
-                if currentTool == .tMesure {
-                    let lineCount = vtk.activeLinePointCount
+        } else if isEraseKey(c) && currentTool == .tOval && horos_Oval2DRadius > 0 {
+            // Delete current ROI
+            erasingOverTheRendering {
+                vtk.hideOval()
+                horos_Oval2DRadius = 0
 
-                    if horos_bestRenderingWasGenerated {
-                        horos_bestRenderingWasGenerated = false
-                        display()
-                    }
-                    IsiXVTKVolumeView.volumeRenderingSuppressed = true
-
-                    if lineCount != 0 && vtk.activeLineVisible {
-                        // Delete current ROI
-                        vtk.clearActiveLine()
-
-                        computeLength()
-
-                        display()
-                    }
-
-                    IsiXVTKVolumeView.volumeRenderingSuppressed = false
-                } else if currentTool == .tOval {
-                    if horos_bestRenderingWasGenerated {
-                        horos_bestRenderingWasGenerated = false
-                        display()
-                    }
-                    IsiXVTKVolumeView.volumeRenderingSuppressed = true
-
-                    // Delete current ROI
-                    vtk.hideOval()
-                    horos_Oval2DRadius = 0
-
-                    computeLength()
-                    display()
-
-                    IsiXVTKVolumeView.volumeRenderingSuppressed = false
-                }
+                computeLength()
+                display()
             }
         } else if (c == NSCarriageReturnCharacter || c == NSEnterCharacter || c == NSTabCharacter || isDeleteKey(c))
                     && currentTool == .t3DCut {
@@ -264,17 +241,28 @@ extension VRView {
             if isAny3DPointSelected() {
                 removeSelected3DPoint()
             }
-        } else if c == 27 && horosStereoMode() == StereoMode.twoScreens.rawValue {
-            horosSetStereoMode(StereoMode.off.rawValue)
         } else if c == 27 {
             horos_controller?.offFullScreen()
-        } else if !actionForHotKey(event.characters) {
+        } else if !actionForHotKey(DCMView.hotKeyMap?.key(typedBy: event) ?? event.characters) {
             horosVTKKeyDown(event)
         }
     }
 
+    /// Runs `erase`, which takes away what a tool drew and displays the view,
+    /// without casting the rays again: only the drawing over them changes.
+    private func erasingOverTheRendering(_ erase: () -> Void) {
+        if horos_bestRenderingWasGenerated {
+            horos_bestRenderingWasGenerated = false
+            display()
+        }
+        IsiXVTKVolumeView.volumeRenderingSuppressed = true
+        erase()
+        IsiXVTKVolumeView.volumeRenderingSuppressed = false
+    }
+
     @IBAction @objc(undo:)
     func undo(_ sender: Any?) {
+        guard horos_controller?.horosHasUndo == true else { return NSSound.beep() }
         horos_controller?.undo(sender)
     }
 

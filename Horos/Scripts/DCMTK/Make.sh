@@ -9,7 +9,13 @@ source_prefix="$TARGET_TEMP_DIR/Source"
 source_dir="$source_prefix/source"
 copy_dir="$BUILT_PRODUCTS_DIR/DCMTK"
 
-[ -d "${copy_dir}" ] && [ ! -f "${copy_dir}/.incomplete" ] && exit 0
+# The GitHub and App Store channels share this compilation and keep their own copy
+# of its tools, so a copy records which compilation it came from. CMake.sh marks
+# only the copy of the channel that reconfigured; the other one is found stale
+# here, and so is a copy without a record.
+built_hash="$cmake_dir/.buildhash"
+copied_hash="$copy_dir/.buildhash"
+[ -d "${copy_dir}" ] && [ ! -f "${copy_dir}/.incomplete" ] && cmp -s "$built_hash" "$copied_hash" && exit 0
 
 mkdir -p "$install_dir"
 mkdir -p "${copy_dir}"
@@ -58,6 +64,7 @@ cp "$source_dir/COPYRIGHT" "$licenses_dir/COPYRIGHT"
 cp "$source_dir/dcmjpls/docs/License.txt" "$licenses_dir/CharLS-License.txt"
 cp "$source_dir/dcmjpeg/docs/ijg_readme.txt" "$licenses_dir/ijg_readme.txt"
 
+cp "$built_hash" "$copied_hash"
 rm -f "$copy_dir/.incomplete"
 
 exit 0

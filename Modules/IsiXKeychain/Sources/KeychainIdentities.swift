@@ -19,6 +19,12 @@ import Security
 public enum KeychainIdentities {
     /// The identity preference of the web portal and XML-RPC servers.
     public static let webServerName = "org.horosproject.horoswebserver"
+    /// A portal-only selection leaves XML-RPC's existing preference intact.
+    public static let portalName = "org.isix.WebPortal.HTTPS"
+
+    public static var portalPreference: String {
+        preferredIdentity(forName: portalName) == nil ? webServerName : portalName
+    }
 
     /// The identity a preference names, for any key use; nil when none.
     public static func preferredIdentity(forName name: String) -> SecIdentity? {
@@ -33,6 +39,13 @@ public enum KeychainIdentities {
             NSLog("Identity preference failed: %@", message(for: status))
         }
         return status
+    }
+
+    /// Only the Security framework's identity reference can serve as a TLS identity.
+    static func identity(in item: [String: Any]) -> SecIdentity? {
+        guard let reference = item[kSecValueRef as String],
+              CFGetTypeID(reference as CFTypeRef) == SecIdentityGetTypeID() else { return nil }
+        return (reference as! SecIdentity)
     }
 
     /// The identities of the Keychain a TLS server may present: those whose
@@ -54,11 +67,7 @@ public enum KeychainIdentities {
         }
         var identities: [SecIdentity] = []
         for item in items {
-            guard let reference = item[kSecValueRef as String], CFGetTypeID(reference as CFTypeRef) == SecIdentityGetTypeID() else {
-                continue
-            }
-            let identity = reference as! SecIdentity
-            guard let certificate = certificate(of: identity) else { continue }
+            guard let identity = identity(in: item), let certificate = certificate(of: identity) else { continue }
             if allowsServerUse(certificate) {
                 identities.append(identity)
             }

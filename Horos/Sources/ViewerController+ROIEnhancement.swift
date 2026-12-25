@@ -19,13 +19,6 @@ import AppKit
 import IsiXImaging
 import IsiXROI
 
-/// pix.acquisitionTime, or nil without an acquisition time. The property is an
-/// NSCalendarDate, which Swift does not import, so it is read through its
-/// getter by key.
-fileprivate func roiEnhancementAcquisitionDate(_ pix: DCMPix) -> Date? {
-    pix.value(forKey: "acquisitionTime") as? Date
-}
-
 /// The ViewerController (ROIEnhancement) category, in Swift: the
 /// selectors and <Horos/ViewerController+ROIEnhancement.h> are those of the
 /// former category, which also adopted ROIEnhancementViewerProcessing.
@@ -87,6 +80,8 @@ extension ViewerController: @MainActor ROIEnhancementViewerProcessing {
             return NSLocalizedString("The curves need a ROI with an area on the image shown.", comment: "ROI Enhancement: why there is no chart")
         case .emptySeries, .sizeMismatch:
             return NSLocalizedString("The image shown could not be measured in every phase of the series.", comment: "ROI Enhancement: why there is no chart")
+        case .ambiguousValues: return QuantitativeAgreement.Problem.ambiguous.message
+        case .differentUnits: return QuantitativeAgreement.Problem.differentScales.message
         }
     }
 
@@ -126,18 +121,21 @@ extension ViewerController: @MainActor ROIEnhancementViewerProcessing {
     /// The curves of the ROIs with an area of the image shown, with their
     /// colours, what their times are and the unit of their values; or why
     /// there are none.
-    static func measurement(of viewer: ViewerController) -> Measurement {
+    static func measurement(of viewer: ViewerController, at selected: ROIEnhancementChart.Place? = nil,
+                            timeline: DCETimeline? = nil) -> Measurement {
         let movieCount = Int(viewer.maxMovieIndex())
         if movieCount < 2 {
             return refused(.tooFewPhases)
         }
 
-        let slice = Int(viewer.imageView().curImage)
-        guard let slices = ViewerROISlices(viewer, movie: Int(viewer.horos_curMovieIndex)), slice >= 0, slice < slices.count else {
+        let slice = selected?.slice ?? Int(viewer.imageView().curImage)
+        let phase = selected?.phase ?? Int(viewer.horos_curMovieIndex)
+        guard phase >= 0, phase < movieCount,
+              let slices = ViewerROISlices(viewer, movie: phase), slice >= 0, slice < slices.count else {
             return refused(.emptySeries)
         }
 
-        let place = ROIEnhancementChart.Place(slice: slice, phase: Int(viewer.horos_curMovieIndex))
+        let place = ROIEnhancementChart.Place(slice: slice, phase: phase)
         let usable = slices.rois(at: slice).filter { $0.roiArea() > 0 }
         if usable.isEmpty {
             var missing = refused(.missingROI)
@@ -145,41 +143,46 @@ extension ViewerController: @MainActor ROIEnhancementViewerProcessing {
             return missing
         }
 
-        // The time of each phase: its acquisition time, else the date the
-        // database filed its image under, as the plugin API gives it.
         let phases = (0..<movieCount).map { pix(atMovie: $0, slice: slice, in: viewer) }
-        let acquisition = phases.map { $0.flatMap(roiEnhancementAcquisitionDate) }
-        let filed = phases.map { $0?.imageObj()?.date }
-        let phaseTimes = ROIEnhancement.phaseTimes(acquisition: acquisition, filed: filed)
         let frames = phases.compactMap { $0 }
         if frames.count != phases.count {
             return refused(.sizeMismatch)
         }
 
+        let clock = timeline ?? DCEContext.clock(in: viewer)
+        let phaseTimes = clock.seconds ?? phases.indices.map(Double.init)
+        guard phaseTimes.count == movieCount else { return refused(.sizeMismatch) }
+        var agreement = QuantitativeAgreement()
         let curves = usable.map { roi in
-            ROIEnhancement.Curve(name: roi.name ?? "ROI", samples: zip(frames, phaseTimes).map { pix, time -> ROIEnhancement.Sample in
-                let measured = statistics(of: roi, on: pix)
-                return ROIEnhancement.Sample(timeSeconds: time, min: Double(measured.minimum), mean: Double(measured.mean),
-                                             max: Double(measured.maximum), count: measured.count)
-            })
+            ROIEnhancement.Curve(name: roi.name ?? "ROI", samples: zip(frames, phaseTimes).map { sample(of: roi, on: $0, at: $1, in: &agreement) })
+        }
+        // One axis has one unit: values of two would make a curve of nothing.
+        if let problem = agreement.problem {
+            var refusal = refused(problem == .ambiguous ? .ambiguousValues : .differentUnits)
+            refusal.place = place
+            return refusal
         }
         return Measurement(curves: curves,
                            colours: usable.map { ($0.nsColor ?? NSColor.systemGreen).withAlphaComponent(1) },
-                           timesInSeconds: ROIEnhancement.phaseTimesAreSeconds(acquisition: acquisition, filed: filed),
-                           unit: PixelValueUnit.name(rescaleType: frames[0].rescaleType, suvConverted: frames[0].suvConverted,
-                                                     suv: NSLocalizedString("SUV", comment: "SUV = Standard Uptake Value")),
+                           timesInSeconds: clock.seconds != nil,
+                           unit: agreement.scale.flatMap { $0.isMapped ? $0.unit : nil }
+                               ?? PixelValueUnit.name(rescaleType: frames[0].rescaleType, suvConverted: frames[0].suvConverted,
+                                                      calculated: frames[0].calculatedUnit, suv: NSLocalizedString("SUV", comment: "SUV = Standard Uptake Value")),
                            place: place)
     }
 
-    /// The minimum, mean and maximum of the pixels of `pix` inside `roi`, and
-    /// how many they are: the values -[DCMPix computeROI:...] gives, taken
-    /// from the same pixels in one pass. The ROI's median, which that method
-    /// also sets, is left as the image shown gave it.
-    private static func statistics(of roi: ROI, on pix: DCMPix) -> ROIPixelStatistics {
-        var count = 0
-        let values = pix.getROIValue(&count, roi, nil)
-        defer { free(values) }
-        return ROIPixelStatistics(samples: ROIPixelSamples(values: values.map { UnsafePointer($0) }, count: count),
-                                  deviation: false, higherMoments: false)
+    /// The minimum, mean and maximum of `roi` on `pix`, and of how many pixels,
+    /// as -[DCMPix computeROI:...] measures them: in the values the file maps
+    /// them to, where it does. The median that method sets on the ROI is left.
+    private static func sample(of roi: ROI, on pix: DCMPix, at time: Double, in agreement: inout QuantitativeAgreement) -> ROIEnhancement.Sample {
+        switch pix.measured(roi) {
+        case .mapped(let s):
+            agreement.add(s)
+            return ROIEnhancement.Sample(timeSeconds: time, min: s.minimum, mean: s.mean, max: s.maximum, count: s.count)
+        case .pixels(let s):
+            guard s.count > 0 else { return ROIEnhancement.Sample(timeSeconds: time, min: .nan, mean: .nan, max: .nan, count: 0) }
+            agreement.addPixels()
+            return ROIEnhancement.Sample(timeSeconds: time, min: Double(s.minimum), mean: Double(s.mean), max: Double(s.maximum), count: s.count)
+        }
     }
 }

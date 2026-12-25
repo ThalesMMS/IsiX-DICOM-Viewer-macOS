@@ -5,6 +5,9 @@ The lumen and the NASCET degree on synthetic vessels, the calcium limit, its
 margin and the correction by hand are the tests of the measure itself, in
 Modules/IsiXImaging/Tests/ViewerReconstruction/StenosisMeasurementTests.swift.
 
+With --coronary-evaluation, also measure the three held-out synthetic CT
+branches against their geometric truth. Requires numpy and pydicom.
+
 Here StenosisSummary.swift is compiled with the module and a synthetic vessel
 is measured the way the tool measures it, a tube that narrows from a 3 mm to a
 1.5 mm radius with a plaque dimmer than the calcium limit beside the narrowing:
@@ -29,9 +32,18 @@ is measured the way the tool measures it, a tube that narrows from a 3 mm to a
   left out of the numbers, and a line under them says how many; when the
   calcium exclusion took one outside the reference, the minimum and the
   degrees carry a dagger, and the line says the stenosis is at least that
-  severe.
+  severe;
+- sections without contrast at the centerline, as an occlusion or a critical
+  stenosis leaves, are counted on a line of their own that says what they may
+  be; one of them outside the reference puts the dagger on the minimum and the
+  degrees; a stretch without such a section has no such line;
+- a vessel wider than the limit of its mode is cut there: the numbers those
+  sections come into, the percentages among them, carry a double dagger, and a
+  line on the strip and in the copied summary gives the limit and says they
+  are not reliable; a vessel within the limit has neither.
 """
 import private_tmpdir  # noqa: F401
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -82,8 +94,9 @@ func frame(_ t: Double) -> Stenosis.Frame {
 let reference = Stenosis.defaultReference(stretch: length)
 // The texts below are checked in English; the numbers follow the given locale.
 let english = Locale(identifier: "en_US_POSIX")
-func summary(_ settings: Stenosis.Settings, erasures: [Int: [Stenosis.Erasure]] = [:]) -> StenosisSummary {
-    let sections = Stenosis.sections(from: 0, to: 1, length: length, settings: settings, erasures: erasures, frame: frame, sample: vessel)
+func summary(_ settings: Stenosis.Settings, erasures: [Int: [Stenosis.Erasure]] = [:],
+             sample: (SIMD3<Double>) -> Float = vessel) -> StenosisSummary {
+    let sections = Stenosis.sections(from: 0, to: 1, length: length, settings: settings, erasures: erasures, frame: frame, sample: sample)
     return StenosisSummary(stretchLength: length, result: Stenosis.result(of: sections, reference: reference)!, reference: reference, settings: settings, locale: english)
 }
 var settings = Stenosis.Settings()
@@ -102,6 +115,7 @@ check(lines[10] == "No calcium above the limit touched the lumen: plaque dimmer 
 check(abs(automatic.result.contrast - 400) < 1, "the contrast of the reference: \(automatic.result.contrast)")
 check(automatic.result.calciumBesideCount == 0 && automatic.result.sectionsWithContrast == 21, "no calcium touched the lumen")
 check(!automatic.text.contains("*"), "no asterisk without a correction")
+check(!automatic.text.contains("†") && !automatic.text.contains("left out,"), "no dagger and no line of sections left out when none was")
 check(automatic.numbers == Array(lines[1...7]), "the numbers are the lines under the title")
 check(automatic.strip == Array(lines[1...7]) + [lines[10]], "the strip shows the numbers and whether calcium touched the lumen: " + automatic.strip.joined(separator: " | "))
 check(automatic.result.minimumArea > .pi * 2.25 * 1.2, "the dim plaque counts as lumen: \(automatic.result.minimumArea)")
@@ -183,6 +197,53 @@ check(!daggers[1].contains("†") && !daggers[2].contains("†") && !daggers[5].
 check(daggers[3].hasSuffix(" % †") && daggers[4].hasSuffix(" †") && daggers[6].hasSuffix(" % †"), "the degrees and the minimum diameter carry the dagger")
 check(daggers[7] == "† Sections left out, no lumen after the calcium exclusion: 2; the narrowest lumen may be among them, so the stenosis is at least this severe", daggers[7])
 
+// 5b. The vessel occluded from 20 to 25 mm: three sections have no contrast
+// at the centerline, and the numbers are those of the lumen beside them. The
+// minimum and the degrees carry the dagger, and a line says why.
+let occluded = summary(settings) { p in (19...26).contains(p.z) ? 60 : vessel(p) }
+print(occluded.text)
+check(occluded.result.withoutContrastCount == 3 && occluded.result.takenByCalciumCount == 0 && occluded.result.takenByHandCount == 0,
+      "three sections without contrast: \(occluded.result.withoutContrastCount)")
+func carryTheDagger(_ lines: [String]) -> Bool {
+    lines[0].hasPrefix("Minimum area: ") && lines[0].hasSuffix(" †") && lines[3].hasPrefix("NASCET by area: ") && lines[3].hasSuffix(" % †")
+        && lines[4].hasPrefix("Minimum diameter: ") && lines[4].hasSuffix(" †") && lines[6].hasPrefix("NASCET by diameter: ") && lines[6].hasSuffix(" % †")
+        && ![1, 2, 5].contains { lines[$0].contains("†") }
+}
+let leftOut = "† Sections left out, no contrast at the centerline: 3; it may be an occlusion, a critical stenosis or a centerline outside the vessel, so the stenosis may be more severe than this"
+check(carryTheDagger(occluded.numbers), "the minimum and the degrees carry the dagger: " + occluded.numbers.joined(separator: " | "))
+check(occluded.numbers.count == 8 && occluded.numbers.last == leftOut, occluded.numbers.last ?? "")
+check(occluded.strip.contains(leftOut) && occluded.text.contains(leftOut), "the strip and the copied summary carry the line")
+// All of them within the reference: the line without the dagger.
+let distalGap = summary(settings) { p in p.z > 44 && p.z < 46 ? 60 : vessel(p) }
+check(!distalGap.text.contains("†"), "no dagger while the sections without contrast are in the reference")
+check(distalGap.numbers.count == 8 && distalGap.numbers.last == "Sections left out, no contrast at the centerline: 1; it may be an occlusion, a critical stenosis or a centerline outside the vessel", distalGap.numbers.last ?? "")
+// With sections the calcium took, each line has the dagger of its own.
+var mixed = occluded.result
+mixed.takenByCalciumCount = 2
+let calciumWithin = StenosisSummary(stretchLength: length, result: mixed, reference: reference, settings: settings, locale: english)
+check(carryTheDagger(calciumWithin.numbers) && Array(calciumWithin.numbers.suffix(2)) == ["Sections left out, no lumen after the calcium exclusion: 2", leftOut],
+      calciumWithin.numbers.suffix(2).joined(separator: " | "))
+
+// 5c. A vessel of 24 mm narrowed to 12, wider than the 8 mm around the
+// centerline a carotid is looked for in: the reference is the circle of the
+// limit, and its numbers and the percentages say so. Within the limit, nothing.
+func cutLine(_ limit: String, _ sections: Int) -> String {
+    "‡ Lumen cut at \(limit) mm from the centerline, the limit of this measure (sections: \(sections)): the vessel goes past it, and the areas, diameters and percentages marked are not reliable"
+}
+func daggered(_ summary: StenosisSummary) -> [Int] { (0..<7).filter { summary.numbers[$0].hasSuffix(" ‡") } }
+let aorta = summary(settings) { p in Float(disc(p, cx: 0, cy: 0, r: 4 * radius(p.z), value: 400)) }
+print(aorta.text)
+check(aorta.result.referenceAtLimit && !aorta.result.minimumAtLimit, "the reference is cut, the narrowest is not")
+check(daggered(aorta) == [1, 2, 3, 5, 6], "the reference, the mean and both percentages carry the double dagger: " + aorta.numbers.joined(separator: " | "))
+let aortaLine = cutLine("8.0", aorta.result.atLimitCount)
+check(aorta.numbers.count == 8 && aorta.numbers.last == aortaLine, aorta.numbers.last ?? "")
+check(aorta.strip.contains(aortaLine) && aorta.text.contains(aortaLine), "the strip and the copied summary carry the line")
+check([automatic, limited, corrected, occluded].allSatisfy { !$0.text.contains("‡") }, "no double dagger within the limit")
+var cutThrough = aorta.result
+cutThrough.minimumAtLimit = true
+cutThrough.minimumDiameterAtLimit = true
+check(daggered(StenosisSummary(stretchLength: length, result: cutThrough, reference: reference, settings: settings, locale: english)) == Array(0..<7), "with the narrowest cut too, every number carries it")
+
 // 6. Calcium touched the lumen elsewhere than at the narrowest section.
 taken.calciumBesideCount = 3
 taken.minimumCalciumBeside = false
@@ -230,6 +291,24 @@ check(!coronary.text.contains("NASCET"), "NASCET is the carotid's criterion")
 check(coronary.criteria[0] == "Measured as a coronary artery: the reference at the narrowest section is interpolated between the proximal and the distal one", coronary.criteria[0])
 check(coronary.criteria[1] == "Vessel wall where the fat begins, below -30 HU; plaque as bright as the lumen edge or brighter is in the lumen", coronary.criteria[1])
 check(coronary.criteria[2] == "Lumen edge at 50 % of the centerline intensity", coronary.criteria[2])
+// An artery of 10 mm narrowed to 3, wider than the 4 mm around the centerline a coronary artery is looked for in.
+let ectaticSections = Stenosis.sections(at: coronaryPlaces, settings: coronarySettings, reference: distalReference, proximalReference: proximalReference) { p in
+    Float(disc(p, cx: 0, cy: 0, r: (8.5...11.5).contains(p.z) ? 1.5 : 5, value: 400))
+}.sections
+let ectatic = StenosisSummary(stretchLength: coronaryLength, result: Stenosis.result(of: ectaticSections, proximal: proximalReference, distal: distalReference)!,
+                              reference: distalReference, settings: coronarySettings, locale: english)
+check(daggered(ectatic) == [0, 2, 3, 5, 6] && ectatic.numbers[7] == cutLine("4.0", 18), "the coronary percentages and references carry the double dagger: " + ectatic.numbers.joined(separator: " | "))
+check(!coronary.text.contains("‡"), "no double dagger on an artery within the limit")
+// The same artery occluded where it narrows: the degree by diameter and the others carry the dagger.
+let occludedSections = Stenosis.sections(at: coronaryPlaces, settings: coronarySettings, reference: distalReference, proximalReference: proximalReference) { p in
+    (8.5...11.5).contains(p.z) ? 60 : Float(disc(p, cx: 0, cy: 0, r: 1.5, value: 400))
+}.sections
+let occludedArtery = StenosisSummary(stretchLength: coronaryLength, result: Stenosis.result(of: occludedSections, proximal: proximalReference, distal: distalReference)!,
+                                     reference: distalReference, settings: coronarySettings, locale: english)
+print(occludedArtery.text)
+check([0, 1, 3, 4].allSatisfy { occludedArtery.numbers[$0].hasSuffix(" †") } && ![2, 5, 6].contains { occludedArtery.numbers[$0].contains("†") },
+      "the coronary degrees and minimum carry the dagger: " + occludedArtery.numbers.joined(separator: " | "))
+check(occludedArtery.numbers[7] == leftOut && !coronary.text.contains("†") && !coronary.text.contains("left out,"), occludedArtery.numbers[7])
 // That artery lies in tissue of 0 HU, with no fat to end its wall: the summary says its plaque was not measured.
 check(coronary.numbers.last == "Plaque not measured: no section of the stretch has fat around the vessel to end its wall", coronary.numbers.last ?? "")
 
@@ -266,9 +345,60 @@ let rereadSummary = StenosisSummary(stretchLength: coronaryLength, result: Steno
 check(rereadSummary.plaqueLines[1].hasPrefix("Lipid-rich or necrotic (below 20 HU): ") && rereadSummary.plaqueLines[2].hasPrefix("Fibro-fatty (20 to 100 HU): ")
       && rereadSummary.plaqueLines[3].hasPrefix("Fibrous (100 to 400 HU): ") && rereadSummary.plaqueLines[4].hasPrefix("Calcium (above 400 HU): "), rereadSummary.plaqueLines.joined(separator: " | "))
 check(rereadSummary.plaqueLines[0] == withPlaque.plaqueLines[0], "the volume of the plaque does not depend on its bands")
+// Closed by plaque of 60 HU at three sections, with the lumen beside the centerline at a fourth: the volume has the three, and the summary says so.
+let closedSections = Stenosis.sections(at: coronaryPlaces, settings: coronarySettings, reference: distalReference, proximalReference: proximalReference) { p in
+    if (12.5...13.5).contains(p.z) { return ringed(SIMD3(p.x - 2.4, p.y, p.z)) }
+    return (8.5...11.5).contains(p.z) ? min(ringed(p), 60) : ringed(p)
+}.sections
+let closed = StenosisSummary(stretchLength: coronaryLength, result: Stenosis.result(of: closedSections, proximal: proximalReference, distal: distalReference)!,
+                             reference: distalReference, settings: coronarySettings,
+                             plaque: Stenosis.plaque(of: closedSections, step: coronarySettings.step, limits: coronarySettings.plaque!), locale: english)
+check(Array(closed.plaqueLines.dropFirst(5)) == ["Sections without contrast at the centerline, counted as plaque out to the fat: 3",
+                                                  "Sections without lumen left out of the plaque, their vessel could not be told apart: 1 of 21"], closed.plaqueLines.joined(separator: " | "))
+check(closed.plaque!.plaqueVolume > withPlaque.plaque!.plaqueVolume + 3 * Double.pi * 1.5 * 1.5 * 0.8 - withPlaque.plaque!.plaqueVolume / 21, "the closed lumen is in the volume: \(closed.plaque!.plaqueVolume)")
 // With the limits of a coronary artery and one reference, the summary is the carotid's.
 let single = StenosisSummary(stretchLength: coronaryLength, result: Stenosis.result(of: coronarySections, reference: distalReference)!, reference: distalReference, settings: coronarySettings, locale: english)
 check(!single.opensWithTheDegree && single.title.hasPrefix("Stenosis, curved MPR") && single.numbers[6].hasPrefix("NASCET by diameter"), single.title)
+
+// The generated CTs have 0.4 mm spacing, a 128 x 128 matrix, and their
+// centreline runs along z from 4 to 44 mm. Read only the reconstructed HU.
+for file in CommandLine.arguments.dropFirst() {
+    let hu = try Data(contentsOf: URL(fileURLWithPath: file)).withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+    func sample(_ point: SIMD3<Double>) -> Float {
+        let p = point / 0.4
+        let x = Int(p.x), y = Int(p.y), z = Int(p.z)
+        let index = x + y * 128 + z * 128 * 128
+        func lerp(_ a: Float, _ b: Float, _ fraction: Double) -> Float { a + (b - a) * Float(fraction) }
+        func row(_ i: Int) -> Float { lerp(hu[i], hu[i + 1], p.x - Double(x)) }
+        func plane(_ i: Int) -> Float { lerp(row(i), row(i + 128), p.y - Double(y)) }
+        return lerp(plane(index), plane(index + 128 * 128), p.z - Double(z))
+    }
+    let settings = Stenosis.Settings(vessel: .coronary)
+    func profile(_ low: Double, _ high: Double, _ proximal: ClosedRange<Double>? = nil,
+                 _ distal: ClosedRange<Double>? = nil) -> [Stenosis.Section] {
+        let places = (0...Int((high - low) / settings.step)).map { i -> Stenosis.Place in
+            let mm = Double(i) * settings.step
+            let frame = Stenosis.Frame(point: [25.6, 25.6, mm + low + 4], tangent: [0, 0, 1], normal: [1, 0, 0])
+            return Stenosis.Place(position: mm, relativePosition: (mm + low) / 40, frame: frame)
+        }
+        return Stenosis.sections(at: places, settings: settings, reference: distal, proximalReference: proximal, sample: sample).sections
+    }
+    let survey = CoronarySurvey(sections: profile(0, 40), settings: settings)
+    var proposals = [[Double]]()
+    for candidate in survey.candidates {
+        let a = candidate.proximal.lowerBound, b = candidate.distal.upperBound
+        let left = 0...(candidate.proximal.upperBound - a)
+        let right = (candidate.distal.lowerBound - a)...(b - a)
+        let sections = profile(a, b, left, right)
+        guard CoronarySurvey.limitations(of: sections, settings: settings, proximal: left, distal: right).isEmpty,
+              let result = Stenosis.result(of: sections, proximal: left, distal: right) else {
+            check(false, "Failed to remeasure a proposed interval in the synthetic CT")
+            continue
+        }
+        proposals.append([a + result.minimumPosition, result.nascetByDiameter, result.nascetByArea])
+    }
+    try JSONEncoder().encode(proposals).write(to: URL(fileURLWithPath: file + ".json"))
+}
 
 if failures > 0 { exit(1) }
 print("PASS: the summary says how calcium was told from the lumen and where it was left out, which numbers come from a corrected lumen, and which sections were left out, with the decimal separator of the user's region")
@@ -284,9 +414,46 @@ with tempfile.TemporaryDirectory(prefix='horos-stenosis-') as directory:
     if build.returncode:
         print(build.stdout + build.stderr)
         sys.exit(1)
-    run = subprocess.run([str(work / 'test')], capture_output=True, text=True, timeout=120)
+    cases = []
+    if '--coronary-evaluation' in sys.argv[1:]:
+        import numpy
+        import pydicom
+        for case in ('tandem', 'taper', 'normal'):
+            folder = work / case
+            subprocess.run([sys.executable, str(ROOT / 'tools/generate-coronary-stenosis-fixture.py'), '--' + case,
+                            '--evaluation', str(folder)], check=True)
+            slices = [pydicom.dcmread(f) for f in sorted(folder.glob('ct-*.dcm'))]
+            hu = numpy.array([s.pixel_array.astype('float32') * float(s.RescaleSlope) + float(s.RescaleIntercept)
+                              for s in slices], dtype='float32')
+            assert hu.shape == (120, 128, 128)
+            path = folder / 'hu.raw'
+            hu.tofile(path)
+            cases.append(path)
+    run = subprocess.run([str(work / 'test'), *map(str, cases)], capture_output=True, text=True, timeout=120)
     print(run.stdout.strip())
     failed = run.returncode != 0
+    if failed:
+        print(run.stderr)
+    if cases and not failed:
+        errors = []
+        total = false_positives = 0
+        for path in cases:
+            actual = json.loads(path.with_suffix('.raw.json').read_text())
+            expected = json.loads((path.parent / 'truth.json').read_text())['lesions']
+            print(path.parent.name, 'position mm, diameter %, area %', actual)
+            total += len(expected)
+            for lesion in expected:
+                truth = [lesion[k] for k in ('position mm', 'diameter reduction %', 'area reduction %')]
+                # Match at most once, within 2 mm of the model's centre.
+                nearest = min(actual, key=lambda a: abs(a[0] - truth[0]), default=None)
+                if nearest is not None and abs(nearest[0] - truth[0]) <= 2:
+                    actual.remove(nearest)
+                    errors.append(numpy.abs(numpy.subtract(nearest, truth)))
+            false_positives += len(actual)
+        print(f'lesions {len(errors)}/{total}, false positives per branch {false_positives}/{len(cases)}')
+        if errors:
+            print('mean absolute error (mm, diameter pp, area pp)', numpy.mean(errors, axis=0))
+        failed = len(errors) != total or total != 2 or false_positives > 0 or any(max(e[1:]) > 6 for e in errors)
 
 # The tool's place in the curved MPR window: a toolbar button beside the Path
 # Assistant, not a ToolMode; the strip under the reformation views; the
@@ -318,6 +485,13 @@ checks += [
     ('guard let tool, tool.isErasing, tool.currentSection != nil else { return nil }' in tool, 'the overlay takes the mouse only while erasing a section of the stretch'),
     ('reference = nil; proximalReference = nil; sections = []; result = nil; corrections = []' in tool, 'a new stretch starts without corrections and without references'),
     ('            corrections = []\n            refresh()' in tool, 'another path drops the corrections'),
+    ('takenByStart = selection' in tool and 'Stenosis.reference(range, whenStartMovesFrom: from, to: t, end: end, length: length)' in tool
+     and 'reference = taken.distal.flatMap(kept)\n                proximalReference = taken.proximal.flatMap(kept)' in tool,
+     'line 1 leaves both references on their part of the vessel'),
+    (tool.count('{ referenceWasReplaced = true }') == 2 and 'tool.start != nil, tool.referenceWasReplaced {' in tool,
+     'the strip says that a reference that no longer fit went back to the default one'),
+    ('text.insert(contentsOf: "\\n" + note, at: text.firstIndex(of: "\\n") ?? text.endIndex)' in tool,
+     'the strip says it under its first line, in view without scrolling'),
     ('frames[nearest].3 += correction.strokes' in tool, 'a measure of the stretch puts the erasures back on their sections'),
     ('corrected by hand' in tool and 'corrected: $0.corrected' in tool and 'for section in content.sections where section.corrected' in chart, 'the transverse view and the chart show a corrected section'),
     ('import IsiXImaging' in tool and 'enum Stenosis' not in tool, 'the measure is the module\'s'),
@@ -332,6 +506,7 @@ checks += [
     ('text = summary.strip.joined(separator: "\\n")' in tool, 'the strip shows the numbers and whether calcium touched the lumen'),
     ('Calcium dimmer than the limit stays in the area: take it out with Erase Plaque.' in tool, 'the calcium limit\'s tooltip says calcium dimmer than the limit stays in the area and the eraser takes it out'),
     ('lumenTaken: $0.lumenTaken != nil' in tool and 'for section in content.sections where section.lumenTaken' in chart, 'the chart marks the sections whose lumen was taken whole'),
+    ('section.lacksContrast\n            ? NSLocalizedString("No contrast at the centerline"' in tool, 'the transverse view says a section has no contrast at the centerline'),
     # The middle transverse view is about 140 pt wide: the area and its note
     # wrap to it; and the strip grows back to its height when the CPR view does.
     ('(text as NSString).draw(with: NSRect(x: 8, y: 8, width: width, height: height), options: [.usesLineFragmentOrigin]' in tool
@@ -381,12 +556,17 @@ checks += [
     ('tool.summary?.opensWithTheDegree == true' in tool and 'weight: .semibold' in tool, 'the degree by diameter stands out on the strip'),
 ]
 languages = sorted(p.name[:-6] for p in (ROOT / 'Horos/Resources').glob('*.lproj') if (p / 'Localizable.strings').exists())
-for key in ('Carotid', 'Coronary', 'Stenosis by diameter: %@ %%', 'Stenosis by area: %@ %%', 'Coronary stenosis, curved MPR stretch of %@ mm',
+for key in ('Scan coronary branch', 'Reject', 'Undo rejection', 'No proposals to review', 'Insufficient reference',
+            'Unresolved stent', 'Possible bifurcation', 'Contour unavailable', 'Low contrast', 'Calcium near lumen',
+            'Carotid', 'Coronary', 'Stenosis by diameter: %@ %%', 'Stenosis by area: %@ %%', 'Coronary stenosis, curved MPR stretch of %@ mm',
             'Reference diameter: %@ mm at the narrowest, between proximal %@ mm and distal %@ mm',
             'Measured as a coronary artery: the reference at the narrowest section is interpolated between the proximal and the distal one',
             'Plaque volume: %@ mm³, %@ %% of the vessel (%@ mm³)', 'Fibro-fatty (%@ to %@ HU): %@ mm³, %@ %%', 'Save Capture', 'Stenosis - %@',
             'Plaque not measured: no section of the stretch has fat around the vessel to end its wall',
-            'Bands…', 'Use Defaults', 'Fibro-fatty, up to (HU):'):
+            'Bands…', 'Use Defaults', 'Fibro-fatty, up to (HU):', 'No contrast at the centerline',
+            'Sections left out, no contrast at the centerline: %@; it may be an occlusion, a critical stenosis or a centerline outside the vessel',
+            '† Sections left out, no contrast at the centerline: %@; it may be an occlusion, a critical stenosis or a centerline outside the vessel, so the stenosis may be more severe than this',
+            '‡ Lumen cut at %@ mm from the centerline, the limit of this measure (sections: %@): the vessel goes past it, and the areas, diameters and percentages marked are not reliable'):
     for language in languages:
         text = (ROOT / f'Horos/Resources/{language}.lproj/Localizable.strings').read_bytes()
         text = text.decode('utf-16') if text[:2] in (b'\xff\xfe', b'\xfe\xff') else text.decode('utf-8')

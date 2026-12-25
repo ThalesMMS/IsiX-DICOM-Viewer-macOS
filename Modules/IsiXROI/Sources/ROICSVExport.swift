@@ -22,8 +22,11 @@ import Foundation
 ///   its quotes doubled. UTF-8 with a byte order mark, so that a spreadsheet
 ///   reads accented names as UTF-8.
 /// - Numbers with a dot as decimal separator and a fixed number of decimals:
-///   4 for areas and lengths, 3 for the statistics and the coordinates. A
-///   value that does not apply, or is not finite, is an empty field.
+///   4 for areas and lengths, 3 for the statistics and the coordinates. The
+///   statistics of a ROI whose `Min` and `Max` are both under 0.1 in magnitude,
+///   as those of an ADC map in mm²/s, have as many decimals as give the larger
+///   of the two four significant digits (`MeasuredValueFormat`). A value that
+///   does not apply, or is not finite, is an empty field.
 /// - The ROI file starts with `roiHeader`:
 ///   `ROI` the number of the ROI, from 1, which the points file refers to;
 ///   `Series` the series description; `Series Instance UID`;
@@ -35,12 +38,22 @@ import Foundation
 ///   pixel values inside the ROI, in the image's own values (HU, SUV…);
 ///   `Ratio`, `Numerator ROI`, `Denominator ROI` for the label of a ratio of
 ///   two lengths: the ratio, with 4 decimals, and the numbers of the two
-///   Lengths in the `ROI` column. These three are the last columns, added
-///   after the others: a reader of the earlier file finds them where they were.
+///   Lengths in the `ROI` column.
+///   `Scale Source` identifies the active spatial calibration, including
+///   a one-based ultrasound region number where applicable;
+///   `Angle (°)` for an Angle and a Cobb's Angle, in degrees with 3
+///   decimals: the angle its label shows on the image, the acute one of the
+///   two lines for a Cobb's Angle;
+///   `Time Point` the phase of a 4D series the ROI is on, from 1; 1 in a
+///   series of one. The file holds the ROIs of every phase.
+///   A series with quantitative maps also reports the measured quantity,
+///   its unit, valid and requested sample counts, and any mapping problem.
+///   These statistics keep enough digits to reconstruct the Double value.
 /// - The points file starts with `pointHeader`:
 ///   `ROI`, `Image`, `Name` as in the ROI file; `Point` its number in the ROI,
 ///   from 1; `X (px)` and `Y (px)` on the image; `Patient X (mm)`,
-///   `Patient Y (mm)`, `Patient Z (mm)` in the patient coordinates of DICOM.
+///   `Patient Y (mm)`, `Patient Z (mm)` in the patient coordinates of DICOM;
+///   `Time Point` as in the ROI file.
 ///   A length measured between two images has patient points only.
 public enum ROICSVExport {
 
@@ -54,6 +67,20 @@ public enum ROICSVExport {
 
     /// The pixel values inside a ROI.
     public struct Statistics: Sendable, Equatable {
+        public struct Mapping: Sendable, Equatable {
+            let quantity: String, unit: String
+            let count: Int, requested: Int
+            let ambiguous: Bool
+
+            public init(quantity: String, unit: String, count: Int, requested: Int, ambiguous: Bool) {
+                self.quantity = quantity
+                self.unit = unit
+                self.count = count
+                self.requested = requested
+                self.ambiguous = ambiguous
+            }
+        }
+        public var mapping: Mapping?
         public var mean: Double
         public var deviation: Double
         public var minimum: Double
@@ -113,6 +140,11 @@ public enum ROICSVExport {
         public var points: [Point]
         /// What the label of a ratio of two lengths divides; nil for any other ROI.
         public var ratio: Ratio?
+        public var scaleSource: String = ""
+        /// In degrees; nil for a ROI that measures no angle.
+        public var angle: Double?
+        /// The phase of a 4D series the ROI is on, from 1.
+        public var timePoint = 1
 
         public init(seriesDescription: String, seriesInstanceUID: String, image: Int, instanceNumber: Int?,
                     typeCode: Int, name: String, area: Double?, length: Double?, unit: Unit,
@@ -133,10 +165,10 @@ public enum ROICSVExport {
 
     public static let roiHeader = ["ROI", "Series", "Series Instance UID", "Image", "Instance Number", "Type", "Name",
                                    "Area", "Length", "Unit", "Mean", "SD", "Min", "Max",
-                                   "Ratio", "Numerator ROI", "Denominator ROI"]
+                                   "Ratio", "Numerator ROI", "Denominator ROI", "Scale Source", "Angle (°)", "Time Point"]
 
     public static let pointHeader = ["ROI", "Image", "Name", "Point", "X (px)", "Y (px)",
-                                     "Patient X (mm)", "Patient Y (mm)", "Patient Z (mm)"]
+                                     "Patient X (mm)", "Patient Y (mm)", "Patient Z (mm)", "Time Point"]
 
     // MARK: - Kinds of ROI
 
@@ -148,9 +180,16 @@ public enum ROICSVExport {
     }
 
     /// The kinds whose area is measured, as -[ROI roiArea] measures them.
+    /// That also answers one for Perpendicular Lines and a Cobb's Angle, the
+    /// area of a polygon through the ends of their lines: it measures nothing.
     public static func hasArea(typeCode: Int) -> Bool {
         [TypeCode.rectangle, TypeCode.oval, TypeCode.openPolygon, TypeCode.closedPolygon, TypeCode.pencil,
-         TypeCode.brush, TypeCode.axis, TypeCode.dynamicAngle].contains(typeCode)
+         TypeCode.brush].contains(typeCode)
+    }
+
+    /// The kinds measured with the scale of the image.
+    public static func hasScale(typeCode: Int) -> Bool {
+        hasLength(typeCode: typeCode) || hasArea(typeCode: typeCode) || [TypeCode.axis, TypeCode.dynamicAngle].contains(typeCode)
     }
 
     /// The kinds whose length is measured: a Length.
@@ -227,16 +266,30 @@ public enum ROICSVExport {
 
     /// The records of the ROI file, the header first.
     public static func roiRows(_ entries: [Entry]) -> [[String]] {
-        var rows = [roiHeader]
+        let metadata = entries.contains { $0.statistics?.mapping != nil }
+        let extra = ["Quantity", "Value Unit", "Valid Samples", "ROI Samples", "Mapping Problem"]
+        var rows = [metadata ? roiHeader + extra : roiHeader]
         for (index, entry) in entries.enumerated() {
             let s = entry.statistics
-            rows.append(["\(index + 1)", entry.seriesDescription, entry.seriesInstanceUID, "\(entry.image)",
+            let decimals = s.flatMap { MeasuredValueFormat.decimals(minimum: $0.minimum, maximum: $0.maximum) } ?? 3
+            func statistic(_ value: Double?) -> String {
+                guard let value, value.isFinite else { return "" }
+                return s?.mapping == nil ? number(value, decimals: decimals) : String(value)
+            }
+            var row = ["\(index + 1)", entry.seriesDescription, entry.seriesInstanceUID, "\(entry.image)",
                          entry.instanceNumber.map { "\($0)" } ?? "", typeName(entry.typeCode), entry.name,
                          number(entry.area, decimals: 4), number(entry.length, decimals: 4), entry.unit.rawValue,
-                         number(s?.mean, decimals: 3), number(s?.deviation, decimals: 3),
-                         number(s?.minimum, decimals: 3), number(s?.maximum, decimals: 3),
+                         statistic(s?.mean), statistic(s?.deviation), statistic(s?.minimum), statistic(s?.maximum),
                          number(entry.ratio?.value, decimals: 4),
-                         entry.ratio?.numerator.map { "\($0)" } ?? "", entry.ratio?.denominator.map { "\($0)" } ?? ""])
+                         entry.ratio?.numerator.map { "\($0)" } ?? "", entry.ratio?.denominator.map { "\($0)" } ?? "",
+                         entry.scaleSource, number(entry.angle, decimals: 3), "\(entry.timePoint)"]
+            if let mapping = s?.mapping {
+                let problem = mapping.ambiguous ? "Ambiguous" : mapping.count == 0 ? "Unavailable" : ""
+                row += [mapping.quantity, mapping.unit, String(mapping.count), String(mapping.requested), problem]
+            } else if metadata {
+                row += Array(repeating: "", count: extra.count)
+            }
+            rows.append(row)
         }
         return rows
     }
@@ -250,7 +303,7 @@ public enum ROICSVExport {
                 rows.append(["\(index + 1)", "\(entry.image)", entry.name, "\(n + 1)",
                              number(point.x, decimals: 3), number(point.y, decimals: 3),
                              number(patient?[0], decimals: 3), number(patient?[1], decimals: 3),
-                             number(patient?[2], decimals: 3)])
+                             number(patient?[2], decimals: 3), "\(entry.timePoint)"])
             }
         }
         return rows
@@ -271,5 +324,24 @@ public enum ROICSVExport {
     public static func pointsFileURL(for url: URL) -> URL {
         let base = url.deletingPathExtension().lastPathComponent
         return url.deletingLastPathComponent().appendingPathComponent(base + " points").appendingPathExtension("csv")
+    }
+
+    /// Only the summary's destination was chosen. Publish the complete
+    /// companion file in one operation that cannot replace a directory entry,
+    /// even if another writer created it while the CSV was being generated.
+    public static func createPointsFile(_ data: Data, at url: URL) throws {
+        let staging = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
+        try data.write(to: staging, options: .withoutOverwriting)
+        var code = renamex_np(staging.path, url.path, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
+        if code == ENOTSUP || code == EINVAL {
+            // exFAT and FAT have no exclusive rename: look at the name just before.
+            var existing = stat()
+            if lstat(url.path, &existing) == 0 { code = EEXIST }
+            else { code = errno == ENOENT ? (rename(staging.path, url.path) == 0 ? 0 : errno) : errno }
+        }
+        guard code == 0 else {
+            try? FileManager.default.removeItem(at: staging)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: url.path])
+        }
     }
 }

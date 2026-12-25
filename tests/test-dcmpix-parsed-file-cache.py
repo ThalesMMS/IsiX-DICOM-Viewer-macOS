@@ -117,9 +117,15 @@ else:
     load = method(pix, '    final func loadDICOM() -> Bool {', '\n    }\n')
     if not load:
         failures.append('the DICOM loading is gone from DCMPix')
-    elif 'let key = parsedFileCacheKey()' not in load or 'DCMPixParsedFileCache.take(key, parsed: parsed, for: self)' not in load:
+    elif 'let key = parsedFileCacheKey()' not in load or 'DCMPixParsedFileCache.take(key, for: self' not in load:
         failures.append('the DICOM loading does not take the parsed file under the parsed-file key')
-    take = method(pix, '    static func take(', '\n    }\n')
+    elif not 0 < load.find('defer { if alone { releaseParsedFile() } }') < load.find('RecordedInstance.accepts('):
+        failures.append('an image alone in its file does not give the parsed file back on every way out of its load')
+    decoding = read('Horos/Sources/SeriesImageLoader.swift')
+    decode = method(decoding, '    static func decode(', '\n    }\n')
+    if not 0 < decode.find('fetchMissingFiles(') < decode.find('for pix in slices { pix.releaseParsedFile() }'):
+        failures.append('the frames of a series do not give their parsed file back once they are loaded')
+    take = method(pix, '    static func take(_ key: String?', '\n    }\n')
     for access in re.finditer(r'parsedFiles\.(?:object\(forKey|setObject\([^,]*, forKey): ([^)\s]+)', take):
         if access.group(1) not in ('$0', 'key!'):
             failures.append('the cache is still keyed by %s' % access.group(1))

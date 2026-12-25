@@ -10,7 +10,8 @@ Objective-C exception raised on the way, which the former @try caught. Only
 success replaces the previous index; every failure is an NSError with a
 reason, and no staging folder is left behind. The files the adapter is asked
 to index leave out the DICOMDIR itself, its backup, macOS metadata and a stale
-staging folder.
+staging folder. The files DCMTK does not index are answered, with the reasons, and
+do not keep the index from being written.
 """
 from pathlib import Path
 import subprocess
@@ -36,7 +37,7 @@ typedef NS_ENUM(NSInteger, IsiXDCMTKConditionKind) { IsiXDCMTKConditionKindOther
 @interface IsiXDCMTKDicomDir : NSObject
 + (nullable NSArray<NSString *> *)relativePathsOfFilesInFolder:(nonnull NSString *)folder error:(NSError **)error
     NS_SWIFT_NAME(relativePathsOfFiles(inFolder:));
-+ (BOOL)writeDicomDirAtPath:(nonnull NSString *)path folder:(nonnull NSString *)folder
++ (nullable NSDictionary<NSString *, NSString *> *)writeDicomDirAtPath:(nonnull NSString *)path folder:(nonnull NSString *)folder
               relativePaths:(nonnull NSArray<NSString *> *)relativePaths error:(NSError **)error
     NS_SWIFT_NAME(writeDicomDir(atPath:folder:relativePaths:));
 @end
@@ -65,7 +66,7 @@ static NSError *condition(NSString *text) {
 + (NSArray *)relativePathsOfFilesInFolder:(NSString *)folder error:(NSError **)error {
     return @[@"IMAGE001", @"DICOMDIR", @"DICOMDIR.BAK", @".DS_Store", @"SUB/._IMAGE001", @".horos-zip-stale/archive.zip"];
 }
-+ (BOOL)writeDicomDirAtPath:(NSString *)path folder:(NSString *)folder relativePaths:(NSArray *)paths error:(NSError **)error {
++ (NSDictionary *)writeDicomDirAtPath:(NSString *)path folder:(NSString *)folder relativePaths:(NSArray *)paths error:(NSError **)error {
     indexed = [paths copy];
     NSError *failure = nil;
     switch (scenario) {
@@ -79,8 +80,8 @@ static NSError *condition(NSString *text) {
         case 6: [NSException raise:NSGenericException format:@"controlled Objective-C failure"]; break;
         default: break;
     }
-    if (failure) { if (error) *error = failure; return NO; }
-    return [@"new index" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:error];
+    if (failure) { if (error) *error = failure; return nil; }
+    return [@"new index" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:error] ? @{@"IMAGE001": @"refused"} : nil;
 }
 @end
 '''
@@ -115,6 +116,8 @@ int main(int argc, char **argv) { @autoreleasepool {
             return 1;
         }
         [DicomDir createDicomDirAtDir:folder];
+        if (![[DicomDir indexFolder:folder error:NULL] ?: @{} isEqual:scenario == 0 ? @{@"IMAGE001": @"refused"} : @{}]) {
+            fprintf(stderr, "FAIL %d: the files that are not listed\n", scenario); return 1; }
     }
     puts("PASS: DICOMDIR success, create/add/write/icon failures, a C++ and an Objective-C exception produce the result, "
          "the error and the index the export expects");

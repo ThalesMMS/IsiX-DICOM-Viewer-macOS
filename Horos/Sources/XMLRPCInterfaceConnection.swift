@@ -274,6 +274,6 @@ extension XMLRPCServerAccess {
     /// Whether a request made on this Mac names this Mac in its `Host`:
     /// `localhost`, one of its names, or one of its addresses.
     static func isOwnHost(_ host: String) -> Bool {
-        XMLRPCWebPageRequest.isOwnHost(host, names: ownHostNames) { isLocalAddress($0) }
+        XMLRPCWebPageRequest.isOwnHost(host, names: ownHostNames) { holdsAddress($0) }
     }
 }

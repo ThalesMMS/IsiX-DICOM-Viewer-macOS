@@ -39,6 +39,7 @@
 
 import AppKit
 import CoreData
+import IsiXContracts
 import IsiXDICOMNetwork
 import IsiXPreferences
 
@@ -69,20 +70,40 @@ extension QueryController {
 
     /// Retrieves `items`: with `onlyIfNotAvailable`, only what is not complete
     /// here; with `forViewing`, to open them; with `showGUI`, telling the user.
-    /// A study already being retrieved with the same number of images is not
-    /// asked for again.
+    /// A study already being retrieved to the same place with the same number
+    /// of images is not asked for again, and the user is told.
     @objc(retrieve:onlyIfNotAvailable:forViewing:items:showGUI:)
     func retrieve(_ sender: Any?, onlyIfNotAvailable: Bool, forViewing: Bool, items: [Any]!, showGUI: Bool) {
         let items = items ?? []
         let selectedItems = NSMutableArray()
         var takenItems: [Any] = []
+        // In transfer already, or waiting in the queue: that retrieve brings them.
+        var arrivingItems: [Any] = []
 
         // Retrieve with Option held asks for everything again, including what
         // the node declared it cannot send; otherwise a retrieve asks only for
         // what it can.
         let retryEverything = showGUI && !onlyIfNotAvailable && NSApp.currentEvent?.modifierFlags.contains(.option) == true
 
+        // Command as the click held it: a question asked below has clicks of its own.
+        let explicitlyQueued = NSApp.currentEvent?.modifierFlags.contains(.command) == true
+
         guard !items.isEmpty else { return }
+
+        // Where the menu says now, for as long as the retrieve waits or runs.
+        captureWindowState()
+        let destination = windowState.sendToNode
+
+        // The browser shows no database while one is rebuilt: a retrieve
+        // would end without having asked for anything.
+        guard processGraph.browserDatabase != nil else {
+            if showGUI {
+                _ = HorosAlertPanel.runCritical(title: NSLocalizedString("DICOM Query & Retrieve", comment: ""),
+                                                message: Self.databaseBeingRebuilt,
+                                                defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            }
+            return
+        }
 
         for item in items {
             let node = item as? DCMTKQueryNode
@@ -91,7 +112,8 @@ extension QueryController {
 
             // A series of a study this node is retrieving now goes first in
             // that retrieve; what it already received is not asked for again.
-            if !retryEverything && QueryController.giveSeriesToRunningRetrieve(item) {
+            // Only here: what it brings does not go to another node.
+            if destination == nil && !retryEverything && QueryController.giveSeriesToRunningRetrieve(item) {
                 takenItems.append(item)
                 continue
             }
@@ -101,13 +123,20 @@ extension QueryController {
                 let localNumber = Int32(truncatingIfNeeded: localFileCount(forItem: item))
 
                 let inventory = node?.retrieveInventory
-                if inventory != nil { _ = node?.refreshRetrieveInventory() }
+                if let inventory {
+                    // Read again also when nothing changed here: a row of the
+                    // same study under another patient shares the inventory,
+                    // and may have counted what is of that one.
+                    inventory.invalidateImportRefresh()
+                    _ = node?.refreshRetrieveInventory()
+                }
                 // Complete but for what the peer counts without listing or
-                // cannot send: nothing to fetch while its count stays the same;
+                // cannot send, or its rules leave out: nothing to fetch while its count stays the same;
                 // a new count queries the inventory again. A DICOMweb node does
                 // list everything it has: what it counts without listing, while
                 // fewer are here, its listing left out, as one with pages
-                // shorter than asked does.
+                // shorter than asked does. With nothing of the study here, all
+                // of it left out by the rules, the retrieve is what says so.
                 let listingShort = inventory != nil && DICOMwebSources.isDICOMwebServer(node?.extraParameters()) &&
                     (inventory?.unlistedCount ?? 0) > 0 && localNumber < reported
                 let wanted: Bool
@@ -120,25 +149,42 @@ extension QueryController {
                     // what is missing brought the whole study again.
                     wanted = false
                 } else if let inventory {
-                    wanted = !inventory.matchesReportedCount(Int(reported)) || !inventory.isSatisfied || listingShort
+                    wanted = !inventory.matchesReportedCount(Int(reported)) || node?.leavesNothingToAsk(inventory) != true || listingShort
+                        || (localNumber == 0 && !inventory.isSatisfied)
                 } else {
                     wanted = localNumber < reported || reported == 0
                 }
                 if wanted {
-                    markInTransfer(item, reported: reported, into: selectedItems)
+                    if !markInTransfer(item, to: destination, reported: reported, into: selectedItems) { arrivingItems.append(item) }
                 } else {
                     NSLog("Already here! We don't need to download it...")
                 }
-            } else {
-                markInTransfer(item, reported: reported, into: selectedItems)
+            } else if !markInTransfer(item, to: destination, reported: reported, into: selectedItems) {
+                arrivingItems.append(item)
             }
         }
 
+        // One asked for to be seen here opens as it arrives.
+        if showGUI && !(forViewing && destination == nil) { tellInTransfer(arrivingItems, to: destination) }
+
         var startedTransfer = false
+        var sendsTo = destination
+
+        if let destination, !forViewing, selectedItems.count > 0 {
+            // What does not go there is told before anything starts.
+            let asked = selectedItems.map { $0 }
+            let sent = itemsToRetrieve(of: asked, to: destination, telling: showGUI)
+            let dropped = asked.filter { item in !sent.contains { ($0 as AnyObject) === (item as AnyObject) } }
+            forgetRetrieveInTransfer(dropped, to: destination)
+            selectedItems.setArray(sent)
+            if sent.allSatisfy(Self.comesOnlyHere) { sendsTo = nil }
+        }
 
         if selectedItems.count > 0 {
-            captureWindowState()
-            if sendToPopup.indexOfSelectedItem != 0 && forViewing {
+            if destination != nil && forViewing {
+                // Nothing starts: left in transfer, they could not be asked
+                // for again once the destination is this computer.
+                forgetRetrieveInTransfer(selectedItems as? [Any], to: destination)
                 if showGUI {
                     _ = HorosAlertPanel.runCritical(title: NSLocalizedString("DICOM Query & Retrieve", comment: ""),
                                                     message: NSLocalizedString("If you want to retrieve & view these images, change the destination to this computer ('retrieve to' menu).", comment: ""),
@@ -154,10 +200,15 @@ extension QueryController {
 
                 checkAndViewTry = -1
 
+                let asking = selectedItems.map { item -> Any in
+                    guard let node = item as? DCMTKQueryNode else { return item }
+                    return node.nodeToAsk(for: Self.transfer(of: node, to: destination))
+                }
+
                 // The study each series was listed under, for the worker.
-                for item in selectedItems where item is DCMTKSeriesQueryNode {
+                for (item, asked) in zip(selectedItems, asking) where item is DCMTKSeriesQueryNode {
                     if let study = outlineView.parent(forItem: item) {
-                        workers.recordStudy(study as AnyObject, ofSeries: item as AnyObject)
+                        workers.recordStudy(study as AnyObject, ofSeries: asked as AnyObject)
                     }
                 }
 
@@ -174,14 +225,15 @@ extension QueryController {
                     return .init(isSeries: true, patientName: (outlineView.parent(forItem: node) as? DCMTKQueryNode)?.name(),
                                  seriesLabel: description.isEmpty ? node.name() : description)
                 })
-                let status = summary.text(
+                let status = Self.status(summary.text(
                     studyCount: { QueryController.singularPluralCount($0, NSLocalizedString("study", comment: ""), NSLocalizedString("studies", comment: "")) },
-                    seriesCount: { String(format: NSLocalizedString("%d series", comment: ""), Int32($0)) })
+                    seriesCount: { String(format: NSLocalizedString("%d series", comment: ""), Int32($0)) }), to: sendsTo)
                 var ticket: RetrieveQueue.Ticket?
                 var shown = status
                 if showGUI && !forViewing && !onlyIfNotAvailable {
-                    let explicitlyQueued = NSApp.currentEvent?.modifierFlags.contains(.command) == true
-                    let queued = RetrieveQueue.shared.ticket(explicitlyQueued: explicitlyQueued)
+                    // What it brings here, which a double click puts ahead.
+                    let brings = Self.comingHere(asking, to: destination).map { QueryController.stringID(forStudy: $0) }
+                    let queued = RetrieveQueue.shared.ticket(explicitlyQueued: explicitlyQueued, contents: Set(brings))
                     ticket = queued
                     shown = status
                     let position = RetrieveQueue.shared.position(of: queued)
@@ -189,7 +241,7 @@ extension QueryController {
                         shown = RetrieveQueueActivity.waitingStatus(status, position: position)
                     }
                 }
-                startRetrieveThread(of: QueryAnswers(items: selectedItems.map { $0 }), ticket: ticket, status: status, shown: shown)
+                startRetrieveThread(of: QueryAnswers(items: asking), to: sendsTo, ticket: ticket, status: status, shown: shown)
                 startedTransfer = true
 
                 if showGUI {
@@ -200,23 +252,127 @@ extension QueryController {
             }
         }
 
-        // A study that is already complete here, one already in transfer, and
-        // a selection refused because the destination is another node all leave
-        // this method without a transfer. A viewing session begun for them has
-        // nobody left to end it, so settle them from what is on disk.
+        // Asked for to be seen: not after the retrieves ahead of it in line.
+        if forViewing && destination == nil {
+            for item in arrivingItems { RetrieveQueue.shared.startAhead(whatBrings: QueryController.stringID(forStudy: item)) }
+        }
+
+        // A study that is already complete here, and a selection refused
+        // because the destination is another node, leave this method without a
+        // transfer. A viewing session begun for them has nobody left to end
+        // it, so settle them from what is on disk. One already in transfer has:
+        // the retrieve that brings it ends it, and opens it until then.
         let unstarted = NSMutableArray(array: items)
         if startedTransfer {
             unstarted.removeObjects(in: selectedItems as? [Any] ?? [])
         }
         unstarted.removeObjects(in: takenItems)
+        if !forViewing || destination == nil { unstarted.removeObjects(in: arrivingItems) }
         settleRetrieveViewing(forItems: unstarted as? [Any], cancelled: false)
     }
 
-    /// Runs the retrieve of `items` on a thread of its own that Activity lists
-    /// with `shown` and can cancel, counted among this window's retrieves
-    /// until it ends. With a `ticket`, it waits for its turn in the queue
+    // MARK: A retrieve to another node
+
+    /// Whether the node of `item` sends to nobody else: DICOMweb answers the
+    /// one who asks.
+    nonisolated static func comesOnlyHere(_ item: Any) -> Bool {
+        DICOMwebSources.isDICOMwebServer((item as? DCMTKQueryNode)?.extraParameters())
+    }
+
+    /// What `item` is in transfer as when it is retrieved to `destination`,
+    /// nil for this computer.
+    nonisolated static func transfer(of item: Any, to destination: DICOMNode?) -> StudyTransfer {
+        StudyTransfer(item: stringID(forStudy: item), destination: comesOnlyHere(item) ? nil : destination?.aeTitle,
+                      thisComputer: UserDefaults.defaultAETitle())
+    }
+
+    /// Those of `items` that a retrieve to `destination` brings here: only
+    /// they have a viewing that ends with it. The same study may be coming here
+    /// by another retrieve, which ends its own.
+    nonisolated static func comingHere(_ items: [Any], to destination: DICOMNode?) -> [Any] {
+        items.filter { transfer(of: $0, to: destination).destination == nil }
+    }
+
+    /// Whether `destination` is the node that has `item`.
+    nonisolated static func isSource(_ destination: DICOMNode, of item: DCMTKQueryNode) -> Bool {
+        !comesOnlyHere(item) && destination.address != nil && destination.address == item._hostname
+            && Int32(truncatingIfNeeded: destination.port) == item._port
+    }
+
+    /// Whether two entries are of one node, whatever else was changed in them.
+    nonisolated static func isSameNode(_ one: DICOMNode, _ other: DICOMNode) -> Bool {
+        one.aeTitle == other.aeTitle && one.address == other.address && one.associationPort == other.associationPort
+    }
+
+    /// Whether `destination` is still among the nodes of Locations and turned on.
+    nonisolated static func isAvailable(_ destination: DICOMNode) -> Bool {
+        DICOMNodeService.dicomNodes(sendOnly: false, queryRetrieveOnly: false).contains { isSameNode($0, destination) }
+    }
+
+    nonisolated static func tellUnavailable(_ destination: DICOMNode) {
+        DCMTKQueryNode.postNotice(NSLocalizedString("Retrieve Failed", comment: ""), String(format: NSLocalizedString(
+            "The destination %@ is no longer available, and nothing was retrieved. Choose another destination in the 'Retrieve to' menu.",
+            comment: "Query & Retrieve, notice: the node chosen in the Retrieve to menu was removed or turned off in Locations"),
+            name(ofDestination: destination)))
+    }
+
+    /// What of `items` is asked for when the menu names another node, in their
+    /// order. With `telling`, the user chooses what becomes of the studies of a
+    /// DICOMweb node, which can only come here, and is told of those that are
+    /// on the destination already or when it left Locations: each once.
+    private func itemsToRetrieve(of items: [Any], to destination: DICOMNode, telling: Bool) -> [Any] {
+        let name = Self.name(ofDestination: destination)
+        guard Self.isAvailable(destination) else {
+            NSLog("Retrieve: the destination is no longer a node, nothing asked for")
+            if telling { Self.tellUnavailable(destination) }
+            return []
+        }
+
+        var sent = items.filter { item in !((item as? DCMTKQueryNode).map { Self.isSource(destination, of: $0) } ?? false) }
+        let onSource = items.count - sent.count
+        let onlyHere = sent.filter(Self.comesOnlyHere).count
+        if onlyHere > 0 && telling {
+            var message = String(format: NSLocalizedString("DICOMweb nodes can only be retrieved to this computer, not sent to %@. Selected from DICOMweb nodes: %ld of %ld.",
+                                                           comment: "Query & Retrieve, another node chosen in the Retrieve to menu: its name, how many of the selected come from DICOMweb nodes, and how many are selected"),
+                                 name, onlyHere, items.count)
+            if sent.count > onlyHere {
+                message += "\n\n" + String(format: NSLocalizedString("The others are sent to %@ in either case.",
+                                                                     comment: "Query & Retrieve, after the question about the studies of DICOMweb nodes: the rest of the selection goes to the node chosen, whatever the answer"), name)
+            }
+            if HorosAlertPanel.runCritical(title: NSLocalizedString("DICOM Query & Retrieve", comment: ""), message: message,
+                                           defaultButton: NSLocalizedString("Retrieve to This Computer", comment: "Query & Retrieve, button: retrieve here the studies that cannot be sent to another node"),
+                                           alternateButton: NSLocalizedString("Cancel", comment: ""), otherButton: nil) != HorosAlertPanel.defaultResponse {
+                sent.removeAll(where: Self.comesOnlyHere)
+            }
+        }
+        if onSource > 0 {
+            NSLog("Retrieve: the source is the destination, %ld not asked for", onSource)
+            if telling {
+                DCMTKQueryNode.postNotice(NSLocalizedString("DICOM Query & Retrieve", comment: ""), String(format: NSLocalizedString(
+                    "%@ is both the source and the destination: nothing from this node was sent. Choose another destination in the 'Retrieve to' menu.",
+                    comment: "Query & Retrieve, notice: the node chosen in the Retrieve to menu is the one the studies are on"), name))
+            }
+        }
+        return sent
+    }
+
+    /// What Activity says of a retrieve, with the node it sends to when that is
+    /// not this computer.
+    nonisolated static func status(_ status: String, to destination: DICOMNode?) -> String {
+        guard let destination else { return status }
+        return "\(status) \u{2192} \(name(ofDestination: destination))"
+    }
+
+    /// What the user calls the node: its description, or its AE title.
+    nonisolated static func name(ofDestination node: DICOMNode) -> String {
+        [node.nodeDescription, node.aeTitle, node.address].compactMap { $0 }.first { !$0.isEmpty } ?? ""
+    }
+
+    /// Runs the retrieve of `items` to `destination`, nil for this computer, on
+    /// a thread of its own that Activity lists with `shown` and can cancel,
+    /// counted among this window's retrieves until it ends. With a `ticket`, it waits for its turn in the queue
     /// first, and Activity finds the ticket from the row to move or rename it.
-    private func startRetrieveThread(of items: QueryAnswers, ticket: RetrieveQueue.Ticket?, status: String, shown: String) {
+    private func startRetrieveThread(of items: QueryAnswers, to destination: DICOMNode?, ticket: RetrieveQueue.Ticket?, status: String, shown: String) {
         let several = items.items.count > 1
         let retrieves = self.retrieves
         Task.detached { [self] in
@@ -227,36 +383,68 @@ extension QueryController {
                     if several { thread.progress = 0 }
                 }) {
                     if let ticket {
-                        self.performQueuedRetrieve(items.items, ticket: ticket, status: status)
+                        self.performQueuedRetrieve(items.items, to: destination, ticket: ticket, status: status)
                     } else {
-                        self.performRetrieve(items.items)
+                        self.performRetrieve(items.items, to: destination)
                     }
                 }
             }
         }
     }
 
-    /// Adds `item` to `selectedItems` unless it is in transfer with the same
-    /// number of images, and records it as in transfer.
-    private func markInTransfer(_ item: Any, reported: Int32, into selectedItems: NSMutableArray) {
-        let stringID = QueryController.stringID(forStudy: item)
+    /// Adds `item` to `selectedItems` and records it as in transfer to
+    /// `destination`, unless it is so with the same number of images, or its
+    /// node reports none: returns whether it was added.
+    private func markInTransfer(_ item: Any, to destination: DICOMNode?, reported: Int32, into selectedItems: NSMutableArray) -> Bool {
+        let transfer = Self.transfer(of: item, to: destination)
 
-        RetrieveInTransfer.withLock { inTransfer in
+        return RetrieveInTransfer.withLock { inTransfer in
             // We only want to re-retrieve the study if they are new files
             // compared to last time... we are maybe currently in the middle of
             // a retrieve...
-            if (inTransfer[stringID] ?? 0) != reported || reported == 0 {
+            if AutoretrieveInTransfer.asks(count: reported, inTransfer: inTransfer[transfer]) {
                 selectedItems.add(item)
-                inTransfer[stringID] = reported
-            } else {
-                NSLog("Already in transfer.... We don't need to download it...")
+                inTransfer[transfer] = reported
+                return true
             }
+            NSLog("Already in transfer.... We don't need to download it...")
+            return false
+        }
+    }
+
+    /// Tells the user that `items` were not asked for: a retrieve under way, or
+    /// in line, takes them to the same place.
+    private func tellInTransfer(_ items: [Any], to destination: DICOMNode?) {
+        let here = Self.comingHere(items, to: destination)
+        let elsewhere = items.filter { Self.transfer(of: $0, to: destination).destination != nil }
+        let title = NSLocalizedString("DICOM Query & Retrieve", comment: "")
+        if !here.isEmpty {
+            DCMTKQueryNode.postNotice(title, ([NSLocalizedString(
+                "Already being retrieved to this computer, or waiting in the queue, and not asked for again:",
+                comment: "Query & Retrieve, notice: a retrieve asked for twice; the names of the studies follow")] + Self.listed(here)).joined(separator: "\n"))
+        }
+        if let destination, !elsewhere.isEmpty {
+            DCMTKQueryNode.postNotice(title, ([String(format: NSLocalizedString(
+                "Already being retrieved to %@, or waiting in the queue, and not asked for again:",
+                comment: "Query & Retrieve, notice: a retrieve to another node asked for twice: the name of the node; the names of the studies follow"),
+                Self.name(ofDestination: destination))] + Self.listed(elsewhere)).joined(separator: "\n"))
+        }
+    }
+
+    /// The lines of a notice that name `items`.
+    private nonisolated static func listed(_ items: [Any]) -> [String] {
+        items.compactMap { $0 as? DCMTKQueryNode }.map { node in
+            "\u{2022} " + [node.name()?.replacingOccurrences(of: "^", with: " "), node.theDescription()]
+                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
         }
     }
 
     @IBAction @objc(retrieveAndView:)
     public func retrieveAndView(_ sender: Any?) {
-        if QueryController.progressiveRetrieveViewingEnabled() {
+        // Refused during a rebuild, with no database to look in: a viewing
+        // begun for it said "interrupted" over a study that is whole here.
+        let hasDatabase = processGraph.browserDatabase != nil
+        if hasDatabase && QueryController.progressiveRetrieveViewingEnabled() {
             let now = Date.timeIntervalSinceReferenceDate
             for row in outlineView.selectedRowIndexes {
                 let item = outlineView.item(atRow: row)
@@ -266,7 +454,7 @@ extension QueryController {
             }
         }
         retrieve(self, onlyIfNotAvailable: true, forViewing: true)
-        view(self)
+        if hasDatabase { view(self) }
     }
 
     @IBAction @objc(retrieveAndViewClick:)
@@ -319,6 +507,8 @@ extension QueryController {
         let study = series.studyInstanceUID() ?? "", endpoint = series.inventoryEndpoint()
         guard !study.isEmpty, !(series.uid() ?? "").isEmpty else { return false }
         guard RetrievePlan.prioritize(series: series.uid() ?? "", study: study, endpoint: endpoint) else { return false }
+        // Kept to end its viewing: without progressive viewing it has none.
+        guard progressiveRetrieveViewingEnabled() else { return true }
         let taken = seriesTakenByRunningRetrieve
         taken.lock.lock()
         defer { taken.lock.unlock() }
@@ -340,15 +530,42 @@ extension QueryController {
         return series
     }
 
+    /// The series given to a retrieve of `study` that has ended.
+    private nonisolated static func seriesTakenByEndedRetrieve(ofStudy study: String) -> [Any] {
+        let taken = seriesTakenByRunningRetrieve
+        taken.lock.lock()
+        defer { taken.lock.unlock() }
+        // Another retrieve of the study may go on: its series end with it.
+        let ended = taken.series.filter { key, series in
+            guard let endpoint = (series.first as? DCMTKSeriesQueryNode)?.inventoryEndpoint() else { return false }
+            return key == runningRetrieveKey(endpoint, study) && !RetrievePlan.isRunning(study: study, endpoint: endpoint)
+        }
+        for key in ended.keys { taken.series[key] = nil }
+        // Not flatMap: to an array of Any it would give the lists, not the series.
+        let series: [AnyObject] = Array(ended.values.joined())
+        return series
+    }
+
+    /// A retrieve that no window asked for (PACS On-Demand, a link, XML-RPC,
+    /// the web portal, a plug-in) has ended, and what it received was judged:
+    /// the viewings of the series given to it end with it, as they do with a
+    /// retrieve of the window. Posted on the thread of that retrieve.
+    @objc(studyTransferDidFinish:)
+    nonisolated func studyTransferDidFinish(_ notification: Notification) {
+        guard let study = notification.object as? String else { return }
+        let ended = QueryController.seriesTakenByEndedRetrieve(ofStudy: study)
+        if !ended.isEmpty { settleRetrieveViewing(forItems: ended, cancelled: Thread.current.isCancelled) }
+    }
+
     // MARK: The retrieve threads
 
     /// A retrieve that ends, however it ends, is no longer in transfer: an
     /// entry left in transfer made every later retrieve of the study stop at
     /// "Already in transfer", without a word.
-    nonisolated func forgetRetrieveInTransfer(_ items: [Any]!) {
+    nonisolated func forgetRetrieveInTransfer(_ items: [Any]!, to destination: DICOMNode?) {
         RetrieveInTransfer.withLock { inTransfer in
             for item in items ?? [] {
-                inTransfer[QueryController.stringID(forStudy: item)] = nil
+                inTransfer[Self.transfer(of: item, to: destination)] = nil
             }
         }
     }
@@ -365,8 +582,9 @@ extension QueryController {
     /// that are not in the database, when it lists them (the missing ones
     /// with DICOMweb and WADO; with C-MOVE and C-GET at the IMAGE level, one
     /// request per series, none for a series that is complete). A node that
-    /// does not list its instances is asked for the study again.
-    nonisolated func performQueuedRetrieve(_ items: [Any], ticket: RetrieveQueue.Ticket, status: String) {
+    /// does not list its instances is asked for the study again. Every turn
+    /// sends to `destination`, the one the menu showed when it was asked for.
+    nonisolated func performQueuedRetrieve(_ items: [Any], to destination: DICOMNode?, ticket: RetrieveQueue.Ticket, status: String) {
         autoreleasepool {
             let queue = RetrieveQueue.shared
             let turns = RetrieveQueue.Turns(items)
@@ -379,7 +597,7 @@ extension QueryController {
             // What the items are in transfer with, to stay so while they wait
             // to resume: the end of a transfer forgets it.
             let inTransfer = RetrieveInTransfer.withLock { counts in
-                items.map { counts[QueryController.stringID(forStudy: $0)] }
+                items.map { counts[Self.transfer(of: $0, to: destination)] }
             }
             let retrieve = Thread.current
             while true {
@@ -390,8 +608,7 @@ extension QueryController {
                     Thread.current.status = interrupted ? RetrieveQueueActivity.resumingStatus(status, position: position)
                         : RetrieveQueueActivity.waitingStatus(status, position: position)
                 }) else {
-                    forgetRetrieveInTransfer(turns.remaining)
-                    settleRetrieveViewing(forItems: items, cancelled: true)
+                    forgetRetrieveInTransfer(turns.remaining, to: destination)
                     break
                 }
                 Thread.current.status = status
@@ -418,16 +635,22 @@ extension QueryController {
                     retrieve.progress = transfer.progress
                     retrieve.progressDetails = transfer.progressDetails
                 }, resumes: { !turns.remaining.isEmpty }) {
-                    self.performRetrieve(handed.items, turns: turns, getRefusals: getRefusals)
+                    self.performRetrieve(handed.items, to: destination, turns: turns, getRefusals: getRefusals)
                 }
                 for (item, value) in zip(items, shown) { (item as? DCMTKQueryNode)?.setShowErrorMessage(value) }
                 guard back else { break }
                 RetrieveInTransfer.withLock { counts in
                     for (item, count) in zip(items, inTransfer) where !turns.hasEnded(item as AnyObject) {
-                        counts[QueryController.stringID(forStudy: item)] = count
+                        counts[Self.transfer(of: item, to: destination)] = count
                     }
                 }
             }
+            // The viewings end here, once, and not with each turn: one that
+            // yielded is still to bring what they wait for, and the series
+            // given to it end with their study. What had ended was not
+            // interrupted by the stop of the rest.
+            settleRetrieveViewing(forItems: Self.comingHere(items, to: destination).filter { turns.hasEnded($0 as AnyObject) }, cancelled: false)
+            settleRetrieveViewing(forItems: Self.comingHere(turns.remaining, to: destination), cancelled: true)
             queue.finish(ticket)
         }
     }
@@ -435,35 +658,83 @@ extension QueryController {
     /// One turn of a queued retrieve, on the thread of its transfer: `turns`
     /// knows what the turns before it ended, which is not asked for again,
     /// and `getRefusals` which nodes refused a C-GET in every form in them.
-    nonisolated func performRetrieve(_ array: [Any], turns: RetrieveQueue.Turns, getRefusals: GetBatchRefusal) {
-        guard workerGraph?.browserDatabase != nil else { // During DB rebuild
-            return
-        }
-
+    nonisolated func performRetrieve(_ array: [Any], to destination: DICOMNode?, turns: RetrieveQueue.Turns, getRefusals: GetBatchRefusal) {
         autoreleasepool {
-            performRetrieveOnThisThread(array, turns: turns, getRefusals: getRefusals)
+            performRetrieveOnThisThread(array, to: destination, turns: turns, getRefusals: getRefusals)
         }
     }
 
     /// Retrieves `array` on the calling worker thread, in the order of the
-    /// window's nodes, to this computer or to the node chosen in the retrieve
-    /// menu.
+    /// window's nodes, to this computer or to the node chosen now in the
+    /// retrieve menu.
     @objc(performRetrieve:)
     public nonisolated func performRetrieve(_ array: [Any]!) {
-        guard workerGraph?.browserDatabase != nil else { // During DB rebuild
-            return
-        }
+        performRetrieve(array ?? [], to: windowState.sendToNode)
+    }
 
+    /// The same to `destination`, nil for this computer, whatever the menu
+    /// shows meanwhile.
+    nonisolated func performRetrieve(_ array: [Any], to destination: DICOMNode?) {
         autoreleasepool {
-            performRetrieveOnThisThread(array ?? [], turns: nil, getRefusals: nil)
+            performRetrieveOnThisThread(array, to: destination, turns: nil, getRefusals: nil)
         }
     }
 
-    private nonisolated func performRetrieveOnThisThread(_ given: [Any], turns: RetrieveQueue.Turns?, getRefusals batchRefusals: GetBatchRefusal?) {
-        // A retrieve the user renamed in Activity keeps its name.
-        let ticket = RetrieveQueue.ticket(of: Thread.current)
-        let label = ticket.flatMap { RetrieveQueue.shared.label(of: $0) }
-        Thread.current.name = (label ?? "").isEmpty ? NSLocalizedString("Retrieving images...", comment: "") : label
+    /// The one way out of a retrieve, whether or not it asked a node for
+    /// anything: its items leave the transfer, and what was opened to view
+    /// them learns how it ended. A refusal that returned by itself left them
+    /// in transfer, and a viewing that waited for ever. The viewings of a
+    /// queued retrieve (`turns`) end once its last turn has.
+    private nonisolated func performRetrieveOnThisThread(_ given: [Any], to destination: DICOMNode?, turns: RetrieveQueue.Turns?, getRefusals: GetBatchRefusal?) {
+        // What an earlier turn ended is not refused, nor told as lost.
+        // The destination of a retrieve of the queue was there when it was
+        // asked for, and stays the one it goes to.
+        let refused = turns == nil && isGone(destination, for: given) || refusesRetrieve(turns?.remaining ?? given, to: destination)
+        if !refused {
+            askNodes(for: given, to: destination, turns: turns, getRefusals: getRefusals)
+        }
+
+        forgetRetrieveInTransfer(given, to: destination)
+        guard turns == nil else { return }
+
+        // Whatever was opened for viewing now learns how the transfer ended.
+        // Opening the viewer never meant success; the peer's counters and the
+        // confirmed inventory decide, on the main thread where the state is
+        // read.
+        settleRetrieveViewing(forItems: Self.comingHere(given, to: destination), cancelled: refused || Thread.current.isCancelled)
+        if refused { stopLookingForImages(of: given) }
+    }
+
+    /// What a retrieve asked for, or whose turn comes, during a rebuild says.
+    private nonisolated static var databaseBeingRebuilt: String {
+        NSLocalizedString("The database is being rebuilt, and nothing was retrieved. Retrieve again once the rebuild has ended.",
+                          comment: "Query & Retrieve, a retrieve asked for while the database is rebuilt")
+    }
+
+    /// Whether the node to send to left Locations. The user is told, but of a
+    /// retrieve that tells no failure, as an automatic one.
+    private nonisolated func isGone(_ destination: DICOMNode?, for given: [Any]) -> Bool {
+        guard let destination, !Self.isAvailable(destination) else { return false }
+        NSLog("Retrieve: the destination is no longer a node, nothing asked for")
+        if given.contains(where: { ($0 as? DCMTKQueryNode)?.showErrorMessage() == true }) { Self.tellUnavailable(destination) }
+        return true
+    }
+
+    /// Whether nothing can be asked for: the database is being rebuilt, or
+    /// every node of the retrieve needs the listener, which is off. One that
+    /// sends to another node does not: that one receives. The user is told, but
+    /// of a retrieve that tells no failure.
+    private nonisolated func refusesRetrieve(_ given: [Any], to destination: DICOMNode?) -> Bool {
+        guard workerGraph?.browserDatabase != nil else { // During DB rebuild
+            NSLog("----- retrieve: nothing asked for, the database is being rebuilt")
+            let lost = given.compactMap { $0 as? DCMTKQueryNode }.filter { $0.showErrorMessage() }
+            if !lost.isEmpty {
+                DCMTKQueryNode.performSelector(onMainThread: #selector(DCMTKQueryNode.errorMessage(_:)), with:
+                    [NSLocalizedString("Retrieve Failed", comment: ""), ([Self.databaseBeingRebuilt] + Self.listed(lost)).joined(separator: "\n"),
+                     NSLocalizedString("OK", comment: "")] as NSArray, waitUntilDone: false)
+            }
+            return true
+        }
 
         // This used to refuse every retrieval whenever the listener was off,
         // and to return in silence. A WADO retrieval is a C-FIND and then plain
@@ -475,16 +746,33 @@ extension QueryController {
             let parameters = (item as? DCMTKQueryNode)?.extraParameters() as? [String: Any] ?? [:]
             return NSNumber(value: RetrieveListenerRequirement.retrieveMode(forServer: parameters))
         }
-        if workerGraph?.dicomListener.isListening == false &&
-            RetrieveListenerRequirement.listenerRequired(forEveryRetrieveMode: retrieveModes) {
-            NSLog("----- isStoreSCPRunning == NO, and every node in this retrieve needs the listener")
-            DCMTKQueryNode.performSelector(onMainThread: #selector(DCMTKQueryNode.errorMessage(_:)), with:
-                [NSLocalizedString("Retrieve Failed", comment: ""),
-                 NSLocalizedString("These nodes retrieve with C-MOVE, which requires the DICOM Listener. Activate it in Preferences - Listener, or use C-GET or WADO.", comment: ""),
-                 NSLocalizedString("OK", comment: "")] as NSArray, waitUntilDone: false)
-            forgetRetrieveInTransfer(given)
-            return
+        // This computer may be among the nodes too: its listener is the one off.
+        let title = destination?.aeTitle, elsewhere = title == UserDefaults.defaultAETitle() ? nil : title
+        guard workerGraph?.dicomListener.isListening == false &&
+            RetrieveListenerRequirement.listenerRequired(forEveryRetrieveMode: retrieveModes, moveDestination: elsewhere) else { return false }
+        NSLog("----- isStoreSCPRunning == NO, and every node in this retrieve needs the listener")
+        DCMTKQueryNode.performSelector(onMainThread: #selector(DCMTKQueryNode.errorMessage(_:)), with:
+            [NSLocalizedString("Retrieve Failed", comment: ""),
+             NSLocalizedString("These nodes retrieve with C-MOVE, which requires the DICOM Listener. Activate it in Preferences - Listener, or use C-GET or WADO.", comment: ""),
+             NSLocalizedString("OK", comment: "")] as NSArray, waitUntilDone: false)
+        return true
+    }
+
+    /// Nothing of `items` is on its way: no try to open them stays scheduled.
+    private nonisolated func stopLookingForImages(of items: [Any]) {
+        let handed = QueryAnswers(items: items)
+        DispatchQueue.main.async {
+            for item in handed.items { self.deferredCalls.cancel(Self.checkAndViewName(item)) }
         }
+    }
+
+    /// Asks the nodes for `given`, one after the other, to send it to
+    /// `destination`, nil for this computer.
+    private nonisolated func askNodes(for given: [Any], to destination: DICOMNode?, turns: RetrieveQueue.Turns?, getRefusals batchRefusals: GetBatchRefusal?) {
+        // A retrieve the user renamed in Activity keeps its name.
+        let ticket = RetrieveQueue.ticket(of: Thread.current)
+        let label = ticket.flatMap { RetrieveQueue.shared.label(of: $0) }
+        Thread.current.name = (label ?? "").isEmpty ? NSLocalizedString("Retrieving images...", comment: "") : label
 
         let moveArray = NSMutableArray()
 
@@ -533,35 +821,21 @@ extension QueryController {
 
                     dictionary["moveDestination"] = UserDefaults.defaultAETitle()
 
-                    // The C-MOVE destination chosen in the window, after
-                    // "This Computer" and the separator.
-                    var destination: DICOMNode?
-
-                    if state.sendToIndex != 0 {
-                        let index = state.sendToIndex - 2
-                        let nodes = DICOMNodeService.dicomNodes(sendOnly: false, queryRetrieveOnly: false)
-                        // A node removed since the menu was built: the retrieve
-                        // stops, as the range exception of the former list did.
-                        guard nodes.indices.contains(index) else {
-                            NSLog("Retrieve: the destination %ld is no longer a node", index)
-                            return
-                        }
-
-                        destination = nodes[index]
-
-                        dictionary["moveDestination"] = destination?[DICOMNode.Key.aeTitle]?.object
+                    // The C-MOVE destination chosen when it was asked for.
+                    if let destination {
+                        dictionary["moveDestination"] = destination[DICOMNode.Key.aeTitle]?.object
 
                         allowNonCMOVE = false
                     }
 
-                    if Int32(truncatingIfNeeded: destination?.port ?? 0) == QueryController.int32(dictionary.value(forKey: "port")) &&
-                        destination?.address != nil &&
-                        destination?.address == (dictionary.value(forKey: "hostname") as? String) {
+                    if let destination, Self.isSource(destination, of: object) {
+                        // The window told so when it was asked for there.
                         NSLog("move source == move destination -> Do Nothing")
                         turns?.markEnded(object)
                     } else {
                         let d = NSMutableDictionary()
                         d["query"] = object
+                        d[DCMTKQueryNode.settlesViewingKey] = true
                         d["retrieveMode"] = dictionary.object(forKey: "retrieveMode")
 
                         if type(of: object) == DCMTKSeriesQueryNode.self, let study = self.studyOfSeries(object) {
@@ -615,7 +889,7 @@ extension QueryController {
                         object.lastRetrieveMissing = -1
                         object.countOfSuboperations = 0
                         object.countOfSuccessfulSuboperations = 0
-                        RetrieveInTransfer.withLock { $0[QueryController.stringID(forStudy: object)] = nil }
+                        self.forgetRetrieveInTransfer([object], to: destination)
                         turns?.markEnded(object)
                         i += 1
                         Thread.current.progress = CGFloat(Float(i) / Float(moveArray.count))
@@ -650,9 +924,10 @@ extension QueryController {
                         }
                     }
 
-                    Thread.current.status = status?.replacingOccurrences(of: "^", with: " ")
+                    Thread.current.status = status.map { Self.status($0.replacingOccurrences(of: "^", with: " "), to: Self.comesOnlyHere(object) ? nil : destination) }
 
                     object.getBatchRefusal = getRefusals
+                    object.refusedCredentials = getRefusals?.credentials
                     do {
                         try HorosObjCException.perform {
                             if HorosDICOMGlobalAbortRequested() == 0 {
@@ -669,10 +944,11 @@ extension QueryController {
                         QueryController.log(error, "-[QueryController performRetrieve:]")
                     }
                     object.getBatchRefusal = nil
+                    object.refusedCredentials = nil
                     // The one the node refused in every form.
                     if byGet { getRefusals?.leave(ObjectIdentifier(object), to: getNode) }
 
-                    RetrieveInTransfer.withLock { $0[QueryController.stringID(forStudy: object)] = nil }
+                    self.forgetRetrieveInTransfer([object], to: destination)
                     // A transfer cancelled, to yield or by the user, has not ended.
                     if !Thread.current.isCancelled { turns?.markEnded(object) }
 
@@ -742,14 +1018,6 @@ extension QueryController {
         } catch {
             QueryController.log(error, "-[QueryController performRetrieve:]")
         }
-
-        forgetRetrieveInTransfer(array)
-
-        // Whatever was opened for viewing now learns how the transfer ended.
-        // Opening the viewer never meant success; the peer's counters and the
-        // confirmed inventory decide, on the main thread where the state is
-        // read.
-        settleRetrieveViewing(forItems: array, cancelled: Thread.current.isCancelled)
     }
 
     /// The study a series row was listed under: the outline's parent on the
@@ -813,6 +1081,15 @@ extension QueryController {
             if let inventory, inventory.inventoryConfirmed {
                 expected = inventory.scopeExpectedCount
                 failed = max(failed, inventory.rejectedUIDs.count)
+                if DICOMwebSources.isDICOMwebServer(node.extraParameters()) && inventory.excludedSeries.isEmpty
+                    && inventory.reportedCount > inventory.localCountWithVersions {
+                    // It holds more than it listed, and than is here.
+                    expected = max(expected, inventory.reportedCount)
+                } else if !inventory.needsAttention && inventory.receivedAwaitingImportCount == 0 {
+                    // All is here but what the node was known not to send: no
+                    // loss. What it failed to send for the first time is one.
+                    (expected, failed) = (inventory.scopeImportedCount, 0)
+                }
             }
             let fallback: Int
             if (inventory?.excludedSeries.count ?? 0) > 0 {
@@ -949,7 +1226,9 @@ extension QueryController {
     }
 
     /// Opens the item once its first image is here, trying again every second
-    /// while it is pending (or twenty times, without progressive viewing).
+    /// while it is pending (or twenty times, without progressive viewing). It
+    /// is looked for in the local database whatever database the window shows,
+    /// which comes back to the local one, closing its viewers, only to open it.
     @objc(checkAndView:)
     func checkAndView(_ item: Any?) {
         guard window?.isVisible == true else { return }
@@ -963,34 +1242,54 @@ extension QueryController {
 
         let db = DicomDatabase.activeLocal()
         let browser = processGraph.currentBrowser
-        browser?.database = db
         DatabaseIngest.process.requestImport(of: db)
 
-        guard let context = db?.managedObjectContext else { return }
+        var hidden = false
+        func look() {
+            guard let context = db?.managedObjectContext else { return }
 
-        N2ManagedObjectContextPerformAndWait(context) {
-            MainActor.assumeIsolated {
-                self.checkAndView(item, in: context, database: db, browser: browser)
+            N2ManagedObjectContextPerformAndWait(context) {
+                MainActor.assumeIsolated {
+                    hidden = self.checkAndView(item, in: context, database: db, browser: browser)
+                }
             }
+        }
+        look()
+        if hidden {
+            // Showing it gives the database another context: looked for again.
+            browser?.database = db
+            look()
         }
     }
 
-    private func checkAndView(_ item: Any?, in context: NSManagedObjectContext, database db: DicomDatabase?, browser: BrowserController?) {
+    /// Whether an image of the item is here, in a database the window does not
+    /// show: nothing is then opened, nor another try scheduled.
+    private func checkAndView(_ item: Any?, in context: NSManagedObjectContext, database db: DicomDatabase?, browser: BrowserController?) -> Bool {
+        var hidden = false
         do {
             try HorosObjCException.perform {
                 var success = false
                 let node = item as AnyObject?
+                // The local copies, when all are under another patient than the row's.
+                var anothers: [DicomStudy] = []
 
                 if let node, type(of: node) == DCMTKStudyQueryNode.self {
                     let request = NSFetchRequest<NSFetchRequestResult>(entityName: "Study")
                     request.predicate = NSPredicate(format: "(studyInstanceUID == %@)", argumentArray: [node.value(forKey: "uid") as Any])
 
-                    let studyArray = (try? context.fetch(request)) ?? []
-                    if let study = studyArray.first as? NSManagedObject, let browser {
+                    let copies = ((try? context.fetch(request)) ?? []).compactMap { $0 as? DicomStudy }
+                    // A copy under another patient than the row's is not what was asked for.
+                    let own = (item as? DCMTKQueryNode)?.ownCopy(among: copies)
+                    if own == nil { anothers = copies }
+                    if let study = own, let browser {
                         let seriesArray = browser.childrenArray(study) ?? []
 
-                        if let series = seriesArray.first as AnyObject? {
-                            let image = (series.value(forKey: "images") as? NSSet)?.anyObject() as? DicomImage
+                        if let series = seriesArray.first as AnyObject?, let image = (series.value(forKey: "images") as? NSSet)?.anyObject() as? DicomImage,
+                           browser.database != nil { // Not during its rebuild
+                            if browser.database !== db {
+                                hidden = true
+                                return
+                            }
                             if !browser.findAndSelectFile(nil, image: image, shouldExpand: false) {
                                 browser.showEntireDatabase()
                                 // The server mode hides the browser and stops rebuilding its
@@ -1018,11 +1317,21 @@ extension QueryController {
                     let request = NSFetchRequest<NSFetchRequestResult>(entityName: "Series")
                     request.predicate = predicate
 
-                    let seriesArray = (try? context.fetch(request)) ?? []
-                    if let series = seriesArray.first as? NSManagedObject, let browser {
+                    let seriesArray = ((try? context.fetch(request)) ?? []).compactMap { $0 as? DicomSeries }
+                    let copies = seriesArray.compactMap(\.study)
+                    let own = (item as? DCMTKQueryNode)?.ownCopy(among: copies)
+                    if own == nil { anothers = copies }
+                    if let own, let series = seriesArray.first(where: { $0.study === own }), let browser,
+                       let images = browser.childrenArray(series), !images.isEmpty, browser.database != nil {
+                        if browser.database !== db {
+                            hidden = true
+                            return
+                        }
                         NSLog("%d local series", Int32(seriesArray.count))
 
-                        browser.openViewer(fromImages: [browser.childrenArray(series) as Any], movie: false, viewer: nil, keyImagesOnly: false)
+                        browser.viewerOpener.asOneCommand {
+                            browser.openViewer(fromImages: [images], movie: false, viewer: nil, keyImagesOnly: false)
+                        }
 
                         if self.preferences[ViewerPreferences.autoTiling] {
                             NSApp.sendAction(#selector(AppController.tileWindows(_:)), to: nil, from: self)
@@ -1038,15 +1347,26 @@ extension QueryController {
                     }
                 }
 
-                if !success {
+                // The corrected study may be on its way while the item is in
+                // transfer, however long that takes. Once it has ended, what
+                // came under another patient ends the viewing, and is told.
+                let arriving = !anothers.isEmpty && RetrieveInTransfer.withLock { $0[Self.transfer(of: item, to: nil)] } != nil
+                if !anothers.isEmpty && !arriving
+                    && (item as? DCMTKQueryNode)?.tellStudySentAsAnothers(copies: anothers.map { StudyPatientIdentity($0) }) == true {
+                    self.removePendingRetrieveAndViewItem(item)
+                    self.deferredCalls.cancel(Self.checkAndViewName(item))
+                } else if !success {
                     DatabaseIngest.process.requestImport(of: db)
 
                     let stillPending = QueryController.progressiveRetrieveViewingEnabled() &&
                         RetrieveViewing.shared.isPending(studyUID: QueryController.viewingStudyUID(item), seriesUID: QueryController.viewingSeriesUID(item))
                     let tries = self.checkAndViewTry
                     self.checkAndViewTry -= 1
-                    if (tries > 0 || stillPending) && self.sendToPopup.indexOfSelectedItem == 0 {
-                        self.deferredCalls.perform(Self.checkAndViewName(item), after: 1.0) { [weak self] in self?.checkAndView(item) }
+                    if (tries > 0 || stillPending || arriving) && self.sendToPopup.indexOfSelectedItem == 0 {
+                        self.deferredCalls.perform(Self.checkAndViewName(item), after: 1.0) { [weak self] in
+                            if arriving, let self { self.checkAndViewTry = max(self.checkAndViewTry, 0) }
+                            self?.checkAndView(item)
+                        }
                     }
                 } else {
                     // The viewer is open. A retry scheduled before (by -view:,
@@ -1059,6 +1379,7 @@ extension QueryController {
         } catch {
             QueryController.log(error, "-[QueryController checkAndView:]")
         }
+        return hidden
     }
 
     @IBAction @objc(view:)
@@ -1067,6 +1388,7 @@ extension QueryController {
 
         checkAndViewTry = 20
         if let item {
+            (item as? DCMTKQueryNode)?.forgetStudySentAsAnothersTold()
             checkAndView(item)
         }
     }

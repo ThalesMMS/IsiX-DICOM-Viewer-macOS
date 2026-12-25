@@ -13,7 +13,7 @@
   "configuration_script": "Horos/Scripts/DCMTK/CMake.sh",
   "compiled_library": {
     "source": "Horos/Scripts/external-sources.json",
-    "implementation_class_uid": "1.2.276.0.7230010.3.0.3.7.0",
+    "implementation_class_uid": "1.2.276.0.7230010.3.0.3.7.1",
     "cget_scu": "Horos/Sources/Adapters/DCMTK/IsiXDCMTKGetUser.mm",
     "upstream_unpatched": true,
     "equivalent_to_pin": true,

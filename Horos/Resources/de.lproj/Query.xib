@@ -1464,7 +1464,7 @@
                             </connections>
                         </segmentedControl>
                     </toolbarItem>
-                    <toolbarItem implicitItemIdentifier="49D15368-6723-47A7-8F90-2CD6E81BC31D" label="Löschen" paletteLabel="Delete" image="NSRemoveTemplate" id="1114">
+                    <toolbarItem implicitItemIdentifier="49D15368-6723-47A7-8F90-2CD6E81BC31D" label="Löschen" paletteLabel="Löschen" image="NSRemoveTemplate" id="1114">
                         <nil key="toolTip"/>
                         <size key="minSize" width="40" height="25"/>
                         <size key="maxSize" width="40" height="25"/>
@@ -1481,7 +1481,7 @@
                             <binding destination="-2" name="enabled" keyPath="self.isUnlocked" id="1172"/>
                         </connections>
                     </toolbarItem>
-                    <toolbarItem implicitItemIdentifier="EDE26A27-4F8F-44D6-90DF-4D7D43114E1B" label="Erstellen" paletteLabel="Create" image="NSAddTemplate" id="1122">
+                    <toolbarItem implicitItemIdentifier="EDE26A27-4F8F-44D6-90DF-4D7D43114E1B" label="Erstellen" paletteLabel="Erstellen" image="NSAddTemplate" id="1122">
                         <nil key="toolTip"/>
                         <size key="minSize" width="40" height="25"/>
                         <size key="maxSize" width="40" height="25"/>
@@ -1498,7 +1498,7 @@
                             <binding destination="-2" name="enabled" keyPath="self.isUnlocked" id="1173"/>
                         </connections>
                     </toolbarItem>
-                    <toolbarItem implicitItemIdentifier="A9FB2C16-102A-4508-B57E-3A3E5D2040DD" label="Authentifizierung" paletteLabel="Authentication" image="NSLockUnlockedTemplate" id="1103">
+                    <toolbarItem implicitItemIdentifier="A9FB2C16-102A-4508-B57E-3A3E5D2040DD" label="Authentifizierung" paletteLabel="Authentifizierung" image="NSLockUnlockedTemplate" id="1103">
                         <nil key="toolTip"/>
                         <size key="minSize" width="40" height="25"/>
                         <size key="maxSize" width="40" height="25"/>
@@ -1517,7 +1517,7 @@
                             <action selector="lockAutoQRWindow:" target="-2" id="1121"/>
                         </connections>
                     </toolbarItem>
-                    <toolbarItem implicitItemIdentifier="BE0D9FAA-22E1-4631-9644-AEE8E82702C6" label="Instanzliste" paletteLabel="Instances List" id="1165" userLabel="Toolbar Item - Instances List">
+                    <toolbarItem implicitItemIdentifier="BE0D9FAA-22E1-4631-9644-AEE8E82702C6" label="Instanzliste" paletteLabel="Instanzliste" id="1165" userLabel="Toolbar Item - Instances List">
                         <nil key="toolTip"/>
                         <size key="minSize" width="100" height="25"/>
                         <size key="maxSize" width="212" height="25"/>

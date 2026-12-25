@@ -28,6 +28,7 @@
 	<array>
 		<string>database.read</string>
 		<string>database.import</string>
+		<string>database.identity</string>
 	</array>
 </dict>
 </plist>

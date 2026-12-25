@@ -42,6 +42,7 @@ import PreferencePanes
 import IsiXDICOMFile
 import IsiXDatabase
 import IsiXPreferences
+import IsiXStorage
 
 /// The Database preference pane.
 ///
@@ -75,6 +76,9 @@ public final class OSIDatabasePreferencePanePref: NSPreferencePane {
     @IBOutlet var olderType: NSMatrix?
     @IBOutlet var olderThanProduced: NSPopUpButton?
     @IBOutlet var olderThanOpened: NSPopUpButton?
+    /// The local databases besides the default one, each checked while the
+    /// rules apply to it too. Its title names those checked.
+    @IBOutlet var cleanupScope: NSPopUpButton?
 
     @IBOutlet var mainWindow: NSWindow?
 
@@ -100,12 +104,22 @@ public final class OSIDatabasePreferencePanePref: NSPreferencePane {
     /// Bound in the xib. Setting it stores the comment field auto-fill writes.
     @objc public dynamic var currentCommentsField: Int32 = 0 {
         didSet {
-            if currentCommentsField == 1 { UserDefaults.standard.set("comment", forKey: "commentFieldForAutoFill") }
-            if currentCommentsField == 2 { UserDefaults.standard.set("comment2", forKey: "commentFieldForAutoFill") }
-            if currentCommentsField == 3 { UserDefaults.standard.set("comment3", forKey: "commentFieldForAutoFill") }
-            if currentCommentsField == 4 { UserDefaults.standard.set("comment4", forKey: "commentFieldForAutoFill") }
+            let fields = Self.commentFields, index = Int(currentCommentsField) - 1
+            // Not when it is only shown: nothing is written then.
+            guard fields.indices.contains(index), fields[index] != UserDefaults.standard[DatabasePreferences.commentFieldForAutoFill] else { return }
+            UserDefaults.standard.set(fields[index], for: DatabasePreferences.commentFieldForAutoFill)
         }
     }
+
+    /// The comment fields auto-fill may write, in the order of the menu.
+    private static let commentFields = ["comment", "comment2", "comment3", "comment4"]
+
+    /// The rules of the automatic cleanup as the pane showed them when it read
+    /// them or stored them last; what differs was changed here.
+    private var cleaningAsShown: [String: NSObject] = [:]
+
+    /// The fields of the patient's identifier as the pane showed them.
+    private var patientUIDFieldsAsShown: [String: Bool] = [:]
 
     // Atomic in the former header; bound in the xib and written by the pane,
     // so dynamic for the bindings to see the pane's own changes.
@@ -333,40 +347,27 @@ public final class OSIDatabasePreferencePanePref: NSPreferencePane {
     }
 
     private func willUnselectOnMainActor() {
-        var recompute = false
-
         if newUsePatientBirthDateForUID == false && newUsePatientNameForUID == false && newUsePatientIDForUID == false {
             _ = runAlertPanel(.critical, NSLocalizedString("Patient UID", comment: ""), NSLocalizedString("At least one parameter has to be selected to generate a valid Patient UID. Patient ID will be used.", comment: ""), NSLocalizedString("OK", comment: ""))
 
             newUsePatientIDForUID = true
         }
 
-        if newUsePatientBirthDateForUID != UserDefaults.standard.bool(forKey: "UsePatientBirthDateForUID") {
-            recompute = true
-        }
+        // Only what was changed here: the others may have been loaded or
+        // synchronized while the pane was open.
+        let changed = patientUIDFields.filter { $0.value != patientUIDFieldsAsShown[$0.key] }
 
-        if newUsePatientNameForUID != UserDefaults.standard.bool(forKey: "UsePatientNameForUID") {
-            recompute = true
-        }
-
-        if newUsePatientIDForUID != UserDefaults.standard.bool(forKey: "UsePatientIDForUID") {
-            recompute = true
-        }
-
-        if recompute {
-            UserDefaults.standard.set(newUsePatientBirthDateForUID, forKey: "UsePatientBirthDateForUID")
-            UserDefaults.standard.set(newUsePatientNameForUID, forKey: "UsePatientNameForUID")
-            UserDefaults.standard.set(newUsePatientIDForUID, forKey: "UsePatientIDForUID")
+        if !changed.isEmpty {
+            for (key, value) in changed {
+                UserDefaults.standard.set(value, forKey: key)
+            }
+            patientUIDFieldsAsShown = patientUIDFields
 
             let wait = WaitRendering(NSLocalizedString("Recomputing Patient UIDs...", comment: ""))
             wait?.showWindow(self)
             wait?.start()
 
-            DicomFile.setDefaults()
-
-            for case let d as DicomDatabase in DicomDatabase.allDatabases() ?? [] {
-                DicomDatabase.recomputePatientUIDs(in: d.managedObjectContext)
-            }
+            DatabaseStartupRepairs.followPatientUIDFields()
 
             BrowserController.currentBrowser()?.refreshDatabase(self)
 
@@ -377,11 +378,32 @@ public final class OSIDatabasePreferencePanePref: NSPreferencePane {
         _ = paneWindow?.makeFirstResponder(nil)
     }
 
+    /// The fields of the patient's identifier as the pane shows them, by preference.
+    private var patientUIDFields: [String: Bool] {
+        [DatabasePreferences.usePatientBirthDateForUID.name: newUsePatientBirthDateForUID,
+         DatabasePreferences.usePatientNameForUID.name: newUsePatientNameForUID,
+         DatabasePreferences.usePatientIDForUID.name: newUsePatientIDForUID]
+    }
+
     public override func mainViewDidLoad() {
         assumeMainActor(self) { $0.mainViewDidLoadOnMainActor() }
     }
 
     private func mainViewDidLoadOnMainActor() {
+        buildPluginsMenu()
+        cleanupScope?.menu?.delegate = self
+        showPreferences()
+        addStudyNameIconChoice()
+    }
+
+    public override func willSelect() {
+        assumeMainActor(self) { $0.showPreferences() }
+    }
+
+    /// Shows the preferences the nib does not bind. The pane is made once for
+    /// the whole run, and they may be loaded, reset or synchronized meanwhile:
+    /// it reads them each time it is shown.
+    private func showPreferences() {
         let defaults = UserDefaults.standard
 
         //setup GUI
@@ -391,19 +413,17 @@ public final class OSIDatabasePreferencePanePref: NSPreferencePane {
         locationMatrix?.selectCell(withTag: locationValue)
         let locationPath = defaults.string(forKey: "DEFAULT_DATABASELOCATIONURL") ?? ""
         locationPathField?.url = locationPath.isEmpty ? nil : URL(fileURLWithPath: locationPath)
+        showPendingLocation(reopening(for: defaults[DatabasePreferences.defaultLocation]) != nil)
 
         seriesOrderMatrix?.selectCell(withTag: defaults.integer(forKey: "SERIESORDER"))
 
         // COMMENTS
-        currentCommentsAutoFill = 0
-
-        if isEqualString(UserDefaults.standard.string(forKey: "commentFieldForAutoFill"), "comment") { currentCommentsField = 1 }
-        if isEqualString(UserDefaults.standard.string(forKey: "commentFieldForAutoFill"), "comment2") { currentCommentsField = 2 }
-        if isEqualString(UserDefaults.standard.string(forKey: "commentFieldForAutoFill"), "comment3") { currentCommentsField = 3 }
-        if isEqualString(UserDefaults.standard.string(forKey: "commentFieldForAutoFill"), "comment4") { currentCommentsField = 4 }
+        let slot = currentCommentsAutoFill
+        currentCommentsAutoFill = slot
+        currentCommentsField = defaults[DatabasePreferences.commentFieldForAutoFill]
+            .flatMap { Self.commentFields.firstIndex(of: $0) }.map { Int32($0 + 1) } ?? 0
 
         // REPORTS
-        buildPluginsMenu()
         selectSavedReportMode()
 
         // DATABASE AUTO-CLEANING
@@ -416,14 +436,21 @@ public final class OSIDatabasePreferencePanePref: NSPreferencePane {
 
         commentsDeleteText?.stringValue = defaults.string(forKey: "AUTOCLEANINGCOMMENTSTEXT") ?? ""
         commentsDeleteMatrix?.selectCell(withTag: Int(intValue(defaults.string(forKey: "AUTOCLEANINGDONTCONTAIN"))))
-        olderThanProduced?.selectItem(withTag: Int(intValue(defaults.string(forKey: "AUTOCLEANINGDATEPRODUCEDDAYS"))))
-        olderThanOpened?.selectItem(withTag: Int(intValue(defaults.string(forKey: "AUTOCLEANINGDATEOPENEDDAYS"))))
+        for (menu, days) in [(olderThanProduced, defaults[DatabasePreferences.autoCleanProducedDays]),
+                             (olderThanOpened, defaults[DatabasePreferences.autoCleanOpenedDays])] {
+            // A number of days the menu does not have shows as none, not as the choice of the last visit.
+            menu?.select(nil)
+            menu?.selectItem(withTag: Int(intValue(days)))
+        }
 
-        newUsePatientBirthDateForUID = UserDefaults.standard.bool(forKey: "UsePatientBirthDateForUID")
-        newUsePatientNameForUID = UserDefaults.standard.bool(forKey: "UsePatientNameForUID")
-        newUsePatientIDForUID = UserDefaults.standard.bool(forKey: "UsePatientIDForUID")
+        cleaningAsShown = shownCleaning
 
-        addStudyNameIconChoice()
+        newUsePatientBirthDateForUID = defaults[DatabasePreferences.usePatientBirthDateForUID]
+        newUsePatientNameForUID = defaults[DatabasePreferences.usePatientNameForUID]
+        newUsePatientIDForUID = defaults[DatabasePreferences.usePatientIDForUID]
+        patientUIDFieldsAsShown = patientUIDFields
+
+        showCleanupScope()
     }
 
     public override func didSelect() {
@@ -431,6 +458,8 @@ public final class OSIDatabasePreferencePanePref: NSPreferencePane {
     }
 
     private func didSelectOnMainActor() {
+        showCleanupScope()
+
         DICOMFieldsArray = (paneWindow?.windowController as? PreferencesWindowController)?.prepareDICOMFieldsArrays() as NSArray?
 
         guard let DICOMFieldsMenu = dicomFieldsMenu?.menu else { return }
@@ -538,24 +567,70 @@ public final class OSIDatabasePreferencePanePref: NSPreferencePane {
     }
 
     @IBAction public func databaseCleaning(_ sender: Any?) {
-        let defaults = UserDefaults.standard
-
         if (olderType?.cell(withTag: 0)?.state ?? .off) == .off && (olderType?.cell(withTag: 1)?.state ?? .off) == .off {
             older?.state = .off
         }
 
-        defaults.set(isSet(older?.state), forKey: "AUTOCLEANINGDATE")
-        defaults.set(isSet(deleteOriginal?.state), forKey: "AUTOCLEANINGDELETEORIGINAL")
+        // Only the rule that was changed: the others may have been loaded or
+        // synchronized while the pane was open.
+        let shown = shownCleaning
+        for (key, value) in shown where value != cleaningAsShown[key] {
+            UserDefaults.standard.set(value, forKey: key)
+        }
+        cleaningAsShown = shown
+    }
 
-        defaults.set(isSet(olderType?.cell(withTag: 0)?.state), forKey: "AUTOCLEANINGDATEPRODUCED")
-        defaults.set(isSet(olderType?.cell(withTag: 1)?.state), forKey: "AUTOCLEANINGDATEOPENED")
-        defaults.set(isSet(olderType?.cell(withTag: 2)?.state), forKey: "AUTOCLEANINGCOMMENTS")
+    /// The rules of the automatic cleanup as the pane shows them, by preference.
+    private var shownCleaning: [String: NSObject] {
+        func state(_ button: NSButton?) -> NSNumber { NSNumber(value: isSet(button?.state)) }
+        func state(ofType tag: Int) -> NSNumber { NSNumber(value: isSet(olderType?.cell(withTag: tag)?.state)) }
+        return [
+            DatabasePreferences.autoCleanByDate.name: state(older),
+            DatabasePreferences.autoCleanDeletesOriginals.name: state(deleteOriginal),
+            DatabasePreferences.autoCleanByDateProduced.name: state(ofType: 0),
+            DatabasePreferences.autoCleanByDateOpened.name: state(ofType: 1),
+            DatabasePreferences.autoCleanCommentFilter.name: state(ofType: 2),
+            DatabasePreferences.autoCleanCommentMode.name: NSNumber(value: commentsDeleteMatrix?.selectedCell()?.tag ?? 0),
+            DatabasePreferences.autoCleanCommentText.name: (commentsDeleteText?.stringValue ?? "") as NSString,
+            DatabasePreferences.autoCleanProducedDays.name: NSNumber(value: olderThanProduced?.selectedItem?.tag ?? 0),
+            DatabasePreferences.autoCleanOpenedDays.name: NSNumber(value: olderThanOpened?.selectedItem?.tag ?? 0),
+        ]
+    }
 
-        defaults.set(commentsDeleteMatrix?.selectedCell()?.tag ?? 0, forKey: "AUTOCLEANINGDONTCONTAIN")
-        defaults.set(commentsDeleteText?.stringValue, forKey: "AUTOCLEANINGCOMMENTSTEXT")
+    /// Fills the menu of the databases the automatic cleanup may also apply to,
+    /// from the list of local databases as it is now.
+    private func showCleanupScope() {
+        guard let menu = cleanupScope?.menu else { return }
+        let databases = AutoCleanupScope(preferences: PreferencesSource.process.preferences).otherDatabases
+            .map { (database: $0, name: FederatedSearch.displayOrigin(name: $0.name, path: $0.path)) }
+        let cleaned = databases.filter { $0.database.isCleaned }.map(\.name)
 
-        defaults.set(olderThanProduced?.selectedItem?.tag ?? 0, forKey: "AUTOCLEANINGDATEPRODUCEDDAYS")
-        defaults.set(olderThanOpened?.selectedItem?.tag ?? 0, forKey: "AUTOCLEANINGDATEOPENEDDAYS")
+        menu.removeAllItems()
+        // The first item of a pull-down menu is its title.
+        menu.addItem(NSMenuItem(title: cleaned.isEmpty ? NSLocalizedString("No other database", comment: "Settings › Database, automatic cleaning: title of the menu of the databases the rules apply to besides the default one, when none is chosen") : cleaned.joined(separator: ", "),
+                                action: nil, keyEquivalent: ""))
+        for (database, name) in databases {
+            let item = NSMenuItem(title: name, action: #selector(changeCleanupScope(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = database.path
+            item.toolTip = database.path
+            item.state = database.isCleaned ? .on : .off
+            menu.addItem(item)
+        }
+        if databases.isEmpty {
+            // The button gives an action to an item that has none, which would enable it.
+            menu.autoenablesItems = false
+            menu.addItem(NSMenuItem(title: NSLocalizedString("None", comment: ""), action: nil, keyEquivalent: ""))
+            menu.items.last?.isEnabled = false
+        }
+    }
+
+    @objc private func changeCleanupScope(_ item: NSMenuItem) {
+        guard let path = item.representedObject as? String else { return }
+        let preferences = PreferencesSource.process.preferences
+        let sources = AutoCleanupScope(preferences: preferences).sources(cleaning: path, item.state != .on)
+        preferences.set(sources, for: DatabasePreferences.localDatabaseSources)
+        showCleanupScope()
     }
 
     @IBAction public func setSeriesOrder(_ sender: Any?) {
@@ -563,37 +638,38 @@ public final class OSIDatabasePreferencePanePref: NSPreferencePane {
     }
 
     @IBAction public func setLocation(_ sender: Any?) {
-        let control = sender as? NSControl
-
-        if control?.selectedCell()?.tag == 1 {
-            if isEqualString(UserDefaults.standard.string(forKey: "DEFAULT_DATABASELOCATIONURL"), "") { setLocationURL(self) }
-
-            if !isEqualString(UserDefaults.standard.string(forKey: "DEFAULT_DATABASELOCATIONURL"), "") {
-                var isDir: ObjCBool = false
-
-                if !FileManager.default.fileExists(atPath: UserDefaults.standard.string(forKey: "DEFAULT_DATABASELOCATIONURL") ?? "", isDirectory: &isDir) {
-                    _ = runAlertPanel(.warning, "IsiX DICOM Viewer Database Location", "This location is not valid. Select another location.", "OK")
-
-                    locationMatrix?.selectCell(withTag: 0)
-                }
+        guard let mode = (sender as? NSControl)?.selectedCell()?.tag else { return }
+        var folder: String?
+        if mode == 1 {
+            let path = UserDefaults.standard.string(forKey: "DEFAULT_DATABASELOCATIONURL") ?? ""
+            guard !path.isEmpty else {
+                setLocationURL(self)
+                return
             }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
+                _ = runAlertPanel(.warning, "IsiX DICOM Viewer Database Location", "This location is not valid. Select another location.", "OK")
+                locationMatrix?.selectCell(withTag: UserDefaults.standard.integer(forKey: "DEFAULT_DATABASELOCATION"))
+                return
+            }
+            guard DatabaseFirstUse.canKeepDatabase(inFolder: path) else {
+                locationMatrix?.selectCell(withTag: UserDefaults.standard.integer(forKey: "DEFAULT_DATABASELOCATION"))
+                return
+            }
+            folder = path
         }
+        applyLocation(mode, folder: folder)
+    }
 
-        UserDefaults.standard.set(control?.selectedCell()?.tag ?? 0, forKey: "DEFAULT_DATABASELOCATION")
-
+    private func applyLocation(_ mode: Int, folder: String?) {
+        locationMatrix?.selectCell(withTag: mode)
+        ApplicationPreferencesSetup.endDocumentsStandIn()
+        UserDefaults.standard.set(mode, forKey: "DEFAULT_DATABASELOCATION")
+        UserDefaults.standard.removeObject(forKey: "ICLOUD_DRIVE_SYNC_RISK_USER_IGNORED")
         UserDefaults.standard.synchronize()
-
         (paneWindow?.windowController as? PreferencesWindowController)?.reopenDatabase()
-
         paneWindow?.makeKeyAndOrderFront(self)
-
-        // TODO - It may be appropriate to request user to restart Horos, or upon trying to set a new location warn on iCloud Sync Issue.
-        // This should be done before setting the new path
-
-        // Workaround (weak)
-        // On Horos initialization this will make Horos to check if local database folder is being synchronized over iCloud
-        UserDefaults.standard.set(nil as Any?, forKey: "ICLOUD_DRIVE_SYNC_RISK_USER_IGNORED")
-        UserDefaults.standard.synchronize()
+        locationChanged(to: DatabaseLocationSetting(mode: mode, folder: folder))
     }
 
     @IBAction public func resetDate(_ sender: Any?) {
@@ -615,51 +691,26 @@ public final class OSIDatabasePreferencePanePref: NSPreferencePane {
         oPanel.canChooseFiles = false
         oPanel.canChooseDirectories = true
 
+        // The radio button changes before its action. Keep the committed choice
+        // visible until the panel and any database adoption prompt both succeed.
+        locationMatrix?.selectCell(withTag: UserDefaults.standard.integer(forKey: "DEFAULT_DATABASELOCATION"))
         oPanel.begin { result in
-            if result == .OK {
-                guard let selected = oPanel.url, SandboxFileAccess.remember(selected) else { return }
-                // A Horos database becomes the location only after the user has
-                // read what that does to it, and then as itself; importing or
-                // cancelling keeps the location as it was.
-                guard let confirmed = ForeignDatabaseChoice.confirmedPath(forChosenPath: selected.path) else { return }
-                var location = confirmed as NSString
-
-                #if !MACAPPSTORE
-                if DatabaseLocation.isOwnDataDirectoryName(location.lastPathComponent) {
-                    NSLog("%@", location.lastPathComponent)
-                    location = location.deletingLastPathComponent as NSString
-                }
-
-                if location.lastPathComponent == "DATABASE" && DatabaseLocation.isOwnDataDirectoryName((location.deletingLastPathComponent as NSString).lastPathComponent) {
-                    NSLog("%@", location.lastPathComponent)
-                    location = ((location.deletingLastPathComponent as NSString).deletingLastPathComponent) as NSString
-                }
-
-                #endif
-                self.locationPathField?.url = NSURL.fileURL(withPath: location as String)
-                UserDefaults.standard.set(location, forKey: "DEFAULT_DATABASELOCATIONURL")
-                UserDefaults.standard.set(1, forKey: "DEFAULT_DATABASELOCATION")
-                self.locationMatrix?.selectCell(withTag: 1)
-            } else {
-                self.locationPathField?.url = nil
-                UserDefaults.standard.set("", forKey: "DEFAULT_DATABASELOCATIONURL")
-                UserDefaults.standard.set(0, forKey: "DEFAULT_DATABASELOCATION")
-                self.locationMatrix?.selectCell(withTag: 0)
+            guard result == .OK, let selected = oPanel.url, SandboxFileAccess.remember(selected),
+                  let confirmed = ForeignDatabaseChoice.confirmedPath(forChosenPath: selected.path),
+                  // Before anything is stored: the next launch would find no database there.
+                  DatabaseFirstUse.canKeepDatabase(inFolder: confirmed) else { return }
+            var location = confirmed as NSString
+            #if !MACAPPSTORE
+            if DatabaseLocation.isOwnDataDirectoryName(location.lastPathComponent) {
+                location = location.deletingLastPathComponent as NSString
             }
-
-            UserDefaults.standard.synchronize()
-
-            (self.paneWindow?.windowController as? PreferencesWindowController)?.reopenDatabase()
-
-            self.paneWindow?.makeKeyAndOrderFront(self)
-
-            // TODO - It may be appropriate to request user to restart Horos, or upon trying to set a new location warn on iCloud Sync Issue.
-            // This should be done before setting the new path
-
-            // Workaround (weak)
-            // On Horos initialization this will make Horos to check if local database folder is being synchronized over iCloud
-            UserDefaults.standard.set(nil as Any?, forKey: "ICLOUD_DRIVE_SYNC_RISK_USER_IGNORED")
-            UserDefaults.standard.synchronize()
+            if location.lastPathComponent == "DATABASE" && DatabaseLocation.isOwnDataDirectoryName((location.deletingLastPathComponent as NSString).lastPathComponent) {
+                location = ((location.deletingLastPathComponent as NSString).deletingLastPathComponent) as NSString
+            }
+            #endif
+            self.locationPathField?.url = URL(fileURLWithPath: location as String)
+            UserDefaults.standard.set(location, forKey: "DEFAULT_DATABASELOCATIONURL")
+            self.applyLocation(1, folder: location as String)
         }
     }
 
@@ -683,11 +734,6 @@ private func intValue(_ value: String?) -> Int32 {
     (value as NSString?)?.intValue ?? 0
 }
 
-/// -isEqualToString: sent to a string that may be nil.
-private func isEqualString(_ value: String?, _ string: String) -> Bool {
-    (value as NSString?)?.isEqual(to: string) ?? false
-}
-
 /// A control state as the BOOL the former -setBool:forKey: received: any
 /// non-zero state is YES.
 private func isSet(_ state: NSControl.StateValue?) -> Bool {
@@ -707,4 +753,75 @@ private func isSet(_ state: NSControl.StateValue?) -> Bool {
     alert.informativeText = message
     alert.addButton(withTitle: defaultButton)
     return alert.runModal() == .alertFirstButtonReturn ? 1 : -1
+}
+
+// MARK: - Another default database
+
+extension OSIDatabasePreferencePanePref {
+    /// Tag of the line that says the location chosen is not the one open.
+    private static let pendingLocationTag = 85107
+
+    /// What opening the default database at `location` takes; nil when it is
+    /// the one open.
+    private func reopening(for location: DatabaseLocationSetting) -> DatabaseReopening? {
+        func resolved(_ path: String?) -> String? { (path as NSString?)?.resolvingSymlinksAndAliases() }
+        return DatabaseReopening(chosen: resolved(DatabaseLocation.path(of: location)),
+                                 open: resolved(DicomDatabase.default()?.baseDirPath), in: UserDefaults.standard)
+    }
+
+    /// The location was stored: when it is not that of the open database, which
+    /// stays open until the application ends, offers to reopen the application.
+    private func locationChanged(to location: DatabaseLocationSetting) {
+        let reopening = reopening(for: location)
+        showPendingLocation(reopening != nil)
+        guard let reopening else { return }
+        // The panel that chose the folder may answer from the main queue, which a modal window would hold.
+        onMainRunLoop { [weak self] in self?.askToReopen(reopening) }
+    }
+
+    private func askToReopen(_ reopening: DatabaseReopening) {
+        let alert = NSAlert()
+        alert.messageText = NSLocalizedString("Reopen IsiX DICOM Viewer to use the new database location?", comment: "Settings › Database, after another default database location was chosen")
+        alert.informativeText = String(format: NSLocalizedString("The database in “%@” stays in use until IsiX DICOM Viewer is reopened: the studies received or imported until then go there, not to “%@”.", comment: "Settings › Database, after another default database location was chosen: the folder in use, then the new one"),
+                                       (reopening.open as NSString).abbreviatingWithTildeInPath, (reopening.chosen as NSString).abbreviatingWithTildeInPath)
+        alert.addButton(withTitle: NSLocalizedString("Reopen Now", comment: "Settings › Database, button: quits the application and opens it again on the new database location"))
+        alert.addButton(withTitle: NSLocalizedString("Later", comment: "Settings › Database, button: the new database location waits for the next opening")).keyEquivalent = "\u{1b}"
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        (paneWindow?.windowController as? PreferencesWindowController)?.reopenApplication(droppingArgumentsFor: reopening.staleArguments)
+    }
+
+    /// Shows or takes away the line beside the first choice of location, over
+    /// the button and the path of the second, where the nib has nothing.
+    private func showPendingLocation(_ isPending: Bool) {
+        guard let locationMatrix, let box = locationMatrix.superview else { return }
+        box.viewWithTag(Self.pendingLocationTag)?.removeFromSuperview()
+        guard isPending else { return }
+        let text = NSLocalizedString("The new location is used the next time IsiX DICOM Viewer opens.", comment: "Settings › Database, beside the default database location, while another database is still open")
+        let label = NSTextField(labelWithString: text)
+        label.tag = Self.pendingLocationTag
+        label.controlSize = .small
+        label.font = .systemFont(ofSize: NSFont.systemFontSize(for: .small))
+        label.textColor = .systemOrange
+        label.lineBreakMode = .byTruncatingTail
+        label.toolTip = text
+        label.autoresizingMask = [.maxXMargin, .minYMargin]
+        // The nib was mirrored in a language written from right to left.
+        let matrix = locationMatrix.frame, margin: CGFloat = 10
+        let isMirrored = PaneMirror.isNeeded()
+        let left = isMirrored ? box.bounds.minX + margin : matrix.maxX + 4
+        let right = isMirrored ? matrix.minX - 4 : box.bounds.maxX - margin
+        label.alignment = isMirrored ? .right : .left
+        label.frame = NSRect(x: left, y: matrix.maxY - 15, width: max(0, right - left), height: 14)
+        box.addSubview(label)
+    }
+}
+
+// MARK: - The menu of the databases to clean
+
+extension OSIDatabasePreferencePanePref: NSMenuDelegate {
+    /// The menu of the databases the automatic cleanup may also apply to is about
+    /// to open: one may have joined the list since it was filled.
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        showCleanupScope()
+    }
 }

@@ -88,8 +88,11 @@ extension ROI {
             return ROI.myPoints(ROIPlanarGeometry.outline(ofOval: _rect, resolution: ROI.circleResolution))
         }
         if _type == .tPlain {
-            let contour = ITKSegmentation3D.extractContour(mask.buffer, width: Int(mask.width), height: Int(mask.height)) ?? NSMutableArray()
-            for case let pt as MyPoint in contour { pt.move(Float(mask.upLeftX), Float(mask.upLeftY)) }
+            // The contour of a mask is open where it touches the edge: it is traced with a pixel of margin.
+            let margined = ROIBrushMask.addingMargin(1, to: mask.buffer, width: mask.width, height: mask.height)
+            defer { free(margined) }
+            let contour = ITKSegmentation3D.extractContour(margined, width: Int(mask.width) + 2, height: Int(mask.height) + 2) ?? NSMutableArray()
+            for case let pt as MyPoint in contour { pt.move(Float(mask.upLeftX - 1), Float(mask.upLeftY - 1)) }
             return contour
         }
         return _points
@@ -314,6 +317,21 @@ extension ROI {
         return ROIPlanarGeometry.angle(at: p1, from: p2, to: p3, spacingX: _pixelSpacingX, spacingY: _pixelSpacingY)
     }
 
+    /// The angle the label of an Angle or of a Cobb's Angle shows, in
+    /// degrees, whichever way its lines were drawn; nil for another kind and
+    /// for one with no angle yet.
+    var measuredAngle: Float? {
+        switch _type {
+        case .tAngle where _points.count > 2:
+            return angle(myPoint(0).point, myPoint(1).point, myPoint(2).point)
+        case .tDynAngle where _points.count > 3:
+            return ROIPlanarGeometry.acuteAngle(betweenLine: myPoint(0).point, myPoint(1).point, andLine: myPoint(2).point, myPoint(3).point,
+                                                spacingX: _pixelSpacingX, spacingY: _pixelSpacingY)
+        default:
+            return nil
+        }
+    }
+
     @objc(Magnitude::)
     @discardableResult
     public func magnitude(_ point1: NSPoint, _ point2: NSPoint) -> Float {
@@ -354,9 +372,12 @@ extension ROI {
     @objc(perimeterOfPoints:closed:)
     @discardableResult
     public func perimeter(ofPoints pts: NSArray, closed: Bool) -> Float {
-        let outline = ROI.points(of: pts)
-        return outline.withUnsafeBufferPointer {
-            ROIPlanarGeometry.perimeter(of: $0.baseAddress, count: $0.count, closed: closed, spacingX: _pixelSpacingX, spacingY: _pixelSpacingY)
+        perimeter(of: ROI.points(of: pts), closed: closed, spacing: (_pixelSpacingX, _pixelSpacingY))
+    }
+
+    private func perimeter(of outline: [CGPoint], closed: Bool, spacing: (x: Double, y: Double)) -> Float {
+        outline.withUnsafeBufferPointer {
+            ROIPlanarGeometry.perimeter(of: $0.baseAddress, count: $0.count, closed: closed, spacingX: spacing.x, spacingY: spacing.y)
         }
     }
 
@@ -372,31 +393,35 @@ extension ROI {
         return ROIPlanarGeometry.distance(from: Point, toSegmentFrom: startPoint, to: endPoint, distance: Distance)
     }
 
+    /// Area and perimeter need one calibration for the whole outline.
+    /// An ultrasound image can have several independently scaled regions.
+    private var areaSpacing: (x: Double, y: Double) {
+        if hasUltrasoundRegions {
+            guard let (a, b) = ultrasoundAreaCorners else { return (0, 0) }
+            return ultrasound2DRegion(holding: a, b)?.pixelSpacing ?? (0, 0)
+        }
+        return hasPhysicalScale ? (_pixelSpacingX, _pixelSpacingY) : (0, 0)
+    }
+
     /// The area in cm2: 0 without pixel spacing.
     @discardableResult
     @objc public func roiArea() -> Float {
-        if _pixelSpacingX == 0 && _pixelSpacingY == 0 { return 0 }
-        // On an ultrasound image, with the scale of the 2D region that holds the ROI.
-        if hasUltrasoundRegions, let corners = ultrasoundAreaCorners {
-            let image = enterUltrasoundRegion(holding: corners.0, corners.1).image
-            defer { leaveUltrasoundRegion(image) }
-            return roiAreaWithOwnSpacing()
-        }
-        return roiAreaWithOwnSpacing()
+        let spacing = areaSpacing
+        guard spacing.x != 0, spacing.y != 0 else { return 0 }
+        return roiArea(spacing: spacing)
     }
 
-    /// The area in cm2 by the ROI's pixel spacing as it stands.
-    private func roiAreaWithOwnSpacing() -> Float {
+    private func roiArea(spacing: (x: Double, y: Double)) -> Float {
         switch _type {
         case .tDynAngle, .tAxis, .tOPolygon, .tCPolygon, .tPencil:
-            return Float(Double(area()) * _pixelSpacingX * _pixelSpacingY / 100.0)
+            return Float(Double(area()) * spacing.x * spacing.y / 100.0)
         case .tROI:
-            return Float(Double(_rect.size.width) * _pixelSpacingX * Double(_rect.size.height) * _pixelSpacingY / 100.0)
+            return Float(Double(_rect.size.width) * spacing.x * Double(_rect.size.height) * spacing.y / 100.0)
         case .tOval:
-            return Float(Double(ellipseArea()) * _pixelSpacingX * _pixelSpacingY / 100.0)
+            return Float(Double(ellipseArea()) * spacing.x * spacing.y / 100.0)
         case .tPlain:
             // The painted pixels were counted in a float, which stops at 2^24.
-            return Float(Double(Swift.min(plainArea(), 16777216)) * _pixelSpacingX * _pixelSpacingY / 100.0)
+            return Float(Double(Swift.min(plainArea(), 16777216)) * spacing.x * spacing.y / 100.0)
         default:
             return 0
         }
@@ -405,14 +430,19 @@ extension ROI {
     /// What tells one state of the ROI from another, for the viewer's undo:
     /// its kind, shape, name and look. Not whether it is selected, nor the
     /// lines of its label, which a draw writes and which differ before and
-    /// after one for the same ROI. Equal for a ROI and its copy; of use
+    /// after one for the same ROI, nor the points of a length across slices,
+    /// which are where it shows on the image drawn last: its ends in the patient
+    /// are in its payload. Equal for a ROI and its copy; of use
     /// within one run of the application only.
     @objc public var editSignature: Int {
         var hasher = Hasher()
         hasher.combine(_type.rawValue)
-        for case let point as MyPoint in _points {
-            hasher.combine(point.x)
-            hasher.combine(point.y)
+        let payload = (self as? HorosVolumeLengthROI)?.volumeLengthDictionary()
+        if payload == nil {
+            for case let point as MyPoint in _points {
+                hasher.combine(point.x)
+                hasher.combine(point.y)
+            }
         }
         for value in [_rect.origin.x, _rect.origin.y, _rect.size.width, _rect.size.height] { hasher.combine(value) }
         hasher.combine(_name)
@@ -421,7 +451,7 @@ extension ROI {
         for value in [color.red, color.green, color.blue] { hasher.combine(value) }
         for flag in [fill, _locked, _selectable, _isAliased, _isSpline] { hasher.combine(flag) }
         hasher.combine(_groupID)
-        if let volume = (self as? HorosVolumeLengthROI)?.volumeLengthDictionary() { hasher.combine(volume.description) }
+        if let payload { hasher.combine(payload.description) }
         if _type == .tPlain {
             for value in [mask.width, mask.height, mask.upLeftX, mask.upLeftY, mask.downRightX, mask.downRightY] { hasher.combine(value) }
             if let buffer = mask.buffer, mask.width > 0, mask.height > 0 {
@@ -452,6 +482,12 @@ extension ROI {
         return (self.pix as DCMPix?)?.getROIValue(no, self, nil)
     }
 
+    /// The same pixels, with the values the label measures in them.
+    final func measuredValues() -> ROIMeasuredSamples? {
+        let pix = self.pix as DCMPix?
+        return _type == .tMesure ? pix?.measuredProfile(self) : pix?.measuredSamples(self)
+    }
+
     @discardableResult
     @objc public func dataValues() -> NSMutableArray! {
         let array = NSMutableArray()
@@ -472,43 +508,36 @@ extension ROI {
             array = NSMutableDictionary(capacity: 0)
             if rtotal == -1 { computeStatistics(of: self.pix) }
 
-            if _type == .tOval {
-                if _pixelSpacingX != 0 && _pixelSpacingY != 0 {
-                    array["AreaCM2"] = NSNumber(value: Float(Double(ellipseArea()) * _pixelSpacingX * _pixelSpacingY / 100.0))
-                } else {
-                    array["AreaPIX2"] = NSNumber(value: ellipseArea())
-                }
+            let spacing = areaSpacing
+            if spacing.x != 0 && spacing.y != 0 {
+                // The XML summary also carries the area enclosed by the TAGT points.
+                let value = _type == .tTAGT ? Float(Double(area()) * spacing.x * spacing.y / 100.0) : roiArea(spacing: spacing)
+                array["AreaCM2"] = NSNumber(value: value)
+            } else if _type == .tOval {
+                array["AreaPIX2"] = NSNumber(value: ellipseArea())
             } else if _type == .tROI {
-                if _pixelSpacingX != 0 && _pixelSpacingY != 0 {
-                    array["AreaCM2"] = NSNumber(value: Float(Double(_rect.size.width) * _pixelSpacingX * Double(_rect.size.height) * _pixelSpacingY / 100.0))
-                } else {
-                    array["AreaPIX2"] = NSNumber(value: Float(_rect.size.width * _rect.size.height))
-                }
+                array["AreaPIX2"] = NSNumber(value: Float(_rect.size.width * _rect.size.height))
             } else {
-                if _pixelSpacingX != 0 && _pixelSpacingY != 0 {
-                    array["AreaCM2"] = NSNumber(value: Float(Double(area()) * _pixelSpacingX * _pixelSpacingY / 100.0))
-                } else {
-                    array["AreaPIX2"] = NSNumber(value: area())
-                }
+                array["AreaPIX2"] = NSNumber(value: area())
             }
             array["Mean"] = NSNumber(value: rmean)
             array["MedianAvailable"] = NSNumber(value: self.median.isFinite)
             if self.median.isFinite { array["Median"] = NSNumber(value: self.median) }
             let pix = self.pix as DCMPix?
-            array["MedianUnit"] = PixelValueUnit.name(rescaleType: pix?.rescaleType, suvConverted: pix?.suvConverted == true)
+            array["MedianUnit"] = pix?.valueUnit() ?? ""
             array["Dev"] = NSNumber(value: rdev)
             array["Total"] = NSNumber(value: rtotal)
             array["Min"] = NSNumber(value: rmin)
             array["Max"] = NSNumber(value: rmax)
             // The fixed spline geometry the displayed length uses.
-            array["Length"] = NSNumber(value: perimeter(ofPoints: self.splinePoints(), closed: _type != .tOPolygon))
+            array["Length"] = NSNumber(value: perimeter(of: ROI.points(of: splinePoints()), closed: _type != .tOPolygon, spacing: spacing))
         case .tAngle:
             array = NSMutableDictionary(capacity: 0)
             array["Angle"] = NSNumber(value: angle((_points.object(at: 0) as! MyPoint).point, (_points.object(at: 1) as! MyPoint).point,
                                                    (_points.object(at: 2) as! MyPoint).point))
         case .tMesure:
             array = NSMutableDictionary(capacity: 0)
-            array["Length"] = NSNumber(value: length((_points.object(at: 0) as! MyPoint).point, (_points.object(at: 1) as! MyPoint).point))
+            array["Length"] = NSNumber(value: mesureLength(nil))
         default:
             break
         }
@@ -517,49 +546,51 @@ extension ROI {
 
     /// The mean, sum, deviation, extremes, skewness and kurtosis of `pix` inside the ROI.
     func computeStatistics(of pix: DCMPix?) {
+        quantitativeResult = nil
         pix?.computeROI(self, &rmean, &rtotal, &rdev, &rmin, &rmax, &rskewness, &rkurtosis)
     }
 
     /// The same without skewness and kurtosis.
     func computeMeanAndExtremes(of pix: DCMPix?) {
+        quantitativeResult = nil
         pix?.computeROI(self, &rmean, &rtotal, &rdev, &rmin, &rmax)
     }
 
     // MARK: Calcium scoring
 
     /// The Agatston cofactor, for a threshold of 90 rather than 130: multislice
-    /// CT rather than electron beam.
+    /// CT rather than electron beam. Counted at each call, as the area of the
+    /// score is: the brush, a merge or a plug-in may have changed the mask.
     @discardableResult
     @objc public func calciumScoreCofactor() -> Int32 {
         if rtotal == -1 { computeMeanAndExtremes(of: self.pix) }
-        if _calciumCofactor == 0 {
-            _calciumCofactor = (self.pix as DCMPix?)?.calciumCofactor(for: self, threshold: _calciumThreshold) ?? 0
-        }
+        _calciumCofactor = (self.pix as DCMPix?)?.calciumCofactor(for: self, threshold: _calciumThreshold) ?? 0
         return _calciumCofactor
+    }
+
+    /// The mm of tissue the slice of the lesion stands for; nil without a
+    /// slice thickness, when the score, the volume and the mass, which are then
+    /// 0 for a plug-in, are shown as a dash.
+    var calciumSliceThickness: Double? {
+        guard let pix = self.pix as DCMPix? else { return nil }
+        return CalciumScoringSlice.effectiveThickness(interval: pix.sliceInterval, thickness: pix.sliceThickness)
     }
 
     /// The area in mm2 times the cofactor, for overlapping slices times their interval over their thickness.
     @discardableResult
     @objc public func calciumScore() -> Float {
         if rtotal == -1 { computeMeanAndExtremes(of: self.pix) }
-        var intervalRatio: Float = 1
-        if _curView != nil {
-            let pix = self.pix as DCMPix?
-            intervalRatio = Float(abs((pix?.sliceInterval ?? 0) / (pix?.sliceThickness ?? 0)))
-        } else {
-            NSLog("curView == nil")
-        }
-        if intervalRatio > 1 { intervalRatio = 1 }
+        guard let effective = calciumSliceThickness, let pix = self.pix as DCMPix? else { return 0 }
         let area = Float(Double(plainArea()) * _pixelSpacingX * _pixelSpacingY)
-        return area * Float(calciumScoreCofactor()) * intervalRatio
+        return area * Float(calciumScoreCofactor()) * Float(effective / pix.sliceThickness)
     }
 
-    /// The area times the slice thickness.
+    /// The area times the slice thickness, for overlapping slices times their interval.
     @discardableResult
     @objc public func calciumVolume() -> Float {
         if rtotal == -1 { computeMeanAndExtremes(of: self.pix) }
         let area = Float(Double(plainArea()) * _pixelSpacingX * _pixelSpacingY)
-        return Float(Double(area) * ((self.pix as DCMPix?)?.sliceThickness ?? 0))
+        return Float(Double(area) * (calciumSliceThickness ?? 0))
     }
 
     /// The volume times the mean CT density over 250.

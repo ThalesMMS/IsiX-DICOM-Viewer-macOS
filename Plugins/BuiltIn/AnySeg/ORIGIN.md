@@ -19,8 +19,13 @@ and SHA-256 and caches the model in the app container. Images remain local.
 
 ## Build
 
-The store builder fetches this revision and runs `script/build.py` against the
-host's IsiXPluginKit API 1. The arm64 slice includes the Swift inference engine
+The store builder makes a temporary copy of this revision. It aliases the
+Swift package target MLX to IsiXAnySegMLX, links that object and gives the
+Objective-C marker class and resource finder private names via compiler
+definitions. This keeps both static engines loadable in one process. No
+inference sources, Metal kernels or public plugin interfaces change.
+It runs `script/build.py` from the copy against the host's IsiXPluginKit API 1.
+The arm64 slice includes the Swift inference engine
 and MLX. The x86_64 slice explains the Apple silicon requirement. The plugin
 carries the Metal library, credits for the port and the full MedMLX weights
 notice in `Contents/Resources/Licenses/MedSAM2-Weights-NOTICE.txt`. The

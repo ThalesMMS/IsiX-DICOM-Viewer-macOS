@@ -67,7 +67,7 @@ check(-1 < skipped < indexing.find('filesRefused(byValidation:'),
 check('strikeOut' not in body(indexing[skipped:], 'if batch.recorded != nil, IncomingImportGate.shared.isStopped'),
       'a batch not indexed because quitting had begun is struck out')
 ran = indexing.find('ran = true')
-call = indexing.find('ingest.indexOnOwnContext(acceptedFiles, preset: request.preset, of: database) {')
+call = indexing.find('ingest.indexOnOwnContext(acceptedFiles, preset: request.preset, of: database, refusals: refusals) {')
 after = indexing.find('strikeOut(batch, ran: ran)')
 check(-1 < call < ran < after, 'a batch is struck out before its indexing has run, or whether it ran or not')
 strike = body(job, 'private func strikeOut(_ batch: MediaImportBatch, ran: Bool)')
@@ -86,6 +86,10 @@ check('journal.entriesLeftByEarlierRuns()' in left and left.find('entriesLeftByE
       'the copies left are read when nothing is written down, or indexed outside the gate of the imports')
 check('CopiedFilesJournal.toIndex(batch, indexed: indexed)' in left,
       'a file the index already has is imported again, as a second copy of its own image')
+check('guard objectIDs != nil else { return }' in body(ingest, 'func indexOnOwnContext('),
+      'a failed index save clears the just-copied batch')
+check('guard saved else { break }' in left and 'in: worker).objectIDs != nil' in left,
+      'a failed retry loses the outstanding batch')
 check(-1 < left.find('journal.adopt(entry)') < left.find('indexReturningIDs(files, preset: preset, in: worker)')
       < left.find('if CopiedFilesJournal.isIndexed(ran: true, cancelled: Thread.current.isCancelled) {') < left.find('journal.clear(entry)\n                }\n            }'),
       'a batch left is struck out before its indexing ran to the end, or is tried at every pass when it raises')

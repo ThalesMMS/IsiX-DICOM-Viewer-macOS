@@ -122,6 +122,65 @@ struct RetrieveInventoryTests {
         receiving.finish()
     }
 
+    /// The node corrected the patient of a part of the study: the other part is
+    /// in the index under the former one, and nothing is left to ask for.
+    @Test func whatCameUnderAnotherPatientIsWhatTheRetrieveStillAwaits() throws {
+        let folder = Folder(), store = RetrieveInventoryStore(), here = StandInLocalSeries()
+        let patient = StudyPatientIdentity(patientID: "ID2", name: "SILVA^JOANA", databaseKey: nil)
+        let former = StudyPatientIdentity(patientID: "ID1", name: "SOUZA^ANA", databaseKey: nil)
+        let inventory = store.begin(study: "3.1", series: "", endpoint: "PACS", database: folder.path, instances: listing(3), confirmed: true)
+        for i in 1...3 { inventory.record(uid: "1.2.\(i)", status: 0) }
+        here.set([LocalSeriesSnapshot(studyInstanceUID: "3.1", seriesInstanceUID: "1.3", sopInstanceUIDs: ["1.2.1", "1.2.2"], patient: patient),
+                  LocalSeriesSnapshot(studyInstanceUID: "3.1", seriesInstanceUID: "1.3", sopInstanceUIDs: ["1.2.3"], patient: former)])
+        _ = try inventory.refreshImported(from: PatientSeriesReader(reader: here, patient: patient))
+        #expect(inventory.receivedAwaitingImportCount == 1 && !inventory.isSatisfied)
+        #expect(inventory.awaitsImport(ofAnyOf: ["1.2.3", "9.9"]))
+        // Neither what is under the patient, nor a copy of something else.
+        #expect(!inventory.awaitsImport(ofAnyOf: ["1.2.1", "1.2.2"]) && !inventory.awaitsImport(ofAnyOf: ["9.9"]))
+        // Once that is known, the copies of any patient count.
+        _ = try inventory.refreshImported(from: PatientSeriesReader(reader: here, patient: nil))
+        #expect(inventory.receivedAwaitingImportCount == 0 && inventory.isSatisfied && inventory.matchesReportedCount(3))
+        inventory.finish()
+    }
+
+    /// What a C-MOVE waits by. A store in progress, a repeated one and a refused
+    /// one add nothing to what was received, and are activity all the same.
+    @Test func whatIsArrivingIsActivityOfTheRetrievesThatWaitForIt() {
+        let folder = Folder(), store = RetrieveInventoryStore(), center = NotificationCenter()
+        let completed = Notification.Name("completed"), progressed = Notification.Name("progressed")
+        store.observe(center, storesCompleted: completed, storesProgressed: progressed, databaseChanges: [])
+        func progress(_ uid: String) { center.post(name: progressed, object: nil, userInfo: ["uid": uid]) }
+        func complete(_ uid: String, study: String, status: Int = 0) {
+            center.post(name: completed, object: nil,
+                        userInfo: ["uid": uid, "study": study, "series": "1.3", "status": NSNumber(value: status)])
+        }
+        let listed = store.begin(study: "3.1", series: "", endpoint: "PACS", database: folder.path, instances: listing(3), confirmed: true)
+        let unlisted = store.begin(study: "3.9", series: "", endpoint: "PACS", database: folder.path, instances: [], confirmed: false)
+        #expect(listed.receptionActivity == 0 && unlisted.receptionActivity == 0)
+
+        // One instance under way: only a retrieve without a listing cannot tell whose it is.
+        progress("1.2.1")
+        progress("1.2.1")
+        #expect(listed.receptionActivity == 2 && unlisted.receptionActivity == 2)
+        progress("8.8.8")
+        #expect(listed.receptionActivity == 2 && unlisted.receptionActivity == 3)
+        #expect(listed.receivedAwaitingImportCount == 0)
+
+        complete("1.2.1", study: "3.1")
+        complete("1.2.1", study: "3.1")
+        #expect(listed.receptionActivity == 4 && listed.receivedAwaitingImportCount == 1)
+        complete("1.2.2", study: "", status: 0xa700)
+        #expect(listed.receptionActivity == 5 && listed.rejectedUIDs == ["1.2.2"])
+        // Another study, pushed here meanwhile, says nothing of the peer asked.
+        complete("7.1.1", study: "7.1")
+        #expect(listed.receptionActivity == 5)
+
+        listed.finish()
+        progress("1.2.3")
+        #expect(listed.receptionActivity == 5)
+        unlisted.finish()
+    }
+
     @Test func aRefreshReadsWhatIsHereOnlyAfterTheDatabaseChanged() throws {
         let folder = Folder(), store = RetrieveInventoryStore(), local = StandInLocalSeries()
         let inventory = store.begin(study: "1.2", series: "1.3", endpoint: "PACS", database: folder.path, instances: listing(3), confirmed: true)
@@ -220,6 +279,38 @@ struct RetrieveInventoryTests {
         ruled.exclude(series: ["1.4": ["Scout", "no scouts"]])
         #expect(ruled.fallback == .series(["1.5"]))
         ruled.finish()
+    }
+
+    /// What decides whether a study is asked for again: the series the node's
+    /// rules leave out are no reason to, and do not make it complete.
+    @Test func aStudyThatLacksOnlySeriesTheRulesLeaveOutLeavesNothingToAsk() {
+        let folder = Folder(), store = RetrieveInventoryStore()
+        let inventory = store.begin(study: "10.5", series: "", endpoint: "WEB", database: folder.path, instances: threeSeries(), confirmed: true)
+        let scout = Set(inventory.expectedInstances.filter { $0.value == "1.4" }.keys)
+        inventory.exclude(series: ["1.4": ["Scout", "scout"]])
+        inventory.updateImportedUIDs(Array(Set(inventory.expectedInstances.keys).subtracting(scout)))
+        #expect(!scout.isEmpty && inventory.isSatisfied(leavingOut: ["1.4"]))
+        #expect(!inventory.isSatisfied && !inventory.isComplete && inventory.summary.contains("the study is not complete"))
+        // The rule is no longer in the node.
+        #expect(!inventory.isSatisfied(leavingOut: []))
+        // Something else is missing too.
+        inventory.updateImportedUIDs(Array(Set(inventory.expectedInstances.keys).subtracting(scout).sorted().dropFirst()))
+        #expect(!inventory.isSatisfied(leavingOut: ["1.4"]))
+        inventory.finish()
+    }
+
+    @Test func theImageLevelAsksOfAConfirmedListingWhatIsNotHereBySeries() {
+        let folder = Folder(), store = RetrieveInventoryStore()
+        let rows = [("1.2.10", "B"), ("1.2.9", "B"), ("1.2.1", "A"), ("1.2.2", "A"), ("1.2.3", "C")]
+            .map { RetrieveListedInstance(sopInstanceUID: $0.0, seriesInstanceUID: $0.1) }
+        func requests(_ study: String, confirmed: Bool, leavingOut uids: Set<String>) -> [String]? {
+            let inventory = store.begin(study: study, series: "", endpoint: "PACS", database: folder.path, instances: rows, confirmed: confirmed)
+            defer { inventory.finish() }
+            return inventory.imageLevelRequests(leavingOut: uids)?.map { "\($0.series): \($0.instances.joined(separator: " "))" }
+        }
+        #expect(requests("16.1", confirmed: true, leavingOut: ["1.2.1", "1.2.3", "9.9"]) == ["A: 1.2.2", "B: 1.2.9 1.2.10"])
+        #expect(requests("16.2", confirmed: true, leavingOut: Set(rows.map(\.sopInstanceUID))) == [])
+        #expect(requests("16.3", confirmed: false, leavingOut: []) == nil, "a listing that is not confirmed is asked for again")
     }
 
     @Test func whatTheNodeNamedInARequestItFailedIsNotAskedAgainInTheSameRetrieve() {
@@ -330,6 +421,87 @@ struct RetrieveInventoryTests {
         inventory.exclude(series: ["1.4": ["Scout", "no scouts"]])
         #expect(inventory.scopeExpectedCount == 2 && inventory.arrivals(requested: [], series: "") == [1, 2])
         #expect(inventory.unreceivedSeries == ["1.3": ["1.2.2"]])
+        inventory.finish()
+    }
+
+    /// A node has every version of a report or of ROIs it was sent, and the import keeps the last one.
+    @Test(arguments: [false, true])
+    func aVersionWhosePlaceALaterOneTookIsNotMissing(olderFirst: Bool) throws {
+        let folder = Folder(), store = RetrieveInventoryStore(), center = NotificationCenter(), kept = Notification.Name("kept")
+        store.observe(center, storesCompleted: Notification.Name("completed"), storesProgressed: Notification.Name("progressed"),
+                      versionsKept: kept, databaseChanges: [])
+        func keep(_ version: String, over uid: String) { center.post(name: kept, object: nil, userInfo: ["uid": uid, "version": version]) }
+        func begin() -> RetrieveInventory {
+            store.begin(study: "1.1", series: "", endpoint: "PACS", database: folder.path,
+                        instances: listing(2) + listing(3, study: "5", series: "5.0") + listing(2, study: "6", series: "6.0"), confirmed: true, reported: 7)
+        }
+        // Two images, three versions of the ROIs of one of them and two of the report.
+        let all = ["1.2.1", "1.2.2", "5.1", "5.2", "5.3", "6.1", "6.2"], here = ["1.2.1", "1.2.2", "5.3", "6.2"]
+        try autoreleasepool {
+            let inventory = begin()
+            for uid in all where uid != "1.2.2" { inventory.record(uid: uid, status: 0) }
+            if olderFirst {
+                keep("5.2", over: "5.1")
+                keep("5.3", over: "5.2")
+            } else {
+                keep("5.3", over: "5.1")
+                keep("5.3", over: "5.2")
+            }
+            keep("6.2", over: "6.1")
+            #expect(inventory.receivedAwaitingImportCount == 6, "a version told of before its import is saved is not here")
+            // The image that did not come is all that is missing.
+            inventory.updateImportedUIDs(here.filter { $0 != "1.2.2" })
+            #expect(inventory.missingUIDs == ["1.2.2"] && !inventory.isComplete && inventory.needsAttention && inventory.receivedAwaitingImportCount == 0)
+            #expect(inventory.retrySeries(afterRound: 0, cancelled: false) == ["1.3": ["1.2.2"]])
+            #expect(inventory.unreceivedSeries == ["1.3": ["1.2.2"]])
+            #expect(!inventory.isSatisfied)
+            inventory.record(uid: "1.2.2", status: 0)
+            inventory.updateImportedUIDs(here)
+            #expect(inventory.isComplete && inventory.isSatisfied && !inventory.needsAttention)
+            #expect(inventory.importedCount == 7 && inventory.scopeImportedCount == 7 && inventory.localUniqueCount == 4)
+            #expect(inventory.localCountWithVersions == 7, "a node that counts what it has counts every version")
+            inventory.finish()
+            #expect(store.incompleteStudies.studies(database: folder.path).isEmpty)
+        }
+        // The next look reads the manifest, and asks for nothing; so does another retrieve.
+        let later = try #require(store.load(study: "1.1", series: "", endpoint: "PACS", database: folder.path))
+        later.updateImportedUIDs(here)
+        #expect(later.isSatisfied && later.matchesReportedCount(7))
+        let again = begin()
+        again.updateImportedUIDs(here)
+        #expect(again === later && again.isComplete && again.nothingLeftToAsk)
+        // Without the version that took their place, they are missing, and asked for.
+        again.updateImportedUIDs(here.filter { $0 != "5.3" })
+        #expect(again.missingUIDs == ["5.1", "5.2", "5.3"] && !again.isSatisfied)
+        again.finish()
+    }
+
+    /// ROIs edited here, and by another computer since: the version made here, which the node does not have, stands between the two it has.
+    @Test func aVersionMadeHereLinksThoseOfTheNode() {
+        let folder = Folder(), store = RetrieveInventoryStore()
+        let inventory = store.begin(study: "1.1", series: "", endpoint: "PACS", database: folder.path,
+                                    instances: listing(1) + listing(2, study: "5", series: "5.0"), confirmed: true, reported: 3)
+        for uid in ["1.2.1", "5.1", "5.2"] { inventory.record(uid: uid, status: 0) }
+        store.superseded(uid: "5.1", by: "9.1")
+        store.superseded(uid: "9.1", by: "5.2")
+        store.superseded(uid: "8.1", by: "8.2")
+        inventory.updateImportedUIDs(["1.2.1", "5.2", "8.2"])
+        #expect(inventory.isComplete && inventory.receivedAwaitingImportCount == 0)
+        #expect(inventory.localCountWithVersions == 4, "the version the node does not have is not counted, nor is a report of another study")
+        inventory.finish()
+    }
+
+    /// Without a listing the node's counters judge, by what arrived.
+    @Test func theCountersJudgeWholeARetrieveOfTwoVersions() {
+        let folder = Folder(), store = RetrieveInventoryStore()
+        let inventory = store.begin(study: "1.1", series: "", endpoint: "PACS", database: folder.path, instances: [], confirmed: false,
+                                    listing: .notImplemented, listingStatus: 0x0122)
+        for uid in ["1.2.1", "6.1", "6.2"] { inventory.storeCompleted(uid: uid, status: 0, study: "1.1", series: "") }
+        inventory.record(operation: "C-MOVE", status: 0, completed: 3, failed: 0, warnings: 0, remaining: 0)
+        inventory.updateImportedUIDs(["1.2.1", "6.2"])
+        #expect(!inventory.judgeByPeerCounters() && inventory.receivedAwaitingImportCount == 1)
+        store.superseded(uid: "6.1", by: "6.2")
+        #expect(inventory.judgeByPeerCounters() && inventory.receivedAwaitingImportCount == 0 && !inventory.needsAttention)
         inventory.finish()
     }
 
@@ -566,6 +738,76 @@ struct RetrieveInventorySummaryLanguageTests {
         next.finish()
     }
 
+    @Test(arguments: [0xB000, 0xC000] as [UInt])
+    func whatWasRefusedHereIsAskedAgainThoughTheServerNamesItAsFailed(status: UInt) {
+        let folder = Folder(), store = RetrieveInventoryStore()
+        func begin() -> RetrieveInventory {
+            store.begin(study: "14.1", series: "", endpoint: "PACS", database: folder.path, instances: listing(4), confirmed: true)
+        }
+        let first = begin()
+        first.updateImportedUIDs([])
+        // One arrives, two are refused for want of space, one is never sent.
+        first.record(uid: "1.2.1", status: 0)
+        for uid in ["1.2.2", "1.2.3"] { first.record(uid: uid, status: 0xA700) }
+        for uid in ["1.2.2", "1.2.3", "1.2.4"] { first.recordPeerFailedUID(uid, requestStatus: status) }
+        first.updateImportedUIDs(["1.2.1"])
+        #expect(!first.isSatisfied && !first.nothingLeftToAsk && first.needsAttention)
+        #expect(first.unsendableUIDs == ["1.2.4"], "what the server did not send is an expected absence")
+        #expect(first.summary.hasPrefix("Incomplete: 1 of 4 unique instances imported; 3 missing (1 the server cannot send)"), "\(first.summary)")
+        first.finish()
+        // The next retrieve asks for them, and says they are missing.
+        let next = begin()
+        next.updateImportedUIDs(["1.2.1"])
+        #expect(next.unreceivedSeries == ["1.3": ["1.2.2", "1.2.3"]] && !next.nothingLeftToAsk && next.needsAttention)
+        // Not sent this time, it is an absence to expect: the refusal of before does not take it back.
+        next.recordPeerFailedUID("1.2.2", requestStatus: status)
+        next.finish()
+        let last = begin()
+        last.updateImportedUIDs(["1.2.1"])
+        #expect(last.unsendableUIDs == ["1.2.2", "1.2.4"] && last.unreceivedSeries == ["1.3": ["1.2.3"]])
+        last.finish()
+    }
+
+    @Test func onlyRefusalsHereLeaveNothingTheServerCannotSend() {
+        var state = RetrieveInventoryState(record: Self.record(confirmed: true))
+        state.record(uid: "1.1.1", status: 0)
+        for uid in ["1.1.2", "1.1.3"] {
+            state.record(uid: uid, status: 0xA700)
+            state.recordPeerFailedUID(uid, requestStatus: 0xB000)
+        }
+        _ = state.updateImportedUIDs(["1.1.1"])
+        #expect(state.summary.hasPrefix("Incomplete: 1 of 3 unique instances imported; 2 missing (0 the server cannot send)"), "\(state.summary)")
+        #expect(!state.isSatisfied && !state.nothingLeftToAsk)
+    }
+
+    @Test func aManifestThatTookRefusalsHereForTheServersAsksForThemOnce() throws {
+        let folder = Folder(), path = RetrieveInventoryStore.path(study: "1.1", series: "", endpoint: "PACS", database: folder.path)
+        var record = Self.record(confirmed: true)
+        record.imported = ["1.1.1"]
+        record.received = ["1.1.1": 1]
+        record.rejected = ["1.1.2": [0xA700]]
+        record.peerFailed = ["1.1.2", "1.1.3"]
+        let url = URL(fileURLWithPath: path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(record).write(to: url)
+        let rows = record.expected.map { RetrieveListedInstance(sopInstanceUID: $0.key, seriesInstanceUID: $0.value) }
+        func begin(_ store: RetrieveInventoryStore) -> RetrieveInventory {
+            store.begin(study: "1.1", series: "", endpoint: "PACS", database: folder.path, instances: rows, confirmed: true)
+        }
+        // The row and the automatic query read it before any retrieve begins.
+        #expect(RetrieveInventoryStore().load(study: "1.1", series: "", endpoint: "PACS", database: folder.path)?.isSatisfied == false)
+        let inventory = begin(RetrieveInventoryStore())
+        inventory.updateImportedUIDs(["1.1.1"])
+        #expect(inventory.unreceivedSeries == ["1.2": ["1.1.2"]] && inventory.unsendableUIDs == ["1.1.3"] && inventory.needsAttention)
+        // The server fails it for good now: that stands, read back from the disk.
+        inventory.recordPeerFailedUID("1.1.2", requestStatus: 0xB000)
+        inventory.finish()
+        let again = begin(RetrieveInventoryStore())
+        again.updateImportedUIDs(["1.1.1"])
+        #expect(again.unsendableUIDs == ["1.1.2", "1.1.3"] && again.nothingLeftToAsk)
+        again.finish()
+    }
+
     @Test func aMoveTheServerCouldNotAddressSaysWhatTheServerNeeds() {
         let state = RetrieveInventoryState(record: Self.moved(status: 0xA801, completed: 0))
         #expect(state.nothingArrivedAnswer == .unknownDestination)
@@ -573,6 +815,51 @@ struct RetrieveInventorySummaryLanguageTests {
         #expect(english.hasSuffix(" The server answered that it does not know this computer as a destination (status 0xA801): in the server's Locations, a node needs the AE title MACD, the address of this computer and the port 11112."), "\(english)")
         let shown = state.summary(localized: Self.marked, listener: Self.listener)
         #expect(Self.unmarked(shown).allSatisfy { " ;,".contains($0) }, "\(shown)")
+    }
+
+    @Test func anAttemptIsNotExplainedByTheAnswerToAnEarlierMove() throws {
+        let folder = Folder(), unknown = "does not know this computer"
+        func begin() -> RetrieveInventory {
+            RetrieveInventoryStore().begin(study: "15.1", series: "", endpoint: "PACS", database: folder.path,
+                                           instances: listing(3), confirmed: true)
+        }
+        func move(_ inventory: RetrieveInventory, status: UInt, completed: UInt = 0) {
+            inventory.record(operation: "C-MOVE", status: status, completed: completed, failed: 0, warnings: 0, remaining: 0)
+        }
+        let first = begin()
+        move(first, status: 0xA801)
+        #expect(first.summary.contains(unknown))
+        first.finish()
+        // Read back from its manifest, the explanation stays.
+        #expect(RetrieveInventoryStore().load(study: "15.1", series: "", endpoint: "PACS", database: folder.path)?.summary.contains(unknown) == true)
+        // By WADO now, refused for another reason; then a C-MOVE no association carried.
+        let wado = begin()
+        wado.recordHTTPRejectedUID("1.2.1")
+        #expect(!wado.summary.contains(unknown), "\(wado.summary)")
+        wado.finish()
+        #expect(RetrieveInventoryStore().load(study: "15.1", series: "", endpoint: "PACS", database: folder.path)?.summary.contains(unknown) == false)
+        // An answered C-MOVE says its own answer.
+        let moved = begin()
+        move(moved, status: 0, completed: 3)
+        moved.finish()
+        let read = RetrieveInventoryStore().load(study: "15.1", series: "", endpoint: "PACS", database: folder.path)
+        #expect(read?.summary.contains("says it sent 3 instances") == true && read?.summary.contains(unknown) == false)
+    }
+
+    @Test func theAnswersOfEarlierAttemptsAreKeptUpToALimitAndAnOlderManifestReads() throws {
+        var older = Self.moved(status: 0xA801, completed: 0)
+        older.peerResponses = Array(repeating: older.peerResponses?.first ?? [:], count: 200)
+        // Without the field, as an earlier version wrote it.
+        let bytes = try JSONEncoder().encode(older)
+        #expect(!String(decoding: bytes, as: UTF8.self).contains("earlierResponses"))
+        var state = RetrieveInventoryState(record: try JSONDecoder().decode(RetrieveInventoryRecord.self, from: bytes))
+        #expect(state.nothingArrivedAnswer == .unknownDestination)
+        state.begin(Self.record(confirmed: true))
+        #expect(state.record.peerResponses?.count == RetrieveInventoryState.keptResponses && state.nothingArrivedAnswer == nil)
+        // A second retrieve that joins the attempt does not begin another.
+        state.record(operation: "C-MOVE", status: 0xA801, completed: 0, failed: 0, warnings: 0, remaining: 0)
+        state.begin(Self.record(confirmed: true))
+        #expect(state.nothingArrivedAnswer == .unknownDestination)
     }
 
     @Test func aMoveTheServerSentElsewhereSaysWhereToLook() {

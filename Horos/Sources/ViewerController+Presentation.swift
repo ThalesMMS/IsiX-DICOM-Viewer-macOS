@@ -116,9 +116,10 @@ public extension ViewerController {
         horosRotate(180)
     }
 
+    /// Draws the images again: the DICOM overlays are a layer over the picture, and nothing is read or lost.
     @objc(displayDICOMOverlays:)
     func displayDICOMOverlays(_ sender: Any!) {
-        revertSeries(self)
+        horos_seriesView?.imageViews()?.forEach { ($0 as? NSView)?.needsDisplay = true }
     }
 
     /// Reloads the series with the LUT preferences and goes back to the saved
@@ -130,9 +131,12 @@ public extension ViewerController {
         horos_imageView?.setWLWW(horos_imageView?.curDCM?.savedWL ?? 0, horos_imageView?.curDCM?.savedWW ?? 0)
     }
 
-    /// Turns the VOI LUT preference over and applies it a moment later.
+    /// Turns the VOI LUT preference over and applies it a moment later. The
+    /// images are read again for it: what the user made of them in memory goes
+    /// only if the user agrees, and otherwise nothing changes.
     @objc(useVOILUT:)
     func useVOILUT(_ sender: Any!) {
+        guard ViewerRereadLoss.isAccepted(in: self, title: NSLocalizedString("Use VOI LUT", comment: "")) else { return }
         let preferences = sessionGraph.preferences
         preferences.set(!preferences[ViewerPreferences.useVOILUT], for: ViewerPreferences.useVOILUT)
 
@@ -187,6 +191,10 @@ public extension ViewerController {
         let tiling = ViewerImageTiling.clamped(rows: rows, columns: columns)
 
         horos_seriesView?.setImageViewMatrix(forRows: tiling.rows, columns: tiling.columns, rescale: rescale)
+        // Each tile shows the field of view the whole image had, at a smaller
+        // zoom. A series fused with this one takes that zoom: the layer is
+        // drawn with it, and at another one the two would be of two sizes.
+        if horos_imageView?.window?.isVisible == true { ViewerFusedPair.frame(with: self, fresh: false, leads: true) }
 
         horos_imageView?.updateTilingViews()
     }
@@ -325,6 +333,10 @@ public extension ViewerController {
     @objc(setPostprocessed:)
     func setPostprocessed(_ v: Bool) {
         horos_postprocessed = v
+        if !v { // A series read from its files.
+            geometryState.planeChangeOriginals.keep(nil, of: nil)
+            geometryState.keyImagePhases.seriesShown(horos_fileList(at: 0) as? [Any] ?? [])
+        }
         NavigatorWindowController.navigatorWindowController()?.initView()
         updateNavigator()
     }

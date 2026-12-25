@@ -8,6 +8,7 @@
 //  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
+import Foundation
 import Testing
 import IsiXStorage
 
@@ -46,6 +47,34 @@ import IsiXStorage
         #expect(DatabaseVolume.dataVolume(dataFolderLocation: "/Volumes/Big/Data") == "/Volumes/Big")
         #expect(DatabaseVolume.dataVolume(dataFolderLocation: "/Users/someone/Data") == nil)
         #expect(DatabaseVolume.dataVolume(dataFolderLocation: nil) == nil)
+    }
+
+    /// The file is made by hand: the line break `echo` leaves is not part of the path.
+    @Test func theDataFolderIsTheOneNamedWhateverSurroundsIt() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("data-folder-\(UUID().uuidString)")
+        let data = folder.appendingPathComponent("Moved Data")
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        #expect(DatabaseVolume.dataFolder(ofDatabaseIn: nil) == nil)
+        #expect(DatabaseVolume.dataFolder(ofDatabaseIn: folder.path) == nil)
+        for contents in [data.path, data.path + "\n", " \t" + data.path + " \r\n\n"] {
+            try contents.write(to: folder.appendingPathComponent("DBFOLDER_LOCATION"), atomically: true, encoding: .utf8)
+            #expect(DatabaseVolume.dataFolder(ofDatabaseIn: folder.path) == data.path)
+        }
+        for blank in ["", "\n", " \t\r\n"] {
+            try blank.write(to: folder.appendingPathComponent("DBFOLDER_LOCATION"), atomically: true, encoding: .utf8)
+            #expect(DatabaseVolume.dataFolder(ofDatabaseIn: folder.path) == nil)
+        }
+
+        #expect(DatabaseVolume.isThere(dataFolder: data.path))
+        #expect(!DatabaseVolume.isThere(dataFolder: data.path + "\n") && !DatabaseVolume.isThere(dataFolder: data.path + " gone"))
+        // A file is no data folder; a link counts for what it leads to.
+        #expect(!DatabaseVolume.isThere(dataFolder: folder.path + "/DBFOLDER_LOCATION"))
+        try FileManager.default.createSymbolicLink(atPath: folder.path + "/Link", withDestinationPath: data.path)
+        #expect(DatabaseVolume.isThere(dataFolder: folder.path + "/Link"))
+        try FileManager.default.removeItem(at: data)
+        #expect(!DatabaseVolume.isThere(dataFolder: folder.path + "/Link"))
     }
 
     @Test func theWaitEndsOnQuitContinueTheVolumeOrTheTimeLimit() {

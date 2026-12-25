@@ -18,7 +18,9 @@ call and writes `<label>.json` under `local-validation/native-registration/`:
     blend       move the Fusion panel's blend slider to 25 % of its range through the host action; report the session blend and every pane's blending factor
     comparison  pending-comparison text between A and the other open viewer, then confirm and re-check
 
+    follow-up   launch a new isolated copy, review two dated CT studies and reopen
     python3 tools/exercise-native-registration.py --pid N landmarks
+    python3 tools/exercise-native-registration.py --app /path/to/development.app --fixture /path/to/synthetic-pair follow-up
 """
 import argparse
 import json
@@ -28,12 +30,21 @@ import subprocess
 import uuid
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--pid', type=int, required=True)
+parser.add_argument('--pid', type=int)
+parser.add_argument('--app', type=Path)
 parser.add_argument('--fixture', type=Path, default=Path('../DICOM_Example/local-validation/registration-2026-09-13'))
 parser.add_argument('--output', type=Path, default=Path('local-validation/native-registration'))
 parser.add_argument('--label')
-parser.add_argument('command', choices=['clear', 'landmarks', 'rois', 'fuse', 'plan', 'apply', 'dump', 'undo', 'rename', 'restore', 'comparison', 'blend'])
+parser.add_argument('command', choices=['follow-up', 'clear', 'landmarks', 'rois', 'fuse', 'plan', 'apply', 'dump', 'undo', 'rename', 'restore', 'comparison', 'blend'])
 args = parser.parse_args()
+if args.command == 'follow-up':
+    if not args.app or args.pid:
+        parser.error('follow-up needs --app and must use an isolated copy')
+    import follow_up_probe
+    follow_up_probe.run(args.app.resolve(), args.fixture.resolve(), args.output.resolve())
+    raise SystemExit()
+if not args.pid or args.app:
+    parser.error('provide the PID of the isolated registration viewer')
 label = args.label or args.command
 if args.pid <= 0 or not re.fullmatch('[a-z0-9-]+', label):
     parser.error('positive PID and a lowercase label')

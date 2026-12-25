@@ -159,14 +159,23 @@ public enum ImagePlaneCoordinates {
         }
     }
 
+    /// The corner of the first pixel of an image on its own row and column
+    /// cosines. The origin is that pixel's centre: half a pixel back along the
+    /// row and along the column, which are the patient's x and y only on an
+    /// axial image of a supine patient. An image without cosines projects to
+    /// zero, its half pixels with it.
+    private static func firstCorner(_ p: Plane) -> (Double, Double) {
+        let origin = projected(p.originX, p.originY, p.originZ, p.orientation)
+        guard is3D(p.orientation) else { return origin }
+        return (origin.0 - p.spacingX / 2, origin.1 - p.spacingY / 2)
+    }
+
     /// The shift, in pixels of `sender`, between the centres of two images,
     /// each origin taken at its first pixel's corner and projected on its own
     /// cosines; zero when either has pixels of no size. `senderRatio` is the
     /// sender's pixel aspect, which the vertical shift is scaled by.
     public static func originDelta(destination d: Plane, sender s: Plane, senderRatio: Double) -> CGPoint {
-        // DICOM Origin is the CENTER of the first pixel.
-        let destOrigin = projected(d.originX - d.spacingX / 2, d.originY - d.spacingY / 2, d.originZ, d.orientation)
-        let senderOrigin = projected(s.originX - s.spacingX / 2, s.originY - s.spacingY / 2, s.originZ, s.orientation)
+        let destOrigin = firstCorner(d), senderOrigin = firstCorner(s)
         var x = destOrigin.0 + d.spacingX * Double(d.width) / 2 - (senderOrigin.0 + s.spacingX * Double(s.width) / 2)
         var y = destOrigin.1 + d.spacingY * Double(d.height) / 2 - (senderOrigin.1 + s.spacingY * Double(s.height) / 2)
         x /= s.spacingX
@@ -234,6 +243,20 @@ public enum ImagePlaneCoordinates {
         return CGPoint(x: a.x * across - 0.5, y: a.y * down - 0.5)
     }
 
+    /// From the pixels of an image, corner to corner, to those of its
+    /// rendering: flipped, drawn into the scaled size, turned by `angle` radians
+    /// as the flips reversed it, and centred in the output.
+    public static func renderingTransform(width: Int, height: Int, scaledWidth: Int32, scaledHeight: Int32, angle: Float,
+                                          xFlipped: Bool, yFlipped: Bool, outputWidth: Int32, outputHeight: Int32) -> CGAffineTransform {
+        let across = (xFlipped ? -1 : 1) * Double(scaledWidth) / Double(width)
+        let down = (yFlipped ? -1 : 1) * Double(scaledHeight) / Double(height)
+        // Around the centre of the image, then of the output.
+        return CGAffineTransform(translationX: -Double(width) / 2, y: -Double(height) / 2)
+            .concatenating(CGAffineTransform(scaleX: across, y: down))
+            .concatenating(CGAffineTransform(rotationAngle: Double(angle)))
+            .concatenating(CGAffineTransform(translationX: Double(outputWidth) / 2, y: Double(outputHeight) / 2))
+    }
+
     /// The orientation of an image flipped and turned in the view by
     /// `rotation` degrees: the row and column cosines turned around the normal
     /// (the turn reversed by one flip, half a turn added by both), in single
@@ -284,6 +307,15 @@ public enum ImagePlaneCoordinates {
         if x >= 2147483647 { return Int32.max }
         if x <= -2147483648 { return Int32.min }
         return Int32(x)
+    }
+
+    /// `x` pixels as the whole number they are, when they are less than a
+    /// hundredth from one, and `x` itself otherwise. A quarter turn by an angle
+    /// in single precision leaves a whole number of pixels a millionth short,
+    /// which a conversion toward zero takes for the pixel before.
+    public static func wholePixels(_ x: Double) -> Double {
+        let whole = x.rounded()
+        return abs(x - whole) < 0.01 ? whole : x
     }
 
     /// A double to a C `long` (fcvtzs): toward zero, saturated, NaN to 0.

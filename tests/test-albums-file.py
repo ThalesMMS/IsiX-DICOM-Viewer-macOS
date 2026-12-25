@@ -33,9 +33,11 @@ kind and studies. The lookup, AlbumCatalog.indexOfAlbum(for:among:), is run
 from the IsiXDatabase sources with a replay of the reader's loop, the albums
 fetched in either order.
 
-A behavioural probe of the whole reader and writer would need DicomDatabase and
-its Core Data stack linked into a test; no existing probe links them, so their
-structure is checked here.
+What the two did is answered: the albums written, none when there are none and
+then no file, or the error; the albums that came in, new and found, or why none
+did. CoreDataAlbumStore's reader and writer run as they are over a store of a
+small model made here: a file that is not one of albums, and a save that fails,
+leave the database as it was.
 """
 from pathlib import Path
 import re
@@ -50,6 +52,7 @@ root = Path(__file__).resolve().parents[1]
 STORE = 'Horos/Sources/CoreDataAlbumStore.swift'
 ENTRY = 'Horos/Sources/DicomDatabase+Albums.swift'
 CATALOG = 'Modules/IsiXDatabase/Sources/AlbumCatalog.swift'
+FILE = 'Modules/IsiXDatabase/Sources/AlbumsFile.swift'
 
 
 def read(path):
@@ -89,18 +92,19 @@ else:
         failures.append('exportAlbumsFile has no loop over the albums')
     else:
         after_loop = save[loop_start + len(loop):]
-        writes = re.findall(r'Self\.write\(entries, toFile: path\)', save)
+        writes = re.findall(r'AlbumsFileEntry\.write\(entries, toFile: path\)', save)
         if len(writes) != 1:
             failures.append('exportAlbumsFile writes the file %d times, not once' % len(writes))
         if 'write(' in loop:
             failures.append('exportAlbumsFile still writes the file inside the loop, after every album')
-        elif 'Self.write(entries, toFile: path)' not in after_loop:
+        elif 'AlbumsFileEntry.write(entries, toFile: path)' not in after_loop:
             failures.append('exportAlbumsFile does not write the file after the loop')
         if 'removeItem(atPath: path)' in save:
             failures.append('exportAlbumsFile still deletes the file before writing it')
         if not re.search(r'HorosObjCException\.caught\(\{[^\n]*entries\.append\(', loop):
             failures.append('an album that raises still stops the others from being saved')
-    writer = block(store, store.find('static func write('))
+    file_source = read(FILE)
+    writer = block(file_source, file_source.find('static func write('))
     if 'options: .atomic' not in writer:
         failures.append('the albums file is not written atomically')
 
@@ -125,15 +129,15 @@ for needle in ('studyInstanceUID: read("studyInstanceUID"), patientName: read("n
         failures.append('the entry no longer reads the study as the file names it: %s' % needle)
 
 # The reader takes an entry without a name or predicate ...
-load = block(store, store.find('func importAlbumsFile('))
+load = block(store, store.find('func importAlbums('))
 if 'DatabaseAlbumCatalog.indexOfAlbum(for: entry, among: remaining.map(Self.candidate))' not in load:
-    failures.append('importAlbumsFile no longer looks each entry up with indexOfAlbum')
+    failures.append('importAlbums no longer looks each entry up with indexOfAlbum')
 # ... takes each album it finds out of the albums still to be found ...
 if 'album = remaining.remove(at: index)' not in load:
-    failures.append('importAlbumsFile leaves an album it found among those the next entry of the same name can find')
+    failures.append('importAlbums leaves an album it found among those the next entry of the same name can find')
 if 'album?.predicateString = entry.predicateString' not in load or \
         'predicateString = entry["predicateString"] as? String' not in catalog:
-    failures.append('importAlbumsFile no longer reads a missing predicate as nil')
+    failures.append('importAlbums no longer reads a missing predicate as nil')
 
 # ... and finds the album it created for it on an earlier import, one album
 # per entry when several have the same name or none. The probe replays the
@@ -156,7 +160,7 @@ func entry(_ name: String?, smart: Bool = false, _ uids: [String] = []) -> Album
     else { plist["studies"] = uids.map { ["studyInstanceUID": $0] } }
     return AlbumsFileEntry(propertyList: plist)!
 }
-/// The loop of importAlbumsFile, over the albums of the database in the order given.
+/// The loop of importAlbums, over the albums of the database in the order given.
 func load(_ file: [AlbumsFileEntry], into database: inout [Album], reversed: Bool) {
     var remaining = reversed ? database.reversed() : database
     for entry in file {
@@ -203,23 +207,166 @@ print("nameless=\(AlbumCatalog<Int>.indexOfAlbum(for: entry(nil), among: names) 
 print("absent=\(AlbumCatalog<Int>.indexOfAlbum(for: entry("Absent"), among: names) == nil)")
 print("noneWithoutName=\(AlbumCatalog<Int>.indexOfAlbum(for: entry(nil), among: [Album("Interesting Cases").candidate]) == nil)")
 print("noCandidates=\(AlbumCatalog<Int>.indexOfAlbum(for: entry(nil), among: []) == nil)")
+
+// --- the reader and the writer of CoreDataAlbumStore, over a store of their own
+let folder = URL(fileURLWithPath: CommandLine.arguments[1])
+@MainActor func inFolder(_ name: String) -> String { folder.appendingPathComponent(name).path }
+@MainActor func reason(_ body: () throws -> String) -> String {
+    do { return try body() } catch let error as AlbumsFileError { return "\(error)" } catch { return "\((error as NSError).domain) \((error as NSError).code)" }
+}
+let database = DicomDatabase(at: folder.appendingPathComponent("Database.sql"))
+let albums = CoreDataAlbumStore(database: database)
+@MainActor func stored() -> String {
+    let context = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+    context.persistentStoreCoordinator = database.managedObjectContext.persistentStoreCoordinator
+    return try! context.fetch(NSFetchRequest<DicomAlbum>(entityName: "Album")).map { album in
+        let uids = (album.studies?.allObjects as? [DicomStudy] ?? []).compactMap(\.studyInstanceUID).sorted()
+        return "\(album.name ?? "<none>")[\(uids.joined(separator: ","))]"
+    }.sorted().joined(separator: " ")
+}
+@MainActor func export(_ name: String) -> String { reason { "\(try albums.exportAlbumsFile(toPath: inFolder(name)))" } }
+@MainActor func bring(_ name: String) -> String {
+    reason { let read = try albums.importAlbumsFile(atPath: inFolder(name)); return "\(read.added) new, \(read.found) found" } + ": " + stored()
+}
+
+print("exportNone=\(export("none.albums")) file=\(FileManager.default.fileExists(atPath: inFolder("none.albums")))")
+try! AlbumsFileEntry.write([entry("Teaching", ["1", "2"]).propertyList, entry("CT", smart: true).propertyList], toFile: inFolder("two.albums"))
+print("import=\(bring("two.albums"))")
+print("importAgain=\(bring("two.albums"))")
+print("export=\(export("out.albums")) \((try? AlbumsFileEntry.entries(ofFileAtPath: inFolder("out.albums")))?.count ?? -1)")
+try! FileManager.default.createDirectory(atPath: inFolder("locked"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o555])
+print("exportRefused=\(export("locked/out.albums"))")
+print("exportNoFolder=\(export("absent/out.albums"))")
+
+try! "any text at all".write(toFile: inFolder("text.albums"), atomically: true, encoding: .utf8)
+(["name": "Teaching"] as NSDictionary).write(toFile: inFolder("dictionary.albums"), atomically: true)
+(["Teaching", "CT"] as NSArray).write(toFile: inFolder("strings.albums"), atomically: true)
+([["title": "a playlist"]] as NSArray).write(toFile: inFolder("others.albums"), atomically: true)
+for name in ["text", "dictionary", "strings", "others", "missing"] { print("import-\(name)=\(bring(name + ".albums"))") }
+
+// A change that waits to be saved does not go with the albums that could not be.
+try! AlbumsFileEntry.write([entry("New", ["3"]).propertyList, entry("Teaching", ["4"]).propertyList], toFile: inFolder("more.albums"))
+let waiting = NSEntityDescription.insertNewObject(forEntityName: "Album", into: database.managedObjectContext) as! DicomAlbum
+waiting.name = "Waiting"
+database.managedObjectContext.savesLeft = 1
+print("importUnsaved=\(bring("more.albums")) pending=\(database.managedObjectContext.hasChanges)")
+"""
+
+# What the reader and the writer reach of the application, over a model made here.
+STORE_DOUBLES = r"""
+import CoreData
+
+@objc(DicomAlbum) final class DicomAlbum: NSManagedObject {
+    @NSManaged var name: String?
+    @NSManaged var smartAlbum: NSNumber?
+    @NSManaged var predicateString: String?
+    @NSManaged var studies: NSSet?
+    func addStudiesObject(_ study: DicomStudy) { mutableSetValue(forKey: "studies").add(study) }
+}
+@objc(DicomStudy) final class DicomStudy: NSManagedObject {
+    @NSManaged var studyInstanceUID: String?, name: String?, patientID: String?, patientUID: String?
+    @NSManaged var studyName: String?, modality: String?, accessionNumber: String?
+    @NSManaged var dateOfBirth: Date?, date: Date?
+    func addSeriesObject(_ series: DicomSeries) { mutableSetValue(forKey: "series").add(series) }
+}
+@objc(DicomSeries) final class DicomSeries: NSManagedObject {
+    @NSManaged var name: String?
+    @NSManaged var id: NSNumber?
+}
+/// Refuses its saves once `savesLeft` are done.
+final class Context: NSManagedObjectContext, @unchecked Sendable {
+    var savesLeft = Int.max
+    override func save() throws {
+        guard savesLeft > 0 else { throw CocoaError(.fileWriteOutOfSpace) }
+        savesLeft -= 1
+        try super.save()
+    }
+}
+final class DicomDatabase {
+    let managedObjectContext: Context!
+    init(at url: URL) {
+        func attribute(_ name: String, _ type: NSAttributeType) -> NSAttributeDescription {
+            let made = NSAttributeDescription()
+            (made.name, made.attributeType, made.isOptional) = (name, type, true)
+            return made
+        }
+        func entity(_ name: String, _ properties: [NSPropertyDescription]) -> NSEntityDescription {
+            let made = NSEntityDescription()
+            (made.name, made.managedObjectClassName, made.properties) = (name, "Dicom" + name, properties)
+            return made
+        }
+        func relate(_ one: NSEntityDescription, _ key: String, _ other: NSEntityDescription, _ inverse: String, toOne: Bool) {
+            let there = NSRelationshipDescription(), back = NSRelationshipDescription()
+            (there.name, there.destinationEntity, there.maxCount, there.isOptional) = (key, other, 0, true)
+            (back.name, back.destinationEntity, back.maxCount, back.isOptional) = (inverse, one, toOne ? 1 : 0, true)
+            (there.inverseRelationship, back.inverseRelationship) = (back, there)
+            one.properties.append(there)
+            other.properties.append(back)
+        }
+        let album = entity("Album", [attribute("name", .stringAttributeType), attribute("smartAlbum", .booleanAttributeType),
+                                     attribute("predicateString", .stringAttributeType)])
+        let texts = ["studyInstanceUID", "name", "patientID", "patientUID", "studyName", "modality", "accessionNumber"]
+        let study = entity("Study", texts.map { attribute($0, .stringAttributeType) } + ["dateOfBirth", "date"].map { attribute($0, .dateAttributeType) })
+        let series = entity("Series", [attribute("name", .stringAttributeType), attribute("id", .integer32AttributeType)])
+        relate(album, "studies", study, "albums", toOne: false)
+        relate(study, "series", series, "study", toOne: true)
+        let model = NSManagedObjectModel()
+        model.entities = [album, study, series]
+        let context = Context(concurrencyType: .mainQueueConcurrencyType)
+        context.persistentStoreCoordinator = NSPersistentStoreCoordinator(managedObjectModel: model)
+        _ = try! context.persistentStoreCoordinator!.addPersistentStore(ofType: NSSQLiteStoreType, configurationName: nil, at: url)
+        managedObjectContext = context
+    }
+    func studyEntity() -> NSEntityDescription { managedObjectContext.persistentStoreCoordinator!.managedObjectModel.entitiesByName["Study"]! }
+    func objects(forEntity entity: NSEntityDescription, predicate: NSPredicate) -> [Any]? {
+        let request = NSFetchRequest<NSManagedObject>()
+        (request.entity, request.predicate) = (entity, predicate)
+        return try? managedObjectContext.fetch(request)
+    }
+}
+typealias DatabaseAlbumCatalog = AlbumCatalog<NSManagedObjectID>
+func N2ManagedObjectContextPerformAndWait(_ context: NSManagedObjectContext, _ block: () -> Void) { context.performAndWait(block) }
+enum DicomDatabaseObjC {
+    static func log(_ exception: NSException, stack: Bool, _ function: String) {}
+    static func set(_ object: NSManagedObject, _ key: String) -> NSSet? { object.value(forKey: key) as? NSSet }
+}
+enum HorosObjCException {
+    static func caught(_ body: () -> Void) -> NSException? { body(); return nil }
+    static func throwing<T, Failure: Error>(_ failure: (NSException) -> Failure, _ body: () throws -> T) throws -> T { try body() }
+}
 """
 if len(sys.argv) > 1:
     failures.append('the lookup is run from the working tree only')
 else:
     with tempfile.TemporaryDirectory() as tmp:
         try:
-            probe = module_driver('IsiXDatabase', PROBE, Path(tmp) / 'probe')
+            adapter = Path(tmp) / 'adapter.swift'
+            adapter.write_text(STORE_DOUBLES + block(reader, reader.find('func albumsFileEntry(')) + '\n\nstruct CoreDataAlbumStore {\n'
+                               '    let database: DicomDatabase\n\n' + store[store.index('    // MARK: The albums file'):])
+            probe = module_driver('IsiXDatabase', 'import CoreData\n' + PROBE, Path(tmp) / 'probe', [str(adapter)])
         except subprocess.CalledProcessError as error:
             failures.append('the lookup does not compile with IsiXDatabase:\n' + (error.stderr or '')[-1500:])
         else:
-            ran = subprocess.run([str(probe)], capture_output=True, text=True)
+            data = Path(tmp) / 'data'
+            data.mkdir()
+            ran = subprocess.run([str(probe), str(data)], capture_output=True, text=True, timeout=120)
             found = dict(line.split('=', 1) for line in ran.stdout.splitlines() if '=' in line)
+            two = ': CT[] Teaching[1,2]'
+            answers = {'exportNone': '0 file=false', 'import': '2 new, 0 found' + two, 'importAgain': '0 new, 2 found' + two,
+                       'export': '2 2', 'exportRefused': 'NSCocoaErrorDomain 513', 'exportNoFolder': 'NSCocoaErrorDomain 4',
+                       **{'import-' + name: 'notAnAlbumsFile' + two for name in ('text', 'dictionary', 'strings', 'others')},
+                       'import-missing': 'NSCocoaErrorDomain 260' + two,
+                       'importUnsaved': 'NSCocoaErrorDomain 640%s Waiting[] pending=false' % two}
+            for key, want in answers.items():
+                if found.get(key) != want:
+                    failures.append('the albums file, %s: %r, expected %r' % (key, found.get(key), want))
             expected = {'named': '2', 'nameless': '1', 'absent': 'true', 'noneWithoutName': 'true', 'noCandidates': 'true'}
             for label in ('sameName', 'noNames', 'nested', 'smartAndNot', 'onePresent', 'distinct'):
                 expected[label] = expected[label + '-reversed'] = 'idempotent'
             wrong = {k: (found.get(k), v) for k, v in expected.items() if found.get(k) != v}
-            if wrong or ran.returncode:
+            if ran.returncode:
+                failures.append('the probe ended with %d: %s' % (ran.returncode, ran.stderr[-1500:]))
+            if wrong:
                 failures.append('indexOfAlbum and the reader loop give %r (found, expected): an album is not found again,'
                                 ' or a repeated import changes the albums' % wrong)
 
@@ -227,4 +374,5 @@ if failures:
     print('FAIL:\n  ' + '\n  '.join(failures))
     sys.exit(1)
 print('PASS: the albums file is written once, whole and atomically; a nameless album does not cut it short,'
-      ' and is found again, not created again, when the file is read; a repeated import is idempotent')
+      ' and is found again, not created again, when the file is read; a repeated import is idempotent;'
+      ' what was written and read is answered, and a file or a save that fails leaves the database as it was')

@@ -15,6 +15,12 @@ to white, and ramps across the texel instead of snapping to the texel grid;
 the same holds against bone on the high side, with the window inverted too,
 and the result is kept within the four texels a linear sample reads, not all
 sixteen.
+
+A reduced picture - a radiograph fitted to its window - shows the mean of the
+image each target pixel covers, scalar and colour alike: a target of 2 x 2
+pixels, a microcalcification, stays above its background at every position,
+reduced 3 and 4.5 times, and its contrast summed over the picture keeps within a
+tenth of what the image has. At 1:1 and enlarged the samples are as before.
 """
 from pathlib import Path
 import argparse
@@ -127,7 +133,22 @@ import IsiXImaging
                 var rgb=[UInt8]()
                 for channel in 0..<3 {
                     let intensity:Double
+                    // Reduced, the mean of the linear samples over the pixel.
+                    let across=(Double(frame.mapping.z)/sx,Double(frame.mapping.w)/sx)
+                    let down=(Double(frame.geometry.x)/sy,Double(frame.geometry.y)/sy)
+                    let n=max(1,Int((hypot(across.0,across.1)-0.01).rounded(.up))), m=max(1,Int((hypot(down.0,down.1)-0.01).rounded(.up)))
                     if nearest { intensity=scalar(Int(floor(x)),Int(floor(y)),channel) }
+                    else if n>1 || m>1 {
+                        var sum=0.0
+                        for j in 0..<m { for i in 0..<n {
+                            let a=(Double(i)+0.5)/Double(n)-0.5, d=(Double(j)+0.5)/Double(m)-0.5
+                            let xx=x+a*across.0+d*down.0-0.5, yy=y+a*across.1+d*down.1-0.5, x0=Int(floor(xx)), y0=Int(floor(yy))
+                            let dx=xx-Double(x0), dy=yy-Double(y0)
+                            sum+=scalar(x0,y0,channel)*(1-dx)*(1-dy)+scalar(x0+1,y0,channel)*dx*(1-dy)
+                                + scalar(x0,y0+1,channel)*(1-dx)*dy+scalar(x0+1,y0+1,channel)*dx*dy
+                        }}
+                        intensity=sum/Double(n*m)
+                    }
                     else if cubic {
                         let a=Double(frame.window.x)-Double(frame.window.y)/2, b=Double(frame.window.x)+Double(frame.window.y)/2
                         let margin=abs(Double(frame.window.y))/2
@@ -202,7 +223,7 @@ import IsiXImaging
             if transform==1 { frame.mapping=SIMD4(8,0,-8,0) }
             if transform==2 { frame.mapping=SIMD4(1,0.3,4,1);frame.geometry.x = -1;frame.geometry.y=3 }
             try renderer.update(frame)
-            for size in [(8,5),(17,11),(6,16)] {
+            for size in [(8,5),(17,11),(6,16),(3,2)] {
                 let actual=[UInt8](try renderer.renderBGRA(width:size.0,height:size.1))
                 let reference=expected(frame,size.0,size.1,color,nearest,cubic:cubic)
                 let errors=zip(actual,reference).map { abs(Int($0)-Int($1)) }
@@ -212,6 +233,63 @@ import IsiXImaging
                 checked += size.0*size.1
             }
         }}}}}
+        // A target of 2 x 2 pixels in a uniform background, a radiograph's
+        // microcalcification, reduced 3 and 4.5 times: above the background at
+        // every one of 64 positions against the target's pixels, and its
+        // contrast summed over the picture what the image has within a tenth.
+        // The colour image is as many grey bytes.
+        do {
+            let ew=100, eh=100, side=20
+            let gray:[UInt8]=(0..<256).flatMap { i -> [UInt8] in [UInt8(i),UInt8(i),UInt8(i),255] }
+            func spot(_ background:Float,_ target:Float) -> [Float] {
+                (0..<ew*eh).map { (44...45).contains($0 % ew) && (44...45).contains($0 / ew) ? target : background }
+            }
+            // In grey levels: the background at 20 and the target 220 above it.
+            let floats=spot(20,240)
+            let bytes=floats.flatMap { [UInt8(255),UInt8($0),UInt8($0),UInt8($0)] }
+            for reduction in [3.0,4.5] { for color in [false,true] { for cubic in (color ? [false] : [false,true]) {
+                var lowest=255.0, sums=[Double]()
+                for phase in 0..<64 {
+                    let span=Double(side)*reduction
+                    let x0=Double(phase%8)/8*reduction, y0=Double(phase/8)/8*reduction
+                    var contrast=[Double](repeating:0,count:side*side)
+                    // Drawn with the level moved by eighths of a grey level and
+                    // averaged, which tells the contrast finer than a byte, over
+                    // the corner's background. A colour index is truncated where
+                    // a grey one is rounded.
+                    let fractions=8
+                    for part in 0..<fractions {
+                        let value:NSMutableDictionary=["width":ew,"height":eh,"clut":Data(gray),
+                            "pixels":color ? Data(bytes) : floats.withUnsafeBytes { Data($0) },
+                            "frameIdentity":"synthetic/spot","level":(color ? 127.5 : 128)-(Double(part)+0.5)/Double(fractions),"widthWindow":255.0,
+                            "screenToPixel":[x0,y0,x0+span,y0,x0,y0+span],"viewSize":[Double(side),Double(side)],"isColor":color]
+                        if cubic { value["softwareScale"]=2 }
+                        try renderer.update(try PlanarFrame(value))
+                        let shown=[UInt8](try renderer.renderBGRA(width:side,height:side))
+                        for i in 0..<side*side { contrast[i]+=Double(Int(shown[4*i])-Int(shown[0]))/Double(fractions) }
+                    }
+                    lowest=min(lowest,contrast.max()!)
+                    sums.append(contrast.reduce(0,+)*reduction*reduction/(4*220))
+                }
+                print("reduced \(reduction) times, color=\(color) cubic=\(cubic): peak at least \(lowest) levels of 220, contrast \(sums.min()!)...\(sums.max()!)")
+                fflush(stdout)
+                precondition(lowest >= 4, "a target of 2 x 2 pixels vanishes, reduced \(reduction) times")
+                precondition(sums.allSatisfy { abs($0-1) <= 0.1 }, "the contrast of a target changes with its position, reduced \(reduction) times")
+                checked += 64*side*side
+            }}}
+            // A texel of no value is left out of the mean; a pixel over none but
+            // such texels shows nothing, not the first colour of the table.
+            var holed=[Float](repeating:100,count:ew*eh)
+            holed[10*ew+10]=Float.nan
+            for y in 40..<60 { for x in 40..<60 { holed[y*ew+x]=Float.nan } }
+            var table=gray; table[2]=255
+            try renderer.update(try PlanarFrame(["width":ew,"height":eh,"pixels":holed.withUnsafeBytes { Data($0) },"clut":Data(table),
+                "frameIdentity":"synthetic/holes","level":127.5,"widthWindow":255.0,
+                "screenToPixel":[0.0,0.0,90.0,0.0,0.0,90.0],"viewSize":[30.0,30.0]]))
+            let shown=[UInt8](try renderer.renderBGRA(width:30,height:30))
+            precondition(shown[4*(3*30+3)] == 100, "a texel of no value reached the mean: \(shown[4*(3*30+3)])")
+            precondition(Array(shown[4*(16*30+16)..<4*(16*30+16)+3]) == [0,0,0], "a mean of no value is drawn: \(Array(shown[4*(16*30+16)..<4*(16*30+16)+4]))")
+        }
         // A CT's padding outside its field of view next to tissue: -8192 HU,
         // then 40 HU, in a 45/310 window whose bottom is -110 HU. Enlarged in HU
         // by Lanczos, the tissue at the edge rang to +889 HU, white. The bounded

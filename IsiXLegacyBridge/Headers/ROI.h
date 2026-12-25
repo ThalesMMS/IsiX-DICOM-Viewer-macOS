@@ -80,7 +80,8 @@ ISIX_LEGACY_CLASS(ROI)
 @property double pixelSpacingX, pixelSpacingY;
 @property NSPoint imageOrigin;
 @property BOOL locked;
-/// The application's statistics, when the ROI is in a viewer.
+/// The statistics on pix, or on the viewer's image the ROI is in, as
+/// -[DCMPix computeROI::::::] takes them; 0, and the command fails, without either.
 @property(readonly) float min, max, mean;
 
 - (void) setROIMode: (long) mode;
@@ -108,7 +109,8 @@ ISIX_LEGACY_CLASS(ROI)
 - (void) setColor: (RGBColor) color;
 @property double sliceThickness;
 
-/// In cm², 0 without pixel spacing.
+/// In cm², 0 without pixel spacing: of the outline the viewer shows, smoothed
+/// as splinePoints, or of the painted pixels of a brush ROI.
 - (float) roiArea;
 - (NSPoint) centroid;
 /// The length of a line in cm (in pixels without pixel spacing); pixels receives it in pixels.
@@ -119,6 +121,7 @@ ISIX_LEGACY_CLASS(ROI)
 - (NSPoint) pointAtIndex: (NSUInteger) index;
 - (void) setPoint: (NSPoint) point atIndex: (NSUInteger) index;
 - (void) addPoint: (NSPoint) point;
+/// The outline as the viewer shows it, smoothed while its preference asks for it.
 - (NSMutableArray*) splinePoints;
 
 - (void) roiMove: (NSPoint) offset;

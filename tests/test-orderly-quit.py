@@ -11,7 +11,9 @@ quitting.
 What must stay true:
 
 - AppKit's question before every orderly end, -applicationShouldTerminate:,
-  reaches OrderlyQuit, which answers "later", drains the incoming import and
+  reaches OrderlyQuit, which answers "later", drains the incoming import, stops
+  the deletion of files before the database is let go of, which waited for the
+  last of them with the main thread held, and
   only then stops the listeners and background threads. A timeout reopens
   admission and refuses termination before any irreversible stop;
 - the stops are the same, in the same order and made once, whether the Quit
@@ -91,10 +93,10 @@ check(rest == ['quit.agree()', 'NSApp.terminate(sender)', 'quit.withdrawAgreemen
       "the rest of quitting has something other than AppKit's own termination, agreed beforehand")
 # One copy of each stop, in what OrderlyQuit is given.
 work = body(lifecycle, 'private func makeQuit() -> OrderlyQuit')
-for stop in ('databaseIngest.stopScheduler()', '.stopListeners(before:', 'cleanupFinishedThreads(nil)', 'waitUntilIdle(before:',
+for stop in ('databaseIngest.stopScheduler()', 'deleteQueue?.stop(before:', '.stopListeners(before:', 'cleanupFinishedThreads(nil)', 'waitUntilIdle(before:',
              'NSApp.reply(toApplicationShouldTerminate:'):
     check(lifecycle.count(stop) == 1 and stop in work, '%s is not made in one place, the stops given to OrderlyQuit' % stop)
-check('BrowserQuitAgreement(browser: self.browser).allowsQuit(asking: asking)' in body(work, 'agrees:')
+check('BrowserQuitAgreement(browser: self.browser, goesOnQuitting: true).allowsQuit(asking: asking)' in body(work, 'agrees:')
       and 'BrowserQuitAgreement(browser: self.browser).closeViewersAndDetachDatabase()' in body(work, 'begin:')
       and 'stopScheduler()' in body(work, 'begin:'),
       'quitting must keep the database and scheduler until the readers have left')
@@ -118,11 +120,17 @@ check(all(action not in agreement for action in ('closeAllWindows()', 'closeView
       'an agreement that can still be withdrawn closes viewers or detaches the database')
 check(statements(body(window, 'func shouldTerminate(_ sender: Any!) -> Bool')) == ['BrowserQuitAgreement(browser: self).given(asking: true)'],
       '-[BrowserController shouldTerminate:] no longer asks as before')
-check(len(re.findall(r'\bif asking && ', agreement)) == 2 and agreement.count('runModal()') + agreement.count('runInformational(') == 2,
+# The third is the disc's annotations, whose alert is in DiscAnnotations.swift, and the
+# fourth the ROIs drawn on images that no file has, whose alert is in ViewerUnstoredROIs.swift.
+check(len(re.findall(r'\bif asking && ', agreement)) == 4 and 'if asking && !browser.sourceList.discAnnotations.allowsQuit(' in agreement
+      and 'if asking && !ViewerUnstoredROIs.allowsLeaving(' in agreement and agreement.count('runModal()') + agreement.count('runInformational(') == 2,
       'a question of quitting is put when nobody is asked, or a new one is not')
 # Before the database window exists there is nothing to ask, on any route: the
-# Quit command agrees as an Apple event does.
-check(statements(agreement)[:1] == ['guard let browser else { return true }'],
+# Quit command agrees as an Apple event does. Only the copy of an index to the
+# current model refuses first, as a launch makes one too: its thread would go on
+# while the process ends.
+check(statements(agreement)[:5] == ['if !DatabaseModelUpgrade.copying.isEmpty {', 'NSSound.beep()', 'return false', '}',
+                                    'guard let browser else { return true }'],
       'the agreement refuses, or asks, when there is no database window')
 check(0 <= agreement.find('DatabaseRebuildService.waitForRebuildsBeforeQuitting()') < agreement.find('if asking && '),
       'the wait for a rebuild of the index depends on someone being asked')
@@ -171,6 +179,17 @@ check('lifecycle.restartAlreadyAgreed(self, droppingArgumentsFor: stale)'
       and 'finishTermination(sender)' in body(lifecycle, 'func finishTerminationToReopen(_ sender: Any?)'),
       'the relaunch after the database window agreed does not go on to the rest of quitting')
 
+# An update asks before it replaces the application, which the administrator's
+# password or an error may still stop: the question closes nothing, and the
+# viewers and the database leave with the quit, after the replacement.
+offer = source_text('UpdateCheckScheduler')
+check('confirmQuit: { BrowserQuitAgreement(browser: graph.currentBrowser).allowsQuit(asking: true) }' in offer
+      and 'shouldTerminate(' not in offer and 'given(asking:' not in offer and 'closeViewersAndDetachDatabase' not in offer,
+      'the installation of an update closes the viewers and the database before the application is replaced')
+installing = body(source_text('UpdateInstaller'), 'private func verified(')
+check(-1 < installing.find('while !confirmQuit()') < installing.find('UpdateBundle.replace(') < installing.find('        quit()\n'),
+      'the installation of an update does not ask, replace and quit in that order')
+
 project = (root / 'Horos.xcodeproj/project.pbxproj').read_text(encoding='latin1')
 for name in ('OrderlyQuit', 'BrowserQuitAgreement'):
     check('%s.swift in Sources' % name in project, '%s.swift is not in the application target' % name)
@@ -206,6 +225,8 @@ final class Record: @unchecked Sendable {
     nonisolated(unsafe) var waitsOnMain = false
     nonisolated(unsafe) var mainServedDuringWait = false
     nonisolated(unsafe) var listenerDeadline = Date.distantPast
+    nonisolated(unsafe) var deletionStops = true
+    nonisolated(unsafe) var deletionDeadline = Date.distantPast
     nonisolated(unsafe) var replies = 0
     /// What the image views were told, in order: false to stop drawing.
     var draws: [Bool] = []
@@ -219,6 +240,12 @@ final class Record: @unchecked Sendable {
             begin: { record.add("begin") },
             stopImports: { gate.stop(); record.add("stop imports") },
             resumeImports: { gate.reopen(); record.add("resume imports") },
+            stopDeletion: { [unowned self] deadline in
+                record.add("stop deletion")
+                deletionDeadline = deadline
+                if Thread.isMainThread { waitsOnMain = true }
+                return deletionStops
+            },
             stopListeners: { [unowned self] deadline in
                 record.add("stop listeners")
                 listenerDeadline = deadline
@@ -268,7 +295,7 @@ final class Record: @unchecked Sendable {
     }
 }
 
-let stops = ["stop imports", "wait for imports", "begin", "stop listeners",
+let stops = ["stop imports", "wait for imports", "stop deletion", "begin", "stop listeners",
              "cancel threads", "cancel threads", "cancel threads", "end", "reply yes"]
 
 for route in [QuitRoute.person, .sessionEnd] {
@@ -317,6 +344,16 @@ do { // a quit Apple event of a person: the Dock, a script
     let entries = scenario.record.all.count
     CFRunLoopRunInMode(.defaultMode, 0.3, false)
     expect(scenario.record.all.count == entries, "something ran again after the reply")
+}
+
+do { // files still being deleted at the deadline: said, and the other stops follow
+    let scenario = Scenario(), start = Date()
+    scenario.deletionStops = false
+    expect(scenario.quit.request(.person) == .later, "a quit during a deletion is not answered later")
+    scenario.serveUntilReply()
+    expect(scenario.record.all.filter { !$0.hasPrefix("log:") } == ["ask"] + stops && scenario.record.all.contains { $0.hasPrefix("log: Files still") },
+           "a deletion that does not stop: \(scenario.record.all)")
+    expect((9...11).contains(scenario.deletionDeadline.timeIntervalSince(start)), "the deletion does not get ten seconds to stop")
 }
 
 do { // the end of the session: the same stops, no question

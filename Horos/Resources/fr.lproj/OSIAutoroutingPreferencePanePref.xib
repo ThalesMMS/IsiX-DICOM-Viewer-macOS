@@ -445,7 +445,7 @@ Appuyez sur la touche Suppr pour supprimer un itinéraire</string>
                                     <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" id="309">
                                         <font key="font" metaFont="miniSystem"/>
                                         <string key="title" base64-UTF8="YES">
-VW4gZmlsdHJlIHZpZGUgcm91dGUD4oCoVE9VVEVTIGxlcyBpbWFnZXMK
+VW4gZmlsdHJlIHZpZGUgcm91dGXigKhUT1VURVMgbGVzIGltYWdlcwo
 </string>
                                         <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
                                         <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>

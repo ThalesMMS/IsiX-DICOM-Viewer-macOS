@@ -111,6 +111,25 @@ extension Float: PreferenceValue {
     public var preferenceObject: Any? { self as NSNumber }
 }
 
+/// A number a person typed in a settings pane, which could be stored as the
+/// text typed: with a decimal comma in many regions, where `Float` stops
+/// reading. Text with one comma and no point has a decimal comma, whatever the
+/// region is now; the rest is read as `Float` reads it.
+public struct TypedDecimal: PreferenceValue {
+    public let value: Float
+
+    public init(_ value: Float) { self.value = value }
+
+    public static func reading(_ object: Any?) -> Self {
+        if let text = object as? String, !text.contains("."), text.count(where: { $0 == "," }) == 1 {
+            return Self(Float.reading(text.replacingOccurrences(of: ",", with: ".")))
+        }
+        return Self(Float.reading(object))
+    }
+
+    public var preferenceObject: Any? { value.preferenceObject }
+}
+
 extension Double: PreferenceValue {
     /// As `double(forKey:)`: a number's value; the leading number of text, as
     /// `doubleValue` of the text reads it; anything else is 0.

@@ -63,9 +63,9 @@ public extension ViewerController {
     /// With `generateMissingROIs`, ROIs are morphed into the slices between
     /// two ROIs of that name first (and, without `generatedROIs`, the ones
     /// generated before are deleted); `generatedROIs` collects the new ones.
-    /// `pts` receives the contour points in patient coordinates, closed by
-    /// three points above and below; `data` the statistics of the values
-    /// under the ROIs, with the volume and the ROIs.
+    /// `pts` receives the contour points in patient coordinates, closed by three points above and
+    /// below; `data` the statistics of the values under the ROIs, with the volume and the ROIs, or
+    /// only the partial volume and the "missingImages" when images between the ROIs have none.
     @objc(computeVolume:points:generateMissingROIs:generatedROIs:computeData:error:)
     func computeVolume(_ selectedRoi: ROI!, points pts: AutoreleasingUnsafeMutablePointer<NSMutableArray?>!,
                        generateMissingROIs: Bool, generatedROIs: NSMutableArray!, computeData data: NSMutableDictionary!,

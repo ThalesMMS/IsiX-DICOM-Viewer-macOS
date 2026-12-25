@@ -157,16 +157,19 @@ def phantom(folder: Path, size: int, slices: int) -> str:
     return uids["main"]
 
 
-def prepare(app: Path, out: Path) -> Path:
+def prepare(app: Path, out: Path, probe: str = "probe-mpr-scroll-burst") -> Path:
     entitlements = plistlib.loads((ROOT / "build/Development/entitlements.plist").read_bytes())
     entitlements["com.apple.security.cs.allow-dyld-environment-variables"] = True
     path = out / "probe-entitlements.plist"
     path.write_bytes(plistlib.dumps(entitlements))
     subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--options", "runtime", "--entitlements", str(path),
                     str(app)], check=True, capture_output=True)
-    dylib = out / "probe-mpr-scroll-burst.dylib"
-    subprocess.run(["xcrun", "clang", "-dynamiclib", "-fobjc-arc", "-framework", "Cocoa",
-                    str(ROOT / "tools/probe-mpr-scroll-burst.m"), "-o", str(dylib)], check=True)
+    dylib = out / f"{probe}.dylib"
+    executable = app / "Contents/MacOS/IsiX DICOM Viewer"
+    architectures = subprocess.check_output(["xcrun", "lipo", "-archs", str(executable)], text=True).split()
+    flags = [value for arch in architectures for value in ("-arch", arch)]
+    subprocess.run(["xcrun", "clang", *flags, "-dynamiclib", "-fobjc-arc", "-framework", "Cocoa",
+                    str(ROOT / f"tools/{probe}.m"), "-o", str(dylib)], check=True)
     return dylib
 
 

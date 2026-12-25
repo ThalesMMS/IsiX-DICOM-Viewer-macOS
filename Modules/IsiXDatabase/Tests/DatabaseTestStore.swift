@@ -13,10 +13,10 @@ import Foundation
 
 /// The study, series and image entities of the database, with the attributes
 /// and relationships the reparse and the merge of series read and write, in
-/// an in-memory store. The context is on the main queue and belongs to the
+/// an in-memory store, or in a SQLite one at `url`. The context is on the main queue and belongs to the
 /// main actor: the test runner serves the main run loop, where a main-queue
 /// context processes its changes on its own.
-@MainActor func makeDatabaseContext() throws -> NSManagedObjectContext {
+@MainActor func makeDatabaseContext(at url: URL? = nil) throws -> NSManagedObjectContext {
     func attribute(_ name: String, _ type: NSAttributeType) -> NSAttributeDescription {
         let made = NSAttributeDescription()
         made.name = name
@@ -40,16 +40,26 @@ import Foundation
     let seriesImages = relationship("images", to: image, many: true), imageSeries = relationship("series", to: series, many: false)
     studySeries.inverseRelationship = seriesStudy; seriesStudy.inverseRelationship = studySeries
     seriesImages.inverseRelationship = imageSeries; imageSeries.inverseRelationship = seriesImages
-    study.properties = [attribute("name", .stringAttributeType), studySeries]
-    series.properties = [attribute("seriesInstanceUID", .stringAttributeType), attribute("name", .stringAttributeType),
+    // As the database's model: a series deleted takes its images with it.
+    studySeries.deleteRule = .cascadeDeleteRule; seriesImages.deleteRule = .cascadeDeleteRule
+    study.properties = [attribute("name", .stringAttributeType), attribute("numberOfImages", .integer32AttributeType),
+                        attribute("studyInstanceUID", .stringAttributeType), attribute("id", .stringAttributeType),
+                        attribute("studyName", .stringAttributeType), attribute("patientID", .stringAttributeType),
+                        attribute("patientUID", .stringAttributeType), attribute("dateOfBirth", .dateAttributeType),
+                        attribute("patientSex", .stringAttributeType), attribute("date", .dateAttributeType), studySeries]
+    series.properties = [attribute("id", .integer32AttributeType), attribute("seriesInstanceUID", .stringAttributeType), attribute("name", .stringAttributeType),
                          attribute("numberOfImages", .integer32AttributeType), attribute("thumbnail", .binaryDataAttributeType),
+                         attribute("seriesSOPClassUID", .stringAttributeType),
                          seriesStudy, seriesImages]
     image.properties = [attribute("instanceNumber", .integer32AttributeType), attribute("pathString", .stringAttributeType),
-                        attribute("extension", .stringAttributeType), imageSeries]
+                        attribute("pathNumber", .integer32AttributeType),
+                        attribute("extension", .stringAttributeType), attribute("sopInstanceUID", .stringAttributeType),
+                        attribute("compressedSopInstanceUID", .binaryDataAttributeType),
+                        attribute("frameID", .integer32AttributeType), attribute("comment", .stringAttributeType), imageSeries]
     let model = NSManagedObjectModel()
     model.entities = [study, series, image]
     let coordinator = NSPersistentStoreCoordinator(managedObjectModel: model)
-    try coordinator.addPersistentStore(ofType: NSInMemoryStoreType, configurationName: nil, at: nil)
+    try coordinator.addPersistentStore(ofType: url == nil ? NSInMemoryStoreType : NSSQLiteStoreType, configurationName: nil, at: url)
     let context = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
     context.persistentStoreCoordinator = coordinator
     return context

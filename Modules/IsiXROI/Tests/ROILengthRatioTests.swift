@@ -186,10 +186,11 @@ import Testing
         undefined.ratio = .init(value: nil, numerator: 1, denominator: nil)
         let rows = ROICSVExport.roiRows([entry(ROICSVExport.TypeCode.length, "frontal horns", length: 3.1),
                                          entry(ROICSVExport.TypeCode.length, "skull", length: 10), label, undefined])
-        #expect(rows[0].suffix(3) == ["Ratio", "Numerator ROI", "Denominator ROI"])
-        #expect(rows[1].suffix(3) == ["", "", ""] && rows[1][8] == "3.1000")
-        #expect(rows[3].suffix(3) == ["0.3100", "1", "2"] && rows[3][5] == "Text")
-        #expect(rows[4].suffix(3) == ["", "1", ""])
+        let ratio = ROICSVExport.roiHeader.firstIndex(of: "Ratio")!
+        #expect(rows[0][ratio...ratio + 2] == ["Ratio", "Numerator ROI", "Denominator ROI"])
+        #expect(rows[1][ratio...ratio + 2] == ["", "", ""] && rows[1][8] == "3.1000")
+        #expect(rows[3][ratio...ratio + 2] == ["0.3100", "1", "2"] && rows[3][5] == "Text")
+        #expect(rows[4][ratio...ratio + 2] == ["", "1", ""])
         #expect(rows.allSatisfy { $0.count == ROICSVExport.roiHeader.count })
     }
 }

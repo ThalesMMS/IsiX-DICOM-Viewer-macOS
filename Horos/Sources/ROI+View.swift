@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXROI
 
 // What a ROI asks of the view it is drawn in, of the view's window and of the
 // text overlay, by the Objective-C selectors they answer.
@@ -54,7 +55,8 @@ import Cocoa
     var curDCM: DCMPix? { get }
     @objc(window) var roiWindow: ROIDrawingWindow? { get }
     var drawingFrameRect: NSRect { get }
-    @objc(blendingView) var roiBlendingView: ROIDrawingView? { get }
+    /// The fused view while its series is drawn over the image, nil otherwise.
+    @objc(fusedViewShown) var fusedViewShown: ROIDrawingView? { get }
     var origin: NSPoint { get }
     var rotation: Float { get }
     var xFlipped: Bool { get }
@@ -105,6 +107,16 @@ import Cocoa
 /// DCMView, the class: its display settings.
 @objc protocol ROIViewClass: NSObjectProtocol {
     func setDefaults()
+}
+
+extension ROI: ROIViewLinked {
+    /// The view shown last is being released, while other views may still list
+    /// this ROI. Its field is emptied without being read, which would retain it.
+    public final func forgetView(at address: UnsafeRawPointer) {
+        guard linkedView == address else { return }
+        linkedView = nil
+        _curView = nil
+    }
 }
 
 extension ROI {

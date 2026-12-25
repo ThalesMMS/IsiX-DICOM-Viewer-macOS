@@ -12,6 +12,7 @@ sys.path.insert(0, str(root / 'tools'))
 import object_probe  # noqa: E402
 sys.path.insert(0, str(root / 'tests'))
 import isix_modules  # noqa: E402
+from sources import source_text  # noqa: E402
 
 # NSFileManager (N2) is Swift, and -confirmDirectoryAtPath:subDirectory:
 # is a private Swift method. The program drives it through the public selector
@@ -103,15 +104,33 @@ with tempfile.TemporaryDirectory(prefix='horos-file-safety-') as folder:
     renamed.write_bytes(valid.read_bytes())
     run('validate', renamed, 1)
     run('validate', work / 'missing.sql', 1)
-    for name in ('IsiX Data', 'IsiX DICOM Viewer Data', 'Isis DICOM Viewer Data'):
+    # A copy of a data folder is a database under any name of the folder; what
+    # is no index stays refused there, and as it was.
+    for name in ('IsiX Data', 'IsiX DICOM Viewer Data', 'Isis DICOM Viewer Data', 'Backup of May'):
         named = work / ('named-' + name) / name / 'Database.sql'
         named.parent.mkdir(parents=True)
         named.write_bytes(valid.read_bytes())
         run('validate', named, 0)
-    other = work / 'other-name' / 'Some Data' / 'Database.sql'
-    other.parent.mkdir(parents=True)
-    other.write_bytes(valid.read_bytes())
-    run('validate', other, 1)
+    for number, refused in enumerate((text, external, malformed)):
+        other = work / ('other-%d' % number) / 'Some Data' / 'Database.sql'
+        other.parent.mkdir(parents=True)
+        other.write_bytes(refused.read_bytes())
+        before = digest(other)
+        run('validate', other, 1)
+        assert digest(other) == before and len(list(other.parent.iterdir())) == 1, str(refused)
+    # Every way in asks the validator before anything is opened: the drop on the
+    # study list goes through the method of the menu, and opens no file itself.
+    def method(name, signature):
+        source = source_text(name)
+        at = source.index('    ' + signature)
+        return source[at:source.index('\n    }\n', at)]
+    opening = method('DroppedFilesImport', 'func openDatabaseFile(')
+    assert 0 < opening.index('guard Self.isDatabaseIndex(path) else {') < opening.index('DicomDatabase(atPath: path)')
+    assert 'if HorosIsDatabaseFile(path) { return true }' in method('DroppedFilesImport', 'private static func isDatabaseIndex(')
+    assert 'if openDatabaseFile(paths) { return [] }' in method('DroppedFilesImport', 'func addOrOpen(')
+    drop = method('MyOutlineView', 'public func terminateDrag(')
+    assert 'droppedFiles.openDatabaseFile(paths) == true' in drop, 'a file dropped on the list is not validated'
+    assert '"sql"' not in drop and drop.count('DicomDatabase(atPath:') == 1, 'the drop opens a .sql file by itself'
     run('directory', work / 'new' / 'nested', 0)
     assert (work / 'new' / 'nested').is_dir()
     if len(sys.argv) > 1:

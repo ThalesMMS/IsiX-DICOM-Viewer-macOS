@@ -125,6 +125,9 @@ public final class ReportImageInsertion: NSObject {
     /// could not take the figure.
     @objc public static func lastErrorMessage() -> String {
         let last = lastErrorLock.withLock { storedLast }
+        if let cause = last.error?[fileErrorKey] as? String {
+            return String(format: NSLocalizedString("The images could not be inserted: %@\n\nThe original report and the source images have been preserved.", comment: "Images into a report; followed by what the system answered when a file could not be written"), cause)
+        }
         return errorMessage(code: appleScriptErrorCode(last.error), in: last.kind)
     }
 
@@ -134,6 +137,10 @@ public final class ReportImageInsertion: NSObject {
     public static func errorMessage(from error: NSDictionary?) -> String {
         errorMessage(code: appleScriptErrorCode(error), in: nil)
     }
+
+    /// In `lastError`, what the system answered when a file could not be
+    /// written: the copy, or the report itself.
+    private static let fileErrorKey = "HorosReportImageFileError"
 
     /// What a report that its editor has open is refused with: the number the
     /// system has for a file that is busy.
@@ -158,6 +165,8 @@ public final class ReportImageInsertion: NSObject {
             return NSLocalizedString("Microsoft Word is not installed or could not be located (error -1728). Install Word with creation and editing enabled to insert images into a .doc or .docx report. The original report and the source images have been preserved.", comment: "")
         case reportOpenInEditor where kind == .word:
             return NSLocalizedString("The report is open in Microsoft Word. Close it there, then insert the images again. The original report and the source images have been preserved.", comment: "")
+        case reportOpenInEditor where kind == .pages:
+            return NSLocalizedString("The report is open in Pages and could not be saved and closed there. Save and close it, then insert the images again. The original report and the source images have been preserved.", comment: "")
         case -10024:
             return NSLocalizedString("Pages could not insert the image into that container (error -10024). The original report and the source images have been preserved.", comment: "")
         case -43:
@@ -400,6 +409,28 @@ public final class ReportImageInsertion: NSObject {
         return (1...answer.numberOfItems).compactMap { answer.atIndex($0)?.stringValue }
     }
 
+    /// Whether Word does not have the report open. A Word that is running is
+    /// asked for the files of its documents - nothing is sent to one that is
+    /// not, which has none - and a report among them, changed or not, is for
+    /// the user to close. A Word that cannot be asked is not taken for one that
+    /// has nothing open: the insertion fails with what it answered.
+    static func isClosedInWord(_ report: String, wordIsRunning: Bool, send: PagesApplication.Target.Send) -> Bool {
+        guard wordIsRunning else { return true }
+        // An answer that is no list of files is no answer either.
+        guard let files = send(wordDocumentsScript, []).flatMap(wordFiles(in:)) else {
+            if lastError == nil {
+                rememberError(code: -1712, message: "Microsoft Word did not say which documents it has open", in: .word)
+            }
+            return false
+        }
+        let wanted = PagesApplication.Target.fileURL(report)?.path
+        if files.contains(where: { PagesApplication.Target.fileURL($0)?.path == wanted }) {
+            rememberError(code: reportOpenInEditor, message: "The report is open in Microsoft Word", in: .word)
+            return false
+        }
+        return true
+    }
+
     /// The figures into the Word document whose file is `file`, from the one
     /// whose file is `figures` - each written as Word itself wrote it when
     /// asked, so that the two are the same string. The report is saved and
@@ -536,9 +567,15 @@ public final class ReportImageInsertion: NSObject {
             let copies = prepare(sources: sources, directory: work.appendingPathComponent("images").path)
             guard copies.count == sources.count else { return false }
             guard perform(kind, prepared.path, copies) else { return false }
-            _ = try FileManager.default.replaceItemAt(original, withItemAt: prepared)
+            // The copy is on the volume of the temporary folder, and the
+            // report may be on another, which no rename reaches: the
+            // replacement is prepared beside the report.
+            var failure: NSError?
+            guard HorosReplaceReportFile(prepared.path, original.path, &failure) else { throw failure ?? CocoaError(.fileWriteUnknown) }
             return true
         } catch {
+            NSLog("---- the images could not be inserted into the report: %@", error as NSError)
+            lastError = [fileErrorKey: error.localizedDescription]
             return false
         }
     }
@@ -615,19 +652,63 @@ public final class ReportImageInsertion: NSObject {
             rememberError(code: -43, message: "Pages is not installed")
             return false
         }
-        return insertIntoPages(images, copy: path, in: pages, open: { copy in
-            // Waiting on NSWorkspace's completion handler from the main thread
-            // is a deadlock; Pages is asked what it has open instead.
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = false
-            NSWorkspace.shared.open([URL(fileURLWithPath: copy)], withApplicationAt: pages.url,
-                                    configuration: configuration, completionHandler: nil)
-        }, send: { source, arguments in
-            PagesDocumentFill.execute(source, arguments) { number, message in
-                rememberError(code: number, message: message, in: .pages)
-            }
-        })
+        return insertIntoPages(images, copy: path, in: pages, open: { openInBackground($0, with: pages.url) }, send: sendToPages)
     }
+
+    static func sendToPages(_ source: String, _ arguments: [String]) -> NSAppleEventDescriptor? {
+        PagesDocumentFill.execute(source, arguments) { number, message in
+            rememberError(code: number, message: message, in: .pages)
+        }
+    }
+
+    /// Hands a file to an application that stays behind. Nothing waits for
+    /// NSWorkspace's completion handler: from the main thread that is a
+    /// deadlock, and the editor is asked what it has open instead.
+    static func openInBackground(_ path: String, with application: URL) {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        NSWorkspace.shared.open([URL(fileURLWithPath: path)], withApplicationAt: application,
+                                configuration: configuration, completionHandler: nil)
+    }
+
+    /// What became of a report Pages may have had open.
+    enum ReportInPages {
+        case notOpen, closed
+        /// Not saved, not closed, or Pages could not be asked: `lastError` says which.
+        case stillOpen
+    }
+
+    /// Saves the report open in Pages, if it has changes, and closes it. The
+    /// document is the one whose file is `report`; another of the same name is
+    /// left alone.
+    static func closeReport(at report: String, in pages: PagesApplication.Target, send: PagesApplication.Target.Send) -> ReportInPages {
+        guard let inventory = send(pages.script(PagesApplication.Target.documentsScript), [pages.identifier]) else { return .stillOpen }
+        guard let document = PagesApplication.Target.documentID(forFile: report, in: inventory) else { return .notOpen }
+        guard send(pages.script(pagesSaveAndCloseScript), [document]) != nil else {
+            // A Pages that does not answer, or may not be asked, has a sentence of its own.
+            if ![-1712, -609, -1743].contains(appleScriptErrorCode(lastError)) {
+                rememberError(code: reportOpenInEditor, message: "The report open in Pages could not be saved and closed", in: .pages)
+            }
+            return .stillOpen
+        }
+        return .closed
+    }
+
+    /// Saves the document of an id, when it has changes, and closes it. One
+    /// that still has changes after that stays open.
+    static let pagesSaveAndCloseScript = """
+    on run argv
+      with timeout of 120 seconds
+        tell application id "__PAGES_BUNDLE_ID__"
+          set d to document id (item 1 of argv)
+          if modified of d then save d
+          if modified of d then error "The report still has changes after it was saved."
+          close d saving no
+        end tell
+      end timeout
+      return "done"
+    end run
+    """
 
     /// The insertion into a Pages report, apart from Pages itself: `open`
     /// hands Pages the copy and `send` a script with its arguments.

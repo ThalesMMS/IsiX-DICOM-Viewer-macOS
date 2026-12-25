@@ -50,6 +50,12 @@ public protocol CompressionHelperProcess: AnyObject {
     var terminationStatus: Int32 { get }
     /// It ended on a signal it did not catch: it crashed.
     var endedOnUncaughtSignal: Bool { get }
+    /// Only requests in flight when the service stopped. Unknown means none.
+    var interruptedFiles: [String] { get }
+}
+
+public extension CompressionHelperProcess {
+    var interruptedFiles: [String] { [] }
 }
 
 /// Compressing or decompressing files in the Decompress helper, a chunk of
@@ -76,7 +82,7 @@ public enum CompressionHelperRun {
         public var logStackTrace: (String) -> Void
         /// A helper that could not be started, and why.
         public var logLaunchFailure: (Error) -> Void
-        /// A compressing helper crashed: what to do with all the files given.
+        /// A compressing helper crashed during these specific requests.
         public var crashed: ([String]) -> Void
         /// Asked once a chunk has ended: whether the run stops there, the
         /// chunks after it not started. Never, unless set: a caller whose
@@ -136,7 +142,11 @@ public enum CompressionHelperRun {
                 } else if compressing && task.endedOnUncaughtSignal {
                     succeeded = false
                     environment.logStackTrace("***** Decompress process crashed.")
-                    environment.crashed(files)
+                    if dest != "sameAsDestination" {
+                        let interrupted = Set(task.interruptedFiles)
+                        let candidates = subArray.filter { interrupted.contains($0) }
+                        if !candidates.isEmpty { environment.crashed(candidates) }
+                    }
                 }
                 if !task.isRunning && task.terminationStatus != 0 {
                     succeeded = false

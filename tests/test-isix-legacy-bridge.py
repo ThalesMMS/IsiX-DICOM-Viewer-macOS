@@ -19,7 +19,14 @@ rewrites of deprecated calls; nothing by hand):
   viewer); all are written for manual reference counting;
 - the test's own probe (tests/fixtures/isix-legacy-bridge/KitProbe), once with
   manual reference counting and once with ARC: pixels changed and given back,
-  window level, ROIs created, renamed, selected and removed.
+  window level, ROIs created, renamed, selected and removed; and a second
+  command run again after the viewer was calibrated and after its stack was
+  turned, neither of which the application announces, and then on a viewer
+  with polygons, a pencil stroke and a brush ROI, whose areas are compared
+  with the application's own (ROISpline.swift and ROIPlanarGeometry.swift);
+  how often the kit asks for the pixels of an image it draws or measures; the
+  statistics of ROIs in the viewer and in none, on the viewer's pixels, on a
+  copy's and on changed ones, and the error of a ROI that cannot be measured.
 
 It checks that the kit compiles without warnings; that each bundle links only
 the kit and the system, carries no former Info.plist key and no former SDK;
@@ -30,6 +37,7 @@ each one and that each does what the original did.
 from pathlib import Path
 import importlib.util
 import json
+import math
 import os
 import plistlib
 import re
@@ -89,6 +97,70 @@ for header in sorted((KIT / 'Headers').glob('*.h')):
               f'{header.name} does not give the legacy name')
 
 
+# The outlines LegacyHarness.swift draws and the probe makes, at half coordinates.
+def ellipse(count, turn=1):
+    return [(80.5 + 60 * math.cos(2 * math.pi * turn * i / count), 50.5 + 28 * math.sin(2 * math.pi * turn * i / count)) for i in range(count)]
+
+
+OUTLINES = {'polygon': (11, ellipse(8), True), 'polyline': (10, ellipse(6, 0.75), False), 'pencil': (15, ellipse(40), True)}
+TURNED = [(40.5, 40.5), (52.5, 56.5), (44.5, 62.5), (32.5, 46.5)]
+APPLICATION = '''
+import Foundation
+let shapes = try! JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile()) as! [[[Double]]]
+let shown = shapes.map { shape -> [String: Any] in
+    let outline = ROISpline.smooth(shape.map { CGPoint(x: $0[0], y: $0[1]) }, scale: 5).points
+    let area = outline.withUnsafeBufferPointer { ROIPlanarGeometry.area(ofPolygon: $0.baseAddress, count: $0.count) }
+    return ["area": area, "outline": outline.map { [$0.x, $0.y] }]
+}
+FileHandle.standardOutput.write(try! JSONSerialization.data(withJSONObject: shown))
+'''
+
+
+def application_outlines(work):
+    """The smoothed outlines and their areas in pixels, by the application's own code."""
+    work.mkdir()
+    (work / 'main.swift').write_text(APPLICATION)
+    sources = [ROOT / 'Modules/IsiXROI/Sources' / name for name in ('ROISpline.swift', 'ROIPlanarGeometry.swift')]
+    subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', '-o', str(work / 'shown'), str(work / 'main.swift'), *map(str, sources)], check=True)
+    shapes = [points + points[:1] if closed else points for _, points, closed in OUTLINES.values()]
+    run = subprocess.run([str(work / 'shown')], input=json.dumps(shapes).encode(), capture_output=True, check=True, timeout=60)
+    return dict(zip(OUTLINES, json.loads(run.stdout)))
+
+
+def inside(outline):
+    """How many pixels of the 160 x 100 image have their centre inside the outline."""
+    count = 0
+    edges = list(zip(outline, outline[1:] + outline[:1]))
+    for y in (row + 0.5 for row in range(100)):
+        crossings = sorted((b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0] for a, b in edges if (a[1] > y) != (b[1] > y))
+        for low, high in zip(crossings[::2], crossings[1::2]):
+            count += sum(low <= column + 0.5 < high for column in range(160))
+    return count
+
+
+def shoelace(outline):
+    return abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(outline, outline[1:] + outline[:1]))) / 2
+
+
+def check_moves(module, moves):
+    """The ROI after each way of moving it that KitProbeFilter.m has: one, where the plugin put it."""
+    def at(place, kept=False, kind='rectangle', points='1.0000,1.0000 4.0000,3.0000'):
+        return f'{place} {kind} moved [{points}] selected false text true' + (' kept' if kept else '')
+    everywhere = [at('0:0'), at('0:1'), at('0:2')]
+    expected = [('from image 2 to 1, lists read once', [at('0:1')]), ('from 1 to 2, lists read once', [at('0:2')]),
+                ('from 2 to 1, added first', [at('0:1')]), ('from 1 to 2, added first', [at('0:2')]),
+                ('from 2 to 1, removed first', [at('0:1')]), ('from 1 to 2, removed first', [at('0:2')]),
+                ('one object on three images', everywhere[:2] + [at('0:2', kept=True)]), ('a new object on three images', everywhere),
+                ('a move the application refuses', [at('0:2', kept=True)]),
+                ('a move of a painted ROI', [at('0:2', kept=True, kind='brush', points='')]),
+                ('from the first time to the second', [at('1:1')]), ('from the second time to the first', [at('0:1')]),
+                ('a painted ROI to another time', [at('0:2', kept=True, kind='brush', points='')])]
+    check(len(moves) == len(expected), f'{module}: {len(moves)} moves of a ROI')
+    for (way, rois), (failure, *found) in zip(expected, moves):
+        refused = 'refuses' in way or 'painted' in way
+        check(found == rois and bool(failure) == refused, f'{module}: {way}: {found}, failure {failure!r}; expected {rois}')
+
+
 def scan(bundle):
     tag = bundle.name + ': '
     info = plistlib.loads((bundle / 'Contents' / 'Info.plist').read_bytes())
@@ -135,6 +207,7 @@ with tempfile.TemporaryDirectory(prefix='isix-legacy-bridge-') as temporary:
     for bundle in bundles:
         scan(bundle)
 
+    application = application_outlines(work / 'application')
     loading = work / 'loading'
     build_module('IsiXPluginLoading', loading, extra=['-target', 'arm64-apple-macos15.0'])
     harness = work / 'LegacyHarness'
@@ -153,6 +226,9 @@ with tempfile.TemporaryDirectory(prefix='isix-legacy-bridge-') as temporary:
     check('deallocated instance' not in run.stderr, 'a zombie was messaged: ' + run.stderr[-2000:])
     probes = {arc: plistlib.loads(Path(f'{probe_output}-{arc}.plist').read_bytes())
               for arc in (0, 1) if Path(f'{probe_output}-{arc}.plist').is_file()}
+    loops = {arc: [plistlib.loads(Path(f'{probe_output}-{arc}-{name}.plist').read_bytes()) for name in ('loop', 'later')
+                   if Path(f'{probe_output}-{arc}-{name}.plist').is_file()] for arc in (0, 1)}
+    again = {arc: [plistlib.loads(path.read_bytes()) for path in sorted(work.glob(f'probe-{arc}-again*.plist'))] for arc in (0, 1)}
 
     if report:
         check(report['unprefixedLegacyClasses'] == [], f'legacy names in the runtime: {report["unprefixedLegacyClasses"]}')
@@ -164,7 +240,8 @@ with tempfile.TemporaryDirectory(prefix='isix-legacy-bridge-') as temporary:
 
         cardiac = report.get('CardiacTaggingMRI', {})
         check(cardiac.get('commands') == ['Tagging MRI|imageFilters|viewer'], f'Cardiac commands {cardiac.get("commands")}')
-        check(cardiac.get('viewers') == 2 and cardiac.get('derivedFrom') == [0, 1, 2, 3], f'Cardiac new viewer: {cardiac}')
+        check(cardiac.get('viewers') == 2 and cardiac.get('derivedFrom') == [0, 1, 2, 3]
+              and cardiac.get('derivedKeepsUnit') is True, f'Cardiac new viewer: {cardiac}')
         check(cardiac.get('maxDifference', 1) <= 1e-4 and cardiac.get('sourceUnchanged') is True, f'Cardiac values: {cardiac}')
 
         vertebra = report.get('Vertebra', {})
@@ -188,7 +265,14 @@ with tempfile.TemporaryDirectory(prefix='isix-legacy-bridge-') as temporary:
             check(probe.get('commits') == 1 and probe.get('slice1Doubled') is True and probe.get('othersUnchanged') is True,
                   f'{module} pixels: {probe}')
             check(probe.get('level') == [123, 456], f'{module} window level {probe.get("level")}')
+            messages = probe.get('unmeasurable', [])
+            check(len(messages) == 3 and all(f'unmeasurable {i} cannot be measured' in m for i, m in enumerate(messages)),
+                  f'{module} ROIs that cannot be measured: {messages}')
             check(probe.get('roisLeft') == [], f'{module} left ROIs {probe.get("roisLeft")}')
+            check_moves(module, probe.get('moves', []))
+            check(probe.get('loopReads', 10 ** 6) <= 3 * 500, f'{module}: {probe.get("loopReads")} images asked for their ROIs by a loop over 500')
+            # The first click is refused, for the user filtered the image; the second changes the user's pixels.
+            check(probe.get('filtered') == {'commits': 1, 'first': 507, 'others': [500]}, f'{module}: an image filtered under a window: {probe.get("filtered")}')
 
     check(sorted(probes) == [0, 1], f'probe reports: {sorted(probes)}')
     for arc, probe in probes.items():
@@ -207,7 +291,76 @@ with tempfile.TemporaryDirectory(prefix='isix-legacy-bridge-') as temporary:
               tag + f'ROIs {probe["roisAfterAdd"]}')
         check(abs(probe['polygonCentroid'][0] - 2.5) < 1e-4 and abs(probe['polygonCentroid'][1] - 13 / 6) < 1e-4,
               tag + f'centroid {probe["polygonCentroid"]}')
+        # The pixels are asked for once, whatever the size, in gray and in colour.
+        small, large = probe['asked']
+        for size, (gray, colour) in ((8, small), (32, large)):
+            check(gray['values'] == [1, 2, size * (size - 2)] and gray['drawn'] and colour['drawn'], tag + f'gray values {gray}')
+            check(all(abs(a - b) < 1e-4 for a, b in zip(colour['values'], [28 / 3, 29 / 3, size * (size - 2)])), tag + f'colour values {colour}')
+        for kind in (0, 1):
+            check(small[kind]['byValues'] == large[kind]['byValues'] == 1 and small[kind]['byDrawing'] == large[kind]['byDrawing'] > 0,
+                  tag + f'pixels asked for {probe["asked"]}')
+        # The application measures 12 pixels for this rectangle, its harness without a deviation;
+        # the kit the 6 whose centres are inside: columns 1-3, rows 1-2, here 19 20 21 / 21 22 23.
+        def near(key, expected):
+            check(all(abs(a - b) < 1e-3 for a, b in zip(probe[key], expected, strict=True)), tag + f'{key} {probe[key]}, expected {expected}')
+        hosts = [expected_mean, expected_mean * 12, 0, 19, 26]
+        near('viewerROI', hosts)
+        near('viewerROIOnCopy', hosts)
+        near('ownROI', [21, 126, 2 ** 0.5, 19, 23])
+        near('viewerROIOnOwnPixels', [11, 66, (58 / 5) ** 0.5, 7, 15])
+        near('ownROIMean', [11, 7, 15])
+        near('viewerROIOnChangedPixels', [31, 186, 554 ** 0.5, 20, 79])
+        check(abs(probe['viewerROIMeanOnChangedPixels'] - 31) < 1e-4 and abs(probe['viewerROIMeanAfter'] - expected_mean) < 1e-4,
+              tag + f'means {probe["viewerROIMeanOnChangedPixels"]} {probe["viewerROIMeanAfter"]}')
         check(probe['roisAtEnd'] == 0, tag + f'ROIs at the end {probe["roisAtEnd"]}')
+
+    # The ROIs of a series of 500 images, asked for as a whole for each image, and
+    # read later, after the application added one without a notice.
+    for arc, reports in loops.items():
+        check(len(reports) == 2, f'probe arc={arc}: {len(reports)} reports of the loop over the images')
+        if len(reports) == 2:
+            loop, later = reports
+            check(loop['images'] == 500 and loop['rois'] == 0 and loop['seconds'] < 0.5, f'probe arc={arc}: the loop over the images: {loop}')
+            check(later['names'] == ['added later'], f'probe arc={arc}: ROIs read later {later["names"]}')
+
+    # The second command, on the images the first one kept: twice as the first
+    # left the viewer, then calibrated, then with the stack turned. Slice 1 was doubled.
+    for arc, runs in again.items():
+        tag = f'probe arc={arc}, second command: '
+        check(len(runs) == 5, tag + f'{len(runs)} runs')
+        if len(runs) != 5:
+            continue
+        drawn = runs.pop()
+
+        def measured(name, found, pixels, count, mm2=0.5 * 0.75):
+            area = pixels * mm2 / 100
+            check(abs(found[0] - area) < area * 0.001 and abs(found[1] - count) <= 2,
+                  tag + f'{name} has the area and pixels {found}, expected {[area, count]}')
+        rois = {roi['name']: roi for roi in drawn['rois']}
+        check(sorted(rois) == sorted([*OUTLINES, 'turned', 'painted']), tag + f'ROIs {sorted(rois)}')
+        for name, (kind, points, _) in OUTLINES.items():
+            check(rois[name]['type'] == kind, tag + f'{name} is of type {rois[name]["type"]}')
+            measured(name, rois[name]['shown'], application[name]['area'], inside(application[name]['outline']))
+            measured(name + ' not smoothed', rois[name]['clicked'], shoelace(points), inside(points))
+        # A rectangle turned in the viewer or by the plugin keeps straight sides.
+        for state in ('shown', 'clicked'):
+            measured('turned', rois['turned'][state], shoelace(TURNED), inside(TURNED))
+        # The kit does not read a mask the user painted, so it has no values of it.
+        measured('painted', rois['painted']['shown'], 6, 0)
+        brush, polygon, turned = drawn['made']
+        measured('the brush made', brush, 5, 5)
+        measured('the polygon made', polygon, application['polygon']['area'], inside(application['polygon']['outline']))
+        measured('the rectangle turned', turned, 200, 200)
+        for number, (run, spacing, left, turned) in enumerate(zip(runs, ([0.5, 0.75], [0.5, 0.75], [1, 1.5], [1, 1.5]),
+                                                                  (-10, -10, -20, -20), (False, False, False, True))):
+            expected = [{'same': True, 'first': float((10 + 3 * s) * (2 if s == 1 else 1)), 'middle': (15.5 + 3 * s) * (2 if s == 1 else 1),
+                         'spacing': spacing, 'origin': [left, 20, 30 + 2 * s], 'location': 2 * s, 'uid': f'1.2.3.4.{s}'}
+                        for s in (range(2, -1, -1) if turned else range(3))]
+            check(run['images'] == expected, tag + f'run {number} reads {run["images"]}, expected {expected}')
+            area = 4 * spacing[0] * 2 * spacing[1] / 100
+            rois = [(roi['name'], roi['image'], round(roi['area'], 6)) for roi in run['rois']]
+            check(rois == [('kept', 2 if turned else 0, round(area, 6))], tag + f'run {number} has the ROIs {rois}')
+        check([run['thickness'] for run in runs] == [2, 7, 7, 7], tag + f'thickness {[run["thickness"] for run in runs]}')
 
 if failures:
     print('\n'.join(failures))

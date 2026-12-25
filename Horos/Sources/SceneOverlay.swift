@@ -9,6 +9,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import AppKit
+import IsiXImaging
 
 /// The 2D layer of a VTK scene without VTK drawing it. The VTK adapter reads
 /// what VTK's text actors and 2D actors hold after a render
@@ -39,14 +40,13 @@ final class HorosSceneOverlay: NSObject {
         overlay.canvas.set(modelview: CGAffineTransform(a: 2.0 / CGFloat(width), b: 0, c: 0, d: 2.0 / CGFloat(height), tx: -1, ty: -1),
                            viewport: NSRect(x: 0, y: 0, width: width, height: height))
 
+        let anatomy = (view as? VRView)?.volumeOrientation ?? (view as? SRView)?.volumeOrientation ?? .biped
         if let rotation = frame.cubeRotation, let context = overlay.canvas.modelContext() {
             VROverlay.drawOrientationCube(in: context,
                                           rect: CGRect(x: 0.9 * CGFloat(width), y: 0.9 * CGFloat(height),
                                                        width: 0.1 * CGFloat(width), height: 0.1 * CGFloat(height)),
                                           viewRotation: rotation,
-                                          labels: [NSLocalizedString("L", comment: "L: Left"), NSLocalizedString("R", comment: "R: Right"),
-                                                   NSLocalizedString("P", comment: "P: Posterior"), NSLocalizedString("A", comment: "A: Anterior"),
-                                                   NSLocalizedString("S", comment: "S: Superior"), NSLocalizedString("I", comment: "I: Inferior")])
+                                          labels: anatomy.displayLetters.faces)
         }
 
         // The canvas the frame made current, as the ROI calls drew on it.
@@ -74,6 +74,12 @@ final class HorosSceneOverlay: NSObject {
             }
         }
 
+        if view is SRView, let warning = anatomy.limitation {
+            VROverlay.addText(warning, fontFamily: "Helvetica", fontSize: 12 * scale, bold: true,
+                              red: 1, green: 1, blue: 1, opacity: 1, x: CGFloat(width) / 2, y: CGFloat(height) * 0.9,
+                              justification: 1, verticalJustification: 2, viewHeight: CGFloat(height), scale: scale,
+                              window: view.window, overlay: overlay)
+        }
         let dpi = frame.dpi > 0 ? frame.dpi : 72.0 * Double(scale)
         for item in frame.items {
             if let text = item as? IsiXVTKOverlayText {

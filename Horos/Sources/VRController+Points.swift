@@ -54,23 +54,21 @@ extension VRController {
         return add2DPoint(x, y, z, mm, RGBColor(red: 0, green: 1, blue: 2))
     }
 
-    /// A point ROI on the slice nearest to `z`, at (x, y), whose position in
-    /// millimetres is `mm`; `rgb` its colour unless it is (0, 1, 2).
+    /// A point ROI of the 2D viewer for the point at voxel (x, y, z) of the
+    /// window's volume, whose position in millimetres is `mm`; `rgb` its colour
+    /// unless it is (0, 1, 2).
     /// Answers whether the point was added, as later headers of the plugin SDK declare it.
     @objc(add2DPoint:::::)
     @discardableResult
     public final func add2DPoint(_ x: Float, _ y: Float, _ z: Float, _ mm: UnsafeMutablePointer<Float>!, _ rgb: RGBColor) -> Bool {
-        guard let viewer2D = viewer2DStorage, let firstDCMPix = viewer2D.pixList()?.object(at: 0) as? DCMPix else { return false }
         // find the slice where we want to add the point
-        let sliceNumber = Int(Double(z) + 0.5)
-        guard sliceNumber >= 0 && sliceNumber < (viewer2D.pixList()?.count ?? 0) else { return false }
+        guard let viewer2D = viewer2DStorage, let (sliceNumber, image, pixel) = viewerPlace(x, y, z, mm, in: viewer2D) else { return false }
         // Create the new 2D Point ROI
-        guard let new2DPointROI = ROI(type: .t2DPoint, Float(firstDCMPix.pixelSpacingX), Float(firstDCMPix.pixelSpacingY),
-                                      DCMPix.originCorrected(accordingToOrientation: firstDCMPix)) else { return false }
-        if rgb.red != 0 && rgb.green != 1 && rgb.blue != 2 {
-            new2DPointROI.rgbcolor = rgb
-        }
-        new2DPointROI.rect = NSRect(x: CGFloat(x), y: CGFloat(y), width: 0, height: 0)
+        guard let new2DPointROI = ROI(type: .t2DPoint, Float(image.pixelSpacingX), Float(image.pixelSpacingY),
+                                      DCMPix.originCorrected(accordingToOrientation: image)) else { return false }
+        // The colour is of this point alone, not of the next ROI drawn.
+        if rgb.red != 0 || rgb.green != 1 || rgb.blue != 2 { new2DPointROI.setColor(rgb, globally: false) }
+        new2DPointROI.rect = NSRect(origin: pixel, size: .zero)
         viewer2D.imageView()?.roiSet(new2DPointROI)
         // add the 2D Point ROI to the ROI list
         (viewer2D.roiList()?[sliceNumber] as? NSMutableArray)?.add(new2DPointROI)
@@ -81,13 +79,32 @@ extension VRController {
         y2DPointsArray?.add(NSNumber(value: mm?[1] ?? 0))
         z2DPointsArray?.add(NSNumber(value: mm?[2] ?? 0))
         // notify the change
-        NotificationCenter.default.post(name: .OsirixROIChange, object: new2DPointROI, userInfo: nil)
+        ROIEventEmitter.changed(new2DPointROI)
         return true
     }
 
+    /// Where a point of the window goes among the images of `viewer2D`. The
+    /// voxel (x, y, z) is an image and a pixel of it while the viewer shows the
+    /// window's own slices. After a change of plane it shows others, where the
+    /// same numbers are another place of the patient: the point then goes by
+    /// its position in millimetres. Nil outside the viewer's images.
+    private func viewerPlace(_ x: Float, _ y: Float, _ z: Float, _ mm: UnsafeMutablePointer<Float>?,
+                             in viewer2D: ViewerController) -> (slice: Int, image: DCMPix, pixel: NSPoint)? {
+        guard let images = viewer2D.pixList() as? [DCMPix], let first = images.first else { return nil }
+        if horosViewerShowsSeries() {
+            let slice = Int(Double(z) + 0.5)
+            guard slice >= 0 && slice < images.count else { return nil }
+            return (slice, first, NSPoint(x: CGFloat(x), y: CGFloat(y)))
+        }
+        guard let mm, let place = MPRSourcePoint.place(SIMD3(mm[0], mm[1], mm[2]), in: images),
+              place.pixel.x >= 0, place.pixel.x < CGFloat(place.image.pwidth),
+              place.pixel.y >= 0, place.pixel.y < CGFloat(place.image.pheight) else { return nil }
+        return place
+    }
+
     /// The point ROI within a pixel (and a slice interval) of the position in
-    /// millimetres (x, y, z), scaled by the view's factor, removed from its
-    /// slice; the view's point goes when the removal is notified back.
+    /// millimetres (x, y, z), scaled by the view's factor, the nearest of them,
+    /// removed from its slice; the view's point goes when the removal is notified back.
     @objc(remove2DPoint:::)
     public final func remove2DPoint(_ x: Float, _ y: Float, _ z: Float) {
         guard let viewer2D = viewer2DStorage, let firstDCMPix = viewer2D.pixList()?.object(at: 0) as? DCMPix,
@@ -95,7 +112,9 @@ extension VRController {
         let factor = factor()
         let x = x / factor, y = y / factor, z = z / factor
         NSLog("%f %f %f", x, y, z)
-        var found: Int?
+        // A stack shown from its other end has a negative interval, one of two images none.
+        let depth = max(abs(firstDCMPix.sliceInterval), firstDCMPix.pixelSpacingX)
+        var found: Int?, nearest = Double.infinity
         for index in 0..<points.count {
             let sx = (x2DPointsArray?.object(at: index) as? NSNumber)?.floatValue ?? 0
             let sy = (y2DPointsArray?.object(at: index) as? NSNumber)?.floatValue ?? 0
@@ -105,34 +124,30 @@ extension VRController {
             let (dx, dy, dz) = (Double(x), Double(y), Double(z))
             if dx < Double(sx) + firstDCMPix.pixelSpacingX && dx > Double(sx) - firstDCMPix.pixelSpacingX
                 && dy < Double(sy) + firstDCMPix.pixelSpacingY && dy > Double(sy) - firstDCMPix.pixelSpacingY
-                && dz < Double(sz) + firstDCMPix.sliceInterval && dz > Double(sz) - firstDCMPix.sliceInterval {
-                found = index
-                break
+                && dz < Double(sz) + depth && dz > Double(sz) - depth {
+                let offset = SIMD3(dx - Double(sx), dy - Double(sy), dz - Double(sz)), distance = (offset * offset).sum()
+                if distance < nearest { (found, nearest) = (index, distance) }
             }
         }
         guard let index = found, let point = points.object(at: index) as? ROI else { return }
-        // remove 2D Point on 2D viewer2D
-        let slice = (sliceNumber2DPointsArray?.object(at: index) as? NSNumber)?.intValue ?? 0
-        (viewer2D.roiList()?[slice] as? NSMutableArray)?.remove(point)
+        // remove 2D Point on 2D viewer2D, from the slice that has it now: slices
+        // added, removed or turned over since are not where they were recorded
+        for movie in 0..<max(viewer2D.horos_movieCount, 0) {
+            for list in viewer2D.horos_roiList(at: movie) ?? [] { (list as? NSMutableArray)?.removeObject(identicalTo: point) }
+        }
         // notify; our lists lose it through -remove3DPoint:
         NotificationCenter.default.post(name: .OsirixRemoveROI, object: point, userInfo: nil)
         NotificationCenter.default.post(name: .OsirixUpdateView, object: nil, userInfo: nil)
     }
 
-    /// The position in millimetres of a point ROI, on its image or, without
-    /// one, the 2D viewer's current image.
-    private func dicomPosition(of roi: ROI, in viewer2D: ViewerController) -> [Float] {
+    /// The view's point of a ROI and its place in the lists: `slice`, the image
+    /// of the 2D viewer it is on. The ROI's own image comes second, being the
+    /// one on screen for a ROI that has not been shown yet.
+    private func addPoint(of roi: ROI, in viewer2D: ViewerController, slice: Int) {
+        let pix = viewer2D.pixList()?.object(at: slice) as? DCMPix ?? roi.pix
         var location = [Float](repeating: 0, count: 3)
-        let pix = roi.pix ?? viewer2D.pixList()?.object(at: Int(viewer2D.imageView()?.curImage ?? 0)) as? DCMPix
         let point = roi.points?.object(at: 0) as? MyPoint
         pix?.convertX(point?.x ?? 0, pixY: point?.y ?? 0, toDICOMCoords: &location, pixelCenter: true)
-        return location
-    }
-
-    /// The view's point of a ROI and its place in the lists, at the 2D
-    /// viewer's current image.
-    private func addPoint(of roi: ROI, in viewer2D: ViewerController) {
-        let location = dicomPosition(of: roi, in: viewer2D)
         let x = Double(location[0]), y = Double(location[1]), z = Double(location[2])
         // add the 3D Point to the view
         vrView?.add3DPoint(x, y, z, roi.thickness, Float(Double(roi.rgbcolor.red) / 65535.0),
@@ -140,7 +155,7 @@ extension VRController {
         vrView?.needsDisplay = true
         // add the 2D Point to our list
         roi2DPointsArray?.add(roi)
-        sliceNumber2DPointsArray?.add(NSNumber(value: Int(viewer2D.imageView()?.curImage ?? 0)))
+        sliceNumber2DPointsArray?.add(NSNumber(value: slice))
         x2DPointsArray?.add(NSNumber(value: Float(x)))
         y2DPointsArray?.add(NSNumber(value: Float(y)))
         z2DPointsArray?.add(NSNumber(value: Float(z)))
@@ -162,24 +177,26 @@ extension VRController {
         for r in roisToBeRemoved { remove3DPointROI(r) }
 
         // Add all non-displayed points
-        for case let list as NSArray in roiLists {
-            for case let r as ROI in list where r.type == .t2DPoint {
+        for (slice, list) in roiLists.enumerated() {
+            for case let r as ROI in (list as? [Any]) ?? [] where r.type == .t2DPoint {
                 if roi2DPointsArray?.contains(r) == false {
-                    addPoint(of: r, in: viewer2D)
+                    addPoint(of: r, in: viewer2D, slice: slice)
                 }
             }
         }
     }
 
-    /// A ROI selected in 2D: the points are refreshed and, for a point ROI,
-    /// its point added again.
+    /// A ROI selected in 2D: the points are refreshed and, for a point ROI of
+    /// the window's own viewer, its point added again. The selection of every
+    /// viewer comes here, and a point of another exam has no place in the volume.
     @objc(add3DPoint:)
     public final func add3DPoint(_ note: Notification!) {
         refresh3DPoints()
         guard let addedROI = note?.object as? ROI else { return }
         if roi2DPointsArray?.contains(addedROI) == true { remove3DPoint(note) }
-        if addedROI.type == .t2DPoint, let viewer2D = viewer2DStorage {
-            addPoint(of: addedROI, in: viewer2D)
+        if addedROI.type == .t2DPoint, let viewer2D = viewer2DStorage,
+           let slice = viewer2D.roiList()?.enumerated().first(where: { ($0.element as? [ROI])?.contains { $0 === addedROI } ?? false }) {
+            addPoint(of: addedROI, in: viewer2D, slice: slice.offset)
         }
     }
 
@@ -213,25 +230,85 @@ extension VRController {
 
     // MARK: - ROI volumes
 
-    /// For every time, the volumes of the 2D viewer's ROIs of each name.
+    /// Removal can arrive before a slice has been updated. Wait until the
+    /// burst ends so an edit or an undo gives us a single coherent set.
+    @objc final func sourceContourChanged(_ note: Notification) {
+        guard !horos_windowWillClose, !horosViewerClosing else { return }
+        if let roi = (note.userInfo?["ROI"] ?? note.object) as? ROI {
+            guard roi.type == .tPlain || roi.type == .tPencil || roi.type == .tCPolygon else { return }
+            editedContours.insert(ObjectIdentifier(roi))
+        } else if note.name == .OsirixRecomputeROI || note.name == .OsirixROIChange {
+            refreshAllContours = true
+        }
+        volumeRefresh?.cancel()
+        volumeRefresh = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, let self, !horos_windowWillClose, !horosViewerClosing,
+                  horosViewerShowsSeries() else { return }
+            rebuildROIVolumes(force: refreshAllContours)
+        }
+    }
+
     @objc(computeROIVolumes)
     public final func computeROIVolumes() {
-        guard let viewer2D = viewer2DStorage else {
-            for m in 0..<Int(maxMovieIndex) { roiVolumeLists[m]?.removeAllObjects() }
-            return
-        }
-        let roiNames = viewer2D.roiNames() ?? []
+        rebuildROIVolumes(force: true)
+    }
+
+    final func notifyVolumeManager() {
+        NotificationCenter.default.post(name: ROIVolumeManagerController.volumesChanged, object: self)
+    }
+
+    /// A phase may have fewer structures, different names and a different
+    /// order. Keep each actor with its own source contours.
+    private func rebuildROIVolumes(force: Bool) {
+        let edited = editedContours
+        editedContours.removeAll()
+        refreshAllContours = false
+        var needsDisplay = false
         for m in 0..<Int(maxMovieIndex) {
-            roiVolumeLists[m]?.removeAllObjects()
-            for name in roiNames {
-                let roisWithCurrentName = viewer2D.rois(withName: name as? String, forMovieIndex: Int32(m))
-                guard let volume = roiVolumeClass()?.init(viewer: viewer2D) else { continue }
-                volume.setFactor(factor())
-                volume.setROIList(roisWithCurrentName as? [Any])
-                if volume.isVolume() {
-                    roiVolumeLists[m]?.add(volume)
+            guard let list = roiVolumeLists[m] else { continue }
+            let previous = list.compactMap { $0 as? ROIVolume }
+            var groups = [String: [ROI]]()
+            var names = [String]()
+            if let source = viewer2DStorage, m < source.horos_movieCount {
+                for roi in ViewerROIQueries.rois(in: source, movie: m, matching: {
+                    $0.type == .tPlain || $0.type == .tPencil || $0.type == .tCPolygon
+                }) {
+                    guard let name = roi.name else { continue }
+                    if groups[name] == nil { names.append(name) }
+                    groups[name, default: []].append(roi)
                 }
             }
+            var updated = [ROIVolume]()
+            for name in names {
+                guard let contours = groups[name] else { continue }
+                let old = previous.first { $0.name() as String == name }
+                if !force, let old, old.matches(contours, excluding: edited) {
+                    updated.append(old)
+                    continue
+                }
+                let volume = ROIVolume(viewer: viewer2DStorage)
+                volume.factor = factor()
+                volume.sourceMovie = m
+                volume.setROIList(contours)
+                if let old { volume.setDisplayProperties(old.displayProperties()) }
+                updated.append(volume)
+            }
+            guard !previous.elementsEqual(updated, by: { $0 === $1 }) else { continue }
+            for item in previous where !updated.contains(where: { $0 === item }) {
+                hideROIVolume(item)
+            }
+            list.setArray(updated)
+            if m == Int(curMovieIndexStorage) {
+                for item in updated where item.visible() && !previous.contains(where: { $0 === item }) {
+                    displayROIVolume(item)
+                }
+                needsDisplay = true
+            }
+        }
+        if needsDisplay {
+            notifyVolumeManager()
+            vrView?.needsDisplay = true
         }
     }
 
@@ -245,7 +322,7 @@ extension VRController {
     }
 
     public override func displayROIVolume(_ v: Any!) {
-        guard let volume = roiVolume(v), let actor = volume.roiVolumeActor()?.pointerValue,
+        guard let volume = v as? ROIVolume, let actor = volume.roiVolumeActor().pointerValue,
               let renderer = vrView?.vtkRenderer() else { return }
         do {
             try IsiXVTKRendererProps.addProp(actor, toRenderer: renderer)
@@ -255,7 +332,7 @@ extension VRController {
     }
 
     public override func hideROIVolume(_ v: Any!) {
-        guard let volume = roiVolume(v), volume.isRoiVolumeActorComputed(), let actor = volume.roiVolumeActor()?.pointerValue,
+        guard let volume = v as? ROIVolume, volume.isRoiVolumeActorComputed(), let actor = volume.roiVolumeActor().pointerValue,
               let renderer = vrView?.vtkRenderer() else { return }
         do {
             try IsiXVTKRendererProps.removeProp(actor, fromRenderer: renderer)
@@ -271,69 +348,37 @@ extension VRController {
             for volume in (roiVolumeLists[m] as? [Any]) ?? [] { hideROIVolume(volume) }
         }
         for item in roiVolumeLists[Int(curMovieIndexStorage)] ?? NSMutableArray() {
-            if let volume = roiVolume(item), volume.visible() { displayROIVolume(volume) }
+            if let volume = item as? ROIVolume, volume.visible() { displayROIVolume(volume) }
         }
     }
 
     @IBAction @objc(roiGetManager:)
     public final func roiGetManager(_ sender: Any!) {
-        let found = NSApp.windows.contains { $0.windowController?.windowNibName == "ROIVolumeManager" }
-        if !found {
-            let manager = ROIVolumeManagerController(viewer: self)
-            // [[ROIVolumeManagerController alloc] init...]: never released here, as before.
-            _ = Unmanaged.passRetained(manager)
-            manager.showWindow(self)
-            manager.window?.makeKeyAndOrderFront(self)
-        }
+        guard reconstructionSource?.allowsVolumeOperation() != false else { return }
+        ROIVolumeManagerController.show(for: self)
     }
 
     /// A display property of a ROI volume changed: the volumes of the same
     /// name at the other times follow.
     @objc(updateROIVolume:)
     public final func updateROIVolume(_ notification: Notification!) {
-        guard let changed = roiVolume(notification?.object) else { return }
-        let key = notification?.userInfo?["key"]
-        for m in 0..<Int(maxMovieIndex) {
-            guard let list = roiVolumeLists[m] else { continue }
-            let index = list.indexOfObjectIdentical(to: changed)
-            guard index != NSNotFound else { continue }
-            for n in 0..<Int(maxMovieIndex) {
-                guard let other = roiVolume(roiVolumeLists[n]?.object(at: index)) else { continue }
-                let mine = (other.displayProperties() as NSDictionary?)?.object(forKey: key as Any)
-                let theirs = (changed.displayProperties() as NSDictionary?)?.object(forKey: key as Any)
-                // -isEqualTo: sent to nil answered NO: a missing property is copied too.
-                if !((mine as AnyObject?)?.isEqual(to: theirs) ?? false) {
-                    other.setDisplayProperties(changed.displayProperties())
-                }
+        guard let changed = notification?.object as? ROIVolume,
+              let key = notification?.userInfo?["key"] as? String,
+              let value = changed.displayProperties()[key] as? NSObject else { return }
+        let all = (0..<Int(maxMovieIndex)).flatMap { roiVolumeLists[$0] as? [ROIVolume] ?? [] }
+        guard all.contains(where: { $0 === changed }) else { return }
+        for other in all where other !== changed && other.name() == changed.name() {
+            guard !value.isEqual(other.displayProperties()[key]) else { continue }
+            switch (key, value) {
+            case ("color", let color as NSColor): other.setColor(color)
+            case ("red", let red as NSNumber): other.setRed(red.floatValue)
+            case ("green", let green as NSNumber): other.setGreen(green.floatValue)
+            case ("blue", let blue as NSNumber): other.setBlue(blue.floatValue)
+            case ("opacity", let opacity as NSNumber): other.setOpacity(opacity.floatValue)
+            case ("texture", let texture as NSNumber): other.setTexture(texture.boolValue)
+            case ("visible", let visible as NSNumber): other.setVisible(visible.boolValue)
+            default: break
             }
         }
     }
-}
-
-/// What the 3D window sends to its ROI volumes. ROIVolume's header declares
-/// VTK types, which Swift cannot import, so the messages are named here; the
-/// class does not adopt the protocol, and the messages reach it as the
-/// Objective-C ones did.
-@objc private protocol ROIVolumeMessages: NSObjectProtocol {
-    @objc(initWithViewer:) init(viewer: ViewerController?)
-    @objc(setFactor:) func setFactor(_ factor: Float)
-    @objc(setROIList:) func setROIList(_ list: [Any]?)
-    @objc(isVolume) func isVolume() -> Bool
-    @objc(visible) func visible() -> Bool
-    @objc(isRoiVolumeActorComputed) func isRoiVolumeActorComputed() -> Bool
-    @objc(roiVolumeActor) func roiVolumeActor() -> NSValue?
-    @objc(displayProperties) func displayProperties() -> NSMutableDictionary?
-    @objc(setDisplayProperties:) func setDisplayProperties(_ properties: NSDictionary?)
-}
-
-/// The ROIVolume class, to create volumes with -initWithViewer:.
-private func roiVolumeClass() -> ROIVolumeMessages.Type? {
-    guard let cls = NSClassFromString("ROIVolume") else { return nil }
-    return unsafeBitCast(cls, to: ROIVolumeMessages.Type.self)
-}
-
-/// `item` as a ROI volume: an instance of ROIVolume, or nil.
-private func roiVolume(_ item: Any?) -> ROIVolumeMessages? {
-    guard let object = item as? NSObject, let cls = NSClassFromString("ROIVolume"), object.isKind(of: cls) else { return nil }
-    return unsafeBitCast(object, to: ROIVolumeMessages.self)
 }

@@ -31,7 +31,11 @@ enum RasterImage {
               let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             throw Failure(reason: "\(url.lastPathComponent) is not an image this Mac can read.")
         }
-        let width = image.width, height = image.height
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let orientation = CGImagePropertyOrientation(rawValue: properties?[kCGImagePropertyOrientation] as? UInt32 ?? 1) ?? .up
+        let swap = orientation == .left || orientation == .right || orientation == .leftMirrored || orientation == .rightMirrored
+        let width = swap ? image.height : image.width
+        let height = swap ? image.width : image.height
         guard width > 0, height > 0 else { throw Failure(reason: "\(url.lastPathComponent) has no pixels.") }
         let space = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpaceCreateDeviceRGB()
         var samples = [UInt8](repeating: 0, count: width * height * 4)
@@ -40,7 +44,21 @@ enum RasterImage {
                                           bytesPerRow: width * 4, space: space,
                                           bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
             context.interpolationQuality = .none
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            // Map the original edges into the output in Quartz's y-up coordinates.
+            let w = CGFloat(width), h = CGFloat(height)
+            let transform: CGAffineTransform
+            switch orientation {
+            case .upMirrored: transform = .init(a: -1, b: 0, c: 0, d: 1, tx: w, ty: 0)
+            case .down: transform = .init(a: -1, b: 0, c: 0, d: -1, tx: w, ty: h)
+            case .downMirrored: transform = .init(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: h)
+            case .leftMirrored: transform = .init(a: 0, b: -1, c: -1, d: 0, tx: w, ty: h)
+            case .right: transform = .init(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: h)
+            case .rightMirrored: transform = .init(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0)
+            case .left: transform = .init(a: 0, b: 1, c: -1, d: 0, tx: w, ty: 0)
+            default: transform = .identity
+            }
+            context.concatenate(transform)
+            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
             return true
         }
         guard drawn else { throw Failure(reason: "\(url.lastPathComponent) could not be decoded.") }

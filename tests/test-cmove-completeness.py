@@ -266,6 +266,20 @@ network = (root / 'Horos/Sources/DCMTKQueryNode+Network.swift').read_text(encodi
 aborted = network.find('failure.conditionKind == .peerAbortedAssociation {')
 if aborted < 0 or 'if service == .moveStudyRoot || service.isGet { succeed = false }' not in network[aborted:aborted + 600]:
     failures.append('a C-MOVE or C-GET the peer aborted still returns as delivered, and is asked again')
+# A C-FIND the peer aborted has part of its answers: it fails as any other, by
+# the one notice of the association, and only a retrieve's own listing is not told.
+find = body('if service == .findStudyRoot {', network[aborted:network.find('} else if let failure = condition {', aborted)])
+told = find.find('throw AssociationFailure(category: .query, reason: reason, translatedReason:')
+if told < 0 or 'may be incomplete' not in find or 'NetworkDiagnosis.retrieveExplanation(failure.conditionText, in: .main)' not in find:
+    failures.append('a query the peer aborted midway ends as if the list were complete')
+elif find[:told].rstrip().endswith('guard listsForRetrieve else {') is False or 'succeed = false' not in find[told:]:
+    failures.append('the listing of a retrieve, aborted by the peer, adds a notice to that of the retrieve')
+if 'postNotice' in find or '.notify(' in find:
+    failures.append('a query the peer aborted is told twice')
+for name, listing in (('DCMTKQueryNode+Query.swift', 'func cFind(study studyInstanceUID: String?)'), ('DCMTKQueryNode+Query.swift', 'func wadoCFind()'),
+                      ('DCMTKQueryNode+WADO.swift', 'if children() == nil {')):
+    if 'listsForRetrieve = true' not in body(listing, (root / 'Horos/Sources' / name).read_text(encoding='utf-8')):
+        failures.append('%s: a listing a retrieve makes on the node itself is told as a failed query' % listing)
 retrieve_flow = (root / 'Horos/Sources/DCMTKQueryNode+Retrieve.swift').read_text(encoding='utf-8')
 if 'requestUnanswered = try retrieveDIMSE(' not in retrieve_flow or '&& !requestUnanswered {' not in retrieve_flow:
     failures.append('the recovery rounds still ask a node that left a request without an answer')

@@ -11,6 +11,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import AppKit
+import IsiXDICOMNetwork
 
 /// A send to a DICOMweb node as the activity panel shows it: what
 /// `SendController` runs, on its own activity thread, when the destination
@@ -35,6 +36,8 @@ public final class DICOMwebSendActivity: NSObject {
     struct Sent: Sendable {
         var failed: Bool
         var unsent: [String]
+        /// What `notice` tells of the files that are not `unsent`.
+        var settled: DICOMSettledFiles?
         var notice: (@Sendable () -> Void)?
     }
 
@@ -94,27 +97,30 @@ public final class DICOMwebSendActivity: NSObject {
             if !report.isComplete || report.warningCount > 0 {
                 let detail = report.detail(limit: 20)
                 NSLog("DICOMweb send to %@:\n%@", destination, report.logDetail(limit: 20))
-                let summary = report.failedCount > 0 ? report.summary : nil
+                let summary = report.failedCount > 0 ? report.summary : ""
                 // A send cancelled before anything was stored says so in the panel only.
                 let alerts = !report.cancelled || report.sentCount > 0
-                notice = {
-                    if let summary {
-                        PreferencesSource.process.processGraph.userNotifications.post(title: NSLocalizedString("DICOMweb Send", comment: ""),
-                                                                                      description: summary, name: "send")
-                    }
-                    if alerts { alert(detail) }
-                }
+                notice = { tell(summary: summary, detail: alerts ? detail : "") }
             }
-            let unsent = report.results.filter { $0.status == .failure }.map(\.path)
-            return Sent(failed: !unsent.isEmpty, unsent: unsent, notice: notice)
+            let settled = report.settled.map { DICOMSettledFiles(failed: $0.failedCount, detail: $0.detail(limit: 20)) }
+            return Sent(failed: report.failedCount > 0, unsent: report.filesToTryAgain, settled: settled, notice: notice)
         } catch {
             let message = (error as NSError).localizedDescription
             thread.status = message
             // The message may quote an identity provider's own words.
             NSLog("DICOMweb send to %@ failed: %@", destination, DICOMwebClient.logReason(for: error as NSError) ?? "(null)")
             record("Incomplete", sent: 0, failed: files.count)
-            return Sent(failed: true, unsent: files, notice: { alert(message) })
+            return Sent(failed: true, unsent: DICOMwebClient.mayPass(error as NSError) ? files : [], notice: { alert(message) })
         }
+    }
+
+    /// The notification and the alert of a send, each left out when its text is empty.
+    static func tell(summary: String, detail: String) {
+        if !summary.isEmpty {
+            PreferencesSource.process.processGraph.userNotifications.post(title: NSLocalizedString("DICOMweb Send", comment: ""),
+                                                                          description: summary, name: "send")
+        }
+        if !detail.isEmpty { alert(detail) }
     }
 
     private static func alert(_ message: String) {

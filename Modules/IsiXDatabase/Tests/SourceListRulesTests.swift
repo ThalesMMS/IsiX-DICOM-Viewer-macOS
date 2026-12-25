@@ -85,9 +85,25 @@ import IsiXPreferences
         let v6 = SourceListRules.ServiceAddress(host: "fe80::1", port: 4096, isIPv4: false)
         let v4a = SourceListRules.ServiceAddress(host: "10.0.0.2", port: 4096, isIPv4: true)
         let v4b = SourceListRules.ServiceAddress(host: "10.0.0.3", port: 4096, isIPv4: true)
-        #expect(SourceListRules.preferredAddress([v6, v4a, v4b]) == v4a)
-        #expect(SourceListRules.preferredAddress([v6]) == v6)
-        #expect(SourceListRules.preferredAddress([]) == nil)
+        func listed(_ addresses: [SourceListRules.ServiceAddress], current: String? = nil) -> SourceListRules.ServiceAddress? {
+            SourceListRules.preferredAddress(addresses, servicePort: 4242, current: current)
+        }
+        #expect(listed([v6, v4a, v4b]) == v4a)
+        #expect(listed([v6]) == v6)
+        #expect(listed([]) == nil)
+        // One that refreshes stays where it is listed, unless it left it.
+        #expect(listed([v6, v4a, v4b], current: "10.0.0.3") == v4b)
+        #expect(listed([v6, v4a, v4b], current: "10.0.0.9") == v4a)
+    }
+
+    /// As DNS-SD gives them: the port is the service's.
+    @Test func anAddressWithoutAPortAnswersAtTheServices() {
+        for (host, isIPv4) in [("10.0.0.2", true), ("fe80::1", false)] {
+            let address = SourceListRules.ServiceAddress(host: host, port: 0, isIPv4: isIPv4)
+            #expect(SourceListRules.preferredAddress([address], servicePort: 4242, current: nil) == .init(host: host, port: 4242, isIPv4: isIPv4))
+            // Not resolved: no port to give.
+            #expect(SourceListRules.preferredAddress([address], servicePort: -1, current: nil)?.port == 0)
+        }
     }
 
     // MARK: Mounted volumes
@@ -106,6 +122,15 @@ import IsiXPreferences
         #expect(SourceListRules.mountKind(opticalMediaType: nil, mediaType: "Generic", holdsDICOMDIR: false, holdsDatabaseFolder: false) == nil)
     }
 
+    /// The system mounts its own volumes out of the Finder's sight, as the
+    /// disc image being made is.
+    @Test func aVolumeOutOfTheFindersSightIsNotTheUsers() {
+        #expect(!SourceListRules.isMountedForTheUser(volumeAtPath: "/System/Volumes/VM"))
+        #expect(SourceListRules.isMountedForTheUser(volumeAtPath: "/"))
+        // Gone since it was announced.
+        #expect(SourceListRules.isMountedForTheUser(volumeAtPath: "/Volumes/\(UUID().uuidString)"))
+    }
+
     @Test func aVolumeWithALocalDatabaseInsideIsListedAlready() {
         #expect(SourceListRules.isListedAsLocalDatabase(volume: "/Volumes/Disk", localLocations: ["/Volumes/Disk/Archive"]))
         #expect(SourceListRules.isListedAsLocalDatabase(volume: "/Volumes/Disk", localLocations: ["/Volumes/Disk"]))
@@ -120,6 +145,46 @@ import IsiXPreferences
         #expect(!SourceListRules.selectsScannedVolume(mountAction: 0, commandDown: false, scanSelectsIt: true, autoSelectsMedia: true, deviceStillThere: false))
     }
 
+    // MARK: Annotations of a disc being browsed
+
+    @Test func theFirstAnnotationOfADiscIsToldOnce() {
+        var ledger = DiscAnnotationLedger()
+        ledger.began("/tmp/a", holding: ["came with it"])
+        ledger.began("/tmp/b", holding: [])
+        let told1 = ledger.tells("/tmp/a", holding: ["came with it"])
+        #expect(!told1, "browsing alone says nothing")
+        let told2 = ledger.tells("/tmp/a", holding: ["came with it", "ROI"])
+        #expect(told2)
+        let told3 = ledger.tells("/tmp/a", holding: ["came with it", "ROI", "key image"])
+        #expect(!told3, "once for a disc")
+        #expect(!ledger.awaitsNotice("/tmp/a") && ledger.awaitsNotice("/tmp/b"))
+        let told4 = ledger.tells("/tmp/b", holding: ["key image"])
+        #expect(told4, "each disc has its notice")
+        // Put in again: another index.
+        ledger.ended("/tmp/a")
+        ledger.began("/tmp/a", holding: [])
+        let told5 = ledger.tells("/tmp/a", holding: ["ROI"])
+        #expect(told5)
+    }
+
+    @Test func aDatabaseThatIsNotADiscIndexIsNeverToldNorAskedAbout() {
+        var ledger = DiscAnnotationLedger()
+        #expect(!ledger.awaitsNotice("/Volumes/Disk/IsiX Data"))
+        let told6 = ledger.tells("/Volumes/Disk/IsiX Data", holding: ["ROI"])
+        #expect(!told6)
+        #expect(ledger.unkept("/Volumes/Disk/IsiX Data", holding: ["ROI"]).isEmpty)
+    }
+
+    @Test func whatWasCopiedIsAskedAboutAgainOnlyWhenAnnotatedSince() {
+        var ledger = DiscAnnotationLedger()
+        ledger.began("/tmp/a", holding: ["came with it"])
+        #expect(ledger.unkept("/tmp/a", holding: ["came with it", "ROI"]) == ["ROI"])
+        ledger.copied(["ROI"], of: "/tmp/a")
+        #expect(ledger.unkept("/tmp/a", holding: ["came with it", "ROI"]).isEmpty)
+        #expect(ledger.unkept("/tmp/a", holding: ["came with it", "ROI changed"]) == ["ROI changed"])
+        #expect(ledger.unkept("/tmp/a", holding: []).isEmpty, "all deleted: nothing is lost")
+    }
+
     // MARK: Opening and copying
 
     @Test func aMissingDatabaseOnAVolumeMentionsTheDrive() {
@@ -131,10 +196,11 @@ import IsiXPreferences
     @Test func aCopyIsRoutedByWhereItComesFromAndGoes() {
         #expect(SourceListRules.copyRoute(fromLocalDatabase: true, to: .localDatabase) == .localToLocal)
         #expect(SourceListRules.copyRoute(fromLocalDatabase: true, to: .sharedDatabase) == .localToShared)
-        #expect(SourceListRules.copyRoute(fromLocalDatabase: true, to: .dicomNode) == .localToNode)
+        #expect(SourceListRules.copyRoute(fromLocalDatabase: true, to: .dicomNode) == .toNode)
         #expect(SourceListRules.copyRoute(fromLocalDatabase: false, to: .localDatabase) == .sharedToLocal)
-        #expect(SourceListRules.copyRoute(fromLocalDatabase: false, to: .sharedDatabase) == .sharedToRemote)
-        #expect(SourceListRules.copyRoute(fromLocalDatabase: false, to: .dicomNode) == .sharedToRemote)
+        #expect(SourceListRules.copyRoute(fromLocalDatabase: false, to: .sharedDatabase) == .sharedToShared)
+        #expect(SourceListRules.copyRoute(fromLocalDatabase: false, to: .dicomNode) == .toNode,
+                "the server sent the images itself and nobody here was told when the node refused them")
         #expect(SourceListRules.copyRoute(fromLocalDatabase: true, to: nil) == nil)
     }
 

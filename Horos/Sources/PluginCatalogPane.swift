@@ -11,6 +11,7 @@
 #if !MACAPPSTORE
 import AppKit
 import IsiXPluginCatalog
+import IsiXPluginLoading
 import IsiXPreferences
 
 @MainActor final class PluginCatalogPane: NSObject {
@@ -21,14 +22,16 @@ import IsiXPreferences
     private var busy = false
     private weak var owner: PluginManagerController?
 
-    static func installed() -> [String: String] {
-        var result = [String: String]()
-        for case let plugin as [String: Any] in PluginManager.pluginsList() ?? [] {
-            guard let path = plugin["path"] as? String,
-                  let info = PluginCatalog.identity(at: URL(fileURLWithPath: path)) else { continue }
-            result[info.id] = info.version
+    private static func locations() -> [(entry: URL, bundle: URL)] {
+        (PluginManager.pluginsList() ?? []).compactMap { row in
+            guard let plugin = row as? [String: Any], let path = plugin["path"] as? String,
+                  let entry = plugin["entryPath"] as? String else { return nil }
+            return (URL(fileURLWithPath: entry), URL(fileURLWithPath: path))
         }
-        return result
+    }
+
+    static func installed() -> [String: String] {
+        PluginCatalog.installedVersions(in: locations().map(\.bundle))
     }
 
     static func state(_ entry: PluginCatalog.Entry, installed: [String: String]) -> PluginCatalog.Entry.Status {
@@ -48,15 +51,17 @@ import IsiXPreferences
                 let versions = installed()
                 let updates = catalog.entries.filter { state($0, installed: versions) == .update }
                 guard !updates.isEmpty else { return }
-                let alert = NSAlert()
-                alert.messageText = NSLocalizedString("Plugin Updates Available", comment: "")
-                alert.informativeText = updates.map { $0.name + " " + $0.version }.joined(separator: "\n")
-                alert.addButton(withTitle: NSLocalizedString("Available Plugins", comment: ""))
-                alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
-                if alert.runModal() == .alertFirstButtonReturn,
-                   let controller = BrowserDatabaseSource.process.processGraph.currentBrowser?.pluginManagerController {
-                    controller.showWindow(nil)
-                    controller.tabView?.selectTabViewItem(withIdentifier: "catalog")
+                onMainRunLoop {
+                    let alert = NSAlert()
+                    alert.messageText = NSLocalizedString("Plugin Updates Available", comment: "")
+                    alert.informativeText = updates.map { $0.name + " " + $0.version }.joined(separator: "\n")
+                    alert.addButton(withTitle: NSLocalizedString("Available Plugins", comment: ""))
+                    alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
+                    if alert.runModal() == .alertFirstButtonReturn,
+                       let controller = BrowserDatabaseSource.process.processGraph.currentBrowser?.pluginManagerController {
+                        controller.showWindow(nil)
+                        controller.tabView?.selectTabViewItem(withIdentifier: "catalog")
+                    }
                 }
             } catch { NSLog("Plugin catalog unavailable: %@", error.localizedDescription) }
         }
@@ -160,6 +165,15 @@ import IsiXPreferences
         }
     }
 
+    /// What became of a plugin just installed: "Installed" when it loaded, or
+    /// the state and the reason the plugins list has for it.
+    private static func outcome(ofLoadingPluginAt path: String) -> String {
+        let outcome = PluginManagerCAPILoadOutcome((path as NSString).resolvingAlias(), true)
+        let state = outcome["loadState"] as? String ?? ""
+        guard state != NSLocalizedString("Loaded", comment: "") else { return NSLocalizedString("Installed", comment: "") }
+        return [state, outcome["loadReason"] as? String ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
     @objc private func install(_ button: NSButton) {
         guard !busy, entries.indices.contains(button.tag) else { return }
         let entry = entries[button.tag]
@@ -176,21 +190,34 @@ import IsiXPreferences
                 populate()
             }
             do {
+                let existing = try entry.installedEntry(in: Self.locations())
                 let bundle = try await CatalogTransport().stage(entry, in: directory)
-                guard let folder = PluginManager.userActivePluginsDirectoryPath() else { throw CocoaError(.fileNoSuchFile) }
-                let root = URL(fileURLWithPath: folder, isDirectory: true)
-                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-                let candidates = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-                let existing = candidates.first { PluginCatalog.identity(at: $0)?.id == entry.identifier }
-                let target = existing ?? root.appendingPathComponent(entry.bundle)
-                if FileManager.default.fileExists(atPath: target.path),
-                   PluginCatalog.identity(at: target)?.id != entry.identifier { throw CocoaError(.fileWriteFileExists) }
+                // Recheck after the download. Another operation may have moved or removed the entry.
+                guard try entry.installedEntry(in: Self.locations()) == existing,
+                      Self.state(entry, installed: Self.installed()) == state else { throw CocoaError(.fileWriteFileExists) }
+                let target: URL
+                if let existing {
+                    target = existing
+                } else {
+                    guard state == .available,
+                          let folder = PluginManager.userActivePluginsDirectoryPath() else { throw CocoaError(.fileNoSuchFile) }
+                    let root = URL(fileURLWithPath: folder, isDirectory: true)
+                    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                    target = root.appendingPathComponent(entry.bundle)
+                    guard !FileManager.default.fileExists(atPath: target.path) else { throw CocoaError(.fileWriteFileExists) }
+                }
                 try PluginManager.replaceInstalledPlugin(at: target, with: bundle)
-                if state == .available { PluginManager.loadPlugin(atPath: target.path) }
+                if existing == nil { PluginManager.loadPlugin(atPath: target.path) }
                 owner?.refreshPluginList()
-                status.stringValue = state == .update
+                status.stringValue = existing != nil
                     ? NSLocalizedString("Restart IsiX DICOM Viewer to apply the changes to the plugins.", comment: "")
-                    : NSLocalizedString("Installed", comment: "")
+                    : Self.outcome(ofLoadingPluginAt: target.path)
+            } catch PluginCatalog.Failure.duplicates {
+                status.stringValue = NSLocalizedString("Multiple installations of this plugin exist. Resolve the duplicates in Plugins Manager before updating. No installation was changed.", comment: "")
+            } catch let failure as PluginFolderChange.Failure {
+                // The password was not given, or a move failed: the package is
+                // good, and the update can be asked for again.
+                status.stringValue = failure.localizedDescription
             } catch {
                 unavailable.insert(entry.identifier)
                 status.stringValue = (error as? PluginCatalog.Failure) == .hash

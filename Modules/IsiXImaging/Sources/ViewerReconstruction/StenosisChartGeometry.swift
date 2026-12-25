@@ -73,6 +73,22 @@ extension Stenosis {
             return CGPoint(x: x, y: y)
         }
 
+        /// The curve of the areas along the stretch, as the runs it is drawn
+        /// in: a position without an area, where no lumen was measured, ends
+        /// a run, since a line across it would show a lumen nobody measured.
+        /// What is not a number is left out, and ends none.
+        public func curve(_ areas: [(position: Double, area: Double?)]) -> [[CGPoint]] {
+            var runs: [[CGPoint]] = [[]]
+            for (position, area) in areas {
+                guard let area else {
+                    runs.append([])
+                    continue
+                }
+                if let point = point(position: position, area: area) { runs[runs.count - 1].append(point) }
+            }
+            return runs.filter { !$0.isEmpty }
+        }
+
         /// The position along the stretch under an abscissa of the view,
         /// within the stretch.
         public func position(atX x: CGFloat) -> Double {

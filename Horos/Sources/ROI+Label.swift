@@ -369,11 +369,12 @@ extension ROI {
         let font = preferences[ViewerPreferences.labelFONTNAME].flatMap { NSFont(name: $0, size: size) }
             ?? NSFont.userFixedPitchFont(ofSize: size) ?? NSFont.systemFont(ofSize: size)
         let scale = view?.roiWindow?.backingScaleFactor ?? 0
-        if scale <= 0 { return displayedTextualLines() }
+        let linesWithScale = measurementLabelLines()
+        if scale <= 0 { return linesWithScale }
         let frame = view?.drawingFrameRect ?? .zero
         // A picture carries 8 points of padding across, and the box an inset.
         let width = frame.size.width / scale - 20
-        let wrapped = ROILabelPresentation.wrapLines(displayedTextualLines(), font: font, maximumWidth: width)
+        let wrapped = ROILabelPresentation.wrapLines(linesWithScale, font: font, maximumWidth: width)
         // The height in backing pixels, the border included, as prepareTextualData counts it.
         let height = frame.size.height
         if ROI.fontHeight <= 0 || !height.isFinite { return wrapped }
@@ -422,13 +423,50 @@ extension ROI {
             values.append(prefix)
             range.append(prefix)
         }
-        let medianText = median.isFinite ? String(format: "%0.3f", median) : NSLocalizedString("N/A", comment: "")
-        values.append(ROI.labelSegment("Mean", String(format: NSLocalizedString("Mean: %0.3f%@", comment: "ROI label statistic"), Double(mean), unit)))
-        values.append(ROI.labelSegment("SDev", String(format: NSLocalizedString("SDev: %0.3f%@", comment: "ROI label statistic"), Double(sdev), unit)))
-        values.append(ROI.labelSegment("Sum", String(format: NSLocalizedString("Sum: %0.0f%@", comment: "ROI label statistic"), Double(sum), unit)))
+        if let result = fused ? fusedQuantitativeResult : quantitativeResult {
+            let coverage = "\(result.count)/\(result.requested)"
+            if result.count == 0 {
+                values.append(ROI.labelSegment("Count", Self.unavailable(result) + " · " + coverage))
+            } else {
+                let suffix = result.unit.isEmpty ? "" : " " + result.unit
+                // Preserve the precision of the source even when the usual
+                // fixed three decimal places would round a nonzero mean to zero.
+                func number(_ format: String, _ value: Double) -> String {
+                    let precise = format.replacingOccurrences(of: "%0.3f", with: "%.17g")
+                        .replacingOccurrences(of: "%0.0f", with: "%.17g")
+                    return String(format: precise, value, suffix)
+                }
+                values.append(ROI.labelSegment("Count", [result.quantity, coverage].filter { !$0.isEmpty }.joined(separator: " · ")))
+                values.append(ROI.labelSegment("Mean", number(NSLocalizedString("Mean: %0.3f%@", comment: ""), result.mean)))
+                values.append(ROI.labelSegment("SDev", number(NSLocalizedString("SDev: %0.3f%@", comment: ""), result.deviation)))
+                values.append(ROI.labelSegment("Sum", number(NSLocalizedString("Sum: %0.0f%@", comment: ""), result.total)))
+                values.append(ROI.labelSegment("Median", String(format: NSLocalizedString("Median: %@%@", comment: ""), result.text(result.median), suffix)))
+                func sample(_ format: String, _ value: Double) -> String {
+                    String(format: format.replacingOccurrences(of: "%0.3f", with: "%@"), result.text(value), suffix)
+                }
+                range.append(ROI.labelSegment("Min", sample(NSLocalizedString("Min: %0.3f%@", comment: ""), result.minimum)))
+                range.append(ROI.labelSegment("Max", sample(NSLocalizedString("Max: %0.3f%@", comment: ""), result.maximum)))
+                if result.skewness != 0 || result.kurtosis != 0 {
+                    range.append(ROI.labelSegment("Shape", String(format: NSLocalizedString("Skewness: %0.3f Kurtosis: %0.3f", comment: ""),
+                                                                   result.skewness, result.kurtosis)))
+                }
+            }
+            setTextualBoxLine(line, segments: values)
+            setTextualBoxLine(line + 1, segments: range)
+            return
+        }
+        // A map of small values, as an ADC in mm²/s, would read 0.001 everywhere.
+        let decimals = MeasuredValueFormat.decimals(minimum: Double(min), maximum: Double(max))
+        func text(_ format: String, _ value: Float) -> String {
+            String(format: MeasuredValueFormat.format(format, decimals: decimals), Double(value), unit)
+        }
+        let medianText = median.isFinite ? String(format: MeasuredValueFormat.format("%0.3f", decimals: decimals), median) : NSLocalizedString("N/A", comment: "")
+        values.append(ROI.labelSegment("Mean", text(NSLocalizedString("Mean: %0.3f%@", comment: "ROI label statistic"), mean)))
+        values.append(ROI.labelSegment("SDev", text(NSLocalizedString("SDev: %0.3f%@", comment: "ROI label statistic"), sdev)))
+        values.append(ROI.labelSegment("Sum", text(NSLocalizedString("Sum: %0.0f%@", comment: "ROI label statistic"), sum)))
         values.append(ROI.labelSegment("Median", String(format: NSLocalizedString("Median: %@%@", comment: "ROI label statistic"), medianText, unit)))
-        range.append(ROI.labelSegment("Min", String(format: NSLocalizedString("Min: %0.3f%@", comment: "ROI label statistic"), Double(min), unit)))
-        range.append(ROI.labelSegment("Max", String(format: NSLocalizedString("Max: %0.3f%@", comment: "ROI label statistic"), Double(max), unit)))
+        range.append(ROI.labelSegment("Min", text(NSLocalizedString("Min: %0.3f%@", comment: "ROI label statistic"), min)))
+        range.append(ROI.labelSegment("Max", text(NSLocalizedString("Max: %0.3f%@", comment: "ROI label statistic"), max)))
         if skewness != 0 || kurtosis != 0 {
             range.append(ROI.labelSegment("Shape", String(format: NSLocalizedString("Skewness: %0.3f Kurtosis: %0.3f", comment: ""), Double(skewness), Double(kurtosis))))
         }
@@ -467,6 +505,9 @@ extension ROI {
             primary = _textualBoxLine5
         case .tMesure, .tAngle, .tOval, .tROI, .tCPolygon, .tPencil, .tPlain:
             primary = _textualBoxLine2
+        case .tDynAngle:
+            // The angles, without the lengths of the lines.
+            return linesWithoutHiddenStatistics(Array(full.prefix(3)))
         default:
             return linesWithoutHiddenStatistics(full)
         }
@@ -519,6 +560,98 @@ extension ROI {
 
     // MARK: What each kind of ROI says
 
+    /// Resolve on demand. Moving a ruler between two panels changes its
+    /// calibration even though the image and the ruler are still the same.
+    private var measurementScale: (source: ImageScaleSource, index: Int?)? {
+        if self is HorosVolumeLengthROI { return (.patient, nil) }
+        let code = Int(_type.rawValue)
+        guard ROICSVExport.hasScale(typeCode: code) else { return nil }
+        let source = pix?.measurementScaleSource ?? .unknown
+        if hasUltrasoundRegions {
+            let regions = ultrasoundRegions
+            let region: USRegion?
+            if _type == .tMesure, _points.count >= 2 {
+                region = ultrasoundRegion(holding: myPoint(0).point, myPoint(1).point, in: regions)
+            } else if let (a,b) = ultrasoundAreaCorners {
+                region = ultrasound2DRegion(holding: a, b)
+            } else { region = nil }
+            return ultrasoundScale(in: region)
+        }
+        guard ImageScaleSource.usable(_pixelSpacingX, _pixelSpacingY), source != .pixels,
+              source != .ultrasound else { return (.pixels, nil) }
+        // An imported ROI may carry its own spacing. Do not attribute that
+        // scale to the detector or ruler of a different image.
+        if let pix, source != .unknown,
+           Float(_pixelSpacingX) != Float(pix.pixelSpacingX) || Float(_pixelSpacingY) != Float(pix.pixelSpacingY) {
+            return (.unknown, nil)
+        }
+        return (source, nil)
+    }
+
+    /// The scale of what is measured in `region` of an ultrasound image: pixels in none.
+    private func ultrasoundScale(in region: USRegion?) -> (source: ImageScaleSource, index: Int?) {
+        guard let region, region.pixelSpacing != nil,
+              let index = ultrasoundRegions.firstIndex(where: { $0 === region }) else { return (.pixels, nil) }
+        return (pix?.measurementScaleSource == .manual ? .manual : .ultrasound, index + 1)
+    }
+
+    var hasPhysicalScale: Bool {
+        if let scale = measurementScale { return scale.source != .pixels }
+        return ImageScaleSource.usable(_pixelSpacingX, _pixelSpacingY)
+    }
+
+    /// Language-independent provenance for CSV consumers.
+    @objc var measurementScaleCode: String {
+        guard let scale = measurementScale else { return "" }
+        return scale.source.rawValue + (scale.index.map { (scale.source == .manual ? " US " : " ") + String($0) } ?? "")
+    }
+
+    @objc var measurementScaleLabel: String {
+        measurementScale.map(Self.label(ofScale:)) ?? ""
+    }
+
+    private static func label(ofScale scale: (source: ImageScaleSource, index: Int?)) -> String {
+        switch scale.source {
+        case .pixels: return "px"
+        case .unknown: return NSLocalizedString("Scale ?", comment: "Physical units, unknown calibration source")
+        case .detector: return NSLocalizedString("Detector", comment: "ROI measured on the detector")
+        case .magnification: return NSLocalizedString("Mag. corrected", comment: "Magnification corrected by the viewer")
+        case .adjusted: return NSLocalizedString("DICOM adjusted", comment: "Pixel spacing differs from detector spacing")
+        case .calibrated: return NSLocalizedString("DICOM calibrated", comment: "DICOM states a calibration method")
+        case .manual:
+            return NSLocalizedString("Manual", comment: "Measurement calibrated by hand")
+                + (scale.index.map { " · US \($0)" } ?? "")
+        case .ultrasound: return "US \(scale.index ?? 0)"
+        case .patient: return "3D"
+        }
+    }
+
+    /// Keep the original textualBoxLine values for plugins. Add the source
+    /// after applying the visibility preferences but before layout and wrapping.
+    @objc func measurementLabelLines() -> [String] {
+        var lines = displayedTextualLines()
+        guard !ROI.settings.textNameOnly, !_textNameOnly, !_displayCalciumScoring,
+              _type != .tPlain || structureLink == nil,
+              [.tMesure, .tROI, .tOval, .tPlain, .tCPolygon, .tPencil, .tOPolygon, .tDynAngle].contains(_type),
+              !(self is HorosVolumeLengthROI) else { return lines }
+        func tell(_ scale: String, in i: Int) {
+            guard lines.indices.contains(i), !lines[i].isEmpty, !scale.isEmpty, scale != "px" else { return }
+            lines[i] += " · " + scale
+        }
+        if _type == .tDynAngle {
+            // An angle needs no scale. Each line has the one of where it lies:
+            // on an ultrasound image, of a region of its own.
+            for (i, start) in [(3, 0), (4, 2)] where _points.count > start + 1 {
+                tell(hasUltrasoundRegions
+                     ? Self.label(ofScale: ultrasoundScale(in: ultrasoundRegion(holding: myPoint(start).point, myPoint(start + 1).point, in: ultrasoundRegions)))
+                     : measurementScaleLabel, in: i)
+            }
+        } else {
+            tell(measurementScaleLabel, in: lines.count == 1 ? 0 : (_type == .tOPolygon ? 4 : 1))
+        }
+        return lines
+    }
+
     /// The first line: the name, unless the ROI is unnamed.
     var labelName: NSString? {
         guard let name = _name else { return nil }
@@ -527,10 +660,13 @@ extension ROI {
     }
 
     /// " HU ", " SUV ": the unit of an image's values in the label. An image
-    /// with no known unit, or no image, gives none: the value stands alone.
+    /// with no known unit, a calculated one that has none, or no image, gives
+    /// none: the value stands alone. So does that of a colour picture, which a
+    /// plane is in volume rendering, whatever the unit of its series.
     static func pixelUnit(of pix: DCMPix?) -> String {
-        PixelValueUnit.labelSuffix(rescaleType: pix?.rescaleType, suvConverted: pix?.suvConverted == true,
-                                   suv: NSLocalizedString("SUV", comment: "SUV = Standard Uptake Value"))
+        if pix?.isRGB == true { return PixelValueUnit.labelSuffix(rescaleType: nil, suvConverted: false) }
+        return PixelValueUnit.labelSuffix(rescaleType: pix?.rescaleType, suvConverted: pix?.suvConverted == true,
+                                   calculated: pix?.calculatedUnit, suv: NSLocalizedString("SUV", comment: "SUV = Standard Uptake Value"))
     }
 
     /// Whether the ROI's image has ultrasound regions: not without an image.
@@ -559,12 +695,16 @@ extension ROI {
     /// its own, and the image's is that of one of them only.
     func enterUltrasoundRegion(holding a: NSPoint, _ b: NSPoint) -> (inside: Bool, image: (x: Double, y: Double)) {
         let image = (x: _pixelSpacingX, y: _pixelSpacingY)
-        guard let region = ultrasound2DRegion(holding: a, b) else { return (false, image) }
-        if let own = region.pixelSpacing {
+        if let own = ultrasound2DRegion(holding: a, b)?.pixelSpacing {
             _pixelSpacingX = own.x
             _pixelSpacingY = own.y
+            return (true, image)
         }
-        return (true, image)
+        if hasUltrasoundRegions || !hasPhysicalScale {
+            _pixelSpacingX = 0
+            _pixelSpacingY = 0
+        }
+        return (false, image)
     }
 
     func leaveUltrasoundRegion(_ image: (x: Double, y: Double)) {
@@ -583,7 +723,12 @@ extension ROI {
                     NSPoint(x: _rect.origin.x + _rect.size.width, y: _rect.origin.y + _rect.size.height))
         case .tPlain:
             return (NSPoint(x: CGFloat(mask.upLeftX), y: CGFloat(mask.upLeftY)), NSPoint(x: CGFloat(mask.downRightX), y: CGFloat(mask.downRightY)))
-        case .tDynAngle, .tAxis, .tOPolygon, .tCPolygon, .tPencil:
+        case .tOPolygon, .tCPolygon, .tPencil:
+            // The smoothed contour can extend beyond every control point.
+            // Classify the outline used for area and perimeter measurements.
+            guard let outline = splinePoints(), outline.count > 0 else { return nil }
+            return ultrasoundBounds(of: outline)
+        case .tDynAngle, .tAxis:
             return _points.count > 0 ? ultrasoundBounds(of: _points) : nil
         default:
             return nil
@@ -609,14 +754,28 @@ extension ROI {
     /// The fused image's statistics, for a ROI drawn on the view's blended image.
     func fusedStatistics(_ blendedROI: ROI, _ blendedPix: DCMPix) {
         blendedPix.computeROI(blendedROI, &Brmean, &Brtotal, &Brdev, &Brmin, &Brmax, &Brskewness, &Brkurtosis)
+        fusedQuantitativeResult = blendedROI.quantitativeResult
         Brmedian = blendedROI.median
     }
 
-    /// The fused image's statistics of the polygon through the ROI's points,
-    /// carried over to the blended view.
+    private static func unavailable(_ result: QuantitativeStatistics) -> String {
+        result.ambiguous ? NSLocalizedString("Ambiguous", comment: "") : NSLocalizedString("Not available", comment: "")
+    }
+
+    private static func pointMeasurement(_ result: QuantitativeStatistics) -> String {
+        guard result.count > 0 else { return unavailable(result) }
+        return [result.quantity, result.text(result.mean), result.unit].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    /// The fused image's statistics of the outline the image is measured in:
+    /// the ROI's points, carried over to the blended view, and smoothed as
+    /// the ROI is, not as the preference says. An oval's points are its
+    /// outline already.
     func fusedPolygonStatistics(_ view: ROIDrawingView, _ blendingView: ROIDrawingView, _ blendedPix: DCMPix) {
-        let blendedROI: ROI = ROI(type: .tCPolygon, Float(blendedPix.pixelSpacingX), Float(blendedPix.pixelSpacingY),
+        let blendedROI: ROI = ROI(type: _type == .tOPolygon ? .tOPolygon : .tCPolygon, Float(blendedPix.pixelSpacingX), Float(blendedPix.pixelSpacingY),
                                   DCMPix.originCorrected(accordingToOrientation: blendedPix))
+        blendedROI.isUnlistedCopy = true
+        blendedROI.isSpline = _type != .tOval && isSpline
         let pts = NSMutableArray(array: self.points.map { $0 as! [Any] } ?? [], copyItems: true)
         for case let p as MyPoint in pts { p.point = view.convertFromGL2GL(p.point, toView: blendingView) }
         blendedROI.points = pts
@@ -627,6 +786,27 @@ extension ROI {
         let tPt = lowerRightPoint()
         _textualBoxLine1 = labelName
         prepareTextualData(tPt)
+    }
+
+    /// A line of a calcium score, with a dash for a value that the slice has no thickness to give.
+    private func calciumLine(_ format: String, _ value: Float) -> NSString {
+        guard calciumSliceThickness != nil else { return format.replacingOccurrences(of: "%0.1f", with: "—") as NSString }
+        return String(format: format, Double(value)) as NSString
+    }
+
+    /// Where the image fused over `view` is drawn, as the origin a brush goes
+    /// by: its own, or another when the user has moved that series by hand. The
+    /// other ROIs are carried over by the two views, and measure what is drawn.
+    private func shownOrigin(of blendedPix: DCMPix, in blendingView: ROIDrawingView, over view: ROIDrawingView) -> NSPoint {
+        let own = DCMPix.originCorrected(accordingToOrientation: blendedPix)
+        let spacing = CGSize(width: _pixelSpacingX, height: _pixelSpacingY)
+        let newSpacing = CGSize(width: blendedPix.pixelSpacingX, height: blendedPix.pixelSpacingY)
+        guard spacing.width > 0, spacing.height > 0, newSpacing.width > 0, newSpacing.height > 0 else { return own }
+        let shown = ROIPlanarGeometry.origin(ofImageShowing: view.convertFromGL2GL(.zero, toView: blendingView), atTheCornerOf: _imageOrigin,
+                                             spacing: spacing, newSpacing: newSpacing,
+                                             centres: _pix?.originIsFirstPixelCentre ?? viewImage?.originIsFirstPixelCentre ?? true)
+        // The conversions of the views round: less than a tenth of a pixel is no shift.
+        return abs(shown.x - own.x) < newSpacing.width / 10 && abs(shown.y - own.y) < newSpacing.height / 10 ? own : shown
     }
 
     func labelBrush() {
@@ -652,20 +832,21 @@ extension ROI {
                 if areaIsCalibrated(insideUltrasoundRegion: inside) {
                     setTextualBoxLine(2, segments: [ROI.labelSegment("Area", areaText(area))])
                 } else {
-                    setTextualBoxLine(2, segments: [ROI.labelSegment("Area", String(format: NSLocalizedString("Area: %0.3f pix2", comment: ""), Double(area)))])
+                    setTextualBoxLine(2, segments: [ROI.labelSegment("Area", String(format: NSLocalizedString("Area: %0.3f px²", comment: ""), Double(area)))])
                 }
                 setStatisticsLines(3, mean: rmean, sdev: rdev, sum: rtotal, median: self.median, min: rmin, max: rmax, skewness: rskewness, kurtosis: rkurtosis,
                                    unit: ROI.pixelUnit(of: self.pix), fused: false)
             } else {
-                _textualBoxLine2 = String(format: NSLocalizedString("Calcium Score: %0.1f", comment: ""), Double(calciumScore())) as NSString
-                _textualBoxLine3 = String(format: NSLocalizedString("Calcium Volume: %0.1f", comment: ""), Double(calciumVolume())) as NSString
-                _textualBoxLine4 = String(format: NSLocalizedString("Calcium Mass: %0.1f", comment: ""), Double(calciumMass())) as NSString
+                _textualBoxLine2 = calciumLine(NSLocalizedString("Calcium Score: %0.1f", comment: ""), calciumScore())
+                _textualBoxLine3 = calciumLine(NSLocalizedString("Calcium Volume: %0.1f", comment: ""), calciumVolume())
+                _textualBoxLine4 = calciumLine(NSLocalizedString("Calcium Mass: %0.1f", comment: ""), calciumMass())
             }
-            if let view, let blendingView = view.roiBlendingView, let blendedPix = blendingView.curDCM {
+            if let view, let blendingView = view.fusedViewShown, let blendedPix = blendingView.curDCM {
                 if let blendedROI = copyROI(with: nil) {
+                    blendedROI.isUnlistedCopy = true
+                    let origin = shownOrigin(of: blendedPix, in: blendingView, over: view)
                     blendedROI.pix = blendedPix
-                    blendedROI.setOriginAndSpacing(Float(blendedPix.pixelSpacingX), Float(blendedPix.pixelSpacingY),
-                                                   DCMPix.originCorrected(accordingToOrientation: blendedPix))
+                    blendedROI.setOriginAndSpacing(Float(blendedPix.pixelSpacingX), Float(blendedPix.pixelSpacingY), origin)
                     fusedStatistics(blendedROI, blendedPix)
                 }
                 setStatisticsLines(5, mean: Brmean, sdev: Brdev, sum: Brtotal, median: Brmedian, min: Brmin, max: Brmax, skewness: Brskewness,
@@ -678,68 +859,60 @@ extension ROI {
     func labelPoint() {
         let tPt = lowerRightPoint()
         _textualBoxLine1 = labelName
-        if !ROI.settings.textNameOnly {
+        if !ROI.settings.textNameOnly && !_textNameOnly {
             if rtotal == -1 { computeStatistics(of: viewImage) }
-            if let view, let blendingView = view.roiBlendingView, let blendedPix = blendingView.curDCM {
+            if let view, let blendingView = view.fusedViewShown, let blendedPix = blendingView.curDCM {
                 let blendedROI: ROI = ROI(type: _type, Float(blendedPix.pixelSpacingX), Float(blendedPix.pixelSpacingY),
                                           DCMPix.originCorrected(accordingToOrientation: blendedPix))
+                blendedROI.isUnlistedCopy = true
                 var blendedRect = self.rect
                 blendedRect.origin = view.convertFromGL2GL(blendedRect.origin, toView: blendingView)
                 blendedROI.rect = blendedRect
                 // The point's own skewness and kurtosis receive the fused image's, as they always did.
                 blendedPix.computeROI(blendedROI, &Brmean, &Brtotal, &Brdev, &Brmin, &Brmax, &rskewness, &rkurtosis)
+                fusedQuantitativeResult = blendedROI.quantitativeResult
                 Brmedian = blendedROI.median
             }
 
-            // Ultrasound regions: an M-mode or spectral region gives the point its units.
-            var roiPosXValue = 0.0, roiPosYValue = 0.0
-            var unitsXCode: Int32 = 0, unitsYCode: Int32 = 0
-            var inside = false
-            var referenceX = false, referenceY = false
-            if hasUltrasoundRegions {
-                for region in ultrasoundRegions where !inside && (region.regionSpatialFormat == 2 || region.regionSpatialFormat == 3) {
-                    let x = ROIBrushMask.int32(Double(_rect.origin.x)), y = ROIBrushMask.int32(Double(_rect.origin.y))
-                    inside = x >= region.regionLocationMinX0 && x <= region.regionLocationMaxX1 && y >= region.regionLocationMinY0 && y <= region.regionLocationMaxY1
-                    if inside {
-                        unitsXCode = region.physicalUnitsXDirection
-                        referenceX = region.isReferencePixelX0Present
-                        if referenceX {
-                            roiPosXValue = (Double(_rect.origin.x) - Double(region.regionLocationMinX0 &+ region.referencePixelX0) + region.refPixelPhysicalValueX)
-                                * region.physicalDeltaX
-                        }
-                        unitsYCode = region.physicalUnitsYDirection
-                        referenceY = region.isReferencePixelY0Present
-                        if referenceY {
-                            let fromReference = Double(region.regionLocationMinY0 &+ region.referencePixelY0) - Double(_rect.origin.y) + region.refPixelPhysicalValueY
-                            // M-mode measures down, spectral up.
-                            roiPosYValue = region.regionSpatialFormat == 2 ? -fromReference * abs(region.physicalDeltaY) : fromReference * abs(region.physicalDeltaY)
-                        }
-                    }
-                }
+            if let quantitativeResult {
+                _textualBoxLine2 = Self.pointMeasurement(quantitativeResult) as NSString
+            } else {
+                _textualBoxLine2 = String(format: MeasuredValueFormat.format(NSLocalizedString("Value: %0.3f%@", comment: ""), decimals: viewImage?.valueDecimals), Double(rmean), ROI.pixelUnit(of: self.pix)) as NSString
+            }
+            // Those of a fused series that is not drawn here would be of another slice.
+            let blendedPix = view?.fusedViewShown?.curDCM
+            if blendedPix == nil {
+                fusedQuantitativeResult = nil
+            } else if let fusedQuantitativeResult {
+                _textualBoxLine3 = (NSLocalizedString("Fused Image", comment: "") + " · " + Self.pointMeasurement(fusedQuantitativeResult)) as NSString
+            } else if Brtotal != -1 {
+                _textualBoxLine3 = String(format: MeasuredValueFormat.format(NSLocalizedString("Fused Image Value: %0.3f%@", comment: ""), decimals: blendedPix?.valueDecimals), Double(Brmean), ROI.pixelUnit(of: blendedPix)) as NSString
             }
 
-            _textualBoxLine2 = String(format: NSLocalizedString("Value: %0.3f%@", comment: ""), Double(rmean), ROI.pixelUnit(of: self.pix)) as NSString
-            if Brtotal != -1 {
-                let blendedPix = view?.roiBlendingView?.curDCM
-                _textualBoxLine3 = String(format: NSLocalizedString("Fused Image Value: %0.3f%@", comment: ""), Double(Brmean), ROI.pixelUnit(of: blendedPix)) as NSString
-            }
-
-            if inside {
+            // The first M-mode or spectral region containing the point gives it its units.
+            let regions = hasUltrasoundRegions ? ultrasoundRegions : []
+            let x = Double(_rect.origin.x), y = Double(_rect.origin.y)
+            if let region = regions.first(where: {
+                ($0.regionSpatialFormat == 2 || $0.regionSpatialFormat == 3)
+                    && $0.holds(x: ROIBrushMask.int32(x), y: ROIBrushMask.int32(y))
+            }) {
                 // (0018,6024) and (0018,6026) are independent: each axis answers for itself.
+                let unitsXCode = region.physicalUnitsXDirection, unitsYCode = region.physicalUnitsYDirection
                 let unitsX = ROIUltrasoundUnits.name(of: unitsXCode), unitsY = ROIUltrasoundUnits.name(of: unitsYCode)
                 let text: String
-                if !referenceX && referenceY {
-                    text = String(format: NSLocalizedString("2D Pos: X:n/a %@ Y:%0.3f %@", comment: ""), unitsX, roiPosYValue, unitsY)
-                } else if referenceX && !referenceY {
-                    text = String(format: NSLocalizedString("2D Pos: X:%0.3f %@ Y:n/a %@", comment: ""), roiPosXValue, unitsX, unitsY)
-                } else if !referenceX && !referenceY {
+                switch region.physicalPosition(x: x, y: y) {
+                case let (nil, valueY?):
+                    text = String(format: NSLocalizedString("2D Pos: X:n/a %@ Y:%0.3f %@", comment: ""), unitsX, valueY, unitsY)
+                case let (valueX?, nil):
+                    text = String(format: NSLocalizedString("2D Pos: X:%0.3f %@ Y:n/a %@", comment: ""), valueX, unitsX, unitsY)
+                case (nil, nil):
                     text = String(format: NSLocalizedString("2D Pos: X:n/a %@ Y:n/a %@", comment: ""), unitsX, unitsY)
-                } else {
-                    text = String(format: NSLocalizedString("2D Pos: X:%0.3f %@ Y:%0.3f %@", comment: ""), roiPosXValue, unitsX, roiPosYValue, unitsY)
+                case let (valueX?, valueY?):
+                    text = String(format: NSLocalizedString("2D Pos: X:%0.3f %@ Y:%0.3f %@", comment: ""), valueX, unitsX, valueY, unitsY)
                 }
                 _textualBoxLine4 = text as NSString
             } else {
-                _textualBoxLine4 = String(format: NSLocalizedString("2D Pos: X:%0.3f px Y:%0.3f px", comment: ""), Double(_rect.origin.x), Double(_rect.origin.y)) as NSString
+                _textualBoxLine4 = String(format: NSLocalizedString("2D Pos: X:%0.3f px Y:%0.3f px", comment: ""), x, y) as NSString
             }
 
             var location: [Float] = [0, 0, 0]
@@ -753,13 +926,50 @@ extension ROI {
         prepareTextualData(tPt)
     }
 
-    func labelLength() {
+    private var hasLengthDirection: Bool {
+        guard _type == .tMesure, !_hidden, !_displayCMOrPixels, !(self is HorosVolumeLengthROI),
+              _points.count == 2, let a = _points[0] as? MyPoint, let b = _points[1] as? MyPoint else { return false }
+        return ROIPlanarGeometry.definesDirection(from: a.point, to: b.point)
+    }
+
+    /// Resolve the reference from the current image on each draw. Returning
+    /// self marks the reference only when it has a second line to compare.
+    var lengthAngleReference: ROI? {
+        guard ROI.settings.lengthAngles, hasLengthDirection, let lines = view?.curRoiList,
+              lines.count > 1, lines.indexOfObjectIdentical(to: self) != NSNotFound else { return nil }
+        var first: ROI?
+        for case let line as ROI in lines where line.hasLengthDirection {
+            if let first { return first }
+            if line !== self { return line }
+            first = line
+        }
+        return nil
+    }
+
+    private func angleLabel(with reference: ROI) -> NSString? {
+        let a = myPoint(0).point, b = myPoint(1).point
+        let c = reference.myPoint(0).point, d = reference.myPoint(1).point
+        // Measurements in different ultrasound regions have no common scale.
+        if hasUltrasoundRegions {
+            guard let region = ultrasound2DRegion(holding: a, b),
+                  region === ultrasound2DRegion(holding: c, d) else { return nil }
+        }
+        let scale = spacing(measuring: a, b)
+        let angle = ROIPlanarGeometry.acuteAngle(betweenLine: a, b, andLine: c, d, spacingX: scale.x, spacingY: scale.y)
+        guard angle.isFinite else { return nil }
+        if let name = reference.labelName, name.length > 0 {
+            return String(format: NSLocalizedString("Angle: %0.2f%@ with: %@", comment: ""), Double(angle), "°", name) as NSString
+        }
+        return String(format: NSLocalizedString("Angle: %0.2f%@", comment: ""), Double(angle), "°") as NSString
+    }
+
+    func labelLength(reference: ROI?) {
+        guard _points.count >= 2 else { return }
         let tPt = lowerRightPoint()
         _textualBoxLine1 = labelName
         if _type == .tMesure && !ROI.settings.textNameOnly {
             let regions = hasUltrasoundRegions ? ultrasoundRegions : []
-            // Ultrasound images with a single region whose spatial format is not 2D.
-            if (_pixelSpacingX != 0 && _pixelSpacingY != 0) || (hasUltrasoundRegions && ultrasoundRegions.count == 1) {
+            if hasPhysicalScale || (!regions.isEmpty && !_displayCMOrPixels) {
                 var lPix: Float = 0
                 let lCm = mesureLength(&lPix)
                 if _displayCMOrPixels {   // CPR
@@ -770,11 +980,12 @@ extension ROI {
                     _textualBoxLine2 = String(format: NSLocalizedString("Length: %@", comment: ""), LengthPresentation.string(centimetres: Double(lCm))) as NSString
                 }
             } else {
-                let pixels = Double(length(myPoint(0).point, myPoint(1).point))
-                _textualBoxLine2 = String(format: NSLocalizedString("Length: %@", comment: ""), LengthPresentation.string(pixels: pixels)) as NSString
+                let pixels = Double(length(from: myPoint(0).point, to: myPoint(1).point, inPixel: true))
+                _textualBoxLine2 = (_displayCMOrPixels ? pixelLengthValue(pixels) : pixelLengthText(pixels)) as NSString
             }
-            // The angle between two lines is the Cobb's Angle ROI's: a length
-            // tells its own length only.
+            if let reference, reference !== self, !_textNameOnly {
+                _textualBoxLine3 = angleLabel(with: reference)
+            }
         }
         prepareTextualData(tPt)
     }
@@ -788,19 +999,35 @@ extension ROI {
 
     /// The pixel spacing, in mm, that measures a line from `a` to `b`: on an
     /// ultrasound image, that of the 2D region in centimetres which holds
-    /// both ends; else the image's, which on such an image is that of one of
-    /// its regions.
+    /// both ends. Never borrow the spacing of another region.
     func spacing(measuring a: NSPoint, _ b: NSPoint) -> (x: Double, y: Double) {
-        if hasUltrasoundRegions, let own = ultrasoundRegion(holding: a, b, in: ultrasoundRegions)?.pixelSpacing { return own }
+        if hasUltrasoundRegions { return ultrasoundRegion(holding: a, b, in: ultrasoundRegions)?.pixelSpacing ?? (0, 0) }
+        guard hasPhysicalScale else { return (0, 0) }
         return (_pixelSpacingX, _pixelSpacingY)
+    }
+
+    private func pixelLengthValue(_ pixels: Double) -> String {
+        LengthPresentation.string(pixels: pixels).replacingOccurrences(of: " pix", with: " px")
+    }
+
+    private func pixelLengthText(_ pixels: Double) -> String {
+        String(format: NSLocalizedString("Length: %@", comment: ""), pixelLengthValue(pixels))
+    }
+
+    private func perimeterText(_ length: Float) -> NSString {
+        // The caller has already selected the spacing of the drawn outline.
+        if !ImageScaleSource.usable(_pixelSpacingX, _pixelSpacingY) { return pixelLengthText(Double(length)) as NSString }
+        return String(format: NSLocalizedString("Length: %@", comment: ""),
+                      LengthPresentation.string(centimetres: Double(length))) as NSString
     }
 
     /// A length on an ultrasound image: in its region's units when both ends
     /// lie in one, in pixels otherwise.
     private func ultrasoundLengthText(_ regions: [USRegion], lCm: Float, lPix: Float) -> String {
         let p1 = myPoint(0).point, p2 = myPoint(1).point
-        guard let region = ultrasoundRegion(holding: p1, p2, in: regions) else {
-            return String(format: NSLocalizedString("Length: %@", comment: ""), LengthPresentation.string(pixels: Double(lPix)))
+        guard let region = ultrasoundRegion(holding: p1, p2, in: regions),
+              region.regionSpatialFormat != 1 || region.pixelSpacing != nil else {
+            return pixelLengthText(Double(lPix))
         }
         // 2D, in cm both ways: the length is the region's, which -MesureLength: gave.
         if region.isTwoDimensionalInCentimetres {
@@ -808,15 +1035,13 @@ extension ROI {
         }
         let unitsXCode = region.physicalUnitsXDirection, unitsYCode = region.physicalUnitsYDirection
         let deltaX = region.physicalDeltaX, deltaY = region.physicalDeltaY
-        let lengthX = abs(Double(p2.x - p1.x)) * abs(deltaX)
-        var lengthY = abs(Double(p2.y - p1.y)) * abs(deltaY)
-        // Independent axes, as for a point.
-        let unitsX = ROIUltrasoundUnits.name(of: unitsXCode)
-        var unitsY = ROIUltrasoundUnits.name(of: unitsYCode)
-        if (unitsY as NSString).isEqual(to: NSLocalizedString("cm/sec", comment: "")) && lengthY >= 100.0 {
-            unitsY = NSLocalizedString("m/sec", comment: "")
-            lengthY = lengthY / 100.0
+        // Independent axes, as for a point. The velocity is along X in a strip turned on its side.
+        func measured(_ length: Double, _ units: String) -> (length: Double, units: String) {
+            guard units == NSLocalizedString("cm/sec", comment: ""), length >= 100.0 else { return (length, units) }
+            return (length / 100.0, NSLocalizedString("m/sec", comment: ""))
         }
+        let (lengthX, unitsX) = measured(abs(Double(p2.x - p1.x)) * abs(deltaX), ROIUltrasoundUnits.name(of: unitsXCode))
+        let (lengthY, unitsY) = measured(abs(Double(p2.y - p1.y)) * abs(deltaY), ROIUltrasoundUnits.name(of: unitsYCode))
         return String(format: NSLocalizedString("Length: X=%0.3f %@, Y=%0.3f %@", comment: ""), lengthX, unitsX, lengthY, unitsY)
     }
 
@@ -843,15 +1068,16 @@ extension ROI {
                                       width: String(format: "%0.3f cm", abs(w * _pixelSpacingX) / 10.0), height: String(format: "%0.3f cm", abs(h * _pixelSpacingY) / 10.0))
                 }
             } else {
-                setTextualBoxLine(2, area: String(format: NSLocalizedString("Area: %0.3f pix2", comment: ""), abs(w * h)),
-                                  width: String(format: "%0.3f pix", abs(w)), height: String(format: "%0.3f pix", abs(h)))
+                setTextualBoxLine(2, area: String(format: NSLocalizedString("Area: %0.3f px²", comment: ""), abs(w * h)),
+                                  width: String(format: "%0.3f px", abs(w)), height: String(format: "%0.3f px", abs(h)))
             }
             setStatisticsLines(3, mean: rmean, sdev: rdev, sum: rtotal, median: self.median, min: rmin, max: rmax, skewness: rskewness, kurtosis: rkurtosis,
                                unit: ROI.pixelUnit(of: self.pix), fused: false)
 
-            if let view, let blendingView = view.roiBlendingView, let blendedPix = blendingView.curDCM {
+            if let view, let blendingView = view.fusedViewShown, let blendedPix = blendingView.curDCM {
                 let blendedROI: ROI = ROI(type: _type, Float(blendedPix.pixelSpacingX), Float(blendedPix.pixelSpacingY),
                                           DCMPix.originCorrected(accordingToOrientation: blendedPix))
+                blendedROI.isUnlistedCopy = true
                 var blendedRect = self.rect
                 var downRight = NSPoint(x: blendedRect.origin.x + blendedRect.size.width, y: blendedRect.origin.y + blendedRect.size.height)
                 blendedRect.origin = view.convertFromGL2GL(blendedRect.origin, toView: blendingView)
@@ -890,12 +1116,12 @@ extension ROI {
                                       width: String(format: "%0.3f cm", 2.0 * abs(w) * _pixelSpacingX / 10.0), height: String(format: "%0.3f cm", 2.0 * abs(h) * _pixelSpacingY / 10.0))
                 }
             } else {
-                setTextualBoxLine(2, area: String(format: NSLocalizedString("Area: %0.3f pix2", comment: ""), Double(ellipseArea())),
-                                  width: String(format: "%0.3f pix", 2.0 * abs(w)), height: String(format: "%0.3f pix", 2.0 * abs(h)))
+                setTextualBoxLine(2, area: String(format: NSLocalizedString("Area: %0.3f px²", comment: ""), Double(ellipseArea())),
+                                  width: String(format: "%0.3f px", 2.0 * abs(w)), height: String(format: "%0.3f px", 2.0 * abs(h)))
             }
             setStatisticsLines(3, mean: rmean, sdev: rdev, sum: rtotal, median: self.median, min: rmin, max: rmax, skewness: rskewness, kurtosis: rkurtosis,
                                unit: ROI.pixelUnit(of: self.pix), fused: false)
-            if let view, let blendingView = view.roiBlendingView, let blendedPix = blendingView.curDCM {
+            if let view, let blendingView = view.fusedViewShown, let blendedPix = blendingView.curDCM {
                 fusedPolygonStatistics(view, blendingView, blendedPix)
                 setStatisticsLines(5, mean: Brmean, sdev: Brdev, sum: Brtotal, median: Brmedian, min: Brmin, max: Brmax, skewness: Brskewness,
                                    kurtosis: Brkurtosis, unit: ROI.pixelUnit(of: blendedPix), fused: true)
@@ -904,35 +1130,50 @@ extension ROI {
         prepareTextualData(tPt)
     }
 
+    /// Whether the label is the name alone, by the preference or for this ROI.
+    private var namesOnly: Bool { ROI.settings.textNameOnly || _textNameOnly }
+
     func labelNameOnly() {
         let tPt = lowerRightPoint()
         _textualBoxLine1 = labelName
         prepareTextualData(tPt)
     }
 
+    /// The length from the point `a` to the point `b` of a ROI with several
+    /// segments: each can be in a different panel or cross a boundary.
+    private func segmentLength(_ a: Int, _ b: Int) -> String {
+        let start = myPoint(a).point, end = myPoint(b).point
+        let scale = spacing(measuring: start, end)
+        let physical = ImageScaleSource.usable(scale.x, scale.y)
+        let value = Double(ROIPlanarGeometry.length(from: start, to: end, spacingX: scale.x, spacingY: scale.y, inPixels: !physical))
+        return physical ? LengthPresentation.string(centimetres: value) : pixelLengthValue(value)
+    }
+
     func labelTAGT() {
+        if namesOnly { labelNameOnly(); return }
         let tPt = lowerRightPoint()
         _textualBoxLine1 = labelName
-        func length(_ a: Int, _ b: Int) -> String {
-            LengthPresentation.string(centimetres: Double(mesureLength(nil, pointA: myPoint(a).point, pointB: myPoint(b).point)))
-        }
-        _textualBoxLine2 = String(format: NSLocalizedString("A: %@", comment: ""), length(4, 5)) as NSString
-        _textualBoxLine3 = String(format: NSLocalizedString("B: %@", comment: ""), length(0, 1)) as NSString
-        _textualBoxLine4 = String(format: NSLocalizedString("C: %@", comment: ""), length(2, 3)) as NSString
-        _textualBoxLine5 = String(format: NSLocalizedString("B-C: %@", comment: ""), length(0, 2)) as NSString
+        _textualBoxLine2 = String(format: NSLocalizedString("A: %@", comment: ""), segmentLength(4, 5)) as NSString
+        _textualBoxLine3 = String(format: NSLocalizedString("B: %@", comment: ""), segmentLength(0, 1)) as NSString
+        _textualBoxLine4 = String(format: NSLocalizedString("C: %@", comment: ""), segmentLength(2, 3)) as NSString
+        _textualBoxLine5 = String(format: NSLocalizedString("B-C: %@", comment: ""), segmentLength(0, 2)) as NSString
         prepareTextualData(tPt)
     }
 
     /// The Cobb's Angle ROI (type tDynAngle): the acute angle between its two
-    /// lines, and the other angle they make, which with it makes 180°.
+    /// lines, the other angle they make, which with it makes 180°, and the
+    /// length of each line in the order they were drawn.
     func labelDynamicAngle(_ angle: Float) {
+        if namesOnly { labelNameOnly(); return }
         let tPt = lowerRightPoint()
         _textualBoxLine1 = labelName
         _textualBoxLine2 = String(format: NSLocalizedString("Angle: %0.2f%@", comment: ""), Double(angle), "\u{00B0}") as NSString
         _textualBoxLine3 = String(format: NSLocalizedString("Angle 2: %0.2f%@", comment: ""),
                                   Double(ROIPlanarGeometry.supplementaryAngle(of: angle)), "\u{00B0}") as NSString
-        _textualBoxLine4 = nil
-        _textualBoxLine5 = nil
+        _textualBoxLine4 = _points.count > 1
+            ? String(format: NSLocalizedString("Length 1: %@", comment: "The first line of a Cobb's Angle ROI"), segmentLength(0, 1)) as NSString : nil
+        _textualBoxLine5 = _points.count > 3
+            ? String(format: NSLocalizedString("Length 2: %@", comment: "The second line of a Cobb's Angle ROI"), segmentLength(2, 3)) as NSString : nil
         prepareTextualData(tPt)
     }
 
@@ -961,20 +1202,20 @@ extension ROI {
             if areaIsCalibrated(insideUltrasoundRegion: inside) {
                 setTextualBoxLine(2, segments: [ROI.labelSegment("Area", areaText(area()))])
             } else {
-                setTextualBoxLine(2, segments: [ROI.labelSegment("Area", String(format: NSLocalizedString("Area: %0.3f pix2", comment: ""), Double(area())))])
+                setTextualBoxLine(2, segments: [ROI.labelSegment("Area", String(format: NSLocalizedString("Area: %0.3f px²", comment: ""), Double(area())))])
             }
             setStatisticsLines(3, mean: rmean, sdev: rdev, sum: rtotal, median: self.median, min: rmin, max: rmax, skewness: rskewness, kurtosis: rkurtosis,
                                unit: ROI.pixelUnit(of: self.pix), fused: false)
             var length: Float = 0
             if splinePoints.count < 2 {
-                _textualBoxLine5 = String(format: NSLocalizedString("Length: %@", comment: ""), LengthPresentation.string(centimetres: Double(length))) as NSString
-            } else if let view, let blendingView = view.roiBlendingView, let blendedPix = blendingView.curDCM {
+                _textualBoxLine5 = perimeterText(length)
+            } else if let view, let blendingView = view.fusedViewShown, let blendedPix = blendingView.curDCM {
                 fusedPolygonStatistics(view, blendingView, blendedPix)
                 setStatisticsLines(5, mean: Brmean, sdev: Brdev, sum: Brtotal, median: Brmedian, min: Brmin, max: Brmax, skewness: Brskewness,
                                    kurtosis: Brkurtosis, unit: ROI.pixelUnit(of: blendedPix), fused: true)
             } else {
                 length = perimeter(ofPoints: splinePoints, closed: true)
-                _textualBoxLine5 = String(format: NSLocalizedString("Length: %@", comment: ""), LengthPresentation.string(centimetres: Double(length))) as NSString
+                _textualBoxLine5 = perimeterText(length)
             }
         }
         prepareTextualData(tPt)
@@ -996,17 +1237,17 @@ extension ROI {
                 if areaIsCalibrated(insideUltrasoundRegion: inside) {
                     setTextualBoxLine(2, segments: [ROI.labelSegment("Area", areaText(area()))])
                 } else {
-                    setTextualBoxLine(2, segments: [ROI.labelSegment("Area", String(format: NSLocalizedString("Area: %0.3f pix2", comment: ""), Double(area())))])
+                    setTextualBoxLine(2, segments: [ROI.labelSegment("Area", String(format: NSLocalizedString("Area: %0.3f px²", comment: ""), Double(area())))])
                 }
                 setStatisticsLines(3, mean: rmean, sdev: rdev, sum: rtotal, median: self.median, min: rmin, max: rmax, skewness: 0, kurtosis: 0,
                                    unit: ROI.pixelUnit(of: self.pix), fused: false)
             }
-            if let view, let blendingView = view.roiBlendingView, let blendedPix = blendingView.curDCM {
+            if let view, let blendingView = view.fusedViewShown, let blendedPix = blendingView.curDCM {
                 fusedPolygonStatistics(view, blendingView, blendedPix)
                 setStatisticsLines(5, mean: Brmean, sdev: Brdev, sum: Brtotal, median: Brmedian, min: Brmin, max: Brmax, skewness: 0, kurtosis: 0,
                                    unit: ROI.pixelUnit(of: blendedPix), fused: true)
             }
-            _textualBoxLine5 = String(format: NSLocalizedString("Length: %@", comment: ""), LengthPresentation.string(centimetres: Double(length))) as NSString
+            _textualBoxLine5 = perimeterText(length)
 
             // The length in 3D, when the points lie on more than one slice: along
             // the outline as it is drawn, smoothed or not.
@@ -1024,9 +1265,10 @@ extension ROI {
     }
 
     func labelAngle() {
+        if namesOnly { labelNameOnly(); return }
         let tPt = lowerRightPoint()
         _textualBoxLine1 = labelName
-        let angle = self.angle(myPoint(0).point, myPoint(1).point, myPoint(2).point)
+        let angle = measuredAngle ?? 0
         _textualBoxLine2 = String(format: NSLocalizedString("Angle: %0.3f%@ / %0.3f%@", comment: ""), Double(angle), "\u{00B0}", Double(360 - angle), "\u{00B0}") as NSString
         prepareTextualData(tPt)
     }

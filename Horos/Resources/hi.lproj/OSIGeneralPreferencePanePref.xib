@@ -31,7 +31,7 @@
                             <rect key="frame" x="2" y="0.0" width="684" height="69"/>
                             <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
                             <subviews>
-                                <button toolTip="IsiX DICOM Viewer से कनेक्ट करें और नवीनतम संस्करण की जांच करें।" id="535">
+                                <button toolTip="हर बार IsiX शुरू होने पर इस पते से प्राथमिकताएँ पढ़ता है।" id="535">
                                     <rect key="frame" x="15" y="43" width="395" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <buttonCell key="cell" type="check" title="इस यूआरएल के साथ स्टार्टअप पर प्राथमिकताओं को सिंक्रनाइज़ करें:" bezelStyle="regularSquare" imagePosition="left" alignment="left" scrollable="YES" lineBreakMode="clipping" inset="2" id="536">
@@ -149,7 +149,7 @@
                             <rect key="frame" x="2" y="2" width="684" height="37"/>
                             <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
                             <subviews>
-                                <button toolTip="IsiX DICOM Viewer से कनेक्ट करें और नवीनतम संस्करण की जांच करें।" id="171">
+                                <button toolTip="मेटा-डेटा विंडो में DICOM फ़ाइलों में संग्रहीत विशेषताओं को बदलने देता है।" id="171">
                                     <rect key="frame" x="15" y="11" width="405" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <buttonCell key="cell" type="check" title="DICOM संपादन की अनुमति दें। मेटा-डेटा विंडो देखें।" bezelStyle="regularSquare" imagePosition="left" alignment="left" scrollable="YES" lineBreakMode="clipping" inset="2" id="184">

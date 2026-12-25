@@ -49,6 +49,17 @@ public final class MenuShortcutCatalog: NSObject {
     /// shown at once. It has no key until the user gives it one.
     @objc public static let toggleMasksID = "viewer.toggleMasks"
 
+    private static var viewerActions: [(action: String, id: String, title: String)] {
+        [
+            ("toggleMasks:", toggleMasksID, toggleMasksTitle),
+            ("saveWindowsState:", "viewer.saveWorkspace", NSLocalizedString("Save Workspace State", comment: "")),
+            ("loadWindowsState:", "viewer.loadWorkspace", NSLocalizedString("Load Workspace State", comment: "")),
+            ("SyncSeries:", "viewer.syncSeries", NSLocalizedString("Sync Series (Different Studies) at Current Position", comment: "")),
+            ("toggleViewerToolbar:", "viewer.toolbar", NSLocalizedString("Show 2D Viewer Toolbar", comment: "")),
+            ("toggleViewerTitles:", "viewer.titles", NSLocalizedString("Hide Tiled Viewer Titles", comment: "")),
+        ]
+    }
+
     /// The filters the application provides itself, in the Plugins menu with
     /// no bundle behind them.
     @objc public static let t1FitMapID = "native.t1FitMap"
@@ -83,7 +94,7 @@ public final class MenuShortcutCatalog: NSObject {
 
     /// The commands of the 2D viewer the shortcut pane lists, in their own group.
     @objc public static func viewerCommands() -> [[String: Any]] {
-        [["id": toggleMasksID, "title": toggleMasksTitle, "group": "viewer"]]
+        viewerActions.map { ["id": $0.id, "title": $0.title, "group": "viewer"] }
     }
 
     private static var toggleMasksTitle: String {
@@ -152,17 +163,21 @@ public final class MenuShortcutCatalog: NSObject {
     /// had typed them in the panel, and keys something else has are refused
     /// as the panel refuses them. From then on the shortcut is the user's, to
     /// change or remove in the panel; removed, it does not come back.
+    /// `existingCommands` are the commands of every loaded plugin and of the
+    /// application (`existingCommandIDs`): the keys of a command that is not
+    /// there any more are free, and its assignment goes when they are given.
     /// Answers the conflict that refused it, nil otherwise.
     @discardableResult
     static func offerSuggested(keyEquivalent: String, modifierFlags: UInt, toCommand commandID: String, defaults: UserDefaults,
-                               occupiedMenuShortcuts: [[String: Any]], viewerHotKeys: [String: Any]) -> [String: Any]? {
+                               existingCommands: Set<String>, occupiedMenuShortcuts: [[String: Any]],
+                               viewerHotKeys: [String: Any]) -> [String: Any]? {
         let suggested = MenuShortcut(keyEquivalent: keyEquivalent, modifierFlags: modifierFlags)
         let record = MenuShortcutRules.offerRecord(of: suggested)
         var offered = (defaults.dictionary(forKey: offersDefaultsKey) ?? [:]).compactMapValues { $0 as? String }
         let current = assignments(from: defaults)
         let decision = MenuShortcutRules.decision(suggesting: suggested, forCommand: commandID, offered: offered,
-                                                  assignments: current.mapValues(shortcut), occupied: occupied(occupiedMenuShortcuts),
-                                                  viewerHotKeys: Array(viewerHotKeys.keys))
+                                                  assignments: current.mapValues(shortcut), existing: existingCommands,
+                                                  occupied: occupied(occupiedMenuShortcuts), viewerHotKeys: Array(viewerHotKeys.keys))
         // Recorded whatever came of it: an offer the user's own shortcut made
         // unnecessary is not made later, when the user removes that shortcut.
         if offered[commandID] != record {
@@ -173,10 +188,9 @@ public final class MenuShortcutCatalog: NSObject {
         case .leave:
             return nil
         case .assign:
-            var next = current
             let assigned = suggested.withMenuModifier
-            next[commandID] = binding(keyEquivalent: assigned.keyEquivalent, modifierFlags: assigned.modifierFlags)
-            save(next, to: defaults)
+            save(giving(binding(keyEquivalent: assigned.keyEquivalent, modifierFlags: assigned.modifierFlags),
+                        to: commandID, in: current, existingCommands: existingCommands), to: defaults)
             return nil
         case .refuse(let conflict):
             return dictionary(conflict)
@@ -207,6 +221,21 @@ public final class MenuShortcutCatalog: NSObject {
         let declared = Set(pluginDescriptors.flatMap { $0["menuTitles"] as? [String] ?? [] })
         let natives = zip(nativeFilters, nativeFilterCommands()).filter { !declared.contains($0.0.title) }.map(\.1)
         return reconstructionCommands() + natives + pluginCommands(fromDescriptors: pluginDescriptors)
+    }
+
+    /// The commands that exist, by identifier: the `listed` ones, which the
+    /// panel shows, and those of the items of `menu`. Of two former plugins
+    /// with the same menu title the panel lists one, and the menu has both.
+    static func existingCommandIDs(listed: [[String: Any]], in menu: NSMenu?) -> Set<String> {
+        var result = Set(listed.compactMap { string($0["id"]) })
+        func collect(from menu: NSMenu) {
+            for item in menu.items {
+                if let id = commandID(for: item) { result.insert(id) }
+                if let submenu = item.submenu { collect(from: submenu) }
+            }
+        }
+        if let menu { collect(from: menu) }
+        return result
     }
 
     @objc(bindingWithKeyEquivalent:modifierFlags:)
@@ -261,9 +290,21 @@ public final class MenuShortcutCatalog: NSObject {
         occupiedMenuShortcuts: [[String: Any]],
         viewerHotKeys: [String: Any]
     ) -> [String: Any] {
-        var next = currentAssignments
+        // Whoever does not say which commands exist finds every assigned one in the way.
+        proposing(assignment: assignment, forCommand: commandID, currentAssignments: currentAssignments,
+                  existingCommands: Set(currentAssignments.keys), occupiedMenuShortcuts: occupiedMenuShortcuts, viewerHotKeys: viewerHotKeys)
+    }
+
+    /// What becomes of the assignments when the user gives `assignment` to the
+    /// command, or removes its shortcut with nil: accepted, with the new ones,
+    /// or refused with the conflict. The keys of a command that is not among
+    /// `existingCommands` are free, and its assignment goes with them.
+    static func proposing(assignment: [String: Any]?, forCommand commandID: String, currentAssignments: [String: [String: Any]],
+                          existingCommands: Set<String>, occupiedMenuShortcuts: [[String: Any]],
+                          viewerHotKeys: [String: Any]) -> [String: Any] {
         let equivalent = string(assignment?["keyEquivalent"]) ?? ""
         if assignment == nil || equivalent.isEmpty {
+            var next = currentAssignments
             next.removeValue(forKey: commandID)
             return ["accepted": true, "assignments": next]
         }
@@ -271,17 +312,25 @@ public final class MenuShortcutCatalog: NSObject {
             "keyEquivalent": equivalent,
             "modifierFlags": uint(assignment?["modifierFlags"]),
         ] as [String: Any]
-        if let clash = conflict(
-            assigning: proposed,
-            toCommand: commandID,
-            currentAssignments: currentAssignments,
-            occupiedMenuShortcuts: occupiedMenuShortcuts,
-            viewerHotKeys: viewerHotKeys
-        ) {
+        if let clash = conflict(assigning: proposed, toCommand: commandID, currentAssignments: currentAssignments,
+                                existingCommands: existingCommands, occupiedMenuShortcuts: occupiedMenuShortcuts,
+                                viewerHotKeys: viewerHotKeys) {
             return ["accepted": false, "assignments": currentAssignments, "conflict": clash]
         }
-        next[commandID] = proposed
-        return ["accepted": true, "assignments": next]
+        return ["accepted": true, "assignments": giving(proposed, to: commandID, in: currentAssignments, existingCommands: existingCommands)]
+    }
+
+    /// `assignments` with `binding` given to the command, and without those of
+    /// commands that do not exist any more and had its keys.
+    private static func giving(_ binding: [String: Any], to commandID: String, in assignments: [String: [String: Any]],
+                               existingCommands: Set<String>) -> [String: [String: Any]] {
+        var next = assignments
+        for id in MenuShortcutRules.leftBehind(withKeysOf: shortcut(binding), givenTo: commandID,
+                                               assignments: assignments.mapValues(shortcut), existing: existingCommands) {
+            next.removeValue(forKey: id)
+        }
+        next[commandID] = binding
+        return next
     }
 
     @objc public static func conflict(
@@ -291,9 +340,16 @@ public final class MenuShortcutCatalog: NSObject {
         occupiedMenuShortcuts: [[String: Any]],
         viewerHotKeys: [String: Any]
     ) -> [String: Any]? {
+        conflict(assigning: assigning, toCommand: commandID, currentAssignments: currentAssignments,
+                 existingCommands: Set(currentAssignments.keys), occupiedMenuShortcuts: occupiedMenuShortcuts, viewerHotKeys: viewerHotKeys)
+    }
+
+    private static func conflict(assigning: [String: Any], toCommand commandID: String, currentAssignments: [String: [String: Any]],
+                                 existingCommands: Set<String>, occupiedMenuShortcuts: [[String: Any]],
+                                 viewerHotKeys: [String: Any]) -> [String: Any]? {
         MenuShortcutRules.conflict(assigning: shortcut(assigning), toCommand: commandID,
-                                   assignments: currentAssignments.mapValues(shortcut), occupied: occupied(occupiedMenuShortcuts),
-                                   viewerHotKeys: Array(viewerHotKeys.keys)).map(dictionary)
+                                   assignments: currentAssignments.mapValues(shortcut), existing: existingCommands,
+                                   occupied: occupied(occupiedMenuShortcuts), viewerHotKeys: Array(viewerHotKeys.keys)).map(dictionary)
     }
 
     /// A binding of the stored assignments as the rules read it.
@@ -334,8 +390,6 @@ public final class MenuShortcutCatalog: NSObject {
             return surfaceRenderingID
         case "endoscopyViewer:":
             return endoscopyID
-        case "toggleMasks:":
-            return toggleMasksID
         case "executeFilter:", "executeFilterDB:", "endBlendingType:":
             if let plugin = pluginName(from: item.representedObject) {
                 return pluginCommandID(plugin: plugin, menuTitle: item.title)
@@ -350,7 +404,7 @@ public final class MenuShortcutCatalog: NSObject {
             guard let pair = item.representedObject as? [String], pair.count == 2 else { return nil }
             return kitCommandID(plugin: pair[0], command: pair[1])
         default:
-            return nil
+            return viewerActions.first(where: { $0.action == action })?.id
         }
     }
 
@@ -488,8 +542,8 @@ public final class MenuShortcutCatalog: NSObject {
         if let native = nativeFilters.first(where: { $0.id == commandID }) {
             return shownTitle(ofNativeFilter: native.title)
         }
-        if commandID == toggleMasksID {
-            return toggleMasksTitle
+        if let viewer = viewerActions.first(where: { $0.id == commandID }) {
+            return viewer.title
         }
         if commandID.hasPrefix("plugin.") {
             return String(commandID.dropFirst("plugin.".count))

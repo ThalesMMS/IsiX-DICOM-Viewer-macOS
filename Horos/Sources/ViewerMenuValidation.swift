@@ -83,6 +83,9 @@ struct ViewerMenuItemState: Sendable, Equatable {
     var checkState: Int? = nil
     /// The item's key equivalent, without modifiers; nil leaves both as they are.
     var keyEquivalent: String? = nil
+    /// Why the command does not apply, the item's help tag; empty takes the
+    /// tag away, nil leaves it as it is.
+    var refusal: String? = nil
     /// The tool whose picture the item shows when it has none of its own.
     var toolImage: ToolMode? = nil
 
@@ -104,6 +107,7 @@ struct ViewerMenuItemState: Sendable, Equatable {
             item.keyEquivalent = keyEquivalent
         }
         if let checkState { item.state = NSControl.StateValue(rawValue: checkState) }
+        if let refusal { item.toolTip = refusal.isEmpty ? nil : refusal }
         if let toolImage, item.image == nil {
             item.image = viewer.image(forROI: toolImage)
             item.image?.size = toolsMenuIconSize
@@ -122,6 +126,7 @@ struct ViewerMenuItemState: Sendable, Equatable {
 
     /// Validates `item` for `viewer`: decides its state and gives it to the item.
     func validate(_ item: NSMenuItem, in viewer: ViewerController) -> Bool {
+        if TextEditingMenuKeys.takeKey(of: item) { return false }
         let state = state(of: item, in: viewer)
         state.apply(to: item, in: viewer)
         return state.isEnabled
@@ -132,6 +137,20 @@ struct ViewerMenuItemState: Sendable, Equatable {
         let slices = viewer.horos_roiList(at: Int(viewer.horos_curMovieIndex))
         let image = Int(viewer.horos_imageView?.curImage ?? 0)
         return (slices?.object(at: image) as? [Any] ?? []).compactMap { $0 as? ROI }
+    }
+
+    /// Whether an image not shown has a ROI of the current time point that
+    /// `matches`: a selection of the series reaches those, whatever is shown.
+    private func otherImage(in viewer: ViewerController, has matches: (ROI) -> Bool) -> Bool {
+        let slices = viewer.horos_roiList(at: Int(viewer.horos_curMovieIndex)), shown = Int(viewer.horos_imageView?.curImage ?? 0)
+        return (0..<(slices?.count ?? 0)).contains { index in
+            index != shown && (slices?.object(at: index) as? [Any] ?? []).contains { ($0 as? ROI).map(matches) ?? false }
+        }
+    }
+
+    /// Whether `roi` counts as selected, as the commands on the selected ones read it.
+    private func isSelected(_ roi: ROI) -> Bool {
+        roi.roImode == Int(ROI_selected) || roi.roImode == Int(ROI_selectedModify) || roi.roImode == Int(ROI_drawing)
     }
 
     /// Whether some slice of some movie frame has a ROI that `matches`.
@@ -185,12 +204,17 @@ struct ViewerMenuItemState: Sendable, Equatable {
         case #selector(ViewerController.flipDataSeries(_:)):
             state.isEnabled = (viewer.horos_pixList(at: movieIndex)?.count ?? 0) > 1
         case #selector(ViewerController.navigator(_:)):
-            state.isEnabled = (imageView?.curDCM?.isRGB ?? false) && viewer.isDataVolumicIn4D(true)
+            // The navigator refuses a colour series. The volume is asked about without waiting
+            // for the load nor correcting the series: only the command itself does.
+            state.isEnabled = !(imageView?.curDCM?.isRGB ?? false) && SeriesVolumeCheck(viewer: viewer).canBeVolumic()
         case #selector(ViewerController.threeDPanel(_:)):
-            state.isEnabled = viewer.isDataVolumicIn4D(true)
+            state.isEnabled = SeriesVolumeCheck(viewer: viewer).canBeVolumic()
         case #selector(ViewerController.useVOILUT(_:)):
             state.isChecked = (imageView?.curDCM?.voilutApplied ?? false) || graph.preferences[ViewerPreferences.useVOILUT]
             state.isEnabled = imageView?.curDCM?.voilut_table != nil
+        case #selector(ViewerController.exportCroppedSeries(_:)):
+            state.refusal = cropRefusal(of: viewer)?.reason ?? ""
+            state.isEnabled = state.refusal == ""
         case #selector(ViewerController.resetWindowsState(_:)):
             state.isEnabled = (ViewerController.getDisplayedStudies() ?? []).contains { ($0 as? DicomStudy)?.windowsState != nil }
         case #selector(ViewerController.setAllKeyImages(_:)), #selector(ViewerController.setAllNonKeyImages(_:)):
@@ -211,7 +235,7 @@ struct ViewerMenuItemState: Sendable, Equatable {
         case #selector(ViewerController.loadWindowsState(_:)):
             state.isEnabled = imageView?.studyObj()?.windowsState != nil
         case #selector(ViewerController.roiDeleteAllROIsWithSameName(_:)), #selector(ViewerController.roiGetInfo(_:)), #selector(ViewerController.roiHistogram(_:)),
-             #selector(ViewerController.roiVolume(_:)), #selector(ViewerController.roiVolumeEraseRestore(_:)), #selector(ViewerController.makeSelectedROIsUnselectable(_:)),
+             #selector(ViewerController.roiVolume(_:)), #selector(ViewerController.roiVolumeEraseRestore(_:)),
              #selector(ViewerController.morphoSelectedBrushROI(_:)), #selector(ViewerController.convertBrushPolygon(_:)),
              #selector(ViewerController.roiPropagateSetup(_:)), #selector(ViewerController.roiPropagateSlab(_:)):
             state.isEnabled = viewer.selectedROI() != nil
@@ -235,26 +259,32 @@ struct ViewerMenuItemState: Sendable, Equatable {
         case #selector(ViewerController.measureBetweenSelectedSlices(_:)):
             // The pair the measure would take, as the measure asks for it.
             var first: NSDictionary?, second: NSDictionary?
-            state.isEnabled = viewer.horosPickInterslicePreferred(nil, first: &first, second: &second)
+            state.isEnabled = viewer.horosPickInterslicePreferred(item.representedObject as? ROI, first: &first, second: &second)
         case #selector(ViewerController.groupSelectedROIs(_:)):
             state.isEnabled = (viewer.selectedROIs()?.count ?? 0) > 1
         case #selector(ViewerController.ungroupSelectedROIs(_:)):
             state.isEnabled = roisOfCurrentImage(in: viewer).contains { $0.groupID != 0 }
         case #selector(ViewerController.lockSelectedROIs(_:)):
-            state.isEnabled = roisOfCurrentImage(in: viewer).contains { !$0.locked }
+            state.isEnabled = roisOfCurrentImage(in: viewer).contains { !$0.locked } || otherImage(in: viewer) { isSelected($0) && !$0.locked }
         case #selector(ViewerController.unlockSelectedROIs(_:)):
-            state.isEnabled = roisOfCurrentImage(in: viewer).contains { $0.locked }
+            state.isEnabled = roisOfCurrentImage(in: viewer).contains { $0.locked } || otherImage(in: viewer) { isSelected($0) && $0.locked }
+        case #selector(ViewerController.makeSelectedROIsUnselectable(_:)):
+            state.isEnabled = viewer.selectedROI() != nil || otherImage(in: viewer, has: isSelected)
         case #selector(ViewerController.makeAllROIsSelectable(_:)):
-            state.isEnabled = roisOfCurrentImage(in: viewer).contains { !$0.selectable }
+            state.isEnabled = roisOfCurrentImage(in: viewer).contains { !$0.selectable } || otherImage(in: viewer) { !$0.selectable }
         case #selector(ViewerController.mergeBrushROI(_:)):
-            // Every selected ROI a brush, in any order (ROIMenuEnablement).
-            var types: [NSNumber] = []
-            for case let i as ROI in viewer.selectedROIs() ?? [] { types.append(NSNumber(value: i.type.rawValue)) }
-            state.isEnabled = ROIMenuEnablement.mayMergeBrushROIs(types: types)
+            // Every selected ROI a brush, in any order (ROIMenuEnablement), and none of them
+            // locked: the merge adds to one and removes the others.
+            var types: [NSNumber] = [], anyLocked = false
+            for case let i as ROI in viewer.selectedROIs() ?? [] {
+                types.append(NSNumber(value: i.type.rawValue))
+                if i.locked { anyLocked = true }
+            }
+            state.isEnabled = ROIMenuEnablement.mayMergeBrushROIs(types: types) && !anyLocked
         case #selector(ViewerController.showSelectedROIsOnAllImagesOfSeries(_:)):
             state.isEnabled = viewer.canShowSelectedROIsOnAllImagesOfSeries()
         case #selector(ViewerController.roiDeleteGeneratedROIs(_:)):
-            state.isEnabled = someROI(in: viewer) { objcEqual($0.comments, "morphing generated") }
+            state.isEnabled = someROI(in: viewer) { !$0.locked && objcEqual($0.comments, "morphing generated") }
         case #selector(ViewerController.roiSaveSeries(_:)), #selector(ViewerController.roiSelectDeselectAll(_:)), #selector(ViewerController.roiDeleteAll(_:)),
              #selector(ViewerController.roiRename(_:)), #selector(ViewerController.setROIsImagesKeyImages(_:)):
             state.isEnabled = someROI(in: viewer)
@@ -264,12 +294,19 @@ struct ViewerMenuItemState: Sendable, Equatable {
             state.isEnabled = (viewer.horos_pixList(at: movieIndex)?.object(at: 0) as? DCMPix)?.isRGB == true
         case #selector(ViewerController.convertToRGBMenu(_:)):
             state.isEnabled = !((viewer.horos_pixList(at: movieIndex)?.object(at: 0) as? DCMPix)?.isRGB ?? false)
+        case #selector(ViewerController.segmentationTest(_:)):
+            state.isEnabled = !(imageView?.curDCM?.isRGB ?? false)
         case #selector(ViewerController.setImageTiling(_:)):
             state.isEnabled = true
             state.isChecked = item.tag == ViewerImageTiling.tag(rows: imageView?.rows ?? 0, columns: imageView?.columns ?? 0)
+        case #selector(ViewerController.compareCTLesions(_:)):
+            state.isEnabled = viewer.currentSeries()?.modality == "CT"
+        case #selector(ViewerController.synchronizeCTByAnatomy(_:)):
+            state.isEnabled = viewer.currentSeries()?.modality == "CT"
+            state.isChecked = ViewerAnatomicalSync.active(viewer)
         case #selector(ViewerController.syncSeries(_:)):
             state.isEnabled = true
-            state.isChecked = ViewerController.horos_SYNCSERIES()
+            state.isChecked = ViewerController.horos_SYNCSERIES() && imageView?.syncSeriesIndex != -1
         case #selector(ViewerController.setKeyImage(_:)):
             state.isEnabled = true
             state.checkState = (viewer.keyImageCheck?.state ?? .off).rawValue

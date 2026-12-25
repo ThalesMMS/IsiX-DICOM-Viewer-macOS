@@ -114,6 +114,12 @@ fileprivate func dicomStudyValue(_ object: Any?, _ key: String) -> Any? {
     return (object as AnyObject).value(forKey: key)
 }
 
+/// `key` of `object` as it was last fetched or saved; nil for an object that was not.
+fileprivate func dicomStudySavedValue(_ object: Any?, _ key: String) -> Any? {
+    guard let saved = (object as? NSManagedObject)?.committedValues(forKeys: [key])[key], !(saved is NSNull) else { return nil }
+    return saved
+}
+
 /// A message without arguments sent as Objective-C sends it (nil for a nil
 /// receiver), for the objects DicomSeries and DicomImage hand back, which are
 /// kept as the objects they are. Only for methods that answer an object.
@@ -313,9 +319,9 @@ public final class DicomStudy: NSManagedObject {
     }()
     /// The re-entry guards of the SR archiving and reapplying, which studies
     /// run on whichever thread their context is on.
-    private static let avoidReentry = Atomic<Int>(0)
-    private static let avoidReentry2 = Atomic<Int>(0)
-    private static let avoidReentry3 = Atomic<Int>(0)
+    private static let reportArchive = StudyArchiveGate()
+    private static let annotationArchive = StudyArchiveGate()
+    private static let annotationReapply = StudyArchiveGate()
 
     // MARK: Properties
 
@@ -337,8 +343,9 @@ public final class DicomStudy: NSManagedObject {
                 }
 
                 if dicomStudyLength(self.primitiveValue(forKey: "comment")) != 0 || dicomStudyLength(c) != 0 {
-                    if dicomStudyEqual(c, self.primitiveValue(forKey: "comment")) == false {
-                        let dict = dicomStudyModifyDictionary(self.paths()?.allObjects, "(0032,4000)", c)
+                    if dicomStudyEqual(c, self.primitiveValue(forKey: "comment")) == false,
+                       case let files = DicomImage.databaseFiles(of: self.images()?.allObjects), !files.isEmpty {
+                        let dict = dicomStudyModifyDictionary(files, "(0032,4000)", c)
 
                         let t = Thread(target: self, selector: #selector(DicomStudy.dcmodifyThread(_:)), object: dict)
                         t.name = NSLocalizedString("Updating DICOM files...", comment: "")
@@ -627,8 +634,9 @@ public final class DicomStudy: NSManagedObject {
                 if self.hasDICOM?.boolValue == true && PreferencesSource.process.preferences[DatabasePreferences.savedCommentsAndStatusInDICOMFiles] && (DicomDatabase(for: self.managedObjectContext)?.isLocal() ?? false) {
                     c = c ?? NSNumber(value: 0 as Int32)
 
-                    if (c?.int32Value ?? 0) != ((self.primitiveValue(forKey: "stateText") as? NSNumber)?.int32Value ?? 0) {
-                        let dict = dicomStudyModifyDictionary(self.paths()?.allObjects, "(4008,0212)", c?.stringValue)
+                    if (c?.int32Value ?? 0) != ((self.primitiveValue(forKey: "stateText") as? NSNumber)?.int32Value ?? 0),
+                       case let files = DicomImage.databaseFiles(of: self.images()?.allObjects), !files.isEmpty {
+                        let dict = dicomStudyModifyDictionary(files, "(4008,0212)", c?.stringValue)
 
                         let t = Thread(target: self, selector: #selector(DicomStudy.dcmodifyThread(_:)), object: dict)
                         t.name = NSLocalizedString("Updating DICOM files...", comment: "")
@@ -708,12 +716,12 @@ public final class DicomStudy: NSManagedObject {
 
     @objc(soundex:)
     public dynamic class func soundex(_ s: String!) -> String! {
-        let a = (s as NSString?)?.components(separatedBy: " ")
         let r = NSMutableString()
 
-        for w in a ?? [] {
-            r.append(" ")
-            r.append((soundex4(w) as String?) ?? "(null)")
+        // Two separators in a row leave an empty part, which is no word and has no
+        // code. The groups of a name are words too: the TARO of TARO=太郎 has its code.
+        for w in (s ?? "").components(separatedBy: CharacterSet(charactersIn: " =")) where !w.isEmpty {
+            if let code = soundex4(w) as String? { r.append(" " + code) }
         }
 
         return r as String
@@ -980,7 +988,7 @@ public final class DicomStudy: NSManagedObject {
     }
 
     @objc public dynamic func noSeries() -> NSNumber! {
-        return NSNumber(value: Int32(truncatingIfNeeded: self.imageSeries()?.count ?? 0))
+        return NSNumber(value: Int32(truncatingIfNeeded: self.numberOfImageSeries()))
     }
 
     @objc public dynamic func noFiles() -> NSNumber! {
@@ -1358,7 +1366,6 @@ public final class DicomStudy: NSManagedObject {
                 result = self.ownSRSeries(in: array, 5002, "OsiriX ROI SR", logFormat: "****** multiple (%d) roiSRSeries: Delete the extra series and merge the images...", function: "-[DicomStudy roiSRSeries]", numberOfImagesFirst: true).lastObject as? DicomSeries
             }
 
-
             return result
         }
     }
@@ -1371,70 +1378,8 @@ public final class DicomStudy: NSManagedObject {
             var roi: DicomImage? = nil
 
             HorosObjCException.logged("-[DicomStudy roiForImage:inArray:]", stack: true) {
-                var searchedUID = dicomStudyValue(image, "sopInstanceUID") as? NSString
-
-                searchedUID = searchedUID?.appending(String(format: "-%d", (dicomStudyValue(image, "frameID") as? NSNumber)?.int32Value ?? 0)) as NSString?
-
-                var rois = roisArray
-                if rois == nil {
-                    rois = (dicomStudyValue(self.roiSRSeries(), "images") as? NSSet)?.allObjects as NSArray?
-                }
-
-                var found = rois?.filtered(using: dicomStudyPredicate("comment == %@", searchedUID)) as NSArray?
-
-                // Take the most recent roi
-                if (found?.count ?? 0) > 1 {
-                    found = (found?.sortedArray(using: [NSSortDescriptor(key: "date", ascending: true)]) as NSArray?)?.mutableCopy() as? NSArray
-                    NSLog("--- multiple rois array for same sopInstanceUID (roiForImage) : %d", Int32(truncatingIfNeeded: found?.count ?? 0))
-
-                    // Merge the other ROIs with this ROI, and empty the old ones
-                    let r = NSMutableArray()
-                    for i in dicomStudyEnumerate(found) {
-                        if (i as AnyObject) !== (found?.lastObject as AnyObject?) {
-                            HorosObjCException.logged("-[DicomStudy roiForImage:inArray:]", stack: true) {
-                                if !(DicomDatabase(for: self.managedObjectContext)?.isLocal() ?? false) {
-                                    // Not modified on the 'bonjour client side'?
-                                    if (dicomStudyValue(i, "inDatabaseFolder") as? NSNumber)?.boolValue ?? false {
-                                        // The ROI file was maybe changed on the server -> delete it
-                                        dicomStudyRemoveItem(dicomStudyValue(i, "completePath") as? String)
-                                    }
-                                }
-
-                                let d = SRAnnotation.roi(fromDICOM: dicomStudyValue(i, "completePathResolved") as? String)
-
-                                if let d = d {
-                                    let o = dicomStudyUnarchive(d) as? NSArray
-
-                                    if (o?.count ?? 0) != 0 {
-                                        dicomStudyPerform(r, "addObjectsFromArray:", o)
-                                        _ = SRAnnotation.archiveROIs(asDICOM: [], toPath: dicomStudyValue(i, "completePathResolved") as? String, forImage: image)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if r.count != 0 {
-                        let o = dicomStudyUnarchive(SRAnnotation.roi(fromDICOM: dicomStudyValue(found?.lastObject, "completePathResolved") as? String)) as? NSArray
-                        dicomStudyPerform(r, "addObjectsFromArray:", o)
-
-                        _ = SRAnnotation.archiveROIs(asDICOM: r as? [Any], toPath: dicomStudyValue(found?.lastObject, "completePathResolved") as? String, forImage: image)
-                    }
-                }
-
-                if !(DicomDatabase(for: self.managedObjectContext)?.isLocal() ?? false) {
-                    // Not modified on the 'bonjour client side'?
-                    if (dicomStudyValue(found?.lastObject, "inDatabaseFolder") as? NSNumber)?.boolValue ?? false {
-                        // The ROI file was maybe changed on the server -> delete it
-                        if dicomStudyValue(found?.lastObject, "completePath") != nil {
-                            dicomStudyRemoveItem(dicomStudyValue(found?.lastObject, "completePath") as? String)
-                        }
-                    }
-                }
-
-                roi = found?.lastObject as? DicomImage
+                roi = self.roiReport(of: image, among: roisArray as? [Any])
             }
-
 
             return roi
         }
@@ -1638,30 +1583,23 @@ public final class DicomStudy: NSManagedObject {
     // MARK: Annotations and the SRs the app archives
 
     @objc public dynamic func reapplyAnnotationsFromDICOMSR() {
-        if DicomStudy.avoidReentry3.load(ordering: .relaxed) != 0 {
+        let row = objectID.uriRepresentation()
+        guard DicomStudy.annotationReapply.enter(row) else {
             NSLog("****** reapplyAnnotationsFromDICOMSR avoidReentry")
             return
         }
 
-        DicomStudy.avoidReentry3.wrappingAdd(1, ordering: .relaxed)
+        defer { DicomStudy.annotationReapply.leave(row) }
 
         if self.hasDICOM?.boolValue == true {
             HorosObjCException.logged("-[DicomStudy reapplyAnnotationsFromDICOMSR]", stack: true) {
                 let archivedAnnotations = self.annotationsSRImage()
-                let dstPath = dicomStudyValue(archivedAnnotations, "completePath") as? String
-
-                if let dstPath = dstPath {
-                    let r = SRAnnotation(contentsOfFile: dstPath)
-
-                    let annotations = r?.annotations()
-                    if let annotations = annotations {
-                        self.applyAnnotations(fromDictionary: annotations as NSDictionary)
-                    }
+                if let annotations = AnnotationsSRArrivals.annotations(of: archivedAnnotations) {
+                    self.applyAnnotations(fromDictionary: annotations as NSDictionary)
                 }
             }
         }
 
-        DicomStudy.avoidReentry3.wrappingSubtract(1, ordering: .relaxed)
     }
 
     @objc(applyAnnotationsFromDictionary:)
@@ -1706,7 +1644,7 @@ public final class DicomStudy: NSManagedObject {
 
                 let seriesArray = self.series?.allObjects as NSArray?
 
-                var allImages: NSArray? = nil, compressedSopInstanceUIDArray: NSArray? = nil
+                var images: KeyImageAnnotation.Index<DicomImage, NSManagedObject>?
 
                 for series in dicomStudyEnumerate(rootDict.value(forKey: "series")) {
                     // -------------------------
@@ -1731,29 +1669,14 @@ public final class DicomStudy: NSManagedObject {
                             }
 
                             for image in dicomStudyEnumerate(dicomStudyValue(series, "images")) {
-                                if allImages == nil {
-                                    var all = NSArray()
-                                    for w in dicomStudyEnumerate(seriesArray) {
-                                        all = all.addingObjects(from: (dicomStudyValue(w, "images") as? NSSet)?.allObjects ?? []) as NSArray
-                                    }
-                                    allImages = all
+                                // The images of the study, read once: each frame of a multiframe object is one, with the same UID
+                                let all = images ?? self.imagesByAnnotation()
+                                images = all
 
-                                    compressedSopInstanceUIDArray = all.filtered(using: NSPredicate(format: "compressedSopInstanceUID != NIL")) as NSArray
-                                }
-
-                                let predicate = NSComparisonPredicate(leftExpression: NSExpression(forKeyPath: "compressedSopInstanceUID"), rightExpression: NSExpression(forConstantValue: DicomImage.sopInstanceUIDEncode(dicomStudyValue(image, "sopInstanceUID") as? String)), customSelector: NSSelectorFromString("isEqualToSopInstanceUID:"))
-                                let found = compressedSopInstanceUIDArray?.filtered(using: predicate) as NSArray?
-
-                                // -------------------------
-                                // Find corresponding image
-                                if (found?.count ?? 0) > 0 {
-                                    let i = found?.lastObject as? NSManagedObject
-
-                                    if dicomStudyValue(image, "isKeyImage") != nil {
-                                        i?.willChangeValue(forKey: "storedIsKeyImage")
-                                        i?.setPrimitiveValue(dicomStudyValue(image, "isKeyImage"), forKey: "storedIsKeyImage")
-                                        i?.didChangeValue(forKey: "storedIsKeyImage")
-                                    }
+                                if let isKeyImage = dicomStudyValue(image, "isKeyImage") as? NSNumber {
+                                    let uid = DicomImage.sopInstanceUIDEncode(dicomStudyValue(image, "sopInstanceUID") as? String)
+                                    let frame = dicomStudyValue(image, KeyImageAnnotation.frameKey) as? NSNumber
+                                    for found in all.images(uid: uid, frame: frame?.intValue, listedIn: s) { found.takeKeyImageAnnotation(isKeyImage) }
                                 }
                             }
                         }
@@ -1764,6 +1687,13 @@ public final class DicomStudy: NSManagedObject {
     }
 
     @objc public dynamic func annotationsAsDictionary() -> NSDictionary! {
+        return self.annotationsAsDictionary(saved: false)
+    }
+
+    /// The annotations as they are now or, `saved`, as the database has them.
+    @nonobjc func annotationsAsDictionary(saved: Bool) -> NSDictionary {
+        let value = saved ? dicomStudySavedValue : dicomStudyValue
+
         // Comments - Study / Series
 
         // State - Study / Series
@@ -1794,18 +1724,13 @@ public final class DicomStudy: NSManagedObject {
             dicomStudySet(rootDict, self.patientUID, "patientUID")
         }
 
-        if self.comment != nil { dicomStudySet(rootDict, self.comment, "comment") }
-        if self.comment2 != nil { dicomStudySet(rootDict, self.comment2, "comment2") }
-        if self.comment3 != nil { dicomStudySet(rootDict, self.comment3, "comment3") }
-        if self.comment4 != nil { dicomStudySet(rootDict, self.comment4, "comment4") }
-
-        if self.stateText != nil {
-            dicomStudySet(rootDict, self.stateText, "stateText")
+        for key in ["comment", "comment2", "comment3", "comment4", "stateText"] {
+            if let v = value(self, key) { dicomStudySet(rootDict, v, key) }
         }
 
         let albumsArray = NSMutableArray()
 
-        for a in dicomStudyEnumerate((self.albums?.allObjects as NSArray?)?.sortedArray(using: [NSSortDescriptor(key: "name", ascending: true)])) {
+        for a in dicomStudyEnumerate(((value(self, "albums") as? NSSet)?.allObjects as NSArray?)?.sortedArray(using: [NSSortDescriptor(key: "name", ascending: true)])) {
             if (dicomStudyValue(a, "smartAlbum") as? NSNumber)?.boolValue ?? false == false {
                 let name = dicomStudyValue(a, "name")
                 dicomStudyAdd(albumsArray, name)
@@ -1825,7 +1750,7 @@ public final class DicomStudy: NSManagedObject {
 
             if dicomStudyValue(series, "seriesInstanceUID") != nil && dicomStudyValue(series, "seriesDICOMUID") != nil {
                 for key in ["comment", "comment2", "comment3", "comment4", "stateText"] {
-                    if dicomStudyValue(series, key) != nil { dicomStudySet(seriesDict, dicomStudyValue(series, key), key) }
+                    if let v = value(series, key) { dicomStudySet(seriesDict, v, key) }
                 }
 
                 // ***************************************************************************************************
@@ -1833,13 +1758,16 @@ public final class DicomStudy: NSManagedObject {
                 // Images Level
 
                 let imagesArray = NSMutableArray()
-                for image in dicomStudyEnumerate(((dicomStudyValue(series, "images") as? NSSet)?.allObjects as NSArray?)?.sortedArray(using: [NSSortDescriptor(key: "date", ascending: true)])) {
+                for image in dicomStudyEnumerate(((dicomStudyValue(series, "images") as? NSSet)?.allObjects as NSArray?)?.sortedArray(using: [NSSortDescriptor(key: "date", ascending: true), NSSortDescriptor(key: "frameID", ascending: true)])) {
                     let imageDict = NSMutableDictionary()
 
                     if dicomStudyValue(image, "sopInstanceUID") != nil {
-                        if dicomStudyValue(image, "storedIsKeyImage") != nil {
-                            dicomStudySet(imageDict, dicomStudyValue(image, "isKeyImage"), "isKeyImage")
+                        if let mark = value(image, "storedIsKeyImage") {
+                            dicomStudySet(imageDict, mark, "isKeyImage")
                             dicomStudySet(imageDict, dicomStudyValue(image, "sopInstanceUID"), "sopInstanceUID")
+                            if let image = image as? DicomImage, let frame = KeyImageAnnotation.Row(frameID: image.frameID, numberOfFrames: image.numberOfFrames).frame {
+                                dicomStudySet(imageDict, NSNumber(value: frame), KeyImageAnnotation.frameKey)
+                            }
                             imagesArray.add(imageDict)
                         }
                     }
@@ -1873,12 +1801,19 @@ public final class DicomStudy: NSManagedObject {
     }
 
     @objc public dynamic func archiveAnnotationsAsDICOMSR() {
-        if DicomStudy.avoidReentry2.load(ordering: .relaxed) != 0 {
+        self.archiveAnnotations(replacingEarlier: true)
+    }
+
+    /// Writes the study's annotations SR when they changed. `replacingEarlier`: the
+    /// earlier ones go, as they do at the next edit otherwise.
+    @nonobjc func archiveAnnotations(replacingEarlier: Bool) {
+        let row = objectID.uriRepresentation()
+        guard DicomStudy.annotationArchive.enter(row) else {
             NSLog("****** archiveAnnotationsAsDICOMSR avoidReentry")
             return
         }
 
-        DicomStudy.avoidReentry2.wrappingAdd(1, ordering: .relaxed)
+        defer { DicomStudy.annotationArchive.leave(row) }
 
         if self.hasDICOM?.boolValue == true {
             HorosObjCException.logged("-[DicomStudy archiveAnnotationsAsDICOMSR]", stack: true) {
@@ -1888,25 +1823,25 @@ public final class DicomStudy: NSManagedObject {
                 guard let database = BrowserDatabaseSource.process.database(of: self) else { return }
 
                 // The study's latest annotations SR as read back: none before the first, no annotations when unreadable
-                let latest = (dicomStudyValue(self.annotationsSRImage(), "completePath") as? String).flatMap { SRAnnotation(contentsOfFile: $0) }
-                let annotationsDict = self.annotationsAsDictionary()
+                let latestImage = self.annotationsSRImage()
+                let latest = (dicomStudyValue(latestImage, "completePath") as? String).flatMap { SRAnnotation(contentsOfFile: $0) }
 
-                if ((latest?.annotations() as NSDictionary?)?.isEqual(to: annotationsDict as? [AnyHashable: Any] ?? [:]) ?? false) == false {
+                if let annotationsDict = self.annotationsToArchive(over: latest?.annotations(), in: database) {
                     // Always a new file, never over the latest SR, even an unreadable one: the new SR has an instance
                     // UID of its own, so over that file it would leave the earlier row naming the new SR's file, which
                     // no row can then leave without taking the file. Apart, the earlier row and its file leave once
                     // the new one is indexed.
                     _ = GeneratedSeriesImport.process.add(into: database, writing: { dstPath in
-                        let r = SRAnnotation(dictionary: annotationsDict as? [AnyHashable: Any], path: dstPath, for: self.archivedSRReferenceImage())
+                        let r = SRAnnotation(dictionary: annotationsDict, path: dstPath, for: self.archivedSRReferenceImage())
+                        r?.horos_contentDate = AnnotationsSRSuccession.contentDate(writtenAt: Date(), over: latestImage?.date) as NSDate
                         return r?.writeToFile(atPath: dstPath) == true ? dstPath : nil
                     }, indexing: { dstPath, database in
-                        // Indexed, the new SR replaces the study's earlier ones, which leave the database and the disk
-                        AnnotationsSRPruning.index(dstPath, written: true, in: dicomStudyGeneratedFilesDatabase(database))
+                        // Indexed, the new SR replaces the study's earlier ones, which then leave the database and the disk
+                        AnnotationsSRPruning.index(dstPath, written: replacingEarlier, in: dicomStudyGeneratedFilesDatabase(database))
                     })
                 }
             }
         }
-        DicomStudy.avoidReentry2.wrappingSubtract(1, ordering: .relaxed)
     }
 
     @objc public dynamic func archiveWindowsStateAsDICOMSR() {
@@ -1940,12 +1875,13 @@ public final class DicomStudy: NSManagedObject {
                 return
             }
 
-            if DicomStudy.avoidReentry.load(ordering: .relaxed) != 0 {
+            let row = self.objectID.uriRepresentation()
+            guard DicomStudy.reportArchive.enter(row) else {
                 NSLog("****** archiveReportAsDICOMSR avoidReentry")
                 return
             }
 
-            DicomStudy.avoidReentry.wrappingAdd(1, ordering: .relaxed)
+            defer { DicomStudy.reportArchive.leave(row) }
 
             if self.hasDICOM?.boolValue == true {
 
@@ -1957,15 +1893,18 @@ public final class DicomStudy: NSManagedObject {
                         // folder and indexed there, and a shared database sends it to its server, which files the
                         // report from it.
                         let database = BrowserDatabaseSource.process.database(of: self)
-
-                        // Report
+                        // The report, where its editor moved it: one that moved was not deleted.
+                        ReportFileUse.follow(self.reportURL, of: self, inDatabaseAt: database?.baseDirPath)
                         archiveDirectory = FileManager.default.tmpDirectoryPathInTmp()
                         var zippedFile = (archiveDirectory as NSString?)?.appendingPathComponent("report.zip")
                         var needToArchive = false
                         var dstPath: String? = nil
                         let reportImage = self.reportImage()
-
                         dstPath = dicomStudyValue(reportImage, "completePathResolved") as? String
+                        // An SR linked where it was belongs to the folder or the application it is in: it is only read.
+                        let isLinked = dstPath != nil && database?.isLocal() == true && (dicomStudyValue(reportImage, "inDatabaseFolder") as? NSNumber)?.boolValue == false
+                        // One that a merge of the database alone brought still says it is of the study that is gone.
+                        if !isLinked { dstPath = StudyMergeContents.archiveFile(dstPath, ofStudyWithUID: self.studyInstanceUID) }
 
                         if dstPath == nil {
                             dstPath = database?.uniquePathForNewDataFile(withExtension: "dcm")
@@ -1980,39 +1919,41 @@ public final class DicomStudy: NSManagedObject {
                         else if dicomStudyFileExists(self.reportURL) {
                             // Dates lose subsecond precision in SR. Compare archive contents
                             // even when both timestamps describe the same second.
-                            do {
-                                BrowserController.encryptFileOrFolder(self.reportURL, inZIPFile: zippedFile, password: nil, deleteSource: false, showGUI: false)
-
-                                if dicomStudyFileExists(zippedFile) {
-                                    let r = SRAnnotation(contentsOfFile: dstPath)
-                                    let zipped = zippedFile.flatMap { NSData(contentsOfFile: $0) }
-                                    if dicomStudyDataEqual(zipped, r?.dataEncapsulated()) == false {
-                                        needToArchive = true
-                                    }
-                                }
+                            BrowserController.encryptFileOrFolder(self.reportURL, inZIPFile: zippedFile, password: nil, deleteSource: false, showGUI: false)
+                            guard dicomStudyFileExists(zippedFile) else {
+                                throw StudyDocumentError.named(NSExceptionName("ReportArchive"), "Could not compress the report for its DICOM report archive.")
                             }
-                        }
-                        else if ReportAttachment.isOnVolumeThatIsOut(self.reportURL, fileExists: FileManager.default.fileExists(atPath:)) {
-                            // Nothing says it was deleted: it stays linked, and is archived once it is back.
-                        }
-                        else //empty or deleted report?
-                        {
-                            if dicomStudyValue(reportImage, "completePath") != nil && dicomStudyFileExists(dicomStudyValue(reportImage, "completePath") as? String) {
+                            let zipped = zippedFile.flatMap { NSData(contentsOfFile: $0) }
+                            if dicomStudyDataEqual(zipped, SRAnnotation(contentsOfFile: dstPath)?.dataEncapsulated()) == false && !self.isReportArchived(at: dstPath) {
                                 needToArchive = true
-                                zippedFile = nil	//We will archive an empty NSData
                             }
-
-                            if self.reportURL != nil && dicomStudyFileExists(self.reportURL) {
-                                dicomStudyRemoveItem(self.reportURL)
+                        }
+                        else {
+                            switch ReportAttachment.absence(of: self.reportURL, isArchived: { self.hasArchivedReport }, fileExists: FileManager.default.fileExists(atPath:)) {
+                            case .onVolumeThatIsOut:
+                                break // Nothing says it was deleted: it stays linked, and is archived once it is back.
+                            case .archived:
+                                // The file is lost, and its SR is the only copy: DatabaseReportConsistency brings it back.
+                                NSLog("---- the file of a report is missing, and its SR is kept: %@", dicomStudyArg(self.reportURL))
+                            case .deleted:
+                                if dicomStudyFileExists(dicomStudyValue(reportImage, "completePath") as? String) {
+                                    needToArchive = true
+                                    zippedFile = nil	//We will archive an empty NSData
+                                }
+                                self.willChangeValue(forKey: "reportURL")
+                                self.setPrimitiveValue(nil, forKey: "reportURL")
+                                self.didChangeValue(forKey: "reportURL")
                             }
-
-                            self.willChangeValue(forKey: "reportURL")
-                            self.setPrimitiveValue(nil, forKey: "reportURL")
-                            self.didChangeValue(forKey: "reportURL")
                         }
 
                         if needToArchive {
                             NSLog("--- Report -> DICOM SR : %@", dicomStudyArg(self.name))
+
+                            // Over a copy of the linked SR, whose row then has it; in a new file when the SR is on a volume that is out.
+                            if isLinked, let database {
+                                let isCopied = try StudyReports.takeLinkedArchive(of: self, into: database)
+                                dstPath = isCopied ? StudyMergeContents.archiveFile(reportImage?.completePath(), ofStudyWithUID: self.studyInstanceUID) : nil
+                            }
 
                             // Over the study's earlier report SR when it has one, in a new file of its database
                             // otherwise; without a database nothing is written, as nothing was without a path.
@@ -2049,14 +1990,15 @@ public final class DicomStudy: NSManagedObject {
                             dicomStudyRemoveItem(zippedFile)
                         }
                     }
+                    self.tellReportArchive(failed: false)
                 } catch {
                     _N2LogExceptionImpl(StudyDocumentError.exception(of: error), true, "-[DicomStudy archiveReportAsDICOMSR]")
+                    self.tellReportArchive(failed: true)
                 }
                 if archiveDirectory != nil { dicomStudyRemoveItem(archiveDirectory) }
 
             }
 
-            DicomStudy.avoidReentry.wrappingSubtract(1, ordering: .relaxed)
         }
     }
 
@@ -2077,13 +2019,8 @@ public final class DicomStudy: NSManagedObject {
                     tagAndValues.add(field.map { NSArray(objects: $0, dict!.object(forKey: "value")!) } ?? NSArray())
                 }
 
-                let files = NSMutableArray(array: (dict?.object(forKey: "files") as? [Any]) ?? [])
-
-                _ = XMLController.modifyDicom(tagAndValues as? [Any], dicomFiles: files as? [Any])
-
-                for loopItem in dicomStudyEnumerate(files) {
-                    dicomStudyRemoveItem((loopItem as? NSString)?.appending(".bak"))
-                }
+                let files = dict?.object(forKey: "files") as? [Any] ?? []
+                XMLController.annotateDicom(tagAndValues as? [Any], dicomFiles: files)
             }
             DicomStudy.dbModifyLock()?.unlock()
         }
@@ -2097,7 +2034,7 @@ public final class DicomStudy: NSManagedObject {
         let reportPath = self.reportURL
         if let reportPath = reportPath, let context = self.managedObjectContext, context.responds(to: NSSelectorFromString("performAfterSuccessfulSave:")) {
             (context as AnyObject).perform?(afterSuccessfulSave: {
-                try? FileManager.default.removeItem(atPath: reportPath)
+                ReportFileUse.remove(reportPath, in: context)
             })
         }
     }

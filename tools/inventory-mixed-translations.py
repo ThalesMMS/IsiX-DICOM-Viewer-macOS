@@ -104,6 +104,14 @@ NAMES = {"Numbers", "Pages", "Word", "Mail", "Finder", "Photos", "Data", "Instan
          "Clunie", "David", "Jan", "Kowalski", "Tab", "Esc",
          "Internet", "Auto", "Extreme", "Quartz", "Cobb", "Echo", "Quicktime", "Analyze", "Repulsor",
          "Ctrl",
+         # Computers, systems and what runs on them, as their makers write them.
+         "Intel", "Silicon", "Macs", "Rosetta", "Java", "Linux", "Windows",
+         # Who a measurement is named after.
+         "Böhler", "Caton", "Deschamps", "Insall", "Salvati",
+         # A value the user types in the rules of the hanging of a study.
+         "CURRENT",
+         # The name a mask without one is shown by, a language and a character set.
+         "Segment", "Swift", "Unicode",
          # Programs, a scope and a kind of file, written in lower case.
          "dciodvfy", "hdiutil", "dcmpsprt", "sqlite", "openid", "plist"}
 # Names of more than one word, and terms the DICOM standard or a third party wrote in
@@ -112,6 +120,23 @@ KEPT = (
     "T1 Fit Map", "Gantry Tilt Correction", "Power Crust", "Iso Contour", "OpenID Connect",
     "AE Title", "Little Endian", "Big Endian", "App Store", "DICOM Validator", "DCM Framework",
     "B/W Inverse", "Fly Thru", "Study Instance UID", "c-echo", "Key Object Selection",
+    "arm64",
+    # Attributes, objects and terms of DICOM, in the messages about a file that lacks or breaks them.
+    "Frame of Reference", "Image Orientation (Patient)", "Pixel Spacing", "Slice Thickness", "Decay Factor",
+    "Real World Value Mapping", "VOI LUT Sequence", "Modality LUT", "Series Instance UID", "Enhanced CT",
+    "Grayscale Softcopy Presentation State Storage", "AE title",
+    # A parameter of a WADO request, the author of a method, and the labels of the ROI statistics.
+    "anonymize=yes", "Horn 1987", "Mean, SDev, Total, Min, Max",
+)
+# Phrases with a word English spells alike: in Italian "date" is the plural of "data", and the others agree
+# with a feminine plural; in Spanish "trace" is the imperative of "trazar". The word alone stays an English
+# leftover anywhere else ("Range date").
+SPELT_ALIKE = (
+    "Intervallo di date", "Maschere candidate", "assenti o incomplete", "in questa regione complete",
+    "Lesioni epatiche indeterminate",
+    "Trace entre",
+    "mancanti o incomplete", "già state generate", "coordinate paziente finite", "Le date di",
+    "no produce una", "non produce una",
 )
 # Words English and the language spell alike, or that the language took from English.
 SHARED = {
@@ -122,14 +147,22 @@ SHARED = {
         "original", "panel", "perpendicular", "personal", "portal",
         "principal", "proximal", "real", "rectangular", "regular", "series",
         "temporal", "variable", "vertical", "zoom", "min", "pos", "info",
+        "chip", "cursor", "exterior", "frontal", "metal", "regional", "visible",
+        # Anatomy, which both languages take from Latin.
+        "acetabular", "acromiohumeral", "anteroinferior", "anteroposterior", "anterosuperior", "aorta",
+        "arterial", "articular", "base", "canal", "cava", "cervical", "dorsoplantar", "femoral", "hallux",
+        "humeral", "iliopsoas", "inferior", "inferolateral", "intermuscular", "ipsilateral", "lateral",
+        "lordosis", "lumbar", "medial", "plantar", "posterior", "posteroinferior", "posterosuperior", "renal",
+        "superior", "tibia", "tibial", "valgus", "vena", "vertebral", "visceral",
         # Taken from English.
         "bit", "bytes", "bundle", "endpoint", "fallback", "gantry", "hardware",
         "plugin", "plugins", "render", "script", "software", "spline", "stent", "struts", "token",
-        "tokens", "web", "zip", "blooming", "bin",
+        "tokens", "web", "zip", "blooming", "bin", "multiframe",
         # Words of a series description, given as examples of what to type.
         "scout", "localizer",
         # Imperatives Spanish spells as English does: "Use Exportar...", "Compare estos valores".
         "use", "compare", "define",
+        "casual",
         # Keys of the keyboard as a shortcut names them, and the exponential of a formula.
         "alt", "cmd", "exp", "app",
     },
@@ -137,7 +170,7 @@ SHARED = {
         "area", "data", "dose", "formula", "per", "video", "zero",
         "volume", "zoom", "min", "max", "pos", "sec",
         # Taken from English.
-        "account", "album", "alias", "bit", "browser", "bug", "build", "bundle", "client",
+        "account", "album", "alias", "backup", "bit", "browser", "bug", "build", "bundle", "client",
         "cloud", "computer", "console", "crash", "database", "dataset", "default", "directory",
         "display", "download", "downloads", "email", "e-mail", "endpoint", "feed", "feedback",
         "file", "filesystem", "font", "frame", "gantry", "hardware", "home", "host",
@@ -152,6 +185,10 @@ SHARED = {
         "app",
         # Italian words English has too: "in", "all'utente", "serie separate", "sono state aperte".
         "in", "all", "separate", "multiple", "state",
+        # Anatomy, which both languages take from Latin.
+        "aorta", "base", "cava", "tibia", "vena", "vertebra",
+        # Taken from English: "enhancement precoce", "volume multiframe".
+        "chip", "enhancement", "multiframe", "online",
         "scout", "localizer", "coronal",
         "alt", "cmd", "exp",
     },
@@ -188,7 +225,7 @@ BEFORE_NOUN = {
 }
 VERB = re.compile(r"(?:ar|er|ir|ando|iendo|yendo|arlos|arlas)$")
 PARTICIPLE = re.compile(r"(?:ado|ada|ido|ida|ados|adas|idos|idas|ente|entes)$")
-AFTER_NOUN = {"izquierda", "derecha"}
+AFTER_NOUN = {"izquierda", "derecha", "arriba", "abajo"}
 FUNCTION_WORDS = {
     "de", "del", "la", "el", "los", "las", "en", "a", "al", "por", "para", "con", "y", "o", "un", "una",
     "sin", "que", "se", "su", "sus", "como", "no", "lo", "e", "u", "es", "entre",
@@ -197,8 +234,8 @@ FUNCTION_WORDS = {
 OPENERS = ".:;!?»\"'>-/&+(…\n\r\t«“‘·•="
 NAMED_AFTER = {"herramienta", "tecla", "carpeta"}
 # What Spanish writes with a capital inside a phrase: the application Fotos, the Documents folder, the window
-# that manages the plugins and two keys of the keyboard.
-SPANISH_NAMES = {"Fotos", "Documentos", "Gestor", "Retorno", "Tabulador"}
+# that manages the plugins, the keychain, the Locations settings and two keys of the keyboard.
+SPANISH_NAMES = {"Fotos", "Documentos", "Gestor", "Llavero", "Retorno", "Tabulador", "Ubicaciones"}
 CAPITALISED = re.compile(r"[A-ZÁÉÍÓÚÑ][a-záéíóúñü]{2,}")
 # The label of a field of a readout: a word and its colon.
 LABEL = re.compile(r"[^\W\d_]+:")
@@ -228,7 +265,7 @@ def plain(text, products, conversion):
         text = pattern.sub(" ", text)
     for name in products:
         text = text.replace(name, " ")
-    for name in KEPT:
+    for name in KEPT + SPELT_ALIKE:
         text = text.replace(name, " ")
     return text
 
@@ -266,6 +303,9 @@ def english_order(words, original, value):
         return False
     first, last = spanish[0].lower(), spanish[-1].lower()
     if VERB.search(first) or first in BEFORE_NOUN or PARTICIPLE.search(last) or last in AFTER_NOUN:
+        return False
+    # "Distancia AB": the noun first, then the points a measurement goes between.
+    if re.fullmatch(r"[A-D]{1,2}", spanish[-1]) and not is_token(spanish[0]):
         return False
     return translates(words, english[0], spanish[0]) and translates(words, english[-1], spanish[-1])
 

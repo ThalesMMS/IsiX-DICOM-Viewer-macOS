@@ -21,7 +21,9 @@ In Horos/Info.plist:
   application takes those without becoming what opens them;
 - no entry puts '****', 'fold' or 'disk' beside LSItemContentTypes, where
   they would be ignored;
-- what is dropped is remembered for a sandboxed build before it is imported.
+- a sandboxed build remembers what is dropped only when its files are linked
+  where they are, not when they are copied: each record is resolved at every
+  launch, and dropping thousands of files wrote thousands.
 
 With APPLICATION, a built bundle LaunchServices knows (one that was opened),
 LaunchServices itself is asked whether the application accepts a folder, a
@@ -74,18 +76,21 @@ check(not [entry for entry in types if entry.get('LSHandlerRank') in ('Default',
       'the application claims folders, archives or every file as their default application')
 
 dropped = source_text('DroppedFilesImport')
-add = dropped[dropped.index('func add(_ paths: [String], overriding overrides: [AnyHashable: Any] = [:]) {'):]
-check(add.index('for path in paths { SandboxFileAccess.remember(URL(fileURLWithPath: path)) }') < add.index('DroppedItemsPlan.actions(forDroppedPaths: paths'),
-      'what is dropped is not remembered for a sandboxed build before it is imported')
+importing = dropped[dropped.index('    func importFiles('):]
+check('for path in paths { SandboxFileAccess.remember' not in dropped and 'for url in panel.urls' not in dropped,
+      'what is dropped or chosen is remembered for a sandboxed build before it is known whether it is copied')
+check('linked: DatabaseCopyRule.origins(given, ofLinked: outside)' in importing and importing.count('linked: []') == 1
+      and 'SandboxFileAccess.remember(linked.map { URL(fileURLWithPath: $0) })' in importing,
+      'what is linked where it is is not remembered for a sandboxed build, or what is copied is')
 handler = source_text('ExternalRequestHandler')
-check('browser?.subSelectFilesAndFolders(toAdd: passed)' in handler, 'files opened from the Finder no longer go to the import')
+check('browser?.addChosenFiles(passed.compactMap { $0 as? String }, inBackground: true)' in handler, 'files opened from the Finder no longer go to the import')
 
 if failures:
     for failure in failures:
         print(f'FAIL: {failure}')
     sys.exit(1)
 print('PASS: DICOM Image keeps org.nema.dicom; folders, volumes and zip archives are claimed by type and any file by ****, as an alternate viewer; '
-      'what is dropped is remembered before it is imported')
+      'only what is linked is remembered for a sandboxed build')
 
 if len(sys.argv) < 2:
     print('NOTE: no APPLICATION given: LaunchServices was not asked')

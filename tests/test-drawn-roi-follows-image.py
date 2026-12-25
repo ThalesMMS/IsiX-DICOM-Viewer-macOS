@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A polygon or angle being drawn goes with the image shown.
 
-Between two clicks of an open polygon, a closed polygon or an angle, no mouse
+Between two clicks of an open polygon, a closed polygon, an angle, an axis or a
+Cobb's Angle, no mouse
 button is down and the image can change: the wheel, the arrow keys, the slider,
 a synchronized viewer. Stopping the edition there finished the ROI on the image
 it was started on, so a reader could not scroll to the image where a lesion is
@@ -108,10 +109,10 @@ if 'ROIEventEmitter.willRemove' in carry + leaving or '.OsirixRemoveROI' in carr
 
 # The tools whose ROI stays drawn between clicks (ToolMode, DCMView.h).
 tool_modes = (root / 'Horos/Sources/DCMView.h').read_bytes().decode('latin1')
-for name, value in (('tOPolygon', 10), ('tCPolygon', 11), ('tAngle', 12)):
+for name, value in (('tOPolygon', 10), ('tCPolygon', 11), ('tAngle', 12), ('tAxis', 26), ('tDynAngle', 27)):
     if not re.search(r'\b%s\s*,\s*//\s*%d\b' % (name, value), tool_modes):
         failures.append('%s is no longer %d in DCMView.h; update toolsDrawnClickByClick' % (name, value))
-if 'toolsDrawnClickByClick: Set<Int> = [10, 11, 12]' not in rule:
+if 'toolsDrawnClickByClick: Set<Int> = [10, 11, 12, 26, 27]' not in rule:
     failures.append('the tools drawn click by click changed; check this test and the module tests')
 
 run = subprocess.run(['swift', 'test', '--package-path', str(root / 'Modules'), '--filter', 'ROIDrawingAcrossImagesTests'],

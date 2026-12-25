@@ -43,9 +43,11 @@ import IsiXImaging
 
 /// The parsed DICOM files the images share, by file revision: every DCMPix
 /// that reads frames of one file uses the one parsed object, counted, and the
-/// last one to go removes it. The cache is under a lock of its own, which
-/// the annotations and the DCMTK reads of DicomFile share; a purge waits until
-/// no load is in progress.
+/// last one to give it back removes it: at the end of its load, an image that
+/// is alone in its file; at the end of that of the series (SeriesDecoding), the
+/// frames of a multiframe file; when it goes, any other. The cache is under a
+/// lock of its own, which the annotations and the DCMTK reads of DicomFile
+/// share; a purge waits until no load is in progress.
 enum DCMPixParsedFileCache {
     /// The lock of the cache. Every load of an image takes it, on the thread
     /// that decodes a series and on the main thread that shows an image: one
@@ -78,14 +80,14 @@ enum DCMPixParsedFileCache {
     /// for, under the application's exception guard.
     static let loads = LoadsInProgress { HorosObjCException.caught($0) }
 
-    /// Runs `body` counted as one load in progress. An NSException raised
-    /// inside is caught, the load is counted out, and the exception is raised
-    /// again for the caller: a `defer` does not run when an NSException
-    /// unwinds through it, and a load left counted would make every later
-    /// purge wait its ten seconds on the main thread and drop nothing.
-    static func counted<T>(_ body: () -> T) -> T {
+    /// Runs `body` counted as one load in progress of the file of `key`. An
+    /// NSException raised inside is caught, the load is counted out, and the
+    /// exception is raised again for the caller: a `defer` does not run when an
+    /// NSException unwinds through it, and a load left counted would make every
+    /// later purge wait its ten seconds on the main thread and drop nothing.
+    static func counted<T>(of key: String?, _ body: () -> T) -> T {
         var result: T?
-        if let raised = loads.counted({ result = body() }) { raised.raise() }
+        if let raised = loads.counted(of: key ?? "", { result = body() }) { raised.raise() }
         return result!
     }
 
@@ -118,6 +120,28 @@ enum DCMPixParsedFileCache {
             parsedFiles.setObject(created, forKey: key! as NSString)
             return parsed
         }
+    }
+
+    /// The files being parsed, each by one of the threads that need it.
+    private static let parses = SharedWork<String, DCMObject>()
+
+    /// The parsed object of `key`, taken by `pix`: the cached one, or the one
+    /// `parse` makes. Of the threads that ask while it is not cached one
+    /// parses, outside the lock of the cache, and the others wait for it.
+    static func take(_ key: String, for pix: DCMPix, parsing parse: () -> DCMObject?) -> DCMObject? {
+        if let cached = take(key, parsed: nil, for: pix) { return cached }
+        var taken: DCMObject?
+        var raised: NSException?
+        let parsed = parses.value(for: key) {
+            raised = HorosObjCException.caught {
+                // Another thread may have cached it since the look above.
+                taken = take(key, parsed: nil, for: pix)
+                if taken == nil, let parsed = parse() { taken = take(key, parsed: parsed, for: pix) }
+            }
+            return taken
+        }
+        raised?.raise()
+        return taken ?? parsed.flatMap { take(key, parsed: $0, for: pix) }
     }
 
     /// What `pix` took of the cache, given back: the last image of a file removes it.
@@ -167,13 +191,26 @@ enum DCMPixParsedFileCache {
             DCMPix.performSelector(onMainThread: #selector(DCMPix.purgeCachedDictionaries), with: nil, waitUntilDone: false)
             return
         }
+        drop { _ in true }
+    }
+
+    /// The parsed files of the volume at `path` dropped, on any thread, once no
+    /// load of one of them is in progress (10 s at most). The loads of the
+    /// files of other volumes are not waited for, and their files stay.
+    static func purge(filesOfVolumeAt path: String) {
+        let files = VolumeFiles(ofVolumeAt: path)
+        drop { files.contains($0) }
+    }
+
+    /// Drops the files whose key `leaves` accepts.
+    private static func drop(where leaves: (String) -> Bool) {
         // Neither lock may stay held when the purge raises: the count of loads
         // would stop every later purge, the lock of the cache every image
         // load. The wait leaves the count; the region leaves the lock.
-        let wait = loads.whenNoneInProgress {
+        let wait = loads.whenNoneInProgress(of: leaves) {
             HorosObjCException.locked(DCMPixParsedFileCache.lock) {
-                parsedFiles.removeAllObjects()
-                H264StreamDecoder.purgeCache()
+                for case let key as String in parsedFiles.allKeys where leaves(key) { parsedFiles.removeObject(forKey: key) }
+                H264StreamDecoder.purgeCache(where: leaves)
             }
         }
         switch wait {
@@ -202,12 +239,7 @@ extension DCMPix {
         if DCMPixSettings.protectedMode { return }
         if srcFile == nil { return }
 
-        if horos_isBonjour {
-            // The file of the shared database, copied here.
-            srcFile = nil
-            srcFile = localFileOfSharedImage()
-            if srcFile == nil { return }
-        }
+        if horos_isBonjour && !fetchSharedFile() { return }
 
         let readAsDICOM = isDICOMFile(srcFile)
         horos_nonDICOM = !readAsDICOM
@@ -263,7 +295,8 @@ extension DCMPix {
             // A frame that could not be read is empty and says so; what was
             // here filled it with a gradient.
             if let image = horos_fImage { memset(image, 0, horos_width * horos_height * 4) }
-            missingPixelsReason = MissingPixelsReason.reasonForUnreadableFrame()
+            missingPixelsReason = sopClassUID?.hasPrefix(EncapsulatedDocument.structuredReportPrefix) == true
+                ? MissingPixelsReason.reasonForUnreadableReport() : MissingPixelsReason.reasonForUnreadableFrame()
         }
 
         if horos_isRGB, let image = horos_fImage {
@@ -282,6 +315,38 @@ extension DCMPix {
         if horos_fImage != nil, let path = srcFile {
             horos_loadedFileRevision = FileRevision(path: path)
         }
+    }
+
+    /// The file of the shared database, copied here: `srcFile`, which stays
+    /// what it was while there is none, so that a later load asks again, some
+    /// seconds after a failure. The image says meanwhile why it is empty.
+    final func fetchSharedFile(clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> Bool {
+        guard horos_sharedFileRetry.mayAsk(at: clock()) else { return false }
+        guard let local = localFileOfSharedImage() else {
+            horos_sharedFileRetry.failed(at: clock())
+            missingPixelsReason = MissingPixelsReason.reasonForSharedFileNotDownloaded()
+            return false
+        }
+        if horos_sharedFileRetry.hasFailed { missingPixelsReason = nil }
+        horos_sharedFileRetry.succeeded()
+        srcFile = local
+        return true
+    }
+
+    /// Whether the image has no pixels because the last request for its file
+    /// to the shared database failed. Loads nothing.
+    final var lacksSharedFile: Bool {
+        horos_checking?.lock()
+        defer { horos_checking?.unlock() }
+        return horos_fImage == nil && horos_sharedFileRetry.hasFailed
+    }
+
+    /// Loads an image that lacks its shared file, however recent the failure.
+    final func loadSharedFileAgain() {
+        horos_checking?.lock()
+        horos_sharedFileRetry.askAtOnce()
+        horos_checking?.unlock()
+        checkLoad()
     }
 
     /// Whether the file is to be read as DICOM: what the database says of an
@@ -309,7 +374,7 @@ extension DCMPix {
         // initialisation and then every subsequent database open. A diagnosis
         // instead of a decode; the manufacturer is not consulted.
         if let path = srcFile, !path.isEmpty {
-            let ivus = IVUSImportTriage.assessPath(path)
+            let ivus = IVUSTriageCache.assessment(ofPath: path)
             if ivus.appliesToFile && !ivus.thumbnailCompatible {
                 NSLog("------ loadDICOMWithDCMTK: %@ not loaded (%@)", (path as NSString).lastPathComponent as NSString,
                       ((ivus.recordedError?.isEmpty ?? true) ? "IVUS/US object the thumbnail stack cannot load" : ivus.recordedError!) as NSString)
@@ -330,30 +395,31 @@ extension DCMPix {
         // The load is counted for the purge. What the scope raises outside its
         // own guards (the cache, an attribute of the parsed file) goes on to
         // the caller once the load is counted out.
-        return autoreleasepool { DCMPixParsedFileCache.counted { () -> Bool in
-            // Keyed by the file revision, not the path: a re-import, a rename
-            // over the path or a reused database number must never be served the
-            // previous file's mapping. Parsing is the costly part of a load and
-            // happens outside the lock; two threads that parse the same file keep
-            // the first one cached.
-            let key = parsedFileCacheKey()
-            var dcmObject: DCMObject?
-            for attempt in 0..<2 where dcmObject == nil {
-                var parsed: DCMObject?
-                if attempt == 1 {
+        //
+        // Keyed by the file revision, not the path: a re-import, a rename
+        // over the path or a reused database number must never be served the
+        // previous file's mapping.
+        let key = parsedFileCacheKey()
+        return autoreleasepool { DCMPixParsedFileCache.counted(of: key) { () -> Bool in
+            let taken = key.flatMap { key in
+                DCMPixParsedFileCache.take(key, for: self) {
+                    var parsed: DCMObject?
                     if let exception = HorosObjCException.caught({ parsed = self.srcFile.flatMap { DCMObject.object(contentsOfFile: $0) } }) {
                         NSLog("******** loadDICOMWithDCMTK exception : %@", exception)
                         parsed = nil
                     }
-                    if parsed == nil { break }
+                    return parsed
                 }
-                dcmObject = DCMPixParsedFileCache.take(key, parsed: parsed, for: self)
             }
 
-            guard let dcmObject else {
+            guard let dcmObject = taken else {
                 NSLog("******** loadDICOMWithDCMTK - no DCMObject at srcFile address, nothing to do")
                 return false
             }
+            // The file is whole in memory, Pixel Data included: with no other
+            // image to share it with, it is of no use past this load.
+            let alone = isAloneInItsFile(dcmObject)
+            defer { if alone { releaseParsedFile() } }
 
             // A row that came to name the file of another image is not shown
             // that image under its own names: the file is to state the SOP
@@ -388,7 +454,9 @@ extension DCMPix {
             if let exception = HorosObjCException.caught({
                 raised = self.readImageAttributes(from: dcmObject)
                 if raised == nil {
-                    if dcmObject.attributeValue(withName: "PixelData") != nil {
+                    if dcmObject.attributeValue(forKey: "7FE0,0008") != nil || dcmObject.attributeValue(forKey: "7FE0,0009") != nil {
+                        self.loadFloatingFrame(self.horos_frameNo, of: dcmObject)
+                    } else if dcmObject.attributeValue(withName: "PixelData") != nil {
                         raised = self.loadFrame(self.horos_frameNo, of: dcmObject)
                     } else {
                         self.loadAbsentPixelData()
@@ -411,19 +479,51 @@ extension DCMPix {
         } }
     }
 
+    /// Whether `dcmObject` gives this image alone: neither the file nor the
+    /// database, which counts the pages of a document, says that it has others.
+    private func isAloneInItsFile(_ dcmObject: DCMObject) -> Bool {
+        let stated = dcmObject.attributeValue(withName: "NumberofFrames")
+        let frames = (stated as? NSString)?.integerValue ?? (stated as? NSNumber)?.intValue ?? 1
+        return frames <= 1 && horos_numberOfFrames <= 1 && horos_frameNo == 0
+    }
+
     /// The body of -revert:: the pixels and what was read with them dropped,
     /// the parsed file given back; the next access loads the file again.
     final func revertLoading(reloadingAnnotations reloadAnnotations: Bool) {
         guard horos_fImage != nil else { return }
         horos_checking?.lock()
         self.horos_SUVConverted = false
+        self.calculatedUnit = nil
+        self.valuesWereReplaced = false
+        self.horos_hasSUV = false
+        self.suvSource = SUVParameters()
+        self.suvEdited = false
+        self.movedInPanel = .zero
         self.horos_fullww = 0
         self.horos_fullwl = 0
+        // The window of a VOI LUT is that of the table's output. The reader
+        // replaces it only when the file states one: without this, an image
+        // read again with the table off was drawn through the table's window.
+        if self.horos_VOILUTApplied { (self.horos_savedWL, self.horos_savedWW) = (0, 0) }
         self.kill8bitsImage()
         self.horos_acquisitionTime = nil
+        self.acquisitionTimeIsGiven = false
+        self.cineFrameOffsetSeconds = nil
+        self.radiographicField = nil
+        self.patientOrientation = nil
+        self.seriesMoves = []
+        self.measurementScaleSource = .unknown
+        self.quantitativeFrame = nil
+        self.hasEditedPixels = false
+        self.overlayLayer = nil
+        self.gantryTiltDegrees = nil
+        self.gantryTiltShift = .zero
+        self.horos_pixelSpacingFromUltrasoundRegions = false
+        self.horos_usRegions = nil
         self.horos_acquisitionDate = nil
         self.horos_rescaleType = nil
         self.horos_radiopharmaceuticalStartTime = nil
+        self.injectionTimeIsGiven = false
         self.horos_repetitiontime = nil
         self.horos_echotime = nil
         self.horos_flipAngle = nil
@@ -435,8 +535,7 @@ extension DCMPix {
         if reloadAnnotations { self.reloadAnnotations() }
         self.releaseParsedFile()
         self.horos_loadedFileRevision = nil
-        if self.horos_fExternalOwnedImage == nil, let image = self.horos_fImage { free(image) }
-        self.horos_fImage = nil
+        self.releasePixels(keepingVolume: true)
         self.horos_needToCompute8bitRepresentation = true
         horos_checking?.unlock()
     }

@@ -22,6 +22,11 @@ assert 'Thread.isMainThread' in recovery
 assert 'waitForReceivedImports(refreshing:' in recovery
 assert 'retrySeries(afterRound: round' in recovery and 'for round in 0..<2' in recovery
 assert 'QueryIdentifiers.retrieve(instances: uids, series: seriesUID, study: inventoryStudyUID)' in recovery
+# A list of UIDs too long for one request goes in several, here and at the IMAGE level.
+assert 'for uids in QueryIdentifiers.requestLists(of: missing) {' in recovery
+image_level = node[node.index('private func askImageLevel('):node.index('private func retrieveDIMSE(')]
+assert image_level.index('QueryIdentifiers.requestLists(of: part.instances)') < image_level.index('let requests = wanted.map {') \
+    < image_level.index('RetrievePartProgress.parts(here: here, asked: wanted.map')
 identifiers = (ROOT / 'Modules/IsiXDICOMNetwork/Sources/QueryIdentifier.swift').read_text()
 instances = identifiers[identifiers.index('public static func retrieve(instances'):]
 instances = instances[:instances.index('return identifier')]
@@ -37,11 +42,11 @@ assert recovery.index('var pass = ImageLevelRetrievePass()') < recovery.index('f
 # Only sub-operations refused for want of resources are left to the recovery
 # rounds: the warning that some failed (0xB000) fails the request as a failure
 # does, and the series with something left are asked at the SERIES level.
-assert 'let recoverablePartial = inventory?.inventoryConfirmed == true && result.status == 0xa702' in node
+assert 'let recoverablePartial = inventory?.inventoryConfirmed == true && status == 0xa702' in node
 assert '!Thread.current.isCancelled && !recoverablePartial' in node
 # What the node named is what it said failed: the rest it did not send is not
 # counted as refused by it.
-assert 'failed: failed, remaining: remaining, named: named)' in node
+assert 'failed: failed, remaining: remaining, named: answer.failedUIDs)' in node
 # A C-GET that failed or ended incomplete is told once, never again by the
 # notice of the association that carried the request («Query Failed (1)»).
 get = node[node.index('private func getSCU('):node.index('static var storageClassesOfferedByCGET')]
@@ -70,7 +75,8 @@ assert 'if !held && !failure.toldByGet { Self.postNotice(NSLocalizedString("Quer
 assert 'localRetrieve && !dicomweb && Int(retrieveMode) != DICOMRetrieveMode.wado.rawValue && !Thread.current.isCancelled' in node
 # What the node named as failed in the answer of a request it failed is not
 # asked again by the recovery: the request's status goes with the names.
-assert node.count('recordFailedIdentifiers(result.failedSOPInstanceUIDs, status: status)') == 2
+assert node.count('recordFailedIdentifiers(result.failedSOPInstanceUIDs, status: status)') == 1
+assert 'recordFailedIdentifiers(answer.failedUIDs.joined(separator: "\\\\"), status: status)' in get
 assert 'inventory.recordPeerFailedUID(uid, requestStatus: status)' in node
 # The level after the IMAGE level asks what is left, by series, not the study
 # again; a forced retrieve asks for everything.

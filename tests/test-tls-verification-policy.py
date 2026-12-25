@@ -135,7 +135,7 @@ for name in ('Horos/Sources/DCMTKQueryNode.swift',):
 scp = (root / 'Horos/Sources/Adapters/DCMTK/IsiXDCMTKQueryRetrieveSCP.mm').read_text()
 if 'verification == 2 ? DCV_ignoreCertificate :\n                                           verification == 1 ? DCV_checkCertificate : DCV_requireCertificate' not in scp:
     failures.append('the listener\'s adapter does not require the certificate for an unknown level')
-for name in ('Horos/Sources/Adapters/DCMTK/IsiXDCMTKQueryRetrieveSCU.mm',
+for name in ('Horos/Sources/Adapters/DCMTK/IsiXDCMTKClientTLS.hpp',
              'Horos/Sources/Adapters/DCMTK/IsiXDCMTKQueryRetrieveSCP.mm'):
     text = (root / name).read_bytes().decode('latin1')
     if 'DCV_ignoreCertificate' not in text:

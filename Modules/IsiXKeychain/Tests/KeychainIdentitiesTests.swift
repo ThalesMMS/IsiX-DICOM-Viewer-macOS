@@ -45,6 +45,12 @@ struct KeychainIdentitiesTests {
         #expect(CFEqual(chain[0], made))
     }
 
+    @Test func aMissingReferenceOrCertificateAloneIsNotAnIdentity() throws {
+        let leaf = try certificate(subject: "/CN=Synthetic Portal")
+        #expect(KeychainIdentities.identity(in: [:]) == nil)
+        #expect(KeychainIdentities.identity(in: [kSecValueRef as String: leaf]) == nil)
+    }
+
     @Test func aServerCertificateMayBeUsedForSignatures() throws {
         #expect(KeychainIdentities.allowsServerUse(try certificate(subject: "/CN=Any use")))
         #expect(KeychainIdentities.allowsServerUse(try certificate(subject: "/CN=Signing",

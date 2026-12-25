@@ -72,7 +72,7 @@ public final class HorosSchemeURL: NSObject {
         }
 
         var parameters: [String: String] = [:]
-        for pair in splitUnquoted(query, separator: "&") {
+        for pair in splitParameters(query) {
             guard let equals = pair.firstIndex(of: "=") else { continue }
             let rawKey = String(pair[..<equals])
             let rawValue = String(pair[pair.index(after: equals)...])
@@ -224,30 +224,31 @@ public final class HorosSchemeURL: NSObject {
     }
 
     static func query(fromSpecifier specifier: String) -> String? {
-        let parts = splitUnquoted(specifier, separator: "?")
-        if parts.count < 2 {
-            return nil
-        }
-        return parts.dropFirst().joined(separator: "?")
+        // The parameters come after the first one, whatever they hold.
+        specifier.firstIndex(of: "?").map { String(specifier[specifier.index(after: $0)...]) }
     }
 
-    static func splitUnquoted(_ text: String, separator: Character) -> [String] {
-        var parts: [String] = []
-        var current = ""
-        var quoted = false
-        for character in text {
-            if character == "'" {
-                quoted.toggle()
-                current.append(character)
-            } else if character == separator && !quoted {
-                parts.append(current)
-                current = ""
-            } else {
-                current.append(character)
+    /// The `name=value` pairs, separated by `&`. A value written between
+    /// apostrophes may hold a `&`: the first apostrophe opens it, right after
+    /// the `=`, and one followed by a `&` or by the end closes it. Any other
+    /// apostrophe is a character of the value, as in O'BRIEN: no encoder of
+    /// URLs has to escape it.
+    static func splitParameters(_ query: String) -> [String] {
+        var pairs: [String] = []
+        var rest = query[...]
+        while true {
+            var end = rest.firstIndex(of: "&") ?? rest.endIndex
+            if let equals = rest[..<end].firstIndex(of: "="), rest[equals...].dropFirst().first == "'" {
+                let value = rest[equals...].dropFirst(2)
+                end = value.indices.first { index in
+                    let next = value.index(after: index)
+                    return value[index] == "'" && (next == value.endIndex || value[next] == "&")
+                }.map(value.index(after:)) ?? end
             }
+            pairs.append(String(rest[..<end]))
+            guard end < rest.endIndex else { return pairs }
+            rest = rest[rest.index(after: end)...]
         }
-        parts.append(current)
-        return parts
     }
 
     /// Decode percent-escapes. `+` stays `+`: `image=` uses it as the SOP separator.

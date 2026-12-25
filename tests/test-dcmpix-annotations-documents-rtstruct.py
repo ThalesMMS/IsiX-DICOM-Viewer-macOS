@@ -21,7 +21,15 @@ did it in Objective-C, running the same probe against both:
   set (closed, interpolated and point contours, contours referring to an image,
   to a frame of reference, unsupported, malformed, an oblique plane, slices of
   no thickness), as polygons and as brushes, and what it writes and adds to the
-  database; the errors it logs; the refusal for a Bonjour database.
+  database; the errors it logs; the refusal for a Bonjour database;
+* the same structure set converted again, over the ROIs of the first time, those
+  of a version that gave them no identifier and one the user drew. The
+  Objective-C had none of this: check_repeated says what each case leaves;
+* what the user is told after each conversion, which said nothing before
+  (check_notices). A referenced image that cannot be read, which ended the
+  Objective-C's conversion, is now left out and counted;
+* an image whose file of ROIs cannot be read, which stays as it is, and one
+  whose archive holds something else beside its ROIs.
 
 The parsed DICOM objects, the database and the browser are stand-ins the probe
 defines; the ROI, its points and the DCMPix Swift the revision already calls are
@@ -34,14 +42,23 @@ Once DCMPix itself is Swift, no revision of DCMPix.m links with this checkout's
 Swift: the reference is then what the probe answered against the last
 Objective-C class, kept for each configuration in
 tests/fixtures/dcmpix-annotations-documents-rtstruct-records.json (HOROS_RECORD_GOLDEN=1 on a checkout
-of that class writes them). One case differs from that class on purpose: a
-structured report whose converter is missing. The class launched it unguarded
+of that class writes them). Three things differ from that class on purpose. A ROI
+of an RT STRUCT keeps the origin of its image along the rows and columns, and
+not its first two patient coordinates: project_origins corrects the records of
+the oblique image. An image alone in its file gives the parsed file back at the
+end of its load, where the class kept it, whole in memory, for as long as the
+image lived: a second image of a document reads the file again, and
+project_parses adds that parse to its records. What the second image shows is
+still the same. The last is a structured report whose converter is
+missing. The class launched it unguarded
 and logged the exception the launch raised; the launch is bounded and guarded
-now, and the record of that case has the line the bounded run logs.
+now. The two missing-converter records expect a fixed diagnostic so a
+launch failure cannot include a report path in the log.
 
 HOROS_TEST_CONFIGURATION=Release compares the Release builds.
 """
 from pathlib import Path
+import hashlib
 import json
 import os
 import re
@@ -96,8 +113,9 @@ def fixtures(folder):
     pdf(folder / 'document.pdf', 2)
     tmp = folder / 'tmp' / 'dicomsr_osirix'
     tmp.mkdir(parents=True)
-    (tmp / 'sr-rendered.dcm.xml').write_text('<report/>')
-    pdf(tmp / 'sr-rendered.dcm.xml.pdf', 1)
+    source = folder / 'sr-rendered.dcm'
+    key = hashlib.sha256(os.fsencode(source) + b'\0' + source.read_bytes()).hexdigest()
+    pdf(tmp / f'{key}.pdf', 1)
 
 
 PROBE = r'''
@@ -308,16 +326,30 @@ static NSDictionary *describeROI( ROI *roi)
     return d;
 }
 
+// The archived ROIs of the files a case keeps, by file name; nil while none are kept.
+static NSMutableDictionary *gArchives = nil;
+static NSString *gRefused = nil;    // the file that cannot be written
+
 @implementation SRAnnotation
-+ (NSData*) roiFromDICOM:(NSString*) path { event( @"read rois", [path lastPathComponent]); return nil; }
++ (NSData*) roiFromDICOM:(NSString*) path { event( @"read rois", [path lastPathComponent]); return [gArchives objectForKey: [path lastPathComponent]]; }
 + (NSString*) archiveROIsAsDICOM:(NSArray*) rois toPath:(NSString*) path forImage:(id) image
 {
+    if( [[path lastPathComponent] isEqualToString: gRefused]) return nil;
     NSMutableArray *list = [NSMutableArray array];
     for( ROI *roi in rois) [list addObject: describeROI( roi)];
     event( @"archive", @{@"path": [path lastPathComponent], @"image": [image description], @"rois": list});
+    [gArchives setObject: [NSArchiver archivedDataWithRootObject: rois] forKey: [path lastPathComponent]];
     return path;
 }
 @end
+
+// What the user is told after a conversion, instead of the alert.
+static void showNotice( id cls, SEL selector, NSString *message) { event( @"notice", message); }
+static void recordNotices( void)
+{
+    Method method = class_getClassMethod( [DCMPix class], NSSelectorFromString( @"horos_showRTStructNotice:"));
+    if( method) method_setImplementation( method, (IMP) showNotice);
+}
 
 // ---- The parsed DICOM objects: the dataset model of the IsiXDICOMDataset
 // module, the one DCMPix's Swift reads, with the tags of IsiXDICOMFile. The
@@ -681,7 +713,9 @@ static DCMObject *structure( void)
     return object( @[seq( @"ReferencedFrameofReferenceSequence", frames), seq( @"StructureSetROISequence", rois), seq( @"ROIContourSequence", contours)]);
 }
 
-static void rtstruct( void)
+// The images the structure set refers to. Only the second has a file of ROIs, or
+// each its own, named after it, when their files are kept.
+static void referToImages( void)
 {
     NSArray *axial = @[@"1", @"0", @"0", @"0", @"1", @"0"];
     NSArray *oblique = @[@"0.8660254", @"0.5", @"0", @"-0.5", @"0.8660254", @"0.1"];
@@ -694,12 +728,17 @@ static void rtstruct( void)
     for( NSArray *s in specs)
     {
         NSString *path = [gFolder stringByAppendingPathComponent: [s[ 0] stringByAppendingPathExtension: @"dcm"]];
-        ProbeRow *study = [ProbeRow row: @{@"roiPath": [s[ 0] isEqualToString: @"ct2"] ? [gFolder stringByAppendingPathComponent: @"existing-roi.dcm"] : [NSNull null], @"tag": @"study"}];
+        ProbeRow *study = [ProbeRow row: @{@"roiPath": gArchives ? [gFolder stringByAppendingPathComponent: [@"rois-" stringByAppendingString: path.lastPathComponent]] : [s[ 0] isEqualToString: @"ct2"] ? [gFolder stringByAppendingPathComponent: @"existing-roi.dcm"] : [NSNull null], @"tag": @"study"}];
         ProbeRow *series = [ProbeRow row: @{@"seriesDICOMUID": s[ 7], @"study": study, @"tag": @"series"}];
         [rows addObject: [ProbeRow row: @{@"sopInstanceUID": s[ 1], @"path": path, @"series": series, @"tag": s[ 0]}]];
         [gParsed setObject: imageObject( s[ 1], s[ 2], s[ 3], s[ 4], s[ 5], s[ 6]) forKey: [path lastPathComponent]];
     }
     [gRows setObject: rows forKey: @"fetch"];
+}
+
+static void rtstruct( void)
+{
+    referToImages();
     id db = [[BrowserController currentBrowser] database];
     NSString *file = [gFolder stringByAppendingPathComponent: @"struct.dcm"];
 
@@ -756,6 +795,75 @@ static void rtstruct( void)
     }
 }
 
+// ---- RT STRUCT converted over ROIs the images have.
+static DCMObject *identifiedStructure( void)
+{
+    DCMObject *o = structure();
+    [o setAttribute: named( @"SOPInstanceUID", @"7.1")];
+    return o;
+}
+
+/// Converts `structure` and records it, with what the question asked before it knew.
+static void convertOver( NSString *name, DCMObject *structure)
+{
+    id db = [[BrowserController currentBrowser] database];
+    id pix = [[[DCMPix alloc] initWithPath: [gFolder stringByAppendingPathComponent: @"struct.dcm"] :0 :1 :nil :0 :0 isBonjour: NO imageObj: nil] autorelease];
+    BOOL found = ((BOOL (*)(id, SEL, id, id)) objc_msgSend)( pix, NSSelectorFromString( @"horos_hasROIsFromRTSTRUCT:inDatabase:"), structure, db);
+    begin( name);
+    [pix createROIsFromRTSTRUCT: @{@"dcmObject": structure} inDatabase: db];
+    record( name, @{@"had ROIs": @(found)});
+}
+
+static void repeated( void)
+{
+    for( NSNumber *brush in @[@NO, @YES])
+    {
+        NSString *form = brush.boolValue ? @"over-brush" : @"over";
+        [[NSUserDefaults standardUserDefaults] registerDefaults: @{@"RSTRUCTConvertToBrush": brush}];
+        // As a former version made them: a structure set without a UID gives its ROIs no identifier.
+        gArchives = [NSMutableDictionary dictionary];
+        referToImages();
+        convertOver( [form stringByAppendingString: @"-nothing"], structure());
+        convertOver( [form stringByAppendingString: @"-former"], identifiedStructure());
+        convertOver( [form stringByAppendingString: @"-own"], identifiedStructure());
+        // One the user drew, with the name of a structure.
+        ROI *mine = [[[ROI alloc] initWithType: tCPolygon :0.75 :0.8 :NSMakePoint( -40.5, -30.25)] autorelease];
+        mine.name = @"Liver";
+        mine.points = [NSMutableArray arrayWithObjects: [MyPoint point: NSMakePoint( 1, 1)], [MyPoint point: NSMakePoint( 9, 1)], [MyPoint point: NSMakePoint( 9, 8)], nil];
+        NSArray *stored = [NSUnarchiver unarchiveObjectWithData: [gArchives objectForKey: @"rois-ct1.dcm"]];
+        [gArchives setObject: [NSArchiver archivedDataWithRootObject: [stored arrayByAddingObject: mine]] forKey: @"rois-ct1.dcm"];
+        convertOver( [form stringByAppendingString: @"-drawn"], identifiedStructure());
+        gArchives = nil;
+    }
+    [[NSUserDefaults standardUserDefaults] registerDefaults: @{@"RSTRUCTConvertToBrush": @NO}];
+
+    // A structure set of one contour, on the first image or on none.
+    DCMObject *(^liver)( double) = ^DCMObject *( double z) {
+        DCMObject *whole = identifiedStructure();
+        NSArray *contours = @[contour( @"CLOSED_PLANAR", square( 0, 0, z, 5), @"5", nil)];
+        return object( @[[whole attributeWithName: @"SOPInstanceUID"], [whole attributeWithName: @"ReferencedFrameofReferenceSequence"],
+                         [whole attributeWithName: @"StructureSetROISequence"],
+                         seq( @"ROIContourSequence", @[object( @[named( @"ROIDisplayColor", @[@"255", @"64", @"0"]), named( @"ReferencedROINumber", @"1"),
+                                                                 seq( @"ContourSequence", contours)])])]);
+    };
+    gArchives = [NSMutableDictionary dictionary];
+    referToImages();
+    convertOver( @"told-complete", liver( 10));
+    convertOver( @"told-nowhere", liver( 500));
+    gRefused = @"rois-ct1.dcm";
+    convertOver( @"told-unsaved", liver( 10));
+    gRefused = nil;
+    NSData *damaged = [@"no archive" dataUsingEncoding: NSUTF8StringEncoding];
+    [gArchives setObject: damaged forKey: @"rois-ct1.dcm"];
+    convertOver( @"told-unreadable", liver( 10));
+    ROI *mine = [[[ROI alloc] initWithType: tCPolygon :0.75 :0.8 :NSMakePoint( -40.5, -30.25)] autorelease];
+    mine.name = @"Mine";
+    mine.points = [NSMutableArray arrayWithObjects: [MyPoint point: NSMakePoint( 1, 1)], [MyPoint point: NSMakePoint( 9, 1)], [MyPoint point: NSMakePoint( 9, 8)], nil];
+    [gArchives setObject: [NSArchiver archivedDataWithRootObject: @[mine, @"a string"]] forKey: @"rois-ct1.dcm"];
+    convertOver( @"told-mixed", liver( 10));
+    gArchives = nil;
+}
+
 int main( int argc, const char *argv[])
 {
     @autoreleasepool
@@ -769,11 +877,13 @@ int main( int argc, const char *argv[])
         gParsed = [[NSMutableDictionary alloc] init];
         provideStoreSize();
         installThreadAccessors();
+        recordNotices();
         NSString *part = @(argv[ 2]);
         if( [part isEqualToString: @"annotations"]) annotations();
         if( [part isEqualToString: @"database"]) database();
         if( [part isEqualToString: @"documents"]) documents();
         if( [part isEqualToString: @"rtstruct"]) rtstruct();
+        if( [part isEqualToString: @"repeated"]) repeated();
         for( NSDictionary *r in gRecords)
         {
             NSData *json = [NSJSONSerialization dataWithJSONObject: r options: NSJSONWritingSortedKeys error: nil];
@@ -785,7 +895,7 @@ int main( int argc, const char *argv[])
 }
 '''
 
-PARTS = ('annotations', 'database', 'documents', 'rtstruct')
+PARTS = ('annotations', 'database', 'documents', 'rtstruct', 'repeated')
 MALFORMED = re.compile(r'^CustomImageAnnotations(?: Exception)?: (?:-\[\S+ \S+\]: unrecognized selector sent to instance 0x\?'
                        r'|a line of \w+ is not a list of fields|a field of \w+ is not a field'
                        r'|the annotations of \w+ are not a list of lines)$')
@@ -883,6 +993,12 @@ def main():
         print(f'FAIL: {error}')
         sys.exit(1)
     check_expectations(current, failures)
+    check_notices(current, failures)
+    previous.pop('rtstruct-missing-image', None)
+    current.pop('rtstruct-missing-image', None)
+    check_repeated({name: current.pop(name) for name in list(current) if name.startswith('over')}, failures)
+    project_origins(previous)
+    project_parses(previous)
     # A page is drawn on white paper, where the Objective-C left it black
     # wherever the page has no ink: the pixels of the pages are not those of
     # its records, and check_expectations looks at the paper instead. The
@@ -905,6 +1021,31 @@ def main():
           f'identical to {against} in {configuration}')
 
 
+def project_parses(records):
+    """Gives the reference the parse of a document whose earlier image, alone in
+    its file, has given the parsed file back: the second image of every first
+    page, and the second page of the PDF, whose first page was opened with no
+    database row to say that the file has others. That second page keeps the
+    file, as one of several, and the image after it still parses nothing."""
+    for name, record in records.items():
+        again = re.fullmatch(r'document-(.+)-0-in-volume|document-(pdf)-1', name)
+        if again and record.get('events') == []:
+            record['events'] = [['parse', (again[1] or again[2]) + '.dcm']]
+
+
+def project_origins(records):
+    """Gives the reference the origin a ROI of an RT STRUCT keeps now: the image
+    position along the row and the column, by which a paste moves the ROI, and
+    not its first two patient coordinates. On the axial images they are the same;
+    the oblique one is at (0, 0, 10) and its column climbs by 0.1, in 32 bits."""
+    for record in records.values():
+        for event in record.get('events', []) if isinstance(record, dict) else []:
+            if isinstance(event, list) and isinstance(event[-1], dict) and event[-1].get('image') == 'row obl':
+                for roi in event[-1]['rois']:
+                    if roi['origin'] == ['0x0p+0', '0x0p+0']:
+                        roi['origin'] = ['0x0p+0', '0x1.0000004p+0']
+
+
 def check_expectations(records, failures):
     """What the records must show whatever the revision: each part did its work."""
     ct = records.get('annotations-CT', {}).get('with the object', {}).get('annotations', {})
@@ -923,6 +1064,66 @@ def check_expectations(records, failures):
     for name in PAGES:
         if records.get(name, {}).get('corner') != 'ffffffff':
             failures.append('%s is not drawn on white paper: its first pixel is %s' % (name, records.get(name, {}).get('corner')))
+
+
+def archived_rois(record):
+    """The ROIs a case left in the file of each image, by its name."""
+    return {event[1]['image']: event[1]['rois'] for event in record.get('events', []) if event[0] == 'archive'}
+
+
+def check_notices(records, failures):
+    """What the user was told after each conversion. The notices, which no
+    reference has, leave the records, and so do the cases made for them."""
+    part = ['ROIs generated: 7', 'on no image of the series: 2', '(OPEN_PLANAR): 1', 'with missing points: 3']
+    expected = {
+        'rtstruct': part, 'rtstruct-brush': part, 'rtstruct-thread': part,
+        'rtstruct-missing-image': part + ['files that could not be read: 1'],
+        'rtstruct-bonjour': ['shared database'],
+        'rtstruct-no-frames': ['incomplete'], 'rtstruct-no-series': ['incomplete'], 'rtstruct-no-rois': ['incomplete'],
+        'rtstruct-no-contours': ['incomplete'], 'rtstruct-unknown-series': ['not in this database', 'Series Instance UID: 7.7'],
+        'told-complete': [], 'told-nowhere': ['No ROIs were generated', 'on no image of the series: 1'],
+        'told-unreadable': ['No ROIs were generated', 'existing ROIs could not be read: 1'], 'told-mixed': [],
+        'told-unsaved': ['No ROIs were generated', 'ROIs could not be saved: 1'],
+    }
+    archived = {name: list(archived_rois(records.get(name, {}))) for name in expected}
+    if archived['rtstruct-missing-image'] != archived['rtstruct']:
+        failures.append('rtstruct-missing-image: the images that can be read have %s' % archived['rtstruct-missing-image'])
+    for name in ('told-unsaved', 'told-unreadable'):
+        if any(event[0] in ('archive', 'add files') for event in records.get(name, {}).get('events', [])):
+            failures.append(f'{name}: the file of the image is written or indexed')
+    mixed = [roi['name'] for rois in archived_rois(records.get('told-mixed', {})).values() for roi in rois]
+    if mixed != ['Liver', 'Mine']:
+        failures.append(f'told-mixed: the image has {mixed}, not the ROI made and the one it had')
+    for name, parts in expected.items():
+        notices = [event[1] for event in records.get(name, {'events': [['notice', 'no record']]})['events'] if event[0] == 'notice']
+        if len(notices) != (1 if parts else 0) or any(part not in notices[0] for part in parts):
+            failures.append(f'{name}: the user is told {notices}, not {parts}')
+    for name in list(records):
+        if name.startswith('told-'):
+            del records[name]
+        elif 'events' in records[name]:
+            records[name]['events'] = [event for event in records[name]['events'] if event[0] != 'notice']
+
+
+def check_repeated(records, failures):
+    """What a structure set converted again leaves on the images: one ROI a
+    contour, and those the user drew."""
+    for form in ('over', 'over-brush'):
+        first = archived_rois(records.get(f'{form}-nothing', {}))
+        if len(first) < 3 or not any(roi['name'] == 'Marker' for rois in first.values() for roi in rois):
+            failures.append(f'{form}: the first conversion made {str(first)[:300]}')
+        for case, had, drawn in (('nothing', False, 0), ('former', True, 0), ('own', True, 0), ('drawn', True, 1)):
+            record = records.get(f'{form}-{case}', {})
+            if record.get('had ROIs') != had:
+                failures.append(f'{form}-{case}: the question asked before knew {record.get("had ROIs")}')
+            left = archived_rois(record)
+            for image, rois in first.items():
+                expected = len(rois) + (drawn if image == 'row ct1' else 0)
+                if left.get(image, [])[:len(rois)] != rois or len(left.get(image, [])) != expected:
+                    failures.append(f'{form}-{case}: {image} has {len(left.get(image, []))} ROIs, not {expected}')
+        mine = archived_rois(records.get(f'{form}-drawn', {})).get('row ct1', [{}])[-1]
+        if mine.get('name') != 'Liver' or len(mine.get('points', [])) != 3:
+            failures.append(f'{form}: the ROI the user drew is not the last one of its image: {mine}')
 
 
 if __name__ == '__main__':

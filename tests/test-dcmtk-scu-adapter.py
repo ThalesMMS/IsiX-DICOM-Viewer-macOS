@@ -12,6 +12,9 @@ The adapter's files are compiled here against the DCMTK, OpenSSL and OpenJPEG
 the Debug build installed (exit 2 without that build), with a driver that:
 - reads a DICOM file it wrote with DCMTK, its identity and transfer syntax,
   and writes a copy in another syntax;
+- writes a label map in RLE, as the application stores a mask, and takes it
+  through the conversion of a send: uncompressed it keeps every segment number,
+  and no lossy syntax is written for it, while the same pixels as a CT are;
 - provokes DCMTK errors: a file that is not DICOM, presentation contexts the
   caller could not fit (ASC_BADPRESENTATIONCONTEXTID, naming the step), an
   association asked of a port nobody listens on, a C-STORE on it and one on
@@ -57,12 +60,22 @@ DRIVER = r'''
 #include "IsiXDCMTKRetrieveLoops.hpp"
 #include "IsiXDCMTKMoveContext.hpp"
 #include <dcmtk/dcmdata/dctk.h>
+#include <dcmtk/dcmdata/dcrledrg.h>
+#include <dcmtk/dcmdata/dcrleerg.h>
+#include <dcmtk/dcmdata/dcrlerp.h>
+#include <dcmtk/dcmjpeg/djdecode.h>
+#include <dcmtk/dcmjpeg/djencode.h>
+#include <dcmtk/dcmjpls/djdecode.h>
+#include <dcmtk/dcmjpls/djencode.h>
+#include "HorosDICOMRepresentation.h"
 #include <dcmtk/dcmqrdb/dcmqrdba.h>
 #include <dcmtk/dcmqrdb/dcmqropt.h>
 #include <dcmtk/dcmqrdb/dcmqrdbs.h>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 extern "C" BOOL HorosDIMSEAssociationPDUIsValid(const unsigned char *, ptrdiff_t) noexcept { return YES; }
 OFCondition HorosDIMSEGetUser(T_ASC_Association*, T_ASC_PresentationContextID, T_DIMSE_C_GetRQ*, DcmDataset*,
@@ -70,7 +83,7 @@ OFCondition HorosDIMSEGetUser(T_ASC_Association*, T_ASC_PresentationContextID, T
     T_DIMSE_C_GetRSP*, DcmDataset**, DcmDataset**, IsiXDCMTKIncomingCallback, void*, id<IsiXDCMTKSCPDatabase>) { return EC_IllegalCall; }
 OFCondition HorosDIMSEMoveUser(T_ASC_Association*, T_ASC_PresentationContextID, T_DIMSE_C_MoveRQ*, DcmDataset*,
     DIMSE_MoveUserCallback, void*, T_DIMSE_BlockingMode, int, T_ASC_Network*, DIMSE_SubOpProviderCallback, void*,
-    T_DIMSE_C_MoveRSP*, DcmDataset**, DcmDataset**, OFBool) { return EC_IllegalCall; }
+    T_DIMSE_C_MoveRSP*, DcmDataset**, DcmDataset**, OFBool, NSUInteger (NS_NOESCAPE ^)(void), int) { return EC_IllegalCall; }
 
 @implementation HorosDIMSEPolicy
 + (NSInteger)rankAccepted:(NSString *)accepted original:(NSString *)original { return 0; }
@@ -138,6 +151,102 @@ static uint16_t move(Database &database, IsiXDCMTKMoveDestinationLookup lookup)
     return response.DimseStatus;
 }
 
+// Two frames of 64 by 64: background 0 and the segments 1 to 5, in RLE.
+static const int kSide = 64, kFrames = 2;
+
+static std::vector<Uint8> segmentNumbers()
+{
+    std::vector<Uint8> labels(kSide * kSide * kFrames, 0);
+    for (int f = 0; f < kFrames; f++)
+        for (int s = 1; s <= 5; s++)
+            for (int y = 11 * s - 6; y < 11 * s + 2; y++)
+                for (int x = 8 + f; x < 40 + s; x++)
+                    labels[(f * kSide + y) * kSide + x] = (Uint8)s;
+    return labels;
+}
+
+static bool writeLabels(const char *sopClass, const std::vector<Uint8> &labels, NSString *path)
+{
+    DcmFileFormat file;
+    DcmDataset *dataset = file.getDataset();
+    dataset->putAndInsertString(DCM_SOPClassUID, sopClass);
+    dataset->putAndInsertString(DCM_SOPInstanceUID, "1.2.826.0.1.3680043.8.498.1485.2");
+    dataset->putAndInsertString(DCM_PatientName, "ADAPTER^MASK");
+    dataset->putAndInsertUint16(DCM_Rows, kSide); dataset->putAndInsertUint16(DCM_Columns, kSide);
+    dataset->putAndInsertString(DCM_NumberOfFrames, std::to_string(kFrames).c_str());
+    dataset->putAndInsertUint16(DCM_BitsAllocated, 8); dataset->putAndInsertUint16(DCM_BitsStored, 8);
+    dataset->putAndInsertUint16(DCM_HighBit, 7); dataset->putAndInsertUint16(DCM_PixelRepresentation, 0);
+    dataset->putAndInsertUint16(DCM_SamplesPerPixel, 1);
+    dataset->putAndInsertString(DCM_PhotometricInterpretation, "MONOCHROME2");
+    dataset->putAndInsertUint8Array(DCM_PixelData, labels.data(), labels.size());
+    DcmRLERepresentationParameter rle;
+    return dataset->chooseRepresentation(EXS_RLELossless, &rle).good()
+        && file.saveFile(path.fileSystemRepresentation, EXS_RLELossless).good();
+}
+
+// Whether the file holds these values, read uncompressed.
+static bool holds(DcmDataset *dataset, const std::vector<Uint8> &labels)
+{
+    const Uint8 *pixels = NULL;
+    unsigned long count = 0;
+    return dataset->chooseRepresentation(EXS_LittleEndianExplicit, NULL).good()
+        && dataset->findAndGetUint8Array(DCM_PixelData, pixels, &count).good() && pixels && count == labels.size()
+        && memcmp(pixels, labels.data(), count) == 0;
+}
+
+static void checkLabelMaps(NSString *folder)
+{
+    DcmRLEEncoderRegistration::registerCodecs();
+    DcmRLEDecoderRegistration::registerCodecs();
+    DJEncoderRegistration::registerCodecs();
+    DJDecoderRegistration::registerCodecs();
+    DJLSEncoderRegistration::registerCodecs();
+    DJLSDecoderRegistration::registerCodecs();
+    HorosJPEG2000Registration::registerCodecs();
+
+    const std::vector<Uint8> labels = segmentNumbers();
+    NSString *mask = [folder stringByAppendingPathComponent:@"mask.dcm"], *ct = [folder stringByAppendingPathComponent:@"ct-rle.dcm"];
+    NSString *copy = [folder stringByAppendingPathComponent:@"mask-copy.dcm"];
+    check(writeLabels(UID_LabelMapSegmentationStorage, labels, mask) && writeLabels(UID_CTImageStorage, labels, ct),
+          "a label map and a CT of the same pixels are written in RLE");
+    IsiXDCMTKStoreFile *maskFile = [[IsiXDCMTKStoreFile alloc] initWithPath:mask error:NULL];
+    IsiXDCMTKStoreFile *ctFile = [[IsiXDCMTKStoreFile alloc] initWithPath:ct error:NULL];
+    check([maskFile.transferSyntax.uid isEqual:@UID_RLELosslessTransferSyntax], "the label map is read in RLE");
+
+    // What the send did: JPEG-LS at its best lossy quality.
+    DcmFileFormat lost;
+    lost.loadFile(mask.fileSystemRepresentation);
+    check(HorosChooseDICOMRepresentationThroughCodecs(lost.getDataset(), EXS_JPEGLSLossy, NULL, 1).good(), "the encoder itself takes a label map");
+    lost.getDataset()->removeAllButCurrentRepresentations();
+    check(!holds(lost.getDataset(), labels), "and changes its segment numbers");
+
+    struct { const char *uid; int quality; } lossy[] = {
+        {UID_JPEGLSLossyTransferSyntax, 1}, {UID_JPEGLSLossyTransferSyntax, 3}, {UID_JPEG2000TransferSyntax, 1},
+        {UID_JPEG2000TransferSyntax, 3}, {UID_JPEGProcess2_4TransferSyntax, 90}};
+    for (const auto &syntax : lossy) {
+        NSString *uid = @(syntax.uid);
+        NSString *name = [NSString stringWithFormat:@"%@ at %d", [IsiXDCMTKUIDs nameOfUID:uid], syntax.quality];
+        check(![maskFile writeCopyToPath:copy transferSyntax:uid quality:syntax.quality]
+              && ![[NSFileManager defaultManager] fileExistsAtPath:copy],
+              [name stringByAppendingString:@": no copy of a label map"].UTF8String);
+        check([ctFile writeCopyToPath:copy transferSyntax:uid quality:syntax.quality]
+              && [[[IsiXDCMTKStoreFile alloc] initWithPath:copy error:NULL].transferSyntax.uid isEqual:uid],
+              [name stringByAppendingString:@": the CT is recompressed"].UTF8String);
+        [[NSFileManager defaultManager] removeItemAtPath:copy error:NULL];
+    }
+    // The copy the send makes of a label map, for the uncompressed context.
+    DcmFileFormat sent;
+    check([maskFile writeCopyToPath:copy transferSyntax:@UID_LittleEndianExplicitTransferSyntax quality:0]
+          && sent.loadFile(copy.fileSystemRepresentation).good() && holds(sent.getDataset(), labels),
+          "uncompressed, the label map keeps every segment number");
+    // Without loss in a syntax that allows loss, as the listener answers a retrieve.
+    DcmFileFormat lossless;
+    lossless.loadFile(mask.fileSystemRepresentation);
+    check(HorosChooseDICOMRepresentation(lossless, EXS_JPEG2000, NULL, 0).good(), "JPEG 2000 at quality 0 takes a label map");
+    lossless.getDataset()->removeAllButCurrentRepresentations();
+    check(holds(lossless.getDataset(), labels), "and keeps every segment number");
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -159,6 +268,15 @@ int main(int argc, char **argv)
         check(written.saveFile(path.fileSystemRepresentation, EXS_LittleEndianExplicit).good(), "a test file is written");
 
         NSError *error = nil;
+        NSString *partial = [folder stringByAppendingPathComponent:@"partial.dcm"];
+        NSMutableData *data = [NSMutableData dataWithContentsOfFile:path];
+        check(data.length > 2, "the store source has a last sample");
+        if (data.length <= 2) return 1;
+        [data setLength:data.length - 2];
+        check([data writeToFile:partial atomically:NO], "the incomplete store source is written");
+        check([[IsiXDCMTKStoreFile alloc] initWithPath:partial error:&error] == nil && isCondition(error),
+              "a missing final sample prevents the SCU from preparing a C-STORE");
+        error = nil;
         IsiXDCMTKStoreFile *file = [[IsiXDCMTKStoreFile alloc] initWithPath:path error:&error];
         check(file && !error, "a DICOM file is read for a C-STORE");
         check([file.sopClassUID isEqual:@UID_CTImageStorage] && [file.sopInstanceUID isEqual:@"1.2.826.0.1.3680043.8.498.1485.1"],
@@ -171,11 +289,19 @@ int main(int argc, char **argv)
         IsiXDCMTKStoreFile *copied = [[IsiXDCMTKStoreFile alloc] initWithPath:copy error:NULL];
         check([copied.transferSyntax.uid isEqual:@UID_LittleEndianImplicitTransferSyntax], "in that syntax");
         check([file.transferSyntax.uid isEqual:@UID_LittleEndianExplicitTransferSyntax], "and the file read is left as it was");
-        check(![[IsiXDCMTKTransferSyntax alloc] initWithUID:@"1.2.3"].known && [[IsiXDCMTKTransferSyntax alloc] initWithDCMTKValue:EXS_JPEG2000].pixelDataCompressed,
+        // A copy that finds nowhere to go says why; one no codec makes does not.
+        NSString *reason = nil;
+        check(![file writeCopyToPath:[folder stringByAppendingPathComponent:@"gone/copy.dcm"] transferSyntax:@UID_LittleEndianImplicitTransferSyntax
+                             quality:0 notSaved:&reason] && [reason isEqual:@"No such file or directory"], "a copy with no folder says so");
+        check(![file writeCopyToPath:copy transferSyntax:@UID_MPEG4HighProfileLevel4_1TransferSyntax quality:0 notSaved:&reason] && !reason,
+              "a copy no codec makes is not taken for one the disk refused");
+        check(![[IsiXDCMTKTransferSyntax alloc] initWithUID:@"1.2.3"].known && [[IsiXDCMTKTransferSyntax alloc] initWithUID:@"1.2.840.10008.1.2.4.91"].pixelDataCompressed,
               "transfer syntaxes are told apart by UID and by DCMTK's value");
         check([IsiXDCMTKUIDs shortStorageSOPClasses].count > 50 && [[IsiXDCMTKUIDs modalityOfSOPClass:@UID_CTImageStorage] isEqual:@"CT"],
               "DCMTK's storage classes and modalities are given");
         check([IsiXDCMTKAssociation availableCipherSuites].count > 0, "DCMTK's TLS cipher suites are listed");
+
+        checkLabelMaps(folder);
 
         // A DCMTK error: a file that is not DICOM.
         NSString *notDICOM = [folder stringByAppendingPathComponent:@"not.dcm"];

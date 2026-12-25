@@ -28,6 +28,107 @@ import IsiXDatabase
         #expect(IdentifierListExport.identifiers(fromText: "").isEmpty)
     }
 
+    @Test func theFirstCSVFieldIsAnExactIdentifier() {
+        let ids = ["A,B", "A#B", "A\"B", "A #B", "#A", "A,\"#B", "É"]
+        let exported = StudyMetadataCSV.csv(fromRows: ids.map { [$0, "notes\r\nA\r\nmore, \"notes\""] })
+        #expect(IdentifierListExport.identifiers(fromText: "\u{FEFF}" + exported) == ids)
+        let mixed = " # ignore \"quotes\"\r\nA#B,notes\r\"A,B\",notes\nA#B\nA #B,notes\n\"A\"\"B\" # comment\nC  # note"
+        #expect(IdentifierListExport.identifiers(fromText: mixed) == ["A#B", "A,B", "A #B", "A\"B", "C"])
+    }
+
+    @Test func theEndOfARunCountsTheIdentifiersOfEachStatus() {
+        func row(_ identifier: String, _ status: IdentifierListExport.Status) -> [String] { IdentifierListExport.row(identifier: identifier, status: status) }
+        let run = IdentifierListExport.Summary(rows: [IdentifierListExport.header, row("A", .exported), row("B", .notFound), row("C", .failed),
+                                                      row("D", .exported), row("failed", .cancelled), row("F", .cancelled), row("G", .cancelled)])
+        #expect(IdentifierListExport.Status.allCases.map { run[$0] } == [2, 0, 1, 1, 3])
+        let preview = IdentifierListExport.Summary(rows: [IdentifierListExport.header, row("A", .dryRun), row("B", .notFound)])
+        #expect(IdentifierListExport.Status.allCases.map { preview[$0] } == [0, 1, 0, 1, 0])
+        #expect(IdentifierListExport.Status.allCases.allSatisfy { IdentifierListExport.Summary(rows: [IdentifierListExport.header])[$0] == 0 })
+    }
+
+    @Test func invalidCSVNeverSelectsAnIdentifierPrefix() {
+        for malformed in ["\"A,B", "\"A\"B,notes", "A\"B", "A,\"notes\r\nB", "\"A\"\"B", "\"A\"#B", "\"A\" #B,notes"] {
+            #expect(IdentifierListExport.identifiers(fromText: malformed).isEmpty)
+        }
+    }
+
+    @Test func eachPhysicalSourceHasOneCopyEvenWithRepeatedNamesAndFrames() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let destination = root.appendingPathComponent("out")
+        try files.createDirectory(at: destination, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        var inputs: [String?] = []
+        for part in ["one", "two", "three"] {
+            let folder = root.appendingPathComponent(part)
+            try files.createDirectory(at: folder, withIntermediateDirectories: false)
+            let url = folder.appendingPathComponent("image.dcm")
+            try Data((part == "two" ? "second" : "first").utf8).write(to: url)
+            inputs += Array(repeating: url.path, count: 4)
+        }
+        let patient = destination.appendingPathComponent("A")
+        var preview = IdentifierListExport.StudyFiles(directory: destination.path, identifier: "A", dryRun: true)
+        preview.add(paths: inputs, studyInstanceUID: "123", fallbackID: "")
+        #expect(preview.trouble.isEmpty)
+        #expect(!files.fileExists(atPath: patient.path))
+        #expect(preview.digest.fileCount == 3 && preview.digest.byteCount == 16)
+
+        let folder = patient.appendingPathComponent("123")
+        for order in [inputs, Array(inputs.reversed())] {
+            var run = IdentifierListExport.StudyFiles(directory: destination.path, identifier: "A", dryRun: false)
+            run.add(paths: order, studyInstanceUID: "123", fallbackID: "")
+            #expect(run.trouble.isEmpty)
+            #expect(run.digest.fileCount == 3 && run.digest.byteCount == 16)
+            #expect(run.digest.hexDigest == preview.digest.hexDigest)
+            let output = try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            let values = try output.map { try String(contentsOf: $0, encoding: .utf8) }
+            #expect(values.sorted() == ["first", "first", "second"])
+        }
+
+        let existing = folder.appendingPathComponent("image.dcm")
+        let other = Data("alien".utf8)
+        try other.write(to: existing)
+        var retry = IdentifierListExport.StudyFiles(directory: destination.path, identifier: "A", dryRun: false)
+        retry.add(paths: inputs, studyInstanceUID: "123", fallbackID: "")
+        #expect(retry.trouble.count == 1 && retry.trouble[0].contains("image.dcm"))
+        #expect(retry.digest.fileCount == 2 && retry.digest.byteCount == 11)
+        #expect(try Data(contentsOf: existing) == other)
+    }
+
+    @Test func distinctPatientAndStudyFoldersSurviveReexport() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let output = root.appendingPathComponent("out")
+        try files.createDirectory(at: output, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        let input = root.appendingPathComponent("image.dcm")
+        let identifiers = ["A-B", "AB", "aB", "A/B", "A%2FB", "..", String(repeating: "東京", count: 32)]
+        let studies = ["1.23", "12.3"]
+        for ids in [identifiers, Array(identifiers.reversed())] {
+            for id in ids {
+                var run = IdentifierListExport.StudyFiles(directory: output.path, identifier: id, dryRun: false)
+                for uid in studies {
+                    let source = root.appendingPathComponent(uid)
+                    try files.createDirectory(at: source, withIntermediateDirectories: true)
+                    let path = source.appendingPathComponent(input.lastPathComponent)
+                    try Data("\(id):\(uid)".utf8).write(to: path)
+                    run.add(paths: [path.path], studyInstanceUID: uid, fallbackID: "")
+                }
+                #expect(run.trouble.isEmpty)
+                #expect(run.digest.fileCount == 2)
+            }
+            let patients = try files.contentsOfDirectory(at: output, includingPropertiesForKeys: nil)
+            #expect(patients.count == identifiers.count)
+            #expect(patients.contains(where: { $0.lastPathComponent == "AB" }))
+            for patient in patients {
+                let folders = try files.contentsOfDirectory(at: patient, includingPropertiesForKeys: nil)
+                #expect(folders.count == 2)
+                let values = try folders.map { try String(contentsOf: $0.appendingPathComponent("image.dcm"), encoding: .utf8) }
+                #expect(identifiers.contains { id in values.sorted() == studies.map { "\(id):\($0)" } })
+            }
+        }
+    }
+
     @Test func aRowSaysAllOfItInTheHeadersOrder() {
         let row = IdentifierListExport.row(identifier: "MRN-1", status: "exported", names: ["A", "B"],
                                            studies: 2, files: 5, bytes: 1234, digest: "abc", detail: "")

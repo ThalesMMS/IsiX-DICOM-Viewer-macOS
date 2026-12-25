@@ -11,6 +11,7 @@ from pathlib import Path
 import struct
 import subprocess
 import tempfile
+import isix_modules
 
 root = Path(__file__).resolve().parents[1]
 EXPLICIT, IMPLICIT = '1.2.840.10008.1.2.1', '1.2.840.10008.1.2'
@@ -71,6 +72,7 @@ cases = {
                                   + zeros + struct.pack('<HHI', 0x6D00, 0x6800, 1711302656) + 'mhxx'.encode('utf-16-le'),
                                   64 + 8 + 8),
     'encapsulated-trailing': (fixture(EXPLICIT, encapsulated) + zeros, 64),
+    'multi-block-trailing': (fixture(EXPLICIT, element((0x7FE0, 0x10), 'OW', pixels * 32768)) + zeros, 64),
     'healthy': (fixture(EXPLICIT, native_explicit, icon()), None),
     'truncated-pixel-data': (fixture(EXPLICIT, element((0x7FE0, 0x10), 'OW', pixels, length=4096)), None),
     'open-fragments': (fixture(EXPLICIT, encapsulated[:-8]) + b'\x11' * 7, None),
@@ -99,7 +101,11 @@ for pair in expectations {
                  "\(name): the copy is not the file up to the end of Pixel Data")
     precondition(DICOMTrailingDataRepair.writeIntactCopy(ofFileAt: source, to: copy) == -1,
                  "\(name): an existing copy was overwritten")
+    let preserved = try Data(contentsOf: URL(fileURLWithPath: copy))
+    precondition(preserved == intact, "the existing copy changed")
 }
+let leftovers = try FileManager.default.contentsOfDirectory(atPath: directory).filter { $0.hasSuffix(".part") }
+precondition(leftovers.isEmpty, "partial copies left after failed publication")
 print("PASS: bytes after a complete Pixel Data are left out of a new copy; truncated, open, pixel-less and healthy files are not repaired")
 '''
 
@@ -111,7 +117,10 @@ with tempfile.TemporaryDirectory(prefix='horos-trailing-repair-') as directory:
         arguments.append(f'{name}={-1 if dropped is None else dropped}')
     (p/'main.swift').write_text(main)
     sources = [root/'Horos/Sources'/name for name in ['DICOMTriageMetadata.swift', 'DICOMTrailingDataRepair.swift']]
-    subprocess.run(['xcrun', 'swiftc', *map(str, sources), str(p/'main.swift'), '-o', str(p/'check')], check=True)
+    flags = isix_modules.module_flags('IsiXDatabase', p/'modules')
+    flags += [flag for flag in isix_modules.module_flags('IsiXDICOMFile', p/'modules') if flag not in flags]
+    subprocess.run(['xcrun', 'swiftc', *flags,
+                    *map(str, sources), str(p/'main.swift'), '-o', str(p/'check')], check=True)
     subprocess.run([str(p/'check'), str(p), *arguments], check=True)
 
     # DCMTK is what the import reads with: it must refuse the damaged files and
@@ -134,6 +143,6 @@ repair = source.find('DICOMTrailingDataRepair.writeIntactCopy(ofFileAt:')
 refusal = source.find('refusals.refuse(newFile ?? "")', repair)
 assert repair != -1 and refusal != -1 and source.rfind('curFile = DicomFile(newFile)', 0, repair) != -1, \
     'the import no longer tries the intact copy before refusing an unreadable file'
-assert 'source.hasPrefix(dataDirPath)' in source[repair:refusal], \
+assert 'DatabaseCopyRule.isManagedFile(source, in: dataDirPath)' in source[repair:refusal], \
     'a file imported in place must not be deleted after its intact copy is indexed'
 print('PASS: the import indexes the intact copy before it refuses an unreadable file')

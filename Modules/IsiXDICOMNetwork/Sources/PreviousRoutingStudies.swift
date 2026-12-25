@@ -45,17 +45,8 @@ public enum PreviousRoutingStudies {
     /// false when it already was within the interval, or cannot be recorded,
     /// in which case it is not queued.
     public static func reserve(study: String, node: DICOMNode, databasePath: String, now: Date = Date()) -> Bool {
-        guard !study.isEmpty, !databasePath.isEmpty,
-              let address = node[DICOMNode.Key.address]?.stringValue, !address.isEmpty,
-              let ae = node[DICOMNode.Key.aeTitle]?.stringValue, !ae.isEmpty else { return false }
-        let port = RoutingDestination.portText(of: node) ?? ""
-        guard let number = Int(port), (1...65535).contains(number) else { return false }
-        // Each component encoded apart, so punctuation in an AE or UID cannot alias another key.
-        let components = [study, address.lowercased(), String(number), ae]
-        guard let keyData = try? JSONEncoder().encode(components) else { return false }
-        let key = keyData.base64EncodedString()
-        let file = URL(fileURLWithPath: databasePath, isDirectory: true)
-            .appendingPathComponent("PreviousRoutingStudies.json")
+        guard !databasePath.isEmpty, let key = key(study: study, node: node) else { return false }
+        let file = record(databasePath: databasePath)
         lock.lock()
         defer { lock.unlock() }
         do {
@@ -73,5 +64,38 @@ public enum PreviousRoutingStudies {
             NSLog("Autorouting: unable to persist previous-study admission; prior study not queued")
             return false
         }
+    }
+
+    /// Forgets that `studies` were queued for `node`: the rule that reserved
+    /// them stopped before anything was queued.
+    static func release(studies: Set<String>, node: DICOMNode, databasePath: String) {
+        let keys = studies.compactMap { key(study: $0, node: node) }
+        guard !keys.isEmpty, !databasePath.isEmpty else { return }
+        let file = record(databasePath: databasePath)
+        lock.lock()
+        defer { lock.unlock() }
+        do {
+            var history = try JSONDecoder().decode([String: Date].self, from: Data(contentsOf: file))
+            for key in keys { history[key] = nil }
+            try JSONEncoder().encode(history).write(to: file, options: .atomic)
+        } catch {
+            NSLog("Autorouting: unable to forget previous-study admission; prior studies wait for it to expire")
+        }
+    }
+
+    private static func record(databasePath: String) -> URL {
+        URL(fileURLWithPath: databasePath, isDirectory: true).appendingPathComponent("PreviousRoutingStudies.json")
+    }
+
+    /// The key of `study` for `node`; nil when one of them cannot be told.
+    private static func key(study: String, node: DICOMNode) -> String? {
+        guard !study.isEmpty,
+              let address = node[DICOMNode.Key.address]?.stringValue, !address.isEmpty,
+              let ae = node[DICOMNode.Key.aeTitle]?.stringValue, !ae.isEmpty else { return nil }
+        let port = RoutingDestination.portText(of: node) ?? ""
+        guard let number = Int(port), (1...65535).contains(number) else { return nil }
+        // Each component encoded apart, so punctuation in an AE or UID cannot alias another key.
+        let components = [study, address.lowercased(), String(number), ae]
+        return try? JSONEncoder().encode(components).base64EncodedString()
     }
 }

@@ -49,7 +49,8 @@ import PDFKit
 // a JPEG of the frame shown. Everything the drop needs is captured when the
 // drag begins; the files are written on an activity thread to a staging
 // folder beside the destination, and moved into place only when everything
-// succeeded. The DICOM files are exported by DICOMFolderExport; the names and
+// succeeded. What the drop has to ask or tell the user, it does itself: the
+// Finder is told of a failure, and nothing says that it shows it. The DICOM files are exported by DICOMFolderExport; the names and
 // the rules are IsiXDatabase's BatchExportPlan and ExportStaging.
 
 /// `[item isDistant]` of an `id`: NO for nil.
@@ -69,9 +70,10 @@ nonisolated private func userCancelledError() -> NSError {
 }
 
 /// What a database drag captured when it began: the objects, the database
-/// they belong to and the export settings of that moment. The objects are
+/// they belong to, which may not be the one the browser shows, and the export settings of that moment. The objects are
 /// read again on a private-queue database of their own, never through these
-/// references; the database is only asked for that independent one.
+/// references; the database is only asked for that independent one and, when
+/// it is a shared one, for the files its server has.
 private struct DatabaseFilePromiseSnapshot: @unchecked Sendable {
     let database: DicomDatabase?
     let jpeg: Bool
@@ -81,6 +83,8 @@ private struct DatabaseFilePromiseSnapshot: @unchecked Sendable {
     let addDICOMDIR: Bool
     let encrypt: Bool
     let password: String
+    /// Shared with the other rows of the drag.
+    let decisions: DatabaseDragDecisions
 }
 
 /// A dragged report to render as a PDF once every image is written.
@@ -108,6 +112,21 @@ private final class DatabaseFilePromiseActivity: Thread {
 
     let browser: BrowserController
     let preferences: any PreferenceStore
+    /// Asks what to do with a protected export without a password, from the thread of the drop.
+    var askProtection: @Sendable () -> DatabaseDragDecisions.Protection = { onMainRunLoopSync { DragPasswordAlert().run() } }
+
+    /// The decisions of the last drag, while one of its promises lives.
+    private static weak var latestDecisions: DatabaseDragDecisions?
+
+    /// The decisions of the drag that begins now: AppKit asks for the promise
+    /// of each row during the same mouse event.
+    private static func decisionsOfCurrentDrag() -> DatabaseDragDecisions {
+        let event = NSApp.currentEvent?.timestamp
+        if let latest = latestDecisions, event != nil, latest.event == event { return latest }
+        let decisions = DatabaseDragDecisions(event: event)
+        latestDecisions = decisions
+        return decisions
+    }
 
     // The writer a database drag hands AppKit. Everything the drop will need is
     // captured here: object identifiers, the database, the export settings. The
@@ -116,10 +135,16 @@ private final class DatabaseFilePromiseActivity: Thread {
         var rootObjectIDs: [NSManagedObjectID] = []
         var xids: [String] = []
         var names: [String] = []
+        var database: DicomDatabase? = nil
         for item in items ?? [] {
             if isDistant(item) || ((xid(item) as NSString?)?.length ?? 0) == 0 { return nil }
             guard let managedObject = item as? NSManagedObject, !managedObject.isDeleted else { return nil }
             if !(item is DicomStudy) && !(item is DicomSeries) && !(item is DicomImage) { return nil }
+            // A search across the local databases lists rows of several: each
+            // row is a promise of its own, which reads one database.
+            let origin = FederatedStudySearch.database(of: managedObject, shown: browser.database)
+            if !rootObjectIDs.isEmpty && origin !== database { return nil }
+            database = origin
             rootObjectIDs.append(managedObject.objectID)
             xids.append(xid(item) ?? "")
             let name: String? = if let image = item as? DicomImage { image.series?.name }
@@ -129,12 +154,12 @@ private final class DatabaseFilePromiseActivity: Thread {
         if rootObjectIDs.isEmpty { return nil }
 
         let snapshot = DatabaseFilePromiseSnapshot(
-            database: browser.database, jpeg: jpeg, rootObjectIDs: rootObjectIDs,
+            database: database, jpeg: jpeg, rootObjectIDs: rootObjectIDs,
             folderTreeTag: browser.horos_folderTree?.selectedTag() ?? 0,
             compressionTag: browser.horos_compressionMatrix?.selectedTag() ?? 0,
             addDICOMDIR: preferences[ApplicationPreferences.addDICOMDIRForExport],
             encrypt: preferences[ApplicationPreferences.encryptsExport],
-            password: browser.passwordForExportEncryption ?? "")
+            password: browser.passwordForExportEncryption ?? "", decisions: Self.decisionsOfCurrentDrag())
 
         let promise = DatabaseFilePromise.folderPromise()
         promise.exportName = BatchExportPlan.exportName(itemNames: names, asJPEG: jpeg)
@@ -142,12 +167,15 @@ private final class DatabaseFilePromiseActivity: Thread {
             promise.objectXIDs = try? PropertyListSerialization.data(fromPropertyList: xids, format: .binary, options: 0)
             promise.extraTypes = BrowserController.databaseObjectXIDsPasteboardTypes() ?? []
         }
-        let browser = self.browser, preferences = self.preferences
+        let browser = self.browser, preferences = self.preferences, askProtection = self.askProtection
         promise.setWriter { url, completion in
             // A thread cancelled before it starts never runs; the guard still answers the drop.
             let completionGuard = PromiseCompletionGuard(completion: completion)
             let thread = DatabaseFilePromiseActivity {
-                Self.write(snapshot, to: url, browser: browser, preferences: preferences, completionGuard: completionGuard)
+                let error = Self.write(snapshot, to: url, browser: browser, preferences: preferences, askProtection: askProtection)
+                // The Finder first: it may be waiting while the alert is up.
+                completionGuard.fire(error: error)
+                if let error = error as NSError?, snapshot.decisions.shows(error) { DICOMFolderExport.presentError(error) }
             }
             thread.name = NSLocalizedString("Exporting...", comment: "")
             thread.supportsCancel = true
@@ -181,11 +209,27 @@ private final class DatabaseFilePromiseActivity: Thread {
     // The promise's worker, on its activity thread. Object identifiers are
     // resolved on an independent context; pixels and reports are written to a
     // staging directory on the destination's volume and moved into place only
-    // when everything succeeded.
+    // when everything succeeded. The error is the caller's to answer and show.
     nonisolated private static func write(_ snapshot: DatabaseFilePromiseSnapshot, to destination: URL, browser: BrowserController,
-                                          preferences: any PreferenceStore, completionGuard: PromiseCompletionGuard) {
+                                          preferences: any PreferenceStore,
+                                          askProtection: () -> DatabaseDragDecisions.Protection) -> Error? {
         autoreleasepool {
             let activityThread = Thread.current
+            // Asked before anything is read: no context's queue may be held while an alert is up.
+            var password: String? = nil
+            if !snapshot.jpeg {
+                do {
+                    password = try snapshot.decisions.password(encrypt: snapshot.encrypt, given: snapshot.password, asking: askProtection)
+                } catch {
+                    return error
+                }
+            }
+            // Before the context below, which reads the files and the rows as they are then:
+            // the ROIs of the open viewers and the reports are written as they are now.
+            if !snapshot.jpeg {
+                onMainRunLoopSync { ViewerROIAutosave.saveNow(studiesOf: snapshot.database?.objects(withIDs: snapshot.rootObjectIDs) ?? []) }
+            }
+            let reportsMade = snapshot.jpeg ? [] : archivingReports(of: snapshot, browser: browser)
             var resultError: Error? = nil
             var staging: URL? = nil
             var reportExports: [ReportFileExport] = []
@@ -228,6 +272,7 @@ private final class DatabaseFilePromiseActivity: Thread {
                             add([image])
                         }
                     }
+                    add(database?.objects(withIDs: reportsMade) ?? [])
                     if jpeg {
                         images = images.filter { image in
                             BatchExportPlan.includesInJPEGExport(imageStorage: image.isImageStorage()?.boolValue ?? false, reportSeries: BrowserController.isReportSeries(forFileExport: image.series))
@@ -235,6 +280,9 @@ private final class DatabaseFilePromiseActivity: Thread {
                     }
                     var paths: [String] = []
                     paths.reserveCapacity(images.count)
+                    // A file not here yet is asked of the main database: the
+                    // independent one has no address, port nor password.
+                    let server = snapshot.database as? RemoteDicomDatabase
                     if error == nil && images.isEmpty {
                         error = NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoSuchFileError, userInfo: [NSLocalizedDescriptionKey:
                             jpeg ? NSLocalizedString("The dragged selection contains no images or reports that can be exported.", comment: "") : NSLocalizedString("The dragged images are no longer available.", comment: "")])
@@ -242,15 +290,12 @@ private final class DatabaseFilePromiseActivity: Thread {
                     for image in images {
                         if error != nil { break }
                         if activityThread.isCancelled { error = userCancelledError(); break }
-                        let path = (database?.isLocal() ?? false) ? image.completePath() : (database as? RemoteDicomDatabase)?.cacheData(for: image, maxFiles: 50 /* BONJOURPACKETS */)
+                        let path = (database?.isLocal() ?? false) ? image.completePath() : server?.cacheData(for: image, maxFiles: 50 /* BONJOURPACKETS */)
                         guard let path, (path as NSString).length > 0, FileManager.default.fileExists(atPath: path) else {
                             error = NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoSuchFileError, userInfo: [NSLocalizedDescriptionKey: NSLocalizedString("A dragged image could not be read.", comment: "")])
                             break
                         }
                         paths.append(path)
-                    }
-                    if error == nil && !jpeg && snapshot.encrypt && snapshot.password.isEmpty {
-                        error = NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError, userInfo: [NSLocalizedDescriptionKey: NSLocalizedString("Use Export to DICOM Files to set an encryption password before exporting encrypted files.", comment: "")])
                     }
                     if error == nil {
                         do {
@@ -259,16 +304,17 @@ private final class DatabaseFilePromiseActivity: Thread {
                             error = stagingError
                         }
                     }
-                    if let staging {
+                    if let staging, let database {
                         if jpeg {
                             error = writeJPEGImages(images, paths: paths, wholeSeriesIDs: wholeSeriesIDs, directory: staging, reportExports: &reportExports, activityThread: activityThread)
                         } else {
-                            // The export core stays silent and reports its error in its result.
+                            // The export core stays silent and reports its error in its result. It reads
+                            // the rows where they were read here, not in the database the browser shows.
                             let request = DICOMFolderExportRequest(location: staging.path, files: paths, objects: images.map(\.objectID),
-                                                                   addDICOMDIR: snapshot.addDICOMDIR, encrypt: snapshot.encrypt, password: snapshot.password,
+                                                                   addDICOMDIR: snapshot.addDICOMDIR, encrypt: password != nil, password: password ?? "",
                                                                    folderNaming: nil, folderTreeTag: snapshot.folderTreeTag, compressionTag: snapshot.compressionTag,
                                                                    quietErrors: true)
-                            error = DICOMFolderExport(preferences: preferences).run(request, for: browser).error
+                            error = DICOMFolderExport(preferences: preferences).run(request, in: database).error
                             if error == nil && activityThread.isCancelled {
                                 error = userCancelledError()
                             }
@@ -301,7 +347,30 @@ private final class DatabaseFilePromiseActivity: Thread {
             if let staging {
                 ExportStaging.discard(staging: staging)
             }
-            completionGuard.fire(error: resultError)
+            return resultError
+        }
+    }
+
+    /// The report of each study that leaves, whole or by its series, is archived
+    /// as it is now, as before a send (StudyReports.archivingReports): the editor
+    /// may have saved it after the last check. Answers the SRs made for the studies
+    /// that had none and go whole. An image dragged alone takes nothing else along.
+    /// On the main thread, which may be waiting for no queue held here.
+    nonisolated private static func archivingReports(of snapshot: DatabaseFilePromiseSnapshot, browser: BrowserController) -> [NSManagedObjectID] {
+        onMainRunLoopSync {
+            var made: [NSManagedObjectID] = []
+            if let raised = HorosObjCException.caught({
+                let series = (snapshot.database?.objects(withIDs: snapshot.rootObjectIDs) ?? []).flatMap { object in
+                    if let study = object as? DicomStudy { return (browser.childrenArray(study, onlyImages: false) ?? []).compactMap { $0 as? DicomSeries } }
+                    return [object as? DicomSeries].compactMap { $0 }
+                }
+                // One image says which series leaves.
+                let images = series.compactMap { $0.images?.first as? DicomImage }
+                made = browser.reports.archivingReports(of: images).dropFirst(images.count).map(\.objectID)
+            }) {
+                NSLog("***** the reports of the dragged studies were not checked: %@", raised)
+            }
+            return made
         }
     }
 
@@ -349,12 +418,9 @@ private final class DatabaseFilePromiseActivity: Thread {
                     var error: Error? = nil
                     let frameID = expandFrames ? frame : (image.frameID?.intValue ?? 0)
                     let pix = DCMPix(path: paths[index], 0, 1, nil, frameID, image.series?.id?.intValue ?? 0, isBonjour: false, imageObj: image)
-                    // As Export to JPEG: the series' saved windowing, otherwise the DICOM defaults.
-                    let ww = image.series?.windowWidth?.floatValue ?? 0, wl = image.series?.windowLevel?.floatValue ?? 0
-                    if ww != 0 && ww != wl { pix?.checkImageAvailble(ww, wl) }
-                    else if let pix { pix.checkImageAvailble(pix.savedWW, pix.savedWL) }
+                    if let pix { SelectionMovieExport.applyKeptWindow(pix, of: image) }
                     var jpeg: Data? = nil
-                    if let pix, !pix.notAbleToLoadImage, let representations = pix.image()?.representations {
+                    if let pix, !pix.notAbleToLoadImage, let representations = pix.deliveredImage()?.representations {
                         jpeg = NSBitmapImageRep.representationOfImageReps(in: representations, using: .jpeg, properties: [.compressionFactor: 0.9])
                     }
                     if (jpeg?.count ?? 0) == 0 {
@@ -425,5 +491,49 @@ private final class DatabaseFilePromiseActivity: Thread {
             activityThread.progress = CGFloat(Double(startingProgress) + (1.0 - Double(startingProgress)) * Double(index + 1) / Double(reports.count))
         }
         return nil
+    }
+}
+
+/// The question after the drop of a protected export without a password: the
+/// password for this drag, no protection, or nothing at all. It says which
+/// protection a password gives, as the sheets of the exports do, and takes the
+/// same choice.
+@MainActor private final class DragPasswordAlert: NSObject, NSTextFieldDelegate {
+    private let alert = NSAlert()
+    private let field = NSSecureTextField()
+
+    override init() {
+        super.init()
+        alert.messageText = NSLocalizedString("Protect the dragged files with a password?", comment: "alert after a drop in the Finder")
+        alert.informativeText = NSLocalizedString("The export options ask for a ZIP file with a password. Type the password for this drag, which is not kept, or export the files without protection.", comment: "alert after a drop in the Finder")
+        let export = alert.addButton(withTitle: NSLocalizedString("Export with Password", comment: "button of the alert after a drop in the Finder"))
+        export.isEnabled = false
+        alert.addButton(withTitle: NSLocalizedString("Export without Protection", comment: "button of the alert after a drop in the Finder"))
+        // Escape is Cancel's, whatever language names it.
+        alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "")).keyEquivalent = "\u{1b}"
+        field.delegate = self
+        // The margin of 20 points the choice has at each side is that of a sheet; the alert has its own.
+        let choice = ZIPEncryptionChoice(width: 440)
+        choice.setFrameOrigin(NSPoint(x: -20, y: 0))
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: choice.frame.height + 28))
+        field.frame = NSRect(x: 0, y: choice.frame.height + 4, width: 400, height: 24)
+        accessory.addSubview(field)
+        accessory.addSubview(choice)
+        alert.accessoryView = accessory
+        alert.window.initialFirstResponder = field
+    }
+
+    func run() -> DatabaseDragDecisions.Protection {
+        // The Finder is in front after the drop.
+        NSApp.activate()
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return .password(field.stringValue)
+        case .alertSecondButtonReturn: return .unprotected
+        default: return .cancelled
+        }
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        alert.buttons.first?.isEnabled = !field.stringValue.isEmpty
     }
 }

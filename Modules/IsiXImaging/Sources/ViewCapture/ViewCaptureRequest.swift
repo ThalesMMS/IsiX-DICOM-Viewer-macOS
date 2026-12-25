@@ -112,15 +112,37 @@ public struct ViewCaptureRequest: Sendable, Equatable {
         allTiles && Self.isTiled(twoDViewer: twoDViewer, rows: rows, columns: columns)
     }
 
-    /// What each tile of the grid is asked: the same, never cropped, since
-    /// the tiles must be of one size.
+    /// Whether the picture lies in one plane of its source, that of the view it
+    /// is taken of. The tiles of a viewer side by side, or the views of several
+    /// viewers (`allViewers`), lie in none: such a picture has no position,
+    /// orientation, thickness or slice location.
+    public func liesInOnePlane(allViewers: Bool, twoDViewer: Bool, rows: Int, columns: Int) -> Bool {
+        !allViewers && !capturesTiles(twoDViewer: twoDViewer, rows: rows, columns: columns)
+    }
+
+    /// What each tile of the grid is asked: the same, never cropped: on the
+    /// screen the tiles are of one size.
     public var forTile: ViewCaptureRequest {
         var tile = self
         tile.allowSmartCropping = false
         return tile
     }
 
-    /// The grid of a tiled viewer, all its tiles the size of the first.
+    /// What each tile is asked again when their samples are not of one form,
+    /// grey ones beside colour ones, which one picture cannot hold: what the
+    /// screen shows, in RGB, the form every image has. The graphics are left
+    /// out where the pixels in memory, which have none, were asked for.
+    public var forTileInColour: ViewCaptureRequest {
+        var tile = forTile
+        tile.removeGraphical = removeGraphical || !screenCapture
+        tile.screenCapture = true
+        tile.force8bits = true
+        return tile
+    }
+
+    /// The grid of a tiled viewer: cells of one size, that of the largest tile
+    /// each way. On the screen the tiles are of one size; as kept in memory,
+    /// or rendered at full resolution, each has that of its own image.
     public struct TileGrid: Sendable, Equatable {
         public var columns: Int
         public var rows: Int
@@ -133,6 +155,11 @@ public struct ViewCaptureRequest: Sendable, Equatable {
         /// The tiles, in the order of the viewer's image views: row by row.
         public func index(column: Int, row: Int) -> Int {
             column + row * columns
+        }
+
+        /// The cell that holds every one of `tiles`.
+        public static func cell(holding tiles: [(width: Int, height: Int)]) -> (width: Int, height: Int) {
+            (tiles.map(\.width).max() ?? 0, tiles.map(\.height).max() ?? 0)
         }
 
         /// The picture of the whole grid.
@@ -234,10 +261,34 @@ public struct ViewCaptureRequest: Sendable, Equatable {
         return (size, origin)
     }
 
-    /// The factor of the 16-bit samples: the SUV of a PET image (`suvFactor`
-    /// times the image's `slope`), 1 for any other modality.
+    /// The factor of the 16-bit samples of a caller that is told of no other
+    /// (CaptureRaster.SampleScale), and that of the source of a PET image: its
+    /// SUV (`suvFactor` times the image's `slope`), 1 for any other modality.
     public static func sampleSlope(modality: String?, suvFactor: Float, slope: Float) -> Float {
         modality == "PT" ? suvFactor * slope : 1
+    }
+
+    /// What the scale of the 16-bit samples of a picture is chosen by, for a
+    /// caller that is told of it.
+    public enum SampleScaleRule: Sendable {
+        /// The scale of its source (`sampleSlope`), while it holds the values.
+        case source
+        /// The largest dose of the picture.
+        case dose
+        /// The extremes of the series, one scale for all its images.
+        case series
+    }
+
+    /// The rule for an image of `modality`. A PET whose values were
+    /// `calculated` (normalized by a ROI, divided or multiplied by another
+    /// series) no longer has those the scale of its file was made for: steps
+    /// of Bq/ml would write a ratio of 0.9 as 0.
+    public static func sampleScaleRule(modality: String?, calculated: Bool) -> SampleScaleRule {
+        switch modality {
+        case "PT": return calculated ? .series : .source
+        case "RTDOSE": return .dose
+        default: return .series
+        }
     }
 
     /// Whether the colour screen capture reads the frame inverted: the
@@ -270,14 +321,47 @@ public struct ViewCaptureRequest: Sendable, Equatable {
         return samplesPerPixel == 3 ? .square(side: Int(size)) : .notResized
     }
 
+    /// The picture a capture is reduced to, and the part of the capture it is
+    /// made from.
+    public struct ThumbnailGeometry: Sendable, Equatable {
+        /// The part, in pixels of the capture from its top left.
+        public let columns: Range<Int>, rows: Range<Int>
+        /// The picture made of it.
+        public let width: Int, height: Int
+        /// What the spacing of the capture is divided by.
+        public let rescale: Float
+
+        public var origin: NSPoint { NSPoint(x: columns.lowerBound, y: rows.lowerBound) }
+    }
+
     /// The geometry of the thumbnail of a `width` × `height` capture in a
-    /// secondary capture: where the square it is made from starts (its origin
-    /// in the view, from the top left) and the factor its spacing is divided by.
-    public static func thumbnailGeometry(width: Int, height: Int, size: Int32) -> (origin: NSPoint, rescale: Float) {
-        let square = CaptureRaster.centredSquare(width: width, height: height)
-        let rescale = Float(size) / Float(width > height ? height : width)
+    /// secondary capture: the square at its centre, `size` pixels a side.
+    ///
+    /// The square leaves out the sides of an image shown wider than the view is
+    /// high. With `image`, where the capture shows it, the part taken grows to
+    /// hold it whole, and `size` is the longer side of the picture. An image
+    /// that lies within the square is framed as without it.
+    public static func thumbnailGeometry(width: Int, height: Int, size: Int32, holding image: NSRect? = nil) -> ThumbnailGeometry {
         // An odd margin leaves the extra pixel on the right or bottom.
-        return (NSPoint(x: square.x, y: square.y), rescale)
+        let square = CaptureRaster.centredSquare(width: width, height: height)
+        let columns = side(square.x, square.side, holding: image.map { ($0.minX, $0.maxX) }, within: width)
+        let rows = side(square.y, square.side, holding: image.map { ($0.minY, $0.maxY) }, within: height)
+        let longest = max(columns.count, rows.count)
+        func reduced(_ side: Int) -> Int {
+            side == longest ? Int(size) : max(1, Int((Double(side) * Double(size) / Double(longest)).rounded()))
+        }
+        return ThumbnailGeometry(columns: columns, rows: rows, width: reduced(columns.count), height: reduced(rows.count),
+                                 rescale: Float(size) / Float(longest))
+    }
+
+    /// The `length` pixels from `start` of a side `limit` pixels long, or more
+    /// when the image passes them. Where it is comes in whole pixels, truncated
+    /// (CaptureRaster.smartCrop): one more is no part of it, and two may be missing.
+    private static func side(_ start: Int, _ length: Int, holding image: (from: CGFloat, to: CGFloat)?, within limit: Int) -> Range<Int> {
+        let square = start..<start + length
+        guard let image, image.to > image.from,
+              image.from < CGFloat(square.lowerBound - 1) || image.to > CGFloat(square.upperBound + 1) else { return square }
+        return max(0, min(square.lowerBound, Int(image.from)))..<min(limit, max(square.upperBound, Int(image.to) + 2))
     }
 
     // MARK: - Several viewers
@@ -298,6 +382,13 @@ public struct ViewCaptureRequest: Sendable, Equatable {
     /// views then has none.
     public static func spacingsDiffer(_ spacing: (x: Float, y: Float), _ other: (x: Float, y: Float)) -> Bool {
         abs(Double(spacing.x - other.x)) > 0.005 || abs(Double(spacing.y - other.y)) > 0.005
+    }
+
+    /// The spacing of a picture of several views, or tiles, of these spacings:
+    /// that of the first, and none, 0, when any differs from it.
+    public static func commonSpacing(_ spacings: [(x: Float, y: Float)]) -> (x: Float, y: Float) {
+        guard let first = spacings.first, !spacings.contains(where: { spacingsDiffer(first, $0) }) else { return (0, 0) }
+        return first
     }
 
     /// The order in which the windows of several viewers, by their frames on
@@ -347,6 +438,45 @@ public struct ViewCaptureRequest: Sendable, Equatable {
         bounds.size.width *= backingScale
         bounds.size.height *= backingScale
         return bounds
+    }
+
+    /// A viewer's view on its screen, as `capturedRect` takes it.
+    public struct ScreenView: Sendable {
+        public var bounds: NSRect
+        /// Where the bounds' origin is on screen.
+        public var origin: NSPoint
+        public var tiles: TileGrid?
+        /// The pixels per point of its window.
+        public var backingScale: CGFloat
+
+        public init(bounds: NSRect, origin: NSPoint, tiles: TileGrid?, backingScale: CGFloat) {
+            self.bounds = bounds
+            self.origin = origin
+            self.tiles = tiles
+            self.backingScale = backingScale
+        }
+    }
+
+    /// The rectangles of the views of several viewers in their one picture,
+    /// each of the pixels its view captures (`capturedRect`).
+    ///
+    /// Views on screens of different densities have no common pixels: placed by
+    /// their positions each at its own density, one covered another. They are
+    /// all placed at the greatest density, at which none reaches the next, and
+    /// a little further apart: closing the gaps (CaptureRaster.arrangeViewRects)
+    /// steps back up to two pixels, which must not be into another view.
+    public static func capturedRects(_ views: [ScreenView]) -> [NSRect] {
+        let rects = views.map {
+            capturedRect(viewBounds: $0.bounds, screenOrigin: $0.origin, tiles: $0.tiles, backingScale: $0.backingScale)
+        }
+        let densities = Set(views.map(\.backingScale).filter { $0 > 0 })
+        guard densities.count > 1, let greatest = densities.max() else { return rects }
+        let points = views.map { capturedRect(viewBounds: $0.bounds, screenOrigin: $0.origin, tiles: $0.tiles, backingScale: 1) }
+        let least = points.filter { !$0.isEmpty }.map { min($0.width, $0.height) }.min() ?? 1
+        let spread = greatest + 8 / least
+        return zip(points, rects).map { point, rect in
+            NSRect(x: (point.minX * spread).rounded(), y: (point.minY * spread).rounded(), width: rect.width, height: rect.height)
+        }
     }
 
     // MARK: - Secondary capture

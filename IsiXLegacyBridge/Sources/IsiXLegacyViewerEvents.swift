@@ -99,6 +99,36 @@ extension IsiXLegacyROIState {
     @objc var hostPhase: Int { roi?.phase ?? -1 }
 }
 
+/// Says when ROIs read from the application have to be read again. While the
+/// plugin runs, in one turn of the main run loop, the application changes none
+/// without telling; later it may have, and not every change is told of.
+@MainActor
+@objc final class IsiXLegacyROIChanges: NSObject {
+    private static var count = 0
+    private static var isWatching = false
+
+    /// A number that stays the same while the ROIs read are those of the application.
+    @objc nonisolated static func current() -> Int {
+        IsiXLegacyOnMain {
+            if !isWatching {
+                isWatching = true
+                // Whatever the run loop does next, a modal session of the plugin included, ends the turn.
+                let end = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.allActivities.rawValue, false, 0) { _, _ in
+                    MainActor.assumeIsolated {
+                        isWatching = false
+                        count += 1
+                    }
+                }
+                CFRunLoopAddObserver(CFRunLoopGetMain(), end, .commonModes)
+            }
+            return count
+        }
+    }
+
+    /// The application told of a change.
+    static func note() { count += 1 }
+}
+
 @MainActor
 @objc final class IsiXLegacyViewerEvents: NSObject {
     static let shared = IsiXLegacyViewerEvents()
@@ -219,6 +249,7 @@ extension IsiXLegacyROIState {
             if !pendingSlices.contains(id) { pendingSlices.append(id) }
             scheduleDelivery()
         case .roiChanged(let id, let roi, let change):
+            IsiXLegacyROIChanges.note()
             guard !observed.isDisjoint(with: Name.roiNames) else { return }
             if let last = pendingROIs.last, last.0 == id, last.1 == roi, last.2 == change { return }
             pendingROIs.append((id, roi, change))

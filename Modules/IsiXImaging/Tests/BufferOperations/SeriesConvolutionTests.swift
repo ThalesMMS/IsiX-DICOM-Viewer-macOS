@@ -197,6 +197,41 @@ private let kernels: [(weights: [Float], normalization: Float, size: Int)] = [
     #expect(window != original)
 }
 
+@Test func fractionalColourConvolutionPreservesChannels() throws {
+    let width = 9, height = 8
+    let source = (0..<(width * height * 4)).map { UInt8(truncatingIfNeeded: 11 + 37 * $0 + $0 / 4) }
+
+    func filtered(_ kernel: ConvolutionKernelBook.Kernel) throws -> [UInt8] {
+        let filter = ImageConvolution(weights: kernel.weights, size: kernel.size, normalization: kernel.normalization)
+        let output = try #require(source.withUnsafeBytes { filter.filtered(argb: $0.baseAddress!, width: width, height: height) })
+        defer { free(output) }
+        return Array(UnsafeRawBufferPointer(start: output, count: source.count))
+    }
+
+    // Identity, horizontal mean, a fractional divisor alone and a signed 5 × 5 filter.
+    for (size, taps, divisor, scale) in [
+        (3, [4: 1], 1, Float(0.5)), (3, [3: 1, 5: 1], 2, 0.5),
+        (3, [4: 2], 3, 0.5), (5, [1: -1, 12: 6, 23: 2], 7, 0.125)
+    ] {
+        let weights = (0..<(size * size)).map { Float(taps[$0] ?? 0) }
+        let integral = ConvolutionKernelBook.Kernel(size: size, normalization: Float(divisor), weights: weights)
+        let fractional = ConvolutionKernelBook.Kernel(size: size, normalization: Float(divisor) * scale,
+                                                      weights: weights.map { $0 * scale })
+        let control = try filtered(integral)
+        let preview = try filtered(fractional)
+        #expect(preview == control)
+        if divisor == 1 { #expect(preview == source) }
+        #expect(stride(from: 0, to: source.count, by: 4).allSatisfy { preview[$0] == source[$0] })
+        var volume = source + source
+        let done = volume.withUnsafeMutableBytes {
+            SeriesConvolution(workers: 2).filterVolume($0.baseAddress!, byteCount: $0.count, width: width, height: height,
+                                                        depth: 2, kernel: fractional, colour: true)
+        }
+        #expect(done)
+        #expect(volume == control + control)
+    }
+}
+
 /// A volume shorter than its slices is left as it is.
 @Test func filterVolumeRefusesAShortVolume() {
     let original = volume(width: 4, height: 4, depth: 3, seed: 3)

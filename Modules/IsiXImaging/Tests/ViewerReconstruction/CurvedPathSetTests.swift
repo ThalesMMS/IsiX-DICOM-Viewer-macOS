@@ -68,6 +68,123 @@ struct CurvedPathSetTests {
         #expect(file != former && CurvedPathSet(fileData: file, defaultName: "Path") == named)
     }
 
+    @Test func aFileThatReplacesThePathsNamesThoseItDoesNotHave() throws {
+        var set = CurvedPathSet()
+        var saved = CurvedPathSet()
+        saved.store(archive("saved"), defaultName: "Path")
+        // Nothing, or one path that was given no name: an undo brings it back, and there is no name to ask about.
+        #expect(set.names(missingFrom: saved, defaultName: "Path").isEmpty)
+        set.store(archive("drawn"), defaultName: "Path")
+        #expect(set.names(missingFrom: CurvedPathSet(entries: [.init(name: "RCA", path: archive("rca"))], selected: 0), defaultName: "Path").isEmpty)
+        // Three vessels over a file of one: the two it does not have are named, in their order.
+        for name in ["LAD", "LCx"] { set.add(name: name, path: archive(name), fallback: "Path") }
+        #expect(set.names(missingFrom: saved, defaultName: "Path") == ["LAD", "LCx"])
+        #expect(set.names(missingFrom: set, defaultName: "Path").isEmpty)
+        var alone = set
+        alone.remove(0)
+        alone.remove(1)
+        #expect(alone.names(missingFrom: saved, defaultName: "Path") == ["LAD"])
+        // What an undo keeps is the set itself: names, the one shown and every archive.
+        let kept = set
+        set = saved
+        #expect(set != kept)
+        set = kept
+        #expect(set.names == ["Path", "LAD", "LCx"] && set.selected == 2 && set.entries[1].path == archive("LAD"))
+    }
+
+    @Test func theSameSetIsToldWithoutTheArchiveOfThePathShown() {
+        var set = CurvedPathSet()
+        for name in ["LAD", "RCA"] { if set.entries.isEmpty { set.store(archive(name), defaultName: name) } else { set.add(name: name, path: archive(name), fallback: "Path") } }
+        var other = set
+        other.store(archive("RCA, archived again"), defaultName: "Path")
+        #expect(set.hasSameOthers(as: other))
+        other.select(0)
+        #expect(!set.hasSameOthers(as: other))
+        other.store(archive("LAD, moved"), defaultName: "Path")
+        other.select(1)
+        #expect(!set.hasSameOthers(as: other))
+        var renamed = set
+        renamed.rename(0, to: "LM", fallback: "Path")
+        #expect(!set.hasSameOthers(as: renamed) && !set.hasSameOthers(as: CurvedPathSet()))
+    }
+
+    /// LAD, LCx and RCA as a file kept them, `shown` on the screen.
+    private func threeVessels(shown: Int) -> CurvedPathSet {
+        CurvedPathSet(entries: ["LAD", "LCx", "RCA"].map { .init(name: $0, path: archive($0)) }, selected: shown)
+    }
+
+    private func written(_ set: CurvedPathSet) throws -> CurvedPathSet {
+        CurvedPathSet(fileData: try #require(set.fileData(defaultName: "Path")), defaultName: "Path")
+    }
+
+    @Test func aPathBegunFromNewPointsLeavesTheNamedOnesAlone() throws {
+        let kept = threeVessels(shown: 0)
+        var set = kept
+        set.beginPath(archive("empty"), defaultName: "Path")
+        #expect(set.names == ["LAD", "LCx", "RCA", "LM"] && set.current?.name == "LM")
+        // Closed with no point marked, its empty path stored or not: the file is the one read, with the path shown before.
+        #expect(try written(set) == kept)
+        set.store(archive("empty, thicker"), isEmpty: true, defaultName: "Path")
+        #expect(try written(set) == kept)
+        #expect(set.names(missingFrom: kept, defaultName: "Path").isEmpty)
+
+        // Another path chosen before a point is marked: none of the others changed, and the file has no empty path.
+        var chosen = set
+        chosen.select(1)
+        chosen.store(archive("LCx, moved"), defaultName: "Path")
+        #expect(try written(chosen).entries.map(\.path) == [archive("LAD"), archive("LCx, moved"), archive("RCA")])
+        #expect(try written(chosen).current?.name == "LCx")
+        // Begun again, it is the same one, and LCx is the path shown before it now.
+        chosen.beginPath(archive("empty"), defaultName: "Path")
+        #expect(chosen.names == ["LAD", "LCx", "RCA", "LM"] && chosen.current?.name == "LM")
+        chosen.rename(1, to: "OM1", fallback: "Path")
+        #expect(try written(chosen).current?.name == "OM1")
+
+        // New Path before a point is marked takes its place, and the name asked.
+        var named = set
+        #expect(named.add(name: "LM", path: archive("lm"), fallback: "Path") == "LM")
+        #expect(named.names == ["LAD", "LCx", "RCA", "LM"])
+        #expect(try written(named) == named)
+
+        // Marked, it is a path as the others, also once emptied; the next one begun has a name of its own.
+        set.store(archive("traced"), defaultName: "Path")
+        #expect(try written(set).entries == kept.entries + [.init(name: "LM", path: archive("traced"))])
+        set.beginPath(archive("empty"), defaultName: "Path")
+        #expect(set.names == ["LAD", "LCx", "RCA", "LM", "Path 5"])
+        #expect(try written(set).current?.name == "LM")
+        set.select(3)
+        set.store(archive("empty"), isEmpty: true, defaultName: "Path")
+        #expect(try written(set).entries.last?.path == archive("empty"))
+    }
+
+    @Test func theOnePathWithoutANameStaysUntilANewOneIsMarked() throws {
+        var set = CurvedPathSet()
+        set.beginPath(archive("empty"), defaultName: "Path")
+        #expect(set.entries.isEmpty)
+        set.store(archive("saved"), defaultName: "Path")
+        set.beginPath(archive("empty"), defaultName: "Path")
+        #expect(set.names == ["Path"])
+        set.store(archive("empty"), isEmpty: true, defaultName: "Path")
+        #expect(set.fileData(defaultName: "Path") == archive("saved"))
+        // Also when another path is added before a point is marked.
+        var added = set
+        added.add(name: "LM", path: archive("lm"), fallback: "Path")
+        #expect(added.entries.map(\.path) == [archive("saved"), archive("lm")])
+        // Shown again, its points deleted by the user go.
+        added.select(0)
+        added.store(archive("empty"), isEmpty: true, defaultName: "Path")
+        #expect(added.entries[0].path == archive("empty"))
+        // A new one marked takes its place, as one window with one path always did.
+        set.store(archive("traced"), defaultName: "Path")
+        #expect(set.fileData(defaultName: "Path") == archive("traced"))
+        // One path with a name of its own is not replaced.
+        var alone = CurvedPathSet(entries: [.init(name: "RCA", path: archive("rca"))], selected: 0)
+        alone.beginPath(archive("empty"), defaultName: "Path")
+        #expect(alone.names == ["RCA", "LM"])
+        alone.store(archive("traced"), defaultName: "Path")
+        #expect(try written(alone).entries.map(\.path) == [archive("rca"), archive("traced")])
+    }
+
     @Test func theTubeKeepsTheVoxelsNearThePathsAndNoOthers() throws {
         // 40 x 40 x 30 voxels of 0.5 mm, its axes turned: columns along y, rows along -x.
         let grid = VesselTube.Grid(width: 40, height: 40, depth: 30, origin: SIMD3(10, -5, 2),

@@ -560,6 +560,8 @@ def swift_class_pieces():
     suv = (sources / 'DCMPix+SUV.swift').read_text(encoding='utf-8')
     loading = (sources / 'DCMPix+Loading.swift').read_text(encoding='utf-8')
     empty = between(pix, '        guard let fresh = sendInit() else { return nil }\n', '        return fresh\n').split('\n', 1)[1]
+    # Not part of the reading: it goes through the shutter properties of the class.
+    attributes = attributes.replace(between(attributes, '    @nonobjc final func removeShutter() {', '\n    }\n', include_end=True), '')
     settle = loading.index('ImagePlaneGeometryFunctions.settlePixelSpacing(')
     methods = (between(attributes, 'extension DCMPix {\n', '\nextension DCMObject {')[len('extension DCMPix {\n'):]
                .rsplit('\n}\n', 1)[0] + '\n'
@@ -568,16 +570,19 @@ def swift_class_pieces():
                + between(pix, '    final func horos_olderShutterFieldsFollow() {', '\n    }\n', include_end=True)
                + between(pix, '    final func horos_olderImageFieldsFollow() {', '\n    }\n', include_end=True)
                + between(geometry, '    public dynamic func setOrientationDouble(', '\n    }\n', include_end=True)
+               + between(suv, '    @nonobjc final var suvDecayTime: Date? {', '\n    }\n', include_end=True)
                + between(suv, '    final func correctTotalDose() {', '\n    }\n', include_end=True)
                + '    func computeTotalDoseCorrected() { correctTotalDose() }\n'
                + '    func harnessEmpty(_ fresh: DCMPix) {\n' + empty + '    }\n'
                + '    func harnessSettle() {\n        ' + loading[settle:loading.index(')', loading.index('magnification:', settle)) + 1]
                + '\n    }\n')
-    used = set(re.findall(r'\bhoros_\w+', methods + SWIFT_ATTRIBUTE_PROGRAM))
+    # The reader uses both legacy ivars and Swift-only stored properties.
+    used = set(re.findall(r'\b\w+', methods + SWIFT_ATTRIBUTE_PROGRAM))
     # The arrays inside the object, which horos_arrays points into: the lines that declare them.
     used |= {'horos_orientationArray', 'horos_referenceCoordinatesArray', 'horos_oRows', 'horos_oBits', 'horos_oOrigin'}
+    field = re.compile(r'\s*(?:@nonobjc )?final (?:unowned\(unsafe\) )?(?:var|let) (\w+)\b')
     storage = ''.join(line + '\n' for line in pix.splitlines()
-                      if (m := re.match(r'\s*final (?:unowned\(unsafe\) )?(?:var|let) (horos_\w+)\b', line)) and m.group(1) in used)
+                      if (m := field.match(line)) and m.group(1) in used and not line.rstrip().endswith('{'))
     return {
         'ARRAYS': between(pix, 'struct DCMPixArrays {', '\n}\n', include_end=True),
         'SOURCE': stand_in_source(attributes),
@@ -714,6 +719,18 @@ METHODS
                              NSNumber(value: a.overlayBitPosition[i]), a.overlayData[i] != nil ? bitmap : "none"])
         }
         d["overlays"] = overlays
+        // The layer laid over the image is where the planes shown are set. The
+        // Objective-C drew it in the pixels: a difference shows as a field it has not.
+        var set = Set<Int>()
+        for i in 0..<16 where a.overlayOn[i] {
+            guard let data = a.overlayData[i] else { continue }
+            for p in 0..<max(Int(a.overlayRows[i]) * Int(a.overlayColumns[i]), 0) where data[p] != 0 {
+                let x = p % Int(a.overlayColumns[i]) + Int(a.overlayOrigin[2 * i]), y = p / Int(a.overlayColumns[i]) + Int(a.overlayOrigin[2 * i + 1])
+                if x >= 0, x < horos_width, y >= 0, y < horos_height { set.insert(y * horos_width + x) }
+            }
+        }
+        let laid = overlayLayer.map { layer in Set(layer.labels.indices.filter { layer.labels[$0] != 0 }) } ?? []
+        if laid != set { d["overlayLayer"] = "\(laid.count) pixels, not the \(set.count) of the planes" }
         return d
     }
 }

@@ -194,8 +194,17 @@ class HorosSceneView: VTKView {
     }
 
     override func setFrameSize(_ newSize: NSSize) {
+        let resized = newSize != frame.size
         super.setFrameSize(newSize)
         prepareRenderWindow()
+        // The layers stretch the last frame over the new size until another is
+        // drawn: at once, or at the end of a drag of the size.
+        if resized && !inLiveResize { needsDisplay = true }
+    }
+
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        needsDisplay = true
     }
 
     override func viewDidMoveToWindow() {
@@ -237,6 +246,14 @@ class HorosSceneView: VTKView {
         if was != (mode != .off) { horosStereoDidChange(mode != .off) }
         prepareRenderWindow()
         needsDisplay = true
+    }
+
+    /// The window of the view closes: the two screens that show its content go
+    /// with it, and with them what kept this view alive.
+    func horosLeaveScreensAsWindowCloses() {
+        guard horosStereoMode() == StereoMode.twoScreens.rawValue else { return }
+        stereo?.windowCloses = true
+        horosSetStereoMode(StereoMode.off.rawValue)
     }
 
     /// The Stereo menu's mode in effect; two screens fall back to one on one screen.
@@ -376,21 +393,24 @@ class HorosSceneView: VTKView {
     /// Copies the small logo's pixels that are not black into the bottom right
     /// of `rgb`, ten pixels from the right edge, as the 3D exports carry it.
     static func stampLogo(on rgb: UnsafeMutablePointer<UInt8>, width: Int, height: Int, rowBytes: Int) {
-        guard let logo = NSImage(named: "SmallLogo.tif"), let tiff = logo.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff), let source = rep.bitmapData else { return }
-        for i in 0..<rep.pixelsHigh {
-            var src = source + i * rep.bytesPerRow
-            var dst = rgb + (height - rep.pixelsHigh + i) * rowBytes + ((width - 10) * 3 - rep.bytesPerRow)
-            var x = rep.bytesPerRow / 3
-            while x > 0 {
-                x -= 1
-                if src[0] != 0 || src[1] != 0 || src[2] != 0 {
-                    dst[0] = src[0]
-                    dst[1] = src[1]
-                    dst[2] = src[2]
-                }
-                dst += 3
-                src += 3
+        guard width > 10, height > 0, width <= rowBytes / 3, height <= Int.max / rowBytes,
+              let logo = NSImage(named: "SmallLogo.tif"), let tiff = logo.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff) else { return }
+        // The TIFF may store three samples in a four-byte pixel, with
+        // additional padding at the end of a row. Read it in pixel space.
+        let rows = min(rep.pixelsHigh, height)
+        let columns = min(rep.pixelsWide, width - 10)
+        for y in 0..<rows {
+            let start = (height - rows + y) * rowBytes + (width - 10 - columns) * 3
+            for x in 0..<columns {
+                guard let color = rep.colorAt(x: rep.pixelsWide - columns + x,
+                                              y: rep.pixelsHigh - rows + y)?.usingColorSpace(.sRGB),
+                      color.alphaComponent > 0,
+                      color.redComponent != 0 || color.greenComponent != 0 || color.blueComponent != 0 else { continue }
+                let pixel = rgb + start + x * 3
+                pixel[0] = UInt8(clamping: Int((color.redComponent * 255).rounded()))
+                pixel[1] = UInt8(clamping: Int((color.greenComponent * 255).rounded()))
+                pixel[2] = UInt8(clamping: Int((color.blueComponent * 255).rounded()))
             }
         }
     }
@@ -406,7 +426,7 @@ class HorosSceneView: VTKView {
                                          bytesPerRow: width * bpp * spp / 8, bitsPerPixel: bpp * spp),
               let bitmap = rep.bitmapData else { return image }
         memcpy(bitmap, rgb, height * width * bpp * spp / 8)
-        if logo { stampLogo(on: bitmap, width: width, height: height, rowBytes: rep.bytesPerRow) }
+        if logo && spp == 3 && bpp == 8 { stampLogo(on: bitmap, width: width, height: height, rowBytes: rep.bytesPerRow) }
         image.addRepresentation(rep)
         return image
     }

@@ -45,7 +45,7 @@ txt_record = root / 'Modules/IsiXDICOMNetwork/Sources/SharedDatabaseBonjour.swif
 record_text = txt_record.read_text()
 assert 'NSString(data: data, encoding: String.Encoding.utf8.rawValue)' in record_text, 'Bonjour TXT record: decoder bounded by its Data is missing'
 assert 'String(cString:' not in record_text and 'CChar' not in record_text, 'Bonjour TXT record: an unbounded C string decoder came back'
-remote = (root / 'Horos/Sources/RemoteDicomDatabase.swift').read_text()
+remote = (root / 'Horos/Sources/RemoteDicomDatabase+DICOMSend.swift').read_text()
 encoder = re.search(r'let data = message\.flatMap \{ (.*?) \}', remote)[1]
 # The workspace state of a DICOM SR menu item, encoded for the study: ApplicationMenus.
 application = (root / 'Horos/Sources/ApplicationMenus.swift').read_text()

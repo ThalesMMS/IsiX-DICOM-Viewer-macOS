@@ -172,6 +172,12 @@ public enum PreviewAnimation {
         case frame(Int, of: Int)
     }
 
+    /// A single database row may stand for a whole multiframe file. Once
+    /// frames have individual rows, count each row exactly once.
+    public static func frameCount(images: Int, firstImageFrames: () -> Any?) -> Int {
+        images == 1 ? max(Int(objcInt(firstImageFrames())), 1) : images
+    }
+
     /// What the slider at `position` shows of `images` images, nil when it
     /// shows nothing: no image, or a position past the images.
     /// `firstImageFrames` is the number of frames of the first image, asked
@@ -181,9 +187,21 @@ public enum PreviewAnimation {
     /// neither one image nor several frames, so it was not shown.
     public static func sliderFrame(images: Int, firstImageFrames: () -> Any?, position: Int) -> SliderFrame? {
         guard images > 0 else { return nil }
-        let frames = images > 1 ? 1 : max(Int(objcInt(firstImageFrames())), 1)
-        if frames > 1 { return .frame(position, of: frames) }
+        if images == 1 {
+            let frames = frameCount(images: images, firstImageFrames: firstImageFrames)
+            if frames > 1 { return .frame(position, of: frames) }
+        }
         return position >= 0 && position < images ? .image(position) : nil
+    }
+
+    /// The slider's position for the image and the frame it showed before
+    /// `images`, by their identifiers, were listed again; nil when it is not
+    /// one of them. The frames are those of the only image, as in `sliderFrame`.
+    public static func position<ID: Equatable>(of image: ID, frame: Int, among images: [ID?], firstImageFrames: () -> Any?) -> Int? {
+        guard let index = images.firstIndex(of: image) else { return nil }
+        let frames = images.count > 1 ? 1 : Int(objcInt(firstImageFrames()))
+        guard frames > 1 else { return index }
+        return (0..<frames).contains(frame) ? frame : nil
     }
 
     public enum SliderChange: Equatable, Sendable {
@@ -315,10 +333,10 @@ public protocol BrowserMenuFacts {
     func mainWindowIsViewer() -> Bool
     /// The COMMENTSAUTOFILL default.
     func commentsAutoFill() -> Bool
-    /// The images of the selection with ROIs, with ROIs or key images, key images.
-    func roiImageCount() -> Int
-    func roisAndKeyImageCount() -> Int
-    func keyImageCount() -> Int
+    /// Whether the selection has an image with ROIs, one with ROIs or a key image, a key image.
+    func hasROIImages() -> Bool
+    func hasROIsOrKeyImages() -> Bool
+    func hasKeyImages() -> Bool
     /// The menu item is the thumbnails' menu's.
     func isThumbnailMenuItem() -> Bool
     /// Some file of the selection (of the thumbnails, or of the list) is outside
@@ -326,7 +344,6 @@ public protocol BrowserMenuFacts {
     func selectionHasLinkedFiles(fromThumbnails: Bool) -> Bool
     /// The first responder is the thumbnails, the list, the history; the item
     /// is in the list's menu.
-    func firstResponderIsThumbnails() -> Bool
     func isListMenuItem() -> Bool
     func firstResponderIsList() -> Bool
     func firstResponderIsHistory() -> Bool
@@ -386,8 +403,8 @@ public enum BrowserMenuValidation {
         }
     }
 
-    /// The commands of a local database only.
-    static func needsLocalDatabase(_ action: String) -> Bool {
+    /// The commands of a local database only, in the menus and the toolbar.
+    public static func needsLocalDatabase(_ action: String) -> Bool {
         switch action {
         case "deleteAlbum:", "addAlbum:", "addSmartAlbum:", "addAlbums:", "defaultAlbums:",
              "selectFilesAndFoldersToAdd:", "addURLToDatabase:", "importRawData:", "importSurgicalProcedureLog:",
@@ -424,21 +441,21 @@ public enum BrowserMenuValidation {
         } else if action == "viewerDICOMROIsImages:" {
             if containsDistantStudy { return Answer(enabled: false) }
             if facts.databaseIsLocal() {
-                if facts.selectedCount() < 10 && facts.roiImageCount() == 0 { return Answer(enabled: false) }
+                if facts.selectedCount() < 10 && !facts.hasROIImages() { return Answer(enabled: false) }
             } else {
                 return Answer(enabled: true)
             }
         } else if action == "viewerKeyImagesAndROIsImages:" || action == "exportROIAndKeyImagesAsDICOMSeries:" {
             if containsDistantStudy { return Answer(enabled: false) }
             if facts.databaseIsLocal() {
-                if facts.selectedCount() < 10 && facts.roisAndKeyImageCount() == 0 { return Answer(enabled: false) }
+                if facts.selectedCount() < 10 && !facts.hasROIsOrKeyImages() { return Answer(enabled: false) }
             } else {
                 return Answer(enabled: true)
             }
         } else if action == "viewerDICOMKeyImages:" {
             if containsDistantStudy { return Answer(enabled: false) }
             if facts.databaseIsLocal() {
-                if facts.selectedCount() < 10 && facts.keyImageCount() == 0 { return Answer(enabled: false) }
+                if facts.selectedCount() < 10 && !facts.hasKeyImages() { return Answer(enabled: false) }
             } else {
                 return Answer(enabled: true)
             }
@@ -469,12 +486,13 @@ public enum BrowserMenuValidation {
         } else if action == "delItem:" {
             if containsDistantStudy { return Answer(enabled: false) }
             if !facts.databaseIsLocal() { return Answer(enabled: false) }
-            // The thumbnails' menu or the thumbnails as first responder, and
-            // otherwise too: only the list's menu and the list or the history
-            // as first responder name the lines.
-            if facts.isThumbnailMenuItem() || facts.firstResponderIsThumbnails() {}
-            let lines = facts.isListMenuItem() || facts.firstResponderIsList() || facts.firstResponderIsHistory()
-            return Answer(enabled: true, title: lines ? .deleteSelectedLines : .deleteSelectedSeriesThumbnails)
+            // As the command decides: a thumbnail's menu names the thumbnails
+            // whatever is focused; otherwise only the list's menu and the list
+            // or the history as first responder name the lines.
+            let thumbnails = StudyDeletion.deletesThumbnails(hasSender: true, thumbnailsAsked: facts.isThumbnailMenuItem, listAsked: {
+                facts.isListMenuItem() || facts.firstResponderIsList() || facts.firstResponderIsHistory()
+            })
+            return Answer(enabled: true, title: thumbnails ? .deleteSelectedSeriesThumbnails : .deleteSelectedLines)
         } else if action == "mergeStudies:" {
             if containsDistantStudy { return Answer(enabled: false) }
             if !facts.databaseIsLocal() { return Answer(enabled: false) }

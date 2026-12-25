@@ -54,12 +54,12 @@ else:
     for setup in ('new IsiXDCMTKSCPDatabaseHandle(storage)', 'storageOptions.dimse_timeout_ = timeout',
                   'storageOptions.blockMode_ = blockMode'):
         if setup not in loop: failures.append('missing per-request storage setup: '+setup)
-    if 'storage: { SCPDatabaseSession(callingAETitle: $0) }' not in body('private func getSCU(', node):
+    if 'storage: { SCPDatabaseSession(callingAETitle: $0, receiver: database) }' not in body('private func getSCU(', node):
         failures.append('the query node does not give the C-GET a database of its own to store in')
     # The loop is the DCMTK adapter's: it calls the caller back, and the query
     # node asks the database to index what arrived.
     if loop.count('incoming(incomingData)') != 2 or \
-            'DatabaseIngest.process.requestImport()' not in body('private func getSCU(', node):
+            'DatabaseIngest.process.requestImport(of: database)' not in body('private func getSCU(', node):
         failures.append('nothing asks the database to index what arrived, so a retrieval that '
                         'finished can still show nothing')
     if 'DIMSE_C_GET_RSP' not in loop:
@@ -71,7 +71,7 @@ fill = body('static void IsiXDCMTKFillRetrieveResult(', adapter)
 if not get:
     failures.append('getSCU(on:identifier:) is gone')
 else:
-    if 'NumberOfFailedSubOperations' not in fill or 'failed = UInt(result.failed)' not in get:
+    if 'NumberOfFailedSubOperations' not in fill or 'GetVideoPass.Answer(result)' not in get or 'failed = answer.failed' not in get:
         failures.append('the retrieval does not look at the failed sub-operation count, so a '
                         'partial C-GET is reported as a success')
     # The sentence itself lives in RetrieveCompletion, which the C-MOVE path

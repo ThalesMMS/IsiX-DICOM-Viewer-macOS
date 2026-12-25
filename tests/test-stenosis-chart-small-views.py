@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Stenosis tool's chart draws in a view of any size, down to none.
+"""The Stenosis tool's chart draws in a view of any size, down to none, and only the lumen measured.
 
 The chart is as wide as the strip under the stretched view leaves it. Its plot
 was the view's bounds inset by fixed margins, which is the null rectangle, of
@@ -19,6 +19,11 @@ measured stretch, in views of those sizes:
 - sections whose position or area is not a number are left out, alone or
   among the others;
 - a click in a view of any size shows a section within the stretch;
+- where sections have no contrast at the centerline, as in an occlusion, the
+  curve stops on one side and starts again on the other instead of crossing
+  the gap, and each of them is marked on the axis; it stops at a section whose
+  lumen was taken too, which keeps its cross, and a section alone between two
+  gaps is still drawn;
 - the strip gives the chart, the numbers and the controls the widths
   Stenosis.StripLayout shares out, and no longer what is left of a panel of
   fixed width (the shares themselves are
@@ -114,6 +119,51 @@ func check(_ condition: Bool, _ message: String) {
         _ = picture(of: chart, size)
     }
 
+    // An occlusion from 10 to 20 mm of 30: 21 sections without contrast. In
+    // a view of 400 x 120 the plot starts at x = 44, y = 20 and is 328 wide
+    // and 84 high, so the middle of the gap is at x = 208.
+    func stretch(_ inTheGap: (Double) -> StenosisChartContent.Section?) -> StenosisChartContent {
+        let sections = (0...60).compactMap { i -> StenosisChartContent.Section? in
+            let position = Double(i) * 0.5
+            return (10...20).contains(position) ? inTheGap(position) : .init(position: position, area: 20, isValid: true)
+        }
+        return StenosisChartContent(sections: sections, stretchLength: 30)
+    }
+    /// How many pixels of the columns `x` differ between two contents, in the rows `y`, from the bottom.
+    func differ(_ a: StenosisChartContent, _ b: StenosisChartContent, x: ClosedRange<Int>, y: ClosedRange<Int>) -> Int {
+        source.chartContent = a
+        let first = picture(of: chart, NSSize(width: 400, height: 120))
+        source.chartContent = b
+        let second = picture(of: chart, NSSize(width: 400, height: 120))
+        let row = first.count / 200
+        var count = 0
+        for line in y {
+            for column in x {
+                let at = (199 - line) * row + column * 4
+                if first[at..<(at + 4)] != second[at..<(at + 4)] { count += 1 }
+            }
+        }
+        return count
+    }
+    let empty = StenosisChartContent(sections: [.init(position: 0, area: 20, isValid: true)], stretchLength: 30)
+    let occluded = stretch { .init(position: $0, area: 0, isValid: false) }
+    let healthy = stretch { .init(position: $0, area: 20, isValid: true) }
+    let above = 26...103, axis = 17...23
+    check(differ(healthy, empty, x: 156...260, y: above) > 0, "the healthy vessel has no curve where the occlusion would be")
+    check(differ(occluded, empty, x: 156...260, y: above) == 0, "a line crosses the occlusion")
+    check(differ(occluded, empty, x: 60...140, y: above) > 0 && differ(occluded, empty, x: 276...360, y: above) > 0, "no curve on a side of the occlusion")
+    for x in stride(from: 155, through: 255, by: 10) {
+        check(differ(occluded, healthy, x: x...(x + 6), y: axis) > 0, "the occlusion is not marked on the axis at \(x)")
+    }
+    check(differ(occluded, healthy, x: 60...140, y: axis) == 0, "the axis is marked where there is a lumen")
+    // A lumen taken whole breaks the curve too, and its mark is another.
+    let taken = stretch { .init(position: $0, area: 0, isValid: false, lumenTaken: true) }
+    check(differ(taken, empty, x: 156...260, y: above) == 0, "a line crosses the sections whose lumen was taken")
+    check(differ(taken, stretch { $0 == 15 ? .init(position: $0, area: 0, isValid: false) : .init(position: $0, area: 0, isValid: false, lumenTaken: true) },
+                 x: 204...212, y: axis) > 0, "a section without contrast has the mark of a lumen that was taken")
+    let lone = stretch { .init(position: $0, area: $0 == 15 ? 20 : 0, isValid: $0 == 15) }
+    check(differ(lone, occluded, x: 204...212, y: above) > 0, "a section alone in the gap is not drawn")
+
     // A click shows a section of the stretch, whatever the view's size.
     func click(_ x: CGFloat) {
         let event = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: x, y: 5), modifierFlags: [], timestamp: 0,
@@ -139,7 +189,7 @@ func check(_ condition: Bool, _ message: String) {
 
 MainActor.assumeIsolated { run() }
 if failures > 0 { exit(1) }
-print("PASS: the chart draws its curve in views down to 30 x 10 points, draws nothing and raises nothing in smaller ones or with sections that are no numbers, and a click shows a section of the stretch")
+print("PASS: the chart draws its curve in views down to 30 x 10 points, draws nothing and raises nothing in smaller ones or with sections that are no numbers, a click shows a section of the stretch, and the curve does not cross an occlusion, which is marked on the axis")
 '''
 
 with tempfile.TemporaryDirectory(prefix='horos-stenosis-chart-') as directory:

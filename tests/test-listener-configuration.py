@@ -63,6 +63,23 @@ if not re.search(r'settings\.aeTitle = ListenerAETitleRules\.trimmed\(listenerAE
 host = (ROOT / 'Horos/Sources/ListenerHost.swift').read_text()
 if 'ListenerAETitleRules.matches(called: Array(calledAETitle), configured: aeTitle)' not in host:
     failures.append('the host does not match called titles with ListenerAETitleRules')
+# Whose queries are answered: the choice is read at each command, and the
+# nodes the rule is given are those of Locations, not what Bonjour found.
+answers = host[host.index('func answersCommand('):host.index('var maximumConcurrentAssociations')]
+if 'ListenerQueryScope(stored: preferences[NetworkPreferences.listenerQueryScope])' not in answers or \
+        'nodeAddresses: Self.registeredNodeAddresses' not in answers:
+    failures.append('the host does not ask the rule of the module whose queries are answered')
+if 'DICOMNodeService.dicomNodes(sendOnly: false, queryRetrieveOnly: false, includesBonjour: false)' not in answers:
+    failures.append('a node only found through Bonjour would have its queries answered')
+nodes = (ROOT / 'Horos/Sources/DICOMNodeService.swift').read_text()
+if 'if includesBonjour && store.searchesBonjour {' not in nodes:
+    failures.append('the list of nodes adds those of Bonjour when asked for those of Locations alone')
+# The choice of an earlier installation is stored before the launch writes
+# anything that tells it from a new one.
+setup = (ROOT / 'Horos/Sources/ApplicationPreferencesSetup.swift').read_text()
+register = setup[setup.index('static func register()'):setup.index('private static func migrateListenerQueryScope()')]
+if not 0 < register.find('migrateListenerQueryScope()') < register.find('LaunchPreferenceMigrations.'):
+    failures.append('the choice of whose queries are answered is stored after the preferences of the launch')
 
 code = r'''
 #include <dcmtk/config/osconfig.h>
@@ -75,7 +92,7 @@ code = r'''
 
 static NSString *testTemporaryDirectory = nil;
 static NSString *logged = nil;
-#define NSLog(...) (logged = [NSString stringWithFormat:__VA_ARGS__])
+static void IsiXDCMTKListenerNotice(NSString *line) { logged = line; }
 #define NSTemporaryDirectory() testTemporaryDirectory
 
 LOADER

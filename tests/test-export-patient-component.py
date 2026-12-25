@@ -15,7 +15,8 @@ from isix_modules import module_flags
 root = Path(__file__).resolve().parents[1]
 source = (root / 'Horos/Sources/DICOMFolderExport.swift').read_text()
 a = source.index('                var tempPath', source.index('    private func export('))
-block = source[a:source.index('                // Two patients of this export', a)]
+# The folder the export writes in, of a type of its own.
+block = source[a:source.index('                // Two patients of this export', a)].replace('cleartext.path', 'location')
 program = r'''
 import Foundation
 import IsiXDatabase

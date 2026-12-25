@@ -114,8 +114,10 @@ public final class DCMPixelDataAttribute: DCMAttribute {
         rows = Self.int(object.attributeValue(withName: "Rows"))
         columns = Self.int(object.attributeValue(withName: "Columns"))
         samplesPerPixel = Self.int(object.attributeValue(withName: "SamplesperPixel"))
-        numberOfFrames = object.attribute(withName: "NumberofFrames") != nil
-            ? Self.int(object.attributeValue(withName: "NumberofFrames")) : 1
+        // One frame when the element is absent, and also when it is there empty
+        // or with a count no image has: the pixels are of one, as the index and
+        // the decoder take them.
+        numberOfFrames = max(1, Self.int(object.attributeValue(withName: "NumberofFrames")))
         isSigned = Self.int(object.attributeValue(withName: "PixelRepresentation")) != 0
     }
 
@@ -169,8 +171,8 @@ public final class DCMPixelDataAttribute: DCMAttribute {
                   let pixels = converted.attribute(withName: "PixelData") else { return }
             // The values are copied out of the converted object's DCMTK memory.
             let copies = NSMutableArray()
-            for value in pixels.values ?? NSMutableArray() {
-                if let data = value as? Data {
+            if let values = pixels.values {
+                for case let data as Data in values {
                     copies.add(NSMutableData(data: data))
                 }
             }
@@ -226,6 +228,12 @@ public final class DCMPixelDataAttribute: DCMAttribute {
     /// Little Endian, interleaved, YBR and palette colour as RGB.
     @objc public func decodeData() {
         if isDecoded { return }
+        // The values are written one after another, and these frames would then
+        // begin at a byte, which is not where a reader looks for them.
+        if bitsAllocated == 1 && numberOfFrames > 1 && (Int(rows) * Int(columns)) % 8 != 0 {
+            NSLog("DCMPixelDataAttribute: %d frames of 1 bit that do not end at a byte are not taken apart", numberOfFrames)
+            return
+        }
         autoreleasepool {
             let frames = NSMutableArray()
             for index in 0..<max(numberOfFrames, 0) {
@@ -267,8 +275,22 @@ public final class DCMPixelDataAttribute: DCMAttribute {
     /// A frame in host byte order, samples interleaved, YBR and palette colour as RGB.
     @objc(decodeFrameAtIndex:)
     public func decodeFrame(at index: Int32) -> NSData? {
+        var shortIndices: ShortIndices?
+        return decodeFrame(at: index, shortIndices: &shortIndices)
+    }
+
+    /// The bytes of indices a palette colour frame carries, and those its size needs.
+    public typealias ShortIndices = (carried: Int, needed: Int)
+
+    /// The frame `decodeFrame(at:)` answers. A palette colour frame has three
+    /// bytes for every pixel of the picture however many indices there are, as
+    /// a shorter one would be taken for grey: `shortIndices` says when there
+    /// were fewer, and the pixels without one are black. It is an answer of the
+    /// call and not a state: other threads decode other frames meanwhile.
+    public func decodeFrame(at index: Int32, shortIndices: inout ShortIndices?) -> NSData? {
+        shortIndices = nil
         guard let source = frameSource, !isDecoded, !detachedFromSource else {
-            return decodeStoredFrame(at: index)
+            return decodeStoredFrame(at: index, shortIndices: &shortIndices)
         }
         guard index >= 0, index < numberOfFrames, (values?.count ?? 0) > 0 else { return nil }
 
@@ -284,20 +306,20 @@ public final class DCMPixelDataAttribute: DCMAttribute {
         // attribute, as native data does.
         let colorspaceIsConverted = colorspace != nil && (model?.length ?? 0) > 0 && colorspace != model as String?
 
-        if interleaved.boolValue && Self.int(dcmObject?.attributeValue(withName: "PlanarConfiguration")) > 0 {
-            dcmObject?.setAttributeValues(NSMutableArray(object: NSNumber(value: 0)), forName: "PlanarConfiguration")
+        // The object is not told of it: other frames of the file are being read
+        // from it on other threads.
+        let planes = interleaved.boolValue ? 0 : Self.int(dcmObject?.attributeValue(withName: "PlanarConfiguration"))
+        if !colorspaceIsConverted, let colorspace {
+            if colorspace.hasPrefix("YBR") { return convertYBrToRGB(data as NSData, kind: colorspace, isPlanar: planes != 0) }
+            if colorspace.hasPrefix("PALETTE") { return convertPaletteToRGB(data as NSData, shortIndices: &shortIndices) }
         }
-        if (colorspace?.hasPrefix("YBR") == true || colorspace?.hasPrefix("PALETTE") == true) && !colorspaceIsConverted {
-            return convertDataToRGBColorSpace(data as NSData)
-        }
-        let planes = Self.int(dcmObject?.attributeValue(withName: "PlanarConfiguration"))
-        if planes > 0 && planes <= 4 && !interleaved.boolValue {
+        if planes > 0 && planes <= 4 {
             return interleavePlanes(in: data as NSData)
         }
         return data as NSData
     }
 
-    private func decodeStoredFrame(at index: Int32) -> NSData? {
+    private func decodeStoredFrame(at index: Int32, shortIndices: inout ShortIndices?) -> NSData? {
         guard index >= 0, index < numberOfFrames else { return nil }
         if isDecoded {
             guard let values, Int(index) < values.count else { return nil }
@@ -335,9 +357,8 @@ public final class DCMPixelDataAttribute: DCMAttribute {
             frame = convertDataFromBigEndianToHost(frame.mutableCopy() as! NSMutableData)
         }
         let colorspace = dcmObject?.attributeValue(withName: "PhotometricInterpretation") as? String
-        if colorspace?.hasPrefix("YBR") == true || colorspace?.hasPrefix("PALETTE") == true {
-            return convertDataToRGBColorSpace(frame)
-        }
+        if colorspace?.hasPrefix("PALETTE") == true { return convertPaletteToRGB(frame, shortIndices: &shortIndices) }
+        if colorspace?.hasPrefix("YBR") == true { return convertDataToRGBColorSpace(frame) }
         let planes = Self.int(dcmObject?.attributeValue(withName: "PlanarConfiguration"))
         if planes > 0 && planes <= 4 {
             return interleavePlanes(in: frame)
@@ -346,6 +367,55 @@ public final class DCMPixelDataAttribute: DCMAttribute {
     }
 
     // MARK: Frames
+
+    /// One-based fragment numbers for selective decoding. A nil result leaves
+    /// ordinary single-fragment frames and other transfer syntaxes to the codec.
+    /// An empty array means the frame boundaries cannot be trusted.
+    @objc public func jpegFrameStarts() -> [NSNumber]? {
+        guard numberOfFrames > 1, let values, values.count > Int(numberOfFrames) + 1,
+              let syntax = transferSyntax?.transferSyntax, syntax.hasPrefix("1.2.840.10008.1.2.4."),
+              let code = Int(syntax.split(separator: ".").last ?? "") else { return nil }
+        switch code {
+        case 50...66, 70, 80, 81:
+            return Self.jpegFrameStarts(in: values, frames: Int(numberOfFrames), startMarker: 0xd8)
+        case 90...93, 201...203:
+            return Self.jpegFrameStarts(in: values, frames: Int(numberOfFrames), startMarker: 0x4f)
+        default:
+            return nil
+        }
+    }
+
+    static func jpegFrameStarts(in items: NSArray, frames: Int, startMarker: UInt8) -> [NSNumber] {
+        guard items.count > frames, frames > 0, let table = items[0] as? NSData,
+              table.length == 0 || table.length == 4 * frames else { return [] }
+        var starts: [NSNumber] = []
+        var offset = 0
+        var atStart = true
+        var previous: UInt8 = 0
+        for i in 1..<items.count {
+            guard let item = items[i] as? NSData, item.length >= 2, item.length.isMultiple(of: 2) else { return [] }
+            let bytes = item.bytes.assumingMemoryBound(to: UInt8.self)
+            // SOI/SOC can only open a frame at an item boundary. A nonempty
+            // table must identify those same items, including their 8-byte headers.
+            let opens = bytes[0] == 0xff && bytes[1] == startMarker
+            if atStart {
+                guard opens, starts.count < frames else { return [] }
+                if table.length > 0 {
+                    let value = table.bytes.loadUnaligned(fromByteOffset: starts.count * 4, as: UInt32.self)
+                    guard Int(UInt32(littleEndian: value)) == offset else { return [] }
+                }
+                starts.append(NSNumber(value: i))
+            } else if opens {
+                return []
+            }
+            // EOI/EOC can straddle two items when the final byte is padded.
+            let last = item.length - (bytes[item.length - 1] == 0 ? 2 : 1)
+            atStart = bytes[last] == 0xd9 && (last > 0 ? bytes[last - 1] : previous) == 0xff
+            previous = bytes[item.length - 1]
+            offset += item.length + 8
+        }
+        return atStart && starts.count == frames ? starts : []
+    }
 
     /// The stored frame `index` (decoded by the source when there is one).
     @objc(createFrameAtIndex:)
@@ -364,21 +434,43 @@ public final class DCMPixelDataAttribute: DCMAttribute {
         if transferSyntax?.isEncapsulated == true {
             return encapsulatedFrame(at: Int(index), of: values)
         }
-        if numberOfFrames > 1 {
-            let depth = bitsAllocated <= 8 ? 1 : (bitsAllocated <= 16 ? 2 : 4)
-            let frameLength = Int(rows) * Int(columns) * Int(samplesPerPixel) * depth
-            let start = Int(index) * frameLength
-            guard let stored = values.object(at: 0) as? NSData, frameLength >= 0,
-                  stored.length >= start + frameLength else { return nil }
-            return NSMutableData(bytes: stored.bytes + start, length: frameLength)
+        guard let stored = values.object(at: 0) as? NSData else { return nil }
+        if numberOfFrames <= 1 { return stored }
+        return nativeFrame(at: index, in: stored)
+    }
+
+    /// Both native readers slice the original bytes before colour conversion.
+    /// In 4:2:2, two pixels share one chrominance pair.
+    @objc(nativeFrameAtIndex:inData:)
+    public func nativeFrame(at index: Int32, in stored: NSData) -> NSMutableData? {
+        guard index >= 0, index < numberOfFrames, rows > 0, columns > 0, samplesPerPixel > 0 else { return nil }
+        if bitsAllocated == 1 {
+            return OneBitPixels.frame(at: Int(index), pixels: Int(rows) * Int(columns) * Int(samplesPerPixel),
+                                      in: UnsafeRawBufferPointer(start: stored.bytes, count: stored.length)).map { NSMutableData(data: $0) }
         }
-        return values.object(at: 0) as? NSData
+        let photometry = samplesPerPixel == 3 ? dcmObject?.attributeValue(withName: "PhotometricInterpretation") as? String : nil
+        let samples = DICOMImportRules.storedSamplesPerPixel(Int(samplesPerPixel), photometricInterpretation: photometry)
+        let depth = bitsAllocated <= 8 ? 1 : (bitsAllocated <= 16 ? 2 : 4)
+        let pixels = Int(rows) * Int(columns)
+        guard pixels <= stored.length / depth / samples / (Int(index) + 1) else { return nil }
+        let frameLength = pixels * samples * depth
+        return NSMutableData(bytes: stored.bytes + Int(index) * frameLength, length: frameLength)
     }
 
     /// The fragments of an encapsulated frame. The first value is the basic
     /// offset table, of 32-bit offsets to the first byte of each frame's first
     /// item; the item tags and lengths (8 bytes each) are not in the values.
     private func encapsulatedFrame(at index: Int, of stored: NSMutableArray) -> NSMutableData? {
+        if let starts = jpegFrameStarts() {
+            guard index < starts.count else { return nil }
+            let end = index + 1 < starts.count ? starts[index + 1].intValue : stored.count
+            let frame = NSMutableData()
+            for i in starts[index].intValue..<end {
+                guard let item = stored[i] as? NSData else { return nil }
+                frame.append(item.bytes, length: item.length)
+            }
+            return frame
+        }
         var offsets: [Int] = []
         if stored.count > 1, let table = stored.object(at: 0) as? NSData, table.length > 0 {
             let littleEndian = transferSyntax?.isLittleEndian ?? true

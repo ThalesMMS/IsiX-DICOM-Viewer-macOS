@@ -20,9 +20,29 @@ public enum DICOMSendOutcome: Sendable, Hashable {
     case cancelled
 }
 
+/// The files a try is done with whatever comes after it, when the user has to
+/// be told of them: some failed in a way that a new try would repeat, or
+/// arrived with a warning. No later try sends them, so none can tell of them.
+public struct DICOMSettledFiles: Sendable, Equatable {
+    /// How many did not arrive, and would not on a new try either; none when
+    /// all of them arrived, with a warning.
+    public var failed: Int
+    /// What the user is shown: a line on all of them, then one for each file
+    /// to tell of.
+    public var detail: String
+
+    public init(failed: Int, detail: String) {
+        self.failed = failed
+        self.detail = detail
+    }
+
+    /// The first line of the detail, on all the files.
+    public var summary: String { String(detail.prefix { $0 != "\n" }) }
+}
+
 /// One try of a send, or of a part of it: how it ended, the files a new try
 /// would send, and what tells the user how it went, which the queue runs once
-/// no try follows it.
+/// no try follows it. When one follows, the user is told of `settled` alone.
 public struct DICOMSendTry: Sendable {
     public var outcome: DICOMSendOutcome
     /// The files that did not arrive and may arrive on a new try, in the
@@ -31,10 +51,15 @@ public struct DICOMSendTry: Sendable {
     /// Tells the user what went wrong; nil when there is nothing to tell, or
     /// the try told it already.
     public var report: (@Sendable () -> Void)?
+    /// What `report` tells of the files that are not `unsent`; nil when there
+    /// is nothing to tell of them.
+    public var settled: DICOMSettledFiles?
 
-    public init(outcome: DICOMSendOutcome, unsent: [String] = [], report: (@Sendable () -> Void)? = nil) {
+    public init(outcome: DICOMSendOutcome, unsent: [String] = [], settled: DICOMSettledFiles? = nil,
+                report: (@Sendable () -> Void)? = nil) {
         self.outcome = outcome
         self.unsent = unsent
+        self.settled = settled
         self.report = report
     }
 }
@@ -65,6 +90,11 @@ public protocol DICOMSendTransport: Sendable {
     /// file of a send that failed.
     func trySendByDICOMweb(_ request: DICOMSendRequest) async -> DICOMSendTry
 
+    /// Tells the user, at once and together, of files that tries of `request`
+    /// were done with while the send goes on with others. By default nothing,
+    /// for a transport whose tries leave none.
+    func tell(_ settled: [DICOMSettledFiles], of request: DICOMSendRequest) async
+
     /// Waits `seconds` before the try `number` of `request`, where the user
     /// sees it and can cancel it: false when it was cancelled. By default, a
     /// sleep the task's cancellation ends.
@@ -82,6 +112,8 @@ extension DICOMSendTransport {
         return DICOMSendTry(outcome: outcome, unsent: outcome == .failed ? request.allFiles : [])
     }
 
+    public func tell(_ settled: [DICOMSettledFiles], of request: DICOMSendRequest) async {}
+
     public func waitBeforeTry(_ number: Int, of request: DICOMSendRequest, seconds: TimeInterval) async -> Bool {
         do {
             try await Task.sleep(for: .seconds(seconds))
@@ -89,6 +121,34 @@ extension DICOMSendTransport {
         } catch {
             return false
         }
+    }
+}
+
+/// A send that is not over: queued, running, or waiting for another try.
+public struct DICOMUnfinishedSend: Sendable, Equatable {
+    /// The destination, by the description of its node, or else its AE title or address.
+    public let destination: String
+    /// The files it has yet to send, by path. Those of a batch, or of a send
+    /// that is not made by patient, count until all of it was tried.
+    public internal(set) var files: Set<String>
+
+    init(_ request: DICOMSendRequest) {
+        let node = request.destination
+        destination = [node.nodeDescription, node.aeTitle, node.address].lazy.compactMap { $0 }.first { !$0.isEmpty } ?? ""
+        files = Set(request.batches.flatMap(\.files))
+    }
+
+    /// How many of `files` have yet to go to each destination, in the order the
+    /// sends were asked for; the destinations that lack none are left out.
+    public static func missing(of files: Set<String>, in sends: [DICOMUnfinishedSend]) -> [(destination: String, count: Int)] {
+        var order: [String] = [], missing: [String: Set<String>] = [:]
+        for send in sends {
+            let found = send.files.intersection(files)
+            if found.isEmpty { continue }
+            if missing[send.destination] == nil { order.append(send.destination) }
+            missing[send.destination, default: []].formUnion(found)
+        }
+        return order.map { ($0, missing[$0]?.count ?? 0) }
     }
 }
 
@@ -103,8 +163,11 @@ extension DICOMSendTransport {
 ///
 /// A send that failed is tried again as its options' `retry` chose: after
 /// `DICOMSendRetry.interval` seconds, with only the files that did not
-/// arrive, and without a slot while it waits. What the tries that failed
-/// would tell the user is told once, by the last one.
+/// arrive, and without a slot while it waits. Each file is told of once: those
+/// a new try sends, by the last try; those a try found that no try would
+/// deliver, when it ends, as the user has to act on them, and the send then
+/// ends as failed even if the rest arrives. Files that only arrived with a
+/// warning wait for the next notice, or for the end.
 ///
 /// The work itself is the transport's; the queue only waits for it, and
 /// holds no thread meanwhile.
@@ -120,6 +183,7 @@ public actor DICOMSendQueue {
         var outcome: DICOMSendOutcome
         var unsent: [String] = []
         var reports: [@Sendable () -> Void] = []
+        var settled: [DICOMSettledFiles] = []
 
         init(outcome: DICOMSendOutcome) {
             self.outcome = outcome
@@ -129,13 +193,15 @@ public actor DICOMSendQueue {
             outcome = single.outcome
             unsent = single.unsent
             reports = single.report.map { [$0] } ?? []
+            settled = single.settled.map { [$0] } ?? []
         }
     }
 
     private var running = 0
     private var waiting: [Waiter] = []
-    /// The sends queued or running, for any thread to read at once.
-    private nonisolated let pending = Mutex(0)
+    /// The sends queued, running or waiting for another try, by the number each
+    /// was given, for any thread to read at once.
+    private nonisolated let pending = Mutex<(sends: [UInt64: DICOMUnfinishedSend], last: UInt64)>(([:], 0))
     /// The time, in seconds, that the periods of `DICOMSendRetry` count.
     private let now: @Sendable () -> TimeInterval
 
@@ -146,56 +212,98 @@ public actor DICOMSendQueue {
     /// The sends queued or running: those still waiting for a slot count, so
     /// that quitting can warn about them as well.
     public nonisolated var pendingSends: Int {
-        pending.withLock { $0 }
+        pending.withLock { $0.sends.count }
+    }
+
+    /// The sends that are not over, in the order they were asked for, with the
+    /// files each has yet to send: a send opens a file when its turn comes, so
+    /// one of these that leaves the disk is not sent.
+    public nonisolated var unfinishedSends: [DICOMUnfinishedSend] {
+        pending.withLock { $0.sends }.sorted { $0.key < $1.key }.map(\.value)
+    }
+
+    private nonisolated func begin(_ request: DICOMSendRequest) -> UInt64 {
+        let send = DICOMUnfinishedSend(request)
+        return pending.withLock {
+            $0.last += 1
+            $0.sends[$0.last] = send
+            return $0.last
+        }
+    }
+
+    private nonisolated func end(_ number: UInt64) {
+        pending.withLock { _ = $0.sends.removeValue(forKey: number) }
+    }
+
+    /// `tried` are files the send is done with, but for those it left `unsent`.
+    private nonisolated func settle(_ number: UInt64, tried: [String], unsent: [String]) {
+        let done = Set(tried).subtracting(unsent)
+        pending.withLock { $0.sends[number]?.files.subtract(done) }
     }
 
     /// Queues the send and returns at once; it counts as pending from now.
     @discardableResult
     public nonisolated func enqueue(_ request: DICOMSendRequest,
                                     through transport: any DICOMSendTransport) -> Task<DICOMSendOutcome, Never> {
-        pending.withLock { $0 += 1 }
+        let number = begin(request)
         return Task {
-            let outcome = await self.perform(request, through: transport)
-            self.pending.withLock { $0 -= 1 }
+            let outcome = await self.perform(request, number, through: transport)
+            self.end(number)
             return outcome
         }
     }
 
     /// Sends after the sends that hold the slots, and returns once it is done.
     public func send(_ request: DICOMSendRequest, through transport: any DICOMSendTransport) async -> DICOMSendOutcome {
-        pending.withLock { $0 += 1 }
-        defer { pending.withLock { $0 -= 1 } }
-        return await perform(request, through: transport)
+        let number = begin(request)
+        defer { end(number) }
+        return await perform(request, number, through: transport)
     }
 
     /// The tries of the send: another after a failure while its retry allows
     /// one, of the files the last left; the last try tells the user how it
-    /// went. Cancelled while it waits, it tells nothing more.
-    private func perform(_ request: DICOMSendRequest, through transport: any DICOMSendTransport) async -> DICOMSendOutcome {
+    /// went. What the tries before it settled is told as the queue says.
+    /// Cancelled while it waits, it tells nothing of the files left.
+    private func perform(_ request: DICOMSendRequest, _ number: UInt64, through transport: any DICOMSendTransport) async -> DICOMSendOutcome {
         var current = request
         var tries = 1
         var firstFailure: TimeInterval?
+        // Of the tries before the last: what is not told yet, and whether
+        // files failed for good.
+        var untold: [DICOMSettledFiles] = []
+        var lostFiles = false
         while true {
-            let attempt = await performTry(current, through: transport)
+            let attempt = await performTry(current, number, through: transport)
+            settle(number, tried: current.allFiles, unsent: attempt.unsent)
             if attempt.outcome == .failed, !attempt.unsent.isEmpty, !Task.isCancelled {
                 let failedAt = now()
                 let first = firstFailure ?? failedAt
                 firstFailure = first
                 if request.options.retry.allowsAnotherTry(after: tries, firstFailure: first, now: failedAt) {
                     tries += 1
+                    untold += attempt.settled
+                    if untold.contains(where: { $0.failed > 0 }) {
+                        lostFiles = true
+                        await transport.tell(untold, of: request)
+                        untold = []
+                    }
                     guard await transport.waitBeforeTry(tries, of: current, seconds: DICOMSendRetry.interval),
-                          !Task.isCancelled else { return .cancelled }
+                          !Task.isCancelled else {
+                        if !untold.isEmpty { await transport.tell(untold, of: request) }
+                        return .cancelled
+                    }
                     current = current.keeping(attempt.unsent)
                     continue
                 }
             }
             for report in attempt.reports { report() }
-            return attempt.outcome
+            if !untold.isEmpty { await transport.tell(untold, of: request) }
+            return lostFiles && attempt.outcome == .sent ? .failed : attempt.outcome
         }
     }
 
     /// One try of every file of `request`, on a slot of its own.
-    private func performTry(_ request: DICOMSendRequest, through transport: any DICOMSendTransport) async -> Attempt {
+    private func performTry(_ request: DICOMSendRequest, _ number: UInt64, through transport: any DICOMSendTransport) async -> Attempt {
         await takeSlot(mostConcurrentSends: request.options.mostConcurrentSends)
         defer { giveBackSlot() }
 
@@ -216,7 +324,9 @@ public actor DICOMSendQueue {
                 return result
             }
             let stored = await store(request.parts(of: batch), through: transport)
+            settle(number, tried: batch.files, unsent: stored.unsent)
             result.reports += stored.reports
+            result.settled += stored.settled
             switch stored.outcome {
             case .cancelled:
                 result.outcome = .cancelled
@@ -255,6 +365,7 @@ public actor DICOMSendQueue {
             for (_, single) in tries.sorted(by: { $0.0 < $1.0 }) {
                 combined.unsent += single.unsent
                 if let report = single.report { combined.reports.append(report) }
+                if let settled = single.settled { combined.settled.append(settled) }
             }
             return combined
         }

@@ -10,6 +10,24 @@
 
 import Foundation
 
+/// A client built with brush access must also load in a host that predates
+/// it. Resolve this endpoint at run time without importing a new ABI symbol.
+@objc(IsiXPluginBrushMaskAccess)
+@MainActor
+private final class BrushMaskAccess: NSObject {
+    @objc static func readMask(_ box: NSMutableDictionary) {
+        guard let viewer = box["viewer"] as? IsiXViewer, let id = box["id"] as? IsiXROIID else { return }
+        do {
+            try viewer.require(.roi)
+            try viewer.require(.roiIdentity)
+            guard let provider = viewer.backend as? any IsiXBrushMaskBackend else { return }
+            box["mask"] = try provider.brushMask(of: id)
+        } catch {
+            box["failure"] = error
+        }
+    }
+}
+
 /// Identifies one viewer window for as long as the application runs.
 public struct IsiXViewerID: Hashable, Sendable, CustomStringConvertible {
     public let rawValue: UUID
@@ -125,8 +143,10 @@ public final class IsiXViewer {
     /// which it reports to and whose cancellation stops it with
     /// `CancellationError`. Throws `phaseOutOfRange`, `dimensionMismatch`
     /// when the images differ in size, `invalidValue` for a colour series,
-    /// and `staleImage` when an image changed while it was copied; read
-    /// again then.
+    /// `staleImage` when an image changed while it was copied (read again
+    /// then), and `hostFailure`, whose text names the slices, when some have
+    /// no acquired pixels: their files are incomplete or cannot be read, or
+    /// the viewer inserted them empty to fill spacing gaps.
     public func volume(phase: Int? = nil, progress: IsiXTaskProgress? = nil) async throws -> IsiXVolume {
         try require(.viewerRead)
         try require(.viewerVolume)
@@ -142,8 +162,12 @@ public final class IsiXViewer {
     /// The ROIs must lie on one phase and enclose an area: rectangles,
     /// ovals, polygons and brushes. Throws `roiNotFound` for a ROI that is
     /// gone, `unsupportedROIKind` for one without an area, and `invalidROI`
-    /// for an empty list or ROIs of several phases. Reports to `progress`
-    /// and stops with `CancellationError` when it is cancelled.
+    /// for an empty list or ROIs of several phases, and `hostFailure` for a
+    /// ROI on a slice without acquired pixels, as `volume(phase:progress:)`,
+    /// and for ROIs whose values, as the files map them, are of different
+    /// quantities or units.
+    /// Reports to `progress` and stops with `CancellationError` when it is
+    /// cancelled.
     public func volumeStatistics(of ids: [IsiXROIID], progress: IsiXTaskProgress? = nil) async throws -> IsiXVolumeStatistics {
         try require(.roi)
         try require(.viewerVolume)
@@ -159,8 +183,10 @@ public final class IsiXViewer {
     /// actor; call it from an `IsiXTask` and pass its progress, which it
     /// reports to and whose cancellation stops it with `CancellationError`.
     /// Throws `maskLayerNotFound` once the layer is gone, `invalidValue` for
-    /// a label beyond the layer's kind, and `staleImage` when an image
-    /// changed while it was measured.
+    /// a label beyond the layer's kind, `dimensionMismatch` when a slice of
+    /// the layer has no image where it was laid, `staleImage` when an image
+    /// changed while it was measured, and `hostFailure` when slices of the
+    /// phase have no acquired pixels, as `volume(phase:progress:)`.
     public func volumeStatistics(ofLabel label: Int, inMaskLayer id: IsiXMaskLayerID,
                                  progress: IsiXTaskProgress? = nil) async throws -> IsiXVolumeStatistics {
         try require(.viewerMask)
@@ -205,12 +231,41 @@ public final class IsiXViewer {
     /// takes the place, geometry, patient and study of the image of this
     /// viewer it names; the series stays in memory. Throws
     /// `dimensionMismatch` unless every image has its source's width and
-    /// height, and one channel, and when a source is a colour image.
+    /// height, and one channel, and when a source is a colour image. With
+    /// `IsiXDerivedSeries.sourceGeometry`, throws `staleImage` when a source
+    /// is no longer where it was read, and opens nothing. The values have the
+    /// unit `IsiXDerivedSeries.valueUnit` declares, and none without it.
     public func openDerivedSeries(_ series: IsiXDerivedSeries) throws -> IsiXViewer {
         try require(.viewerWrite)
+        if series.valueUnit != nil { try require(.viewerUnit) }
         guard !series.images.isEmpty else { throw IsiXPluginError.hostFailure("A derived series needs at least one image.") }
         guard series.images.allSatisfy({ $0.pixels.channels == 1 }) else { throw IsiXPluginError.dimensionMismatch }
+        try checkSource(series.sourceGeometry, at: series.images.map { ($0.sourceSlice, $0.sourcePhase) })
         return IsiXViewer(backend: try backend.openDerivedSeries(series), capabilities: capabilities, registry: registry)
+    }
+
+    /// Refuses a result computed from images that are no longer where they
+    /// were read: `geometry` says where each of the images named by `places`
+    /// lay then. The application turns the stack of a viewer end for end when
+    /// it opens a reconstruction or a thick slab, so a slice number read
+    /// before may name another image. Nil checks nothing.
+    private func checkSource(_ geometry: [IsiXImageGeometry]?, at places: [(slice: Int?, phase: Int?)]) throws {
+        guard let geometry else { return }
+        try require(.viewerSource)
+        guard geometry.count == places.count else { throw IsiXPluginError.dimensionMismatch }
+        // Many ROIs may lie on one image.
+        var shown: [[Int?]: IsiXImageGeometry] = [:]
+        for (read, place) in zip(geometry, places) {
+            let key = [place.slice, place.phase]
+            let now: IsiXImageGeometry
+            do {
+                now = try shown[key] ?? backend.geometry(slice: place.slice, phase: place.phase)
+            } catch IsiXPluginError.sliceOutOfRange, IsiXPluginError.phaseOutOfRange {
+                throw IsiXPluginError.staleImage // The viewer shows fewer images than were read.
+            }
+            shown[key] = now
+            guard read.liesWhere(now) else { throw IsiXPluginError.staleImage }
+        }
     }
 
     // MARK: ROIs
@@ -271,6 +326,20 @@ public final class IsiXViewer {
         return try backend.addROIs(drafts)
     }
 
+    /// Creates the ROIs as `addROIs(_:)` does, unless an image they go on is
+    /// no longer where it was when the plugin read it: then throws
+    /// `staleImage` and adds none. `sourceGeometry` has the geometry read of
+    /// the image of each draft, in the order of the drafts; another count
+    /// throws `dimensionMismatch`. Needs the `roi.batch` and `viewer.source`
+    /// capabilities.
+    @discardableResult
+    public func addROIs(_ drafts: [IsiXROIDraft], sourceGeometry: [IsiXImageGeometry]) throws -> [IsiXROI] {
+        try require(.roi)
+        try require(.roiBatch)
+        try checkSource(sourceGeometry, at: drafts.map { ($0.slice, $0.phase) })
+        return try addROIs(drafts)
+    }
+
     /// The ROIs the query names, on every image and phase it allows, in the
     /// order of the phases, of the slices and of each image's list. Needs
     /// the `roi.batch` capability.
@@ -322,6 +391,20 @@ public final class IsiXViewer {
         try require(.roi)
         try require(.roiIdentity)
         return try backend.roi(withID: id)
+    }
+
+    /// A detached copy of a brush on its own image, clipped to that image.
+    /// Requires `roi` and `roi.identity`. Returns nil when the host predates
+    /// brush access. A missing ROI or a non-brush throws on supported hosts.
+    @_alwaysEmitIntoClient
+    public func brushMask(of id: IsiXROIID) throws -> IsiXROIMask? {
+        guard let access = NSClassFromString("IsiXPluginBrushMaskAccess") as? NSObject.Type else { return nil }
+        let box = NSMutableDictionary()
+        box["viewer"] = self
+        box["id"] = id
+        _ = access.perform(NSSelectorFromString("readMask:"), with: box)
+        if let error = box["failure"] as? any Error { throw error }
+        return box["mask"] as? IsiXROIMask
     }
 
     private func checkStyle(color: IsiXROIColor?, opacity: Double?) throws {
@@ -386,13 +469,16 @@ public final class IsiXViewer {
     /// series' images and one slice for each of its images, `invalidValue`
     /// for a label out of 1...255 (1...65535 for `uint16`), a label given
     /// twice, a colour or an opacity out of 0...1, or a viewer that holds
-    /// four layers already, and `phaseOutOfRange`.
+    /// four layers already, and `phaseOutOfRange`. With
+    /// `IsiXMaskLayerDraft.sourceGeometry`, throws `staleImage` when an image
+    /// is no longer where it was read, and lays nothing.
     @discardableResult
     public func addMaskLayer(_ draft: IsiXMaskLayerDraft) throws -> IsiXMaskLayer {
         try require(.viewerMask)
         try Self.check(draft.labels, maximumLabel: draft.volume.storage.maximumLabel)
         try Self.checkOpacity(draft.opacity)
         if let phase = draft.phase, phase < 0 { throw IsiXPluginError.phaseOutOfRange(phase) }
+        try checkSource(draft.sourceGeometry, at: (0..<draft.volume.slices).map { ($0, draft.phase) })
         return try backend.addMaskLayer(draft)
     }
 
@@ -413,7 +499,8 @@ public final class IsiXViewer {
 
     /// Replaces the labels of the slices `slices` of a layer with `storage`,
     /// which holds exactly those slices, in the layer's kind (8 or 16 bits),
-    /// and redraws. Needs the `viewer.mask` capability. Throws
+    /// and redraws. The slices are numbered as in the volume the layer was
+    /// given, whatever the order of the viewer's stack since. Needs the `viewer.mask` capability. Throws
     /// `dimensionMismatch` for another size or kind, and `maskLayerNotFound`.
     public func replaceMaskVoxels(_ id: IsiXMaskLayerID, slices: Range<Int>, with storage: IsiXLabelVolume.Storage) throws {
         try require(.viewerMask)
@@ -478,5 +565,52 @@ public final class IsiXViewer {
     public func setNeedsDisplay() {
         guard backend.isOpen else { return }
         backend.setNeedsDisplay()
+    }
+}
+
+/// Zero-based inclusive image coordinates. Signed increments are in the
+/// declared DICOM units per pixel. Different regions can overlap.
+public typealias IsiXUltrasoundCalibration = (
+    x0:Int, y0:Int, x1:Int, y1:Int, format:Int, dataType:Int, flags:Int,
+    unitsX:Int, unitsY:Int, deltaX:Double, deltaY:Double
+)
+
+/// Collimator coordinates retain DICOM one-based indexing. Rectangles use
+/// left, right, upper, lower. Circles and polygons use row, column order.
+/// An empty list for a declared shape indicates unusable geometry.
+public typealias IsiXPlanarCalibration = (
+    regions:[IsiXUltrasoundCalibration], view:String, orientation:[String], apertures:[String:[Int]]
+)
+
+@_spi(IsiXHost)
+@MainActor public protocol IsiXPlanarCalibrationBackend: AnyObject {
+    func planarCalibration(slice:Int?, phase:Int?) throws -> IsiXPlanarCalibration
+}
+
+@MainActor @objc(IsiXPlanarCalibrationAccess)
+private final class PlanarCalibrationAccess: NSObject {
+    @objc static func read(_ box: NSMutableDictionary) {
+        guard let viewer = box["viewer"] as? IsiXViewer else { return }
+        do {
+            try viewer.require(.viewerRead)
+            guard let provider = viewer.backend as? any IsiXPlanarCalibrationBackend else { return }
+            box["result"] = try provider.planarCalibration(slice:box["slice"] as? Int, phase:box["phase"] as? Int)
+        } catch { box["failure"] = error }
+    }
+}
+
+extension IsiXViewer {
+    /// Reads calibration for precisely the requested frame. An older v1
+    /// runtime returns nil. Missing regions never imply global US spacing.
+    @_alwaysEmitIntoClient
+    public func planarCalibration(slice:Int? = nil, phase:Int? = nil) throws -> IsiXPlanarCalibration? {
+        guard let access = NSClassFromString("IsiXPlanarCalibrationAccess") as? NSObject.Type else { return nil }
+        let box = NSMutableDictionary()
+        box["viewer"] = self
+        box["slice"] = slice
+        box["phase"] = phase
+        _ = access.perform(NSSelectorFromString("read:"), with:box)
+        if let error = box["failure"] as? any Error { throw error }
+        return box["result"] as? IsiXPlanarCalibration
     }
 }

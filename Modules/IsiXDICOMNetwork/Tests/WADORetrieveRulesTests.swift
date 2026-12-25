@@ -31,6 +31,17 @@ import IsiXPreferences
                                                    adaptive: false) == 3)
     }
 
+    @Test func aRefusedCredentialIsOfItsNodeAndItsOperation() {
+        let operation = WADORefusedCredentials()
+        #expect(!operation.contains(node: "A", authorization: "Basic old"))
+        operation.insert(node: "A", authorization: "Basic old")
+        operation.insert(node: "B", authorization: nil)
+        #expect(operation.contains(node: "A", authorization: "Basic old") && operation.contains(node: "B", authorization: nil))
+        #expect(!operation.contains(node: "A", authorization: "Basic new") && !operation.contains(node: "A", authorization: nil))
+        #expect(!operation.contains(node: "B", authorization: "Basic old"))
+        #expect(!WADORefusedCredentials().contains(node: "A", authorization: "Basic old"))
+    }
+
     @Test func requestsCarryTheCredentialInTheirHeaderOnly() throws {
         let url = try #require(URL(string: "https://pacs.example/wado?requestType=WADO&objectUID=1"))
         let request = WADORequestRules.request(for: url, authorization: "Basic dTpw", timeout: 240)
@@ -45,6 +56,8 @@ import IsiXPreferences
     @Test func answersAreReadAsTheDownloaderReadThem() {
         #expect(!WADORequestRules.refuses(status: 299) && WADORequestRules.refuses(status: 300))
         #expect(WADORequestRules.refusesCredential(status: 401) && !WADORequestRules.refusesCredential(status: 404))
+        #expect(WADORequestRules.endsRetrieve(status: 401))
+        #expect(![200, 400, 403, 404, 503].contains { WADORequestRules.endsRetrieve(status: $0) })
         #expect(WADORequestRules.expectedLength(contentLength: " 1234xyz", isHTTP: true, expectedContentLength: 9) == 1234)
         #expect(WADORequestRules.expectedLength(contentLength: nil, isHTTP: true, expectedContentLength: 9) == 0)
         #expect(WADORequestRules.expectedLength(contentLength: nil, isHTTP: false, expectedContentLength: 9) == 9)
@@ -141,5 +154,27 @@ import IsiXPreferences
         #expect(urls.first == "http://h:8080/wado?requestType=WADO&studyUID=1&seriesUID=1.1&objectUID=1.1.1&contentType=application/dicom&useOrig=true")
         #expect(WADOQueryManifest.parse(data: Data("not xml".utf8)).studies.isEmpty)
         #expect(WADOQueryManifest.parse(contentsOf: URL(fileURLWithPath: "/nonexistent/manifest.xml")) == nil)
+    }
+
+    /// A server that asks for a token names it in the manifest, once for every image.
+    @Test func manifestParametersEndEveryAddress() {
+        func manifest(_ attribute: String) -> WADOQueryManifest {
+            WADOQueryManifest.parse(data: Data("""
+            <?xml version="1.0"?><wado_query xmlns="http://www.weasis.org/xsd" wadoURL="http://h:3333/wado"\(attribute)><Patient>
+              <Study StudyInstanceUID="1"><Series SeriesInstanceUID="1.1"><Instance SOPInstanceUID="1.1.1"/><Instance SOPInstanceUID="1.1.2"/></Series></Study>
+            </Patient></wado_query>
+            """.utf8))
+        }
+        let plain = manifest("").urls().map(\.absoluteString)
+        #expect(plain == ["1.1.1", "1.1.2"].map {
+            "http://h:3333/wado?requestType=WADO&studyUID=1&seriesUID=1.1&objectUID=\($0)&contentType=application/dicom&useOrig=true"
+        })
+        #expect(manifest(#" additionnalParameters="""#).urls().map(\.absoluteString) == plain)
+        for written in ["&amp;token=A1-b2&amp;x=1", "token=A1-b2&amp;x=1"] {
+            let urls = manifest(#" additionnalParameters="\#(written)""#).urls()
+            #expect(urls.map(\.absoluteString) == plain.map { $0 + "&token=A1-b2&x=1" })
+            // What the network log writes of the addresses has no token.
+            #expect(WADONetworkTally.policy(for: urls) == "http; transferSyntax=useOrig")
+        }
     }
 }

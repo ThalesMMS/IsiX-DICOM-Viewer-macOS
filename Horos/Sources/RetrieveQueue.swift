@@ -23,7 +23,8 @@ import Foundation
 /// for its turn before it transfers anything.
 ///
 /// Retrieve & View and the automatic retrieves do not go through the queue
-/// and do not count in it.
+/// and do not count in it. Retrieve & View of a study that waits in line
+/// starts it ahead of the others.
 ///
 /// Move to Top, in Activity, starts a waiting retrieve ahead of one under
 /// way: that one cancels its transfer, goes back to the line without leaving
@@ -263,6 +264,14 @@ public final class RetrieveQueue: NSObject, @unchecked Sendable {
         waits.prefix(max(row, 0)).enumerated().filter { $0.element && $0.offset != dragged }.count
     }
 
+    /// The row a dragged retrieve has now, by the ticket it was picked up
+    /// with: the rows may have moved since. `waiting` is the ticket of each row
+    /// that waits, nil for the others; a retrieve that no longer waits has no
+    /// row here.
+    static func row(ofTicket id: Int, waiting: [Int?]) -> Int? {
+        waiting.firstIndex(of: id)
+    }
+
     /// Where Activity moves a waiting retrieve in the line; to the top, it
     /// also starts ahead of the retrieves under way.
     @objc(HorosRetrieveQueueMove)
@@ -290,15 +299,23 @@ public final class RetrieveQueue: NSObject, @unchecked Sendable {
     private var nextID = 0
     /// The names the user gave retrieves in Activity, until they end.
     private var labels: [Int: String] = [:]
+    /// What each retrieve asks for, by the names the window knows it by, until it ends.
+    private var contents: [Int: Set<String>] = [:]
 
     /// A place in the queue for a retrieve the user asks for now, explicitly
     /// queued when Command is held.
     @objc(ticketExplicitlyQueued:)
     public func ticket(explicitlyQueued: Bool) -> Ticket {
+        ticket(explicitlyQueued: explicitlyQueued, contents: [])
+    }
+
+    /// The same, for a retrieve that `startAhead(whatBrings:)` finds by any of `contents`.
+    func ticket(explicitlyQueued: Bool, contents: Set<String>) -> Ticket {
         condition.lock()
         defer { condition.unlock() }
         nextID += 1
         let ticket = Ticket(id: nextID)
+        self.contents[ticket.id] = contents
         _ = state.submit(ticket.id, explicitlyQueued: explicitlyQueued, policy: .current())
         return ticket
     }
@@ -450,6 +467,18 @@ public final class RetrieveQueue: NSObject, @unchecked Sendable {
         return true
     }
 
+    /// Starts the waiting retrieve that brings `content` ahead of those under
+    /// way, as Move to Top does. Returns whether one was moved.
+    @discardableResult
+    func startAhead(whatBrings content: String) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        guard let waiting = state.waiting.first(where: { contents[$0.id]?.contains(content) == true }),
+              state.startAhead(waiting.id, policy: .current()) else { return false }
+        condition.broadcast()
+        return true
+    }
+
     /// Puts a waiting retrieve at `index` of the line, from 0, as a row
     /// dragged in Activity asks. Returns whether its place changed.
     @discardableResult
@@ -493,6 +522,7 @@ public final class RetrieveQueue: NSObject, @unchecked Sendable {
         defer { condition.unlock() }
         _ = state.remove(ticket.id, policy: .current())
         labels[ticket.id] = nil
+        contents[ticket.id] = nil
         condition.broadcast()
     }
 }

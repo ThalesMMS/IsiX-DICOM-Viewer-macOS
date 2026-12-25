@@ -157,6 +157,37 @@ struct ImportFeedback: Sendable {
         onMainRunLoop { alerter(NSLocalizedString("Report import", comment: ""), message) }
     }
 
+    /// A report was edited here, and an SR brought another version of it: the study
+    /// has the later one, and nobody would know of the copy of the other. From the
+    /// main run loop, so that a computer that serves its database goes on serving.
+    func alertOtherReport(keptAt copy: String, patient: String, studyDate: Date?) {
+        guard !listenerErrorsHidden() else { return }
+        let alerter = alerter
+        onMainRunLoop {
+            let date = studyDate.flatMap { UserDefaults.dateTimeFormatter()?.string(from: $0) } ?? ""
+            alerter(NSLocalizedString("Report import", comment: ""), String(format: NSLocalizedString("A report changed on this computer was changed on another one too. The study has the later version, and a copy of the other was kept:\n\n%@\n\nPatient: %@\nStudy date: %@", comment: "Report import; followed by the path of the copy, the name of the patient and the date of the study"),
+                copy as NSString, patient as NSString, date as NSString))
+        }
+    }
+
+    /// The files a DICOMDIR names and its folder does not have, after the import
+    /// of those it has: an incomplete copy looks like a whole study. Each counts
+    /// once, though a folder and its DICOMDIR were given together. Nothing is said
+    /// when there are none, or by the thread of an import the user stopped, which
+    /// did not import the others.
+    func alertMissingFiles(_ files: [String]) {
+        var seen = Set<String>()
+        let missing = files.filter { seen.insert($0).inserted }
+        guard !missing.isEmpty, !Thread.current.isCancelled else { return }
+        alertIncompleteImport(String(format: NSLocalizedString("Files listed in the DICOMDIR that were not found: %ld. The other images were imported, but the studies may be incomplete.", comment: "%ld is the number of files; the first of them follow"), missing.count)
+            + "\n\n" + Self.firstLines(of: missing, separator: "\n"))
+    }
+
+    /// The first five of `lines`, and an ellipsis for the others.
+    static func firstLines(of lines: [String], separator: String) -> String {
+        (lines.prefix(5) + (lines.count > 5 ? ["…"] : [])).joined(separator: separator)
+    }
+
     /// A copy from a folder or a medium that took less than it was given, from
     /// the main run loop too.
     func alertIncompleteImport(_ message: String) {

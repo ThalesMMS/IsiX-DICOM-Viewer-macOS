@@ -52,6 +52,12 @@ public final class PlotView: NSView {
     /// removal notification comes from its -dealloc, and the plot window
     /// still compares it by identity.
     private unowned(unsafe) var curROI: ROI?
+    /// Whether a NaN is a pixel the file gives no value, where the line has a gap.
+    final var hasGaps = false
+    /// The text of a value, as the window writes the limits; nil without one.
+    final var valueText: ((Float) -> String)?
+    /// What the view says in the place of the line, when there is none.
+    final var notice: String?
 
     public override init(frame: NSRect) {
         super.init(frame: frame)
@@ -71,6 +77,8 @@ public final class PlotView: NSView {
     }
 
     public override func mouseDragged(with theEvent: NSEvent) {
+        // Without a line there is no place on the ROI to show: the division gives infinity.
+        guard dataSize > 0 else { return }
         let boundsRect = bounds
         let loc = convert(theEvent.locationInWindow, from: window?.contentView)
 
@@ -126,8 +134,19 @@ public final class PlotView: NSView {
         var minValue: Float
         var maxValue: Float
 
+        if let notice {
+            NSColor.white.set()
+            boundsRect.fill(using: .copy)
+            let attributes = roiChartTextAttributes(font: NSFont.labelFont(ofSize: 12.0), color: NSColor.black, paragraphStyle: .default)
+            (notice as NSString).draw(in: boundsRect.insetBy(dx: 4, dy: 4), withAttributes: attributes)
+            NSColor.black.set()
+            boundsRect.frame(withWidth: 1.0, using: .copy)
+            return
+        }
+
         guard let dataArray = dataArray else { return }
         if dataSize < 2 { return }
+        func isGap(_ index: Int) -> Bool { hasGaps && dataArray[index].isNaN }
 
         // Fill and frame the view, not the area needing redraw: since macOS 14
         // NSView no longer clips drawing to its bounds.
@@ -136,8 +155,9 @@ public final class PlotView: NSView {
         NSColor.white.set()
         aRect.fill(using: .copy)
 
-        minValue = dataArray[0]
-        maxValue = dataArray[0]
+        let first = (0..<dataSize).first { !isGap($0) } ?? 0
+        minValue = dataArray[first]
+        maxValue = dataArray[first]
         for index in 0..<dataSize {
             if minValue > dataArray[index] { minValue = dataArray[index] }
             if maxValue < dataArray[index] { maxValue = dataArray[index] }
@@ -159,7 +179,9 @@ public final class PlotView: NSView {
             let xx = Float((CGFloat(Int32(truncatingIfNeeded: index)) * boundsRect.size.width) / CGFloat(dataSize &- 1))
             let yy = Float(PlotView.plotY(dataArray[index], minValue: minValue, maxValue: maxValue, height: boundsRect.size.height))
 
-            if index == 0 {
+            if isGap(index) {
+                // Nothing is drawn to it, nor from it.
+            } else if index == 0 || isGap(index - 1) {
                 plotLine.move(to: NSMakePoint(CGFloat(xx), CGFloat(yy)))
             } else {
                 plotLine.line(to: NSMakePoint(CGFloat(xx), CGFloat(yy)))
@@ -218,9 +240,15 @@ public final class PlotView: NSView {
 
             NSColor.selectedContentBackgroundColor.set()
             lineRect = NSMakeRect(0, PlotView.plotY(dataArray[curMousePosition], minValue: minValue, maxValue: maxValue, height: boundsRect.size.height), boundsRect.size.width, 2)
-            lineRect.fill(using: .copy)
+            if !isGap(curMousePosition) { lineRect.fill(using: .copy) }
 
-            trace = String(format: "Y: %2.2f", Double(dataArray[curMousePosition]))
+            if isGap(curMousePosition) {
+                trace = "Y: " + NSLocalizedString("Not available", comment: "")
+            } else if let valueText {
+                trace = "Y: " + valueText(dataArray[curMousePosition])
+            } else {
+                trace = String(format: "Y: %2.2f", Double(dataArray[curMousePosition]))
+            }
 
             var yLabelPosition = lineRect.origin
             yLabelPosition.x += 2

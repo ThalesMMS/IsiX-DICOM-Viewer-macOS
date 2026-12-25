@@ -11,14 +11,15 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import IsiXDatabase
 
 /// Whether a Horos Cloud report (Encapsulated PDF / SR) belongs to a study.
 ///
 /// Horos Cloud writes a DICOM object for the report. When that object carries a
 /// new Study Instance UID, import used to open a second study. The same patient
 /// name is not a reason to join it: two people can share a name. The report
-/// belongs to a study when its Study Instance UID matches, or when it references
-/// that study or one of its SOP Instances. The original UID stays on the
+/// belongs to a study when its Study Instance UID matches, or when its
+/// references identify one compatible study. The original UID stays on the
 /// dictionary so the file on disk is not rewritten.
 @objc(HorosCloudReportAssociation)
 public final class CloudReportAssociation: NSObject {
@@ -114,52 +115,42 @@ public final class CloudReportAssociation: NSObject {
             ]
         }
 
-        let catalog = knownStudies.compactMap(StudyIdentity.init(dictionary:))
-        let refs = Identity.collect(from: report)
+        let catalog = catalog(for: knownStudies)
+        return decision(forReport: report, catalog: catalog, references: Identity.collect(from: report), owners: [:])
+    }
 
-        if let match = catalog.first(where: { $0.studyUID == reportUID && !reportUID.isEmpty }) {
+    private static func catalog(for studies: [[String: Any]]) -> CloudReportCatalog {
+        var catalog = CloudReportCatalog()
+        for entry in studies {
+            catalog.add(studyUID: string(entry["studyID"]), patientID: string(entry["patientID"]),
+                        patientUID: string(entry["patientUID"]), patientName: string(entry["patientName"]),
+                        instances: strings(entry["SOPUIDs"]) + strings(entry["SOPUID"]))
+        }
+        return catalog
+    }
+
+    private static func decision(forReport report: [String: Any], catalog: CloudReportCatalog,
+                                 references: Identity, owners: [String: String]) -> [String: Any] {
+        let reportUID = string(report["studyID"])
+        if let match = catalog.target(studyUID: reportUID, patientID: string(report["patientID"]),
+                                      referencedStudies: references.referencedStudyUIDs,
+                                      referencedInstances: references.referencedSOPUIDs, databaseOwners: owners) {
+            let same = match.studyUID == reportUID
+            let byStudy = references.referencedStudyUIDs.contains(match.studyUID)
             return [
                 belongsKey: true,
-                rewriteKey: false,
-                decisionKindKey: kindSameStudy,
-                reasonKey: "StudyInstanceUID matches the target study",
+                rewriteKey: !same,
+                decisionKindKey: same ? kindSameStudy : (byStudy ? kindReferencedStudy : kindReferencedInstance),
+                reasonKey: same ? "StudyInstanceUID matches the target study"
+                    : (byStudy ? "Referenced Study Instance UID belongs to the target study"
+                        : "Referenced SOP Instance UID belongs to the target study"),
                 targetStudyUIDKey: match.studyUID,
                 targetPatientUIDKey: match.patientUID,
                 originalStudyUIDResultKey: reportUID,
             ]
         }
 
-        if let match = catalog.first(where: { refs.referencedStudyUIDs.contains($0.studyUID) }) {
-            return [
-                belongsKey: true,
-                rewriteKey: true,
-                decisionKindKey: kindReferencedStudy,
-                reasonKey: "Referenced Study Instance UID belongs to the target study",
-                targetStudyUIDKey: match.studyUID,
-                targetPatientUIDKey: match.patientUID,
-                originalStudyUIDResultKey: reportUID,
-            ]
-        }
-
-        if let match = catalog.first(where: { !$0.sopUIDs.isDisjoint(with: refs.referencedSOPUIDs) }) {
-            return [
-                belongsKey: true,
-                rewriteKey: true,
-                decisionKindKey: kindReferencedInstance,
-                reasonKey: "Referenced SOP Instance UID belongs to the target study",
-                targetStudyUIDKey: match.studyUID,
-                targetPatientUIDKey: match.patientUID,
-                originalStudyUIDResultKey: reportUID,
-            ]
-        }
-
-        let reportName = string(report["patientName"])
-        let nameMatch = catalog.contains {
-            !$0.patientName.isEmpty
-                && $0.patientName.compare(reportName, options: [.caseInsensitive, .diacriticInsensitive])
-                == .orderedSame
-        }
-        if nameMatch && !reportName.isEmpty {
+        if catalog.contains(patientName: string(report["patientName"])) {
             return [
                 belongsKey: false,
                 rewriteKey: false,
@@ -173,7 +164,7 @@ public final class CloudReportAssociation: NSObject {
             belongsKey: false,
             rewriteKey: false,
             decisionKindKey: kindUnrelated,
-            reasonKey: "StudyInstanceUID and references do not belong to a known study",
+            reasonKey: "No single compatible study matches the report",
             originalStudyUIDResultKey: reportUID,
         ]
     }
@@ -187,40 +178,41 @@ public final class CloudReportAssociation: NSObject {
     }
 
     /// `existingStudies` may leave out SOPUIDs: a database holds millions of
-    /// images, and most reports match by Study UID. The lookup is asked only for
-    /// a report that did not, with the SOP Instance UIDs it references, and
-    /// answers which study owns each one.
+    /// images. Check the referenced instances together before changing a
+    /// grouping key, even if a study reference already names a candidate.
     @objc(associateReportsInFiles:existingStudies:studyUIDsForSOPInstanceUIDs:)
     public static func associateReports(inFiles files: NSArray, existingStudies: [Any],
                                         studyUIDsForSOPInstanceUIDs lookup: (([String]) -> [String: String])?) {
-        let dicts = files.compactMap { $0 as? NSMutableDictionary }
-        for dict in dicts {
-            mergeFileIdentity(into: dict)
-        }
+        associateReports(inFiles: files, mayBeReport: { _ in true }, existingStudies: { existingStudies },
+                         studyUIDsForSOPInstanceUIDs: lookup)
+    }
 
-        var catalog: [[String: Any]] = existingStudies.compactMap(asStringKeyedDictionary)
-        for dict in dicts where !isReportCandidate(dictionary(dict)) {
-            catalog.append(dictionary(dict))
-        }
-
-        for dict in dicts where isReportCandidate(dictionary(dict)) {
-            var decided = decision(forReport: dictionary(dict), knownStudies: catalog)
-            let belongs = (decided[belongsKey] as? Bool) ?? false
-            let refs = Identity.collect(from: dictionary(dict)).referencedSOPUIDs
-            if !belongs, let lookup, !refs.isEmpty {
-                let owners = lookup(Array(refs).sorted())
-                if !owners.isEmpty {
-                    let owned = catalog.map { entry -> [String: Any] in
-                        let uid = string(entry["studyID"])
-                        let sops = owners.filter { $0.value == uid }.map(\.key)
-                        guard !uid.isEmpty, !sops.isEmpty else { return entry }
-                        var withSOPs = entry
-                        withSOPs["SOPUIDs"] = strings(entry["SOPUIDs"]) + sops
-                        return withSOPs
-                    }
-                    decided = decision(forReport: dictionary(dict), knownStudies: owned)
-                }
+    /// The association of an import's batch, which has the images of whole exams
+    /// beside a report. Only the files of `mayBeReport` are read again, for what
+    /// the import does not read of them: the manufacturer and the references. The
+    /// others are known by what was read already. `existingStudies` is asked only
+    /// when one of them is a cloud report: the dose report of a CT is not.
+    static func associateReports(inFiles files: NSArray, mayBeReport: (NSDictionary) -> Bool, existingStudies: () -> [Any],
+                                 studyUIDsForSOPInstanceUIDs lookup: (([String]) -> [String: String])?,
+                                 identity: (String) -> [String: Any]? = { CloudReportAssociation.identity(fromFileAtPath: $0) }) {
+        var reports: [NSMutableDictionary] = [], others: [NSMutableDictionary] = []
+        for dict in files.compactMap({ $0 as? NSMutableDictionary }) {
+            guard mayBeReport(dict) else {
+                others.append(dict)
+                continue
             }
+            mergeFileIdentity(into: dict, identity: identity)
+            if isReportCandidate(dictionary(dict)) { reports.append(dict) } else { others.append(dict) }
+        }
+        guard !reports.isEmpty else { return }
+        let studies = existingStudies().compactMap(asStringKeyedDictionary) + others.map(dictionary)
+        let catalog = catalog(for: studies)
+        let pending = reports.filter { !catalog.contains(studyUID: string($0["studyID"])) }
+        let references = pending.map { Identity.collect(from: dictionary($0)) }
+        let instances = references.reduce(into: Set<String>()) { $0.formUnion($1.referencedSOPUIDs) }
+        let owners = instances.isEmpty ? [:] : lookup?(instances.sorted()) ?? [:]
+        for (dict, refs) in zip(pending, references) {
+            let decided = decision(forReport: dictionary(dict), catalog: catalog, references: refs, owners: owners)
             let rewrite = (decided[rewriteKey] as? Bool)
                 ?? ((decided[rewriteKey] as? NSNumber)?.boolValue ?? false)
             guard rewrite,
@@ -246,13 +238,14 @@ public final class CloudReportAssociation: NSObject {
     /// Study Instance UID, references and identity tags from a Part 10 file.
     @objc(identityFromFileAtPath:)
     public static func identity(fromFileAtPath path: String) -> [String: Any]? {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+        // Mapped: the reader stops at the Pixel Data, and the rest is not read.
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else { return nil }
         return DICOMUIDReader.identity(from: data)
     }
 
-    private static func mergeFileIdentity(into dict: NSMutableDictionary) {
+    private static func mergeFileIdentity(into dict: NSMutableDictionary, identity: (String) -> [String: Any]?) {
         let path = string(dict["filePath"])
-        guard !path.isEmpty, let identity = identity(fromFileAtPath: path) else { return }
+        guard !path.isEmpty, let identity = identity(path) else { return }
         if string(dict["studyID"]).isEmpty, let study = identity["studyID"] {
             dict["studyID"] = study
         }
@@ -274,7 +267,7 @@ public final class CloudReportAssociation: NSObject {
         if dict["patientName"] == nil, let name = identity["patientName"] {
             dict["patientName"] = name
         }
-        if dict["patientID"] == nil, let patientID = identity["patientID"] {
+        if string(dict["patientID"]).isEmpty, let patientID = identity["patientID"] {
             dict["patientID"] = patientID
         }
         dict["referencedSOPInstanceUIDs"] = union(
@@ -321,25 +314,6 @@ public final class CloudReportAssociation: NSObject {
     }
 }
 
-private struct StudyIdentity {
-    let studyUID: String
-    let patientUID: String
-    let patientName: String
-    let patientID: String
-    let sopUIDs: Set<String>
-
-    init?(dictionary: [String: Any]) {
-        let studyUID = CloudReportAssociation.string(dictionary["studyID"])
-        if studyUID.isEmpty { return nil }
-        self.studyUID = studyUID
-        patientUID = CloudReportAssociation.string(dictionary["patientUID"])
-        patientName = CloudReportAssociation.string(dictionary["patientName"])
-        patientID = CloudReportAssociation.string(dictionary["patientID"])
-        sopUIDs = Set(CloudReportAssociation.strings(dictionary["SOPUIDs"])
-            + CloudReportAssociation.strings(dictionary["SOPUID"]))
-    }
-}
-
 private struct Identity {
     var referencedStudyUIDs: Set<String> = []
     var referencedSOPUIDs: Set<String> = []
@@ -364,14 +338,14 @@ private enum DICOMUIDReader {
         var reader = Reader(data: data, offset: 132, explicit: true, littleEndian: true)
         var transferSyntax = "1.2.840.10008.1.2.1"
         var tags = CollectedTags()
-        reader.readDataset(into: &tags, inSequence: 0, stopGroup: 0x0003) { tag, vr, bytes in
+        guard reader.readDataset(into: &tags, inSequence: 0, stopGroup: 0x0003, onElement: { tag, _, bytes in
             if tag == 0x0002_0010 {
                 transferSyntax = decodeUI(bytes)
             }
-        }
+        }) else { return nil }
         reader.explicit = transferSyntax != "1.2.840.10008.1.2"
         reader.littleEndian = transferSyntax != "1.2.840.10008.1.2.2"
-        reader.readDataset(into: &tags, inSequence: 0, stopGroup: nil, onElement: nil)
+        guard reader.readDataset(into: &tags, inSequence: 0, stopGroup: nil, onElement: nil) else { return nil }
         guard !tags.studyUID.isEmpty || !tags.sopClassUID.isEmpty else { return nil }
         var result: [String: Any] = [:]
         if !tags.studyUID.isEmpty { result["studyID"] = tags.studyUID }
@@ -417,50 +391,57 @@ private struct Reader {
     var offset: Int
     var explicit: Bool
     var littleEndian: Bool
+    /// How many sequences and items are open around what is read.
+    let depth: Int
 
-    init(data: Data, offset: Int, explicit: Bool, littleEndian: Bool, limit: Int? = nil) {
+    init(data: Data, offset: Int, explicit: Bool, littleEndian: Bool, limit: Int? = nil, depth: Int = 0) {
         self.data = data
         self.limit = min(data.count, limit ?? data.count)
         self.offset = offset
         self.explicit = explicit
         self.littleEndian = littleEndian
+        self.depth = depth
     }
+
+    /// Sequences and items are read by recursion, on the 512 KB stack of the
+    /// import's thread: a file of a few kilobytes that nests thousands of them
+    /// took the application down. No report comes near 32 sequences, each with
+    /// its item, one inside the other.
+    private static let deepestNesting = 64
+    private let pixelData: UInt32 = 0x7FE0_0010
+    private let undefinedLength = 0xFFFF_FFFF
 
     private let itemStart: UInt32 = 0xFFFE_E000
     private let itemDelim: UInt32 = 0xFFFE_E00D
     private let seqDelim: UInt32 = 0xFFFE_E0DD
-    private let longExplicit: Set<String> = [
+    private static let longExplicit: Set<String> = [
         "OB", "OD", "OF", "OL", "OV", "OW", "SQ", "SV", "UC", "UN", "UR", "UT", "UV",
     ]
 
+    /// False when the file nests deeper than is read: what was collected until
+    /// there does not say what the file refers to.
     mutating func readDataset(into tags: inout CollectedTags,
                                inSequence: UInt32,
                                stopGroup: UInt16?,
-                               onElement: ((UInt32, String, Data) -> Void)?) {
+                               onElement: ((UInt32, String, Data) -> Void)?) -> Bool {
         while offset + 8 <= limit {
             let tag = peekTag()
             if let stopGroup, UInt16(tag >> 16) >= stopGroup {
-                return
+                return true
             }
             if tag == itemDelim || tag == seqDelim {
                 _ = readTag()
                 _ = readUInt32()
                 if tag == seqDelim || inSequence != 0 {
-                    return
+                    return true
                 }
                 continue
             }
             if tag == itemStart {
                 _ = readTag()
-                let length = readUInt32()
-                if length == 0xFFFF_FFFF {
-                    readDataset(into: &tags, inSequence: inSequence, stopGroup: stopGroup, onElement: onElement)
-                } else {
-                    let end = min(limit, offset + Int(length))
-                    var nested = Reader(data: data, offset: offset, explicit: explicit, littleEndian: littleEndian, limit: end)
-                    nested.readDataset(into: &tags, inSequence: inSequence, stopGroup: stopGroup, onElement: onElement)
-                    offset = end
-                }
+                let length = Int(readUInt32())
+                guard readNested(length, into: &tags, inSequence: inSequence, stopGroup: stopGroup, onElement: onElement)
+                else { return false }
                 continue
             }
 
@@ -469,7 +450,7 @@ private struct Reader {
             let length: Int
             if explicit && !isDelimitation(tag) {
                 vr = readVR()
-                if longExplicit.contains(vr) {
+                if Self.longExplicit.contains(vr) {
                     offset += 2
                     length = Int(readUInt32())
                 } else {
@@ -480,23 +461,23 @@ private struct Reader {
                 length = Int(readUInt32())
             }
 
-            if length == 0xFFFF_FFFF || vr == "SQ" || tag == 0x0008_1110 || tag == 0x0008_1115
-                || tag == 0x0008_1140 || tag == 0x0040_A375 || tag == 0x0008_1199 {
-                if length == 0xFFFF_FFFF {
-                    readDataset(into: &tags, inSequence: tag, stopGroup: stopGroup, onElement: onElement)
-                } else if vr == "SQ" || isSequenceTag(tag) {
-                    let end = min(limit, offset + length)
-                    var nested = Reader(data: data, offset: offset, explicit: explicit, littleEndian: littleEndian, limit: end)
-                    nested.readDataset(into: &tags, inSequence: tag, stopGroup: stopGroup, onElement: onElement)
-                    offset = end
-                } else {
-                    _ = consume(length)
-                }
+            // Before the sequences: compressed Pixel Data has no length either, and
+            // what its fragments hold is an image, not elements. Nothing looked for
+            // comes after that of the file; one inside a sequence is an icon's.
+            if tag == pixelData {
+                if depth == 0 { return true }
+                skipPixelData(length)
                 continue
             }
 
-            if tag == 0x7FE0_0010 || tag == 0x0042_0011 {
-                _ = consume(length)
+            if length == undefinedLength || vr == "SQ" || isSequenceTag(tag) {
+                guard readNested(length, into: &tags, inSequence: tag, stopGroup: stopGroup, onElement: onElement)
+                else { return false }
+                continue
+            }
+
+            if tag == 0x0042_0011 {
+                skip(length)
                 continue
             }
 
@@ -504,11 +485,34 @@ private struct Reader {
             onElement?(tag, vr, bytes)
             record(tag, inSequence: inSequence, bytes: bytes, into: &tags)
         }
+        return true
+    }
+
+    /// Reads the sequence or item that begins here, and goes past it.
+    private mutating func readNested(_ length: Int, into tags: inout CollectedTags, inSequence: UInt32, stopGroup: UInt16?,
+                                     onElement: ((UInt32, String, Data) -> Void)?) -> Bool {
+        guard depth < Self.deepestNesting else { return false }
+        let bounded = length != undefinedLength
+        let end = bounded ? min(limit, offset + length) : limit
+        var nested = Reader(data: data, offset: offset, explicit: explicit, littleEndian: littleEndian, limit: end, depth: depth + 1)
+        guard nested.readDataset(into: &tags, inSequence: inSequence, stopGroup: stopGroup, onElement: onElement) else { return false }
+        offset = bounded ? end : nested.offset
+        return true
+    }
+
+    /// Goes past Pixel Data, or past its fragments when it has no length.
+    private mutating func skipPixelData(_ length: Int) {
+        guard length == undefinedLength else { return skip(length) }
+        while offset + 8 <= limit, peekTag() == itemStart {
+            _ = readTag()
+            skip(Int(readUInt32()))
+        }
+        if peekTag() == seqDelim { skip(8) }
     }
 
     private func isSequenceTag(_ tag: UInt32) -> Bool {
         tag == 0x0008_1110 || tag == 0x0008_1115 || tag == 0x0008_1140
-            || tag == 0x0008_1199 || tag == 0x0040_A375 || tag == 0x0008_2112
+            || tag == 0x0008_1199 || tag == 0x0040_A375
     }
 
     private func isDelimitation(_ tag: UInt32) -> Bool {
@@ -602,6 +606,10 @@ private struct Reader {
             return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
         }
         return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    }
+
+    private mutating func skip(_ length: Int) {
+        offset = max(offset, min(limit, offset + length))
     }
 
     private mutating func consume(_ length: Int) -> Data {

@@ -48,6 +48,17 @@ ISIX_LEGACY_CLASS(Notifications)
 - (IsiXLegacyViewerSession*) isixSourceSession;
 - (long) isixSourceSlice;
 - (long) isixSourcePhase;
+/// Takes the geometry and the attributes the viewer's image has now.
+- (void) isixReloadInfo;
+/// The ROI measured on this image: by the application when both the ROI and
+/// the pixels are its own, else by the kit on the image's pixels. nil, noted
+/// as the failure of the command, when it cannot be measured.
+- (IsiXLegacyROIStatistics*) isixStatisticsOf: (IsiXLegacyROI*) roi;
+@end
+
+@interface IsiXLegacyDCMPix (IsiXLegacyROIValuesInternal)
+/// The statistics of getROIValue:::; nil when the ROI has no area, or no pixel of the image.
+- (IsiXLegacyROIStatistics*) isixOwnStatisticsOf: (IsiXLegacyROI*) roi;
 @end
 
 @interface IsiXLegacyROI (IsiXLegacyInternal)
@@ -59,8 +70,10 @@ ISIX_LEGACY_CLASS(Notifications)
 - (void) isixBindToSession: (IsiXLegacyViewerSession*) session state: (IsiXLegacyROIState*) state;
 - (void) isixAdoptHostState: (IsiXLegacyROIState*) state;
 - (void) isixUnbind;
-/// Gives the application the changes made to a ROI it has.
-- (void) isixPush;
+/// Gives the application the changes made to a ROI it has; NO when it refused them.
+- (BOOL) isixPush;
+/// The viewer the ROI is in; nil while it is in none.
+- (IsiXLegacyViewerSession*) isixSession;
 @end
 
 @interface IsiXLegacyDatabaseObject (IsiXLegacyInternal)
@@ -75,6 +88,10 @@ ISIX_LEGACY_CLASS(Notifications)
 @interface IsiXLegacyDicomImage (IsiXLegacyInternal)
 /// The database's image of a viewer's image; nil without the database.
 + (IsiXLegacyDicomImage*) isixImageWithSOPInstanceUID: (NSString*) uid frame: (long) frame;
+/// The same for all the images of a phase, in order: what the viewer says of
+/// each, or NSNull; its image, or NSNull for one the database lacks. Asks the
+/// database once for each series, and again only for what it does not have.
++ (NSArray*) isixImagesOfPhase: (NSArray*) infos;
 - (NSString*) isixStudyInstanceUID;
 @end
 

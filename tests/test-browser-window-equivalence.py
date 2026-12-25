@@ -50,6 +50,9 @@ BC = 'Horos/Sources/BrowserController.m'
 MARK = '- (BOOL) validateMenuItem: (NSMenuItem*) menuItem'
 SOURCES = ROOT / 'Horos/Sources'
 RULES = ROOT / 'Modules/IsiXDatabase/Sources/BrowserWindowRules.swift'
+# The title of Delete follows the command's own rule.
+DELETION_RULES = [ROOT / 'Modules/IsiXDatabase/Sources' / name
+                  for name in ('StudyListRowRules.swift', 'StudyListColumnTitles.swift', 'StoredBirthDate.swift')]
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument('--reference')
@@ -154,6 +157,16 @@ validate = objc_common(method(MARK))
 validate = validate.replace('[[NSFileManager defaultManager] fileExistsAtPath:report]', 'TestFileExists(report)')
 validate = validate.replace('[HorosReportImageInsertion kindOfReportPath:report] != HorosReportImageKindUnsupported', 'TestReportKind(report) != 0')
 validate = validate.replace('[[[NSApp mainWindow] windowController] isKindOfClass:[ViewerController class]]', 'TestMainIsViewer()')
+# Delete in the thumbnails' menu names the thumbnails also with the list or the history focused, where the
+# Objective-C let the focus win.
+for before, after in (
+        ('if( [self isThumbnailMenuItem: menuItem] || [[self window] firstResponder] == oMatrix)\n            matrixThumbnails = YES;',
+         'BOOL ofThumbnails = [self isThumbnailMenuItem: menuItem];'),
+        ('if( menuItem.menu == [databaseOutline menu] || [[self window] firstResponder] == databaseOutline || [[self window] firstResponder] == comparativeTable)',
+         'if( ofThumbnails == NO && (menuItem.menu == [databaseOutline menu] || [[self window] firstResponder] == databaseOutline || [[self window] firstResponder] == comparativeTable))')):
+    if validate.count(before) != 1:
+        sys.exit('FAIL: the title of Delete changed in the Objective-C; this test needs a new look')
+    validate = validate.replace(before, after)
 menus = objc_common(method('-(void)menuWillOpen:(NSMenu*)menu'))
 menus = menus.replace('[[AppController sharedAppController] workspaceMenu]', 'TestWorkspaceMenu()')
 menus = menus.replace('[HorosContextMenuPruning hideUnavailableItemsIn: menu groups: groups defaultTarget: self]', 'TestPrune(menu, groups)')
@@ -709,12 +722,11 @@ if 'return MainActor.assumeIsolated {' not in swift_function(pane_swift, 'noniso
         or 'guard Thread.isMainThread else { return nil }' not in swift_function(pane_swift, 'nonisolated static func lentFrame('):
     raise SystemExit('FAIL: BrowserPreviewPane.lentFrame no longer lends on the main thread alone')
 # -resetToDefaultDatabaseIfNecessary (+Bonjour.swift) hands the decision to
-# DatabaseOpener, which reads the typed preferences and the browser it serves:
-# its body runs here as the browser's, over the same stand-ins.
+# DatabaseOpener. Both resolvers receive the same configured location and
+# answer the path of the case. The Swift resolver only reads the location.
 opener_swift = swift('DatabaseOpener.swift')
 reset_swift = swift_function(opener_swift, 'func resetToDefaultIfNeeded(')
-for typed, plain_read in (('preferences[DatabasePreferences.defaultDatabaseLocation]', 'testDefaults.integer(forKey: "DEFAULT_DATABASELOCATION")'),
-                          ('preferences[DatabasePreferences.defaultDatabaseLocationURL]', 'testDefaults.string(forKey: "DEFAULT_DATABASELOCATIONURL")'),
+for typed, plain_read in (('DatabaseLocation.defaultPath(in: preferences)', 'DatabaseLocation.defaultPath(in: testDefaults)'),
                           ('func resetToDefaultIfNeeded()', 'func resetToDefaultDatabaseIfNecessary()'),
                           ('browser.', 'self.')):
     if typed not in reset_swift:
@@ -750,9 +762,12 @@ glue = '\n'.join([
     swift_function(pane_swift, 'private func raiseOutOfRange('),
     '@MainActor final class BrowserPreviewPane {\n    let browser: BrowserController\n'
     '    init(browser: BrowserController) { self.browser = browser }\n'
+    # No image is kept from thumbnails made before, which the Objective-C did not have.
+    '    func keptPosition(tag: Int) -> Int? { nil }\n'
     + '\n'.join([
         swift_function(pane_swift, 'func initAnimationSlider('),
         swift_function(pane_swift, 'private func animate('),
+        swift_function(pane_swift, 'private func setRange('),
         swift_function(pane_swift, 'func disableAnimation('),
         swift_function(pane_swift, 'private func resetPreviewToSlider('),
         swift_function(pane_swift, 'private static func lentFrameOnMainActor(').replace('private static func', 'static func'),
@@ -763,6 +778,7 @@ members = '\n'.join([
                + swift_function(toolbar_swift, '    func validateMenuItem(')),
     swift_function(menus_swift, 'func unlockStudies('),
     swift_function(menus_swift, 'func lockStudies('),
+    swift_function(menus_swift, 'private func writeLock('),
     swift_function(interface_swift, 'static func _currentModifierFlags('),
     swift_function(interface_swift, 'override func keyDown('),
     '    var previewPane: BrowserPreviewPane { BrowserPreviewPane(browser: self) }',
@@ -784,7 +800,8 @@ members = swift_common(members)
 # validate them, which this comparison leaves out.
 NEW_STUDY_COMMANDS = ('            DatabaseStudyCommands.addContextualItems(to: menu)\n'
                       '            StudyStates.addContextualItems(to: menu)\n'
-                      '            StudyOpeningCommands.addContextualItem(to: menu)\n')
+                      '            StudyOpeningCommands.addContextualItem(to: menu)\n'
+                      '            IncompleteStudyMarks.addContextualItems(to: menu)\n')
 if members.count(NEW_STUDY_COMMANDS) != 1 or 'Convert to DICOM PDF' not in members.split(NEW_STUDY_COMMANDS)[0][-400:]:
     sys.exit('FAIL: the list menu no longer adds the study commands after Convert to DICOM PDF; this test needs a new look')
 members = members.replace(NEW_STUDY_COMMANDS, '')
@@ -824,6 +841,17 @@ func text(_ value: Any?) -> String {
     return (value as AnyObject).description
 }
 func GetCurrentKeyModifiers() -> UInt32 { testCarbonModifiers }
+/// Whether the selection has marked images: asked as the images themselves, which the Objective-C counted.
+@MainActor struct TestMarkedImages {
+    let browser: BrowserController
+    func hasROIImages(_ sender: Any?) -> Bool { !browser.roiImages(sender).isEmpty }
+    func hasROIsOrKeyImages(_ sender: Any?) -> Bool { !browser.roisAndKeyImages(sender).isEmpty }
+    func hasKeyImages(_ sender: Any?) -> Bool { !browser.keyImages(sender).isEmpty }
+}
+struct RoutingRule {
+    let isActivated: Bool
+    init?(propertyList: Any) { isActivated = ((propertyList as? NSDictionary)?.object(forKey: "activated") as? NSNumber)?.boolValue ?? true }
+}
 
 final class TestDefaults: NSObject {
     var values = NSMutableDictionary()
@@ -933,8 +961,10 @@ final class TestDatabase: NSObject {
     var isReadOnly: Bool { readOnly }
 }
 
-enum DicomDatabase {
-    static func baseDirPath(forMode mode: Int32, path: String?) -> String? {
+enum DatabaseLocation {
+    static func defaultPath(in defaults: TestDefaults) -> String? {
+        let mode = Int32(truncatingIfNeeded: defaults.integer(forKey: "DEFAULT_DATABASELOCATION"))
+        let path = defaults.string(forKey: "DEFAULT_DATABASELOCATIONURL")
         rec("base \(mode) \(path ?? "nil")"); return caseValue("defaultPath") as? String
     }
 }
@@ -972,6 +1002,8 @@ final class DCMPix: NSObject, NSCopying {
     var name = ""
     var pwidth = 0, pheight = 0
     var storage: UnsafeMutablePointer<Float>?
+    /// The DICOM overlays, which the reference had in the pixels it copied.
+    var overlayLayer: String?
     var fImage: UnsafeMutablePointer<Float>? {
         get { storage }
         set { storage = newValue; if let image = newValue { rec(String(format: "pixels %@ %g %g", name, Double(image[0]), Double(image[pheight * pwidth - 1]))) } }
@@ -997,10 +1029,19 @@ final class ViewerController: NSObject {
     func fileList() -> [Any]! { files }
     func pixList() -> [Any]! { pixes }
     func volumeData() -> Data? { nil }
+    @objc func loadWindowsState(_ sender: Any?) {}
 }
 
 class TestResponder: NSResponder {
     override func keyDown(with event: NSEvent) { rec("super keyDown \(event.characters ?? "")") }
+}
+
+/// The writer of the rows, which also saves them and tells a server (test-lock-studies-saved.py runs it).
+@MainActor enum StudyListRowWriter {
+    struct Change { let row: Any, key: String, value: Any? }
+    static func write(_ changes: [Change], shown: TestDatabase?) {
+        for change in changes { (change.row as! Row).setValue(change.value, forKey: change.key) }
+    }
 }
 
 @MainActor final class BrowserController: TestResponder {
@@ -1028,6 +1069,7 @@ class TestResponder: NSResponder {
     var horos_splitComparative: NSSplitView?
     var window: TestWindow?
 
+    var markedImages: TestMarkedImages { TestMarkedImages(browser: self) }
     func roiImages(_ sender: Any!) -> [Any]! { rec("roi images"); return Array(repeating: 1, count: (caseValue("roi") as? Int) ?? 0) }
     func roisAndKeyImages(_ sender: Any!) -> [Any]! { rec("rois and keys"); return Array(repeating: 1, count: (caseValue("roisKeys") as? Int) ?? 0) }
     func keyImages(_ sender: Any!) -> [Any]! { rec("key images"); return Array(repeating: 1, count: (caseValue("keys") as? Int) ?? 0) }
@@ -1050,7 +1092,7 @@ class TestResponder: NSResponder {
     @discardableResult func outlineViewRefresh() -> String! { rec("outline refresh"); return nil }
     func refreshMatrix(_ sender: Any!) { rec("refresh matrix") }
     func resetToLocalDatabase() { rec("reset to local") }
-    @objc func albumTableDoublePressed(_ s: Any!) {}
+    @objc func editClickedAlbum(_ s: Any!) {}
     @objc func addAlbum(_ s: Any!) {}
     @objc func addSmartAlbum(_ s: Any!) {}
     @objc func saveAlbums(_ s: Any!) {}
@@ -1471,7 +1513,7 @@ with tempfile.TemporaryDirectory(prefix='horos-browser-window-') as tmp:
     if built.returncode:
         sys.exit('FAIL: the Objective-C reference does not compile:\n' + built.stderr[-3000:])
     (tmp / 'main.swift').write_text(SWIFT)
-    built = subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-swift-version', '6', '-o', str(tmp / 'current'), str(RULES), str(tmp / 'main.swift')],
+    built = subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-swift-version', '6', '-o', str(tmp / 'current'), str(RULES), *map(str, DELETION_RULES), str(tmp / 'main.swift')],
                            capture_output=True, text=True, timeout=300)
     if built.returncode:
         sys.exit('FAIL: the Swift does not compile:\n' + built.stderr[-3000:])
@@ -1481,6 +1523,27 @@ with tempfile.TemporaryDirectory(prefix='horos-browser-window-') as tmp:
         sys.exit('FAIL: a driver failed (%d, %d):\n' % (objc.returncode, swift.returncode)
                  + objc.stderr[-1500:].decode('utf-8', 'replace') + swift.stderr[-1500:].decode('utf-8', 'replace'))
     a, b = objc.stdout.decode('utf-8').split('\n'), swift.stdout.decode('utf-8').split('\n')
+    # The patient's history came beside the local command after the Objective-C, which had it between two
+    # separators further down: the reference has the item, with one separator less, where the list has it now.
+    for at in reversed([i for i, line in enumerate(a) if line.startswith('menus ') and '| querySelectedStudy: |' in line]):
+        item, menu = a[at], ' '.join(a[at].split(' ')[:2]) + ' '
+        local = max((i for i in range(at) if a[i].startswith(menu + 'Display only this patient |')), default=None)
+        if local is None or a[at - 1] != menu + '---' or a[at + 1] != menu + '---':
+            continue
+        a[local + 1:at + 2] = [item] + a[local + 1:at]
+    # Edit Album acts on the album clicked, as Delete Album beside it, and is offered with it alone; the
+    # Objective-C edited the selected one, for any click.
+    for at in reversed([i for i, line in enumerate(a) if line.startswith('menus ') and ' Edit Album | ' in line]):
+        menu = ' '.join(a[at].split(' ')[:2]) + ' '
+        if any(line.startswith(menu + 'Delete Album |') for line in a):
+            a[at] = a[at].replace('albumTableDoublePressed:', 'editClickedAlbum:')
+        else:
+            del a[at:at + 2]
+    # The title of a routing rule says that it is off. The Objective-C disabled each, which the menu undid as it opened.
+    for at, line in enumerate(a):
+        if line.startswith('menus ') and '| applyRoutingRule: | nil | 0 | {' in line:
+            line = line.replace('| nil | 0 |', '| nil | 1 |')
+            a[at] = line.replace(' | applyRoutingRule:', ' (Off) | applyRoutingRule:') if 'activated=0' in line else line
     if args.dump:
         args.dump.mkdir(parents=True, exist_ok=True)
         (args.dump / 'reference.txt').write_bytes(objc.stdout)

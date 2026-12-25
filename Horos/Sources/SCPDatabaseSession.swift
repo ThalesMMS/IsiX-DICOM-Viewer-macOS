@@ -46,8 +46,8 @@ import IsiXPreferences
 /// The listener's database for one association: the C-FIND, C-MOVE and C-GET
 /// requests it answers from the index (SCPDatabaseSession+Find.swift and
 /// +Retrieve.swift), and the C-STOREs it receives, which it hands to the
-/// active database's incoming folder. The C-STORE sub-operations a C-GET of
-/// the query nodes receives use one too. The DCMTK adapter calls it on its
+/// incoming folder of one database, to the end. The C-STORE sub-operations a
+/// C-GET of the query nodes receives use one too. The DCMTK adapter calls it on its
 /// association's thread only. The index is read through `LocalMetadataQuerying`,
 /// on a private-queue context of the default database made for each read,
 /// never in the UI's context; only values come back.
@@ -55,6 +55,16 @@ final class SCPDatabaseSession: NSObject, IsiXDCMTKSCPDatabase, @unchecked Senda
 
     /// The peer's AE title; for a C-GET's own sub-operations, the title it called.
     let callingAETitle: String
+
+    /// The database this association fills: the active one when it began, and
+    /// the same for each of its files. Asked for again at each one, an exam that
+    /// was arriving when another database was opened was left in part in each.
+    /// Held, so that the importer goes on with its folder.
+    private let receiver: DicomDatabase?
+    private var receivedFiles = false
+
+    /// The C-MOVEs under way, whose files come on associations of their nodes.
+    static let moveArrivals = MoveArrivals()
 
     /// What the process shares: the default database, the preferences and the
     /// browser's network-log switch.
@@ -73,6 +83,7 @@ final class SCPDatabaseSession: NSObject, IsiXDCMTKSCPDatabase, @unchecked Senda
     // The current retrieve: the files to send, the next one, its log entry and
     // the AE title of its move destination.
     var retrievePaths: [String]?
+    var retrieveUIDs: [String: String] = [:]
     var retrievePosition = 0
     var retrieveLog: NSMutableDictionary?
     var moveDestination: [UInt8] = []
@@ -82,14 +93,22 @@ final class SCPDatabaseSession: NSObject, IsiXDCMTKSCPDatabase, @unchecked Senda
     private var receivedCount: Int32 = 0
     private var incomplete = false
 
-    /// The session of an association: the listener's, and a C-GET's for its
-    /// own sub-operations.
+    /// The session of an association of the listener. One of a node that a
+    /// C-MOVE of ours is asking goes where that retrieve began.
     convenience init(callingAETitle: String) {
-        self.init(callingAETitle: callingAETitle, processGraph: ProcessGraph.process)
+        let retrieving = Self.moveArrivals.database(forAssociationFrom: callingAETitle).flatMap { DicomDatabase.existingDatabase(atPath: $0) }
+        self.init(callingAETitle: callingAETitle, receiver: retrieving ?? DicomDatabase.activeLocal())
     }
 
-    init(callingAETitle: String, processGraph: ProcessGraph) {
+    /// The session of what `receiver` receives: a C-GET's, for its own
+    /// sub-operations.
+    convenience init(callingAETitle: String, receiver: DicomDatabase?) {
+        self.init(callingAETitle: callingAETitle, receiver: receiver, processGraph: ProcessGraph.process)
+    }
+
+    init(callingAETitle: String, receiver: DicomDatabase?, processGraph: ProcessGraph) {
         self.callingAETitle = callingAETitle
+        self.receiver = receiver
         self.processGraph = processGraph
         localMetadata = processGraph.localStudyReader(reading: .defaultDatabase)
         super.init()
@@ -103,7 +122,7 @@ final class SCPDatabaseSession: NSObject, IsiXDCMTKSCPDatabase, @unchecked Senda
     // MARK: - Received instances
 
     var receivingDirectory: String {
-        processGraph.databaseIngest.receivingFolder
+        processGraph.databaseIngest.receivingFolder(of: receiver)
     }
 
     /// Moves a complete received file into the incoming folder, where the
@@ -111,7 +130,8 @@ final class SCPDatabaseSession: NSObject, IsiXDCMTKSCPDatabase, @unchecked Senda
     func publishReceivedFile(atPath path: String) -> String? {
         let ingest = processGraph.databaseIngest
         let name = path.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? path
-        let publication = ingest.publish(fileAt: path, named: name, into: ingest.listenerFolder(), preset: .listener)
+        let publication = ingest.publish(fileAt: path, named: name, into: ingest.listenerFolder(of: receiver), preset: .listener)
+        receivedFiles = true
         guard !publication.succeeded else { return nil }
         let failure = publication.errorNumber
         let folder = String(decoding: publication.folder.path.utf8.prefix(2048), as: UTF8.self)
@@ -132,15 +152,26 @@ final class SCPDatabaseSession: NSObject, IsiXDCMTKSCPDatabase, @unchecked Senda
         if let attributes { updateReceiveLog(attributes) }
     }
 
+    /// A large instance can take longer to arrive than the DICOM timeout: a
+    /// retrieve that waits for it must not take the peer for silent.
+    func didReceivePart(ofInstance sopInstanceUID: String) {
+        tellRetrieves("HorosDICOMStoreProgressed", ["uid": sopInstanceUID])
+    }
+
     func didEndStore(ofInstance sopInstanceUID: String, study studyInstanceUID: String, series seriesInstanceUID: String,
                      status: UInt16) {
-        NotificationCenter.default.post(name: Notification.Name("HorosDICOMStoreCompleted"), object: nil, userInfo: [
+        tellRetrieves("HorosDICOMStoreCompleted", [
             "uid": sopInstanceUID, "study": studyInstanceUID, "series": seriesInstanceUID, "status": NSNumber(value: status)])
         // A viewer that shows this study gets the instance without waiting for
         // the importer's timer.
         if status == 0 {
             DatabaseIngest.process.instanceQueued(ofStudy: studyInstanceUID)
         }
+    }
+
+    /// What the retrieve inventories and the query window hear of a C-STORE.
+    private func tellRetrieves(_ name: String, _ store: [String: Any]) {
+        NotificationCenter.default.post(name: Notification.Name(name), object: nil, userInfo: store)
     }
 
     /// One network log entry per association: what it received, and from whom.
@@ -194,6 +225,11 @@ final class SCPDatabaseSession: NSObject, IsiXDCMTKSCPDatabase, @unchecked Senda
 
     /// The log entries say how the association and its retrieve ended.
     func close() {
+        // The listener asks for an import by the active database, which may be
+        // another by now: what came last would wait for this one to be opened.
+        if receivedFiles, let receiver, receiver !== DicomDatabase.activeLocal() {
+            processGraph.databaseIngest.requestImport(of: receiver)
+        }
         if let log = receiveLog {
             log["logMessage"] = incomplete ? "Incomplete" : "Complete"
             log["logEndTime"] = Date()
@@ -201,7 +237,7 @@ final class SCPDatabaseSession: NSObject, IsiXDCMTKSCPDatabase, @unchecked Senda
             receiveLog = nil
         }
         if let log = retrieveLog {
-            if retrievePosition < (retrievePaths?.count ?? 0) { log["logMessage"] = "Incomplete" }
+            log["logMessage"] = "Incomplete"
             log["logEndTime"] = Date()
             (LogManager.currentLogManager() as? LogManager)?.addLogLine(log)
             retrieveLog = nil

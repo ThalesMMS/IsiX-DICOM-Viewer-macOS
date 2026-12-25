@@ -52,6 +52,7 @@
 + (BOOL) isDICOMFileDCMTK:(NSString *) file; /**< Check for validity of DICOM using DCMTK */
 + (BOOL) isNRRDFile:(NSString *) file; /**< A file named as NRRD, which the import recognises to refuse: nothing reads the format */
 + (NSString*) getDicomField: (NSString*) field forFile: (NSString*) path;
++ (NSString *)getDicomFieldForGroup:(int)group element:(int)element forFile:(NSString *)path;
 + (NSDictionary*) acquisitionTimingForFile: (NSString*) path;
 /** `ff` is a DcmFileFormat, which the caller keeps alive. */
 + (NSString*) getDicomFieldForGroup:(int) gr element: (int) el forDcmFileFormat: (void*) ff;

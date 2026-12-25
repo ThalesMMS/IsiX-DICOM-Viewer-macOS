@@ -63,8 +63,6 @@ final class PreferenceChangeResponder {
     /// The preferences as the previous check read them.
     private var previous: [String: Any] = [:]
     private var pendingCheck: Timer?
-    /// The servers' settings apply when the application starts again: said once.
-    private var showsRestartNotice = false
     private var observer: (any NSObjectProtocol)?
 
     init(listener: DICOMListenerController, windowArranger: ViewerWindowArranger, processGraph: ProcessGraph) {
@@ -83,7 +81,6 @@ final class PreferenceChangeResponder {
     func start() {
         previous = processGraph.preferences.dictionaryRepresentation()
         listener.noteAppliedSettings()
-        showsRestartNotice = true
         observer = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil,
                                                           queue: nil) { [weak self] _ in
             // The defaults post their change on the thread that wrote them.
@@ -135,6 +132,8 @@ final class PreferenceChangeResponder {
                 }
             }
             processGraph.currentBrowser?.horos_imageView?.needsDisplay = true
+            // The orthogonal MPR lays the DICOM overlays over the series it cuts.
+            redrawOtherWindows()
         }
         if change.previousStudyMarks {
             ViewerStudyColouring.previousStudySettingsChanged(among: viewers.displayedViewers)
@@ -149,15 +148,19 @@ final class PreferenceChangeResponder {
             NSLog("*** isKindOfClass NSString")
         }
 
+        // The Database pane does it itself, and then there is nothing left to do.
+        if change.patientUIDFields && DatabaseStartupRepairs.followPatientUIDFields() {
+            processGraph.currentBrowser?.refreshDatabase(nil)
+        }
         if change.databaseRefresh {
             processGraph.currentBrowser?.setDBDate()
             _ = processGraph.currentBrowser?.outlineViewRefresh()
         }
-        // The DICOM listeners take their settings at once; the other servers
-        // need the application restarted.
+        // The DICOM listeners take their settings at once, as the web server
+        // does by itself; the others need the application restarted, which is
+        // said at every change: the one that matters may not be the first.
         listener.applySettingsIfChanged()
-        if change.listenerRestart && showsRestartNotice {
-            showsRestartNotice = false
+        if change.listenerRestart {
             HorosAlertPanel.run(title: NSLocalizedString("DICOM Listener", comment: ""), message: NSLocalizedString("Restart IsiX DICOM Viewer to apply these changes.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
         }
         if change.databaseColumns {
@@ -168,17 +171,16 @@ final class PreferenceChangeResponder {
         }
         DCMPix.checkUserDefaults(true)
 
-        if change.viewerRefresh || change.viewerReload {
+        if change.viewerRefresh {
             let displayed = viewers.displayedViewers
             for viewer in displayed {
                 viewer.needsDisplayUpdate()
-                if change.viewerReload {
-                    viewer.displayDICOMOverlays(nil)
-                }
             }
             for viewer in displayed where viewer.window?.isMainWindow == true {
                 viewer.copySettingsToOthers(nil)
             }
+            // The planes of the MPR windows write the same labels.
+            redrawOtherWindows()
         }
 
         CompressionSettingsNormalization.normalize(in: preferences)
@@ -196,6 +198,21 @@ final class PreferenceChangeResponder {
         if change.listenerRestart && preferences[NetworkPreferences.usesHostNameForAETitle] {
             listener.setAETitleToHostname()
         }
+    }
+
+    /// The image views of the windows that are no 2D viewer's: the planes of the MPR windows.
+    private func redrawOtherWindows() {
+        for window in NSApp.windows where window.isVisible && !(window.windowController is ViewerController) {
+            Self.redrawImageViews(in: window.contentView)
+        }
+    }
+
+    /// The image views under `view` draw again what they show, without reading
+    /// their image or, in a reconstruction, cutting their plane again.
+    private static func redrawImageViews(in view: NSView?) {
+        guard let view else { return }
+        if view is DCMView { view.needsDisplay = true }
+        view.subviews.forEach { redrawImageViews(in: $0) }
     }
 
     /// The series lists after their mode or their visibility changed: the

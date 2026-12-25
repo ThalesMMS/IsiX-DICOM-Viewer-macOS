@@ -67,14 +67,6 @@ import IsiXPreferences
         #expect(SeriesExportSettings.seriesNumber(.series, minute: 59, second: 59) == 5418)
     }
 
-    @Test func theWindowIsConvertedAsCDid() {
-        #expect(SeriesExportSettings.windowValue(40.9) == 40)
-        #expect(SeriesExportSettings.windowValue(-40.9) == -40)
-        #expect(SeriesExportSettings.windowValue(.nan) == 0)
-        #expect(SeriesExportSettings.windowValue(.infinity) == Int.max)
-        #expect(SeriesExportSettings.windowValue(-.infinity) == Int.min)
-    }
-
     @Test func theSheetOffersTheFormatsTheImageAllows() {
         typealias Format = SeriesExportSettings.SheetFormat
         // A grey image: every format; with ROIs it is captured, without them its RGB capture becomes 16 bits.

@@ -129,6 +129,7 @@ let OsirixAddToDBNotificationImagesArray = "OsiriXAddToDBArray"
 let OsirixAddToDBNotificationImagesPerAETDictionary = "PerAETDictionary"
 
 class DicomDatabase: N2ManagedDatabase {
+    let databaseWriterGate = DatabaseWriterGate()
     override var managedObjectModel: NSManagedObjectModel! { sharedModel }
     override func saveModel() -> Bool { false }
     func modelVersionFilePath() -> String! {

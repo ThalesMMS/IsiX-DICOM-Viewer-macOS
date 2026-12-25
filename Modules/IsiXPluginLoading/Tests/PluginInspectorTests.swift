@@ -93,15 +93,20 @@ struct SyntheticMachO {
         return header + commands
     }
 
-    /// A universal file holding the given thin images.
-    static func fat(_ images: [SyntheticMachO]) -> Data {
+    /// A universal file holding the given thin images; `wide` with the 64-bit
+    /// offsets and sizes of FAT_MAGIC_64.
+    static func fat(_ images: [SyntheticMachO], wide: Bool = false) -> Data {
         let thin = images.map { $0.data() }
         var data = Data()
-        data.append(be(0xCAFE_BABE)); data.append(be(UInt32(images.count)))
+        data.append(be(wide ? 0xCAFE_BABF : 0xCAFE_BABE)); data.append(be(UInt32(images.count)))
         var offset = UInt32(4096)
         for (image, bytes) in zip(images, thin) {
             data.append(be(image.cpuType)); data.append(be(image.cpuSubtype))
-            data.append(be(offset)); data.append(be(UInt32(bytes.count))); data.append(be(12))
+            if wide { data.append(be(0)) }
+            data.append(be(offset))
+            if wide { data.append(be(0)) }
+            data.append(be(UInt32(bytes.count))); data.append(be(12))
+            if wide { data.append(be(0)) }
             offset += 4096
         }
         for bytes in thin {
@@ -109,6 +114,13 @@ struct SyntheticMachO {
             data.append(bytes)
         }
         return data
+    }
+
+    /// The header of a universal file with 64-bit offsets, whose only slice
+    /// is said to be at `offset`: 40 bytes, and nothing after them.
+    static func wideHeader(sliceAt offset: UInt64) -> Data {
+        let fields: [UInt32] = [0xCAFE_BABF, 1, 0x0100_000C, 0, UInt32(offset >> 32), UInt32(truncatingIfNeeded: offset), 0, 0x100, 12, 0]
+        return fields.reduce(into: Data()) { $0.append(be($1)) }
     }
 }
 
@@ -258,6 +270,22 @@ final class SyntheticBundle {
         let volume = try inspect(info { $0["IsiXPluginCapabilities"] = ["viewer.read", "roi", "viewer.volume"] })
         #expect(volume.isLoadable)
         #expect(volume.manifest?.capabilities == ["viewer.read", "roi", "viewer.volume"])
+        // Results refused once the images they came from moved.
+        let source = try inspect(info { $0["IsiXPluginCapabilities"] = ["viewer.write", "viewer.source"] })
+        #expect(source.isLoadable && source.manifest?.capabilities == ["viewer.write", "viewer.source"])
+        // The unit of the values of a derived series.
+        let unit = try inspect(info { $0["IsiXPluginCapabilities"] = ["viewer.write", "viewer.unit"] })
+        #expect(unit.isLoadable && unit.manifest?.capabilities == ["viewer.write", "viewer.unit"])
+        // The study or series a record was read from, and the database it is in.
+        let record = try inspect(info { $0["IsiXPluginCapabilities"] = ["database.read", "database.record", "database.identity"] })
+        #expect(record.isLoadable && record.manifest?.capabilities == ["database.read", "database.record", "database.identity"])
+        let arrival = try inspect(info { $0["IsiXPluginCapabilities"] = ["database.read", "database.arrival", "database.series"] })
+        #expect(arrival.isLoadable && arrival.manifest?.capabilities == ["database.read", "database.arrival", "database.series"])
+        let modality = try inspect(info { $0["IsiXPluginCapabilities"] = ["database.import", "database.modality"] })
+        #expect(modality.isLoadable && modality.manifest?.capabilities == ["database.import", "database.modality"])
+        // Sending turned off told apart from a node that failed.
+        let sending = try inspect(info { $0["IsiXPluginCapabilities"] = ["network.send", "network.disabled"] })
+        #expect(sending.isLoadable && sending.manifest?.capabilities == ["network.send", "network.disabled"])
     }
 
     @Test func architecture() throws {
@@ -272,24 +300,40 @@ final class SyntheticBundle {
         let bundle = try SyntheticBundle(executable: SyntheticMachO.fat([.x86_64(), SyntheticMachO()]))
         #expect(intelHost.inspect(bundleAt: bundle.url).isLoadable)
         #expect(try inspect(executable: Data("#!/bin/sh\n".utf8)).diagnostics == [.unreadableExecutable])
+        // A damaged file whose slice is beyond any file is refused like it, in either format.
+        for offset: UInt64 in [.max, 0x7FFF_FFFF_FFFF_FFFF] {
+            let damaged = SyntheticMachO.wideHeader(sliceAt: offset)
+            #expect(try inspect(executable: damaged).diagnostics == [.unreadableExecutable])
+            #expect(try inspect(name: "Former.horosplugin", executable: damaged).diagnostics == [.unreadableExecutable])
+        }
         var application = SyntheticMachO()
         application.fileType = 2
         #expect(try inspect(executable: application.data()).diagnostics == [.notLoadableExecutable])
     }
 
     @Test func codeForAppleSiliconAloneOnAnX86Host() throws {
-        // Under Rosetta, the application opened natively would load the plugin; on an Intel Mac, the plugin may
-        // have no x86_64 build at all.
+        // A translated process can belong to either package. Only a universal
+        // host can open natively without installing another build.
         let system = OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
         let bundle = try SyntheticBundle(executable: SyntheticMachO().data())
-        let rosetta = PluginInspector(hostArchitecture: "x86_64", hostIsTranslated: true, runningSystem: system)
+        let rosetta = PluginInspector(hostArchitecture: "x86_64", hostIsTranslated: true, hostHasArm64: true, runningSystem: system)
             .inspect(bundleAt: bundle.url)
-        #expect(rosetta.diagnostics == [.nativeCodeUnderRosetta(found: ["arm64"])])
-        #expect(rosetta.summary == "The plugin is built for arm64; this application runs as x86_64 under Rosetta. Quit it, turn off \u{201C}Open using Rosetta\u{201D} in its Get Info window in the Finder, and open it again.")
+        #expect(rosetta.diagnostics == [.nativeCodeUnderRosetta(found: ["arm64"], hostHasArm64: true)])
+        #expect(rosetta.summary.contains("Open using Rosetta"))
+        let thin = PluginInspector(hostArchitecture: "x86_64", hostIsTranslated: true, hostHasArm64: false, runningSystem: system)
+        let translatedThin = thin.inspect(bundleAt: bundle.url)
+        #expect(translatedThin.diagnostics == [.nativeCodeUnderRosetta(found: ["arm64"], hostHasArm64: false)])
+        #expect(translatedThin.summary.contains("Install and open the arm64 version"))
+        #expect(!translatedThin.summary.contains("Finder"))
         let intel = PluginInspector(hostArchitecture: "x86_64", hostIsTranslated: false, runningSystem: system)
             .inspect(bundleAt: bundle.url)
         #expect(intel.diagnostics == [.architectureMismatch(found: ["arm64"], required: "x86_64")])
-        #expect(intel.summary == "The plugin is built for arm64, for Macs with Apple silicon; this application runs as x86_64. Obtain a plugin built for x86_64, if its author makes one.")
+        #expect(intel.summary.contains("Intel Mac requires an x86_64 version of the plugin"))
+        #expect(!intel.summary.contains("Rosetta"))
+        var arm64e = SyntheticMachO()
+        arm64e.cpuSubtype = 2
+        let otherABI = try SyntheticBundle(executable: arm64e.data())
+        #expect(thin.inspect(bundleAt: otherABI.url).diagnostics == [.architectureMismatch(found: ["arm64e"], required: "x86_64")])
         // Code of neither kind under Rosetta keeps the plain refusal.
         let former = try SyntheticBundle(executable: SyntheticMachO.fat([.i386()]))
         let translated = PluginInspector(hostArchitecture: "x86_64", hostIsTranslated: true, runningSystem: system)
@@ -388,6 +432,12 @@ final class SyntheticBundle {
 
     @Test func extensionAndEmbeddedKit() throws {
         #expect(try inspect(name: "Example.plugin").diagnostics == [.notVersion1Bundle(pathExtension: "plugin")])
+        // The case of the extension does not matter, as for the Finder and for the admission.
+        for name in ["Example.IsiXPlugin", "Example.ISIXPLUGIN"] {
+            let inspection = try inspect(name: name)
+            #expect(inspection.diagnostics == [], "\(name)")
+            #expect(inspection.manifest?.version == "1.0", "\(name)")
+        }
         let bundle = try SyntheticBundle()
         try FileManager.default.createDirectory(at: bundle.url.appendingPathComponent("Contents/Frameworks/IsiXPluginKit.framework"),
                                                 withIntermediateDirectories: true)
@@ -509,6 +559,20 @@ final class SyntheticBundle {
         var truncated = SyntheticMachO().data()
         truncated.removeLast(20)
         #expect(throws: MachOImage.ReadError.truncated) { try MachOImage(data: truncated) }
+    }
+
+    /// The 64-bit form of the universal header, whose offsets a damaged file
+    /// can put beyond what an Int holds, or just under it.
+    @Test func universalWith64BitOffsets() throws {
+        let universal = try MachOImage(data: SyntheticMachO.fat([.x86_64(), SyntheticMachO()], wide: true))
+        let narrow = try MachOImage(data: SyntheticMachO.fat([.x86_64(), SyntheticMachO()]))
+        #expect(universal == narrow)
+        #expect(universal.architectures == ["x86_64", "arm64"])
+        for offset: UInt64 in [.max, 0x8000_0000_0000_0000, 0x7FFF_FFFF_FFFF_FFFF, 0x7FFF_FFFF_FFFF_FFF0, 0x1000, 40, 38] {
+            #expect(throws: MachOImage.ReadError.truncated, "\(String(offset, radix: 16))") {
+                try MachOImage(data: SyntheticMachO.wideHeader(sliceAt: offset))
+            }
+        }
     }
 
     @Test func readsTheRunningExecutable() throws {

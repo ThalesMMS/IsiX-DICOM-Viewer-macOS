@@ -21,6 +21,10 @@ Volume geometry in tests/test-roi-mask-volume-agreement.py. Checked here:
   image with the fill Set Pixels runs, counts the voxels with the module's
   rule, copies the volume as -copyViewerWindow does, opens the viewer with
   +newWindow::: and asks Compute Volume for its volume of the same ROIs;
+* the mask viewer opens on the image that was shown, by its place in the stack
+  and not as the user counts it: a flipped series counts from the other end,
+  and the copies are not flipped. The place is read once every image is loaded,
+  which may turn the stack round;
 * the command lives in a type of its own, not in the hub classes, and its
   file is built into the app.
 """
@@ -134,6 +138,8 @@ for needle, what in (
         ('viewerIsEqualToString($0.name, name) && $0.isValidForVolume()', 'the ROIs are not chosen as Compute Volume chooses them'),
         ('ViewerVolumeData.copy(movieIndex: movie, of: viewer)', 'the pixels are not copied as -copyViewerWindow copies them'),
         ('memset(pixels, 0,', 'the copies are not zeroed before the ROIs are filled'),
+        ('pix.horos_hasSUV = false', 'the mask of a PET can be converted to SUV'),
+        ('pix.quantitativeFrame = nil', 'the mask of a mapped image answers the image\'s measured values'),
         ('pix.fillROI(roi, newVal: 1,', 'the ROIs are not filled with 1 by the Set Pixels fill'),
         ('outside: false', 'the fill does not set the inside'),
         ('ROIMaskVolume.voxelCount(', 'the voxels are not counted by the module rule'),
@@ -146,6 +152,12 @@ for needle, what in (
 ):
     if needle not in command:
         failures.append(what)
+
+opening = 'opened.setImageIndex(Int(viewer.horos_imageView?.curImage ?? 0))'
+if command.count('opened.setImageIndex(') != 1 or opening not in command or 'viewer.imageIndex()' in command:
+    failures.append('the mask viewer does not open on the place in the stack of the image shown')
+elif not (command.index('viewer.checkEverythingLoaded()') < command.index('ViewerController.newWindow(') < command.index(opening)):
+    failures.append('the place of the image shown is not read after every image is loaded')
 
 validate = command[command.index('func validateMenuItem(_ item: NSMenuItem) -> Bool'):]
 validate = validate[:validate.index('\n    }\n')]

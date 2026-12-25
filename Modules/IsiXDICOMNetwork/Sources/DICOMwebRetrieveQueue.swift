@@ -18,17 +18,31 @@ public struct DICOMwebRetrieveRequest: Sendable {
     public var uid: String?
     /// The series it is for, if one.
     public var series: String?
+    /// A series asked for whole while others are too: one the node does not
+    /// send leaves the others to come.
+    public var besideOthers = false
+    /// A series asked for whole whose instances the node listed: one the node
+    /// does not send so is asked for by instance, and is not left missing yet.
+    public var hasListedInstances = false
     /// Asked for in the fallback syntax alone.
     public var fallback = false
     public var attempts = 0
     /// The failure a request cut after some objects ended on.
     public var failure: DICOMwebRequestFailure?
 
-    public init(path: String, uid: String? = nil, series: String? = nil, fallback: Bool = false) {
+    public init(path: String, uid: String? = nil, series: String? = nil, besideOthers: Bool = false, fallback: Bool = false) {
         self.path = path
         self.uid = uid
         self.series = series
+        self.besideOthers = besideOthers
         self.fallback = fallback
+    }
+
+    /// The request for a listed series, whole, of a study asked for in parts.
+    public static func listedSeries(_ series: String, study: String) -> DICOMwebRetrieveRequest {
+        var request = DICOMwebRetrieveRequest(path: path(study: study, series: series), series: series, besideOthers: true)
+        request.hasListedInstances = true
+        return request
     }
 
     /// The WADO-RS resource of a study, of one of its series, or of an instance.
@@ -55,6 +69,8 @@ public final class DICOMwebRetrieveQueue: Sendable {
         var firstFailure: DICOMwebRequestFailure?
         /// A failure left missing while the others went on.
         var unresolved: DICOMwebRequestFailure?
+        /// The series left missing while the others went on, in the order they failed.
+        var refusedSeries: [(series: String, failure: DICOMwebRequestFailure)] = []
         /// Study and series requests cut after some objects, with their
         /// failure, resumed once the listing has ended.
         var interrupted: [DICOMwebRetrieveRequest] = []
@@ -101,8 +117,8 @@ public final class DICOMwebRetrieveQueue: Sendable {
     /// Queues a request for `path`, in the fallback syntax alone once a cut
     /// asked for it. True when a worker is to start for it.
     @discardableResult
-    public func enqueue(path: String, uid: String? = nil, series: String? = nil) -> Bool {
-        enqueue(DICOMwebRetrieveRequest(path: path, uid: uid, series: series, fallback: fallbackOnly))
+    public func enqueue(path: String, uid: String? = nil, series: String? = nil, besideOthers: Bool = false) -> Bool {
+        enqueue(DICOMwebRetrieveRequest(path: path, uid: uid, series: series, besideOthers: besideOthers, fallback: fallbackOnly))
     }
 
     /// Queues a request again, without starting a worker: one that is
@@ -173,16 +189,17 @@ public final class DICOMwebRetrieveQueue: Sendable {
     }
 
     /// What a request that failed leads to. An instance that arrived before
-    /// its answer failed needs nothing more (nil); a study or series request
-    /// that is left missing ends the retrieve, as asking for each of its
-    /// instances would fail as it did.
+    /// its answer failed needs nothing more (nil). The study, or the only
+    /// series asked for, ends the retrieve when it is left missing, as asking
+    /// for each of its instances would fail as it did; a series asked for
+    /// beside others leaves them to come, and is among `refusedSeries`.
     public func recovery(of request: DICOMwebRetrieveRequest, failure: DICOMwebRequestFailure) -> DICOMwebRecovery.Action? {
         var action = DICOMwebRecovery.action(for: failure, attempts: request.attempts + 1)
         if action == .resume, let uid = request.uid {
             if isTaken(uid) { return nil }
             action = .retry
         }
-        if action == .skip && request.uid == nil { action = .stop }
+        if action == .skip && request.uid == nil && !request.besideOthers { action = .stop }
         return action
     }
 
@@ -199,8 +216,12 @@ public final class DICOMwebRetrieveQueue: Sendable {
             case .resume:
                 again.failure = failure
                 state.interrupted.append(again)
+            case .skip where request.hasListedInstances:
+                // Its instances are asked for one by one: their failures count.
+                break
             case .skip:
                 if state.unresolved == nil { state.unresolved = failure }
+                if request.uid == nil, let series = request.series { state.refusedSeries.append((series, failure)) }
             case .stop:
                 if state.firstFailure == nil { state.firstFailure = failure }
             }
@@ -226,6 +247,9 @@ public final class DICOMwebRetrieveQueue: Sendable {
     /// The failure that stopped it, else the first one left missing.
     public var failure: DICOMwebRequestFailure? { state.withLock { $0.firstFailure ?? $0.unresolved } }
     public var hasUnresolvedFailure: Bool { state.withLock { $0.unresolved != nil } }
+    /// The series asked for whole that were left missing, each with its
+    /// failure: asking for their instances one by one would fail as it did.
+    public var refusedSeries: [(series: String, failure: DICOMwebRequestFailure)] { state.withLock { $0.refusedSeries } }
     public var running: Int { state.withLock { $0.running } }
     public var completedPaths: Set<String> { state.withLock { $0.completedPaths } }
 
@@ -238,6 +262,13 @@ public final class DICOMwebRetrieveQueue: Sendable {
     /// Whether an object was already queued for import by this retrieve.
     public func isTaken(_ uid: String) -> Bool { state.withLock { $0.taken.contains(uid) } }
     public func take(_ uid: String) { state.withLock { _ = $0.taken.insert(uid) } }
+
+    /// Whether a series of a study some of which is here is asked for whole: when
+    /// none of the instances the node lists in it is here (`local`), it comes
+    /// in one request. Otherwise only those missing are asked for, one by one.
+    public static func asksWhole(listed: [String], local: Set<String>) -> Bool {
+        !listed.isEmpty && local.isDisjoint(with: listed)
+    }
 
     /// Whether an object belongs to `request` of the retrieve of `study`
     /// (`series`: empty for a whole study): its identifiers are all there,

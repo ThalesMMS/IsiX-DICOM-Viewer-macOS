@@ -29,6 +29,7 @@ import Foundation
 let retrieveInventories: RetrieveInventoryStore = {
     let store = RetrieveInventoryStore()
     store.observe(.default, storesCompleted: Notification.Name("HorosDICOMStoreCompleted"),
+                  storesProgressed: Notification.Name("HorosDICOMStoreProgressed"),
                   databaseChanges: [.NSManagedObjectContextDidSave, .NSManagedObjectContextObjectsDidChange])
     return store
 }()

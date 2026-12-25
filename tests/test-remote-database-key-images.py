@@ -10,7 +10,7 @@ no image of the server's, or another one the server numbered the same.
 The real GeneratedSeriesImport.swift (the export's mark, `afterExportMarkThemAsKeyImages`),
 the real key image capture of ViewerImageExporter.swift (its section, in a
 double of the exporter) and the
-real members of RemoteDicomDatabase.swift that mark and send are compiled here
+real members of RemoteDicomDatabase that mark and send are compiled here
 against a double of the indexer, of the upload and of the server, whose index
 and the client's copies share one store identifier, as a downloaded copy does.
 It is checked, for both ways in, that:
@@ -34,14 +34,16 @@ written in the shared database's data folder and indexed there, nothing in the
 local folder or index, with the browser on the local database or on the shared
 one; a study without a database of its own takes the browser's; without any
 database it fails as it did and writes nothing; an SR not written is not indexed.
-The real annotations SR and report SR of DicomStudy.swift (archiveAnnotationsAsDICOMSR,
+An annotations SR written over one of the future, as a computer further east sends it,
+is dated after it. The real annotations SR and report SR of DicomStudy.swift (archiveAnnotationsAsDICOMSR,
 archiveReportAsDICOMSR, which a study's comments, status and report reach) and the
 helpers they call are compiled against doubles of the SR, of the annotations' pruning
 and of the report's indexing: for a study of the shared database each is written in
 the shared database's data folder and indexed there - the annotations SR to replace
 the earlier ones, the report SR as the report's copy, again over its earlier file -
 nothing in the local folder or index and no scratch database, with the browser on
-the local database or on the shared one; off the main thread the annotations SR is
+the local database or on the shared one; the report of an exam imported as a link is
+archived over a copy of its SR in the data folder, and the linked file is left alone; off the main thread the annotations SR is
 indexed through a database of its own over the study's store; an annotations SR not
 written is not indexed; without any database nothing is written and the report says
 so. The real validated report's DICOM PDF of DicomStudy+Report.swift (archiveValidatedReportAsDICOMPDF,
@@ -51,7 +53,7 @@ data folder and indexed there, nothing in the local folder or index and no scrat
 database, with the browser on the local database or on the shared one, and the report
 closes once its PDF is in the study; off the main thread it is indexed through a database
 of its own over the study's store; a conversion that fails or writes no file indexes
-nothing, closes nothing and is said; without any database nothing is written and it is
+nothing, closes nothing and is said; a PDF filed in another study closes nothing and is said; without any database nothing is written and it is
 said. The real BrowserKeyImages.remoteDatabase(of:) of ViewerController+KeyImages.swift
 (which the key image check box, shortcut, all, none and the images with ROIs ask for each
 file they mark), through the real RemoteDicomDatabase.database(of:), names, for an image
@@ -112,9 +114,11 @@ extern NSString * const DicomDatabaseImageEntityName;
 @interface DicomDatabase : N2ManagedDatabase
 @property (strong) id mainDatabase;
 @property (copy) NSString *dataFolder;
+@property (readonly) NSString *baseDirPath;
 + (DicomDatabase *)databaseForContext:(NSManagedObjectContext *)c;
 - (NSString *)uniquePathForNewDataFileWithExtension:(NSString *)ext;
 - (BOOL)isMainDatabase;
+- (BOOL)isLocal;
 - (id)objectWithID:(id)oid;
 - (NSArray *)objectsWithIDs:(NSArray *)objectIDs;
 /// One over the same store and folder, whose main database is this one.
@@ -153,7 +157,9 @@ static DicomDatabase *mainOne = nil;
 @implementation DicomDatabase
 - (instancetype)init { if ((self = [super init]) && !mainOne) mainOne = self; return self; }
 + (DicomDatabase *)databaseForContext:(NSManagedObjectContext *)c { return mainOne; }
+- (NSString *)baseDirPath { return nil; }
 - (BOOL)isMainDatabase { return self.mainDatabase == nil; }
+- (BOOL)isLocal { return YES; }
 - (NSString *)uniquePathForNewDataFileWithExtension:(NSString *)ext {
     static long next = 0;
     next++;
@@ -183,6 +189,13 @@ import AppKit
 import CoreData
 import Synchronization
 import IsiXContracts
+import class IsiXDatabase.StudyArchiveGate
+import class IsiXDatabase.SharedIndexRows
+import struct IsiXDatabase.SharedRowEdit
+import struct IsiXDatabase.SharedRowEdits
+import enum IsiXDatabase.SharedAlbum
+import class IsiXDatabase.SharedEditJournal
+import class IsiXDatabase.SharedEditQueue
 import IsiXPreferences
 
 func N2ManagedObjectContextPerformAndWait(_ context: NSManagedObjectContext?, _ body: () -> Void) {
@@ -220,13 +233,19 @@ final class DicomImage: NSManagedObject {
     @NSManaged var frameID: NSNumber!
     @NSManaged var instanceNumber: NSNumber!
     @NSManaged var storedIsKeyImage: NSNumber?
+    var date: Date?
+    @objc var completePath: String? { nil }
 
     /// As in the application for a database that is not local: the stored value.
     @objc(setIsKeyImage:)
     func setIsKey(_ f: NSNumber!) { storedIsKeyImage = (f?.boolValue ?? false) ? f : nil }
+    static func setIsKey(_ f: NSNumber?, of images: [DicomImage]) { for image in images { image.setIsKey(f) } }
 
-    /// Every image is one of the study's.
-    var series: DicomSeries? { DicomSeries(study: DicomStudy()) }
+    func takeKeyImageAnnotation(_ isKeyImage: NSNumber) { storedIsKeyImage = isKeyImage }
+
+    /// The study the index files an image in.
+    nonisolated(unsafe) static var filed: DicomStudy?
+    var series: DicomSeries? { DicomSeries(study: Self.filed ?? DicomStudy()) }
 }
 
 final class DicomSeries: NSObject {
@@ -245,7 +264,7 @@ final class DicomStudy: NSObject {
     var name: String! = "STUDY"
     var windowsState: Data! = Data("state".utf8)
     var hasDICOM: NSNumber? = NSNumber(value: true)
-    /// What annotationsAsDictionary answers.
+    /// What the next annotations SR is to hold.
     var annotations: NSDictionary = [:]
     var reportURL: String!
     static let uid = "STUDY-UID"
@@ -256,8 +275,11 @@ final class DicomStudy: NSObject {
     enum Conversion { case writes, fails, writesNothing }
     var conversion = Conversion.writes
     nonisolated(unsafe) static var pdfsWritten: [String] = []
+    /// Whether each conversion asked was of the SR instead of the document here.
+    nonisolated(unsafe) static var fromItsSR: [Bool] = []
     /// The report as a DICOM PDF at `path`: a file there, an error, or nothing.
-    func writeReportAsDicom(atPath path: String?) throws {
+    func writeReportAsDicom(atPath path: String?, fromItsSR: Bool) throws {
+        DicomStudy.fromItsSR.append(fromItsSR)
         switch conversion {
         case .fails: throw StudyDocumentError.named(NSExceptionName("Conversion"), "Pages could not export the report as PDF.")
         case .writesNothing: return
@@ -267,20 +289,42 @@ final class DicomStudy: NSObject {
             DicomStudy.pdfsWritten.append(path)
         }
     }
-    static let avoidReentry = Atomic<Int>(0)
-    static let avoidReentry2 = Atomic<Int>(0)
+    static let reportArchive = StudyArchiveGate()
+    static let annotationArchive = StudyArchiveGate()
+    struct Row: Hashable, Sendable {
+        let id = UUID()
+        func uriRepresentation() -> URL { URL(fileURLWithPath: "/" + id.uuidString) }
+    }
+    let objectID = Row()
     func archivedSRReferenceImage() -> DicomImage! { nil }
-    func annotationsSRImage() -> NSObject? { nil }
-    func annotationsAsDictionary() -> NSDictionary! { annotations }
+    /// The study's latest annotations SR.
+    var annotationsSR: DicomImage?
+    func annotationsSRImage() -> DicomImage? { annotationsSR }
+    var hasArchivedReport: Bool { false }
+    func isReportArchived(at path: String?) -> Bool { false }
+    func annotationsToArchive(over latest: [AnyHashable: Any]?, in database: DicomDatabase) -> [String: Any]? { annotations as? [String: Any] }
     func reportImage() -> ReportSR? { reportSR }
     func setPrimitiveValue(_ value: Any?, forKey key: String) {}
 }
 
 /// A report SR of the index, as the archive reads it.
 final class ReportSR: NSObject {
-    @objc let completePathResolved: String?
-    @objc var completePath: String? { completePathResolved }
+    @objc var completePathResolved: String?
+    /// Whether its file is only linked where it was.
+    var isLinked = false
+    @objc func completePath() -> String? { completePathResolved }
+    @objc func inDatabaseFolder() -> NSNumber? { NSNumber(value: !isLinked) }
     init(_ path: String) { completePathResolved = path }
+}
+
+/// The copy of a linked report SR in the data folder, which its row then names.
+extension StudyReports {
+    nonisolated(unsafe) static var isVolumeOut = false
+    nonisolated static func takeLinkedArchive(of study: DicomStudy, into database: DicomDatabase) throws -> Bool {
+        guard !isVolumeOut, let row = study.reportSR, row.isLinked else { return false }
+        (row.completePathResolved, row.isLinked) = (database.uniquePathForNewDataFile(withExtension: "dcm"), false)
+        return true
+    }
 }
 
 func dicomStudyArg(_ object: Any?) -> CVarArg {
@@ -293,6 +337,9 @@ final class SRAnnotation: NSObject {
     nonisolated(unsafe) static var written: [String] = []
     nonisolated(unsafe) static var annotationsWritten: [String] = []
     nonisolated(unsafe) static var reportsWritten: [String] = []
+    /// The content date of the last annotations written.
+    nonisolated(unsafe) static var annotationsDate: NSDate?
+    var horos_contentDate: NSDate?
     var state: Data?
     var kind = "read"
     /// Annotations that ask for a failed write.
@@ -315,6 +362,7 @@ final class SRAnnotation: NSObject {
         case "annotations":
             guard !fails else { return false }
             SRAnnotation.annotationsWritten.append(path)
+            SRAnnotation.annotationsDate = horos_contentDate
         case "report":
             SRAnnotation.reportsWritten.append(path)
         default:
@@ -364,8 +412,14 @@ extension FileManager {
     }
 }
 
-enum ReportAttachment {
-    static func isOnVolumeThatIsOut(_ path: String?, fileExists: (String) -> Bool) -> Bool { false }
+/// The report stays where it was: no editor moved it.
+enum ReportFileUse {
+    static func follow(_ attached: String?, of study: AnyObject, inDatabaseAt baseFolder: String?) {}
+}
+
+/// The report SR of a study, which no merge brought here.
+enum StudyMergeContents {
+    static func archiveFile(_ path: String?, ofStudyWithUID studyUID: String?) -> String? { path }
 }
 
 /// The report SRs indexed as copies of their report.
@@ -392,6 +446,7 @@ enum AnnotationsSRPruning {
 /// The database of a model object: its context's, the browser's without one.
 struct BrowserDatabaseSource {
     static let process = BrowserDatabaseSource()
+    var processGraph: ProcessGraph { ProcessGraph.process }
     func database(of object: DicomStudy?) -> DicomDatabase? {
         object?.managedObjectContext.flatMap { DicomDatabase(for: $0) } ?? ProcessGraph.process.browserDatabase
     }
@@ -415,15 +470,29 @@ class ViewerController: NSObject {
     /// Where each capture was written.
     var written: [String?] = []
     func currentStudy() -> DicomStudy! { study }
+    static func getDisplayed2DViewers() -> NSMutableArray? { nil }
+    func adjustKeyImage() {}
+    struct Annotations { func showStored() {} }
+    let studyAnnotations = Annotations()
+}
+
+/// The reports opened here, and the studies whose SR is the one to convert.
+@MainActor final class StudyReports {
+    var rows: Set<DicomStudy.Row> = []
+    nonisolated init() {}
+    func rowsConvertingTheirSR() -> Set<DicomStudy.Row> { rows }
 }
 
 final class BrowserController: NSObject {
     var database: DicomDatabase?
+    let reports = StudyReports()
     func selectServer(_ objects: [Any]!) {}
+    func refreshDatabase(_ sender: Any?) {}
     /// The report's archive: a copy of the file.
     class func encryptFileOrFolder(_ path: String!, inZIPFile zip: String!, password: String!, deleteSource: Bool, showGUI: Bool) {
-        try? FileManager.default.copyItem(atPath: path, toPath: zip)
+        if compresses { try? FileManager.default.copyItem(atPath: path, toPath: zip) }
     }
+    nonisolated(unsafe) static var compresses = true
 }
 
 final class Defaults: PreferenceStore, @unchecked Sendable {
@@ -569,8 +638,19 @@ struct DatabaseIngest {
 
 final class RemoteDicomDatabase: DicomDatabase {
     var _timestamp: TimeInterval = 0
+    var name: String! { "shared database" }
+    override func isLocal() -> Bool { false }
 
 @WAITING_PROPERTY@
+
+    override init() {
+        super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(contextDidSave(_:)), name: .NSManagedObjectContextDidSave, object: nil)
+    }
+
+    /// Every edit is of an image here; tests/test-shared-database-edits.py has those of series and studies.
+    static func row(_ kind: SharedRowEdit.Row, of image: DicomImage) -> NSManagedObject? { image }
+    func setMembership(_ edit: SharedRowEdit, of study: DicomStudy, in place: SharedAlbum) {}
 
     func synchronousRequest(_ request: NSData?, urgent now: Bool) -> NSData? {
         Server.answer((request ?? NSData()) as Data)
@@ -585,10 +665,28 @@ final class RemoteDicomDatabase: DicomDatabase {
         let context = Server.copy()
         (context as? N2ManagedObjectContext)?.database = self
         managedObjectContext = context
-        markWaitingKeyImages(in: context)
+        sendWaitingEdits(in: context)
+        settle()
+    }
+
+    /// The changes made so far have ended.
+    func settle() {
+        changes.wait()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
     }
 
 @REMOTE_MEMBERS@
+}
+
+/// What a change the server did not take shows, which tests/test-shared-database-edits.py checks.
+func onMainRunLoop(_ body: @escaping @MainActor @Sendable () -> Void) {}
+struct UncheckedSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+    init(_ value: Value) { self.value = value }
+}
+enum SharedDatabaseCommand { static func actionRequired(for request: Data) -> String? { nil } }
+enum HorosAlertPanel {
+    static func run(title: String?, message: String, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int { 1 }
 }
 
 @REMOTE_FUNCTIONS@
@@ -657,7 +755,7 @@ func run() {
     database.update()
     check(Server.setva.isEmpty, "an update without the capture sent a mark: \(Server.setva)")
     Server.receiveUploads()
-    Server.outcomes = [false, false]
+    Server.outcomes = [false]
     database.update()
     check(!marked(capture, Server.context), "the double answered a request it was told to leave unanswered")
     database.update()
@@ -667,6 +765,19 @@ func run() {
     let sent = Server.setva.count
     database.update()
     check(Server.setva.count == sent, "the capture's mark was sent again")
+
+    // An image added here, marked and unmarked in a viewer before the update that brings it.
+    Server.setva = []
+    Server.insert("uid-third", in: Server.context)
+    let fresh = Server.insert("uid-fresh", in: database.managedObjectContext)
+    check(fresh.objectID.uriRepresentation() == Server.image("uid-third", Server.context)?.objectID.uriRepresentation(), "the double does not number the image as another of the server")
+    for flag in [true, false, true] { database.object(fresh, setValue: NSNumber(value: flag), forKey: "isKeyImage") }
+    database.settle()
+    check(Server.setva.isEmpty && !marked("uid-third", Server.context), "the mark of an image added here was sent by its identifier: \(Server.setva)")
+    Server.insert("uid-fresh", in: Server.context)
+    database.update()
+    check(Server.setva.map(\.value) == ["1"] && marked("uid-fresh", Server.context) && !marked("uid-third", Server.context),
+          "the mark of an image added here went as \(Server.setva)")
 
     // A viewer whose study has no database writes nothing.
     let orphan = ViewerController()
@@ -750,6 +861,46 @@ func run() {
     check(SRAnnotation.reportsWritten.count == 2 && SRAnnotation.reportsWritten[1] == SRAnnotation.reportsWritten[0],
           "the report SR was not written over the study's earlier one: \(SRAnnotation.reportsWritten)")
 
+    // An exam imported as a link: its report SR is in a folder of another application, and only read. The report
+    // edited here goes over a copy of it in the data folder, and there from then on.
+    let linkedStudy = DicomStudy(), linkedSR = ReportSR("/elsewhere/report.dcm")
+    linkedSR.isLinked = true
+    linkedStudy.reportSR = linkedSR
+    linkedStudy.reportURL = reportFile
+    linkedStudy.archiveReportAsDICOMSR()
+    linkedStudy.archiveReportAsDICOMSR()
+    check(SRAnnotation.reportsWritten.count == 4 && SRAnnotation.reportsWritten[2].hasPrefix("/local/DATABASE.noindex/")
+          && SRAnnotation.reportsWritten[3] == SRAnnotation.reportsWritten[2] && linkedSR.completePathResolved == SRAnnotation.reportsWritten[2],
+          "the report of a linked exam was not archived over a copy of its SR in the data folder: \(SRAnnotation.reportsWritten.dropFirst(2))")
+    // On a volume that is out there is nothing to copy: the SR is a new one.
+    StudyReports.isVolumeOut = true
+    let awayStudy = DicomStudy(), awaySR = ReportSR("/Volumes/out/report.dcm")
+    awaySR.isLinked = true
+    awayStudy.reportSR = awaySR
+    awayStudy.reportURL = reportFile
+    awayStudy.archiveReportAsDICOMSR()
+    check(SRAnnotation.reportsWritten.count == 5 && SRAnnotation.reportsWritten[4].hasPrefix("/local/DATABASE.noindex/") && awaySR.isLinked,
+          "the report of an exam whose SR is on a volume that is out: \(SRAnnotation.reportsWritten.dropFirst(4))")
+    // The report cannot be compressed: that is logged each time, and told once until it is archived.
+    let notices = ProcessGraph.process.userNotifications
+    let toldBefore = notices.posted.count
+    BrowserController.compresses = false
+    Logged.reasons = []
+    awayStudy.archiveReportAsDICOMSR()
+    awayStudy.archiveReportAsDICOMSR()
+    check(SRAnnotation.reportsWritten.count == 5 && Logged.reasons.filter { $0.contains("Could not compress the report") }.count == 2,
+          "a report that could not be compressed was not logged: \(Logged.reasons)")
+    check(notices.posted.count == toldBefore + 1 && notices.posted.last?.description.contains("could not be copied into the exam") == true,
+          "the user was not told once of a report that could not be compressed: \(notices.posted.dropFirst(toldBefore))")
+    BrowserController.compresses = true
+    awayStudy.archiveReportAsDICOMSR()
+    BrowserController.compresses = false
+    awayStudy.archiveReportAsDICOMSR()
+    BrowserController.compresses = true
+    check(SRAnnotation.reportsWritten.count == 6 && notices.posted.count == toldBefore + 2, "a report archived since and refused again was not told of")
+    let ownReports = SRAnnotation.reportsWritten.count, ownImages = Server.images(local.managedObjectContext).count - localImages
+    check(ownImages == 4, "the report SRs of linked exams were not indexed in the local database: \(ownImages)")
+
     // The browser shows the shared database: the same.
     ProcessGraph.process.browser.database = database
     study.annotations = ["comment": "second"]
@@ -775,7 +926,7 @@ func run() {
     check(AnnotationsSRPruning.indexed.count == 3 && offMain?.onMain == false && offMain?.database !== database
           && (offMain?.database.mainDatabase as AnyObject?) === database && offMain?.path.hasPrefix("/remote/DATABASE.noindex/") == true,
           "off the main thread the annotations SR was not indexed through a database of the study's own store: \(String(describing: offMain))")
-    check(Server.images(database.managedObjectContext).count == remoteImages && Server.images(local.managedObjectContext).count == localImages,
+    check(Server.images(database.managedObjectContext).count == remoteImages && Server.images(local.managedObjectContext).count == localImages + ownImages,
           "off the main thread the annotations SR was not indexed in the shared database alone")
 
     // An annotations SR that is not written is not indexed.
@@ -792,10 +943,11 @@ func run() {
     homeless.reportURL = reportFile
     Logged.reasons = []
     homeless.archiveReportAsDICOMSR()
-    check(SRAnnotation.annotationsWritten.count == 3 && SRAnnotation.reportsWritten.count == 2,
+    check(SRAnnotation.annotationsWritten.count == 3 && SRAnnotation.reportsWritten.count == ownReports,
           "a study without a database wrote an SR: \(SRAnnotation.annotationsWritten) \(SRAnnotation.reportsWritten)")
     check(Logged.reasons.contains { $0.contains("archiveReportAsDICOMSR") && $0.contains("Could not write the DICOM report archive") },
           "the report of a study without a database was not said to be unarchived: \(Logged.reasons)")
+    notices.posted = []
 
     // --- the validated report's DICOM PDF -------------------------------------------------------
     // Folders on disk: the PDF is indexed once the conversion's file is there.
@@ -814,6 +966,7 @@ func run() {
     remoteImages = Server.images(database.managedObjectContext).count
     let localPDFImages = Server.images(local.managedObjectContext).count
     study.reportURL = reportFile
+    DicomImage.filed = study
     study.archiveValidatedReportAsDICOMPDF()
     check(DicomStudy.pdfsWritten.count == 1 && DicomStudy.pdfsWritten[0].hasPrefix(remoteFolder + "/") && onDisk(localFolder).isEmpty,
           "the validated report's PDF was not written in the folder of its study's database: \(DicomStudy.pdfsWritten) \(Logged.reasons)")
@@ -821,9 +974,13 @@ func run() {
           && Server.images(local.managedObjectContext).count == localPDFImages,
           "the validated report's PDF was not indexed in its study's database alone")
     check(PagesPDFConversion.closed == [reportFile], "the report was not closed once its PDF was in the study: \(PagesPDFConversion.closed)")
-    // The browser shows the shared database: the same.
+    // The browser shows the shared database: the same, and the SR is the one converted
+    // when the document opened here has nothing it lacks.
     ProcessGraph.process.browser.database = database
+    ProcessGraph.process.browser.reports.rows = [study.objectID]
     study.archiveValidatedReportAsDICOMPDF()
+    ProcessGraph.process.browser.reports.rows = []
+    check(DicomStudy.fromItsSR == [false, true], "the document converted for a validated report is of the SR: \(DicomStudy.fromItsSR)")
     check(DicomStudy.pdfsWritten.count == 2 && DicomStudy.pdfsWritten[1].hasPrefix(remoteFolder + "/")
           && Server.images(database.managedObjectContext).count == remoteImages + 2 && PagesPDFConversion.closed.count == 2,
           "with the browser on the shared database, the validated report's PDF went to \(DicomStudy.pdfsWritten)")
@@ -849,15 +1006,24 @@ func run() {
     check(Logged.reasons.count == 2 && Logged.reasons[0].contains("setStateText") && Logged.reasons[0].contains("Pages could not export")
           && Logged.reasons[1].contains("The DICOM PDF could not be written"),
           "a failed conversion of the validated report was not said: \(Logged.reasons)")
+    // A PDF the index files in another study, though with the same Study Instance UID, is not
+    // archived: the report stays open, and it is said.
+    let apart = DicomStudy(), (notes, open) = (Logged.reasons.count, PagesPDFConversion.closed)
+    DicomImage.filed = apart
+    study.archiveValidatedReportAsDICOMPDF()
+    DicomImage.filed = study
+    check(apart.studyInstanceUID == study.studyInstanceUID && DicomStudy.pdfsWritten.count == 4 && PagesPDFConversion.closed == open
+          && Logged.reasons.count == notes + 1 && Logged.reasons[notes].contains("was not added to the exam"),
+          "a PDF filed in another study was taken for archived: \(PagesPDFConversion.closed) \(Logged.reasons)")
     // Without any database nothing is written, and it is said.
     ProcessGraph.process.browser.database = nil
     let homelessPDF = DicomStudy()
     homelessPDF.reportURL = reportFile
     homelessPDF.archiveValidatedReportAsDICOMPDF()
-    check(DicomStudy.pdfsWritten.count == 3 && Logged.reasons.count == 3 && Logged.reasons[2].contains("The DICOM PDF could not be written"),
+    check(DicomStudy.pdfsWritten.count == 4 && Logged.reasons.count == 4 && Logged.reasons[3].contains("The DICOM PDF could not be written"),
           "a validated report without a database was written or not said: \(DicomStudy.pdfsWritten) \(Logged.reasons)")
     RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-    check(ProcessGraph.process.userNotifications.posted.count == 3 && ProcessGraph.process.userNotifications.posted.allSatisfy { $0.title == "Report Error" },
+    check(ProcessGraph.process.userNotifications.posted.count == 4 && ProcessGraph.process.userNotifications.posted.allSatisfy { $0.title == "Report Error" },
           "the person was not told of each validated report left without its PDF: \(ProcessGraph.process.userNotifications.posted)")
     database.dataFolder = remoteData
     local.dataFolder = localData
@@ -872,8 +1038,10 @@ func run() {
     let existing = Server.image("uid-before", database.managedObjectContext)
     check(existing != nil && keyImages.remoteDatabase(of: existing) === database, "an image of the shared database does not name it")
     keyImages.remoteDatabase(of: existing)?.object(existing, setValue: NSNumber(value: true), forKey: "isKeyImage")
+    database.settle()
     check(marked("uid-before", Server.context), "marking an image the server has did not reach the server: \(Server.setva)")
     keyImages.remoteDatabase(of: existing)?.object(existing, setValue: NSNumber(value: false), forKey: "isKeyImage")
+    database.settle()
     check(!marked("uid-before", Server.context) && Server.setva.map(\.value) == ["1", "0"] && Server.setva.allSatisfy { $0.key == "isKeyImage" },
           "unmarking an image the server has did not reach the server: \(Server.setva)")
     check(!marked("uid-other", Server.context), "another image of the server was marked")
@@ -913,6 +1081,20 @@ func run() {
     keyImages.saveDatabases(of: [Server.insert("uid-homeless", in: homelessContext)])
     keyImages.saveDatabases(of: [])
     check(database.saves == sharedSaves + 2 && local.saves == localSaves + 1, "a file of no database saved a database")
+
+    // --- an annotations SR received from a computer whose clock, or time zone, is ahead ----------
+    // What is changed here is written after it, or it would be read back over the change.
+    let received = Server.insert("uid-annotations", in: homelessContext), ahead = Date().addingTimeInterval(7200)
+    for (date, what) in [(ahead, "in the future"), (Date().addingTimeInterval(-60), "in the past"), (nil, "without a date")] {
+        received.date = date
+        study.annotationsSR = received
+        study.annotations = ["comment": "over one " + what]
+        let before = Date()
+        study.archiveAnnotationsAsDICOMSR()
+        let written = SRAnnotation.annotationsDate as Date?
+        check(date == ahead ? written == ahead.addingTimeInterval(1) : written.map { $0 >= before && $0 <= Date() } ?? false,
+              "annotations written over an SR \(what), of \(date.map { "\($0)" } ?? "nothing"), are of \(written.map { "\($0)" } ?? "no date")")
+    }
     print("ok")
 }
 
@@ -921,7 +1103,8 @@ MainActor.assumeIsolated { run() }
 
 
 def main():
-    remote = (root / 'Horos/Sources/RemoteDicomDatabase.swift').read_text(encoding='utf-8')
+    remote = ''.join((root / 'Horos/Sources' / name).read_text(encoding='utf-8')
+                     for name in ('RemoteDicomDatabase.swift', 'RemoteDicomDatabase+DICOMSend.swift'))
     generated = (root / 'Horos/Sources/GeneratedSeriesImport.swift').read_text(encoding='utf-8')
     exporter = (root / 'Horos/Sources/ViewerImageExporter.swift').read_text(encoding='utf-8')
     section = exporter[exporter.index('    // MARK: - The key image capture'):exporter.index('    // MARK: - The report')]
@@ -940,16 +1123,19 @@ def main():
     windows_state = 'import Foundation\n\nextension DicomStudy {\n' + member(study, '@nonobjc func writeWindowsStateAsDICOMSR()') + '\n}\n'
     # The annotations SR and the report SR, with the helpers of the file they call.
     archives = [member(study, signature).replace('@objc public dynamic func', 'func') for signature in (
-        '@objc public dynamic func archiveAnnotationsAsDICOMSR()', '@objc public dynamic func archiveReportAsDICOMSR()')]
+        '@objc public dynamic func archiveAnnotationsAsDICOMSR()', '@nonobjc func archiveAnnotations(replacingEarlier',
+        '@objc public dynamic func archiveReportAsDICOMSR()')]
     helpers = [member(study, 'func dicomStudyGeneratedFilesDatabase(')] + [member(study, f'fileprivate func {name}') for name in (
         'dicomStudyAddGeneratedFiles(', 'dicomStudyOnQueue<', 'dicomStudyEqual(', 'dicomStudyHasPrefix(', 'dicomStudyFileExists(',
         'dicomStudyRemoveItem(', 'dicomStudyValue(', 'dicomStudyDataEqual(')]
-    study_archives = ('import CoreData\nimport Synchronization\nimport IsiXContracts\nimport IsiXPreferences\n\n' + '\n\n'.join(helpers)
+    study_archives = ('import CoreData\nimport Synchronization\nimport IsiXContracts\nimport IsiXPreferences\n'
+                      'import enum IsiXDatabase.AnnotationsSRSuccession\nimport enum IsiXDatabase.ReportAttachment\n\n' + '\n\n'.join(helpers)
                       + '\n\nextension DicomStudy {\n' + '\n\n'.join(archives) + '\n}\n')
     # The validated report's DICOM PDF, with the helper of its file that indexes it.
     report = (root / 'Horos/Sources/DicomStudy+Report.swift').read_text(encoding='utf-8')
-    validated_pdf = ('import CoreData\nimport IsiXContracts\nimport IsiXPreferences\n\n' + member(report, 'private func addValidatedReport(')
-                     + '\n\nextension DicomStudy {\n' + member(report, 'func archiveValidatedReportAsDICOMPDF()') + '\n}\n')
+    validated_pdf = ('import CoreData\nimport IsiXContracts\nimport class IsiXDatabase.StudyArchiveGate\nimport IsiXPreferences\n\n' + member(report, 'private func addValidatedReport(')
+                     + '\n\nextension DicomStudy {\n' + member(report, 'func archiveValidatedReportAsDICOMPDF()') + '\n\n'
+                     + next(line for line in report.splitlines() if 'static let reportsToldNotArchived' in line) + '\n\n' + member(report, 'internal func tellReportArchive(failed: Bool)') + '\n}\n')
     if 'try study.writeWindowsStateAsDICOMSR()' not in (root / 'Horos/Sources/ViewerWorkspaceArchiver.swift').read_text(encoding='utf-8'):
         print('FAIL: saving the windows state as a DICOM SR does not reach DicomStudy.writeWindowsStateAsDICOMSR')
         return 1
@@ -977,7 +1163,7 @@ def main():
     # -updateOnMainThread: hands the new index to the marks before the browser hears of it.
     update = indicator.swift_code(member(remote, '@objc(updateOnMainThread:)'))
     installed = update.find('self.managedObjectContext = context')
-    marks = update.find('self.markWaitingKeyImages(in: context)')
+    marks = update.find('self.sendWaitingEdits(in: context)')
     told = update.find('NotificationCenter.default.post(')
     if not (0 <= installed < marks < told):
         print('FAIL: -updateOnMainThread: does not mark the waiting key images in the new index before it tells the browser')
@@ -988,27 +1174,37 @@ def main():
         '@objc(object:setValue:forKey:)',
         'private func setRemoteValue(',
         '@objc(markAddedImagesAsKeyImages:)',
-        'private func markWaitingKeyImages(',
+        'func wait(toSet',
+        'func keepWaiting(',
+        'private func sendWaitingEdits(',
+        'func isAddedHere(',
+        '@objc private func contextDidSave(',
+        'func send(change request',
+        'private func isTaken(',
+        'func showWhatWentBack(',
+        'private func answer(to request',
+        'private static func stored(',
+        'private static func row(of object',
+        'private static func write(',
+        'var server: RemoteDicomDatabase {',
         '@objc func fetchDatabaseTimestamp()',
         'private func requestDatabaseTimestamp()',
         'private func requestInteger<',
         '@objc(_data:appendInt:)',
         '@objc(_data:appendStringUTF8:)')]
-    remote_members = [m.replace('private func markWaitingKeyImages(', 'func markWaitingKeyImages(') for m in remote_members]
     remote_functions = [member(remote, signature) for signature in (
         'private enum SharedDatabaseClientFailure',
-        'private func raisingForObjectiveC<',
-        'private struct RemoteDicomDatabaseWaitingKeyImage')]
-    waiting = [line for line in remote.splitlines() if line.strip().startswith('private var _waitingKeyImages')]
-    if len(waiting) != 1:
-        print('FAIL: the main database keeps no _waitingKeyImages')
+        'private func raisingForObjectiveC<')]
+    waiting = [line for line in remote.splitlines() if line.strip().startswith(('let waitingEdits', 'private let addedRows', 'private let changes', 'let journal', 'private let showsWhatWentBack'))]
+    if len(waiting) != 5:
+        print('FAIL: the main database does not keep the edits of the rows added to its index')
         return 1
 
     with tempfile.TemporaryDirectory(prefix='horos-remote-key-') as directory:
         work = Path(directory)
         (work / 'Support.h').write_text(SUPPORT_H)
         (work / 'Support.m').write_text(SUPPORT_M)
-        (work / 'stage.swift').write_text(STAGE.replace('@WAITING_PROPERTY@', waiting[0])
+        (work / 'stage.swift').write_text(STAGE.replace('@WAITING_PROPERTY@', '\n'.join(waiting))
                                           .replace('@REMOTE_MEMBERS@', '\n\n'.join(remote_members))
                                           .replace('@REMOTE_FUNCTIONS@', '\n\n'.join(remote_functions)))
         (work / 'generated.swift').write_text(generated)

@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXImaging
 import IsiXPreferences
 
 // The engines and modes of VRView: the rendering mode (volume, maximum,
@@ -55,7 +56,18 @@ extension VRView {
     func setBlendingMode(_ modeID: Int) {
         if horos_blendingController == nil { return }
 
-        horos_vtk.setBlendingBlendMode(modeID)
+        horos_vtk.setBlendingBlendMode(rayCastMode(modeID, of: horos_blendingFirstObject))
+    }
+
+    /// The mode a ray caster draws the volume that begins with `first` in: the
+    /// one asked for, but the mean for a plane of the MPR's hidden view whose
+    /// slab holds a single sample (MPRPlaneRules.rayCastMode). The view's own
+    /// mode stays: its picture is read back as that of a projection.
+    @nonobjc func rayCastMode(_ modeID: Int, of first: DCMPix?) -> Int {
+        guard let first, horos_controller?.style() == "noNib" else { return modeID }
+        let step = MPRPlaneRules.sampleStep(sliceInterval: first.sliceInterval, sliceThickness: first.sliceThickness,
+                                            pixelSpacingX: first.pixelSpacingX, pixelSpacingY: first.pixelSpacingY)
+        return MPRPlaneRules.rayCastMode(modeID, thickness: getClippingRangeThicknessInMm(), sampleStep: step)
     }
 
     @objc(mode)
@@ -76,7 +88,7 @@ extension VRView {
 
         // 0 volume, 1 maximum, 2 minimum, 3 mean: a minimum-intensity blend that
         // averages, a mode of the mapper.
-        horos_vtk.setVolumeBlendMode(modeID)
+        horos_vtk.setVolumeBlendMode(rayCastMode(modeID, of: horos_firstObject))
 
         // A fused series follows the view's mode, as setBlendingEngine: sets it
         // when fusing; its opacity table below already does.
@@ -137,6 +149,11 @@ extension VRView {
         // widget's planes, and a camera's crop was lost at every switch.
         vtk.holdAppliedCrop()
 
+        // The volume has no bounds before its first ray caster: it can be framed,
+        // and the crop box placed on it, only from then on, and once. The volume
+        // is asked, not whether a frame was drawn: one can be drawn without it.
+        let isFirstEngine = !vtk.volumeHasMapper
+
         switch e {
         case 0, // FIXED RAY CAST
              2: // Metal image, with the same mapper for CPU fallback.
@@ -157,10 +174,10 @@ extension VRView {
         setLOD(horos_LOD)
         setMode(renderingMode) // VR or MIP ?
 
-        if !horos_firstTime {
-            if !vtk.applyHeldCrop() {
-                vtk.executeCropCallback()
-            }
+        if !isFirstEngine {
+            // Without a crop none is put: the box is around the volume, and its
+            // planes would cut a fused series that is larger.
+            _ = vtk.applyHeldCrop()
         } else {
             if horos_controller?.style() != "noNib" {
                 resetImage(self)
@@ -248,21 +265,17 @@ extension VRView {
 
         setBlendingMode(renderingMode)
 
-        if !horos_firstTime {
+        // A window that opens on a fused pair fuses before the volume has its ray
+        // caster. There is nothing to frame, to crop or to show then: the
+        // volume's first engine does it (-instantiateEngine:).
+        let volumeIsReady = vtk.volumeHasMapper
+        if volumeIsReady {
             // The fused series takes the crop in place, which a saved camera may
-            // have set without moving the widget.
-            if !vtk.reapplyAppliedCrop() {
-                vtk.executeCropCallback()
-            }
-        } else {
-            if horos_controller?.style() != "noNib" {
-                resetImage(self)
-
-                vtk.placeCropBox()
-            }
+            // have set without moving the widget, and none without one.
+            _ = vtk.reapplyAppliedCrop()
         }
 
-        display()
+        if volumeIsReady || horosIsHiddenRenderer { display() }
 
         www?.end()
         www?.close()
@@ -442,7 +455,7 @@ extension VRView {
         if display {
             if !wait { horos_noWaitDialog = true }
 
-            if IsiXVTKVolumeView.volumeRenderingSuppressed {
+            if IsiXVTKVolumeView.volumeRenderingSuppressed || (horosIsHiddenRenderer && horosCanDrawFrame) {
                 render()
             } else {
                 self.display()

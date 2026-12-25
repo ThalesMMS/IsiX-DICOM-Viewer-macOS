@@ -1,3 +1,13 @@
+//  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS)
+//
+//  This file is free software: you can redistribute it and/or modify it under the
+//  terms of the GNU Lesser General Public License as published by the Free
+//  Software Foundation, version 3 of the License.
+//
+//  It is distributed in the hope that it will be useful, but WITHOUT ANY
+//  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+//  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
+
 import Foundation
 
 /// Turns runs and failures into text for the window, the clipboard and the log.
@@ -31,8 +41,24 @@ public enum BackupReportFormatter {
         return text
     }
 
-    /// The one-line summary of a finished run.
+    /// The one-line summary of a finished run, with what could not be checked.
     public static func summary(of report: BackupReport) -> String {
+        let uncounted = report.uncountedCount, leftOut = report.leftOutCount
+        return outcome(of: report) + (uncounted > 0 ? " " + L10n.format("status.uncounted", uncounted) : "")
+            + (leftOut > 0 ? " " + L10n.format("status.leftOut", leftOut) : "")
+    }
+
+    /// One sentence per study left out for the one of `result`: which, and why.
+    /// Both have the same UIDs and may have the same description and date; the
+    /// date each was added to the database tells them apart.
+    static func leftOut(of result: StudyResult) -> [String] {
+        func added(_ study: BackupStudy) -> String { study.dateAdded?.formatted(date: .abbreviated, time: .standard) ?? "?" }
+        return result.leftOut.map {
+            L10n.format("report.leftOutStudy", title(of: $0), $0.studyInstanceUID, added($0), $0.imageCount, added(result.study))
+        }
+    }
+
+    private static func outcome(of report: BackupReport) -> String {
         switch report.status {
         case .succeeded:
             L10n.format("status.succeeded", report.sentCount, report.skippedCount)
@@ -50,6 +76,7 @@ public enum BackupReportFormatter {
         let interval = DateInterval(start: report.startedAt, end: max(report.startedAt, report.finishedAt))
         var lines = [
             L10n.string("report.heading"),
+            L10n.format("report.database", report.databaseName ?? "?"),
             L10n.format("report.destination", destinationName),
             L10n.format("report.period",
                         report.startedAt.formatted(date: .abbreviated, time: .standard),
@@ -67,6 +94,10 @@ public enum BackupReportFormatter {
                 lines.append(L10n.format("report.failureLine", title(of: result.study), result.study.studyInstanceUID,
                                          result.attempts, describe(failure)))
             }
+        }
+        let leftOut = report.results.flatMap(Self.leftOut)
+        if !leftOut.isEmpty {
+            lines += ["", L10n.string("report.leftOut")] + leftOut.map { "- " + $0 }
         }
         return lines.joined(separator: "\n")
     }

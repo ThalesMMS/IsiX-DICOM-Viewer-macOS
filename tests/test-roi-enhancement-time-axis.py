@@ -13,8 +13,8 @@ falls back to the date the database filed the image under, shows seconds
 2. An acquisition time, where every phase has one, comes first; with neither
    for every phase, the phase index is the time (the old axis, kept as the
    last resort and as the control that the first case is not it).
-3. In the sources: the viewer gives the rule each phase's acquisition time and
-   its image's database date, as the plugin API does.
+3. The chart's shared 4D clock recovers DICOM times, identifies irregular and
+   repeated times and can be overridden and restored without changing the input.
 """
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +27,7 @@ import python_with  # noqa: E402
 python_with.require('import pydicom', 'import numpy')
 import pydicom  # noqa: E402
 from sources import source_text  # noqa: E402
+import isix_modules  # noqa: E402
 
 root = Path(__file__).resolve().parents[1]
 source = root / 'Horos/Sources/ROIEnhancement.swift'
@@ -51,6 +52,7 @@ with tempfile.TemporaryDirectory(prefix='horos-roi-enhancement-time-') as folder
     program = work / 'main.swift'
     program.write_text('''
 import Foundation
+import IsiXImaging
 let filed: [Date?] = [%s]
 let none = [Date?](repeating: nil, count: filed.count)
 print("filed", ROIEnhancement.phaseTimes(acquisition: none, filed: filed))
@@ -61,8 +63,34 @@ var partly = acquisition
 partly[3] = nil
 print("partly", ROIEnhancement.phaseTimes(acquisition: partly, filed: filed))
 print("index", ROIEnhancement.phaseTimes(acquisition: none, filed: none))
+precondition(DCETimeline.resolve(acquisition: none, filed: filed).seconds == [0,2,4,6,8,10,12,14])
+let unknown = [Date?](repeating: nil, count: 7)
+let tags = (0..<7).map { ["AcquisitionTime": String(format: "0900%%02d", $0 * 7)] }
+let recovered = DCETimeline.resolve(acquisition: unknown, filed: unknown) { tags }
+precondition(recovered.source == .acquisitionTime && recovered.seconds == [0,7,14,21,28,35,42])
+let midnight = DCETimeline.resolve(acquisition: [nil,nil,nil], filed: []) {
+    ["235958", "235959.5", "000001"].map { ["AcquisitionTime": $0] }
+}
+precondition(midnight.seconds == [0,1.5,3] && !midnight.irregular)
+let dates = DCETimeline.resolve(acquisition: [nil,nil,nil], filed: []) {
+    ["20260131235958", "20260201000002", "20260201000009"].map { ["AcquisitionDateTime": $0] }
+}
+precondition(dates.seconds == [0,4,11] && dates.irregular)
+let index = DCETimeline.resolve(acquisition: unknown, filed: unknown)
+precondition(index.seconds == nil && index.source == .index && index.problem == .missing)
+precondition(index.overriding(interval: 3.5, phases: 7).seconds == [0,3.5,7,10.5,14,17.5,21])
+precondition(index.overriding(interval: nil, phases: 7).seconds == nil)
+precondition(index.overriding(interval: -1, phases: 7).problem == .invalid)
+var repeated = tags
+repeated[2] = tags[1]
+precondition(DCETimeline.resolve(acquisition: unknown, filed: unknown, dicom: { repeated }).problem == .repeated)
+var partial = tags
+partial[2] = [:]
+precondition(DCETimeline.resolve(acquisition: unknown, filed: unknown, dicom: { partial }).seconds == nil)
 ''' % dates)
-    built = subprocess.run(['xcrun', 'swiftc', str(source), str(program), '-o', str(work / 'times')], capture_output=True, text=True)
+    target = ['-target', 'arm64-apple-macos15.0']
+    flags = isix_modules.module_flags('IsiXImaging', work / 'modules', target)
+    built = subprocess.run(['xcrun', 'swiftc', *target, *flags, str(source), str(program), '-o', str(work / 'times')], capture_output=True, text=True)
     if built.returncode != 0:
         raise SystemExit('FAIL: the time rule does not compile\n' + built.stderr[-3000:])
     ran = subprocess.run([str(work / 'times')], capture_output=True, text=True, timeout=60)
@@ -81,8 +109,10 @@ print("index", ROIEnhancement.phaseTimes(acquisition: none, filed: none))
         failures.append('without any date the phases are not at their index: %r' % axes['index'])
 
 viewer = source_text('ViewerController+ROIEnhancement')
-if 'ROIEnhancement.phaseTimes(' not in viewer or 'imageObj()?.date' not in viewer:
-    failures.append('the viewer does not give the time rule the database date of each phase')
+context = source_text('DCEContext')
+if ('DCEContext.clock(' not in viewer or 'imageObj()?.date' not in context or
+        'DicomFile.acquisitionTiming(' not in context or 'DCETimeline.resolve(' not in context):
+    failures.append('the viewer does not give the common clock both image and DICOM times')
 if 'TimeInterval(movie)' in viewer:
     failures.append('the viewer still plots the phase index itself')
 

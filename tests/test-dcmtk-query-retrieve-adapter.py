@@ -15,6 +15,10 @@ build installed (exit 2 without that build), with a driver that:
   refuses, an association asked of a port nobody listens on, and a C-FIND on
   an association that never came; each is an NSError of IsiXDCMTKErrorDomain
   with the condition's module, code and text;
+- asks a peer of its own, on a thread, for more studies than the caller wants:
+  the C-FIND sends one C-CANCEL and gives no other match, whether the peer
+  honours it and answers 0xFE00 or sends all it has, and sends none when the
+  peer has as many as wanted;
 - provokes a C++ exception (std::vector::at out of range) inside an adapter
   call that walks a DCMTK dataset, and receives it as an NSError of
   IsiXDCMTKErrorCodeException instead of a terminated process;
@@ -49,7 +53,9 @@ DRIVER = r'''
 #include <dcmtk/dcmdata/dcdict.h>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <vector>
+#include <unistd.h>
 
 extern "C" BOOL HorosDIMSEAssociationPDUIsValid(const unsigned char *, ptrdiff_t) noexcept { return YES; }
 OFCondition HorosDIMSEGetUser(T_ASC_Association*, T_ASC_PresentationContextID, T_DIMSE_C_GetRQ*, DcmDataset*,
@@ -57,7 +63,7 @@ OFCondition HorosDIMSEGetUser(T_ASC_Association*, T_ASC_PresentationContextID, T
     T_DIMSE_C_GetRSP*, DcmDataset**, DcmDataset**, IsiXDCMTKIncomingCallback, void*, id<IsiXDCMTKSCPDatabase>) { return EC_IllegalCall; }
 OFCondition HorosDIMSEMoveUser(T_ASC_Association*, T_ASC_PresentationContextID, T_DIMSE_C_MoveRQ*, DcmDataset*,
     DIMSE_MoveUserCallback, void*, T_DIMSE_BlockingMode, int, T_ASC_Network*, DIMSE_SubOpProviderCallback, void*,
-    T_DIMSE_C_MoveRSP*, DcmDataset**, DcmDataset**, OFBool) { return EC_IllegalCall; }
+    T_DIMSE_C_MoveRSP*, DcmDataset**, DcmDataset**, OFBool, NSUInteger (NS_NOESCAPE ^)(void), int) { return EC_IllegalCall; }
 
 static int failures = 0;
 static void check(bool condition, const char *what)
@@ -74,6 +80,81 @@ static bool isCondition(NSError *error)
 }
 
 static NSData *bytes(const char *text) { return [NSData dataWithBytes:text length:strlen(text)]; }
+
+/// A node of `studies` studies, which stops at a C-CANCEL when it honours it.
+struct Peer {
+    int studies;
+    bool honoursCancel;
+    int sent = 0, cancels = 0;
+
+    void serve(T_ASC_Network *network)
+    {
+        T_ASC_Association *association = NULL;
+        if (ASC_receiveAssociation(network, &association, ASC_DEFAULTMAXPDU).bad()) return;
+        const char *model = UID_FINDStudyRootQueryRetrieveInformationModel;
+        const char *syntaxes[] = {UID_LittleEndianExplicitTransferSyntax, UID_LittleEndianImplicitTransferSyntax};
+        ASC_acceptContextsWithPreferredTransferSyntaxes(association->params, &model, 1, syntaxes, 2);
+        T_ASC_PresentationContextID presentation = 0, identifierPresentation = 0;
+        T_DIMSE_Message message;
+        DcmDataset *identifier = NULL;
+        if (ASC_acknowledgeAssociation(association).good()
+            && DIMSE_receiveCommand(association, DIMSE_NONBLOCKING, 10, &presentation, &message, NULL).good()
+            && message.CommandField == DIMSE_C_FIND_RQ
+            && DIMSE_receiveDataSetInMemory(association, DIMSE_NONBLOCKING, 10, &identifierPresentation, &identifier, NULL, NULL).good())
+            answer(association, presentation, message.msg.CFindRQ);
+        delete identifier;
+        ASC_dropSCPAssociation(association);
+        ASC_destroyAssociation(&association);
+    }
+
+    void answer(T_ASC_Association *association, T_ASC_PresentationContextID presentation, const T_DIMSE_C_FindRQ &request)
+    {
+        T_DIMSE_C_FindRSP response;
+        bool stopped = false;
+        for (int study = 1; study <= studies && !stopped; study++) {
+            DcmDataset match;
+            match.putAndInsertString(DCM_StudyInstanceUID, ("1.2." + std::to_string(study)).c_str());
+            bzero(&response, sizeof(response));
+            response.DimseStatus = STATUS_FIND_Pending_MatchesAreContinuing;
+            if (DIMSE_sendFindResponse(association, presentation, &request, &response, &match, NULL).bad()) return;
+            sent++;
+            usleep(20000);
+            if (DIMSE_checkForCancelRQ(association, presentation, request.MessageID).good()) {
+                cancels++;
+                stopped = honoursCancel;
+            }
+        }
+        bzero(&response, sizeof(response));
+        response.DimseStatus = stopped ? STATUS_FIND_Cancel_MatchingTerminatedDueToCancelRequest : STATUS_FIND_Success;
+        DIMSE_sendFindResponse(association, presentation, &request, &response, NULL, NULL);
+        // Until the association is released: a C-CANCEL sent once more counts.
+        T_DIMSE_Message message;
+        T_ASC_PresentationContextID last = 0;
+        OFCondition next = EC_Normal;
+        while ((next = DIMSE_receiveCommand(association, DIMSE_NONBLOCKING, 10, &last, &message, NULL)).good())
+            if (message.CommandField == DIMSE_C_CANCEL_RQ) cancels++;
+        if (next == DUL_PEERREQUESTEDRELEASE) ASC_acknowledgeRelease(association);
+    }
+};
+
+/// A C-FIND of `peer` that wants no more than `limit` studies: the matches the
+/// caller was given, and how it ended.
+static IsiXDCMTKFindResult *findUpTo(int limit, Peer &peer, T_ASC_Network *network, IsiXDCMTKAssociationParameters *parameters,
+                                     IsiXDCMTKDataset *identifier, NSUInteger &given)
+{
+    std::thread server([&] { peer.serve(network); });
+    IsiXDCMTKAssociation *association = [[IsiXDCMTKAssociation alloc] initWithParameters:parameters error:NULL];
+    check([association request] == nil, "the peer accepts the association");
+    __block NSUInteger matches = 0;
+    IsiXDCMTKFindResult *result = [association findWithIdentifier:identifier response:^BOOL(IsiXDCMTKDataset *match) {
+        return ++matches <= (NSUInteger)limit;
+    }];
+    [association releaseAssociation];
+    server.join();
+    [association invalidate];
+    given = matches;
+    return result;
+}
 
 int main(int argc, char **argv)
 {
@@ -128,16 +209,38 @@ int main(int argc, char **argv)
         NSError *requested = [association request];
         check(isCondition(requested), "a closed port is a DCMTK condition in an NSError");
         printf("  %s\n", [IsiXDCMTKError conditionDescriptionOfError:requested].UTF8String);
-        IsiXDCMTKFindResult *refusedFind = [association findWithIdentifier:dataset response:^(IsiXDCMTKDataset *match) {}];
+        IsiXDCMTKFindResult *refusedFind = [association findWithIdentifier:dataset response:^BOOL(IsiXDCMTKDataset *match) { return YES; }];
         check(association.acceptedPresentationContextCount == 0 &&
               [IsiXDCMTKError kindOfError:refusedFind.condition] == IsiXDCMTKConditionKindNoPresentationContext,
               "a C-FIND on it finds no accepted presentation context");
         IsiXDCMTKAssociation *unrequested = [[IsiXDCMTKAssociation alloc] initWithParameters:parameters error:NULL];
-        IsiXDCMTKFindResult *found = [unrequested findWithIdentifier:dataset response:^(IsiXDCMTKDataset *match) {}];
+        IsiXDCMTKFindResult *found = [unrequested findWithIdentifier:dataset response:^BOOL(IsiXDCMTKDataset *match) { return YES; }];
         check([IsiXDCMTKError kindOfError:found.condition] == IsiXDCMTKConditionKindIllegalParameter,
               "a C-FIND before the association is asked for is EC_IllegalParameter");
         check([IsiXDCMTKError kindOfError:[IsiXDCMTKError errorForConditionKind:IsiXDCMTKConditionKindNetworkClosed]]
               == IsiXDCMTKConditionKindNetworkClosed, "a given-up association is DUL_NETWORKCLOSED");
+
+        // More studies than the caller wants, from a peer of this process.
+        T_ASC_Network *network = NULL;
+        parameters.peerPort = atoi(argv[2]);
+        if (ASC_initializeNetwork(NET_ACCEPTOR, parameters.peerPort, 10, &network).bad()) {
+            check(false, "the peer listens");
+        } else {
+            NSUInteger given = 0;
+            Peer honours = {60, true};
+            IsiXDCMTKFindResult *ended = findUpTo(5, honours, network, parameters, dataset, given);
+            check(ended.condition == nil && ended.status == 0xFE00, "a C-FIND the caller stops ends with the peer's cancel status");
+            check(honours.cancels == 1 && honours.sent < 60, "after one C-CANCEL");
+            check(given == 6, "and the caller is given no match after it stops");
+            Peer ignores = {12, false};
+            ended = findUpTo(5, ignores, network, parameters, dataset, given);
+            check(ended.condition == nil && ended.status == 0 && ignores.sent == 12, "a peer that ignores the C-CANCEL sends all it has");
+            check(ignores.cancels == 1 && given == 6, "it is asked once, and its late matches are let go");
+            Peer whole = {5, true};
+            ended = findUpTo(5, whole, network, parameters, dataset, given);
+            check(ended.condition == nil && ended.status == 0 && whole.cancels == 0 && given == 5, "a peer with as many as wanted is let finish");
+            ASC_dropNetwork(&network);
+        }
 
         // A C++ exception thrown inside an adapter call that walks the dataset.
         error = nil;
@@ -233,7 +336,7 @@ with tempfile.TemporaryDirectory(prefix='isix-dcmtk-adapter-') as temporary:
         print('FAIL: the adapter does not compile against the build\'s DCMTK')
         sys.exit(1)
     try:
-        run = subprocess.run([str(folder / 'check'), str(closed_port())], capture_output=True, text=True, timeout=60)
+        run = subprocess.run([str(folder / 'check'), str(closed_port()), str(closed_port())], capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired:
         print('FAIL: the adapter driver did not end within 60 s')
         sys.exit(1)

@@ -50,61 +50,25 @@ public struct ROIByteMask {
 
 /// The masks DCMPix makes of a ROI's outline.
 public enum ROIMasks {
-    /// The mask of a polygon, pencil or open polygon: its vertices truncated
-    /// to the pixel grid, filled as the scanline fill does, with an empty
-    /// border of one pixel around it (+[DCMPix getMapFromPolygonROI:...]).
-    /// Nil without vertices. The mask is allocated with room for five more
-    /// rows and columns than it reports, as before; those bytes are zero.
-    public static func polygonMask(_ points: [CGPoint]) -> ROIByteMask? {
-        guard !points.isEmpty else { return nil }
-        var vertices = points.map(ROIPixelPoint.init)
-        var minX = Int32(truncatingIfNeeded: vertices[0].x), maxX = minX
-        var minY = Int32(truncatingIfNeeded: vertices[0].y), maxY = minY
-        for v in vertices.dropFirst() {
-            if v.x < Int(minX) { minX = Int32(truncatingIfNeeded: v.x) }
-            if v.x > Int(maxX) { maxX = Int32(truncatingIfNeeded: v.x) }
-            if v.y < Int(minY) { minY = Int32(truncatingIfNeeded: v.y) }
-            if v.y > Int(maxY) { maxY = Int32(truncatingIfNeeded: v.y) }
+    /// The mask of a polygon, pencil or open polygon
+    /// (+[DCMPix getMapFromPolygonROI:...]): the pixels whose centre lies
+    /// inside the outline, as in contourMask, so the outline of a mask gives
+    /// that mask back. It is not cut at an image: a polygon that leaves it on
+    /// the left or above has a negative origin. All zero for an outline that
+    /// holds no pixel centre; nil without vertices or for one that is not finite.
+    public static func polygonMask(_ vertices: [CGPoint]) -> ROIByteMask? {
+        guard let first = vertices.first else { return nil }
+        var minX = Double(first.x), minY = Double(first.y), maxX = minX, maxY = minY
+        for v in vertices {
+            guard v.x.isFinite && v.y.isFinite else { return nil }
+            minX = fmin(minX, v.x); maxX = fmax(maxX, v.x)
+            minY = fmin(minY, v.y); maxY = fmax(maxY, v.y)
         }
-        for i in vertices.indices {
-            vertices[i].x &-= Int(minX)
-            vertices[i].y &-= Int(minY)
-        }
-        let size = CGSize(width: Double(maxX &- minX &+ 2), height: Double(maxY &- minY &+ 2))
-        let room = Int((5 + Double(size.height)) * (5 + Double(size.width)))
-        guard room > 0, let map = calloc(room, 1)?.assumingMemoryBound(to: UInt8.self) else { return nil }
-
-        // The runs the scanline fill sets to 255 inside the polygon, straight
-        // into the bytes: the C filled a zeroed float image with 255 and
-        // converted it, which gives the same bytes.
-        let width = Int(size.width), height = Int(size.height)
-        if vertices.count > 1 && width > 0 && height > 0 {
-            ROIScanline.forEachRow(of: vertices, rows: height) { y, row in
-                let columns = row.baseAddress!, n = row.count
-                var i = 0
-                while i < n {
-                    let start = clamped(columns[i], 0, width)
-                    let end = clamped(columns[i + 1], 0, width - 1)
-                    if end >= start { memset(map + (y * width + start), 255, end - start + 1) }
-                    i += 2
-                }
-            }
-        }
-        let rows = Int(ROIRasterConversion.int32(Double(size.height))), columns = Int(ROIRasterConversion.int32(Double(size.width)))
-        // An empty border around the mask.
-        var i = 0
-        while i < columns {
-            map[i] = 0
-            map[(rows - 1) * columns + i] = 0
-            i += 1
-        }
-        i = 0
-        while i < rows {
-            map[i * columns] = 0
-            map[i * columns + columns - 1] = 0
-            i += 1
-        }
-        return ROIByteMask(bytes: map, size: size, origin: CGPoint(x: Double(minX), y: Double(minY)))
+        // The position and the size of a brush are 32-bit, its border included.
+        let limit = Double(Int32.max / 4)
+        guard minX > -limit, minY > -limit, maxX < limit, maxY < limit else { return nil }
+        let firstX = Int(floor(minX)), firstY = Int(floor(minY))
+        return centreMask(vertices, columns: firstX...max(firstX, Int(ceil(maxX)) - 1), rows: firstY...max(firstY, Int(ceil(maxY)) - 1))
     }
 
     /// The mask of an RT STRUCT contour on an image of `width` x `height`:
@@ -127,6 +91,15 @@ public enum ROIMasks {
         let lastX = Int(Int32(ceil(fmax(0, fmin(Double(imageWidth), maxX))))) - 1
         let lastY = Int(Int32(ceil(fmax(0, fmin(Double(imageHeight), maxY))))) - 1
         guard lastX >= firstX, lastY >= firstY else { return nil }
+        return centreMask(vertices, columns: firstX...lastX, rows: firstY...lastY)
+    }
+
+    /// The pixels of `columns` and `rows` whose centre lies inside the outline
+    /// by the even-odd rule, the left edge in and the right one out, with an
+    /// empty border of one pixel around them. Nil when it cannot be allocated.
+    private static func centreMask(_ vertices: [CGPoint], columns: ClosedRange<Int>, rows: ClosedRange<Int>) -> ROIByteMask? {
+        let count = vertices.count
+        let (firstX, lastX) = (columns.lowerBound, columns.upperBound), (firstY, lastY) = (rows.lowerBound, rows.upperBound)
         let width = lastX - firstX + 3, height = lastY - firstY + 3
         guard let map = calloc(width, height)?.assumingMemoryBound(to: UInt8.self) else { return nil }
         let crossings = UnsafeMutablePointer<Double>.allocate(capacity: count)

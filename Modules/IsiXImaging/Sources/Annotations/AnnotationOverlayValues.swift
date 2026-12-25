@@ -48,6 +48,7 @@ public struct AnnotationPixelProbe: Sendable, Equatable {
     public enum Value: Sendable, Equatable {
         case grey(Float)
         case colour(red: Int, green: Int, blue: Int)
+        case quantitative(String)
     }
 
     public struct Reading: Sendable, Equatable {
@@ -59,13 +60,21 @@ public struct AnnotationPixelProbe: Sendable, Equatable {
         /// The SUV shown on a line of its own: nil when the image does not show
         /// it, has none, or its values are SUV already.
         public var suv: Float?
+        /// The decimals of a grey value in an image of small values, which the
+        /// usual two would round to nothing; nil for the usual ones.
+        public var decimals: Int?
+        /// The unit declared for the values of a calculated image, written
+        /// after a grey value; empty for any other image.
+        public var unit: String
 
-        public init(x: Float, y: Float, value: Value, suvConverted: Bool, suv: Float?) {
+        public init(x: Float, y: Float, value: Value, suvConverted: Bool, suv: Float?, decimals: Int? = nil, unit: String = "") {
             self.x = x
             self.y = y
             self.value = value
             self.suvConverted = suvConverted
             self.suv = suv
+            self.decimals = decimals
+            self.unit = unit
         }
     }
 
@@ -176,6 +185,7 @@ public struct AnnotationPhrases: Sendable, Equatable {
     public var mouseGrey = "X: %d px Y: %d px Value: %2.2f %@"
     public var fusedColour = "Fused Image : X: %d px Y: %d px Value: R:%ld G:%ld B:%ld"
     public var fusedGrey = "Fused Image : X: %d px Y: %d px Value: %2.2f %@"
+    public var fusedName = "Fused Image"
     public var suv = "SUV: %.2f"
     public var fusedSUV = "SUV (fused image): %.2f"
     public var zoom = "Zoom: %0.0f%%"

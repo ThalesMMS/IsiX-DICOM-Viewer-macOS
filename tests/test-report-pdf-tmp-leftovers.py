@@ -45,10 +45,10 @@ def body(text, signature):
 
 report = source_text('DicomStudy+Report')
 nitrogen = source_text('NSFileManager+N2')
-conversion = body(report, 'func reportPDFInTmp() throws -> String? {')
+conversion = body(report, 'func reportPDFInTmp(fromItsSR: Bool = false) throws -> String? {')
 reservation = body(nitrogen, 'func tmpFilePath(inDir dirPath: String?) -> String {')
 
-dicom = body(report, 'func writeReportAsDicom(atPath path: String?) throws {')
+dicom = body(report, 'func writeReportAsDicom(atPath path: String?, fromItsSR: Bool = false) throws {')
 code = re.sub(r'//[^\n]*', '', dicom)
 if 'removeItem(atPath: pdfPath)' not in code or code.index('defer') > code.index('encapsulateReportPDF'):
     failures.append('the DICOM PDF no longer removes the temporary PDF it encapsulated')
@@ -78,7 +78,7 @@ final class Study {
     let outcome: Outcome
     init(_ outcome: Outcome) { self.outcome = outcome }
 
-    func writeReportPDF(atPath path: String?) throws {
+    func writeReportPDF(atPath path: String?, fromItsSR: Bool) throws {
         let url = URL(fileURLWithPath: path!)
         switch outcome {
         case .pdf:

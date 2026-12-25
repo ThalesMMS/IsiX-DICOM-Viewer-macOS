@@ -28,6 +28,17 @@ Found when CIALayoutController moved to Swift with its behaviour:
    modalities pop-up, whose first item is "Default" in the user's language:
    in Japanese the default layout would be stored as "デフォルト", a key nothing
    reads. It now saves under the modality's key.
+7. The selection of the content field was read as an index among its tokens,
+   which it is only when all of its text is tokens: a token is one character of
+   the editor, text just typed one per letter. Selecting a letter after the
+   tokens raised NSRangeException and left the field menus off until the
+   application was opened again; with text before them, a letter or a token
+   passed for another token, which the menus then replaced. The index is now
+   counted from the editor's text, and a letter is no token.
+8. A modality whose annotations were all removed was shown again as the same as
+   the default, because its layout was empty, and leaving it stored that: the
+   default annotations came back over its images. The stored sameAsDefault now
+   decides, as in the viewer.
 
 The pane's Swift sources are compiled as they are, with doubles for the alert
 functions, -isUnlocked and the preferences window controller that lists the
@@ -225,6 +236,141 @@ case "display":
     let read = delegate.tokenField?(field, readFrom: board) as? [String]
     if !written || read != keys { failures.append("the pasteboard carries \(read ?? []), not the keys") }
     board.releaseGlobally()
+case "selection":
+    // The real field editor: tokens are attachments, and typed text stays text until it is validated.
+    let field = pane.contentTokenField!
+    field.frame = NSRect(x: 0, y: 320, width: 500, height: 60)
+    window.contentView!.addSubview(field)
+    field.target = controller
+    field.action = #selector(CIALayoutController.validateTokenTextField(_:))
+    let tokens = ["DICOM_PatientsName", "Special_Zoom", "DB_study.name", "Special_Image Size"]
+    var annotation = CIAAnnotation(frame: .zero)
+    @MainActor
+    func edit(typing text: String, at location: Int) -> NSTextView {
+        window.makeFirstResponder(nil)
+        annotation = CIAAnnotation(frame: NSRect(x: 10, y: 10, width: 75, height: 22))
+        annotation.setContent(tokens as NSArray)
+        controller.selectAnnotation(annotation)
+        window.makeFirstResponder(field)
+        let editor = field.currentEditor() as! NSTextView
+        editor.setSelectedRange(NSRange(location: location, length: 0))
+        editor.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        let length = tokens.count + (text as NSString).length
+        if (editor.string as NSString).length != length { failures.append("the editor has \(editor.string.debugDescription), not \(length) characters") }
+        return editor
+    }
+    @MainActor
+    func menus(_ editor: NSTextView, _ location: Int) -> String {
+        editor.setSelectedRange(NSRange(location: location, length: 1))
+        var enabled: [String] = []
+        if pane.DICOMFieldsPopUpButton.isEnabled {
+            enabled.append("DICOM \((pane.DICOMFieldsPopUpButton.selectedItem?.representedObject as? CIADICOMField)?.name() ?? "-")")
+        }
+        if pane.databaseFieldsPopUpButton.isEnabled { enabled.append("DB \(pane.databaseFieldsPopUpButton.selectedItem?.representedObject ?? "-")") }
+        if pane.specialFieldsPopUpButton.isEnabled { enabled.append("Special \(pane.specialFieldsPopUpButton.selectedItem?.representedObject ?? "-")") }
+        return enabled.joined(separator: ", ")
+    }
+    @MainActor
+    func check(_ what: String, _ got: String, _ want: String) {
+        if got != want { failures.append("\(what): the enabled menus are [\(got)], expected [\(want)]") }
+    }
+    @MainActor
+    func replaceSelected(_ what: String, _ want: [String]) {
+        pane.DICOMFieldsPopUpButton.selectItem(at: 2) // Modality
+        controller.addFieldToken(pane.DICOMFieldsPopUpButton)
+        let content = annotation.content as? [String] ?? []
+        if content != want { failures.append("\(what): the menu leaves \(content), expected \(want)") }
+    }
+    let shown = ["DICOM PatientsName", "Special Zoom", "DB study.name", "Special Image Size"]
+    let others = Array(tokens.dropFirst())
+
+    // Tokens only.
+    var editor = edit(typing: "", at: 0)
+    for i in [1, 2, 3, 0] { check("tokens only, token \(i)", menus(editor, i), shown[i]) }
+    replaceSelected("tokens only", ["DICOM_Modality"] + others)
+
+    // Text before the tokens, one word and two.
+    editor = edit(typing: "abc", at: 0)
+    check("text before, a letter", menus(editor, 1), "")
+    // From the end: the field makes the text a token once the selection leaves it.
+    for i in [1, 2, 3, 0] { check("text before, token \(i)", menus(editor, (editor.string as NSString).length - tokens.count + i), shown[i]) }
+    replaceSelected("text before", ["abc", "DICOM_Modality"] + others)
+    editor = edit(typing: "ab cd", at: 0)
+    check("two words before, token 0", menus(editor, 5), shown[0])
+    replaceSelected("two words before", ["ab", "cd", "DICOM_Modality"] + others)
+
+    // Text between and after them, last: a letter there raised, which ends the harness.
+    editor = edit(typing: "abc", at: 1)
+    check("text between, a letter", menus(editor, 2), "")
+    check("text between, token 2", menus(editor, (editor.string as NSString).length - 2), shown[2])
+    editor = edit(typing: "abc", at: tokens.count)
+    check("text after, the last letter", menus(editor, tokens.count + 2), "")
+    for i in [1, 2, 3, 0] { check("text after, token \(i)", menus(editor, i), shown[i]) }
+    window.makeFirstResponder(nil)
+case "emptied":
+    // The pane as the user goes through it: US emptied, CT the same as the default, MR never set.
+    pane.modalitiesPopUpButton = NSPopUpButton()
+    pane.layoutView = layoutView
+    func zoom() -> [String: Any] {
+        ["title": "Zoom", "content": ["Special_Zoom"], "fullContent": [["type": "Special", "field": "Zoom"]]]
+    }
+    UserDefaults.standard.set(["Default": ["sameAsDefault": "0", "LowerLeft": [zoom()]], "CT": ["sameAsDefault": "1"]],
+                              forKey: "CUSTOM_IMAGE_ANNOTATIONS")
+    @MainActor
+    func shown(_ pane: OSICustomImageAnnotations) -> String {
+        let count = layoutView.placeHolderArray.reduce(0) { $0 + $1.annotationsArray().count }
+        return "\(count) annotations, same as default \(pane.sameAsDefaultButton.state == .on ? "on" : "off"), "
+            + (layoutView.isEnabled ? "editable" : "not editable")
+    }
+    @MainActor
+    func show(_ modality: String, in pane: OSICustomImageAnnotations) -> String {
+        pane.modalitiesPopUpButton.selectItem(withTitle: modality)
+        pane.switchModality(pane.modalitiesPopUpButton)
+        return shown(pane)
+    }
+    func stored() -> NSDictionary { UserDefaults.standard.object(forKey: "CUSTOM_IMAGE_ANNOTATIONS") as! NSDictionary }
+    func check(_ what: String, _ got: String, _ want: String) {
+        if got != want { failures.append("\(what) shows \(got), expected \(want)") }
+    }
+    let own = "0 annotations, same as default off, editable"
+    let same = "1 annotations, same as default on, not editable"
+
+    pane.willSelect()
+    pane.didSelect()
+    check("US, never set,", show("US", in: pane), same)
+    pane.sameAsDefaultButton.state = .off
+    pane.setSameAsDefault(pane.sameAsDefaultButton)
+    check("US made its own", shown(pane), "1 annotations, same as default off, editable")
+    let copied = layoutView.placeHolderArray.compactMap { $0.annotationsArray().firstObject as? CIAAnnotation }.first
+    pane.layoutController().selectAnnotation(copied)
+    pane.removeAnnotation(nil)
+    pane.didUnselect()
+    let emptied = stored()
+    if ((emptied["US"] as? NSDictionary)?["sameAsDefault"] as? String) != "0" { failures.append("US emptied is stored as \(emptied["US"] ?? "nothing")") }
+
+    // Back to the pane, which still shows US.
+    pane.willSelect()
+    pane.didSelect()
+    check("US emptied, on the way back,", shown(pane), own)
+    pane.didUnselect()
+    if stored() != emptied { failures.append("leaving the emptied US stores \(stored()["US"] ?? "nothing")") }
+
+    // After a restart: a new pane, which starts with the default layout.
+    let reopened = OSICustomImageAnnotations()
+    reopened.mainView = pane.mainView
+    reopened.layoutView = layoutView
+    reopened.modalitiesPopUpButton = NSPopUpButton()
+    reopened.contentTokenField = NSTokenField()
+    reopened.sameAsDefaultButton = NSButton()
+    reopened.sameAsDefaultButton.setButtonType(.switch)
+    reopened.willSelect()
+    reopened.didSelect()
+    check("US emptied, after a restart,", show("US", in: reopened), own)
+    check("CT, the same as the default,", show("CT", in: reopened), same)
+    check("MR, never set,", show("MR", in: reopened), same)
+    check("the default layout", show(reopened.modalitiesPopUpButton.itemTitle(at: 0), in: reopened), "1 annotations, same as default off, editable")
+    reopened.didUnselect()
+    if stored() != emptied { failures.append("visiting the modalities stores \(stored()), not \(emptied)") }
 default:
     failures.append("unknown mode")
 }
@@ -287,6 +433,8 @@ with tempfile.TemporaryDirectory(prefix='horos-annotation-tokens-') as tmp:
             runs = [(what, subprocess.run([str(p / harness), *mode], capture_output=True, text=True, timeout=120))
                     for mode, what in ((['menu'], 'selecting the pane'), (['dicom'], 'saving DICOM_ tokens'),
                                        (['db'], 'saving DB_ tokens'),
+                                       (['selection'], 'selecting in the content field'),
+                                       (['emptied'], 'emptying a modality'),
                                        (['titles', '-AppleLanguages', '(ja)'], 'naming annotations in Japanese'),
                                        (['display', '-AppleLanguages', '(ja)'], 'showing tokens in Japanese'),
                                        (['modality', '-AppleLanguages', '(ja)'], 'saving from the pane in Japanese'))]
@@ -313,4 +461,6 @@ if failures:
 print('PASS: unknown DICOM_ tokens save no tag, a DB_ token without a dot is left out, '
       'the database fields menu lists each field once however often the pane is selected, '
       'annotations are stored with English titles that show in the user\'s language, '
+      'a selected token enables its own menu and a selected letter none, '
+      'a modality left without annotations stays so, '
       'and the content field shows each token by its field\'s name while keeping the key')

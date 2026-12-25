@@ -9,12 +9,19 @@ export then failed or wrote nothing, and a missing source DICOM left the
 encapsulated PDF without the study's StudyInstanceUID.
 
 File > Report > Convert to DICOM PDF is -convertReportToDICOMSR:, which
-BrowserController forwards to StudyReports.convertSelectionToDICOMPDF.
+BrowserController forwards to StudyReports.convertToDICOMPDF.
 
 The original .pages is never the export destination. A conversion that cannot
 run leaves that file and its reportURL alone, and nothing is imported.
+
+The working copy does not stay open in Pages, with the patient's report and no
+file on disk. An export that Pages refused left it there, once for each attempt;
+so did a Mac where IsiX may not control Pages, because the copy is opened
+through LaunchServices, which asks for no permission, and closed by a script.
+That half runs against a Pages that is not Pages: nothing is sent to the real one.
 """
 from pathlib import Path
+import os
 import subprocess
 import sys
 import tempfile
@@ -90,12 +97,12 @@ if 'FileManager.default.fileExists(atPath: filePath)' not in validated and 'isUs
 if 'reportURL' in validated and 'setValue' in validated:
     failures.append('Validated rewrites reportURL when making the PDF')
 
-manual = browser[browser.find('    func convertSelectionToDICOMPDF()'):]
-manual = manual[:manual.find('    func exportSelectedReportAsPDF()')]
+manual = browser[browser.find('    func convertToDICOMPDF(sender: Any?)'):]
+manual = manual[:manual.find('    func exportReportAsPDF(sender: Any?)')]
 if 'FileManager.default.fileExists(atPath: filename)' not in manual:
     failures.append('the manual DICOM PDF action still imports a path conversion did not write')
-if 'saveReportAsDicom(atPath:' not in manual:
-    failures.append('the manual action no longer shares saveReportAsDicomAtPath with Validated')
+if 'writeReportAsDicom(atPath:' not in manual or 'writeReportAsDicom(atPath:' not in validated:
+    failures.append('the manual action no longer shares writeReportAsDicom with Validated')
 
 if 'PagesPDFConversion.swift' not in pbx:
     failures.append('PagesPDFConversion.swift is not in the Xcode project')
@@ -135,6 +142,11 @@ func refusal(_ reportPath: String, _ pdfPath: String) -> NSError? {
     }
 }
 
+if CommandLine.arguments.last == "simulated" {
+    try simulatedConversions(of: report, to: pdf, in: directory)
+    exit(0)
+}
+
 var error = refusal(report.path, report.path)
 expect(error != nil, "exporting onto the report itself must be refused")
 expect((try Data(contentsOf: report)) == original, "refusing same-path overwrote the report")
@@ -163,7 +175,7 @@ if PagesApplication.url() == nil {
 // target in a variable and no terminology, `export d ... as PDF` failed with
 // -2741 and no report was ever converted.
 if let application = PagesApplication.url(), let identifier = Bundle(url: application)?.bundleIdentifier {
-    let source = PagesPDFConversion.exportScript(for: identifier)
+    let source = PagesPDFConversion.script(PagesPDFConversion.exportScriptSource, for: identifier)
     expect(source.contains("using terms from application id \"\(identifier)\""),
            "the export script does not load the terminology of \(identifier)")
     var compileError: NSDictionary?
@@ -172,6 +184,8 @@ if let application = PagesApplication.url(), let identifier = Bundle(url: applic
            "the export script does not compile for \(identifier): \(compileError ?? [:])")
     // The scripts that find, save and close the report open in Pages.
     for (name, template) in [("inventory", PagesPDFConversion.inventoryScriptSource),
+                             ("access", PagesPDFConversion.accessScriptSource),
+                             ("copy", PagesDocumentFill.closeScript),
                              ("save", PagesPDFConversion.saveIfModifiedScriptSource),
                              ("close", PagesPDFConversion.closeIfUnchangedScriptSource)] {
         var scriptError: NSDictionary?
@@ -218,14 +232,123 @@ expect(empty["StudyInstanceUID"] == nil, "an empty UID must not be written onto 
 print("PASS: usable PDF, refused conversions preserve the report, association carries the study UID")
 '''
 
+SIMULATED = r'''
+import Foundation
+
+extension String {
+    var descriptor: NSAppleEventDescriptor { NSAppleEventDescriptor(string: self) }
+}
+func list(_ items: [NSAppleEventDescriptor]) -> NSAppleEventDescriptor {
+    let list = NSAppleEventDescriptor.list()
+    for (index, item) in items.enumerated() { list.insert(item, at: index + 1) }
+    return list
+}
+
+/// Pages, as far as a conversion goes: documents with a file, which answers a
+/// script by what the script does.
+final class SimulatedPages {
+    enum Export { case works, refused, writesNothing, timesOut }
+    var isRunning = true, isDenied = false, export = Export.works
+    var documents: [(id: String, file: String)] = []
+    var opened: [String] = [], exports: [String] = [], saved: [String] = [], closed: [String] = []
+
+    func open(_ copy: URL) {
+        isRunning = true
+        opened.append(copy.path)
+        // The user's document has the name the working copy has too.
+        documents.insert(("NAMESAKE", "/nowhere/" + copy.lastPathComponent), at: 0)
+        documents.append(("COPY-\(opened.count)", copy.path))
+    }
+
+    func send(_ source: String, _ arguments: [String], _ failed: (Int, String) -> Void) -> NSAppleEventDescriptor? {
+        func refuse(_ number: Int) -> NSAppleEventDescriptor? { failed(number, "simulated"); return nil }
+        // The only question a Pages that is not running answers, itself unasked.
+        let asksForDocuments = source.contains("set end of inventory to")
+        if asksForDocuments && !isRunning { return list([]) }
+        isRunning = true
+        if isDenied { return refuse(-1743) }
+        if asksForDocuments { return list(documents.map { list([$0.id.descriptor, $0.file.descriptor]) }) }
+        if source.contains("count of documents") { return "\(documents.count)".descriptor }
+        guard let document = documents.firstIndex(where: { $0.id == arguments[0] }) else { return refuse(-1728) }
+        if source.contains("as PDF") {
+            exports.append(arguments[1])
+            switch export {
+            case .works: try! Data("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n".utf8).write(to: URL(fileURLWithPath: arguments[1]))
+            case .refused: return refuse(-10000)
+            case .writesNothing: break
+            case .timesOut: return refuse(-1712)
+            }
+        } else if source.contains("then save d") {
+            saved.append(arguments[0])
+        } else if source.contains("saving no") {
+            closed.append(arguments[0])
+            documents.remove(at: document)
+        } else {
+            fail("a script the test does not know was sent: \(source)")
+        }
+        return "done".descriptor
+    }
+}
+
+func simulatedConversions(of report: URL, to pdf: URL, in directory: URL) throws {
+    // A destination of the export is in the container of Pages: a home of this test's own.
+    let home = directory.appendingPathComponent("home").standardizedFileURL.resolvingSymlinksInPath().path
+    expect(FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path == home, "the home is not the test's")
+    let installed = PagesApplication.Target(url: URL(fileURLWithPath: "/nowhere/Pages.app"), identifier: "com.apple.Pages")
+    let users = [("USER", "/nowhere/letter.pages"), ("REPORT", report.path)]
+    let original = try Data(contentsOf: report)
+
+    /// A conversion against `pages`, with the user's documents and the report open.
+    func convert(_ pages: SimulatedPages) -> NSError? {
+        try? FileManager.default.removeItem(at: pdf)
+        if pages.isRunning { pages.documents = users }
+        do {
+            try PagesPDFConversion.convertReport(at: report.path, toPDFAt: pdf.path, in: installed, open: pages.open, send: pages.send,
+                                                 attempts: 2, pause: 0)
+        } catch { return error as NSError }
+        return nil
+    }
+
+    for export in [SimulatedPages.Export.refused, .writesNothing, .timesOut] {
+        let pages = SimulatedPages()
+        pages.export = export
+        let refused = convert(pages)
+        expect(refused?.code == 5 && !FileManager.default.fileExists(atPath: pdf.path), "\(export): the conversion ended with \(String(describing: refused))")
+        expect(pages.exports.count == 2, "\(export): exported \(pages.exports.count) times")
+        expect(pages.closed == ["COPY-1"], "\(export): closed \(pages.closed)")
+        expect(pages.documents.map(\.id) == ["NAMESAKE", "USER", "REPORT"] && pages.saved == ["REPORT"], "\(export): \(pages.documents) are open")
+    }
+    for isRunning in [true, false] {
+        let pages = SimulatedPages()
+        (pages.isDenied, pages.isRunning) = (true, isRunning)
+        let refused = convert(pages)
+        expect(refused?.code == 5 && refused!.localizedDescription.contains("Automation"), "denied: \(String(describing: refused))")
+        expect(pages.opened.isEmpty, "a copy was opened in a Pages that may not be asked to close it, running \(isRunning)")
+    }
+    for isRunning in [true, false] {
+        let pages = SimulatedPages()
+        pages.isRunning = isRunning
+        let refused = convert(pages)
+        expect(refused == nil && PagesPDFConversion.isUsablePDF(at: pdf.path), "the conversion ended with \(String(describing: refused))")
+        expect(pages.exports.count == 1 && pages.closed == ["COPY-1"] && pages.saved == (isRunning ? ["REPORT"] : []), "\(pages.exports), \(pages.closed), \(pages.saved)")
+        expect(!FileManager.default.fileExists(atPath: pages.opened[0]), "the working copy is left on disk")
+    }
+    expect((try Data(contentsOf: report)) == original, "a conversion changed the report")
+    print("PASS: the working copy is closed whatever the export did, alone, and not opened when Pages may not be controlled")
+}
+'''
+
 with tempfile.TemporaryDirectory(prefix='horos-pages-pdf-') as tmp:
     folder = Path(tmp)
     (folder / 'main.swift').write_text(program)
+    (folder / 'simulated.swift').write_text(SIMULATED)
     built = subprocess.run(
         ['xcrun', 'swiftc',
          str(root / 'Horos/Sources/PagesApplication.swift'),
          str(root / 'Horos/Sources/MainActorCallbacks.swift'),
+         str(root / 'Horos/Sources/PagesDocumentFill.swift'),
          str(conversion),
+         str(folder / 'simulated.swift'),
          str(folder / 'main.swift'),
          '-o', str(folder / 'test')],
         capture_output=True, text=True)
@@ -236,6 +359,11 @@ with tempfile.TemporaryDirectory(prefix='horos-pages-pdf-') as tmp:
         sys.stdout.write(ran.stdout)
         if ran.returncode != 0:
             failures.append(ran.stderr.strip() or ran.stdout.strip() or 'converter checks failed')
+        ran = subprocess.run([str(folder / 'test'), str(folder), 'simulated'], capture_output=True, text=True, timeout=120,
+                             env={**os.environ, 'CFFIXED_USER_HOME': str(folder / 'home')})
+        sys.stdout.write(ran.stdout)
+        if ran.returncode != 0:
+            failures.append(ran.stderr.strip()[-2000:] or 'the simulated conversions failed')
 
 for failure in failures:
     print('FAIL: %s' % failure)

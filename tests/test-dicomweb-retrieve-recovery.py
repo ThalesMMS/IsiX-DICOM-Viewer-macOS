@@ -17,7 +17,9 @@ DICOM-Swift products the app links, over loopback:
   invalid, HTTP 206, 408, 425, 429, 500, 502, 503 and 504 are asked again, or
   resumed when something arrived, up to three attempts in all; HTTP 404, 410,
   400 or 406 are left missing; authentication, credentials, the node's
-  settings, TLS, a redirect and a cancellation stop the retrieve; the wait
+  settings, TLS, a redirect, a full disk and a cancellation stop the retrieve,
+  and so does an identity provider still unavailable after three attempts;
+  the wait
   before an attempt is 1, 2, 4 s, or the node's Retry-After up to a minute;
 - an answer of 206 Partial Content hands over what it brought and says so,
   as HTTP 206 with the count, which the policy resumes;
@@ -26,11 +28,19 @@ DICOM-Swift products the app links, over loopback:
   arriving is not timed out and completes; a third whose node stopped sending
   still times out.
 
+- a volume of 5 MB that fills up while an answer is staged, or spooled, is a
+  full disk and not an invalid answer: one request, the object that arrived
+  before it kept, no temporary file left.
+
+- a picture of a series asked of a busy node says so, with its Retry-After,
+  and at once when the caller paces the requests; a node without one does not.
+
 And in the sources: retrieveDICOMweb recovers each failed request through the
 policy, drops an object that another request of the same retrieve already
 brought or that is here, resumes a cut study or series without a listing by
 asking for it again, asks with a listing for each listed instance still
-missing, asks for whole the series the node counts more instances in than it
+missing, asks for a listed series nothing of which is here in one request and,
+when the node does not send it so, for its instances, asks for whole the series the node counts more instances in than it
 lists, reports the first failure nothing made up for once every request has
 ended, and stops at once only for a failure no request can get past. move:
 calls a DICOMweb study the node counts more instances in than are here
@@ -88,8 +98,11 @@ recover = block(node, 'func recover(_ request: DICOMwebRetrieveRequest, failure:
 check('DICOMwebRecovery.action(for: failure, attempts: request.attempts + 1)' in recovery
       and 'guard let action = queue.recovery(of: request, failure: failure) else { return }' in recover,
       'a failed request recovers as the policy says')
-check('if action == .skip && request.uid == nil { action = .stop }' in recovery,
-      'a study or series request left missing ends the retrieve')
+check('if action == .skip && request.uid == nil && !request.besideOthers { action = .stop }' in recovery,
+      'the study, or the only series asked for, ends the retrieve when it is left missing')
+check(retrieve.count('series: seriesUID, besideOthers: ordered.count > 1)') == 2
+      and 'if request.uid == nil, let series = request.series { state.refusedSeries.append((series, failure)) }' in apply,
+      'a series among others leaves them to come, and is remembered')
 check(re.search(r'if action == \.retry \{.*?DICOMwebRecovery\.delay\(beforeAttempt: made \+ 1.*?Thread\.sleep.*?queue\.apply\(action, to: request, failure: failure\)',
                 recover, re.S) is not None and re.search(r'case \.retry:\s*state\.pending\.append\(again\)', apply) is not None,
       'asked again after the policy\'s wait, which cancellation cuts short')
@@ -115,14 +128,38 @@ check('if resumed.isEmpty || succeeded || session.failed || thread.isCancelled {
       and 'for request in resumed { session.queue(request) }' in resume
       and 'session.drain()' in resume, 'without a listing, a cut request is asked for again until it is not cut')
 second = retrieve.index('for (seriesUID, uids) in inventory.unreceivedSeries {')
+check('if refused.contains(seriesUID) { continue }' in retrieve[second:second + 200]
+      and 'for (seriesUID, count) in seriesCounts where !refused.contains(seriesUID) {' in retrieve,
+      'a series the node did not send is not asked for again by instance, nor whole')
+check('let refusal = Self.refusalError(ofSeries: session.queue.refusedSeries,' in retrieve
+      and 'names.joined(separator: ", ")' in block(node, 'static func refusalError(ofSeries refused'),
+      'the notice names each series the node did not send')
 check(second < retrieve.index('while true {\n            let resumed = session.queue.takeInterrupted()'), 'that comes after the pass for what the listing names')
+# A study some of which is here: a listed series nothing of which is here comes in
+# one request, its instances counted as asked for, and what that request did not
+# bring is asked for by instance.
+partial = retrieve[retrieve.index('let images = batch.compactMap'):retrieve.index('while !listing.isFinished')]
+check('let asksWhole = DICOMwebRetrieveQueue.asksWhole(listed: uids, local: localUIDs)' in partial
+      and 'if asksWhole { session.queue(DICOMwebRetrieveRequest.listedSeries(seriesUID, study: study)) }' in partial
+      and 'if askedWhole[seriesUID] == true { asked.formUnion(uids) }' in partial
+      and partial.index('listedSeries(') < partial.index('instance: uid), uid: uid, series: seriesUID)')
+      and '!(plan?.isExcluded(series: seriesUID) ?? false) else { continue }' in partial,
+      'a series nothing of which is here is asked for in one request')
+check('askedWhole[seriesUID] == true || !asked.contains(uid)' in retrieve[second:]
+      and re.search(r'case \.skip where request\.hasListedInstances:[^}]*?break\s*case \.skip:', apply) is not None,
+      'its instances are asked for when the node does not send it whole')
 short = retrieve[retrieve.index('var listedInSeries: [String: Int] = [:]'):]
 short = short[:short.index('session.drain()')]
 check('if count.intValue > listedCount && !(plan?.isExcluded(series: seriesUID) ?? false)\n                        && !done.contains(base) && !done.contains(path) {' in short
-      and 'session.enqueue(path, series: seriesUID)' in short, 'a series listed short is asked for whole, unless it already arrived whole')
+      and 'session.enqueue(path, series: seriesUID, besideOthers: series.isEmpty && seriesCounts.count > 1)' in short, 'a series listed short is asked for whole, unless it already arrived whole')
 check('error = session.queue.failure?.error' in retrieve and 'state.withLock { $0.firstFailure ?? $0.unresolved }' in queue,
       'the retrieve reports the failure nothing made up for')
 check('!session.failed && !unresolvedFailure && !thread.isCancelled' in retrieve, 'a node without a listing is not excused when something stayed missing')
+check('databaseFull = DiskSpaceShortage.explains(errorNumber: publication.errorNumber)' in take
+      and take.index('var requestFailure = queue.perform(') < take.index('requestFailure?.kind = .diskFull'),
+      'no room to queue an object for import is a full disk')
+check('if session.queue.failure?.kind == .diskFull {' in retrieve and 'comment: "DICOMweb retrieve"), countOfSuccessfulSuboperations)' in retrieve,
+      'the notice of a full disk counts what the whole retrieve imported')
 move_source = (ROOT / 'Horos/Sources/DCMTKQueryNode+Retrieve.swift').read_text()
 move = block(move_source, 'func move(_ dictionary: [AnyHashable: Any]!, retrieveMode: Int32)')
 check('dicomwebShort = dicomweb && inventory.inventoryConfirmed && counted > here && inventory.excludedSeries.isEmpty' in move
@@ -135,14 +172,14 @@ check('lastRetrieveIncomplete = !Thread.current.isCancelled && (incomplete || re
       'each retrieve says whether it ended incomplete')
 # The Query window is Swift; its retrieves are in QueryController+Retrieve.swift.
 query = (ROOT / 'Horos/Sources/QueryController+Retrieve.swift').read_text()
-perform = block(query, '    private nonisolated func performRetrieveOnThisThread(_ given: [Any], turns: RetrieveQueue.Turns?, getRefusals batchRefusals: GetBatchRefusal?) {')
+perform = block(query, '    private nonisolated func askNodes(for given: [Any],')
 check('let batch = moveArray.count > 1' in perform and '(d.object(forKey: "query") as? DCMTKQueryNode)?.deferFailureNotice = true' in perform,
       'several studies defer their notices')
 check(perform.index('deferFailureNotice = true') < perform.index('object.move(d as? [AnyHashable: Any], retrieveMode:') < perform.index('var incomplete: [String] = []'),
       'before the retrieves, told after them')
 check('%lu of %lu did not arrive complete. Retrieve them again to complete them:' in perform and 'if !object.lastRetrieveIncomplete || !object.showErrorMessage() {' in perform,
       'one notice lists what did not arrive complete')
-check('(inventory?.unlistedCount ?? 0) > 0 && localNumber < reported' in query and '!inventory.isSatisfied || listingShort' in query,
+check('(inventory?.unlistedCount ?? 0) > 0 && localNumber < reported' in query and 'node?.leavesNothingToAsk(inventory) != true || listingShort' in query,
       'a DICOMweb study listed short is not "already here"')
 
 # --- client -------------------------------------------------------------------
@@ -174,6 +211,8 @@ def part(uid, payload=b''):
 
 
 stop = threading.Event()
+fills = []
+pictures = []
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -188,6 +227,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         scenario = self.path.strip('/').split('/')[-1].split('.')[-1]
+        if scenario in ('thumbnail', 'rendered'):
+            pictures.append(self.path)
+            busy = '/2.25.busy' in self.path
+            self.send_response(503 if busy else 404)
+            if busy:
+                self.send_header('Retry-After', '7')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         self.send_response(206 if scenario == 'partial' else 200)
         self.send_header('Content-Type', f'multipart/related; type="application/dicom"; boundary={BOUNDARY}')
         self.send_header('Transfer-Encoding', 'chunked')
@@ -210,6 +258,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.write(part('2.25.1253.stall.1') + second[:600])
                 stop.wait(30)
                 return
+            elif scenario == 'fill':
+                fills.append(self.path)
+                self.write(part('2.25.1253.fill.1'))
+                data = part('2.25.1253.fill.2', b'f' * (8 << 20))
+                for offset in range(0, len(data), 256 * 1024):
+                    self.write(data[offset:offset + 256 * 1024])
             elif scenario == 'partial':
                 self.write(part('2.25.1253.partial.1') + part('2.25.1253.partial.2'))
             self.write(f'--{BOUNDARY}--\r\n'.encode())
@@ -223,7 +277,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 DRIVER = r'''
 import Foundation
 import DicomWebClient
+import DicomWebOIDC
 import DicomData
+import IsiXDICOMNetwork
 
 nonisolated(unsafe) var failed = false
 func check(_ ok: Bool, _ what: String) { if !ok { print("FAIL: \(what)"); failed = true } }
@@ -249,6 +305,10 @@ func error(_ kind: DICOMwebErrorKind, _ code: Int, handedOver: Int = 0) -> NSErr
         let base = CommandLine.arguments[1], work = CommandLine.arguments[2]
         typealias R = DICOMwebRetrieveRecovery
         func action(_ e: NSError, _ attempts: Int = 1) -> DICOMwebRecoveryAction { R.action(for: e, attempts: attempts) }
+        let outage = DICOMwebOIDC.failure(for: DicomWebOIDCError.providerUnavailable(statusCode: 503)) as NSError
+        check(action(outage) == .retry && action(outage, 2) == .retry && action(outage, 3) == .stop,
+              "an identity provider that is unavailable: asked again, and the retrieve ends once the attempts are used up")
+        check(action(DICOMwebOIDC.failure(for: DicomWebOIDCError.signInRequired) as NSError) == .stop, "a session that ended: the retrieve ends")
         // The policy.
         for (kind, code) in [(DICOMwebErrorKind.network, 0), (.timeout, Int(NSURLErrorTimedOut)), (.invalidResponse, 4),
                              (.http, 206), (.http, 408), (.http, 425), (.http, 429), (.http, 500), (.http, 502), (.http, 503), (.http, 504)] {
@@ -263,7 +323,8 @@ func error(_ kind: DICOMwebErrorKind, _ code: Int, handedOver: Int = 0) -> NSErr
             check(action(error(kind, code, handedOver: 2)) == .skip, "\(kind.rawValue)/\(code) after some objects is left missing")
         }
         for (kind, code) in [(DICOMwebErrorKind.authentication, 401), (.authentication, 403), (.credentials, 1), (.configuration, 1),
-                             (.tls, Int(NSURLErrorServerCertificateUntrusted)), (.redirect, 302), (.cancelled, Int(NSURLErrorCancelled))] {
+                             (.tls, Int(NSURLErrorServerCertificateUntrusted)), (.redirect, 302), (.cancelled, Int(NSURLErrorCancelled)),
+                             (.diskFull, DICOMwebClient.diskFullCode)] {
             check(action(error(kind, code)) == .stop, "\(kind.rawValue)/\(code) stops the retrieve")
             check(action(error(kind, code, handedOver: 3)) == .stop, "\(kind.rawValue)/\(code) after some objects stops the retrieve")
         }
@@ -309,6 +370,51 @@ func error(_ kind: DICOMwebErrorKind, _ code: Int, handedOver: Int = 0) -> NSErr
                     check(DICOMwebClient.logReason(for: e) == "HTTP 206 after 2 objects", "206: logged as such: \(DICOMwebClient.logReason(for: e) ?? "nil")")
                 } else { check(false, "206: not a success") }
 
+                // Pictures of a busy node, and of one that has none.
+                func picture(_ study: String, paced: Bool) throws -> NSError? {
+                    let c = try client(10)
+                    c.repeatsBusyRequests = !paced
+                    do { _ = try c.previewImage(study: study, series: "1.2", instance: "1.2.3"); return nil } catch { return error as NSError }
+                }
+                for paced in [true, false] {
+                    let busy = try picture("2.25.busy" + (paced ? "1" : "2"), paced: paced)
+                    check(busy.map { $0.code == 503 && DICOMwebClient.errorKind(for: $0) == .http } == true
+                          && busy?.userInfo[DICOMwebClient.retryAfterKey] as? String == "7", "a busy node's picture: \(String(describing: busy))")
+                    let none = try picture("2.25.none", paced: paced)
+                    check(none.map { DICOMwebClient.errorKind(for: $0) == .invalidResponse } == true, "no picture: \(String(describing: none))")
+                }
+
+                // The volume of the staging area fills up in the second object.
+                let volume = CommandLine.arguments[3], staging = volume + "/staging"
+                let filled = Outcome()
+                do {
+                    _ = try client(10).retrieve(path: "studies/2.25.fill", stagingDirectory: staging,
+                                                objectHandler: { take(filled, $0, pause: 0) }, cancelled: { false })
+                } catch { filled.error = error as NSError }
+                check(filled.uids == ["2.25.1253.fill.1"], "full staging area: the object before it is kept: \(filled.uids)")
+                if let e = filled.error {
+                    check(DICOMwebClient.errorKind(for: e) == .diskFull && !e.localizedDescription.contains("nvalid"), "full staging area: a full disk: \(e)")
+                    check(R.action(for: e, attempts: 1) == .stop, "full staging area: nothing more is asked for")
+                    check(DICOMwebClient.logReason(for: e) == "Disk full after 1 objects", "full staging area: logged as such")
+                } else { check(false, "full staging area: not a success") }
+                check(!FileManager.default.fileExists(atPath: staging), "full staging area: nothing left in it")
+                // The volume of the temporary folder does, nobody reading.
+                let spooled = DispatchSemaphore(value: 0)
+                Task.detached {
+                    defer { spooled.signal() }
+                    let transport = DICOMwebTransport(timeout: 10, transferCeiling: 10, operation: .retrieve,
+                                                      temporaryDirectory: URL(fileURLWithPath: volume))
+                    do {
+                        let answer = try await transport.stream(.init(method: .get, url: URL(string: base + "/studies/2.25.fill")!))
+                        try? await Task.sleep(for: .seconds(1))
+                        for try await _ in answer.body {}
+                        check(false, "full temporary folder: not a success")
+                    } catch { check(DiskSpaceShortage.explains(error), "full temporary folder: its error says so: \(error)") }
+                }
+                spooled.wait()
+                let left = (try? FileManager.default.contentsOfDirectory(atPath: volume))?.filter { $0.hasPrefix("horos-dicomweb-") } ?? []
+                check(left.isEmpty, "full temporary folder: nothing left in it: \(left)")
+
                 // One session, three retrieves.
                 let c = try client(1.5)
                 c.responseBudgets.retrieveSegmentBytes = 256 * 1024
@@ -345,7 +451,7 @@ with tempfile.TemporaryDirectory(prefix='horos-dicomweb-recovery-') as folder:
     (work / 'check.swift').write_text(DRIVER)
     sources = [str(ROOT / 'Horos/Sources' / name) for name in
                ('DICOMwebClient.swift', 'DICOMwebClient+LogText.swift', 'DICOMwebNode.swift', 'DICOMwebCredentials.swift', 'DICOMwebMultipart.swift',
-                'NonInteractiveKeychainRead.swift', 'DICOMwebRetrieveRecovery.swift', 'DICOMwebClient+Retrieving.swift')]
+                'NonInteractiveKeychainRead.swift', 'DICOMwebOIDC.swift', 'DICOMwebRetrieveRecovery.swift', 'DICOMwebClient+Retrieving.swift')]
     executable = work / 'check'
     build = subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-suppress-warnings', '-module-cache-path', str(work / 'cache'),
                             *sources, *flags, str(work / 'check.swift'), '-o', str(executable)],
@@ -354,15 +460,26 @@ with tempfile.TemporaryDirectory(prefix='horos-dicomweb-recovery-') as folder:
     if build.returncode == 0:
         server = ThreadingLocalHTTPServer(('127.0.0.1', 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        # A volume without ownership, where the working folder may be, takes no mount point.
+        volume = Path(tempfile.mkdtemp(prefix='horos-dicomweb-small-', dir='/private/tmp'))
+        subprocess.run(['hdiutil', 'create', '-size', '5m', '-fs', 'HFS+', '-volname', 'dicomweb-small', '-quiet', str(work / 'small.dmg')],
+                       check=True, capture_output=True, timeout=120)
+        subprocess.run(['hdiutil', 'attach', '-nobrowse', '-quiet', '-mountpoint', str(volume), str(work / 'small.dmg')],
+                       check=True, capture_output=True, timeout=120)
         try:
-            result = subprocess.run([str(executable), f'http://127.0.0.1:{server.server_address[1]}', str(work)],
+            result = subprocess.run([str(executable), f'http://127.0.0.1:{server.server_address[1]}', str(work), str(volume)],
                                     capture_output=True, text=True, timeout=180)
             sys.stdout.write(result.stdout)
             check(result.returncode == 0, 'the client checks\n' + result.stderr[-2000:])
+            asked = [sum(f'/{study}/' in path for path in pictures) for study in ('2.25.busy1', '2.25.busy2', '2.25.none')]
+            check(asked == [1, 2, 4], f'a caller that paces the requests hears of a busy node at once: {asked}')
+            check(len(fills) == 2, f'a full disk is asked for once by the retrieve and once by the transport: {fills}')
         finally:
             stop.set()
             server.shutdown()
             server.server_close()
+            subprocess.run(['hdiutil', 'detach', '-force', '-quiet', str(volume)], capture_output=True, timeout=120)
+            volume.rmdir()
 
 if failures:
     raise SystemExit(1)

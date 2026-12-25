@@ -46,14 +46,17 @@ public struct LocalMetadataRecord: Hashable, Sendable {
     /// Its files here, when the query asks for them: those of its images that
     /// are on this Mac, each once.
     public let files: [String]
+    /// Indexed SOP Instance UIDs, still available if a file disappears.
+    public let fileUIDs: [String: String]
 
     public init(identifier: LocalRecordIdentifier, level: LocalMetadataLevel, values: [String: LocalMetadataValue],
-                primitiveValues: [String: LocalMetadataValue] = [:], files: [String] = []) {
+                primitiveValues: [String: LocalMetadataValue] = [:], files: [String] = [], fileUIDs: [String: String] = [:]) {
         self.identifier = identifier
         self.level = level
         self.values = values
         self.primitiveValues = primitiveValues
         self.files = files
+        self.fileUIDs = fileUIDs
     }
 }
 

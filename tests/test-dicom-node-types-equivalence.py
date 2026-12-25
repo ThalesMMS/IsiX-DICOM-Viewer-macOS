@@ -178,8 +178,9 @@ def build_and_run(folder, service, model, name):
     # their preferences from; the earlier service does not use them.
     process_graph_stand_in.source(folder)
     (folder / 'main.swift').write_text(harness_defaults.SWIFT + DRIVER)
-    # The node service's Bonjour discovery, which it starts; unchanged.
-    discovery = [ROOT / 'Horos/Sources/DICOMBonjourDiscovery.swift', ROOT / 'Horos/Sources/BonjourDiscovery.swift']
+    # The node service's Bonjour discovery, which it starts, the same for both services.
+    discovery = [ROOT / 'Horos/Sources' / name for name in ('DICOMBonjourDiscovery.swift', 'BonjourDiscovery.swift',
+                                                            'MainActorCallbacks.swift')]
     executable = folder / f'{UNIQUE}-{name}'
     built = subprocess.run(['xcrun', 'swiftc', '-suppress-warnings', '-module-cache-path', str(folder / 'module-cache'),
                             *isix_modules.module_flags('IsiXDICOMNetwork', folder / 'modules'),

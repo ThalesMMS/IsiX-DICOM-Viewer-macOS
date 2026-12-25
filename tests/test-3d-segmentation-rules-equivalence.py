@@ -96,7 +96,9 @@ calcium, itk, window3d = old(CALCIUM), old(ITK), old(WINDOW3D)
 rng = random.Random(1477)
 VESSELS = ['Left Coronary Artery', 'Left Anterior Descending Artery', 'Left Circumflex Artery', 'Right Coronary Artery']
 ROI_NAMES = VESSELS + ['left coronary artery', 'Plaque', 'Left Coronary Artery 2', 'Total', 'Right*', '']
-NEW_NAMES = ['Plaque', 'Left*', '?ight Coronary Artery', 'Left Coronary Artery', 'Calcium', 'L*A*', 'Total', 'Plaque']
+# Without * or ?: the former table took a name with one as a pattern that stood
+# for the other vessels, which it no longer does (IsiXROITests).
+NEW_NAMES = ['Plaque', 'left coronary artery', 'Left Coronary Artery 2', 'Left Coronary Artery', 'Calcium', 'Graft', 'Total', 'Plaque']
 
 
 def real():
@@ -615,7 +617,7 @@ final class Calcium {
         let allROIs = rois.allObjects as NSArray
         let threshold = lowerThreshold
         let result = CalciumScoreTotals.compute(rowNames: rowNames, totalName: "Total") { vesselName in
-            allROIs.filtered(using: NSPredicate(format: "name like %@", vesselName)).compactMap { $0 as? ROI }.map { roi in
+            allROIs.compactMap { $0 as? ROI }.filter { $0.name == vesselName }.map { roi in
                 roi.threshold = threshold
                 return CalciumScoreSums(score: roi.calciumScore(), mass: roi.calciumMass(), volume: roi.calciumVolume())
             }
@@ -711,7 +713,7 @@ for case let n as NSDictionary in cases["names"] as! NSArray {
                                                  typedName: n["typed"] as! String, previewName: "Segmentation Preview")
     let previews = RegionGrowingRules.previews(previewGrowingRegion: b("preview"), directlyGenerate: b("directly"))
     let merge = RegionGrowingRules.mergesExistingROIs(name: name, previewName: "Segmentation Preview", preference: b("merge"))
-    print("name \(name) previews=\(previews ? 1 : 0) merge=\(merge ? 1 : 0) previewSlice=\(RegionGrowingRules.previewSlice(preview3D: b("preview3D"), currentImage: current)) computeSlice=\(RegionGrowingRules.computeSlice(growingModeTag: tag, currentImage: current))")
+    print("name \(name) previews=\(previews ? 1 : 0) merge=\(merge ? 1 : 0) previewSlice=\(RegionGrowingRules.previewSlice(preview3D: b("preview3D"), volumic: true, currentImage: current)) computeSlice=\(RegionGrowingRules.computeSlice(growingModeTag: tag, currentImage: current))")
 }
 for case let r as NSArray in cases["resolutions"] as! NSArray {
     print("resolution \(RegionGrowingRules.roiResolution(sliderMaxValue: (r[0] as! NSNumber).doubleValue, sliderValue: (r[1] as! NSNumber).int32Value))")

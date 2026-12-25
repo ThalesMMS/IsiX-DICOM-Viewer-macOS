@@ -69,13 +69,14 @@ enum OpeningContentBounds {
 
     /// The envelope of each series in `series` whose frames are loaded and
     /// share one geometry, by its index there; nil once `loadThread` is
-    /// cancelled.
+    /// cancelled. A series that opens with its whole image has none.
     static func measure(series: [[DCMPix]], loadThread: ObservedThread?) -> [Int: NSRect]? {
         let workers = max(1, min(4, ProcessInfo.processInfo.processorCount - 1))
         var results: [Int: NSRect] = [:]
         for (index, pixels) in series.enumerated() {
             if loadThread?.isCancelled ?? false { return nil }
-            guard let first = pixels.first, first.isLoaded() else { continue }
+            guard let first = pixels.first, first.isLoaded(),
+                  !OpeningFraming.showsWholeImage(modality: first.modalityString) else { continue }
             let width = first.pwidth, height = first.pheight
             let ratio = first.pixelRatio
             let found = Envelope()
@@ -91,7 +92,7 @@ enum OpeningContentBounds {
                             found.state.withLock { $0.compatible = false }
                             return
                         }
-                        let hu = PixelValueUnit.isHounsfieldCT(rescaleType: pix.rescaleType, modality: pix.modalityString)
+                        let hu = PixelValueUnit.isHounsfieldCT(rescaleType: pix.rescaleType, calculated: pix.calculatedUnit, modality: pix.modalityString)
                         var bounds = HorosContentRect()
                         // Unknown/empty content contributes the full frame; it
                         // must not let a small positive slice over-zoom the stack.

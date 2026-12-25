@@ -2439,7 +2439,7 @@ Gw
                             <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
                         </textFieldCell>
                     </textField>
-                    <button toolTip="العودة" verticalHuggingPriority="750" tag="1" translatesAutoresizingMaskIntoConstraints="NO" id="1075">
+                    <button verticalHuggingPriority="750" tag="1" translatesAutoresizingMaskIntoConstraints="NO" id="1075">
                         <rect key="frame" x="97" y="12" width="97" height="32"/>
                         <constraints>
                             <constraint firstAttribute="width" relation="greaterThanOrEqual" constant="85" id="eYa-gu-jhj"/>
@@ -2468,7 +2468,7 @@ Gw
                             <action selector="endSetComments:" target="-2" id="1079"/>
                         </connections>
                     </button>
-                    <button toolTip="إرجاع الخيار" verticalHuggingPriority="750" tag="2" translatesAutoresizingMaskIntoConstraints="NO" id="1957">
+                    <button toolTip="العودة" verticalHuggingPriority="750" tag="2" translatesAutoresizingMaskIntoConstraints="NO" id="1957">
                         <rect key="frame" x="194" y="12" width="97" height="32"/>
                         <constraints>
                             <constraint firstAttribute="width" relation="greaterThanOrEqual" constant="85" id="pVr-Zr-hX3"/>
@@ -3556,56 +3556,51 @@ Gw
                                             <action selector="setPagesToPrint:" target="-2" id="1927"/>
                                         </connections>
                                     </menuItem>
-                                    <menuItem title="1×2 (2 لكل صفحة)" tag="2" id="2467"/>
-                                    <menuItem title="2×1 (2 لكل صفحة)" tag="2" id="1851">
+                                    <menuItem title="1x2 (2 لكل صفحة)" tag="2" id="2467"/>
+                                    <menuItem title="2x1 (2 لكل صفحة)" tag="2" id="1851">
                                         <connections>
                                             <action selector="setPagesToPrint:" target="-2" id="1928"/>
                                         </connections>
                                     </menuItem>
-                                    <menuItem title="2×2 (4 لكل صفحة)" tag="4" id="2067"/>
-                                    <menuItem title="2×3 (6 لكل صفحة)" tag="6" id="2068"/>
-                                    <menuItem title="2×4 (8 لكل صفحة)" tag="8" id="2476"/>
-                                    <menuItem title="3×2 (6 صفحات)" tag="6" id="2069"/>
-                                    <menuItem title="3×3 (9 صفحات)" tag="9" id="2070"/>
-                                    <menuItem title="3×4 (12 لكل صفحة)" tag="12" id="1852">
+                                    <menuItem title="2x2 (4 لكل صفحة)" tag="4" id="2067"/>
+                                    <menuItem title="2x3 (6 لكل صفحة)" tag="6" id="2068"/>
+                                    <menuItem title="2x4 (8 لكل صفحة)" tag="8" id="2476"/>
+                                    <menuItem title="3x2 (6 لكل صفحة)" tag="6" id="2069"/>
+                                    <menuItem title="3x3 (9 لكل صفحة)" tag="9" id="2070"/>
+                                    <menuItem title="3x4 (12 لكل صفحة)" tag="12" id="1852">
                                         <connections>
                                             <action selector="setPagesToPrint:" target="-2" id="1929"/>
                                         </connections>
                                     </menuItem>
-                                    <menuItem title="3×5 (15 صفحة)" tag="15" id="2477">
+                                    <menuItem title="3x5 (15 لكل صفحة)" tag="15" id="2477">
                                         <connections>
                                             <action selector="setPagesToPrint:" target="-2" id="2478"/>
                                         </connections>
                                     </menuItem>
-                                    <menuItem title="4×3 (12 صفحة)" tag="12" id="2071"/>
-                                    <menuItem title="4×4 (16 صفحة)" tag="16" id="2072"/>
-                                    <menuItem title="4×5 (20 صفحة)" tag="20" id="2073"/>
-                                    <menuItem title="4×6 (24 صفحة)" tag="24" id="1853">
+                                    <menuItem title="4x3 (12 لكل صفحة)" tag="12" id="2071"/>
+                                    <menuItem title="4x4 (16 لكل صفحة)" tag="16" id="2072"/>
+                                    <menuItem title="4x5 (20 لكل صفحة)" tag="20" id="2073"/>
+                                    <menuItem title="4x6 (24 لكل صفحة)" tag="24" id="1853">
                                         <connections>
                                             <action selector="setPagesToPrint:" target="-2" id="1930"/>
                                         </connections>
                                     </menuItem>
-                                    <menuItem title="4×7 (28 لكل صفحة)" tag="28" id="2479">
+                                    <menuItem title="4x7 (28 لكل صفحة)" tag="28" id="2479">
                                         <connections>
                                             <action selector="setPagesToPrint:" target="-2" id="2480"/>
                                         </connections>
                                     </menuItem>
-                                    <menuItem title="4 × 6 (30 صفحة)" tag="30" id="2481">
-                                        <connections>
-                                            <action selector="setPagesToPrint:" target="-2" id="2482"/>
-                                        </connections>
-                                    </menuItem>
-                                    <menuItem title="5×5 (25 لكل صفحة)" tag="25" id="1854">
+                                    <menuItem title="5x5 (25 لكل صفحة)" tag="25" id="1854">
                                         <connections>
                                             <action selector="setPagesToPrint:" target="-2" id="1931"/>
                                         </connections>
                                     </menuItem>
-                                    <menuItem title="5 × 6 (30 صفحة)" tag="30" id="1849">
+                                    <menuItem title="5x6 (30 لكل صفحة)" tag="30" id="1849">
                                         <connections>
                                             <action selector="setPagesToPrint:" target="-2" id="1932"/>
                                         </connections>
                                     </menuItem>
-                                    <menuItem title="5×7 (35 لكل صفحة)" tag="35" id="1855">
+                                    <menuItem title="5x7 (35 لكل صفحة)" tag="35" id="1855">
                                         <connections>
                                             <action selector="setPagesToPrint:" target="-2" id="1933"/>
                                         </connections>
@@ -4253,7 +4248,7 @@ Gw
                             <action selector="endSaveWindowsStateAsDICOMSR:" target="-2" id="gqE-4X-4FA"/>
                         </connections>
                     </button>
-                    <button toolTip="إرجاع الخيار" verticalHuggingPriority="750" tag="1" translatesAutoresizingMaskIntoConstraints="NO" id="jAv-BO-Ihr">
+                    <button toolTip="العودة" verticalHuggingPriority="750" tag="1" translatesAutoresizingMaskIntoConstraints="NO" id="jAv-BO-Ihr">
                         <rect key="frame" x="194" y="12" width="97" height="32"/>
                         <constraints>
                             <constraint firstAttribute="width" relation="greaterThanOrEqual" constant="85" id="59L-Uq-dgI"/>

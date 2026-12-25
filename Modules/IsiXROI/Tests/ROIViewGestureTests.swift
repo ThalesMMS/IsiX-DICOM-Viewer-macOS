@@ -382,6 +382,38 @@ struct ROIRepulsorTests {
         #expect(repulsor.edits(points: [CGPoint(x: 50, y: 46)], type: 19) == [.moveRect(dx: 0, dy: -6), .pushed])
     }
 
+    /// Where rows and columns differ, the circle is one of the patient, not of the pixels.
+    @Test(arguments: [(Float(3), CGPoint(x: 100, y: 102)), (3, CGPoint(x: 103, y: 102)), (3, CGPoint(x: 90, y: 97)),
+                      (0.33, CGPoint(x: 100, y: 106)), (0.33, CGPoint(x: 104, y: 91)),
+                      // Under the circle, though more rows away than its radius has columns.
+                      (0.33, CGPoint(x: 100, y: 150)), (0.33, CGPoint(x: 103, y: 65))] as [(Float, CGPoint)])
+    func aPointGoesToTheEdgeWhereRowsAndColumnsDiffer(ratio: Float, point: CGPoint) {
+        let center = CGPoint(x: 100, y: 100)
+        let repulsor = ROIRepulsor(center: center, radius: 20, pixelRatio: ratio, scale: 1)
+        func distance(_ p: CGPoint) -> Double { Double(hypot(p.x - center.x, (p.y - center.y) * CGFloat(ratio))) }
+        guard case .move(0, let dx, let dy)? = repulsor.edits(points: [point], type: 10).first else {
+            Issue.record("the point was not pushed")
+            return
+        }
+        #expect(abs(distance(CGPoint(x: point.x + CGFloat(dx), y: point.y + CGFloat(dy))) - 20) < 0.01)
+        // Straight away from the centre.
+        #expect(abs((point.x - center.x) * CGFloat(dy) - (point.y - center.y) * CGFloat(dx)) < 0.01)
+        // A 2D point's rectangle moves as much.
+        #expect(repulsor.edits(points: [point], type: 19) == [.moveRect(dx: dx, dy: dy), .pushed])
+        // The neighbour a push adds is halfway to where the point went.
+        let far = CGPoint(x: 300, y: 100)
+        #expect(repulsor.edits(points: [point, far], type: 10).contains(
+            .insert(CGPoint(x: (far.x + point.x + CGFloat(dx)) / 2, y: (far.y + point.y + CGFloat(dy)) / 2), at: 1)))
+    }
+
+    /// The centre on a vertex gives no direction to push it in; it still has to leave the circle.
+    @Test(arguments: [Float(1), 3, 0.33]) func aPointOnTheCentreGoesToTheEdge(ratio: Float) {
+        let repulsor = ROIRepulsor(center: CGPoint(x: 50, y: 50), radius: 20, pixelRatio: ratio, scale: 1)
+        #expect(repulsor.edits(points: [CGPoint(x: 50, y: 50)], type: 10) == [.move(0, dx: 20, dy: 0), .pushed])
+        #expect(repulsor.edits(points: [CGPoint(x: 50, y: 50)], type: 19) == [.moveRect(dx: 20, dy: 0), .pushed])
+    }
+
+    /// On square pixels, which the former loop pushed right.
     @Test func theEditsMakeWhatTheFormerLoopMade() {
         var random = Seeded(state: 0x1687)
         var pushes = 0, inserts = 0, removals = 0
@@ -393,7 +425,7 @@ struct ROIRepulsorTests {
             }
             let repulsor = ROIRepulsor(center: CGPoint(x: CGFloat.random(in: 30..<70, using: &random), y: CGFloat.random(in: 30..<70, using: &random)),
                                        radius: Int32.random(in: 2..<30, using: &random),
-                                       pixelRatio: [1, 0.5, 2.25][Int.random(in: 0..<3, using: &random)],
+                                       pixelRatio: 1,
                                        scale: [0.25, 1, 3.5][Int.random(in: 0..<3, using: &random)])
 
             var former = original.map(FormerPoint.init)

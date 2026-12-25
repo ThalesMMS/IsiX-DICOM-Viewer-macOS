@@ -10,7 +10,7 @@ root=Path(__file__).resolve().parent.parent
 # browser's -importReport:UID:error: forwards; it runs here against a stand-in
 # database with the real context helper, exception bridge and file replacement.
 source=(root/'Horos/Sources/StudyReports.swift').read_text()
-start=source.index('    static func attach(')
+start=source.index('    nonisolated static func attach(')
 method=source[start:source.index('\n    /// The study selected alone in the list',start)]
 facade=(root/'Horos/Sources/BrowserController+ReportImport.swift').read_text()
 assert 'try reports.attachReport(atPath: path, toStudyWithUID: uid)' in facade[facade.index('@objc(importReport:UID:error:)'):],'the browser does not forward the attachment'
@@ -44,12 +44,33 @@ final class Database: NSObject {
  var managedObjectModel: NSManagedObjectModel?
  var reportsDir=""
  func reportsDirPath() -> String? { reportsDir }
+ var dataDir="", newFiles=0
+ func uniquePathForNewDataFile(withExtension type: String) -> String? { newFiles+=1;return (dataDir as NSString).appendingPathComponent("\(newFiles).\(type)") }
 }
+final class DicomSeries { var mountedVolume: NSNumber?=true }
+/// The image of a report SR, as the attachment reads and writes it.
+final class DicomImage {
+ var file: String, inFolder: Bool, dataDir: String
+ let series: DicomSeries?=DicomSeries()
+ init(_ file: String, inFolder: Bool, dataDir: String) { self.file=file;self.inFolder=inFolder;self.dataDir=dataDir }
+ func inDatabaseFolder() -> NSNumber! { NSNumber(value:inFolder) }
+ func setInDatabaseFolder(_ value: NSNumber!) { inFolder=value.boolValue }
+ func setPath(_ path: String!) { file=path }
+ func completePath() -> String! { inFolder ? (dataDir as NSString).appendingPathComponent(file) : file }
+}
+nonisolated(unsafe) var archive: DicomImage?
 typealias DicomDatabase = Database
 @objc(DicomStudy) final class DicomStudy: NSManagedObject {
  @NSManaged var studyInstanceUID: String?
  @NSManaged var reportURL: String?
  @NSManaged var lockedStudy: NSNumber?
+ func reportImage() -> DicomImage! { archive }
+}
+/// The documents an import asks to take out of the reports folder, with the one the study has by then, saved.
+nonisolated(unsafe) var retired: [(former: String?, now: String?, saved: Bool)]=[]
+struct DatabaseReportConsistency {
+ let database: DicomDatabase
+ func retireReport(_ stored: String?, replacedIn study: DicomStudy) { retired.append((stored,study.reportURL,!study.hasChanges)) }
 }
 enum StudyReports {
 METHOD
@@ -97,9 +118,29 @@ let latest=study.value(forKey:"reportURL") as? String
 db.isReadOnly=true;check(fails { try browser.attachReport(atPath:source,toStudyWithUID:"1.2.3") });db.isReadOnly=false
 db.local=false;check(fails { try browser.attachReport(atPath:source,toStudyWithUID:"1.2.3") });db.local=true
 study.setValue(true,forKey:"lockedStudy");check(fails { try browser.attachReport(atPath:source,toStudyWithUID:"1.2.3") });study.setValue(false,forKey:"lockedStudy")
+// An import brings a locked study with the report it had.
+check(!fails { try StudyReports.attach(source,toStudyWithUID:"1.2.4",in:db) });other.setValue(true,forKey:"lockedStudy")
+check(fails { try StudyReports.attach(source,toStudyWithUID:"1.2.4",in:db) })
+check(!fails { try StudyReports.attach("https://reports.example/4",toStudyWithUID:"1.2.4",in:db,importing:true) })
+// The document an import replaces does not stay beside its own; the one a user replaces does, as he is told.
+check(retired.count==1 && retired[0].former?.hasPrefix(db.reportsDir+"/Attached-")==true && retired[0].now=="https://reports.example/4" && retired[0].saved)
+check(other.value(forKey:"reportURL") as? String=="https://reports.example/4");check(other.value(forKey:"lockedStudy") as? Bool==true)
+// The report SR of a linked study is archived over: it is the study's own copy by then, and the linked file stays.
+db.dataDir=(dir as NSString).appendingPathComponent("data")
+check((try? FileManager.default.createDirectory(atPath:db.dataDir,withIntermediateDirectories:true)) != nil)
+let linked=(dir as NSString).appendingPathComponent("linked.dcm"), sr=Data("the SR of the earlier application".utf8)
+check(FileManager.default.createFile(atPath:linked,contents:sr));archive=DicomImage(linked,inFolder:false,dataDir:db.dataDir)
+check(!fails { try StudyReports.attach(source,toStudyWithUID:"1.2.4",in:db,importing:true) })
+check(archive!.inFolder && archive!.file=="1.dcm" && archive!.series!.mountedVolume==false);check(contents(archive!.completePath())==sr);check(contents(linked)==sr)
+// One of the data folder stays as it is; without a file for the copy nothing is attached.
+check(!fails { try StudyReports.attach(source,toStudyWithUID:"1.2.4",in:db,importing:true) });check(archive!.file=="1.dcm" && db.newFiles==1)
+let kept=other.value(forKey:"reportURL") as? String;archive=DicomImage(linked,inFolder:false,dataDir:db.dataDir);db.dataDir="/missing"
+check(fails { try StudyReports.attach(source,toStudyWithUID:"1.2.4",in:db,importing:true) });check(other.value(forKey:"reportURL") as? String==kept);check(!archive!.inFolder)
+check(retired.count==3)
+archive=nil
 check(fails { try browser.attachReport(atPath:source,toStudyWithUID:"missing") })
 _ = add("1.2.3");check(fails { try browser.attachReport(atPath:source,toStudyWithUID:"1.2.3") });check(study.value(forKey:"reportURL") as? String==latest)
-print("PASS: byte-preserving report attachment; correct study; copy/save failure rollback; old/source files retained; self-import; ambiguous/missing/locked/remote/read-only rejection")
+print("PASS: byte-preserving report attachment; correct study; copy/save failure rollback; old/source files retained; self-import; ambiguous/missing/locked/remote/read-only rejection; web address; linked report SR copied in; document an import replaced retired")
 """.replace('METHOD',method).replace('ATTEMPT',attempt)
 with tempfile.TemporaryDirectory(prefix='horos-report-attach-') as directory:
  p=Path(directory)

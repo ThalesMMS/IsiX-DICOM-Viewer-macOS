@@ -12,6 +12,7 @@
 
 import CoreData
 import Foundation
+import IsiXDatabase
 
 /// What to do when the database index will not open.
 ///
@@ -65,6 +66,11 @@ public final class IndexRecovery: NSObject {
                 default: break
                 }
             }
+            // Core Data gives the error of SQLite as it is for a file cut short
+            // or damaged past its header, and as a key of its own error otherwise.
+            let sqliteCode = candidate.domain == NSSQLiteErrorDomain ? candidate.code
+                : (candidate.userInfo[NSSQLiteErrorDomain] as? NSNumber)?.intValue
+            if let sqliteCode, IndexRepairRules.saysDamage(sqliteCode: sqliteCode) { return "corrupt" }
         }
         return "unknown"
     }
@@ -98,6 +104,44 @@ public final class IndexRecovery: NSObject {
     public class func indexCanBeSetAside(forError error: NSError?) -> Bool {
         let cause = self.cause(forError: error)
         return cause == "corrupt" || cause == "migration"
+    }
+
+    /// What became of an index that would not open, to say after its diagnosis:
+    /// `kept` is where it was set aside, nil for one left where it is. One that
+    /// was not to be replaced, as an index waiting for its upgrade, is not a
+    /// case for a rebuild: the next opening tries again.
+    public class func outcome(forError error: NSError?, keptAs kept: String?, replaceable: Bool, recoverableFiles: Int) -> String {
+        if let kept {
+            return String(format: NSLocalizedString("It has been kept as %@, and a new index was created. The %ld files in the image folder can be indexed again with Rebuild Database.", comment: ""),
+                          (kept as NSString).lastPathComponent as NSString, recoverableFiles)
+        }
+        switch cause(forError: error) {
+        case _ where !replaceable, "permissions", "unavailable":
+            return NSLocalizedString("The file has not been touched. Once the cause is gone it will open as it is.", comment: "")
+        default:
+            return NSLocalizedString("The file has not been touched. If it still does not open, Rebuild Database can make a new index from the files in the image folder.", comment: "a database index would not open, for a reason that may not go away")
+        }
+    }
+
+    /// Moves the index at `path` out of the way of a new one, with the files
+    /// SQLite left beside it, and answers where to. They are part of it, and
+    /// SQLite would apply them to the new index. All of them move or none does.
+    public class func setAside(indexAtPath path: String) throws -> String {
+        let manager = FileManager.default
+        let preserved = preservedPath(forIndexAtPath: path)
+        var moved: [String] = []
+        do {
+            for suffix in [""] + IndexRepairRules.companionSuffixes where suffix.isEmpty || manager.fileExists(atPath: path + suffix) {
+                try manager.moveItem(atPath: path + suffix, toPath: preserved + suffix)
+                moved.append(suffix)
+            }
+        } catch {
+            for suffix in moved.reversed() {
+                try? manager.moveItem(atPath: preserved + suffix, toPath: path + suffix)
+            }
+            throw error
+        }
+        return preserved
     }
 
     /// Where to keep the index that would not open. Beside itself, named for
@@ -151,11 +195,9 @@ public final class IndexRecovery: NSObject {
             found.append(nested)
             found.append(contentsOf: underlying(of: nested))
         }
-        if let several = error.userInfo[NSDetailedErrorsKey] as? [NSError] {
-            for nested in several {
-                found.append(nested)
-                found.append(contentsOf: underlying(of: nested))
-            }
+        for nested in error.coreDataDetails {
+            found.append(nested)
+            found.append(contentsOf: underlying(of: nested))
         }
         return found
     }

@@ -117,6 +117,24 @@ import IsiXHTTPServer
         #expect(decisions == [LinkSchemeHandlers.Decision(scheme: "horos", handler: other, action: .takeBack)])
     }
 
+    /// The user is told of an application by its file name, with nothing read
+    /// from its bundle, until the name the Finder shows is known.
+    @Test func theDescriptionNeedsNoDisk() {
+        let away = Application(identifier: "com.example.other-viewer", path: "/Volumes/No Such Volume/Other Viewer.app")
+        #expect(away.description() == "Other Viewer (/Volumes/No Such Volume/Other Viewer.app)")
+        #expect(away.description(displayName: "Outro Visualizador") == "Outro Visualizador (/Volumes/No Such Volume/Other Viewer.app)")
+        #expect(Application(identifier: nil, path: "/Applications/Viewer 2.1/").description() == "Viewer 2.1 (/Applications/Viewer 2.1/)")
+        #expect(Application(identifier: "com.example.other-viewer", path: nil).description() == "com.example.other-viewer")
+        #expect(Application(identifier: nil, path: nil).description() == "?")
+    }
+
+    /// The place of an application is enough to tell it from the one that
+    /// runs: its identifier, which is in its bundle, need not be read.
+    @Test func thePlaceAloneTellsTheRunningApplication() {
+        #expect(LinkSchemeHandlers.isRunningApplication(Application(identifier: nil, path: direct.path), running: direct))
+        #expect(!LinkSchemeHandlers.isRunningApplication(Application(identifier: nil, path: other.path), running: direct))
+    }
+
     @Test func theStoredPolicy() {
         #expect(LinkSchemeHandlers.StartupPolicy(stored: 0) == .ask)
         #expect(LinkSchemeHandlers.StartupPolicy(stored: 1) == .takeBack)

@@ -142,6 +142,8 @@ public extension ViewerController {
     /// Fuses each slice with its neighbours in mode `requested`, as many as
     /// the slider says, in every movie frame.
     func setMode(_ requested: Int) {
+        // The neighbours of a slice are those beside it in the patient.
+        if requested != 0 { viewer.putSlicesInSpatialOrder() }
         fitSliderToSeries()
 
         // The images' sizes are read only to switch a fusion on.
@@ -367,6 +369,13 @@ public extension ViewerController {
         viewer.didChangeValue(forKey: "thicknessInMm")
     }
 
+    /// The images of the series changed order or place: the scale is made of
+    /// where they stand now.
+    func imagesMoved() {
+        viewer.geometryState.slabPositions.forget()
+        refreshScale()
+    }
+
     /// `view` shows another image. The scale follows the viewer's main view;
     /// another window that binds the thickness is told as before.
     static func imageChanged(in view: DCMView) {
@@ -384,8 +393,10 @@ public extension ViewerController {
 /// Where the images of a viewer's lists stand along the normal of their
 /// slices, kept from one image to the next: a change of image reads the two
 /// ends of the list and the normal of the image shown, and the whole list
-/// only when one of them moved (a new list, an order turned over, origins
-/// edited, a series of several orientations).
+/// only when one of them moved (a new list, an order turned over, a series of
+/// several orientations). The images between the ends can change places and
+/// leave the ends where they are, as two interleaved packages do when they
+/// are sorted: what moves them says so (`forget`).
 final class SlabPositions {
     private struct Entry {
         let count: Int
@@ -398,6 +409,7 @@ final class SlabPositions {
     /// The origin of an image and its location, as it holds them: nothing is loaded for them.
     private static func place(of pix: DCMPix) -> [Double] { [pix.horos_originX, pix.horos_originY, pix.horos_originZ, pix.horos_sliceLocation] }
 
+    @MainActor
     func positions(in view: DCMView, alongNormalOf pix: DCMPix) -> [Double] {
         guard let list = view.horos_dcmPixList, let first = list.firstObject as? DCMPix, let last = list.lastObject as? DCMPix else { return [] }
         let normal = pix.horos_orientation.map { [$0[6], $0[7], $0[8]] } ?? []
@@ -422,4 +434,6 @@ final class SlabPositions {
         return positions
     }
 
+    /// The images of a list were sorted in place or given other origins.
+    func forget() { entries.removeAll() }
 }

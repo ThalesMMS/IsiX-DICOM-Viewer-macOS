@@ -22,6 +22,16 @@ holdsPathRebuild set:
   at once.
 The time of each way is printed, for information; nothing is asserted on it.
 
+The same path rebuilt at every node held the main thread in three more places,
+taken here from the sources as they are and counting the rebuilds of the path:
+- the import of a centerline (-importCenterline of CurvedPathLibrary.swift) of
+  600 points rebuilds once, and gives the nodes, the Bezier path and the
+  relative positions of 600 nodes added one by one;
+- -restoreCurvedPath of CPRController.swift empties the path in one rebuild;
+- one Control-wheel event of the stretched view (-_pushBezierPath:) rebuilds
+  once, and every node goes along the normal of the curve as it was before;
+- with nothing held, a node added or moved still rebuilds the path at once.
+
 -costFunction:, the steps without the views (-removeCheapestNode and
 -restoreLastRemovedNode) are then taken from CPRController.swift as they are
 and run on CPRCurvedPath, keeping one cost per node, each the cost of its node:
@@ -308,6 +318,107 @@ released.holdsPathRebuild = false
 expect(released.bezierPath === bezierBeforeHold, "a hold without an edit rebuilt the path")
 released.removeNode(at: 1)
 expect(released.bezierPath !== bezierBeforeHold, "an edit after the hold is not rebuilt at once")
+
+// The rebuilds of every path: each sets the path's bezierPath.
+var rebuilds = 0
+do {
+    let method = class_getInstanceMethod(CPRCurvedPath.self, NSSelectorFromString("setBezierPath:"))!
+    typealias Setter = @convention(c) (AnyObject, Selector, AnyObject?) -> Void
+    let former = unsafeBitCast(method_getImplementation(method), to: Setter.self)
+    let counting: @convention(block) (AnyObject, AnyObject?) -> Void = { path, bezier in
+        rebuilds += 1
+        former(path, NSSelectorFromString("setBezierPath:"), bezier)
+    }
+    method_setImplementation(method, imp_implementationWithBlock(counting))
+}
+func counted(_ body: () -> Void) -> Int {
+    let before = rebuilds
+    body()
+    return rebuilds - before
+}
+
+struct ImportResult { let packedNodes: [NSNumber] }
+/// The path -importCenterline: makes of the points of a file.
+func importedPath(_ result: ImportResult) -> CPRCurvedPath {
+%(importedNodes)s
+    return path
+}
+
+/// The stretched view, as -_pushBezierPath: reads it.
+final class PushedView {
+    var _curvedPath: CPRCurvedPath?
+    var _projectionNormal = N3VectorMake(0, 0, 1)
+    func _pushBezierPath(_ distance: CGFloat) %(pushBezierPath)s
+}
+
+/// The window, as -restoreCurvedPath reads it when it opens.
+final class RestoringWindow {
+    final class View { var curvedPath: CPRCurvedPath? = nil }
+    final class Library { func replacePaths(withFile file: String?) -> Bool { false } }
+    let isInitializing = true, pathLibrary = Library()
+    let mprView1: View? = View(), undoQueue: NSMutableArray? = NSMutableArray()
+    var updates = 0
+    func cprViewWillEditCurvedPath(_ view: View?) {}
+    func cprViewDidUpdateCurvedPath(_ view: View?) { updates += 1 }
+    func cprViewDidEditCurvedPath(_ view: View?) {}
+    func loadBezierPathFromFile(_ file: String) {}
+    func restoreCurvedPath(savedIn file: String?) %(restoreCurvedPath)s
+}
+
+let long = makePath(600)
+func vectors(_ path: CPRCurvedPath) -> [N3Vector] { (path.nodes as! [NSValue]).map { $0.n3VectorValue() } }
+func packed(_ path: CPRCurvedPath) -> ImportResult {
+    ImportResult(packedNodes: vectors(path).flatMap { [NSNumber(value: Double($0.x)), NSNumber(value: Double($0.y)), NSNumber(value: Double($0.z))] })
+}
+do {
+    let result = packed(long)
+    var imported = CPRCurvedPath()
+    let times = counted { imported = importedPath(result) }
+    expect(times == 1, "importing 600 points rebuilt the path \(times) times, not once")
+    same(imported, long, "600 points imported")
+    expect(imported.nodes.count == 600, "importing 600 points gave \(imported.nodes.count) nodes")
+
+    let view = PushedView()
+    view._curvedPath = imported
+    let expected = vectors(long).enumerated().map { i, node -> N3Vector in
+        let tangent = long.bezierPath!.tangent(atRelativePosition: long.relativePositionForNode(at: UInt(i)))
+        return N3VectorAdd(node, N3VectorScalarMultiply(N3VectorNormalize(N3VectorCrossProduct(view._projectionNormal, tangent)), 4))
+    }
+    let pushes = counted { view._pushBezierPath(4) }
+    expect(pushes == 1, "one push of 600 nodes rebuilt the path \(pushes) times, not once")
+    let off = zip(vectors(imported), expected).map { N3VectorDistance($0, $1) }.max() ?? .infinity
+    expect(off < 1e-9, "a pushed node is \(off) mm from its place along the normal of the curve before the push")
+    let fresh = CPRCurvedPath()
+    for node in vectors(imported) { fresh.addPatientNode(node) }
+    expect(imported.bezierPath?.isEqual(to: fresh.bezierPath) ?? false, "the pushed path is not the one through its nodes")
+
+    let window = RestoringWindow()
+    window.mprView1?.curvedPath = imported
+    let removals = counted { window.restoreCurvedPath(savedIn: nil) }
+    expect(removals == 1 && window.updates == 1, "emptying the path of 600 nodes rebuilt it \(removals) times, not once")
+    expect(imported.nodes.count == 0 && imported.bezierPath?.elementCount() == 0, "the restored window's path is not empty")
+
+    let free = makePath(5)
+    for (what, edit) in [("added", { free.addPatientNode(N3VectorMake(-40, 5, 20)) }), ("moved", { free.moveNode(at: 2, to: N3VectorMake(12, -7, 3)) })] {
+        let bezier = free.bezierPath
+        expect(counted(edit) == 1 && free.bezierPath !== bezier, "a node \(what) with nothing held is not rebuilt at once")
+    }
+    var inside = 0
+    let held = counted {
+        free.holdsPathRebuild = true
+        inside = counted { free.addPatientNode(N3VectorMake(-50, 5, 20)); free.moveNode(at: 1, to: N3VectorMake(3, 3, 3)) }
+        free.holdsPathRebuild = false
+    }
+    expect(inside == 0 && held == 1, "a node added and one moved while held rebuilt the path \(inside) times, \(held) in all")
+}
+do {
+    let result = packed(makePath(1000)), view = PushedView(), window = RestoringWindow()
+    let importing = seconds { view._curvedPath = importedPath(result) }
+    let pushing = seconds { view._pushBezierPath(4) }
+    window.mprView1?.curvedPath = view._curvedPath
+    let emptying = seconds { window.restoreCurvedPath(savedIn: nil) }
+    timings.append(String(format: "1000 nodes: %.3f s to import, %.3f s to push once, %.3f s to empty", importing, pushing, emptying))
+}
 
 // The controller's own steps keep one cost per node, each its node's.
 /// What -addObject: of CPRController.swift does.
@@ -613,6 +724,13 @@ for name, signature in [('costFunction', 'public dynamic func costFunction('),
                         ('onSliderMove', 'public dynamic func onSliderMove(')]:
     STEPS[name] = block(controller, signature)
     check(bool(STEPS[name]), f'CPRController.swift: no {signature.strip("(")}')
+STEPS['restoreCurvedPath'] = block(controller, 'private func restoreCurvedPath(')
+STEPS['pushBezierPath'] = block(code(source('Horos/Sources/CPRStretchedView.swift').decode('utf-8')), 'private func _pushBezierPath(')
+imported = re.search(r'        let path = CPRCurvedPath\(\), packed = .*?(?=\n        if path\.nodes\.count < 3)',
+                     block(code(source('Horos/Sources/CurvedPathLibrary.swift').decode('utf-8')), 'func importCenterline('), re.S)
+STEPS['importedNodes'] = imported.group(0) if imported else 'let path = CPRCurvedPath()'
+check(imported and STEPS['restoreCurvedPath'] and STEPS['pushBezierPath'],
+      'the import, the restore or the push of the path is not where this test reads it')
 # Formerly, -setCurvedPath: left the costs and the history as they were,
 # and -CPRViewDidUpdateCurvedPath: cleared the centerline at every
 # update, and compared no nodes.

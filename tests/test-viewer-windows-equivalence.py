@@ -25,10 +25,11 @@ everything they produce:
   changes, the close itself (what stops, what is released, the register, the
   tiling) and +closeAllWindows, with the retain counts of what is released;
 * layout: +newWindow::: (given the viewer's own volume), the tiling menu
-  closing and opening viewers, the zoom button's frame and -setWindowFrame...;
+  closing and opening viewers (the series it opens follow the shown one,
+  which the Objective-C skipped), the zoom button's frame and -setWindowFrame...;
 * fullscreen: entering and leaving, with the image tiling, the zoom fit, the
-  settings propagation and the toolbar panel, and leaving when the
-  application is left.
+  settings propagation and the toolbar panel. The Swift viewer also keeps
+  its session across app switches and can close while inactive.
 
 The reference is the Objective-C of ViewerController.m in the last revision
 that has it (history_reference), compiled with clang as Xcode compiles it
@@ -64,6 +65,11 @@ MARK = '+ (NSMutableArray*) getDisplayed2DViewers'
 # now told apart by study, number and active window
 # (tests/test-series-list-identification.py), and these records are left out.
 GONE = re.compile(r'(colorForViewer|releaseViewer) ')
+# What the Objective-C asked for as a window closed, and only the reference's
+# record is read without: the cancelling of the window's own load, which that
+# load's close does now, and of the load of the viewer fused with it, which
+# still needs its series. A close that asks for one again is a difference.
+CANCELLED = re.compile(r'\w+ load requestCancel$')
 # What the Objective-C did and the application does another way: the toolbar
 # panel of a window that came back from the Dock was ordered front directly,
 # where it had last been placed. It comes in by the panel's own -orderBack:,
@@ -71,6 +77,15 @@ GONE = re.compile(r'(colorForViewer|releaseViewer) ')
 # shows (tests/test-toolbar-panel-active-appearance.py). The reference's
 # record is read as that one; nothing else orders the panel front.
 CHANGED = {'toolbarPanel.window orderFront': 'toolbarPanel.window orderBack'}
+# What the Objective-C opened and the application no longer does: the tiling
+# menu went past the series after the shown one, whose place in the list the
+# next one had taken as it was left out. The study has the series sr0 to sr4;
+# with sr1 shown and three places left the reference opens sr3, sr0 and sr4,
+# and the application the three that follow, sr2, sr3 and sr4
+# (ViewerNextSeries in IsiXImaging, whose tests cover the other cases). The
+# reference's record is read as those.
+OPENED = re.compile(r'loadSeries (sr[03]) ')
+NEXT_SERIES = {'sr3': 'sr2', 'sr0': 'sr3'}
 
 SWIFT_FILES = ['ViewerController+%s.swift' % name for name in
                ('ViewerRegistry', 'WindowsState', 'WindowLifecycle', 'WindowLayout', 'FullScreen')]
@@ -164,15 +179,49 @@ final class ViewerColourTables {
     init(preferences: UserDefaults, menus: PresetMenuCache, cache: ColourTableCache) {}
 }
 
+// No image here is of a shared database.
+enum RemoteDicomDatabase {
+    static func database(of image: DicomImage) -> AnyObject? { nil }
+}
+
+// These viewers have no structure measurements or title bar controls.
+@MainActor final class ViewerStructureMeasurements {}
+@MainActor final class ViewerWindowCommands {
+    static let shared = ViewerWindowCommands()
+    func refreshTitles() {}
+}
+
+/// No text is being typed in these sheets: tests/test-sheet-commits-typed-value.py.
+extension NSWindow {
+    func endFieldEditing() -> Bool { true }
+}
+
+/// The framing of the two series of a fusion: test-fused-framing-follows.py.
+@MainActor enum ViewerFusedPair {
+    static func frame(with viewer: ViewerController, fresh: Bool) {}
+    static func checkLayers(of viewer: ViewerController) {}
+}
+
 // The fusion's part for a viewer that goes (ViewerFusion.swift), which has
 // its own test: these viewers fuse nothing.
 enum ViewerFusion {
     @MainActor static func forget(_ leaving: ViewerController, among alive: [ViewerController]) {}
 }
 
+// A viewer that closes ends its mask subtraction (MaskSubtractionSession.swift),
+// and gives its views the window they had, which test-subtraction-window.py
+// checks. The Objective-C asked for the full range, as this one does.
+@MainActor struct HarnessMaskSubtraction {
+    let viewer: ViewerController
+    func seriesLeaves() {
+        if viewer.horos_subCtrlOnOff?.state == .on { viewer.horos_imageView?.setWLWW(0, 0) }
+    }
+}
+
 nonisolated(unsafe) private var graphKey = 0
 
 extension ViewerController {
+    var maskSubtraction: HarnessMaskSubtraction { HarnessMaskSubtraction(viewer: self) }
     nonisolated static let processGraph = ProcessGraph.process
     nonisolated static var viewerRegistry: ViewerRegistry { processGraph.viewerRegistry }
     var sessionGraph: ViewerSessionGraph! { objc_getAssociatedObject(self, &graphKey) as? ViewerSessionGraph }
@@ -268,6 +317,7 @@ ThumbnailsListPanel * _Nullable AppControllerCAPIThumbnailsListPanel(NSInteger i
 /// The application: its windows, their order, the key and main ones, and the
 /// modifier keys of the current event.
 @interface HarnessApplication : NSApplication
+@property BOOL harnessInactive;
 @property(retain) NSArray *harnessWindows, *harnessOrdered;
 @property(retain) NSWindow *harnessKey, *harnessMain;
 @property NSEventModifierFlags harnessFlags;
@@ -291,7 +341,7 @@ ThumbnailsListPanel * _Nullable AppControllerCAPIThumbnailsListPanel(NSInteger i
 // Typed as the model is, kept in the stub's keys (the key-value reads and
 // writes of the reference reach the same keys through them).
 @property(retain, nullable) NSData *windowsState;
-@property(readonly) NSString *patientUID;
+@property(readonly) NSString *patientUID, *studyInstanceUID;
 // Typed as the model is; the values are the stub's keys.
 @property(readonly) NSString *name;
 @property(readonly) NSDate *dateOfBirth;
@@ -306,10 +356,16 @@ ThumbnailsListPanel * _Nullable AppControllerCAPIThumbnailsListPanel(NSInteger i
 @property(readonly) NSString *seriesDICOMUID;
 @property(readonly) NSNumber *id;
 @property(readonly) DicomStudy *study;
+@property(readonly) NSNumber *windowLevel, *windowWidth;
 @end
 
 @interface DicomImage : KVCStub
 @property(readonly) DicomSeries *series;
+// What names the image a layout was saved on. The stubs are in no store, so
+// the layouts here keep no such reference, as the reference's kept none.
+@property(readonly) NSNumber *frameID;
+- (NSString*) sopInstanceUID;
+- (NSString*) completePathWithNoDownloadAndLocalOnly;
 - (NSString*) completePath;
 @end
 
@@ -318,6 +374,9 @@ ThumbnailsListPanel * _Nullable AppControllerCAPIThumbnailsListPanel(NSInteger i
 
 @interface DCMPix : NSObject
 @property BOOL SUVConverted;
+@property(readonly) BOOL valuesAreSUV, hasOtherValues;
+@property(readonly) float *subtractedfImage;
+- (float) appliedFactorPET2SUV;
 @property BOOL generated;
 @property(retain) NSString *generatedName;
 @property(retain) NSString *srcFile;
@@ -336,6 +395,7 @@ ThumbnailsListPanel * _Nullable AppControllerCAPIThumbnailsListPanel(NSInteger i
 @property(nonatomic) NSPoint origin;
 @property(nonatomic) BOOL xFlipped, yFlipped;
 @property(nonatomic) float syncRelativeDiff;
+@property long syncSeriesIndex;
 @property BOOL drawing;
 @property BOOL scaledFit;
 @property(retain) DicomSeries *series;
@@ -418,6 +478,7 @@ ThumbnailsListPanel * _Nullable AppControllerCAPIThumbnailsListPanel(NSInteger i
     DicomStudy *study;
     HarnessSeriesLoad *seriesLoad;
 }
+@property BOOL harnessPostprocessed;
 @property(retain) NSString *windowsStateName;
 @property(retain) NSNumber *flagListPODComparatives;
 @property(readonly) ToolbarPanelController *toolbarPanel;
@@ -431,7 +492,9 @@ ThumbnailsListPanel * _Nullable AppControllerCAPIThumbnailsListPanel(NSInteger i
 - (NSString*) studyInstanceUID;
 - (NSInteger) getNumberOfImages;
 - (short) maxMovieIndex;
+- (BOOL) postprocessed;
 - (NSMutableArray*) pixList:(long) i;
+- (NSMutableArray*) fileList;
 - (float) factorPET2SUV;
 - (void) horosLoadViewerPanels;
 - (void) checkView:(NSView *)aView :(BOOL) OnOff;
@@ -763,7 +826,7 @@ static NSString *R(NSRect r) { return [NSString stringWithFormat: @"%a %a %a %a"
 - (void) setContentView:(NSView*) view { Record([NSString stringWithFormat: @"%@ contentView %@", Name(self), Name(view)]); [super setContentView: view]; }
 - (void) setDelegate:(id) delegate { if ([self isKindOfClass: [NSFullScreenWindow class]]) Record([NSString stringWithFormat: @"%@ delegate %@", Name(self), Name(delegate)]); [super setDelegate: delegate]; }
 - (void) setWindowController:(NSWindowController*) controller { Record([NSString stringWithFormat: @"%@ windowController %@", Name(self), Name(controller)]); [super setWindowController: controller]; }
-- (void) setLevel:(NSWindowLevel) level { Record([NSString stringWithFormat: @"%@ level %ld", Name(self), (long)level]); }
+- (void) setLevel:(NSWindowLevel) level { Record([NSString stringWithFormat: @"%@ level %ld", Name(self), (long)level]); [super setLevel: level]; }
 - (void) setReleasedWhenClosed:(BOOL) flag { Record([NSString stringWithFormat: @"%@ releasedWhenClosed %d", Name(self), flag]); [super setReleasedWhenClosed: flag]; }
 - (void) setBackgroundColor:(NSColor*) color { Record([NSString stringWithFormat: @"%@ background %@", Name(self), color]); }
 @end
@@ -779,6 +842,7 @@ static NSString *R(NSRect r) { return [NSString stringWithFormat: @"%a %a %a %a"
 @end
 
 @implementation HarnessApplication
+- (BOOL) isActive { return !self.harnessInactive; }
 - (NSArray*) windows { return self.harnessWindows ?: @[]; }
 - (NSArray*) orderedWindows { return self.harnessOrdered ?: @[]; }
 - (NSWindow*) keyWindow { return self.harnessKey; }
@@ -833,6 +897,7 @@ static NSManagedObjectContext *stubContext;
 - (NSData*) windowsState { return [values objectForKey: @"windowsState"]; }
 - (void) setWindowsState:(NSData*) state { [self setValue: state forUndefinedKey: @"windowsState"]; }
 - (NSString*) patientUID { return [values objectForKey: @"patientUID"]; }
+- (NSString*) studyInstanceUID { return [values objectForKey: @"studyInstanceUID"]; }
 - (NSArray*) imageSeriesContainingPixels:(BOOL) pixels { Record([NSString stringWithFormat: @"%@ imageSeriesContainingPixels %d", Name(self), pixels]); return self.series; }
 - (void) archiveWindowsStateAsDICOMSR { Record([NSString stringWithFormat: @"%@ archiveWindowsStateAsDICOMSR", Name(self)]); }
 @end
@@ -848,6 +913,9 @@ static NSManagedObjectContext *stubContext;
 @implementation DicomImage
 - (DicomSeries*) series { return [values objectForKey: @"series"]; }
 - (NSString*) completePath { return [values objectForKey: @"completePath"]; }
+- (NSString*) completePathWithNoDownloadAndLocalOnly { return self.completePath; }
+- (NSString*) sopInstanceUID { return [values objectForKey: @"sopInstanceUID"]; }
+- (NSNumber*) frameID { return [values objectForKey: @"frameID"]; }
 @end
 
 @implementation FileStub
@@ -856,6 +924,10 @@ static NSManagedObjectContext *stubContext;
 @implementation DCMPix
 - (float) storedWindowLevelForCalibratedLevel:(float) level { return level * 2.0f + 0.5f; }
 - (DicomSeries*) seriesObj { return self.series; }
+- (BOOL) valuesAreSUV { return self.SUVConverted; } // no image here is calculated
+- (BOOL) hasOtherValues { return NO; } // nor inverted, or made colour
+- (float*) subtractedfImage { return NULL; } // nor subtracted
+- (float) appliedFactorPET2SUV { return self.SUVConverted ? 0.5f : 1.0f; } // that of every viewer here
 @end
 
 static short harnessSyncro = syncroLOC;
@@ -936,7 +1008,9 @@ static BOOL dontWindowDidChangeScreenValue = NO;
 - (NSString*) studyInstanceUID { return studyUID; }
 - (NSInteger) getNumberOfImages { return [pixList[curMovieIndex] count]; }
 - (short) maxMovieIndex { return maxMovieIndex; }
+- (BOOL) postprocessed { return self.harnessPostprocessed; }
 - (NSMutableArray*) pixList:(long) i { return pixList[i]; }
+- (NSMutableArray*) fileList { return fileList[curMovieIndex]; }
 - (float) factorPET2SUV { return factorPET2SUV; }
 - (HarnessSeriesLoad*) horosSeriesLoad { return seriesLoad; }
 - (void) horosLoadViewerPanels { Record([NSString stringWithFormat: @"%@ horosLoadViewerPanels", Name(self)]); }
@@ -1438,10 +1512,12 @@ static void Lifecycle(void) {
         Record([NSString stringWithFormat: @"notified close %@", Name(note.object)]);
     }];
     delayedTileWindows = 1;
-    Retain(@"v1 before close", v1);
+    // What the close releases: how many references of the calls before it still
+    // wait for the pool depends on how each side was compiled.
+    NSUInteger held = v1.retainCount;
     Retain(@"panel before close", panel);
     @autoreleasepool { [v1.window close]; }
-    Retain(@"v1 after close", v1);
+    Record([NSString stringWithFormat: @"v1 released %ld times by its close", (long)held - (long)v1.retainCount]);
     Retain(@"panel after close", panel);
     for (int i = 0; i < 4; i++) Record([NSString stringWithFormat: @"timer%d valid %d", i, timers[i].isValid]);
     Record([NSString stringWithFormat: @"v1 closing %d timers %@ %@ %@ %@ panel %@ delayed %d", v1->windowWillClose, Name(v1->highLightedTimer), Name(v1->movieTimer),
@@ -1552,6 +1628,81 @@ static void Layout(void) {
     [v1 setWindowFrame: NSMakeRect(5, 6, 7, 8)];
 }
 
+// HarnessWindow never reaches the window server. Deliver the key window
+// notifications around deactivation, including a return to another window.
+static void SwitchApplications(ViewerController *viewer, BOOL closeWhileAway) {
+    HarnessWindow *window = (HarnessWindow*)viewer->FullScreenWindow;
+    DCMView *image = viewer->imageView;
+    image.scaleValue = 1.75f;
+    NSInteger rows = image.rows, columns = image.columns;
+    BOOL copySettings = HarnessSwitch(@"COPYSETTINGS");
+    NSCAssert(!window.hidesOnDeactivate && window.isVisible && window.level == NSScreenSaverWindowLevel - 1,
+              @"full screen must stay on its desktop when inactive");
+    NSCAssert((window.collectionBehavior & NSWindowCollectionBehaviorManaged) &&
+              (window.collectionBehavior & NSWindowCollectionBehaviorFullScreenNone),
+              @"the image must stay on the viewer's desktop outside native full screen Spaces");
+    app.harnessInactive = YES;
+    [window.delegate windowDidResignKey: [NSNotification notificationWithName: NSWindowDidResignKeyNotification object: window]];
+    [viewer applicationDidResignActive: nil];
+    NSCAssert(viewer.FullScreenON && viewer->FullScreenWindow == window && window.level == NSNormalWindowLevel,
+              @"deactivation must lower the window without ending full screen");
+    if (closeWhileAway) [viewer.window close];
+    app.harnessInactive = NO;
+    [[NSNotificationCenter defaultCenter] postNotificationName: NSApplicationDidBecomeActiveNotification object: app];
+    if (closeWhileAway) {
+        NSCAssert(viewer.windowWillClose && !viewer.FullScreenON && !viewer->FullScreenWindow && !viewer.window.isVisible,
+                  @"closing while inactive must leave no window to restore");
+        return;
+    }
+    [window.delegate windowDidBecomeKey: [NSNotification notificationWithName: NSWindowDidBecomeKeyNotification object: viewer.window]];
+    NSCAssert(window.level == NSNormalWindowLevel, @"another key window must not raise the image");
+    [window.delegate windowDidBecomeKey: [NSNotification notificationWithName: NSWindowDidBecomeKeyNotification object: window]];
+    NSCAssert(window.level == NSScreenSaverWindowLevel - 1 && viewer.FullScreenON && viewer->FullScreenWindow == window &&
+              window.contentView == viewer->contentView &&
+              viewer->imageView == image && image.curImage == 2 && image.scaleValue == 1.75f &&
+              image.rows == rows && image.columns == columns && HarnessSwitch(@"COPYSETTINGS") == copySettings,
+              @"returning must preserve the image, zoom, layout and propagation");
+}
+
+// The layout the reference wrote gave the series of a mask or of another plane
+// the window and the zoom of the derived slices. Not compared: Swift only.
+static NSArray *SavedLayout(DicomStudy *study) {
+    NSData *data = [study valueForKey: @"windowsState"];
+    return data ? [NSPropertyListSerialization propertyListWithData: data options: 0 format: nil error: nil] : nil;
+}
+
+static void DerivedSeries(void) {
+    DicomStudy *study = Study(@"study", @"P1", @"1.1");
+    DicomSeries *ct = Series(@"ct", study, @"1.1.1", @"1.1.1"), *mr = Series(@"mr", study, @"1.1.2", @"1.1.2");
+    ViewerController *image = Viewer(@"image", study, @[ct], 4), *derived = Viewer(@"derived", study, @[ct], 4);
+    for (ViewerController *v in @[image, derived]) [ViewerController horos_register2DViewer: v];
+    Defaults(@{});
+    image->imageView.curWL = 50; image->imageView.curWW = 350; image->imageView.scaleValue = 1.25f;
+    derived->imageView.curWL = 0.5f; derived->imageView.curWW = 1; derived->imageView.scaleValue = 3; derived->imageView.rotation = 90;
+
+    [ViewerController saveWindowsStateWithDICOMSR: NO name: @"files"];
+    NSArray *saved = SavedLayout(study);
+    NSCAssert(saved.count == 2 && saved[0][@"window position"] && saved[1][@"window position"] && [saved[1][@"ww"] floatValue] == 1,
+              @"two viewers of the files keep all they show: %@", saved);
+
+    derived->imageView.curDCM.generated = YES;
+    [ViewerController saveWindowsStateWithDICOMSR: NO name: @"mask"];
+    saved = SavedLayout(study);
+    NSCAssert(saved.count == 1 && [saved[0][@"ww"] floatValue] == 350 && [saved[0][@"scale"] floatValue] == 1.25f && !saved[0][@"window position"],
+              @"a series beside its mask is saved once, as it was shown: %@", saved);
+
+    // Another plane of a series that no other viewer shows.
+    derived->imageView.curDCM.generated = NO; derived.harnessPostprocessed = YES;
+    for (DCMView *view in derived->seriesView.harnessImageViews) view.series = mr;
+    for (DCMPix *pix in derived->pixList[0]) pix.series = mr;
+    [ViewerController saveWindowsStateWithDICOMSR: NO name: @"plane"];
+    saved = SavedLayout(study);
+    NSCAssert(saved.count == 2 && [saved[0][@"ww"] floatValue] == 350 && saved[0][@"window position"], @"the other viewer is saved whole: %@", saved);
+    NSCAssert([saved[1][@"seriesInstanceUID"] isEqual: @"1.1.2"] && saved[1][@"window position"], @"the series keeps its place: %@", saved);
+    for (NSString *key in @[@"wl", @"ww", @"scale", @"x", @"y", @"rotation", @"xFlipped", @"yFlipped", @"index", @"imageReference"])
+        NSCAssert(!saved[1][key], @"the %@ of the other plane was saved for the series", key);
+}
+
 static void FullScreen(void) {
     DicomStudy *s1 = Study(@"s1", @"P1", @"1.1");
     DicomSeries *a = Series(@"a", s1, @"1.1.1", @"1.1.1");
@@ -1580,7 +1731,14 @@ static void FullScreen(void) {
         @autoreleasepool {
             if (c == 0) [v1 fullScreenMenu: nil];
             else if (c == 1) [v1 offFullScreen];
-            else [(id)v1 applicationDidResignActive: nil];
+            else {
+                [v1 applicationDidResignActive: nil];
+                // The reference exited on deactivation. Swift must wait for
+                // the explicit exit before restoring the same layout.
+                if ([ViewerController respondsToSelector: @selector(harnessAttachGraph:)])
+                    NSCAssert(v1.FullScreenON, @"deactivation ended full screen");
+                [v1 offFullScreen];
+            }
         }
         Ivars(v1);
         Record([NSString stringWithFormat: @"FullScreenON %d COPYSETTINGS %d", [v1 FullScreenON], HarnessSwitch(@"COPYSETTINGS")]);
@@ -1601,6 +1759,17 @@ int main(int argc, const char **argv) { @autoreleasepool {
     else if ([scenario isEqualToString: @"lifecycle"]) Lifecycle();
     else if ([scenario isEqualToString: @"layout"]) Layout();
     else if ([scenario isEqualToString: @"fullscreen"]) FullScreen();
+    else if ([scenario isEqualToString: @"activation"]) {
+        DicomStudy *study = Study(@"study", @"P1", @"1.1");
+        ViewerController *viewer = Viewer(@"viewer", study, @[Series(@"series", study, @"1.2", @"1.2")], 6);
+        [ViewerController horos_register2DViewer: viewer];
+        Defaults(@{});
+        [viewer fullScreenMenu: nil];
+        [viewer->imageView setIndex: 2];
+        SwitchApplications(viewer, NO);
+        SwitchApplications(viewer, YES);
+    }
+    else if ([scenario isEqualToString: @"derived"]) DerivedSeries();
     else return 3;
     Defaults(@{});
     [[NSUserDefaults standardUserDefaults] removePersistentDomainForName: [[NSBundle mainBundle] bundleIdentifier] ?: [[NSProcessInfo processInfo] processName]];
@@ -1787,7 +1956,9 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-windows-') as tmp:
         # The loops over the series list panels reach every panel, the spare one too
         # (test-thumbnail-list-outlives-panels.py). The code compared here reached the panels of
         # the screens: the stand-in keeps that reach, so that the rest compares.
-        (swift / 'Helpers.swift').write_text('import AppKit\nenum ViewerWindowArranger { static var maximumScreens: Int { NSScreen.screens.count } }\n' + sender)
+        (swift / 'Helpers.swift').write_text('import AppKit\nenum ViewerWindowArranger { static var maximumScreens: Int { NSScreen.screens.count } }\n'
+                                             # No viewer here shows images that no file has: tests/test-failed-reslice-resample-keeps-viewer.py.
+                                             'enum ViewerUnstoredROIs { static func allowsLeaving(_ viewers: [ViewerController]) -> Bool { true } }\n' + sender)
         sources.append(str(swift / 'Helpers.swift'))
         if any(b'TemporaryPreferenceWork.' in (read(args.current, 'Horos/Sources/' + name) or b'') for name in SWIFT_FILES):
             (swift / 'TemporaryPreferenceWork.swift').write_text(TEMPORARY_PREFERENCE_STAND_IN)
@@ -1830,7 +2001,9 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-windows-') as tmp:
             for label, text in results.items():
                 (args.dump / ('%s-%s.txt' % (scenario, label))).write_text(text)
         expected, got = ([line for line in results[side].splitlines() if not GONE.match(line)] for side in ('reference', 'current'))
-        expected = [CHANGED.get(line, line) for line in expected]
+        expected = [CHANGED.get(line, line) for line in expected if not CANCELLED.match(line)]
+        if scenario == 'layout':
+            expected = [OPENED.sub(lambda opened: 'loadSeries %s ' % NEXT_SERIES[opened[1]], line) for line in expected]
         # The title no longer ends in the blank padding the Objective-C left
         # where the loading percentage would go; a title is compared without it.
         expected = [line.rstrip(' ') if ' title ' in line else line for line in expected]
@@ -1843,4 +2016,9 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-windows-') as tmp:
                 print('  ' + line)
     if failures:
         sys.exit(1)
-    print('PASS: the viewer register, saved layout, window life, tiling and full screen are identical to the Objective-C in every scenario')
+    if not current_is_objc:
+        run([str(current_program), 'activation'], 'switching applications in full screen failed')
+        print('PASS: app switches preserve full screen and closing while inactive discards it')
+        run([str(current_program), 'derived'], 'saving the layout beside a derived series failed')
+        print('PASS: a derived series saves neither its window nor its zoom for the series of the files')
+    print('PASS: the viewer register, saved layout, window life, tiling and full screen entry and exit match the reference')

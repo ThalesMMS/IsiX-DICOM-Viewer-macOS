@@ -46,9 +46,8 @@ import Cocoa
 @objc(HotKeyTableView)
 public final class HotKeyTableView: NSTableView {
     public override func keyDown(with theEvent: NSEvent) {
-        guard let characters = theEvent.characters as NSString?, characters.length > 0 else { return }
-
-        let c = Int(characters.character(at: 0))
+        // 0 for a dead key, which the pane reads by its accent.
+        let c = Int(theEvent.characters?.utf16.first ?? 0)
 
         if c == NSUpArrowFunctionKey || c == NSDownArrowFunctionKey || c == NSLeftArrowFunctionKey || c == NSRightArrowFunctionKey || c == NSEnterCharacter || c == NSCarriageReturnCharacter || c == 27 {
             super.keyDown(with: theEvent)

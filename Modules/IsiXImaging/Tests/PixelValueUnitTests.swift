@@ -72,6 +72,22 @@ import Testing
         #expect(PixelValueUnit.name(rescaleType: nil, suvConverted: true, suv: "VCS") == "VCS")
     }
 
+    /// A ratio of two CTs is no longer in HU, nor a PET divided by a reference region in SUV; what a
+    /// plugin declares is written, over the unit of the images it computed from.
+    @Test func aCalculatedImageHasTheUnitOfItsCalculation() {
+        for (rescaleType, suv) in [("HU", false), ("", true), ("HU", true), (nil, false)] as [(String?, Bool)] {
+            #expect(PixelValueUnit.name(rescaleType: rescaleType, suvConverted: suv, calculated: "") == "")
+            #expect(PixelValueUnit.name(rescaleType: rescaleType, suvConverted: suv, calculated: "ml/100 ml/min") == "ml/100 ml/min")
+            #expect(PixelValueUnit.name(rescaleType: rescaleType, suvConverted: suv, calculated: nil)
+                    == PixelValueUnit.name(rescaleType: rescaleType, suvConverted: suv))
+            #expect(PixelValueUnit.labelSuffix(rescaleType: rescaleType, suvConverted: suv, calculated: "").trimmingCharacters(in: .whitespaces).isEmpty)
+        }
+        #expect(PixelValueUnit.isHounsfieldCT(rescaleType: "HU", calculated: nil, modality: "CT"))
+        #expect(!PixelValueUnit.isHounsfieldCT(rescaleType: "HU", calculated: "", modality: "CT"))
+        #expect(!PixelValueUnit.isHounsfieldCT(rescaleType: "HU", calculated: "1/min", modality: "CT"))
+        #expect(PixelValueUnit.isHounsfieldCT(rescaleType: "HU", calculated: "HU", modality: "CT"))
+    }
+
     /// The crop of the content a series opens on tells the scanner's table
     /// from the patient only in CT numbers.
     @Test func hounsfieldCTIsACTInHounsfieldUnits() {

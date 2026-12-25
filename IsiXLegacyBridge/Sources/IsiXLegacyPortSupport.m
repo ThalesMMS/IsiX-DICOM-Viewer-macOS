@@ -293,3 +293,11 @@ BOOL IsiXLegacyLoadNibNamed(NSString *name, id owner)
     });
     return loaded;
 }
+
+NSString *IsiXLegacyStringWithContentsOfFile(Class stringClass, NSString *path)
+{
+    if (!path) return nil;
+    // This form gives up on a file that is neither marked nor UTF-8, such as an old table with accents.
+    return [stringClass stringWithContentsOfFile: path usedEncoding: NULL error: NULL]
+        ?: [stringClass stringWithContentsOfFile: path encoding: [NSString defaultCStringEncoding] error: NULL];
+}

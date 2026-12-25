@@ -4,13 +4,10 @@
 #include <string.h>
 #include <sqlite3.h>
 
-// Inspect explicitly opened files before entering database creation or migration.
-static inline BOOL HorosIsDatabaseFile(NSString *path)
+// Whether the file at `path` is the index of a database, whatever its folder is
+// called: a copy of a data folder is a database under any name.
+static inline BOOL HorosHoldsDatabaseIndex(NSString *path)
 {
-    if (![path.lastPathComponent isEqualToString:@"Database.sql"] ||
-        ![@[@"IsiX Data", @"IsiX DICOM Viewer Data", @"Isis DICOM Viewer Data", @"Horos Data"] containsObject:path.stringByDeletingLastPathComponent.lastPathComponent])
-        return NO;
-
     NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL];
     if (![attributes.fileType isEqualToString:NSFileTypeRegular]) return NO;
     NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:path];
@@ -51,4 +48,12 @@ static inline BOOL HorosIsDatabaseFile(NSString *path)
     NSDictionary *entities = metadata[NSStoreModelVersionHashesKey];
     if (![entities isKindOfClass:NSDictionary.class]) return NO;
     return entities[@"Study"] && entities[@"Series"] && entities[@"Image"] && entities[@"Album"];
+}
+
+// Inspect explicitly opened files before entering database creation or migration.
+// Database.sql is the only name an index has; its folder may have any.
+static inline BOOL HorosIsDatabaseFile(NSString *path)
+{
+    return [path.lastPathComponent isEqualToString:@"Database.sql"] &&
+        HorosHoldsDatabaseIndex(path);
 }

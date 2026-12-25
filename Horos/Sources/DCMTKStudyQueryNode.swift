@@ -182,28 +182,24 @@ final class DCMTKStudyQueryNode: DCMTKQueryNode, @unchecked Sendable {
             return
         }
         childrenLock.lock(); defer { childrenLock.unlock() }
-        guard let children = childrenStorage else { return }
-        let duplicates = PreferencesSource.process.preferences[NetworkPreferences.qrRemoveDuplicateEntries]
+        guard childrenStorage != nil else { return }
         if level == Data("IMAGE".utf8) {
-            let image = child(DCMTKImageQueryNode.self, from: response)
-            let alreadyHere = duplicates && children.contains { object in
-                guard let existing = object as? DCMTKImageQueryNode else { return false }
-                return Self.same(existing.seriesInstanceUID(), image.seriesInstanceUID())
-                    && Self.same(existing.studyInstanceUID(), image.studyInstanceUID())
-                    && Self.same(existing.uid(), image.uid()) && Self.same(existing.date(), image.date())
-            }
-            if !alreadyHere { children.add(image) }
+            insert(child(DCMTKImageQueryNode.self, from: response))
         } else if level == Data("SERIES".utf8) {
             let series = child(DCMTKSeriesQueryNode.self, from: response)
             series.study = self
-            let alreadyHere = duplicates && children.contains { object in
-                guard let existing = object as? DCMTKSeriesQueryNode else { return false }
-                return Self.same(existing.studyInstanceUID(), series.studyInstanceUID()) && Self.same(existing.uid(), series.uid())
-            }
-            if !alreadyHere { children.add(series) }
+            insert(series)
         } else {
             NSLog("******** unknown queryLevel *****")
         }
         sortChildren = true
+    }
+
+    /// The same study may be answered twice with what differs, and both are
+    /// shown: all of what the list tells it by has to be there and the same.
+    override var duplicateKey: [NSObject]? {
+        guard let name = name(), let accessionNumber = accessionNumber(), let date = date() else { return nil }
+        return [(uidValue ?? "") as NSString, name as NSString, accessionNumber as NSString,
+                NSNumber(value: numberImagesValue?.int32Value ?? 0), NSNumber(value: date.timeIntervalSinceReferenceDate)]
     }
 }

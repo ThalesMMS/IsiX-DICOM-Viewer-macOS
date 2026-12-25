@@ -43,7 +43,9 @@ check('frames == 1' not in slider and 'list.count > 1 ||' not in slider,
 
 rules = (ROOT / 'Modules/IsiXDatabase/Sources/BrowserWindowRules.swift').read_text(encoding='utf-8')
 rule = member(rules, '    public static func sliderFrame(')
-check('max(Int(objcInt(firstImageFrames())), 1)' in rule, 'an image may have less than one frame again')
+count = member(rules, '    public static func frameCount(')
+check('frameCount(images: images, firstImageFrames: firstImageFrames)' in rule
+      and 'max(Int(objcInt(firstImageFrames())), 1)' in count, 'an image may have less than one frame again')
 tests = (ROOT / 'Modules/IsiXDatabase/Tests/BrowserWindowRulesTests.swift').read_text(encoding='utf-8')
 check('NSNumber(value: 0)' in member(tests, '    @Test func frameTheSliderShows() {'),
       'the module test no longer holds the only image of a series whose row says 0 frames')

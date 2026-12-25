@@ -9,6 +9,7 @@
         <customObject id="-2" userLabel="File's Owner" customClass="OSIDatabasePreferencePanePref">
             <connections>
                 <outlet property="_window" destination="12" id="26"/>
+                <outlet property="cleanupScope" destination="cln-pop-001" id="cln-out-001"/>
                 <outlet property="commentsDeleteMatrix" destination="498" id="502"/>
                 <outlet property="commentsDeleteText" destination="501" id="503"/>
                 <outlet property="commentsElement" destination="359" id="363"/>
@@ -30,10 +31,10 @@
         <customObject id="-3" userLabel="Application" customClass="NSObject"/>
         <window title="&lt;&lt; não localizar &gt;&gt;" allowsToolTipsWhenApplicationIsInactive="NO" autorecalculatesKeyViewLoop="NO" deferred="NO" releasedWhenClosed="NO" visibleAtLaunch="NO" animationBehavior="default" id="12" userLabel="PrefPane">
             <windowStyleMask key="styleMask" titled="YES" closable="YES" miniaturizable="YES"/>
-            <rect key="contentRect" x="0.0" y="0.0" width="891" height="974"/>
+            <rect key="contentRect" x="0.0" y="0.0" width="891" height="998"/>
             <rect key="screenRect" x="0.0" y="0.0" width="2560" height="1417"/>
             <view key="contentView" horizontalCompressionResistancePriority="1000" id="6">
-                <rect key="frame" x="0.0" y="0.0" width="891" height="974"/>
+                <rect key="frame" x="0.0" y="0.0" width="891" height="998"/>
                 <autoresizingMask key="autoresizingMask"/>
                 <subviews>
                     <box horizontalCompressionResistancePriority="1000" title="Modo quiosque" id="ksk-box-001">
@@ -60,7 +61,7 @@
                         <font key="titleFont" metaFont="system"/>
                     </box>
                     <box horizontalCompressionResistancePriority="1000" title="Gerenciamento de arquivos" id="107">
-                        <rect key="frame" x="14" y="766" width="860" height="198"/>
+                        <rect key="frame" x="14" y="790" width="860" height="198"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <view key="contentView" id="N3i-I7-mtq">
                             <rect key="frame" x="3" y="3" width="854" height="177"/>
@@ -200,12 +201,34 @@
                         <font key="titleFont" metaFont="system"/>
                     </box>
                     <box horizontalCompressionResistancePriority="1000" title="Limpeza automática de banco de dados" id="262">
-                        <rect key="frame" x="17" y="157" width="860" height="201"/>
+                        <rect key="frame" x="17" y="157" width="860" height="225"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <view key="contentView" id="WAW-bp-rsa">
-                            <rect key="frame" x="3" y="3" width="854" height="180"/>
+                            <rect key="frame" x="3" y="3" width="854" height="204"/>
                             <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
                             <subviews>
+                                <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" id="cln-lbl-001">
+                                    <rect key="frame" x="13" y="185" width="274" height="14"/>
+                                    <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
+                                    <textFieldCell key="cell" controlSize="small" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" title="Vale só para o banco de dados padrão e para:" id="cln-lbl-002">
+                                        <font key="font" metaFont="smallSystem"/>
+                                        <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
+                                        <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
+                                    </textFieldCell>
+                                </textField>
+                                <popUpButton verticalHuggingPriority="750" id="cln-pop-001">
+                                    <rect key="frame" x="287" y="180" width="379" height="22"/>
+                                    <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
+                                    <popUpButtonCell key="cell" type="push" title="Nenhum outro banco de dados" bezelStyle="rounded" alignment="left" controlSize="small" lineBreakMode="truncatingTail" state="on" borderStyle="borderAndBezel" inset="2" pullsDown="YES" arrowPosition="arrowAtCenter" preferredEdge="maxY" selectedItem="cln-pop-004" id="cln-pop-002">
+                                        <behavior key="behavior" lightByBackground="YES" lightByGray="YES"/>
+                                        <font key="font" metaFont="smallSystem"/>
+                                        <menu key="menu" title="Outras visualizações" id="cln-pop-003">
+                                            <items>
+                                                <menuItem title="Nenhum outro banco de dados" state="on" hidden="YES" id="cln-pop-004"/>
+                                            </items>
+                                        </menu>
+                                    </popUpButtonCell>
+                                </popUpButton>
                                 <button horizontalCompressionResistancePriority="1000" id="267">
                                     <rect key="frame" x="13" y="158" width="275" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
@@ -394,7 +417,7 @@
                                 <button horizontalCompressionResistancePriority="1000" id="821">
                                     <rect key="frame" x="13" y="4" width="837" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
-                                    <buttonCell key="cell" type="check" title="Não excluir um estudo, se houver comentários (Campo Comentários do Banco de Dados)" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" scrollable="YES" lineBreakMode="clipping" inset="2" id="822">
+                                    <buttonCell key="cell" type="check" title="Não excluir um estudo com comentários, laudo, ROIs ou imagens-chave" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" scrollable="YES" lineBreakMode="clipping" inset="2" id="822">
                                         <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                         <font key="font" metaFont="smallSystem"/>
                                     </buttonCell>
@@ -448,7 +471,7 @@ Se um estudo estiver em um álbum, ele NÃO será excluído.</string>
                         <font key="titleFont" metaFont="system"/>
                     </box>
                     <box verticalHuggingPriority="249" horizontalCompressionResistancePriority="1000" title="Classificar série por" id="321">
-                        <rect key="frame" x="711" y="484" width="163" height="67"/>
+                        <rect key="frame" x="711" y="508" width="163" height="67"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <view key="contentView" id="9td-Md-KT8">
                             <rect key="frame" x="3" y="3" width="157" height="46"/>
@@ -485,7 +508,7 @@ Se um estudo estiver em um álbum, ele NÃO será excluído.</string>
                         <font key="titleFont" metaFont="system"/>
                     </box>
                     <box horizontalCompressionResistancePriority="1000" title="Classificar imagens por" id="847">
-                        <rect key="frame" x="711" y="362" width="163" height="118"/>
+                        <rect key="frame" x="711" y="386" width="163" height="118"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <view key="contentView" id="qXH-Nv-MSh">
                             <rect key="frame" x="3" y="3" width="157" height="97"/>
@@ -534,7 +557,7 @@ Se um estudo estiver em um álbum, ele NÃO será excluído.</string>
                         <font key="titleFont" metaFont="system"/>
                     </box>
                     <box horizontalCompressionResistancePriority="1000" title="Campos de comentários e status" id="350">
-                        <rect key="frame" x="14" y="362" width="270" height="189"/>
+                        <rect key="frame" x="14" y="386" width="270" height="189"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <view key="contentView" id="IbY-kf-ap2">
                             <rect key="frame" x="3" y="3" width="264" height="168"/>
@@ -730,7 +753,7 @@ Se um estudo estiver em um álbum, ele NÃO será excluído.</string>
                         <font key="titleFont" metaFont="system"/>
                     </box>
                     <box horizontalCompressionResistancePriority="1000" title="Análise de série" id="369">
-                        <rect key="frame" x="288" y="362" width="419" height="189"/>
+                        <rect key="frame" x="288" y="386" width="419" height="189"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <view key="contentView" id="eoo-Ob-OF3">
                             <rect key="frame" x="3" y="3" width="413" height="168"/>
@@ -968,7 +991,7 @@ Se um estudo estiver em um álbum, ele NÃO será excluído.</string>
                         <font key="titleFont" metaFont="system"/>
                     </box>
                     <box horizontalHuggingPriority="249" horizontalCompressionResistancePriority="1000" title="Exibição de banco de dados" id="145">
-                        <rect key="frame" x="17" y="555" width="475" height="207"/>
+                        <rect key="frame" x="17" y="579" width="475" height="207"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <view key="contentView" id="UuI-aa-Sw6">
                             <rect key="frame" x="3" y="3" width="469" height="186"/>
@@ -1130,7 +1153,7 @@ Se um estudo estiver em um álbum, ele NÃO será excluído.</string>
                         <font key="titleFont" metaFont="system"/>
                     </box>
                     <box horizontalCompressionResistancePriority="1000" title="Identificador Único do Paciente" id="955">
-                        <rect key="frame" x="494" y="555" width="383" height="207"/>
+                        <rect key="frame" x="494" y="579" width="383" height="207"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <view key="contentView" id="FbI-Tp-afE">
                             <rect key="frame" x="3" y="3" width="377" height="186"/>

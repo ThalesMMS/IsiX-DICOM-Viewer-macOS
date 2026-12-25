@@ -69,7 +69,9 @@ public final class WordReportAutomation: NSObject {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
         NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, launchError in
-            DispatchQueue.main.async {
+            // Who asked may open an alert in the completion: from the run loop,
+            // it leaves the main queue served.
+            onMainRunLoop {
                 if let launchError { completion(launchError as NSError); return }
                 requestConsent(using: { determineConsent(askingUser: true) }, completion: completion)
             }
@@ -90,12 +92,17 @@ public final class WordReportAutomation: NSObject {
         // the completion handler are accessed exclusively on the main thread.
         DispatchQueue.global(qos: .userInitiated).async {
             let status = check()
-            DispatchQueue.main.async {
-                requestPending = false
-                NSLog("Word Automation consent returned: %d", status)
-                completion(error(forStatus: status))
-            }
+            onMainRunLoop { answerRequest(status, to: completion) }
         }
+    }
+
+    /// The end of a request, from the main run loop: `completion` makes the
+    /// report or opens an alert, which a block of the main queue would keep the
+    /// queue waiting for.
+    @MainActor private static func answerRequest(_ status: OSStatus, to completion: @MainActor @Sendable (NSError?) -> Void) {
+        requestPending = false
+        NSLog("Word Automation consent returned: %d", status)
+        completion(error(forStatus: status))
     }
 
     public static func error(forStatus status: OSStatus) -> NSError? {

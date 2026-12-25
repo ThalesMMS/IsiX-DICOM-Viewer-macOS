@@ -70,6 +70,13 @@ import IsiXDICOMFile
                                       comment: ""), nil)
             return nil
         }
+        // Changing the fields of its header would leave the patient in its content.
+        guard !Rules.isOwnReport(storageClass: storage, hasEncapsulatedDocument: file.element(forTag: Rules.encapsulatedDocumentTag).exists,
+                                 seriesDescription: file.teachingValue(forTag: Rules.seriesDescriptionTag)) else {
+            failure(NSLocalizedString("A structured report in which the app keeps ROIs, annotations, a report or a window layout identifies the patient in its content and cannot be anonymized.",
+                                      comment: "Reason a file was refused, in the results of an anonymization"), nil)
+            return nil
+        }
         guard file.canKeepTransferSyntax else {
             failure(NSLocalizedString("The input DICOM transfer syntax cannot be preserved for anonymization.",
                                       comment: ""), nil)
@@ -77,6 +84,12 @@ import IsiXDICOMFile
         }
         guard file.recordShape() else {
             failure(NSLocalizedString("An input file is truncated or no longer readable.", comment: ""), nil)
+            return nil
+        }
+
+        if DICOMSOPClass.isStructuredReport(storage),
+           !file.removeContentItems(code: Rules.surgicalRecordCode, scheme: Rules.surgicalRecordScheme) {
+            failure(NSLocalizedString("The DICOM anonymizer cannot replace one or more selected fields.", comment: ""), nil)
             return nil
         }
 

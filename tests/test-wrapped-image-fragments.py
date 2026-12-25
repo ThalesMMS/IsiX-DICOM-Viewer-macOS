@@ -50,14 +50,14 @@ def text(value):
     return value + b'\0' * (len(value) % 2)
 
 
-def wrapped(syntax, page, rows=64, columns=96, series=True):
+def wrapped(syntax, page, rows=64, columns=96, series=True, bits=1):
     data = b'\0' * 128 + b'DICM' + element((2, 0x10), 'UI', text(syntax))
     data += element((8, 0x16), 'UI', text('1.2.840.10008.5.1.4.1.1.7'))
     data += element((8, 0x18), 'UI', text('2.25.687101'))
     data += element((0x20, 0x0D), 'UI', text('2.25.687102'))
     if series:
         data += element((0x20, 0x0E), 'UI', text('2.25.687103'))
-    for tag, value in [(2, 1), (0x10, rows), (0x11, columns), (0x100, 1), (0x101, 1)]:
+    for tag, value in [(2, 1), (0x10, rows), (0x11, columns), (0x100, bits), (0x101, bits)]:
         data += element((0x28, tag), 'US', struct.pack('<H', value))
     page += b'\0' * (len(page) % 2)
     items = struct.pack('<HHI', 0xFFFE, 0xE000, 0) + struct.pack('<HHI', 0xFFFE, 0xE000, len(page)) + page
@@ -107,6 +107,15 @@ precondition(!standard.mayMergeIntoIncoming && standard.recordedError?.contains(
              "a 1-bit object under a standard syntax was let through")
 precondition(!EnhancedImportTriage.assessPath(file("private-other-size")).mayMergeIntoIncoming,
              "a wrapped page of another size than the object's was let through")
+// The item headers are valid. Lose the payload after parsing and before
+// reading the image. Eight bits would otherwise pass the ordinary image gate.
+let changing = DICOMTriageFile(path: file("private-short-read"))
+precondition(changing.parsed?.pixelDataEnd != nil)
+let writer = try FileHandle(forWritingTo: URL(fileURLWithPath: file("private-short-read")))
+try writer.truncate(atOffset: 0)
+try writer.close()
+let failed = EnhancedImportTriage.assess(changing)
+precondition(changing.readFailed && !failed.mayMergeIntoIncoming, "an unreadable fragment entered the index")
 print("PASS: a TIFF wrapped under a private transfer syntax is DICOM, passes the incoming triage and decodes at the object's size; standard syntaxes, other sizes and non-images are not")
 '''
 
@@ -116,6 +125,7 @@ with tempfile.TemporaryDirectory(prefix='horos-wrapped-image-') as directory:
     subprocess.run(['xcrun', 'swift', str(p/'writer.swift'), str(p/'page.tif')], check=True)
     page = (p/'page.tif').read_bytes()
     (p/'private').write_bytes(wrapped(PRIVATE, page))
+    (p/'private-short-read').write_bytes(wrapped(PRIVATE, page + bytes(8192), bits=8))
     (p/'standard').write_bytes(wrapped('1.2.840.10008.1.2.4.50', page))
     (p/'no-series').write_bytes(wrapped(PRIVATE, page, series=False))
     (p/'private-other-size').write_bytes(wrapped(PRIVATE, page, rows=96, columns=64))
@@ -146,11 +156,9 @@ else:
     # cleared first, and an unrecognized file reaches the fallback only when the
     # DCMTK adapter found a private transfer syntax.
     dicom_file = (root/'Horos/Sources/DicomFile+Classification.swift').read_text()
-    scan = between(dicom_file, '    class func isDICOMFile(_ file: String!, compressed: UnsafeMutablePointer<ObjCBool>!,\n'
-                   '                           image: UnsafeMutablePointer<ObjCBool>!, mayTranscode:',
-                   '    class func isDICOMFile(_ file: String!, compressed: UnsafeMutablePointer<ObjCBool>!) -> Bool {')
-    assert 'guard probe.recognized else {' in scan and scan.count('isDICOMFileWithPrivateTransferSyntax(atPath: file)') == 1 \
-        and 'if probe.privateTransferSyntax' in scan, 'an unrecognized probe must retain the private transfer syntax fallback'
+    scan = dicom_file[dicom_file.index('    static func isDICOMFile(_ file: String?, compressed:'):]
+    assert 'guard probe.recognized else {' in scan and scan.count('isDICOMFileWithPrivateTransferSyntax(triage ?? DICOMTriageFile(path: file))') == 1 \
+        and 'guard probe.privateTransferSyntax' in scan, 'an unrecognized probe must retain the private transfer syntax fallback'
     assert scan.index('image?.pointee = false') < scan.index('guard probe.recognized else {') and \
         scan.index('compressed?.pointee = false') < scan.index('guard probe.recognized else {'), \
         'a file no codec can transcode must stay out of the incoming compression queue'

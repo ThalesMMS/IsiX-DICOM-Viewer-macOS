@@ -53,6 +53,24 @@ import Testing
         #expect(ViewerExportRange.position(4, count: 5, flipped: true) == 0)
     }
 
+    @Test func theKeyImagesAndROIsChoiceTakesAnImageWithEither() {
+        #expect(ViewerExportRange.keyImagesAndROIsTake(isKeyImage: false, roiCount: 2))
+        #expect(ViewerExportRange.keyImagesAndROIsTake(isKeyImage: true, roiCount: 0))
+        #expect(ViewerExportRange.keyImagesAndROIsTake(isKeyImage: true, roiCount: 1))
+        #expect(!ViewerExportRange.keyImagesAndROIsTake(isKeyImage: false, roiCount: 0))
+
+        // A series with ROIs on two slices and no key image: the choice is
+        // offered, and the export walks just those, from the end when flipped.
+        let rois = [0, 1, 0, 3, 0]
+        func taken(flipped: Bool) -> [Int] {
+            ViewerExportRange.whole(count: rois.count).indices
+                .map { ViewerExportRange.position($0, count: rois.count, flipped: flipped) }
+                .filter { ViewerExportRange.keyImagesAndROIsTake(isKeyImage: false, roiCount: rois[$0]) }
+        }
+        #expect(taken(flipped: false) == [1, 3])
+        #expect(taken(flipped: true) == [3, 1])
+    }
+
     @Test func theImageExportTakesTheChoiceOfItsSheet() {
         let keys: Set<Int> = [1, 3]
         func positions(_ selection: Int, flipped: Bool = false) -> [Int] {
@@ -67,6 +85,17 @@ import Testing
         // A choice the sheet does not have takes every image, as before.
         #expect(positions(7) == [0, 1, 2, 3, 4])
         #expect(ViewerExportRange.imagePositions(selection: 1, count: 0, current: 0, flipped: false, isKeyImage: { _ in true }).isEmpty)
+    }
+
+    @Test func theImageExportOffersNoKeyImagesWhereThereAreNone() {
+        let current = ViewerExportRange.ImageSelection.currentImage.rawValue, keys = ViewerExportRange.ImageSelection.keyImages.rawValue
+        #expect(ViewerExportRange.startingImageSelection(remembered: keys, hasKeyImages: false) == current)
+        #expect(ViewerExportRange.startingImageSelection(remembered: keys, hasKeyImages: true) == keys)
+        for remembered in [current, ViewerExportRange.ImageSelection.allImages.rawValue] {
+            for hasKeyImages in [false, true] {
+                #expect(ViewerExportRange.startingImageSelection(remembered: remembered, hasKeyImages: hasKeyImages) == remembered)
+            }
+        }
     }
 
     @Test func everyViewerIsTakenFromLeftTopToRightBottom() {

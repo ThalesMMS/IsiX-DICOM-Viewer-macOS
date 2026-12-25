@@ -102,15 +102,26 @@ fileprivate func roiImportGroups(_ urls: [URL]) -> (json: [String], xml: [String
     let pixList: [DCMPix?]
     /// The ROIs of each slice, as they were.
     let roiList: [[ROI]]
-    /// The archive each slice's ROIs were loaded from, empty for none.
+    /// Each slice's ROIs as the viewer last read or saved them, archived;
+    /// empty for none. What differs from it is what the viewer did.
     let copyRoiList: [Data]
+    /// The volume lengths of the time point, and the anchor image of each one
+    /// it has or had.
+    let volumeLengths: [HorosVolumeLengthROI]
+    let anchors: [ViewerVolumeLengths.Anchor]
+    /// The volume lengths as they were last read or saved, by identifier.
+    let storedLengths: [String: ViewerVolumeLengths.Edits]
     let store: ViewerROIArchiveStore
 
-    init(fileList: [DicomImage?], pixList: [DCMPix?], roiList: [[ROI]], copyRoiList: [Data], store: ViewerROIArchiveStore) {
+    init(fileList: [DicomImage?], pixList: [DCMPix?], roiList: [[ROI]], copyRoiList: [Data],
+         volumeLengths: [HorosVolumeLengthROI], anchors: [ViewerVolumeLengths.Anchor], storedLengths: [String: ViewerVolumeLengths.Edits], store: ViewerROIArchiveStore) {
         self.fileList = fileList
         self.pixList = pixList
         self.roiList = roiList
         self.copyRoiList = copyRoiList
+        self.volumeLengths = volumeLengths
+        self.anchors = anchors
+        self.storedLengths = storedLengths
         self.store = store
     }
 
@@ -138,7 +149,9 @@ fileprivate func roiImportGroups(_ urls: [URL]) -> (json: [String], xml: [String
     private static func store(of viewer: ViewerController, movieIndex: Int, images: [DicomImage?],
                               database: DicomDatabase) -> ViewerROIArchiveStore {
         let anchors = viewer.volumeLengthState(forMovieIndex: movieIndex, create: false).map(volumeLengthAnchors) ?? []
-        return viewer.sessionGraph.processGraph.roiArchives(of: images.compactMap { $0 } + anchors, in: database)
+        let store = viewer.sessionGraph.processGraph.roiArchives(of: images.compactMap { $0 } + anchors, in: database)
+        ROISaveJob.finishPending(in: store)
+        return store
     }
 
     /// The images the volume lengths of a time point were drawn from: its anchor and the anchor of each length.
@@ -153,15 +166,6 @@ fileprivate func roiImportGroups(_ urls: [URL]) -> (json: [String], xml: [String
     private static func storedROIs(of reference: ROIImageReference, in store: some ROIStoring) -> [ROI]? {
         guard let stored = store.storedArchive(of: reference) else { return [] }
         return RestrictedUnarchiver.unarchiveROIs(with: stored.archive)?.compactMap { $0 as? ROI }
-    }
-
-    /// The time point a volume length belongs to, 0 when it names none.
-    private static func temporalIndex(of length: HorosVolumeLengthROI) -> Int {
-        switch length.volumeLength?["temporalIndex"] {
-        case let number as NSNumber: return number.intValue
-        case let text as NSString: return text.integerValue
-        default: return 0
-        }
     }
 
     /// Reads the ROIs of the time point `movieIndex` into its slices, when the
@@ -179,7 +183,7 @@ fileprivate func roiImportGroups(_ urls: [URL]) -> (json: [String], xml: [String
                 let reference = image.map(ViewerROIArchiveStore.reference(of:))
                 let stored = reference.flatMap(store.storedArchive(of:))
                 if i < (copies?.count ?? 0) {
-                    copies?.replaceObject(at: i, with: (stored?.savedArchive ?? Data()) as NSData)
+                    copies?.replaceObject(at: i, with: (stored?.archive ?? Data()) as NSData)
                 }
                 guard let stored else { continue }
                 guard let archived = RestrictedUnarchiver.unarchiveROIs(with: stored.archive) else {
@@ -188,13 +192,16 @@ fileprivate func roiImportGroups(_ urls: [URL]) -> (json: [String], xml: [String
                 }
                 // An archive may hold something else than ROIs (the restricted
                 // unarchiver accepts strings and numbers): it is left out.
-                let rois = archived.compactMap { $0 as? ROI }.filter { roi in
-                    (roi as? HorosVolumeLengthROI).map { temporalIndex(of: $0) == movieIndex } ?? true
-                }
+                let rois = archived.compactMap { $0 as? ROI }
+                GantryTiltROIs.read(rois, on: i < pixList.count ? pixList[i] : nil)
                 slices.list(at: i)?.addObjects(from: rois)
                 for roi in rois {
                     if let length = roi as? HorosVolumeLengthROI {
-                        viewer.register(length, movieIndex: movieIndex, anchor: image)
+                        if let image { ViewerVolumeLengths.registerRead(length, movieIndex: movieIndex, anchor: image, in: viewer) }
+                    } else if !roi.isAliased, pixList.indices.contains(i) {
+                        // An off-screen ROI cannot use the view's current
+                        // image as a fallback when restoring its archive.
+                        roi.pix = pixList[i]
                     }
                     if roi.isAliased {
                         roi.originalIndexForAlias = Int32(i)
@@ -219,8 +226,8 @@ fileprivate func roiImportGroups(_ urls: [URL]) -> (json: [String], xml: [String
                 NSLog("*** load ROI exception: %@", "The existing ROI archive could not be read.")
                 return
             }
-            for case let length as HorosVolumeLengthROI in stored where temporalIndex(of: length) == movieIndex {
-                viewer.register(length, movieIndex: movieIndex, anchor: anchor)
+            for case let length as HorosVolumeLengthROI in stored {
+                ViewerVolumeLengths.registerRead(length, movieIndex: movieIndex, anchor: anchor, in: viewer)
                 viewer.attach(length, movieIndex: movieIndex)
             }
         }
@@ -236,87 +243,300 @@ fileprivate func roiImportGroups(_ urls: [URL]) -> (json: [String], xml: [String
     /// plane change, another series), so the ROIs are written a few images at
     /// a time on the main thread, from a copy of the lists, instead of all at
     /// once: thousands of brushes took more than a second. A series with
-    /// volume lengths, whose anchors are the viewer's state, is saved at once.
-    static func save(_ viewer: ViewerController, movieIndex: Int, later: Bool) {
+    /// volume lengths is saved at once.
+    ///
+    /// Answers the images whose ROIs could not be written, and why. Those of
+    /// a save made `later` are told to the user by ROISaveJob, which keeps the
+    /// ROIs until then: nothing is answered for them.
+    ///
+    /// After a save at once the viewer still shows the series: its ROIs as
+    /// they were saved become what its next save compares them with. Compared
+    /// with what the series was opened with, a ROI saved and then deleted
+    /// looked unchanged, and the file kept it.
+    @discardableResult
+    static func save(_ viewer: ViewerController, movieIndex: Int, later: Bool) -> [ROIImageReference: ROIArchiveFailure] {
         guard viewer.sessionGraph.preferences[ROINameCatalog.savesROIs],
-              let (images, database) = images(of: viewer, movieIndex: movieIndex) else { return }
-        let state = viewer.volumeLengthState(forMovieIndex: movieIndex, create: false) as? [AnyHashable: Any]
-        let volumeLengths = (state?["anchors"] as? [AnyHashable: Any])?.isEmpty == false
+              let (images, database) = images(of: viewer, movieIndex: movieIndex) else { return [:] }
+        var failures: [ROIImageReference: ROIArchiveFailure] = [:]
         N2ManagedObjectContextPerformAndWait(database.managedObjectContext) {
-            let pixList = (viewer.horos_pixList(at: movieIndex) as? [Any] ?? []).map { $0 as? DCMPix }
-            let copies = (viewer.horos_copyRoiList(at: movieIndex) as? [Any] ?? []).map { $0 as? Data ?? Data() }
-            let snapshot = ViewerROISaveSnapshot(fileList: images, pixList: pixList,
-                                                 roiList: ViewerROISlices(viewer, movie: movieIndex)?.all ?? [],
-                                                 copyRoiList: copies,
-                                                 store: store(of: viewer, movieIndex: movieIndex, images: images, database: database))
-            if later && !volumeLengths {
+            let snapshot = snapshot(of: viewer, movieIndex: movieIndex, images: images, database: database)
+            if later && snapshot.anchors.isEmpty {
                 ROISaveJob(snapshot: snapshot).start()
                 return
             }
-            var written: [String] = []
-            var anchorPaths: [AnyHashable: Any] = [:]
-            for i in images.indices {
-                guard let path = archiveROIs(of: i, in: snapshot, volumeLengths: volumeLengths) else { continue }
-                written.append(path)
-                if let key = images[i]?.objectID as AnyHashable? { anchorPaths[key] = path }
+            let saved = write(snapshot)
+            note(saved, movieIndex: movieIndex, in: viewer)
+            if later {
+                ROISaveJob.keep(snapshot, failures: saved.failures)
+            } else {
+                failures = saved.failures
             }
-            if volumeLengths && !anchorsAreReadable(state, written: anchorPaths, in: snapshot.store) {
-                NSLog("-[ViewerController saveROI:]: %@", "The existing ROI archive could not be read.")
+        }
+        return failures
+    }
+
+    /// The ROIs of the time point `movieIndex` and what saving them needs, as they are now.
+    private static func snapshot(of viewer: ViewerController, movieIndex: Int, images: [DicomImage?], database: DicomDatabase) -> ViewerROISaveSnapshot {
+        // First: a save under way is finished here, and writes in the list of archives read next.
+        let store = store(of: viewer, movieIndex: movieIndex, images: images, database: database)
+        return ViewerROISaveSnapshot(fileList: images, pixList: (viewer.horos_pixList(at: movieIndex) as? [Any] ?? []).map { $0 as? DCMPix },
+                                     roiList: ViewerROISlices(viewer, movie: movieIndex)?.all ?? [],
+                                     copyRoiList: (viewer.horos_copyRoiList(at: movieIndex) as? [Any] ?? []).map { $0 as? Data ?? Data() },
+                                     volumeLengths: viewer.volumeLengthROIs(forMovieIndex: movieIndex) ?? [],
+                                     anchors: ViewerVolumeLengths.anchors(of: viewer, movieIndex: movieIndex),
+                                     storedLengths: ViewerVolumeLengths.stored(of: viewer, movieIndex: movieIndex), store: store)
+    }
+
+    /// The next save compares the ROIs of `viewer` with those of `saved`.
+    private static func note(_ saved: Written, movieIndex: Int, in viewer: ViewerController) {
+        // The viewer's own list, which plugins may hold: changed in place, never replaced.
+        let copies = viewer.horos_copyRoiList(at: movieIndex)
+        for (i, archive) in saved.archives where i < (copies?.count ?? 0) {
+            copies?.replaceObject(at: i, with: archive as NSData)
+        }
+        ViewerVolumeLengths.noteStored(saved.lengths, movieIndex: movieIndex, in: viewer)
+    }
+
+    /// Writes the ROIs of the time point `movieIndex` that changed while the
+    /// viewer goes on showing them (ViewerROIAutosave): a few images at a time
+    /// and none while `isBusy`, or at once for a series with volume lengths.
+    /// Nothing is announced or asked; `ended` is given the last file added to
+    /// the database, if any was.
+    static func saveWhileShown(_ viewer: ViewerController, movieIndex: Int, isBusy: @escaping () -> Bool,
+                               ended: @escaping (_ path: String, _ database: DicomDatabase) -> Void) {
+        guard viewer.sessionGraph.preferences[ROINameCatalog.savesROIs],
+              let (images, database) = images(of: viewer, movieIndex: movieIndex) else { return }
+        N2ManagedObjectContextPerformAndWait(database.managedObjectContext) {
+            let snapshot = snapshot(of: viewer, movieIndex: movieIndex, images: images, database: database)
+            guard snapshot.anchors.isEmpty else {
+                let saved = write(snapshot, quietly: true)
+                note(saved, movieIndex: movieIndex, in: viewer)
+                if let path = saved.paths.last { ended(path, database) }
                 return
             }
-            // The volume lengths add the files they write to the list.
-            let paths = NSMutableArray(array: written)
-            viewer.saveVolumeLengthROIs(movieIndex, writtenPaths: paths, anchorPaths: anchorPaths)
-            snapshot.store.index(paths.compactMap { $0 as? String })
+            guard let copies = viewer.horos_copyRoiList(at: movieIndex) else { return }
+            let watcher = ROISaveJob.Watcher(isBusy: isBusy, saved: { [weak viewer] i, archive in
+                if let viewer { note(archive, ofSlice: i, of: snapshot, movieIndex: movieIndex, in: viewer, list: copies) }
+            }, ended: { path in
+                if let path { ended(path, database) }
+            })
+            ROISaveJob(snapshot: snapshot, for: watcher).start()
         }
     }
 
-    /// Whether the archive of every anchor not written by this save can be
-    /// read: one that cannot is never replaced by the volume lengths alone.
-    private static func anchorsAreReadable(_ state: [AnyHashable: Any]?, written: [AnyHashable: Any],
-                                           in store: ViewerROIArchiveStore) -> Bool {
-        let anchors = (state?["anchors"] as? [AnyHashable: Any])?.values.compactMap { $0 as? DicomImage } ?? []
-        return anchors.allSatisfy { anchor in
-            (anchor.objectID as AnyHashable?).flatMap { written[$0] } != nil || storedROIs(of: ViewerROIArchiveStore.reference(of: anchor), in: store) != nil
+    /// The next save compares with `archive` the ROIs of the image slice `i`
+    /// of `snapshot` had, wherever that is now: the stack may have been turned
+    /// over since. Nothing once the viewer left the series, whose list of
+    /// archives was `list`.
+    private static func note(_ archive: Data, ofSlice i: Int, of snapshot: ViewerROISaveSnapshot, movieIndex: Int, in viewer: ViewerController, list: AnyObject) {
+        guard let copies = viewer.horos_copyRoiList(at: movieIndex), copies === list,
+              let files = viewer.horos_fileList(at: movieIndex), let image = snapshot.fileList[i] else { return }
+        let slice = i < files.count && files.object(at: i) as AnyObject === image ? i : files.indexOfObjectIdentical(to: image)
+        if slice < copies.count { copies.replaceObject(at: slice, with: archive as NSData) }
+    }
+
+    /// Whether `body` ended without an exception, which is logged: that of a
+    /// data folder that cannot be made, or of a database that refuses the files.
+    static func completes(_ body: () -> Void) -> Bool {
+        guard let raised = HorosObjCException.caught(body) else { return true }
+        NSLog("saveROI failed: %@", raised)
+        return false
+    }
+
+    /// What a save wrote: the ROIs of each slice and the volume lengths, as
+    /// they are to be compared next, the files, and the images whose ROIs
+    /// could not be written.
+    typealias Written = (archives: [Int: Data], lengths: [String: ViewerVolumeLengths.Edits], paths: [String], failures: [ROIImageReference: ROIArchiveFailure])
+
+    /// Writes and indexes the ROIs of the snapshot that changed, of every
+    /// image or only of `images`, then its volume lengths; `quietly`, without
+    /// the notification of the index.
+    static func write(_ snapshot: ViewerROISaveSnapshot, only images: Set<ROIImageReference>? = nil, quietly: Bool = false) -> Written {
+        let store = snapshot.store
+        store.forgetReports()
+        var written: [String] = []
+        var writtenImages: Set<ROIImageReference> = []
+        var archives: [Int: Data] = [:], storedLengths: [String: ViewerVolumeLengths.Edits] = [:]
+        var anchorPaths: [AnyHashable: Any] = [:]
+        var failures: [ROIImageReference: ROIArchiveFailure] = [:]
+        for (i, image) in snapshot.fileList.enumerated() {
+            guard let image else { continue }
+            let reference = ViewerROIArchiveStore.reference(of: image)
+            if let images, !images.contains(reference) { continue }
+            switch archiveROIs(of: i, in: snapshot) {
+            case .unchanged: break
+            case let .written(path, archive):
+                archives[i] = archive
+                guard let path else { continue }
+                written.append(path)
+                writtenImages.insert(reference)
+                if let key = image.objectID as AnyHashable? { anchorPaths[key] = path }
+            case let .failed(failure): failures[reference] = failure
+            }
         }
+        // The archive of every anchor not written here is read before the
+        // volume lengths are: one that cannot be is never replaced by them
+        // alone, and is left out, so that those of the other images are saved.
+        // The lengths nobody changed are neither written nor at risk.
+        let edited = editedAnchors(in: snapshot)
+        let unreadable = Set(snapshot.anchors.map(\.image).filter { anchor in
+            (anchor.objectID as AnyHashable?).flatMap { anchorPaths[$0] } == nil && storedROIs(of: ViewerROIArchiveStore.reference(of: anchor), in: store) == nil
+        }.map(ViewerROIArchiveStore.reference(of:)))
+        let anchors = snapshot.anchors.filter { !unreadable.contains(ViewerROIArchiveStore.reference(of: $0.image)) }
+        // The volume lengths add the files they write to the list. The
+        // exception of a data folder that cannot be made is a failure of
+        // theirs: past here, it would take those of the images with it.
+        let completed = completes {
+            let lengths = ViewerVolumeLengths.save(snapshot.volumeLengths, anchors: anchors, stored: snapshot.storedLengths, anchorPaths: anchorPaths)
+            storedLengths = lengths.stored
+            written += lengths.written.filter { !written.contains($0) }
+            for (anchor, path) in lengths.failed {
+                failures[ViewerROIArchiveStore.reference(of: anchor)] = ViewerROIArchiveStore.failure(of: anchor, at: path)
+            }
+        }
+        if !completed {
+            for anchor in edited { failures[ViewerROIArchiveStore.reference(of: anchor)] = ViewerROIArchiveStore.failure(of: anchor, at: nil) }
+        }
+        if !unreadable.isEmpty {
+            NSLog("-[ViewerController saveROI:]: %@", "The existing ROI archive could not be read.")
+            for reference in edited.map(ViewerROIArchiveStore.reference(of:)) where unreadable.contains(reference) { failures[reference] = .unreadableArchive }
+        }
+        if !completes({ store.index(written, quietly: quietly) }) {
+            for reference in writtenImages { failures[reference] = .notWritten }
+            for anchor in edited { failures[ViewerROIArchiveStore.reference(of: anchor)] = .notWritten }
+            (archives, storedLengths, written) = ([:], [:], [])
+        }
+        return (archives, storedLengths, written, failures)
+    }
+
+    /// The anchor images of the volume lengths that were drawn, changed or
+    /// deleted since they were read or last saved.
+    private static func editedAnchors(in snapshot: ViewerROISaveSnapshot) -> [DicomImage] {
+        let shown = Dictionary(snapshot.volumeLengths.map { ($0.volumeIdentifier ?? "", $0) }) { first, _ in first }
+        return snapshot.anchors.filter { identifier, _ in
+            // Kept empty for a length that was deleted, once that is saved.
+            let read = snapshot.storedLengths[identifier].flatMap { $0.isEmpty ? nil : $0 }
+            guard let roi = shown[identifier], let read else { return shown[identifier] != nil || read != nil }
+            return !ViewerVolumeLengths.isUntouched(roi, since: read)
+        }.map(\.image)
     }
 
     /// Writes the ROIs of slice `i` of the snapshot as the report of its
-    /// image, when they changed since they were loaded; returns the file
-    /// written, or nil. The ROIs shown on every image are stored with their
-    /// own image only, and the volume lengths with their anchor; with
-    /// `volumeLengths`, those already stored stay.
-    static func archiveROIs(of i: Int, in snapshot: ViewerROISaveSnapshot, volumeLengths: Bool) -> String? {
+    /// image, when they changed since they were loaded or last saved. The
+    /// marks of an applied presentation state are of the view, and left out.
+    /// The ROIs shown on every image are stored with their own image only, and
+    /// the volume lengths with their anchor: these have a save of their own,
+    /// so they are no change here and those already stored stay, shown by
+    /// this viewer or not. An exception, such as that of a data folder that
+    /// cannot be made, is a failure of this image and not of the ones after it.
+    /// ROIs nobody changed are not at risk: those of a file of the former ROIs
+    /// folder that cannot be put in a report yet are still in that file.
+    static func archiveROIs(of i: Int, in snapshot: ViewerROISaveSnapshot) -> ROIArchiveOutcome {
         guard i < snapshot.pixList.count, snapshot.pixList[i]?.generated != true,
-              i < snapshot.fileList.count, let image = snapshot.fileList[i] else { return nil }
+              i < snapshot.fileList.count, let image = snapshot.fileList[i] else { return .unchanged }
+        var outcome = ROIArchiveOutcome.unchanged, isChanged = true
+        let completed = GantryTiltROIs.inFilePixels(i < snapshot.roiList.count ? snapshot.roiList[i] : [], of: snapshot.pixList[i]) {
+            completes { autoreleasepool { outcome = archive(slice: i, of: image, in: snapshot, isChanged: &isChanged) } }
+        }
+        if !completed {
+            outcome = .failed(ViewerROIArchiveStore.failure(of: image, at: nil))
+        }
+        if case .failed = outcome, !isChanged { return .unchanged }
+        return outcome
+    }
+
+    /// `isChanged` is false once the ROIs are known to be as they were read or last saved.
+    private static func archive(slice i: Int, of image: DicomImage, in snapshot: ViewerROISaveSnapshot, isChanged: inout Bool) -> ROIArchiveOutcome {
         let store = snapshot.store
         let reference = ViewerROIArchiveStore.reference(of: image)
-        return autoreleasepool { () -> String? in
-            guard let destination = store.destination(of: reference) else { return nil }
-            var rois = (i < snapshot.roiList.count ? snapshot.roiList[i] : []).filter { roi in
-                if roi is HorosVolumeLengthROI { return false }
-                roi.pix = snapshot.pixList[i]
-                return !(roi.isAliased && Int32(i) != roi.originalIndexForAlias)
+        // A ROI shown on every image is archived with its own, and goes back to the one it is on.
+        var elsewhere: [(roi: ROI, pix: DCMPix?)] = []
+        defer { for (roi, pix) in elsewhere { roi.pix = pix } }
+        let rois = (i < snapshot.roiList.count ? snapshot.roiList[i] : []).filter { roi in
+            if roi is HorosVolumeLengthROI || roi.isPresentationAnnotation || (roi.isAliased && Int32(i) != roi.originalIndexForAlias) { return false }
+            if roi.isAliased { elsewhere.append((roi, roi.pix)) }
+            roi.pix = snapshot.pixList[i]
+            return true
+        }
+        let loaded = i < snapshot.copyRoiList.count ? snapshot.copyRoiList[i] : Data()
+        let read = planar(RestrictedUnarchiver.unarchiveROIs(with: loaded).map { Array($0) } ?? [])
+        let unchanged = unedited(read, rois)
+        isChanged = !unchanged
+        // No file is asked for an image that never had a ROI.
+        if unchanged && rois.isEmpty { return .unchanged }
+        guard let destination = store.destination(of: reference) else { return .failed(ViewerROIArchiveStore.failure(of: image, at: nil)) }
+        guard destination.needsWriting(roiCount: rois.count, unchanged: { unchanged }) else { return .unchanged }
+        // What is stored now may not be what this viewer read: another window
+        // of the series, or a report received since, wrote it.
+        let stored = store.storedArchive(of: reference)
+        // A file of the former ROIs folder without an archive is one that could not be read: the report would replace it.
+        let isNew = stored == nil && !destination.exists && !destination.replacesFormerFile
+        let held = isNew ? [] : RestrictedUnarchiver.unarchiveROIs(with: stored?.archive).map { $0.compactMap { $0 as? ROI } }
+        guard let held else {
+            NSLog("saveROI failed: %@", "The existing ROI archive could not be read.")
+            return .failed(.unreadableArchive)
+        }
+        let others = planar(held)
+        // Without a file there is nothing to merge with: the viewer's ROIs are all there is.
+        let merged = stored == nil || identical(read, others) ? rois : merge(rois, readAs: read, into: others)
+        do {
+            let shown = try archived(rois)
+            if stored != nil, !destination.replacesFormerFile, merged.elementsEqual(others, by: ===) {
+                return .written(path: nil, archive: shown)
             }
-            if volumeLengths && !destination.replacesFormerFile {
-                guard let stored = storedROIs(of: reference, in: store) else {
-                    NSLog("saveROI failed: %@", "The existing ROI archive could not be read.")
-                    return nil
-                }
-                rois += stored.filter { $0 is HorosVolumeLengthROI }
+            let path = try store.write(archived(merged + held.filter { $0 is HorosVolumeLengthROI }), to: destination, of: reference)
+            return .written(path: destination.isIndexed ? path : nil, archive: shown)
+        } catch {
+            NSLog("saveROI failed: %@", "\(error)")
+            return .failed(error as? ROIArchiveFailure ?? .notWritten)
+        }
+    }
+
+    /// What a report carries: the typedstream of the array, as released versions read it.
+    private static func archived(_ rois: [ROI]) throws -> Data {
+        try HistoricalArchive.archivedData(withRootObject: NSArray(array: rois))
+    }
+
+    /// The ROIs of `rois` that are stored with the image they are on: all but the volume lengths.
+    private static func planar(_ rois: [Any]) -> [ROI] {
+        rois.compactMap { $0 as? ROI }.filter { !($0 is HorosVolumeLengthROI) }
+    }
+
+    /// What the viewer did to the ROIs it read as `loaded`, now `rois`, applied to those stored since.
+    private static func merge(_ rois: [ROI], readAs loaded: [ROI], into stored: [ROI]) -> [ROI] {
+        func entries(_ list: [ROI]) -> [ROIArchiveMerge.Entry] {
+            list.map { .init(archive: $0.data ?? Data(), content: $0.editedContent() ?? Data(), identifier: $0.persistentID) }
+        }
+        return ROIArchiveMerge.merged(loaded: entries(loaded), current: entries(rois), stored: entries(stored)).map { source in
+            switch source {
+            case let .stored(index): stored[index]
+            case let .current(index): rois[index]
             }
-            let loaded = i < snapshot.copyRoiList.count ? snapshot.copyRoiList[i] : Data()
-            guard destination.needsWriting(roiCount: rois.count, unchanged: {
-                identical(RestrictedUnarchiver.unarchiveROIs(with: loaded).map { Array($0) } ?? [], rois)
-            }) else { return nil }
-            do {
-                // The reports carry the typedstream of the array, as released versions read it.
-                let archive = try HistoricalArchive.archivedData(withRootObject: NSArray(array: rois))
-                return store.write(archive, to: destination, of: reference) ? destination.path : nil
-            } catch {
-                NSLog("saveROI failed: %@", "\(error)")
-                return nil
-            }
+        }
+    }
+
+    /// The archive the next save compares `rois` with, `stored` being the one
+    /// their image has now: their own when it holds everything done to them
+    /// since they were read as `read`, else `read`.
+    static func comparison(of rois: [ROI], read: Data, stored: Data) -> Data {
+        func list(_ archive: Data) -> [ROI] { planar(RestrictedUnarchiver.unarchiveROIs(with: archive).map { Array($0) } ?? []) }
+        let held = list(stored)
+        guard merge(rois, readAs: list(read), into: held).elementsEqual(held, by: ===),
+              let own = try? archived(rois) else { return read }
+        return own
+    }
+
+    /// Whether nobody changed the ROIs read as `read`, now `rois`. Showing a
+    /// ROI writes in its archive (ROI.editedContent), which is no edit: saved
+    /// for that, a report nobody edited took the date of the newest one, and
+    /// stood for it wherever it was sent. An identifier given since is saved:
+    /// what asked for it finds the ROI by it later.
+    private static func unedited(_ read: [ROI], _ rois: [ROI]) -> Bool {
+        guard read.count == rois.count else { return false }
+        return zip(read, rois).allSatisfy { read, roi in
+            if identical([read], [roi]) { return true }
+            guard read.persistentID == roi.persistentID, let content = roi.editedContent() else { return false }
+            return content == read.editedContent()
         }
     }
 
@@ -372,14 +592,16 @@ fileprivate func roiImportGroups(_ urls: [URL]) -> (json: [String], xml: [String
             let slice = UnsafeBufferPointer(start: mask + k * width * height, count: width * height)
             guard let region = ROIFromMask.region(of: label, in: slice, width: width, height: height) else { continue }
             var texture = region.texture
+            let image = fullStack ? viewer.pixList()?.object(at: k) as? DCMPix : pix
             let roi = texture.withUnsafeMutableBufferPointer { texture in
                 ROI(texture: texture.baseAddress, textWidth: region.width, textHeight: region.height,
                     textName: ROIFromMask.name(name, label: label), positionX: region.x, positionY: region.y,
-                    spacingX: Float(pix?.pixelSpacingX ?? 0), spacingY: Float(pix?.pixelSpacingY ?? 0),
-                    imageOrigin: NSPoint(x: CGFloat(pix?.originX ?? 0), y: CGFloat(pix?.originY ?? 0)))
+                    spacingX: Float(image?.pixelSpacingX ?? 0), spacingY: Float(image?.pixelSpacingY ?? 0),
+                    imageOrigin: DCMPix.originCorrected(accordingToOrientation: image))
             }
             guard let roi else { continue }
             roi.rgbcolor = colour
+            roi.pix = image   // measured on it before it is shown
             slices.list(at: fullStack ? k : current)?.add(roi)
             ViewerROIEdits.post(.OsirixROIChange, roi)
         }
@@ -483,6 +705,15 @@ fileprivate func roiImportGroups(_ urls: [URL]) -> (json: [String], xml: [String
         return removed
     }
 
+    /// Takes its unlocked ROIs off `viewer`, just made from the images of
+    /// another, which has none of its own (`sender` as -roiDeleteAll: takes it).
+    /// The volume lengths it read as it opened are still the original's, which
+    /// may close first: they are forgotten here, not deleted from the database.
+    static func startWithoutROIs(_ viewer: ViewerController, sender: Any?) {
+        viewer.roiDeleteAll(sender)
+        ViewerVolumeLengths.forgetHidden(in: viewer)
+    }
+
     /// Renames the ROIs called `name` in every image of the current time point.
     static func rename(_ name: String?, to newName: String?, in viewer: ViewerController) {
         guard let slices = ViewerROISlices(viewer, movie: Int(viewer.horos_curMovieIndex)) else { return }
@@ -495,8 +726,8 @@ fileprivate func roiImportGroups(_ urls: [URL]) -> (json: [String], xml: [String
     }
 
     /// Selects every ROI of the current time point, or none.
-    static func selectAll(_ select: Bool, in viewer: ViewerController) {
-        viewer.add(toUndoQueue: "roi")
+    static func selectAll(_ select: Bool, in viewer: ViewerController, recordUndo: Bool = true) {
+        if recordUndo { viewer.add(toUndoQueue: "roi") }
         guard let slices = ViewerROISlices(viewer, movie: Int(viewer.horos_curMovieIndex)) else { return }
         for index in 0..<slices.count {
             for roi in slices.rois(at: index) {
@@ -513,15 +744,16 @@ fileprivate func roiImportGroups(_ urls: [URL]) -> (json: [String], xml: [String
         viewer.imageView()?.needsDisplay = true
     }
 
-    /// Deletes the ROIs a morphing generated, those called `name` or all of
-    /// them, after saving every time point, as one undo step; returns how many.
+    /// Deletes unlocked generated ROIs of one name or all names as one undo step.
     static func deleteGenerated(named name: String?, in viewer: ViewerController) -> Int32 {
         for movie in 0..<Int(viewer.horos_maxMovieIndex) {
             viewer.saveROI(movie)
         }
         viewer.add(toUndoQueue: "roi")
         viewer.horos_imageView?.stopROIEditingForce(true)
-        let removed = remove(from: viewer) { $0.comments == "morphing generated" && (name == nil || $0.name == name) }
+        let removed = remove(from: viewer) {
+            !$0.locked && $0.comments == "morphing generated" && (name == nil || $0.name == name)
+        }
         viewer.horos_imageView?.setIndex(viewer.horos_imageView?.curImage ?? 0)
         return Int32(removed)
     }
@@ -617,6 +849,17 @@ fileprivate func roiImportGroups(_ urls: [URL]) -> (json: [String], xml: [String
         viewer.horos_ROINamesArray = names
         return names
     }
+
+    /// What tells the series `viewer` shows from another's, for the title of
+    /// a window about its ROIs, whose names repeat from one series to the
+    /// next: the study's description and date, the series' name and number.
+    static func seriesTitle(of viewer: ViewerController) -> String {
+        let series = (viewer.horos_fileList(at: Int(viewer.horos_curMovieIndex))?.firstObject as? DicomImage)?.series
+        let date = series?.study?.date.flatMap { UserDefaults.dateFormatter()?.string(from: $0) }
+        let title = [series?.study?.studyName, date, series?.name].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " - ")
+        guard let number = series?.id?.stringValue, !number.isEmpty else { return title }
+        return title + " (\(number))"
+    }
 }
 
 // MARK: - Files
@@ -679,7 +922,29 @@ fileprivate func roiImportGroups(_ urls: [URL]) -> (json: [String], xml: [String
             HorosAlertPanel.runCritical(title: NSLocalizedString("ROIs Save Error", comment: ""), message: NSLocalizedString("No ROIs in this series!", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
             return
         }
+        chooseAndSave(perMovie, of: viewer)
+    }
+
+    /// Asks where to save the selected ROIs, `reach`, when images that are not
+    /// shown have some: a .rois_series archive, whose lists put each ROI back
+    /// on its image. A .roi file would not say which one that is.
+    static func chooseAndSaveSelected(_ reach: ROICommandReach<ROI>, of viewer: ViewerController) {
+        chooseAndSave(selection(reach, of: viewer), of: viewer, message: ViewerROISelection.seriesTitle(reach))
+    }
+
+    /// The ROIs of `reach` on their images: empty lists for the other images
+    /// and time points, which the importer counts.
+    static func selection(_ reach: ROICommandReach<ROI>, of viewer: ViewerController) -> [[[ROI]]] {
+        let chosen = Set(reach.series.map(ObjectIdentifier.init))
+        return (0..<Int(viewer.horos_maxMovieIndex)).map { movie in
+            let slices = movie == Int(viewer.horos_curMovieIndex) ? ViewerROISlices(viewer, movie: movie) : nil
+            return (0..<(viewer.horos_pixList(at: movie)?.count ?? 0)).map { slices?.rois(at: $0).filter { chosen.contains(ObjectIdentifier($0)) } ?? [] }
+        }
+    }
+
+    private static func chooseAndSave(_ perMovie: [[[ROI]]], of viewer: ViewerController, message: String? = nil) {
         let panel = NSSavePanel()
+        if let message { panel.message = message }
         panel.canSelectHiddenExtension = false
         panel.allowedContentTypes = [UTType(filenameExtension: "rois_series")!]
         panel.nameFieldStringValue = (viewer.fileList()?.firstObject as? DicomImage)?.series?.name ?? ""
@@ -689,7 +954,7 @@ fileprivate func roiImportGroups(_ urls: [URL]) -> (json: [String], xml: [String
             // ROI importer read, not a keyed archive.
             guard result == .OK, let path = panel.url?.path else { return }
             let archive = NSMutableArray(array: perMovie.map { movie in NSMutableArray(array: movie.map { NSMutableArray(array: $0) }) })
-            _ = try? HistoricalArchive.archiveRootObject(archive, toFile: path)
+            ViewerROIInterchange.saveArchive(archive, toFile: path)
         }
     }
 }
@@ -741,9 +1006,9 @@ public extension ViewerController {
         ViewerROIArchives.save(self, movieIndex: mIndex, later: later)
     }
 
-    /// Writes the ROIs of slice `i` of the snapshot; returns the file written, or nil.
-    internal static func archiveROIs(of i: Int, in snapshot: ROISaveSnapshot, volumeLengths: Bool) -> String? {
-        ViewerROIArchives.archiveROIs(of: i, in: snapshot, volumeLengths: volumeLengths)
+    /// Writes the ROIs of slice `i` of the snapshot, when they changed.
+    internal static func archiveROIs(of i: Int, in snapshot: ROISaveSnapshot) -> ROIArchiveOutcome {
+        ViewerROIArchives.archiveROIs(of: i, in: snapshot)
     }
 
     // -newROI: stays in ViewerController.m (a "new" method returning an
@@ -772,17 +1037,17 @@ public extension ViewerController {
         return i == .tStructureBrush ? ViewerStructureCommand.brushIcon : names[i].flatMap { NSImage(named: $0) }
     }
 
-    /// Shows the ROI manager window, or opens one.
+    /// Shows the ROI manager window, which lists this viewer's ROIs from then on, or opens one.
     @objc(roiGetManager:)
     @IBAction func roiGetManager(_ sender: Any!) {
-        let open = NSApp.windows.filter {
-            $0.windowController?.windowNibName == "ROIManager" && !horosWindowControllerIsClosing($0.windowController)
+        let open = NSApp.windows.compactMap { $0.windowController as? ROIManagerController }.filter { !horosWindowControllerIsClosing($0) }
+        for manager in open {
+            manager.list(self)
+            manager.window?.makeKeyAndOrderFront(self)
         }
-        for window in open { window.makeKeyAndOrderFront(self) }
         guard open.isEmpty else { return }
-        let manager = ROIManagerController(viewer: self)
         // The manager releases itself when its window closes (-windowWillClose:).
-        _ = Unmanaged.passRetained(manager)
+        let manager = Unmanaged.passRetained(ROIManagerController(viewer: self)).takeUnretainedValue()
         manager.showWindow(self)
         manager.window?.makeKeyAndOrderFront(self)
     }

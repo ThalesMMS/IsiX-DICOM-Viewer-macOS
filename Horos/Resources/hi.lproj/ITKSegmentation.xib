@@ -283,6 +283,7 @@
                                         <font key="font" metaFont="smallSystem"/>
                                     </buttonCell>
                                     <connections>
+                                        <binding destination="-2" name="enabled" keyPath="dataVolumic" id="pv3-en-vol"/>
                                         <binding destination="159" name="value" keyPath="values.preview3DGrowingRegion" id="5fR-N1-W7j"/>
                                     </connections>
                                 </button>

@@ -130,7 +130,7 @@ if 'getWLWW(' in slider:
 if 'previewPane.showIcon(index, of: curFile)' not in swift_method(swift, 'func matrixNewIcon(_ index: Int, _ curFile: NSManagedObject!)'):
     failures.append('matrixNewIcon:: does not hand the icon to the preview')
 display = swift_method(pane, 'private func describeIcon(')
-if 'applyWindow(for: nil, pix: nil)' not in display:
+if 'showPreviewList()' not in display or 'applyWindow(for: nil, pix: nil)' not in swift_method(pane, 'private func showPreviewList()'):
     failures.append('the first display of a selection does not apply the policy')
 
 if 'previewPane.applyWindow(for: imageObj, pix: dcmPix)' not in swift_method(swift, 'func applyPreviewWindow(for imageObj: DicomImage!, pix dcmPix: DCMPix!)'):

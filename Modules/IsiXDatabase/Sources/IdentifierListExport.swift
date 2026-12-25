@@ -18,26 +18,73 @@ import Foundation
 /// is resolved by identifier and never by name, so two patients who share a name
 /// are never merged; and the export leaves a report saying, per identifier, what
 /// was found, how many files, how many bytes, and a digest of them, so a run can
-/// be checked afterwards instead of trusted. Finding the studies and copying
-/// their files is the app's; the list, the report and the digest are here.
+/// be checked afterwards instead of trusted. The app resolves the studies
+/// and supplies the file paths for each one.
 public enum IdentifierListExport {
 
-    /// One identifier per line. Blank lines and `#` comments are dropped, and an
-    /// identifier written twice is kept once, in the order it was first written -
-    /// a list pasted from a spreadsheet usually has both.
+    /// A plain list or the first field of each CSV record. Read through the
+    /// other fields too, since a quoted note may span several physical lines.
+    /// Reject malformed quoting instead of resolving a fragment as another ID.
     public static func identifiers(fromText text: String) -> [String] {
+        var input = text.unicodeScalars[...]
+        if input.first == "\u{FEFF}" { input.removeFirst() }
+
+        func skipSpaces() {
+            while let c = input.first, CharacterSet.whitespaces.contains(c) { input.removeFirst() }
+        }
+        func skipLine() {
+            input = input.drop(while: { !CharacterSet.newlines.contains($0) })
+        }
+        // Inline comments belong to a bare list. In a CSV record even a
+        // space followed by # can be part of the first field.
+        func isInlineComment() -> Bool {
+            input.first == "#" && !input.prefix(while: { !CharacterSet.newlines.contains($0) }).contains(",")
+        }
+        func readField(first: Bool) -> String? {
+            skipSpaces()
+            var value = ""
+            if input.first == "\"" {
+                input.removeFirst()
+                while let c = input.popFirst() {
+                    if c == "\"" {
+                        if input.first != "\"" {
+                            let end = input.startIndex
+                            skipSpaces()
+                            if first && input.startIndex != end && isInlineComment() { skipLine() }
+                            return value
+                        }
+                        input.removeFirst()
+                    }
+                    if first { value.unicodeScalars.append(c) }
+                }
+                return nil
+            }
+            var afterSpace = false
+            while let c = input.first, c != ",", !CharacterSet.newlines.contains(c) {
+                if first && afterSpace && isInlineComment() {
+                    skipLine()
+                    break
+                }
+                guard c != "\"" else { return nil }
+                if first { value.unicodeScalars.append(c) }
+                afterSpace = CharacterSet.whitespaces.contains(c)
+                input.removeFirst()
+            }
+            return value.trimmingCharacters(in: .whitespaces)
+        }
+
         var seen = Set<String>()
         var out: [String] = []
-        for line in text.components(separatedBy: .newlines) {
-            var value = line
-            if let hash = value.firstIndex(of: "#") { value = String(value[value.startIndex ..< hash]) }
-            // A CSV column, not just a bare list: take the first field.
-            if let comma = value.firstIndex(of: ",") { value = String(value[value.startIndex ..< comma]) }
-            value = value.trimmingCharacters(in: .whitespaces)
-                         .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-            guard !value.isEmpty, !seen.contains(value) else { continue }
-            seen.insert(value)
-            out.append(value)
+        while !input.isEmpty {
+            input = input.drop(while: { CharacterSet.whitespacesAndNewlines.contains($0) })
+            if input.first == "#" { skipLine(); continue }
+            guard let identifier = readField(first: true) else { return [] }
+            while input.first == "," {
+                input.removeFirst()
+                guard readField(first: false) != nil else { return [] }
+            }
+            if let c = input.first, !CharacterSet.newlines.contains(c) { return [] }
+            if !identifier.isEmpty, seen.insert(identifier).inserted { out.append(identifier) }
         }
         return out
     }
@@ -67,6 +114,21 @@ public enum IdentifierListExport {
         public static func ofRun(cancelled: Bool, dryRun: Bool) -> Status {
             cancelled ? .cancelled : (dryRun ? .dryRun : .exported)
         }
+    }
+
+    /// How many identifiers a run left in each status, counted in the rows of
+    /// its report: what the person is told when it ends.
+    public struct Summary: Equatable, Sendable {
+        private var counts: [Status: Int] = [:]
+
+        /// `rows` with or without the header, which has no status.
+        public init(rows: [[String]]) {
+            for row in rows where row.count > 1 {
+                if let status = Status(rawValue: row[1]) { counts[status, default: 0] += 1 }
+            }
+        }
+
+        public subscript(_ status: Status) -> Int { counts[status, default: 0] }
     }
 
     public static func row(identifier: String, status: String, names: [String], studies: Int,
@@ -131,10 +193,14 @@ public enum IdentifierListExport {
             defer { try? handle.close() }
             var hasher = SHA256()
             var read: Int64 = 0
-            while true {
-                guard let chunk = try? handle.read(upToCount: 1 << 20), !chunk.isEmpty else { break }
-                hasher.update(data: chunk)
-                read += Int64(chunk.count)
+            do {
+                while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+                    hasher.update(data: chunk)
+                    read += Int64(chunk.count)
+                }
+            } catch {
+                unreadable.append(path)
+                return false
             }
             digests.append(hasher.finalize().map { String(format: "%02x", $0) }.joined())
             fileCount += 1

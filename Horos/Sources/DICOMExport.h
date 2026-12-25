@@ -39,7 +39,7 @@
 
 #import <Cocoa/Cocoa.h>
 
-@class DCMExportPlugin;
+@class DCMExportPlugin, DicomImage;
 
 /** \brief Export image as DICOM: a secondary capture, or an image of the
  * source's class, written by DCMTK through the adapter (IsiXDCMTKFile). The
@@ -52,6 +52,7 @@
 
 // Is this DCM file based on another DCM file?
 - (void) setSourceFile:(NSString*) isource;
+- (void)setSourceDicomImage:(DicomImage *)image;
 
 // Set Pixel Data from a raw source
 - (long) setPixelData:		(unsigned char*) idata

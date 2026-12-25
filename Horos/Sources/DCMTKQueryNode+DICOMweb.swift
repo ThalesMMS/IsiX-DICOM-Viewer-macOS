@@ -97,6 +97,7 @@ final class DICOMwebRetrieveSession: @unchecked Sendable {
         if failed || thread.isCancelled { return nil }
         let staging = incoming.hiddenPath(named: "DICOMweb-" + UUID().uuidString)
         var unique = Set<String>()
+        var databaseFull = false
         let handler: (String) -> String? = { [self] file in
             if thread.isCancelled { return "DICOMweb operation cancelled." }
             // The identifiers and the syntax come before the Pixel Data: the
@@ -127,7 +128,9 @@ final class DICOMwebRetrieveSession: @unchecked Sendable {
                 try? FileManager.default.removeItem(atPath: file)
                 return nil
             }
-            guard ingest.publish(fileAt: file, named: UUID().uuidString + ".dcm", into: incoming, preset: .dicomweb).succeeded else {
+            let publication = ingest.publish(fileAt: file, named: UUID().uuidString + ".dcm", into: incoming, preset: .dicomweb)
+            guard publication.succeeded else {
+                databaseFull = DiskSpaceShortage.explains(errorNumber: publication.errorNumber)
                 return "A DICOMweb object could not be queued for import. Check available disk space and database folder permissions."
             }
             unique.insert(objectUID)
@@ -169,11 +172,16 @@ final class DICOMwebRetrieveSession: @unchecked Sendable {
             ingest.instanceQueued(ofStudy: study)
             return nil
         }
-        let requestFailure = queue.perform(request, with: client, stagingDirectory: staging, handler: handler)
+        var requestFailure = queue.perform(request, with: client, stagingDirectory: staging, handler: handler)
+        // The client was told only that the object was refused.
+        if databaseFull {
+            requestFailure?.kind = .diskFull
+            requestFailure?.underlying = DICOMwebClient.diskFullError
+        }
         try? FileManager.default.removeItem(atPath: staging)
         // The nudges above are throttled: the last objects of a burst would
         // otherwise wait for the importer's next scan.
-        ingest.requestImport()
+        ingest.requestImport(of: node.retrieveDatabase)
         return requestFailure
     }
 
@@ -184,7 +192,8 @@ final class DICOMwebRetrieveSession: @unchecked Sendable {
         let made = request.attempts + 1
         NSLog("---- retrieve: attempt %lu of %@ failed (%@): %@", UInt(made),
               request.uid != nil ? "an instance" : request.series != nil ? "a series" : "the study",
-              DICOMwebClient.logReason(for: failure.error) ?? "(null)", action.logText)
+              DICOMwebClient.logReason(for: failure.error) ?? "(null)",
+              action == .skip && request.hasListedInstances ? "asked for by instance" : action.logText)
         if action == .retry {
             let wait = DICOMwebRecovery.delay(beforeAttempt: made + 1, retryAfter: failure.retryAfter)
             var waited: TimeInterval = 0
@@ -204,8 +213,8 @@ final class DICOMwebRetrieveSession: @unchecked Sendable {
     }
 
     /// Queues a request for `path`.
-    func enqueue(_ path: String, uid: String? = nil, series seriesUID: String? = nil) {
-        if queue.enqueue(path: path, uid: uid, series: seriesUID) { startWorker() }
+    func enqueue(_ path: String, uid: String? = nil, series seriesUID: String? = nil, besideOthers: Bool = false) {
+        if queue.enqueue(path: path, uid: uid, series: seriesUID, besideOthers: besideOthers) { startWorker() }
     }
 
     private func startWorker() {
@@ -219,21 +228,23 @@ final class DICOMwebRetrieveSession: @unchecked Sendable {
                                                          cancelled: { self.thread.isCancelled || Thread.current.isCancelled || self.failed }) {
                         return false
                     }
-                    let started = ProcessInfo.processInfo.systemUptime
                     let failure = take(request)
                     NodeRequestLimiter.shared.release(node: limiterNode)
                     if failure == nil { queue.complete(request) }
                     if failure == nil && !adaptive { return false }
                     var outcome = RequestOutcome.success
                     if let failure {
-                        outcome = failure.kind == .http ? NodeRequestLimiter.outcome(forStatus: failure.code)
+                        // An identity provider that fails says nothing of the node's load.
+                        outcome = failure.isOfSignIn ? .neutral
+                            : failure.kind == .http ? NodeRequestLimiter.outcome(forStatus: failure.code)
                             : (failure.kind == .timeout || failure.kind == .network) ? .transient : .neutral
                     }
                     if adaptive {
-                        // The latency of one instance tells the node's load; that
-                        // of a series or study tells its size, and is not counted.
+                        // The time one instance takes to begin tells the node's
+                        // load; a series or study also takes its time to be
+                        // gathered, and is not counted.
                         NodeRequestLimiter.shared.report(node: limiterNode, outcome: outcome,
-                                                         latency: request.uid != nil ? ProcessInfo.processInfo.systemUptime - started : 0,
+                                                         latency: request.uid != nil ? DICOMwebClient.timeToFirstByteOfLastRetrieve : 0,
                                                          retryAfter: failure?.retryAfter)
                     }
                     // In the automatic mode, a busy or transient answer that brought
@@ -274,8 +285,9 @@ extension DCMTKQueryNode {
     /// The transfer starts without waiting for the listing of the node's
     /// instances, which runs beside it on a thread of its own. With nothing of
     /// the study here, the study or series is asked for at once in one
-    /// multipart request; otherwise each series' missing instances are asked
-    /// for as soon as its listing ends, whatever the other series are doing.
+    /// multipart request; otherwise each series is asked for as soon as its
+    /// listing ends, whatever the other series are doing: in one request when
+    /// nothing of it is here, else by its missing instances.
     /// The inventory begins empty, "in progress", and receives the listing once
     /// it has ended: confirmed, failed or cancelled. A confirmed listing then
     /// asks for what it names that neither arrived nor is local; a failed one
@@ -290,14 +302,14 @@ extension DCMTKQueryNode {
         guard let study = inventoryStudyUID, !study.isEmpty else { return false }
         let series = inventorySeriesUID
         let base = DICOMwebRetrieveRequest.path(study: study, series: series)
-        let incoming = DatabaseIngest.process.admissionFolder()
+        let incoming = DatabaseIngest.process.admissionFolder(of: retrieveDatabase)
         // Empty for "As stored": any syntax is taken.
         let wantedSyntax = client?.node.retrieveTransferSyntax ?? ""
         let thread = Thread.current
         let localList = noSmartMode ? [] : localSOPInstanceUIDs(ofStudy: study, series: nil)
         let reported = numberImagesValue?.intValue ?? 0
         let inventory = Self.retrieveInventories.begin(study: study, series: series, endpoint: inventoryEndpoint(),
-                                                       database: DicomDatabase.activeLocal()?.dataBaseDirPath ?? "", instances: [],
+                                                       database: retrieveDatabase?.dataBaseDirPath ?? "", instances: [],
                                                        confirmed: false, reported: reported, seriesReported: [:])
         replaceRetrieveInventory(inventory)
         // A local object an earlier retrieve took under a new SOP Instance UID
@@ -337,6 +349,7 @@ extension DCMTKQueryNode {
         // Instance Numbers.
         let collector = sibling(DCMTKStudyQueryNode.self, from: QueryIdentifiers.node(study: study))
         collector.setShowErrorMessage(false)
+        collector.listsForRetrieve = true
         collector.retrievePlan = plan
         struct Listing { var succeeded = false, ended = false, notImplemented = false }
         let listingState = QueryNodeShared(Listing())
@@ -379,6 +392,9 @@ extension DCMTKQueryNode {
         if whole && !perSeries { session.enqueue(base) }
         var listed: [DCMTKImageQueryNode] = []
         var asked = Set<String>()
+        // Whether each listed series was asked for in one request, its
+        // instances then in `asked`, or by instance.
+        var askedWhole: [String: Bool] = [:]
         var seriesAsked = false
         // Whether the total is what the series say they hold, given before the
         // instances are listed; the listing replaces it once it has ended.
@@ -405,14 +421,36 @@ extension DCMTKQueryNode {
                 if plan.wholeStudySuffices || (ordered.isEmpty && !plan.excludesEverything) {
                     session.enqueue(base)
                 } else {
-                    for seriesUID in ordered { session.enqueue(DICOMwebRetrieveRequest.path(study: study, series: seriesUID), series: seriesUID) }
+                    for seriesUID in ordered {
+                        session.enqueue(DICOMwebRetrieveRequest.path(study: study, series: seriesUID), series: seriesUID, besideOthers: ordered.count > 1)
+                    }
                 }
             }
             if thread.isCancelled { listing.cancel() }
             // A series listing adds its children as one batch; the series level
             // purges them first, so it is read once it has ended.
             let batch = (!series.isEmpty && !ended) ? [] : collector.drainChildren()
-            for case let image as DCMTKImageQueryNode in batch {
+            let images = batch.compactMap { $0 as? DCMTKImageQueryNode }
+            if !whole {
+                // The instances of a series are listed together.
+                var bySeries: [String: [String]] = [:], order: [String] = []
+                for image in images {
+                    guard let uid = image.uid(), !uid.isEmpty, let seriesUID = image.seriesInstanceUID(), !seriesUID.isEmpty,
+                          !(plan?.isExcluded(series: seriesUID) ?? false) else { continue }
+                    if bySeries[seriesUID] == nil { order.append(seriesUID) }
+                    bySeries[seriesUID, default: []].append(uid)
+                }
+                for seriesUID in order {
+                    let uids = bySeries[seriesUID] ?? []
+                    if askedWhole[seriesUID] == nil {
+                        let asksWhole = DICOMwebRetrieveQueue.asksWhole(listed: uids, local: localUIDs)
+                        askedWhole[seriesUID] = asksWhole
+                        if asksWhole { session.queue(DICOMwebRetrieveRequest.listedSeries(seriesUID, study: study)) }
+                    }
+                    if askedWhole[seriesUID] == true { asked.formUnion(uids) }
+                }
+            }
+            for image in images {
                 guard let uid = image.uid(), !uid.isEmpty, let seriesUID = image.seriesInstanceUID(), !seriesUID.isEmpty else { continue }
                 listed.append(image)
                 if !whole && !localUIDs.contains(uid) && !asked.contains(uid) && !(plan?.isExcluded(series: seriesUID) ?? false) {
@@ -486,17 +524,26 @@ extension DCMTKQueryNode {
         }
         if !session.failed && !thread.isCancelled {
             // The listing failed: never leave anything out but what the rules do.
-            if !succeeded && !whole && excluded.isEmpty {
+            if !succeeded && !whole && plan?.allowsWholeStudy != false {
                 session.enqueue(base)
             } else if !succeeded && !whole {
-                for seriesUID in plan?.orderedSeries ?? [] { session.enqueue(DICOMwebRetrieveRequest.path(study: study, series: seriesUID), series: seriesUID) }
+                let ordered = plan?.orderedSeries ?? []
+                for seriesUID in ordered {
+                    session.enqueue(DICOMwebRetrieveRequest.path(study: study, series: seriesUID), series: seriesUID, besideOthers: ordered.count > 1)
+                }
             } else if succeeded {
                 // What the listing names that neither arrived nor is here, which
                 // the whole request did not bring, or a series asked for before
-                // it was listed; after a cut, what it did not bring.
+                // it was listed, or one listed and asked for whole, which the
+                // node may have cut or not have sent; after a cut in the node's
+                // own syntax, what it did not bring. Not the
+                // instances of a series the node did not send: each would fail
+                // as the series did.
                 let fallbackOnly = session.queue.fallbackOnly
+                let refused = Set(session.queue.refusedSeries.map(\.series))
                 for (seriesUID, uids) in inventory.unreceivedSeries {
-                    for uid in uids where !localUIDs.contains(uid) && (whole || fallbackOnly || !asked.contains(uid)) {
+                    if refused.contains(seriesUID) { continue }
+                    for uid in uids where !localUIDs.contains(uid) && (whole || fallbackOnly || askedWhole[seriesUID] == true || !asked.contains(uid)) {
                         asked.insert(uid)
                         session.enqueue(DICOMwebRetrieveRequest.path(study: study, series: seriesUID, instance: uid), uid: uid, series: seriesUID)
                     }
@@ -510,14 +557,14 @@ extension DCMTKQueryNode {
                 var listedInSeries: [String: Int] = [:]
                 for instance in instances { listedInSeries[instance.seriesInstanceUID, default: 0] += 1 }
                 let done = session.queue.completedPaths
-                for (seriesUID, count) in seriesCounts {
+                for (seriesUID, count) in seriesCounts where !refused.contains(seriesUID) {
                     let listedCount = listedInSeries[seriesUID] ?? 0
                     let path = !series.isEmpty ? base : DICOMwebRetrieveRequest.path(study: study, series: seriesUID)
                     if count.intValue > listedCount && !(plan?.isExcluded(series: seriesUID) ?? false)
                         && !done.contains(base) && !done.contains(path) {
                         NSLog("---- retrieve: the node counts %ld instances in a series and lists %ld; asking for the series whole",
                               count.intValue, listedCount)
-                        session.enqueue(path, series: seriesUID)
+                        session.enqueue(path, series: seriesUID, besideOthers: series.isEmpty && seriesCounts.count > 1)
                     }
                 }
             }
@@ -549,6 +596,15 @@ extension DCMTKQueryNode {
         }
         plan?.end(endpoint: endpoint, study: study)
         error = session.queue.failure?.error
+        if !session.failed, let refusal = Self.refusalError(ofSeries: session.queue.refusedSeries, numbers: listedNumbers,
+                                                            descriptions: collector.seriesDescriptions) {
+            error = refusal
+        }
+        // Not one request's count, but that of the whole retrieve.
+        if session.queue.failure?.kind == .diskFull {
+            error = DICOMwebClient.failure(DICOMwebClient.diskFullCode, String(format: NSLocalizedString("The disk is full, so the retrieve stopped. Images imported before that: %lu. Free some space, then retrieve the study again for the rest.",
+                                                                               comment: "DICOMweb retrieve"), countOfSuccessfulSuboperations), kind: .diskFull)
+        }
         // What this attempt asked for: the whole listing, or the instances that
         // were not here. The local ones are no failure of the transfer.
         var requested = whole ? max(0, inventory.scopeExpectedCount) : asked.count
@@ -563,16 +619,40 @@ extension DCMTKQueryNode {
         return true
     }
 
+    /// What a retrieve that asked for its series one by one reports of those
+    /// the node did not send: each by its number and description, with why it
+    /// is missing, in the error of the first. The reason a 404 gives of a
+    /// single request, that the node's address or paths are wrong, does not
+    /// hold when the other series came by the same ones.
+    static func refusalError(ofSeries refused: [(series: String, failure: DICOMwebRequestFailure)], numbers: [AnyHashable: Any],
+                             descriptions: [AnyHashable: Any]) -> NSError? {
+        guard let first = refused.first?.failure.error else { return nil }
+        let shown = 10
+        var names = refused.prefix(shown).map { series, failure -> String in
+            let known = [(numbers[series] as? NSNumber)?.stringValue, descriptions[series] as? String].compactMap { $0 }
+            let name = known.isEmpty ? series : known.joined(separator: " \u{2013} ")
+            return "\(name) (\(DICOMwebClient.logReason(for: failure.error) ?? "?"))"
+        }
+        if refused.count > shown { names.append("\u{2026}") }
+        var info = first.userInfo
+        info[NSLocalizedDescriptionKey] = String(format: NSLocalizedString("The node did not send these series: %@. The other series of the study were asked for. Retrieve the study again to ask for what is missing.",
+                                                                           comment: "DICOMweb retrieve of a study by series; %@ lists series by number and description, each with the reason"),
+                                                 names.joined(separator: ", "))
+        return NSError(domain: first.domain, code: first.code, userInfo: info)
+    }
+
     /// The series a DICOMweb node's rules left out of a study, kept as
     /// placeholders the viewer and the browser show, greyed, and retrieve when
     /// clicked: what they were (number, instances, date, modality) and a
     /// picture, fetched afterwards, one request at a time among the node's
-    /// slots. A node that has no picture leaves the placeholder its grey
-    /// frame, without a word.
+    /// slots and in the node's mode, as the retrieves of the same node: in the
+    /// automatic one a picture waits while the node has asked to, and a busy
+    /// answer to it counts. A node that has no picture leaves the placeholder
+    /// its grey frame, without a word, and says nothing of its load.
     func recordPlaceholdersOfExcludedSeries(_ excluded: [String: [String]], study: String, node: DICOMwebNode?, listed: [DCMTKImageQueryNode],
                                             local: Set<String>, numbers: [AnyHashable: Any], counts: [String: NSNumber],
                                             details: [AnyHashable: Any]) {
-        guard let database = DicomDatabase.activeLocal()?.dataBaseDirPath, !database.isEmpty,
+        guard let database = retrieveDatabase?.dataBaseDirPath, !database.isEmpty,
               let identifier = node?.identifier, !identifier.isEmpty else { return }
         var records: [[String: Any]] = []
         for (uid, info) in excluded {
@@ -603,13 +683,23 @@ extension DCMTKQueryNode {
         let placeholders = missing.map { (series: $0.seriesInstanceUID, instance: $0.middleInstance) }
         let limiterNode = "DICOMweb " + identifier
         let limit = node?.maximumRequests ?? DICOMwebNode.defaultMaximumRequests
+        let adaptive = node?.adaptiveRequests ?? false
         ActivityThread.startUnlisted(name: "DICOMweb placeholder pictures") { _ in
             autoreleasepool {
                 let client = try? DICOMwebSources.client(forServer: server.value, timeout: 30)
+                client?.repeatsBusyRequests = !adaptive
                 for one in placeholders {
                     guard let client, !Thread.current.isCancelled else { break }
-                    if !NodeRequestLimiter.shared.acquire(node: limiterNode, limit: limit, cancelled: { Thread.current.isCancelled }) { break }
-                    let data = try? client.previewPicture(study: study, series: one.series, instance: one.instance)
+                    if !NodeRequestLimiter.shared.acquire(node: limiterNode, limit: limit, adaptive: adaptive, cancelled: { Thread.current.isCancelled }) { break }
+                    var data: Data?
+                    do throws(DICOMwebRequestFailure) {
+                        data = try client.previewPicture(study: study, series: one.series, instance: one.instance)
+                    } catch {
+                        // Before the slot is given back: the next request already waits.
+                        if adaptive, error.kind == .http, NodeRequestLimiter.outcome(forStatus: error.code) == .throttled {
+                            NodeRequestLimiter.shared.report(node: limiterNode, outcome: .throttled, latency: 0, retryAfter: error.retryAfter)
+                        }
+                    }
                     NodeRequestLimiter.shared.release(node: limiterNode)
                     if let data {
                         ExcludedSeries.setThumbnail(data, series: one.series, study: study, database: database)

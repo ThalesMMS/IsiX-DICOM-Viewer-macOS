@@ -3,6 +3,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <limits.h>
+#include <unistd.h>
+#include <sys/stat.h>
 
 // SR timestamps have coarser precision than filesystem dates. Content identity
 // keeps an editor attached to the same file across an archive/import round trip.
@@ -17,6 +20,30 @@ static inline BOOL HorosReportsHaveSameContents(NSString *existing, NSString *in
     if (![leftType isEqualToString:rightType] ||
         (![leftType isEqualToString:NSFileTypeRegular] && ![leftType isEqualToString:NSFileTypeDirectory])) return NO;
     return [manager contentsEqualAtPath:existing andPath:incoming];
+}
+
+// The rename of `prepared` to a name that must be free, or its exchange with
+// `destination`. exFAT and FAT can do neither in one step, and Mac OS Extended
+// cannot exchange: there the original goes aside, beside `prepared`, and comes
+// back when the new item cannot take its place. `keepsFolder` is set when it
+// could not come back, so that its only copy is not deleted.
+static inline int HorosPlacePreparedReport(const char *prepared, const char *destination, BOOL exists, BOOL *keepsFolder)
+{
+    if (renamex_np(prepared, destination, exists ? RENAME_SWAP : RENAME_EXCL) == 0) return 0;
+    if (errno != ENOTSUP && errno != EINVAL) return errno;
+    struct stat entry;
+    char aside[PATH_MAX];
+    if (exists) {
+        if (snprintf(aside, sizeof(aside), "%s.original", prepared) >= (int)sizeof(aside)) return ENAMETOOLONG;
+        if (rename(destination, aside) != 0) return errno;
+    } else if (lstat(destination, &entry) == 0) return EEXIST;
+    if (rename(prepared, destination) == 0) return 0;
+    int code = errno;
+    if (exists && rename(aside, destination) != 0) {
+        *keepsFolder = YES;
+        NSLog(@"The report could not be put back: it is now %s", aside);
+    }
+    return code;
 }
 
 // Prepare on the destination volume, then exchange names in one filesystem
@@ -39,6 +66,7 @@ static inline BOOL HorosReplaceReportFile(NSString *source, NSString *destinatio
         if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:creationError userInfo:nil];
         return NO;
     }
+    BOOL keepsFolder = NO;
     @try {
         NSString *prepared = [directory stringByAppendingPathComponent:@"report"];
         if (![manager copyItemAtPath:source toPath:prepared error:error]) return NO;
@@ -51,17 +79,13 @@ static inline BOOL HorosReplaceReportFile(NSString *source, NSString *destinatio
             if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
             return NO;
         }
-        if (@available(macOS 10.12, *)) {
-            BOOL exists = existing != nil;
-            if (renamex_np(prepared.fileSystemRepresentation, destination.fileSystemRepresentation,
-                           exists ? RENAME_SWAP : RENAME_EXCL) == 0) return YES;
-            if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
-        } else if (error) {
-            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil];
-        }
+        int code = HorosPlacePreparedReport(prepared.fileSystemRepresentation, destination.fileSystemRepresentation,
+                                            existing != nil, &keepsFolder);
+        if (code == 0) return YES;
+        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:nil];
         return NO;
     } @finally {
-        [manager removeItemAtPath:directory error:NULL];
+        if (!keepsFolder) [manager removeItemAtPath:directory error:NULL];
     }
 }
 
@@ -75,7 +99,8 @@ static inline BOOL HorosCreateReportFromTemplate(NSString *templatePath, NSStrin
         if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:nil];
         return NO;
     }
-    NSString *pattern = [NSTemporaryDirectory() stringByAppendingPathComponent:@"horos-report-template-XXXXXX"];
+    NSString *pattern = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"horos-report-template-isix-p%d-XXXXXX", getpid()]];
     char *buffer = strdup(pattern.fileSystemRepresentation);
     if (!buffer) return NO;
     BOOL made = mkdtemp(buffer) != NULL;

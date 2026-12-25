@@ -12,6 +12,7 @@
 
 import CryptoKit
 import Foundation
+import IsiXImaging
 
 /// One coplanar layer of a PET/CT fusion, in the same units DCMPix uses.
 ///
@@ -33,6 +34,45 @@ public final class OrthogonalFusionLayer: NSObject {
     @objc public var sliceThickness = 0.0
     @objc public var windowCenter = 0.0
     @objc public var windowWidth = 0.0
+
+    /// The colour of each of the 256 levels of the window, RGBA as the view draws them: over another image, the alpha is how
+    /// much of it the level hides. Empty for opaque greys.
+    var colours = Data()
+    /// The opacity table the samples go through in place of the window.
+    var opacity: Opacity?
+
+    struct Opacity {
+        /// 4096 floats from 0 to 1, along the window.
+        let table: Data
+        let level, width: Float
+        let inverted: Bool
+    }
+
+    /// The level of a sample, as the planar renderer finds it: its window's, rounded, or its opacity table's, truncated. Nil
+    /// for one that is not a number, which is not drawn.
+    fileprivate func levels() -> [UInt8?] {
+        let count = width * height
+        return samples.withUnsafeBytes { bytes in
+            let samples = bytes.bindMemory(to: Float.self)
+            guard let opacity, opacity.width != 0, opacity.table.count == 4096 * MemoryLayout<Float>.size else {
+                let width = Float(windowWidth), low = Float(windowCenter) - width * 0.5
+                return (0..<count).map { i in
+                    guard samples[i].isFinite else { return nil }
+                    return width == 0 ? 0 : UInt8(min(max((samples[i] - low) / width, 0), 1) * 255 + 0.5)
+                }
+            }
+            let from = Float(Double(opacity.level) - Double(opacity.width) / 2), ratio = Float(4096 / Double(opacity.width))
+            return opacity.table.withUnsafeBytes { raw in
+                let table = raw.bindMemory(to: Float.self)
+                return (0..<count).map { i in
+                    let place = ratio * (samples[i] - from)
+                    let value = 255 * Double(table[place.isNaN ? 0 : Int(min(max(place, 0), 4095))])
+                    let level = value.isNaN ? 0 : UInt8(min(max(value, 0), 255))
+                    return opacity.inverted ? 255 - level : level
+                }
+            }
+        }
+    }
 }
 
 /// One fused RGB frame, with the geometry of the primary (CT) slice.
@@ -74,6 +114,11 @@ public final class OrthogonalFusionSlice: NSObject {
 /// CT/PET already walk the 16-bit buffer in memory. This helper does the same
 /// for the fused RGB: window each layer, sample the PET at the CT pixel's
 /// patient coordinate, and keep the CT Image Position / Slice Location.
+///
+/// The colours and the blend are those of the planar renderer, level by
+/// level: the CT opaque in its colours, and the PET over it, hiding of each
+/// pixel what the alpha of its own level says. A mean of the two at one
+/// opacity darkened the CT to half where the PET has no uptake.
 @objc(HorosOrthogonalFusionSliceExport)
 public final class OrthogonalFusionSliceExport: NSObject {
     /// 0-based half-open indices, after the exporter subtracts 1 from the
@@ -155,89 +200,57 @@ public final class OrthogonalFusionSliceExport: NSObject {
         SHA256.hash(data: pixels).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Linear fusion. Horos' blending slider is −256…256; 0 is a 50 % mix.
+    /// The PET in `lut`, a table of 256 RGB colours, over the CT in greys, with the linear ramp of the fusion at
+    /// `blendingFactor`, from −256 to 256.
     @objc(sliceFromPrimary:secondary:lut:blendingFactor:instanceNumber:)
     public static func slice(fromPrimary primary: OrthogonalFusionLayer,
                               secondary: OrthogonalFusionLayer?,
                               lut: Data?,
                               blendingFactor: Double,
                               instanceNumber: Int) -> OrthogonalFusionSlice? {
-        let count = primary.width * primary.height
-        guard primary.width > 0, primary.height > 0,
-              let primarySamples = floats(primary.samples, count: count),
-              primary.origin.count == 3, primary.spacing.count == 2
-        else { return nil }
-
-        let spacingX = primary.spacing[0].doubleValue
-        let spacingY = primary.spacing[1].doubleValue
-        guard spacingX.isFinite, spacingY.isFinite, spacingX != 0, spacingY != 0 else { return nil }
-
-        let origin = primary.origin.map { $0.doubleValue }
-        let orientation = primary.orientation.map { $0.doubleValue }
-        guard origin.allSatisfy({ $0.isFinite }) else { return nil }
-
-        var secondarySamples: [Float] = []
-        var secondaryOrigin: [Double] = []
-        var secondaryOrientation: [Double] = []
-        var secondarySpacingX = 0.0
-        var secondarySpacingY = 0.0
-        var secondaryWidth = 0
-        var secondaryHeight = 0
-        var secondaryWindowCenter = 0.0
-        var secondaryWindowWidth = 0.0
-        if let secondary {
-            let n = secondary.width * secondary.height
-            guard secondary.width > 0, secondary.height > 0,
-                  let samples = floats(secondary.samples, count: n),
-                  secondary.origin.count == 3, secondary.spacing.count == 2
-            else { return nil }
-            secondarySamples = samples
-            secondaryOrigin = secondary.origin.map { $0.doubleValue }
-            secondaryOrientation = secondary.orientation.map { $0.doubleValue }
-            secondarySpacingX = secondary.spacing[0].doubleValue
-            secondarySpacingY = secondary.spacing[1].doubleValue
-            secondaryWidth = secondary.width
-            secondaryHeight = secondary.height
-            secondaryWindowCenter = secondary.windowCenter
-            secondaryWindowWidth = secondary.windowWidth
-            guard secondarySpacingX != 0, secondarySpacingY != 0,
-                  secondaryOrigin.allSatisfy({ $0.isFinite }) else { return nil }
+        let ramp = ViewTransform.alphaTable(mode: 0, alpha: Float(blendingFactor))
+        var colours = palette(nil)
+        let table = lut.flatMap { $0.count == 768 ? [UInt8]($0) : nil }
+        for i in 0..<256 {
+            if let table { colours.replaceSubrange(i * 4 ..< i * 4 + 3, with: table[i * 3 ..< i * 3 + 3]) }
+            colours[i * 4 + 3] = ramp[i]
         }
+        return blend(primary, secondary, colours: colours, instanceNumber: instanceNumber)
+    }
 
-        let opacity = max(0, min(1, (blendingFactor + 256) / 512))
-        let table: [UInt8]? = {
-            guard let lut, lut.count == 768 else { return nil }
-            return [UInt8](lut)
-        }()
+    /// `image` with `fused` over it, each in its own colours: the frame a view shows of them, on the pixels of `image`.
+    static func slice(showing image: OrthogonalFusionLayer, under fused: OrthogonalFusionLayer?) -> OrthogonalFusionSlice? {
+        blend(image, fused, colours: palette(fused), instanceNumber: 0)
+    }
 
-        var pixels = [UInt8](repeating: 0, count: count * 3)
+    private static func palette(_ layer: OrthogonalFusionLayer?) -> [UInt8] {
+        if let layer, layer.colours.count == 1024 { return [UInt8](layer.colours) }
+        return (0...255).flatMap { (grey: UInt8) -> [UInt8] in [grey, grey, grey, 255] }
+    }
+
+    private static func blend(_ primary: OrthogonalFusionLayer, _ secondary: OrthogonalFusionLayer?, colours over: [UInt8],
+                              instanceNumber: Int) -> OrthogonalFusionSlice? {
+        guard let image = Plane(primary) else { return nil }
+        var fused: Plane?
+        if let secondary {
+            guard let plane = Plane(secondary) else { return nil }
+            fused = plane
+        }
+        let under = palette(primary)
+
+        var pixels = [UInt8](repeating: 0, count: primary.width * primary.height * 3)
         for row in 0..<primary.height {
             for column in 0..<primary.width {
-                let ct = windowedByte(value: Double(primarySamples[row * primary.width + column]),
-                                       windowCenter: primary.windowCenter,
-                                       windowWidth: primary.windowWidth)
-                var pet: UInt8 = 0
-                if !secondarySamples.isEmpty {
-                    let patient = Self.patient(origin: origin, orientation: orientation,
-                                                 spacingX: spacingX, spacingY: spacingY,
-                                                 column: column, row: row)
-                    if let sample = Self.sample(secondarySamples,
-                                                   width: secondaryWidth, height: secondaryHeight,
-                                                   origin: secondaryOrigin,
-                                                   orientation: secondaryOrientation,
-                                                   spacingX: secondarySpacingX,
-                                                   spacingY: secondarySpacingY,
-                                                   patient: patient) {
-                        pet = windowedByte(value: Double(sample),
-                                            windowCenter: secondaryWindowCenter,
-                                            windowWidth: secondaryWindowWidth)
-                    }
+                let index = row * primary.width + column
+                if let level = image.levels[index] {
+                    for channel in 0..<3 { pixels[index * 3 + channel] = under[Int(level) * 4 + channel] }
                 }
-                let overlay = lutRGB(from: pet, lut: table)
-                let i = (row * primary.width + column) * 3
-                pixels[i] = mix(ct, overlay.0, opacity)
-                pixels[i + 1] = mix(ct, overlay.1, opacity)
-                pixels[i + 2] = mix(ct, overlay.2, opacity)
+                guard let fused, let level = fused.level(at: image.patient(column: column, row: row)) else { continue }
+                let alpha = Int(over[Int(level) * 4 + 3])
+                for channel in 0..<3 {
+                    let mixed = Int(over[Int(level) * 4 + channel]) * alpha + Int(pixels[index * 3 + channel]) * (255 - alpha)
+                    pixels[index * 3 + channel] = UInt8((mixed + 127) / 255)
+                }
             }
         }
 
@@ -252,58 +265,40 @@ public final class OrthogonalFusionSliceExport: NSObject {
                                        instanceNumber: instanceNumber)
     }
 
-    private static func floats(_ data: Data, count: Int) -> [Float]? {
-        let bytes = count * MemoryLayout<Float>.size
-        guard count > 0, data.count >= bytes else { return nil }
-        return data.prefix(bytes).withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
-    }
+    /// A layer's levels, by their place in the patient.
+    private struct Plane {
+        let levels: [UInt8?]
+        let width, height: Int
+        let origin, across, down: SIMD3<Double>
+        let spacingX, spacingY: Double
 
-    private static func patient(origin: [Double], orientation: [Double],
-                                  spacingX: Double, spacingY: Double,
-                                  column: Int, row: Int) -> (Double, Double, Double) {
-        let col = direction(orientation, 0)
-        let rowDir = direction(orientation, 3)
-        return (
-            origin[0] + Double(column) * col.0 * spacingX + Double(row) * rowDir.0 * spacingY,
-            origin[1] + Double(column) * col.1 * spacingX + Double(row) * rowDir.1 * spacingY,
-            origin[2] + Double(column) * col.2 * spacingX + Double(row) * rowDir.2 * spacingY
-        )
-    }
-
-    private static func sample(_ samples: [Float], width: Int, height: Int,
-                                origin: [Double], orientation: [Double],
-                                spacingX: Double, spacingY: Double,
-                                patient: (Double, Double, Double)) -> Float? {
-        let colDir = direction(orientation, 0)
-        let rowDir = direction(orientation, 3)
-        let dx = patient.0 - origin[0]
-        let dy = patient.1 - origin[1]
-        let dz = patient.2 - origin[2]
-        let column = (dx * colDir.0 + dy * colDir.1 + dz * colDir.2) / spacingX
-        let row = (dx * rowDir.0 + dy * rowDir.1 + dz * rowDir.2) / spacingY
-        let c = Int(column.rounded())
-        let r = Int(row.rounded())
-        guard c >= 0, r >= 0, c < width, r < height else { return nil }
-        return samples[r * width + c]
-    }
-
-    private static func direction(_ orientation: [Double], _ start: Int) -> (Double, Double, Double) {
-        if orientation.count >= start + 3 {
-            return (orientation[start], orientation[start + 1], orientation[start + 2])
+        init?(_ layer: OrthogonalFusionLayer) {
+            let count = layer.width * layer.height
+            guard layer.width > 0, layer.height > 0, layer.samples.count >= count * MemoryLayout<Float>.size,
+                  layer.origin.count == 3, layer.spacing.count == 2 else { return nil }
+            spacingX = layer.spacing[0].doubleValue
+            spacingY = layer.spacing[1].doubleValue
+            origin = SIMD3(layer.origin[0].doubleValue, layer.origin[1].doubleValue, layer.origin[2].doubleValue)
+            guard spacingX.isFinite, spacingY.isFinite, spacingX != 0, spacingY != 0,
+                  origin.x.isFinite, origin.y.isFinite, origin.z.isFinite else { return nil }
+            let cosines = layer.orientation.map { $0.doubleValue }
+            across = cosines.count >= 3 ? SIMD3(cosines[0], cosines[1], cosines[2]) : SIMD3(1, 0, 0)
+            down = cosines.count >= 6 ? SIMD3(cosines[3], cosines[4], cosines[5]) : SIMD3(0, 1, 0)
+            width = layer.width
+            height = layer.height
+            levels = layer.levels()
         }
-        if start == 0 { return (1, 0, 0) }
-        return (0, 1, 0)
-    }
 
-    private static func lutRGB(from gray: UInt8, lut: [UInt8]?) -> (UInt8, UInt8, UInt8) {
-        if let lut {
-            let i = Int(gray)
-            return (lut[i * 3], lut[i * 3 + 1], lut[i * 3 + 2])
+        func patient(column: Int, row: Int) -> SIMD3<Double> {
+            origin + across * (Double(column) * spacingX) + down * (Double(row) * spacingY)
         }
-        return (gray, gray, gray)
-    }
 
-    private static func mix(_ primary: UInt8, _ secondary: UInt8, _ opacity: Double) -> UInt8 {
-        UInt8((Double(primary) * (1 - opacity) + Double(secondary) * opacity).rounded())
+        /// The level of the pixel over a point of the patient, nil outside the image.
+        func level(at patient: SIMD3<Double>) -> UInt8? {
+            let away = patient - origin
+            let column = ((away * across).sum() / spacingX).rounded(), row = ((away * down).sum() / spacingY).rounded()
+            guard column >= 0, row >= 0, column < Double(width), row < Double(height) else { return nil }
+            return levels[Int(row) * width + Int(column)]
+        }
     }
 }

@@ -37,7 +37,46 @@
 //
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
+import AVFoundation
+import CoreMedia
 import Foundation
+
+/// One tick per encoded frame. A fixed 600 Hz clock would round the period
+/// of rates such as 29 frames per second at every presentation timestamp.
+public struct MovieTiming: Sendable {
+    /// The rate of the images, whether the movie has them all or not.
+    public let framesPerSecond: CMTimeScale
+    /// How many images each frame stands for: a movie that has one image in
+    /// `step` shows each for as long as the images it stands for, and lasts as
+    /// long as the exam. The duration is exact, which a divided rate is not.
+    public let step: Int
+    public var frameDuration: CMTime { CMTime(value: CMTimeValue(step), timescale: framesPerSecond) }
+    /// The frames the movie has in a second.
+    public var encodedFramesPerSecond: Double { Double(framesPerSecond) / Double(step) }
+
+    public init(framesPerSecond rate: Int, step: Int = 1) {
+        framesPerSecond = rate > 0 ? (CMTimeScale(exactly: rate) ?? 10) : 10
+        self.step = max(step, 1)
+    }
+
+    /// The step that shortens `count` images to at most `limit` frames: a
+    /// series that reaches the limit is halved until it fits. A limit of two
+    /// frames or less is none.
+    public static func step(shortening count: Int, to limit: Int) -> Int {
+        guard limit > 2, count >= limit else { return 1 }
+        var step = 2
+        while (count + step - 1) / step > limit { step *= 2 }
+        return step
+    }
+}
+
+/// The container of an exported movie, as the extension of its file says it:
+/// MPEG-4 for .mp4, QuickTime for .mov and any other.
+public enum MovieContainer {
+    public static func fileType(of file: URL) -> AVFileType {
+        file.pathExtension.lowercased() == "mp4" ? .mp4 : .mov
+    }
+}
 
 // The rules of the browser's export and sending functions that need no
 // AppKit, database or DICOM toolkit: how names become folder and file names
@@ -63,15 +102,75 @@ public enum ExportNaming {
         return text as String
     }
 
-    /// A DICOMDIR (ISO 9660) component: the first 7 characters when the text
-    /// is longer than 8 (`truncate`), upper-cased, in ASCII with what has no
-    /// ASCII form dropped or approximated, then cleaned.
+    /// The name of a patient's or study's folder, or of a series' files, in an
+    /// export of images or movies: in ASCII when that loses no letter, as such
+    /// names always were ("João Conceição" is Joao_Conceicao), else as it is
+    /// written, since a name in Cyrillic, Arabic, Chinese, Korean or Japanese
+    /// has nothing left in ASCII and every patient got the same folder. When
+    /// nothing readable is left, the patient ID, and "AAA" without one.
+    public static func mediaName(_ name: String?, patientID: String? = nil) -> String {
+        let own = readableMediaName(name ?? "")
+        if own.contains(where: { $0 != "_" }) { return own }
+        let identifier = readableMediaName(patientID ?? "")
+        if identifier.contains(where: { $0 != "_" }) { return identifier }
+        return own.isEmpty ? "AAA" : own
+    }
+
+    private static func readableMediaName(_ name: String) -> String {
+        // As NSString converts it, accents taken off: String's own conversion marks what it loses with another byte.
+        let ascii = (name as NSString).data(using: String.Encoding.ascii.rawValue, allowLossyConversion: true).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        // A letter with no equivalent becomes a question mark.
+        func questions(_ text: String) -> Int { text.unicodeScalars.count { $0 == "?" } }
+        if questions(ascii) <= questions(name) { return replacingNotAdmitted(ascii, preserveHyphens: false) }
+
+        // By scalar too: a separator that carries a combining mark is not found as a character.
+        let refused = CharacterSet.controlCharacters.union(.newlines).union(CharacterSet(charactersIn: "/:"))
+        let kept = String(String.UnicodeScalarView(name.precomposedStringWithCanonicalMapping.unicodeScalars.filter { !refused.contains($0) }))
+        // A file name has 255 bytes, some of them for what the export adds to this one.
+        var room = 200
+        return String(replacingNotAdmitted(kept, preserveHyphens: false).prefix { character in
+            room -= String(character).utf8.count
+            return room >= 0
+        })
+    }
+
+    /// The name of the file that shows an encapsulated PDF in another
+    /// application, from the title of the document: one name, never a path,
+    /// whatever the title holds. "/" and ":" become hyphens ("Report
+    /// 10/12/2026"), the empty, "." and ".." parts between them go, control
+    /// characters and line breaks become spaces, and no dot is left in front,
+    /// which would hide the file. The name ends in ".pdf" and fits in the 255
+    /// bytes of a file name, counted with its accents apart, as the file
+    /// system may be given them. "PDFFile.pdf" when nothing is left.
+    public static func pdfFile(title: String?) -> String {
+        let breaks = CharacterSet.newlines.union(CharacterSet(charactersIn: "\u{0}"..."\u{1F}")).union(CharacterSet(charactersIn: "\u{7F}"..."\u{9F}"))
+        let line = (title ?? "").components(separatedBy: breaks).joined(separator: " ")
+        let parts = line.components(separatedBy: CharacterSet(charactersIn: "/:")).map { $0.trimmingCharacters(in: .whitespaces) }
+        var name = String(parts.filter { !["", ".", ".."].contains($0) }.joined(separator: "-").drop { $0 == "." || $0.isWhitespace })
+        var ending = ".pdf"
+        if name.lowercased().hasSuffix(ending) {
+            ending = String(name.suffix(ending.count))
+            name.removeLast(ending.count)
+        }
+        var room = 255 - ending.utf8.count
+        name = String(name.prefix { character in
+            room -= String(character).decomposedStringWithCanonicalMapping.utf8.count
+            return room >= 0
+        }).trimmingCharacters(in: .whitespaces)
+        return (name.isEmpty ? "PDFFile" : name) + ending
+    }
+
+    /// Keep the usual abbreviation for long names. Bound the final ASCII
+    /// spelling too, since uppercasing can expand a single character.
     public static func dicomdirComponent(_ text: String, truncate: Bool) -> String {
         let source = text as NSString
         let short = truncate && source.length > 8 ? source.substring(to: 7) : text
         let ascii = ((short as NSString).uppercased as NSString).data(using: String.Encoding.ascii.rawValue, allowLossyConversion: true) ?? Data()
         let component = NSMutableString(data: ascii, encoding: String.Encoding.ascii.rawValue).map { $0 as String } ?? ""
-        return replacingNotAdmitted(component, preserveHyphens: false)
+        let allowed = component.replacingOccurrences(of: " ", with: "_").utf8.filter {
+            (65...90).contains($0) || (48...57).contains($0) || $0 == UInt8(ascii: "_")
+        }
+        return String(decoding: allowed.prefix(8), as: UTF8.self)
     }
 
     /// The patient folder of a DICOM export: the patient name (DICOMDIR: its
@@ -90,7 +189,12 @@ public enum ExportNaming {
         var studyName = replacingNotAdmitted(name, preserveHyphens: !addDICOMDIR)
         if studyID.isEmpty { studyID = "0" }
         if studyName.isEmpty { studyName = "unnamed" }
-        return addDICOMDIR ? dicomdirComponent(studyID, truncate: true) : "\(studyName) - \(studyID)"
+        if addDICOMDIR {
+            let component = dicomdirComponent(studyID, truncate: true)
+            // The study folder and the directory file share the same parent.
+            return component.isEmpty || component == "DICOMDIR" ? "0" : component
+        }
+        return "\(studyName) - \(studyID)"
     }
 
     /// The series folder of a DICOM export: "name_number" (DICOMDIR: the
@@ -100,23 +204,35 @@ public enum ExportNaming {
         let name = (name ?? "").isEmpty ? "series" : name!
         var seriesName = replacingNotAdmitted(name, preserveHyphens: !addDICOMDIR)
         if seriesName.isEmpty { seriesName = "unnamed" }
-        if addDICOMDIR { return dicomdirComponent(number, truncate: false) }
+        if addDICOMDIR {
+            let component = dicomdirComponent(number, truncate: false)
+            return component.isEmpty ? "0" : component
+        }
         return replacingNotAdmitted(seriesName, preserveHyphens: true) + "_" + number
     }
 
     /// The file of an exported image: IM-<series>-<image>.<extension>, or
-    /// <series><image> in a DICOMDIR export, numbers on four digits at least.
+    /// <series><image> in a DICOMDIR export when each fits in four digits.
+    /// Every 32-bit pattern fits in seven base-36 digits. A letter keeps
+    /// these alternatives separate from the usual numeric file IDs.
     public static func imageFile(folder: String, seriesCount: Int32, imageNumber: Int32, pathExtension: String, addDICOMDIR: Bool) -> String {
-        addDICOMDIR ? String(format: "%@/%4.4d%4.4d", folder, seriesCount, imageNumber)
-                    : String(format: "%@/IM-%4.4d-%4.4d.%@", folder, seriesCount, imageNumber, pathExtension)
+        guard addDICOMDIR else { return String(format: "%@/IM-%4.4d-%4.4d.%@", folder, seriesCount, imageNumber, pathExtension) }
+        if (0...9999).contains(seriesCount), (0...9999).contains(imageNumber) {
+            return String(format: "%@/%4.4d%4.4d", folder, seriesCount, imageNumber)
+        }
+        return folder + "/I" + String(UInt32(bitPattern: imageNumber), radix: 36, uppercase: true)
     }
 
     /// The `attempt`th file (2, 3…) of an image whose name is taken; the
-    /// first one, renamed afterwards, is attempt 1. A DICOMDIR name leaves
-    /// out the series and does not pad the attempt.
+    /// first one, renamed afterwards for ordinary exports, is attempt 1.
+    /// Keep trying distinct file IDs even for large or negative numbers.
     public static func imageFile(folder: String, seriesCount: Int32, imageNumber: Int32, pathExtension: String, addDICOMDIR: Bool, attempt: Int32) -> String {
-        addDICOMDIR ? String(format: "%@/%4.4d%d", folder, imageNumber, attempt)
-                    : String(format: "%@/IM-%4.4d-%4.4d-%4.4d.%@", folder, seriesCount, imageNumber, attempt, pathExtension)
+        guard addDICOMDIR else { return String(format: "%@/IM-%4.4d-%4.4d-%4.4d.%@", folder, seriesCount, imageNumber, attempt, pathExtension) }
+        if (0...9999).contains(imageNumber), (1...9999).contains(attempt) {
+            return String(format: "%@/%4.4d%d", folder, imageNumber, attempt)
+        }
+        let candidate = UInt32(bitPattern: imageNumber) &+ UInt32(bitPattern: attempt)
+        return folder + "/R" + String(candidate, radix: 36, uppercase: true)
     }
 }
 
@@ -144,10 +260,10 @@ public enum MovieExportPaths {
     }
 }
 
-/// The arguments the exports give /usr/bin/zip. An encrypted archive asks
-/// for -e only: the password is never an argument, which any process of the
-/// machine can read (`ps`), but is typed on zip's terminal
-/// (`ZipPasswordTerminal`).
+/// The arguments the exports give /usr/bin/zip, for the archives without a
+/// password: it is never an argument, which any process of the machine can
+/// read (`ps`), and an encrypted archive is made without zip
+/// (`ZipEncryptedArchive`).
 public enum ZipCommand {
 
     /// Files at the archive's root (-j), in groups of `chunkSize`.
@@ -158,15 +274,46 @@ public enum ZipCommand {
         !(password ?? "").isEmpty
     }
 
+    /// The files of an archive without folders, each once, with the name each
+    /// one takes in it: its own, or, when a file before it has that name
+    /// whatever its case, the name with a number that no other file has:
+    /// SE1/IM1 and SE2/IM1 are IM1 and IM1-2.
+    public static func flatEntries(_ files: [String]) -> [(file: String, name: String)] {
+        var found = Set<String>()
+        let distinct = files.filter { found.insert($0).inserted }
+        var reserved = Set(distinct.map { ($0 as NSString).lastPathComponent.lowercased() })
+        var given = Set<String>()
+        var next: [String: Int] = [:]
+        return distinct.map { file in
+            let name = (file as NSString).lastPathComponent
+            let key = name.lowercased()
+            if given.insert(key).inserted { return (file, name) }
+            // The last number of an identifier is no extension.
+            let pathExtension = (name as NSString).pathExtension
+            let hasExtension = !pathExtension.allSatisfy(\.isNumber)
+            let stem = hasExtension ? (name as NSString).deletingPathExtension : name
+            var number = next[key] ?? 2
+            var candidate: String
+            repeat {
+                candidate = "\(stem)-\(number)" + (hasExtension ? "." + pathExtension : "")
+                number += 1
+            } while !reserved.insert(candidate.lowercased()).inserted
+            next[key] = number
+            return (file, candidate)
+        }
+    }
+
     /// The command for one group of files stored without their folders.
-    public static func flatArguments(encrypted: Bool, archive: String, files: [String]) -> [String] {
-        (encrypted ? ["-q", "-j", "-e", archive] : ["-q", "-j", archive]) + files
+    public static func flatArguments(archive: String, files: [String]) -> [String] {
+        ["-q", "-j", archive] + files
     }
 
     /// The command for items of one folder, stored under their names, run in
-    /// that folder (-r).
-    public static func recursiveArguments(encrypted: Bool, archive: String, names: [String]) -> [String] {
-        (encrypted ? ["-q", "-r", "-e", archive] : ["-q", "-r", archive]) + names
+    /// that folder (-r). The names come from the patients', and one may start
+    /// with a hyphen, which zip would read as an option: "./" in front, which
+    /// zip leaves out of the entry, makes each a path.
+    public static func recursiveArguments(archive: String, names: [String]) -> [String] {
+        ["-q", "-r", archive] + names.map { "./" + $0 }
     }
 
     /// The ranges of the groups of `count` files.
@@ -201,6 +348,21 @@ public enum ExportSeriesFilter {
     public static func predicates() -> [NSPredicate] {
         privateSeries.map { NSPredicate(format: "!(series.name CONTAINS[c] %@) AND !(series.id == %@)", $0.name, $0.number) }
     }
+
+    /// The images of those series, for a medium that must not identify the
+    /// patient: their content does, whatever their header says. Any series may
+    /// have one of the numbers, so the number tells only one of a structured
+    /// report class (`reportClasses`): a series of pictures numbered 5003 is
+    /// not left out of the medium. A series whose class the database does not
+    /// have is told by its name.
+    public static func ownReports(reportClasses: [String]) -> NSPredicate {
+        let report = NSPredicate(format: "series.seriesSOPClassUID IN %@", reportClasses)
+        let reportOrUnknown = NSCompoundPredicate(orPredicateWithSubpredicates: [NSPredicate(format: "series.seriesSOPClassUID == nil"), report])
+        return NSCompoundPredicate(orPredicateWithSubpredicates: privateSeries.flatMap { own in
+            [NSCompoundPredicate(andPredicateWithSubpredicates: [NSPredicate(format: "series.name CONTAINS[c] %@", own.name), reportOrUnknown]),
+             NSCompoundPredicate(andPredicateWithSubpredicates: [NSPredicate(format: "series.id == %ld", (own.number as NSString).integerValue), report])]
+        })
+    }
 }
 
 /// What the e-mail sheets accept.
@@ -225,9 +387,10 @@ public enum EmailSheetRules {
         case accepted(newUserEmail: String?)
     }
 
-    /// Selected users and a typed address (taken when longer than 3 characters).
+    /// Selected users and a typed address, without the spaces around it (taken
+    /// when longer than 3 characters).
     public static func notificationRecipients(selectedUsers: Int, typedAddress: String?) -> NotificationRecipients {
-        let typed = (typedAddress ?? "") as NSString
+        let typed = (typedAddress ?? "").trimmingCharacters(in: .whitespacesAndNewlines) as NSString
         if selectedUsers == 0 && typed.length <= 3 { return .noneSelected }
         guard typed.length > 3 else { return .accepted(newUserEmail: nil) }
         let at = typed.range(of: "@")

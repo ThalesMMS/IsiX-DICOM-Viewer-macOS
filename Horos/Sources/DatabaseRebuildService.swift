@@ -79,6 +79,14 @@ private func singularPluralCount(_ count: Int, _ singular: String, _ plural: Str
 /// waits, for a rebuild that an upgrade starts while the database opens: nothing
 /// knows of that database yet. The rebuild of the SQL file also holds the
 /// writer gate while it replaces the index, for those that add files directly.
+/// The complete one holds it only while it moves the index away: from there until
+/// the main database opens the new index, the coordinator of the former one is
+/// retired, and nobody gets an independent context of the main database. What
+/// comes in names the studies by their numbers in the former index, and those are
+/// other studies' in the new one.
+/// The files that studies imported as links name are nowhere in the folders of the
+/// database: the complete one reads them from the index it set aside, indexes again
+/// those within reach, still as links, and says how many are not.
 /// Both are listed in `IndexRebuildsUnderWay` while they run, and quitting
 /// waits for them.
 ///
@@ -88,6 +96,11 @@ private func singularPluralCount(_ count: Int, _ singular: String, _ plural: Str
 final class DatabaseRebuildService: DatabaseRebuilding, @unchecked Sendable {
     private let database: DicomDatabase
     private let processGraph: ProcessGraph
+    /// Whether the complete rebuild goes on with one that an earlier run of the
+    /// application did not end: the index in place is the one that rebuild was
+    /// filling, and gets the files it lacks and what waits in the recovery folders
+    /// (InterruptedRebuild).
+    var resuming = false
 
     convenience init(database: DicomDatabase) {
         self.init(database: database, processGraph: ProcessGraph.process)
@@ -122,7 +135,9 @@ final class DatabaseRebuildService: DatabaseRebuilding, @unchecked Sendable {
             // stays as it is: the rebuild said why, and opening it again would repeat
             // the opening's upgrade and alerts.
             guard let index = fileNumber(atPath: database.sqlFilePath), index != formerIndex else { return false }
-            return !DatabaseModelUpgrade(database: database, processGraph: processGraph).indexAwaitsUpgrade
+            // With the former index retired nobody is served until this database opens the new one.
+            return database.databaseWriterGate.isRetired(database.managedObjectContext?.persistentStoreCoordinator)
+                || !DatabaseModelUpgrade(database: database, processGraph: processGraph).indexAwaitsUpgrade
         }
         guard opensTheNewIndex else { return }
         if Thread.isMainThread {
@@ -217,21 +232,54 @@ final class DatabaseRebuildService: DatabaseRebuilding, @unchecked Sendable {
         onMainRunLoop { _ = NSApp.presentError(error) }
     }
 
+    /// Whether the open index has any study: the copy of one that has none is
+    /// not worth putting back.
+    private var indexHasStudies: Bool {
+        var found = false
+        database.performBlockAndWait {
+            let request = NSFetchRequest<NSManagedObjectID>(entityName: "Study")
+            request.resultType = .managedObjectIDResultType
+            request.fetchLimit = 1
+            found = (try? database.managedObjectContext?.fetch(request))?.isEmpty == false
+        }
+        return found
+    }
+
+    /// The files of `files` the index does not have, for a rebuild that goes on.
+    /// All of them when the index cannot say.
+    private func missing(_ files: [String]) -> [String] {
+        guard let context = database.managedObjectContext, let dataFolder = database.dataDirPath(),
+              let indexed = try? UnindexedFileRules.indexedPaths(in: context, dataFolder: dataFolder,
+                                                                 folderSize: Int(BrowserController.defaultFolderSizeForDB())) else { return files }
+        return UnindexedFileRules.unindexed(files, indexed: indexed)
+    }
+
     func rebuild(complete: Bool) {
         let thread = Thread.current
 
-        IndexRebuildsUnderWay.shared.begin()
-        defer { IndexRebuildsUnderWay.shared.end() }
+        let sqlFilePath: String = database.sqlFilePath
+        IndexRebuildsUnderWay.shared.begin(sqlFilePath)
+        defer { IndexRebuildsUnderWay.shared.end(sqlFilePath) }
         database.importFilesFromIncomingDirLock?.lock()
+        // An automatic cleanup under way ends first, and the next finds this index listed.
+        database.cleanLock?.lock()
+        database.cleanLock?.unlock()
 
+        // One that did not end, whose albums, notes and locks are not back yet.
+        let interrupted = InterruptedRebuild.read(besideIndexAt: sqlFilePath)
+        var underWay = resuming ? interrupted : nil
         var recoveryFolder: String? = nil
-        var savedAlbumsPath: String? = nil
+        // What puts the former index back, until the new one is open.
+        var putsFormerIndexBack: (() -> Void)? = nil
         var albumsLost = false
+        var marksLost = false
         var indexWasDamaged = false
         do {
             // Core Data, the database and the indexing may raise.
             try HorosObjCException.throwing({ RebuildStopped(exception: $0) }) {
-                if complete {
+                if resuming {
+                    recoveryFolder = interrupted?.folders(besideIndexAt: sqlFilePath).last
+                } else if complete {
                     var error: NSError? = nil
                     if indexIsOpen && !database.save(&error) {
                         throw RebuildStopped(exception: rebuildFailure(error))
@@ -266,8 +314,20 @@ final class DatabaseRebuildService: DatabaseRebuilding, @unchecked Sendable {
                             throw RebuildStopped(exception: rebuildFailure(error))
                         }
                     }
-                    savedAlbumsPath = DicomDatabaseObjC.appending(recoveryFolder, "Albums.plist")
-                    database.performBlockAndWait { database.saveAlbums(toPath: savedAlbumsPath) }
+                    let savedAlbumsPath = DicomDatabaseObjC.appending(recoveryFolder, "Albums.plist")
+                    // The index is still in its place: a rebuild whose albums cannot be written
+                    // stops here, with nothing lost. A damaged index may have none to give, and
+                    // that does not hold the way out of it.
+                    if indexIsOpen, let savedAlbumsPath {
+                        do {
+                            let saved = try CoreDataAlbumStore(database: database).exportAlbumsFile(toPath: savedAlbumsPath)
+                            albumsLost = indexWasDamaged && saved == 0
+                        } catch AlbumsFileError.albumsNotRead where indexWasDamaged {
+                            albumsLost = true
+                        } catch let albumsError {
+                            throw RebuildStopped(exception: rebuildFailure(albumsError as NSError))
+                        }
+                    }
 
                     // A rebuild started while the database opens its index (an
                     // upgrade that failed), or after an opening that left it closed,
@@ -275,40 +335,102 @@ final class DatabaseRebuildService: DatabaseRebuilding, @unchecked Sendable {
                     // verified copy instead, and when they cannot be, the default ones
                     // are created again and the person is told where the copy is. A
                     // damaged index has no copy, and is read where it is.
-                    if !indexIsOpen,
-                       let copy = indexWasDamaged ? database.sqlFilePath : DicomDatabaseObjC.appending(recoveryFolder, (database.sqlFilePath as NSString).lastPathComponent),
-                       DicomDatabaseObjC.fileExists(copy) {
+                    let unopenedIndex = indexIsOpen ? nil : [indexWasDamaged ? sqlFilePath : DicomDatabaseObjC.appending(recoveryFolder, (sqlFilePath as NSString).lastPathComponent)]
+                        .compactMap { $0 }.first(where: DicomDatabaseObjC.fileExists)
+                    if let copy = unopenedIndex {
                         if let albums = albumsFileEntries(ofIndexAtPath: copy, models: indexModels()) {
-                            if albums.count != 0, let savedAlbumsPath, !albums.write(toFile: savedAlbumsPath, atomically: true) {
-                                NSLog("--- albums could not be saved to %@", savedAlbumsPath as NSString)
-                                albumsLost = true
+                            if albums.count != 0, let savedAlbumsPath {
+                                do {
+                                    try AlbumsFileEntry.write(Array(albums), toFile: savedAlbumsPath)
+                                } catch let albumsError {
+                                    throw RebuildStopped(exception: rebuildFailure(albumsError as NSError))
+                                }
                             }
                         } else {
                             NSLog("--- the albums of %@ could not be read", copy as NSString)
                             albumsLost = true
                         }
-                    } else if indexWasDamaged, !DicomDatabaseObjC.fileExists(savedAlbumsPath) {
-                        albumsLost = true
+                    }
+
+                    // The notes and the locks of the studies, which only the index holds, and which document is the report of each.
+                    let savedMarksPath = DicomDatabaseObjC.appending(recoveryFolder, StudyMarks.fileName)
+                    var marks = StudyMarksStore.Reading()
+                    if let copy = unopenedIndex {
+                        marks = StudyMarksStore.marks(ofIndexAtPath: copy, models: indexModels())
+                    } else if indexIsOpen, let context = database.managedObjectContext {
+                        database.performBlockAndWait { marks = StudyMarksStore.marks(in: context) }
+                    }
+                    marksLost = !marks.isWhole
+                    if let savedMarksPath, !marks.marks.isEmpty {
+                        do {
+                            try StudyMarks.write(marks.marks, toFile: savedMarksPath)
+                        } catch let writeError {
+                            NSLog("--- the notes and locks could not be saved to %@: %@", savedMarksPath as NSString, writeError as NSError)
+                            marksLost = true
+                        }
+                    }
+
+                    // From here on the index in place is not whole until the last save, and
+                    // an opening after a process that ended before it has to know.
+                    let recovery = InterruptedRebuild.Recovery(folder: ((recoveryFolder ?? "") as NSString).lastPathComponent,
+                                                               hasIndex: !indexWasDamaged && (!indexIsOpen || indexHasStudies),
+                                                               lostAlbums: albumsLost, lostMarks: marksLost)
+                    let begun = InterruptedRebuild(recoveries: (interrupted?.recoveries ?? []) + [recovery], started: Date())
+                    try begun.write(besideIndexAt: sqlFilePath)
+                    underWay = begun
+                    let forgets = {
+                        if let interrupted {
+                            try? interrupted.write(besideIndexAt: sqlFilePath)
+                        } else {
+                            InterruptedRebuild.remove(besideIndexAt: sqlFilePath)
+                        }
                     }
 
                     thread.status = NSLocalizedString("Locking database...", comment: "")
                     let oldContext = database.managedObjectContext
-                    // What raises on the queue goes on outside it.
+                    let formerCoordinator = oldContext?.persistentStoreCoordinator
+                    let formerVersion = database.modelVersionFilePath().flatMap { FileManager.default.contents(atPath: $0) }
                     var indexStayed = false
-                    N2ManagedObjectContextPerformAndWait(oldContext) {
-                        database.managedObjectContext = nil
-                        if DicomDatabaseObjC.fileExists(database.sqlFilePath) {
-                            let retiredPath = DicomDatabaseObjC.appending(recoveryFolder, "RetiredDatabase.sql")!
-                            do {
-                                try FileManager.default.moveItem(atPath: database.sqlFilePath, toPath: retiredPath)
-                            } catch let moveError {
-                                error = moveError as NSError
-                                database.managedObjectContext = oldContext
-                                indexStayed = true
+                    // In the gate, after whoever writes in the index now: the next to
+                    // come in finds its coordinator retired. What raises goes on outside it.
+                    let raised = database.databaseWriterGate.withExclusiveWrite {
+                        HorosObjCException.caught {
+                            N2ManagedObjectContextPerformAndWait(oldContext) {
+                                database.managedObjectContext = nil
+                                let retiredPath = DicomDatabaseObjC.appending(recoveryFolder, "RetiredDatabase.sql")!
+                                if DicomDatabaseObjC.fileExists(sqlFilePath) {
+                                    do {
+                                        try FileManager.default.moveItem(atPath: sqlFilePath, toPath: retiredPath)
+                                    } catch let moveError {
+                                        error = moveError as NSError
+                                        database.managedObjectContext = oldContext
+                                        indexStayed = true
+                                        return
+                                    }
+                                }
+                                if let formerCoordinator { database.databaseWriterGate.retire(formerCoordinator) }
+                                putsFormerIndexBack = { [database] in
+                                    if DicomDatabaseObjC.fileExists(retiredPath) {
+                                        // The file in its place is the empty one that did not open.
+                                        try? FileManager.default.removeItem(atPath: sqlFilePath)
+                                        guard (try? FileManager.default.moveItem(atPath: retiredPath, toPath: sqlFilePath)) != nil else { return }
+                                        if let path = database.modelVersionFilePath(), let formerVersion {
+                                            try? formerVersion.write(to: URL(fileURLWithPath: path), options: .atomic)
+                                        }
+                                    }
+                                    database.managedObjectContext = oldContext
+                                    if let formerCoordinator { database.databaseWriterGate.reinstate(formerCoordinator) }
+                                    forgets()
+                                }
                             }
                         }
                     }
+                    if let raised {
+                        if putsFormerIndexBack == nil { forgets() }
+                        throw RebuildStopped(exception: raised)
+                    }
                     if indexStayed {
+                        forgets()
                         throw RebuildStopped(exception: rebuildFailure(error))
                     }
                     // The new index is made in the current model. Written only now,
@@ -321,8 +443,16 @@ final class DatabaseRebuildService: DatabaseRebuilding, @unchecked Sendable {
                     if database.managedObjectContext == nil {
                         throw RebuildStopped(exception: NSException(name: NSExceptionName("DatabaseRebuildFailure"), reason: NSLocalizedString("The reconstructed database index could not be opened.", comment: ""), userInfo: nil))
                     }
+                    // The main database keeps the former index open until this ends:
+                    // what is indexed from here on, the archive of a report among it,
+                    // goes to the new one.
+                    database.hasIndexOfItsOwn = true
+                    putsFormerIndexBack = nil
                 } else {
-                    _ = database.save(nil)
+                    var error: NSError?
+                    if !database.save(&error) {
+                        throw RebuildStopped(exception: rebuildFailure(error))
+                    }
                 }
 
                 // The index is rebuilt on the queue of the context it ends up with,
@@ -339,31 +469,86 @@ final class DatabaseRebuildService: DatabaseRebuilding, @unchecked Sendable {
 
                     NSLog("Start Rebuild")
 
-                    let files = database.dataDirPath().map {
+                    var files = database.dataDirPath().map {
                         RebuildScan.files(dataFolder: $0, roisFolder: database.roisDirPath(), contents: contentsOfDirectory)
                     } ?? []
+                    // The studies imported as links: only the former index says where their files are.
+                    var linked = LinkedFiles()
+                    if complete, let underWay, let dataFolder = database.dataDirPath() {
+                        linked = RebuildScan.linkedFiles(inRecoveryFolders: underWay.folders(besideIndexAt: sqlFilePath),
+                                                         indexName: (sqlFilePath as NSString).lastPathComponent,
+                                                         dataFolder: dataFolder, roisFolder: database.roisDirPath())
+                        files += linked.paths.filter(FileManager.default.isReadableFile(atPath:))
+                    }
+                    if resuming { files = missing(files) }
 
                     // ** Finish the rebuild
 
                     thread.status = String(format: NSLocalizedString("Adding %@...", comment: "rebuild database thread status: Adding %@ (%@ = '120 files')"), singularPluralCount(files.count, NSLocalizedString("file", comment: ""), NSLocalizedString("files", comment: "")))
 
-                    autoreleasepool { () -> Void in
-                        _ = processGraph.databaseIngest.index(files, preset: .rebuild, in: database)
+                    let committed = autoreleasepool {
+                        processGraph.databaseIngest.index(files, preset: .rebuild, in: database) != nil
+                    }
+                    let linkedLeftOut = !committed || linked.paths.isEmpty ? 0
+                        : RebuildScan.leftOut(of: linked.paths, indexed: IndexFileProbe.linkedFiles(ofIndexAtPath: sqlFilePath),
+                                              isReadable: FileManager.default.isReadableFile(atPath:))
+                    guard committed else {
+                        let message = thread.isCancelled
+                            ? NSLocalizedString("Cancelled", comment: "")
+                            : NSLocalizedString("The database index could not be saved. Check disk space and write access. Keep the original files.", comment: "")
+                        notSaved = RebuildStopped(exception: rebuildFailure(NSError(domain: "HorosDatabaseRebuild", code: 3,
+                                                                                     userInfo: [NSLocalizedDescriptionKey: message])))
+                        return
                     }
 
                     NSLog("End Rebuild")
 
                     var studiesThatLeft: [String] = []
+                    var filesGivenBack: [String] = []
                     if !complete {
-                        studiesThatLeft = removeWhatIsGone(thread)
+                        do {
+                            studiesThatLeft = try removeWhatIsGone(thread)
+                        } catch {
+                            notSaved = RebuildStopped(exception: rebuildFailure(error as NSError))
+                            return
+                        }
                     } else {
+                        // Those of a rebuild that did not end before this one too.
+                        let folders = underWay?.folders(besideIndexAt: sqlFilePath) ?? []
+                        let marksFiles = folders.map { ($0 as NSString).appendingPathComponent(StudyMarks.fileName) }.filter { DicomDatabaseObjC.fileExists($0) }
+                        // The last one first: its index had what was done since the ones before.
+                        for path in marksFiles.reversed() {
+                            if let marks = try? StudyMarks.read(fromFile: path) { DatabaseReportConsistency(database: database).attachReports(of: marks) }
+                        }
+                        // Every study is back, so a report file whose name does not say the study can be told to be of one alone.
+                        // The check of the reports below archives it.
+                        for case let study as DicomStudy in database.objects(forEntity: database.studyEntity()) ?? [] {
+                            DatabaseReportConsistency(database: database).attachExistingReport(to: study, archives: false)
+                        }
+                        albumsLost = albumsLost || underWay?.recoveries.contains(where: \.lostAlbums) == true
+                        marksLost = marksLost || underWay?.recoveries.contains(where: \.lostMarks) == true
                         //Restore albums
-                        if DicomDatabaseObjC.fileExists(savedAlbumsPath) {
-                            database.loadAlbums(fromPath: savedAlbumsPath)
-                            if let savedAlbumsPath { try? FileManager.default.removeItem(atPath: savedAlbumsPath) }
+                        for path in folders.map({ ($0 as NSString).appendingPathComponent("Albums.plist") }) where DicomDatabaseObjC.fileExists(path) {
+                            do {
+                                _ = try CoreDataAlbumStore(database: database).importAlbumsFile(atPath: path)
+                                filesGivenBack.append(path)
+                            } catch let albumsError {
+                                // The file stays in the recovery folder, which the person is told of.
+                                NSLog("--- the albums of %@ could not be brought back: %@", path as NSString, albumsError as NSError)
+                                albumsLost = true
+                            }
                         }
                         if albumsLost {
                             database.addDefaultAlbums()
+                        }
+                        // After the albums, which make a study of theirs that has no file.
+                        // The last one first here too: a study keeps the note it has.
+                        for path in marksFiles.reversed() {
+                            if let marks = try? StudyMarks.read(fromFile: path), StudyMarksStore.restore(marks, in: database).isEmpty {
+                                filesGivenBack.append(path)
+                            } else {
+                                marksLost = true
+                            }
                         }
                     }
 
@@ -372,6 +557,13 @@ final class DatabaseRebuildService: DatabaseRebuilding, @unchecked Sendable {
                         notSaved = RebuildStopped(exception: rebuildFailure(saveError))
                         return
                     }
+                    // The index is whole. The file that says it was not goes first: without
+                    // it nobody looks for the others.
+                    if complete { InterruptedRebuild.remove(besideIndexAt: sqlFilePath) }
+                    for path in filesGivenBack { try? FileManager.default.removeItem(atPath: path) }
+
+                    // With every study back and saved with its report, what is left in the reports folder of one that has another goes.
+                    if complete { DatabaseReportConsistency(database: database).retireLooseReports() }
 
                     // Their placeholders of series a node's rule left out go with them,
                     // once they left: a save that fails leaves them in the index.
@@ -382,18 +574,30 @@ final class DatabaseRebuildService: DatabaseRebuilding, @unchecked Sendable {
                     thread.status = NSLocalizedString("Checking reports consistency...", comment: "")
                     database.checkReportsConsistencyWithDICOMSR()
 
+                    var told: [String] = []
                     if albumsLost, let recoveryFolder {
-                        let description = String(format: NSLocalizedString("The albums of the former database index could not be read, and the default albums were created again. The former index is kept in: %@", comment: ""), recoveryFolder)
-                        present(NSError(domain: "HorosDatabaseRebuild", code: 2, userInfo: [NSLocalizedDescriptionKey: description]))
+                        told.append(String(format: NSLocalizedString("The albums of the former database index could not be read, and the default albums were created again. The former index is kept in: %@", comment: ""), recoveryFolder))
                     } else if indexWasDamaged, let recoveryFolder {
-                        let description = String(format: NSLocalizedString("The former database index was damaged, and the image files were indexed again. What only the index held, such as comments, stays in the former index, kept in: %@", comment: ""), recoveryFolder)
-                        present(NSError(domain: "HorosDatabaseRebuild", code: 2, userInfo: [NSLocalizedDescriptionKey: description]))
+                        told.append(String(format: NSLocalizedString("The former database index was damaged, and the image files were indexed again. What only the index held, such as comments, stays in the former index, kept in: %@", comment: ""), recoveryFolder))
+                    }
+                    if marksLost, let recoveryFolder {
+                        told.append(String(format: NSLocalizedString("The notes and locks of some studies could not be brought back. The former index, which has them, is kept in: %@", comment: ""), recoveryFolder))
+                    }
+                    if linkedLeftOut > 0, let recoveryFolder {
+                        told.append(String(format: NSLocalizedString("%1$ld linked file(s) could not be read and are not in the rebuilt index: their disk may not be connected, or they may have been moved. Import them again once they are within reach. The former index, which says where they were, is kept in: %2$@", comment: ""), linkedLeftOut, recoveryFolder))
+                    }
+                    if !linked.isWhole, let recoveryFolder {
+                        told.append(String(format: NSLocalizedString("The former index could not be read whole to find the linked files, which were not copied into the database. Those of studies missing from the list have to be imported again. The former index is kept in: %@", comment: ""), recoveryFolder))
+                    }
+                    if !told.isEmpty {
+                        present(NSError(domain: "HorosDatabaseRebuild", code: 2, userInfo: [NSLocalizedDescriptionKey: told.joined(separator: "\n\n")]))
                     }
                 }
                 if let notSaved { throw notSaved }
             }
         } catch {
             let e = (error as? RebuildStopped)?.exception ?? rebuildFailure(error as NSError)
+            putsFormerIndexBack?()
             DicomDatabaseObjC.log(e, stack: true, "-[DicomDatabase rebuild:]")
             let description: String
             switch RebuildStop(recoveryFolder: recoveryFolder, complete: complete) {
@@ -431,7 +635,7 @@ final class DatabaseRebuildService: DatabaseRebuilding, @unchecked Sendable {
     /// left without images and the studies left with nothing, on the queue of the
     /// context, and answers the UIDs of the studies that left. A study goes with
     /// the files it still has, so what still has any stays: see KeptIndexCleanup.
-    private func removeWhatIsGone(_ thread: Thread) -> [String] {
+    private func removeWhatIsGone(_ thread: Thread) throws -> [String] {
         thread.status = NSLocalizedString("Checking for missing files...", comment: "")
 
         // remove non-available images. An image whose record names the file of
@@ -439,16 +643,22 @@ final class DatabaseRebuildService: DatabaseRebuilding, @unchecked Sendable {
         // with the others.
         StrangerImageRecords.leaveTheFilesOfOthers(in: database)
         let dataFolderIsThere = database.dataDirPath().map { FileManager.default.fileExists(atPath: $0) } ?? false
-        for case let aFile as DicomImage in database.objects(forEntity: database.imageEntity()) ?? [] {
+        let request = NSFetchRequest<DicomImage>(entityName: "Image")
+        request.fetchBatchSize = 512
+        var readable = Set<String>()
+        for aFile in try database.managedObjectContext.fetch(request) {
             let path = aFile.completePath()
+            if let path, readable.contains(path) { continue }
             var fp: UnsafeMutablePointer<FILE>? = nil
             var openError = ENOENT
             if let path {
                 fp = fopen(path, "r")
                 openError = errno
             }
-            if let fp {
+            if let fp, let path {
                 fclose(fp)
+                if readable.count >= 4096 { readable.removeAll(keepingCapacity: true) }
+                readable.insert(path)
             } else if KeptIndexCleanup.fileIsGone(openError: openError,
                                                   volumeIsThere: path.flatMap { MissingFileReason.volumeOf(path: $0) }.map { FileManager.default.fileExists(atPath: $0) } ?? true,
                                                   inDatabaseFolder: aFile.inDatabaseFolder()?.boolValue ?? false,
@@ -478,7 +688,7 @@ final class DatabaseRebuildService: DatabaseRebuilding, @unchecked Sendable {
         thread.status = NSLocalizedString("Checking for empty studies...", comment: "")
         var studiesThatLeft: [String] = []
         for case let study as DicomStudy in database.objects(forEntity: database.studyEntity()) ?? [] {
-            database.checkForExistingReport(forStudy: study)
+            DatabaseReportConsistency(database: database).attachExistingReport(to: study, archives: false)
             let series = (study.series ?? []).compactMap { $0 as? DicomSeries }
             // The stored value: during a rebuild the browser has no database, and
             // reportURL answers nil for the path of a report inside this one.
@@ -525,12 +735,12 @@ final class DatabaseRebuildService: DatabaseRebuilding, @unchecked Sendable {
     /// one this thread let go is released there, once the pool of the gate has
     /// drained what this thread held of it.
     func rebuildSqlFile() {
-        IndexRebuildsUnderWay.shared.begin()
+        let sqlFilePath: String = database.sqlFilePath
+        IndexRebuildsUnderWay.shared.begin(sqlFilePath)
         saveOnTheThreadOfTheContext()
         database.importFilesFromIncomingDirLock?.lock()
 
         let raised = HorosObjCException.caught {
-            let sqlFilePath: String = database.sqlFilePath
             var givenBack: NSManagedObjectContext? = nil
             var replaced = false
             var letGo: NSManagedObjectContext? = nil
@@ -574,7 +784,7 @@ final class DatabaseRebuildService: DatabaseRebuilding, @unchecked Sendable {
         }
 
         database.importFilesFromIncomingDirLock?.unlock()
-        IndexRebuildsUnderWay.shared.end()
+        IndexRebuildsUnderWay.shared.end(sqlFilePath)
         if let raised { raised.raise() }
     }
 

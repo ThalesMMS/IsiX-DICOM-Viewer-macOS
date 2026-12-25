@@ -13,6 +13,38 @@ struct Unretained<T: AnyObject> {
     unowned(unsafe) var object: T?
 }
 
+/// CPRController and ViewerController share the SDK's inline image list
+/// layout. Each slot borrows its list from the viewer for one time point.
+extension IsiXViewerPixListStorage {
+    /// A slot kept as a pointer: emptying it must not reach an object that a
+    /// closing viewer has already released.
+    struct Slot {
+        fileprivate var pointer: UnsafeMutableRawPointer?
+        var object: NSMutableArray? {
+            get { pointer.map { Unmanaged<NSMutableArray>.fromOpaque($0).takeUnretainedValue() } }
+            set { pointer = newValue.map { Unmanaged.passUnretained($0).toOpaque() } }
+        }
+    }
+
+    var count: Int { MemoryLayout<IsiXViewerPixListStorage>.size / MemoryLayout<UnsafeMutableRawPointer?>.stride }
+    var indices: Range<Int> { 0..<count }
+
+    subscript(index: Int) -> Slot {
+        get {
+            precondition(indices.contains(index))
+            return Slot(pointer: withUnsafeBytes(of: self) {
+                $0.load(fromByteOffset: index * MemoryLayout<UnsafeMutableRawPointer?>.stride, as: UnsafeMutableRawPointer?.self)
+            })
+        }
+        set {
+            precondition(indices.contains(index))
+            withUnsafeMutableBytes(of: &self) {
+                $0.storeBytes(of: newValue.pointer, toByteOffset: index * MemoryLayout<UnsafeMutableRawPointer?>.stride, as: UnsafeMutableRawPointer?.self)
+            }
+        }
+    }
+}
+
 // The 3D MPR and the curved MPR keep the series of the 2D viewer that opened
 // them without retaining it: the images, the files and the volume of every
 // time point, and the first image. The viewer owns them and frees them as it

@@ -51,19 +51,47 @@ public final class WindowLevelText: NSObject {
         return max(abs(value), 1) * 1e-7
     }
 
-    /// The number in `text`, or `fallback` when there is no number in it.
+    /// The number in `text`, or `fallback` when there is no number in it. A
+    /// sheet that must know whether there is one gives `.nan` as the fallback.
+    ///
+    /// The digits of every script are read, as `-floatValue` read them: an
+    /// Arabic or a Hindi keyboard types its own, a Japanese one the full-width
+    /// forms.
     ///
     /// A decimal comma is accepted: the fields are written with a period, and a
     /// user in a comma-decimal locale typing one back would otherwise have had
     /// `-floatValue` read everything before it and drop the rest.
     @objc(valueFromString:fallback:)
     public static func value(from text: String, fallback: Double) -> Double {
-        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = asciiNumber(text).trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.contains("."), trimmed.contains(",") {
             trimmed = trimmed.replacingOccurrences(of: ",", with: ".")
         }
         guard let value = Double(trimmed), value.isFinite else { return fallback }
         return value
+    }
+
+    /// `text` with its decimal digits, signs and decimal separators in the
+    /// ASCII forms `Double` reads, without the marks that set the direction of
+    /// a sign in right-to-left text.
+    private static func asciiNumber(_ text: String) -> String {
+        var ascii = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            switch scalar {
+            case "\u{61C}", "\u{200E}", "\u{200F}": continue
+            case "\u{2212}", "\u{FF0D}": ascii.append("-")
+            case "\u{FF0B}": ascii.append("+")
+            case "\u{66B}", "\u{FF0E}": ascii.append(".")
+            case "\u{FF0C}": ascii.append(",")
+            default:
+                if scalar.properties.numericType == .decimal, let digit = scalar.properties.numericValue {
+                    ascii.append(contentsOf: String(Int(digit)).unicodeScalars)
+                } else {
+                    ascii.append(scalar)
+                }
+            }
+        }
+        return String(ascii)
     }
 
     /// A window width, which may be fractional but may not be zero.

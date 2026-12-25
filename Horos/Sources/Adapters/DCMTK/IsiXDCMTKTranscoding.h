@@ -27,6 +27,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (readonly, copy, nullable) NSString *modality;
 /// SOP Class UID (0008,0016) as ASCII; "" when absent, nil when it is not ASCII.
 @property (readonly, copy, nullable) NSString *SOPClassUID;
+/// Photometric Interpretation (0028,0004) as ASCII, without the padding; ""
+/// when absent, nil when it is not ASCII.
+@property (readonly, copy, nullable) NSString *photometricInterpretation;
 /// Rows (0028,0010) and Columns (0028,0011), nil when absent.
 @property (readonly, nullable) NSNumber *rows;
 @property (readonly, nullable) NSNumber *columns;
@@ -56,7 +59,8 @@ typedef NS_ENUM(NSInteger, IsiXDCMTKConversionOutcome) {
     IsiXDCMTKConversionOutcomeWritten,
     /// The pixels could not take the syntax; nothing was written.
     IsiXDCMTKConversionOutcomeCannotWrite,
-    /// The pixels took it, and saving the file failed.
+    /// The pixels took it, and saving the file failed, or the conversion
+    /// changed the SOP Instance UID and nothing was written.
     IsiXDCMTKConversionOutcomeSaveFailed,
 };
 

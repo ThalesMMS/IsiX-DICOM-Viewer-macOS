@@ -33,7 +33,9 @@ VIEWPORT = """
                       yFlipped: horos_yFlipped)
     }
 """
-extension = 'import Cocoa\nimport IsiXImaging\n\n@MainActor extension DCMView {\n' + VIEWPORT + method + '}\n'
+# A viewer of the series itself: one of images made from it keeps their windows (test-derived-viewer-window.py).
+VIEWER = 'enum ViewerImageViews { static func derivedWindows(in controller: Any?) -> DerivedSeriesWindows? { nil } }\n'
+extension = 'import Cocoa\nimport IsiXImaging\n\n' + VIEWER + '@MainActor extension DCMView {\n' + VIEWPORT + method + '}\n'
 store = root / 'Horos/Sources/ImagePresentationStore.swift'
 
 pix_source = class_text('DCMPix')
@@ -81,6 +83,8 @@ void _N2LogExceptionImpl(NSException *e, BOOL logStack, const char *pf);
 - (float) calibratedWindowLevelForStoredLevel:(float) level;
 @property BOOL displayInverted;
 @property float appliedWL, appliedWW;
+// The mask of a subtraction, whose window no image keeps: tests/test-subtraction-window.py.
+@property float *subtractedfImage;
 @property BOOL windowChanged;
 @property BOOL loaded;
 @property(retain) DicomImage *image;
@@ -95,6 +99,8 @@ void _N2LogExceptionImpl(NSException *e, BOOL logStack, const char *pf);
 @property BOOL scaledFit;
 @property(retain) DicomImage *shownImage;
 - (DicomImage *) imageObj;
+- (DicomSeries *) seriesObj;
+- (id) windowController;
 - (BOOL) isScaledFit;
 @end
 '''
@@ -130,6 +136,8 @@ STORAGE_METHODS
 
 @implementation DCMView
 - (DicomImage *) imageObj { return self.shownImage; }
+- (DicomSeries *) seriesObj { return nil; }
+- (id) windowController { return nil; }
 - (BOOL) isScaledFit { return self.scaledFit; }
 @end
 
@@ -254,13 +262,15 @@ browser = source_text('SelectionMarkedImages')
 block_start = browser.index('func openInViewer(')
 block = browser[block_start:browser.index('autoTiling', block_start)]
 copies = re.findall(r'if let value = (\w+)\.(\w+) \{ (\w+)\.(\w+) = value \}', block)
-assert len(copies) >= 7, 'the presentation copy loop was not found'
+assert len(copies) >= 5, 'the presentation copy loop was not found'
 for guarded, key, destination, written in copies:
     assert guarded == 'presentation' and destination == 'image' and key == written, (
         f'the {written} copy asks whether the destination image already has one, '
         'so an image with no presentation of its own is skipped')
-assert re.search(r'\} else if let value = presentation\.scale \{\s*image\.scale = value', block), (
-    'the scale copy asks whether the destination image already has one')
+# The pan and the zoom are copied as the viewer's view shows them (test-saved-framing.py runs it).
+for key, reading in (('xOffset', 'offset'), ('yOffset', 'offset'), ('scale', 'scale')):
+    assert re.search(r'if let value = presentation\.%s \{\s*image\.%s = NSNumber\(value: framing\.%s\(value\.floatValue' % (key, key, reading), block), (
+        f'the {key} copy asks whether the destination image already has one')
 
 with tempfile.TemporaryDirectory(prefix='horos-copy-settings-') as tmp:
     p = Path(tmp)

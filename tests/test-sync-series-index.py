@@ -181,7 +181,31 @@ else:
         if not re.search(r'\b%s\b' % mode, text):
             failures.append('sync: no longer handles %s' % mode)
 
+    # The two series of a fusion go by position whatever the mode, whichever window
+    # is in front; what they do is FusedPairSync's (IsiXImaging), tested there.
+    for rule in ('FusedPairSync.mode(SliceSyncSettings.mode,', 'FusedPairSync.movesReceiver(fusedPair?.receiver,',
+                 'fusedPair?.checkLayer()', '.takeOverlayAlong(baseMoved: moved, after: noteObject)',
+                 'ViewerFusedPair.settle(self, moved: moved, after: noteObject)'):
+        if rule not in text:
+            failures.append('sync: does not ask %s for the series of a fusion' % rule.split('(')[0])
+    # One series can be drawn over two: only what the pair decides calls it back to one of them.
+    if 'blendingView.hearSync(' in text:
+        failures.append('sync: calls the fused series back to an image that did not place it')
+    fused_pair = (root / 'Horos/Sources/ViewerFusedPair.swift').read_text(encoding='utf-8')
+    for rule in ('FusedPairSync.takesOverlayAlong(baseMoved: baseMoved, senderPlacesOverlay: senderPlacesOverlay)',
+                 'FusedPairSync.returnsToBase(moved: moved, bases: bases.count)'):
+        if rule not in fused_pair:
+            failures.append('ViewerFusedPair: does not ask %s' % rule.split('(')[0])
+
 header = (root / 'Horos/Sources/DCMView.h').read_bytes().decode('latin1')
+if 'ViewerAnatomicalSync.session(receiver)?.move' not in text:
+    failures.append('a scoped CT pair must handle the message before the index modes')
+pair = source_text('ViewerAnatomicalSync')
+if 'SliceSyncSettings.mode =' in pair or '.setSyncro(' in pair or '.setRegistration(' in pair:
+    failures.append('a temporary CT level match must not change the global mode or a rigid registration')
+if not all(rule in pair for rule in ('a.identity.comparable(to:', 'CTViewerIdentity(viewer) == identity',
+                                     'registration.hasDecision(for:', 'forward ? alignment.forward : alignment.reverse')):
+    failures.append('the anatomical sync lost one of its identity, phase, registration or direction checks')
 if 'syncroOFF = 0, syncroABS = 1, syncroREL = 2, syncroLOC = 3, syncroRatio = 4' not in header:
     failures.append('the syncro modes changed; the rule above names them by their old meaning')
 

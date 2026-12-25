@@ -33,6 +33,42 @@ struct BrushROIOperationsTests {
         #expect(BrushROIOperations.mergePlan(isBrush: []) == nil)
     }
 
+    /// The bytes of a mask drawn with characters: a dot is empty.
+    private func mask(_ rows: String...) -> (bytes: [UInt8], width: Int, height: Int) {
+        (rows.joined().map { $0 == "." ? 0 : 255 }, rows[0].count, rows.count)
+    }
+
+    @Test func theRegionsOfAMaskComeLargestFirst() {
+        let m = mask("##...#",
+                     "#...##",
+                     "...###",
+                     "##....")
+        let regions = BrushROIOperations.regions(of: m.bytes, width: m.width, height: m.height)
+        #expect(regions.map { $0.sorted() } == [[5, 10, 11, 15, 16, 17], [0, 1, 6], [18, 19]])
+        #expect(BrushROIOperations.regions(of: mask("###", "#.#", "###").bytes, width: 3, height: 3).map(\.count) == [8])
+        #expect(BrushROIOperations.regions(of: mask("...").bytes, width: 3, height: 1).isEmpty)
+        #expect(BrushROIOperations.regions(of: nil, width: 3, height: 3).isEmpty)
+    }
+
+    @Test func pixelsThatTouchAtACornerAreTwoRegions() {
+        let m = mask("##..",
+                     "##..",
+                     "..#.")
+        #expect(BrushROIOperations.regions(of: m.bytes, width: m.width, height: m.height).map(\.count) == [4, 1])
+    }
+
+    @Test func aHoleIsEmptyPixelsTheMaskSurrounds() {
+        func hasHole(_ m: (bytes: [UInt8], width: Int, height: Int)) -> Bool {
+            BrushROIOperations.hasHole(in: m.bytes, width: m.width, height: m.height)
+        }
+        #expect(hasHole(mask("###", "#.#", "###")))
+        #expect(!hasHole(mask("###", "#.#", "#.#")))
+        // The corner left open by two pixels that only touch there.
+        #expect(!hasHole(mask("##.", "#.#", "###")))
+        #expect(!hasHole(mask("#.#", "...", "#.#")))
+        #expect(!BrushROIOperations.hasHole(in: nil, width: 3, height: 3))
+    }
+
     @Test func thePolygonIsSpreadAlongTheContourMovedByTheMaskCorner() {
         let square = [CGPoint(x: 0, y: 0), CGPoint(x: 2, y: 0), CGPoint(x: 2, y: 2), CGPoint(x: 0, y: 2)]
         let points = BrushROIOperations.polygonPoints(contour: square, maskCorner: (10, 20), numPoints: 8)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """License texts, credits and bundle notices stay complete and are not a blind origin replace."""
 from pathlib import Path
+import html
 import hashlib
 import importlib.util
 import subprocess
@@ -91,6 +92,9 @@ for gone in ('FeedbackReporter', 'Horos/FeedbackReporter', 'Horos/Scripts/Feedba
 if 'FeedbackReporter' in (root / 'Horos.xcodeproj/project.pbxproj').read_text(errors='replace'):
     fail('the project still builds FeedbackReporter')
 provenance = json.loads((root / 'Binaries/Splash/ThirdParty/Provenance.json').read_text())
+rendered = (root / 'Binaries/Splash/ThirdParty/Rendered/Provenance.json.html').read_text(encoding='utf-8')
+if json.loads(html.unescape(rendered[rendered.index('<pre>') + 5:rendered.index('</pre>')])) != provenance:
+    fail('the rendered copy of Provenance.json is not that of the file')
 ids = set()
 for component in provenance['components']:
     ids.add(component['id'])
@@ -111,6 +115,44 @@ for component in provenance['components']:
                     content = archive.read(member)
                     if len(content) != expected['size'] or hashlib.sha256(content).hexdigest() != expected['sha256']:
                         fail('archive member content mismatch: ' + name + '/' + member)
+plugin_entries = [component for component in provenance['components'] if component['id'] == 'isix-plugins']
+if len(plugin_entries) != 1:
+    fail('expected one provenance record for the incorporated plugins')
+plugins = plugin_entries[0]
+plugin_license = 'Binaries/Splash/ThirdParty/IsiXPlugins/LICENSE.txt'
+plugin_author = 'Copyright (c) 2026 Oleksandr Berezovskyi'
+plugin_sha = '89165dbf638d9eb0d69e56fe1c58c7f8e54f5f82987a4274c590e7d779d99269'
+if plugins['license'] != 'MIT' or plugins['copyright'] != plugin_author or plugin_author not in notice:
+    fail('the original MIT grant and plugin author must be credited')
+if plugins['revision'] != '84b89815c8a5a4e1632913d9dee4f88a24a9d800' or plugins['revision'] not in notice or \
+        plugins['evaluation']['revision'] != '737ce365261cd9f08aa151a65bf25e535ab0effe':
+    fail('the upstream revision and the local evaluation copy need separate provenance')
+if plugins['notice'] != 'IsiXPlugins/LICENSE.txt' or plugin_license not in notice or \
+        plugins['files'].get(plugin_license) != {'size': 1078, 'sha256': plugin_sha}:
+    fail('the preserved MIT notice must match the reviewed upstream license byte for byte')
+fixes = {
+    'DicomFix': '4f3c77b201bea92cdc9d028452653a40b53f6944',
+    'MSK Measure': '7c2ce402c26e35b6eaca7cb44c98bbbd9a5eb221',
+    'CaseAnon': plugins['evaluation']['revision'],
+    'CineRender': '3a7e918fc6c009fbeac3af4005469bfffa049f46',
+    'PerfMap': 'b437828f92475e5644e82fd355801d8eef9d8f18',
+}
+if sorted(item['component'] for item in plugins['adaptations']) != sorted(fixes):
+    fail('the native plugin credit inventory has changed')
+if any(private in json.dumps(plugins).lower() for private in ('/users/', '/volumes/', 'work' + 'bench')):
+    fail('the distributed plugin record refers to a local checkout')
+for item in plugins['adaptations']:
+    if item.get('local_fix') != fixes[item['component']]:
+        fail('the evaluated revision is missing or changed for ' + item['component'])
+    if not item['source'] or not item['scope'] or not item['destinations'] or item['component'] not in notice:
+        fail('missing source, native adaptation or credit for ' + item['component'])
+    for name in item['source'] + item['destinations']:
+        if Path(name).is_absolute() or '..' in Path(name).parts:
+            fail('plugin provenance paths must be relative to the source tree: ' + name)
+    for destination in item['destinations']:
+        if not (root / destination).is_file():
+            fail('missing native adaptation of ' + item['component'] + ': ' + destination)
+
 selected_data = next(component for component in provenance['components']
                      if component['id'] == 'selected-anonymization-data')
 if selected_data['version'] != '3.2.11' or selected_data['license'] != 'BSD-3-Clause' or \
@@ -212,9 +254,9 @@ if (root / 'Horos/Sources/DICOM-Swift').exists():
 import json
 package_lock = json.loads((root / 'Horos.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved').read_text())
 client_pin = next(pin for pin in package_lock['pins'] if pin['identity'] == 'dicom-swift')
-if client_pin['location'] != 'https://github.com/ThalesMMS/DICOM-Swift.git' or client_pin['state']['version'] != '4.2.0':
+if client_pin['location'] != 'https://github.com/ThalesMMS/DICOM-Swift.git' or client_pin['state']['version'] != '5.0.0':
     fail('the public client pin is not the approved exact release')
-if client_pin['state']['revision'] != 'e1eeac89d56b4f61183ff94ca7ac4a35d21bd96e':
+if client_pin['state']['revision'] != 'a087f006f1c63f8a2444cb2627d3c16f521721d2':
     fail('the public client revision differs from the selected release')
 client_family = next(component for component in provenance['components'] if component['id'] == 'dicom-swift')
 if client_family['selected_pin'] != client_pin:
@@ -268,7 +310,7 @@ for bundled, original in nio['package_notice_files'].items():
 public_provenance = json.loads((root / 'Binaries/Splash/ThirdParty/DICOMSwift/DistributionProvenance.json').read_text())
 materials = {item['id']: item for item in public_provenance['materials']}
 dictionary_origins = {item['id'] for item in public_provenance['embeddedOrigins']
-                      if any(path.startswith('Sources/DicomData/') for path in item.get('destinationPatterns', []))}
+                      if any(path.startswith('Sources/DicomData/Resources/') for path in item.get('destinationPatterns', []))}
 if set(client_family['dictionary_origin_ids']) != dictionary_origins:
     fail('generated dictionary data lost its separate original origins')
 for identifier, bundled in {
@@ -282,6 +324,19 @@ for identifier, bundled in {
 # DicomJPEGXLCodec compiles the vendored JPEG XL core: every origin of that core
 # is named, and each of its materials ships byte for byte with the app.
 third_party_index = (root / 'Binaries/Splash/ThirdParty/licenses.html').read_text(encoding='utf-8')
+# The sources of the linked modules that are ports of another project name it, and its license ships byte for byte.
+linked_sources = tuple(f'Sources/{product}/' for product in client_family['direct_products'] + client_family['transitive_products'])
+port_origins = [item for item in public_provenance['embeddedOrigins'] if item['id'] not in dictionary_origins
+                and any(path.startswith(linked_sources) for path in item.get('destinationPatterns', []))]
+if set(client_family['port_origin_ids']) != {item['id'] for item in port_origins}:
+    fail('the ports in the linked modules lost one of their original origins')
+for identifier in sorted({material for item in port_origins for material in item['materials']}):
+    bundled = materials[identifier]['path'].removeprefix('ThirdPartyLicenses/')
+    path = root / 'Binaries/Splash/ThirdParty/DICOMSwift' / bundled
+    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != materials[identifier]['sha256']:
+        fail('the license of a port is missing or differs from its provenance: ' + identifier)
+    if 'href="DICOMSwift/' + bundled + '"' not in third_party_index:
+        fail('the license of a port has no link in the third-party index: ' + identifier)
 codec_origins = [item for item in public_provenance['embeddedOrigins']
                  if any(path.startswith('Sources/DicomJPEGXL/') for path in item.get('destinationPatterns', []))]
 if 'DicomJPEGXLCodec' in client_family['direct_products']:
@@ -313,6 +368,15 @@ for needed in ["fork", "horos", "osirix", "donor", "dcmtk", "itk", "vtk",
     precondition(ids.contains(needed), "missing \(needed)")
 }
 precondition(!ids.contains("feedback-reporter"), "the removed FeedbackReporter is listed")
+
+let plugins = components.first { $0.identifier == "isix-plugins" }!
+precondition(plugins.incorporated && plugins.license == "MIT" && plugins.origin == "adapted-source")
+precondition(plugins.sourcePath == "Binaries/Splash/ThirdParty/IsiXPlugins/LICENSE.txt")
+for name in ["Oleksandr Berezovskyi", "DicomFix", "MSK Measure", "CaseAnon", "CineRender", "PerfMap"] {
+    precondition(plugins.name.contains(name) && LicenseAttribution.aboutCreditsHTML().contains(name))
+}
+precondition(LicenseAttribution.requiredThirdPartyResourceNames.contains("IsiXPlugins/LICENSE.txt"))
+precondition(LicenseAttribution.requiredThirdPartyResourceNames.contains("Rendered/IsiXPlugins/LICENSE.txt.html"))
 
 let split = components.first { $0.identifier == "kfsplitview" }!
 precondition(split.origin == "independent-implementation" && split.incorporated)
@@ -353,7 +417,7 @@ let dicomSwift = components.first { $0.identifier == "dicom-swift" }!
 precondition(dicomSwift.license == "Apache-2.0" && dicomSwift.incorporated)
 precondition(dicomSwift.sourcePath == "Binaries/Splash/DICOM-Swift-LICENSE.txt")
 precondition(dicomSwift.origin == "remote-package")
-precondition(dicomSwift.distributionNote.contains("4.2.0") && dicomSwift.distributionNote.contains("e1eeac89d56b4f61183ff94ca7ac4a35d21bd96e"))
+precondition(dicomSwift.distributionNote.contains("5.0.0") && dicomSwift.distributionNote.contains("a087f006f1c63f8a2444cb2627d3c16f521721d2"))
 precondition(!dicomSwift.distributionNote.contains("Horos/Sources/DICOM-Swift"))
 
 let nio = components.first { $0.identifier == "swift-nio" }!

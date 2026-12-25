@@ -91,10 +91,13 @@ public enum IsiXROIKind: Hashable, Sendable {
     case polyline
     case angle
     case text
-    /// A painted mask. A plugin creates one from an `IsiXROIMask`
-    /// (`IsiXROIDraft(mask:)`); its mask is not read back.
+    /// A painted mask. Create one with `IsiXROIDraft(mask:)` and request a
+    /// copy of its pixels with `IsiXViewer.brushMask(of:)` on supported hosts.
     case brush
     case other
+    /// A closed outline drawn freehand. Read only: a plugin neither creates
+    /// one nor gives it points. Applications before this case say `other`.
+    case pencil
 }
 
 /// The colour of a ROI: red, green and blue, each from 0 to 1. The
@@ -454,14 +457,15 @@ public struct IsiXROIStatistics: Hashable, Sendable {
 /// are the image's, as `IsiXROIStatistics` measures them, and the deviation is
 /// the sample deviation (n - 1). With no voxel every value is zero.
 public struct IsiXVolumeStatistics: Hashable, Sendable {
-    /// The voxels inside the region.
+    /// The voxels inside the region that have a value: all of them, unless the
+    /// file maps the pixels of a ROI to physical values and leaves some out.
     public var voxelCount: Int
     public var mean: Double
     public var standardDeviation: Double
     public var minimum: Double
     public var maximum: Double
     public var sum: Double
-    /// The volume of the region in mm³: on each image, its voxels times the
+    /// The volume of the whole region in mm³: on each image, its voxels times the
     /// pixel spacing, times the slice spacing of the phase
     /// (`IsiXVolume.sliceSpacing`).
     public var volume: Double

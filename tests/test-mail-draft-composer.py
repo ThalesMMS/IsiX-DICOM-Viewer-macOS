@@ -185,6 +185,15 @@ releaseSlowCheck.signal()
     }
     preconditionFailure("asynchronous Mail composition did not complete")
 }
+/// Whether the main queue and the main actor are served while a loop runs from here, as an alert's does.
+@MainActor func mainQueueIsServed() -> Bool {
+    var block = false, task = false
+    DispatchQueue.main.async { block = true }
+    Task { @MainActor in task = true }
+    let end = Date(timeIntervalSinceNow: 1)
+    while !(block && task) && Date() < end { RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01)) }
+    return block && task
+}
 var asynchronousTestsFinished = false
 Task { @MainActor in
     let started = DispatchSemaphore(value: 0)
@@ -197,6 +206,7 @@ Task { @MainActor in
         return -1743
     }) { error in
         precondition(Thread.isMainThread && error?.contains("denied") == true)
+        precondition(mainQueueIsServed(), "an alert about the refusal would hold the main queue")
         calls += 1; completed = true
     }
     DispatchQueue.main.async { heartbeat = true }
@@ -273,7 +283,7 @@ while !asynchronousTestsFinished && Date() < deadline {
     RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.005))
 }
 precondition(asynchronousTestsFinished)
-fputs("PASS: localized subjects, export folder removed after the draft and after an error, leftovers swept, recipient-free handler, errors, off-main consent, responsive main queue, duplicate guard, refusal/retry, bounded legacy check and expired attachments\n", stdout)
+fputs("PASS: localized subjects, export folder removed after the draft and after an error, leftovers swept, recipient-free handler, errors, off-main consent, main queue responsive during the consent and an alert, duplicate guard, refusal/retry, bounded legacy check and expired attachments\n", stdout)
 '''
 
 denied_script = '''
@@ -300,7 +310,7 @@ with tempfile.TemporaryDirectory(prefix='horos-mail-composer-') as folder:
     subprocess.run(['osacompile', '-o', str(path / 'timeout.scpt'), str(path / 'timeout.applescript')], check=True)
     compiled = subprocess.run(
         ['xcrun', '--sdk', 'macosx', 'swiftc', '-sanitize=address',
-         str(root / 'Horos/Sources/MailDraftComposer.swift'), str(path / 'main.swift'),
+         str(root / 'Horos/Sources/MailDraftComposer.swift'), str(root / 'Horos/Sources/MainActorCallbacks.swift'), str(path / 'main.swift'),
          '-o', str(path / 'test')],
         capture_output=True, text=True)
     if compiled.returncode != 0:

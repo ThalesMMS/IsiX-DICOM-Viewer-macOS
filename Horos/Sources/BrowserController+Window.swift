@@ -124,8 +124,6 @@ extension BrowserController {
         // The nib's views: messages to a missing outlet did nothing.
         if let split = horos_splitAlbums { DatabaseBrowserLayout.prepareSidebar(split) }
         DatabaseBrowserLayout.prepareColumns(drawer: horos_splitDrawer, comparative: horos_splitComparative)
-        if let view = horos_timeIntervalView { DatabaseBrowserLayout.prepareFilterView(view) }
-        if let view = horos_modalityFilterView { DatabaseBrowserLayout.prepareFilterView(view) }
         if let view = horos_searchView { DatabaseBrowserLayout.prepareSearchView(view) }
 
         saveLoadAlbumsSortDescriptors()
@@ -237,7 +235,7 @@ extension BrowserController {
         horos_toolbar?.isVisible = true
         // Toolbar attachment changes the frame to preserve content height. Restore
         // the saved outer frame only after the toolbar is installed and visible.
-        if let window { DatabaseWindowPlacement.restore(window, savedFrame: savedFrame) }
+        if let window { PreferencesSource.process.processGraph.databaseWindowKeeper.start(window, savedFrame: savedFrame) }
         // NSMenu for DatabaseOutline
         let menu = NSMenu(title: "")
         menu.delegate = self
@@ -304,7 +302,7 @@ extension BrowserController {
         horos_splitDrawer?.restoreDefault("SplitDrawer")
         horos_splitAlbums?.restoreDefault("SplitAlbums")
         if let split = horos_splitAlbums { DatabaseBrowserLayout.layoutSidebar(split) }
-        horos_splitViewHorz?.restoreDefault("SplitHorz2")
+        DatabaseBrowserLayout.restoreStudyList(in: horos_splitViewHorz)
         horos_splitComparative?.restoreDefault("SplitComparative")
         horos_splitViewVert?.restoreDefault("SplitVert2")
 
@@ -425,6 +423,7 @@ extension BrowserController {
             savedFrame = horos_databaseWindowedFrame
         }
         defaults.set(NSStringFromRect(savedFrame), forKey: "DBWindowFrame")
+        PreferencesSource.process.processGraph.databaseWindowKeeper.save(frame: savedFrame)
 
         NSLog("browserPrepareForClose")
 
@@ -440,15 +439,13 @@ extension BrowserController {
         waitForRunningProcesses()
 
         _ = horos_databaseIvar?.save(nil)
-
         self.database = nil
 
         horos_splitViewVert?.saveDefault("SplitVert2")
-        horos_splitViewHorz?.saveDefault("SplitHorz2")
+        DatabaseBrowserLayout.saveStudyList(in: horos_splitViewHorz)
         horos_splitAlbums?.saveDefault("SplitAlbums")
         horos_splitComparative?.saveDefault("SplitComparative")
         horos_splitDrawer?.saveDefault("SplitDrawer")
-
         defaults.set(isSubviewHidden(horos_splitDrawer, at: 0), forKey: "SplitDrawerHidden")
 
         // The history above the thumbnails, or on the right of them.
@@ -473,9 +470,10 @@ extension BrowserController {
 
     @objc(shouldTerminateCallback:)
     func shouldTerminateCallback(_ timer: Timer!) {
-        if (ThreadsManager.default()?.threadsCount() ?? 0) == 0 {
-            NSApplication.shared.stopModal(withCode: NSApplication.ModalResponse(rawValue: Int(HorosAlertAlternateResponse)))
-        }
+        guard let expected = timer?.userInfo as? ObjectIdentifier,
+              let current = NSApplication.shared.modalWindow, ObjectIdentifier(current) == expected,
+              (ThreadsManager.default()?.threadsCount() ?? 0) == 0 else { return }
+        NSApplication.shared.stopModal(withCode: .alertSecondButtonReturn)
     }
 
     @objc(shouldTerminate:)
@@ -499,8 +497,7 @@ extension BrowserController {
 
     @objc(showDatabase:)
     @IBAction func showDatabase(_ sender: Any!) {
-        if let window { DatabaseWindowPlacement.restore(window, savedFrame: window.frame) }
-        if window?.isMiniaturized ?? false { window?.deminiaturize(sender) }
+        PreferencesSource.process.processGraph.databaseWindowKeeper.placeForShowing()
         NSApp.activate(ignoringOtherApps: true)
 
         window?.makeKeyAndOrderFront(sender)

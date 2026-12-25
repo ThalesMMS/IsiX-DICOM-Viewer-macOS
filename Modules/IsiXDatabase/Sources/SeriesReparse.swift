@@ -13,17 +13,20 @@ import Foundation
 
 /// "Reparse in 3D" and "Reparse in 4D" of the sub-series sheet, as written to
 /// the database: one new series of the study per group of images, the images
-/// moved into it, and the series they came from deleted.
+/// moved into it, and the series they came from deleted once it is empty.
 public enum SeriesReparse {
 
     /// Writes the reparse of `groups` in `context`, which the caller has
     /// entered. Each group becomes a series with the values of the original
     /// series (the series of `image`, an image of the series reparsed), its
     /// instance UID followed by RP-1, RP-2…, in the original's study; its
-    /// images move into it, and the original series, then empty, is deleted.
-    /// The database keeps the same images. Nothing is written when `image` has
-    /// no series. Returns the new series, in the order of the groups. Not
-    /// saved.
+    /// images move into it. The original series is deleted only when that left
+    /// it empty: deleting a series deletes its images and their files, so one
+    /// with images in no group (groups that do not cover it, or images imported
+    /// since they were made) stays with those, its count and thumbnail to be
+    /// made again. The database keeps the same images. Nothing is written when
+    /// `image` has no series. Returns the new series, in the order of the
+    /// groups. Not saved.
     @discardableResult
     public static func write(groups: [[NSManagedObject]], seriesOf image: NSManagedObject?, in context: NSManagedObjectContext) -> [NSManagedObject] {
         // The relationship of an image to its series is `series`. An image
@@ -37,11 +40,9 @@ public enum SeriesReparse {
         for (index, group) in groups.enumerated() {
             let newSeries = NSEntityDescription.insertNewObject(forEntityName: "Series", into: context)
             for name in seriesAttributes {
-                let value: Any?
+                var value = originalSeries.value(forKey: name)
                 if name == "seriesInstanceUID" {
-                    value = (originalSeries.value(forKey: name) as? NSString)?.appendingFormat("RP-%d", Int32(index + 1))
-                } else {
-                    value = originalSeries.value(forKey: name)
+                    value = (value as? NSString)?.appendingFormat("RP-%d", Int32(index + 1))
                 }
                 if let value { newSeries.setValue(value, forKey: name) }
             }
@@ -54,11 +55,20 @@ public enum SeriesReparse {
             for image in group {
                 image.setValue(newSeries, forKey: "series")
             }
-            newSeries.setValue(NSNumber(value: 0), forKey: "numberOfImages")
-            newSeries.setValue(nil, forKey: "thumbnail")
+            forgetCountAndThumbnail(of: newSeries)
             created.append(newSeries)
         }
-        context.delete(originalSeries)
+        if let left = originalSeries.value(forKey: "images") as? NSSet, left.count == 0 {
+            context.delete(originalSeries)
+        } else {
+            forgetCountAndThumbnail(of: originalSeries)
+        }
         return created
+    }
+
+    /// The series counts its images and makes its thumbnail when next asked.
+    private static func forgetCountAndThumbnail(of series: NSManagedObject) {
+        series.setValue(NSNumber(value: 0), forKey: "numberOfImages")
+        series.setValue(nil, forKey: "thumbnail")
     }
 }

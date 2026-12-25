@@ -10,6 +10,9 @@ client's own sources:
   not) gets another session and connection;
 - a retrieve cancelled while another request of the same node runs cancels
   only itself: the other completes, and the session is used again after;
+- with sixteen transfers of 5 s under way, as many as a node may be given,
+  four searches with a 2 s timeout are answered, in the same session, without
+  waiting for a transfer to end;
 - a query that keeps receiving bytes past its timeout still ends at it (the
   deadline is the request's, not the shared session's);
 - a session without requests ends after its idle lifetime, when nodes are
@@ -35,6 +38,7 @@ from local_http import ThreadingLocalHTTPServer
 root = Path(__file__).resolve().parents[1]
 BOUNDARY = 'reuse1137'
 connections = {}
+transfers = {'now': 0, 'most': 0}
 lock = threading.Lock()
 
 
@@ -78,6 +82,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 pass
             self.close_connection = True
             return
+        if wado and scenario == 'full':
+            # A transfer that goes on for 5 s, never idle for the client's timeout.
+            body = (f'--{BOUNDARY}\r\nContent-Type: application/dicom\r\n\r\n'.encode() + part10('2.25.1137.1')
+                    + f'\r\n--{BOUNDARY}--\r\n'.encode())
+            with lock:
+                transfers['now'] += 1
+                transfers['most'] = max(transfers['most'], transfers['now'])
+            self.send_response(200)
+            self.send_header('Content-Type', f'multipart/related; type="application/dicom"; boundary={BOUNDARY}')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            try:
+                for n in range(20):
+                    self.wfile.write(body[n:n + 1] if n < 19 else body[19:])
+                    self.wfile.flush()
+                    time.sleep(0.25)
+            except OSError:
+                pass
+            with lock:
+                transfers['now'] -= 1
+            return
         if wado:
             if scenario == 'slow':
                 time.sleep(3)
@@ -101,6 +126,7 @@ source = r'''
 import Foundation
 import DicomWebClient
 import DicomData
+import IsiXDICOMNetwork
 
 let folders=[ProcessInfo.processInfo.environment["TMPDIR"]!,NSTemporaryDirectory()]
 func spools()->Set<String> {
@@ -178,6 +204,32 @@ func check(_ ok:Bool,_ what:String){ if !ok {print("FAIL: \(what)");failed=true}
      check(DICOMwebClient.errorKind(for:error as NSError) == .timeout && seconds<4,"the request's own deadline: \(error)")
     }
 
+    // As many transfers as a node may be given, over HTTP/1.1: the searches
+    // that list the study beside them do not wait for one to end.
+    let full=DICOMwebSessionPool(), most=DICOMwebNodeRecord.highestMaximumRequests
+    let transfers=DispatchGroup(), arrived=NSLock()
+    nonisolated(unsafe) var complete=0
+    let transferring=Date()
+    for n in 0..<most {
+     let c=try client("full",timeout:2,in:full), folder=work+"/staged-full-\(n)"
+     transfers.enter()
+     Thread.detachNewThread {
+      if let files=try? c.retrieve(path:"studies/2.25.1137",stagingDirectory:folder,cancelled:{false}), files.count==1 { arrived.withLock{complete+=1} }
+      try? FileManager.default.removeItem(atPath:folder)
+      transfers.leave()
+     }
+    }
+    Thread.sleep(forTimeInterval:1)
+    let listing=try client("full",timeout:2,in:full)
+    do {
+     for _ in 0..<4 { _ = try listing.query(path:"studies",parameters:[:]) }
+     let seconds=Date().timeIntervalSince(transferring)
+     print(String(format:"four searches answered %.1f s after %d transfers of 5 s began",seconds,most))
+     check(seconds<4,"the searches did not wait for a transfer to end")
+    } catch { check(false,"a search beside \(most) transfers failed: \(error)") }
+    check(transfers.wait(timeout:.now()+30) == .success && complete==most,"every transfer ended whole: \(complete) of \(most)")
+    check(full.created==1,"the searches and the transfers share the node's session")
+
     // Idle sessions end: after their lifetime, when nodes are saved, beyond the limit.
     let short=DICOMwebSessionPool(); short.idleLifetime=0.3
     _ = try client("idle",in:short).query(path:"studies",parameters:[:])
@@ -221,6 +273,7 @@ with tempfile.TemporaryDirectory(prefix='horos-session-reuse-') as tmp:
     flags = swift_flags(p)
     subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-suppress-warnings', *sources, str(p / 'check.swift'),
                     *flags, '-o', str(p / 'check')], check=True)
+    ThreadingLocalHTTPServer.request_queue_size = 64  # sixteen connections at once
     server = ThreadingLocalHTTPServer(('127.0.0.1', 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     run = subprocess.run([str(p / 'check'), f'http://127.0.0.1:{server.server_port}', str(p / 'work')],
@@ -233,6 +286,8 @@ with tempfile.TemporaryDirectory(prefix='horos-session-reuse-') as tmp:
         print('connections seen by the node:', {k: len(v) for k, v in sorted(connections.items())})
         if len(connections.get('reuse', ())) != 2:
             failures.append('the node saw one connection per configuration of "reuse" (two configurations)')
+        if transfers['most'] != 16:
+            failures.append(f"the node was sent {transfers['most']} transfers at once, not the 16 of its limit")
 
 for failure in failures:
     print('FAIL:', failure)

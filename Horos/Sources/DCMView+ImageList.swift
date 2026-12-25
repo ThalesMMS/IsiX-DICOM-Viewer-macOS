@@ -76,9 +76,7 @@ extension DCMView {
             }
 
             var state = self.windowLevelState
-            state.mirror(level: curDCM.wl, width: curDCM.ww, suvConverted: curDCM.suvConverted) {
-                self.is2DViewer() ? (viewerMessages(self.windowController())?.viewerFactorPET2SUV() ?? 0) : 1
-            }
+            state.mirror(level: curDCM.wl, width: curDCM.ww, suvConverted: curDCM.suvConverted) { self.windowSUVFactor() }
             self.windowLevelState = state
 
             self.viewport.origin.x = 0
@@ -116,6 +114,7 @@ extension DCMView {
     @objc(setPixels:files:rois:firstImage:level:reset:)
     public dynamic func setPixels(_ pixels: NSMutableArray!, files: NSArray!, rois: NSMutableArray!, firstImage: Int, level: CChar, reset: Bool) {
         self.horosDiscardScrollPreview()
+        self.planarHostState.lensRenderer = nil
 
         // The caller's array itself, not a bridged copy: the view lists the
         // files the viewer lists, as the instance variable did.
@@ -137,6 +136,9 @@ extension DCMView {
             self.horos_syncPlanes = nil
 
             if self.horos_dcmPixList !== pixels {
+                if let viewer = self.windowController() as? ViewerController, viewer.imageView() === self {
+                    viewer.imageViewsState.mammographyCAD.changingSeries(to: (files?.firstObject as? DicomImage)?.series)
+                }
                 self.cancelLengthPlacement()
                 self.stackNavigation.forgetSlabScroll()
                 self.horos_dcmPixList = pixels

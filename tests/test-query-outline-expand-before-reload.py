@@ -303,7 +303,7 @@ with tempfile.TemporaryDirectory(prefix='horos-query-outline-expand-') as tmp:
     (work / 'main.swift').write_text(DRIVER)
     binary = work / 'driver'
     # The view reads its preferences from PreferencesSource, over a stand-in of the process graph.
-    subprocess.run(['xcrun', 'swiftc', str(root / 'Horos/Sources/QueryOutlineView.swift'), str(work / 'main.swift'),
+    subprocess.run(['xcrun', 'swiftc', str(root / 'Horos/Sources/QueryOutlineView.swift'), str(root / 'Horos/Sources/OutlineChildrenWait.swift'), str(root / 'Horos/Sources/MainActorCallbacks.swift'), str(work / 'main.swift'),
                     *process_graph_stand_in.swift_flags(work / 'graph'), '-o', str(binary)], check=True)
     run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=120)
     sys.stdout.write(run.stdout)

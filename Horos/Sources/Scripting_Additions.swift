@@ -144,7 +144,26 @@ public final class OsiriXScripts: NSScriptCommand {
             // The XMLRPC method is the direct parameter in AppleScript
             let xmlrpcMethodName = directParameter as? String
 
-            ASReply = try? PreferencesSource.process.processGraph.appController?.xmlrpcServer?.methodCall(xmlrpcMethodName, parameters: parameters)
+            // The interface is made when it is first asked for: the switches
+            // of the links and of the network server are not the scripts',
+            // which the system asks the user to allow.
+            guard let interface = PreferencesSource.process.processGraph.appController?.lifecycle.requestInterface() else {
+                scriptErrorNumber = Int(errOSAGeneralError)
+                scriptErrorString = NSLocalizedString("IsiX DICOM Viewer is in protected mode and carries out no XML-RPC method.", comment: "AppleScript, error of the command invoke XMLRPC method")
+                return nil
+            }
+            do {
+                ASReply = try interface.methodCall(xmlrpcMethodName, parameters: parameters)
+            } catch let error as NSError where error.domain == XMLRPCInterface.noAnswerDomain {
+                // Carried out: the method answers nothing.
+            } catch let error as NSError {
+                // The error's own description is an XML document, for a client of the server.
+                let name = xmlrpcMethodName ?? ""
+                scriptErrorNumber = Int(errOSAGeneralError)
+                scriptErrorString = error.code == XMLRPCRequestContract.methodNotFound
+                    ? String(format: NSLocalizedString("There is no XML-RPC method named “%@”.", comment: "AppleScript, error of the command invoke XMLRPC method; %@ is the name the script gave"), name)
+                    : String(format: NSLocalizedString("The XML-RPC method “%@” failed with error %ld.", comment: "AppleScript, error of the command invoke XMLRPC method; %@ is the method, %ld the code of its error"), name, error.code)
+            }
         }
         return ASReply
     }

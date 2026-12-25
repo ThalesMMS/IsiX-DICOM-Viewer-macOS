@@ -194,11 +194,10 @@ private final class ElementMap {
     }
 
     func asciiNumber(_ group: UInt16, _ element: UInt16) -> Double? {
-        guard let data = data(group, element) else { return nil }
-        let text = String(decoding: data, as: UTF8.self)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "\0 ").union(.whitespacesAndNewlines))
-        let first = text.split(whereSeparator: { $0 == "\\" }).first.map(String.init) ?? text
-        return Double(first)
+        guard let text = uid(group, element),
+              let value = Double(text.prefix { $0 != "\\" }.trimmingCharacters(in: .whitespaces)),
+              value.isFinite else { return nil }
+        return value
     }
 }
 
@@ -230,21 +229,33 @@ private struct Reader {
                 continue
             }
             if group == 0x7FE0 && element == 0x0010 {
+                // Keep the mapped slice. Copy only the first frame in the
+                // renderer, regardless of how many frames follow it.
                 if header.length == 0xFFFFFFFF {
                     let start = offset
                     guard skipSequence() else { return false }
-                    map.store(group, element, data.subdata(in: start ..< offset))
+                    map.store(group, element, data[start ..< offset])
                 } else {
                     let length = Int(header.length)
                     guard offset + length <= data.count else { return false }
-                    map.store(group, element, data.subdata(in: offset ..< offset + length))
+                    map.store(group, element, data[offset ..< offset + length])
                     offset += length
                 }
                 return true
             }
             if header.length == 0xFFFFFFFF || header.vr == "SQ" {
                 if header.length == 0xFFFFFFFF {
+                    // PS3.5 6.2.2 (CP-246): an explicit UN with undefined length
+                    // holds Implicit VR Little Endian items, whatever the
+                    // enclosing transfer syntax. The change ends with its value.
+                    let outer = (littleEndian: littleEndian, explicitVR: explicitVR)
+                    if explicitVR && header.vr == "UN" {
+                        littleEndian = true
+                        explicitVR = false
+                    }
                     guard skipSequence() else { return false }
+                    littleEndian = outer.littleEndian
+                    explicitVR = outer.explicitVR
                 } else {
                     offset += Int(header.length)
                 }
@@ -266,7 +277,8 @@ private struct Reader {
              (0x0028, 0x0002), (0x0028, 0x0004), (0x0028, 0x0006), (0x0028, 0x0008),
              (0x0028, 0x0010), (0x0028, 0x0011),
              (0x0028, 0x0100), (0x0028, 0x0101), (0x0028, 0x0102), (0x0028, 0x0103),
-             (0x0028, 0x1050), (0x0028, 0x1051):
+             (0x0028, 0x1050), (0x0028, 0x1051), (0x0028, 0x1052), (0x0028, 0x1053),
+             (0x0028, 0x1056):
             return true
         default:
             return false
@@ -362,11 +374,8 @@ private func renderUncompressed(dataset: ElementMap, pixels: Data, transfer: Str
     let columns = dataset.u16(0x0028, 0x0011, littleEndian: little) ?? 0
     let samples = dataset.u16(0x0028, 0x0002, littleEndian: little) ?? 1
     let bitsAllocated = dataset.u16(0x0028, 0x0100, littleEndian: little) ?? 8
-    let bitsStored = dataset.u16(0x0028, 0x0101, littleEndian: little) ?? bitsAllocated
-    let signed = (dataset.u16(0x0028, 0x0103, littleEndian: little) ?? 0) == 1
     let planar = dataset.u16(0x0028, 0x0006, littleEndian: little) ?? 0
     let photometric = dataset.uid(0x0028, 0x0004) ?? "MONOCHROME2"
-    let frames = max(1, dataset.u16(0x0028, 0x0008, littleEndian: little) ?? 1)
     guard rows > 0, columns > 0, rows <= 8192, columns <= 8192 else {
         return .failure(FinderPreview.Reason(sentence: FinderPreview.noImageData, transferSyntax: transfer))
     }
@@ -374,7 +383,7 @@ private func renderUncompressed(dataset: ElementMap, pixels: Data, transfer: Str
     let frameBytes = rows * columns * samples * bytesPerSample
     guard pixels.count >= frameBytes else {
         return .failure(FinderPreview.Reason(
-            sentence: FinderPreview.shortFrame(pixels.count, of: frameBytes * frames),
+            sentence: FinderPreview.shortFrame(pixels.count, of: frameBytes),
             transferSyntax: transfer))
     }
     let frame = pixels.prefix(frameBytes)
@@ -385,14 +394,9 @@ private func renderUncompressed(dataset: ElementMap, pixels: Data, transfer: Str
                 sentence: FinderPreview.unsupportedPhotometric(photometric),
                 transferSyntax: transfer))
         }
-        let invert = photometric == "MONOCHROME1"
-        let center = dataset.asciiNumber(0x0028, 0x1050)
-        let width = dataset.asciiNumber(0x0028, 0x1051)
-        return grayscaleImage(frame: Data(frame), rows: rows, columns: columns,
-                              bitsAllocated: bitsAllocated, bitsStored: bitsStored,
-                              signed: signed, littleEndian: little,
-                              invert: invert, center: center, width: width,
-                              transfer: transfer)
+        return grayscaleImage(dataset: dataset, frame: Data(frame), rows: rows, columns: columns,
+                              bitsAllocated: bitsAllocated, littleEndian: little,
+                              invert: photometric == "MONOCHROME1", transfer: transfer)
     case "RGB":
         guard samples == 3, bitsAllocated == 8 else {
             return .failure(FinderPreview.Reason(
@@ -408,42 +412,62 @@ private func renderUncompressed(dataset: ElementMap, pixels: Data, transfer: Str
     }
 }
 
-private func grayscaleImage(frame: Data, rows: Int, columns: Int,
-                            bitsAllocated: Int, bitsStored: Int, signed: Bool,
-                            littleEndian: Bool, invert: Bool,
-                            center: Double?, width: Double?,
+private struct GrayscaleWindow {
+    let center: Double
+    let span: Double
+
+    init?(_ dataset: ElementMap) {
+        guard let center = dataset.asciiNumber(0x0028, 0x1050),
+              let width = dataset.asciiNumber(0x0028, 0x1051), width > 0 else { return nil }
+        // DICOM PS3.3 C.11.2 defines LINEAR on the inclusive sample range.
+        // LINEAR_EXACT uses the supplied center and width without this offset.
+        let function = dataset.uid(0x0028, 0x1056) ?? "LINEAR"
+        if function == "LINEAR" {
+            guard width >= 1 else { return nil }
+            self.center = center - 0.5
+            span = width - 1
+        } else {
+            self.center = center
+            span = width
+        }
+    }
+
+    func normalized(_ value: Double) -> Double {
+        if span == 0 { return value <= center ? 0 : 1 }
+        return min(1, max(0, (value - center) / span + 0.5))
+    }
+}
+
+private func grayscaleImage(dataset: ElementMap, frame: Data, rows: Int, columns: Int,
+                            bitsAllocated: Int, littleEndian: Bool, invert: Bool,
                             transfer: String) -> FinderPreview.Outcome {
+    let bitsStored = dataset.u16(0x0028, 0x0101, littleEndian: littleEndian) ?? bitsAllocated
+    let highBit = dataset.u16(0x0028, 0x0102, littleEndian: littleEndian) ?? (bitsStored - 1)
+    guard bitsStored > 0, highBit >= bitsStored - 1, highBit < bitsAllocated else {
+        return .failure(FinderPreview.Reason(sentence: FinderPreview.unreadableFile, transferSyntax: transfer))
+    }
+    let signed = dataset.u16(0x0028, 0x0103, littleEndian: littleEndian) == 1
+    let shift = highBit + 1 - bitsStored
+    let mask = (1 << bitsStored) - 1
+    let signBit = signed ? 1 << (bitsStored - 1) : 0
+    let slope = dataset.asciiNumber(0x0028, 0x1053) ?? 1
+    let intercept = dataset.asciiNumber(0x0028, 0x1052) ?? 0
+    let window = GrayscaleWindow(dataset)
     var bytes = [UInt8](repeating: 0, count: rows * columns)
-    if bitsAllocated == 8 {
-        for i in 0 ..< bytes.count {
-            var value = Double(frame[i])
-            if let center, let width, width != 0 {
-                value = windowLevel(value, center: center, width: width)
-            }
-            if invert { value = 255 - value }
-            bytes[i] = UInt8(clamping: Int(value.rounded()))
+    for i in bytes.indices {
+        let raw = bitsAllocated == 8 ? Int(frame[i]) : Int(integer16(frame, i * 2, littleEndian))
+        let field = (raw >> shift) & mask
+        let stored = field & signBit == 0 ? field : field - (mask + 1)
+        let level: Double
+        if let window {
+            level = window.normalized(Double(stored) * slope + intercept)
+        } else {
+            // Across the full representable range, only the direction of
+            // rescaling affects contrast.
+            let fraction = Double(stored + signBit) / Double(mask)
+            level = slope < 0 ? 1 - fraction : fraction
         }
-    } else {
-        let storedMax = Double((1 << min(bitsStored, 16)) - 1)
-        for i in 0 ..< bytes.count {
-            let raw = integer16(frame, i * 2, littleEndian)
-            var value: Double
-            if signed {
-                value = Double(Int16(bitPattern: raw))
-            } else {
-                value = Double(raw)
-            }
-            if let center, let width, width != 0 {
-                value = windowLevel(value, center: center, width: width)
-            } else if signed {
-                let low = -storedMax / 2
-                value = (value - low) * 255 / max(storedMax, 1)
-            } else {
-                value = value * 255 / max(storedMax, 1)
-            }
-            if invert { value = 255 - value }
-            bytes[i] = UInt8(clamping: Int(value.rounded()))
-        }
+        bytes[i] = UInt8(((invert ? 1 - level : level) * 255).rounded())
     }
     return image(bytes: bytes, rows: rows, columns: columns, samples: 1, transfer: transfer)
 }
@@ -464,14 +488,6 @@ private func rgbImage(frame: Data, rows: Int, columns: Int, planar: Bool,
     return image(bytes: bytes, rows: rows, columns: columns, samples: 3, transfer: transfer)
 }
 
-private func windowLevel(_ value: Double, center: Double, width: Double) -> Double {
-    let low = center - width / 2
-    let high = center + width / 2
-    if value <= low { return 0 }
-    if value >= high { return 255 }
-    return (value - low) * 255 / width
-}
-
 private func renderJPEG(pixels: Data, transfer: String) -> FinderPreview.Outcome {
     guard let jpeg = firstEncapsulatedItem(pixels) ?? jpegPayload(pixels) else {
         return .failure(FinderPreview.Reason(
@@ -489,21 +505,21 @@ private func renderJPEG(pixels: Data, transfer: String) -> FinderPreview.Outcome
 }
 
 private func firstEncapsulatedItem(_ pixels: Data) -> Data? {
-    var offset = 0
+    var offset = pixels.startIndex
     var seenTable = false
-    while offset + 8 <= pixels.count {
+    while offset + 8 <= pixels.endIndex {
         let group = integer16(pixels, offset, true)
         let element = integer16(pixels, offset + 2, true)
         let length = Int(integer32(pixels, offset + 4, true))
         offset += 8
         if group == 0xFFFE && element == 0xE0DD { return nil }
         if group == 0xFFFE && element == 0xE000 {
-            if length < 0 || offset + length > pixels.count { return nil }
-            let item = pixels.subdata(in: offset ..< offset + length)
+            if offset + length > pixels.endIndex { return nil }
+            let item = pixels[offset ..< offset + length]
             offset += length
             if !seenTable {
                 seenTable = true
-                if item.count >= 2 && item[0] == 0xFF && item[1] == 0xD8 {
+                if item.starts(with: [0xFF, 0xD8]) {
                     return item
                 }
                 continue
@@ -516,7 +532,7 @@ private func firstEncapsulatedItem(_ pixels: Data) -> Data? {
 }
 
 private func jpegPayload(_ pixels: Data) -> Data? {
-    if pixels.count >= 2 && pixels[0] == 0xFF && pixels[1] == 0xD8 {
+    if pixels.starts(with: [0xFF, 0xD8]) {
         return pixels
     }
     return nil

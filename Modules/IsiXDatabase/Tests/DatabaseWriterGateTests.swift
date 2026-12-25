@@ -99,6 +99,8 @@ import Testing
         gate.retire(former)
         #expect(gate.isRetired(former))
         #expect(!gate.isRetired(current))
+        gate.reinstate(former)
+        #expect(!gate.isRetired(former))
     }
 
     @Test func aRetiredCoordinatorIsNotKeptAlive() {

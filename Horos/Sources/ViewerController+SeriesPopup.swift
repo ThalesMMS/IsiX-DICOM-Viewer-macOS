@@ -154,7 +154,8 @@ struct SeriesListStudies {
     /// The browser's history of comparative studies, when it is the history
     /// of `patientUID` (compared as the browser compares them); nil otherwise.
     func history(ofPatient patientUID: String?) -> [Any]?
-    /// Selects `study` in the browser; false when it is not found there.
+    /// Selects `study` in the browser, unless another waits to open there;
+    /// false when it is not found.
     func select(_ study: DicomStudy) -> Bool
     /// The series of a study, as the browser lists them.
     func series(of study: DicomStudy) -> [Any]?
@@ -183,7 +184,12 @@ extension BrowserComparativeStudies: SeriesMenuBrowsing {
     func select(_ study: DicomStudy) -> Bool {
         // The window keeps the database it shows: showing another closes every
         // viewer, and the list selects its viewer's study each time it is built.
-        currentBrowser?.selectThisStudy(study, switchingDatabase: false) ?? false
+        guard let currentBrowser else { return false }
+        // A study that waits to open does so only if it is still selected, and
+        // the menus of the viewers opened just before it are built again late,
+        // once their windows are marked.
+        if currentBrowser.viewerOpener.isWaitingToOpen { return true }
+        return currentBrowser.selectThisStudy(study, switchingDatabase: false)
     }
 
     func series(of study: DicomStudy) -> [Any]? {
@@ -265,15 +271,6 @@ extension BrowserComparativeStudies: SeriesMenuBrowsing {
     /// browser shows `db`, or else the patient's studies of `db`, most recent
     /// first.
     func patientStudies(of study: DicomStudy, database db: DicomDatabase?, selectingInBrowser: Bool) -> NSArray? {
-        var searchString = study.patientUID as NSString?
-        let predicate: NSPredicate
-        if (searchString?.length ?? 0) == 0 || viewerSameString(searchString, "0") {
-            searchString = study.name as NSString?
-            predicate = viewerPredicate("(name == %@)", searchString)
-        } else {
-            predicate = viewerPredicate("(patientUID BEGINSWITH[cd] %@)", searchString)
-        }
-
         if browser.database === db, let history = browser.history(ofPatient: study.patientUID) {
             return completed(history, patientUID: study.patientUID, database: db) as NSArray
         }
@@ -285,7 +282,8 @@ extension BrowserComparativeStudies: SeriesMenuBrowsing {
                 NSLog("---- buildSeriesPopup - history not found")
             }
         }
-        let studies = db?.objects(forEntity: db?.studyEntity(), predicate: predicate) as NSArray?
+        let patient = PatientStudyOrder.Patient(identifier: study.patientUID, name: study.name)
+        let studies = db?.objects(forEntity: db?.studyEntity(), predicate: patient.studiesPredicate) as NSArray?
         return studies?.sortedArray(using: [NSSortDescriptor(key: "date", ascending: false)]) as NSArray?
     }
 
@@ -838,6 +836,12 @@ extension SeriesMenuPresenter {
                     viewer.setMovieIndex(Int16(truncatingIfNeeded: timePoints[idx]))
                     viewer.propagateSettings()
                 }
+            } else if ProgressiveRetrieveState.of(viewer).holdsImagesBack(in: viewer) {
+                // Images arrived that the viewer did not put in place of what
+                // the user made of the series: it is read again, whole.
+                _ = browser.load(series as? NSManagedObject, into: viewer, keyImagesOnly: false)
+                viewer.showCurrentThumbnail(viewer)
+                viewer.updateNavigator()
             } else {
                 viewer.mouseMoved()
             }

@@ -20,8 +20,58 @@ private final class Token {}
     private let viewer = Token(), other = Token()
     private let a = Token(), b = Token(), c = Token(), alias = Token()
 
-    private func candidate(_ roi: Token, _ slice: Int, selected: Bool = false, in viewer: Token? = nil) -> ROIIntersliceCandidate {
-        ROIIntersliceCandidate(roi: ObjectIdentifier(roi), viewer: ObjectIdentifier(viewer ?? self.viewer), slice: slice, isSelected: selected)
+    private func candidate(_ roi: Token, _ slice: Int, selected: Bool = false, in viewer: Token? = nil,
+                           frame: String? = "1.2") -> ROIIntersliceCandidate {
+        ROIIntersliceCandidate(roi: ObjectIdentifier(roi), viewer: ObjectIdentifier(viewer ?? self.viewer), slice: slice, isSelected: selected,
+                               frameOfReference: frame)
+    }
+
+    private func pair(_ candidates: [ROIIntersliceCandidate], preferred: Token? = nil) -> [Int]? {
+        ROIIntersliceSelection.pair(of: candidates, preferred: preferred.map { ObjectIdentifier($0) }).map { [$0.first, $0.second] }
+    }
+
+    @Test func anImageWithoutItsGeometryHasNoFrameOfReference() {
+        func frame(_ uid: String?, spacing: Double = 0.5, orientation: [Double] = [1, 0, 0, 0, 1, 0, 0, 0, 1], hasPosition: Bool = true) -> String? {
+            let plane = orientation.withUnsafeBufferPointer {
+                ROIImagePlane(originX: 0, y: 0, z: 0, orientation: $0.baseAddress, spacingX: spacing, spacingY: spacing,
+                              hasFrameOfReference: uid?.isEmpty == false)
+            }
+            return ROIIntersliceSelection.frameOfReference(uid, on: plane, hasPosition: hasPosition)
+        }
+        #expect(frame("1.2") == "1.2")
+        #expect(frame("1.2 ") == "1.2")
+        #expect(frame("1.2", spacing: 0) == nil)
+        #expect(frame("1.2", orientation: Array(repeating: 0, count: 9)) == nil)
+        #expect(frame("1.2", hasPosition: false) == nil)
+        #expect(frame(nil) == nil && frame("") == nil && frame(" ") == nil)
+        #expect(ROIIntersliceSelection.frameOfReference("1.2", on: nil, hasPosition: true) == nil)
+    }
+
+    @Test func onlyPointsOfOneFrameOfReferenceAreMeasured() {
+        #expect(pair([candidate(a, 0), candidate(b, 1)]) == [0, 1])
+        #expect(pair([candidate(a, 0, frame: nil), candidate(b, 1, frame: nil)]) == nil)
+        #expect(pair([candidate(a, 0), candidate(b, 1, frame: nil)]) == nil)
+        #expect(pair([candidate(a, 0), candidate(b, 1, frame: "1.3")]) == nil)
+        #expect(pair([candidate(a, 0), candidate(b, 1, in: other, frame: "1.3")]) == nil)
+        // A point that cannot be measured is passed over.
+        #expect(pair([candidate(a, 0), candidate(b, 1, frame: "1.3"), candidate(c, 2)]) == [0, 2])
+        #expect(pair([candidate(a, 0), candidate(b, 1, frame: "1.3"), candidate(c, 2)], preferred: c) == [2, 0])
+    }
+
+    @Test func anotherWindowIsMeasuredInTheSameStudyOrOnceRegistered() {
+        func shares(_ study: String?, _ other: String?, registered: Bool = false) -> Bool {
+            ROIIntersliceSelection.sharesPositions(study: study, withStudy: other, isRegistered: registered)
+        }
+        #expect(shares("1.2", "1.2"))
+        #expect(!shares("1.2", "1.3"))
+        #expect(!shares(nil, nil) && !shares("", "") && !shares("1.2", nil))
+        #expect(shares("1.2", "1.3", registered: true) && shares(nil, nil, registered: true))
+    }
+
+    @Test func thePreferredROIIsNeverReplacedByOtherPoints() {
+        #expect(pair([candidate(a, 0), candidate(b, 1), candidate(c, 2, frame: nil)], preferred: c) == nil)
+        // On several slices, any of them may be the one that is measured.
+        #expect(pair([candidate(alias, 0), candidate(b, 3), candidate(alias, 3)], preferred: alias) == [0, 1])
     }
 
     @Test func distinctSlicesNeedAnotherROIOnAnotherSliceOrViewer() {

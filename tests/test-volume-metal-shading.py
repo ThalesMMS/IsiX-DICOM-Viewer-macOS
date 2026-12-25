@@ -245,6 +245,55 @@ import simd
         let arguments = CommandLine.arguments
         guard let device = MTLCreateSystemDefaultDevice() else { print("skipped: no Metal device"); exit(2) }
         let engine = try VolumeMetalRenderer(device: device)
+        // A slab receives the shadow of a separate ball to the upper left.
+        // Removing the ball by clipping or transfer function must restore it.
+        let ball = (25, 40, 28)
+        var voxels = [Float](repeating: 0, count: 64 * 64 * 64)
+        for z in 0..<64 {
+            for y in 0..<64 {
+                for x in 0..<64 {
+                    let dx = x - ball.0, dy = y - ball.1, dz = z - ball.2
+                    let i = (z * 64 + y) * 64 + x
+                    if dx * dx + dy * dy + dz * dz < 16 { voxels[i] = 0.5 }
+                    if (12...17).contains(z) { voxels[i] = 1 }
+                }
+            }
+        }
+        let fixture = try ResliceVolume(width: 64, height: 64, depth: 64, voxels: voxels.withUnsafeBytes { Data($0) },
+                                        voxelToWorld: matrix_identity_float4x4)
+        var engines = [engine]
+        if #available(macOS 26, *), Metal4ComputeSubmitter.isSupported(device) {
+            engines.append(try VolumeMetalRenderer(device: device, backend: .metal4))
+        }
+        for renderer in engines {
+            try renderer.upload(fixture)
+            func frame(_ strength: Float, moving: Bool = false, crop: Bool = false, removeBall: Bool = false,
+                       rotated: Bool = false, mode: VolumeRenderingMode = .composite) throws -> VolumeRenderResult {
+                let camera = try VolumeCamera(position: SIMD3(31.5,31.5,150), focalPoint: SIMD3(31.5,31.5,31.5),
+                                              viewUp: SIMD3(0,rotated ? -1 : 1,0), parallel: true, parallelScale: 32,
+                                              viewAngle: 30, clippingRange: nil)
+                let opacity = (0..<256).map { Float($0 > (removeBall ? 180 : 70) ? 1 : 0) }
+                let transfer = try VolumeTransferFunction(level: 0.5, width: 1, colour: Data(repeating: 255, count: 1024), opacity: opacity)
+                let shading = VolumeShading(enabled: true, diffuse: 0.9, specular: 0, shadowStrength: strength, interactiveShadows: moving)
+                let request = try VolumeRenderRequest(camera: camera, transfer: transfer, mode: mode, shading: shading,
+                    crop: nil, width: 256, height: 256, sampleStep: 0.5, clippingPlanes: crop ? [SIMD4(0,0,-1,20)] : [])
+                return try renderer.render(request)
+            }
+            func centre(_ result: VolumeRenderResult) -> UInt8 { result.bgra[4 * (128 * 256 + 128)] }
+            let clear = try frame(0), middle = try frame(0.4), dark = try frame(1), moving = try frame(1, moving: true)
+            let cropped = try frame(1, crop: true), transparent = try frame(1, removeBall: true), rotated = try frame(1, rotated: true)
+            let restored = try frame(0), mip = try frame(1, mode: .maximum), plainMIP = try frame(0, mode: .maximum)
+            let settled = try frame(1)
+            print("shadow", device.name, renderer.backend.name, "centre", [clear, middle, dark, moving, cropped, transparent, rotated].map(centre))
+            precondition(centre(clear) > centre(middle) && centre(middle) > centre(dark) && centre(clear) > centre(moving))
+            precondition([cropped, transparent, rotated].allSatisfy { centre($0) == centre(clear) })
+            precondition(restored.bgra == clear.bgra && dark.bgra == settled.bgra && dark.scalar == clear.scalar)
+            precondition(mip.bgra == plainMIP.bgra)
+            for (name, strength, preview) in [("off", Float(0), false), ("motion", 1, true), ("still", 1, false)] {
+                let times = try (0..<9).map { _ in try frame(strength, moving: preview).milliseconds }
+                print("shadow", renderer.backend.name, name, "median ms", times.sorted()[4])
+            }
+        }
         try engine.upload(try ResliceVolume(width: %(W)d, height: %(H)d, depth: %(D)d, voxels: try Data(contentsOf: URL(fileURLWithPath: arguments[1])),
                                             voxelToWorld: matrix_identity_float4x4))
         var lines = try String(contentsOfFile: arguments[2], encoding: .utf8).split(separator: "\n").map(String.init)

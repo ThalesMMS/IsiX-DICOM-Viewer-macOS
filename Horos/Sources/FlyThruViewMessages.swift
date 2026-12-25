@@ -48,7 +48,6 @@ import Cocoa
 /// are optional and are not sent to it.
 @objc protocol FlyThruViewMessages: NSObjectProtocol {
     @objc(camera) func camera() -> Camera?
-    @objc(nsimage:) func nsimage(_ quality: Bool) -> NSImage?
     @objc(setCamera:) func setCamera(_ camera: Camera?)
     @objc(setLowResolutionCamera:) optional func setLowResolutionCamera(_ camera: Camera?)
     @objc(nsimageQuicktime:) optional func nsimageQuicktime(_ renderingMode: Bool) -> NSImage?

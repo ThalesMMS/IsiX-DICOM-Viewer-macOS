@@ -156,7 +156,7 @@ opacity = tables[tables.index('public override func applyOpacityString('):]
 if 'guard let str = AnyLanguage.tableName(stored: str) else { return }' not in opacity[:opacity.index('\n    }\n')]:
     failures.append('the 3D window keeps the opacity table of a state or a preset under the name the language of its day gave it')
 presets_source = (sources / 'VRController+Presets.swift').read_text()
-if 'opacityTablePresets[AnyLanguage.tableName(stored: preset.object(forKey: "opacity") as? String)]' not in presets_source:
+if 'opacityTable(named: AnyLanguage.tableName(stored: preset.object(forKey: "opacity") as? String))' not in presets_source:
     failures.append('the preview of a 3D preset looks for its opacity table under the name the language of its day gave it')
 viewer = (sources / 'ViewerColourTables.swift').read_text()
 opacity = viewer[viewer.index('func applyOpacityTable('):]

@@ -18,6 +18,20 @@ import Testing
 @Suite struct StorageLocationsTests {
     let home = NSHomeDirectory()
 
+    @Test func databaseFolderFollowsModeAndChannel() {
+        let files = FileManager.default
+        let chosen = "/Volumes/Archive/Studies"
+        #expect(StorageLocations.databaseFolder(for: .direct, mode: 0, chosenFolder: chosen)
+                == files.urls(for: .documentDirectory, in: .userDomainMask).first?.path)
+        #expect(StorageLocations.databaseFolder(for: .appStore, mode: 0, chosenFolder: chosen)
+                == files.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.path)
+        for channel in [StorageLocations.Channel.direct, .appStore] {
+            #expect(StorageLocations.databaseFolder(for: channel, mode: 1, chosenFolder: chosen) == chosen)
+            #expect(StorageLocations.databaseFolder(for: channel, mode: 1, chosenFolder: nil) == nil)
+            #expect(StorageLocations.databaseFolder(for: channel, mode: 2, chosenFolder: chosen) == nil)
+        }
+    }
+
     @Test func pluginsFolders() {
         #expect(StorageLocations.pluginsFolder(inDomain: home, active: true) == home + "/Library/Application Support/IsiX/Plugins")
         #expect(StorageLocations.pluginsFolder(inDomain: home, active: false) == home + "/Library/Application Support/IsiX/Plugins Disabled")

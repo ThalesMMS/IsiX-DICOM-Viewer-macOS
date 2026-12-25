@@ -50,6 +50,81 @@ import Foundation
 /// `ViewerWindowsState.entries(of:patients:patientUID:)`.
 public struct ViewerWorkspaceEntry: Codable, Sendable, Equatable {
 
+    /// The internal frame is zero based, as in the image index and viewer.
+    /// Only DICOM Referenced Frame Number, outside this plist, is one based.
+    public struct ImageReference: Codable, Sendable, Equatable {
+        public let storeID: String
+        public let seriesUID: String
+        public let sopInstanceUID: String
+        public let frame: Int
+
+        public init?(storeID: String?, seriesUID: String?, sopInstanceUID: String?, frame: Int) {
+            guard let storeID, !storeID.isEmpty, let seriesUID, !seriesUID.isEmpty,
+                  let sopInstanceUID, !sopInstanceUID.isEmpty, (0...Int(Int32.max)).contains(frame) else { return nil }
+            self.storeID = storeID
+            self.seriesUID = seriesUID
+            self.sopInstanceUID = sopInstanceUID
+            self.frame = frame
+        }
+
+        public static func matches(sop: String, frame: Int, candidate: String, candidateFrame: Int) -> Bool {
+            !sop.isEmpty && sop == candidate && frame == candidateFrame
+        }
+    }
+
+    /// Only an absent key permits ordinal restoration. An unreadable or
+    /// ambiguous explicit reference cannot silently select a different image.
+    public enum Selection: Equatable, Sendable {
+        case legacy
+        case unavailable
+        case image(phase: Int, index: Int)
+    }
+
+    public static func selection<Image>(in entry: [String: Any], phases: [[Image]],
+                                        reference: (Image) -> ImageReference?) -> Selection {
+        guard let value = entry["imageReference"] else { return .legacy }
+        guard let dictionary = value as? [String: Any],
+              let number = dictionary["frame"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              !CFNumberIsFloatType(number), let frame = Int(exactly: number),
+              let target = ImageReference(storeID: dictionary["storeID"] as? String,
+                                          seriesUID: dictionary["seriesUID"] as? String,
+                                          sopInstanceUID: dictionary["sopInstanceUID"] as? String,
+                                          frame: frame) else { return .unavailable }
+        var result = Selection.unavailable
+        for (time, images) in phases.enumerated() {
+            for (index, image) in images.enumerated() {
+                guard let item = reference(image), item.storeID == target.storeID, item.seriesUID == target.seriesUID,
+                      ImageReference.matches(sop: target.sopInstanceUID, frame: target.frame,
+                                             candidate: item.sopInstanceUID, candidateFrame: item.frame) else { continue }
+                guard result == .unavailable else { return .unavailable }
+                result = .image(phase: time, index: index)
+            }
+        }
+        return result
+    }
+
+    /// The viewers of the layout saved with a study, their references made to
+    /// the database the study is in, whose store is `storeID`.
+    ///
+    /// A study that saves its layout is in it, from its own store. One whose
+    /// own viewers all name another store has brought the layout along: a
+    /// DICOM SR received or imported, or read again when the index was
+    /// rebuilt. The references to that store are then to the images of this
+    /// one; a reference to any third store stays as it is, and finds nothing.
+    public static func adopting(_ viewers: [[String: Any]], study: String?, storeID: String?) -> [[String: Any]] {
+        func store(_ viewer: [String: Any]) -> String? { (viewer["imageReference"] as? [String: Any])?["storeID"] as? String }
+        guard let study, let storeID, !storeID.isEmpty else { return viewers }
+        let former = Set(viewers.filter { $0["studyInstanceUID"] as? String == study }.compactMap(store))
+        guard !former.isEmpty, !former.contains(storeID) else { return viewers }
+        return viewers.map { viewer in
+            guard let named = store(viewer), former.contains(named), var reference = viewer["imageReference"] as? [String: Any] else { return viewer }
+            var viewer = viewer
+            reference["storeID"] = storeID
+            viewer["imageReference"] = reference
+            return viewer
+        }
+    }
+
     /// A preference copied into the entry as it is stored: the tiling menu
     /// stores a number and the tiling a text, and a switch may be stored as a
     /// Boolean or as a number.
@@ -112,18 +187,22 @@ public struct ViewerWorkspaceEntry: Codable, Sendable, Equatable {
     /// The image tiling of the viewer.
     public var rows: Int
     public var columns: Int
-    /// The image shown, counted from the first image the user sees.
-    public var index: Int32
+    /// The image shown, counted from the first image the user sees. This and
+    /// the window level, the zoom, the pan, the rotation and the flips below
+    /// are absent together, for a series saved by its place alone
+    /// (`withoutPresentation`).
+    public var index: Int32?
+    public var imageReference: ImageReference?
     /// The window level and width, as stored before any SUV conversion.
-    public var windowLevel: Float
-    public var windowWidth: Float
+    public var windowLevel: Float?
+    public var windowWidth: Float?
     /// The zoom, the pan, the rotation and the flips of the view.
-    public var scale: Float
-    public var x: Double
-    public var y: Double
-    public var rotation: Float
-    public var xFlipped: Bool
-    public var yFlipped: Bool
+    public var scale: Float?
+    public var x: Double?
+    public var y: Double?
+    public var rotation: Float?
+    public var xFlipped: Bool?
+    public var yFlipped: Bool?
     public var studyInstanceUID: String
     /// The series of the movie frames (`ViewerWindowsState.seriesInstanceUID(of:)`).
     public var seriesInstanceUID: String?
@@ -148,7 +227,7 @@ public struct ViewerWorkspaceEntry: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case name
         case windowPosition = "window position"
-        case screen, screenIndex, rows, columns, index
+        case screen, screenIndex, rows, columns, index, imageReference
         case windowLevel = "wl"
         case windowWidth = "ww"
         case scale, x, y, rotation, xFlipped, yFlipped, studyInstanceUID, seriesInstanceUID, seriesDICOMUID
@@ -164,7 +243,8 @@ public struct ViewerWorkspaceEntry: Codable, Sendable, Equatable {
                 windowLevel: Float, windowWidth: Float, scale: Float, x: Double, y: Double, rotation: Float, xFlipped: Bool, yFlipped: Bool,
                 studyInstanceUID: String, seriesInstanceUID: String?, seriesDICOMUID: String?, is4D: Bool,
                 lastWindowsTilingRowsColumns: StoredPreference?, propagateSettings: StoredPreference, syncSettings: Bool?,
-                syncButtonBehaviorIsBetweenStudies: Bool, syncSeries: Bool, syncRelativeDiff: Float?, date: Date) {
+                syncButtonBehaviorIsBetweenStudies: Bool, syncSeries: Bool, syncRelativeDiff: Float?, date: Date,
+                imageReference: ImageReference? = nil) {
         self.name = name
         self.windowPosition = windowPosition
         self.screen = screen
@@ -172,6 +252,7 @@ public struct ViewerWorkspaceEntry: Codable, Sendable, Equatable {
         self.rows = rows
         self.columns = columns
         self.index = index
+        self.imageReference = imageReference
         self.windowLevel = windowLevel
         self.windowWidth = windowWidth
         self.scale = scale
@@ -202,6 +283,38 @@ public struct ViewerWorkspaceEntry: Codable, Sendable, Equatable {
         part.screenIndex = nil
         part.lastWindowsTilingRowsColumns = nil
         return part
+    }
+
+    /// The entry without how its image was shown: what is kept of a viewer
+    /// whose slices are not those of the series' files
+    /// (`ViewerWindowsState.kept`). The series opens as the database keeps it,
+    /// fitted to the window.
+    public var withoutPresentation: ViewerWorkspaceEntry {
+        var place = self
+        place.index = nil
+        place.imageReference = nil
+        place.windowLevel = nil
+        place.windowWidth = nil
+        place.scale = nil
+        place.x = nil
+        place.y = nil
+        place.rotation = nil
+        place.xFlipped = nil
+        place.yFlipped = nil
+        place.syncRelativeDiff = nil
+        return place
+    }
+
+    /// Whether a saved entry says how its image was shown. Every one did
+    /// before `withoutPresentation`.
+    public static func hasPresentation(_ entry: [String: Any]) -> Bool { entry["scale"] != nil }
+
+    /// Whether a saved entry stands for its viewer by itself, so that a study
+    /// restored from it does not go on to its hanging protocol: it names its
+    /// image, or was saved without one on purpose. The layouts of older
+    /// versions have entries that do neither.
+    public static func isExplicit(_ entry: [String: Any]) -> Bool {
+        entry["imageReference"] != nil || !hasPresentation(entry)
     }
 
     /// The saved layout `entries` as the XML property list the studies keep:

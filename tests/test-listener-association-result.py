@@ -81,6 +81,7 @@ struct DatabaseHandle {Host*host;Host*database(){return host;}};
 OFCondition ASC_acknowledgeRelease(T_ASC_Association*){releases++;return cleanup;}
 void ASC_closeTransportConnection(T_ASC_Association*){closes++;}
 struct DcmSCP {void notifyDIMSEError(const OFCondition&){};};
+static void IsiXDCMTKListenerNotice(NSString*line){NSLog(@"%@",line);}
 namespace {
 HELPERS
 }
@@ -228,12 +229,13 @@ assert 'case IsiXDCMTKConditionKindNoDataAvailable: return IsiXDCMTKErrorFromCon
 print('PASS: DIMSE_NODATAAVAILABLE has a condition kind of its own, after the kinds there were')
 
 # The host: the rule of the module decides, from the kind of the error, whether
-# the end opens a notice; what it keeps from the panel goes to the log.
+# the end opens a notice; the log has every end.
 host = (root / 'Horos/Sources/ListenerHost.swift').read_text()
 ended = host[host.index('func associationEndedWithError('):]
 ended = ended[:ended.index('\n    }\n')]
-assert re.search(r'guard ListenerAssociationEndRules\.showsNotice\(Self\.endCondition\(of: error\), command: nil\) else \{'
-                 r'\s*NSLog\("%@", message\)\s*return\s*\}\s*DCMTKQueryRetrieveSCP\.displayListenerError\(message\)', ended), ended
+assert re.search(r'ListenerLog\.notice\(message\)\s*'
+                 r'guard ListenerAssociationEndRules\.showsNotice\(Self\.endCondition\(of: error\), command: nil\) else \{ return \}'
+                 r'\s*DCMTKQueryRetrieveSCP\.displayListenerError\(message\)', ended), ended
 condition = host[host.index('private static func endCondition(of error: any Error) -> ListenerEndCondition {'):]
 condition = condition[:condition.index('\n    }\n')]
 assert re.search(r'switch IsiXDCMTKError\.kind\(ofError: error\) \{\s*case \.peerAbortedAssociation: return \.peerAbort'

@@ -128,6 +128,7 @@ import IsiXPreferences
         renderer?.window?.makeKeyAndOrderFront(viewer)
         renderer?.window?.display()
         retitle(renderer)
+        renderer?.reconstructionSource = ReconstructionSourceMonitor(window: renderer?.window, primary: viewer, fusion: viewer.horos_blending)
     }
 
     /// The volume rendering window in `mode` ("VR" or "MIP"): the one open in
@@ -177,6 +178,7 @@ import IsiXPreferences
         }
 
         prepareNewRenderer(renderer)
+        renderer?.reconstructionSource = ReconstructionSourceMonitor(window: renderer?.window, primary: viewer, fusion: viewer.horos_blending)
         return renderer
     }
 
@@ -234,12 +236,11 @@ import IsiXPreferences
 
     // MARK: - Surface rendering
 
-    /// The surface rendering open on these slices, or a new one on the frame
-    /// shown.
+    /// The surface rendering open on the frame shown, or a new one on it.
     func surfaceRenderingWindow() -> SRController? {
         viewer.checkEverythingLoaded()
         viewer.clear8bitRepresentations()
-        if let found = windowArranger.findViewer(nibName: "SR", pixList: viewer.horos_pixList(at: 0)) as? SRController {
+        if let found = windowOnShownFrame(nibName: "SR") as? SRController {
             return found
         }
         let time = FourDSeriesGuard.wrappedIndex(Int(viewer.horos_curMovieIndex), count: Int(viewer.horos_maxMovieIndex))
@@ -249,6 +250,7 @@ import IsiXPreferences
         }
         let made = makeSRController(pix, files, volume)
         handOver(made)
+        made?.reconstructionSource = ReconstructionSourceMonitor(window: made?.window, primary: viewer, fusion: viewer.horos_blending)
         return made
     }
 
@@ -264,7 +266,7 @@ import IsiXPreferences
 
         viewer.movieStop(viewer)
 
-        if bringForward(nibName: "SR") { return }
+        if bringForward(windowOnShownFrame(nibName: "SR")) { return }
 
         let made = surfaceRenderingWindow()
         place(made)
@@ -286,7 +288,7 @@ import IsiXPreferences
         // With a fused series the viewer found is the PET-CT one, returned
         // under this type as before.
         let nibName = viewer.horos_blending != nil ? "PETCT" : "OrthogonalMPR"
-        if let found = windowArranger.findViewer(nibName: nibName, pixList: viewer.horos_pixList(at: 0)) {
+        if let found = windowOnAnyFrame(nibName: nibName) {
             return (found as? OrthogonalMPRViewer) ?? handedOutUnchecked(found)
         }
 
@@ -297,6 +299,7 @@ import IsiXPreferences
         }
         let made = OrthogonalMPRViewer(pixList: pix, files, volume, viewer, nil)
         handOver(made)
+        made?.opened(onMovieFrame: time)
 
         let sww = viewer.horos_imageView?.curWW ?? 0
         let swl = viewer.horos_imageView?.curWL ?? 0
@@ -315,6 +318,7 @@ import IsiXPreferences
 
         made?.setWLWW(swl, sww)
 
+        made?.reconstructionSource = ReconstructionSourceMonitor(window: made?.window, primary: viewer)
         return made
     }
 
@@ -326,7 +330,7 @@ import IsiXPreferences
         viewer.checkEverythingLoaded()
         viewer.clear8bitRepresentations()
 
-        if let found = windowArranger.findViewer(nibName: "PETCT", pixList: viewer.horos_pixList(at: 0)) as? OrthogonalMPRPETCTViewer {
+        if let found = windowOnAnyFrame(nibName: "PETCT") as? OrthogonalMPRPETCTViewer {
             return found
         }
 
@@ -358,6 +362,7 @@ import IsiXPreferences
         }
         let made = OrthogonalMPRPETCTViewer(pixList: pix, files, volume, viewer, blending)
         handOver(made)
+        made?.opened(onMovieFrame: time)
         place(made)
 
         let table = viewer.horos_backCurCLUTMenu ?? viewer.horos_curCLUTMenu
@@ -387,6 +392,7 @@ import IsiXPreferences
         made?.PETController?.setWLWW(wl, ww)
 
         made?.setBlendingMode(preferences[ViewerPreferences.defaultPETFusion])
+        made?.reconstructionSource = ReconstructionSourceMonitor(window: made?.window, primary: viewer, fusion: blending)
 
         return made
     }
@@ -411,14 +417,15 @@ import IsiXPreferences
 
         viewer.movieStop(viewer)
 
-        if bringForward(nibName: blending != nil ? "PETCT" : "OrthogonalMPR") { return }
+        if bringForward(windowOnAnyFrame(nibName: blending != nil ? "PETCT" : "OrthogonalMPR")) { return }
+
+        let time = FourDSeriesGuard.alignedTimeIndex(requested: Int(viewer.horos_curMovieIndex), count: Int(viewer.horos_maxMovieIndex))
 
         if blending != nil {
             let fused = orthogonalPETCTWindow()
-            let time = FourDSeriesGuard.alignedTimeIndex(requested: Int(viewer.horos_curMovieIndex), count: Int(viewer.horos_maxMovieIndex))
-            let date = studyDate(ofFrame: time).map { UserDefaults.dateTimeFormatter().string(from: $0) }
-
-            fused?.window?.title = "\(described(fused?.window?.title)): \(described(date)) - \(described(viewer.window?.title))"
+            retitle(fused, showing: time) { time in
+                described(studyDate(ofFrame: time).map { UserDefaults.dateTimeFormatter().string(from: $0) }) + " - "
+            }
         } else {
             let made = orthogonalMPRWindow()
 
@@ -428,19 +435,19 @@ import IsiXPreferences
             let shown = shownWindowLevel
             made?.setWLWW(shown.level, shown.width)
 
-            made?.window?.title = "\(described(made?.window?.title)): \(described(UserDefaults.formatDateTime(studyDate(ofFrame: 0)))) - \(described(viewer.window?.title))"
+            retitle(made, showing: time) { time in described(UserDefaults.formatDateTime(studyDate(ofFrame: time))) + " - " }
         }
     }
 
     // MARK: - Endoscopy
 
-    /// The endoscopy viewer open on these slices, or a new one on the frame
-    /// the player shows.
+    /// The endoscopy viewer open on the frame the player shows, or a new one
+    /// on it.
     func endoscopyWindow() -> EndoscopyViewer? {
         viewer.checkEverythingLoaded()
         viewer.clear8bitRepresentations()
 
-        if let found = windowArranger.findViewer(nibName: "Endoscopy", pixList: viewer.horos_pixList(at: 0)) as? EndoscopyViewer {
+        if let found = windowOnShownFrame(nibName: "Endoscopy") as? EndoscopyViewer {
             return found
         }
 
@@ -451,6 +458,7 @@ import IsiXPreferences
         }
         let made = EndoscopyViewer(pixList: pix, files, volume, viewer.horos_blending, viewer)
         handOver(made)
+        made?.reconstructionSource = ReconstructionSourceMonitor(window: made?.window, primary: viewer, fusion: viewer.horos_blending)
         return made
     }
 
@@ -466,7 +474,7 @@ import IsiXPreferences
 
         viewer.movieStop(viewer)
 
-        if bringForward(nibName: "Endoscopy") { return }
+        if bringForward(windowOnShownFrame(nibName: "Endoscopy")) { return }
 
         let made = endoscopyWindow()
         place(made)
@@ -476,8 +484,8 @@ import IsiXPreferences
 
     // MARK: - Oblique MPR
 
-    /// The oblique MPR open on these slices, or a new one on every frame; nil
-    /// when the frames cannot be reconstructed.
+    /// The oblique MPR open on these slices, or a new one on every frame, on
+    /// the one the player shows; nil when the frames cannot be reconstructed.
     func obliqueMPRWindow() -> MPRController? {
         viewer.checkEverythingLoaded()
         viewer.clear8bitRepresentations()
@@ -485,7 +493,7 @@ import IsiXPreferences
             return nil
         }
 
-        if let found = windowArranger.findViewer(nibName: "MPR", pixList: viewer.horos_pixList(at: 0)) as? MPRController {
+        if let found = windowOnAnyFrame(nibName: "MPR") as? MPRController {
             return found
         }
 
@@ -493,10 +501,15 @@ import IsiXPreferences
                                  volumeData: viewer.horos_volumeData(at: 0) as? NSData,
                                  viewerController: viewer, fusedViewerController: viewer.horos_blending)
         handOver(made)
-        for i in 1..<max(Int(viewer.horos_maxMovieIndex), 1) {
+        let movies = Int(viewer.horos_maxMovieIndex)
+        for i in 1..<max(movies, 1) {
             made?.addMoviePixList(viewer.horos_pixList(at: i), viewer.horos_volumeData(at: i) as? NSData)
         }
+        // Before it is shown: its opening draws the planes of that frame.
+        let time = FourDSeriesGuard.alignedTimeIndex(requested: Int(viewer.horos_curMovieIndex), count: movies)
+        if time > 0 { made?.curMovieIndex = Int32(time) }
 
+        made?.reconstructionSource = ReconstructionSourceMonitor(window: made?.window, primary: viewer, fusion: viewer.horos_blending)
         return made
     }
 
@@ -513,7 +526,7 @@ import IsiXPreferences
 
         viewer.movieStop(viewer)
 
-        let found = windowArranger.findViewer(nibName: "MPR", pixList: viewer.horos_pixList(at: 0))
+        let found = windowOnAnyFrame(nibName: "MPR")
 
         // The Series Selection item of an MPR asks for the new series here and
         // closes itself afterwards: the MPR that replaces it takes its frame.
@@ -544,8 +557,8 @@ import IsiXPreferences
 
     // MARK: - Curved MPR
 
-    /// The CPR open on these slices, or a new one on every frame; nil when
-    /// the frames cannot be reconstructed.
+    /// The CPR open on these slices, or a new one on every frame, on the one
+    /// the player shows; nil when the frames cannot be reconstructed.
     func curvedMPRWindow() -> CPRController? {
         viewer.checkEverythingLoaded()
         viewer.clear8bitRepresentations()
@@ -553,7 +566,7 @@ import IsiXPreferences
             return nil
         }
 
-        if let found = windowArranger.findViewer(nibName: "CPR", pixList: viewer.horos_pixList(at: 0)) as? CPRController {
+        if let found = windowOnAnyFrame(nibName: "CPR") as? CPRController {
             return found
         }
 
@@ -561,10 +574,33 @@ import IsiXPreferences
                                  volumeData: viewer.horos_volumeData(at: 0) as? NSData,
                                  viewerController: viewer, fusedViewerController: viewer.horos_blending)
         handOver(made)
-        for i in 1..<max(Int(viewer.horos_maxMovieIndex), 1) {
+        let movies = Int(viewer.horos_maxMovieIndex)
+        for i in 1..<max(movies, 1) {
             made?.addMoviePixList(viewer.horos_pixList(at: i), viewer.horos_volumeData(at: i) as? NSData)
         }
+        // Before it is shown: its opening draws the planes of that frame.
+        let time = FourDSeriesGuard.alignedTimeIndex(requested: Int(viewer.horos_curMovieIndex), count: movies)
+        if time > 0 { made?.curMovieIndex = Int32(time) }
 
+        made?.reconstructionSource = ReconstructionSourceMonitor(window: made?.window, primary: viewer, fusion: viewer.horos_blending)
+        return made
+    }
+
+    /// The normal eligibility and order review also apply to a path supplied
+    /// by a plugin. Only a new window needs to restore its saved path. Do this
+    /// synchronously, before the caller checks whether the path is empty.
+    func windowForReviewedCurve() -> CPRController? {
+        viewer.checkEverythingLoaded()
+        guard viewer.horos_blending == nil, passesChecks(.curvedMPR, sender: nil) else { return nil }
+        viewer.movieStop(viewer)
+        if let current = windowOnAnyFrame(nibName: "CPR") as? CPRController {
+            current.window?.makeKeyAndOrderFront(viewer)
+            return current
+        }
+        guard let made = curvedMPRWindow() else { return nil }
+        place(made)
+        made.showWindow(viewer)
+        retitle(made)
         return made
     }
 
@@ -587,13 +623,13 @@ import IsiXPreferences
         viewer.movieStop(viewer)
 
         let vesselAnalysis = asksForVesselAnalysis(sender)
-        if let open = windowArranger.findViewer(nibName: "CPR", pixList: viewer.horos_pixList(at: 0)) {
-            open.window?.makeKeyAndOrderFront(viewer)
+        if let curved = windowOnAnyFrame(nibName: "CPR") as? CPRController {
+            curved.window?.makeKeyAndOrderFront(viewer)
             // The window open on these slices turns to the mode asked, and its title with it.
-            if let curved = open as? CPRController, curved.isInVesselAnalysis != vesselAnalysis {
+            if curved.isInVesselAnalysis != vesselAnalysis {
                 if vesselAnalysis { curved.beginVesselAnalysis() } else { curved.endVesselAnalysis() }
                 curved.window?.title = Self.curvedMPRTitle(vesselAnalysis: vesselAnalysis)
-                retitle(curved)
+                retitle(curved, showing: Int(curved.curMovieIndex))
             }
             return
         }
@@ -622,8 +658,17 @@ import IsiXPreferences
 
     // MARK: - Region growing
 
-    /// The 3D region growing, on volumic data, or in 2D otherwise.
+    /// The 3D region growing, on volumic data, or in 2D otherwise. A colour
+    /// image has no values to grow a region by: the four bytes of a pixel would
+    /// be read as one. The command is disabled over it; a shortcut or a plugin
+    /// is told why.
     func openRegionGrowing(_ sender: Any?) {
+        if viewer.horos_imageView?.curDCM?.isRGB ?? false {
+            alert(NSLocalizedString("Growing Region", comment: ""), NSLocalizedString("This tool currently does not work with RGB data series.", comment: ""))
+            return
+        }
+
+        viewer.putSlicesInSpatialOrder()
         let volumicData = viewer.isDataVolumicIn4D(false)
 
         if !volumicData {
@@ -661,10 +706,17 @@ import IsiXPreferences
     /// asks for them, an alert says why otherwise. True when every check
     /// passed.
     private func passesChecks(_ reconstruction: VolumeEligibility.Reconstruction, sender: Any?) -> Bool {
+        if let reason = missingSharedFilesReason() {
+            alert(Self.title(of: reconstruction), reason)
+            return false
+        }
+        viewer.beginReconstructionOrderCheck()
+        viewer.horos_blending?.beginReconstructionOrderCheck()
         for check in VolumeEligibility.checks(for: reconstruction, fused: viewer.horos_blending != nil) {
             guard let refusal = refusal(of: check) else { continue }
             switch refusal {
             case .askThicknessAndInterval:
+                guard viewer.reviewReconstructionOrder(calibrating: true) else { return false }
                 viewer.setThicknessInterval(sender)
             case .notVolumic:
                 alert(Self.title(of: reconstruction), Self.volumicRequirement(of: reconstruction))
@@ -677,7 +729,30 @@ import IsiXPreferences
             }
             return false
         }
+        guard viewer.reviewReconstructionOrder(calibrating: false) else { return false }
+        if reconstruction == .orthogonalMPR, let overlay = viewer.horos_blending {
+            return overlay.reviewReconstructionOrder(calibrating: false)
+        }
         return true
+    }
+
+    /// Why the series, or the one fused with it, has slices without pixels:
+    /// the server of their shared database did not give their files, nor does
+    /// now. Nil when every slice has its own. Told once the series is loaded:
+    /// a slice still to come may be the one that fails.
+    private func missingSharedFilesReason() -> String? {
+        var missing = 0
+        for series in [viewer, viewer.horos_blending].compactMap({ $0 }) {
+            if series.horos_pixArray(0).first?.horos_isBonjour == true { series.checkEverythingLoaded() }
+            for time in 0..<Int(series.horos_maxMovieIndex) {
+                for pix in series.horos_pixArray(time) where pix.lacksSharedFile {
+                    pix.checkLoad()
+                    if pix.lacksSharedFile { missing += 1 }
+                }
+            }
+        }
+        guard missing > 0 else { return nil }
+        return String(format: NSLocalizedString("Images of this series not downloaded from the shared database: %d. Check the connection to the other computer and try again.", comment: "alert when a 3D viewer cannot open"), Int32(missing))
     }
 
     /// What `check` finds in the series now, or nil when it passes.
@@ -827,10 +902,28 @@ import IsiXPreferences
         return ViewerSender.tag(object) == ViewerToolbarCatalog.vesselAnalysisTag
     }
 
-    /// Brings forward the viewer of `nibName` open on these slices; false
-    /// when there is none.
-    private func bringForward(nibName: String) -> Bool {
-        guard let found = windowArranger.findViewer(nibName: nibName, pixList: viewer.horos_pixList(at: 0)) else { return false }
+    /// The window of `nibName` open on this series, of those that hold every
+    /// movie frame (MPR, CPR, orthogonal MPR and PET-CT). Each answers with the
+    /// list of one frame, the one it shows, the one it opened on or the one the
+    /// 2D viewer shows: moving a player does not make it another window.
+    private func windowOnAnyFrame(nibName: String) -> NSWindowController? {
+        for frame in 0..<max(Int(viewer.horos_maxMovieIndex), 1) {
+            guard let list = viewer.horos_pixList(at: frame) else { continue }
+            if let found = windowArranger.findViewer(nibName: nibName, pixList: list) { return found }
+        }
+        return nil
+    }
+
+    /// The window of `nibName` open on the frame the player shows, of those
+    /// that hold only the frame they opened on (surface rendering, endoscopy).
+    private func windowOnShownFrame(nibName: String) -> NSWindowController? {
+        let time = FourDSeriesGuard.alignedTimeIndex(requested: Int(viewer.horos_curMovieIndex), count: Int(viewer.horos_maxMovieIndex))
+        return windowArranger.findViewer(nibName: nibName, pixList: viewer.horos_pixList(at: time))
+    }
+
+    /// Brings `found` forward; false when there is none.
+    private func bringForward(_ found: NSWindowController?) -> Bool {
+        guard let found else { return false }
         found.window?.makeKeyAndOrderFront(viewer)
         return true
     }
@@ -933,9 +1026,22 @@ import IsiXPreferences
         _ = Unmanaged.passRetained(controller)
     }
 
-    /// `window`'s title followed by the 2D viewer's: "<3D title>: <2D title>".
-    private func retitle(_ window: NSWindowController?) {
-        window?.window?.title = "\(described(window?.window?.title)): \(described(viewer.window?.title))"
+    /// `window`'s title followed by the 2D viewer's: "<3D title>: <2D title>",
+    /// the latter after what `before` says of the time. With several times, each
+    /// can be a series of its own: the title is that of the time shown, `time`
+    /// or the one the 2D viewer shows, and follows it from then on.
+    private func retitle(_ window: Window3DController?, showing time: Int? = nil, before: (Int) -> String = { _ in "" }) {
+        let count = Int(viewer.horos_maxMovieIndex), shown = described(viewer.window?.title)
+        let time = time ?? FourDSeriesGuard.alignedTimeIndex(requested: Int(viewer.horos_curMovieIndex), count: count)
+        let name = described(window?.window?.title)
+        guard count > 1 else {
+            window?.window?.title = "\(name): \(before(time))\(shown)"
+            return
+        }
+        window?.titleOfTimes = ReconstructionWindowTitle(window: name, times: (0..<count).map {
+            before($0) + (viewer.sessionGraph.windowTitle(ofTime: $0) ?? shown)
+        })
+        window?.titleFollows(time: time)
     }
 
     /// A string as %@ prints it: "(null)" for none.
@@ -944,6 +1050,11 @@ import IsiXPreferences
     }
 
     private func alert(_ title: String, _ message: String) {
+        if let reason = viewer.reconstructionOrderWarning() ?? viewer.horos_blending?.reconstructionOrderWarning() {
+            HorosAlertPanel.run(title: title, message: reason + "\n\n" + message,
+                                defaultButton: NSLocalizedString("Review in 2D", comment: ""), alternateButton: nil, otherButton: nil)
+            return
+        }
         HorosAlertPanel.run(title: title, message: message, defaultButton: nil, alternateButton: nil, otherButton: nil)
     }
 

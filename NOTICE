@@ -41,17 +41,28 @@ Credits
   COPYING the GNU GPLv3 they supplement.
   Reused excerpts keep origin headers. Local changes stay attributed here.
 
-Acknowledgments from the Horos release notes
---------------------------------------------
+Native features adapted from IsiX plugins
+-----------------------------------------
 
-The Horos Project thanked these contributors in the release notes that
-shipped with Horos. The acknowledgments are kept here:
+Copyright (c) 2026 Oleksandr Berezovskyi
 
-- Alessandro Volz (@aglv) — Horos 3.3.0: Weasis version update, build system
-  updates and support for Xcode 10; Horos 3.3.1 to 3.3.5: contributions to
-  the bug fixes, enhancements and Mojave compatibility improvements.
-- @dpatriarche — Horos 3.2.0: the 4D Player frame rate is persistently saved.
-- @air-h-128k-il — Horos 3.2.0: ROI colour rotation UI.
+Oleksandr Berezovskyi licensed these plugins under the MIT License.
+The original source revision is 84b89815c8a5a4e1632913d9dee4f88a24a9d800
+of the author's isix-plugins project.
+
+- DicomFix contributed DICOM file repair during import.
+- MSK Measure contributed guided musculoskeletal measurements.
+- CaseAnon contributed the teaching case workflow.
+- CineRender contributed controls for segmented structures and volume measurements.
+- PerfMap contributed semiquantitative analysis of dynamic contrast enhancement.
+
+The native adaptations and integration changes are by Thales Matheus M Santos
+(ThalesMMS). The complete MIT notice is in
+Binaries/Splash/ThirdParty/IsiXPlugins/LICENSE.txt in the source tree and
+Splash/ThirdParty/IsiXPlugins/LICENSE.txt in the application resources.
+Splash/ThirdParty/Provenance.json identifies the source and local adaptations
+for each component. The viewer retains its LGPLv3 license.
+DCMTK, TotalSegmentator and external models have separate license terms.
 
 Local notice that the donor fork's LICENSE does not carry
 ---------------------------------------------------------
@@ -73,9 +84,9 @@ Other libraries actually linked or embedded
 | ITK | Apache-2.0 | Binaries/Splash/ThirdParty/Native/ITK/LICENSE and NOTICE; source selection in Horos/Scripts/external-sources.json |
 | VTK | BSD-3-Clause | Binaries/Splash/ThirdParty/Native/VTK/Copyright.txt; source selection in Horos/Scripts/external-sources.json |
 | OpenJPEG | BSD-2-Clause | Binaries/Splash/ThirdParty/Native/OpenJPEG/LICENSE; pin in Horos/Scripts/external-sources.json |
-| OpenSSL 3.5.9 | Apache-2.0 | Bundled Splash/OpenSSL-LICENSE.txt; original release archive pin in Horos/Scripts/external-sources.json |
+| OpenSSL 3.5.10 | Apache-2.0 | Bundled Splash/OpenSSL-LICENSE.txt; original release archive pin in Horos/Scripts/external-sources.json |
 | CharLS (in DCMTK) | BSD-3-Clause | Binaries/Splash/ThirdParty/Native/DCMTK/dcmjpls/docs/License.txt |
-| DICOM-Swift 4.2.0 (DicomWebClient / DicomWebOIDC / DicomSEG / DicomJPEGXLCodec), Copyright 2025 Thales Matheus Mendonça Santos | Apache-2.0; MIT/BSD dictionary materials; BSD-3-Clause (libjxl, with its PATENTS text), MIT (Brotli, JXLSwift) for the JPEG XL core | Unmodified public package https://github.com/ThalesMMS/DICOM-Swift at e1eeac89d56b4f61183ff94ca7ac4a35d21bd96e. Bundled Splash/DICOM-Swift-LICENSE.txt and Splash/ThirdParty/DICOMSwift contain the public provenance, the pertinent pydicom/DCMTK/GDCM dictionary notices and the libjxl, Brotli and JXLSwift notices of the vendored DicomJPEGXL core that DicomJPEGXLCodec compiles. The other codec, UI, ZIP and server products are not linked by this dependency |
+| DICOM-Swift 5.0.0 (DicomWebClient / DicomWebOIDC / DicomSEG / DicomJPEGXLCodec), Copyright 2025 Thales Matheus Mendonça Santos | Apache-2.0; MIT/BSD dictionary materials; BSD-3-Clause (libjxl, with its PATENTS text), MIT (Brotli, JXLSwift) for the JPEG XL core; MIT (DcmSwift) for ports in DicomData and DicomWebClient | Unmodified public package https://github.com/ThalesMMS/DICOM-Swift at a087f006f1c63f8a2444cb2627d3c16f521721d2. Bundled Splash/DICOM-Swift-LICENSE.txt and Splash/ThirdParty/DICOMSwift contain the public provenance, the pertinent pydicom/DCMTK/GDCM dictionary notices the DcmSwift notice, and the libjxl, Brotli and JXLSwift notices of the vendored DicomJPEGXL core that DicomJPEGXLCodec compiles. The other codec, UI, ZIP and server products are not linked by this dependency |
 | SwiftNIO 2.105.0 and SwiftNIO Transport Services 1.28.0 (NIOCore / NIOHTTP1 / NIOTransportServices), Copyright The SwiftNIO Project; swift-collections 1.3.0 (DequeModule) and swift-atomics 1.3.1, Copyright Apple Inc. and the Swift project authors | Apache-2.0; Runtime Library Exception for swift-collections and swift-atomics | Unmodified public packages https://github.com/apple/swift-nio, https://github.com/apple/swift-nio-transport-services, https://github.com/apple/swift-collections and https://github.com/apple/swift-atomics at the revisions of Package.resolved, linked statically for the web portal and XML-RPC servers. Bundled Splash/ThirdParty/SwiftNIO holds their licenses and the SwiftNIO NOTICE |
 
 Do not treat the tree as uniformly LGPL. Keep the terms and notices for each
@@ -87,7 +98,7 @@ Public DICOM-Swift package selection
 ------------------------------------
 
 Horos selects DicomWebClient, DicomWebOIDC and DicomSEG, with their DicomData,
-DicomCodecs and DicomObjects dependencies, from the exact public 4.2.0 package;
+DicomCodecs and DicomObjects dependencies, from the exact public 5.0.0 package;
 the app and its Decompress service also select DicomJPEGXLCodec, which compiles
 the vendored DicomJPEGXL core. The generated dictionary data preserves pertinent
 pydicom, DCMTK, GDCM and dicom3tools notices, and the JPEG XL core preserves the
@@ -256,3 +267,17 @@ patch.
 Unidentified origin, mixed headers or an unresolved grant is not permission to
 distribute the affected component. Keep each restriction and resolve the
 applicable permission before the affected distribution.
+
+Historical acknowledgments from Horos
+-------------------------------------
+
+We thank everyone who contributed to Horos throughout its development. The
+following individual acknowledgments are preserved from the original Horos
+release notes for historical attribution. They do not represent an
+exhaustive list of contributors.
+
+- Alessandro Volz (@aglv) — Horos 3.3.0: Weasis version update, build system
+  updates and support for Xcode 10; Horos 3.3.1 to 3.3.5: contributions to
+  the bug fixes, enhancements and Mojave compatibility improvements.
+- @dpatriarche — Horos 3.2.0: the 4D Player frame rate is persistently saved.
+- @air-h-128k-il — Horos 3.2.0: ROI colour rotation UI.

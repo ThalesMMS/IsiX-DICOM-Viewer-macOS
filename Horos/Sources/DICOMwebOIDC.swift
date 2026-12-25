@@ -86,20 +86,20 @@ extension DICOMwebOIDCTokenKeychain.Backend {
             return data
         },
         write: { key, data in
-            let status = SecItemUpdate(item(key) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+            let status = ApplicationPasswordItems.update(item(key), [kSecValueData as String: data])
             if status == errSecItemNotFound {
                 var query = item(key)
                 query[kSecValueData as String] = data
                 query[kSecAttrSynchronizable as String] = false
                 query[kSecAttrLabel as String] = "DICOMweb sign-in"
-                let added = SecItemAdd(query as CFDictionary, nil)
+                let added = ApplicationPasswordItems.add(query)
                 guard added == errSecSuccess else { throw DICOMwebCredentials.failure(added) }
             } else if status != errSecSuccess {
                 throw DICOMwebCredentials.failure(status)
             }
         },
         delete: { key in
-            let status = SecItemDelete(item(key) as CFDictionary)
+            let status = ApplicationPasswordItems.delete(item(key))
             guard status == errSecSuccess || status == errSecItemNotFound else { throw DICOMwebCredentials.failure(status) }
         }) }
 }
@@ -209,35 +209,79 @@ public final class DICOMwebOIDC: NSObject {
         try tokenStore.deleteTokens(forKey: nodeIdentifier)
     }
 
+    /// Marks the errors `failure(for:)` makes of a sign-in or a renewal that
+    /// gave no token. An HTTP 401 of the node itself has no mark.
+    private static let signInKey = "HorosDICOMwebSignInFailure"
+
+    /// Whether an error is of the node's sign-in, rather than of the node.
+    static func isSignInFailure(_ error: NSError) -> Bool { error.userInfo[signInKey] != nil }
+
+    private static func signInFailure(_ code: Int, _ message: String, kind: DICOMwebErrorKind) -> NSError {
+        let error = DICOMwebClient.failure(code, message, kind: kind)
+        var info = error.userInfo
+        info[signInKey] = true
+        return NSError(domain: error.domain, code: error.code, userInfo: info)
+    }
+
     /// An error of the identity provider, as the client's errors are: no
     /// token, code or address in its message.
     static func failure(for error: Error) -> Error {
         if error is CancellationError { return DICOMwebClient.cancelledError }
         if let oidc = error as? DicomWebOIDCError {
             if oidc == .signInRequired {
-                return DICOMwebClient.failure(401, "Sign in to the DICOMweb node again: open its authentication in Locations and save it.", kind: .authentication)
+                return signInFailure(401, NSLocalizedString("Sign in to the DICOMweb node again: open its authentication in Locations and save it.", comment: "DICOMweb OpenID Connect"),
+                                     kind: .authentication)
             }
-            return DICOMwebClient.failure(401, "DICOMweb sign-in failed. " + (oidc.errorDescription ?? "") + " Check the node's OpenID Connect settings in Locations.", kind: .authentication)
+            // The provider was busy or failed while the token was renewed: the
+            // node's settings and tokens are as they were, and a later try may
+            // pass, as with a network that failed.
+            if case .providerUnavailable(let statusCode) = oidc {
+                return signInFailure(3, String(format: NSLocalizedString("The DICOMweb node's identity provider is unavailable at the moment (HTTP %ld). Try again later.", comment: "DICOMweb OpenID Connect: %ld is the HTTP status the provider answered with"),
+                                               statusCode), kind: .network)
+            }
+            return signInFailure(401, String(format: NSLocalizedString("DICOMweb sign-in failed. %@ Check the node's OpenID Connect settings in Locations.", comment: "DICOMweb OpenID Connect: %@ is a sentence that says what failed"),
+                                             oidc.errorDescription ?? ""), kind: .authentication)
         }
         let nsError = error as NSError
         if nsError.domain == NSURLErrorDomain {
             if nsError.code == NSURLErrorCancelled { return DICOMwebClient.cancelledError }
-            return DICOMwebClient.failure(3, "The DICOMweb node's identity provider could not be reached. Check its address, its certificate and the network.", kind: .network)
+            return signInFailure(3, NSLocalizedString("The DICOMweb node's identity provider could not be reached. Check its address, its certificate and the network.", comment: "DICOMweb OpenID Connect"),
+                                 kind: .network)
         }
         return error
     }
 }
 
 /// The package's per-request provider, with its errors told as the client's.
-struct DICOMwebOIDCRequestAuthorization: DicomWebAuthorizationProvider {
-    let base: DicomWebOIDCAuthorization
+final class DICOMwebOIDCRequestAuthorization: DicomWebAuthorizationProvider {
+    private let base: DicomWebOIDCAuthorization
+    private let failed = Mutex<NSError?>(nil)
+
+    init(base: DicomWebOIDCAuthorization) { self.base = base }
+
+    /// Why the last request that asked for a token got none; nil when it got
+    /// one. DICOM-Swift's store of files hands over no error but its own and
+    /// the network's, so a store asks here.
+    var failure: NSError? { failed.withLock { $0 } }
 
     func authorizationHeaders() async throws -> [String: String] {
-        do { return try await base.authorizationHeaders() } catch { throw DICOMwebOIDC.failure(for: error) }
+        try await noting { try await base.authorizationHeaders() }
     }
 
     func renewAuthorization(afterRejecting rejected: [String: String]) async throws -> Bool {
-        do { return try await base.renewAuthorization(afterRejecting: rejected) } catch { throw DICOMwebOIDC.failure(for: error) }
+        try await noting { try await base.renewAuthorization(afterRejecting: rejected) }
+    }
+
+    private func noting<Answer: Sendable>(_ ask: () async throws -> Answer) async throws -> Answer {
+        do {
+            let answer = try await ask()
+            failed.withLock { $0 = nil }
+            return answer
+        } catch {
+            let told = DICOMwebOIDC.failure(for: error) as NSError
+            failed.withLock { $0 = told }
+            throw told
+        }
     }
 }
 

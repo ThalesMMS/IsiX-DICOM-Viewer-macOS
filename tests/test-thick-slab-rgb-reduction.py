@@ -39,7 +39,7 @@ Two halves, both built from the sources under test:
      and linked with the sanitised helpers into a probe that builds
      nine RGB slices of 13 x 7 pixels (91, not a multiple of four), whose channel
      values put each channel's maximum and minimum in different, often middle,
-     slices. For MIP and MinIP, thickness 1 to 6, both directions and every
+     slices. For mean, MIP and MinIP, thickness 1 to 6, both directions and every
      position (slabs pulled back from an end included), and again with one slice
      that has no pixels, the result must equal a scalar reference byte for byte.
      The probe runs twice under AddressSanitizer with the allocator filling new
@@ -53,8 +53,8 @@ first half still runs and the test reports itself skipped (exit 2).
     python3 tests/test-thick-slab-rgb-reduction.py <revision>   # negative control
     python3 tests/test-thick-slab-rgb-reduction.py --build-root ../other-checkout
 
-The mean of an RGB slab (mode 1) still copies the current slice, as the code
-documents; that is outside this test.
+The mean reduces all four components, rounded to the nearest byte with
+ties up. The reading at a pixel averages the three projected colour bytes.
 """
 import argparse
 import os
@@ -221,20 +221,24 @@ static void reference( NSArray *slices, int position, int thickness, int directi
     slabRange( position, thickness, direction, (int) slices.count, &low, &high);
     const int step = direction ? -1 : 1;
     *firstUsed = *lastUsed = -1;
+    unsigned int sums[kBytes] = {};
+    int used = 0;
     for( int index = direction ? high : low; index >= low && index <= high; index += step)
     {
         const unsigned char *next = (const unsigned char*) [[slices objectAtIndex: index] fImage];
         if( next == NULL) continue;
-        if( *firstUsed < 0)
-        {
-            memcpy( out, next, kBytes);
-            *firstUsed = index;
-        }
+        if( *firstUsed < 0) *firstUsed = index;
+        if( mode == 1)
+            for( long b = 0; b < kBytes; b++) sums[b] += next[b];
+        else if( !used) memcpy( out, next, kBytes);
         else
             for( long b = 0; b < kBytes; b++)
                 out[ b] = mode == 2 ? MAX( out[ b], next[ b]) : MIN( out[ b], next[ b]);
         *lastUsed = index;
+        used++;
     }
+    if( mode == 1 && used)
+        for( long b = 0; b < kBytes; b++) out[b] = (sums[b] + used / 2) / used;
 }
 
 int main(){ @autoreleasepool {
@@ -256,7 +260,7 @@ int main(){ @autoreleasepool {
         // the first, a middle or the last slice of the slabs around it.
         if( pass == 1) [[slices objectAtIndex: 4] dropPixels];
 
-        for( int mode = 2; mode <= 3; mode++)
+        for( int mode = 1; mode <= 3; mode++)
             for( int thickness = 1; thickness <= 6; thickness++)
                 for( int direction = 0; direction <= 1; direction++)
                     for( int position = 0; position < kSlices; position++)
@@ -271,12 +275,24 @@ int main(){ @autoreleasepool {
                         int first, last;
                         reference( slices, position, thickness, direction, mode, expected, &first, &last);
 
+                        for( int p = 0; p < kWidth * kHeight; p++)
+                        {
+                            const unsigned char *pixel = expected + 4 * p;
+                            float value = (pixel[1] + pixel[2] + pixel[3]) / 3.f;
+                            if( [pix getPixelValueX: p % kWidth Y: p / kWidth] != value)
+                            {
+                                fail( "pixel reading differs from the projected RGB mean");
+                                break;
+                            }
+                        }
+                        if( [pix getPixelValueX: kWidth Y: 0] != 0) fail( "reading past the image");
+
                         // What the arm64 branch used to give: the first slice against the last one.
                         memcpy( naive, [[slices objectAtIndex: first] fImage], kBytes);
                         const unsigned char *lastBytes = (const unsigned char*) [[slices objectAtIndex: last] fImage];
                         for( long b = 0; b < kBytes; b++)
                             naive[ b] = mode == 2 ? MAX( naive[ b], lastBytes[ b]) : MIN( naive[ b], lastBytes[ b]);
-                        if( memcmp( naive, expected, kBytes)) middle++;
+                        if( mode != 1 && memcmp( naive, expected, kBytes)) middle++;
 
                         long differing = 0, tail = 0, firstByte = -1;
                         for( long b = 0; b < kBytes; b++)
@@ -292,7 +308,7 @@ int main(){ @autoreleasepool {
                             snprintf( message, sizeof message,
                                       "%s slab of %d at slice %d, direction %d%s: %ld of %ld bytes differ "
                                       "(%ld in the last pixels a vector does not cover), first at byte %ld",
-                                      mode == 2 ? "maximum" : "minimum", thickness, position, direction,
+                                      mode == 1 ? "mean" : mode == 2 ? "maximum" : "minimum", thickness, position, direction,
                                       pass ? ", slice 4 without pixels" : "", differing, kBytes, tail, firstByte);
                             fail( message);
                             if( tail) tails++;

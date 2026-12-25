@@ -61,9 +61,10 @@ adopt `IsiXPlugin`; otherwise the plugin is refused too.
 | `database.write` | what the user edits: comments, state and report of studies and series, key images; creating albums and changing their studies |
 | `database.import` | writing derived DICOM files of a study; importing files into the local database |
 | `network.send` | the DICOM nodes of Locations with Send on; sending images of the database and DICOM files to them |
+| `network.disabled` | with `network.send`, being told that the user turned DICOM sending off in IsiX apart from a failure of the node (`IsiXPluginError.sendingDisabled`) |
 | `network.query` | the DICOM nodes of Locations with Query/Retrieve on; C-FIND of studies, series and the modality worklist |
 | `xmlrpc` | XML-RPC methods of the plugin's own, answered through the application's XML-RPC interface |
-| `report` | commands in the Report menu of the application's plugins (`IsiXCommand.Placement.report`) |
+| `report` | commands in the Report menu (`IsiXCommand.Placement.report`) and optional draft review with `database.read` |
 | `viewer.4d` | opening several series of the database together in one viewer, each a phase (`IsiXDatabase.open4DViewer(forSeries:)`) |
 | `roi.color` | with `roi`, setting the colour and opacity of a ROI when it is created and later (`IsiXROIDraft.color` and `opacity`, `IsiXROIUpdate.color` and `opacity`) |
 | `roi.batch` | with `roi`, ROIs many at a time: `addROIs(_:)`, `rois(matching:)`, `updateROIs(matching:_:)` and `removeROIs(matching:)` |
@@ -76,6 +77,13 @@ adopt `IsiXPlugin`; otherwise the plugin is refused too.
 | `viewer.mpr` | read MPR windows and measurements, receive mouse input and draw on individual planes, with `viewer.read` |
 | `viewer.mpr.drive` | move the cross and align a 3D MPR plane, with `viewer.read` and `viewer.mpr` |
 | `viewer.volume` | the images of a phase read as one volume off the main actor, with `viewer.read` (`volume(phase:progress:)`), and the statistics of a region over the volume: a set of ROIs, with `roi` (`volumeStatistics(of:progress:)`), or one label of a mask layer, with `viewer.mask` (`volumeStatistics(ofLabel:inMaskLayer:progress:)`) |
+| `viewer.source` | a result refused when the images it was computed from are no longer where they were read: `sourceGeometry` of `IsiXMaskLayerDraft` and `IsiXDerivedSeries`, and `addROIs(_:sourceGeometry:)`, each with the capability of its call |
+| `viewer.unit` | the unit of a derived series, with `viewer.write`: `valueUnit` of `IsiXDerivedSeries` |
+| `database.record` | the series and images of one study of the database when others have the same DICOM identifiers, with `database.read` (`series(of:)`, `images(of:)`) |
+| `database.identity` | which local database the calls read, and holding to it: `info()` and `pinned()` of `IsiXDatabase` |
+| `database.arrival` | being told when a study stopped arriving (`IsiXEvent.studyArrived`), with `database.read` |
+| `database.series` | naming one series of the database when it split a DICOM series in several (`IsiXSeries.databaseKey`) |
+| `database.modality` | writing a derived series of the modality of the image it was made from, with `database.import` (`IsiXDerivedSeriesRequest.keepsSourceModality`) |
 
 A call that needs a capability the plugin did not declare throws
 `IsiXPluginError.capabilityNotDeclared`.
@@ -136,6 +144,26 @@ capability; without it `register` throws `capabilityNotDeclared`. The menu
 and the capability came after the first version 1 applications (see
 Compatibility).
 
+**Reviewing a draft with the study's report**
+
+`context.reviewReportDraft(studyInstanceUID:seriesInstanceUID:revision:operation:text:isCurrent:completion:)`
+offers plain text to the host's RTF editor. It needs `report` and
+`database.read`. Supply an immutable revision identifier, a fresh operation
+UUID for each user request and the reviewed text (up to 1 MiB in UTF-8).
+Keep the same operation pending while the user reviews it. The host checks
+the study, series, lock, validation state and document again before insertion.
+In `isCurrent`, recheck the source viewer, series, revision and preview.
+Return false if any have changed or the preview has closed.
+
+A false return from `reviewReportDraft` means no review started. Offer an
+explicit manual copy or export in that case. This also works on earlier v1
+runtimes without the optional bridge. A true return means the host opened a
+review. While the plugin is active, the main-actor completion reports
+`true` for insertion, `false` for refusal or `nil` for cancellation.
+The user chooses whether to append or insert at the cursor. Editing and saving
+a separate copy stay under the user's control. This API does not require
+`database.write` and never attaches, replaces or signs a report.
+
 A command can suggest a keyboard shortcut for itself, with the
 `command.shortcut` capability:
 
@@ -187,6 +215,18 @@ closes the window, `isOpen` is false and every call throws
   centre of the first pixel at (0, 0).
 - `attributes`: modality, UIDs, echo and repetition time, acquisition date,
   rescale, SUV.
+- `try viewer.planarCalibration(slice:phase:)` requires `viewer.read` and
+  returns a copy for that frame. Older v1 hosts return nil. Use the
+  zero-based inclusive bounds of each ultrasound region, its spatial format,
+  data type and both unit codes before interpreting the signed deltas.
+  For a single applicable 2D tissue region with both units in centimetres,
+  multiply the X and Y increments by 10 separately for mm per pixel.
+  Never substitute the global spacing for a missing regional calibration.
+  Radiographs expose view position, patient orientation and the declared
+  collimator shapes. Coordinates in these shapes are **one-based** as in
+  DICOM, with circle centres and polygon vertices given row first. An empty
+  dictionary indicates no declared shapes. An empty coordinate list for a
+  named shape indicates invalid or unsupported data.
 
 `geometry(slice:phase:)` and `attributes(slice:phase:)` return the geometry
 and the attributes of an image without copying its pixels: walking the slices
@@ -217,7 +257,13 @@ whose cancellation stops it with `CancellationError`. It throws `staleImage`
 when an image changed while it was copied (a filter, a commit, another series
 loaded): read again. A colour series has no volume of values
 (`invalidValue`), and images of different sizes make none
-(`dimensionMismatch`).
+(`dimensionMismatch`). Slices nobody acquired make none either: one whose file
+is incomplete or cannot be read, which would read as zeros, and one the viewer
+inserted empty to fill a spacing gap. The call throws `hostFailure` with a text
+for the user, in the application's language, that names the slices by the
+numbers the viewer shows: show it, and do not replace it by one of your own.
+`volumeStatistics(ofLabel:inMaskLayer:progress:)` refuses such a phase, and
+`volumeStatistics(of:progress:)` a ROI on such a slice.
 
 ```swift
 try context.startTask(named: "Histogram") { progress in
@@ -234,13 +280,24 @@ The ROIs enclose an area: rectangles, ovals, polygons and brushes; another
 kind throws `unsupportedROIKind`, ROIs of several phases `invalidROI`.
 `volumeStatistics(ofLabel:inMaskLayer:progress:)` (with `viewer.mask`)
 measures the voxels of a mask layer that hold one label, over every image of
-the layer's phase, off the main actor. Both return an `IsiXVolumeStatistics`:
+the layer's phase, off the main actor. Each slice of the layer is measured on
+the image that lies where the slice was laid, whatever the order of the stack
+since; it throws `dimensionMismatch` when a slice has no image there. Both return an `IsiXVolumeStatistics`:
 the voxel count, mean, sample standard deviation (n - 1), minimum, maximum and
 sum of the values, and `volume`, the voxels times the pixel spacing of their
 image times the slice spacing of the phase, in mm³ (`volumeInMilliliters` in
 ml). Without the ROIs of an image overlapping, the voxel count and the sum are
 those of the 2D statistics of the ROIs added up, and the mean and deviation
 those of their pixels taken together.
+
+Where the file maps its pixels to physical values (Real World Value Mapping),
+the statistics of ROIs, `volumeStatistics(of:progress:)` included, are of those
+values, as the label of the ROI shows them. A pixel without a value counts in
+`volume` and not in `voxelCount`, the mean or the sum. ROIs whose values are of
+different quantities or units, or whose mapping is ambiguous, are not measured
+together: the call throws `hostFailure` with a text for the user.
+`volume(phase:progress:)` and the statistics of a label read the images'
+pixels, without that mapping.
 
 ### Derived series
 
@@ -251,13 +308,26 @@ image's size. The new images keep their sources' geometry, patient and study;
 the series lives in memory and is not stored. The call returns the new
 viewer's handle. A map computed in a task is opened from the main actor once
 the task is done; look the source viewer up again with `viewer(withID:)` and
-open nothing if it closed meanwhile.
+open nothing if it closed meanwhile. The images may also have changed order:
+give the geometry read with them, as below, and see "Results of a task".
 
 ```swift
+let source = try viewer.geometry(slice: 0, phase: 0)   // read with the pixels, before the task
+// ... once the task is done:
 let map = IsiXDerivedImage(sourceSlice: 0, sourcePhase: 0,
                            pixels: try IsiXPixelBuffer(width: w, height: h, samples: values))
-let mapViewer = try viewer.openDerivedSeries(IsiXDerivedSeries(images: [map]))
+var series = IsiXDerivedSeries(images: [map])
+series.sourceGeometry = [source]                        // needs viewer.source
+series.valueUnit = .named("ml/100 ml/min")              // needs viewer.unit
+let mapViewer = try viewer.openDerivedSeries(series)
 ```
+
+`valueUnit` says what the values measure. The application writes that unit in
+the labels of the ROIs, in the statistics and beside the value under the
+mouse: `.named(_:)` for a map with a unit of its own, `.source` for images
+that keep the unit of theirs, as a filtered CT keeps HU. Without it the values
+have no unit: a map computed from a CT is not in HU, nor a ratio of two PETs
+in SUV, and the application no longer writes those beside them.
 
 ### Ownership and lifetime
 
@@ -280,7 +350,8 @@ let mapViewer = try viewer.openDerivedSeries(IsiXDerivedSeries(images: [map]))
 `rois(slice:phase:)` lists the ROIs of an image as `IsiXROI` values: kind,
 name, comment, slice, phase, points in pixel coordinates and in patient
 coordinates, whether it is selected and whether the viewer shows its text box
-(name and measurements). `updateROI(_:_:)` changes a ROI in place, keeping its
+(name and measurements). An outline the user drew freehand is of kind `pencil`,
+which a plugin only reads. `updateROI(_:_:)` changes a ROI in place, keeping its
 identifier: an `IsiXROIUpdate` sets its points, name, comment, selection or
 text box, and turns a rectangle or an oval into the polygon of the points it
 is given, as the application does when it rotates one. `addROI(_:)` creates a point, line, rectangle, oval, polygon,
@@ -290,7 +361,11 @@ text one point, its middle: the text shown is the ROI's name, with its
 comment under it. `IsiXROIDraft(mask:)` creates a brush ROI from an `IsiXROIMask`: the
 values of a rectangle of the image, non-zero inside, from its top left pixel;
 the pixels outside the image are left out, and a mask with nothing inside is
-refused. A brush ROI's mask is not read back.
+refused. With `roi` and `roi.identity`, `viewer.brushMask(of: id)` returns a
+copy of a brush in image pixels, clipped to its own image and positioned by
+`column` and `row`. Read the mask again to see later edits. The method returns
+`nil` on hosts without brush access. A supported host throws for a missing,
+empty or non-brush ROI. Reading the mask never selects or modifies the ROI.
 
 A ROI's colour and opacity are set when it is created, with `color` and
 `opacity` of the draft, and changed later, with `color` and `opacity` of an
@@ -381,12 +456,26 @@ time-intensity curve needs.
 loading its series, also when it replaced its series), `viewerWillClose`,
 `sliceChanged` and `roiChanged` (added, modified, removed, selected), and, with
 `database.read`, `imagesAdded`: images entered the local database (imported,
-received, retrieved), one batch at a time and once more when the import ends
-(`isComplete`, with every image it added), with the SOP Instance UIDs received
+received, retrieved), one batch at a time, with the SOP Instance UIDs received
 from the network by the AE title that sent them. Keep the
 returned `IsiXObservation`: the handler is called until `invalidate()`, until
 the observation is released, or until the plugin is deactivated, whichever
 comes first.
+
+`imagesAdded` comes twice for each batch: with the images added, and once more,
+with `isComplete`, with every image of the batch, those the database already
+had included, as when an exam is sent again. `isComplete` ends a batch, not an
+exam: an exam received from the network arrives in several batches, each with a
+part of its images.
+
+`studyArrived` (with `database.read` and `database.arrival`) is the event to
+start from when the whole exam is needed. It gives a study once no image of it
+came for a while, at least 30 seconds and longer when the user has the incoming
+folder looked at less often. It is a pause, not a promise: images that come
+later give the event again when they stop, so work done for a study must bear
+being repeated. Images the plugin itself adds to the study count too: a plugin
+that writes a series for each study told must recognize its own. An exam still
+arriving when the application quits gives no event.
 
 ## Mouse and keys on the image
 
@@ -509,7 +598,9 @@ try viewer.updateMaskLayer(layer.id, IsiXMaskLayerUpdate(labels: [liver]))
 - `updateMaskLayer(_:_:)` changes the name, the opacity, the visibility and
   the labels: each label given takes the place of the layer's label of the
   same value, or joins them, and the others stay. It copies no voxel.
-  `replaceMaskVoxels(_:slices:with:)` replaces the labels of some slices.
+  `replaceMaskVoxels(_:slices:with:)` replaces the labels of some slices,
+  numbered as in the layer's volume, in the order it was given: they stay the
+  same when the viewer turns its stack end for end.
 - A label's opacity is times the layer's. A value without a label, and a
   hidden label, are not drawn.
 - The layer goes, unsaved and without a question, when the viewer shows
@@ -612,6 +703,36 @@ try context.startTask(named: "Segment") { progress in
 In applications before the listing, a task ran the same way and nothing
 showed it; a plugin needs no capability to be listed.
 
+### Results of a task
+
+A result goes back by slice number, and the number may name another image by
+then. The application turns the stack of a viewer end for end when the user
+opens a 3D MPR, a MIP or a volume rendering of it or chooses a thick slab;
+the viewer and its identifier stay the same and no event tells of it. A mask,
+ROIs or a map delivered afterwards would lie on the mirrored slices.
+
+With `viewer.source`, give the geometry of the images as they were read, and
+the call throws `staleImage` and creates nothing when one of them lies
+elsewhere now:
+
+- `IsiXMaskLayerDraft.sourceGeometry`: one for each slice of the volume, such
+  as `IsiXVolume.geometries`;
+- `IsiXDerivedSeries.sourceGeometry`: that of the source of each image;
+- `addROIs(_:sourceGeometry:)`: that of the image of each draft.
+
+```swift
+let volume = try await viewer.volume(progress: progress)
+var draft = IsiXMaskLayerDraft(name: "Organs", labels: organs, volume: try await segment(volume), phase: volume.phase)
+draft.sourceGeometry = volume.geometries
+try await viewer.addMaskLayer(draft)
+```
+
+Only the position and the orientation are compared: the slice interval is
+measured again on images that did not move. Another count of geometries
+throws `dimensionMismatch`. Images without a position in the patient cannot
+be told apart this way. On `staleImage`, read the series again and compute
+again, or put the result in the new order yourself by comparing the geometry.
+
 ## Database
 
 `context.database()` gives `selectedStudies()`, `study(withInstanceUID:)`,
@@ -637,13 +758,33 @@ let files = try await database.writeDerivedSeries(
 let result = try await database.importFiles(at: files)
 ```
 
+While a plugin awaits either call the application goes on working: the import
+copies and indexes on another thread, and the writer lets other work in between
+two images. Cancelling the task that waits, as Cancel does in the Activity
+panel, throws `CancellationError`: files written or copied so far are removed,
+and images already in the database stay there.
+
 Grayscale images (`.float32`, in modality units) are written too, as signed
 16-bit samples with a Rescale Slope: exactly when every value is whole and
 from -32768 to 32767, otherwise scaled to that range (within half a step of
-the slope). A request can name the image whose patient, study and modality the
+the slope). A request can name the image whose patient and study the
 files copy (`sourceSOPInstanceUID`), continue a series written before
 (`seriesInstanceUID`, `firstInstanceNumber`), and give a series number, a
-window and the geometry of each image.
+window and the geometry of each image. Without a number, a request that
+continues a series takes the one the series has in the study, or one made from
+its UID, the same each time; a request that names no series makes a number from
+the time. The database keeps images of one series with different numbers as
+different series, so give each request the number you gave the first. A window or a geometry with a value that
+is not a finite number, as one computed from a map with NaN, throws
+`invalidValue` and nothing is written.
+
+The files are secondary captures (modality SC, values without a unit), which is
+right for a photo or a map. For images that measure what their source does, as a
+CT with less noise, `keepsSourceModality` (with `database.modality`) writes the
+modality, the SOP class and the unit of the image named in
+`sourceSOPInstanceUID`, so that the series opens as a CT in HU, an MR or a PET.
+It takes grayscale images alone, in the unit of the source's file: for a PET,
+not in SUV.
 
 Each of these calls has a synchronous form of the same name, for code on the
 main actor that cannot wait (`try database.importFiles(at: files)`), and the
@@ -654,12 +795,14 @@ rest of the database is synchronous, on the main actor, as viewers are:
   description, modality, comment, dates, state, limit), `series(withInstanceUID:)`,
   `images(inSeries:)` and `images(withSOPInstanceUID:)`: `IsiXDatabaseImage`
   gives an image's attributes and its file, which the plugin reads and never
-  changes; `albums()` and `studies(inAlbum:)`; `openViewer(forSeries:)` opens a
+  changes; `series(of:)` and `images(of:)` (with `database.record`) take a
+  record in place of a UID, as below; `albums()` and `studies(inAlbum:)`; `openViewer(forSeries:)` opens a
   series in a new 2D viewer (`database.read`).
 - `open4DViewer(forSeries:)` (`database.read` and `viewer.4d`) opens several
   series together in one new 2D viewer, each series a phase of it, in the
   order given: the echoes of a multi-echo acquisition, or one volume at
-  several times. The viewer plays them as its 4D series, and the plugin
+  several times. Echoes that came as one DICOM series are named by their keys, as
+  below. The viewer plays them as its 4D series, and the plugin
   reads them phase by phase (`image(slice:phase:)`, `setCurrentPhase(_:)`,
   `statistics(of:slice:phase:)`). It takes at least two series, each named
   once, all with the same number of images and images of one size:
@@ -678,6 +821,77 @@ rest of the database is synchronous, on the main actor, as viewers are:
   changing them throws `invalidValue`; an unknown study throws `notFound` and
   nothing is added.
 
+### Studies with the same identifiers
+
+A Study Instance UID can name more than one study of the database: an exam
+and its anonymized copy, when the anonymization kept the UIDs, or two parts of
+an exam that arrived with different patient names. `series(inStudy:)` and
+`images(inSeries:)` give what every one of them has under the UID. A plugin
+that starts from a selection, or writes anything about the patient, asks by
+the record instead, with `database.record`:
+
+```swift
+for study in try database.selection().studies {
+    for series in try database.series(of: study) {
+        let files = try database.images(of: series).compactMap(\.file)   // of this study only
+        // ...
+    }
+}
+```
+
+`databaseID` of `IsiXStudy` and `IsiXSeries` tells the records apart: two
+studies with one UID have different ones, and the parts the database may keep
+of one series in one study have the same. They sort in the order the studies
+were added to the database, which `dateAdded` does not tell: that date changes
+when a study gets more files or is received again.
+
+### Series the database split
+
+The application may keep one DICOM series as several, as the user's preferences
+say: the echoes of a multi-echo acquisition, or the phases of a cardiac one.
+The clips of an ultrasound series are kept apart too, and the localizers that
+share the series of the slices. The user sees and opens each one alone.
+
+A plugin that does not declare `database.series` gets such a series once from
+`series(inStudy:)` and `series(of:)`, with the images of all its parts counted,
+which are those `images(inSeries:)` gives for the UID. One that declares it
+gets a record of each part, all with the same `seriesInstanceUID`, and reads
+the images of a study once by going through the UIDs or through the parts, not
+both. The `databaseKey` of a part names it, in place of the UID, in
+`openViewer(forSeries:)`, `open4DViewer(forSeries:)`, `images(inSeries:)`,
+`series(withInstanceUID:)` and `updateSeries(_:_:)`:
+
+```swift
+let echoes = try database.series(inStudy: uid).filter { $0.seriesInstanceUID == multiEcho }
+try database.open4DViewer(forSeries: echoes.compactMap(\.databaseKey))
+```
+
+Given a UID that several series have, `images(inSeries:)` returns the images of
+all of them and `updateSeries(_:_:)` changes them all, while the calls that
+open a viewer throw `invalidValue`: they do not choose one. A key is no DICOM
+identifier; use it in the session that gave it.
+
+### Which database
+
+The user may have several local databases, and `context.database()` reads the
+one selected in Sources at the moment of each call. With `database.identity`,
+`info()` gives its name, an identifier that stays the same between sessions
+and whether it is the application's own; `pinned()` gives the same database
+held to that one:
+
+```swift
+let database = try context.database().pinned()
+try context.startTask(named: "Export") { progress in
+    // Throws IsiXPluginError.databaseChanged once the user selects another database.
+    let series = try await database.series(inStudy: uid)
+}
+```
+
+Without it, a task that goes through many studies finds none of them after the
+user selects another database. A plugin that works by itself, on a schedule,
+keeps the identifier and checks it before it starts. A send of files
+(`IsiXSendRequest.files`) does not depend on the database selected.
+
 ## Network
 
 `context.network()` (with `network.send` or `network.query`) gives the DICOM
@@ -693,15 +907,20 @@ queries.
 - `nodes()`: the nodes the plugin may use.
 - `send(_:to:)`: an `IsiXSendRequest` of studies, series and images of the
   database (by UID) and DICOM files the plugin wrote; returns an
-  `IsiXSendResult` (files sent, failed, and why). A send that cannot start
-  throws `networkFailure`.
+  `IsiXSendResult` (files sent, failed, and why). A send that cannot start,
+  or that loses the node before it took a file, throws `networkFailure`; with
+  `network.disabled`, one refused because DICOM sending is turned off in the
+  application, for every node, throws `sendingDisabled`.
 - `find(_:on:)`: an `IsiXNetworkQuery` at the `.study` or `.series` level
   (Study Root) or `.worklist` (Modality Worklist); each `IsiXQueryMatch` gives
   the attributes the node answered by DICOM keyword, the worklist's scheduled
   step attributes from its first step.
 
 The forms without `async` wait for the node on the calling thread and may be
-called from any thread; on the main actor use the `async` forms.
+called from any thread; on the main actor use the `async` forms. Cancelling the
+task that waits for an `async` form - Cancel in the Activity panel, for a task
+of `startTask` - throws `CancellationError`: `send` stops at its next file, and
+what had gone stays on the node; `find` returns at once.
 
 ## XML-RPC
 
@@ -807,8 +1026,9 @@ stays 1. Enumerations may gain cases: handle `@unknown default`. An
 incompatible change would be a new API version, which the application
 declares and checks before loading anything.
 
-A plugin that uses what a later kit added does not load in an application
-whose kit lacks it. Each addition that a plugin can depend on comes with a
+Optional calls such as `reviewReportDraft` and `brushMask(of:)` check for support
+at runtime and can fall back when the host lacks it. A plugin that links a
+new framework symbol requires a kit that provides it. Each such addition comes with a
 capability, which the older application does not know: it refuses the plugin
 before loading it, and its Plugins window says which capability is missing,
 in place of a load that fails on a missing symbol.
@@ -826,9 +1046,18 @@ in place of a load that fails on a missing symbol.
 | `IsiXROIGroup`; `comment`, `group`, `isLocked` and `isHidden` of `IsiXROIDraft`; `group`, `isLocked` and `isHidden` of `IsiXROIUpdate` and `IsiXROI` | `roi.attributes` | after 6.1.2 |
 | `IsiXViewer.roi(withID:)`; `IsiXROIID(uuidString:)`; identifiers kept across sessions | `roi.identity` | after 6.1.2 |
 | `IsiXROIDraft` of kind `angle` and `text` | `roi` | after 6.1.2 |
+| `IsiXROIKind.pencil`, read only; `other` before | `roi` | after 6.1.3 |
 | `IsiXViewer.addMaskLayer(_:)`, `maskLayers()`, `updateMaskLayer(_:_:)`, `replaceMaskVoxels(_:slices:with:)`, `removeMaskLayer(_:)`; `IsiXLabelVolume`, `IsiXMaskLabel`, `IsiXMaskLayer`; `IsiXPluginError.maskLayerNotFound` | `viewer.mask` | after 6.1.2 |
 | `IsiXViewer.saveMaskLayer(_:as:progress:)`, `IsiXDatabase.segmentations(forSeries:)`, `readSegmentation(seriesInstanceUID:ontoSeries:phase:progress:)`, `readSegmentationResult(seriesInstanceUID:ontoSeries:phase:progress:)`; `IsiXSegmentationOptions`, `IsiXSegmentationSummary`, `IsiXSegmentationReadResult` | `dicom.seg` | after 6.1.2 |
 | `IsiXViewer.volume(phase:progress:)`, `volumeStatistics(of:progress:)`, `volumeStatistics(ofLabel:inMaskLayer:progress:)`; `IsiXVolume`, `IsiXVolumeStatistics` | `viewer.volume` | after 6.1.2 |
+| `sourceGeometry` of `IsiXMaskLayerDraft` and of `IsiXDerivedSeries`; `IsiXViewer.addROIs(_:sourceGeometry:)` | `viewer.source` | after 6.1.3 |
+| `IsiXValueUnit`; `valueUnit` of `IsiXDerivedSeries` | `viewer.unit` | after 6.1.3 |
+| `IsiXDatabase.series(of:)`, `images(of:)`; `IsiXDatabaseRecordID`; `databaseID` of `IsiXStudy` and `IsiXSeries` | `database.record` | after 6.1.3 |
+| `IsiXDatabase.info()`, `pinned()`; `IsiXDatabaseInfo`; `IsiXPluginError.databaseChanged` | `database.identity` | after 6.1.3 |
+| `IsiXEvent.studyArrived`, `IsiXStudyArrival` | `database.arrival` | after 6.1.3 |
+| `databaseKey` of `IsiXSeries`, taken by the calls that take a series, and a record of each part; until then `openViewer(forSeries:)` opened any one of those with the UID, and `series(inStudy:)` gave the parts to every plugin | `database.series` | after 6.1.3 |
+| `keepsSourceModality` of `IsiXDerivedSeriesRequest` | `database.modality` | after 6.1.3 |
+| `IsiXPluginError.sendingDisabled`; `networkFailure` before, and without the capability | `network.disabled` | after 6.1.3 |
 
 ## Installing
 

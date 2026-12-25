@@ -95,29 +95,12 @@ fileprivate func objcSendFloat(_ target: Any?, _ selectorName: String) -> Float 
     return unsafeBitCast(implementation, to: Send.self)(target as AnyObject, selector)
 }
 
-/// `[views makeObjectsPerformSelector: @selector(display)]`, which Swift does
-/// not offer: `views` is a series view's list of image views.
-@MainActor fileprivate func makeViewsDisplay(_ views: Any?) {
-    for case let view as NSView in views as? [Any] ?? [] {
-        view.display()
-    }
-}
-
-/// C conversion of a float to `long`, as arm64 does it: saturating, NaN to 0.
-fileprivate func cLong(_ x: Float) -> Int {
-    if x.isNaN { return 0 }
-    if x >= 9223372036854775807.0 { return Int.max }
-    if x <= -9223372036854775808.0 { return Int.min }
-    return Int(x)
-}
-
-/// `[DCMView angleBetweenVector: a+6 andVector: b+6]` of two orientations.
-@MainActor fileprivate func normalsAngle(_ orientA: inout [Float], _ orientB: inout [Float]) -> Float {
-    return orientA.withUnsafeMutableBufferPointer { a in
-        orientB.withUnsafeMutableBufferPointer { b in
-            DCMView.angleBetweenVector(a.baseAddress! + 6, andVector: b.baseAddress! + 6)
-        }
-    }
+/// How the planes of the images two viewers show lie to each other.
+@MainActor fileprivate func fusionPlanes(_ a: ViewerController, _ b: ViewerController, tolerance: Float) -> FusionPlanes {
+    var orientA = [Float](repeating: 0, count: 9), orientB = [Float](repeating: 0, count: 9)
+    a.imageView()?.curDCM?.orientation(&orientA)
+    b.imageView()?.curDCM?.orientation(&orientB)
+    return FusionPlanes.relation(orientA, orientB, tolerance: tolerance)
 }
 
 /// `[NSString stringWithFormat:@"%0.0f%%", (float) (value + 256.) / 5.12]`.
@@ -134,6 +117,9 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
     private let preferences: any PreferenceStore
     private let registry: ViewerRegistry
     private let sync: ViewerSyncState
+    /// The user asks for the fusion being made, and is told each time what it
+    /// goes by; the application makes again one it undid for its own work.
+    private var isRequested = false
 
     init(viewer: ViewerController, processGraph: ProcessGraph, preferences: any PreferenceStore) {
         self.viewer = viewer
@@ -146,9 +132,24 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
     /// sheet with: the types up to 12 were taken before it.
     static let divisionBlendingType: Int32 = 13
 
-    /// The name of the fusion plug-in of the sheet's menu item `index`.
-    private func fusionPlugin(at index: Int) -> String? {
-        PluginManager.fusionPlugins()?.object(at: index) as? String
+    /// The commands of the fusion plug-ins' menu, in the order they are shown:
+    /// its first item is the heading, and a plug-in with several commands has
+    /// them in a submenu.
+    static func fusionCommands(in menu: NSMenu?) -> [NSMenuItem] {
+        (menu?.items.dropFirst() ?? []).flatMap { $0.submenu?.items ?? [$0] }.filter { !$0.isSeparatorItem }
+    }
+
+    /// Makes the commands of the menu end the sheet, each with its own code:
+    /// the tag is the place of the command in `fusionCommands`, counted from 1,
+    /// negative because the positive codes are the blending types. The heading
+    /// ends it with 0, which does nothing.
+    static func prepareFusionCommands(in menu: NSMenu?, target: AnyObject, action: Selector) {
+        let heading = menu?.items.first
+        for (tag, item) in ((heading.map { [$0] } ?? []) + fusionCommands(in: menu)).enumerated() {
+            item.tag = -tag
+            item.target = target
+            item.action = action
+        }
     }
 
     // MARK: - Fusion
@@ -184,16 +185,21 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
 
                             if a.blending() == nil {
                                 let b = vPET
+                                // Two series whose positions are of different patient spaces are
+                                // fused when the user asks for it, which says so, and not by themselves.
+                                if sender == nil && !shareSpace(a, b) { continue }
+                                // So is a series in colour, as a flattened fusion: a picture
+                                // that has the PET in it, which was drawn on it again.
+                                if sender == nil && (isPicture(a) || isPicture(b)) { continue }
 
-                                var orientA = [Float](repeating: 0, count: 9), orientB = [Float](repeating: 0, count: 9)
-
-                                a.imageView()?.curDCM?.orientation(&orientA)
-                                b.imageView()?.curDCM?.orientation(&orientB)
-
-                                if normalsAngle(&orientA, &orientB) < preferences[ViewerPreferences.parallelPlaneTolerance] {
+                                // Series turned within the plane are fused when the
+                                // user asks for it, which warns and offers to reorient
+                                // them, and not of the application's own accord.
+                                let planes = fusionPlanes(a, b, tolerance: preferences[ViewerPreferences.parallelPlaneTolerance])
+                                if planes == .aligned || (planes == .turnedInPlane && sender != nil) {
                                     if a.isGantryTitled() == false && b.isGantryTitled() == false {
                                         a.imageView()?.sendSyncMessage(0)
-                                        a.fusion.activateBlending(b)
+                                        if sender != nil { a.fusion.requestBlending(b) } else { a.fusion.activateBlending(b) }
 
                                         fused = true
                                         if sender != nil { return }
@@ -213,6 +219,21 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
         }
     }
 
+    /// Whether the viewer shows colours, which are no values of a modality.
+    private func isPicture(_ viewer: ViewerController) -> Bool {
+        viewer.imageView()?.curDCM?.isRGB == true
+    }
+
+    /// Whether a position is one point of the patient in the two viewers: one
+    /// study and frame of reference, or registered.
+    private func shareSpace(_ a: ViewerController, _ b: ViewerController) -> Bool {
+        a.registeredViewer() === b || b.registeredViewer() === a ||
+            ViewerReferenceLines.sameThreeDWorld(destinationFrame: a.imageView()?.curDCM?.frameofReferenceUID,
+                                                 sourceFrame: b.imageView()?.curDCM?.frameofReferenceUID,
+                                                 destinationStudy: a.studyInstanceUID(), sourceStudy: b.studyInstanceUID(),
+                                                 useFrameOfReference: preferences[ViewerPreferences.useFrameofReferenceUID])
+    }
+
     func activateBlending(_ bC: ViewerController!) {
         if noActivateBlendingReentry > 0 {
             return
@@ -226,6 +247,13 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
         noActivateBlendingReentry -= 1
     }
 
+    /// The fusion the user asks for, by the command or by the sheet.
+    func requestBlending(_ bC: ViewerController!) {
+        isRequested = true
+        activateBlending(bC)
+        isRequested = false
+    }
+
     /// The body of -ActivateBlending:, under its reentry guard. The guard
     /// turns away a -ActivateBlending: that the body causes indirectly (an
     /// alert's event loop, a notification); the body's own calls, which undo
@@ -237,22 +265,33 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
             if bC === viewer { return }
             if viewer.horos_blending === bC { return }
 
+            // The questions come first: until the user agrees, neither this
+            // viewer nor the fusion it already has is changed.
+            var fused = bC, acceptedSpaces: [String?]?
             if let bC {
                 if let reason = viewer.fourDFusionRefusalReason(forOverlay: bC) {
                     _ = HorosAlertPanel.run(title: NSLocalizedString("PET-CT Fusion", comment: ""), message: reason,
                                             defaultButton: nil, alternateButton: nil, otherButton: nil)
                     return
                 }
+                if needsAgreement(with: bC) {
+                    let spaces: [String?] = [viewer, bC].flatMap { [$0.studyInstanceUID(), $0.imageView()?.curDCM?.frameofReferenceUID] }
+                    guard agrees(toFuse: bC, in: spaces) else { return }
+                    acceptedSpaces = spaces
+                }
+                guard let agreed = seriesToFuse(bC) else { return }
+                fused = agreed
             }
 
-            if viewer.horos_blending != nil && bC != nil {
+            if viewer.horos_blending != nil && fused != nil {
                 activateBlendingInside(nil)
             }
 
             viewer.horos_imageView?.sendSyncMessage(0)
 
             // blendingController = bC; (not retained)
-            viewer.horos_assignBlendingController(bC)
+            viewer.horos_assignBlendingController(fused)
+            if let fused { sync.setFusionAccepted(of: fused, over: viewer, in: acceptedSpaces) }
 
             if viewer.horos_blending != nil {
                 NSLog("Blending Activated!")
@@ -267,83 +306,30 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
                     TemporaryPreferenceHolds.standard.choose(true, for: ViewerPreferences.copySettings)
                 }
 
-                var orientA = [Float](repeating: 0, count: 9), orientB = [Float](repeating: 0, count: 9)
+                viewer.horos_imageView?.blending = viewer.horos_blending?.imageView()
+                if let view = viewer.horos_imageView { ViewerFusedPair.settleFlips(of: view) }
+                ViewerFusedPair.frame(with: viewer, fresh: isRequested, starts: isRequested)
+                viewer.horos_blendingSlider?.isEnabled = true
+                viewer.horos_blendingPercentage?.isEnabled = true
+                viewer.horos_blendingPercentage?.stringValue = blendingPercentageString(viewer.horos_blendingSlider?.floatValue ?? 0)
 
-                var proceed = false
-
-                viewer.imageView()?.curDCM?.orientation(&orientA)
-                viewer.horos_blending?.imageView()?.curDCM?.orientation(&orientB)
-
-                if orientB[6] == 0 && orientB[7] == 0 && orientB[8] == 0 { proceed = true }
-                if orientA[6] == 0 && orientA[7] == 0 && orientA[8] == 0 { proceed = true }
-
-                if normalsAngle(&orientA, &orientB) > preferences[ViewerPreferences.parallelPlaneTolerance] {  // Planes are not paralel!
-                    // FROM SAME STUDY
-
-                    if objcIsEqualToString(viewer.studyInstanceUID(), viewer.horos_blending?.studyInstanceUID()) {
-                        let result = HorosAlertPanel.runCritical(title: NSLocalizedString("2D Planes", comment: ""),
-                                                                 message: NSLocalizedString("These 2D planes are not parallel. If you continue the result will be distorted. You can instead 'Reorient' the series to have the same origin/orientation.", comment: ""),
-                                                                 defaultButton: NSLocalizedString("Reorient & Fusion", comment: ""),
-                                                                 alternateButton: NSLocalizedString("Cancel", comment: ""),
-                                                                 otherButton: NSLocalizedString("Fusion", comment: ""))
-
-                        switch result {
-                        case HorosAlertPanel.alternateResponse:
-                            proceed = false
-
-                        case HorosAlertPanel.defaultResponse:		// Resample
-                            // blendingController = [self resampleSeries: blendingController rescale: NO]; (not retained)
-                            viewer.horos_assignBlendingController(viewer.resampleSeries(viewer.horos_blending, rescale: false))
-                            if viewer.horos_blending != nil { proceed = true }
-
-                        case HorosAlertPanel.otherResponse:
-                            proceed = true
-
-                        default:
-                            break
-                        }
-                    } else {	// FROM DIFFERENT STUDY
-                        if HorosAlertPanel.runCritical(title: NSLocalizedString("2D Planes", comment: ""),
-                                                       message: NSLocalizedString("These 2D planes are not parallel. If you continue the result will be distorted. You can instead perform a 'Point-based registration' to have correct alignment/orientation.", comment: ""),
-                                                       defaultButton: NSLocalizedString("Continue", comment: ""),
-                                                       alternateButton: NSLocalizedString("Cancel", comment: ""),
-                                                       otherButton: nil) != HorosAlertPanel.defaultResponse {
-                            proceed = false
+                if objcIsEqualToString(viewer.horos_blending?.curCLUTMenu(), NSLocalizedString("No CLUT", comment: "")) && ((viewer.horos_blending?.pixList()?.object(at: 0) as? DCMPix)?.isRGB ?? false) == false {
+                    if objcIsEqualToString(viewer.modality(), "PT") || (preferences[ViewerPreferences.petCLUTForNM] == true && objcIsEqualToString(viewer.modality(), "NM")) {
+                        if objcIsEqualToString(preferences[ViewerPreferences.petCLUTMode], "B/W Inverse") {
+                            viewer.applyCLUTString("B/W Inverse")
                         } else {
-                            proceed = true
+                            viewer.applyCLUTString(preferences[ViewerPreferences.petDefaultCLUT])
                         }
                     }
-                } else {
-                    viewer.displayWarningIfGantryTitled()
-                    viewer.horos_blending?.displayWarningIfGantryTitled()
-
-                    proceed = true
                 }
 
-                if proceed {
-                    viewer.horos_imageView?.blending = viewer.horos_blending?.imageView()
-                    viewer.horos_blendingSlider?.isEnabled = true
-                    viewer.horos_blendingPercentage?.isEnabled = true
-                    viewer.horos_blendingPercentage?.stringValue = blendingPercentageString(viewer.horos_blendingSlider?.floatValue ?? 0)
+                viewer.horos_imageView?.setBlendingFactor(viewer.horos_blendingSlider?.floatValue ?? 0)
 
-                    if objcIsEqualToString(viewer.horos_blending?.curCLUTMenu(), NSLocalizedString("No CLUT", comment: "")) && ((viewer.horos_blending?.pixList()?.object(at: 0) as? DCMPix)?.isRGB ?? false) == false {
-                        if objcIsEqualToString(viewer.modality(), "PT") || (preferences[ViewerPreferences.petCLUTForNM] == true && objcIsEqualToString(viewer.modality(), "NM")) {
-                            if objcIsEqualToString(preferences[ViewerPreferences.petCLUTMode], "B/W Inverse") {
-                                viewer.applyCLUTString("B/W Inverse")
-                            } else {
-                                viewer.applyCLUTString(preferences[ViewerPreferences.petDefaultCLUT])
-                            }
-                        }
-                    }
+                viewer.horos_blendingPopupMenu?.selectItem(withTag: preferences[ViewerPreferences.defaultPETFusion])
+                viewer.horos_imageView?.blendingMode = preferences[ViewerPreferences.defaultPETFusion]
+                viewer.horos_seriesView?.setBlendingMode(Int32(truncatingIfNeeded: preferences[ViewerPreferences.defaultPETFusion]))
 
-                    viewer.horos_imageView?.setBlendingFactor(viewer.horos_blendingSlider?.floatValue ?? 0)
-
-                    viewer.horos_blendingPopupMenu?.selectItem(withTag: preferences[ViewerPreferences.defaultPETFusion])
-                    viewer.horos_imageView?.blendingMode = preferences[ViewerPreferences.defaultPETFusion]
-                    viewer.horos_seriesView?.setBlendingMode(Int32(truncatingIfNeeded: preferences[ViewerPreferences.defaultPETFusion]))
-
-                    viewer.horos_seriesView?.activateBlending(viewer.horos_blending, blendingFactor: viewer.horos_blendingSlider?.floatValue ?? 0)
-                }
+                viewer.horos_seriesView?.activateBlending(viewer.horos_blending, blendingFactor: viewer.horos_blendingSlider?.floatValue ?? 0)
 
                 // [backCurCLUTMenu release]; backCurCLUTMenu = 0L;
                 viewer.horos_backCurCLUTMenu = nil
@@ -382,6 +368,61 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
         }
     }
 
+    /// Whether the user has to agree to fuse `other` over this series: it is
+    /// of another study or frame of reference, and neither registered with this
+    /// one nor locked to it by hand, so one position can be two places of the patient.
+    private func needsAgreement(with other: ViewerController) -> Bool {
+        !shareSpace(viewer, other) && [viewer, other].contains { ($0.imageView()?.syncSeriesIndex ?? -1) == -1 }
+    }
+
+    private func agrees(toFuse other: ViewerController, in spaces: [String?]) -> Bool {
+        if !isRequested && sync.isFusionAccepted(of: other, over: viewer, in: spaces) { return true }
+        return HorosAlertPanel.runCritical(title: NSLocalizedString("Fusion", comment: ""),
+                                           message: NSLocalizedString("These two series are of different studies or frames of reference, so the same position can be another place of the patient in each. If you continue, the fused series follows this one by position and can be out of place. You can instead perform a 'Point-based registration' to have correct alignment/orientation.", comment: "Before the fusion of two series that share no frame of reference"),
+                                           defaultButton: NSLocalizedString("Continue", comment: ""),
+                                           alternateButton: NSLocalizedString("Cancel", comment: ""),
+                                           otherButton: nil) == HorosAlertPanel.defaultResponse
+    }
+
+    /// The series to fuse over this viewer's when `other` is asked for: itself
+    /// when its planes are this viewer's, or when the user goes on although
+    /// they are not; the viewer it was resampled into; nil when the user
+    /// cancels or the resampling could not be done, which it has explained.
+    private func seriesToFuse(_ other: ViewerController) -> ViewerController? {
+        let planes = fusionPlanes(viewer, other, tolerance: preferences[ViewerPreferences.parallelPlaneTolerance])
+        guard planes != .aligned else {
+            viewer.displayWarningIfGantryTitled()
+            other.displayWarningIfGantryTitled()
+            return other
+        }
+
+        let turned = planes == .turnedInPlane
+        if objcIsEqualToString(viewer.studyInstanceUID(), other.studyInstanceUID()) {
+            let result = HorosAlertPanel.runCritical(title: NSLocalizedString("2D Planes", comment: ""),
+                                                     message: turned
+                                                        ? NSLocalizedString("These two series are turned against each other within the plane. If you continue, the fused image will be out of place, more so away from the center. You can instead 'Reorient' the series to have the same origin/orientation.", comment: "")
+                                                        : NSLocalizedString("These 2D planes are not parallel. If you continue the result will be distorted. You can instead 'Reorient' the series to have the same origin/orientation.", comment: ""),
+                                                     defaultButton: NSLocalizedString("Reorient & Fusion", comment: ""),
+                                                     alternateButton: NSLocalizedString("Cancel", comment: ""),
+                                                     otherButton: NSLocalizedString("Fusion", comment: ""))
+            switch result {
+            case HorosAlertPanel.defaultResponse: return viewer.resampleSeries(other, rescale: false)
+            case HorosAlertPanel.otherResponse: return other
+            default: return nil
+            }
+        }
+
+        // From different studies.
+        let result = HorosAlertPanel.runCritical(title: NSLocalizedString("2D Planes", comment: ""),
+                                                 message: turned
+                                                    ? NSLocalizedString("These two series are turned against each other within the plane. If you continue, the fused image will be out of place, more so away from the center. You can instead perform a 'Point-based registration' to have correct alignment/orientation.", comment: "")
+                                                    : NSLocalizedString("These 2D planes are not parallel. If you continue the result will be distorted. You can instead perform a 'Point-based registration' to have correct alignment/orientation.", comment: ""),
+                                                 defaultButton: NSLocalizedString("Continue", comment: ""),
+                                                 alternateButton: NSLocalizedString("Cancel", comment: ""),
+                                                 otherButton: nil)
+        return result == HorosAlertPanel.defaultResponse ? other : nil
+    }
+
     func endBlendingType(_ sender: Any!) {
         var blendingType = Int32(truncatingIfNeeded: objcSendInteger(sender, "tag"))
 
@@ -393,15 +434,21 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
     }
 
     func blendingSheetDidEnd(_ sheet: NSWindow!, returnCode: Int32, contextInfo: UnsafeMutableRawPointer!) {
-        var returnCode = returnCode
         if returnCode < 0 {
-            returnCode = 0 &- returnCode &- 1
             viewer.clear8bitRepresentations()
 
-            if objcIsEqualToString(fusionPlugin(at: Int(returnCode)), "Subtraction Angio-CT") {
-                blend(withViewer: viewer.horos_blendedWindow, blendingType: 9) // LL filter
-            } else {
-                viewer.executeFilter(from: fusionPlugin(at: Int(returnCode)))
+            let commands = ViewerFusion.fusionCommands(in: PluginManager.fusionPluginsMenu())
+            let index = Int(returnCode.magnitude) - 1
+            if commands.indices.contains(index) {
+                let command = commands[index]
+                if command.title == "Subtraction Angio-CT" {
+                    blend(withViewer: viewer.horos_blendedWindow, blendingType: 9) // LL filter
+                } else if let plugin = command.representedObject as? Bundle {
+                    // By its plug-in: two of them may have a command of one title.
+                    viewer.executeFilter(from: plugin, title: command.title)
+                } else {
+                    viewer.executeFilter(from: command.title)
+                }
             }
         } else if returnCode > 0 {
             viewer.clear8bitRepresentations()
@@ -412,24 +459,22 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
         viewer.horos_blendedWindow = nil
     }
 
-    /// The viewer whose images subtraction, multiplication and division
-    /// combine with this one's, pixel by pixel, which needs one matrix. A
-    /// series of the same study with another matrix is first resampled onto
-    /// this viewer's grid, as the panel's Resample does: it then has this
-    /// viewer's images, in their order, and each pairs with the image of its
-    /// own index. Nil when the resampling could not be done, which it has
-    /// already explained.
-    private func horos_arithmeticOperand(_ bc: ViewerController?) -> (ViewerController?, Bool)? {
-        guard let own = viewer.horos_imageView?.curDCM, let other = bc?.imageView()?.curDCM,
-              own.pwidth != other.pwidth || own.pheight != other.pheight else { return (bc, false) }
-        guard let resampled = viewer.resampleSeries(bc, rescale: true) else { return nil }
-        return (resampled, true)
+    /// Subtracts, multiplies or divides the series by `bc`'s
+    /// (ViewerSeriesArithmetic). Control combines the images in the order of
+    /// the two series, wherever they lie. False when nothing was done.
+    @discardableResult
+    private func combineImages(with bc: ViewerController?, title: String, modifiers: NSEvent.ModifierFlags, showsFullRange: Bool = false,
+                               _ operation: (DCMPix, DCMPix) -> Void) -> Bool {
+        ViewerSeriesArithmetic(viewer: viewer, preferences: preferences, title: title)
+            .combine(with: bc, byIndex: modifiers.contains(.control), showsFullRange: showsFullRange, operation)
     }
 
     func blend(withViewer bc: ViewerController!, blendingType: Int32) {
         // _blendingType = blendingType;
         viewer.horos_blendingType = blendingType
 
+        // Read before anything is asked: the answer is an event of its own.
+        let modifiers = NSApplication.shared.currentEvent?.modifierFlags ?? []
         var i = 0
         switch blendingType {
         case -1:	// PLUG-INS METHOD
@@ -437,158 +482,135 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
             break
 
         case 1:		// Image fusion
-            activateBlending(bc)
+            requestBlending(bc)
 
         case 2:
             // Image subtraction
-            let modifierFlags: UInt = NSApplication.shared.currentEvent?.modifierFlags.rawValue ?? 0
-            guard let arithmetic = horos_arithmeticOperand(bc) else { break }
-            let (operand, pairedByIndex) = arithmetic
-
-            if (modifierFlags & NSEvent.ModifierFlags.control.rawValue) != 0 || pairedByIndex {
-                let count = min(viewer.pixList()?.count ?? 0, operand?.pixList()?.count ?? 0)
-                i = 0
-                while i < count {
-                    viewer.horos_imageView?.setIndex(Int(truncatingIfNeeded: i))
-                    viewer.horos_imageView?.sendSyncMessage(0)
-                    makeViewsDisplay(viewer.horos_seriesView?.imageViews())
-
-                    operand?.imageView()?.setIndex(Int(truncatingIfNeeded: i))
-                    // A resampled series is already on this grid; its sync
-                    // could only move this viewer off the image being paired.
-                    if !pairedByIndex {
-                        operand?.imageView()?.sendSyncMessage(0)
-                    }
-                    makeViewsDisplay(operand?.seriesView()?.imageViews())
-
-                    viewer.horos_imageView?.subtract(operand?.imageView(), absolute: (modifierFlags & NSEvent.ModifierFlags.option.rawValue) != 0)
-                    i += 1
-                }
-            } else {
-                i = 0
-                while i < (viewer.horos_pixList(at: Int(viewer.horos_curMovieIndex))?.count ?? 0) {
-                    viewer.horos_imageView?.setIndex(Int(truncatingIfNeeded: i))
-                    viewer.horos_imageView?.sendSyncMessage(0)
-                    makeViewsDisplay(viewer.horos_seriesView?.imageViews())
-
-                    viewer.horos_imageView?.subtract(operand?.imageView(), absolute: (modifierFlags & NSEvent.ModifierFlags.option.rawValue) != 0)
-                    i += 1
-                }
+            combineImages(with: bc, title: NSLocalizedString("Subtraction", comment: ""), modifiers: modifiers) { image, other in
+                image.imageArithmeticSubtraction(other, absolute: modifiers.contains(.option))
             }
 
         case 3:		// Image multiplication
-            horos_combineImages(bc) { view, operand in view?.multiply(operand) }
+            combineImages(with: bc, title: NSLocalizedString("Multiplication", comment: ""), modifiers: modifiers) { image, other in
+                image.imageArithmeticMultiplication(other)
+            }
 
         case ViewerFusion.divisionBlendingType:		// Image division, the ratio map
-            let divided = horos_combineImages(bc) { view, operand in
-                guard let view else { return }
-                view.curDCM?.divide(by: operand?.curDCM)
-                view.reapplyWindowLevel()
-                view.loadTextures()
-                view.needsDisplay = true
-            }
             // A ratio has none of the values the window of either series was
             // set for: the full range of the ratio shows it.
-            if divided { viewer.horos_imageView?.setWLWW(0, 0) }
+            combineImages(with: bc, title: NSLocalizedString("Division", comment: ""), modifiers: modifiers, showsFullRange: true) { image, other in
+                image.divide(by: other)
+            }
 
         case 4,		// RGB Composition
              5,
              6:
-            i = 0
-            while i < (viewer.horos_pixList(at: Int(viewer.horos_curMovieIndex))?.count ?? 0) {   // Convert all images to RGB images if necessary
-                var cwl: Float = 0, cww: Float = 0
+            guard let bc, let times = ViewerSeriesArithmetic(viewer: viewer, preferences: preferences, title: NSLocalizedString("Fusion", comment: "")).times(with: bc) else { break }
+            // The window on the screen, read before anything is converted: the
+            // image shown has the window of a colour image once it is one.
+            var level: Float = 0, width: Float = 0
+            viewer.horos_imageView?.getWLWW(&level, &width)
+            var madeColour = false
+            for time in times {
+                let images = viewer.horos_pixList(at: time.own), sources = bc.horos_pixList(at: time.other)
+                i = 0
+                while i < (images?.count ?? 0) {   // Convert all images to RGB images if necessary
+                    let dstPix = images?.object(at: i) as? DCMPix
+                    let wasGrey = dstPix?.isRGB == false
+                    if wasGrey { dstPix?.convertToRGB(mode: 0, level: level, window: width) }
+                    madeColour = madeColour || wasGrey
 
-                viewer.horos_imageView?.getWLWW(&cwl, &cww)
+                    // The other series may have fewer images: the images past its
+                    // end are converted and left as they are (-objectAtIndex: raised).
+                    let srcPix = i < (sources?.count ?? 0) ? sources?.object(at: i) as? DCMPix : nil
 
-                if ((viewer.horos_pixList(at: Int(viewer.horos_curMovieIndex))?.object(at: i) as? DCMPix)?.isRGB ?? false) == false {
-                    (viewer.horos_pixList(at: Int(viewer.horos_curMovieIndex))?.object(at: i) as? DCMPix)?.convert(toRGB: 0, cLong(cwl), cLong(cww))
-                }
+                    if srcPix == nil {
+                        // Nothing to compose with.
+                    } else if srcPix?.pwidth != dstPix?.pwidth || srcPix?.pheight != dstPix?.pheight {
+                        // The composition walks this image's buffer with the other
+                        // image's size: a larger image wrote past its end. As the
+                        // fusion sheet offers it only for images of one size, an
+                        // image of another size is converted and left as it is.
+                    } else if srcPix?.isRGB ?? false {   // Only works if srcImage is BW
+                        let srcPtr = srcPix?.fImage.map { UnsafeMutableRawPointer($0).assumingMemoryBound(to: UInt8.self) }
+                        let dstPtr = dstPix?.fImage.map { UnsafeMutableRawPointer($0).assumingMemoryBound(to: UInt8.self) }
 
-                let dstPix = viewer.horos_pixList(at: Int(viewer.horos_curMovieIndex))?.object(at: i) as? DCMPix
-                // The other series may have fewer images: the images past its
-                // end are converted and left as they are (-objectAtIndex: raised).
-                let srcPix = i < (bc?.pixList()?.count ?? 0) ? bc?.pixList()?.object(at: i) as? DCMPix : nil
+                        var size = (srcPix?.pheight ?? 0) &* (srcPix?.pwidth ?? 0) &* 4
+                        var temp: Int
 
-                if srcPix == nil {
-                    // Nothing to compose with.
-                } else if srcPix?.pwidth != dstPix?.pwidth || srcPix?.pheight != dstPix?.pheight {
-                    // The composition walks this image's buffer with the other
-                    // image's size: a larger image wrote past its end. As the
-                    // fusion sheet offers it only for images of one size, an
-                    // image of another size is converted and left as it is.
-                } else if srcPix?.isRGB ?? false {   // Only works if srcImage is BW
-                    let srcPtr = srcPix?.fImage.map { UnsafeMutableRawPointer($0).assumingMemoryBound(to: UInt8.self) }
-                    let dstPtr = dstPix?.fImage.map { UnsafeMutableRawPointer($0).assumingMemoryBound(to: UInt8.self) }
+                        while size > 0 {
+                            size -= 1
+                            temp = Int(dstPtr![size])
+                            temp += Int(srcPtr![size])
+                            if temp > 255 { temp = 255 }
+                            dstPtr![size] = UInt8(truncatingIfNeeded: temp)
+                        }
+                    } else {	// BW SOURCE
+                        // Convert srcImage to 8 bits
 
-                    var size = (srcPix?.pheight ?? 0) &* (srcPix?.pwidth ?? 0) &* 4
-                    var temp: Int
+                        var srcf = vImage_Buffer(), dst8 = vImage_Buffer()
 
-                    while size > 0 {
-                        size -= 1
-                        temp = Int(dstPtr![size])
-                        temp += Int(srcPtr![size])
-                        if temp > 255 { temp = 255 }
-                        dstPtr![size] = UInt8(truncatingIfNeeded: temp)
+                        srcf.height = vImagePixelCount(UInt(bitPattern: srcPix?.pheight ?? 0))
+                        srcf.width = vImagePixelCount(UInt(bitPattern: srcPix?.pwidth ?? 0))
+                        srcf.rowBytes = (srcPix?.pwidth ?? 0) &* MemoryLayout<Float>.size
+                        srcf.data = srcPix?.fImage.map { UnsafeMutableRawPointer($0) }
+
+                        dst8.height = vImagePixelCount(UInt(bitPattern: srcPix?.pheight ?? 0))
+                        dst8.width = vImagePixelCount(UInt(bitPattern: srcPix?.pwidth ?? 0))
+                        dst8.rowBytes = srcPix?.pwidth ?? 0
+                        // Freed after the composition below (it leaked one per image).
+                        dst8.data = malloc(Int(bitPattern: UInt(bitPattern: (srcPix?.pheight ?? 0) &* (srcPix?.pwidth ?? 0))))
+                        defer { free(dst8.data) }
+
+
+                        let srcLevel = srcPix?.wl ?? 0, halfWidth = (srcPix?.ww ?? 0) / 2
+                        vImageConvert_PlanarFtoPlanar8(&srcf, &dst8, srcLevel + halfWidth, srcLevel - halfWidth, 0)	// FLOAT TO 8 bit
+                        // A MONOCHROME1 image goes in as its viewer shows it.
+                        if srcPix?.displayInverted ?? false, let shades = dst8.data {
+                            WindowRendering.invert(shades.assumingMemoryBound(to: UInt8.self), count: Int(dst8.width * dst8.height))
+                        }
+
+                        let srcPtr = dst8.data.map { $0.assumingMemoryBound(to: UInt8.self) }
+                        let dstPtr = dstPix?.fImage.map { UnsafeMutableRawPointer($0).assumingMemoryBound(to: UInt8.self) }
+                        var size = (srcPix?.pheight ?? 0) &* (srcPix?.pwidth ?? 0)
+
+                        switch blendingType {
+                        case 4:
+                            while size > 0 {
+                                size -= 1
+                                dstPtr![size &* 4 &+ 1] = srcPtr![size]
+                            }
+
+                        case 5:
+                            while size > 0 {
+                                size -= 1
+                                dstPtr![size &* 4 &+ 2] = srcPtr![size]
+                            }
+
+                        case 6:
+                            while size > 0 {
+                                size -= 1
+                                dstPtr![size &* 4 &+ 3] = srcPtr![size]
+                            }
+
+                        default:
+                            break
+                        }
                     }
-                } else {	// BW SOURCE
-                    // Convert srcImage to 8 bits
 
-                    var srcf = vImage_Buffer(), dst8 = vImage_Buffer()
-
-                    srcf.height = vImagePixelCount(UInt(bitPattern: srcPix?.pheight ?? 0))
-                    srcf.width = vImagePixelCount(UInt(bitPattern: srcPix?.pwidth ?? 0))
-                    srcf.rowBytes = (srcPix?.pwidth ?? 0) &* MemoryLayout<Float>.size
-                    srcf.data = srcPix?.fImage.map { UnsafeMutableRawPointer($0) }
-
-                    dst8.height = vImagePixelCount(UInt(bitPattern: srcPix?.pheight ?? 0))
-                    dst8.width = vImagePixelCount(UInt(bitPattern: srcPix?.pwidth ?? 0))
-                    dst8.rowBytes = srcPix?.pwidth ?? 0
-                    // Freed after the composition below (it leaked one per image).
-                    dst8.data = malloc(Int(bitPattern: UInt(bitPattern: (srcPix?.pheight ?? 0) &* (srcPix?.pwidth ?? 0))))
-                    defer { free(dst8.data) }
-
-
-                    cwl = srcPix?.wl ?? 0
-                    cww = srcPix?.ww ?? 0
-
-                    let min = cLong(cwl - cww / 2)
-                    let max = cLong(cwl + cww / 2)
-
-                    vImageConvert_PlanarFtoPlanar8(&srcf, &dst8, Float(max), Float(min), 0)					// FLOAT TO 8 bit
-
-                    let srcPtr = dst8.data.map { $0.assumingMemoryBound(to: UInt8.self) }
-                    let dstPtr = dstPix?.fImage.map { UnsafeMutableRawPointer($0).assumingMemoryBound(to: UInt8.self) }
-                    var size = (srcPix?.pheight ?? 0) &* (srcPix?.pwidth ?? 0)
-
-                    switch blendingType {
-                    case 4:
-                        while size > 0 {
-                            size -= 1
-                            dstPtr![size &* 4 &+ 1] = srcPtr![size]
-                        }
-
-                    case 5:
-                        while size > 0 {
-                            size -= 1
-                            dstPtr![size &* 4 &+ 2] = srcPtr![size]
-                        }
-
-                    case 6:
-                        while size > 0 {
-                            size -= 1
-                            dstPtr![size &* 4 &+ 3] = srcPtr![size]
-                        }
-
-                    default:
-                        break
-                    }
+                    // An image just made colour shows its samples as they are.
+                    dstPix?.changeWLWW(wasGrey ? 127 : level, wasGrey ? 256 : width)
+                    viewer.horos_imageView?.loadTextures()
+                    viewer.horos_imageView?.needsDisplay = true
+                    i += 1
                 }
-
-                viewer.horos_imageView?.getWLWW(&cwl, &cww)
-                dstPix?.changeWLWW(cwl, cww)
-                viewer.horos_imageView?.loadTextures()
-                viewer.horos_imageView?.needsDisplay = true
-                i += 1
+            }
+            // The window the views carry to the next image they show is no longer that of the grey series.
+            if madeColour {
+                for case let view as DCMView in viewer.horos_seriesView?.imageViews() ?? [] {
+                    view.windowLevelState.level = 127
+                    view.windowLevelState.width = 256
+                }
             }
 
         case 7:		// 2D Registration
@@ -623,17 +645,23 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
             // Two series that can be related in the patient (the same frame of reference, or a
             // registration) are copied by position: each ROI goes to the image where it lies, and a
             // brush is resampled onto this series' pixels and slices (GuidedROICopy). Series that
-            // cannot be related are paired image by image, below, as they always were.
-            if let plan = viewer.registration.guidedCopyPlan(from: bc, offsetMM: nil).plan {
+            // cannot be related are paired image by image, below, once the user agrees to it.
+            guard let source = bc, viewer.registration.allowsCopy(from: source) else { break }
+            let outcome = viewer.registration.guidedCopyPlan(from: source, offsetMM: nil)
+            if let plan = outcome.plan {
                 let added = viewer.horosApplyGuidedCopyPlan(plan, from: bc)
-                if added == 0 || !plan.refused.isEmpty {
+                let missing = ViewerRegistrationSession.notCreated(added, of: plan)
+                if added == 0 || !plan.refused.isEmpty || missing != nil {
                     let alert = NSAlert()
                     alert.messageText = NSLocalizedString("Copy ROIs between series...", comment: "")
-                    alert.informativeText = plan.placements.isEmpty ? NSLocalizedString("No ROIs in this series!", comment: "") : plan.summary
+                    alert.informativeText = plan.placements.isEmpty ? NSLocalizedString("No ROIs in this series!", comment: "") : [missing, plan.summary].compactMap { $0 }.joined(separator: "\n\n")
                     alert.runModal()
                 }
                 break
             }
+            guard viewer.registration.allowsCopyByImageOrder(refusal: outcome.refusal) else { break }
+            // One step of its own, so that Undo takes back these copies and nothing before them.
+            viewer.add(toUndoQueue: "roi")
 
             let splash = WaitRendering(NSLocalizedString("Copy ROIs between series...", comment: ""))
             splash?.showWindow(viewer)
@@ -685,32 +713,6 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
         }
     }
 
-    /// Combines each image of this viewer with the operand's image under it,
-    /// in place, as multiplication and division do: `combine` gets this
-    /// viewer's view and the operand's, each on the image being combined.
-    /// False when the operand could not be resampled onto this grid.
-    @discardableResult
-    private func horos_combineImages(_ bc: ViewerController?, _ combine: (DCMView?, DCMView?) -> Void) -> Bool {
-        guard let arithmetic = horos_arithmeticOperand(bc) else { return false }
-        let (operand, pairedByIndex) = arithmetic
-        var i = 0
-        while i < (viewer.horos_pixList(at: Int(viewer.horos_curMovieIndex))?.count ?? 0) {
-            viewer.horos_imageView?.setIndex(Int(truncatingIfNeeded: i))
-            viewer.horos_imageView?.sendSyncMessage(0)
-            makeViewsDisplay(viewer.horos_seriesView?.imageViews())
-
-            if pairedByIndex {
-                guard i < (operand?.pixList()?.count ?? 0) else { break }
-                operand?.imageView()?.setIndex(Int(truncatingIfNeeded: i))
-                makeViewsDisplay(operand?.seriesView()?.imageViews())
-            }
-
-            combine(viewer.horos_imageView, operand?.imageView())
-            i += 1
-        }
-        return true
-    }
-
     func blendingSlider(_ sender: Any!) {
         viewer.horos_imageView?.setBlendingFactor(objcSendFloat(sender, "floatValue"))
 
@@ -722,6 +724,40 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
     func blendingMode(_ sender: Any!) {
         viewer.horos_imageView?.blendingMode = objcSendInteger(sender, "tag")
         viewer.horos_seriesView?.setBlendingMode(Int32(truncatingIfNeeded: objcSendInteger(sender, "tag")))
+    }
+
+    // MARK: - The tile of the fused series
+
+    /// This viewer shows its series in another of its image views: the viewers
+    /// it is fused over draw that one. They kept the view of the moment of the
+    /// fusion, and in a tiled window only the current view follows the
+    /// synchronization: the one left behind shows the image of its place in the
+    /// tiling, some slices away. Called at every zoom, pan and image change:
+    /// while the view is the same, nothing is done.
+    func imageViewDidChange() {
+        guard let fused = viewer.horos_imageView else { return }
+        for owner in registry.aliveViewers where owner !== viewer && owner._blendingController.holds(viewer) {
+            owner.fusion.drawFusedSeries(in: fused)
+        }
+        // A tile can have flips of its own, when the settings are each image's.
+        ViewerFusedPair.settleFlips(of: fused)
+    }
+
+    /// The views of this viewer draw the fused series as `fused` shows it,
+    /// with the factor and the mode they have: the fused view keeps the
+    /// opacity table the two make, and a new one has not got it.
+    private func drawFusedSeries(in fused: DCMView) {
+        guard let current = viewer.horos_imageView, let series = viewer.horos_seriesView else { return }
+        var changed = false
+        for case let view as DCMView in series.imageViews() ?? [] where view.blending !== fused {
+            view.blending = fused
+            changed = true
+        }
+        guard changed else { return }
+        series.setBlendingMode(Int32(truncatingIfNeeded: current.blendingMode))
+        series.setBlendingFactor(current.blendingFactor)
+        // The new one can show another place.
+        ViewerFusedPair.checkLayers(of: viewer)
     }
 
     // MARK: - A viewer that goes
@@ -743,6 +779,19 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
                 if other._blendingController.holds(leaving) { other.fusion.dropFusedViewer() }
             }
             if other._registeredViewer.holds(leaving) { other.horos_assignRegisteredViewer(nil) }
+        }
+    }
+
+    /// `reference` shows another series, of `newFrame` in place of
+    /// `previousFrame`: none of the viewers `alive` stays registered on it
+    /// when their positions no longer correspond. Kept, the relation would
+    /// have them scroll together, draw each other's lines and mark each
+    /// other's points whatever their studies and frames of reference.
+    static func seriesChanged(in reference: ViewerController, from previousFrame: String?, to newFrame: String?, sameSeries: Bool,
+                              among alive: [ViewerController]) {
+        guard !ViewerReferenceLines.keepsRegistration(previousFrame: previousFrame, newFrame: newFrame, sameSeries: sameSeries) else { return }
+        for other in alive where other !== reference && other._registeredViewer.holds(reference) {
+            other.horos_assignRegisteredViewer(nil)
         }
     }
 
@@ -807,29 +856,19 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
             viewer.blendingResample?.isEnabled = false
         }
 
+        // Registration, Resample and Reorient interpolate between values, and
+        // subtraction, multiplication and division combine them: the pixels of
+        // a colour image are none. Three of the buttons have no outlet: all are
+        // found by their tags, the blending types.
+        if ViewerRegistrationSession.isColour(viewer) || ViewerRegistrationSession.isColour(vc) {
+            for blendingType in [2, 3, Int(ViewerFusion.divisionBlendingType), 7, 11, 12] {
+                (viewer.horos_blendingTypeWindow?.contentView?.viewWithTag(blendingType) as? NSControl)?.isEnabled = false
+            }
+        }
+
         // Prepare the menu of the fusion plug-ins.
         let fusionPlugins = PluginManager.fusionPluginsMenu()
-        var iz = 0
-        while iz < (fusionPlugins?.numberOfItems ?? 0) {
-            let item = fusionPlugins?.item(at: iz)
-            item?.tag = -iz
-
-            if item?.hasSubmenu == true {
-                let subMenu = item?.submenu
-
-                var xz = 0
-                while xz < (subMenu?.numberOfItems ?? 0) {
-                    subMenu?.item(at: xz)?.tag = -iz
-                    subMenu?.item(at: xz)?.target = viewer
-                    subMenu?.item(at: xz)?.action = #selector(ViewerController.endBlendingType(_:))
-                    xz += 1
-                }
-            } else {
-                item?.target = viewer
-                item?.action = #selector(ViewerController.endBlendingType(_:))
-            }
-            iz += 1
-        }
+        ViewerFusion.prepareFusionCommands(in: fusionPlugins, target: viewer, action: #selector(ViewerController.endBlendingType(_:)))
         viewer.blendingPlugins?.menu = fusionPlugins
 
         viewer.horos_blendedWindow = vc
@@ -905,6 +944,8 @@ fileprivate func blendingPercentageString(_ value: Float) -> String {
         TemporaryPreferenceHolds.standard.choose(true, for: ViewerPreferences.copySettings)
         imageView.setSyncro(Int16(syncroLOC))
         imageView.sendSyncMessage(0)
+        // The positions of the images say now what the shift did.
+        ViewerFusedPair.frame(with: viewer, fresh: false, takesShown: true)
         viewer.settingsPropagator.propagateSettings()
     }
 }

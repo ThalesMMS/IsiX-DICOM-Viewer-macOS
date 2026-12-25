@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The registered comparison animates, and the clipboard gets it.
 
-Object level: a plan refuses an unregistered companion, a blend outside 0…1, a
+Object level: a plan refuses an unregistered companion, one registered by points
+that the fusion draws where it was, a blend outside 0…1, a
 frame duration outside its bounds and captures that belong to another
 comparison or to a comparison that moved while it was being captured; the
 frames keep the order and the blends asked for; the animation reads back with
@@ -52,6 +53,29 @@ unregistered.addCompanion(seriesInstanceUID: companion, frameOfReferenceUID: "OT
 let unregisteredPlan = RegisteredGIF.plan(session: unregistered, companion: companion, blendStops: [0, 1], delaySeconds: 0.5)
 expect(!unregisteredPlan.isUsable && unregisteredPlan.refusal.contains("not registered"),
        "an unregistered companion must refuse by name: \(unregisteredPlan.refusal)")
+
+// Points register two series of different frames, but the fusion draws no
+// transform: the frames would show the shift, so the comparison is refused
+// until the companion is resampled onto the base.
+let landmarks = [[0.0, 0, 0], [100, 0, 0], [0, 100, 0], [0, 0, 100]], names = ["A", "B", "C", "D"]
+let shifted = LandmarkRegistration.solve(fixedNames: names, fixedPoints: landmarks, movingNames: names,
+                                         movingPoints: landmarks.map { [$0[0] + 12, $0[1], $0[2]] }, movingBounds: nil, fixedBounds: nil)
+let byPoints = unregistered.companion(companion)!
+expect(unregistered.transform(for: companion, result: shifted) != nil && byPoints.isAligned && !byPoints.transform.isIdentity,
+       "the points are accepted")
+let byPointsPlan = RegisteredGIF.plan(session: unregistered, companion: companion, blendStops: [0, 1], delaySeconds: 0.5)
+expect(!byPointsPlan.isUsable && byPointsPlan.refusal.contains("Use Registration in the Fusion panel"),
+       "a registration the image does not show must refuse and say what to use: \(byPointsPlan.refusal)")
+// The same series resampled onto the base has the base's frame: its state starts again.
+unregistered.addCompanion(seriesInstanceUID: companion, frameOfReferenceUID: "OTHER-FRAME", blend: 0.5)
+expect(unregistered.companion(companion) === byPoints, "the same series keeps its registration")
+unregistered.addCompanion(seriesInstanceUID: companion, frameOfReferenceUID: frameOfReference, blend: 0.5)
+let resampledPlan = RegisteredGIF.plan(session: unregistered, companion: companion, blendStops: [0, 1], delaySeconds: 0.5)
+expect(resampledPlan.isUsable && unregistered.companions.count == 1, "a companion resampled onto the base must plan: \(resampledPlan.refusal)")
+// A window that shows another series, or the same one in another frame, has no use for the state.
+expect(unregistered.isFor(seriesInstanceUID: base, frameOfReferenceUID: frameOfReference)
+       && !unregistered.isFor(seriesInstanceUID: "OTHER-BASE", frameOfReferenceUID: frameOfReference)
+       && !unregistered.isFor(seriesInstanceUID: base, frameOfReferenceUID: "OTHER-FRAME"), "the state belongs to one series in one frame")
 
 // Bounds.
 let session = alignedSession()

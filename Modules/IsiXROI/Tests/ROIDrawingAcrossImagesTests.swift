@@ -25,6 +25,18 @@ struct ROIDrawingAcrossImagesTests {
         }
     }
 
+    @Test func aFusedSeriesMovedByHandIsMeasuredWhereItIsDrawn() {
+        let ct = CGSize(width: 1, height: 1), pet = CGSize(width: 4, height: 4), origin = CGPoint(x: -250, y: -240)
+        for centres in [true, false] {
+            // The pixel (3, 5) of the PET, moved by hand, is drawn on the corner of the CT.
+            let shown = ROIPlanarGeometry.origin(ofImageShowing: CGPoint(x: 3, y: 5), atTheCornerOf: origin, spacing: ct, newSpacing: pet, centres: centres)
+            let shift = ROIPlanarGeometry.translation(from: origin, spacing: ct, to: shown, newSpacing: pet, centres: centres)
+            for point in [CGPoint.zero, CGPoint(x: 40, y: 12)] {
+                #expect(CGPoint(x: (point.x + shift.x) / 4, y: (point.y + shift.y) / 4) == CGPoint(x: 3 + point.x / 4, y: 5 + point.y / 4))
+            }
+        }
+    }
+
     private let axial: [Double] = [1, 0, 0, 0, 1, 0, 0, 0, 1]
     private let coronal: [Double] = [1, 0, 0, 0, 0, -1, 0, 1, 0]
 
@@ -39,7 +51,7 @@ struct ROIDrawingAcrossImagesTests {
     }
 
     @Test func aPolygonOrAnAngleBeingDrawnGoesWithTheImage() {
-        for type in [10, 11, 12] {
+        for type in [10, 11, 12, 26, 27] {
             #expect(ROIEditingSession.carriesDrawnROI(drawn(type), from: grid(), to: grid(), sameSeries: true))
         }
     }
@@ -76,7 +88,7 @@ struct ROIDrawingAcrossImagesTests {
 
     @Test func aPolygonOrAnAngleBeingDrawnStaysDrawnWhenItsImageIsShownAgain() {
         // The wheel event that begins a trackpad gesture turns no image.
-        for type in [10, 11, 12] {
+        for type in [10, 11, 12, 26, 27] {
             #expect(ROIEditingSession.keepsDrawnROI(drawn(type)))
         }
     }

@@ -106,12 +106,22 @@ extension DCMPix {
         horos_baseAddr = nil
     }
 
-    /// Takes the window and makes the 8-bit picture when there is none.
+    /// `level` and `width`, or the image's own window when they are the one of
+    /// the file that is not for its values (replacedFileWindow). The thumbnail
+    /// and the first opening of a series keep the window of its file in the
+    /// database: one kept before such a window was left out is not the user's.
+    final func windowToShow(level: Float, width: Float) -> (level: Float, width: Float) {
+        checkLoad()
+        guard let replaced = replacedFileWindow, replaced == (level, width) else { return (level, width) }
+        return (horos_savedWL, horos_savedWW)
+    }
+
+    /// Takes the window and makes the 8-bit picture when there is none: as
+    /// what leaves the database asks for it, with the window kept there.
     @objc(checkImageAvailble::)
     public dynamic func checkImageAvailble(_ newWW: Float, _ newWL: Float) {
         checkLoad()
-        horos_ww = newWW
-        horos_wl = newWL
+        (horos_wl, horos_ww) = horos_baseAddr == nil ? windowToShow(level: newWL, width: newWW) : (newWL, newWW)
         if horos_baseAddr == nil { allocate8bitRepresentation() }
     }
 
@@ -119,11 +129,12 @@ extension DCMPix {
     /// a number, asks for the full window.
     @objc(changeWLWW::)
     public dynamic func changeWLWW(_ newWL: Float, _ newWW: Float) {
+        checkLoad()
         if horos_baseAddr == nil {
-            checkImageAvailble(newWW, newWL)
+            (horos_wl, horos_ww) = (newWL, newWW)
+            allocate8bitRepresentation()
             return
         }
-        checkLoad()
         if let window = ImageWindow.requested(level: newWL, width: newWW, fullWidth: horos_fullww, slope: horos_slope) {
             horos_ww = window.width
             horos_wl = window.level
@@ -136,8 +147,8 @@ extension DCMPix {
     }
 
     /// The 8-bit picture of what is shown (computefImageForDisplay, or the
-    /// colour slab) through the window, the transfer function or the
-    /// subtraction's gamma; inverted for MONOCHROME1 and shuttered.
+    /// colour slab) through the window (straight, or the sigmoid the file
+    /// asks for), the transfer function or the subtraction's gamma; inverted for MONOCHROME1 and shuttered.
     @objc(compute8bitRepresentation)
     public dynamic func compute8bitRepresentation() {
         let fixed = horos_fixed8bitsWLWW
@@ -169,6 +180,12 @@ extension DCMPix {
                     if let table = transferFunctionPtr {
                         WindowRendering.throughTable(source, into: picture, width: width, height: height, level: horos_wl,
                                                      window: horos_ww, table: table, threads: Int(DCMPix.maxProcessors()))
+                    } else if drawsSigmoidWindow {
+                        SigmoidWindow.table.withUnsafeBytes {
+                            WindowRendering.throughTable(source, into: picture, width: width, height: height, level: iwl,
+                                                         window: iww * SigmoidWindow.span, table: $0.bindMemory(to: Float.self).baseAddress!,
+                                                         threads: Int(DCMPix.maxProcessors()))
+                        }
                     } else {
                         WindowRendering.linear(source, into: picture, width: width, height: height, level: iwl, window: iww)
                     }
@@ -272,7 +289,8 @@ extension DCMPix {
 
     // MARK: - Pictures
 
-    /// The 8-bit picture as an image, full size, through the current window.
+    /// The 8-bit picture as an image, full size, through the current window,
+    /// with the DICOM overlays shown over it.
     ///
     /// A picture that was never shown has not been read from its file: it has
     /// no size yet, and no 8-bit bytes for `compute8bitRepresentation` to
@@ -303,6 +321,7 @@ extension DCMPix {
         } else {
             memcpy(bitmap, picture, height * width)
         }
+        shownOverlay?.paint(bitmap, samplesPerPixel: colour ? 3 : 1)
         let image = NSImage()
         image.addRepresentation(rep)
         return image
@@ -333,7 +352,7 @@ extension DCMPix {
             NSLog("Memory error... not enough RAM")
             return nil
         }
-        var ww = newWW, wl = newWL
+        var (wl, ww) = windowToShow(level: newWL, width: newWW)
         if ww == 0 && wl == 0 {
             if horos_ww == 0 && horos_wl == 0 {
                 computePixMinPixMax()
@@ -343,10 +362,15 @@ extension DCMPix {
             ww = horos_ww
             wl = horos_wl
         }
-        if let pixels = horos_fImage {
+        if let pixels = horos_fImage, drawsSigmoidWindow {
+            SigmoidWindow.table.withUnsafeBytes {
+                ThumbnailIcon.drawGrey(pixels, into: icon, width: width, height: height, iconWidth: size.width, level: wl,
+                                       window: ww * SigmoidWindow.span, table: $0.bindMemory(to: Float.self).baseAddress!)
+            }
+        } else if let pixels = horos_fImage {
             ThumbnailIcon.draw(UnsafeRawPointer(pixels), into: icon, width: Int32(truncatingIfNeeded: width),
                                height: Int32(truncatingIfNeeded: height), iconWidth: size.width,
-                               level: ImagePlaneCoordinates.cLong(Double(wl)), window: ImagePlaneCoordinates.cLong(Double(ww)), isRGB: colour)
+                               level: wl, window: ww, isRGB: colour)
         }
         // MONOCHROME1 polarity is applied for display, not to fImage: the
         // icon follows it as the viewer's 8-bit image does.
@@ -388,6 +412,8 @@ extension DCMPix {
         baseAddr = malloc(pwidth * pheight)?.assumingMemoryBound(to: CChar.self)
         isRGB = false
         if let pixels = horos_fImage { memcpy(pixels, grey, count * 4) }
+        pixelsWereEdited()
+        valuesWereReplaced = true
         changeWLWW(horos_wl, horos_ww)
         free(grey)
     }
@@ -397,11 +423,29 @@ extension DCMPix {
     /// mean of red, green and blue.
     @objc(ConvertToRGB:::)
     public dynamic func convert(toRGB mode: Int, _ cwl: Int, _ cww: Int) {
+        makeColour { ColourChannels.toARGB($0, width: $1, height: $2, mode: mode, level: cwl, window: cww, inverted: $3) }
+    }
+
+    /// The same through the window as it is shown, which a series of small
+    /// values (SUV, ADC) has with a fraction.
+    @nonobjc final func convertToRGB(mode: Int, level: Float, window: Float) {
+        makeColour { ColourChannels.toARGB($0, width: $1, height: $2, mode: mode, level: level, window: window, inverted: $3) }
+    }
+
+    /// Makes a grey image colour: `write` turns its samples, of the width and
+    /// height given, into ARGB in place, inverted when the last value says so.
+    /// The screen inverts a MONOCHROME1 image only while it is grey: the
+    /// colours hold the shades it showed, and made grey again they are not
+    /// inverted a second time. Read again from the file, the image is what the
+    /// file says.
+    private func makeColour(_ write: (UnsafeMutablePointer<Float>, Int, Int, Bool) -> Void) {
         if horos_isRGB { return }
         let width = pwidth, height = pheight
-        if let pixels = fImage {
-            ColourChannels.toARGB(pixels, width: width, height: height, mode: mode, level: cwl, window: cww)
-        }
+        if let pixels = fImage { write(pixels, width, height, displayInverted) }
+        horos_inverseVal = false
+        // Made grey again, the image holds shades: not what the file measures.
+        pixelsWereEdited()
+        valuesWereReplaced = true
         baseAddr = malloc(width * height * 4)?.assumingMemoryBound(to: CChar.self)
         isRGB = true
         changeWLWW(127, 256)

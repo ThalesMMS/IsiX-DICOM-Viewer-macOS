@@ -333,7 +333,7 @@ extension DCMView {
                         let r = asROI(object)
                         if r.roImode == Int(ROI_selected) {
                             action = true
-                            r.rotate(Float(offset.x), rotatePoint)
+                            r.editByHand { $0.rotate(Float(offset.x), rotatePoint) }
                         }
                     }
                 }
@@ -357,7 +357,7 @@ extension DCMView {
                         let r = asROI(object)
                         if r.roImode == Int(ROI_selected) {
                             action = true
-                            r.resize(Float(ss), rotatePoint)
+                            r.editByHand { $0.resize(Float(ss), rotatePoint) }
                         }
                     }
                 }
@@ -416,7 +416,7 @@ extension DCMView {
                                 }
 
                                 action = true
-                                r.roiMove(offset)
+                                r.editByHand { $0.roiMove(offset) }
                             }
                         }
                     }
@@ -522,7 +522,7 @@ extension DCMView {
         if self.is2DViewer() == true && (windowControllerOf(self)?.draggingIsPostprocessed() ?? false) == false {
             HorosObjCException.logged("-[DCMView mouseDraggedTranslate:]") {
                 ImagePresentationStore(series: self.seriesObj(), image: nil)
-                    .storeSeriesOffset(x: Float(self.horos_origin.x), y: Float(self.horos_origin.y))
+                    .storeSeriesOffset(x: Float(self.horos_origin.x), y: Float(self.horos_origin.y), framing: self.savedFraming)
             }
         }
     }

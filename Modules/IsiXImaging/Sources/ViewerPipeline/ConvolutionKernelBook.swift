@@ -97,30 +97,26 @@ public struct ConvolutionKernelBook: Sendable {
         }
     }
 
-    /// The cells a filter of `size` uses, in the order the editor reads its
-    /// weights from them: column by column, top to bottom. Empty for a size
-    /// the editor does not have.
+    /// Preview, storage and convolution all use the same row-major matrix.
+    /// A 3 × 3 filter is centred in the grid. Unsupported sizes use no cells.
     public static func readingOrder(size: Int) -> [Cell] {
         var cells: [Cell] = []
-        for column in 0..<gridSide {
-            for row in 0..<gridSide where uses(row: row, column: column, size: size) == true {
+        for row in 0..<gridSide {
+            for column in 0..<gridSide where uses(row: row, column: column, size: size) == true {
                 cells.append(Cell(row: row, column: column))
             }
         }
         return cells
     }
 
-    /// The cells the editor writes a stored filter's weights into, in the
-    /// order of the weights. The editor fills them row by row, the transpose
-    /// of the order it reads them in, as it always did: a filter that is not
-    /// symmetric opens transposed.
+    /// Reopening a saved filter puts each weight back in its original cell.
     public static func writingOrder(size: Int) -> [Cell] {
-        readingOrder(size: size).map { Cell(row: $0.column, column: $0.row) }
+        readingOrder(size: size)
     }
 
-    /// The sum of the 25 cells of the editor, each read as -floatValue reads
-    /// its text: the normalization the "Sum" button proposes.
-    public static func sum(of texts: [String]) -> Float {
-        texts.reduce(0) { $0 + ($1 as NSString).floatValue }
+    /// The sum of the weights of the editor's 25 cells: the normalization the
+    /// "Sum" button proposes.
+    public static func sum(of weights: [Float]) -> Float {
+        weights.reduce(0, +)
     }
 }

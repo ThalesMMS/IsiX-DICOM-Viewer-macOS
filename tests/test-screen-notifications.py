@@ -18,7 +18,7 @@ a=s.index('    private struct ScreenParameters: Equatable {');method=s[a:s.index
 code=r'''
 import Foundation
 var snapshot:[NSScreen]=[]
-var closes=0,resets=0,recoveries=0
+var closes=0,resets=0,recoveries=0,returns=0
 func check(_ c:Bool,_ what:String,line:Int = #line){if !c{print("FAIL: \(what) at line \(line) (resets=\(resets) recoveries=\(recoveries) closes=\(closes))");exit(1)}}
 struct NSDeviceDescriptionKey:Hashable{let rawValue:String;init(_ rawValue:String){self.rawValue=rawValue}}
 final class NSScreen:NSObject{
@@ -31,7 +31,8 @@ final class BrowserController:NSObject{
  class func currentBrowser()->BrowserController?{return browser}
  func recoverWindowsAfterScreenChange(){recoveries+=1}
 }
-struct ProcessGraph{var currentBrowser:BrowserController?{BrowserController.currentBrowser()}}
+final class DatabaseWindowKeeper{func screensChanged(){check(recoveries==returns+1,"the database window is placed after the windows are recovered");returns+=1}}
+struct ProcessGraph{let databaseWindowKeeper=DatabaseWindowKeeper();var currentBrowser:BrowserController?{BrowserController.currentBrowser()}}
 final class ViewerWindowArranger:NSObject{
  let processGraph=ProcessGraph()
  private var previousScreenParameters: [ScreenParameters]? = nil
@@ -56,6 +57,7 @@ snapshot=[a,b];app.updateScreenParameters();check(resets==51 && recoveries==51 &
 b.frame=NSMakeRect(-1920,0,1600,900);app.updateScreenParameters();check(resets==51 && recoveries==52 && closes==0,"frame change")
 b.visibleFrame=NSMakeRect(-1920,24,1600,876);app.updateScreenParameters();check(resets==51 && recoveries==53 && closes==0,"visible frame change")
 snapshot=[display(3,b.frame),a];app.updateScreenParameters();check(resets==52 && recoveries==54 && closes==0,"display replacement")
+check(returns==recoveries,"the database window is placed at every change")
 print("PASS: initial/duplicate/reordered/empty/invalid/geometry snapshots; real display replacement preserves viewers")
 '''.replace('METHOD',method)
 with tempfile.TemporaryDirectory(prefix='horos-screen-notifications-') as tmp:

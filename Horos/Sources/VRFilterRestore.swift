@@ -10,6 +10,7 @@
 //  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
+import Accelerate
 import Foundation
 
 /// What the 3D window does with the 2D series when it closes.
@@ -19,8 +20,15 @@ public enum VRFilterCloseAction: Int {
     case none
     /// Only filters changed the volume: put back the copy.
     case restore
-    /// A cut followed the first filter: restoring would also drop that cut.
+    /// A cut or an edit made elsewhere followed the first filter: restoring would also drop it.
     case ask
+}
+
+/// What a conversion to SUV did to the slices of a volume: the values one
+/// slice has, and the factor each was converted by, nil for one that was not.
+public struct VRVolumeUnits {
+    let valuesPerSlice: Int
+    let suvFactors: [Float?]
 }
 
 /// The volume of a volume rendering window as it was before its first
@@ -35,13 +43,18 @@ public enum VRFilterCloseAction: Int {
 /// The copy is exact (float for float) and taken only when a filter is first
 /// applied, so a window that never filters costs no memory. A cut made after
 /// that first filter is recorded, because putting the copy back would undo it
-/// as well.
+/// as well, and so is a change of the pixels made elsewhere: in the 2D viewer
+/// or in another 3D window on the volume. A conversion to SUV is no such
+/// change: the copy is converted as well, or putting it back would leave
+/// slices that say they are in SUV with their former values.
 @objc(HorosVRFilterRestore)
 public final class VRFilterRestore: NSObject {
     private var copies: [UnsafeMutableRawPointer] = []
     private var lengths: [Int] = []
+    /// The unit of the values of each copy.
+    private var units: [VRVolumeUnits] = []
 
-    /// A scissors or bone removal cut was made after the copy was taken.
+    /// A scissors or bone removal cut, or a change made elsewhere, followed the copy.
     @objc public private(set) var cutAfterFilter = false
 
     /// Copies each volume (one per movie frame of a 4D series), or fails
@@ -61,6 +74,33 @@ public final class VRFilterRestore: NSObject {
             copies.append(copy)
             lengths.append(length)
         }
+    }
+
+    /// The copies of `volumes`, whose slices are in `units` now.
+    public convenience init?(volumes: [NSData], units: [VRVolumeUnits]) {
+        self.init(volumes: volumes)
+        self.units = units
+    }
+
+    /// Converts in the copies the slices converted to SUV since they were
+    /// made, by their own factors, given the units the slices have `now`.
+    /// Whether there were any.
+    @discardableResult
+    public func follow(_ now: [VRVolumeUnits]) -> Bool {
+        var converted = false
+        for index in copies.indices where index < units.count && index < now.count {
+            let count = now[index].valuesPerSlice, former = units[index].suvFactors, factors = now[index].suvFactors
+            guard count > 0, former.count == factors.count,
+                  factors.count * count * MemoryLayout<Float>.size <= lengths[index] else { continue }
+            let values = copies[index].assumingMemoryBound(to: Float.self)
+            for (slice, factor) in factors.enumerated() where former[slice] == nil {
+                guard var factor else { continue }
+                vDSP_vsmul(values + slice * count, 1, &factor, values + slice * count, 1, vDSP_Length(count))
+                converted = true
+            }
+            units[index] = now[index]
+        }
+        return converted
     }
 
     deinit {

@@ -5,6 +5,7 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
+import plistlib
 import re
 import subprocess
 import sys
@@ -18,6 +19,12 @@ command = [sys.executable, str(tool), "--check"]
 for language in arguments.language or []:
     command += ["--language", language]
 subprocess.run(command, check=True)
+
+# Control characters can survive the text format but invalidate an XML plist.
+# Include the development language even though source literals can fall back.
+for table in sorted((root / "Horos/Resources").glob("*.lproj/Localizable.strings")):
+    catalog = plistlib.loads(subprocess.check_output(["plutil", "-convert", "xml1", "-o", "-", str(table)]))
+    assert catalog.get("Empty filter will route\u2028ALL images\n"), table
 
 # Japanese remains an existing catalog: check its complete live source/menu
 # coverage and argument bindings without requiring an unrelated UI rewrite.

@@ -361,7 +361,7 @@ failures = []
 retrieve = (root / 'Horos/Sources/DCMTKQueryNode+DICOMweb.swift').read_text()
 start = retrieve.index('func take(_ request: DICOMwebRetrieveRequest) -> DICOMwebRequestFailure?')
 body = retrieve[start:retrieve.index('\n    }\n', start)]
-handler = body[body.index('let handler: (String) -> String? = {'):body.index('let requestFailure = queue.perform(')]
+handler = body[body.index('let handler: (String) -> String? = {'):body.index('requestFailure = queue.perform(')]
 move = handler.index('ingest.publish(fileAt: file')
 for what, needle in [('study', 'utf8Value(.studyInstanceUID)'), ('series', 'utf8Value(.seriesInstanceUID)'),
                      ('SOP instance', 'utf8Value(.sopInstanceUID)'),

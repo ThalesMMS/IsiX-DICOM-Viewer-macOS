@@ -232,26 +232,34 @@ public final class AlbumCatalog<ID: Hashable & Sendable>: Sendable {
 
     /// The albums a new database is given: their names, which the app
     /// localizes, and the filters of the smart ones (nil for an album).
-    public static var defaultAlbums: [(name: String, predicate: String?)] { [
+    public static var defaultAlbums: [(name: String, predicate: String?)] {
+        presets { StudyListPredicate.modality($0.rawValue, insensitive: true).predicateFormat }
+    }
+
+    private enum Modality: String { case MR, CT, US, MG, CR, XA, RF }
+
+    /// The same names and date windows identify the original filters when
+    /// opening a database made before these albums matched whole codes.
+    private static func presets(modality: (Modality) -> String) -> [(name: String, predicate: String?)] { [
         ("Just Added (last hour)", "(dateAdded >= $NSDATE_LASTHOUR)"),
         ("Just Acquired (last hour)", "(date >= $NSDATE_LASTHOUR)"),
         ("Just Opened", "(dateOpened >= $NSDATE_LAST6HOURS)"),
 
-        ("Today MR", "(modality CONTAINS[cd] 'MR') AND (date >= $NSDATE_TODAY)"),
-        ("Today CT", "(modality CONTAINS[cd] 'CT') AND (date >= $NSDATE_TODAY)"),
-        ("Today US", "(modality CONTAINS[cd] 'US') AND (date >= $NSDATE_TODAY)"),
-        ("Today MG", "(modality CONTAINS[cd] 'MG') AND (date >= $NSDATE_TODAY)"),
-        ("Today CR", "(modality CONTAINS[cd] 'CR') AND (date >= $NSDATE_TODAY)"),
-        ("Today XA", "(modality CONTAINS[cd] 'XA') AND (date >= $NSDATE_TODAY)"),
-        ("Today RF", "(modality CONTAINS[cd] 'RF') AND (date >= $NSDATE_TODAY)"),
+        ("Today MR", "(\(modality(.MR))) AND (date >= $NSDATE_TODAY)"),
+        ("Today CT", "(\(modality(.CT))) AND (date >= $NSDATE_TODAY)"),
+        ("Today US", "(\(modality(.US))) AND (date >= $NSDATE_TODAY)"),
+        ("Today MG", "(\(modality(.MG))) AND (date >= $NSDATE_TODAY)"),
+        ("Today CR", "(\(modality(.CR))) AND (date >= $NSDATE_TODAY)"),
+        ("Today XA", "(\(modality(.XA))) AND (date >= $NSDATE_TODAY)"),
+        ("Today RF", "(\(modality(.RF))) AND (date >= $NSDATE_TODAY)"),
 
-        ("Yesterday MR", "(modality CONTAINS[cd] 'MR') AND (date >= $NSDATE_YESTERDAY AND date <= $NSDATE_TODAY)"),
-        ("Yesterday CT", "(modality CONTAINS[cd] 'CT') AND (date >= $NSDATE_YESTERDAY AND date <= $NSDATE_TODAY)"),
-        ("Yesterday US", "(modality CONTAINS[cd] 'US') AND (date >= $NSDATE_YESTERDAY AND date <= $NSDATE_TODAY)"),
-        ("Yesterday MG", "(modality CONTAINS[cd] 'MG') AND (date >= $NSDATE_YESTERDAY AND date <= $NSDATE_TODAY)"),
-        ("Yesterday CR", "(modality CONTAINS[cd] 'CR') AND (date >= $NSDATE_YESTERDAY AND date <= $NSDATE_TODAY)"),
-        ("Yesterday XA", "(modality CONTAINS[cd] 'XA') AND (date >= $NSDATE_YESTERDAY AND date <= $NSDATE_TODAY)"),
-        ("Yesterday RF", "(modality CONTAINS[cd] 'RF') AND (date >= $NSDATE_YESTERDAY AND date <= $NSDATE_TODAY)"),
+        ("Yesterday MR", "(\(modality(.MR))) AND (date >= $NSDATE_YESTERDAY AND date <= $NSDATE_TODAY)"),
+        ("Yesterday CT", "(\(modality(.CT))) AND (date >= $NSDATE_YESTERDAY AND date <= $NSDATE_TODAY)"),
+        ("Yesterday US", "(\(modality(.US))) AND (date >= $NSDATE_YESTERDAY AND date <= $NSDATE_TODAY)"),
+        ("Yesterday MG", "(\(modality(.MG))) AND (date >= $NSDATE_YESTERDAY AND date <= $NSDATE_TODAY)"),
+        ("Yesterday CR", "(\(modality(.CR))) AND (date >= $NSDATE_YESTERDAY AND date <= $NSDATE_TODAY)"),
+        ("Yesterday XA", "(\(modality(.XA))) AND (date >= $NSDATE_YESTERDAY AND date <= $NSDATE_TODAY)"),
+        ("Yesterday RF", "(\(modality(.RF))) AND (date >= $NSDATE_YESTERDAY AND date <= $NSDATE_TODAY)"),
 
         ("Interesting Cases", nil),
 
@@ -260,7 +268,8 @@ public final class AlbumCatalog<ID: Hashable & Sendable>: Sendable {
 
     /// The filter of a default album of a former version, as it is stored
     /// now; nil when it needs no change.
-    public static func modifiedDefaultPredicate(_ predicate: String?) -> String? {
+    public static func modifiedDefaultPredicate(_ predicate: String?, smartAlbumName: String? = nil,
+                                                names: (String) -> Set<String> = { _ in [] }) -> String? {
         guard var predicate else { return nil }
         var changed = false
         if predicate == "(ANY series.comment != '' AND ANY series.comment != NIL) OR (comment != '' AND comment != NIL)" {
@@ -270,6 +279,13 @@ public final class AlbumCatalog<ID: Hashable & Sendable>: Sendable {
         if predicate.contains("ANY series.modality") {
             predicate = predicate.replacingOccurrences(of: "ANY series.modality", with: "modality")
             changed = true
+        }
+        // A user may have renamed an album or edited its filter. Require
+        // both the full original format and the corresponding localized name.
+        if let smartAlbumName, predicate.hasPrefix("(modality CONTAINS[cd] "),
+           let key = presets(modality: { "modality CONTAINS[cd] '\($0.rawValue)'" }).first(where: { $0.predicate == predicate })?.name,
+           smartAlbumName == key || names(key).contains(smartAlbumName) {
+            return defaultAlbums.first { $0.name == key }?.predicate
         }
         return changed ? predicate : nil
     }
@@ -321,7 +337,7 @@ public final class AlbumCatalog<ID: Hashable & Sendable>: Sendable {
             format = format.replacingOccurrences(of: "$" + name, with: String(format: "%lf", date.timeIntervalSinceReferenceDate),
                                                  options: .caseInsensitive)
         }
-        let parsed = NSPredicate(format: format, argumentArray: nil)
+        let parsed = StudyListPredicate.comparingWholeStates(NSPredicate(format: format, argumentArray: nil))
         var variables: [String: Any] = [:]
         for (name, date) in dates {
             variables["NSDATE_" + name] = date
@@ -450,10 +466,12 @@ public struct AlbumsFileEntry: Sendable, Equatable {
         return entry
     }
 
-    /// An entry read from the file, nil when it is not a dictionary. A key of
-    /// another type is read as missing; "smartAlbum" is a number or a string.
+    /// An entry read from the file, nil when it is not a dictionary or has none of
+    /// the keys of an album. A key of another type is read as missing;
+    /// "smartAlbum" is a number or a string.
     public init?(propertyList: Any) {
-        guard let entry = propertyList as? [String: Any] else { return nil }
+        guard let entry = propertyList as? [String: Any],
+              ["name", "smartAlbum", "predicateString", "studies"].contains(where: { entry[$0] != nil }) else { return nil }
         name = entry["name"] as? String
         isSmart = Self.boolValue(entry["smartAlbum"])
         predicateString = entry["predicateString"] as? String
@@ -479,9 +497,11 @@ public struct AlbumsFileEntry: Sendable, Equatable {
         return false
     }
 
-    /// The entries of the file's array; nil when it is not an array.
+    /// The entries of the file's array; nil when it is not an array, or when it
+    /// holds something and no album.
     public static func entries(ofPropertyList propertyList: Any?) -> [AlbumsFileEntry]? {
         guard let items = propertyList as? [Any] else { return nil }
-        return items.compactMap { AlbumsFileEntry(propertyList: $0) }
+        let entries = items.compactMap { AlbumsFileEntry(propertyList: $0) }
+        return entries.isEmpty && !items.isEmpty ? nil : entries
     }
 }

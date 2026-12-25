@@ -23,7 +23,8 @@ IsiXVolumeRendering's RayCastPicture.writeFullDepthProjection (it was
 Objective-C++ in VRHostBridge.mm, which a revision that still has it compiles
 instead), fills a synthetic ray-cast image here, and the projection branch of
 the readback, VRView's, must give each pixel's own value back, to the
-16-bit step.
+16-bit step. The hook keeps the values as well, and those of a series with
+fractions are read from them, without the step.
 
 The readback is Swift (VRView+Capture.swift, an extension of VRView): its two
 branches are VRFullDepthReadback's, compiled here into a Swift harness, and
@@ -196,6 +197,7 @@ else:
     hook = host[host.index('private func renderMetalImage(in scene: IsiXVTKVolumeScene, fused: Bool) -> Bool {'):]
     written = 'let fullDepth = horosFullDepthMode && renderingMode != 0 && !colourProjection' in hook and \
         re.search(r'if fullDepth \{\s*RayCastPicture\.writeFullDepthProjection\(rgba, stride: info\.memoryWidth \* 4,', hook) and \
+        'if written, fullDepth, !fused { horosProjectedValues = ProjectedValues(values: opacity as Data' in hook and \
         ('return fullDepthMode != 0;' in view or 'var horosFullDepthMode: Bool { horos_fullDepthMode != 0 }' in host)
 
 
@@ -247,6 +249,10 @@ im.initialize(from: words, count: words.count)
 let out = VRFullDepthReadback.projection(im, memoryWidth: MEMORY_WIDTH, width: WIDTH, height: HEIGHT,
                                          valueFactor: FACTOR, offset: OFFSET)!!
 let values = (0..<(WIDTH * HEIGHT)).map { Double(out[$0]) }
+// Values with fractions come from Metal as they are, not through the words.
+let direct = VRFullDepthReadback.projection([Float(0.0011), .nan, 2.4].withUnsafeBytes { Data($0) }, width: 3, height: 1, missing: -7)!
+precondition(direct[0] == 0.0011 && direct[1] == -7 && direct[2] == 2.4)
+precondition(VRFullDepthReadback.projection(Data(count: 8), width: 3, height: 1, missing: 0) == nil)
 print("{\\"rgb\\": false, \\"values\\": \\(values)}")
 '''.replace('WORDS', words).replace('MEMORY_WIDTH', str(MEMORY_WIDTH)).replace('WIDTH', str(WIDTH))
                           .replace('HEIGHT', str(HEIGHT)).replace('FACTOR', repr(FACTOR)).replace('OFFSET', repr(OFFSET)))
@@ -320,6 +326,62 @@ int main() { @autoreleasepool {
             sys.exit('FAIL: the projection harness does not build:\n' + built.stderr[-3000:])
         projected = json.loads(subprocess.run([str(binary)], capture_output=True, text=True, check=True).stdout)
     verify_projection(projected)
+
+if swift_readback and not revision:
+    # Surface capture uses packed RGB, even when the source icon is RGBA.
+    # Compare the entire destination, including padding and both guard areas.
+    scene = read('Horos/Sources/SceneView.swift')
+    stamp = braced(scene, scene.index('static func stampLogo('))
+    checks = run_swift(r'''
+import AppKit
+enum Capture {
+    STAMP
+}
+let source = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 6, bitsPerSample: 8,
+    samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .calibratedRGB,
+    bytesPerRow: 40, bitsPerPixel: 32)!
+for y in 0..<6 {
+    for x in 0..<8 {
+        let rgba = source.bitmapData! + y * source.bytesPerRow + x * 4
+        rgba[0] = x == 2 || x == 5 ? 0 : UInt8(16 * (x + 1))
+        rgba[1] = x == 2 || x == 5 ? 0 : UInt8(20 * (y + 1))
+        rgba[2] = 0
+        rgba[3] = x == 2 ? 0 : 255
+    }
+}
+let logo = NSImage(size: NSSize(width: 8, height: 6))
+logo.addRepresentation(source)
+precondition(logo.setName("SmallLogo.tif"))
+let rep = NSBitmapImageRep(data: logo.tiffRepresentation!)!
+var results = [Bool]()
+for (width, height, step) in [(31, 18, 96), (18, 6, 54), (13, 2, 41), (10, 3, 30), (20, 0, 60), (20, 10, 42)] {
+    let prefix = 1024
+    var pixels = Array(repeating: UInt8(13), count: 2 * prefix + step * height)
+    var expected = pixels
+    if width * 3 <= step {
+        for y in 0..<6 {
+            for x in 0..<8 {
+                let dx = width - 18 + x, dy = height - 6 + y
+                guard dx >= 0, dy >= 0, x != 2, x != 5 else { continue }
+                let color = rep.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!
+                let start = prefix + dy * step + dx * 3
+                for (channel, component) in [color.redComponent, color.greenComponent, color.blueComponent].enumerated() {
+                    expected[start + channel] = UInt8(clamping: Int((component * 255).rounded()))
+                }
+            }
+        }
+    }
+    pixels.withUnsafeMutableBufferPointer {
+        Capture.stampLogo(on: $0.baseAddress! + prefix, width: width, height: height, rowBytes: step)
+    }
+    results.append(expected == pixels)
+}
+print(results)
+'''.replace('STAMP', stamp))
+    if not all(checks):
+        failures.append(f'RGB logo placement, clipping or row padding changed: {checks}')
+    else:
+        print('ok: RGB logos respect TIFF layout and crop to the writable pixels on every row')
 
 if failures:
     for failure in failures:

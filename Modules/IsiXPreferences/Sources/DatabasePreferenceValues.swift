@@ -69,11 +69,38 @@ extension PreferenceStore {
     }
 }
 
+/// A default database chosen while another is open. The open one stays until the
+/// application ends: the listener, the web portal and the plugins hold it.
+public struct DatabaseReopening: Sendable, Equatable {
+    /// The folder of the database that is open, where studies go until then.
+    public let open: String
+    /// The folder of the one chosen, which the application opens next.
+    public let chosen: String
+    /// The preferences given as arguments of this launch that name another
+    /// location: a restart gives its arguments again, but not these.
+    public let staleArguments: Set<String>
+
+    /// Nil when the database chosen is the one open, or either is not known.
+    /// The folders are those of the databases, with their links resolved.
+    public init?(chosen: String?, open: String?, in store: any PreferenceStore) {
+        guard let chosen, let open,
+              (chosen as NSString).standardizingPath != (open as NSString).standardizingPath else { return nil }
+        self.open = open
+        self.chosen = chosen
+        var given = Set<String>()
+        for keys in [DatabasePreferences.location, DatabasePreferences.defaultLocation] {
+            if store.isGivenAsLaunchArgument(keys.mode) { given.insert(keys.mode.name) }
+            if store.isGivenAsLaunchArgument(keys.folder) { given.insert(keys.folder.name) }
+        }
+        staleArguments = given
+    }
+}
+
 /// One local database the browser lists beside the default one: a dictionary
 /// of the Locations pane's table, with its "Path", its "Description" and the
 /// switches the panes add, kept as stored.
 public struct LocalDatabaseSource: PropertyListRepresentable {
-    public let propertyList: PropertyListValue
+    public private(set) var propertyList: PropertyListValue
 
     public init?(propertyList: PropertyListValue) {
         guard propertyList.dictionaryValue != nil else { return nil }
@@ -91,6 +118,16 @@ public struct LocalDatabaseSource: PropertyListRepresentable {
     public var path: String? { propertyList.dictionaryValue?["Path"]?.stringValue }
     /// The name the browser shows, when its "Description" is text.
     public var name: String? { propertyList.dictionaryValue?["Description"]?.stringValue }
+    /// Whether the rules of the automatic cleanup may delete its studies, as they
+    /// may those of the default database: not until the user says so.
+    public var isCleanedAutomatically: Bool {
+        get { propertyList.dictionaryValue?["AutomaticCleanup"]?.boolValue ?? false }
+        set {
+            var entries = propertyList.dictionaryValue ?? [:]
+            entries["AutomaticCleanup"] = .boolean(newValue)
+            propertyList = .dictionary(entries)
+        }
+    }
 }
 
 /// The local databases (`localDatabasePaths`): the list as the Locations pane's

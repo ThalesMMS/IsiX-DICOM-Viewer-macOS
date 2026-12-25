@@ -280,7 +280,8 @@ extension VRView {
                 .padding(toLength: 23, withPad: " ", startingAt: 0)
             let mmLoc = (String(format: "X:%.2f Y:%.2f Z:%.2f (mm)", Double(pos[0]), Double(pos[1]), Double(pos[2])) as NSString)
                 .padding(toLength: 38, withPad: " ", startingAt: 0)
-            let val = (String(format: "%.2f", Double(value)) as NSString).padding(toLength: 9, withPad: " ", startingAt: 0)
+            let val = (colourVoxel(at: pix)?.text ?? String(format: "%.2f", Double(value)))
+                .padding(toLength: horos_isRGB ? 17 : 9, withPad: " ", startingAt: 0)
 
             s.append(String(format: NSLocalizedString("   Pixel: %@    %@ %@", comment: ""), val, pixLoc, mmLoc))
         }

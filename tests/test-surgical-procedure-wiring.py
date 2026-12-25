@@ -69,6 +69,20 @@ retire = browser[browser.index('func removeSurgicalReports'):browser.index('func
 if 'study.series?.count == 1' not in retire or 'context?.delete(study)' not in retire or 'context?.delete(series)' not in retire \
         or 'database.save()' not in retire:
     failures.append('the former report no longer leaves with the series and the study it leaves empty')
+if '"name": FiledStudy(study).patientName ?? ""' not in surgical_import:
+    failures.append('the records are written with the name as the list shows it, without its components')
+if surgical_import.index('SurgicalProcedureTableWindow.confirm(session)') > surgical_import.index('session.commit(toDirectory:'):
+    failures.append('the records are written before the preview of the rows is accepted')
+if 'guard let order = SurgicalProcedureTableWindow.dateOrder(for: error, example: example) else' not in surgical_import \
+        or 'dateOrder: order)' not in surgical_import:
+    failures.append('a log whose dates read both ways is no longer asked about')
+timeline = browser[browser.index('func showSurgicalProcedureTimeline'):]
+if 'SurgicalProcedureTableWindow.show(events)' not in timeline[:timeline.index('extension ')]:
+    failures.append('the timeline is no longer shown in the table')
+window = stripped(root / 'Horos/Sources/SurgicalProcedureTableWindow.swift')
+shown = re.findall(r'key: "(\w+)"', window[window.index('static func show('):window.index('private init(')])
+if shown != ['date', 'patientName', 'patientID', 'operation', 'diagnosis']:
+    failures.append('the timeline no longer says when each procedure was and whose it is: %s' % shown)
 if 'saved: database.save()' not in surgical_import:
     failures.append('the filing is no longer told whether the rows reached the store')
 if 'removeItem(atPath: directory)' not in surgical_import:
@@ -135,6 +149,21 @@ if '@objc(showSurgicalProcedureTimeline:)' not in browser:
 project = read(root / 'Horos.xcodeproj/project.pbxproj')
 if 'SurgicalProcedureImport.swift' not in project:
     failures.append('SurgicalProcedureImport.swift is not in the Xcode project')
+# The item an anonymization takes out of these reports is the one they are written with.
+fields = read(root / 'Modules/IsiXDICOMFile/Sources/SelectedFieldAnonymization.swift')
+if 'surgicalRecordCode = "RECORDJSON", surgicalRecordScheme = "99HOROS"' not in fields \
+        or 'static let recordCode = "RECORDJSON"' not in source or 'textItem(SurgicalReportContent.recordCode, "99HOROS"' not in source:
+    failures.append('the anonymization looks for another item than the one that holds the record')
+anonymizer = stripped(root / 'Horos/Sources/HorosGDCMAnonymizer.swift')
+if anonymizer.find('!file.removeContentItems(code: Rules.surgicalRecordCode') < 0 \
+        or anonymizer.index('removeContentItems(') > anonymizer.index('file.writeVerifiedCopy('):
+    failures.append('an anonymized surgical report keeps the record with the patient in it')
+if 'SurgicalReportReader.swift' not in project:
+    failures.append('SurgicalReportReader.swift is not in the Xcode project')
+if 'SurgicalReportReader.content(ofFile: path)' not in source or 'NSLog("A report filed as a surgical procedure' not in source:
+    failures.append('a report is no longer read through the DCMTK adapter, or one that cannot be read is passed over in silence')
+if 'SurgicalProcedureTableWindow.swift' not in project:
+    failures.append('SurgicalProcedureTableWindow.swift is not in the Xcode project')
 if 'SurgicalProcedureOutline.swift' not in project:
     failures.append('SurgicalProcedureOutline.swift is not in the Xcode project')
 

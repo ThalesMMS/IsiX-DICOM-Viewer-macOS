@@ -34,6 +34,12 @@ private final class StandInGuard: @unchecked Sendable {
     }
 }
 
+/// The loads of one file, and the purge of every file.
+private extension LoadsInProgress {
+    func counted(_ body: () -> Void) -> NSException? { counted(of: "a file", body) }
+    func whenNoneInProgress(_ body: () -> Void) -> Wait { whenNoneInProgress(of: { _ in true }, body) }
+}
+
 /// What several threads write of a test.
 private final class Record: @unchecked Sendable {
     private let lock = NSLock()
@@ -211,6 +217,52 @@ private final class Record: @unchecked Sendable {
         #expect(wait == .ran(raised: nil))
         #expect(countDuring == 0)
         #expect(waited < 5)
+    }
+
+    /// A compressed series is decoded by several threads at once: one of its
+    /// loads is always in progress until its end.
+    @Test func thePurgeOfAVolumeDoesNotWaitForTheLoadsOfAnother() {
+        let loads = counter(waitingAtMost: 5)
+        let decoders = DispatchGroup(), queue = DispatchQueue(label: "decoders", attributes: .concurrent)
+        let stop = DispatchSemaphore(value: 0), started = DispatchSemaphore(value: 0)
+        for decoder in 0..<4 {
+            queue.async(group: decoders) {
+                _ = loads.counted(of: "/Volumes/Exam/\(decoder)") {
+                    started.signal()
+                    stop.wait()
+                }
+            }
+        }
+        for _ in 0..<4 { #expect(started.wait(timeout: .now() + 10) == .success) }
+
+        var purged = false
+        var wait: LoadsInProgress.Wait?
+        let waited = seconds { wait = loads.whenNoneInProgress(of: { $0.hasPrefix("/Volumes/Stick/") }) { purged = true } }
+        #expect(wait == .ran(raised: nil))
+        #expect(purged)
+        #expect(waited < 1)
+        #expect(loads.inProgress == 4)
+        for _ in 0..<4 { stop.signal() }
+        #expect(decoders.wait(timeout: .now() + 10) == .success)
+        #expect(loads.inProgress == 0)
+    }
+
+    @Test func thePurgeOfAVolumeWaitsForItsOwnLoadsAndNoLonger() {
+        let loads = counter(waitingAtMost: 0.3)
+        let queue = DispatchQueue(label: "loads", attributes: .concurrent), over = DispatchGroup()
+        let started = DispatchSemaphore(value: 0), mine = DispatchSemaphore(value: 0), other = DispatchSemaphore(value: 0)
+        for (file, end) in [("/Volumes/Stick/1", mine), ("/Volumes/Exam/1", other)] {
+            queue.async(group: over) { _ = loads.counted(of: file) { started.signal(); end.wait() } }
+        }
+        for _ in 0..<2 { #expect(started.wait(timeout: .now() + 10) == .success) }
+        let isOnStick: (String) -> Bool = { $0.hasPrefix("/Volumes/Stick/") }
+        // Only the load of its own file is counted against it.
+        #expect(loads.whenNoneInProgress(of: isOnStick) {} == .gaveUp(inProgress: 1))
+        mine.signal()
+        while loads.inProgress > 1 { Thread.sleep(forTimeInterval: 0.01) }
+        #expect(loads.whenNoneInProgress(of: isOnStick) {} == .ran(raised: nil))
+        other.signal()
+        #expect(over.wait(timeout: .now() + 10) == .success)
     }
 
     @Test func noLoadStartsWhileThePurgeRuns() {

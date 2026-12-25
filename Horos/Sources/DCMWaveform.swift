@@ -245,9 +245,12 @@ private enum WaveformSamples {
         let count = channels * Int(samples)
         let data = (data as Data?) ?? Data()
 
-        // The data has one sample of that many bytes for each channel at each
-        // time, and nothing more.
-        guard count * bytesPerSample == data.count else { return nil }
+        // A plugin may pass an odd-length OB value with or without its
+        // trailing zero byte. Only the declared samples contribute to ranges.
+        let expected = count * bytesPerSample
+        guard data.count == expected ||
+              (bitsAllocated == 8 && !expected.isMultiple(of: 2) && data.count == expected + 1 && data.last == 0)
+        else { return nil }
         // A sample narrower than its interpretation reads would be read past
         // the end of the data.
         let sixteenBit = interpretation == DCMWaveformSampleInterpretationSS || interpretation == DCMWaveformSampleInterpretationUS

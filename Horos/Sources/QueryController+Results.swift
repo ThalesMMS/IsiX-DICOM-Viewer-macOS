@@ -39,6 +39,7 @@
 
 import AppKit
 import CoreData
+import IsiXDatabase
 import IsiXDICOMNetwork
 import IsiXPreferences
 import IsiXContracts
@@ -203,7 +204,10 @@ extension QueryController {
                             item: Any, mouseLocation: NSPoint) -> String {
         let identifier = tableColumn?.identifier.rawValue
         if identifier == "name" || identifier == "localCompleteness", let completeness = displayedCompletenessForItem(item) {
-            return String(format: "%@\n%@", cell.title, completeness.explanation)
+            let text = String(format: "%@\n%@", cell.title, completeness.explanation)
+            guard let other = patientOfAnotherCopy(ofItem: item) else { return text }
+            return text + "\n" + String(format: NSLocalizedString("A copy of this study is in the database under another patient: %@",
+                comment: "tooltip of a query result: a study received before its patient was corrected on the server; %@ is the other patient's name and ID"), other)
         }
         return ""
     }
@@ -353,51 +357,26 @@ extension QueryController {
 
     // MARK: The list as text
 
-    /// The rows (or the selected ones) as tab-separated text, a header first.
+    /// The rows (or the selected ones) as tab-separated text, a header first,
+    /// each cell with the value its column shows. Every title is there and every row has
+    /// a cell for it, empty when the node did not send the attribute.
     @objc(exportDBListOnlySelected:)
     func exportDBList(onlySelected: Bool) -> String {
         let rowIndex = onlySelected ? outlineView.selectedRowIndexes : IndexSet(integersIn: 0..<outlineView.numberOfRows)
+        // The download button and Local % say nothing of the study itself.
+        let columns = outlineView.tableColumns.filter { !["Button", "localCompleteness"].contains($0.identifier.rawValue) }
 
-        var string = ""
-        let columns = outlineView.tableColumns.map(\.identifier.rawValue)
-        let descriptions = outlineView.tableColumns.map(\.headerCell)
-
-        for r in rowIndex {
-            guard let aFile = outlineView.item(atRow: r) as AnyObject?, type(of: aFile) == DCMTKStudyQueryNode.self else { continue }
-
-            if !string.isEmpty {
-                string += "\r"
-            } else {
-                var i = 0
-                for (index, s) in descriptions.enumerated() {
-                    try? HorosObjCException.perform {
-                        if aFile.value(forKey: columns[index]) != nil {
-                            string += s.stringValue
-                            i += 1
-                            if i != columns.count {
-                                string += "\t"
-                            }
-                        }
-                    }
-                }
-                string += "\r"
-            }
-
-            var i = 0
-            for identifier in columns {
-                try? HorosObjCException.perform {
-                    if let value = aFile.value(forKey: identifier) {
-                        string += QueryController.text(value)
-                    }
-                    i += 1
-                    if i != columns.count {
-                        string += "\t"
-                    }
-                }
+        let rows = rowIndex.compactMap { row -> [String]? in
+            guard let study = outlineView.item(atRow: row) as? DCMTKStudyQueryNode else { return nil }
+            return columns.map { column in
+                // A number of images the node did not say is not none, as the data source answers.
+                if column.identifier.rawValue == "numberImages", study.numberImages() == nil { return "" }
+                guard let value = self.outlineView(outlineView, objectValueFor: column, byItem: study) else { return "" }
+                if let formatter = (column.dataCell as? NSCell)?.formatter { return formatter.string(for: value) ?? "" }
+                return QueryController.text(value)
             }
         }
-
-        return string
+        return StudyMetadataCSV.databaseList(header: columns.map { $0.headerCell.stringValue }, rows: rows)
     }
 
     @IBAction @objc(saveDBListAs:)
@@ -412,9 +391,7 @@ extension QueryController {
             if result != .OK {
                 return
             }
-            if let url = panel.url {
-                try? list.write(to: url, atomically: true, encoding: .utf8)
-            }
+            ExportedTextFile.write(list, to: panel.url, title: NSLocalizedString("IsiX DICOM Viewer Database List", comment: ""))
         }
     }
 
@@ -619,7 +596,9 @@ extension QueryController {
         var localFiles = 0
         if Thread.isMainThread {
             let local = type(of: item) == DCMTKStudyQueryNode.self ? localStudy(item, context: nil) : localSeries(item, context: nil)
-            if let first = local?.first as AnyObject? {
+            if let study = local?.first as? DicomStudy {
+                localFiles = study.localFileCount.received
+            } else if let first = local?.first as AnyObject? {
                 localFiles = Int(QueryController.int32(first.value(forKey: "rawNoFiles")))
             }
         } else {
@@ -643,12 +622,21 @@ extension QueryController {
     nonisolated func localStateForItem(_ item: Any?) -> HorosLocalRowState? {
         guard let item = item as AnyObject? else { return nil }
         if type(of: item) == DCMTKStudyQueryNode.self {
-            return localSnapshot?.state(ofStudy: (item as? DCMTKStudyQueryNode)?.studyInstanceUID())
+            return localSnapshot?.state(ofStudy: (item as? DCMTKStudyQueryNode)?.studyInstanceUID(), for: (item as? DCMTKQueryNode)?.answeredPatient)
         }
         if type(of: item) == DCMTKSeriesQueryNode.self {
-            return localSnapshot?.state(ofStudy: (item as? DCMTKSeriesQueryNode)?.studyInstanceUID(), series: item.value(forKey: "uid") as? String)
+            return localSnapshot?.state(ofStudy: (item as? DCMTKSeriesQueryNode)?.studyInstanceUID(), series: item.value(forKey: "uid") as? String,
+                                        for: (item as? DCMTKQueryNode)?.answeredPatient)
         }
         return nil
+    }
+
+    /// The name and the ID of the other patient a copy of a row's study is
+    /// here under, as the last snapshot read it; nil without one.
+    func patientOfAnotherCopy(ofItem item: Any?) -> String? {
+        guard let node = item as? DCMTKQueryNode,
+              let other = localSnapshot?.anotherPatient(ofStudy: node.inventoryStudyUID, than: node.answeredPatient) else { return nil }
+        return String(format: "%@ (%@)", other.name ?? "", other.patientID ?? "")
     }
 
     /// What the window paints and sorts on, on the main thread: the inventory
@@ -733,9 +721,34 @@ extension QueryController {
                                                         NSLocalizedString("studies found", comment: ""))
         if let localSnapshot, resultArray.count > 0 {
             found = String(format: NSLocalizedString("%@, %ld in database", comment: "Query window footer: the studies found, then how many of them are in the local database"),
-                           found, localSnapshot.countOfStudiesHere(among: resultStudyInstanceUIDs()))
+                           found, resultArray.filter { (localStateForItem($0)?.fileCount ?? 0) > 0 }.count)
         }
+        if shownInstanceHasNoNode {
+            found = NSLocalizedString("No DICOM node to query", comment: "Auto Query/Retrieve window footer, in place of the number of studies found")
+        }
+        // First: the text may not fit, and the count alone reads as a complete answer.
+        let missing = silentNodes.map { QueryController.text(ofSilent: $0) } + cutNodes.map { QueryController.text(ofCut: $0) }
+        found = (missing + [found]).joined(separator: " · ")
+        numberOfStudies?.lineBreakMode = .byTruncatingTail
         numberOfStudies?.stringValue = found
+        numberOfStudies?.toolTip = missing.isEmpty ? nil : found
+    }
+
+    /// That a node did not answer the last query, and of when the studies are
+    /// that the list still has of it.
+    private static func text(ofSilent node: QueryNodeAnswers<AnyObject>.Silent) -> String {
+        guard let date = node.lastAnswer else {
+            return String(format: NSLocalizedString("%@ did not answer", comment: "Query window footer: a node that did not answer the last query"), node.name)
+        }
+        let time = DateFormatter.localizedString(from: date, dateStyle: Calendar.current.isDateInToday(date) ? .none : .short, timeStyle: .short)
+        return String(format: NSLocalizedString("%1$@ did not answer (list of %2$@)", comment: "Query window footer: a node that did not answer the last query, and the time of the answer its studies in the list are from"),
+                      node.name, time)
+    }
+
+    /// That a node has more studies than the list took of it.
+    private static func text(ofCut node: QueryNodeAnswers<AnyObject>.Cut) -> String {
+        String(format: NSLocalizedString("%1$@: showing only the first %2$@ studies, refine the search", comment: "Query window footer: a node that found more studies than the list takes; its name, then the most studies of it that are listed"),
+               node.name, NumberFormatter.localizedString(from: NSNumber(value: node.limit), number: .decimal))
     }
 
     /// Only deleting studies or series changes what is here without an import
@@ -830,12 +843,9 @@ extension QueryController {
             if let localStudyIDs, let localStudyInstanceUIDs {
                 if Thread.isMainThread { MainActor.assumeIsolated { deferredCalls.cancel("applyNewStudyArray") } }
 
-                // The first study with a UID answers for it, as the linear search did.
-                var byUID: [String: NSManagedObjectID] = [:]
+                var byUID: [String: [NSManagedObjectID]] = [:]
                 for (id, uid) in zip(localStudyIDs, localStudyInstanceUIDs) {
-                    if let uid = uid as? String, byUID[uid] == nil {
-                        byUID[uid] = id
-                    }
+                    if let uid = uid as? String { byUID[uid, default: []].append(id) }
                 }
 
                 LocalStudyIndex.set(byUID)
@@ -859,7 +869,8 @@ extension QueryController {
     }
 
     /// The local study of a study or series row, in `context`; without one, the
-    /// UI context on the main thread.
+    /// UI context on the main thread. A copy under another patient than the
+    /// row's is not its local study.
     @objc(localStudy:context:)
     public nonisolated func localStudy(_ item: Any?, context: NSManagedObjectContext?) -> [Any]? {
         guard let item = item as AnyObject?, QueryController.isStudyOrSeries(item) else { return nil }
@@ -867,7 +878,8 @@ extension QueryController {
         var result: [Any]? = []
         do {
             try HorosObjCException.perform {
-                guard let studyID = self.localStudyObjectID(forItem: item) else { return }
+                let studyIDs = self.localStudyObjectIDs(forItem: item)
+                guard !studyIDs.isEmpty else { return }
 
                 // The objects are resolved in the caller's context. Without one,
                 // that is the UI context, on the main thread; off it, what is
@@ -881,7 +893,8 @@ extension QueryController {
                     }
                 }
 
-                if let study = try? context?.existingObject(with: studyID) as? DicomStudy {
+                let copies = studyIDs.compactMap { try? context?.existingObject(with: $0) as? DicomStudy }
+                if let study = (item as? DCMTKQueryNode)?.ownCopy(among: copies) {
                     result = [study]
                 }
             }
@@ -924,22 +937,38 @@ extension QueryController {
         (workerGraph ?? .process).localStudyReader(reading: .browser)
     }
 
-    /// The local study of a study or series row, as the object ID the study
-    /// index holds: a value any thread can keep.
+    /// The local study of a study or series row, not one under another
+    /// patient, as its object ID: a value any thread can keep. Whose each copy
+    /// is, is read on a private queue.
     nonisolated func localStudyObjectID(forItem item: Any?) -> NSManagedObjectID? {
-        guard let item = item as AnyObject?, QueryController.isStudyOrSeries(item) else { return nil }
+        let studyIDs = localStudyObjectIDs(forItem: item)
+        guard !studyIDs.isEmpty, let patient = (item as? DCMTKQueryNode)?.answeredPatient, let database = workerGraph?.browserDatabase else {
+            return studyIDs.first
+        }
+        do {
+            return try HorosLocalQueryReader.study(among: studyIDs, of: patient, in: database)
+        } catch {
+            NSLog("******** the patients of the local studies could not be read: %@", LogText.error(error))
+            return studyIDs.first
+        }
+    }
+
+    /// The local studies with the UID of a study or series row, as the study
+    /// index holds them, whatever their patient.
+    private nonisolated func localStudyObjectIDs(forItem item: Any?) -> [NSManagedObjectID] {
+        guard let item = item as AnyObject?, QueryController.isStudyOrSeries(item) else { return [] }
 
         var index = LocalStudyIndex.get()
         if index == nil {
             computeStudyArrayInstanceUID(nil)
             index = LocalStudyIndex.get()
         }
-        guard let uid = item.value(forKey: "studyInstanceUID") as? String else { return nil }
-        return index?[uid]
+        guard let uid = item.value(forKey: "studyInstanceUID") as? String else { return [] }
+        return index?[uid] ?? []
     }
 
-    /// How many files of a study or series row are here, read on a private
-    /// queue from any thread. What decides a retrieve reads this, not objects
+    /// How many files of a study or series row are here, without those of a
+    /// study made on this computer, read on a private queue from any thread. What decides a retrieve reads this, not objects
     /// of the UI context. A read that fails is logged and counts as nothing
     /// here, so the retrieve asks for everything, as it would for a study not
     /// yet here.
@@ -960,11 +989,11 @@ extension QueryController {
     }
 }
 
-/// Study Instance UID -> object ID of every local study, nil until read, and
+/// Study Instance UID -> object IDs of every local study, nil until read, and
 /// whether a refresh of the windows is waiting: the statics of the former
 /// class, which every query window shares.
 enum LocalStudyIndex {
-    private static let byUID = Mutex<[String: NSManagedObjectID]?>(nil)
+    private static let byUID = Mutex<[String: [NSManagedObjectID]]?>(nil)
     /// One read of the index at a time.
     static let computing = NSLock()
     private static let scheduled = Atomic<Bool>(false)
@@ -976,11 +1005,11 @@ enum LocalStudyIndex {
         set { scheduled.store(newValue, ordering: .sequentiallyConsistent) }
     }
 
-    static func get() -> [String: NSManagedObjectID]? {
+    static func get() -> [String: [NSManagedObjectID]]? {
         byUID.withLock { $0 }
     }
 
-    static func set(_ index: [String: NSManagedObjectID]?) {
+    static func set(_ index: [String: [NSManagedObjectID]]?) {
         byUID.withLock { $0 = index }
     }
 }

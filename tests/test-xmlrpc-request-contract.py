@@ -22,6 +22,8 @@ import tempfile
 import xml.etree.ElementTree as ElementTree
 
 root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root / 'tests'))
+import isix_modules  # noqa: E402
 failures = []
 
 contract = root / 'Horos/Sources/XMLRPCRequestContract.swift'
@@ -52,6 +54,8 @@ emit("noParameters", XMLRPCRequestContract.fault(forParameters: [],
                                                  acceptedCount: 1)?.document)
 emit("raised", XMLRPCRequestContract.fault(forFailedMethodName: "Retrieve",
                                            reason: "it went <wrong> & stayed wrong").document)
+emit("forbidden", XMLRPCRequestContract.fault(forFailedMethodName: "Find",
+                                              reason: "Page 1\u{0C}Page 2\u{0B}\u{1B}\u{FFFE}<&\u{0301}\té 🩻").document)
 emit("unparsable", XMLRPCRequestContract.fault(forUnparsableRequest: "not xml").document)
 
 // A method reports an application-level failure by putting a whole
@@ -81,6 +85,8 @@ else:
         # xcrun places the macOS SDK, which swiftc needs to find the standard
         # library, in the environment it runs the compiler in.
         built = subprocess.run(['xcrun', '--sdk', 'macosx', 'swiftc', '-o', str(binary),
+                                # What a fault escapes is IsiXHTTPServer's.
+                                *isix_modules.module_flags('IsiXHTTPServer', Path(directory) / 'modules'),
                                 str(contract), str(driver)],
                                capture_output=True, text=True)
         if built.returncode != 0:
@@ -120,6 +126,9 @@ if results:
                                 ('tooMany', '-32602', 'Retrieve'),
                                 ('notStruct', '-32602', 'struct'),
                                 ('raised', '-32500', 'went <wrong> & stayed wrong'),
+                                # What XML forbids becomes a space; a mark after
+                                # "&" does not keep it from being escaped.
+                                ('forbidden', '-32500', 'Page 1 Page 2   <&\u0301\té 🩻'),
                                 ('unparsable', '-32700', 'not xml')):
         values = fault(key)
         if values is None:

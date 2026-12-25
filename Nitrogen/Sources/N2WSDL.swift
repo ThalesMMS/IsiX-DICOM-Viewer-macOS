@@ -63,7 +63,7 @@ public final class N2WSDL: NSObject {
 
         let wsdl: XMLDocument
         do {
-            wsdl = try XMLDocument(contentsOf: url, options: [])
+            wsdl = try XMLDocument(contentsOf: url, options: .nodeLoadExternalEntitiesNever)
         } catch {
             NSException.raise(.genericException, format: "[NSXMLDocument initWithContentsOfURL:] error: %@",
                               arguments: getVaList([(error as NSError).description as NSString]))

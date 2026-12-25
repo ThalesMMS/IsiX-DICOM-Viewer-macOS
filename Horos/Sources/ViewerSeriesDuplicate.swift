@@ -16,7 +16,10 @@ import IsiXROI
 // processed while the original stays as it is. The pixels are copied by
 // -copyViewerWindow (-horosDuplicatedViewerWindow), which opens the new viewer
 // without ROIs; this gives it copies of the ROIs the original shows now, saved
-// or not, and the original's window. The menu item is ViewerStudyCommands'.
+// or not, and the original's window. The new viewer shows the images of the
+// files as the original does: what is measured in it is saved with them, merged
+// with what the original saves (ViewerROIArchives). The menu item is
+// ViewerStudyCommands'.
 
 /// A copy of a 2D viewer's series in a new viewer, with its ROIs and window.
 @MainActor struct ViewerSeriesDuplicate {
@@ -36,6 +39,9 @@ import IsiXROI
         // being drawn finished, so that the copies have all of it.
         source.checkEverythingLoaded()
         source.horos_imageView?.stopROIEditingForce(true)
+        // The two viewers start from the same reports: each then saves what was
+        // done in it, and not what both had.
+        for movie in 0..<max(Int(source.horos_maxMovieIndex), 0) { source.saveROI(movie) }
 
         var level: Float = 0, width: Float = 0
         source.horos_imageView?.getWLWW(&level, &width)
@@ -43,9 +49,11 @@ import IsiXROI
         let lengths = volumeLengthSnapshots()
 
         guard let copy = source.horosDuplicatedViewerWindow() else { return nil }
+        copy.imageViewsState.isMask = source.imageViewsState.isMask
 
         let movies = min(Int(source.horos_maxMovieIndex), Int(copy.horos_maxMovieIndex))
         for movie in 0..<max(movies, 0) {
+            Self.keepMeasurements(of: source.horos_pixArray(movie), in: copy.horos_pixArray(movie))
             copyROIs(ofMovie: movie, into: copy)
             if movie < lengths.count {
                 copy.restoreVolumeLengthSnapshot(lengths[movie], movieIndex: movie)
@@ -62,12 +70,33 @@ import IsiXROI
         return copy
     }
 
+    /// The slices of the copy have the pixels of the original's, so what the
+    /// file says these measure (a Real World Value Mapping, the missing samples
+    /// of a floating point frame), its Image Type and its DICOM overlays hold for
+    /// them: for each at the place of its own. So does what each is of: a
+    /// slice of a file, whose ROIs are saved with it, or a reslice, which has
+    /// none of its own. A copy is marked as a reslice otherwise.
+    static func keepMeasurements(of originals: [DCMPix], in copies: [DCMPix]) {
+        guard originals.count == copies.count else { return }
+        for (original, copy) in zip(originals, copies)
+        where original.originX == copy.originX && original.originY == copy.originY && original.originZ == copy.originZ {
+            copy.quantitativeFrame = original.quantitativeFrame
+            copy.overlayLayer = original.overlayLayer
+            copy.imageType = original.imageType
+            copy.horos_generated = original.horos_generated
+        }
+    }
+
     /// The volume lengths of each time point, copied, with the state that
     /// anchors them to their images, as -restoreVolumeLengthSnapshot:movieIndex:
     /// takes them: the copy shows the same images, so the anchors hold.
     private func volumeLengthSnapshots() -> [[AnyHashable: Any]] {
         (0..<max(Int(source.horos_maxMovieIndex), 0)).map { movie in
-            let rois = (source.volumeLengthROIs(forMovieIndex: movie) ?? []).compactMap { $0.copy() as? HorosVolumeLengthROI }
+            let rois = (source.volumeLengthROIs(forMovieIndex: movie) ?? []).compactMap { roi in
+                let length = roi.copy() as? HorosVolumeLengthROI
+                length?._hidden = roi._hidden
+                return length
+            }
             let state = source.volumeLengthState(forMovieIndex: movie, create: true)?.copy() ?? [AnyHashable: Any]()
             return ["rois": rois, "state": state]
         }
@@ -91,7 +120,7 @@ import IsiXROI
         }
 
         let copies = ROISliceListCopy.copy(from.all) { roi in
-            roi is HorosVolumeLengthROI ? nil : roi.copy() as? ROI
+            roi is HorosVolumeLengthROI ? nil : Self.twin(of: roi)
         }
         let pixels = copy.horos_pixList(at: movie)
         for (index, rois) in copies.enumerated() where index < to.count {
@@ -104,5 +133,23 @@ import IsiXROI
                 list.add(roi)
             }
         }
+
+        // The archives the ROIs of the source were read from or saved in are
+        // what the copy's next save compares its own with.
+        if let read = source.horos_copyRoiList(at: movie), let own = copy.horos_copyRoiList(at: movie) {
+            for index in 0..<min(read.count, own.count) { own.replaceObject(at: index, with: read.object(at: index)) }
+        }
+    }
+
+    /// A copy of `roi` that is the same ROI of the same image, as if the new
+    /// viewer had read it from the report: unlike a pasted one it has the
+    /// identifier other ROIs and windows know it by and, until it is edited,
+    /// nothing in it for a save to write.
+    static func twin(of roi: ROI) -> ROI? {
+        guard let twin = roi.undoCopy() else { return nil }
+        twin.persistentID = roi.persistentID
+        twin.tiltedPlace = roi.tiltedPlace
+        twin._hidden = roi._hidden
+        return twin
     }
 }

@@ -8,15 +8,19 @@ doubles of ROI and MyPoint, beside the real HorosObjCException. The façades of
 ViewerController+ROI+Editing.swift are compiled with the types they go through
 (ViewerShownROIs, the order of ViewerROISelection, the morphing of
 ViewerROIQueries) and the rules of IsiXROI they use (ROIGroups for the order,
-ROIPropagationPlan for the ranges and the time point). The names a viewer
+ROIPlanarGeometry for interpolation, ROIPropagationPlan for the ranges and
+the time point). The names a viewer
 offers are ViewerROINames (ViewerController+ROI.swift) over the rule of
 ROINameCatalog (IsiXPreferences), and the layer's bounds are ROIFromMask's
 (IsiXROI), compiled from those modules' files:
 
 - -sendToBackROI: moves an ungrouped ROI to the end of its slice, where it
   removed it, and keeps the order of a group, which it reversed;
-- -roiMorphingBetween:and:ratio: leaves its input ROIs as they were: it turned
-  an oval or a length of the series into a polygon;
+- -roiMorphingBetween:and:ratio: preserves the input ROIs, aligns winding
+  and start vertices, and keeps straight corners and open endpoints. Between
+  two smoothed contours of different numbers of vertices it keeps the area of
+  the curves drawn, not that of the polygons of their vertices;
+  ROIVolumeGeometry integrates all three planes at 1 mm per pixel;
 - -setRoiList:array: stores the array through the setter that retains it
   before releasing the one it holds (a source check: the run, under
   NSZombieEnabled, keeps the array alive before and after the fix);
@@ -197,6 +201,7 @@ if not retains_first:
 undo = read('ViewerController+UndoQueue.swift')
 selection = type_body(editing, '@MainActor enum ViewerROISelection {')
 queries = type_body(editing, '@MainActor enum ViewerROIQueries {')
+geometry = read('ROI+Geometry.swift')
 
 
 def private_static(source, name):
@@ -208,6 +213,7 @@ def private_static(source, name):
 
 
 editing_swift = ('import AppKit\n\n'
+                 + 'extension ROI {\n' + static(geometry, 'points') + static(geometry, 'point') + static(geometry, 'myPoints') + '}\n'
                  + top_level(undo, 'viewerRaiseNilInsertion') + '\n'
                  + top_level(undo, 'viewerArrayAdd') + '\n'
                  + type_body(editing, '@MainActor struct ViewerShownROIs {') + '\n'
@@ -215,12 +221,41 @@ editing_swift = ('import AppKit\n\n'
                  + private_static(selection, 'raiseForNil') + '}\n\n'
                  # The finders by name read DCMPix, which the doubles leave out.
                  + '@MainActor enum ViewerROIQueries {\n' + static(queries, 'isoContour') + static(queries, 'morphing')
+                 + (private_static(queries, 'contour') if 'private static func contour(' in queries else '')
                  + private_static(queries, 'polygon') + private_static(queries, 'styled') + '}\n'
                  + '\n@MainActor public extension ViewerController {\n'
                  + ''.join(method(editing, selector) for selector in (
                      'roiList:', 'setRoiList:array:', 'isoContourROI:numberOfPoints:', 'roiMorphingBetween:and:ratio:',
                      'bringToFrontROI:', 'sendToBackROI:'))
                  + '}\n' + r'''
+@_cdecl("probe_contour_volume")
+func probeContourVolume(_ a: ROI, _ middle: ROI, _ b: ROI) -> Double {
+    let slices = [a, middle, b].enumerated().map { index, roi in
+        let points = ROI.points(of: roi.points)
+        let area = points.withUnsafeBufferPointer { ROIPlanarGeometry.area(ofPolygon: $0.baseAddress, count: $0.count) }
+        return ROIVolumeSlice(areaCm2: Double(area) / 100, originX: 0, originY: 0, originZ: Double(10 + 5 * index),
+                              normalX: 0, normalY: 0, normalZ: 1, componentCount: 1, maskPixelCount: 0, pixelAreaMm2: 1,
+                              spacingBetweenSlicesMm: 5)
+    }
+    return ROIVolumeGeometry.volume(from: slices, seriesOrigins: nil, interpolateMissing: false, meshPointCount: 0)?.volumeCm3 ?? 0
+}
+
+/// The outline of `roi` as the application samples it (-splinePoints:), put in `outline`.
+@_cdecl("probe_spline_points")
+func probeSplinePoints(_ roi: ROI, _ scale: Float, _ outline: NSMutableArray) {
+    var points = ROI.points(of: roi.points)
+    if roi.isSpline, points.count >= 3, [.tOPolygon, .tCPolygon, .tPencil].contains(roi.type) {
+        if roi.type != .tOPolygon { points.append(points[0]) }
+        points = ROISpline.smooth(points, scale: Double(scale)).points
+    }
+    outline.addObjects(from: ROI.myPoints(points) as! [Any])
+}
+
+@_cdecl("probe_area")
+func probeArea(_ roi: ROI) -> Double {
+    ROI.points(of: roi.splinePoints()).withUnsafeBufferPointer { Double(ROIPlanarGeometry.area(ofPolygon: $0.baseAddress, count: $0.count)) }
+}
+
 @_cdecl("probe_propagation_range")
 func probePropagationRange(_ pos: Int, _ imageNumber: Int, _ count: Int, _ flipped: Bool,
                            _ start: UnsafeMutablePointer<Int>, _ upTo: UnsafeMutablePointer<Int>) {
@@ -247,6 +282,8 @@ if names_rule is None:
     failures.append('missing ROINameCatalog.names(defaults:found:)')
 state = read('ViewerController+ROIState.swift')
 viewer_names = first_half[first_half.index('@MainActor enum ViewerROINames {'):first_half.index('// MARK: - Files')]
+# The title of a window about them reads the series, which the doubles leave out.
+viewer_names = re.sub(r'\n    /// What tells the series .*?\n    }\n(?=}\n)', '', viewer_names, flags=re.S)
 first_half_swift = ('import AppKit\n\n'
                     + 'enum ROINameCatalog {\n    static let separator = "-"\n' + (names_rule.group(1) if names_rule else '') + '}\n\n'
                     + viewer_names.replace('static var defaults: NSArray? = nil', 'static var defaults: NSArray? = ["Liver"]')
@@ -296,8 +333,8 @@ enum { ROI_sleep = 0, ROI_drawing = 1, ROI_selected = 2, ROI_selectedModify = 3 
 
 @interface MyPoint : NSObject <NSCopying>
 @property(assign) NSPoint point;
-+ (MyPoint*)point:(NSPoint)a NS_SWIFT_NAME(point(_:)); // MyPoint is Swift in the app (MyPoint.swift)
-- (id)initWithPoint:(NSPoint)a;
++ (nonnull MyPoint*)point:(NSPoint)a NS_SWIFT_NAME(point(_:)); // MyPoint is Swift in the app (MyPoint.swift)
+- (nonnull instancetype)initWithPoint:(NSPoint)a;
 @end
 
 @interface ROI : NSObject <NSCopying>
@@ -310,11 +347,13 @@ enum { ROI_sleep = 0, ROI_drawing = 1, ROI_selected = 2, ROI_selectedModify = 3 
 @property(nonatomic) float thickness;
 @property(assign) BOOL isSpline;
 @property BOOL isAliased;
+@property BOOL locked;
 @property NSRect rect;
 @property NSInteger roImode;
 - (NSPoint)pointAtIndex:(NSUInteger)index;
 - (void)addPoint:(NSPoint)point;
 - (NSMutableArray*)splinePoints;
+- (NSMutableArray*)splinePoints:(float)scale;
 + (NSPoint)pointBetweenPoint:(NSPoint)a and:(NSPoint)b ratio:(float)r;
 + (NSMutableArray*)resamplePoints:(NSArray*)points number:(int)no;
 @end
@@ -324,6 +363,7 @@ enum { ROI_sleep = 0, ROI_drawing = 1, ROI_selected = 2, ROI_selectedModify = 3 
 @end
 
 @interface ViewerController : NSObject
+@property BOOL defaultSpline;
 - (nullable NSMutableArray*)horos_pixListAt:(NSInteger)index;
 - (nullable NSMutableArray*)horos_roiListAt:(NSInteger)index;
 - (void)horos_setRoiList:(nullable NSMutableArray*)value at:(NSInteger)index;
@@ -351,6 +391,9 @@ extern void probe_propagation_range(NSInteger pos, NSInteger imageNumber, NSInte
 extern void probe_slab_range(NSInteger pos, NSInteger stack, NSInteger count, BOOL flipped,
                              NSInteger *start, NSInteger *upTo);
 extern int probe_first_half_helpers(void);
+extern double probe_contour_volume(ROI *a, ROI *middle, ROI *b);
+extern double probe_area(ROI *roi);
+extern void probe_spline_points(ROI *roi, float scale, NSMutableArray *outline);
 
 // The Swift methods, as the Objective-C of the app sees them.
 @interface ViewerController (ROI)
@@ -389,13 +432,18 @@ extern int probe_first_half_helpers(void);
     return _points;
 }
 - (void)setPoints:(NSMutableArray*)pts {
-    if (self.type == tROI || self.type == tOval || self.type == t2DPoint) return;
+    if (self.locked || self.type == tROI || self.type == tOval || self.type == t2DPoint) return;
     NSArray *copy = [[pts copy] autorelease];
     [_points removeAllObjects]; [_points addObjectsFromArray:copy];
 }
 - (NSPoint)pointAtIndex:(NSUInteger)index { return [[self.points objectAtIndex:index] point]; }
 - (void)addPoint:(NSPoint)point { [_points addObject:[MyPoint point:point]]; }
-- (NSMutableArray*)splinePoints { return self.points; }
+- (NSMutableArray*)splinePoints { return [self splinePoints:5]; }
+- (NSMutableArray*)splinePoints:(float)scale {
+    NSMutableArray *outline = [NSMutableArray array];
+    probe_spline_points(self, scale, outline);
+    return outline;
+}
 + (NSPoint)pointBetweenPoint:(NSPoint)a and:(NSPoint)b ratio:(float)r {
     return NSMakePoint(a.x + (b.x - a.x) * r, a.y + (b.y - a.y) * r);
 }
@@ -408,7 +456,7 @@ extern int probe_first_half_helpers(void);
     ROI *c = [ROI new];
     c.type = self.type; c.name = self.name; c.rect = self.rect; c.groupID = self.groupID;
     c.rgbcolor = self.rgbcolor; c.opacity = self.opacity; c.thickness = self.thickness;
-    c.isSpline = self.isSpline; c.isAliased = self.isAliased;
+    c.isSpline = self.isSpline; c.isAliased = self.isAliased; c.locked = self.locked;
     for (MyPoint *p in _points) [c->_points addObject:[[p copy] autorelease]];
     return c;
 }
@@ -435,7 +483,7 @@ static int outsideRoiList;
 }
 - (void)horos_assignRoiList:(NSMutableArray*)value at:(NSInteger)index { roiList[index] = value; }
 - (void)probeSetPixList:(NSMutableArray*)value at:(NSInteger)index { [pixList[index] release]; pixList[index] = [value retain]; }
-- (ROI*)horos_unretainedNewROI:(ToolMode)type { ROI *r = [[ROI new] autorelease]; r.type = type; return r; }
+- (ROI*)horos_unretainedNewROI:(ToolMode)type { ROI *r = [[ROI new] autorelease]; r.type = type; r.isSpline = self.defaultSpline; return r; }
 - (ROI*)convertBrushROItoPolygon:(ROI*)selectedROI numPoints:(int)numPoints { return nil; }
 - (ROI*)convertPolygonROItoBrush:(ROI*)selectedROI { return selectedROI; }
 @end
@@ -459,6 +507,83 @@ static ViewerController *viewer(NSArray *slice) {
     return v;
 }
 
+// A smoothed contour of `count` vertices on a circle of radius 20.
+static ROI *circle(int count, double start) {
+    ROI *r = roi(@"circle", tCPolygon, 0);
+    r.isSpline = YES;
+    for (int i = 0; i < count; ++i) {
+        double angle = start + i * 2 * M_PI / count;
+        [r addPoint:NSMakePoint(50 + 20 * cos(angle), 50 + 20 * sin(angle))];
+    }
+    return r;
+}
+
+static void checkSmoothedContours(ViewerController *v) {
+    int pairs[][2] = {{6, 8}, {6, 7}, {8, 9}, {8, 6}, {8, 8}};
+    v.defaultSpline = YES;
+    for (int i = 0; i < 5; ++i) {
+        BOOL same = pairs[i][0] == pairs[i][1];
+        // Vertices paired one to one are interpolated as they are: turned apart, they would draw nearer the centre.
+        ROI *a = circle(pairs[i][0], 0), *b = circle(pairs[i][1], same ? 0 : 0.3), *middle = [v roiMorphingBetween:a and:b ratio:0.5];
+        double expected = (probe_area(a) + probe_area(b)) / 2, area = middle ? probe_area(middle) : 0;
+        if (fabs(area - expected) >= expected / 100) {
+            fprintf(stderr, "FAIL: between circles of %d and %d vertices, of %.1f square pixels, the contour has %.1f\n", pairs[i][0], pairs[i][1], expected, area);
+            failures++;
+        }
+        CHECK(middle.isSpline == same, "only a contour made of vertices is smoothed again");
+        CHECK(same ? middle.points.count == 8 : middle.points.count < 600, "the vertices are kept, or the curve is sampled about twice a pixel");
+        CHECK(a.isSpline && b.isSpline && (int) a.points.count == pairs[i][0] && (int) b.points.count == pairs[i][1], "the smoothed contours stay as drawn");
+    }
+}
+
+static void checkContours(ViewerController *v) {
+    NSPoint corners[] = {{10, 10}, {30, 10}, {30, 30}, {10, 30}};
+    v.defaultSpline = YES;
+    for (int n = 0; n < 9; ++n) {
+        int step = n < 4 ? 1 : -1, dx = n == 8 ? 8 : 0;
+        ROI *a = roi(@"square", tCPolygon, 0), *b = roi(@"square", tCPolygon, 0);
+        NSPoint target[4];
+        for (int i = 0; i < 4; ++i) {
+            target[i] = corners[(n + 4 + step * i) % 4];
+            target[i].x += dx;
+            [a addPoint:corners[i]];
+            [b addPoint:target[i]];
+        }
+        a.locked = YES;
+        ROI *middle = [v roiMorphingBetween:a and:b ratio:0.5];
+        CHECK(middle.type == tCPolygon && !middle.isSpline && middle.points.count == 4,
+              "a square keeps its four corners and its own spline setting");
+        CHECK(middle && probe_contour_volume(a, middle, b) == 4, "400 square millimetres at Z10, Z15 and Z20 give 4 cm3");
+        CHECK(a.locked && !a.isSpline && !b.isSpline && a.points.count == 4 && b.points.count == 4,
+              "the endpoint styles and point counts stay intact");
+        for (int i = 0; i < 4; ++i) {
+            NSPoint expected = corners[i]; expected.x += dx * 0.5;
+            CHECK(middle.points.count == 4 && NSEqualPoints([middle pointAtIndex:i], expected),
+                  "all starts and windings give the same translated square");
+            CHECK(NSEqualPoints([a pointAtIndex:i], corners[i]) && NSEqualPoints([b pointAtIndex:i], target[i]),
+                  "the input points retain their positions and drawing order");
+        }
+    }
+
+    ROI *a = roi(@"path", tOPolygon, 0), *b = roi(@"path", tOPolygon, 0);
+    NSPoint path[] = {{25, 10}, {5, 15}, {15, 25}};
+    for (int i = 0; i < 3; ++i) {
+        [a addPoint:path[i]];
+        [b addPoint:NSMakePoint(path[2 - i].x + 8, path[2 - i].y)];
+    }
+    for (int spline = 0; spline <= 1; ++spline) {
+        a.isSpline = b.isSpline = spline;
+        v.defaultSpline = !spline;
+        ROI *middle = [v roiMorphingBetween:a and:b ratio:0.25];
+        CHECK(middle.type == tOPolygon && middle.isSpline == spline && middle.points.count == 3,
+              "an open path keeps its type, controls and spline choice");
+        for (int i = 0; i < 3; ++i) {
+            CHECK(middle.points.count == 3 && NSEqualPoints([middle pointAtIndex:i], NSMakePoint(path[i].x + 2, path[i].y)),
+                  "an open path starts and ends at the corresponding endpoints");
+        }
+    }
+}
+
 int main(void) { @autoreleasepool {
     // -sendToBackROI: and -bringToFrontROI:
     ROI *a = roi(@"a", tOval, 0), *b = roi(@"b", tOval, 0), *c = roi(@"c", tOval, 0);
@@ -476,11 +601,11 @@ int main(void) { @autoreleasepool {
 
     // -roiMorphingBetween:and:ratio: leaves its inputs as they were.
     ROI *oval = roi(@"oval", tOval, 0); oval.rect = NSMakeRect(10, 10, 4, 4); oval.isSpline = YES;
-    ROI *rect = roi(@"rect", tROI, 0); rect.rect = NSMakeRect(20, 20, 6, 6); rect.isSpline = YES;
+    ROI *rect = roi(@"rect", tROI, 0); rect.rect = NSMakeRect(20, 20, 6, 6); rect.isSpline = YES; rect.locked = YES;
     ROI *morphed = [v roiMorphingBetween:oval and:rect ratio:0.5];
     CHECK(morphed != nil && morphed.type == tCPolygon, "the morphed ROI is a closed polygon");
     CHECK(oval.type == tOval && oval.points.count == 8, "the first input stays an oval");
-    CHECK(rect.type == tROI && rect.isSpline, "the second input stays a rectangle with its spline setting");
+    CHECK(rect.type == tROI && rect.isSpline && rect.locked, "the second input stays a locked rectangle with its spline setting");
     ROI *length = roi(@"length", tMesure, 0);
     [length.points addObject:[MyPoint point:NSMakePoint(0, 0)]]; [length.points addObject:[MyPoint point:NSMakePoint(10, 0)]];
     ROI *polygon = roi(@"polygon", tCPolygon, 0);
@@ -489,6 +614,8 @@ int main(void) { @autoreleasepool {
     CHECK(morphed != nil && morphed.type == tOPolygon, "a length morphs as an open polygon");
     CHECK(length.type == tMesure && length.points.count == 2, "the length stays a length of two points");
     CHECK(polygon.points.count == 3, "the polygon keeps its points");
+    checkContours(v);
+    checkSmoothedContours(v);
 
     // -setRoiList:array: with the array it already holds.
     ViewerController *owner = [ViewerController new];
@@ -579,7 +706,7 @@ int main(void) { @autoreleasepool {
 
     failures += probe_first_half_helpers();
     if (failures) return 1;
-    puts("PASS: sendToBack/bringToFront, morphing inputs, setRoiList with its own array, roiList without a frame, nameless ROI names, propagation range, slab range, import groups, layer bounds");
+    puts("PASS: sendToBack/bringToFront, morphing inputs, 9 square interpolations at 4 cm3, open paths with and without splines and smoothed contours of different vertex counts, setRoiList with its own array, roiList without a frame, nameless ROI names, propagation range, slab range, import groups, layer bounds");
     return 0;
 }}
 '''
@@ -595,9 +722,14 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-roi-defects-') as director
     (folder / 'FirstHalf.swift').write_text(first_half_swift)
     (folder / 'ThickSlabSpan.swift').write_text(read_module('IsiXImaging/Sources/ViewGeometry/ThickSlabSpan.swift'))
     (folder / 'ROIFromMask.swift').write_text(read_module('IsiXROI/Sources/ROIFromMask.swift'))
+    (folder / 'ROIPlanarGeometry.swift').write_text(read_module('IsiXROI/Sources/ROIPlanarGeometry.swift'))
+    (folder / 'ROISpline.swift').write_text(read_module('IsiXROI/Sources/ROISpline.swift'))
     (folder / 'ROIGroups.swift').write_text(read_module('IsiXROI/Sources/ROIGroups.swift'))
     (folder / 'ROISelection.swift').write_text(read_module('IsiXROI/Sources/ROISelection.swift'))
     (folder / 'ROIPropagationPlan.swift').write_text(read_module('IsiXROI/Sources/ROIPropagationPlan.swift'))
+    volume_sources = ['VRMeasurementGeometry.swift', 'ROILineGeometry.swift', 'ROIIntersliceGeometry.swift', 'ROIVolumeGeometry.swift']
+    for name in volume_sources:
+        (folder / name).write_text(read(name))
     include = ['-I', str(folder), '-I', str(root / 'Horos/Sources')]
     try:
         subprocess.run(['xcrun', 'clang', '-c', '-fno-objc-arc', '-Wno-deprecated-declarations', *include,
@@ -608,7 +740,8 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-roi-defects-') as director
                         '-import-objc-header', str(folder / 'Harness.h'),
                         str(folder / 'Editing.swift'), str(folder / 'FirstHalf.swift'), str(folder / 'ThickSlabSpan.swift'),
                         str(folder / 'ROIFromMask.swift'), str(folder / 'ROIGroups.swift'), str(folder / 'ROIPropagationPlan.swift'),
-                        str(folder / 'ROISelection.swift'),
+                        str(folder / 'ROISelection.swift'), str(folder / 'ROIPlanarGeometry.swift'), str(folder / 'ROISpline.swift'),
+                        *(str(folder / name) for name in volume_sources),
                         str(folder / 'test.o'), str(folder / 'HorosObjCException.o'),
                         '-framework', 'Cocoa', '-o', str(folder / 'test')], check=True)
     except subprocess.CalledProcessError:

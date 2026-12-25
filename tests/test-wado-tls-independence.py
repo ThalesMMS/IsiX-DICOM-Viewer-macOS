@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Saving the WADO sheet leaves the node's DIMSE TLS settings alone, and its password in the Keychain.
 
+A path or a username the user empties is saved empty: the node is retrieved from
+the root of its server, and the name goes with its credential. The test button
+asks the address a retrieve asks, whatever the path.
+
 The commit block of -editWADO: is extracted and run against a node dictionary,
 so what the sheet writes is read off the production source rather than described.
 OSILocationsPreferencePanePref is Swift: the block is compiled as Swift.
@@ -27,6 +31,20 @@ if persistence not in commit:
     print('FAIL: the WADO sheet no longer writes SERVERS from the controller array; this test is stale')
     sys.exit(1)
 commit = commit.replace(persistence, '')
+
+
+def piece(text, start, end):
+    offset = text.index(start)
+    return text[offset:text.index(end, offset)]
+
+
+# The address the test button asks, and the one a retrieve asks: the lines that
+# take the path and those that make the URL.
+button = piece(source, 'public func testWADOUrl(_ sender: Any?)', '\n    }\n')
+pane_address = piece(button, '        var path = ', '\n\n') + '\n' + piece(button, '        let baseURL = ', '\n')
+query = (root / 'Horos/Sources/DCMTKQueryNode+WADO.swift').read_text(encoding='utf-8')
+retrieve_address = piece(query, '        var wadoSubURL = ', '\n\n') + '\n        let baseURL = ' + piece(
+    query, '"\\(`protocol`)://', '\n')
 
 failures = []
 
@@ -88,14 +106,31 @@ func tlsNode() -> NSMutableDictionary {
 
 // What the sheet leaves in its fields when the user clicks OK.
 func commitWADO(_ aServer: NSMutableDictionary, _ WADOPort: Int32, _ WADOTransferSyntax: Int32,
-                _ WADOhttps: Int32, _ WADOUrl: String?, _ WADOUsername: String?, _ WADOPassword: String?) {
+                _ WADOhttps: Int32, _ WADOUrl: String?, _ WADOUsername: String?, _ WADOPassword: String?,
+                unavailable wadoPasswordUnavailable: Bool = false) {
     let result = NSApplication.ModalResponse.stop
     let WADOMaxRequests: Int32 = 10
     let WADOSeriesOrder: Int32 = 0
     let WADOExcludeSeries: String? = nil
     let WADOAdaptiveRequests = false
-    let wadoPasswordUnavailable = false
     COMMIT
+}
+
+/// What %@ printed for an id, as the pane formats the address of the node.
+func objcFormatArgument(_ value: Any?) -> NSObject { (value as AnyObject?) as? NSObject ?? ("(null)" as NSString) }
+func testedAddress(_ WADOUrl: String?) -> String {
+    let `protocol` = "http", WADOPort: Int32 = 8080
+    let aServer = ["Address": "pacs.example.org"] as NSDictionary
+PANE_ADDRESS
+    return baseURL
+}
+enum Retrieve {
+    static func int32(_ value: Any?) -> Int32 { (value as? NSNumber)?.int32Value ?? 0 }
+    static func address(_ parameters: [String: Any]) -> String {
+        let `protocol` = "http", _hostname: String? = "pacs.example.org"
+RETRIEVE_ADDRESS
+        return baseURL
+    }
 }
 
 func number(_ node: NSDictionary, _ key: String) -> NSNumber? { return node[key] as? NSNumber }
@@ -133,14 +168,43 @@ check((node["Port"] as AnyObject?)?.isEqual(before["Port"]) == true)
 check((node["AETitle"] as AnyObject?)?.isEqual(before["AETitle"]) == true)
 
 // Committing again is not a second chance to lose it.
-commitWADO(node, 8080, 0, 0, "wado2", nil, nil)
+commitWADO(node, 8080, 0, 0, "wado2", "reader", nil)
 check(number(node, "TLSEnabled")?.boolValue == true)
 check(number(node, "WADOPort")?.intValue == 8080)
 check(number(node, "WADOhttps")?.intValue == 0)
-// Fields the sheet leaves empty do not erase the stored username; an empty
-// password field, read from the Keychain when the sheet opened, removes it.
+// An empty password field, read from the Keychain when the sheet opened,
+// removes the password; the username stays.
 check((node["WADOUsername"] as AnyObject?)?.isEqual("reader") == true)
 check(node["WADOCredential"] == nil && keychain.isEmpty)
+
+// A field the user empties gives nil. The path is saved empty, which the sheet
+// shows again, and the username leaves with its credential, also when the sheet
+// could not read the password.
+for unavailable in [false, true] {
+    let emptied = tlsNode()
+    commitWADO(emptied, 8080, -1, 0, "wado", "reader", "secret")
+    check(emptied["WADOCredential"] != nil && keychain.count == 1)
+    commitWADO(emptied, 8080, -1, 0, nil, nil, unavailable ? nil : "secret", unavailable: unavailable)
+    check(emptied["WADOUrl"] as? String == "")
+    check(emptied["WADOUsername"] == nil && emptied["WADOCredential"] == nil && keychain.isEmpty)
+    for case let key as String in before.allKeys where key.hasPrefix("TLS") {
+        check((emptied[key] as AnyObject?)?.isEqual(before[key]) == true)
+    }
+}
+// A password the sheet could not read stays while the username does.
+let kept = tlsNode()
+commitWADO(kept, 8080, -1, 0, "wado", "reader", "secret")
+commitWADO(kept, 8080, -1, 0, "wado", "reader", nil, unavailable: true)
+check(kept["WADOUsername"] as? String == "reader" && kept["WADOCredential"] != nil && keychain.count == 1)
+
+// The test button asks what a retrieve of the saved node asks.
+for (path, expected) in [(nil, ""), ("", ""), ("/", ""), ("wado", "wado"), ("/wado", "wado")] as [(String?, String)] {
+    let saved = tlsNode()
+    commitWADO(saved, 8080, -1, 0, path, nil, nil)
+    let tested = testedAddress(path)
+    check(tested == "http://pacs.example.org:8080/" + expected + "?requestType=WADO")
+    check(tested == Retrieve.address(saved as! [String: Any]))
+}
 
 // A plain node is unaffected either way.
 let plain = (["retrieveMode": 0, "TLSEnabled": false] as NSDictionary).mutableCopy() as! NSMutableDictionary
@@ -153,7 +217,7 @@ print("ok")
 exit(0)
 '''
 
-code = code.replace('COMMIT', commit)
+code = code.replace('COMMIT', commit).replace('PANE_ADDRESS', pane_address).replace('RETRIEVE_ADDRESS', retrieve_address)
 
 with tempfile.TemporaryDirectory() as directory:
     path = Path(directory)

@@ -43,7 +43,6 @@ import IsiXDICOMDataset
 import IsiXDICOMFile
 import IsiXImaging
 import IsiXPreferences
-import Synchronization
 
 // Opening viewers from the database window: the selection's series and
 // images, a study by its hanging protocol or by the workspace saved with it,
@@ -112,11 +111,6 @@ nonisolated private func element(_ array: [Any], _ index: Int) -> Any {
     (array as AnyObject).object(at: index) as Any
 }
 
-/// `[[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent: component]`.
-nonisolated private func resourcePath(_ component: String) -> String? {
-    (Bundle.main.resourcePath as NSString?)?.appendingPathComponent(component)
-}
-
 /// What the 3D/4D sheet chose.
 enum SubSeriesChoice {
     /// Nothing is opened.
@@ -129,22 +123,7 @@ enum SubSeriesChoice {
     case opened
 }
 
-/// The opening of viewers from one database window, on the main actor with
-/// the window's views and sheets. The browser makes it once and keeps it.
-private final class ComparativeOpening: Sendable {
-    private let studies = Mutex<[Int: NSManagedObjectID]>([:])
-    @MainActor var work: Task<Void, Never>?
-    @MainActor var deadline: Task<Void, Never>?
-
-    func record(_ study: NSManagedObjectID, at index: Int) {
-        studies.withLock { $0[index] = study }
-    }
-
-    func orderedIDs() -> [NSManagedObjectID] {
-        studies.withLock { $0.sorted { $0.key < $1.key }.map(\.value) }
-    }
-}
-
+/// Which studies a hanging protocol opens beside the current one.
 private struct ComparativeOpeningRules: Sendable {
     let limit: UInt
     let sameModality: Bool
@@ -161,13 +140,35 @@ private struct ComparativeOpeningRules: Sendable {
     }
 
     func includes(modality: String?, name: String?, beside current: DicomStudy) -> Bool {
-        if sameModality && !sameString(modality, current.modality) { return false }
+        if sameModality && !StudyModalities.same(modality, current.modality) { return false }
         if !sameDescription { return true }
         if defaultProtocol { return sameString(name, current.studyName) }
         return (name as NSString?)?.range(of: description, options: [.caseInsensitive, .literal]).location != NSNotFound
     }
+
+    /// The studies of the patient's history, local or of a node, to open beside
+    /// `current`, in the order of `HangingComparatives`: the exam just before
+    /// it first.
+    func choose(from history: [Any], beside current: DicomStudy) -> [Any] {
+        let candidates = history.filter { candidate in
+            if let local = candidate as? DicomStudy {
+                return !sameString(local.studyInstanceUID, current.studyInstanceUID)
+                    && includes(modality: local.modality, name: local.studyName, beside: current)
+            }
+            guard let node = candidate as? DCMTKStudyQueryNode else { return false }
+            return !sameString(node.studyInstanceUID(), current.studyInstanceUID)
+                && includes(modality: node.modality(), name: node.studyName(), beside: current)
+        }
+        let dates = candidates.map { candidate -> Date? in
+            if let local = candidate as? DicomStudy { return local.date }
+            return (candidate as? DCMTKStudyQueryNode)?.date() as Date?
+        }
+        return HangingComparatives.choose(from: dates, beside: current.date, limit: limit).map { candidates[$0] }
+    }
 }
 
+/// The opening of viewers from one database window, on the main actor with
+/// the window's views and sheets. The browser makes it once and keeps it.
 @MainActor final class ViewerOpener {
 
     let browser: BrowserController
@@ -177,11 +178,21 @@ private struct ComparativeOpeningRules: Sendable {
     /// The lists the sub-series sheet keeps open: the sub-series of the
     /// series being opened.
     private var subSeriesLists: [Any]?
+    /// What the images kept in the sheet may take, set while it shows.
+    var subSeriesBudget: ViewerMemoryBudget?
     /// How many of the series being opened a viewer took from its own lists
     /// and steps (the thumbnails, the series menu, the next and previous
     /// series, the key images): its window keeps the study it was opened with.
     var viewerNavigations = 0
+    /// The command of the database window under way, and the one of the last
+    /// study asked for, which may open after its command has returned.
+    var command: OpeningCommand?, studyCommand: OpeningCommand?
     private var comparativeOpening: ComparativeOpening?
+    private var metadataOpening: (id: UUID, task: Task<Void, Never>)?
+    /// Whether a study waits to open, for its comparatives or its headers.
+    var isWaitingToOpen: Bool { comparativeOpening != nil || metadataOpening != nil }
+    /// The studies opened together, and their command, until the last opens.
+    var studyQueue: (studies: StudyOpeningQueue<Any>, command: OpeningCommand?)?
     /// The study whose saved workspace waits for studies asked of a node.
     private var workspaceOpening: (wait: StudyOpeningWait, study: NSManagedObjectID)?
 
@@ -221,11 +232,7 @@ private struct ComparativeOpeningRules: Sendable {
     }
 
     /// What the thumbnails show after the series of the selected study.
-    var excludedSeries: [ExcludedSeries] = []
-    private var excludedSeriesObserver: NSObjectProtocol?
-
-    /// The tag of the first placeholder cell; the next ones count down.
-    static let firstExcludedSeriesTag = -1000
+    private(set) lazy var excludedSeriesCells = ExcludedSeriesCells(browser: browser)
 
     init(browser: BrowserController, processGraph: ProcessGraph, preferences: any PreferenceStore) {
         self.browser = browser
@@ -283,9 +290,14 @@ private struct ComparativeOpeningRules: Sendable {
     /// together in the 4D player for a movie. Images put in `viewer` are an
     /// opening the user asked for, which the frame of its window goes by,
     /// unless the viewer took them from its own lists (`viewerNavigations`).
+    /// An opening that waited gives the `request` it took before: here and
+    /// below, nil is one that goes on at once, whose sheets go by what is asked
+    /// when they are due.
     @discardableResult
-    func openViewer(_ lists: [[Any]], movie: Bool, viewer: ViewerController?, keyImagesOnly: Bool, tryToFlipData: Bool = false) -> ViewerController? {
-        let opened = ViewerSeriesLoader(browser: browser).open(lists, movie: movie, viewer: viewer, keyImagesOnly: keyImagesOnly, tryToFlipData: tryToFlipData)
+    func openViewer(_ lists: [[Any]], movie: Bool, viewer: ViewerController?, keyImagesOnly: Bool, tryToFlipData: Bool = false,
+                    request: ViewerOpeningRequest? = nil) -> ViewerController? {
+        let opened = ViewerSeriesLoader(browser: browser).open(lists, movie: movie, viewer: viewer, keyImagesOnly: keyImagesOnly,
+                                                               tryToFlipData: tryToFlipData, request: request)
         if viewerNavigations == 0, let viewer { ViewerWindowBorder.reopened(viewer) }
         return opened
     }
@@ -306,8 +318,8 @@ private struct ComparativeOpeningRules: Sendable {
         return ViewerController.numberOf2DViewer() > 0
     }
 
-    func open(lists toOpenArrayIn: [[Any]], movie movieViewerIn: Bool, viewer: ViewerController?) {
-        var toOpenArray: [[Any]]? = toOpenArrayIn
+    func open(lists toOpenArrayIn: [[Any]], movie movieViewerIn: Bool, viewer: ViewerController?, request: ViewerOpeningRequest? = nil) {
+        var toOpenArray: [[Any]]? = toOpenArrayIn, request = request
         var movieViewer = movieViewerIn
         var movieError = false, tryToFlipData = false
 
@@ -315,7 +327,7 @@ private struct ComparativeOpeningRules: Sendable {
             showWaitWindow()
         }
 
-        let reparsed = (NSApplication.shared.currentEvent?.modifierFlags.contains(.option) ?? false) || browser.horos_openReparsedSeriesFlag
+        let reparsed = (request ?? ViewerOpeningRequest(of: browser)).cutsSeries
         if toOpenArray?.count == 1, movieViewer || !reparsed, let times = fileTimePoints(of: toOpenArray?[0] ?? []) {
             toOpenArray = times
             movieViewer = true
@@ -361,6 +373,7 @@ private struct ComparativeOpeningRules: Sendable {
 
                 if splittedSeries.count > 1 {
                     closeWaitWindow()
+                    request = request?.withoutOption
                     switch chooseSubSeries(splittedSeries, movie: movieViewer, viewer: viewer) {
                     case .cancel:
                         movieError = true
@@ -377,15 +390,17 @@ private struct ComparativeOpeningRules: Sendable {
         }
 
         if !movieError, let toOpenArray {
-            openViewer(toOpenArray, movie: movieViewer, viewer: viewer, keyImagesOnly: false, tryToFlipData: tryToFlipData)
+            openViewer(toOpenArray, movie: movieViewer, viewer: viewer, keyImagesOnly: false, tryToFlipData: tryToFlipData, request: request)
         }
     }
 
     /// Opens the selected lines of the database: the images selected among
     /// the thumbnails of a series, or a list per series (a study opens its
     /// first image series); then tiles the windows, or brings them into view.
+    /// `chosen` says that a hanging protocol chose the lines, whatever
+    /// thumbnail is selected.
     func open(_ selectedLines: [Any]?, movie movieViewer: Bool, viewer: ViewerController?, tileWindows: Bool = true,
-              protocol hangingProtocol: [AnyHashable: Any]? = nil) {
+              protocol hangingProtocol: [AnyHashable: Any]? = nil, chosen: Bool = false, request: ViewerOpeningRequest? = nil) {
         guard let selectedLines, !selectedLines.isEmpty else { return }
 
         N2ManagedObjectContextPerformAndWait(database?.managedObjectContext) {
@@ -402,11 +417,11 @@ private struct ComparativeOpeningRules: Sendable {
                     self.processGraph.applicationMenus.addRecentStudy(studyID)
                 }
 
-                if cells.count > 1 && isRowType(selectedLine, "Series") {
+                if !chosen && cells.count > 1 && isRowType(selectedLine, "Series") {
                     // Open selected images only!
                     let curList = self.browser.childrenArray(selectedLine) ?? []
                     let selectedFilesList = ThumbnailCellTag.rows(tags: cells.map(\.tag), of: curList)
-                    self.openViewer([selectedFilesList], movie: movieViewer, viewer: viewer, keyImagesOnly: false)
+                    self.openViewer([selectedFilesList], movie: movieViewer, viewer: viewer, keyImagesOnly: false, request: request)
                 } else {
                     // Open series: an array of the images of each series.
                     var toOpenArray: [[Any]] = []
@@ -418,8 +433,7 @@ private struct ComparativeOpeningRules: Sendable {
                     let matrixViewArray = self.browser.horos_matrixViewArray ?? []
                     let thumbnailsStudy = (matrixViewArray.first as? DicomSeries)?.study ?? (matrixViewArray.first as? DicomImage)?.series?.study
                     let ofThumbnails = Self.thumbnailsStand(forLineOf: (study as? NSManagedObject)?.objectID, thumbnailsOf: thumbnailsStudy?.objectID)
-                    if (cells.count == 1 && selectedLines.count > 1) || !ofThumbnails {
-                        // Just one thumbnail is selected, but multiple lines are selected.
+                    if Self.linesOpen(selectedLines.count, thumbnails: cells.count, standing: ofThumbnails, chosen: chosen) {
                         for line in selectedLines {
                             var curFile = line
                             var loadList: [Any]?
@@ -448,8 +462,9 @@ private struct ComparativeOpeningRules: Sendable {
                             if let loadList { toOpenArray.append(loadList) }
                         }
                     }
-                    self.open(lists: toOpenArray, movie: movieViewer, viewer: viewer)
+                    self.open(lists: toOpenArray, movie: movieViewer, viewer: viewer, request: request)
                 }
+                self.closeViewersOfOtherPatients()
 
                 if tileWindows {
                     let viewers = ViewerController.getDisplayed2DViewers() ?? []
@@ -463,6 +478,8 @@ private struct ComparativeOpeningRules: Sendable {
                                 if v.window?.isKeyWindow ?? false { keyViewer = v }
                             }
                             keyViewer?.propagateSettings()
+                            // The pans were put back after each fit, and no window may be the key one.
+                            for case let v as ViewerController in viewers { ViewerFusedPair.frame(with: v, fresh: true, baseLeads: true) }
                         }
                     } else {
                         self.showViewers(makeKey: true)
@@ -483,6 +500,13 @@ private struct ComparativeOpeningRules: Sendable {
     nonisolated static func thumbnailsStand<Study: Equatable>(forLineOf lineStudy: Study?, thumbnailsOf thumbnailsStudy: Study?) -> Bool {
         guard let lineStudy, let thumbnailsStudy else { return true }
         return lineStudy == thumbnailsStudy
+    }
+
+    /// Whether the lines open by themselves, not the thumbnails selected: a
+    /// protocol chose them, several are selected with one thumbnail, or the
+    /// thumbnails are of another study.
+    nonisolated static func linesOpen(_ lines: Int, thumbnails: Int, standing ofThumbnails: Bool, chosen: Bool) -> Bool {
+        chosen || (thumbnails == 1 && lines > 1) || !ofThumbnails
     }
 
     // MARK: - Commands
@@ -510,19 +534,9 @@ private struct ComparativeOpeningRules: Sendable {
             if let e = HorosObjCException.caught({
                 if sender == nil && (self.browser.horos_oMatrix?.selectedCells.count ?? 0) == 1 && isRowType(item, "Study") {
                     let array = self.browser.databaseSelection() ?? []
-                    let openEach = {
-                        for obj in array {
-                            if let outline { OutlineSelectionRestore.select(obj, in: outline, extending: false) }
-                            self.openStudy(obj as? NSManagedObject)
-                        }
-                    }
-                    // Several studies open side by side, none with its saved layout:
-                    // the automatic load is off for this process while they open.
-                    if array.count > 1 {
-                        TemporaryPreferenceWork.during(ViewerPreferences.automaticWorkspaceLoad, at: false, openEach)
-                    } else {
-                        openEach()
-                    }
+                    // None opens with its saved layout: not the one that waits for it either.
+                    if array.count > 1 { self.abandonWorkspaceOpening() }
+                    self.openStudies(array)
                 } else {
                     // A selected placeholder of a series left out names no
                     // row: nothing opens, as for a tag past the rows.
@@ -532,7 +546,7 @@ private struct ComparativeOpeningRules: Sendable {
                        !self.isUsingExternalViewer(matrixViewArray[row] as? NSManagedObject) {
                         // To avoid loading the DCMPix in previewSliderAction
                         self.browser.horos_dontUpdatePreviewPane = true
-                        self.open(self.browser.databaseSelection(), movie: false, viewer: nil)
+                        self.asOneCommand { self.open(self.browser.databaseSelection(), movie: false, viewer: nil) }
                         self.browser.horos_dontUpdatePreviewPane = false
                         self.browser.previewSliderAction(nil)
                     }
@@ -549,7 +563,7 @@ private struct ComparativeOpeningRules: Sendable {
 
     /// The images of the selection, of the thumbnails or of the list. The
     /// browser's readers of the selection fill an NSMutableArray.
-    private func selectedImages(sender: Any?) -> [Any] {
+    func selectedImages(sender: Any?) -> [Any] {
         let images = NSMutableArray()
         if browser.isThumbnailMenuItem(sender) || browser.window?.firstResponder === browser.horos_oMatrix {
             _ = browser.files(forDatabaseMatrixSelection: images)
@@ -561,70 +575,16 @@ private struct ComparativeOpeningRules: Sendable {
 
     /// The selected images, all in one viewer.
     func openMergedSelection(sender: Any?) {
-        openViewer([selectedImages(sender: sender)], movie: false, viewer: nil, keyImagesOnly: false)
+        asOneCommand { openViewer([selectedImages(sender: sender)], movie: false, viewer: nil, keyImagesOnly: false) }
         tileOrShowViewers()
     }
-
-    /// The images of the selection that have ROIs; with Esc down, exported
-    /// and closed.
-    func openROIImages(sender: Any?) {
-        let roisImagesArray = browser.roiImages(sender) ?? []
-        if !roisImagesArray.isEmpty {
-            BrowserController.horos_dontShowOpenSubSeries = true
-            openViewer([roisImagesArray], movie: false, viewer: nil, keyImagesOnly: false)
-            BrowserController.horos_dontShowOpenSubSeries = false
-            tileOrShowViewers()
-        } else {
-            _ = HorosAlertPanel.runInformational(title: NSLocalizedString("ROIs Images", comment: ""),
-                                                 message: NSLocalizedString("No images containing ROIs are found in this selection.", comment: ""),
-                                                 defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-        }
-        #if !OSIRIX_LIGHT
-        exportFirstViewerIfEscapeIsDown("ROIs images")
-        #endif
-    }
-
-    /// The key images of the selection; with Esc down, exported and closed.
-    func openKeyImages(sender: Any?) {
-        let selectedItems = selectedImages(sender: sender)
-        BrowserController.horos_dontShowOpenSubSeries = true
-        openViewer([selectedItems], movie: false, viewer: nil, keyImagesOnly: true)
-        BrowserController.horos_dontShowOpenSubSeries = false
-        tileOrShowViewers()
-        #if !OSIRIX_LIGHT
-        exportFirstViewerIfEscapeIsDown("Key images")
-        #endif
-    }
-
-    /// The selected database lines in the 4D player.
-    func openSelectionIn4D() {
-        var selectedItems: [Any] = []
-        if let outline = browser.horos_databaseOutline {
-            for index in outline.selectedRowIndexes {
-                if let item = outline.item(atRow: index) { selectedItems.append(item) }
-            }
-        }
-        open(selectedItems, movie: true, viewer: nil)
-    }
-
-    #if !OSIRIX_LIGHT
-    /// With Esc held down, the images just opened are exported and their
-    /// viewer closed.
-    private func exportFirstViewerIfEscapeIsDown(_ seriesName: String) {
-        guard CGEventSource.keyState(.combinedSessionState, key: 53) else { return }
-        if let v = ViewerController.getDisplayed2DViewers()?.first as? ViewerController {
-            v.exportAllImages(seriesName)
-            v.window?.close()
-        }
-    }
-    #endif
 
     // MARK: - Studies
 
     /// Opens a row of the study list: a series in a viewer, unless an
     /// external application opens it; a study by the workspace saved with it,
     /// then by its hanging protocol; a study of a node is retrieved first.
-    func openStudy(_ item: NSManagedObject?) {
+    func openStudy(_ item: NSManagedObject?, request: ViewerOpeningRequest? = nil) {
         // Asked again while its workspace waits for a node, the study is
         // opening already: starting over would ask the node for it twice.
         if let pending = workspaceOpening, pending.wait.isPending,
@@ -633,6 +593,8 @@ private struct ComparativeOpeningRules: Sendable {
         }
         abandonWorkspaceOpening()
         cancelComparativeOpening()
+        let outer = beginStudyCommand(item)
+        defer { command = outer }
         // #ifndef  OSIRIX_LIGHT
         if let node = (item as AnyObject?) as? DCMTKStudyQueryNode {
             // Check to see if already in retrieving mode, if not download it
@@ -653,7 +615,7 @@ private struct ComparativeOpeningRules: Sendable {
         if isRowType(item, "Series") {
             if !isUsingExternalViewer(item) {
                 // DICOM & others
-                open(item.map { [$0] } ?? [], movie: false, viewer: nil)
+                open(item.map { [$0] } ?? [], movie: false, viewer: nil, request: request)
             }
         } else { // STUDY - Hanging Protocols - Windows State
             let currentStudy = item as? DicomStudy
@@ -667,36 +629,38 @@ private struct ComparativeOpeningRules: Sendable {
             if currentStudy?.windowsState != nil && preferences[ViewerPreferences.automaticWorkspaceLoad] {
                 // Studies of the workspace that a node has to send are waited
                 // for away from the main thread; the study opens after them.
-                if let currentStudy, let database, waitForWorkspaceStudies(of: currentStudy, in: database) { return }
-                restoreWorkspace(of: currentStudy)
+                if let currentStudy, let database, waitForWorkspaceStudies(of: currentStudy, in: database, request: request) { return }
+                // With nothing of it on screen the study opens as any other.
+                if restoreWorkspace(of: currentStudy, request: request) { return }
             }
 
-            openByHangingProtocol(currentStudy)
+            openByHangingProtocol(currentStudy, request: request)
         }
     }
 
     /// The study by the hanging protocol of its modality and description,
     /// which prevails over the workspace when a study opens.
-    private func openByHangingProtocol(_ currentStudy: DicomStudy?) {
+    private func openByHangingProtocol(_ currentStudy: DicomStudy?, request: ViewerOpeningRequest?) {
         WindowLayoutManager.shared()?.setCurrentHangingProtocolForModality(currentStudy?.modality, description: currentStudy?.studyName)
 
         let currentHangingProtocol = WindowLayoutManager.shared()?.currentHangingProtocol
 
-        open(currentStudy, withProtocol: currentHangingProtocol as? [AnyHashable: Any])
+        open(currentStudy, withProtocol: currentHangingProtocol as? [AnyHashable: Any], request: request)
     }
 
     /// The series of a study, opened by a hanging protocol: their order, the
     /// comparative studies, the number of windows, the synchronization, the
     /// propagation and the window of each viewer.
-    func open(_ currentStudy: DicomStudy?, withProtocol currentHangingProtocol: [AnyHashable: Any]?) {
+    func open(_ currentStudy: DicomStudy?, withProtocol currentHangingProtocol: [AnyHashable: Any]?, request: ViewerOpeningRequest? = nil) {
         abandonWorkspaceOpening()
         cancelComparativeOpening()
         if let currentStudy, let currentHangingProtocol, let database,
            plistBool(currentHangingProtocol["Comparative"]),
            !hasDisplayedSeries(from: browser.childrenArray(currentStudy) ?? []) {
-            prepareComparativeOpening(currentStudy, in: database, options: currentHangingProtocol)
+            prepareComparativeOpening(currentStudy, in: database, options: currentHangingProtocol,
+                                      request: request ?? ViewerOpeningRequest(of: browser))
         } else {
-            openPrepared(currentStudy, withProtocol: currentHangingProtocol, comparatives: [])
+            openPrepared(currentStudy, withProtocol: currentHangingProtocol, comparatives: [], request: request)
         }
     }
 
@@ -708,20 +672,77 @@ private struct ComparativeOpeningRules: Sendable {
     /// before is put back when the study has opened, and nothing is written
     /// when the pane stored nothing.
     private func openPrepared(_ currentStudy: DicomStudy?, withProtocol currentHangingProtocol: [AnyHashable: Any]?,
-                              comparatives studies: [DicomStudy]) {
+                              comparatives studies: [DicomStudy], metadata: [NSManagedObjectID: HangingSeriesPlan.Values]? = nil,
+                              request: ViewerOpeningRequest?) {
+        // A search may have brought the study from another database than the one shown.
+        if metadata == nil, let currentStudy, let database, let own = FederatedStudySearch.database(of: currentStudy, shown: database),
+           own.isLocal(), Self.needsHeaders(currentHangingProtocol) {
+            let id = UUID(), selected = selectedOpeningRowID, request = request ?? ViewerOpeningRequest(of: browser)
+            let task = Task { [weak self] in
+                let values = await Self.readMetadata([currentStudy] + studies)
+                guard !Task.isCancelled else { return }
+                onMainRunLoop { [weak self] in
+                    guard let self, self.metadataOpening?.id == id else { return }
+                    self.endingWait {
+                        self.metadataOpening = nil
+                        guard self.database === database, selected == self.selectedOpeningRowID,
+                              !currentStudy.isDeleted, currentStudy.managedObjectContext === own.managedObjectContext,
+                              !studies.contains(where: { $0.isDeleted }) else { return }
+                        self.openPrepared(currentStudy, withProtocol: currentHangingProtocol, comparatives: studies, metadata: values,
+                                          request: request)
+                    }
+                }
+            }
+            metadataOpening = (id, task)
+            return
+        }
         guard preferences[ViewerPreferences.autoTiling] != true else {
-            return openTiled(currentStudy, withProtocol: currentHangingProtocol, comparatives: studies)
+            return openTiled(currentStudy, withProtocol: currentHangingProtocol, comparatives: studies, metadata: metadata ?? [:], request: request)
         }
         StoredPreference(ViewerPreferences.viewerWindowSize).whileWorking {
             TemporaryPreferenceWork.during(ViewerPreferences.autoTiling, at: true) {
-                openTiled(currentStudy, withProtocol: currentHangingProtocol, comparatives: studies)
+                openTiled(currentStudy, withProtocol: currentHangingProtocol, comparatives: studies, metadata: metadata ?? [:], request: request)
             }
         }
     }
 
+    private static func needsHeaders(_ options: [AnyHashable: Any]?) -> Bool {
+        let rules = options?[HangingSeriesPlan.preferenceKey] as? [HangingSeriesPlan.Values] ?? []
+        return rules.contains { $0["plane"] != nil || $0["imageType"] != nil || $0["sequence"] != nil }
+    }
+
+    private static func readMetadata(_ studies: [DicomStudy]) async -> [NSManagedObjectID: HangingSeriesPlan.Values] {
+        var result: [NSManagedObjectID: HangingSeriesPlan.Values] = [:]
+        for study in studies where !study.isDeleted {
+            for case let series as DicomSeries in study.imageSeries() ?? [] {
+                guard !Task.isCancelled else { return [:] }
+                result[series.objectID] = await MRThumbnailLabels.protocolMetadata(series)
+            }
+        }
+        return result
+    }
+
+    private func plannedSeries(_ study: DicomStudy?, options: [AnyHashable: Any]?, studies: [DicomStudy],
+                               metadata: [NSManagedObjectID: HangingSeriesPlan.Values]) -> [Any] {
+        var available = study?.imageSeriesContainingPixels(true) as? [Any] ?? []
+        if available.isEmpty { available = study?.imageSeries() as? [Any] ?? [] }
+        return ViewerTiling.series(
+            Self.ordered(available, by: options, metadata: metadata),
+            comparatives: Self.comparativeSeries(of: studies, beside: study?.date, by: options, metadata: metadata),
+            windowsTiling: plistInt(options?["WindowsTiling"]),
+            rows: WindowLayoutManager.windowsRows(forHangingProtocol: options),
+            columns: WindowLayoutManager.windowsColumns(forHangingProtocol: options),
+            screens: arranger.viewerScreens().count,
+            repeatSeries: plistBool(options?["RepeatSeriesIfNotEnoughSeries"]))
+    }
+
     private func openTiled(_ currentStudy: DicomStudy?, withProtocol currentHangingProtocol: [AnyHashable: Any]?,
-                           comparatives studies: [DicomStudy]) {
+                           comparatives studies: [DicomStudy], metadata: [NSManagedObjectID: HangingSeriesPlan.Values],
+                           request: ViewerOpeningRequest?) {
         let children = browser.childrenArray(currentStudy) ?? []
+        let outer = command
+        command = outer ?? studyCommand
+        defer { command = outer }
 
         if !hasDisplayedSeries(from: children) {
             if let sync = currentHangingProtocol?["Sync"] {
@@ -736,52 +757,13 @@ private struct ComparativeOpeningRules: Sendable {
                 TemporaryPreferenceHolds.standard.choose(plistBool(propagate), for: ViewerPreferences.copySettings)
             }
 
-            var seriesArray: [Any]
-            if (currentStudy?.imageSeriesContainingPixels(true)?.count ?? 0) > 0 {
-                seriesArray = currentStudy?.imageSeriesContainingPixels(true) as? [Any] ?? []
-            } else {
-                seriesArray = currentStudy?.imageSeries() as? [Any] ?? []
-            }
-
-            // Sort series according to SeriesOrder, if available
-            seriesArray = Self.ordered(seriesArray, by: currentHangingProtocol)
-
-            var comparatives = Self.comparativeSeries(of: studies, by: currentHangingProtocol)
-
-            // Prepare the series
-            let total = Int(Int32(truncatingIfNeeded: Int(WindowLayoutManager.windowsRows(forHangingProtocol: currentHangingProtocol))
-                * Int(WindowLayoutManager.windowsColumns(forHangingProtocol: currentHangingProtocol)) * arranger.viewerScreens().count))
-
-            if seriesArray.count > total {
-                seriesArray.removeSubrange(max(total, 0)...)
-            }
-
-            if seriesArray.count + comparatives.count > total {
-                while seriesArray.count + comparatives.count > total && seriesArray.count > 1 {
-                    seriesArray.removeLast()
-                }
-
-                while seriesArray.count + comparatives.count > total && !comparatives.isEmpty {
-                    comparatives.removeLast()
-                }
-            }
-
-            if plistBool(currentHangingProtocol?["RepeatSeriesIfNotEnoughSeries"]) {
-                if seriesArray.count + comparatives.count < total {
-                    var i = 0
-                    while seriesArray.count + comparatives.count < total && !seriesArray.isEmpty {
-                        seriesArray.append(seriesArray[i])
-                        i += 1
-                    }
-                }
-            }
-
-            seriesArray += comparatives
-
-            open(Self.seriesLevel(seriesArray), movie: false, viewer: nil, tileWindows: true, protocol: currentHangingProtocol)
+            let planned = plannedSeries(currentStudy, options: currentHangingProtocol, studies: studies, metadata: metadata)
+            open(Self.seriesLevel(planned), movie: false, viewer: nil, tileWindows: true, protocol: currentHangingProtocol,
+                 chosen: HangingSeriesPlan.choosesSeries(currentHangingProtocol), request: request)
         } else {
             // The study asked for is shown already: its windows come forward,
             // and it is the study each of them goes by from now on.
+            closeViewersOfOtherPatients(than: currentStudy)
             for case let v as ViewerController in ViewerController.getDisplayed2DViewers() ?? [] {
                 v.window?.makeKeyAndOrderFront(browser)
                 if (v.fileList()?.firstObject as? DicomImage)?.series?.study === currentStudy { ViewerWindowBorder.reopened(v) }
@@ -800,45 +782,32 @@ private struct ComparativeOpeningRules: Sendable {
         }
     }
 
-    private func hasDisplayedSeries(from children: [Any]) -> Bool {
-        (ViewerController.getDisplayedSeries() ?? []).contains { series in
-            children.contains { sameString((series as? DicomSeries)?.seriesInstanceUID, ($0 as? DicomSeries)?.seriesInstanceUID) }
-        }
-    }
-
     /// The series in the order of the protocol's SeriesOrder: for each term,
     /// the last series whose name holds it, then the series no term took.
-    nonisolated static func ordered(_ series: [Any], by hangingProtocol: [AnyHashable: Any]?) -> [Any] {
-        guard hangingProtocol?["SeriesOrder"] != nil else { return series }
-        let ignoreCase = plistBool(hangingProtocol?["SeriesOrderIgnoreCase"])
-        var remaining = series
-        var ordered: [Any] = []
-        for term in (hangingProtocol?["SeriesOrder"] as? NSString)?.components(separatedBy: ",") ?? [] {
-            let term = term.trimmingCharacters(in: .whitespacesAndNewlines)
-
-            var index = -1
-            for (i, s) in remaining.enumerated() {
-                let name = (s as? DicomSeries)?.name as NSString?
-                if ignoreCase {
-                    if (name?.range(of: term, options: .caseInsensitive).length ?? 0) > 0 {
-                        index = i
-                    }
-                } else if name?.n2Contains(term as NSString) ?? false {
-                    index = i
-                }
-            }
-
-            if index != -1 {
-                ordered.append(remaining.remove(at: index))
-            }
+    /// `role` is what the rules by role ask of these series.
+    nonisolated static func ordered(_ series: [Any], by hangingProtocol: [AnyHashable: Any]?, role: String = "CURRENT",
+                                    metadata: [NSManagedObjectID: HangingSeriesPlan.Values] = [:]) -> [Any] {
+        let rules = hangingProtocol?[HangingSeriesPlan.preferenceKey] as? [HangingSeriesPlan.Values] ?? []
+        if rules.isEmpty && hangingProtocol?["SeriesOrder"] == nil { return series }
+        let candidates: [HangingSeriesPlan.Candidate] = series.map { item in
+            let series = item as? DicomSeries
+            var values = series.flatMap { metadata[$0.objectID] } ?? [:]
+            values["role"] = role
+            if let modality = series?.modality, !modality.isEmpty { values["modality"] = modality.uppercased() }
+            return .init(uid: series?.seriesDICOMUID ?? "", source: series?.objectID.uriRepresentation().absoluteString ?? "",
+                         name: series?.name, values: values)
         }
-        return ordered + remaining
+        let plan = HangingSeriesPlan(candidates, names: hangingProtocol?["SeriesOrder"] as? String,
+                                     ignoreCase: plistBool(hangingProtocol?["SeriesOrderIgnoreCase"]), rules: rules)
+        return plan.order.map { series[$0] }
     }
 
     /// The first NumberOfSeriesPerComparative image series of each
     /// comparative study (one when the protocol says none), in the protocol's
-    /// order.
-    nonisolated static func comparativeSeries(of studies: [Any], by hangingProtocol: [AnyHashable: Any]?) -> [Any] {
+    /// order. Those of a study later than the one opened, of the date
+    /// `opened`, are not the series of a prior study to the rules.
+    nonisolated static func comparativeSeries(of studies: [Any], beside opened: Date? = nil, by hangingProtocol: [AnyHashable: Any]?,
+                                              metadata: [NSManagedObjectID: HangingSeriesPlan.Values] = [:]) -> [Any] {
         // Even one series must honor SeriesOrder; missing legacy counts mean one.
         let n = max(1, plistInteger(hangingProtocol?["NumberOfSeriesPerComparative"]))
         var series: [Any] = []
@@ -846,7 +815,8 @@ private struct ComparativeOpeningRules: Sendable {
             let study = study as? DicomStudy
             var available = study?.imageSeriesContainingPixels(true) as? [Any] ?? []
             if available.isEmpty { available = study?.imageSeries() as? [Any] ?? [] }
-            series += ordered(available, by: hangingProtocol).prefix(n)
+            let role = HangingComparatives.moment(of: study?.date, beside: opened) == .later ? "LATER" : "PRIOR"
+            series += ordered(available, by: hangingProtocol, role: role, metadata: metadata).prefix(n)
         }
         return series
     }
@@ -865,7 +835,7 @@ private struct ComparativeOpeningRules: Sendable {
         }
     }
 
-    private var selectedOpeningRowID: NSManagedObjectID? {
+    var selectedOpeningRowID: NSManagedObjectID? {
         guard let outline = browser.horos_databaseOutline, outline.selectedRow >= 0 else { return nil }
         return (outline.item(atRow: outline.selectedRow) as? NSManagedObject)?.objectID
     }
@@ -879,6 +849,8 @@ private struct ComparativeOpeningRules: Sendable {
     /// Ends the wait for the comparatives, however it ends: its notice goes
     /// with it.
     private func cancelComparativeOpening() {
+        metadataOpening?.task.cancel()
+        metadataOpening = nil
         guard let opening = comparativeOpening else { return }
         opening.deadline?.cancel()
         opening.work?.cancel()
@@ -893,16 +865,23 @@ private struct ComparativeOpeningRules: Sendable {
     /// While the nodes are asked (PACS On-Demand), the status line of the
     /// database window says so. Nothing opens if another opening took its
     /// place, or if the selection or the database changed meanwhile.
-    private func prepareComparativeOpening(_ study: DicomStudy, in database: DicomDatabase, options: [AnyHashable: Any]) {
+    ///
+    /// The comparatives of a study that a search brought from another database
+    /// than the one shown are those of its own database: the nodes send what
+    /// they are asked for to the database shown, and are not asked.
+    private func prepareComparativeOpening(_ study: DicomStudy, in database: DicomDatabase, options: [AnyHashable: Any],
+                                           request: ViewerOpeningRequest) {
         let opening = ComparativeOpening()
         comparativeOpening = opening
         let selected = selectedOpeningRowID
+        let own = FederatedStudySearch.database(of: study, shown: database) ?? database
+        let asksNodes = own === database
         // Without the nodes the comparatives are local and found at once.
-        if preferences[NetworkPreferences.searchesComparativeStudiesOnDICOMNodes], !database.isReadOnly, database.isLocal() {
+        if asksNodes, preferences[NetworkPreferences.searchesComparativeStudiesOnDICOMNodes], !database.isReadOnly, database.isLocal() {
             waitingNotice = (text: notice(ofOpening: study), row: selected)
         }
         let studyID = study.objectID
-        let destination = Handed(value: database)
+        let destination = Handed(value: own)
         let rules = ComparativeOpeningRules(options)
         let browser = self.browser
         let graph = processGraph
@@ -915,11 +894,13 @@ private struct ComparativeOpeningRules: Sendable {
         let finish: @MainActor @Sendable () -> Void = { [weak self] in
             onMainRunLoop {
                 guard let self, self.comparativeOpening === opening else { return }
-                self.cancelComparativeOpening()
-                guard self.database === database, self.selectedOpeningRowID == selected,
-                      let current = database.object(withID: studyID) as? DicomStudy, !current.isDeleted else { return }
-                let comparisons = opening.orderedIDs().compactMap { database.object(withID: $0) as? DicomStudy }
-                self.openPrepared(current, withProtocol: options, comparatives: comparisons)
+                self.endingWait {
+                    self.cancelComparativeOpening()
+                    guard self.database === database, self.selectedOpeningRowID == selected,
+                          let current = own.object(withID: studyID) as? DicomStudy, !current.isDeleted else { return }
+                    let comparisons = opening.orderedIDs().compactMap { own.object(withID: $0) as? DicomStudy }
+                    self.openPrepared(current, withProtocol: options, comparatives: comparisons, request: request)
+                }
             }
         }
 
@@ -932,23 +913,14 @@ private struct ComparativeOpeningRules: Sendable {
                 worker.performBlockAndWait {
                     guard let current = worker.object(withID: studyID) as? DicomStudy else { return }
                     let history = PatientHistoryList.historyNow(of: studyID, in: worker, browser: browser,
-                        search: graph.pacsOnDemand, preferences: graph.preferences, updatesTable: false) ?? []
-                    var position = 0
-                    for candidate in history {
-                        if thread.value.isCancelled { break }
-                        if let local = candidate as? DicomStudy,
-                           !sameString(local.studyInstanceUID, current.studyInstanceUID),
-                           rules.includes(modality: local.modality, name: local.studyName, beside: current) {
+                        search: graph.pacsOnDemand, preferences: graph.preferences, updatesTable: false, asksNodes: asksNodes) ?? []
+                    guard !thread.value.isCancelled else { return }
+                    for (position, study) in rules.choose(from: history, beside: current).enumerated() {
+                        if let local = study as? DicomStudy {
                             opening.record(local.objectID, at: position)
-                        } else if let node = candidate as? DCMTKStudyQueryNode,
-                                  !sameString(node.studyInstanceUID(), current.studyInstanceUID),
-                                  rules.includes(modality: node.modality(), name: node.studyName(), beside: current) {
+                        } else if let node = study as? DCMTKStudyQueryNode {
                             remote.append((position, node))
-                        } else {
-                            continue
                         }
-                        position += 1
-                        if UInt(position) >= rules.limit { break }
                     }
                 }
                 if !remote.isEmpty && !thread.value.isCancelled {
@@ -999,23 +971,41 @@ private struct ComparativeOpeningRules: Sendable {
     /// of its settings.
     private func savedWorkspaceViewers(of study: DicomStudy?) -> [[String: Any]] {
         let saved = study?.windowsState.flatMap { try? PropertyListSerialization.propertyList(from: $0, options: [], format: nil) } as? [Any] ?? []
-        return saved.map { $0 as? [String: Any] ?? [:] }
+        return ViewerWorkspaceArchiver.viewers(saved.map { $0 as? [String: Any] ?? [:] }, savedWith: study)
     }
 
     /// The viewers of the workspace saved with the study, when it holds the
     /// study: their series fetched, opened, placed at their saved frames or
     /// tiled, with their window, zoom, pan, rotation and flips. The series
-    /// that are not in the database are left out.
-    private func restoreWorkspace(of currentStudy: DicomStudy?) {
+    /// that are not in the database of the study, which a search may have
+    /// brought from another one than the one shown, are left out. True when
+    /// the study opens in no other way: a layout saved on request is on screen,
+    /// or the user keeps the viewers there are, for the ROIs drawn on them.
+    @discardableResult
+    private func restoreWorkspace(of currentStudy: DicomStudy?, request: ViewerOpeningRequest? = nil) -> Bool {
         let viewers = savedWorkspaceViewers(of: currentStudy)
+        let explicit = viewers.contains(where: ViewerWorkspaceEntry.isExplicit)
+        var incomplete = false
+        defer {
+            if incomplete {
+                ViewerWorkspaceArchiver.protect(currentStudy)
+                if let window = browser.window {
+                    let alert = NSAlert()
+                    alert.messageText = NSLocalizedString("Workspace partially restored", comment: "")
+                    alert.informativeText = NSLocalizedString("Some saved images are missing or ambiguous. The saved layout was kept.", comment: "")
+                    alert.beginSheetModal(for: window, completionHandler: nil)
+                }
+            }
+        }
 
         // Check if this windowsState contains at least this study...
-        guard viewers.contains(where: { sameString(currentStudy?.studyInstanceUID, $0["studyInstanceUID"]) }) else { return }
+        guard let currentStudy, viewers.contains(where: { sameString(currentStudy.studyInstanceUID, $0["studyInstanceUID"]) }) else {
+            incomplete = explicit
+            return false
+        }
 
         var seriesToOpen: [[Any]] = []
         var viewersToLoad: [[String: Any]] = []
-
-        ViewerController.closeAllWindows()
 
         var propagateSettings: Any? = nil
         var syncSettings: Any? = nil
@@ -1023,55 +1013,20 @@ private struct ComparativeOpeningRules: Sendable {
         var syncButtonBehaviorIsBetweenStudies: Any? = nil
 
         for dict in viewers {
-            let studyUID = dict["studyInstanceUID"]
-            let seriesUID = dict["seriesInstanceUID"] as? String
-            let seriesDICOMUID = dict["seriesDICOMUID"] as? String
-
             propagateSettings = dict["propagateSettings"]
             syncSettings = dict["syncSettings"]
             SYNCSERIES = dict["SYNCSERIES"]
             syncButtonBehaviorIsBetweenStudies = dict["SyncButtonBehaviorIsBetweenStudies"]
 
-            let series4D = seriesUID?.components(separatedBy: "\\**\\")
-            // Find the corresponding study & 4D series
+            // The series of the entry, one for each time of a 4D viewer.
+            let exactPatient = dict["imageReference"] != nil
+            var series: [DicomSeries] = []
 
             if let e = HorosObjCException.caught({
-                let context = self.database?.managedObjectContext
-
-                N2ManagedObjectContextPerformAndWait(context) {
-                    var seriesForThisViewer: Int? = nil
-
+                N2ManagedObjectContextPerformAndWait(currentStudy.managedObjectContext) {
                     if let e = HorosObjCException.caught({
-                        for curSeriesUID in series4D ?? [] {
-                            var request = NSFetchRequest<NSFetchRequestResult>(entityName: "Series")
-                            request.predicate = NSPredicate(format: "study.studyInstanceUID == %@ AND seriesInstanceUID == %@", argumentArray: [studyUID ?? NSNull(), curSeriesUID])
-
-                            var seriesArray = try? context?.fetch(request)
-
-                            //Try the DICOMSeriesUID
-                            if (seriesArray?.count ?? 0) == 0 && ((seriesDICOMUID as NSString?)?.length ?? 0) > 0 {
-                                request = NSFetchRequest<NSFetchRequestResult>(entityName: "Series")
-                                request.predicate = NSPredicate(format: "study.studyInstanceUID == %@ AND seriesDICOMUID == %@", argumentArray: [studyUID ?? NSNull(), seriesDICOMUID ?? NSNull()])
-                                seriesArray = try? context?.fetch(request)
-                            }
-
-                            if let seriesArray, seriesArray.count == 1 {
-                                // [nil compare:] answered NSOrderedSame.
-                                let patientUID = (seriesArray[0] as? DicomSeries)?.study?.patientUID as NSString?
-                                if (patientUID.map { $0.compare(currentStudy?.patientUID ?? "", options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) } ?? .orderedSame) == .orderedSame {
-                                    if seriesForThisViewer == nil {
-                                        seriesForThisViewer = seriesToOpen.count
-                                        seriesToOpen.append([])
-                                        viewersToLoad.append(dict)
-                                    }
-
-                                    if let viewerIndex = seriesForThisViewer { seriesToOpen[viewerIndex].append(seriesArray[0]) }
-                                } else {
-                                    NSLog("%@ versus %@", formatArgument((seriesArray[0] as? DicomSeries)?.study?.patientUID), formatArgument(currentStudy?.patientUID))
-                                }
-                            } else if (seriesArray?.count ?? 0) > 1 {
-                                NSLog("****** number of series corresponding to these UID (%@) is not unique?: %d", curSeriesUID as NSString, Int32(truncatingIfNeeded: seriesArray?.count ?? 0))
-                            }
+                        for uid in (dict["seriesInstanceUID"] as? String)?.components(separatedBy: "\\**\\") ?? [] {
+                            if let one = ViewerWorkspaceArchiver.series(uid, of: dict, for: currentStudy, exactPatient: exactPatient) { series.append(one) }
                         }
                     }) {
                         BrowserObjC.log(e, stack: true, "-[BrowserController databaseOpenStudy:]")
@@ -1080,9 +1035,34 @@ private struct ComparativeOpeningRules: Sendable {
             }) {
                 BrowserObjC.log(e, stack: true, "-[BrowserController databaseOpenStudy:]")
             }
+            if !series.isEmpty {
+                seriesToOpen.append(series)
+                viewersToLoad.append(dict)
+            }
         }
 
-        guard !seriesToOpen.isEmpty && viewersToLoad.count == seriesToOpen.count else { return }
+        // Validate before closing any windows. The loaded lists are checked
+        // again after sorting and splitting into movie phases.
+        var prepared: [[[Any]]] = []
+        var available: [[String: Any]] = []
+        var availableSeries: [[Any]] = []
+        for (series, dict) in zip(seriesToOpen, viewersToLoad) {
+            let lists = series.compactMap { browser.childrenArray($0) }
+            guard ViewerWorkspaceArchiver.selection(dict, in: lists) != .unavailable else { continue }
+            prepared.append(lists)
+            available.append(dict)
+            availableSeries.append(series)
+        }
+        viewersToLoad = available
+        seriesToOpen = availableSeries
+        incomplete = explicit && viewersToLoad.count != viewers.count
+        guard !seriesToOpen.isEmpty && viewersToLoad.count == seriesToOpen.count else { return false }
+        if !ViewerUnstoredROIs.allowsLeaving(processGraph.viewerRegistry.displayedViewers) {
+            incomplete = false // Nothing was restored: the user keeps what is on screen.
+            return true
+        }
+        if explicit { ViewerWorkspaceArchiver.protect(currentStudy) }
+        ViewerController.closeAllWindows()
 
         if let syncSettings {
             DCMView.setSyncro(Int16(plistBool(syncSettings) ? syncroLOC : syncroOFF))
@@ -1099,67 +1079,39 @@ private struct ComparativeOpeningRules: Sendable {
 
         processGraph.appController?.checkAllWindowsAreVisibleIsOff = true
 
-        for (i, series) in seriesToOpen.enumerated() {
-            let toOpenArray: [[Any]] = series.compactMap { browser.childrenArray($0) }
-            open(lists: toOpenArray, movie: plistBool(viewersToLoad[i]["4DData"]), viewer: nil)
+        var loaded: [[String: Any]] = []
+        for (i, lists) in prepared.enumerated() {
+            let before = processGraph.viewerRegistry.displayedViewers.count
+            // The first sheet answers the Option key.
+            open(lists: lists, movie: plistBool(viewersToLoad[i]["4DData"]), viewer: nil, request: i == 0 ? request : request?.withoutOption)
+            if processGraph.viewerRegistry.displayedViewers.count == before + 1 {
+                loaded.append(viewersToLoad[i])
+            } else {
+                incomplete = true
+            }
         }
+        viewersToLoad = loaded
 
         let displayedViewers = ViewerController.getDisplayed2DViewers() as? [Any] ?? []
-        // A workspace saved with viewers of another patient, or of series
-        // no longer here, opens only part of its viewers: their saved
-        // frames and tiling describe the whole layout, and a lone viewer
-        // kept the half of the screen its column had. Those viewers are
-        // tiled anew instead. A study saved with part of a layout (only its
-        // patient's viewers) has no frames to apply either.
+        let viewerScreens = arranger.viewerScreens()
+        let destinations = ViewerWindowsState.restorationScreens(for: viewersToLoad, screens: NSScreen.screens,
+                                                                 viewerScreens: viewerScreens)
+        // Saved frames describe the whole workspace. Retile when a patient,
+        // series, frame or destination screen is missing so that a lone
+        // viewer can use the space previously reserved for its neighbors.
         let partialWorkspace = viewersToLoad.count != viewers.count ||
-            viewersToLoad.contains { $0["window position"] == nil }
+            viewersToLoad.contains { $0["window position"] == nil } || destinations == nil
         var validWindowsPosition = !partialWorkspace
+        var transformsAfterTiling: [() -> Void] = [], viewersNotLocked: [ViewerController] = [], restored = 0
         for (i, dict) in viewersToLoad.enumerated() where i < displayedViewers.count {
             let v = displayedViewers[i] as? ViewerController
 
-            var r = NSRect.zero
-            let s = Scanner(string: (dict["window position"] as? String) ?? "")
-
-            // -scanFloat: left the value as it was when nothing could be read.
-            var scaleRatio: Float = 1, a: Float = 0
-            if let f = s.scanFloat() { a = f };  r.origin.x = CGFloat(a);       if let f = s.scanFloat() { a = f };  r.origin.y = CGFloat(a)
-            if let f = s.scanFloat() { a = f };  r.size.width = CGFloat(a);    if let f = s.scanFloat() { a = f };  r.size.height = CGFloat(a)
-
-            let screenIndex = (dict["screenIndex"] as? NSNumber)?.uintValue ?? 0
-            let savedScreenRect = NSRectFromString((dict["screen"] as? String) ?? "")
-            if savedScreenRect.size.width > 0 && savedScreenRect.size.height > 0 {
-                if screenIndex < UInt(NSScreen.screens.count) {
-                    var widthRatio: Float = 1, heightRatio: Float = 1
-                    let curScreenVisibleRect = ViewerWindowArranger.usefulRect(for: NSScreen.screens[Int(screenIndex)], showFloatingWindows: true)
-
-                    widthRatio = Float(curScreenVisibleRect.size.width / savedScreenRect.size.width)
-                    heightRatio = Float(curScreenVisibleRect.size.height / savedScreenRect.size.height)
-
-                    r.size.width *= CGFloat(widthRatio)
-                    r.size.height *= CGFloat(heightRatio)
-
-                    r.origin.x = ((r.origin.x - savedScreenRect.origin.x) * CGFloat(widthRatio)) + curScreenVisibleRect.origin.x
-                    r.origin.y = ((r.origin.y - savedScreenRect.origin.y) * CGFloat(heightRatio)) + curScreenVisibleRect.origin.y
-
-                    if widthRatio < 1 || heightRatio < 1 {
-                        scaleRatio = widthRatio < heightRatio ? widthRatio : heightRatio
-                    }
-
-                    if widthRatio > 1 || heightRatio > 1 {
-                        scaleRatio = widthRatio > heightRatio ? widthRatio : heightRatio
-                    }
-
-                    // Test if the window is completely contained in the screen, otherwise, we will TileWindows.
-                    if NSEqualRects(NSIntersectionRect(curScreenVisibleRect, r), r) == false {
-                        r = NSIntersectionRect(curScreenVisibleRect, r)
-                        validWindowsPosition = false
-                    }
-                } else {
-                    validWindowsPosition = false
-                }
-            } else {
-                validWindowsPosition = false
-            }
+            // The same part of the screen it is restored on. A viewer that would
+            // leave it, or that says no frame, has all the windows tiled.
+            let windowPosition = dict["window position"] as? String
+            let usable = destinations.map { ViewerWindowArranger.usefulRect(for: $0[i], showFloatingWindows: true) } ?? .zero
+            let frame = ViewerWindowsState.restoredFrame(position: windowPosition, screen: dict["screen"] as? String, usable: usable)
+            if frame.map({ ViewerWindowsState.fits($0, in: usable) }) != true { validWindowsPosition = false }
 
             let index = plistInt(dict["index"])
             let rows = plistInt(dict["rows"])
@@ -1169,44 +1121,78 @@ private struct ComparativeOpeningRules: Sendable {
             let x = plistFloat(dict["x"])
             let y = plistFloat(dict["y"])
             let rotation = plistFloat(dict["rotation"])
-            let scale = plistFloat(dict["scale"]) * scaleRatio*scaleRatio
+            let scale = plistFloat(dict["scale"])
 
-            if validWindowsPosition {
-                v?.setWindowFrame(r, showWindow: false)
+            if validWindowsPosition, let frame {
+                v?.setWindowFrame(frame, showWindow: false)
             }
 
             v?.setImageRows(rows, columns: columns)
 
-            // A workspace explicitly owns its saved zoom/pan.
-            v?.cancelOpeningScaleToFit()
+            // A workspace explicitly owns its saved zoom/pan. A series saved
+            // without them, because its viewer showed slices derived from it,
+            // opens as any other, on its first framing.
+            let presented = ViewerWorkspaceEntry.hasPresentation(dict)
+            if presented { v?.cancelOpeningScaleToFit() }
             for view in v?.seriesView()?.imageViews() ?? [] {
                 (view as? DCMView)?.prepareForWorkspacePresentation()
             }
 
-            v?.setImageIndex(Int(index))
-            wl = v?.imageView()?.curDCM?.calibratedWindowLevel(forStoredLevel: wl) ?? 0
-
-            if v?.imageView()?.curDCM?.suvConverted ?? false {
-                v?.setWL(wl * (v?.factorPET2SUV() ?? 0), ww: ww * (v?.factorPET2SUV() ?? 0))
-            } else {
-                v?.setWL(wl, ww: ww)
+            if let v, dict["imageReference"] != nil {
+                let phases = (0..<Int(v.maxMovieIndex())).map { (v.fileList($0) as? [Any]) ?? [] }
+                guard case let .image(time, position) = ViewerWorkspaceArchiver.selection(dict, in: phases) else {
+                    incomplete = true
+                    validWindowsPosition = false
+                    v.window?.close()
+                    continue
+                }
+                if Int(v.horos_curMovieIndex) != time { v.setMovieIndex(Int16(time)) }
+                // The file list is indexed in stack order. Do not send a
+                // synchronization message that could move another saved view.
+                v.imageView()?.setIndex(position)
+                v.adjustSlider()
+            } else if presented {
+                v?.setImageIndex(Int(index))
+            }
+            restored += 1
+            if presented {
+                wl = v?.imageView()?.curDCM?.calibratedWindowLevel(forStoredLevel: wl) ?? 0
+                let suvFactor = v?.imageView()?.curDCM?.appliedFactorPET2SUV() ?? 1
+                v?.setWL(wl * suvFactor, ww: ww * suvFactor)
             }
 
-            v?.setScaleValue(scale)
-            v?.setRotation(rotation)
-            v?.setOrigin(NSMakePoint(CGFloat(x), CGFloat(y)))
+            // The zoom and the pan follow the size of the window, as they do
+            // when a person resizes it.
+            let restoreTransform = { (size: NSSize?) in
+                if !presented {
+                    // Upright and fitted: a rotation made on the derived slices
+                    // is kept with the series they were made from.
+                    v?.setRotation(0)
+                    v?.setOrigin(.zero)
+                    v?.imageView()?.scaleToFit()
+                } else {
+                    let factor = size.map { ViewerWindowsState.presentationFactor(position: windowPosition, size: $0) } ?? 1
+                    v?.setScaleValue(scale * factor)
+                    v?.setRotation(rotation)
+                    v?.setOrigin(NSMakePoint(CGFloat(x * factor), CGFloat(y * factor)))
 
-            // Each flip axis is restored from its own key. A workspace saved
-            // before the keys existed leaves the flips as the series stored them.
-            if dict["xFlipped"] != nil {
-                v?.setXFlipped(plistBool(dict["xFlipped"]))
+                    // Older workspaces leave each absent flip as the series stored it.
+                    if dict["xFlipped"] != nil {
+                        v?.setXFlipped(plistBool(dict["xFlipped"]))
+                    }
+                    if dict["yFlipped"] != nil {
+                        v?.setYFlipped(plistBool(dict["yFlipped"]))
+                    }
+                }
             }
-            if dict["yFlipped"] != nil {
-                v?.setYFlipped(plistBool(dict["yFlipped"]))
-            }
+            // Tiling the windows changes zoom and pan: they are then restored
+            // again, for the size each viewer ends with.
+            transformsAfterTiling.append { restoreTransform(v?.window?.frame.size) }
+            if validWindowsPosition { restoreTransform(frame?.size) }
 
             if plistBool(dict["SyncButtonBehaviorIsBetweenStudies"]) {
                 v?.imageView()?.syncRelativeDiff = plistFloat(dict["syncRelativeDiff"])
+                if let v, dict["syncRelativeDiff"] == nil { viewersNotLocked.append(v) }
             }
 
             if let tiling = dict["LastWindowsTilingRowsColumns"], !partialWorkspace {
@@ -1221,9 +1207,9 @@ private struct ComparativeOpeningRules: Sendable {
             for i in viewersToLoad.indices where i < displayedViewers.count {
                 let v = displayedViewers[i] as? ViewerController
 
-                if let window = v?.window, let screen = window.screen {
+                if let window = v?.window, let screen = window.screen, viewerScreens.contains(screen) {
                     // Test if the window is completely contained in the screen, otherwise, we will TileWindows.
-                    if NSEqualRects(NSIntersectionRect(screen.visibleFrame, window.frame), window.frame) == false {
+                    if !ViewerWindowsState.fits(window.frame, in: screen.visibleFrame) {
                         validWindowsPosition = false
                     }
                 } else {
@@ -1240,7 +1226,10 @@ private struct ComparativeOpeningRules: Sendable {
                                                        columns: (rw.substring(with: NSMakeRange(1, 1)) as NSString).intValue)
             }
             arranger.tileWindows(request)
+            for restore in transformsAfterTiling { restore() }
         }
+        // Saved each for the size of its own window.
+        for case let v as ViewerController in displayedViewers { ViewerFusedPair.frame(with: v, fresh: false, baseLeads: true, takesShown: true) }
         (displayedViewers.first as? ViewerController)?.window?.makeKeyAndOrderFront(browser)
 
         closeWaitWindow()
@@ -1252,17 +1241,22 @@ private struct ComparativeOpeningRules: Sendable {
         }
 
         if plistBool(syncButtonBehaviorIsBetweenStudies) && plistBool(SYNCSERIES) {
-            ViewerController.activateSYNCSERIESBetweenStudies()
+            // In the planes the series open in: a saved offset does not say its own.
+            ViewerSettingsPropagator.lockSeriesBetweenStudies(sync: processGraph.viewerSync, registry: processGraph.viewerRegistry,
+                                                              except: viewersNotLocked)
         }
 
         ToolbarPanelController.checkForValidToolbar()
 
         (displayedViewers.last as? ViewerController)?.redrawToolbar()
+        if explicit && !incomplete { ViewerWorkspaceArchiver.protect(currentStudy, false) }
+        return restored > 0 && explicit
     }
 
     private func abandonWorkspaceOpening() {
         workspaceOpening?.wait.abandon()
         workspaceOpening = nil
+        if studyQueue?.studies.givingWay() == nil { studyQueue = nil }
     }
 
     /// How long the opening of a study waits for the studies of its workspace
@@ -1279,26 +1273,29 @@ private struct ComparativeOpeningRules: Sendable {
     /// database by then. Meanwhile the status line of the database window
     /// says that the study is opening. Nothing opens if the selection or the
     /// database changed meanwhile.
-    private func waitForWorkspaceStudies(of study: DicomStudy, in database: DicomDatabase) -> Bool {
+    private func waitForWorkspaceStudies(of study: DicomStudy, in database: DicomDatabase, request: ViewerOpeningRequest?) -> Bool {
         guard preferences[NetworkPreferences.searchesComparativeStudiesOnDICOMNodes] else { return false }
         let viewers = savedWorkspaceViewers(of: study)
         guard viewers.contains(where: { sameString(study.studyInstanceUID, $0["studyInstanceUID"]) }) else { return false }
+        // A search may have brought the study from another database than the one shown.
+        let own = FederatedStudySearch.database(of: study, shown: database) ?? database
 
         var asked: [String] = []
         for uid in viewers.compactMap({ $0["studyInstanceUID"] as? String }) where !asked.contains(uid) {
             let request = NSFetchRequest<NSFetchRequestResult>(entityName: "Study")
             request.predicate = NSPredicate(format: "studyInstanceUID == %@", uid)
-            if ((try? database.managedObjectContext?.count(for: request)) ?? 0) == 0 { asked.append(uid) }
+            if ((try? own.managedObjectContext?.count(for: request)) ?? 0) == 0 { asked.append(uid) }
         }
         let missing = asked
         guard !missing.isEmpty else { return false }
 
         let selected = selectedOpeningRowID
         let studyID = study.objectID
-        let destination = Handed(value: database)
+        let destination = Handed(value: own)
         let retrieves = browser.comparativeState.retrieves
         let graph = processGraph
         let notice = notice(ofOpening: study)
+        let request = request ?? ViewerOpeningRequest(of: browser)
         let wait = StudyOpeningWait(activity: NSLocalizedString("Retrieving images...", comment: ""), limit: Self.workspaceStudiesPatience) {
             ViewerOpener.retrieveWorkspaceStudies(missing, into: destination.value, retrieves: retrieves, graph: graph)
         } waiting: { [weak self] waiting in
@@ -1307,9 +1304,9 @@ private struct ComparativeOpeningRules: Sendable {
             guard let self else { return }
             self.workspaceOpening = nil
             guard self.database === database, self.selectedOpeningRowID == selected,
-                  let current = database.object(withID: studyID) as? DicomStudy, !current.isDeleted else { return }
-            self.restoreWorkspace(of: current)
-            self.openByHangingProtocol(current)
+                  let current = own.object(withID: studyID) as? DicomStudy, !current.isDeleted else { return }
+            if self.restoreWorkspace(of: current, request: request) { return }
+            self.openByHangingProtocol(current, request: request)
         }
         workspaceOpening = (wait, studyID)
         return true
@@ -1378,6 +1375,14 @@ private struct ComparativeOpeningRules: Sendable {
 
         if sameString(im?.fileType(), "DICOMMPEG2") {
             let filePath = im?.completePath()
+            // The player receives the entire instance, including its metadata.
+            // A cancellation consumes the open command, too.
+            guard HorosAlertPanel.runInformational(
+                title: NSLocalizedString("MPEG-2 File", comment: ""),
+                message: NSLocalizedString("Open this DICOM file in VLC on this Mac? VLC will receive the video and its metadata.", comment: ""),
+                defaultButton: NSLocalizedString("Open", comment: ""),
+                alternateButton: NSLocalizedString("Cancel", comment: ""),
+                otherButton: nil) == HorosAlertPanel.defaultResponse else { return true }
 
             let reportFailure: @Sendable (Bool) -> Void = { opened in
                 guard !opened else { return }
@@ -1388,9 +1393,7 @@ private struct ComparativeOpeningRules: Sendable {
             if let filePath {
                 NSWorkspace.shared.openDocument(atPath: filePath, applicationIdentifiers: ["org.videolan.vlc"], completion: reportFailure)
             } else { reportFailure(false) }
-            Thread.sleep(forTimeInterval: 1)
-
-            r = true
+            return true
         }
 
         // #ifndef OSIRIX_LIGHT
@@ -1403,57 +1406,16 @@ private struct ComparativeOpeningRules: Sendable {
                 let dcmObject = im?.completePath().flatMap { DCMObject.object(contentsOfFile: $0) }
 
                 if sameString(dcmObject?.attributeValue(withName: "SOPClassUID"), DICOMSOPClass.pdfStorageClassUID()) {
-                    let pdfData = dcmObject?.attributeValue(withName: "EncapsulatedDocument") as? Data
-
-                    var filename = dcmObject?.attributeValue(withName: "DocumentTitle") as? String
-                    if ((filename as NSString?)?.length ?? 0) <= 0 {
-                        filename = "PDFFile.pdf"
-                    }
-
-                    if sameString(((filename as NSString?)?.pathExtension as NSString?)?.lowercased, "pdf") == false {
-                        filename = (filename as NSString?)?.appendingPathExtension("pdf")
-                    }
-
-                    path = (database?.tempDirPath() as NSString?)?.appendingPathComponent(filename ?? "")
-                    if let path {
-                        try? FileManager.default.removeItem(atPath: path)
-                        (pdfData as NSData?)?.write(toFile: path, atomically: true)
+                    guard let pdfData = dcmObject?.attributeValue(withName: "EncapsulatedDocument") as? Data else { return false }
+                    path = Self.writePDF(pdfData, title: dcmObject?.attributeValue(withName: "DocumentTitle") as? String, in: database?.tempDirPath())
+                    if path == nil {
+                        HorosAlertPanel.run(title: NSLocalizedString("Error", comment: ""), message: NSLocalizedString("The PDF could not be saved to open it in the PDF application. Check disk space and write access.", comment: "Opening a series that holds a PDF document"), defaultButton: nil, alternateButton: nil, otherButton: nil)
+                        return false
                     }
                 }
             } else if DICOMSOPClass.isStructuredReport(sopClassUID) {
-                FileManager.default.confirmDirectory(atPath: (FileManager.default.tmpDirPath() as NSString).appendingPathComponent("dicomsr_osirix"))
-
-                let htmlpath = ((((FileManager.default.tmpDirPath() as NSString).appendingPathComponent("dicomsr_osirix") as NSString).appendingPathComponent((im?.completePath() as NSString?)?.lastPathComponent ?? "")) as NSString).appendingPathExtension("xml")
-
-                if (htmlpath.map { FileManager.default.fileExists(atPath: $0) } ?? false) == false {
-                    let aTask = Process()
-                    aTask.environment = resourcePath("/dicom.dic").map { ["DCMDICTPATH": $0] }
-                    aTask.launchPath = resourcePath("/dsr2html")
-                    // The arguments end at the first one missing, as a nil ended them.
-                    var arguments = ["+X1", "--unknown-relationship", "--ignore-constraints", "--ignore-item-errors", "--skip-invalid-items"]
-                    if let resolved = im?.completePathResolved() {
-                        arguments.append(resolved)
-                        if let htmlpath { arguments.append(htmlpath) }
-                    }
-                    aTask.arguments = arguments
-
-                    // The wait had no deadline and the launch could raise. Both
-                    // ran on the main thread. A missing conversion leaves no
-                    // file, which the PDF path below already has to survive.
-                    var taskError: NSError? = nil
-                    if HorosRunTaskUntilExit(aTask, 60, &taskError) == false {
-                        NSLog("****** dsr2html failed: %@", formatArgument(taskError?.localizedDescription))
-                    }
-                }
-
-                if (htmlpath.flatMap { ($0 as NSString).appendingPathExtension("pdf") }.map { FileManager.default.fileExists(atPath: $0) } ?? false) == false {
-                    if let htmlpath, let service = DecompressService.shared,
-                       case .failure(let error) = service.updateReportPDF(atPath: htmlpath, timeout: 10) {
-                        NSLog("****** Decompress pdfFromURL failed: %@", "\(error)")
-                    }
-                }
-
-                path = htmlpath.flatMap { ($0 as NSString).appendingPathExtension("pdf") }
+                guard let report = StructuredReportRenderer.pdf(for: im?.completePathResolved()) else { return false }
+                path = report
             } else {
                 path = im?.completePath()
             }
@@ -1463,23 +1425,17 @@ private struct ComparativeOpeningRules: Sendable {
             } else {
                 r = true
             }
-
-            Thread.sleep(forTimeInterval: 1)
         }
 
         // RTSTRUCT
         if sameString(im?.modality?.lowercased(), "rtstruct") {
-            if HorosAlertPanel.runInformational(title: NSLocalizedString("RTSTRUCT", comment: ""),
-                                                message: NSLocalizedString("This series contains RTSTRUCT ROIs. Should I generate the corresponding ROIs on the images series?", comment: ""),
-                                                defaultButton: NSLocalizedString("OK", comment: ""),
-                                                alternateButton: NSLocalizedString("Cancel", comment: ""),
-                                                otherButton: nil) == HorosAlertPanel.defaultResponse {
-                let dcmObj = im?.completePathResolved().flatMap { DCMObject.object(contentsOfFile: $0) }
+            let dcmObj = im?.completePathResolved().flatMap { DCMObject.object(contentsOfFile: $0) }
 
-                let pix = HorosObjCException.synchronized(browser.horos_previewPixThumbnails) {
-                    browser.horos_previewPix?.object(at: 0) as? DCMPix  // Should only be one DCMPix associated w/ an RTSTRUCT
-                }
+            let pix = HorosObjCException.synchronized(browser.horos_previewPixThumbnails) {
+                browser.horos_previewPix?.object(at: 0) as? DCMPix  // Should only be one DCMPix associated w/ an RTSTRUCT
+            }
 
+            if RTStructInvitation.isAccepted(for: dcmObj, on: pix, asksFirst: true) {
                 pix?.createROIs(fromRTSTRUCT: dcmObj)
 
                 r = true
@@ -1488,6 +1444,24 @@ private struct ComparativeOpeningRules: Sendable {
 
         // #endif
         return r
+    }
+
+    /// The PDF of a series as a file that another application opens, named by
+    /// the title of the document (`ExportNaming.pdfFile`) in a new folder of
+    /// `folder`: nothing already there is replaced. Nil when it cannot be written.
+    nonisolated private static func writePDF(_ data: Data, title: String?, in folder: String?) -> String? {
+        guard let folder else { return nil }
+        let own = URL(fileURLWithPath: folder).appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let file = own.appendingPathComponent(ExportNaming.pdfFile(title: title), isDirectory: false)
+        do {
+            try FileManager.default.createDirectory(at: own, withIntermediateDirectories: true)
+            try data.write(to: file, options: .atomic)
+            return file.path
+        } catch {
+            NSLog("The PDF of the series was not written: %@", error as NSError)
+            try? FileManager.default.removeItem(at: own)
+            return nil
+        }
     }
 
     // MARK: - 3D/4D sheet
@@ -1509,10 +1483,11 @@ private struct ComparativeOpeningRules: Sendable {
         matrix4D.target = browser
         matrix4D.action = #selector(BrowserController.selectSubSeriesAndOpen(_:))
 
-        supOpenButtons.cell(withTag: 3)?.isEnabled = true
         let areData4D = SeriesSplitting.isFourD(groupSizes: splittedSeries.map(\.count))
-        if !areData4D {
-            supOpenButtons.cell(withTag: 3)?.isEnabled = false
+        supOpenButtons.cell(withTag: 3)?.isEnabled = areData4D
+        // "Re-Index in 4D in DB" has no outlet: its action tells it.
+        for case let button as NSButton in subOpenWindow.contentView?.subviews ?? [] where button.action == #selector(BrowserController.reparseIn4D(_:)) {
+            button.isEnabled = areData4D
         }
 
         func thumbnail(_ image: Any, title: String, in cell: NSCell?) {
@@ -1540,6 +1515,9 @@ private struct ComparativeOpeningRules: Sendable {
                       in: matrix3D.cell(atRow: 0, column: i))
         }
         if areData4D {
+            // The sheet is used again: one without 4D left the matrix disabled,
+            // and the "all 4D" commands act only when it is enabled.
+            matrix4D.isEnabled = true
             for i in 0..<splittedSeries[0].count {
                 thumbnail(splittedSeries[0][i], title: String(format: NSLocalizedString("%d/%d Images", comment: ""), Int32(i + 1), Int32(splittedSeries.count)),
                           in: matrix4D.cell(atRow: 0, column: i))
@@ -1571,9 +1549,11 @@ private struct ComparativeOpeningRules: Sendable {
             result = 0
         } else if result == 11 {
             NSLog("Reparse in 4D")
-            reparse(groupCount: splittedSeries[0].count, from: splittedSeries) { i in splittedSeries.map { element($0, i) } }
-            browser.refreshDatabase(browser)
-            browser.refreshMatrix(browser)
+            if areData4D {
+                reparse(groupCount: splittedSeries[0].count, from: splittedSeries) { i in splittedSeries.map { element($0, i) } }
+                browser.refreshDatabase(browser)
+                browser.refreshMatrix(browser)
+            }
             result = 0
         } else {
             result = supOpenButtons.selectedTag()
@@ -1619,8 +1599,8 @@ private struct ComparativeOpeningRules: Sendable {
     }
 
     /// "Reparse in 3D" / "Reparse in 4D": a new series of the study for each
-    /// group, the images moved into it and the original series deleted, as
-    /// IsiXDatabase's SeriesReparse writes it; then the database is saved.
+    /// group, the images moved into it and the original series, once empty,
+    /// deleted, as IsiXDatabase's SeriesReparse writes it; then a save.
     private func reparse(groupCount: Int, from splittedSeries: [[Any]], group: @escaping (Int) -> [Any]) {
         guard let database, let context = database.managedObjectContext else { return }
         N2ManagedObjectContextPerformAndWait(context) {
@@ -1654,7 +1634,8 @@ private struct ComparativeOpeningRules: Sendable {
     }
 
     /// Whether the images the sheet keeps fit in memory: smiles and OK, or
-    /// errors and what to do.
+    /// errors and what to do. Past the memory of the Mac they still can open,
+    /// compressed and swapped; what cannot be allocated cannot.
     func checkMemory() {
         var mem: UInt = 0
         let selection = keptImages(of: subSeriesLists)
@@ -1663,7 +1644,9 @@ private struct ComparativeOpeningRules: Sendable {
             browser.horos_memoryMessage?.stringValue = NSLocalizedString("Select at least one image.", comment: "")
             return
         }
-        if ViewerSeriesLoader.enoughMemory(for: selection.map { $0 as? [Any] ?? [] }, requiredMegabytes: &mem) {
+        let lists = selection.map { $0 as? [Any] ?? [] }
+        let budget = subSeriesBudget ?? ViewerSeriesLoader.memoryBudget(replacing: nil)
+        if ViewerSeriesLoader.enoughMemory(for: lists, within: budget, requiredMegabytes: &mem) {
             browser.horos_leftIcon?.image = NSImage(named: "smile")
             browser.horos_rightIcon?.image = NSImage(named: "smile")
             browser.horos_subSeriesOKButton?.isEnabled = true
@@ -1671,8 +1654,11 @@ private struct ComparativeOpeningRules: Sendable {
         } else {
             browser.horos_leftIcon?.image = NSImage(named: "error")
             browser.horos_rightIcon?.image = NSImage(named: "error")
-            browser.horos_subSeriesOKButton?.isEnabled = false
-            browser.horos_memoryMessage?.stringValue = NSLocalizedString("Not enough memory. Select fewer images and try again.", comment: "")
+            let opensAnyway = ViewerSeriesLoader.enoughMemory(for: lists, requiredMegabytes: nil)
+            browser.horos_subSeriesOKButton?.isEnabled = opensAnyway
+            browser.horos_memoryMessage?.stringValue = opensAnyway
+                ? NSLocalizedString("Not enough memory. Select fewer images, or click OK to open them anyway.", comment: "")
+                : NSLocalizedString("Not enough memory. Select fewer images and try again.", comment: "")
         }
     }
 
@@ -1728,8 +1714,8 @@ private struct ComparativeOpeningRules: Sendable {
 
         // The sheet's fields are bound to these keys of the browser: setting
         // them by key runs their setters, -setSubTo: and -setSubFrom:, and tells
-        // the bindings.
-        let count = NSNumber(value: Int32((toOpenArray?.first as? [Any])?.count ?? 0))
+        // the bindings. The range starts whole for the longest list too.
+        let count = NSNumber(value: Int32((toOpenArray ?? []).map { ($0 as? [Any])?.count ?? 0 }.max() ?? 0))
         browser.setValue(count, forKey: "subTo")
         browser.setValue(count, forKey: "subMax")
         browser.setValue(NSNumber(value: Int32(1)), forKey: "subFrom")
@@ -1776,18 +1762,23 @@ private struct ComparativeOpeningRules: Sendable {
     /// The missing references and the features the presentation state does
     /// not apply, logged and shown.
     func presentGSPSFlags(_ document: GSPSDocument?, missing: [GSPSImageReference]) {
-        var lines: [String] = []
+        presentGSPSFlags([document].compactMap { $0 }, missing: missing, notices: [])
+    }
+
+    private func presentGSPSFlags(_ documents: [GSPSDocument], missing: [GSPSImageReference], notices: [String]) {
+        var lines = notices
         for reference in missing {
             lines.append(String(format: NSLocalizedString("Missing referenced SOP Instance UID %@", comment: ""), reference.sopInstanceUID))
         }
-        for flag in document?.unsupportedFeatures ?? [] {
-            lines.append(flag)
+        for line in lines {
+            NSLog("GSPS: %@", line)
+        }
+        for feature in documents.flatMap(\.unsupported) where !lines.contains(feature.localized) {
+            NSLog("GSPS: %@", feature.english)
+            lines.append(feature.localized)
         }
         if lines.count == 0 {
             return
-        }
-        for line in lines {
-            NSLog("GSPS: %@", line)
         }
         let alert = NSAlert()
         alert.alertStyle = .informational
@@ -1798,6 +1789,9 @@ private struct ComparativeOpeningRules: Sendable {
 
     /// If `series` is a Softcopy Presentation State, opens the referenced images
     /// (when they are in the same study) and applies the documented GSPS subset.
+    /// A series may hold several states, one for each image marked, say: the
+    /// images of all of them open, each with the most recent state that refers
+    /// to it. A file that cannot be read keeps none of the others from it.
     /// `handled` when the series was handled as a presentation state, even if
     /// every reference is missing — in that case no empty viewer is opened.
     func openPresentationState(_ series: DicomSeries?, viewer: ViewerController?, keyImagesOnly keyImages: Bool) -> (handled: Bool, viewer: ViewerController?) {
@@ -1811,9 +1805,21 @@ private struct ComparativeOpeningRules: Sendable {
             return (false, nil)
         }
 
-        let gspsImage = (series.sortedImages()?.first as? DicomImage) ?? (series.images?.first as? DicomImage)
-        let path = gspsImage?.completePath()
-        guard let document = GSPSDocument.document(contentsOfFile: path) else {
+        var paths: [String] = [], documents: [GSPSDocument] = [], unreadable: [String] = []
+        let sorted = (series.sortedImages() ?? []).compactMap { $0 as? DicomImage }
+        for image in sorted.isEmpty ? (series.images ?? []).compactMap({ $0 as? DicomImage }) : sorted {
+            let path = image.completePath()
+            if let path, paths.contains(path) { continue }
+            guard let document = GSPSDocument.document(contentsOfFile: path) else {
+                unreadable.append((path as NSString?)?.lastPathComponent ?? image.sopInstanceUID() ?? "")
+                continue
+            }
+            // Another copy of a state is not another state.
+            if !document.sopInstanceUID.isEmpty, documents.contains(where: { $0.sopInstanceUID == document.sopInstanceUID }) { continue }
+            documents.append(document)
+            paths.append(path ?? "")
+        }
+        guard !documents.isEmpty else {
             NSLog("GSPS: series %@ looks like a presentation state but the file could not be read", formatArgument(series.name))
             let alert = NSAlert()
             alert.alertStyle = .informational
@@ -1823,6 +1829,11 @@ private struct ComparativeOpeningRules: Sendable {
             return (true, nil)
         }
 
+        for name in unreadable { NSLog("GSPS: %@ could not be read", name) }
+        let notices = unreadable.isEmpty ? [] : [String(format: NSLocalizedString("Presentation states of this series that could not be read: %@", comment: "Opening a series of DICOM presentation states: the names of the files"), unreadable.joined(separator: ", "))]
+        let referenced = documents.flatMap(\.referencedImages)
+        let references = Dictionary(grouping: referenced, by: \.sopInstanceUID)
+        var available: [String: [ClosedRange<Int>]] = [:]
         var found: [DicomImage] = []
         for case let image as DicomImage in (series.study?.images() as NSSet?) ?? NSSet() {
             if GSPSDocument.isSoftcopyPresentationStateSOPClass(image.series?.seriesSOPClassUID)
@@ -1830,20 +1841,24 @@ private struct ComparativeOpeningRules: Sendable {
                 continue
             }
 
-            var matches = document.references(sopInstanceUID: image.sopInstanceUID() ?? "", frame: Int(max(1, image.frameID?.int32Value ?? 0)))
-            if matches == false && (image.numberOfFrames?.int32Value ?? 0) > 1 {
-                var frame: Int32 = 1
-                while frame <= (image.numberOfFrames?.int32Value ?? 0) {
-                    if document.references(sopInstanceUID: image.sopInstanceUID() ?? "", frame: Int(frame)) {
-                        matches = true
-                        break
-                    }
-                    frame += 1
-                }
+            guard let uid = image.sopInstanceUID(), let requested = references[uid] else { continue }
+            // An indexed row represents one frame, including index zero.
+            // Only an unindexed legacy row represents the whole file.
+            let frames: ClosedRange<Int>
+            if let index = image.frameID {
+                guard let frame = PresentationStateOverlay.frameNumber(frameInFile: index.intValue) else { continue }
+                frames = frame...frame
+            } else {
+                frames = 1...max(1, image.numberOfFrames?.intValue ?? 1)
             }
-            if matches {
-                found.append(image)
-            }
+            guard requested.contains(where: { $0.frameNumbers.isEmpty || $0.frameNumbers.contains(where: frames.contains) }) else { continue }
+            available[uid, default: []].append(frames)
+            found.append(image)
+        }
+
+        if found.isEmpty {
+            presentGSPSFlags(documents, missing: referenced, notices: notices)
+            return (true, nil)
         }
 
         found = StudyListItem.sorted(found, by: [
@@ -1851,140 +1866,30 @@ private struct ComparativeOpeningRules: Sendable {
             NSSortDescriptor(key: "frameID", ascending: true),
         ]).compactMap { $0 as? DicomImage }
 
-        var missing: [GSPSImageReference] = []
-        for reference in document.referencedImages {
-            var present = false
-            for image in found {
-                if document.references(sopInstanceUID: image.sopInstanceUID() ?? "", frame: Int(max(1, image.frameID?.int32Value ?? 0)))
-                    || ((image.numberOfFrames?.int32Value ?? 0) > 1 && (image.sopInstanceUID() as NSString?)?.isEqual(to: reference.sopInstanceUID) == true) {
-                    present = true
-                    break
-                }
-            }
-            if present == false {
-                missing.append(reference)
-            }
-        }
-
-        if found.isEmpty {
-            presentGSPSFlags(document, missing: missing.count > 0 ? missing : document.referencedImages)
-            return (true, nil)
-        }
-
         let opened = openViewer([found], movie: false, viewer: viewer, keyImagesOnly: keyImages, tryToFlipData: true)
-        if let opened {
+        if let opened, documents.count > 1 || !notices.isEmpty {
+            ViewerPresentationState.apply(documents, notices: notices, to: opened)
+        } else if let opened {
             // The viewer's method is reached through the runtime by selector,
             // as the former file sent it; its result is not read.
-            _ = opened.perform(NSSelectorFromString("applyGrayscaleSoftcopyPresentationStateFromPath:"), with: path)
+            _ = opened.perform(NSSelectorFromString("applyGrayscaleSoftcopyPresentationStateFromPath:"), with: paths[0])
         } else {
-            presentGSPSFlags(document, missing: missing)
+            // A successful viewer reports missing references against its loaded pixels.
+            let missing = referenced.filter { reference in
+                guard let ranges = available[reference.sopInstanceUID] else { return true }
+                return reference.frameNumbers.contains { frame in !ranges.contains { $0.contains(frame) } }
+            }
+            presentGSPSFlags(documents, missing: missing, notices: notices)
         }
         return (true, opened)
     }
 
-    // MARK: - Series left out
-
-    // The placeholders of the series a DICOMweb node's rule left out of the
-    // selected study, in the cells after its series' thumbnails. Their cells
-    // are outside `matrixViewArray`, with negative tags: every use of the
-    // thumbnails that takes a series by its cell's tag (open, merge, export,
-    // print, drag, the context menu) checks the tag against that array with
-    // IsiXDatabase's ThumbnailCellTag, or as an unsigned index, and passes
-    // them by; the preview's slider falls back to the first thumbnail. A
-    // click retrieves the series.
+    // MARK: - Thumbnails
 
     /// The row of `rows` (the browser's `matrixViewArray`) a thumbnail's cell
     /// names, nil for a cell that names none, as a placeholder.
     static func thumbnailRow(_ cell: NSCell, of rows: [Any]?) -> Any? {
         let rows = rows ?? []
         return ThumbnailCellTag.rowIndex(tag: cell.tag, count: rows.count).map { rows[$0] }
-    }
-
-    /// The placeholders of `item` when it is a study, none otherwise.
-    func prepareExcludedSeries(of item: Any?) {
-        if excludedSeriesObserver == nil {
-            excludedSeriesObserver = NotificationCenter.default.addObserver(forName: ExcludedSeries.didChangeNotification,
-                                                                            object: nil, queue: .main) { [weak self] note in
-                let uid = note.object as? String
-                MainActor.assumeIsolated {
-                    guard let self, let outline = self.browser.horos_databaseOutline,
-                          let study = outline.item(atRow: outline.selectedRow) as? DicomStudy,
-                          study.studyInstanceUID == uid else { return }
-                    self.prepareExcludedSeries(of: study)
-                    self.browser.previewMatrixScrollViewFrameDidChange(nil)
-                }
-            }
-        }
-        guard let study = item as? DicomStudy, let uid = study.studyInstanceUID,
-              let database = database?.dataBaseDirPath, !database.isEmpty else {
-            excludedSeries = []
-            return
-        }
-        excludedSeries = Self.excludedSeries(ofLocalStudy: study, studyUID: uid, database: database)
-    }
-
-    /// The placeholders of a local study: neither their series nor their middle
-    /// instance in the database.
-    static func excludedSeries(ofLocalStudy study: DicomStudy, studyUID uid: String, database: String) -> [ExcludedSeries] {
-        let local = Set(((study.series as NSSet?)?.allObjects ?? []).compactMap { ($0 as? DicomSeries)?.seriesDICOMUID })
-        let pending = ExcludedSeries.placeholders(study: uid, database: database, localSeries: local)
-        return ExcludedSeries.withoutLocalInstances(pending) { middles in
-            guard let context = study.managedObjectContext else { return [] }
-            var encoded: [Data] = []
-            for middle in middles {
-                guard let data = DicomImage.sopInstanceUIDEncode(middle) else { continue }
-                encoded.append(data)
-                // A stored SOP Instance UID may keep a trailing zero byte.
-                var padded = data
-                padded.append(0)
-                encoded.append(padded)
-            }
-            let request = NSFetchRequest<NSManagedObject>(entityName: "Image")
-            request.predicate = NSPredicate(format: "series.study == %@ AND compressedSopInstanceUID IN %@", study, encoded)
-            return Set(((try? context.fetch(request)) ?? []).compactMap { ($0 as? DicomImage)?.sopInstanceUID() })
-        }
-    }
-
-    /// Fills the cells after the series' with the placeholders.
-    func layOutExcludedSeriesCells() {
-        guard let matrix = browser.horos_oMatrix else { return }
-        let placeholders = excludedSeries
-        guard !placeholders.isEmpty else { return }
-        let first = browser.horos_matrixViewArray?.count ?? 0
-        var rows = 0, columns = 0
-        matrix.getNumberOfRows(&rows, columns: &columns)
-        if columns < 1 { columns = 1 }
-        let font = NSFont.systemFont(ofSize: CGFloat(browser.fontSize("dbMatrixFont")))
-        let studyDate = browser.horos_databaseOutline.flatMap { ($0.item(atRow: $0.selectedRow) as? DicomStudy)?.date }
-        var side = min(matrix.cellSize.width, matrix.cellSize.height) * 0.6
-        if side < 16 { side = 64 }
-        for (k, placeholder) in placeholders.enumerated() {
-            let i = first + k
-            guard i < rows * columns, let cell = matrix.cell(atRow: i / columns, column: i % columns) as? NSButtonCell else { break }
-            cell.tag = Self.firstExcludedSeriesTag - k
-            cell.representedObject = placeholder
-            cell.isTransparent = false
-            cell.isEnabled = true
-            cell.setButtonType(.momentaryPushIn)
-            cell.bezelStyle = .shadowlessSquare
-            cell.isBordered = true
-            cell.imagePosition = .imageBelow
-            cell.imageScaling = .scaleProportionallyDown
-            cell.lineBreakMode = .byCharWrapping
-            cell.font = font
-            cell.menu = nil
-            cell.attributedTitle = NSAttributedString(string: placeholder.title(studyDate: studyDate),
-                                                      attributes: [.font: font, .foregroundColor: NSColor.disabledControlTextColor])
-            cell.image = placeholder.image(size: NSSize(width: side, height: side))
-            cell.target = browser
-            cell.action = #selector(BrowserController.horosRetrieveExcludedSeries(_:))
-        }
-    }
-
-    /// A click on a placeholder retrieves its series.
-    static func retrieveExcludedSeries(_ sender: Any?) {
-        let cell = (sender as? NSMatrix)?.selectedCell() ?? (sender as? NSCell)
-        guard let placeholder = cell?.representedObject as? ExcludedSeries else { return }
-        DCMTKQueryNode.retrieveExcludedSeries(placeholder)
     }
 }

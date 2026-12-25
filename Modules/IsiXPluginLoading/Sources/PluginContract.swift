@@ -39,7 +39,9 @@ public enum PluginContract {
     public static let knownCapabilities: Set<String> = [
         "viewer.read", "viewer.mpr", "viewer.mpr.drive", "viewer.write", "roi", "database.read", "database.import", "database.write",
         "network.send", "network.query", "xmlrpc", "report", "viewer.4d", "roi.color", "roi.batch", "roi.attributes", "roi.identity", "viewer.mask",
-        "command.shortcut", "task.indeterminate", "dicom.seg", "viewer.volume",
+        "command.shortcut", "task.indeterminate", "dicom.seg", "viewer.volume", "viewer.source", "viewer.unit",
+        "database.record", "database.identity", "database.arrival", "database.series", "database.modality",
+        "network.disabled",
     ]
 
     /// The SDK framework a plugin links against, and that the host provides.

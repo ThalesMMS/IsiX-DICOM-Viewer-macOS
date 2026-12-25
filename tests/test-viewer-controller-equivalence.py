@@ -24,6 +24,9 @@ same synthetic scenarios through both and compares everything they produce:
   shown when no window is left, the fusion, the series loading, every object
   released, the floating lists, the other viewers' lists, the pending
   performs), with the retain counts of what is kept and released;
+* held, on the Swift alone: a batch of the open series does not take away a
+  change of plane, pixels written, the key images alone or a part of the
+  series; the viewer says that images arrived until it shows them;
 * refresh: -refreshDatabase: (reentry, a drag in progress, no list, images of
   the open series, of its patient, of another patient, a viewer that shows
   nothing, the coalescer's delay, the image restored by SOP instance and
@@ -111,12 +114,26 @@ extension BrowserController {
 // made, not used.
 final class PresetMenuCache: @unchecked Sendable {}
 final class ViewerStructureMeasurements {}
+@MainActor final class ViewerWindowCommands {
+    static let shared = ViewerWindowCommands()
+    func refreshTitles() {}
+}
 enum ViewerBoneRemoval {
     static func updateButton(in viewer: ViewerController) {}
 }
+extension ToolbarPanelController {
+    @MainActor func installDetachedToolbar() {
+        for window in NSApp.windows where (window.windowController as? ViewerController)?.horos_toolbarPanel === self {
+            precondition(window.toolbar == nil, "The viewer must release its toolbar before its panel adopts it")
+        }
+    }
+}
+// The viewers of the scenarios show one plane.
 final class ViewerSyncState: @unchecked Sendable {
-    func lockPan(of view: NSView) -> CGPoint { .zero }
-    func setLockPan(_ pan: CGPoint, of view: NSView) {}
+    @MainActor func isLocked(_ other: DCMView, inPlaneOf view: DCMView) -> Bool { true }
+    @MainActor func lockPlace(of view: DCMView) -> (offset: Float, pan: CGPoint)? { nil }
+    @MainActor func keepLockPlace(of view: DCMView, offset: Float, pan: CGPoint) {}
+    @MainActor func moveLock(from former: DCMView?, to view: DCMView?) {}
 }
 final class ColourTableCache: @unchecked Sendable {}
 final class ViewerWindowLevel {
@@ -153,6 +170,8 @@ final class ViewerRegistry: @unchecked Sendable {
     init(viewer: ViewerController) { self.viewer = viewer }
     static func forget(_ leaving: ViewerController, among alive: [ViewerController]) {}
     func endFusionOfFreedViewer() { viewer.activateBlending(nil) }
+    // The viewers fused over this one take its new image view: tested in test-fusion-tile.py.
+    func imageViewDidChange() {}
 }
 extension ViewerController {
     var fusion: ViewerFusion { ViewerFusion(viewer: self) }
@@ -176,6 +195,25 @@ extension ViewerController {
     var sessionGraph: ViewerSessionGraph! { objc_getAssociatedObject(self, &graphKey) as? ViewerSessionGraph }
 }
 
+// What the images held back while a series arrives are told by.
+extension ViewerController {
+    func horos_pixArray(_ index: Int) -> [DCMPix] { (horos_pixList(at: index) as? [DCMPix]) ?? [] }
+}
+extension RetrieveViewing {
+    @MainActor static func uniqueInstanceCount(ofStudyOrSeries series: DicomSeries) -> Int { harnessChildren?.count ?? 0 }
+}
+extension RetrieveViewingState {
+    func overlayText(showing shown: () -> Int) -> String { overlayText ?? "" }
+}
+@_cdecl("HarnessStatus")
+@MainActor func HarnessStatus(_ viewer: ViewerController) {
+    Record("status: " + ProgressiveRetrieveState.of(viewer).statusOverlay(of: viewer))
+}
+@_cdecl("HarnessShowsPart")
+@MainActor func HarnessShowsPart(_ viewer: ViewerController) {
+    KEEPS_PART
+}
+
 @_cdecl("HarnessAttachGraph")
 @MainActor func HarnessAttachGraph(_ viewer: ViewerController) {
     objc_setAssociatedObject(viewer, &graphKey, ViewerSessionGraph(viewer: viewer, processGraph: .process), .OBJC_ASSOCIATION_RETAIN)
@@ -185,6 +223,8 @@ extension ViewerController {
 MODULES = ['IsiXLogging', 'IsiXPreferences', 'IsiXImaging']
 SCENARIOS = ['lifecycle', 'refresh', 'notifications', 'hotkeys', 'truncate']
 
+# The Cobb's Angle tool (27) had no hot key, and the action after the last one (56) no tool.
+COBB_HOT_KEY = {'tool 27 -> hot key -1': 'tool 27 -> hot key 56', 'hot key 56 -> tool -1': 'hot key 56 -> tool 27'}
 GONE = re.compile(r'^defaults (?:no longer )?observed by \S+ for SeriesListIdentificationMode\b')
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -262,7 +302,7 @@ IVARS = [
     ('object', 'NSString*', 'backCurCLUTMenu'), ('object', 'NSString*', 'curOpacityMenu'),
     ('scalar', 'short', 'curMovieIndex'), ('scalar', 'short', 'maxMovieIndex'), ('object', 'NSToolbar*', 'toolbar'),
     ('scalar', 'float', 'direction'), ('scalar', 'float', 'factorPET2SUV'), ('object', 'NSMutableArray*', 'ROINamesArray'),
-    ('object', 'DICOMExport*', 'exportDCM'), ('scalar', 'BOOL', 'displayOnlyKeyImages'), ('object', 'NSConditionLock*', 'processorsLock'),
+    ('object', 'DICOMExport*', 'exportDCM'), ('scalar', 'BOOL', 'displayOnlyKeyImages'), ('scalar', 'BOOL', 'postprocessed'), ('object', 'NSConditionLock*', 'processorsLock'),
     ('object', 'NSMutableArray*', 'undoQueue'), ('object', 'NSMutableArray*', 'redoQueue'), ('scalar', 'float', 'resampleRatio'),
     ('object', 'ViewerController*', 'blendedWindow'), ('object', 'NSMutableArray*', 'retainedToolbarItems'), ('object', 'NSTimer*', 't12BitTimer'),
     ('scalar', 'BOOL', 'splitViewAllocated'), ('object', 'NSNumber*', 'flagListPODComparatives'),
@@ -353,6 +393,8 @@ void RegisterViewer(id object, NSString *name);
 BOOL Registered(id object);
 unsigned long Rc(id o);
 
+/// The images of a series in the database, when a scenario gives them.
+extern NS_SWIFT_UI_ACTOR NSArray *harnessChildren;
 void HarnessLogException(NSException *e);
 #define N2LogException(e) HarnessLogException(e)
 #define N2LogStackTrace(format, ...) Record([@"stack " stringByAppendingString: [NSString stringWithFormat: format, ##__VA_ARGS__]])
@@ -403,7 +445,7 @@ ThumbnailsListPanel * _Nullable AppControllerCAPIThumbnailsListPanel(NSInteger i
 
 @interface DicomSeries : NSObject
 @property(retain) DicomStudy *study;
-@property(retain) NSObject *objectID;
+@property(retain, nonnull) NSManagedObjectID *objectID;
 @property(retain) NSString *comment;
 @property(retain) NSString *seriesDICOMUID;
 @end
@@ -417,10 +459,12 @@ ThumbnailsListPanel * _Nullable AppControllerCAPIThumbnailsListPanel(NSInteger i
 - (NSNumber*) width;
 - (NSNumber*) height;
 - (NSString*) sopInstanceUID;
+@property(readonly, nonnull) NSManagedObjectID *objectID;
 @end
 
 @interface DCMPix : NSObject
 @property BOOL isRGB;
+@property BOOL hasEditedPixels;
 @end
 
 @interface ROI : NSObject
@@ -447,6 +491,7 @@ ThumbnailsListPanel * _Nullable AppControllerCAPIThumbnailsListPanel(NSInteger i
 
 @interface SeriesView : NSView
 - (void) setPixels:(NSMutableArray*)pixels files:(NSMutableArray*)files rois:(NSMutableArray*)rois firstImage:(NSInteger)firstImage level:(char)level reset:(BOOL)reset;
+- (NSMutableArray*) imageViews;
 @end
 
 @interface ThumbnailsListPanel : NSObject
@@ -521,6 +566,8 @@ NS_SWIFT_NAME(RetrieveViewing)
 
 @interface HarnessSeriesLoad : NSObject
 - (void) cancel;
+// No scenario opens a 3D window on the viewer's volume.
+@property(readonly) BOOL volumeIsUsedByOtherWindows;
 @end
 
 @interface OSIWindowController : NSWindowController
@@ -825,6 +872,7 @@ void HarnessInstall(void) {
 @implementation DicomSeries
 @end
 @implementation DicomImage
+- (NSManagedObjectID*) objectID { return (NSManagedObjectID*)self; }
 - (NSString*) sopInstanceUID { return self.harnessSOP; }
 - (NSNumber*) width { return @128; }
 - (NSNumber*) height { return @128; }
@@ -850,6 +898,7 @@ void HarnessInstall(void) {
 @end
 
 @implementation SeriesView
+- (NSMutableArray*) imageViews { return nil; }
 - (void) setPixels:(NSMutableArray*)pixels files:(NSMutableArray*)files rois:(NSMutableArray*)rois firstImage:(NSInteger)firstImage level:(char)level reset:(BOOL)reset {
     Record([NSString stringWithFormat: @"%@ setPixels %@ files %@ rois %@ first %ld level %c reset %d", Name(self), Name(pixels), Name(files), Name(rois), (long)firstImage, level, reset]);
 }
@@ -888,6 +937,7 @@ static BOOL useToolbarPanel;
 - (void) addViewerController:(ViewerController*) viewer { Record([NSString stringWithFormat: @"environment add %@", Name(viewer)]); }
 @end
 
+NSArray *harnessChildren;
 @implementation BrowserController
 + (BrowserController*) currentBrowser {
     static BrowserController *browser;
@@ -895,7 +945,7 @@ static BOOL useToolbarPanel;
     return browser;
 }
 + (NSArray*) DatabaseObjectXIDsPasteboardTypes { return @[@"xid pasteboard"]; }
-- (NSArray*) childrenArray:(id) item { Record([NSString stringWithFormat: @"childrenArray %@", Name(item)]); return @[Name(item)]; }
+- (NSArray*) childrenArray:(id) item { if (harnessChildren) return harnessChildren; Record([NSString stringWithFormat: @"childrenArray %@", Name(item)]); return @[Name(item)]; }
 - (ViewerController*) openViewerFromImages:(NSArray*) toOpenArray movie:(BOOL) movieViewer viewer:(ViewerController*) viewer keyImagesOnly:(BOOL) keyImages tryToFlipData:(BOOL) tryToFlipData {
     Record([NSString stringWithFormat: @"openViewerFromImages %@ movie %d viewer %@ key %d flip %d", Name(toOpenArray), movieViewer, Name(viewer), keyImages, tryToFlipData]);
     // The reload reorders the series: the image shown moves.
@@ -946,6 +996,7 @@ static BOOL useToolbarPanel;
 
 @implementation HarnessSeriesLoad
 - (void) cancel { Record(@"series load cancel"); }
+- (BOOL) volumeIsUsedByOtherWindows { return NO; }
 @end
 
 @implementation OSIWindowController
@@ -1223,7 +1274,7 @@ static DicomSeries *MakeSeries(NSString *name, NSString *patient, NSNumber *stat
     series.study = study;
     series.comment = comment;
     series.seriesDICOMUID = [name stringByAppendingString: @"-series-uid"];
-    series.objectID = Keep([[NSObject new] autorelease], [name stringByAppendingString: @".objectID"]);
+    series.objectID = (NSManagedObjectID*)Keep([[NSObject new] autorelease], [name stringByAppendingString: @".objectID"]);
     return series;
 }
 
@@ -1408,6 +1459,48 @@ static void Refresh(void) {
     [v->t12BitTimer invalidate];
 }
 
+#ifdef HARNESS_SWIFT
+void HarnessStatus(ViewerController *v);
+void HarnessShowsPart(ViewerController *v);
+
+/// A batch of the open series, with what the user made of the viewer: run on
+/// the Swift alone.
+static void Held(void) {
+    harnessDisplayedViewers = [[NSMutableArray alloc] init];
+    ViewerController *v = Open(@"h1", @{}, @{@"coalescer": @0, @"patient": @"Patient One"});
+    DicomSeries *open = ((DicomImage*)v->fileList[0][0]).series;
+    v->harnessStudy = open.study;
+    v->harnessSeries = open;
+    DicomImage *arrived = Keep([[DicomImage new] autorelease], @"arrived"); arrived.series = open; arrived.harnessSOP = @"sop3";
+    NSMutableArray *slices = v->pixList[0], *files = v->fileList[0];
+    NSMutableArray *whole = Keep([[files mutableCopy] autorelease], @"whole"); [whole addObject: arrived];
+    harnessChildren = whole;
+    v->imageView.harnessCurImage = 1;
+    void (^batch)(NSString*) = ^(NSString *what) { Record([@"=== " stringByAppendingString: what]); [v refreshDatabase: @[arrived]]; HarnessStatus(v); };
+    // The lists of a viewer that shows another series, or this one again.
+    void (^show)(NSArray*, NSArray*) = ^(NSArray *pix, NSArray *images) {
+        v->pixList[0] = [pix mutableCopy]; v->fileList[0] = [images mutableCopy];
+    };
+
+    batch(@"as read");
+    v->postprocessed = YES; batch(@"post-processed");
+    // Another plane: every slice has the first file. Then the whole series.
+    show(slices, @[files[0], files[0], files[0]]); Record(@"=== another plane"); HarnessStatus(v);
+    show(slices, whole); Record(@"=== whole"); HarnessStatus(v);
+    v->postprocessed = NO; batch(@"whole, as read");
+    v->displayOnlyKeyImages = YES; show(slices, files); batch(@"key images");
+    v->displayOnlyKeyImages = NO; batch(@"all images");
+    show(slices, files); HarnessShowsPart(v); batch(@"a part");
+    show(slices, files); batch(@"the part no longer");
+    ((DCMPix*)slices[2]).hasEditedPixels = YES; batch(@"pixels written");
+    // Files imported again: the batch has no image that the viewer lacks.
+    show(slices, whole); batch(@"pixels written, nothing new");
+    DicomSeries *another = MakeSeries(@"another", @"Patient One", nil, nil);
+    DicomImage *other = Keep([[DicomImage new] autorelease], @"ofAnother"); other.series = another;
+    show(slices, @[other]); Record(@"=== another series"); HarnessStatus(v);
+}
+#endif
+
 static void Notifications(void) {
     harnessDisplayedViewers = [[NSMutableArray alloc] init];
     ViewerController *v = Open(@"n1", @{}, @{});
@@ -1481,6 +1574,9 @@ int main(int argc, const char **argv) {
         else if ([scenario isEqualToString: @"notifications"]) Notifications();
         else if ([scenario isEqualToString: @"hotkeys"]) HotKeys();
         else if ([scenario isEqualToString: @"truncate"]) Truncate();
+#ifdef HARNESS_SWIFT
+        else if ([scenario isEqualToString: @"held"]) Held();
+#endif
         else return 2;
     }
     return 0;
@@ -1617,6 +1713,9 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-controller-') as tmp:
         for name in STATE_FILES:
             text = read(args.current, 'Horos/Sources/' + name)
             if text is not None and read(args.current, 'Horos/Sources/ProgressiveRetrieveState.swift') is not None:
+                # The watch over the sources of the 3D windows shares the file and reaches
+                # Core Data, pixels and files on disk: no scenario here opens one.
+                text = re.sub(rb'\n@MainActor final class ReconstructionSourceMonitor\b.*?\n}\n', b'\n', text, flags=re.S)
                 (swift / name).write_bytes(text)
                 sources.append(str(swift / name))
         support = (read(args.current, 'Horos/Sources/ViewerController+ImagePipelineSupport.swift') or b'').decode('utf-8')
@@ -1626,6 +1725,9 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-controller-') as tmp:
         # The loops over the series list panels reach every panel, the spare one too
         # (test-thumbnail-list-outlives-panels.py). The code compared here reached the panels of
         # the screens: the stand-in keeps that reach, so that the rest compares.
+        state = read(args.current, 'Horos/Sources/ProgressiveRetrieveState.swift') or b''
+        stand_ins = stand_ins.replace('KEEPS_PART', 'ProgressiveRetrieveState.of(viewer).keepsPartShown(in: viewer)'
+                                      if b'func keepsPartShown(' in state else '')
         (swift / 'GraphStandIns.swift').write_text(stand_ins + '\nenum ViewerWindowArranger { static var maximumScreens: Int { NSScreen.screens.count } }\n')
         sources.append(str(swift / 'GraphStandIns.swift'))
         libraries = []
@@ -1670,6 +1772,11 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-controller-') as tmp:
         # colour, the series by its number), so the viewer no longer observes
         # the preference that chose between colours and numbers.
         expected = [line for line in expected if not GONE.search(line)]
+        # Deliberate: a hot key can choose the Cobb's Angle tool.
+        if scenario == 'hotkeys':
+            if not COBB_HOT_KEY.keys() <= set(expected):
+                sys.exit('FAIL: the reference already gives the Cobb\'s Angle tool a hot key')
+            expected = [COBB_HOT_KEY.get(line, line) for line in expected]
         if deferred_refreshes:
             expected, got = deferred(expected), deferred(got)
         if not expected:
@@ -1681,6 +1788,32 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-controller-') as tmp:
             print('FAIL: %s differs (%s against the Objective-C of %s):' % (scenario, current_label, reference))
             for line in list(difflib.unified_diff(expected, got, 'reference', 'current', lineterm='', n=1))[:80]:
                 print('  ' + line)
+    if deferred_refreshes:
+        # What the Objective-C did not do: a batch does not take away what the
+        # user made of the series. The image, the plane and the lists stay, the
+        # status says that images arrived, until the viewer shows them.
+        notice = 'New images not shown'
+        ran = subprocess.run([str(current_program), 'held'], capture_output=True, text=True, timeout=60)
+        if ran.returncode:
+            sys.exit('FAIL: held stopped (%d):\n%s' % (ran.returncode, (ran.stdout + ran.stderr)[-3000:]))
+        for name, reloads, told in (('as read', True, False), ('post-processed', False, True), ('another plane', None, True),
+                                    ('whole', None, False), ('whole, as read', True, False), ('key images', False, True),
+                                    ('all images', True, None), ('a part', False, True), ('the part no longer', True, None),
+                                    ('pixels written', False, True), ('pixels written, nothing new', False, False),
+                                    ('another series', None, False)):
+            step = next((text for text in ran.stdout.split('=== ') if text.partition('\n')[0].strip() == name), '')
+            wrong = []
+            if not step:
+                wrong.append('did not run')
+            if reloads is not None and ('openViewerFromImages' in step) != reloads:
+                wrong.append('is not reloaded' if reloads else 'is put back as its files have it')
+            if reloads is False and ('setIndex' in step or 'buildMatrixPreview' not in step or 'local count' not in step):
+                wrong.append('moves the image, or does not update the list of series and the count of the retrieve')
+            if told is not None and (notice in step) != told:
+                wrong.append('does not say that images arrived' if told else 'says that images it shows are missing')
+            if wrong:
+                failures += 1
+                print('FAIL: a batch of a series shown, %s: it %s\n  %s' % (name, ', and '.join(wrong), step.replace('\n', '\n  ')))
     if failures:
         sys.exit(1)
     print("PASS: the viewer's life, its refresh of the database, its notifications, hot keys and truncation are identical to the Objective-C in every scenario")

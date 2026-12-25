@@ -111,7 +111,7 @@ public final class ThumbnailsListPanel: NSWindowController {
         dstframe.size.width = CGFloat(ThumbnailsListPanel.fixedWidth())
         dstframe.origin.x = screenRect.origin.x
         dstframe.origin.y = screenRect.origin.y
-        dstframe.size.height -= CGFloat(ToolbarPanelController.exposedHeight())
+        dstframe.size.height -= CGFloat(ToolbarPanelController.exposedHeight(on: thisScreen))
 
         // +navigatorWindowController, sent by name: Swift imports it as init(), which
         // would make a new controller instead of answering the shared one.

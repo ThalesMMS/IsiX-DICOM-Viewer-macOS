@@ -12,6 +12,7 @@ import CoreData
 import Foundation
 import IsiXDatabase
 import IsiXDICOMFile
+import Synchronization
 
 /// Puts a study's new annotations SR in the database and takes the earlier ones
 /// out, which AnnotationsSRSuccession picks.
@@ -54,6 +55,53 @@ enum AnnotationsSRPruning {
         context.perform { removeSuperseded(by: job.value.images, in: job.value.database) }
     }
 
+    // MARK: What a client of the shared database sends
+
+    /// The files a client made, while they are indexed.
+    private static let uploading = Mutex<Set<String>>([])
+
+    /// Runs `index`, which indexes `paths`, files a client of the shared
+    /// database made. An annotations SR among them has all that the client's
+    /// copy of the index says of the study, which can be older than what the
+    /// index here does: the study takes from it what the edit changed alone,
+    /// when the SR says what that was (AnnotationsSRContents.changesKey).
+    static func indexingUpload<T>(_ paths: [String], _ index: () throws -> T) rethrows -> T {
+        let files = paths.map(canonical)
+        uploading.withLock { $0.formUnion(files) }
+        defer { uploading.withLock { $0.subtract(files) } }
+        return try index()
+    }
+
+    /// Whether the file at `path` is one of those.
+    static func isUploading(_ path: String) -> Bool {
+        let file = canonical(path)
+        return uploading.withLock { $0.contains(file) }
+    }
+
+    private static func canonical(_ path: String) -> String { ((path as NSString).standardizingPath as NSString).resolvingSymlinksInPath }
+
+    /// Once `added`, what a client sent, is indexed and answered: a study that
+    /// took from its annotations SR what changed alone gets one with all it has
+    /// now, which is what an export or a rebuild reads. The earlier ones go. Not
+    /// before the answer, which reads the images added, that SR with them.
+    static func settleUpload(_ added: [Any]?, in database: DicomDatabase) {
+        N2ManagedObjectContextPerformAndWait(database.managedObjectContext) {
+            for case let image as DicomImage in database.objects(withIDs: added) ?? [] {
+                guard let series = image.series, isAnnotations(series), let path = image.completePath(),
+                      SRAnnotation(contentsOfFile: path)?.annotations()?[AnnotationsSRContents.changesKey] != nil else { continue }
+                series.study?.archiveAnnotationsAsDICOMSR()
+            }
+        }
+        removeEarlier(than: added, in: database)
+    }
+
+    static func isAnnotations(_ series: DicomSeries) -> Bool {
+        AnnotationsSRSuccession.isAnnotationsSeries(id: series.id?.int32Value, name: series.name,
+                                                    isStructuredReport: DICOMSOPClass.isStructuredReport(series.seriesSOPClassUID))
+    }
+
+    // MARK: The removal
+
     /// In the queue of `database`'s context: deletes the annotations SRs that
     /// the ones of `written` make obsolete, and saves.
     private static func removeSuperseded(by written: [NSManagedObjectID], in database: DicomDatabase) {
@@ -68,25 +116,26 @@ enum AnnotationsSRPruning {
         }
     }
 
-    private static func remove(supersededBy written: NSManagedObjectID, in context: NSManagedObjectContext) {
-        // An image of another series, which an upload brings with the SR: its study is not read.
-        guard let image = (try? context.existingObject(with: written)) as? DicomImage, let series = image.series,
-              AnnotationsSRSuccession.isAnnotationsSeries(id: series.id?.int32Value, name: series.name,
-                                                          isStructuredReport: DICOMSOPClass.isStructuredReport(series.seriesSOPClassUID)),
-              let study = series.study else { return }
-
+    /// The annotations SRs of `study`, as the rule reads them, and their images.
+    static func rows(of study: DicomStudy) -> (rows: [AnnotationsSRSuccession.Row<NSManagedObjectID>], images: [NSManagedObjectID: DicomImage]) {
         var rows: [AnnotationsSRSuccession.Row<NSManagedObjectID>] = []
         var images: [NSManagedObjectID: DicomImage] = [:]
-        for case let series as DicomSeries in study.series ?? [] {
-            let seriesID = series.id?.int32Value, isStructuredReport = DICOMSOPClass.isStructuredReport(series.seriesSOPClassUID)
-            guard AnnotationsSRSuccession.isAnnotationsSeries(id: seriesID, name: series.name, isStructuredReport: isStructuredReport) else { continue }
+        for case let series as DicomSeries in study.series ?? [] where isAnnotations(series) {
             for case let member as DicomImage in series.images ?? [] {
                 images[member.objectID] = member
-                rows.append(.init(id: member.objectID, seriesID: seriesID, seriesName: series.name, isStructuredReport: isStructuredReport,
+                rows.append(.init(id: member.objectID, seriesID: series.id?.int32Value, seriesName: series.name, isStructuredReport: true,
                                   path: member.completePath(), date: member.date, pathNumber: member.pathNumber?.int64Value))
             }
         }
+        return (rows, images)
+    }
 
+    private static func remove(supersededBy written: NSManagedObjectID, in context: NSManagedObjectContext) {
+        // An image of another series, which an upload brings with the SR: its study is not read.
+        guard let image = (try? context.existingObject(with: written)) as? DicomImage, let series = image.series,
+              isAnnotations(series), let study = series.study else { return }
+
+        let (rows, images) = Self.rows(of: study)
         let leaving = Set(AnnotationsSRSuccession.supersededOnceIndexed(written, among: rows))
         guard !leaving.isEmpty else { return }
 

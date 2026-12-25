@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXInstallation
 
 // ThreadsManager is implemented in Swift: the Objective-C name, the
 // selectors and <Horos/ThreadsManager.h> are those of the former class.
@@ -124,6 +125,30 @@ public final class ThreadsManager: NSObject, @unchecked Sendable {
                 }
             }
         }
+        holdOffIdleSleep()
+    }
+
+    /// Cancels the listed threads, and those listed meanwhile, and waits until
+    /// none is left, for `limit` seconds at the most. For the main thread, which
+    /// it holds: a thread that ended leaves the list from there, so each turn takes
+    /// them out itself, or the list would never empty.
+    func cancelThreads(waitingAtMost limit: TimeInterval) {
+        let start = Date.timeIntervalSinceReferenceDate
+        while true {
+            cleanupFinishedThreads(nil)
+            let listed = (threads() as? [Any] ?? []).compactMap { $0 as? Thread }
+            for thread in listed where !thread.isCancelled { thread.cancel() }
+            if listed.isEmpty || Date.timeIntervalSinceReferenceDate - start >= limit { return }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
+
+    /// Keeps the Mac awake while a thread is listed whose work the sleep would
+    /// break. Asked of the list, rather than counted as threads come and go: a
+    /// thread leaves it however it ends, cancelled or failed too.
+    private func holdOffIdleSleep() {
+        let listed = (_threadsController.content as? [Any])?.contains { !($0 is ActivityThread.LettingSleep) } ?? false
+        IdleSleepHold.process.set(.activity, isWorking: listed)
     }
 
     // MARK: Interface

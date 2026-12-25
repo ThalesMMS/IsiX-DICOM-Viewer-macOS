@@ -1,5 +1,6 @@
 // Store distribution excludes external code installation at compile time.
 ISIS_BUILD_CHANNEL = appstore
+HUMAN_READABLE_VERSION = IsiX DICOM Viewer v$(MARKETING_VERSION)
 PRODUCT_BUNDLE_IDENTIFIER_PREFIX = thalesmms.isis.Isis-DICOM-Viewer
 HOROS_APP_SANDBOX = YES
 HOROS_APP_ENTITLEMENTS = Horos/Configuration/AppStore.entitlements

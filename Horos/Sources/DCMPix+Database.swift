@@ -39,6 +39,7 @@
 
 import CoreData
 import Foundation
+import IsiXImaging
 
 /// The rows of the database a DCMPix belongs to: its image, series and study,
 /// and the size read from the file, written back to the image's row.
@@ -123,18 +124,37 @@ extension DCMPix {
     /// shows has neither the row nor, when it is local, the server. The
     /// browser's database is asked only when no open database holds the row.
     /// On the main thread the database's own context reads the row; on another
-    /// thread, a private-queue context of it, on its queue.
+    /// thread, a private-queue context of it, on its queue. A file to fetch
+    /// waits for its turn among those of its server on another thread, and is
+    /// not asked for on the main thread while the server has just failed to
+    /// give one (SharedImageRequests).
     final func localFileOfSharedImage() -> String? {
         guard let imageID = horos_imageObjectID, let database = databaseOfRow(imageID) else { return nil }
         if Thread.isMainThread {
-            return DatabaseImageFiles.localFile(of: database.object(withID: imageID) as? NSManagedObject, in: database, maxFiles: 0)
+            return sharedFile(of: database.object(withID: imageID) as? NSManagedObject, in: database, onMainThread: true)
         }
         guard let independent = privateQueueDatabase(database) else { return nil }
         var path: String?
         independent.performBlockAndWait {
-            path = DatabaseImageFiles.localFile(of: independent.object(withID: imageID) as? NSManagedObject, in: database, maxFiles: 0)
+            path = sharedFile(of: independent.object(withID: imageID) as? NSManagedObject, in: database, onMainThread: false)
         }
         return path
+    }
+
+    private func sharedFile(of row: NSManagedObject?, in database: DicomDatabase, onMainThread: Bool) -> String? {
+        guard let server = database as? RemoteDicomDatabase, let image = row as? DicomImage else {
+            return DatabaseImageFiles.localFile(of: row, in: database, maxFiles: 0)
+        }
+        if let cached = server.cachedFile(of: image) { return cached }
+        let fetch = { () -> String? in
+            var path: String?
+            // The request raises what it could not do; the turn it holds is given back all the same.
+            if let raised = HorosObjCException.caught({ path = DatabaseImageFiles.localFile(of: image, in: server, maxFiles: 0) }) {
+                _N2LogExceptionImpl(raised, false, "-[DCMPix CheckLoadIn]")
+            }
+            return path
+        }
+        return onMainThread ? server.imageRequests.display(fetch) : server.imageRequests.load(fetch)
     }
 
     /// The database the image's row is of (`databaseOfRow(_:)`): what the

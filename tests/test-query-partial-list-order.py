@@ -86,7 +86,7 @@ if 'onMainActor {' not in partial or not partial.find('onMainActor {') < turn:
 
 answers = query[query.find('nonisolated func queryAnswers('):query.find('nonisolated func addFilters(')]
 opened, complete, closed = (answers.find('workers.beginRealtimeAnswers(showing: onMain)'),
-                            answers.find('showResults(tempResultArray.map { $0 as AnyObject })'),
+                            answers.find('showResults(found, to: run.filters)'),
                             answers.find('workers.endRealtimeAnswers()'))
 if not 0 <= opened < complete < closed:
     failures.append('-queryAnswers: the lists are not opened as the query starts and closed after its complete list is shown')

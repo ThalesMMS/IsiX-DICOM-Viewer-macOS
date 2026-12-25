@@ -54,7 +54,7 @@ func roi(named name: String, sop: String?, z: Double, index: Int) -> ROIAssociat
     item.name = name
     item.typeCode = 5
     item.image = image(sop: sop, z: z, index: index)
-    item.points = [[10, 20]]
+    item.points = [[10.5, 20.5]] // the centre of pixel (10, 20), counted from the first pixel's corner
     item.patientPoints = [[10, 20, z]]
     return item
 }
@@ -145,8 +145,8 @@ func describe(_ plan: ROIAssociationPlan) -> String {
         precondition(Set(coronalPlan.bindings.map(\.targetIndex)) == [5],
                      "all four share patient y = 20, which is coronal plane 5: \(describe(coronalPlan))")
         let rows = coronalPlan.bindings.map { $0.points.first?[1] ?? -1 }
-        precondition(rows == sourceZ,
-                     "each ROI must keep its own position within the plane: \(rows) against \(sourceZ)")
+        precondition(rows == sourceZ.map { $0 + 0.5 },
+                     "each ROI must keep its own position within the plane, at the centre of its slice's row: \(rows) for \(sourceZ)")
 
         // --- a target with a different *pixel* spacing is refused by name. The
         // points are in pixels, so placing them on a differently sampled image

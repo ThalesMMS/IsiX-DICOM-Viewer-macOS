@@ -41,6 +41,7 @@ import Cocoa
 import IsiXPluginLoading
 import IsiXPreferences
 import IsiXStorage
+import Synchronization
 
 // What the static variables of the former Objective-C file held: the loaded
 // plugins, by menu title, toolbar name, file format and bundle path.
@@ -58,6 +59,9 @@ fileprivate enum Registry {
     struct Storage {
         var plugins: NSMutableDictionary? = nil
         var pluginsDict: NSMutableDictionary? = nil
+        // Two submenus may each have a "Settings" command. Keep the owner
+        // even when another plugin takes over the SDK's title-only lookup.
+        var formerFilters: [Bundle: (filter: Any, titles: Set<String>)] = [:]
         var fileFormatPlugins: NSMutableDictionary? = nil
         var reportPlugins: NSMutableDictionary? = nil
         var pluginsBundleDictionnary: NSMutableDictionary? = nil
@@ -137,6 +141,14 @@ fileprivate enum Registry {
         get { value(\.pluginsNames) }
         set { set(\.pluginsNames, newValue) }
     }
+}
+
+/// What the loading of a plugin has to know of the session.
+fileprivate enum PluginSession {
+    /// Loaded in this session and deleted since: their code is still here.
+    static let deletedPlugins = Mutex(DeletedPlugins())
+    /// The discovery is under way, which at launch runs before the main run loop turns.
+    static let isDiscovering = Mutex(false)
 }
 
 // The plugin manager reads property-list and dictionary values the way
@@ -323,6 +335,13 @@ public final class PluginManager: NSObject {
         return Registry.pluginsDict
     }
 
+    class func filter(in bundle: Bundle?, title: String?) -> Any? {
+        guard let title else { return nil }
+        guard let bundle else { return Registry.plugins?.object(forKey: title) }
+        guard let entry = Registry.value(\.formerFilters)[bundle], entry.titles.contains(title) else { return nil }
+        return entry.filter
+    }
+
     @objc public class func fileFormatPlugins() -> NSMutableDictionary! {
         return Registry.fileFormatPlugins
     }
@@ -373,6 +392,13 @@ public final class PluginManager: NSObject {
         roisMenu?.removeAllItems()
         othersMenu?.removeAllItems()
         dbMenu?.removeAllItems()
+        // The fusion menu and the list of its commands go back to what the
+        // discovery made them: they are filled again below, at every call.
+        if let fusionPluginsMenu = Registry.fusionPluginsMenu {
+            fusionPluginsMenu.removeAllItems()
+            fusionPluginsMenu.addItem(withTitle: NSLocalizedString("Select a fusion plug-in", comment: ""), action: nil, keyEquivalent: "")
+            Registry.set(\.fusionPlugins, NSMutableArray(capacity: 0))
+        }
         // The Report menu of the application's Plugins menu, which only
         // version 1 plugins fill.
         let reportMenu = PluginManager.reportMenu(beside: dbMenu)
@@ -455,9 +481,10 @@ public final class PluginManager: NSObject {
         PluginManager.sortMenu(filtersMenu)
         PluginManager.sortMenu(othersMenu)
 
-        let pluginEnum = Registry.plugins?.objectEnumerator()
-
-        while let pluginFilter = pluginEnum?.nextObject() {
+        let former = Registry.value(\.formerFilters).values.map(\.filter)
+        var visited = Set<ObjectIdentifier>()
+        for pluginFilter in former + (Registry.plugins?.allValues ?? []) {
+            guard visited.insert(ObjectIdentifier(pluginFilter as AnyObject)).inserted else { continue }
             // Sent to every plugin at each launch: one that stops here stops the launch.
             PluginManager.startProtectForCrash(withFilter: pluginFilter, phase: .loading)
 
@@ -492,9 +519,7 @@ public final class PluginManager: NSObject {
     /// submenu named after its executable. The menu and the message the items
     /// send are LegacyPluginDeclaration's.
     private class func addFormerPluginMenuItems(_ filtersMenu: NSMenu?, _ roisMenu: NSMenu?, _ othersMenu: NSMenu?, _ dbMenu: NSMenu?) {
-        // pluginsDict holds a bundle under each of its titles.
-        var seen = Set<ObjectIdentifier>()
-        for case let plugin as Bundle in Registry.pluginsDict?.allValues ?? [] where seen.insert(ObjectIdentifier(plugin)).inserted {
+        for plugin in Registry.value(\.formerFilters).keys {
             let declaration = LegacyPluginDeclaration(info: plugin.infoDictionary ?? [:])
             guard let titles = declaration.menuTitles, let first = titles.first else { continue }
             let menu: NSMenu?
@@ -510,6 +535,7 @@ public final class PluginManager: NSObject {
 
             func item(_ title: String) -> NSMenuItem {
                 let item = NSMenuItem(title: title, action: NSSelectorFromString(declaration.command.selectorName), keyEquivalent: "")
+                item.representedObject = plugin
                 switch declaration.command {
                 case .fusion: Registry.change(\.fusionPlugins) { ObjC.add($0, title) }
                 case .database: item.target = PluginManager.databaseWindow() // the database window runs these
@@ -531,9 +557,7 @@ public final class PluginManager: NSObject {
                     subMenuItem.representedObject = plugin
                 }
             } else {
-                let single = item(first)
-                single.representedObject = plugin
-                menu?.addItem(single)
+                menu?.addItem(item(first))
             }
 
             PluginManager.endProtectForCrash()
@@ -660,16 +684,18 @@ public final class PluginManager: NSObject {
             NSLog("**** Bundle opening failed for plugin: %@", path as NSString)
             return (NSLocalizedString("Incompatible", comment: ""), NSLocalizedString("The plugin bundle could not be opened. Reinstall a complete compatible copy from its author.", comment: ""))
         }
-        var loadError: NSError? = nil
-        guard PluginManagerCAPILoadBundle(plugin, &loadError) else {
-            let failure = loadError.map(LegacyPluginLoadFailure.init)
-            var refusal = loadError?.localizedDescription ?? NSLocalizedString("The bundle loader refused the plugin.", comment: "")
+        do {
+            try LegacyPluginLink.load(plugin, failureDescription: NSLocalizedString("The bundle loader refused the plugin.", comment: ""))
+        } catch {
+            let loadError = error as NSError
+            let failure = LegacyPluginLoadFailure(loadError)
+            var refusal = loadError.localizedDescription
             // dyld's words, untranslated: they name the symbol the plugin looks for in the application.
-            if let detail = failure?.linkDetail { refusal += " (dyld: \(detail))" }
+            if let detail = failure.linkDetail { refusal += " (dyld: \(detail))" }
             let reason = ObjC.format(NSLocalizedString("%@ Obtain a plugin compatible with this Mac and IsiX DICOM Viewer from its author.", comment: ""), refusal)
-            NSLog("Plugin load failed: %@ (%@ %ld) dyld: %@", reason as NSString, ObjC.arg(loadError?.domain), loadError?.code ?? 0,
-                  (failure?.dyldReason ?? "no reason given") as NSString)
-            return (failure?.isArchitectureMismatch == true ? NSLocalizedString("Incompatible", comment: "") : NSLocalizedString("Load failed", comment: ""), reason)
+            NSLog("Plugin load failed: %@ (%@ %ld) dyld: %@", reason as NSString, ObjC.arg(loadError.domain), loadError.code,
+                  (failure.dyldReason ?? "no reason given") as NSString)
+            return (failure.isArchitectureMismatch ? NSLocalizedString("Incompatible", comment: "") : NSLocalizedString("Load failed", comment: ""), reason)
         }
         // A class the Info.plist names and the bundle lacks is not replaced by another.
         let principal: AnyClass? = declaration.principalClass.map { plugin.classNamed($0) } ?? plugin.principalClass
@@ -708,6 +734,11 @@ public final class PluginManager: NSObject {
                 Registry.change(\.plugins) { ObjC.set($0, filter, title) }
                 Registry.change(\.pluginsDict) { ObjC.set($0, plugin, title) }
             }
+            if let filter, !titles.isEmpty {
+                var entries = Registry.value(\.formerFilters)
+                entries[plugin] = (filter, Set(titles))
+                Registry.set(\.formerFilters, entries)
+            }
         case .none:
             break
         }
@@ -737,6 +768,16 @@ public final class PluginManager: NSObject {
         // loader, which never hands a bundle it refuses on to the former one.
         // Anything else in a plugins folder is not a plugin.
         guard PluginAdmission.isManaged(name), let loader = PluginAdmission.loader(for: name) else { return }
+
+        // The only copy there is, beside the code of the one that was deleted: a
+        // second code with the same classes does not load in this process.
+        let identifier = DeletedPlugins.identifier(ofBundleAt: URL(fileURLWithPath: path))
+        if PluginSession.deletedPlugins.withLock({ $0.takeReinstallation(path: path, identifier: identifier) }) {
+            Registry.change(\.pluginsNames) { ObjC.set($0, (path as NSString).deletingLastPathComponent, (name as NSString).deletingPathExtension) }
+            PluginManagerCAPIRecordLoad((path as NSString?)?.resolvingAlias(), NSLocalizedString("Not loaded", comment: ""),
+                                        NSLocalizedString("This version was installed while IsiX DICOM Viewer was open. Restart IsiX DICOM Viewer to load it; until then, the version that was loaded, if any, stays in use.", comment: ""))
+            return
+        }
 
         if Registry.pluginsNames?.value(forKey: ((name as NSString).lastPathComponent as NSString).deletingPathExtension) != nil {
             PluginManager.reportDuplicate(atPath: path, reason: NSLocalizedString("Another plugin with this name was selected for loading. Remove the duplicate through Plugin Manager and restart IsiX DICOM Viewer.", comment: ""))
@@ -822,17 +863,24 @@ public final class PluginManager: NSObject {
     }
 
     /// Records a bundle that does not load because another one of its name
-    /// does, with the state and reason the plugins list shows, and says so once.
+    /// does, with the state and reason the plugins list shows, and says so once:
+    /// now during the discovery, which the launch waits for, and otherwise from
+    /// the main run loop, as an installation may run in a task of the main actor.
     private class func reportDuplicate(atPath path: String, state: String = NSLocalizedString("Blocked", comment: ""), reason: String) {
         let name = (path as NSString).lastPathComponent
         PluginManagerCAPIRecordLoad((path as NSString?)?.resolvingAlias(), state, reason)
         NSLog("***** Multiple plugins: %@", name as NSString)
 
-        var message = NSLocalizedString("Warning! Multiple instances of the same plugin have been found. Only one instance will be loaded. Check the Plugin Manager (Plugins menu) for multiple identical plugins.", comment: "")
+        let message = NSLocalizedString("Warning! Multiple instances of the same plugin have been found. Only one instance will be loaded. Check the Plugin Manager (Plugins menu) for multiple identical plugins.", comment: "")
+            + "\r\r" + name
 
-        message = (message as NSString).appendingFormat("\r\r%@", name as NSString) as String
-
-        HorosAlertPanel.run(title: NSLocalizedString("Plugins", comment: ""), message: message, defaultButton: nil, alternateButton: nil, otherButton: nil)
+        if PluginSession.isDiscovering.withLock({ $0 }) {
+            HorosAlertPanel.run(title: NSLocalizedString("Plugins", comment: ""), message: message, defaultButton: nil, alternateButton: nil, otherButton: nil)
+        } else {
+            onMainRunLoop {
+                _ = HorosAlertPanel.run(title: NSLocalizedString("Plugins", comment: ""), message: message, defaultButton: nil, alternateButton: nil, otherButton: nil)
+            }
+        }
     }
 
     /// Says that an entry of a plugins folder leads to no bundle: a symbolic
@@ -859,6 +907,8 @@ public final class PluginManager: NSObject {
 
     @objc public class func discoverPlugins() {
         #if !MACAPPSTORE
+        PluginSession.isDiscovering.withLock { $0 = true }
+        defer { PluginSession.isDiscovering.withLock { $0 = false } }
         // In Protected Mode nothing is inspected, so nothing is said, and the
         // record of what was said is left as it is. The note of a plugin that
         // stopped the previous launch can switch it on during the discovery.
@@ -884,6 +934,7 @@ public final class PluginManager: NSObject {
                 Registry.set(\.pluginsBundleDictionnary, NSMutableDictionary())
                 Registry.set(\.plugins, NSMutableDictionary())
                 Registry.set(\.pluginsDict, NSMutableDictionary())
+                Registry.set(\.formerFilters, [:])
                 Registry.set(\.fileFormatPlugins, NSMutableDictionary())
                 Registry.set(\.preProcessPlugins, NSMutableArray(capacity: 0))
                 Registry.set(\.reportPlugins, NSMutableDictionary())
@@ -950,8 +1001,7 @@ public final class PluginManager: NSObject {
                         _ = PluginUpdateRecovery.restorePrevious(forDestination: pluginCrashPath)
                     case .disablePlugin:
                         if let inactivePath {
-                            PluginManager.movePlugin(fromPath: pluginCrashPath, toPath: inactivePath)
-                            if FileManager.default.fileExists(atPath: inactivePath) {
+                            if PluginManager.movePlugin(fromPath: pluginCrashPath, toPath: inactivePath) {
                                 NSLog("Plugin disabled after a crash: %@ -> %@", pluginCrashPath as NSString, inactivePath as NSString)
                             } else {
                                 NSLog("**** Could not disable the plugin the note names: %@", pluginCrashPath as NSString)
@@ -1064,8 +1114,9 @@ public final class PluginManager: NSObject {
                 // Horos and OsiriX leave it (Thing.horosplugin and a newer
                 // Thing.osirixplugin): one this Mac can load before one it cannot (its
                 // signature and its files, as the loader checks them before opening a
-                // bundle), then the higher version, whatever the order the folder lists
-                // them in and whatever their extensions (SameNamePlugins). The others
+                // bundle), then a port to the current API before the plugin it was made
+                // from, then the higher version, whatever the order the folder lists
+                // them in (SameNamePlugins). The others
                 // are set aside here, each with the reason and both versions; one set
                 // aside because it cannot load keeps the state and reason the loader
                 // would have recorded for it, and says which one loads instead.
@@ -1100,10 +1151,14 @@ public final class PluginManager: NSObject {
                     let requirements = PluginAdmission.kind(of: path) == .formerAPI ? (declaration?.requirements ?? []) : []
                     return LegacyPluginDeclaration.Pending(path: path, name: name, requirements: requirements)
                 }
-                let (order, unmet) = LegacyPluginDeclaration.loadOrder(pending)
+                let (order, unmet, cycles) = LegacyPluginDeclaration.loadOrder(pending)
                 for (plugin, requirement) in unmet {
                     // It still loads: it may only fail where it uses the other plugin.
                     NSLog("Warning: plugin requirement %@ not available for %@", requirement as NSString, plugin as NSString)
+                }
+                for cycle in cycles {
+                    let files = (cycle + cycle.prefix(1)).map { ($0.path as NSString).lastPathComponent }
+                    NSLog("Warning: plugins require each other, so one loads before a plugin it requires: %@", files.joined(separator: " > ") as NSString)
                 }
                 for plugin in order {
                     PluginManager.loadPlugin(atPath: plugin.path)
@@ -1250,14 +1305,28 @@ public final class PluginManager: NSObject {
     @discardableResult
     public class func movePlugin(fromPath sourcePath: String!, toPath destinationPath: String!) -> Bool {
         #if !MACAPPSTORE
-        if ObjC.isEqualToString(sourcePath, destinationPath) { return true }
+        guard let sourcePath, let destinationPath, !sourcePath.isEmpty, !destinationPath.isEmpty else { return false }
+        // The entry itself matters. A broken symbolic link still occupies a name.
+        func exists(_ path: String) -> Bool {
+            (try? FileManager.default.attributesOfItem(atPath: path)) != nil
+        }
+        guard exists(sourcePath) else { return false }
+        if sourcePath == destinationPath { return true }
+        func collision() -> Bool {
+            guard exists(destinationPath) else { return false }
+            let error = CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: destinationPath])
+            HorosAlertPanel.runCritical(title: NSLocalizedString("Plugin", comment: ""), message: error.localizedDescription,
+                                        defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            return true
+        }
+        guard !collision() else { return false }
 
         // The plugins folders of all users, under /Library, do not exist until a
         // plugin goes there, and the user cannot make them: the move then
         // makes them with its own authorization.
-        let destinationDirectory = (destinationPath as NSString?)?.deletingLastPathComponent
+        let destinationDirectory = (destinationPath as NSString).deletingLastPathComponent
         var directoryNeedsPrivilege = false
-        if let destinationDirectory, !FileManager.default.fileExists(atPath: destinationDirectory) {
+        if !FileManager.default.fileExists(atPath: destinationDirectory) {
             directoryNeedsPrivilege = (try? FileManager.default.createDirectory(atPath: destinationDirectory, withIntermediateDirectories: true, attributes: nil)) == nil
         }
 
@@ -1266,44 +1335,48 @@ public final class PluginManager: NSObject {
         // in the user's own plugins folder. Only a folder the user
         // cannot write, such as /Library's, goes through the authorization.
         let manager = FileManager.default
-        let sourceDirectory = (sourcePath as NSString?)?.deletingLastPathComponent ?? ""
+        let sourceDirectory = (sourcePath as NSString).deletingLastPathComponent
         var moved = false
-        if let sourcePath = sourcePath, let destinationPath = destinationPath,
-           manager.isWritableFile(atPath: sourceDirectory),
-           manager.isWritableFile(atPath: destinationDirectory ?? "") {
-            // mv -f replaced an existing destination; so does this.
-            if manager.fileExists(atPath: destinationPath) {
-                try? manager.removeItem(atPath: destinationPath)
+        if manager.isWritableFile(atPath: sourceDirectory), manager.isWritableFile(atPath: destinationDirectory) {
+            // Reserve the new name as part of the rename. Only an explicit
+            // update may replace an installation, through the atomic installer.
+            moved = renamex_np(sourcePath, destinationPath, UInt32(RENAME_EXCL)) == 0
+            if !moved && errno == EXDEV {
+                moved = (try? manager.moveItem(atPath: sourcePath, toPath: destinationPath)) != nil
             }
-            moved = (try? manager.moveItem(atPath: sourcePath, toPath: destinationPath)) != nil
         }
 
         if !moved {
+            guard !collision() else { return false }
             let authentication = PluginManager.authentication()
-            if directoryNeedsPrivilege, let destinationDirectory {
+            if directoryNeedsPrivilege {
                 // Both rights at once, so that one password makes the folder
                 // and moves the plugin.
                 _ = authentication?.authenticate(["/bin/mkdir", "/bin/mv"])
                 _ = authentication?.executeCommand("/bin/mkdir", withArgs: ["-p", destinationDirectory])
             }
 
-            let args = NSMutableArray()
-            args.add("-f")
-            ObjC.add(args, sourcePath)
-            ObjC.add(args, destinationPath)
-
-            _ = authentication?.executeCommand("/bin/mv", withArgs: args as? [Any])
+            // With the parent as the target, a package created while the
+            // password panel is open cannot become a directory to move into.
+            // If mkdir was refused, mv would instead rename the package to
+            // the folder's name. Check the actual directory after authorization.
+            var directory: ObjCBool = false
+            if manager.fileExists(atPath: destinationDirectory, isDirectory: &directory), directory.boolValue {
+                let sameName = (sourcePath as NSString).lastPathComponent == (destinationPath as NSString).lastPathComponent
+                let target = sameName ? destinationDirectory : destinationPath
+                _ = authentication?.executeCommand("/bin/mv", withArgs: ["-n", sourcePath, target])
+            }
         }
 
         // A copy is not a successful move: it can leave a disabled plugin active.
         // The authorization helper does not reliably report the child exit status.
-        if FileManager.default.fileExists(atPath: sourcePath) ||
-            FileManager.default.fileExists(atPath: destinationPath) == false {
+        let succeeded = !exists(sourcePath) && exists(destinationPath)
+        if !succeeded {
             HorosAlertPanel.runCritical(title: NSLocalizedString("Plugin", comment: ""),
                                         message: NSLocalizedString("The plugin could not be moved. Its activation or location change was not completed. Check folder permissions and try again.", comment: ""),
                                         defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
         }
-        return !FileManager.default.fileExists(atPath: sourcePath) && FileManager.default.fileExists(atPath: destinationPath)
+        return succeeded
         #else
         return false
         #endif
@@ -1331,114 +1404,99 @@ public final class PluginManager: NSObject {
     /// Puts the bundle at `source` in the place of the installed plugin at
     /// `installed`, under the name it is installed with, as an update does:
     /// the candidate is checked first, the swap is atomic, and the copy it
-    /// replaces is kept until the new one has loaded once.
+    /// replaces is kept until the new one has loaded once. In the folder of all
+    /// users it asks for the administrator's password (PluginFolderChange).
+    ///
+    /// A bundle of another format is refused, and nothing changes: under the
+    /// installed name it would go to the loader of the other format, which
+    /// refuses it, and neither plugin would load.
     class func replaceInstalledPlugin(at installed: URL, with source: URL) throws {
         #if !MACAPPSTORE
-        var error: NSError?
-        guard PluginManagerCAPIInstallPlugin(source.path, installed.path, &error) else {
-            throw error ?? CocoaError(.fileWriteUnknown)
+        guard PluginAdmission.kind(of: source.path) == PluginAdmission.kind(of: installed.path) else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: String(
+                format: NSLocalizedString("%1$@ is a plugin of another format than %2$@ and cannot take its place.", comment: "The bundle to install and the installed one"),
+                source.lastPathComponent, installed.lastPathComponent)])
         }
+        try PluginManager.folderChange().publish(source, at: installed)
         #endif
     }
+
+    #if !MACAPPSTORE
+    /// What installs a plugin in a plugins folder and deletes one from it, with
+    /// the password in a folder the user cannot write.
+    private class func folderChange() -> PluginFolderChange {
+        let authentication = PluginManager.authentication()
+        return PluginFolderChange(
+            authorize: { authentication?.authenticate($0) == true },
+            run: { _ = authentication?.executeCommand($0, withArgs: $1) },
+            publishing: { source, destination in
+                var error: NSError?
+                guard PluginManagerCAPIInstallPlugin(source.path, destination.path, &error) else {
+                    throw error ?? CocoaError(.fileWriteUnknown)
+                }
+            },
+            // The system's Trash never overwrites: a forced move to ~/.Trash could replace another copy.
+            trashing: { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) })
+    }
+
+    /// The manager sends the entry path from the table. For a name from the
+    /// SDK, refuse to guess which copy the caller meant.
+    private class func pluginToManage(_ identifier: String?, in folders: [String]) -> String? {
+        guard let identifier else { return nil }
+        let matches = PluginAdmission.managementPaths(matching: identifier, in: folders)
+        if matches.count > 1 {
+            onMainRunLoopSync {
+                _ = HorosAlertPanel.runCritical(title: NSLocalizedString("Plugin", comment: ""),
+                                                message: NSLocalizedString("Multiple installations of this plugin exist. Resolve the duplicates in Plugins Manager before updating. No installation was changed.", comment: ""),
+                                                defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            }
+            return nil
+        }
+        return matches.first
+    }
+
+    private class func setActive(_ active: Bool, plugin identifier: String?) {
+        let sources = (active ? inactiveDirectories() : activeDirectories()) as? [String] ?? []
+        let destinations = (active ? activeDirectories() : inactiveDirectories()) as? [String] ?? []
+        guard let path = pluginToManage(identifier, in: sources),
+              let index = sources.firstIndex(where: { ($0 as NSString).appendingPathComponent((path as NSString).lastPathComponent) == path }),
+              destinations.indices.contains(index) else { return }
+        let destination = (destinations[index] as NSString).appendingPathComponent((path as NSString).lastPathComponent)
+        if movePlugin(fromPath: path, toPath: destination) {
+            askForRestartAfterPluginChanges()
+        }
+    }
+    #endif
 
     @objc(activatePluginWithName:)
     public class func activatePlugin(withName pluginName: String!) {
         #if !MACAPPSTORE
-        let activePaths = PluginManager.activeDirectories() ?? []
-        let inactivePaths = PluginManager.inactiveDirectories() ?? []
-
-        var activePathEnum = activePaths.makeIterator()
-
-        for inactivePath in inactivePaths {
-            let activePath = activePathEnum.next()
-            for name in (try? FileManager.default.contentsOfDirectory(atPath: inactivePath as! String)) ?? [] where PluginManager.mayManagePlugin(inFolder: inactivePath, named: name) {
-                if ((name as NSString).deletingPathExtension as NSString).isEqual(to: pluginName ?? "") && pluginName != nil {
-                    let sourcePath = ObjC.format("%@/%@", inactivePath, name)
-                    let destinationPath = ObjC.format("%@/%@", activePath, name)
-                    PluginManager.movePlugin(fromPath: sourcePath, toPath: destinationPath)
-                }
-            }
-        }
-
-        PluginManager.askForRestart(title: NSLocalizedString("Plugins", comment: ""), message: NSLocalizedString("Restart IsiX DICOM Viewer to apply the changes to the plugins.", comment: ""))
+        setActive(true, plugin: pluginName)
         #endif
     }
 
     @objc(deactivatePluginWithName:)
     public class func deactivatePlugin(withName pluginName: String!) {
         #if !MACAPPSTORE
-        //    [PluginManager unloadPluginWithName: pluginName];
-
-        let activePaths = PluginManager.activeDirectories() ?? []
-        let inactivePaths = PluginManager.inactiveDirectories() ?? []
-
-        var inactivePathEnum = inactivePaths.makeIterator()
-
-        for activePath in activePaths {
-            let inactivePath = inactivePathEnum.next() as? String
-            for name in (try? FileManager.default.contentsOfDirectory(atPath: activePath as! String)) ?? [] where PluginManager.mayManagePlugin(inFolder: activePath, named: name) {
-                if ((name as NSString).deletingPathExtension as NSString).isEqual(to: pluginName ?? "") && pluginName != nil {
-                    var isDir: ObjCBool = true
-                    if !FileManager.default.fileExists(atPath: inactivePath ?? "", isDirectory: &isDir) && isDir.boolValue {
-                        PluginManager.createDirectory(inactivePath)
-                    }
-                    //	[[NSFileManager defaultManager] createDirectoryAtPath:inactivePath attributes:nil];
-                    let sourcePath = ObjC.format("%@/%@", activePath, name)
-                    let destinationPath = ObjC.format("%@/%@", inactivePath, name)
-                    PluginManager.movePlugin(fromPath: sourcePath, toPath: destinationPath)
-                }
-            }
-        }
-
-        PluginManager.askForRestart(title: NSLocalizedString("Plugins", comment: ""), message: NSLocalizedString("Restart IsiX DICOM Viewer to apply the changes to the plugins.", comment: ""))
+        setActive(false, plugin: pluginName)
         #endif
     }
 
     @objc(changeAvailabilityOfPluginWithName:to:)
     public class func changeAvailabilityOfPlugin(withName pluginName: String!, to availability: String!) {
         #if !MACAPPSTORE
-        let availabilities = PluginManager.availabilities()!
-
-        let paths = NSMutableArray()
-        paths.addObjects(from: PluginManager.activeDirectories())
-        paths.addObjects(from: PluginManager.inactiveDirectories())
-
-        var completePluginPath: String? = nil
-        var found = false
-
-        for path in paths {
-            if found { break }
-            for name in (try? FileManager.default.contentsOfDirectory(atPath: path as! String)) ?? [] where PluginManager.mayManagePlugin(inFolder: path, named: name) {
-                if found { break }
-                if ((name as NSString).deletingPathExtension as NSString).isEqual(to: pluginName ?? "") && pluginName != nil {
-                    completePluginPath = ObjC.format("%@/%@", path, name)
-                    found = true
-                }
-            }
+        let active = activeDirectories() as? [String] ?? []
+        let inactive = inactiveDirectories() as? [String] ?? []
+        // The application itself is never a destination for a plugin.
+        guard let availability, let index = (offeredAvailabilities() as? [String])?.firstIndex(of: availability),
+              let path = pluginToManage(pluginName, in: active + inactive) else { return }
+        let isActive = active.contains { ($0 as NSString).appendingPathComponent((path as NSString).lastPathComponent) == path }
+        let folders = isActive ? active : inactive
+        guard folders.indices.contains(index) else { return }
+        let destination = (folders[index] as NSString).appendingPathComponent((path as NSString).lastPathComponent)
+        if path != destination, movePlugin(fromPath: path, toPath: destination) {
+            askForRestartAfterPluginChanges()
         }
-
-        guard completePluginPath != nil else { return }
-        let directory = (completePluginPath as NSString?)?.deletingLastPathComponent
-        let newDirectory = NSMutableString(string: "")
-
-        if (availability as AnyObject?)?.isEqual(to: availabilities[0]) == true {
-            newDirectory.setString(PluginManager.userActivePluginsDirectoryPath())
-        } else if availabilities.count > 1 && (availability as AnyObject?)?.isEqual(to: availabilities[1]) == true {
-            newDirectory.setString(PluginManager.systemActivePluginsDirectoryPath())
-        } else {
-            // The application itself is no longer a place to put a plugin: it
-            // is lost when the application is replaced, and it breaks the seal
-            // of the signature. Nor is an availability nobody offers.
-            NSLog("Plugin %@ was not moved: %@ is not an availability a plugin can be given", ObjC.arg(pluginName), ObjC.arg(availability))
-            return
-        }
-        newDirectory.setString(newDirectory.deletingLastPathComponent) // remove /Plugins/
-        newDirectory.setString(ObjC.appendingPathComponent(newDirectory, (directory as NSString?)?.lastPathComponent) ?? "") // add /Plugins/ or /Plugins (off)/
-
-        let newPluginPath = NSMutableString(string: "")
-        newPluginPath.setString(ObjC.appendingPathComponent(newDirectory, (completePluginPath as NSString?)?.lastPathComponent) ?? "")
-
-        PluginManager.movePlugin(fromPath: completePluginPath, toPath: newPluginPath as String)
         #endif
     }
 
@@ -1464,6 +1522,28 @@ public final class PluginManager: NSObject {
     @objc(installPluginFromPath:)
     public class func installPlugin(fromPath path: String!) {
         #if !MACAPPSTORE
+        _ = PluginManager.installPlugin(at: path)
+        #endif
+    }
+
+    #if !MACAPPSTORE
+    /// Where a plugin was installed, for whoever installs it to load it now or
+    /// ask for a restart.
+    struct Installation {
+        /// Its entry in a plugins folder.
+        let path: String
+        /// Whether that is a folder of plugins that load.
+        let isActive: Bool
+        /// Whether it loads at the next launch only: this session has a plugin
+        /// of its name, the one it replaced or one deleted meanwhile, and what
+        /// is loaded stays until the application quits.
+        let needsRestart: Bool
+    }
+
+    /// Installs the bundle at `path`, in the place of the plugin of its name if
+    /// there is one, and loads nothing. Answers nil when it was not installed,
+    /// after an alert that says why.
+    class func installPlugin(at path: String!) -> Installation? {
         // Validate the candidate before touching an existing installation, by
         // the rules of the loader its format goes to, whatever the entry that
         // brought it.
@@ -1471,14 +1551,14 @@ public final class PluginManager: NSObject {
             HorosAlertPanel.runCritical(title: NSLocalizedString("Plugin", comment: ""),
                                         message: ObjC.format(NSLocalizedString("The plugin cannot be installed. The existing installation was preserved. %@", comment: ""), refusal),
                                         defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-            return
+            return nil
         }
         let archReason = HorosArchitectureAudit.pluginDiagnosis(at: path)
         if let archReason = archReason, !archReason.isEmpty {
             HorosAlertPanel.runCritical(title: NSLocalizedString("Plugin", comment: ""),
                                         message: ObjC.format(NSLocalizedString("The plugin cannot be installed. The existing installation was preserved. %@", comment: ""), archReason),
                                         defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-            return
+            return nil
         }
         let candidate = Bundle(path: path)
         var candidateError: NSError? = nil
@@ -1488,7 +1568,7 @@ public final class PluginManager: NSObject {
                                         message: ObjC.format(NSLocalizedString("The plugin cannot be installed. The existing installation was preserved. %@", comment: ""),
                                                              candidateError?.localizedDescription ?? NSLocalizedString("Check the plugin bundle, architecture and signature.", comment: "")),
                                         defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-            return
+            return nil
         }
 
         // move the plugin package into the plugins (active) directory
@@ -1501,9 +1581,11 @@ public final class PluginManager: NSObject {
         let pluginBundleName = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
 
         var matchingInstallations = 0
+        var installedEntry: String?
         for case let plug as NSDictionary in PluginManager.pluginsList() ?? [] {
-            if ObjC.isEqualToString(pluginBundleName, plug.object(forKey: "name") as? String) {
+            if let entry = plug.object(forKey: "entryPath") as? String, SameNamePlugins.nameKey(entry) == SameNamePlugins.nameKey(path) {
                 matchingInstallations += 1
+                installedEntry = entry
                 ObjC.set(availabilities, plug.object(forKey: "availability"), path)
                 ObjC.set(active, plug.object(forKey: "active"), path)
             }
@@ -1513,7 +1595,7 @@ public final class PluginManager: NSObject {
             HorosAlertPanel.runCritical(title: NSLocalizedString("Plugin", comment: ""),
                                         message: NSLocalizedString("Multiple installations of this plugin exist. Resolve the duplicates in Plugins Manager before updating. No installation was changed.", comment: ""),
                                         defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-            return
+            return nil
         }
 
         let availability = availabilities.object(forKey: path as Any)
@@ -1560,14 +1642,50 @@ public final class PluginManager: NSObject {
             }
         }
 
-        var installError: NSError? = nil
-        if !PluginManagerCAPIInstallPlugin(path, destinationPath, &installError) {
-            HorosAlertPanel.runCritical(title: NSLocalizedString("Plugin", comment: ""),
-                                        message: ObjC.format(NSLocalizedString("The plugin update could not be completed. The existing installation was preserved. Check destination permissions and available space. %@", comment: ""), installError?.localizedDescription ?? ""),
+        guard let destinationPath else { return nil }
+        do {
+            try PluginManager.folderChange().publish(URL(fileURLWithPath: path), at: URL(fileURLWithPath: destinationPath))
+        } catch {
+            // The change of a folder that needs the password says itself what became of the plugin.
+            let message = error is PluginFolderChange.Failure ? error.localizedDescription
+                : ObjC.format(NSLocalizedString("The plugin update could not be completed. The existing installation was preserved. Check destination permissions and available space. %@", comment: ""), error.localizedDescription)
+            HorosAlertPanel.runCritical(title: NSLocalizedString("Plugin", comment: ""), message: message,
                                         defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            return nil
         }
-        #endif
+
+        // A port to the current API has its own extension, so it went in beside
+        // the plugin it was made from and not over it. Now that it is there, the
+        // former one goes to the Trash: with both, one would be set aside, with
+        // an alert, at every launch.
+        if let installedEntry, PluginAdmission.kind(of: installedEntry) != PluginAdmission.kind(of: path) {
+            do {
+                try PluginManager.folderChange().moveToTrash(URL(fileURLWithPath: installedEntry))
+            } catch {
+                NSLog("Plugin %@ installed; the former one could not go to the Trash: %@", destinationPath as NSString, error.localizedDescription as NSString)
+                var message = error.localizedDescription
+                if FileManager.default.fileExists(atPath: installedEntry) {
+                    message = String(format: NSLocalizedString("%1$@ was installed, but the plugin it replaces could not be moved to the Trash, and both are now installed. Delete the former one, %2$@.", comment: "The plugin installed, and the path of the one it replaces"),
+                                     (destinationPath as NSString).lastPathComponent, installedEntry) + "\n\n" + message
+                }
+                HorosAlertPanel.runCritical(title: NSLocalizedString("Plugin", comment: ""), message: message,
+                                            defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            }
+        }
+
+        let isKnown = (Registry.pluginsNames?.allKeys ?? []).contains {
+            ($0 as? String).map { SameNamePlugins.nameKey($0 + ".isixplugin") } == SameNamePlugins.nameKey(path)
+        }
+        let needsRestart = isActive && (installedEntry != nil || isKnown)
+        if needsRestart {
+            // The list reads the version from the folder: without this the row would
+            // say that the new version is loaded, while the former one runs.
+            PluginManagerCAPIRecordLoad((destinationPath as NSString).resolvingAlias(), NSLocalizedString("Not loaded", comment: ""),
+                                        NSLocalizedString("This version was installed while IsiX DICOM Viewer was open. Restart IsiX DICOM Viewer to load it; until then, the version that was loaded, if any, stays in use.", comment: ""))
+        }
+        return Installation(path: destinationPath, isActive: isActive, needsRestart: needsRestart)
     }
+    #endif
 
     // MARK: Deletion
 
@@ -1583,66 +1701,53 @@ public final class PluginManager: NSObject {
         #if MACAPPSTORE
         return nil
         #else
-        let pluginName = (pluginName as NSString?)?.deletingPathExtension
-
-        // First unload the plugin, if currently running
-        //    [PluginManager unloadPluginWithName: pluginName];
-
-        let pluginsPaths = NSMutableArray(array: PluginManager.activeDirectories())
-        pluginsPaths.addObjects(from: PluginManager.inactiveDirectories())
-
-        var returnPath: String? = nil
-
-        var directory: String? = nil
-        let availabilities = PluginManager.availabilities()!
-        if ObjC.isEqualToString(availability, availabilities[0] as? String) {
-            if isActive {
-                directory = PluginManager.userActivePluginsDirectoryPath()
-            } else {
-                directory = PluginManager.userInactivePluginsDirectoryPath()
-            }
-        } else if availabilities.count > 1 && ObjC.isEqualToString(availability, availabilities[1] as? String) {
-            if isActive {
-                directory = PluginManager.systemActivePluginsDirectoryPath()
-            } else {
-                directory = PluginManager.systemInactivePluginsDirectoryPath()
-            }
-        } else if availabilities.count > 2 && ObjC.isEqualToString(availability, availabilities[2] as? String) {
-            if isActive {
-                directory = PluginManager.appActivePluginsDirectoryPath()
-            } else {
-                directory = PluginManager.appInactivePluginsDirectoryPath()
-            }
+        let active = activeDirectories() as? [String] ?? []
+        let inactive = inactiveDirectories() as? [String] ?? []
+        let folders: [String]
+        if let availability {
+            let paths = isActive ? active : inactive
+            guard let index = (availabilities() as? [String])?.firstIndex(of: availability),
+                  paths.indices.contains(index) else { return nil }
+            folders = [paths[index]]
+        } else {
+            folders = active + inactive
         }
 
-        for path in pluginsPaths {
-            for name in (try? FileManager.default.contentsOfDirectory(atPath: path as! String)) ?? [] where PluginManager.mayManagePlugin(inFolder: path, named: name) {
-                if ObjC.isEqualToString((name as NSString).deletingPathExtension, (pluginName as NSString?)?.deletingPathExtension) &&
-                    (directory == nil || (directory! as NSString).isEqual(to: path)) {
-                    let pluginURL = URL(fileURLWithPath: path as! String, isDirectory: true).appendingPathComponent(name)
-                    do {
-                        try FileManager.default.trashItem(at: pluginURL, resultingItemURL: nil)
-                        returnPath = path as? String
-                    } catch {
-                        // Keep the plugin in place on failure. A forced move to
-                        // ~/.Trash could overwrite another plugin of this name.
-                        NSLog("Unable to move plugin to Trash: %@", error.localizedDescription)
-                        // From the main run loop: the main queue goes on while it is open.
-                        onMainRunLoopSync {
-                            _ = HorosAlertPanel.runCritical(title: NSLocalizedString("Plugins", comment: ""), message: error.localizedDescription, defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-                        }
-                    }
-                }
+        guard let path = pluginToManage(pluginName, in: folders) else { return nil }
+        let pluginURL = URL(fileURLWithPath: path)
+        let identifier = DeletedPlugins.identifier(ofBundleAt: pluginURL)
+        do {
+            try PluginManager.folderChange().moveToTrash(pluginURL)
+        } catch {
+            NSLog("Unable to move plugin to Trash: %@", error.localizedDescription)
+            onMainRunLoopSync {
+                _ = HorosAlertPanel.runCritical(title: NSLocalizedString("Plugins", comment: ""), message: error.localizedDescription,
+                                                defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
             }
+            return nil
         }
-
-        if returnPath != nil {
-            PluginManager.askForRestart(title: NSLocalizedString("Plugins", comment: ""), message: NSLocalizedString("Restart IsiX DICOM Viewer to apply the changes to the plugins.", comment: ""))
-        }
-
-        return returnPath
+        PluginManager.noteDeletion(ofPluginAt: path, identifier: identifier)
+        askForRestartAfterPluginChanges()
+        return (path as NSString).deletingLastPathComponent
         #endif
     }
+
+    #if !MACAPPSTORE
+    /// Keeps that the plugin that was at `path` is gone, when it is the one this
+    /// session took, from that folder or, disabled or moved since, from another:
+    /// while the one it took is still in its folder, this was a second copy, which
+    /// has no code in memory.
+    private class func noteDeletion(ofPluginAt path: String, identifier: String?) {
+        let name = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
+        guard let folder = Registry.pluginsNames?.object(forKey: name) as? String else { return }
+        let taken = URL(fileURLWithPath: folder).resolvingSymlinksInPath()
+        if taken != URL(fileURLWithPath: path).deletingLastPathComponent().resolvingSymlinksInPath() {
+            let left = (try? FileManager.default.contentsOfDirectory(atPath: taken.path)) ?? []
+            guard !left.contains(where: { PluginAdmission.isManaged($0) && ($0 as NSString).deletingPathExtension == name }) else { return }
+        }
+        PluginSession.deletedPlugins.withLock { $0.add(path: path, identifier: identifier) }
+    }
+    #endif
 
     // MARK: plugins
 
@@ -1678,7 +1783,8 @@ public final class PluginManager: NSObject {
             for name in (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? [] {
                 let pathExtension = (name as NSString).pathExtension as NSString
                 if PluginAdmission.isPluginBundle(name) {
-                    let pluginPath = ((path as NSString).appendingPathComponent(name) as NSString).resolvingAlias() as String
+                    let entryPath = (path as NSString).appendingPathComponent(name)
+                    let pluginPath = (entryPath as NSString).resolvingAlias() as String
 
                     let pluginDescription = NSMutableDictionary(capacity: 3)
                     pluginDescription.setObject((name as NSString).deletingPathExtension, forKey: "name" as NSString)
@@ -1687,6 +1793,8 @@ public final class PluginManager: NSObject {
                     pluginDescription.setObject(NSNumber(value: allUsers), forKey: "allUsers" as NSString)
                     ObjC.set(pluginDescription, availability, "availability")
                     pluginDescription.setObject(pluginPath, forKey: "path" as NSString)
+                    // Inspect the target, but move or remove the entry the user selected.
+                    pluginDescription.setObject(entryPath, forKey: "entryPath" as NSString)
 
                     if pathExtension.isEqual(to: "osirixplugin") {
                         ObjC.set(pluginDescription, NSImage(named: "osirixplugin"), "typeIcon")
@@ -1699,23 +1807,8 @@ public final class PluginManager: NSObject {
                     ////////////////////////////////////
 
                     // taking the "version" through NSBundle is a BAD idea: Cocoa keeps the NSBundle in cache... thus for a same path you'll always have the same version
-                    let bundleURL = NSURL(fileURLWithPath: pluginPath)
-                    let bundleInfoDict = CFBundleCopyInfoDictionaryInDirectory(bundleURL as CFURL) as NSDictionary?
-
-                    //////////////
-
-                    var versionString: Any? = nil
-
-                    if let bundleInfoDict = bundleInfoDict {
-                        // A version 1 plugin is known by CFBundleShortVersionString, as its manifest,
-                        // the log and the store's switches name it; a plugin of the former API by
-                        // CFBundleVersion, as its loader and its catalog did.
-                        let keys = (pluginPath as NSString).pathExtension == PluginContract.bundleExtension
-                            ? ["CFBundleShortVersionString", "CFBundleVersion"] : ["CFBundleVersion", "CFBundleShortVersionString"]
-                        versionString = keys.lazy.compactMap { bundleInfoDict.object(forKey: $0) }.first
-                    }
-
-                    let pluginVersion: Any = versionString ?? ""
+                    // The version the loader and the copy compare, by the format of the bundle.
+                    let pluginVersion = PluginBundleVersion.declared(byBundleAt: URL(fileURLWithPath: pluginPath)) ?? ""
 
                     pluginDescription.setObject(pluginVersion, forKey: "version" as NSString)
 

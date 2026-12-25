@@ -20,8 +20,19 @@ StudyViewerClosingTests in IsiXImaging). Checked here:
 * the commands: each is implemented under its selector and validated so that
   it is enabled only with a viewer to act on; the duplicate copies the ROIs,
   the volume lengths and the window over -copyViewerWindow's copy of the
-  pixels, and the closing asks the module rule which windows go and takes the
+  pixels, which stays marked as post-processed when the original is: its
+  slices are not those of the files they are named after, so a revert, a change
+  of the overlays or a key image must be refused as in the original; a ROI
+  drawn in the duplicate is saved with the image of its file, since the copies
+  of the original's slices keep what each is of (a copy of a volume alone, and a
+  reslice, save none), and is compared with what the original saved first
+  (test-dicom-tag-sorting.py saves and reads them in both orders); and the
+  closing asks the module rule which windows go and takes the
   3D and 4D windows in;
+* the active viewer: each 3D window of the app answers -viewer with the 2D
+  viewer it was opened from, the orthogonal PET-CT and the Endoscopy included
+  (the base class answers nil, and the menu commands it passes on went
+  nowhere), and a 3D window that knows none is not taken for the front viewer;
 * the commands live in types of their own, not in the hub classes
   (ViewerController, AppController), and both files are built into the app.
 """
@@ -138,14 +149,37 @@ for source, needle, what in (
         (commands, '@objc(duplicateSeriesInNewViewer:)', 'Duplicate Series is not implemented under its selector'),
         (commands, '@objc(closeViewersOfThisStudy:)', 'Close Viewers of This Study is not implemented under its selector'),
         (commands, 'StudyViewerClosing.windowsToClose(', 'the closing does not ask the module rule'),
-        (commands, 'controller is Window3DController', 'the closing leaves the 3D and 4D windows out'),
+        (commands, 'controller as? Window3DController', 'the closing leaves the 3D and 4D windows out'),
         (duplicate, 'horosDuplicatedViewerWindow()', 'the duplicate does not copy the pixels as -copyViewerWindow does'),
+        (duplicate, 'Self.keepMeasurements(of: source.horos_pixArray(movie), in: copy.horos_pixArray(movie))',
+         'the duplicate does not keep what the file says its pixels measure'),
         (duplicate, 'ROISliceListCopy.copy(', 'the duplicate does not copy the ROIs one per ROI'),
         (duplicate, 'restoreVolumeLengthSnapshot(', 'the duplicate does not take the volume lengths'),
+        (duplicate, 'copy.horos_generated = original.horos_generated',
+         'the slices of the duplicate are taken for reslices: a ROI drawn in it is never saved'),
+        (duplicate, 'own.replaceObject(at: index, with: read.object(at: index))',
+         'the duplicate does not know the ROIs that were saved already'),
         (duplicate, 'setWLWW(level, width)', 'the duplicate does not take the window level'),
 ):
     if needle not in source:
         failures.append(what)
+
+# What the original has is saved before it is copied.
+saved = duplicate.find('source.saveROI(movie)')
+if not 0 <= saved < min(duplicate.index('volumeLengthSnapshots()\n'), duplicate.index('source.horosDuplicatedViewerWindow()')):
+    failures.append('the ROIs of the original are not saved before the duplicate copies them')
+# Only Duplicate Series: a volume copied for a plugin or a result holds other values.
+if 'horos_generated' in source_text('ViewerController+VolumeData'):
+    failures.append('the copy of a volume says its slices are those of the files')
+
+# -copyViewerWindow's copy, for the plugins and the region growing too: marked
+# once every time point is in it, since giving a viewer a series unmarks it.
+transforms = source_text('ViewerController+SeriesTransforms')
+copied = transforms[transforms.index('func horosDuplicatedViewerWindow() -> ViewerController?'):]
+copied = copied[:copied.index('\n    }\n')]
+marked = copied.find('\n        new2DViewer?.setPostprocessed(horos_postprocessed)\n')
+if marked < 0 or marked < max(copied.rfind('addMovieSerie('), copied.rfind('newWindow(')):
+    failures.append('the copy of a post-processed series is taken for one read from its files')
 
 validate = commands[commands.index('func validateMenuItem(_ item: NSMenuItem) -> Bool'):]
 validate = validate[:validate.index('\n    }\n')]
@@ -162,6 +196,43 @@ for case, rule, what in (
     body = body[:min(end for end in (body.find('\n        case '), body.find('\n        default:'), len(body)) if end >= 0)]
     if rule not in body:
         failures.append(what)
+
+# The 2D viewer of a 3D window. Every subclass of Window3DController answers it,
+# or inherits it from one that does.
+app_swift = {path.name: path.read_text(errors='replace') for path in (root / 'Horos/Sources').glob('*.swift')}
+parents, answers = {}, {}
+for text in app_swift.values():
+    for declared in re.finditer(r'^(?:@objc\(\w+\)\s*)?(?:public |open |final |@MainActor )*class (\w+)\s*:\s*(\w+)', text, re.M):
+        name, parent = declared.groups()
+        parents[name] = parent
+        body = text[declared.end():]
+        end = body.find('\n}\n')
+        found = re.search(r'override (?:dynamic )?func viewer\(\) -> ViewerController! \{\s*(?:return )?([^\n}]+?)\s*\}', body[:end if end >= 0 else None])
+        if found:
+            answers[name] = found.group(1)
+
+
+def ancestors(name):
+    while name in parents:
+        yield name
+        name = parents[name]
+    yield name
+
+
+windows_3d = {name for name in parents if 'Window3DController' in ancestors(parents[name])}
+for name, answer in (('OrthogonalMPRPETCTViewer', 'viewerIvar'), ('EndoscopyViewer', 'vrController?.viewer()')):
+    if answers.get(name) != answer:
+        failures.append(f'{name} answers -viewer with {answers.get(name)}, expected {answer}')
+for name in sorted(windows_3d):
+    if not any(parent in answers for parent in ancestors(name)):
+        failures.append(f'{name} does not say which 2D viewer it was opened from')
+
+active = commands[commands.index('static func activeViewer() -> ViewerController?'):]
+active = active[:active.index('\n    }\n')]
+if 'StudyViewerClosing.activeOwner(of: [NSApp.keyWindow, NSApp.mainWindow]' not in active:
+    failures.append('the active viewer is not the one the module rule gives for the key and the main window')
+if 'return .window3D(' not in commands:
+    failures.append('a 3D window without a 2D viewer is taken for any other window')
 
 for name, source in (('ViewerStudyCommands', commands), ('ViewerSeriesDuplicate', duplicate)):
     if re.search(r'^\s*(?:public |internal |private |fileprivate )?extension (ViewerController|AppController)\b', source, re.M):

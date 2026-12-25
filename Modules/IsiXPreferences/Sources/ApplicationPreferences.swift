@@ -73,6 +73,10 @@ public enum ApplicationPreferences {
     public static let encryptsBurnedMedia = PreferenceKey<Bool>("EncryptCD")
     /// The export to a folder packs its folders into a ZIP archive protected by the export's password.
     public static let encryptsExport = PreferenceKey<Bool>("encryptForExport")
+    /// The password of a ZIP file made by the e-mail, the export or a burn encrypts it with AES-256
+    /// instead of the old cipher of the format, which macOS' own unzip opens. The last choice made
+    /// in the sheets that ask for the password.
+    public static let strongZIPEncryption = PreferenceKey<Bool>("StrongZIPEncryption")
     /// The password of the archive "Send by e-mail" attaches, typed in its sheet, which binds this key.
     public static let emailZIPPassword = PreferenceKey<String?>("defaultZIPPasswordForEmail")
     /// Whether a burn that compresses writes JPEG instead of JPEG 2000.
@@ -136,7 +140,7 @@ public enum ApplicationPreferences {
         addDICOMDIRForExport, addROIsForExport, anonymizedBeforeBurning, authentication, burnDestination, burnHtml,
         burnSupplementaryFolder, burnWeasis, checkForUpdatesPlugins, checkHorosUpdates, burnCompressionMode,
         exportCompressionMode, copyReportsToMedia, dcmExportFormat, dicomEditingWarningSuppressed, exportFolderFields,
-        doNotDeleteCrashingPlugins, editingLevel, embeddedPluginsSwitchedOff, encryptsBurnedMedia, encryptsExport, emailZIPPassword, burnsJPEGInsteadOfJPEG2000,
+        doNotDeleteCrashingPlugins, editingLevel, embeddedPluginsSwitchedOff, encryptsBurnedMedia, encryptsExport, strongZIPEncryption, emailZIPPassword, burnsJPEGInsteadOfJPEG2000,
         hidesToolbarIfNotActive, lastURL, macAppStore, magneticWindows, moveToApplicationsFolderAlertSuppressed,
         animatesWindowFrames, originalSize, osiEnvironmentActivated, preferencesModificationsEnabled,
         quicktimeExportRateValue, screenCaptureSeriesName, selectedMenuAVFoundationExport, skippedUpdateBuild, startCount,

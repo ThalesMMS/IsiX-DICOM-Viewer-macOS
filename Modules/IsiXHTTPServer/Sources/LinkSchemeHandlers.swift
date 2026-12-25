@@ -40,6 +40,19 @@ public enum LinkSchemeHandlers {
             self.identifier = identifier
             self.path = path
         }
+
+        /// How the user is told of it: its name and where it is, since two
+        /// copies can have one name. The name is `displayName`, the one the
+        /// Finder shows, once somebody read it from the bundle; until then
+        /// it is the bundle's file name. Nothing is read here: the bundle may
+        /// be on a volume that does not answer, or that the system asks the
+        /// user about first.
+        public func description(displayName: String? = nil) -> String {
+            guard let path else { return identifier ?? "?" }
+            let file = (path as NSString).lastPathComponent as NSString
+            let fileName = file.pathExtension.lowercased() == "app" ? file.deletingPathExtension : file as String
+            return "\(displayName ?? fileName) (\(path))"
+        }
     }
 
     /// What the user chose to have done at launch, as the preference stores it.

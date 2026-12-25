@@ -11,6 +11,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import IsiXDatabase
 import Synchronization
 
 /// What became of an archive handed to the importer.
@@ -79,11 +80,13 @@ public final class ArchiveImportLedger: NSObject, Sendable {
     /// The number of file entries `archive` lists, directories left out; `nil`
     /// when it cannot be listed.
     static func fileEntryCount(ofArchive archive: String) -> Int? {
+        guard let literal = try? ZipLiteralPath(archive) else { return nil }
+        defer { literal.remove() }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/zipinfo")
         // One line an entry, with the system it says it was made on (-s), and
         // neither the header nor the totals (--h-t).
-        task.arguments = ["-s", "--h-t", archive]
+        task.arguments = ["-s", "--h-t", literal.path]
         let output = Pipe()
         task.standardOutput = output
         task.standardError = FileHandle.nullDevice

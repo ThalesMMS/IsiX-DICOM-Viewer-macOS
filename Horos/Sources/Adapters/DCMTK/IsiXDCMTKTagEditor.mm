@@ -52,12 +52,12 @@
 #import "IsiXDICOMFile-Swift.h"
 
 #include <dcmtk/dcmdata/dctk.h>
+#include <dcmtk/dcmdata/dcspchrs.h>
 #include <dcmtk/dcmdata/dcuid.h>
 #include <string>
 #include <vector>
 
 #include "HorosDCMTKTagEditing.h"
-#include "HorosDICOMEditingStorage.h"
 #include "HorosDCMTKSeekableInput.h"
 
 // One requested change to one element. Removing an element and emptying it are
@@ -233,8 +233,31 @@ static NSString *HorosEffectiveCharacterSet(DcmItem &dataset, NSString *inherite
     return charset ? [charset stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] : @"<invalid charset>";
 }
 
+// Whether the ASCII `text` reads as itself in a value of `vr` declaring
+// `charset`: DCMTK's own reading of it, which also refuses a declaration it
+// does not understand.
+static bool HorosReadsAsItself(const std::string &text, DcmEVR vr, NSString *charset)
+{
+    DcmSpecificCharacterSet decoder;
+    if (decoder.selectCharacterSet(charset.UTF8String, "ISO_IR 192").bad() ||
+        decoder.setConversionFlags(OFCharacterEncoding::AbortTranscodingOnIllegalSequence).bad()) return false;
+    const OFString delimiters = vr == EVR_PN ? "\\^=" :
+        (vr == EVR_ST || vr == EVR_LT || vr == EVR_UT ? "" : "\\");
+    const OFString written(text.data(), text.size());
+    OFString read;
+    return decoder.convertString(written, read, delimiters).good() && read == written;
+}
+
+// Whether the text of a value of `vr` is in the Specific Character Set.
+static bool HorosUsesCharacterSet(DcmEVR vr)
+{
+    return vr == EVR_PN || vr == EVR_LO || vr == EVR_LT ||
+        vr == EVR_SH || vr == EVR_ST || vr == EVR_UC || vr == EVR_UT || vr == EVR_UN;
+}
+
 // Foundation's single-code-page table is not an ISO 2022 DICOM encoder. Never
-// select just the first term of a declaration with code extensions. ASCII VRs
+// select just the first term of a declaration with code extensions: ASCII is
+// written there, as the anonymization does, and nothing else. ASCII VRs
 // are independent of (0008,0005); emptying/removing needs no encoder.
 static bool HorosEncodeEditValue(const std::string &utf8, DcmEVR vr, NSString *charset,
                                  std::string *encoded, std::string *reason)
@@ -248,25 +271,37 @@ static bool HorosEncodeEditValue(const std::string &utf8, DcmEVR vr, NSString *c
         return false;
     }
     NSStringEncoding encoding = NSASCIIStringEncoding;
-    const bool usesCharset = vr == EVR_PN || vr == EVR_LO || vr == EVR_LT ||
-        vr == EVR_SH || vr == EVR_ST || vr == EVR_UC || vr == EVR_UT || vr == EVR_UN;
+    const bool usesCharset = HorosUsesCharacterSet(vr);
     if (usesCharset)
     {
         NSString *normalized = [[[charset stringByReplacingOccurrencesOfString:@"_" withString:@" "]
                                  stringByReplacingOccurrencesOfString:@"-" withString:@" "] uppercaseString];
         NSArray *safe = @[@"ISO IR 6", @"ISO IR 100", @"ISO IR 101", @"ISO IR 109", @"ISO IR 110",
                           @"ISO IR 144", @"ISO IR 127", @"ISO IR 126", @"ISO IR 138", @"ISO IR 148",
-                          @"ISO IR 166", @"ISO IR 192", @"UTF 8", @"GB18030",
+                          @"ISO IR 166", @"ISO IR 192", @"UTF 8", @"GB18030", @"GBK",
                           @"WINDOWS 1250", @"WINDOWS 1251", @"WINDOWS 1252", @"WINDOWS 1253",
                           @"WINDOWS 1254", @"WINDOWS 1255", @"WINDOWS 1256", @"WINDOWS 1257", @"WINDOWS 1258",
                           @"CP1250", @"CP1251", @"CP1252", @"CP1253", @"CP1254", @"CP1255", @"CP1256", @"CP1257", @"CP1258"];
-        if ([normalized containsString:@"\\"] || [normalized containsString:@"ISO 2022"] ||
-            (normalized.length && ![safe containsObject:normalized]))
+        const bool onlyASCII = charset.length && [DCMCharacterSet writesOnlyASCIIDeclaring:charset];
+        if (onlyASCII)
+        {
+            if (![DCMCharacterSet isASCII:value inTextDeclaring:charset])
+            {
+                if (reason) *reason = std::string("only plain ASCII text can be written in effective character set ") + charset.UTF8String;
+                return false;
+            }
+            if (!HorosReadsAsItself(utf8, vr, charset))
+            {
+                if (reason) *reason = std::string("the text does not read back in effective character set ") + charset.UTF8String;
+                return false;
+            }
+        }
+        else if (normalized.length && ![safe containsObject:normalized])
         {
             if (reason) *reason = std::string("no safe text encoder for effective character set ") + charset.UTF8String;
             return false;
         }
-        if (normalized.length && ![normalized isEqualToString:@"ISO IR 6"])
+        if (!onlyASCII && normalized.length && ![normalized isEqualToString:@"ISO IR 6"])
             encoding = [DCMCharacterSet encodingForDICOMCharacterSet:charset];
     }
     NSData *bytes = [value dataUsingEncoding:encoding allowLossyConversion:NO];
@@ -287,6 +322,17 @@ static bool HorosEncodeEditValue(const std::string &utf8, DcmEVR vr, NSString *c
     return true;
 }
 
+// The VR an edited element has: its own, or the dictionary's for a new one.
+static DcmEVR HorosEditedVR(DcmItem &item, const DcmTagKey &key, bool *existed = nullptr)
+{
+    DcmElement *element = nullptr;
+    item.findAndGetElement(key, element, OFFalse);
+    if (existed) *existed = element != nullptr;
+    if (element) return element->getVR();
+    if ((key.getGroup() & 1) && key.getElement() >= 0x0010 && key.getElement() <= 0x00ff) return EVR_LO;
+    return DcmTag(key).getEVR();
+}
+
 // Resolve only existing sequence items, then encode for the destination leaf.
 // Cloning/replacing that leaf belongs to the dcmdata adapter; no dictionary
 // path creation or recursive search for the final tag is used here.
@@ -297,14 +343,9 @@ static bool HorosWriteInDataSet(DcmItem &dataset, const HorosTagEdit &edit,
     DcmItem *item = HorosDICOMEditingResolveItem(dataset, edit.path, ancestors, reason);
     if (!item) return false;
     const DcmTagKey key(edit.group, edit.element);
-    DcmElement *element = nullptr;
-    item->findAndGetElement(key, element, OFFalse);
-    if (existed) *existed = element != nullptr;
+    const DcmEVR vr = HorosEditedVR(*item, key, existed);
     if (edit.removes)
         return HorosDICOMEditingWriteElement(*item, key, true, "", !edit.path.empty(), reason);
-    DcmEVR vr = element ? element->getVR() : DcmTag(key).getEVR();
-    if (!element && (key.getGroup() & 1) && key.getElement() >= 0x0010 && key.getElement() <= 0x00ff)
-        vr = EVR_LO;
     NSString *charset = nil;
     for (DcmItem *ancestor : ancestors)
         charset = HorosEffectiveCharacterSet(*ancestor, charset);
@@ -339,7 +380,8 @@ static bool HorosDataSetTextIsASCII(DcmItem &dataset)
 // into it: nil when its own encodes them; ISO_IR 192 when it declares none (or
 // plain ASCII) and holds only ASCII text; nil and *refused when neither, as a
 // file declaring another character set would need all its text re-encoded.
-static NSString *HorosCharacterSetToDeclare(DcmItem &dataset, NSArray *values, bool *refused)
+// *reason then says which character set does not take them.
+static NSString *HorosCharacterSetToDeclare(DcmItem &dataset, NSArray *values, bool *refused, NSString **reason)
 {
     *refused = false;
     NSString *charset = HorosEffectiveCharacterSet(dataset, nil);
@@ -356,6 +398,8 @@ static NSString *HorosCharacterSetToDeclare(DcmItem &dataset, NSArray *values, b
         }
     }
     if (fits) return nil;
+    NSString *why = [NSString stringWithFormat:NSLocalizedString(@"The new text has characters that cannot be written in the character set of the DICOM files, %@.", nil),
+                     charset.length ? charset : @"ISO_IR 6"];
     DcmElement *declared = nullptr;
     if (dataset.findAndGetElement(DCM_SpecificCharacterSet, declared, OFFalse).good() && declared)
     {
@@ -363,15 +407,135 @@ static NSString *HorosCharacterSetToDeclare(DcmItem &dataset, NSArray *values, b
         declared->getOFStringArray(terms);
         NSString *name = [[NSString alloc] initWithBytes:terms.data() length:terms.size() encoding:NSASCIIStringEncoding];
         name = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        if (name.length && ![name isEqualToString:@"ISO_IR 6"]) { *refused = true; return nil; }
+        if (name.length && ![name isEqualToString:@"ISO_IR 6"]) { *refused = true; if (reason) *reason = why; return nil; }
     }
-    if (!HorosDataSetTextIsASCII(dataset)) { *refused = true; return nil; }
+    if (!HorosDataSetTextIsASCII(dataset)) { *refused = true; if (reason) *reason = why; return nil; }
     return @"ISO_IR 192";
+}
+
+// Declares the character set the texts of the edits need, where the dataset can
+// take another (HorosCharacterSetToDeclare). Edits that write the declaration
+// themselves decide it; a dataset that cannot take the texts is left as it is,
+// and refuses them one by one.
+static void HorosDeclareCharacterSetForEdits(DcmDataset &dataset, const std::vector<HorosTagEdit> &edits)
+{
+    NSMutableArray *texts = [NSMutableArray array];
+    for (const HorosTagEdit &requested : edits)
+    {
+        const DcmTagKey key(requested.group, requested.element);
+        if (requested.path.empty() && key == DCM_SpecificCharacterSet) return;
+        if (requested.removes) continue;
+        std::vector<DcmItem *> ancestors;
+        DcmItem *item = HorosDICOMEditingResolveItem(dataset, requested.path, ancestors, nullptr);
+        NSString *text = [NSString stringWithUTF8String:requested.value.c_str()];
+        if (item && text && HorosUsesCharacterSet(HorosEditedVR(*item, key))) [texts addObject:text];
+    }
+    bool refused = false;
+    NSString *declared = HorosCharacterSetToDeclare(dataset, texts, &refused, nil);
+    if (declared) dataset.putAndInsertString(DCM_SpecificCharacterSet, declared.UTF8String);
+}
+
+// The storage class a file says it is of, empty when it says none. The dataset
+// may be read up to its SOP Class UID alone.
+static std::string HorosStorageClass(DcmFileFormat &file)
+{
+    OFString storage;
+    file.getDataset()->findAndGetOFStringArray(DCM_SOPClassUID, storage, OFFalse);
+    if (storage.empty())
+    {
+        OFString metaStorage;
+        file.getMetaInfo()->findAndGetOFStringArray(DCM_MediaStorageSOPClassUID, metaStorage, OFFalse);
+        if (metaStorage == UID_MediaStorageDirectoryStorage) storage = metaStorage;
+    }
+    return std::string(storage.data(), storage.size());
+}
+
+// Whether a file is of one of the classes the application keeps (IsiXDICOMFile).
+static bool HorosIsKnownStorage(DcmFileFormat &file)
+{
+    return file.getDataset()->card() && [DCMAbstractSyntaxUID isEditableStorage:[NSString stringWithUTF8String:HorosStorageClass(file).c_str()]];
+}
+
+// The transfer syntax a file is to be written in again. Deflated input is parsed
+// from Explicit LE backing but retains the source's meta header: its declared
+// syntax is used, never a fallback.
+static E_TransferSyntax HorosDeclaredSyntax(DcmFileFormat &file)
+{
+    OFString syntaxUID;
+    file.getMetaInfo()->findAndGetOFStringArray(DCM_TransferSyntaxUID, syntaxUID, OFFalse);
+    return syntaxUID.empty() ? file.getDataset()->getOriginalXfer() : DcmXfer(syntaxUID.c_str()).getXfer();
+}
+
+// Whether every element of the dataset, at any depth, is written again as it was
+// read. DCMTK writes an element whose explicit VR it does not know with another
+// one, UN, which says less of the value than the file did.
+static bool HorosKeepsEveryElement(DcmDataset &dataset)
+{
+    // Implicit VR names none, and is written again without one.
+    if (!DcmXfer(dataset.getOriginalXfer()).isExplicitVR()) return true;
+    DcmStack stack;
+    while (dataset.nextObject(stack, OFTrue).good())
+    {
+        const DcmEVR vr = stack.top()->getVR();
+        if (vr == EVR_UNKNOWN || vr == EVR_UNKNOWN2B || vr == EVR_invalid) return false;
+    }
+    return true;
+}
+
+// Why no edit can be written into a file, which has been read whole; nil when
+// edits can be. Its transfer syntax has to be one that is written. A class the
+// application does not know, as a vendor's private one, says nothing against its
+// files: what is written is the dataset that was read, and those that are written
+// again without loss take edits too.
+static NSString *HorosStorageRefusal(DcmFileFormat &file, NSString *path)
+{
+    DcmDataset &dataset = *file.getDataset();
+    const std::string storage = HorosStorageClass(file);
+    const bool known = HorosIsKnownStorage(file);
+    if (known || (dataset.card() && !storage.empty()))
+    {
+        const E_TransferSyntax syntax = HorosDeclaredSyntax(file);
+        if (syntax == EXS_Unknown || !file.canWriteXfer(syntax))
+            return [NSString stringWithFormat:NSLocalizedString(@"%@: the original transfer syntax cannot be preserved; no edits were saved.", nil), path.lastPathComponent];
+        if (known || HorosKeepsEveryElement(dataset)) return nil;
+    }
+    return [NSString stringWithFormat:NSLocalizedString(@"%@: invalid or unsupported media storage (%s); no edits were saved.", nil), path.lastPathComponent, storage.c_str()];
 }
 
 @implementation IsiXDCMTKTagEditor
 
++ (NSDictionary<NSString *, NSString *> *)refusalsOfFiles:(NSArray<NSString *> *)dicomFiles
+{
+    NSMutableDictionary<NSString *, NSString *> *refusals = [NSMutableDictionary dictionary];
+    for (NSString *f in dicomFiles) @autoreleasepool
+    {
+        NSError *thrown = nil;
+        BOOL completed = IsiXDCMTKGuard(&thrown, "XML tag editing", [&]() -> NSError * {
+            // Read as the edit reads it, so that a file cut short is known too;
+            // large values, the pixels, stay on the disk.
+            HorosDCMTKSeekableInput input;
+            OFCondition loaded = input.load(f.fileSystemRepresentation, NSTemporaryDirectory().fileSystemRepresentation);
+            NSString *refusal = loaded.good() ? HorosStorageRefusal(input.fileFormat(), f)
+                : [NSString stringWithFormat:NSLocalizedString(@"%@: the file could not be read (%s); no edits were saved.", nil), f.lastPathComponent, loaded.text()];
+            if (refusal) refusals[f] = refusal;
+            return nil;
+        });
+        if (!completed)
+        {
+            NSString *what = thrown.userInfo[IsiXDCMTKConditionTextKey] ?: thrown.localizedDescription;
+            refusals[f] = [NSString stringWithFormat:NSLocalizedString(@"%@: the file could not be read (%s); no edits were saved.", nil), f.lastPathComponent, what.UTF8String];
+        }
+    }
+    return refusals;
+}
+
 + (BOOL)modifyFiles:(NSArray *)dicomFiles withEntries:(NSArray *)tagAndValues reasons:(NSArray **)reasons
+{
+    return [self modifyFiles:dicomFiles withEntries:tagAndValues declaresCharacterSet:NO reasons:reasons];
+}
+
++ (BOOL)modifyFiles:(NSArray *)dicomFiles withEntries:(NSArray *)tagAndValues declaresCharacterSet:(BOOL)declares
+            reasons:(NSArray **)reasons
 {
     BOOL modifySuccess = YES;
     NSUInteger savedEdits = 0, savedFiles = 0;
@@ -397,37 +561,20 @@ static NSString *HorosCharacterSetToDeclare(DcmItem &dataset, NSArray *values, b
             DcmFileFormat &file = input.fileFormat();
             DcmDataset &dataset = *file.getDataset();
             const bool hasMeta = file.getMetaInfo()->card() != 0;
-            OFString storage;
-            dataset.findAndGetOFStringArray(DCM_SOPClassUID, storage, OFFalse);
-            if (storage.empty())
+            if (NSString *refusal = HorosStorageRefusal(file, f))
             {
-                OFString metaStorage;
-                file.getMetaInfo()->findAndGetOFStringArray(DCM_MediaStorageSOPClassUID, metaStorage, OFFalse);
-                if (metaStorage == UID_MediaStorageDirectoryStorage) storage = metaStorage;
-            }
-            if (!dataset.card() || !HorosDICOMEditingSupportsStorage(storage.c_str()))
-            {
-                [refusals addObject:[NSString stringWithFormat:NSLocalizedString(@"%@: invalid or unsupported media storage (%s); no edits were saved.", nil), f.lastPathComponent, storage.c_str()]];
+                [refusals addObject:refusal];
                 modifySuccess = NO;
                 return nil;
             }
-            // Deflated input is parsed from Explicit LE backing but retains the
-            // source's meta header. Use its declared syntax, never a fallback.
-            OFString syntaxUID;
-            file.getMetaInfo()->findAndGetOFStringArray(DCM_TransferSyntaxUID, syntaxUID, OFFalse);
-            E_TransferSyntax syntax = syntaxUID.empty() ? dataset.getOriginalXfer() : DcmXfer(syntaxUID.c_str()).getXfer();
-            if (syntax == EXS_Unknown || !file.canWriteXfer(syntax))
-            {
-                [refusals addObject:[NSString stringWithFormat:NSLocalizedString(@"%@: the original transfer syntax cannot be preserved; no edits were saved.", nil), f.lastPathComponent]];
-                modifySuccess = NO;
-                return nil;
-            }
+            const E_TransferSyntax syntax = HorosDeclaredSyntax(file);
 
             NSUInteger rejected = 0;
             NSMutableArray *fileRefusals = [NSMutableArray array];
             std::vector<HorosTagEdit> edits = HorosTagEditsFromEntries(tagAndValues, &rejected, fileRefusals);
             NSUInteger changed = 0;
             bool changedClass = false, changedInstance = false;
+            if (declares) HorosDeclareCharacterSetForEdits(dataset, edits);
             for (const HorosTagEdit &edit : edits)
             {
                 std::string reason;
@@ -500,8 +647,15 @@ static NSString *HorosCharacterSetToDeclare(DcmItem &dataset, NSArray *values, b
 
 + (NSString *)characterSetToDeclareForValues:(NSArray *)values inFileAtPath:(NSString *)path refused:(BOOL *)refused
 {
+    return [self characterSetToDeclareForValues:values inFileAtPath:path refused:refused reason:NULL];
+}
+
++ (NSString *)characterSetToDeclareForValues:(NSArray *)values inFileAtPath:(NSString *)path refused:(BOOL *)refused
+                                      reason:(NSString **)reason
+{
     if (refused) *refused = NO;
-    NSString *declared = nil;
+    if (reason) *reason = nil;
+    NSString *declared = nil, *why = nil;
     BOOL read = IsiXDCMTKGuard(NULL, "HorosCharacterSetToDeclare", [&]() -> NSError * {
         DcmFileFormat file;
         if (file.loadFileUntilTag(path.fileSystemRepresentation, EXS_Unknown, EGL_noChange, DCM_MaxReadLength,
@@ -511,7 +665,7 @@ static NSString *HorosCharacterSetToDeclare(DcmItem &dataset, NSArray *values, b
             return nil;
         }
         bool refusal = false;
-        declared = HorosCharacterSetToDeclare(*file.getDataset(), values, &refusal);
+        declared = HorosCharacterSetToDeclare(*file.getDataset(), values, &refusal, &why);
         if (refused) *refused = refusal;
         return nil;
     });
@@ -521,6 +675,7 @@ static NSString *HorosCharacterSetToDeclare(DcmItem &dataset, NSArray *values, b
         if (refused) *refused = YES;
         return nil;
     }
+    if (reason) *reason = why;
     return declared;
 }
 

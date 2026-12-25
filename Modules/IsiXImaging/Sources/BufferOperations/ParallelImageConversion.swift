@@ -39,6 +39,7 @@
 
 import Accelerate
 import Foundation
+import Synchronization
 
 /// A float image converted to unsigned 16-bit integers ("FTo16U") or back
 /// ("16UToF") with vImage, in horizontal bands, one per processor, all at
@@ -96,5 +97,37 @@ public enum ParallelImageConversion {
                 unknown(index)
             }
         }
+    }
+
+    /// Writes `value + offset` of the `count` floats at `source` into `words`,
+    /// and whether "16UToF" with the offset negated and a scale of 1 gives
+    /// every float back: the whole numbers the 16 bits reach. The first one it
+    /// does not give back ends the writing, and the words are then of no use.
+    public static func writeExactWords(_ source: UnsafePointer<Float>, to words: UnsafeMutablePointer<UInt16>, count: Int,
+                                       offset: Float) -> Bool {
+        let block = 1 << 16
+        let exact = Atomic(true)
+        // Each block reads and writes values of its own.
+        nonisolated(unsafe) let base = (source: source, words: words)
+        DispatchQueue.concurrentPerform(iterations: (count + block - 1) / block) { index in
+            guard exact.load(ordering: .relaxed) else { return }
+            let from = index * block, length = min(block, count - from)
+            let values = base.source + from
+            withUnsafeTemporaryAllocation(of: Float.self, capacity: length) { back in
+                guard let given = back.baseAddress else { return }
+                var floats = vImage_Buffer(data: UnsafeMutablePointer(mutating: values), height: 1, width: vImagePixelCount(length), rowBytes: length * 4)
+                var shorts = vImage_Buffer(data: base.words + from, height: 1, width: vImagePixelCount(length), rowBytes: length * 2)
+                var again = vImage_Buffer(data: given, height: 1, width: vImagePixelCount(length), rowBytes: length * 4)
+                let flags = vImage_Flags(kvImageDoNotTile)
+                guard vImageConvert_FTo16U(&floats, &shorts, -offset, 1, flags) == kvImageNoError,
+                      vImageConvert_16UToF(&shorts, &again, -offset, 1, flags) == kvImageNoError,
+                      // The same bits, or a zero whose sign alone is lost.
+                      memcmp(values, given, length * 4) == 0 || (0..<length).allSatisfy({ values[$0] == given[$0] }) else {
+                    exact.store(false, ordering: .relaxed)
+                    return
+                }
+            }
+        }
+        return exact.load(ordering: .relaxed)
     }
 }

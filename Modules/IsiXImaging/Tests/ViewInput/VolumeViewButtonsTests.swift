@@ -65,13 +65,13 @@ import Testing
     // has stays; the rest moves the plane, as the buttons past the middle do.
     @Test func aPlaneMovesWithWhatItLacks() {
         for kept in [T.windowLevel, T.translate, T.zoom, T.rotate, T.next, T.rotate3D, T.camera3D, T.windowLevelBlended,
-                     5, 6, 9, 10, 11, 12, T.text, 14, 15, 19, 20, T.repulsor, 24, T.roiSelector] {
+                     5, 6, 9, 10, 11, 12, T.text, 14, 15, 19, 20, T.repulsor, 24, T.roiSelector, 27] {
             #expect(VolumeViewButtons.planeTool(kept, curved: false) == kept)
             #expect(VolumeViewButtons.planeTool(kept, curved: true) == kept)
         }
         // The patient crosshair, the volume's own tools, the ROIs only the 2D
         // viewer draws, and values no tool has.
-        for lacking: Int16 in [T.cross, 16, 17, 21, 26, 27, 29, 30, -1, 300] {
+        for lacking: Int16 in [T.cross, 16, 17, 21, 26, 29, 30, -1, 300] {
             #expect(VolumeViewButtons.planeTool(lacking, curved: false) == T.translate)
             #expect(VolumeViewButtons.planeTool(lacking, curved: true) == T.translate)
         }

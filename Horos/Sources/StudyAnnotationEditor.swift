@@ -97,7 +97,9 @@ import AppKit
 
     /// The image shown: [fileList[curMovieIndex] objectAtIndex: [imageView curImage]].
     private var shownImage: DicomImage? {
-        viewer.horos_fileList(at: Int(viewer.horos_curMovieIndex))?.object(at: Int(viewer.horos_imageView?.curImage ?? 0)) as? DicomImage
+        guard let files = viewer.horos_fileList(at: Int(viewer.horos_curMovieIndex)) else { return nil }
+        let index = Int(viewer.horos_imageView?.curImage ?? 0)
+        return index >= 0 && index < files.count ? files.object(at: index) as? DicomImage : nil
     }
 
     /// The comment the comment button shows: the series', or else the study's.
@@ -109,15 +111,17 @@ import AppKit
         return comment
     }
 
-    /// Writes `value` to the series or the study of the image shown, then to
+    /// Writes `value` to the series or the study of the image shown, and to
     /// the shared database the image is a row of, if any, which the browser
     /// may not show: the server's rows would otherwise keep the former value
     /// until the annotations SR reaches it. `keyPath` is the path from the
-    /// image the shared database is told.
+    /// image the shared database is told. It is told first: it reads the value
+    /// to go back to, should the server not take this one, and the setter
+    /// saves the new one with the annotations SR it writes.
     private func write(_ keyPath: String, _ value: Any?, _ set: (DicomImage?) -> Void) {
         let image = shownImage
-        set(image)
         RemoteDicomDatabase.database(of: image)?.object(image, setValue: value, forKey: keyPath)
+        set(image)
     }
 
     /// Closes the comments sheet; its tag says where the comment goes. The
@@ -138,12 +142,27 @@ import AppKit
         case nil:
             break
         }
+        showComment()
+    }
 
+    private func showComment() {
         if let comment = shownComment, comment != "" {
             viewer.horos_CommentsField?.title = comment
         } else {
             viewer.horos_CommentsField?.title = NSLocalizedString("Add a comment", comment: "")
         }
+    }
+
+    /// Shows the comment, the status and the key images as the index has them
+    /// now: a change that a shared database did not take has gone back there.
+    func showStored() {
+        guard let study = shownImage?.series?.study else { return }
+        showComment()
+        StudyStates.select(study.stateText?.intValue ?? 0, in: viewer.horos_StatusPopup)
+        viewer.adjustKeyImage()
+        viewer.keyImageActions.refreshStrip()
+        viewer.buildMatrixPreview(false)
+        viewer.horos_imageView?.needsDisplay = true
     }
 
     /// Opens the comments sheet with the comment shown.

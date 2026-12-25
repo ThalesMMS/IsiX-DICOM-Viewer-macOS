@@ -24,7 +24,7 @@ import Foundation
 @objc(HorosVOILookupTable)
 public final class VOILookupTable: NSObject {
 
-    /// The first stored value the table maps; below it everything takes the
+    /// The first modality value the table maps. Below it everything takes the
     /// first entry.
     @objc public private(set) var firstMapped: Int = 0
     @objc public private(set) var entries: Int = 0
@@ -44,22 +44,23 @@ public final class VOILookupTable: NSObject {
     ///
     /// `descriptor` is LUT Descriptor (0028,3002) and `data` LUT Data
     /// (0028,3006), which a parser hands back either as bytes or as numbers
-    /// depending on the value representation the file declared. `signed` is the
-    /// object's Pixel Representation, which is what says whether the first
-    /// mapped value is negative.
+    /// depending on the value representation the file declared. `signed` is
+    /// the sign of the table input after any modality rescale.
     @objc(initWithDescriptor:data:pixelRepresentationIsSigned:)
     public init?(descriptor: [NSNumber]?, data: Any?, signed: Bool) {
         super.init()
         guard let descriptor, descriptor.count >= 3 else { return nil }
 
-        // Zero means 65536: the count is stored in sixteen bits and the largest
-        // table there is does not fit in them.
-        entries = descriptor[0].intValue == 0 ? 65536 : descriptor[0].intValue
+        // SS can sign-extend all three words, but only the first mapped
+        // value can be signed. Zero encodes a full 65,536-entry table.
+        let count = descriptor[0].intValue
+        let word = Int(Int16.min)...Int(UInt16.max)
+        guard word.contains(count), word.contains(descriptor[1].intValue) else { return nil }
+        entries = count == 0 ? 65536 : Int(descriptor[0].uint16Value)
         depth = descriptor[2].intValue
-        guard entries >= 1, entries <= 65536, depth >= 8, depth <= 16 else { return nil }
+        guard depth >= 8, depth <= 16 else { return nil }
 
-        let first = descriptor[1].intValue
-        firstMapped = (signed && first > 32767) ? first - 65536 : first
+        firstMapped = signed ? Int(descriptor[1].int16Value) : Int(descriptor[1].uint16Value)
 
         guard let values = VOILookupTable.values(from: data, entries: entries, depth: depth)
         else { return nil }

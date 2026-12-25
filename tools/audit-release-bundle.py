@@ -52,7 +52,8 @@ def missing_bundle_notices(bundle):
     required = {'LICENSE', 'COPYING.LESSER', 'COPYING', 'NOTICE', 'Splash/about.html',
                 'Splash/licenses.html', 'Splash/OpenSSL-LICENSE.txt',
                 'Splash/DICOM-Swift-LICENSE.txt', 'Splash/ThirdParty/licenses.html'}
-    catalog = Path(__file__).resolve().parents[1] / 'Horos/Sources/LicenseAttribution.swift'
+    root = Path(__file__).resolve().parents[1]
+    catalog = root / 'Horos/Sources/LicenseAttribution.swift'
     source = catalog.read_text(encoding='utf-8')
     declaration = re.search(r'requiredThirdPartyResourceNames = \[(.*?)\]', source, re.S)
     if not declaration:
@@ -66,10 +67,20 @@ def missing_bundle_notices(bundle):
     for link in re.findall(r'href="([^"]+)"', index_text):
         if ':' not in link and not link.startswith('#'):
             required.add('Splash/ThirdParty/' + link)
+    # These resources are copied verbatim from the checkout. A stale catalog
+    # can omit the author or the offline link, and a matching edit to the MIT
+    # text and its reader would pass a comparison between the two copies.
+    credit_sources = {'NOTICE': root / 'NOTICE'}
+    for name in ('Splash/about.html', 'Splash/licenses.html', 'Splash/ThirdParty/licenses.html',
+                 'Splash/ThirdParty/Provenance.json', 'Splash/ThirdParty/IsiXPlugins/LICENSE.txt',
+                 'Splash/ThirdParty/Rendered/IsiXPlugins/LICENSE.txt.html'):
+        credit_sources[name] = root / 'Binaries' / name
+    required.update(credit_sources)
     missing_notices = []
     for name in sorted(required):
         try:
-            if not (resources / name).is_file() or not (resources / name).read_bytes().strip():
+            contents = (resources / name).read_bytes() if (resources / name).is_file() else b''
+            if not contents.strip() or (name in credit_sources and contents != credit_sources[name].read_bytes()):
                 missing_notices.append(name)
         except OSError:
             missing_notices.append(name)
@@ -119,7 +130,7 @@ def missing_bundle_notices(bundle):
             missing_notices.append('ExternalLibraries: no record of %s' % name)
         elif not any((resources / 'ExternalLibraries' / bottle).glob('*')):
             missing_notices.append('ExternalLibraries/%s (license of %s)' % (bottle, name))
-    return missing_notices
+    return sorted(set(missing_notices))
 
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -209,9 +220,10 @@ def load_commands(path):
         if line.startswith('cmd '):
             command = line.split()[1]
         elif line.startswith('name ') and command in LOADS:
-            loads.append((command, line.split()[1]))
+            # A framework can re-export the host, whose executable name has spaces.
+            loads.append((command, line[5:].rsplit(' (offset ', 1)[0]))
         elif line.startswith('path ') and command == 'LC_RPATH':
-            rpaths.append(line.split()[1])
+            rpaths.append(line[5:].rsplit(' (offset ', 1)[0])
     return filetype, loads, rpaths
 
 

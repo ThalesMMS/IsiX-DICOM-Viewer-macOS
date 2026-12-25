@@ -126,6 +126,7 @@ extension MPRController {
         guard let edited = note.object as AnyObject? else { return }
         let primary = edited === horosMPRCurrentPixList(), fused = edited === horosMPRFusedPixList()
         guard primary || fused else { return }
+        takeValueUnits(primary: primary, fused: fused)
         let state = metalHost
         state.volumeEdited(primary: primary, fused: fused)
         guard !state.reconstructionPending else { return }
@@ -140,20 +141,26 @@ extension MPRController {
         }
     }
 
-    /// Closing the window frees the GPU volumes and the reslicers.
-    @objc(horosMPRWindowWillClose:)
-    private func horosMPRWindowWillClose(_ note: Notification) {
-        NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: note.object)
+    /// A conversion to SUV and its reversion are such a change, of the unit
+    /// too: the measurements in the planes are written with it.
+    private func takeValueUnits(primary: Bool, fused: Bool) {
+        let series = horosMPRCurrentPixList()?.firstObject as? DCMPix
+        let fusedSeries = (horosMPRFusedPixList() as? [DCMPix])?.first
+        for plane in [mprView1, mprView2, mprView3] {
+            if primary { plane?.pix?.takeValueUnit(from: series) }
+            if fused { plane?.blending?.curDCM?.takeValueUnit(from: fusedSeries) }
+        }
+    }
+
+    /// Closing the window frees the GPU volumes and the reslicers, and lets go
+    /// of the series' volume, whatever still holds the controller then:
+    /// -windowWillClose: calls it.
+    func horosMPRDropReslicers() {
         horosMPRReleaseVolume()
         let state = metalHost
         state.reslicer = nil
         state.fusedReslicer = nil
         state.colourReslicers = nil
-    }
-
-    private func observeWindowClose() {
-        NotificationCenter.default.addObserver(self, selector: #selector(horosMPRWindowWillClose(_:)),
-                                               name: NSWindow.willCloseNotification, object: window)
     }
 
     // MARK: - The volume
@@ -203,7 +210,6 @@ extension MPRController {
                 return nil
             }
             state.reslicer = reslicer
-            observeWindowClose()
         }
         if !reslicer.isReady || !volume.isSameVolume(as: state.uploaded) {
             do { try reslicer.upload(volume) } catch {
@@ -257,7 +263,6 @@ extension MPRController {
             }
             reslicers = made
             state.colourReslicers = made
-            if state.reslicer == nil { observeWindowClose() }
         }
         if !volume.isSameVolume(as: state.colourUploaded) || !reslicers.allSatisfy(\.isReady) {
             do { try MPRReslicerBridge.uploadColour(volume, into: reslicers) } catch {

@@ -9,6 +9,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import Synchronization
 import Testing
 @testable import IsiXHTTPServer
 
@@ -109,6 +110,137 @@ struct XMLRPCHTTPExchangeTests {
         #expect(throws: XMLRPCCodingError(name: "NSInvalidArgumentException",
                                           reason: "*** -[__NSArrayM insertObject:atIndex:]: object cannot be nil")) {
             try XMLRPCMethodCall.parameters(of: XMLRPCMethodCall.element(in: nilParameter))
+        }
+    }
+
+    /// What `body` answers on a thread with the stack a connection's has.
+    private func onAConnectionsStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T {
+        let answer = Mutex<T?>(nil)
+        let done = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            let value = autoreleasepool { body() }
+            answer.withLock { $0 = value }
+            done.signal()
+        }
+        thread.stackSize = 512 * 1024
+        thread.start()
+        done.wait()
+        return answer.withLock { $0! }
+    }
+
+    /// The parameter of a call whose document is `body`, or why there is none.
+    private static func parameter(of body: String) -> String {
+        do {
+            let call = try XMLRPCMethodCall.element(in: XMLRPCRequestDocument.document(of: Data(body.utf8)))
+            return "\(try XMLRPCMethodCall.parameters(of: call))".filter { !$0.isWhitespace }
+        } catch let refusal as XMLRPCCodingError {
+            return "refused: " + refusal.reason
+        } catch {
+            return "unreadable"
+        }
+    }
+
+    private static func call(_ value: String) -> String {
+        "<?xml version=\"1.0\"?><methodCall><methodName>Echo</methodName><params><param>\(value)</param></params></methodCall>"
+    }
+
+    private static func nested(_ levels: Int, _ open: String, _ close: String, _ innermost: String) -> String {
+        call(String(repeating: open, count: levels) + innermost + String(repeating: close, count: levels))
+    }
+
+    /// Released or read, a document of thousands of levels takes the process down.
+    @Test func aRequestNestedTooDeepIsRefusedBeforeItHasADocument() {
+        let refusal = "refused: the request has more than 64 values one inside another"
+        for (open, close) in [("<value>", "</value>"), ("<value><array><data>", "</data></array></value>"),
+                              ("<value><struct><member><name>a</name>", "</member></struct></value>")] {
+            for levels in [1000, 3000, 20000] {
+                let body = Self.nested(levels, open, close, "<value>x</value>")
+                #expect(onAConnectionsStack { Self.parameter(of: body) } == refusal, "\(levels) of \(open)")
+            }
+        }
+    }
+
+    @Test func sixtyFourArraysOrStructsAreRead() {
+        let arrays = Self.nested(64, "<value><array><data>", "</data></array></value>", "<value><int>7</int></value>")
+        let read = onAConnectionsStack { Self.parameter(of: arrays) }
+        #expect(read.contains("7") && !read.hasPrefix("refused") && !read.hasPrefix("unreadable"))
+        let structs = Self.nested(64, "<value><struct><member><name>a</name>", "</member></struct></value>", "<value><int>7</int></value>")
+        #expect(onAConnectionsStack { Self.parameter(of: structs) }.filter { $0 == "a" }.count == 64)
+        // One more is refused, where it is read and where it is written.
+        let more = Self.nested(65, "<value><array><data>", "</data></array></value>", "<value><int>7</int></value>")
+        #expect(Self.parameter(of: more).hasPrefix("refused"))
+    }
+
+    /// A plugin's answer, a value or a document.
+    @Test func anAnswerNestedTooDeepFails() throws {
+        func nested(_ levels: Int) -> NSArray { (1..<levels).reduce(NSArray(object: 7)) { inner, _ in NSArray(object: inner) } }
+        let answer = try XMLRPCValueCoder.response(value: nested(64)) as String
+        let value = try XMLRPCRequestDocument.document(of: Data(answer.utf8)).nodes(forXPath: "methodResponse/params/param/value").first
+        #expect(try XMLRPCValueCoder.parse(value) == nested(64))
+        let refused = XMLRPCCodingError(name: "NSGenericException",
+                                        reason: "a value has more than 64 arrays and structs one inside another")
+        #expect(throws: refused) { try XMLRPCValueCoder.format(nested(65)) }
+        #expect(throws: refused) { try XMLRPCValueCoder.format((1...70).reduce(NSDictionary()) { inner, _ in ["a": inner] }) }
+        let itself = NSMutableArray()
+        itself.add(itself)
+        defer { itself.removeAllObjects() }
+        #expect(throws: refused) { try XMLRPCValueCoder.format(itself) }
+        let document = try XMLDocument(xmlString: String(repeating: "<value>", count: 300) + String(repeating: "</value>", count: 300), options: [])
+        #expect(throws: refused) { try XMLRPCValueCoder.parse(document.rootElement()) }
+    }
+
+    /// A document type would put a file of this Mac, or gigabytes, in the name
+    /// of the method, which the fault quotes.
+    @Test func aRequestWithADocumentTypeIsRefused() throws {
+        let secret = FileManager.default.temporaryDirectory.appendingPathComponent("xmlrpc-\(UUID().uuidString).txt")
+        try "SECRET".write(to: secret, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: secret) }
+        let call = "<methodCall><methodName>&x;</methodName><params/></methodCall>"
+        let plain = call.replacingOccurrences(of: "&x;", with: "Echo")
+        // Ten references a level: 10 to the 12th characters if it were expanded.
+        let levels = (1...12).map { "<!ENTITY e\($0) \"\(String(repeating: "&e\($0 - 1);", count: 10))\">" }.joined()
+        let external = "<?xml version=\"1.0\"?><!DOCTYPE m [<!ENTITY x SYSTEM \"\(secret.absoluteString)\">]>" + call
+        let requests: [(String, Data?)] = [
+            ("external", external.data(using: .utf8)),
+            ("external in UTF-16", external.data(using: .utf16)),
+            ("external subset", "<!DOCTYPE m SYSTEM \"\(secret.absoluteString)\">\(plain)".data(using: .utf8)),
+            ("parameter", "<!DOCTYPE m [<!ENTITY % p SYSTEM \"\(secret.absoluteString)\"> %p;]>\(plain)".data(using: .utf8)),
+            ("parameter that declares", "<!DOCTYPE m [<!ENTITY % p \"<!ENTITY x 'y'>\"> %p;]>\(call)".data(using: .utf8)),
+            ("empty", "<!DOCTYPE methodCall>\(plain)".data(using: .utf8)),
+            ("nested", "<!DOCTYPE m [<!ENTITY e0 \"0123456789\">\(levels)<!ENTITY x \"&e12;\">]>\(call)".data(using: .utf8)),
+            ("nested in UTF-16", "<!DOCTYPE m [<!ENTITY e0 \"0123456789\">\(levels)<!ENTITY x \"&e12;\">]>\(call)".data(using: .utf16)),
+        ]
+        for (name, body) in requests {
+            #expect(throws: XMLRPCCodingError(name: "NSGenericException", reason: "the request has a document type declaration (DOCTYPE), which XML-RPC does not have"), "\(name)") {
+                try XMLRPCRequestDocument.document(of: #require(body))
+            }
+        }
+    }
+
+    @Test func aRequestWithoutADocumentTypeIsReadAsItWas() throws {
+        let text = "é João &amp; &lt;b&gt; &#233; &#x1FA7B; &quot;&apos;"
+        let call = "<methodCall><methodName>Echo</methodName><params><param><value><string>\(text)</string></value></param></params></methodCall>"
+        for body in [Data(call.utf8), Data(("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + call).utf8), try #require(call.data(using: .utf16))] {
+            let element = try XMLRPCMethodCall.element(in: XMLRPCRequestDocument.document(of: body))
+            #expect(try XMLRPCMethodCall.methodName(of: element) == "Echo")
+            #expect(try XMLRPCMethodCall.parameters(of: element) == ["é João & <b> é 🩻 \"'" as NSString])
+        }
+    }
+
+    /// The parser's own errors are the ones a document always gave.
+    @Test func aBodyThatIsNotXMLFailsAsItDid() throws {
+        for body in ["not xml", "", "<methodCall><methodName>Ec", "<methodCall/> more", "<a>&nope;</a>", "<x:a/>", "<a>\u{0C}</a>"] {
+            var reasons: [String] = []
+            for read in [{ try XMLDocument(data: $0, options: []) }, XMLRPCRequestDocument.document] as [(Data) throws -> XMLDocument] {
+                do {
+                    _ = try read(Data(body.utf8))
+                    reasons.append("read")
+                } catch {
+                    #expect(!(error is XMLRPCCodingError))
+                    reasons.append(error.localizedDescription)
+                }
+            }
+            #expect(reasons[0] == reasons[1] && reasons[0] != "read", "\(body)")
         }
     }
 

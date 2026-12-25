@@ -99,7 +99,10 @@ final class HorosFormView: NSView {
     fileprivate func layoutRows() {
         let controls = fields
         let labels = subviews.compactMap { $0 as? NSTextField }.filter { !($0 is HorosFormField) }
-        let labelWidth = min(bounds.width * 0.7, labels.map { $0.cell?.cellSize.width ?? 0 }.max() ?? 0)
+        // One line for each label, and whole points for the column: at the exact
+        // width of the widest text a label wraps, and its second line is hidden.
+        labels.forEach { $0.cell?.usesSingleLineMode = true }
+        let labelWidth = min(bounds.width * 0.7, labels.map { $0.cell?.cellSize.width ?? 0 }.max() ?? 0).rounded(.up)
         for (index, field) in controls.enumerated() {
             let y = bounds.height - rowHeight - CGFloat(index) * (rowHeight + rowSpacing)
             field.frame = NSRect(x: labelWidth + 8, y: y, width: max(20, bounds.width - labelWidth - 8), height: rowHeight)

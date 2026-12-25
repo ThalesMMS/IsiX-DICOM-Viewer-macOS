@@ -25,6 +25,9 @@ public enum UnindexedFileExclusion: String, CaseIterable, Hashable, Sendable {
     /// Neither a DICOM Part 10 file nor a dataset that starts with a DICOM
     /// group. Indexing it would move it to the errors folder.
     case notDICOM
+    /// Of a deleted exam, in the queue of the files to delete: indexed, it
+    /// would bring back what the user deleted.
+    case waitingForDeletion
     /// Not where the index, given only its name, would find it: in a folder
     /// other than the one its number goes to, directly in the data folder, or
     /// a `.dcm` name that is not a number. Indexed in place, its image would
@@ -165,14 +168,16 @@ public enum UnindexedFileRules {
     }
 
     /// What the search makes of a file, from what it knows of it. `isFile` is
-    /// false for a folder or a link; `lastChange` is the later of the file's
+    /// false for a folder or a link; `waiting` are the files that wait to be
+    /// deleted; `lastChange` is the later of the file's
     /// modification and status change; `head` reads the file's first bytes,
     /// and is only called once nothing else has left the file out.
     public static func verdict(name: String, folder: String?, path: String, isFile: Bool, lastChange: Date,
-                               isOpen: Bool, indexed: Set<String>, now: Date, folderSize: Int,
+                               isOpen: Bool, indexed: Set<String>, waiting: Set<String>, now: Date, folderSize: Int,
                                head: () -> Data?) -> UnindexedFileVerdict {
         guard considers(name), isFile else { return .ignored }
         if indexed.contains(path) { return .indexed }
+        if waiting.contains(path) { return .excluded(.waitingForDeletion) }
         if isRecentlyChanged(lastChange: lastChange, now: now) { return .excluded(.recentlyChanged) }
         if isOpen { return .excluded(.open) }
         guard let head = head(), looksLikeDICOM(head) else { return .excluded(.notDICOM) }
@@ -229,10 +234,11 @@ public struct UnindexedFileSearch: Sendable {
     }
 
     /// Searches the data folder: its files, which can only be misplaced, then
-    /// each of its folders. `openFiles` are the real paths of the files open
+    /// each of its folders. `waiting` are the paths of the files that wait to be
+    /// deleted, `openFiles` the real paths of the files open
     /// in some process (`OpenFileList`). `progress` hears the folders done of
     /// the folders to do; `isCancelled` is asked before each folder.
-    public func search(indexed: Set<String>, openFiles: Set<String>, now: Date = Date(),
+    public func search(indexed: Set<String>, waiting: Set<String>, openFiles: Set<String>, now: Date = Date(),
                        isCancelled: () -> Bool = { false }, progress: (Int, Int) -> Void = { _, _ in }) -> UnindexedFileReport {
         var report = UnindexedFileReport()
         let folders = folders()
@@ -251,7 +257,7 @@ public struct UnindexedFileSearch: Sendable {
         for name in loose {
             let path = (dataFolder as NSString).appendingPathComponent(name)
             let real = (realDataFolder as NSString).appendingPathComponent(name)
-            record(verdict(name: name, folder: nil, path: path, realPath: real, indexed: indexed, openFiles: openFiles, now: now), path)
+            record(verdict(name: name, folder: nil, path: path, realPath: real, indexed: indexed, waiting: waiting, openFiles: openFiles, now: now), path)
         }
 
         for (done, folder) in folders.enumerated() {
@@ -268,7 +274,7 @@ public struct UnindexedFileSearch: Sendable {
             for name in names {
                 let path = (folderPath as NSString).appendingPathComponent(name)
                 let real = (realFolder as NSString).appendingPathComponent(name)
-                record(verdict(name: name, folder: folder, path: path, realPath: real, indexed: indexed, openFiles: openFiles, now: now), path)
+                record(verdict(name: name, folder: folder, path: path, realPath: real, indexed: indexed, waiting: waiting, openFiles: openFiles, now: now), path)
             }
         }
         if !report.cancelled { progress(folders.count, folders.count) }
@@ -277,8 +283,8 @@ public struct UnindexedFileSearch: Sendable {
 
     /// The files of `paths`, found earlier by `search`, that may still be
     /// indexed now: those the index still does not have and that nothing has
-    /// changed, opened or moved since. For the moment the import starts.
-    public func stillUnindexed(_ paths: [String], indexed: Set<String>, openFiles: Set<String>, now: Date = Date()) -> [String] {
+    /// deleted, changed, opened or moved since. For the moment the import starts.
+    public func stillUnindexed(_ paths: [String], indexed: Set<String>, waiting: Set<String>, openFiles: Set<String>, now: Date = Date()) -> [String] {
         let realDataFolder = Self.realPath(dataFolder) ?? dataFolder
         let prefix = (dataFolder as NSString).standardizingPath + "/"
         return paths.filter { path in
@@ -289,17 +295,17 @@ public struct UnindexedFileSearch: Sendable {
             guard parts.count == 2, UnindexedFileRules.searchesFolder(named: parts[0]),
                   !skippedFolders.contains(((dataFolder as NSString).appendingPathComponent(parts[0]) as NSString).standardizingPath) else { return false }
             let real = ((realDataFolder as NSString).appendingPathComponent(parts[0]) as NSString).appendingPathComponent(parts[1])
-            return verdict(name: parts[1], folder: parts[0], path: path, realPath: real, indexed: indexed, openFiles: openFiles, now: now) == .unindexed
+            return verdict(name: parts[1], folder: parts[0], path: path, realPath: real, indexed: indexed, waiting: waiting, openFiles: openFiles, now: now) == .unindexed
         }
     }
 
-    private func verdict(name: String, folder: String?, path: String, realPath: String, indexed: Set<String>,
+    private func verdict(name: String, folder: String?, path: String, realPath: String, indexed: Set<String>, waiting: Set<String>,
                          openFiles: Set<String>, now: Date) -> UnindexedFileVerdict {
         let state = Self.status(of: path)
         let isFile = state.map { ($0.st_mode & S_IFMT) == S_IFREG } ?? false
         let lastChange = state.map { Self.lastChange(of: $0) } ?? now
         return UnindexedFileRules.verdict(name: name, folder: folder, path: path, isFile: isFile, lastChange: lastChange,
-                                          isOpen: openFiles.contains(realPath), indexed: indexed, now: now,
+                                          isOpen: openFiles.contains(realPath), indexed: indexed, waiting: waiting, now: now,
                                           folderSize: folderSize, head: { Self.head(of: path) })
     }
 

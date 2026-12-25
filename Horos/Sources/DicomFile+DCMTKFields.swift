@@ -91,6 +91,16 @@ func dicomFileString(_ bytes: Data?, _ encoding: String.Encoding) -> NSString? {
         return field(UInt32(truncatingIfNeeded: gr), UInt32(truncatingIfNeeded: el), of: file) as String?
     }
 
+    @objc(getDicomFieldForGroup:element:forFile:)
+    class func getDicomField(forGroup gr: Int32, element el: Int32, forFile path: String!) -> String! {
+        guard let group = UInt16(exactly: gr), let element = UInt16(exactly: el),
+              let path, !path.isEmpty else { return nil }
+        return autoreleasepool {
+            guard let file = lockedFile(atPath: path) else { return nil }
+            return field(UInt32(group), UInt32(element), of: file) as String?
+        }
+    }
+
     /// The first value of (group, element) in the dataset, else in the meta
     /// header, in Latin-1; nil when neither has a value.
     private static func field(_ group: UInt32, _ element: UInt32, of file: IsiXDCMTKFile) -> NSString? {
@@ -146,28 +156,45 @@ func dicomFileString(_ bytes: Data?, _ encoding: String.Encoding) -> NSString? {
 
         // The bytes of a name are in the file's own character set, and reading them
         // as Latin-1 turns a Japanese or Greek name into rubbish that then goes into
-        // the file somebody opens in a spreadsheet.
-        var encoding = String.Encoding.isoLatin1.rawValue
-        if let declared = dicomFileString(dataset.string(forTag: DicomFileTag.specificCharacterSet), .isoLatin1),
-           let first = declared.components(separatedBy: "\\").first, !first.isEmpty {
-            encoding = DICOMCharacterSet.encoding(forDICOMCharacterSet: first.trimmingCharacters(in: .whitespaces))
-        }
+        // the file somebody opens in a spreadsheet. They are the sets the import reads
+        // it in, all of those declared: a Japanese or Korean file leaves the first one
+        // empty and changes to the others inside the value.
+        let encodings = DICOMCharacterSet.encodings(
+            forSpecificCharacterSet: dicomFileString(dataset.string(forTag: DicomFileTag.specificCharacterSet), .isoLatin1) as String?)
 
         var values: [AnyHashable: Any] = [:]
         for case let field as NSString in fields {
             guard let tag = tag(of: field as String) else { continue } // not a field this can name
             guard let bytes = dataset.stringArray(forTag: tag) ?? meta.stringArray(forTag: tag) else { continue }
-            // The declared set may not decode these bytes; Latin-1 decodes any.
-            if let value = NSString(data: bytes, encoding: encoding) ?? NSString(data: bytes, encoding: String.Encoding.isoLatin1.rawValue) {
-                values[field] = value
-            }
+            values[field] = text(of: bytes, encodings)
         }
         return values
     }
 
+    /// The bytes of a value decoded as the import decodes them, with nothing
+    /// replaced. The declared sets may make nothing of them; Latin-1 decodes any.
+    private static func text(of bytes: Data, _ encodings: [UInt]) -> NSString? {
+        let decoded: NSString = bytes.withUnsafeBytes { raw in
+            guard let start = raw.bindMemory(to: CChar.self).baseAddress else { return "" }
+            return DICOMTextDecoding.decode(start, length: raw.count, encodings: encodings) { DICOMCharacterSet.encoding(forDICOMCharacterSet: $0) }
+        }
+        return decoded.length > 0 || bytes.isEmpty ? decoded : NSString(data: bytes, encoding: String.Encoding.isoLatin1.rawValue)
+    }
+
+    /// The file at `path`, read whole under the parser lock the import shares;
+    /// nil when DCMTK cannot read it.
+    private static func lockedFile(atPath path: String?) -> IsiXDCMTKFile? {
+        HorosObjCException.locked(DCMPixParsedFileCache.lock) {
+            return try? IsiXDCMTKFile.file(atPath: path)
+        }
+    }
+}
+
+extension DicomFile {
+
     /// The tag a field specification names: "(gggg,eeee)" in hexadecimal, read
     /// as sscanf reads "%x,%x", or a keyword in either spelling.
-    private static func tag(of field: String) -> UInt32? {
+    @nonobjc static func tag(of field: String) -> UInt32? {
         let trimmed = field.trimmingCharacters(in: CharacterSet(charactersIn: "() \t"))
         var group: UInt32 = 0, element: UInt32 = 0
         let read = trimmed.withCString { text in
@@ -184,13 +211,5 @@ func dicomFileString(_ bytes: Data?, _ encoding: String.Encoding) -> NSString? {
         guard let resolved = DICOMKeyword.standardTag(for: field) else { return nil }
         let key = (resolved.group & 0xffff) << 16 | (resolved.element & 0xffff)
         return key == 0xffff_ffff ? nil : key
-    }
-
-    /// The file at `path`, read whole under the parser lock the import shares;
-    /// nil when DCMTK cannot read it.
-    private static func lockedFile(atPath path: String?) -> IsiXDCMTKFile? {
-        HorosObjCException.locked(DCMPixParsedFileCache.lock) {
-            return try? IsiXDCMTKFile.file(atPath: path)
-        }
     }
 }

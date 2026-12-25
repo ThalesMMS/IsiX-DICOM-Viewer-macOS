@@ -33,6 +33,15 @@ private func makeSeries(_ count: Int, in context: NSManagedObjectContext) -> (st
     return (study, series, images)
 }
 
+private func imagesHeld(by series: NSManagedObject) -> Set<NSManagedObject> {
+    (series.value(forKey: "images") as? Set<NSManagedObject>) ?? []
+}
+
+/// Without the count and the thumbnail of the series it was: they are made when next asked.
+private func isToBeCountedAgain(_ series: NSManagedObject) -> Bool {
+    (series.value(forKey: "numberOfImages") as? NSNumber)?.intValue == 0 && series.value(forKey: "thumbnail") == nil
+}
+
 @Suite @MainActor struct SeriesReparseTests {
 
     @Test func reparseIn3DMakesOneSeriesPerGroupAndDeletesTheOriginal() throws {
@@ -48,10 +57,8 @@ private func makeSeries(_ count: Int, in context: NSManagedObjectContext) -> (st
         for (series, group) in zip(made, groups) {
             #expect(series.value(forKey: "study") as? NSManagedObject === study)
             #expect(series.value(forKey: "name") as? String == "T1 dynamic")
-            #expect((series.value(forKey: "numberOfImages") as? NSNumber)?.intValue == 0)
-            #expect(series.value(forKey: "thumbnail") == nil)
-            let moved = (series.value(forKey: "images") as? Set<NSManagedObject>) ?? []
-            #expect(moved == Set(group))
+            #expect(isToBeCountedAgain(series))
+            #expect(imagesHeld(by: series) == Set(group))
         }
         #expect(original.isDeleted || original.managedObjectContext == nil)
         let remaining = try fetch("Series", in: context)
@@ -75,12 +82,39 @@ private func makeSeries(_ count: Int, in context: NSManagedObjectContext) -> (st
         #expect(made.count == 3)
         #expect(made.map { $0.value(forKey: "seriesInstanceUID") as? String } == ["1.2.3RP-1", "1.2.3RP-2", "1.2.3RP-3"])
         for (series, group) in zip(made, groups) {
-            #expect(((series.value(forKey: "images") as? Set<NSManagedObject>) ?? []) == Set(group))
+            #expect(imagesHeld(by: series) == Set(group))
         }
         #expect(try fetch("Series", in: context).count == 3)
         let all = try fetch("Image", in: context)
         #expect(Set(all) == Set(images))
         #expect(all.allSatisfy { $0.value(forKey: "series") != nil })
+    }
+
+    /// Groups that do not cover the series: its deletion would take the images
+    /// left in it, and their files. A 4D cut of passes of different sizes by
+    /// the size of the first (3 and 7 images; a pass one image short), and
+    /// images imported while the 3D cut was on screen.
+    @Test(arguments: [("a short first group", 10, [[0, 3], [1, 4], [2, 5]]),
+                      ("a pass without one slice", 8, [[0, 2, 5], [1, 3, 6]]),
+                      ("images that came later", 9, [[0, 1, 2], [3, 4, 5]]),
+                      ("no group", 4, [])] as [(String, Int, [[Int]])])
+    func imagesInNoGroupStayInTheOriginalSeries(name: String, count: Int, cut: [[Int]]) throws {
+        let context = try makeDatabaseContext()
+        let (study, original, images) = makeSeries(count, in: context)
+        try context.save()
+        let made = SeriesReparse.write(groups: cut.map { $0.map { images[$0] } }, seriesOf: images.last, in: context)
+        try context.save()
+
+        #expect(Set(try fetch("Image", in: context)) == Set(images), "\(name): images left the database")
+        let grouped = Set(cut.joined())
+        let left = images.indices.filter { !grouped.contains($0) }.map { images[$0] }
+        #expect(imagesHeld(by: original) == Set(left))
+        #expect(Set(try fetch("Series", in: context)) == Set(made + [original]))
+        #expect(original.value(forKey: "study") as? NSManagedObject === study)
+        #expect(isToBeCountedAgain(original))
+        for (series, group) in zip(made, cut) {
+            #expect(imagesHeld(by: series) == Set(group.map { images[$0] }))
+        }
     }
 
     @Test func anImageWithoutASeriesWritesNothing() throws {

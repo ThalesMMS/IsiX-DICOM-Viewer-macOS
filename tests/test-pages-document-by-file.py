@@ -44,6 +44,14 @@ root = Path(__file__).resolve().parents[1]
 live = sys.argv[1:] == ['--live']
 revision = sys.argv[1] if len(sys.argv) > 1 and not live else None
 failures = []
+# The application's entry lets go of the report before anything is copied, and stops when it cannot.
+entry = (root / 'Horos/Sources/WordDocumentFigures.swift').read_text()
+entry = entry[entry.index('public static func insert(reportPath: String, sources: [String]) -> Bool {'):]
+places = [entry.find(step) for step in ('switch closeReport(at: reportPath, in: pages,', 'case .stillOpen: return false',
+                                        'defer { if let closedIn { openInBackground(reportPath, with: closedIn.url) } }',
+                                        'return insert(reportPath: reportPath, sources: sources, perform:')]
+if not revision and (-1 in places or places != sorted(places)):
+    failures.append('a report open in Pages is not saved, closed and opened again around the insertion')
 
 
 def source(path):
@@ -87,6 +95,7 @@ final class Pages {
         let id: String, name: String, file: String?
         var body: String
         var isOpen = true, read = 0, written = 0, saved = 0
+        var modified = false, refusesToSave = false
         var images: [String] = []
         /// The pages added at the end, and the frame given to each picture: "page x y width height".
         var pagesAdded = 0, frames: [String] = []
@@ -107,6 +116,17 @@ final class Pages {
             asked += 1
             documents += late.filter { $0.after == asked }.map(\.document)
             return list(documents.filter { $0.isOpen && $0.file != nil }.map { list([text($0.id), text($0.file!)]) })
+        }
+        if source.contains("The report still has changes after it was saved.") {
+            guard let found = index(id: arguments[0]) else { return nil }
+            if documents[found].modified {
+                if documents[found].refusesToSave { return nil }
+                try! Data(documents[found].body.utf8).write(to: URL(fileURLWithPath: documents[found].file!))
+                documents[found].saved += 1
+                documents[found].modified = false
+            }
+            documents[found].isOpen = false
+            return text("done")
         }
         if source.contains("argv contains documentPath") {
             // Closes the document whose file is one of the arguments.
@@ -299,10 +319,44 @@ check(!done && editor["STALE-1"].images.isEmpty && editor["STALE-1"].saved == 0 
 check(ReportImageInsertion.lastErrorMessage().contains("error"), "a copy that never opened has no error to show: \(ReportImageInsertion.lastErrorMessage())")
 print("PASS: images go into the document whose file is the copy, on pages of their own, not into a namesake")
 
+// The report itself open in Pages, beside a namesake with changes: it is saved
+// if it has changes, and closed, so that its file is copied with what was typed
+// and is not replaced under a document. The namesake is not saved or closed.
+let written = file("Synthetic study.pages", in: "REPORTS")
+func letGo(_ documents: [Pages.Document], deaf: Bool = false) -> (ReportImageInsertion.ReportInPages, Pages) {
+    try! Data("on disk".utf8).write(to: URL(fileURLWithPath: written))
+    ReportImageInsertion.lastError = nil
+    let pages = Pages(documents)
+    pages.deaf = deaf
+    return (ReportImageInsertion.closeReport(at: written, in: target, send: pages.send), pages)
+}
+func onDisk() -> String? { try? String(contentsOfFile: written, encoding: .utf8) }
+var namesake = Pages.Document(id: "NAMESAKE-1", name: "Synthetic study.pages", file: real(file("Synthetic study.pages", in: "Documents")), body: "a letter")
+namesake.modified = true
+for (spelling, modified) in [(real(written), true), (written, true), (real(written), false)] {
+    var report = Pages.Document(id: "REPORT-2", name: "Synthetic study.pages", file: spelling, body: "typed and not saved")
+    report.modified = modified
+    let (answer, pages) = letGo([namesake, report])
+    check(answer == .closed && !pages["REPORT-2"].isOpen && pages["REPORT-2"].saved == (modified ? 1 : 0)
+          && onDisk() == (modified ? "typed and not saved" : "on disk"), "the report open in Pages is \(answer) \(pages["REPORT-2"]), on disk: \(onDisk() ?? "nothing")")
+    check(pages["NAMESAKE-1"].isOpen && pages["NAMESAKE-1"].modified && pages["NAMESAKE-1"].saved == 0, "a namesake of the report was saved or closed")
+}
+var (answer, asked) = letGo([namesake])
+check(answer == .notOpen && asked["NAMESAKE-1"].isOpen && asked["NAMESAKE-1"].saved == 0 && ReportImageInsertion.lastError == nil, "a namesake was taken for the report")
+// Not saved: it stays open, and the user is told what to do.
+var stubborn = Pages.Document(id: "REPORT-2", name: "Synthetic study.pages", file: real(written), body: "typed and not saved")
+(stubborn.modified, stubborn.refusesToSave) = (true, true)
+(answer, asked) = letGo([namesake, stubborn])
+check(answer == .stillOpen && asked["REPORT-2"].isOpen && onDisk() == "on disk"
+      && ReportImageInsertion.lastErrorMessage().hasPrefix("The report is open in Pages and could not be saved"), "a report Pages did not save: \(answer), \(ReportImageInsertion.lastErrorMessage())")
+check(letGo([stubborn], deaf: true).0 == .stillOpen, "a Pages that does not answer was taken for one with nothing open")
+print("PASS: a report open in Pages is saved and closed before its images go in, and a namesake of it is left alone")
+
 // The scripts compile against the Pages installed, when there is one. Nothing is sent.
 if let installed = PagesApplication.target() {
     for (name, source) in [("documents", installed.script(PagesApplication.Target.documentsScript)),
                            ("read", installed.script(PagesDocumentFill.readScript)),
+                           ("save and close", installed.script(ReportImageInsertion.pagesSaveAndCloseScript)),
                            ("first image", ReportImageInsertion.pagesMeasureScript(document: "A-B-C", first: pictures[0], application: installed.identifier)),
                            ("images", ReportImageInsertion.pagesPlaceScript(
                                document: "A-B-C", images: pictures,
@@ -622,9 +676,10 @@ if inserted {
     check(figures.map(\.frames.count) == [2, 1] && figures.allSatisfy { $0.characters == 0 }, "two figures on a page of their own and the third on the next")
     check(Set(sizes) == Set([[340, 255], [340, 170], [128, 255]]), "the figures have the sizes computed: \(sizes)")
     // In the middle of the page, the first of a page at the margin and the second one box below.
+    // The middle is where Pages puts a picture without a place, which its later versions have some points to the left.
     let width = figures[0].frames.first.map { 2 * $0[0] + $0[2] } ?? 0
     let tops = figures.map { $0.frames.map { $0[1] }.sorted() }
-    check(figures.flatMap(\.frames).allSatisfy { abs(2 * $0[0] + $0[2] - width) <= 1 } && (590...620).contains(width),
+    check(figures.flatMap(\.frames).allSatisfy { abs(2 * $0[0] + $0[2] - width) <= 1 } && (570...620).contains(width),
           "every figure is in the middle of a page \(width) points wide")
     check(tops == [[72, 341], [72]], "the figures are at \(tops) from the top of their pages")
     check(unchanged, "the report opens again in Pages with nothing to save")
@@ -633,6 +688,50 @@ if inserted {
     check((try? Data(contentsOf: URL(fileURLWithPath: report))) != nil, "the report that took no image is still there")
 }
 close(stale)
+
+// (g) The report itself open in Pages with text that was not saved, and a namesake of it open too.
+print("--- the report open in Pages, with text typed there")
+let typed = "Typed in Pages and not saved"
+func type(_ text: String, in document: String) {
+    _ = ask("set d to document id (item 1 of argv)\nset paragraph 1 of body text of d to (item 2 of argv)", [document, text + "\n"])
+}
+let openReport = make("Open report.pages", in: "REPORTS")
+let openNamesake = open(make("Open report.pages", in: "the user's own"))
+type("A letter with changes", in: openNamesake)
+guard let namesakeState = state(openNamesake) else { stop("the state of the namesake could not be read") }
+// What Pages does when the file is replaced under its document, as the insertion did before: nothing is checked.
+let replaced = open(openReport)
+type(typed, in: replaced)
+_ = ReportImageInsertion.insert(reportPath: openReport, sources: [pictures[0]], perform: { _, copy, images in ReportImageInsertion.insertIntoPages(images, copy: copy) })
+Thread.sleep(forTimeInterval: 3)
+let after = openDocuments().contains(replaced) ? state(replaced) : nil
+print("  replaced under the open document, the document has "
+      + (after.map { "the text typed: \($0.body.contains(typed)), images: \($0.images), modified: \($0.modified)" } ?? "gone from the open ones"))
+if after != nil { close(replaced) } else { mine.removeAll { $0 == replaced } }
+let onDisk = open(openReport)
+print("  and the file has the text typed: \(state(onDisk)?.body.contains(typed) == true), images: \(state(onDisk)?.images ?? "?")")
+close(onDisk)
+// The application's insertion.
+let again = make("Open report.pages", in: "REPORTS 2")
+let imagesBefore = Int(state(open(again))?.images ?? "") ?? -9
+type(typed, in: pages.documentID(openedFrom: again, attempts: 1, send: send) ?? "?")
+mine.removeLast()
+let insertedOpen = ReportImageInsertion.insert(reportPath: again, sources: [pictures[0]])
+check(insertedOpen, "the images went into the report open in Pages\(insertedOpen ? "" : ": " + ReportImageInsertion.lastErrorMessage())")
+if let reopened = pages.documentID(openedFrom: again, send: send) {
+    mine.append(reopened)
+    let now = state(reopened)
+    check(now?.body.contains(typed) == true && Int(now?.images ?? "") == imagesBefore + 1 && now?.modified == "false",
+          "the report is open again, with the text typed and the image: \(now.map { "\($0.images) images, modified \($0.modified), typed \($0.body.contains(typed))" } ?? "?")")
+    close(reopened)
+    let read = texts(of: again)
+    check(read.all.contains(typed) && Int(read.images) == imagesBefore + 1, "the file has the text typed and the image")
+} else {
+    check(false, "the report was opened again")
+}
+check(state(openNamesake) == namesakeState, "the namesake was not saved or closed")
+close(openNamesake)
+onlyMine("the report open in Pages")
 
 // Only what this check opened was closed, and nothing of it is left.
 print("--- at the end")
@@ -652,7 +751,7 @@ if live:
         work = Path(directory)
         (work / 'main.swift').write_text(LIVE)
         # The application's own insertion is with the writing of a .docx's figures, which reads archives.
-        (work / 'bridge.h').write_text('#include "%s"\n#include "%s"\n' % (
+        (work / 'bridge.h').write_text('#import "%s"\n#include "%s"\n#include "%s"\n' % (root / 'Horos/Sources/HorosReportFileReplacement.h',
             root / 'Horos/Sources/ThirdParty/Libarchive/archive.h', root / 'Horos/Sources/ThirdParty/Libarchive/archive_entry.h'))
         built = subprocess.run(['xcrun', 'swiftc', '-import-objc-header', str(work / 'bridge.h'),
                                 *(str(root / path) for path in SOURCES),
@@ -692,7 +791,8 @@ with tempfile.TemporaryDirectory(prefix='horos-pages-by-file-') as directory:
         copy = work / Path(path).name
         copy.write_text(source(path), encoding='utf-8')
         paths.append(str(copy))
-    built = subprocess.run(['xcrun', 'swiftc', *(['-D', 'REVISION'] if revision else []), *paths,
+    built = subprocess.run(['xcrun', 'swiftc', '-import-objc-header', str(root / 'Horos/Sources/HorosReportFileReplacement.h'),
+                            *(['-D', 'REVISION'] if revision else []), *paths,
                             str(work / 'main.swift'), '-o', str(work / 'test')], capture_output=True, text=True)
     if built.returncode:
         failures.append('the production sources did not compile:\n%s' % (built.stderr or built.stdout)[-3000:])

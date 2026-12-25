@@ -48,7 +48,7 @@ else:
         failures.append('fillROI writes before asking the sanitizer')
     if 'VRScissorBounds.textureInside(' not in swift:
         failures.append('a brush that hangs off the slice still forms a pointer first')
-    if 'if let first = vertices.first' not in fill_roi:
+    if re.search(r'vertices\s*(?:\[\s*0\s*\]|\.first!)', fill_roi):
         failures.append('an empty polygon still reads its first vertex for the outside fill')
     plane = (root / 'Modules/IsiXROI/Sources/Rasterization/ROIPolygonFill.swift').read_text(encoding='utf-8')
     if 'orientation == 0 ? height : width' not in plane or 'let limit = plane.rowLength' not in plane:

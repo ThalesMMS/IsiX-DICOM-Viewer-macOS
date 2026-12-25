@@ -50,7 +50,7 @@ import IsiXImaging
         NSLocalizedString("Empty slice inserted to fill a spacing gap", comment: "shown over an empty slice")
     }
 
-    /// The origins of the first movie frame's slices and their normal.
+    /// The origins of a movie frame's slices and their normal.
     private func geometry(of pixList: [DCMPix]) -> (origins: [SIMD3<Double>], normal: SIMD3<Double>) {
         var vectors = [Double](repeating: 0, count: 9)
         pixList.first?.orientationDouble(&vectors)
@@ -71,15 +71,17 @@ import IsiXImaging
 
     func fill() {
         viewer.checkEverythingLoaded()
+        viewer.putSlicesInSpatialOrder()
 
         let pixList = viewer.horos_pixArray(0)
         let (origins, normal) = geometry(of: pixList)
-        let sameSize = pixList.allSatisfy { $0.pwidth == pixList[0].pwidth && $0.pheight == pixList[0].pheight }
-        let outcome = sameSize ? SliceGapFill.plan(positions: SliceGapFill.positions(origins: origins, normal: normal)) : .refused(.tooFewSlices)
+        let outcome = SliceGapFill.plan(positions: SliceGapFill.positions(origins: origins, normal: normal))
 
         switch outcome {
         case .fill(let plan):
-            if !open(plan) {
+            let target = plan.slices.map { SliceGapFill.origin(of: $0, origins: origins) }
+            guard let inputs = validatedFrames(firstPlan: plan, target: target) else { return }
+            if !open(inputs) {
                 refuse(NSLocalizedString("Not enough memory", comment: ""))
             }
         case .noGaps:
@@ -96,9 +98,49 @@ import IsiXImaging
                                     defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
     }
 
-    /// The new viewer, every movie frame filled by `plan`; false when a volume
-    /// could not be allocated. Movie frames whose slice count differs from the
-    /// first one's are left out: the plan places their slices.
+    private struct Input {
+        let plan: SliceGapFill
+        let pixes: [DCMPix]
+        let files: [Any]
+        let source: UnsafeMutablePointer<Float>
+    }
+
+    /// Check all frames before allocating any output or opening the new viewer.
+    private func validatedFrames(firstPlan: SliceGapFill, target: [SIMD3<Double>]) -> [Input]? {
+        guard let first = viewer.horos_pixArray(0).first else { return nil }
+        var reference = [Double](repeating: 0, count: 9)
+        first.orientationDouble(&reference)
+        func matches(_ pix: DCMPix) -> Bool {
+            guard pix.pwidth == first.pwidth, pix.pheight == first.pheight, pix.isRGB == first.isRGB,
+                  abs(pix.pixelSpacingX - first.pixelSpacingX) <= SliceStackOrder.positionTolerance,
+                  abs(pix.pixelSpacingY - first.pixelSpacingY) <= SliceStackOrder.positionTolerance else { return false }
+            var orientation = [Double](repeating: 0, count: 9)
+            pix.orientationDouble(&orientation)
+            return reference.indices.allSatisfy { abs(orientation[$0] - reference[$0]) <= sliceOrientationTolerance }
+        }
+        var inputs: [Input] = []
+        for movie in 0..<max(viewer.horos_movieCount, 1) {
+            let pixes = viewer.horos_pixArray(movie)
+            let plan: SliceGapFill?
+            if movie == 0 {
+                plan = firstPlan
+            } else {
+                let (origins, normal) = geometry(of: pixes)
+                plan = SliceGapFill.plan(matching: target, origins: origins, normal: normal,
+                                         tolerance: SliceStackOrder.positionTolerance)
+            }
+            guard let plan, pixes.allSatisfy({ matches($0) }),
+                  let files = viewer.horos_fileList(at: movie) as? [Any], files.count == pixes.count,
+                  let source = viewer.volumePtr(movie) else {
+                let label = String(format: NSLocalizedString("Frame %ld", comment: ""), movie + 1)
+                refuse(label + " · " + NSLocalizedString("Check the series geometry and selection.", comment: ""))
+                return nil
+            }
+            inputs.append(Input(plan: plan, pixes: pixes, files: files, source: source))
+        }
+        return inputs
+    }
+
     /// One movie frame of the new viewer: its slices, their files and the
     /// volume the slices point into.
     private struct Frame {
@@ -107,17 +149,11 @@ import IsiXImaging
         let volume: NSData
     }
 
-    private func open(_ plan: SliceGapFill) -> Bool {
-        let sliceCount = viewer.horos_pixArray(0).count
+    private func open(_ inputs: [Input]) -> Bool {
         var frames: [Frame] = []
-        for movie in 0..<max(viewer.horos_movieCount, 1) {
-            let pixList = viewer.horos_pixArray(movie)
-            guard pixList.count == sliceCount else {
-                NSLog("Fill Spacing Gaps: movie frame %ld has %ld slices, not %ld; left out", movie, pixList.count, sliceCount)
-                continue
-            }
-            guard let frame = filledFrame(plan, pixList: pixList, files: viewer.horos_fileList(at: movie) as? [Any] ?? [],
-                                          source: viewer.volumePtr(movie)) else { return false }
+        for input in inputs {
+            guard let frame = filledFrame(input.plan, pixList: input.pixes, files: input.files,
+                                          source: input.source) else { return false }
             frames.append(frame)
         }
         guard let first = frames.first else { return false }
@@ -136,7 +172,7 @@ import IsiXImaging
 
         // The files of the empty slices are those of their neighbours: the
         // ROIs read from them do not belong to the empty slices.
-        filled.roiDeleteAll(viewer)
+        ViewerROIEdits.startWithoutROIs(filled, sender: viewer)
         filled.setPostprocessed(true)
         filled.computeInterval()
         filled.setWindowTitle(viewer)
@@ -152,8 +188,8 @@ import IsiXImaging
     /// One movie frame filled by `plan`: a volume of its own, a copy of each
     /// original slice pointing into it, an empty slice at each missing
     /// position, and the file of each.
-    private func filledFrame(_ plan: SliceGapFill, pixList: [DCMPix], files: [Any], source: UnsafeMutablePointer<Float>?) -> Frame? {
-        guard let first = pixList.first, let source, files.count == pixList.count else { return nil }
+    private func filledFrame(_ plan: SliceGapFill, pixList: [DCMPix], files: [Any], source: UnsafeMutablePointer<Float>) -> Frame? {
+        guard let first = pixList.first else { return nil }
         let sliceFloats = first.pwidth * first.pheight
         let count = plan.slices.count
         let length = count * sliceFloats * MemoryLayout<Float>.size
@@ -176,6 +212,7 @@ import IsiXImaging
             }
             guard let copy = pixList[template].copy() as? DCMPix else { return nil }
             copy.fImage = buffer + index * sliceFloats
+            copy.freefImage(whenDone: false) // The new volume owns every slice.
             copy.id = index
             copy.tot = count
             copy.generatedName = generatedName
@@ -187,6 +224,7 @@ import IsiXImaging
                 copy.missingPixelsReason = Self.emptySliceNotice
             }
             copy.sliceInterval = 0
+            if slice.isEmpty { copy.takeAnnotations(from: pixList[template], placed: true) } else { copy.overlayLayer = pixList[template].overlayLayer }
             pixes.append(copy)
             newFiles.append(files[template])
         }

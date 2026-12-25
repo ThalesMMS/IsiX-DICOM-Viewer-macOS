@@ -34,10 +34,30 @@ final class ListenerHost: NSObject, IsiXDCMTKListenerHost, @unchecked Sendable {
         MoveDestinations.destination(forAETitle: aeTitle, peerAddress: peerAddress)
     }
 
-    func answersCommand(_ command: IsiXDCMTKListenerCommand) -> Bool {
+    /// Read from the preferences and the nodes of Locations at each command:
+    /// a change in either applies to the next one.
+    func answersCommand(_ command: IsiXDCMTKListenerCommand, fromAddress peerAddress: String?) -> Bool {
         let preferences = PreferencesSource.process.preferences
-        return ListenerAcceptance.answers(Self.command(command), findEnabled: preferences[NetworkPreferences.activateCFINDSCP],
-                                          getEnabled: preferences[NetworkPreferences.activateCGETSCP])
+        let command = Self.command(command)
+        guard ListenerAcceptance.answers(command, findEnabled: preferences[NetworkPreferences.activateCFINDSCP],
+                                         getEnabled: preferences[NetworkPreferences.activateCGETSCP]) else {
+            ListenerLog.notice(ListenerAcceptance.turnedOffLogLine(command, peerAddress: peerAddress))
+            return false
+        }
+        let scope = ListenerQueryScope(stored: preferences[NetworkPreferences.listenerQueryScope])
+        guard ListenerAcceptance.answers(command, peerAddress: peerAddress, scope: scope,
+                                         isOnLocalNetwork: XMLRPCServerAccess.isPrivateNetworkAddress,
+                                         nodeAddresses: Self.registeredNodeAddresses) else {
+            ListenerLog.notice(ListenerAcceptance.unansweredLogLine(command, peerAddress: peerAddress, scope: scope))
+            return false
+        }
+        return true
+    }
+
+    /// The addresses of the active DICOM nodes of Locations. Those only found
+    /// through Bonjour are left out: any computer may announce itself.
+    private static func registeredNodeAddresses() -> [String] {
+        DICOMNodeService.dicomNodes(sendOnly: false, queryRetrieveOnly: false, includesBonjour: false).compactMap(\.address)
     }
 
     var maximumConcurrentAssociations: UInt {
@@ -58,10 +78,9 @@ final class ListenerHost: NSObject, IsiXDCMTKListenerHost, @unchecked Sendable {
         // message, ends only this association: its diagnostic stays in the
         // log, without a notice on the receiving Mac. The command of the cut
         // message is not handed to the host, and the rule does not ask for it.
-        guard ListenerAssociationEndRules.showsNotice(Self.endCondition(of: error), command: nil) else {
-            NSLog("%@", message)
-            return
-        }
+        // The log has every end: a notice may be hidden, or already dismissed.
+        ListenerLog.notice(message)
+        guard ListenerAssociationEndRules.showsNotice(Self.endCondition(of: error), command: nil) else { return }
         DCMTKQueryRetrieveSCP.displayListenerError(message)
     }
 

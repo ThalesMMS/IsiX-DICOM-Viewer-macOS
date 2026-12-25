@@ -26,6 +26,8 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('evidence', type=Path, help='directory for the result file')
 parser.add_argument('--port', type=int, default=11199)
 parser.add_argument('--aetitle', default='CFINDFIX')
+parser.add_argument('--patient-history', action='store_true', help='mixed modalities for one patient and a second patient')
+parser.add_argument('--abort-after', type=int, help='abort the association after this many answers of a C-FIND')
 arguments = parser.parse_args()
 arguments.evidence.mkdir(parents=True, exist_ok=True)
 
@@ -44,6 +46,12 @@ for index in range(4):
         'NumberOfStudyRelatedInstances': 1,
         'NumberOfStudyRelatedSeries': 1,
     })
+
+if arguments.patient_history:
+    for study, codes in zip(STUDIES, ['CT', 'MR', 'CT\\MR', '']):
+        study.update(PatientID='HISTORY-A', PatientName='HISTORY^A', ModalitiesInStudy=codes)
+    STUDIES.append(dict(STUDIES[0], PatientID='HISTORY-B', PatientName='HISTORY^B',
+                        StudyInstanceUID=generate_uid(), ModalitiesInStudy='US'))
 
 record = {'studies': [s['StudyInstanceUID'] for s in STUDIES], 'queries': []}
 lock = threading.Lock()
@@ -99,7 +107,11 @@ def on_find(event):
              ', '.join('%s=%s' % (k, '\\'.join(v)) for k, v in entry['elements'].items() if v) or 'no keys',
              len(answers)), flush=True)
 
-    for study in answers:
+    for sent, study in enumerate(answers):
+        if sent == arguments.abort_after:
+            print('  aborting after %d answer(s)' % sent, flush=True)
+            event.assoc.abort()
+            return
         answer = Dataset()
         answer.QueryRetrieveLevel = 'STUDY'
         for key, value in study.items():

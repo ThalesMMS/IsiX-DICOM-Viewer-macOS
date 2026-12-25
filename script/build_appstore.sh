@@ -98,8 +98,6 @@ fi
 printf '%s\n' "$$" > "$BUILD_LOCK/pid"
 VALIDATION=""
 cleanup() {
-    python3 "$ROOT_DIR/Horos/Scripts/Horos/stage-dciodvfy.py" --arch arm64 > /dev/null || \
-        echo "Aviso: o próximo build arm64 deve preparar dciodvfy novamente." >&2
     [[ -z "$VALIDATION" ]] || rm -rf "$VALIDATION"
     rm -rf "$BUILD_LOCK"
 }

@@ -108,20 +108,20 @@ if not exists(WAIT):
 
 ASKS = ('QueryController.', 'retrieveNow(', 'retrieveStudies(', 'Thread.sleep', 'retrieveWorkspaceStudies(',
         'importQueueNow(', 'RunLoop.current.run')
-for signature in ('    func openStudy(_ item: NSManagedObject?) {',
-                  '    private func restoreWorkspace(of currentStudy: DicomStudy?) {',
-                  '    private func openByHangingProtocol(_ currentStudy: DicomStudy?) {'):
+for signature in ('    func openStudy(_ item: NSManagedObject?, request: ViewerOpeningRequest? = nil) {',
+                  '    private func restoreWorkspace(of currentStudy: DicomStudy?, request: ViewerOpeningRequest? = nil) -> Bool {',
+                  '    private func openByHangingProtocol(_ currentStudy: DicomStudy?, request: ViewerOpeningRequest?) {'):
     body = code(function(opener, signature))
     for ask in ASKS:
         if ask in body:
             fail(f'{signature.strip()} holds `{ask}`: it would ask a node, retrieve or wait on the main thread')
 
-opening = code(function(opener, '    func openStudy(_ item: NSManagedObject?) {'))
-gate = 'if let currentStudy, let database, waitForWorkspaceStudies(of: currentStudy, in: database) { return }'
-if gate not in opening or opening.index(gate) > opening.index('restoreWorkspace(of: currentStudy)'):
+opening = code(function(opener, '    func openStudy(_ item: NSManagedObject?, request: ViewerOpeningRequest? = nil) {'))
+gate = 'if let currentStudy, let database, waitForWorkspaceStudies(of: currentStudy, in: database, request: request) { return }'
+if gate not in opening or opening.index(gate) > opening.index('restoreWorkspace(of: currentStudy, request: request)'):
     fail('the opening of a study does not wait for the studies of its workspace before restoring it')
 
-waiting = code(function(opener, '    private func waitForWorkspaceStudies(of study: DicomStudy, in database: DicomDatabase) -> Bool {'))
+waiting = code(function(opener, '    private func waitForWorkspaceStudies(of study: DicomStudy, in database: DicomDatabase, request: ViewerOpeningRequest?) -> Bool {'))
 if waiting.count('retrieveWorkspaceStudies(') != 1:
     fail('the studies of the workspace are not retrieved in exactly one place')
 work = waiting[waiting.index('StudyOpeningWait('):]
@@ -136,17 +136,26 @@ for ask in ('QueryController.', 'retrieveNow(', 'Thread.sleep'):
     if ask in waiting:
         fail(f'waitForWorkspaceStudies holds `{ask}` on the main thread')
 proceeding = work[work.index('} then:'):]
-if not (proceeding.index('self.database === database') < proceeding.index('self.restoreWorkspace(of: current)')
-        < proceeding.index('self.openByHangingProtocol(current)')):
+if not (proceeding.index('self.database === database') < proceeding.index('self.restoreWorkspace(of: current, request: request)')
+        < proceeding.index('self.openByHangingProtocol(current, request: request)')):
     fail('once the wait is over the study is not opened by its workspace, then its hanging protocol, on the database it was asked on')
+
+# A search lists studies of other databases than the one shown.
+for part in ('let own = FederatedStudySearch.database(of: study, shown: database) ?? database',
+             'own.managedObjectContext?.count(for: request)', 'let destination = Handed(value: own)',
+             'let current = own.object(withID: studyID) as? DicomStudy'):
+    if part not in waiting:
+        fail(f'the studies of the workspace are not looked for in the database of the study: `{part}` is missing')
+if 'if self.restoreWorkspace(of: current, request: request) { return }' not in proceeding:
+    fail('once the wait is over a study of which no viewer could be restored does not open by its hanging protocol')
 
 # The comparatives a hanging protocol asks of the nodes.
 ending = code(function(opener, '    private func cancelComparativeOpening() {'))
 if 'waitingNotice = nil' not in ending:
     fail('the end of the wait for the comparatives leaves its notice in the status line')
-preparing = code(function(opener, '    private func prepareComparativeOpening(_ study: DicomStudy, in database: DicomDatabase, options: [AnyHashable: Any]) {'))
-asked = 'if preferences[NetworkPreferences.searchesComparativeStudiesOnDICOMNodes], !database.isReadOnly, database.isLocal() {'
-if asked not in preparing or 'waitingNotice = (text: notice(ofOpening: study), row: selected)' not in preparing[preparing.index(asked):preparing.index(asked) + 200]:
+preparing = code(function(opener, '    private func prepareComparativeOpening(_ study: DicomStudy, in database: DicomDatabase, options: [AnyHashable: Any],\n                                           request: ViewerOpeningRequest) {'))
+asked = 'if asksNodes, preferences[NetworkPreferences.searchesComparativeStudiesOnDICOMNodes], !database.isReadOnly, database.isLocal() {'
+if asked not in preparing or 'waitingNotice = (text: notice(ofOpening: study), row: selected)' not in preparing[preparing.index(asked):preparing.index(asked) + 230]:
     fail('the wait for the comparatives shows no notice when the nodes are asked, or shows it when they are not')
 if preparing.count('waitingNotice') != 1 or 'openingNotice' in preparing:
     fail('the notice of the comparatives is set in more than one place of their wait')
@@ -161,8 +170,8 @@ if 'if !Task.isCancelled {' not in after or 'completed &&' in after or \
         not (tail.index('finish()') < tail.index('self?.cancelComparativeOpening()')):
     fail('a thread cancelled in Activity does not open the study with the comparatives found so far, '
          'or an opening that another replaced does not end its wait')
-for signature in ('    func openStudy(_ item: NSManagedObject?) {',
-                  '    func open(_ currentStudy: DicomStudy?, withProtocol currentHangingProtocol: [AnyHashable: Any]?) {'):
+for signature in ('    func openStudy(_ item: NSManagedObject?, request: ViewerOpeningRequest? = nil) {',
+                  '    func open(_ currentStudy: DicomStudy?, withProtocol currentHangingProtocol: [AnyHashable: Any]?, request: ViewerOpeningRequest? = nil) {'):
     body = code(function(opener, signature))
     if 'abandonWorkspaceOpening()' not in body or 'cancelComparativeOpening()' not in body:
         fail(f'{signature.strip()} does not end the wait of the opening it replaces')
@@ -179,11 +188,11 @@ listing = code(source(LIST))
 showing = listing[listing.index('    func showDescription() {'):]
 showing = showing[:showing.index('\n    }\n')]
 if 'let notice = browser.viewerOpener.openingNotice' not in showing \
-        or 'let description = (notice ?? "") + listDescription' not in showing \
+        or 'let description = (notice ?? "") + (contact?.text ?? "") + listDescription' not in showing \
         or 'guard let line = browser.horos_databaseDescription else { return }' not in showing \
         or 'line.stringValue = description' not in showing:
     fail('the status line does not show the notice of an opening in front of what the list says')
-if 'line.textColor = notice == nil ? listDescriptionColor : .labelColor' not in showing:
+if 'line.textColor = notice == nil && contact == nil ? .secondaryLabelColor : .labelColor' not in showing:
     fail('the status line keeps its dim colour while it shows a notice, or keeps the colour of the notice after it')
 if listing.count('horos_databaseDescription') != 1:
     fail('the status line is written in more than one place: a refresh of the list would drop the notice')

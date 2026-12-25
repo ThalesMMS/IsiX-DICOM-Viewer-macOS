@@ -169,6 +169,36 @@ public extension BezierCore {
         return start.flattenedCopy(flatness).length
     }
 
+    /// What length(throughSegmentAt:flatness:) answers for every segment, in
+    /// one pass: each curve is flattened once, not once for every segment
+    /// after it.
+    func cumulativeLengths(flatness: Double) -> [Double] {
+        guard let first = segments.first else { return [] }
+        var lengths = [0.0]
+        lengths.reserveCapacity(segments.count)
+        var length = 0.0
+        var start = first.endpoint
+        for segment in segments.dropFirst() {
+            switch segment.kind {
+            case .moveTo:
+                break
+            case .lineTo, .close:
+                length += start.distance(to: segment.endpoint)
+            case .curveTo:
+                let curve = BezierCore()
+                curve.add(.moveTo, endpoint: start)
+                curve.add(segment)
+                curve.flatten(flatness)
+                for (piece, next) in zip(curve.segments, curve.segments.dropFirst()) {
+                    length += piece.endpoint.distance(to: next.endpoint)
+                }
+            }
+            lengths.append(length)
+            start = segment.endpoint
+        }
+        return lengths
+    }
+
     /// For each of the first `count` segments, the length (flattened at
     /// flatness) of that segment drawn from the path's first point, as the
     /// former code measured it; the first one, a moveTo, is 0.

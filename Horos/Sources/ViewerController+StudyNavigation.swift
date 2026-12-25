@@ -158,7 +158,12 @@ extension ViewerController {
 
     /// The next (1) or previous (-1) series of the study in this viewer only,
     /// opened on its first image going forwards and its last going backwards.
+    /// A series another window uses stays, on the image shown.
     func openNextSeriesHere(_ direction: Int) {
+        guard viewer.horosSeriesLoad.acceptsAnotherSeries else {
+            viewer.horosSeriesLoad.tellSeriesStays()
+            return
+        }
         // The opening reads "nextSeriesToAllViewers" behind the browser's selector
         // that plugins see: off for this process while it opens (TemporaryPreferenceWork).
         TemporaryPreferenceWork.during(ViewerPreferences.nextSeriesToAllViewers, at: false) {
@@ -213,10 +218,12 @@ extension ViewerController {
 /// weak reference to an object being deallocated traps.
 @MainActor struct ViewerLoadingWait {
     let viewer: ViewerController
+    var computesInterval = true
 
     /// Whether every image is loaded: the loading thread has finished (not
-    /// merely started executing), or, before it exists, the middle slice is
-    /// loaded. Asked from any thread.
+    /// merely started executing), or its load was delivered, whatever images it
+    /// could not read, or, before it exists, the middle slice is loaded. Asked
+    /// from any thread.
     nonisolated static func isEverythingLoaded(_ viewer: ViewerController) -> Bool {
         if let thread = viewer.horos_loadingThread {
             objc_sync_enter(thread)
@@ -227,14 +234,17 @@ extension ViewerController {
         }
 
         guard let slices = viewer.horos_pixList(at: 0) else { return false }
+        // An image of a shared database that could not be downloaded stays
+        // without pixels for good: asked about it, a viewer went on loading
+        // until it closed, and no database here imported what it received.
+        if viewer.loadingState.seriesDelivered { return true }
         // The loadingThread was maybe not yet created...
         if !((slices.object(at: slices.count / 2) as? DCMPix)?.isLoaded() ?? false) { return false }
         return true
     }
 
-    /// Waits, with a progress window, until the loading thread has finished
-    /// (unless it is cancelled), then for the fused series; then works out the
-    /// slice interval.
+    /// Waits, with a progress window, for the load. Read-only callers skip
+    /// the fused series and interval calculation, which may reorder slices.
     func waitUntilLoaded() {
         if isLoadingPending() {
             viewer.horos_checkEverythingLoadedFlag = true
@@ -272,13 +282,13 @@ extension ViewerController {
 
             viewer.horos_checkEverythingLoadedFlag = false
 
-            if let fusion = viewer.horos_blending, !fusion.horos_requestLoadingCancel {
+            if computesInterval, let fusion = viewer.horos_blending, !fusion.horos_requestLoadingCancel {
                 fusion.checkEverythingLoaded()
             }
         }
 
-        if !viewer.horos_windowWillClose && !viewer.horos_requestLoadingCancel {
-            _ = viewer.computeInterval()
+        if computesInterval, !viewer.horos_windowWillClose && !viewer.horos_requestLoadingCancel {
+            viewer.computeIntervalInOrderShown()
         }
     }
 
@@ -303,9 +313,15 @@ extension ViewerController {
 
     /// Reloads every slice from its files, with the series' presentation
     /// state; false, with the series as it is, when a file of it was removed
-    /// or changed since it was read.
+    /// or changed since it was read, or when post processing made the slices:
+    /// a file has another image than theirs, and often a larger one.
     @discardableResult
     func revert() -> Bool {
+        guard !viewer.horos_postprocessed else {
+            NSLog("Revert: the slices were made by post processing; the series is kept as it is")
+            return false
+        }
+
         viewer.checkEverythingLoaded()
 
         guard slicesMatchTheirFiles() else {
@@ -320,9 +336,11 @@ extension ViewerController {
             ($0.windowController as? Window3DController)?.viewer() === viewer
         }
 
+        let rois = GantryTiltROIs(of: viewer)
         for x in 0..<viewer.horos_movieCount {
             for pix in viewer.horos_pixArray(x) { pix.revert() }
         }
+        ViewerStackArrangement(viewer: viewer).forgetManualPositions()
         GantryTiltPolicy.clearCorrection(of: viewer)
 
         viewer.startLoadImageThread()
@@ -330,6 +348,7 @@ extension ViewerController {
         viewer.horos_imageView?.updatePresentationStateFromSeries()
 
         viewer.checkEverythingLoaded()
+        rois.follow()
         if correctsAgain {
             ViewerController.correctGangtryTilt(viewer)
             _ = viewer.computeInterval()

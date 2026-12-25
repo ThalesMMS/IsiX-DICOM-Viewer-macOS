@@ -10,6 +10,7 @@
 //  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
+import CryptoKit
 import Foundation
 import simd
 
@@ -86,95 +87,32 @@ public final class SEGViewerSession: NSObject {
 
     /// Refusal is transactional: invalid input cannot replace the current SEG.
     @objc(loadData:)
-    public func load(_ data: Data) -> String? {
-        guard isCurrent else { return "The source volume is no longer available." }
-        // Identified ROI interchange documents go through the existing
-        // legacy converter and then the same SEG checks as any other file.
-        // Typedstream archives carry no SOP identity and are refused as such.
-        var bytes = data
-        switch ROIArchiveFormat.classify(data) {
-        case .jsonInterchange:
-            let series: ROIInterchangeSeries
-            do { series = try ROIInterchange.decode(data) } catch {
-                return "ROI: " + error.localizedDescription
-            }
-            switch HorosLegacyROISeg.convert(series) {
-            case .failure(let refusal): return "ROI: " + SEGViewerSession.describe(refusal)
-            case .success(let converted):
-                do { bytes = try DicomSEGCodec.encode(converted) } catch {
-                    return "ROI: " + error.localizedDescription
-                }
-            }
-        case .typedstream, .keyedArchive:
-            return "ROI: " + SEGViewerSession.describe(HorosLegacyROISeg.convertTypedstreamArchive(data))
-        case .empty, .unknown:
-            break
+    public func load(_ data: Data) -> String? { load(data, sliceOrigins: []) }
+
+    /// `sliceOrigins` are the patient positions of the slices of the open
+    /// volume, which tell the slices a segmentation leaves out from those the
+    /// series does not have.
+    public func load(_ data: Data, sliceOrigins: [[Double]]) -> String? {
+        guard isCurrent else { return Self.closedVolume }
+        switch reader(sliceOrigins: sliceOrigins).read(data) {
+        case .surfaces(let read): return show(read)
+        case .refused(let reason): return reason
+        case .stopped: return nil
         }
-        var document = DicomSEGCodec.decode(bytes)
-        guard document.diagnoses.isEmpty else {
-            return "SEG: " + document.diagnoses.map(\.rawValue).joined(separator: ", ")
-        }
-        guard !document.segments.isEmpty,
-              Set(document.segments.map(\.number)).count == document.segments.count,
-              Set(document.segments.map(\.trackingUID)).count == document.segments.count,
-              document.segments.allSatisfy({ !$0.trackingUID.isEmpty }) else {
-            return "The SEG segment identities are missing or duplicated."
-        }
-        guard document.kind == .binary,
-              document.segments.allSatisfy({ $0.kind == .binary }) else {
-            return "A fractional SEG requires an explicit threshold before surface extraction."
-        }
-        guard document.identity.studyInstanceUID == identity.studyInstanceUID,
-              !identity.frameOfReferenceUID.isEmpty,
-              document.identity.frameOfReferenceUID == identity.frameOfReferenceUID else {
-            return "The SEG belongs to a different study or frame of reference."
-        }
-        let references = Set(document.identity.sourceSOPInstanceUIDs)
-        guard !references.isEmpty, references.isSubset(of: sourceSOPs) else {
-            return "The SEG references images outside the open source volume."
-        }
-        // The general series reference is not a substitute for functional-group
-        // provenance: inspect every SourceImage item, including multiframe SOPs.
-        for reference in document.segments.flatMap(\.frameReferences).flatMap({ $0 }) {
-            guard references.contains(reference.sopInstanceUID),
-                  let available = sourceFrames[reference.sopInstanceUID],
-                  let count = sourceFrameCounts[reference.sopInstanceUID] else {
-                return "The SEG frame references images outside the open source volume."
-            }
-            if reference.frameNumbers.isEmpty {
-                guard available.count == count else {
-                    return "The SEG references a complete multiframe image outside the open timepoint."
-                }
-            } else if !Set(reference.frameNumbers).isSubset(of: available) {
-                return "The SEG references frames outside the open source volume."
-            }
-        }
-        let geometry = document.geometry
-        guard geometry.rows > 0, geometry.columns > 0, geometry.frames > 0,
-              geometry.rows <= Int.max / geometry.columns,
-              geometry.spacingRow.isFinite, geometry.spacingRow > 0,
-              geometry.spacingCol.isFinite, geometry.spacingCol > 0,
-              geometry.sliceThickness.isFinite, geometry.sliceThickness > 0,
-              geometry.orientation.count == 6,
-              geometry.orientation.allSatisfy(\.isFinite),
-              geometry.frameOrigins.count == geometry.frames,
-              geometry.frameOrigins.allSatisfy({ $0.count == 3 && $0.allSatisfy(\.isFinite) }),
-              document.segments.allSatisfy({ $0.frames.count == geometry.frames &&
-                  $0.frames.allSatisfy({ $0.count == geometry.rows * geometry.columns }) }) else {
-            return "The SEG geometry is incomplete or invalid."
-        }
-        let col = SIMD3(geometry.orientation[0], geometry.orientation[1], geometry.orientation[2])
-        let row = SIMD3(geometry.orientation[3], geometry.orientation[4], geometry.orientation[5])
-        guard abs(simd_length(col) - 1) < 1e-5, abs(simd_length(row) - 1) < 1e-5,
-              abs(simd_dot(col, row)) < 1e-5 else { return "The SEG orientation is invalid." }
-        let normal = simd_cross(col, row)
-        let positions = geometry.frameOrigins.map { simd_dot(SIMD3($0[0], $0[1], $0[2]), normal) }
-        if positions.count > 1 {
-            let increasing = positions[1] > positions[0]
-            guard zip(positions, positions.dropFirst()).allSatisfy({ increasing ? $0 < $1 : $0 > $1 }) else {
-                return "The SEG planes are coincident or unordered."
-            }
-        }
+    }
+
+    /// What reads a file for this session, on any thread: `load` in two parts,
+    /// the reading, which takes long for a large file, and `show`.
+    func reader(sliceOrigins: [[Double]]) -> SEGFileReader {
+        SEGFileReader(studyInstanceUID: identity.studyInstanceUID, frameOfReferenceUID: identity.frameOfReferenceUID, sourceSOPs: sourceSOPs,
+                      sourceFrames: sourceFrames, sourceFrameCounts: sourceFrameCounts, sourceOrigins: sourceOrigins, sliceOrigins: sliceOrigins)
+    }
+
+    /// Puts what `reader` read in the place of the current SEG, unless the
+    /// volume it was read for is no longer open; returns why it was not.
+    func show(_ read: SEGFileReader.Surfaces) -> String? {
+        guard isCurrent else { return Self.closedVolume }
+        var document = read.document
         let saved = preferences.dictionary(forKey: presentationKey) as? [String: [String: Double]] ?? [:]
         var opacities: [String: Double] = [:]
         for index in document.segments.indices {
@@ -184,31 +122,15 @@ public final class SEGViewerSession: NSObject {
                 opacities[uid] = state["opacity"]
             }
         }
-        // The sources are instances of the volume open here: an object that
-        // does not say which series they are of (what this application wrote
-        // before did not) is told, so that what is exported from it does.
-        document.identity.sourceSeries = document.identity.namingSourceSeries { sourceOrigins[$0] }
         let next = DicomSEGStore(document: document, surfaceOpacities: opacities)
-        let surfaceSet = HorosSEGSurfaceSet(store: next)
-        guard surfaceSet.overlays.allSatisfy({ $0.inspection.closed &&
-            HorosSEGSurface.volumeIsCoherent(meshCm3: $0.inspection.volumeCm3,
-                                             maskCm3: $0.maskVolumeCm3) }) else {
-            return "This SEG mask does not produce a closed surface."
-        }
         store = next
-        surfaces = surfaceSet
+        surfaces = HorosSEGSurfaceSet(store: next, sliceOrigins: read.sliceOrigins, made: read.overlays)
         reload()
         return nil
     }
 
-    static func describe(_ refusal: HorosLegacyROISeg.Refusal) -> String {
-        switch refusal {
-        case .missingIdentity:
-            return "This ROI archive has no SOP or Frame of Reference identity and cannot be matched to the open volume; export it as ROI interchange JSON from its series first."
-        case .missingGeometry: return "The ROI document has no image geometry."
-        case .emptyMask: return "No ROI in the document covers any pixel."
-        case .unsupportedType: return "Only brush, closed polygon, rectangle, oval and pencil ROIs become SEG regions."
-        }
+    private static var closedVolume: String {
+        NSLocalizedString("The source volume is no longer available.", comment: "SEG Surfaces: why a segmentation or a document of ROIs is refused")
     }
 
     @objc public func rename(_ number: UInt16, label: String) {
@@ -236,9 +158,13 @@ public final class SEGViewerSession: NSObject {
     @objc public func redo() { guard isCurrent else { return }; _ = store?.redo(); reload() }
     @objc public var canUndo: Bool { isCurrent && store?.canUndo == true }
     @objc public var canRedo: Bool { isCurrent && store?.canRedo == true }
-    @objc public func exportDerived() throws -> Data {
+    @objc public func exportDerived() throws -> Data { try exportDerived(header: DicomSEGHeader()) }
+
+    /// `header` tells the patient and the study of the open series, which the
+    /// object is written for.
+    public func exportDerived(header: DicomSEGHeader) throws -> Data {
         guard isCurrent, let store else { throw DicomSEGDiagnosis.incompatibleGeometry }
-        return try store.exportDerived()
+        return try store.exportDerived(header: header)
     }
     @objc public func close() {
         store = nil; surfaces = nil; snapshots = []
@@ -257,6 +183,200 @@ public final class SEGViewerSession: NSObject {
     }
 }
 
+/// Reads a segmentation, or a document of ROIs, checks that it is of the open
+/// volume and makes its surfaces: all that takes long of an import, which
+/// needs nothing of the session but what is here.
+struct SEGFileReader: Sendable {
+    let studyInstanceUID: String
+    let frameOfReferenceUID: String
+    let sourceSOPs: Set<String>
+    let sourceFrames: [String: Set<Int>]
+    let sourceFrameCounts: [String: Int]
+    let sourceOrigins: [String: DicomSEGSourceSeries]
+    let sliceOrigins: [[Double]]
+
+    /// A document and the surface of each of its segments, in their order.
+    struct Surfaces {
+        let document: DicomSEGDocument
+        let overlays: [HorosSEGSurfaceOverlay]
+        let sliceOrigins: [[Double]]
+    }
+
+    enum Outcome {
+        case surfaces(Surfaces)
+        /// Why the file cannot be shown on the volume.
+        case refused(String)
+        case stopped
+    }
+
+    /// The part of the work that decoding is, for its progress.
+    private static let decodingPart = 0.2
+
+    /// `goesOn` is told how far the reading is, from 0 to 1, and answers
+    /// whether to go on.
+    func read(_ data: Data, goesOn: (Double) -> Bool = { _ in true }) -> Outcome {
+        // Identified ROI interchange documents go through the existing
+        // legacy converter and then the same SEG checks as any other file.
+        // Typedstream archives carry no SOP identity and are refused as such.
+        var bytes = data
+        switch ROIArchiveFormat.classify(data) {
+        case .jsonInterchange:
+            let series: ROIInterchangeSeries
+            do { series = try ROIInterchange.decode(data) } catch {
+                return .refused("ROI: " + error.localizedDescription)
+            }
+            // A 4D series is exported with the ROIs of all its time points, at the same
+            // positions; this volume is one of them, whose images it knows.
+            if Set(series.images.map(\.temporalIndex)).count > 1 {
+                let shown = series.images.filter { sourceFrames[$0.sopInstanceUID ?? ""]?.contains($0.frame + 1) == true }
+                if !shown.isEmpty { series.images = shown }
+            }
+            switch HorosLegacyROISeg.convert(series, multiframeSOPInstanceUIDs: Set(sourceFrameCounts.filter { $0.value > 1 }.keys),
+                                             sopClassUIDs: sourceOrigins.compactMapValues { $0.instances.first?.sopClassUID }) {
+            case .failure(let refusal): return .refused("ROI: " + Self.describe(refusal))
+            case .success(let converted):
+                do { bytes = try DicomSEGCodec.encode(converted, namingUnclassedSources: true) } catch {
+                    return .refused("ROI: " + error.localizedDescription)
+                }
+            }
+        case .typedstream, .keyedArchive:
+            return .refused("ROI: " + Self.describe(HorosLegacyROISeg.convertTypedstreamArchive(data)))
+        case .empty, .unknown:
+            break
+        }
+        var stopped = false
+        var document = DicomSEGCodec.decode(bytes) { part in
+            stopped = stopped || !goesOn(part * Self.decodingPart)
+            return !stopped
+        }
+        if stopped { return .stopped }
+        guard document.diagnoses.isEmpty else {
+            return .refused("SEG: " + document.diagnoses.map(\.message).sorted().joined(separator: "\n"))
+        }
+        // Tracking UID is optional (PS 3.3 C.8.20.2). A segment without one is
+        // known by its number in this object, whenever it is opened.
+        let instance = document.identity.sopInstanceUID
+        if !instance.isEmpty {
+            for index in document.segments.indices where document.segments[index].trackingUID.isEmpty {
+                document.segments[index].trackingUID = Self.trackingUID(ofSegment: document.segments[index].number, in: instance)
+            }
+        }
+        guard !document.segments.isEmpty,
+              Set(document.segments.map(\.number)).count == document.segments.count,
+              Set(document.segments.map(\.trackingUID)).count == document.segments.count,
+              document.segments.allSatisfy({ !$0.trackingUID.isEmpty }) else {
+            return .refused(NSLocalizedString("The SEG segment identities are missing or duplicated.", comment: "SEG Surfaces: why a segmentation or a document of ROIs is refused"))
+        }
+        guard document.kind == .binary,
+              document.segments.allSatisfy({ $0.kind == .binary }) else {
+            return .refused(NSLocalizedString("A fractional SEG requires an explicit threshold before surface extraction.", comment: "SEG Surfaces: why a segmentation or a document of ROIs is refused"))
+        }
+        guard document.identity.studyInstanceUID == studyInstanceUID,
+              !frameOfReferenceUID.isEmpty,
+              document.identity.frameOfReferenceUID == frameOfReferenceUID else {
+            return .refused(NSLocalizedString("The SEG belongs to a different study or frame of reference.", comment: "SEG Surfaces: why a segmentation or a document of ROIs is refused"))
+        }
+        let references = Set(document.identity.sourceSOPInstanceUIDs)
+        guard !references.isEmpty, references.isSubset(of: sourceSOPs) else {
+            return .refused(NSLocalizedString("The SEG references images outside the open source volume.", comment: "SEG Surfaces: why a segmentation or a document of ROIs is refused"))
+        }
+        // The general series reference is not a substitute for functional-group
+        // provenance: inspect every SourceImage item, including multiframe SOPs.
+        for reference in document.segments.flatMap(\.frameReferences).flatMap({ $0 }) {
+            guard references.contains(reference.sopInstanceUID),
+                  let available = sourceFrames[reference.sopInstanceUID],
+                  let count = sourceFrameCounts[reference.sopInstanceUID] else {
+                return .refused(NSLocalizedString("The SEG frame references images outside the open source volume.", comment: "SEG Surfaces: why a segmentation or a document of ROIs is refused"))
+            }
+            if reference.frameNumbers.isEmpty {
+                guard available.count == count else {
+                    return .refused(NSLocalizedString("The SEG references a complete multiframe image outside the open timepoint.", comment: "SEG Surfaces: why a segmentation or a document of ROIs is refused"))
+                }
+            } else if !Set(reference.frameNumbers).isSubset(of: available) {
+                return .refused(NSLocalizedString("The SEG references frames outside the open source volume.", comment: "SEG Surfaces: why a segmentation or a document of ROIs is refused"))
+            }
+        }
+        let geometry = document.geometry
+        guard geometry.rows > 0, geometry.columns > 0, geometry.frames > 0,
+              geometry.rows <= Int.max / geometry.columns,
+              geometry.spacingRow.isFinite, geometry.spacingRow > 0,
+              geometry.spacingCol.isFinite, geometry.spacingCol > 0,
+              geometry.sliceThickness.isFinite, geometry.sliceThickness > 0,
+              geometry.orientation.count == 6,
+              geometry.orientation.allSatisfy(\.isFinite),
+              geometry.frameOrigins.count == geometry.frames,
+              geometry.frameOrigins.allSatisfy({ $0.count == 3 && $0.allSatisfy(\.isFinite) }),
+              document.segments.allSatisfy({ $0.frames.count == geometry.frames &&
+                  $0.frames.allSatisfy({ $0.count == geometry.rows * geometry.columns }) }) else {
+            return .refused(NSLocalizedString("The SEG geometry is incomplete or invalid.", comment: "SEG Surfaces: why a segmentation or a document of ROIs is refused"))
+        }
+        let col = SIMD3(geometry.orientation[0], geometry.orientation[1], geometry.orientation[2])
+        let row = SIMD3(geometry.orientation[3], geometry.orientation[4], geometry.orientation[5])
+        guard abs(simd_length(col) - 1) < 1e-5, abs(simd_length(row) - 1) < 1e-5,
+              abs(simd_dot(col, row)) < 1e-5 else { return .refused(NSLocalizedString("The SEG orientation is invalid.", comment: "SEG Surfaces: why a segmentation or a document of ROIs is refused")) }
+        let normal = simd_cross(col, row)
+        let positions = geometry.frameOrigins.map { simd_dot(SIMD3($0[0], $0[1], $0[2]), normal) }
+        if positions.count > 1 {
+            // Planes shifted within one another are at one position but for the rounding of their decimals.
+            let step = positions[1] > positions[0] ? DicomSEGCodec.positionTolerance : -DicomSEGCodec.positionTolerance
+            guard zip(positions, positions.dropFirst()).allSatisfy({ step > 0 ? $1 - $0 > step : $1 - $0 < step }) else {
+                return .refused(NSLocalizedString("The SEG planes are coincident or unordered.", comment: "SEG Surfaces: why a segmentation or a document of ROIs is refused"))
+            }
+        }
+        // The sources are instances of the volume open here: an object that
+        // does not say which series they are of (what this application wrote
+        // before did not) is told, so that what is exported from it does. So
+        // is one that has no class for them, or CT Image Storage for images
+        // of another, as was written before whatever they were.
+        document.identity.sourceSeries = document.identity.namingSourceSeries { sourceOrigins[$0] }
+        for segment in document.segments.indices {
+            document.segments[segment].frameReferences = document.segments[segment].frameReferences.map { references in
+                references.map { reference in
+                    var reference = reference
+                    reference.sopClassUID = DicomSEGSourceInstance.sopClass(
+                        stated: reference.sopClassUID, known: sourceOrigins[reference.sopInstanceUID]?.instances.first?.sopClassUID ?? "")
+                    return reference
+                }
+            }
+        }
+        let planes = HorosSEGSurfacePlanes(document.geometry, sliceOrigins: sliceOrigins)
+        var overlays: [HorosSEGSurfaceOverlay] = []
+        for segment in document.segments {
+            let made = Double(overlays.count) / Double(document.segments.count)
+            guard goesOn(Self.decodingPart + (1 - Self.decodingPart) * made) else { return .stopped }
+            let overlay = HorosSEGSurface.overlay(segment: planes.fill(segment), geometry: planes.geometry)
+            // Voxels in contact at an edge alone make a surface that is not a
+            // manifold, but has no opening: what counts is that it encloses the mask.
+            guard let volume = ROISurfaceAlgorithm.watertightVolumeCm3(overlay.mesh),
+                  HorosSEGSurface.volumeIsCoherent(meshCm3: volume, maskCm3: overlay.maskVolumeCm3) else {
+                return .refused(NSLocalizedString("This SEG mask does not produce a closed surface.", comment: "SEG Surfaces: why a segmentation or a document of ROIs is refused"))
+            }
+            overlays.append(overlay)
+        }
+        guard goesOn(1) else { return .stopped }
+        return .surfaces(Surfaces(document: document, overlays: overlays, sliceOrigins: sliceOrigins))
+    }
+
+    /// The identity given to segment `number` of the object `instance`, which
+    /// states none: always the same, as what is saved for a segment, its
+    /// opacity and visibility, is found by it. 2.25 and a number of 128 bits.
+    private static func trackingUID(ofSegment number: UInt16, in instance: String) -> String {
+        let digest = SHA256.hash(data: Data("\(instance)/\(number)".utf8))
+        return "2.25.\(digest.prefix(16).reduce(UInt128(0)) { $0 << 8 | UInt128($1) })"
+    }
+
+    static func describe(_ refusal: HorosLegacyROISeg.Refusal) -> String {
+        switch refusal {
+        case .missingIdentity:
+            return NSLocalizedString("This ROI archive has no SOP or Frame of Reference identity and cannot be matched to the open volume; export it as ROI interchange JSON from its series first.", comment: "SEG Surfaces: why a segmentation or a document of ROIs is refused")
+        case .missingGeometry: return NSLocalizedString("The ROI document has no image geometry.", comment: "SEG Surfaces: why a segmentation or a document of ROIs is refused")
+        case .emptyMask: return NSLocalizedString("No ROI in the document covers any pixel.", comment: "SEG Surfaces: why a segmentation or a document of ROIs is refused")
+        case .severalTimePoints: return NSLocalizedString("This document has ROIs on several 4D phases, and only those of the phase shown can be imported. Show the phase they are on, then try again.", comment: "Import of ROIs as surfaces, from the JSON document of a 4D series")
+        case .unsupportedType: return NSLocalizedString("Only brush, closed polygon, rectangle, oval and pencil ROIs become SEG regions.", comment: "SEG Surfaces: why a segmentation or a document of ROIs is refused")
+        }
+    }
+}
+
 @objc(HorosSEGViewerSurface)
 public final class SEGViewerSurface: NSObject {
     @objc public let number: UInt16
@@ -272,7 +392,7 @@ public final class SEGViewerSurface: NSObject {
         number = overlay.segmentNumber; trackingUID = overlay.trackingUID
         label = overlay.name; red = overlay.color.r; green = overlay.color.g; blue = overlay.color.b
         opacity = overlay.opacity; visible = overlay.visible
-        mesh = HorosSEGSurfaceMesh(mesh: overlay.mesh, maskVolumeCm3: overlay.maskVolumeCm3)
+        mesh = overlay.transfer
         super.init()
     }
 }

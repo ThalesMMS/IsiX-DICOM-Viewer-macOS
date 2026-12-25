@@ -250,6 +250,9 @@ public final class OSICustomImageAnnotations: NSPreferencePane {
             didChangeValue(forKey: "layoutController")
             sameAsDefaultButton?.isHidden = true
             resetDefaultButton?.isHidden = false
+        } else {
+            // The pane is made once for the whole run: the layouts may have been loaded, reset or synchronized since.
+            layoutControllerValue?.reloadLayoutDictionary()
         }
     }
 

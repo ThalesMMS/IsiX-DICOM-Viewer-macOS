@@ -73,6 +73,8 @@ import simd
     private var task: Task<Void, Never>?
 
     static func segment(_ stroke: StructureBrushStroke, in viewer: ViewerController) {
+        // The model is given the slices beside the one traced on.
+        viewer.putSlicesInSpatialOrder()
         guard let content = viewer.window?.contentView,
               let trace = ViewerStructureTrace(viewer: viewer, stroke: stroke) else { return }
         cancel(in: viewer.window)
@@ -211,9 +213,13 @@ import simd
                     return
                 }
                 progress.stopAnimation(nil)
-                if let pendingDownload, pendingDownload != install, error as? CTOrganModel.Failure == .missing {
+                let failure = error as? CTOrganModel.Failure
+                if let pendingDownload, pendingDownload != install, failure == .missing || failure == .damaged {
                     download.isHidden = false
-                    message.stringValue = pendingDownload == .extended
+                    message.stringValue = failure == .damaged
+                        ? NSLocalizedString("The installed model is damaged. Download it again to replace it. Images stay on this Mac.",
+                                            comment: "Structure brush: a file of the downloaded model is missing or altered")
+                        : pendingDownload == .extended
                         ? NSLocalizedString("The wider field also covers bones, vessels and muscles. Images stay on this Mac.", comment: "")
                         : NSLocalizedString("Download once to detect organs locally. Images stay on this Mac.", comment: "")
                     return

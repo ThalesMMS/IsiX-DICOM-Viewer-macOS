@@ -169,6 +169,7 @@ public final class PluginManagerController: NSWindowController {
 }
 #else
 import AppKit
+import IsiXDatabase
 import IsiXPluginLoading
 import IsiXStorage
 import Synchronization
@@ -186,10 +187,8 @@ import UniformTypeIdentifiers
     @objc(changeAvailabilityOfPluginWithName:to:) func changeAvailabilityOfPlugin(withName pluginName: String?, to availability: String?)
     @discardableResult
     @objc(deletePluginWithName:) func deletePlugin(withName pluginName: String?) -> String?
-    @discardableResult
-    @objc(deletePluginWithName:availability:isActive:) func deletePlugin(withName pluginName: String?, availability: String?, isActive: Bool) -> String?
     @objc(userActivePluginsDirectoryPath) func userActivePluginsDirectoryPath() -> String?
-    @objc(movePluginFromPath:toPath:) func movePlugin(fromPath sourcePath: String?, toPath destinationPath: String?)
+    @objc(movePluginFromPath:toPath:) func movePlugin(fromPath sourcePath: String?, toPath destinationPath: String?) -> Bool
     @objc(loadPluginAtPath:) func loadPlugin(atPath path: String?)
 }
 
@@ -293,12 +292,9 @@ public final class PluginManagerController: NSWindowController {
         NotificationCenter.default.removeObserver(self)
     }
 
+    // Keep the selector for existing plugins. The notice stays in the window across focus changes.
     @objc(windowDidBecomeMain:)
-    public func windowDidBecomeMain(_ notification: Notification) {
-        if AppController.isFDACleared() {
-            HorosAlertPanel.runCritical(title: NSLocalizedString("Important Notice", comment: ""), message: NSLocalizedString("Plugins are not certified for primary diagnosis in medical imaging, unless specifically written by the plugin author(s).", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-        }
-    }
+    public func windowDidBecomeMain(_ notification: Notification) {}
 
     // MARK: -
     // MARK: installed
@@ -330,11 +326,11 @@ public final class PluginManagerController: NSWindowController {
         return PluginManager.offeredAvailabilities() as NSArray
     }
 
-    /// The row of the table's arranged objects: -objectAtIndex: raises for a
-    /// row outside the list (-1 when nothing was clicked), as it did.
+    /// A table action can arrive without a clicked or selected row.
     private func arrangedPlugin(atRow row: Int) -> NSDictionary? {
-        let pluginsList = pluginsArrayController?.arrangedObjects as? NSArray
-        return pluginsList?.object(at: row) as? NSDictionary
+        guard let pluginsList = pluginsArrayController?.arrangedObjects as? NSArray,
+              row >= 0, row < pluginsList.count else { return nil }
+        return pluginsList.object(at: row) as? NSDictionary
     }
 
     private static func boolValue(_ value: Any?) -> Bool {
@@ -351,49 +347,43 @@ public final class PluginManagerController: NSWindowController {
 
     @IBAction @objc(modifiyActivation:)
     public func modifiyActivation(_ sender: Any!) {
-        let clickedRow = pluginTable?.clickedRow ?? 0
-        let pluginName = arrangedPlugin(atRow: clickedRow)?.object(forKey: "name") as? String
-        let pluginIsActive = Self.boolValue(arrangedPlugin(atRow: clickedRow)?.object(forKey: "active"))
+        guard let clickedRow = pluginTable?.clickedRow, let plugin = arrangedPlugin(atRow: clickedRow),
+              let entryPath = plugin["entryPath"] as? String else { return }
+        let pluginIsActive = Self.boolValue(plugin["active"])
 
         if !pluginIsActive {
-            pluginManager.deactivatePlugin(withName: pluginName)
+            pluginManager.deactivatePlugin(withName: entryPath)
         } else {
-            pluginManager.activatePlugin(withName: pluginName)
+            pluginManager.activatePlugin(withName: entryPath)
         }
 
         refreshPluginList()
-        pluginTable?.selectRowIndexes(IndexSet(integer: pluginTable?.clickedRow ?? 0), byExtendingSelection: false)
+        if clickedRow < (pluginTable?.numberOfRows ?? 0) {
+            pluginTable?.selectRowIndexes(IndexSet(integer: clickedRow), byExtendingSelection: false)
+        }
     }
 
     @IBAction @objc(delete:)
     public func delete(_ sender: Any!) {
-        if ((pluginsArrayController?.arrangedObjects as? NSArray)?.count ?? 0) == 0 {
-            return
-        }
+        // Capture the entry before the confirmation runs a nested event loop.
+        guard let row = pluginTable?.selectedRow,
+              let entryPath = arrangedPlugin(atRow: row)?["entryPath"] as? String else { return }
 
         if HorosAlertPanel.runInformational(title: NSLocalizedString("Delete a plugin", comment: ""),
                                             message: NSLocalizedString("Are you sure you want to delete the selected plugin?", comment: ""),
                                             defaultButton: NSLocalizedString("OK", comment: ""),
                                             alternateButton: NSLocalizedString("Cancel", comment: ""),
                                             otherButton: nil) == HorosAlertPanel.defaultResponse {
-            let selectedRow = pluginTable?.selectedRow ?? 0
-            let pluginName = arrangedPlugin(atRow: selectedRow)?.object(forKey: "name") as? String
-            let availability = arrangedPlugin(atRow: selectedRow)?.object(forKey: "availability") as? String
-            let pluginIsActive = Self.boolValue(arrangedPlugin(atRow: selectedRow)?.object(forKey: "active"))
-
-            pluginManager.deletePlugin(withName: pluginName,
-                                       availability: availability,
-                                       isActive: pluginIsActive)
-
+            pluginManager.deletePlugin(withName: entryPath)
             refreshPluginList()
         }
     }
 
     @IBAction @objc(modifiyAvailability:)
     public func modifiyAvailability(_ sender: Any!) {
-        let pluginName = arrangedPlugin(atRow: pluginTable?.clickedRow ?? 0)?.object(forKey: "name") as? String
-
-        pluginManager.changeAvailabilityOfPlugin(withName: pluginName, to: (sender as? NSControl)?.selectedCell()?.title)
+        guard let row = pluginTable?.clickedRow,
+              let entryPath = arrangedPlugin(atRow: row)?["entryPath"] as? String else { return }
+        pluginManager.changeAvailabilityOfPlugin(withName: entryPath, to: (sender as? NSControl)?.selectedCell()?.title)
 
         refreshPluginList() // needed to restore the availability menu in case the user did provided a good admin password
     }
@@ -430,10 +420,7 @@ public final class PluginManagerController: NSWindowController {
             return
         }
 
-        for case let viewer as ViewerController in (ViewerController.getDisplayed2DViewers() as NSArray?) ?? NSArray() {
-            viewer.window?.close()
-        }
-
+        // The viewers stay open: nothing done here unloads the code of a plugin, and what needs it asks for a restart.
         super.showWindow(sender)
 
         refreshPluginList()
@@ -583,6 +570,7 @@ public final class PluginManagerController: NSWindowController {
     /// its header after that.
     public override func windowDidLoad() {
         super.windowDidLoad()
+        addClinicalUseNotice()
         if let item = tabView?.tabViewItems.first(where: { ($0.identifier as? String) == "catalog" }) {
             catalogPane.attach(to: self, item: item)
         }
@@ -595,6 +583,24 @@ public final class PluginManagerController: NSWindowController {
             column.minWidth = max(column.minWidth, ceil(column.headerCell.cellSize.width))
         }
         pluginTable.sizeToFit()
+    }
+
+    // The footer belongs to the window so it stays visible on both tabs, outside the scrolling lists.
+    private func addClinicalUseNotice() {
+        guard let tabView, let content = tabView.superview else { return }
+        let notice = NSTextField(wrappingLabelWithString: NSLocalizedString("IsiX does not validate plugins for clinical use.", comment: "Plugin Manager footer"))
+        notice.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        notice.textColor = .secondaryLabelColor
+        notice.alignment = .center
+        var tabs = tabView.frame
+        notice.preferredMaxLayoutWidth = tabs.width
+        let height = ceil(notice.fittingSize.height)
+        notice.frame = NSRect(x: tabs.minX, y: tabs.minY, width: tabs.width, height: height)
+        notice.autoresizingMask = [.width, .maxYMargin]
+        content.addSubview(notice)
+        tabs.origin.y += height + 4
+        tabs.size.height -= height + 4
+        tabView.frame = tabs
     }
 
     @objc(refreshPluginList)
@@ -654,7 +660,11 @@ public final class PluginManagerController: NSWindowController {
         // Query/fragment belong to the request URL, never to the local filename.
         let downloadedFilePath = (FileManager.default.tmpDirPath() as NSString).appendingPathComponent(fileName)
 
-        guard let url = components.url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
+        guard let url = components.url, PluginPackageDownload.accepts(url) else {
+            downloadStatusTextField?.isHidden = false
+            downloadStatusTextField?.stringValue = NSLocalizedString("Download failed", comment: "")
+            return
+        }
         guard downloadingPlugins.withLock({ $0[downloadedFilePath] == nil }) else {
             NSLog("---- Already downloading...")
             return
@@ -766,36 +776,56 @@ public final class PluginManagerController: NSWindowController {
             return
         }
 
-        let oldPath = pluginManager.deletePlugin(withName: pluginFileName)
-
-        // determine in which directory to install the plugin (default = user dir, or if the plugin was already installed: in the same dir)
-        let installDirectoryPath: String?
-
-        if let oldPath = oldPath {
-            installDirectoryPath = oldPath
-        } else {
-            installDirectoryPath = pluginManager.userActivePluginsDirectoryPath()
+        guard let pluginPath, let pluginFileName else { return }
+        let installed = (pluginManager.pluginsList() ?? []).compactMap { row -> (path: String, active: Bool)? in
+            guard let row = row as? NSDictionary, let path = row["entryPath"] as? String,
+                  (path as NSString).lastPathComponent == pluginFileName else { return nil }
+            return (path, row["active"] as? Bool ?? false)
         }
-
-        if let installDirectoryPath = installDirectoryPath, !FileManager.default.fileExists(atPath: installDirectoryPath) {
-            try? FileManager.default.createDirectory(atPath: installDirectoryPath, withIntermediateDirectories: true, attributes: nil)
-        }
-
-        // movePlugin takes the complete bundle destination, not its parent folder.
-        let installedPath = pluginFileName.flatMap { (installDirectoryPath as NSString?)?.appendingPathComponent($0) }
-        pluginManager.movePlugin(fromPath: pluginPath, toPath: installedPath)
-
-        guard let installedPath,
-              FileManager.default.fileExists(atPath: installedPath),
-              !FileManager.default.fileExists(atPath: pluginPath ?? "") else {
-            statusTextField?.stringValue = NSLocalizedString("The plugin could not be moved. Its activation or location change was not completed. Check folder permissions and try again.", comment: "")
+        guard installed.count <= 1 else {
             statusProgressIndicator?.isHidden = true
             statusProgressIndicator?.stopAnimation(self)
+            statusTextField?.isHidden = true
+            HorosAlertPanel.runCritical(title: NSLocalizedString("Plugin", comment: ""),
+                                        message: NSLocalizedString("Multiple installations of this plugin exist. Resolve the duplicates in Plugins Manager before updating. No installation was changed.", comment: ""),
+                                        defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
             return
+        }
+        let installedPath: String
+        if let existing = installed.first {
+            // Keep the old installation until the replacement has passed
+            // preflight and can be swapped in, including for disabled plugins.
+            installedPath = existing.path
+            do {
+                let source = URL(fileURLWithPath: pluginPath)
+                let destination = URL(fileURLWithPath: installedPath)
+                try PluginManager.replaceInstalledPlugin(at: destination, with: source)
+                if source.resolvingSymlinksInPath() != destination.resolvingSymlinksInPath() {
+                    try? FileManager.default.removeItem(at: source)
+                }
+                PluginManager.askForRestartAfterPluginChanges()
+            } catch {
+                statusProgressIndicator?.isHidden = true
+                statusProgressIndicator?.stopAnimation(self)
+                statusTextField?.isHidden = true
+                HorosAlertPanel.runCritical(title: NSLocalizedString("Plugin", comment: ""),
+                                            message: String(format: NSLocalizedString("The plugin update could not be completed. The existing installation was preserved. Check destination permissions and available space. %@", comment: ""), error.localizedDescription),
+                                            defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+                return
+            }
+        } else {
+            let installDirectoryPath = pluginManager.userActivePluginsDirectoryPath()
+            installedPath = (installDirectoryPath as NSString?)?.appendingPathComponent(pluginFileName) ?? ""
+            guard !installedPath.isEmpty, pluginManager.movePlugin(fromPath: pluginPath, toPath: installedPath) else {
+                statusTextField?.stringValue = NSLocalizedString("The plugin could not be moved. Its activation or location change was not completed. Check folder permissions and try again.", comment: "")
+                statusProgressIndicator?.isHidden = true
+                statusProgressIndicator?.stopAnimation(self)
+                return
+            }
         }
 
         // Load only the bundle actually installed, and never report a failed move as success.
-        pluginManager.loadPlugin(atPath: installedPath)
+        if installed.first?.active != false { pluginManager.loadPlugin(atPath: installedPath) }
 
         statusTextField?.stringValue = NSLocalizedString("Plugin Installed", comment: "")
         statusProgressIndicator?.isHidden = true
@@ -816,12 +846,14 @@ public final class PluginManagerController: NSWindowController {
         }
 
         do {
+            let literal = try ZipLiteralPath(path)
+            defer { literal.remove() }
             try HorosObjCException.perform {
                 let aTask = Process()
                 var args = [String]()
 
                 args.append("-o")
-                args.append(path)
+                args.append(literal.path)
                 args.append("-d")
                 args.append((path as NSString).deletingLastPathComponent)
                 aTask.launchPath = "/usr/bin/unzip"
@@ -834,7 +866,7 @@ public final class PluginManagerController: NSWindowController {
                 //[aTask waitUntilExit];		// <- This is VERY DANGEROUS : the main runloop is continuing...
             }
         } catch {
-            NSLog("***** exception in %@: %@", "-[PluginManagerController unZipFileAtPath:]", Self.formatted((error as NSError).userInfo[HorosObjCExceptionKey]))
+            NSLog("***** exception in %@: %@", "-[PluginManagerController unZipFileAtPath:]", Self.formatted((error as NSError).userInfo[HorosObjCExceptionKey] ?? error.localizedDescription))
         }
 
         if FileManager.default.fileExists(atPath: (path as NSString).deletingPathExtension) {
@@ -873,6 +905,19 @@ private final class PluginDownloadActivity: Thread {
 /// synchronous delegate/activity bridge needs @unchecked Sendable until the
 /// legacy ThreadsManager activity becomes an async consumer.
 private final class PluginPackageDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    // The legacy selector supplies only a URL. The catalog separately verifies
+    // its pinned package hash. Neither path should downgrade to plaintext.
+    nonisolated static func accepts(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https" && url.host?.isEmpty == false && url.user == nil && url.password == nil
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(request.url.map(Self.accepts) == true ? request : nil)
+    }
+
     private let condition = NSCondition()
     private let destination: URL
     private let progress: @Sendable (PluginPackageDownload, Int64, Int64) -> Void

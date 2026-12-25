@@ -47,20 +47,27 @@ import IsiXImaging
 /// image's width and height: the other image, or the mask, must have them.
 extension DCMPix {
 
-    /// The product with `sub`, in place; an image of another size, from a series
-    /// of mixed sizes or a plugin, was read past its end, and is left out.
+    /// The product with `sub`, in place, which is not in the unit of either;
+    /// an image of another size, from a series of mixed sizes or a plugin, was
+    /// read past its end, and is left out. So is a colour image, this one
+    /// or the other: its pixels are four bytes, which would be taken for a value.
     final func multiply(by sub: DCMPix?) {
-        guard let sub, sub.pwidth == horos_width, sub.pheight == horos_height, let other = sub.fImage, let image = horos_fImage else { return }
+        guard let sub, sub.pwidth == horos_width, sub.pheight == horos_height, !horos_isRGB, !sub.isRGB,
+              let other = sub.fImage, let image = horos_fImage else { return }
         guard let product = multiplyImages(image, other) else { return }
         memcpy(image, product, horos_height * horos_width * MemoryLayout<Float>.size)
+        pixelsWereEdited()
+        calculatedUnit = ""
         free(product)
     }
 
-    /// The difference with `sub`, in place, under the same condition.
+    /// The difference with `sub`, in place, under the same condition: in the unit of both.
     final func subtract(_ sub: DCMPix?, absolute: Bool) {
-        guard let sub, sub.pwidth == horos_width, sub.pheight == horos_height, let other = sub.fImage, let image = horos_fImage else { return }
+        guard let sub, sub.pwidth == horos_width, sub.pheight == horos_height, !horos_isRGB, !sub.isRGB,
+              let other = sub.fImage, let image = horos_fImage else { return }
         guard let difference = arithmeticSubtractImages(image, other, absolute: absolute) else { return }
         memcpy(image, difference, horos_height * horos_width * MemoryLayout<Float>.size)
+        pixelsWereEdited()
         free(difference)
     }
 
@@ -68,10 +75,13 @@ extension DCMPix {
     /// image, where a pixel with no quotient (a divisor of zero) is
     /// ImageArithmetic.undefinedQuotient, 0, so the image stays finite.
     final func divide(by sub: DCMPix?) {
-        guard let sub, sub.pwidth == horos_width, sub.pheight == horos_height, let other = sub.fImage, let image = horos_fImage else { return }
+        guard let sub, sub.pwidth == horos_width, sub.pheight == horos_height, !horos_isRGB, !sub.isRGB,
+              let other = sub.fImage, let image = horos_fImage else { return }
         guard let ratio = ImageArithmetic.quotient(image, other, width: horos_width, height: horos_height,
                                                    offset: horos_subPixOffset) else { return }
         memcpy(image, ratio, horos_height * horos_width * MemoryLayout<Float>.size)
+        pixelsWereEdited()
+        calculatedUnit = ""
         free(ratio)
     }
 

@@ -58,8 +58,8 @@ def swift_block(text, at):
 
 
 method = source.index('public class func setMenus(_ filtersMenu: NSMenu!, _ roisMenu: NSMenu!, _ othersMenu: NSMenu!, _ dbMenu: NSMenu!)')
-start = source.index('let pluginEnum = Registry.plugins?.objectEnumerator()', method)
-loop = source.index('while let pluginFilter = pluginEnum?.nextObject() {', start)
+start = source.index('let former = Registry.value(', method)
+loop = source.index('for pluginFilter in former + ', start)
 body = source[start:start + len(swift_block(source, start))]
 if not body.rstrip().endswith('}') or loop > start + len(body):
     print('FAIL: the -setMenus loop is not where it was')
@@ -107,6 +107,11 @@ enum ObjC {
     static func exception(_ error: Error) -> NSException? { return (error as NSError).userInfo[HorosObjCExceptionKey] as? NSException }
 }
 enum Registry {
+    struct Storage {
+        var formerFilters: [String: (filter: Any, titles: Set<String>)] = [:]
+    }
+    static var storage = Storage()
+    static func value<T>(_ key: KeyPath<Storage, T>) -> T { storage[keyPath: key] }
     static var plugins: NSMutableDictionary? = nil
 }
 @objc(PluginManager) final class PluginManager: NSObject {
@@ -123,13 +128,16 @@ BODY
 }
 
 let menu = MenuPlugin()
-Registry.plugins = NSMutableDictionary(dictionary: ["Menu plugin": menu, "ROI Enhancement": NativeFilter(), "T2 Fit Map": NativeFilter(),
+let hidden = MenuPlugin()
+Registry.storage.formerFilters = ["First": (menu, ["Shared", "Other"]), "Second": (hidden, ["Shared"])]
+Registry.plugins = NSMutableDictionary(dictionary: ["Shared": menu, "Other": menu, "ROI Enhancement": NativeFilter(), "T2 Fit Map": NativeFilter(),
                                                     "Failing plugin": FailingPlugin()])
 PluginManager.runLoop()
 var failed = 0
 if menu.calls != 1 { print("FAIL: the plugin that implements -setMenus was called \(menu.calls) times"); failed += 1 }
 if logged != 1 { print("FAIL: \(logged) exceptions logged, only the failing plugin's expected"); failed += 1 }
-if guards != 4 || openGuards != 0 { print("FAIL: \(guards) crash guards opened, \(openGuards) left open"); failed += 1 }
+if hidden.calls != 1 { print("FAIL: the other plugin with the same title was called \(hidden.calls) times"); failed += 1 }
+if guards != 5 || openGuards != 0 { print("FAIL: \(guards) crash guards opened, \(openGuards) left open"); failed += 1 }
 if wrongPhase != 0 { print("FAIL: \(wrongPhase) guards of -setMenus say the plugin was running a command"); failed += 1 }
 if failed > 0 { exit(1) }
 print("ok")

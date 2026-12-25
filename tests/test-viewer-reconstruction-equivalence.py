@@ -35,9 +35,17 @@ this test ran, and passed, before the conversion). Both run over the same
 stand-ins of the viewer, its views, slices, ROIs and files, the browser and
 its database, AppController and the 3D viewers, which record what they are
 given, and over the app's own Swift classes for the 4D, MPR opening and ROI
-volume rules; the two records must be identical.
+volume rules; the two records must be identical, but for four things told since:
+the statistics asked for over images without a ROI, which the reference left
+empty, hold the partial volume and the indices of those images (GAP_DATA); and
+the next and previous buttons tell the synchronized viewers how far they moved
+within the series (KEY_IMAGE_MOVES), which those that follow by relative index
+move by, where the reference told them 0 and they stayed; and a shared database
+is told of a mark before the file has it, to read the mark to go back to; and
+the popup of the key images goes back to all images, for the next series too,
+when nothing opens (KEY_IMAGE_REFUSALS).
 
-    python3 tests/test-viewer-reconstruction-equivalence.py [--reference REV] [--current REV] [--dump DIR]
+    python3 tests/test-viewer-reconstruction-equivalence.py [--scenario volume] [--reference REV] [--current REV] [--dump DIR]
 """
 import argparse
 import difflib
@@ -57,12 +65,20 @@ VC = 'Horos/Sources/ViewerController.m'
 MARK = '- (IBAction) findNextPreviousKeyImage:(id)sender'
 SWIFT_FILES = ['ViewerController+%s.swift' % name for name in
                ('ImagePipelineSupport', 'VolumeData', 'ROIVolume', 'ReconstructionChecks', 'ThreeDViewers', 'KeyImages')]
+# What the two measures of the volume scenario over a gap tell now.
+GAP_DATA = ['data missingImages=[%s] volume=0x1.199999999999ap-1' % images for images in ('3', '3,4')]
+# The images each step of the key image scenario moves within its series; the others show another series, or none.
+KEY_IMAGE_MOVES = {'next in series': 2, 'previous in series': -1, 'next in flipped series': -1}
+# The steps that ask for key images: these files name no series, and the viewer keeps all its images.
+KEY_IMAGE_REFUSALS = ('display key images', 'display key images, none', 'display without a series')
+WRITTEN_IMAGES = '/// The images of a viewer whose pixels a plugin writes in place'
 HELPERS = ['FourDSeriesGuard.swift', 'MPROpenGeometry.swift', 'ROIVolumeGeometry.swift', 'ROIIntersliceGeometry.swift']
 # IsiXLogging first: the others that log write through it.
 MODULES = ['IsiXLogging', 'IsiXPreferences', 'IsiXImaging', 'IsiXROI']
 SCENARIOS = ['volume', 'fourd', 'open3d', 'keyimages']
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument('--scenario', choices=SCENARIOS, help='run just this scenario')
 parser.add_argument('--reference')
 parser.add_argument('--current')
 parser.add_argument('--dump', type=Path, help='write the records of both programs to this folder')
@@ -141,12 +157,18 @@ extern NSInteger informationalResponse;
 @property(nonatomic) long pwidth, pheight;
 // The pixels; DCMPix.swift names the setter setfImage:.
 @property(nonatomic, setter=setfImage:) float *fImage;
+// The same pixels at another address, which the app's DCMPix tells from other pixels.
+- (void) relocatePixelsTo:(float*)address NS_SWIFT_NAME(relocatePixels(to:));
 @property(readonly) double originX, originY, originZ;
 @property(readonly) double pixelSpacingX, pixelSpacingY;
 @property(readonly) double spacingBetweenSlices;
 @property(nonatomic) float minValueOfSeries, maxValueOfSeries;
 @property(readonly) BOOL isRGB;
 @property BOOL SUVConverted;
+@property(copy) NSString *imageType;
+// No image is of a shared database: none is asked for again.
+@property(readonly) BOOL horos_isBonjour, lacksSharedFile;
+- (void) checkLoad;
 - (void) orientation:(float*) c;
 - (void) kill8bitsImage;
 - (void) changeWLWW:(float)newWL :(float)newWW;
@@ -198,6 +220,7 @@ extern NSInteger informationalResponse;
 
 @interface FileSeriesStub : NSObject
 @property(retain, nullable) FileStudyStub *study;
+@property(readonly, getter=isDeleted) BOOL deleted;
 @end
 
 @interface FileStub : NSManagedObject {
@@ -205,6 +228,7 @@ extern NSInteger informationalResponse;
     NSMutableDictionary *values;
 }
 @property(readonly, nullable) FileSeriesStub *series;
+- (nullable NSString*) completePath;
 @end
 // The files of the viewer are DicomImage objects in the app.
 @compatibility_alias DicomImage FileStub;
@@ -299,6 +323,8 @@ extern NSInteger informationalResponse;
 // The Swift classes of the app, with the parameter types their Swift
 // declarations give them.
 @interface OrthogonalMPRViewer : Window3DController
+// The movie frame of the lists it is given, which the reference did not tell: it is not recorded.
+- (void) openedOnMovieFrame:(NSInteger) time NS_SWIFT_NAME(opened(onMovieFrame:));
 - (id) initWithPixList:(NSMutableArray*) pix :(NSMutableArray*) files :(id) vData :(ViewerController*) vC :(ViewerController*) bC;
 - (void) ApplyCLUTString:(NSString*) str;
 - (void) ApplyOpacityString:(NSString*) str;
@@ -306,6 +332,7 @@ extern NSInteger informationalResponse;
 @end
 
 @interface OrthogonalMPRPETCTViewer : Window3DController
+- (void) openedOnMovieFrame:(NSInteger) time NS_SWIFT_NAME(opened(onMovieFrame:));
 - (id) initWithPixList:(NSMutableArray*) pix :(NSMutableArray*) files :(id) vData :(ViewerController*) vC :(ViewerController*) bC;
 @property(readonly) OrthogonalMPRPETCTController *CTController NS_SWIFT_NAME(CTController);
 @property(readonly) OrthogonalMPRPETCTController *PETController NS_SWIFT_NAME(PETController);
@@ -318,11 +345,14 @@ extern NSInteger informationalResponse;
 @end
 
 @interface MPRController : Window3DController
+// The movie frame it opens on, the first in the reference: it is not recorded.
+@property(assign) int curMovieIndex;
 - (nullable id) initWithDCMPixList:(NSMutableArray*) pix filesList:(NSMutableArray*) files volumeData:(id) volume viewerController:(ViewerController*) viewer fusedViewerController:(ViewerController*) fusedViewer;
 - (void) addMoviePixList:(NSMutableArray*) pix :(id) vData;
 @end
 
 @interface CPRController : Window3DController
+@property(assign) int curMovieIndex;
 - (nullable id) initWithDCMPixList:(NSMutableArray*) pix filesList:(NSMutableArray*) files volumeData:(id) volume viewerController:(ViewerController*) viewer fusedViewerController:(ViewerController*) fusedViewer;
 - (void) addMoviePixList:(NSMutableArray*) pix :(id) vData;
 // Vessel Analysis, which the current tree's launcher turns on for its own tag only.
@@ -373,6 +403,9 @@ extern NSInteger informationalResponse;
 - (NSArray*) childrenArray: (id) item;
 - (ViewerController*) loadSeries :(NSManagedObject *)curFile :(ViewerController*) viewer :(BOOL) firstViewer keyImagesOnly:(BOOL) keyImages;
 - (ViewerController*) openViewerFromImages:(NSArray*) toOpenArray movie:(BOOL) movieViewer viewer:(ViewerController*) viewer keyImagesOnly:(BOOL) keyImages;
+// To read the files of a series again after a change of plane, which no scenario here does.
+@property(class) BOOL horos_dontShowOpenSubSeries;
+- (ViewerController*) openViewerFromImages:(NSArray*) toOpenArray movie:(BOOL) movieViewer viewer:(ViewerController*) viewer keyImagesOnly:(BOOL) keyImages tryToFlipData:(BOOL) tryToFlipData;
 @end
 
 NS_SWIFT_UI_ACTOR
@@ -407,6 +440,12 @@ NS_SWIFT_UI_ACTOR
 - (float) computeInterval;
 - (IBAction) SetThicknessInterval:(id) sender NS_SWIFT_NAME(setThicknessInterval(_:));
 - (void) displayAWarningIfNonTrueVolumicData;
+// The interval controller is a stand-in here. Exercise its new warning
+// separately from the historical 3D launcher's ordering of checks.
+- (void) beginReconstructionOrderCheck;
+- (void) putSlicesInSpatialOrder;
+- (nullable NSString *) reconstructionOrderWarning;
+- (BOOL) reviewReconstructionOrderCalibrating:(BOOL)calibrating NS_SWIFT_NAME(reviewReconstructionOrder(calibrating:));
 - (void) displayWarningIfGantryTitled;
 - (IBAction) MovieStop:(id) sender NS_SWIFT_NAME(movieStop(_:));
 - (IBAction) applyConvolutionOnSource:(id) sender;
@@ -579,6 +618,10 @@ NSInteger HorosRunCriticalAlertPanel(NSString *title, NSString *format, NSString
 
 @implementation DCMPix
 @synthesize pwidth, pheight, fImage, minValueOfSeries, maxValueOfSeries, SUVConverted;
+- (void) relocatePixelsTo:(float*)address { self.fImage = address; }
+- (BOOL) horos_isBonjour { return NO; }
+- (BOOL) lacksSharedFile { return NO; }
+- (void) checkLoad {}
 - (double) originX { return ox; }
 - (double) originY { return oy; }
 - (double) originZ { return oz; }
@@ -644,9 +687,11 @@ NSInteger HorosRunCriticalAlertPanel(NSString *title, NSString *format, NSString
 @end
 
 @implementation FileSeriesStub
+- (BOOL) isDeleted { return NO; }
 @end
 
 @implementation FileStub
+- (NSString*) completePath { return nil; }
 - (FileSeriesStub*) series {
     FileStudyStub *study = [[FileStudyStub new] autorelease];
     study.date = values[@"series.study.date"];
@@ -803,6 +848,7 @@ static int created;
 @end
 
 @implementation OrthogonalMPRViewer
+- (void) openedOnMovieFrame:(NSInteger) time {}
 - (id) initWithPixList:(NSMutableArray*) pix :(NSMutableArray*) files :(id) vData :(ViewerController*) vC :(ViewerController*) bC {
     self = [self initKind: @"OrthogonalMPR" nib: @"OrthogonalMPR" pix: pix];
     Record([NSString stringWithFormat: @"%@ init %@", Name(self), Args(@[N(pix), N(files), N(vData), N(vC), N(bC)])]);
@@ -816,6 +862,7 @@ static int created;
 @implementation OrthogonalMPRPETCTViewer {
     OrthogonalMPRPETCTController *controllers[3];
 }
+- (void) openedOnMovieFrame:(NSInteger) time {}
 - (id) initWithPixList:(NSMutableArray*) pix :(NSMutableArray*) files :(id) vData :(ViewerController*) vC :(ViewerController*) bC {
     self = [self initKind: @"PETCT" nib: @"PETCT" pix: pix];
     Record([NSString stringWithFormat: @"%@ init %@", Name(self), Args(@[N(pix), N(files), N(vData), N(vC), N(bC)])]);
@@ -982,6 +1029,10 @@ static NSMutableDictionary *seriesContent;
 - (float) computeInterval { Record([NSString stringWithFormat: @"%@ computeInterval", Name(self)]); return interval; }
 - (IBAction) SetThicknessInterval:(id) sender { Record([NSString stringWithFormat: @"%@ SetThicknessInterval %@", Name(self), Name(sender)]); }
 - (void) displayAWarningIfNonTrueVolumicData { Record([NSString stringWithFormat: @"%@ displayAWarningIfNonTrueVolumicData", Name(self)]); }
+- (void) beginReconstructionOrderCheck {}
+- (void) putSlicesInSpatialOrder {}
+- (NSString *) reconstructionOrderWarning { return nil; }
+- (BOOL) reviewReconstructionOrderCalibrating:(BOOL)calibrating { return YES; }
 - (void) displayWarningIfGantryTitled { Record([NSString stringWithFormat: @"%@ displayWarningIfGantryTitled", Name(self)]); }
 - (IBAction) MovieStop:(id) sender { Record([NSString stringWithFormat: @"%@ MovieStop %@", Name(self), Name(sender)]); }
 - (IBAction) applyConvolutionOnSource:(id) sender { Record([NSString stringWithFormat: @"%@ applyConvolutionOnSource %@", Name(self), Name(sender)]); }
@@ -993,7 +1044,8 @@ static NSMutableDictionary *seriesContent;
     ROI *m = [[ROI new] autorelease];
     Register(m, [NSString stringWithFormat: @"morph(%@,%@,%@)", Name(a), Name(b), F(ratio)]);
     m->area = a->area + (b->area - a->area) * ratio; m->valid = YES; m.type = a.type;
-    m->spline = [[NSMutableArray array] retain];
+    // A retained intermediate contour occupies its plane on the next pass.
+    m->spline = [a->spline mutableCopy];
     [morphs addObject: m];
     return m;
 }
@@ -1051,6 +1103,11 @@ static NSMutableDictionary *seriesContent;
 - (ViewerController*) openViewerFromImages:(NSArray*) toOpenArray movie:(BOOL) movieViewer viewer:(ViewerController*) viewer keyImagesOnly:(BOOL) keyImages {
     Record([NSString stringWithFormat: @"browser openViewerFromImages %@ movie %d viewer %@ keyImagesOnly %d", Name(toOpenArray), movieViewer, Name(viewer), keyImages]);
     return viewer;
+}
++ (BOOL) horos_dontShowOpenSubSeries { return NO; }
++ (void) setHoros_dontShowOpenSubSeries:(BOOL) value {}
+- (ViewerController*) openViewerFromImages:(NSArray*) toOpenArray movie:(BOOL) movieViewer viewer:(ViewerController*) viewer keyImagesOnly:(BOOL) keyImages tryToFlipData:(BOOL) tryToFlipData {
+    return [self openViewerFromImages: toOpenArray movie: movieViewer viewer: viewer keyImagesOnly: keyImages];
 }
 @end
 
@@ -1221,6 +1278,9 @@ static void volumeScenario(void) {
     Defaults(@{});
     Try(@"generate missing into a list", ^{
         NSMutableArray *generated = [NSMutableArray array]; Register(generated, @"generated");
+        // Give these contours overlapping interiors. The default three
+        // collinear points only exercise the surface point conversions.
+        for (ROI *roi in @[a, b, c]) [(MyPoint *)roi->spline[1] setY: 4];
         [v->roiList[0][4] removeObject: c]; [v->roiList[0][5] addObject: c];
         Volume3D(v, a, YES, YES, generated, YES);
         for (NSMutableArray *slice in v->roiList[0]) Record([NSString stringWithFormat: @"slice %@", Name(slice)]);
@@ -1627,6 +1687,47 @@ def method(text, signature):
     return text[start:text.index('\n}\n', start) + 3]
 
 
+def told_of_moves(records):
+    """The reference's records with the moves of KEY_IMAGE_MOVES in the messages of those steps, one each."""
+    told, step, found = [], None, []
+    for line in records:
+        if line.startswith('== '):
+            step = line[3:]
+        elif step in KEY_IMAGE_MOVES and line.endswith(' sendSyncMessage 0'):
+            line = line[:-1] + str(KEY_IMAGE_MOVES[step])
+            found.append(step)
+        told.append(line)
+    if found != list(KEY_IMAGE_MOVES):
+        sys.exit('FAIL: the key image buttons told the other viewers in %s' % found)
+    return told
+
+
+def shared_database_first(records):
+    """The reference's records with the marks a shared database is told of before those the files get, in each run of them."""
+    told, run = [], []
+    for line in records + [None]:
+        if line is not None and ' isKeyImage = ' in line:
+            run.append(line)
+            continue
+        told += sorted(run, key=lambda mark: not mark.startswith('remote '))
+        run = []
+        if line is not None:
+            told.append(line)
+    return told
+
+
+def told_of_refusals(records):
+    """The reference's records with the popup and the choice for the next series back to all images in KEY_IMAGE_REFUSALS."""
+    told, step = [], None
+    for line in records:
+        if line.startswith('== '):
+            step = line[3:]
+        elif step in KEY_IMAGE_REFUSALS:
+            line = re.sub(r'popup (\d)/\d only 1 ', r'popup \1/0 only 0 ', line)
+        told.append(line)
+    return told
+
+
 def objc_blocks(text):
     """The 3D, key image and Key Objects blocks of ViewerController.m (without
     -viewerControllerInit), in a category of the stand-in."""
@@ -1666,6 +1767,22 @@ if reference_vc.count(WRONG_WALK) != 1:
 reference_vc = reference_vc.replace(WRONG_WALK, RIGHT_WALK)
 if current_is_objc:
     current_vc = current_vc.replace(WRONG_WALK, RIGHT_WALK)
+
+
+# An insertion belongs to the intermediate plane y. Bind its image before
+# announcing it and report y in the reference instead of the far endpoint x.
+def bind_generated_roi(text):
+    insert = '[[roiList[curMovieIndex] objectAtIndex: y] addObject: c];'
+    event = '@"ROI": c, @"sliceNumber": [NSNumber numberWithLong:x]'
+    if text.count(insert) != 1 or text.count(event) != 1:
+        sys.exit('FAIL: unexpected generated ROI insertion in the Objective-C viewer')
+    return (text.replace(insert, '[c setPix: [pixList[curMovieIndex] objectAtIndex: y]]; ' + insert)
+                .replace(event, '@"ROI": c, @"sliceNumber": [NSNumber numberWithLong:y]'))
+
+
+reference_vc = bind_generated_roi(reference_vc)
+if current_is_objc:
+    current_vc = bind_generated_roi(current_vc)
 # -openVRViewerForMode: handed back a new volume rendering window without what
 # the 3D Viewer menu did to it next (this viewer's colour table and window
 # level, the placement, the saved 3D state): a caller other than the menu got
@@ -1682,6 +1799,18 @@ if reference_vc.count(MENU_CALL + MENU_PREPARATION) != 1 or reference_vc.count(N
     sys.exit('FAIL: the reference %s does not open the volume rendering window as expected' % reference)
 reference_vc = reference_vc.replace(MENU_CALL + MENU_PREPARATION, MENU_CALL)
 reference_vc = reference_vc.replace(NEW_VR_END, NEW_VR_END.replace('        }\n    }\n', '        }\n' + MENU_PREPARATION.replace('\n            ', '\n        ') + '\n    }\n'))
+# A window open on a movie frame other than the first was looked for with the
+# slices of the first, so that asking again opened another; and the title of the
+# orthogonal MPR had the date of the first. Both are of the frame shown now.
+for nib, count in (('SR', 2), ('PETCT', 3), ('OrthogonalMPR', 2), ('Endoscopy', 2)):
+    search = 'FindViewer :@"%s" :pixList[' % nib
+    if reference_vc.count(search + '0]') != count:
+        sys.exit('FAIL: the reference %s does not look for an open %s as expected' % (reference, nib))
+    reference_vc = reference_vc.replace(search + '0]', search + 'curMovieIndex]')
+TITLE_DATE = '[NSUserDefaults formatDateTime: [[fileList[0] objectAtIndex:0]  valueForKeyPath:@"series.study.date"]]'
+if reference_vc.count(TITLE_DATE) != 1:
+    sys.exit('FAIL: the reference %s does not title the orthogonal MPR as expected' % reference)
+reference_vc = reference_vc.replace(TITLE_DATE, TITLE_DATE.replace('fileList[0]', 'fileList[curMovieIndex]'))
 
 
 def run(command, what, cwd=None):
@@ -1748,6 +1877,10 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-reconstruction-') as tmp:
             text = read(args.current, 'Horos/Sources/' + name)
             if text is None:
                 sys.exit('FAIL: no Horos/Sources/%s' % name)
+            if name == 'ViewerController+VolumeData.swift':
+                # The images a plugin writes, which no scenario has, are drawn again over views these stand-ins do not have.
+                volume_data = text.decode('utf-8')
+                text = volume_data.split(WRITTEN_IMAGES)[0].encode('utf-8')
             (swift / name).write_bytes(text)
             sources.append(str(swift / name))
         sources += helpers(swift / 'helpers', args.current)
@@ -1770,6 +1903,22 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-reconstruction-') as tmp:
             retrieve = read(args.current, 'Horos/Sources/ViewerController+RetrieveAndView.swift').decode('utf-8')
             moved = (state[state.index('/// The ROI lists of one time point of a viewer'):]
                      + re.search(r'\nfunc postViewerNotification\(.*?\n}\n', retrieve, re.S).group(0))
+            # The brushes of these scenarios are of one region: nothing is split or joined.
+            if b'ViewerBrushROIs' in measure:
+                moved += ('\n@MainActor enum ViewerBrushROIs { static func regions(of brush: ROI) -> [ROI] { [brush] } }\n'
+                          'extension ROI {\n    var isUnlistedCopy: Bool { get { false } set { preconditionFailure("regions joined") } }\n'
+                          '    func addMargin(toBuffer margin: Int32) { preconditionFailure("regions joined") }\n'
+                          '    func merge(withTexture other: ROI!) { preconditionFailure("regions joined") }\n'
+                          # test-roi-missing-components.py checks what a morphed ROI takes from its image.
+                          '    func takePixels(of pix: DCMPix) {}\n}\n')
+            # The files of these scenarios map no pixel to another value.
+            if b'measuredSamples' in measure:
+                moved += ('\nstruct ROIMeasuredSamples {\n    var values: [Float]\n    let quantitative: QuantitativeSamples? = nil\n'
+                          '    var measured: [Float] { values }\n}\n'
+                          'extension DCMPix {\n    var quantitativePlane: QuantitativeFrame? { nil }\n'
+                          '    func measuredSamples(_ roi: ROI) -> ROIMeasuredSamples {\n'
+                          '        var count = 0\n        let values = getROIValue(&count, roi, nil)\n        defer { free(values) }\n'
+                          '        return ROIMeasuredSamples(values: Array(UnsafeBufferPointer(start: values, count: values == nil ? 0 : count)))\n    }\n}\n')
         # The NSString comparison the blocks share with the window level block.
         # ViewerWindowLevel.swift has it, or the viewer's window level file in a revision before it.
         level = (read(args.current, 'Horos/Sources/ViewerWindowLevel.swift')
@@ -1787,6 +1936,18 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-reconstruction-') as tmp:
                     '    func findRelatedViewers(pixList: AnyObject?) -> [NSWindowController] {\n'
                     '        (AppController.shared().FindRelatedViewers(pixList) ?? []).compactMap { $0 as? NSWindowController }\n    }\n}\n'
                     if launcher is not None else '')
+        # The watch over the series a reconstruction came from records nothing here.
+        if launcher is not None and b'ReconstructionSourceMonitor' in launcher:
+            arranger += ('@MainActor final class ReconstructionSourceMonitor {\n'
+                         '    init(window: NSWindow?, primary: ViewerController, fusion: ViewerController? = nil) {}\n}\n'
+                         'extension Window3DController {\n'
+                         '    var reconstructionSource: ReconstructionSourceMonitor? {\n        get { nil }\n        set {}\n    }\n}\n')
+        # Its windows never change their time: each gets the title of the one it opens on.
+        if launcher is not None and b'ReconstructionWindowTitle' in launcher:
+            arranger += ('extension Window3DController {\n    static var titlesGiven: ReconstructionWindowTitle?\n'
+                         '    var titleOfTimes: ReconstructionWindowTitle? {\n        get { Self.titlesGiven }\n        set { Self.titlesGiven = newValue }\n    }\n'
+                         '    func titleFollows(time: Int) { titleOfTimes?.text(at: time).map { window?.title = $0 } }\n}\n'
+                         'extension ViewerSessionGraph { func windowTitle(ofTime time: Int) -> String? { nil } }\n')
         graphs = (arranger + 'final class ProcessGraph: Sendable {\n    static let harness = ProcessGraph()\n'
                   '    @MainActor var currentBrowser: BrowserController? { BrowserController.currentBrowser() }\n'
                   + ('    @MainActor var windowArranger: ViewerWindowArranger { ViewerWindowArranger() }\n' if launcher is not None else '') + '}\n'
@@ -1798,7 +1959,20 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-reconstruction-') as tmp:
         row = re.search(r'\n    static func database\(of object: NSManagedObject\?\).*?\n    }\n', remote, re.S)
         if row:
             moved += '\nextension RemoteDicomDatabase {' + row.group(0) + '}\n'
-        (swift / 'Helpers.swift').write_text('import AppKit\n' + ('import IsiXPreferences\n' if measure is not None else '') + '\n' + helper + moved
+        # The driver sends plain volume notifications. No file reload or
+        # associated undo invalidation belongs to these scenarios.
+        moved += '\nextension VRController { static let horosReadFromFilesKey = "HorosVolumeReadFromFiles" }\n'
+        if WRITTEN_IMAGES in volume_data:
+            moved += ('\n@MainActor enum ViewerWrittenImages {\n    static let key = "IsiXChangedImages"\n'
+                      '    static func redraw(_ images: [DCMPix], in viewer: ViewerController) { preconditionFailure("unexpected written image") }\n}\n')
+        # No series of the key image scenario has several time points to keep.
+        moved += ('\n@MainActor final class ViewerGeometry { let keyImagePhases = KeyImagePhases() }\n'
+                  'extension ViewerController { var geometryState: ViewerGeometry { ViewerGeometry() } }\n')
+        # The marks of several images, made in one go: here, one by one, which each file tells.
+        moved += ('\nextension FileStub {\n    static func setIsKey(_ mark: NSNumber?, of images: [FileStub]) {\n'
+                  '        for image in images { image.setValue(mark, forKey: "isKeyImage") }\n    }\n}\n')
+        moved += 'enum ViewerUndoQueue { static func discardPixels(in viewer: ViewerController) { preconditionFailure("unexpected reload") } }\n'
+        (swift / 'Helpers.swift').write_text('import AppKit\n' + ('import IsiXImaging\nimport IsiXPreferences\n' if measure is not None else '') + '\n' + helper + moved
                                              + '\nextension NSSound {\n    static func beep() { Record("beep") }\n}\n'
                                              + (graphs if measure is not None or 'sessionGraph' in read(args.current, 'Horos/Sources/ViewerController+KeyImages.swift').decode('utf-8') else ''))
         sources.append(str(swift / 'Helpers.swift'))
@@ -1825,10 +1999,11 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-reconstruction-') as tmp:
         current_label = 'Swift of %s' % (args.current or 'the tree')
 
     failures = 0
-    for scenario in SCENARIOS:
+    for scenario in ([args.scenario] if args.scenario else SCENARIOS):
         results = {}
         for label, program in (('reference', reference_program), ('current', current_program)):
-            result = subprocess.run([str(program), scenario], capture_output=True, text=True, timeout=300)
+            # The question before a choice of images is replaced, which the reference did not ask, is not asked.
+            result = subprocess.run([str(program), scenario, '-KeyImagesMarkAllSkipWarning', 'YES'], capture_output=True, text=True, timeout=300)
             if result.returncode:
                 sys.exit('FAIL: %s %s stopped (%d):\n%s' % (label, scenario, result.returncode, (result.stdout + result.stderr)[-3000:]))
             results[label] = result.stdout
@@ -1837,6 +2012,11 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-reconstruction-') as tmp:
             for label, text in results.items():
                 (args.dump / ('%s-%s.txt' % (scenario, label))).write_text(text)
         expected, got = results['reference'].splitlines(), results['current'].splitlines()
+        if scenario == 'volume' and args.current is None and not current_is_objc:
+            told = iter(GAP_DATA)
+            expected = [next(told, line) if line == 'data ' else line for line in expected]
+        if scenario == 'keyimages' and args.current is None and not current_is_objc:
+            expected = told_of_refusals(shared_database_first(told_of_moves(expected)))
         if expected == got:
             print('%s: %d records identical (%s against the Objective-C of %s)' % (scenario, len(expected), current_label, reference))
         else:
@@ -1846,4 +2026,4 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-reconstruction-') as tmp:
                 print('  ' + line)
     if failures:
         sys.exit(1)
-    print('PASS: the volume data, ROI volume, reconstruction checks, 3D viewers and key images are identical to the Objective-C in every scenario')
+    print('PASS: selected reconstruction scenarios match the corrected Objective-C reference')

@@ -133,9 +133,8 @@ extension DCMView {
                 guard is2DViewer(), let viewer = windowController as? ViewerController else { return false }
                 return ViewerBoneRemoval.select(in: viewer)
             }
-            if tool >= 0 {
-                NotificationCenter.default.post(name: .OsirixDefaultToolModified, object: nil, userInfo: ["toolIndex": NSNumber(value: Int32(tool))])
-            }
+            guard tool >= 0, is2DViewer() || !ToolModeCapability.needs2DViewer(toolMode: Int(tool)) else { return false }
+            NotificationCenter.default.post(name: .OsirixDefaultToolModified, object: nil, userInfo: ["toolIndex": NSNumber(value: Int32(tool))])
         case .status(let status):
             if self.is2DViewer() == true {
                 windowController?.setStatusValue?(status)

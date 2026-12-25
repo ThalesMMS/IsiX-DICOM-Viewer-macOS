@@ -38,6 +38,7 @@ extension ViewROIEditing {
     /// through them.
     static func editingEnded(_ roi: ROI, in view: DCMView) {
         view.horos_curROI = nil
+        drawingEnded = ProcessInfo.processInfo.systemUptime
         guard roi.roImode != Int(ROI_drawing), objc_getAssociatedObject(roi, drawnAcrossImagesKey.key) != nil else { return }
         objc_setAssociatedObject(roi, drawnAcrossImagesKey.key, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         guard let list = view.horos_curRoiList, list.indexOfObjectIdentical(to: roi) != NSNotFound,

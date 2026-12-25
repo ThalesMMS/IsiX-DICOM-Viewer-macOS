@@ -21,6 +21,8 @@ import Foundation
 /// behaviour: whatever is still in INCOMING when the app quits was received and
 /// never imported, and the Trash keeps it recoverable where a delete would not.
 /// So that is now the rule, stated once, with no stray calls on TEMP.noindex.
+/// `IncomingQueueOnQuit` says when the folder is a queue the next opening takes,
+/// and stays where it is.
 @objc(HorosIncomingFolderOnQuit)
 public final class IncomingFolderOnQuit: NSObject {
 
@@ -46,5 +48,40 @@ public final class IncomingFolderOnQuit: NSObject {
         var resulting: NSURL?
         try FileManager.default.trashItem(at: URL(fileURLWithPath: path, isDirectory: true), resultingItemURL: &resulting)
         resultingPath?.pointee = resulting?.path as NSString?
+    }
+}
+
+/// Whether the files received and not imported yet are a queue the next opening
+/// of the database takes, which quitting leaves in place.
+///
+/// With the import paused, by a full volume or an index that did not open, the
+/// application says that incoming files are preserved, and quitting is what the
+/// user does next: to free space, or to open the index again. In the Trash,
+/// nothing would bring them back. In protected mode nothing imports them by
+/// itself, and quitting is the way out of it.
+struct IncomingQueueOnQuit {
+    /// `DoNotEmptyIncomingDir`.
+    var keptByPreference = false
+    /// The application opens again as soon as it has quit.
+    var reopensAtOnce = false
+    /// The pause for want of space was announced and has not ended.
+    var pauseAnnounced = false
+    /// The volume is below the limit of free space, announced or not.
+    var volumeFull = false
+    /// The database has no index open to import into.
+    var indexClosed = false
+    /// The application ran in protected mode, without the automatic import.
+    var importLeftOff = ProtectedMode.isActive
+
+    /// INCOMING.noindex, and DECOMPRESSION.noindex, whose files the next
+    /// opening puts back in it.
+    var staysInPlace: Bool {
+        keptByPreference || reopensAtOnce || pauseAnnounced || volumeFull || indexClosed || importLeftOff
+    }
+
+    /// TEMP.noindex. A pause is no reason to keep it: a reception that did not
+    /// end was not confirmed to its sender, and a full volume needs the space.
+    var keepsUnfinishedReceptions: Bool {
+        keptByPreference || reopensAtOnce
     }
 }

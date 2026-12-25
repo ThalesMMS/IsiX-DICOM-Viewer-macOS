@@ -44,7 +44,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     DCMPixelDataAttribute *attribute = (DCMPixelDataAttribute*) [object attributeWithName:@"PixelData"];
     if (attribute == nil) { fprintf(stderr, "no pixel data\n"); return 2; }
 
-    NSData *frame = [attribute decodeFrameAtIndex: 0];
+    NSData *frame = [attribute decodeFrameAtIndex: atoi(argv[2])];
     if (frame == nil) { fprintf(stderr, "decoded to nothing\n"); return 3; }
 
     int bits = [[object attributeValueWithName:@"BitsAllocated"] intValue];
@@ -78,8 +78,8 @@ with tempfile.TemporaryDirectory(prefix='horos-jpegls-pixels-') as tmp:
     (p / 'read.m').write_text(program)
     compile_reader(products, p / 'read.m', p / 'bin/read', p)
 
-    def samples(name):
-        out = subprocess.run([str(p / 'bin/read'), str(fixture / name)],
+    def samples(name, index=0):
+        out = subprocess.run([str(p / 'bin/read'), str(fixture / name), str(index)],
                              capture_output=True, text=True)
         assert out.returncode == 0, f'{name}: {out.stderr.strip() or out.returncode}'
         return json.loads(out.stdout)
@@ -102,6 +102,13 @@ with tempfile.TemporaryDirectory(prefix='horos-jpegls-pixels-') as tmp:
         assert len(decoded) == len(rgb), (
             f'{name} gave {len(decoded)} samples, {len(rgb)} expected')
         assert decoded == rgb, f'{name} changed the pixels or their order'
+
+    for path in sorted(fixture.glob('rgb-fragments-*.dcm')):
+        for frame in (2, 0, 1):
+            expected = [rgb[base + (channel - frame) % 3]
+                        for base in range(0, len(rgb), 3) for channel in range(3)]
+            assert samples(path.name, frame) == expected, f'{path.name} frame {frame} changed colour or order'
+        print(f'PASS: {path.name}, exact RGB on three direct seeks')
 
     # Near-lossless is within the error the file declares, and no further.
     error = reference['nearLosslessError']

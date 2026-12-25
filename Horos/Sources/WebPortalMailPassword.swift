@@ -16,8 +16,8 @@ import Security
 /// The password of the web portal's mail server: a generic password of the
 /// Keychain under a service of the application's own, one item for each user
 /// at each server (`PortalMailServer.passwordAccount`). It is never written
-/// to the preferences. An application reads and writes the generic passwords
-/// it made without any entitlement, in the sandbox too.
+/// to the preferences. `ApplicationPasswordItems` says in which keychain each
+/// edition keeps it.
 enum WebPortalMailPassword {
     static let service = "org.horosproject.horos.webportal.mailserver"
 
@@ -48,12 +48,12 @@ enum WebPortalMailPassword {
     static func save(_ password: String, account: String) throws {
         var item = query(account)
         let value = [kSecValueData as String: Data(password.utf8)]
-        let status = SecItemUpdate(item as CFDictionary, value as CFDictionary)
+        let status = ApplicationPasswordItems.update(item, value)
         if status == errSecItemNotFound {
             item.merge(value) { _, new in new }
             item[kSecAttrSynchronizable as String] = false
             item[kSecAttrLabel as String] = "IsiX DICOM Viewer web portal mail server"
-            let added = SecItemAdd(item as CFDictionary, nil)
+            let added = ApplicationPasswordItems.add(item)
             guard added == errSecSuccess else { throw failure(added) }
         } else if status != errSecSuccess {
             throw failure(status)
@@ -62,7 +62,7 @@ enum WebPortalMailPassword {
 
     /// Forgets the password of `account`; nothing to forget is not an error.
     static func remove(account: String) throws {
-        let status = SecItemDelete(query(account) as CFDictionary)
+        let status = ApplicationPasswordItems.delete(query(account))
         guard status == errSecSuccess || status == errSecItemNotFound else { throw failure(status) }
     }
 

@@ -75,17 +75,48 @@ struct FederatedStudySearch: Sendable {
     /// The sources the user can opt into: the default database first, then
     /// the extra local databases, each with its path, name, choice and
     /// whether it is the default one.
+    ///
+    /// One that leads to a Horos database not adopted, as a link under another
+    /// name does, is not included, and says so under `leftOutKey`: opening it
+    /// converts its index, which only the person agrees to, by choosing it in
+    /// the Sources list. A search asks nothing.
     func sources() -> [[String: Any]] {
         let defaultDatabase = processGraph.defaultDatabase
         return FederatedSearch.sources(fromLocalDatabasePaths: localDatabasePaths, defaultPath: defaultDatabase?.baseDirPath,
-                                       defaultName: defaultDatabase?.name, defaultIncluded: includesDefaultDatabase)
+                                       defaultName: defaultDatabase?.name, defaultIncluded: includesDefaultDatabase).map { source in
+            guard Self.isOn("included", in: source), !Self.isOn("isDefault", in: source),
+                  DatabaseLocation.horosDataDirectory(openedAtPath: source["path"] as? String) != nil else { return source }
+            return source.merging(["included": false, Self.leftOutKey: true]) { $1 }
+        }
+    }
+
+    /// Of a source the user chose that a search does not open.
+    private static let leftOutKey = "leftOut"
+
+    private static func isOn(_ key: String, in source: [String: Any]) -> Bool {
+        (source[key] as? NSNumber)?.boolValue ?? false
+    }
+
+    /// The paths of the sources a search may open, in their order.
+    func includedPaths() -> [String] {
+        sources().compactMap { Self.isOn("included", in: $0) ? $0["path"] as? String : nil }
     }
 
     /// The names of the sources asked besides the database at `shownPath`, in
     /// the order of the sources; those without a name are left out.
     func includedSourceNames(besides shownPath: String?) -> [String] {
+        names(ofSourcesWith: "included", besides: shownPath)
+    }
+
+    /// The names of the sources the user chose that are not asked, because
+    /// opening them would convert a Horos database.
+    func leftOutSourceNames(besides shownPath: String?) -> [String] {
+        names(ofSourcesWith: Self.leftOutKey, besides: shownPath)
+    }
+
+    private func names(ofSourcesWith key: String, besides shownPath: String?) -> [String] {
         sources().compactMap { source in
-            guard (source["included"] as? NSNumber)?.boolValue ?? false,
+            guard Self.isOn(key, in: source),
                   FederatedSearch.pathsEqual(source["path"] as? String, shownPath) == false,
                   let name = source["name"] as? String, (name as NSString).length > 0 else { return nil }
             return name
@@ -110,20 +141,20 @@ struct FederatedStudySearch: Sendable {
     /// studies keeps these databases for as long.
     func found(matching predicate: NSPredicate, excludingDatabasePath excludedPath: String?,
                user: WebPortalUser?) -> (studies: [DicomStudy], origins: [DicomDatabase]) {
-        let included = FederatedSearch.includedPaths(fromLocalDatabasePaths: localDatabasePaths,
-                                                     defaultPath: processGraph.defaultDatabase?.baseDirPath,
-                                                     defaultIncluded: includesDefaultDatabase)
+        let listed = sources()
+        for source in listed where Self.isOn(Self.leftOutKey, in: source) {
+            NSLog("---- federated search: %@ is left out, as opening that Horos database would convert its index", source["path"] as? String ?? "")
+        }
         var permission: NSPredicate?
         if let user, FederatedSearch.isUnrestrictedPermission(user.studyPredicate) == false {
             permission = DicomDatabase.predicate(forSmartAlbumFilter: user.studyPredicate)
         }
 
-        let listed = sources()
         var hits: [DicomStudy] = []
         var origins: [DicomDatabase] = []
         // Keys compared code unit by code unit, as the set of strings did.
         var seen = Set<NSString>()
-        for sourcePath in included where FederatedSearch.pathsEqual(sourcePath, excludedPath) == false {
+        for sourcePath in listed.compactMap({ Self.isOn("included", in: $0) ? $0["path"] as? String : nil }) where FederatedSearch.pathsEqual(sourcePath, excludedPath) == false && !DatabaseHold.isInUseElsewhere(sourcePath) {
             if let raised = HorosObjCException.caught({
                 guard let database = DicomDatabase(atPath: sourcePath) else { return }
                 // A database this search is the first to open has no name
@@ -213,10 +244,11 @@ struct FederatedStudySearch: Sendable {
 
     /// Saves `shown`, the database the window shows, then the other
     /// databases `rows` are of: what an edit in the list does, whose rows may
-    /// be of several databases.
-    @MainActor static func save(_ shown: DicomDatabase?, andOriginsOf rows: [Any]) {
-        _ = shown?.save(nil)
-        saveOrigins(of: rows, besides: shown)
+    /// be of several databases. Answers those that could not be saved.
+    @discardableResult
+    @MainActor static func save(_ shown: DicomDatabase?, andOriginsOf rows: [Any]) -> [DicomDatabase] {
+        let unsaved = shown.map { $0.save(nil) ? [] : [$0] } ?? []
+        return unsaved + saveOrigins(of: rows, besides: shown)
     }
 
     /// Saves the databases other than `shown` that `rows` are of, those that
@@ -225,11 +257,15 @@ struct FederatedStudySearch: Sendable {
     /// shows only, after an edit in the list and before the application
     /// quits: the other one kept the change unsaved until it closed, and a
     /// quit ends the application without closing it, so the change was lost.
-    @MainActor static func saveOrigins(of rows: [Any], besides shown: DicomDatabase?) {
+    /// Answers those that could not be saved.
+    @discardableResult
+    @MainActor static func saveOrigins(of rows: [Any], besides shown: DicomDatabase?) -> [DicomDatabase] {
+        var unsaved: [DicomDatabase] = []
         for origin in FederatedListOrigins.kept(rows: rows, origin: { Self.origin(of: $0, besides: shown) })
         where origin.managedObjectContext?.hasChanges == true {
-            _ = origin.save(nil)
+            if !origin.save(nil) { unsaved.append(origin) }
         }
+        return unsaved
     }
 
     /// Saves the open local databases other than `shown` that hold changes,

@@ -241,6 +241,36 @@ public enum SeriesReslice {
     /// is a copy of it.
     public static func resampleRows(_ source: UnsafePointer<Float>, rows: Int, into destination: UnsafeMutablePointer<Float>,
                                     newRows: Int, width: Int, first: Double, step: Double) {
+        eachResampledRow(source, rows: rows, into: destination, newRows: newRows, width: width, first: first, step: step) { below, above, fraction, target in
+            for x in 0..<width { target[x] = below[x].addingProduct(fraction, above[x] - below[x]) }
+        }
+    }
+
+    /// `resampleRows` for the rows of colour slices, whose pixels are four
+    /// bytes, ARGB, kept in the place of a float: each channel is sampled on
+    /// its own, rounded to the nearest level.
+    public static func resampleColorRows(_ source: UnsafePointer<Float>, rows: Int, into destination: UnsafeMutablePointer<Float>,
+                                         newRows: Int, width: Int, first: Double, step: Double) {
+        eachResampledRow(source, rows: rows, into: destination, newRows: newRows, width: width, first: first, step: step) { below, above, fraction, target in
+            let below = UnsafeRawPointer(below), above = UnsafeRawPointer(above), target = UnsafeMutableRawPointer(target)
+            for offset in stride(from: 0, to: width * 4, by: 4) {
+                let low = SIMD4<Float>(below.load(fromByteOffset: offset, as: SIMD4<UInt8>.self))
+                let high = SIMD4<Float>(above.load(fromByteOffset: offset, as: SIMD4<UInt8>.self))
+                let value = low.addingProduct(fraction, high - low).clamped(lowerBound: .zero, upperBound: SIMD4(repeating: 255))
+                target.storeBytes(of: SIMD4<UInt8>(value, rounding: .toNearestOrAwayFromZero), toByteOffset: offset, as: SIMD4<UInt8>.self)
+            }
+        }
+    }
+
+    /// Where every resampled row lies, whatever its pixels are: a new row on
+    /// a source row, or past the first or last one, is copied from it;
+    /// `interpolate` makes the others from the rows below and above them and
+    /// the fraction of the way from one to the other.
+    private static func eachResampledRow(
+        _ source: UnsafePointer<Float>, rows: Int, into destination: UnsafeMutablePointer<Float>, newRows: Int, width: Int,
+        first: Double, step: Double,
+        interpolate: (_ below: UnsafePointer<Float>, _ above: UnsafePointer<Float>, _ fraction: Float, _ target: UnsafeMutablePointer<Float>) -> Void
+    ) {
         guard rows > 0, width > 0 else { return }
         let last = Double(rows - 1)
         for r in 0..<max(newRows, 0) {
@@ -258,8 +288,7 @@ public enum SeriesReslice {
             if fraction == 0 {
                 target.update(from: below, count: width)
             } else {
-                let above = below + width
-                for x in 0..<width { target[x] = below[x].addingProduct(fraction, above[x] - below[x]) }
+                interpolate(below, below + width, fraction, target)
             }
         }
     }

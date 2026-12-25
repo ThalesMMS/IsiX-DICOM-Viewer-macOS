@@ -68,13 +68,33 @@ extension ITKSegmentation3D {
         // Later headers of the plugin SDK declare an object for an answer and
         // do not say which: nil, where the former declaration answered nothing.
         guard let srcViewer else { return nil }
+        growRegion(of: srcViewer, into: destViewer, slice: slice, from: startingPoint, clickedSlice: nil, algorithm: Int(algorithmNumber),
+                   parameters: parameters, setIn: setIn, inValue: inValue, roiType: roiType, roiResolution: roiResolution,
+                   name: newname ?? "", mergeWithExistingROIs: mergeWithExistingROIs)
+        return nil
+    }
 
-        let seed = RegionGrowingFilter.seed(x: Double(startingPoint.x), y: Double(startingPoint.y), slice: slice,
-                                            currentImage: srcViewer.imageView()?.curImage ?? 0)
-        let filter = RegionGrowingFilter.of(algorithm: Int(algorithmNumber),
+    /// As regionGrowing3D, with the slice the starting point was clicked on:
+    /// the whole volume grows from there, and by the value there, whatever
+    /// image is shown since. Without it, and in one slice, the starting point
+    /// is on the image shown. The locked brush ROIs a merge with those there
+    /// left out.
+    @MainActor
+    @discardableResult
+    func growRegion(of srcViewer: ViewerController, into destViewer: ViewerController?, slice: Int, from startingPoint: NSPoint,
+                    clickedSlice: Int?, algorithm: Int, parameters: [Any]?, setIn: Bool, inValue: Float, roiType: ToolMode,
+                    roiResolution: Int, name: String, mergeWithExistingROIs: Bool) -> Set<ObjectIdentifier> {
+        let shown = srcViewer.imageView()?.curImage ?? 0
+        let seedImage = RegionGrowingFilter.seedImage(slice: slice, clicked: clickedSlice, shown: shown)
+        let seed = RegionGrowingFilter.seed(x: Double(startingPoint.x), y: Double(startingPoint.y), slice: slice, currentImage: seedImage)
+        let filter = RegionGrowingFilter.of(algorithm: algorithm,
                                             float: { Self.parameter(parameters, $0)?.floatValue ?? 0 },
                                             integer: { Self.parameter(parameters, $0)?.int32Value ?? 0 },
-                                            seedValue: { srcViewer.imageView()?.curDCM?.getPixelValueX(seed.x, y: seed.y) ?? 0 })
+                                            seedValue: {
+            let images = seedImage == shown ? [] : srcViewer.pixList() as? [DCMPix] ?? []
+            let pix = images.indices.contains(seedImage) ? images[seedImage] : seedImage == shown ? srcViewer.imageView()?.curDCM : nil
+            return pix?.getPixelValueX(seed.x, y: seed.y) ?? 0
+        })
 
         var wait: WaitRendering? = nil
         if slice == -1 {
@@ -93,18 +113,18 @@ extension ITKSegmentation3D {
                 NSLog("RegionGrowing failed... %@", error.localizedDescription)
             }
         } else {
-            NSLog("RegionGrowing failed... no algorithm %d", algorithmNumber)
+            NSLog("RegionGrowing failed... no algorithm %ld", algorithm)
         }
 
         NSLog("Done...")
 
+        var locked: Set<ObjectIdentifier> = []
         if let mask {
             wait?.setString(NSLocalizedString("Preparing Results...", comment: "Preparing Results..."))
-            let name = newname ?? ""
             if let destViewer {
                 fillSeries(of: destViewer, from: srcViewer, mask: mask, slice: slice, setIn: setIn, inValue: inValue)
             } else if roiType.rawValue == 0 {
-                addBrushROIs(to: srcViewer, mask: mask, slice: slice, name: name, merge: mergeWithExistingROIs)
+                locked = addBrushROIs(to: srcViewer, mask: mask, slice: slice, name: name, merge: mergeWithExistingROIs)
                 srcViewer.needsDisplayUpdate()
             } else {
                 addPolygons(to: srcViewer, mask: mask, slice: slice, name: name, roiResolution: roiResolution)
@@ -112,7 +132,7 @@ extension ITKSegmentation3D {
         }
 
         wait?.close()
-        return nil
+        return locked
     }
 
     /// Parameter `index` of the region growing, a number (or a numeric string).

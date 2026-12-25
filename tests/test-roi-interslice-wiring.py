@@ -72,6 +72,16 @@ if menu_action not in menus[menus.index('/******************* Tools menu *******
                             menus.index('/******************* WW/WL menu items **********************/')]:
     print('FAIL: image contextual menu does not offer interslice measure', file=sys.stderr)
     sys.exit(1)
+if 'frameOfReference: frameOfReference(of: record.pix as? DCMPix))' not in source:
+    print('FAIL: the pair is chosen without the Frame of Reference of its images', file=sys.stderr)
+    sys.exit(1)
+if 'ROIIntersliceSelection.sharesPositions(study: viewer.studyInstanceUID(), withStudy: fused.studyInstanceUID(),' not in source:
+    print('FAIL: a fused viewer takes part whatever its study', file=sys.stderr)
+    sys.exit(1)
+validation = (root / 'Horos/Sources/ViewerMenuValidation.swift').read_text()
+if 'viewer.horosPickInterslicePreferred(item.representedObject as? ROI,' not in validation:
+    print('FAIL: the menu is not enabled by the pair the measure would take', file=sys.stderr)
+    sys.exit(1)
 if 'ROIIntersliceGeometry.swift' not in pbx:
     print('FAIL: ROIIntersliceGeometry.swift is not in the app target', file=sys.stderr)
     sys.exit(1)

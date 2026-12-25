@@ -24,6 +24,8 @@ import IsiXPluginKit
     @objc(isixLegacyFlush) func isixLegacyFlush()
     /// The viewer shows another series: images and ROI lists are read again.
     @objc(isixLegacySeriesReplaced) func isixLegacySeriesReplaced()
+    /// The images may have another geometry or order: the image objects take it.
+    @objc(isixLegacyGeometryReloaded) func isixLegacyGeometryReloaded()
 }
 
 /// Runs `body` on the main thread, waiting for it when called from another one.
@@ -53,6 +55,7 @@ func IsiXLegacyOnMain<T>(_ body: @MainActor () -> T) -> T {
     @objc let repetitionTime: String?
     @objc let modality: String?
     @objc let sopInstanceUID: String?
+    @objc let seriesInstanceUID: String?
     @objc let isSUV: Bool
     let geometry: IsiXImageGeometry
 
@@ -76,6 +79,7 @@ func IsiXLegacyOnMain<T>(_ body: @MainActor () -> T) -> T {
         repetitionTime = a.repetitionTime.map { String($0) }
         modality = a.modality
         sopInstanceUID = a.sopInstanceUID
+        seriesInstanceUID = a.seriesInstanceUID
         isSUV = a.isSUV
     }
 
@@ -106,6 +110,17 @@ func IsiXLegacyOnMain<T>(_ body: @MainActor () -> T) -> T {
         total = s.sum
         areaCM2 = (s.area ?? 0) / 100
         lengthCM = (s.length ?? 0) / 10
+    }
+
+    /// Statistics the kit took itself, of the pixels alone.
+    @objc init(mean: Double, deviation: Double, minimum: Double, maximum: Double, total: Double) {
+        self.mean = mean
+        self.deviation = deviation
+        self.minimum = minimum
+        self.maximum = maximum
+        self.total = total
+        areaCM2 = 0
+        lengthCM = 0
     }
 }
 
@@ -162,6 +177,24 @@ private final class PhaseVolume {
             break
         }
         loaded[slice] = image
+    }
+
+    /// Whether the plugin changed the slice's pixels since they were read.
+    func isChanged(_ slice: Int) -> Bool {
+        switch loaded[slice]?.pixels {
+        case .float32(let old):
+            return old.withUnsafeBufferPointer { memcmp($0.baseAddress!, pointer(slice), old.width * old.height * 4) != 0 }
+        case .rgba8(let old):
+            let argb = pointer(slice).assumingMemoryBound(to: UInt8.self)
+            return old.withUnsafeBufferPointer { rgba in
+                (0..<(old.width * old.height)).contains { index in
+                    argb[index * 4] != rgba[index * 4 + 3] || argb[index * 4 + 1] != rgba[index * 4]
+                        || argb[index * 4 + 2] != rgba[index * 4 + 1] || argb[index * 4 + 3] != rgba[index * 4 + 2]
+                }
+            }
+        default:
+            return false
+        }
     }
 
     /// The slice's pixels as the plugin API takes them, when they differ from
@@ -257,19 +290,28 @@ private final class PhaseVolume {
     }
 
     /// Reads again the images the plugin already read, in place, so a command
-    /// sees the pixels as they are now.
+    /// sees the pixels as they are now, with the geometry and the identifier
+    /// that go with them: the user may have calibrated the series, or opened a
+    /// reconstruction that turned its stack, and no event tells of either.
     func reload() {
         guard viewer.isOpen else { return }
+        infos.removeAll()
         for (phase, volume) in volumes {
             for slice in volume.loaded.indices where volume.loaded[slice] != nil {
-                if let image = try? viewer.image(slice: slice, phase: phase),
-                   image.geometry.columns == volume.sizes[slice].columns, image.geometry.rows == volume.sizes[slice].rows {
-                    volume.store(image, at: slice)
-                } else {
+                guard let image = try? viewer.image(slice: slice, phase: phase) else {
                     volume.loaded[slice] = nil
+                    continue
                 }
+                guard image.geometry.columns == volume.sizes[slice].columns, image.geometry.rows == volume.sizes[slice].rows else {
+                    // An image of another size does not fit its place: the
+                    // phase gets a new buffer when it is read next.
+                    volumes[phase] = nil
+                    break
+                }
+                volume.store(image, at: slice)
             }
         }
+        (legacyController as? IsiXLegacyControllerHooks)?.isixLegacyGeometryReloaded()
     }
 
     /// After a command: the legacy lists pushed and changed pixels committed.
@@ -342,6 +384,18 @@ private final class PhaseVolume {
         }
     }
 
+    /// Whether an image still has the application's pixels: `pixels` are those
+    /// the session read for it (nil for an image of the viewer itself, which
+    /// has no others), and the plugin has not changed them.
+    @objc nonisolated func hasApplicationPixels(_ pixels: UnsafeRawPointer?, slice: Int, phase: Int) -> Bool {
+        IsiXLegacyOnMain {
+            // What was never read cannot have changed.
+            guard let volume = volumes[phase], volume.loaded.indices.contains(slice), volume.loaded[slice] != nil else { return pixels == nil }
+            if let pixels, pixels != UnsafeRawPointer(volume.pointer(slice)) { return false }
+            return !volume.isChanged(slice)
+        }
+    }
+
     /// Every image of the phase in one buffer, when they all have one size.
     @objc nonisolated func volumePixels(phase: Int) -> UnsafeMutableRawPointer? {
         IsiXLegacyOnMain {
@@ -354,6 +408,8 @@ private final class PhaseVolume {
     }
 
     /// Commits every image whose pixels the plugin changed; returns how many.
+    /// One the user changed since the plugin read it keeps the user's pixels
+    /// and is read again, in place: a window of the plugin goes on from these.
     @objc nonisolated func commitChangedPixels() -> Int {
         IsiXLegacyOnMain {
             var committed = 0
@@ -362,7 +418,15 @@ private final class PhaseVolume {
                     guard let image = volume.loaded[slice] else { continue }
                     let ok: Bool? = attempt {
                         guard let pixels = try volume.changedPixels(slice) else { return false }
-                        try viewer.commit(pixels, replacing: image)
+                        do {
+                            try viewer.commit(pixels, replacing: image)
+                        } catch IsiXPluginError.staleImage {
+                            if let now = try? viewer.image(slice: slice, phase: phase),
+                               now.geometry.columns == volume.sizes[slice].columns, now.geometry.rows == volume.sizes[slice].rows {
+                                volume.store(now, at: slice)
+                            }
+                            throw IsiXPluginError.staleImage
+                        }
                         // The committed image is what the next commit replaces.
                         volume.loaded[slice] = try viewer.image(slice: slice, phase: phase)
                         return true
@@ -457,7 +521,11 @@ private final class PhaseVolume {
                     images.append(IsiXDerivedImage(sourceSlice: slice, sourcePhase: phase,
                                                    pixels: try IsiXPixelBuffer(width: geometry.columns, height: geometry.rows, samples: samples)))
                 }
-                let opened = try viewer.openDerivedSeries(IsiXDerivedSeries(images: images))
+                var series = IsiXDerivedSeries(images: images)
+                // A legacy plugin has no way to say that the unit changed, and most are filters. One whose
+                // Info.plist does not declare the capability opens its series all the same, without a unit.
+                if IsiXLegacyState.shared.context?.info.capabilities.contains(.viewerUnit) == true { series.valueUnit = .source }
+                let opened = try viewer.openDerivedSeries(series)
                 return IsiXLegacyState.shared.session(for: opened)
             }
         }

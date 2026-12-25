@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Foundation
+import IsiXPreferences
 
 /// One visitor of the web portal: the session id carried by the OSID cookie,
 /// the values stored for it (user, last activity, DICOM port), the Weasis
@@ -47,8 +48,7 @@ import Foundation
 /// <Horos/WebPortalSession.h> are those of the former class. The Session*Key
 /// constants are C constants that header declares.
 ///
-/// The dictionary is guarded by the same NSLock, around the same sections;
-/// -newChallenge and -deleteChallenge did not take it and still do not.
+/// The dictionary is shared by concurrent requests for the same visitor.
 @objc(WebPortalSession)
 public final class WebPortalSession: NSObject {
     /// nil only after -init, as the former class's instance variables were.
@@ -60,6 +60,18 @@ public final class WebPortalSession: NSObject {
     var sidValue: NSString?
     var dictValue: NSMutableDictionary?
     var dictLock: NSLock?
+
+    /// Separate from login challenges and one-use viewer links. Multiple
+    /// forms may be open simultaneously in different tabs.
+    let formToken = WebPortalIdentifier.unguessable()
+
+    /// What the addresses of images given to this visitor carry: a viewer that
+    /// has no cookie asks for each of them with it, as long as the session
+    /// lasts. It reads images by WADO and signs nobody in.
+    private let imageToken = WebPortalIdentifier.unguessable()
+    var wadoToken: String? {
+        PreferencesSource.process.preferences[WebPortalPreferences.requiresSecondFactor] ? nil : imageToken
+    }
 
     @objc(initWithId:)
     public init(id isid: String!) {
@@ -133,6 +145,7 @@ public final class WebPortalSession: NSObject {
     }
 
     @objc public func createToken() -> String! {
+        guard !PreferencesSource.process.preferences[WebPortalPreferences.requiresSecondFactor] else { return nil }
         let tokensDictionary = self.tokensDictionary()
         dictLock?.lock()
 
@@ -154,6 +167,7 @@ public final class WebPortalSession: NSObject {
 
     @objc(containsToken:)
     public func containsToken(_ token: String!) -> Bool {
+        guard !PreferencesSource.process.preferences[WebPortalPreferences.requiresSecondFactor] else { return false }
         let tokensDictionary = self.tokensDictionary()
         dictLock?.lock()
 
@@ -173,6 +187,7 @@ public final class WebPortalSession: NSObject {
 
     @objc(consumeToken:)
     public func consumeToken(_ token: String!) -> Bool {
+        guard !PreferencesSource.process.preferences[WebPortalPreferences.requiresSecondFactor] else { return false }
         let tokensDictionary = self.tokensDictionary()
         dictLock?.lock()
 
@@ -193,7 +208,7 @@ public final class WebPortalSession: NSObject {
     @objc public func newChallenge() -> String! {
         // Built the same way as the token was, and replaced for the same reason.
         let challenge = WebPortalIdentifier.unguessable()
-        dictValue?.setObject(challenge, forKey: SessionChallengeKey as NSString)
+        setObject(challenge, forKey: SessionChallengeKey)
         return challenge
     }
 
@@ -202,6 +217,6 @@ public final class WebPortalSession: NSObject {
     }
 
     @objc public func deleteChallenge() {
-        dictValue?.removeObject(forKey: SessionChallengeKey)
+        setObject(nil, forKey: SessionChallengeKey)
     }
 }

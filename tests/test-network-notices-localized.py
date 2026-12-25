@@ -105,7 +105,7 @@ report = (body(report_source, 'private func summary(localized: (String) -> Strin
           + body(report_source, 'private func detail(limit: Int, localized:')
           + body(report_source, 'private func sentence(naming name: String, _ outcome: Outcome, localized:'))
 report_keys = [literal(key) for key in re.findall(r'(?:localized|count|say)\(' + LITERAL, report)]
-if len(report_keys) != 14:
+if len(report_keys) != 19:
     failures.append('the sentences of the report of a send were not read: %d' % len(report_keys))
 if 'NSLocalizedString(key, comment:' not in body(report_source, 'private static func translated('):
     failures.append('the sentences of the report of a send are not looked up in the catalogs')

@@ -20,8 +20,10 @@ the next ROI statistic is computed over them. A111 requires the opposite:
 Two halves, because neither alone would be honest:
 
 * the object-level half links the application's own DCMPix.o and shows that the
-  measurement follows whatever is written into `baseAddr`, and that setting the
-  flag restores the original reading;
+  measurement follows whatever is written into `baseAddr`, that setting the
+  flag restores the original reading, that RGB reads never ask for a temporary
+  scalar slab, and that a grey image under a volume-rendered slab is measured on
+  its own values, never on the colours of the rendering;
 * the source half shows that the writer, `loadTextureIn:`, is gone:
   the view draws with Metal from copies, and nothing writes over the cache.
   The selector answers a plugin of the former SDK and does nothing.
@@ -91,6 +93,7 @@ PROBE = r'''
 #include <cstdlib>
 
 enum { kBrush = 20 };   // ToolMode, DCMView.h
+static int scalarRequests = 0;
 
 @interface ProbePix : DCMPix
 - (void) prepareWidth:(long)w height:(long)h;
@@ -98,6 +101,11 @@ enum { kBrush = 20 };   // ToolMode, DCMView.h
 @implementation ProbePix
 - (void) CheckLoad {}
 - (float*) computefImage { return PIX_IVAR( self, float*, fImage); }
+- (float*) computefImageForMeasurement
+{
+    scalarRequests++;
+    return [super computefImageForMeasurement];
+}
 - (void) applyShutter {}
 - (void) prepareWidth:(long)w height:(long)h
 {
@@ -181,6 +189,55 @@ int main(){ @autoreleasepool {
               "invalidating the cache must restore the original reading: %g, expected %g",
               afterInvalidation, original);
     check( afterInvalidation == original, message);
+
+    // A scalar slab would be an owned allocation and would be lost when
+    // getROIValue selects the borrowed ARGB cache. Count requests directly.
+    ProbePix *other = [[ProbePix alloc] init];
+    [other prepareWidth: 8 height: 8];
+    memcpy( other.fImage, source, sizeof source);
+    [PIX_IVAR( pix, NSArray*, pixArray) release];
+    PIX_IVAR( pix, NSArray*, pixArray) = [@[pix, other] retain];
+    PIX_IVAR( pix, short, pixPos) = 0;
+    PIX_IVAR( pix, short, stack) = 2;
+    ROI *empty = [[ROI alloc] init];
+    scalarRequests = 0;
+    for( int mode = 1; mode <= 3; mode++)
+    {
+        PIX_IVAR( pix, short, stackMode) = mode;
+        for( int i = 0; i < 16; i++)
+        {
+            check( measure( pix, roi) == original, "wrong RGB slab brush value");
+            check( isnan( measure( pix, empty)), "empty ROI must have no samples");
+            check( isnan( measure( pix, nil)), "nil ROI must have no samples");
+        }
+    }
+    check( scalarRequests == 0, "RGB requested a discarded scalar slab");
+    PIX_IVAR( pix, BOOL, isRGB) = NO;
+    pix.fImage[0] = 42;
+    other.fImage[0] = 84;
+
+    // The volume rendering of a slab (up, down) is a picture. Before it was
+    // composed (the flag off) and after (on), at any window, the ROI measures
+    // the image shown, which is what the value under the mouse reads.
+    for( int mode = 4; mode <= 5; mode++)
+        for( int composed = 0; composed <= 1; composed++)
+            for( int window = 100; window <= 400; window += 300)
+            {
+                PIX_IVAR( pix, short, stackMode) = mode;
+                [pix changeWLWW: 40 : window];
+                PIX_IVAR( pix, BOOL, thickSlabVRActivated) = composed;
+                scalarRequests = 0;
+                snprintf( message, sizeof message, "volume rendered slab, mode %d, composed %d, window %d: %g, expected 42",
+                          mode, composed, window, measure( pix, roi));
+                check( measure( pix, roi) == 42 && measure( pix, roi) == [pix getPixelValueX: 0 Y: 0], message);
+                check( scalarRequests == 0 && PIX_IVAR( pix, BOOL, thickSlabVRActivated) == composed,
+                       "a measurement composed the volume rendering");
+            }
+
+    PIX_IVAR( pix, BOOL, thickSlabVRActivated) = NO;
+    PIX_IVAR( pix, short, stackMode) = 1;
+    scalarRequests = 0;
+    check( measure( pix, roi) == 63 && scalarRequests == 1, "grey must read the scalar mean");
 
     if( failures) { fprintf( stderr, "FAIL: %d check%s\n", failures, failures == 1 ? "" : "s"); return 1; }
     puts( "ok");

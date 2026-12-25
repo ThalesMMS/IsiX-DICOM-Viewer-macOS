@@ -91,7 +91,7 @@ public enum PlaneGeometry {
     }
 
     /// The angle, in radians, between `v1` and `v2`: 0 when both are null,
-    /// π when one is.
+    /// π when one is. Never NaN for finite vectors.
     public static func angle(_ v1: UnsafePointer<Float>, _ v2: UnsafePointer<Float>) -> Float {
         let null1 = v1[0] == 0 && v1[1] == 0 && v1[2] == 0
         let null2 = v2[0] == 0 && v2[1] == 0 && v2[2] == 0
@@ -103,8 +103,20 @@ public enum PlaneGeometry {
             let z = u[2] * v[2]
             return x + y + z
         }
-        let cosTheta = Float(Double(dot(v1, v2)) / (Double(dot(v1, v1)).squareRoot() * Double(dot(v2, v2)).squareRoot()))
-        return acosf(cosTheta)
+        var cosTheta = Float(Double(dot(v1, v2)) / (Double(dot(v1, v1)).squareRoot() * Double(dot(v2, v2)).squareRoot()))
+        if cosTheta.isNaN {
+            // The squares of very long or very short vectors leave a Float,
+            // not a Double.
+            func wide(_ u: UnsafePointer<Float>, _ v: UnsafePointer<Float>) -> Double {
+                Double(u[0]) * Double(v[0]) + Double(u[1]) * Double(v[1]) + Double(u[2]) * Double(v[2])
+            }
+            cosTheta = Float(wide(v1, v2) / (wide(v1, v1).squareRoot() * wide(v2, v2).squareRoot()))
+        }
+        // The sums are rounded: two nearly parallel vectors, as the normals of
+        // two series of one plane written with other decimals, can give
+        // 1.0000001, which has no arc cosine. Taken as NaN, the angle was
+        // under no tolerance and the planes were not parallel.
+        return acosf(min(max(cosTheta, -1), 1))
     }
 
     /// The line where two planes, given by their normals `n1`, `n2` and a

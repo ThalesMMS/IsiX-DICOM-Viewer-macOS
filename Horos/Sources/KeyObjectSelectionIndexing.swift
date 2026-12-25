@@ -62,18 +62,13 @@ enum KeyObjectSelectionIndexing {
         }
         guard documents.contains(where: { KeyObjectSelectionMarking.isOfInterest($0.title) }) else { return }
 
-        var studyImages: [DicomImage] = []
+        let selection = KeyObjectSelectionMarking.Selection(documents: documents)
+        let newRows = Set(newImages.map(ObjectIdentifier.init))
         for case let image as DicomImage in study.images() ?? [] where !isDocument(image) {
-            studyImages.append(image)
-        }
-        let marked = KeyObjectSelectionMarking.instancesToMark(
-            documents: documents, newInstances: Set(newImages.compactMap { $0.sopInstanceUID() }),
-            studyInstances: Set(studyImages.compactMap { $0.sopInstanceUID() }))
-        guard !marked.isEmpty else { return }
-        // Every frame of a multi-frame object is a row of its own with the
-        // object's UID; a reference without frames selects them all.
-        for image in studyImages {
-            guard let uid = image.sopInstanceUID(), marked.contains(uid), image.isKeyImage()?.boolValue != true else { continue }
+            guard let uid = image.sopInstanceUID(),
+                  selection.contains(instance: uid, frameIndex: image.frameID?.intValue ?? 0,
+                                     isNew: newRows.contains(ObjectIdentifier(image))),
+                  image.isKeyImage()?.boolValue != true else { continue }
             image.markAsKeyImageInDatabase()
         }
     }
@@ -86,8 +81,12 @@ enum KeyObjectSelectionIndexing {
               let title = KeyObjectSelectionMarking.Title(code: code) else {
             return KeyObjectSelectionMarking.Document(title: nil, referencedInstances: [], isNew: isNew)
         }
-        let references = KeyObjectSelectionMarking.isOfInterest(title)
-            ? IsiXDCMTKStructuredReportReader.referencedImageInstances(ofReportAtPath: path) : []
-        return KeyObjectSelectionMarking.Document(title: title, referencedInstances: references, isNew: isNew)
+        var references: [KeyObjectSelectionMarking.Reference] = []
+        if KeyObjectSelectionMarking.isOfInterest(title) {
+            IsiXDCMTKStructuredReportReader.enumerateImageReferences(ofReportAtPath: path) { uid, frames in
+                references.append(.init(instance: uid, frameNumbers: frames.map(\.intValue)))
+            }
+        }
+        return KeyObjectSelectionMarking.Document(title: title, references: references, isNew: isNew)
     }
 }

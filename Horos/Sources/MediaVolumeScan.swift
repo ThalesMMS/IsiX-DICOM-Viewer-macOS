@@ -59,10 +59,16 @@ struct MediaScanQuestions: Sendable {
         onMainRunLoopSync { NSApp.currentEvent?.modifierFlags.contains(.command) ?? false }
     }
 
-    /// Copy the disc's images, browse them or ignore them: a MOUNT mode.
-    func whatToDo(withMedium path: String, instances: Int) -> Int {
+    /// Copy the disc's images, browse them or ignore them: a MOUNT mode. The
+    /// `damaged` files of the disc, which no copy will bring, are named there.
+    func whatToDo(withMedium path: String, instances: Int, damaged: [String]) -> Int {
         onMainRunLoopSync {
             let dialog = DiscMountedAskTheUserDialogController(mountedPath: path, dicomFilesCount: instances)
+            if !damaged.isEmpty {
+                let names = damaged.map { $0.hasPrefix(path + "/") ? String($0.dropFirst(path.count + 1)) : $0 }
+                dialog.addToQuestion(String(format: NSLocalizedString("Damaged or unreadable files, which will be left out: %ld", comment: "%ld is the number of files; the first of them follow"), damaged.count)
+                    + "\n" + ImportFeedback.firstLines(of: names, separator: "\n"))
+            }
             dialog.window?.center()
 
             if let window = dialog.window { NSApp.runModal(for: window) }
@@ -83,6 +89,12 @@ struct MediaScanQuestions: Sendable {
     }
 }
 
+/// How many files of a medium were damaged or could not be copied, those of the
+/// archives on it too, each read by a scan of its own on the same thread.
+final class MediaScanLosses {
+    var files = 0
+}
+
 /// One scan of a medium, on the calling thread: a volume, or a folder an archive
 /// on it expanded into. `database` holds what the scan indexes, and only the
 /// indexing and the reading of its objects enter its queue: nothing that waits
@@ -93,6 +105,7 @@ struct MediaVolumeScan {
     let isVolume: Bool
     let ingest: DatabaseIngest
     let questions: MediaScanQuestions
+    var losses = MediaScanLosses()
 
     /// Whether the medium's source should be selected: it holds images that
     /// were not ignored or ejected. False when quitting refuses the scan.
@@ -128,6 +141,8 @@ struct MediaVolumeScan {
         let allpaths = NSMutableArray(array: (path as NSString).strings(byAppendingPaths: listed))
         timing.end("listing", count: allpaths.count, noun: "file")
         let pathsToScanAnyway = NSMutableArray()
+        let indexedPaths = NSMutableSet()
+        var missingFiles: [String] = []
 
         // first read the DICOMDIR file
         let usesDicomdir = preferences[DatabasePreferences.usesDICOMDIRFile]
@@ -146,6 +161,17 @@ struct MediaVolumeScan {
                 guard !thread.isCancelled else { return false }
                 let index = DicomdirReader().read(at: dicomdirPath, withPaths: listedPaths)
                 guard !thread.isCancelled else { return false }
+                // An index that supplied records is not an unreadable image.
+                // Leave failed reads and every other file to the normal scan.
+                if !index.entries.isEmpty || !index.pathsToScanAnyway.isEmpty {
+                    indexedPaths.add(dicomdirPath)
+                }
+                if !index.missingFiles.isEmpty {
+                    NSLog("(scanAtPath): %@: %lu file(s) the index names are not on the medium: %@", (path as NSString).lastPathComponent,
+                          index.missingFiles.count, ImportFeedback.firstLines(of: index.missingFiles, separator: ", "))
+                    // An index with none of its files there describes other files.
+                    if indexedPaths.contains(dicomdirPath) { missingFiles = index.missingFiles }
+                }
                 pathsToScanAnyway.addObjects(from: index.pathsToScanAnyway)
                 HorosObjCException.logged("-[DicomDatabase(Scan) scanAtPath:isVolume:]", stack: true) {
                     images = self.indexing(entries: index.entries)
@@ -157,9 +183,8 @@ struct MediaVolumeScan {
         // What the index accounted for. A DICOMDIR is supposed to name every
         // instance on the medium; some name fewer. Trusting it and stopping there
         // left eight of twelve instances on a disc that was then ejected, with
-        // nothing said - so the disc is read as well, and only the files the index
-        // already brought in are skipped.
-        let indexedPaths = NSMutableSet()
+        // nothing said - so the disc is read as well, skipping the index
+        // itself and the files it already brought in.
         for indexed in filesOf(images) {
             if let indexed = indexed as? String { indexedPaths.add(indexed) }
         }
@@ -170,18 +195,23 @@ struct MediaVolumeScan {
                                                 readIfIndexIsEmpty: preferences[DatabasePreferences.scanDiskIfDICOMDIRZero],
                                                 readBeyondIndex: preferences[DatabasePreferences.scanDiskBeyondDICOMDIR])
 
+        // The files that were opened and not taken. This is where a damaged
+        // medium loses its files: they never reach addFilesAtPaths:, because
+        // isDICOMFile: has already said no, or the indexing refuses them here,
+        // before there is a copy to say so. Measured on a disc carrying five
+        // broken files, four were dropped here without a word.
+        let refusals = ImportRefusals(considered: 0)
+
         if pathsToScanAnyway.count != 0 || doScan {
             let dicomFilePaths = NSMutableArray(array: pathsToScanAnyway)
+            // What the listing can name again: it names no path twice, so the
+            // files the loop below finds are not looked for.
+            let scannedAnyway = Set(pathsToScanAnyway.compactMap { $0 as? String })
             // Files the loop below actually opened. Saying it read everything on the
             // medium would be wrong on a disc whose index already named most of it,
             // and that is exactly the disc whose timing is in question.
             var examined = 0
-
-            // And the ones it opened and would not take. This is where a damaged
-            // medium loses its files: they never reach addFilesAtPaths:, because
-            // isDICOMFile: has already said no. Measured on a disc carrying five
-            // broken files, four were dropped here without a word.
-            let refusals = ImportRefusals(considered: 0)
+            var skipped = MediaScanRules.SkippedFiles()
 
             if doScan {
                 thread.status = NSLocalizedString("Looking for DICOM files...", comment: "")
@@ -198,9 +228,12 @@ struct MediaVolumeScan {
 
                     let path = allpaths.object(at: i) as! String
 
-                    if dicomFilePaths.contains(path) { continue }
+                    if scannedAnyway.contains(path) { continue }
                     if indexedPaths.contains(path) { continue }
-                    if MediaScanRules.skipsWhenScanning(path) { continue }
+                    if let rule = MediaScanRules.skipRule(forFileAt: listed[i]) {
+                        skipped.add(rule)
+                        continue
+                    }
                     if !medium.contains(path) { continue }
 
                     guard !thread.isCancelled else { return false }
@@ -236,7 +269,7 @@ struct MediaVolumeScan {
                             }
 
                             _ = MediaVolumeScan(database: self.database, path: tempPath, isVolume: false,
-                                                ingest: self.ingest, questions: self.questions).run()
+                                                ingest: self.ingest, questions: self.questions, losses: self.losses).run()
                         }) {
                             NSLog("(scanAtPath): %@ could not be expanded (%@); the rest of the medium is still read",
                                   (path as NSString).lastPathComponent, exception.reason ?? "")
@@ -262,24 +295,36 @@ struct MediaVolumeScan {
             }
 
             timing.begin("indexing")
-            images += indexing(files: dicomFilePaths.map { $0 })
+            images += indexing(files: dicomFilePaths.map { $0 }, refusals: refusals)
             timing.end("indexing", count: foundByScan, noun: "file")
 
-            // What the medium holds, what its index named, and what is actually
-            // going to be taken off it. A disc is ejected after this, so the three
-            // numbers are the only record of what was left behind.
-            NSLog("(scanAtPath): %@: %lu file(s) on the medium, %lu named by the index, %lu more found by reading it, %lu instance(s) to take",
-                  (path as NSString).lastPathComponent, allpaths.count, namedByIndex, foundByScan, images.count)
+            // What the medium holds, what its index named, what is actually going
+            // to be taken off it and what a rule kept closed. A disc is ejected
+            // after this, so the numbers are the only record of what was left behind.
+            NSLog("(scanAtPath): %@: %lu file(s) on the medium, %lu named by the index, %lu more found by reading it, %lu instance(s) to take; %@",
+                  (path as NSString).lastPathComponent, allpaths.count, namedByIndex, foundByScan, images.count, skipped.summary)
         }
 
-        if thread.isCancelled || images.isEmpty {
+        if thread.isCancelled {
             return false
         }
 
         var mode = preferences[DatabasePreferences.mountAction]
+        // Said once: in the question, or at the end of a copy nobody was asked about.
+        var damaged = refusals.damagedFiles
+        losses.files += damaged.count
+
+        if images.isEmpty {
+            // Nothing to ask about or to copy, and not because the medium has no images.
+            if mode == MediaScanRules.askMode || mode == MediaScanRules.copyMode {
+                MediaImportJob.alertShortfall(failedCopies: 0, firstFailure: nil, refusedSources: damaged, ingest: ingest)
+            }
+            return false
+        }
 
         if MediaScanRules.asksWhatToDo(mountMode: mode, commandDown: !thread.isCancelled && questions.commandIsDown()) {
-            mode = questions.whatToDo(withMedium: path, instances: images.count)
+            mode = questions.whatToDo(withMedium: path, instances: images.count, damaged: damaged)
+            damaged = []
         }
 
         if mode == MediaScanRules.copyMode {
@@ -292,7 +337,8 @@ struct MediaVolumeScan {
             // On this thread, so that cancelling it stops the copy, and what the
             // copy reports shows on it. The copy indexes on a private-queue
             // context of its own.
-            let copy = copying(paths)
+            let copy = copying(paths, damagedOnMedium: damaged)
+            losses.files += copy.lostFiles
 
             thread.supportsCancel = false // why now?
 
@@ -305,6 +351,7 @@ struct MediaVolumeScan {
                       (path as NSString).lastPathComponent)
             } else {
                 timing.end("copying", count: paths.count, noun: "file")
+                ImportFeedback.process.alertMissingFiles(missingFiles)
             }
 
             // Where the import spent its time, and what one instance of this medium
@@ -312,9 +359,10 @@ struct MediaVolumeScan {
             NSLog("(scanAtPath): %@ (%@)", timing.summary, timing.perInstance(images.count))
 
             // Only a copy that finished is a copy that can be ejected after: it
-            // has returned here, whatever it took.
+            // has returned here, whatever it took. And only one that took all: the
+            // medium with a damaged file stays for another try.
             if MediaScanRules.ejectsAfterCopy(isVolume: isVolume, ejectPreference: preferences[DatabasePreferences.ejectsMediaAfterAutoCopy],
-                                              copyStopped: copy.stopped) {
+                                              copyStopped: copy.stopped, lostFiles: losses.files) {
                 eject(thread)
                 return false
             }
@@ -355,11 +403,12 @@ struct MediaVolumeScan {
         return images
     }
 
-    /// Indexes the files the reading of the medium found, where they are.
-    private func indexing(files: [Any]) -> [NSManagedObjectID] {
+    /// Indexes the files the reading of the medium found, where they are. Those
+    /// it refuses are added to `refusals`.
+    private func indexing(files: [Any], refusals: ImportRefusals) -> [NSManagedObjectID] {
         var images: [NSManagedObjectID] = []
         onDatabaseQueue {
-            images = existing(ingest.indexReturningIDs(files, preset: .mediaScan, in: database).objectIDs)
+            images = existing(ingest.indexReturningIDs(files, preset: .mediaScan, in: database, refusals: refusals).objectIDs)
         }
         return images
     }
@@ -385,11 +434,12 @@ struct MediaVolumeScan {
     }
 
     /// Copies `paths` into the active local database and indexes them there.
-    private func copying(_ paths: [String]) -> MediaImportOutcome {
+    /// `damagedOnMedium` are the files left out of them the user does not know of.
+    private func copying(_ paths: [String], damagedOnMedium: [String]) -> MediaImportOutcome {
         Thread.current.name = NSLocalizedString("Importing images from media...", comment: "")
-        guard let destination = DicomDatabase.activeLocal() else { return MediaImportOutcome(stopped: false) }
+        guard let destination = DicomDatabase.activeLocal() else { return MediaImportOutcome(stopped: false, lostFiles: paths.count) }
         let request = MediaImportRequest(files: paths, copyFiles: true, mountedVolume: true, addToAlbum: true, selectStudy: true)
-        return MediaImportJob(database: destination, request: request, ingest: ingest).run()
+        return MediaImportJob(database: destination, request: request, ingest: ingest, damagedOnMedium: damagedOnMedium).run()
     }
 
     private func eject(_ thread: Thread) {
@@ -397,7 +447,7 @@ struct MediaVolumeScan {
         thread.status = NSLocalizedString("Ejecting...", comment: "")
         thread.progress = -1
 
-        DCMPix.purgeCachedDictionaries() // <- This is very important to 'unlink' all opened files, otherwise MacOS will display the famous 'The disk is in use and could not be ejected'
+        DCMPix.purgeCachedFiles(ofVolumeAt: path) // <- This is very important to 'unlink' all opened files, otherwise MacOS will display the famous 'The disk is in use and could not be ejected'
 
         var attempts = 0
         var success = false

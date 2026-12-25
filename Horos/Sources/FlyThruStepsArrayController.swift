@@ -81,12 +81,50 @@ public final class FlyThruStepsArrayController: NSArrayController {
         assumeMainActor(self) { $0.addCurrentCamera() }
     }
 
-    private func addCurrentCamera() {
+    /// Adds the view as it is now, captured once: what -addObject: does,
+    /// without an object to give it.
+    func addCurrentCamera() {
         // add the current Camera from flythuController
-        FlyThruStepsArrayController.addObject(flyThruController?.currentCamera, to: self)
+        FlyThruStepsArrayController.addObject(self.captureStep(), to: self)
         self.resetCameraIndexes()
 
         self.scrollSelectedRowToVisible()
+    }
+
+    /// The current view as a step: its camera, with a picture for the table only.
+    private func captureStep() -> Camera? {
+        let camera = flyThruController?.currentCamera
+        camera?.previewImage = self.preview(of: camera?.previewImage)
+        return camera
+    }
+
+    /// `image`, a picture of the whole view, no larger than its cell of the
+    /// table takes on a Retina screen: every step keeps one for as long as the
+    /// window is open. The cell shows it reduced to its own size, so its size
+    /// is in pixels.
+    func preview(of image: NSImage?) -> NSImage? {
+        guard let image else { return nil }
+        // The preview is the widest column; those of the nib without the table.
+        let cell = NSSize(width: tableview?.tableColumns.map(\.width).max() ?? 224, height: tableview?.rowHeight ?? 70)
+        let width = image.representations.map { CGFloat($0.pixelsWide) }.max() ?? 0
+        let height = image.representations.map { CGFloat($0.pixelsHigh) }.max() ?? 0
+        guard width > 0, height > 0 else { return image }
+        let scale = min(2 * cell.width / width, 2 * cell.height / height)
+        guard scale > 0, scale < 1 else { return image }
+
+        let size = NSSize(width: max((width * scale).rounded(.down), 1), height: max((height * scale).rounded(.down), 1))
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width), pixelsHigh: Int(size.height),
+                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                            colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return image }
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = context
+        context.imageInterpolation = .high
+        image.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .copy, fraction: 1)
+        let preview = NSImage(size: size)
+        preview.addRepresentation(bitmap)
+        return preview
     }
 
     /// What follows a change of the steps: their indexes, and the selected row
@@ -176,12 +214,8 @@ public final class FlyThruStepsArrayController: NSArrayController {
 
             let result = oPanel.runModal()
 
-            if result == .OK {
-                self.resetCameras(self)
-                let stepsDictionary = oPanel.url.flatMap { NSDictionary(contentsOf: $0) }
-                let stepsXML = stepsDictionary?.value(forKey: "Step Cameras") as? NSArray
-                self.importSteps(stepsXML)
-                self.resetCameraIndexes()
+            if result == .OK, let url = oPanel.url {
+                self.importFile(url)
             }
 
         case 4: // SAVE
@@ -192,15 +226,46 @@ public final class FlyThruStepsArrayController: NSArrayController {
             panel.nameFieldStringValue = "OsiriX Fly Through"
 
             if panel.runModal() == .OK {
-                let xml = flyThruController?.flyThru?.exportToXML()
-                if let url = panel.url {
-                    xml?.write(to: url, atomically: true)
+                if let xml = flyThruController?.flyThru?.exportToXML(), let url = panel.url {
+                    do {
+                        try FlyThruStepsArrayController.write(xml, to: url)
+                    } catch {
+                        HorosAlertPanel.run(title: NSLocalizedString("Fly Thru", comment: ""), message: error.localizedDescription, defaultButton: nil, alternateButton: nil, otherButton: nil)
+                    }
                 }
             }
 
         default:
             break
         }
+    }
+
+    /// The steps a file holds, or nil when it is not a saved fly-through:
+    /// unreadable, another property list, or without a single step.
+    static func savedSteps(in url: URL) -> NSArray? {
+        guard let steps = NSDictionary(contentsOf: url)?.object(forKey: "Step Cameras") as? NSArray,
+              steps.count > 0, steps.allSatisfy({ $0 is NSDictionary }) else { return nil }
+        return steps
+    }
+
+    /// The steps of the file in place of the current ones, which are saved
+    /// nowhere else: they go only once the file is known to have others.
+    func importFile(_ url: URL) {
+        guard let stepsXML = FlyThruStepsArrayController.savedSteps(in: url) else {
+            HorosAlertPanel.run(title: NSLocalizedString("Fly Thru", comment: ""),
+                                message: String(format: NSLocalizedString("“%@” is not a saved Fly Thru or cannot be read. The current steps were kept.", comment: "%@: the name of the file chosen to import"), url.lastPathComponent),
+                                defaultButton: nil, alternateButton: nil, otherButton: nil)
+            return
+        }
+        self.resetCameras(self)
+        self.importSteps(stepsXML)
+        self.resetCameraIndexes()
+    }
+
+    /// The XML property list -writeToURL:atomically: wrote, whole or not at
+    /// all, with the reason when the destination refuses it.
+    static func write(_ steps: NSDictionary, to url: URL) throws {
+        try PropertyListSerialization.data(fromPropertyList: steps, format: .xml, options: 0).write(to: url, options: .atomic)
     }
 
     /// The keyframes of an imported file, each shown in the view for its
@@ -213,7 +278,7 @@ public final class FlyThruStepsArrayController: NSArrayController {
             count += 1
             flyThruController?.ftAdapter?.setCurrentViewToCamera(camera)
             let im = flyThruController?.ftAdapter?.getCurrentCameraImage(false)
-            camera?.previewImage = im
+            camera?.previewImage = self.preview(of: im)
             // Keep the decoded keyframe; addObject: captures the current view.
             FlyThruStepsArrayController.addObject(camera, to: self)
         }
@@ -304,7 +369,7 @@ public final class FlyThruStepsArrayController: NSArrayController {
         let index = self.selectionIndex
         if index == NSNotFound { return }
         self.remove(sender)
-        if let camera = flyThruController?.currentCamera {
+        if let camera = self.captureStep() {
             self.insert(camera, atArrangedObjectIndex: index)
         } else {
             NSException(name: .invalidArgumentException, reason: "-[FlyThruStepsArrayController updateCamera:]: object cannot be nil", userInfo: nil).raise()

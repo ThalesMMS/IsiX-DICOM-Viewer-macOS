@@ -128,6 +128,25 @@ extension ViewTransform {
         return a
     }
 
+    /// Where a view panned by `pan` and turned by `angle` radians shows the
+    /// centre of its image, from its own centre, y up: the pan is turned with
+    /// the image and mirrored after it, as `imageToView` does. The order counts
+    /// in a view mirrored one way and turned by other than half turns. What
+    /// crops, renders or merges images as the view shows them takes it here.
+    public static func imageCentre(pan: CGPoint, angle: Float, xFlipped: Bool, yFlipped: Bool) -> CGPoint {
+        var centre = ImagePlaneCoordinates.rotate(pan, around: .zero, angle: -angle)
+        if xFlipped { centre.x = -centre.x }
+        if yFlipped { centre.y = -centre.y }
+        return centre
+    }
+
+    /// The pan that puts the centre of the image at `centre`: `imageCentre`
+    /// undone, the mirrors first.
+    public static func pan(imageCentre centre: CGPoint, angle: Float, xFlipped: Bool, yFlipped: Bool) -> CGPoint {
+        ImagePlaneCoordinates.rotate(CGPoint(x: xFlipped ? -centre.x : centre.x, y: yFlipped ? -centre.y : centre.y),
+                                     around: .zero, angle: angle)
+    }
+
     /// A point of the view's drawing of `drawingSize`, from its upper left
     /// corner, in the image (slice coordinates) (-ConvertFromUpLeftView2GL:).
     /// `image` is nil when the view shows none.
@@ -274,7 +293,8 @@ extension ViewTransform {
         }
         func dot(_ u: UnsafePointer<Double>, _ v: UnsafePointer<Double>) -> Double { u[0] * v[0] + u[1] * v[1] + u[2] * v[2] }
         let cosTheta = dot(v1, v2) / (sqrt(dot(v1, v1)) * sqrt(dot(v2, v2)))
-        return acos(cosTheta)
+        // Rounding can take it past 1, as in PlaneGeometry.angle.
+        return acos(min(max(cosTheta, -1), 1))
     }
 
     /// Which images a view synchronizes with when they are of several types

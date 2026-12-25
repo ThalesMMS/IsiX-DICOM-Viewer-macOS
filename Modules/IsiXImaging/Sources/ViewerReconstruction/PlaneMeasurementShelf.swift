@@ -36,6 +36,17 @@ public struct PlaneInPatient: Equatable, Sendable {
     public let depth: Double
     /// The thickness of the slab the plane shows, in mm.
     public let slabThickness: Double
+    /// The middle of a section across a curve, in the patient: its place. nil
+    /// for a plane that is not a section. A section leans as it goes along
+    /// its curve, and its distance from the patient's origin says nothing.
+    public private(set) var middle: SIMD3<Double>?
+    /// The section a measurement was drawn on, by its middle and its normal,
+    /// when this one, near it, is the last that showed it.
+    private var drawnOn: DrawnOn?
+
+    private struct DrawnOn: Equatable, Sendable {
+        let middle: SIMD3<Double>, normal: SIMD3<Double>
+    }
 
     /// The sum of the magnitudes of the three components of the normals'
     /// cross product below which two planes are parallel: the sine of their
@@ -46,6 +57,24 @@ public struct PlaneInPatient: Equatable, Sendable {
     /// The sine of the turn of the rows inside the plane below which the two
     /// images have the same axes: 0.01 degrees.
     public static let axesMargin = 1.75e-4
+
+    /// The cosine of the lean between two sections of a curve that show the
+    /// same measurements: 10 degrees, half a millimeter along a curve of a
+    /// radius of 3 mm. A length on one is within 1.5 % of its projection on
+    /// the other.
+    static let sectionLean = cos(10 * Double.pi / 180)
+
+    /// The sine of the turn inside the section, half a degree, that is taken
+    /// for the curve's own torsion when the section moved along it. In place,
+    /// any turn is the user's.
+    static let sectionTorsion = 0.0087
+
+    /// The thickness given to a section of a curve, which has none: 1 mm, or
+    /// the smallest spacing of the volume when it is larger. The sections
+    /// less than half of it away show what was drawn on one.
+    public static func sectionThickness(smallestSpacing: Double) -> Double {
+        return smallestSpacing.isFinite ? max(1, smallestSpacing) : 1
+    }
 
     /// `cosines` are the 9 of the image (rows, columns, normal) and
     /// `imageOrigin`, in mm, has 3 values. nil when a value is not finite or
@@ -79,13 +108,55 @@ public struct PlaneInPatient: Equatable, Sendable {
         self.slabThickness = slabThickness
     }
 
+    /// This plane as the section of a curve about `middle`, a point of it.
+    public func section(about middle: SIMD3<Double>) -> PlaneInPatient {
+        var section = self
+        section.middle = middle
+        section.drawnOn = nil
+        return section
+    }
+
+    /// The section's image laid on `other`, a section near it: leaned, by the
+    /// least turn, until the two are parallel, so that lengths and areas stay
+    /// as they are, and brought there along the direction halfway between
+    /// their normals. From one point of a curve to another it stays as far
+    /// from the curve, and it comes back exactly, which a projection on each
+    /// plane does not. `shift` is how far the places on the rows and the
+    /// columns went, in mm. A plane that is not a section stays as it is.
+    public func laid(on other: PlaneInPatient) -> (plane: PlaneInPatient, shift: SIMD2<Double>) {
+        guard let middle, let otherMiddle = other.middle, simd_dot(normal, other.normal) > 0 else { return (self, .zero) }
+        let lean = simd_quatd(from: normal, to: other.normal)
+        var row = lean.act(self.row), column = lean.act(self.column)
+        if simd_distance(middle, otherMiddle) > 1e-6, simd_dot(row, other.row) > 0, simd_dot(column, other.column) > 0,
+           abs(simd_dot(row, other.column)) < PlaneInPatient.sectionTorsion, abs(simd_dot(column, other.row)) < PlaneInPatient.sectionTorsion {
+            (row, column) = (other.row, other.column)
+        }
+        let halfway = simd_normalize(normal + other.normal), apart = middle - otherMiddle, along = simd_dot(apart, halfway)
+        let laidMiddle = otherMiddle + simd_quatd(from: halfway, to: other.normal).act(apart - along * halfway) + along * other.normal
+        let depth = simd_dot(laidMiddle, other.normal)
+        var plane = PlaneInPatient(row: row, column: column, normal: other.normal, place: depth, depth: depth, slabThickness: slabThickness)
+        plane.middle = laidMiddle
+        plane.drawnOn = origin
+        return (plane, plane.inPlane(laidMiddle) - inPlane(middle))
+    }
+
     /// This plane's image, placed along the normal where `first` is. A
     /// measurement is shown by planes up to half a slab from the one it was
     /// drawn on, and leaves the screen from one of them: kept with that one,
     /// it would be a little further from its own at each return.
     public func anchored(at first: PlaneInPatient) -> PlaneInPatient {
+        if middle != nil, let origin = first.origin {
+            var plane = self
+            plane.drawnOn = origin
+            return plane
+        }
         return PlaneInPatient(row: row, column: column, normal: normal, place: place + offset(of: first), depth: depth,
                               slabThickness: slabThickness)
+    }
+
+    /// The section measurements of this one were drawn on.
+    private var origin: DrawnOn? {
+        return drawnOn ?? middle.map { DrawnOn(middle: $0, normal: normal) }
     }
 
     /// The plane's distance from the patient's origin, along its normal and
@@ -112,8 +183,14 @@ public struct PlaneInPatient: Equatable, Sendable {
     /// the two are parallel and `kept` is less than half this slab's thickness
     /// away. The thickness is the one on screen: what was drawn on a slab of
     /// another thickness comes back where the plane's position does, and a
-    /// thick slab shows what was drawn on the planes inside it.
+    /// thick slab shows what was drawn on the planes inside it. Two sections
+    /// of a curve may lean, and the middle of each is as near the other.
     public func shows(_ kept: PlaneInPatient) -> Bool {
+        if let middle, let drawn = kept.origin {
+            let apart = drawn.middle - middle
+            return simd_dot(normal, drawn.normal) > PlaneInPatient.sectionLean && abs(simd_dot(apart, normal)) < slabThickness / 2
+                && abs(simd_dot(apart, drawn.normal)) < slabThickness / 2
+        }
         return isParallel(to: kept) && abs(offset(of: kept)) < slabThickness / 2
     }
 
@@ -128,10 +205,11 @@ public struct PlaneInPatient: Equatable, Sendable {
         return inPlane.x * row + inPlane.y * column + depth * normal
     }
 
-    /// Whether `kept`'s image has this one's axes: rows and columns the same
+    /// Whether `image`, of another plane, has this one's axes: rows and columns the same
     /// way, neither turned inside the plane nor mirrored. Its points then
     /// only move and scale on this image; otherwise each is placed again.
-    public func keepsAxes(of kept: PlaneInPatient) -> Bool {
+    public func keepsAxes(of image: PlaneInPatient) -> Bool {
+        let kept = image.laid(on: self).plane
         return simd_dot(kept.row, row) > 0 && simd_dot(kept.column, column) > 0
             && abs(simd_dot(kept.row, column)) < PlaneInPatient.axesMargin
             && abs(simd_dot(kept.column, row)) < PlaneInPatient.axesMargin
@@ -202,6 +280,58 @@ public struct PlaneReprojection: Sendable {
     }
 }
 
+/// The plane each measurement on screen was drawn on, for as long as it is
+/// there. A measurement leaves when the plane on screen no longer shows that
+/// one, however small the steps that took it there: judged by the step alone,
+/// it went along with a slab scrolled by less than half its thickness at a
+/// time, over anatomy nobody measured.
+public struct MeasurementAnchors<Item: AnyObject> {
+    private struct Anchor {
+        weak var item: Item?
+        let plane: PlaneInPatient
+    }
+
+    private var anchors: [Anchor] = []
+
+    public init() {}
+
+    /// The plane the measurement was drawn on, once the screen's has moved.
+    public func plane(of item: Item) -> PlaneInPatient? {
+        return anchors.first { $0.item === item }?.plane
+    }
+
+    /// The measurement is on screen and was drawn on `plane`.
+    public mutating func set(_ plane: PlaneInPatient, for item: Item) {
+        anchors.removeAll { $0.item == nil || $0.item === item }
+        anchors.append(Anchor(item: item, plane: plane))
+    }
+
+    /// Which of the measurements on screen, `items`, leave it as the plane
+    /// goes from `previous` to `next`. One without a plane yet was drawn on
+    /// `previous`. A plane that is nowhere shows nothing, and what was drawn
+    /// on one leaves; so does one that `keepsAxes` says cannot be turned, when
+    /// `next` has not the axes of the plane it was drawn on.
+    public mutating func leaving(_ items: [Item], from previous: PlaneInPatient?, to next: PlaneInPatient?,
+                                 keepsAxes: (Item) -> Bool = { _ in false }) -> [Item] {
+        for item in items where plane(of: item) == nil {
+            if let previous { set(previous, for: item) }
+        }
+        return items.filter { item in
+            guard let next, let drawn = plane(of: item) else { return true }
+            return !next.shows(drawn) || (keepsAxes(item) && !next.keepsAxes(of: drawn))
+        }
+    }
+
+    /// The measurements left the screen.
+    public mutating func forget(_ items: [Item]) {
+        anchors.removeAll { anchor in anchor.item == nil || items.contains { $0 === anchor.item } }
+    }
+
+    public mutating func removeAll() {
+        anchors = []
+    }
+}
+
 /// What a plane's view keeps of the measurements it took off the screen, each
 /// with the plane it was drawn on, for as long as the volume is the same.
 /// Only in memory: nothing here is written with the series.
@@ -231,10 +361,10 @@ public struct PlaneMeasurementShelf<Item, Volume: Equatable> {
     }
 
     /// Keeps a measurement that leaves the screen, with the plane it was on.
-    /// `first` is the plane it came back from, if it did: while the plane it
-    /// leaves still shows that one, it stays where it was first drawn.
+    /// `first` is the plane it was drawn on (MeasurementAnchors), where it
+    /// stays, whatever plane showed it last.
     public mutating func keep(_ item: Item, on plane: PlaneInPatient, firstOn first: PlaneInPatient? = nil) {
-        if let first, plane.shows(first) {
+        if let first, plane.middle != nil || plane.isParallel(to: first) {
             entries.append(Entry(item: item, plane: plane.anchored(at: first)))
         } else {
             entries.append(Entry(item: item, plane: plane))

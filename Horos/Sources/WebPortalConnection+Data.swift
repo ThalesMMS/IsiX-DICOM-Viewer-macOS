@@ -43,17 +43,53 @@ import CoreMedia
 import IsiXDICOMDataset
 import IsiXDICOMFile
 import IsiXDICOMNetwork
+import IsiXHTTPServer
+import IsiXInstallation
 import Synchronization
 import IsiXDatabase
 import IsiXMail
 import IsiXPreferences
 
-// The former static volatile ints. The loader threads decrement the first one
-// while -generateMovie: polls it, so it is atomic here; the former
-// @synchronized(self) around the increments and decrements is kept.
-private let DCMPixLoadingThreads = Atomic<Int32>(0)
 private let uniqueInc = Atomic<Int32>(1)
-private let DCMPixLoadingLock = NSRecursiveLock()
+
+/// Workers retain their own staging directory and frame rate until the last
+/// worker returns, even if a slow read has outlived the HTTP request.
+private final class PortalMovieFrames: Sendable {
+    let workers = DispatchGroup()
+    let rate = Atomic<Int>(0)
+    let cancelled = Atomic<Bool>(false)
+    let gaps = Mutex<Set<PortalMovieGap>>([])
+    let directory: String
+
+    init?(under path: String) {
+        directory = (path as NSString).appendingPathComponent(UUID().uuidString)
+        do { try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: false) }
+        catch { return nil }
+    }
+
+    func wait(seconds: TimeInterval) -> Bool {
+        if workers.wait(timeout: .now() + seconds) == .timedOut {
+            cancelled.store(true, ordering: .relaxed)
+        }
+        return !cancelled.load(ordering: .relaxed)
+    }
+
+    /// Runs `body`, which reads frames of the movie. An exception it raises is
+    /// logged under `name` and ends the movie: it would lack those frames.
+    func reading(_ name: String, _ body: () -> Void) {
+        guard let exception = HorosObjCException.caught(body) else { return }
+        cancelled.store(true, ordering: .relaxed)
+        _N2LogExceptionImpl(exception, true, name)
+    }
+
+    deinit { try? FileManager.default.removeItem(atPath: directory) }
+}
+
+/// Count both the writer and requests waiting for the same video. The
+/// portal's locks dictionary protects this count, including final removal.
+private final class PortalMovieLock: NSRecursiveLock, @unchecked Sendable {
+    var readers = 0
+}
 
 // +tmpDirPath's former static: made, and its directory confirmed, on first use.
 private let webServerTmpDirPath: String = {
@@ -65,11 +101,24 @@ private let webServerTmpDirPath: String = {
 private let GenerateMovieOutFileParamKey = "outFile"
 private let GenerateMovieFileNameParamKey = "fileName"
 private let GenerateMovieDicomImagesParamKey = "dicomImageArray"
-//private let GenerateMovieIsIOSParamKey = "isiPhone"
+
+/// The one file of a movie, whatever browser asks and whatever extension it asks with.
+private func portalMovieFile(named fileName: NSString) -> NSString {
+    (fileName.deletingPathExtension + "2.mp4") as NSString
+}
+
+private let portalMovieContentType = "video/mp4"
+
+/// A movie or an archive to answer with. It is read from the disk as it is
+/// sent, and only the ranges asked for: in memory, the archive of a large
+/// study would stay whole until the client has it all. The file may be removed
+/// meanwhile, and is never written again under its name.
+private func portalFileToSend(_ path: String) throws -> Data {
+    try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
+}
 
 private let TEXTHEIGHT: CGFloat = 15
 
-private let WadoCacheSize = 1000 // __LP64__
 private let WadoSOPInstanceUIDCacheSize = 5000
 private let MAX_ThumbnailsCacheSize = 400
 
@@ -192,6 +241,14 @@ extension WebPortalConnection {
         return false
     }
 
+    /// Whether the study is one the portal lists for `user`; one without an
+    /// identity is not.
+    private func isListed(_ study: DicomStudy?, for user: WebPortalUser?) -> Bool {
+        guard let study, let patientUID = study.patientUID, !patientUID.isEmpty,
+              let studyUID = study.studyInstanceUID, !studyUID.isEmpty else { return false }
+        return WebPortalUser.lists(study, for: user)
+    }
+
     @objc(objectWithXID:)
     func objectWithXID(_ xid: NSString?) -> Any? {
         var o: NSManagedObject? = nil
@@ -202,15 +259,13 @@ extension WebPortalConnection {
             let studyXID = FederatedSearch.studyXID(fromFederatedXID: xid as String?)
             // The origin comes from the request: only a database the federated search
             // includes may be opened, never an arbitrary path.
-            let localDatabasePaths = PreferencesSource.process.preferences[DatabasePreferences.localDatabaseSources]?.propertyList.object as? [[String: Any]]
-            if !FederatedSearch.isPath(origin, includedIn: localDatabasePaths,
-                                       defaultPath: PreferencesSource.process.processGraph.defaultDatabase?.baseDirPath,
-                                       defaultIncluded: FederatedSearch.isDefaultDatabaseIncluded) {
+            if !FederatedStudySearch(source: .process).includedPaths().contains(where: { FederatedSearch.pathsEqual($0, origin) }) {
                 return nil
             }
             if let origin = origin, (origin as NSString).length > 0, let studyXID = studyXID, (studyXID as NSString).length > 0 {
                 // The connection's database of that origin, inside its queue.
                 let idb = WebPortalConnection.threadFederatedDatabase(atPath: origin) ?? DicomDatabase(atPath: origin)
+                if let idb, WebPortal.isIndexReplaced(under: idb) { return nil }
                 o = idb?.object(withID: NSManagedObject.uid(forXid: studyXID)) as? NSManagedObject
                 if user != nil, let study = o as? DicomStudy, self.federatedUser(user, mayAccessStudy: study) == false {
                     return nil
@@ -271,7 +326,7 @@ extension WebPortalConnection {
         }
 
         // ensure that the user is allowed to access this object
-        if user != nil, let o = o, o.isKind(of: DicomStudy.self) || o.isKind(of: DicomSeries.self) { // Too slow to check for DicomImage
+        if user != nil, let o, o is DicomStudy || o is DicomSeries || o is DicomImage {
             var s: DicomStudy? = nil
 
             if o.isKind(of: DicomStudy.self) {
@@ -288,12 +343,7 @@ extension WebPortalConnection {
                 s = image.series?.study
             }
 
-            let studies = WebPortalUser.studies(for: user, predicate: NSPredicate(format: "patientUID BEGINSWITH[cd] %@", objcArg(s?.patientUID))) as NSArray?
-
-            if (studies?.filtered(using: NSPredicate(format: "studyInstanceUID == %@", objcArg(s?.studyInstanceUID))).count ?? 0) == 0 {
-                NSLog("**** study not found for this user (%@) : %@", objcArg(user), objcArg(s))
-                return nil
-            }
+            guard self.isListed(s, for: user) else { return nil }
         }
 
         // Distant study with more images?
@@ -306,7 +356,7 @@ extension WebPortalConnection {
                 // Distant study
                 let distantStudy = (QueryController.queryStudies(forFilters: objcDictionary([(o.value(forKey: "studyInstanceUID"), "StudyInstanceUID")]) as? [AnyHashable: Any], servers: servers as? [Any], showErrors: false))?.lastObject as AnyObject?
 
-                if objcIntValue(localStudy.rawNoFiles()) < objcIntValue(objcSend(distantStudy, "noFiles")) {
+                if StudyListItem.hasMoreFiles(distantStudy, than: localStudy) {
                     QueryController.retrieveStudies(objcArrayWithObject(distantStudy) as? [Any], showErrors: false, checkForPreviousAutoRetrieve: true)
 
                     let dateStart = Date.timeIntervalSinceReferenceDate
@@ -331,6 +381,18 @@ extension WebPortalConnection {
         }
 
         return o
+    }
+
+    /// Answers 403 to a request for what the administrator did not give the
+    /// account, and says so in the portal's log. The pages only hide the button.
+    private func refuse(_ attempt: String) {
+        self.response.setStatusCode(403)
+        self.portal?.updateLogEntry(forStudy: nil, withMessage: "Attempt to \(attempt) without permission", forUser: self.user?.name, ip: self.peerAddress)
+    }
+
+    /// Whether the request names an album and the account may not open albums.
+    private func studyList_requestsDeniedAlbum() -> Bool {
+        (self.stringParameter("album")?.length ?? 0) > 0 && !PortalPermissions(of: self.user).seesAlbums
     }
 
     /// Whether the request names an album the database does not have: the
@@ -402,36 +464,15 @@ extension WebPortalConnection {
             else if self.parameter("search") != nil {
                 setTitle(NSLocalizedString("Search Results", comment: "Web portal, study list, title"))
 
-                let search = NSMutableString()
-                var searchString = self.stringParameter("search")!
-
-                let components = searchString.components(separatedBy: " ")
-                let newComponents = NSMutableArray()
-                for comp in components {
-                    if !(comp as NSString).isEqual(to: "") {
-                        newComponents.add(comp)
-                    }
+                let typed = PatientNameMatching.spaced(self.stringParameter("search")! as String)
+                if let name = QueryStudyFilters.beginning(with: typed, isName: true) {
+                    PODFilter.setObject(name, forKey: "PatientsName" as NSString)
                 }
-
-                searchString = newComponents.componentsJoined(by: " ") as NSString
-                searchString = searchString.replacingOccurrences(of: "\"", with: "\'") as NSString
-                searchString = searchString.replacingOccurrences(of: "\'", with: "\\'") as NSString
-                searchString = searchString.replacingOccurrences(of: ", ", with: " ") as NSString
-                searchString = searchString.replacingOccurrences(of: ",", with: " ") as NSString
-
-                search.append(String(format: "name BEGINSWITH[cd] '%@'", searchString)) // [c] is for 'case INsensitive' and [d] is to ignore accents (diacritic)
-
-                if searchString.length >= 2 {
-                    PODFilter.setObject(searchString.appending("*"), forKey: "PatientsName" as NSString)
-                }
-
-                //
 
                 browsePredicate = PatientNameMatching.namePredicate(self.stringParameter("search") as String?, soundex: nil)
             }
             else if self.parameter("searchID") != nil {
                 setTitle(NSLocalizedString("Search Results", comment: "Web portal, study list, title"))
-                let search = NSMutableString()
                 var searchString = NSString(string: self.stringParameter("searchID")! as String)
 
                 let components = searchString.components(separatedBy: " ")
@@ -444,16 +485,14 @@ extension WebPortalConnection {
 
                 searchString = newComponents.componentsJoined(by: " ") as NSString
 
-                search.append(String(format: "patientID BEGINSWITH[cd] '%@'", searchString)) // [c] is for 'case INsensitive' and [d] is to ignore accents (diacritic)
-                browsePredicate = NSPredicate(format: search as String, argumentArray: nil)
+                browsePredicate = NSPredicate(format: "patientID BEGINSWITH[cd] %@", searchString) // [c] is for 'case INsensitive' and [d] is to ignore accents (diacritic)
 
-                if searchString.length >= 2 {
-                    PODFilter.setObject(searchString.appending("*"), forKey: "PatientID" as NSString)
+                if let beginning = QueryStudyFilters.beginning(with: searchString as String) {
+                    PODFilter.setObject(beginning, forKey: "PatientID" as NSString)
                 }
             }
             else if self.parameter("searchAccessionNumber") != nil {
                 setTitle(NSLocalizedString("Search Results", comment: "Web portal, study list, title"))
-                let search = NSMutableString()
                 var searchString = NSString(string: self.stringParameter("searchAccessionNumber")! as String)
 
                 let components = searchString.components(separatedBy: " ")
@@ -466,11 +505,10 @@ extension WebPortalConnection {
 
                 searchString = newComponents.componentsJoined(by: " ") as NSString
 
-                search.append(String(format: "accessionNumber BEGINSWITH[cd] '%@'", searchString)) // [c] is for 'case INsensitive' and [d] is to ignore accents (diacritic)
-                browsePredicate = NSPredicate(format: search as String, argumentArray: nil)
+                browsePredicate = NSPredicate(format: "accessionNumber BEGINSWITH[cd] %@", searchString) // [c] is for 'case INsensitive' and [d] is to ignore accents (diacritic)
 
-                if searchString.length >= 2 {
-                    PODFilter.setObject(searchString.appending("*"), forKey: "AccessionNumber" as NSString)
+                if let beginning = QueryStudyFilters.beginning(with: searchString as String) {
+                    PODFilter.setObject(beginning, forKey: "AccessionNumber" as NSString)
                 }
             }
 
@@ -498,11 +536,9 @@ extension WebPortalConnection {
                     if (servers?.count ?? 0) > 0 {
                         var distantStudies = QueryController.queryStudies(forFilters: PODFilter as? [AnyHashable: Any], servers: servers as? [Any], showErrors: false) as NSArray?
 
-                        if (objcString(PODFilter.value(forKey: "PatientsName"))?.components(separatedBy: " ").count ?? 0) > 1 { // For patient name, if several components, try with ^ separator, and add missing results
-                            let s = objcString(PODFilter.value(forKey: "PatientsName"))!
-
-                            // replace last occurence // fan siu hung
-                            PODFilter.setValue(s.replacingCharacters(in: s.range(of: " ", options: .backwards), with: "^"), forKey: "PatientsName")
+                        // For patient name, if several components, try with ^ separator, and add missing results
+                        if let name = (PODFilter["PatientsName"] as? String).flatMap(QueryStudyFilters.separatingGivenName) { // fan siu hung
+                            PODFilter.setValue(name, forKey: "PatientsName")
 
                             let subResult = QueryController.queryStudies(forFilters: PODFilter as? [AnyHashable: Any], servers: servers as? [Any], showErrors: false) as NSArray?
 
@@ -530,7 +566,7 @@ extension WebPortalConnection {
                                 else if PreferencesSource.process.preferences[WebPortalPreferences.prefersStudyWithMoreImages] {
                                     let index = (mutableStudiesArray.value(forKey: "studyInstanceUID") as? NSArray)?.index(of: distantUID!) ?? NSNotFound
 
-                                    if index != NSNotFound && objcIntValue(objcSend(mutableStudiesArray.object(at: index) as AnyObject, "rawNoFiles")) < objcIntValue(objcSend(distantStudy, "noFiles")) {
+                                    if index != NSNotFound && StudyListItem.hasMoreFiles(distantStudy, than: mutableStudiesArray.object(at: index)) {
                                         mutableStudiesArray.replaceObject(at: index, with: distantStudy)
                                     }
                                 }
@@ -603,7 +639,7 @@ extension WebPortalConnection {
         }
 
         if let pageParameter = self.parameter("page") {
-            self.session?.setObject(pageParameter, forKey: "Page")
+            self.session?.setObject(NSNumber(value: objcIntValue(pageParameter)), forKey: "Page")
         } else {
             self.session?.setObject(NSNumber(value: Int32(0)), forKey: "Page")
         }
@@ -624,21 +660,35 @@ extension WebPortalConnection {
 
     @objc(sendImages:toDicomNode:)
     func sendImages(_ images: NSArray?, toDicomNode dicomNodeDescription: NSDictionary?) {
-        self.portal?.updateLogEntry(forStudy: (images?.lastObject as AnyObject?)?.value(forKeyPath: "series.study") as? NSManagedObject, withMessage: String(format: "DICOM Send to: %@", objcArg(dicomNodeDescription?.object(forKey: "Address"))), forUser: self.user?.name, ip: self.peerAddress)
+        let study = (images?.lastObject as AnyObject?)?.value(forKeyPath: "series.study") as? NSManagedObject
+        let message = String(format: "DICOM Send to: %@", objcArg(dicomNodeDescription?.object(forKey: "Address")))
+        self.portal?.updateLogEntry(forStudy: study, withMessage: message, forUser: self.user?.name, ip: self.peerAddress)
+        let log = WebPortal.logEntryForLater(forStudy: study, forUser: self.user?.name, ip: self.peerAddress)
 
         HorosObjCException.caught({
-            let todo = objcDictionary([(dicomNodeDescription?.object(forKey: "Address"), "Address"), (dicomNodeDescription?.object(forKey: "TransferSyntax"), "TransferSyntax"), (dicomNodeDescription?.object(forKey: "Port"), "Port"), (dicomNodeDescription?.object(forKey: "AETitle"), "AETitle"), (images?.value(forKey: "completePath"), "Files")])
+            // The whole entry of the node, which says whether it uses TLS.
+            let todo = NSMutableDictionary(dictionary: dicomNodeDescription ?? [:])
+            todo["Files"] = images?.value(forKey: "completePath")
             let order = UncheckedSendableBox((connection: self, order: todo)) // to the send's own thread, which blocks
-            ActivityThread.startUnlisted(name: "Web Portal DICOM send") { _ in order.value.connection.sendImagesToDicomNodeThread(order.value.order) }
+            ActivityThread.startUnlisted(name: "Web Portal DICOM send") { _ in IdleSleepHold.process.during { log(message + (order.value.connection.sendFiles(of: order.value.order) ? ": completed" : ": failed")) } }
         }, catch: { e in
             NSLog("Error: [WebPortalConnection sendImages:toDicomNode:] %@", e)
         })
     }
 
     @objc(sendImagesToDicomNodeThread:)
-    func sendImagesToDicomNodeThread(_ todo: NSDictionary?) {
+    func sendImagesToDicomNodeThread(_ todo: NSDictionary?) { _ = self.sendFiles(of: todo) }
+
+    /// Sends the "Files" of `todo` to the node its other values describe;
+    /// whether every file arrived.
+    private func sendFiles(of todo: NSDictionary?) -> Bool {
+        var arrived = false
         autoreleasepool {
             HorosObjCException.caught({
+                let node = NSMutableDictionary(dictionary: todo ?? [:])
+                node.removeObject(forKey: "Files")
+                node["DicomDatabase"] = self.portal?.dicomDatabase
+                var failure: String?
                 DCMTKStoreSCU(callingAET: UserDefaults.defaultAETitle(),
                               calledAET: objcString(todo?.object(forKey: "AETitle")) as String?,
                               hostname: objcString(todo?.object(forKey: "Address")) as String?,
@@ -646,24 +696,37 @@ extension WebPortalConnection {
                               filesToSend: todo?.value(forKey: "Files") as? [Any],
                               transferSyntax: objcIntValue(todo?.object(forKey: "TransferSyntax")),
                               compression: 1.0,
-                              extraParameters: objcDictionaryWithObject(NSDictionary.self, self.portal?.dicomDatabase, forKey: "DicomDatabase") as? [AnyHashable: Any]).sendLoggingFailure { NSLog("Error: [WebServiceConnection sendImagesToDicomNodeThread:] %@", $0) }
+                              extraParameters: node as? [AnyHashable: Any]).sendLoggingFailure { failure = $0 }
+                if let failure { NSLog("Error: [WebServiceConnection sendImagesToDicomNodeThread:] %@", failure) }
+                arrived = failure == nil
             }, catch: { e in
                 NSLog("Error: [WebServiceConnection sendImagesToDicomNodeThread:] %@", e)
             })
         }
+        return arrived
     }
 
     @objc(getWidth:height:fromImagesArray:)
     public func getWidth(_ width: UnsafeMutablePointer<CGFloat>?, height: UnsafeMutablePointer<CGFloat>?, fromImagesArray images: NSArray?) {
+        self.getWidth(width, height: height, fromImagesArray: images, pixelRatio: 1)
+    }
+
+    /// The size the images are shown at, in the proportions of the viewer:
+    /// their pixels are `pixelRatio` times as high as they are wide.
+    private func getWidth(_ width: UnsafeMutablePointer<CGFloat>?, height: UnsafeMutablePointer<CGFloat>?, fromImagesArray images: NSArray?, pixelRatio: Double) {
         if (images?.count ?? 0) > 4 {
-            self.getWidth(width, height: height, fromImagesArray: images, minSize: objcMakeSize(CGFloat(PreferencesSource.process.preferences[NetworkPreferences.webServerMinWidthForMovie])), maxSize: objcMakeSize(CGFloat(PreferencesSource.process.preferences[NetworkPreferences.webServerMaxWidthForMovie])))
+            self.getWidth(width, height: height, fromImagesArray: images, minSize: objcMakeSize(CGFloat(PreferencesSource.process.preferences[NetworkPreferences.webServerMinWidthForMovie])), maxSize: objcMakeSize(CGFloat(PreferencesSource.process.preferences[NetworkPreferences.webServerMaxWidthForMovie])), pixelRatio: pixelRatio)
         } else {
-            self.getWidth(width, height: height, fromImagesArray: images, minSize: objcMakeSize(CGFloat(PreferencesSource.process.preferences[NetworkPreferences.webServerMinWidthForMovie])), maxSize: objcMakeSize(CGFloat(PreferencesSource.process.preferences[NetworkPreferences.webServerMaxWidthForStillImage])))
+            self.getWidth(width, height: height, fromImagesArray: images, minSize: objcMakeSize(CGFloat(PreferencesSource.process.preferences[NetworkPreferences.webServerMinWidthForMovie])), maxSize: objcMakeSize(CGFloat(PreferencesSource.process.preferences[NetworkPreferences.webServerMaxWidthForStillImage])), pixelRatio: pixelRatio)
         }
     }
 
     @objc(getWidth:height:fromImagesArray:minSize:maxSize:)
     public func getWidth(_ width: UnsafeMutablePointer<CGFloat>?, height: UnsafeMutablePointer<CGFloat>?, fromImagesArray imagesArray: NSArray?, minSize: NSSize, maxSize: NSSize) {
+        self.getWidth(width, height: height, fromImagesArray: imagesArray, minSize: minSize, maxSize: maxSize, pixelRatio: 1)
+    }
+
+    private func getWidth(_ width: UnsafeMutablePointer<CGFloat>?, height: UnsafeMutablePointer<CGFloat>?, fromImagesArray imagesArray: NSArray?, minSize: NSSize, maxSize: NSSize, pixelRatio: Double) {
         let width = width!, height = height!
         width.pointee = 0
         height.pointee = 0
@@ -674,6 +737,8 @@ extension WebPortalConnection {
         for im in (imagesArray?.value(forKey: "height") as? NSArray) ?? NSArray() {
             if CGFloat(objcNumber(im).int32Value) > height.pointee { height.pointee = CGFloat(objcNumber(im).int32Value) }
         }
+        let delivered = DCMPix.deliveredSize(NSMakeSize(width.pointee, height.pointee), pixelRatio: pixelRatio)
+        (width.pointee, height.pointee) = (delivered.width, delivered.height)
 
         if width.pointee > maxSize.width {
             height.pointee *= maxSize.width / width.pointee
@@ -720,6 +785,8 @@ extension WebPortalConnection {
             let width = cInt32(Double(objcNumber(dict?.value(forKey: "width")).floatValue))
             let height = cInt32(Double(objcNumber(dict?.value(forKey: "height")).floatValue))
             let fileName = dict?.value(forKey: "fileName") as? NSString
+            let frames = dict?["frames"] as? PortalMovieFrames
+            let squarePixels = (dict?["squarePixels"] as? NSNumber)?.boolValue ?? false
             let fpsP = (dict?.value(forKey: "fpsP") as? NSValue)?.pointerValue?.assumingMemoryBound(to: Int.self)
 
             let series = (dicomImageArray?.lastObject as? DicomImage)?.series
@@ -727,53 +794,39 @@ extension WebPortalConnection {
             let totalImages = Int32(truncatingIfNeeded: series.map { objcSetCount($0, "images") } ?? 0)
 
             var x = location
-            while x < location &+ length {
+            while x < location &+ length, frames?.cancelled.load(ordering: .relaxed) != true {
                 autoreleasepool {
                     // Outside the @try, as it was: an index past the array raises to the thread.
                     let im = (dicomImageArray?.object(at: Int(x)) as AnyObject?).map { unsafeDowncast($0, to: DicomImage.self) }
 
                     HorosObjCException.caught({
-                        var dcmPix = DCMPix(path: im?.completePathResolved(), 0, 1, nil, Int(im?.frameID?.int32Value ?? 0), Int(im?.series?.id?.int32Value ?? 0), isBonjour: false, imageObj: im)
+                        // As the file is before it is read: one that comes meanwhile is another.
+                        let gap = im.map(PortalMovieGap.init)
+                        let dcmPix = DCMPix(path: im?.completePathResolved(), 0, 1, nil, Int(im?.frameID?.int32Value ?? 0), Int(im?.series?.id?.int32Value ?? 0), isBonjour: false, imageObj: im)
 
                         if let dcmPix = dcmPix {
-                            var curWW: Float = 0
-                            var curWL: Float = 0
-
-                            if im?.series?.windowWidth != nil {
-                                curWW = im?.series?.windowWidth?.floatValue ?? 0
-                                curWL = im?.series?.windowLevel?.floatValue ?? 0
-                            }
-
-                            if curWW != 0 {
-                                dcmPix.checkImageAvailble(curWW, curWL)
-                            } else {
-                                dcmPix.checkImageAvailble(dcmPix.savedWW, dcmPix.savedWL)
-                            }
+                            if let im { SelectionMovieExport.applyKeptWindow(dcmPix, of: im) }
 
                             if x == 0 && dcmPix.cineRate() != 0 {
-                                fpsP?.pointee = cInt(Double(dcmPix.cineRate()))
+                                let rate = cInt(Double(dcmPix.cineRate()))
+                                frames?.rate.store(rate, ordering: .relaxed)
+                                fpsP?.pointee = rate
                             }
-                        }
-                        else {
-                            NSLog("****** dcmPix creation failed for file : %@", objcArg(im?.value(forKey: "completePathResolved")))
-
-                            let count = Int(width &* height)
-                            let imPtr = malloc(count &* MemoryLayout<Float>.size)!.assumingMemoryBound(to: Float.self)
-                            var i = 0
-                            while i < count {
-                                imPtr[i] = Float(i)
-                                i += 1
-                            }
-
-                            dcmPix = DCMPix(data: imPtr, 32, Int(width), Int(height), 0, 0, 0, 0, 0)
                         }
 
                         var newImage: NSImage?
 
-                        if ((dcmPix?.pwidth ?? 0) != Int(width) || (dcmPix?.pheight ?? 0) != Int(height)) && (dcmPix?.pheight ?? 0) > 0 && (dcmPix?.pwidth ?? 0) > 0 && width > 0 && height > 0 {
-                            newImage = dcmPix?.image()?.imageByScalingProportionally(toSize: NSMakeSize(CGFloat(width), CGFloat(height)))
+                        if dcmPix?.lacksPixels ?? true {
+                            // The movie keeps its length, and says which image it lacks.
+                            NSLog("****** Web Portal movie: the file of the image cannot be read: %@", objcArg(im?.completePathResolved()))
+                            if let gap { frames?.gaps.withLock { _ = $0.insert(gap) } }
+                            newImage = MissingPixelsReason.picture(saying: dcmPix?.missingPixelsReason ?? MissingPixelsReason.reasonForUnreadableFrame(), width: Int(width), height: Int(height))
                         } else {
-                            newImage = dcmPix?.image()
+                            newImage = squarePixels ? dcmPix?.deliveredImage() : dcmPix?.image()
+                            let size = NSMakeSize(CGFloat(width), CGFloat(height))
+                            if let picture = newImage, picture.size != size, picture.size.width > 0, picture.size.height > 0, width > 0, height > 0 {
+                                newImage = picture.imageByScalingProportionally(toSize: size)
+                            }
                         }
 
                         // The frame number is drawn over the frame in the frame's own
@@ -788,7 +841,7 @@ extension WebPortalConnection {
                             }
                         }
 
-                        let dir = objcAppending(fileName, " dir")
+                        let dir = (frames?.directory as NSString?) ?? objcAppending(fileName, " dir")
                         if let tiff = numbered?.tiffRepresentation(using: .lzw, factor: 1.0) ?? newImage?.tiffRepresentation(using: .lzw, factor: 1.0),
                            let path = objcAppendingPathComponent(dir, String(format: "%6.6d.tiff", x)) {
                             (tiff as NSData).write(toFile: path as String, atomically: true)
@@ -799,10 +852,6 @@ extension WebPortalConnection {
                 }
                 x = x &+ 1
             }
-            }
-
-            portalSynchronized(self) {
-                DCMPixLoadingThreads.subtract(1, ordering: .sequentiallyConsistent)
             }
         }
     }
@@ -815,35 +864,39 @@ extension WebPortalConnection {
             let outFile = dict?.object(forKey: GenerateMovieOutFileParamKey) as? NSString
             let fileName = dict?.object(forKey: GenerateMovieFileNameParamKey) as? NSString
             var dicomImageArray = dict?.object(forKey: GenerateMovieDicomImagesParamKey) as? NSArray
-            //BOOL isiPhone = [[dict objectForKey:GenerateMovieIsIOSParamKey] boolValue];
+            // The size a WADO request asks for: numbers, not the text of a parameter.
+            let rows = (dict?.object(forKey: "rows") as? NSNumber)?.int32Value ?? 0
+            let columns = (dict?.object(forKey: "columns") as? NSNumber)?.int32Value ?? 0
+            // The pages show a movie in the proportions of the viewer; a WADO answer has the pixels of the files.
+            let squarePixels = (dict?.object(forKey: "squarePixels") as? NSNumber)?.boolValue ?? false
 
-            let MaxNumberOfFramesForWebPortalMovies = Int32(truncatingIfNeeded: PreferencesSource.process.preferences[NetworkPreferences.maxNumberOfFramesForWebPortalMovies])
-
-            if MaxNumberOfFramesForWebPortalMovies > 2 && (dicomImageArray?.count ?? 0) >= Int(MaxNumberOfFramesForWebPortalMovies) {
-                repeat {
-                    let newArray = NSMutableArray(capacity: (dicomImageArray?.count ?? 0) / 2)
-
-                    var i = 0
-                    while i < (dicomImageArray?.count ?? 0) {
-                        newArray.add(dicomImageArray!.object(at: i))
-                        i += 2
-                    }
-
-                    dicomImageArray = newArray
-                }
-                while (dicomImageArray?.count ?? 0) > Int(MaxNumberOfFramesForWebPortalMovies)
+            // A long series is shortened to one image in `step`.
+            let step = MovieTiming.step(shortening: dicomImageArray?.count ?? 0, to: PreferencesSource.process.preferences[NetworkPreferences.maxNumberOfFramesForWebPortalMovies])
+            if step > 1, let images = dicomImageArray {
+                dicomImageArray = stride(from: 0, to: images.count, by: step).map { images.object(at: $0) } as NSArray
             }
 
-            try portalSynchronized(self.portal?.locks) {
-                if outFile == nil || self.portal?.locks?.object(forKey: outFile!) == nil {
-                    try objcSetObject(self.portal?.locks, NSRecursiveLock(), forKey: outFile)
+            let locks = self.portal?.locks
+            let outputLock = try portalSynchronized(locks) {
+                let lock = (outFile.flatMap { locks?.object(forKey: $0) } as? PortalMovieLock) ?? PortalMovieLock()
+                if lock.readers == 0 { try objcSetObject(locks, lock, forKey: outFile) }
+                lock.readers += 1
+                return lock
+            }
+            defer {
+                portalSynchronized(locks) {
+                    outputLock.readers -= 1
+                    if let outFile, outputLock.readers == 0 { locks?.removeObject(forKey: outFile) }
                 }
             }
-
-            (outFile.flatMap { self.portal?.locks?.object(forKey: $0) } as? NSRecursiveLock)?.lock()
+            guard outputLock.lock(before: Date(timeIntervalSinceNow: 120)) else { return }
+            defer { outputLock.unlock() }
 
             HorosObjCException.caught({
-                if outFile == nil || !FileManager.default.fileExists(atPath: outFile! as String) || (objcIntValue(dict?.object(forKey: "rows")) > 0 && objcIntValue(dict?.object(forKey: "columns")) > 0) {
+                if let outFile, PortalMovieGap.mayBeFilled(inMovieAt: outFile as String, of: dicomImageArray as? [Any]) {
+                    try? FileManager.default.removeItem(atPath: outFile as String)
+                }
+                if outFile == nil || !FileManager.default.fileExists(atPath: outFile! as String) {
                     var noOfThreads = Int32(truncatingIfNeeded: ProcessInfo.processInfo.processorCount)
 
                     if noOfThreads > 12 {
@@ -854,40 +907,25 @@ extension WebPortalConnection {
                     var rangeLocation: UInt = 0
                     var rangeLength: UInt = 1 &+ (count / UInt(bitPattern: Int(noOfThreads)))
 
-                    DCMPixLoadingLock.lock()
-
-//                        [self.portal.dicomDatabase lock];
-
                     NSLog("generateMovie: start dcmpix reading")
 
                     var width: CGFloat = 0, height: CGFloat = 0
 
-                    if objcIntValue(dict?.object(forKey: "rows")) > 0 && objcIntValue(dict?.object(forKey: "columns")) > 0 {
-                        width = CGFloat(objcIntValue(dict?.object(forKey: "columns")))
-                        height = CGFloat(objcIntValue(dict?.object(forKey: "rows")))
+                    if rows > 0 && columns > 0 {
+                        width = CGFloat(columns)
+                        height = CGFloat(rows)
                     } else {
-                        self.getWidth(&width, height: &height, fromImagesArray: dicomImageArray /* isiPhone:.. */)
+                        let first = squarePixels ? dicomImageArray?.firstObject as? DicomImage : nil
+                        let pix = first.flatMap { DCMPix(path: $0.completePathResolved(), 0, 1, nil, Int($0.frameID?.int32Value ?? 0), 0, isBonjour: false, imageObj: $0) }
+                        self.getWidth(&width, height: &height, fromImagesArray: dicomImageArray, pixelRatio: pix?.pixelRatio ?? 1)
                     }
 
-                    if let dir = objcAppending(fileName, " dir") {
-                        try? FileManager.default.removeItem(atPath: dir as String)
-                        try? FileManager.default.createDirectory(atPath: dir as String, withIntermediateDirectories: true, attributes: nil)
-                    }
-
-                    // The loader threads write the series' frame rate here, as they
-                    // wrote it to a local through a pointer.
-                    let fps = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-                    fps.pointee = 0
-                    defer { fps.deallocate() }
-
-                    HorosObjCException.caught({
-                        DCMPixLoadingThreads.store(0, ordering: .sequentiallyConsistent)
+                    guard let frames = PortalMovieFrames(under: WebPortalConnection.tmpDirPath()) else { return }
+                    defer { withExtendedLifetime(frames) {} }
+                    frames.reading("-[WebPortalConnection(Data) generateMovie:]") {
                         var i: Int32 = 0
                         while i < noOfThreads {
                             if rangeLength > 0 {
-                                portalSynchronized(self) {
-                                    DCMPixLoadingThreads.add(1, ordering: .sequentiallyConsistent)
-                                }
                                 let order = UncheckedSendableBox((connection: self, order: objcDictionary([
                                                                 (NSNumber(value: UInt32(truncatingIfNeeded: rangeLocation)), "location"),
                                                                 (NSNumber(value: UInt32(truncatingIfNeeded: rangeLength)), "length"),
@@ -896,8 +934,13 @@ extension WebPortalConnection {
                                                                 (outFile, "outFile"),
                                                                 (fileName, "fileName"),
                                                                 (dicomImageArray?.value(forKey: "objectID"), "DicomImageArray"),
-                                                                (NSValue(pointer: UnsafeRawPointer(fps)), "fpsP")])))
-                                ActivityThread.startUnlisted(name: "Web Portal movie frames") { _ in order.value.connection.movieDCMPixLoad(order.value.order) }
+                                                                (NSNumber(value: squarePixels), "squarePixels"),
+                                                                (frames, "frames")])))
+                                frames.workers.enter()
+                                ActivityThread.startUnlisted(name: "Web Portal movie frames") { _ in
+                                    defer { frames.workers.leave() }
+                                    frames.reading("Web Portal movie frames") { order.value.connection.movieDCMPixLoad(order.value.order) }
+                                }
                             }
 
                             rangeLocation = rangeLocation &+ rangeLength
@@ -907,29 +950,22 @@ extension WebPortalConnection {
                             i += 1
                         }
 
-                        while DCMPixLoadingThreads.load(ordering: .sequentiallyConsistent) > 0 {
-                            Thread.sleep(forTimeInterval: 0.1)
-                        }
-                    }, catch: { e in
-                        _N2LogExceptionImpl(e, true, "-[WebPortalConnection(Data) generateMovie:]")
-                    })
-
-//                        [self.portal.dicomDatabase unlock];
-
-                    DCMPixLoadingLock.unlock()
-
-                    var framesPerSecond = fps.pointee
-                    if framesPerSecond <= 0 {
-                        framesPerSecond = PreferencesSource.process.preferences[ApplicationPreferences.quicktimeExportRateValue]
                     }
-                    if framesPerSecond <= 0 {
-                        framesPerSecond = 10
+
+                    guard frames.wait(seconds: 120),
+                          let files = try? FileManager.default.contentsOfDirectory(atPath: frames.directory).sorted(),
+                          !files.isEmpty, files.count == count else {
+                        NSLog("Web Portal movie frames unavailable or incomplete")
+                        return
                     }
+                    let rate = frames.rate.load(ordering: .relaxed)
+                    let timing = MovieTiming(framesPerSecond: rate > 0 ? rate :
+                        PreferencesSource.process.preferences[ApplicationPreferences.quicktimeExportRateValue], step: step)
 
                     NSLog("generateMovie: start writeMovie process")
 
                     HorosObjCException.caught({
-                        let root = objcAppending(fileName, " dir")
+                        let root = frames.directory as NSString
 
                         // [NSURL fileURLWithPath:nil] raised, and this block logged it.
                         guard let outFile = outFile else {
@@ -937,39 +973,30 @@ extension WebPortalConnection {
                             return
                         }
 
-                        let timeValue = CMTimeValue(600 / framesPerSecond)
-                        let frameDuration = CMTimeMake(value: timeValue, timescale: 600)
-
+                        // A range request must never observe a partially written movie.
+                        let draft = URL(fileURLWithPath: root.appendingPathComponent("movie.mp4"))
                         var writer: AVAssetWriter? = nil
                         var error: Error? = nil
                         do {
-                            writer = try AVAssetWriter(outputURL: URL(fileURLWithPath: outFile as String), fileType: .mov)
+                            writer = try AVAssetWriter(outputURL: draft, fileType: .mp4)
                         } catch let e {
                             error = e
                         }
 
                         if error == nil, let writer = writer {
-                            let bitsPerSecond = Double(width * height) * Double(framesPerSecond) * 4
+                            writer.movieTimeScale = timing.framesPerSecond
+                            let bitsPerSecond = Double(width * height) * timing.encodedFramesPerSecond * 4
 
                             if bitsPerSecond > 0 {
-                                var videoSettings: [String: Any]? = nil
-
-                                if self.requestIsIOS() { // AVVideoCodecH264
-                                    videoSettings = [
-                                        AVVideoCodecKey: AVVideoCodecType.h264.rawValue,
-                                        AVVideoCompressionPropertiesKey: [
-                                            AVVideoAverageBitRateKey: NSNumber(value: bitsPerSecond),
-                                            AVVideoMaxKeyFrameIntervalKey: NSNumber(value: 1)],
-                                        AVVideoWidthKey: NSNumber(value: cInt32(Double(width))),
-                                        AVVideoHeightKey: NSNumber(value: cInt32(Double(height)))]
-                                }
-                                else { // AVVideoCodecJPEG
-                                    videoSettings = [
-                                        AVVideoCodecKey: AVVideoCodecType.jpeg.rawValue,
-                                        AVVideoCompressionPropertiesKey: [AVVideoQualityKey: NSNumber(value: Float(0.9))],
-                                        AVVideoWidthKey: NSNumber(value: cInt32(Double(width))),
-                                        AVVideoHeightKey: NSNumber(value: cInt32(Double(height)))]
-                                }
+                                // H.264 for every browser: not all of them read Motion JPEG,
+                                // and what a browser says it is does not tell which do.
+                                let videoSettings: [String: Any] = [
+                                    AVVideoCodecKey: AVVideoCodecType.h264.rawValue,
+                                    AVVideoCompressionPropertiesKey: [
+                                        AVVideoAverageBitRateKey: NSNumber(value: bitsPerSecond),
+                                        AVVideoMaxKeyFrameIntervalKey: NSNumber(value: 1)],
+                                    AVVideoWidthKey: NSNumber(value: cInt32(Double(width))),
+                                    AVVideoHeightKey: NSNumber(value: cInt32(Double(height)))]
 
                                 // Instanciate the AVAssetWriterInput
                                 let writerInput: AVAssetWriterInput? = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
@@ -982,9 +1009,10 @@ extension WebPortalConnection {
                                 let pixelBufferAdaptor = writerInput.map { AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: $0, sourcePixelBufferAttributes: nil) }
                                 // Add the writer input to the writer and begin writing
                                 if let writerInput = writerInput {
+                                    writerInput.mediaTimeScale = timing.framesPerSecond
                                     writer.add(writerInput)
                                 }
-                                writer.startWriting()
+                                guard writer.startWriting() else { return }
 
                                 var nextPresentationTimeStamp: CMTime
 
@@ -992,39 +1020,61 @@ extension WebPortalConnection {
 
                                 writer.startSession(atSourceTime: nextPresentationTimeStamp)
 
-                                for file in root.flatMap({ try? FileManager.default.contentsOfDirectory(atPath: $0 as String) }) ?? [] {
+                                for file in files {
                                     var buffer: CVPixelBuffer? = nil
 
                                     autoreleasepool {
-                                        let im = NSImage(contentsOfFile: root!.appendingPathComponent(file))
+                                        let im = NSImage(contentsOfFile: root.appendingPathComponent(file))
                                         if let im = im {
                                             buffer = objcPixelBuffer(from: im)
                                         }
                                     }
 
                                     if let pixelBuffer = buffer {
-                                        CVPixelBufferLockBaseAddress(pixelBuffer, [])
-                                        while let writerInput = writerInput, writerInput.isReadyForMoreMediaData == false {
+                                        let deadline = DispatchTime.now() + 30
+                                        while let writerInput, !writerInput.isReadyForMoreMediaData {
+                                            guard writer.status == .writing, DispatchTime.now() < deadline else {
+                                                writer.cancelWriting()
+                                                return
+                                            }
                                             Thread.sleep(forTimeInterval: 0.1)
                                         }
-                                        pixelBufferAdaptor?.append(pixelBuffer, withPresentationTime: nextPresentationTimeStamp)
-                                        CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+                                        guard pixelBufferAdaptor?.append(pixelBuffer, withPresentationTime: nextPresentationTimeStamp) == true else {
+                                            writer.cancelWriting()
+                                            return
+                                        }
                                         buffer = nil
 
-                                        nextPresentationTimeStamp = CMTimeAdd(nextPresentationTimeStamp, frameDuration)
+                                        nextPresentationTimeStamp = CMTimeAdd(nextPresentationTimeStamp, timing.frameDuration)
+                                    } else {
+                                        writer.cancelWriting()
+                                        return
                                     }
                                 }
+                                if writer.status == .writing { writer.endSession(atSourceTime: nextPresentationTimeStamp) }
                                 writerInput?.markAsFinished()
                             }
                             else {
                                 N2LogStackTraceMessage("********** bitsPerSecond == 0")
                             }
 
-                            // -finishWriting, which Swift only offers asynchronously
-                            _ = writer.perform(NSSelectorFromString("finishWriting"))
-                        }
-                        if let root = root {
-                            try? FileManager.default.removeItem(atPath: root as String)
+                            guard writer.status == .writing else { return }
+                            let finished = DispatchSemaphore(value: 0)
+                            writer.finishWriting { finished.signal() }
+                            if finished.wait(timeout: .now() + 60) == .timedOut {
+                                writer.cancelWriting()
+                                return
+                            }
+                            guard writer.status == .completed else { return }
+                            do {
+                                try FileManager.default.moveItem(atPath: draft.path, toPath: outFile as String)
+                                let gaps = frames.gaps.withLock { $0 }
+                                PortalMovieGap.ofMovies.withLock { $0[outFile as String] = gaps.isEmpty ? nil : gaps }
+                            } catch {
+                                if !FileManager.default.fileExists(atPath: outFile as String) {
+                                    NSLog("Web Portal movie output unavailable")
+                                }
+                            }
                         }
                     }, catch: { e in
                         NSLog("***** writeMovie exception : %@", e)
@@ -1035,14 +1085,6 @@ extension WebPortalConnection {
                 NSLog("***** generate movie exception : %@", e)
             })
 
-            (outFile.flatMap { self.portal?.locks?.object(forKey: $0) } as? NSRecursiveLock)?.unlock()
-
-            portalSynchronized(self.portal?.locks) {
-                if let outFile = outFile, let lock = self.portal?.locks?.object(forKey: outFile) as? NSRecursiveLock, lock.try() {
-                    lock.unlock()
-                    self.portal?.locks?.removeObject(forKey: outFile)
-                }
-            }
         }
     }
 
@@ -1063,40 +1105,18 @@ extension WebPortalConnection {
         fileName = NSMutableString(string: (path as NSString).appendingPathComponent(fileName as String))
         fileName.appendFormat(".%@", objcArg(fileURL?.pathExtension))
 
-        let outFile: NSString
+        let outFile = portalMovieFile(named: fileName)
 
-        if self.requestIsIOS() {
-            outFile = String(format: "%@2.mp4", fileName.deletingPathExtension) as NSString
-        } else {
-            outFile = fileName
+        // A movie made before is answered as it is, unless it may have more images now.
+        if (dicomImageArray?.count ?? 0) > 1,
+           !FileManager.default.fileExists(atPath: outFile as String) || PortalMovieGap.mayBeFilled(inMovieAt: outFile as String, of: dicomImageArray as? [Any]) {
+            // The order of the page of the frames, which also numbers them.
+            dicomImageArray = (series?.sortedImages() as NSArray?) ?? dicomImageArray
+
+            try self.makeMovie(objcMutableDictionary([(fileURL, "fileURL"), (fileName, "fileName"), (outFile, "outFile"), (self.parameters, "parameters"), (dicomImageArray, "dicomImageArray"), (NSNumber(value: true), "squarePixels")]))
         }
 
-        var data = NSData(contentsOfFile: outFile as String)
-
-        if data == nil {
-            if (dicomImageArray?.count ?? 0) > 1 {
-                HorosObjCException.caught({
-                    // Sort images with "instanceNumber"
-                    let sort = NSSortDescriptor(key: "instanceNumber", ascending: true)
-                    let sortDescriptors = [sort]
-                    dicomImageArray = dicomImageArray?.sortedArray(using: sortDescriptors) as NSArray?
-                }, catch: { e in
-                    NSLog("%@", e.description)
-                })
-
-                let dict = objcMutableDictionary([/*[NSNumber numberWithBool: isiPhone], @"isiPhone", */(fileURL, "fileURL"), (fileName, "fileName"), (outFile, "outFile"), (self.parameters, "parameters"), (dicomImageArray, "dicomImageArray")])
-
-//                    [self.portal.dicomDatabase unlock];
-
-                try self.makeMovie(dict)
-
-//                    [self.portal.dicomDatabase lock];
-
-                data = NSData(contentsOfFile: outFile as String)
-            }
-        }
-
-        return data as Data?
+        return try? portalFileToSend(outFile as String)
     }
 
 
@@ -1173,6 +1193,12 @@ extension WebPortalConnection {
         }
 
         if let study = study {
+            // A locked study stays, whole, as the database window keeps it.
+            if study.lockedStudy?.boolValue ?? false {
+                response.tokens.addError(NSLocalizedString("This study is locked: nothing was deleted. First, unlock it in the database window.", comment: "web portal: deleting a locked study, or one of its series, was refused"))
+                return false
+            }
+
             response.tokens.addMessage(String(format: NSLocalizedString("Images successfully deleted.", comment: "")))
             self.portal?.updateLogEntry(forStudy: study, withMessage: String(format: "Images deleted"), forUser: user?.name, ip: self.peerAddress)
 
@@ -1195,6 +1221,25 @@ extension WebPortalConnection {
         }
 
         return false
+    }
+
+    /// The series a send of `study` takes: those marked in the page. None marked
+    /// is none to send when the page says it offers the choice, and the whole
+    /// study otherwise: a study of one series, or a request of another program.
+    private func seriesToSend(of study: DicomStudy, selected: NSArray) -> [DicomSeries] {
+        let marked = selected.compactMap { $0 as? DicomSeries }
+        if !marked.isEmpty || self.parameter("choosesSeries") != nil { return marked }
+        return objcSet(study, "series").compactMap { $0 as? DicomSeries }
+    }
+
+    /// Where the page of a study offers to send it: the computer of the request
+    /// and the nodes of Locations, as far as the account may.
+    private func dicomSendDestinations() -> [PortalSendDestination] {
+        let permissions = PortalPermissions(of: self.user)
+        guard permissions.sendsImages else { return [] }
+        let computer = PortalSendDestination(computerAt: self.peerAddress ?? "", port: self.dicomCStorePortString() ?? "")
+        guard permissions.sendsToNodes else { return [computer] }
+        return [computer] + DICOMNodeService.dicomNodes(sendOnly: true, queryRetrieveOnly: false).map(PortalSendDestination.init(node:))
     }
 
     @objc(processStudyHtml)
@@ -1224,64 +1269,28 @@ extension WebPortalConnection {
         }
 
         if let study = study, let user = user {
-            //save this study in recent studies list, if not already here
-            var studyLink = (objcSet(user, "recentStudies").filtered(using: NSPredicate(format: "studyInstanceUID == %@", objcArg(study.studyInstanceUID))) as NSSet).anyObject().map { unsafeDowncast($0 as AnyObject, to: WebPortalStudy.self) }
-
-            if studyLink == nil {
-                studyLink = unsafeDowncast(try objcInsertNewObject("RecentStudy", user.managedObjectContext) as AnyObject, to: WebPortalStudy.self)
-
-                studyLink!.studyInstanceUID = objcCopy(study.value(forKey: "studyInstanceUID")) as? String
-                studyLink!.user = user
-            }
-
-            studyLink!.patientUID = objcCopy(study.value(forKey: "patientUID")) as? String
-            studyLink!.dateAdded = Date()
-
-            let recentStudies = user.mutableSetValue(forKey: "recentStudies")
-            let maximum = PreferencesSource.process.preferences[NetworkPreferences.webPortalMaximumNumberOfRecentStudies]
-            if UInt(recentStudies.count) > UInt(bitPattern: maximum) {
-                let array = NSMutableArray(array: recentStudies.allObjects)
-                array.sort(using: [NSSortDescriptor(key: "dateAdded", ascending: false)])
-
-                for s in array.subarray(with: NSRange(location: maximum, length: array.count &- maximum)) {
-                    recentStudies.remove(s)
-                }
-            }
-            try? user.managedObjectContext?.save()
+            self.remember(study, for: user)
         }
 
         if self.parameter("dicomSend") != nil, let study = study {
-            // The form decoded its outer layer. Split the colon-separated
-            // destination before decoding each template subcomponent once.
-            let dicomDestinationArray = self.stringParameter("dicomDestination")?.components(separatedBy: ":").map {
-                $0.removingPercentEncoding ?? $0
-            } as NSArray?
-            if (dicomDestinationArray?.count ?? 0) >= 4 {
-                let dicomDestinationArray = dicomDestinationArray!
-                let dicomDestination = NSMutableDictionary()
-                dicomDestination.setObject(dicomDestinationArray.object(at: dicomDestinationArray.count - 4), forKey: "Address" as NSString)
-                dicomDestination.setObject(dicomDestinationArray.object(at: dicomDestinationArray.count - 3), forKey: "Port" as NSString)
-                dicomDestination.setObject(dicomDestinationArray.object(at: dicomDestinationArray.count - 2), forKey: "AETitle" as NSString)
-                dicomDestination.setObject(dicomDestinationArray.object(at: dicomDestinationArray.count - 1), forKey: "TransferSyntax" as NSString)
-
+            guard PortalPermissions(of: user).sendsImages else { return self.refuse("send images") }
+            // Only where the page offers to send: a form written by hand could
+            // name any computer.
+            if let destination = PortalSendDestination.named(by: self.stringParameter("dicomDestination") as String?, among: self.dicomSendDestinations()) {
+                let sentSeries = self.seriesToSend(of: study, selected: selectedSeries)
                 let selectedImages = NSMutableArray()
-                if selectedSeries.count > 0 {
-                    for s in selectedSeries {
-                        if let sorted = unsafeDowncast(s as AnyObject, to: DicomSeries.self).sortedImages() { selectedImages.addObjects(from: sorted) }
-                    }
-                } else {
-                    for s in objcSet(study, "series") {
-                        if let sorted = unsafeDowncast(s as AnyObject, to: DicomSeries.self).sortedImages() { selectedImages.addObjects(from: sorted) }
-                    }
+                for series in sentSeries {
+                    if let sorted = series.sortedImages() { selectedImages.addObjects(from: sorted) }
                 }
 
                 if selectedImages.count > 0 {
-                    self.sendImages(selectedImages, toDicomNode: dicomDestination)
-                    response.tokens.addMessage(String(format: NSLocalizedString("Dicom send to node %@ initiated.", comment: "Web Portal, study, dicom send, success"), objcArg(dicomDestination.object(forKey: "AETitle"))))
+                    self.sendImages(selectedImages, toDicomNode: destination.entry as NSDictionary)
+                    response.tokens.addMessage(String(format: NSLocalizedString("DICOM send to node %@ requested (series: %d).", comment: "Web Portal, study, dicom send: the send was asked for, how it ends is in the log (1st %@ is the AE title of the node, 2nd the number of series)"), objcHTML(destination.aeTitle), Int32(sentSeries.count)))
                 } else {
                     response.tokens.addError(NSLocalizedString("Dicom send failed: no images selected. Select one or more series.", comment: "Web Portal, study, dicom send, error"))
                 }
             } else {
+                self.portal?.updateLogEntry(forStudy: study, withMessage: "DICOM Send refused: the destination is not one of the account", forUser: user?.name, ip: self.peerAddress)
                 response.tokens.addError(NSLocalizedString("Dicom send failed: cannot identify node.", comment: "Web Portal, study, dicom send, error"))
             }
         }
@@ -1303,11 +1312,12 @@ extension WebPortalConnection {
                 let baseURL = String(format: "%@/%@?requestType=WADO", objcArg(self.portalURL()), wadoSubUrl) as NSString
 
                 let WADOURLs = NSMutableString()
+                let token = self.wadoAddressToken
 
                 HorosObjCException.caught({
                     for image in selectedImages {
                         let image = unsafeDowncast(image as AnyObject, to: DicomImage.self)
-                        WADOURLs.append(baseURL.appendingFormat("&studyUID=%@&seriesUID=%@&objectUID=%@&contentType=application/dicom%@\r", objcArg(image.series?.study?.studyInstanceUID), objcArg(image.series?.seriesDICOMUID), objcArg(image.sopInstanceUID()), "&useOrig=true") as String)
+                        WADOURLs.append(baseURL.appendingFormat("&studyUID=%@&seriesUID=%@&objectUID=%@&contentType=application/dicom%@\r", objcArg(image.series?.study?.studyInstanceUID), objcArg(image.series?.seriesDICOMUID), objcArg(image.sopInstanceUID()), "&useOrig=true" + token) as String)
                     }
                 }, catch: { e in
                     _N2LogExceptionImpl(e, true, "-[WebPortalConnection(Data) processStudyHtml:]")
@@ -1324,14 +1334,9 @@ extension WebPortalConnection {
         }
 
         if objcIsEqualToString(self.stringParameter("message"), "delete") && self.parameter("seriesToDelete") != nil && study != nil {
-            if !(user?.isAdmin?.boolValue ?? false) {
-                response.setStatusCode(401)
-                self.portal?.updateLogEntry(forStudy: nil, withMessage: "Attempt to delete images without being an admin", forUser: user?.name, ip: self.peerAddress)
-            }
-            else {
-                if self.processDeleteObject(self.stringParameter("seriesToDelete")) {
-                    study = nil
-                }
+            guard PortalPermissions(of: user).deletesImages else { return self.refuse("delete images") }
+            if self.processDeleteObject(self.stringParameter("seriesToDelete")) {
+                study = nil
             }
         }
 
@@ -1345,7 +1350,7 @@ extension WebPortalConnection {
                         HorosObjCException.caught({
                             destUser = self.portal?.webPortalDataNewUser(withEmail: self.stringParameter("shareDestinationCreateTempEmail"))
                         }, catch: { e in
-                            self.response.tokens.addError(String(format: NSLocalizedString("Couldn't create temporary user: %@", comment: ""), objcArg(e.reason)))
+                            self.response.tokens.addError(String(format: NSLocalizedString("Couldn't create temporary user: %@", comment: ""), objcHTML(e.reason)))
                         })
                     }
                     else {
@@ -1358,25 +1363,11 @@ extension WebPortalConnection {
 
                 if let destUser = destUser, destUser.isKind(of: WebPortalUser.self) {
                     let destUser = unsafeDowncast(destUser, to: WebPortalUser.self)
-                    // add study to specific study list for this user
-                    let studyUID = study.studyInstanceUID
-                    if !(studyUID != nil && ((objcSet(destUser, "studies").allObjects as NSArray).value(forKey: "studyInstanceUID") as? NSArray)?.contains(studyUID!) ?? false) {
-                        let wpStudy = unsafeDowncast(try objcInsertNewObject("Study", destUser.managedObjectContext) as AnyObject, to: WebPortalStudy.self)
-                        wpStudy.user = destUser
-                        wpStudy.patientUID = study.patientUID
-                        wpStudy.studyInstanceUID = study.studyInstanceUID
-                        wpStudy.dateAdded = Date(timeIntervalSinceReferenceDate: PreferencesSource.process.preferences[WebPortalPreferences.lastNotificationsDate])
-                        try? destUser.managedObjectContext?.save()
-
-                        response.tokens.addMessage(String(format: NSLocalizedString("This study is now shared with <b>%@</b>.", comment: "Web Portal, study, share, ok (%@ is destUser.name)"), objcArg(destUser.name)))
+                    // Only a study that is shared is told of and logged.
+                    if self.share(study, with: destUser) {
+                        _ = self.portal?.sendNotificationsEmails(to: [destUser], aboutStudies: [study], predicate: nil, customText: self.stringParameter("message") as String?, from: user)
+                        self.portal?.updateLogEntry(forStudy: study, withMessage: String(format: "Share Study with User: %@", objcArg(destUser.name)), forUser: user?.name, ip: self.peerAddress)
                     }
-                    else {
-                        response.tokens.addMessage(String(format: NSLocalizedString("This study is shared with <b>%@</b>.", comment: "Web Portal, study, share, ok (%@ is destUser.name)"), objcArg(destUser.name)))
-                    }
-
-                    // Send the email
-                    _ = self.portal?.sendNotificationsEmails(to: [destUser], aboutStudies: [study], predicate: nil, customText: self.stringParameter("message") as String?, from: user)
-                    self.portal?.updateLogEntry(forStudy: study, withMessage: String(format: "Share Study with User: %@", objcArg(destUser.name)), forUser: user?.name, ip: self.peerAddress)
                 } else {
                     response.tokens.addError(NSLocalizedString("Study share failed: cannot identify user.", comment: "Web Portal, study, share, error"))
                 }
@@ -1432,28 +1423,17 @@ extension WebPortalConnection {
 
                 // DICOM destinations
 
-                let dicomDestinations = NSMutableArray()
-                if user == nil || (user?.sendDICOMtoSelfIP?.boolValue ?? false) {
-                    dicomDestinations.add(objcDictionary([
-                        (self.peerAddress, "address"),
-                        (self.dicomCStorePortString(), "port"),
-                        ("This Computer", "aeTitle"),
-                        ("1", "syntax"), // 1 == JPEG2000 Lossless
-                        (self.requestIsIOS() ? NSLocalizedString("This Device", comment: "") : String(format: NSLocalizedString("This Computer [%@:%@]", comment: ""), objcArg(self.peerAddress), objcArg(self.dicomCStorePortString())), "description")]))
-                    if user == nil || (user?.sendDICOMtoAnyNodes?.boolValue ?? false) {
-                        for node in DICOMNodeService.dicomNodes(sendOnly: true, queryRetrieveOnly: false) {
-                            // Each value as stored, of the kind it was stored with.
-                            func stored(_ key: String) -> Any? { node[key]?.object }
-                            dicomDestinations.add(objcDictionary([
-                                (stored(DICOMNode.Key.address), "address"),
-                                (stored(DICOMNode.Key.port), "port"),
-                                (stored(DICOMNode.Key.aeTitle), "aeTitle"),
-                                (stored(DICOMNode.Key.transferSyntax), "syntax"),
-                                (self.requestIsIOS() ? stored(DICOMNode.Key.description) : (String(format: "%@ [%@:%@]", objcArg(stored(DICOMNode.Key.description)), objcArg(stored(DICOMNode.Key.address)), objcArg(stored(DICOMNode.Key.port))) as Any?), "description")]))
-                        }
+                let dicomDestinations = self.dicomSendDestinations().map { destination -> NSDictionary in
+                    let description: String
+                    if let node = destination.node {
+                        let name = node.nodeDescription ?? ""
+                        description = self.requestIsIOS() ? name : "\(name) [\(destination.address):\(destination.port)]"
+                    } else {
+                        description = self.requestIsIOS() ? NSLocalizedString("This Device", comment: "") : String(format: NSLocalizedString("This Computer [%@:%@]", comment: ""), destination.address, destination.port)
                     }
+                    return ["address": destination.address, "port": destination.port, "aeTitle": destination.aeTitle, "syntax": destination.transferSyntax, "description": description]
                 }
-                response.tokens.setObject(dicomDestinations, forKey: "DicomDestinations" as NSString)
+                response.tokens.setObject(dicomDestinations as NSArray, forKey: "DicomDestinations" as NSString)
 
                 // Share
 
@@ -1517,18 +1497,13 @@ extension WebPortalConnection {
 
     func studyListPage() throws {
         let response = self.response!
-        let user = self.user
 
         if self.parameter("delete") != nil {
-            if !(user?.isAdmin?.boolValue ?? false) {
-                response.setStatusCode(401)
-                self.portal?.updateLogEntry(forStudy: nil, withMessage: "Attempt to delete images without being an admin", forUser: user?.name, ip: self.peerAddress)
-            }
-            else {
-                _ = self.processDeleteObject(self.stringParameter("delete"))
-            }
+            guard PortalPermissions(of: self.user).deletesImages else { return self.refuse("delete images") }
+            _ = self.processDeleteObject(self.stringParameter("delete"))
         }
 
+        if self.studyList_requestsDeniedAlbum() { return self.refuse("open an album") }
         if self.studyList_requestsUnknownAlbum() {
             response.setStatusCode(404)
             return
@@ -1564,6 +1539,10 @@ extension WebPortalConnection {
     public func processSeriesHtml() { raisingForObjectiveC { try seriesPage() } }
 
     func seriesPage() throws {
+        if let operation = stringParameter("volume") {
+            try volumeResponse(operation as String)
+            return
+        }
         let response = self.response!
 
         let oxid = self.objectWithXID(self.stringParameter("xid")) as AnyObject?
@@ -1589,174 +1568,47 @@ extension WebPortalConnection {
     public func processPasswordForgottenHtml() {
         let response = self.response!
 
-        if !(self.portal?.passwordRestoreAllowed ?? false) {
+        guard let portal = self.portal, portal.passwordRestoreAllowed,
+              !PreferencesSource.process.preferences[WebPortalPreferences.requiresSecondFactor] else {
             return
         }
 
-        if objcIsEqualToString(objcString(self.parameterValue("action")), "restorePassword") {
-            let email = objcString(self.parameterValue("email"))
-            let username = objcString(self.parameterValue("username"))
-
-            // TRY TO FIND THIS USER
-            if (email?.length ?? 0) > 0 || (username?.length ?? 0) > 0 {
-                let db = self.independentWebDatabase
-
-                do {
-                    try HorosObjCException.throwing(WebPortalPageError.raised) {
-                        var predicate: NSPredicate? = nil
-                        if (email?.length ?? 0) > (username?.length ?? 0) {
-                            predicate = NSPredicate(format: "(email BEGINSWITH[cd] %@) AND (email ENDSWITH[cd] %@)", objcArg(email), objcArg(email))
-                        } else {
-                            predicate = NSPredicate(format: "(name BEGINSWITH[cd] %@) AND (name ENDSWITH[cd] %@)", objcArg(username), objcArg(username))
-                        }
-
-                        let users = db?.objects(forEntity: db?.userEntity(), predicate: predicate) as NSArray?
-
-                        if (users?.count ?? 0) >= 1 {
-                            for u in users! {
-                                let u = unsafeDowncast(u as AnyObject, to: WebPortalUser.self)
-                                let fromEmailAddress = PreferencesSource.process.preferences[WebPortalPreferences.notificationsEmailsSender] ?? ""
-
-                                let emailSubject = NSLocalizedString("Your password has been reset.", comment: "")
-                                let emailMessage = NSMutableString(string: "")
-
-                                // An email known not to leave resets nothing: the new password would reach no one.
-                                if WebPortalMailDelivery.process.refuses(PortalMail(body: "", subject: emailSubject, sender: fromEmailAddress, recipients: u.email ?? "")) {
-                                    response.tokens.addError(NSLocalizedString("The email with your new password could not be sent. Contact the administrator of this server.", comment: "Web portal, password forgotten, the email cannot leave"))
-                                    continue
-                                }
-                                u.generatePassword()
-
-                                var webPortalDefaultTitle = PreferencesSource.process.preferences[WebPortalPreferences.title] as NSString?
-                                if (webPortalDefaultTitle?.length ?? 0) == 0 {
-                                    webPortalDefaultTitle = NSLocalizedString("IsiX DICOM Viewer Web Portal", comment: "Web Portal, general default title") as NSString
-                                }
-
-                                try objcAppend(emailMessage, webPortalDefaultTitle)
-                                emailMessage.append("<br><br>")
-                                emailMessage.append("<br><br>")
-
-                                emailMessage.append(NSLocalizedString("Username:<br><br>", comment: ""))
-                                try objcAppend(emailMessage, u.name as NSString?)
-                                emailMessage.append("<br><br>")
-                                emailMessage.append(NSLocalizedString("Password:<br><br>", comment: ""))
-                                try objcAppend(emailMessage, u.password as NSString?)
-                                emailMessage.append("<br><br>")
-                                emailMessage.append("<br><br>")
-                                emailMessage.append(NSLocalizedString("Login here:<br>", comment: ""))
-                                try objcAppend(emailMessage, self.portal?.url() as NSString?)
-
-                                self.portal?.updateLogEntry(forStudy: nil, withMessage: "Password reset for user", forUser: u.name, ip: nil)
-
-                                let messageHeaders = objcDictionary([(u.email, "To"), (fromEmailAddress, "Sender"), (emailSubject, "Subject")])
-
-                                // NSAttributedString initWithHTML is NOT thread-safe
-                                self.performSelector(onMainThread: #selector(self.sendEmailOnMainThread(_:)), with: objcDictionary([(emailMessage, "template"), (messageHeaders, "headers")]), waitUntilDone: false)
-
-                                response.tokens.addMessage(NSLocalizedString("You will shortly receive an email with your new password.", comment: ""))
-
-                                _ = db?.save()
-                            }
-                        }
-                        else {
-                            // To avoid someone scanning for the username
-                            Thread.sleep(forTimeInterval: 3)
-
-                            self.portal?.updateLogEntry(forStudy: nil, withMessage: "Unknown user", forUser: String(format: "%@ %@", objcArg(username), objcArg(email)), ip: nil)
-
-                            response.tokens.addError(NSLocalizedString("This username doesn't exist in our database.", comment: ""))
-                        }
-                    }
-                } catch {
-                    let e = WebPortalPageError.exception(for: error)
-                    NSLog("******* password_forgotten: %@", e)
-                }
+        func typed(_ field: String) -> String {
+            return (self.parameter(field) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let name = typed("username"), email = typed("email")
+        if typed("action") == "restorePassword", !name.isEmpty || !email.isEmpty {
+            let db = self.independentWebDatabase
+            let preferences = PreferencesSource.process.preferences
+            let title = preferences[WebPortalPreferences.title] ?? ""
+            let reset = WebPortalPasswordReset(
+                title: title.isEmpty ? NSLocalizedString("IsiX DICOM Viewer Web Portal", comment: "Web Portal, general default title") : title,
+                address: self.portal?.url() ?? "",
+                sender: preferences[WebPortalPreferences.notificationsEmailsSender] ?? "",
+                refuses: { WebPortalMailDelivery.process.refuses($0) },
+                send: { WebPortalMailDelivery.process.send($0) },
+                links: portal.passwordResetLinks,
+                log: { self.portal?.updateLogEntry(forStudy: nil, withMessage: $0, forUser: $1, ip: self.peerAddress) })
+            let outcome = reset.request(from: self.peerAddress ?? "", for: name + " " + email) {
+                WebPortalUserLookup.account(forName: name, email: email) {
+                    db?.objects(forEntity: db?.userEntity(), predicate: $0) as? [NSManagedObject] ?? []
+                } as? WebPortalUser
+            }
+            switch outcome {
+            case .tooManyRequests:
+                response.setStatusCode(429)
+                return
+            case .mailUnavailable:
+                response.tokens.addError(NSLocalizedString("The reset link could not be sent. Contact the administrator of this server.", comment: "Web portal, password forgotten"))
+            case .answered:
+                // As long for a name that exists as for one that does not.
+                Thread.sleep(forTimeInterval: 3)
+                response.tokens.addMessage(NSLocalizedString("If an account matches this information, its owner will shortly receive an email with a reset link.", comment: "Web portal, password forgotten"))
             }
         }
 
         response.tokens.setObject(NSLocalizedString("Forgotten Password", comment: "Web portal, password forgotten, title"), forKey: "PageTitle" as NSString)
         response.templateString = self.portal?.string(forPath: "password_forgotten.html")
-        response.mimeType = "text/html"
-    }
-
-
-    @objc(processAccountHtml)
-    public func processAccountHtml() {
-        let response = self.response!
-
-        guard let user = self.user else {
-            return
-        }
-
-        if objcIsEqualToString(objcString(self.parameterValue("action")), "changePassword") {
-            var password = objcString(self.parameterValue("password"))
-            _ = self.stringParameter("sha1")
-
-            user.convertPasswordToHashIfNeeded()
-
-            let sha1internal = user.passwordHash as NSString?
-
-            // A request without sha1 used to pass: [nil compare:] is 0, NSOrderedSame.
-            if (sha1internal?.length ?? 0) > 0,
-               let sha1 = self.parameter("sha1") as? String, sha1.isEmpty == false,
-               (sha1 as NSString).compare(sha1internal! as String, options: [.literal, .caseInsensitive]) == .orderedSame {
-                if objcIsEqualToString(objcString(self.parameterValue("password")), objcString(self.parameterValue("password2"))) {
-                    var err: NSError? = nil
-                    if !objcValidate({ try user.validatePassword(&password) }, &err) {
-                        response.tokens.addError(err?.localizedDescription)
-                    } else {
-                        // We can update the user password
-
-//                            if( [previouspassword isEqualToString: @"public"] && [self.user.name isEqualToString:@"public"])
-//                            {
-//                                // public / public demo account not editable
-//                                [response.tokens addMessage:NSLocalizedString(@"Public account not editable!", nil)];
-//                            }
-//                            else
-                        do {
-                            user.password = password as String?
-
-                            user.convertPasswordToHashIfNeeded()
-
-                            try? user.managedObjectContext?.save()
-                            response.tokens.addMessage(NSLocalizedString("Password updated successfully!", comment: ""))
-                            self.portal?.updateLogEntry(forStudy: nil, withMessage: String(format: "User changed his password"), forUser: self.user?.name, ip: self.peerAddress)
-                        }
-                    }
-                }
-                else {
-                    response.tokens.addError(NSLocalizedString("The new password wasn't repeated correctly.", comment: ""))
-                }
-            }
-            else {
-                response.tokens.addError(NSLocalizedString("Wrong current password.", comment: ""))
-            }
-        }
-
-        if objcIsEqualToString(objcString(self.parameterValue("action")), "changeSettings") {
-            objcSetProperty(user, "setEmail:", self.parameterValue("email"))
-            objcSetProperty(user, "setAddress:", self.parameterValue("address"))
-            objcSetProperty(user, "setPhone:", self.parameterValue("phone"))
-
-            if objcIsEqualToString(objcString(self.parameterValue("emailNotification"))?.lowercased as NSString?, "on") {
-                user.emailNotification = NSNumber(value: true)
-            } else {
-                user.emailNotification = NSNumber(value: false)
-            }
-
-            if objcIsEqualToString(objcString(self.parameterValue("showRecentPatients"))?.lowercased as NSString?, "on") {
-                user.showRecentPatients = NSNumber(value: true)
-            } else {
-                user.showRecentPatients = NSNumber(value: false)
-            }
-
-            try? user.managedObjectContext?.save()
-
-            response.tokens.addMessage(NSLocalizedString("Personal information updated successfully!", comment: ""))
-        }
-
-        response.tokens.setObject(String(format: NSLocalizedString("Account information for: %@", comment: "Web portal, account, title format (%@ is user.name)"), objcArg(user.name)), forKey: "PageTitle" as NSString)
-        response.templateString = self.portal?.string(forPath: "account.html")
         response.mimeType = "text/html"
     }
 
@@ -1784,187 +1636,12 @@ extension WebPortalConnection {
         response.mimeType = "text/html"
     }
 
-    @objc(processAdminUserHtml)
-    public func processAdminUserHtml() { raisingForObjectiveC { try adminUserPage() } }
-
-    func adminUserPage() throws {
-        let response = self.response!
-        let user = self.user
-
-        if !(user?.isAdmin?.boolValue ?? false) {
-            response.setStatusCode(401)
-            self.portal?.updateLogEntry(forStudy: nil, withMessage: "Attempt to access admin area without being an admin", forUser: user?.name, ip: self.peerAddress)
-            return
-        }
-
-        var luser: NSObject? = nil
-        var userRecycleParams = false
-        let action = self.stringParameter("action")
-        var originalName: NSString? = nil
-
-        let idatabase = self.independentWebDatabase
-
-        if objcIsEqualToString(action, "delete") {
-            originalName = self.stringParameter("originalName")
-            let tempUser = idatabase?.user(withName: originalName as String?)
-            if tempUser == nil {
-                response.tokens.addError(String(format: NSLocalizedString("Couldn't delete user <b>%@</b> because he doesn't exist.", comment: "Web Portal, admin, user edition, delete error (%@ is user.name)"), objcArg(originalName)))
-            } else {
-                idatabase?.managedObjectContext.delete(tempUser!)
-                _ = idatabase?.save()
-                response.tokens.addMessage(String(format: NSLocalizedString("User <b>%@</b> successfully deleted.", comment: "Web Portal, admin, user edition, delete ok (%@ is user.name)"), objcArg(originalName)))
-            }
-        }
-
-        if objcIsEqualToString(action, "save") {
-            originalName = self.stringParameter("originalName")
-            let webUser = idatabase?.user(withName: originalName as String?)
-            if webUser == nil {
-                response.tokens.addError(String(format: NSLocalizedString("Couldn't save changes for user <b>%@</b> because he doesn't exist.", comment: "Web Portal, admin, user edition, save error (%@ is user.name)"), objcArg(originalName)))
-                userRecycleParams = true
-            } else {
-                let webUser = webUser!
-                // NSLog(@"SAVE params: %@", parameters.description);
-
-                var name = self.stringParameter("name")?.trimmingCharacters(in: .whitespacesAndNewlines) as NSString?
-                var newPassword = self.stringParameter("newPassword")?.trimmingCharacters(in: .whitespacesAndNewlines) as NSString?
-                let newPassword2 = self.stringParameter("newPassword2")?.trimmingCharacters(in: .whitespacesAndNewlines) as NSString?
-                var studyPredicate = self.stringParameter("studyPredicate")
-                var downloadZIP: NSNumber? = NSNumber(value: objcIsEqualToString(self.stringParameter("downloadZIP"), "on"))
-
-                var err: NSError? = nil
-
-                err = nil
-                if !objcValidate({ try webUser.validateName(&name) }, &err) {
-                    response.tokens.addError(err?.localizedDescription)
-                }
-                err = nil
-
-                if (newPassword?.length ?? 0) > 0 && !objcValidate({ try webUser.validatePassword(&newPassword) }, &err) {
-                    response.tokens.addError(err?.localizedDescription)
-                }
-                err = nil
-                if !objcValidate({ try webUser.validateStudyPredicate(&studyPredicate) }, &err) {
-                    response.tokens.addError(err?.localizedDescription)
-                }
-                err = nil
-                if !objcValidate({ try webUser.validateDownloadZIP(&downloadZIP) }, &err) {
-                    response.tokens.addError(err?.localizedDescription)
-                }
-
-                if (newPassword?.length ?? 0) > 0 && objcIsEqualToString(newPassword, newPassword2) == false {
-                    response.tokens.addError(NSLocalizedString("Passwords are not identical.", comment: ""))
-                }
-
-                if (response.tokens.errors() as NSArray?)?.count ?? 0 == 0 {
-                    if (newPassword?.length ?? 0) > 0 && objcIsEqualToString(newPassword, newPassword2) {
-                        if objcIsEqualToString(webUser.name as NSString?, name) == false {
-                            webUser.name = name as String?
-                        }
-
-                        webUser.password = newPassword as String?
-                        webUser.convertPasswordToHashIfNeeded()
-                    }
-                    else {
-                        if objcIsEqualToString(webUser.name as NSString?, name) == false {
-                            webUser.name = name as String?
-                            response.tokens.addMessage(String(format: NSLocalizedString("User's name has changed. The password has been reset to a new password: %@", comment: ""), objcArg(webUser.password)))
-                            webUser.convertPasswordToHashIfNeeded()
-                        }
-                    }
-
-                    objcSetProperty(webUser, "setEmail:", self.parameter("email"))
-                    objcSetProperty(webUser, "setPhone:", self.parameter("phone"))
-                    objcSetProperty(webUser, "setAddress:", self.parameter("address"))
-                    webUser.studyPredicate = studyPredicate as String?
-
-                    webUser.autoDelete = NSNumber(value: objcIsEqualToString(self.stringParameter("autoDelete"), "on"))
-                    webUser.downloadZIP = downloadZIP
-                    webUser.emailNotification = NSNumber(value: objcIsEqualToString(self.stringParameter("emailNotification"), "on"))
-                    webUser.showRecentPatients = NSNumber(value: objcIsEqualToString(self.stringParameter("showRecentPatients"), "on"))
-                    webUser.encryptedZIP = NSNumber(value: objcIsEqualToString(self.stringParameter("encryptedZIP"), "on"))
-                    webUser.uploadDICOM = NSNumber(value: objcIsEqualToString(self.stringParameter("uploadDICOM"), "on"))
-                    webUser.downloadReport = NSNumber(value: objcIsEqualToString(self.stringParameter("downloadReport"), "on"))
-                    webUser.sendDICOMtoSelfIP = NSNumber(value: objcIsEqualToString(self.stringParameter("sendDICOMtoSelfIP"), "on"))
-                    webUser.uploadDICOMAddToSpecificStudies = NSNumber(value: objcIsEqualToString(self.stringParameter("uploadDICOMAddToSpecificStudies"), "on"))
-                    webUser.sendDICOMtoAnyNodes = NSNumber(value: objcIsEqualToString(self.stringParameter("sendDICOMtoAnyNodes"), "on"))
-                    webUser.shareStudyWithUser = NSNumber(value: objcIsEqualToString(self.stringParameter("shareStudyWithUser"), "on"))
-                    webUser.createTemporaryUser = NSNumber(value: objcIsEqualToString(self.stringParameter("createTemporaryUser"), "on"))
-                    webUser.canAccessPatientsOtherStudies = NSNumber(value: objcIsEqualToString(self.stringParameter("canAccessPatientsOtherStudies"), "on"))
-                    webUser.canSeeAlbums = NSNumber(value: objcIsEqualToString(self.stringParameter("canSeeAlbums"), "on"))
-
-                    if webUser.autoDelete?.boolValue ?? false {
-                        objcSetProperty(webUser, "setDeletionDate:", calendarDate(objcIntegerValue(self.parameter("deletionDate_year")), objcIntegerValue(self.parameter("deletionDate_month")) &+ 1, objcIntegerValue(self.parameter("deletionDate_day")), 0, 0, 0) as NSDate?)
-                    }
-
-                    let remainingStudies = NSMutableArray()
-                    for studyXid in self.stringParameter("remainingStudies")?.components(separatedBy: ",") ?? [] {
-                        // admin/user's escape() encodes each list item; the
-                        // form has already decoded the enclosing list.
-                        let studyXid = (studyXid as NSString).stringByTrimmingStartAndEnd().removingPercentEncoding as NSString?
-
-                        if (studyXid?.length ?? 0) > 0 {
-                            var wpStudy: WebPortalStudy? = nil
-                            // this is Mac OS X 10.6 SnowLeopard only // wpStudy = [webUser.managedObjectContext existingObjectWithID:[webUser.managedObjectContext.persistentStoreCoordinator managedObjectIDForURIRepresentation:[NSURL URLWithString:studyObjectID]] error:NULL];
-                            for iwpStudy in objcSet(webUser, "studies") {
-                                let iwpStudy = unsafeDowncast(iwpStudy as AnyObject, to: WebPortalStudy.self)
-                                if objcIsEqualToString(iwpStudy.xid() as NSString?, studyXid) {
-                                    wpStudy = iwpStudy
-                                    break
-                                }
-                            }
-
-                            if let wpStudy = wpStudy {
-                                remainingStudies.add(wpStudy)
-                            } else {
-                                NSLog("Warning: Web Portal user %@ is referencing a study with CoreData ID %@, which doesn't exist", objcArg(self.user?.name), objcArg(studyXid))
-                            }
-                        }
-                    }
-                    for iwpStudy in objcSet(webUser, "studies").allObjects {
-                        if !remainingStudies.contains(iwpStudy) {
-                            webUser.removeStudiesObject(unsafeDowncast(iwpStudy as AnyObject, to: WebPortalStudy.self))
-                        }
-                    }
-
-                    _ = idatabase?.save()
-
-                    response.tokens.addMessage(String(format: NSLocalizedString("Changes for user <b>%@</b> successfully saved.", comment: ""), objcArg(webUser.name)))
-                    luser = webUser
-                } else {
-                    userRecycleParams = true
-                }
-            }
-        }
-
-        if objcIsEqualToString(action, "new") {
-            luser = idatabase?.webPortalDataNewUser()
-        }
-
-        if action == nil { // edit
-            originalName = self.stringParameter("name")
-            luser = idatabase?.user(withName: originalName as String?)
-            if luser == nil {
-                response.tokens.addError(String(format: NSLocalizedString("Couldn't find user with name <b>%@</b>.", comment: ""), objcArg(originalName)))
-            }
-        }
-
-        response.tokens.setObject(String(format: NSLocalizedString("User Administration: %@", comment: ""), objcArg(luser != nil ? luser!.value(forKey: "name") : originalName)), forKey: "PageTitle" as NSString)
-        if let luser = luser {
-            try objcSetObject(response.tokens, WebPortalProxy.create(with: luser, transformer: WebPortalUserTransformer.create()), forKey: "EditedUser")
-        } else if userRecycleParams {
-            try objcSetObject(response.tokens, self.parameters, forKey: "EditedUser")
-        }
-
-        response.templateString = self.portal?.string(forPath: "admin/user.html")
-        response.mimeType = "text/html"
-    }
-
     // MARK: JSON
 
     @objc(processStudyListJson)
     public func processStudyListJson() {
         let response = self.response!
+        if self.studyList_requestsDeniedAlbum() { return self.refuse("open an album") }
         if self.studyList_requestsUnknownAlbum() {
             response.setStatusCode(404)
             return
@@ -2043,6 +1720,7 @@ extension WebPortalConnection {
 
     @objc(processAlbumsJson)
     public func processAlbumsJson() {
+        guard PortalPermissions(of: self.user).seesAlbums else { return self.refuse("list the albums") }
         let response = self.response!
         let jsonAlbumsArray = NSMutableArray()
 
@@ -2109,6 +1787,8 @@ extension WebPortalConnection {
 
     // MARK: WADO
 
+    /// Where the images were kept before WADOImageCache; the selector is one
+    /// the former SDK has.
     @objc(wadoCache)
     func wadoCache() -> NSMutableDictionary? {
         let WadoCacheKey = "WADO Cache"
@@ -2116,7 +1796,7 @@ extension WebPortalConnection {
         portalSynchronized(self.portal?.cache) {
             dict = self.portal?.cache?.object(forKey: WadoCacheKey) as? NSMutableDictionary
             if dict == nil {
-                dict = NSMutableDictionary(capacity: WadoCacheSize)
+                dict = NSMutableDictionary()
                 self.portal?.cache?.setObject(dict!, forKey: WadoCacheKey as NSString)
             }
         }
@@ -2135,6 +1815,77 @@ extension WebPortalConnection {
             }
         }
         return dict
+    }
+
+    /// The image a WADO request names, as the database has it now, or what
+    /// `find` answers. The UID of an image has no index, so the identifier of
+    /// what was found is kept for the next requests. Its row is asked of the
+    /// store each time: the study may have been deleted since, and then what is
+    /// held of its image goes too. `isKnown` for one already asked for.
+    private func wadoImage(for key: NSArray, finding find: () -> DicomImage?) -> (image: DicomImage?, isKnown: Bool) {
+        let known = self.wadoSOPInstanceUIDCache()
+        if let id = portalSynchronized(known, { known?.object(forKey: key) as? NSManagedObjectID }) {
+            let rows = self.independentDicomDatabase?.objects(forEntity: DicomDatabaseImageEntityName, predicate: NSPredicate(format: "SELF == %@", id))
+            if let image = rows?.first as? DicomImage { return (image, true) }
+            self.portal?.wadoImages.remove(id)
+            portalSynchronized(known) { known?.removeObject(forKey: key) }
+        }
+
+        guard let image = find() else { return (nil, false) }
+        portalSynchronized(known) {
+            if (known?.count ?? 0) > WadoSOPInstanceUIDCacheSize { known?.removeAllObjects() }
+            known?.setObject(image.objectID, forKey: key)
+        }
+        return (image, false)
+    }
+
+    /// Whether a WADO request comes from somebody the portal identifies, and
+    /// the account it reads for: the one of the session whose token the address
+    /// carries, or the one signed in. A portal without sign-in gives tokens to
+    /// visitors without an account, who see every study.
+    private func wadoReader() -> (isIdentified: Bool, account: WebPortalUser?) {
+        guard let session = self.portal?.session(forWADOToken: self.stringParameter("token") as String?) else {
+            return (self.user != nil, self.user)
+        }
+        guard let id = session.object(forKey: SessionUserIDKey) as? NSManagedObjectID else {
+            return (!(self.portal?.authenticationRequired ?? true), nil)
+        }
+        let account = self.independentWebDatabase?.managedObjectContext.flatMap { WebPortalUser.existing(id, in: $0) }
+        return (account != nil, account)
+    }
+
+    /// Whether the pages of `account` show the study. The filter and the
+    /// studies of the account answer most requests; the other studies of its
+    /// patients need the database.
+    private func mayRead(_ study: DicomStudy?, as account: WebPortalUser) -> Bool {
+        guard let study else { return false }
+        return self.federatedUser(account, mayAccessStudy: study) || self.isListed(study, for: account)
+    }
+
+    /// What ends the addresses of images the portal hands out, for a viewer
+    /// that asks for them without a cookie. They stop working with the session.
+    private var wadoAddressToken: String {
+        guard PreferencesSource.process.preferences[NetworkPreferences.wadoRequestRequireValidToken],
+              let token = self.session?.wadoToken else { return "" }
+        return "&token=" + token
+    }
+
+    /// The files of `images` in one archive, made at `path` and removed once
+    /// read. Nil, and an error of the server as the answer, when it could not
+    /// be made whole: who gets it could not tell that images are missing.
+    private func archivedFiles(of images: NSArray, at path: NSString?, password: String? = nil) -> Data? {
+        guard let path = path as String? else { return nil }
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        // An image without a path stays in the list, as a file that is not there.
+        let files = (images.value(forKey: "completePath") as? [Any] ?? []).map { $0 as? String ?? "" }
+        do {
+            try ProtectedZipArchiver().archiveFlat(files: files, to: path, password: password).get()
+            return try portalFileToSend(path)
+        } catch {
+            NSLog("****** Web Portal: the archive of %d files was not made: %@", files.count, error.localizedDescription)
+            self.response.setStatusCode(500)
+            return nil
+        }
     }
 
     // wado?requestType=WADO&studyUID=XXXXXXXXXXX&seriesUID=XXXXXXXXXXX&objectUID=XXXXXXXXXXX
@@ -2157,25 +1908,30 @@ extension WebPortalConnection {
             return
         }
 
+        // The objects and the archives leave as they are stored, with the patient in
+        // them: who asks for them without must not take one for anonymous.
+        if WADORequestRules.asksForAnonymization(self.stringParameter("anonymize") as String?) {
+            self.response.setStatusCode(501)
+            self.response.setDataWith(NSLocalizedString("The WADO service of IsiX DICOM Viewer does not anonymize. Nothing was sent, because the request asks for anonymize=yes.", comment: "Answer to a WADO request; anonymize=yes is a parameter of the request and stays as it is"))
+            return
+        }
+
+        // The account whose studies the request may have; nil when it may have any.
+        var account: WebPortalUser?
         if PreferencesSource.process.preferences[NetworkPreferences.wadoRequestRequireValidToken] {
-            let token = self.stringParameter("token")
-
-            var tokenFound = false
-
-            for isession in (self.portal?.sessions as NSArray?) ?? NSArray() {
-                if unsafeDowncast(isession as AnyObject, to: WebPortalSession.self).containsToken(token as String?) {
-                    tokenFound = true
-                    break
-                }
+            let allowed: Bool
+            if self.portal?.isWADOOnly ?? false {
+                // It has no accounts to identify anybody by: whoever names the
+                // study, the series and the image has them.
+                allowed = ["studyUID", "seriesUID", "objectUID"].allSatisfy { (self.stringParameter($0)?.length ?? 0) > 0 }
+            } else {
+                (allowed, account) = self.wadoReader()
             }
-
-            if tokenFound == false {
-                if (self.stringParameter("studyUID")?.length ?? 0) == 0 || (self.stringParameter("seriesUID")?.length ?? 0) == 0 || (self.stringParameter("objectUID")?.length ?? 0) == 0 {
-                    Thread.sleep(forTimeInterval: 1)
-                    self.response.setStatusCode(401)
-                    self.response.setDataWith(NSLocalizedString("Unauthorized WADO access - no valid token or incomplete request", comment: ""))
-                    return
-                }
+            if !allowed {
+                Thread.sleep(forTimeInterval: 1)
+                self.response.setStatusCode(401)
+                self.response.setDataWith(NSLocalizedString("Unauthorized WADO access - no valid token or incomplete request", comment: ""))
+                return
             }
         }
 
@@ -2185,6 +1941,18 @@ extension WebPortalConnection {
 
         if objectUID == nil && ((seriesUID?.length ?? 0) > 0 || (studyUID?.length ?? 0) > 0) { // This is a 'special case', not officially supported by DICOM standard : we take all the series or study objects -> zip them -> send them
             let study = self.studyForStudyInstanceUID(studyUID, server: nil)
+            if let account, let study, !self.mayRead(study, as: account) {
+                self.response.setStatusCode(403)
+                return
+            }
+
+            // Who is signed in would save the file. With the token of the address
+            // alone it is the application that asks, which files the images.
+            if user?.encryptedZIP?.boolValue ?? false {
+                self.response.setStatusCode(403)
+                self.response.setDataWith(WebPortalEncryptedArchive.refusal)
+                return
+            }
 
             var allSeries = (study?.value(forKey: "series") as? NSSet)?.allObjects as NSArray?
 
@@ -2201,11 +1969,9 @@ extension WebPortalConnection {
                 // Zip them
 
                 // The portal's own temporary folder: in /tmp, named after the study,
-                // another user could put the folder or the archive in place.
-                var srcFolder: NSString? = WebPortalConnection.tmpDirPath() as NSString
+                // another user could put the archive in place.
                 var destFile: NSString? = WebPortalConnection.tmpDirPath() as NSString
 
-                srcFolder = objcAppendingPathComponent(srcFolder, objcFilenameString((allImages.lastObject as AnyObject?)?.value(forKeyPath: "series.study.name")))
                 destFile = objcAppendingPathComponent(destFile, objcFilenameString((allImages.lastObject as AnyObject?)?.value(forKeyPath: "series.study.name")))
 
                 destFile = destFile?.appendingFormat("-%d", uniqueInc.wrappingAdd(1, ordering: .sequentiallyConsistent).oldValue) as NSString?
@@ -2215,32 +1981,16 @@ extension WebPortalConnection {
                 let archiveFormat = WebPortalArchiveFormat.format(forRequestedPath: self.requestedPath, parameters: self.parameters as? [String: Any], clientIsMacOS: self.requestIsMacOS())
                 destFile = try objcAppendingPathExtension(destFile, archiveFormat.pathExtension)
 
-                if let srcFolder = srcFolder {
-                    try? FileManager.default.removeItem(atPath: srcFolder as String)
-                }
-                if let destFile = destFile {
-                    try? FileManager.default.removeItem(atPath: destFile as String)
-                }
-
-                FileManager.default.confirmDirectory(atPath: srcFolder as String?)
-
-                BrowserController.encryptFiles(allImages.value(forKey: "completePath") as? [Any], inZIPFile: destFile as String?, password: (user?.encryptedZIP?.boolValue ?? false) ? user?.password : nil)
+                guard let archive = self.archivedFiles(of: allImages, at: destFile) else { return }
 
                 let archiveStudyName = (allImages.lastObject as AnyObject?)?.value(forKeyPath: "series.study.name")
 
-                self.response.data = destFile.flatMap { NSData(contentsOfFile: $0 as String) } as Data?
+                self.response.data = archive
                 self.response.setStatusCode(0)
                 self.response.mimeType = archiveFormat.mimeType
                 // Without this the client saved the archive under the last path
                 // component of the URL, whatever the study is called.
                 self.response.mutableHTTPHeaders.setObject(archiveFormat.contentDisposition(forStudyName: archiveStudyName as? String), forKey: "Content-Disposition" as NSString)
-
-                if let srcFolder = srcFolder {
-                    try? FileManager.default.removeItem(atPath: srcFolder as String)
-                }
-                if let destFile = destFile {
-                    try? FileManager.default.removeItem(atPath: destFile as String)
-                }
 
                 self.portal?.updateLogEntry(forStudy: study, withMessage: "WADO Send", forUser: user?.name, ip: self.peerAddress)
 
@@ -2253,7 +2003,13 @@ extension WebPortalConnection {
         let columns = objcIntValue(self.parameter("columns"))
         let windowCenter = objcIntValue(self.parameter("windowCenter"))
         let windowWidth = objcIntValue(self.parameter("windowWidth"))
-        let frameNumber = objcIntValue(self.parameter("frameNumber"))    // -> OsiriX stores frames as images
+        // The database has an image for each frame. A whole object, asked as it
+        // is or as a movie, has no frame to choose.
+        let isWholeObject = objcIsEqualToString(contentType, "application/dicom") || objcIsEqualToString(contentType, "video/mpeg")
+        guard let frame = isWholeObject ? 0 : WADORequestRules.frameIndex(ofNumber: self.stringParameter("frameNumber") as String?) else {
+            response.setStatusCode(404)
+            return
+        }
         var imageQuality = DCMCompressionQuality.lossless.rawValue
 
         let imageQualityParam = self.stringParameter("imageQuality")
@@ -2273,125 +2029,50 @@ extension WebPortalConnection {
         let transferSyntax = self.stringParameter("transferSyntax")?.lowercased as NSString?
         let useOrig = self.stringParameter("useOrig")?.lowercased as NSString?
 
-        let dbRequest = NSFetchRequest<NSFetchRequestResult>()
-        dbRequest.entity = self.independentDicomDatabase?.studyEntity()
+        guard let uid = objectUID as String?, !uid.isEmpty, let encoded = DicomImage.sopInstanceUIDEncode(uid) else {
+            response.setStatusCode(404)
+            return
+        }
+        let cacheKey = [studyUID as String? ?? "", seriesUID as String? ?? "", uid, String(frame)] as NSArray
 
         do {
             try HorosObjCException.throwing(WebPortalPageError.raised) {
-                var imageCache: NSMutableDictionary? = nil
-                var images: NSArray? = nil
-
-                do { // @synchronized(nil) runs its block unlocked
-                    let wadoCache = self.wadoCache()
-                    portalSynchronized(wadoCache) {
-                        if (self.wadoCache()?.count ?? 0) > WadoCacheSize {
-                            self.wadoCache()?.removeAllObjects()
-                        }
+                let (image, isKnown) = self.wadoImage(for: cacheKey) {
+                    // Resolve only this instance, even for requests without a
+                    // study. A local series may contain several original series
+                    // identifiers, so preserve the study-first matching rule.
+                    var clauses = [NSPredicate(format: "compressedSopInstanceUID == %@", encoded as NSData)]
+                    if let studyUID, studyUID.length > 0 {
+                        clauses.append(NSPredicate(format: "series.study.studyInstanceUID == %@", studyUID))
+                    } else if let seriesUID, seriesUID.length > 0 {
+                        clauses.append(NSPredicate(format: "series.seriesDICOMUID == %@", seriesUID))
                     }
+                    let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: clauses)
+                    let candidates = self.independentDicomDatabase?.objects(forEntity: DicomDatabaseImageEntityName,
+                                                                              predicate: predicate) ?? []
+                    // By its own number: the acquisition may have numbered the
+                    // frames in another order than the file has them.
+                    return candidates.compactMap { $0 as? DicomImage }
+                        .filter { $0.sopInstanceUID() == uid && (isWholeObject || ($0.frameID?.intValue ?? 0) == frame) }
+                        .min { ($0.instanceNumber?.intValue ?? 0) < ($1.instanceNumber?.intValue ?? 0) }
                 }
 
-                do { // @synchronized(nil) runs its block unlocked
-                    let wadoSOPInstanceUIDCache = self.wadoSOPInstanceUIDCache()
-                    portalSynchronized(wadoSOPInstanceUIDCache) {
-                        if (self.wadoSOPInstanceUIDCache()?.count ?? 0) > WadoSOPInstanceUIDCacheSize {
-                            self.wadoSOPInstanceUIDCache()?.removeAllObjects()
-                        }
-                    }
+                if let image, let account, !self.mayRead(image.series?.study, as: account) {
+                    self.response.setStatusCode(403)
+                    return
                 }
 
-                var cachedPathForSOPInstanceUID: NSString? = nil
-
-                if (contentType?.length ?? 0) == 0 || objcIsEqualToString(contentType, "image/jpeg") || objcIsEqualToString(contentType, "image/png") || objcIsEqualToString(contentType, "image/gif") || objcIsEqualToString(contentType, "image/jp2") {
-                    do { // @synchronized(nil) runs its block unlocked
-                        let wadoCache = self.wadoCache()
-                        portalSynchronized(wadoCache) {
-                            imageCache = objectUID.flatMap { self.wadoCache()?.object(forKey: $0.appendingFormat("%d", frameNumber)) } as? NSMutableDictionary
-                        }
-                    }
-                }
-                else if objcIsEqualToString(contentType, "application/dicom") {
-                    do { // @synchronized(nil) runs its block unlocked
-                        let wadoSOPInstanceUIDCache = self.wadoSOPInstanceUIDCache()
-                        portalSynchronized(wadoSOPInstanceUIDCache) {
-                            cachedPathForSOPInstanceUID = objectUID.flatMap { self.wadoSOPInstanceUIDCache()?.object(forKey: $0) } as? NSString
-                        }
-                    }
-                }
-
-                if imageCache == nil && cachedPathForSOPInstanceUID == nil {
-                    var predicate1: NSPredicate? = nil
-                    if let studyUID = studyUID {
-                        predicate1 = NSPredicate(format: "studyInstanceUID == %@", studyUID)
+                if let image {
+                    if !isKnown {
+                        self.portal?.updateLogEntry(forStudy: image.series?.study, withMessage: "WADO Send", forUser: self.user?.name, ip: self.peerAddress)
                     }
 
-                    let studies = self.independentDicomDatabase?.objects(forEntity: self.independentDicomDatabase?.studyEntity(), predicate: predicate1) as NSArray?
-
-                    if (studies?.count ?? 0) == 0 {
-                        NSLog("****** WADO Server : study not found")
-                    }
-
-                    if (studies?.count ?? 0) > 1 {
-                        NSLog("****** WADO Server : more than 1 study with same uid : %d", Int32(truncatingIfNeeded: studies?.count ?? 0))
-                    }
-
-                    var allSeries = NSArray()
-
-                    for s in studies ?? NSArray() {
-                        allSeries = allSeries.addingObjects(from: (((s as AnyObject).value(forKey: "series") as? NSSet)?.allObjects) ?? []) as NSArray
-                    }
-
-                    if let seriesUID = seriesUID, studyUID == nil { // If a studyUID is specified, take all seriesUID (OsiriX can merge multiple seriesUID: combine CR, for example...)
-                        allSeries = allSeries.filtered(using: NSPredicate(format: "seriesDICOMUID == %@", seriesUID)) as NSArray
-                    }
-
-                    var allImages = NSArray()
-                    for series in allSeries {
-                        allImages = allImages.addingObjects(from: (((series as AnyObject).value(forKey: "images") as? NSSet)?.allObjects) ?? []) as NSArray
-                    }
-
-                    //We will cache all the paths for these sopInstanceUIDs
-
-                    do { // @synchronized(nil) runs its block unlocked
-                        // Core Data is read before the lock, which then guards only the dictionary.
-                        let entries = allImages.map { image -> (path: String?, uid: String?) in
-                            let image = unsafeDowncast(image as AnyObject, to: DicomImage.self)
-                            return (image.completePath(), image.sopInstanceUID())
-                        }
-                        let wadoSOPInstanceUIDCache = self.wadoSOPInstanceUIDCache()
-                        try portalSynchronized(wadoSOPInstanceUIDCache) {
-                            for entry in entries {
-                                try objcSetObject(self.wadoSOPInstanceUIDCache(), entry.path, forKey: entry.uid)
-                            }
-                        }
-                    }
-
-                    let predicate = NSComparisonPredicate(leftExpression: NSExpression(forKeyPath: "compressedSopInstanceUID"), rightExpression: NSExpression(forConstantValue: DicomImage.sopInstanceUIDEncode(objectUID as String?)), customSelector: NSSelectorFromString("isEqualToSopInstanceUID:"))
-                    let N2NonNullStringPredicate = NSPredicate(format: "compressedSopInstanceUID != NIL")
-
-                    images = (allImages.filtered(using: N2NonNullStringPredicate) as NSArray).filtered(using: predicate) as NSArray
-
-                    if (images?.count ?? 0) > 1 {
-                        images = images?.sortedArray(using: [NSSortDescriptor(key: "instanceNumber", ascending: true)]) as NSArray?
-
-                        if UInt(bitPattern: Int(frameNumber)) < UInt(images?.count ?? 0) {
-                            images = NSArray(object: images!.object(at: Int(frameNumber)))
-                        }
-                    }
-
-                    if (images?.count ?? 0) > 0 {
-                        self.portal?.updateLogEntry(forStudy: studies?.lastObject as? NSManagedObject, withMessage: "WADO Send", forUser: self.user?.name, ip: self.peerAddress)
-                    }
-
-                    cachedPathForSOPInstanceUID = (images?.lastObject as AnyObject?)?.value(forKey: "completePath") as? NSString
-                }
-
-                if (images?.count ?? 0) > 0 || imageCache != nil || cachedPathForSOPInstanceUID != nil {
                     if objcIsEqualToString(contentType, "application/dicom") {
                         autoreleasepool {
                             var ts = DCMTransferSyntax(ts: transferSyntax as String?)
 
                             if (useOrig?.boolValue ?? false) == true || ts == nil || objcIsEqualToString(ts?.name as NSString?, "Unknown Syntax") {
-                                response.data = cachedPathForSOPInstanceUID.flatMap { NSData(contentsOfFile: $0 as String) } as Data?
+                                response.data = image.completePath().flatMap { NSData(contentsOfFile: $0) } as Data?
                             }
                             else {
                                 if ts!.isEqual(to: DCMTransferSyntax.jpeg2000LosslessTransferSyntax()) ||
@@ -2407,24 +2088,15 @@ extension WebPortalConnection {
                                     ts = DCMTransferSyntax.explicitVRLittleEndianTransferSyntax()
                                 }
 
-                                response.data = ArchiveImport.file(cachedPathForSOPInstanceUID as String?, inSyntax: ts?.transferSyntax, quality: imageQuality)
+                                response.data = ArchiveImport.file(image.completePath(), inSyntax: ts?.transferSyntax, quality: imageQuality)
                             }
                         }
                         //err = NO;
                     }
                     else if objcIsEqualToString(contentType, "video/mpeg") {
-                        let im = images?.lastObject as AnyObject?
+                        var dicomImageArray = (image.series?.value(forKey: "images") as? NSSet)?.allObjects as NSArray?
 
-                        var dicomImageArray = ((im?.value(forKey: "series") as AnyObject?)?.value(forKey: "images") as? NSSet)?.allObjects as NSArray?
-
-                        HorosObjCException.caught({
-                            // Sort images with "instanceNumber"
-                            let sort = NSSortDescriptor(key: "instanceNumber", ascending: true)
-                            let sortDescriptors = [sort]
-                            dicomImageArray = dicomImageArray?.sortedArray(using: sortDescriptors) as NSArray?
-                        }, catch: { e in
-                            NSLog("%@", e.description)
-                        })
+                        dicomImageArray = (image.series?.sortedImages() as NSArray?) ?? dicomImageArray
 
                         if (dicomImageArray?.count ?? 0) > 1 {
                             let path = WebPortalConnection.tmpDirPath()
@@ -2434,136 +2106,58 @@ extension WebPortalConnection {
                             // no xid, so every series wrote to the same "(null)" movie. Only the
                             // name loses what a file name cannot hold; over the whole path it
                             // lost the slashes too, and the movie went to the working directory.
-                            let series = (im?.value(forKey: "series") as AnyObject?)?.value(forKey: "seriesInstanceUID") as? String ?? ""
-                            let name = NSMutableString(format: "%@-WADOMpeg-%d-%dx%d", series as NSString, Int32(truncatingIfNeeded: dicomImageArray?.count ?? 0), Int32(truncatingIfNeeded: rows), Int32(truncatingIfNeeded: columns))
+                            let series = image.series?.seriesInstanceUID ?? ""
+                            let size = WADORequestRules.movieSize(rows: Int(rows), columns: Int(columns), maximum: Int(PreferencesSource.process.preferences[NetworkPreferences.webServerMaxWidthForMovie]))
+                            let name = NSMutableString(format: "%@-WADOMpeg-%d-%dx%d", series as NSString, Int32(truncatingIfNeeded: dicomImageArray?.count ?? 0), Int32(truncatingIfNeeded: size.rows), Int32(truncatingIfNeeded: size.columns))
                             objcReplaceNotAdmitted(name)
 
                             let fileName = NSMutableString(string: (path as NSString).appendingPathComponent(name as String))
                             fileName.append(".mov")
 
-                            let outFile: NSString
-                            if self.requestIsIOS() {
-                                outFile = String(format: "%@2.mp4", fileName.deletingPathExtension) as NSString
-                            } else {
-                                outFile = fileName
-                            }
+                            let outFile = portalMovieFile(named: fileName)
 
-                            let dict = objcMutableDictionary([/*[NSNumber numberWithBool: self.requestIsIOS], GenerateMovieIsIOSParamKey,*/ /*fileURL, @"fileURL",*/ (fileName, GenerateMovieFileNameParamKey), (outFile, GenerateMovieOutFileParamKey), (self.parameters, "parameters"), (dicomImageArray, GenerateMovieDicomImagesParamKey), (NSNumber(value: rows), "rows"), (NSNumber(value: columns), "columns")])
+                            let dict = objcMutableDictionary([/*fileURL, @"fileURL",*/ (fileName, GenerateMovieFileNameParamKey), (outFile, GenerateMovieOutFileParamKey), (self.parameters, "parameters"), (dicomImageArray, GenerateMovieDicomImagesParamKey), (NSNumber(value: size.rows), "rows"), (NSNumber(value: size.columns), "columns")])
 
                             try self.makeMovie(dict)
 
-                            self.response.data = NSData(contentsOfFile: outFile as String) as Data?
+                            self.response.data = try? portalFileToSend(outFile as String)
+                            if self.response.data != nil { self.response.mimeType = portalMovieContentType }
                         }
                     }
                     else { // image/jpeg
-                        var dcmPix = imageCache?.value(forKey: "dcmPix") as? DCMPix
-
-                        if dcmPix != nil {
-                            // It's in the cache
-                        }
-                        else if (images?.count ?? 0) > 0 {
-                            let im = images!.lastObject as AnyObject
-
-                            dcmPix = DCMPix(path: im.value(forKey: "completePathResolved") as? String, 0, 1, nil, Int(frameNumber), Int(objcIntValue(im.value(forKeyPath: "series.id"))), isBonjour: false, imageObj: im as? NSManagedObject)
-
-                            if dcmPix == nil {
-                                NSLog("****** dcmPix creation failed for file : %@", objcArg(im.value(forKey: "completePathResolved")))
-                                let count = Int(objcIntValue(im.value(forKey: "width")) &* objcIntValue(im.value(forKey: "height")))
-                                let imPtr = malloc(count &* MemoryLayout<Float>.size)!.assumingMemoryBound(to: Float.self)
-                                var i: Int32 = 0
-                                while i < objcIntValue(im.value(forKey: "width")) &* objcIntValue(im.value(forKey: "height")) {
-                                    imPtr[Int(i)] = Float(i)
-                                    i += 1
-                                }
-
-                                dcmPix = DCMPix(data: imPtr, 32, Int(objcIntValue(im.value(forKey: "width"))), Int(objcIntValue(im.value(forKey: "height"))), 0, 0, 0, 0, 0)
-                            }
-
-                            imageCache = objcDictionaryWithObject(NSMutableDictionary.self, dcmPix, forKey: "dcmPix") as? NSMutableDictionary
-
-                            do { // @synchronized(nil) runs its block unlocked
-                                let wadoCache = self.wadoCache()
-                                try portalSynchronized(wadoCache) {
-                                    try objcSetObject(self.wadoCache(), imageCache, forKey: objectUID?.appendingFormat("%d", frameNumber))
-                                }
-                            }
+                        let width = image.width()?.intValue ?? 0, height = image.height()?.intValue ?? 0
+                        let held = self.portal?.wadoImages.image(for: image.objectID, width: width, height: height) {
+                            image.completePathResolved().flatMap { DCMPix(path: $0, 0, 1, nil, frame, image.series?.id?.intValue ?? 0, isBonjour: false, imageObj: image) }
                         }
 
-                        if let dcmPix = dcmPix {
-                            var image: NSImage? = nil
-                            let im = self.independentDicomDatabase?.object(withID: dcmPix.imageObjectID) as AnyObject?
+                        // Nothing is kept of a file that is missing or cannot be
+                        // read: it may be there for the next request.
+                        func refuseUnreadable() {
+                            NSLog("****** WADO Server : the file of the image cannot be read: %@", objcArg(image.completePathResolved()))
+                            self.portal?.wadoImages.remove(image.objectID)
+                            self.response.setStatusCode(404)
+                        }
 
+                        if let held {
+                            // The window of the request is in the values of the image; the one the
+                            // viewer shows it with has its level as the database stores it.
                             var curWW = Float(windowWidth)
                             var curWL = Float(windowCenter)
+                            var isStored = false
 
-                            if curWW == 0 && (im?.value(forKey: "series") as AnyObject?)?.value(forKey: "windowWidth") != nil {
-                                curWW = objcNumber((im?.value(forKey: "series") as AnyObject?)?.value(forKey: "windowWidth")).floatValue
-                                curWL = objcNumber((im?.value(forKey: "series") as AnyObject?)?.value(forKey: "windowLevel")).floatValue
+                            if curWW == 0, let kept = SelectionMovieExport.keptWindow(of: image) {
+                                curWW = kept.width
+                                curWL = kept.storedLevel
+                                isStored = true
                             }
 
-                            if curWW == 0 {
-                                curWW = dcmPix.savedWW
-                                curWL = dcmPix.savedWL
+                            let rendering = WADOImageRendering(contentType: contentType as String?, columns: columns, rows: rows, frame: Int32(clamping: frame))
+                            guard let data = rendering.data(of: held, width: curWW, level: curWL, levelIsStored: isStored) else {
+                                if held.isUnreadable { return refuseUnreadable() }
+                                throw WebPortalPageError.invalidArgument("the image could not be drawn or encoded")
                             }
-
-                            self.response.data = imageCache?.object(forKey: String(format: "%@ %f %f %d %d %d", objcArg(contentType), Double(curWW), Double(curWL), columns, rows, frameNumber)) as? Data
-
-                            if (self.response.data?.count ?? 0) == 0 {
-                                // The DCMPix is shared by every request for this object and frame
-                                // (wadoCache). Once it has an 8-bit representation,
-                                // -checkImageAvailble:: only stores the window it is given, as it
-                                // is: (0, 0), which a request without a window makes for a series
-                                // without one, became a window of width zero, and the second
-                                // rendering came out white wherever the first was not black.
-                                // -changeWLWW:: reads (0, 0) as "choose the window", which is
-                                // what the first rendering did through -allocate8bitRepresentation,
-                                // and without a representation it is -checkImageAvailble:: itself.
-                                dcmPix.changeWLWW(curWL, curWW)
-
-                                image = dcmPix.image()
-                                var width = Float(image?.size.width ?? 0)
-                                var height = Float(image?.size.height ?? 0)
-
-                                let maxWidth = columns
-                                let maxHeight = rows
-
-                                var resize = false
-
-                                if width > Float(maxWidth) && maxWidth > 0 {
-                                    height = height * Float(maxWidth) / width
-                                    width = Float(maxWidth)
-                                    resize = true
-                                }
-
-                                if height > Float(maxHeight) && maxHeight > 0 {
-                                    width = width * Float(maxHeight) / height
-                                    height = Float(maxHeight)
-                                    resize = true
-                                }
-
-                                let newImage: NSImage?
-
-                                if resize {
-                                    newImage = image?.imageByScalingProportionally(toSize: NSMakeSize(CGFloat(width), CGFloat(height)))
-                                } else {
-                                    newImage = image
-                                }
-
-                                let imageRep = newImage?.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) }
-                                let imageProps: [NSBitmapImageRep.PropertyKey: Any] = [.compressionFactor: NSNumber(value: Float(0.8))]
-
-                                if objcIsEqualToString(contentType, "image/gif") {
-                                    self.response.data = imageRep?.representation(using: .gif, properties: imageProps)
-                                } else if objcIsEqualToString(contentType, "image/png") {
-                                    self.response.data = imageRep?.representation(using: .png, properties: imageProps)
-                                } else if objcIsEqualToString(contentType, "image/jp2") {
-                                    self.response.data = imageRep?.representation(using: .jpeg2000, properties: imageProps)
-                                } else {
-                                    self.response.data = imageRep?.representation(using: .jpeg, properties: imageProps)
-                                }
-
-                                try objcSetObject(imageCache, self.response.data as NSData?, forKey: String(format: "%@ %f %f %d %d %d", objcArg(contentType), Double(curWW), Double(curWL), columns, rows, frameNumber))
-                            }
+                            self.portal?.wadoImages.update(held, for: image.objectID)
+                            self.response.data = data
 
                             if let contentType = contentType {
                                 self.response.mimeType = contentType as String
@@ -2572,11 +2166,13 @@ extension WebPortalConnection {
                             // Alessandro: I'm not sure here, from Joris' code it seems WADO must always return HTTP 200, eventually with length 0..
     //                            NSData *noData = self.response.data;
                             self.response.setStatusCode(0)
+                        } else {
+                            refuseUnreadable()
                         }
                     }
                 }
                 else {
-                    NSLog("****** WADO Server : image uid not found ! %@", objcArg(objectUID))
+                    NSLog("****** WADO Server : image uid, or its frame %d, not found ! %@", frame + 1, objcArg(objectUID))
                 }
 
                 if self.response.data == nil {
@@ -2735,12 +2331,13 @@ extension WebPortalConnection {
         }
 
         // produce XML
+        // The viewer adds additionnalParameters, as its schema spells it, to the address of each image.
         var baseXML: String? = nil
 
         if PreferencesSource.process.preferences[WebPortalPreferences.wadoOnlyServer] {
             baseXML = String(format: "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?><wado_query xmlns=\"http://www.weasis.org/xsd\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" wadoURL=\"%@/wado\"></wado_query>", objcArg(WebPortal.wadoOnly()?.url()))
         } else {
-            baseXML = String(format: "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?><wado_query xmlns=\"http://www.weasis.org/xsd\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" wadoURL=\"%@/wado\"></wado_query>", objcArg(self.portalURL()))
+            baseXML = String(format: "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?><wado_query xmlns=\"http://www.weasis.org/xsd\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" wadoURL=\"%@/wado\" additionnalParameters=\"%@\"></wado_query>", objcArg(self.portalURL()), objcHTML(self.wadoAddressToken))
         }
 
         let doc = try? XMLDocument(xmlString: baseXML!, options: [.documentIncludeContentTypeDeclaration, .documentTidyXML])
@@ -2811,9 +2408,10 @@ extension WebPortalConnection {
 
     @objc(processReport)
     public func processReport() {
+        guard PortalPermissions(of: self.user).readsReports else { return self.refuse("read a report") }
         let response = self.response!
         let studyObject = self.objectWithXID(self.stringParameter("xid")) as AnyObject?
-        guard let study = studyObject.map({ unsafeDowncast($0, to: DicomStudy.self) }) else {
+        guard let study = studyObject as? DicomStudy else {
             return
         }
 
@@ -2824,6 +2422,7 @@ extension WebPortalConnection {
         let tmpFile = study.saveReportAsPdfInTmp()
 
         response.data = tmpFile.flatMap { NSData(contentsOfFile: $0) } as Data?
+        if response.data != nil { response.mimeType = "application/pdf" }
 
         if let tmpFile = tmpFile {
             try? FileManager.default.removeItem(atPath: tmpFile)
@@ -2881,27 +2480,17 @@ extension WebPortalConnection {
         let response = self.response!
         let xid = self.parameter("xid")
 
-        var data: Data? = nil
-        do { // @synchronized(nil) runs its block unlocked
-            let cache = self.portal?.cache
-            var cached = false
-            portalSynchronized(cache) {
-                // is cached?
-                data = xid.flatMap { self.thumbnailsCache()?.object(forKey: $0) } as? Data
-                if let data = data {
-                    response.data = data
-                    cached = true
-                }
-            }
-            if cached {
-                return
-            }
+        // A shared thumbnail is reusable only after resolving the object
+        // with the current user's study permissions.
+        guard let object = self.objectWithXID(objcString(xid)) as AnyObject?,
+              object.isKind(of: DicomSeries.self) || object.isKind(of: DicomImage.self) else { return }
+        response.mimeType = "image/png"
+        var data: Data?
+        portalSynchronized(self.portal?.cache) {
+            data = xid.flatMap { self.thumbnailsCache()?.object(forKey: $0) } as? Data
         }
-
-        // create it
-
-        let object = self.objectWithXID(objcString(xid)) as AnyObject?
-        guard let object = object else {
+        if let data {
+            response.data = data
             return
         }
 
@@ -2916,8 +2505,6 @@ extension WebPortalConnection {
             data = imageRep?.representation(using: .png, properties: imageProps)
             response.data = data
         }
-
-        response.mimeType = "image/png"
 
         do { // @synchronized(nil) runs its block unlocked
             let cache = self.portal?.cache
@@ -2943,45 +2530,30 @@ extension WebPortalConnection {
             return
         }
 
+        // The link of the series is of all its documents: importing several
+        // PDFs at once puts them in one series.
+        let images = ((series.images as NSSet?)?.allObjects as? [DicomImage]) ?? []
+        let files = PortalSeriesDocuments.files(of: images.map { ($0.instanceNumber?.intValue, $0.completePath()) })
+        var documents: [Data?] = []
         if DICOMSOPClass.isPDF(series.seriesSOPClassUID) {
-            let dcmObject = DCMObject.object(contentsOfFile: objcString((objcSet(series, "images").anyObject() as AnyObject?)?.value(forKey: "completePath")) as String? ?? "")
-            if objcIsEqualToString(objcString(dcmObject?.attributeValue(withName: "SOPClassUID")), DICOMSOPClass.pdfStorageClassUID() as NSString?) {
-                response.data = dcmObject?.attributeValue(withName: "EncapsulatedDocument") as? Data
+            for file in files {
+                let dcmObject = DCMObject.object(contentsOfFile: file)
+                let isPDF = objcIsEqualToString(objcString(dcmObject?.attributeValue(withName: "SOPClassUID")), DICOMSOPClass.pdfStorageClassUID() as NSString?)
+                if dcmObject == nil || isPDF { documents.append(dcmObject?.attributeValue(withName: "EncapsulatedDocument") as? Data) }
+            }
+        } else if DICOMSOPClass.isStructuredReport(series.seriesSOPClassUID) {
+            documents = files.map { file in
+                StructuredReportRenderer.pdf(for: file, in: WebPortalConnection.tmpDirPath()).flatMap { FileManager.default.contents(atPath: $0) }
             }
         }
-
-        if DICOMSOPClass.isStructuredReport(series.seriesSOPClassUID) {
-            // In the portal's own temporary folder, not a /tmp folder shared by every user.
-            let path = FileManager.default.confirmDirectory(atPath: (WebPortalConnection.tmpDirPath() as NSString).appendingPathComponent("dicomsr_osirix"))
-            let htmlpath = try objcAppendingPathComponent(path as NSString?, (objcString((objcSet(series, "images").anyObject() as AnyObject?)?.value(forKey: "completePath"))?.lastPathComponent as NSString?).flatMap { try objcAppendingPathExtension($0, "xml") } as String?).map { $0 as String } ?? ""
-            // (never nil: -confirmDirectoryAtPath: returns the path it was given)
-
-            if !FileManager.default.fileExists(atPath: htmlpath) {
-                let aTask = Process()
-                aTask.environment = ["DCMDICTPATH": ((Bundle.main.resourcePath ?? "") as NSString).appendingPathComponent("dicom.dic")]
-                aTask.launchPath = ((Bundle.main.resourcePath ?? "") as NSString).appendingPathComponent("dsr2html")
-                aTask.arguments = objcArrayOfStrings(["+X1", "--unknown-relationship", "--ignore-constraints", "--ignore-item-errors", "--skip-invalid-items", objcString((objcSet(series, "images").anyObject() as AnyObject?)?.value(forKey: "completePath")), htmlpath as NSString])
-                var taskError: NSError? = nil
-                if HorosRunTaskUntilExit(aTask, 60, &taskError) == false {
-                    NSLog("****** dsr2html failed: %@", objcArg(taskError?.localizedDescription))
-                }
-            }
-
-            let pdfpath = (try objcAppendingPathExtension(htmlpath as NSString, "pdf") as String?) ?? ""
-
-
-            if FileManager.default.fileExists(atPath: pdfpath) == false,
-               case .failure(let error)? = DecompressService.shared?.updateReportPDF(atPath: htmlpath, timeout: 10) {
-                NSLog("****** Decompress pdfFromURL failed: %@", "\(error)")
-            }
-
-            response.data = NSData(contentsOfFile: pdfpath) as Data?
+        response.data = PortalSeriesDocuments.joined(documents) {
+            String(format: NSLocalizedString("Document %d of this series could not be opened.", comment: "web portal: the text of the page that stands, in the PDF of a series of documents, for one that cannot be read (%d is its position, from 1)"), $0)
         }
     }
 
-
     @objc(processZip)
     public func processZip() {
+        guard PortalPermissions(of: self.user).downloadsArchives else { return self.refuse("download DICOM files") }
         let response = self.response!
         let user = self.user
         let images = NSMutableArray()
@@ -3002,7 +2574,16 @@ extension WebPortalConnection {
             return
         }
 
-        if user?.encryptedZIP?.boolValue ?? false {
+        var password: String?
+        if let user, user.encryptedZIP?.boolValue ?? false {
+            switch WebPortalEncryptedArchive.answer(to: self.parameters as? [String: Any], account: user.objectID.uriRepresentation().absoluteString) {
+            case .archive(let shown): password = shown
+            case .page(let page):
+                response.mimeType = "text/html; charset=utf-8"
+                for (name, value) in WebPortalEncryptedArchive.pageHeaders { response.mutableHTTPHeaders[name] = value }
+                response.setDataWith(page)
+                return
+            }
             self.portal?.updateLogEntry(forStudy: study, withMessage: "Download encrypted DICOM ZIP", forUser: self.user?.name, ip: self.peerAddress)
         } else {
             self.portal?.updateLogEntry(forStudy: study, withMessage: "Download DICOM ZIP", forUser: self.user?.name, ip: self.peerAddress)
@@ -3011,11 +2592,9 @@ extension WebPortalConnection {
         do {
             try HorosObjCException.throwing(WebPortalPageError.raised) {
                 // The portal's own temporary folder: in /tmp, named after the study,
-                // another user could put the folder or the archive in place.
-                var srcFolder: NSString? = WebPortalConnection.tmpDirPath() as NSString
+                // another user could put the archive in place.
                 var destFile: NSString? = WebPortalConnection.tmpDirPath() as NSString
 
-                srcFolder = objcAppendingPathComponent(srcFolder, objcFilenameString((images.lastObject as AnyObject?)?.value(forKeyPath: "series.study.name")))
                 destFile = objcAppendingPathComponent(destFile, objcFilenameString((images.lastObject as AnyObject?)?.value(forKeyPath: "series.study.name")))
                 destFile = destFile?.appendingFormat("-%d", uniqueInc.wrappingAdd(1, ordering: .sequentiallyConsistent).oldValue) as NSString?
 
@@ -3024,32 +2603,13 @@ extension WebPortalConnection {
                 let archiveFormat = WebPortalArchiveFormat.format(forRequestedPath: self.requestedPath, parameters: self.parameters as? [String: Any], clientIsMacOS: self.requestIsMacOS())
                 destFile = try objcAppendingPathExtension(destFile, archiveFormat.pathExtension)
 
-                if let srcFolder = srcFolder {
-                    try? FileManager.default.removeItem(atPath: srcFolder as String)
-                }
-                if let destFile = destFile {
-                    try? FileManager.default.removeItem(atPath: destFile as String)
-                }
-
-                FileManager.default.confirmDirectory(atPath: srcFolder as String?)
-
-    //                [self.portal.dicomDatabase.managedObjectContext unlock];
-                BrowserController.encryptFiles(images.value(forKey: "completePath") as? [Any], inZIPFile: destFile as String?, password: (user?.encryptedZIP?.boolValue ?? false) ? user?.password : nil)
-    //                [self.portal.dicomDatabase.managedObjectContext lock];
-
-                response.data = destFile.flatMap { NSData(contentsOfFile: $0 as String) } as Data?
+                guard let archive = self.archivedFiles(of: images, at: destFile, password: password) else { return }
+                response.data = archive
 
                 // This route sent no content type and no file name at all, so a client
                 // had to guess both from the URL.
                 response.mimeType = archiveFormat.mimeType
                 response.mutableHTTPHeaders.setObject(archiveFormat.contentDisposition(forStudyName: (images.lastObject as AnyObject?)?.value(forKeyPath: "series.study.name") as? String), forKey: "Content-Disposition" as NSString)
-
-                if let srcFolder = srcFolder {
-                    try? FileManager.default.removeItem(atPath: srcFolder as String)
-                }
-                if let destFile = destFile {
-                    try? FileManager.default.removeItem(atPath: destFile as String)
-                }
             }
         } catch {
             let e = WebPortalPageError.exception(for: error)
@@ -3139,24 +2699,12 @@ extension WebPortalConnection {
             return
         }
 
-        var curWW: Float = 0
-        var curWL: Float = 0
+        if let dicomImage { SelectionMovieExport.applyKeptWindow(dcmPix, of: dicomImage) }
 
-        if dicomImage?.series?.windowWidth != nil {
-            curWW = dicomImage?.series?.windowWidth?.floatValue ?? 0
-            curWL = dicomImage?.series?.windowLevel?.floatValue ?? 0
-        }
-
-        if curWW != 0 {
-            dcmPix.checkImageAvailble(curWW, curWL)
-        } else {
-            dcmPix.checkImageAvailble(dcmPix.savedWW, dcmPix.savedWL)
-        }
-
-        var image = dcmPix.image()
+        var image = dcmPix.deliveredImage()
 
         var size = image?.size ?? .zero
-        self.getWidth(&size.width, height: &size.height, fromImagesArray: objcArrayWithObject(dicomImage))
+        self.getWidth(&size.width, height: &size.height, fromImagesArray: objcArrayWithObject(dicomImage), pixelRatio: dcmPix.pixelRatio)
         if size != (image?.size ?? .zero) {
             image = image?.imageByScalingProportionally(toSize: size)
         }
@@ -3216,6 +2764,7 @@ extension WebPortalConnection {
         }
 
         response.data = try self.movieData(for: series, fileURL: self.requestedPath as NSString?)
+        if response.data != nil { response.mimeType = portalMovieContentType }
 
         //if (data == nil || [data length] == 0)
         //    NSLog( @"****** movie data == nil");
@@ -3234,7 +2783,7 @@ extension WebPortalConnection {
     }
 
     /// [parameters objectForKey:key], typed NSString* as the former code typed it.
-    private func stringParameter(_ key: String) -> NSString? {
+    func stringParameter(_ key: String) -> NSString? {
         return objcString(self.parameter(key))
     }
 }
@@ -3244,12 +2793,6 @@ extension WebPortalConnection {
 extension WebPortal {
     fileprivate func webPortalDataNewUser(withEmail email: NSString?) -> AnyObject? {
         return self.newUser(withEmail: email as String?)
-    }
-}
-
-extension WebPortalDatabase {
-    fileprivate func webPortalDataNewUser() -> NSObject? {
-        return self.newUser()
     }
 }
 
@@ -3287,11 +2830,6 @@ private func objcNumberOrNil(_ object: Any?) -> NSNumber? {
 /// [object intValue], 0 for nil.
 private func objcIntValue(_ object: Any?) -> Int32 {
     return objcString(object)?.intValue ?? 0
-}
-
-/// [object integerValue], 0 for nil.
-private func objcIntegerValue(_ object: Any?) -> Int {
-    return objcString(object)?.integerValue ?? 0
 }
 
 /// [a isEqualToString:b], NO when a is nil.
@@ -3333,6 +2871,16 @@ private func objcArg(_ object: Any?) -> CVarArg {
     return Int(0)
 }
 
+/// objcArg of outside text put in an error or a message, which the pages show
+/// as the HTML it is: the markup is the application's, never the text's.
+func objcHTML(_ object: Any?) -> CVarArg {
+    return objcArg(objcHTMLString(object))
+}
+
+func objcHTMLString(_ object: Any?) -> String? {
+    return object.map { (String(describing: $0) as NSString).xmlEscapedString() as String }
+}
+
 /// [NSDictionary dictionaryWithObjectsAndKeys:…]: the list ends at the first nil.
 private func objcDictionary(_ pairs: [(Any?, String)]) -> NSDictionary {
     return objcMutableDictionary(pairs).copy() as! NSDictionary
@@ -3347,32 +2895,10 @@ private func objcMutableDictionary(_ pairs: [(Any?, String)]) -> NSMutableDictio
     return dictionary
 }
 
-/// [NSDictionary dictionaryWithObject:object forKey:key] (or NSMutableDictionary),
-/// which raises for nil.
-private func objcDictionaryWithObject(_ cls: NSDictionary.Type, _ object: Any?, forKey key: String) -> NSDictionary? {
-    let factory = NSSelectorFromString("dictionaryWithObject:forKey:")
-    return (cls as AnyObject).perform(factory, with: object, with: key)?.takeUnretainedValue() as? NSDictionary
-}
-
 /// [BrowserController replaceNotAdmitted:name], which edits a mutable string in
 /// place; the imported String parameter would hand it a copy.
 private func objcReplaceNotAdmitted(_ name: NSMutableString) {
     _ = (BrowserController.self as AnyObject).perform(NSSelectorFromString("replaceNotAdmitted:"), with: name)
-}
-
-/// A property set with the object as it came (the former code assigned the
-/// request's `id` values to NSString properties without looking at them).
-private func objcSetProperty(_ object: NSObject, _ setter: String, _ value: Any?) {
-    _ = object.perform(NSSelectorFromString(setter), with: value)
-}
-
-/// [NSEntityDescription insertNewObjectForEntityForName:name inManagedObjectContext:context],
-/// whose exception for a nil context is thrown.
-private func objcInsertNewObject(_ name: String, _ context: NSManagedObjectContext?) throws -> NSManagedObject {
-    guard let context = context else {
-        throw WebPortalPageError.invalidArgument("+entityForName: nil is not a legal NSPersistentStoreCoordinator for searching for entity name '\(name)'")
-    }
-    return NSEntityDescription.insertNewObject(forEntityName: name, into: context)
 }
 
 /// [NSArray arrayWithObject:object], which raises for nil.
@@ -3403,18 +2929,6 @@ private func objcSetObject(_ dictionary: NSMutableDictionary?, _ object: Any?, f
 /// [array addObject:object], which raised for nil: that failure is thrown.
 private func objcAddObject(_ array: NSMutableArray, _ object: Any?) throws {
     if let object { array.add(object) } else { throw WebPortalPageError.invalidArgument("*** -[__NSArrayM insertObject:atIndex:]: object cannot be nil") }
-}
-
-/// [string appendString:other], which raised for nil: that failure is thrown.
-private func objcAppend(_ string: NSMutableString, _ other: NSString?) throws {
-    if let other { string.append(other as String) } else { throw WebPortalPageError.invalidArgument("*** -[NSMutableString appendString:]: nil argument") }
-}
-
-
-/// [[object copy] autorelease]
-private func objcCopy(_ object: Any?) -> Any? {
-    guard let object = object as AnyObject? as? NSObject else { return nil }
-    return object.copy()
 }
 
 /// [base stringByAppendingString:other], nil when base is nil.
@@ -3454,17 +2968,6 @@ private func objcXMLAttribute(_ name: String, _ value: Any?) -> XMLNode {
     return (XMLNode.self as AnyObject).perform(factory, with: name, with: value).takeUnretainedValue() as! XMLNode
 }
 
-/// [object validateX:&value error:&err]: NO sets err.
-private func objcValidate(_ validation: () throws -> Void, _ err: inout NSError?) -> Bool {
-    do {
-        try validation()
-        return true
-    } catch {
-        err = error as NSError
-        return false
-    }
-}
-
 // A method passed where its result was meant (image.sopInstanceUID for
 // image.sopInstanceUID()) would convert to Any silently; these make it an error.
 @available(*, unavailable) private func objcArg<R>(_ method: () -> R) -> CVarArg { fatalError() }
@@ -3473,7 +2976,6 @@ private func objcValidate(_ validation: () throws -> Void, _ err: inout NSError?
 @available(*, unavailable) private func objcIntValue<R>(_ method: () -> R) -> Int32 { fatalError() }
 @available(*, unavailable) private func objcSetObject<R>(_ dictionary: NSMutableDictionary?, _ method: () -> R, forKey key: Any?) { fatalError() }
 @available(*, unavailable) private func objcAddObject<R>(_ array: NSMutableArray, _ method: () -> R) { fatalError() }
-@available(*, unavailable) private func objcSetProperty<R>(_ object: NSObject, _ setter: String, _ method: () -> R) { fatalError() }
 
 /// +[QuicktimeExport CVPixelBufferFromNSImage:], by its selector: a buffer at +1,
 /// which the former code released with CVPixelBufferRelease.

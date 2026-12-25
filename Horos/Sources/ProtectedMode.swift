@@ -24,10 +24,13 @@ import Synchronization
 /// window exists the plugins have already been loaded.
 ///
 /// In this mode no plugin is loaded, no image is shown, and the DICOM
-/// listeners, auto-routing, automatic cleaning, the Web Portal, the XML-RPC
+/// listeners, the automatic import of the incoming folder, the restart of
+/// Auto-Query, auto-routing, automatic cleaning, the Web Portal, the XML-RPC
 /// server, Bonjour publishing, automatic update checks and window restoration
 /// stay off. Each of those start points asks `isActive`. Nothing here writes a
-/// saved preference: the next normal start behaves as it always did.
+/// saved preference: the next normal start behaves as it always did, and
+/// imports what waits in the incoming folder, which quitting leaves in place.
+/// An import the user asks for still runs.
 @objc(HorosProtectedMode)
 public final class ProtectedMode: NSObject {
 
@@ -69,7 +72,7 @@ public final class ProtectedMode: NSObject {
         var arguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
         arguments[ignoreSavedStateKey] = "YES"
         defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
-        NSLog("WARNING ---- Protected Mode Activated: no plugins, no images, no DICOM listener, auto-routing, automatic cleaning, Web Portal, XML-RPC server, Bonjour publishing, automatic update checks or window restoration")
+        NSLog("WARNING ---- Protected Mode Activated: no plugins, no images, no DICOM listener, automatic import of incoming files, Auto-Query, auto-routing, automatic cleaning, Web Portal, XML-RPC server, Bonjour publishing, automatic update checks or window restoration")
     }
 
     /// Turns the mode on for a launch that found the note of a plugin that
@@ -99,8 +102,8 @@ public final class ProtectedMode: NSObject {
     /// The sentence of the alert shown when the browser opens in this mode.
     @objc public static var alertMessage: String {
         guard startedAfterPluginFailure.withLock({ $0 }) else {
-            return NSLocalizedString("IsiX DICOM Viewer is running in Protected Mode: no images are displayed, so you can delete a study that makes it close by itself.\n\nOff for this session: plugins, the DICOM listener (with and without TLS), auto-routing, automatic cleaning, the Web Portal, the XML-RPC server, Bonjour sharing, automatic update checks and window restoration. Your saved preferences are not changed.\n\nTo leave Protected Mode, quit IsiX DICOM Viewer and open it again without holding Shift and Option.", comment: "Protected Mode alert")
+            return NSLocalizedString("IsiX DICOM Viewer is running in Protected Mode: no images are displayed, so you can delete a study that makes it close by itself.\n\nOff for this session: plugins, the DICOM listener (with and without TLS), the automatic import of incoming files, Auto-Query, auto-routing, automatic cleaning, the Web Portal, the XML-RPC server, Bonjour sharing, automatic update checks and window restoration. Your saved preferences are not changed.\n\nTo leave Protected Mode, quit IsiX DICOM Viewer and open it again without holding Shift and Option.", comment: "Protected Mode alert")
         }
-        return NSLocalizedString("IsiX DICOM Viewer is running in Protected Mode because the previous run stopped while loading a plugin: no plugin is loaded and no images are displayed.\n\nOff for this session: plugins, the DICOM listener (with and without TLS), auto-routing, automatic cleaning, the Web Portal, the XML-RPC server, Bonjour sharing, automatic update checks and window restoration. Your saved preferences are not changed.\n\nTo leave Protected Mode, quit IsiX DICOM Viewer and open it again.", comment: "Protected Mode alert after a plugin stopped the previous launch")
+        return NSLocalizedString("IsiX DICOM Viewer is running in Protected Mode because the previous run stopped while loading a plugin: no plugin is loaded and no images are displayed.\n\nOff for this session: plugins, the DICOM listener (with and without TLS), the automatic import of incoming files, Auto-Query, auto-routing, automatic cleaning, the Web Portal, the XML-RPC server, Bonjour sharing, automatic update checks and window restoration. Your saved preferences are not changed.\n\nTo leave Protected Mode, quit IsiX DICOM Viewer and open it again.", comment: "Protected Mode alert after a plugin stopped the previous launch")
     }
 }

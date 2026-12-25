@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXImaging
 import IsiXPreferences
 import IsiXROI
 
@@ -99,8 +100,9 @@ extension DCMPix {
     /// The values of the pixels inside `roi`, malloc'd (the caller frees them),
     /// their number in `numberOfValues` and, if asked, their (x, y) in
     /// `locations` (malloc'd too). The image measured is the one measurements
-    /// use (-computefImageForMeasurement), or the 8-bit ARGB one for a colour
-    /// image or a thick slab VR; an ARGB pixel counts as the mean of its colours.
+    /// use (-computefImageForMeasurement), the image itself under a volume
+    /// rendered slab, or the 8-bit ARGB one for a colour image; an ARGB pixel
+    /// counts as the mean of its colours.
     @objc(getROIValue:::)
     public dynamic func getROIValue(_ numberOfValues: UnsafeMutablePointer<Int>?, _ roi: ROI?,
                             _ locations: UnsafeMutablePointer<UnsafeMutablePointer<Float>?>?) -> UnsafeMutablePointer<Float>! {
@@ -112,21 +114,23 @@ extension DCMPix {
 
         var count = 0
         var values: UnsafeMutablePointer<Float>?
-        var isRGBImage = isRGB
+        let isRGBImage = isRGB
         var computed: UnsafeMutablePointer<Float>?
         var withoutPoints = false
 
         // The ROI and its points are sent as messages, which a plugin's may not answer.
         HorosObjCException.logged("-[DCMPix getROIValue:::]", stack: true) {
-            if self.thickSlabVRActivated() {
-                isRGBImage = true
+            guard let roi else { return }
+            if isRGBImage {
+                computed = UnsafeMutableRawPointer(self.baseAddr).map { $0.assumingMemoryBound(to: Float.self) }
+            } else if (4...5).contains(self.stackMode) {
+                // A volume rendered slab is a picture: its colours follow the
+                // window and the CLUT and are no values of the series. The
+                // image shown is measured, as the value under the mouse is read.
+                computed = self.fImage
             } else {
                 computed = self.computefImageForMeasurement()
             }
-            if isRGBImage {
-                computed = UnsafeMutableRawPointer(self.baseAddr).map { $0.assumingMemoryBound(to: Float.self) }
-            }
-            guard let roi else { return }
             let width = self.horos_width, height = self.horos_height
 
             if roi.type == .tPlain {
@@ -223,10 +227,28 @@ extension DCMPix {
     /// -getPixelValueX:Y: reads them (zero off the image), malloc'd.
     @objc(getLineROIValue::)
     public dynamic func getLineROIValue(_ numberOfValues: UnsafeMutablePointer<Int>?, _ roi: ROI?) -> UnsafeMutablePointer<Float>! {
+        checkLoad()
+        let width = horos_width, height = horos_height
+        let line = DCMPix.linePixels(of: roi)
+        var count = 0
+        let values = malloc(line.x.count * MemoryLayout<Float>.size)?.assumingMemoryBound(to: Float.self)
+        if let values {
+            let samples = slabSamples()
+            for i in line.x.indices {
+                let x = line.x[i], y = line.y[i]
+                values[count] = y >= 0 && y < height && x >= 0 && x < width
+                    ? samples?.value(at: x + y * width, isRGB: horos_isRGB) ?? 0 : 0
+                count += 1
+            }
+        }
+        numberOfValues?.pointee = count
+        return values
+    }
+
+    /// The pixels of a line ROI, from its first point to its second.
+    private static func linePixels(of roi: ROI?) -> (x: [Int], y: [Int]) {
         let roi = roiMessages(roi)
         let points = roi?.points ?? NSMutableArray()
-        checkLoad()
-
         // A ROI's points: the first two make the line (an NSRangeException with fewer, as before).
         var floats: [(Float, Float)] = [(0, 0), (0, 0)]
         if roi != nil {
@@ -235,20 +257,8 @@ extension DCMPix {
                 floats[k] = (point.x, point.y)
             }
         }
-        let width = horos_width, height = horos_height
-        let line = ROILineRaster.pixels(fromX: ROIRasterConversion.int32(Double(floats[0].0)), y: ROIRasterConversion.int32(Double(floats[0].1)),
-                                        toX: ROIRasterConversion.int32(Double(floats[1].0)), y: ROIRasterConversion.int32(Double(floats[1].1)))
-        var count = 0
-        let values = malloc(line.x.count * MemoryLayout<Float>.size)?.assumingMemoryBound(to: Float.self)
-        if let values {
-            for i in line.x.indices {
-                let x = line.x[i], y = line.y[i]
-                values[count] = y >= 0 && y < height && x >= 0 && x < width ? getPixelValueX(x, y: y) : 0
-                count += 1
-            }
-        }
-        numberOfValues?.pointee = count
-        return values
+        return ROILineRaster.pixels(fromX: ROIRasterConversion.int32(Double(floats[0].0)), y: ROIRasterConversion.int32(Double(floats[0].1)),
+                                    toX: ROIRasterConversion.int32(Double(floats[1].0)), y: ROIRasterConversion.int32(Double(floats[1].1)))
     }
 
     /// Whether the image point `pt` is inside `roi`: a painted pixel of a
@@ -281,6 +291,15 @@ extension DCMPix {
                                               y: Float(ROIRasterConversion.long(Double(pt.y))))
     }
 
+    /// The decimals of a single value of the image, a point ROI's or the one
+    /// under the mouse, when the image has only small values; nil when the
+    /// usual ones serve. The range of the whole image decides: a value near
+    /// zero says nothing of the scale of the others.
+    final var valueDecimals: Int? {
+        let level = Double(fullwl), half = Double(fullww) / 2
+        return MeasuredValueFormat.decimals(minimum: level - half, maximum: level + half)
+    }
+
     /// The calcium scoring cofactor of a brush ROI (zero for another kind).
     @objc(calciumCofactorForROI:threshold:)
     public dynamic func calciumCofactor(for roi: ROI?, threshold: Int32) -> Int32 {
@@ -289,6 +308,22 @@ extension DCMPix {
         guard let image = horos_fImage else { return 1 }
         return ROIBrushRaster.calciumCofactor(DCMPix.texture(roi), image: image, imageWidth: horos_width, imageHeight: horos_height,
                                               isRGB: isRGB, threshold: threshold)
+    }
+
+    /// The original rasterizer supplies the coordinates for every ROI shape.
+    /// Its Float values are for the display plane and may have lost precision.
+    final func quantitativeStatistics(for roi: ROI?, higherMoments: Bool = false) -> QuantitativeStatistics? {
+        // An image not read yet does not know what its file maps.
+        checkLoad()
+        guard let quantitativePlane else { return nil }
+        var count = 0
+        var locations: UnsafeMutablePointer<Float>?
+        let values = getROIValue(&count, roi, &locations)
+        defer { free(values); free(locations) }
+        return quantitativePlane.statistics(count: count, higherMoments: higherMoments) { i in
+            guard let locations else { return (-1, -1) }
+            return (Int(locations[i * 2]), Int(locations[i * 2 + 1]))
+        }
     }
 
     @objc(computeROI::::::)
@@ -311,6 +346,19 @@ extension DCMPix {
             kurtosis?.pointee = 0
             skewness = nil
             kurtosis = nil
+        }
+
+        if let measured = quantitativeStatistics(for: roi, higherMoments: skewness != nil || kurtosis != nil) {
+            dev?.pointee = Float(measured.deviation)
+            max?.pointee = Float(measured.maximum)
+            min?.pointee = Float(measured.minimum)
+            total?.pointee = Float(measured.total)
+            mean?.pointee = Float(measured.mean)
+            kurtosis?.pointee = Float(measured.kurtosis)
+            skewness?.pointee = Float(measured.skewness)
+            roiMessages(roi)?.median = measured.median
+            if let actual = (roi as AnyObject?) as? ROI { actual.quantitativeResult = measured }
+            return
         }
 
         var count = 0
@@ -348,5 +396,76 @@ extension DCMPix {
     @objc(kurtosis:length:mean:)
     public static dynamic func kurtosis(_ data: UnsafeMutablePointer<Float>?, length: Int, mean: Double) -> Double {
         ROIPixelStatistics.kurtosis(of: ROIPixelSamples(values: data.map { UnsafePointer($0) }, count: length), mean: mean)
+    }
+}
+
+/// The samples a ROI covers on an image, as its label measures them: the
+/// values the file maps the pixels to, where it does, or those of its floating
+/// point pixels without the padding, and otherwise the pixels, as getROIValue
+/// and getLineROIValue give them. Those two answer the pixels in every case, as
+/// the plugins of the former SDK expect.
+struct ROIMeasuredSamples {
+    /// One for each pixel of the ROI, in its order; NaN where the file gives none.
+    var values: [Float]
+    /// The column and the row of each, when asked for.
+    var locations: [Float] = []
+    /// What the values are of; nil for the pixels.
+    var quantitative: QuantitativeSamples?
+
+    /// The values, without the pixels that have none.
+    var measured: [Float] { quantitative == nil ? values : values.filter { !$0.isNaN } }
+}
+
+extension DCMPix {
+    final func measuredSamples(_ roi: ROI?, located: Bool = false) -> ROIMeasuredSamples {
+        checkLoad()
+        let plane = quantitativePlane
+        var count = 0
+        var locations: UnsafeMutablePointer<Float>?
+        let values = plane != nil || located ? getROIValue(&count, roi, &locations) : getROIValue(&count, roi, nil)
+        defer { free(values); free(locations) }
+        let places = Array(UnsafeBufferPointer(start: locations, count: locations == nil ? 0 : 2 * count))
+        guard let plane else {
+            return ROIMeasuredSamples(values: Array(UnsafeBufferPointer(start: values, count: values == nil ? 0 : count)), locations: places)
+        }
+        let mapped = plane.samples(count: count) { i in
+            2 * i + 1 < places.count ? (Int(places[2 * i]), Int(places[2 * i + 1])) : (-1, -1)
+        }
+        return ROIMeasuredSamples(values: mapped.values.map { Float($0) }, locations: places, quantitative: mapped)
+    }
+
+    /// The samples along a line ROI, from its first point to its second.
+    final func measuredProfile(_ roi: ROI?) -> ROIMeasuredSamples {
+        checkLoad()
+        guard let quantitativePlane else {
+            var count = 0
+            let values = getLineROIValue(&count, roi)
+            defer { free(values) }
+            return ROIMeasuredSamples(values: Array(UnsafeBufferPointer(start: values, count: values == nil ? 0 : count)))
+        }
+        let line = DCMPix.linePixels(of: roi)
+        let mapped = quantitativePlane.samples(count: line.x.count) { (line.x[$0], line.y[$0]) }
+        return ROIMeasuredSamples(values: mapped.values.map { Float($0) }, quantitative: mapped)
+    }
+}
+
+/// A ROI measured on this image and left as it was. computeROI writes on the
+/// ROI the median and the mapped values it finds, as the plugins of the former
+/// SDK expect: on another image than the one shown, its label would mix them
+/// with the mean and the range of the one shown.
+extension DCMPix {
+    /// The values the file maps the pixels to, where it does, or the pixels'.
+    enum ROIMeasured {
+        case mapped(QuantitativeStatistics), pixels(ROIPixelStatistics)
+    }
+
+    /// The statistics computeROI gives, without the higher moments.
+    final func measured(_ roi: ROI?) -> ROIMeasured {
+        if let mapped = quantitativeStatistics(for: roi) { return .mapped(mapped) }
+        var count = 0
+        let values = getROIValue(&count, roi, nil)
+        defer { free(values) }
+        return .pixels(ROIPixelStatistics(samples: ROIPixelSamples(values: values.map { UnsafePointer($0) }, count: count),
+                                          deviation: true, higherMoments: false))
     }
 }

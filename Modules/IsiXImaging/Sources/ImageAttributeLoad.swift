@@ -147,6 +147,9 @@ public final class ImageAttributeLoad: NSObject {
         get { attributes.acquisition.positionerSecondaryAngle }
         set { attributes.acquisition.positionerSecondaryAngle = newValue }
     }
+    public var frameOffsetSeconds: Double? { attributes.acquisition.frameOffsetSeconds }
+    public var radiographicField: RadiographicField? { attributes.acquisition.radiographicField }
+    public var patientOrientation: String? { attributes.acquisition.patientOrientation }
     @objc public var cineRate: Float {
         get { attributes.acquisition.cineRate }
         set { attributes.acquisition.cineRate = newValue }
@@ -204,6 +207,7 @@ public final class ImageAttributeLoad: NSObject {
         get { attributes.geometry.estimatedRadiographicMagnificationFactor }
         set { attributes.geometry.estimatedRadiographicMagnificationFactor = newValue }
     }
+    public var scaleSource: ImageScaleSource { attributes.geometry.scaleSource }
     @objc public var pixelSpacingFromUltrasoundRegions: Bool {
         get { attributes.geometry.pixelSpacingFromUltrasoundRegions }
         set { attributes.geometry.pixelSpacingFromUltrasoundRegions = newValue }
@@ -271,6 +275,8 @@ public final class ImageAttributeLoad: NSObject {
         get { attributes.storedWindow.width }
         set { attributes.storedWindow.width = newValue }
     }
+    /// The window this read found is the centre and the width of a sigmoid.
+    public var storedWindowIsSigmoid: Bool { attributes.storedWindow.isSigmoid }
 
     // MARK: - shutter and ultrasound regions
 
@@ -347,6 +353,8 @@ public final class ImageAttributeLoad: NSObject {
     }
 
     // MARK: - SUV
+
+    public var suvParameters: SUVParameters { attributes.suv }
 
     @objc public var patientsWeight: Float {
         get { attributes.suv.patientsWeight }

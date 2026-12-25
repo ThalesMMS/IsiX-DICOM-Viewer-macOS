@@ -7,7 +7,7 @@ loop, always with the whole list accumulated so far. For N studies the first fil
 was indexed N times, the second N-1, and so on: N(N+1)/2 additions, each one
 rereading a file already indexed (`rereadExistingItems:YES`).
 
-The shipped method, StudyReports.convertSelectionToDICOMPDF (StudyReports.swift),
+The shipped method, StudyReports.convertToDICOMPDF (StudyReports.swift),
 to which the browser's action forwards, is compiled here with xcrun swiftc (with
 the guards of HorosObjCException, and studies that raise
 from Objective-C) over four studies, one of whose reports cannot be converted:
@@ -52,7 +52,7 @@ def member(text, signature):
             return text[begin:at] + '\n'
 
 
-method = member(source, 'func convertSelectionToDICOMPDF()')
+method = member(source, 'func convertToDICOMPDF(sender: Any?)')
 helpers = member(source, 'private static func study(of item: Any?)') + member(source, 'private func reportError(')
 attempt = objc_exception_guards.between('BrowserObjC')
 
@@ -63,7 +63,7 @@ header = r'''
 @interface DicomStudy : NSObject
 @property(copy) NSString *name;
 @property BOOL failing;
-- (void)saveReportAsDicomAtPath:(NSString*)path;
+- (void)saveReportAsDicomAtPath:(NSString*)path NS_SWIFT_NAME(save(atPath:));
 @end
 '''
 
@@ -123,6 +123,14 @@ enum BrowserObjC {
 ATTEMPT
 }
 
+// The conversion that throws to Swift, over the study that raises from Objective-C.
+extension DicomStudy {
+    func writeReportAsDicom(atPath path: String?, fromItsSR: Bool) throws { save(atPath: path) }
+}
+enum StudyDocumentError {
+    static func raisingForObjectiveC<T>(_ conversion: () throws -> T) -> T { try! conversion() }
+}
+
 final class DicomSeries: NSObject {
     var study: DicomStudy!
 }
@@ -137,6 +145,11 @@ final class StudyReports {
     let browser = BrowserController()
     var toolbarUpdates = 0
     func updateToolbarIconSoon() { toolbarUpdates += 1 }
+    // No image window is in front: test-viewer-report-own-study.py has them.
+    func frontImageWindow(for sender: Any?) -> (study: DicomStudy?, viewer: AnyObject?)? { nil }
+    func reportDatabase(of study: DicomStudy?) -> Database? { nil }
+    // The database is this computer's: no document stands for another's.
+    func convertsItsSR(of study: DicomStudy?) -> Bool { false }
 HELPERS
 METHOD
 }
@@ -161,7 +174,7 @@ struct Main {
         let c = study("C", false)
         series.study = c
         browser.selection = [study("A", false), study("B", true), c, series, study("D", false)]
-        reports.convertSelectionToDICOMPDF()
+        reports.convertToDICOMPDF(sender: nil)
         if additions != 1 { print("FAIL: \(additions) additions for four studies, one expected"); failed += 1 }
         if indexed != 3 { print("FAIL: \(indexed) files indexed, the three that were written expected"); failed += 1 }
         if alerts != 1 || !(alerted.last?.contains("B") ?? false) {
@@ -172,7 +185,7 @@ struct Main {
         additions = 0; indexed = 0; alerts = 0
         alerted.removeAll()
         browser.selection = [study("E", true)]
-        reports.convertSelectionToDICOMPDF()
+        reports.convertToDICOMPDF(sender: nil)
         if additions != 0 || indexed != 0 { print("FAIL: \(additions) additions with nothing written"); failed += 1 }
         if alerts != 1 { print("FAIL: nothing was said about the only report, which failed"); failed += 1 }
         if reports.toolbarUpdates != 2 { print("FAIL: the report toolbar item is not updated after each conversion"); failed += 1 }

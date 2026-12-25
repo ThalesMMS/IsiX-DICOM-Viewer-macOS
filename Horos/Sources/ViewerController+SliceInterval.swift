@@ -62,6 +62,69 @@ fileprivate func origin(_ pix: DCMPix) -> [Double] {
     return [pix.originX, pix.originY, pix.originZ]
 }
 
+/// Read the preview and the submitted geometry with the same number format.
+@MainActor private struct SliceIntervalFields {
+    unowned let viewer: ViewerController
+    private let locale = Locale.current
+
+    private func value(_ text: String?) -> Float? {
+        text.flatMap { CalibrationNumber.parse($0, locale: locale) }
+    }
+
+    private var vectors: [Float?] {
+        (0..<6).map { value(viewer.horos_customVectors?.cell(withTag: $0)?.stringValue) }
+    }
+
+    func updateNormal() {
+        let orientation = SliceIntervalCorrection.Sheet.unitOrientation(vectors.compactMap { $0 })
+        for i in 6..<9 { viewer.horos_customVectors?.cell(withTag: i)?.doubleValue = orientation?[i] ?? 0 }
+    }
+
+    func geometry(sliceCount: Int) -> SliceIntervalCorrection.Sheet? {
+        SliceIntervalCorrection.Sheet(interval: value(viewer.horos_customInterval?.stringValue),
+                                      spacingX: value(viewer.horos_customXSpacing?.stringValue),
+                                      spacingY: value(viewer.horos_customYSpacing?.stringValue),
+                                      vectors: vectors,
+                                      origin: (0..<3).map { value(viewer.horos_customOrigin?.cell(withTag: $0)?.stringValue) },
+                                      sliceCount: sliceCount)
+    }
+
+    /// Gives the slices of every time point, `stacks`, the submitted geometry.
+    func apply(_ typed: SliceIntervalCorrection.Sheet, to stacks: [[DCMPix]]) {
+        let spacing = ViewerTypedSpacing(viewer: viewer), calibration = spacing.apply(typed, to: stacks)
+        var v = typed.orientation
+        for (pix, typedOrigin) in zip(stacks.joined(), typed.origins(sliceCounts: stacks.map(\.count)).joined()) {
+            var o = typedOrigin
+            pix.sliceInterval = Double(typed.interval)
+            pix.pixelRatio = typed.pixelRatio
+            pix.setOrientation(&v)
+            pix.setOriginDouble(&o)
+            pix.computeSliceLocation()
+        }
+
+        // A negative step is intentional. Leave the slices and their files
+        // in place until a reconstruction actually needs ascending order.
+        let orientation = SliceStackOrientation(axis: typed.axis, component: Double(v[6 + typed.axis]))
+        select(orientation, hasInterval: typed.interval != 0)
+        if viewer.horos_originalOrientation == -1 { viewer.horos_originalOrientation = orientation.tool.rawValue }
+        viewer.horos_titledGantry = false
+        viewer.horos_titledGantryDegrees = 0
+        ViewerStackArrangement(viewer: viewer).recordManualPositions()
+        ViewerThickSlab(viewer: viewer, preferences: viewer.sessionGraph.preferences).imagesMoved()
+        if let imageView = viewer.horos_imageView { imageView.setIndex(imageView.curImage) }
+        spacing.announce(calibration)
+    }
+
+    /// The stack's orientation, in the viewer and in its orientation buttons.
+    func select(_ orientation: SliceStackOrientation, hasInterval: Bool) {
+        viewer.horos_orientationVector = orientation.rawValue
+        let tool = orientation.tool.rawValue
+        viewer.horos_orientationMatrix?.selectCell(withTag: Int(tool))
+        if hasInterval { viewer.horos_orientationMatrix?.isEnabled = true }
+        viewer.horos_currentOrientationTool = tool
+    }
+}
+
 public extension ViewerController {
 
     /// The series' orthogonal orientation from its first slice's normal:
@@ -167,11 +230,7 @@ public extension ViewerController {
                                                         origin1: origin(pixList[1]), origin2: origin(pixList[2]), firstOrigin: origin(first),
                                                         firstOriginIsDefined: first.isOriginDefined, spacingBetweenSlices: first.spacingBetweenSlices, flipNow: flipNow) {
                 if let orientation = correction.spacing.orientation {
-                    horos_orientationVector = orientation.rawValue
-                    let tool = orientation.tool.rawValue
-                    horos_orientationMatrix?.selectCell(withTag: Int(tool))
-                    if correction.spacing.interval != 0 { horos_orientationMatrix?.isEnabled = true }
-                    horos_currentOrientationTool = tool
+                    SliceIntervalFields(viewer: self).select(orientation, hasInterval: correction.spacing.interval != 0)
                 }
 
                 if horos_originalOrientation == -1, let orientation = SliceStackOrientation(rawValue: horos_orientationVector) {
@@ -194,10 +253,11 @@ public extension ViewerController {
 
                 let sameSize = pixList.allSatisfy({ $0.pheight == first.pheight && $0.pwidth == first.pwidth }), arrangement = ViewerStackArrangement(viewer: self)
                 let order = correction.stacksWithoutPosition ? nil : arrangement.order(of: pixList)
+                arrangement.recordDirection(order: order, correction: correction, sameSize: sameSize)
                 // Flip the data for 3D texture mapping, by the direction of the whole stack.
                 if flipNow && (order?.isDescending(stepInterval: correction.interval) ?? correction.reversesStack) {
                     if sameSize {
-                        reverseSeries(sliceInterval: correction.reversedSliceInterval)
+                        ViewerUndoQueue.keepingRedo(in: self) { reverseSeries(sliceInterval: correction.reversedSliceInterval) }
 
                         horos_subCtrlMaskID = pixList.count - horos_subCtrlMaskID - 1
 
@@ -214,14 +274,14 @@ public extension ViewerController {
             }
         }
 
-        _ = horos_blending?.computeInterval()
+        _ = horos_blending?.computeIntervalInOrderShown()
 
         return Float(horos_pixArray(Int(horos_curMovieIndex)).first?.sliceInterval ?? 0)
     }
 
     /// Reverses every movie frame: its volume buffer, the order of its slices,
-    /// files, ROIs and ROIs as read (the lists the viewer's ROI storage keeps, by slice),
-    /// and gives the slices `sliceInterval`.
+    /// files, ROIs and ROIs as read (the lists the viewer's ROI storage keeps, by slice)
+    /// with the states to undo, and gives the slices `sliceInterval`.
     private func reverseSeries(sliceInterval interval: Double) {
         for x in 0..<horos_movieCount {
             guard let pixList = horos_pixList(at: x), let first = pixList.firstObject as? DCMPix, let volume = first.fImage else { continue }
@@ -231,7 +291,7 @@ public extension ViewerController {
 
             for i in 0..<count {
                 let pix = pixList.object(at: i) as? DCMPix
-                pix?.fImage = volume + (count - 1 - i) * sliceFloats
+                pix?.relocatePixels(to: volume + (count - 1 - i) * sliceFloats)
                 pix?.sliceInterval = interval
             }
 
@@ -242,6 +302,7 @@ public extension ViewerController {
                     list.exchangeObject(at: i, withObjectAt: list.count - i - 1)
                 }
             }
+            ViewerStackArrangement(viewer: self).slicesMoved(frame: x, to: (0..<count).reversed())
         }
 
         for x in 0..<horos_movieCount {
@@ -333,10 +394,56 @@ public extension ViewerController {
         horos_nonVolumicDataWarningDisplayed = true
     }
 
-    /// -computeIntervalFlipNow: YES, unless it is already running.
+    internal func beginReconstructionOrderCheck() {
+        putSlicesInSpatialOrder()
+        ViewerStackArrangement(viewer: self).beginReconstruction()
+    }
+
+    /// An order chosen with Sort By gives way to the one along the normal,
+    /// for what takes the slices as a volume.
+    internal func putSlicesInSpatialOrder() {
+        if ViewerStackArrangement(viewer: self).hasChosenOrder { computeInterval() }
+    }
+
+    internal func reconstructionOrderWarning() -> String? {
+        ViewerStackArrangement(viewer: self).warning()
+    }
+
+    /// Only interactive launchers ask. Recalculating intervals or scrolling
+    /// in an open viewer never presents a modal. Dismissal stays in 2D.
+    internal func reviewReconstructionOrder(calibrating: Bool) -> Bool {
+        guard let reason = reconstructionOrderWarning() else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = NSLocalizedString("Uncertain slice order", comment: "")
+        alert.informativeText = reason + "\n\n" + NSLocalizedString("Reconstruction and measurements may be distorted.", comment: "")
+        alert.addButton(withTitle: NSLocalizedString("Review in 2D", comment: ""))
+        alert.addButton(withTitle: calibrating
+            ? NSLocalizedString("Set geometry…", comment: "")
+            : NSLocalizedString("Continue", comment: ""))
+        let source = horos_pixList(at: Int(horos_curMovieIndex))
+        guard alert.runModal() == .alertSecondButtonReturn, !horos_windowWillClose,
+              source === horos_pixList(at: Int(horos_curMovieIndex)) else { return false }
+        // An ambiguous order must not also invite interpolation of gaps.
+        if !calibrating { horos_nonVolumicDataWarningDisplayed = true }
+        return true
+    }
+
+    /// -computeIntervalFlipNow: YES, unless it is already running. Who asks
+    /// for it takes the slices, and those of the series fused with them, as a
+    /// volume: an order chosen with Sort By gives way.
     @objc(computeInterval)
     @discardableResult
     func computeInterval() -> Float {
+        guard !horos_computeInterval else { return 0 }
+        for viewer in [self, horos_blending].compactMap({ $0 }) { ViewerStackArrangement(viewer: viewer).forgetChosenOrder() }
+        return computeIntervalInOrderShown()
+    }
+
+    /// The same for the pictures of the series as it is shown, which every
+    /// wait for its load asks for: an order chosen with Sort By stays.
+    @discardableResult
+    internal func computeIntervalInOrderShown() -> Float {
         guard !horos_computeInterval else { return 0 }
         horos_computeInterval = true
         let interval = computeIntervalFlipNow(NSNumber(value: true))
@@ -368,16 +475,10 @@ public extension ViewerController {
     @objc(endThicknessInterval:)
     func endThicknessInterval(_ sender: Any!) {
         let tag = ViewerSender.tag(sender)
+        let stacks = tag == 0 ? [] : (0..<horos_movieCount).map { horos_pixArray($0) }
         var typed: SliceIntervalCorrection.Sheet?
         if tag != 0 {
-            let locale = Locale.current
-            func value(_ text: String?) -> Float? { text.flatMap { CalibrationNumber.parse($0, locale: locale) } }
-            typed = SliceIntervalCorrection.Sheet(interval: value(horos_customInterval?.stringValue),
-                                                  spacingX: value(horos_customXSpacing?.stringValue),
-                                                  spacingY: value(horos_customYSpacing?.stringValue),
-                                                  vectors: (0..<6).map { value(horos_customVectors?.cell(withTag: $0)?.stringValue) },
-                                                  origin: (0..<3).map { value(horos_customOrigin?.cell(withTag: $0)?.stringValue) },
-                                                  sliceCount: horos_pixList(at: Int(horos_curMovieIndex))?.count ?? 0)
+            typed = SliceIntervalFields(viewer: self).geometry(sliceCount: stacks.map(\.count).max() ?? 0)
             if typed == nil {
                 HorosAlertPanel.runCritical(title: NSLocalizedString("Error", comment: ""),
                                             message: NSLocalizedString("Enter finite numeric values. Pixel spacing must be positive, and the slice interval must be nonzero for a series with multiple images.", comment: ""),
@@ -391,24 +492,7 @@ public extension ViewerController {
         let intervalParent = sheet?.sheetParent
         sheet?.orderOut(sender)
 
-        if let typed {
-            let stacks = (0..<horos_movieCount).map { horos_pixArray($0) }
-            var v = typed.orientation
-            for (pix, typedOrigin) in zip(stacks.joined(), typed.origins(sliceCounts: stacks.map(\.count)).joined()) {
-                var o = typedOrigin
-                pix.sliceInterval = 0
-                pix.pixelSpacingX = Double(typed.spacingX)
-                pix.pixelSpacingY = Double(typed.spacingY)
-                pix.pixelRatio = typed.pixelRatio
-                pix.setOrientation(&v)
-                pix.setOrigin(&o)
-                pix.computeSliceLocation()
-            }
-
-            if let imageView = horos_imageView { imageView.setIndex(imageView.curImage) }
-
-            _ = computeInterval()
-        }
+        if let typed { SliceIntervalFields(viewer: self).apply(typed, to: stacks) }
 
         // The handler opens the 3D viewer that asked for the interval.
         if let sheet { intervalParent?.endSheet(sheet, returnCode: NSApplication.ModalResponse(rawValue: tag)) }
@@ -417,11 +501,7 @@ public extension ViewerController {
     /// The normal of the orientation typed in the slice interval sheet.
     @objc(updateZVector:)
     func updateZVector(_ sender: Any!) {
-        var v = [Float](repeating: 0, count: 9)
-        for i in 0..<9 { v[i] = horos_customVectors?.cell(withTag: i)?.floatValue ?? 0 }
-
-        let normal = SliceStack.normal(v)
-        for i in 6..<9 { horos_customVectors?.cell(withTag: i)?.floatValue = normal[i - 6] }
+        SliceIntervalFields(viewer: self).updateNormal()
     }
 
     /// The axial orientation in the slice interval sheet.

@@ -22,6 +22,8 @@
 
 @interface IsiXLegacyDCMCalendarDate (IsiXLegacyCoding)
 - (instancetype) initWithValue: (NSString*) v kind: (NSString*) k;
+/// DA, TM or DT.
+- (NSString*) isixKind;
 @end
 
 @interface IsiXLegacyDCMAttribute (IsiXLegacyCoding)
@@ -222,14 +224,26 @@ static NSString *TagString(uint32_t tag) { return [NSString stringWithFormat: @"
 - (id) copyWithZone: (NSZone*) zone { return [[[self class] alloc] initWithAttributeTag: tag vr: vr values: values]; }
 - (NSString*) description { return [NSString stringWithFormat: @"%@ %@ %@", tag, vr, self.valuesAsString]; }
 
+/// The DICOM text of a date as an attribute of `vr` takes it: a DA the date of
+/// a moment, a TM its time, a DT both. A value of that very kind stays as it
+/// was given, or read: a range, or a part of a date.
+static NSString *DateText(IsiXLegacyDCMCalendarDate *date, NSString *vr)
+{
+    if ([date.isixKind isEqualToString: vr]) return date.description;
+    if ([vr isEqualToString: @"DA"]) return date.dateString;
+    if ([vr isEqualToString: @"TM"]) return date.timeString;
+    return date.description;
+}
+
 /// The element the coder writes: dates as their DICOM text.
 - (IsiXLegacyDICOMElement*) isixElement
 {
     NSMutableArray *written = [NSMutableArray array];
     for (id v in values)
     {
-        if ([v isKindOfClass: [IsiXLegacyDCMCalendarDate class]] || [v isKindOfClass: [IsiXLegacyDCMAttributeTag class]]) [written addObject: [v description]];
-        else if ([v isKindOfClass: [NSDate class]]) [written addObject: [[IsiXLegacyDCMCalendarDate dateWithDate: v] dateTimeString: [vr isEqualToString: @"DT"]]];
+        if ([v isKindOfClass: [IsiXLegacyDCMCalendarDate class]]) [written addObject: DateText(v, vr)];
+        else if ([v isKindOfClass: [NSDate class]]) [written addObject: DateText([IsiXLegacyDCMCalendarDate dateWithDate: v], [@[@"TM", @"DT"] containsObject: vr] ? vr : @"DA")];
+        else if ([v isKindOfClass: [IsiXLegacyDCMAttributeTag class]]) [written addObject: [v description]];
         else [written addObject: v];
     }
     return [[IsiXLegacyDICOMElement alloc] initWithTag: [tag isixTag] vr: vr values: written];
@@ -242,6 +256,12 @@ static NSString *TagString(uint32_t tag) { return [NSString stringWithFormat: @"
 @implementation IsiXLegacyDCMPixelDataAttribute
 {
     IsiXLegacyDCMTransferSyntax *syntax;
+    /// Pixel data of a file that the kit could not divide in frames, kept in
+    /// one value: compressed, or of another length than the attributes say.
+    NSData *undivided;
+    /// The frames the file says it has.
+    long undividedFrames;
+    BOOL encapsulated;
 }
 
 - (instancetype) initWithAttributeTag: (IsiXLegacyDCMAttributeTag*) t vr: (NSString*) v length: (long) vl data: (id) data specificCharacterSet: (id) specificCharacterSet transferSyntax: (IsiXLegacyDCMTransferSyntax*) ts dcmObject: (IsiXLegacyDCMObject*) dcmObject decodeData: (BOOL) decodeData
@@ -252,8 +272,47 @@ static NSString *TagString(uint32_t tag) { return [NSString stringWithFormat: @"
     return self;
 }
 
+/// Pixel data read from a file of `frames` frames, each of `frameLength`
+/// bytes when it is not compressed.
+- (instancetype) initWithElement: (IsiXLegacyDICOMElement*) element tag: (IsiXLegacyDCMAttributeTag*) t transferSyntax: (IsiXLegacyDCMTransferSyntax*) ts
+                          frames: (long) frames frameLength: (NSUInteger) frameLength
+{
+    if (!(self = [super initWithAttributeTag: t vr: element.vr values: nil])) return nil;
+    syntax = ts;
+    NSData *all = [element.values.firstObject isKindOfClass: [NSData class]] ? element.values.firstObject : nil;
+    if (!all) return self;
+    // An odd length is padded with one byte.
+    BOOL fits = frames > 1 && frameLength > 0 && (NSUInteger) frames <= all.length / frameLength;
+    NSUInteger length = fits ? (NSUInteger) frames * frameLength : 0;
+    if (fits && !element.isEncapsulated && all.length - length <= length % 2)
+    {
+        for (long i = 0; i < frames; i++)
+            [self.values addObject: [[all subdataWithRange: NSMakeRange((NSUInteger) i * frameLength, frameLength)] mutableCopy]];
+        return self;
+    }
+    undivided = [all mutableCopy];
+    undividedFrames = MAX(frames, 1);
+    encapsulated = element.isEncapsulated;
+    [self.values addObject: undivided];
+    return self;
+}
+
+- (id) copyWithZone: (NSZone*) zone
+{
+    IsiXLegacyDCMPixelDataAttribute *copy = [super copyWithZone: zone];
+    copy->syntax = syntax;
+    copy->undivided = undivided;
+    copy->undividedFrames = undividedFrames;
+    copy->encapsulated = encapsulated;
+    return copy;
+}
+
+/// Whether what was read undivided is still here: the plugin may have put its own frames in its place.
+- (BOOL) isixHasUndivided { return undivided && [self.values indexOfObjectIdenticalTo: undivided] != NSNotFound; }
+- (BOOL) isixIsCompressed { return encapsulated && [self isixHasUndivided]; }
+
 - (IsiXLegacyDCMTransferSyntax*) transferSyntax { return syntax; }
-- (long) numberOfFrames { return (long) self.values.count; }
+- (long) numberOfFrames { return (long) self.values.count + ([self isixHasUndivided] ? undividedFrames - 1 : 0); }
 - (void) addFrame: (NSMutableData*) data { if (data) [self.values addObject: data]; }
 
 - (NSMutableData*) decodeFrameAtIndex: (long) index
@@ -284,6 +343,21 @@ static NSString *TagString(uint32_t tag) { return [NSString stringWithFormat: @"
     return self;
 }
 
+- (long) isixNumber: (NSString*) name otherwise: (long) other
+{
+    id value = [self attributeValueWithName: name];
+    return [value respondsToSelector: @selector(integerValue)] ? [value integerValue] : other;
+}
+
+/// The bytes of one uncompressed frame, as the attributes give them; 0 when they do not.
+- (NSUInteger) isixFrameLength
+{
+    long rows = [self isixNumber: @"Rows" otherwise: 0], columns = [self isixNumber: @"Columns" otherwise: 0];
+    long samples = [self isixNumber: @"SamplesPerPixel" otherwise: 1], bits = [self isixNumber: @"BitsAllocated" otherwise: 0];
+    if (rows <= 0 || columns <= 0 || samples <= 0 || bits <= 0 || bits % 8 != 0) return 0;
+    return (NSUInteger) rows * (NSUInteger) columns * (NSUInteger) samples * (NSUInteger) (bits / 8);
+}
+
 - (instancetype) initWithData: (NSData*) data decodingPixelData: (BOOL) decodePixelData
 {
     IsiXLegacyDICOMDataset *dataset = data ? [IsiXLegacyDICOMCoder read: data] : nil;
@@ -302,8 +376,10 @@ static NSString *TagString(uint32_t tag) { return [NSString stringWithFormat: @"
             }
             else [vs addObject: v];
         }
+        // The attributes that give the size of a frame have lower tags, and were read before the pixels.
         IsiXLegacyDCMAttribute *attribute = element.tag == 0x7FE00010
-            ? [[IsiXLegacyDCMPixelDataAttribute alloc] initWithAttributeTag: t vr: element.vr length: 0 data: vs.firstObject specificCharacterSet: nil transferSyntax: transferSyntax dcmObject: self decodeData: decodePixelData]
+            ? [[IsiXLegacyDCMPixelDataAttribute alloc] initWithElement: element tag: t transferSyntax: transferSyntax
+                                                                frames: [self isixNumber: @"NumberOfFrames" otherwise: 1] frameLength: [self isixFrameLength]]
             : [[IsiXLegacyDCMAttribute alloc] initWithAttributeTag: t vr: element.vr values: vs];
         attributes[TagString(element.tag)] = attribute;
     }
@@ -395,9 +471,9 @@ static NSString *TagString(uint32_t tag) { return [NSString stringWithFormat: @"
 
 - (void) setAttributeValues: (NSMutableArray*) vs forName: (NSString*) name { [self setAttributeValues: vs forKey: name]; }
 
-/// The elements to write. With pixel data, the number of frames is the
-/// number of frames the plugin added, and the pixel representation
-/// unsigned unless the plugin said otherwise.
+/// The elements to write. With pixel data, the number of frames is that of
+/// the file read and of the frames the plugin added, and the pixel
+/// representation unsigned unless the plugin said otherwise.
 - (NSArray<IsiXLegacyDICOMElement*>*) isixElements
 {
     NSMutableDictionary *written = [attributes mutableCopy];
@@ -420,6 +496,12 @@ static NSString *TagString(uint32_t tag) { return [NSString stringWithFormat: @"
 - (NSData*) writeDatasetWithTransferSyntax: (IsiXLegacyDCMTransferSyntax*) ts quality: (int) quality
 {
     NSString *syntax = ts.transferSyntax ?: transferSyntax.transferSyntax;
+    IsiXLegacyDCMPixelDataAttribute *pixelData = attributes[@"7FE0,0010"];
+    if ([pixelData isKindOfClass: [IsiXLegacyDCMPixelDataAttribute class]] && [pixelData isixIsCompressed])
+    {
+        [[IsiXLegacyDatabaseBridge shared] fail: [NSString stringWithFormat: @"DCMObject: the kit does not decompress pixel data (%@), so it cannot write it again.", pixelData.transferSyntax.name]];
+        return nil;
+    }
     NSData *data = [IsiXLegacyDICOMCoder fileDataWithElements: [self isixElements] transferSyntax: syntax];
     if (!data)
         [[IsiXLegacyDatabaseBridge shared] fail: [NSString stringWithFormat: @"DCMObject: the kit writes uncompressed little endian files only, not %@.", syntax]];

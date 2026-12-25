@@ -9,8 +9,8 @@ as tools/swift-idiom-indicator.py reads them, and every place is found that:
 
 - inserts an object (`insert`): `NSEntityDescription.insertNewObject(forEntityName:into:)`,
   the database's `newObject(forEntity:)`, both through `perform(#selector(...))`,
-  any wrapper whose name holds `insertNewObject` or that is called `newObject(...)`
-  (the web portal's objcInsertNewObject), `init(entity:insertInto:)`, a Core Data class made with
+  any wrapper whose name holds `insertNewObject` or that is called `newObject(...)`,
+  `init(entity:insertInto:)`, a Core Data class made with
   `(entity:` or `(context:`, and in Objective-C `insertNewObjectForEntityForName:`,
   `newObjectForEntity:` and `initWithEntity:`. The entity is read on the call:
   a literal "Study", "Series" or "Image", or studyEntity(), seriesEntity() or
@@ -93,12 +93,13 @@ EXCEPTIONS = {
     ('Modules/IsiXDatabase/Sources/SeriesReparse.swift', 'write'):
         ({'insert': 1}, 'splitting a series by its parsed images makes the new series of the same '
                         'study for images already indexed, on the context of the caller'),
+    ('Modules/IsiXDatabase/Sources/SeriesMerge.swift', 'copy'):
+        ({'insert': 1}, 'a merge of series that moves the reports of the ROIs of its images to another study '
+                        'makes there, when it has none, a series as the one they were in, empty, for reports '
+                        'already indexed, on the context of the caller'),
     ('Nitrogen/Sources/N2ManagedDatabase+CAPI.m', 'newObjectForEntity'):
         ({'insert': 2}, "the database's own newObjectForEntity:, which the indexer and the wrappers "
                         'call; its callers are read here by the entity they pass'),
-    ('Horos/Sources/WebPortalConnection+Data.swift', 'objcInsertNewObject'):
-        ({'insert': 2}, "the web portal's wrapper of insertNewObject(forEntityName:into:), whose "
-                        'callers are read here by the entity they pass'),
     # --- insertions: false positives, the Study entity of the web portal's database ----
     ('Horos/Sources/PortalStudyLinks.swift', 'link'):
         ({'insert': 1}, "a Study of the web portal's own database: the link of a study to a user, "
@@ -106,9 +107,9 @@ EXCEPTIONS = {
     ('Horos/Sources/WebPortalConnection.swift', 'addUploadedStudy'):
         ({'insert': 1}, "a Study of the web portal's own database: the study a user uploaded, "
                         'linked to that user, not a DICOM study'),
-    ('Horos/Sources/WebPortalConnection+Data.swift', 'studyPage'):
-        ({'insert': 1}, "a Study of the web portal's own database: the study shared with another "
-                        'user, not a DICOM study'),
+    ('Horos/Sources/WebPortalConnection+Accounts.swift', 'newLink'):
+        ({'insert': 1}, "a Study or a RecentStudy of the web portal's own database: the study shared "
+                        'with a user, or the one a user opened, not a DICOM study'),
     # --- the index ---------------------------------------------------------------------
     (INDEXER, None):
         ({'index': 20}, 'the selectors of the database, one calling the next, that make an indexer, '

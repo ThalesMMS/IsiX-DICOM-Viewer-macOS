@@ -30,6 +30,50 @@ private func region(_ minX: Int32, _ minY: Int32, _ maxX: Int32, _ maxY: Int32, 
 
 @Suite struct USRegionTests {
 
+    @Test func spectralVelocityFollowsTheSignedDeltaOnEitherSideOfTheBaseline() {
+        let doppler = region(10, 20, 199, 199, format: 3, units: (4, 7), deltas: (0.01, 1.5))
+        doppler.referencePixelY0 = 50
+        doppler.isReferencePixelY0Present = true
+        #expect(doppler.physicalPosition(x: 80, y: 60).y == -15)
+        #expect(doppler.physicalPosition(x: 80, y: 80).y == 15)
+        doppler.physicalDeltaY = -1.5
+        #expect(doppler.physicalPosition(x: 80, y: 60).y == 15)
+        #expect(doppler.physicalPosition(x: 80, y: 80).y == -15)
+    }
+
+    @Test func pointReferenceValuesAreAlreadyInPhysicalUnits() {
+        let panel = region(10, 20, 199, 199, format: 3, units: (4, 7), deltas: (0.01, -1.5))
+        panel.referencePixelX0 = 80
+        panel.referencePixelY0 = 50
+        panel.refPixelPhysicalValueX = 0.25
+        panel.refPixelPhysicalValueY = -2
+        let neither = panel.physicalPosition(x: 90, y: 70)
+        #expect(neither.x == nil && neither.y == nil)
+        panel.isReferencePixelX0Present = true
+        let timeOnly = panel.physicalPosition(x: 90, y: 70)
+        #expect(timeOnly.x == 0.25 && timeOnly.y == nil)
+        panel.isReferencePixelY0Present = true
+        let reference = panel.physicalPosition(x: 90, y: 70)
+        #expect(reference.x == 0.25 && reference.y == -2)
+        let offset = panel.physicalPosition(x: 115, y: 68.5)
+        #expect(offset.x == 0.5 && offset.y == 0.25)
+        panel.isReferencePixelX0Present = false
+        let velocityOnly = panel.physicalPosition(x: 115, y: 68.5)
+        #expect(velocityOnly.x == nil && velocityOnly.y == 0.25)
+    }
+
+    @Test func mModeTimeAndDepthCanDecrease() {
+        let panel = region(10, 20, 199, 199, format: 2, units: (4, 3), deltas: (-0.01, -0.5))
+        panel.referencePixelX0 = -5
+        panel.referencePixelY0 = 50
+        panel.refPixelPhysicalValueX = 1
+        panel.refPixelPhysicalValueY = 12
+        panel.isReferencePixelX0Present = true
+        panel.isReferencePixelY0Present = true
+        let point = panel.physicalPosition(x: 30, y: 80)
+        #expect(point.x == 0.75 && point.y == 7)
+    }
+
     // Two 2D regions side by side, of 0.1 and 0.2 cm a pixel: a line of ten
     // pixels is 10 mm in one and 20 mm in the other, whichever comes first in
     // the sequence. The image's own spacing is that of one of them only.

@@ -181,11 +181,12 @@ OBJC_REFUSED = (
     'NSLog(@"Refused %@ of %@", sopInstance, study.patientName);',
     'NSLog(@"could not read: %@", error.localizedDescription);',
     'NSLog(@"asking %@", request.URL);',
+    'IsiXDCMTKListenerNotice([NSString stringWithFormat:@"refused %@", study.patientName]);',
 )
 OBJC_ACCEPTED = (
     'NSLog(@"DICOM listener: the database\'s %s raised %@", step, IsiXDCMTKLoggedException(exception));',
     'NSLog(@"Refused %s from %.16s: it declares an image but its Pixel Data is empty",',
-    'if (closedForIdling) NSLog(@"%@ - closed as idle", endMessage(result));',
+    'if (closedForIdling) IsiXDCMTKListenerNotice([endMessage(result) stringByAppendingString:@" - closed as idle"]);',
     'printf("Move SCP Response %d [status: %s]\\n", responseCount,',
 )
 for line in OBJC_REFUSED:
@@ -194,6 +195,19 @@ for line in OBJC_REFUSED:
 for line in OBJC_ACCEPTED:
     if scan.refused_lines(line):
         failures.append('the scan of the adapters refuses %r' % line)
+
+
+# --- what an administrator reads of the listener -------------------------------------
+# The refusals of the listener name the command, the address and the reason, and
+# the log shows them: they go through ListenerLog, whose lines are public, and
+# no line that names a peer is left to NSLog, which shows it as <private>.
+listener_host = scan.read(sources / 'ListenerHost.swift')
+for line in ('turnedOffLogLine(command, peerAddress: peerAddress)', 'unansweredLogLine(command, peerAddress: peerAddress, scope: scope)'):
+    if 'ListenerLog.notice(ListenerAcceptance.%s)' % line not in listener_host:
+        failures.append('a refusal of the listener does not reach the log readable: %s' % line)
+for path in (sources / 'ListenerHost.swift', sources / 'MoveDestinations.swift', scan.ADAPTERS / 'IsiXDCMTKQueryRetrieveSCP.mm'):
+    if re.search(r'\bNSLog\(@?"(?:%@"|%@ - closed|DICOM listener: (?:%@ from|association from|closed the connection))', scan.read(path)):
+        failures.append('%s writes a line that names a peer with NSLog, which the log shows as <private>' % path.name)
 
 
 # --- what replaced the leaks, and what the user is still shown ----------------------
@@ -261,7 +275,9 @@ SHOWN = (
     ('DCMTKQueryNode+Retrieve.swift', 'comment: "Activity, after a click on a DICOMweb placeholder that brought nothing"), description)'),
     ('DCMTKQueryNode+Retrieve.swift', 'Thread.current.status = text'),
     ('DCMTKQueryNode+WADO.swift', 'Self.postNotice(NSLocalizedString("WADO Retrieve Failed", comment: ""), error.localizedDescription)'),
-    ('WADODownload.swift', 'with: [NSLocalizedString("WADO Retrieve Incomplete", comment: ""), manifest.summary, NSLocalizedString("Continue", comment: "")],'),
+    # What did not arrive, and after it why when the node refused the credential.
+    ('WADODownload.swift', 'var message = manifest.summary'),
+    ('WADODownload.swift', 'with: [NSLocalizedString("WADO Retrieve Incomplete", comment: ""), message, NSLocalizedString("Continue", comment: "")],'),
     ('RISRequestAlert.swift', 'show(text(message, code: code))'),
     ('ExternalRequestHandler.swift', '+ "\\r\\r" + RISRequestAlert.waitsForActivation(request)'),
     ('URLImportOperation.swift', 'return URLImportResult(entries: ordered, report: summary,'),

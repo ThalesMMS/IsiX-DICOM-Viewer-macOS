@@ -20,7 +20,8 @@ swift_branch='if( blendingData != [blendingController volumePtr])' not in source
 if swift_branch:
     volume_path='Horos/Sources/VRView+Volume.swift'
     volume=(subprocess.check_output(['git','show',sys.argv[1]+':'+volume_path]) if len(sys.argv)>1 else (root/volume_path).read_bytes()).decode('utf-8')
-    anchor=volume.index('if horos_blendingData != blendingController.volumePtr() {')
+    # The fused volume of the window's time; former revisions took the one the fused series' viewer showed.
+    anchor=re.search(r'if horos_blendingData != (?:fusedData|blendingController\.volumePtr\(\)) \{',volume).start()
     a=volume.index('                if horos_isBlendingRGB {',anchor)
     b=volume.index('                vtk.updateBlendingImport()',a)+len('                vtk.updateBlendingImport()')
     block=volume[a:b]

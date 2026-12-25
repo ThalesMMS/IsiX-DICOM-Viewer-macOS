@@ -114,11 +114,13 @@ public struct RawDataLayout: Equatable, Sendable {
     /// The rows of the pixel type matrix: RGB 8 bits, 8 bits, 16 bits
     /// unsigned, 16 bits signed, the two 16 bits big endian, 32 bits signed;
     /// anything else is read as 16 bits with 7 as high bit, as it always was.
+    /// Raw samples of 8 bits go from 0 to 255: declared signed, those above
+    /// 127 would be read as negative.
     public init(pixelType: Int) {
         var spp = 1, bytes = 2, highBit = 7, bits = 8, signed = true, little = true, photometric = "MONOCHROME2"
         switch pixelType {
-        case 0: spp = 3; bytes = 1; photometric = "RGB"
-        case 1: bytes = 1
+        case 0: spp = 3; bytes = 1; signed = false; photometric = "RGB"
+        case 1: bytes = 1; signed = false
         case 2: highBit = 15; bits = 16; signed = false
         case 3: highBit = 15; bits = 16
         case 4: highBit = 15; bits = 16; signed = false; little = false
@@ -138,9 +140,32 @@ public struct RawDataLayout: Equatable, Sendable {
         return UInt(samplesPerPixel) &* UInt(bytesPerSample) &* rows &* columns
     }
 
+    /// The bytes the offset and the slices after it take; the largest number
+    /// there is when they are more than it, so that no file is long enough.
+    public func fileLength(rows: UInt, columns: UInt, slices: UInt, offset: UInt) -> UInt {
+        var length = UInt(samplesPerPixel * bytesPerSample)
+        let counts = [rows, columns, slices]
+        // Zero of one is zero of all, however many the others are.
+        if counts.contains(0) { return offset }
+        for count in counts {
+            let product = length.multipliedReportingOverflow(by: count)
+            if product.overflow { return .max }
+            length = product.partialValue
+        }
+        let sum = length.addingReportingOverflow(offset)
+        return sum.overflow ? .max : sum.partialValue
+    }
+
     /// Whether the file holds every slice after the offset.
     public func fileHoldsSlices(length: UInt, rows: UInt, columns: UInt, slices: UInt, offset: UInt) -> Bool {
-        return length >= sliceLength(rows: rows, columns: columns) &* slices &+ offset
+        return length >= fileLength(rows: rows, columns: columns, slices: slices, offset: offset)
+    }
+
+    /// Why nothing can be imported from a file of `available` bytes: no rows,
+    /// columns or slices were asked for, or the file does not have them all.
+    public func refusal(rows: UInt, columns: UInt, slices: UInt, offset: UInt, available: UInt) -> (any LocalizedError)? {
+        if [rows, columns, slices].contains(0) { return RawDataSizeZero() }
+        return RawDataFileTooShort(self, rows: rows, columns: columns, slices: slices, offset: offset, available: available)
     }
 
     /// Slice `index`, little endian: big-endian samples are byte-swapped by
@@ -159,6 +184,63 @@ public struct RawDataLayout: Equatable, Sendable {
             }
         }
         return slice
+    }
+}
+
+/// A file of raw pixels with fewer bytes than the layout typed for it asks for.
+public struct RawDataFileTooShort: LocalizedError, Equatable {
+    public let needed: UInt
+    public let available: UInt
+
+    /// Nil when the file has them all.
+    public init?(_ layout: RawDataLayout, rows: UInt, columns: UInt, slices: UInt, offset: UInt, available: UInt) {
+        guard !layout.fileHoldsSlices(length: available, rows: rows, columns: columns, slices: slices, offset: offset) else { return nil }
+        needed = layout.fileLength(rows: rows, columns: columns, slices: slices, offset: offset)
+        self.available = available
+    }
+
+    public var errorDescription: String? {
+        String(format: NSLocalizedString("The values typed need %@ bytes, and the file has %@. Nothing was imported.", comment: "Raw data import; two sizes in bytes, such as 524,288 and 262,144"),
+               needed.formatted(), available.formatted())
+    }
+
+    public var recoverySuggestion: String? {
+        NSLocalizedString("Check the pixel type, rows, columns, slices and offset, or choose another file.", comment: "Raw data import; the file is too short for the values typed")
+    }
+}
+
+/// A size typed for a file of raw pixels that asks for no image at all.
+public struct RawDataSizeZero: LocalizedError, Equatable {
+    public init() {}
+
+    public var errorDescription: String? {
+        NSLocalizedString("Rows, columns and slices must be greater than zero. Nothing was imported.", comment: "Raw data import; one of the three was typed as 0")
+    }
+}
+
+/// An import of raw pixels that stopped at a slice it could not write: the
+/// ones before it are in the database.
+public struct RawDataImportIncomplete: LocalizedError, Equatable {
+    public let imported: UInt
+    public let requested: UInt
+
+    /// Gives `write` the slices one after another, until one is not written.
+    /// Nil when all of them were.
+    public init?(slices: UInt, write: (UInt) throws -> Bool) rethrows {
+        for index in 0 ..< slices where try !write(index) {
+            (imported, requested) = (index, slices)
+            return
+        }
+        return nil
+    }
+
+    public var errorDescription: String? {
+        String(format: NSLocalizedString("Slices imported: %@ of %@. The next one could not be written to the database, and the import stopped there.", comment: "Raw data import; the number of slices imported, and the number asked for"),
+               imported.formatted(), requested.formatted())
+    }
+
+    public var recoverySuggestion: String? {
+        NSLocalizedString("Check the free space of the disk of the database, delete the incomplete series and import the file again.", comment: "Raw data import; not every slice could be written")
     }
 }
 
@@ -209,6 +291,14 @@ public enum DeleteQueueRules {
         return .name(name as String)
     }
 
+    /// The path of a queued file in `dataFolder`, where the links of the data
+    /// folder lead and where it is listed. The images name their files under
+    /// `link`, the same folder as the database calls it.
+    public static func path(_ path: String, inDataFolder dataFolder: String?, linkedAs link: String?) -> String {
+        guard let dataFolder, let link, !link.isEmpty, link != dataFolder, path.hasPrefix(link + "/") else { return path }
+        return dataFolder + path.dropFirst(link.count)
+    }
+
     /// Those of the queued `files` that stay on the disk: the files a record
     /// of the index still names. `named` answers, of the names it is given,
     /// those that records have.
@@ -218,14 +308,20 @@ public enum DeleteQueueRules {
     /// file and the series of one that is not DICOM are records of one file,
     /// and a record that was given the number of a file that was gone names
     /// the file of another image. Deleted, the image of the record that
-    /// stays would be lost.
-    public static func spared(_ files: [String], dataFolder: String?, named: (Set<IndexName>) -> Set<IndexName>) -> Set<String> {
+    /// stays would be lost. The .img of an ANALYZE file is in no record: it
+    /// stays with its .hdr. `link` is what the files call the data folder,
+    /// when a link leads to it.
+    public static func spared(_ files: [String], dataFolder: String?, linkedAs link: String? = nil, named: (Set<IndexName>) -> Set<IndexName>) -> Set<String> {
         var filesByName: [IndexName: [String]] = [:]
         for file in files {
-            filesByName[indexName(ofFileAt: file, dataFolder: dataFolder), default: []].append(file)
+            filesByName[indexName(ofFileAt: path(file, inDataFolder: dataFolder, linkedAs: link), dataFolder: dataFolder), default: []].append(file)
         }
         guard !filesByName.isEmpty else { return [] }
-        return Set(named(Set(filesByName.keys)).flatMap { filesByName[$0] ?? [] })
+        let spared = Set(named(Set(filesByName.keys)).flatMap { filesByName[$0] ?? [] })
+        return spared.union(files.filter { file in
+            guard (file as NSString).pathExtension == "img" else { return false }
+            return spared.contains((file as NSString).deletingPathExtension + ".hdr")
+        })
     }
 
     /// The first `limit` failures, one per line: the path and why.
@@ -251,7 +347,7 @@ public enum DeleteQueueRules {
 
     /// Removes those of the folders that the deletion left empty: a folder
     /// (not a file) made at least two minutes ago, or of unknown age, with a
-    /// link count below 4 and nothing in it but hidden entries; never one
+    /// link count below 4 and nothing in it, even hidden entries. Never one
     /// named ROIs. Returns the folders removed.
     @discardableResult
     public static func removeEmptyFolders(_ folders: [String], fileManager: FileManager = .default, now: Date = Date()) -> [String] {
@@ -262,11 +358,10 @@ public enum DeleteQueueRules {
             let created = attributes[.creationDate] as? Date
             let links = (attributes[.referenceCount] as? NSNumber)?.int32Value ?? 0
             guard created.map({ now.timeIntervalSince($0) > 120 }) ?? true, links < 4 else { continue }
-            let visible = ((try? fileManager.contentsOfDirectory(atPath: folder)) ?? [])
-                .filter { !(($0 as NSString).lastPathComponent as NSString).hasPrefix(".") }
-            guard visible.isEmpty, !((folder as NSString).lastPathComponent as NSString).isEqual(to: "ROIs") else { continue }
+            guard (folder as NSString).lastPathComponent != "ROIs",
+                  (try? fileManager.contentsOfDirectory(atPath: folder))?.isEmpty == true,
+                  rmdir(folder) == 0 else { continue }
             NSLog("delete Queue: delete folder: %@", folder)
-            try? fileManager.removeItem(atPath: folder)
             removed.append(folder)
         }
         return removed

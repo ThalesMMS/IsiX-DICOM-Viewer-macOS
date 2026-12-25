@@ -89,6 +89,12 @@ dump("osirix", diagnose("osirix://?methodName=DisplayStudy&patientID=QA-A&StudyI
 dump("encoded", diagnose("horos://?methodName=DisplayStudy&StudyInstanceUID=1.2.3%261.4"))
 dump("quotedQ", diagnose("horos://?methodName=Retrieve&filterValue='a?b'"))
 dump("quotedAnd", diagnose("horos://?methodName=Retrieve&filterValue='x&y'"))
+// An apostrophe of a name is a character of it, not the start of a quote.
+dump("apostrophe", diagnose("isix://?methodName=DisplayStudy&PatientName=O'BRIEN&StudyInstanceUID=1.2.3"))
+dump("apostropheRetrieve", diagnose("isix://?methodName=Retrieve&filterKey=PatientName&filterValue=D'ANGELO^MARIA&serverName=PACS&then=Open"))
+dump("twoApostrophes", diagnose("isix://?methodName=DisplayStudy&PatientName=N'DIAYE D'ARC&StudyInstanceUID=1.2.3"))
+dump("leadingApostrophe", diagnose("isix://?methodName=DisplayStudy&PatientName='T HOOFT&StudyInstanceUID=1.2.3"))
+dump("quotedThenMore", diagnose("isix://?methodName=Retrieve&filterValue='x&y'&other='a?b'&empty=''&last=O'NEIL"))
 dump("image", diagnose("horos://?image=1.2.840.10008.1.2+1.2.3.4.5"))
 dump("missing", diagnose("horos://?methodName=DisplayStudy"))
 dump("emptyUID", diagnose("horos://?methodName=DisplayStudy&StudyInstanceUID="))
@@ -170,6 +176,23 @@ if results:
     expect('quotedQ.p.filterValue', 'a?b', 'quotes around a value are stripped')
     expect('quotedAnd.p.filterValue', 'x&y', 'quoted ampersands are part of the value')
 
+    # A RIS sends the apostrophe of a name as it is: encodeURIComponent leaves it.
+    expect('apostrophe.layer', 'accepted', "O'BRIEN does not take the parameters after it")
+    expect('apostrophe.p.PatientName', "O'BRIEN", 'the apostrophe stays in the name')
+    expect('apostrophe.p.StudyInstanceUID', '1.2.3', 'the UID after the name arrives')
+    expect('apostropheRetrieve.keys', 'filterKey,filterValue,methodName,serverName,then', 'every parameter arrives')
+    expect('apostropheRetrieve.p.filterValue', "D'ANGELO^MARIA", 'the apostrophe stays in the filter')
+    expect('apostropheRetrieve.p.serverName', 'PACS', 'the server after the filter arrives')
+    expect('apostropheRetrieve.p.then', 'Open', 'and so does then')
+    expect('twoApostrophes.p.PatientName', "N'DIAYE D'ARC", 'two apostrophes inside a value are no quotes')
+    expect('twoApostrophes.p.StudyInstanceUID', '1.2.3', 'the UID after two apostrophes arrives')
+    expect('leadingApostrophe.p.PatientName', "'T HOOFT", 'an apostrophe that nothing closes opens no quote')
+    expect('leadingApostrophe.p.StudyInstanceUID', '1.2.3', 'the UID after it arrives')
+    expect('quotedThenMore.p.filterValue', 'x&y', 'a quoted value followed by others is one value')
+    expect('quotedThenMore.p.other', 'a?b', 'a second quoted value is read')
+    expect('quotedThenMore.p.empty', '', 'an empty quoted value is empty')
+    expect('quotedThenMore.p.last', "O'NEIL", 'a name after quoted values keeps its apostrophe')
+
     expect('image.layer', 'accepted', 'an image= link is a valid invocation')
     expect('image.image', '1.2.840.10008.1.2+1.2.3.4.5',
            'the SOP Class + SOP Instance separator is a plus, not a space')
@@ -225,6 +248,9 @@ if 'externalRequests.open(link:' not in facade:
     failures.append('getUrl: is gone, or no longer hands the link to ExternalRequestHandler')
 at = application.find('    func open(link: String?) {')
 handler = swift_block(application, at) if at >= 0 else ''
+# What is done with a link once it may run.
+at = application.find('    private func carryOut(_ invocation: HorosSchemeURL) {')
+handler += swift_block(application, at) if at >= 0 else ''
 at = application.find('    private func openImage(_ imageSpecifier: String) {')
 image = swift_block(application, at) if at >= 0 else ''
 at = application.find('struct LinkRequest: Sendable {')

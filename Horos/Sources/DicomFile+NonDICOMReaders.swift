@@ -89,6 +89,23 @@ extension DicomFile {
         elements.setObject(NSNumber(value: (imageID as NSString).intValue), forKey: Key.imageID as NSString)
     }
 
+    /// The slice location of each frame of a file that holds volumes, by which
+    /// the 4D player tells them apart, and what of the file the frames do not show.
+    func storeStack(_ stack: VolumeStack, sliceLocations: [Float]) {
+        let elements = dicomElements()!
+        elements.setObject(sliceLocations as NSArray, forKey: "sliceLocationArray" as NSString)
+        if stack.components > 1 {
+            elements.setObject(String(format: NSLocalizedString("holds %d values for each voxel: only the first one is shown, and %d are left out",
+                                                               comment: "Follows the name of an imported file"),
+                                      Int32(clamping: stack.components), Int32(clamping: stack.components - 1)),
+                               forKey: Self.importNoteKey as NSString)
+        }
+    }
+
+    /// The key, among the elements of a file, of what the person who imports it
+    /// is told that follows its name: a part of it the database does not show.
+    static let importNoteKey = "IsiXImportNote"
+
     /// What every file read has: its size, its counts and its path.
     func storeSizes() {
         let elements = dicomElements()!
@@ -119,6 +136,31 @@ extension DicomFile {
         return Int(value)
     }
 
+    /// What identifies a file read by its name: the name it arrived with, when
+    /// the database copied it in under a number, and the key of its folder.
+    struct NamedFile {
+        let name: String
+        let folderKey: String?
+
+        init(_ path: String) {
+            let origin = ImportedFileNames.origin(forPath: path)
+            name = origin?.name ?? (path as NSString).lastPathComponent
+            folderKey = origin?.folderKey
+        }
+
+        var stem: String { (name as NSString).deletingPathExtension }
+
+        /// The identifier of the study or the series of the files that share `stem`.
+        func group(_ stem: String) -> String { ImportFormats.groupIdentifier(stem, folderKey: folderKey) }
+
+        /// The instance identifier of `name`, of the image `number` of the file
+        /// when it has several ("" for the first).
+        func instance(_ name: String, _ number: String = "") -> String {
+            guard folderKey != nil else { return name + number }
+            return ImportFormats.instanceIdentifier(name, folderKey: folderKey) + (number.isEmpty ? "" : "." + number)
+        }
+    }
+
     // MARK: - FluoView
 
     func readFluoViewTIFF() -> Bool {
@@ -126,14 +168,15 @@ extension DicomFile {
               let header = try? IsiXVTKTIFF.fluoViewHeaderOfFile(atPath: path) else { return false }
         let xmlDocument = IsiXVTKTIFF.fluoViewXMLOfFile(atPath: path)
         let dimensions = header.dimensions.map { FluoViewSeries.Dimension(name: $0.name, size: Int($0.size)) }
-        let counts = FluoViewSeries.counts(dimensions)
+        let pages = (try? IsiXVTKTIFF.pagesOfFile(atPath: path))?.count ?? 1
+        let counts = FluoViewSeries.counts(dimensions, pages: pages)
         horos_numberOfFrames = counts.frames
         horos_numberOfSeries = counts.series
         horos_width = header.width
         horos_height = header.height
 
-        let name = (path as NSString).lastPathComponent
-        serieID = name
+        let file = NamedFile(path), name = file.name
+        serieID = file.group(name)
 
         // The comments and the date.
         var dateTime = ""
@@ -150,13 +193,13 @@ extension DicomFile {
         }
         let date = Self.fluoViewAcquisitionDate(dateTime) ?? creationDate(of: path)
 
-        storeElements(studyID: name, study: name, date: date, modality: "FV300", patientID: name, name: name,
+        storeElements(studyID: file.group(name), study: name, date: date, modality: "FV300", patientID: name, name: name,
                       fileType: "FVTiff")
         for index in 0..<max(0, counts.series) {
             let number = index > 0 ? String(index) : ""
-            elements.setObject(number + name, forKey: "seriesID\(number)" as NSString)
+            elements.setObject(number + file.group(name), forKey: "seriesID\(number)" as NSString)
             elements.setObject(NSNumber(value: Int32(truncatingIfNeeded: index)), forKey: "seriesNumber\(number)" as NSString)
-            elements.setObject(name + number, forKey: "SOPUID\(number)" as NSString)
+            elements.setObject(file.instance(name, number), forKey: "SOPUID\(number)" as NSString)
             elements.setObject(NSNumber(value: Int32(truncatingIfNeeded: index)), forKey: "imageID\(number)" as NSString)
             elements.setObject(FluoViewSeries.description(ofSeries: index, dimensions),
                                forKey: "seriesDescription\(number)" as NSString)
@@ -198,9 +241,9 @@ extension DicomFile {
                 // under a number of its own. Everything below makes the object's
                 // identity out of this name - and a trailing number is what turns
                 // scan001.jpg, scan002.jpg, ... into one series - so reading the
-                // stored number instead put every raster file in one series.
-                var importedName = ImportedFileNames.name(forPath: path) ?? ""
-                if importedName.isEmpty { importedName = (path as NSString).lastPathComponent }
+                // stored number instead put every raster file in one series. The
+                // folder it came from tells it from another of the same name.
+                let file = NamedFile(path), importedName = file.name
 
                 if ImportFormats.tiffExtensions.contains(fileExtension) {
                     if let pages = try? IsiXVTKTIFF.pagesOfFile(atPath: path) {
@@ -218,16 +261,17 @@ extension DicomFile {
                     }
                 }
 
-                let identifiers = ImportFormats.identifiers(ofName: (importedName as NSString).deletingPathExtension as NSString,
-                                                            fullName: importedName)
+                let identifiers = ImportFormats.identifiers(ofName: file.stem as NSString,
+                                                            fullName: importedName, folderKey: file.folderKey)
                 serieID = identifiers.seriesID
                 if horos_numberOfFrames > 1 { // SERIES ID MUST BE UNIQUE!!!!!
                     serieID = "\(identifiers.seriesID)-\(identifiers.imageID)-\(importedName)"
                 }
                 horos_numberOfSeries = 1
                 if fileExtension == "pdf" {
-                    let pages = (NSData(contentsOfFile: path) as Data?).flatMap { NSPDFImageRep(data: $0) }?.pageCount ?? 0
-                    horos_numberOfFrames = min(pages, ImportFormats.pdfPageLimit)   // Limit number of pages
+                    let document = (NSData(contentsOfFile: path) as Data?).flatMap { NSPDFImageRep(data: $0) }
+                    horos_numberOfFrames = min(document?.pageCount ?? 0, ImportFormats.pdfPageLimit)   // Limit number of pages
+                    dicomElements().addEntries(from: DocumentPageSizes.elements(document?.displayedPageSizes(horos_numberOfFrames) ?? []))
                 }
                 storeElements(studyID: identifiers.studyID, study: importedName, date: creationDate(of: path),
                               modality: fileExtension, patientID: importedName, name: importedName, fileType: "IMAGE")
@@ -238,8 +282,8 @@ extension DicomFile {
         }
 
         if ImportFormats.movieExtensions.contains(fileExtension) {
-            let name = (path as NSString).lastPathComponent
-            serieID = name
+            let file = NamedFile(path), name = file.name
+            serieID = file.group(name)
             horos_numberOfFrames = 1
             horos_numberOfSeries = 1
             let size = Self.movieFrames(path)
@@ -250,17 +294,22 @@ extension DicomFile {
                     horos_height = first.height
                 }
             }
-            horos_numberOfFrames = min(horos_numberOfFrames, ImportFormats.movieFrameLimit)   // Limit number of images !
-            storeElements(studyID: name, study: name, date: creationDate(of: path), modality: fileExtension,
+            storeElements(studyID: file.group(name), study: name, date: creationDate(of: path), modality: fileExtension,
                           patientID: name, name: name, fileType: "IMAGE")
-            storeSeries(seriesID: name, description: name, sopUID: name, imageID: name)
+            storeSeries(seriesID: file.group(name), description: name, sopUID: file.instance(name), imageID: name)
             return true
         }
         return false
     }
 
-    /// The frames of a movie's first video track, and the size of the first;
-    /// nil without a video track.
+    /// Whether the file is read as a movie, which its name says.
+    static func isMovieFile(_ path: String?) -> Bool {
+        ImportFormats.movieExtensions.contains(((path ?? "") as NSString).pathExtension.lowercased())
+    }
+
+    /// The frames of a movie's first video track, `movieFrameLimit` at most,
+    /// and the size of the first; nil without a video track. Counting them
+    /// decodes them, so the reading stops at the last one that is kept.
     static func movieFrames(_ path: String) -> (frames: Int, first: (width: Int, height: Int)?)? {
         let asset = AVURLAsset(url: URL(fileURLWithPath: path))
         let reader = try? AVAssetReader(asset: asset)
@@ -284,7 +333,7 @@ extension DicomFile {
                                               outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32ARGB])
         reader.add(output)
         reader.startReading()
-        while reader.status == .reading {
+        while reader.status == .reading && frames < ImportFormats.movieFrameLimit {
             guard let sample = output.copyNextSampleBuffer() else { continue }
             if frames == 0, let pixels = CMSampleBufferGetImageBuffer(sample) {
                 first = (CVPixelBufferGetWidth(pixels), CVPixelBufferGetHeight(pixels))
@@ -292,6 +341,7 @@ extension DicomFile {
             CMSampleBufferInvalidate(sample)
             frames += 1
         }
+        if reader.status == .reading { reader.cancelReading() }
         return (frames, first)
     }
 
@@ -305,19 +355,19 @@ extension DicomFile {
         try? handle.close()
 
         // GJ: 040609 giving better names
-        let fileName = (path as NSString).lastPathComponent
-        let fileNameStem = (fileName as NSString).deletingPathExtension as NSString
+        let file = NamedFile(path), fileName = file.name
+        let fileNameStem = file.stem as NSString
         // Biorad files _usually_ keep the channel number in the last two digits
         let imageStem = fileNameStem.substring(to: max(0, fileNameStem.length - 2))
-        serieID = fileNameStem as String
+        serieID = file.group(file.stem)
         horos_height = header.height
         horos_width = header.width
         horos_numberOfFrames = header.frames
         horos_numberOfSeries = 1
-        storeElements(studyID: imageStem, study: imageStem, date: creationDate(of: path), modality: "BRP",
+        storeElements(studyID: file.group(imageStem), study: imageStem, date: creationDate(of: path), modality: "BRP",
                       patientID: fileName, name: fileName, fileType: "BIORAD")
-        storeSeries(seriesID: fileNameStem as String, description: fileName, sopUID: fileNameStem as String,
-                    imageID: fileNameStem as String)
+        storeSeries(seriesID: file.group(file.stem), description: fileName, sopUID: file.instance(file.stem),
+                    imageID: file.stem)
         return header.frames > 0
     }
 
@@ -342,13 +392,13 @@ extension DicomFile {
             ImportedText.cleanCString(buffer.baseAddress!, encoding: String.Encoding.isoLatin1.rawValue)
             return NSString(cString: buffer.baseAddress!, encoding: String.Encoding.ascii.rawValue)
         }
-        guard let name = cleaned as String? else { return false }
+        guard let datasetName = cleaned as String? else { return false }
 
         // The study, the series and the image are this file's own: named after the dataset and
         // the file alone, two files called alike were one series.
-        let fileKey = FileIdentity.key(forPath: path)
-        let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
-        serieID = "\(stem)-\(fileKey)"
+        let names = ImportFormats.VolumeNames(storedName: (path as NSString).lastPathComponent, pathKey: FileIdentity.key(forPath: path),
+                                              arrivedAs: NamedFile(path).name, datasetName: datasetName)
+        serieID = names.seriesID
         let experimentDate = NSString(bytes: header.experimentDate, length: header.experimentDate.count,
                                       encoding: String.Encoding.isoLatin1.rawValue) ?? ""
         let date = Self.calendarDate(experimentDate as String, "%Y%m%d") ?? creationDate(of: path)
@@ -356,9 +406,10 @@ extension DicomFile {
         horos_width = header.width
         horos_numberOfFrames = header.frames
         horos_numberOfSeries = 1
-        storeElements(studyID: "\(name)-\(fileKey)", study: stem, date: date, modality: "ANZ", patientID: name,
-                      name: name, fileType: "ANALYZE")
-        storeSeries(seriesID: serieID ?? "", description: name, sopUID: "\(name)-\(fileKey)", imageID: "\(name)-\(fileKey)")
+        storeElements(studyID: names.studyID, study: names.title, date: date, modality: "ANZ", patientID: names.patientID,
+                      name: names.patientName, fileType: "ANALYZE")
+        storeSeries(seriesID: names.seriesID, description: names.title, sopUID: names.imageID, imageID: names.imageID)
+        storeStack(header.stack, sliceLocations: header.stack.sliceLocations(interval: Double(header.header.sliceThickness)))
         return true
     }
 
@@ -367,23 +418,23 @@ extension DicomFile {
               let data = NSData(contentsOfFile: path) as Data?, data.count > 1 else { return false }
         if data.count > 2 && data[data.startIndex + 2] == 42 { NSLog("LSM File") }
 
-        let name = (path as NSString).lastPathComponent
-        serieID = name
+        let file = NamedFile(path), name = file.name
+        serieID = file.group(name)
         let header = LSMImportHeader(data)
         if let width = header.width { horos_width = width }
         if let height = header.height { horos_height = height }
         if let frames = header.frames { horos_numberOfFrames = frames }
         if let series = header.series { horos_numberOfSeries = series }
 
-        storeElements(studyID: name, study: name, date: creationDate(of: path), modality: "LSM", patientID: name,
+        storeElements(studyID: file.group(name), study: name, date: creationDate(of: path), modality: "LSM", patientID: name,
                       name: name, fileType: "LSM")
         let elements = dicomElements()!
         for index in 0..<max(0, horos_numberOfSeries) {
             let number = index > 0 ? String(index) : ""
-            elements.setObject(number + name, forKey: "seriesID\(number)" as NSString)
+            elements.setObject(number + file.group(name), forKey: "seriesID\(number)" as NSString)
             elements.setObject(number + name, forKey: "seriesDescription\(number)" as NSString)
             elements.setObject(NSNumber(value: Int32(truncatingIfNeeded: index)), forKey: "seriesNumber\(number)" as NSString)
-            elements.setObject(name + number, forKey: "SOPUID\(number)" as NSString)
+            elements.setObject(file.instance(name, number), forKey: "SOPUID\(number)" as NSString)
             elements.setObject(NSNumber(value: Int32(truncatingIfNeeded: index)), forKey: "imageID\(number)" as NSString)
         }
         return true

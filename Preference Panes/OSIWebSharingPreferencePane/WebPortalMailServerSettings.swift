@@ -134,13 +134,12 @@ final class WebPortalMailServerSettings: NSObject {
         if let observation { WebPortalMailStatus.process.stopObserving(observation) }
     }
 
-    /// The rows in the coordinates of a pane read from left to right, then
-    /// put on the other side when the pane was mirrored for its language.
+    /// The rows in the coordinates of a pane read from left to right: the pane
+    /// is mirrored with them, where its language needs it.
     private func layOut(in content: NSView, beside anchor: NSView) {
-        let mirrored = PaneMirror.isNeeded()
         let width = content.bounds.width
-        // Where the sender's field starts, and its label ends, before any mirroring.
-        let fieldX = mirrored ? width - anchor.frame.maxX : anchor.frame.minX
+        // Where the sender's field starts, and its label ends.
+        let fieldX = anchor.frame.minX
         let small = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
         let margin: CGFloat = 10
         let serverY = Self.rowHeight + 8
@@ -169,14 +168,9 @@ final class WebPortalMailServerSettings: NSObject {
         status.frame = NSRect(x: margin + 5, y: 8, width: width - 2 * margin - 10, height: 14)
 
         for view in [label, server, edit, status] as [NSView] {
-            if mirrored {
-                view.frame.origin.x = width - view.frame.maxX
-                view.userInterfaceLayoutDirection = .rightToLeft
-            }
-            view.autoresizingMask = [mirrored ? .minXMargin : .maxXMargin, .maxYMargin]
+            view.autoresizingMask = [.maxXMargin, .maxYMargin]
             content.addSubview(view)
         }
-        if mirrored { label.alignment = .left }
     }
 
     /// The rows as the preferences and the last email are now.

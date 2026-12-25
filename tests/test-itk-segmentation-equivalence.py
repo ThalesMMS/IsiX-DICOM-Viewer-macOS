@@ -18,7 +18,8 @@ spine, with deterministic noise):
   series (the region set to a value, or copied from the source), as brush ROIs
   (named, the preview, merged) and as polygons (resolution 1 and 3): the
   series' voxels, every ROI (texture, points, name, colour, comments, mode,
-  thickness), the notifications, the merges and the view's calls;
+  thickness), the notifications, the merges and the view's calls; each brush
+  ROI is also given the image it is on, which the former classes did not do;
 - the outline of masks (marching squares), largest region or all, at several
   point counts;
 - the volume ITK is handed (size, origin, spacing) for the whole volume, the
@@ -31,6 +32,11 @@ spine, with deterministic noise):
   texture after each.
 
 Both print every result; the outputs must be the same line for line.
+
+The former classes took every image to have the matrix of the first one. In a
+series of several matrices, a localizer before and after the slices, this
+checkout's refuse the whole as a volume, and the region of one image, as a brush
+and as a polygon, is the one the image alone gives.
 Exits 2 without a Debug build or without a revision that has the former classes.
 
     python3 tests/test-itk-segmentation-equivalence.py
@@ -154,7 +160,13 @@ static ViewerController *viewerOver(float *volume, NSMutableArray *pix, NSIntege
 static void dumpROIs(ViewerController *viewer)
 {
     for (NSUInteger i = 0; i < viewer.roiArray.count; i++)
-        for (ROI *roi in viewer.roiArray[i]) StubRecord(@"  slice %lu: %@", (unsigned long)i, [roi describe]);
+        for (ROI *roi in viewer.roiArray[i]) {
+            StubRecord(@"  slice %lu: %@", (unsigned long)i, [roi describe]);
+#if !OLD_ITK
+            // The former classes gave a mask no image: it had no statistics before its image was shown.
+            if (roi.type == tPlain && roi.pix != viewer.pixArray[i]) StubRecord(@"  slice %lu: the mask is not given its image", (unsigned long)i);
+#endif
+        }
 }
 
 static void regionGrowing(std::vector<float> &volume)
@@ -266,6 +278,46 @@ static void importGeometry(std::vector<float> &volume)
     }
 }
 
+#if !OLD_ITK
+// Images of several matrices, a larger localizer before the slices and one
+// after them: each image has the volume its place in the series gives it, one
+// right after the other. The former classes read them as if every image had
+// the matrix of the first.
+static BOOL mixedMatrices(std::vector<float> &volume)
+{
+    enum { LW = 88, LH = 73, N = 5 };
+    const double origin[3] = {-20.3, 11.7, -4.1}, elsewhere[3] = {300, 200, 100};
+    const size_t localizer = LW * LH, plane = W * H;
+    std::vector<float> mixed(2 * localizer + N * plane, 300);
+    std::copy(volume.begin() + 10 * plane, volume.begin() + (10 + N) * plane, mixed.begin() + localizer);
+    NSMutableArray *pix = slicesOver(mixed.data(), LW, LH, 1, elsewhere, 0.3, 0.3, 1.5, NULL);
+    [pix addObjectsFromArray:slicesOver(mixed.data() + localizer, W, H, N, origin, 0.7, 0.7, 1.5, NULL)];
+    [pix addObjectsFromArray:slicesOver(mixed.data() + localizer + N * plane, LW, LH, 1, elsewhere, 0.3, 0.3, 1.5, NULL)];
+    Class segmentation = NSClassFromString(@"ITKSegmentation3D");
+    BOOL ok = [[[segmentation alloc] initWith:pix :mixed.data() :-1] autorelease] == nil;
+    if (!ok) fprintf(stderr, "FAIL: images of several matrices are handed to ITK as one volume\n");
+    NSArray *parameters = @[@200, @2000];
+    for (NSInteger slice = 1; slice <= N; slice++)
+        for (ToolMode type : {(ToolMode)0, tCPolygon}) {
+            ViewerController *viewer = viewerOver(mixed.data(), pix, slice);
+            NSMutableArray *alone = slicesOver(mixed.data() + localizer + (slice - 1) * plane, W, H, 1, origin, 0.7, 0.7, 1.5, NULL);
+            ViewerController *isolated = viewerOver(mixed.data() + localizer + (slice - 1) * plane, alone, 0);
+            struct { ViewerController *viewer; long slice; } runs[] = {{viewer, slice}, {isolated, 0}};
+            for (auto &run : runs) {
+                id grower = [[[segmentation alloc] initWith:run.viewer.pixArray :run.viewer.volume :run.slice] autorelease];
+                [grower regionGrowing3D:run.viewer :nil :run.slice :NSMakePoint(25.7, 30.4) :1 :parameters :NO :0 :NO :0 :type :1 :@"Grown" :NO];
+            }
+            NSArray<ROI *> *grown = viewer.roiArray[slice], *expected = isolated.roiArray[0];
+            if (grown.count != 1 || expected.count != 1 || ![[grown[0] describe] isEqualToString:[expected[0] describe]]) {
+                fprintf(stderr, "FAIL: image %ld of a mixed series: %s, alone %s\n", (long)slice, [[grown.firstObject describe] UTF8String],
+                        [[expected.firstObject describe] UTF8String]);
+                ok = NO;
+            }
+        }
+    return ok;
+}
+#endif
+
 static void unit(double *v) { double l = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); for (int i = 0; i < 3; i++) v[i] /= l; }
 
 static void frame(double *o, const double row[3], const double column[3])
@@ -362,19 +414,31 @@ static void morphology(std::vector<float> &volume)
         for (int xx = 0; xx < 10; xx++)
             if (!(xx >= 3 && xx <= 6 && yy >= 3 && yy <= 6)) masks[1][(yy + 3) * 16 + xx + 3] = 255;
     masks[2].assign(24 * 18, 0);
-    for (int i = 0; i < 24 * 18; i++) masks[2][i] = (volume[7 * W * H + 2000 + i] > 30) ? 255 : 0;
+    // Empty at the edge of the texture: a mask that reaches it was not eroded there, and now is (test-brush-roi-morphology.py).
+    for (int yy = 1; yy < 17; yy++)
+        for (int xx = 1; xx < 23; xx++) masks[2][yy * 24 + xx] = (volume[7 * W * H + 2000 + yy * 24 + xx] > 30) ? 255 : 0;
     for (int m = 0; m < 3; m++)
         for (NSString *operation in @[@"erode", @"dilate", @"open", @"close"])
             for (int radius = 1; radius <= 5; radius++) {
                 ROI *roi = brush(masks[m], widths[m], heights[m]);
                 id filter = [[[filterClass alloc] init] autorelease];
                 SEL selector = NSSelectorFromString([operation stringByAppendingString:@":withStructuringElementRadius:"]);
+#if OLD_ITK
+                // A closing dilates and then erodes the texture cut to the dilated mask, whose straight sides the
+                // former erosion kept, taking what is outside for filled: the region grew by the radius there. It
+                // is given an empty border between the two, which is what the erosion now reads on its own.
+                if ([operation isEqualToString:@"close"]) {
+                    ((void (*)(id, SEL, ROI *, int))objc_msgSend)(filter, @selector(dilate:withStructuringElementRadius:), roi, radius);
+                    [roi addMarginToBuffer:1];
+                    selector = @selector(erode:withStructuringElementRadius:);
+                }
+#endif
                 ((void (*)(id, SEL, ROI *, int))objc_msgSend)(filter, selector, roi, radius);
                 StubRecord(@"brush mask %d %@ radius %d: %@", m, operation, radius, [roi describe]);
             }
 }
 
-int main()
+int main(int argc, char **argv)
 {
     @autoreleasepool {
         NSArray *names = @[OsirixAddROINotification, OsirixROIChangeNotification, OsirixROISelectedNotification];
@@ -386,6 +450,9 @@ int main()
                            [note.userInfo[@"ROI"] name], note.userInfo[@"sliceNumber"]);
             }];
         std::vector<float> volume = phantom();
+#if !OLD_ITK
+        if (argc > 1) return mixedMatrices(volume) ? 0 : 1;
+#endif
         importGeometry(volume);
         regionGrowing(volume);
         contours(volume);
@@ -419,6 +486,11 @@ with tempfile.TemporaryDirectory() as folder:
             print('FAIL: the %s probe exited with %d' % (kind, run.returncode), file=sys.stderr)
             sys.exit(1)
         outputs[kind] = run.stdout.splitlines()
+
+    mixed = subprocess.run([str(probe), 'mixed'], capture_output=True, text=True, timeout=120)
+    if mixed.returncode != 0:
+        print(mixed.stderr[-3000:] or 'FAIL: a series of several matrices ended the probe with %d' % mixed.returncode, file=sys.stderr)
+        sys.exit(1)
 
     old, new = outputs['old'], outputs['new']
     if not old or old[-1] != 'done':

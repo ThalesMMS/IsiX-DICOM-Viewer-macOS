@@ -165,11 +165,64 @@ public final class ROIPixelStatistics: NSObject {
     /// are left in their order.
     @objc(medianOfSamples:)
     public static func median(of samples: ROIPixelSamples) -> Double {
-        let finite = samples.buffer.filter { $0.isFinite }.sorted()
-        guard !finite.isEmpty else { return .nan }
-        let middle = finite.count / 2
-        if finite.count % 2 == 1 { return Double(finite[middle]) }
-        // Promote before adding so two large finite Float values cannot overflow.
-        return (Double(finite[middle - 1]) + Double(finite[middle])) / 2
+        var finite = samples.buffer.filter { $0.isFinite }
+        let count = finite.count
+        guard count > 0 else { return .nan }
+        let middle = count / 2
+        return finite.withUnsafeMutableBufferPointer { buffer in
+            let values = buffer.baseAddress!
+            select(middle, of: values, count: count)
+            if count % 2 == 1 { return Double(values[middle]) }
+            // The selection leaves the smaller half before the middle: the
+            // other middle value is the largest there.
+            var lower = values[0]
+            var i = 1
+            while i < middle {
+                if lower < values[i] { lower = values[i] }
+                i += 1
+            }
+            // Promote before adding so two large finite Float values cannot overflow.
+            return (Double(lower) + Double(values[middle])) / 2
+        }
+    }
+
+    /// Reorders `values` until the one at `middle` is where sorting would put
+    /// it, with none larger before it and none smaller after it. A label asks
+    /// for the median at every step of a drag, and sorting the millions of
+    /// pixels of a radiograph takes longer than the frame. The values are
+    /// finite: a NaN would run past the pivot.
+    private static func select(_ middle: Int, of values: UnsafeMutablePointer<Float>, count: Int) {
+        var low = 0, high = count - 1
+        // An order of the values that keeps splitting badly is sorted in the end.
+        var rounds = 2 * (Int.bitWidth - count.leadingZeroBitCount)
+        while low < high {
+            if rounds == 0 {
+                var rest = UnsafeMutableBufferPointer(start: values + low, count: high - low + 1)
+                rest.sort()
+                return
+            }
+            rounds -= 1
+            let a = values[low], b = values[low + (high - low) / 2], c = values[high]
+            let pivot = max(min(a, b), min(max(a, b), c))
+            var i = low, j = high
+            while i <= j {
+                while values[i] < pivot { i += 1 }
+                while pivot < values[j] { j -= 1 }
+                if i <= j {
+                    let value = values[i]
+                    values[i] = values[j]
+                    values[j] = value
+                    i += 1
+                    j -= 1
+                }
+            }
+            if middle <= j {
+                high = j
+            } else if middle >= i {
+                low = i
+            } else {
+                return
+            }
+        }
     }
 }

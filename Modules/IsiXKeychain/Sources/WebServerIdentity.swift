@@ -13,31 +13,110 @@ import Security
 
 /// The identity the web portal and XML-RPC serve HTTPS with: the one the
 /// preferences chose, or else a self-signed certificate made the first time
-/// either server needs it and kept in the user's Keychain.
+/// either server needs it and kept in the user's Keychain. That certificate is
+/// valid for a year and another takes its place once it expires, or when the
+/// preferences ask for it. One the user or an issuer brought is never replaced.
 public enum WebServerIdentity {
     private static let creation = NSLock()
 
+    /// Posted once another certificate took the place of the one made here, on
+    /// the thread that made it: a server that is running still presents the
+    /// former one.
+    public static let didRenewNotification = Notification.Name("IsiXWebServerIdentityDidRenew")
+
+    /// Where the identities are named and made: the user's Keychain, or a test's.
+    struct Store {
+        var preferred: (String) -> SecIdentity? = { KeychainIdentities.preferredIdentity(forName: $0) }
+        var prefer: (SecIdentity, String) -> Bool = { KeychainIdentities.setPreferredIdentity($0, forName: $1) == errSecSuccess }
+        var make: () -> SecIdentity? = { makeSelfSignedIdentity() }
+    }
+
     /// The identity and the certificate chain its peers are shown, made if
-    /// there is none; nil when none could be read or made.
+    /// there is none or the one made here has expired; nil when none could be
+    /// read or made. Without `createIfMissing` it is read as it is.
     public static func identityAndChain(createIfMissing: Bool = true) -> (identity: SecIdentity, chain: [SecCertificate])? {
-        var identity = KeychainIdentities.preferredIdentity(forName: KeychainIdentities.webServerName)
-        if identity == nil && createIfMissing {
-            // The portal and XML-RPC start together: the second to come
-            // waits for the first one's identity instead of making another.
-            creation.lock()
-            identity = KeychainIdentities.preferredIdentity(forName: KeychainIdentities.webServerName)
-            if identity == nil {
-                createSelfSignedIdentity()
-                identity = KeychainIdentities.preferredIdentity(forName: KeychainIdentities.webServerName)
-            }
-            creation.unlock()
-        }
-        guard let identity else { return nil }
+        guard let identity = current(createIfMissing: createIfMissing, in: Store()) else { return nil }
         return (identity, KeychainIdentities.certificateChain(for: identity) ?? [])
+    }
+
+    static func current(createIfMissing: Bool, in store: Store, now: Date = Date()) -> SecIdentity? {
+        let name = KeychainIdentities.webServerName
+        func serves(_ identity: SecIdentity?) -> Bool {
+            guard let identity else { return false }
+            return !(isMadeHere(identity) && hasExpired(identity, now: now))
+        }
+        let found = store.preferred(name)
+        guard createIfMissing, !serves(found) else { return found }
+        // The portal and XML-RPC start together: the second to come
+        // waits for the first one's identity instead of making another.
+        let (identity, renewed) = creation.withLock { () -> (SecIdentity?, Bool) in
+            let found = store.preferred(name)
+            guard !serves(found) else { return (found, false) }
+            let made = store.make().map { store.prefer($0, name) } ?? false
+            return (store.preferred(name), made && found != nil)
+        }
+        if renewed { NotificationCenter.default.post(name: didRenewNotification, object: nil) }
+        return identity
+    }
+
+    /// Whether the portal, left to the preferences, presents a certificate made here.
+    public static var portalPresentsOneMadeHere: Bool { portalPresentsOneMadeHere(in: Store()) }
+
+    static func portalPresentsOneMadeHere(in store: Store) -> Bool {
+        (store.preferred(KeychainIdentities.portalName) ?? store.preferred(KeychainIdentities.webServerName)).map(isMadeHere) ?? false
+    }
+
+    /// Makes another certificate for the servers that present one made here,
+    /// expired or not; answers its expiration, or nil when there is no such
+    /// server or it could not be made. The former one stays in the Keychain.
+    public static func renew() -> Date? { renew(in: Store()) }
+
+    static func renew(in store: Store) -> Date? {
+        let (expiration, names) = creation.withLock { () -> (Date?, [String]) in
+            let names = [KeychainIdentities.webServerName, KeychainIdentities.portalName].filter {
+                store.preferred($0).map(isMadeHere) ?? false
+            }
+            guard !names.isEmpty, let made = store.make() else { return (nil, []) }
+            let changed = names.filter { store.prefer(made, $0) }
+            return (changed == names ? expiration(of: made) : nil, changed)
+        }
+        if names.contains(KeychainIdentities.webServerName) {
+            NotificationCenter.default.post(name: didRenewNotification, object: nil)
+        }
+        return expiration
+    }
+
+    /// Whether the certificate of `identity` is one of `makeSelfSignedIdentity`:
+    /// self-signed, with the whole subject given there.
+    static func isMadeHere(_ identity: SecIdentity) -> Bool {
+        guard let certificate = KeychainIdentities.certificate(of: identity), KeychainIdentities.isSelfIssued(certificate),
+              let values = SecCertificateCopyValues(certificate, [kSecOIDX509V1SubjectName] as CFArray, nil) as? [String: Any],
+              let name = values[kSecOIDX509V1SubjectName as String] as? [String: Any],
+              let fields = name[kSecPropertyKeyValue as String] as? [[String: Any]] else { return false }
+        let found = fields.map { [$0[kSecPropertyKeyLabel as String] as? String, $0[kSecPropertyKeyValue as String] as? String] }
+        return Set(found) == Set(subject.map { [$0.identifier, $0.value] })
+    }
+
+    private static func expiration(of identity: SecIdentity) -> Date? {
+        KeychainIdentities.certificate(of: identity).flatMap { PortalCertificateManager.expiration(of: $0) }
+    }
+
+    private static func hasExpired(_ identity: SecIdentity, now: Date) -> Bool {
+        expiration(of: identity).map { !($0 > now) } ?? false
     }
 
     /// The subject of the certificate made here: it says where the
     /// certificate comes from to whoever browses the Keychain.
+    private static let subject: [(field: String, identifier: String, value: String)] = [
+        ("C", kSecOIDCountryName as String, "BR"),
+        ("ST", kSecOIDStateProvinceName as String, "SC"),
+        ("L", kSecOIDLocalityName as String, "Florianopolis"),
+        ("O", kSecOIDOrganizationName as String, "Horos Team"),
+        ("OU", kSecOIDOrganizationalUnitName as String, "Open Source"),
+        ("CN", kSecOIDCommonName as String, "Horos HTTP Server"),
+        ("emailAddress", kSecOIDEmailAddress as String, "horos@horosproject.org"),
+    ]
+
     static let requestConfiguration = """
         [ req ]
         distinguished_name  = req_distinguished_name
@@ -45,13 +124,7 @@ public enum WebServerIdentity {
         x509_extensions     = server_extensions
 
         [ req_distinguished_name ]
-        C                   = BR
-        ST                  = SC
-        L                   = Florianopolis
-        O                   = Horos Team
-        OU                  = Open Source
-        CN                  = Horos HTTP Server
-        emailAddress        = horos@horosproject.org
+        \(subject.map { $0.field.padding(toLength: 20, withPad: " ", startingAt: 0) + "= " + $0.value }.joined(separator: "\n"))
 
         [ server_extensions ]
         basicConstraints = critical,CA:FALSE

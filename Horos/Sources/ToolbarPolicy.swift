@@ -174,6 +174,7 @@ public final class ToolbarPolicy: NSObject {
         guard let item else { return }
         _ = flatInstaller
         ToolbarImage.normalize(for: item)
+        PictureButtonNames.name(in: item.view, title: item.label, help: item.toolTip)
         flatten(item)
         ToolPaletteCell.adoptToolPalettes(in: item.view)
         ToolbarMenuBridge.install(for: item)
@@ -349,9 +350,13 @@ public final class ToolbarPolicy: NSObject {
         screenFrame
     }
 
+    /// The viewer's Window menu choice for this session. Inactivity and
+    /// fullscreen can temporarily hide a toolbar without changing this.
+    static var viewerToolbarHidden = false
+
     @objc(shouldKeepDetachedToolbarVisibleWhenFullScreen:)
     public static func shouldKeepDetachedToolbarVisible(whenFullScreen fullScreen: Bool) -> Bool {
-        !fullScreen
+        !fullScreen && !viewerToolbarHidden
     }
 
     /// A strip pinned above the image (the image slider) gives its height to
@@ -393,6 +398,130 @@ public final class ToolbarPolicy: NSObject {
             }
         }
         return result
+    }
+}
+
+/// The names of the buttons and matrix cells that a nib gives only a picture,
+/// which VoiceOver would read as "button" and no more. Named here, from the
+/// catalogs, and not in each language's copy of the nib: the tooltip a nib gives
+/// a matrix cell is not one that NSMatrix or accessibility answers.
+@MainActor
+enum PictureButtonNames {
+    /// Names those in `view` that have no accessibility label: by the tooltip
+    /// of their own, by their picture, or, for one alone, by `title`, what the
+    /// toolbar calls the view. One without a tooltip in the nib takes its name
+    /// for it, unless `help`, the tooltip of the toolbar's item, says as much.
+    static func name(in view: NSView?, title: String? = nil, help: String? = nil) {
+        guard let view else { return }
+        nameROITool(in: view)
+        let controls = Self.controls(in: view)
+        let pictures = Set(controls.map(\.picture))
+        var unnamed: [Control] = []
+        for control in controls where (control.label ?? "").isEmpty {
+            if let tip = control.toolTip, !tip.isEmpty {
+                control.setLabel(tip)
+            } else if let name = tool(control.picture) {
+                control.setLabel(name)
+            } else if let name = untoldName(control.picture, among: pictures) {
+                control.setLabel(name)
+                control.setToolTip(name)
+            } else {
+                unnamed.append(control)
+            }
+        }
+        if let title, !title.isEmpty, controls.count == 1, unnamed.count == 1 {
+            unnamed[0].setLabel(title)
+            if (help ?? "").isEmpty { unnamed[0].setToolTip(title) }
+        }
+    }
+
+    /// The tool after the one that scrolls, in a palette with a pull-down of
+    /// ROI types, shows the picture of the type last chosen there: its name
+    /// cannot be that picture's.
+    private static func nameROITool(in view: NSView) {
+        let palettes = view.subviews.flatMap { [$0] + $0.subviews }
+        guard palettes.contains(where: { $0 is NSPopUpButton }) else { return }
+        for case let matrix as NSMatrix in palettes {
+            guard let scroll = matrix.cells.firstIndex(where: { $0.image?.name() == "Stack" }) else { continue }
+            matrix.cells[(scroll + 1)...].first { ($0.accessibilityLabel() ?? "").isEmpty }?
+                .setAccessibilityLabel(NSLocalizedString("ROI", comment: ""))
+        }
+    }
+
+    /// Of the pictures of the tools that have a tooltip in the nibs.
+    private static func tool(_ picture: String) -> String? {
+        switch picture {
+        case "WLWW": NSLocalizedString("Window Level / Window Width", comment: "")
+        case "Move": NSLocalizedString("Move", comment: "")
+        case "Zoom": NSLocalizedString("Zoom", comment: "")
+        case "Rotate": NSLocalizedString("Rotate", comment: "")
+        case "Stack": NSLocalizedString("Scroll", comment: "")
+        case "3DRotate": NSLocalizedString("Rotate around the focal point", comment: "")
+        case "3DRotateCamera": NSLocalizedString("Rotate the camera", comment: "")
+        case "3DCut": NSLocalizedString("Sculpt: Delete, Return or Tab key", comment: "")
+        case "bonesRemoval": NSLocalizedString("Click on a bone to remove it", comment: "")
+        case "3DCutWrite": NSLocalizedString("Save 3D Scissor State", comment: "")
+        case "3DCutRead": NSLocalizedString("Load 3D Scissor State", comment: "")
+        case "smalltrash": NSLocalizedString("Delete 3D Scissor State", comment: "")
+        default: nil
+        }
+    }
+
+    /// Of the pictures without a tooltip in one nib or more, some of which
+    /// mean what the others of the view tell.
+    private static func untoldName(_ picture: String, among pictures: Set<String>) -> String? {
+        switch picture {
+        case "Next": NSLocalizedString("Next Patient", comment: "")
+        case "Prev": NSLocalizedString("Previous Patient", comment: "")
+        case "AxialSmall": NSLocalizedString("Axial View", comment: "")
+        case "CorSmall": NSLocalizedString("Coronal View", comment: "")
+        case "SagSmall": pictures.contains("SagSmallOpposite") ? NSLocalizedString("Left Sagittal View", comment: "")
+                                                               : NSLocalizedString("Sagittal View", comment: "")
+        case "SagSmallOpposite": NSLocalizedString("Right Sagittal View", comment: "")
+        case "Length": NSLocalizedString("Length", comment: "")
+        case "Oval": NSLocalizedString("Oval ROI", comment: "")
+        case "Point": pictures.contains("Stack") ? NSLocalizedString("Point", comment: "") : NSLocalizedString("3D Point", comment: "")
+        case "curvedROI": NSLocalizedString("Curved Path", comment: "")
+        case "HUDLeftArrowButtonNeutral": NSLocalizedString("Previous page", comment: "")
+        case "HUDRightArrowButtonNeutral": NSLocalizedString("Next page", comment: "")
+        default: nil
+        }
+    }
+
+    /// A button, or a cell of a matrix, that shows a picture and no text.
+    @MainActor
+    struct Control {
+        let button: NSButton?
+        let matrix: NSMatrix?
+        let cell: NSButtonCell
+        let picture: String
+
+        /// Nil for a cell with text, or with a picture of AppKit, which has its own description.
+        init?(button: NSButton? = nil, matrix: NSMatrix? = nil, cell: NSCell?) {
+            guard let cell = cell as? NSButtonCell, !(cell is NSPopUpButtonCell), cell.imagePosition == .imageOnly || cell.title.isEmpty,
+                  let image = cell.image else { return nil }
+            let picture = image.name() ?? ""
+            guard !picture.hasPrefix("NS") else { return nil }
+            (self.button, self.matrix, self.cell, self.picture) = (button, matrix, cell, picture)
+        }
+
+        var label: String? { button?.accessibilityLabel() ?? cell.accessibilityLabel() }
+        var toolTip: String? { button?.toolTip ?? matrix?.toolTip(for: cell) }
+
+        func setLabel(_ label: String) {
+            if let button { button.setAccessibilityLabel(label) } else { cell.setAccessibilityLabel(label) }
+        }
+
+        func setToolTip(_ toolTip: String) {
+            button?.toolTip = toolTip
+            matrix?.setToolTip(toolTip, for: cell)
+        }
+    }
+
+    static func controls(in view: NSView) -> [Control] {
+        if let matrix = view as? NSMatrix { return matrix.cells.compactMap { Control(matrix: matrix, cell: $0) } }
+        if let button = view as? NSButton { return Control(button: button, cell: button.cell).map { [$0] } ?? [] }
+        return view.subviews.flatMap(controls)
     }
 }
 

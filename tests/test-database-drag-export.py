@@ -10,7 +10,9 @@ was dragged; the promise advertises the folder and, for DICOM drags only, the
 database object identifiers so albums and Sources keep working; its writer is
 called with the drop URL and delivers the completion; staging commits whole,
 never over an existing destination, and discards only what it created; every
-pasteboard item's identifiers are read, not just the first.
+pasteboard item's identifiers are read, not just the first; the rows dragged
+together ask once for the password of a protected export, never go in clear
+without that choice, and show each reason they failed for once.
 """
 from pathlib import Path
 import subprocess
@@ -139,7 +141,24 @@ pb.writeObjects(items)
 let ids = PasteboardObjectIdentifiers.identifiers(on: pb, types: ["com.horos.dbobjectxids"])
 expect(ids == ["a", "b"], "every item's identifiers are read once: \(ids)")
 expect(PasteboardObjectIdentifiers.identifiers(on: pb, types: ["nothing"]).isEmpty, "an absent type yields nothing")
-print("ok: batch drag export names, reports, frames, promise, staging and identifiers")
+
+// 7. A protected export with a password, without one, and one without protection.
+nonisolated(unsafe) var questions = 0
+func decide(_ decisions: DatabaseDragDecisions, encrypt: Bool = true, given: String = "", _ answer: DatabaseDragDecisions.Protection) -> String? {
+    do { return try decisions.password(encrypt: encrypt, given: given) { questions += 1; return answer } ?? "in clear" }
+    catch { return (error as NSError).code == NSUserCancelledError ? nil : "another error" }
+}
+expect(decide(DatabaseDragDecisions(event: 1), encrypt: false, .cancelled) == "in clear" && questions == 0, "an export without protection asks nothing")
+expect(decide(DatabaseDragDecisions(event: 1), given: "given", .cancelled) == "given" && questions == 0, "a password given is used without asking")
+let typed = DatabaseDragDecisions(event: 1)
+expect(decide(typed, .password("typed")) == "typed" && decide(typed, .unprotected) == "typed" && questions == 1, "the rows of a drag ask once")
+expect(decide(DatabaseDragDecisions(event: 1), .unprotected) == "in clear" && questions == 2, "no protection is the user's choice")
+expect(decide(DatabaseDragDecisions(event: 1), .cancelled) == nil, "a cancelled question cancels the export")
+expect(decide(DatabaseDragDecisions(event: 1), .password("")) == nil, "an empty password never means an export in clear")
+func failure(_ code: Int, _ reason: String) -> NSError { NSError(domain: NSCocoaErrorDomain, code: code, userInfo: [NSLocalizedDescriptionKey: reason]) }
+expect(typed.shows(failure(4, "gone")) && !typed.shows(failure(4, "gone")) && typed.shows(failure(4, "full")), "a drag shows each reason once")
+expect(!typed.shows(failure(NSUserCancelledError, "cancelled")), "a cancellation is no failure to show")
+print("ok: batch drag export names, reports, frames, promise, staging, identifiers, password and failures")
 '''
 
 if not failures:

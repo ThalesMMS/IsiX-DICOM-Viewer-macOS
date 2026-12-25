@@ -62,6 +62,8 @@ final class ROIMaskSeriesCommands: NSObject, NSMenuItemValidation {
         // drawn finished, so that the mask has all of it. The ROIs are saved
         // as Compute Volume saves them, so that the new viewer shows them too.
         viewer.checkEverythingLoaded()
+        // The thickness of a slice of the mask is told from the first and the last.
+        viewer.putSlicesInSpatialOrder()
         viewer.horos_imageView?.stopROIEditingForce(true)
         for movie in 0..<max(Int(viewer.horos_maxMovieIndex), 0) {
             viewer.saveROI(movie)
@@ -105,6 +107,7 @@ final class ROIMaskSeriesCommands: NSObject, NSMenuItemValidation {
         _ = Unmanaged.passRetained(opened)
 
         opened.setPostprocessed(true)
+        opened.imageViewsState.isMask = true
         _ = opened.computeInterval()
         opened.setWindowTitle(viewer)
         if let volume = mask.volume {
@@ -115,7 +118,9 @@ final class ROIMaskSeriesCommands: NSObject, NSMenuItemValidation {
         }
         // 0 black, 1 white.
         opened.setWL(0.5, ww: 1)
-        opened.setImageIndex(viewer.imageIndex())
+        // The image shown, by its place in the stack: the copies are in the order of
+        // the stack, and imageIndex() counts from the other end when the series is flipped.
+        opened.setImageIndex(Int(viewer.horos_imageView?.curImage ?? 0))
         opened.imageView()?.sendSyncMessage(0)
         opened.adjustSlider()
         opened.window?.makeKeyAndOrderFront(viewer)
@@ -161,6 +166,11 @@ final class ROIMaskSeriesCommands: NSObject, NSMenuItemValidation {
             // The copy takes the place of the image as values: a colour image
             // gives a mask of values too.
             pix.isRGB = false
+            // Its 0 and 1 are no activity, as those of a PET are, and not what
+            // the image measures.
+            pix.horos_hasSUV = false
+            pix.quantitativeFrame = nil
+            pix.valuesWereReplaced = true
             memset(pixels, 0, count * MemoryLayout<Float>.size)
             for roi in index < roisByImage.count ? roisByImage[index] : [] {
                 // The copy has no stack: its one plane is its own, number 0.

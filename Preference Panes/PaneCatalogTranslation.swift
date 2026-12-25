@@ -487,6 +487,17 @@ enum PaneMirror {
         }
     }
 
+    /// Mirrors the windows of a pane's nib, the pane's own and its sheets, in
+    /// a language that needs it: once, when the rows the pane builds in code,
+    /// laid out from left to right, are among those of the nib.
+    @MainActor
+    static func mirrorWindows(of topLevelObjects: NSArray?) {
+        guard isNeeded() else { return }
+        for case let window as NSWindow in topLevelObjects ?? [] {
+            if let content = window.contentView { mirror(contentsOf: content) }
+        }
+    }
+
     /// Tells `view` the direction and mirrors what it holds.
     private static func mirror(_ view: NSView) {
         view.userInterfaceLayoutDirection = .rightToLeft
@@ -543,7 +554,8 @@ extension NSPreferencePane {
     /// and the columns of their tables to their headers, which a translation
     /// makes longer than the nib's column ("Send" is "Отправить"). In a
     /// language written from right to left those windows are mirrored, unless
-    /// the pane lays its own rows out afterwards (`mirrors` false).
+    /// the pane lays its own rows out afterwards (`mirrors` false): it then
+    /// mirrors them itself, with `PaneMirror.mirrorWindows(of:)`.
     @MainActor
     @discardableResult
     func instantiatePaneNib(named name: String, mirrors: Bool = true, topLevelObjects: inout NSArray?) -> Bool {

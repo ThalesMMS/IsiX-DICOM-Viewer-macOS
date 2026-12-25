@@ -8,6 +8,16 @@
 // Thales Matheus Mendonca Santos - January 2026
 //
 
+//  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS)
+//
+//  This file is free software: you can redistribute it and/or modify it under the
+//  terms of the GNU Lesser General Public License as published by the Free
+//  Software Foundation, version 3 of the License.
+//
+//  It is distributed in the hope that it will be useful, but WITHOUT ANY
+//  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+//  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
+
 import AppKit
 import IsiXPluginKit
 import os
@@ -40,15 +50,17 @@ public final class Dcmtag2tablePlugin: IsiXPlugin {
         context = nil
     }
 
-    /// Collects the series to export on the main actor and asks where to save
-    /// the CSV. An error thrown here is shown to the user by the application.
+    /// Notes what is selected and asks where to save the CSV; the database is
+    /// read after that, in the export's task. An error thrown here is shown to
+    /// the user by the application.
     private func startExport(_ invocation: IsiXCommandInvocation) throws {
         guard let context else { return }
         if let exportTask, !exportTask.isFinished {
             throw ExportError("An export is already running.")
         }
 
-        let files = try seriesFiles(in: context.database())
+        let database = try context.database().pinned()
+        let source = SeriesFiles(database: database, selection: try database.selection(), log: log)
         let panel = NSSavePanel()
         panel.title = Self.title
         panel.nameFieldStringValue = Exporter.defaultFileName()
@@ -58,89 +70,64 @@ public final class Dcmtag2tablePlugin: IsiXPlugin {
         if let window = resultWindow, window.isVisible, window.attachedSheet == nil {
             panel.beginSheetModal(for: window) { [weak self] response in
                 guard response == .OK, let url = panel.url else { return }
-                MainActor.assumeIsolated { self?.export(files, to: url) }
+                MainActor.assumeIsolated { self?.export(source, to: url) }
             }
         } else if panel.runModal() == .OK, let url = panel.url {
-            export(files, to: url)
+            export(source, to: url)
         }
     }
 
-    /// Reads the headers and writes the CSV in a task, then shows the result.
-    private func export(_ files: [String], to destination: URL) {
+    /// Finds the files, reads their headers and writes the CSV in a task, then
+    /// shows the result.
+    private func export(_ source: SeriesFiles, to destination: URL) {
         guard let context else { return }
         if let exportTask, !exportTask.isFinished {
             presentResult("An export is already running.")
             return
         }
-        let exporter = Exporter(files: files, destination: destination, log: log)
+        let exporter = Exporter(source: source, destination: destination, log: log)
         do {
             exportTask = try context.startTask(named: "dcmtag2table export") { [weak self] progress in
-                let message: String
+                let report: Exporter.Report
                 do {
-                    message = try exporter.run(progress: progress)
+                    report = try await exporter.run(progress: progress)
                 } catch is CancellationError {
                     return
                 } catch {
-                    message = error.localizedDescription
+                    report = Exporter.Report(message: error.localizedDescription, isIncomplete: false)
                 }
-                await MainActor.run { self?.presentResult(message) }
+                await MainActor.run { self?.presentResult(report.message, isIncomplete: report.isIncomplete) }
             }
         } catch {
             presentResult(error.localizedDescription)
         }
     }
 
-    /// One file per series (its first image's): the selected studies and series
-    /// of the database window, or every series of the database when nothing is selected.
-    private func seriesFiles(in database: IsiXDatabase) throws -> [String] {
-        let selection = try database.selection()
-        var seriesList: [IsiXSeries] = []
-        if selection.studies.isEmpty && selection.series.isEmpty {
-            log.notice("No selection in the database window, exporting the entire database...")
-            for study in try database.studies(matching: IsiXStudyQuery()) {
-                seriesList += try database.series(inStudy: study.studyInstanceUID)
+    /// Shows the result in a sheet of the database window, or in an alert of its
+    /// own when that window is closed, minimized or has a sheet already.
+    private func presentResult(_ message: String, isIncomplete: Bool = false) {
+        onMainRunLoop { [weak self] in
+            let alert = NSAlert()
+            alert.messageText = Self.title
+            alert.informativeText = message
+            alert.alertStyle = isIncomplete ? .warning : .informational
+            if let window = self?.resultWindow, window.isVisible, window.attachedSheet == nil {
+                alert.beginSheetModal(for: window)
+            } else {
+                alert.runModal()
             }
-        } else {
-            log.notice("Processing \(selection.studies.count) selected study(ies) and \(selection.series.count) series...")
-            for study in selection.studies {
-                seriesList += try database.series(inStudy: study.studyInstanceUID)
-            }
-            seriesList += selection.series
-        }
-
-        var files: [String] = []
-        var processedSeriesUIDs = Set<String>()
-        var skippedSeries = 0
-        for series in seriesList where processedSeriesUIDs.insert(series.seriesInstanceUID).inserted {
-            let images = try database.images(inSeries: series.seriesInstanceUID)
-                .sorted { ($0.instanceNumber ?? .max) < ($1.instanceNumber ?? .max) }
-            guard let file = images.lazy.compactMap(\.file).first else {
-                skippedSeries += 1
-                continue
-            }
-            files.append(file.path)
-        }
-
-        if skippedSeries > 0 {
-            log.notice("Skipped \(skippedSeries) series with no images or invalid paths.")
-        }
-        if files.isEmpty {
-            throw ExportError("No valid series found to export. Please select studies or series in the database window.")
-        }
-        return files
-    }
-
-    private func presentResult(_ message: String) {
-        let alert = NSAlert()
-        alert.messageText = Self.title
-        alert.informativeText = message
-        alert.alertStyle = .informational
-        if let window = resultWindow, window.isVisible, window.attachedSheet == nil {
-            alert.beginSheetModal(for: window)
-        } else {
-            alert.runModal()
         }
     }
+}
+
+/// Runs `body` from the main run loop, not from the main queue or a main-actor
+/// task: a modal opened inside a block of either serves neither, and what waits
+/// for them in the application would stop until someone answers.
+private func onMainRunLoop(_ body: @escaping @MainActor @Sendable () -> Void) {
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+        MainActor.assumeIsolated(body)
+    }
+    CFRunLoopWakeUp(CFRunLoopGetMain())
 }
 
 struct ExportError: LocalizedError {

@@ -43,12 +43,20 @@ the source compiles as it is.
   one buffer (`-[ViewerController volumePtr]`). `-[ViewerController
   needsDisplayUpdate]`, and the end of each command, commit the images whose
   pixels changed; a commit changes the viewer's image in memory, never the
-  files. Each command reads the images again, so it sees the pixels as they
-  are.
+  files. An image the user changed since the plugin read it keeps the user's
+  pixels: the commit fails, and `fImage` has the image as it is now for the
+  next change, as from a window of the plugin. Each command reads the images again, so it sees the pixels as they
+  are, with the spacing, the position and the identifier they have now: the
+  `DCMPix` objects stay the same and take the values of a series calibrated or
+  a stack turned since. A value the plugin set stays until the application's
+  own changes.
 - **ROIs.** `-roiList` gives the legacy lists, one mutable array per image. A
   ROI the plugin creates joins the viewer when it is added to a list and the
   viewer is updated (or the command ends); a ROI taken out of its list is
-  removed; a ROI read from the viewer stands for the application's ROI, and
+  removed; one put in the list of another image instead moves there, and one
+  put in several lists has a copy on each (a ROI the application cannot be
+  given again, as a brush the user painted, stays where it was, and the
+  command fails); a ROI read from the viewer stands for the application's ROI, and
   its setters, `-rotate::` and `-roiMove:` change it at once. The same ROI is
   the same object from one read to the next. Points have pixel centres at half
   coordinates, as the application keeps them. A plugin that works from a
@@ -136,7 +144,13 @@ From the application's source:
 tools/port-legacy-plugin.py --source <legacy plugin folder> --output <folder> [--sdk <SDK folder>]
 ```
 
-The legacy folder is only read. The converter reads the plugin's Xcode
+The legacy folder is only read: the converter refuses an output that would put
+the project on that folder, in it or around it. It also refuses a project that
+is already there. `--replace` replaces a project converted before, once the new
+one is complete, and discards the changes made in it by hand; a conversion that
+fails leaves the former project as it was.
+
+The converter reads the plugin's Xcode
 project, when it has one, for the target that builds the plugin: the files it
 compiled (each with its manual reference counting or ARC, as the project set
 it) and copied, its prefix header, its Info.plist and its frameworks. It
@@ -167,7 +181,8 @@ Then build it in Xcode, or with
 `xcodebuild -project <Module>.xcodeproj -configuration Release ISIX_SDK_DIR=<SDK folder>`,
 or, from the application's source, with
 `tools/build-isix-legacy-plugin.py --sdk <SDK folder> --project <folder>/<Module> --output <folder>`.
-`tools/build-isix-legacy-plugin.py --source` converts and builds in one step. Like Xcode, it fails on
+`tools/build-isix-legacy-plugin.py --source` converts and builds in one step; its `--keep-project <folder>`
+keeps the converted project, under the same rules (and `--replace`) as the converter's `--output`. Like Xcode, it fails on
 an error in ibtool's report (ibtool may exit with 0 after one) and when a nib the project lists is not
 in the bundle, and leaves no bundle then.
 
@@ -190,7 +205,8 @@ the same return values, the same delegate callback with the same arguments.
 | `-beginSheetForDirectory:file:(types:)modalForWindow:...`, `-runModalForDirectory:file:(types:)`, `-runModalForTypes:`, `-setRequiredFileType:`, `-filenames`, `NSOKButton`... | `IsiXLegacyPanelBeginSheet()`, `IsiXLegacyPanelRunModal()`, `IsiXLegacyPanelSetRequiredFileType()`, `IsiXLegacyPanelFilenames()`, `NSModalResponseOK`... |
 | `+[NSBundle loadNibNamed:owner:]` | `IsiXLegacyLoadNibNamed()`: the top-level objects retained for the owner, as before |
 | `NSCalendarDate`, `-[NSDate dateWithCalendarFormat:timeZone:]`, `-descriptionWithCalendarFormat:timeZone:locale:` | `IsiXLegacyCalendarDate` (on `NSCalendar`, with the legacy `%` formats) |
-| `-removeFileAtPath:handler:`, `-copyPath:toPath:handler:`, `-movePath:toPath:handler:`, `-createDirectoryAtPath:attributes:`, `-directoryContentsAtPath:`, `-fileAttributesAtPath:traverseLink:`, `+[NSString stringWithContentsOfFile:]` | Their `...Item...:error:` and `...error:` forms, when the handler is nil and the arguments allow |
+| `-removeFileAtPath:handler:`, `-copyPath:toPath:handler:`, `-movePath:toPath:handler:`, `-createDirectoryAtPath:attributes:`, `-directoryContentsAtPath:`, `-fileAttributesAtPath:traverseLink:` | Their `...Item...:error:` and `...error:` forms, when the handler is nil and the arguments allow |
+| `+[NSString stringWithContentsOfFile:]`, also of `NSMutableString` | `IsiXLegacyStringWithContentsOfFile()`: first `+stringWithContentsOfFile:usedEncoding:error:`, which recognises UTF-8, a byte order mark and the file's encoding attribute; when it gives nil, the default C string encoding, as the legacy call read every other file |
 | `objc_collectingEnabled()`, `objc_collect()`, `[NSGarbageCollector defaultCollector]`, `NSMakeCollectable()` (manual reference counting), `GCC_ENABLE_OBJC_GC` | What they amount to without the collector: `NO`, nothing, nil, the object itself; the setting is dropped |
 | Former SDK, `ppc`/`i386`, `-undefined dynamic_lookup`, `libstdc++` | The project's settings |
 | A xib set to build for a system before macOS 15 (`IBDocument.SystemTarget` and the Cocoa plugin's dependency in the IB 3 archive format, the `<deployment version>` of the document format); ibtool refuses one before 10.6 | The plugin's system (macOS 15); the document format's version is dropped, so it follows the project |
@@ -215,10 +231,11 @@ The converter does steps 1 to 3; they are what a port by hand would do.
    Remove `ToolbarNames`, `FileFormats`, `HorosCompatiblePlugin` and
    `Requirements`. Set `NSPrincipalClass` to
    `$(PRODUCT_MODULE_NAME).IsiXLegacyPluginEntry`, `IsiXPluginAPIVersion` to 1,
-   `IsiXPluginCapabilities` to `viewer.read`, `viewer.write` and `roi`, with
-   `database.read` when the plugin uses the database classes,
+   `IsiXPluginCapabilities` to `viewer.read`, `viewer.write`, `viewer.unit`
+   and `roi`, with `database.read` when the plugin uses the database classes,
    `database.write` when it changes a study, series, image or album, and
-   `database.import` when it imports files or writes DICOM; and give the
+   `database.import` when it imports files or writes DICOM, with
+   `database.modality` when it calls `setModalityAsSource:`; and give the
    bundle a `CFBundleIdentifier`, a `CFBundleName` and a
    `CFBundleShortVersionString`. When the old principal class names no class of
    the plugin, as in some legacy plugins, the plugin's only subclass of
@@ -317,23 +334,23 @@ port's to make in the source.
 | `-deleteROI:`, `-deleteSeriesROIwithName:`, removing from a list | removed from the viewer | `IsiXViewer.removeROI(_:)` |
 | `-[ROI setName:]`, `comments`, `ROImode`/`setROIMode:`, `displayTextualData`, `-selectROI:deselectingOther:`, `-deselectAllROIs`, `-renameSeriesROIwithName:newName:` | changed at once | `IsiXViewer.updateROI(_:_:)`: `name`, `comment`, `isSelected`, `showsTextBox` |
 | `-[ROI points]`, `setPoints:`, `addPoint:`, `setPoint:atIndex:`, `pointAtIndex:`, `rect`/`setROIRect:`, `-roiMove:`, `-rotate::` | changed at once; a rotated rectangle or oval becomes a polygon | `IsiXViewer.updateROI(_:_:)`: `points`, `kind` |
-| `-[ROI type]`, `name`, `centroid`, `MesureLength:`, `Length::`, `LengthFrom:to:inPixel:`, `roiArea`, `valid` | computed in the kit as the application does (lengths in cm, areas in cm²) | — |
+| `-[ROI type]`, `name`, `centroid`, `MesureLength:`, `Length::`, `LengthFrom:to:inPixel:`, `roiArea`, `valid` | computed in the kit as the application does (lengths in cm, areas in cm²): the area of a polygon or a pencil stroke is that of `splinePoints`; the application is asked for a brush ROI in a viewer, and whether a polygon there was a rectangle, whose sides it does not smooth | `IsiXViewer.statistics(of:)` |
 | `-[ROI initWithTexture:textWidth:textHeight:textName:positionX:positionY:spacingX:spacingY:imageOrigin:]`, `-reduceTextureIfPossible`, `textureWidth`/`Height`/`Buffer`, `textureUpLeftCornerX`/`Y` | a brush ROI from the plugin's mask, which the kit keeps a copy of; cropped as the application does | `IsiXViewer.addROI(_:)` with `IsiXROIDraft(mask:)` |
 | `-[ROI setColor:]`, `rgbcolor`, `sliceThickness` | kept, not shown | — |
 | `-[DCMView roiSet]`, the `roiChange` notification of a ROI added to a list | the lists given to the viewer: at once, or on the next turn of the run loop | `IsiXViewer.addROI(_:)`, `updateROI(_:_:)`, `removeROI(_:)` |
 | `-[DCMView ConvertFromGL2GL:toView:]` | through the patient coordinates of both images | `IsiXImageGeometry` |
 | `-blendingController`, `-blendedWindow` | nil: no viewer is blended (fusion is not part of the kit) | — |
-| `-[ROI mean]`, `min`, `max`, `-[DCMPix computeROI::::::]` | the application's statistics | `IsiXViewer.statistics(of:)`, `statistics(of:slice:phase:)` |
-| `-fileList`, `-fileList:` | the `DicomImage` of each image; a dictionary (`slice`, `phase`, `sopInstanceUID`) when the database has no record of it | `IsiXDatabase.images(withSOPInstanceUID:)` |
+| `-[ROI mean]`, `min`, `max`, `-[DCMPix computeROI::::::]` | the application's statistics, for a ROI in the viewer on the viewer's pixels; for a ROI in no viewer, the pixels of a copy and those changed and not given back yet, taken by the kit from the values of `getROIValue:::`; 0, and the command fails, for a ROI that cannot be measured | `IsiXViewer.statistics(of:)`, `statistics(of:slice:phase:)` |
+| `-fileList`, `-fileList:` | the `DicomImage` of each image, its series read once; a dictionary (`slice`, `phase`, `sopInstanceUID`) when the database has no record of it | `IsiXDatabase.images(inSeries:)`, `images(withSOPInstanceUID:)` |
 | `+[BrowserController currentBrowser]`, `-database`, `-managedObjectContext`, `-databaseSelection`, `-filesForDatabaseOutlineSelection:` | the browser's selection, as studies and series | `IsiXDatabase.selection()` |
 | `-[DicomDatabase managedObjectContext]`, `NSFetchRequest` + `NSPredicate` on `Study`, `Series`, `Image`, `Album`, `-executeFetchRequest:error:`, `-countForFetchRequest:error:`, `-objectsForEntity:predicate:` | evaluated on the records, with sort descriptors, offset and limit | `IsiXDatabase.studies(matching:)`, `series(inStudy:)`, `images(inSeries:)` |
 | `DicomStudy`/`DicomSeries`/`DicomImage` attributes by name (`valueForKey:`, properties), `-series`, `-images`, `-study`, `-imageSeries`, `-keyImages`, `-completePath`, `+dicomImagesInObjects:` | read from the records | `IsiXStudy`, `IsiXSeries`, `IsiXDatabaseImage` |
 | `setComment:` (`comment`…`comment4`), `setStateText:`, `setReportURL:`, `setLockedStudy:`, `-[DicomImage setIsKeyImage:]` | written at once; other keys and invalid values refused | `IsiXDatabase.updateStudy(_:_:)`, `updateSeries(_:_:)`, `updateImage(_:_:)` |
 | `-albums`, `-[DicomDatabase newAlbumWithName:]`, `-[DicomAlbum addStudiesObject:]`, `removeStudiesObject:`, `-studies` | albums; a smart album cannot be changed | `IsiXDatabase.albums()`, `createAlbum(named:)`, `addStudies(_:toAlbum:)`, `removeStudies(_:fromAlbum:)` |
 | `-addFilesAtPaths:…`, `+[BrowserController addFiles:toContext:…]`, `-addFilesToDatabase:…`, `-addFilesAndFolderToDatabase:`, `-getNewFileDatabasePath:` | copied into the database; folders expanded | `IsiXDatabase.importFiles(at:)` |
-| `DICOMExport` (`setSourceFile:`, `setPixelData:…`, `setSlope:`, `setSigned:`, `setModalityAsSource:`, `writeDCMFile:`), `+[DCMObject secondaryCaptureObjectWithBitDepth:…]`, `-[DCMObject writeToFile:…]`, `DCMAttribute`, `DCMAttributeTag`, `DCMCalendarDate`, `DCMPixelDataAttribute` | a derived series of the source's study; float pixels as signed 16-bit with a slope | `IsiXDatabase.writeDerivedSeries(_:)` |
+| `DICOMExport` (`setSourceFile:`, `setPixelData:…`, `setSlope:`, `setSigned:`, `setModalityAsSource:`, `writeDCMFile:`), `+[DCMObject secondaryCaptureObjectWithBitDepth:…]`, `-[DCMObject writeToFile:…]`, `DCMAttribute`, `DCMAttributeTag`, `DCMCalendarDate`, `DCMPixelDataAttribute` | a derived series of the source's study, a secondary capture unless `setModalityAsSource: YES` was sent for grayscale pixels (with the `database.modality` capability, which the converter declares); float pixels as signed 16-bit with a slope | `IsiXDatabase.writeDerivedSeries(_:)` |
 | `-[ViewerController exportDICOMFileInt:withName:allViewers:]` (`0`, the image in memory), `-adjustSlider` | the image shown, written as `DICOMExport` writes, one derived series per name; `@{@"file": path}` for `addFiles:`; a capture of the viewer as drawn (`1`, `2`, all viewers) gives nil | `IsiXDatabase.writeDerivedSeries(_:)` |
-| `-[DCMObject objectWithContentsOfFile:…]`, `-attributeValueWithName:`, `-attributeWithName:` | the file read by the kit (explicit and implicit little endian; sequences skipped) | — |
+| `-[DCMObject objectWithContentsOfFile:…]`, `-attributeValueWithName:`, `-attributeWithName:` | the file read by the kit (explicit and implicit little endian; sequences skipped), its uncompressed pixels frame by frame, its compressed ones as they are, which cannot be written again (`NO`); its text in its Specific Character Set; written again, text that is not ASCII is in UTF-8, declared as ISO_IR 192, unless the file declares ISO_IR 100 | — |
 | `-[DCMPix sourceFile]`, `srcFile`, `imageObj`, `seriesObj`, `-[ViewerController currentStudy]`, `currentSeries` | the image's records | `IsiXDatabase.images(withSOPInstanceUID:)`, `series(withInstanceUID:)` |
 | `-[BrowserController loadSeries:…]`, `-findAndSelectFile:…`, `-newViewerDICOM:` | a viewer on the series | `IsiXDatabase.openViewer(forSeries:)` |
 | `-startWaitWindow:`, `-endWaitWindow:`, `-waitIncrementBy::` | accepted, nothing shown | — |
@@ -353,7 +370,7 @@ port's to make in the source.
 | `PLUGINdrawObjects` (`OsirixDrawObjectsNotification`), drawn with OpenGL | drawn with Core Graphics in `userInfo[@"context"]`, in the image's pixels | `IsiXViewer.addOverlay(_:)` |
 | `updateView`, posted by the plugin | redraws the viewers, with what the plugin changed | `IsiXViewer.setNeedsDisplay()` |
 | `DCMView` in the plugin's own windows and nibs: `-initWithFrame:imageRows:imageColumns:`, `-setPixels:files:rois:firstImage:level:reset:`, `setDCM::::::`, `xFlipped`/`yFlipped`, `-ConvertFromNSView2GL:`, `-ConvertFromGL2NSView:`, `-nsimage`, `-subDrawRect:`, `-selectAll:` | an `NSView` drawing the images it is given with Core Graphics | — |
-| `-[DCMPix getROIValue:::]` | the values of the pixels inside the ROI, from the plugin's copy | — |
+| `-[DCMPix getROIValue:::]` | the values of the pixels inside the outline of `splinePoints`, or in the mask of a brush ROI the plugin made, from the plugin's copy | — |
 | `-[ROI splinePoints]` | the outline smoothed by the application's cubic spline (polygons and pencil strokes of three points or more, while the viewer's `splineForROI` preference is on, its default); the points otherwise | — |
 
 Not part of the kit: the views of the database window (`databaseOutline`,

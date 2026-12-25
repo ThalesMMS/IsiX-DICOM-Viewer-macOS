@@ -18,6 +18,31 @@ import Foundation
 /// own; a test gives `MemoryPreferences`.
 public protocol DICOMNodePreferences: PreferenceStore {}
 
+/// When a listing of the nodes also syncs them from `syncDICOMNodesURL`: the
+/// first one, the next one after the option or the address changed, and from
+/// then on one every `minimumInterval` at most. The nodes are listed often, by
+/// every window that shows them and after every change of theirs.
+public struct DICOMNodeSyncSchedule: Sendable {
+    public static let minimumInterval: Duration = .seconds(300)
+
+    /// The address of the last sync and its time; nil before the first one and
+    /// while the option is off.
+    private var last: (url: URL?, time: ContinuousClock.Instant)?
+
+    public init() {}
+
+    /// Whether a listing made `now` syncs, which is then the last sync.
+    public mutating func isDue(syncs: Bool, url: URL?, now: ContinuousClock.Instant = .now) -> Bool {
+        guard syncs else {
+            last = nil
+            return false
+        }
+        if let last, last.url == url, now - last.time < Self.minimumInterval { return false }
+        last = (url, now)
+        return true
+    }
+}
+
 /// The node lists of the preferences, read and written as typed nodes: the
 /// DIMSE nodes of `SERVERS` and the DICOMweb nodes of `DICOMWEB_SERVERS`.
 /// Each node is written back with the keys and values it was read with.
@@ -105,8 +130,19 @@ public struct DICOMNodeStore: Sendable {
     /// Replaces `SERVERS` with the DIMSE nodes of a list read from
     /// `syncDICOMNodesURL`. DICOMweb nodes have a list of their own, so an
     /// entry of the former DICOMweb mode, or one without an AE title, is left out.
+    ///
+    /// The nodes are written normalized, and only when they are not the stored
+    /// ones already: each write has whoever shows the nodes list them again,
+    /// and a listing normalizes and writes what is not.
     public func replaceDICOMNodes(withSyncedList list: [Any]) {
-        saveDICOMNodes(Self.dicomNodes(fromPropertyList: list).filter(\.isDIMSE))
+        let nodes = Self.dicomNodes(fromPropertyList: list).filter(\.isDIMSE).map { node in
+            var normalized = node
+            normalized.normalize()
+            return normalized
+        }
+        let stored = preferences.object(forKey: Self.dicomNodesKey) as? [Any]
+        if let stored, stored.map(DICOMNode.init(propertyList:)) == nodes { return }
+        saveDICOMNodes(nodes)
     }
 
     /// Whether `SERVERS` is replaced by the list at `syncDICOMNodesURL`.

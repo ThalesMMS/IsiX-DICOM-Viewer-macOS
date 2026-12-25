@@ -95,9 +95,11 @@ import Testing
         let newerSystem = PluginInspection(bundleURL: url, manifest: nil,
                                            diagnostics: [.requiresNewerSystem(required: "27.0", running: "26.0")])
         #expect(newerSystem.foreignArchitectures == nil)
-        let underRosetta = PluginInspection(bundleURL: url, manifest: nil,
-                                            diagnostics: [.nativeCodeUnderRosetta(found: ["arm64"])])
-        #expect(underRosetta.foreignArchitectures == nil)
+        for hostHasArm64 in [false, true] {
+            let underRosetta = PluginInspection(bundleURL: url, manifest: nil,
+                                                diagnostics: [.nativeCodeUnderRosetta(found: ["arm64"], hostHasArm64: hostHasArm64)])
+            #expect(underRosetta.foreignArchitectures == nil)
+        }
         #expect(PluginInspection(bundleURL: url, manifest: nil, diagnostics: []).foreignArchitectures == nil)
     }
 }

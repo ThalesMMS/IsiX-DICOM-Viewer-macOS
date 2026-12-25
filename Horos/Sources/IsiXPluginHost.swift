@@ -46,6 +46,8 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
     /// that ends its row: kept from their start until their operation ends,
     /// whoever else let go of them.
     private var listedTasks: [ObjectIdentifier: (task: IsiXTask, ended: DispatchSemaphore)] = [:]
+    /// The studies images are arriving for, while a plugin asks to be told when they stop.
+    let studyArrivals = StudyArrivalWatch()
 
     private override init() {
         super.init()
@@ -238,7 +240,10 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
         let refusal = MenuShortcutCatalog.offerSuggested(
             keyEquivalent: shortcut.key, modifierFlags: flags,
             toCommand: MenuShortcutCatalog.kitCommandID(plugin: runtime.info.identifier, command: command.id),
-            defaults: preferences, occupiedMenuShortcuts: MenuShortcutCatalog.occupiedShortcuts(in: mainMenu),
+            // The menus are built once every plugin has loaded, so the
+            // commands of a plugin further on are among the existing ones.
+            defaults: preferences, existingCommands: MenuShortcutCatalog.existingCommandIDs(listed: assignableCommands(), in: mainMenu),
+            occupiedMenuShortcuts: MenuShortcutCatalog.occupiedShortcuts(in: mainMenu),
             viewerHotKeys: preferences[ViewerPreferences.hotKeys]?.mapValues(\.object) ?? [:])
         if let refusal {
             NSLog("IsiX plugin %@: the shortcut %@ suggested for the command %@ is taken by %@ and was not assigned; the user can give the command another in the shortcuts panel",
@@ -247,8 +252,16 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
         }
     }
 
+    /// Every command a shortcut can be given to, as the shortcuts panel lists
+    /// them: the commands of the 2D viewer, the reconstructions, the titles of
+    /// the former plugins, then the commands of the plugins of the current API.
+    func assignableCommands() -> [[String: Any]] {
+        let formerPlugins = MenuShortcutCatalog.pluginDescriptors(fromPluginDictionary: PluginManager.pluginsDict() as? [AnyHashable: Any])
+        return MenuShortcutCatalog.viewerCommands() + MenuShortcutCatalog.assignableCommands(pluginDescriptors: formerPlugins) + shortcutCommands()
+    }
+
     /// The commands of the active plugins, as the shortcuts panel lists them.
-    func shortcutCommands() -> [[String: Any]] {
+    private func shortcutCommands() -> [[String: Any]] {
         runtimes.filter { $0.state == .active }.flatMap { runtime in
             runtime.commands.map {
                 MenuShortcutCatalog.kitCommand(plugin: runtime.info.identifier, pluginName: runtime.info.name, command: $0.id,
@@ -298,9 +311,10 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
     }
 
     /// Runs a command at the boundary with the plugin's code, logs a failure,
-    /// and records an exception in the plugin manager's loading details.
+    /// and records an exception in the plugin manager's loading details. What
+    /// it changes in the ROIs of a viewer is one step to undo.
     private func perform(runtime: IsiXPluginRuntime, commandID: String) -> IsiXCommandOutcome {
-        let outcome = runtime.runGuarded(commandID: commandID)
+        let outcome = PluginROIUndo.duringCommand { runtime.runGuarded(commandID: commandID) }
         switch outcome {
         case .ran:
             break
@@ -461,6 +475,7 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
             guard !self.identities.isClosed(id) else { return }
             self.deliver(.sliceChanged(id, IsiXSlicePosition(slice: Int(view.curImage), phase: Int(viewer.curMovieIndex()))))
         }
+        observe(.OsirixUpdateVolumeData) { IsiXViewerAdapter.volumeChanged($0) }
         // ROI notifications: the viewer is found by looking the ROI up in the
         // open viewers' lists, never through the ROI's view, which the ROI
         // does not retain and which can be gone.
@@ -480,7 +495,18 @@ final class IsiXPluginHost: NSObject, IsiXHostBackend, IsiXNetworkBackend {
             guard let self, !self.identities.isClosed(viewerID) else { return }
             for id in ids { self.deliver(.roiChanged(viewerID, id, change)) }
         }
-        roiEvent(.OsirixROIChange, .modified) { $0.object as? ROI }
+        roiEvent(.OsirixROIChange, .modified) { note in
+            guard let roi = note.object as? ROI, roi !== ViewerUndoQueue.announcingRestoredROI else { return nil }
+            return roi
+        }
+        observe(ViewerUndoQueue.restoredROIs) { [weak self] note in
+            guard let self, let viewer = note.object as? ViewerController,
+                  let rois = note.userInfo?["rois"] as? [ROI] else { return }
+            let id = self.identities.id(of: viewer)
+            guard !self.identities.isClosed(id) else { return }
+            let ids = rois.map { self.identities.id(of: $0, in: id) }
+            self.identities.batchObserver?(id, ids, .modified)
+        }
         roiEvent(.OsirixROISelected, .selected) { $0.object as? ROI }
         // A removal can come from the ROI's -dealloc: only its address is
         // read, and only a ROI a plugin was told about is reported.

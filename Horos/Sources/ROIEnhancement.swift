@@ -33,6 +33,10 @@ public enum ROIEnhancement {
         case missingROI = 2
         case emptySeries = 3
         case sizeMismatch = 4
+        /// The file maps pixels of a ROI to values ambiguously.
+        case ambiguousValues = 5
+        /// The phases or the ROIs are measured in different quantities or units.
+        case differentUnits = 6
     }
 
     public struct Phase {

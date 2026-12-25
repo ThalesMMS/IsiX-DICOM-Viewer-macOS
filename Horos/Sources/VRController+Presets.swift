@@ -40,6 +40,7 @@
 
 import Cocoa
 import IsiXPreferences
+import IsiXVolumeRendering
 
 /// The 3D presets: the window's settings (window level, colour table and
 /// opacity or 16-bit CLUT, shading, projection, background, filters) saved by
@@ -166,7 +167,6 @@ extension VRController {
             show3DSettingsNewGroupTextField(settingsGroupPopUpButton?.selectedItem)
             window?.beginSheet(sheet, completionHandler: nil)
         } else if senderClass == "NSButton" {
-            close3DSettingsSavePanel(sender)
             let settingsName = settingsNameTextField?.stringValue ?? ""
             let groupName: String
             if settingsNewGroupNameTextField?.isHidden == false {
@@ -174,9 +174,34 @@ extension VRController {
             } else {
                 groupName = settingsGroupPopUpButton?.selectedItem?.title ?? ""
             }
-            save3DSettings(preset, withName: settingsName, group: groupName)
-            updatePresetsGroupPopUpButtonSelectingGroup(withName: groupName)
+            let settings = preset as? [String: Any] ?? [:]
+            guard savedPresets.file(named: settingsName, group: groupName) != nil else {
+                return savePreset(settings, named: settingsName, group: groupName, from: sheet)
+            }
+            let alert = NSAlert()
+            alert.messageText = NSLocalizedString("A Preset with the same name already exists. Should I replace it with the current one?", comment: "")
+            alert.addButton(withTitle: NSLocalizedString("Replace", comment: ""))
+            alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
+            alert.beginSheetModal(for: sheet) { [weak self] response in
+                if response == .alertFirstButtonReturn { self?.savePreset(settings, named: settingsName, group: groupName, from: sheet) }
+            }
         }
+    }
+
+    /// Writes the preset that `sheet` names, closes the sheet and shows the
+    /// group. When it cannot be written the sheet says so and stays open.
+    private func savePreset(_ preset: [String: Any], named name: String, group: String, from sheet: NSWindow) {
+        do {
+            try savedPresets.save(preset, named: name, group: group)
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = NSLocalizedString("The 3D preset could not be saved.", comment: "Saving the settings of the 3D window as a preset; the reason follows")
+            alert.informativeText = error.localizedDescription
+            alert.beginSheetModal(for: sheet, completionHandler: nil)
+            return
+        }
+        close3DSettingsSavePanel(self)
+        updatePresetsGroupPopUpButtonSelectingGroup(withName: group)
     }
 
     @IBAction @objc(enable3DSettingsSaveButton:)
@@ -209,20 +234,24 @@ extension VRController {
         save3DSettingsWindow?.orderOutAndEndSheet()
     }
 
+    /// `settings` saved as the preset `name` of the group `groupName`, over the
+    /// one of that name and group if there is one: who calls has asked.
     @objc(save3DSettings:WithName:group:)
     public final func save3DSettings(_ settings: NSMutableDictionary!, withName name: String!, group groupName: String!) {
-        settings?.setObject(name ?? "", forKey: "name" as NSString)
-        settings?.setObject(groupName ?? "", forKey: "groupName" as NSString)
-        var path = browserWindowGraph?.database?.presetsDirPath() ?? ""
-        var isDir: ObjCBool = true
-        if !FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue {
-            try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true, attributes: nil)
+        guard let settings else { return }
+        settings.setObject(name ?? "", forKey: "name" as NSString)
+        settings.setObject(groupName ?? "", forKey: "groupName" as NSString)
+        do {
+            try savedPresets.save(settings as? [String: Any] ?? [:], named: name ?? "", group: groupName ?? "")
+        } catch {
+            NSLog("3D preset not saved: %@", error.localizedDescription)
         }
-        path = (path as NSString).appendingPathComponent(((name ?? "") as NSString).appendingPathExtension("plist") ?? "")
-        settings?.write(toFile: path, atomically: true)
     }
 
     // MARK: - Presets on disk
+
+    /// The presets the user saved, in the database's folder.
+    private var savedPresets: VolumePresetFolder { VolumePresetFolder(path: browserWindowGraph?.database?.presetsDirPath() ?? "") }
 
     /// The presets' folders: the database's and the application's.
     private func presetsFolders() -> [String] {
@@ -295,7 +324,7 @@ extension VRController {
         if let groupName, !groupName.isEmpty {
             presetsGroupPopUpButton?.selectItem(withTitle: groupName)
         }
-        displayPresetsForSelectedGroup(presetsGroupPopUpButton)
+        displayPresetsForSelectedGroup(self)
     }
 
     @objc(load3DSettings)
@@ -307,8 +336,6 @@ extension VRController {
     /// click on a preview) applies the selected preset.
     @IBAction @objc(load3DSettings:)
     public final func load3DSettings(_ sender: Any!) {
-        processGraph.preferences.set(presetsGroupPopUpButton?.titleOfSelectedItem, for: VolumeRenderingPreferences.last3DPreset)
-
         // the toolbar policy makes plain items HorosFlatToolbarItem
         if (sender as? NSObject)?.className == "NSMenuItem" || sender is NSToolbarItem {
             showPresetsPanel()
@@ -341,6 +368,12 @@ extension VRController {
             return
         }
 
+        // The panel opens on this group the next time.
+        processGraph.preferences.set(groupName, for: VolumeRenderingPreferences.last3DPreset)
+        applyPreset(preset)
+    }
+
+    private func applyPreset(_ preset: NSDictionary) {
         // CLUT
         let clut = preset.object(forKey: "CLUT") as? String
         if !flag(preset, "advancedCLUT") {
@@ -420,8 +453,14 @@ extension VRController {
         }
     }
 
+    /// The first page of the group. The pop-up sends it when the user chooses
+    /// one, which the panel then opens on the next time; a group the window
+    /// selects itself, as it opens the panel, is no choice.
     @IBAction @objc(displayPresetsForSelectedGroup:)
     public final func displayPresetsForSelectedGroup(_ sender: Any!) {
+        if let popUp = presetsGroupPopUpButton, (sender as AnyObject?) === popUp {
+            processGraph.preferences.set(popUp.titleOfSelectedItem, for: VolumeRenderingPreferences.last3DPreset)
+        }
         presetPageNumber = 0
         displayPresetsForSelectedGroup()
     }
@@ -484,9 +523,7 @@ extension VRController {
                 preview.setCLUT(nil, nil, nil)
             }
             // opacity
-            if let aOpacity = opacityTablePresets[AnyLanguage.tableName(stored: preset.object(forKey: "opacity") as? String)] {
-                preview.setOpacity(aOpacity.storedPoints)
-            }
+            preview.setOpacity(opacityTable(named: AnyLanguage.tableName(stored: preset.object(forKey: "opacity") as? String)).points)
             // window level/width
             preview.setWLWW(number(preset, "wl"), number(preset, "ww"))
         } else {
@@ -572,7 +609,7 @@ extension VRController {
         guard let name, (presetsGroupPopUpButton?.indexOfItem(withTitle: name) ?? -1) >= 0 else { return }
         settingsGroupPopUpButton?.selectItem(withTitle: name)
         presetsGroupPopUpButton?.selectItem(withTitle: name)
-        displayPresetsForSelectedGroup(presetsGroupPopUpButton)
+        displayPresetsForSelectedGroup(self)
     }
 
     @IBAction @objc(nextPresetPage:)
@@ -601,6 +638,7 @@ extension VRController {
     public final func showPresetsPanel() {
         if !panelInstantiated {
             panelInstantiated = true
+            PictureButtonNames.name(in: presetsPanel?.contentView)
             for case let presetPreview as VRPresetPreview in presetPreviewArray ?? NSMutableArray() {
                 // The nib gives the first preview its controller only; each one
                 // renders from this controller's volume.

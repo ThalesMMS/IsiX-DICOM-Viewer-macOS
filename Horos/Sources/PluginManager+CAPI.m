@@ -108,7 +108,7 @@ NSString *PluginManagerCAPIDownloadName(id plugin)
     return HorosPluginDownloadName(plugin);
 }
 
-// Keep the version validator exported for legacy plugins in Release builds.
+// Plugins can call this export even when the host has no direct caller.
 __attribute__((used)) BOOL PluginManagerCAPIVersionIsValid(id version)
 {
     return HorosPluginVersionIsValid(version);
@@ -119,10 +119,8 @@ NSComparisonResult PluginManagerCAPICompareVersions(id left, id right)
     return HorosComparePluginVersions(left, right);
 }
 
-// Both channels load a bundle here. Which bundles reach this call is decided
-// before it: in the App Store build only the version 1 loader calls it, after
-// the rule of that channel let the bundle through (a plugin inside the
-// application's own package), and the loader of the former API is compiled out.
+// Version 1 uses Foundation after channel admission. Former bundles also
+// require immediate binding and go through LegacyPluginLink instead.
 BOOL PluginManagerCAPILoadBundle(NSBundle *bundle, NSError **error)
 {
     return [bundle loadAndReturnError:error];

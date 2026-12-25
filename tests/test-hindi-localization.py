@@ -39,7 +39,8 @@ for key, original in en.items():
     assert hi[key] != original or residual.is_residual(key, original), f'Untranslated Hindi key: {key!r}'
     assert all(original.count(c) == hi[key].count(c) for c in '\r\n\t'), f'Changed control escapes: {key!r}'
 
-visible = {'title', 'label', 'toolTip', 'placeholderString', 'alternateTitle', 'stringValue'}
+visible = {'title', 'label', 'toolTip', 'placeholderString', 'alternateTitle', 'stringValue',
+           'paletteLabel', 'headerToolTip'}
 textkeys = visible | {'NSDisplayName', 'NSNullPlaceholder', 'NSNoSelectionPlaceholder', 'NSDisplayPattern'}
 
 def structural(node):
@@ -70,6 +71,18 @@ for source in sources:
 for key, value in hi.items():
     assert 'प्रचा' not in value and 'दर्शक' not in value, f'Wrong Hindi term in {key!r}: {value!r}'
     assert not (re.search('odalit', key, re.I) and re.search('साधन|तौर-तरीक', value)), f'Modality in {key!r}: {value!r}'
+# "A of B" is "B में से A": the arguments, which come in the English order, are taken by position.
+for key, value in hi.items():
+    assert not re.search(r'%[-.\d]*l?[@dfgu]\s*में से\s*%[-.\d]*l?[@dfgu]', value), f'The part and the total are swapped in {key!r}: {value!r}'
+def formatted(key, *arguments):
+    slots = iter(arguments)
+    return re.sub(r'%(?:(\d+)\$)?l?[@du]', lambda m: str(arguments[int(m[1]) - 1] if m[1] else next(slots)), hi[key])
+for key, arguments in (('DICOMweb: %lu objects queued for import, %ld of %ld requests at once (automatic)', (7, 3, 10)),
+                       ('%@, %ld of %ld requests at once (automatic)', ('node', 3, 10)),
+                       ('%ld of %ld instances stored.', (3, 10)),
+                       ('Sections left out of the plaque, no fat around the vessel to end its wall: %@ of %@', ('3', '10'))):
+    text = formatted(key, *arguments)
+    assert '10 में से 3' in text and str(arguments[0]) in text, (key, text)
 assert hi['Modality'] == 'मोडैलिटी' and hi['Propagate'] == 'प्रसार'
 assert hi['Cancel'] == 'रद्द करें'
 assert hi['Database'] == 'डेटाबेस'

@@ -73,18 +73,93 @@ import Synchronization
             return SIMD3(Float(p.x), Float(p.y), Float(p.z))
         }
         let volumeToPatient = N3AffineTransformInvert(patientToVolume)
+        run(in: window) { share in
+            try? await VesselPathAssistant.trace(through: voxels, in: volume) { share.report($0) }
+        } finished: { [weak self] traced in
+            guard let self, let traced else { return }
+            self.deliver(Self.outcome(of: traced, volumeToPatient: volumeToPatient), by: delivery, in: window, to: completion)
+        }
+    }
+
+    /// The mask is a copy-on-write snapshot. The caller rechecks its source
+    /// and the path before presenting choices and after the reviewer chooses.
+    func startMask(labels: Data, bytesPerLabel: Int, value: Int, dimensions: SIMD3<Int>,
+                   spacing: SIMD3<Double>, start: SIMD3<Double>, window: NSWindow?,
+                   completion: @escaping @MainActor (Result<[VesselMaskBranch], Error>) -> Void) {
+        run(in: window) { share in
+            Result {
+                try VesselMaskBranches.trace(labels: labels, bytesPerLabel: bytesPerLabel, value: value,
+                                             dimensions: dimensions, spacing: spacing, start: start) { share.report($0) }
+            }
+        } finished: { result in
+            completion(result)
+        }
+    }
+
+    /// Require the source planes in the same order as the active CPR grid.
+    /// Reject tilted stacks and mismatched extents instead of silently
+    /// applying the transform of a different phase or resampled volume.
+    struct MaskGrid {
+        let patientToVolume: N3AffineTransform
+        let volumeToPatient: N3AffineTransform
+        let spacing: SIMD3<Double>
+
+        /// `transform` leads from the patient to the volume, whose slices are
+        /// counted from the other end than those of the mask when `turned`.
+        init?(dimensions: SIMD3<Int>, origins: [SIMD3<Double>], column: SIMD3<Double>,
+              row: SIMD3<Double>, transform: N3AffineTransform, turned: Bool = false) {
+            guard dimensions.min() > 1, origins.count == dimensions.z,
+                  let first = origins.first, let last = origins.last else { return nil }
+            let slice = (last - first) / Double(dimensions.z - 1)
+            let steps = [column, row, slice]
+            let norms = steps.map { ($0 * $0).sum().squareRoot() }
+            guard norms.allSatisfy({ (0.001...100).contains($0) }) else { return nil }
+            for i in 0..<3 {
+                let j = (i + 1) % 3
+                guard abs((steps[i] * steps[j]).sum()) < 0.001 * norms[i] * norms[j] else { return nil }
+            }
+            let transform = turned ? N3AffineTransformConcat(transform, N3AffineTransformConcat(
+                N3AffineTransformMakeScale(1, 1, -1), N3AffineTransformMakeTranslation(0, 0, CGFloat(dimensions.z - 1)))) : transform
+            func matches(_ point: SIMD3<Double>, _ expected: SIMD3<Double>) -> Bool {
+                let p = N3VectorApplyTransform(N3VectorMake(point.x, point.y, point.z), transform)
+                let delta = SIMD3<Double>(p.x, p.y, p.z) - expected
+                return (delta * delta).sum() < 0.0025
+            }
+            let x = Double(dimensions.x - 1), y = Double(dimensions.y - 1)
+            guard matches(first + column * x, SIMD3(x, 0, 0)), matches(first + row * y, SIMD3(0, y, 0)),
+                  origins.enumerated().allSatisfy({ matches($0.element, SIMD3(0, 0, Double($0.offset))) }) else { return nil }
+            patientToVolume = transform
+            volumeToPatient = N3AffineTransformInvert(transform)
+            spacing = SIMD3(norms[0], norms[1], norms[2])
+        }
+
+        func patient(_ voxel: SIMD3<Double>) -> N3Vector {
+            N3VectorApplyTransform(N3VectorMake(voxel.x, voxel.y, voxel.z), volumeToPatient)
+        }
+
+        func voxel(_ patient: N3Vector) -> SIMD3<Double> {
+            let p = N3VectorApplyTransform(patient, patientToVolume)
+            return SIMD3(p.x, p.y, p.z)
+        }
+    }
+
+    /// Both kinds of trace share one worker lifetime and one cancel sheet.
+    private func run<Value: Sendable>(in window: NSWindow?, work: @escaping @Sendable (TraceShare) async -> Value,
+                                      finished: @escaping @MainActor (Value) -> Void) {
+        guard task == nil else { return NSSound.beep() }
+        held = nil
         let share = TraceShare()
         generation += 1
         let traceGeneration = generation
         let previous = cancelledTask
         task = Task { [weak self] in
             await previous?.value
-            // Only a cancel ends it without a path: a segment's own refusal is in the path.
-            let traced = try? await VesselPathAssistant.trace(through: voxels, in: volume) { share.report($0) }
+            guard !Task.isCancelled else { return }
+            let result = await work(share)
             guard let self, self.generation == traceGeneration else { return }
             self.finish()
-            guard let traced, !Task.isCancelled else { return }
-            self.deliver(Self.outcome(of: traced, volumeToPatient: volumeToPatient), by: delivery, in: window, to: completion)
+            guard !Task.isCancelled else { return }
+            finished(result)
         }
         Task { [weak self] in
             try? await Task.sleep(for: Self.sheetDelay)
@@ -188,6 +263,53 @@ import Synchronization
         let spacing = SIMD3(Float(volumeData.pixelSpacingX), Float(volumeData.pixelSpacingY), Float(volumeData.pixelSpacingZ))
         return VesselVolume(borrowing: data.bytes.assumingMemoryBound(to: Float.self), width: width, height: height, depth: depth,
                             spacing: spacing, keepingAlive: data)
+    }
+}
+
+/// The question of a path traced through a mask, one of `items`: the segment
+/// it runs in, then its branch.
+@MainActor struct CurvedMPRMaskChoice {
+    private let alert = NSAlert()
+    private let choices = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 390, height: 28))
+
+    init(title: String, items: [String]) {
+        alert.messageText = NSLocalizedString("Path Assistant", comment: "")
+        alert.informativeText = title
+        for (index, value) in items.enumerated() { choices.addItem(withTitle: "\(index + 1) · \(value)") }
+        alert.accessoryView = choices
+        alert.addButton(withTitle: NSLocalizedString("Open", comment: ""))
+        alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
+    }
+
+    /// The index of the item chosen, nil after Cancel. For the action of a
+    /// control only: what a trace finishes runs in a task of the main actor,
+    /// where a modal loop holds the actor and the main queue until it is answered.
+    func runModal() -> Int? { chosen(alert.runModal()) }
+
+    /// As a sheet of `window`, which leaves the main actor and the main queue
+    /// free while it waits; `answered` gets what `runModal` gives, once the
+    /// sheet is gone, so that it can show another.
+    func beginSheet(for window: NSWindow, answered: @escaping @MainActor (Int?) -> Void) {
+        alert.window.identifier = Self.sheetName
+        alert.beginSheetModal(for: window) { response in
+            self.alert.window.orderOut(nil)
+            answered(self.chosen(response))
+        }
+    }
+
+    private static let sheetName = NSUserInterfaceItemIdentifier("CurvedMPRMaskChoice")
+
+    /// Answers as Cancel the sheet that `window` shows, for the window's close:
+    /// AppKit takes the sheet off the screen without an answer, and it would
+    /// keep the volume and the mask its answer is checked against.
+    static func giveUp(in window: NSWindow?) {
+        guard let window, let sheet = window.sheets.first(where: { $0.identifier == sheetName }) else { return }
+        window.endSheet(sheet, returnCode: .cancel)
+    }
+
+    private func chosen(_ response: NSApplication.ModalResponse) -> Int? {
+        let index = choices.indexOfSelectedItem
+        return response == .alertFirstButtonReturn && index >= 0 ? index : nil
     }
 }
 

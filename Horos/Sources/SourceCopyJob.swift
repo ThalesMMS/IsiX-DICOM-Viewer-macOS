@@ -74,8 +74,10 @@ private func status(_ format: String, files count: Int) -> String {
 /// The images dropped on a source of the Sources list, copied there on a
 /// thread of their own that the Activity window lists: into another local
 /// database, uploaded to a shared database, fetched from a shared database, or
-/// sent on by a shared database's server. A DICOM node is handed to the send
-/// window instead.
+/// sent on by a shared database's server to another one. A DICOM node is handed
+/// to the send window instead, for the images of a shared database too: sent
+/// by its server, which answers nothing about it, those a node refused or that
+/// the server could not reach looked sent.
 ///
 /// The main thread reads what the copy needs into this value; the thread uses
 /// the databases only through private-queue databases it makes of them, and
@@ -83,12 +85,11 @@ private func status(_ format: String, files count: Int) -> String {
 struct SourceCopyJob: Sendable {
     /// The destination of the copy, as the main thread read it.
     struct Destination: Sendable {
-        var kind: SourceListRules.CopyDestination
         var location: String?
         var port: UInt
         var name: String?
-        /// Where a DICOM node receives; for a shared database, what its entry
-        /// stores, which its server completes.
+        /// Where a shared database receives, as far as its entry says; its
+        /// server completes it.
         var target: ForwardTarget
     }
 
@@ -106,6 +107,9 @@ struct SourceCopyJob: Sendable {
     let destination: Destination
     private let databases: Databases
     private let ingest: DatabaseIngest
+    /// Told, on the main run loop, once a copy to a local database ended:
+    /// whether every image of it arrived.
+    private var ended: (@MainActor @Sendable (_ isWhole: Bool) -> Void)?
 
     // MARK: Starting a copy
 
@@ -117,11 +121,8 @@ struct SourceCopyJob: Sendable {
     }
 
     /// Where a shared database's server is asked to send to, from what the
-    /// destination says of itself: the address of a shared database and the
-    /// port and AE title its entry stores, or a DICOM node's own host, port,
-    /// AE title and transfer syntax. A node entered in the preferences or
-    /// resolved through Bonjour keeps them in separate fields, without the
-    /// "AET@host" location they were once read from only.
+    /// destination, another shared database, says of itself: its address, and
+    /// the port and AE title its entry stores.
     static func forwardTarget(of destination: DataNodeIdentifier?) -> ForwardTarget {
         var target = ForwardTarget()
         if let destination = destination as? RemoteDatabaseNodeIdentifier {
@@ -130,35 +131,55 @@ struct SourceCopyJob: Sendable {
             target.address = address as String?
             target.port = integerValue(destination.dictionary?["port"])
             target.aeTitle = destination.dictionary?["AETitle"] as? String
-        } else if let destination = destination as? DicomNodeIdentifier {
-            if let node = destination.storeDestination() {
-                target.address = node.address
-                target.port = node.port
-                target.aeTitle = node.aet
-            }
-            target.transferSyntax = integerValue(destination.dictionary?["TransferSyntax"])
         }
         return target
     }
 
-    /// Copies `images` of the browser's database to `destination`; false when
-    /// there is no way to.
+    /// The place of the node of a drop among the destinations of the send window;
+    /// nil once the user has read that it is not one of them. The window would
+    /// open on the destination of the last send, and the images go there.
     @MainActor
-    static func initiate(images: [Any]?, to destination: DataNodeIdentifier?, from browser: BrowserController,
-                         preferences: any PreferenceStore) -> Bool {
-        let database = browser.database
-        guard let destination,
+    private static func sendDestination(of node: DataNodeIdentifier) -> Int? {
+        let servers = DICOMNodeService.dicomNodes(sendOnly: true, queryRetrieveOnly: false).map(\.propertyList)
+        if let node = node as? DicomNodeIdentifier {
+            // One Bonjour found has the name of its service as AE title.
+            let hosts = node.entered ? [] : DICOMNodeService.hosts(ofServiceNamed: node.aetitle ?? "")
+            if let index = node.index(among: servers, alsoAt: hosts) { return index }
+        }
+        let message = String(format: NSLocalizedString("%@ is not one of the destinations of a DICOM send, and nothing was sent. In Settings > Locations, check that it is listed with its address and port, and that Send is on for it.", comment: "Images dropped on a DICOM node of the Sources list; its name"),
+                             node.description ?? node.location ?? "")
+        HorosAlertPanel.runCritical(title: NSLocalizedString("DICOM Send", comment: ""), message: message, defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+        return nil
+    }
+
+    /// Copies `images`, all of `database`, which the browser may not show, to
+    /// `destination`; false without images, or when there is no way to. `ended`
+    /// is told how a copy from one local database to another went.
+    @MainActor
+    static func initiate(images: [Any], of database: DicomDatabase?, to destination: DataNodeIdentifier?, from browser: BrowserController,
+                         preferences: any PreferenceStore, ended: (@MainActor @Sendable (_ isWhole: Bool) -> Void)? = nil) -> Bool {
+        guard !images.isEmpty, let destination,
               let route = SourceListRules.copyRoute(fromLocalDatabase: database?.isLocal() == true, to: kind(of: destination)) else {
             return false
         }
         var target: DicomDatabase?
         switch route {
-        case .localToNode:
-            // The send window opens on this node.
-            let nodes = DICOMNodeService.dicomNodes(sendOnly: true, queryRetrieveOnly: false)
-            for (index, node) in nodes.enumerated() where destination.isEqual(to: node.propertyList) {
-                preferences.set(index, for: NetworkPreferences.lastSendServer)
+        case .toNode:
+            // The send window opens on this node, and shows what it refuses.
+            // It reads the files as it opens: those of a shared database are
+            // downloaded first, behind a window that can be cancelled, or the
+            // application would answer nothing until the last of them came.
+            guard sendDestination(of: destination) != nil else { return true }
+            var images = images
+            if database?.isLocal() != true {
+                let downloaded = SelectionDownload.run(images, from: ShownDatabaseFiles(database: database), sender: browser)
+                SelectionDownload.tellMissing(downloaded.missing.count)
+                images = downloaded.images
+                guard !images.isEmpty else { return true }
             }
+            // Asked again: a node Bonjour found may have gone during the download.
+            guard let index = sendDestination(of: destination) else { return true }
+            preferences.set(index, for: NetworkPreferences.lastSendServer)
             browser.selectServer(images)
             return true
         case .localToLocal:
@@ -166,17 +187,17 @@ struct SourceCopyJob: Sendable {
             target = DicomDatabase(atPath: destination.location)
         case .sharedToLocal:
             _ = DicomDatabase(atPath: destination.location)
-        case .localToShared, .sharedToRemote:
+        case .localToShared, .sharedToShared:
             break
         }
-        let job = SourceCopyJob(route: route,
-                                imageIDs: images.map { $0.compactMap { ($0 as? NSManagedObject)?.objectID } },
-                                destination: Destination(kind: kind(of: destination) ?? .dicomNode,
-                                                         location: destination.location, port: destination.port,
+        var job = SourceCopyJob(route: route,
+                                imageIDs: images.compactMap { ($0 as? NSManagedObject)?.objectID },
+                                destination: Destination(location: destination.location, port: destination.port,
                                                          name: destination.description, target: forwardTarget(of: destination)),
                                 databases: Databases(source: database, target: target),
                                 ingest: DatabaseIngest.process)
-        ActivityThread.startListed(name: job.activityName) { job.run() }
+        job.ended = ended
+        ActivityThread.startListed(name: job.activityName) { [job] in job.run() }
         return true
     }
 
@@ -184,7 +205,7 @@ struct SourceCopyJob: Sendable {
         switch route {
         case .localToLocal, .sharedToLocal: return NSLocalizedString("Copying images...", comment: "")
         case .localToShared: return NSLocalizedString("Sending images...", comment: "")
-        case .sharedToRemote, .localToNode: return NSLocalizedString("Initiating image transfer...", comment: "")
+        case .sharedToShared, .toNode: return NSLocalizedString("Initiating image transfer...", comment: "")
         }
     }
 
@@ -197,8 +218,8 @@ struct SourceCopyJob: Sendable {
             case .localToLocal: copyToLocalDatabase()
             case .localToShared: uploadToSharedDatabase()
             case .sharedToLocal: fetchFromSharedDatabase()
-            case .sharedToRemote: forwardFromSharedDatabase()
-            case .localToNode: break
+            case .sharedToShared: forwardFromSharedDatabase()
+            case .toNode: break
             }
         }
     }
@@ -218,7 +239,14 @@ struct SourceCopyJob: Sendable {
     }
 
     private func copyToLocalDatabase() {
+        var failures = 0
+        defer {
+            reportFailures(failures)
+            let isWhole = failures == 0 && !Thread.current.isCancelled
+            if let ended { onMainRunLoop { ended(isWhole) } }
+        }
         guard imageIDs != nil, let target = databases.target else {
+            failures = max(1, imageIDs?.count ?? 0)
             NSLog("******* copyImagesToLocalBrowserSource : the images or the destination are missing")
             return
         }
@@ -229,10 +257,23 @@ struct SourceCopyJob: Sendable {
             // The paths are read on a private-queue context of the source, on
             // its queue; only the paths leave it.
             var sourcePaths: [String] = []
+            // Those of them that are the header of an Analyze or NIfTI pair.
+            var headers = Set<String>()
+            var sourceDataFolder: String?
             if let reader = source?.privateQueueIndependentDatabase() as? DicomDatabase {
                 reader.performBlockAndWait {
-                    sourcePaths = distinctFiles(of: images(in: reader)).compactMap { $0.path }
+                    let rows = images(in: reader)
+                    let files = distinctFiles(of: rows)
+                    sourceDataFolder = reader.dataDirPath()
+                    sourcePaths = files.compactMap { $0.path }
+                    headers = Set(files.compactMap { file in
+                        file.path.flatMap { HeaderImagePair.isHeader($0, fileType: file.image.fileType()) ? $0 : nil }
+                    })
+                    failures += max(0, (imageIDs?.count ?? 0) - rows.count) + files.count - sourcePaths.count
                 }
+            } else {
+                failures += imageIDs?.count ?? 0
+                return
             }
 
             thread.status = NSLocalizedString("Opening database...", comment: "")
@@ -251,26 +292,44 @@ struct SourceCopyJob: Sendable {
 
                 if let copyPath = destination?.uniquePathForNewDataFile(withExtension: "dcm"), !copyPath.isEmpty {
                     HorosObjCException.synchronized(BrowserController.horos_oneCopyAtATimeLock()) {
-                        copy(sourcePath, to: copyPath, readOnly: source?.isReadOnly == true)
-                        if FileManager.default.fileExists(atPath: copyPath) {
+                        do {
                             // A file that is not DICOM takes the extension of its
                             // source, and it is under that name that it is indexed.
                             var kept = copyPath
-                            if !DicomFile.isDICOMFile(copyPath) {
+                            let isHeader = headers.contains(sourcePath)
+                            if isHeader {
+                                // Read only with its voxels beside it, under the same name.
+                                kept = (copyPath as NSString).deletingPathExtension + ".hdr"
+                                try DatabaseFileCopy.copyPair(header: sourcePath, image: HeaderImagePair.imagePath(forHeader: sourcePath), to: kept,
+                                                              beside: HeaderImagePair.imagePath(besideStoredHeader: kept),
+                                                              readOnly: source?.isReadOnly == true)
+                            } else {
+                                try DatabaseFileCopy.copy(sourcePath, to: copyPath, readOnly: source?.isReadOnly == true)
+                            }
+                            if isHeader || !DicomFile.isDICOMFile(copyPath) {
                                 let renamed = ((copyPath as NSString).deletingPathExtension as NSString)
                                     .appendingPathExtension((sourcePath as NSString).pathExtension)
-                                if let renamed, (try? FileManager.default.moveItem(atPath: copyPath, toPath: renamed)) != nil {
+                                if !isHeader, let renamed, (try? FileManager.default.moveItem(atPath: copyPath, toPath: renamed)) != nil {
                                     kept = renamed
+                                }
+                                // What a stored file is called is written in it, and came
+                                // with it. One the source only links to has its own name.
+                                if !DatabaseCopyRule.isManagedFile(sourcePath, in: sourceDataFolder) {
+                                    ImportedFileNames.remember(ImportedFileOrigin(inPlace: sourcePath), forPath: kept)
                                 }
                             }
                             copied.add(kept)
+                        } catch {
+                            failures += 1
                         }
                     }
+                } else {
+                    failures += 1
                 }
 
                 if nextIndexing < Date.timeIntervalSinceReferenceDate {
                     thread.status = status(NSLocalizedString("Indexing %@ %@...", comment: ""), files: copied.count)
-                    indexCopies(copied, preset: .sourceCopyBatch, in: destination)
+                    failures += indexCopies(copied, preset: .sourceCopyBatch, in: destination)
                     nextIndexing = Date.timeIntervalSinceReferenceDate + 5
                 }
                 if nextStatus < Date.timeIntervalSinceReferenceDate {
@@ -281,22 +340,16 @@ struct SourceCopyJob: Sendable {
 
             thread.status = status(NSLocalizedString("Indexing %@ %@...", comment: ""), files: copied.count)
             thread.progress = -1
-            indexCopies(copied, preset: .sourceCopy, in: destination)
+            failures += indexCopies(copied, preset: .sourceCopy, in: destination)
         }
         if let raised {
+            failures += 1
             BrowserObjC.log(raised, "-[BrowserController(SourcesCopy) copyImagesToLocalBrowserSource:]")
         }
     }
 
-    /// A file of a read-only source (a disc) is copied by `cp`, which reads
-    /// it as the user does; another through the file manager.
-    private func copy(_ sourcePath: String, to copyPath: String, readOnly: Bool) {
-        if readOnly {
-            let copying = Process.launchedProcess(launchPath: "/bin/cp", arguments: [sourcePath, copyPath])
-            copying.waitUntilExit()
-        } else if (try? FileManager.default.copyItem(atPath: sourcePath, toPath: copyPath)) == nil {
-            NSLog("**** copyItemAtPath failed: %@", copyPath)
-        }
+    private func reportFailures(_ count: Int) {
+        ImportFeedback(processGraph: ingest.processGraph).alertFilesNotCopied(count)
     }
 
     /// The copies put in the data folder of `database` and not indexed yet.
@@ -316,41 +369,77 @@ struct SourceCopyJob: Sendable {
     /// destination's private-queue database, and strikes them out of what the
     /// next launch indexes once the indexing ran to its end. One that raised
     /// does not come back here, and one that was cancelled stopped before
-    /// some of its files: both stay written down.
-    private func indexCopies(_ copied: CopiedFilesAwaitingIndex, preset: IngestPreset, in database: DicomDatabase?) {
+    /// some of its files: both stay written down. Returns how many of the
+    /// files were not indexed, those the index refused included.
+    private func indexCopies(_ copied: CopiedFilesAwaitingIndex, preset: IngestPreset, in database: DicomDatabase?) -> Int {
         copied.writeDown()
-        guard let database else { return }
+        guard let database else { return copied.count }
         // Quitting has begun: begun now, the indexing would be cancelled part
         // way, and would read files while the process exits.
         if copied.isWrittenDown, IncomingImportGate.shared.isStopped {
             NSLog("(source copy): quitting; %lu copied file(s) are left for the next launch to index", UInt(copied.count))
             copied.settle(ran: false, cancelled: false)
-            return
+            return 0
         }
         let paths = copied.files
+        let pass = UUID()
+        if !paths.isEmpty { database.importFeedbackLog.importBegins(pass) }
+        defer { database.importFeedbackLog.importEnds(pass) }
         var ran = false
+        let refusals = ImportRefusals(considered: paths.count)
         database.performBlockAndWait {
-            _ = ingest.index(paths, preset: preset, in: database)
+            guard ingest.indexReturningIDs(paths, preset: preset, in: database, refusals: refusals).objectIDs != nil else { return }
             ran = true
         }
         copied.settle(ran: ran, cancelled: Thread.current.isCancelled)
+        return ran ? refusals.count : paths.count
+    }
+
+    /// Tells the person what was not sent to the destination, whose name
+    /// `format` takes before `values`, from the main run loop: the copy ends
+    /// without waiting for the answer. Nothing is said once it was cancelled.
+    private func tellNotSent(_ format: String, _ values: CVarArg...) {
+        guard !Thread.current.isCancelled else { return }
+        tell(String(format: format, arguments: [(destination.name ?? destination.location ?? "") as NSString] + values))
+    }
+
+    private func tell(_ message: String) {
+        onMainRunLoop {
+            _ = HorosAlertPanel.run(title: NSLocalizedString("Network Error", comment: ""), message: message,
+                                    defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+        }
     }
 
     private func uploadToSharedDatabase() {
+        // The files to send, and those of them that did not arrive.
+        var total = 0, failures = 0
+        defer {
+            if failures > 0 {
+                tellNotSent(NSLocalizedString("Files that arrived at %@: %ld of %ld. Keep the originals, check the connection with the other computer and send them again.", comment: "After a copy to a shared database that did not take every file: the name of that database, how many files arrived and how many were to be sent"),
+                            total - failures, total)
+            }
+        }
         let thread = Thread.current
         // The source's images are read on a private-queue context, on its
         // queue, for as long as they are used.
         let reader = databases.source?.privateQueueIndependentDatabase() as? DicomDatabase
         N2ManagedObjectContextPerformAndWait(reader?.managedObjectContext) {
-            let paths = distinctFiles(of: images(in: reader)).compactMap { $0.path }
+            let rows = images(in: reader), files = distinctFiles(of: rows)
+            // One that is not there does not keep the others from going.
+            let paths = files.compactMap { $0.path }.filter { FileManager.default.fileExists(atPath: $0) }
+            total = files.count + max(0, (imageIDs?.count ?? 0) - rows.count)
+            failures = total - paths.count
+            guard !paths.isEmpty else { return }
             thread.status = NSLocalizedString("Opening database...", comment: "")
             if let raised = HorosObjCException.caught({
                 let server = RemoteDicomDatabase.database(forLocation: destination.location, port: destination.port,
                                                           name: destination.name, update: false)
                 thread.status = status(NSLocalizedString("Sending %@ %@...", comment: ""), files: paths.count)
-                server?.uploadFiles(atPaths: paths, imageObjects: nil)
+                let missing = server?.upload(filesAt: paths, imageObjects: nil, generatedByOsiriX: false)
+                failures += missing ?? paths.count
             }) {
                 thread.status = NSLocalizedString("Error: destination is unavailable", comment: "")
+                failures = total
                 BrowserObjC.log(raised, stack: true, "-[BrowserController(SourcesCopy) copyImagesToRemoteBrowserSource:]")
                 Thread.sleep(forTimeInterval: 1)
             }
@@ -358,11 +447,15 @@ struct SourceCopyJob: Sendable {
     }
 
     private func fetchFromSharedDatabase() {
+        var failures = 0
+        defer { reportFailures(failures) }
         let thread = Thread.current
         let server = databases.source as? RemoteDicomDatabase
         let reader = server?.privateQueueIndependentDatabase() as? DicomDatabase
         N2ManagedObjectContextPerformAndWait(reader?.managedObjectContext) {
-            let fetched = distinctFiles(of: images(in: reader)).map { $0.image }
+            let rows = images(in: reader)
+            failures += max(0, (imageIDs?.count ?? 0) - rows.count)
+            let fetched = distinctFiles(of: rows).map { $0.image }
             thread.status = NSLocalizedString("Opening database...", comment: "")
 
             // Indexed on a private-queue context of the destination, on its queue.
@@ -373,13 +466,34 @@ struct SourceCopyJob: Sendable {
             let copied = copiesAwaitingIndex(in: local)
             for (index, image) in fetched.enumerated() {
                 if let raised = HorosObjCException.caught({
-                    guard let cached = server?.cacheData(for: image, maxFiles: 0) else { return }
-                    let ext = DicomFile.isDICOMFile(cached) ? "dcm" : (cached as NSString).pathExtension
-                    if let copyPath = local?.uniquePathForNewDataFile(withExtension: ext), !copyPath.isEmpty,
-                       (try? FileManager.default.moveItem(atPath: cached, toPath: copyPath)) != nil {
+                    guard let cached = server?.cacheData(for: image, maxFiles: 0) else {
+                        failures += 1
+                        return
+                    }
+                    let isHeader = HeaderImagePair.isHeader(cached, fileType: image.fileType())
+                    let ext = isHeader ? "hdr" : DicomFile.isDICOMFile(cached) ? "dcm" : (cached as NSString).pathExtension
+                    guard let copyPath = local?.uniquePathForNewDataFile(withExtension: ext), !copyPath.isEmpty else {
+                        failures += 1
+                        return
+                    }
+                    do {
+                        if isHeader, let server {
+                            let voxels = fetchVoxels(beside: cached, of: image, from: server)
+                            try DatabaseFileCopy.copyPair(header: cached, image: voxels, to: copyPath,
+                                                          beside: HeaderImagePair.imagePath(besideStoredHeader: copyPath), readOnly: false)
+                            if let voxels { _ = unlink(voxels) }
+                        } else {
+                            try DatabaseFileCopy.copy(cached, to: copyPath, readOnly: false)
+                        }
                         copied.add(copyPath)
+                        // What was fetched goes. The file of an object made here is the one its sending
+                        // reads, which may not have ended, and the one this computer shows.
+                        if server?.isSentFromHere(image) != true { _ = unlink(cached) }
+                    } catch {
+                        failures += 1
                     }
                 }) {
+                    failures += 1
                     BrowserObjC.log(raised, stack: true, "-[BrowserController(SourcesCopy) copyRemoteImagesToLocalBrowserSource:]")
                 }
                 thread.progress = CGFloat(Double(index) / Double(fetched.count))
@@ -388,8 +502,19 @@ struct SourceCopyJob: Sendable {
 
             thread.status = NSLocalizedString("Indexing files...", comment: "")
             thread.progress = -1
-            indexCopies(copied, preset: .sourceCopy, in: local)
+            failures += indexCopies(copied, preset: .sourceCopy, in: local)
         }
+    }
+
+    /// The voxels of an Analyze or NIfTI image of a shared database, whose
+    /// index has the header alone, fetched beside the header `cached` here. The
+    /// server finds them by the header's number; nil when it does not give them,
+    /// as those of a file it only links to.
+    private func fetchVoxels(beside cached: String, of image: DicomImage, from server: RemoteDicomDatabase) -> String? {
+        let voxels = HeaderImagePair.imagePath(besideStoredHeader: cached)
+        if FileManager.default.fileExists(atPath: voxels) { return voxels }
+        guard let header = server.serverPath(of: image) else { return nil }
+        return server.downloadRemotePaths([HeaderImagePair.imagePath(besideStoredHeader: header)], toLocalPaths: [voxels]) ? voxels : nil
     }
 
     private func forwardFromSharedDatabase() {
@@ -400,7 +525,7 @@ struct SourceCopyJob: Sendable {
             let forwarded = distinctFiles(of: images(in: reader)).map { $0.image }
             var target = destination.target
             // A shared database says itself where its node receives.
-            if destination.kind == .sharedDatabase && (target.aeTitle == nil || target.port == 0 || target.transferSyntax == 0) {
+            if target.aeTitle == nil || target.port == 0 || target.transferSyntax == 0 {
                 thread.status = NSLocalizedString("Fetching destination information...", comment: "")
                 var info: [String: Any]?
                 if let raised = HorosObjCException.caught({
@@ -419,14 +544,37 @@ struct SourceCopyJob: Sendable {
 
             guard target.isComplete else {
                 thread.status = NSLocalizedString("Error: destination is unavailable", comment: "")
+                tellNotSent(NSLocalizedString("Nothing was sent to %@: its address, port or AE title is not known. Check that the other computer is on and shares its database, then try again.", comment: "Images of a shared database that its server cannot be asked to send to another shared database, whose name is given"))
                 return
             }
             thread.status = NSLocalizedString("Sending SCU request...", comment: "")
-            server?.storeScuImages(forwarded, toDestinationAETitle: target.aeTitle, address: target.address, port: target.port,
-                                   transferSyntax: Int32(truncatingIfNeeded: target.transferSyntax))
+            var isAsked: Bool? = false
+            if let raised = HorosObjCException.caught({
+                isAsked = server?.requestStoreSCU(forwarded, toDestinationAETitle: target.aeTitle, address: target.address, port: target.port,
+                                                  transferSyntax: Int32(truncatingIfNeeded: target.transferSyntax))
+            }) {
+                BrowserObjC.log(raised, stack: true, "-[BrowserController(SourcesCopy) copyRemoteImagesToRemoteBrowserSource:]")
+            }
+            if isAsked == true {
+                // Its server says nothing of how the sending goes: the row in
+                // Activity says who sends for as long as it takes to read it.
+                thread.status = NSLocalizedString("Handed over: the computer that shares the database sends these files", comment: "Status in Activity, once the server of a shared database was asked to send images to another shared database")
+                Thread.sleep(forTimeInterval: 3)
+            } else if isAsked == false {
+                tellNotSent(NSLocalizedString("Nothing was sent to %@: the computer that shares the database did not answer. Check the connection and try again.", comment: "Images of a shared database that its server was asked to send to another shared database, whose name is given"))
+            }
         }
     }
 
+}
+
+extension ImportFeedback {
+    /// A copy into a database, between sources or of the files it only linked
+    /// to, that `count` files did not get to the end of. Nothing is said of none.
+    func alertFilesNotCopied(_ count: Int) {
+        guard count > 0 else { return }
+        alertIncompleteImport(String(format: NSLocalizedString("%lu file(s) could not be copied or indexed. Keep the originals and check access permissions and free disk space.", comment: ""), UInt(count)))
+    }
 }
 
 // MARK: Routing by hand
@@ -475,17 +623,58 @@ extension SourceCopyJob {
     }
 
     /// Sends `images` of `database` through the rule a menu item or a cell
-    /// carries, or through every rule of the preferences when none: the
-    /// contextual menu of the database window.
+    /// carries, although it is off, or through every activated rule of the
+    /// preferences when none: the contextual menu of the database window. Says
+    /// so when an image was not queued.
     @MainActor
     static func route(_ images: [Any], through representedRule: Any?, in database: DicomDatabase?) {
+        guard let database else { return }
+        let images = images.compactMap { $0 as? DicomImage }
+        let rule: RoutingRule?
         if let representedRule {
             NSLog(" Autorouting trigger: %d image(s) sent through one rule by hand, from the database window", Int32(images.count))
-            let rules = RoutingRule.rules(fromPropertyList: [representedRule])
-            database?.applyRoutingRules(rules.map(\.propertyList), toImages: images)
+            rule = RoutingRule(propertyList: representedRule)
+            guard rule != nil else { return }
         } else {
             NSLog(" Autorouting trigger: %d image(s) sent through every rule by hand, from the database window", Int32(images.count))
-            database?.applyRoutingRules(nil, toImages: images)
+            rule = nil
         }
+        let outcomes = DatabaseRouting.process.applyByHand(rule, to: images, in: database)
+        guard let notice = notice(of: outcomes, images: Set(images.map(\.objectID)).count) else { return }
+        HorosAlertPanel.runInformational(title: NSLocalizedString("Routing", comment: "Panel in preferences window"), message: notice,
+                                         defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+    }
+
+    /// What the rules did with `images` images, a line each; nil when all of
+    /// them were queued for sending.
+    private static func notice(of outcomes: [RoutingSelection.Outcome], images: Int) -> String? {
+        guard RoutingSelection.Outcome.takenCount(outcomes) < images else { return nil }
+        guard !outcomes.isEmpty else {
+            return NSLocalizedString("Nothing was sent: no routing rule is activated.", comment: "Routing by hand, through all the rules")
+        }
+        func number(_ count: Int) -> String { NumberFormatter.localizedString(from: NSNumber(value: count), number: .decimal) }
+        return outcomes.map { outcome in
+            let name = outcome.rule[RoutingRule.Key.name]?.text ?? ""
+            switch outcome.refusal {
+            case nil:
+                return String(format: NSLocalizedString("Rule \"%@\": %@ of %@ images were queued for sending. The others do not match the rule, or the destination already has them.", comment: "Routing by hand: name of the rule, and two numbers of images"),
+                              name, number(outcome.taken.count), number(images))
+            case .noMatch:
+                return String(format: NSLocalizedString("Rule \"%@\": nothing was sent, because no selected image matches the rule.", comment: "Routing by hand: name of the rule"), name)
+            case .filterError(let reason):
+                return String(format: NSLocalizedString("Rule \"%@\": nothing was sent, because the filter of the rule has an error: %@", comment: "Routing by hand: name of the rule, and the error"), name, reason)
+            case .alreadyThere:
+                return String(format: NSLocalizedString("Rule \"%@\": no selected image was sent, because the destination already has those that match the rule.", comment: "Routing by hand: name of the rule"), name)
+            case .failed(let reason):
+                return String(format: NSLocalizedString("Rule \"%@\": nothing was sent, because the rule could not be applied: %@", comment: "Routing by hand: name of the rule, and the error"), name, reason)
+            case .waits(let date):
+                return String(format: NSLocalizedString("Rule \"%@\": nothing was sent yet. The rule has a schedule and will be applied to the selected images at this time: %@", comment: "Routing by hand: name of the rule, and a date and time"),
+                              name, DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .short))
+            case .unreadableWindow:
+                return String(format: NSLocalizedString("Rule \"%@\": nothing was sent, because the times of its schedule cannot be read. Set them again in the Routing preferences.", comment: "Routing by hand: name of the rule"), name)
+            case .notLocal:
+                return String(format: NSLocalizedString("Rule \"%@\": nothing was sent, because the selected images are not in a local database.", comment: "Routing by hand: name of the rule"), name)
+            }
+        }.joined(separator: "\n\n")
     }
 }

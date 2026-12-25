@@ -63,31 +63,46 @@ public final class GantryTiltPolicy: NSObject {
         return correct
     }
 
-    // MARK: Corrected viewers
+    // MARK: Corrected series
 
-    nonisolated(unsafe) private static let corrected = NSMapTable<AnyObject, NSNumber>.weakToStrongObjects()
+    // The slices themselves say it (DCMPix.gantryTiltDegrees), not the window
+    // that shows them: a 2D viewer goes on to other series, never corrected,
+    // and a 3D window keeps the former slices when its viewer changes plane.
 
-    /// Records that a 2D viewer's series was corrected, by these degrees.
+    /// Records that the series a 2D viewer shows was corrected, by these degrees.
+    @MainActor
     @objc(setCorrectedDegrees:forViewer:)
-    public static func setCorrected(degrees: Float, for viewer: AnyObject) {
-        corrected.setObject(NSNumber(value: degrees), forKey: viewer)
+    public static func setCorrected(degrees: Float, for viewer: ViewerController) {
+        for movie in 0..<viewer.horos_movieCount {
+            for pix in viewer.horos_pixArray(movie) { pix.gantryTiltDegrees = degrees }
+        }
     }
 
-    /// Forgets the correction of a viewer whose series is read from its files
-    /// again: the slices are tilted as they were, and the mark of the 3D
+    /// Forgets the correction of the series a viewer shows, read from its
+    /// files again: the slices are tilted as they were, and the mark of the 3D
     /// views opened from it would go on saying they are not.
+    @MainActor
     @objc(clearCorrectionOfViewer:)
-    public static func clearCorrection(of viewer: AnyObject) {
-        corrected.removeObject(forKey: viewer)
+    public static func clearCorrection(of viewer: ViewerController) {
+        for movie in 0..<viewer.horos_movieCount {
+            for pix in viewer.horos_pixArray(movie) { pix.gantryTiltDegrees = nil }
+        }
     }
 
-    /// The degrees a viewer's series was corrected by, while it still is: a
-    /// viewer that found the tilt again (its series reverted) has none.
+    /// The degrees the series a viewer shows was corrected by, while it still
+    /// is: a viewer that found the tilt again (its series reverted) has none.
     @MainActor
     @objc(correctedDegreesOfViewer:)
     public static func correctedDegrees(of viewer: ViewerController?) -> NSNumber? {
         guard let viewer, !viewer.titledGantry else { return nil }
-        return corrected.object(forKey: viewer)
+        return viewer.horos_pixArray(0).first?.gantryTiltDegrees.map { NSNumber(value: $0) }
+    }
+
+    /// The degrees the volume of a 3D window was corrected by: that of the
+    /// slices the window has, whatever its 2D viewer shows by now.
+    @MainActor
+    static func correctedDegrees(in window: Window3DController?) -> NSNumber? {
+        (window?.pixList()?.firstObject as? DCMPix)?.gantryTiltDegrees.map { NSNumber(value: $0) }
     }
 
     /// The text of the mark, with the angle corrected.

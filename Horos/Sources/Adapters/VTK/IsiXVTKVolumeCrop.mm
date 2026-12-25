@@ -19,7 +19,6 @@
 #include <vtkPlaneCollection.h>
 #include <vtkPlanes.h>
 #include <vtkPoints.h>
-#include <vtkPolyData.h>
 #include <vtkTransform.h>
 #include <vtkVolume.h>
 #include <vtkVolumeMapper.h>
@@ -100,90 +99,6 @@ void IsiXVTKCropCallback::Execute(vtkObject *caller, unsigned long, void *)
     IsiXVTKVolumeRun("executeCropCallback", {}, [&] { o->cropcallback->Execute( o->croppingBox, 0, nullptr); });
 }
 
-- (BOOL)getCroppingBox:(double *)a
-{
-    IsiXVTKVolumeViewObjects *o = _o;
-    vtkVolume *volume = o->volume;
-    HorosBoxWidget *croppingBox = o->croppingBox;
-    if( volume == nullptr) return NO;
-    if( croppingBox == nullptr) return NO;
-
-    BOOL valid = NO;
-    IsiXVTKVolumeRun("croppingBox", {}, [&] {
-        vtkVolumeMapper *mapper = (vtkVolumeMapper*) volume->GetMapper();
-        if( !mapper) return;
-
-        // cropping box
-        vtkPolyData *pd = vtkPolyData::New();
-        croppingBox->GetPolyData(pd);
-
-        vtkTransform *Transform = vtkTransform::New();
-        Transform->SetMatrix(volume->GetUserMatrix());
-        Transform->Push();
-        Transform->Inverse();
-
-        double min[3], max[3], pointA[3];
-
-        for( int i = 0 ; i < 8; i++)
-        {
-            pd->GetPoint( i, pointA);
-
-            Transform->TransformPoint( pointA, pointA);
-
-            if( i == 0)
-            {
-                min[ 0] = pointA[ 0];
-                min[ 1] = pointA[ 1];
-                min[ 2] = pointA[ 2];
-                max[ 0] = pointA[ 0];
-                max[ 1] = pointA[ 1];
-                max[ 2] = pointA[ 2];
-            }
-            else
-            {
-                if( pointA[ 0] < min[ 0]) min[ 0] = pointA[ 0];
-                if( pointA[ 1] < min[ 1]) min[ 1] = pointA[ 1];
-                if( pointA[ 2] < min[ 2]) min[ 2] = pointA[ 2];
-
-                if( pointA[ 0] > max[ 0]) max[ 0] = pointA[ 0];
-                if( pointA[ 1] > max[ 1]) max[ 1] = pointA[ 1];
-                if( pointA[ 2] > max[ 2]) max[ 2] = pointA[ 2];
-            }
-        }
-
-        a[ 0] = min[ 0];
-        a[ 2] = min[ 1];
-        a[ 4] = min[ 2];
-
-        a[ 1] = max[ 0];
-        a[ 3] = max[ 1];
-        a[ 5] = max[ 2];
-
-        double origin[3];
-        volume->GetPosition(origin);	//GetOrigin
-
-        a[0] -= origin[0];		a[1] -= origin[0];
-        a[2] -= origin[1];		a[3] -= origin[1];
-        a[4] -= origin[2];		a[5] -= origin[2];
-
-        double temp;
-        if((a[0]) > (a[1]))
-        {temp = a[0]; a[0] = a[1]; a[1] = temp;}
-
-        if((a[2]) > (a[3]))
-        {temp = a[2]; a[2] = a[3]; a[3] = temp;}
-
-        if((a[4]) > (a[5]))
-        {temp = a[4]; a[4] = a[5]; a[5] = temp;}
-
-        pd->Delete();
-        Transform->Delete();
-
-        valid = YES;
-    });
-    return valid;
-}
-
 - (BOOL)getAppliedCropOrigins:(double *)origins normals:(double *)normals bounds:(double *)bounds
 {
     IsiXVTKVolumeViewObjects *o = _o;
@@ -207,6 +122,31 @@ void IsiXVTKCropCallback::Execute(vtkObject *caller, unsigned long, void *)
         six = YES;
     });
     return six;
+}
+
+- (BOOL)hasAppliedCrop
+{
+    IsiXVTKVolumeViewObjects *o = _o;
+    BOOL six = NO;
+    IsiXVTKVolumeRun("hasAppliedCrop", {}, [&] {
+        vtkPlaneCollection *crop = o->volume && o->volume->GetMapper() ? o->volume->GetMapper()->GetClippingPlanes() : NULL;
+        six = crop && crop->GetNumberOfItems() == 6;
+    });
+    return six;
+}
+
+- (void)removeCrop
+{
+    if (!self.hasAppliedCrop) return;
+    IsiXVTKVolumeViewObjects *o = _o;
+    IsiXVTKVolumeRun("removeCrop", {}, [&] {
+        // No collection at all, as before the first crop: an empty one would be
+        // carried over as a crop.
+        o->volume->GetMapper()->SetClippingPlanes( (vtkPlaneCollection *) nullptr);
+        if( o->blendingVolume && o->blendingVolume->GetMapper())
+            o->blendingVolume->GetMapper()->SetClippingPlanes( (vtkPlaneCollection *) nullptr);
+        if( o->croppingBox) o->croppingBox->PlaceWidget();
+    });
 }
 
 - (void)setCropBoxTransform:(const double *)matrix

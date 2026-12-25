@@ -154,7 +154,7 @@ private func eventually(_ condition: () -> Bool) async {
 }
 
 private let asked: @Sendable () async -> Bool = { true }
-private let noRawFiles: @Sendable ([Int]) async -> [Int: Int32] = { _ in [:] }
+private let noRawFiles: @Sendable ([Int: DistantStudySummary]) async -> [Int: Int32] = { _ in [:] }
 
 @Suite struct PACSOnDemandSearchTests {
 
@@ -426,8 +426,8 @@ private let noRawFiles: @Sendable ([Int]) async -> [Int: Int32] = { _ in [:] }
         let local = ["a", "b", "c"].map { LocalHistoryStudy(studyInstanceUID: $0, date: nil) }
         let asked = Mutex<[[Int]]>([])
         let history = await search.history(of: "P", local: local, activity: "h", inRetrieveQueue: { _ in false },
-                                           rawFiles: { positions in
-                                               asked.withLock { $0.append(positions) }
+                                           rawFiles: { compared in
+                                               asked.withLock { $0.append(compared.keys.sorted()) }
                                                return [1: -1]
                                            }, stillShown: { true })
         #expect(asked.withLock { $0 } == [[1]], "only the study a distant one shares its UID with is counted")
@@ -436,8 +436,8 @@ private let noRawFiles: @Sendable ([Int]) async -> [Int: Int32] = { _ in [:] }
 
         let quiet = PACSOnDemandSearch(nodes: nodes, preferences: MemoryPreferences())
         _ = await quiet.history(of: "P", local: local, activity: "h", inRetrieveQueue: { _ in false },
-                                rawFiles: { positions in
-                                    asked.withLock { $0.append(positions) }
+                                rawFiles: { compared in
+                                    asked.withLock { $0.append(compared.keys.sorted()) }
                                     return [:]
                                 }, stillShown: { true })
         #expect(asked.withLock { $0 }.count == 1, "nothing is counted when more images are not preferred")
@@ -453,16 +453,42 @@ private let noRawFiles: @Sendable ([Int]) async -> [Int: Int32] = { _ in [:] }
         func chosen(_ description: String, _ address: String) -> PropertyListValue {
             .dictionary(["server": .dictionary(["Description": .string(description), "Address": .string(address)])])
         }
-        let candidates: [(description: Any?, address: Any?)] = [("PACS", "10.0.0.1"), ("Other", "10.0.0.2"), ("Web", "http://w")]
+        let candidates: [(identifier: Any?, description: Any?, address: Any?)]
+            = [(nil, "PACS", "10.0.0.1"), (nil, "Other", "10.0.0.2"), ("w", "Web", "http://w")]
         let found = DistantSearch.comparativeNodes(chosen: [chosen("Web", "http://w"), chosen("PACS", "10.0.0.1"), .string("x")],
-                                                   candidates: candidates)
+                                                   identifierKey: "ID", candidates: candidates)
         #expect(found.servers == [2, 0])
         #expect(found.incomplete == false)
 
         let incomplete = DistantSearch.comparativeNodes(chosen: [.dictionary(["server": .dictionary(["Description": .string("PACS")])])],
-                                                        candidates: candidates)
+                                                        identifierKey: "ID", candidates: candidates)
         #expect(incomplete.servers.isEmpty && incomplete.incomplete)
-        #expect(DistantSearch.comparativeNodes(chosen: nil, candidates: candidates).servers.isEmpty)
+        #expect(DistantSearch.comparativeNodes(chosen: nil, identifierKey: "ID", candidates: candidates).servers.isEmpty)
+    }
+
+    /// A DICOMweb node has an identifier, which stays when its name or address
+    /// is corrected in Locations.
+    @Test func aChosenNodeWithAnIdentifierIsFoundUnderItsNewNameAndAddress() {
+        func chosen(_ identifier: String?, _ description: String, _ address: String) -> PropertyListValue {
+            var server: [String: PropertyListValue] = ["Description": .string(description), "Address": .string(address)]
+            server["ID"] = identifier.map(PropertyListValue.string)
+            return .dictionary(["server": .dictionary(server)])
+        }
+        func found(_ nodes: [PropertyListValue], _ candidates: [(identifier: Any?, description: Any?, address: Any?)]) -> [Int] {
+            DistantSearch.comparativeNodes(chosen: nodes, identifierKey: "ID", candidates: candidates).servers
+        }
+        let web = chosen("7B1F", "Cloud", "https://old")
+        #expect(found([web], [("7B1F", "Cloud 2", "https://old")]) == [0])
+        #expect(found([web], [(nil, "PACS", "10.0.0.1"), ("7B1F", "Cloud", "https://new")]) == [1])
+        // Another node took its former name and address.
+        #expect(found([web], [("AAAA", "Cloud", "https://old"), ("7B1F", "Cloud 2", "https://new")]) == [1])
+        // Deleted and made again, it is found as before; gone, it is not found.
+        #expect(found([web], [("AAAA", "Cloud", "https://old")]) == [0])
+        #expect(found([web], [("AAAA", "Other", "https://old")]).isEmpty)
+        // A DIMSE node has none, and keeps to its name and address, whatever its port.
+        #expect(found([chosen(nil, "PACS", "10.0.0.1")], [(nil, "PACS", "10.0.0.2"), (nil, "PACS", "10.0.0.1")]) == [1])
+        // Chosen twice, under the former and the present name: asked once.
+        #expect(found([web, chosen("7B1F", "Cloud 2", "https://new")], [("7B1F", "Cloud 2", "https://new")]) == [0])
     }
 
     @Test func theListKeepsTheLastStudiesItWasGiven() {

@@ -122,7 +122,8 @@ public final class ICloudDriveDetector: NSWindowController {
 
     @objc(requiresUserNotificationOnICloudDrive)
     class func requiresUserNotificationOnICloudDrive() -> Bool {
-        let databasePath: String = ICloudDriveDetector.databasePath()
+        // None while the default database could not be opened.
+        guard let databasePath = ICloudDriveDetector.databasePath() else { return false }
 
         if !ICloudDriveDetector.hasUserIgnoredICloudDriveSyncRisk() {
             if ICloudDriveDetector.isDatabaseLocatedInICloudDrive(databasePath) {
@@ -282,7 +283,7 @@ public final class ICloudDriveDetector: NSWindowController {
 
     @IBAction @objc(dontSync:)
     public func dontSync(_ sender: Any!) {
-        let databasePath: String = ICloudDriveDetector.databasePath()
+        guard let databasePath = ICloudDriveDetector.databasePath() else { return }
 
         var nosyncPath = "\(databasePath).nosync"
 

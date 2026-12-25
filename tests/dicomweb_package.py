@@ -85,6 +85,14 @@ def swift_flags(executable_directory):
                 print('skipped: the Debug build does not match the package lock (%s); build Debug again '
                       '(script/build_and_run.sh --verify)' % error, file=sys.stderr)
                 raise SystemExit(2)
+            except ValueError as error:
+                # Packages cloned from another folder of this Mac, and not from
+                # their public address, are refused as the products of a release
+                # are: this build cannot say where its client came from.
+                if 'package origin was rewritten' not in str(error): raise
+                print('skipped: %s; let Xcode fetch the packages of %s again and build Debug '
+                      '(script/build_and_run.sh --verify)' % (error, BUILT_PACKAGES), file=sys.stderr)
+                raise SystemExit(2)
         else:
             print('skipped: build Debug first (script/build_and_run.sh --verify), or run python3 '
                   'tests/dicomweb_package.py --prepare --products DEBUG_PRODUCTS --source-packages SOURCE_PACKAGES',

@@ -73,8 +73,6 @@ fileprivate func objcAdd(_ array: NSMutableArray, _ object: Any?) {
 
 /// MINIMUMSIZEFORCOMPARATIVEDRAWER_HORZ.
 fileprivate let MINIMUMSIZEFORCOMPARATIVEDRAWER_HORZ: CGFloat = 50
-/// BONJOURPACKETS.
-fileprivate let BONJOURPACKETS = 50
 
 extension BrowserController: NSSplitViewDelegate {}
 
@@ -230,13 +228,12 @@ public extension BrowserController {
 
     @objc(splitView:canCollapseSubview:)
     func splitView(_ sender: NSSplitView, canCollapseSubview subview: NSView) -> Bool {
-        if sender === horos_splitViewVert {
+        if sender === horos_splitViewVert || sender === horos_splitAlbums {
             return false
         }
 
-        if sender === horos_splitAlbums {
-            return false
-        }
+        // The study list stays in sight, whatever the thumbnails take.
+        if sender === horos_splitViewHorz { return subview !== objcSubview(sender, 0) }
 
         if sender === horos_splitDrawer && subview === objcSubview(horos_splitDrawer, 1) {
             return false
@@ -415,6 +412,7 @@ public extension BrowserController {
         let correspondingManagedObjects: NSMutableArray = correspondingManagedObjects ?? NSMutableArray()
 
         let context = self.database?.managedObjectContext
+        var missing = 0
 
         N2ManagedObjectContextPerformAndWait(context) {
 
@@ -440,28 +438,10 @@ public extension BrowserController {
             correspondingManagedObjects.removeDuplicatedObjects()
 
             if !(self.database?.isLocal() ?? false) {
-                let splash = Wait(string: NSLocalizedString("Downloading files...", comment: ""))
-                splash?.showWindow(self)
-                splash?.setCancel(true)
-
-                splash?.progress()?.maxValue = Double(correspondingManagedObjects.count)
-
-                for img in correspondingManagedObjects {
-                    autoreleasepool {
-                        if (splash?.aborted() ?? false) == false {
-                            objcAdd(selectedFiles, self.getLocalDCMPath(img as? NSManagedObject, BONJOURPACKETS))
-
-                            splash?.increment(by: 1)
-                        }
-                    }
-                }
-
-                if splash?.aborted() == true {
-                    selectedFiles.removeAllObjects()
-                    correspondingManagedObjects.removeAllObjects()
-                }
-
-                splash?.close()
+                let downloaded = SelectionDownload.run(correspondingManagedObjects as [AnyObject], from: ShownDatabaseFiles(database: self.database), sender: self)
+                correspondingManagedObjects.setArray(downloaded.images)
+                selectedFiles.addObjects(from: downloaded.files)
+                missing = downloaded.missing.count
             } else {
                 selectedFiles.addObjects(from: (correspondingManagedObjects.value(forKey: "completePath") as? [Any]) ?? [])
             }
@@ -474,6 +454,7 @@ public extension BrowserController {
         }
 
         }
+        SelectionDownload.tellMissing(missing)
 
         return selectedFiles
     }
@@ -490,21 +471,16 @@ public extension BrowserController {
         sPanel.nameFieldStringValue = NSLocalizedString("DatabaseAlbums.albums", comment: "")
 
         sPanel.begin { result in
-            if result != .OK {
-                return
-            }
+            guard result == .OK, let path = sPanel.url?.path else { return }
 
-            self.database?.saveAlbums(toPath: sPanel.url?.path)
+            self.studyList.saveAlbumsFile(toPath: path)
         }
     }
 
     @objc(addAlbumsFile:)
     func addAlbumsFile(_ file: String!) {
-        self.database?.loadAlbums(fromPath: file)
-
-        self.refreshAlbums()
-
-        _ = self.outlineViewRefresh()
+        guard let file else { return }
+        self.studyList.importAlbumsFile(atPath: file)
     }
 
     @objc(addAlbums:)

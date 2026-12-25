@@ -108,6 +108,13 @@ typedef NS_ENUM(NSInteger, IsiXDCMTKUIDRoot) {
 /// depends on the one it was read from.
 - (void)loadAllDataIntoMemory;
 
+/// Converts every text of the dataset, the items of its sequences included,
+/// from `source` to `destination` (convertCharacterSet), both defined terms of
+/// Specific Character Set, whatever the file declares. When a text cannot be
+/// converted, the dataset stays as it was.
+- (BOOL)convertTextFromCharacterSet:(NSString *)source to:(NSString *)destination error:(NSError **)error
+    NS_SWIFT_NAME(convertText(fromCharacterSet:to:));
+
 /// Changes the pixel data to `transferSyntax` through the codecs the process
 /// registered (HorosChooseDICOMRepresentation). Whether DCMTK did.
 - (BOOL)changeRepresentationToTransferSyntax:(NSString *)transferSyntax;
@@ -153,6 +160,9 @@ typedef NS_ENUM(NSInteger, IsiXDCMTKUIDRoot) {
 /// Whether the item has `tag`, and its length (getLength; 0 for an
 /// encapsulated value).
 - (BOOL)hasElementForTag:(uint32_t)tag length:(unsigned long * _Nullable)length;
+/// How many fragments the encapsulated Pixel Data of the item has, without the
+/// offset table, and the bytes they take; 0 when it is native or absent.
+- (NSUInteger)pixelFragmentCountWithLength:(unsigned long * _Nullable)length NS_SWIFT_NAME(pixelFragmentCount(length:));
 /// The bytes of an OB or OW value (findAndGetUint8Array), without copying
 /// them: the data keeps the file alive. Nil when absent.
 - (nullable NSData *)bytesForTag:(uint32_t)tag;
@@ -165,6 +175,9 @@ typedef NS_ENUM(NSInteger, IsiXDCMTKUIDRoot) {
 - (nullable IsiXDCMTKItem *)findOrCreateItemAtIndex:(NSInteger)index ofSequence:(uint32_t)tag
                                               error:(NSError **)error
     NS_SWIFT_NAME(findOrCreateItem(at:ofSequence:));
+
+/// Removes and deletes the item at `index` of the sequence `tag`, when there is one.
+- (void)removeItemAtIndex:(NSInteger)index ofSequence:(uint32_t)tag NS_SWIFT_NAME(removeItem(at:ofSequence:));
 
 /// Sets `tag` to the C string `value` (putAndInsertString), replacing it.
 - (BOOL)putString:(const char *)value forTag:(uint32_t)tag error:(NSError **)error

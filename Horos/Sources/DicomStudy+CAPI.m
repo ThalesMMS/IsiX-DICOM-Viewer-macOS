@@ -63,10 +63,18 @@ NSString* soundex4( NSString *inString)
     
     if( inString == nil) return nil;
     
+    /* Every step below works on bytes, which are letters only in ASCII: a word
+       with anything else is its own code, and equals only itself  */
+    
+    NSString *upper = [inString uppercaseString];
+    if( [upper canBeConvertedToEncoding: NSASCIIStringEncoding] == NO) return upper;
+    
     /* Make a working copy  */
     
-    strncpy(workbuf, [[inString uppercaseString] UTF8String], WBUFSIZE);
+    strncpy(workbuf, [upper UTF8String], WBUFSIZE);
     workbuf[WBUFSIZE] = 0;
+    
+    if( workbuf[0] == 0) return @"";
     
     /* Convert all vowels to 'A'  */
     
@@ -162,7 +170,7 @@ NSString* soundex4( NSString *inString)
     p = p1 = workbuf;
     priorletter = 0;
     do {
-        while (*p == priorletter)
+        while (*p && *p == priorletter)
             ++p;
         priorletter = *p;
     } while (0 != (*p1++ = *p++));

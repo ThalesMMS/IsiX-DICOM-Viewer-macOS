@@ -95,6 +95,7 @@ enum LegacySupportImportPrompt {
         return LegacyPluginImport.Rules(
             isPlugin: PluginAdmission.isPluginBundle,
             version: PluginBundleVersion.declared(byBundleAt:),
+            sameFormat: { PluginAdmission.kind(of: $0.path) == PluginAdmission.kind(of: $1.path) },
             compare: PluginBundleVersion.compare,
             isPreferred: { first, second in
                 SameNamePlugins.isPreferred(.init(path: (first.target ?? first.url).path, version: first.version, folderRank: first.rank),
@@ -197,6 +198,9 @@ enum LegacySupportImportPrompt {
                 return String(format: comparable
                                 ? NSLocalizedString("%1$@: IsiX already has %2$@, which is newer.", comment: "")
                                 : NSLocalizedString("%1$@: IsiX already has %2$@, and their versions cannot be compared.", comment: ""),
+                              source, named(installed.name, installed.version))
+            case .otherFormat(let installed):
+                return String(format: NSLocalizedString("%1$@: IsiX already has %2$@, the same plugin in another format, and keeps it.", comment: "A plugin made for Horos or OsiriX and the installed one for the current plugin API"),
                               source, named(installed.name, installed.version))
             case .copyFailed(let reason):
                 return String(format: NSLocalizedString("%@: %@", comment: ""), skipped.name, reason)

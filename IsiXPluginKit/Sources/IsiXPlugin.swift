@@ -126,6 +126,33 @@ public struct IsiXCapability: RawRepresentable, Hashable, Sendable, CustomString
     /// layer (`volumeStatistics(ofLabel:inMaskLayer:progress:)`, with
     /// `viewer.mask`).
     public static let viewerVolume = IsiXCapability(rawValue: "viewer.volume")
+    /// Results refused when the images they were computed from are no longer
+    /// where they were read (`sourceGeometry` of `IsiXMaskLayerDraft` and
+    /// `IsiXDerivedSeries`, `IsiXViewer.addROIs(_:sourceGeometry:)`), each
+    /// with the capability of its call.
+    public static let viewerSource = IsiXCapability(rawValue: "viewer.source")
+    /// The unit of a derived series (`IsiXDerivedSeries.valueUnit`), with
+    /// `viewer.write`.
+    public static let viewerUnit = IsiXCapability(rawValue: "viewer.unit")
+    /// The series and images of one study of the database, when others have
+    /// the same DICOM identifiers (`IsiXDatabase.series(of:)` and
+    /// `images(of:)`), with `database.read`.
+    public static let databaseRecord = IsiXCapability(rawValue: "database.record")
+    /// Which local database the calls read, and holding to it
+    /// (`IsiXDatabase.info()` and `pinned()`).
+    public static let databaseIdentity = IsiXCapability(rawValue: "database.identity")
+    /// Being told when a study stopped arriving (`IsiXEvent.studyArrived(_:)`),
+    /// with `database.read`.
+    public static let databaseArrival = IsiXCapability(rawValue: "database.arrival")
+    /// One series of the database when it split a DICOM series in several
+    /// (`IsiXSeries.databaseKey`), with the capability of each call it is given to.
+    public static let databaseSeries = IsiXCapability(rawValue: "database.series")
+    /// A derived series of the modality of the image it was made from
+    /// (`IsiXDerivedSeriesRequest.keepsSourceModality`), with `database.import`.
+    public static let databaseModality = IsiXCapability(rawValue: "database.modality")
+    /// Being told that the user turned DICOM sending off in IsiX apart from a
+    /// failure of the node (`IsiXPluginError.sendingDisabled`), with `network.send`.
+    public static let networkDisabled = IsiXCapability(rawValue: "network.disabled")
 }
 
 /// The plugin's identity, as its Info.plist declares it.
@@ -156,7 +183,8 @@ public enum IsiXPluginError: Error, Sendable, Equatable {
     case pluginInactive
     case sliceOutOfRange(Int)
     case phaseOutOfRange(Int)
-    /// The image changed, or is another image, since the snapshot being committed was taken.
+    /// The image changed, or is another image, since the snapshot being
+    /// committed was taken, or since the geometry given with a result was read.
     case staleImage
     /// The pixels to commit differ in size or format from the image they replace.
     case dimensionMismatch
@@ -180,6 +208,13 @@ public enum IsiXPluginError: Error, Sendable, Equatable {
     /// The mask layer is no longer laid: it was removed, or the viewer showed
     /// another series.
     case maskLayerNotFound
+    /// Another local database was selected in Sources since
+    /// `IsiXDatabase.pinned()`; the value is the name of the one held to.
+    case databaseChanged(String)
+    /// DICOM sending is turned off in the application, for every node; the
+    /// value says so in the user's language. A plugin that did not declare
+    /// `network.disabled` gets `networkFailure` with the same text.
+    case sendingDisabled(String)
 }
 
 /// A sentence for the user. The application shows it when a command or an
@@ -226,6 +261,10 @@ extension IsiXPluginError: LocalizedError {
             return reason
         case .maskLayerNotFound:
             return "The mask layer no longer exists."
+        case .databaseChanged(let name):
+            return "\"\(name)\" is no longer the database selected in Sources."
+        case .sendingDisabled(let reason):
+            return reason
         }
     }
 }

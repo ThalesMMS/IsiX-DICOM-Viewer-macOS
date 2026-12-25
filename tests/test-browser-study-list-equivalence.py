@@ -10,7 +10,9 @@ with swiftc, gives both the same synthetic inputs and compares what they
 produce:
 
 * -refreshEntireDBResult (shown or hidden, and the count);
-* the predicate of the list (time interval, modality, search field, test);
+* the rows kept by the list predicate (time interval, modality, search
+  field, test) on whole codes. Substrings of a different code are covered
+  by StudyListRulesTests because the old menu matched those incorrectly;
 * when the distant studies found join the list, and how they merge with the
   local studies (added, replacing a study with fewer images, retrieved), in
   the list and in a patient's history, with the image counts asked in the
@@ -19,7 +21,9 @@ produce:
 * the sort descriptors of the list, and a patient's other studies grouped
   after each study, within the related studies limit;
 * the image each series of a study gives (-imagesArray:...), with the
-  thumbnails asked in the same order, and what an empty study loses;
+  thumbnails asked in the same order, and when a study loses its marker of
+  the albums. A selected study without images was deleted there too, before
+  any question; now only a deletion the user confirmed does it;
 * the nodes of the comparative search, the names of the search types, the
   filters of the search field, of the time interval and of a smart album
   sent to the nodes, and the second patient-name query;
@@ -140,6 +144,10 @@ group_block = group_block[:group_block.rindex('}')]
 images = method('- (NSArray*) imagesArray: (id) item preferredObject: (int) preferredObject onlyImages:(BOOL) onlyImages')
 files = method('- (NSMutableArray*)filesForDatabaseOutlineSelection:(NSMutableArray*)correspondingManagedObjects treeObjects:(NSMutableSet*)treeManagedObjects onlyImages:(BOOL)onlyImages')
 cleanup_block = between('                        int totImage = 0;', '                    }\n                }', files)
+STUDY_DELETED = '[context deleteObject: curObj];'
+if cleanup_block.count(STUDY_DELETED) != 1:
+    sys.exit('FAIL: the Objective-C reference no longer deletes a study without images here')
+cleanup_block = cleanup_block.replace(STUDY_DELETED, '(void)curObj;')
 servers = method('+ (NSArray*) comparativeServers')
 type_names = method('+ (NSString*) stringForSearchType:(int) curSearchType')
 search_string = method('- (NSArray*) distantStudiesForSearchString: (NSString*) curSearchString type:(int) curSearchType')
@@ -387,7 +395,10 @@ static const char *HorosDICOMProcessFolder(void) { return processFolder; }
     NSString *description = @"";
     BOOL filtered = NO;
 @@PREDICATE@@
-    return @{@"predicate": [predicate predicateFormat], @"filtered": @(filtered)};
+    NSMutableString *matches = [NSMutableString string];
+    for (NSDictionary *row in [c objectForKey: @"rows"])
+        [matches appendString: [predicate evaluateWithObject:row] ? @"1" : @"0"];
+    return @{@"predicate": matches, @"filtered": @(filtered)};
 }
 
 - (BOOL) useDistant: (NSDictionary*) c
@@ -708,7 +719,9 @@ for case let c as [String: Any] in cases["predicate"] as! [Any] {
     let chosen = menu > 0 && ((modality as NSString?)?.length ?? 0) > 0 ? modality : nil
     let made = StudyListPredicate.make(start: date(c["start"]), end: date(c["end"]), modality: chosen,
                                        filter: str(c["filter"]).map { NSPredicate(format: $0) }, test: str(c["test"]).map { NSPredicate(format: $0) })
-    rec("predicate \(made.predicate.predicateFormat) filtered \(made.filtered ? 1 : 0)")
+    let rows = c["rows"] as! [[String: Any]]
+    let matches = rows.map { made.predicate.evaluate(with: $0) ? "1" : "0" }.joined()
+    rec("predicate \(matches) filtered \(made.filtered ? 1 : 0)")
     flush()
 }
 for case let c as [String: Any] in cases["use"] as! [Any] {
@@ -769,6 +782,11 @@ for case let c as [String: Any] in cases["group"] as! [Any] {
     let rows = StudyListOrder.groupedByPatient(uids: list.map(\.uid), limit: (c["limit"] as? NSNumber)?.intValue ?? 0) { i in
         let study = list[i]
         let found = pool.filter { p in
+            // The studies related here, by their patient ID alone, are those the
+            // Objective-C asked the database for: this compares where they go in
+            // the list. The app chooses them by the patient UID on purpose, a
+            // missing or repeated ID being of several patients
+            // (SamePatientStudies.related, SamePatientStudiesTests).
             let samePatient = (p.patientID == nil && study.patientID == nil) || (p.patientID != nil && study.patientID != nil && (p.patientID! as NSString).isEqual(to: study.patientID!))
             let sameUID = (p.uid == nil && study.uid == nil) || (p.uid != nil && study.uid != nil && (p.uid! as NSString).isEqual(to: study.uid!))
             return samePatient && !sameUID
@@ -819,9 +837,7 @@ for case let c as [String: Any] in cases["cleanup"] as! [Any] {
         total = total &+ Int32((s["images"] as! [Any]).count)
         if SelectionImages.isNoAutodeletionSeries(name: s["name"] as? String, id: int(s["seriesID"])) { marker = s["id"] as? String }
     }
-    let cleanup = SelectionImages.studyCleanup(imageCount: Int(total), hasNoAutodeletionSeries: marker != nil, onlyImages: (c["onlyImages"] as? Bool) ?? false)
-    if cleanup.deleteSeries { rec("delete \(marker!)") }
-    if cleanup.deleteStudy { rec("delete study") }
+    if SelectionImages.losesNoAutodeletionSeries(imageCount: Int(total), hasNoAutodeletionSeries: marker != nil) { rec("delete \(marker!)") }
     rec("cleanup images \(series.reduce(0) { $0 + ($1["images"] as! [Any]).count })")
     flush()
 }
@@ -923,13 +939,17 @@ def build_cases(folder):
         entire.append([rng.choice([0, 1, 3, 10, 50, -2]), rng.choice([0, 2, 9, 40, -1]), rng.choice([0, 1, 5, 20])])
 
     t0, t1 = 800000000.5, 800086400.25
+    rows = [{'date': dt(when), 'name': name, 'modality': codes}
+            for when in (t0 - 1, t0, t1, t1 + 1)
+            for name in ('Smith', 'Jones')
+            for codes in ('CT', 'MR', 'US', 'CT\\MR', 'PT\\MR\\US', 'PT\\MR')]
     predicate = []
     for start in [None, t0]:
         for end in [None, t1]:
             for menu, modality in [(0, None), (0, 'CT'), (2, 'MR'), (1, ''), (3, None)]:
                 for filt in [None, 'name CONTAINS[cd] "smith"']:
                     for test in [None, 'modality == "US"']:
-                        c = {'menu': menu}
+                        c = {'menu': menu, 'rows': rows}
                         if start is not None:
                             c['start'] = dt(start)
                         if end is not None:

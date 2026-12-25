@@ -16,6 +16,14 @@ distinguish
 The first two are properties of one file and leave the association usable. The
 send used to stop at the first failure of any kind, so one refused instance kept
 six good ones from ever being offered.
+
+The send of one file (StoreFileSender) is run here too, over a node that stands
+for DCMTK's: in a lossy syntax a segmentation goes uncompressed beside a CT
+that is recompressed, and one the node takes only in the lossy syntax is
+reported as not sent, with the reason. A video or a damaged stream, which cannot
+be converted, is not offered on a context that cannot carry it - DCMTK answers
+that as a failed transmission - so the files after it still go; only a real
+failed transmission is worth another try.
 """
 from pathlib import Path
 import re
@@ -72,6 +80,184 @@ emit("clean.summary", clean.summary)
 emit("clean.complete", clean.isComplete ? "yes" : "no")
 '''
 
+# The node of a send and its files, for the real StoreFileSender: what the
+# DCMTK adapter answers, with DCMTK's order of looking for a context.
+SENDER_DRIVER = r'''
+import Foundation
+
+struct IsiXDCMTKTransferSyntax {
+    let uid: String
+    init(uid: String) { self.uid = uid }
+    var known: Bool { !uid.isEmpty }
+    var usesNativeFormat: Bool { ["1.2.840.10008.1.2", "1.2.840.10008.1.2.1", "1.2.840.10008.1.2.2"].contains(uid) }
+    var usesEncapsulatedFormat: Bool { !usesNativeFormat }
+    var pixelDataCompressed: Bool { !usesNativeFormat }
+}
+enum IsiXDCMTKUIDs {
+    static func name(ofUID uid: String) -> String? { uid }
+    static func modality(ofSOPClass sopClass: String) -> String? { sopClass.hasSuffix(".66.7") ? "SEG" : "CT" }
+}
+enum IsiXDCMTKError {
+    enum Kind { case illegalParameter, noPresentationContext, badMessage }
+    static func error(for kind: Kind) -> NSError { NSError(domain: "\(kind)", code: 1) }
+}
+extension Error { var conditionText: String { localizedDescription } }
+func storeSCUDiagnostic(_ message: String) {}
+struct StoreSendFailure: Error {
+    enum Category { case generic }
+    let category: Category, reason: String, recorded: Bool
+}
+/// Where the copies go; `gone` when neither folder can be made.
+final class StoreTemporaryFiles {
+    var gone = false, asked = 0
+    func nextPath() throws -> String {
+        asked += 1
+        if gone { throw CocoaError(.fileWriteOutOfSpace) }
+        return "/nonexistent/copy"
+    }
+    static func reason(of error: any Error) -> String { "No space left on device" }
+}
+
+/// A file whose path is "class|syntax"; a copy is one in another syntax.
+/// "class|syntax|damaged" is one no codec converts, as no video is, and
+/// "class|syntax|full" one whose copy finds the disk full.
+nonisolated(unsafe) var copied: IsiXDCMTKStoreFile?
+final class IsiXDCMTKStoreFile {
+    var sopClassUID: String?
+    let sopInstanceUID: String? = "1.2.3"
+    let transferSyntax: IsiXDCMTKTransferSyntax
+    let damaged: Bool, full: Bool
+    init(path: String) throws {
+        (damaged, full) = (path.hasSuffix("|damaged"), path.hasSuffix("|full"))
+        if path == "/nonexistent/copy", let copied {
+            (sopClassUID, transferSyntax) = (copied.sopClassUID, copied.transferSyntax)
+        } else {
+            let parts = path.split(separator: "|").map(String.init)
+            (sopClassUID, transferSyntax) = (parts[0], IsiXDCMTKTransferSyntax(uid: parts[1]))
+        }
+    }
+    func writeCopy(toPath path: String, transferSyntax: String, quality: Int32, notSaved: inout NSString?) -> Bool {
+        if full { notSaved = "No space left on device"; return false }
+        if damaged || self.transferSyntax.uid == video { return false }
+        copied = try? IsiXDCMTKStoreFile(path: sopClassUID! + "|" + transferSyntax)
+        return true
+    }
+}
+let video = "1.2.840.10008.1.2.4.102"
+struct Stored { var accepted = true; let status = 0; let statusText = "Success"; var condition: NSError? = nil }
+final class IsiXDCMTKAssociation {
+    /// The syntaxes accepted for every class, one context each: 1, 3…
+    let accepted: [String]
+    var sent: [String] = []
+    /// The connection is lost at the first C-STORE.
+    var breaks = false
+    init(_ accepted: [String]) { self.accepted = accepted }
+    func nextMessageID() -> UInt16 { 1 }
+    func acceptedPresentationContext(forAbstractSyntax: String, transferSyntax: String?) -> UInt8 {
+        let order = [transferSyntax ?? "", "1.2.840.10008.1.2.1", "1.2.840.10008.1.2.2", "1.2.840.10008.1.2", accepted.first ?? ""]
+        return order.lazy.compactMap { self.accepted.firstIndex(of: $0) }.first.map { UInt8(2 * $0 + 1) } ?? 0
+    }
+    func acceptedTransferSyntax(ofPresentationContext identifier: UInt8) -> String? { accepted[Int(identifier) / 2] }
+    func store(_ file: IsiXDCMTKStoreFile, presentationContext: UInt8, messageID: UInt16) -> Stored {
+        // DCMTK refuses a dataset its context cannot carry with the condition of a write that failed.
+        let context = IsiXDCMTKTransferSyntax(uid: accepted[Int(presentationContext) / 2])
+        if breaks || !(file.transferSyntax.uid == context.uid || (file.transferSyntax.usesNativeFormat && context.usesNativeFormat)) {
+            return Stored(accepted: false, condition: NSError(domain: "DIMSE_SENDFAILED", code: 0x20e))
+        }
+        sent.append("\(file.sopClassUID!) in \(file.transferSyntax.uid) on \(accepted[Int(presentationContext) / 2])")
+        return Stored()
+    }
+}
+
+let ct = "1.2.840.10008.5.1.4.1.1.2", mask = "1.2.840.10008.5.1.4.1.1.66.7", rle = "1.2.840.10008.1.2.5"
+let explicit = "1.2.840.10008.1.2.1"
+var wrong: [String] = []
+for setting in [2, 3, 4, 6, 7, 8, 14, 15, 16] {
+    let network = StoreSendSyntax.network(forSetting: setting), lossy = network.transferSyntax
+    func send(to accepted: [String], _ paths: [String]) throws -> (IsiXDCMTKAssociation, StoreReport) {
+        let node = IsiXDCMTKAssociation(accepted), report = StoreReport()
+        let sender = StoreFileSender(association: node, report: report, network: network, temporaryFiles: StoreTemporaryFiles())
+        for path in paths { _ = sender.send(path) }
+        return (node, report)
+    }
+    let (both, _) = try send(to: [lossy, explicit], ["\(mask)|\(rle)", "\(mask)|\(explicit)", "\(ct)|\(rle)", "\(mask)|\(lossy)"])
+    if both.sent != ["\(mask) in \(explicit) on \(explicit)", "\(mask) in \(explicit) on \(explicit)",
+                     "\(ct) in \(lossy) on \(lossy)", "\(mask) in \(lossy) on \(lossy)"] { wrong.append("setting \(setting): sent \(both.sent)") }
+    let (only, report) = try send(to: [lossy], ["\(mask)|\(rle)", "\(mask)|\(explicit)", "\(ct)|\(rle)"])
+    if only.sent != ["\(ct) in \(lossy) on \(lossy)"] || report.failedCount != 2 || !report.lastFailureIsFileLevel
+        || !report.detail(limit: 5).contains("not sent, because the node takes \(mask) (SEG) only in \(lossy)")
+        || !report.summary.contains("2 the node accepted no presentation context") {
+        wrong.append("setting \(setting), only lossy: sent \(only.sent), \(report.detail(limit: 5))")
+    }
+}
+
+// The temporary folder is asked for only when a file is converted, and one
+// that cannot be made costs only the files that needed it.
+do {
+    let node = IsiXDCMTKAssociation([explicit]), report = StoreReport(), files = StoreTemporaryFiles()
+    files.gone = true
+    let sender = StoreFileSender(association: node, report: report, network: StoreSendSyntax.network(forSetting: 0), temporaryFiles: files)
+    let errors = ["\(ct)|\(explicit)", "\(ct)|\(rle)", "\(ct)|1.2.840.10008.1.2"].map { sender.send($0) }
+    if files.asked != 1 { wrong.append("a send with one file to convert asked for \(files.asked) copies") }
+    if errors.map({ $0 == nil }) != [true, false, true] || node.sent.count != 2 || report.failedPaths != ["\(ct)|\(rle)"] || !report.lastFailureIsFileLevel
+        || !report.detail(limit: 5).contains("the converted copy could not be written to a temporary folder — No space left on device.")
+        || !report.summary.contains("1 the converted copy could not be written")
+        || report.filesToTryAgain(of: ["\(ct)|\(explicit)", "\(ct)|\(rle)"]) != ["\(ct)|\(rle)"] {
+        wrong.append("no temporary folder: sent \(node.sent), \(report.detail(limit: 5))")
+    }
+}
+
+// What cannot be converted is that file's failure, not the association's.
+func batch(_ paths: [String], to accepted: [String], setting: Int = 0, breaks: Bool = false) -> (sent: [String], report: StoreReport) {
+    let node = IsiXDCMTKAssociation(accepted), report = StoreReport()
+    node.breaks = breaks
+    let sender = StoreFileSender(association: node, report: report, network: StoreSendSyntax.network(forSetting: setting),
+                                 temporaryFiles: StoreTemporaryFiles())
+    for path in paths where sender.send(path) != nil && !report.lastFailureIsFileLevel { break }
+    return (node.sent, report)
+}
+let j2k = "1.2.840.10008.1.2.4.90", good = "\(ct)|\(explicit)", wentOut = "\(ct) in \(explicit) on \(explicit)"
+for bad in ["\(ct)|\(video)", "\(ct)|\(j2k)|damaged"] {
+    // Uncompressed contexts only, and a compressed one the file is not in either.
+    for (setting, accepted) in [(0, [explicit]), (10, [rle, explicit])] {
+        let (sent, report) = batch([good, bad, good], to: accepted, setting: setting)
+        let name = (bad as NSString).lastPathComponent, syntax = bad.split(separator: "|")[1]
+        if sent.count != 2 || report.failedPaths != [bad] || !report.filesToTryAgain(of: [good, bad]).isEmpty
+            || !report.detail(limit: 5).contains("\(name): not sent, because it is in \(syntax) and could not be converted to a transfer syntax the node accepts.")
+            || !report.summary.contains("1 could not be converted for the node") {
+            wrong.append("\(bad) to \(accepted): sent \(sent), \(report.detail(limit: 5))")
+        }
+    }
+}
+// A node that takes the video as it is gets it so; an image that could not be
+// compressed still goes on the uncompressed context.
+let whole = batch([good, "\(ct)|\(video)", good], to: [explicit, video])
+if whole.sent != [wentOut, "\(ct) in \(video) on \(video)", wentOut] { wrong.append("the video to a node that takes it: \(whole.sent)") }
+let uncompressed = batch(["\(ct)|\(explicit)|damaged"], to: [j2k, explicit], setting: 1)
+if uncompressed.sent != [wentOut] { wrong.append("an image that cannot be compressed: \(uncompressed.report.detail(limit: 5))") }
+// A copy the disk had no room for is another matter than one no codec makes:
+// said as such and tried again; one of an uncompressed file is not missed.
+let noRoom = batch([good, "\(ct)|\(rle)|full", good], to: [explicit])
+if noRoom.sent != [wentOut, wentOut] || noRoom.report.filesToTryAgain(of: [good, "\(ct)|\(rle)|full"]) != ["\(ct)|\(rle)|full"]
+    || !noRoom.report.detail(limit: 5).contains("the converted copy could not be written to a temporary folder — No space left on device.") {
+    wrong.append("a full disk: sent \(noRoom.sent), \(noRoom.report.detail(limit: 5))")
+}
+let notMissed = batch(["\(ct)|\(explicit)|full"], to: [j2k, explicit], setting: 1)
+if notMissed.sent != [wentOut] { wrong.append("a full disk, uncompressed: \(notMissed.report.detail(limit: 5))") }
+// What a new try leaves out is told of apart: the file no codec converts, not
+// the one the disk had no room for. Nothing is, when all that failed goes again.
+let damaged = "\(ct)|\(j2k)|damaged"
+let mixed = batch([good, damaged, "\(ct)|\(rle)|full"], to: [explicit]).report
+if mixed.settled()?.failedPaths != [damaged] || mixed.settled()?.sentCount != 1 || mixed.failedCount != 2 || noRoom.report.settled() != nil {
+    wrong.append("what a new try leaves out: \(mixed.settled()?.detail(limit: 5) ?? "nothing"), \(noRoom.report.settled()?.summary ?? "nothing")")
+}
+// A lost connection still ends the send, and its files are tried again.
+let lost = batch([good, "\(ct)|1.2.840.10008.1.2"], to: [explicit], breaks: true)
+if lost.report.failedPaths != [good] || lost.report.lastFailureIsFileLevel
+    || lost.report.filesToTryAgain(of: [good, "next"]) != [good, "next"] { wrong.append("a lost connection: \(lost.report.detail(limit: 5))") }
+for line in wrong { print("WRONG " + line) }
+'''
+
 # --- the report, compiled and run --------------------------------------------
 results = {}
 swiftc = subprocess.run(['xcrun', '--sdk', 'macosx', '-f', 'swiftc'], capture_output=True, text=True)
@@ -111,6 +297,22 @@ else:
             for line in translated.stdout.splitlines():
                 key, _, value = line.partition('\t')
                 results['pt-BR ' + key] = value
+
+    with tempfile.TemporaryDirectory(prefix='horos-store-sender-') as directory:
+        # The rules of the send are compiled beside the sender instead of as their module.
+        sender = Path(directory) / 'DCMTKStoreSCU+File.swift'
+        sender.write_text((root / 'Horos/Sources/DCMTKStoreSCU+File.swift').read_text().replace('import IsiXDICOMNetwork\n', ''))
+        (Path(directory) / 'main.swift').write_text(SENDER_DRIVER)
+        built = subprocess.run(['xcrun', '--sdk', 'macosx', 'swiftc', '-swift-version', '5', '-o', str(Path(directory) / 'sender'), str(report),
+                                str(root / 'Modules/IsiXDICOMNetwork/Sources/StoreRules.swift'), str(sender),
+                                str(Path(directory) / 'main.swift')], capture_output=True, text=True)
+        if built.returncode != 0:
+            failures.append('the sender does not compile:\n%s' % built.stderr[-2500:])
+        else:
+            run = subprocess.run([str(Path(directory) / 'sender')], capture_output=True, text=True)
+            wrong = [line for line in run.stdout.splitlines() if line.startswith('WRONG ')]
+            if run.returncode != 0 or wrong:
+                failures.append('the send of each file: %s' % ('; '.join(wrong) or run.stderr[-800:]))
 
 if results:
     expected = {
@@ -173,6 +375,9 @@ for expected, missing in (
         ('report.recordUnreadable(path:', 'a file that cannot be read is not recorded'),
         ('report.recordWithoutIdentity(path:', 'a file with no SOP Class UID is not recorded'),
         ('report.recordNoPresentationContext(path:', 'a refused negotiation is not recorded'),
+        ('report.recordOnlyLossyContext(path:', 'a segmentation the node takes only with loss is not recorded'),
+        ('report.recordUnconvertible(path:', 'a file that cannot be converted is not recorded'),
+        ('report.recordWithoutCopy(path:', 'a file with no folder for its converted copy is not recorded'),
         ('report.recordRejected(path:', 'a C-STORE the node refused is not recorded'),
         ('report.recordTransportFailure(path:', 'a failed transmission is not recorded'),
         ('report.recordSent(path:', 'a successful store is not recorded')):
@@ -180,7 +385,7 @@ for expected, missing in (
         failures.append(missing)
 
 # One file the node will not take no longer ends the send.
-at = scu.find('condition = try sender.send(path)')
+at = scu.find('condition = sender.send(path)')
 if at < 0:
     failures.append('the send loop is gone')
 else:

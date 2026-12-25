@@ -10,8 +10,9 @@ ended the application without closing the others: locking such a study and
 quitting left it unlocked in its store.
 
 Which databases a set of rows is of is FederatedListOrigins.kept (IsiXDatabase),
-whose module test holds the cases. Read here: the edit saves the databases of
-the rows it wrote, the quit those of the rows the list holds, shown or set
+whose module test holds the cases. Read here: the edit and the menu's Lock
+and Unlock Studies write through StudyListRowWriter, which saves the databases
+of the rows it wrote (test-lock-studies-saved.py runs it), the quit those of the rows the list holds, shown or set
 aside by a filter, and only a database that holds changes is saved.
 """
 from pathlib import Path
@@ -33,21 +34,29 @@ def member(text, start, end='\n    }\n'):
 
 
 search = (ROOT / 'Horos/Sources/FederatedStudySearch.swift').read_text(encoding='utf-8')
-origins = member(search, '    @MainActor static func saveOrigins(of rows: [Any], besides shown: DicomDatabase?) {')
+origins = member(search, '    @MainActor static func saveOrigins(of rows: [Any], besides shown: DicomDatabase?) -> [DicomDatabase] {')
 check('for origin in FederatedListOrigins.kept(rows: rows, origin: { Self.origin(of: $0, besides: shown) })' in origins,
       'the databases saved are no longer those the rows are of')
-check('where origin.managedObjectContext?.hasChanges == true {' in origins and '_ = origin.save(nil)' in origins,
+check('where origin.managedObjectContext?.hasChanges == true {' in origins and 'if !origin.save(nil) { unsaved.append(origin) }' in origins,
       'a database of a row is not saved, or is saved without changes')
-both = member(search, '    @MainActor static func save(_ shown: DicomDatabase?, andOriginsOf rows: [Any]) {')
-first, then = both.find('_ = shown?.save(nil)'), both.find('saveOrigins(of: rows, besides: shown)')
+both = member(search, '    @MainActor static func save(_ shown: DicomDatabase?, andOriginsOf rows: [Any]) -> [DicomDatabase] {')
+first, then = both.find('shown.map { $0.save(nil) ? [] : [$0] }'), both.find('saveOrigins(of: rows, besides: shown)')
 check(0 <= first < then, 'an edit no longer saves the database shown, then those of the rows')
 
 outline = (ROOT / 'Horos/Sources/BrowserController+OutlineDataSource.swift').read_text(encoding='utf-8')
 edit = member(outline, '    func setDatabaseValue(_ object: Any!, item: Any!, forKey key: String!) {')
-written = edit.find('for managedObject in databaseSelection() ?? [] {')
-saved = edit.find('FederatedStudySearch.save(database, andOriginsOf: databaseSelection() ?? [])')
-check(0 <= written < saved, 'an edit in the list does not save the databases of the rows it wrote')
-check('_ = database?.save(nil)' not in edit, 'an edit in the list saves the database shown only')
+check('StudyListRowWriter.write(changes, shown: horos_databaseIvar)' in edit and '.save(' not in edit and 'setValue(' not in edit,
+      'an edit in the list does not go through the writer of the rows')
+menus = (ROOT / 'Horos/Sources/BrowserController+Menus.swift').read_text(encoding='utf-8')
+lock = member(menus, '    private func writeLock(')
+check('writeLock(true, where: StudyLocking.locks)' in member(menus, '    @IBAction func lockStudies(')
+      and 'writeLock(false, where: StudyLocking.unlocks)' in member(menus, '    @IBAction func unlockStudies(')
+      and 0 <= lock.find('StudyListRowWriter.write(') < lock.find('refreshDatabase(self)') and 'setValue(' not in lock,
+      'Lock Studies or Unlock Studies does not write, and save, before the list is refreshed')
+writer = member((ROOT / 'Horos/Sources/StudyListRowWriter.swift').read_text(encoding='utf-8'), '    static func write(')
+written = writer.find('object.setValue(change.value, forKey: change.key)')
+saved = writer.find('FederatedStudySearch.save(shown, andOriginsOf: changes.map(')
+check(0 <= written < saved, 'the writer of the rows does not save the databases of the rows it wrote')
 
 # A row of another local database answers for its own database: whether it
 # can be edited, and the server of the database shown is not sent its change.
@@ -56,8 +65,8 @@ check('origin(of: item, besides: shown) ?? shown' in written_in,
       'the database a row is written in is no longer its own, then the one shown')
 server = member(search, '    @MainActor static func server(of item: Any?, shown: DicomDatabase?) -> RemoteDicomDatabase? {')
 check('guard let shown, !shown.isLocal(), origin(of: item, besides: shown) == nil else { return nil }' in server
-      and 'FederatedStudySearch.server(of: item, shown: database)?.object(item as? NSManagedObject, setValue: object, forKey: key)'
-      in edit and 'as? RemoteDicomDatabase)?.object(' not in edit,
+      and 'let server = FederatedStudySearch.server(of: object, shown: shown)' in writer
+      and 'server?.object(object, setValue: change.value, forKey: change.key)' in writer,
       'the server of the database shown is sent the change of a row of another local database')
 check('if FederatedStudySearch.database(of: item, shown: database)?.isReadOnly ?? false { return }' in outline,
       'a value is set on a row whose own database is read-only')

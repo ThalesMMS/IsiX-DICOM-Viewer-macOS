@@ -38,7 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 // A request of the 2D viewer's Set Pixels sheet, as values: which pixels get
-// which value, and the fills it makes, one per image and ROI. The app runs
+// which value, and the fills it makes, one per image. The app runs
 // the fills on its images side by side and waits for them.
 
 /// What the Set Pixels sheet asks, and the fills it takes.
@@ -88,42 +88,44 @@ public struct ROISetPixelsJob: Sendable, Equatable {
         self.revert = revert
     }
 
-    /// One fill: the image `slice` of time point `movie`, inside or outside
-    /// ROI number `roi` of that image's list in the current time point, or
-    /// the whole image without one.
+    /// One writer per image. The indexes refer to the ROI list of the same
+    /// slice in the source time point. An empty list means the whole image.
     public struct Fill: Sendable, Equatable {
-        public var movie: Int
-        public var slice: Int
-        public var roi: Int?
+        public let movie: Int
+        public let slice: Int
+        public let rois: [Int]
 
-        public init(movie: Int, slice: Int, roi: Int?) {
+        public init(movie: Int, slice: Int, rois: [Int]) {
             self.movie = movie
             self.slice = slice
-            self.roi = roi
+            self.rois = rois
         }
     }
 
-    /// The fills, in the order the viewer makes them, over the images of time
-    /// point `movie` of `movieCount`: `roiNames` holds, for each of its images,
-    /// the names of its ROIs in the order of their list. A ROI qualifies when
-    /// every ROI does or when it bears `selectedName` (two names compared as
-    /// they are written, a missing one matching nothing). An image without a
-    /// qualifying ROI is filled whole when the outside is set.
-    public func fills(movie: Int, movieCount: Int, roiNames: [[String?]], selectedName: String?) -> [Fill] {
-        let movies = propagateIn4D ? Array(0..<max(0, movieCount)) : [movie]
+    /// Whole images use the outside of an empty region, regardless of the
+    /// inside/outside button left selected on the sheet.
+    public var fillsOutside: Bool { scope == .everyPixel || outside }
+
+    /// A region may be absent on individual slices, but there must be a
+    /// matching target somewhere before an outside fill can change anything.
+    /// Propagated ROIs use corresponding slices. Whole images use each time
+    /// point's own length, including slices absent from the source.
+    public func fills(movie: Int, sliceCounts: [Int], roiNames: [[String?]], selectedName: String?) -> [Fill] {
+        guard sliceCounts.indices.contains(movie) else { return [] }
+        let movies = propagateIn4D ? sliceCounts.indices : movie..<(movie + 1)
+        if scope == .everyPixel {
+            return movies.flatMap { index in
+                (0..<max(0, sliceCounts[index])).map { Fill(movie: index, slice: $0, rois: []) }
+            }
+        }
+        let targets = roiNames.prefix(max(0, sliceCounts[movie])).map { names in
+            names.indices.filter { scope == .everyROI || Self.sameName(names[$0], selectedName) }
+        }
+        guard targets.contains(where: { !$0.isEmpty }) else { return [] }
         var fills: [Fill] = []
-        for (slice, names) in roiNames.enumerated() {
-            if scope == .everyPixel {
-                fills.append(Fill(movie: movie, slice: slice, roi: nil))
-                continue
-            }
-            var filled = false
-            for (index, name) in names.enumerated() where scope == .everyROI || Self.sameName(name, selectedName) {
-                fills += movies.map { Fill(movie: $0, slice: slice, roi: index) }
-                filled = filled || !movies.isEmpty
-            }
-            if outside && !filled {
-                fills += movies.map { Fill(movie: $0, slice: slice, roi: nil) }
+        for (slice, rois) in targets.enumerated() where outside || !rois.isEmpty {
+            for index in movies where slice < sliceCounts[index] {
+                fills.append(Fill(movie: index, slice: slice, rois: rois))
             }
         }
         return fills

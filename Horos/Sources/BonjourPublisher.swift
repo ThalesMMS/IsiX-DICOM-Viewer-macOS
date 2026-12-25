@@ -39,6 +39,8 @@
 
 import Cocoa
 import CoreData
+import IsiXDatabase
+import IsiXDICOMFile
 import IsiXDICOMNetwork
 import IsiXPreferences
 
@@ -255,14 +257,7 @@ public final class BonjourPublisher: NSObject, @preconcurrency NetServiceDelegat
             _advertisement?.stop()
             _advertisement = nil
         }
-        if listenerPort == 0 {
-            if let directService: AnyClass = NSClassFromString("HorosDirectTransferService"),
-               directService.responds(to: NSSelectorFromString("sharedService")) {
-                _ = (directService as AnyObject).perform(NSSelectorFromString("sharedService"))?
-                    .takeUnretainedValue().perform(NSSelectorFromString("stop"))
-            }
-            return
-        }
+        if listenerPort == 0 { return }
         if _bonjour == nil, let listener = _listener {
             // The advertisement is DNSServiceRegister: it refuses a port no
             // listener is on, takes the name the daemon gives it on a collision, and
@@ -275,22 +270,9 @@ public final class BonjourPublisher: NSObject, @preconcurrency NetServiceDelegat
         }
 
         let preferences = processGraph.preferences
-        var announcement = SharedDatabaseAnnouncement(aeTitle: preferences[NetworkPreferences.aeTitle],
+        let announcement = SharedDatabaseAnnouncement(aeTitle: preferences[NetworkPreferences.aeTitle],
                                                       dicomPort: preferences[NetworkPreferences.aePort],
                                                       uid: AppController.uid())
-
-        let directPolicy: AnyClass? = NSClassFromString("HorosDirectTransferPolicy")
-        let directService: AnyClass? = NSClassFromString("HorosDirectTransferService")
-        if let directService, directService.responds(to: NSSelectorFromString("sharedService")) {
-            _ = (directService as AnyObject).perform(NSSelectorFromString("sharedService"))?
-                .takeUnretainedValue().perform(NSSelectorFromString("startIfSharingActive"))
-        }
-        if let directPolicy, directPolicy.responds(to: NSSelectorFromString("bonjourTXTFields")) {
-            let capability = (directPolicy as AnyObject).perform(NSSelectorFromString("bonjourTXTFields"))?
-                .takeUnretainedValue() as? [String: Any]
-            announcement.directTransferVersion = capability?["HorosDirectTransferVersion"] as? String
-            announcement.directTransferPort = capability?["HorosDirectTransferPort"] as? String
-        }
 
         let record = announcement.txtRecord
         if _bonjour?.setTXTRecord(Self.dataFromTXTRecordDictionary(record)) != true {
@@ -385,7 +367,8 @@ struct SharedDatabaseServing: Sendable {
     ///
     /// A peer reads this database and no other: the index it copies (`DATAB`),
     /// its size (`DBSIZ`) and date (`VERSI`), the files it names (`DICOM`,
-    /// `DCMSE`, `MFILE`) and the objects it changes (`SETVA`, `ADDAL`, `REMAL`).
+    /// `DCMSE`, `MFILE`) and the objects it changes (`SETVA`, `PATNT`,
+    /// `ADDAL`, `REMAL`).
     /// The files it sends (`SENDD`, `SENDG`) are therefore written into this
     /// database's folder and indexed in it, where the peer finds them. Writing
     /// them into the folder of the database the browser shows, while the index
@@ -465,6 +448,7 @@ actor SharedDatabaseDICOMSender {
 // Objective-C sent them, by message, without a class check.
 @objc private protocol O2SharedDatabaseImage {
     var pathNumber: NSNumber? { get }
+    func path() -> String?
 }
 
 @objc private protocol O2SharedDatabaseStudy {
@@ -502,6 +486,7 @@ public final class O2DatabaseConnection: NSObject {
     private var _linkedPaths: NSMutableSet? // its absolute paths outside them
     private var _servedPaths: [String] = [] // the files a DICOM or DCMSE request names, resolved as they come
     private var _savedFiles: [String] = [] // the files of an upload, written as they come
+    private static let snapshots = SharedDatabaseSnapshots()
     private var _sharedDatabase: DicomDatabase? // the shared database, read once per request
     private var _sharedDatabaseKnown = false
     private var _requestDatabase: DicomDatabase? // its index, a private-queue context of this connection
@@ -550,7 +535,12 @@ public final class O2DatabaseConnection: NSObject {
     // network ends: the peer times out after its idle limit of monotonic time, fails with the
     // connection, or is cancelled when sharing stops. Nothing thrown here reaches the Swift worker.
     private func run() {
-        defer { _peer.cancel() }
+        defer {
+            _peer.cancel()
+            // Until the complete upload reaches the index these are private
+            // to this request, including when its peer disappears mid-file.
+            for file in _savedFiles { try? FileManager.default.removeItem(atPath: file) }
+        }
         do {
             while !_done && !_closed {
                 let ended = try autoreleasepool { () throws -> Bool in
@@ -639,6 +629,8 @@ public final class O2DatabaseConnection: NSObject {
                     throw _rejectRequest(reason)
                 case .uploadedFile(let range):
                     try _saveUploadedFile(UnsafeRawBufferPointer(rebasing: unread[range]))
+                case .namedFile(let range, let name):
+                    try _saveUploadedFile(UnsafeRawBufferPointer(rebasing: unread[range]), named: name)
                 case .requestedPaths(let paths):
                     for path in paths {
                         _servedPaths.append(try _servedPathForRequestedPath(path))
@@ -688,6 +680,10 @@ public final class O2DatabaseConnection: NSObject {
             try ALBUM(adding: adding, parameters: parameters)
         case .setAttribute(let objectID, let value, let key):
             try SETVA(objectID: objectID, value: value, key: key)
+        case .patientCorrection(let correction):
+            try PATNT(correction)
+        case .replacedImages(let replaced):
+            try RMIMG(replaced)
         case .fileDate(let path):
             try MFILE(path)
         case .dicomSend(let order):
@@ -740,18 +736,28 @@ public final class O2DatabaseConnection: NSObject {
     }
 
     // Written from the receive buffer, where the parser found the file, without a copy, into the
-    // folder of the database whose index SEND adds it to.
-    private func _saveUploadedFile(_ bytes: UnsafeRawBufferPointer) throws {
+    // folder of the database whose index SEND adds it to. One that is not DICOM is read by its
+    // extension and identified by the name it arrived with, which is written in it as a local import
+    // does, and keeps the date it was created. One of a format that is not read is not kept: the
+    // answer has no image of it, by which the client knows.
+    private func _saveUploadedFile(_ bytes: UnsafeRawBufferPointer, named name: SharedDatabaseFileName? = nil) throws {
+        if let name, !ImportFormats.isTakenFromClient(name.pathExtension) {
+            NSLog("Shared database: %@ sent a file of a format that is not taken", address)
+            return
+        }
         let database = try _database()
-        let dstPath = try HorosObjCException.throwing(O2Interrupt.exception) { database?.uniquePathForNewDataFile(withExtension: "dcm") }
+        let dstPath = try HorosObjCException.throwing(O2Interrupt.exception) { database?.uniquePathForNewDataFile(withExtension: name?.pathExtension ?? "dcm") }
 
         let data = bytes.isEmpty ? NSData()
             : NSData(bytesNoCopy: UnsafeMutableRawPointer(mutating: bytes.baseAddress!), length: bytes.count, freeWhenDone: false)
-        // -writeToFile:atomically: answers its failure; the file is listed all the same, as it was.
-        _ = dstPath.map { data.write(toFile: $0, atomically: true) }
-
         guard let dstPath else { throw Self.nilObject() }
+        try data.write(to: URL(fileURLWithPath: dstPath), options: .atomic)
         _savedFiles.append(dstPath)
+        if let name {
+            ImportedFileNames.remember(ImportedFileOrigin(name: name.name, folderKey: name.folderKey), forPath: dstPath)
+            // The date of its study, which would be that of its arrival.
+            if let created = name.created { try? FileManager.default.setAttributes([.creationDate: created], ofItemAtPath: dstPath) }
+        }
     }
 
     // Asks the browser, on the main actor, to show what a request changed.
@@ -828,51 +834,33 @@ public final class O2DatabaseConnection: NSObject {
         }
     }
 
+    private func indexPath() throws -> String {
+        let database = try _requestIndexDatabase()
+        let path = try HorosObjCException.throwing(O2Interrupt.exception) {
+            database.save()
+            return database.sqlFilePath
+        }
+        guard let path, !path.isEmpty else { throw Self.nilObject() }
+        return path
+    }
+
     private func DATAB() throws {
-        let idatabase = try _requestIndexDatabase()
-
-        // The locker keeps the persistentStoreCoordinator locked until the answer is written.
-        var locker: N2Locker?
-        try HorosObjCException.throwing(O2Interrupt.exception) {
-            locker = N2Locker.lock(idatabase.managedObjectContext.persistentStoreCoordinator) // this object unlocks the persistentStoreCoordinator when released
-            idatabase.save()
-        }
-
-        var representationToSend: NSMutableData?
-        HorosObjCException.logged("-[O2DatabaseConnection DATAB]", stack: true) {
-            // we send the database SQL file
-            let databasePath = idatabase.sqlFilePath
-
-            representationToSend = databasePath.flatMap { NSMutableData(contentsOfFile: $0) }
-        }
-
-        if let representationToSend {
-            writeData(representationToSend as Data)
-        }
-
-        NSLog("Bonjour connection received from %@", address)
-
-        withExtendedLifetime(locker) {}
+        let path = try indexPath()
+        let bytes = try Self.snapshots.take(path: path, address: address) ?? DatabaseIndexBackup.sharedIndex(atPath: path)
+        writeData(bytes)
     }
 
     private func DBSIZ() throws {
-        let idatabase = try _requestIndexDatabase()
-
-        var fileSize: UInt64 = 0
-
-        var locker: N2Locker? = try HorosObjCException.throwing(O2Interrupt.exception) { N2Locker.lock(idatabase.managedObjectContext.persistentStoreCoordinator) }
-        HorosObjCException.logged("-[O2DatabaseConnection DBSIZ]", stack: true) {
-            idatabase.save()
-
-            let databasePath = idatabase.sqlFilePath ?? ""
-
-            let fattrs = try? FileManager.default.attributesOfItem(atPath: databasePath)
-
-            fileSize = (fattrs?[FileAttributeKey.size] as? NSNumber)?.uint64Value ?? 0
-        }
-        try HorosObjCException.throwing(O2Interrupt.exception) {
-            withExtendedLifetime(locker) {}
-            locker = nil // unlocks the persistentStoreCoordinator
+        let path = try indexPath()
+        let attrs = try FileManager.default.attributesOfItem(atPath: path)
+        let onDisk = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let fileSize: UInt64
+        if SharedDatabaseReply.indexSizeValue(onDisk) == SharedDatabaseReply.indexTooLargeForReply {
+            fileSize = onDisk
+        } else {
+            fileSize = try Self.snapshots.size(path: path, address: address) {
+                try DatabaseIndexBackup.sharedIndex(atPath: path)
+            }
         }
 
         // Four bytes, read unsigned by the client: an index of 4 GiB or more is
@@ -901,39 +889,51 @@ public final class O2DatabaseConnection: NSObject {
         let idatabase = try _requestIndexDatabase()
 
         // The time of the last import is kept by the main database: the one
-        // of this request was made for it and has seen no import.
-        let val = ((idatabase.isMainDatabase() ? idatabase : idatabase.mainDatabase as? DicomDatabase) ?? idatabase).timeOfLastModification
+        // of this request was made for it and has seen no import. The other
+        // changes, a comment or a deletion, only save the index.
+        let lastImport = ((idatabase.isMainDatabase() ? idatabase : idatabase.mainDatabase as? DicomDatabase) ?? idatabase).timeOfLastModification
 
-        writeData(SharedDatabaseReply.modificationTime(val))
+        writeData(SharedDatabaseReply.modificationTime(SharedIndexDates.date(lastImport: lastImport, indexAt: idatabase.sqlFilePath)))
     }
 
     private func SEND(generatedByViewer: Bool) throws {
         let idatabase = try _requestIndexDatabase()
 
         let savedFiles = _savedFiles
+        // The database now owns the files. Even a failed reply must not
+        // remove files it has already indexed.
+        _savedFiles.removeAll()
         var added: [Any]?
-        let objects = try HorosObjCException.throwing(O2Interrupt.exception) { () -> [Any]? in
-            added = DatabaseIngest.process.index(savedFiles, preset: generatedByViewer ? .sharedDatabaseGenerated : .sharedDatabaseReceived, in: idatabase)
-            return idatabase.objects(withIDs: added) as [Any]?
+        let objects = try AnnotationsSRPruning.indexingUpload(generatedByViewer ? savedFiles : []) {
+            try HorosObjCException.throwing(O2Interrupt.exception) { () -> [Any]? in
+                added = DatabaseIngest.process.index(savedFiles, preset: generatedByViewer ? .sharedDatabaseGenerated : .sharedDatabaseReceived, in: idatabase)
+                return idatabase.objects(withIDs: added) as [Any]?
+            }
         } ?? []
-        // A client writes the annotations SR of a study it shows and sends it here: it takes the place of the
-        // study's earlier ones, as one written here does, since the client cannot remove them from this index.
-        if generatedByViewer {
-            AnnotationsSRPruning.removeEarlier(than: added, in: idatabase)
-        }
 
         var pathNumbers: [Int32] = []
         for image in objects {
-            let number = try HorosObjCException.throwing(O2Interrupt.exception) { unsafeBitCast(image as AnyObject, to: O2SharedDatabaseImage.self).pathNumber }
-            pathNumbers.append(number?.int32Value ?? 0)
+            // The index keeps the number alone of a DICOM file, and the name of any other.
+            let number = try HorosObjCException.throwing(O2Interrupt.exception) { () -> Int32 in
+                let image = unsafeBitCast(image as AnyObject, to: O2SharedDatabaseImage.self)
+                return image.pathNumber?.int32Value ?? (image.path() as NSString?)?.intValue ?? 0
+            }
+            pathNumbers.append(number)
         }
 
         writeData(SharedDatabaseReply.upload(pathNumbers: pathNumbers))
+
+        // A client writes the annotations SR of a study it shows and sends it here: it takes the place of the
+        // study's earlier ones, as one written here does, since the client cannot remove them from this index.
+        if generatedByViewer {
+            AnnotationsSRPruning.settleUpload(added, in: idatabase)
+        }
     }
 
-    /// The album parameters of ADDAL and REMAL: a property list whose albumStudies
-    /// and albumUID are read as -objectForKey: read them.
-    private func _albumParameters(_ object: String) throws -> (studies: Any?, albumUID: Any?) {
+    /// The album parameters of ADDAL and REMAL: a property list whose albumStudies,
+    /// albumUID and albumName are read as -objectForKey: read them. The last is of an
+    /// album the client made, which has no identifier here.
+    private func _albumParameters(_ object: String) throws -> (studies: Any?, albumUID: Any?, albumName: String?) {
         guard let d = try? PropertyListSerialization.propertyList(from: Data(object.utf8), options: [], format: nil) else {
             throw O2Interrupt.exception(NSException(name: .genericException, reason: "can't parse parameters", userInfo: nil))
         }
@@ -943,18 +943,24 @@ public final class O2DatabaseConnection: NSObject {
                                                     reason: "-[\(type(of: d as AnyObject)) objectForKey:]: unrecognized selector sent to instance",
                                                     userInfo: nil))
         }
-        return (parameters["albumStudies"], parameters["albumUID"])
+        return (parameters["albumStudies"], parameters["albumUID"], parameters["albumName"] as? String)
     }
 
     private func ALBUM(adding: Bool, parameters object: String) throws {
-        let (studies, albumUID) = try _albumParameters(object)
+        let (studies, albumUID, albumName) = try _albumParameters(object)
 
         let idatabase = try _requestIndexDatabase()
 
+        var rejection: String?
         HorosObjCException.logged(adding ? "-[O2DatabaseConnection ADDAL]" : "-[O2DatabaseConnection REMAL]", stack: true) {
-            let album = idatabase.object(withID: albumUID) as AnyObject? // [context objectWithID: [[context persistentStoreCoordinator] managedObjectIDForURIRepresentation: [NSURL URLWithString: albumUID]]];
-            let albumStudies = (album as? NSObject)?.mutableSetValue(forKey: "studies")
-
+            // Everything the request names is found before any of it changes: a client names the objects by their
+            // numbers in the index it copied, and one this index does not have says that they are no longer those.
+            var album = idatabase.object(withID: albumUID) as? NSObject // [context objectWithID: [[context persistentStoreCoordinator] managedObjectIDForURIRepresentation: [NSURL URLWithString: albumUID]]];
+            if album == nil, albumUID != nil || albumName == nil {
+                rejection = "it names an album the index does not have"
+                return
+            }
+            var named: [AnyObject] = []
             if let studies {
                 guard let uris = studies as? [Any] else {
                     // Fast enumeration of a value that is not a collection.
@@ -964,28 +970,40 @@ public final class O2DatabaseConnection: NSObject {
                     return
                 }
                 for uri in uris {
-                    let study = idatabase.object(withID: uri) as AnyObject? // (DicomStudy*) [context objectWithID: [[context persistentStoreCoordinator] managedObjectIDForURIRepresentation: [NSURL URLWithString: uri]]];
-                    if let albumStudies {
-                        guard let study else {
-                            NSException(name: .invalidArgumentException,
-                                        reason: "*** -[__NSSetM \(adding ? "addObject" : "removeObject"):]: object cannot be nil", userInfo: nil).raise()
-                            return
-                        }
-                        if adding {
-                            albumStudies.add(study)
-                        } else {
-                            albumStudies.remove(study)
-                        }
+                    guard let study = idatabase.object(withID: uri) as AnyObject? else { // (DicomStudy*) [context objectWithID: [[context persistentStoreCoordinator] managedObjectIDForURIRepresentation: [NSURL URLWithString: uri]]];
+                        rejection = "it names a study the index does not have"
+                        return
                     }
-                    if let study {
-                        unsafeBitCast(study, to: O2SharedDatabaseStudy.self).archiveAnnotationsAsDICOMSR()
-                    }
+                    named.append(study)
                 }
+            }
+
+            // One the client made is made here too, and has nothing to take out before that.
+            if let albumName, albumUID == nil {
+                album = CoreDataAlbumStore(database: idatabase).sharedAlbum(named: albumName, creating: adding)
+                guard album != nil || !adding else {
+                    rejection = "it adds to an album of a name that takes no studies"
+                    return
+                }
+            }
+            guard let album else { return }
+
+            let albumStudies = album.mutableSetValue(forKey: "studies")
+            for study in named {
+                if adding {
+                    albumStudies.add(study)
+                } else {
+                    albumStudies.remove(study)
+                }
+                unsafeBitCast(study, to: O2SharedDatabaseStudy.self).archiveAnnotationsAsDICOMSR()
             }
 
             _ = idatabase.save(nil)
 
             self._refreshBrowser()
+        }
+        if let rejection {
+            throw _rejectRequest(rejection)
         }
     }
 
@@ -1004,33 +1022,35 @@ public final class O2DatabaseConnection: NSObject {
         // The request -_rejectRequest: raised inside the @try, which let it through.
         var rejection: String?
         HorosObjCException.logged("-[O2DatabaseConnection SETVA]", stack: true) {
-            let item = idatabase.object(withID: objectId) as? NSObject // [context objectWithID: [[context persistentStoreCoordinator] managedObjectIDForURIRepresentation: [NSURL URLWithString: object]]];
+            guard let item = idatabase.object(withID: objectId) as? NSObject else { // [context objectWithID: [[context persistentStoreCoordinator] managedObjectIDForURIRepresentation: [NSURL URLWithString: object]]];
+                rejection = "it names an object the index does not have"
+                return
+            }
 
-            if let item {
-                if kind == .number {
-                    item.setValue(NSNumber(value: (value as NSString?)?.intValue ?? 0), forKeyPath: key)
-                } else if kind == .text {
-                    item.setValue(value, forKeyPath: key)
-                } else { // reportURL
-                    let reports = idatabase.reportsDirPath() ?? ""
-                    if value == nil {
-                        // The report file goes only if it is one of the database's reports.
-                        let current = item.value(forKey: "reportURL") as? String
-                        if SharedDatabaseRequests.isPath(current, insideReportsDirectory: reports) {
-                            try? FileManager.default.removeItem(atPath: current!)
-                        } else if current != nil {
-                            NSLog("Shared database: %@ cleared a report outside the reports folder; the file is kept", self.address)
-                        }
-                    } else {
-                        value = SharedDatabaseRequests.reportPath(forName: value!, reportsDirectory: reports)
-                        if value == nil {
-                            rejection = "report name that does not stay in the reports folder"
-                            return
-                        }
+            if kind == .number {
+                item.setValue(NSNumber(value: (value as NSString?)?.intValue ?? 0), forKeyPath: key)
+            } else if kind == .text {
+                item.setValue(value, forKeyPath: key)
+            } else { // reportURL
+                let reports = idatabase.reportsDirPath() ?? ""
+                if value == nil {
+                    // The report file goes only if it is one of the database's reports, and of no other study.
+                    let current = item.value(forKey: "reportURL") as? String
+                    if SharedDatabaseRequests.isPath(current, insideReportsDirectory: reports) {
+                        let study = item as? NSManagedObject
+                        ReportFileUse.remove(current!, besides: study, in: study?.managedObjectContext)
+                    } else if current != nil {
+                        NSLog("Shared database: %@ cleared a report outside the reports folder; the file is kept", self.address)
                     }
-
-                    item.setValue(value, forKey: "reportURL")
+                } else {
+                    value = SharedDatabaseRequests.reportPath(forName: value!, reportsDirectory: reports)
+                    if value == nil {
+                        rejection = "report name that does not stay in the reports folder"
+                        return
+                    }
                 }
+
+                item.setValue(value, forKey: "reportURL")
             }
 
             _ = idatabase.save(nil)
@@ -1040,6 +1060,36 @@ public final class O2DatabaseConnection: NSObject {
         }
 
         _refreshBrowser()
+    }
+
+    private func PATNT(_ correction: SharedDatabasePatientCorrection) throws {
+        let idatabase = try _requestIndexDatabase()
+        let left = SharedPatientCorrection.apply(correction, in: idatabase) {
+            writeData(SharedDatabaseReply.patientCorrection(accepted: true))
+        } working: {
+            writeData(SharedDatabaseReply.integer(SharedDatabaseReply.patientCorrectionUnderWay))
+        }
+        guard let left else {
+            writeData(SharedDatabaseReply.patientCorrection(accepted: false))
+            return
+        }
+        writeData(SharedDatabaseReply.patientCorrection(filesLeft: left))
+        _refreshBrowser()
+    }
+
+    private func RMIMG(_ replaced: SharedDatabaseReplacedImages) throws {
+        let idatabase = try _requestIndexDatabase()
+        // The viewers save their ROIs in the index and may ask about them: nothing waits for the
+        // main thread with the queue of the index's context.
+        var shown = Set<URL>()
+        try _onRequestDatabaseQueue { shown = SharedReplacedImages.series(losing: replaced, in: idatabase) }
+        // Without an answer the client asks again later.
+        guard shown.isEmpty || onMainRunLoopSync({ [shown] in SharedReplacedImages.closeViewers(of: shown) }) else { return }
+        var known: Bool?
+        try _onRequestDatabaseQueue { known = SharedReplacedImages.remove(replaced, in: idatabase) }
+        guard let known else { return }
+        writeData(SharedDatabaseReply.answer(known))
+        if known, !replaced.images.isEmpty { _refreshBrowser() }
     }
 
     private func MFILE(_ requested: String) throws {

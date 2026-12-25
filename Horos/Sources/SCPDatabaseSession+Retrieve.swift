@@ -47,9 +47,6 @@ import IsiXDICOMNetwork
 /// the retrieve.
 extension SCPDatabaseSession {
 
-    /// Why the log entry of a retrieve could not be written: one of its values is missing.
-    private struct MissingLogValue: Error { let key: String }
-
     func startRetrieve(withSOPClass sopClass: String, identifier: IsiXDCMTKDataset,
                        moveDestination destination: Data?) -> IsiXDCMTKSCPRequestStart {
         let elements = Self.elements(of: identifier)
@@ -61,7 +58,10 @@ extension SCPDatabaseSession {
         // previous one stays, even when this one matches nothing.
         retrievePaths = nil
         retrievePosition = 0
+        retrieveUIDs.removeAll()
+        retrieveLog = nil
         autoreleasepool { prepareRetrieve(identifier, elements: elements) }
+        guard retrievePaths != nil else { return .failed }
         return retrieveCount > 0 ? .matches : .noMatch
     }
 
@@ -72,14 +72,24 @@ extension SCPDatabaseSession {
         guard let paths = retrievePaths, retrievePosition < paths.count else { return nil }
         let path = paths[retrievePosition]
         retrievePosition += 1
-        if let log = retrieveLog {
-            if retrievePosition >= paths.count { log["logMessage"] = "Complete" }
-            log["logNumberReceived"] = NSNumber(value: Self.int(log["logNumberReceived"]) + 1)
-            log["logEndTime"] = Date()
-            (LogManager.currentLogManager() as? LogManager)?.addLogLine(log)
-        }
-        if retrievePosition >= paths.count { retrieveLog = nil }
         return path
+    }
+
+    func retrieveUID(forPath path: String) -> String? { retrieveUIDs[path] }
+
+    func retrieveCompleted(_ completed: UInt, failed: UInt, status: UInt16) {
+        guard let log = retrieveLog else { return }
+        // The provider returns a pending response after the final suboperation,
+        // followed by the actual status. Wait for it before closing this entry.
+        if status == 0xff00 && retrievePosition == retrieveCount { return }
+        log["logNumberReceived"] = NSNumber(value: completed)
+        if failed > 0 { log["logNumberError"] = NSNumber(value: failed) }
+        if status != 0xff00 {
+            log["logMessage"] = status == 0 && failed == 0 ? "Complete" : "Incomplete"
+            retrieveLog = nil
+        }
+        log["logEndTime"] = Date()
+        (LogManager.currentLogManager() as? LogManager)?.addLogLine(log)
     }
 
     func cancelRetrieve() {
@@ -87,14 +97,15 @@ extension SCPDatabaseSession {
             log["logMessage"] = "Cancelled"
             log["logEndTime"] = Date()
             (LogManager.currentLogManager() as? LogManager)?.addLogLine(log)
+            retrieveLog = nil
         }
         retrievePaths = nil
+        retrieveUIDs.removeAll()
         retrievePosition = 0
     }
 
-    /// Reads the files of a retrieve. Nothing when the request's level is
-    /// none the database reads, the database cannot be read, or the log entry
-    /// misses a value.
+    /// A successful read with no matches sets an empty list. Keep the list
+    /// nil on a failed database read so the peer sees a terminal failure.
     private func prepareRetrieve(_ identifier: IsiXDCMTKDataset, elements: [SCPIdentifierElement]) {
         let level = Self.level(of: identifier)
         let predicates = fetchPredicates(identifier, elements: elements, level: level)
@@ -108,6 +119,8 @@ extension SCPDatabaseSession {
         }
         guard let queryLevel = level.flatMap(SCPQueryLevel.init(rawValue:)) else {
             failed("no entity for the level \(level ?? "(null)")")
+            // There is no corresponding local entity at this level.
+            retrievePaths = []
             return
         }
         let logged = networkLogsActive
@@ -127,40 +140,36 @@ extension SCPDatabaseSession {
             // No database, or a read that failed: nothing to send.
             return
         }
-        do {
-            try updateRetrieveLog(records, level: queryLevel, logged: logged)
-        } catch {
-            failed("*** setObjectForKey: object cannot be nil (key: \((error as? MissingLogValue)?.key ?? ""))")
-            return
-        }
+        updateRetrieveLog(records, level: queryLevel, logged: logged)
         retrievePaths = SCPLocalQuery.files(of: records)
+        for record in records { retrieveUIDs.merge(record.fileUIDs) { first, _ in first } }
     }
 
     /// The network log entry of a retrieve: who asked, for whom, what.
-    private func updateRetrieveLog(_ records: [LocalMetadataRecord], level: SCPQueryLevel, logged: Bool) throws {
+    private func updateRetrieveLog(_ records: [LocalMetadataRecord], level: SCPQueryLevel, logged: Bool) {
         guard logged, let record = records.first else { return }
-        retrieveLog?.removeAllObjects()
-        let log = retrieveLog ?? NSMutableDictionary()
+        let log = NSMutableDictionary()
         retrieveLog = log
-        func set(_ value: Any?, _ key: String) throws {
-            guard let value else { throw MissingLogValue(key: key) }
-            log[key] = value
+        func set(_ value: Any?, _ key: String) {
+            // An absent patient name or study description must not prevent
+            // delivery of an otherwise matching instance.
+            if let value { log[key] = value }
         }
-        try set(ListenerLogRules.retrieveParties(callingAETitle: callingAETitle, moveDestination: moveDestination), "logCallingAET")
-        try set(Date(), "logStartTime")
-        try set(Date(), "logEndTime")
-        try set("In Progress", "logMessage")
-        try set(NSNumber(value: 0), "logNumberReceived")
-        try set("Move", "logType")
-        try set("UTF-8", "logEncoding")
+        set(ListenerLogRules.retrieveParties(callingAETitle: callingAETitle, moveDestination: moveDestination), "logCallingAET")
+        set(Date(), "logStartTime")
+        set(Date(), "logEndTime")
+        set("In Progress", "logMessage")
+        set(NSNumber(value: 0), "logNumberReceived")
+        set("Move", "logType")
+        set("UTF-8", "logEncoding")
         let patient = log["logPatientName"].map { "\($0)" } ?? "(null)"
-        try set("\(Int32(bitPattern: UInt32(truncatingIfNeeded: time(nil))))\(Int32(bitPattern: UInt32(truncatingIfNeeded: arc4random())))\(patient)", "logUID")
+        set("\(Int32(bitPattern: UInt32(truncatingIfNeeded: time(nil))))\(Int32(bitPattern: UInt32(truncatingIfNeeded: arc4random())))\(patient)", "logUID")
         let names = SCPLocalQuery.logKeyPaths(level: level)
-        try set(record.object(at: names.patientName), "logPatientName")
-        try set(record.object(at: names.studyDescription), "logStudyDescription")
+        set(record.object(at: names.patientName), "logPatientName")
+        set(record.object(at: names.studyDescription), "logStudyDescription")
         // A study or series counts its files; images count themselves.
         let total = names.fileCount.map { Self.int(record.object(at: $0)) } ?? Int32(truncatingIfNeeded: records.count)
-        try set(NSNumber(value: total), "logNumberTotal")
+        set(NSNumber(value: total), "logNumberTotal")
         (LogManager.currentLogManager() as? LogManager)?.addLogLine(log)
     }
 }

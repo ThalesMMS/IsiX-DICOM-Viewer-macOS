@@ -148,7 +148,7 @@
                                 <button id="1072">
                                     <rect key="frame" x="15" y="266" width="220" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
-                                    <buttonCell key="cell" type="check" title="تنشيط خادم WADO في /wado" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" scrollable="YES" lineBreakMode="clipping" state="on" inset="2" id="1073">
+                                    <buttonCell key="cell" type="check" title="تنشيط خادم WADO في ⁨/wado⁩" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" scrollable="YES" lineBreakMode="clipping" state="on" inset="2" id="1073">
                                         <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                         <font key="font" metaFont="smallSystem"/>
                                     </buttonCell>
@@ -171,7 +171,7 @@
                                 <button id="1061">
                                     <rect key="frame" x="15" y="95" width="549" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
-                                    <buttonCell key="cell" type="check" title="استخدم القوالب في ~/Library/Application Support/IsiX/WebServicesHTML/" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" scrollable="YES" lineBreakMode="clipping" state="on" inset="2" id="1094">
+                                    <buttonCell key="cell" type="check" title="استخدم القوالب في ⁨~/Library/Application Support/IsiX/WebServicesHTML/⁩" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" scrollable="YES" lineBreakMode="clipping" state="on" inset="2" id="1094">
                                         <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                         <font key="font" metaFont="smallSystem"/>
                                     </buttonCell>
@@ -863,9 +863,9 @@ DQ
                         </connections>
                     </textField>
                     <button tag="-1" id="500">
-                        <rect key="frame" x="190" y="213" width="310" height="18"/>
+                        <rect key="frame" x="190" y="213" width="542" height="18"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
-                        <buttonCell key="cell" type="check" title="تشفير ملفات زيب، مع كلمة المرور المستخدم" imagePosition="left" alignment="left" controlSize="small" scrollable="YES" lineBreakMode="clipping" inset="2" id="501">
+                        <buttonCell key="cell" type="check" title="تشفير ملفات ZIP بكلمة مرور تُعرض عند كل تنزيل" imagePosition="left" alignment="left" controlSize="small" scrollable="YES" lineBreakMode="clipping" inset="2" id="501">
                             <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                             <font key="font" metaFont="smallSystem"/>
                         </buttonCell>
@@ -1088,8 +1088,8 @@ DQ
                         <textFieldCell key="cell" controlSize="mini" scrollable="YES" lineBreakMode="clipping" alignment="right" id="644">
                             <font key="font" metaFont="miniSystem"/>
                             <string key="title">الصياغة مشابهة للألبومات الذكية. مثال:
-(referringPhysician CONTAINS[cd] 'Prof. ROSSET')
-(YES == NO) للحصول على قائمة فارغة.</string>
+⁨(referringPhysician CONTAINS[cd] 'Prof. ROSSET')⁩
+⁨(YES == NO)⁩ للحصول على قائمة فارغة.</string>
                             <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
                             <color key="backgroundColor" name="textBackgroundColor" catalog="System" colorSpace="catalog"/>
                         </textFieldCell>

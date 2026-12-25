@@ -86,6 +86,12 @@ import Foundation
         precondition(L.elementCount(width: 5, height: 5, slices: 0) == 0)
         precondition(!L.columnFits(slice: 0, column: 5, width: 5, height: 5, slices: 1))
         precondition(!L.columnFits(slice: 0, column: -1, width: 5, height: 5, slices: 1))
+        // The copy takes a quarter of the memory at most: 2048 slices of 512 x 512 are 2 GB.
+        let memory: UInt64 = 8 << 30
+        precondition(L.isWorthKeeping(width: 512, height: 512, slices: 2048, memory: memory))
+        precondition(!L.isWorthKeeping(width: 512, height: 512, slices: 2049, memory: memory))
+        precondition(L.isWorthKeeping(width: 512, height: 512, slices: 2049, memory: 2 * memory))
+        precondition(!L.isWorthKeeping(width: 0, height: 512, slices: 10, memory: memory))
         print("layout ok")
     }
 }

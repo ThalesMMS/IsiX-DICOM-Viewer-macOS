@@ -6,6 +6,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import four_d_window_probe
 import sources
 
 root = Path(__file__).resolve().parents[1]
@@ -75,8 +76,18 @@ check('OrthogonalMPRViewer(pixList: horos_pixList(at: 0)' not in open_mpr,
 check('horos_pixList(at: time)' in open_mpr and 'horos_fileList(at: time)' in open_mpr
       and 'horos_volumeData(at: time)' in open_mpr and 'OrthogonalMPRViewer(pixList: pix, files, volume,' in open_mpr,
       'pixList, fileList and volumeData must share the wrapped time')
-check('"OrthogonalMPR"' in open_mpr and 'findViewer(nibName: nibName, pixList: viewer.horos_pixList(at: 0))' in open_mpr,
-      'FindViewer may still identify the series by pixList[0]')
+check('"OrthogonalMPR"' in open_mpr and 'windowOnAnyFrame(nibName: nibName)' in open_mpr,
+      'the window already open must be looked for in every time of the series')
+check('made?.opened(onMovieFrame: time)' in open_mpr, 'the window must be told the time it opens on')
+failures += four_d_window_probe.run('OrthogonalMPRViewer')
+
+open_action = body(viewer, 'func openOrthogonalMPR(_ sender: Any?)')
+check('UserDefaults.formatDateTime(studyDate(ofFrame: time))' in open_action and 'studyDate(ofFrame: 0)' not in open_action,
+      'the title must carry the date of the time opened')
+check('windowOnAnyFrame(nibName: blending != nil ? "PETCT" : "OrthogonalMPR")' in open_action,
+      'asking again must bring forward the window open on any time')
+for name, signature in (('3D MPR', 'func obliqueMPRWindow() -> MPRController?'), ('3D MPR item', 'func openObliqueMPR(_ sender: Any?)')):
+    check('windowOnAnyFrame(nibName: "MPR")' in body(viewer, signature), f'{name}: the MPR open on another time must be found')
 
 open_petct = body(viewer, 'func orthogonalPETCTWindow() -> OrthogonalMPRPETCTViewer?')
 check('FourDSeriesGuard.fusionOverlayIndex(hostTime:' in open_petct,

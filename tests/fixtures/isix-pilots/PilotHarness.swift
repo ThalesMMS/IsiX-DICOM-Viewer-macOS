@@ -179,9 +179,21 @@ final class FakeViewer: IsiXViewerBackend {
 final class FakeHost: IsiXHostBackend {
     var viewers: [FakeViewer] = []
     var selected: [IsiXStudy] = []
+    /// The studies of the database, and the database selected in Sources.
+    var known: [IsiXStudy] = []
+    var databaseName = "Synthetic"
     var writes: [IsiXDerivedSeriesRequest] = []
     var written: [URL] = []
+    /// Keeps the first sample of each image and not its pixels, for requests of hundreds of megabytes.
+    var keepsPixels = true
+    /// The bytes of pixels and the first sample of each image, by request.
+    var writtenBytes: [Int] = [], firstSamples: [[Int]] = []
+    var tasks: [IsiXTask] = []
+    /// Cancels the task, as the user does in Activity, while its first request is being written.
+    var cancelsAtWrite = false
     var imported: [[URL]] = []
+    /// Why the database refuses the first file of each import; nil accepts them all.
+    var refusal: String?
     let folder: URL
 
     init(folder: URL) {
@@ -193,12 +205,17 @@ final class FakeHost: IsiXHostBackend {
     func viewer(withID id: IsiXViewerID) -> (any IsiXViewerBackend)? { viewers.first { $0.isOpen && $0.viewerID == id } }
     func parentWindow(forViewer id: IsiXViewerID?) -> NSWindow? { nil }
     func selectedStudies() async throws -> [IsiXStudy] { selected }
-    func study(withInstanceUID uid: String) async throws -> IsiXStudy? { selected.first { $0.studyInstanceUID == uid } }
+    func study(withInstanceUID uid: String) async throws -> IsiXStudy? { known.first { $0.studyInstanceUID == uid } }
     func series(inStudy studyInstanceUID: String) async throws -> [IsiXSeries] { [] }
 
     func writeDerivedSeries(_ request: IsiXDerivedSeriesRequest) async throws -> [URL] {
-        guard selected.contains(where: { $0.studyInstanceUID == request.studyInstanceUID }) else { throw IsiXPluginError.noDatabase }
+        guard known.contains(where: { $0.studyInstanceUID == request.studyInstanceUID }) else { throw IsiXPluginError.noDatabase }
+        let samples = request.images.map { image -> [UInt8] in if case .rgba8(let buffer) = image { buffer.samples } else { [] } }
+        writtenBytes.append(samples.reduce(0) { $0 + $1.count })
+        firstSamples.append(samples.map { Int($0.first ?? 0) })
         writes.append(request)
+        if !keepsPixels { writes[writes.count - 1].images = [] }
+        if cancelsAtWrite { tasks.last?.cancel() }
         let output = folder.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         return try request.images.indices.map { index in
@@ -211,11 +228,35 @@ final class FakeHost: IsiXHostBackend {
 
     func importFiles(at urls: [URL]) async throws -> IsiXImportResult {
         imported.append(urls)
-        return IsiXImportResult(importedFiles: urls, studyInstanceUIDs: selected.map(\.studyInstanceUID),
-                                seriesInstanceUIDs: ["1.2.826.0.1.3680043.10.1188.\(imported.count + 10)"], failures: [])
+        let refused = refusal.map { reason in urls.prefix(1).map { IsiXImportResult.Failure(file: $0, reason: reason) } } ?? []
+        return IsiXImportResult(importedFiles: Array(urls.dropFirst(refused.count)), studyInstanceUIDs: selected.map(\.studyInstanceUID),
+                                seriesInstanceUIDs: ["1.2.826.0.1.3680043.10.1188.\(imported.count + 10)"], failures: refused)
     }
 
     func commandsDidChange() {}
+    func taskDidStart(_ task: IsiXTask, of plugin: IsiXPluginInfo) { tasks.append(task) }
+}
+
+/// What the pilots read of the database; the rest is refused.
+extension FakeHost: IsiXDatabaseBackend {
+    func databaseInfo() throws -> IsiXDatabaseInfo { IsiXDatabaseInfo(name: databaseName, identifier: databaseName, isDefault: true) }
+    func databaseSelection() throws -> IsiXDatabaseSelection { IsiXDatabaseSelection(studies: selected, series: []) }
+    func studies(matching query: IsiXStudyQuery) throws -> [IsiXStudy] { known.filter { $0.studyInstanceUID == query.studyInstanceUID } }
+    func seriesRecords(inStudy studyInstanceUID: String) throws -> [IsiXSeries] { throw IsiXPluginError.noDatabase }
+    func seriesRecord(withInstanceUID uid: String) throws -> IsiXSeries? { throw IsiXPluginError.noDatabase }
+    func images(inSeries seriesInstanceUID: String) throws -> [IsiXDatabaseImage] { throw IsiXPluginError.noDatabase }
+    func images(withSOPInstanceUID uid: String) throws -> [IsiXDatabaseImage] { throw IsiXPluginError.noDatabase }
+    func updateStudy(_ studyInstanceUID: String, _ update: IsiXStudyUpdate) throws -> IsiXStudy { throw IsiXPluginError.noDatabase }
+    func updateSeries(_ seriesInstanceUID: String, _ update: IsiXSeriesUpdate) throws -> IsiXSeries { throw IsiXPluginError.noDatabase }
+    func updateImage(_ sopInstanceUID: String, frame: Int, _ update: IsiXImageUpdate) throws -> IsiXDatabaseImage { throw IsiXPluginError.noDatabase }
+    func albums() throws -> [IsiXAlbum] { throw IsiXPluginError.noDatabase }
+    func studies(inAlbum name: String) throws -> [IsiXStudy] { throw IsiXPluginError.noDatabase }
+    func createAlbum(named name: String) throws -> IsiXAlbum { throw IsiXPluginError.noDatabase }
+    func addStudies(_ studyInstanceUIDs: [String], toAlbum name: String) throws { throw IsiXPluginError.noDatabase }
+    func removeStudies(_ studyInstanceUIDs: [String], fromAlbum name: String) throws { throw IsiXPluginError.noDatabase }
+    func importFilesNow(at urls: [URL]) throws -> IsiXImportResult { throw IsiXPluginError.noDatabase }
+    func writeDerivedSeriesNow(_ request: IsiXDerivedSeriesRequest) throws -> [URL] { throw IsiXPluginError.noDatabase }
+    func openViewer(forSeries seriesInstanceUID: String) throws -> (any IsiXViewerBackend)? { throw IsiXPluginError.noDatabase }
 }
 
 // MARK: loading
@@ -408,6 +449,43 @@ func t2Scenario(_ url: URL, folder: URL) -> [String: Any] {
         out["compartmentMeans"] = means
         let derived = host.viewers[1].slots[0][0].geometry, first = source.slots[0][0].geometry
         out["geometryEqual"] = derived == first
+
+        // Two locations, an echo a phase. The user opens a reconstruction
+        // while the fit runs, which turns every phase end for end: the slice
+        // numbers name the mirrored images, and no map opens.
+        func fourD() -> FakeViewer {
+            let viewer = FakeViewer(slots: echoTimes.map { te in [30.0, 0].map { z in
+                FakeViewer.Slot(geometry: axialGeometry(columns: size, rows: size, spacing: 1, z: z),
+                                attributes: IsiXImageAttributes(modality: "MR", echoTime: te),
+                                pixels: floatPixels(size, size) { c, r in t2Signal(row: r, column: c, size: size, te: te) })
+            } })
+            viewer.host = host
+            return viewer
+        }
+        for turned in [false, true] {
+            let viewer = fourD()
+            host.viewers = [viewer]
+            try runtime.run(commandID: "t2-fit-map")
+            if turned { viewer.slots = viewer.slots.map { $0.reversed() } }
+            spin { runtime.runningTaskCount == 0 }
+            out[turned ? "viewersAfterTurn" : "viewersInOrder"] = host.viewers.count
+        }
+
+        // Without two positive echo times the command itself says so, and no task starts.
+        out["echoTimeMessages"] = [[nil, nil, nil, nil], [10, nil, nil, nil], [10, 10, 0, -5]].map { (times: [Double?]) -> String in
+            let viewer = FakeViewer(slots: [times.map { te in
+                FakeViewer.Slot(geometry: axialGeometry(columns: size, rows: size, spacing: 1, z: 0),
+                                attributes: IsiXImageAttributes(modality: "MR", echoTime: te),
+                                pixels: floatPixels(size, size) { _, _ in 100 })
+            }])
+            viewer.host = host
+            host.viewers = [viewer]
+            let started = host.tasks.count
+            do { try runtime.run(commandID: "t2-fit-map") } catch {
+                return host.tasks.count == started ? IsiXUserMessage(for: error) : "a task started"
+            }
+            return "started"
+        }
 
         // Cancelled: the viewer closes while the fit runs; no map opens.
         let big = 256
@@ -644,10 +722,51 @@ func jpegScenario(_ url: URL, folder: URL) -> [String: Any] {
         spin { journal(runtime).contains("failed") }
         out["withoutSelection"] = host.writes.count
 
-        host.selected = [IsiXStudy(studyInstanceUID: "1.2.826.0.1.3680043.10.1188.7", patientID: "RASTER", patientName: "RASTER^IMPORT",
-                                   studyDescription: "raster", studyDate: nil, modalities: ["OT"], seriesCount: 1)]
+        // Two studies selected: refused, from the menu before the panel opens too, and nothing is written.
+        func study(_ number: Int, _ patient: String) -> IsiXStudy {
+            IsiXStudy(studyInstanceUID: "1.2.826.0.1.3680043.10.1188.\(number)", patientID: patient, patientName: patient + "^IMPORT",
+                      studyDescription: "raster", studyDate: Date(timeIntervalSince1970: 1_789_473_600), modalities: ["OT"], seriesCount: 1)
+        }
+        let destination = study(7, "RASTER"), other = study(8, "OTHER")
+        let failed = { journal(runtime).components(separatedBy: "failed: ").count - 1 }
+        host.known = [destination, other]
+        host.selected = [other, destination]
+        _ = plugin.perform(convert, with: [inputs.appendingPathComponent("loose.png").path])
+        spin { failed() == 2 }
+        do { try runtime.run(commandID: "jpeg-to-dicom") } catch { out["severalMessage"] = IsiXUserMessage(for: error) }
+        out["withSeveralSelected"] = host.writes.count
+
+        // One selected, with a copy of its UID under another patient: the application could write to either.
+        host.known = [study(7, "ANONYMOUS"), destination]
+        host.selected = [destination]
+        _ = plugin.perform(convert, with: [inputs.appendingPathComponent("loose.png").path])
+        spin { failed() == 3 }
+        out["withCopySelected"] = host.writes.count
+
+        // One selected in a shared database: the one of this computer with its UID is another patient's, or there is none.
+        for (count, local) in [(4, [study(7, "ANONYMOUS")]), (5, [])] {
+            host.known = local
+            _ = plugin.perform(convert, with: [inputs.appendingPathComponent("loose.png").path])
+            spin { failed() == count }
+        }
+        out["withSharedSelected"] = host.writes.count
+
+        // The user selects another database as the conversion starts.
+        host.known = [destination, other]
+        _ = plugin.perform(convert, with: [inputs.appendingPathComponent("loose.png").path])
+        host.databaseName = "Another"
+        spin { failed() == 6 }
+        out["afterDatabaseChange"] = host.writes.count
+        out["failures"] = failed()
+        host.databaseName = "Synthetic"
+        out["panelMessages"] = [destination, IsiXStudy(studyInstanceUID: "1.2", patientID: " ", patientName: nil, studyDescription: "",
+                                                       studyDate: nil, modalities: [], seriesCount: 0)].map(DestinationStudy.message)
+        out["studyDate"] = destination.studyDate?.formatted(date: .abbreviated, time: .omitted)
+
+        // One selected; the user selects another as the conversion starts.
         _ = plugin.perform(convert, with: [inputs.appendingPathComponent("loose.png").path, series.path])
-        spin { journal(runtime).components(separatedBy: "imported into").count - 1 == 2 || journal(runtime).components(separatedBy: "failed").count > 2 }
+        host.selected = [other]
+        spin { journal(runtime).components(separatedBy: "imported into").count - 1 == 2 || failed() > 6 }
         out["series"] = host.writes.map { ["study": $0.studyInstanceUID, "description": $0.seriesDescription, "images": $0.images.count] as [String: Any] }
         var checks: [[String: Any]] = []
         // In conversion order: the loose file, then the folder's files by name.
@@ -679,10 +798,61 @@ func jpegScenario(_ url: URL, folder: URL) -> [String: Any] {
         out["images"] = checks
         out["importedBatches"] = host.imported.map(\.count)
         out["temporaryFilesLeft"] = host.written.filter { FileManager.default.fileExists(atPath: $0.path) }.count
+        out["smallSeries"] = summary(host.writes)
+        out["batches"] = try jpegBatches(runtime, host: host, folder: folder.appendingPathComponent("Photographs"), study: destination)
+
+        // A folder without images, and a database that refuses one of two images: both are told.
+        func told(_ url: URL) -> String {
+            let before = journal(runtime)
+            _ = plugin.perform(convert, with: [url.path])
+            spin { runtime.runningTaskCount == 0 && journal(runtime) != before }
+            return String(journal(runtime).dropFirst(before.count + 1))
+        }
+        let empty = inputs.appendingPathComponent("No pictures")
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        try Data("notes".utf8).write(to: empty.appendingPathComponent("notes.txt"))
+        out["withoutImages"] = told(empty)
+        host.refusal = "The file is not a DICOM file."
+        out["refused"] = told(series)
         out["journal"] = journal(runtime)
         runtime.deactivate()
     } catch {
         out["error"] = "\(error)"
+    }
+    return out
+}
+
+/// What a request says of the series and the numbering.
+@MainActor
+func summary(_ requests: [IsiXDerivedSeriesRequest]) -> [[String: Any]] {
+    requests.map { ["uid": $0.seriesInstanceUID ?? "", "number": $0.seriesNumber ?? -1, "first": $0.firstInstanceNumber] }
+}
+
+/// Five photographs of 80 MB of pixels, three to a batch of at most 256 MB:
+/// converted, cancelled during the first batch, and with a sixth that cannot be read.
+@MainActor
+func jpegBatches(_ runtime: IsiXPluginRuntime, host: FakeHost, folder: URL, study: IsiXStudy) throws -> [String: Any] {
+    guard let plugin = runtime.instance as? NSObject else { throw IsiXPluginError.hostFailure("not an NSObject") }
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let (width, height) = (5000, 4000)
+    for number in 1...5 {
+        writeImage([UInt8](repeating: UInt8(number * 40), count: width * height * 4), width: width, height: height,
+                   to: folder.appendingPathComponent("\(number).jpg"), type: .jpeg)
+    }
+    host.selected = [study]
+    host.keepsPixels = false
+    var out: [String: Any] = [:]
+    for scenario in ["whole", "cancelled", "unreadable"] {
+        host.writes = []; host.writtenBytes = []; host.firstSamples = []; host.written = []; host.imported = []
+        host.cancelsAtWrite = scenario == "cancelled"
+        if scenario == "unreadable" { try Data("no image".utf8).write(to: folder.appendingPathComponent("6.jpg")) }
+        let before = journal(runtime)
+        _ = plugin.perform(NSSelectorFromString("convertFilesAtPaths:"), with: [folder.path])
+        spin(120) { runtime.runningTaskCount == 0 }
+        out[scenario] = ["requests": summary(host.writes), "bytes": host.writtenBytes, "firstSamples": host.firstSamples,
+                         "imported": host.imported.map(\.count),
+                         "temporaryFilesLeft": host.written.filter { FileManager.default.fileExists(atPath: $0.deletingLastPathComponent().path) }.count,
+                         "journal": String(journal(runtime).dropFirst(before.count + 1))] as [String: Any]
     }
     return out
 }

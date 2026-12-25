@@ -39,6 +39,13 @@ public final class HeaderImagePair: NSObject {
         ((header as NSString).deletingPathExtension as NSString).appendingPathExtension("img") ?? header
     }
 
+    /// Whether the file at `path`, of an image of the index with this `fileType`, is the header of a
+    /// pair, with its image beside it or not. The index says it: a `.hdr` may be DICOM, or of a format
+    /// that a plugin reads in one file.
+    static func isHeader(_ path: String, fileType: String?) -> Bool {
+        (path as NSString).pathExtension.lowercased() == "hdr" && (fileType == "ANALYZE" || fileType == "NIfTI")
+    }
+
     private static func sibling(of path: String?, extension own: String, wanted: String) -> String? {
         guard let path, !path.isEmpty else { return nil }
         let nsPath = path as NSString

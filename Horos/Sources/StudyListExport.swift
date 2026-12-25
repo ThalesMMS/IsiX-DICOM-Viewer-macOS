@@ -116,31 +116,22 @@ import UniformTypeIdentifiers
 
         panel.begin { result in
             if result != .OK { return }
-            if let url = panel.url {
-                try? list.write(to: url, atomically: true, encoding: .utf8)
-            }
+            ExportedTextFile.write(list, to: panel.url, title: NSLocalizedString("IsiX DICOM Viewer Database List", comment: ""))
         }
     }
 
     // MARK: Study metadata
 
-    /// One file of this study, to read the tags from. Which one does not matter
-    /// for study-level tags, and taking it from the study itself is what keeps
-    /// a row about one patient.
+    /// One file of this study, to read the tags from, an image before a report.
+    /// Taking it from the study itself is what keeps a row about one patient.
     static func aFile(of study: DicomStudy?) -> String? {
-        for case let series as DicomSeries in (study?.series as NSSet?) ?? NSSet() {
-            for case let image as DicomImage in (series.images as NSSet?) ?? NSSet() {
-                if let path = image.completePathResolved(), !path.isEmpty, FileManager.default.fileExists(atPath: path) {
-                    return path
-                }
-            }
-        }
-        return nil
+        study?.sourceFile { $0.completePathResolved() }
     }
 
     /// The CSV of the studies of the study list, all or the selected ones, a
     /// study selected with one of its series once, with the DICOM fields
-    /// `columns` read from one file of each.
+    /// `columns` read from one file of each. The modality is that of all the
+    /// image series: one file of a PET-CT says only its own.
     func metadataCSV(columns: [String], onlySelected: Bool) -> String {
         let outline = browser.horos_databaseOutline
         let rows = onlySelected ? (outline?.selectedRowIndexes ?? IndexSet())
@@ -150,11 +141,15 @@ import UniformTypeIdentifiers
             if let study = item as? DicomStudy { return study }
             return (item as? DicomSeries)?.study
         }
+        let modalityColumns = columns.filter { DicomFile.tag(of: $0) == DicomFileTag.modality }
         let values: [[String: String]] = StudyMetadataCSV.firstOccurrences(studies).map { study in
             guard let path = StudyListExport.aFile(of: study) else { return [:] }
             var strings: [String: String] = [:]
             for case let (key as String, value as String) in DicomFile.values(forDicomFields: columns, forFile: path) ?? [:] {
                 strings[key] = value
+            }
+            if !modalityColumns.isEmpty, let modalities = study.imageModalities {
+                for column in modalityColumns { strings[column] = modalities }
             }
             return strings
         }
@@ -276,16 +271,63 @@ import UniformTypeIdentifiers
         destination.isAccessoryViewDisclosed = true
         if destination.runModal() != .OK { return }
 
-        _ = browser.exportStudies(forIdentifiers: identifiers, toDirectory: destination.url?.path, dryRun: dryRun.state == .on)
+        guard let directory = destination.url?.path else { return }
+        let isDryRun = dryRun.state == .on
+        tell(of: run(identifiers: identifiers, to: directory, dryRun: isDryRun), dryRun: isDryRun)
+    }
+
+    /// What an export did: a row for each identifier, the report they make, and
+    /// why it could not be written, if it could not.
+    private typealias Run = (rows: [[String]], report: String, reportFailure: Error?)
+
+    /// Says how many identifiers were exported and how many were not: the window
+    /// of the progress closes the same way for both. A report that could not be
+    /// written, on a full disk or a share that is gone, is offered to be saved
+    /// elsewhere, until it is or the person gives it up.
+    private func tell(of run: Run, dryRun: Bool) {
+        let title = NSLocalizedString("Export by Identifier", comment: "")
+        let summary = IdentifierListExport.Summary(rows: run.rows)
+        let found = dryRun
+            ? String(format: NSLocalizedString("Identifiers found, nothing copied (dry run): %ld", comment: "Export of the studies of a list of patient identifiers, when it ends"), summary[.dryRun])
+            : String(format: NSLocalizedString("Identifiers exported: %ld", comment: "Export of the studies of a list of patient identifiers, when it ends"), summary[.exported])
+        let counts = [found,
+                      String(format: NSLocalizedString("Not found: %ld", comment: "Export of the studies of a list of patient identifiers, when it ends: identifiers no study has"), summary[.notFound]),
+                      String(format: NSLocalizedString("Failed, in whole or in part: %ld", comment: "Export of the studies of a list of patient identifiers, when it ends: identifiers with files that could not be copied"), summary[.failed]),
+                      String(format: NSLocalizedString("Cancelled: %ld", comment: "Export of the studies of a list of patient identifiers, when it ends: identifiers left when it was cancelled"), summary[.cancelled])]
+            .joined(separator: "\n")
+
+        var failure = run.reportFailure
+        if failure == nil {
+            HorosAlertPanel.run(title: title, message: counts + "\n\n" + String(format: NSLocalizedString("The report %@, in the chosen folder, has the details.", comment: "Export of the studies of a list of patient identifiers, when it ends; %@ is the name of a file"), IdentifierListExport.reportFileName as NSString),
+                                defaultButton: nil, alternateButton: nil, otherButton: nil)
+        }
+        while let reason = failure {
+            let message = counts + "\n\n" + String(format: NSLocalizedString("The report of the export could not be written: %@", comment: "Export of the studies of a list of patient identifiers, when it ends; %@ is the reason"), reason.localizedDescription as NSString)
+            guard HorosAlertPanel.runCritical(title: title, message: message, defaultButton: NSLocalizedString("Save the Report As…", comment: "Button: choose another place for the report of an export"),
+                                              alternateButton: NSLocalizedString("Don’t Save", comment: "Button: give up the report of an export"), otherButton: nil) == HorosAlertPanel.defaultResponse else { return }
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [UTType(filenameExtension: "csv")!]
+            panel.nameFieldStringValue = IdentifierListExport.reportFileName
+            guard panel.runModal() == .OK, let url = panel.url else { continue }
+            failure = StudyListExport.write(report: run.report, to: url)
+        }
+    }
+
+    /// Why the report could not be written, or nil.
+    private static func write(report: String, to url: URL) -> Error? {
+        do { try StudyMetadataCSV.data(forCSV: report).write(to: url, options: .atomic) } catch { return error }
+        return nil
     }
 
     /// The studies of each identifier, by patient identifier, copied under a
     /// folder of the identifier in `directory` (nothing copied in a dry run),
-    /// and the report, written there and returned.
+    /// and the report, written there and returned. Asks and tells nothing.
     func exportStudies(identifiers: [String], to directory: String, dryRun: Bool) -> String {
-        let directory = directory as NSString
+        run(identifiers: identifiers, to: directory, dryRun: dryRun).report
+    }
+
+    private func run(identifiers: [String], to directory: String, dryRun: Bool) -> Run {
         var rows: [[String]] = [IdentifierListExport.header]
-        let files = FileManager.default
 
         let wait: Wait? = Wait(string: NSLocalizedString("Export by Identifier...", comment: ""), true)
         wait?.setCancel(true)
@@ -320,46 +362,26 @@ import UniformTypeIdentifiers
                     return // continue
                 }
 
-                var digest = IdentifierListExport.FileSetDigest()
-                var trouble: [String] = []
-                let folder = directory.appendingPathComponent(BrowserController.replaceNotAdmitted(identifier as NSString) as String? ?? "") as NSString
-
+                var files = IdentifierListExport.StudyFiles(directory: directory, identifier: identifier, dryRun: dryRun)
                 for study in studies {
+                    var paths: [String?] = []
                     for case let series as DicomSeries in (study.series as NSSet?) ?? NSSet() {
                         for case let image as DicomImage in (series.images as NSSet?) ?? NSSet() {
-                            let source = image.completePathResolved() ?? ""
-                            if source.isEmpty || files.fileExists(atPath: source) == false {
-                                trouble.append(IdentifierListExport.missingFile(studyInstanceUID: study.studyInstanceUID))
-                                continue
-                            }
-
-                            digest.add(path: source)
-
-                            if dryRun { continue }
-
-                            let studyFolder = folder.appendingPathComponent(BrowserController.replaceNotAdmitted((study.studyInstanceUID ?? "study") as NSString) as String? ?? "") as NSString
-                            try? files.createDirectory(atPath: studyFolder as String, withIntermediateDirectories: true, attributes: nil)
-                            let target = studyFolder.appendingPathComponent((source as NSString).lastPathComponent)
-                            if files.fileExists(atPath: target) == false {
-                                do {
-                                    try files.copyItem(atPath: source, toPath: target)
-                                } catch let copyError {
-                                    trouble.append(copyError.localizedDescription)
-                                }
-                            }
+                            paths.append(image.completePathResolved())
                         }
                     }
+                    files.add(paths: paths, studyInstanceUID: study.studyInstanceUID,
+                              fallbackID: study.objectID.uriRepresentation().absoluteString)
                     if wait?.aborted() ?? false { cancelled = true; break }
                 }
 
-                trouble += digest.unreadable.map(IdentifierListExport.unreadable(path:))
-
-                let status = IdentifierListExport.Status.ofFoundStudies(cancelled: cancelled, troubled: !trouble.isEmpty, dryRun: dryRun)
+                let digest = files.digest
+                let status = IdentifierListExport.Status.ofFoundStudies(cancelled: cancelled, troubled: !files.trouble.isEmpty, dryRun: dryRun)
                 rows.append(IdentifierListExport.row(identifier: identifier, status: status.rawValue,
                                                      names: IdentifierListExport.names(studies.map(\.name)), studies: studies.count,
                                                      files: digest.fileCount, bytes: digest.byteCount,
                                                      digest: digest.hexDigest,
-                                                     detail: trouble.joined(separator: "; ")))
+                                                     detail: files.trouble.joined(separator: "; ")))
                 wait?.progress()?.increment(by: 1)
             }
         }
@@ -367,10 +389,11 @@ import UniformTypeIdentifiers
         wait?.close()
 
         let report = IdentifierListExport.report(rows: rows)
-        let path = directory.appendingPathComponent(IdentifierListExport.reportFileName)
-        try? StudyMetadataCSV.data(forCSV: report).write(to: URL(fileURLWithPath: path), options: .atomic)
-        NSLog("Export by identifier: %lu identifier(s), %@, report at %@",
-              UInt(identifiers.count), IdentifierListExport.Status.ofRun(cancelled: cancelled, dryRun: dryRun).rawValue as NSString, path as NSString)
-        return report
+        let path = (directory as NSString).appendingPathComponent(IdentifierListExport.reportFileName)
+        let failure = StudyListExport.write(report: report, to: URL(fileURLWithPath: path))
+        NSLog("Export by identifier: %lu identifier(s), %@, report at %@%@",
+              UInt(identifiers.count), IdentifierListExport.Status.ofRun(cancelled: cancelled, dryRun: dryRun).rawValue as NSString, path as NSString,
+              (failure.map { " not written: " + $0.localizedDescription } ?? "") as NSString)
+        return (rows, report, failure)
     }
 }

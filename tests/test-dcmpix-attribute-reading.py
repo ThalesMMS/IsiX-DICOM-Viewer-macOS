@@ -38,10 +38,9 @@ from isix_modules import build_module  # noqa: E402
 
 def committed(path):
     """`path` as HEAD has it, or nothing once HEAD no longer has the file."""
-    try:
-        return show('HEAD', path).decode('latin1')
-    except subprocess.CalledProcessError:
+    if not subprocess.check_output(['git', '-C', str(ROOT), 'ls-tree', '--name-only', 'HEAD', '--', path]):
         return ''
+    return show('HEAD', path).decode('latin1')
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -106,6 +105,7 @@ PET = {
     }),
     '7053,1000': '0.000561',
 }
+ADMIN_PET = dict(PET, DecayCorrection='ADMIN')
 
 
 def shared_groups(numberOfFrames):
@@ -228,10 +228,12 @@ FIXTURES = [
     fixture('ct-oblique', OBLIQUE),
     fixture('mr', MR, savedHeight=256, savedWidth=192),
     fixture('mr-reload', MR, dict(MR, ImageLaterality=None, Laterality='R', EchoTime=BYTES), {}),
-    fixture('pet-series-time', PET, suvField=0),
+    # The preference chooses the time of an image that is not corrected to the
+    # start of its acquisition; one that is takes its own acquisition, always.
+    fixture('pet-series-time', ADMIN_PET, suvField=0),
     fixture('pet-acquisition-time', PET, suvField=1),
-    fixture('pet-content-time', PET, suvField=2),
-    fixture('pet-study-time', PET, suvField=3),
+    fixture('pet-content-time', ADMIN_PET, suvField=2),
+    fixture('pet-study-time', ADMIN_PET, suvField=3),
     fixture('pet-admin', dict(PET, DecayCorrection='ADMIN', **{'7053,1000': BYTES}), suvField=1),
     fixture('pet-no-times', dict(PET, SeriesTime=None, AcquisitionTime=None, ContentTime=None, StudyTime=None)),
     fixture('enhanced-frame-0', ENHANCED, frame=0, numberOfFrames=3),
@@ -294,7 +296,7 @@ FIXTURES = [
     fixture('per-frame-empty-item', dict(CT, **{'Per-frameFunctionalGroupsSequence': seq({'PlanePositionSequence': seq()})}), frame=0),
     fixture('radiopharmaceutical-mistyped', dict(PET, RadiopharmaceuticalInformationSequence=seq({'RadionuclideTotalDose': BYTES}))),
     fixture('radiopharmaceutical-not-a-sequence', dict(PET, RadiopharmaceuticalInformationSequence='x')),
-    fixture('date-mistyped', dict(PET, SeriesDate='20260320'), suvField=0),
+    fixture('date-mistyped', dict(ADMIN_PET, SeriesDate='20260320'), suvField=0),
     fixture('detector-mistyped', dict(NM, DetectorInformationSequence=seq({'ImageOrientationPatient': ['0', BYTES]}))),
     fixture('ultrasound-region-mistyped', dict(US, SequenceofUltrasoundRegions=seq({'RegionSpatialFormat': BYTES}))),
     fixture('ultrasound-regions-not-a-sequence', dict(US, SequenceofUltrasoundRegions='x')),
@@ -337,6 +339,26 @@ def shared_timing(old, new, also=()):
             and [old[i] for i in rest] == [new[i] for i in rest])
 
 
+def corrected_overlays(old, new):
+    """Account for the one-based origin and drop planes without valid dimensions or data."""
+    expected = [list(plane) for plane in old]
+    if expected[0][4:6] != [0, 0]:
+        return False
+    expected[0][4:6] = [6, 2]
+    for index in (2, 15):
+        if expected[index][0] != 1 or expected[index][-1] != '':
+            return False
+        expected[index][0], expected[index][-1] = 0, 'none'
+    return new == expected
+
+
+def corrected_shutter(old, new):
+    """Count the edges and the centre from one, the edges being visible, and
+    the centre as a row and a column."""
+    return (old[1:3] == ['{{10, 12}, {490.5, 388}}', '{256, 250}'] and new[1:3] == ['{{9, 11}, {491.5, 389}}', '{249, 255}']
+            and old[:1] + old[3:] == new[:1] + new[3:])
+
+
 CORRECTED = {
     'dx-calibrated': {'spacing': lambda old, new:
                       old == list(map(hexf, [0.0625, 0.0625, 1, 2])) and
@@ -347,6 +369,10 @@ CORRECTED = {
     **{name: {'rescale': lambda old, new: old[:2] == new[:2] and old[2] in (None, '') and new[2] == 'HU'}
        for name in ('ct-no-rescale-type', 'ct-empty-rescale-type')},
     'ct-rescale-type-unspecified': {'rescale': lambda old, new: old[:2] == new[:2] and new[2] == ''},
+    # The frames of an NM object were stacked along the z axis, not along the
+    # normal of the detector's orientation.
+    'nm-spacing': {'origin': lambda old, new: old == [hexf(v) for v in (1, 2, 18)] and new == [hexf(v) for v in (-14, 2, 3)],
+                   'slice': lambda old, new: old[:2] == new[:2] and old[2] == hexf(1) and new[2] == hexf(-14)},
     # The nested plane items, which carry no Frame of Reference UID, wiped the
     # object's own.
     'enhanced-frame-of-reference': {
@@ -372,22 +398,22 @@ CORRECTED = {
        for frame, echo in enumerate(ECHOES)},
     # The Overlay Origin key was written without its comma and never found:
     # the overlay stayed at the image's corner.
-    'overlays': {
-        'overlays': lambda old, new: old[0][4:6] == [0, 0] and new[0][4:6] == [6, 2]
-                                     and old[0][:4] + old[0][6:] == new[0][:4] + new[0][6:] and old[1:] == new[1:],
-    },
-    # The centre of a circular shutter and the vertices of a polygonal one are
-    # stated row first, then column; the first value of each pair was read as
-    # x, the column. A polygon with an odd number of values still raises, after
-    # the vertices before it.
+    'overlays': {'overlays': corrected_overlays},
+    # The edges of a rectangular shutter are one-based columns and rows, both
+    # visible. The centre of a circular one and the vertices of a polygonal one
+    # are one-based row and column pairs. A polygon with an odd number of values
+    # still raises after the preceding vertices have been converted.
     'shutters': {
-        'shutter': lambda old, new: old[2] == '{256, 250}' and new[2] == '{250, 256}' and old[:2] + old[3:] == new[:2] + new[3:],
-        'polygon': lambda old, new: old == ['{1, 2}', '{30, 4}', '{50, 60}'] and new == ['{2, 1}', '{4, 30}', '{60, 50}'],
+        'shutter': corrected_shutter,
+        'polygon': lambda old, new: old == ['{1, 2}', '{30, 4}', '{50, 60}'] and new == ['{1, 0}', '{3, 29}', '{59, 49}'],
     },
     'shutter-odd-polygon': {
-        'shutter': lambda old, new: old[2] == '{256, 250}' and new[2] == '{250, 256}' and old[:2] + old[3:] == new[:2] + new[3:],
-        'polygon': lambda old, new: old == ['{1, 2}'] and new == ['{2, 1}'],
+        'shutter': corrected_shutter,
+        'polygon': lambda old, new: old == ['{1, 2}'] and new == ['{1, 0}'],
     },
+    # The first value of the Frame Time Vector, of the frame that follows none,
+    # was the interval; it is the mean of the others.
+    'cine': {'cineRate': lambda old, new: old == hexf(1000 / 40) and new == hexf(single(1000 / 41))},
 }
 
 # The items of a frame that are read after the shared Pixel Value Transformation
@@ -516,26 +542,28 @@ def check_expectations(states, geometry):
     nm = state(states, 'nm-frames', 1)
     expect(nm['origin'] == [hexf(-217.6), hexf(-217.6), hexf(-150 + 3 * 6.8)], 'the NM frame is at %r' % nm['origin'])
     expect(nm['orientation'] == [hexf(v) for v in (1, 0, 0, 0, 1, 0, 0, 0, 1)], 'the NM orientation is %r' % nm['orientation'])
+    nm = state(states, 'nm-spacing')
+    expect(nm['origin'] == [hexf(-14), hexf(2), hexf(3)], 'the sagittal NM frame is at %r' % nm['origin'])
 
     overlays = state(states, 'overlays')['overlays']
     # Overlay Origin 3\7 is row 3, column 7: zero-based column 6, row 2.
     expect(overlays[0] == [1, 4, 16, ord('G'), 6, 2, 1, 0, '0,5,17,63,'], 'plane 6000 is %r' % overlays[0])
-    # Rows given as text are not taken, so the bitmap is made empty.
-    expect(overlays[2] == [1, 0, 8, ord('R'), 0, 0, 1, 0, ''], 'plane 6004 is %r' % overlays[2])
+    # A text value for Rows leaves the plane without valid dimensions.
+    expect(overlays[2] == [0, 0, 8, ord('R'), 0, 0, 1, 0, 'none'], 'plane 6004 is %r' % overlays[2])
     expect(overlays[3] == [1, 2, 8, 0, 0, 0, 8, 0, 'none'], 'plane 6006 is %r' % overlays[3])
     # An empty Overlay Type raises; the plane stops there, the others are read.
     expect(overlays[4] == [1, 2, 8, 0, 0, 0, 0, 0, 'none'], 'plane 6008 is %r' % overlays[4])
-    # Overlay Data that is not bytes raises after the bitmap was cleared.
-    expect(overlays[15] == [1, 1, 16, 0, 0, 0, 1, 0, ''], 'plane 601E is %r' % overlays[15])
+    # An invalid Overlay Data type raises and leaves the plane disabled.
+    expect(overlays[15] == [0, 1, 16, 0, 0, 0, 1, 0, 'none'], 'plane 601E is %r' % overlays[15])
     expect(state(states, 'overlays')['loggedExceptions'] == ['NSInvalidArgumentException', 'NSInvalidArgumentException'],
            'the overlays logged %r' % state(states, 'overlays')['loggedExceptions'])
     expect(overlays[1][0] == 0, 'plane 6002 is on')
 
     shutters = state(states, 'shutters')
     expect(shutters['raised'] is None and shutters['shutter'][0], 'the shutters %r' % shutters['shutter'])
-    # The vertices (1, 2), (30, 4) and (50, 60) are rows 1, 30 and 50 at columns 2, 4 and 60: x is the column.
-    expect(shutters['polygon'] == ['{2, 1}', '{4, 30}', '{60, 50}'], 'the polygon is %r' % shutters['polygon'])
-    expect(shutters['shutter'][2] == '{250, 256}', 'the circle, stated around row 256 and column 250, is at %r' % shutters['shutter'][2])
+    # Row 1, column 2 is the second pixel on the first line of the zero-based mask.
+    expect(shutters['polygon'] == ['{1, 0}', '{3, 29}', '{59, 49}'], 'the polygon is %r' % shutters['polygon'])
+    expect(shutters['shutter'][2] == '{249, 255}', 'the circle, stated around row 256 and column 250, is at %r' % shutters['shutter'][2])
     expect(shutters['shutter'][3] == 200, 'the circle radius is %r' % shutters['shutter'][3])
     expect(not state(states, 'shutters-ignored')['shutter'][0], 'shutters were read when not asked for')
     expect(state(states, 'shutter-odd-polygon')['raised'] == 'NSRangeException', 'an odd polygon did not raise')
@@ -562,7 +590,7 @@ def check_expectations(states, geometry):
     expect(bits == [[16, 16], [8, 8], [16, 16]], 'BitsStored out of range is read as %r' % bits)
     expect(state(states, 'absurd-spacing')['spacing'][:3] == [hexf(1), hexf(1), hexf(1)], 'an absurd spacing stood')
     expect(state(states, 'negative-spacing')['spacing'][:3] == [hexf(0.25), hexf(0.5), hexf(2)], 'a negative spacing stood')
-    expect(state(states, 'cine')['cineRate'] == hexf(float.fromhex(hexf(1000.0 / 40))), 'the frame time vector gives %r'
+    expect(state(states, 'cine')['cineRate'] == hexf(single(1000.0 / 41)), 'the frame time vector gives %r'
            % state(states, 'cine')['cineRate'])
     expect(state(states, 'cine-rate')['cineRate'] == hexf(25), 'the cine rate is %r' % state(states, 'cine-rate')['cineRate'])
     size = state(states, 'database-size')

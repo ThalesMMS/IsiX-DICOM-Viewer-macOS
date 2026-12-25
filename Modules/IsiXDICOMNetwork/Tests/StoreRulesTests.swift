@@ -95,9 +95,62 @@ struct StoreRulesTests {
                                    networkSyntax: UID.jpeg2000Lossless) == .compress(warns: true))
     }
 
+    /// The pixels of a segmentation are segment numbers: a send in a lossy
+    /// syntax takes it uncompressed, and the images beside it as it was set to.
+    @Test func lossySendsLeaveSegmentNumbersAlone() {
+        let binary = "1.2.840.10008.5.1.4.1.1.66.4", labelMap = "1.2.840.10008.5.1.4.1.1.66.7", ct = "1.2.840.10008.5.1.4.1.1.2"
+        let uncompressed = StoreNetworkSyntax(transferSyntax: UID.explicitLittleEndian, quality: 0)
+        // Every setting of the Send sheet and of Locations.
+        for setting in 0...17 {
+            let network = StoreSendSyntax.network(forSetting: setting)
+            let lossy = [2, 3, 4, 6, 7, 8, 14, 15, 16].contains(setting)
+            #expect(LossyCompressionRules.isLossy(transferSyntax: network.transferSyntax) == lossy)
+            #expect(network.forFile(ofSOPClass: ct, in: UID.rleLossless) == network)
+            for segmentation in [binary, labelMap] {
+                #expect(network.forFile(ofSOPClass: segmentation, in: UID.rleLossless) == (lossy ? uncompressed : network))
+                #expect(network.forFile(ofSOPClass: segmentation, in: network.transferSyntax) == network)
+            }
+        }
+        #expect(!LossyCompressionRules.admitsLoss(sopClass: binary) && !LossyCompressionRules.admitsLoss(sopClass: labelMap))
+        #expect(LossyCompressionRules.admitsLoss(sopClass: ct))
+
+        // The label map in RLE is decompressed for the uncompressed context.
+        let native = TransferSyntaxTraits(native: true, encapsulated: false, pixelDataCompressed: false)
+        let compressed = TransferSyntaxTraits(native: false, encapsulated: true, pixelDataCompressed: true)
+        let network = StoreSendSyntax.network(forSetting: 14).forFile(ofSOPClass: labelMap, in: UID.rleLossless)
+        #expect(StoreConversion.of(fileSyntax: UID.rleLossless, file: compressed, accepted: native,
+                                   networkSyntax: network.transferSyntax) == .decompress)
+    }
+
     @Test func moveSubOperationsOfferJPEGUnlessTold() {
         #expect(MoveSubOperationSyntaxes.proposed(withoutJPEG: true).count == 5)
         #expect(MoveSubOperationSyntaxes.proposed(withoutJPEG: false).contains(UID.rleLossless))
+    }
+
+    @Test func aMoveProposesTheClassesOfItsInstancesBeforeTheList() {
+        let syntaxes = MoveSubOperationSyntaxes.proposed(withoutJPEG: false)
+        let labelMap = "1.2.840.10008.5.1.4.1.1.66.7", privateClass = "1.2.826.0.1.3680043.8.498.77", ct = "1.2.840.10008.5.1.4.1.1.2"
+        let video = StoragePresentationPlan.Video(sopClass: "1.2.840.10008.5.1.4.1.1.77.1.1.1", transferSyntax: "1.2.840.10008.1.2.4.102")
+        let list = [ct] + (0..<119).map { "1.2.3.\($0)" }
+        let contexts = MoveSubOperationPlan.contexts(transferSyntaxes: syntaxes, required: [ct, labelMap, "", ct, "NOT A UID", privateClass, video.sopClass],
+                                                     videos: [video, video], optional: list)
+        #expect(contexts.prefix(5).map(\.abstractSyntax) == [ct, labelMap, privateClass, video.sopClass, video.sopClass])
+        #expect(contexts.prefix(5).map(\.transferSyntaxes) == [syntaxes, syntaxes, syntaxes, syntaxes, [video.transferSyntax]])
+        #expect(contexts.map(\.identifier) == (0..<contexts.count).map { 2 * $0 + 1 })
+        #expect(contexts.count == 124)
+
+        // A study of CT alone is offered what the list alone offered it.
+        let plain = MoveSubOperationPlan.contexts(transferSyntaxes: syntaxes, required: [ct, ct], videos: [], optional: list)
+        #expect(plain.map(\.abstractSyntax) == list && plain.allSatisfy { $0.transferSyntaxes == syntaxes })
+    }
+
+    @Test func aMoveNeverProposesMoreThanAnAssociationHolds() {
+        let many = (0..<200).map { "1.2.4.\($0)" }
+        let video = StoragePresentationPlan.Video(sopClass: many[0], transferSyntax: "1.2.840.10008.1.2.4.102")
+        let full = MoveSubOperationPlan.contexts(transferSyntaxes: [UID.explicitLittleEndian], required: many, videos: [video], optional: ["1.2.5"])
+        #expect(full.map(\.abstractSyntax) == Array(many.prefix(128)) && full.last?.identifier == 255)
+        let withList = MoveSubOperationPlan.contexts(transferSyntaxes: [UID.explicitLittleEndian], required: [many[0]], videos: [video], optional: many)
+        #expect(withList.count == 128 && withList[1].transferSyntaxes == [video.transferSyntax])
     }
 
     @Test func tlsSettingsAreReadOnlyWhenEnabled() {
@@ -110,5 +163,14 @@ struct StoreRulesTests {
         ])
         #expect(on.enabled && on.authenticated && on.storedCertificateVerification == 1)
         #expect(on.cipherSuites == ["A"] && on.dhParameterFile == "/dh.pem")
+    }
+
+    @Test func aChoiceOfCipherSuitesIsReadAndSelectAllLeavesOutTheOneWithoutEncryption() {
+        let saved: [[String: Any]] = [["Supported": "YES", "Cipher": "B"], ["Supported": NSNumber(value: false), "Cipher": "C"],
+                                      ["Supported": NSNumber(value: true)], ["Supported": NSNumber(value: true), "Cipher": "A"]]
+        #expect(TLSNodeSettings.markedCipherSuites(in: saved + ["D"] as [Any]) == ["B", "A"])
+        #expect(TLSNodeSettings.markedCipherSuites(in: nil).isEmpty)
+        #expect(TLSNodeSettings.selectAllMarks("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"))
+        #expect(!TLSNodeSettings.selectAllMarks("TLS_RSA_WITH_NULL_SHA"))
     }
 }

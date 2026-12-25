@@ -6,8 +6,14 @@
 - -startAcceptingConnections waited for isAcceptingConnections, which the
   connection threads set only once they run: a second start before that made
   a second server, which replaced the arrays of the first and could not bind
-  its port. A start is now pending until a thread marks the portal; a start
-  after -stopAcceptingConnections still makes a server, as before.
+  its port. A start is now pending until a thread marks the portal.
+- -stopAcceptingConnections only marked the portal as stopped: the port, the
+  connections and the threads went on until the application quit, a start after
+  it could not open the port the application itself still had, and the timer
+  that deletes the expired accounts never came back. A stop now closes the port
+  and ends the threads, once the last connection has ended, without making the
+  caller wait; a start waits for the port on its own thread; and a change of the
+  port or of HTTPS closes the server and opens another with the new values.
 - Each connection thread kept its run loop running with a timer that targets
   -ignore:, which nothing implements. The timer has no target now, and the run
   loop still waits instead of spinning.
@@ -24,7 +30,9 @@ with stubs for the server and the application around them; the portal's lock
 helper is replaced by one that holds the connection threads until the test lets
 them go, so the window between a start and the threads is deterministic.
 Timer scheduling is intercepted to check each timer's selector against its
-target. The server never binds a socket and no mail code is compiled in.
+target. The server never binds a socket: a stand-in keeps the ports in use, and
+gives one up a moment after it is closed, as the system does. No mail code is
+compiled in.
 WebPortal+CAPI.m is compiled as it is against a stand-in WebPortal class.
 
 `<git revision>` as an optional argument reads the sources from that revision,
@@ -67,10 +75,12 @@ statics = between(portal, statics_start,
                   '\n\n', 'the class properties')
 finalize = between(portal, '    @objc(finalizeWebPortalClass)', '\n    }\n', 'finalizeWebPortalClass', True)
 default = between(portal, '    @objc(defaultWebPortal)', '\n    }\n', 'defaultWebPortal', True)
+worker = between(read('Horos/Sources/HTTPServerListener.swift'), 'final class HTTPServerWorker', '\n}\n', 'HTTPServerWorker', True)
 instance = between(portal, '    // MARK: Instance', '    // MARK: Sessions', 'the instance section')
 notifications = between(portal, '    // MARK: Notifications', '\n}\n', 'the notifications section')
 
 MAIN = r'''
+import CoreData
 import Foundation
 import ObjectiveC
 import Synchronization
@@ -106,7 +116,7 @@ final class ProcessGraph: Sendable { static let process = ProcessGraph() }
 struct ApplicationNetworkNotices {
     let processGraph: ProcessGraph
     static let process = ApplicationNetworkNotices(processGraph: ProcessGraph.process)
-    func listenBindFailed(service: String, port: Int, errno: Int32) {}
+    func listenBindFailed(service: String, port: Int, errno: Int32) { ports.withLock { $0.failures += 1 } }
 }
 enum ListenBindFailure { static let webPortalService = "web portal" }
 enum ActivityThread {
@@ -129,20 +139,40 @@ final class WebPortalDatabase: NSObject {
     init(path: String?) { self.path = path }
     var mainDatabase: Any? { nil }
     func privateQueueIndependentDatabase() -> Any? { nil }
+    var managedObjectContext: NSManagedObjectContext? { nil }
 }
+/// The default portal converts the passwords former versions kept; there are none here.
+enum WebPortalUser { static func convertFormerPasswords(in context: NSManagedObjectContext) {} }
 final class DicomDatabase: NSObject {
     class func `default`() -> DicomDatabase! { DicomDatabase() }
     var mainDatabase: Any? { nil }
     func privateQueueIndependentDatabase() -> Any? { nil }
+    let databaseWriterGate = DatabaseWriterGate()
+    var managedObjectContext: NSManagedObjectContext? { nil }
 }
+/// No rebuild replaces an index here.
+final class DatabaseWriterGate {
+    func isRetired(_ coordinator: NSPersistentStoreCoordinator?) -> Bool { false }
+}
+/// The images drawn for WADO; no request asks for one here.
+final class WADOImageCache {}
 /// The keys of the request databases; no connection runs here.
 final class WebPortalConnection: NSObject {
     static let threadDicomDatabaseKey = "WebPortalConnectionDicomDatabase"
     static let threadWebDatabaseKey = "WebPortalConnectionWebPortalDatabase"
 }
 
-/// The HTTP server, which binds nothing: its start fails as a port in use does.
+/// The ports in use, for a server that binds none.
+struct Ports {
+    var open: [UInt16: String] = [:]
+    /// The servers open, the most there were at once, and the starts that failed for good.
+    var serving = 0, most = 0, failures = 0
+}
+let ports = Mutex(Ports())
+/// A connection that takes its time to end holds the threads of its server.
+let connectionsOpen = Mutex(UInt32(0))
 var servers = 0
+WORKER
 enum HTTPServerListener {
     struct BindFailure: Error { let errnoCode: Int32 }
 }
@@ -152,18 +182,42 @@ enum WebServerIdentity {
 }
 final class WebPortalServer: NSObject {
     weak var portal: WebPortal!
-    // The portal configures its server through the setters of HTTPServer, the
-    // server's superclass; an earlier revision set these three properties.
     var type: String?
     var txtRecord: [String: String] = [:]
-    var port: UInt16 = 0
+    var number: UInt16 = 0
+    var isOpen = false
+    let runLoops = NSMutableArray()
+    let runLoopsLoad = NSMutableArray()
+    func withRunLoops(_ body: () -> Void) { webPortalSynchronized(runLoops, body) }
+    func port() -> UInt16 { number }
     func setType(_ value: String!) { type = value }
     func setTXTRecord(_ dict: [AnyHashable: Any]!) { txtRecord = dict as? [String: String] ?? [:] }
-    func setPort(_ value: UInt16) { port = value }
+    func setPort(_ value: UInt16) { number = value }
     var tlsIdentity: HTTPServerTLSIdentity?
+    func refreshCertificate() -> Bool { true }
     override init() { servers += 1 }
-    func start() throws { throw HTTPServerListener.BindFailure(errnoCode: 48) }
-    func stop() -> Bool { true }
+    func start() throws {
+        let (number, type) = (number, type ?? "")
+        let isFree = ports.withLock { ports -> Bool in
+            guard ports.open[number] == nil else { return false }
+            ports.open[number] = type
+            ports.serving += 1
+            ports.most = max(ports.most, ports.serving)
+            return true
+        }
+        guard isFree else { throw HTTPServerListener.BindFailure(errnoCode: EADDRINUSE) }
+        isOpen = true
+    }
+    func stop() -> Bool {
+        guard isOpen else { return true }
+        isOpen = false
+        ports.withLock { $0.serving -= 1 }
+        let number = number
+        // The port outlives its listener for a moment.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { ports.withLock { $0.open[number] = nil } }
+        return true
+    }
+    func numberOfHTTPConnections() -> UInt32 { connectionsOpen.withLock { $0 } }
 }
 
 final class WebPortal: NSObject {
@@ -177,10 +231,14 @@ NOTIFICATIONS
 /// What WebPortal+Email+Log gives the class; the mail is not compiled in.
 extension WebPortal {
     @objc(deleteTemporaryUsers:) func deleteTemporaryUsers(_ timer: Timer!) {}
+    // With the sessions, which are not compiled in.
+    @objc func accountsDidSave(_ notification: Notification) {}
     @objc func emailNotifications() {}
 SETTERS
     var timers: [Timer] { [temporaryUsersTimer, notificationsTimer].compactMap { $0 } }
-    /// Stops the timers, as -stopAcceptingConnections or a deallocation would.
+    /// The threads of the pool of the last server started.
+    var poolForTest: [Thread] { (httpThreads ?? []).compactMap { $0 as? Thread } }
+    /// Stops the timers, as a deallocation would.
     func stopTimersForTest() {
         temporaryUsersTimer?.invalidate(); temporaryUsersTimer = nil
         notificationsTimer?.invalidate(); notificationsTimer = nil
@@ -204,13 +262,20 @@ let recordingSchedule: @convention(block) (AnyClass, TimeInterval, AnyObject, Se
 method_setImplementation(scheduleMethod, imp_implementationWithBlock(recordingSchedule))
 
 func waitUntil(_ condition: () -> Bool) -> Bool {
-    for _ in 0..<500 { if condition() { return true }; Thread.sleep(forTimeInterval: 0.01) }
+    for _ in 0..<500 { if condition() { return true }; RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01)) }
     return condition()
+}
+/// The ports open, with the Bonjour type each server is published with.
+func openPorts() -> String {
+    ports.withLock { $0.open }.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", ")
 }
 
 // The database at the path given.
 WebPortal.setDefaultPath("/nonexistent/default/WebUsers.sql")
 let portal = WebPortal(databaseAtPath: "/nonexistent/other/WebUsers.sql", dicomDatabase: nil)
+portal.portNumber = 3333
+portal.notificationsInterval = 60
+portal.notificationsEnabled = true
 print("database: \(portal.database.path ?? "nil")")
 
 // Two starts before a connection thread runs, then the threads.
@@ -222,11 +287,45 @@ print("accepting: \(waitUntil { portal.isAcceptingConnections })")
 var made = servers
 portal.startAcceptingConnections()
 print("servers made by a start while accepting: \(servers - made)")
+print("port open: \(waitUntil { openPorts() == "3333 _http._tcp." })")
+_ = waitUntil { portal.poolForTest.count == 4 }
+
+// A stop, with a connection that ends only later.
+connectionsOpen.withLock { $0 = 1 }
+var pool = portal.poolForTest
+let asked = Date()
 portal.stopAcceptingConnections()
+print("the stop makes the caller wait: \(Date().timeIntervalSince(asked) > 0.2)")
+print("accepting after a stop: \(portal.isAcceptingConnections)")
+print("timers after a stop: \(portal.timers.count)")
+print("port closed by a stop: \(waitUntil { openPorts().isEmpty })")
+print("threads ended under a connection: \(pool.filter { $0.isFinished }.count)")
+connectionsOpen.withLock { $0 = 0 }
+print("threads ended by a stop: \(waitUntil { pool.count == 4 && pool.allSatisfy { $0.isFinished } })")
+portal.stopAcceptingConnections()
+
+// Another start in the same session, right after a stop too.
 made = servers
 portal.startAcceptingConnections()
 print("servers made by a start after a stop: \(servers - made)")
-_ = waitUntil { portal.isAcceptingConnections }
+print("port open again: \(waitUntil { portal.isAcceptingConnections && openPorts() == "3333 _http._tcp." })")
+print("timers after a start: \(portal.timers.filter { $0.isValid }.count)")
+_ = waitUntil { portal.poolForTest.count == 4 }
+pool = portal.poolForTest
+for _ in 0..<3 {
+    portal.stopAcceptingConnections()
+    portal.startAcceptingConnections()
+}
+print("former threads ended: \(waitUntil { pool.allSatisfy { $0.isFinished } })")
+print("port open after three more: \(waitUntil { portal.isAcceptingConnections && openPorts() == "3333 _http._tcp." })")
+
+// The port and HTTPS changed while the portal runs.
+portal.portNumber = 3334
+print("another port: \(waitUntil { portal.isAcceptingConnections && openPorts() == "3334 _http._tcp." })")
+portal.usesSSL = true
+print("https: \(waitUntil { portal.isAcceptingConnections && openPorts() == "3334 _https._tcp." })")
+print("ports that could not be opened: \(ports.withLock { $0.failures })")
+print("most servers open at once: \(ports.withLock { $0.most })")
 
 // The connection threads wait on their run loops; they do not spin.
 let cpu = clock()
@@ -265,7 +364,7 @@ SETTERS_HELD = """    static func setDefaultPath(_ path: String) { instances.wit
 SETTERS_LOCKED = """    static func setDefaultPath(_ path: String) { defaultWebPortalDatabasePath = path }
     static var defaultInstance: WebPortal? { defaultWebPortalInstance }"""
 MAIN = MAIN.replace('SETTERS', SETTERS_HELD if held else SETTERS_LOCKED)
-MAIN = (MAIN.replace('CAUGHT', caught).replace('STATICS', statics).replace('FINALIZE', finalize)
+MAIN = (MAIN.replace('CAUGHT', caught).replace('WORKER', worker).replace('STATICS', statics).replace('FINALIZE', finalize)
         .replace('DEFAULT', default).replace('INSTANCE', instance).replace('NOTIFICATIONS', notifications))
 
 HEADER = '''#import <Foundation/Foundation.h>
@@ -314,6 +413,8 @@ with tempfile.TemporaryDirectory(prefix='horos-portal-lifecycle-') as tmp:
     (p / 'main.swift').write_text(MAIN)
     build = subprocess.run(['xcrun', 'swiftc', '-module-name', 'Horos', '-import-objc-header', str(p / 'bridging.h'),
                             '-Xcc', '-I' + str(root / 'Horos/Sources'), str(p / 'main.swift'),
+                            # The token a template's forms are given, which the portal's section names.
+                            str(root / 'Modules/IsiXHTTPServer/Sources/PortalFormFields.swift'),
                             str(p / 'HorosObjCException.o'), '-o', str(p / 'lifecycle')], capture_output=True, text=True)
     if build.returncode != 0:
         print(build.stderr[-4000:])
@@ -347,7 +448,22 @@ checks = [
      'a second start before the connection threads ran made another server'),
     ('accepting', 'true', 'the connection threads never marked the portal as accepting'),
     ('servers made by a start while accepting', '0', 'a start while accepting made another server'),
+    ('port open', 'true', 'the server did not open its port'),
+    ('the stop makes the caller wait', 'false', 'a stop blocks the thread that asks for it'),
+    ('accepting after a stop', 'false', 'the portal still says it accepts connections after a stop'),
+    ('timers after a stop', '0', 'a stop left the timers of the portal running'),
+    ('port closed by a stop', 'true', 'a stop left the port open'),
+    ('threads ended under a connection', '0', 'a stop ended the threads of a connection still open'),
+    ('threads ended by a stop', 'true', 'a stop left the connection threads running'),
     ('servers made by a start after a stop', '1', 'a start after a stop no longer makes a server'),
+    ('port open again', 'true', 'a start after a stop did not open the port'),
+    ('timers after a start', '2', 'a start after a stop did not bring the timers back'),
+    ('former threads ended', 'true', 'the threads of a former server are still running'),
+    ('port open after three more', 'true', 'the port is not open after several stops and starts'),
+    ('another port', 'true', 'a change of the port did not move the server to it'),
+    ('https', 'true', 'a change to HTTPS did not reopen the server in HTTPS'),
+    ('ports that could not be opened', '0', 'a server could not open the port of the one before it'),
+    ('most servers open at once', '1', 'two servers of the portal were open at once'),
     ('timers running after finalize', '0', '+finalizeWebPortalClass left the portal\'s timers running'),
     ('default portal deallocated while referenced', 'false',
      '+finalizeWebPortalClass over-released the default portal: it was deallocated while the class referenced it'),
@@ -371,5 +487,6 @@ for failure in failures:
     print('FAIL:', failure)
 if failures:
     sys.exit(1)
-print('PASS: one server per start, the database at its path, no timer without a method, a finalization that '
-      'keeps the portal, and +initialize once')
+print('PASS: one server per start, a stop that closes it and ends its threads, a restart with the new port and '
+      'protocol, the database at its path, no timer without a method, a finalization that keeps the portal, and '
+      '+initialize once')

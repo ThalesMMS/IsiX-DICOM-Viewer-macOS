@@ -162,21 +162,25 @@ public final class RegisteredGIF: NSObject {
                               companionSeriesInstanceUID: uid, frames: [], loops: 0, refusal: why)
         }
         guard let companion = session.companion(uid) else {
-            return refuse("This viewer has no registered companion series to compare with.")
+            return refuse(NSLocalizedString("This viewer has no registered companion series to compare with.", comment: "Why a comparison GIF was not copied"))
         }
         guard companion.isAligned else {
-            return refuse("The companion series is not registered to this one; a blink of unregistered "
-                          + "series would show movement that is not the patient's.")
+            return refuse(NSLocalizedString("The companion series is not registered to this one; a blink of unregistered "
+                                            + "series would show movement that is not the patient's.", comment: "Why a comparison GIF was not copied"))
         }
-        guard !blendStops.isEmpty else { return refuse("The comparison has no frames.") }
+        guard session.isDrawnAligned(companion) else {
+            return refuse(NSLocalizedString("The points register these series, but the fused image does not show that registration: a blink would show movement that is not the patient's. Use Registration in the Fusion panel, fuse the resampled series, then copy the GIF.", comment: "Why a comparison GIF was not copied: “Registration” is the button of the Fusion panel"))
+        }
+        guard !blendStops.isEmpty else { return refuse(NSLocalizedString("The comparison has no frames.", comment: "Why a comparison GIF was not copied")) }
         guard blendStops.count <= maximumFrames else {
-            return refuse("A comparison of \(blendStops.count) frames is longer than the \(maximumFrames) allowed.")
+            return refuse(String(format: NSLocalizedString("A comparison of %ld frames is longer than the %ld allowed.", comment: "Why a comparison GIF was not copied"),
+                                 blendStops.count, maximumFrames))
         }
         guard blendStops.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }) else {
-            return refuse("A blend must be between 0 and 1.")
+            return refuse(NSLocalizedString("A blend must be between 0 and 1.", comment: "Why a comparison GIF was not copied"))
         }
         guard delaySeconds.isFinite, delaySeconds >= minimumDelaySeconds, delaySeconds <= maximumDelaySeconds else {
-            return refuse(String(format: "A frame must last between %.2f s and %.0f s.",
+            return refuse(String(format: NSLocalizedString("A frame must last between %.2f s and %.0f s.", comment: "Why a comparison GIF was not copied"),
                                  minimumDelaySeconds, maximumDelaySeconds))
         }
         let frames = blendStops.map {
@@ -192,34 +196,44 @@ public final class RegisteredGIF: NSObject {
     @objc(refusalForApplyingPlan:toSession:)
     public static func refusalForApplying(_ plan: RegisteredGIFPlan, to session: RegistrationSession) -> String {
         if plan.sessionKey != sessionKey(session) {
-            return "These captures belong to another comparison."
+            return NSLocalizedString("These captures belong to another comparison.", comment: "Why a comparison GIF was not copied")
         }
         if plan.registrationKey != registrationKey(session, companion: plan.companionSeriesInstanceUID) {
-            return "The registration changed while the comparison was being captured; nothing was copied."
+            return NSLocalizedString("The registration changed while the comparison was being captured; nothing was copied.", comment: "Why a comparison GIF was not copied")
         }
         return ""
     }
 
     // MARK: - The captures
 
+    private static var uncapturedFrame: String {
+        NSLocalizedString("A frame of the comparison could not be captured.", comment: "Why a comparison GIF was not copied")
+    }
+    private static var unwrittenAnimation: String {
+        NSLocalizedString("The animation could not be written.", comment: "Why a comparison GIF was not copied")
+    }
+
     /// What the images must be before they can be one animation.
     @objc(refusalForImages:plan:)
     public static func refusalForImages(_ images: [NSImage], plan: RegisteredGIFPlan) -> String {
         if !plan.refusal.isEmpty { return plan.refusal }
         guard images.count == plan.frameCount else {
-            return "The comparison captured \(images.count) of \(plan.frameCount) frames; nothing was copied."
+            return String(format: NSLocalizedString("The comparison captured %ld of %ld frames; nothing was copied.", comment: "Why a comparison GIF was not copied"),
+                          images.count, plan.frameCount)
         }
         var size: (Int, Int)?
         for image in images {
-            guard let bitmap = cgImage(image) else { return "A frame of the comparison could not be captured." }
+            guard let bitmap = cgImage(image) else { return uncapturedFrame }
             let current = (bitmap.width, bitmap.height)
-            if current.0 <= 0 || current.1 <= 0 { return "A frame of the comparison is empty." }
+            if current.0 <= 0 || current.1 <= 0 { return NSLocalizedString("A frame of the comparison is empty.", comment: "Why a comparison GIF was not copied") }
             if current.0 > maximumPixels || current.1 > maximumPixels {
-                return "A frame of \(current.0)×\(current.1) is larger than the \(maximumPixels) pixels allowed."
+                return String(format: NSLocalizedString("A frame of %ld×%ld is larger than the %ld pixels allowed.", comment: "Why a comparison GIF was not copied"),
+                              current.0, current.1, maximumPixels)
             }
             if let first = size, first != current {
-                return "The frames do not share one size (\(first.0)×\(first.1) and \(current.0)×\(current.1)); "
-                     + "a comparison must not change size between frames."
+                return String(format: NSLocalizedString("The frames do not share one size (%ld×%ld and %ld×%ld); "
+                                                        + "a comparison must not change size between frames.", comment: "Why a comparison GIF was not copied"),
+                              first.0, first.1, current.0, current.1)
             }
             size = current
         }
@@ -234,12 +248,12 @@ public final class RegisteredGIF: NSObject {
         if !refusal.isEmpty { return RegisteredGIFResult(data: nil, refusal: refusal) }
         let bitmaps = images.compactMap { cgImage($0) }
         guard bitmaps.count == images.count else {
-            return RegisteredGIFResult(data: nil, refusal: "A frame of the comparison could not be captured.")
+            return RegisteredGIFResult(data: nil, refusal: uncapturedFrame)
         }
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(output, UTType.gif.identifier as CFString,
                                                                  bitmaps.count, nil) else {
-            return RegisteredGIFResult(data: nil, refusal: "The animation could not be written.")
+            return RegisteredGIFResult(data: nil, refusal: unwrittenAnimation)
         }
         CGImageDestinationSetProperties(destination, [
             kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: plan.loops],
@@ -254,7 +268,7 @@ public final class RegisteredGIF: NSObject {
             ] as CFDictionary)
         }
         guard CGImageDestinationFinalize(destination) else {
-            return RegisteredGIFResult(data: nil, refusal: "The animation could not be written.")
+            return RegisteredGIFResult(data: nil, refusal: unwrittenAnimation)
         }
         return RegisteredGIFResult(data: output as Data, refusal: "",
                                    width: bitmaps[0].width, height: bitmaps[0].height,

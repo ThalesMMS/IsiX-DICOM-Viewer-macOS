@@ -79,22 +79,57 @@ public struct ImageConvolution {
     }
 
     /// The filtered colour image (ARGB, alpha left as it is), in a new buffer
-    /// the caller frees. The weights are whole numbers here, and the sum a
-    /// whole divisor.
+    /// the caller frees. Use the integer convolution only when it can represent
+    /// every coefficient and the divisor exactly.
     public func filtered(argb pixels: UnsafeRawPointer, width: Int, height: Int) -> UnsafeMutableRawPointer? {
-        guard let result = malloc(height &* width &* 4) else { return nil }
+        guard width > 0, height > 0, (1...5).contains(size), size.isMultiple(of: 2) == false,
+              weights.count >= size * size, normalization.isFinite,
+              weights.prefix(size * size).allSatisfy(\.isFinite),
+              let result = malloc(height * width * 4) else { return nil }
+        let whole = weights.prefix(size * size).compactMap(Int16.init(exactly:))
+        guard whole.count == size * size, let divisor = Int32(exactly: normalization) else {
+            filterColour(pixels, into: result, width: width, height: height)
+            return result
+        }
         var source = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: pixels), height: vImagePixelCount(height),
                                    width: vImagePixelCount(width), rowBytes: width * MemoryLayout<Float>.size)
         var destination = vImage_Buffer(data: result, height: vImagePixelCount(height),
                                          width: vImagePixelCount(width), rowBytes: width * MemoryLayout<Float>.size)
-        var whole = [Int16](repeating: 0, count: 25)
-        for index in 0..<(size * size) { whole[index] = Int16(truncatingIfNeeded: ImageWindow.cInt(weights[index])) }
-        let divisor = ImageWindow.cInt(normalization)
         let error = whole.withUnsafeBufferPointer {
             vImageConvolve_ARGB8888(&source, &destination, nil, 0, 0, $0.baseAddress!, UInt32(size), UInt32(size), divisor, nil,
                                     vImage_Flags(kvImageDoNotTile + kvImageLeaveAlphaUnchanged + kvImageEdgeExtend))
         }
-        if error != 0 { NSLog("Error applyConvolutionOnImage = %d", Int32(truncatingIfNeeded: error)) }
+        guard error == kvImageNoError else {
+            free(result)
+            NSLog("Error applyConvolutionOnImage = %d", Int32(truncatingIfNeeded: error))
+            return nil
+        }
         return result
+    }
+
+    /// Accumulate in row order, divide once and round half up at the byte
+    /// boundary. This keeps the integer filter's rounding for equivalent
+    /// fractional kernels without allocating two full float images per slice.
+    private func filterColour(_ source: UnsafeRawPointer, into destination: UnsafeMutableRawPointer, width: Int, height: Int) {
+        let taps = (0..<(size * size)).filter { weights[$0] != 0 }.map {
+            (dx: $0 % size - size / 2, dy: $0 / size - size / 2, weight: weights[$0])
+        }
+        let divisor = normalization == 0 ? 1 : normalization
+        for y in 0..<height {
+            for x in 0..<width {
+                var sum = SIMD4<Float>.zero
+                for tap in taps {
+                    let sx = min(max(x + tap.dx, 0), width - 1)
+                    let sy = min(max(y + tap.dy, 0), height - 1)
+                    let pixel = source.loadUnaligned(fromByteOffset: (sy * width + sx) * 4, as: SIMD4<UInt8>.self)
+                    sum += SIMD4<Float>(pixel) * tap.weight
+                }
+                let offset = (y * width + x) * 4
+                let rounded = (sum / divisor).rounded(.toNearestOrAwayFromZero)
+                var pixel = SIMD4<UInt8>(rounded.clamped(lowerBound: .zero, upperBound: .init(repeating: 255)))
+                pixel.x = source.load(fromByteOffset: offset, as: UInt8.self)
+                destination.storeBytes(of: pixel, toByteOffset: offset, as: SIMD4<UInt8>.self)
+            }
+        }
     }
 }

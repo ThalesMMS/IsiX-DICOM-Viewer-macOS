@@ -47,6 +47,8 @@ public enum ListenerPreferences {
     /// The TLS listener: on or off, its AE title and its port.
     public static let tlsListener = PreferenceKey<Bool>("STORESCPTLS")
     public static let tlsAETitle = PreferenceKey<String?>("TLSStoreSCPAETITLE")
+    /// "Same as Listener": the TLS listener's title is the plain listener's, AETITLE.
+    public static let tlsUsesSameAETitle = PreferenceKey<Bool>("TLSUseSameAETITLE")
     public static let tlsPort = PreferenceKey<String?>("TLSStoreSCPAEPORT")
     /// The listener answers to this computer's host name rather than to AETITLE.
     public static let usesHostNameForAETitle = PreferenceKey<Bool>("UseHostNameForAETitle")

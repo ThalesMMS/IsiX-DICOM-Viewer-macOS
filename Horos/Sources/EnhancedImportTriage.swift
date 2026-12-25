@@ -112,40 +112,8 @@ public final class EnhancedImportTriage: NSObject {
 
     @objc(detectDICOMAtPath:)
     public static func detectDICOM(atPath path: String) -> Bool {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else {
-            return false
-        }
-        return hasDICOMPreamble(data)
+        DICOMTriageReader(path: path)?.hasPreamble == true
     }
-
-    /// Storage classes that carry no picture of their own and are stored as
-    /// such: encapsulated PDF/CDA, presentation states, radiotherapy, waveforms.
-    static let nonPixelStorageClasses: [String] = [
-        "1.2.840.10008.5.1.4.1.1.104.",   // encapsulated PDF, CDA
-        "1.2.840.10008.5.1.4.1.1.11.",    // presentation states
-        "1.2.840.10008.5.1.4.1.1.481.",   // radiotherapy
-        "1.2.840.10008.5.1.4.1.1.9.",     // waveforms
-    ]
-
-    /// Classes without a picture whose UIDs are no prefix: raw data and the spatial registration
-    /// family, which a CT processed on a vendor post-processing workstation carries beside its
-    /// slices. Matched exactly, so a segmentation (…66.4, …66.7), which has pixels, is judged
-    /// by its frames (segmentationStorage).
-    static let nonPixelStorageExact: Set<String> = [
-        "1.2.840.10008.5.1.4.1.1.66",     // raw data
-        "1.2.840.10008.5.1.4.1.1.66.1",   // spatial registration
-        "1.2.840.10008.5.1.4.1.1.66.2",   // spatial fiducials
-        "1.2.840.10008.5.1.4.1.1.66.3",   // deformable spatial registration
-    ]
-
-    /// Segmentation Storage and Label Map Segmentation Storage. Their frames
-    /// are labels laid over the series they reference, not pictures: a
-    /// BINARY one has one bit per pixel, which no image of the pixel stack
-    /// has, and is kept for what it is. A frame without a size is still refused.
-    static let segmentationStorage: Set<String> = [
-        "1.2.840.10008.5.1.4.1.1.66.4",   // segmentation
-        "1.2.840.10008.5.1.4.1.1.66.7",   // label map segmentation
-    ]
 
     /// A Part 10 file in Deflated Explicit VR Little Endian. Neither this gate
     /// nor GDCM's scanner reads its dataset, and it used to be called "not
@@ -164,7 +132,7 @@ public final class EnhancedImportTriage: NSObject {
 
     /// The assessment of a file another triage may also be reading.
     static func assess(_ file: DICOMTriageFile) -> EnhancedImportAssessment {
-        guard let data = file.data, hasDICOMPreamble(data), let parsed = file.parsed else {
+        guard let parsed = file.parsed else {
             if file.isDeflated {
                 // DICOM, but not readable here until it is inflated.
                 let text = "is deflated, and is indexed once the decompression helper has inflated it"
@@ -204,11 +172,13 @@ public final class EnhancedImportTriage: NSObject {
             samples, photometricInterpretation: parsed.string(group: 0x0028, element: 0x0004))
         var expected = 1
         var sizeOverflow = false
-        for factor in [rows, columns, frames, bitsAllocated / 8, storedSamples] {
+        // Pixels of one bit are packed eight to a byte, across the frames too.
+        for factor in [rows, columns, frames, bitsAllocated == 1 ? 1 : bitsAllocated / 8, storedSamples] {
             let product = expected.multipliedReportingOverflow(by: factor)
             if product.overflow { sizeOverflow = true; expected = 0; break }
             expected = product.partialValue
         }
+        if bitsAllocated == 1 { expected = OneBitPixels.byteCount(expected) }
         let shared = parsed.contains(group: 0x5200, element: 0x9229)
         let perFrame = parsed.contains(group: 0x5200, element: 0x9230)
         let enhanced = shared || enhancedSOPClasses.contains(sop ?? "")
@@ -217,27 +187,31 @@ public final class EnhancedImportTriage: NSObject {
         var reasons: [String] = []
         var error: String?
 
-        let structuredReport = sop?.hasPrefix("1.2.840.10008.5.1.4.1.1.88.") == true
-        // Objects the application keeps without a pixel thumbnail: SR, encapsulated
-        // PDF, presentation states, radiotherapy, waveforms, raw data and spatial
-        // registrations. The DICOM reader accepts them; refusing them here for having
-        // no image size kept a valid encapsulated PDF out of the database, and
-        // sent a retrieved study's raw data to NOT READABLE on every retrieve.
-        let nonPixelStorage = structuredReport || Self.nonPixelStorageClasses.contains { sop?.hasPrefix($0) == true }
-            || Self.nonPixelStorageExact.contains(sop ?? "")
-        if nonPixelStorage && !parsed.hasPixelData {
+        if parsed.isStoredWithoutImage {
             // Persisted and queried without pretending to have a thumbnail.
         } else if rows < 1 || columns < 1 {
             let text = "image size is \(rows) by \(columns), which the thumbnail stack cannot load"
             reasons.append(text)
             error = text
-        } else if WrappedImageFragments.carriesImageFile(data, parsed, width: columns, height: rows) {
+        } else if WrappedImageFragments.carriesImageFile(file, parsed, width: columns, height: rows) {
             // An image file wrapped under a private transfer syntax is drawn by
             // ImageIO whatever its BitsAllocated says: a PACS's 1-bit G4 TIFF
             // scans were refused here.
-        } else if bitsAllocated == 1 && Self.segmentationStorage.contains(sop ?? "") {
+        } else if file.readFailed {
+            let text = "could not read the encapsulated image"
+            reasons.append(text)
+            error = text
+        } else if bitsAllocated == 1 && DICOMTriageMetadata.segmentationStorage.contains(sop ?? "") {
             // Labels of a BINARY segmentation, eight to a byte.
-        } else if bitsAllocated != 8 && bitsAllocated != 16 && bitsAllocated != 32 {
+        } else if let bits = parsed.floatingPixelBits {
+            if let text = DICOMImportRules.floatingPixelDataProblem(
+                columns: columns, rows: rows, frames: frames, samples: samples, allocated: bitsAllocated, bits: bits,
+                photometry: parsed.string(group: 0x0028, element: 0x0004), length: UInt(pixelBytes),
+                complete: parsed.completeFloatingPixels) {
+                reasons.append(text)
+                error = text
+            }
+        } else if bitsAllocated != 8 && bitsAllocated != 16 && bitsAllocated != 32 && !parsed.hasDrawnOneBitPixels {
             let text = "BitsAllocated is \(bitsAllocated), which the pixel stack cannot load"
             reasons.append(text)
             error = text
@@ -264,11 +238,6 @@ public final class EnhancedImportTriage: NSObject {
             transferSyntaxUID: parsed.string(group: 0x0002, element: 0x0010),
             recordedError: error, incompatibilityReasons: reasons,
             thumbnailCompatible: thumbnailOK, mayMergeIntoIncoming: thumbnailOK)
-    }
-
-    private static func hasDICOMPreamble(_ data: Data) -> Bool {
-        guard data.count >= 132 else { return false }
-        return data[128..<132].elementsEqual("DICM".utf8)
     }
 
 }

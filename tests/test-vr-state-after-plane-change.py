@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A VR window opened on a series keeps its 3D state after its 2D viewer changes plane; so does the endoscopy window.
 
-The VR (or MIP) window writes its state when it goes (the camera and its
+The VR (or MIP) window writes its state when it closes (the camera and its
 clipping range, the shading, the window level, the colour and opacity tables,
 the 16-bit CLUT curves) and reads it when it opens, in
 VRMIP-<mode>-<the first file's unique name>; the endoscopy window does the
@@ -121,8 +121,9 @@ controller = read_controller()
 state_file = method(controller, '    final func stateFile(in path: String) -> String? {')
 if '(fileListStorage?.firstObject as AnyObject?)?.value(forKey: "uniqueFilename")' not in state_file:
     failures.append('premise: the state is named by the window\'s own first file, which a change of plane does not change')
-if not re.search(r'isolated deinit \{.*?save3DState\(\)', controller, re.S):
-    failures.append('premise: the window writes its state when it goes')
+if 'saveStateAsWindowCloses()' not in method(controller, '    public override func windowWillClose(') or \
+        'save3DState()' not in method(controller, '    final func saveStateAsWindowCloses() {'):
+    failures.append('premise: the window writes its state when it closes')
 
 # The state is read once the window recorded what it opened on.
 launcher = read('Horos/Sources/ThreeDViewerLauncher.swift')
@@ -193,7 +194,7 @@ if not rule:
 save = method(controller, '    public func save3DState() {')
 if not re.search(r'public func save3DState\(\) \{\s*guard horosStateIsSeries\(\) else \{\s*return\s*\}', save) or \
         not re.search(r'\n {8}dict\.write\(toFile:\s*str,\s*atomically:\s*true\)', save) or \
-        not leaves_only_through(save, {'horosStateIsSeries()', 'let str = stateFile(in: path)',
+        not leaves_only_through(save, {'horosStateIsSeries()', 'let path = horosStatesFolder', 'let str = stateFile(in: path)',
                                        'let dict = vrView?.get3DStateDictionary()'}):
     failures.append('-save3DState: writes the state when the window holds the series, whatever its 2D viewer shows now')
 apply = method(controller, '    private func applySavedState() {')

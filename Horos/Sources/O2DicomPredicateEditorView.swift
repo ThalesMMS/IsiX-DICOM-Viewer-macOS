@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXDatabase
 import IsiXDICOMDataset
 import IsiXDICOMFile
 
@@ -233,7 +234,9 @@ private func codeStrings(for tag: DICOMAttributeTag?) -> NSDictionary? {
 }
 
 /// The first date of "KeyPath BETWEEN {date, date}", which the "is" row of a
-/// DA or DT tag writes; nil for any other comparison.
+/// DA or DT tag writes; nil for any other comparison. The second is not read:
+/// a former version wrote one before the first for the last day of a month,
+/// and the row writes the day's own end.
 private func isDateValue(of predicate: NSComparisonPredicate) -> NSDate? {
     guard predicate.predicateOperatorType == .between,
           let collection = predicate.collection() as? [NSExpression], collection.count == 2,
@@ -1162,6 +1165,14 @@ public final class O2DicomPredicateEditorView: NSView, NSMenuDelegate, NSTextFie
 
     // MARK: Predicate
 
+    /// Whether the row of a tag of this value representation has a text.
+    private static func isText(_ vr: UInt) -> Bool {
+        [VR.SH, VR.LO, VR.ST, VR.LT, VR.UT, VR.AE, VR.PN, VR.UI, VR.AS].contains(vr)
+    }
+
+    /// The operators of the row on a text.
+    private static let textOperators = [NSComparisonPredicate.Operator.contains, .beginsWith, .endsWith, .equalTo, .notEqualTo].map { Int($0.rawValue) }
+
     @objc(matchForPredicate:)
     public func match(for p: NSPredicate!) -> Double {
         if objcIsKind(p, of: NSComparisonPredicate.self) {
@@ -1188,6 +1199,14 @@ public final class O2DicomPredicateEditorView: NSView, NSMenuDelegate, NSTextFie
             if let match = match {
                 return match
             }
+        }
+
+        if let p, StudyListPredicate.modalityCode(of: p) != nil {
+            return 1 // modality is, as makePredicate() writes it
+        }
+
+        if let p, let key = StudyListPredicate.blankKey(of: p), Self.isText(Self.valueRepresentation(fromVR: tag(withKeyPath: key)?.vr)) {
+            return 1 // a blank text, as makePredicate() writes it
         }
 
         if objcIsKind(p, of: NSPredicate.self) && p.predicateFormat == "TRUEPREDICATE" {
@@ -1308,7 +1327,6 @@ public final class O2DicomPredicateEditorView: NSView, NSMenuDelegate, NSTextFie
         let sp0 = objcObjectAtIndex(subpredicates, at: 0)
         let sp1 = objcObjectAtIndex(subpredicates, at: 1)
 
-        let notEqualTo = Int(NSComparisonPredicate.Operator.notEqualTo.rawValue)
         let lessThanOrEqualTo = Int(NSComparisonPredicate.Operator.lessThanOrEqualTo.rawValue)
         let greaterThanOrEqualTo = Int(NSComparisonPredicate.Operator.greaterThanOrEqualTo.rawValue)
 
@@ -1328,10 +1346,12 @@ public final class O2DicomPredicateEditorView: NSView, NSMenuDelegate, NSTextFie
             return 1
         }
 
-        // match "LT_KeyPath != '' AND LT_KeyPath != nil"
-        if (vr == VR.SH || vr == VR.LO || vr == VR.ST || vr == VR.LT || vr == VR.UT || vr == VR.AE || vr == VR.PN || vr == VR.UI) &&
+        // match "LT_KeyPath != '' AND LT_KeyPath != nil", a text that is not
+        // blank, and the same pair of another operator, which a former version
+        // wrote for a blank text: "== '' AND == nil", which no study meets
+        if Self.isText(vr) &&
             subpredicates.count == 2 &&
-            objcPredicateOperatorType(sp0) == notEqualTo && objcPredicateOperatorType(sp1) == notEqualTo &&
+            Self.textOperators.contains(objcPredicateOperatorType(sp0)) && objcPredicateOperatorType(sp1) == objcPredicateOperatorType(sp0) &&
             objcIsEqualToString(objcConstantValue(sp0), "") && objcConstantValue(sp1) == nil {
             return 1
         }
@@ -1357,7 +1377,18 @@ public final class O2DicomPredicateEditorView: NSView, NSMenuDelegate, NSTextFie
             return
         }
 
-        let notEqualTo = Int(NSComparisonPredicate.Operator.notEqualTo.rawValue)
+        if let p = p as? NSPredicate, let code = StudyListPredicate.modalityCode(of: p) {
+            attributeTag = tag(withKeyPath: "modality")
+            showCode(code)
+            return
+        }
+        if let p = p as? NSPredicate, let key = StudyListPredicate.blankKey(of: p) {
+            attributeTag = tag(withKeyPath: key)
+            operatorTag = Int(NSComparisonPredicate.Operator.equalTo.rawValue)
+            stringValue = ""
+            return
+        }
+
         let lessThanOrEqualTo = Int(NSComparisonPredicate.Operator.lessThanOrEqualTo.rawValue)
         let greaterThanOrEqualTo = Int(NSComparisonPredicate.Operator.greaterThanOrEqualTo.rawValue)
         let between = Int(NSComparisonPredicate.Operator.between.rawValue)
@@ -1428,16 +1459,7 @@ public final class O2DicomPredicateEditorView: NSView, NSMenuDelegate, NSTextFie
                 dateValue = unchecked(predicate.constantValue(), as: NSDate.self)
 
             case VR.CS:
-                let value = predicate.constantValue()
-                codeStringTag = self.tag(forCodeString: value)
-                if codeStringTag > (codeStrings(for: tag)?.count ?? 0) {
-                    // A code outside the list is the user-defined item's
-                    // value, kept as it was stored: formerly a string became
-                    // nil and a number the tag's empty string.
-                    stringValue = unchecked(value, as: NSString.self)
-                } else if objcIsKind(value, of: NSString.self) {
-                    stringValue = nil
-                }
+                showCode(predicate.constantValue())
 
             default:
                 break
@@ -1471,13 +1493,31 @@ public final class O2DicomPredicateEditorView: NSView, NSMenuDelegate, NSTextFie
                 operatorTag = O2DayBeforeYesterday
             }
 
-            // match "LT_KeyPath != '' AND LT_KeyPath != nil"
-            if (vr == VR.SH || vr == VR.LO || vr == VR.ST || vr == VR.LT || vr == VR.UT || vr == VR.AE || vr == VR.PN || vr == VR.UI) &&
-                objcPredicateOperatorType(sp0) == notEqualTo && objcPredicateOperatorType(sp1) == notEqualTo &&
+            // match "LT_KeyPath != '' AND LT_KeyPath != nil", or the pair of another operator
+            if Self.isText(vr) &&
+                subpredicates.count == 2 &&
+                Self.textOperators.contains(objcPredicateOperatorType(sp0)) && objcPredicateOperatorType(sp1) == objcPredicateOperatorType(sp0) &&
                 objcIsEqualToString(objcConstantValue(sp0), "") && objcConstantValue(sp1) == nil {
-                operatorTag = notEqualTo
+                operatorTag = objcPredicateOperatorType(sp0)
                 stringValue = ""
             }
+        }
+    }
+
+    /// Shows `value` as the code of the row's CS tag.
+    private func showCode(_ value: Any?) {
+        var value = value
+        if attributeTag?.name == "stateText", let state = StudyListPredicate.studyState(value) {
+            value = NSNumber(value: state) // the list has numbers; the row stored the digits typed as text
+        }
+        codeStringTag = self.tag(forCodeString: value)
+        if codeStringTag > (codeStrings(for: attributeTag)?.count ?? 0) {
+            // A code outside the list is the user-defined item's value, kept
+            // as it was stored: formerly a string became nil and a number the
+            // tag's empty string.
+            stringValue = unchecked(value, as: NSString.self)
+        } else if objcIsKind(value, of: NSString.self) {
+            stringValue = nil
         }
     }
 
@@ -1492,6 +1532,7 @@ public final class O2DicomPredicateEditorView: NSView, NSMenuDelegate, NSTextFie
         let tagNameExpression = keyPathExpression(tag?.name)
 
         let equalTo = Int(NSComparisonPredicate.Operator.equalTo.rawValue)
+        let notEqualTo = Int(NSComparisonPredicate.Operator.notEqualTo.rawValue)
         let lessThanOrEqualTo = Int(NSComparisonPredicate.Operator.lessThanOrEqualTo.rawValue)
         let greaterThanOrEqualTo = Int(NSComparisonPredicate.Operator.greaterThanOrEqualTo.rawValue)
         let between = Int(NSComparisonPredicate.Operator.between.rawValue)
@@ -1503,10 +1544,19 @@ public final class O2DicomPredicateEditorView: NSView, NSMenuDelegate, NSTextFie
              VR.UI, VR.AS:
             if (stringValue?.length ?? 0) != 0 {
                 return comparison(tagNameExpression, NSExpression(forConstantValue: stringValue), operatorTag, .caseInsensitive)
-            } else {
+            }
+            // A blank text: "is" keeps the studies without one, "is not" those
+            // with one. The other operators have nothing to look for, and the
+            // row, not filled in yet, leaves the studies as they are.
+            switch operatorTag {
+            case equalTo:
+                if let name = tag?.name { return StudyListPredicate.blank(name) }
+            case notEqualTo:
                 return NSCompoundPredicate(andPredicateWithSubpredicates: [
                     comparison(tagNameExpression, NSExpression(forConstantValue: ""), operatorTag, .caseInsensitive),
                     comparison(tagNameExpression, NSExpression(forConstantValue: nil), operatorTag, .caseInsensitive)])
+            default:
+                break
             }
 
         case VR.DS, VR.IS:
@@ -1533,9 +1583,7 @@ public final class O2DicomPredicateEditorView: NSView, NSMenuDelegate, NSTextFie
                 // reference date when adding the day, as before.
                 let dc: NSDateComponents? = dateValue.map { calendar.components([.era, .year, .month, .day], from: $0 as Date) as NSDateComponents }
                 let from = dc.flatMap { calendar.date(from: $0 as DateComponents) }
-                let day = NSDateComponents()
-                day.day = 1
-                let to = calendar.date(byAdding: day as DateComponents, to: from ?? Date(timeIntervalSinceReferenceDate: 0), options: .wrapComponents)
+                let to = StudyListPredicate.endOfDay(startingAt: from ?? Date(timeIntervalSinceReferenceDate: 0))
                 return comparison(tagNameExpression, NSExpression(forAggregate: [NSExpression(forConstantValue: from), NSExpression(forConstantValue: to)]), between, []) // TODO: is this coredata compatible?
             default:
                 break
@@ -1550,7 +1598,18 @@ public final class O2DicomPredicateEditorView: NSView, NSMenuDelegate, NSTextFie
             }
 
         case VR.CS:
-            return comparison(tagNameExpression, NSExpression(forConstantValue: codeString(forTag: codeStringTag)), contains /* NSEqualToPredicateOperatorType */, [])
+            let code: Any? = codeString(forTag: codeStringTag)
+            switch tag?.name {
+            case "modality": // one code of the study's list, not a part of another code, as OCT has CT
+                let text = code.map { String(describing: $0) } ?? ""
+                if !text.isEmpty { return StudyListPredicate.modality(text, insensitive: true) }
+            case "stateText": // a number in the database, not a text
+                if let state = StudyListPredicate.studyState(code) {
+                    return comparison(tagNameExpression, NSExpression(forConstantValue: NSNumber(value: state)), equalTo, [])
+                }
+            default:
+                return comparison(tagNameExpression, NSExpression(forConstantValue: code), contains /* NSEqualToPredicateOperatorType */, [])
+            }
 
         default:
             break

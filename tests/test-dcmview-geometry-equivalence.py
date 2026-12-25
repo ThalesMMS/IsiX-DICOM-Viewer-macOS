@@ -310,6 +310,8 @@ with tempfile.TemporaryDirectory() as temporary:
         sys.exit('FAIL: the reference does not compile:\n' + built.stderr[-3000:])
     (folder / 'main.swift').write_text(MAIN)
     sources = sorted(str(p) for p in MODULE.glob('*.swift'))
+    # The turn of a pan with its image is that of the points of the plane.
+    sources.append(str(ROOT / 'Modules/IsiXImaging/Sources/Geometry/ImagePlaneCoordinates.swift'))
     built = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-Onone', '-import-objc-header', str(folder / 'Ref.h'),
                             str(folder / 'main.swift'), *sources, str(folder / 'Ref.o'), '-framework', 'Cocoa',
                             '-o', str(folder / 'harness')], capture_output=True, text=True)

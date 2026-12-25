@@ -71,6 +71,22 @@ public final class BrowserMatrix: NSMatrix, NSDraggingSource {
         return true
     }
 
+    public override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let pitch = cellSize.height + intercellSpacing.height
+        guard pitch > 0, numberOfRows > 0 else { return }
+        let first = max(0, Int((dirtyRect.minY - bounds.minY) / pitch))
+        let end = min(numberOfRows, Int((dirtyRect.maxY - bounds.minY) / pitch) + 1)
+        guard first < end else { return }
+        for row in first..<end {
+            for column in 0..<numberOfColumns {
+                if let button = cell(atRow: row, column: column) as? NSButtonCell {
+                    MRThumbnailLabels.draw(button, in: cellFrame(atRow: row, column: column), flipped: isFlipped)
+                }
+            }
+        }
+    }
+
     public override func selectedCell() -> NSCell? {
         let s = super.selectedCell()
 
@@ -95,19 +111,21 @@ public final class BrowserMatrix: NSMatrix, NSDraggingSource {
         var row = 0, column = 0
 
         if self.getRow(&row, column: &column, for: self.convert(theEvent.locationInWindow, from: nil)) {
-            if theEvent.modifierFlags.contains(.shift) {
-                let start = (self.cells as NSArray).index(of: (self.selectedCells as NSArray).object(at: 0))
+            // With no thumbnail selected, as after a click on an empty place, there is nothing to extend.
+            // The range is highlighted: without that, the matrix takes it out of the selection.
+            if theEvent.modifierFlags.contains(.shift), let first = self.selectedCells.first {
+                let start = (self.cells as NSArray).index(of: first)
                 let end = (self.cells as NSArray).index(of: self.cell(atRow: row, column: column) as Any)
 
-                self.setSelectionFrom(start, to: end, anchor: start, highlight: false)
+                self.setSelectionFrom(start, to: end, anchor: start, highlight: true)
 
             } else if theEvent.modifierFlags.contains(.command) {
-                let end = (self.cells as NSArray).index(of: self.cell(atRow: row, column: column) as Any)
+                // One already selected stays so, and the others with it. One added is highlighted: the menu's
+                // commands and the drag act on it too.
+                if !(self.selectedCells as NSArray).contains(self.cell(atRow: row, column: column) as Any) {
+                    let end = (self.cells as NSArray).index(of: self.cell(atRow: row, column: column) as Any)
 
-                if (self.selectedCells as NSArray).contains(self.cell(atRow: row, column: column) as Any) {
-                    self.setSelectionFrom(end, to: end, anchor: end, highlight: false)
-                } else {
-                    self.setSelectionFrom(end, to: end, anchor: end, highlight: false)
+                    self.setSelectionFrom(end, to: end, anchor: end, highlight: true)
                 }
 
             } else {
@@ -215,13 +233,12 @@ public final class BrowserMatrix: NSMatrix, NSDraggingSource {
                 }
 
                 var promise: NSPasteboardWriting? = nil
-                let selectedImage = selectedObject as? DicomImage
-                if (selectedImage?.isImageStorage()?.boolValue ?? false) && !BrowserController.isReportSeries(forFileExport: selectedImage?.series) {
-                    // The frame as displayed, captured before the drag starts.
-                    let previewPix = browser.previewPix(Int32(truncatingIfNeeded: selectedButtonCellTag))
-                    if previewPix == nil || previewPix!.notAbleToLoadImage { return }
-                    let jpeg = NSBitmapImageRep.representationOfImageReps(in: previewPix!.image()?.representations ?? [], using: .jpeg, properties: [.compressionFactor: NSNumber(value: 0.9)])
-                    let name = String(format: "%@.%ld.jpg", ((selectedImage?.completePath() as NSString?)?.lastPathComponent ?? "(null)") as NSString, previewPix!.frameNo)
+                if let selectedImage = selectedObject as? DicomImage, selectedImage.isImageStorage()?.boolValue ?? false,
+                   !BrowserController.isReportSeries(forFileExport: selectedImage.series) {
+                    // The frame of that image, as displayed, captured before the drag starts.
+                    guard let pix = browser.previewPane.frame(of: selectedImage), !pix.notAbleToLoadImage else { return }
+                    let jpeg = NSBitmapImageRep.representationOfImageReps(in: pix.deliveredImage()?.representations ?? [], using: .jpeg, properties: [.compressionFactor: NSNumber(value: 0.9)])
+                    let name = String(format: "%@.%ld.jpg", ((selectedImage.completePath() as NSString?)?.lastPathComponent ?? "(null)") as NSString, pix.frameNo)
                     promise = browser.filePromise(forJPEGData: jpeg, name: name)
                 } else {
                     promise = browser.filePromise(forDatabaseObjects: [selectedObject as Any], asJPEG: true)
@@ -339,11 +356,25 @@ public final class BrowserMatrix: NSMatrix, NSDraggingSource {
         NSEvent.stopPeriodicEvents()
     }
 
-    public override func rightMouseDown(with theEvent: NSEvent) {
-        self.selectCellEvent(theEvent)
+    /// The commands of the thumbnails' menu act on the selected cells: the one
+    /// clicked is selected, and the thumbnails get the focus, before it opens.
+    private func prepareMenu(for event: NSEvent) {
+        self.selectCellEvent(event)
 
         browserWindow?.browser.matrixPressed(self)
+    }
+
+    public override func rightMouseDown(with theEvent: NSEvent) {
+        prepareMenu(for: theEvent)
 
         super.rightMouseDown(with: theEvent)
+    }
+
+    /// AppKit asks for the menu of a Control-click with the press of the left
+    /// button, and sends no right button event.
+    public override func menu(for event: NSEvent) -> NSMenu? {
+        if event.type == .leftMouseDown && event.modifierFlags.contains(.control) { prepareMenu(for: event) }
+
+        return super.menu(for: event)
     }
 }

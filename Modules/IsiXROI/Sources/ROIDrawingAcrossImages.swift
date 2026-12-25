@@ -77,10 +77,11 @@ public extension ROIEditingSession {
     }
 
     /// The ROI tools whose ROI is drawn click by click and stays drawn
-    /// between the clicks: open polygon, closed polygon and angle. A ROI drawn
+    /// between the clicks: open polygon, closed polygon, angle, axis and
+    /// Cobb's Angle, whose two lines are often on two images. A ROI drawn
     /// while the button is held (a pencil, a rectangle) ends with the drag,
     /// and the wheel does not change the image while a button is down.
-    static let toolsDrawnClickByClick: Set<Int> = [10, 11, 12]
+    static let toolsDrawnClickByClick: Set<Int> = [10, 11, 12, 26, 27]
 
     /// Whether the ROI being drawn goes with the image shown, `from` the image
     /// it is drawn on `to` the next one, of the same series, instead of being

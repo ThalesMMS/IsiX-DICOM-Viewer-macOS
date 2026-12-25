@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Foundation
+import IsiXImaging
 
 // The viewer's volume data: the float buffer of each 4D frame that the 3D
 // viewers read, the release of the 8-bit images before one of them opens, and
@@ -111,12 +112,18 @@ enum ViewerVolumeData {
 
     /// OsirixUpdateVolumeDataNotification for the slices `viewer` shows: every
     /// slice of every frame takes the window level again and every ROI is
-    /// measured again.
+    /// measured again. A notice that names the images that changed has only
+    /// these drawn again: their ROIs were told when they were written.
     static func volumeChanged(_ note: Notification?, viewer: ViewerController) {
         let changed = note?.object as AnyObject?
         guard changed === viewer.horos_pixList(at: Int(viewer.horos_curMovieIndex)) else { return }
         if note?.userInfo?[VRController.horosReadFromFilesKey] != nil {
             ViewerUndoQueue.discardPixels(in: viewer)
+        }
+
+        if let images = note?.userInfo?[ViewerWrittenImages.key] as? [DCMPix] {
+            ViewerWrittenImages.redraw(images, in: viewer)
+            return
         }
 
         var wl: Float = 0, ww: Float = 0
@@ -138,27 +145,23 @@ enum ViewerVolumeData {
 
     /// A copy of movie frame `movieIndex` of `viewer`: its volume, in a
     /// buffer of its own the data frees, and a copy of each slice pointing
-    /// into it. Nil when the buffer cannot be allocated.
+    /// into it. Nil when the buffer cannot be allocated. The slices may have
+    /// different matrices, and one may be smaller than the place the loader
+    /// kept for it: each is copied from its own pixels, to where the ones
+    /// before it end. The copy is what a plugin, the region growing and the
+    /// mask series write their own values in, so its slices do not go on
+    /// answering what the file says the original's measure, nor its Image
+    /// Type, by which MR series share a window; Duplicate Series, which copies
+    /// to show the same values, gives them both back.
     static func copy(movieIndex: Int, of viewer: ViewerController) -> (volume: NSData, pixels: NSMutableArray)? {
         let slices = viewer.pixList(movieIndex)?.compactMap { $0 as? DCMPix } ?? []
 
-        // First calculate the amount of memory needed for the new serie
-        // (each pixel contains either a 32-bit float or a 32-bit ARGB value).
-        let length = slices.reduce(0) { $0 &+ $1.pheight &* $1.pwidth &* 4 }
-
-        guard let buffer = malloc(length)?.assumingMemoryBound(to: UInt8.self) else { return nil }	// ALWAYS use malloc for allocating memory !
-        // Copy the source series in the new one !
-        if let source = viewer.volumePtr(movieIndex) {
-            memcpy(buffer, source, length)
-        } else {
-            // memcpy from NULL: the former code crashed here unless the length was 0.
-            precondition(length == 0, "copyVolumeData: the volume has no pixels to copy")
-        }
-
+        // Each pixel contains either a 32-bit float or a 32-bit ARGB value.
+        let storage = SliceStorage(matrices: slices.map { (width: $0.pwidth, height: $0.pheight) })
+        guard let buffer = malloc(storage.length) else { return nil }
         // An NSData object controls the new buffer.
-        let volume = NSData(bytesNoCopy: buffer, length: length, freeWhenDone: true)
+        let volume = NSData(bytesNoCopy: buffer, length: storage.length, freeWhenDone: true)
 
-        // Now copy the DCMPix with the new buffer.
         let pixels = NSMutableArray()
         for (index, pix) in slices.enumerated() {
             guard let copy = pix.copy() as? DCMPix else {
@@ -166,9 +169,81 @@ enum ViewerVolumeData {
                             userInfo: nil).raise()
                 continue
             }
-            copy.fImage = UnsafeMutableRawPointer(buffer + copy.pheight &* copy.pwidth &* 4 &* index).assumingMemoryBound(to: Float.self)
+            let place = buffer + storage.offsets[index]
+            if let source = pix.fImage {
+                memcpy(place, source, storage.sizes[index])
+            } else {
+                // The file of the slice could not be read.
+                memset(place, 0, storage.sizes[index])
+            }
+            copy.fImage = place.assumingMemoryBound(to: Float.self)
+            copy.imageType = nil
             pixels.add(copy)
         }
         return (volume, pixels)
+    }
+}
+
+/// The images of a viewer whose pixels a plugin writes in place, one at a time.
+@MainActor enum ViewerWrittenImages {
+    /// In OsirixUpdateVolumeData, the images whose pixels changed, when no
+    /// other of the time did: the viewer then goes through these alone.
+    static let key = "IsiXChangedImages"
+
+    /// The images written in a viewer that nobody was told of yet, by time.
+    private struct Untold {
+        weak var viewer: ViewerController?
+        var times: [Int: [ObjectIdentifier: DCMPix]] = [:]
+    }
+    private static var untold: [ObjectIdentifier: Untold] = [:]
+
+    /// The pixels of `image`, of the viewer's time `time`, were written in
+    /// place. Its range is measured again and `rois`, those on it, forget what
+    /// they measured, now. A plugin writes a series image by image: the viewer
+    /// and the windows that read the volume are told in the next turn of the
+    /// run loop, once for all the images written until then.
+    static func wrote(_ image: DCMPix, at time: Int, rois: [ROI], in viewer: ViewerController) {
+        image.pixelsWereEdited()
+        image.computePixMinPixMax()
+        image.needToCompute8bitRepresentation = true
+        rois.forEach { $0.recompute() }
+        if untold.isEmpty { onMainRunLoop { tell() } }
+        let id = ObjectIdentifier(viewer)
+        // The address of a viewer that is gone may be another's.
+        if untold[id]?.viewer !== viewer { untold[id] = Untold(viewer: viewer) }
+        untold[id]?.times[time, default: [:]][ObjectIdentifier(image)] = image
+    }
+
+    /// Tells of the images written and not told of yet: one notice for each
+    /// time of a viewer. Nothing when there are none. Called before the volume
+    /// is read off the main actor too, which a later notice would make stale.
+    static func tell() {
+        let viewers = untold.values
+        untold = [:]
+        for entry in viewers {
+            guard let viewer = entry.viewer, !viewer.windowWillClose() else { continue }
+            for (time, images) in entry.times.sorted(by: { $0.key < $1.key }) {
+                viewer.horos_pixArray(time).forEach { $0.forgetRangeOfSeries() }
+                postViewerNotification(.OsirixUpdateVolumeData, viewer.horos_pixList(at: time), [key: Array(images.values)])
+            }
+        }
+    }
+
+    /// Draws again the views of `viewer` that show one of `images`, by itself
+    /// or in what is made of several images: a slab, a subtraction. The other
+    /// images keep their window and their picture.
+    static func redraw(_ images: [DCMPix], in viewer: ViewerController) {
+        let changed = Set(images.map(ObjectIdentifier.init))
+        for case let view as DCMView in viewer.horos_seriesView?.imageViews() ?? [] {
+            guard let shown = view.curDCM else { continue }
+            if !changed.contains(ObjectIdentifier(shown)) {
+                guard shown.stack > 1 || shown.subtractedfImage != nil else { continue }
+                // Its ROIs measure the slab.
+                for case let roi as ROI in view.curRoiList ?? [] { roi.recompute() }
+            }
+            var level: Float = 0, width: Float = 0
+            view.getWLWW(&level, &width)
+            view.setWLWW(level, width)
+        }
     }
 }

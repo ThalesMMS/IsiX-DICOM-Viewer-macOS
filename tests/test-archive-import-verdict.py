@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import isix_modules
 from sources import class_text
 
 root = Path(__file__).resolve().parents[1]
@@ -105,6 +106,9 @@ LISTED = {
                            ('plain', UNIX, UNIX_FILE)]),
     'ntfs-names.zip': (2, [('ST_1\\', NTFS, FILE), ('ST_1\\IM1', NTFS, FILE)]),
     'folders.zip': (2, [('ST_1/', UNIX, UNIX_FOLDER), ('ST_1/IM1', UNIX, UNIX_FILE), ('ST_1/IM2', FAT, FILE)]),
+    # A name zipinfo takes as a pattern, and then the neighbour it matches.
+    'exam[1].zip': (2, [('IM1', UNIX, UNIX_FILE), ('IM2', UNIX, UNIX_FILE)]),
+    'exam1.zip': (1, [('IM1', UNIX, UNIX_FILE)]),
 }
 
 
@@ -143,6 +147,7 @@ else:
             (Path(directory) / 'main.swift').write_text(DRIVER)
             binary = Path(directory) / 'ledger'
             built = subprocess.run(['xcrun', '--sdk', 'macosx', 'swiftc', '-o', str(binary),
+                                    *isix_modules.module_flags('IsiXDatabase', Path(directory) / 'modules'),
                                     str(ledger_source), str(Path(directory) / 'main.swift')],
                                    capture_output=True, text=True)
             if built.returncode != 0:
@@ -194,7 +199,7 @@ if 'ArchiveImportLedger' not in database:
 else:
     if 'archiveComponent(ofRelativePath:' not in database:
         failures.append('the scan does not work out which archive an entry came from')
-    at = database.find('let dirContainsStuff')
+    at = database.find('if rmdir(srcPath) == 0 {')
     window = database[at:at + 1400] if at >= 0 else ''
     if 'verdictForArchive' not in window:
         failures.append('an expansion that has run out is deleted without the archive being '

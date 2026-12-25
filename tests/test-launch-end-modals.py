@@ -18,6 +18,15 @@ MainActorCallbacks.swift, and driven:
   its answer;
 - after the launch nothing is kept, and the caller goes on by itself.
 
+What another application asks for waits for that end too when the launch serves
+events before it, while it upgrades the index of the database: there is neither a
+database nor its window yet. LaunchRequests, cut from ExternalRequestHandler.swift,
+is sent the event of the Finder and given that of a link: each is kept, once, and handed over
+after the launch; without it the files had no handler and were dropped. It has to be in
+place before the main nib makes anything, as the nib makes the controller, which
+used to put it there, sometimes after the browser, which opens the database.
+Over the source, a link and the files AppKit hands over wait before anything else.
+
 Over the sources: the two windows go through LaunchEnd before anything modal,
 no file keeps an observer of the launch of its own, the launch ends before the
 link schemes are looked at, and the former SDK method that adds the dicom:
@@ -101,6 +110,27 @@ application = (SOURCES / 'AppController.swift').read_text(encoding='utf-8')
 if not re.search(r'@objc func checkForOsirixMimeType\(\) \{\s*ApplicationLifecycle\.checkForOsirixMimeType\(\)\s*\}', application):
     failures.append('-[AppController checkForOsirixMimeType] is gone or no longer asks ApplicationLifecycle')
 
+# A link or a file that arrives while the launch upgrades the index.
+requests = (SOURCES / 'ExternalRequestHandler.swift').read_text(encoding='utf-8')
+documents = swift_block(requests, max(requests.find('@MainActor final class LaunchRequests'), 0))
+if '!DatabaseModelUpgrade.underWay.isEmpty && LaunchEnd.keeps(name, request)' not in requests:
+    failures.append('what arrives while the index is upgraded does not wait for the end of the launch')
+for opening, first in (('    func open(link: String?) {', 'HorosSchemeURL.consumeDuplicate('), ('    func open(files filenames: [Any]) {', 'processGraph.')):
+    body = swift_block(requests, requests.find(opening))
+    if not 0 <= body.find('if waitsForTheDatabase(') < body.find(first):
+        failures.append('%s: it is carried out before the launch is asked about' % opening.strip(' {'))
+# The nib makes the controller before or after the browser, which opens the database:
+# only what both of them start with comes before the opening in every launch.
+first_modal = min((startup.find(call) for call in ('waitForDatabaseVolumes(', 'takeDatabase()', 'HorosAlertPanel') if call in startup), default=-1)
+if not 0 <= startup.find('Once.requests.receive()') < first_modal:
+    failures.append('nothing receives, before the first alert and the opening of the database, the files and links that arrive during the launch')
+if 'forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))' not in documents:
+    failures.append('nothing receives the links that arrive before the application controller')
+if 'if Once.requests.receivedLink { launchedForURL = true }' not in swift_block(lifecycle, lifecycle.find('    func willFinishLaunching() {')):
+    failures.append('a link that arrives before the application controller is not taken for what launched the application')
+if not 0 <= finished.find('LaunchEnd.reach()') < finished.find('LaunchedWindow.checkSoon(browser?.window)'):
+    failures.append('nobody looks, once the launch has ended, whether the database window is on the screen')
+
 if shutil.which('xcrun') is None:
     for failure in failures:
         print('FAIL: %s' % failure)
@@ -109,13 +139,15 @@ if shutil.which('xcrun') is None:
 
 # --- LaunchEnd, compiled as it is -------------------------------------------------
 DRIVER = r"""
-import Foundation
+import AppKit
 
 func emit(_ key: String, _ value: String) { print("\(key)\t\(value)") }
 
 @MainActor enum Shown {
     static var order: [String] = []
     static var open = 0
+    static var files: [[String]] = []
+    static var links: [String] = []
 }
 
 /// What a modal does on the main thread: it turns the run loop until it is
@@ -146,7 +178,37 @@ func emit(_ key: String, _ value: String) { print("\(key)\t\(value)") }
     }
 }
 
+/// Sends this process the event that opens `paths`; false without a handler.
+func send(_ paths: [String]) -> Bool {
+    let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEOpenDocuments), targetDescriptor: .currentProcess(),
+                                       returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+    let list = NSAppleEventDescriptor.list()
+    for (n, path) in paths.enumerated() { list.insert(NSAppleEventDescriptor(fileURL: URL(fileURLWithPath: path)), at: n + 1) }
+    event.setParam(list, forKeyword: AEKeyword(keyDirectObject))
+    let answer = try? event.sendEvent(options: .waitForReply, timeout: 2)
+    return answer != nil && answer?.paramDescriptor(forKeyword: AEKeyword(keyErrorNumber))?.int32Value ?? 0 == 0
+}
+
+/// Hands the event of a link to `requests` itself. Never sent: an event of a link that
+/// finds no handler is opened by the system, in whichever application has its scheme.
+@MainActor func give(link: String, to requests: LaunchRequests) {
+    let event = NSAppleEventDescriptor(eventClass: AEEventClass(kInternetEventClass), eventID: AEEventID(kAEGetURL), targetDescriptor: .currentProcess(),
+                                       returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+    event.setParam(NSAppleEventDescriptor(string: link), forKeyword: AEKeyword(keyDirectObject))
+    _ = requests.perform(NSSelectorFromString("getLink:withReplyEvent:"), with: event, with: NSAppleEventDescriptor.null())
+}
+
 @MainActor func drive() {
+    emit("files without a handler", send(["/tmp/a b.dcm"]) ? "handled" : "dropped")
+    let documents = LaunchRequests(openFiles: { Shown.files.append($0) }, openLink: { Shown.links.append($0) })
+    documents.receive()
+    emit("files", send(["/tmp/a b.dcm", "/tmp/c.dcm"]) && send(["/tmp/a b.dcm", "/tmp/c.dcm"]) ? "handled" : "dropped")
+    emit("files opened during the launch", "\(Shown.files.count)")
+    emit("a link before one", documents.receivedLink ? "yes" : "no")
+    give(link: "probe://image", to: documents)
+    emit("a link", documents.receivedLink ? "yes" : "no")
+    emit("links opened during the launch", "\(Shown.links.count)")
+    defer { withExtendedLifetime(documents) {} }
     emit("launching", LaunchEnd.reached ? "ended" : "yes")
     emit("first kept", LaunchEnd.keeps("first", { modal("first") }) ? "yes" : "no")
     emit("second kept", LaunchEnd.keeps("second", { modal("second") }) ? "yes" : "no")
@@ -164,6 +226,8 @@ func emit(_ key: String, _ value: String) { print("\(key)\t\(value)") }
         _ = CFRunLoopRunInMode(.defaultMode, 0.02, false)
     }
     turn()
+    emit("files opened", "\(Shown.files)")
+    emit("links opened", "\(Shown.links)")
     emit("order", Shown.order.joined(separator: ","))
 
     emit("kept after the launch", LaunchEnd.keeps("later", { modal("later") }) ? "yes" : "no")
@@ -178,6 +242,14 @@ waker.invalidate()
 """
 
 EXPECTED = {
+    'files without a handler': 'dropped',
+    'files': 'handled',
+    'files opened during the launch': '0',
+    'a link before one': 'no',
+    'a link': 'yes',
+    'links opened during the launch': '0',
+    'links opened': '["probe://image"]',
+    'files opened': '[["/tmp/a b.dcm", "/tmp/c.dcm"]]',
     'launching': 'yes',
     'first kept': 'yes',
     'second kept': 'yes',
@@ -199,9 +271,11 @@ EXPECTED = {
 with tempfile.TemporaryDirectory(prefix='launch-end-') as work:
     work = Path(work)
     (work / 'main.swift').write_text(DRIVER, encoding='utf-8')
+    (work / 'LaunchRequests.swift').write_text('import Cocoa\n\n' + documents, encoding='utf-8')
     binary = work / 'driver'
     built = subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', '-o', str(binary),
-                            str(SOURCES / 'LaunchEnd.swift'), str(SOURCES / 'MainActorCallbacks.swift'), str(work / 'main.swift')],
+                            str(SOURCES / 'LaunchEnd.swift'), str(SOURCES / 'MainActorCallbacks.swift'),
+                            str(work / 'LaunchRequests.swift'), str(work / 'main.swift')],
                            capture_output=True, text=True)
     if built.returncode != 0:
         print(built.stderr[-4000:], file=sys.stderr)

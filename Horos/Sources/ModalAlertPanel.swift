@@ -46,6 +46,10 @@ public final class ModalAlertPanel: NSObject {
             button.target = self
             button.action = endsSheet ? #selector(endSheet(_:)) : #selector(stopModal(_:))
         }
+        // The window goes to a modal session, not to runModal, which would lay
+        // it out: until then it is the template of AppKit, a narrow window with
+        // one line of the message, a button without a title and a check box.
+        alert.layout()
         let window = alert.window
         // The alert owns its window; keep it alive for exactly as long.
         objc_setAssociatedObject(window, alertAssociation.key, alert, .OBJC_ASSOCIATION_RETAIN)

@@ -17,9 +17,11 @@ import Foundation
 /// without it has empty dictionaries, and says so once.
 @objc(IsiXDICOMTagDictionary)
 public final class DICOMTagDictionary: NSObject {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var tags: NSDictionary?
-    nonisolated(unsafe) private static var names: NSDictionary?
+    // Loaded once, by the first who asks, and never written again: every read
+    // after that takes no lock. The threads that load images look attributes
+    // up by name all the time.
+    nonisolated(unsafe) private static let tags = load("tagDictionary")
+    nonisolated(unsafe) private static let names = load("tagForNameDictionary")
 
     private static func load(_ selector: String) -> NSDictionary {
         if let host = NSClassFromString("HorosDICOMDictionaries") as? NSObject.Type,
@@ -32,21 +34,17 @@ public final class DICOMTagDictionary: NSObject {
     }
 
     /// "GGGG,EEEE" -> {Description, VR, VM}.
-    @objc public static func sharedTagDictionary() -> NSDictionary! {
-        lock.lock(); defer { lock.unlock() }
-        if let tags { return tags }
-        let loaded = load("tagDictionary")
-        tags = loaded
-        return loaded
-    }
+    @objc public static func sharedTagDictionary() -> NSDictionary! { tags }
 
     /// Name -> "GGGG,EEEE".
-    @objc public static func sharedTagForNameDictionary() -> NSDictionary! {
-        lock.lock(); defer { lock.unlock() }
-        if let names { return names }
-        let loaded = load("tagForNameDictionary")
-        names = loaded
-        return loaded
+    @objc public static func sharedTagForNameDictionary() -> NSDictionary! { names }
+
+    /// The "GGGG,EEEE" of a name, in either 2011 spelling; nil when the
+    /// dictionary has no such name.
+    public static func key(forName name: String?) -> String? {
+        guard let name else { return nil }
+        if let key = names.object(forKey: name) as? String { return key }
+        return otherSpelling(of: name).flatMap { names.object(forKey: $0) as? String }
     }
 
     /// The other 2011 spelling of a keyword, or nil when the name has only one
@@ -189,12 +187,7 @@ open class DICOMAttributeTag: NSObject, NSCopying {
     /// dictionary has no such name.
     @objc(initWithName:)
     public convenience init?(name: String?) {
-        let names: NSDictionary = DICOMTagDictionary.sharedTagForNameDictionary()
-        var tagString = name.flatMap { names.object(forKey: $0) as? String }
-        if tagString == nil, let other = DICOMTagDictionary.otherSpelling(of: name) {
-            tagString = names.object(forKey: other) as? String
-        }
-        guard let tagString else { return nil }
+        guard let tagString = DICOMTagDictionary.key(forName: name) else { return nil }
         self.init(tagString: tagString)
     }
 

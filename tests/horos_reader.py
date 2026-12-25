@@ -269,6 +269,10 @@ def compile_reader(products, source, output, work, extra=()):
     products, work = Path(products).resolve(), Path(work)
     _, headers = reader_flags(products)
     objects = host_objects(products, work)
+    # The application links the dataset model whole. From an archive, the file
+    # of an extension whose methods are sent as messages alone is left out: no
+    # symbol asks for it, and the method is not there when it is sent.
+    whole = ['-Wl,-force_load,' + each if each.endswith('/libIsiXDICOMDataset.a') else each for each in objects]
     headers = [*headers, '-I', str(former_names(work / 'former-names'))]
     # The dicom.dic the application ships beside the executable.
     shipped = BUILD.parent.parent.parent / 'Products' / BUILD.name / 'DCMTK/dicom.dic'
@@ -276,5 +280,5 @@ def compile_reader(products, source, output, work, extra=()):
         shutil.copy(shipped, Path(output).parent / 'dicom.dic')
     subprocess.run(['xcrun', 'clang++', '-std=c++17', '-fno-objc-arc', '-fmodules', '-fcxx-modules', '-w',
                     '-mmacosx-version-min=15.0', *headers, '-I', str(work / 'modules'),
-                    '-x', 'objective-c++', str(source), '-x', 'none', *objects,
+                    '-x', 'objective-c++', str(source), '-x', 'none', *whole,
                     '-framework', 'Foundation', *link_flags(products), *extra, '-o', str(output)], check=True)

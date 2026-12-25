@@ -11,6 +11,23 @@ RemoteDicomDatabase is Swift: the same methods are then taken from
 RemoteDicomDatabase.swift and compiled with swiftc into a Swift stand-in of the
 class, against the same Objective-C stand-ins, the same fake transport (behind
 a Swift shim with the real DatabaseTransport signature) and the same checks.
+
+A second program runs the updates of the timer, compiled from the same files with
+the rules of IsiXDatabase, against a server played here, which gives the date and
+the bytes of an index and notes each command:
+- while nothing changes there, an update asks for the date alone, and only one in
+  so many brings the index, for a server whose date changes with imports alone;
+- each save of the server's index has the next update bring it, and so does a
+  change made there during a download, or by another client before a value set
+  from here gave this one a later date;
+- an index that open viewers had dropped is brought by the next update;
+- a refused request is left to a whole update, which authenticates again;
+- the second update without an answer says since when there is none, and one
+  that only asked for the date takes that away;
+- the temporary folder emptied under the database, as another copy of the
+  application did while opening, is made again by the next update, which shows
+  the index; where it cannot be made the update fails like one without an answer.
+  The raise of the file manager went past the update and ended the application.
 """
 from pathlib import Path
 import re
@@ -18,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import isix_modules
+import objc_exception_guards
 root=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(root/'tests'))
 from sources import is_swift,source_text  # noqa: E402
@@ -198,6 +216,13 @@ public final class DatabaseTransport {
 
 func horosResetRemoteDownload(_ context: NSMutableDictionary) {}
 
+/// The date of the index, which the second program follows.
+final class Updates {
+    struct Dates { func downloaded(to path: String, dated date: TimeInterval) {} }
+    struct Lock { func withLock(_ body: (Dates) -> Void) { body(Dates()) } }
+    let dates = Lock()
+}
+
 // The registered source the database reaches the browser through, on the main actor.
 struct ProcessGraph: Sendable {
     @MainActor var currentBrowser: BrowserController? { BrowserController.currentBrowser() }
@@ -213,14 +238,21 @@ struct BrowserDatabaseSource: Sendable {
     @objc var requiresAuthenticatedRequests = false
     @objc var password: String? = nil
     @objc var baseDirPath: String? = nil
+    /// The second program has the application's, over the folders of the disk.
+    func newIndexFile() -> String? { FileManager.default.tmpFilePath(inDir: baseDirPath) }
     @objc var host: AnyObject? = nil
     @objc var port: Int = 0
     @objc var address: String? = nil
+    var mainDatabase: Any? = nil
+    func isMainDatabase() -> Bool { mainDatabase == nil }
     private func requestDatabaseVersion() throws -> String? { return "fixture" }
     private func requestIsPasswordProtected() throws -> Bool { return true }
     private func requestIsRightPassword(_ password: String?) throws -> Bool { return password == "fixture" }
     private func requestDatabaseIndexSize() throws -> UInt32 { return 4 }
     private func requestSupportsAuthentication() throws -> Bool { return true }
+    private func requestDatabaseTimestamp() throws -> TimeInterval { return 1 }
+    private var _timestamp: TimeInterval = 0
+    private let updates = Updates()
 METHODS
 }
 FUNCTIONS
@@ -281,7 +313,190 @@ void RemoteDicomDatabaseAssertPasswordDialogOnMainThread(id self, SEL _cmd) {
     return header,objc
 
 
+UPDATES=r'''
+import Foundation
+import IsiXDatabase
+import IsiXDICOMNetwork
+import Synchronization
+
+func check(_ value: Bool, _ what: String, line: Int = #line) {
+    if !value { print("FAIL: \(what) (line \(line))"); exit(1) }
+}
+let CurrentDatabaseVersion = "fixture"
+extension Thread {
+    var status: String? { get { nil } set {} }
+    var progress: Double { get { 0 } set {} }
+    var progressDetails: String? { get { nil } set {} }
+    func enterOperation() {}
+    func exitOperation() {}
+}
+final class N2MutableUInteger: NSObject {
+    var unsignedIntegerValue: UInt = 0
+    static func mutableUInteger(with value: UInt) -> N2MutableUInteger { let made = N2MutableUInteger(); made.unsignedIntegerValue = value; return made }
+}
+final class ThreadsManager { static func `default`() -> ThreadsManager { .init() }; func addThreadAndStart(_ thread: Thread) {} }
+enum DatabaseStartupRepairs { static func repairBirthDates(ofDownloadedIndex path: String, model: Any?, current: TimeZone) {} }
+
+/// The other computer: its index, with the date it gives it, and what it was asked.
+final class Server {
+    var date: TimeInterval = 1, index = "one", asked: [String] = []
+    var isOff = false, refuses = false
+    /// What somebody does there while the index is on its way.
+    var meanwhile: () -> Void = {}
+    func save(_ index: String) { (self.index, date) = (index, date + 1) }
+}
+
+@objc(RemoteDicomDatabase) public final class RemoteDicomDatabase: NSObject {
+    let other = Server(), updates = SharedDatabaseUpdates(), waitingEdits = Mutex(SharedRowEdits())
+    let changes = (wait: {}, 0)
+    var _timestamp: TimeInterval = 0, _updateLock: NSRecursiveLock? = NSRecursiveLock()
+    var authenticationKnown = false, downloadingIndexOfOlderSDK = false
+    var baseDirPath: String! = CommandLine.arguments[1] + "/IsiX_user/directory", managedObjectModel: Any?
+    func tempDirPath() -> String! { baseDirPath + "/TEMP.noindex" }
+    var authentications = 0, viewers = 0, shown = ""
+
+    func record(_ update: SharedServerContact.Update) { _ = updates.contact.withLock { $0.record(update) } }
+    func followServer() {}
+    private func requestDatabaseVersion() throws -> String? { CurrentDatabaseVersion }
+    private func requestDatabaseIndexSize() throws -> UInt32 { UInt32(other.index.utf8.count) }
+    private func authenticate() throws -> Bool {
+        if other.isOff { throw SharedDatabaseClientFailure.notConnected }
+        (authentications, authenticationKnown, other.refuses) = (authentications + 1, true, false)
+        return true
+    }
+    private func sendRequest(_ request: NSData?, urgent: Bool, dataHandlerTarget target: AnyObject? = nil, selector: Selector? = nil,
+                             context: UnsafeMutableRawPointer? = nil) throws -> NSData? {
+        if other.isOff { return nil }
+        other.asked.append(String(decoding: (request! as Data).prefix(5), as: UTF8.self))
+        if other.refuses { return NSData() }
+        guard target != nil else { return SharedDatabaseReply.modificationTime(other.date) as NSData }
+        let index = Data(other.index.utf8) as NSData
+        other.meanwhile()
+        _ = self._connection(nil, handleData_fetchDatabaseIndex: index, context: Unmanaged<NSMutableArray>.fromOpaque(context!).takeUnretainedValue())
+        return NSData()
+    }
+    @objc func updateOnMainThread(_ path: String?) {
+        defer { try? FileManager.default.removeItem(atPath: path!) }
+        guard viewers == 0 else { return }
+        shown = try! String(contentsOfFile: path!, encoding: .utf8)
+        updates.dates.withLock { $0.opened(path) }
+    }
+    func open() throws { try self.updateIndex() }
+METHODS
+}
+FUNCTIONS
+
+let remote = RemoteDicomDatabase(), server = remote.other
+/// What the server is asked by an update of the timer, on a thread as there.
+func update(_ ifChanged: Bool = true) -> [String] {
+    server.asked = []
+    let done = DispatchSemaphore(value: 0)
+    Thread { remote.updateThread(ifChanged); done.signal() }.start()
+    while done.wait(timeout: .now()) == .timedOut { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.002)) }
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.002))
+    return server.asked
+}
+let whole = ["VERSI", "VERSI", "DATAB"], dateAlone = ["VERSI"]
+let notice = { remote.updates.contact.withLock { $0.notice() } }
+
+try! remote.open()
+RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+check(remote.shown == "one" && server.asked == ["VERSI", "DATAB"], "the opening shows \(remote.shown), after \(server.asked)")
+for _ in 1..<SharedIndexDates.updatesPerDownload { check(update() == dateAlone, "without a change the server is asked \(server.asked)") }
+// A server of before: its date says nothing of a comment.
+server.index = "a comment"
+check(update() == whole && remote.shown == "a comment", "a change without a date is not here after so many updates: \(server.asked)")
+
+for change in ["an import", "a comment", "a lock", "a deletion", "an album"] {
+    server.save(change)
+    check(update() == whole && remote.shown == change, "after \(change) the server is asked \(server.asked)")
+    check(update() == dateAlone, "the next update asks \(server.asked)")
+}
+
+// Another client changes the index, and then a value is set from here, which reads the date again.
+server.save("of another client")
+remote._timestamp = server.date
+check(update() == whole && remote.shown == "of another client", "a change of another client is lost: \(remote.shown)")
+
+server.save("before")
+server.meanwhile = { server.save("during the download"); server.meanwhile = {} }
+check(update() == whole && remote.shown == "before", "the download shows \(remote.shown)")
+check(update() == whole && remote.shown == "during the download", "a change made during a download is lost: \(remote.shown)")
+
+server.save("under a viewer")
+remote.viewers = 1
+check(update() == whole && remote.shown == "during the download", "an index was replaced under a viewer: \(remote.shown)")
+remote.viewers = 0
+check(update() == whole && remote.shown == "under a viewer", "the index dropped is not brought again: \(remote.shown)")
+
+check(update(false) == ["VERSI", "DATAB"], "an update that was asked for looks at the date: \(server.asked)")
+let edit = SharedRowEdit(instance: Data([1]), frame: 0, row: .image, key: "isKeyImage", value: .number(true))
+remote.waitingEdits.withLock { $0.add(edit) }
+check(update() == whole, "an edit that waits for an index gets none: \(server.asked)")
+_ = remote.waitingEdits.withLock { $0.take() }
+
+let before = remote.authentications
+server.refuses = true
+check(update() == whole && remote.authentications == before + 1, "a refused request: \(server.asked), \(remote.authentications - before) authentications")
+
+check(notice() == nil, "there is a notice with a server that answers")
+server.isOff = true
+_ = update()
+check(notice() == nil, "one failure is told")
+_ = update()
+check(notice()?.reason.isEmpty == false, "two failures are not told")
+server.isOff = false
+check(update() == dateAlone && notice() == nil, "the notice stays: \(server.asked)")
+
+let files = FileManager.default, temporary = CommandLine.arguments[1] + "/IsiX_user"
+check(files.fileExists(atPath: remote.tempDirPath()), "the folder of the files on their way is not there")
+try! files.removeItem(atPath: temporary)
+server.save("after the folder went")
+check(update() == whole && remote.shown == "after the folder went", "without its folder the update shows \(remote.shown)")
+check(notice() == nil && files.fileExists(atPath: remote.tempDirPath()), "the folder of the files on their way is not made again")
+try! files.removeItem(atPath: temporary)
+// A file in the place of the folder: it cannot be made.
+try! Data().write(to: URL(fileURLWithPath: temporary))
+server.save("without a folder")
+_ = update()
+_ = update()
+check(remote.shown == "after the folder went" && notice()?.reason.contains("temporary file") == true, "an update that cannot write says \(notice()?.reason ?? "nothing")")
+try! files.removeItem(atPath: temporary)
+check(update() == whole && remote.shown == "without a folder" && notice() == nil, "once the folder can be made the update shows \(remote.shown)")
+print("ok: the timer brings the index the server changed, asks for the date alone otherwise, and makes its folder again")
+'''
+
+
+def run_updates(folder):
+    contact=(root/'Horos/Sources/RemoteDicomDatabase+Contact.swift').read_text()
+    kept=contact[contact.index('/// What one update of the index'):contact.index('/// Whether the server of a shared database answers.')]
+    current=''
+    for name in ('isIndexOfNow','newIndexFile'):
+        start=contact.index('    func %s('%name);current+=contact[start:contact.index('\n    }\n',start)+7]
+    program=UPDATES.replace('METHODS',current+'\n'.join('    '+method(s) for s in (
+        '@objc(updateThread:)','private func updateIndex(','private func hasIndexOfNow()','private func requestDatabaseTimestamp()',
+        'private func requestInteger<','private func downloadDatabaseIndex()','@objc(_connection:handleData_fetchDatabaseIndex:context:)')))
+    program=program.replace('FUNCTIONS',kept+method('private enum SharedDatabaseClientFailure')+'\n'+method('private func raisingForObjectiveC<'))
+    work=folder/'updates';(work/'data').mkdir(parents=True);(work/'main.swift').write_text(program)
+    flags=[flag for module in ('IsiXDatabase','IsiXDICOMNetwork','IsiXStorage') for flag in isix_modules.module_flags(module,work/'modules')]
+    # The file manager and the guards of the application: what one raises, the other catches.
+    (work/'guards.swift').write_text(objc_exception_guards.source(log=False))
+    build=subprocess.run(['xcrun','clang','-fno-objc-arc','-fobjc-exceptions','-c',str(root/'Horos/Sources/HorosObjCException.m'),
+                          '-o',str(work/'exception.o')],capture_output=True,text=True)
+    assert build.returncode==0,build.stdout+build.stderr
+    build=subprocess.run(['xcrun','swiftc','-suppress-warnings','-swift-version','5',*flags,
+                          '-import-objc-header',str(root/'Horos/Sources/HorosObjCException.h'),str(work/'main.swift'),str(work/'guards.swift'),
+                          str(root/'Nitrogen/Sources/NSFileManager+N2.swift'),str(root/'Nitrogen/Sources/N2DirectoryEnumerator.swift'),
+                          str(root/'Horos/Sources/StorageFailure.swift'),*isix_modules.log_text_sources(),str(work/'exception.o'),
+                          '-o',str(work/'probe')],capture_output=True,text=True)
+    assert build.returncode==0,build.stdout+build.stderr
+    run=subprocess.run([str(work/'probe'),str(work/'data')],capture_output=True,text=True,timeout=60)
+    assert run.returncode==0,run.stdout+run.stderr[-2000:]
+    print(run.stdout,end='')
+
+
 with tempfile.TemporaryDirectory(prefix='horos-remote-index-') as temporary:
+    if swift: run_updates(Path(temporary))
     folder=Path(temporary);driver=folder/'main.m';binary=folder/'probe';data=folder/'data';data.mkdir()
     if swift:
         header,objc=swift_harness(code)

@@ -88,9 +88,23 @@ app = stripped(source_path('ApplicationLifecycle'))
 if 'ViewerController.installGSPSMenuItems()' not in app:
     failures.append('the Apply Grayscale Presentation State menu is no longer installed')
 
+# The states that came with the study are offered in the title bar, the
+# contextual menu and the ROI menu (test-viewer-presentation-states.py runs it).
+if 'ViewerPresentationStates.process.install(in: owner, after: item)' not in presenting:
+    failures.append('the ROI menu no longer offers the presentation states of the study')
+if 'ViewerPresentationStates.process.addCommand(to: contextualMenu, in: viewer)' not in stripped(source_path('ViewerContextualMenuBuilder')):
+    failures.append('the contextual menu no longer offers the presentation states of the study')
+
+# The export of an image shown through the VOI LUT of its file: its window is of
+# the output of the table, which goes with it (test-dicom-derived-documents.py).
+export = read(root / 'Horos/Sources/ViewerPresentationState.swift')
+if ('guard pix.voilutApplied else { return nil }' not in export or 'graphics:graphics,lookupTable:table)' not in export
+        or 'guard table != nil || source.accounts(' not in export):
+    failures.append('the exported presentation state leaves out the VOI LUT the image is shown through')
+
 project = read(root / 'Horos.xcodeproj/project.pbxproj')
 for name in ('GSPSDocument.swift', viewer_source.name, 'GSPSDocument+FileReading.swift',
-             browser_source.name):
+             'ViewerPresentationStates.swift', browser_source.name):
     if name not in project:
         failures.append('%s is not in the Xcode project' % name)
 

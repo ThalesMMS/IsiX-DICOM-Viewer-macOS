@@ -39,6 +39,7 @@
 
 import AppKit
 import IsiXImaging
+import IsiXPreferences
 
 // The key images of the 2D viewer: the check box and the shortcut that mark
 // the image shown, marking all images, none, or those with ROIs, the "next"
@@ -65,8 +66,9 @@ import IsiXImaging
     func children(of item: Any?) -> [Any]?
     /// Opens `series` in `viewer`.
     func load(_ series: NSManagedObject?, into viewer: ViewerController, keyImagesOnly: Bool)
-    /// Opens `images` in `viewer`, as one series.
-    func open(_ images: [Any], in viewer: ViewerController, keyImagesOnly: Bool)
+    /// Opens `lists` in `viewer`: one series, or the time points of a 4D
+    /// one (`movie`).
+    func open(_ lists: [[Any]], movie: Bool, in viewer: ViewerController, keyImagesOnly: Bool)
 }
 
 /// The browser of the process graph, asked at each call, as the key images'
@@ -104,8 +106,59 @@ import IsiXImaging
         _ = browser?.loadSeries(series, viewer, true, keyImagesOnly: keyImagesOnly)
     }
 
-    func open(_ images: [Any], in viewer: ViewerController, keyImagesOnly: Bool) {
-        _ = browser?.openViewer(fromImages: [images], movie: false, viewer: viewer, keyImagesOnly: keyImagesOnly)
+    func open(_ lists: [[Any]], movie: Bool, in viewer: ViewerController, keyImagesOnly: Bool) {
+        _ = browser?.openViewer(fromImages: lists, movie: movie, viewer: viewer, keyImagesOnly: keyImagesOnly)
+    }
+
+    /// The images of one series, which a viewer read before, in the order the
+    /// database window gives them; nil when one of them left the series, or
+    /// its file cannot be read where it was.
+    func filesToReadAgain(_ images: [NSObject]) -> [DicomImage]? {
+        let wanted = Set(images.map { ObjectIdentifier($0) })
+        guard let series = (images.first as? DicomImage)?.series, !series.isDeleted else { return nil }
+        let files = (children(of: series) ?? []).compactMap { $0 as? DicomImage }.filter { wanted.contains(ObjectIdentifier($0)) }
+        guard !files.isEmpty, files.count == wanted.count else { return nil }
+        let paths = Set(files.map { $0.completePath() ?? "" })
+        return paths.allSatisfy { FileManager.default.fileExists(atPath: $0) } ? files : nil
+    }
+
+    /// Reads `files` into `viewer` as the thumbnails open a series, whatever
+    /// keys are held: these are of the command that asked for it.
+    func readAgain(_ files: [DicomImage], into viewer: ViewerController) {
+        let former = BrowserController.horos_dontShowOpenSubSeries
+        BrowserController.horos_dontShowOpenSubSeries = true
+        defer { BrowserController.horos_dontShowOpenSubSeries = former }
+        _ = browser?.openViewer(fromImages: [files], movie: false, viewer: viewer, keyImagesOnly: false, tryToFlipData: true)
+    }
+}
+
+/// The images of each time point of a 4D series, kept while the viewer shows
+/// only their key images, which are one list: all the images are then these
+/// time points again. Another series shown in the viewer lets them go.
+final class KeyImagePhases {
+    private var phases: [[Any]] = []
+    private var shown: Set<ObjectIdentifier> = []
+
+    private static func identifiers(_ files: [Any]) -> Set<ObjectIdentifier> {
+        Set(files.map { ObjectIdentifier($0 as AnyObject) })
+    }
+
+    /// `files` are the key images of `phases` the viewer now shows; no phases, nothing to keep.
+    func keep(_ phases: [[Any]], showing files: [Any]) {
+        self.phases = phases
+        shown = phases.isEmpty ? [] : Self.identifiers(files)
+    }
+
+    /// The viewer shows `files`: those key images still, or another series.
+    func seriesShown(_ files: [Any]) {
+        if !phases.isEmpty, shown != Self.identifiers(files) { keep([], showing: []) }
+    }
+
+    /// The time points `files` are the key images of, without the images
+    /// deleted from the database since; none when they are not.
+    func phases(showing files: [Any]) -> [[Any]] {
+        seriesShown(files)
+        return phases.map { $0.filter { ($0 as? NSManagedObject).map { !$0.isDeleted && $0.managedObjectContext != nil } ?? true } }.filter { !$0.isEmpty }
     }
 }
 
@@ -136,9 +189,13 @@ import IsiXImaging
         (file?.value(forKey: keyImageKey) as? NSNumber)?.boolValue ?? false
     }
 
-    /// Marks `file` as a key image, or not.
-    private static func setMark(_ flag: NSNumber, of file: NSManagedObject?) {
-        file?.setValue(flag, forKey: keyImageKey)
+    /// Marks `files` as key images, or not, together: one annotations SR for
+    /// each study. The shared database each is of is told before: it reads the
+    /// mark to go back to, should the server not take this one, and marking
+    /// saves the marks with the annotations SR it writes.
+    private static func setMark(_ flag: NSNumber, of files: [NSManagedObject]) {
+        DicomImage.setIsKey(flag, of: files.compactMap { $0 as? DicomImage })
+        for file in files where !(file is DicomImage) { file.setValue(flag, forKey: keyImageKey) }
     }
 
     /// Whether file `index` of the frame shown is marked as a key image.
@@ -170,8 +227,8 @@ import IsiXImaging
 
         let flag = NSNumber(value: Self.objcBool(ViewerSender.state(sender)))
         let file = shownFile
-        Self.setMark(flag, of: file)
         browser.remoteDatabase(of: file)?.object(file, setValue: flag, forKey: Self.keyImageKey)
+        Self.setMark(flag, of: file.map { [$0] } ?? [])
 
         viewer.willChangeValue(forKey: "KeyImageCounter")
         viewer.didChangeValue(forKey: "KeyImageCounter")
@@ -200,7 +257,7 @@ import IsiXImaging
         if let index = KeyImageNavigation.nextInSeries(from: Int(viewer.horos_imageView?.curImage ?? 0), count: viewer.horos_fileList(at: movie)?.count ?? 0,
                                                        isPrevious: isPrevious, flipped: viewer.horos_imageView?.flippedData ?? false,
                                                        isKey: isKeyImageFile) {
-            show(keyImage: index)
+            show(keyImage: index, movingOthers: true)
             return
         }
 
@@ -212,7 +269,10 @@ import IsiXImaging
         for i in KeyImageNavigation.seriesToSearch(from: position, count: seriesArray.count, nextSeries: nextSeries) {
             let candidate = seriesArray[i]
             if ((candidate as? DicomSeries)?.keyImages()?.count ?? 0) > 0 {
+                let shownFiles = viewer.horos_fileList(at: 0)
                 browser.load(candidate as? NSManagedObject, into: viewer, keyImagesOnly: viewer.horos_displayOnlyKeyImages)
+                // The viewer kept its series, and has said why: it stays on its image.
+                if let shownFiles, viewer.horos_fileList(at: 0) === shownFiles { return }
 
                 viewer.showCurrentThumbnail(viewer)
                 viewer.updateNavigator()
@@ -231,7 +291,11 @@ import IsiXImaging
 
     /// The "all images" / "key images only" popup: reopens the series with
     /// all its images, or only with its key images (an alert, and back to all
-    /// images, when it has none).
+    /// images, when it has none). A 4D series shows the key images of all its
+    /// time points, and comes back with its time points. The next series
+    /// opens as the viewer shows this one, so the choice is kept once it is
+    /// shown: a viewer that keeps its images, because another window uses them
+    /// or the user cancelled, goes back to the choice it had.
     func displayButtonChanged() {
         if viewer.horos_postprocessed {
             alertPostProcessed()
@@ -242,24 +306,46 @@ import IsiXImaging
 
         viewer.checkEverythingLoaded()
 
-        viewer.horos_displayOnlyKeyImages = Self.objcBool(viewer.horos_keyImagePopUpButton?.indexOfSelectedItem ?? 0)
-        guard let series else { return }
+        let onlyKeyImages = Self.objcBool(viewer.horos_keyImagePopUpButton?.indexOfSelectedItem ?? 0)
+        guard let series else { return showsOnlyKeyImages(viewer.horos_displayOnlyKeyImages) }
 
-        let images = browser.children(of: series) ?? []
-        if !viewer.horos_displayOnlyKeyImages {
-            browser.open(images, in: viewer, keyImagesOnly: viewer.horos_displayOnlyKeyImages)
-        } else {
-            let keyImages = images.filter { Self.isMarked($0 as AnyObject) }
-
-            if keyImages.isEmpty {
-                HorosAlertPanel.run(title: NSLocalizedString("Key Images", comment: ""),
-                                    message: NSLocalizedString("No key images have been selected in this series.", comment: ""),
-                                    defaultButton: nil, alternateButton: nil, otherButton: nil)
-                viewer.horos_keyImagePopUpButton?.selectItem(at: 0)
-            } else {
-                browser.open(keyImages, in: viewer, keyImagesOnly: viewer.horos_displayOnlyKeyImages)
-            }
+        let shownFiles = viewer.horos_fileList(at: 0)
+        let movies = Int(viewer.horos_maxMovieIndex)
+        let phases = movies > 1 ? (0..<movies).map { rows(at: $0) }
+            : viewer.geometryState.keyImagePhases.phases(showing: rows(at: 0))
+        let opening = KeyImageNavigation.opening(onlyKeyImages: onlyKeyImages, phases: phases, series: browser.children(of: series) ?? [],
+                                                 isKey: { Self.isMarked($0 as AnyObject) })
+        if opening.lists.isEmpty {
+            HorosAlertPanel.run(title: NSLocalizedString("Key Images", comment: ""),
+                                message: NSLocalizedString("No key images have been selected in this series.", comment: ""),
+                                defaultButton: nil, alternateButton: nil, otherButton: nil)
+            return showsOnlyKeyImages(false)
         }
+
+        browser.open(opening.lists, movie: opening.isMovie, in: viewer, keyImagesOnly: onlyKeyImages)
+        if let shownFiles, viewer.horos_fileList(at: 0) === shownFiles {
+            showsOnlyKeyImages(viewer.horos_displayOnlyKeyImages)
+        } else if phases.count > 1 {
+            // The series that opened says whether it is of key images alone,
+            // from the first time point or by the images of one series.
+            viewer.geometryState.keyImagePhases.keep(opening.phasesToKeep, showing: rows(at: 0))
+            showsOnlyKeyImages(onlyKeyImages)
+        }
+    }
+
+    /// The images of a time point, each once: the list has the one row of a
+    /// file read whole for each of its frames.
+    private func rows(at movie: Int) -> [Any] {
+        var seen: Set<ObjectIdentifier> = []
+        return (viewer.horos_fileList(at: movie) as? [Any] ?? []).filter { seen.insert(ObjectIdentifier($0 as AnyObject)).inserted }
+    }
+
+    /// Has the viewer show key images alone, or not, with the popup and the
+    /// marks of the strip that go with it.
+    private func showsOnlyKeyImages(_ only: Bool) {
+        viewer.horos_displayOnlyKeyImages = only
+        viewer.horos_keyImagePopUpButton?.selectItem(at: only ? 1 : 0)
+        refreshStrip()
     }
 
     /// Marks as key images the images that have ROIs, in every frame.
@@ -272,12 +358,10 @@ import IsiXImaging
         let yes = NSNumber(value: true)
         let files = filesWithROIs()
         for file in files {
-            Self.setMark(yes, of: file)
-        }
-
-        for file in files {
             browser.remoteDatabase(of: file)?.object(file, setValue: yes, forKey: Self.keyImageKey)
         }
+
+        Self.setMark(yes, of: files)
 
         viewer.buildMatrixPreview(false)
         viewer.horos_imageView?.needsDisplay = true
@@ -320,7 +404,8 @@ import IsiXImaging
     }
 
     /// Marks or unmarks every image of every frame, then refreshes the
-    /// thumbnails, the view, the database and the check box.
+    /// thumbnails, the view, the database and the check box. Asks before it
+    /// replaces a choice of images made by hand, which nothing brings back.
     func markEveryImage(asKeyImage key: Bool) {
         if viewer.horos_postprocessed {
             alertPostProcessed()
@@ -329,13 +414,12 @@ import IsiXImaging
 
         let value = NSNumber(value: key)
         let files = everyFile()
-        for file in files {
-            Self.setMark(value, of: file)
-        }
-
+        guard confirmsReplacingMarks(of: files, with: key) else { return }
         for file in files {
             browser.remoteDatabase(of: file)?.object(file, setValue: value, forKey: Self.keyImageKey)
         }
+
+        Self.setMark(value, of: files)
 
         viewer.willChangeValue(forKey: "KeyImageCounter")
         viewer.didChangeValue(forKey: "KeyImageCounter")
@@ -346,6 +430,33 @@ import IsiXImaging
 
         adjustControls()
         refreshStrip()
+    }
+
+    /// "Do not ask again" of the question below.
+    private static let skipsReplacingMarksQuestion = PreferenceKey<Bool>("KeyImagesMarkAllSkipWarning")
+
+    /// Whether to mark or unmark all of `files`: asked when some of them are
+    /// key images and not all, unless the user no longer wants the question.
+    private func confirmsReplacingMarks(of files: [NSManagedObject], with key: Bool) -> Bool {
+        let preferences = viewer.sessionGraph.preferences
+        guard let marked = KeyImageNavigation.marksLost(markingAll: [files], isKey: { Self.isMarked($0) }),
+              !preferences[Self.skipsReplacingMarksQuestion] else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = key ? NSLocalizedString("Mark all images of this series as key images?", comment: "Title of the question before every image of the series becomes a key image")
+            : NSLocalizedString("Unmark all key images of this series?", comment: "Title of the question before no image of the series is a key image any more")
+        alert.informativeText = String(format: NSLocalizedString("%ld of %ld images are key images. This selection will be replaced, and Undo does not bring it back.", comment: "Key images: the number marked by hand, then the number of images of the series"),
+                                       marked, files.count)
+        alert.addButton(withTitle: key ? NSLocalizedString("Mark All", comment: "Button: every image of the series becomes a key image")
+            : NSLocalizedString("Unmark All", comment: "Button: no image of the series is a key image any more"))
+        alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = NSLocalizedString("Do not ask again", comment: "")
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        if alert.suppressionButton?.state == .on {
+            preferences.set(true, for: Self.skipsReplacingMarksQuestion)
+        }
+        return true
     }
 
     /// A value read as Objective-C's BOOL reads it: any non-zero value on
@@ -359,9 +470,13 @@ import IsiXImaging
     }
 
     /// Shows image `index` of the series and synchronizes the other viewers.
-    private func show(keyImage index: Int) {
+    /// Within the series shown (`movingOthers`), those that follow by relative
+    /// index are told how far this one moved, and go as far; the place of an
+    /// image in a series just loaded is no move from the one before it.
+    private func show(keyImage index: Int, movingOthers: Bool = false) {
+        let previous = Int(viewer.horos_imageView?.curImage ?? 0)
         viewer.horos_imageView?.setIndex(Int(truncatingIfNeeded: index))
-        viewer.horos_imageView?.sendSyncMessage(0)
+        viewer.horos_imageView?.sendSyncMessage(movingOthers ? Int(viewer.horos_imageView?.curImage ?? 0) - previous : 0)
         viewer.adjustSlider()
         viewer.horos_imageView?.displayIfNeeded()
     }

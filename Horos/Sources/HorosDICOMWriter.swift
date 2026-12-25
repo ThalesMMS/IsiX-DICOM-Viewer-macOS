@@ -155,7 +155,8 @@ import IsiXDICOMFile
             let text = conditionText(of: error)
             NSLog("HorosDICOMWriter: %@ not converted to %@: %@", (source as NSString).lastPathComponent, transferSyntaxUID, text)
             throw NSError(domain: "HorosDICOMTranscoding", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "The file could not be written in \(transferSyntaxUID): \(text)"])
+                NSLocalizedDescriptionKey: "The file could not be written in \(transferSyntaxUID): \(text)",
+                NSUnderlyingErrorKey: error])
         }
     }
 }

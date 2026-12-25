@@ -142,10 +142,15 @@ public enum SourceListRules {
         }
     }
 
-    /// The address a source found by Bonjour is listed with: the first IPv4
-    /// address, else the first IPv6 one.
-    public static func preferredAddress(_ addresses: [ServiceAddress]) -> ServiceAddress? {
-        addresses.first(where: \.isIPv4) ?? addresses.first { !$0.isIPv4 }
+    /// The address a source found by Bonjour is listed with: the one it has
+    /// (`current`) while the service still answers there, else the first IPv4
+    /// address, else the first IPv6 one. DNS-SD resolves the port apart from
+    /// the addresses, which then carry none: such an address answers at
+    /// `servicePort`.
+    public static func preferredAddress(_ addresses: [ServiceAddress], servicePort: Int, current: String?) -> ServiceAddress? {
+        var found = addresses.first { $0.host == current } ?? addresses.first(where: \.isIPv4) ?? addresses.first
+        if found?.port == 0, servicePort > 0 { found?.port = servicePort }
+        return found
     }
 
     // MARK: Mounted volumes
@@ -165,6 +170,15 @@ public enum SourceListRules {
     public enum MountKind: Int, Sendable, Equatable {
         case generic = 0
         case iPod = 1
+    }
+
+    /// Whether the volume at `path` was mounted for the user. One mounted out of
+    /// the Finder's sight was not: so does `hdiutil` mount the image it is
+    /// filling, for as long as that takes, and the image of a burn has a
+    /// DICOMDIR as a disc has. A volume that does not say is the user's.
+    public static func isMountedForTheUser(volumeAtPath path: String) -> Bool {
+        let values = try? URL(fileURLWithPath: path, isDirectory: true).resourceValues(forKeys: [.volumeIsBrowsableKey])
+        return values?.volumeIsBrowsable != false
     }
 
     /// The kind of a mounted volume from what `diskutil info` says of it and
@@ -220,12 +234,15 @@ public enum SourceListRules {
         case localToLocal
         /// Files uploaded to the server of a shared database.
         case localToShared
-        /// Images sent to a DICOM node through the send window.
-        case localToNode
+        /// Images sent to a DICOM node through the send window, which first
+        /// downloads those of a shared database: this computer sends them, and
+        /// says what the node refused.
+        case toNode
         /// Files of a shared database fetched into a local database.
         case sharedToLocal
-        /// The server of a shared database asked to send its images on.
-        case sharedToRemote
+        /// The server of a shared database asked to send its images on to
+        /// another shared database. It answers nothing about how that went.
+        case sharedToShared
     }
 
     /// The route of a copy; nil when there is none.
@@ -234,9 +251,9 @@ public enum SourceListRules {
         switch (local, destination) {
         case (true, .localDatabase): return .localToLocal
         case (true, .sharedDatabase): return .localToShared
-        case (true, .dicomNode): return .localToNode
+        case (_, .dicomNode): return .toNode
         case (false, .localDatabase): return .sharedToLocal
-        case (false, .sharedDatabase), (false, .dicomNode): return .sharedToRemote
+        case (false, .sharedDatabase): return .sharedToShared
         }
     }
 

@@ -13,6 +13,11 @@ import Testing
 @testable import IsiXSegmentation
 
 @Suite struct MaskPanelModelTests {
+    @Test func onlyALoadStopsWhenTheViewerCloses() {
+        #expect(MaskPanelWork.load.stopsWithViewer)
+        #expect(!MaskPanelWork.save.stopsWithViewer)
+    }
+
     private static let series = MaskVolumeKey(studyInstanceUID: "1.2", seriesInstanceUID: "1.2.3", frameOfReferenceUID: "1.2.9", phase: 0)
 
     /// 100 labels, the first half in one group and the second in another, as the probe plug-in lays them.
@@ -98,7 +103,7 @@ import Testing
         #expect(store.planes(on: Self.series, at: Self.place(1)).count == 1)
         // A viewer left without a layer shows the next one it is given.
         store.setHidden(true)
-        _ = store.detach(keepingSeriesOf: nil)
+        _ = store.detach(keepingSeriesOf: [])
         #expect(!store.isHidden)
         try store.add(try Self.layer())
         #expect(store.planes(on: Self.series, at: Self.place(0)).count == 1)
@@ -131,7 +136,7 @@ import Testing
         #expect(throws: MaskLayerError.self) { try store.setGlobalOpacity(.nan) }
         #expect(store.globalOpacity == 0.5)
         // It stays when the layers go.
-        _ = store.detach(keepingSeriesOf: nil)
+        _ = store.detach(keepingSeriesOf: [])
         #expect(store.globalOpacity == 0.5)
     }
 

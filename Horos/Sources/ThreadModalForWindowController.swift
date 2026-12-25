@@ -63,6 +63,59 @@ fileprivate func threadModalForWindowControllerDLog(_ message: String) {
 /// The KVO context of the controller's observations of its thread.
 fileprivate let ThreadModalForWindowControllerObservationContext = IdentityToken()
 
+/// When the progress bar is drawn again. Work in a fast loop tells its progress
+/// far more often than it is worth drawing.
+enum ProgressBarRefresh {
+    /// The least time between two values drawn.
+    static let interval: TimeInterval = 0.1
+
+    /// Whether what the bar shows is no longer the progress of the work; nil is
+    /// a progress that is not known, for which the bar is animated.
+    static func isStale(shown: Double?, progress: Double?) -> Bool {
+        guard let shown, let progress else { return (shown == nil) != (progress == nil) }
+        // The bar goes from 0 to 1, whatever the work tells.
+        return min(max(shown, 0), 1) != min(max(progress, 0), 1)
+    }
+
+    /// Whether to draw `progress` now, `elapsed` after the last time. The change
+    /// between a value and the animated bar never waits: the work that tells it
+    /// may tell nothing more until it ends. A value left out is drawn by the
+    /// window's timer.
+    static func isDue(shown: Double?, progress: Double?, elapsed: TimeInterval) -> Bool {
+        (shown == nil) != (progress == nil) || elapsed > interval
+    }
+}
+
+/// What a thread made for it does, once.
+/// `@unchecked Sendable`: the work is handed to that thread as it starts and let go
+/// there, and the thread that made it only waits for the end.
+private final class WorkOnItsOwnThread: @unchecked Sendable {
+    private var work: (() -> Void)?
+    private let end = DispatchSemaphore(value: 0)
+
+    init(_ work: @escaping () -> Void) {
+        self.work = work
+    }
+
+    func start(name: String?) {
+        let thread = Thread { [self] in
+            autoreleasepool {
+                work?()
+                work = nil
+            }
+            end.signal()
+        }
+        thread.name = name
+        thread.qualityOfService = .userInitiated
+        // As much as the main thread has, whose work this was.
+        thread.stackSize = 8 << 20
+        thread.start()
+    }
+
+    /// Whether the work ended, asked until it has.
+    var hasEnded: Bool { end.wait(timeout: .now()) == .success }
+}
+
 @objc(ThreadModalForWindowController)
 public final class ThreadModalForWindowController: NSWindowController {
     // The former ivars.
@@ -75,7 +128,6 @@ public final class ThreadModalForWindowController: NSWindowController {
     private var observingProgress = false
     private var sheetReleased = false
     private var completionTimer: Timer?
-    private var _lastDisplayedProgress: CGFloat = 0
     /// A copy of the status text the status box was last sized for.
     private var _lastPositionedStatus: NSString?
     private var lastGUIUpdate: TimeInterval = 0
@@ -113,7 +165,6 @@ public final class ThreadModalForWindowController: NSWindowController {
         super.init(window: nil)
 
         _isValid = true
-        _lastDisplayedProgress = -1
 
         thread?.threadDictionary.setObject(self, forKey: NSThreadModalForWindowControllerKey as NSString)
 
@@ -125,7 +176,7 @@ public final class ThreadModalForWindowController: NSWindowController {
         NotificationCenter.default.addObserver(self, selector: #selector(closeNotification(_:)), name: NSApplication.willTerminateNotification, object: nil)
         // Compatibility for legacy and SDK-supplied NSThread subclasses/target selectors.
         // The timer and all lifecycle cleanup belong to main.
-        completionTimer = Timer(timeInterval: 0.1, target: self, selector: #selector(checkCompletion(_:)), userInfo: nil, repeats: true)
+        completionTimer = Timer(timeInterval: ProgressBarRefresh.interval, target: self, selector: #selector(checkCompletion(_:)), userInfo: nil, repeats: true)
         RunLoop.main.add(completionTimer!, forMode: .common)
 
         _ = Unmanaged.passUnretained(self).retain()
@@ -135,7 +186,59 @@ public final class ThreadModalForWindowController: NSWindowController {
             }
         } else {
             self.window?.makeKeyAndOrderFront(self)
+            showWhileMainThreadWorks()
         }
+    }
+
+    /// Whether the main thread serves this window while another does the work.
+    private var isServed = false
+
+    /// Whether the work this window shows holds the main thread: its run loop
+    /// does not turn until the work ends.
+    private var showsWorkOfMainThread: Bool { return !isServed && _docWindow == nil && _thread?.isMainThread == true }
+
+    /// Does `work` on a thread of its own and returns once it has ended. Meanwhile
+    /// the main thread runs a modal session of this window, a sheet or not: it is
+    /// drawn as any other, its bar moves, and the user can reach no other window nor
+    /// quit. For long work that the code on the main thread cannot go on without.
+    ///
+    /// The main run loop turns, with its timers, its main queue and what other
+    /// threads send it: the caller must be ready for that. `work` must not wait for
+    /// the main queue, which a caller inside one of its blocks keeps, nor for a lock
+    /// the caller holds, and catches what it raises.
+    ///
+    /// What is served meanwhile can raise too, a timer of a plugin for one, and a
+    /// modal session lets that through. It is reported, as the application's own
+    /// loop does, and goes no further: the caller would take it for a failure of
+    /// the work, and go on while the work is still being done.
+    func serve(during work: @escaping () -> Void) {
+        func reporting(_ body: () -> Void) {
+            if let raised = HorosObjCException.caught(body) { NSApp.reportException(raised) }
+        }
+        let work = WorkOnItsOwnThread(work)
+        isServed = true
+        defer { isServed = false }
+        work.start(name: _thread?.name)
+        var session: NSApplication.ModalSession?
+        reporting { session = self.window.map { NSApp.beginModalSession(for: $0) } }
+        while !work.hasEnded {
+            autoreleasepool {
+                reporting { if let session { _ = NSApp.runModalSession(session) } }
+                // The session returns at once with no event: wait for what comes next.
+                reporting { _ = RunLoop.main.run(mode: .modalPanel, before: Date(timeIntervalSinceNow: 0.03)) }
+            }
+        }
+        reporting { if let session { NSApp.endModalSession(session) } }
+    }
+
+    /// Sends what was drawn to the screen now. AppKit orders a window in, gives
+    /// it its size and shows its layers when the transaction of the main run loop
+    /// is committed, which work on the main thread puts off until it ends: the
+    /// window answered that it was visible, and was never on the screen.
+    private func showWhileMainThreadWorks() {
+        guard showsWorkOfMainThread else { return }
+        self.window?.displayIfNeeded()
+        CATransaction.flush()
     }
 
     public required init?(coder: NSCoder) {
@@ -168,6 +271,8 @@ public final class ThreadModalForWindowController: NSWindowController {
             self.thread?.addObserver(self, forKeyPath: NSThreadSupportsBackgroundingKey, options: .initial, context: ThreadModalForWindowControllerObservationContext.pointer)
 
             if self.docWindow == nil && Thread.isMainThread {
+                // An animation, to open or to close, would wait for the run loop.
+                if showsWorkOfMainThread { self.window?.animationBehavior = .none }
                 self.window?.center()
                 NSApp.activate(ignoringOtherApps: true)
                 self.window?.makeKeyAndOrderFront(self)
@@ -222,7 +327,53 @@ public final class ThreadModalForWindowController: NSWindowController {
     private func checkCompletion(_ timer: Timer) {
         if _thread?.isFinished == true || (_thread as? N2BlockThread)?.operationFinished == true {
             invalidateOnMainActor()
+        } else if let thread = _thread {
+            HorosObjCException.synchronized(thread) { drawSkippedProgress(of: thread) }
         }
+    }
+
+    /// The last value of a fast loop, which came too soon after the one before
+    /// to be drawn, and which nothing follows while the work does something else.
+    private func drawSkippedProgress(of thread: Thread) {
+        guard thread.threadDictionary === _retainedThreadDictionary, let bar = self.progressIndicator,
+              ProgressBarRefresh.isStale(shown: bar.isIndeterminate ? nil : bar.doubleValue,
+                                         progress: thread.progress < 0 ? nil : Double(thread.subthreadsAwareProgress)) else { return }
+        drawProgress(of: thread)
+    }
+
+    private func drawProgress(of thread: Thread) {
+        let value = Double(thread.subthreadsAwareProgress), isKnown = thread.progress >= 0
+        guard ProgressBarRefresh.isDue(shown: self.progressIndicator?.isIndeterminate == false ? self.progressIndicator?.doubleValue : nil,
+                                       progress: isKnown ? value : nil,
+                                       elapsed: Date.timeIntervalSinceReferenceDate - lastGUIUpdate) else { return }
+        if isServed || showsWorkOfMainThread { replaceProgressIndicator(value: value, isKnown: isKnown) }
+        self.progressIndicator?.doubleValue = value
+        self.progressIndicator?.isIndeterminate = !isKnown
+        if !isKnown { self.progressIndicator?.startAnimation(self) }
+        self.progressIndicator?.displayIfNeeded()
+        lastGUIUpdate = Date.timeIntervalSinceReferenceDate
+    }
+
+    /// Puts a new bar, already at its value, in the place of the one shown. AppKit
+    /// takes a bar from what it shows to its next value, and out of its animation
+    /// for a progress not known, with animations that go on from one to the next
+    /// when the main run loop says that one ended. Work that holds the main thread
+    /// lets none end, and a modal session is slow to: the bar went on as if nothing
+    /// were known, or stood at the start. The first value of a bar is drawn as it is.
+    private func replaceProgressIndicator(value: Double, isKnown: Bool) {
+        guard let shown = self.progressIndicator, let parent = shown.superview,
+              isKnown || !shown.isIndeterminate else { return }
+        let bar = NSProgressIndicator(frame: shown.frame)
+        bar.autoresizingMask = shown.autoresizingMask
+        bar.style = shown.style
+        bar.controlSize = shown.controlSize
+        bar.minValue = shown.minValue
+        bar.maxValue = shown.maxValue
+        bar.usesThreadedAnimation = shown.usesThreadedAnimation
+        bar.isIndeterminate = !isKnown
+        bar.doubleValue = value
+        parent.replaceSubview(shown, with: bar)
+        self.progressIndicator = bar
     }
 
     public override func close() {
@@ -337,18 +488,11 @@ public final class ThreadModalForWindowController: NSWindowController {
     }
 
     private func threadDidChange(_ obj: Thread, _ keyPath: String?) {
+            let lastProgressDrawn = lastGUIUpdate
             HorosObjCException.synchronized(obj) {
                 if obj.threadDictionary === _retainedThreadDictionary {
                     if keyPath == NSThreadProgressKey {
-                        // display
-                        if Date.timeIntervalSinceReferenceDate - lastGUIUpdate > 0.1 {
-                            self.progressIndicator?.doubleValue = Double(self.thread.subthreadsAwareProgress)
-                            self.progressIndicator?.isIndeterminate = self.thread.progress < 0
-                            if self.thread.progress < 0 { self.progressIndicator?.startAnimation(self) }
-                            _lastDisplayedProgress = obj.progress
-                            self.progressIndicator?.displayIfNeeded()
-                            lastGUIUpdate = Date.timeIntervalSinceReferenceDate
-                        }
+                        drawProgress(of: obj)
                     }
 
                     if keyPath == NSThreadNameKey {
@@ -376,6 +520,8 @@ public final class ThreadModalForWindowController: NSWindowController {
             }
 
             repositionViews()
+            // The progress changes far more often than it is drawn.
+            if keyPath != NSThreadProgressKey || lastGUIUpdate != lastProgressDrawn { showWhileMainThreadWorks() }
     }
 
     public override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey: Any]?, context: UnsafeMutableRawPointer?) {

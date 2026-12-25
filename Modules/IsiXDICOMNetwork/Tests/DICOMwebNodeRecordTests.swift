@@ -95,6 +95,9 @@ struct DICOMwebNodeRecordTests {
         record.maximumRequests = 99
         record.seriesOrder = -1
         #expect(record.maximumRequests == 16 && record.seriesOrder == 0)
+        // The listing of a study, four searches at once, has connections of
+        // its own beside the most transfers a node may be given.
+        #expect(DICOMwebNodeRecord.connectionsPerHost >= record.maximumRequests + 4)
         let written = record.propertyList
         #expect(written["CredentialID"] == nil && written["LegacyCredential"] == nil && written["ExcludeSeries"] == nil)
         #expect(isBoolean(written["QR"]) && written["MaxRequests"] as? Int == 16)

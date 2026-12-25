@@ -41,6 +41,12 @@ public struct RoutingSelectionError: Error, Sendable, Hashable {
     public init(_ reason: String) {
         self.reason = reason
     }
+
+    /// The reason an exception gives, without the addresses of the objects it
+    /// names: the same problem reads the same for every image.
+    public init(raised reason: String) {
+        self.reason = reason.replacingOccurrences(of: " 0x[0-9a-fA-F]+", with: "", options: .regularExpression)
+    }
 }
 
 /// Which imported files each autorouting rule sends.
@@ -56,15 +62,65 @@ public enum RoutingSelection {
         }
     }
 
+    /// What a rule did with the files it was applied to.
+    public struct Outcome: Sendable, Hashable {
+        /// Why a rule takes none of the files it was given, or not now.
+        public enum Refusal: Sendable, Hashable {
+            /// None matches its filter, filter type and images only.
+            case noMatch
+            /// Its filter cannot be applied.
+            case filterError(String)
+            /// Its destination has the studies of those that match.
+            case alreadyThere
+            /// Something else about the images cannot be worked out.
+            case failed(String)
+            /// Its schedule applies it at this date.
+            case waits(until: Date)
+            /// The time window of its schedule cannot be read.
+            case unreadableWindow
+            /// The images are not in a local database.
+            case notLocal
+        }
+
+        public var rule: RoutingRule
+        /// What it sends: those it takes of the files given, and earlier studies.
+        public var files: [RoutedFile]
+        /// The IDs of the files it takes of those given.
+        public var taken: Set<String>
+        /// Nil when it takes some.
+        public var refusal: Refusal?
+
+        public init(rule: RoutingRule, files: [RoutedFile] = [], taken: Set<String> = [], refusal: Refusal? = nil) {
+            self.rule = rule
+            self.files = files
+            self.taken = taken
+            self.refusal = refusal
+        }
+
+        /// The files for the queue; nil without any.
+        public var pick: Pick? {
+            files.isEmpty ? nil : Pick(rule: rule, files: files)
+        }
+
+        /// How many of the files given are taken by one rule or another.
+        public static func takenCount(_ outcomes: [Outcome]) -> Int {
+            outcomes.reduce(into: Set<String>()) { $0.formUnion($1.taken) }.count
+        }
+    }
+
     /// Applies each activated rule of `rules`, in their order, to `files`,
     /// and logs which rule matched how many: the rules that matched files,
     /// with their files.
     public static func apply(_ rules: [RoutingRule], to files: [RoutedFile], nodes: [DICOMNode],
                              databasePath: String, catalog: some RoutingCatalog, now: Date = Date()) -> [Pick] {
-        var picks: [Pick] = []
-        for rule in rules where rule.isActivated {
-            let chosen = (try? self.files(for: rule, of: files, nodes: nodes, databasePath: databasePath,
-                                          catalog: catalog, now: now)) ?? []
+        outcomes(of: rules, for: files, nodes: nodes, databasePath: databasePath, catalog: catalog, now: now).compactMap(\.pick)
+    }
+
+    /// The same, with what became of the files under each activated rule.
+    public static func outcomes(of rules: [RoutingRule], for files: [RoutedFile], nodes: [DICOMNode],
+                                databasePath: String, catalog: some RoutingCatalog, now: Date = Date()) -> [Outcome] {
+        rules.filter(\.isActivated).map { rule in
+            let outcome = self.outcome(of: rule, for: files, nodes: nodes, databasePath: databasePath, catalog: catalog, now: now)
 
             // Which rule queued which images, so a send that surprises someone
             // can be traced to the rule that asked for it.
@@ -75,15 +131,38 @@ public enum RoutingSelection {
             } else {
                 filterText = ""
             }
-            NSLog(" Autorouting rule \"%@\" -> %@: %d of %d image(s) matched%@",
-                  rule.loggedName, rule.entry[RoutingRule.Key.destination]?.text ?? "(null)",
-                  Int32(truncatingIfNeeded: chosen.count), Int32(truncatingIfNeeded: files.count), filterText)
-
-            if !chosen.isEmpty {
-                picks.append(Pick(rule: rule, files: chosen))
+            let problem: String
+            switch outcome.refusal {
+            case .filterError(let reason): problem = "; its filter cannot be applied: " + reason
+            case .failed(let reason): problem = "; it could not be applied: " + reason
+            default: problem = ""
             }
+            NSLog(" Autorouting rule \"%@\" -> %@: %d of %d image(s) matched%@%@",
+                  rule.loggedName, rule.entry[RoutingRule.Key.destination]?.text ?? "(null)",
+                  Int32(truncatingIfNeeded: outcome.files.count), Int32(truncatingIfNeeded: files.count), filterText, problem)
+            return outcome
         }
-        return picks
+    }
+
+    private static func outcome(of rule: RoutingRule, for files: [RoutedFile], nodes: [DICOMNode],
+                                databasePath: String, catalog: some RoutingCatalog, now: Date) -> Outcome {
+        func reason(_ error: any Error) -> String {
+            (error as? RoutingSelectionError)?.reason ?? error.localizedDescription
+        }
+        let matching: [RoutedFile]
+        do {
+            matching = try self.matching(rule, of: files, catalog: catalog)
+        } catch {
+            return Outcome(rule: rule, refusal: .filterError(reason(error)))
+        }
+        guard !matching.isEmpty else { return Outcome(rule: rule, refusal: .noMatch) }
+        do {
+            let chosen = try toSend(matching, for: rule, nodes: nodes, databasePath: databasePath, catalog: catalog, now: now)
+            let taken = Set(files.map(\.id)).intersection(chosen.map(\.id))
+            return Outcome(rule: rule, files: chosen, taken: taken, refusal: taken.isEmpty ? .alreadyThere : nil)
+        } catch {
+            return Outcome(rule: rule, refusal: .failed(reason(error)))
+        }
     }
 
     /// The files `rule` sends of `files`:
@@ -97,6 +176,13 @@ public enum RoutingSelection {
     ///   with at least as many images.
     public static func files(for rule: RoutingRule, of imported: [RoutedFile], nodes: [DICOMNode],
                              databasePath: String, catalog: some RoutingCatalog, now: Date = Date()) throws -> [RoutedFile] {
+        let files = try matching(rule, of: imported, catalog: catalog)
+        guard !files.isEmpty else { return files }
+        return try toSend(files, for: rule, nodes: nodes, databasePath: databasePath, catalog: catalog, now: now)
+    }
+
+    /// The files the settings of `rule` match.
+    private static func matching(_ rule: RoutingRule, of imported: [RoutedFile], catalog: some RoutingCatalog) throws -> [RoutedFile] {
         var files = imported
         switch rule.filterType {
         case 1: files = files.filter(\.isGeneratedByApp)
@@ -108,22 +194,34 @@ public enum RoutingSelection {
         if rule.imagesOnly {
             files = files.filter(\.isImageStorage)
         }
-        guard !files.isEmpty else { return files }
-
-        if rule.previousStudies > 0 {
-            files += try previousStudyFiles(for: rule, of: files, nodes: nodes, databasePath: databasePath,
-                                            catalog: catalog, now: now)
-        }
-
-        if rule.cfindTest {
-            files = try withoutStudiesAlreadyThere(files, rule: rule, nodes: nodes, catalog: catalog)
-        }
         return files
     }
 
-    /// The files of the earlier studies that go with `files`.
-    static func previousStudyFiles(for rule: RoutingRule, of files: [RoutedFile], nodes: [DICOMNode],
-                                   databasePath: String, catalog: some RoutingCatalog, now: Date) throws -> [RoutedFile] {
+    /// The matching `files`, with the earlier studies and without what the
+    /// destination has, as `rule` asks.
+    private static func toSend(_ matching: [RoutedFile], for rule: RoutingRule, nodes: [DICOMNode],
+                               databasePath: String, catalog: some RoutingCatalog, now: Date) throws -> [RoutedFile] {
+        var earlier: [RoutedFile] = []
+        do {
+            if rule.previousStudies > 0 {
+                try addPreviousStudyFiles(to: &earlier, for: rule, of: matching, nodes: nodes, databasePath: databasePath,
+                                          catalog: catalog, now: now)
+            }
+            let files = matching + earlier
+            guard rule.cfindTest else { return files }
+            return try withoutStudiesAlreadyThere(files, rule: rule, nodes: nodes, catalog: catalog)
+        } catch {
+            // Nothing is queued: the earlier studies go when the rule is applied again.
+            if let node = RoutingDestination.resolve(named: rule.destinationName, in: nodes, ruleName: rule.name).node {
+                PreviousRoutingStudies.release(studies: Set(earlier.compactMap(\.study.studyInstanceUID)), node: node, databasePath: databasePath)
+            }
+            throw error
+        }
+    }
+
+    /// Adds to `added` the files of the earlier studies that go with `files`.
+    private static func addPreviousStudyFiles(to added: inout [RoutedFile], for rule: RoutingRule, of files: [RoutedFile], nodes: [DICOMNode],
+                                              databasePath: String, catalog: some RoutingCatalog, now: Date) throws {
         let node = RoutingDestination.resolve(named: rule.destinationName, in: nodes, ruleName: rule.name).node
         var currentStudies: [RoutedStudy] = []
         var currentIDs = Set<String>()
@@ -131,7 +229,6 @@ public enum RoutingSelection {
             currentStudies.append(file.study)
         }
 
-        var added: [RoutedFile] = []
         var selected = Set<String>()
         for study in currentStudies {
             guard let node, let patientUID = study.patientUID, !patientUID.isEmpty else { continue }
@@ -155,7 +252,6 @@ public enum RoutingSelection {
                 }
             }
         }
-        return added
     }
 
     /// The order the earlier studies are tried in: the most recent first,

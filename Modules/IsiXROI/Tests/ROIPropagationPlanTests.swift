@@ -68,35 +68,89 @@ struct ROISetPixelsJobTests {
 
     @Test func theROIsWithTheSelectedNameAreFilled() {
         let names: [[String?]] = [["Liver", "Kidney"], [], [nil, "Liver"]]
-        #expect(job(.sameNameAsSelected).fills(movie: 1, movieCount: 3, roiNames: names, selectedName: "Liver")
-                == [Fill(movie: 1, slice: 0, roi: 0), Fill(movie: 1, slice: 2, roi: 1)])
-        #expect(job(.sameNameAsSelected).fills(movie: 0, movieCount: 1, roiNames: names, selectedName: nil).isEmpty)
-        #expect(job(.everyROI).fills(movie: 0, movieCount: 1, roiNames: names, selectedName: nil)
-                == [Fill(movie: 0, slice: 0, roi: 0), Fill(movie: 0, slice: 0, roi: 1), Fill(movie: 0, slice: 2, roi: 0),
-                    Fill(movie: 0, slice: 2, roi: 1)])
+        #expect(job(.sameNameAsSelected).fills(movie: 1, sliceCounts: [3, 3], roiNames: names, selectedName: "Liver")
+                == [Fill(movie: 1, slice: 0, rois: [0]), Fill(movie: 1, slice: 2, rois: [1])])
+        #expect(job(.sameNameAsSelected).fills(movie: 0, sliceCounts: [3], roiNames: names, selectedName: nil).isEmpty)
+        #expect(job(.everyROI).fills(movie: 0, sliceCounts: [3], roiNames: names, selectedName: nil)
+                == [Fill(movie: 0, slice: 0, rois: [0, 1]), Fill(movie: 0, slice: 2, rois: [0, 1])])
     }
 
     @Test func namesAreComparedAsTheyAreWritten() {
         // A precomposed and a decomposed "é" are two names.
-        #expect(job(.sameNameAsSelected).fills(movie: 0, movieCount: 1, roiNames: [["f\u{E9}mur"]], selectedName: "fe\u{301}mur").isEmpty)
+        #expect(job(.sameNameAsSelected).fills(movie: 0, sliceCounts: [1], roiNames: [["f\u{E9}mur"]], selectedName: "fe\u{301}mur").isEmpty)
     }
 
-    @Test func everyPixelFillsEachImageOfTheCurrentTimePointWhole() {
-        #expect(job(.everyPixel, in4D: true).fills(movie: 1, movieCount: 3, roiNames: [["a"], []], selectedName: "a")
-                == [Fill(movie: 1, slice: 0, roi: nil), Fill(movie: 1, slice: 1, roi: nil)])
+    @Test func anAbsentTargetCannotTurnOutsideIntoEveryPixel() {
+        let outside = job(.sameNameAsSelected, in4D: true, outside: true)
+        for name: String? in [nil, "missing"] {
+            #expect(outside.fills(movie: 0, sliceCounts: [2, 2], roiNames: [["other"], []], selectedName: name).isEmpty)
+        }
+        #expect(job(.everyROI, outside: true).fills(movie: 0, sliceCounts: [2], roiNames: [[], []], selectedName: nil).isEmpty)
+    }
+
+    @Test func everyPixelIgnoresThePreviousSideAndUsesEachRequestedStackLength() {
+        for outside in [false, true] {
+            let single = job(.everyPixel, outside: outside)
+            let all = job(.everyPixel, in4D: true, outside: outside)
+            #expect(single.fillsOutside && all.fillsOutside)
+            let current = [Fill(movie: 1, slice: 0, rois: []), Fill(movie: 1, slice: 1, rois: [])]
+            let counts = [1, 2, 0, 3]
+            #expect(single.fills(movie: 1, sliceCounts: counts, roiNames: [], selectedName: nil) == current)
+            let expected = [Fill(movie: 0, slice: 0, rois: [])] + current + (0..<3).map { Fill(movie: 3, slice: $0, rois: []) }
+            #expect(all.fills(movie: 1, sliceCounts: counts, roiNames: [["a"], []], selectedName: "a") == expected)
+        }
+        #expect(!job(.sameNameAsSelected).fillsOutside)
     }
 
     @Test func inFourDimensionsEachROIFillsTheSameImageOfEveryTimePoint() {
-        #expect(job(.everyROI, in4D: true).fills(movie: 1, movieCount: 2, roiNames: [["a"]], selectedName: nil)
-                == [Fill(movie: 0, slice: 0, roi: 0), Fill(movie: 1, slice: 0, roi: 0)])
+        #expect(job(.everyROI, in4D: true).fills(movie: 1, sliceCounts: [1, 2], roiNames: [["a"], ["a", "b"]], selectedName: nil)
+                == [Fill(movie: 0, slice: 0, rois: [0]), Fill(movie: 1, slice: 0, rois: [0]), Fill(movie: 1, slice: 1, rois: [0, 1])])
     }
 
     @Test func outsideAnImageWithoutAROIIsFilledWhole() {
-        let names: [[String?]] = [["a"], ["b"]]
-        #expect(job(.sameNameAsSelected, outside: true).fills(movie: 0, movieCount: 1, roiNames: names, selectedName: "a")
-                == [Fill(movie: 0, slice: 0, roi: 0), Fill(movie: 0, slice: 1, roi: nil)])
-        #expect(job(.sameNameAsSelected, in4D: true, outside: true).fills(movie: 0, movieCount: 2, roiNames: names, selectedName: "a")
-                == [Fill(movie: 0, slice: 0, roi: 0), Fill(movie: 1, slice: 0, roi: 0),
-                    Fill(movie: 0, slice: 1, roi: nil), Fill(movie: 1, slice: 1, roi: nil)])
+        let names: [[String?]] = [["a", "b", "a"], ["b"]]
+        #expect(job(.sameNameAsSelected, outside: true).fills(movie: 0, sliceCounts: [2], roiNames: names, selectedName: "a")
+                == [Fill(movie: 0, slice: 0, rois: [0, 2]), Fill(movie: 0, slice: 1, rois: [])])
+        #expect(job(.sameNameAsSelected, in4D: true, outside: true).fills(movie: 0, sliceCounts: [2, 2], roiNames: names, selectedName: "a")
+                == [Fill(movie: 0, slice: 0, rois: [0, 2]), Fill(movie: 1, slice: 0, rois: [0, 2]),
+                    Fill(movie: 0, slice: 1, rois: []), Fill(movie: 1, slice: 1, rois: [])])
+    }
+
+    @Test func outsideProtectsDisjointAndOverlappingRegionsThroughTheirLastRow() {
+        func square(_ x: Int) -> [ROIPixelPoint] {
+            [.init(x: x, y: 8), .init(x: x + 12, y: 8), .init(x: x + 12, y: 20), .init(x: x, y: 20)]
+        }
+        for x in [40, 16, 8] {
+            var union = ROIFillUnion(width: 64, height: 64)
+            union.include(polygon: square(8))
+            union.include(polygon: square(x))
+            var pixels = [Float](repeating: 101, count: 4096)
+            pixels.withUnsafeMutableBufferPointer { buffer in
+                let plane = ROIPlane(pixels: buffer.baseAddress!, width: 64, height: 64, sliceCount: 3,
+                                     orientation: 2, stackNo: 1, isRGB: false)
+                union.fillOutside(on: plane, minimum: 101, maximum: 101, value: 777)
+            }
+            let expected: [Float] = pixels.indices.map { i in
+                let inside = (8...20).contains(i / 64) && ((8...20).contains(i % 64) || (x...x + 12).contains(i % 64))
+                return inside ? 101 : 777
+            }
+            #expect(pixels == expected)
+        }
+    }
+
+    @Test func clippedBrushAndPolygonShareOneExteriorWithInclusiveIntensityLimits() {
+        var union = ROIFillUnion(width: 6, height: 3)
+        union.include(polygon: [.init(x: 3, y: -1), .init(x: 8, y: -1), .init(x: 8, y: 1), .init(x: 3, y: 1)])
+        let bytes: [UInt8] = [0, 1, 0, 2, 255, 0, 0, 1, 0, 0]
+        bytes.withUnsafeBufferPointer { data in
+            union.include(brush: ROITexture(bytes: data.baseAddress, width: 5, height: 2, originX: -1, originY: 1))
+        }
+        var pixels: [Float] = [99, 100, 101, 102, 103, 104, 105, 100, 101, 102, 103, 104, 105, 100, 101, 102, 103, 104, 105, 99]
+        pixels.withUnsafeMutableBufferPointer { buffer in
+            let plane = ROIPlane(pixels: buffer.baseAddress! + 1, width: 6, height: 3, sliceCount: 1,
+                                 orientation: 2, stackNo: 0, isRGB: false)
+            union.fillOutside(on: plane, minimum: 101, maximum: 104, value: 777)
+        }
+        #expect(pixels == [99, 100, 777, 777, 103, 104, 105, 100, 777, 102, 103, 104, 105, 100, 101, 777, 777, 777, 105, 99])
     }
 }

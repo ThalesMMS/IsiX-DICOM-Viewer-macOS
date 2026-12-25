@@ -13,6 +13,82 @@ import IsiXVolumeRendering
 import ObjectiveC
 import IsiXPreferences
 
+/// Shadow transmission is computed from the current frame's inputs. Only
+/// the request to replace an interactive pass can outlive that frame.
+@MainActor final class VolumeShadowDisplay {
+    private weak var toggle: NSButton?
+    private weak var slider: NSSlider?
+    private var generation = 0
+    private var finalPass = false
+    private var supported = false
+    var settings = VolumeShadowSettings() {
+        didSet {
+            generation &+= 1
+            updateControls()
+        }
+    }
+
+    func connect(toggle: NSButton, slider: NSSlider) {
+        self.toggle = toggle
+        self.slider = slider
+        updateControls()
+    }
+
+    private func updateControls() {
+        toggle?.state = settings.enabled ? .on : .off
+        slider?.floatValue = settings.intensity
+        toggle?.isEnabled = supported
+        slider?.isEnabled = supported
+    }
+
+    func prepare(_ snapshot: NSDictionary, in view: VRView, masks: Bool) -> NSDictionary {
+        generation &+= 1
+        let allowed = VolumeShadowSettings.supported(composite: view.renderingMode == 0, shaded: view.shading() != 0,
+                                                     rgb: view.isRGB(), fused: view.horosHasBlendingVolume,
+                                                     stereo: view.horosStereoMode() != 0, masks: masks, cinematic: view.cinematic != nil)
+        if allowed != supported {
+            supported = allowed
+            updateControls()
+        }
+        guard allowed, settings.strength > 0 else { return snapshot }
+        let result = NSMutableDictionary(dictionary: snapshot)
+        result["shadowStrength"] = NSNumber(value: settings.strength)
+        let step = (snapshot["sampleStep"] as? NSNumber)?.doubleValue ?? 0
+        let requested = (snapshot["requestedStep"] as? NSNumber)?.doubleValue ?? step
+        if !finalPass && (step > requested * 1.0001 || NSEvent.pressedMouseButtons != 0) {
+            result["interactiveShadows"] = true
+            refine(view, token: generation)
+        }
+        return result
+    }
+
+    private func refine(_ view: VRView, token: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self, weak view] in
+            guard let self, let view, self.generation == token, view.horosCanDrawFrame,
+                  view.window?.isVisible == true else { return }
+            if NSEvent.pressedMouseButtons != 0 {
+                self.refine(view, token: token)
+                return
+            }
+            self.finalPass = true
+            defer { self.finalPass = false }
+            view.display()
+        }
+    }
+
+    func prepareCapture(in view: VRView) -> Bool {
+        guard settings.strength > 0, supported else { return true }
+        finalPass = true
+        defer { finalPass = false }
+        let scene = view.horosVTKScene(fused: false)
+        var sampling = IsiXVTKVolumeSampling()
+        let restore = (try? scene.readSampling(&sampling)) != nil && sampling.minimumImageSampleDistance > Double(view.lod())
+        if restore { view.horos_vtk.setVolumeMinimumImageSampleDistance(view.lod()) }
+        defer { if restore { view.horos_vtk.setVolumeMinimumImageSampleDistance(Float(sampling.minimumImageSampleDistance)) } }
+        return view.horosRenderFrame()
+    }
+}
+
 /// The window may draw again without a change to the image. Match the
 /// sampling grid and scene before reusing a partial or completed average.
 @MainActor final class CinematicDisplay {
@@ -36,7 +112,7 @@ import IsiXPreferences
     }
 
     func next(in view: VRView, fused: Bool, snapshot: [String: NSObject], region: [NSNumber],
-              width: Int, height: Int, depth: Data?) -> Range<Int> {
+              width: Int, height: Int, depth: Data?, masks: [VolumeMaskLayer]?, selection: VolumeVisibility?) -> Range<Int> {
         let layer = fused ? secondary : primary
         if capturing {
             invalidate()
@@ -49,6 +125,10 @@ import IsiXPreferences
         }
         scene["grid"] = (region + [NSNumber(value: width), NSNumber(value: height)]) as NSObject
         scene["depth"] = depth as NSData?
+        if let masks, !masks.isEmpty {
+            scene["masks"] = masks.flatMap { [$0.voxelKey, $0.paletteKey] } as NSArray
+        }
+        if let selection { scene["selection"] = selection.revision as NSUUID }
         if layer.scene != scene {
             layer.scene = scene
             layer.picture = nil
@@ -89,6 +169,15 @@ private enum MPRVolumeMetalSlots {
     /// The renderer's count at the frame shown from its texture, while VTK's
     /// image does not hold that frame.
     static let unwrittenFrame = IdentityToken()
+    static let projectedValues = IdentityToken()
+}
+
+/// The values Metal projected for a full-depth capture, before the ray-cast
+/// image takes them in 16 bits: a float a pixel, rows top first.
+final class ProjectedValues {
+    let values: Data, width: Int, height: Int
+
+    init(values: Data, width: Int, height: Int) { (self.values, self.width, self.height) = (values, width, height) }
 }
 
 /// The 3D view's state as the Metal volume renderer takes it. VTK's objects
@@ -147,8 +236,15 @@ extension VRView {
         }
     }
 
+    /// The values of the volume's last full-depth projection, when Metal made it.
+    var horosProjectedValues: ProjectedValues? {
+        get { objc_getAssociatedObject(self, MPRVolumeMetalSlots.projectedValues.key) as? ProjectedValues }
+        set { objc_setAssociatedObject(self, MPRVolumeMetalSlots.projectedValues.key, newValue, .OBJC_ASSOCIATION_RETAIN_NONATOMIC) }
+    }
+
     private func renderMetalImage(in scene: IsiXVTKVolumeScene, fused: Bool) -> Bool {
         if !fused {
+            horosProjectedValues = nil
             objc_setAssociatedObject(self, MPRVolumeMetalSlots.unwrittenFrame.key, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
             // Until this render shows its own picture, the frame is VTK's image.
             (horos_horosPresenter as? VRPresenter)?.showVolumeImage()
@@ -184,6 +280,7 @@ extension VRView {
         }
 
         var pixels: NSData?, picture: NSData?, direct: MTLTexture?
+        var refining = false
         let opacity = NSMutableData()
         var image = IsiXVTKRayCastImageInfo()
         if (try? scene.readRayCastImage(&image)) == nil, reason == nil { reason = "The 3D view has no volume yet." }
@@ -203,11 +300,16 @@ extension VRView {
                 MetalPerformanceTrace.recordHost("vr.host_snapshot", startedAt: snapshotFrom)
             }
             let masks = fused ? nil : horosVolumeMaskLayers()
+            let selection = masks == nil || renderingMode != 0 ? nil : structures.selection
+            if !fused, controller.volumeView === self, controller.styleName != "noNib", let current = snapshot {
+                snapshot = volumeShadows.prepare(current, in: self, masks: masks?.isEmpty == false || selection != nil)
+                refining = (snapshot?["interactiveShadows"] as? NSNumber)?.boolValue == true
+            }
             let progressive = renderingMode == 0 && !(fused ? horosIsBlendingRGB : isRGB())
-                && (masks?.isEmpty ?? true) && horosStereoMode() == StereoMode.off.rawValue ? cinematic : nil
+                && horosStereoMode() == StereoMode.off.rawValue ? cinematic : nil
             let samples = progressive?.next(in: self, fused: fused, snapshot: snapshot as? [String: NSObject] ?? [:],
                                              region: region,
-                                             width: width, height: height, depth: depth) ?? 0..<1
+                                             width: width, height: height, depth: depth, masks: masks, selection: selection) ?? 0..<1
             if samples.isEmpty, let progressive {
                 picture = (fused ? progressive.secondary : progressive.primary).picture as NSData?
             }
@@ -219,7 +321,7 @@ extension VRView {
                 for sample in samples {
                     pixels = try controller.horosVolumeMetalRender(snapshot ?? [:], fused: fused, width: width, height: height,
                                                                    imageRegion: region, geometryDepth: depth, scalarOut: opacity, forVTK: true,
-                                                                   picture: direct, masks: masks, sample: UInt32(sample))
+                                                                   picture: direct, masks: masks, selection: selection, sample: UInt32(sample))
                     if sample > 0, let progressive, let pixels {
                         let layer = fused ? progressive.secondary : progressive.primary
                         guard let rgba = Self.volumePicture(bgra: pixels, scalar: opacity, projection: nil),
@@ -234,6 +336,10 @@ extension VRView {
                 if let start, !samples.isEmpty {
                     MetalPerformanceTrace.record("vr.cinematic", startedAt: start,
                                                  extra: ["samples": samples.upperBound - 1, "capture": progressive?.capturing == true])
+                }
+                if let progressive, !progressive.capturing {
+                    let layer = fused ? progressive.secondary : progressive.primary
+                    refining = layer.sequence.count < CinematicSequence.still
                 }
             } catch {
                 reason = error.localizedDescription
@@ -265,7 +371,14 @@ extension VRView {
             horosSetWindowText(String(format: "WL: %.4g WW: %.4g\n%@", Double(wl), Double(ww), status))
         }
         guard reason == nil else { return false }
+        func recordQuality() {
+            volumeQuality.quality.include(imageDistance: 0, requested: 0,
+                                         step: (snapshot?["sampleStep"] as? NSNumber)?.doubleValue ?? 0,
+                                         requestedStep: (snapshot?["requestedStep"] as? NSNumber)?.doubleValue ?? 0,
+                                         refining: refining)
+        }
         if direct != nil, let presenter = horos_horosPresenter as? VRPresenter, let renderer = controller.horosVolumeMetalRenderer {
+            recordQuality()
             presenter.showVolumePicture()
             objc_setAssociatedObject(self, MPRVolumeMetalSlots.unwrittenFrame.key, renderer.renderCount, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
             MetalPerformanceTrace.recordHost("vr.host_convert", startedAt: convertedFrom)
@@ -292,7 +405,9 @@ extension VRView {
             }
             written = true
         }
+        if written, fullDepth, !fused { horosProjectedValues = ProjectedValues(values: opacity as Data, width: width, height: height) }
         MetalPerformanceTrace.recordHost(fused ? "vr.fusion.host_convert" : "vr.host_convert", startedAt: convertedFrom)
+        if written { recordQuality() }
         return written
     }
 
@@ -302,12 +417,14 @@ extension VRView {
     /// nothing of masks and leaves the renderer's as they are: a preset's
     /// preview, which shares the window's renderer, and the hidden renderer
     /// of a reformatting window, whose planes draw the layers themselves.
-    private func horosVolumeMaskLayers() -> [VolumeMaskLayer]? {
+    func horosVolumeMaskLayers() -> [VolumeMaskLayer]? {
         guard let controller: VRController = self.controller(), controller.volumeView === self,
               controller.styleName != "noNib" else { return nil }
         guard renderingMode == 0, let viewer = controller.viewer() else { return [] }
-        return ViewerMaskLayers.existing(for: viewer)?.volumeLayers(phase: Int(controller.curMovieIndex()),
-                                                                    frameOfReferenceUID: horosFirstPix?.frameofReferenceUID) ?? []
+        let store = ViewerMaskLayers.existing(for: viewer)
+        let layers = store?.volumeLayers(phase: Int(controller.curMovieIndex()),
+                                        frameOfReferenceUID: horosFirstPix?.frameofReferenceUID) ?? []
+        return structures.prepare(layers, store: store, in: self)
     }
 
     /// Why the mapper refused the ray-cast geometry, one text per cause so that
@@ -417,7 +534,7 @@ extension VRView {
         guard fused ? horosIsBlendingRGB : isRGB() else { return ["error": "The volume is not RGB."] }
         do {
             if refresh { try scene.initializeVolumeTables() }
-            var tables: [NSDictionary] = []
+            var tables = [[String: Any]]()
             for table in try scene.componentTables() where table.weight != 0 {
                 // The alpha component carries no colour; it is weighted 0 (setup of the view).
                 if table.component == 0 { return ["error": "An RGB volume that weighs its alpha keeps the original renderer."] }
@@ -426,7 +543,7 @@ extension VRView {
                     "component": NSNumber(value: Int32(table.component)), "weight": NSNumber(value: table.weight),
                     "shift": NSNumber(value: table.shift), "scale": NSNumber(value: table.scale),
                     "size": NSNumber(value: Int32(table.size)), "opacity": opacity, "colour": colour]
-                tables.append(entry as NSDictionary)
+                tables.append(entry)
             }
             return ["tables": tables]
         } catch {
@@ -443,6 +560,7 @@ extension VRView {
     }
 
     @objc public func horosSetMPRVolumeMetal(_ on: Bool) {
+        horosProjectedValues = nil
         objc_setAssociatedObject(self, &MPRVolumeMetalSlots.on, on ? true : nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         objc_setAssociatedObject(self, &MPRVolumeMetalSlots.drawn, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     }
@@ -660,26 +778,28 @@ extension VRView {
                 return ["error": "More than 32 crop planes use the original renderer."]
             }
             let shading = try Self.shading(scene, sampling: sampling)
+            let requestedStep = VolumeSamplingStep.composite(spacingX: sx, superSampling: superSampling)
             let sampleStep: Double = projection && scene.hasMapper
                 ? Double(Float(sampling.sampleDistance) / factor())
-                : VolumeSamplingStep.composite(spacingX: sx, superSampling: superSampling)
+                : requestedStep
                     * VolumeSamplingStep.interactionScale(minimumImageSampleDistance: scene.hasMapper ? sampling.minimumImageSampleDistance : 0,
                                                           lod: Double(lod()))
             let snapshot = NSMutableDictionary(dictionary: [
                 "camera": Self.numbers(view.camera), "near": NSNumber(value: view.near), "far": NSNumber(value: view.far),
                 "level": NSNumber(value: level), "width": NSNumber(value: windowWidth),
-                "clut": clut, "opacity": Self.numbers(opacity), "mode": NSNumber(value: renderingMode),
+                "clut": clut, "opacity": Self.numbers(opacity), "mode": NSNumber(value: rayCastMode(renderingMode, of: first)),
                 "shading": shading, "clippingPlanes": Self.numbers(clippingPlanes),
                 "movieIndex": NSNumber(value: controller.curMovieIndex()),
                 "volume": volume, "volumeWidth": NSNumber(value: first.pwidth), "volumeHeight": NSNumber(value: first.pheight),
                 "volumeDepth": NSNumber(value: UInt(pix.count)),
                 "spacing": [NSNumber(value: sx), NSNumber(value: sy), NSNumber(value: dz)], "transform": transform,
                 "superSampling": NSNumber(value: horosSuperSampling), "sampleStep": NSNumber(value: sampleStep),
+                "requestedStep": NSNumber(value: projection ? sampleStep : requestedStep),
                 "anchoredProjection": NSNumber(value: projection), "projectionOpacity": Self.numbers(projectionOpacity),
                 "scalarBackground": NSNumber(value: isRGB() ? Float(-1) : controller.minimumValue())])
             if isRGB() {
                 snapshot["colourVolume"] = true
-                snapshot["componentTables"] = horosColourTables(fused: false, refresh: false)["tables"] ?? [NSDictionary]()
+                snapshot["componentTables"] = horosColourTables(fused: false, refresh: false)["tables"] ?? []
             }
             if let opacityTable {
                 snapshot["opacityTable"] = opacityTable
@@ -757,18 +877,20 @@ extension VRView {
             let shading = try Self.shading(scene, sampling: sampling)
             // The fused mapper samples in the same world frame and at the same
             // SampleDistance as the image's.
+            let requestedStep = VolumeSamplingStep.composite(spacingX: sx, superSampling: superSampling)
             let sampleStep: Double = projection
                 ? Double(Float(sampling.sampleDistance) / factor())
-                : VolumeSamplingStep.composite(spacingX: sx, superSampling: superSampling)
+                : requestedStep
                     * VolumeSamplingStep.interactionScale(minimumImageSampleDistance: sampling.minimumImageSampleDistance, lod: Double(lod()))
             let snapshot = NSMutableDictionary(dictionary: [
                 "camera": Self.numbers(view.camera), "near": NSNumber(value: view.near), "far": NSNumber(value: view.far),
                 "level": NSNumber(value: level), "width": NSNumber(value: windowWidth),
-                "clut": clut, "opacity": Self.numbers(opacity), "mode": NSNumber(value: renderingMode),
+                "clut": clut, "opacity": Self.numbers(opacity), "mode": NSNumber(value: rayCastMode(renderingMode, of: horos_blendingFirstObject)),
                 "shading": shading, "clippingPlanes": Self.numbers(clippingPlanes),
                 "volume": fused["volume"] ?? NSData(), "volumeWidth": NSNumber(value: width), "volumeHeight": NSNumber(value: height),
                 "volumeDepth": NSNumber(value: UInt(depth)),
                 "transform": transform, "superSampling": NSNumber(value: horosSuperSampling), "sampleStep": NSNumber(value: sampleStep),
+                "requestedStep": NSNumber(value: projection ? sampleStep : requestedStep),
                 "anchoredProjection": NSNumber(value: projection), "projectionOpacity": Self.numbers(projectionOpacity),
                 // A ray that misses the fused volume leaves 0 in VTK's 16-bit image.
                 "scalarBackground": horosIsBlendingRGB ? NSNumber(value: Int32(-1)) : fused["background"] ?? NSNumber(value: 0)])
@@ -776,7 +898,7 @@ extension VRView {
                 snapshot["colourVolume"] = true
                 snapshot["opacityTable"] = opacityTable
                 snapshot["projectionOpacityTable"] = projectionOpacityTable
-                snapshot["componentTables"] = horosColourTables(fused: true, refresh: false)["tables"] ?? [NSDictionary]()
+                snapshot["componentTables"] = horosColourTables(fused: true, refresh: false)["tables"] ?? []
             }
             return snapshot
         } catch {
@@ -827,7 +949,7 @@ extension VRView {
     /// The crop planes the renderer clips each ray against, in voxel index
     /// space, as VTK's ray caster clips it: the mapper's, and VTK's cropping
     /// regions when they are one box.
-    nonisolated private static func cuttingPlanes(_ scene: IsiXVTKVolumeScene, sampling: IsiXVTKVolumeSampling, width: Int, height: Int,
+    nonisolated static func cuttingPlanes(_ scene: IsiXVTKVolumeScene, sampling: IsiXVTKVolumeSampling, width: Int, height: Int,
                                       depth: Int) throws -> Result<[Float], VolumeCropPlanes.Refusal> {
         let planes = try scene.voxelClippingPlanes().withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
         let cropping = scene.hasMapper && sampling.cropping.boolValue
@@ -922,6 +1044,10 @@ extension VRView {
     /// A series is fused over the volume.
     var horosHasBlendingVolume: Bool { horos_vtk.hasBlendingVolume }
     var horosIsBlendingRGB: Bool { horos_isBlendingRGB }
+    /// Whether the ray caster's colour picture of the fused series was made with
+    /// that series' colour table: a grey series', in any mode. The voxels of a
+    /// colour series are drawn in their own colours, without the table.
+    @objc public func horosMPRFusedPictureHasItsColours() -> Bool { !horosIsBlendingRGB }
     /// The full-depth capture is on (prepareFullDepthCapture).
     var horosFullDepthMode: Bool { horos_fullDepthMode != 0 }
     /// The fused series' offset and factor into VTK's 16 bits, as offset and

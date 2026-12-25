@@ -6,6 +6,11 @@ ArchiveImport's (ArchiveImport.swift, on the IsiXDatabase password rule), on a
 thread ActivityThread starts; the extraction is ArchiveImport.unzip, in the
 same file. Both run verbatim against a recording database, thread manager and
 alert; only the user's answers are simulated.
+
+The offer to delete the archive waits for the import to say what became of each
+of its files (ImportedArchiveTracker of IsiXDatabase). The import is simulated
+here by its answer; test-archive-import-outcome.py runs the scan that gives it.
+Nothing goes to the real Trash: the call that moves the archive there is recorded.
 """
 from pathlib import Path
 import subprocess
@@ -35,11 +40,18 @@ end = source.index('    // MARK: Archives', start)
 made = source[start:end]
 start = end
 end = source.index('    // MARK: Encrypted archives of a CD', start)
-# The stand-in window is no NSWindow; the run suppresses the offer to delete.
-offer = 'ArchiveImport.offerToDelete(archive, in: self.browser.window, preferences: self.preferences)'
+# The stand-in window is no NSWindow: the offer to delete and the notice are alerts of their own.
 archives = source[start:end]
-assert offer in archives, 'the expansion no longer offers to delete the archive'
-archives = archives.replace(offer, 'ArchiveImport.offerToDelete(archive, in: nil, preferences: self.preferences)')
+for told in ('ArchiveImport.offerToDelete(archive, in: self.browser.window, ', 'ArchiveImport.tellKept(archive, outcome: outcome, in: self.browser.window)'):
+    assert told in archives, 'the import of an archive no longer ends with ' + told
+    archives = archives.replace(told, told.replace('self.browser.window', 'nil'))
+trash = 'try FileManager.default.trashItem(at: URL(fileURLWithPath: file), resultingItemURL: nil)'
+assert extraction.count(trash) == 1 and 'removeItem(atPath: file)' not in source, 'the archive is deleted for good, not moved to the Trash'
+# Which database an archive goes into without one named; the sheet that says so needs the browser's window.
+choice = (root / 'Horos/Sources/ImportDestinationChoice.swift').read_text()
+start = choice.index('    static func database(shown: DicomDatabase?) -> DicomDatabase? {')
+choice = '@MainActor enum ImportDestinationChoice {\n' + choice[start:choice.index('\n    }\n', start) + 7] + '}\n'
+extraction = extraction.replace(trash, 'try moveToTheTrash(file)')
 activity = request + made + '}\n\nextension ArchiveImport {\n' + archives + '}\n'
 
 header = r'''#import <AppKit/AppKit.h>
@@ -59,6 +71,10 @@ void HarnessSetWorkingDirectory(NSString *path);
 @interface DicomDatabase : NSObject
 @property(nonatomic,copy) NSString *incomingFolder;
 @property(nonatomic) unsigned importRequests;
+@property(nonatomic) BOOL isReadOnly;
+@property(class,nonatomic,retain,nullable) DicomDatabase *active;
++ (nullable DicomDatabase*)activeLocalDatabase NS_SWIFT_NAME(activeLocal());
+- (BOOL)isLocal;
 - (nullable NSString*)incomingDirPath;
 - (void)initiateImportFilesFromIncomingDirUnlessAlreadyImporting;
 @end
@@ -112,6 +128,11 @@ void DicomDatabaseLogError(const char* function, const char* file, int line, NSS
 }
 @end
 @implementation DicomDatabase
+static DicomDatabase *activeDatabase;
++ (DicomDatabase*)active { return activeDatabase; }
++ (void)setActive:(DicomDatabase*)database { activeDatabase = [database retain]; }
++ (DicomDatabase*)activeLocalDatabase { return activeDatabase; }
+- (BOOL)isLocal { return YES; }
 - (NSString*)incomingDirPath { return self.incomingFolder; }
 - (void)initiateImportFilesFromIncomingDirUnlessAlreadyImporting { self.importRequests++; }
 @end
@@ -130,6 +151,7 @@ void DicomDatabaseLogError(const char* function, const char* file, int line, NSS
 '''
 
 driver = r'''import AppKit
+import IsiXDatabase
 import IsiXPreferences
 // The single entry asks the database's own method, as DatabaseIngest does.
 struct DatabaseIngest {
@@ -148,6 +170,17 @@ nonisolated(unsafe) var prompts = 0, errors = 0, ticks = 0
 nonisolated(unsafe) var lastError = ""
 // Each prompt takes the next answer; nil leaves the sheet open; none left: "secret".
 nonisolated(unsafe) var answers: [String?] = []
+
+// What the alerts about an imported archive said, and the button pressed on them: Return's when nil.
+struct Told { let title: String, text: String, buttons: [String] }
+nonisolated(unsafe) var told: [Told] = []
+nonisolated(unsafe) var pressed: String?
+nonisolated(unsafe) var trashed: [String] = []
+nonisolated(unsafe) var trashFails = false
+func moveToTheTrash(_ file: String) throws {
+    if trashFails { throw CocoaError(.featureUnsupported) }
+    trashed.append((file as NSString).lastPathComponent)
+}
 
 // Only user decisions are simulated: this NSAlert stands in for AppKit's in
 // the code under test, records what it is asked and answers like a user.
@@ -170,8 +203,15 @@ nonisolated(unsafe) var answers: [String?] = []
     let window = FakeWindow()
     var completion: ((NSApplication.ModalResponse) -> Void)?
     override init() { super.init(); window.owner = self }
-    @discardableResult func addButton(withTitle title: String) -> NSButton? { nil }
-    func runModal() -> NSApplication.ModalResponse { check(false, "an alert ran app-modally"); return .alertSecondButtonReturn }
+    var buttons: [String] = []
+    @discardableResult func addButton(withTitle title: String) -> NSButton? { buttons.append(title); return nil }
+    // Only the offer to delete an imported archive and what tells of one kept have no window here.
+    func runModal() -> NSApplication.ModalResponse {
+        check(Thread.isMainThread, "alert shown off main")
+        told.append(Told(title: messageText, text: informativeText, buttons: buttons))
+        guard let pressed, let index = buttons.firstIndex(of: pressed) else { return .alertFirstButtonReturn }
+        return NSApplication.ModalResponse(rawValue: NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + index)
+    }
     func beginSheetModal(for parent: Any, completionHandler: ((NSApplication.ModalResponse) -> Void)?) {
         check(Thread.isMainThread, "alert created off main")
         guard let completionHandler else { errors += 1; lastError = informativeText; return }
@@ -253,6 +293,18 @@ MainActor.assumeIsolated {
     finish(second); finish(third)
     check(entries(originalIncoming).count == 3, "concurrent archives collided")
 
+    // A disc being browsed is shown through an index that goes with it.
+    let disc = DicomDatabase()
+    disc.incomingFolder = (root as NSString).appendingPathComponent("disc"); disc.isReadOnly = true
+    try? files.createDirectory(atPath: disc.incomingFolder, withIntermediateDirectories: true)
+    DicomDatabase.active = other
+    browser.database = disc
+    archives.expandIntoIncomingFolder(zip); finish(lastThread())
+    check(entries(disc.incomingFolder).isEmpty && disc.importRequests == 0, "an archive opened while a disc is browsed went into the index of the disc")
+    check(entries(otherIncoming).count == 1 && other.importRequests == 1, "it did not go to the active local database")
+    try? files.removeItem(atPath: (otherIncoming as NSString).appendingPathComponent(entries(otherIncoming)[0]))
+    browser.database = original
+
     let oldErrors = errors, oldPrompts = prompts
     archives.expandIntoIncomingFolder(corrupt); finish(lastThread())
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
@@ -311,11 +363,67 @@ MainActor.assumeIsolated {
           "an archive with backslashes between folders was published with a file missing")
     check(lastError.hasSuffix("Not every file in the ZIP file could be extracted. (unzip: 1)"),
           "the refusal does not say that files are missing: \(lastError)")
+    // The import, by its answer: what is no DICOM is refused, as with the factory settings.
+    func published() -> Set<String> { Set(entries(originalIncoming).filter { $0.hasPrefix("unzip-") }) }
+    /// Expands `name` with `preferences`; the end of its import is what the closure answered makes.
+    @MainActor func expand(_ name: String, _ preferences: MemoryPreferences) -> () -> Void {
+        let already = published()
+        let archives = ArchiveImport(browser: browser, preferences: preferences)
+        archives.expandIntoIncomingFolder((root as NSString).appendingPathComponent(name)); finish(lastThread())
+        guard let added = published().subtracting(already).first else { check(false, "\(name) was not published"); return {} }
+        let folder = (originalIncoming as NSString).appendingPathComponent(added)
+        return {
+            let paths = ImportedArchiveTracker.contents(of: folder).map { (folder as NSString).appendingPathComponent($0) }
+            let isDICOM = { (path: String) in (path as NSString).lastPathComponent.hasPrefix("IM") }
+            ImportedArchiveTracker.shared.refused(paths.filter { !isDICOM($0) })
+            ImportedArchiveTracker.shared.accepted(paths.filter(isDICOM))
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        }
+    }
+    // The report and the photo are only in the archive: no offer, and they are named.
+    let factory = MemoryPreferences()
+    let mixed = expand("mixed.zip", factory)
+    check(told.isEmpty, "the archive was settled before its import: \(told)")
+    mixed()
+    check(told.count == 1 && told[0].title == "The ZIP file was kept" && told[0].buttons.isEmpty
+          && told[0].text == "These files of mixed.zip were not imported:\n\ndocs/foto.jpg\nlaudo.pdf" && trashed.isEmpty,
+          "an archive with files the import refused was not kept with their names: \(told) \(trashed)")
+
+    // A remembered deletion deletes neither that archive nor one with no DICOM.
+    told = []
+    let remembered = MemoryPreferences(["HideZIPSuppressionMessage": true, "deleteZIPfile": true])
+    expand("mixed.zip", remembered)()
+    expand("documents.zip", remembered)()
+    check(told.map(\.title) == ["The ZIP file was kept", "The ZIP file was kept"] && told[1].text.hasSuffix("laudo.pdf") && trashed.isEmpty,
+          "a remembered deletion took an archive with files the import refused: \(told) \(trashed)")
+
+    // An archive the database has whole is offered, after its import; Return keeps it.
+    for name in ["dicom.zip", "cd.zip"] {
+        told = []; trashed = []; pressed = nil
+        let asked = MemoryPreferences()
+        let imported = expand(name, asked)
+        check(told.isEmpty, "\(name) was offered for deletion before its import")
+        imported()
+        check(told.count == 1 && told[0].title == "Delete ZIP file" && told[0].text.contains(name) && told[0].buttons == ["No", "Yes"] && trashed.isEmpty,
+              "\(name): the offer is not made with No as its default: \(told) \(trashed)")
+        pressed = "Yes"
+        expand(name, asked)()
+        check(told.count == 2 && trashed == [name], "\(name): Yes did not move the archive to the Trash: \(told) \(trashed)")
+        // Remembered, without a question.
+        expand(name, MemoryPreferences(["HideZIPSuppressionMessage": true, "deleteZIPfile": true]))()
+        check(told.count == 2 && trashed == [name, name], "\(name): the remembered answer was not followed: \(told) \(trashed)")
+        // A volume without a Trash keeps the archive, and the user knows.
+        trashFails = true
+        expand(name, MemoryPreferences(["HideZIPSuppressionMessage": true, "deleteZIPfile": true]))()
+        trashFails = false
+        check(told.count == 3 && told[2].title == "The ZIP file was kept" && trashed.count == 2, "\(name): an archive that stays is not told of: \(told)")
+    }
+
     for file in [zip, encrypted, corrupt, warned, backslashes, overwritten] { check(files.fileExists(atPath: file), "source archive deleted") }
     timer.invalidate()
-    print("PASS: Activity returns immediately; main loop, pinned database, concurrent jobs, private complete files, corrupt ZIP, archive with warnings, archive with backslashes between folders, password retry and both cancellation paths work")
+    print("PASS: Activity returns immediately; main loop, pinned database, concurrent jobs, private complete files, corrupt ZIP, archive with warnings, archive with backslashes between folders, password retry and both cancellation paths work; the archive is offered for deletion only after the import took all of it")
 }
-'''.replace('ACTIVITY', activity).replace('EXTRACTION', extraction)
+'''.replace('ACTIVITY', activity + choice).replace('EXTRACTION', extraction)
 
 with tempfile.TemporaryDirectory(prefix='horos-archive-activity-') as temporary:
     folder = Path(temporary)
@@ -370,23 +478,21 @@ with tempfile.TemporaryDirectory(prefix='horos-archive-activity-') as temporary:
                     info = zipfile.ZipInfo(entry)
                     info.create_system, info.external_attr = 0, 0x20 if content else 0x10
                     zipped.writestr(info, content)
+    # What the database takes of an archive decides whether it is offered for deletion.
+    for name, contents in (('mixed.zip', ('IM1', 'laudo.pdf', 'docs/foto.jpg')), ('documents.zip', ('laudo.pdf',)), ('dicom.zip', ('IM1', 'IM2')),
+                           ('cd.zip', ('DICOMDIR', 'ST/IM1', '.DS_Store', '__MACOSX/ST/._IM1'))):
+        with zipfile.ZipFile(folder/name, 'w') as zipped:
+            for entry in contents:
+                zipped.writestr(entry, b'synthetic ' + entry.encode())
     (folder/'Harness.h').write_text(header)
     (folder/'native.m').write_text(native)
     (folder/'main.swift').write_text(driver)
     sources = root/'Horos/Sources'
-    # unzip runs through the module's extraction, which types a password on
-    # unzip's own terminal.
-    # The archiver's ZipCommand is taken alone from its file.
-    export_rules = (root/'Modules/IsiXDatabase/Sources/ExportRules.swift').read_text()
-    at = export_rules.index('public enum ZipCommand {')
-    (folder/'ZipCommand.swift').write_text('import Foundation\n' + export_rules[at:export_rules.index('\n}\n', at) + 3])
-    zip_sources = [str(root/'Modules/IsiXDatabase/Sources'/name) for name in
-                   ('ProtectedZipArchiver.swift', 'ZipPasswordTerminal.swift', 'ArchiveExpansionBudget.swift')] + [str(folder/'ZipCommand.swift')]
     for command in (['xcrun','clang','-c','-fblocks','-I',str(folder),'-I',str(sources),str(folder/'native.m'),'-o',str(folder/'native.o')],
                     ['xcrun','clang','-c','-fobjc-arc','-I',str(sources),str(sources/'HorosObjCException.m'),'-o',str(folder/'exception.o')],
                     ['xcrun','swiftc','-swift-version','6','-import-objc-header',str(folder/'Harness.h'),'-Xcc','-I','-Xcc',str(sources),
-                     *isix_modules.module_flags('IsiXPreferences', folder/'modules'),
-                     str(root/'Modules/IsiXDatabase/Sources/ImportRules.swift'),*zip_sources,str(sources/'ArchiveImportLedger.swift'),
+                     *isix_modules.module_flags('IsiXDatabase', folder/'modules'),
+                     str(sources/'ArchiveImportLedger.swift'),
                      str(sources/'BrowserController+DatabaseSupport.swift'),str(sources/'HorosObjCException+Guards.swift'),
                      str(sources/'MainActorCallbacks.swift'),
                      str(sources/'ActivityThread.swift'),str(folder/'main.swift'),

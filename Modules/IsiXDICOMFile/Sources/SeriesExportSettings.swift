@@ -138,15 +138,6 @@ public struct SeriesExportSettings: Sendable, Equatable {
         base.rawValue + minute + second
     }
 
-    /// The default window of the file, from the view's: C's conversion of a
-    /// float to long on arm64, saturated, NaN to 0.
-    public static func windowValue(_ x: Float) -> Int {
-        if x.isNaN { return 0 }
-        if x >= 9223372036854775807.0 { return Int.max }
-        if x <= -9223372036854775808.0 { return Int.min }
-        return Int(x)
-    }
-
     // MARK: - The sheet
 
     /// The Format matrix of the sheet as it opens.

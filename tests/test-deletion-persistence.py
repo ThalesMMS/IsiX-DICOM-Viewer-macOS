@@ -17,6 +17,7 @@ could not be saved: … Code=513`, and the study is still there afterwards. The
 manual path now has to be no worse.
 """
 from pathlib import Path
+import re
 import sys
 
 root = Path(__file__).resolve().parents[1]
@@ -47,7 +48,9 @@ def body(signature, source):
 
 
 # --- the manual deletion has to look at whether it was recorded --------------
-proceed = body('func proceedDelete(_ objectsToDelete: [Any]?, tree treeObjs: NSSet?)', deletion)
+start = deletion.find('func proceedDelete(_ objectsToDelete: [Any]?, tree treeObjs: NSSet?,')
+# Past the parameters: the default of `leftover` has braces of its own.
+proceed = body(') -> Bool {', deletion[start:]) if start >= 0 else ''
 if not proceed:
     failures.append('-proceedDeleteObjects:tree: is gone')
 else:
@@ -61,6 +64,9 @@ else:
                         'shows a deletion the store never took')
     if 'Delete Failed' not in proceed:
         failures.append('a deletion that was not recorded is not reported to the user')
+    if 'return deletionSaved' not in proceed or 'let saved = self.proceedDelete(' not in deletion or \
+            not re.search(r'StudyDeletion\.removeLinkedFiles\(.+, deletionSaved: saved\)', deletion):
+        failures.append('deleting linked originals must depend on the result of the store save')
 
 # --- and the automatic cleaning has to keep the discipline it has ------------
 if 'Auto-clean stopped: study deletion could not be saved' not in clean:

@@ -145,6 +145,21 @@ public final class HorosLocalRowState: NSObject {
     }
 }
 
+extension StudyPatientIdentity {
+    /// The patient of a local study, read in its context.
+    init(_ study: DicomStudy) {
+        self.init(patientID: study.patientID, name: study.name, databaseKey: study.patientUID)
+    }
+}
+
+/// One local study of a snapshot: whose it is, and its rows. Two may have the
+/// same Study Instance UID, one of each patient.
+struct HorosLocalStudyCopy {
+    let patient: StudyPatientIdentity
+    let study: HorosLocalRowState
+    let series: [String: HorosLocalRowState]
+}
+
 /// The local side of a list of query results, read once off the main thread.
 ///
 /// Painting the query window used to look each row up in the database on the
@@ -155,10 +170,13 @@ public final class HorosLocalRowState: NSObject {
 public final class HorosLocalQuerySnapshot: NSObject {
     let studies: [String: HorosLocalRowState]
     let series: [String: HorosLocalRowState]
+    /// The studies that `studies` counts together, by UID.
+    let copies: [String: [HorosLocalStudyCopy]]
 
-    init(studies: [String: HorosLocalRowState], series: [String: HorosLocalRowState]) {
+    init(studies: [String: HorosLocalRowState], series: [String: HorosLocalRowState], copies: [String: [HorosLocalStudyCopy]] = [:]) {
         self.studies = studies
         self.series = series
+        self.copies = copies
     }
 
     static func key(_ study: String, _ series: String) -> String { study + "\u{1}" + series }
@@ -175,6 +193,32 @@ public final class HorosLocalQuerySnapshot: NSObject {
     public func state(ofStudy studyInstanceUID: String?, series seriesInstanceUID: String?) -> HorosLocalRowState? {
         guard let studyInstanceUID, let seriesInstanceUID else { return nil }
         return series[HorosLocalQuerySnapshot.key(studyInstanceUID, seriesInstanceUID)]
+    }
+
+    /// The local study with this UID, without the copies that are of another
+    /// patient than `patient`.
+    func state(ofStudy studyInstanceUID: String?, for patient: StudyPatientIdentity?) -> HorosLocalRowState? {
+        guard let own = copies(ofStudy: studyInstanceUID, for: patient) else { return state(ofStudy: studyInstanceUID) }
+        return own.map(\.study).reduce(nil) { $0?.adding($1.fileCount) ?? $1 }
+    }
+
+    /// The local series with this Series Instance UID in that study, as above.
+    func state(ofStudy studyInstanceUID: String?, series seriesInstanceUID: String?, for patient: StudyPatientIdentity?) -> HorosLocalRowState? {
+        guard let own = copies(ofStudy: studyInstanceUID, for: patient) else { return state(ofStudy: studyInstanceUID, series: seriesInstanceUID) }
+        guard let seriesInstanceUID else { return nil }
+        return own.compactMap { $0.series[seriesInstanceUID] }.reduce(nil) { $0?.adding($1.fileCount) ?? $1 }
+    }
+
+    /// The copies that are not of another patient; nil when none is.
+    private func copies(ofStudy studyInstanceUID: String?, for patient: StudyPatientIdentity?) -> [HorosLocalStudyCopy]? {
+        guard anotherPatient(ofStudy: studyInstanceUID, than: patient) != nil, let studyInstanceUID, let patient else { return nil }
+        return copies[studyInstanceUID]?.filter { !patient.isAnother(than: $0.patient) }
+    }
+
+    /// The other patient a copy of this study is here under; nil without one.
+    func anotherPatient(ofStudy studyInstanceUID: String?, than patient: StudyPatientIdentity?) -> StudyPatientIdentity? {
+        guard let studyInstanceUID, let patient else { return nil }
+        return copies[studyInstanceUID]?.first { patient.isAnother(than: $0.patient) }?.patient
     }
 
     /// How many of these studies have at least one file here.
@@ -216,8 +260,10 @@ public final class HorosLocalQueryReader: NSObject {
     }
 
     /// The local studies among these Study Instance UIDs, with their series:
-    /// files as `rawNoFiles` counts them, State and Comment. Only those studies
-    /// are read, by UID, in batches.
+    /// files, State and Comment. A study counts the files that came here
+    /// (LocalFileCount.received), a series all it has: what is made here has
+    /// series of its own, which a node lists only when they went from here.
+    /// Only those studies are read, by UID, in batches.
     @objc(snapshotOfStudyInstanceUIDs:inDatabase:error:)
     public static func snapshot(ofStudyInstanceUIDs studyInstanceUIDs: [String],
                                 in database: N2ManagedDatabase) throws -> HorosLocalQuerySnapshot {
@@ -226,33 +272,42 @@ public final class HorosLocalQueryReader: NSObject {
         return try database.performPrivateRead { context -> HorosLocalQuerySnapshot in
             var studies: [String: HorosLocalRowState] = [:]
             var series: [String: HorosLocalRowState] = [:]
+            var copies: [String: [HorosLocalStudyCopy]] = [:]
             for start in stride(from: 0, to: wanted.count, by: 500) {
                 let request = NSFetchRequest<DicomStudy>(entityName: "Study")
                 request.predicate = NSPredicate(format: "studyInstanceUID IN %@", Array(wanted[start..<min(start + 500, wanted.count)]))
                 request.relationshipKeyPathsForPrefetching = ["series"]
-                for study in try context.fetch(request) {
+                let found = try context.fetch(request)
+                let madeHere = try filesMadeHere(of: found, in: context)
+                for study in found {
                     guard let uid = study.value(forKey: "studyInstanceUID") as? String else { continue }
                     var files = 0
+                    var own: [String: HorosLocalRowState] = [:]
                     for case let one as DicomSeries in study.series ?? [] {
                         let count = one.rawNoFiles()?.intValue ?? 0
                         files += count
                         guard let seriesUID = one.value(forKey: "seriesDICOMUID") as? String else { continue }
                         let key = HorosLocalQuerySnapshot.key(uid, seriesUID)
-                        series[key] = series[key]?.adding(count) ?? HorosLocalRowState(fileCount: count,
+                        let row = HorosLocalRowState(fileCount: count,
                             stateText: one.value(forKey: "stateText"), comment: one.value(forKey: "comment") as? String)
+                        series[key] = series[key]?.adding(count) ?? row
+                        own[seriesUID] = own[seriesUID]?.adding(count) ?? row
                     }
-                    studies[uid] = studies[uid]?.adding(files) ?? HorosLocalRowState(fileCount: files,
+                    files = LocalFileCount(files: files, madeHere: madeHere[study.objectID] ?? 0).received
+                    let row = HorosLocalRowState(fileCount: files,
                         stateText: study.value(forKey: "stateText"), comment: study.value(forKey: "comment") as? String)
+                    studies[uid] = studies[uid]?.adding(files) ?? row
+                    copies[uid, default: []].append(HorosLocalStudyCopy(patient: StudyPatientIdentity(study), study: row, series: own))
                 }
             }
-            return HorosLocalQuerySnapshot(studies: studies, series: series)
+            return HorosLocalQuerySnapshot(studies: studies, series: series, copies: copies)
         }
     }
 
     /// The local studies among these Study Instance UIDs, each as a value of
-    /// the contract: its object ID's URI, its UID, its files as `rawNoFiles`
-    /// counts them, its State and its Comment. Only those studies are read,
-    /// by UID, in batches.
+    /// the contract: its object ID's URI, its UID, its files that came here,
+    /// its State, its Comment and its patient. Only those studies are read, by
+    /// UID, in batches.
     static func studySnapshots(ofStudyInstanceUIDs studyInstanceUIDs: Set<String>,
                                in database: N2ManagedDatabase) throws -> [LocalStudySnapshot] {
         let wanted = Array(studyInstanceUIDs.filter { !$0.isEmpty })
@@ -263,20 +318,61 @@ public final class HorosLocalQueryReader: NSObject {
                 let request = NSFetchRequest<DicomStudy>(entityName: "Study")
                 request.predicate = NSPredicate(format: "studyInstanceUID IN %@", Array(wanted[start..<min(start + 500, wanted.count)]))
                 request.relationshipKeyPathsForPrefetching = ["series"]
-                for study in try context.fetch(request) {
+                let found = try context.fetch(request)
+                let madeHere = try filesMadeHere(of: found, in: context)
+                for study in found {
                     guard let uid = study.studyInstanceUID else { continue }
                     studies.append(LocalStudySnapshot(identifier: LocalRecordIdentifier(uri: study.objectID.uriRepresentation()),
-                                                      studyInstanceUID: uid, fileCount: study.rawNoFiles()?.intValue ?? 0,
-                                                      state: study.stateText?.intValue, comment: study.comment))
+                                                      studyInstanceUID: uid,
+                                                      fileCount: LocalFileCount(files: study.rawNoFiles()?.intValue ?? 0,
+                                                                                madeHere: madeHere[study.objectID] ?? 0).received,
+                                                      state: study.stateText?.intValue, comment: study.comment,
+                                                      patient: StudyPatientIdentity(study)))
                 }
             }
             return studies
         }
     }
 
-    /// The files of a local study, or of its series `seriesInstanceUID` when
-    /// one is given: the study's or the series' `rawNoFiles`, 0 when the study
-    /// or the series is no longer there.
+    /// How many files of each of these studies were made on this computer, by
+    /// the study's object ID: none for a study without any. A multi-frame file
+    /// is one, as in `rawNoFiles`. Inside the context's queue.
+    fileprivate static func filesMadeHere(of studies: [DicomStudy], in context: NSManagedObjectContext) throws -> [NSManagedObjectID: Int] {
+        guard !studies.isEmpty else { return [:] }
+        let request = NSFetchRequest<NSDictionary>(entityName: "Image")
+        request.predicate = NSPredicate(format: "generatedByOsiriX == YES AND series.study IN %@", studies)
+        request.resultType = .dictionaryResultType
+        request.propertiesToFetch = ["series.study", "pathNumber", "pathString"]
+        request.returnsDistinctResults = true
+        return try context.fetch(request).reduce(into: [:]) { counts, file in
+            if let study = file["series.study"] as? NSManagedObjectID { counts[study, default: 0] += 1 }
+        }
+    }
+
+    /// `localFileCount` of each of these studies, by object ID, with one fetch
+    /// for each database they are of. On the queue of their contexts.
+    static func localFileCounts(of studies: [DicomStudy]) -> [NSManagedObjectID: LocalFileCount] {
+        var counts: [NSManagedObjectID: LocalFileCount] = [:]
+        for (_, ofOne) in Dictionary(grouping: studies, by: { $0.managedObjectContext.map(ObjectIdentifier.init) }) {
+            let madeHere = ofOne[0].managedObjectContext.flatMap { try? filesMadeHere(of: ofOne, in: $0) } ?? [:]
+            for study in ofOne {
+                counts[study.objectID] = LocalFileCount(files: study.rawNoFiles()?.intValue ?? 0, madeHere: madeHere[study.objectID] ?? 0)
+            }
+        }
+        return counts
+    }
+
+    /// Which of these local studies, copies of one study, is the one of
+    /// `patient`; nil when each is of another patient or no longer there.
+    static func study(among studyIDs: [NSManagedObjectID], of patient: StudyPatientIdentity, in database: N2ManagedDatabase) throws -> NSManagedObjectID? {
+        try database.performPrivateRead { context -> NSManagedObjectID? in
+            patient.choose(among: studyIDs.compactMap { try? context.existingObject(with: $0) as? DicomStudy }) { StudyPatientIdentity($0) }?.objectID
+        }
+    }
+
+    /// The files of a local study that came here, or, when `seriesInstanceUID`
+    /// is given, all those of that series: 0 when the study or the series is no
+    /// longer there.
     @objc(fileCountOfStudy:seriesInstanceUID:inDatabase:error:)
     public static func fileCount(ofStudy studyID: NSManagedObjectID, seriesInstanceUID: String?,
                                  in database: N2ManagedDatabase) throws -> NSNumber {
@@ -298,7 +394,7 @@ public final class HorosLocalQueryReader: NSObject {
     private static func fileCount(ofStudy studyID: NSManagedObjectID, seriesInstanceUID: String?,
                                   in context: NSManagedObjectContext) -> NSNumber {
         guard let study = try? context.existingObject(with: studyID) as? DicomStudy else { return 0 }
-        guard let seriesInstanceUID else { return study.rawNoFiles() ?? 0 }
+        guard let seriesInstanceUID else { return NSNumber(value: study.localFileCount.received) }
         for case let series as DicomSeries in study.series ?? []
         where (series.value(forKey: "seriesDICOMUID") as? String) == seriesInstanceUID {
             return series.rawNoFiles() ?? 0
@@ -316,16 +412,25 @@ public final class HorosLocalQueryReader: NSObject {
             request.predicate = NSPredicate(format: "studyInstanceUID == %@", studyInstanceUID)
             var found: [LocalSeriesSnapshot] = []
             for study in try context.fetch(request) {
+                let patient = StudyPatientIdentity(study)
                 for case let series as DicomSeries in study.series ?? [] {
                     let images = (series.value(forKey: "images") as? NSSet)?.value(forKey: "sopInstanceUID") as? NSSet
                     var uids = Set<String>()
                     for case let uid as String in images ?? [] where !uid.isEmpty { uids.insert(uid) }
                     found.append(LocalSeriesSnapshot(studyInstanceUID: studyInstanceUID,
                                                      seriesInstanceUID: series.value(forKey: "seriesDICOMUID") as? String,
-                                                     sopInstanceUIDs: uids))
+                                                     sopInstanceUIDs: uids, patient: patient))
                 }
             }
             return found
         }
+    }
+}
+
+extension DicomStudy {
+    /// Its files here, and how many of them were made on this computer; on the
+    /// queue of its context. When the second cannot be read, none was.
+    var localFileCount: LocalFileCount {
+        HorosLocalQueryReader.localFileCounts(of: [self])[objectID] ?? LocalFileCount()
     }
 }

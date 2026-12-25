@@ -1,7 +1,19 @@
+//  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS)
+//
+//  This file is free software: you can redistribute it and/or modify it under the
+//  terms of the GNU Lesser General Public License as published by the Free
+//  Software Foundation, version 3 of the License.
+//
+//  It is distributed in the hope that it will be useful, but WITHOUT ANY
+//  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+//  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
+
 import AppKit
 
 /// What the window shows.
 struct BackupWindowState {
+    /// The local database of the run, or the one a backup would copy now.
+    var database: String
     var destinations: [BackupDestination]
     var destinationsProblem: String?
     var settings: BackupSettings
@@ -23,7 +35,10 @@ protocol BackupWindowDelegate: AnyObject {
     func backupWindowRequestsStart(_ scope: BackupScope)
     func backupWindowRequestsPauseToggle()
     func backupWindowRequestsStop()
+    /// The database selected in Sources may be another one.
+    func backupWindowDidBecomeKey()
     func backupWindowRequestsRefresh()
+    func backupWindowRequestsExport(_ format: ReportExport)
     func backupWindowRequestsCopyReport()
     func backupWindowRequestsForgetHistory()
 }
@@ -31,10 +46,11 @@ protocol BackupWindowDelegate: AnyObject {
 /// The backup window, built in code: destination, verification, progress and
 /// the run's controls. It keeps no state of its own beyond what `render` gives it.
 @MainActor
-final class BackupWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
+final class BackupWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
     private weak var delegate: BackupWindowDelegate?
     private var state: BackupWindowState?
 
+    private let databaseLabel = NSTextField(labelWithString: "")
     private let destinationPopUp = NSPopUpButton()
     private let refreshButton = NSButton()
     private let destinationNote = NSTextField(wrappingLabelWithString: "")
@@ -42,7 +58,13 @@ final class BackupWindowController: NSWindowController, NSTableViewDataSource, N
     private let verifyAfterCheckbox = NSButton()
     private let attemptsPopUp = NSPopUpButton()
     private let concurrencyPopUp = NSPopUpButton()
-    private let skipUnchangedCheckbox = NSButton()
+    private let modePicker = NSPopUpButton()
+    private let compressed = NSButton()
+    private let frequency = NSPopUpButton()
+    private let day = NSPopUpButton()
+    private let cron = NSTextField()
+    private let metrics = NSTextField(labelWithString: "")
+    private let export = NSPopUpButton(frame: .zero, pullsDown: true)
     private let forgetHistoryButton = NSButton()
     private let scheduleCheckbox = NSButton()
     private let scheduleTimePicker = NSDatePicker()
@@ -69,12 +91,13 @@ final class BackupWindowController: NSWindowController, NSTableViewDataSource, N
 
     init(delegate: BackupWindowDelegate) {
         self.delegate = delegate
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 660),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 740, height: 690),
                               styleMask: [.titled, .closable, .miniaturizable],
                               backing: .buffered, defer: true)
         window.title = L10n.string("window.title")
         window.isReleasedWhenClosed = false
         super.init(window: window)
+        window.delegate = self
         buildInterface(in: window)
         window.center()
     }
@@ -85,7 +108,10 @@ final class BackupWindowController: NSWindowController, NSTableViewDataSource, N
     // MARK: building
 
     private func buildInterface(in window: NSWindow) {
+        databaseLabel.lineBreakMode = .byTruncatingMiddle
+        databaseLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         configure(destinationPopUp, action: #selector(settingsChanged(_:)))
+        destinationPopUp.autoenablesItems = false
         configure(refreshButton, title: L10n.string("window.refresh"), action: #selector(refresh(_:)))
         destinationNote.textColor = .secondaryLabelColor
         destinationNote.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -105,8 +131,24 @@ final class BackupWindowController: NSWindowController, NSTableViewDataSource, N
         configure(concurrencyPopUp, action: #selector(settingsChanged(_:)))
         concurrencyPopUp.addItems(withTitles: BackupSettings.concurrencyRange.map(String.init))
 
-        skipUnchangedCheckbox.setButtonType(.switch)
-        configure(skipUnchangedCheckbox, title: L10n.string("window.skipUnchanged"), action: #selector(settingsChanged(_:)))
+        for picker in [modePicker, frequency, day] {
+            configure(picker, action: #selector(settingsChanged(_:)))
+        }
+        modePicker.addItems(withTitles: BackupMode.allCases.map { L10n.string("mode.\($0.rawValue)") })
+        frequency.addItems(withTitles: BackupSchedule.Frequency.allCases.map { L10n.string("frequency.\($0.rawValue)") })
+        compressed.setButtonType(.switch)
+        configure(compressed, title: L10n.string("window.compressed"), action: #selector(settingsChanged(_:)))
+        compressed.toolTip = L10n.string("window.archiveTip")
+        configure(cron, action: #selector(settingsChanged(_:)))
+        cron.cell?.sendsActionOnEndEditing = true
+        cron.placeholderString = "0 2 * * 1-5"
+        cron.toolTip = L10n.string("window.cronTip")
+        cron.widthAnchor.constraint(equalToConstant: 175).isActive = true
+        configure(export, action: #selector(exportReport(_:)))
+        export.addItem(withTitle: L10n.string("window.export"))
+        export.addItems(withTitles: ReportExport.allCases.map { $0.rawValue.uppercased() })
+        metrics.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        metrics.textColor = .secondaryLabelColor
         configure(forgetHistoryButton, title: L10n.string("window.forgetHistory"), action: #selector(forgetHistory(_:)))
         forgetHistoryButton.controlSize = .small
         scheduleCheckbox.setButtonType(.switch)
@@ -153,19 +195,20 @@ final class BackupWindowController: NSWindowController, NSTableViewDataSource, N
         destinationRow.spacing = 8
         destinationPopUp.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let incrementalRow = NSStackView(views: [skipUnchangedCheckbox, forgetHistoryButton])
+        let incrementalRow = NSStackView(views: [modePicker, forgetHistoryButton])
         incrementalRow.spacing = 8
-        let scheduleRow = NSStackView(views: [scheduleCheckbox, scheduleTimePicker])
+        let scheduleRow = NSStackView(views: [scheduleCheckbox, frequency, day, scheduleTimePicker, cron])
         scheduleRow.spacing = 8
 
         let grid = NSGridView(views: [
+            [label("window.database"), databaseLabel],
             [label("window.destination"), destinationRow],
             [NSGridCell.emptyContentView, destinationNote],
             [label("window.verification"), verificationPopUp],
             [NSGridCell.emptyContentView, verifyAfterCheckbox],
-            [label("window.attempts"), attemptsPopUp],
-            [label("window.concurrency"), concurrencyPopUp],
-            [label("window.incremental"), incrementalRow],
+            [label("window.attempts"), NSStackView(views: [attemptsPopUp, label("window.concurrency"), concurrencyPopUp])],
+            [label("window.mode"), incrementalRow],
+            [NSGridCell.emptyContentView, compressed],
             [label("window.automatic"), scheduleRow],
             [NSGridCell.emptyContentView, lastRunLabel]
         ])
@@ -176,14 +219,14 @@ final class BackupWindowController: NSWindowController, NSTableViewDataSource, N
         let buttons = NSStackView(views: [backUpAllButton, backUpSelectionButton, NSView(), pauseButton, stopButton])
         buttons.spacing = 8
 
-        let failuresHeader = NSStackView(views: [failuresLabel, NSView(), copyReportButton])
+        let failuresHeader = NSStackView(views: [failuresLabel, NSView(), copyReportButton, export])
         failuresHeader.spacing = 8
 
-        let content = NSStackView(views: [noticeLabel, grid, progressIndicator, statusLabel, buttons,
+        let content = NSStackView(views: [noticeLabel, grid, progressIndicator, metrics, statusLabel, buttons,
                                           failuresHeader, failuresScroll])
         content.orientation = .vertical
         content.alignment = .leading
-        content.spacing = 14
+        content.spacing = 10
         // Height the window has beyond what the controls need goes to the
         // failures table, not between the rows of the settings grid.
         content.distribution = .fill
@@ -199,14 +242,15 @@ final class BackupWindowController: NSWindowController, NSTableViewDataSource, N
             content.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             content.topAnchor.constraint(equalTo: container.topAnchor),
             content.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            container.widthAnchor.constraint(equalToConstant: 640),
+            container.widthAnchor.constraint(equalToConstant: 740),
             noticeLabel.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40),
             failuresHeader.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40),
             failuresScroll.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40),
-            failuresScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 150),
+            failuresScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 105),
             progressIndicator.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40),
             statusLabel.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40),
             buttons.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40),
+            databaseLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 440),
             destinationNote.widthAnchor.constraint(lessThanOrEqualToConstant: 440),
             lastRunLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 440),
             destinationPopUp.widthAnchor.constraint(greaterThanOrEqualToConstant: 300)
@@ -231,38 +275,65 @@ final class BackupWindowController: NSWindowController, NSTableViewDataSource, N
     func render(_ state: BackupWindowState) {
         self.state = state
         let settings = state.settings
+        showDatabase(state.database)
 
+        let selection = DestinationSelection(saved: settings.destinationNodeID, among: state.destinations)
         destinationPopUp.removeAllItems()
         for destination in state.destinations {
             destinationPopUp.addItem(withTitle: destination.displayName)
             destinationPopUp.lastItem?.representedObject = destination.id
         }
-        if let id = settings.destinationNodeID, let index = state.destinations.firstIndex(where: { $0.id == id }) {
+        var note = state.destinationsProblem
+        var canStart = false
+        switch selection {
+        case .listed(let index):
             destinationPopUp.selectItem(at: index)
+            canStart = true
+        case .missing(let id):
+            // Shown and selected, and not one to choose again.
+            destinationPopUp.addItem(withTitle: L10n.format("window.destinationMissing", id))
+            destinationPopUp.lastItem?.isEnabled = false
+            destinationPopUp.select(destinationPopUp.lastItem)
+            note = note ?? L10n.format("window.destinationMissingNote", id)
+        case .nothing:
+            destinationPopUp.selectItem(at: -1)
         }
-        destinationNote.stringValue = state.destinationsProblem ?? L10n.string("window.destinationNote")
+        destinationNote.stringValue = note ?? L10n.string("window.destinationNote")
 
         verificationPopUp.selectItem(at: Self.verificationModes.firstIndex(of: settings.verification) ?? 0)
         verifyAfterCheckbox.state = settings.verifyAfterSending ? .on : .off
         attemptsPopUp.selectItem(withTitle: String(settings.maxAttempts))
         concurrencyPopUp.selectItem(withTitle: String(settings.maxConcurrentStudies))
-        skipUnchangedCheckbox.state = settings.skipUnchangedStudies ? .on : .off
+        modePicker.selectItem(at: BackupMode.allCases.firstIndex(of: settings.mode) ?? 0)
+        compressed.state = settings.compressedCopies ? .on : .off
+        let rule = settings.schedule.frequency
+        frequency.selectItem(at: BackupSchedule.Frequency.allCases.firstIndex(of: rule) ?? 0)
+        day.isHidden = rule != .weekly && rule != .monthly
+        day.removeAllItems()
+        if !day.isHidden {
+            day.addItems(withTitles: rule == .weekly ? Calendar.current.weekdaySymbols : (1...31).map(String.init))
+            day.selectItem(at: settings.schedule.day - 1)
+        }
+        cron.isHidden = rule != .cron
+        cron.stringValue = settings.schedule.expression
+        scheduleTimePicker.isHidden = rule == .cron
         scheduleCheckbox.state = settings.schedule.isEnabled ? .on : .off
         var components = DateComponents()
         components.hour = settings.schedule.hour
         components.minute = settings.schedule.minute
         scheduleTimePicker.dateValue = Calendar.current.date(from: components) ?? Date()
-        lastRunLabel.stringValue = Self.describe(lastRun: state.lastRun, next: state.nextScheduledRun)
+        lastRunLabel.stringValue = Self.describe(lastRun: state.lastRun, next: state.nextScheduledRun,
+                                                 scheduledDatabase: settings.scheduledDatabase?.name)
 
         let editable = !state.isRunning
         for control in [destinationPopUp, refreshButton, verificationPopUp, verifyAfterCheckbox, attemptsPopUp,
-                        concurrencyPopUp, skipUnchangedCheckbox, forgetHistoryButton, scheduleCheckbox,
+                        concurrencyPopUp, modePicker, compressed, frequency, day, cron, forgetHistoryButton, scheduleCheckbox,
                         scheduleTimePicker, backUpAllButton, backUpSelectionButton] as [NSControl] {
             control.isEnabled = editable
         }
         destinationPopUp.isEnabled = editable && !state.destinations.isEmpty
-        backUpAllButton.isEnabled = editable && !state.destinations.isEmpty
-        backUpSelectionButton.isEnabled = editable && !state.destinations.isEmpty
+        backUpAllButton.isEnabled = editable && canStart
+        backUpSelectionButton.isEnabled = editable && canStart
         pauseButton.isEnabled = state.isRunning
         stopButton.isEnabled = state.isRunning
         pauseButton.title = L10n.string(state.isPaused ? "window.resume" : "window.pause")
@@ -276,19 +347,34 @@ final class BackupWindowController: NSWindowController, NSTableViewDataSource, N
             ? L10n.string("window.noFailures")
             : L10n.format("window.failures", state.failures.count)
         copyReportButton.isEnabled = state.canCopyReport
+        export.isEnabled = state.canCopyReport
+        if settings.schedule.isEnabled && state.nextScheduledRun == nil {
+            lastRunLabel.stringValue = L10n.string("window.invalidCron")
+        }
         failuresTable.reloadData()
     }
 
-    private static func describe(lastRun: BackupHistory.RunRecord?, next: Date?) -> String {
+    func showDatabase(_ name: String) {
+        databaseLabel.stringValue = name
+        databaseLabel.toolTip = name
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        delegate?.backupWindowDidBecomeKey()
+    }
+
+    private static func describe(lastRun: BackupHistory.RunRecord?, next: Date?, scheduledDatabase: String?) -> String {
         var lines: [String] = []
         if let run = lastRun {
             lines.append(L10n.format("window.lastRun", run.finishedAt.formatted(date: .abbreviated, time: .shortened),
                                      run.sent, run.skipped, run.failed))
+            if let name = run.databaseName { lines.append(L10n.format("window.lastRunDatabase", name)) }
         } else {
             lines.append(L10n.string("window.noLastRun"))
         }
         if let next {
             lines.append(L10n.format("window.nextRun", next.formatted(date: .abbreviated, time: .shortened)))
+            if let scheduledDatabase { lines.append(L10n.format("window.nextRunDatabase", scheduledDatabase)) }
         }
         return lines.joined(separator: "\n")
     }
@@ -342,9 +428,9 @@ final class BackupWindowController: NSWindowController, NSTableViewDataSource, N
 
     @objc private func settingsChanged(_ sender: Any?) {
         guard var settings = state?.settings else { return }
-        if let id = destinationPopUp.selectedItem?.representedObject as? String {
-            settings.destinationNodeID = id
-        }
+        settings.destinationNodeID = DestinationSelection.saved(
+            settings.destinationNodeID, chosen: destinationPopUp.selectedItem?.representedObject as? String,
+            inDestinationMenu: sender as AnyObject? === destinationPopUp)
         let index = verificationPopUp.indexOfSelectedItem
         if Self.verificationModes.indices.contains(index) {
             settings.verification = Self.verificationModes[index]
@@ -352,12 +438,24 @@ final class BackupWindowController: NSWindowController, NSTableViewDataSource, N
         settings.verifyAfterSending = verifyAfterCheckbox.state == .on
         if let attempts = Int(attemptsPopUp.titleOfSelectedItem ?? "") { settings.maxAttempts = attempts }
         if let studies = Int(concurrencyPopUp.titleOfSelectedItem ?? "") { settings.maxConcurrentStudies = studies }
-        settings.skipUnchangedStudies = skipUnchangedCheckbox.state == .on
+        settings.mode = BackupMode.allCases[modePicker.indexOfSelectedItem]
+        settings.compressedCopies = compressed.state == .on
+        let rule = BackupSchedule.Frequency.allCases[frequency.indexOfSelectedItem]
         let time = Calendar.current.dateComponents([.hour, .minute], from: scheduleTimePicker.dateValue)
         settings.schedule = BackupSchedule(isEnabled: scheduleCheckbox.state == .on,
                                            hour: time.hour ?? settings.schedule.hour,
-                                           minute: time.minute ?? settings.schedule.minute)
+                                           minute: time.minute ?? settings.schedule.minute,
+                                           frequency: rule, day: day.indexOfSelectedItem + 1,
+                                           expression: cron.stringValue)
         delegate?.backupWindow(didChange: settings)
+    }
+
+    func showMetrics(_ value: String) { metrics.stringValue = value }
+
+    @objc private func exportReport(_ sender: NSPopUpButton) {
+        let index = sender.indexOfSelectedItem - 1
+        guard ReportExport.allCases.indices.contains(index) else { return }
+        delegate?.backupWindowRequestsExport(ReportExport.allCases[index])
     }
 
     @objc private func refresh(_ sender: Any?) { delegate?.backupWindowRequestsRefresh() }
@@ -366,5 +464,15 @@ final class BackupWindowController: NSWindowController, NSTableViewDataSource, N
     @objc private func togglePause(_ sender: Any?) { delegate?.backupWindowRequestsPauseToggle() }
     @objc private func stop(_ sender: Any?) { delegate?.backupWindowRequestsStop() }
     @objc private func copyReport(_ sender: Any?) { delegate?.backupWindowRequestsCopyReport() }
-    @objc private func forgetHistory(_ sender: Any?) { delegate?.backupWindowRequestsForgetHistory() }
+    @objc private func forgetHistory(_ sender: Any?) {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = L10n.string("window.confirmForget")
+        alert.informativeText = L10n.string("window.forgetDetail")
+        alert.addButton(withTitle: L10n.string("window.cancel"))
+        alert.addButton(withTitle: L10n.string("window.forgetHistory"))
+        alert.beginSheetModal(for: window) { [weak self] choice in
+            if choice == .alertSecondButtonReturn { self?.delegate?.backupWindowRequestsForgetHistory() }
+        }
+    }
 }

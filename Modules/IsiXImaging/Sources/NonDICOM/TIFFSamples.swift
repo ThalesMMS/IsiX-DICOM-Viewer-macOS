@@ -37,85 +37,125 @@
 //
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
+import Accelerate
 import Foundation
 
-/// What DCMPix makes of the scanlines libtiff reads: grey samples as 16-bit
-/// values, colour as four bytes a pixel (alpha first), a colour page whose
-/// pixels are all grey turned back into grey.
-public enum TIFFSamples {
-    /// A scanline of 16-bit RGB as ARGB (the high byte of each sample, alpha 0).
-    /// Answers whether a pixel's samples differ.
-    public static func argb(rgb16 row: UnsafePointer<UInt16>, pixels: Int, into argb: UnsafeMutablePointer<UInt8>) -> Bool {
+/// Layout of a native-endian libtiff raster, before its orientation is applied.
+/// Each displayed row starts at `first + y * down` and walks by `across` pixels.
+public struct TIFFSamples {
+    public let width: Int
+    public let height: Int
+    public let byteCount: Int
+    public let planes: Int
+    private let count: Int
+    private let first: Int, across: Int, down: Int
+    private let bits: UInt16, format: UInt16
+    private let samples: Int
+
+    public init?(columns: UInt32, rows: UInt32, orientation: UInt16, bits: UInt16,
+                 sampleFormat: UInt16, samples: UInt16, planar: UInt16, photometric: UInt16) {
+        let w = Int(columns), h = Int(rows)
+        guard w > 0, h > 0, w <= Int32.max, h <= Int32.max, planar == 1 || planar == 2 else { return nil }
+        let integer = sampleFormat == 1 || sampleFormat == 2
+        switch samples {
+        case 1:
+            guard (integer && (bits == 8 || bits == 16 || bits == 32))
+                    || (sampleFormat == 3 && bits == 32) else { return nil }
+        case 3, 4:
+            guard photometric == 2, sampleFormat == 1, bits == 8 || bits == 16 else { return nil }
+        default:
+            return nil
+        }
+        let bytes = Int(samples) * Int(bits / 8)
+        count = w * h
+        guard count <= (Int.max - 100) / max(4, bytes) else { return nil }
+        byteCount = count * bytes
+        planes = planar == 2 ? Int(samples) : 1
+        self.samples = Int(samples)
+        self.bits = bits
+        format = sampleFormat
+        width = orientation >= 5 ? h : w
+        height = orientation >= 5 ? w : h
+        switch orientation {
+        case 1: (first, across, down) = (0, 1, w)
+        case 2: (first, across, down) = (w - 1, -1, w)
+        case 3: (first, across, down) = (count - 1, -1, -w)
+        case 4: (first, across, down) = (count - w, 1, -w)
+        case 5: (first, across, down) = (0, w, 1)
+        case 6: (first, across, down) = (count - w, -w, 1)
+        case 7: (first, across, down) = (count - 1, -w, -1)
+        case 8: (first, across, down) = (w - 1, w, -1)
+        default: return nil
+        }
+    }
+
+    /// Convert a complete page into the visible rectangle of the volume. The
+    /// source stride belongs to the uncropped page. A grey page keeps the
+    /// file's values, so the pages of a stack measure on one scale; a floating
+    /// point sample that is no number, or infinite, is 0, and the window
+    /// computed from the pixels stays finite.
+    /// Returns true for ARGB, false for scalar floats.
+    public func convert(_ raster: UnsafeRawPointer, into output: UnsafeMutableRawPointer,
+                        width: Int, height: Int) -> Bool {
+        precondition(width > 0 && width <= self.width && height > 0 && height <= self.height)
+        if samples > 1 {
+            let argb = output.assumingMemoryBound(to: UInt8.self)
+            let colour = bits == 8
+                ? rgb(raster.assumingMemoryBound(to: UInt8.self), into: argb, width: width, height: height)
+                : rgb(raster.assumingMemoryBound(to: UInt16.self), into: argb, width: width, height: height)
+            if !colour {
+                for i in 0..<(width * height) {
+                    output.storeBytes(of: Float(argb[4 * i + 1]), toByteOffset: 4 * i, as: Float.self)
+                }
+            }
+            return colour
+        }
+
+        let destination = output.assumingMemoryBound(to: Float.self)
+        let length = vDSP_Length(width)
+        for y in 0..<height {
+            let row = raster + (first + y * down) * Int(bits / 8)
+            let out = destination + y * width
+            switch (bits, format) {
+            case (32, 3):
+                let samples = row.assumingMemoryBound(to: Float.self)
+                for x in 0..<width {
+                    let value = samples[x * across]
+                    out[x] = value.isFinite ? value : 0
+                }
+            case (8, 1): vDSP_vfltu8(row.assumingMemoryBound(to: UInt8.self), across, out, 1, length)
+            case (8, 2): vDSP_vflt8(row.assumingMemoryBound(to: Int8.self), across, out, 1, length)
+            case (16, 1): vDSP_vfltu16(row.assumingMemoryBound(to: UInt16.self), across, out, 1, length)
+            case (16, 2): vDSP_vflt16(row.assumingMemoryBound(to: Int16.self), across, out, 1, length)
+            case (32, 1): vDSP_vfltu32(row.assumingMemoryBound(to: UInt32.self), across, out, 1, length)
+            default: vDSP_vflt32(row.assumingMemoryBound(to: Int32.self), across, out, 1, length)
+            }
+        }
+        return false
+    }
+
+    /// Read the stored RGB channels in either layout. A fourth sample is read
+    /// and validated with the page but does not replace any colour channel.
+    /// DCMPix fills its own alpha byte with the mean of the three channels.
+    private func rgb<T: FixedWidthInteger & UnsignedInteger>(_ source: UnsafePointer<T>,
+                         into argb: UnsafeMutablePointer<UInt8>, width: Int, height: Int) -> Bool {
+        let pixel = planes == 1 ? samples : 1
+        let channel = planes == 1 ? 1 : count
+        let shift = T.bitWidth - 8
         var colour = false
-        for i in 0..<Swift.max(pixels, 0) {
-            argb[i * 4] = 0
-            argb[i * 4 + 1] = UInt8(truncatingIfNeeded: row[i * 3] / 256)
-            argb[i * 4 + 2] = UInt8(truncatingIfNeeded: row[i * 3 + 1] / 256)
-            argb[i * 4 + 3] = UInt8(truncatingIfNeeded: row[i * 3 + 2] / 256)
-            if !(row[i * 3] == row[i * 3 + 1] && row[i * 3] == row[i * 3 + 2]) { colour = true }
+        for y in 0..<height {
+            var i = (first + y * down) * pixel
+            for x in 0..<width {
+                let r = source[i], g = source[i + channel], b = source[i + 2 * channel]
+                if r != g || r != b { colour = true }
+                let j = (y * width + x) * 4
+                argb[j] = 0
+                argb[j + 1] = UInt8(truncatingIfNeeded: r >> shift)
+                argb[j + 2] = UInt8(truncatingIfNeeded: g >> shift)
+                argb[j + 3] = UInt8(truncatingIfNeeded: b >> shift)
+                i += across * pixel
+            }
         }
         return colour
-    }
-
-    /// A scanline of 8-bit RGB as ARGB (alpha 0). Answers whether a pixel's samples differ.
-    public static func argb(rgb8 row: UnsafePointer<UInt8>, pixels: Int, into argb: UnsafeMutablePointer<UInt8>) -> Bool {
-        var colour = false
-        for i in 0..<Swift.max(pixels, 0) {
-            argb[i * 4] = 0
-            argb[i * 4 + 1] = row[i * 3]
-            argb[i * 4 + 2] = row[i * 3 + 1]
-            argb[i * 4 + 3] = row[i * 3 + 2]
-            if !(row[i * 3] == row[i * 3 + 1] && row[i * 3] == row[i * 3 + 2]) { colour = true }
-        }
-        return colour
-    }
-
-    /// TIFFReadRGBAImage's RGBA turned into ARGB in place over `byteCount` bytes
-    /// (alpha 0). Answers whether a pixel's colours differ.
-    public static func argbInPlace(rgba bytes: UnsafeMutablePointer<UInt8>, byteCount: Int) -> Bool {
-        var colour = false
-        var i = 0
-        while i < byteCount {
-            bytes[i + 3] = bytes[i + 2]
-            bytes[i + 2] = bytes[i + 1]
-            bytes[i + 1] = bytes[i]
-            if !(bytes[i + 1] == bytes[i + 2] && bytes[i + 2] == bytes[i + 3]) { colour = true }
-            bytes[i] = 0
-            i += 4
-        }
-        return colour
-    }
-
-    /// An ARGB image whose pixels are grey turned into 16-bit samples, in place:
-    /// sample n is the red byte of pixel n, over the same bytes, front to back.
-    public static func greyInPlace(argb buffer: UnsafeMutableRawPointer, byteCount: Int) {
-        let bytes = buffer.assumingMemoryBound(to: UInt8.self)
-        var i = 0
-        while i < byteCount {
-            let value = Int16(bytes[i + 1])
-            buffer.storeBytes(of: value, toByteOffset: (i / 4) * 2, as: Int16.self)
-            i += 4
-        }
-    }
-
-    /// A scanline of 8-bit grey as 16-bit samples.
-    public static func samples(grey8 row: UnsafePointer<UInt8>, count: Int, into samples: UnsafeMutablePointer<Int16>) {
-        for i in 0..<Swift.max(count, 0) { samples[i] = Int16(row[i]) }
-    }
-
-    /// The lowest and highest of a scanline of floats, folded into `range`.
-    public static func fold(_ row: UnsafePointer<Float>, count: Int, into range: inout (min: Float, max: Float)) {
-        for i in 0..<Swift.max(count, 0) {
-            if row[i] < range.min { range.min = row[i] }
-            if row[i] > range.max { range.max = row[i] }
-        }
-    }
-
-    /// A scanline of floats scaled from `range` onto 0...16000 as 16-bit samples.
-    public static func samples(float row: UnsafePointer<Float>, count: Int, range: (min: Float, max: Float), into samples: UnsafeMutablePointer<Int16>) {
-        let difference = range.max - range.min
-        for i in 0..<Swift.max(count, 0) {
-            samples[i] = NonDICOMSamples.short(((row[i] - range.min) * 16000) / difference)
-        }
     }
 }

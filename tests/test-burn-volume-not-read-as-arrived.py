@@ -45,7 +45,7 @@ if 'sourceList.beginWriting(volumeAtPath: volumePath)' not in burn:
     failures.append('a burn to a volume does not say that the volume is being written')
 elif burn.index('sourceList.beginWriting(volumeAtPath: volumePath)') > burn.index('Thread(target: self, selector: #selector(self.performBurn'):
     failures.append('the volume is said to be written after the burn thread started')
-ended = burner[burner.index('let result = (failed: failed, failure: burnFailure)'):burner.index('public func setAnonymizedCheck(')]
+ended = burner[burner.index('let result = (failed: failed, failure: burnFailure'):burner.index('public func setAnonymizedCheck(')]
 if 'sourceList.endWritingVolumes()' not in ended:
     failures.append('the end of a burn does not let the volume go')
 closing = burner[burner.index('public func windowWillClose('):burner.index('public func windowShouldClose(')]

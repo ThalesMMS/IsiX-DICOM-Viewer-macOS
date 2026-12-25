@@ -52,9 +52,26 @@ public struct SMTPAddress: Equatable, Sendable {
 
     /// Splits "Name <e-mail>" or a bare e-mail. The name is what comes before
     /// the "<" less the character just before it (the space of "Name <"),
-    /// trimmed, so "<e-mail>" has an empty name rather than none.
+    /// trimmed, so "<e-mail>" has an empty name rather than none. An address
+    /// with a control character inside is an error: a line break would end the
+    /// command or the header it is written in, and start another of its own.
     public static func split(_ address: String) throws(SMTPError) -> SMTPAddress {
-        let address = address as NSString
+        let split = try parts(of: address.trimmingCharacters(in: .whitespacesAndNewlines) as NSString)
+        if hasControlCharacters(split.email) || hasControlCharacters(split.name ?? "") { throw .invalidAddress }
+        return split
+    }
+
+    /// Whether `text` has a control character or a line or paragraph separator.
+    public static func hasControlCharacters(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            switch scalar.properties.generalCategory {
+            case .control, .lineSeparator, .paragraphSeparator: true
+            default: false
+            }
+        }
+    }
+
+    private static func parts(of address: NSString) throws(SMTPError) -> SMTPAddress {
         let lt = address.range(of: "<").location
         let gt = address.range(of: ">", options: .backwards).location
         switch (lt != NSNotFound, gt != NSNotFound) {

@@ -30,6 +30,10 @@ opening = body('private dynamic func resetMPRPlanes(')
 assert 'if self.isInitializing {\n            self.restoreRememberedPlanes()' in opening
 assert opening.index('self.applyViewsPosition()') < opening.index('self.restoreRememberedPlanes()')
 assert opening.index('self.restoreRememberedPlanes()') < opening.index('self.isInitializing = false')
+# The panes follow the screen the window is on, which outlives the series of the 2D viewer.
+position = body('private func applyViewsPosition()')
+assert 'MPRPlaneRules.laysOutForPortrait(windowScreen: shownWindow?.screen?.frame.size,' in position
+assert 'isOpening: isInitializing)' in position
 closing = body('override dynamic func windowWillClose(')
 assert closing.index('self.saveRememberedPlanes()') < closing.index('hiddenVRController?.close()')
 location = body('private func planeStateLocation()')

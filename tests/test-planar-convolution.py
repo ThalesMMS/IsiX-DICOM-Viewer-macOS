@@ -14,8 +14,8 @@ The reference is the host's own code, the application's `DCMPix.o` linked as
 from the registered defaults, 3x3 and 5x5, symmetric and not, summing to zero or not)
 on a 37 x 29 scalar image whose values change sign, so the sums cancel; the same
 with a thick slab in mean, maximum and minimum under it, reduced as the bridge
-reduces it; and on a colour image.
-The host filters with vImage:
+reduces it; and on a colour image. Synthetic fractional kernels cover both
+matrix sizes and divisors below one.
 
 * scalar, `vImageConvolve_PlanarF`, which sums in an order of its own. No fixed
   order reproduces it bit for bit, and near a cancelling sum two correct float
@@ -25,7 +25,7 @@ The host filters with vImage:
   of n x n products each lie within (n x n) * 2^-24 * sum|w * x| of the exact
   one, so they differ by at most twice that. The first row, which DCMPix
   replaces with the source's first value, must be exact;
-* colour, `vImageConvolve_ARGB8888`, integer arithmetic: bit for bit.
+* colour, integer vImage or fractional RGB sums, bit for bit including alpha.
 
 The scalar result is also held against A111's independent reference, the same
 sum in float64, within one float sum's bound.
@@ -93,6 +93,12 @@ if len(filters) < 20 or len(filters) != len(convolution) or {size for _, size, _
     print('FAIL: the menu filters were not read from the registered defaults (%d found)' % len(filters))
     raise SystemExit(1)
 
+filters.extend([
+    ('Fractional identity', 3, [0] * 4 + [0.5] + [0] * 4),
+    ('Horizontal mean', 3, [0] * 3 + [0.5, 0, 0.5] + [0] * 3),
+    ('Signed fractional', 5, [0, -0.125] + [0] * 10 + [0.75] + [0] * 10 + [0.25, 0]),
+])
+
 sys.path.insert(0, str(root / 'tests'))
 import app_object_probe  # noqa: E402
 import roi_harness  # noqa: E402
@@ -102,7 +108,7 @@ if obj is None:
     print('needs a built DCMPix.o: build Debug or Release once', file=sys.stderr)
     raise SystemExit(2)
 
-FILTERS = '\n'.join('    { %d, %d, { %s } },' % (size, sum(values), ', '.join('%d' % v for v in values + [0] * (25 - len(values))))
+FILTERS = '\n'.join('    { %d, %.9g, { %s } },' % (size, sum(values), ', '.join('%.9g' % v for v in values + [0] * (25 - len(values))))
                     for _, size, values in filters)
 
 PROBE = r'''
@@ -115,7 +121,7 @@ PROBE = r'''
 // PIX_IVARS
 
 static const int kWidth = 37, kHeight = 29, kSlices = 5;
-struct Filter { int size; int normalization; int values[25]; };
+struct Filter { int size; float normalization; float values[25]; };
 static const Filter kFilters[] = {
 FILTERS
 };
@@ -199,6 +205,12 @@ int main( int argc, char **argv) { @autoreleasepool {
         [colour setConvolutionKernel: kernel : kFilters[ f].size : kFilters[ f].normalization];
         float *filtered = [colour applyConvolutionOnImage: [colour fImage] RGB: YES];
         if( !filtered || filtered == [colour fImage]) return 5;
+        float *preview = [colour computefImage];
+        float *display = [colour computefImageForDisplay];
+        if( !preview || !display || preview == [colour fImage] || display == [colour fImage]
+           || memcmp( filtered, preview, 4 * kWidth * kHeight) || memcmp( filtered, display, 4 * kWidth * kHeight)) return 6;
+        free( preview);
+        free( display);
         int parameters[ 2] = { f, -1 };
         write( out, parameters, sizeof parameters);
         write( out, filtered, 4 * kWidth * kHeight);
@@ -300,7 +312,12 @@ func texture(_ image: MTLTexture, bytesPerPixel: Int) -> Data {
                 expect(format == .rgba8Unorm, "\(label): the colour image is not uploaded as bytes")
                 if uploaded != host {
                     let first = zip(uploaded, host).enumerated().first { $0.element.0 != $0.element.1 }!
-                    expect(false, "\(label): byte \(first.offset) is \(first.element.0), vImage's is \(first.element.1)")
+                    expect(false, "\(label): byte \(first.offset) is \(first.element.0), the host's is \(first.element.1)")
+                }
+                expect(stride(from: 0, to: plane, by: 4).allSatisfy { uploaded[$0] == colourSource[$0] },
+                       "\(label): changed alpha")
+                if filter == FRACTIONAL_IDENTITY_INDEX {
+                    expect(uploaded == colourSource, "a half weight with a half divisor must preserve the image")
                 }
                 colourCases += 1
             } else {
@@ -390,9 +407,10 @@ func texture(_ image: MTLTexture, bytesPerPixel: Int) -> Data {
     }
 }
 '''
-DRIVER = (DRIVER.replace('KERNELS', '[' + ', '.join('[' + ', '.join('%d' % v for v in values) + ']' for _, _, values in filters) + ']')
+DRIVER = (DRIVER.replace('KERNELS', '[' + ', '.join('[' + ', '.join('%.9g' % v for v in values) + ']' for _, _, values in filters) + ']')
           .replace('SIZES', '[' + ', '.join('%d' % size for _, size, _ in filters) + ']')
-          .replace('NORMALIZATIONS', '[' + ', '.join('%d' % sum(values) for _, _, values in filters) + ']'))
+          .replace('FRACTIONAL_IDENTITY_INDEX', str(next(i for i, (name, _, _) in enumerate(filters) if name == 'Fractional identity')))
+          .replace('NORMALIZATIONS', '[' + ', '.join('%.9g' % sum(values) for _, _, values in filters) + ']'))
 
 with tempfile.TemporaryDirectory(prefix='horos-planar-convolution-') as name:
     directory = Path(name)

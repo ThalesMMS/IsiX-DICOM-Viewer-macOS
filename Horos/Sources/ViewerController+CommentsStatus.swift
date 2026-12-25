@@ -65,9 +65,14 @@ public extension ViewerController {
         studyAnnotations.applyStatus()
     }
 
+    /// Writes the status chosen to the study of the image shown at once: a
+    /// choice left for the close of the viewer was lost when another series
+    /// came into the window first. Nothing stays to be applied afterwards.
     @objc(setStatusValue:)
     func setStatusValue(_ v: Int32) {
         horos_statusValueToApply = v
+        applyStatusValue()
+        horos_statusValueToApply = -1
     }
 
     /// The status pop-up: the tag of the item chosen.
@@ -80,6 +85,7 @@ public extension ViewerController {
     @objc(databaseWindow:)
     func databaseWindow(_ sender: Any!) {
         if !(NSApplication.shared.currentEvent?.modifierFlags.contains(.shift) ?? false) {
+            guard ViewerUnstoredROIs.allowsLeaving(sessionGraph.registry.displayedViewers) else { return }
             ViewerController.closeAllWindows()
         }
         BrowserStudyAnnotations(processGraph: sessionGraph.processGraph).showDatabase(self)

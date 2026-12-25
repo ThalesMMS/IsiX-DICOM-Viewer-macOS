@@ -10,16 +10,18 @@ controller = source_text('CPRController')
 header = controller
 swift = (root / 'Horos/Sources/CPRCenterlineImport.swift').read_text()
 path_session = (root / 'Horos/Sources/CurvedMPRPath.swift').read_text()
-needed = [
-    'importPatientSpaceCenterlineFromFile',
-    'CPRCenterlineImport.importPatientSpaceText(',
-    'importPatientSpaceText',
-    'addPatientNode',
-    'curvedPathCreationMode = false',
-]
-missing = [item for item in needed if item not in controller]
+library = (root / 'Horos/Sources/CurvedPathLibrary.swift').read_text(encoding='utf-8')
+missing = [item for item in ('importPatientSpaceCenterlineFromFile', 'pathLibrary.importCenterline(fromFile: path) == nil', 'func showImportedCenterline(',
+                             'curvedPathCreationMode = false') if item not in controller]
+missing += [item for item in ('CPRCenterlineImport.importPatientSpaceText(', 'addPatientNode', 'showImportedCenterline(path)') if item not in library]
 if missing:
-    print('FAIL: CPRController is missing', ', '.join(missing), file=sys.stderr)
+    print('FAIL: CPRController or its path library is missing', ', '.join(missing), file=sys.stderr)
+    sys.exit(1)
+# Load Path and a file dropped tell why the centerline was refused, with its line, and that the path shown stays.
+opened = library[library.index('func open('):library.index('func importCenterline(')]
+if 'let problem = self.importCenterline(fromFile: file)' not in opened or 'problem.text' not in opened or 'was not changed' not in opened \
+        or '.centerline(refusal, line: result.refusedLine)' not in library:
+    print('FAIL: a centerline refused is not told to the user with its reason', file=sys.stderr)
     sys.exit(1)
 if '@objc(importPatientSpaceCenterlineFromFile:)\n    public dynamic func' not in header:
     print('FAIL: CPRController.h does not declare the patient-space import', file=sys.stderr)

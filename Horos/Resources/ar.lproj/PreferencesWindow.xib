@@ -29,7 +29,7 @@
             </view>
             <toolbar key="toolbar" implicitIdentifier="95223799-629E-4BA8-B285-ED3A011B2554" autosavesConfiguration="NO" allowsUserCustomization="NO" displayMode="iconOnly" sizeMode="regular" id="600">
                 <allowedToolbarItems>
-                    <toolbarItem implicitItemIdentifier="0B43AA69-31E5-44AA-B706-1735CB33FB64" label="الملاحة" paletteLabel="Navigation" id="622">
+                    <toolbarItem implicitItemIdentifier="0B43AA69-31E5-44AA-B706-1735CB33FB64" label="الملاحة" paletteLabel="الملاحة" id="622">
                         <nil key="toolTip"/>
                         <size key="minSize" width="49" height="25"/>
                         <size key="maxSize" width="53" height="25"/>
@@ -48,7 +48,7 @@
                             </connections>
                         </segmentedControl>
                     </toolbarItem>
-                    <toolbarItem implicitItemIdentifier="23BBC721-B7F6-47DA-B459-270759FABEDD" label="إظهار الكل" paletteLabel="Show All" id="626">
+                    <toolbarItem implicitItemIdentifier="23BBC721-B7F6-47DA-B459-270759FABEDD" label="إظهار الكل" paletteLabel="إظهار الكل" id="626">
                         <nil key="toolTip"/>
                         <size key="minSize" width="116" height="25"/>
                         <size key="maxSize" width="160" height="25"/>

@@ -98,10 +98,20 @@ with tempfile.TemporaryDirectory(prefix='horos-node-limit-') as tmp:
 # The stored form is the module's record.
 node = (root / 'Horos/Sources/DICOMwebNode.swift').read_text() + (root / 'Modules/IsiXDICOMNetwork/Sources/DICOMwebNodeRecord.swift').read_text()
 check('public static let maximumRequests = "MaxRequests"' in node and 'defaultMaximumRequests = 4' in node and
-      'min(max(value, 1), 16)' in node and 'node[Key.maximumRequests] = .integer(maximumRequests)' in node,
+      'min(max(value, 1), highestMaximumRequests)' in node and 'node[Key.maximumRequests] = .integer(maximumRequests)' in node,
       'a DICOMweb node stores MaxRequests, 4 by default, clamped')
+# The session of a node opens more connections than the node may be sent
+# requests, from the same constant: the searches beside a full load of
+# transfers have some of their own.
+limiter = (root / 'Horos/Sources/NodeRequestLimiter.swift').read_text()
+client = (root / 'Horos/Sources/DICOMwebClient.swift').read_text()
+check('public static let highestMaximumRequests = 16' in node and 'public static let maximum = 16' in limiter
+      and 'public static let connectionsPerHost = highestMaximumRequests + 8' in node
+      and 'httpMaximumConnectionsPerHost = DICOMwebNodeRecord.connectionsPerHost' in client
+      and client.count('httpMaximumConnectionsPerHost') == 1,
+      'the connections per host come from the highest limit of a node, with room for its searches')
 wado = (root / 'Horos/Sources/WADODownload.swift').read_text()
-check('!NodeRequestLimiter.shared.tryAcquire(node: node!, limit: Int(WADOMaximumConcurrentDownloads), adaptive: self.adaptiveRequests)' in wado,
+check('!NodeRequestLimiter.shared.tryAcquire(node: node!, limit: Int(WADOMaximumConcurrentDownloads), adaptive: self.adaptiveRequests, waiter: self.slotWaiter)' in wado,
       'a WADO-URI request waits for a node slot')
 check('if slotHeld.remove(task) != nil, let node = limiterNode { NodeRequestLimiter.shared.release(node: node) }' in wado,
       'its task completion gives the slot back')

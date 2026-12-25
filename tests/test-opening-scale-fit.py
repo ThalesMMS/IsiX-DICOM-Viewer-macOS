@@ -21,11 +21,18 @@ and SeriesView doubles keep the declarations Swift reads in the app's headers.
 The DCMView double and the driver stay Objective-C, compiled with clang as
 before, with the same cases and checks.
 
-The fit geometry (-scaleToFitForDCMPix:, -scaleToFit,
+The fit geometry (-scaleToFitForDCMPix:, -isScaledFit, -scaleToFit,
 -prepareForWorkspacePresentation, -applyOpeningScaleToFit:) is Swift too, in
 DCMView+Geometry.swift, with its arithmetic in IsiXImaging (ViewGeometry):
-taken from there and compiled with the module's ViewGeometry sources as an
-extension of the DCMView double, or from DCMView.m where it still is.
+taken from there and compiled against the module as an extension of the DCMView
+double, or from DCMView.m where it still is.
+
+Windows that open together, of one study and modality, open at one scale per
+millimetre: shareOpeningScale and ViewerOpeningFit run as they stand over two
+windows with contents of different sizes; which windows share it is
+SettingsPropagation's (IsiXImaging's tests), and the harness's here. The scales
+are in pixels of each window's screen: the one a series fused over another is
+drawn on (ViewerSettingsPropagator's backingScale(of:), as it stands).
 """
 from pathlib import Path
 import re
@@ -79,16 +86,22 @@ else:
     def swift_method(selector):
         start = swift_geometry.index('    @objc(' + selector + ')\n')
         return swift_geometry[start:swift_geometry.index('\n    }\n', start) + 7]
-    geometry_swift = ('import AppKit\n\nextension DCMView {\n'
-                      + ''.join(swift_method(s) for s in ('scaleToFitForDCMPix:', 'scaleToFit', 'prepareForWorkspacePresentation',
+    fit_origin = member(swift_geometry, '    private func fitOrigin(scale: Float) -> NSPoint {')
+    geometry_swift = ('import AppKit\nimport IsiXImaging\n\nextension DCMView {\n'
+                      + ''.join(swift_method(s) for s in ('scaleToFitForDCMPix:', 'isScaledFit', 'scaleToFit', 'prepareForWorkspacePresentation',
                                                           'applyOpeningScaleToFit:'))
-                      + '}\n')
+                      + fit_origin + '}\n')
     if 'ViewerSettingsPropagator.' in geometry_swift:
         # A fit tells the settings handed between 2D viewers that the view is
         # framed afresh (tests/test-viewer-navigation-equivalence.py); there is
         # no other viewer here.
         geometry_swift += ('\nenum ViewerSettingsPropagator {\n'
                            '    static func reframed(_ view: DCMView) {}\n}\n')
+    if 'ViewerFusedPair.' in geometry_swift:
+        # Nothing is fused here (tests/test-fused-framing-follows.py).
+        geometry_swift += ('\nenum ViewerFusedPair {\n'
+                           '    static func frameAlong(with view: DCMView, fresh: Bool) {}\n'
+                           '    static func frame(with viewer: ViewerController, fresh: Bool, baseLeads: Bool = false) {}\n}\n')
     if 'self.viewport.' in geometry_swift:
         # The view writes its scale and pan through its viewport of IsiXImaging,
         # which is its fields read and written back; here they are the stand-in's.
@@ -103,7 +116,10 @@ for facade in ('horosSeriesLoad.cancelOpeningScaleToFit()', 'horosSeriesLoad.req
     assert facade in policy, facade
 load_methods = ''.join(member(series_load, '    ' + signature) for signature in (
     'func recordSeriesShown(_ series: NSManagedObjectID?) -> Bool {', 'func cancelOpeningScaleToFit() {',
-    'func requestOpeningScaleToFit() {', 'func finishOpeningScaleToFit() {'))
+    'func requestOpeningScaleToFit() {', 'func finishOpeningScaleToFit() {', 'private func shareOpeningScale() {'))
+density = member((root/'Horos/Sources/ViewerSettingsPropagator.swift').read_text(), '    func backingScale(of viewer: ViewerController) -> Double? {')
+opening_fit = series_load[series_load.index('@MainActor private struct ViewerOpeningFit {'):]
+opening_fit = opening_fit[:opening_fit.index('\n}\n') + 3]
 loader_statics = ''.join(member(loader, '    nonisolated static func ' + name) for name in ('openingContentBounds(of ', 'keyed('))
 try_helper = (lambda found: found.group(0) if found else objc_exception_guards.source(log=False))(re.search(r'\n/// Runs `body` as an @try block.*?\nfunc viewerObjCTry.*?\n}\n', support, re.S))
 # Wiring guards accompany behavioral execution below. The input events are
@@ -123,7 +139,7 @@ assert '    private func firstImage(_ index: Int = 0) -> DicomImage? {\n        
 # The workspace loader of databaseOpenStudy: is the browser's ViewerOpener's.
 browser = (root/'Horos/Sources/ViewerOpener.swift').read_text()
 a=browser.index('v?.setImageRows(rows, columns: columns)')
-assert 'v?.cancelOpeningScaleToFit()' in browser[a:browser.index('v?.setScaleValue(scale)',a)]
+assert 'v?.cancelOpeningScaleToFit()' in browser[a:browser.index('v?.setScaleValue(scale * factor)',a)]
 for language in ('Base','ja-JP'):
     tree = ET.parse(root/f'Preference Panes/OSIViewerPreferencePane/{language}.lproj/OSIViewerPreferencePanePref.xib')
     for key in ('ScaleToFitOnOpen','AlwaysScaleToFit'):
@@ -142,6 +158,9 @@ header = r'''
 #import "HorosObjCException.h"
 #include "HorosContentBounds.h"
 extern int delayedTileWindows;
+extern BOOL sharesOpeningScale;
+@class ViewerController;
+extern NSArray<ViewerController*> *displayedViewers;
 @interface DCMPix:NSObject {
 @public BOOL loaded;
 }
@@ -151,10 +170,11 @@ extern int delayedTileWindows;
 @property NSRect shutterRect;
 @property(nonatomic) float *fImage;
 @property BOOL isRGB;
-@property(copy) NSString *modalityString, *rescaleType;
+@property(copy) NSString *modalityString, *rescaleType, *calculatedUnit;
 - (BOOL) isLoaded;
 - (void) setIsLoaded:(BOOL)value;
 @end
+@class Window;
 @interface DCMView:NSObject {
 @public BOOL firstTimeDisplay,scaleToFitNoReentry; NSPoint origin; float scaleValue;
 }
@@ -165,6 +185,10 @@ extern int delayedTileWindows;
 @property float rotation,storedRotation;
 @property NSInteger fits,restores,savedOrigins;
 @property float scaleValue;
+@property NSPoint origin;
+@property double pixelSpacing;
+@property float horos_previousScalingFactor;
+@property(retain) Window *window;
 @property NSPoint horos_origin;
 @property float horos_scaleValue;
 @property BOOL horos_scaleToFitNoReentry, horos_firstTimeDisplay;
@@ -184,12 +208,15 @@ extern int delayedTileWindows;
 @end
 @interface Window:NSObject
 @property(retain) Content *contentView;
+@property double backingScaleFactor;
 @end
 @interface ViewerController:NSObject {
 @public BOOL openingScaleToFitRequested,windowWillClose,updateTilingViews; Series *seriesView;
  NSThread *loadingThread; NSDictionary *openingContentBoundsByPixels;
 }
 @property(retain) Window *window;
+@property(assign, nullable) ViewerController *blending;
+- (nullable DCMView*) imageView;
 @property(assign) BOOL horos_openingScaleToFitRequested;
 @property(retain, nullable) NSDictionary* horos_openingContentBoundsByPixels;
 @property(retain, nullable) NSThread* horos_loadingThread;
@@ -217,7 +244,22 @@ HARNESS_STATE = '''
 @MainActor final class HarnessArranger { var isTilingScheduled: Bool { delayedTileWindows != 0 } }
 @MainActor final class HarnessAppController { let windowArranger = HarnessArranger() }
 final class HarnessProcessGraph: Sendable { @MainActor var appController: HarnessAppController? { HarnessAppController() } }
-struct HarnessSessionGraph { let processGraph = HarnessProcessGraph() }
+func harnessDisplayed() -> [ViewerController] { (displayedViewers as? [ViewerController]) ?? [] }
+func harnessShares() -> Bool { sharesOpeningScale.boolValue }
+/// The viewers on screen, and whether two of them open at one scale (ViewerSettingsPropagator).
+struct HarnessRegistry { var displayedViewers: [ViewerController] { harnessDisplayed() }; var aliveViewers: [ViewerController] { displayedViewers } }
+@MainActor struct HarnessSettings {
+    let registry = HarnessRegistry()
+    func sharesOpeningScale(with other: ViewerController) -> Bool { harnessShares() }
+DENSITY}
+extension ViewerController {
+    /// 0 when it is not known.
+    @MainActor @objc func harnessBackingScale() -> Double { settingsPropagator.backingScale(of: self) ?? 0 }
+}
+@MainActor extension ViewerController { var settingsPropagator: HarnessSettings { HarnessSettings() } }
+struct HarnessSessionGraph { let processGraph = HarnessProcessGraph(), registry = HarnessRegistry() }
+
+OPENINGFIT
 
 // The viewer's series load, with the methods under test; its preferences are
 // the harness's own.
@@ -225,6 +267,7 @@ struct HarnessSessionGraph { let processGraph = HarnessProcessGraph() }
     unowned(unsafe) let viewer: ViewerController
     let preferences: any PreferenceStore = UserDefaults.standard
     private var shownSeries: Set<NSManagedObjectID> = []
+    private var openingFits: [ViewerOpeningFit] = []
     var graph: HarnessSessionGraph { HarnessSessionGraph() }
     init(viewer: ViewerController) { self.viewer = viewer }
 LOADMETHODS}
@@ -239,11 +282,11 @@ LOADMETHODS}
 }
 enum SeriesImageLoader {
 LOADERSTATICS}
-'''.replace('LOADMETHODS', load_methods).replace('LOADERSTATICS', loader_statics)
+'''.replace('OPENINGFIT', opening_fit).replace('DENSITY', density.replace('$0.blending()', '$0.blending')).replace('LOADMETHODS', load_methods).replace('LOADERSTATICS', loader_statics)
 
 # The Swift under test: the extracted methods, with the helpers they call.
 identity = (root/'Horos/Sources/IdentityToken.swift').read_text()
-extension = ('import AppKit\nimport CoreData\nimport Synchronization\nimport IsiXPreferences\n\n'
+extension = ('import AppKit\nimport CoreData\nimport Synchronization\nimport IsiXImaging\nimport IsiXPreferences\n\n'
              + swift_helper('objcAssert') + '\n' + try_helper
              + HARNESS_STATE
              + '@MainActor extension ViewerController {\n' + policy + analysis_method + '}\n')
@@ -258,16 +301,20 @@ code = r'''
 - (void) finishOpeningScaleToFit;
 - (void) cancelOpeningScaleToFit;
 - (BOOL) horosRecordSeriesShown:(NSManagedObjectID*)series;
+- (double) harnessBackingScale;
 + (NSDictionary*) openingContentBoundsForPixLists:(NSArray*)lists loadThread:(NSThread*)thread;
 @end
 // The fit geometry, in DCMView.m or in Swift.
 @interface DCMView (Geometry)
 - (float) scaleToFitForDCMPix: (DCMPix*) d;
 - (void) scaleToFit;
+- (BOOL) isScaledFit;
 - (void) prepareForWorkspacePresentation;
 - (void) applyOpeningScaleToFit: (NSRect) content;
 @end
 int delayedTileWindows;
+BOOL sharesOpeningScale;
+NSArray<ViewerController*> *displayedViewers;
 static NSCondition *contentGate;
 static BOOL releaseContent;
 static int contentReaders;
@@ -281,7 +328,7 @@ static int contentReaders;
 -(void)setIsLoaded:(BOOL)value {loaded=value;}
 @end
 @implementation DCMView
-@synthesize scaleValue;
+@synthesize scaleValue, origin;
 -(NSRect)convertRectToBacking:(NSRect)r {return NSMakeRect(0,0,r.size.width*self.backing,r.size.height*self.backing);}
 -(void)setNeedsDisplay:(BOOL)b {self.fits++;}
 -(BOOL)needsDisplay {return NO;}
@@ -309,6 +356,7 @@ GEOMETRY
 @implementation ViewerController
 @synthesize horos_openingScaleToFitRequested=openingScaleToFitRequested, horos_openingContentBoundsByPixels=openingContentBoundsByPixels;
 @synthesize horos_loadingThread=loadingThread, horos_seriesView=seriesView, horos_windowWillClose=windowWillClose, horos_updateTilingViews=updateTilingViews;
+-(DCMView*)imageView {return seriesView.imageViews.firstObject;}
 @end
 static void tick(void) { [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.12]]; }
 #define check(...) do { if(!(__VA_ARGS__)) { NSLog(@"FAIL %s",#__VA_ARGS__); return 1; } } while(0)
@@ -331,6 +379,13 @@ int main(){@autoreleasepool{
   }
   check(maxX<=901*retina/2.+.001 && maxY<=511*retina/2.+.001);
   check(fabs(maxX-901*retina/2.)<.001 || fabs(maxY-511*retina/2.)<.001);
+  // Fitted, until it is zoomed or panned, on one axis too.
+  check([v isScaledFit]);
+  NSPoint fitOrigin=v->origin;float fitScale=v.scaleValue;
+  v.scaleValue=fitScale*1.03;check(![v isScaledFit]);v.scaleValue=fitScale;
+  v->origin=NSMakePoint(fitOrigin.x+40,fitOrigin.y);check(![v isScaledFit]);
+  v->origin=NSMakePoint(fitOrigin.x,fitOrigin.y-40);check(![v isScaledFit]);
+  v->origin=fitOrigin;check([v isScaledFit]);
   cases++;
  }
  v.curDCM.shutterEnabled=NO;v.curDCM.pixelRatio=1;v.backing=1;v.storedRotation=37;v->firstTimeDisplay=NO;
@@ -520,6 +575,81 @@ int main(){@autoreleasepool{
  c->openingContentBoundsByPixels=envelopes;c->loadingThread=nil;[c finishOpeningScaleToFit];
  check(v.scaleValue==.7f && v->origin.x==31 && v->origin.y==47);
  [c requestOpeningScaleToFit];tick();check(!c->openingScaleToFitRequested);
+ // Windows that open together: one scale per millimetre, the content of each centred and whole.
+ DCMView *sides[2];ViewerController *windows[2];
+ const double spacing[2]={.1,.2};const NSRect contents[2]={NSMakeRect(20,60,400,400),NSMakeRect(250,30,250,200)};
+ for(int i=0;i<2;i++) {
+  DCMView *w=sides[i]=[DCMView new];w.curDCM=[DCMPix new];w.curDCM.isLoaded=YES;w.curDCM.pwidth=w.curDCM.pheight=512;w.curDCM.pixelRatio=1;
+  w.dcmPixList=[NSMutableArray arrayWithObject:w.curDCM];w.bounds=NSMakeRect(0,0,800,800);w.backing=1;w.pixelSpacing=spacing[i];w->firstTimeDisplay=YES;
+  ViewerController *o=windows[i]=[ViewerController new];o->seriesView=[Series new];o->seriesView.imageViews=@[w];o.window=[Window new];o.window.contentView=[Content new];
+  o.horos_openingContentBoundsByPixels=@{[NSValue valueWithNonretainedObject:w.dcmPixList]:[NSValue valueWithRect:contents[i]]};
+ }
+ DCMView *left=sides[0],*right=sides[1];
+ displayedViewers=[@[windows[0],windows[1]] retain];sharesOpeningScale=YES;
+ #define centred(i,s) (fabs(sides[i]->origin.x-(256-NSMidX(contents[i]))*(s))<.01 && fabs(sides[i]->origin.y-(NSMidY(contents[i])-256)*(s))<.01)
+ #define near(a,b) (fabs((a)-(b))<.0001)
+ #define openBoth() do { for(int i=0;i<2;i++)[windows[i] requestOpeningScaleToFit]; } while(0)
+ // Alone, the first fits at 2 and the second at 3.2: 20 and 16 pixels of the window per millimetre.
+ windows[1].horos_loadingThread=[NSThread new];openBoth();tick();
+ check(near(right.scaleValue,800/512.) && near(left.scaleValue/.1,right.scaleValue/.2)); // no closer than the one still loading can
+ check(centred(0,left.scaleValue));
+ windows[1].horos_loadingThread=nil;[windows[1] finishOpeningScaleToFit];
+ check(near(left.scaleValue,1.6) && near(right.scaleValue,3.2));
+ check(centred(0,1.6) && centred(1,3.2));
+ // Panned or zoomed since it was fitted, a window stays as the user left it.
+ windows[1].horos_loadingThread=[NSThread new];openBoth();tick();
+ left->origin=NSMakePoint(3,4);float panned=left.scaleValue;
+ windows[1].horos_loadingThread=nil;[windows[1] finishOpeningScaleToFit];
+ check(left.scaleValue==panned && left->origin.x==3 && near(right.scaleValue,3.2) && centred(1,3.2));
+ // The interaction cancels the fit of the window still loading, which the others leave alone too.
+ windows[0].horos_loadingThread=windows[1].horos_loadingThread=[NSThread new];openBoth();tick();
+ [windows[1] cancelOpeningScaleToFit];float untouched=right.scaleValue;
+ windows[0].horos_loadingThread=windows[1].horos_loadingThread=nil;[windows[0] finishOpeningScaleToFit];[windows[1] finishOpeningScaleToFit];
+ check(near(left.scaleValue,2) && centred(0,2) && right.scaleValue==untouched);
+ // Without the propagation of the zoom, and after the windows that opened before.
+ sharesOpeningScale=NO;openBoth();tick();
+ check(near(left.scaleValue,2) && centred(0,2) && near(right.scaleValue,3.2) && centred(1,3.2));
+ sharesOpeningScale=YES;[windows[1] requestOpeningScaleToFit];tick();
+ check(near(left.scaleValue,2) && near(right.scaleValue,3.2));
+ // The second on a screen of two pixels in a point: the scale per millimetre is the same in points.
+ right.backing=2;right.horos_previousScalingFactor=2;left.horos_previousScalingFactor=1;openBoth();tick();
+ check(near(left.scaleValue,1.6) && near(right.scaleValue,6.4) && centred(0,1.6) && centred(1,6.4));
+ // The density is that of the screen the view was drawn on, or else of its window; fused, of the view it is drawn in.
+ check(windows[0].harnessBackingScale==1 && windows[1].harnessBackingScale==2);
+ windows[1].blending=windows[0];check(windows[0].harnessBackingScale==2 && windows[1].harnessBackingScale==2);
+ windows[1].blending=nil;right.horos_previousScalingFactor=0;check(windows[1].harnessBackingScale==0);
+ right.window=[Window new];right.window.backingScaleFactor=3;check(windows[1].harnessBackingScale==3);
+ displayedViewers=nil;
+ puts("PASS: windows that open together share the scale per millimetre at which the content of each fits; one the user framed, and one opened before, keep theirs");
+ // A breast of 70 x 170 mm at the edge of a detector of 233 x 287 mm, and a side marker of 20 x 8 mm in the opposite
+ // corner. The search for the content leaves the marker out, as it does the isolated marks of a slice; a projection
+ // image is not framed by it, and the marker is in the window.
+ const double mm=.28;const NSRect marker=NSMakeRect(205/mm,8/mm,20/mm,8/mm);
+ DCMPix *projection=[DCMPix new];projection.pwidth=832;projection.pheight=1024;projection.pixelRatio=1;projection.isLoaded=YES;
+ projection.fImage=malloc(832*1024*sizeof(float));
+ for(int y=0;y<1024;y++)for(int x=0;x<832;x++) {
+  double breast=pow(x*mm/70,2)+pow((y*mm-143)/85,2);
+  projection.fImage[y*832+x]=(breast<=1 || NSPointInRect(NSMakePoint(x,y),marker))?2000:(x*7+y*3)%5;
+ }
+ DCMView *radiograph=[DCMView new];radiograph.curDCM=projection;radiograph.backing=1;radiograph->firstTimeDisplay=YES;
+ radiograph.bounds=NSMakeRect(0,0,1250,1300);
+ for(NSString *modality in @[@"MR",@"MG",@"US"]) {
+  projection.modalityString=modality;NSArray *series=@[projection];
+  [worker addOperationWithBlock:^{envelopes=[[ViewerController openingContentBoundsForPixLists:@[series] loadThread:NSThread.currentThread] retain];}];
+  [worker waitUntilAllOperationsAreFinished];check(envelopes!=nil);
+  NSValue *content=envelopes[[NSValue valueWithNonretainedObject:series]];
+  [radiograph applyOpeningScaleToFit:content?content.rectValue:NSZeroRect];
+  BOOL shown=YES;
+  for(int ix=0;ix<2;ix++)for(int iy=0;iy<2;iy++) {
+   double x=(marker.origin.x+ix*marker.size.width-416)*radiograph.scaleValue+radiograph->origin.x;
+   double y=(marker.origin.y+iy*marker.size.height-512)*radiograph.scaleValue-radiograph->origin.y;
+   shown=shown && fabs(x)<=1250/2. && fabs(y)<=1300/2.;
+  }
+  BOOL whole=![modality isEqualToString:@"MR"];
+  check(shown==whole && [radiograph isScaledFit]==whole);
+ }
+ free(projection.fImage);
+ puts("PASS: a projection image opens whole, with the side marker far from the anatomy; the same pixels as a slice are framed on their content");
  // Uncertain slices and incompatible geometry must not produce a tight fit.
  DCMPix *uncertain=stack.lastObject;
  for(int i=0;i<512*512;i++)uncertain.fImage[i]=-1000;
@@ -562,7 +692,7 @@ with tempfile.TemporaryDirectory(prefix='horos-opening-fit-') as temp:
         'DeferredCalls.swift', 'ObservedThread.swift', 'OpeningContentBounds.swift') if (root/'Horos/Sources'/name).exists()]
     if geometry_swift is not None:
         (folder/'Geometry.swift').write_text(geometry_swift)
-        swift_sources += [str(folder/'Geometry.swift')] + sorted(str(f) for f in (root/'Modules/IsiXImaging/Sources/ViewGeometry').glob('*.swift'))
+        swift_sources.append(str(folder/'Geometry.swift'))
     include=['-I',str(folder),'-I',str(root/'Horos/Sources')]
     subprocess.run(['xcrun','clang','-c',*include,'-Wno-deprecated-declarations',str(folder/'check.m'),'-o',str(folder/'check.o')],check=True)
     subprocess.run(['xcrun','clang','-c','-fobjc-arc',*include,str(root/'Horos/Sources/HorosObjCException.m'),'-o',str(folder/'HorosObjCException.o')],check=True)

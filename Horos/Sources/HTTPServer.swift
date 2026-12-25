@@ -80,17 +80,14 @@ import NIOCore
     /// The identity HTTPS presents; nil serves plain HTTP. TLS is the
     /// listener's: a connection's -isSecureServer is not asked.
     final var tlsIdentity: HTTPServerTLSIdentity?
-    /// Whether the server ends what it started, as the SDK's did: -stop closes
-    /// the connections still open, and a server released while it listens
-    /// stops. The web portal's server says no: its connections outlive a stop
-    /// and its listener outlives the server, as they have since the portal
-    /// listens through SwiftNIO.
-    final var endsWhatItStarted = true
 
     final var listener: HTTPServerListener?
     final let connectionsLock = NSLock()
     /// The engines of the connections open, which a connection does not keep.
     final var engines: [ObjectIdentifier: HTTPConnectionEngine] = [:]
+    /// Under connectionsLock: a connection accepted as the server stopped is
+    /// refused, as nothing would close it.
+    final var isStopped = false
 
     public override init() {
         super.init()
@@ -100,9 +97,7 @@ import NIOCore
 
     deinit {
         NotificationCenter.default.removeObserver(self)
-        if endsWhatItStarted {
-            _ = stop()
-        }
+        _ = stop()
     }
 
     // MARK: Configuration
@@ -194,6 +189,7 @@ import NIOCore
     /// HTTPServerListener.BindFailure when the port cannot be opened.
     @objc(start:)
     func start() throws {
+        connectionsLock.withLock { isStopped = false }
         let server = HTTPServerReference(self)
         let listener = HTTPServerListener(port: Int(horos_port), tls: tlsIdentity) { channel in
             channel.eventLoop.makeCompletedFuture {
@@ -218,17 +214,20 @@ import NIOCore
         }
     }
 
+    /// Closes the port, withdraws the service and closes the connections still
+    /// open once what they are writing has left.
     @discardableResult
     func stop() -> Bool {
         netService?.stop()
         netService = nil
         listener?.stop()
         listener = nil
-        if endsWhatItStarted {
-            let open = connectionsLock.withLock { Array(engines.values) }
-            for engine in open {
-                engine.closeConnection()
-            }
+        let open = connectionsLock.withLock { () -> [HTTPConnectionEngine] in
+            isStopped = true
+            return Array(engines.values)
+        }
+        for engine in open {
+            engine.closeConnection()
         }
         return true
     }
@@ -267,6 +266,14 @@ extension HTTPServer {
         connectionsLock.withLock { engines[ObjectIdentifier(connection)] != nil }
     }
 
+    /// Closes the connections still open now, whatever they are sending.
+    func dropConnections() {
+        let open = connectionsLock.withLock { Array(engines.values) }
+        for engine in open {
+            engine.dropConnection()
+        }
+    }
+
     fileprivate func forget(_ connection: HTTPConnection) {
         // The engine is let go once the lock is released.
         _ = connectionsLock.withLock {
@@ -301,12 +308,15 @@ extension HTTPServer {
             // ended -die without its superclass's.
             if let connection { self?.forget(connection) }
         }
-        connection.engine = engine
-        socket.engine = engine
-        connectionsLock.withLock {
+        let isKept = connectionsLock.withLock { () -> Bool in
+            guard !isStopped else { return false }
             connections?.add(connection)
             engines[ObjectIdentifier(connection)] = engine
+            return true
         }
+        guard isKept else { return nil }
+        connection.engine = engine
+        socket.engine = engine
         return engine
     }
 

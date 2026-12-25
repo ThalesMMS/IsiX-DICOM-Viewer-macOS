@@ -98,8 +98,8 @@ struct QuitTimeLimits: Sendable, Equatable {
 ///
 /// AppKit asks the application delegate before every orderly end: the Quit
 /// command, the Dock, a quit Apple event, a log out, a restart, a shut down.
-/// The answer is "later": the incoming import, the DICOM listeners and the
-/// background threads are stopped, and only then is AppKit told to go on to
+/// The answer is "later": the incoming import, the deletion of files, the DICOM
+/// listeners and the background threads are stopped, and only then is AppKit told to go on to
 /// `exit()`, which destroys the static objects those threads read.
 ///
 /// The waits run off the main thread, on a queue of their own. The main thread goes on serving its
@@ -138,13 +138,19 @@ struct QuitTimeLimits: Sendable, Equatable {
         /// Whether quitting may go on. With `asking` false no question is put:
         /// what a question would protect is given up, as if Quit were answered.
         var agrees: @MainActor (_ asking: Bool) -> Bool
-        /// Commits to quitting once the last import has left.
+        /// Commits to quitting once the last import has left and the deletion
+        /// of files has stopped: it lets go of the database, whose delete queue
+        /// is saved then.
         var begin: @MainActor () -> Void
         /// Refuses new imports of the incoming folder and cancels those under
         /// way, without waiting.
         var stopImports: @MainActor () -> Void
         /// Lets subsequent imports in again if a reader did not stop in time.
         var resumeImports: @MainActor () -> Void
+        /// Stops the deletion of the files taken out of the database, whose rest
+        /// goes on at the next launch, and waits for it until the deadline;
+        /// whether it stopped.
+        var stopDeletion: @Sendable (_ deadline: Date) -> Bool
         /// Stops the DICOM listeners and waits for their threads until the
         /// deadline; whether they ended.
         var stopListeners: @Sendable (_ deadline: Date) -> Bool
@@ -235,7 +241,7 @@ struct QuitTimeLimits: Sendable, Equatable {
 
         let limits = QuitTimeLimits.limits(for: route)
         let start = Date()
-        let stopListeners = work.stopListeners, cancelThreads = work.cancelThreads
+        let stopDeletion = work.stopDeletion, stopListeners = work.stopListeners, cancelThreads = work.cancelThreads
         let waitForImports = work.waitForImports, fromMainRunLoop = work.fromMainRunLoop, log = work.log
         waits.async {
             // A cancelled thread may still be in a synchronous file read.
@@ -249,6 +255,11 @@ struct QuitTimeLimits: Sendable, Equatable {
                     self.work.reply(false)
                 }
                 return
+            }
+            // Before the database is let go of, on the main thread: a batch of
+            // thousands of files would go on until its last one.
+            if !stopDeletion(limits.deadline(since: start)) {
+                log("Files still being deleted at the deadline; quitting anyway")
             }
             onMainRunLoopSync { self.work.begin() }
             if !stopListeners(limits.deadline(since: start)) {

@@ -17,6 +17,12 @@ draws with, at several sizes:
   their palette's colours; a palette change uploads the palette alone and a
   slice change the labels alone; without a mask the picture is unchanged,
   byte for byte, and a mask of another size refuses its frame;
+- the strokes of a DICOM overlay, laid under four masks, are shown by every
+  pixel of a reduced picture that covers part of one, where a mask shows the
+  label at the pixel's centre;
+- the magnifier's renderer, kept while it shows, samples one upload from move
+  to move, and its picture is that of a renderer made for the frame, whatever
+  changes between two moves: the window, the colours, the fused series, the image;
 - a closed or replaced volume session draws nothing, and a view without one
   (the MPR, orthogonal, endoscopy and preview views) still draws.
 """
@@ -189,6 +195,22 @@ import QuartzCore
             // 16 bits: label 300 is entry 44 of the palette's second row.
             let wide = masked(maskPlanes(labelled.map { $0 == 1 ? 300 : 0 }, wide: true, slice: 2, entries: [300: green]))
             expect(picture(wide), over: plain, { $0 % 3 == 1 ? green : nil }, "\(what) 16-bit labels")
+            // Half the size: each pixel covers two columns, and its centre falls in the second.
+            func reduced(_ snapshot: NSDictionary) -> [UInt8] {
+                guard let read = maskHost.render(snapshot: snapshot, session: nil, width: 4, height: 3, inverted: false) else {
+                    fatalError("no reduced picture: \(maskHost.failureReason ?? "")")
+                }
+                return (0..<4).map { read[(4 + $0) * 4 + 1] }
+            }
+            let column = maskPlanes((0..<40).map { $0 % 8 == 2 ? 1 : 0 }, slice: 4, entries: [1: green]).planes[0]
+            var stroke = PlanarMaskPlane(labels: column.labels, bytesPerLabel: 1, width: 8, height: 5, palette: column.palette,
+                                         paletteRows: 1, planeKey: "overlay/0", paletteKey: "overlay/0")
+            stroke.isStrokes = true
+            let small = reduced(payload), clear = (0..<4).map { maskPlanes([UInt16](repeating: 0, count: 40), slice: 5 + $0, entries: [:]).planes[0] }
+            guard reduced(masked(PlanarMaskPlanes([column]))) == small else { fatalError("\(what): a mask is not the label at the centre") }
+            guard small[1] != 255, reduced(masked(PlanarMaskPlanes([stroke] + clear))) == [small[0], 255, small[2], small[3]] else {
+                fatalError("\(what): a stroke finer than a pixel is left out of a reduced picture")
+            }
             // A mask of another size is refused with its frame.
             guard maskHost.render(snapshot: masked(maskPlanes(Array(labelled.prefix(35)), slice: 3, width: 7, entries: [1: red])),
                                   session: nil, width: 8, height: 5, inverted: false) == nil else {
@@ -206,6 +228,38 @@ import QuartzCore
         UserDefaults.standard.register(defaults: ["HorosPlanarMetal4Pilot": false])
         if pilotHost.backendName == "Metal 4 pilot" { checkMasks(on: pilotHost) }
         let maskBackends = pilotHost.backendName == "Metal 4 pilot" ? "Metal 3 and Metal 4" : "Metal 3"
+
+        // The magnifier: a move is another mapping of the same image.
+        func checkLens(on lens: PlanarHostRenderer) {
+            func moved(_ x: Double, _ snapshot: NSDictionary) -> NSMutableDictionary {
+                let copy = snapshot.mutableCopy() as! NSMutableDictionary
+                copy["screenToPixel"] = [x, 1.0, x + 3, 1.0, x, 4.0]; copy["viewSize"] = [32, 32]
+                if let fused = copy["fusion"] as? NSDictionary { copy["fusion"] = moved(x, fused) }
+                return copy
+            }
+            func shown(_ snapshot: NSDictionary, _ what: String) -> MTLTexture {
+                guard let read = lens.render(snapshot: snapshot, session: nil, width: 32, height: 32, inverted: false),
+                      let made = PlanarHostRenderer().render(snapshot: snapshot, session: nil, width: 32, height: 32, inverted: false),
+                      let texture = lens.uploadedTexture(layer: 0) else { fatalError("no magnified picture: \(what)") }
+                guard read == made else { fatalError("the magnifier shows other pixels: \(what)") }
+                return texture
+            }
+            func with(_ key: String, _ value: Any) -> NSMutableDictionary {
+                let copy = payload.mutableCopy() as! NSMutableDictionary
+                copy[key] = value
+                return copy
+            }
+            let first = shown(moved(0, payload), "the first frame")
+            guard shown(moved(2, payload), "a move") === first else { fatalError("a move of the magnifier uploads the image again") }
+            guard shown(moved(3, with("widthWindow", 90)), "another window") === first,
+                  shown(moved(1, with("clut", Data(table.reversed()))), "other colours") === first,
+                  shown(moved(2, fusedPayload), "a fused series") === first,
+                  shown(moved(2, payload), "no fused series") === first else { fatalError("a presentation change uploads the image again") }
+            guard shown(moved(2, with("pixels", secondaryValues.withUnsafeBytes { Data($0) })), "another image") !== first else {
+                fatalError("another image is drawn from the upload of the one before")
+            }
+        }
+        checkLens(on: PlanarHostRenderer())
 
         // Overlay redraws keep the picture, while presentation changes draw it.
         let layer = CAMetalLayer()
@@ -279,7 +333,7 @@ import QuartzCore
             print("FAIL: a closed session still draws"); exit(1)
         }
         guard registry.openSessionCount == 0 else { print("FAIL: a session was left open"); exit(1) }
-        print("PASS: \(checked) pixels read back exact, presentation reuse, pixel/inversion/size/layer changes, capture isolation, label masks over \(maskBackends), clearing and sessions")
+        print("PASS: \(checked) pixels read back exact, presentation reuse, pixel/inversion/size/layer changes, capture isolation, label masks over \(maskBackends), clearing, magnifier moves on one upload and sessions")
     }
 }
 '''

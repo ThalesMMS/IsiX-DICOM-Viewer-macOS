@@ -9,6 +9,9 @@ the first byte of a request says, and talks to it over loopback:
   * against a client that stops reading for 2 s while 256 MiB are on their way, the
     writer is held back: the server's physical footprint grows by less than 32 MiB,
     and the whole answer arrives once the client reads again;
+  * a client that reads 12 MiB slowly and steadily, for several times the idle limit
+    (1.5 s here), gets the whole answer; one that stops in the middle of it for longer
+    than the limit is dropped, and its handler ends with a timeout;
   * a client that sends nothing is dropped after the idle limit (1 s here), from a
     monotonic clock, and its handler ends with a timeout;
   * with 2 workers and 4 connections, no more than 2 handlers run at once, the 5th
@@ -114,6 +117,11 @@ struct Check {
                         try peer.writeData(block)
                         remaining -= size; offset += size
                     }
+                case "L":   // answer `value` bytes of i % 251 in one write, as a file or the index is
+                    let block = Data((0..<value).lazy.map { UInt8($0 % 251) })
+                    let writing = ProcessInfo.processInfo.systemUptime
+                    try peer.writeData(block)
+                    emit(["event": "written", "ms": (ProcessInfo.processInfo.systemUptime - writing) * 1000])
                 case "R":   // read `value` more bytes, answer their sum
                     try readExactly(peer, value, &buffer)
                     var sum: UInt64 = 0
@@ -256,6 +264,16 @@ def connect(port):
     return s
 
 
+def slow_reader(port, size):
+    """A connection with a small receive buffer that asked for `size` bytes written at once."""
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
+    s.settimeout(10)
+    s.connect(("127.0.0.1", port))
+    s.sendall(b"L" + struct.pack(">I", size))
+    return s
+
+
 def read_all(s, limit=None):
     chunks, total = [], 0
     while True:
@@ -337,6 +355,36 @@ def main():
             growth = (peak - before) / (1 << 20)
             check(received == size, f"the stopped reader got {received} of {size} bytes once it read again")
             check(growth < 32, f"the server grew by {growth:.1f} MiB while its reader stopped for 2 s")
+        finally:
+            server.stop()
+
+        # A slow and steady reader, then one that stops, both against an answer written at once.
+        server, port = start_server(binary, idle=1.5)
+        try:
+            size, rate = 12 << 20, 2 << 20
+            s = slow_reader(port, size)
+            started = time.monotonic()
+            answer = bytearray()
+            while len(answer) < size:
+                data = s.recv(64 * 1024)
+                if not data:
+                    break
+                answer += data
+                time.sleep(max(0, len(answer) / rate - (time.monotonic() - started)))
+            rest, elapsed = closed_without_answer(s), time.monotonic() - started
+            s.close()
+            expected = bytes(range(251)) * (size // 251 + 1)
+            event = server.next("handler")
+            check(answer == expected[:size] and rest and elapsed > 3 * 1.5,
+                  f"a slow and steady reader got {len(answer)} of {size} bytes in {elapsed:.1f} s")
+            check(event is not None and event.get("error") is None, f"the handler of a slow reader ended with {event}")
+
+            s = slow_reader(port, size)
+            received = len(s.recv(64 * 1024))
+            event = server.next("handler", timeout=6)
+            check(received > 0 and event is not None and event.get("errno") == 60 and 1300 < event["ms"] < 4500,
+                  f"the handler of a reader that stopped ended with {event}")
+            s.close()
         finally:
             server.stop()
 
@@ -455,7 +503,8 @@ def main():
         print("FAIL:", failure)
     if failures:
         return 1
-    print("PASS: fragmented request and 48 MiB answer, stopped reader bounded, idle limit, 2 workers of 4 connections "
+    print("PASS: fragmented request and 48 MiB answer, stopped reader bounded, slow and steady reader served, "
+          "idle limit, 2 workers of 4 connections "
           "with the rest refused, stop and restart, taken port, main queue held")
     return 0
 

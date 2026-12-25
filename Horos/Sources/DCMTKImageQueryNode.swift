@@ -89,6 +89,12 @@ final class DCMTKImageQueryNode: DCMTKQueryNode, @unchecked Sendable {
 
     override func moveIdentifier() -> DICOMQueryIdentifier? { QueryIdentifiers.retrieve(image: uidValue) }
 
+    /// Without the date, which the listings of a retrieve do not ask for.
+    override var duplicateKey: [NSObject]? {
+        guard let series = _seriesInstanceUID, let uid = uidValue, !uid.isEmpty else { return nil }
+        return ["IMAGE" as NSString, series, uid as NSString]
+    }
+
     @objc(type) func nodeType() -> String! { "Image" }
 
     override var description: String { "DCMTKImageQueryNode: \(uidValue ?? "(null)")" }

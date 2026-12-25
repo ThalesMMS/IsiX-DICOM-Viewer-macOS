@@ -81,6 +81,9 @@ public struct SettingsPropagation: Sendable {
             self.alwaysPropagatesZoom = alwaysPropagatesZoom
             self.parallelPlaneTolerance = parallelPlaneTolerance
         }
+
+        /// Whether the pan goes on.
+        public var panGoesOn: Bool { propagates && copiesPan }
     }
 
     /// The image a view shows, where the pan is worked out from.
@@ -96,6 +99,40 @@ public struct SettingsPropagation: Sendable {
         }
     }
 
+    /// What an MR image says of how its signal was made. The signal has no
+    /// unit: a window means the same in two images only when they were acquired
+    /// and derived alike.
+    public struct MRSignal: Sendable, Equatable {
+        /// Repetition Time and Echo Time, in milliseconds; nil when not stated.
+        public var repetitionTime: Double?
+        public var echoTime: Double?
+        /// The values of Image Type; empty when not stated.
+        public var imageType: [String]
+
+        /// From the texts of the attributes.
+        public init(repetitionTime: String?, echoTime: String?, imageType: String?) {
+            self.repetitionTime = T1Fitting.decimal(repetitionTime)
+            self.echoTime = T1Fitting.decimal(echoTime)
+            var values = (imageType ?? "").components(separatedBy: "\\").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+            while values.last?.isEmpty == true { values.removeLast() }
+            self.imageType = values
+        }
+
+        /// Whether the two images have the same Image Type and the same
+        /// repetition and echo times, within the 1 % that scanners change them
+        /// by between two runs of a protocol. An image and the map derived from
+        /// it, a diffusion image and its ADC, repeat the times and differ in
+        /// the type. False when either image does not state one of them.
+        public func isComparable(to other: MRSignal) -> Bool {
+            func alike(_ a: Double?, _ b: Double?) -> Bool {
+                guard let a, let b, a > 0, b > 0 else { return false }
+                return abs(a - b) <= 0.01 * max(a, b)
+            }
+            return !imageType.isEmpty && imageType == other.imageType
+                && alike(repetitionTime, other.repetitionTime) && alike(echoTime, other.echoTime)
+        }
+    }
+
     /// A viewer as the rules see it.
     public struct Viewer: Sendable {
         /// The window its view shows; nil without a view.
@@ -104,6 +141,9 @@ public struct SettingsPropagation: Sendable {
         public var viewport: ViewportState?
         /// Its view's pixel spacing, 0 when unknown.
         public var pixelSpacing: Double
+        /// The pixels of the screen in a point, which its scale and pan are
+        /// measured in: 2 on a Retina screen, 1 on an ordinary one.
+        public var backingScale: Double = 1
         /// Its view's current image; nil without one.
         public var image: Image?
         /// Whether the current image is RGB, and in SUV.
@@ -136,12 +176,23 @@ public struct SettingsPropagation: Sendable {
         /// difference. Read only between locked series when the zoom does not
         /// go on.
         public var lockZoomPanOffset: CGPoint
+        /// How the signal of its current image was made. Read only between MR
+        /// images; nil without an image.
+        public var mrSignal: MRSignal?
+        /// Whether its images are a mask, of zeros and ones.
+        public var isMask: Bool
+        /// Whether its images have other values than their files: inverted,
+        /// normalized, made colour or calculated.
+        public var hasOtherValues: Bool
+        /// The patient of that study; nil when the database has none.
+        public var patient: SeriesLoadRules.Patient?
 
         public init(windowLevel: WindowLevelState?, viewport: ViewportState?, pixelSpacing: Double, image: Image?,
                     isRGB: Bool, suvConverted: Bool, modality: String?, subtraction: Bool, colourTable: String?,
                     orientation: [Float], keepsSettingsInSeries: Bool, studyInstanceUID: String?,
                     movieIndex: Int, maxMovieIndex: Int, seriesLockPan: CGPoint? = nil, zoomPanOffset: CGPoint = .zero,
-                    lockZoomPanOffset: CGPoint = .zero) {
+                    lockZoomPanOffset: CGPoint = .zero, mrSignal: MRSignal? = nil, isMask: Bool = false,
+                    hasOtherValues: Bool = false, patient: SeriesLoadRules.Patient? = nil) {
             self.windowLevel = windowLevel
             self.viewport = viewport
             self.pixelSpacing = pixelSpacing
@@ -159,6 +210,10 @@ public struct SettingsPropagation: Sendable {
             self.seriesLockPan = seriesLockPan
             self.zoomPanOffset = zoomPanOffset
             self.lockZoomPanOffset = lockZoomPanOffset
+            self.mrSignal = mrSignal
+            self.isMask = isMask
+            self.hasOtherValues = hasOtherValues
+            self.patient = patient
         }
     }
 
@@ -212,6 +267,7 @@ public struct SettingsPropagation: Sendable {
         if parallel || preferences.alwaysPropagatesZoom {
             if preferences.copiesZoom && !keepsSettings, let viewport = source.viewport, target.viewport != nil {
                 plan.scale = Self.scale(viewport.scale, pixelSpacing: source.pixelSpacing, otherPixelSpacing: target.pixelSpacing)
+                if let scale = plan.scale, density != 1 { plan.scale = Float(Double(scale) * density) }
             }
         }
 
@@ -222,7 +278,8 @@ public struct SettingsPropagation: Sendable {
                 if let otherImage = target.image, let image = source.image, otherImage.rect.intersects(image.rect),
                    otherImage.hasOrigin && image.hasOrigin, let originDelta {
                     if preferences.copiesZoom {
-                        plan.origin = Self.pan(viewport.origin, delta: originDelta, scale: viewport.scale)
+                        let origin = Self.pan(viewport.origin, delta: originDelta, scale: viewport.scale)
+                        plan.origin = density == 1 ? origin : CGPoint(x: origin.x * density, y: origin.y * density)
                     } else {
                         // The other keeps its zoom: the point this view centres
                         // goes on in millimetres, at the other's scale, and the
@@ -260,21 +317,187 @@ public struct SettingsPropagation: Sendable {
         return plan
     }
 
+    /// How the target is framed when it and the source are fused, one drawn
+    /// over the other each with its own scale and pan: at the source's scale
+    /// per millimetre, turned as the source is and on the same place of the
+    /// patient, whatever the preferences keep to each viewer: those are about
+    /// windows side by side, and with two framings the uptake is drawn over
+    /// other anatomy. Between images that say no place in common, centre on
+    /// centre. Nil when the zoom cannot be compared: planes that are not
+    /// parallel, or no view.
+    ///
+    /// `shift` is how far the user moved the fused series over the image, in
+    /// pixels of the fused one, along the axes of the image: neither a zoom, a
+    /// turn nor a flip changes it. The fused series is the target, or the
+    /// source when `sourceIsFused`. An image without a pixel spacing, while the
+    /// zoom is kept to each viewer, keeps the size the user gave it by hand.
+    public func fusedFraming(shift: CGPoint = .zero, sourceIsFused: Bool = false) -> ViewportState? {
+        var pair = self
+        if sourceIsFused, let shifted = source.viewport {
+            pair.source.viewport?.origin = CGPoint(x: shifted.origin.x - shift.x * CGFloat(shifted.scale), y: shifted.origin.y - shift.y * CGFloat(shifted.scale))
+        }
+        guard var framed = target.viewport, let place = pair.fusedPlace else { return nil }
+        framed.scale = place.scale
+        framed.rotation = place.rotation
+        framed.origin = place.origin
+        if !sourceIsFused {
+            framed.origin.x += shift.x * CGFloat(framed.scale)
+            framed.origin.y += shift.y * CGFloat(framed.scale)
+        }
+        return framed
+    }
+
+    /// The shift between the two as they are now, the fused series being the
+    /// target: what the user made of it in its window.
+    public var fusedShift: CGPoint? {
+        guard let shown = target.viewport, shown.scale != 0, let place = fusedPlace, place.scale != 0 else { return nil }
+        return CGPoint(x: shown.origin.x / CGFloat(shown.scale) - place.origin.x / CGFloat(place.scale),
+                       y: shown.origin.y / CGFloat(shown.scale) - place.origin.y / CGFloat(place.scale))
+    }
+
+    /// The shift the two were locked with by hand, the series of two studies:
+    /// what the lock keeps is theirs again once it is off. Nil when it is not
+    /// the lock that places them.
+    public var fusedShiftOfLock: CGPoint? {
+        guard let lock = source.seriesLockPan, let targetLock = target.seriesLockPan, let shown = source.viewport, let over = target.viewport,
+              !registered, !ViewerSynchronization.same(source.studyInstanceUID, target.studyInstanceUID) else { return nil }
+        var pair = self
+        (pair.source.seriesLockPan, pair.target.seriesLockPan) = (nil, nil)
+        pair.source.viewport?.origin = CGPoint(x: lock.x * CGFloat(shown.scale), y: lock.y * CGFloat(shown.scale))
+        pair.target.viewport?.origin = CGPoint(x: targetLock.x * CGFloat(over.scale), y: targetLock.y * CGFloat(over.scale))
+        return pair.fusedShift
+    }
+
+    /// The shift of a fusion as it is kept: in pixels of the fused image, so
+    /// with the size of those pixels and the way the rows of the two run.
+    public struct FusedShift: Sendable, Equatable {
+        private let shift: CGPoint, pixelSpacing: Double, rows: [SIMD3<Float>]
+
+        public init(_ shift: CGPoint, pixelSpacing: Double, rows: [SIMD3<Float>]) {
+            (self.shift, self.pixelSpacing, self.rows) = (shift, pixelSpacing, rows)
+        }
+
+        /// The same way in pixels of another image of the series' place, one
+        /// of another matrix; nil between images whose rows run another way,
+        /// mirrored or turned, where it is a way to somewhere else, and when
+        /// only one of the two says the size of its pixels.
+        public func shift(pixelSpacing: Double, rows: [SIMD3<Float>]) -> CGPoint? {
+            let alike = rows.count == self.rows.count && zip(rows, self.rows).allSatisfy { $0 == $1 || ($0 * $1).sum() > 0.99 }
+            guard alike, (pixelSpacing > 0) == (self.pixelSpacing > 0) else { return nil }
+            guard pixelSpacing > 0, pixelSpacing != self.pixelSpacing else { return shift }
+            return CGPoint(x: shift.x * self.pixelSpacing / pixelSpacing, y: shift.y * self.pixelSpacing / pixelSpacing)
+        }
+    }
+
+    /// Whether a pan of the fused series goes on to the image under it, as one
+    /// within a study does by default. Otherwise it shifts one over the other.
+    public var fusedPanGoesOn: Bool { preferences.panGoesOn && isPlaced }
+
+    /// Whether the pans of the two compare: within a study, registered, or locked by hand.
+    public var isPlaced: Bool { everythingGoingOn.plan().origin != nil }
+
+    private var everythingGoingOn: SettingsPropagation {
+        var pair = self
+        pair.preferences.propagates = true
+        pair.preferences.copiesWindowLevel = false
+        pair.preferences.copiesZoom = true
+        pair.preferences.copiesPan = true
+        pair.preferences.copiesRotation = true
+        return pair
+    }
+
+    /// The framing of the target on the place the source shows.
+    private var fusedPlace: ViewportState? {
+        guard var framed = target.viewport, let source = source.viewport else { return nil }
+        let zoomGoesOn = preferences.propagates && preferences.copiesZoom
+        guard zoomGoesOn || (self.source.pixelSpacing > 0 && target.pixelSpacing > 0) else {
+            framed.origin = CGPoint(x: source.origin.x * density, y: source.origin.y * density)
+            return framed
+        }
+        let plan = everythingGoingOn.plan()
+        guard let scale = plan.scale.flatMap(ViewportState.boundedScale) else { return nil }
+        if let origin = plan.origin {
+            framed.origin = origin
+        } else {
+            let origin = Self.pan(source.origin, delta: sharedOriginDelta ?? .zero, scale: source.scale)
+            framed.origin = CGPoint(x: origin.x * density, y: origin.y * density)
+        }
+        framed.scale = scale
+        framed.rotation = plan.rotation ?? framed.rotation
+        return framed
+    }
+
+    /// The way between the centres of the two images, when both say where they
+    /// are and have some place in common.
+    private var sharedOriginDelta: CGPoint? {
+        guard let one = source.image, let other = target.image, one.hasOrigin && other.hasOrigin, one.rect.intersects(other.rect) else { return nil }
+        return originDelta
+    }
+
+    /// What a length in pixels of the source's screen is multiplied by to be
+    /// as long, in points, on the target's.
+    var density: Double {
+        guard source.backingScale > 0 && target.backingScale > 0 else { return 1 }
+        return target.backingScale / source.backingScale
+    }
+
+    /// Whether two viewers that open together open at one scale per
+    /// millimetre: images of one study and modality with a pixel spacing, whose
+    /// zoom goes on. Each fitted to its own content, the smaller of two breasts
+    /// or hands looked as large as the other until the first zoom or pan made
+    /// the scales equal.
+    public var sharesOpeningScale: Bool {
+        guard preferences.propagates && preferences.copiesZoom, !(target.keepsSettingsInSeries && source.keepsSettingsInSeries),
+              source.pixelSpacing > 0 && target.pixelSpacing > 0 else { return false }
+        return ViewerSynchronization.same(source.studyInstanceUID, target.studyInstanceUID)
+            && ViewerSynchronization.same(source.modality, target.modality)
+            && (normalsAngle < preferences.parallelPlaneTolerance || preferences.alwaysPropagatesZoom)
+    }
+
+    /// The scale of each view of windows that open at one scale, from the
+    /// scale each view's content fits at and its pixel spacing: the smallest
+    /// per millimetre, at which the content of every view fits. Nil when a
+    /// scale or a spacing is not known: each keeps its own.
+    public static func openingScales(_ fits: [(scale: Float, pixelSpacing: Double)]) -> [Float]? {
+        guard fits.allSatisfy({ $0.scale > 0 && $0.pixelSpacing > 0 }),
+              let smallest = fits.min(by: { Double($0.scale) / $0.pixelSpacing < Double($1.scale) / $1.pixelSpacing }) else { return nil }
+        return fits.map { fit in
+            // By the arithmetic of the zoom that goes on, which then changes nothing.
+            scale(smallest.scale, pixelSpacing: smallest.pixelSpacing, otherPixelSpacing: fit.pixelSpacing).map { min($0, fit.scale) } ?? fit.scale
+        }
+    }
+
     /// Whether the window level goes between the two images: of one kind,
-    /// both RGB or both not, the same modality, the subtraction on both or
-    /// neither; never to or from CR, never to NM; between PET only when both
-    /// are in SUV or neither.
+    /// both RGB or both not, both masks or neither, the same modality, the subtraction on both or
+    /// neither; never to or from other values than those of the files, each
+    /// changed in its own way, but between masks; never to or from CR, never to NM; between PET only when both
+    /// are in SUV or neither; between MR only within a study and when their
+    /// signals compare; between two patients only while the user has locked both
+    /// series: the window that is given is stored with the series that takes it.
     public var windowLevelPropagates: Bool {
         let same = ViewerSynchronization.same
         var propagate = true
-        if source.isRGB != target.isRGB { propagate = false }
+        if isBetweenPatients && (source.seriesLockPan == nil || target.seriesLockPan == nil) { propagate = false }
+        if source.isRGB != target.isRGB || source.isMask != target.isMask { propagate = false }
+        if !source.isMask && (source.hasOtherValues || target.hasOtherValues) { propagate = false }
         if !same(target.modality, source.modality) { propagate = false }
         if source.subtraction != target.subtraction { propagate = false }
         if same(target.modality, "CR") { propagate = false }
         if same(source.modality, "CR") { propagate = false }
         if same(target.modality, "NM") { propagate = false }
         if same(target.modality, "PT") && same(source.modality, "PT") && source.suvConverted != target.suvConverted { propagate = false }
+        if same(target.modality, "MR") {
+            let comparable = target.mrSignal.flatMap { source.mrSignal?.isComparable(to: $0) } ?? false
+            if !comparable || !same(target.studyInstanceUID, source.studyInstanceUID) { propagate = false }
+        }
         return propagate
+    }
+
+    /// Whether the two viewers are known to show two patients.
+    var isBetweenPatients: Bool {
+        guard !ViewerSynchronization.same(source.studyInstanceUID, target.studyInstanceUID),
+              let one = source.patient, let other = target.patient else { return false }
+        return one.isAnother(than: other) && other.isAnother(than: one)
     }
 
     /// The angle between the two planes' normals, in radians.

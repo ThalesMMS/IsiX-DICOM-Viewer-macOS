@@ -62,8 +62,8 @@ extension DCMView {
         var deltaY = Float(theEvent.deltaY)
 
         if !theEvent.hasPreciseScrollingDeltas {
-            deltaX = Float(theEvent.scrollingDeltaX)
-            deltaY = Float(theEvent.scrollingDeltaY)
+            (deltaX, deltaY) = WheelSteps.turned(deltaX: Float(theEvent.scrollingDeltaX), deltaY: Float(theEvent.scrollingDeltaY),
+                                                 precise: false, shift: theEvent.modifierFlags.contains(.shift))
         }
 
         if !deltaX.isFinite || !deltaY.isFinite { return }
@@ -135,7 +135,10 @@ extension DCMView {
 
         guard let dcmPixList = self.horos_dcmPixList else { return }
 
-        var inc = 0
+        // The image shown before the event: the synchronized viewers are sent how
+        // far this one moved, not how far the event asked, which is more at the
+        // ends of the series and another number when the wheel goes around it.
+        let previous = Int(self.horos_curImage)
 
         if self.stringID == "previewDatabase" {
             super.scrollWheel(with: theEvent)
@@ -160,10 +163,10 @@ extension DCMView {
                     wc?.inputSetMovieIndex(Int16(truncatingIfNeeded: next))
                 }
             } else if modifiers.contains(.shift) {
-                inc = self.stackNavigation.scrollStacks(reverseScrollWheel * deltaY / 2.5, stackSize: Int(self.curDCM?.stack ?? 0))
+                self.stackNavigation.scrollStacks(reverseScrollWheel * deltaY / 2.5, stackSize: Int(self.curDCM?.stack ?? 0))
             } else {
-                inc = self.stackNavigation.scrollImages(reverseScrollWheel * deltaY / 2.5, rows: Int(self.horos_imageRows),
-                                                        columns: Int(self.horos_imageColumns), comPACS: PluginManager.isComPACS())
+                self.stackNavigation.scrollImages(reverseScrollWheel * deltaY / 2.5, rows: Int(self.horos_imageRows),
+                                                  columns: Int(self.horos_imageColumns), comPACS: PluginManager.isComPACS())
             }
         } else if abs(Double(deltaX)) > 0.7 {
             // Slice navigation must not cancel the pending series fit.
@@ -197,7 +200,7 @@ extension DCMView {
         }
 
         // SYNCRO
-        self.sendSyncMessage(inc)
+        self.sendSyncMessage(Int(self.horos_curImage) - previous)
 
         if self.is2DViewer() == true {
             inputMessages(self.windowController())?.inputPropagateSettings()

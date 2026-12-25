@@ -14,7 +14,7 @@ import Testing
 
 /// The first entry of each list of compression settings stays the default.
 @Suite struct CompressionSettingsNormalizationTests {
-    private let factory = DefaultPreferences.defaults(in: testEnvironment, store: MemoryPreferences()) as? [String: Any] ?? [:]
+    private let factory = DefaultPreferences.defaults(in: testEnvironment) as? [String: Any] ?? [:]
 
     @Test func theFactoryListsAreLeftAlone() {
         let preferences = MemoryPreferences(registered: factory)

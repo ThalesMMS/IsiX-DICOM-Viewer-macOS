@@ -86,8 +86,13 @@ extension ROI {
     @discardableResult
     @objc public func reduceTextureIfPossible() -> Bool {
         if _type != .tPlain { return true }
+        let followed = brushReference?.made(mask, on: brushGrid) == true
         let result = mask.reduceIfPossible()
-        if result.replaced { textureBufferHasChanged() }
+        if result.replaced {
+            textureBufferHasChanged()
+            // Empty borders cut off are no edit of the mask the image moves.
+            if followed { brushReference?.trimmed(to: mask) }
+        }
         return result.empty
     }
 
@@ -100,6 +105,7 @@ extension ROI {
         if self === r { return }
         mask.merge(with: r.mask)
         textureBufferHasChanged()
+        recompute()
     }
 
     /// Adds `margin` empty pixels around the mask.
@@ -132,6 +138,80 @@ extension ROI {
     }
 
     // MARK: Pixel spacing and origin
+
+    /// The pixels the ROI is on.
+    private var brushGrid: ROIBrushReference.Grid {
+        ROIBrushReference.Grid(spacing: CGSize(width: _pixelSpacingX, height: _pixelSpacingY), origin: _imageOrigin,
+                               centres: _pix?.originIsFirstPixelCentre ?? viewImage?.originIsFirstPixelCentre ?? true)
+    }
+
+    /// The origin of the image the ROI is on, counted `offset` mm from where
+    /// it was: the ROI stays on its pixels, and a brush keeps its edited mask.
+    final func moveImageOrigin(by offset: NSPoint) {
+        _imageOrigin.x += offset.x
+        _imageOrigin.y += offset.y
+        brushReference?.moveOrigin(by: offset)
+    }
+
+    /// Goes from a picture of the curved path to the next one, which `next` is,
+    /// as far in mm from the middle of the height, where the vessel is. The
+    /// height a picture covers changes with the shape of its view, and the
+    /// origins of both are at the top: placed by them, the ROI left the vessel.
+    final func followPath(from previous: DCMPix?, to next: DCMPix?) {
+        pix = next
+        guard let next else { return }
+        if let previous {
+            moveImageOrigin(by: NSPoint(x: 0, y: ROIPlanarGeometry.middleShift(
+                height: previous.pheight, spacing: CGFloat(previous.pixelSpacingY),
+                newHeight: next.pheight, newSpacing: CGFloat(next.pixelSpacingY), centres: brushGrid.centres)))
+        }
+        setOriginAndSpacing(Float(next.pixelSpacingX), Float(next.pixelSpacingY), NSPoint(x: next.originX, y: next.originY), false, false)
+    }
+
+    /// Where the ROI lies, by the coordinates its type moves by (-roiMove:).
+    var pixelPlace: ROIPixelPlace {
+        get {
+            switch _type {
+            case .tOval, .tText, .t2DPoint, .tROI:
+                return ROIPixelPlace(rectOrigin: _rect.origin, imageOrigin: _imageOrigin)
+            case .tPlain:
+                return ROIPixelPlace(brushCorners: SIMD4(_textureUpLeftCornerX, _textureUpLeftCornerY, _textureDownRightCornerX, _textureDownRightCornerY),
+                                     imageOrigin: _imageOrigin)
+            default:
+                return ROIPixelPlace(points: (0..<_points.count).map { myPoint($0).point }, imageOrigin: _imageOrigin)
+            }
+        }
+        set {
+            if let origin = newValue.rectOrigin { _rect.origin = origin }
+            if let corners = newValue.brushCorners {
+                (_textureUpLeftCornerX, _textureUpLeftCornerY) = (corners[0], corners[1])
+                (_textureDownRightCornerX, _textureDownRightCornerY) = (corners[2], corners[3])
+            }
+            for (index, point) in newValue.points.enumerated() where index < _points.count { myPoint(index).point = point }
+            _imageOrigin = newValue.imageOrigin
+        }
+    }
+
+    /// The content of the image moved, and the ROI was put where it went: no
+    /// edit, but what it measures and what it draws are made again.
+    func pixelsMoved() {
+        brushReference = nil
+        recompute()
+        postChange()
+    }
+
+    /// Takes `pix`, the image whose list the ROI goes in, with its pixel size
+    /// and origin, and stays on its pixels: a ROI is made for the image a
+    /// viewer shows, which can be another one of the series. A paste and a
+    /// .roi file place a ROI by them, and it is measured on its image before
+    /// that image is shown.
+    final func takePixels(of pix: DCMPix) {
+        self.pix = pix
+        // Through floats, as the initializers and a paste take them.
+        pixelSpacingX = Double(Float(pix.pixelSpacingX))
+        pixelSpacingY = Double(Float(pix.pixelSpacingY))
+        imageOrigin = DCMPix.originCorrected(accordingToOrientation: pix)
+    }
 
     @objc(setOriginAndSpacing::)
     public func setOriginAndSpacing(_ ipixelSpacing: Float, _ iimageOrigin: NSPoint) {
@@ -171,7 +251,7 @@ extension ROI {
             let offset = ROIPlanarGeometry.translation(
                 from: _imageOrigin, spacing: CGSize(width: _pixelSpacingX, height: _pixelSpacingY),
                 to: iimageOrigin, newSpacing: CGSize(width: Double(ipixelSpacingx), height: Double(ipixelSpacingy)),
-                centres: _pix?.originIsFirstPixelCentre ?? viewImage?.originIsFirstPixelCentre ?? true)
+                centres: brushGrid.centres)
             // Following the image is not an edit: the move is made as if the ROI
             // were selected and free, whatever its mode and its lock.
             let modeSaved = mode, lockSaved = _locked
@@ -179,25 +259,19 @@ extension ROI {
             _locked = false
 
             if _type == .tPlain, mask.width > 0, mask.height > 0, mask.buffer != nil {
-                let oldWidth = mask.width, oldHeight = mask.height
-                let width = Swift.max(1, ROIBrushMask.int32((Double(oldWidth) * ratioX).rounded()))
-                let height = Swift.max(1, ROIBrushMask.int32((Double(oldHeight) * ratioY).rounded()))
-                guard let newBuffer = ROIBrushMask.rescaled(mask.buffer, width: oldWidth, height: oldHeight, to: width, height) else {
+                // Made from the mask as it was last edited, not from the one on
+                // screen, whose rounding would add to the next one's.
+                let grid = brushGrid
+                if brushReference?.made(mask, on: grid) != true { brushReference = ROIBrushReference(mask, on: grid) }
+                let next = ROIBrushReference.Grid(spacing: CGSize(width: Double(ipixelSpacingx), height: Double(ipixelSpacingy)),
+                                                  origin: iimageOrigin, centres: grid.centres)
+                guard let followed = brushReference?.mask(on: next) else {
                     mode = modeSaved
                     _locked = lockSaved
                     return
                 }
-                mask.width = width
-                mask.height = height
-                // A mask can only move by whole pixels. Round once, after
-                // translating and scaling its upper left corner together.
-                mask.upLeftX = ROIBrushMask.int32(((Double(mask.upLeftX) + offset.x) * ratioX).rounded(.toNearestOrEven))
-                mask.upLeftY = ROIBrushMask.int32(((Double(mask.upLeftY) + offset.y) * ratioY).rounded(.toNearestOrEven))
-                mask.downRightX = mask.upLeftX &+ mask.width
-                mask.downRightY = mask.upLeftY &+ mask.height
-
                 if let old = mask.buffer { free(old) }
-                mask.buffer = newBuffer
+                mask = followed
                 textureBufferHasChanged()
                 // Keep the move notification as well as the spacing change.
                 if sendNotification {
@@ -209,13 +283,11 @@ extension ROI {
 
                 if let pix = _pix, inImageCheck {
                     let imRect = NSRect(x: 0, y: 0, width: CGFloat(pix.pwidth), height: CGFloat(pix.pheight))
-                    var inImage = false
-                    for case let pt as MyPoint in self.points
-                        where ROI.pointInRect(NSPoint(x: Double(pt.x) * ratioX, y: Double(pt.y) * ratioY), imRect) {
-                        inImage = true
-                        break
-                    }
-                    if !inImage { roiMove(NSPoint(x: -offset.x, y: -offset.y), sendNotification) }
+                    func inImage(_ x: Double, _ y: Double) -> Bool { ROI.pointInRect(NSPoint(x: x * ratioX, y: y * ratioY), imRect) }
+                    // A text has no points: it is where its rectangle starts.
+                    let kept = _type == .tText ? inImage(_rect.origin.x, _rect.origin.y)
+                        : self.points.contains(where: { ($0 as? MyPoint).map { inImage(Double($0.x), Double($0.y)) } ?? false })
+                    if !kept { roiMove(NSPoint(x: -offset.x, y: -offset.y), sendNotification) }
                 }
 
                 _rect.origin.x *= CGFloat(ratioX)

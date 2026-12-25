@@ -19,6 +19,12 @@ that is not the interval, rescale YES and NO, and orientations that are not
 axial. The case of the report is checked pixel by pixel: the 1 mm stack
 resampled onto the 0.5 mm x 2 mm one, rescale NO, gives at z = 2 mm the moving
 stack's slice 2 (it gave the mean of slices 1 and 2).
+
+Without rescaling, the command resamples over the whole of the reference
+(ITKTransform's grid, which computeAffineTransform passes to the same filter):
+an axial series on larger coronal and sagittal slices has the ramp's values too
+in the part that the moving series' own matrix, laid from the reference's first
+pixel, left out. The selector a plugin calls keeps that matrix.
 """
 import private_tmpdir  # noqa: F401  (a TMPDIR of the test's own)
 from pathlib import Path
@@ -37,6 +43,27 @@ grid = (itk_harness.ROOT / 'Modules/IsiXSegmentation/Sources/AffineResampleGrid.
 transform = (itk_harness.SOURCES / 'ITKTransform.swift').read_text()
 assert 'pixelSpacingX / 2' not in grid + transform and 'sliceThickness' not in grid + transform, \
     'the origins passed to ITK still take half a voxel off'
+
+# What ITKTransform.computeAffineTransform resamples, without its viewers.
+COVERING = r'''
+import Foundation
+import IsiXSegmentation
+
+@MainActor @objc(CoveringResample) final class CoveringResample: NSObject {
+    @objc(resampleWithParameters:firstObject:firstObjectOriginal:noOfImages:itkImage:rescale:size:)
+    static func resample(parameters: UnsafeMutablePointer<Double>, firstObject: DCMPix, firstObjectOriginal: DCMPix, noOfImages: Int32,
+                         itkImage: IsiXITKVolume, rescale: Bool, size: UnsafeMutablePointer<Int>) -> UnsafeMutablePointer<Float>? {
+        let grid = ITKTransform.grid(of: firstObject, firstObjectOriginal: firstObjectOriginal, noOfImages: Int(noOfImages), rescale: rescale)
+        (size[0], size[1]) = (grid.size[0], grid.size[1])
+        return ITKTransform.resample(withParameters: parameters, firstObjectOriginal: firstObjectOriginal, itkImage: itkImage, grid: grid)
+    }
+}
+'''
+command = transform[transform.index('public func computeAffineTransform(withParameters theParameters: UnsafeMutablePointer<Double>!,\n'
+                                    '                                       resampleOnViewer referenceViewer: ViewerController!, rescale: Bool)'):]
+assert 'ITKTransform.grid(of: firstObject,' in command and 'itkImage: volume, grid: grid)' in command \
+    and 'movingMatrix: rescale ? nil : (width: grid.size[0], height: grid.size[1])' in command, \
+    'the command does not resample on the grid checked here'
 
 HARNESS = r'''
 #import <Cocoa/Cocoa.h>
@@ -115,11 +142,17 @@ static void parameters(DCMPix *moving, DCMPix *reference, double *matrix) {
 static double ramp(const double *p) { return 7 + 11 * p[0] - 5 * p[1] + 13 * p[2]; }
 
 static float *run(Class transform, const Series &moving, const Series &reference, BOOL rescale,
-                  std::vector<float> &volume) {
+                  std::vector<float> &volume, int invalidParameter = -1, long *size = NULL) {
     NSArray *movingPix = pixList(moving), *referencePix = pixList(reference);
     id itk = [NSClassFromString(@"ITKVolumeImport") volumeWithPix:movingPix voxels:volume.data() slice:-1 resampleData:NO];
     double matrix[12];
     parameters(movingPix[0], referencePix[0], matrix);
+    if (invalidParameter >= 0) matrix[invalidParameter] = NAN;
+    if (size) {
+        SEL covering = @selector(resampleWithParameters:firstObject:firstObjectOriginal:noOfImages:itkImage:rescale:size:);
+        return ((float *(*)(id, SEL, double *, DCMPix *, DCMPix *, int, id, BOOL, long *))objc_msgSend)(
+            NSClassFromString(@"CoveringResample"), covering, matrix, referencePix[0], movingPix[0], (int)reference.slices, itk, rescale, size);
+    }
     long length = 0;
     SEL selector = @selector(resampleWithParameters:firstObject:firstObjectOriginal:noOfImages:length:itkImage:rescale:);
     float *out = ((float *(*)(id, SEL, double *, DCMPix *, DCMPix *, int, long *, id, BOOL))objc_msgSend)(
@@ -175,6 +208,38 @@ static double worst(Class transform, const Series &moving, const Series &referen
     return error;
 }
 
+// The same on the grid of the command, which reaches the last pixel of the
+// reference: *beyond gets the voxels compared outside the moving series' matrix.
+static double worstCovering(const Series &moving, const Series &reference, BOOL rescale, long *count, long *beyond, long *wrongOutside) {
+    std::vector<float> volume = rampVolume(moving);
+    long size[2] = {0, 0};
+    float *out = run(Nil, moving, reference, rescale, volume, -1, size);
+    *count = *beyond = *wrongOutside = 0;
+    if (!out) return INFINITY;
+    double spacingX = rescale ? reference.spacingX : moving.spacingX;
+    double spacingY = rescale ? reference.spacingY : moving.spacingY;
+    double endX = (size[0] - 1) * spacingX - (reference.width - 1) * reference.spacingX;
+    double endY = (size[1] - 1) * spacingY - (reference.height - 1) * reference.spacingY;
+    check(endX > -0.002 * spacingX && endX < spacingX && endY > -0.002 * spacingY && endY < spacingY,
+          "%ld x %ld pixels end %g, %g mm after the reference", size[0], size[1], endX, endY);
+    double error = 0;
+    for (long k = 0; k < reference.slices; k++)
+        for (long j = 0; j < size[1]; j++)
+            for (long i = 0; i < size[0]; i++) {
+                double p[3];
+                position(reference, i, j, k, spacingX, spacingY, p);
+                float value = out[(k * size[1] + j) * size[0] + i];
+                if (!inside(moving, p, -1) && value != -1e6f) (*wrongOutside)++;
+                if (!inside(moving, p, 0.01)) continue;
+                double e = fabs(value - ramp(p));
+                if (e > error) error = e;
+                (*count)++;
+                if (i >= moving.width || j >= moving.height) (*beyond)++;
+            }
+    free(out);
+    return error;
+}
+
 int main() {
     @autoreleasepool {
         const double zero[3] = {0, 0, 0}, x[3] = {1, 0, 0}, y[3] = {0, 1, 0}, minusZ[3] = {0, 0, -1};
@@ -182,6 +247,12 @@ int main() {
         // 64 x 64, 0.5 mm, 16 slices 2 mm apart; "isotropic" (moving) 1 mm, 16 slices 1 mm apart.
         Series regular = series(zero, x, y, 0.5, 0.5, 2, 2, 64, 64, 16);
         Series isotropic = series(zero, x, y, 1, 1, 1, 1, 64, 64, 16);
+        std::vector<float> rampData = rampVolume(isotropic);
+        for (int index : {0, 11}) {
+            float *invalid = run(NSClassFromString(@"ITKTransform"), isotropic, regular, YES, rampData, index);
+            check(invalid == NULL, "accepted non-finite parameter %d", index);
+            free(invalid);
+        }
         // Thickness that is not the interval, and an origin off the grid.
         const double off[3] = {-20.3, 11.7, -4.1};
         Series thick = series(off, x, y, 0.8, 0.6, 1.5, 5, 48, 40, 20);
@@ -210,6 +281,23 @@ int main() {
                 printf("%-32s rescale %-3s  %6ld voxels inside  worst %.2g\n", c.name, rescale ? "YES" : "NO", count, error);
                 check(count > 100, "%s: too few voxels inside the moving volume (%ld)", c.name, count);
                 check(error < 0.05, "%s rescale %d: the sampled point is not the shown point (%.3f)", c.name, rescale, error);
+            }
+
+        // A small axial field, from head to feet, on larger coronal and sagittal slices.
+        const double fieldOrigin[3] = {-10, -12, -40}, frontOrigin[3] = {-30, 0, 60}, sideOrigin[3] = {12, -30, 60};
+        Series field = series(fieldOrigin, x, y, 1.5, 1.4, 1.5, 1.5, 24, 20, 60);
+        Series front = series(frontOrigin, x, minusZ, 1, 0.9, 2, 2, 96, 130, 6);
+        Series side = series(sideOrigin, y, minusZ, 0.8, 1.1, 2, 2, 90, 100, 8);
+        struct Covering { const char *name; Series reference; } coverings[] = {{"small axial onto coronal", front}, {"small axial onto sagittal", side}};
+        for (const Covering &c : coverings)
+            for (int rescale = 0; rescale < 2; rescale++) {
+                long count = 0, beyond = 0, wrongOutside = 0;
+                double error = worstCovering(field, c.reference, rescale, &count, &beyond, &wrongOutside);
+                printf("%-32s rescale %-3s  %6ld voxels inside, %ld outside the moving matrix  worst %.2g\n",
+                       c.name, rescale ? "YES" : "NO", count, beyond, error);
+                check(count > 100 && beyond > 100, "%s: too few voxels (%ld, %ld)", c.name, count, beyond);
+                check(error < 0.05, "%s rescale %d: the sampled point is not the shown point (%.3f)", c.name, rescale, error);
+                check(wrongOutside == 0, "%s rescale %d: %ld voxels outside the moving series have a value", c.name, rescale, wrongOutside);
             }
 
         // The report, pixel by pixel: slice picture of the fixture (a bar whose height is
@@ -248,7 +336,9 @@ int main() {
 
 with tempfile.TemporaryDirectory() as folder:
     try:
-        harness = itk_harness.build('new', folder, HARNESS)
+        shim = Path(folder) / 'CoveringResample.swift'
+        shim.write_text(COVERING)
+        harness = itk_harness.build('new', folder, HARNESS, swift_sources=[shim])
     except RuntimeError as error:
         print(error)
         sys.exit(1)

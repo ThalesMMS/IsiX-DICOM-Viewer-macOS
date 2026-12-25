@@ -26,6 +26,16 @@ public final class ConversionImportFallback: NSObject {
         allocateDestination: () -> String?,
         importFiles: ([String]) -> [String: Int]
     ) -> String {
+        recover(files: files, allocateDestination: allocateDestination, copied: { _, _ in }, importFiles: importFiles)
+    }
+
+    /// `copied` gets each file and its copy, before the copies are indexed.
+    static func recover(
+        files: [String],
+        allocateDestination: () -> String?,
+        copied: (_ source: String, _ destination: String) -> Void,
+        importFiles: ([String]) -> [String: Int]
+    ) -> String {
         let manager = FileManager.default
         var verdicts: [String] = []
         var copies: [(source: String, destination: String, name: String)] = []
@@ -45,6 +55,7 @@ public final class ConversionImportFallback: NSObject {
                 // In particular, disk-full and unreadable inputs cannot erase it.
                 try manager.copyItem(atPath: source, toPath: destination)
                 copies.append((source, destination, name))
+                copied(source, destination)
             } catch {
                 verdicts.append("\(name): conversion failed; fallback copy failed: \(error.localizedDescription). Original retained at \(source).")
             }

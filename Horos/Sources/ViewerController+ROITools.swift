@@ -46,17 +46,16 @@ import AppKit
 // -horosMakeROI: here: Swift would return the result of a new-family method
 // retained, the Objective-C returns it autoreleased.
 
-/// Whether a window of the nib `nibName` is open: not one whose controller
-/// is closing (horosWindowControllerIsClosing).
+/// The controller of the open window of the nib `nibName`: not one that is
+/// closing (horosWindowControllerIsClosing).
 @MainActor
-fileprivate func toolWindowIsOpen(nibName: String) -> Bool {
-    var found = false
+fileprivate func openToolWindow(nibName: String) -> NSWindowController? {
     for window in NSApp.windows {
         if let controller = window.windowController, controller.windowNibName == nibName, !horosWindowControllerIsClosing(controller) {
-            found = true
+            return controller
         }
     }
-    return found
+    return nil
 }
 
 public extension ViewerController {
@@ -72,10 +71,13 @@ public extension ViewerController {
         return theNewROI
     }
 
-    /// Opens the brush palette, unless it is open.
+    /// Opens the brush palette, unless it is open: one palette serves every
+    /// viewer, and an open one has this viewer paint or erase as it shows.
     @objc(brushTool:)
     func brushTool(_ sender: Any!) {
-        if !toolWindowIsOpen(nibName: "PaletteBrush") {
+        if let open = openToolWindow(nibName: "PaletteBrush") {
+            (open as? PaletteController)?.applyMode(to: self)
+        } else {
             // The palette releases itself when its window closes.
             _ = Unmanaged.passRetained(PaletteController(viewer: self))
         }
@@ -90,7 +92,7 @@ public extension ViewerController {
     /// Opens the calcium scoring window, unless it is open.
     @objc(calciumScoring:)
     @IBAction func calciumScoring(_ sender: Any!) {
-        if !toolWindowIsOpen(nibName: "CalciumScoring") {
+        if openToolWindow(nibName: "CalciumScoring") == nil {
             // The window controller releases itself when its window closes.
             let calciumScoringWindowController = CalciumScoringWindowController(viewer: self)
             calciumScoringWindowController.showWindow(self)

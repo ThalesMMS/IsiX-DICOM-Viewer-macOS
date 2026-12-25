@@ -52,6 +52,42 @@ extension ITKSegmentation3DController {
     /// The name of the ROI a preview grows.
     static var previewName: String { NSLocalizedString("Segmentation Preview", comment: "") }
 
+    func discardPreview() {
+        guard let preview = currentPreview, let viewer = viewerController else { return }
+        currentPreview = nil
+        let name = Self.previewName
+        for movie in 0 ..< Int(viewer.maxMovieIndex()) {
+            ViewerROIEdits.remove(from: viewer, movie: movie) {
+                preview.canDiscard($0, locked: $0.locked, name: $0.name, previewName: name)
+            }
+        }
+        viewer.imageView()?.needsDisplay = true
+    }
+
+    /// Whether a computation grows in the whole volume.
+    var growsWholeVolume: Bool {
+        RegionGrowingRules.computeSlice(growingModeTag: growingMode?.selectedCell()?.tag ?? 0, currentImage: 0) == -1
+    }
+
+    /// Whether the viewer's series still has the image the seed was clicked on.
+    func isStillThere(_ clicked: RegionGrowingClickedImage<DCMPix>) -> Bool {
+        clicked.isStill { viewerController?.pixList($0) as? [DCMPix] ?? [] }
+    }
+
+    /// The slice the seed was clicked on, when a computation grows in the
+    /// whole volume; nil for a seed a plug-in set, and for one image, where a
+    /// computation, and so its preview, starts in the image shown. A seed of a
+    /// series the viewer no longer shows as it was is forgotten: another click
+    /// has to give one.
+    private func seedSlice() -> Int? {
+        guard let clickedImage, clickedImage.point == seed else { return nil }
+        if isStillThere(clickedImage) { return growsWholeVolume ? clickedImage.slice : nil }
+        self.clickedImage = nil
+        seed = .zero
+        for field in [startingPointPixelPosition, startingPointWorldPosition, startingPointValue] { field?.stringValue = "" }
+        return nil
+    }
+
     /// The values of the parameter fields, as text.
     private var parameterTexts: [String] {
         guard let params else { return [] }
@@ -88,12 +124,7 @@ extension ITKSegmentation3DController {
 
         guard let viewer = viewerController else { return }
 
-        let name = RegionGrowingRules.previewROIName(fromViewerClick: (sender as AnyObject?) === viewer,
-                                                     growingModeTag: growingMode?.selectedCell()?.tag ?? 0,
-                                                     directlyGenerate: preferences[VolumeRenderingPreferences.segmentationDirectlyGenerate],
-                                                     typedName: newNameField?.stringValue ?? "", previewName: Self.previewName)
-
-        viewer.roiDelete(withName: Self.previewName)
+        discardPreview()
 
         if !RegionGrowingRules.previews(previewGrowingRegion: preferences[VolumeRenderingPreferences.previewGrowingRegion],
                                         directlyGenerate: preferences[VolumeRenderingPreferences.segmentationDirectlyGenerate]) { return }
@@ -102,15 +133,30 @@ extension ITKSegmentation3DController {
             return
         }
 
+        let clickedSlice = seedSlice()
         if seed.x == 0 && seed.y == 0 {
             return
         }
 
+        let direct = RegionGrowingRules.growsDirectly(fromViewerClick: (sender as AnyObject?) === viewer,
+                                                      growingModeTag: growingMode?.selectedCell()?.tag ?? 0,
+                                                      directlyGenerate: preferences[VolumeRenderingPreferences.segmentationDirectlyGenerate])
+        let name = direct ? (newNameField?.stringValue ?? "") : Self.previewName
+        if direct {
+            viewer.add(toUndoQueue: "roi")
+        } else {
+            currentPreview = RegionGrowingPreview()
+        }
+
         let previousMovieIndex = viewer.curMovieIndex()
 
-        let slice = RegionGrowingRules.previewSlice(preview3D: preferences[VolumeRenderingPreferences.preview3DGrowingRegion],
+        // Asked without correcting the series, which would move the image clicked.
+        let volumic = viewer.isDataVolumicIn4D(false, checkEverythingLoaded: true, tryToCorrect: false)
+        let slice = RegionGrowingRules.previewSlice(preview3D: preferences[VolumeRenderingPreferences.preview3DGrowingRegion], volumic: volumic,
                                                     currentImage: Int(viewer.imageView()?.curImage ?? 0))
 
+        // The locked brush ROIs the merges leave out, told once.
+        var locked: Set<ObjectIdentifier> = []
         for i in 0 ..< Int32(viewer.maxMovieIndex()) {
             if preferences[VolumeRenderingPreferences.growingRegionPropagateIn4D] {
                 viewer.setMovieIndex(Int16(truncatingIfNeeded: i))
@@ -120,32 +166,45 @@ extension ITKSegmentation3DController {
                 // an array for the parameters
                 let algorithm = selectedAlgorithm
 
-                itk.regionGrowing3D(viewer,
-                                    nil,
-                                    slice,
-                                    seed,
-                                    Int32(algorithm.rawValue),
-                                    parametersArray(algorithm) as? [Any],
-                                    pixelsSet?.cell(withTag: 0)?.state == .on,
-                                    pixelsValue?.cell(withTag: 0)?.floatValue ?? 0,
-                                    pixelsSet?.cell(withTag: 1)?.state == .on,
-                                    pixelsValue?.cell(withTag: 1)?.floatValue ?? 0,
-                                    growingRegionROIType,
-                                    growingResolution,
-                                    name,
-                                    // previews never merge existing ROIs
-                                    RegionGrowingRules.mergesExistingROIs(name: name, previewName: Self.previewName,
-                                                                          preference: preferences[VolumeRenderingPreferences.mergeWithExistingROIs]))
+                itk.preview = currentPreview
+                let left = itk.growRegion(of: viewer,
+                                          into: nil,
+                                          slice: slice,
+                                          from: seed,
+                                          clickedSlice: clickedSlice,
+                                          algorithm: algorithm.rawValue,
+                                          parameters: parametersArray(algorithm) as? [Any],
+                                          setIn: pixelsSet?.cell(withTag: 0)?.state == .on,
+                                          inValue: pixelsValue?.cell(withTag: 0)?.floatValue ?? 0,
+                                          roiType: growingRegionROIType,
+                                          roiResolution: growingResolution,
+                                          name: name,
+                                          // previews never merge existing ROIs
+                                          mergeWithExistingROIs: RegionGrowingRules.mergesExistingROIs(
+                                           name: name, previewName: Self.previewName,
+                                           preference: preferences[VolumeRenderingPreferences.mergeWithExistingROIs]))
+                locked.formUnion(left)
             }
         }
 
         if preferences[VolumeRenderingPreferences.growingRegionPropagateIn4D] {
             viewer.setMovieIndex(previousMovieIndex)
         }
+        if !locked.isEmpty { ViewerBrushROIs.tellNotMerged(locked.count) }
+    }
+
+    /// Whether `results`, a copy of `viewer`'s series, still has its time
+    /// points and slices: a result of one goes to the same place of the other.
+    private static func hasSameSlices(_ results: ViewerController, as viewer: ViewerController) -> Bool {
+        results.maxMovieIndex() == viewer.maxMovieIndex() && (0 ..< Int(viewer.maxMovieIndex())).allSatisfy { movie in
+            let ours = results.pixList(movie) as? [DCMPix] ?? [], theirs = viewer.pixList(movie) as? [DCMPix] ?? []
+            return ours.count == theirs.count && ours.first?.pwidth == theirs.first?.pwidth && ours.first?.pheight == theirs.first?.pheight
+        }
     }
 
     /// Grows the named ROI from the seed, in the viewer or in a copy of it
-    /// filled with the outside value, for undo in the viewer.
+    /// whose computed time points are filled with the outside value, for undo
+    /// in the viewer.
     @IBAction @objc(compute:)
     func compute(_ sender: Any!) {
         if !RegionGrowingRules.parametersProvided(parameterTexts) {
@@ -155,6 +214,7 @@ extension ITKSegmentation3DController {
             return
         }
 
+        let clickedSlice = seedSlice()
         if seed.x == 0 && seed.y == 0 {
             _ = HorosAlertPanel.runCritical(title: NSLocalizedString("Segmentation Error", comment: ""),
                                             message: NSLocalizedString("Select a starting point by clicking in the image.", comment: ""),
@@ -165,15 +225,19 @@ extension ITKSegmentation3DController {
         guard let viewer = viewerController else { return }
         let preferences = processGraph.preferences
 
-        viewer.roiDelete(withName: Self.previewName)
+        discardPreview()
 
         viewer.add(toUndoQueue: "roi")
+
+        if let results = resultsViewer, !Self.hasSameSlices(results, as: viewer) { resultsViewer = nil }
 
         let previousMovieIndex = viewer.curMovieIndex()
 
         let slice = RegionGrowingRules.computeSlice(growingModeTag: growingMode?.selectedCell()?.tag ?? 0,
                                                     currentImage: Int(viewer.imageView()?.curImage ?? 0))
 
+        // The locked brush ROIs the merges leave out, told once.
+        var locked: Set<ObjectIdentifier> = []
         for i in 0 ..< Int32(viewer.maxMovieIndex()) {
             if preferences[VolumeRenderingPreferences.growingRegionPropagateIn4D] {
                 viewer.setMovieIndex(Int16(truncatingIfNeeded: i))
@@ -186,13 +250,16 @@ extension ITKSegmentation3DController {
                     if resultsViewer == nil {
                         let currentImageIndex = Int(viewer.imageView()?.curImage ?? 0)
                         resultsViewer = duplicateCurrent2DViewerWindow()
+                        resultMovies = []
                         viewer.imageView()?.setIndex(currentImageIndex)
+                    }
 
-                        if pixelsSet?.cell(withTag: 1)?.state == .on, let resultsViewer { // FILL THE IMAGE WITH THE VALUE
-                            let value = pixelsValue?.cell(withTag: 1)?.floatValue ?? 0
-                            for case let curPix as DCMPix in resultsViewer.pixList() ?? NSMutableArray() {
-                                curPix.fImage?.update(repeating: value, count: curPix.pwidth * curPix.pheight)
-                            }
+                    // The first result of a time point: fill it with the outside value.
+                    let movie = Int(viewer.curMovieIndex())
+                    if let resultsViewer, resultMovies.insert(movie).inserted, pixelsSet?.cell(withTag: 1)?.state == .on {
+                        let value = pixelsValue?.cell(withTag: 1)?.floatValue ?? 0
+                        for case let curPix as DCMPix in resultsViewer.pixList(movie) ?? NSMutableArray() {
+                            curPix.fImage?.update(repeating: value, count: curPix.pwidth * curPix.pheight)
                         }
                     }
 
@@ -202,28 +269,20 @@ extension ITKSegmentation3DController {
                 // an array for the parameters
                 let algorithm = selectedAlgorithm
 
-                itk.regionGrowing3D(viewer,
-                                    v,
-                                    slice,
-                                    seed,
-                                    Int32(algorithm.rawValue),
-                                    parametersArray(algorithm) as? [Any],
-                                    pixelsSet?.cell(withTag: 0)?.state == .on,
-                                    pixelsValue?.cell(withTag: 0)?.floatValue ?? 0,
-                                    pixelsSet?.cell(withTag: 1)?.state == .on,
-                                    pixelsValue?.cell(withTag: 1)?.floatValue ?? 0,
-                                    growingRegionROIType,
-                                    growingResolution,
-                                    newNameField?.stringValue ?? "",
-                                    preferences[VolumeRenderingPreferences.mergeWithExistingROIs])
-
-                if let v {
-                    var wl: Float = 0, ww: Float = 0
-
-                    v.needsDisplayUpdate()
-                    viewer.imageView()?.getWLWW(&wl, &ww)
-                    v.imageView()?.setWLWW(wl, ww)
-                }
+                let left = itk.growRegion(of: viewer,
+                                          into: v,
+                                          slice: slice,
+                                          from: seed,
+                                          clickedSlice: clickedSlice,
+                                          algorithm: algorithm.rawValue,
+                                          parameters: parametersArray(algorithm) as? [Any],
+                                          setIn: pixelsSet?.cell(withTag: 0)?.state == .on,
+                                          inValue: pixelsValue?.cell(withTag: 0)?.floatValue ?? 0,
+                                          roiType: growingRegionROIType,
+                                          roiResolution: growingResolution,
+                                          name: newNameField?.stringValue ?? "",
+                                          mergeWithExistingROIs: preferences[VolumeRenderingPreferences.mergeWithExistingROIs])
+                locked.formUnion(left)
             }
         }
 
@@ -231,7 +290,18 @@ extension ITKSegmentation3DController {
             viewer.setMovieIndex(previousMovieIndex)
         }
 
+        if outputResult?.selectedCell()?.tag == 1, let results = resultsViewer {
+            var wl: Float = 0, ww: Float = 0
+
+            // The time point on screen in the viewer, which holds a result.
+            if results.curMovieIndex() != viewer.curMovieIndex() { results.setMovieIndex(viewer.curMovieIndex()) }
+            results.needsDisplayUpdate()
+            viewer.imageView()?.getWLWW(&wl, &ww)
+            results.imageView()?.setWLWW(wl, ww)
+        }
+
         viewer.window?.makeKeyAndOrderFront(self) // For easier undo/redo on ViewerController
+        if !locked.isEmpty { ViewerBrushROIs.tellNotMerged(locked.count) }
     }
 
     /// A new viewer of a copy of the series, the window of the results. It is

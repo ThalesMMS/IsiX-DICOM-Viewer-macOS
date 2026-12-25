@@ -13,7 +13,8 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 RESOURCES = ROOT / 'Horos/Resources'
 TARGET = RESOURCES / 'de.lproj'
-VISIBLE = {'title', 'label', 'toolTip', 'placeholderString', 'alternateTitle', 'stringValue'}
+VISIBLE = {'title', 'label', 'toolTip', 'placeholderString', 'alternateTitle', 'stringValue',
+           'paletteLabel', 'headerToolTip'}
 TEXT_KEYS = {'title', 'toolTip', 'NSDisplayName', 'NSDisplayPattern',
              'NSNullPlaceholder', 'NSNoSelectionPlaceholder', 'content'}
 
@@ -51,10 +52,11 @@ for key, value in catalog.items():
 # German words that are spelled identically to English; these are translations,
 # not English fallback. Technical tokens and UI sample/format strings follow.
 IDENTICAL_GERMAN = set('''April August November September Dilatation Division Erosion Element Engine Filter
-Format Fusion Global Index Info Interpolation Linear Mail Matrix Median Medium Name Navigation Navigator
+Format Fusion Global Index Info Interpolation Linear Mail Matrix Median Medium Name Navigation Navigator Operation
 Oval Parallel Patient Polygon Port Position Radio Radius Rate Region Renderer Sagittal Schema Score Spline
-Standard Status Syntax System Tag Test Text Threads Upgrade Version Plugins Labels'''.split())
-EXTRA_TECHNICAL = {'3D MIP', '3D MPR', '3D SR', '3D VR', 'BILINEAR', 'Power Crust',
+Standard Status Syntax System Tag Test Text Threads Upgrade Version Plugins Labels
+Aorta Duodenum Maximum Minimum Original Pause Phase Segment Signal Trachea'''.split())
+EXTRA_TECHNICAL = {'PACS On-Demand', '3D MIP', '3D MPR', '3D SR', '3D VR', 'BILINEAR', 'Power Crust',
                   '10 im/s', '60 im/s', '%{value1}@ im/s',  # the cine rate, as it is written in every language
                   'Delaunay', 'Papyrus', 'Soundex', 'JPEG Baseline', 'JPEG Extended', 'RLE', 'HTTPS', 'TLS',
                   'UTF8 (Unicode): ISO_IR 192', 'AcquisitionTime (0008,0032)', 'ContentTime (0008,0033)',

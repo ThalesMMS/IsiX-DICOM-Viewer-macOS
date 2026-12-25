@@ -12,6 +12,10 @@ existed: a request in that pass showed the window again, and the controller
 went with it on screen. As -[AppController FindViewer::] does, they now
 skip a controller that answers YES to -windowWillClose, and a new one opens.
 
+The ROI manager is one window for all the viewers: the viewer that asks for
+it is the one it lists from then on. That of the ROI volumes is of the 3D
+window that asked for it, and another 3D window opens its own.
+
 -roiGetManager: and -roiDefaults: run compiled with xcrun swiftc, taken from
 the ViewerController extensions into a stand-in ViewerController, and
 -brushTool: with clang, taken from ViewerController.m, over real windows whose
@@ -63,6 +67,7 @@ viewer_source = read('Horos/Sources/ViewerController.m')
 
 get_manager = method(roi_source, '    @objc(roiGetManager:)')
 defaults = method(editing_source, '    @objc(roiDefaults:)')
+volumes_show = method(read('Horos/Sources/ROIVolumeManagerController.swift'), '    static func show(for viewer: Window3DController)') or ''
 if get_manager is None or defaults is None:
     print('FAIL: -roiGetManager: or -roiDefaults: is gone; this test needs a new look')
     sys.exit(1)
@@ -116,9 +121,18 @@ class Auxiliary: NSWindowController {
 }
 
 final class ROIManagerController: Auxiliary {
-    init(viewer: ViewerController) { super.init("ROIManager") }
+    var viewer: ViewerController
+    init(viewer: ViewerController) { self.viewer = viewer; super.init("ROIManager") }
     required init?(coder: NSCoder) { fatalError() }
+    func list(_ other: ViewerController) { viewer = other }
 }
+
+final class Window3DController: NSObject {}
+final class ROIVolumeManagerController: Auxiliary {
+    let viewer: Window3DController
+    init(viewer: Window3DController) { self.viewer = viewer; super.init("ROIVolumeManager") }
+    required init?(coder: NSCoder) { fatalError() }
+%s}
 
 final class ROIDefaultsWindow: Auxiliary {
     init(controller: ViewerController) { super.init("ROIDefaults") }
@@ -151,8 +165,36 @@ func check(_ nib: String, _ lookup: () -> Void) {
 
 check("ROIManager") { viewer.roiGetManager(nil) }
 check("ROIDefaults") { viewer.roiDefaults(nil) }
+
+func open<C: Auxiliary>(_: C.Type) -> [C] { NSApp.windows.compactMap { $0.windowController as? C }.filter { !$0.closing } }
+let other = ViewerController()
+other.roiGetManager(nil)
+if open(ROIManagerController.self).map(\.viewer) != [other] || created["ROIManager"] != 2 {
+    print("ROIManager: asked by another viewer, the window does not list its ROIs")
+    failed = true
+}
+SHOW_VOLUMES
 exit(failed ? 1 : 0)
-''' % (helpers, get_manager, defaults)
+''' % (helpers, get_manager, defaults, volumes_show)
+
+swift = swift.replace('SHOW_VOLUMES', r'''
+let first3D = Window3DController(), second3D = Window3DController()
+for window in [first3D, second3D, first3D] { ROIVolumeManagerController.show(for: window) }
+if open(ROIVolumeManagerController.self).map(\.viewer) != [first3D, second3D] {
+    print("ROIVolumeManager: each 3D window does not have its own")
+    failed = true
+}
+open(ROIVolumeManagerController.self).first?.willClose()
+ROIVolumeManagerController.show(for: first3D)
+if open(ROIVolumeManagerController.self).count != 2 || created["ROIVolumeManager"] != 3 {
+    print("ROIVolumeManager: a window whose controller is closing is reused")
+    failed = true
+}
+''' if volumes_show else '')
+for name in ('VRController', 'SRController'):
+    points = read(f'Horos/Sources/{name}+Points.swift')
+    if 'ROIVolumeManagerController.show(for: self)' not in points:
+        failures.append(f'-roiGetManager: of {name} does not ask for its own window of ROI volumes')
 
 # -- -brushTool:, compiled -------------------------------------------------------
 
@@ -161,7 +203,7 @@ exit(failed ? 1 : 0)
 brush = re.search(r'\n(-\(void\) brushTool:\(id\) sender\n\{.*?\n\})\n', viewer_source, re.S)
 tools_source = '' if brush else read('Horos/Sources/ViewerController+ROITools.swift')
 if brush is None:
-    lookup = top_level(tools_source, '@MainActor\nfileprivate func toolWindowIsOpen(nibName: String) -> Bool {')
+    lookup = top_level(tools_source, '@MainActor\nfileprivate func openToolWindow(nibName: String) -> NSWindowController? {')
     brush_tool = method(tools_source, '    @objc(brushTool:)')
     if not lookup or brush_tool is None:
         print('FAIL: -brushTool: is gone from ViewerController.m and ViewerController+ROITools.swift; this test needs a new look')
@@ -237,6 +279,7 @@ final class PaletteController: NSWindowController {
         showWindow(self)
     }
     required init?(coder: NSCoder) { fatalError() }
+    func applyMode(to viewer: ViewerController) {}
     override var windowNibName: NSNib.Name? { "PaletteBrush" }
 }
 
@@ -291,12 +334,12 @@ with tempfile.TemporaryDirectory(prefix='horos-aux-window-') as tmp:
 
 # -- The flag, set by each controller in -windowWillClose: ------------------------
 
-for name in ('PaletteController', 'ROIManagerController', 'HistogramWindow', 'ROIWindow', 'ROIDefaultsWindow', 'PlotWindow',
+for name in ('PaletteController', 'ROIManagerController', 'ROIVolumeManagerController', 'HistogramWindow', 'ROIWindow', 'ROIDefaultsWindow', 'PlotWindow',
              'CalciumScoringWindowController'):
     source = read(f'Horos/Sources/{name}.swift')
     if '@objc(windowWillClose) public private(set) var closing = false' not in source:
         failures.append(f'{name} does not answer -windowWillClose')
-    body = re.search(r'public func windowWillClose\(_ notification: [A-Za-z!]+\) \{\n(.*?)\n    \}\n', source, re.S)
+    body = re.search(r'public func windowWillClose\(_ notification: [A-Za-z!?]+\) \{\n(.*?)\n    \}\n', source, re.S)
     if body is None:
         failures.append(f'the -windowWillClose: of {name} is gone; this test needs a new look')
         continue
@@ -317,7 +360,7 @@ lookups = (
     ('Horos/Sources/MPRController.swift', r'windowNibName as String\?\) == "ROI"[^\n]*', swift_skip),
     ('Horos/Sources/CPRController.swift', r'windowNibName as String\?\) == "ROI"[^\n]*', swift_skip),
     ('Horos/Sources/ViewerController.m', r'isEqualToString:@"CalciumScoring"\][^\n]*', objc_skip) if brush else
-    ('Horos/Sources/ViewerController+ROITools.swift', r'func calciumScoring\(_ sender: Any!\) \{\n[^\n]*', 'toolWindowIsOpen(nibName: "CalciumScoring")'),
+    ('Horos/Sources/ViewerController+ROITools.swift', r'func calciumScoring\(_ sender: Any!\) \{\n[^\n]*', 'openToolWindow(nibName: "CalciumScoring")'),
     # A double click on a ROI shows its ROI window (DCMView+Mouse.swift).
     ('Horos/Sources/DCMView+Mouse.swift', r'windowNibName == "ROI" &&\n[^\n]*', 'inputWindowWillClose() == true'),
 )

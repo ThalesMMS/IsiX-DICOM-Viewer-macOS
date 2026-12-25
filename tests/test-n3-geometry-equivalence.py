@@ -30,8 +30,9 @@ everything else (counts, flags, kinds, strings) must be equal. The rounding
 was kept (products fused as clang fused them), so the runs so far differ
 nowhere; the test prints how many numbers were not bit for bit equal.
 
-The reference is the last revision that has N3Geometry.m. Exit 2 when the
-history does not reach it.
+The reference is the last revision that has N3Geometry.m, with the faults
+corrected since corrected in it too (CORRECTIONS). Exit 2 when the history does
+not reach it.
 """
 from pathlib import Path
 import math
@@ -47,6 +48,15 @@ import n3_geometry_harness as harness  # noqa: E402
 SKIPPED = 2
 TOLERANCE = 1e-9
 SEEDS = 600
+# The normal at the end was projected on segments that were not unit vectors,
+# which N3VectorProject requires: what was left along the segment grew at each
+# step and tilted the normal at the end of a path out of one plane.
+CORRECTIONS = (
+    ('N3BezierCoreAdditions.m', 'prevSegment = N3VectorSubtract(end, start);',
+     'prevSegment = N3VectorNormalize(N3VectorSubtract(end, start));'),
+    ('N3BezierCoreAdditions.m', 'N3VectorProject(normalVector, segment)',
+     'N3VectorProject(normalVector, N3VectorNormalize(segment))'),
+)
 
 DRIVER = r'''
 #import <Cocoa/Cocoa.h>
@@ -416,9 +426,9 @@ static void paths(void) {
         }
 
         label("path-mutation");
-        d([m length]);
+        d([m length]); d([m lengthThroughElementAtIndex:[m elementCount] - 1]);
         [m setVectorsForElementAtIndex:[m elementCount] - 1 control1:node() control2:node() endpoint:node()];
-        d([m length]); path(m);
+        d([m length]); d([m lengthThroughElementAtIndex:[m elementCount] - 1]); path(m);
         [m lineToVector:node()]; d([m length]);
         [m curveToVector:node() controlVector1:node() controlVector2:node()];
         [m close]; [m moveToVector:node()]; [m lineToVector:node()];
@@ -585,7 +595,7 @@ def main():
             new_folder = temporary / configuration / 'swift'
             old_folder.mkdir(parents=True)
             new_folder.mkdir(parents=True)
-            old = output(driver(old_folder, configuration, *harness.build_reference(old_folder, revision, configuration)), old_folder)
+            old = output(driver(old_folder, configuration, *harness.build_reference(old_folder, revision, configuration, CORRECTIONS)), old_folder)
             new = output(driver(new_folder, configuration, *harness.build(new_folder, configuration)), new_folder)
             found, inexact = compare(old, new, configuration)
             failures += found

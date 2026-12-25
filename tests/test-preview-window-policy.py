@@ -6,7 +6,8 @@ phantom frames whose expected window this file computes independently, in
 Python, before the comparison — CT with and without a stored window, MR over a
 dominant zero background, an MR edge slice whose air is rescaled noise, NM and
 PT counts, a colour frame, an invalid stored
-window, a frame of extreme outliers and one too small to guess from.
+window, a frame of extreme outliers, a map whose values are small fractions
+and one too small to guess from.
 
 It then walks the state machine the browser uses: a manual adjustment survives
 scrolling inside a series and a second publication of the same frame, and is
@@ -34,14 +35,14 @@ SAMPLE_BUDGET = 5000
 MINIMUM_SAMPLES = 32
 
 
-def tolerance(value):
-    return max(abs(value) * 0.00001, 0.0001)
+def tolerance(value, largest):
+    return max(abs(value) * 0.00001, min(largest * 0.00001, 0.0001))
 
 
-def background_of(corners):
+def background_of(corners, largest):
     best, best_count = None, 1
     for candidate in corners:
-        limit = tolerance(candidate)
+        limit = tolerance(candidate, largest)
         count = sum(1 for value in corners if abs(value - candidate) <= limit)
         if count > best_count:
             best, best_count = candidate, count
@@ -52,12 +53,13 @@ def expected_window(values, width, height, modality):
     """Sampled, background-rejecting automatic window; None when unusable."""
     count = width * height
     corners = [values[i] for i in (0, width - 1, (height - 1) * width, count - 1)]
-    background = background_of(corners)
     step = max(1, count // SAMPLE_BUDGET)
+    largest = max(abs(values[index]) for index in range(0, count, step))
+    background = background_of(corners, largest)
     kept = []
     for index in range(0, count, step):
         value = values[index]
-        if background is not None and abs(value - background) <= tolerance(background):
+        if background is not None and abs(value - background) <= tolerance(background, largest):
             continue
         if modality == 'MR' and abs(value) <= 1.2e-7:
             continue
@@ -78,7 +80,9 @@ def expected_window(values, width, height, modality):
     low, high = kept[low_index], kept[high_index]
     if modality in ('PT', 'NM') and low >= 0:
         low = 0.0
-    window = max(high - low, 1.0)
+    window = high - low
+    if window <= 0:
+        return None
     return (low + window / 2.0, window)
 
 
@@ -250,6 +254,41 @@ var quantitative = ptCounts()
 let before = quantitative
 _ = window(quantitative, 100, 50, "PT")
 expect(quantitative == before, "computing the automatic window changed the pixels")
+
+// The width follows the values, whatever their unit: the same disk scaled to
+// a maximum of 0.003 (an ADC in mm2/s), 0.8, 3 or 3000 gives a proportional
+// window and the same brightness. A window never narrower than 1 showed the
+// first two as a black square.
+func gradientDisk(_ maximum: Float) -> [Float] {
+    var values = [Float](repeating: 0, count: 256 * 256)
+    for y in 0..<256 {
+        for x in 0..<256 where (x - 128) * (x - 128) + (y - 128) * (y - 128) < 100 * 100 {
+            values[y * 256 + x] = maximum * Float(x - 28) / 199
+        }
+    }
+    return values
+}
+for modality in ["MR", "CT", "PT"] {
+    let reference = window(gradientDisk(3000), 256, 256, modality)!
+    let brightness = (3000 - (reference.level - reference.width / 2)) / reference.width
+    for maximum in [Float(0.003), 0.8, 3] {
+        let scaled = window(gradientDisk(maximum), 256, 256, modality)
+        expect(scaled != nil, "a \(modality) map up to \(maximum) produced no window")
+        let scale = Double(3000 / maximum)
+        close(Float(Double(scaled!.width) * scale), Double(reference.width), 0.5, "\(modality) width of a map up to \(maximum)")
+        close(Float(Double(scaled!.level) * scale), Double(reference.level), 0.5, "\(modality) level of a map up to \(maximum)")
+        close((maximum - (scaled!.level - scaled!.width / 2)) / scaled!.width, Double(brightness), 0.001,
+              "\(modality) brightness of the maximum \(maximum)")
+    }
+}
+// Equal percentiles leave nothing to window: the frame's own range takes over.
+var mask = [Float](repeating: 0, count: 5000)
+for i in 0..<1000 { mask[2000 + i] = 1 }
+expect(window(mask, 100, 50, "CT") == nil, "a mask of one value over its background produced a window")
+let maskRange = PreviewWindow(level: 0.5, width: 1, source: .frameRange)
+expect(PreviewWindowPolicy.defaultWindow(modality: "CT", dicom: nil, automatic: window(mask, 100, 50, "CT"),
+                                         frameRange: maskRange, storedRange: PreviewWindow(level: 128, width: 256, source: .storedRange),
+                                         isColor: false) == maskRange, "a mask does not take the range of its own values")
 
 // ---- the ladder -----------------------------------------------------------
 let dicom = PreviewWindow(level: 40, width: 400, source: .dicom)

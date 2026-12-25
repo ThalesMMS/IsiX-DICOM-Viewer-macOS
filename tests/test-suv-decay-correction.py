@@ -123,15 +123,27 @@ static void load(DCMPix *pix)
 int main(void) { @autoreleasepool {
     float decayed = kDose * expf(-kDelay * logf(2.f) / kHalflife);
 
-    // START is corrected to the injection time, so the exponential applies.
+    // START is corrected to acquisition, so the exponential applies.
     DCMPix *start = phantom(@"START");
     load(start);
     check(start.hasSUV);
     check(close_to(start.radionuclideTotalDoseCorrected, decayed));
 
-    // ADMIN and NONE are not, so the injected dose stands as measured.
-    for (NSString *correction in @[@"ADMIN", @"NONE"]) {
-        DCMPix *pix = phantom(correction);
+    // Uncorrected frames need a reference time specific to each frame.
+    {
+        DCMPix *pix = phantom(@"NONE");
+        load(pix);
+        check(!pix.hasSUV);
+        check(pix.radionuclideTotalDoseCorrected == 0);
+        pix.radionuclideTotalDose *= 2;
+        [pix computeTotalDoseCorrected];
+        [pix checkSUV];
+        check(!pix.hasSUV && pix.radionuclideTotalDoseCorrected == 0);
+    }
+
+    // ADMIN uses the dose as administered.
+    {
+        DCMPix *pix = phantom(@"ADMIN");
         load(pix);
         check(pix.hasSUV);
         check(close_to(pix.radionuclideTotalDoseCorrected, kDose));
@@ -140,7 +152,7 @@ int main(void) { @autoreleasepool {
 
     // The defect: the SUV panel calls computeTotalDoseCorrected on its own.
     // Editing must land where loading lands, for every correction mode.
-    for (NSString *correction in @[@"START", @"ADMIN", @"NONE"]) {
+    for (NSString *correction in @[@"START", @"ADMIN"]) {
         DCMPix *loaded = phantom(correction);
         load(loaded);
 
@@ -157,7 +169,7 @@ int main(void) { @autoreleasepool {
 
     // Reopening the panel and committing the same values again must not decay
     // twice, which is what repeating the edit used to do on an ADMIN series.
-    for (NSString *correction in @[@"START", @"ADMIN", @"NONE"]) {
+    for (NSString *correction in @[@"START", @"ADMIN"]) {
         DCMPix *pix = phantom(correction);
         load(pix);
         float once = pix.radionuclideTotalDoseCorrected;
@@ -168,7 +180,7 @@ int main(void) { @autoreleasepool {
 
     // A new dose has to reach the corrected value, whatever the mode. Keeping
     // the previous number would price the SUV off a dose the user replaced.
-    for (NSString *correction in @[@"START", @"ADMIN", @"NONE"]) {
+    for (NSString *correction in @[@"START", @"ADMIN"]) {
         DCMPix *pix = phantom(correction);
         load(pix);
         float before = pix.radionuclideTotalDoseCorrected;
@@ -178,7 +190,7 @@ int main(void) { @autoreleasepool {
     }
 
     // Editing the injection time only moves START.
-    for (NSString *correction in @[@"START", @"ADMIN", @"NONE"]) {
+    for (NSString *correction in @[@"START", @"ADMIN"]) {
         DCMPix *pix = phantom(correction);
         load(pix);
         float before = pix.radionuclideTotalDoseCorrected;

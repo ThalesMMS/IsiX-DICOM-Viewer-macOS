@@ -36,6 +36,11 @@ new publication folder with the application ZIPs, stable.plist,
 Technical-Apple-Silicon.txt, Technical-Intel.txt, Licenses-and-source.zip and
 Verification.txt. Build reports default to ROOT/build/Release/ARCH/BUILD-INFO.txt;
 --arm64-info and --intel-info select the final reports after distribution signing.
+Each report must be of the version, build and slice of its ZIP, and one that says
+the application is not notarized, as the one of the local build does, is refused;
+so is a ZIP whose application has no notarized and stapled Developer ID signature,
+which no installed copy would accept as an update. --skip-notarization-check
+leaves out that last check of the ZIPs, for tests and rehearsals only.
 An application ZIP is refused when it holds AppleDouble, __MACOSX or .DS_Store
 entries; script/release_archive.py writes the ZIPs without them and checks them.
 --sdk-zip adds the plugin SDK script/build_release.sh wrote in build/Release,
@@ -115,6 +120,7 @@ PACKAGE_NOTICE_PATHS = {
     'ThirdPartyLicenses/brotli/LICENSE': 'Splash/ThirdParty/DICOMSwift/brotli/LICENSE',
     'ThirdPartyLicenses/brotli/SourceCopyright.txt': 'Splash/ThirdParty/DICOMSwift/brotli/SourceCopyright.txt',
     'ThirdPartyLicenses/JXLSwift/LICENSE': 'Splash/ThirdParty/DICOMSwift/JXLSwift/LICENSE',
+    'ThirdPartyLicenses/DcmSwift/LICENSE': 'Splash/ThirdParty/DICOMSwift/DcmSwift/LICENSE',
 }
 
 
@@ -626,9 +632,31 @@ def check_sdk_zip(sdk_zip, tag):
             raise ValueError('the plugin SDK has no %s' % required)
 
 
+def check_release_report(report, info, arch):
+    """Refuses a build report that is not of the published application: its bundle, its slice, and signed for others."""
+    text = report.read_text(errors='replace')
+    bundle = re.search(r'^  bundle: .* (\S+) \(build ([^)\s]+)\)$', text, re.M)
+    slices = re.search(r'^  architectures: (.+)$', text, re.M)
+    if not bundle or not slices:
+        raise ValueError('the %s build report %s does not say its version, build and architecture' % (arch, report))
+    said = '%s (build %s), %s' % (bundle.group(1), bundle.group(2), slices.group(1).strip())
+    expected = '%s (build %s), %s' % (info.get('CFBundleShortVersionString'), info.get('CFBundleVersion'), arch)
+    if said != expected:
+        raise ValueError('the %s build report %s is of %s, and the application is %s' % (arch, report, said, expected))
+    if re.search(r'\bNOT\s+(signed\s+with\s+Developer\s+ID|notarized|stapled)\b', text):
+        raise ValueError('the %s build report %s says that the application is not notarized: give the report of the '
+                         'final signed and notarized application' % (arch, report))
+
+
 def prepare_release_assets(root, archives, tag, destination, source_materials, arm64_info=None, intel_info=None,
-                           sdk_zip=None):
-    """Stage public filenames and checksums without modifying the release inputs."""
+                           sdk_zip=None, require_notarized=True):
+    """Stage public filenames and checksums without modifying the release inputs.
+
+    Installed copies refuse an application without a notarized signature of the
+    maintainer's team, so a ZIP without one is refused here, before anything is
+    copied, unless `require_notarized` is off, for tests and rehearsals. The
+    build reports are checked either way.
+    """
     if destination.exists() or destination.is_symlink():
         raise ValueError('the release assets destination must not already exist')
     if not zipfile.is_zipfile(source_materials):
@@ -643,10 +671,11 @@ def prepare_release_assets(root, archives, tag, destination, source_materials, a
                 *(name for _, name in reports.values())}
     copies = []
     for archive in archives:
-        _, arch, _ = read_release_archive(archive, tag)
+        info, arch, _ = read_release_archive(archive, tag)
         report, public_name = reports[arch]
         if not report.is_file() or not report.stat().st_size:
             raise ValueError('the final %s build report is missing or empty' % arch)
+        check_release_report(report, info, arch)
         if archive.name in reserved:
             raise ValueError('an application ZIP name conflicts with a supporting asset')
         copies.extend(((archive, archive.name), (report, public_name)))
@@ -654,6 +683,12 @@ def prepare_release_assets(root, archives, tag, destination, source_materials, a
         copies.append((sdk_zip, sdk_zip.name))
     if len({name for _, name in copies}) != len(copies):
         raise ValueError('release assets must have distinct names and architectures')
+    if require_notarized:
+        for archive in archives:
+            try:
+                release_archive.check(archive, require_notarized=True)
+            except release_archive.Refused as refusal:
+                raise ValueError('%s cannot be published: %s' % (archive.name, refusal)) from refusal
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.release-assets-', dir=destination.parent) as directory:
         staging = Path(directory) / 'assets'
@@ -665,7 +700,8 @@ def prepare_release_assets(root, archives, tag, destination, source_materials, a
         sums = ['%s  %s' % (sha256(path), path.name) for path in sorted(staging.iterdir())]
         (staging / 'Verification.txt').write_text('\n'.join(sums) + '\n')
         staging.rename(destination)
-    print('Release assets: %s' % destination)
+    print('Release assets: %s%s' % (destination, '' if require_notarized else
+                                    ' (notarization not checked: a rehearsal, not for publication)'))
 
 
 def main():
@@ -684,6 +720,9 @@ def main():
     parser.add_argument('--sdk-zip', type=Path, metavar='ZIP',
                         help='with --release-assets, the plugin SDK zip script/build_release.sh wrote, '
                              'build/Release/IsiXPluginKit-SDK-VERSION.zip')
+    parser.add_argument('--skip-notarization-check', action='store_true',
+                        help='with --release-assets, for tests and rehearsals only: take application ZIPs without a '
+                             'notarized Developer ID signature; the build reports are still checked')
     parser.add_argument('--verify-packages', action='store_true',
                         help='check the approved lockfile against effective public SwiftPM checkouts')
     parser.add_argument('--stage-package-notices', action='store_true',
@@ -694,15 +733,18 @@ def main():
     args = parser.parse_args()
     if args.release_assets and (not args.update_feed or not args.source_materials):
         parser.error('--release-assets requires --update-feed TAG and --source-materials ZIP')
-    if not args.release_assets and any((args.source_materials, args.arm64_info, args.intel_info, args.sdk_zip)):
-        parser.error('--source-materials, --arm64-info, --intel-info and --sdk-zip require --release-assets')
+    if not args.release_assets and any((args.source_materials, args.arm64_info, args.intel_info, args.sdk_zip,
+                                         args.skip_notarization_check)):
+        parser.error('--source-materials, --arm64-info, --intel-info, --sdk-zip and --skip-notarization-check '
+                     'require --release-assets')
     try:
         if args.update_feed:
             if len(args.paths) not in (1, 2):
                 parser.error('--update-feed requires TAG ROOT ARCHIVE [ARCHIVE]')
             if args.release_assets:
                 prepare_release_assets(args.root, args.paths, args.update_feed, args.release_assets,
-                                       args.source_materials, args.arm64_info, args.intel_info, args.sdk_zip)
+                                       args.source_materials, args.arm64_info, args.intel_info, args.sdk_zip,
+                                       require_notarized=not args.skip_notarization_check)
             else:
                 write_update_feed(args.paths, args.update_feed)
         elif args.stage_package_notices:

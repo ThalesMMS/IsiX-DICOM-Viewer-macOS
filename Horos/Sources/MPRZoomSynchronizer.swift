@@ -35,10 +35,6 @@ protocol ZoomSyncedWindow: AnyObject {
     var syncsZoom: Bool { get }
     /// Whether the window is closing: its planes are not reconstructed then.
     var isClosingZoomSyncedWindow: Bool { get }
-    /// Whether the planes are reconstructed at the coarser sample distance of
-    /// an interaction under way. The window leaves it on after the full pass
-    /// that follows a wheel step.
-    var lowLOD: Bool { get set }
 }
 
 extension MPRController: ZoomSyncedWindow {
@@ -110,14 +106,6 @@ final class MPRZoomSynchronizer: NSObject {
         guard let source = planes.firstIndex(where: { $0 === plane }) else { return }
         let followers = MPRZoomSync.followers(of: source, scales: planes.map { $0?.camera?.parallelScale })
         if followers.isEmpty { return }
-
-        // Turning the setting on is not an interaction, and nothing redraws
-        // the planes that follow after it: they are drawn at full detail, as
-        // the window's own full pass draws them, and the flag goes back to
-        // what the window had.
-        let wasLow = window.lowLOD
-        window.lowLOD = false
-        defer { window.lowLOD = wasLow }
 
         for index in followers {
             guard let follower = planes[index], let camera = follower.camera else { continue }

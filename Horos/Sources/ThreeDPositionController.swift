@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXImaging
 
 /// Window Controller for the ThreeDPosition. The ThreeDPosition provides a GUI
 /// to move a 3D DataSet in space (3D coordinates).
@@ -88,19 +89,14 @@ public final class ThreeDPositionController: NSWindowController {
 
         for i in 0 ..< max(maxMovieIndex, 0) {
             for case let p as DCMPix in (viewerController?.pixList(i) as NSArray?) ?? NSArray() {
-                var o: [Float] = [0, 0, 0]
-
                 if let move = move {
-                    o[0] = Float(p.originX + Double(move[0]) * p.pixelSpacingX)
-                    o[1] = Float(p.originY + Double(move[1]) * p.pixelSpacingY)
-                    o[2] = Float(p.originZ - Double(move[2]) * p.sliceInterval)
-                } else {
-                    o[0] = Float(p.originX)
-                    o[1] = Float(p.originY)
-                    o[2] = Float(p.originZ)
+                    let before = SIMD3(p.originX, p.originY, p.originZ)
+                    var o = [Float(before.x + Double(move[0]) * p.pixelSpacingX),
+                             Float(before.y + Double(move[1]) * p.pixelSpacingY),
+                             Float(before.z - Double(move[2]) * p.sliceInterval)]
+                    o.withUnsafeMutableBufferPointer { p.setOrigin($0.baseAddress) }
+                    p.movedInPanel += SIMD3(p.originX, p.originY, p.originZ) - before
                 }
-
-                o.withUnsafeMutableBufferPointer { p.setOrigin($0.baseAddress) }
 
                 p.sliceInterval = 0
 
@@ -131,6 +127,21 @@ public final class ThreeDPositionController: NSWindowController {
         // and so is the move it already has.
         guard let viewerController else { return }
         viewerController.checkEverythingLoaded()
+
+        // The files do not have these slices (another plane, resampled, turned
+        // over): only their moves are taken back.
+        if viewerController.postprocessed() {
+            for i in 0 ..< max(Int(viewerController.maxMovieIndex()), 0) {
+                for case let p as DCMPix in (viewerController.pixList(i) as NSArray?) ?? NSArray() {
+                    var o = [p.originX - p.movedInPanel.x, p.originY - p.movedInPanel.y, p.originZ - p.movedInPanel.z]
+                    p.setOriginDouble(&o)
+                    p.movedInPanel = .zero
+                }
+            }
+            self.movePositionPosition(nil)
+            return
+        }
+
         guard ViewerLoadingWait(viewer: viewerController).slicesMatchTheirFiles() else {
             HorosAlertPanel.run(title: NSLocalizedString("Revert", comment: ""),
                                 message: NSLocalizedString("Files of this dataset were removed or changed since it was read. You cannot restore it.", comment: ""),
@@ -163,50 +174,9 @@ public final class ThreeDPositionController: NSWindowController {
     }
 
     @IBAction public func changePosition(_ sender: Any?) {
-        var move: [Float] = [0, 0, 0]
         // [sender tag]: 0 for a sender without one, as a message to nil.
         let tag = ((sender as AnyObject?)?.tag as Int?) ?? 0
-
-        switch matrixMode?.selectedTag() ?? 0 {
-        case 0:
-            switch tag {
-            case 0: move[0] -= 1 / 2.0
-            case 1: move[0] += 1 / 2.0
-            case 2: move[1] += 1 / 2.0
-            case 3: move[1] -= 1 / 2.0
-            case 4: move[2] += 1 / 2.0
-            case 5: move[2] -= 1 / 2.0
-            case 6: move[0] -= 1 / 2.0
-            case 7: move[0] += 1 / 2.0
-            default: break
-            }
-        case 1:
-            switch tag {
-            case 0: move[0] -= 1 / 2.0
-            case 1: move[0] += 1 / 2.0
-            case 2: move[2] += 1 / 2.0
-            case 3: move[2] -= 1 / 2.0
-            case 4: move[1] += 1 / 2.0
-            case 5: move[1] -= 1 / 2.0
-            case 6: move[0] -= 1 / 2.0
-            case 7: move[0] += 1 / 2.0
-            default: break
-            }
-        case 2:
-            switch tag {
-            case 0: move[1] -= 1 / 2.0
-            case 1: move[1] += 1 / 2.0
-            case 2: move[2] += 1 / 2.0
-            case 3: move[2] -= 1 / 2.0
-            case 4: move[0] += 1 / 2.0
-            case 5: move[0] -= 1 / 2.0
-            case 6: move[0] -= 1 / 2.0
-            case 7: move[0] += 1 / 2.0
-            default: break
-            }
-        default:
-            break
-        }
+        var move = PositionPanelMove.button(tag, mode: matrixMode?.selectedTag() ?? 0)
 
         move.withUnsafeMutableBufferPointer { self.movePositionPosition($0.baseAddress) }
     }

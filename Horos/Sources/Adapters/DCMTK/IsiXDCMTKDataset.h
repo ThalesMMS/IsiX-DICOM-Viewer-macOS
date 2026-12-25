@@ -50,6 +50,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSData *)stringArrayValueForTag:(uint32_t)tag;
 /// The first value of `tag` in each item of the sequence `sequenceTag` that has one.
 - (NSArray<NSData *> *)stringValuesForTag:(uint32_t)tag inItemsOfSequence:(uint32_t)sequenceTag;
+/// Every value of `tag`, separated by backslashes, in each item of the sequence
+/// `sequenceTag` that has one. DCMTK ends the first value at the first byte
+/// 5C, which in some character sets is the second byte of a character.
+- (NSArray<NSData *> *)stringArrayValuesForTag:(uint32_t)tag inItemsOfSequence:(uint32_t)sequenceTag;
 
 /// Calls `block` with each attribute in the dataset's order: its tag, and all
 /// its values as DCMTK reads them (nil when it gives none).

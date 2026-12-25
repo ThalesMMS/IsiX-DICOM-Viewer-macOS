@@ -29,11 +29,17 @@ start = controller.index('public dynamic func propagateWLWW(_ sender: DCMView!)'
 propagate = controller[start:controller.index('\n    }\n', start)]
 guard = propagate.find('guard sender?.curDCM != nil else { return }')
 require(guard != -1, 'a view without an image still gives its window to the planes')
-require(guard != -1 and 'setWLWW' not in propagate[:guard] and '.wl =' not in propagate[:guard],
+require(guard != -1 and 'setWLWW' not in propagate[:guard] and 'ReconstructionWindowLevel' not in propagate[:guard],
         'a window is applied before the sender is known to show an image')
-for view in ('mprView1', 'mprView2', 'mprView3', 'cprView', 'topTransverseView', 'middleTransverseView', 'bottomTransverseView'):
-    require('%s?.setWLWW(sender?.curWL ?? 0, sender?.curWW ?? 0)' % view in propagate,
-            '%s no longer follows the window of the view the user changed' % view)
+require('ReconstructionWindowLevel.show(level: sender?.curWL ?? 0, width: sender?.curWW ?? 0, in: [mprView1, mprView2, mprView3])' in propagate,
+        'the three planes no longer follow the window of the view the user changed')
+require('windowReformations(level: kept?.level ?? sender?.curWL ?? 0, width: kept?.width ?? sender?.curWW ?? 0)' in propagate,
+        'the curved view and its sections no longer follow the window of the view the user changed')
+start = controller.index('func windowReformations(level: Float, width: Float)')
+reformations = controller[start:controller.index('\n    }\n', start)]
+require('cprView?.setWLWW(level, width)' in reformations
+        and 'for section in [topTransverseView, middleTransverseView, bottomTransverseView] { section?.setWLWW(level, width) }' in reformations,
+        'a window given to the reformations does not reach the curved view and the three sections')
 
 # The initializer: the views a path fills take the 2D viewer's window with the planes.
 opening = controller[controller.index('hiddenVRView?.setWLWW(viewer?.imageView()?.curWL ?? 0'):]

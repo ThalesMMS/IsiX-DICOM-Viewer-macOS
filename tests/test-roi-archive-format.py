@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""rois_series / JSON format diagnosis: incompatible or empty is never a silent success."""
+"""rois_series / JSON format diagnosis: incompatible or empty is never a silent success.
+
+A file of ROIs that cannot be written, in a folder that is missing or read-only
+or for values it cannot hold, is told with its name and the reason, for each of
+the four saves; one that can is, byte for byte, what it was."""
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import roi_edit_harness  # noqa: E402  - takes declarations out of the sources
 import isix_modules  # noqa: E402  - ROIInterchange.swift writes IsiXROI's ROIInterchangeDocument
 import json
 import subprocess
@@ -31,13 +36,48 @@ let archiveFolder = FileManager.default.temporaryDirectory.appendingPathComponen
 try FileManager.default.createDirectory(at: archiveFolder, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(at: archiveFolder) }
 let archiveFile = archiveFolder.appendingPathComponent("synthetic.roi")
-let archiveWritten = try HistoricalArchive.archiveRootObject(archiveObject, toFile: archiveFile.path)
-precondition(archiveWritten)
+try HistoricalArchive.archiveRootObject(archiveObject, toFile: archiveFile.path)
 let archiveReadBack = try Data(contentsOf: archiveFile)
 precondition(archiveReadBack == foundationArchive)
-let archiveFailed = try HistoricalArchive.archiveRootObject(archiveObject,
-    toFile: archiveFolder.appendingPathComponent("missing/file.roi").path)
-precondition(!archiveFailed)
+
+// A save that fails says why, whichever the kind of file, and leaves none; one that succeeds says nothing.
+let lockedFolder = archiveFolder.appendingPathComponent("locked")
+try FileManager.default.createDirectory(at: lockedFolder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o555])
+MainActor.assumeIsolated {
+    let list: NSArray = [archiveObject]
+    @MainActor func alerts(_ save: @MainActor () -> Void) -> [String] {
+        HorosAlertPanel.told = []
+        save()
+        precondition(HorosAlertPanel.told.isEmpty, "the alert opened inside the save panel's answer")
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        return HorosAlertPanel.told
+    }
+    for (folder, code) in [(archiveFolder.appendingPathComponent("missing"), CocoaError.fileNoSuchFile), (lockedFolder, .fileWriteNoPermission)] {
+        let url = folder.appendingPathComponent("lesion.roi")
+        do {
+            try HistoricalArchive.archiveRootObject(list, toFile: url.path)
+            preconditionFailure("no error for \(url.path)")
+        } catch {
+            precondition((error as? CocoaError)?.code == code, "\(error)")
+            let expected = ["ROIs Save Error: lesion.roi was not saved.\n\n" + (error as NSError).localizedDescription]
+            let archive = alerts { ViewerROIInterchange.saveArchive(list, toFile: url.path) }, xml = alerts { ViewerROIInterchange.saveXML(archiveObject, to: url) }
+            precondition(archive == expected && xml == expected, "\(archive), \(xml)")
+        }
+        precondition(!FileManager.default.fileExists(atPath: url.path))
+    }
+    // The values cannot be written at all: no file either.
+    let unwritable = archiveFolder.appendingPathComponent("unwritable.xml")
+    precondition(alerts { ViewerROIInterchange.saveXML(["ROI": NSObject()], to: unwritable) }.count == 1)
+    precondition(!FileManager.default.fileExists(atPath: unwritable.path))
+
+    let saved = archiveFolder.appendingPathComponent("saved.rois_series"), values = archiveFolder.appendingPathComponent("saved.xml")
+    precondition(alerts { ViewerROIInterchange.saveArchive(list, toFile: saved.path); ViewerROIInterchange.saveXML(archiveObject, to: values) }.isEmpty)
+    let former = archiveWriter.perform(archiveSelector, with: list)!.takeUnretainedValue() as! Data
+    precondition((try! Data(contentsOf: saved)) == former, "the archive is not the one of before")
+    let formerXML = archiveFolder.appendingPathComponent("former.xml")
+    precondition(archiveObject.write(to: formerXML, atomically: true))
+    precondition((try! Data(contentsOf: values)) == (try! Data(contentsOf: formerXML)), "the XML is not the one of before")
+}
 
 @objc(HorosArchiveFormatMarker)
 final class ArchiveMarker: NSObject, NSCoding {
@@ -175,6 +215,30 @@ close(roi.patientPoints[0][2], 0)
 
 print("PASS: archive metadata audit, empty/incompatible diagnosis, JSON round-trip of geometry/color/name/type")
 '''
+# The four saves of ROIs into a file tell when it is not written.
+for name, call, count in (('ViewerController+ROI.swift', 'ViewerROIInterchange.saveArchive(archive, toFile: path)', 1),
+                          ('ViewROIEditing.swift', 'ViewerROIInterchange.saveArchive(NSMutableArray(array: selected), toFile: path)', 1),
+                          ('ROIWindow.swift', 'ViewerROIInterchange.saveArchive(selectedROIs, toFile: path)', 1),
+                          ('ROIWindow.swift', 'ViewerROIInterchange.saveXML(xml, to: url)', 1)):
+    if (root / 'Horos/Sources' / name).read_text(encoding='utf-8').count(call) != count:
+        sys.exit(f'FAIL: {name} no longer saves with {call}')
+dropped = [path.name for path in (root / 'Horos/Sources').glob('*.swift')
+           if 'try? HistoricalArchive.archiveRootObject' in path.read_text(encoding='utf-8')]
+if dropped:
+    sys.exit(f'FAIL: the error of archiveRootObject is dropped in {dropped}')
+SAVES = '''
+import AppKit
+@MainActor enum HorosAlertPanel {
+    static var told: [String] = []
+    @discardableResult
+    static func runCritical(title: String, message: String, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int {
+        told.append(title + ": " + message)
+        return 1
+    }
+}
+@MainActor enum ViewerROIInterchange {
+''' + roi_edit_harness.members('ViewerROIInterchange.swift', 'static func saveArchive(', 'static func saveXML(', 'private static func telling(') \
+    + '}\n' + roi_edit_harness.members('MainActorCallbacks.swift', 'func onMainRunLoop(')
 fixture.parent.mkdir(parents=True, exist_ok=True)
 document = {
     'format': 'org.horosproject.roi-interchange',
@@ -217,6 +281,7 @@ if not fixture.exists():
 with tempfile.TemporaryDirectory(prefix='horos-roi-archive-') as d:
     p = Path(d)
     (p / 'main.swift').write_text(code)
+    (p / 'saves.swift').write_text(SAVES)
     (p / 'Bridge.h').write_text('#import "HorosObjCException.h"\n')
     subprocess.run(['xcrun', 'clang', '-c', '-fobjc-exceptions',
                     '-target', 'arm64-apple-macos26.0', '-Werror',
@@ -234,6 +299,6 @@ with tempfile.TemporaryDirectory(prefix='horos-roi-archive-') as d:
         str(root / 'Horos/Sources/ROIInterchange.swift'),
         str(root / 'Horos/Sources/ROIArchiveFormat.swift'),
         str(root / 'Horos/Sources/ROIAssociation.swift'),
-        str(p / 'main.swift'), str(p / 'HorosObjCException.o'), '-o', str(p / 'test')
+        str(p / 'saves.swift'), str(p / 'main.swift'), str(p / 'HorosObjCException.o'), '-o', str(p / 'test')
     ], check=True)
     subprocess.run([str(p / 'test'), str(fixture)], check=True)

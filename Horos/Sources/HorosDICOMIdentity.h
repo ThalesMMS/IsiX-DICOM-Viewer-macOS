@@ -51,10 +51,11 @@ inline OFBool HorosDataSetLacksDeclaredPixels(DcmItem *item) {
 
 inline OFBool HorosFindSOPClassAndInstanceInFile(const char *path,
     char *sopClass, size_t classCapacity, char *sopInstance, size_t instanceCapacity,
-    OFBool tolerateSpacePadding = OFFalse) {
+    OFBool tolerateSpacePadding = OFFalse, E_TransferSyntax *transferSyntax = NULL) {
     DcmFileFormat file;
     if (file.loadFileUntilTag(path, EXS_Unknown, EGL_noChange, DCM_MaxReadLength,
                              ERM_autoDetect, DCM_PixelData).bad()) return OFFalse;
+    if (transferSyntax) *transferSyntax = file.getDataset()->getOriginalXfer();
     return HorosFindSOPClassAndInstanceInDataSet(file.getDataset(), sopClass, classCapacity,
                                                sopInstance, instanceCapacity, tolerateSpacePadding);
 }

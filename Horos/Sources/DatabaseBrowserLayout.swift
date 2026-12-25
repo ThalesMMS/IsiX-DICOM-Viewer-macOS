@@ -18,19 +18,69 @@ import IsiXPreferences
 @MainActor
 @objc(HorosDatabaseBrowserLayout)
 public final class DatabaseBrowserLayout: NSObject {
+    /// The view of the toolbar's filters: the pop-ups of the nib's views one
+    /// above the other, of one width, each named by its title for the pointer
+    /// and for assistive applications, as the item's label names neither.
+    static func filtersView(_ filters: [(view: NSView?, title: String)]) -> NSView {
+        let container = NSView()
+        for (view, title) in filters {
+            guard let popup = view?.subviews.first as? NSPopUpButton else { continue }
+            popup.toolTip = title
+            popup.setAccessibilityLabel(title)
+        }
+        let views = filters.compactMap(\.view)
+        layFilters(views)
+        installRows(views, in: container)
+        return container
+    }
+
+    /// One filter alone, for a toolbar item of its own.
     @objc(prepareFilterView:)
     public static func prepareFilterView(_ view: NSView) {
-        guard let popup = view.subviews.first as? NSPopUpButton else { return }
-        popup.controlSize = .regular
-        popup.font = .systemFont(ofSize: NSFont.systemFontSize)
-        popup.translatesAutoresizingMaskIntoConstraints = false
-        // The items of both filters are the ones of the nib, in the language of the application: nothing fills
-        // either menu later, so the widest of them is known here, once the font is the one they are drawn in.
-        let attributes: [NSAttributedString.Key: Any] = [.font: popup.font ?? .systemFont(ofSize: NSFont.systemFontSize)]
-        let titles = popup.itemArray.filter { !$0.isSeparatorItem && !$0.isHidden }.map(\.title)
-        let widths = titles.map { NSAttributedString(string: $0, attributes: attributes).size().width }
-        popup.widthAnchor.constraint(equalToConstant: filterWidth(itemWidths: widths)).isActive = true
-        installStack([popup], in: view)
+        layFilters([view])
+        view.setFrameSize(view.fittingSize)
+    }
+
+    /// The pop-ups of `views` over the whole of each, all as wide as the widest item needs.
+    private static func layFilters(_ views: [NSView]) {
+        var popups: [NSPopUpButton] = [], widths: [CGFloat] = []
+        for view in views {
+            guard let popup = view.subviews.first as? NSPopUpButton, popup.translatesAutoresizingMaskIntoConstraints else { continue }
+            popup.controlSize = .regular
+            popup.font = .systemFont(ofSize: NSFont.systemFontSize)
+            popup.translatesAutoresizingMaskIntoConstraints = false
+            // The items of both filters are the ones of the nib, in the language of the application: nothing fills
+            // either menu later, so the widest of them is known here, once the font is the one they are drawn in.
+            let attributes: [NSAttributedString.Key: Any] = [.font: popup.font ?? .systemFont(ofSize: NSFont.systemFontSize)]
+            widths += popup.itemArray.filter { !$0.isSeparatorItem && !$0.isHidden }
+                .map { NSAttributedString(string: $0.title, attributes: attributes).size().width }
+            NSLayoutConstraint.activate([
+                popup.leadingAnchor.constraint(equalTo: view.leadingAnchor), popup.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                popup.topAnchor.constraint(equalTo: view.topAnchor), popup.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            ])
+            popups.append(popup)
+        }
+        for popup in popups { popup.widthAnchor.constraint(equalToConstant: filterWidth(itemWidths: widths)).isActive = true }
+    }
+
+    /// The height of each of the two rows of the toolbar's filters and search.
+    /// The toolbar grows to the highest of its items and centres the others.
+    static let toolbarRowHeight: CGFloat = 24
+
+    /// `rows` one above the other in `view`, as wide as it, each in the middle
+    /// of a row of the toolbar: the rows of two items are on the same lines.
+    private static func installRows(_ rows: [NSView], in view: NSView) {
+        view.heightAnchor.constraint(equalToConstant: CGFloat(rows.count) * toolbarRowHeight).isActive = true
+        for (index, row) in rows.enumerated() {
+            row.translatesAutoresizingMaskIntoConstraints = false
+            if row.superview !== view { view.addSubview(row) }
+            NSLayoutConstraint.activate([
+                row.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                row.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                row.centerYAnchor.constraint(equalTo: view.topAnchor, constant: (CGFloat(index) + 0.5) * toolbarRowHeight)
+            ])
+        }
+        view.setFrameSize(view.fittingSize)
     }
 
     /// The least width of a filter's pop-up, the one it had whatever its items.
@@ -51,8 +101,9 @@ public final class DatabaseBrowserLayout: NSObject {
 
     @objc(prepareSearchView:)
     public static func prepareSearchView(_ view: NSView) {
-        guard let search = view.subviews.first as? NSSearchField else { return }
-        let controls = view.subviews
+        guard let search = view.subviews.first as? NSSearchField, view.identifier != preparedSearchView else { return }
+        view.identifier = preparedSearchView
+        let options = Array(view.subviews.dropFirst())
         search.controlSize = .regular
         search.font = .systemFont(ofSize: NSFont.systemFontSize)
         search.translatesAutoresizingMaskIntoConstraints = false
@@ -61,36 +112,30 @@ public final class DatabaseBrowserLayout: NSObject {
         // and comes down to the least before any item leaves for the overflow menu. A width the field prefers
         // at a high priority is no range: the least size that satisfies it is the preferred one, so the field
         // kept its 180 points while items left the toolbar.
+        let widest = search.widthAnchor.constraint(lessThanOrEqualToConstant: searchFieldWidths.upperBound)
+        widest.priority = .init(NSLayoutConstraint.Priority.required.rawValue - 1)
         NSLayoutConstraint.activate([
             search.widthAnchor.constraint(greaterThanOrEqualToConstant: searchFieldWidths.lowerBound),
-            search.widthAnchor.constraint(lessThanOrEqualToConstant: searchFieldWidths.upperBound)
+            widest
         ])
-        for case let button as NSButton in controls {
+        for case let button as NSButton in options {
             button.controlSize = .small
             button.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
             button.setContentCompressionResistancePriority(.required, for: .horizontal)
         }
-        // Soundex and the conditional whole-database result button have their own
-        // horizontal space. A toolbar must not compress the old two-row nib layout.
-        installStack(controls, in: view)
+        // Soundex is under the field and as wide. The result button of the whole database shares its row while
+        // there is one, and the field widens with the row when both need more than the field has.
+        let row = NSStackView(views: options)
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.distribution = .fill
+        row.spacing = 8
+        row.detachesHiddenViews = true
+        options.first?.setContentHuggingPriority(.init(1), for: .horizontal)
+        installRows([search, row], in: view)
     }
 
-    private static func installStack(_ controls: [NSView], in view: NSView) {
-        let stack = NSStackView(views: controls)
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 8
-        stack.detachesHiddenViews = true
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: view.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: view.bottomAnchor)
-        ])
-        view.setFrameSize(stack.fittingSize)
-    }
+    private static let preparedSearchView = NSUserInterfaceItemIdentifier("HorosDatabaseSearch")
 
     // MARK: Side columns
 
@@ -163,6 +208,77 @@ public final class DatabaseBrowserLayout: NSObject {
         if let comparative {
             historyWidthStates.setObject(HistoryWidthState(), forKey: comparative)
         }
+    }
+
+    private static let minimumStudyListHeight: CGFloat = 60
+
+    /// The study list above the thumbnails, as the window left it. The nib also
+    /// autosaved this split through AppKit, which restored a list dragged to
+    /// nothing collapsed at every launch, over the controller's frames. A list
+    /// left collapsed, or thinner than a few rows, is shown again.
+    static func restoreStudyList(in split: NSSplitView?) {
+        guard let split else { return }
+        split.autosaveName = nil
+        split.restoreDefault("SplitHorz2")
+        guard split.subviews.count > 1 else { return }
+        let list = split.subviews[0], saved = list.frame.height
+        if list.isHidden || split.isSubviewCollapsed(list) || saved < minimumStudyListHeight {
+            list.isHidden = false
+            layStudyList(in: split, height: saved)
+        }
+        if PreferencesSource.process.preferences[previewsHidden] { hidePreviews(in: split) }
+    }
+
+    /// The study list `height` high and the pane below it with the rest: half
+    /// each when that leaves either too little.
+    private static func layStudyList(in split: NSSplitView, height proposed: CGFloat) {
+        let available = max(0, split.bounds.height - split.dividerThickness)
+        let fits = proposed >= minimumStudyListHeight && proposed <= available - minimumStudyListHeight
+        let height = fits ? proposed : (available / 2).rounded()
+        split.subviews[0].frame = NSRect(x: 0, y: 0, width: split.bounds.width, height: height)
+        split.subviews[1].frame = NSRect(x: 0, y: height + split.dividerThickness, width: split.bounds.width, height: available - height)
+        split.adjustSubviews()
+    }
+
+    // MARK: The pane of the series and the preview
+
+    private static let previewsHidden = PreferenceKey<Bool>("SplitPreviewsHidden")
+    private static let previewsHeight = PreferenceKey<Double>("DatabasePreviewsHeight")
+
+    /// Whether the pane at `index` is in sight: no without the split or the pane.
+    static func isPaneShown(_ index: Int, in split: NSSplitView?) -> Bool {
+        guard let split, split.subviews.indices.contains(index) else { return false }
+        let pane = split.subviews[index]
+        return !pane.isHidden && !split.isSubviewCollapsed(pane)
+    }
+
+    private static func hidePreviews(in split: NSSplitView) {
+        split.subviews[1].isHidden = true
+        split.adjustSubviews()
+        // The line of the divider moves with the layout only: it stayed across the list, where the divider had been.
+        split.needsLayout = true
+    }
+
+    /// Hides the series and the preview under the study list, which takes
+    /// their place, or shows them again as high as they were.
+    static func togglePreviews(in split: NSSplitView?) {
+        guard let split, split.subviews.count > 1 else { return }
+        let previews = split.subviews[1], preferences = PreferencesSource.process.preferences
+        if isPaneShown(1, in: split) {
+            preferences.set(Double(previews.frame.height), for: previewsHeight)
+            hidePreviews(in: split)
+        } else {
+            previews.isHidden = false
+            layStudyList(in: split, height: split.bounds.height - split.dividerThickness - CGFloat(preferences[previewsHeight]))
+        }
+        preferences.set(!isPaneShown(1, in: split), for: previewsHidden)
+    }
+
+    /// The heights and whether the lower pane is hidden, for the next launch.
+    static func saveStudyList(in split: NSSplitView?) {
+        guard let split else { return }
+        split.saveDefault("SplitHorz2")
+        PreferencesSource.process.preferences.set(!isPaneShown(1, in: split), for: previewsHidden)
     }
 
     /// Restore after the generic split frames and visibility flags. Resize
@@ -267,6 +383,8 @@ public final class DatabaseSidebarScrollView: NSScrollView {
         super.tile()
         guard reservesHeader, let table = documentView as? NSTableView,
               let header = table.headerView, header.superview != nil else { return }
+        // A scroller that comes to stay narrows the rows: the column gives its room, or the counts are under it.
+        if table.tableColumns.count == 1, table.frame.width > contentView.frame.width + 0.5 { table.sizeLastColumnToFit() }
         let headerFrame = header.convert(header.bounds, to: self)
         var frame = contentView.frame
         guard frame.intersects(headerFrame) else { return }
@@ -296,11 +414,39 @@ final class DatabaseSidebarHeaderView: NSTableHeaderView {
         header.autoresizingMask = current.autoresizingMask
         header.menu = current.menu
         table.headerView = header
+        // The square over a permanent scroller goes on with the title: it had a colour of its own beside it.
+        table.cornerView = DatabaseSidebarCornerView(frame: NSRect(x: 0, y: 0, width: 16, height: current.frame.height))
         table.allowsColumnResizing = false
         table.allowsColumnReordering = false
         table.allowsColumnSelection = false
         // The single column still follows the pane's width, but not the mouse.
         for column in table.tableColumns { column.resizingMask.remove(.userResizingMask) }
+    }
+
+    /// The background of the title, the same in the square beside it: the one
+    /// AppKit gives a column header is another layer of the scroll view, which
+    /// ends with the columns. A line parts it from the rows.
+    static func drawBackground(in view: NSView) {
+        let bounds = view.bounds
+        NSColor.controlBackgroundColor.setFill()
+        bounds.fill()
+        NSColor.separatorColor.setFill()
+        NSRect(x: bounds.minX, y: bounds.maxY - 1, width: bounds.width, height: 1).fill(using: .sourceOver)
+    }
+
+    /// The title alone. The header drew the divider that ends a column too, a
+    /// line at the edge of the only one there is.
+    override func draw(_ dirtyRect: NSRect) {
+        guard let title = tableView?.tableColumns.first?.headerCell else { return }
+        Self.drawBackground(in: self)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        paragraph.lineBreakMode = .byTruncatingTail
+        let text = NSAttributedString(string: title.stringValue, attributes: [
+            .font: title.font ?? .systemFont(ofSize: NSFont.smallSystemFontSize), .foregroundColor: NSColor.headerTextColor, .paragraphStyle: paragraph])
+        let height = min(bounds.height, text.size().height.rounded(.up))
+        text.draw(with: NSRect(x: bounds.minX + 4, y: bounds.midY - height / 2, width: max(0, bounds.width - 8), height: height),
+                  options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { false }
@@ -316,4 +462,10 @@ final class DatabaseSidebarHeaderView: NSTableHeaderView {
         super.updateTrackingAreas()
         for area in trackingAreas where area.owner === self { removeTrackingArea(area) }
     }
+}
+
+/// The square beside a pane's title, over a scroller that is always shown.
+private final class DatabaseSidebarCornerView: NSView {
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) { DatabaseSidebarHeaderView.drawBackground(in: self) }
 }

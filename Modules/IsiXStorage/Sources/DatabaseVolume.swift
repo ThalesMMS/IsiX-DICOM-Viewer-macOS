@@ -41,11 +41,36 @@ public enum DatabaseVolume {
         return volume
     }
 
-    /// The volume the data folder was moved to (the contents of the documents
-    /// folder's DBFOLDER_LOCATION), when it is on one.
+    /// The folder a database's data was moved to, as the DBFOLDER_LOCATION file
+    /// of its documents folder names it; nil when there is no such file, or a
+    /// blank one. The file is written by hand, with `echo` or an editor, which
+    /// end it with a line break: what surrounds the path is not part of it.
+    public static func dataFolder(ofDatabaseIn documentsFolder: String?) -> String? {
+        guard let file = (documentsFolder as NSString?)?.appendingPathComponent("DBFOLDER_LOCATION"),
+              let path = try? String(contentsOfFile: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+              !path.isEmpty else { return nil }
+        return path
+    }
+
+    /// Whether a folder is there, through its links and aliases.
+    public static func isThere(dataFolder: String) -> Bool {
+        var directory: ObjCBool = false
+        guard let path = (dataFolder as NSString).resolvingSymlinksAndAliases() else { return false }
+        return FileManager.default.fileExists(atPath: path, isDirectory: &directory) && directory.boolValue
+    }
+
+    /// The volume the data folder was moved to (`dataFolder(ofDatabaseIn:)`),
+    /// when it is on one.
     public static func dataVolume(dataFolderLocation: String?) -> String? {
         guard let location = dataFolderLocation, location.hasPrefix("/Volumes/") else { return nil }
         return volume(of: location)
+    }
+
+    /// A missing database folder can be created at open time. A missing
+    /// mount point must never be treated as a folder on the startup disk.
+    public static func isMounted(for path: String) -> Bool {
+        guard let volume = dataVolume(dataFolderLocation: path) else { return true }
+        return FileManager.default.fileExists(atPath: volume)
     }
 
     /// What a launch does while it waits, at each turn of the panel's session.

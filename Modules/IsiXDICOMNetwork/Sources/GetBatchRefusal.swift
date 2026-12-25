@@ -63,6 +63,10 @@ public final class GetBatchRefusal: Sendable {
 
     private let state = Mutex(State())
 
+    /// The credentials the nodes of the batch refused to its WADO-URI
+    /// requests, through the same turns.
+    public let credentials = WADORefusedCredentials()
+
     public init() {}
 
     /// Takes what the association that proposed the form `attempts` is at was

@@ -19,6 +19,18 @@ import QuartzCore
 /// image's samples, a thick slab's other slices).
 @MainActor final class PlanarHostState {
     var renderer: PlanarHostRenderer?
+    /// The renderer of the magnifier, there while it shows: it keeps the texture
+    /// of the image, a copy as large as the image, from one move to the next.
+    var lensRenderer: PlanarHostRenderer?
+
+    /// The magnifier's renderer, made at its first frame. It is let go when the
+    /// magnifier goes and when the view takes another series.
+    func keptLensRenderer() -> PlanarHostRenderer {
+        let renderer = lensRenderer ?? PlanarHostRenderer()
+        lensRenderer = renderer
+        return renderer
+    }
+
     /// Why the view's own draw gave no picture, or nil.
     var fallback: String?
     /// The MPR engine's notice: its plane came from the original renderer.
@@ -113,7 +125,7 @@ extension DCMView {
         let state = planarHostState
         state.scalarSnapshot = nil
         state.renderer?.invalidate()
-        state.renderer = nil
+        (state.renderer, state.lensRenderer) = (nil, nil)
         state.fallback = nil
     }
 
@@ -145,7 +157,8 @@ extension DCMView {
         let snapshot = horosPlanarSnapshot()
         guard snapshot["error"] == nil else {
             horosInvalidatePlanar()
-            planarHostState.fallback = NSLocalizedString("This image cannot be displayed.", comment: "")
+            // An image without pixels says why, when it knows.
+            planarHostState.fallback = curDCM?.missingPixelsReason ?? NSLocalizedString("This image cannot be displayed.", comment: "")
             return nil
         }
         return DocumentPagePolarity.shown(snapshot, inverted: onScreen && curDCM?.showsDocumentPageInverted(in: effectiveAppearance) == true)
@@ -227,8 +240,8 @@ extension DCMView {
         if let fusion = snapshot["fusion"] as? NSDictionary, let fused = blending {
             magnified["fusion"] = lens(fusion, of: fused)
         }
-        // A renderer of its own: the view's keeps the frame it shows.
-        return PlanarHostRenderer().render(snapshot: magnified, session: nil, width: side, height: side, inverted: inverted)
+        // A renderer of its own: the view's keeps the frame it shows. A move of the magnifier uploads no image again.
+        return planarHostState.keptLensRenderer().render(snapshot: magnified, session: nil, width: side, height: side, inverted: inverted)
     }
 }
 

@@ -73,7 +73,17 @@ if failures:
         print(' ', item)
     sys.exit(1)
 
-program = r'''
+swift_header = '''//  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS)
+//
+//  This file is free software: you can redistribute it and/or modify it under the
+//  terms of the GNU Lesser General Public License as published by the Free
+//  Software Foundation, version 3 of the License.
+//
+//  It is distributed in the hope that it will be useful, but WITHOUT ANY
+//  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+//  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
+'''
+program = swift_header + r'''
 import AppKit
 import Foundation
 
@@ -132,6 +142,32 @@ func expectFailure(_ url: URL, contains: [String], file: String) {
 }
 
 let folder = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+func expectBands(_ name: String, _ expected: [UInt8]) {
+    guard case .image(let image) = FinderPreview.load(folder.appendingPathComponent(name + ".dcm")) else {
+        fatalError("Could not render \(name)")
+    }
+    let (width, _, values) = pixels(image)
+    let bands = [4, 12, 20, 28].map { values[8 * width + $0] }
+    precondition(bands == expected, "\(name) rendered \(bands), expected \(expected)")
+}
+expectBands("ct-explicit", [0, 102, 128, 255])
+expectBands("ct-implicit", [0, 102, 128, 255])
+expectBands("signed12", [0, 102, 128, 255])
+expectBands("signed7", [0, 126, 129, 255])
+expectBands("shifted", [0, 85, 170, 255])
+expectBands("linear", [0, 85, 170, 255])
+expectBands("exact", [0, 64, 128, 191])
+expectBands("threshold", [255, 255, 0, 0])
+expectImage(folder.appendingPathComponent("unknown-sequence.dcm"), left: 40, right: 200, file: "unknown-sequence")
+expectImage(folder.appendingPathComponent("unknown-nested.dcm"), left: 40, right: 200, file: "unknown-nested")
+expectBands("unknown-big-endian", [0, 102, 128, 255])
+for name in ["unknown-cut-element", "unknown-cut-sequence"] {
+    expectFailure(folder.appendingPathComponent(name + ".dcm"), contains: [FinderPreview.notDicom], file: name)
+}
+print("PASS: private sequences of unknown VR and undefined length are skipped, truncated ones are refused")
+expectFailure(folder.appendingPathComponent("invalid-bits.dcm"),
+              contains: [FinderPreview.unreadableFile], file: "invalid-bits")
+print("PASS: rescaled CT, signed and shifted samples, LINEAR, LINEAR_EXACT and inverted threshold")
 expectImage(folder.appendingPathComponent("supported-explicit.dcm"), left: 40, right: 200, file: "explicit")
 expectImage(folder.appendingPathComponent("supported-implicit.dcm"), left: 40, right: 200, file: "implicit")
 expectFailure(folder.appendingPathComponent("unsupported-jpegls.dcm"),
@@ -164,22 +200,84 @@ with tempfile.TemporaryDirectory(prefix='horos-finder-preview-') as folder:
         print(compile.stderr)
         raise SystemExit(compile.returncode)
     subprocess.run([str(work / 'test'), str(fixtures)], check=True)
-    controller = r'''
+    controller = swift_header + r'''
 import AppKit
 import Foundation
 import Quartz
+import QuickLookThumbnailing
+
+final class Request: QLFileThumbnailRequest {
+    var file: URL!
+    override var fileURL: URL { file }
+    override var maximumSize: CGSize { CGSize(width: 32, height: 32) }
+}
+
+// Quick Look exposes no drawing accessor on a reply. Capture the public
+// factory's block in this test process and run it on a grayscale bitmap.
+extension QLThumbnailReply {
+    static var bands = [UInt8]()
+    @objc class func inspect(_ size: CGSize, drawing: @escaping @convention(block) () -> Bool) -> QLThumbnailReply {
+        let context = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 32,
+                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)!
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        precondition(drawing())
+        NSGraphicsContext.restoreGraphicsState()
+        let bytes = context.data!.assumingMemoryBound(to: UInt8.self)
+        bands = [4, 12, 20, 28].map { bytes[$0 + 32 * 8] }
+        return inspect(size, drawing: drawing)
+    }
+}
 
 @main
 struct PreviewControllerCheck {
     static func main() {
-        _ = NSApplication.shared
         let folder = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let bounds = CGSize(width: 128, height: 128)
+        precondition(ThumbnailProvider.fittedSize(CGSize(width: 800, height: 600), in: bounds) == CGSize(width: 128, height: 96))
+        precondition(ThumbnailProvider.fittedSize(CGSize(width: 600, height: 800), in: bounds) == CGSize(width: 96, height: 128))
+        precondition(ThumbnailProvider.fittedSize(CGSize(width: 800, height: 800), in: bounds) == bounds)
+        let original = class_getClassMethod(QLThumbnailReply.self,
+            NSSelectorFromString("replyWithContextSize:currentContextDrawingBlock:"))!
+        let inspector = class_getClassMethod(QLThumbnailReply.self, #selector(QLThumbnailReply.inspect(_:drawing:)))!
+        method_exchangeImplementations(original, inspector)
+        defer { method_exchangeImplementations(original, inspector) }
+        for name in ["ct-explicit.dcm", "ct-implicit.dcm", "unknown-big-endian.dcm"] {
+            let request = Request()
+            request.file = folder.appendingPathComponent(name)
+            let controller = PreviewViewController()
+            wait(controller, request.file)
+            let picture = controller.view.subviews.compactMap { $0 as? NSImageView }.first!.image!
+            let rep = NSBitmapImageRep(data: picture.tiffRepresentation!)!
+            let preview = [4, 12, 20, 28].map { x -> UInt8 in
+                var pixel = [Int](repeating: 0, count: 5)
+                rep.getPixel(&pixel, atX: x, y: 8)
+                return UInt8(pixel[0])
+            }
+            precondition(preview == [0, 102, 128, 255], "\(name) preview \(preview)")
+            QLThumbnailReply.bands = []
+            var replied = false
+            ThumbnailProvider().provideThumbnail(for: request) { reply, error in
+                replied = reply != nil && error == nil
+            }
+            precondition(replied && QLThumbnailReply.bands == preview,
+                         "\(name) thumbnail \(QLThumbnailReply.bands)")
+            print("PASS: \(name) preview and thumbnail \(preview)")
+        }
         let supported = PreviewViewController()
         wait(supported, folder.appendingPathComponent("supported-explicit.dcm"))
         let image = supported.view.subviews.compactMap { $0 as? NSImageView }.first
         if image?.image == nil || image?.isHidden == true {
             fputs("FAIL: supported fixture did not appear in the preview view\n", stderr)
             exit(1)
+        }
+        for name in ["unknown-sequence.dcm", "unknown-nested.dcm"] {
+            let request = Request()
+            request.file = folder.appendingPathComponent(name)
+            QLThumbnailReply.bands = []
+            ThumbnailProvider().provideThumbnail(for: request) { _, _ in }
+            precondition(QLThumbnailReply.bands == [40, 40, 200, 200],
+                         "\(name) thumbnail \(QLThumbnailReply.bands)")
         }
         let unsupported = PreviewViewController()
         wait(unsupported, folder.appendingPathComponent("unsupported-jpegls.dcm"))
@@ -208,13 +306,8 @@ struct PreviewControllerCheck {
     subprocess.run(['xcrun', 'swiftc',
                     str(preview / 'FinderPreview.swift'),
                     str(preview / 'PreviewViewController.swift'),
+                    str(preview / 'ThumbnailProvider.swift'),
                     str(work / 'controller.swift'),
-                    '-framework', 'AppKit', '-framework', 'Quartz',
+                    '-framework', 'AppKit', '-framework', 'Quartz', '-framework', 'QuickLookThumbnailing',
                     '-o', str(work / 'controller')], check=True)
     subprocess.run([str(work / 'controller'), str(fixtures)], check=True)
-    subprocess.run(['xcrun', 'swiftc', '-parse-as-library',
-                    str(preview / 'FinderPreview.swift'),
-                    str(preview / 'ThumbnailProvider.swift'),
-                    '-framework', 'AppKit', '-framework', 'QuickLookThumbnailing',
-                    '-emit-library', '-module-name', 'HorosFinderThumbnail',
-                    '-o', str(work / 'libThumbnail.dylib')], check=True)

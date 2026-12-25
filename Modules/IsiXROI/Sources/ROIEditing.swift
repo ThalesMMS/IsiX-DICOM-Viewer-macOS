@@ -45,12 +45,51 @@ import Foundation
 /// copied ROIs, and where a contour's points fall in the plane of an image.
 public enum ROIEditing {
 
-    /// The shape of a ROI read from an XML file, from its number of points: a
-    /// point for one, a length for two, a closed polygon otherwise.
+    /// The keys of an entry of an XML file that say what its points are: the
+    /// kind of ROI, by its name in the JSON interchange format, and whether
+    /// its outline is smoothed.
+    public static let xmlTypeKey = "Type", xmlSmoothedKey = "Smoothed"
+
+    /// The shape of a ROI read from an XML file.
     public enum XMLShape: Sendable, Equatable {
         case point, length, polygon
+        /// By its frame.
+        case rectangle(CGRect)
+        /// By its centre and its half sides, the frame an oval ROI keeps.
+        case oval(CGRect)
+        /// Another kind of ROI, by its name, with the points as they are.
+        case kind(String)
     }
 
+    /// The kinds read with their points as they are, and how many each has;
+    /// nil for any number.
+    private static let xmlKinds: [String: Int?] = ["openPolygon": nil, "closedPolygon": nil, "pencil": nil, "angle": 3, "arrow": 2,
+                                                   "axis": 4, "dynamicAngle": 4, "tagt": 6]
+
+    /// The shape of a ROI of an XML file, from the `type` it gives and its
+    /// points. A file without the type, written before it was given, is told
+    /// by the points: the four corners of an upright rectangle, in the order a
+    /// rectangle ROI gives them, are one, and the rest goes by their number.
+    /// So does a type that has no shape of its own in the file (a brush, by
+    /// its contour) or another number of points.
+    public static func xmlShape(type: String?, points: [CGPoint]) -> XMLShape {
+        let byCount = xmlShape(pointCount: points.count)
+        guard let first = points.first else { return byCount }
+        let frame = points.dropFirst().reduce(CGRect(origin: first, size: .zero)) { $0.union(CGRect(origin: $1, size: .zero)) }
+        switch type {
+        case nil:
+            let isRectangle = frame.width > 0 && frame.height > 0 && points == ROIPlanarGeometry.outline(ofRectangle: frame)
+            return isRectangle ? .rectangle(frame) : byCount
+        case "rectangle": return .rectangle(frame)
+        case "oval": return .oval(CGRect(x: frame.midX, y: frame.midY, width: frame.width / 2, height: frame.height / 2))
+        case let type?:
+            guard let count = xmlKinds[type], points.count == count ?? points.count else { return byCount }
+            return .kind(type)
+        }
+    }
+
+    /// The shape of points that come without a type, from their number: a
+    /// point for one, a length for two, a closed polygon otherwise.
     public static func xmlShape(pointCount: Int) -> XMLShape {
         switch pointCount {
         case 1: return .point

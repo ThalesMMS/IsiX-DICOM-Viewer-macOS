@@ -29,13 +29,16 @@ enum MaskSegmentationStorageError: Error, Equatable {
     case notSegmentation(String)
     /// The frames do not have the images' size, or lie on none of them.
     case dimensionMismatch(String)
-    /// A segmentation type no layer can hold.
+    /// A segmentation type no layer can hold, or a compression the library does not decode.
     case unsupported(String)
+    /// The stored frames, or one of them, cannot be decoded.
+    case damaged(String)
     case cancelled
 
     var message: String {
         switch self {
-        case .nothingToWrite(let text), .notSegmentation(let text), .dimensionMismatch(let text), .unsupported(let text):
+        case .nothingToWrite(let text), .notSegmentation(let text), .dimensionMismatch(let text), .unsupported(let text),
+             .damaged(let text):
             return text
         case .cancelled:
             return "Cancelled."
@@ -58,6 +61,9 @@ struct MaskSegmentationSource: Sendable {
     var frameOfReferenceUID: String?
     /// One for each slice of the layer, in order.
     var slices: [MaskSourceSlice]
+    /// Images of the series, which the object cites when its slices name none:
+    /// an object that cites no image does not say which series it is of.
+    var seriesInstances: [String] = []
     var sopClassUID: String?
     var columnSpacing: Double?
     var rowSpacing: Double?
@@ -72,9 +78,14 @@ struct MaskSegmentationWriteOptions: Sendable {
     var seriesDescription = ""
     var algorithmName: String?
     var algorithmVersion: String?
+    /// What made each label, by its value, as the segmentation the layer comes
+    /// from says; for the labels neither a review nor `algorithmName` tells of.
+    var origins = [Int:MaskSegmentAlgorithm]()
     var seriesNumber = 1
     var manufacturer = ""
     var softwareVersions = ""
+    var trackingUIDs = [Int:String]()
+    var review: AnatomyReviewRecord?
 }
 
 /// A Part 10 segmentation object ready to be put in the database.
@@ -83,6 +94,8 @@ struct MaskSegmentationFile: Sendable {
     let seriesInstanceUID: String
     let sopInstanceUID: String
     let sopClassUID: String
+    let trackingUIDs: [Int:String]
+    let algorithms: [Int:MaskSegmentAlgorithm]
 }
 
 /// What the header of a segmentation object says, without its pixels.
@@ -93,6 +106,19 @@ struct MaskSegmentationHeader: Sendable, Equatable {
     let segmentCount: Int
     let referencedSeries: Set<String>
     let referencedInstances: Set<String>
+    let frameOfReferenceUID: String?
+
+    /// Whether the object, one of the series' study, is of the series `uid`
+    /// or of images of it. An object that cites nothing, as earlier versions
+    /// wrote a mask from a resliced stack, may be of any series in its frame
+    /// of reference: the positions of its frames decide when it is read.
+    func derives(fromSeries uid: String, instances: Set<String>, frameOfReferenceUID frame: () -> String?) -> Bool {
+        if referencedSeries.isEmpty, referencedInstances.isEmpty {
+            guard let own = frameOfReferenceUID, !own.isEmpty else { return false }
+            return own == frame()
+        }
+        return referencedSeries.contains(uid) || !referencedInstances.isDisjoint(with: instances)
+    }
 }
 
 /// One layer read back from a segmentation object.
@@ -100,6 +126,10 @@ struct MaskSegmentationLayer: Sendable {
     let name: String
     let labels: [MaskLabel]
     let volume: MaskLabelVolume
+    var trackingUIDs = [Int:String]()
+    var algorithms = [Int:MaskSegmentAlgorithm]()
+    var instanceUID: String?
+    var review: AnatomyReviewRecord?
 }
 
 enum MaskSegmentationStorage {
@@ -149,9 +179,12 @@ enum MaskSegmentationStorage {
                                       propertyCategory: concept(MaskSegmentCodes.backgroundCategory),
                                       propertyType: concept(MaskSegmentCodes.backgroundType))
         let segments = [background] + plans.map { segment($0, options: options) }
-        let instances = source.slices.compactMap { slice in
-            slice.sopInstanceUID.map { DicomSourceImageReference(referencedSOPClassUID: source.sopClassUID,
-                                                                 referencedSOPInstanceUID: $0) }
+        if options.review != nil, segments.dropFirst().contains(where: { $0.description == nil }) {
+            throw MaskSegmentationStorageError.unsupported("The review has incomplete segment references.")
+        }
+        let named = source.slices.compactMap(\.sopInstanceUID)
+        let instances = (named.isEmpty ? source.seriesInstances : named).map {
+            DicomSourceImageReference(referencedSOPClassUID: source.sopClassUID, referencedSOPInstanceUID: $0)
         }
         let labelMap = DicomSegmentation(
             frameOfReferenceUID: source.frameOfReferenceUID, segmentationType: .labelmap,
@@ -183,8 +216,8 @@ enum MaskSegmentationStorage {
             sopClassUID = DicomSegmentationBuilder.labelMapSegmentationStorageSOPClassUID
         }
         // Study attributes the build options do not carry. Without them the
-        // object, once imported, leaves its study with an empty description.
-        for (tag, vr) in [(0x0008_1030, DicomVR.LO), (0x0008_0080, DicomVR.LO), (0x0010_1010, DicomVR.AS)]
+        // object says less of its study than the images it was made of.
+        for (tag, vr) in [(0x0008_1030, DicomVR.LO), (0x0008_0080, DicomVR.LO), (0x0008_1050, DicomVR.PN), (0x0010_1010, DicomVR.AS)]
         where dataSet[tag] == nil {
             let text = studyValue(header, tag)
             if !text.isEmpty { dataSet.set(DicomDataElement(tag: tag, vr: vr, value: .strings([text]))) }
@@ -195,24 +228,51 @@ enum MaskSegmentationStorage {
             transferSyntax: syntax, mediaStorageSOPClassUID: sopClassUID, mediaStorageSOPInstanceUID: instanceUID))
         if isCancelled() { throw MaskSegmentationStorageError.cancelled }
         report(0.9)
+        let byNumber = Dictionary(grouping: segments.dropFirst(), by: \.number)
         return MaskSegmentationFile(data: data, seriesInstanceUID: seriesUID, sopInstanceUID: instanceUID,
-                                    sopClassUID: sopClassUID)
+                                    sopClassUID: sopClassUID,
+                                    trackingUIDs: byNumber.compactMapValues { $0.first?.trackingUID },
+                                    algorithms: byNumber.compactMapValues(algorithm))
+    }
+
+    private static func algorithm(_ entries: [DicomSegment]) -> MaskSegmentAlgorithm? {
+        guard entries.count == 1, let item = entries.first, let name = item.algorithmName else { return nil }
+        if item.algorithmType == "SEMIAUTOMATIC", name == AnatomyReviewRecord.algorithm.name,
+           item.description != nil { return AnatomyReviewRecord.algorithm }
+        return MaskSegmentAlgorithm(name: name, version: item.algorithmIdentification?.version,
+                                    kind: item.algorithmType.flatMap(MaskSegmentAlgorithm.Kind.init),
+                                    family: item.algorithmIdentification.map { concept($0.family) })
+    }
+
+    /// What made the label `value`: the algorithm the caller names, or the one
+    /// the label comes from. The name of a review without the review, as when
+    /// its mask was edited, says nothing.
+    private static func algorithm(of value: Int, options: MaskSegmentationWriteOptions) -> MaskSegmentAlgorithm? {
+        if let name = options.algorithmName, !name.isEmpty {
+            return MaskSegmentAlgorithm(name: name, version: options.algorithmVersion, kind: .automatic)
+        }
+        return options.origins[value].flatMap { $0.isAnatomyReview ? nil : $0 }
     }
 
     private static func segment(_ plan: MaskSegmentPlan, options: MaskSegmentationWriteOptions) -> DicomSegment {
         let name = String(plan.label.name.prefix(labelLength))
-        let algorithm = options.algorithmName.flatMap { $0.isEmpty ? nil : String($0.prefix(labelLength)) }
-        let identification = algorithm.flatMap { algorithmName in
-            options.algorithmVersion.flatMap { version in
+        let review = options.review
+        let algorithm = review == nil ? algorithm(of: plan.number, options: options) : AnatomyReviewRecord.algorithm
+        let algorithmName = algorithm.map { String($0.name.prefix(labelLength)) }
+        let identification = review == nil ? algorithmName.flatMap { algorithmName in
+            algorithm?.version.flatMap { version in
                 version.isEmpty ? nil : DicomSegmentAlgorithmIdentification(
                     name: algorithmName, version: String(version.prefix(labelLength)),
-                    family: concept(MaskSegmentCodes.artificialIntelligence))
+                    family: concept(algorithm?.family ?? MaskSegmentCodes.artificialIntelligence))
             }
-        }
+        } : nil
         return DicomSegment(number: plan.number, label: name.isEmpty ? "Segment \(plan.number)" : name,
-                            algorithmType: algorithm == nil ? "MANUAL" : "AUTOMATIC", algorithmName: algorithm,
+                            description: review?.description(label: plan.number),
+                            algorithmType: algorithm.map { ($0.kind ?? .automatic).rawValue } ?? "MANUAL",
+                            algorithmName: algorithmName,
                             propertyCategory: concept(plan.category), propertyType: concept(plan.type),
-                            trackingID: name.isEmpty ? nil : name, trackingUID: DicomDataSetWriter.makeUID(),
+                            trackingID: name.isEmpty ? nil : name,
+                            trackingUID: options.trackingUIDs[plan.number] ?? DicomDataSetWriter.makeUID(),
                             recommendedDisplayCIELabValue: plan.cielab, algorithmIdentification: identification)
     }
 
@@ -271,7 +331,7 @@ enum MaskSegmentationStorage {
     }
 
     /// The data set of a Part 10 file up to the Frame of Reference UID.
-    private static func studyHeader(_ url: URL) -> DicomDataSet? {
+    static func studyHeader(_ url: URL) -> DicomDataSet? {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
               let meta = try? DicomPart10FileMetaParser.parse(data),
               let syntax = DicomTransferSyntax(uid: meta.transferSyntaxUID ?? DicomTransferSyntax.explicitVRLittleEndian.rawValue)
@@ -281,6 +341,11 @@ enum MaskSegmentationStorage {
     }
 
     // MARK: reading
+
+    /// The Frame of Reference UID an image file gives its series.
+    static func frameOfReferenceUID(of url: URL) -> String? {
+        studyHeader(url)?.string(for: 0x0020_0052)?.trimmingCharacters(in: CharacterSet(charactersIn: " \0"))
+    }
 
     /// What the header of `url` says; nil when it is not a segmentation object.
     static func header(of url: URL) -> MaskSegmentationHeader? {
@@ -301,7 +366,7 @@ enum MaskSegmentationStorage {
             instances.formUnion((frame.geometry?.sourceImageReferences ?? []).compactMap(\.referencedSOPInstanceUID))
         }
         return MaskSegmentationHeader(kind: kind, segmentCount: segments.count, referencedSeries: series,
-                                      referencedInstances: instances)
+                                      referencedInstances: instances, frameOfReferenceUID: description.frameOfReferenceUID)
     }
 
     private static func isBackground(_ segment: DicomSegment) -> Bool {
@@ -312,12 +377,17 @@ enum MaskSegmentationStorage {
     /// The objects in `files` as layers on `slices`, images of `columns` by
     /// `rows`: a label map gives one layer, BINARY and FRACTIONAL objects as
     /// many as their overlapping segments need, `maximumLayers` in all.
+    /// `undeclared` counts the segments that have voxels and no name in their
+    /// object: the layers call each one "Segment" and its number.
     static func read(files: [URL], name: String, columns: Int, rows: Int, slices: [MaskSourceSlice],
+                     allowsUnknownInstances: Bool = true,
                      maximumLayers: Int = MaskLayerStore.maximumLayers, isCancelled: () -> Bool = { false },
-                     report: (Double) -> Void = { _ in }) throws -> (layers: [MaskSegmentationLayer], overlapped: Bool) {
-        let matcher = MaskSliceMatcher(slices: slices)
+                     report: (Double) -> Void = { _ in }) throws
+        -> (layers: [MaskSegmentationLayer], overlapped: Bool, undeclared: Int) {
+        let matcher = MaskSliceMatcher(slices: slices, allowsUnknownInstances: allowsUnknownInstances)
         var layers: [MaskSegmentationLayer] = []
         var overlapped = false
+        var undeclaredCount = 0
         for (fileIndex, file) in files.enumerated() {
             guard layers.count < maximumLayers else { overlapped = true; break }
             let segmentation: DicomSegmentation
@@ -340,40 +410,68 @@ enum MaskSegmentationStorage {
                 throw MaskSegmentationStorageError.notSegmentation("\(file.lastPathComponent) cannot be read: \(error.localizedDescription)")
             }
             if isCancelled() { throw MaskSegmentationStorageError.cancelled }
+            if let refusal = refusal(of: segmentation) { throw refusal }
             guard segmentation.rows == rows, segmentation.columns == columns else {
                 throw MaskSegmentationStorageError.dimensionMismatch(
                     "The segmentation's frames are \(segmentation.columns) x \(segmentation.rows); the images are \(columns) x \(rows).")
             }
             var placed: [(frame: DicomSegmentationFrame, slice: Int)] = []
-            for frame in segmentation.frames {
-                guard let slice = matcher.slice(of: place(of: frame)) else {
+            let slicesOfFrames = matcher.slices(of: segmentation.frames.map {
+                place(of: $0, frameOfReferenceUID: segmentation.frameOfReferenceUID)
+            })
+            for (frame, slice) in zip(segmentation.frames, slicesOfFrames) {
+                guard let slice else {
                     throw MaskSegmentationStorageError.dimensionMismatch(
                         "Frame \(frame.index + 1) of the segmentation lies on no image of the series: it was made on another grid.")
                 }
                 placed.append((frame, slice))
             }
-            let descriptions = Dictionary(segmentation.segments.map { segment in
+            var descriptions = Dictionary(segmentation.segments.map { segment in
                 (segment.number, MaskSegmentDescription(
                     number: segment.number, name: segment.label, cielab: segment.recommendedDisplayCIELabValue,
                     category: segment.propertyCategory.map(concept), type: segment.propertyType.map(concept)))
             }, uniquingKeysWith: { first, _ in first })
-            let largest = segmentation.segments.map(\.number).max() ?? 0
+            // The file does not have to be right: a number its frames hold and
+            // its segments do not declare still needs labels wide enough for
+            // it, and a name, or its voxels are lost or are another segment's.
+            let background = segmentation.backgroundSegmentNumber ?? segmentation.pixelPaddingValue.map(Int.init)
+            let undeclared = numbers(in: segmentation, background: background).subtracting(descriptions.keys)
+            for number in undeclared {
+                descriptions[number] = MaskSegmentDescription(number: number, name: "", cielab: [], category: nil, type: nil)
+            }
+            undeclaredCount += undeclared.count
+            let largest = descriptions.keys.max() ?? 0
+            let byNumber = Dictionary(grouping: segmentation.segments, by: \.number)
+            let algorithms = byNumber.compactMapValues(algorithm)
+            let tracking = byNumber.compactMapValues {
+                $0.count == 1 ? $0[0].trackingUID : nil
+            }
+            let annotations = byNumber.compactMapValues { segments -> String? in
+                guard let first = segments.first, first.algorithmType == "SEMIAUTOMATIC",
+                      algorithms[first.number] == AnatomyReviewRecord.algorithm,
+                      tracking[first.number] != nil else { return nil }
+                return first.description
+            }
+            func layer(_ name: String, _ labels: [MaskLabel], _ volume: MaskLabelVolume) -> MaskSegmentationLayer {
+                let review = AnatomyReviewRecord.restored(descriptions: annotations, volume: volume, labels: labels)
+                return MaskSegmentationLayer(name: name, labels: labels, volume: volume, trackingUIDs: tracking,
+                                             algorithms: algorithms, instanceUID: segmentation.sopInstanceUID, review: review)
+            }
             let title = name.isEmpty ? (segmentation.contentLabel ?? "Segmentation") : name
 
             switch segmentation.segmentationType {
             case .labelmap:
-                let background = segmentation.backgroundSegmentNumber ?? segmentation.pixelPaddingValue.map(Int.init)
                 var assembly = MaskLabelMapAssembly(columns: columns, rows: rows, slices: slices.count, largestNumber: largest)
                 for (frame, slice) in placed {
                     guard case .labelmap(let plane) = frame.pixelData else { continue }
                     switch plane {
-                    case .uint8(let values): assembly.place(.uint8(values), slice: slice, background: background)
-                    case .uint16(let values): assembly.place(.uint16(values), slice: slice, background: background)
+                    case .uint8(let values): try assembly.place(.uint8(values), slice: slice, background: background)
+                    case .uint16(let values): try assembly.place(.uint16(values), slice: slice, background: background)
                     }
                 }
                 let labels = descriptions.values.filter { $0.number != background && $0.number > 0 }
                     .sorted { $0.number < $1.number }.map(\.label)
-                layers.append(MaskSegmentationLayer(name: title, labels: labels, volume: try assembly.volume()))
+                layers.append(layer(title, labels, try assembly.volume()))
             case .binary, .fractional:
                 let threshold = segmentation.segmentationType == .binary
                     ? UInt8(1) : MaskSegmentLayering.fractionalThreshold(maximum: segmentation.maximumFractionalValue)
@@ -387,21 +485,61 @@ enum MaskSegmentationStorage {
                         default: return nil
                         }
                     }
-                    layering.place(segment: number, frames: frames, threshold: threshold)
+                    try layering.place(segment: number, frames: frames, threshold: threshold)
                     if isCancelled() { throw MaskSegmentationStorageError.cancelled }
                 }
                 overlapped = overlapped || layering.overlapped
                 for (index, made) in try layering.volumes().enumerated() {
                     let labels = made.values.compactMap { descriptions[$0]?.label }
-                    layers.append(MaskSegmentationLayer(name: index == 0 ? title : "\(title) \(index + 1)",
-                                                        labels: labels, volume: made.volume))
+                    layers.append(layer(index == 0 ? title : "\(title) \(index + 1)", labels, made.volume))
                 }
             case .unknown:
                 throw MaskSegmentationStorageError.unsupported("The segmentation does not say its type.")
             }
             report(Double(fileIndex + 1) / Double(files.count))
         }
-        return (Array(layers.prefix(maximumLayers)), overlapped)
+        return (Array(layers.prefix(maximumLayers)), overlapped, undeclaredCount)
+    }
+
+    /// The segment numbers the frames of `segmentation` hold: those its BINARY
+    /// and FRACTIONAL frames are of, and the values of its label planes
+    /// without `background`. A plane whose values are all declared, which the
+    /// library has checked, is not looked at again.
+    private static func numbers(in segmentation: DicomSegmentation, background: Int?) -> Set<Int> {
+        guard segmentation.segmentationType == .labelmap else {
+            return Set(segmentation.frames.map(\.segmentNumber).filter { $0 > 0 })
+        }
+        let unknown = Set(segmentation.diagnostics.filter { $0.code == .labelmapValueWithoutSegment }.compactMap(\.frameIndex))
+        var counts = [Int](repeating: 0, count: 1 << 16)
+        for frame in segmentation.frames where unknown.contains(frame.index) {
+            frame.pixelData.labelmapPlane?.accumulateHistogram(into: &counts)
+        }
+        return Set(counts.indices.filter { counts[$0] > 0 && $0 > 0 && $0 != background })
+    }
+
+    /// Why the frames of `segmentation` are not there. The library gives an
+    /// object whose frames it does not decode its segments, no frame and a
+    /// diagnostic: taken as it is, it would look like a segmentation in which
+    /// nothing was marked. The diagnostics of the objects it does read, such
+    /// as a segment that no frame has, refuse nothing.
+    private static func refusal(of segmentation: DicomSegmentation) -> MaskSegmentationStorageError? {
+        for diagnostic in segmentation.diagnostics {
+            switch diagnostic.code {
+            case .unsupportedTransferSyntax:
+                let uid = diagnostic.transferSyntaxUID ?? ""
+                let name = DicomTransferSyntax(uid: uid)?.registryEntry.name ?? uid
+                return .unsupported(String(format: NSLocalizedString("The segmentation is stored in a compression that is not supported here: %@.", comment: "Reading a DICOM segmentation; %@ is the name of the compression, such as JPEG 2000"), name))
+            case .compressedFrameDecodeFailed, .invalidBinaryRLE:
+                guard let index = diagnostic.frameIndex else { return .damaged(unreadableFrames) }
+                return .damaged(String(format: NSLocalizedString("Frame %ld of the segmentation is damaged and cannot be read.", comment: "Reading a DICOM segmentation; %ld is the number of the frame, from 1"), index + 1))
+            default: continue
+            }
+        }
+        return segmentation.frames.isEmpty ? .damaged(unreadableFrames) : nil
+    }
+
+    private static var unreadableFrames: String {
+        NSLocalizedString("The frames of the segmentation are damaged and cannot be read.", comment: "Reading a DICOM segmentation")
     }
 
     /// The part of a file's share of the progress that its read fills; the
@@ -422,7 +560,7 @@ enum MaskSegmentationStorage {
         }
     }
 
-    private static func place(of frame: DicomSegmentationFrame) -> MaskFramePlace {
+    private static func place(of frame: DicomSegmentationFrame, frameOfReferenceUID: String?) -> MaskFramePlace {
         let references = (frame.sourceImageReferences + (frame.geometry?.sourceImageReferences ?? [])).compactMap { reference in
             reference.referencedSOPInstanceUID.map {
                 MaskFramePlace.Reference(sopInstanceUID: $0, frameNumbers: reference.referencedFrameNumbers)
@@ -431,7 +569,8 @@ enum MaskSegmentationStorage {
         let orientation = frame.geometry?.imageOrientationPatient.map { o in
             [o.row.x, o.row.y, o.row.z, o.column.x, o.column.y, o.column.z]
         }
-        return MaskFramePlace(references: references, origin: frame.geometry?.imagePositionPatient, orientation: orientation)
+        return MaskFramePlace(references: references, origin: frame.geometry?.imagePositionPatient, orientation: orientation,
+                              pixelSpacing: frame.geometry?.pixelMeasures?.pixelSpacing, frameOfReferenceUID: frameOfReferenceUID)
     }
 
     private static func concept(_ code: DicomCodedConcept) -> MaskCodedConcept {

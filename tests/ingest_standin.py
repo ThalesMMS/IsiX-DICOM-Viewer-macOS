@@ -16,6 +16,7 @@ import IsiXContracts
 struct DatabaseIngest {
     static let process = DatabaseIngest()
     func admissionFolder() -> IngestFolder { IngestFolder(path: DicomDatabase.activeLocal()?.incomingDirPath() ?? "") }
+    func admissionFolder(of database: DicomDatabase?) -> IngestFolder { IngestFolder(path: database?.incomingDirPath() ?? "") }
     func publish(fileAt path: String, named name: String, into folder: IngestFolder, preset: IngestPreset) -> IngestPublication {
         let failed = rename(path, folder.path(named: name)) != 0
         return IngestPublication(errorNumber: failed ? errno : 0, folder: folder)
@@ -24,6 +25,7 @@ struct DatabaseIngest {
         publish(fileAt: draft.path, named: draft.name, into: draft.folder, preset: preset)
     }
     func discard(_ draft: IngestDraft) { try? FileManager.default.removeItem(atPath: draft.path) }
-    func requestImport() { DicomDatabase.activeLocal()?.initiateImportFilesFromIncomingDirUnlessAlreadyImporting() }
+    func requestImport() { requestImport(of: DicomDatabase.activeLocal()) }
+    func requestImport(of database: DicomDatabase?) { database?.initiateImportFilesFromIncomingDirUnlessAlreadyImporting() }
 }
 '''

@@ -103,11 +103,11 @@ private let wadoTemporaryFileNumber = Mutex<Int>(1)
 
     // MARK: Archives
 
-    /// Expands a ZIP archive into the import folder of the database shown
-    /// now, captured before the browser can switch databases. The Activity
-    /// task owns the extraction and publishes only a complete folder.
-    func expandIntoIncomingFolder(_ archive: String) {
-        guard let database = browser.database else { return }
+    /// Expands a ZIP archive into the import folder of `database`, or of the
+    /// one that takes what is opened now (ImportDestinationChoice), captured before the browser can switch databases. The
+    /// Activity task owns the extraction and publishes only a complete folder.
+    func expandIntoIncomingFolder(_ archive: String, of database: DicomDatabase? = nil) {
+        guard let database = database ?? ImportDestinationChoice.database(shown: browser.database) else { return }
         let expansion = ArchiveExpansion(archive: archive, database: database)
         ActivityThread.startListed(name: NSLocalizedString("Uncompressing...", comment: ""), configure: { thread in
             thread.status = (archive as NSString).lastPathComponent
@@ -137,10 +137,12 @@ private let wadoTemporaryFileNumber = Mutex<Int>(1)
             var status: Int32 = -1
             var expanded = ArchiveImport.unzip(archive, password: nil, into: staging, showingProgress: false, status: &status)
             var requiresPassword = ArchivePasswordRule.needsPassword(afterStatus: status)
+            var lastPassword: String?
             while !expanded && !thread.isCancelled && requiresPassword {
                 guard let password = password(forArchive: archive), !thread.isCancelled else { return }
                 expanded = ArchiveImport.unzip(archive, password: password, into: staging, showingProgress: false, status: &status)
-                requiresPassword = ArchivePasswordRule.needsPasswordAgain(afterStatus: status)
+                requiresPassword = ArchivePasswordRule.needsPasswordAgain(afterStatus: status, repeated: password == lastPassword)
+                lastPassword = password
             }
             if thread.isCancelled { return }
             if !expanded {
@@ -148,9 +150,20 @@ private let wadoTemporaryFileNumber = Mutex<Int>(1)
                 return
             }
             let destination = folder.path(named: "unzip-" + UUID().uuidString)
+            // The archive is the only other copy of what the import refuses and
+            // deletes, so what becomes of it waits for the last of its files.
+            // Followed from before a scan can find the folder.
+            let contents = ImportedArchiveTracker.contents(of: staging)
+            let followed = ImportedArchiveTracker.shared.follow(contents, in: destination) { outcome in
+                self.settle(archive, outcome: outcome)
+            }
+            if !followed {
+                NSLog("---- import: %@ holds no file to import; the ZIP file is kept", (archive as NSString).lastPathComponent)
+            }
             do {
                 try files.moveItem(atPath: staging, toPath: destination)
             } catch {
+                ImportedArchiveTracker.shared.forget(contents, in: destination)
                 NSLog("---- import: archive could not be handed to the import folder (%@)", error.localizedDescription)
                 showImportError(archive, reason: error.localizedDescription)
                 return
@@ -158,8 +171,6 @@ private let wadoTemporaryFileNumber = Mutex<Int>(1)
             // The archives the import folder finds in it draw from this import's budget.
             ArchiveExpansionRegistry.shared.folder(staging, movedTo: destination)
             DatabaseIngest.process.requestImport(of: database)
-            // Without a browser window the offer is a modal, which must not run inside the main queue.
-            onMainRunLoop { ArchiveImport.offerToDelete(archive, in: self.browser.window, preferences: self.preferences) }
         }) {
             BrowserObjC.log(exception, stack: true, "-[BrowserController expandArchiveThread:]")
             showImportError(archive, reason: nil)
@@ -167,6 +178,22 @@ private let wadoTemporaryFileNumber = Mutex<Int>(1)
         // A successful move took the folder; only unpublished staging is ours.
         if files.fileExists(atPath: staging) {
             try? files.removeItem(atPath: staging)
+        }
+    }
+
+    /// The import is done with every file of the archive: offers to delete it
+    /// when the database took them all, else keeps it, whatever the answer the
+    /// preferences remember, and names the files that are only in it.
+    nonisolated private func settle(_ archive: String, outcome: ImportedArchiveOutcome) {
+        NSLog("---- import: %@: %ld file(s) imported, %ld not imported", (archive as NSString).lastPathComponent,
+              outcome.accepted, outcome.refused.count)
+        // Without a browser window these are modals, which must not run inside the main queue.
+        onMainRunLoop {
+            if outcome.isWhole {
+                ArchiveImport.offerToDelete(archive, in: self.browser.window, preferences: self.preferences, imported: true)
+            } else if !outcome.refused.isEmpty {
+                ArchiveImport.tellKept(archive, outcome: outcome, in: self.browser.window)
+            }
         }
     }
 
@@ -264,7 +291,8 @@ private let wadoTemporaryFileNumber = Mutex<Int>(1)
 
     /// Expands an encrypted archive, asking for its password in the CD
     /// password sheet until it opens or the user cancels; NSModalResponseStop
-    /// when expanded.
+    /// when expanded. When the password is not what keeps it closed, the reason
+    /// is told and it is not asked for.
     func askForPassword(_ file: String?, destination: String?) -> Int32 {
         // First without a password. One that is over the import's budget is
         // not one a password opens.
@@ -277,25 +305,36 @@ private let wadoTemporaryFileNumber = Mutex<Int>(1)
         }
         browser.pathToEncryptedFile = String(format: NSLocalizedString("File: %@", comment: ""), file ?? "(null)")
         browser.cDpassword = ""
-        var result = NSApplication.ModalResponse.stop
-        repeat {
-            guard let sheet = browser.horos_CDpasswordWindow else { break }
+        var lastPassword: String?
+        var requiresPassword = ArchivePasswordRule.needsPassword(afterStatus: status)
+        while requiresPassword {
+            guard let sheet = browser.horos_CDpasswordWindow else { return Int32(NSApplication.ModalResponse.abort.rawValue) }
             browser.window?.beginSheet(sheet, completionHandler: nil)
-            result = NSApp.runModal(for: sheet)
+            let result = NSApp.runModal(for: sheet)
             sheet.makeFirstResponder(nil)
             sheet.sheetParent?.endSheet(sheet)
             sheet.orderOut(browser)
-        } while result == .stop
-            && !BrowserController.unzipFile(file, withPassword: browser.cDpassword, destination: destination, showGUI: true, terminationStatus: &status)
-            && ArchiveExpansionRefusal(status: status, budget: Self.expansionBudget) == nil
-        return Int32(result.rawValue)
+            guard result == .stop else { return Int32(result.rawValue) }
+            let password = browser.cDpassword
+            if BrowserController.unzipFile(file, withPassword: password, destination: destination, showGUI: true, terminationStatus: &status) {
+                return Int32(result.rawValue)
+            }
+            if ArchiveExpansionRefusal(status: status, budget: Self.expansionBudget) != nil {
+                return Int32(NSApplication.ModalResponse.abort.rawValue)
+            }
+            requiresPassword = ArchivePasswordRule.needsPasswordAgain(afterStatus: status, repeated: password == lastPassword)
+            lastPassword = password
+        }
+        showImportError(file ?? "", reason: Self.reason(forUnzipStatus: status))
+        return Int32(NSApplication.ModalResponse.abort.rawValue)
     }
 
     // MARK: Compression of the selection
 
     /// Compresses or decompresses the DICOM files of the selection in the
     /// background, through the database's file conversion; a database of
-    /// another computer is refused.
+    /// another computer is refused. The files the database only links to,
+    /// which are the user's own, are converted only when the user says so.
     func convertSelection(_ sender: Any?, mode: FileConversionMode) {
         guard let database = browser.database, database.isLocal() else {
             let message = mode == .compress ? NSLocalizedString("Cannot compress images in a distant database.", comment: "")
@@ -304,14 +343,37 @@ private let wadoTemporaryFileNumber = Mutex<Int>(1)
                                                  defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
             return
         }
-        let files = selectedDICOMFiles(sender)
+        guard let files = filesToConvert(of: selectedDICOMFiles(sender, shown: database), mode: mode), !files.isEmpty else { return }
         DCMPix.purgeCachedDictionaries()
         DatabaseIngest.process.fileConverting(of: database).convertLater(files, mode: mode, into: nil)
     }
 
+    /// The paths to convert: all of them, or, once the user was asked, those
+    /// of the database folder only. nil when the user cancelled.
+    private func filesToConvert(of selection: ConversionSelection, mode: FileConversionMode) -> [String]? {
+        guard !selection.linked.isEmpty else { return selection.all }
+        var message = String(format: NSLocalizedString("Files of the selection that are outside the database folder, which the database only links to: %ld. Converting them replaces the original files where they are.", comment: "Before compressing or decompressing the selection"),
+                             selection.linked.count)
+        if mode == .compress && selection.losesInformation(settings: DecompressConversion.settings(from: preferences)) {
+            message += "\n\n" + NSLocalizedString("The compression chosen in the preferences discards image information from these files. This cannot be undone.", comment: "Before compressing files outside the database folder")
+        }
+        message += "\n\n" + String(format: NSLocalizedString("To convert copies and keep the originals, use “%@” first.", comment: "%@ is the title of a menu item"),
+                                   NSLocalizedString("Copy Linked Files to Database Folder", comment: ""))
+        switch HorosAlertPanel.runInformational(title: NSLocalizedString("Files Outside the Database Folder", comment: "Title of the question before compressing or decompressing linked files"),
+                                                message: message,
+                                                defaultButton: NSLocalizedString("Skip Linked Files", comment: "Button: convert only the files of the database folder"),
+                                                alternateButton: NSLocalizedString("Cancel", comment: ""),
+                                                otherButton: NSLocalizedString("Convert the Originals", comment: "Button: also convert the files outside the database folder")) {
+        case HorosAlertPanel.defaultResponse: return selection.stored
+        case HorosAlertPanel.otherResponse: return selection.all
+        default: return nil
+        }
+    }
+
     /// The DICOM files of the selection, each once: thumbnails when the menu
-    /// or the focus is theirs, else the list.
-    private func selectedDICOMFiles(_ sender: Any?) -> [String] {
+    /// or the focus is theirs, else the list. A row a search brought from
+    /// another local database has its files in the folder of that one.
+    private func selectedDICOMFiles(_ sender: Any?, shown: DicomDatabase) -> ConversionSelection {
         let objects = NSMutableArray()
         let files: NSMutableArray?
         if browser.isThumbnailMenuItem(sender) || browser.window?.firstResponder === browser.horos_oMatrix {
@@ -319,15 +381,21 @@ private let wadoTemporaryFileNumber = Mutex<Int>(1)
         } else {
             files = browser.files(forDatabaseOutlineSelection: objects)
         }
-        guard let files else { return [] }
+        guard let files else { return ConversionSelection([]) }
         files.removeDuplicatedStrings(inSyncWithThisArray: objects)
-        var result: [String] = []
+        var folders: [ObjectIdentifier: [String]] = [:]
+        var result: [ConversionSelection.File] = []
         for index in 0 ..< files.count where index < objects.count {
-            if (objects[index] as? DicomImage)?.fileType()?.hasPrefix("DICOM") == true {
-                result.append("\(files[index])")
-            }
+            guard let image = objects[index] as? DicomImage, image.fileType()?.hasPrefix("DICOM") == true else { continue }
+            let database = FederatedStudySearch.database(of: image, shown: shown) ?? shown
+            // As -[DicomImage completePath] begins the path of a file of the folder, and through its links.
+            let dataFolders = folders[ObjectIdentifier(database)]
+                ?? [(database.dataBaseDirPath as NSString?)?.appendingPathComponent("DATABASE.noindex"), database.dataDirPath()].compactMap { $0 }
+            folders[ObjectIdentifier(database)] = dataFolders
+            result.append(ConversionSelection.File(path: "\(files[index])", dataFolders: dataFolders, modality: image.series?.modality,
+                                                   rows: image.height()?.intValue, columns: image.width()?.intValue))
         }
-        return result
+        return ConversionSelection(result)
     }
 }
 
@@ -369,8 +437,8 @@ extension ArchiveImport {
             ? MainActor.assumeIsolated { UnzipProgressWindow() }
             : nil
 
-        // The password is typed on unzip's own terminal, never passed as -P,
-        // which every process could read (ps).
+        // The password is given to no other process: with one, the archive is
+        // expanded in this one.
         var succeeded = false
         let share = ArchiveExpansionRegistry.shared.share(ofArchive: file, budget: expansionBudget)
         do {
@@ -417,37 +485,70 @@ extension ArchiveImport {
         return false
     }
 
-    /// After an import, deletes the archive if the user says so, in a sheet
-    /// on `window` or alone, or as the preferences say once the question is
-    /// suppressed.
-    static func offerToDelete(_ file: String?, in window: NSWindow?, preferences: any PreferenceStore) {
+    /// Moves the archive to the Trash if the user says so, in a sheet on
+    /// `window` or alone, or as the preferences say once the question is
+    /// suppressed. `imported` says that the database has all the archive holds;
+    /// otherwise it was only expanded.
+    static func offerToDelete(_ file: String?, in window: NSWindow?, preferences: any PreferenceStore, imported: Bool = false) {
         guard let file, FileManager.default.isWritableFile(atPath: file) else { return }
-        if !preferences[suppressesDeletionQuestion] {
-            let alert = NSAlert()
-            alert.messageText = NSLocalizedString("Delete ZIP file", comment: "")
-            alert.informativeText = NSLocalizedString("The ZIP file was successfully decompressed and queued for import. Should I delete the ZIP file?", comment: "")
-            alert.showsSuppressionButton = true
-            alert.addButton(withTitle: NSLocalizedString("Yes", comment: ""))
-            alert.addButton(withTitle: NSLocalizedString("No", comment: ""))
-            let answer: (NSApplication.ModalResponse) -> Void = { result in
-                let deleteArchive = result == .alertFirstButtonReturn
-                preferences.set(deleteArchive, for: deletesImportedArchive)
-                if alert.suppressionButton?.state == .on {
-                    preferences.set(true, for: suppressesDeletionQuestion)
-                }
-                if deleteArchive {
-                    try? FileManager.default.removeItem(atPath: file)
-                }
-            }
-            if let window {
-                alert.beginSheetModal(for: window, completionHandler: answer)
-            } else {
-                answer(alert.runModal())
-            }
+        guard !preferences[suppressesDeletionQuestion] else {
+            if preferences[deletesImportedArchive] { moveToTrash(file, in: window) }
             return
         }
-        if preferences[deletesImportedArchive] {
-            try? FileManager.default.removeItem(atPath: file)
+        let alert = NSAlert()
+        alert.messageText = NSLocalizedString("Delete ZIP file", comment: "")
+        alert.informativeText = imported
+            ? String(format: NSLocalizedString("All the files of %@ were imported. Should I move the ZIP file to the Trash?", comment: "Question after a ZIP file was imported; %@ is its name"),
+                     (file as NSString).lastPathComponent)
+            : NSLocalizedString("The ZIP file was successfully decompressed and queued for import. Should I delete the ZIP file?", comment: "")
+        alert.showsSuppressionButton = true
+        // The first button is the one Return presses.
+        alert.addButton(withTitle: NSLocalizedString("No", comment: ""))
+        alert.addButton(withTitle: NSLocalizedString("Yes", comment: ""))
+        show(alert, in: window) { result in
+            let deleteArchive = result == .alertSecondButtonReturn
+            preferences.set(deleteArchive, for: deletesImportedArchive)
+            if alert.suppressionButton?.state == .on {
+                preferences.set(true, for: suppressesDeletionQuestion)
+            }
+            if deleteArchive { moveToTrash(file, in: window) }
+        }
+    }
+
+    /// Never deletes for good: a volume without a Trash keeps the archive, and
+    /// the user is told.
+    private static func moveToTrash(_ file: String, in window: NSWindow?) {
+        do {
+            try FileManager.default.trashItem(at: URL(fileURLWithPath: file), resultingItemURL: nil)
+        } catch {
+            NSLog("---- import: %@ could not be moved to the Trash (%@); it stays where it is", (file as NSString).lastPathComponent, error.localizedDescription)
+            let alert = NSAlert()
+            alert.messageText = NSLocalizedString("The ZIP file was kept", comment: "Title of an alert after a ZIP file was imported")
+            alert.informativeText = error.localizedDescription
+            show(alert, in: window)
+        }
+    }
+
+    /// Names the files of the archive the database did not take.
+    private static func tellKept(_ file: String, outcome: ImportedArchiveOutcome, in window: NSWindow?) {
+        let (names, others) = outcome.refusedNames()
+        var list = names.joined(separator: "\n")
+        if others > 0 {
+            list += "\n" + String(format: NSLocalizedString("… and %ld more", comment: ""), others)
+        }
+        let alert = NSAlert()
+        alert.messageText = NSLocalizedString("The ZIP file was kept", comment: "Title of an alert after a ZIP file was imported")
+        alert.informativeText = String(format: NSLocalizedString("These files of %@ were not imported:", comment: "Followed by the names of the files; %@ is the name of a ZIP file"),
+                                       (file as NSString).lastPathComponent) + "\n\n" + list
+        show(alert, in: window)
+    }
+
+    private static func show(_ alert: NSAlert, in window: NSWindow?, answer: ((NSApplication.ModalResponse) -> Void)? = nil) {
+        if let window {
+            alert.beginSheetModal(for: window, completionHandler: answer)
+        } else {
+            let result = alert.runModal()
+            answer?(result)
         }
     }
 }

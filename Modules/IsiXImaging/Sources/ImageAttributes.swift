@@ -68,6 +68,9 @@ public struct ModalityRescale: Equatable, Sendable {
 public struct StoredWindow: Equatable, Sendable {
     public var level: Float = 0
     public var width: Float = 0
+    /// The window is the centre and the width of a sigmoid (VOI LUT Function
+    /// SIGMOID) and not of a straight line.
+    public var isSigmoid = false
 
     public init() {}
 }
@@ -87,6 +90,13 @@ public struct AcquisitionParameters: Equatable, Sendable {
     public var positionerPrimaryAngle: NSNumber?
     public var positionerSecondaryAngle: NSNumber?
     public var cineRate: Float = 0
+    public var frameOffsetSeconds: Double?
+    public var radiographicField: RadiographicField?
+    /// Patient Orientation (0020,0020), rows\columns, of an image without
+    /// direction cosines, whose sides of the patient nothing else tells. Nil
+    /// where there are cosines, which say it in full: a plane made from such
+    /// an image does not have its rows and columns.
+    public var patientOrientation: String?
     /// An ophthalmic frame's place on the image it refers to.
     public var referenceCoordinates: [Float] = [0, 0, 0, 0]
 
@@ -129,6 +139,26 @@ public struct UltrasoundRegion: Equatable, Sendable {
     public var dopplerCorrectionAngle = 0.0
 
     public init() {}
+
+    /// A region to measure in: one with a spatial format or units.
+    public var measures: Bool {
+        !(regionSpatialFormat == 0 && physicalUnitsXDirection == 0 && physicalUnitsYDirection == 0)
+    }
+
+    /// A 2D region in centimetres both ways, where a length is one length.
+    public var isTwoDimensionalInCentimetres: Bool {
+        regionSpatialFormat == 1 && physicalUnitsXDirection == 3 && physicalUnitsYDirection == 3
+    }
+
+    /// The pixel spacing of the region, in mm: its own physical deltas, for a
+    /// 2D region in centimetres that gives both. An image may hold several
+    /// such regions, each with its scale, and the image's pixel spacing is
+    /// that of one of them only.
+    public var pixelSpacing: (x: Double, y: Double)? {
+        guard isTwoDimensionalInCentimetres,
+              ImageScaleSource.usable(abs(physicalDeltaX) * 10, abs(physicalDeltaY) * 10) else { return nil }
+        return (abs(physicalDeltaX) * 10, abs(physicalDeltaY) * 10)
+    }
 
     /// The region's values under the names of the app's region object's
     /// properties, so that it can take them by key.

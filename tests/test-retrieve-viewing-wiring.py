@@ -19,6 +19,9 @@ argument for the negative control:
   ViewerController+RetrieveAndView.h, which ViewerController.h imports; the
   refresh and the status are the viewer's ProgressiveRetrieveState;)
 * the image view draws the retrieve status over the image;
+* every 3D window opened from the viewer (volume rendering, surface, the
+  MPRs, PET-CT, curved MPR, endoscopy) follows the state of its source series,
+  from its opening only, and asks it before a DICOM export;
 * the preference that gates the new arrival behaviour is registered on.
 """
 from pathlib import Path
@@ -31,7 +34,7 @@ root = Path(__file__).resolve().parents[1]
 
 def read(path):
     if len(sys.argv) > 1:
-        return subprocess.check_output(['git', '-C', str(root), 'show', sys.argv[1] + ':' + path]).decode('latin1')
+        return subprocess.run(['git', '-C', str(root), 'show', sys.argv[1] + ':' + path], capture_output=True).stdout.decode('latin1')
     return ((root / path).read_bytes() if (root / path).exists() else b'').decode('latin1')
 
 
@@ -90,21 +93,47 @@ check = method(query, '    func checkAndView(_ item: Any?) {\n', END) + \
     method(query, '    private func checkAndView(_ item: Any?, in context: NSManagedObjectContext,', END)
 if 'if checkAndViewTry < 0 && !pending {' not in check:
     failures.append('checkAndView: still gives up on the timer alone')
+if check.count('browser?.database = db') != 1 or check.find('if hidden {') > check.find('browser?.database = db') or check.count('hidden = true') != 2:
+    failures.append('checkAndView: brings the window back to the local database before there is an image to open')
 if check.count('RetrieveViewing.shared.viewerOpened(studyUID:') != 2:
     failures.append('both the study and the series opening must be recorded (found %d)' % check.count('RetrieveViewing.shared.viewerOpened(studyUID:'))
-if 'let tries = self.checkAndViewTry\n                    self.checkAndViewTry -= 1\n                    if (tries > 0 || stillPending) && self.sendToPopup.indexOfSelectedItem == 0 {' not in check:
+if 'let tries = self.checkAndViewTry\n                    self.checkAndViewTry -= 1\n                    if (tries > 0 || stillPending || arriving) && self.sendToPopup.indexOfSelectedItem == 0 {' not in check:
     failures.append('checkAndView: does not keep polling while the transfer runs')
 if 'browser.showEntireDatabase()\n' not in check or 'browser.refreshStudyList(whileHidden: true)\n' not in check.split('browser.showEntireDatabase()\n', 1)[-1].split('if browser.findAndSelectFile', 1)[0]:
     failures.append('checkAndView: a study in the database stays unlisted, and unopened, while the server mode hides the browser')
 
-perform = method(query, '    public nonisolated func performRetrieve(_ array: [Any]!) {\n', END) + \
-    method(query, '    private nonisolated func performRetrieveOnThisThread(_ given: [Any], turns: RetrieveQueue.Turns?, getRefusals batchRefusals: GetBatchRefusal?) {\n', END)
+perform = method(query, '    private nonisolated func performRetrieveOnThisThread(_ given: [Any], to destination: DICOMNode?, turns: RetrieveQueue.Turns?, getRefusals: GetBatchRefusal?) {\n', END)
 settle = method(query, '    nonisolated func settleRetrieveViewing(forItems items: [Any]!, cancelled: Bool) {\n', END)
 # Cancellation is read on the transfer thread, as the argument; settling hops
 # to the main thread itself.
-if 'settleRetrieveViewing(forItems: array, cancelled: Thread.current.isCancelled)' not in perform \
+if 'settleRetrieveViewing(forItems: Self.comingHere(given, to: destination), cancelled: refused || Thread.current.isCancelled)' not in perform \
         or 'DispatchQueue.main.async' not in settle:
     failures.append('the end of the transfer thread does not settle the viewing state on the main thread')
+# One way out: both forms go through it, no early exit skips it, and what may
+# leave early (the refusals, the transfer itself) is called from inside it.
+for signature in ('    nonisolated func performRetrieve(_ array: [Any], to destination: DICOMNode?, turns: RetrieveQueue.Turns, getRefusals: GetBatchRefusal) {\n',
+                  '    public nonisolated func performRetrieve(_ array: [Any]!) {\n',
+                  '    nonisolated func performRetrieve(_ array: [Any], to destination: DICOMNode?) {\n'):
+    form = method(query, signature, END)
+    if not re.search(r'performRetrieveOnThisThread\(|performRetrieve\(array \?\? \[\], to: windowState\.sendToNode\)', form) or 'return' in form:
+        failures.append('a retrieve can leave without ending its viewing: %s' % signature.strip())
+refuses = method(query, '    private nonisolated func refusesRetrieve(_ given: [Any], to destination: DICOMNode?) -> Bool {\n', END)
+if re.findall(r'.*\breturn\b.*', perform) != ['        guard turns == nil else { return }'] \
+        or perform.index('guard turns == nil') < perform.index('forgetRetrieveInTransfer(given, to: destination)') or 'let refused = turns == nil && isGone(destination, for: given) || refusesRetrieve(turns?.remaining ?? given, to: destination)' not in perform or 'askNodes(for: given' not in perform \
+        or 'forgetRetrieveInTransfer(given, to: destination)' not in perform:
+    failures.append('performRetrieve: an exit leaves its items in transfer or their viewing waiting')
+# A queued retrieve ends them once, after its last turn: one that yields to
+# another is still to bring what the viewer waits for.
+queued = method(query, '    nonisolated func performQueuedRetrieve(_ items: [Any], to destination: DICOMNode?, ticket: RetrieveQueue.Ticket, status: String) {\n', END)
+turns_over = queued[queued.rfind('\n            }\n'):]
+if queued.count('settleRetrieveViewing(') != 2 \
+        or 'settleRetrieveViewing(forItems: Self.comingHere(items, to: destination).filter { turns.hasEnded($0 as AnyObject) }, cancelled: false)' not in turns_over \
+        or 'settleRetrieveViewing(forItems: Self.comingHere(turns.remaining, to: destination), cancelled: true)' not in turns_over:
+    failures.append('a queued retrieve does not end its viewings once, after its last turn')
+if 'browserDatabase != nil' not in refuses or 'listenerRequired(forEveryRetrieveMode:' not in refuses:
+    failures.append('the refusals of a retrieve are not decided before its one way out')
+if 'if refused { stopLookingForImages(of: given) }' not in perform:
+    failures.append('after a refusal the tries to open the study go on')
 if 'viewing.transferEnded(studyUID:' not in settle:
     failures.append('settling does not end the viewing session')
 for needed in ('countOfSuboperations', 'countOfSuccessfulSuboperations', 'imageInventoryConfirmed', 'localCompleteness(forItem:',
@@ -114,12 +143,18 @@ for needed in ('countOfSuboperations', 'countOfSuccessfulSuboperations', 'imageI
 refresh = method(query, '    nonisolated func retrieveInventoryDidRefresh(_ notification: Notification) {\n', END)
 if 'importedCountChanged(studyUID:' not in refresh or 'inventory.scopeImportedCount' not in refresh:
     failures.append('what is indexed after the transfer ended does not reach the viewing state')
+if '} else if !inventory.needsAttention && inventory.receivedAwaitingImportCount == 0 {' not in settle \
+        or '(expected, failed) = (inventory.scopeImportedCount, 0)' not in settle:
+    failures.append('a study without what its node cannot send ends as interrupted')
+if 'expected = max(expected, inventory.reportedCount)' not in settle:
+    failures.append('a study its node lists short of its count ends as whole')
 if 'guard Thread.isMainThread else {' not in settle:
     failures.append('settling can run off the main thread, where the state is not read')
 
 # A transfer that never starts still has to end the session it was begun for:
-# an already complete study, one already in transfer, or a selection refused
-# because the destination is another node.
+# an already complete study, or a selection refused because the destination is
+# another node. Not that of a study already in transfer, or in line: the
+# retrieve that brings it ends it, and it goes ahead.
 retrieve = method(query, '    func retrieve(_ sender: Any?, onlyIfNotAvailable: Bool, forViewing: Bool, items: [Any]!, showGUI: Bool) {\n', END)
 if 'settleRetrieveViewing(forItems: unstarted' not in retrieve:
     failures.append('a viewing session whose transfer never starts is never settled; the viewer keeps saying "transfer in progress"')
@@ -127,6 +162,45 @@ if 'startedTransfer = true' not in retrieve or 'if startedTransfer {' not in ret
     failures.append('the items handed to the transfer thread are not told apart from the ones that were not')
 if 'unstarted.removeObjects(in: selectedItems' not in retrieve:
     failures.append('items that did start a transfer would be settled twice')
+if retrieve.count('into: selectedItems) { arrivingItems.append(item) }') + retrieve.count('into: selectedItems) {\n                arrivingItems.append(item)') != 2 \
+        or 'if !forViewing || destination == nil { unstarted.removeObjects(in: arrivingItems) }' not in retrieve:
+    failures.append('a double click on a study already in transfer says "interrupted" while its images arrive')
+if 'RetrieveQueue.shared.startAhead(whatBrings: QueryController.stringID(forStudy: item))' not in retrieve:
+    failures.append('a double click on a study that waits in the queue waits for the others')
+
+# The retrieve that brings it may be an automatic one, which may leave before it
+# tells the viewers anything, over a viewer already open on part of the study.
+automatic = method(read('Horos/Sources/QueryController+Network.swift'),
+                   '    public nonisolated class func retrieveStudies(_ studies: [Any]!, showErrors: Bool, checkForPreviousAutoRetrieve: Bool) {\n', END)
+left = automatic[automatic.rfind('RetrieveInTransfer.withLock { $0[transfer] = nil }'):]
+if 'RetrieveViewing.shared.transferEnded(studyUID: viewingStudyUID(object)' not in left or 'isPending(' in left:
+    failures.append('a study opened during an automatic retrieve that asks for nothing says "transfer in progress" for ever')
+
+# Whoever asks for a retrieve, it goes through the query node's move, which
+# tells the viewers from its first request to its end.
+node = read('Horos/Sources/DCMTKQueryNode+Retrieve.swift')
+move = method(node, '    func move(_ dictionary: [AnyHashable: Any]!, retrieveMode: Int32) {\n', END)
+begins = method(node, '    private func beginArrivals(settles: Bool) -> RetrieveArrivals? {\n', END)
+ends = method(node, '    private func endArrivals(_ arrivals: RetrieveArrivals, incomplete: Bool, broken: Bool, nodeCount: Int) {\n', END)
+if 'if localRetrieve && !Thread.current.isCancelled && (noSmartMode || currentRetrieveInventory()?.isSatisfied != true) {\n                    viewing = beginArrivals(' not in move \
+        or not 0 < move.find('beginRetrieveInventory(forCGET: get)') < move.find('beginArrivals(') < move.find('retrieveDICOMweb()') < move.find('try retrieveDIMSE('):
+    failures.append('a retrieve to this computer does not tell the viewers before its first image, or tells them when nothing is to come')
+if not 0 < move.find('inventory.finish()') < move.find('endArrivals(viewing,') \
+        or re.search(r'\breturn\b', re.sub(r'//.*', '', move[move.find('beginArrivals('):])):
+    failures.append('a retrieve can end, or be judged, without the viewers being told')
+if 'RetrieveViewing.shared.transferBegan(' not in begins or 'NetworkPreferences.progressiveRetrieveViewing' not in begins \
+        or 'viewersShow(studyInstanceUID: study)' not in begins or begins.find('viewersShow') > begins.find('refreshRetrieveInventoryWithoutWaiting()'):
+    failures.append('the images that arrive are not counted for the viewers, or are counted for a study nobody looks at')
+if 'RetrieveViewing.shared.transferFinished(' not in ends or 'removeObserver(arrivals.batches)' not in ends:
+    failures.append('the end of a retrieve does not end what the viewers say of it')
+if 'd[DCMTKQueryNode.settlesViewingKey] = true' not in query:
+    failures.append('a retrieve of the window ends a double click before its last images open the viewer')
+inventory_node = read('Horos/Sources/DCMTKQueryNode+RetrieveInventory.swift')
+if inventory_node.count('tellCountHere()') != 2:
+    failures.append('the count of what is here does not reach the viewers when the inventory is refreshed')
+# A volume of a transfer nobody double-clicked is local again once it ended whole.
+if 'let tracked = source.tracked || state?.opensViewer == true' not in read('Horos/Sources/ProgressiveRetrieveState.swift'):
+    failures.append('a reconstruction stays unverified after a transfer that ended whole')
 
 nudge = method(query, '    nonisolated func observeStoreCompletedNotification(_ notification: Notification) {\n', END)
 if 'DatabaseIngest.process.instanceQueued(ofStudy: study)' not in nudge:
@@ -239,6 +313,35 @@ else:
         failures.append('DCMView does not draw the retrieve status')
     if orientation.find('self.drawNSStringGL(receiving as String?') < orientation.find('if ((objcProperty(self.curDCM, kMissingPixelsReasonGetter) as! NSString?)?.length ?? 0) != 0 {'):
         failures.append('the retrieve status must follow the missing-pixels reason, both truthful about the frame')
+
+# --- 3D windows ---------------------------------------------------------------
+launcher = read('Horos/Sources/ThreeDViewerLauncher.swift')
+for opening, needed in (('volumeRenderingWindow(mode: String?)', 'renderer'), ('surfaceRenderingWindow()', 'made'),
+                        ('orthogonalMPRWindow()', 'made'), ('orthogonalPETCTWindow()', 'made'), ('endoscopyWindow()', 'made'),
+                        ('obliqueMPRWindow()', 'made'), ('curvedMPRWindow()', 'made')):
+    body = method(launcher, '    func %s -> ' % opening, END)
+    monitor = '%s?.reconstructionSource = ReconstructionSourceMonitor(window: %s?.window, primary: viewer' % (needed, needed)
+    # The orthogonal MPR is of one series; with a fused one the PET-CT opens.
+    if opening != 'orthogonalMPRWindow()':
+        monitor += ', fusion: '
+    if body.count('ReconstructionSourceMonitor(') != 1 or monitor not in body:
+        failures.append('%s does not say in its window that its source series is arriving or changed' % opening)
+    elif body.find(monitor) < body.find('handOver(' + needed + ')'):
+        failures.append('%s watches the source of a window it found open' % opening)
+for name, signature, monitored in (
+        ('VRController+Export', 'public final func exportDICOMFile(', 'reconstructionSource'),
+        ('MPRController', 'private func beginExport(asMovie: Bool)', 'reconstructionSource'),
+        ('OrthogonalMPRViewer', 'public dynamic func exportDICOMFile(', 'reconstructionSource'),
+        ('OrthogonalMPRPETCTViewer', 'public dynamic func exportDICOMFile(', 'reconstructionSource'),
+        ('CPRController', 'private dynamic func exportDICOMFile(', 'reconstructionSource'),
+        ('SRView+Export', 'func exportDICOMFile(', 'controller?.reconstructionSource'),
+        ('EndoscopyVRView', 'public func exportDICOMFile(', 'endoscopy?.reconstructionSource')):
+    body = method(read('Horos/Sources/%s.swift' % name), '    ' + signature, END)
+    asked = body.find('guard %s?.allowsVolumeOperation() != false else { return }' % monitored)
+    if asked < 0 or 0 <= body.find('beginSheet(') < asked:
+        failures.append('%s exports DICOM images of a volume that is incomplete or changed' % name)
+if 'let endoscopy = window?.windowController as? Window3DController' not in read('Horos/Sources/EndoscopyVRView.swift'):
+    failures.append('the endoscopy export asks the controller of its rendering, which follows no source')
 
 # --- preference ---------------------------------------------------------------
 if defaults.get('HorosProgressiveRetrieveViewing') != 'YES':

@@ -45,6 +45,22 @@ import Testing
         #expect(SeriesReorientation(from: 65536, to: 1) == nil)
     }
 
+    @Test func thePlaneOfTheFilesIsReadAgainUnlessTheSlicesWereEdited() {
+        func way(_ current: Int, _ target: Int, files: Int?, edited: Bool = false, times: Int = 1) -> PlaneChangeWay {
+            PlaneChangeWay(from: current, to: target, filesPlane: files, isEdited: edited, timePoints: times)
+        }
+        // Axial files: away from their plane, between two others, and back from either.
+        #expect(way(0, 1, files: 0) == .reslice && way(1, 2, files: 0) == .reslice)
+        #expect(way(1, 0, files: 0) == .readFiles && way(2, 0, files: 0) == .readFiles)
+        // Coronal files: axial is one more reslice.
+        #expect(way(0, 1, files: 1) == .readFiles && way(2, 0, files: 1) == .reslice)
+        // A cut in 3D would be undone; the times of a 4D series are not read again one by one.
+        #expect(way(1, 0, files: 0, edited: true) == .reslice && way(1, 0, files: 0, times: 3) == .reslice)
+        // Slices made in another way are of no plane of files.
+        #expect(way(1, 0, files: nil) == .reslice)
+        #expect(way(0, 0, files: 0) == .none && way(1, 1, files: nil, edited: true) == .none)
+    }
+
     @Test func flipsTurnTheirAxisAndMoveTheOriginToTheOtherEnd() {
         let axial: [Double] = [1, 0, 0, 0, 1, 0, 0, 0, 1]
         #expect(SeriesReorientation.orientation(axial, after: .flipVertically) == [1, 0, 0, -0.0, -1, -0.0, 0, 0, 1])
@@ -127,7 +143,94 @@ import Testing
 
         let sheet = try #require(SliceIntervalCorrection.Sheet(interval: 2, spacingX: 0.5, spacingY: 1, vectors: vectors, origin: [1, 2, 3], sliceCount: 4))
         #expect(sheet.orientation == [1, 0, 0, 0, 0, -1, 0, 1, 0] && sheet.axis == 1 && sheet.pixelRatio == 2)
-        #expect(sheet.origins(sliceCounts: [2, 1]) == [[[1, 2, 3], [1, 4, 3]], [[1, 6, 3]]])
+        #expect(sheet.origins(sliceCounts: [2, 1]) == [[[1, 2, 3], [1, 4, 3]], [[1, 2, 3]]])
+    }
+
+    @Test func onlyATypedSpacingChangesTheScale() throws {
+        func sheet(_ x: Float, _ y: Float) throws -> SliceIntervalCorrection.Sheet {
+            try #require(SliceIntervalCorrection.Sheet(interval: 3, spacingX: x, spacingY: y, vectors: [1, 0, 0, 0, 1, 0], origin: [0, 0, 0], sliceCount: 2))
+        }
+        let read = 0.13888888888889, shown = try #require(Float(String(format: "%.7g", read)))
+        #expect(try !sheet(shown, shown).changesSpacing(fromX: read, y: read))
+        #expect(try sheet(shown, 0.14).changesSpacing(fromX: read, y: read))
+        #expect(try sheet(0.2, 0.2).changesSpacing(fromX: 0, y: 0))
+    }
+
+    @Test func onlyAnotherGeometryMovesTheSlices() throws {
+        // As the sheet shows a value: seven digits, in single precision.
+        func shown(_ value: Double) throws -> Float { try #require(Float(String(format: "%.7g", value))) }
+        let interval = 1.2500123456, start = [-123.456789, 87.6543219, 1021.33333333], tilt = 0.3
+        let cosines = [1, 0, 0, 0, cos(tilt), sin(tilt)], normal = [0, -sin(tilt), cos(tilt)]
+        let origins = (0..<300).map { i in (0..<3).map { start[$0] + normal[$0] * interval * Double(i) } }
+        let orientation = (cosines + normal).map(Float.init)
+        func moves(interval typed: Double? = nil, cosines other: [Double]? = nil, start origin: [Double]? = nil, at places: [[Double]]? = nil) throws -> Bool {
+            let sheet = try #require(SliceIntervalCorrection.Sheet(interval: shown(typed ?? interval), spacingX: 0.7, spacingY: 0.7,
+                                                                  vectors: (other ?? cosines).map { try shown($0) },
+                                                                  origin: (origin ?? start).map { try shown($0) }, sliceCount: 300))
+            return sheet.movesSlices(at: places ?? origins, orientation: orientation, interval: interval)
+        }
+        #expect(try !moves())
+        #expect(try moves(interval: 1.26))
+        #expect(try moves(interval: -interval))
+        #expect(try moves(cosines: [1, 0, 0, 0, 1, 0]))
+        #expect(try moves(start: [start[0], start[1], start[2] + 1]))
+        // Positions rounded in the file stay; a gap of the series, which the sheet closes, does not.
+        #expect(try !moves(at: origins.map { $0.map { ($0 * 10).rounded() / 10 } }.enumerated().map { $0.offset == 0 ? origins[0] : $0.element }))
+        #expect(try moves(at: origins.enumerated().map { $0.offset < 200 ? $0.element : [$0.element[0], $0.element[1], $0.element[2] + 5] }))
+        #expect(try !moves(at: []))
+    }
+
+    @Test func sheetRestartsEachPhaseAtTheEnteredOrigin() throws {
+        for interval: Float in [5, -5] {
+            let sheet = try #require(SliceIntervalCorrection.Sheet(interval: interval, spacingX: 1, spacingY: 1,
+                                                                  vectors: [1, 0, 0, 0, 1, 0], origin: [0, 0, 10], sliceCount: 4))
+            let expected: [[Double]] = (0..<4).map { [0, 0, 10 + Double($0) * Double(interval)] }
+            #expect(sheet.origins(sliceCounts: [4]) == [expected])
+            #expect(sheet.origins(sliceCounts: [4, 4]) == [expected, expected])
+        }
+    }
+
+    @Test func sheetUsesTheSignedDistanceAlongTheUnitNormal() throws {
+        let axes: [[Float?]] = [[1, 0, 0, 0, 0.8, 0.6], [2, 0, 0, 0, 4, 3]]
+        for vectors in axes {
+            for interval: Float in [5, -5] {
+                let sheet = try #require(SliceIntervalCorrection.Sheet(interval: interval, spacingX: 1, spacingY: 1,
+                                                                      vectors: vectors, origin: [0, 0, 10], sliceCount: 4))
+                #expect(sheet.orientation == [1, 0, 0, 0, 0.8, 0.6, 0, -0.6, 0.8])
+                for counts in [[4], [4, 4]] {
+                    for phase in sheet.origins(sliceCounts: counts) {
+                        for (index, point) in phase.enumerated() {
+                            let distance = Double(index) * Double(interval)
+                            #expect(point[0] == 0)
+                            #expect(abs(point[1] + 0.6 * distance) < 1e-6)
+                            #expect(abs(point[2] - 10 - 0.8 * distance) < 1e-6)
+                            if index > 0 {
+                                let previous = phase[index - 1]
+                                let projected = -0.6 * (point[1] - previous[1]) + 0.8 * (point[2] - previous[2])
+                                #expect(abs(projected - Double(interval)) < 1e-6)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func sheetRejectsDegenerateGeometryBeforeApplyingIt() {
+        func sheet(_ axes: [Float?] = [1, 0, 0, 0, 1, 0], origin: [Float?] = [0, 0, 10],
+                   interval: Float = 5, spacing: Float = 1) -> SliceIntervalCorrection.Sheet? {
+            SliceIntervalCorrection.Sheet(interval: interval, spacingX: spacing, spacingY: 1,
+                                           vectors: axes, origin: origin, sliceCount: 4)
+        }
+        #expect(sheet([0, 0, 0, 0, 1, 0]) == nil)
+        #expect(sheet([1, 0, 0, -1, 0, 0]) == nil)
+        #expect(sheet([1, 0, 0, 1, 1, 0]) == nil)
+        #expect(sheet([1, 0, 0, 0, .nan, 0]) == nil)
+        #expect(sheet(origin: [0, 0, .infinity]) == nil)
+        #expect(sheet(origin: [0, 0, .greatestFiniteMagnitude]) == nil)
+        #expect(sheet(interval: .infinity) == nil)
+        #expect(sheet(interval: .greatestFiniteMagnitude) == nil)
+        #expect(sheet(spacing: .infinity) == nil)
     }
 }
 
@@ -175,8 +278,8 @@ import Testing
                     SeriesReslice.gatherRows(slices, row: i, sourceWidth: width, width: plan.width, into: $0, sign: 1)
                 }
             }
-            SeriesResliceWorker().gatherAndWait(.rows(of: slices, sourceWidth: width, plan: plan, sign: 1, into: waitedSlices))
-            await SeriesResliceWorker().gather(.rows(of: slices, sourceWidth: width, plan: plan, sign: 1, into: awaitedSlices))
+            SeriesResliceWorker().gatherAndWait(.rows(of: slices, sourceWidth: width, isRGB: false, plan: plan, sign: 1, into: waitedSlices))
+            await SeriesResliceWorker().gather(.rows(of: slices, sourceWidth: width, isRGB: false, plan: plan, sign: 1, into: awaitedSlices))
             let floats = plan.sliceCount * plan.width * plan.height
             #expect(memcmp(expected, waited, floats * 4) == 0 && memcmp(expected, awaited, floats * 4) == 0, "interval \(interval)")
             #expect(expected[0] != -1)
@@ -200,7 +303,7 @@ import Testing
                 }
             }
             SeriesResliceWorker().gatherAndWait(.columns(from: base, count: count, sliceFloatCount: width * height,
-                                                              rowFloats: width, plan: plan, sign: 1, into: waitedSlices))
+                                                              rowFloats: width, isRGB: false, plan: plan, sign: 1, into: waitedSlices))
             #expect(memcmp(expected, waited, plan.sliceCount * plan.width * plan.height * 4) == 0, "interval \(interval)")
         }
     }
@@ -226,10 +329,10 @@ import Testing
             func job(_ source: UnsafeMutablePointer<Float>, into slices: [UnsafeMutablePointer<Float>]) -> SeriesResliceJob {
                 if direction == 0 {
                     let rows = (0..<count).map { UnsafePointer(source + $0 * width * height) }
-                    return .rows(of: rows, sourceWidth: width, plan: plan, sign: 1, into: slices)
+                    return .rows(of: rows, sourceWidth: width, isRGB: false, plan: plan, sign: 1, into: slices)
                 }
                 return .columns(from: UnsafePointer(source + (count - 1) * width * height), count: count,
-                                sliceFloatCount: width * height, rowFloats: width, plan: plan, sign: 1, into: slices)
+                                sliceFloatCount: width * height, rowFloats: width, isRGB: false, plan: plan, sign: 1, into: slices)
             }
 
             // A stack of one value stays that value once squared.

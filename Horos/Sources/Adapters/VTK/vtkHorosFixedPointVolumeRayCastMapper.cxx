@@ -185,10 +185,15 @@ std::vector<float> vtkHorosFixedPointVolumeRayCastMapper::CaptureGeometryDepth(v
 
 void vtkHorosFixedPointVolumeRayCastMapper::Render( vtkRenderer *ren, vtkVolume *vol )
 {
+  this->RenderFrame(ren, vol, !dontRenderVolumeRenderingOsiriX);
+}
+
+void vtkHorosFixedPointVolumeRayCastMapper::RenderFrame(vtkRenderer *ren, vtkVolume *vol, bool castRays)
+{
   this->Timer->StartTimer();
   this->ImageDisplayed = false;
 
-  if (!dontRenderVolumeRenderingOsiriX)
+  if (castRays)
     {
     this->ExternalImageValid = this->RenderImage &&
       this->RenderImage(this->RenderImageContext, this, ren, vol);
@@ -255,7 +260,7 @@ void vtkHorosFixedPointVolumeRayCastMapper::Render( vtkRenderer *ren, vtkVolume 
 
   this->SanitizeRayCastZBuffer();
 
-  if( dontRenderVolumeRenderingOsiriX == 0)
+  if (castRays)
 	this->RenderSubVolume();
 
   if ( renWin && renWin->CheckAbortStatus() )

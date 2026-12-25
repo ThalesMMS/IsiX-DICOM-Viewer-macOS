@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A series a plugin computes opens as a post-processed series.
+"""A series a plugin computes, or a T2 map, opens as a post-processed series.
 
 IsiXViewerAdapter.openDerivedSeries opens the images a plugin computed in a
 new 2D viewer: copies of the source images, whose pixels are the plugin's,
@@ -21,7 +21,14 @@ they send and record what the new viewer is told. Checked:
 * one new viewer opens, marked post-processed; the source viewer is not;
 * its images are copies of the sources the plugin named, in the plugin's
   order, holding the plugin's samples and still naming the source files,
-  listed with the sources' files.
+  listed with the sources' files;
+* looking an image up takes its own list of ROIs, and goes through none of the
+  others: a plugin that reads the ROIs of each image of a series in a loop
+  went through all of them each time.
+
+The opening of the T2 fit map (ViewerT2FitMap.openViewer), whose images are the
+echoes' copies with the times in ms, is compiled over the same doubles, and has
+to mark its new viewer, and that one alone, too.
 """
 from pathlib import Path
 import re
@@ -51,8 +58,17 @@ identities = extract(text, r'^@MainActor\nfinal class IsiXObjectIdentities \{\n.
 # the first of the backend's requirements.
 head = extract(text, r'^@MainActor\nfinal class IsiXViewerAdapter: IsiXViewerBackend \{\n.*?(?=^    // MARK: series and images\n)',
                'IsiXViewerAdapter class with its lookup of an image')
+# The masks a review accepts are read there too: of no use to a derived series, and of the masks' panel.
+head = re.sub(r'^    fileprivate func reviewedMask\(.*?^    \}\n', '', head, flags=re.S | re.M)
 opening = extract(text, r'^    func openDerivedSeries\(_ series: IsiXDerivedSeries\) throws -> any IsiXViewerBackend \{\n.*?^    \}\n',
                   'openDerivedSeries')
+
+t2 = (ROOT / 'Horos/Sources/ViewerController+T2FitMap.swift').read_text(encoding='utf-8')
+found = re.search(r'^    private func openViewer\(.*?^    \}\n', t2, re.S | re.M)
+if not found:
+    raise SystemExit('FAIL: ViewerController+T2FitMap.swift has no openViewer')
+T2_MAP = '@MainActor struct ViewerT2FitMap {\n    unowned let viewer: ViewerController\n' \
+    + found.group(0).replace('    private func', '    func', 1) + '}\n'
 
 HEADER = r'''
 #pragma clang diagnostic ignored "-Wnullability-completeness"
@@ -67,9 +83,14 @@ HEADER = r'''
 @property(nonatomic) long pwidth, pheight;
 @property(nonatomic, setter=setRGB:) BOOL isRGB;
 @property(setter=setfImage:) float* fImage;
-@property(copy) NSString *srcFile;
+@property BOOL valuesWereReplaced;
+@property(copy) NSString *srcFile, *imageType, *calculatedUnit;
 - (void)computePixMinPixMax;
 @property(readonly) float probeMinimum, probeMaximum;
+@end
+// The lists of ROIs of a time, which counts the ones it is asked for.
+@interface CountingLists : NSMutableArray
+@property long reads;
 @end
 @interface DCMView : NSObject
 @property short curImage;
@@ -90,7 +111,7 @@ NS_SWIFT_UI_ACTOR
 - (void)setPostprocessed:(BOOL)v;
 - (BOOL)postprocessed;
 // What the harness gives the viewer and reads back.
-@property(retain) NSMutableArray *probePixes, *probeFiles;
+@property(retain) NSMutableArray *probePixes, *probeFiles, *probeROIs;
 @property(retain) NSData *probeVolume;
 @property(readonly) NSMutableArray *probeOpened;
 @end
@@ -105,7 +126,7 @@ DOUBLE = r'''
  DCMPix *copy = [[DCMPix allocWithZone:zone] init];
  copy.frameNo = self.frameNo; copy.ID = self.ID; copy.tot = self.tot;
  copy.pwidth = self.pwidth; copy.pheight = self.pheight; copy.isRGB = self.isRGB;
- copy.fImage = self.fImage; copy.srcFile = self.srcFile;
+ copy.fImage = self.fImage; copy.srcFile = self.srcFile; copy.imageType = self.imageType; copy.calculatedUnit = self.calculatedUnit;
  return copy;
 }
 - (void)computePixMinPixMax {
@@ -114,6 +135,18 @@ DOUBLE = r'''
   _probeMinimum = MIN(_probeMinimum, self.fImage[i]); _probeMaximum = MAX(_probeMaximum, self.fImage[i]);
  }
 }
+@end
+@implementation CountingLists {
+ NSMutableArray *held;
+}
+- (id)init { if ((self = [super init])) held = [NSMutableArray new]; return self; }
+- (NSUInteger)count { return held.count; }
+- (id)objectAtIndex:(NSUInteger)i { self.reads++; return [held objectAtIndex:i]; }
+- (void)insertObject:(id)object atIndex:(NSUInteger)i { [held insertObject:object atIndex:i]; }
+- (void)removeObjectAtIndex:(NSUInteger)i { [held removeObjectAtIndex:i]; }
+- (void)addObject:(id)object { [held addObject:object]; }
+- (void)removeLastObject { [held removeLastObject]; }
+- (void)replaceObjectAtIndex:(NSUInteger)i withObject:(id)object { [held replaceObjectAtIndex:i withObject:object]; }
 @end
 @implementation DCMView
 - (void)setWLWW:(float)wl :(float)ww {}
@@ -134,7 +167,7 @@ DOUBLE = r'''
 - (short)curMovieIndex { return 0; }
 - (NSMutableArray*)pixList:(long)i { return i == 0 ? self.probePixes : nil; }
 - (NSMutableArray*)fileList:(long)i { return i == 0 ? self.probeFiles : nil; }
-- (NSMutableArray*)roiList:(long)i { return nil; }
+- (NSMutableArray*)roiList:(long)i { return i == 0 ? self.probeROIs : nil; }
 - (DCMView*)imageView { return view; }
 - (void)needsDisplayUpdate {}
 - (void)setWL:(float)wl WW:(float)ww {}
@@ -199,6 +232,7 @@ struct DerivedSeriesHarness {
             pix.id = slice
             pix.tot = 3
             pix.srcFile = "/source/slice-\\(slice).dcm"
+            pix.imageType = "ORIGINAL\\\\PRIMARY"
             source.probePixes.add(pix)
             source.probeFiles.add("image-\\(slice)")
         }
@@ -206,11 +240,15 @@ struct DerivedSeriesHarness {
         // The plugin's series: its own samples, placed at slices 2 and 0.
         let samples: [[Float]] = [(0..<count).map { Float($0) }, (0..<count).map { Float(100 + $0) }]
         let adapter = IsiXViewerAdapter(viewer: source, identities: IsiXObjectIdentities())
+        let lists = CountingLists()
+        for _ in 0..<3 { lists.add(NSMutableArray()) }
+        source.probeROIs = lists
         let opened = try adapter.openDerivedSeries(IsiXDerivedSeries(images: [
             IsiXDerivedImage(sourceSlice: 2, pixels: try IsiXPixelBuffer(width: width, height: height, samples: samples[0])),
             IsiXDerivedImage(sourceSlice: 0, pixels: try IsiXPixelBuffer(width: width, height: height, samples: samples[1])),
         ]))
 
+        check(lists.reads == 2, "looking up 2 images read \\(lists.reads) lists of ROIs, not theirs alone")
         check(source.probeOpened.count == 1, "openDerivedSeries opened \\(source.probeOpened.count) viewers, not one")
         if let created = source.probeOpened.firstObject as? ViewerController {
             check(created.postprocessed(),
@@ -226,6 +264,8 @@ struct DerivedSeriesHarness {
                       "image \\(index)'s range was not measured on the plugin's samples")
                 check(pix.tot == 2 && pix.id == index, "image \\(index) is not numbered in the new series")
             }
+            check(pixes.allSatisfy(\\.valuesWereReplaced), "the window of the plugin's samples can go to the series they were made from")
+            check(pixes.allSatisfy { $0.imageType == nil }, "the plugin's samples have the image type of the source's")
             check(pixes.map { $0.srcFile ?? "" } == ["/source/slice-2.dcm", "/source/slice-0.dcm"],
                   "the copies are not the plugin's sources, in its order")
             check((created.probeFiles as? [String]) == ["image-2", "image-0"], "the new viewer is not listed with the sources' files")
@@ -234,8 +274,24 @@ struct DerivedSeriesHarness {
         }
         check(!source.postprocessed(), "the source viewer was marked post-processed in place of the new one")
 
+        // The unit: none unless the plugin declares one, and the source's only when it says it kept it.
+        for (unit, expected) in [(nil, ""), (.source, nil), (.named("ml/100 ml/min"), "ml/100 ml/min")] as [(IsiXValueUnit?, String?)] {
+            var series = IsiXDerivedSeries(images: [IsiXDerivedImage(sourceSlice: 1, pixels: try IsiXPixelBuffer(width: width, height: height, samples: samples[0]))])
+            series.valueUnit = unit
+            _ = try adapter.openDerivedSeries(series)
+            let made = ((source.probeOpened.lastObject as? ViewerController)?.probePixes as? [DCMPix])?.first
+            check(made != nil && made?.calculatedUnit == expected, "a series declared in \\(String(describing: unit)) is in \\(made?.calculatedUnit ?? "the unit of its source")")
+        }
+        check((source.probePixes as? [DCMPix])?.allSatisfy { $0.calculatedUnit == nil } == true, "the source images lost their unit")
+
+        let echoes = ViewerController()
+        ViewerT2FitMap(viewer: echoes).openViewer([], ["echo"], NSData())
+        check(echoes.probeOpened.count == 1 && (echoes.probeOpened.firstObject as? ViewerController)?.postprocessed() == true,
+              "the T2 map's viewer is not marked post-processed: Revert Series would read an echo over its times")
+        check(!echoes.postprocessed(), "the echoes' viewer was marked post-processed in place of the map's")
+
         if failures.isEmpty {
-            print("PASS: a plugin's derived series opens in a new viewer marked post-processed, with the plugin's pixels")
+            print("PASS: a plugin's derived series and a T2 map open in a new viewer marked post-processed, with their pixels, and the series has the unit it declares")
         } else {
             for failure in failures { FileHandle.standardError.write("FAIL: \\(failure)\\n".data(using: .utf8)!) }
             exit(1)
@@ -252,7 +308,7 @@ with tempfile.TemporaryDirectory(prefix='horos-derived-series-') as tmp:
     folder = Path(tmp)
     (folder / 'Harness.h').write_text(HEADER)
     (folder / 'Double.m').write_text(DOUBLE)
-    (folder / 'Harness.swift').write_text('import AppKit\nimport IsiXROI\n\n' + identities + '\n' + head + opening + '}\n' + STUBS + MAIN)
+    (folder / 'Harness.swift').write_text('import AppKit\nimport IsiXROI\n\n' + identities + '\n' + head + opening + '}\n' + T2_MAP + STUBS + MAIN)
     target = ['-target', 'arm64-apple-macos15.0']
     subprocess.run(['xcrun', 'clang', '-c', '-fno-objc-arc', *target, '-I', str(folder), str(folder / 'Double.m'),
                     '-o', str(folder / 'Double.o')], check=True)

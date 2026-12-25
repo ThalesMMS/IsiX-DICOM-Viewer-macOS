@@ -38,6 +38,8 @@ remove=editing[editing.index('    @objc(removeROIFromSliceOrVolume:)'):]
 remove=remove[:remove.index('\n    }\n')+7]
 assert remove.count('roi is HorosVolumeLengthROI')==1 and remove.count('(fromSliceOrVolume roi: ROI!)')==1
 remove=remove.replace('(fromSliceOrVolume roi: ROI!)','(fromSliceOrVolume roi: NSObject!)')
+assert remove.count('roi.isAliased')==1
+remove=remove.replace('roi.isAliased','(roi as? ROI)?.isAliased == true')
 swift=source_text('DCMView+MouseDragging')
 drag=swift[swift.index('    @objc(mouseDragged:)'):];drag=drag[:drag.index('        if self.horos_curImage < 0 {')]+'        self.dragReplayCount += 1\n    }\n'
 # -mouseDragged: first offers the event to the plugins (IsiXPluginHost, which

@@ -188,8 +188,38 @@ void DicomDatabaseRetireImportedFileAfterSave(NSManagedObjectContext* context, N
     HorosRetireImportedFileAfterSave((N2ManagedObjectContext*)context, oldPath, newPath);
 }
 
-NSString* DicomDatabasePrepareImportedReport(NSManagedObjectContext* context, NSString* extractedPath, NSString* reportsDirectory, NSError** error) {
-    return HorosPrepareImportedReport((N2ManagedObjectContext*)context, extractedPath, reportsDirectory, error);
+BOOL DicomDatabaseWithImportUndoGroup(NSManagedObjectContext *context, BOOL (NS_NOESCAPE ^indexFile)(void)) {
+    // Swift isolates UndoManager to the main actor. Core Data also supports
+    // private queues. This instance belongs only to the context's current
+    // synchronous indexing pass, never observes UI events and cannot escape.
+    [context processPendingChanges];
+    NSUndoManager *previous = [context.undoManager retain];
+    NSUndoManager *group = [[NSUndoManager alloc] init];
+    group.groupsByEvent = NO;
+    BOOL complete = NO;
+    @try {
+        context.undoManager = group;
+        [group beginUndoGrouping];
+        @try {
+            complete = indexFile();
+        } @finally {
+            [context processPendingChanges];
+            [group endUndoGrouping];
+            if (!complete && group.canUndo) {
+                [group undo];
+                [context processPendingChanges];
+            }
+        }
+    } @finally {
+        context.undoManager = previous;
+        [group release];
+        [previous release];
+    }
+    return complete;
+}
+
+NSString* DicomDatabasePrepareImportedReport(NSManagedObjectContext* context, NSString* extractedPath, NSString* reportsDirectory, NSString* filename, NSError** error) {
+    return HorosPrepareImportedReport((N2ManagedObjectContext*)context, extractedPath, reportsDirectory, filename, error);
 }
 
 BOOL DicomDatabaseReportsHaveSameContents(NSString* existing, NSString* incoming) {

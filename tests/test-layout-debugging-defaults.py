@@ -11,9 +11,9 @@ for every later run, of any build. AppKit, asked why the window is there, then
 lists every preference domain on the Mac that carries the key, which is how one
 badly-scoped debugging aid reads as two applications interfering.
 
-The visualizer still works for a debug build, from the registration domain, which
-is consulted the same way and never written down; and the log says when it is on,
-so the next such report answers itself.
+Debug builds through macOS 26 register the visualizer for the process. On macOS
+27 it can crash at quit after searching preferences, so it requires an explicit
+launch argument. In both cases the log reports when it is on.
 
 The launch adopts it in ApplicationPreferencesSetup, with the rest of the
 registration of the preferences: the checks read ApplicationPreferencesSetup.swift,
@@ -44,13 +44,13 @@ if written:
     failures.append('the launch still writes %s into the preference domain, %d time(s)'
                     % (key, len(written)))
 
-# --- and the debug build still gets the visualizer ---------------------------
+# --- the automatic visualizer is limited to earlier debug systems ------------
 adoption = re.search(r'#if !DEBUG\s*LayoutDebuggingDefaults\.adoptForThisProcessOnly\(\s*false\s*\)'
-                     r'\s*#else\s*LayoutDebuggingDefaults\.adoptForThisProcessOnly\(\s*true\s*\)'
-                     r'\s*#endif', application)
+                     r'\s*#else\s*LayoutDebuggingDefaults\.adoptForThisProcessOnly\('
+                     r'ProcessInfo\.processInfo\.operatingSystemVersion\.majorVersion\s*<\s*27\)'
+                     r'\s*#endif', re.sub(r'//[^\n]*', '', application))
 if not adoption:
-    failures.append('a debug build no longer switches the visualizer on for its own process, '
-                    'or a release build no longer leaves it alone')
+    failures.append('the visualizer must be automatic only in debug builds on macOS 26 and earlier')
 
 # --- the log carries the answer ----------------------------------------------
 if 'LayoutDebuggingDefaults.reportForCurrentProcess()' not in application:

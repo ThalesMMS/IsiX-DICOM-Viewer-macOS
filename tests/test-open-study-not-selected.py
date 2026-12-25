@@ -8,14 +8,19 @@ from the thumbnails, which are those of the row selected in the list: asked
 for study B while study A was selected, it opened A again.
 
 The thumbnails now stand for the line to open only when it is of their study;
-a line of another study opens by itself. ViewerOpener.swift is read as it is:
+a line of another study opens by itself. So does the series a hanging protocol
+chose, by its order of series or its rules, even when it is only one: with one
+window the thumbnail selected, the localizer as a rule, opened in its place.
+ViewerOpener.swift is read as it is:
 
 - text: the lists to open are taken from the lines, not from the thumbnails,
   when the thumbnails are of another study; the study of the thumbnails is read
-  from the series or the image they show.
+  from the series or the image they show. The opening by a hanging protocol says
+  whether the protocol chose the series.
 - rule: ViewerOpener.thumbnailsStand, taken as it is and compiled: the same
   study, or a study that is not known on either side, is the thumbnails'; another
-  study is not.
+  study is not. ViewerOpener.linesOpen likewise: the line opens for a protocol
+  that chose it, with one window too; without a choice the thumbnail opens.
 
 `<git revision>` as an optional argument reads the source from that revision,
 the negative control.
@@ -62,7 +67,7 @@ if 'Self.thumbnailsStand(forLineOf: (study as? NSManagedObject)?.objectID, thumb
     fail('the opening does not ask whether the thumbnails are of the study of the line to open')
 if 'let thumbnailsStudy = (matrixViewArray.first as? DicomSeries)?.study ?? (matrixViewArray.first as? DicomImage)?.series?.study' not in opening:
     fail('the study of the thumbnails is not read from the series or the image they show')
-lines = 'if (cells.count == 1 && selectedLines.count > 1) || !ofThumbnails {'
+lines = 'if Self.linesOpen(selectedLines.count, thumbnails: cells.count, standing: ofThumbnails, chosen: chosen) {'
 if lines not in opening:
     fail('a line of another study than the thumbnails\' still opens what the thumbnails show')
 branch = opening[opening.index(lines):]
@@ -71,13 +76,17 @@ if 'for line in selectedLines {' not in from_lines or 'matrixViewArray' in from_
     fail('the lines of another study are not opened by themselves')
 if 'for curFile in ThumbnailCellTag.rows(tags: cells.map(\\.tag), of: matrixViewArray) {' not in from_thumbnails:
     fail('the selected study no longer opens the series of its selected thumbnails')
+if 'if !chosen && cells.count > 1 && isRowType(selectedLine, "Series") {' not in opening:
+    fail('several selected thumbnails still take the place of the series a protocol chose')
+if 'chosen: HangingSeriesPlan.choosesSeries(currentHangingProtocol), request: request)' not in function(opener, '    private func openTiled('):
+    fail('the opening by a hanging protocol does not say whether the protocol chose the series')
 print('ok: text - a line of another study than the thumbnails\' opens by itself; the selected study opens its thumbnails')
 
 if shutil.which('xcrun') is None:
     print('skipped: the rule needs xcrun (swiftc)', file=sys.stderr)
     sys.exit(SKIPPED)
 
-RULE = function(opener, '    nonisolated static func thumbnailsStand<')
+RULE = function(opener, '    nonisolated static func thumbnailsStand<') + function(opener, '    nonisolated static func linesOpen(')
 MAIN = r'''
 import Foundation
 
@@ -97,6 +106,13 @@ check(ViewerOpener.thumbnailsStand(forLineOf: Optional<NSUUID>.none, thumbnailsO
 check(ViewerOpener.thumbnailsStand(forLineOf: Optional<String>.none, thumbnailsOf: Optional<String>.none), "nothing known is not the thumbnails'")
 check(ViewerOpener.thumbnailsStand(forLineOf: "1.2.3", thumbnailsOf: "1.2.3") && !ViewerOpener.thumbnailsStand(forLineOf: "1.2.3", thumbnailsOf: "1.2.4"),
       "the rule does not compare the studies by value")
+
+check(ViewerOpener.linesOpen(1, thumbnails: 1, standing: true, chosen: true), "with one window the series the protocol chose gives way to the selected thumbnail")
+check(!ViewerOpener.linesOpen(1, thumbnails: 1, standing: true, chosen: false), "without a choice of the protocol the selected thumbnail does not open")
+check(ViewerOpener.linesOpen(1, thumbnails: 3, standing: true, chosen: true), "several selected thumbnails open in place of the series the protocol chose")
+check(ViewerOpener.linesOpen(4, thumbnails: 1, standing: true, chosen: false), "several lines with one thumbnail do not open")
+check(!ViewerOpener.linesOpen(4, thumbnails: 2, standing: true, chosen: false), "several thumbnails give way to the lines")
+check(ViewerOpener.linesOpen(1, thumbnails: 1, standing: false, chosen: false), "a line of another study gives way to the thumbnails")
 
 for failure in failures { print("FAIL: \(failure)") }
 exit(failures.isEmpty ? 0 : 1)

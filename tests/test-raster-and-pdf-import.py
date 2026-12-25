@@ -123,7 +123,7 @@ else:
     window = live[max(0, at - 600):at + 1200]
     if 'refusedByPolicy' not in window:
         failures.append('the reason is built but not carried to the refusal')
-    if 'refusals.refuse(newFile ?? "", reason: refusedByPolicy)' not in window:
+    if 'refusals.refuse(ImportedFileNames.name(forPath: newFile) ?? newFile ?? "", reason: refusedByPolicy)' not in window:
         failures.append('the refusal does not take the reason it was given')
 if 'refuse(_ path: String, reason: String)' not in refusals:
     failures.append('the report cannot be told a reason it could not work out for itself')

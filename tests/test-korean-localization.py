@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate Korean catalog formats and current host/preference XIB connections."""
 from collections import Counter
+import base64
 import importlib.util
 import json
 from pathlib import Path
@@ -12,7 +13,8 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / 'Horos/Resources/ko.lproj'
-VISIBLE = {'title', 'label', 'toolTip', 'placeholderString', 'alternateTitle', 'stringValue'}
+VISIBLE = {'title', 'label', 'toolTip', 'placeholderString', 'alternateTitle', 'stringValue',
+           'paletteLabel', 'headerToolTip'}
 TEXT_KEYS = {'title', 'toolTip', 'NSDisplayName', 'NSNullPlaceholder',
              'NSNoSelectionPlaceholder', 'NSDisplayPattern'}
 
@@ -59,7 +61,7 @@ assert en.keys() <= ko.keys(), 'Missing English catalog entries'
 assert load_tool('collect-localized-strings').keys().keys() <= ko.keys(), 'Missing current source keys'
 # Additional UI literals are identifiers, product/format labels or explicit XIB
 # nonlocalized placeholders; the shared residual contract must register these.
-TECHNICAL_UI = {'\nRW1wdHkgZmlsdGVyIHdpbGwgcm91dGUD4oCoQUxMIGltYWdlcwo\n',  # base64 in the nib, as its Korean value
+TECHNICAL_UI = {
     'JPEG Baseline', 'Soundex', 'return', 'option return', '%1.2f GB', '%1.2f KB', '%1.2f MB', '10 im/s', '10 im/s\n', '3D MPR', '3D SR', '3D VR', '3DCut', '60 im/s', 'AE Title:', 'AETitle', 'AETitleValue', 'BILINEAR', 'BLACK', 'CUBIC', 'Cobb', 'DatabaseAlbums.albums', 'Delaunay', 'LibreOffice (.odt)', 'Power Crust', 'Quicktime', 'REPLICATE', 'RLE', 'Return', 'SQL', 'TLS', 'TRUEPREDICATE', 'WL/WW', 'WL: WW:', 'YES', 'asdasd', 'asdasdasdqq', 'dd/bb/cc', 'https://www.dicom.dcm/dicomNodes.plist', 'macOS', 'mm:\t\tx:0 y:0 z:0', 'mmm', 'px:\t\tx:0 y:0 z:0', 'SCAN', 'wado', 'HTTPS', 'github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS',
     'DICOMCD', 'Pages (.pages)', 'https://www.dicom.dcm/OsiriXDB.plist',
     'ROIs:', 'BW -> RGB', '<< do not localize >>', 'OsiriX CT - 129',
@@ -68,6 +70,7 @@ TECHNICAL_UI = {'\nRW1wdHkgZmlsdGVyIHdpbGwgcm91dGUD4oCoQUxMIGltYWdlcwo\n',  # ba
     '<<A disc named %@ and containing %d DICOM files was mounted. THIS STRING IS JUST A PLACEHOLDER, no need to localize it.>>',
     'DICOMDIR:', 'WL/WW:', 'CLUT:', 'DICOM 1', 'URL:',
     'https://www.preferences-server.com/preferences.plist',
+    'PACS On-Demand',  # the name of the feature
     'WADO url',  # the field of a node, in the notice of a failed retrieve: two abbreviations
 }
 residual = load_tool('host-localization-residual')
@@ -91,7 +94,12 @@ for source in sources:
             assert translated.get(attr) == expected, f'Stale visible attribute: {source.name}: {text!r}'
         if original.tag == 'string' and original.get('key') in TEXT_KEYS:
             text = original.text or ''
-            assert (translated.text or '') == ko.get(text, text), f'Stale visible text: {source.name}: {text!r}'
+            value = translated.text or ''
+            if original.get('base64-UTF8') == 'YES':
+                text = base64.b64decode(text.strip() + '===').decode('utf-8')
+                value = base64.b64decode(value.strip() + '===').decode('utf-8')
+                assert '\x03' not in text + value
+            assert value == ko.get(text, text), f'Stale visible text: {source.name}: {text!r}'
 assert ko['Study'] == '검사'
 assert ko['Series'] == '시리즈'
 assert ko['Image'] == '영상'

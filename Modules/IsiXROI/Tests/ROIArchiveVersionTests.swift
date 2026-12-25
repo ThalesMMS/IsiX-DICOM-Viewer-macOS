@@ -239,4 +239,50 @@ import Testing
     @Test func version18WithoutTheMarkerIsRefused() {
         #expect(read(archive(named: "x", .unmarked), version: 18).refusal == .invalidValue)
     }
+
+    // MARK: The corner of a brush
+
+    /// A brush of 2 x 2 pixels whose up left corner is at `x`, `y`, through
+    /// version 2, all the reader is asked for.
+    func brush(atX x: NSNumber, y: NSNumber) -> Data {
+        let archiver = NSArchiver(forWritingWith: NSMutableData())
+        let holder = ROIArchiveRecord()
+        holder.points = []
+        archiver.encode(holder.points)
+        archiver.encode(NSStringFromRect(.zero) as NSString)
+        archiver.encode(NSNumber(value: Float(20)))                 // tPlain
+        for value: Float in [0, 2, 0, 0.5, 65535, 0, 0] { archiver.encode(NSNumber(value: value)) }
+        archiver.encode("brush" as NSString)
+        archiver.encode(nil)                                        // comments
+        archiver.encode(NSNumber(value: Float(0.5)))
+        archiver.encode(NSStringFromPoint(.zero) as NSString)
+        archiver.encode(NSNumber(value: Float(0.5)))
+        for side in [2, 0, 2, 0] { archiver.encode(NSNumber(value: Int32(side))) }
+        for corner in [x, y, x, y] { archiver.encode(corner) }
+        archiver.encode(Data([255, 0, 0, 255]) as NSData)
+        archiver.encode(Self.end as NSString)
+        return archiver.archiverData as Data
+    }
+
+    /// A corner below every number of 64 bits, or that reads as the lowest of
+    /// them, is an invalid value like any other out of range.
+    @Test func aBrushCornerFarBelowZeroIsRefused() {
+        let limit = ROIArchiveCoder.maximumTextureCorner, inside = NSNumber(value: 5)
+        for corner in [NSNumber(value: Int64.min), NSNumber(value: -1e30), NSNumber(value: -Double.infinity),
+                       NSNumber(value: Int64.max), NSNumber(value: limit + 1), NSNumber(value: -limit - 1)] {
+            for data in [brush(atX: corner, y: inside), brush(atX: inside, y: corner)] {
+                let reading = read(data, version: 2)
+                #expect(reading.refusal == .invalidValue && reading.record == nil && reading.inStep, "\(corner)")
+            }
+        }
+    }
+
+    @Test func aBrushCornerAtTheLimitIsRead() {
+        let limit = ROIArchiveCoder.maximumTextureCorner
+        for corner in [limit, -limit, 5] {
+            let reading = read(brush(atX: NSNumber(value: corner), y: NSNumber(value: -corner)), version: 2)
+            #expect(reading.refusal == .none && reading.inStep, "\(corner)")
+            #expect(reading.record?.textureUpLeftCornerX == Int32(corner) && reading.record?.textureUpLeftCornerY == Int32(-corner))
+        }
+    }
 }

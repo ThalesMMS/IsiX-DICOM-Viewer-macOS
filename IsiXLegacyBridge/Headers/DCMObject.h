@@ -39,8 +39,10 @@
 // dataset read from a file or made by the plugin, and written to a file.
 // The kit reads and writes uncompressed little endian files (explicit or
 // implicit VR); sequences are read past and not kept; compressed pixel data
-// is kept as read, undecoded. A file the plugin writes reaches the database
-// when the plugin adds it (-[BrowserController addFilesToDatabase:]).
+// is kept as read, undecoded, and is not written again: writing answers NO
+// unless the plugin put frames of its own in its place. A file the plugin
+// writes reaches the database when the plugin adds it
+// (-[BrowserController addFilesToDatabase:]).
 
 #import "IsiXLegacyBridgeDefines.h"
 #import "DCMAttribute.h"

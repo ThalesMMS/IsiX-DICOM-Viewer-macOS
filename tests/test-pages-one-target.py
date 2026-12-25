@@ -53,14 +53,12 @@ for name, text in sources.items():
 # two installed applications answer to - are not run by anything and are not
 # shipped: no file of them, and nothing in the project copies one.
 shipped = sorted(path.name for path in (root / 'Horos/Resources/ReportsToPDF').glob('*.applescript'))
-if shipped != ['word2pdf.applescript']:
-    failures.append('the report scripts shipped are %s, not the one for Word alone' % shipped)
+if shipped:
+    failures.append('report scripts are shipped again as files, which nothing runs: %s' % shipped)
 project = (root / 'Horos.xcodeproj/project.pbxproj').read_text()
-for name in ('pages2pdf.applescript', 'pages092pdf.applescript', 'pages2pages09.applescript'):
+for name in ('word2pdf.applescript', 'pages2pdf.applescript', 'pages092pdf.applescript', 'pages2pages09.applescript'):
     if name in project:
         failures.append('the project still copies %s into the application' % name)
-if 'ReportsToPDF/word2pdf.applescript' not in project:
-    failures.append("the project no longer copies Word's script, which is used")
 for path in (root / 'Horos/Resources').rglob('*.applescript'):
     if 'tell application "Pages"' in path.read_text(errors='replace'):
         failures.append('%s names Pages by its name' % path.relative_to(root))
@@ -98,7 +96,8 @@ func scripts(for pages: PagesApplication.Target) -> [(String, String)] {
      ("PDF: inventory", PagesPDFConversion.script(PagesPDFConversion.inventoryScriptSource, for: pages.identifier)),
      ("PDF: save", PagesPDFConversion.script(PagesPDFConversion.saveIfModifiedScriptSource, for: pages.identifier)),
      ("PDF: close", PagesPDFConversion.script(PagesPDFConversion.closeIfUnchangedScriptSource, for: pages.identifier)),
-     ("PDF: export", PagesPDFConversion.exportScript(for: pages.identifier))]
+     ("PDF: export", PagesPDFConversion.script(PagesPDFConversion.exportScriptSource, for: pages.identifier)),
+     ("PDF: access", PagesPDFConversion.script(PagesPDFConversion.accessScriptSource, for: pages.identifier))]
 }
 
 // Whichever Pages the lookup answers with, every script names that one and no other.
@@ -156,7 +155,7 @@ print("PASS: every script names the Pages it is given, for each identifier Pages
 with tempfile.TemporaryDirectory(prefix='horos-pages-target-') as folder:
     p = Path(folder)
     (p / 'main.swift').write_text(program)
-    built = subprocess.run(['xcrun', 'swiftc',
+    built = subprocess.run(['xcrun', 'swiftc', '-import-objc-header', str(root / 'Horos/Sources/HorosReportFileReplacement.h'),
                             str(root / 'Horos/Sources/PagesApplication.swift'),
                             str(root / 'Horos/Sources/MainActorCallbacks.swift'),
                             str(root / 'Horos/Sources/PagesDocumentFill.swift'),

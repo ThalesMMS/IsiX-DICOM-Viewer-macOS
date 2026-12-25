@@ -58,8 +58,10 @@ struct HorosDICOMStoreSource
     OFCondition prepare(T_ASC_Association* association, const char* sopClass, const char* path, bool reverseRole = true)
     {
         if (!lock.valid()) return EC_InvalidStream;
-        OFCondition result = file.loadFileUntilTag(path, EXS_Unknown, EGL_noChange,
-            DCM_MaxReadLength, ERM_autoDetect, DCM_PixelData);
+        // Complete the parse before starting the DIMSE exchange, so a
+        // truncated file fails this instance only. Large pixel values stay
+        // on disk and are streamed by DCMTK from the locked file.
+        OFCondition result = file.loadFile(path);
         if (result.bad()) return result;
 
         const E_TransferSyntax original = file.getDataset()->getOriginalXfer();
@@ -85,25 +87,17 @@ struct HorosDICOMStoreSource
         std::stable_sort(candidates.begin(), candidates.end(),
             [](const Candidate& lhs, const Candidate& rhs) { return lhs.rank < rhs.rank; });
 
-        bool loaded = false;
         result = DIMSE_NOVALIDPRESENTATIONCONTEXTID;
         for (const Candidate& candidate : candidates)
         {
             const DcmXfer accepted(candidate.syntax);
             const DcmXfer source(original);
-            // Exact matches stay on DCMTK's file-streaming path. Only pixel
-            // representation changes need a fully loaded dataset and codecs.
+            // Only pixel representation changes need codecs.
             const bool convert = [HorosDIMSEPolicy
                 requiresConversionAccepted:[NSString stringWithUTF8String:accepted.getXferID()]
                 original:[NSString stringWithUTF8String:source.getXferID()]];
             if (convert)
             {
-                if (!loaded)
-                {
-                    result = file.loadFile(path);
-                    if (result.bad()) return result;
-                    loaded = true;
-                }
                 DcmDataset* dataset = file.getDataset();
                 if (!dataset->canWriteXfer(accepted.getXfer()))
                 {
@@ -115,8 +109,8 @@ struct HorosDICOMStoreSource
                     result = DIMSE_SENDFAILED;
                     continue;
                 }
-                datasetToSend = dataset;
             }
+            datasetToSend = file.getDataset();
             presentationID = candidate.id;
             return EC_Normal;
         }

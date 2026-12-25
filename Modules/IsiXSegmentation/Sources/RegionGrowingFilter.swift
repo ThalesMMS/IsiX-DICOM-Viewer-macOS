@@ -90,10 +90,48 @@ public enum RegionGrowingFilter: Equatable, Sendable {
     }
 
     /// The seed voxel of a click at `point` (pixels of the image): x and y cut
-    /// to integers as a C cast cuts them; z is the image shown (`currentImage`)
-    /// when the whole volume grows (`slice` -1), else 0, the only plane.
+    /// to integers as a C cast cuts them; z is the image of the seed
+    /// (`currentImage`) when the whole volume grows (`slice` -1), else 0, the
+    /// only plane.
     public static func seed(x: Double, y: Double, slice: Int, currentImage: Int) -> (x: Int, y: Int, z: Int) {
         (cInteger(x), cInteger(y), slice == -1 ? currentImage : 0)
+    }
+
+    /// The image the seed is on: when the whole volume grows (`slice` -1) the
+    /// one clicked, whatever is shown since, or the one shown for a seed whose
+    /// image is not known; else the one shown, which is the one that grows.
+    public static func seedImage(slice: Int, clicked: Int?, shown: Int) -> Int {
+        slice == -1 ? clicked ?? shown : shown
+    }
+}
+
+/// The image of a series a seed was clicked on: its place in its time point.
+public struct RegionGrowingClickedImage<Image: AnyObject> {
+    /// The seed, in pixels of the image.
+    public let point: CGPoint
+    /// The place of the image among those of its time point.
+    public let slice: Int
+    private let movie: Int
+    private let sliceCount: Int
+    private weak var image: Image?
+
+    /// The click at `point` on image `slice` of `images`, those of time point
+    /// `movie`; nil for an image that is not there.
+    public init?(point: CGPoint, slice: Int, movie: Int, of images: [Image]) {
+        guard images.indices.contains(slice) else { return nil }
+        self.point = point
+        self.slice = slice
+        self.movie = movie
+        sliceCount = images.count
+        image = images[slice]
+    }
+
+    /// Whether the series still has that image in that place among as many
+    /// slices: not once it was replaced, reordered or cut. `images` gives the
+    /// images of a time point.
+    public func isStill(in images: (_ movie: Int) -> [Image]) -> Bool {
+        let now = images(movie)
+        return now.count == sliceCount && image != nil && now[slice] === image
     }
 }
 

@@ -105,6 +105,28 @@ public final class RISRequestAlert: NSObject {
         return String(format: NSLocalizedString("No study matching %@ is in the database or on the PACS On-Demand nodes (%@).", comment: "RIS request: not found on demand"), filters, nodes.joined(separator: ", "))
     }
 
+    /// Why an OpenDB left the database that was shown.
+    enum DatabaseRefusal: String {
+        /// No database opens there, and none can be made there.
+        case notOpened
+        /// The Database.sql there is not a database index.
+        case unrecognizedIndex
+        /// A Horos database this installation has not adopted: opening it converts its index.
+        case horosDatabase
+    }
+
+    /// An OpenDB that was not carried out.
+    static func databaseNotOpened(at path: String, because refusal: DatabaseRefusal) -> String {
+        switch refusal {
+        case .notOpened:
+            return String(format: NSLocalizedString("The database at \"%@\" could not be opened or created. The database shown before stays open.", comment: "RIS request: OpenDB failed"), path)
+        case .unrecognizedIndex:
+            return String(format: NSLocalizedString("The Database.sql at \"%@\" is not a database index IsiX DICOM Viewer can read, and was not touched. The database shown before stays open.", comment: "RIS request: OpenDB failed"), path)
+        case .horosDatabase:
+            return String(format: NSLocalizedString("\"%@\" is a database made by Horos, and opening it here upgrades it. Open it once with Open Database Folder, which asks first. The database shown before stays open.", comment: "RIS request: OpenDB refused"), path)
+        }
+    }
+
     /// A request that was dropped, named. The alert of a link no longer says
     /// it, since the link is carried out once the user turns the links on;
     /// the selector stays for the plugins that were given it.

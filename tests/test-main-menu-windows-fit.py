@@ -25,8 +25,8 @@ Every copy is compiled and loaded without its bindings (tests/pane_titles.py):
   of the main nib are those of three items of the database window's toolbar.
   FILTERS names the two the code of the window lays out again: the nib gives
   them the small size and 106 points, and DatabaseBrowserLayout makes each of
-  the regular size, in the system font, as wide as the widest of its items and
-  its margin, and never under 124 points. They are measured as the code leaves
+  the regular size, in the system font, as wide as the widest of the items of
+  the two and its margin, and never under 124 points. They are measured as the code leaves
   them, and the source has to hold what does it. They were 124 points wide in
   every language, and the modality filter read «Все модальности», which needs
   137, cut: the measure is checked against it, at those 124 points. IMAGE_ONLY
@@ -71,17 +71,17 @@ LANGUAGES = ('en', 'ar', 'de', 'es', 'fr', 'hi', 'it-IT', 'ja-JP', 'ko', 'pt-BR'
 # regular size, in the system font, and as wide as the widest of its items needs. The frame and the size of the nib
 # are never shown.
 LAYOUT = ROOT / 'Horos/Sources/DatabaseBrowserLayout.swift'
-PREPARED = ROOT / 'Horos/Sources/BrowserController+Window.swift'
+PREPARED = ROOT / 'Horos/Sources/BrowserToolbar.swift'
 FILTERS = {
-    'timeIntervalView': 'if let view = horos_timeIntervalView { DatabaseBrowserLayout.prepareFilterView(view) }',
-    'modalityFilterView': 'if let view = horos_modalityFilterView { DatabaseBrowserLayout.prepareFilterView(view) }',
+    'timeIntervalView': '(browser.horos_timeIntervalView, NSLocalizedString(',
+    'modalityFilterView': '(browser.horos_modalityFilterView, NSLocalizedString(',
 }
 LAID_OUT = (
     'popup.controlSize = .regular',
     'popup.font = .systemFont(ofSize: NSFont.systemFontSize)',
-    'let titles = popup.itemArray.filter { !$0.isSeparatorItem && !$0.isHidden }.map(\\.title)',
-    'let widths = titles.map { NSAttributedString(string: $0, attributes: attributes).size().width }',
-    'popup.widthAnchor.constraint(equalToConstant: filterWidth(itemWidths: widths)).isActive = true',
+    'widths += popup.itemArray.filter { !$0.isSeparatorItem && !$0.isHidden }',
+    '.map { NSAttributedString(string: $0.title, attributes: attributes).size().width }',
+    'for popup in popups { popup.widthAnchor.constraint(equalToConstant: filterWidth(itemWidths: widths)).isActive = true }',
     'max(filterMinimumWidth, (itemWidths.max() ?? 0).rounded(.up) + filterTitleMargin)',
 )
 MINIMUM = re.compile(r'static let filterMinimumWidth: CGFloat = (\d+)\n')

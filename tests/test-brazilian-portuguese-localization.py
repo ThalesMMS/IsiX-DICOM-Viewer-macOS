@@ -41,7 +41,7 @@ literal_percent = {
 }
 # Portuguese cognates, units, product/protocol names, internal sentinels and
 # dummy IB sample values. English exceptions already belong to the shared
-# host contract. This list only accounts for additional current XIB texts.
+# host contract. This list covers additional catalog and XIB texts.
 ui_same = {
     'JPEG Baseline', 'AETitle:',  # a DICOM transfer syntax's and attribute's own names
     'WL: WW:', 'WL/WW', 'WL/WW:', 'dd/bb/cc', '10 im/s', '10 im/s\n', '60 im/s',
@@ -60,12 +60,13 @@ ui_same = {
     # Words Brazilian Portuguese writes as English does, the keys of the keyboard,
     # and the design-time items of a menu.
     'Menu', 'Host', 'Host:', 'Linear', 'Slab:', '%d pixels', 'option return',
+    'Aorta', 'Detector', 'Original', '%ld voxels',
     # The DIMSE status of a failed retrieve, as the print script's « o status %d ».
     'status 0x%@', 'status 0x%@ %@',
     'Item', 'Item 1', 'Item 3', 'Volume: XXX cm3\nA\nB\nC\nD',
     # The names of an attribute, of an algorithm, of a file format, of a film
     # destination of a DICOM print and of two applications.
-    'AETitle', 'Power Crust', 'Papyrus', 'Magazine', 'Mail', 'TextEdit (.rtf)',
+    'AETitle', 'Manual', 'PACS On-Demand', 'Power Crust', 'Papyrus', 'Magazine', 'Mail', 'TextEdit (.rtf)',
     # The predefined values of a surface carry the names of window level presets, which are stored.
     'CT - Bone', 'CT - Metal', 'CT - Skin',
 }
@@ -85,7 +86,8 @@ range_ends = [key for key in ('From:', 'To:', 'From', 'To', 'from:', 'to:', 'to'
 assert len({pt[key] == key for key in range_ends}) <= 1, \
     f'A range has its ends in two languages: {[pt[key] for key in range_ends]}'
 
-visible = {'title', 'label', 'toolTip', 'placeholderString', 'alternateTitle', 'stringValue'}
+visible = {'title', 'label', 'toolTip', 'placeholderString', 'alternateTitle', 'stringValue',
+           'paletteLabel', 'headerToolTip'}
 text_keys = visible | {'NSDisplayName', 'NSDisplayPattern', 'NSNullPlaceholder', 'NSNoSelectionPlaceholder'}
 def is_text(node):
     return node.tag == 'string' and node.get('key') in text_keys

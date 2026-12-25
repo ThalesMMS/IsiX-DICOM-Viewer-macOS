@@ -68,7 +68,7 @@ public final class N2XMLRPCWebServiceClient: N2RedundantWebServiceClient {
 
         let doc: XMLDocument
         do {
-            doc = try XMLDocument(data: result ?? Data(), options: [])
+            doc = try XMLDocument(data: result ?? Data(), options: .nodeLoadExternalEntitiesNever)
         } catch {
             NSException.raise(.genericException, format: "%@", arguments: getVaList([(error as NSError).description as NSString]))
             return nil

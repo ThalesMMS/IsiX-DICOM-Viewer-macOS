@@ -27,23 +27,101 @@ struct PresentationStateOverlayTests {
         #expect(PresentationStateOverlay.shape(kind: "POINT", text: nil, points: []) == nil)
     }
 
-    @Test func aCircleIsItsCentreAndRimAndAnEllipseTheBoxOfItsPoints() {
+    @Test func anOvalStoresTheCentreAndBothRadii() {
         #expect(PresentationStateOverlay.shape(kind: "CIRCLE", text: nil, points: [a, b])
-                == .oval(CGRect(x: 5, y: 15, width: 10, height: 10)))
-        #expect(PresentationStateOverlay.shape(kind: "ELLIPSE", text: nil, points: [a, b, CGPoint(x: 8, y: 30)])
-                == .oval(CGRect(x: 8, y: 20, width: 5, height: 10)))
-        #expect(PresentationStateOverlay.shape(kind: "CIRCLE", text: nil, points: [a])
-                == .oval(CGRect(x: 10, y: 20, width: 0, height: 0)))
+                == .oval(CGRect(x: 10, y: 20, width: 5, height: 5)))
+        let horizontal = [CGPoint(x: 30, y: 40), CGPoint(x: 50, y: 40), CGPoint(x: 40, y: 35), CGPoint(x: 40, y: 45)]
+        #expect(PresentationStateOverlay.shape(kind: "ELLIPSE", text: nil, points: horizontal)
+                == .oval(CGRect(x: 40, y: 40, width: 10, height: 5)))
+        let vertical = horizontal.map { CGPoint(x: $0.y, y: $0.x) }
+        #expect(PresentationStateOverlay.shape(kind: "ELLIPSE", text: nil, points: vertical)
+                == .oval(CGRect(x: 40, y: 40, width: 5, height: 10)))
+        #expect(PresentationStateOverlay.shape(kind: "CIRCLE", text: nil, points: [a]) == nil)
+        #expect(PresentationStateOverlay.shape(kind: "ELLIPSE", text: nil, points: [a, b, a]) == nil)
+        #expect(PresentationStateOverlay.shape(kind: "ELLIPSE", text: nil, points: [a, b, b, a]) == nil)
     }
 
-    @Test func thePresentationOfAnImageIsFoundByItsUIDAndTheFirstFrameThatMatches() {
-        let frames = PresentationStateOverlay.candidateFrames(frameInFile: 0, recordedFrame: 0)
-        #expect(frames == [1, 1, 1])
-        #expect(PresentationStateOverlay.candidateFrames(frameInFile: 3, recordedFrame: 7) == [4, 3, 7])
-        let presentations = [(sopInstanceUID: "1.2", frameNumber: 3), (sopInstanceUID: "1.2", frameNumber: 4), (sopInstanceUID: "1.3", frameNumber: 1)]
-        #expect(PresentationStateOverlay.presentationIndex(sopInstanceUID: "1.2", frames: [4, 3, 7], in: presentations) == 1)
-        #expect(PresentationStateOverlay.presentationIndex(sopInstanceUID: "1.2", frames: [9, 3], in: presentations) == 0)
-        #expect(PresentationStateOverlay.presentationIndex(sopInstanceUID: "1.4", frames: [1], in: presentations) == nil)
+    @Test func aTiltedEllipsePreservesTheAxisEndpointsAndArea() {
+        let axes = [CGPoint(x: 34, y: 32), CGPoint(x: 46, y: 48), CGPoint(x: 36, y: 43), CGPoint(x: 44, y: 37)]
+        guard case .closedContour(let contour) = PresentationStateOverlay.shape(kind: "ELLIPSE", text: nil, points: axes)
+        else { Issue.record("A tilted ellipse needs a closed contour"); return }
+        for endpoint in axes {
+            #expect(contour.contains { abs($0.x - endpoint.x) < 0.0001 && abs($0.y - endpoint.y) < 0.0001 })
+        }
+        var twiceArea: CGFloat = 0
+        for i in contour.indices {
+            let p = contour[i], q = contour[(i + 1) % contour.count]
+            twiceArea += p.x * q.y - p.y * q.x
+        }
+        #expect(abs(abs(twiceArea) / 2 - 50 * .pi) < 0.005)
+    }
+
+    /// The corners are those a presentation state writes for the area: its
+    /// top left and bottom right as shown, in the pixels of the image.
+    @Test(arguments: [
+        (0, false, CGPoint(x: 20, y: 65), CGPoint(x: 10, y: 5), CGPoint(x: 210, y: 105)),
+        (90, false, CGPoint(x: 130, y: 100), CGPoint(x: 10, y: 105), CGPoint(x: 210, y: 5)),
+        (180, false, CGPoint(x: 200, y: 45), CGPoint(x: 210, y: 105), CGPoint(x: 10, y: 5)),
+        (270, false, CGPoint(x: 90, y: 10), CGPoint(x: 210, y: 5), CGPoint(x: 10, y: 105)),
+        (0, true, CGPoint(x: 200, y: 65), CGPoint(x: 210, y: 5), CGPoint(x: 10, y: 105)),
+        (90, true, CGPoint(x: 130, y: 10), CGPoint(x: 10, y: 5), CGPoint(x: 210, y: 105)),
+        (180, true, CGPoint(x: 20, y: 45), CGPoint(x: 10, y: 105), CGPoint(x: 210, y: 5)),
+        (270, true, CGPoint(x: 90, y: 100), CGPoint(x: 210, y: 105), CGPoint(x: 10, y: 5)),
+    ] as [(Int, Bool, CGPoint, CGPoint, CGPoint)])
+    func aDisplayPositionIsAFractionOfTheAreaAsShown(rotation: Int, flipped: Bool, point: CGPoint, topLeft: CGPoint, bottomRight: CGPoint) {
+        let area = CGRect(x: 10, y: 5, width: 200, height: 100)
+        func pixel(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            PresentationStateOverlay.pixel(display: CGPoint(x: x, y: y), area: area, rotation: rotation, flipped: flipped)
+        }
+        func near(_ a: CGPoint, _ b: CGPoint) -> Bool { hypot(a.x - b.x, a.y - b.y) < 1e-9 }
+        #expect(near(pixel(0.05, 0.6), point))
+        #expect(near(pixel(0, 0), topLeft) && near(pixel(1, 1), bottomRight))
+        #expect(near(pixel(0.5, 0.5), CGPoint(x: 110, y: 55)))
+    }
+
+    @Test func eachImageGetsTheNewestStateThatRefersToIt() {
+        func choose(_ created: [String], _ references: [Set<Int>], images: Int = 3) -> (states: [Int?], passedOver: [Int]) {
+            PresentationStateOverlay.newestStates(imageCount: images, created: created) { references[$0].contains($1) }
+        }
+        // One state for each image marked: none is left out.
+        let apart = choose(["20260101", "20260102"], [[0], [2]])
+        #expect(apart.states == [0, nil, 1] && apart.passedOver.isEmpty)
+        // Two on the second image: the newer, wherever it is in the series; the older keeps the first.
+        let shared = choose(["20260102120000", "20260101130000"], [[1, 2], [0, 1]])
+        #expect(shared.states == [1, 0, 0] && shared.passedOver == [1])
+        let three = choose(["20260101", "20260103", "20260102"], [[0], [0], [0]], images: 1)
+        #expect(three.states == [1] && three.passedOver == [0, 2])
+        // Of one time, or of none: the later in the series; one without a date goes before any.
+        #expect(choose(["", ""], [[0], [0]], images: 1).states == [1])
+        #expect(choose(["20260101", ""], [[0], [0]], images: 1).states == [0])
+        #expect(choose([], []).states == [nil, nil, nil])
+    }
+
+    @Test func aStateIsNamedByItsLabelAndItsTime() {
+        let stamp = PresentationStateOverlay.creationStamp(date: "2026.01.02", time: "12:30:05.250000")
+        #expect(stamp == "20260102123005.250000")
+        #expect(PresentationStateOverlay.creationStamp(date: "", time: "120000").isEmpty)
+        #expect(PresentationStateOverlay.stateName(label: " MARKS ", sopInstanceUID: "1.2", created: stamp) == "MARKS (2026-01-02 12:30:05)")
+        #expect(PresentationStateOverlay.stateName(label: "", sopInstanceUID: "1.2", created: "20260102") == "1.2 (2026-01-02)")
+        #expect(PresentationStateOverlay.stateName(label: "MARKS", sopInstanceUID: "1.2", created: "") == "MARKS")
+    }
+
+    @Test func theSOPAndOneBasedFrameMustBothMatchInAnyViewerOrder() {
+        for selected in [[1, 3], [2], [4], [1, 2, 3, 4]] {
+            let presentations = selected.map { (sopInstanceUID: "1.2", frameNumber: $0) }
+                + [(sopInstanceUID: "1.3", frameNumber: 2)]
+            for order in [[0, 1, 2, 3], [3, 2, 1, 0]] {
+                let applied = order.compactMap { index -> Int? in
+                    guard let frame = PresentationStateOverlay.frameNumber(frameInFile: index),
+                          let match = PresentationStateOverlay.presentationIndex(sopInstanceUID: "1.2", frames: [frame],
+                                                                                 in: presentations) else { return nil }
+                    return presentations[match].frameNumber
+                }
+                #expect(applied == order.map { $0 + 1 }.filter { selected.contains($0) })
+            }
+        }
+        #expect(PresentationStateOverlay.frameNumber(frameInFile: -1) == nil)
+        #expect(PresentationStateOverlay.frameNumber(frameInFile: Int.max) == nil)
     }
 
     @Test func onlyAMagnifiedAreaSetsTheScale() {

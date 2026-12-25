@@ -38,7 +38,9 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXContracts
 import IsiXDatabase
+import IsiXStorage
 
 // The browser's database: switching to another one, the notifications of the
 // database shown, the refreshes they cause (throttled during an import), the
@@ -265,7 +267,9 @@ extension BrowserController {
                                                                             distant.value(forKey: "studyInstanceUID") as? String) {
                 local = candidate as AnyObject
             }
-            if let local = local as? DicomStudy, (local.rawNoFiles()?.intValue ?? 0) >= (distant.noFiles()?.intValue ?? 0) {
+            let reported = distant.noFiles()?.intValue ?? 0
+            if let local = local as? DicomStudy,
+               local.localFileCount.here(reported: reported, nothingMissing: { distant.lastRetrieveStands(reported: reported) }) >= reported {
                 modified = true
                 updated.replaceObject(at: updated.index(of: distant), with: local)
             }
@@ -300,8 +304,9 @@ extension BrowserController {
         return false
     }
 
-    /// Selects the study in the list, and the whole database when an album, a search or a time interval hides it; a
-    /// study of another database shows that database only when `switchingDatabase`, asked for (BrowserStudySelection).
+    /// Selects the study in the list, and the whole database when an album, a search or a time interval hides it. The
+    /// modality alone shows the whole database, and a study of another database shows that one, only when
+    /// `switchingDatabase`, asked for (BrowserStudySelection).
     /// A local study or a study on a PACS node; NO, with the reason, when it cannot be listed.
     @objc(selectThisStudy:)
     func selectThisStudy(_ study: Any!) -> Bool { selectThisStudy(study, switchingDatabase: true) }
@@ -329,7 +334,8 @@ extension BrowserController {
         let selectedRow = outline?.selectedRowIndexes.first ?? NSNotFound
         let item = selectedRow == NSNotFound ? nil : outline?.item(atRow: selectedRow) as AnyObject?
         let selected = BrowserObjC.literallyEqual(item?.value(forKey: "type") as? String, "Study") ? item : item?.value(forKey: "study") as AnyObject?
-        if BrowserObjC.literallyEqual(uid, selected?.value(forKey: "studyInstanceUID") as? String) {
+        if let selected, BrowserObjC.literallyEqual(uid, selected.value(forKey: "studyInstanceUID") as? String),
+           selected === study || isLocalStudy(study, selected) ?? listedPatient(study).isSame(as: listedPatient(selected)) {
             return true
         }
 
@@ -349,14 +355,16 @@ extension BrowserController {
 
         // Rebuilt even in a hidden window: the study may have arrived since.
         refreshStudyList(whileHidden: true)
-        var row = rowOfListedStudy(uid)
+        var row = rowOfListedStudy(study, uid: uid)
 
-        let filtered = (horos_albumTable?.selectedRow ?? 0) > 0 || ((self.searchString as NSString?)?.length ?? 0) > 0 || self.timeIntervalType != 0
-        if row == nil && filtered && study is DicomStudy {
+        if row == nil, study is DicomStudy,
+           BrowserStudySelection.listsEntireDatabase(requested: switchingDatabase, album: (horos_albumTable?.selectedRow ?? 0) > 0,
+                                                     search: ((self.searchString as NSString?)?.length ?? 0) > 0,
+                                                     timeInterval: self.timeIntervalType != 0, modality: horos_modalityFilterForQueries != nil) {
             // A local study HAS to be found: the entire database is listed.
             showEntireDatabase()
             refreshStudyList(whileHidden: true)
-            row = rowOfListedStudy(uid)
+            row = rowOfListedStudy(study, uid: uid)
         }
 
         if let row, row != -1, let outline {
@@ -368,18 +376,17 @@ extension BrowserController {
 
         // In the list is where a viewer is opened from, so a study that is in
         // the database and not in the list - imported a moment ago, or hidden
-        // behind an album, a search or a date filter - stops here.
+        // behind an album, a search, a date or a modality filter - stops here.
         return refuseToSelectStudy(managedStudy, reason: StudyNotOpenedReason.reasonForStudyNotListed(uid))
     }
 
-    /// The outline's row of the listed study with this UID: a DicomStudy or a
-    /// study on a node alike. Nil when it is not listed, -1 when listed with
-    /// no row.
-    private func rowOfListedStudy(_ uid: String?) -> Int? {
-        guard let uid, let listed = horos_outlineViewArray as NSArray? else { return nil }
-        let index = (listed.value(forKey: "studyInstanceUID") as? NSArray)?.index(of: uid) ?? NSNotFound
-        guard index != NSNotFound else { return nil }
-        return horos_databaseOutline?.row(forItem: listed.object(at: index)) ?? -1
+    /// The outline's row of the listed study with this UID and the patient of `study`, local or of a
+    /// node. Nil when it is not listed, -1 when listed with no row.
+    private func rowOfListedStudy(_ study: AnyObject, uid: String?) -> Int? {
+        guard let listed = horos_outlineViewArray,
+              let index = BrowserStudySelection.row(ofStudy: uid, patient: listedPatient(study), in: listed, isStudy: { isLocalStudy(study, $0) },
+                                                    studyUID: { StudyListItem.studyInstanceUID($0) }, patientOf: { listedPatient($0) }) else { return nil }
+        return horos_databaseOutline?.row(forItem: listed[index]) ?? -1
     }
 
     // MARK: Deprecated accessors
@@ -462,7 +469,7 @@ extension BrowserController {
     @available(*, deprecated)
     @objc(loadDatabase:)
     func loadDatabase(_ path: String!) {
-        self.database = DicomDatabase(atPath: path)
+        if let database = DicomDatabase(atPath: path) { self.database = database }
     }
 
     @available(*, deprecated)
@@ -500,7 +507,7 @@ extension BrowserController {
         if isBonjour {
             NSException(name: .genericException, reason: "TODO do something smart :P", userInfo: nil).raise()
         }
-        self.database = DicomDatabase(atPath: a)
+        if let database = DicomDatabase(atPath: a) { self.database = database }
     }
 
     @available(*, deprecated)
@@ -520,9 +527,7 @@ extension BrowserController {
         // An SQL file.
         if (path as NSString).pathExtension != "sql" { NSLog("**** No SQL extension ???") }
         let folder = (path as NSString).deletingLastPathComponent as NSString
-        if let location = try? NSString(contentsOfFile: folder.appendingPathComponent("DBFOLDER_LOCATION"), usedEncoding: nil) {
-            return location as String
-        }
+        if let location = DatabaseVolume.dataFolder(ofDatabaseIn: folder as String) { return location }
         if FileManager.default.fileExists(atPath: folder.appendingPathComponent("DATABASE.noindex")) {
             return folder.deletingLastPathComponent
         }
@@ -540,4 +545,16 @@ extension BrowserController {
         let index = ((DatabaseLocation.existingDataDirectory(inFolder: path) ?? "") as NSString).appendingPathComponent("Database.sql")
         return FileManager.default.fileExists(atPath: index) ? index : nil
     }
+}
+
+/// Whether the row is the local study `study`; nil when either is of a node, and only the patient tells.
+private func isLocalStudy(_ study: AnyObject, _ row: Any) -> Bool? {
+    guard let study = study as? DicomStudy, let listed = row as? DicomStudy else { return nil }
+    return study.objectID == listed.objectID || listedPatient(study).hasDatabaseKey(of: listedPatient(listed))
+}
+
+/// Whose a row of the study list is: of a local study, or as a node answers it.
+private func listedPatient(_ row: Any) -> StudyPatientIdentity {
+    if let study = row as? DicomStudy { return StudyPatientIdentity(study) }
+    return (row as? DCMTKQueryNode)?.answeredPatient ?? StudyPatientIdentity(patientID: nil, name: nil, databaseKey: nil)
 }

@@ -178,6 +178,17 @@ final class DICOMListenerController {
                 preferences.set(limited, for: key)
             }
         }
+        storeTLSTitleAsListener()
+    }
+
+    /// With "Same as Listener" on, AETITLE as the TLS listener's title too,
+    /// stored because the queries, the sends and the plugins read that key
+    /// themselves. Main thread only, as AETITLE.
+    private func storeTLSTitleAsListener() {
+        guard preferences[ListenerPreferences.tlsUsesSameAETitle],
+              let title = ListenerAETitle.limited(preferences[NetworkPreferences.aeTitle]),
+              title != preferences[ListenerPreferences.tlsAETitle] else { return }
+        preferences.set(title, for: ListenerPreferences.tlsAETitle)
     }
 
     // MARK: - Starting and stopping
@@ -202,6 +213,8 @@ final class DICOMListenerController {
             preferences.set(true, for: NetworkPreferences.usesStoreSCP)
         }
         let settings = ListenerSettings(preferences: preferences)
+        // The titles stored above are no change to restart for again.
+        appliedSettings = settings
         start(tls: false, settings: settings)
         start(tls: true, settings: settings)
 
@@ -325,9 +338,19 @@ final class DICOMListenerController {
     /// Restarts the listeners when their settings differ from those they were
     /// started with: on, off, another port, title or timeout.
     func applySettingsIfChanged() {
+        storeTLSTitleAsListener()
         if ListenerSettings(preferences: preferences) != appliedSettings {
             applySettings()
         }
+    }
+
+    /// Restarts the listeners because the certificate of the TLS listener is
+    /// another one: it loads that once, when it starts, and the settings compared
+    /// above do not have it. Nothing to do while that listener is off. While the
+    /// listeners already stop for other settings, their start loads it: it comes
+    /// from the main run loop, after this.
+    func applyTLSIdentity() {
+        if ListenerSettings(preferences: preferences).tlsListener { applySettings() }
     }
 
     /// Stops the listeners and starts them as the settings now say. A listener

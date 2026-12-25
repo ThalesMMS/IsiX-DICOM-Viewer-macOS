@@ -79,10 +79,11 @@ OUTSIDE = {
                                               'series, and speaks to no node',
 }
 # What writes to the unified log, the standard error or the standard output.
+# `ListenerLog.notice` and the adapter's IsiXDCMTKListenerNotice write a line anyone reads whole, not as <private>.
 # `_rejectRequest` is the reason a request of the shared database is closed with, which is logged.
-CALL = re.compile(r'\b(NSLog|storeSCUDiagnostic|print|debugPrint|standardError\.write|N2LogStackTraceMessage|os_log|environment\.log'
+CALL = re.compile(r'\b(NSLog|storeSCUDiagnostic|print|debugPrint|standardError\.write|N2LogStackTraceMessage|os_log|environment\.log|ListenerLog\.notice'
                   r'|_rejectRequest)\s*\(')
-OBJC_CALL = re.compile(r'\b(?:fprintf|printf|NSLog|N2LogStackTraceMessage)\s*\(|\bCOUT\b|\bCERR\b|lockCerr\(\)')
+OBJC_CALL = re.compile(r'\b(?:fprintf|printf|NSLog|N2LogStackTraceMessage|IsiXDCMTKListenerNotice)\s*\(|\bCOUT\b|\bCERR\b|lockCerr\(\)')
 
 
 def read(path):
@@ -398,6 +399,7 @@ REFUSED_CONTROLS = {
         ('NSLog("---- excluded series %@ clicked: not retrieved", placeholder.seriesDescription)', 'placeholder.seriesDescription'),
         ('NSLog("Search For %@: %@", kind,\n      searchString ?? "(null)")', 'searchString'),
         ('print("retrieving \\(node.name)")', 'node.name'),
+        ('ListenerLog.notice("C-FIND for \\(study.patientName) refused")', 'study.patientName'),
     ),
     'the name of a file': (
         ('NSLog("---- WADO: wrote %@", (file as NSString).lastPathComponent)', 'lastPathComponent'),
@@ -434,6 +436,7 @@ ACCEPTED_CONTROLS = (
     'NSLog("------ WADO retrieve incomplete: %@", manifest.logDetail(limit: 20))',
     'NSLog("---- %@: %@ files of %d", failure.category.rawValue, failure.logReason, Int32(paths.count))',
     'NSLog("***** unknown class: %@", String(describing: type(of: item)))',
+    'ListenerLog.notice(ListenerAcceptance.turnedOffLogLine(command, peerAddress: peerAddress))',
 )
 
 # The text of a notice, shown or not: refused whole, accepted by its title and its length.

@@ -78,6 +78,19 @@ import Testing
         #expect(empty.point(position: 0, area: 0) == CGPoint(x: 44, y: 20))
     }
 
+    /// The curve ends where no lumen was measured and starts again after it;
+    /// a lone section between two of those is a run of its own.
+    @Test func theCurveDoesNotCrossASectionWithoutALumen() throws {
+        let chart = try #require(geometry(400, 120))
+        func points(_ areas: [(Double, Double)]) throws -> [CGPoint] { try areas.map { try #require(chart.point(position: $0.0, area: $0.1)) } }
+        #expect(chart.curve([(0, 20), (1, 18), (2, 20)]) == [try points([(0, 20), (1, 18), (2, 20)])])
+        #expect(chart.curve([(0, nil), (1, 20), (2, 18), (3, nil), (4, nil), (5, 19), (6, nil), (7, 20), (8, 21), (9, nil)])
+                == [try points([(1, 20), (2, 18)]), try points([(5, 19)]), try points([(7, 20), (8, 21)])])
+        #expect(chart.curve([(0, nil), (1, nil)]).isEmpty && chart.curve([]).isEmpty)
+        // What is not a number is left out, and ends no run.
+        #expect(chart.curve([(0, 20), (.nan, 18), (2, .infinity), (3, 20)]) == [try points([(0, 20), (3, 20)])])
+    }
+
     // MARK: The strip's widths
 
     @Test func aStripWithRoomGivesTheNumbersAndTheControlsWhatTheyAsk() {

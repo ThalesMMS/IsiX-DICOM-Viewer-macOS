@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""First use makes no data folder before it is answered, and a launch given its
-database location stores nothing when that location cannot be reached.
+"""First use makes no data folder before it is answered, and a launch stores
+nothing when its database location cannot be reached.
 
 At a first launch with no IsiX Data in Documents, the start waited for the
 volumes of the database while the class of the application was initialized,
@@ -14,12 +14,11 @@ database opens, once the answer has cleared the pending choice.
 When the location to open cannot be reached, +[DicomDatabase
 defaultBaseDirPath] and the wait for the volumes fell back to Documents by
 writing DATABASELOCATION=0 and DEFAULT_DATABASELOCATION=0 among the user's own
-values, also for a launch given its location as an argument: that replaced the
-location kept for the launches without arguments. Both now go through one
-function of IsiXPreferences (LaunchPreferenceMigrations.
-fallBackToDocumentsDatabase, tested in its module with and without arguments),
-whose values for a launch given its location are merged into the argument
-domain, as the default location given at the launch is.
+values: a disk unplugged once was forgotten, and the next launches stayed in
+Documents with the disk back. Both now go through one function of
+IsiXPreferences (LaunchPreferenceMigrations.fallBackToDocumentsDatabase, tested
+in its module with and without arguments), whose values are lent to the launch
+in the argument domain until the settings choose another location.
 
 Checked in the sources, as the launch reaches them only through the
 application. Pass --database <DicomDatabase.swift> or --lifecycle
@@ -85,8 +84,8 @@ opening = database[database.index('override init?(path p: String!, context c: NS
 if 'FileManager.default.confirmDirectory(atPath: basePath)' not in opening[:opening.index('sqlFilePath = DicomDatabase.sqlFilePath(')]:
     failures.append('a database that opens no longer makes its folder')
 
-# The fall back to Documents goes through IsiXPreferences, which stores nothing
-# for a launch given its location, and not while first use has still to answer.
+# The fall back to Documents goes through IsiXPreferences, which stores nothing,
+# and not while first use has still to answer.
 fallback = body(database, 'class func defaultBaseDirPath() -> String!')
 if not re.search(r'if !DatabaseFirstUse\.hasPendingChoice && \(path == nil \|\| !FileManager\.default\.fileExists\(atPath: path!\)\) \{\s*'
                  r'ApplicationPreferencesSetup\.fallBackToDocumentsDatabase\(\)', fallback):
@@ -98,15 +97,17 @@ for name, text in (('defaultBaseDirPath', fallback), ('waitForDatabaseVolumes', 
     if re.search(r'\.set\(', text):
         failures.append('%s writes a preference itself' % name)
 
+# The database erased at each startup is the one configured: whether to erase is
+# asked once the location is resolved, which suspends it when Documents stands in.
+opened = body(database, 'class func `default`() -> DicomDatabase!')
+if not ordered(opened, ('let defaultPath = self.defaultBaseDirPath()', 'if defaults[DatabasePreferences.erasesEntireDatabaseAtStartup] {',
+                        'DicomDatabaseObjC.appending(defaultPath, "DATABASE.noindex")', 'removeItem(atPath: databaseDir)')):
+    failures.append('the default database is erased without resolving first whether Documents stands in for it')
+
 setup = (sources / 'ApplicationPreferencesSetup.swift').read_text()
-if 'giveForThisLaunch(LaunchPreferenceMigrations.fallBackToDocumentsDatabase(in: preferences))' not in body(
+if 'launchOnlyValues.lend(LaunchPreferenceMigrations.fallBackToDocumentsDatabase(' not in body(
         setup, 'nonisolated static func fallBackToDocumentsDatabase()'):
-    failures.append('the fall back to Documents does not give a launch given its location the values for that launch only')
-migrations = (root / 'Modules/IsiXPreferences/Sources/LaunchPreferenceMigrations.swift').read_text()
-rule = body(migrations, 'public static func fallBackToDocumentsDatabase(in store: any PreferenceStore)')
-if not re.search(r'guard DatabasePreferences\.location\.isGivenAsLaunchArgument\(in: store\)\s*'
-                 r'\|\| DatabasePreferences\.defaultLocation\.isGivenAsLaunchArgument\(in: store\) else \{', rule):
-    failures.append('the fall back to Documents no longer leaves a location given at the launch out of the stored values')
+    failures.append('the fall back to Documents does not give its values to this launch only')
 
 # Nobody else writes Documents over the location: the modes are written by
 # IsiXPreferences, first use and the panes through the location pairs.
@@ -122,4 +123,4 @@ if failures:
     print('\n'.join('FAIL: ' + failure for failure in failures))
     sys.exit(1)
 print('PASS: no data folder is made before first use is answered, the one chosen is made as it opens, '
-      'and the fall back to Documents stores nothing for a launch given its location')
+      'and the fall back to Documents stores nothing')

@@ -81,6 +81,7 @@ extension DCMTKQueryNode {
     /// with `values` as match filters. The children it finds replace the node's.
     func query(withValues values: [Any]?, identifier given: DICOMQueryIdentifier?) {
         lastQuerySucceededValue = false
+        lastQueryRefusal = nil
         lastQueryNotImplementedValue = false
         lastQueryStatus = nil
         synchronized {
@@ -100,16 +101,18 @@ extension DCMTKQueryNode {
                 // that was never put in the request.
                 var sentKeys: [String] = []
                 var unsentKeys: [String] = []
+                var readKey: String?
                 do {
                     for case let filter as NSDictionary in values ?? [] {
                         let key = filter["name"] as? String
+                        readKey = key
                         let value = filter["value"]
                         sentKeys.append(QueryLog.term(key: key, value: value))
                         switch key.flatMap(QueryFilterAttribute.named) {
                         case .text(let tag)?:
                             identifier.set(tag, bytes: try Self.cString(of: value, encoding: encoding))
                         case .dateRange(let tag)?:
-                            identifier.set(tag, bytes: try Self.queryString(of: value))
+                            identifier.set(tag, bytes: try Self.queryString(of: value, for: .dateRange(tag)))
                         case nil:
                             if let (group, element) = DICOMKeyword.standardTag(for: key) {
                                 identifier.set(DICOMTag(UInt16(truncatingIfNeeded: group), UInt16(truncatingIfNeeded: element)),
@@ -124,8 +127,15 @@ extension DCMTKQueryNode {
                 } catch {
                     // A value its attribute cannot take ended the search before
                     // anything was asked, as the exception of the message it was
-                    // sent did.
-                    if !Thread.current.isCancelled { NSLog("******* NSInvalidArgumentException: %@", LogText.error(error)) }
+                    // sent did. An empty list would say that the node has no such study.
+                    if !Thread.current.isCancelled {
+                        NSLog("******* NSInvalidArgumentException: %@", LogText.error(error))
+                        let refusal = (error as? UnreadableFilter)?.isUnwritable == true
+                            ? String(format: NSLocalizedString("The query was not sent: the value of the filter \"%@\" has characters that the text encoding of the queries (%@) cannot write. UTF8 (Unicode) can write them: choose it in the Locations settings, if the node accepts it.", comment: "Query: a filter that the character set cannot write; the name of the filter, then the character set, ISO_IR 100 for instance"), readKey ?? "", characterSet ?? "ISO_IR 100")
+                            : String(format: NSLocalizedString("The value of the filter \"%@\" is not one a node can be asked for, and the query was not sent. A date is written as 20260131, a time as 235959, and a range with a hyphen between the two.", comment: "Query: a filter whose value is no date, time or text; %@ is the name of the filter"), readKey ?? "")
+                        lastQueryRefusal = refusal
+                        if showErrorMessageValue { Self.postNotice(NSLocalizedString("Query Failed (1)", comment: ""), refusal) }
+                    }
                     return
                 }
                 if !sentKeys.isEmpty || !unsentKeys.isEmpty {
@@ -147,21 +157,35 @@ extension DCMTKQueryNode {
     /// A filter value is not what its attribute takes.
     struct UnreadableFilter: Error, CustomStringConvertible {
         let description: String
+        /// The character set of the queries lacks a character of the text.
+        var isUnwritable = false
     }
 
-    /// The bytes -cStringUsingEncoding: gave for `value`: nil for no value, or
-    /// for a text the character set cannot hold.
+    /// The bytes -cStringUsingEncoding: gave for `value`: nil for no value. A
+    /// text the character set cannot hold is refused: sent empty, it would ask
+    /// the node for every study it has. A number is written as an
+    /// XML-RPC client meant it, and a query date as it was typed: the query
+    /// manager makes one of every filter named after a date or a time.
     static func cString(of value: Any?, encoding: String.Encoding) throws -> [UInt8]? {
         guard let value else { return nil }
-        guard let text = value as? String else { throw UnreadableFilter(description: "a query filter is not text: \(type(of: value))") }
-        return text.cString(using: encoding).map { characters in characters.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) } }
+        let given = (value as? DICOMCalendarDate).map { $0.queryString() } ?? (value as? NSNumber)?.stringValue ?? value as? String
+        guard let text = given else { throw UnreadableFilter(description: "a query filter is not text: \(type(of: value))") }
+        guard let characters = text.cString(using: encoding) else {
+            throw UnreadableFilter(description: "the character set of the queries cannot write a query filter", isUnwritable: true)
+        }
+        return characters.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
     }
 
-    /// The query string of a date or time range filter, in ISO Latin 1.
-    static func queryString(of value: Any?) throws -> [UInt8]? {
+    /// The query string of a date or time range filter, in ISO Latin 1: that
+    /// of a query date, or the text or number a link or a plugin gives when it
+    /// is a value of `attribute`.
+    static func queryString(of value: Any?, for attribute: QueryFilterAttribute) throws -> [UInt8]? {
         guard let value else { return nil }
         guard let date = value as? DICOMCalendarDate else {
-            throw UnreadableFilter(description: "a date filter is not a date: \(type(of: value))")
+            guard let range = ((value as? NSNumber)?.stringValue ?? value as? String).flatMap(attribute.rangeText) else {
+                throw UnreadableFilter(description: "a date filter is not a date: \(type(of: value))")
+            }
+            return Array(range.utf8)
         }
         return date.queryString().flatMap { $0.cString(using: .isoLatin1) }.map { characters in
             characters.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
@@ -253,11 +277,12 @@ extension DCMTKQueryNode {
             NSLog("---- DICOMweb query failed: %@", DICOMwebClient.logReason(for: error) ?? "(null)")
             if showErrorMessageValue { Self.postNotice(NSLocalizedString("DICOMweb Query Failed", comment: ""), error.localizedDescription) }
         }
-        // The search stopped before the node's last result: what arrived is
-        // shown, and the warning says why there may be more.
+        // Keep partial answers for browsing. A retrieve must still resume a
+        // cut request even if every UID on those pages has already arrived.
         if records != nil, error == nil, let warning, !Thread.current.isCancelled {
             Thread.current.status = warning as String
             if showErrorMessageValue { Self.postNotice(NSLocalizedString("DICOMweb Query Incomplete", comment: ""), warning as String) }
+            if listsForRetrieve { return false }
         }
         return records != nil && error == nil && !Thread.current.isCancelled
     }
@@ -292,6 +317,7 @@ extension DCMTKQueryNode {
                         if !endedNormally(HorosObjCException.caught({
                             let listing = sibling(DCMTKStudyQueryNode.self, from: QueryIdentifiers.node(study: studyInstanceUID))
                             listing.setShowErrorMessage(false)
+                            listing.listsForRetrieve = listsForRetrieve
                             listing.query(withValues: nil, identifier: QueryIdentifiers.instanceListing(series: seriesInstanceUID,
                                                                                                         study: studyInstanceUID))
                             ok = listing.lastQuerySucceeded
@@ -396,7 +422,7 @@ extension DCMTKQueryNode {
             retrievePlan?.markSeriesListed()
             return false
         }
-        retrievePlan?.markSeriesListed()
+        retrievePlan?.markSeriesListed(partial: !confirmed && !seriesInstanceUIDs.isEmpty)
         if seriesInstanceUIDs.isEmpty { return false }
 
         // A DICOMweb node answers the series' instance listings in parallel, a
@@ -440,6 +466,8 @@ extension DCMTKQueryNode {
     func wadoCFind() {
         autoreleasepool {
             Thread.current.name = "WADO C-FIND Thread"
+            listsForRetrieve = true
+            defer { listsForRetrieve = false }
             if !queryImagesHierarchically(forStudy: uidValue) && !Thread.current.isCancelled {
                 query(withValues: nil, identifier: QueryIdentifiers.relationalInstanceListing(study: uidValue))
             }
@@ -450,6 +478,8 @@ extension DCMTKQueryNode {
     /// compares with what is here.
     func cFind(study studyInstanceUID: String?) {
         autoreleasepool {
+            listsForRetrieve = true
+            defer { listsForRetrieve = false }
             if self is DCMTKStudyQueryNode, !queryImagesHierarchically(forStudy: studyInstanceUID) {
                 // The series could not be listed; ask relationally.
                 query(withValues: nil, identifier: QueryIdentifiers.relationalInstanceListing(study: studyInstanceUID))

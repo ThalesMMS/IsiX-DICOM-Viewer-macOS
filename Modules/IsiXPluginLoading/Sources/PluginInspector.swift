@@ -44,9 +44,8 @@ public enum PluginDiagnostic: Sendable, Equatable {
     case embedsKitCopy
     case unreadableExecutable
     case architectureMismatch(found: [String], required: String)
-    /// The application runs as x86_64 under Rosetta, and the plugin has code
-    /// for Apple silicon: opened natively, the application would load it.
-    case nativeCodeUnderRosetta(found: [String])
+    /// Only a universal application can switch to its arm64 slice in Finder.
+    case nativeCodeUnderRosetta(found: [String], hostHasArm64: Bool)
     case notLoadableExecutable
     case legacyDependency(frameworks: [String])
     case kitNotLinked
@@ -92,13 +91,16 @@ public enum PluginDiagnostic: Sendable, Equatable {
         case .unreadableExecutable:
             return "The bundle's executable is not a readable Mach-O file."
         case .architectureMismatch(let found, let required)
-            where required == "x86_64" && !found.isEmpty && found.allSatisfy({ $0.hasPrefix("arm64") }):
+            where required == "x86_64" && found.contains("arm64") && found.allSatisfy({ $0.hasPrefix("arm64") }):
             // Code for Apple silicon alone may have no x86_64 build at all (MLX, for one, runs only there).
-            return "The plugin is built for \(found.joined(separator: ", ")), for Macs with Apple silicon; this application runs as x86_64. Obtain a plugin built for x86_64, if its author makes one."
+            return String(format: NSLocalizedString("The plugin is built for %@ on Macs with Apple silicon. This Intel Mac requires an x86_64 version of the plugin. Check with the plugin author for availability.", comment: "Plugin architecture on an Intel Mac"), found.joined(separator: ", "))
         case .architectureMismatch(let found, let required):
             return "The plugin is built for \(found.isEmpty ? "no known architecture" : found.joined(separator: ", ")); this application runs as \(required). Obtain a plugin built for \(required)."
-        case .nativeCodeUnderRosetta(let found):
-            return "The plugin is built for \(found.joined(separator: ", ")); this application runs as x86_64 under Rosetta. Quit it, turn off \u{201C}Open using Rosetta\u{201D} in its Get Info window in the Finder, and open it again."
+        case .nativeCodeUnderRosetta(let found, let hostHasArm64):
+            let message = hostHasArm64
+                ? NSLocalizedString("The plugin is built for %@. IsiX DICOM Viewer is running as x86_64 under Rosetta. Quit the app, turn off “Open using Rosetta” in Finder’s Get Info window, and reopen the app.", comment: "Universal application running under Rosetta")
+                : NSLocalizedString("The plugin is built for %@. This x86_64 version of IsiX DICOM Viewer runs under Rosetta. Install and open the arm64 version for Apple silicon.", comment: "Intel application running under Rosetta")
+            return String(format: message, found.joined(separator: ", "))
         case .notLoadableExecutable:
             return "The bundle's executable is an application, not a loadable bundle or library."
         case .legacyDependency(let frameworks):
@@ -150,32 +152,36 @@ public struct PluginInspector: Sendable {
     public var hostArchitecture: String
     /// Whether the process runs translated by Rosetta, on a Mac with Apple silicon.
     public var hostIsTranslated: Bool
+    /// The architectures of the app on disk can differ from the process architecture.
+    public var hostHasArm64: Bool
     public var runningSystem: OperatingSystemVersion
     public var knownCapabilities: Set<String>
 
     public init(supportedAPIVersions: ClosedRange<Int> = PluginContract.supportedAPIVersions,
                 hostArchitecture: String = MachOImage.hostArchitecture,
                 hostIsTranslated: Bool = MachOImage.hostIsTranslated,
+                hostHasArm64: Bool = MachOImage.hostHasArm64,
                 runningSystem: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
                 knownCapabilities: Set<String> = PluginContract.knownCapabilities) {
         self.supportedAPIVersions = supportedAPIVersions
         self.hostArchitecture = hostArchitecture
         self.hostIsTranslated = hostIsTranslated
+        self.hostHasArm64 = hostHasArm64
         self.runningSystem = runningSystem
         self.knownCapabilities = knownCapabilities
     }
 
     public func inspect(bundleAt bundleURL: URL) -> PluginInspection {
         var inspection = PluginInspection(bundleURL: bundleURL, manifest: nil, diagnostics: [])
-        let pathExtension = bundleURL.pathExtension
+        let kind = PluginAdmission.kind(of: bundleURL.path)
         // A former plugin is read by its own loader's rules, never by the
-        // version 1 contract; the extension alone decides which.
-        if PluginAdmission.kind(of: bundleURL.path) == .formerAPI {
+        // version 1 contract; the extension alone decides which, in any case.
+        if kind == .formerAPI {
             inspectFormerPlugin(into: &inspection)
             return inspection
         }
-        if pathExtension != PluginContract.bundleExtension {
-            inspection.diagnostics.append(.notVersion1Bundle(pathExtension: pathExtension))
+        if kind != .version1 {
+            inspection.diagnostics.append(.notVersion1Bundle(pathExtension: bundleURL.pathExtension))
         }
 
         let contents = bundleURL.appendingPathComponent("Contents", isDirectory: true)
@@ -318,8 +324,8 @@ public struct PluginInspector: Sendable {
             return
         }
         guard let slice = image.slice(for: hostArchitecture) else {
-            if hostIsTranslated, image.architectures.contains(where: { $0.hasPrefix("arm64") }) {
-                diagnostics.append(.nativeCodeUnderRosetta(found: image.architectures))
+            if hostArchitecture == "x86_64", hostIsTranslated, image.slice(for: "arm64") != nil {
+                diagnostics.append(.nativeCodeUnderRosetta(found: image.architectures, hostHasArm64: hostHasArm64))
             } else {
                 diagnostics.append(.architectureMismatch(found: image.architectures, required: hostArchitecture))
             }

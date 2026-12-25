@@ -118,7 +118,8 @@ public enum ResliceInterpolation: Int {
 /// One plane to produce: `origin` is the centre of pixel (0, 0); pixel (x, y)
 /// has its centre at `origin + x * rowStep + y * columnStep`. The slab spans
 /// `thickness` along `rowStep × columnStep`, centred on the plane, sampled
-/// `sampleCount` times; a thickness of zero (or one sample) is a single plane.
+/// `sampleCount` times; a thickness of zero, or of `sampleStep` at most, is a
+/// single plane.
 public struct ReslicePlane {
     public let origin: SIMD3<Float>, rowStep: SIMD3<Float>, columnStep: SIMD3<Float>
     public let width: Int, height: Int
@@ -138,8 +139,12 @@ public struct ReslicePlane {
         else { throw ResliceFailure.geometry("The plane axes are collinear.") }
         self.origin = origin; self.rowStep = rowStep; self.columnStep = columnStep
         self.width = width; self.height = height; self.thickness = thickness
-        // Samples are placed every `sampleStep`, both ends of the slab included.
-        sampleCount = thickness > 0 ? max(2, Int((thickness / sampleStep).rounded(.up)) + 1) : 1
+        // Samples are placed every `sampleStep`, both ends of the slab included,
+        // in a slab thicker than one step. The thinnest slab of a window, one
+        // step, is the plane at its middle (MPRPlaneRules.isSinglePlane): of a
+        // sample at each end the projection took the larger or the smaller, and
+        // the mean of a uniform region with noise was not that of its slice.
+        sampleCount = thickness > sampleStep * 1.001 ? max(2, Int((thickness / sampleStep).rounded(.up)) + 1) : 1
         guard sampleCount <= 4096 else { throw ResliceFailure.geometry("The slab asks for \(sampleCount) samples per pixel; reduce the thickness or coarsen the step.") }
         self.projection = projection; self.background = background; self.interpolation = interpolation
     }
@@ -401,24 +406,39 @@ public final class MPRMetalReslicer {
         return (texture, bytes)
     }
 
+    /// 3D textures made so far for the volumes of this engine.
+    public private(set) var volumeTextures = 0
+
     /// Uploads synchronously. The host's reconstruction loop is synchronous
-    /// too, so this is what it calls once per volume generation.
+    /// too, so this is what it calls once per volume generation. A volume of
+    /// the size of the one it replaces, another time of a 4D series, is
+    /// written into the same texture: no reconstruction reads it meanwhile,
+    /// since the caller waits for each one, on the thread it uploads from. One
+    /// given up after a time-out may, and its plane is never read.
     public func upload(_ volume: ResliceVolume) throws {
         let traceStart = MetalPerformanceTrace.now()
         let bytes = try memoryRequirement(width: volume.width, height: volume.height, depth: volume.depth)
-        let descriptor = MTLTextureDescriptor()
-        descriptor.textureType = .type3D; descriptor.pixelFormat = .r32Float
-        descriptor.width = volume.width; descriptor.height = volume.height; descriptor.depth = volume.depth
-        descriptor.storageMode = .shared; descriptor.usage = .shaderRead
-        guard let texture = device.makeTexture(descriptor: descriptor) else {
-            throw ResliceFailure.memory("Metal refused a \(VolumeAllocation.describeMatrix(width: volume.width, height: volume.height, slices: volume.depth)) texture of \(VolumeAllocation.describe(byteCount: bytes)). Nothing was reduced silently.")
+        let target: MTLTexture
+        if let texture, texture.width == volume.width, texture.height == volume.height, texture.depth == volume.depth {
+            target = texture
+        } else {
+            let descriptor = MTLTextureDescriptor()
+            descriptor.textureType = .type3D; descriptor.pixelFormat = .r32Float
+            descriptor.width = volume.width; descriptor.height = volume.height; descriptor.depth = volume.depth
+            descriptor.storageMode = .shared; descriptor.usage = .shaderRead
+            guard let made = device.makeTexture(descriptor: descriptor) else {
+                throw ResliceFailure.memory("Metal refused a \(VolumeAllocation.describeMatrix(width: volume.width, height: volume.height, slices: volume.depth)) texture of \(VolumeAllocation.describe(byteCount: bytes)). Nothing was reduced silently.")
+            }
+            volumeTextures += 1
+            target = made
         }
         let rowBytes = volume.width * 4, sliceBytes = rowBytes * volume.height
         volume.voxels.withUnsafeBytes { raw in
-            texture.replace(region: MTLRegionMake3D(0, 0, 0, volume.width, volume.height, volume.depth), mipmapLevel: 0, slice: 0,
-                            withBytes: raw.baseAddress!, bytesPerRow: rowBytes, bytesPerImage: sliceBytes)
+            target.replace(region: MTLRegionMake3D(0, 0, 0, volume.width, volume.height, volume.depth), mipmapLevel: 0, slice: 0,
+                           withBytes: raw.baseAddress!, bytesPerRow: rowBytes, bytesPerImage: sliceBytes)
         }
-        self.texture = texture; uploaded = volume; volumeBytes = bytes
+        if target !== texture { texture = target }
+        uploaded = volume; volumeBytes = bytes
         MetalPerformanceTrace.record("mpr.upload", startedAt: traceStart, extra: ["bytes": bytes])
     }
 

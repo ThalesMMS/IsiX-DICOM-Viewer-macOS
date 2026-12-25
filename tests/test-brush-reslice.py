@@ -17,9 +17,18 @@ the code under test:
 - axial to coronal to sagittal to axial gives the original pixels back, and
   going back and forth reuses the original brushes instead of resampling the
   last result; a brush changed in between becomes the source;
+- on the slices of the files, read again with the brushes saved with them, only
+  a mask drawn or changed on the resliced slices is given, in place of the one
+  read, also through a third plane; the masks that no file has are counted, for
+  the question asked before they are lost;
 - empty slices stay empty, two masks stay apart, a mask outside the target
   makes no ROI, a mask already on the target is not added twice, and the
   second phase of a 4D series gets its own masks only;
+- each brush is of the image of its slice, in every phase, so that it is
+  measured there before the slice is shown;
+- each brush has the origin of its slice as the ROIs drawn on it have, taken
+  along the rows and columns, so that a copy pasted or read from a file on
+  the same slice does not move;
 - name, colour, opacity, visibility, lock, selectability, group, comment and
   thickness are kept.
 
@@ -45,13 +54,17 @@ import CoreGraphics
 
 struct RGBColor { var red: UInt16; var green: UInt16; var blue: UInt16 }
 enum ToolMode: Int { case tROI = 6, tPlain = 20 }
-extension Notification.Name { static let OsirixROIChange = Notification.Name("OsirixROIChangeNotification") }
+extension Notification.Name {
+    static let OsirixROIChange = Notification.Name("OsirixROIChangeNotification"), OsirixRemoveROI = Notification.Name("OsirixRemoveROINotification")
+}
 
 final class DCMPix: NSObject {
     var originX: Double, originY: Double, originZ: Double
     var o: [Double]
     var pixelSpacingX: Double, pixelSpacingY: Double
     var pwidth: Int, pheight: Int
+    /// Computed from a series, and not read from a file.
+    var generated = false
     init(origin: SIMD3<Double>, row: SIMD3<Double>, column: SIMD3<Double>, sx: Double, sy: Double, w: Int, h: Int) {
         originX = origin.x; originY = origin.y; originZ = origin.z
         let n = SIMD3(row.y * column.z - row.z * column.y, row.z * column.x - row.x * column.z, row.x * column.y - row.y * column.x)
@@ -59,6 +72,10 @@ final class DCMPix: NSObject {
         pixelSpacingX = sx; pixelSpacingY = sy; pwidth = w; pheight = h
     }
     func orientationDouble(_ p: UnsafeMutablePointer<Double>) { for i in 0..<9 { p[i] = o[i] } }
+    static func originCorrected(accordingToOrientation pix: DCMPix!) -> NSPoint {
+        NSPoint(x: pix.originX * pix.o[0] + pix.originY * pix.o[1] + pix.originZ * pix.o[2],
+                y: pix.originX * pix.o[3] + pix.originY * pix.o[4] + pix.originZ * pix.o[5])
+    }
 }
 
 final class ROI: NSObject {
@@ -74,6 +91,8 @@ final class ROI: NSObject {
     var textureWidth: Int32 = 0, textureHeight: Int32 = 0
     var textureUpLeftCornerX: Int32 = 0, textureUpLeftCornerY: Int32 = 0
     var spacing = (Float(0), Float(0))
+    var imageOrigin = NSPoint.zero
+    var pix: DCMPix?
     /// What the ROI's plain setters change for the brushes drawn next.
     static var globalWrites = 0
     func setColor(_ a: RGBColor, globally g: Bool) { rgbcolor = a; if g { ROI.globalWrites += 1 } }
@@ -86,7 +105,7 @@ final class ROI: NSObject {
         textureBuffer!.update(from: texture, count: Int(textWidth * textHeight))
         textureWidth = textWidth; textureHeight = textHeight
         textureUpLeftCornerX = positionX; textureUpLeftCornerY = positionY
-        name = textName; spacing = (spacingX, spacingY)
+        name = textName; spacing = (spacingX, spacingY); self.imageOrigin = imageOrigin
     }
 }
 
@@ -211,8 +230,17 @@ func count(_ v: ViewerController) -> Int {
 /// emptied, brushes given back.
 @MainActor func reslice(_ v: ViewerController, to pixes: [DCMPix]) {
     let brushes = BrushReslice.capture(from: v)
+    for pix in pixes { pix.generated = true }
     v.pix = [NSMutableArray(array: pixes)]
     v.rois = [NSMutableArray(array: pixes.map { _ in NSMutableArray() })]
+    brushes?.apply(to: v)
+}
+
+/// The series read again from its files, with the brushes saved with them.
+@MainActor func readFiles(_ v: ViewerController, masks: [(String, RGBColor, Pixels)]) {
+    let brushes = BrushReslice.capture(from: v), files = viewer(axialPix(), masks: masks)
+    (v.pix, v.rois) = (files.pix, files.rois)
+    BrushReslice.forget(v)
     brushes?.apply(to: v)
 }
 
@@ -229,6 +257,18 @@ func count(_ v: ViewerController) -> Int {
         check(got["ell"] == expected(ell), "\(label): L \(String(describing: got["ell"])) expected \(expected(ell))")
         let slicesWith = (got["lone"]?.keys.count ?? 0) + (got["ell"]?.keys.count ?? 0)
         check(count(v) == slicesWith, "\(label): one ROI per mask and slice, \(count(v)) for \(slicesWith)")
+    }
+
+    // The origin each brush keeps, by hand: x and y of the volume's corner on
+    // the axial slices; on the others, whose columns go down, -z of the top slice.
+    let top = O.z + Double(N - 1) * sz
+    for (label, target, expected) in [("axial", axialPix(), NSPoint(x: O.x, y: O.y)), ("coronal", coronalPix(), NSPoint(x: O.x, y: -top)),
+                                      ("sagittal", sagittalPix(), NSPoint(x: O.y, y: -top))] {
+        let v = viewer(coronalPix(), masks: [("lone", red, coronalPixels(lone)), ("ell", blue, coronalPixels(ell))])
+        reslice(v, to: sagittalPix()); BrushReslice.forget(v); reslice(v, to: target)
+        for case let roi as ROI in (v.horos_roiList(at: 0)!.flatMap { $0 as! NSArray }) {
+            check(roi.imageOrigin == expected, "\(label): the brush keeps the origin \(roi.imageOrigin), not \(expected)")
+        }
     }
 
     // 2. The source slices in inverted order.
@@ -266,6 +306,41 @@ func count(_ v: ViewerController) -> Int {
         check(got["lone"] == axialPixels(lone) && got["ell"] == axialPixels(ell), "the other masks come back too")
     }
 
+    // 4b. Back on the slices of the files, which have the brushes saved with them.
+    do {
+        let v = viewer(axialPix(), masks: masks)
+        check(BrushReslice.unstoredCount(in: v) == 0, "the brushes of the files are of no file")
+        reslice(v, to: coronalPix())
+        check(BrushReslice.unstoredCount(in: v) == 0, "the brushes a change of plane carries are of no file")
+        readFiles(v, masks: masks)
+        let saved = v.rois[0].flatMap { $0 as! NSArray }.count
+        check(read(v) == ["lone": axialPixels(lone), "ell": axialPixels(ell)] && saved == 4, "brushes left as they were are given to the files again: \(saved) ROIs")
+
+        // One mask painted over, a new one, and a third left alone, then through a third plane.
+        reslice(v, to: coronalPix())
+        (v.rois[0][2] as! NSMutableArray).add(makeBrush([SIMD2(0, 0)], name: "drawn", color: red))
+        (v.rois[0][2] as! NSMutableArray).add(makeBrush([SIMD2(1, 0)], name: "lone", color: red))
+        check(BrushReslice.unstoredCount(in: v) == 2, "\(BrushReslice.unstoredCount(in: v)) masks of no file: one was drawn, one painted over")
+        reslice(v, to: sagittalPix())
+        check(BrushReslice.unstoredCount(in: v) == 2, "a further change of plane takes what was painted for saved: \(BrushReslice.unstoredCount(in: v))")
+        let untouched = makeBrush([SIMD2(6, 4)], name: "ell", color: blue)
+        readFiles(v, masks: [("lone", red, axialPixels(lone))])
+        (v.rois[0][0] as! NSMutableArray).add(untouched)
+        let got = read(v)
+        check(got["drawn"] == [N - 1: [SIMD2(0, 2)]], "a brush drawn on the coronal does not reach the files: \(got)")
+        check(got["lone"] == axialPixels(lone.union([Voxel(1, 2, N - 1)])), "a mask painted over is not the one of the files any more: \(got)")
+        check(v.rois[0].flatMap { $0 as! NSArray }.filter { ($0 as! ROI).name == "lone" }.count == 2, "a mask changed is there twice")
+        check(BrushReslice.unstoredCount(in: v) == 0, "a brush given to the slices of the files, which are saved, is of no file")
+    }
+    do {
+        // Only what changed replaces what the files have.
+        let v = viewer(axialPix(), masks: masks)
+        reslice(v, to: coronalPix())
+        (v.rois[0][2] as! NSMutableArray).add(makeBrush([SIMD2(1, 0)], name: "lone", color: red))
+        readFiles(v, masks: [("lone", red, axialPixels(lone)), ("ell", blue, [1: [SIMD2(3, 3)]])])
+        check(read(v)["ell"] == [1: [SIMD2(3, 3)]], "a brush nobody changed replaces the one of the files")
+    }
+
     // 5. Empty slices, a mask out of the target, a mask already there, an empty viewer.
     do {
         let v = viewer(axialPix(), masks: masks)
@@ -301,6 +376,11 @@ func count(_ v: ViewerController) -> Int {
         brushes?.apply(to: v)
         check(read(v, phase: 0) == ["lone": coronalPixels(lone)], "phase 1: its mask only")
         check(read(v, phase: 1) == ["ell": coronalPixels(ell)], "phase 2: its mask only")
+        for phase in 0..<2 {
+            for (i, slice) in v.rois[phase].enumerated() {
+                for case let roi as ROI in slice as! NSArray { check(roi.pix != nil && roi.pix === v.pix[phase][i] as? DCMPix, "phase \(phase + 1): the brush of slice \(i) is not of its image") }
+            }
+        }
     }
 
     // 7. What a brush keeps.

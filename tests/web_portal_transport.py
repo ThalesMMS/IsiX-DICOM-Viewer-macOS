@@ -57,6 +57,8 @@ def build_server(main: str, name: str = 'TransportServer') -> Path:
     for source in APP_SOURCES:
         shutil.copy2(ROOT / 'Horos/Sources' / source, server / source)
     (server / 'main.swift').write_text(main)
+    # The application's name for it: UnifiedLogNSLog.swift.
+    (server / 'LogText.swift').write_text('import IsiXLogging\n\ntypealias LogText = IsiXLogging.LogText\n')
     bridging = package / 'bridging.h'
     bridging.write_text('#import <Cocoa/Cocoa.h>\n' + ''.join('#import "%s"\n' % header for header in SDK_HEADERS))
     constants = sources / 'FormerSDKConstants'
@@ -80,7 +82,7 @@ let package = Package(
         .target(name: "IsiXKeychain", dependencies: ["IsiXLogging"]),
         .target(name: "FormerSDKConstants", cSettings: [.unsafeFlags([%(headers)s, "-fno-objc-arc"])]),
         .executableTarget(name: "%(name)s", dependencies: [
-            "IsiXHTTPServer", "IsiXKeychain", "FormerSDKConstants",
+            "IsiXHTTPServer", "IsiXKeychain", "IsiXLogging", "FormerSDKConstants",
             .product(name: "NIOCore", package: "swift-nio"),
             .product(name: "NIOHTTP1", package: "swift-nio"),
             .product(name: "NIOTransportServices", package: "swift-nio-transport-services"),

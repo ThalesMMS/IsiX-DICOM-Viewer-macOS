@@ -32,6 +32,7 @@ import os
 import queue
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -80,7 +81,10 @@ def database_folder(name, index_size):
     """A local database: its folder and an index of its own size."""
     folder = work / name
     (folder / "DATABASE.noindex").mkdir(parents=True)
-    (folder / "Database.sql").write_bytes(b"SQLite format 3\0" + b"\0" * (index_size - 16))
+    db = sqlite3.connect(folder / "Database.sql")
+    db.execute(f"PRAGMA page_size = {index_size}")
+    db.execute("CREATE TABLE images(uid TEXT)")
+    db.close()
     return folder
 
 

@@ -11,6 +11,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import IsiXDICOMNetwork
 import Security
 
 /// What to do with an XML-RPC request before any method is dispatched.
@@ -141,20 +142,33 @@ public final class XMLRPCServerAccess: NSObject {
     }
 
     /// Whether an accepted peer is this computer, through loopback or through
-    /// one of the addresses its interfaces hold right now.
+    /// one of the addresses its interfaces hold right now, read for every
+    /// request so that an address taken after launch, by DHCP or a VPN, counts
+    /// too. The rule is the DICOM listener's (`HostAddresses.isThisMac`).
     ///
     /// A TCP peer cannot claim one of this computer's own addresses from
     /// elsewhere: the handshake's reply to such an address never leaves the
-    /// machine, so the connection is never established.
+    /// machine, so the connection is never established. An IPv6 link-local
+    /// address is this computer's on its own interface only: any computer of
+    /// the network may have `fe80::1`, which every Mac holds on `lo0`, so the
+    /// peer has to come with its zone (`fe80::1%en0`).
     @objc(isLocalAddress:)
     public static func isLocalAddress(_ address: String?) -> Bool {
-        return isLocalAddress(address, interfaceAddresses: currentInterfaceAddresses())
+        return isLocalAddress(address, interfaces: HostAddresses.interfaceAddresses)
     }
 
-    static func isLocalAddress(_ address: String?, interfaceAddresses: Set<[UInt8]>) -> Bool {
-        if isLoopbackAddress(address) { return true }
-        guard let address = address, let bytes = addressBytes(address) else { return false }
-        return interfaceAddresses.contains(bytes)
+    static func isLocalAddress(_ address: String?, interfaces: () -> [String]) -> Bool {
+        return address.map { HostAddresses.isThisMac($0, interfaces: interfaces) } ?? false
+    }
+
+    /// Whether `host`, the address a `Host` field names, is one this computer
+    /// holds. The zone of a link-local address is not compared: it means
+    /// something only where it was written, and clients leave it out of the
+    /// field. Who the peer is, is `isLocalAddress`'s to say.
+    static func holdsAddress(_ host: String, interfaces: () -> [String] = HostAddresses.interfaceAddresses) -> Bool {
+        if isLoopbackAddress(host) { return true }
+        guard let bytes = addressBytes(host) else { return false }
+        return interfaces().contains { addressBytes($0) == bytes }
     }
 
     /// The raw bytes of a textual address, four for IPv4 and for an IPv4-mapped
@@ -176,33 +190,6 @@ public final class XMLRPCServerAccess: NSObject {
             return Array(bytes[12..<16])
         }
         return bytes
-    }
-
-    /// The addresses this computer's interfaces hold, read for every request so
-    /// that an address taken after launch, by DHCP or a VPN, counts too.
-    static func currentInterfaceAddresses() -> Set<[UInt8]> {
-        var result = Set<[UInt8]>()
-        var list: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&list) == 0, let first = list else { return result }
-        defer { freeifaddrs(list) }
-        for entry in sequence(first: first, next: { $0.pointee.ifa_next }) {
-            guard let sockaddr = entry.pointee.ifa_addr else { continue }
-            switch Int32(sockaddr.pointee.sa_family) {
-            case AF_INET:
-                sockaddr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
-                    var address = sin.pointee.sin_addr
-                    result.insert(withUnsafeBytes(of: &address) { Array($0) })
-                }
-            case AF_INET6:
-                sockaddr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 in
-                    var address = sin6.pointee.sin6_addr
-                    result.insert(withUnsafeBytes(of: &address) { Array($0) })
-                }
-            default:
-                continue
-            }
-        }
-        return result
     }
 
     /// Whether an accepted peer is the machine itself.
@@ -466,12 +453,12 @@ public final class XMLRPCServerCredential: NSObject {
         }
         var item = query
         let value = [kSecValueData as String: Data(header.utf8)]
-        let status = SecItemUpdate(item as CFDictionary, value as CFDictionary)
+        let status = ApplicationPasswordItems.update(item, value)
         if status == errSecItemNotFound {
             item.merge(value) { _, new in new }
             item[kSecAttrSynchronizable as String] = false
             item[kSecAttrLabel as String] = XMLRPCServerAccess.realm
-            let added = SecItemAdd(item as CFDictionary, nil)
+            let added = ApplicationPasswordItems.add(item)
             guard added == errSecSuccess else { throw failure(added) }
         } else if status != errSecSuccess {
             throw failure(status)
@@ -502,7 +489,7 @@ public final class XMLRPCServerCredential: NSObject {
     /// are refused from then on.
     @objc(removeAndReturnError:)
     public static func remove() throws {
-        let status = SecItemDelete(query as CFDictionary)
+        let status = ApplicationPasswordItems.delete(query)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw failure(status) }
     }
 }

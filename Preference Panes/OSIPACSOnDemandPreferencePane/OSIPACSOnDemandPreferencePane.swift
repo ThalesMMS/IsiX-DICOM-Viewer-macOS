@@ -265,11 +265,14 @@ public final class OSIPACSOnDemandPreferencePane: NSPreferencePane {
             case .listed(let entry, let server):
                 sourcesArray?.add(sourceRow(activated: saved[entry]["activated"], server: servers[server]))
             case .unlisted(let entry):
-                // Its node is not listed now: turned off or renamed in
-                // Locations, or found on the network and away. The row stays
-                // as it was saved, so that leaving the pane does not forget a
-                // node the user chose; unticking it is what removes it.
-                sourcesArray?.add(NSMutableDictionary(dictionary: saved[entry]))
+                // Its node is not listed now: deleted or turned off in
+                // Locations, or found on the network and away. The row stays,
+                // says so, and is saved as it was, so that leaving the pane
+                // does not forget a node the user chose; unticking it is what
+                // removes it.
+                sourcesArray?.add(NSMutableDictionary(dictionary: PACSOnDemandNodeTable.unlistedRow(saved[entry]) { name in
+                    String(format: NSLocalizedString("Not in Locations: %@", comment: "a DICOM node chosen for PACS On-Demand that Locations does not list, or lists turned off; %@ is its name"), name)
+                }))
             case .offered(let server):
                 sourcesArray?.add(sourceRow(activated: NSNumber(value: false), server: servers[server]))
             }
@@ -349,7 +352,11 @@ public final class OSIPACSOnDemandPreferencePane: NSPreferencePane {
         let srcArray = NSMutableArray()
         for src in sourcesArray ?? NSMutableArray() {
             if boolValue((src as? NSObject)?.value(forKey: "activated")) == true {
-                srcArray.add(src)
+                if let row = src as? [String: Any] {
+                    srcArray.add(PACSOnDemandNodeTable.saving(row))
+                } else {
+                    srcArray.add(src)
+                }
             }
         }
         if srcArray.count == 0 {

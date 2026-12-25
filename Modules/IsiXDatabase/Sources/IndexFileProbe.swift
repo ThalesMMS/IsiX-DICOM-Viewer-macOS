@@ -55,6 +55,31 @@ public enum IndexFileProbe {
         return RepairedIndexState(passesQuickCheck: passes, rows: rows)
     }
 
+    /// The files the images of an index name by their whole path, read from the
+    /// table itself, so that an index of any model gives them, even one that no
+    /// model of the application opens.
+    public static func linkedFiles(ofIndexAtPath path: String) -> LinkedFiles {
+        guard let header = header(ofFileAtPath: path), IndexRepairRules.isSQLite(header: header) else { return LinkedFiles(isWhole: false) }
+        let uri = IndexRepairRules.readingURI(forIndexAtPath: path, usesWriteAheadLog: IndexRepairRules.usesWriteAheadLog(header: header),
+                                              logExists: FileManager.default.fileExists(atPath: path + "-wal"))
+        guard let handle = open(uri) else { return LinkedFiles(isWhole: false) }
+        defer { sqlite3_close_v2(handle) }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, "SELECT DISTINCT ZPATHSTRING FROM ZIMAGE NOT INDEXED WHERE ZPATHSTRING GLOB '/*'", -1, &statement, nil) == SQLITE_OK else {
+            return LinkedFiles(isWhole: false)
+        }
+        defer { sqlite3_finalize(statement) }
+        var files = LinkedFiles()
+        while true {
+            let step = sqlite3_step(statement)
+            guard step == SQLITE_ROW else {
+                files.isWhole = step == SQLITE_DONE
+                return files
+            }
+            if let text = sqlite3_column_text(statement, 0) { files.paths.append(String(cString: text)) }
+        }
+    }
+
     private static func open(_ name: String) -> OpaquePointer? {
         var handle: OpaquePointer?
         guard sqlite3_open_v2(name, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK, let handle else {

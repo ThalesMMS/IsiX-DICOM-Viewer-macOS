@@ -76,17 +76,45 @@ import Testing
         }
     }
 
-    @Test func anOutsideFillLeavesTheInside() {
-        var image = [Float](repeating: 0, count: 8 * 8)
-        image.withUnsafeMutableBufferPointer { buffer in
-            let plane = ROIPlane(pixels: buffer.baseAddress!, width: 8, height: 8, sliceCount: 1, orientation: 2, stackNo: 0, isRGB: false)
-            ROIPolygonFill.fill(square(2, 2, 5, 5), on: plane, minimum: -1, maximum: 1, outside: true, value: 3, addition: true,
-                                restore: false, restoreImage: { _ in nil })
+    @Test(arguments: [20, 63])
+    func anOutsideFillLeavesTheInside(bottom: Int) {
+        // A 13 x 13 square on the middle slice, then one at its last pixel.
+        let polygon = square(bottom - 12, bottom - 12, bottom, bottom)
+        let area = 64 * 64, count = area * 3
+        var original = [Float](repeating: 101, count: area)
+        var image = [Float](repeating: 101, count: count + 2)
+        original.withUnsafeMutableBufferPointer { copy in
+            image.withUnsafeMutableBufferPointer { buffer in
+                func fill(slice: Int, outside: Bool, restore: Bool = false) {
+                    let plane = ROIPlane(pixels: buffer.baseAddress! + 1 + slice * area, width: 64, height: 64,
+                                         sliceCount: 3, orientation: 2, stackNo: slice, isRGB: false)
+                    ROIPolygonFill.fill(slice == 1 ? polygon : [], on: plane, minimum: 0, maximum: 1000, outside: outside,
+                                        value: 3, addition: true, restore: restore, restoreImage: { $0 == 1 ? copy.baseAddress : nil })
+                }
+                fill(slice: 1, outside: false)
+                #expect(buffer.filter { $0 == 104 }.count == 169)
+                fill(slice: 1, outside: false, restore: true)
+                #expect(buffer.allSatisfy { $0 == 101 })
+                for slice in 0..<3 { fill(slice: slice, outside: true) }
+                #expect(buffer.filter { $0 == 104 }.count == 12_119)
+            }
         }
-        // On the polygon's rows, the columns before and after it; the rows above and below are the caller's.
-        for y in 2...5 {
-            #expect(image[y * 8 + 3] == 0)
-            #expect(image[y * 8 + 0] == 3 && image[y * 8 + 7] == 3)
+        let span = (bottom - 12)...bottom
+        let expected: [Float] = (0..<count).map { i in
+            i / area == 1 && span.contains(i % 64) && span.contains((i % area) / 64) ? 101 : 104
+        }
+        #expect(image == [101] + expected + [101])
+    }
+
+    @Test func anOutsideFillWithNoEdgesAppliesTheThresholdOnce() {
+        for polygon in [[], square(0, 1, 3, 1)] {
+            var image: [Float] = [0, 1, 2, 3, 4, 5, 6, 7]
+            image.withUnsafeMutableBufferPointer { buffer in
+                let plane = ROIPlane(pixels: buffer.baseAddress!, width: 4, height: 2, sliceCount: 1, orientation: 2, stackNo: 0, isRGB: false)
+                ROIPolygonFill.fill(polygon, on: plane, minimum: 1, maximum: 6, outside: true, value: 1, addition: true,
+                                    restore: false, restoreImage: { _ in nil })
+            }
+            #expect(image == [0, 2, 3, 4, 5, 6, 7, 7])
         }
     }
 
@@ -130,15 +158,73 @@ import Testing
         #expect(Set(clipped.map { [$0.x, $0.y] }) == [[0, 0], [9, 0], [9, 7], [0, 7]])
     }
 
-    @Test func aPolygonMaskHasAnEmptyBorder() throws {
-        let mask = try #require(ROIMasks.polygonMask([CGPoint(x: 10, y: 10), CGPoint(x: 14, y: 10), CGPoint(x: 14, y: 13), CGPoint(x: 10, y: 13)]))
+    /// The pixels a mask holds, on the image.
+    private func pixels(of mask: ROIByteMask) -> Set<[Int]> {
+        let width = Int(mask.size.width), height = Int(mask.size.height)
+        return Set((0..<width * height).filter { mask.bytes[$0] == 255 }
+            .map { [$0 % width + Int(mask.origin.x), $0 / width + Int(mask.origin.y)] })
+    }
+
+    /// The outline of a region without holes, half way between its pixels'
+    /// centres and those around it, in the ROI's pixel-corner coordinates: the
+    /// marching squares a brush becomes a polygon with.
+    private func outline(of region: Set<[Int]>) -> [CGPoint] {
+        var next: [CGPoint: CGPoint] = [:]
+        for x in region.map({ $0[0] }).min()! - 1...region.map({ $0[0] }).max()! {
+            for y in region.map({ $0[1] }).min()! - 1...region.map({ $0[1] }).max()! {
+                let corners = [[x, y], [x + 1, y], [x + 1, y + 1], [x, y + 1]]
+                var leaving: CGPoint?, entering: CGPoint?
+                for i in 0..<4 {
+                    let a = corners[i], b = corners[(i + 1) % 4]
+                    let middle = CGPoint(x: Double(a[0] + b[0]) / 2 + 0.5, y: Double(a[1] + b[1]) / 2 + 0.5)
+                    if region.contains(a) && !region.contains(b) { leaving = middle }
+                    if !region.contains(a) && region.contains(b) { entering = middle }
+                }
+                if let leaving, let entering { next[leaving] = entering }
+            }
+        }
+        let start = next.keys.first!
+        var points = [start]
+        while let point = next[points.last!], point != start { points.append(point) }
+        #expect(points.count == next.count)
+        return points
+    }
+
+    @Test(arguments: [4, 8, 15, 30])
+    func theOutlineOfADiscGivesTheDiscBack(radius: Int) throws {
+        var disc: Set<[Int]> = []
+        for x in 100 - radius..<100 + radius {
+            for y in 100 - radius..<100 + radius
+            where hypot(Double(x) + 0.5 - 100, Double(y) + 0.5 - 100) <= Double(radius) { disc.insert([x, y]) }
+        }
+        let mask = try #require(ROIMasks.polygonMask(outline(of: disc)))
         defer { free(mask.bytes) }
-        #expect(mask.size == CGSize(width: 6, height: 5))
-        #expect(mask.origin == CGPoint(x: 10, y: 10))
-        let width = 6, height = 5
-        for x in 0..<width { #expect(mask.bytes[x] == 0 && mask.bytes[(height - 1) * width + x] == 0) }
-        for y in 0..<height { #expect(mask.bytes[y * width] == 0 && mask.bytes[y * width + width - 1] == 0) }
-        #expect(mask.bytes[1 * width + 1] == 255 && mask.bytes[3 * width + 4] == 255)
+        #expect(pixels(of: mask) == disc)
+    }
+
+    @Test func aPolygonMaskHasAnEmptyBorder() throws {
+        let mask = try #require(ROIMasks.polygonMask([CGPoint(x: 10, y: 10), CGPoint(x: 20, y: 10), CGPoint(x: 20, y: 20), CGPoint(x: 10, y: 20)]))
+        defer { free(mask.bytes) }
+        #expect(mask.size == CGSize(width: 12, height: 12))
+        #expect(mask.origin == CGPoint(x: 9, y: 9))
+        #expect(pixels(of: mask) == Set((10...19).flatMap { x in (10...19).map { [x, $0] } }))
+    }
+
+    @Test func aPolygonMaskIsNotCutAtTheImage() throws {
+        let mask = try #require(ROIMasks.polygonMask([CGPoint(x: -3, y: -2), CGPoint(x: 4, y: -2), CGPoint(x: 4, y: 3), CGPoint(x: -3, y: 3)]))
+        defer { free(mask.bytes) }
+        #expect(mask.origin == CGPoint(x: -4, y: -3))
+        #expect(pixels(of: mask) == Set((-3...3).flatMap { x in (-2...2).map { [x, $0] } }))
+    }
+
+    @Test func aPolygonWithoutAPixelCentreHasAnEmptyMask() throws {
+        for points in [[CGPoint(x: 5, y: 5)], [CGPoint(x: 5, y: 5), CGPoint(x: 9, y: 9)], [CGPoint(x: 5, y: 5), CGPoint(x: 5.4, y: 5), CGPoint(x: 5.4, y: 9)]] {
+            let mask = try #require(ROIMasks.polygonMask(points))
+            defer { free(mask.bytes) }
+            #expect(pixels(of: mask).isEmpty)
+        }
+        #expect(ROIMasks.polygonMask([]) == nil)
+        #expect(ROIMasks.polygonMask([CGPoint(x: 1, y: CGFloat.nan), CGPoint(x: 3, y: 1), CGPoint(x: 3, y: 3)]) == nil)
     }
 
     @Test func aContourMaskSamplesPixelCentres() throws {

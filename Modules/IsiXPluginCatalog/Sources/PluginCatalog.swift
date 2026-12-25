@@ -12,7 +12,7 @@ import Foundation
 import IsiXPluginLoading
 
 public struct PluginCatalog: Sendable {
-    public enum Failure: Error { case format, unavailable, hash, bundle, incompatible }
+    public enum Failure: Error { case format, unavailable, hash, bundle, incompatible, duplicates }
     public struct Entry: Decodable, Sendable {
         public struct Source: Decodable, Sendable {
             public let url: URL
@@ -42,6 +42,14 @@ public struct PluginCatalog: Sendable {
             if PluginCatalog.older(appVersion, than: minimumIsiXVersion) { return .requiresVersion }
             guard let current = installed[identifier] else { return .available }
             return PluginCatalog.older(current, than: version) ? .update : .installed
+        }
+
+        /// Inspect the resolved bundle, but update only the entry in a managed folder.
+        /// Its location determines activation and whether the plugin is shared.
+        public func installedEntry(in locations: [(entry: URL, bundle: URL)]) throws -> URL? {
+            let matches = locations.filter { PluginCatalog.identity(at: $0.bundle)?.id == identifier }
+            guard matches.count <= 1 else { throw Failure.duplicates }
+            return matches.first?.entry
         }
 
         fileprivate var valid: Bool {
@@ -94,6 +102,18 @@ public struct PluginCatalog: Sendable {
         while a.last == 0 { a.removeLast() }
         while b.last == 0 { b.removeLast() }
         return a.lexicographicallyPrecedes(b)
+    }
+
+    /// A current copy must not hide another one that still needs updating.
+    /// The update action explains the conflict before downloading anything.
+    public static func installedVersions(in bundles: [URL]) -> [String: String] {
+        var result = [String: String]()
+        for bundle in bundles {
+            guard let info = identity(at: bundle) else { continue }
+            if let current = result[info.id], numbers(current) != nil, !older(info.version, than: current) { continue }
+            result[info.id] = info.version
+        }
+        return result
     }
 
     public static func identity(at bundle: URL) -> (id: String, version: String)? {

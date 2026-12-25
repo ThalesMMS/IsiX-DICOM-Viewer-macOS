@@ -52,6 +52,38 @@ public enum MetalComputeBackend: Int, Sendable {
     }
 }
 
+/// How the CPU reads a texture the GPU wrote: the captures of the planar renderers and the structure under a
+/// click of the volume renderer.
+enum MetalReadback {
+    /// The storage of a texture the GPU writes and the CPU then reads.
+    /// An Apple GPU keeps one copy, shared by both. The Intel and AMD GPUs of
+    /// an x86_64 Mac write into their own memory: there the texture is managed,
+    /// and `bringToCPU` copies what was written before it is read. Read without
+    /// it, such a texture gives the zeros it was made with: a black picture, or
+    /// no structure.
+    static var storageMode: MTLStorageMode {
+        #if arch(x86_64)
+        return .managed
+        #else
+        return .shared
+        #endif
+    }
+
+    /// Waits until the CPU's copy of `texture` holds what the GPU wrote.
+    /// Nothing to wait for where the two share one memory.
+    static func bringToCPU(_ texture: MTLTexture, queue: MTLCommandQueue?, failure: @autoclosure () -> Error) throws {
+        #if arch(x86_64)
+        guard texture.storageMode == .managed else { return }
+        guard let command = (queue ?? texture.device.makeCommandQueue())?.makeCommandBuffer(),
+              let blit = command.makeBlitCommandEncoder() else { throw failure() }
+        blit.synchronize(resource: texture)
+        blit.endEncoding()
+        command.commit(); command.waitUntilCompleted()
+        guard command.status == .completed else { throw command.error ?? failure() }
+        #endif
+    }
+}
+
 /// Runs one compute dispatch at a time per slot on Metal 4 and waits for its commit feedback.
 ///
 /// The engines' kernels, pipelines and results do not change; only the submission does. The model is the one
@@ -84,9 +116,10 @@ final class Metal4ComputeSubmitter: @unchecked Sendable {
     }
 
     static let keptSlots = 8
-    /// What a slot binds: enough for the VR render (eight buffers, its parameters, and twelve textures: the
-    /// volume, its colour table and picture, and four mask layers' labels and bricks with their palette).
-    static let bufferCapacity = 8, textureCapacity = 12, uniformCapacity = 1024
+    /// A VR render binds eight buffers and fourteen textures. The volume,
+    /// colour table, picture, four sets of labels and bricks, and their
+    /// palette are joined by the selection volume and the hit image.
+    static let bufferCapacity = 8, textureCapacity = 14, uniformCapacity = 1024
     /// Longer than any frame or upload of these engines; a job not done by then is reported as failed, and its
     /// slot comes back only with its feedback.
     static let timeout: TimeInterval = 30

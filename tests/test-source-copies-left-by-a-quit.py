@@ -14,6 +14,7 @@ What must stay true:
 - every indexing of the copy goes through one function, which writes down
   what is not yet before it indexes, and strikes the files out only once the
   indexing ran to its end on a thread that was not cancelled;
+- a file the index refused is counted with those that could not be copied;
 - an indexing whose turn comes once quitting has begun is not started, and
   its files stay written down;
 - what stays written down is indexed at the next launch with the options of
@@ -73,7 +74,7 @@ check(local.count('indexCopies(copied, preset: .sourceCopyBatch, in: destination
 
 fetch = body(job, 'private func fetchFromSharedDatabase()')
 check('let copied = copiesAwaitingIndex(in: local)' in fetch, 'the files fetched from a shared database have no journal')
-moved = fetch.find('FileManager.default.moveItem(atPath: cached, toPath: copyPath)')
+moved = fetch.find('try DatabaseFileCopy.copy(cached, to: copyPath, readOnly: false)')
 added = fetch.find('copied.add(copyPath)')
 check(-1 < moved < added < fetch.find('if thread.isCancelled { break }'),
       'a file fetched from a shared database is not written down once it is moved into the database folder')
@@ -83,7 +84,7 @@ check(fetch.count('indexCopies(copied, preset: .sourceCopy, in: local)') == 1,
 index = body(job, 'private func indexCopies(_ copied: CopiedFilesAwaitingIndex, preset: IngestPreset, in database: DicomDatabase?)')
 write = index.find('copied.writeDown()')
 stopped = index.find('if copied.isWrittenDown, IncomingImportGate.shared.isStopped {')
-call = index.find('ingest.index(paths, preset: preset, in: database)')
+call = index.find('ingest.indexReturningIDs(paths, preset: preset, in: database, refusals: refusals)')
 ran = index.find('ran = true')
 settle = index.find('copied.settle(ran: ran, cancelled: Thread.current.isCancelled)')
 check(-1 < write < stopped < call < ran < settle,
@@ -91,7 +92,9 @@ check(-1 < write < stopped < call < ran < settle,
 left = body(index[stopped:], 'if copied.isWrittenDown, IncomingImportGate.shared.isStopped')
 check('copied.settle(ran: false, cancelled: false)' in left and 'return' in left and 'ingest.index' not in left,
       'an indexing is started once quitting has begun, or its files are struck out without being indexed')
-check(job.count('ingest.index(') == 1, 'a copy indexes outside the function that strikes the files out')
+check('return ran ? refusals.count : paths.count' in index,
+      'a file that was copied and that the index refused is not counted among those that failed')
+check(job.count('ingest.index') == 1, 'a copy indexes outside the function that strikes the files out')
 
 ingest = source_text('DatabaseIngest')
 preset = body(ingest, 'private func copyPreset(named name: String) -> IngestPreset')

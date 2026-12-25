@@ -56,13 +56,17 @@ public enum IngestDicomOnly: Hashable, Sendable {
     }
 }
 
-/// The six options of an addition to the index.
+/// The seven options of an addition to the index.
 ///
 /// They decide what is stored and who hears of it: `importedFiles` and
 /// `generatedByOsiriX` are stored in each image, `generatedByOsiriX` also keeps
 /// the file's comments, state and key frames out of the database and silences
-/// the notice of new images, `postNotifications` and `rereadExistingItems`
-/// decide the notifications and the autorouting, and `returnArray` both.
+/// the notice of new images, `postNotifications` decides the notifications,
+/// `returnArray` answers the images, which the notifications then name, and
+/// `appliesRoutingRules` offers what was added to the autorouting. The last two
+/// are apart since a long copy indexes in batches whose images nobody wants
+/// back and that are to be routed all the same, and the scan of a medium wants
+/// back images that are on it and in no database of the user's.
 public struct IngestOptions: Hashable, Sendable {
     public let postNotifications: Bool
     public let dicomOnly: IngestDicomOnly
@@ -70,15 +74,17 @@ public struct IngestOptions: Hashable, Sendable {
     public let generatedByOsiriX: Bool
     public let importedFiles: Bool
     public let returnArray: Bool
+    public let appliesRoutingRules: Bool
 
     public init(postNotifications: Bool, dicomOnly: IngestDicomOnly, rereadExistingItems: Bool,
-                generatedByOsiriX: Bool, importedFiles: Bool, returnArray: Bool) {
+                generatedByOsiriX: Bool, importedFiles: Bool, returnArray: Bool, appliesRoutingRules: Bool) {
         self.postNotifications = postNotifications
         self.dicomOnly = dicomOnly
         self.rereadExistingItems = rereadExistingItems
         self.generatedByOsiriX = generatedByOsiriX
         self.importedFiles = importedFiles
         self.returnArray = returnArray
+        self.appliesRoutingRules = appliesRoutingRules
     }
 }
 
@@ -101,57 +107,68 @@ public struct IngestPreset: Hashable, Sendable {
     }
 
     /// The scan of the incoming folder.
-    public static let incoming = preset("incoming", .incoming, post: true, dicomOnly: .preference, reread: false, generated: false, imported: false, returned: true)
-    public static let listener = preset("listener", .listener, post: true, dicomOnly: .preference, reread: false, generated: false, imported: false, returned: true)
-    public static let retrieve = preset("retrieve", .retrieve, post: true, dicomOnly: .preference, reread: false, generated: false, imported: false, returned: true)
-    public static let dicomweb = preset("dicomweb", .dicomweb, post: true, dicomOnly: .preference, reread: false, generated: false, imported: false, returned: true)
-    public static let wado = preset("wado", .wado, post: true, dicomOnly: .preference, reread: false, generated: false, imported: false, returned: true)
-    /// The files a medium's scan finds, indexed where they are.
-    public static let mediaScan = preset("mediaScan", .media, post: false, dicomOnly: .never, reread: false, generated: false, imported: true, returned: true)
+    public static let incoming = preset("incoming", .incoming, post: true, dicomOnly: .preference, reread: false, generated: false, imported: false, returned: true, routed: true)
+    public static let listener = preset("listener", .listener, post: true, dicomOnly: .preference, reread: false, generated: false, imported: false, returned: true, routed: true)
+    public static let retrieve = preset("retrieve", .retrieve, post: true, dicomOnly: .preference, reread: false, generated: false, imported: false, returned: true, routed: true)
+    public static let dicomweb = preset("dicomweb", .dicomweb, post: true, dicomOnly: .preference, reread: false, generated: false, imported: false, returned: true, routed: true)
+    public static let wado = preset("wado", .wado, post: true, dicomOnly: .preference, reread: false, generated: false, imported: false, returned: true, routed: true)
+    /// The files a medium's scan finds, indexed where they are, in a database of
+    /// the medium's own. No rule routes them: the user has not been asked yet
+    /// whether to copy the medium, and the copy offers its images to the rules.
+    public static let mediaScan = preset("mediaScan", .media, post: false, dicomOnly: .never, reread: false, generated: false, imported: true, returned: true, routed: false)
     /// The files a medium's DICOMDIR describes; they are not read, so `dicomOnly` decides nothing.
-    public static let mediaDicomdir = preset("mediaDicomdir", .media, post: false, dicomOnly: .never, reread: false, generated: false, imported: false, returned: true)
+    /// Not routed either.
+    public static let mediaDicomdir = preset("mediaDicomdir", .media, post: false, dicomOnly: .never, reread: false, generated: false, imported: false, returned: true, routed: false)
     /// The files of a medium or a folder copied into the database, of a request that takes only DICOM.
-    public static let mediaCopyDICOM = preset("mediaCopyDICOM", .media, post: true, dicomOnly: .always, reread: true, generated: false, imported: true, returned: true)
+    public static let mediaCopyDICOM = preset("mediaCopyDICOM", .media, post: true, dicomOnly: .always, reread: true, generated: false, imported: true, returned: true, routed: true)
     /// The same copy, of a request that takes what the database can read.
-    public static let mediaCopyAnything = preset("mediaCopyAnything", .media, post: true, dicomOnly: .never, reread: true, generated: false, imported: true, returned: true)
+    public static let mediaCopyAnything = preset("mediaCopyAnything", .media, post: true, dicomOnly: .never, reread: true, generated: false, imported: true, returned: true, routed: true)
     /// What is dropped on the database or opened: the copy above, told what to take by the preference at the drop.
-    public static let dragAndDropDICOM = preset("dragAndDropDICOM", .dragAndDrop, post: true, dicomOnly: .always, reread: true, generated: false, imported: true, returned: true)
-    public static let dragAndDropAnything = preset("dragAndDropAnything", .dragAndDrop, post: true, dicomOnly: .never, reread: true, generated: false, imported: true, returned: true)
+    public static let dragAndDropDICOM = preset("dragAndDropDICOM", .dragAndDrop, post: true, dicomOnly: .always, reread: true, generated: false, imported: true, returned: true, routed: true)
+    public static let dragAndDropAnything = preset("dragAndDropAnything", .dragAndDrop, post: true, dicomOnly: .never, reread: true, generated: false, imported: true, returned: true, routed: true)
     /// What conversion could not put back in the incoming folder.
-    public static let decompress = preset("decompress", .decompress, post: true, dicomOnly: .always, reread: false, generated: false, imported: false, returned: true)
-    public static let url = preset("url", .url, post: true, dicomOnly: .preference, reread: false, generated: false, imported: false, returned: true)
-    public static let upload = preset("upload", .upload, post: true, dicomOnly: .always, reread: true, generated: true, imported: true, returned: false)
+    public static let decompress = preset("decompress", .decompress, post: true, dicomOnly: .always, reread: false, generated: false, imported: false, returned: true, routed: true)
+    public static let url = preset("url", .url, post: true, dicomOnly: .preference, reread: false, generated: false, imported: false, returned: true, routed: true)
+    public static let upload = preset("upload", .upload, post: true, dicomOnly: .always, reread: true, generated: true, imported: true, returned: false, routed: false)
     /// SEND of the shared database: what a client received.
-    public static let sharedDatabaseReceived = preset("sharedDatabaseReceived", .sharedDatabase, post: true, dicomOnly: .never, reread: true, generated: false, imported: false, returned: true)
+    public static let sharedDatabaseReceived = preset("sharedDatabaseReceived", .sharedDatabase, post: true, dicomOnly: .never, reread: true, generated: false, imported: false, returned: true, routed: true)
     /// SENDG of the shared database: what a client's viewer made.
-    public static let sharedDatabaseGenerated = preset("sharedDatabaseGenerated", .sharedDatabase, post: true, dicomOnly: .never, reread: true, generated: true, imported: false, returned: true)
-    /// The batches of a long copy between sources.
-    public static let sourceCopyBatch = preset("sourceCopyBatch", .sourceCopy, post: true, dicomOnly: .preference, reread: false, generated: false, imported: true, returned: false)
-    /// The last batch of that copy, and the copy to a local source, which mark nothing as imported.
-    public static let sourceCopy = preset("sourceCopy", .sourceCopy, post: true, dicomOnly: .preference, reread: false, generated: false, imported: false, returned: true)
-    public static let plugin = preset("plugin", .plugin, post: true, dicomOnly: .always, reread: true, generated: true, imported: true, returned: true)
+    public static let sharedDatabaseGenerated = preset("sharedDatabaseGenerated", .sharedDatabase, post: true, dicomOnly: .never, reread: true, generated: true, imported: false, returned: true, routed: true)
+    /// The batches of a long copy between sources. Their images are offered to
+    /// the routing rules as each batch is indexed: a copy that is cut short has
+    /// had routed all that it added.
+    public static let sourceCopyBatch = preset("sourceCopyBatch", .sourceCopy, post: true, dicomOnly: .preference, reread: false, generated: false, imported: true, returned: false, routed: true)
+    /// The last batch of that copy, and the copy from a shared source. It
+    /// stores what the batches do, or a routing rule for imported studies would
+    /// take a part of the copy and leave the other.
+    public static let sourceCopy = preset("sourceCopy", .sourceCopy, post: true, dicomOnly: .preference, reread: false, generated: false, imported: true, returned: true, routed: true)
+    public static let plugin = preset("plugin", .plugin, post: true, dicomOnly: .always, reread: true, generated: true, imported: true, returned: true, routed: true)
+    /// A draft only for this database, which no rule routes. The caller
+    /// verifies it by SOP instance, so the indexer does not return the batch.
+    public static let localStudyDocument = preset("localStudyDocument", .plugin, post: false, dicomOnly: .always, reread: false, generated: true, imported: false, returned: false, routed: false)
     /// Objects the application made, with their notifications.
-    public static let generated = preset("generated", .generated, post: true, dicomOnly: .always, reread: true, generated: true, imported: false, returned: true)
+    public static let generated = preset("generated", .generated, post: true, dicomOnly: .always, reread: true, generated: true, imported: false, returned: true, routed: true)
     /// The same objects when more follow, or when nobody is to hear of them.
-    public static let generatedQuiet = preset("generatedQuiet", .generated, post: false, dicomOnly: .always, reread: true, generated: true, imported: false, returned: true)
+    public static let generatedQuiet = preset("generatedQuiet", .generated, post: false, dicomOnly: .always, reread: true, generated: true, imported: false, returned: true, routed: true)
     /// The records of a surgical procedure, which keep the comments of their files.
-    public static let surgicalRecords = preset("surgicalRecords", .generated, post: true, dicomOnly: .always, reread: true, generated: false, imported: false, returned: true)
-    public static let anonymization = preset("anonymization", .modify, post: true, dicomOnly: .always, reread: true, generated: true, imported: false, returned: true)
+    public static let surgicalRecords = preset("surgicalRecords", .generated, post: true, dicomOnly: .always, reread: true, generated: false, imported: false, returned: true, routed: true)
+    public static let anonymization = preset("anonymization", .modify, post: true, dicomOnly: .always, reread: true, generated: true, imported: false, returned: true, routed: true)
     /// Files rewritten by Modify DICOM, which stay the patient's own.
-    public static let modify = preset("modify", .modify, post: true, dicomOnly: .always, reread: true, generated: false, imported: false, returned: true)
-    public static let rebuild = preset("rebuild", .rebuild, post: false, dicomOnly: .preference, reread: false, generated: false, imported: false, returned: false)
+    public static let modify = preset("modify", .modify, post: true, dicomOnly: .always, reread: true, generated: false, imported: false, returned: true, routed: true)
+    public static let rebuild = preset("rebuild", .rebuild, post: false, dicomOnly: .preference, reread: false, generated: false, imported: false, returned: false, routed: false)
 
     public static let all: [IngestPreset] = [
         incoming, listener, retrieve, dicomweb, wado, mediaScan, mediaDicomdir, mediaCopyDICOM, mediaCopyAnything,
         dragAndDropDICOM, dragAndDropAnything, decompress, url, upload, sharedDatabaseReceived, sharedDatabaseGenerated,
-        sourceCopyBatch, sourceCopy, plugin, generated, generatedQuiet, surgicalRecords, anonymization, modify, rebuild,
+        sourceCopyBatch, sourceCopy, plugin, localStudyDocument, generated, generatedQuiet, surgicalRecords, anonymization, modify, rebuild,
     ]
 
     private static func preset(_ name: String, _ source: IngestSource, post: Bool, dicomOnly: IngestDicomOnly, reread: Bool,
-                               generated: Bool, imported: Bool, returned: Bool) -> IngestPreset {
+                               generated: Bool, imported: Bool, returned: Bool, routed: Bool) -> IngestPreset {
         IngestPreset(name: name, source: source,
                      options: IngestOptions(postNotifications: post, dicomOnly: dicomOnly, rereadExistingItems: reread,
-                                            generatedByOsiriX: generated, importedFiles: imported, returnArray: returned))
+                                            generatedByOsiriX: generated, importedFiles: imported, returnArray: returned,
+                                            appliesRoutingRules: routed))
     }
 }
 

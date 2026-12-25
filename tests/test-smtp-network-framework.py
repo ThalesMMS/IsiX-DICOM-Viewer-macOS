@@ -20,10 +20,13 @@ whether the message was delivered, and what the client logged:
 - STARTTLS: the TLSOrClose and TLSIfPossible modes, with and without
   credentials, a refused password over TLS, an untrusted certificate, and a
   server without STARTTLS (plain text if possible, an error if required);
-- TLS from the first byte (port 465): the handshake after a second of silence;
+- TLS from the first byte (port 465): the handshake after a second of silence,
+  and a server that never answers it, before a port that works;
 - a refused connection, alone and before a port that works;
 - CRAM-MD5, without TLS and after STARTTLS, against a server that compares
-  the answer as a string with the RFC 2195 digest in lower-case hexadecimal.
+  the answer as a string with the RFC 2195 digest in lower-case hexadecimal;
+- a server whose every reply, the greeting first, has several lines, without
+  TLS and with STARTTLS: each reply is answered once.
 
 Every message delivered must carry its body in base64 lines of at most 76
 characters (RFC 2045), which decode to the body sent: the driver's body is
@@ -82,10 +85,11 @@ guard NSHomeDirectory() == arguments[1] else {
 let ports = arguments[2].split(separator: ",").map { NSNumber(value: Int($0)!) }
 let username: String? = arguments[5] == "-" ? nil : arguments[5]
 let password: String? = arguments[6] == "-" ? nil : arguments[6]
+let body = String(repeating: "<p>Mensagem sintética de teste, sem destinatário.</p>", count: 20)
 //ANCHOR
 SMTPClient.client(withServerAddress: "127.0.0.1", ports: ports, tlsMode: Int(arguments[3])!,
                   username: username, password: password)
-    .sendMessage(String(repeating: "<p>Mensagem sintética de teste, sem destinatário.</p>", count: 20), withSubject: "IsiX SMTP test",
+    .sendMessage(body, withSubject: "IsiX SMTP test",
                  from: "Sender <sender@example.test>", to: "user@example.test")
 // The client sends in the background: the test closes stdin once its server
 // has seen the session through, or has given up on it.
@@ -96,6 +100,18 @@ ANCHOR = r'''
 if arguments[4] != "-" {
     let der = try! Data(contentsOf: URL(fileURLWithPath: arguments[4]))
     SMTPConnection.testAnchorCertificates = [SecCertificateCreateWithData(nil, der as CFData)!]
+}
+// The waits of the application are long: a server that says nothing is given a short one.
+if arguments.count > 7 {
+    var timeouts = SMTPTimeouts()
+    timeouts.greeting = 1
+    timeouts.reply = 1
+    let message = SMTPMessage(sender: SMTPAddress(email: "sender@example.test", name: "Sender"),
+                              recipients: [SMTPAddress(email: "user@example.test")], subject: "IsiX SMTP test", body: body)
+    let session = SMTPSession(tlsMode: SMTPTLSMode(clientValue: Int(arguments[3])!), credentials: nil, hostname: "client.test", message: message)
+    SMTPDelivery(host: "127.0.0.1", ports: ports.map { .success($0.intValue) }, session: session, timeouts: timeouts).start()
+    _ = readLine()
+    exit(0)
 }
 '''
 
@@ -122,7 +138,7 @@ def build_current(folder):
     for name in ('SMTPClient.swift', 'SMTPConnection.swift', 'SMTPClient.h'):
         shutil.copy(root / 'Nitrogen/Sources' / name, folder / name)
     (folder / 'Bridging.h').write_text('#define HOROS_BRIDGING_HEADER 1\n#import <Cocoa/Cocoa.h>\n#import "SMTPClient.h"\n')
-    (folder / 'main.swift').write_text(DRIVER.replace('//ANCHOR', ANCHOR))
+    (folder / 'main.swift').write_text('import IsiXMail\n' + DRIVER.replace('//ANCHOR', ANCHOR))
     harness = folder / 'smtp-harness'
     run(['xcrun', 'swiftc', '-swift-version', '6', '-module-name', 'Horos', '-target', 'arm64-apple-macos15.0',
          '-import-objc-header', str(folder / 'Bridging.h'), '-I', str(folder),
@@ -169,7 +185,8 @@ received_data = []
 
 def session(harness, env, home, case, context, certificate):
     """(commands, delivered, messages) of one case. A server mode ending with
-    '+cram' offers CRAM-MD5 first."""
+    '+cram' offers CRAM-MD5 first; one ending with '+long' gives replies of
+    several lines, and one ending with '+short' is given short waits."""
     mode, tls_mode, credentials, trusted, ports = case
     mode, _, kind = mode.partition('+')
     server = None
@@ -177,13 +194,16 @@ def session(harness, env, home, case, context, certificate):
     if mode == 'refused':
         port_list = [closed_port()]
     else:
-        server = TestSMTPServer(mode, context, auth='cram' if kind == 'cram' else credentials is not None)
+        server = TestSMTPServer(mode, context, auth='cram' if kind == 'cram' else credentials is not None,
+                                long_replies=kind == 'long')
         port_list = [server.port]
     if ports == 'refused-first':
         port_list = [closed_port()] + port_list
+    elif ports == 'silent-first':
+        port_list = [TestSMTPServer('silent', context).port] + port_list
     user, password = credentials or ('-', '-')
     driver = subprocess.Popen([str(harness), str(home), ','.join(map(str, port_list)), str(tls_mode),
-                               str(certificate) if trusted else '-', user, password],
+                               str(certificate) if trusted else '-', user, password, *(['short'] if kind == 'short' else [])],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     if server:
         server.done.wait(timeout=SESSION_TIMEOUT * 2)
@@ -208,6 +228,8 @@ WRONG_AUTH = 'AUTH PLAIN ' + base64.b64encode(f'{USER}\0{USER}\0wrong'.encode())
 CRAM_ANSWER = base64.b64encode(
     f'{USER} {hmac.new(PASSWORD.encode(), CHALLENGE.encode(), "md5").hexdigest()}'.encode()).decode()
 REFUSED = 'Stream error: The operation couldn’t be completed. Connection refused'
+
+TIMED_OUT = 'Stream error: The operation couldn’t be completed. Operation timed out'
 
 
 def plain(commands):
@@ -234,7 +256,7 @@ CASES = {
                                                        (plain(['EHLO']), False,
                                                         ["SMTP Exception: Server doesn't support STARTTLS",
                                                          "******* SMTPClient exception: Server doesn't support STARTTLS"])),
-    'no TLS, server waiting for a handshake: stalled': (('implicit', 0, None, False, 'one'),
+    'no TLS, server waiting for a handshake: stalled': (('implicit+short', 0, None, False, 'one'),
                                                         ([], False,
                                                          ['SMTP Exception: Connection stalled, probably wants TLS handshake, user said no TLS',
                                                           '******* SMTPClient exception: Connection stalled, probably wants TLS handshake, user said no TLS'])),
@@ -254,6 +276,8 @@ TLS_CASES = {
     'STARTTLS, untrusted certificate': (('starttls', 2, None, False, 'one'),
                                         (plain(['EHLO', 'STARTTLS']), False, ['Stream error: '])),
     'TLS from the first byte': (('implicit', 1, None, True, 'one'), (tls(['HELO'] + PLAIN_SESSION), True, [])),
+    'TLS handshake never answered, then a port that works': (('implicit+short', 1, None, True, 'silent-first'),
+                                                             (tls(['HELO'] + PLAIN_SESSION), True, [TIMED_OUT])),
     'TLS from the first byte, with credentials': (('implicit', 2, (USER, PASSWORD), True, 'one'),
                                                   (tls(['EHLO', AUTH_LINE] + PLAIN_SESSION), True, [])),
 }
@@ -267,6 +291,15 @@ CRAM_CASES = {
     'STARTTLS, CRAM-MD5: lower-case digest': (('starttls+cram', 2, (USER, PASSWORD), True, 'one'),
                                               (plain(['EHLO', 'STARTTLS']) + tls(['EHLO', 'AUTH CRAM-MD5', CRAM_ANSWER]
                                                                                  + PLAIN_SESSION), True, [])),
+}
+# The new client only: the stream-based one answered each line of a reply.
+LONG_REPLY_CASES = {
+    'no TLS, replies of several lines': (('plain+long', 0, (USER, PASSWORD), False, 'one'),
+                                         (plain(['EHLO', AUTH_LINE] + PLAIN_SESSION), True, [])),
+    'no TLS, no credentials, replies of several lines': (('plain+long', 0, None, False, 'one'),
+                                                         (plain(['HELO'] + PLAIN_SESSION), True, [])),
+    'STARTTLS, replies of several lines': (('starttls+long', 2, None, True, 'one'),
+                                           (plain(['EHLO', 'STARTTLS']) + tls(['EHLO'] + PLAIN_SESSION), True, [])),
 }
 
 
@@ -308,7 +341,7 @@ with tempfile.TemporaryDirectory(prefix='isix-smtp-nw-') as tmp:
         print('FAIL: a harness did not build:', (e.stderr or b'').decode(errors='replace')[-3000:])
         sys.exit(1)
 
-    for name, (case, expected) in {**CASES, **TLS_CASES, **CRAM_CASES}.items():
+    for name, (case, expected) in {**CASES, **TLS_CASES, **CRAM_CASES, **LONG_REPLY_CASES}.items():
         got = session(current, env, home, case, context, der)
         if matches(expected, got):
             print(f'ok: {name}')

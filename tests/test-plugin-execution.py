@@ -40,7 +40,11 @@ var lastAlert: String?
 let registry=NSMutableDictionary()
 
 final class PluginManager: NSObject {
-    static func plugins() -> NSMutableDictionary? { return registry }
+    static func filter(in bundle: Bundle?, title: String?) -> Any? {
+        if bundle === Bundle.main, title == "Shared" { return registry["QA"] }
+        guard bundle == nil, let title else { return nil }
+        return registry[title]
+    }
     static func startProtectForCrash(withFilter filter: Any!) { depth+=1 }
     static func endProtectForCrash() { depth-=1 }
 }
@@ -87,6 +91,10 @@ struct Main {
         throwProcess=false; lastAlert=nil
         browser.executeFilter(from: "QA")
         check(processed==3 && depth==0 && lastAlert==nil, "Successful filter must execute normally")
+        let item = NSMenuItem(title: "Shared", action: nil, keyEquivalent: "")
+        item.representedObject = Bundle.main
+        browser.executeFilterDB(item)
+        check(processed==4 && depth==0 && lastAlert==nil, "The menu forwards the exact command title and its owning bundle")
         print("PASS: missing filter, prepare failure/exception, processing failure/exception, success and crash-marker cleanup")
     }
 }
@@ -124,19 +132,20 @@ final class ImageView { func stopROIEditingForce(_ force: Bool) {}; func roiSet(
 
 if args.viewer:
     support=source_path('ViewerController+ImagePipelineSupport').read_text()
-    helpers=VIEWER_DOUBLES+support[support.index('/// `[target selector: argument]` of a method returning `long`'):support.index('/// -[DCMPix setArrayPix::]')]
+    helpers=VIEWER_DOUBLES+support[support.index('enum ViewerSender {'):support.index('/// -[DCMPix setArrayPix::]')]
     a=s.index('    @objc(executeFilterFromString:)')
-    method=s[a:s.index('    @objc(executeFilter:)',a)]
+    method=s[a:s.index('    @objc(executeFilterFromToolbar:)',a)]
     program=SWIFT_DOUBLES.replace('final class BrowserController: NSObject {\nMETHOD\n}',
         'final class ViewerController: NSObject {\n    let horos_imageView: ImageView? = ImageView()\n'
         '    func checkEverythingLoaded() {}\n    func computeInterval() -> Float { return 0 }\nMETHOD\n}')
     program=program.replace('let browser=BrowserController()','let browser=ViewerController()').replace(
-        '        print("PASS:', '        check(roiSets==2, "The viewer refreshes its ROIs after a filter that ran, not after a failure code")\n        print("PASS: viewer:')
+        'browser.executeFilterDB(item)', 'browser.executeFilter(item)').replace(
+        '        print("PASS:', '        check(roiSets==3, "The viewer refreshes its ROIs after a filter that ran, not after a failure code")\n        print("PASS: viewer:')
 else:
     helpers=s[s.index('/// A `%@` argument: the object, or "(null)"'):s.index('public extension BrowserController {')]
     a=s.index('    @objc(executeFilterFromString:)')
-    method=s[a:s.index('    @objc(executeFilterDB:)',a)]
-    program=SWIFT_DOUBLES
+    method=s[a:s.index('    @objc(executeFilterFromToolbar:)',a)]
+    program=SWIFT_DOUBLES.replace('final class BrowserController:', '@MainActor final class BrowserController:')
 with tempfile.TemporaryDirectory(prefix='horos-plugin-execution-') as directory:
     p=Path(directory)
     for name in ('HorosObjCException.h','HorosObjCException.m'):

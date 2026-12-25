@@ -9,8 +9,12 @@
 /* Window. */
 "window.title" = "IsiX Backup";
 "window.destination" = "Destination:";
+"window.database" = "Database:";
+"window.noDatabase" = "No local database is open.";
 "window.destinationNote" = "Destinations are the DICOM nodes of IsiX Locations with Send on. Verification also needs Query/Retrieve.";
 "window.noDestinations" = "No DICOM node with Send on in IsiX Locations. Add one in Settings › Locations, then click Refresh.";
+"window.destinationMissing" = "%@ — unavailable";
+"window.destinationMissingNote" = "The destination %@ is no longer in IsiX Locations, or its Send is off. No backup is made until you choose another destination here, or restore that one in Locations and click Refresh.";
 "window.refresh" = "Refresh";
 "window.verification" = "Before sending:";
 "window.verifyAfterSending" = "Check the destination after sending each study";
@@ -26,17 +30,19 @@
 "window.skipUnchanged" = "Skip studies unchanged since their last backup here";
 "window.forgetHistory" = "Forget";
 "window.automatic" = "Automatic:";
-"window.schedule" = "Back up all studies every day at";
+"window.schedule" = "Enable";
 "window.lastRun" = "Last backup to this destination: %@ — %d sent, %d skipped, %d failed.";
+"window.lastRunDatabase" = "It was of the database “%@”.";
 "window.noLastRun" = "No backup to this destination yet.";
 "window.nextRun" = "Next automatic backup: %@.";
+"window.nextRunDatabase" = "It backs up the database “%@”. To change it, select another one in Sources and turn the automatic backup off and on.";
 "window.noFailures" = "No failed study.";
 "window.failures" = "%d studies could not be backed up:";
 "window.column.study" = "Study";
 "window.column.attempts" = "Attempts";
 "window.column.problem" = "Problem";
 
-"verification.studyLevel" = "Skip studies the destination already has";
+"verification.studyLevel" = "Skip studies of which the destination has as many or more images";
 "verification.seriesLevel" = "Compare series and send only what is missing";
 "verification.none" = "Send every study";
 
@@ -47,10 +53,12 @@
 "status.paused" = "Paused. %@";
 "status.stopping" = "Stopping after the studies in progress…";
 "status.historyForgotten" = "Forgotten: the next backup to this destination checks every study again.";
-"status.succeeded" = "Backup finished: %d studies sent, %d skipped (already on the destination or unchanged).";
+"status.succeeded" = "Backup finished: %d studies sent, %d skipped (the destination has as many or more images, or nothing changed).";
 "status.finishedWithFailures" = "Backup finished with failures: %d sent, %d skipped, %d failed.";
 "status.cancelled" = "Backup stopped: %d of %d studies processed.";
 "status.stoppedEarly" = "Backup stopped: %@";
+"status.uncounted" = "The destination accepted every file of %d studies but does not say how many images it has, so their number was not checked.";
+"status.leftOut" = "%d studies were left out because another one with the same UIDs was taken; the report says which.";
 
 /* Alerts. */
 "alert.cannotStart" = "The backup cannot start";
@@ -63,6 +71,7 @@
 "notice.historyUnreadable" = "The backup history could not be read and was started again: the next incremental backup checks every study. The unreadable file is kept as %@.";
 "notice.historyNotSaved" = "The backup history could not be saved: %@";
 "notice.scheduledNotStarted" = "The automatic backup could not start: %@";
+"notice.lateBackup" = "The automatic backup of %@ was not made on time, because IsiX was closed or the Mac was asleep. It started late, on %@.";
 
 /* Storage. */
 "storage.notAPrivateFolder" = "%@ is not a folder the plugin can keep private (it is a link or a file).";
@@ -75,12 +84,15 @@
 
 /* The report Copy Report puts on the clipboard. */
 "report.heading" = "IsiX Backup report";
+"report.database" = "Database: %@";
 "report.destination" = "Destination: %@";
 "report.period" = "From %@ to %@ (%@)";
 "report.counts" = "Studies: %d; sent: %d; skipped: %d; failed: %d; not processed: %d.";
 "report.failures" = "Failed studies:";
 "report.failureLine" = "- %@ [%@], %d attempts: %@";
 "report.partialFiles" = "(%d of %d files sent)";
+"report.leftOut" = "Studies left out:";
+"report.leftOutStudy" = "%@ [%@], added to the database on %@, %d images, was left out: it has the same UIDs as the one added on %@, which this backup took, and the destination keeps one file per SOP Instance UID.";
 
 /* Why a run cannot start. */
 "setup.noDestination" = "Choose a destination first.";
@@ -89,6 +101,8 @@
 "setup.destinationCannotQuery" = "%@ does not have Query/Retrieve on in IsiX Locations, which verification needs. Turn it on, or choose “Send every study” and uncheck the check after sending.";
 "setup.noStudies" = "There is no study to back up.";
 "setup.alreadyRunning" = "A backup is already running.";
+"setup.scheduledForAnotherDatabase" = "The automatic backup is of the database “%@”, and “%@” is the one selected in Sources. Nothing was sent. Select the first one to back it up, or turn the automatic backup off and on to back up the second one from now on.";
+"setup.scheduleHasNoDatabase" = "The automatic backup is not tied to a database yet, and “%@”, the one selected in Sources, is not the main one. Nothing was sent. Turn the automatic backup off and on with the database to back up selected.";
 
 /* Why a study failed. */
 "failure.partialSend" = "The destination accepted %d of %d files.";
@@ -96,3 +110,37 @@
 "failure.verifyCount" = "After sending, the destination holds %d of the %d instances of the study.";
 "failure.verifyAbsent" = "After sending, the destination does not list the study.";
 "failure.studyNotInDatabase" = "The study %@ is no longer in the local database.";
+"failure.destinationSilent" = "The destination did not answer for %d studies in a row, and the backup stopped. The studies it did not try are left for the next backup. The last failure: %@";
+"failure.databaseChanged" = "“%@” is no longer the database selected in Sources. Select it again and start the backup again to continue.";
+"failure.invalidInstance" = "An instance has no accessible local file or UID.";
+"failure.conflict" = "The same SOP Instance UID identifies conflicting files or series.";
+"failure.emptyFile" = "A source file is empty.";
+"failure.fileChanged" = "Local files changed during transfer. Check the study before retrying.";
+"failure.archive" = "Could not write or verify a compressed local copy.";
+"window.mode" = "Backup mode";
+"mode.full" = "Full";
+"mode.incremental" = "Incremental since the last backup";
+"mode.differential" = "Differential since the last full backup";
+"window.compressed" = "Keep lossless local copies (.dcm.gz)";
+"window.archiveTip" = "Contains patient data. Files stay in IsiXBackup/Compressed until you remove them.";
+"frequency.daily" = "Daily";
+"frequency.weekly" = "Weekly";
+"frequency.monthly" = "Monthly";
+"frequency.cron" = "Cron";
+"window.cronTip" = "Minute, hour, day, month, weekday (0 or 7 for Sunday).";
+"window.invalidCron" = "No valid next run. Check the five cron fields.";
+"window.export" = "Export…";
+"status.rate" = "%d instances · %@ · %.2f MB/s · %@ elapsed";
+"export.warning" = "The report contains study identifiers. Choose a private location.";
+"export.studyUID" = "Study UID";
+"export.outcome" = "Result";
+"export.attempts" = "Attempts";
+"export.sentInstances" = "Instances sent";
+"export.sentBytes" = "Source bytes";
+"export.stage" = "Stage";
+"export.problem" = "Problem";
+"export.finishedAt" = "Finished (UTC)";
+"window.confirmForget" = "Forget this destination’s backup history?";
+"window.forgetDetail" = "This clears the incremental and differential baselines. Compressed local copies are kept.";
+"window.cancel" = "Cancel";
+"status.slow" = "No completed study in 2 min";

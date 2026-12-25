@@ -10,9 +10,7 @@ the Mac App Store build. `source()` is the module's Swift, for a check on how a
 value is computed rather than what it is.
 
 The probe runs in a folder of its own, where the colour tables and default
-annotations the application looks up in its bundle are absent, and with a
-super-sampling above the default in its argument domain, so it writes nothing
-into the preferences.
+annotations the application looks up in its bundle are absent.
 """
 import functools
 import plistlib
@@ -45,8 +43,8 @@ def _probe():
 def registered(viewer=True, app_store=False):
     """The factory settings, as a dictionary of Python values."""
     probe = _probe()
-    output = subprocess.run([str(probe), 'true' if viewer else 'false', 'true' if app_store else 'false',
-                             '-superSampling', '9'], capture_output=True, check=True, timeout=60, cwd=probe.parent).stdout
+    output = subprocess.run([str(probe), 'true' if viewer else 'false', 'true' if app_store else 'false'],
+                            capture_output=True, check=True, timeout=60, cwd=probe.parent).stdout
     return plistlib.loads(output)
 
 

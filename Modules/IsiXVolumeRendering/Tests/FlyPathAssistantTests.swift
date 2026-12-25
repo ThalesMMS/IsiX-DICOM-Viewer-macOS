@@ -51,6 +51,65 @@ struct FlyPathAssistantTests {
         return min(distance(head, a) + distance(tail, b), distance(head, b) + distance(tail, a)) < 6
     }
 
+    // MARK: - Sizes no map can have
+
+    @Test func aVoxelSizeWithoutAMapIsRefusedAndLeavesTheMapInUse() {
+        let volume = tubeVolume(depth: 40)
+        func make(_ voxel: Float) -> FlyPathAssistant? {
+            volume.withUnsafeBufferPointer {
+                FlyPathAssistant(volume: $0.baseAddress!, width: 20, height: 20, depth: 40,
+                                 spacing: SIMD3(repeating: 0.5), resampleVoxelSize: voxel)
+            }
+        }
+        // 10 x 10 x 20 mm: 2.7e9, 5.4e9 and 1.6e13 voxels, the last two past 32 bits.
+        let sizes: [Float] = [0, -1, .nan, .infinity, -.infinity, .leastNonzeroMagnitude, 0.0091, 0.0072, 0.0005]
+        for size in sizes { #expect(make(size) == nil, "a voxel of \(size) mm") }
+        let fly = make(1)!
+        let map = fly.distmap
+        for size in sizes {
+            #expect(fly.setResampleVoxelSize(size) == FlyPathAssistant.noEnoughMemory)
+            #expect(fly.distmap == map && fly.resampleVoxelSize == 1 && fly.distmapVolumeSize == 10 * 10 * 20 && fly.distmapImageSize == 100)
+        }
+        #expect(fly.setResampleVoxelSize(2) == 0 && fly.distmapVolumeSize == 5 * 5 * 10)
+    }
+
+    @Test func aCTResampledAtAFifthOfAMillimetreIsRefused() {
+        // 350 x 350 x 300 mm at 0.2 mm: 1750 x 1750 x 1500 voxels, 4 593 750 000, which 32 bits
+        // cut to 298 782 704. The volume given has few voxels, of 50 mm.
+        let volume = (0..<7 * 7 * 6).map(Float.init)
+        let refused = volume.withUnsafeBufferPointer {
+            FlyPathAssistant(volume: $0.baseAddress!, width: 7, height: 7, depth: 6, spacing: SIMD3(repeating: 50), resampleVoxelSize: 0.2)
+        }
+        #expect(FlyPathAssistant.resampledCount(7, spacing: 50, voxelSize: 0.2) == 1750)
+        #expect(refused == nil)
+    }
+
+    private final class Unasked: FlyPathSpline {
+        var asked = 0
+        func addPoint(_ t: Float, _ point: SIMD3<Float>) { asked += 1 }
+        func evaluate(_ t: Float) -> SIMD3<Float> { asked += 1; return .zero }
+    }
+
+    @Test func aStepThatIsNoStepLeavesTheLineAndItsRadii() {
+        let line = (0..<20).map { SIMD3<Float>(10, 10, Float(10 + $0)) }
+        for step in [Float(0), -3, .nan, .infinity] {
+            let spline = Unasked()
+            #expect(FlyPathAssistant.smoothedCenterline(line, stepLength: step, spline: spline) == nil && spline.asked == 0)
+        }
+        let volume = tubeVolume(depth: 40)
+        let fly = assistant(volume, SIMD3(20, 20, 40), spacing: SIMD3(repeating: 0.5))
+        fly.computeIntervalThresholds(from: 1000)
+        withExtendedLifetime(volume) { fly.distanceTransform() }
+        // The range the callers reach with a step of 0: the mean over the whole line, at once.
+        let all = fly.averageRadius(at: 5, on: line, range: line.count)
+        #expect(all > 0)
+        for range in [Int(Int32.max), Int.max] { #expect(fly.averageRadius(at: 5, on: line, range: range) == all) }
+        // Two points before the line, four points of reach: the line's first two.
+        #expect(fly.averageRadius(at: -2, on: line, range: 4) == fly.averageRadius(at: 1, on: line, range: 1))
+        #expect(fly.averageRadius(at: 5, on: line, range: 0) == 0 && fly.averageRadius(at: 5, on: line, range: -3) == 0)
+        #expect(fly.averageRadius(at: 5, on: [], range: 4) == 0)
+    }
+
     // MARK: - Centerline
 
     @Test func twoSearchesFromTheSamePointsFindTheSameCenterline() {
@@ -91,6 +150,61 @@ struct FlyPathAssistantTests {
         let a = SIMD3<Float>(10, 10, 10), b = SIMD3<Float>(10, 10, 30)
         let (code, line) = centerline(fly, a, b)
         #expect(code == 0 && line.count > 1 && endsNear(line, a, b))
+    }
+
+    // MARK: - The volume's faces
+
+    /// 24 × 24 × 48 voxels of 1 mm: a tube along z (1000) of 6 mm about
+    /// x = y = 11.5 that enters by the first slice and leaves by the last,
+    /// and a small lumen in a corner, open on the faces x = 0 and y = 0.
+    private func openTube() -> [Float] {
+        var volume = [Float](repeating: 0, count: 24 * 24 * 48)
+        for z in 0..<48 { for y in 0..<24 { for x in 0..<24 {
+            let dx = Float(x) - 11.5, dy = Float(y) - 11.5
+            if dx * dx + dy * dy <= 36 || (x < 3 && y < 5 && (20..<25).contains(z)) { volume[(z * 24 + y) * 24 + x] = 1000 }
+        } } }
+        return volume
+    }
+
+    @Test func theLumenIsMeasuredOnTheVolumesFacesToo() {
+        let volume = openTube()
+        let fly = assistant(volume, SIMD3(24, 24, 48), spacing: SIMD3(repeating: 1))
+        fly.thresholdA = 600
+        fly.thresholdB = 1500
+        withExtendedLifetime(volume) { fly.distanceTransform() }
+        let untouched = (0..<fly.distmapVolumeSize).filter { fly.distmap![$0] > 1e30 }.count
+        #expect(untouched == 0, "\(untouched) voxels kept 3.4e38")
+        // The tube is the same on every slice, and so are its distances, those of the first and the last included.
+        for z in [Float(0), 1, 46, 47] {
+            let radius = fly.radius(at: SIMD3(11.5, 11.5, z))
+            #expect(abs(radius - 6) <= 1, "the radius on the slice \(z) is \(radius)")
+        }
+        // The lumen open on the side, two resampled voxels deep: its wall is the one inside, not the volume's face.
+        #expect(fly.radius(at: SIMD3(0, 0, 22)) == 2)
+        #expect(fly.radius(at: SIMD3(1, 0, 22)) == 1)
+    }
+
+    @Test func aStepFromTheFirstOrTheLastSliceAdvances() {
+        let volume = openTube()
+        for (z, ahead) in [(Float(0), Float(1)), (47, -1)] {
+            let fly = assistant(volume, SIMD3(24, 24, 48), spacing: SIMD3(repeating: 1))
+            var pt = SIMD3<Float>(11.5, 11.5, z), dir = SIMD3<Float>(0, 0, ahead)
+            let code = withExtendedLifetime(volume) { fly.nextPosition(from: &pt, towards: &dir) }
+            #expect(code == 0, "the step from the slice \(z) answers \(code)")
+            #expect((pt.z - z) * ahead > 1 && dir.z * ahead > 0.9, "from the slice \(z) to \(pt), looking along \(dir)")
+        }
+    }
+
+    @Test func aMapOfOneSliceIsMeasuredInItsPlane() {
+        var volume = [Float](repeating: 0, count: 12 * 12)
+        for y in 3..<8 { for x in 3..<8 { volume[y * 12 + x] = 1000 } }
+        let fly = assistant(volume, SIMD3(12, 12, 1), spacing: SIMD3(repeating: 1))
+        fly.thresholdA = 600
+        fly.thresholdB = 1500
+        withExtendedLifetime(volume) { fly.distanceTransform() }
+        // The resampled voxels 3 to 6 along each axis are the lumen's.
+        #expect(fly.radius(at: SIMD3(5, 5, 0)) == 2)
+        #expect(fly.radius(at: SIMD3(3, 5, 0)) == 1)
     }
 
     // MARK: - Voxel centres and ends

@@ -27,6 +27,13 @@ its own container and does not automatically open or migrate the direct build's
 database. Users can choose an existing database folder explicitly. Access to
 selected database and import locations is stored as security-scoped bookmarks.
 
+Its credentials (DICOMweb, WADO, OpenID Connect, the portal's mail server and
+XML-RPC) are in the data protection keychain, which the application identifier of
+the store's provisioning profile gives access to. The local build has no such
+identifier and keeps them in the login keychain. Neither starts a child process to
+read them, as the GitHub build does: the sandbox does not let the application run
+itself again.
+
 Both default builds are signed ad hoc for local validation. The local signatures
 allow loading the embedded libraries without a Team ID. That exception is not in
 the App Store distribution entitlements.

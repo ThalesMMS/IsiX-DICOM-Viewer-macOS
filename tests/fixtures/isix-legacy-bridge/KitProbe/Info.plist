@@ -17,6 +17,11 @@
 	<key>MenuTitles</key>
 	<array>
 		<string>Kit Probe</string>
+		<string>Kit Probe Again</string>
+		<string>Kit Probe Unmeasurable</string>
+		<string>Kit Probe Move</string>
+		<string>Kit Probe Loop</string>
+		<string>Kit Probe Window</string>
 	</array>
 	<key>pluginType</key>
 	<string>imageFilter</string>

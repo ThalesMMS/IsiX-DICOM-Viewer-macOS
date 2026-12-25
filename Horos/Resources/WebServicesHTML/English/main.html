@@ -163,8 +163,15 @@
                 }
                 
                 function uploadComplete(evt) {
-                    document.getElementById('progressNumber').textContent = 'Upload completed !';
-                    document.getElementById('upload').style.display= 'block';
+                    // What became of the files, or why none was imported.
+                    var type = evt.target.getResponseHeader('Content-Type') || '';
+                    if (type.indexOf('text/plain') == 0) {
+                        document.getElementById('progressNumber').textContent = evt.target.responseText;
+                        document.getElementById('upload').style.display= 'block';
+                        return;
+                    }
+                    document.getElementById('progressNumber').textContent = '';
+                    uploadFailed(evt);
                 }
                 
                 function uploadFailed(evt) {

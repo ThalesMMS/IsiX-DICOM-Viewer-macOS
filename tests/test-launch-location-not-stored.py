@@ -41,19 +41,19 @@ def body(source, signature):
 
 setup = text('ApplicationPreferencesSetup.swift')
 register = body(setup, 'static func register()')
-if 'giveForThisLaunch(LaunchPreferenceMigrations.copyDefaultDatabaseLocation(in: preferences))' not in register:
+if 'launchOnlyValues.give(LaunchPreferenceMigrations.copyDefaultDatabaseLocation(in: preferences))' not in register:
     failures.append('the launch does not copy the default location through LaunchPreferenceMigrations')
 use = body(setup, 'static func useDefaultDatabaseLocation()')
-if 'giveForThisLaunch(LaunchPreferenceMigrations.copyDefaultDatabaseLocation(in: preferences))' not in use:
+if 'launchOnlyValues.give(LaunchPreferenceMigrations.copyDefaultDatabaseLocation(in: preferences))' not in use:
     failures.append('the default location chosen at first use is not copied through LaunchPreferenceMigrations')
-give = body(setup, 'private static func giveForThisLaunch(')
-for needle, what in (('var arguments = preferences.volatileDomain(forName: UserDefaults.argumentDomain)', 'the arguments of the launch are read'),
+give = body((root / 'Modules/IsiXPreferences/Sources/LaunchOnlyValues.swift').read_text(), 'private func merge(')
+for needle, what in (('var arguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)', 'the arguments of the launch are read'),
                      ('arguments.merge(values)', 'and the location opened merged into them'),
-                     ('preferences.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)', 'which go back with the arguments of the launch')):
+                     ('defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)', 'which go back with the arguments of the launch')):
     if needle not in give:
-        failures.append('giveForThisLaunch: %s (%r not found)' % (what, needle))
+        failures.append('LaunchOnlyValues: %s (%r not found)' % (what, needle))
 if re.search(r'\bset\((?!.*arguments).*forKey', give) or '.set(' in give.replace('setVolatileDomain', ''):
-    failures.append('giveForThisLaunch stores a value')
+    failures.append('LaunchOnlyValues stores a value')
 
 if 'ApplicationPreferencesSetup.useDefaultDatabaseLocation()' not in text('BrowserController.swift'):
     failures.append('the database window does not copy the default location through ApplicationPreferencesSetup')

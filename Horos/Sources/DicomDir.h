@@ -43,5 +43,8 @@
 
 +(void)createDicomDirAtDir:(NSString*)path NS_SWIFT_NAME(createDicomDir(atDir:));
 +(BOOL)createDicomDirAtDir:(NSString*)path error:(NSError**)error NS_SWIFT_NAME(createDicomDirReportingError(atDir:));
+/// The same, answering the files of the folder that the DICOMDIR does not
+/// list, relative to it, each with the reason DCMTK gives.
++(NSDictionary<NSString*, NSString*>*)indexFolder:(NSString*)path error:(NSError**)error NS_SWIFT_NAME(index(folder:));
 
 @end

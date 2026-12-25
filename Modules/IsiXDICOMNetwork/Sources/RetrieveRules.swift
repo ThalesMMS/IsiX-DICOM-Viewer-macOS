@@ -131,3 +131,13 @@ public struct RetrieveProgress: Sendable {
         accounted > 0 ? Double(finished) / Double(accounted) : 0
     }
 }
+
+/// How long a C-MOVE waits for a peer that shows nothing. Once it has answered
+/// or something has arrived here, the DICOM timeout without either ends it.
+public enum MoveInactivity {
+    /// Seconds to wait, when the DICOM timeout is shorter, while nothing can be
+    /// seen: before the first response or arrival, when the peer may be
+    /// restoring the study from slower storage, and for the whole of a C-MOVE to
+    /// another node, whose instances do not pass through this Mac.
+    public static let unseenLimit: Int32 = 600
+}

@@ -166,6 +166,7 @@ final class ReceivingIndicator {
     /// the icon changes twice per retrieve rather than twice per batch.
     private func updateReceivingIcon(force: Bool, settled: Bool = false) {
         let receiving = receptions.receivingThreads != 0
+        IdleSleepHold.process.set(.reception, isWorking: receiving)
         if !receiving && !force && !settled && shownReceivingIconState?.hasPrefix("receiving ") == true {
             // Each end of a reception starts the two seconds again.
             settleTimer?.invalidate()

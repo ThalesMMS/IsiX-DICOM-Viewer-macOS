@@ -38,6 +38,8 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXImaging
+import IsiXROI
 
 /// Window Controller for Plot
 ///
@@ -84,21 +86,35 @@ public final class PlotWindow: NSWindowController {
 
     @objc(refresh)
     func refresh() {
+        let measured = roi?.measuredValues()
+        let values = measured?.values ?? []
+        // The view keeps the address.
         if let data = data { free(data) }
-        data = roi?.dataValues(asFloatPointer: &dataSize)
+        dataSize = values.count
+        data = malloc(Swift.max(dataSize, 1) * MemoryLayout<Float>.size)?.assumingMemoryBound(to: Float.self)
+        data?.initialize(repeating: 0, count: 1)
+        data?.update(from: values, count: dataSize)
 
-        // As before, the first value is read even when the ROI has none.
-        let values = data!
-        var iY = values[0]
-        var aY = values[0]
-        for i in 0..<Swift.max(dataSize, 0) {
-            if iY > values[i] { iY = values[i] }
-            if aY < values[i] { aY = values[i] }
+        // Where the file gives no value, the profile of a mapped image has a gap.
+        let drawn = measured?.quantitative == nil ? values : values.filter { !$0.isNaN }
+        var iY = drawn.first ?? 0
+        var aY = iY
+        for value in drawn {
+            if iY > value { iY = value }
+            if aY < value { aY = value }
         }
 
-        minY?.floatValue = iY
-        maxY?.floatValue = aY
-        sizeT?.intValue = roiChartInt(Double(aY - iY))
+        let scale = measured?.quantitative?.scale.flatMap { $0.isMapped ? $0 : nil }
+        let title = String(format: NSLocalizedString("Plot of '%@' line", comment: ""), (roi?.name ?? "(null)") as NSString)
+        window?.title = MeasuredChartText.title(title, scale: scale)
+        plot?.notice = measured?.quantitative?.notice
+        plot?.hasGaps = measured?.quantitative != nil
+
+        let format = ChartValueFormat(of: drawn), unit = scale.map { $0.unit.isEmpty ? "" : " " + $0.unit } ?? ""
+        minY?.stringValue = format.text(iY)
+        maxY?.stringValue = format.text(aY)
+        sizeT?.stringValue = format.text(aY - iY)
+        plot?.valueText = { format.text($0) + unit }
 
         // %d read the low 32 bits of the long.
         maxX?.stringValue = String(format: NSLocalizedString("%d pixels", comment: ""), Int32(truncatingIfNeeded: dataSize))
@@ -115,8 +131,18 @@ public final class PlotWindow: NSWindowController {
     @objc(removeROI:)
     func removeROI(_ note: NSNotification!) {
         if (note.object as AnyObject?) === roi {
+            // The ROI can be freed as soon as this returns, and another one
+            // announced in the same event, before the pool lets this
+            // controller go: neither pointer may outlive this notification.
+            forgetROI()
             window?.close()
         }
+    }
+
+    /// Lets go of the pointers to the ROI, which nothing here retains.
+    private func forgetROI() {
+        roi = nil
+        plot?.setCurROI(nil)
     }
 
     @objc(changeWLWW:)
@@ -141,8 +167,6 @@ public final class PlotWindow: NSWindowController {
 
         data = nil
         roi = iroi
-
-        window?.title = String(format: NSLocalizedString("Plot of '%@' line", comment: ""), (roi?.name ?? "(null)") as NSString)
 
         plot?.setCurROI(roi)
 
@@ -178,7 +202,13 @@ public final class PlotWindow: NSWindowController {
 
     @objc(windowWillClose:)
     public func windowWillClose(_ notification: NSNotification!) {
+        // The ROI's removal can close the window while it is closing already.
+        if closing { return }
         closing = true
+        // The controller lives on until the pool drains, and what is announced
+        // until then is not for it.
+        NotificationCenter.default.removeObserver(self)
+        forgetROI()
         window?.acceptsMouseMovedEvents = false
 
         // [self autorelease]: the reference the code that made it kept.

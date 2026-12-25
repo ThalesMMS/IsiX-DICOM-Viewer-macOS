@@ -42,12 +42,6 @@ import Foundation
 
 /// The conversions the readers of the formats that are not DICOM share.
 public enum NonDICOMSamples {
-    /// 16-bit signed samples to floats (vImageConvert_16SToF, scale 1, offset 0).
-    public static func floats(signed source: UnsafePointer<Int16>, count: Int, into destination: UnsafeMutablePointer<Float>) {
-        guard count > 0 else { return }
-        vDSP_vflt16(source, 1, destination, 1, vDSP_Length(count))
-    }
-
     /// 16-bit unsigned samples to floats (vImageConvert_16UToF, scale 1, offset 0).
     public static func floats(unsigned source: UnsafePointer<UInt16>, count: Int, into destination: UnsafeMutablePointer<Float>) {
         guard count > 0 else { return }
@@ -70,32 +64,97 @@ public enum NonDICOMSamples {
     public static func byte(_ d: Double) -> UInt8 {
         UInt8(truncatingIfNeeded: int32(d))
     }
-
-    /// `(short) f`: the low 16 bits of the saturated `int`.
-    @inlinable
-    public static func short(_ f: Float) -> Int16 {
-        Int16(truncatingIfNeeded: int32(Double(f)))
-    }
 }
 
 /// Bytes read from a file as `fread` read them at an offset: what is there is
 /// copied, what is past the end is not (and is left as it was).
+///
+/// Of a file on disk only the bytes asked for are read: a slice of a long series
+/// does not take the whole file to memory. The file is not mapped, which would
+/// end the application when its volume goes away or the file is cut meanwhile.
 public struct NonDICOMFileBytes {
-    public let data: Data
+    /// An open file, closed with the last copy of the value that reads it.
+    private final class OpenFile {
+        let descriptor: Int32
+        var bytesRead = 0
+        var failed = false
+
+        init(_ descriptor: Int32) {
+            self.descriptor = descriptor
+        }
+
+        deinit {
+            close(descriptor)
+        }
+    }
+
+    private enum Source {
+        case memory(Data)
+        case file(OpenFile)
+    }
+
+    private let source: Source
 
     public init(_ data: Data) {
-        self.data = data
+        source = .memory(data)
+    }
+
+    /// The file at `path`; nil when it cannot be opened, or is not a regular file.
+    public init?(path: String) {
+        let descriptor = open(path, O_RDONLY | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        let file = OpenFile(descriptor)
+        var status = stat()
+        guard fstat(descriptor, &status) == 0, status.st_mode & S_IFMT == S_IFREG else { return nil }
+        source = .file(file)
+    }
+
+    /// Whether the disk refused a reading: what was read is then not what the
+    /// file holds. The end of the file is no failure.
+    public var readFailed: Bool {
+        if case .file(let file) = source { return file.failed }
+        return false
+    }
+
+    /// The bytes read from the disk so far.
+    public var bytesReadFromDisk: Int {
+        if case .file(let file) = source { return file.bytesRead }
+        return 0
     }
 
     /// Copies up to `count` bytes from `offset` into `destination`; answers how many.
     @discardableResult
     public func read(_ destination: UnsafeMutableRawPointer, at offset: Int, count: Int) -> Int {
-        guard offset >= 0, offset < data.count, count > 0 else { return 0 }
-        let n = Swift.min(count, data.count - offset)
-        data.withUnsafeBytes { bytes in
-            destination.copyMemory(from: bytes.baseAddress!.advanced(by: offset), byteCount: n)
+        guard offset >= 0, count > 0 else { return 0 }
+        switch source {
+        case .memory(let data):
+            guard offset < data.count else { return 0 }
+            let n = Swift.min(count, data.count - offset)
+            data.withUnsafeBytes { bytes in
+                destination.copyMemory(from: bytes.baseAddress!.advanced(by: offset), byteCount: n)
+            }
+            return n
+        case .file(let file):
+            var n = 0
+            while n < count {
+                let more = pread(file.descriptor, destination + n, Swift.min(count - n, Int(Int32.max)), off_t(offset + n))
+                if more < 0 && errno == EINTR { continue }
+                if more < 0 { file.failed = true }
+                guard more > 0 else { break }
+                n += more
+            }
+            file.bytesRead += n
+            return n
         }
-        return n
+    }
+
+    /// The `count` bytes from `offset`, or those the file has of them, in memory:
+    /// a table read at once rather than an entry at a time.
+    public func section(at offset: Int, count: Int) -> NonDICOMFileBytes {
+        guard offset >= 0, count > 0 else { return NonDICOMFileBytes(Data()) }
+        var bytes = Data(count: count)
+        let n = bytes.withUnsafeMutableBytes { read($0.baseAddress!, at: offset, count: count) }
+        return NonDICOMFileBytes(bytes.prefix(n))
     }
 
     /// The little-endian 16-bit value at `offset` (`fallback` past the end).

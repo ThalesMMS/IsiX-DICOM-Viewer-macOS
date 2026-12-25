@@ -13,6 +13,13 @@ preference but the list of printers.
 What the capture changes goes through TemporaryPreference of IsiXPreferences,
 the same type the print on paper uses: the method is compiled against the real
 module.
+
+The print window resizes the viewer that prints and takes the others off the
+screen when it opens. Without a printer it only says so: three viewers stay on
+the screen with their sizes, and when the nib is the one that finds no printer
+they are put back. With one, opening and cancelling puts them back too. The
+sliders of the first and last images show their image in the viewer: it shows
+again the one it had, and the viewers that follow it too, once the window goes.
 """
 from pathlib import Path
 import subprocess
@@ -189,6 +196,102 @@ qaDefaults.removePersistentDomain(forName: suite)
 print("PASS: success/nil/empty/exception restore index, layout, window, flags and preferences; failures discard all partial files; "
       + "the stored preferences and the launch's are untouched, kept by the user or not, while the capture reads its own values")
 '''.replace('METHOD',method)
+# The print window's opening and closing, as the app has them, on three viewers
+# and a nib that runs the head of -awakeFromNib when the window is asked for.
+def piece(start,end):
+ begin=controller.index(start);return controller[begin:controller.index(end,begin)]
+opening=(piece('    private class var configuredPrinters','    @objc public class func updateAllPreferencesFormat')
+         +piece('    private func setUp() {','    //\n    //- (void) windowWillClose')
+         +piece('    @IBAction public func cancel(','    @IBAction public func printImages(').replace('@IBAction public ','')
+         +piece('    @IBAction public func exportDICOMSlider(','    private var seriesRange').replace('@IBAction public ',''))
+awake=piece('            let printers = m_PrinterController?.arrangedObjects','            // set default printer & printer state to off')
+window_program=r'''
+import AppKit
+import IsiXPreferences
+final class Window: NSObject {
+ var frame = NSRect.zero, visible = true, screen: Int? = 0
+ func orderOut(_ sender: Any?) { visible = false }
+ func orderFront(_ sender: Any?) { visible = true }
+ func makeKeyAndOrderFront(_ sender: Any?) { visible = true }
+ func center() {}
+}
+final class ViewerController: NSObject {
+ static var all: [ViewerController] = []
+ static func get2DViewers() -> NSMutableArray? { NSMutableArray(array: all) }
+ static func getDisplayed2DViewers() -> NSMutableArray? { NSMutableArray(array: all.filter { $0.window!.visible }) }
+ let window: Window? = Window()
+ func imageView() -> ViewerController? { self }
+ func isScaledFit() -> Bool { false }
+ func scaleToFit() {}
+ var curImage = 6, flippedData = false, synced = 6, slider = 6
+ func pixList() -> NSMutableArray? { NSMutableArray(array: Array(0..<10)) }
+ func setIndex(_ index: Int) { curImage = index }
+ func sendSyncMessage(_ inc: Int) { if inc == 0 { synced = curImage } }
+ func adjustSlider() { slider = curImage }
+}
+enum AppController {
+ static func usefullRect(for screen: Int?) -> NSRect { NSMakeRect(0, 0, 1600, 900) }
+ static func resizeWindow(withAnimation window: Window?, newSize: NSRect) { window?.frame = newSize }
+}
+enum HorosAlertPanel {
+ static var said: [String] = []
+ static func run(title: String, message: String, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int { said.append(message); return 1 }
+}
+final class PrinterList { var arrangedObjects: Any; init(_ printers: NSArray) { arrangedObjects = printers } }
+final class AYDicomPrintWindowController: NSObject {
+ static func updateAllPreferencesFormat() {}
+ var m_PrinterOnImage: NSImage?, m_PrinterOffImage: NSImage?, windowFrameToRestore = NSRect.zero, scaleFitToRestore = false, imageToRestore: Int?
+ let eAllImages = 1, m_ImageSelection: NSMatrix? = NSMatrix(frame: .zero, mode: .radioModeMatrix, prototype: NSButtonCell(), numberOfRows: 1, numberOfColumns: 1)
+ let entireSeriesFrom: NSSlider? = NSSlider(value: 7, minValue: 1, maxValue: 10, target: nil, action: nil), entireSeriesTo: NSSlider? = NSSlider(value: 10, minValue: 1, maxValue: 10, target: nil, action: nil)
+ let entireSeriesFromText: NSTextField? = NSTextField(), entireSeriesToText: NSTextField? = NSTextField()
+ func setPages(_ sender: Any?) {}
+ weak var m_CurrentViewer: ViewerController?
+ var m_PrinterController: PrinterList?, nibPrinters = NSArray(), loaded = false, closed = false
+ func _currentViewer() -> ViewerController? { ViewerController.all.first }
+ func close() { closed = true }
+ var window: Window? { if !loaded { loaded = true; m_PrinterController = PrinterList(nibPrinters); awake() }; return Window() }
+ func open() { setUp() }
+ func awake() {
+AWAKE
+  opened()
+ }
+ var opened: () -> Void = {}
+OPENING
+}
+func check(_ v: Bool, _ what: String) { if !v { print("failed: " + what); exit(1) } }
+_ = NSApplication.shared
+let frames = [NSMakeRect(10, 20, 700, 400), NSMakeRect(720, 20, 500, 300), NSMakeRect(10, 430, 640, 480)]
+let printer = NSArray(object: ["printerName": "QA"])
+// The printers of the preferences, and those the nib's controller has.
+for (stored, shown, flipped, what) in [(NSArray(), NSArray(), false, "no printer"), (printer, NSArray(), false, "no printer in the nib"), (printer, printer, false, "a printer"), (printer, printer, true, "a printer, flipped series")] {
+ UserDefaults.standard.register(defaults: ["AYDicomPrinter": stored, "SquareWindowForPrinting": true])
+ HorosAlertPanel.said = []
+ ViewerController.all = frames.map { let viewer = ViewerController(); viewer.window!.frame = $0; viewer.flippedData = flipped; return viewer }
+ func untouched() -> Bool { zip(ViewerController.all, frames).allSatisfy { $0.window!.visible && NSEqualRects($0.window!.frame, $1) } }
+ let controller = AYDicomPrintWindowController(); controller.nibPrinters = shown
+ var modal = 0
+ controller.opened = {
+  modal += 1
+  check(NSEqualSizes(ViewerController.all[0].window!.frame.size, NSMakeSize(900, 900)) && ViewerController.all.map { $0.window!.visible } == [true, false, false],
+        what + ": the window opens with the viewer squared and the others off the screen")
+  controller.m_ImageSelection!.selectCell(atRow: 0, column: 0)
+  controller.m_ImageSelection!.selectedCell()!.tag = controller.eAllImages
+  for (slider, image) in [(controller.entireSeriesFrom!, 1), (controller.entireSeriesTo!, 4)] {
+   slider.integerValue = image
+   controller.exportDICOMSlider(slider)
+   check(ViewerController.all[0].curImage == (flipped ? 10 - image : image - 1), what + ": the viewer shows the image of the slider")
+  }
+  controller.cancel(nil)
+ }
+ controller.open()
+ check(untouched(), what + ": the three viewers are on the screen with their sizes: \(ViewerController.all.map { ($0.window!.visible, $0.window!.frame) })")
+ let shownAfter = ViewerController.all[0]
+ check([shownAfter.curImage, shownAfter.synced, shownAfter.slider] == [6, 6, 6], what + ": the viewer, those that follow it and its slider are on the image it showed: \([shownAfter.curImage, shownAfter.synced, shownAfter.slider])")
+ check(HorosAlertPanel.said.count == (shown.count == 0 ? 1 : 0) && modal == shown.count, what + ": told \(HorosAlertPanel.said), opened \(modal) times")
+ check(controller.loaded == (stored.count > 0) && controller.closed == controller.loaded, what + ": the nib is loaded only with a printer, and its window closed")
+}
+print("PASS: without a printer the three viewers stay on the screen with their sizes and the user is told once; with one, cancelling puts them back, on the image the viewer showed")
+'''.replace('AWAKE',awake).replace('OPENING',opening)
 with tempfile.TemporaryDirectory(prefix='horos-print-restore-') as directory:
  p=Path(directory);(p/'qa.h').write_text(header);(p/'stubs.m').write_text(stubs);(p/'main.swift').write_text(program)
  for name,src in [('stubs.o',p/'stubs.m'),('exception.o',root/'Horos/Sources/HorosObjCException.m')]:
@@ -196,3 +299,6 @@ with tempfile.TemporaryDirectory(prefix='horos-print-restore-') as directory:
  subprocess.run(['xcrun','swiftc','-sanitize=address','-Xcc','-I'+str(root/'Horos/Sources'),'-import-objc-header',str(p/'qa.h'),str(p/'main.swift'),str(p/'stubs.o'),str(p/'exception.o'),
                  *isix_modules.module_flags('IsiXPreferences',p/'modules'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test'),str(p)],check=True)
+ (p/'window').mkdir();(p/'window/main.swift').write_text(window_program)
+ subprocess.run(['xcrun','swiftc',str(p/'window/main.swift'),*isix_modules.module_flags('IsiXPreferences',p/'modules'),'-o',str(p/'window/test')],check=True)
+ subprocess.run([str(p/'window/test')],check=True)

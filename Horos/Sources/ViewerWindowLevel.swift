@@ -41,26 +41,10 @@ import AppKit
 import IsiXImaging
 import IsiXPreferences
 
-/// `(long) value`, as arm64 converts a float: NaN to 0, out of range saturated.
-func viewerCLong(_ value: Float) -> Int {
-    if value.isNaN { return 0 }
-    if value >= Float(Int.max) { return Int.max }
-    if value <= Float(Int.min) { return Int.min }
-    return Int(value)
-}
-
 /// `[a isEqualToString: b]`, NO when either is nil.
 func viewerIsEqualToString(_ a: String?, _ b: String?) -> Bool {
     guard let a, let b else { return false }
     return (a as NSString).isEqual(to: b)
-}
-
-/// `[date timeIntervalSinceDate: other]` as Objective-C sends it, `other`
-/// nil included (an injection time without an acquisition time).
-fileprivate func timeInterval(_ date: NSDate, since other: NSDate?) -> TimeInterval {
-    let selector = #selector(NSDate.timeIntervalSince(_:))
-    typealias Send = @convention(c) (AnyObject, Selector, AnyObject?) -> Double
-    return unsafeBitCast(date.method(for: selector), to: Send.self)(date, selector, other)
 }
 
 /// `[popup setTitle: title]`, nil included, which Swift's setTitle(_:) cannot pass.
@@ -140,8 +124,10 @@ fileprivate extension WindowLevelPresetCatalog {
 
         for case let view as DCMView in viewer.horos_seriesView?.imageViews() ?? [] {
             view.origin = NSPoint(x: 0, y: 0)
-            view.scaleToFit()
+            // Before the fit, which is that of the image as it is turned and
+            // frames the series fused with it alike.
             view.rotation = 0
+            view.scaleToFit()
             view.setWLWW(view.curDCM?.savedWL ?? 0, view.curDCM?.savedWW ?? 0)
         }
 
@@ -166,7 +152,7 @@ fileprivate extension WindowLevelPresetCatalog {
         let mode = ViewerSender.tag(sender)
         for x in 0..<viewer.horos_movieCount {
             for pix in viewer.horos_pixArray(x) where !pix.isRGB {
-                pix.convert(toRGB: mode, viewerCLong(level), viewerCLong(width))
+                pix.convertToRGB(mode: mode, level: level, window: width)
             }
         }
 
@@ -299,10 +285,15 @@ fileprivate extension WindowLevelPresetCatalog {
         // A window may be narrower than one unit. Reading these back as integers
         // rounded the fraction away and then the zero guard turned it into 1, so
         // saving a preset changed the window it was supposed to record.
-        let iwl = Float(WindowLevelText.value(from: viewer.horos_wl?.stringValue ?? "", fallback: 0))
-        let iww = Float(WindowLevelText.width(from: viewer.horos_ww?.stringValue ?? "", fallback: 1))
+        let iwl = Float(WindowLevelText.value(from: viewer.horos_wl?.stringValue ?? "", fallback: .nan))
+        let iww = Float(WindowLevelText.width(from: viewer.horos_ww?.stringValue ?? "", fallback: .nan))
 
         let tag = ViewerSender.tag(sender)
+        // A field without a number makes no preset: the sheet stays to be corrected.
+        guard tag == 0 || (iwl.isFinite && iww.isFinite) else {
+            NSSound.beep()
+            return
+        }
         viewer.horos_addWLWWWindow?.orderOutAndEndSheet(returnCode: NSApplication.ModalResponse(tag))
 
         if tag != 0 { // User clicks OK Button
@@ -350,8 +341,10 @@ fileprivate extension WindowLevelPresetCatalog {
     /// the range; the window follows, and the other pair of fields.
     func updateSetWindowSheet(_ sender: Any?) {
         if ViewerSender.tag(sender) == 0 {
-            let level = Float(WindowLevelText.value(from: viewer.horos_wlset?.stringValue ?? "", fallback: 0))
-            let width = Float(WindowLevelText.width(from: viewer.horos_wwset?.stringValue ?? "", fallback: 1))
+            let level = Float(WindowLevelText.value(from: viewer.horos_wlset?.stringValue ?? "", fallback: .nan))
+            let width = Float(WindowLevelText.width(from: viewer.horos_wwset?.stringValue ?? "", fallback: .nan))
+            // A field without a number leaves the window as it is.
+            guard level.isFinite, width.isFinite else { return }
 
             viewer.horos_imageView?.setWLWW(level, width)
 
@@ -359,8 +352,9 @@ fileprivate extension WindowLevelPresetCatalog {
             viewer.horos_fromset?.stringValue = WindowLevelText.string(for: Double(range.from))
             viewer.horos_toset?.stringValue = WindowLevelText.string(for: Double(range.to))
         } else {
-            let from = Float(WindowLevelText.value(from: viewer.horos_fromset?.stringValue ?? "", fallback: 0))
-            let to = Float(WindowLevelText.value(from: viewer.horos_toset?.stringValue ?? "", fallback: 0))
+            let from = Float(WindowLevelText.value(from: viewer.horos_fromset?.stringValue ?? "", fallback: .nan))
+            let to = Float(WindowLevelText.value(from: viewer.horos_toset?.stringValue ?? "", fallback: .nan))
+            guard from.isFinite, to.isFinite else { return }
 
             let window = WindowLevel.window(from: from, to: to)
             viewer.horos_imageView?.setWLWW(window.level, window.width)
@@ -455,10 +449,10 @@ fileprivate extension WindowLevelPresetCatalog {
     func editInjectionTime(_ sender: Any?) {
         let tag = ViewerSender.tag(sender)
         if tag == 0 {
-            viewer.injectionDateTime = viewer.horos_imageView?.curDCM?.radiopharmaceuticalStartTime
+            viewer.injectionDateTime = viewer.horos_editedRadiopharmaceuticalStartTime ?? viewer.horos_imageView?.curDCM?.radiopharmaceuticalStartTime
         }
         if tag == 1 {
-            viewer.injectionDateTime = viewer.horos_imageView?.curDCM?.acquisitionTime
+            viewer.injectionDateTime = viewer.horos_editedAcquisitionTime ?? viewer.horos_imageView?.curDCM?.suvDecayTime
         }
 
         if let injectionWindow = viewer.horos_injectionTimeWindow {
@@ -477,17 +471,14 @@ fileprivate extension WindowLevelPresetCatalog {
                 viewer.horos_editedAcquisitionTime = date
             }
 
-            forEachPETSlice { p in
-                if tag == 0 { p.radiopharmaceuticalStartTime = date }
-                if tag == 1 { p.acquisitionTime = date }
-            }
-
             if tag == 0 {
                 viewer.horos_suvForm?.cell(at: 3)?.objectValue = date
             }
             if tag == 1 {
                 viewer.horos_suvForm?.cell(at: 4)?.objectValue = date
+                if let cur = viewer.horos_imageView?.curDCM { nameDecayTime(cur) }
             }
+            updateSUVValues()
         }
     }
 
@@ -503,32 +494,32 @@ fileprivate extension WindowLevelPresetCatalog {
     /// Converts the values of every slice not converted yet to SUV, and the
     /// windows with them when the slice on screen is among those.
     func convertToSUV() {
-        let cur = viewer.horos_imageView?.curDCM
-        guard PETSUVConversion.canConvert(isRGB: cur?.isRGB ?? false, units: cur?.units, philipsFactor: cur?.philipsFactor ?? 0,
-                                          radionuclideTotalDoseCorrected: cur?.radionuclideTotalDoseCorrected ?? 0,
-                                          patientsWeight: cur?.patientsWeight ?? 0, hasSUV: cur?.hasSUV ?? false) else { return }
+        // The end of the load settles what a START series decays to; a plugin
+        // may ask for the conversion before.
+        ViewerLoadingWait(viewer: viewer, computesInterval: false).waitUntilLoaded()
+        guard let cur = viewer.horos_imageView?.curDCM, !cur.suvSource.alreadyNormalized,
+              let currentFactor = cur.bodyWeightScale else { return }
+        // Resolve every frame before changing any buffer. An incomplete phase
+        // or invalid scale must not leave the volume in mixed units.
+        var complete = true
+        var pending = [(DCMPix, Float)]()
+        forEachPETSlice { pix in
+            guard complete, !pix.suvConverted else { return }
+            guard pix.fImage != nil, pix.units == cur.units, let factor = pix.bodyWeightScale else {
+                complete = false
+                return
+            }
+            pending.append((pix, Float(factor)))
+        }
+        guard complete, !pending.isEmpty else { return }
 
         // A slice on screen already converted leaves the windows as they are.
-        let scaling = SUVWindowScaling(currentSliceFactor: cur?.suvConverted == false
-            ? PETSUVConversion.factor(units: cur?.units, philipsFactor: cur?.philipsFactor ?? 0, patientsWeight: cur?.patientsWeight ?? 0,
-                                      radionuclideTotalDoseCorrected: cur?.radionuclideTotalDoseCorrected ?? 0,
-                                      decayFactor: cur?.decayFactor ?? 0)
-            : nil)
-
-        forEachPETSlice { pix in
-            if !pix.suvConverted {
-                let factor = Float(PETSUVConversion.factor(units: pix.units, philipsFactor: pix.philipsFactor, patientsWeight: pix.patientsWeight,
-                                                           radionuclideTotalDoseCorrected: pix.radionuclideTotalDoseCorrected,
-                                                           decayFactor: pix.decayFactor))
-                viewer.horos_factorPET2SUV = factor
-                if let imageData = pix.fImage {
-                    PETSUVConversion.scale(imageData, count: pix.pheight * pix.pwidth, by: factor)
-                }
-
-                pix.suvConverted = true
-                pix.factorPET2SUV = factor
-            }
-
+        let scaling = SUVWindowScaling(currentSliceFactor: cur.suvConverted ? nil : currentFactor)
+        for (pix, factor) in pending {
+            viewer.horos_factorPET2SUV = factor
+            PETSUVConversion.scale(pix.fImage, count: pix.pheight * pix.pwidth, by: factor)
+            pix.suvConverted = true
+            pix.factorPET2SUV = factor
             pix.computePixMinPixMax()
         }
 
@@ -583,109 +574,194 @@ fileprivate extension WindowLevelPresetCatalog {
     func endSUVSheet(_ sender: Any?) {
         let tag = ViewerSender.tag(sender)
         if tag == 1 {
-            updateSUVValues()
-
-            // Why this? Because the end of a series load converts to SUV on the main thread when the preference is on.
+            guard let edit = proposedSUV() else { return }
+            // Returning to the original pixels also reloads the DICOM parameters.
+            // Retain prior edits on each slice. A time that was not edited is
+            // its own, and the dose decays to the series' reference. After a
+            // change of plane the series is read from its files again, and its
+            // slices are others: they take the edits of the slice shown, as
+            // every slice of a plane has those of the first one of its stack.
+            // The former slices are kept meanwhile, or a new one could be told
+            // for the one that was at its address.
+            var former = [ObjectIdentifier: (slice: DCMPix, edit: SUVEdit?)]()
+            var shown: SUVEdit?
+            if let cur = viewer.horos_imageView?.curDCM, cur.suvConverted {
+                forEachPETSlice { former[ObjectIdentifier($0)] = ($0, SUVEdit(of: $0)) }
+                shown = SUVEdit(of: cur)
+            }
             let withheld = ViewerWindowLevel.automaticConversionWithheld
             withheld.whileWorking {
-                if viewer.horos_imageView?.curDCM?.suvConverted == true {
-                    viewer.revertSeries(viewer)
-
-                    forEachPETSlice { p in
-                        if let time = viewer.horos_editedAcquisitionTime { p.acquisitionTime = time }
-                        if let time = viewer.horos_editedRadiopharmaceuticalStartTime { p.radiopharmaceuticalStartTime = time }
-                    }
-                }
-
-                // For two seconds more, begun only once the series is reverted: a revert that raises leaves
-                // nothing withheld. The timer runs in the default run loop mode, as a delayed perform did.
+                if viewer.horos_imageView?.curDCM?.suvConverted == true { viewer.revertSeries(viewer) }
                 withheld.begin()
                 Timer.scheduledTimer(withTimeInterval: 2, repeats: false) { _ in withheld.end() }
             }
+            guard viewer.horos_imageView?.curDCM?.suvConverted == false else { return }
 
-            forEachPETSlice { p in p.displaySUVValue = false }
-
-            let form = viewer.horos_suvForm
-            if (form?.cell(at: 0)?.floatValue ?? 0) > 0 {
-                forEachPETSlice { p in
-                    p.patientsWeight = form?.cell(at: 0)?.floatValue ?? 0
-                    p.radionuclideTotalDose = SUVWindowScaling.becquerels(megabecquerels: form?.cell(at: 1)?.floatValue ?? 0)
-                    p.radiopharmaceuticalStartTime = form?.cell(at: 3)?.objectValue as? Date
-                    p.computeTotalDoseCorrected()
-                }
-
-                let conversion = viewer.horos_suvConversion?.selectedCell()?.tag ?? 0
-                preferences.set(conversion, for: ViewerPreferences.suvConversion)
-
-                switch SUVWindowScaling.SheetConversion(rawValue: conversion) {
-                case .convertPixels:
-                    convertToSUV()
-                case .displaySUV:
-                    forEachPETSlice { p in p.displaySUVValue = true }
-                    forgetSeriesRange()
-                case .leaveValues:
-                    forgetSeriesRange()
-                case nil:
-                    break
-                }
-
-                viewer.horos_displaySUVWindow?.orderOutAndEndSheet(returnCode: NSApplication.ModalResponse(rawValue: tag))
-            } else {
-                _ = HorosAlertPanel.run(title: NSLocalizedString("SUV Error", comment: ""),
-                                        message: NSLocalizedString("These values (weight and dose) are not correct.", comment: ""),
-                                        defaultButton: nil, alternateButton: nil, otherButton: nil)
+            let conversion = viewer.horos_suvConversion?.selectedCell()?.tag ?? 0
+            preferences.set(conversion, for: ViewerPreferences.suvConversion)
+            let mode = SUVWindowScaling.SheetConversion(rawValue: conversion)
+            forEachPETSlice { p in
+                let kept = former[ObjectIdentifier(p)]
+                let prior = kept == nil ? shown : kept?.edit
+                if let weight = edit.weight ?? prior?.weight { p.patientsWeight = weight }
+                if let dose = edit.dose ?? prior?.dose { p.radionuclideTotalDose = dose }
+                if let time = edit.injection ?? prior?.injection { p.radiopharmaceuticalStartTime = time }
+                if let time = edit.acquisition ?? prior?.acquisition { p.acquisitionTime = time }
+                p.suvEdited = p.suvEdited || edit.changed || prior != nil
+                p.computeTotalDoseCorrected()
+                p.checkSUV()
+                p.displaySUVValue = mode == .displaySUV
             }
-        } else {
-            viewer.horos_displaySUVWindow?.orderOutAndEndSheet(returnCode: NSApplication.ModalResponse(rawValue: tag))
+            if mode == .convertPixels { convertToSUV() } else { forgetSeriesRange() }
         }
-
+        viewer.horos_displaySUVWindow?.orderOutAndEndSheet(returnCode: NSApplication.ModalResponse(rawValue: tag))
         NotificationCenter.default.post(name: .OsirixRecomputeROI, object: viewer, userInfo: nil)
     }
 
-    /// Applies the dose and the injection time of the SUV sheet to every
-    /// slice, unless the injection is not before the acquisition.
-    func updateSUVValues() {
-        let form = viewer.horos_suvForm
-        let newDate = form?.cell(at: 3)?.objectValue as? NSDate
-        let newInjectedDose = SUVWindowScaling.becquerels(megabecquerels: form?.cell(at: 1)?.floatValue ?? 0)
-        let cur = viewer.horos_imageView?.curDCM
+    private struct SUVEdit {
+        let weight: Float?
+        let dose: Float?
+        let injection: Date?
+        let acquisition: Date?
 
-        let interval = newDate.map { timeInterval($0, since: cur?.acquisitionTime as NSDate?) } ?? 0
-        if -interval <= 0 {
-            _ = HorosAlertPanel.run(title: NSLocalizedString("SUV Error", comment: ""),
-                                    message: NSLocalizedString("Injection time CANNOT be after acquisition time !", comment: ""),
-                                    defaultButton: nil, alternateButton: nil, otherButton: nil)
+        init(weight: Float?, dose: Float?, injection: Date?, acquisition: Date?) {
+            (self.weight, self.dose, self.injection, self.acquisition) = (weight, dose, injection, acquisition)
+        }
 
-            if let start = cur?.radiopharmaceuticalStartTime {
-                form?.cell(at: 3)?.objectValue = start
+        /// What the user gave a slice; nil when he gave it nothing.
+        init?(of slice: DCMPix) {
+            guard slice.suvEdited else { return nil }
+            self.init(weight: slice.patientsWeight, dose: slice.radionuclideTotalDose,
+                      injection: slice.injectionTimeIsGiven ? slice.radiopharmaceuticalStartTime : nil,
+                      acquisition: slice.acquisitionTimeIsGiven ? slice.acquisitionTime : nil)
+        }
+
+        var changed: Bool { weight != nil || dose != nil || injection != nil || acquisition != nil }
+    }
+
+    /// Preview a proposed change without publishing it. A cancelled sheet
+    /// must leave all phases and their measurements untouched.
+    func updateSUVValues() { _ = proposedSUV() }
+
+    private func proposedSUV() -> SUVEdit? {
+        guard let form = viewer.horos_suvForm, let cur = viewer.horos_imageView?.curDCM else { return nil }
+        var valid = true
+        /// The number typed over the text the sheet opens with; nil when that is still there.
+        func typed(_ index: Int, over opening: String) -> Float? {
+            guard let cell = form.cell(at: index), cell.stringValue != opening else { return nil }
+            let number = TypedNumber.value(in: cell)
+            if number == nil { valid = false }
+            return number
+        }
+        func weightText(_ kilograms: Float) -> String { String(format: "%2.3f", Double(kilograms)) }
+        let kg = typed(0, over: weightText(cur.patientsWeight))
+        let megabecquerels = typed(1, over: SUVWindowScaling.megabecquerelsText(cur.radionuclideTotalDose))
+        let edit = SUVEdit(weight: kg, dose: megabecquerels.map(SUVWindowScaling.becquerels(megabecquerels:)),
+                           injection: viewer.horos_editedRadiopharmaceuticalStartTime,
+                           acquisition: viewer.horos_editedAcquisitionTime)
+        var invalidTime = false
+        forEachPETSlice { pix in
+            guard valid, pix.hasSUV, pix.units == cur.units, pix.decayCorrection == cur.decayCorrection else {
+                valid = false
+                return
             }
-        } else {
-            forEachPETSlice { p in
-                p.radionuclideTotalDose = newInjectedDose
-                p.radiopharmaceuticalStartTime = form?.cell(at: 3)?.objectValue as? Date
-                p.computeTotalDoseCorrected()
-            }
-
-            form?.cell(at: 1)?.stringValue = SUVWindowScaling.megabecquerelsText(cur?.radionuclideTotalDose ?? 0)
-
-            form?.cell(at: 2)?.stringValue = SUVWindowScaling.megabecquerelsText(cur?.radionuclideTotalDoseCorrected ?? 0)
-
-            if let start = cur?.radiopharmaceuticalStartTime {
-                form?.cell(at: 3)?.objectValue = start
+            if pix.units == "CNTS" { return }
+            let injection = edit.injection ?? pix.radiopharmaceuticalStartTime
+            let acquisition = edit.acquisition ?? pix.suvDecayTime
+            let weight = edit.weight ?? pix.patientsWeight
+            let injected = edit.dose ?? pix.radionuclideTotalDose
+            let corrected = SUVComputation.correctedDose(decayCorrection: pix.decayCorrection, dose: injected, halflife: pix.halflife,
+                injection: injection, acquisition: acquisition, acquisitionEnd: pix.suvDecayReference?.acquisitionEnd(for: injection))
+            if injected > 0, corrected.dose == 0, let injection, let acquisition, !(injection < acquisition) { invalidTime = true }
+            let scale = Float(PETSUVConversion.factor(units: pix.units, philipsFactor: 0, patientsWeight: weight,
+                radionuclideTotalDoseCorrected: corrected.dose, decayFactor: corrected.decayFactor ?? pix.decayFactor))
+            valid = scale.isFinite && scale > 0 && corrected.dose > 0
+            if valid, pix === cur {
+                form.cell(at: 2)?.stringValue = SUVWindowScaling.megabecquerelsText(corrected.dose)
+                showSUVReference(cur, scale: Double(scale), edit: edit)
             }
         }
+        guard valid else {
+            _ = HorosAlertPanel.run(title: NSLocalizedString("SUV Error", comment: ""),
+                                    message: invalidTime ? NSLocalizedString("Injection time CANNOT be after acquisition time !", comment: "")
+                                        : NSLocalizedString("These values (weight and dose) are not correct.", comment: ""),
+                                    defaultButton: nil, alternateButton: nil, otherButton: nil)
+            return nil
+        }
+        // The fields show the values in use as the sheet opens with them, when that takes no digit from them.
+        if let kg, Float(weightText(kg)) == kg { form.cell(at: 0)?.stringValue = weightText(kg) }
+        if let megabecquerels, let dose = edit.dose, Float(SUVWindowScaling.megabecquerelsText(dose)) == megabecquerels {
+            form.cell(at: 1)?.stringValue = SUVWindowScaling.megabecquerelsText(dose)
+        }
+        return edit
+    }
+
+    private func showSUVReference(_ pix: DCMPix, scale: Double?, edit: SUVEdit? = nil) {
+        guard let sheet = viewer.horos_displaySUVWindow else { return }
+        let edited = pix.suvEdited || edit?.changed == true
+        let source = edited ? NSLocalizedString("Edited", comment: "") : "DICOM"
+        let factor = scale.map { String(format: "%.8g", $0) } ?? "—"
+        let times = [edit?.injection ?? pix.radiopharmaceuticalStartTime, edit?.acquisition ?? pix.suvDecayTime]
+        let text = times.map { $0?.ISO8601Format(.iso8601(timeZone: .gmt, includingFractionalSeconds: true)) ?? "—" }
+        let label = "\(source) · \(pix.units ?? "—") × \(factor) → SUVbw · \(pix.decayCorrection ?? "—")"
+        sheet.subtitle = label
+        let timesAreEdited = edit?.injection != nil || edit?.acquisition != nil || pix.acquisitionTimeIsGiven || pix.injectionTimeIsGiven
+        // The offset is deduced, not read: the one who checks the times has to know.
+        let zone = pix.suvSource.utcOffsetIsInferred && !timesAreEdited
+            ? [NSLocalizedString("Only one of the times states its time zone; the other is read in the same one.",
+                                 comment: "Help of the SUV sheet: the injection and acquisition times of the file")] : []
+        let trace = ([label, decayTimeSource(pix)] + zone + ["UTC " + text.joined(separator: " → ")]).joined(separator: "\n")
+        viewer.horos_suvForm?.toolTip = trace
+        viewer.horos_suvForm?.setAccessibilityHelp(trace)
+    }
+
+    /// Where the time the dose of `pix` decays to comes from.
+    private func decayTimeSource(_ pix: DCMPix) -> String {
+        if viewer.horos_editedAcquisitionTime != nil || pix.acquisitionTimeIsGiven { return NSLocalizedString("Edited", comment: "") }
+        return pix.suvDecayReference?.source ?? pix.suvSource.acquisitionSource ?? "—"
+    }
+
+    /// Names the time the dose decays to. A START series has one for all its
+    /// slices, whatever their acquisition: the sheet says where it comes from,
+    /// and warns when the Decay Factor of the series was counted from another.
+    private func nameDecayTime(_ pix: DCMPix) {
+        let form = viewer.horos_suvForm
+        form?.cell(at: 4)?.title = pix.decayCorrection == "START"
+            ? String(format: NSLocalizedString("Reference (%@):", comment: "SUV sheet: the time the dose decays to; %@ is the DICOM attribute it comes from, such as SeriesTime, or Edited"),
+                     decayTimeSource(pix))
+            : NSLocalizedString("Acquisition Time:", comment: "SUV sheet")
+        let edited = viewer.horos_editedAcquisitionTime != nil || pix.acquisitionTimeIsGiven
+        // The scale of CNTS is the file's own: it does not depend on the times.
+        let contradicted = !edited && pix.units != "CNTS" && pix.suvDecayReference?.contradictsDecayFactor == true
+        let warning = form?.superview?.subviews.lazy.compactMap { $0 as? NSBox }.first
+        warning?.title = contradicted
+            ? NSLocalizedString("Warning: the Decay Factor does not match the reference time", comment: "SUV sheet: title of the box of warnings")
+            : NSLocalizedString("Warning", comment: "")
     }
 
     /// Opens the SUV sheet with the values of the current slice.
     func openSUVSheet() {
+        ViewerLoadingWait(viewer: viewer, computesInterval: false).waitUntilLoaded()
         viewer.horosLoadViewerPanels()
 
         viewer.horos_suvConversion?.selectCell(withTag: preferences[ViewerPreferences.suvConversion])
 
         let cur = viewer.horos_imageView?.curDCM
         if cur?.hasSUV != true {
+            let message: String
+            if let cur, cur.suvSource.alreadyNormalized {
+                let origin = cur.suvSource.suvType == nil ? NSLocalizedString("DICOM default", comment: "") : "0054,1006"
+                message = NSLocalizedString("SUVbw is already present (GML).", comment: "") + " BW · \(origin) · ×1"
+            } else if let type = cur?.suvSource.suvType, type != "BW" {
+                message = NSLocalizedString("The SUV type is not body weight.", comment: "") + " " + type
+            } else if cur?.suvSource.multipleAdministrations == true || cur?.units == "BQML" {
+                message = NSLocalizedString("SUVbw requires a single administration and a known decay reference.", comment: "")
+                    + " " + (cur?.decayCorrection ?? "—")
+            } else {
+                message = NSLocalizedString("Cannot compute SUV on these data.", comment: "")
+            }
             _ = HorosAlertPanel.run(title: NSLocalizedString("SUV Error", comment: ""),
-                                    message: NSLocalizedString("Cannot compute SUV on these data.", comment: ""),
+                                    message: message,
                                     defaultButton: nil, alternateButton: nil, otherButton: nil)
         } else {
             let form = viewer.horos_suvForm
@@ -693,18 +769,19 @@ fileprivate extension WindowLevelPresetCatalog {
             form?.cell(at: 1)?.stringValue = SUVWindowScaling.megabecquerelsText(cur?.radionuclideTotalDose ?? 0)
             form?.cell(at: 2)?.stringValue = SUVWindowScaling.megabecquerelsText(cur?.radionuclideTotalDoseCorrected ?? 0)
 
-            if let start = cur?.radiopharmaceuticalStartTime {
-                form?.cell(at: 3)?.objectValue = start
-            }
-
-            if let acquisition = cur?.acquisitionTime {
-                form?.cell(at: 4)?.objectValue = acquisition
-            }
+            form?.cell(at: 3)?.objectValue = cur?.radiopharmaceuticalStartTime
+            form?.cell(at: 4)?.objectValue = cur?.suvDecayTime
+            form?.cell(at: 0)?.isEditable = cur?.units != "CNTS"
+            form?.cell(at: 1)?.isEditable = cur?.units != "CNTS"
 
             form?.cell(at: 5)?.stringValue = String(format: "%2.2f", Double(cur?.halflife ?? 0) / 60.0)
 
             viewer.horos_editedRadiopharmaceuticalStartTime = nil
             viewer.horos_editedAcquisitionTime = nil
+            if let cur {
+                showSUVReference(cur, scale: cur.bodyWeightScale)
+                nameDecayTime(cur)
+            }
 
             if let sheet = viewer.horos_displaySUVWindow {
                 viewer.window?.beginSheet(sheet, completionHandler: nil)

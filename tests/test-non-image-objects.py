@@ -59,7 +59,7 @@ else:
 
 # And nothing may invent a picture in place of one that is missing.
 pix = re.sub(r'//[^\n]*', '', class_text('DCMPix'))
-at = pix.find('if (pixData?.length ?? 0) == 0 {')
+at = pix.find('if (pixData?.length ?? 0) == 0 || shortIndices?.carried == 0 {')
 branch = pix[at:at + 900] if at >= 0 else ''
 if not branch:
     failures.append('the branch for a frame that decoded to nothing is gone')

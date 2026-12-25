@@ -75,6 +75,10 @@ public struct MachOImage: Sendable, Equatable {
         return sysctlbyname("sysctl.proc_translated", &translated, &length, nil, 0) == 0 && translated == 1
     }
 
+    /// The app's available slices are independent of the running process.
+    /// Only suggest switching in Finder when the native slice is present.
+    public static let hostHasArm64 = Bundle.main.executableArchitectures?.contains(NSNumber(value: CPU_TYPE_ARM64)) == true
+
     public static func versionString(_ version: OperatingSystemVersion) -> String {
         "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
     }
@@ -104,7 +108,7 @@ public struct MachOImage: Sendable, Equatable {
             let entrySize = wide ? 32 : 20
             for index in 0..<Int(count) {
                 let entry = 8 + index * entrySize
-                guard let offset = wide ? reader.uint64(at: entry + 8, bigEndian: true).map(Int.init)
+                guard let offset = wide ? reader.uint64(at: entry + 8, bigEndian: true).flatMap({ Int(exactly: $0) })
                                         : reader.uint32(at: entry + 8, bigEndian: true).map(Int.init) else {
                     throw .truncated
                 }
@@ -210,15 +214,17 @@ public struct MachOImage: Sendable, Equatable {
         OperatingSystemVersion(majorVersion: Int(value >> 16), minorVersion: Int((value >> 8) & 0xFF), patchVersion: Int(value & 0xFF))
     }
 
+    /// An offset may come from the file, up to Int.max: it is compared by
+    /// subtraction from the size, which does not overflow.
     private struct Reader {
         let data: Data
 
         func contains(_ offset: Int, _ length: Int) -> Bool {
-            offset >= 0 && length >= 0 && offset + length <= data.count
+            offset >= 0 && length >= 0 && length <= data.count - offset
         }
 
         func uint32(at offset: Int, bigEndian: Bool) -> UInt32? {
-            guard offset >= 0, offset + 4 <= data.count else { return nil }
+            guard contains(offset, 4) else { return nil }
             var value: UInt32 = 0
             for index in 0..<4 {
                 let byte = UInt32(data[data.startIndex + offset + index])
@@ -235,7 +241,7 @@ public struct MachOImage: Sendable, Equatable {
 
         func cString(at offset: Int, limit: Int) -> String? {
             guard offset >= 0, limit > 0, offset < data.count else { return nil }
-            let end = min(offset + limit, data.count)
+            let end = offset + min(limit, data.count - offset)
             let bytes = data[(data.startIndex + offset)..<(data.startIndex + end)]
             let terminated = bytes.firstIndex(of: 0).map { bytes[..<$0] } ?? bytes
             return String(decoding: terminated, as: UTF8.self)

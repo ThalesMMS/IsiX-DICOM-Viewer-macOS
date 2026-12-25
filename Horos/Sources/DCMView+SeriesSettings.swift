@@ -79,6 +79,8 @@ extension DCMView {
     /// each image keeps is written by its ImagePresentationStore.
     @objc(writeCopySettingsInSeriesForPixels:)
     public dynamic func writeCopySettingsInSeries(forPixels pixels: NSArray!) {
+        let derivedWindows = ViewerImageViews.derivedWindows(in: self.windowController())
+        let series = derivedWindows == nil ? nil : self.seriesObj()
         for case let pix as DCMPix in (pixels ?? NSArray()) {
             let im = pix.imageObj()
 
@@ -86,10 +88,12 @@ extension DCMView {
                 pix.changeWLWW(self.curWL, self.curWW)
             }
 
-            let store = ImagePresentationStore(series: nil, image: im)
+            let store = ImagePresentationStore(series: series, image: im, derivedWindows: derivedWindows)
             let writes = SeriesSettingsPropagation.writes(propagate: self.horos_COPYSETTINGSINSERIES,
                                                           onScreen: !self.horos_COPYSETTINGSINSERIES && im === self.imageObj(),
                                                           stored: store.storedViewport)
+                // That of a subtracted image is not a window of its values (SubtractionWindow).
+                .filter { pix.subtractedfImage == nil || ($0 != .windowWidth && $0 != .windowLevel) }
             store.storeCopySettings(writes, width: self.curWW, storedLevel: { pix.storedWindowLevel(forCalibratedLevel: self.curWL) },
                                     viewport: self.viewport, fitted: { self.isScaledFit() })
         }

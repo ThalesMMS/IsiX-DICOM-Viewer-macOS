@@ -70,7 +70,7 @@ SWIFT_FILES = ['ViewerController+%s.swift' % name for name in
                ('MenuValidation', 'PresetMenus', 'ContextualMenus', 'Presentation')]
 # The validation and the contextual menus the viewer's façades hand their work
 # to, once they left the viewer; a revision before has none of them.
-SWIFT_SUPPORT = ['ViewerMenuValidation.swift', 'ViewerContextualMenuBuilder.swift']
+SWIFT_SUPPORT = ['TextEditingMenuKeys.swift', 'ViewerMenuValidation.swift', 'ViewerContextualMenuBuilder.swift']
 # IsiXLogging first: the others that log write through it.
 MODULES = ['IsiXLogging', 'IsiXPreferences', 'IsiXImaging']
 # The presets menus and the naming sheet are the viewer's ViewerWindowLevel,
@@ -163,8 +163,12 @@ TOOL_MODES
 - (void) changeWLWW:(float) wl :(float) ww;
 @end
 
+// The modes of ROI.h, by which the validation finds a selection on an image not
+// shown: the scenarios leave every ROI asleep, as the reference looked at none.
+enum { ROI_sleep = 0, ROI_drawing = 1, ROI_selected = 2, ROI_selectedModify = 3 };
 @interface ROI : NSObject
 @property ToolMode type;
+@property NSInteger roImode;
 @property(retain) NSMutableArray *points;
 @property BOOL locked, selectable;
 @property NSTimeInterval groupID;
@@ -181,10 +185,12 @@ TOOL_MODES
 @property(nonatomic) float rotation, scaleValue;
 @property(nonatomic) NSPoint origin;
 @property(nonatomic) BOOL xFlipped, yFlipped;
+@property long syncSeriesIndex;
 @property float curWW, curWL;
 @property(retain) DicomSeries *harnessSeries;
 @property(retain) DicomImage *harnessImage;
 @property(readonly) NSMutableArray *curRoiList;
+- (void) deleteROIs:(NSArray*) rois;
 + (NSMutableDictionary*) hotKeyDictionary;
 + (BOOL) labelFontSizeMenuItemIsEnabled:(NSMenuItem*) item;
 - (DicomSeries*) seriesObj;
@@ -264,6 +270,7 @@ HarnessPresentation HarnessPresentationOf(DCMView *view);
 // Actions the blocks name by #selector, as the app's headers and Swift declare them.
 - (IBAction) navigator:(id) sender;
 - (IBAction) threeDPanel:(id) sender;
+- (IBAction) segmentationTest:(id) sender;
 - (IBAction) morphoSelectedBrushROI:(id) sender;
 - (IBAction) convertBrushPolygon:(id) sender;
 - (IBAction) mergeBrushROI:(id) sender;
@@ -282,6 +289,7 @@ HarnessPresentation HarnessPresentationOf(DCMView *view);
 - (IBAction) displaySUV:(id) sender;
 - (IBAction) flipDataSeries:(id) sender;
 - (IBAction) resetWindowsState:(id) sender;
+- (IBAction) exportCroppedSeries:(id) sender;
 - (IBAction) setAllKeyImages:(id) sender;
 - (IBAction) setAllNonKeyImages:(id) sender;
 - (IBAction) findNextPreviousKeyImage:(id) sender;
@@ -322,6 +330,9 @@ HarnessPresentation HarnessPresentationOf(DCMView *view);
 // the contextual menu leaves it out on both sides.
 @interface ViewerController (SEGSurfaces)
 - (IBAction) showSEGSurfaces:(id) sender;
+- (IBAction) compareCTLesions:(id) sender;
+- (IBAction) synchronizeCTByAnatomy:(id) sender;
+- (IBAction) openProstateReport:(NSMenuItem *) sender NS_SWIFT_NAME(openProstateReport(_:));
 @end
 
 @interface ViewerController (SwiftIvars)
@@ -635,6 +646,14 @@ static NSManagedObjectContext *stubContext;
     return item.action == @selector(increaseFontSize:);
 }
 - (NSMutableArray*) curRoiList { if (!rois) rois = [NSMutableArray new]; return rois; }
+// Remove hands its ROI to the removal of the Delete key: here, the list and
+// the notification. tests/test-roi-manager-delete-selected.py runs the real one.
+- (void) deleteROIs:(NSArray*) removed {
+    for (ROI *roi in removed) {
+        [[NSNotificationCenter defaultCenter] postNotificationName: OsirixRemoveROINotification object: roi];
+        [self.curRoiList removeObjectIdenticalTo: roi];
+    }
+}
 - (DicomSeries*) seriesObj { return self.harnessSeries; }
 - (DicomImage*) imageObj { return self.harnessImage; }
 - (DicomStudy*) studyObj { return [self.harnessSeries valueForKey: @"study"]; }
@@ -709,6 +728,7 @@ HarnessPresentation HarnessPresentationOf(DCMView *view) {
 - (IBAction) saveWindowsStateAsDICOMSR:(id) sender {}
 - (IBAction) navigator:(id) sender {}
 - (IBAction) threeDPanel:(id) sender {}
+- (IBAction) segmentationTest:(id) sender {}
 - (IBAction) morphoSelectedBrushROI:(id) sender {}
 - (IBAction) convertBrushPolygon:(id) sender {}
 - (IBAction) mergeBrushROI:(id) sender {}
@@ -726,6 +746,7 @@ HarnessPresentation HarnessPresentationOf(DCMView *view) {
 - (IBAction) displaySUV:(id) sender {}
 - (IBAction) flipDataSeries:(id) sender {}
 - (IBAction) resetWindowsState:(id) sender {}
+- (IBAction) exportCroppedSeries:(id) sender {}
 - (IBAction) setAllKeyImages:(id) sender {}
 - (IBAction) setAllNonKeyImages:(id) sender {}
 - (IBAction) findNextPreviousKeyImage:(id) sender {}
@@ -1184,7 +1205,8 @@ static void Presets(void) {
     Record([NSString stringWithFormat: @"WLWW3 %@ cur %@", Name([defaults objectForKey: @"WLWW3"]), Name(v1->curWLWWMenu)]);
     Try(@"endNameWLWW ok", ^{ [v1 endNameWLWW: ok]; });
     Record([NSString stringWithFormat: @"WLWW3 %@ cur %@", Name([defaults objectForKey: @"WLWW3"]), Name(v1->curWLWWMenu)]);
-    v1->ww.stringValue = @"abc"; v1->wl.stringValue = @"";
+    // Fields without a number save nothing now: tests/test-window-level-text.py.
+    v1->ww.stringValue = @"1"; v1->wl.stringValue = @"0";
     [defaults removeObjectForKey: @"WLWW3"];
     Try(@"endNameWLWW ok without presets", ^{ [v1 endNameWLWW: ok]; });
     Record([NSString stringWithFormat: @"WLWW3 %@ cur %@", Name([defaults objectForKey: @"WLWW3"]), Name(v1->curWLWWMenu)]);
@@ -1471,19 +1493,59 @@ def without_ratio(lines):
 REMOTE_SERIES_COMMENT = re.compile(r'^(remote \S+ series\.comment = ).*$')
 
 
+NAVIGATOR = 'navigator: navigator: tag 0 -> '
+
+
+def navigator_put_right(lines):
+    """The validation's `lines` without the check of the volume, and with the
+    navigator enabled as the 3D position panel is, except for a colour image:
+    the only one the Objective-C asked the check for before the navigator."""
+    out = []
+    for at, line in enumerate(lines):
+        if line.startswith(NAVIGATOR):
+            colour = lines[at - 1] == 'isDataVolumicIn4D 1'
+            panel = next(other for other in lines[at + 1:] if other.startswith('threeDPanel: '))
+            volume = panel.split(' -> ')[1][0]
+            NAVIGATOR_CASES.add((colour, volume))
+            line = NAVIGATOR + ('0' if colour else volume) + line[len(NAVIGATOR) + 1:]
+        if line != 'isDataVolumicIn4D 1':
+            out.append(line)
+    return out
+
+
+NAVIGATOR_CASES = set()
+
+
 def corrected(lines):
     """The Objective-C's `lines` with the comment a contextual comment item
     tells a shared database put right. It sent the comments panel's text
     field, whatever the panel last held, after writing the item's composed
     title locally, so the server's comment differed from the local one; the
-    server is now told the comment written here."""
+    server is now told the comment written here, before it is written: the
+    database reads the one to go back to, should the server not take this one.
+
+    The Objective-C validated the 3D position panel and the navigator with the
+    check that waits for the load and corrects the series; opening a menu now
+    does neither, so no such call may be left in the Swift. It also enabled the
+    navigator for colour series alone, the ones the navigator refuses: it is
+    enabled for the other volumes, those of the 3D position panel.
+
+    Showing or hiding the DICOM overlays, the first of the presentation's
+    series read again, only draws the views: they are a layer over the picture."""
+    if 'revertSeries v' in lines:
+        at = lines.index('revertSeries v')
+        lines = lines[:at] + ['v.view needsDisplay 1', 'v.view2 needsDisplay 1'] + lines[at + 1:]
+    lines = navigator_put_right(lines)
     out, local = [], None
     for line in lines:
         written = re.match(r'^series comment = (.*)$', line)
         if written:
             local = written.group(1)
         remote = REMOTE_SERIES_COMMENT.match(line)
-        out.append(remote.group(1) + local if remote and local is not None else line)
+        if remote and local is not None:
+            out.insert(len(out) - out[::-1].index('series comment = ' + local) - 1, remote.group(1) + local)
+        else:
+            out.append(line)
     return out
 
 
@@ -1555,7 +1617,58 @@ extension DCMView {
     }
 }
 
+/// Nothing in these images is only in memory: test-voi-lut-asks-before-rereading.py.
+enum ViewerRereadLoss {
+    static func isAccepted(in viewer: ViewerController, title: String) -> Bool { true }
+}
+
+/// No series is fused here: the framing of a fused pair has tests of its own.
+@MainActor enum ViewerFusedPair {
+    static func frameAlong(with view: DCMView, fresh: Bool) {}
+}
+
+enum ViewerAnatomicalSync {
+    static func active(_ viewer: ViewerController) -> Bool { false }
+}
+
+// These fixtures have no mammography report, so no additional command is offered.
+struct HarnessImageViews {
+    struct CAD {
+        func addCommand(to menu: NSMenu, in viewer: ViewerController) {}
+    }
+    let mammographyCAD = CAD()
+}
+
+// Nor a presentation state: test-viewer-presentation-states.py has the command.
+@MainActor struct ViewerPresentationStates {
+    static let process = ViewerPresentationStates()
+    func addCommand(to menu: NSMenu, in viewer: ViewerController) {}
+}
+
+/// What a menu asks about the volume: it waits for no load and corrects nothing
+/// (test-shared-slice-not-downloaded.py). A validation that asked
+/// isDataVolumicIn4D(_:) instead, which does both, would be recorded.
+@MainActor struct SeriesVolumeCheck {
+    let viewer: ViewerController
+    func canBeVolumic() -> Bool { viewer.harnessVolumic }
+}
+
+/// The former validation had no case for the crop: test-crop-export-result.py.
+struct HarnessCropRefusal { let reason: String }
+func cropRefusal(of viewer: ViewerController) -> HarnessCropRefusal? { nil }
+
+// No case changes the plane, nor shows the key images of a 4D series alone,
+// whose images setPostprocessed(false) forgets.
+struct HarnessGeometry {
+    struct Originals { func keep(_ images: [[NSObject]]?, of slices: AnyObject?) {} }
+    struct Phases { func seriesShown(_ files: [Any]) {} }
+    let planeChangeOriginals = Originals()
+    let keyImagePhases = Phases()
+}
+
 extension ViewerController {
+    var geometryState: HarnessGeometry { HarnessGeometry() }
+    var imageViewsState: HarnessImageViews { HarnessImageViews() }
     var sessionGraph: ViewerSessionGraph {
         if let graph = harnessGraphs[ObjectIdentifier(self)] { return graph }
         let graph = ViewerSessionGraph(viewer: self)
@@ -1737,6 +1850,9 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-menus-') as tmp:
             print('FAIL: %s differs (%s against the Objective-C of %s):' % (scenario, current_label, reference))
             for line in list(difflib.unified_diff(expected, got, 'reference', 'current', lineterm='', n=1))[:60]:
                 print('  ' + line)
+    if not {(False, '1'), (True, '1')} <= NAVIGATOR_CASES:
+        failures += 1
+        print('FAIL: no scenario validates the navigator on a grey and on a colour volume')
     if failures:
         sys.exit(1)
     print('PASS: the menu enablement, presets and contextual menus and the presentation of the image are identical to the Objective-C in every scenario')

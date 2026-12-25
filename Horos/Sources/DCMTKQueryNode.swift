@@ -159,6 +159,10 @@ class DCMTKQueryNode: DCMTKServiceClassUser, @unchecked Sendable {
     var childrenStorage: NSMutableArray?
     /// Guards childrenStorage, and keeps a level's own work on it in one piece.
     let childrenLock = NSRecursiveLock()
+    /// The keys of the children (`duplicateKey`), under the same lock: a
+    /// response is looked for among them all at once. Nil when the children
+    /// changed otherwise than by `insert`, which then reads them again.
+    private var childKeys: Set<[NSObject]>?
 
     // MARK: Operation state
 
@@ -169,6 +173,9 @@ class DCMTKQueryNode: DCMTKServiceClassUser, @unchecked Sendable {
     @objc var countOfSuboperations: UInt = 0
     @objc var countOfSuccessfulSuboperations: UInt = 0
     var lastQuerySucceededValue = false
+    /// Why the last search was not sent, for the user: the value of a filter
+    /// that cannot be asked for. Nil when it was sent.
+    var lastQueryRefusal: String?
     var imageInventoryConfirmedValue = false
     var lastQueryNotImplementedValue = false
     var listingNotImplemented = false
@@ -182,11 +189,11 @@ class DCMTKQueryNode: DCMTKServiceClassUser, @unchecked Sendable {
     /// What the last verification of this node stopped on; nil when it was
     /// not asked for, or the node answered.
     var verificationEvidence: NodeVerificationEvidence?
-    /// Set on the node a retrieve lists a study's instances with, before its
-    /// transfer: a C-FIND the peer refuses is then logged and not told. The
-    /// retrieve says what it makes of the listing once it has ended; told
-    /// here, a node that answers the STUDY level alone had a notice of a
-    /// failed query on every retrieve that arrived whole.
+    /// Set on the node a retrieve lists a study's instances with, for the time
+    /// of that listing: a C-FIND the peer refuses or aborts is then logged and
+    /// not told. The retrieve says what it makes of the listing once it has
+    /// ended; told here, a node that answers the STUDY level alone had a notice
+    /// of a failed query on every retrieve that arrived whole.
     var listsForRetrieve = false
     var seriesInstanceCountsStorage: NSMutableDictionary?
     var seriesNumbersStorage: NSMutableDictionary?
@@ -203,6 +210,10 @@ class DCMTKQueryNode: DCMTKServiceClassUser, @unchecked Sendable {
     /// notice of its failure. The retrieve is then not told incomplete as
     /// well: one notice for one failure, the one that says why.
     var retrieveFailureTold = false
+    /// Set, for its time, by a retrieve nobody asked for by hand: what fails in
+    /// it, in its listing too, is not told as it happens. The last failure is
+    /// kept here for the one system notification that says how it ended.
+    var quietFailure: QueryNodeShared<String?>?
     /// What the retrieve by C-GET under way knows of the Storage contexts of
     /// its node; nil outside one, where each C-GET is asked for itself.
     var getRetrieveRefusal: GetRetrieveRefusal?
@@ -210,13 +221,23 @@ class DCMTKQueryNode: DCMTKServiceClassUser, @unchecked Sendable {
     /// knows of the nodes that refused every form; nil outside one. Set by
     /// that retrieve for the time of the node's own.
     var getBatchRefusal: GetBatchRefusal?
+    /// The credentials refused to the WADO-URI requests of the retrieve of
+    /// several studies this node's retrieve is part of; nil outside one. Set
+    /// by that retrieve for the time of the node's own.
+    var refusedCredentials: WADORefusedCredentials?
     @objc var retrievePlan: RetrievePlan?
     /// The retrieve thread replaces the inventory while the main thread paints
     /// it and the refresh queue reconciles it: a reader takes its own reference
     /// under this lock, so an inventory replaced meanwhile lives until the
     /// reader is done.
     let retrieveInventoryStorage = QueryNodeShared<RetrieveInventory?>(nil)
+    /// The folder of the local database the retrieve of this node under way
+    /// began in (`retrieveDatabase`); nil without one, or when it goes elsewhere.
+    let retrieveDatabaseFolder = QueryNodeShared<String?>(nil)
+    /// Under a lock of its own: the main thread asks for it to paint a row, and
+    /// the node's is held for as long as a search on the network takes.
     var retrieveInventoryRefreshQueued = false
+    let retrieveInventoryRefreshLock = NSLock()
     var retrieveInventoryMissGeneration: UInt = 0
     var reportedDICOMwebError: NSError?
     var retrievePatient: String? { didSet { _retrievePatient = retrievePatient as NSString? } }
@@ -248,9 +269,11 @@ class DCMTKQueryNode: DCMTKServiceClassUser, @unchecked Sendable {
 
     /// A node of this node's peer, made from `identifier`.
     func sibling<Node: DCMTKQueryNode>(_ type: Node.Type, from identifier: DICOMQueryIdentifier) -> Node {
-        type.init(dataset: identifier.dataset(), callingAET: callingAETitle, calledAET: calledAETitle, hostname: _hostname,
-                  port: _port, transferSyntax: transferSyntax, compression: compression,
-                  extraParameters: extraParametersStorage as? [AnyHashable: Any])
+        let node = type.init(dataset: identifier.dataset(), callingAET: callingAETitle, calledAET: calledAETitle, hostname: _hostname,
+                             port: _port, transferSyntax: transferSyntax, compression: compression,
+                             extraParameters: extraParametersStorage as? [AnyHashable: Any])
+        node.quietFailure = quietFailure
+        return node
     }
 
     /// A node of this node's peer, made from a response.
@@ -328,11 +351,13 @@ class DCMTKQueryNode: DCMTKServiceClassUser, @unchecked Sendable {
     @objc func setChildren(_ children: [Any]!) {
         childrenLock.lock(); defer { childrenLock.unlock() }
         childrenStorage = children.map { NSMutableArray(array: $0) }
+        childKeys = nil
     }
 
     @objc func purgeChildren() {
         childrenLock.lock(); defer { childrenLock.unlock() }
         childrenStorage = nil
+        childKeys = nil
     }
 
     func childrenCount() -> UInt {
@@ -346,7 +371,34 @@ class DCMTKQueryNode: DCMTKServiceClassUser, @unchecked Sendable {
         childrenLock.lock(); defer { childrenLock.unlock() }
         if childrenStorage == nil { childrenStorage = NSMutableArray() }
         childrenStorage?.addObjects(from: objects)
+        childKeys = nil
     }
+
+    /// What tells this node, a response, from the others of its search: two
+    /// with the same key are the same one sent twice. Nil when it lacks what
+    /// would tell: it is never taken for another.
+    var duplicateKey: [NSObject]? { nil }
+
+    /// Adds a node made from a response to the children, unless they have it
+    /// already and the preference leaves repeated entries out.
+    func insert(_ node: DCMTKQueryNode) {
+        childrenLock.lock(); defer { childrenLock.unlock() }
+        guard let children = childrenStorage else { return }
+        guard PreferencesSource.process.preferences[NetworkPreferences.qrRemoveDuplicateEntries] else {
+            childKeys = nil
+            children.add(node)
+            return
+        }
+        if let key = node.duplicateKey {
+            if childKeys == nil { childKeys = Set(children.compactMap { ($0 as? DCMTKQueryNode)?.duplicateKey }) }
+            if childKeys?.insert(key).inserted == false { return }
+        }
+        children.add(node)
+    }
+
+    /// The most children a search lists, when it had more to give and the list
+    /// was cut there; nil for a whole list.
+    var cutAt: Int? { nil }
 
     /// Takes the children a listing has added so far, emptying them.
     func drainChildren() -> [Any] {
@@ -354,6 +406,7 @@ class DCMTKQueryNode: DCMTKServiceClassUser, @unchecked Sendable {
         guard let storage = childrenStorage else { return [] }
         let taken = storage.copy() as? [Any] ?? []
         storage.removeAllObjects()
+        childKeys = nil
         return taken
     }
 
@@ -435,19 +488,18 @@ class DCMTKQueryNode: DCMTKServiceClassUser, @unchecked Sendable {
     private static let semaphores = Mutex<[String: (semaphore: DispatchSemaphore, count: UInt)]>([:])
 
     /// The semaphore that limits the auto-retrieves of one node to
-    /// MaxConcurrentPODRetrieves. It can wait, when the limit was lowered while
-    /// retrieves were already past it.
+    /// MaxConcurrentPODRetrieves. If the limit fell, retire available slots
+    /// now and the rest when a waiter next checks. Never block other nodes.
     @objc(semaphoreForServerHostAndPort:)
     class func semaphore(forServerHostAndPort key: String) -> DispatchSemaphore {
-        let limit = UInt(max(0, PreferencesSource.process.preferences[NetworkPreferences.maxConcurrentPODRetrieves]))
+        let limit = UInt(max(1, PreferencesSource.process.preferences[NetworkPreferences.maxConcurrentPODRetrieves]))
         return semaphores.withLock { table in
             guard var entry = table[key] else {
                 let semaphore = DispatchSemaphore(value: Int(limit))
                 table[key] = (semaphore, limit)
                 return semaphore
             }
-            while entry.count > limit {
-                entry.semaphore.wait()
+            while entry.count > limit && entry.semaphore.wait(timeout: .now()) == .success {
                 entry.count -= 1
             }
             while entry.count < limit {

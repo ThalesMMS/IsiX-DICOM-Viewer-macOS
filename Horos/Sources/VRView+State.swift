@@ -39,6 +39,7 @@
 
 import AppKit
 import IsiXPreferences
+import IsiXVolumeRendering
 
 // The life of VRView around its frames and its saved state: the 3D state the
 // controller saves with the series and restores (-get3DStateDictionary,
@@ -193,6 +194,7 @@ extension VRView {
     @objc(resetImage:)
     func resetImage(_ sender: Any?) {
         let vtk = horos_vtk
+        restoreUnplacedCrop()
         horosResetCameraFitting(true)
         saView(self)
 
@@ -216,6 +218,8 @@ extension VRView {
     @objc(set3DStateDictionary:)
     func set3DStateDictionary(_ dict: [AnyHashable: Any]?) {
         let vtk = horos_vtk
+        volumeShadows.settings = .init(enabled: savedNumber(dict?["VolumeShadows"])?.boolValue ?? false,
+                                       intensity: savedNumber(dict?["VolumeShadowIntensity"])?.floatValue ?? 0.6)
 
         // The engine first: its first installation frames the volume from the
         // front (-resetImage:), keeping only the camera's distance, and would
@@ -251,31 +255,8 @@ extension VRView {
                 setWLWW(savedFloat(dict["WL"]), savedFloat(dict["WW"]))
             }
 
-            /// The three saved floats, each times the ratio in float, then widened.
-            func scaled(_ array: NSArray?) -> [Double] {
-                return (0..<3).map { Double(savedFloat(array, $0) * ratio) }
-            }
-
-            var tempArray = savedArray(dict["CameraPosition"])
-            if vtk.hasCamera {
-                vtk.setCameraPosition(scaled(tempArray))
-            }
-
-            tempArray = savedArray(dict["CameraViewUp"])
-            if vtk.hasCamera {
-                vtk.setCameraViewUp(scaled(tempArray))
-            }
-
-            tempArray = savedArray(dict["CameraFocalPoint"])
-            if vtk.hasCamera {
-                vtk.setCameraFocalPoint(scaled(tempArray))
-            }
-
-            tempArray = savedArray(dict["CameraClipping"])
-            if vtk.hasCamera {
-                vtk.setCameraClippingRangeNear(Double(savedFloat(tempArray, 0)), far: Double(savedFloat(tempArray, 1)))
-            }
-
+            // The projection before the camera: choosing endoscopy frames the
+            // volume again, and would take the saved camera away.
             if let projection = dict["Projection"] {
                 projectionMode = savedNumber(projection)?.int32Value ?? 0
             }
@@ -285,7 +266,38 @@ extension VRView {
                 viewAngle = savedNumber(angle)?.doubleValue ?? 0
             }
 
-            dontResetImage = true
+            /// The three saved floats, each times the ratio in float, then widened;
+            /// nil without them, or when one is not a number.
+            func scaled(_ key: String) -> [Double]? {
+                guard let array = savedArray(dict[key]) else { return nil }
+                let values = (0..<3).map { Double(savedFloat(array, $0) * ratio) }
+                return values.allSatisfy(\.isFinite) ? values : nil
+            }
+
+            // The camera is taken whole or not at all. A state saved after a
+            // rotation by no finite angle has one that shows nothing, and that
+            // no standard view brings back: the engine's framing stays then. It
+            // stays too over a camera saved by a view that never framed its volume.
+            var restored = false
+            if vtk.hasCamera, !holdsUnplacedCamera(dict), let position = scaled("CameraPosition"),
+               let viewUp = scaled("CameraViewUp"), let focalPoint = scaled("CameraFocalPoint") {
+                // Read before the camera is touched: a value of another class raises.
+                let clipping = savedArray(dict["CameraClipping"])
+                let near = savedFloat(clipping, 0), far = savedFloat(clipping, 1)
+                // The zoom of a parallel projection, in the camera's units; a
+                // state saved before it was kept has none and keeps the framing's.
+                let parallelScale = savedFloat(dict["CameraParallelScale"]) * ratio
+
+                vtk.setCameraPosition(position)
+                vtk.setCameraViewUp(viewUp)
+                vtk.setCameraFocalPoint(focalPoint)
+                if parallelScale.isFinite && parallelScale > 0 { vtk.cameraParallelScale = Double(parallelScale) }
+                if near.isFinite && far.isFinite { vtk.setCameraClippingRangeNear(Double(near), far: Double(far)) }
+                restored = true
+            }
+
+            // Without its camera, a slab is centred in the volume.
+            dontResetImage = restored
             if dict["clipRangeActivated"] != nil {
                 clipRangeActivated = savedNumber(dict["clipRangeActivated"])?.boolValue ?? false
                 clippingRangeThickness = Double(savedFloat(dict["clippingRangeThickness"]))
@@ -300,6 +312,18 @@ extension VRView {
         }
     }
 
+    /// Whether the state's camera is that of a view fused before its volume had
+    /// a ray caster, which was saved without ever looking at the volume.
+    private func holdsUnplacedCamera(_ dict: [AnyHashable: Any]) -> Bool {
+        guard let position = savedArray(dict["CameraPosition"]), let focalPoint = savedArray(dict["CameraFocalPoint"]) else { return false }
+        var volume = [Double](repeating: 0, count: 3), framed = volume
+        horos_vtk.getVolumeCenter(&volume)
+        horos_vtk.getFramedCenter(&framed)
+        return UnplacedVolume.isCamera(position: (0..<3).map { Double(savedFloat(position, $0)) },
+                                       focalPoint: (0..<3).map { Double(savedFloat(focalPoint, $0)) },
+                                       parallelScale: Double(savedFloat(dict["CameraParallelScale"])), centers: [volume, framed])
+    }
+
     @objc(get3DStateDictionary)
     func get3DStateDictionary() -> NSMutableDictionary? {
         let vtk = horos_vtk
@@ -310,28 +334,32 @@ extension VRView {
 
         let dict = NSMutableDictionary()
 
-        /// Three doubles saved as floats.
-        func floats(_ count: Int) -> NSArray {
-            return (0..<count).map { NSNumber(value: Float(temp[$0])) } as NSArray
-        }
-
         dict.setObject(NSNumber(value: horos_wl), forKey: "WL" as NSString)
         dict.setObject(NSNumber(value: horos_ww), forKey: "WW" as NSString)
         dict.setObject(NSNumber(value: horos_firstObject?.suvConverted ?? false), forKey: "SUVConverted" as NSString)
 
+        // Saved as floats; a camera that is not finite shows nothing, and is not
+        // saved over the default framing of the next opening.
+        var camera: [String: [Double]] = [:]
         vtk.getCameraPosition(&temp)
-        dict.setObject(floats(3), forKey: "CameraPosition" as NSString)
+        camera["CameraPosition"] = temp
         vtk.getCameraViewUp(&temp)
-        dict.setObject(floats(3), forKey: "CameraViewUp" as NSString)
+        camera["CameraViewUp"] = temp
         vtk.getCameraFocalPoint(&temp)
-        dict.setObject(floats(3), forKey: "CameraFocalPoint" as NSString)
+        camera["CameraFocalPoint"] = temp
         vtk.getCameraClippingRange(&temp)
-        dict.setObject(floats(2), forKey: "CameraClipping" as NSString)
+        camera["CameraClipping"] = Array(temp[0..<2])
+        if camera.values.joined().allSatisfy({ Float($0).isFinite }) {
+            for (key, values) in camera { dict[key] = values.map { NSNumber(value: Float($0)) } }
+            dict["CameraParallelScale"] = NSNumber(value: Float(vtk.cameraParallelScale))
+        }
 
         getShadingValues(&ambient, &diffuse, &specular, &specularpower)
         dict.setObject([NSNumber(value: ambient), NSNumber(value: diffuse), NSNumber(value: specular), NSNumber(value: specularpower)] as NSArray,
                        forKey: "ShadingValues" as NSString)
         dict.setObject(NSNumber(value: vtk.shade), forKey: "ShadingFlag" as NSString)
+        dict["VolumeShadows"] = NSNumber(value: volumeShadows.settings.enabled)
+        dict["VolumeShadowIntensity"] = NSNumber(value: volumeShadows.settings.intensity)
         dict.setObject(NSNumber(value: Int(horos_projectionMode)), forKey: "Projection" as NSString)
         if viewAngleAdjustable {
             dict.setObject(NSNumber(value: vtk.cameraViewAngle), forKey: "ViewAngle" as NSString)

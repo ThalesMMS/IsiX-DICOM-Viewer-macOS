@@ -7,8 +7,13 @@ does as the wheel does. Wheel events that arrive while the plane is being
 reconstructed or drawn are applied together, in order, with one reconstruction
 and one drawing. When the scroll ends, a thin slab's plane, already
 reconstructed at full resolution while it moved, is not reconstructed again;
-the other two planes and a thicker slab's are. No app build, renderer, fixture
-or UI is needed.
+the other two planes and a thicker slab's are. The pass that ends an
+interaction leaves its coarser resolution off: a thickness set after a scroll
+is reconstructed as finely as one set without it. A change of the time of a 4D
+series, one a frame while the player runs, reconstructs the planes and leaves
+the text field being typed in with its editor: moving the focus ended the
+edition with what was typed so far. No app build, renderer,
+fixture or UI is needed.
 """
 from pathlib import Path
 import subprocess
@@ -48,7 +53,10 @@ try:
         for marker in ('private dynamic func delayedFullLODRendering(_ sender: Any?)',
                        'public dynamic func finishScroll(of view: MPRDCMView)',
                        'public dynamic func updateViewsAccordingToFrame(_ sender: Any!)',
-                       'private func updateViewsAccordingToFrame(_ sender: Any!, keeping kept: MPRDCMView?)'))
+                       'private func updateViewsAccordingToFrame(_ sender: Any!, keeping kept: MPRDCMView?)',
+                       'private func setClippingRangeThicknessValue(_ f: Float)',
+                       'private func leadsOtherPlanes(_ plane: MPRDCMView) -> Bool',
+                       'public dynamic func selectedView() -> MPRDCMView!'))
 except ValueError as error:
     raise SystemExit(f'FAIL: production MPR scroll extraction: {error}') from error
 
@@ -237,15 +245,38 @@ MainActor.assumeIsolated { run() }
 finishing_stubs = r'''
 import AppKit
 
+final class Point3D {
+    let x: Float, y: Float, z: Float
+    init(_ x: Float, _ y: Float, _ z: Float) { self.x = x; self.y = y; self.z = z }
+    static func point(withX x: Float, y: Float, z: Float) -> Point3D { Point3D(x, y, z) }
+}
 final class Camera: NSObject {
     var forceUpdate = false
+    var position: Point3D? = Point3D(0, 0, 0), focalPoint: Point3D? = Point3D(0, 0, 1)
 }
-final class Window {
+final class Pix {
+    func orientation(_ cosines: inout [Float]) { cosines = [1, 0, 0, 0, 1, 0, 0, 0, 1] }
+}
+/// tests/test-slab-thickness-keeps-middle.py has the place of the cameras.
+enum ReconstructionSlab {
+    static func inCameraUnits(_ thickness: Float, _ preferences: Store) -> Double { Double(thickness) }
+    static func keepMiddle(of camera: Camera?, from thickness: Double, to newThickness: Double) {}
+}
+enum VolumeRenderingPreferences { static let superSampling = "superSampling" }
+struct Store { subscript(key: String) -> Float { 1 } }
+@MainActor final class Window {
     var firstResponder: NSResponder?
-    func makeFirstResponder(_ responder: NSResponder?) { firstResponder = responder }
+    var focusChanges = 0
+    func makeFirstResponder(_ responder: NSResponder?) {
+        firstResponder = responder
+        focusChanges += 1
+        if let plane = responder as? MPRDCMView { plane.controller?.lastSelectedPlane = plane }
+    }
 }
 final class HiddenVRView {
     var lowResLODFactor: Float = 1
+    var dontResetImage = false
+    var clippingRangeThickness = 0.0
 }
 // A plane is reconstructed when its camera was invalidated or moved; the sender's
 // update brings the other planes to the cross, as computeCrossReferenceLines does.
@@ -255,22 +286,37 @@ final class MPRDCMView: NSResponder {
     var moved = false
     var reconstructions = 0
     var lowLODAtReconstruction: [Bool] = []
+    // How much coarser than the full resolution each reconstruction was.
+    var coarseness: [Float] = []
+    let pix: Pix? = Pix()
+    var isKeyView: Bool { controller?.window?.firstResponder === self }
+    /// How many times this plane led the other two.
+    var led = 0
+    var vrView: HiddenVRView? { controller?.hiddenVRView }
     weak var controller: Controller?
     @objc func restoreCamera() {}
     func reconstructIfNeeded() {
         if camera!.forceUpdate || moved {
             reconstructions += 1
             lowLODAtReconstruction.append(controller!._lowLOD)
+            coarseness.append(controller!._lowLOD ? controller!.hiddenVRView!.lowResLODFactor : 1)
         }
         camera!.forceUpdate = false
         moved = false
     }
     @objc func updateViewMPR() {
         reconstructIfNeeded()
+        guard controller!.leadsOtherPlanes(self) else { return }
+        led += 1
         for view in controller!.views where view !== self { view.reconstructIfNeeded() }
     }
+    // A slab of another thickness: the camera's clipping range changed.
+    func updateViewMPR(onLoading isLoading: Bool) {
+        moved = true
+        reconstructIfNeeded()
+    }
 }
-@MainActor final class Controller {
+@MainActor final class Controller: NSObject {
     var horos_windowWillClose = false
     var hiddenVRView: HiddenVRView? = HiddenVRView()
     var _lowLOD = true
@@ -281,11 +327,18 @@ final class MPRDCMView: NSResponder {
     let mprView2: MPRDCMView? = MPRDCMView()
     let mprView3: MPRDCMView? = MPRDCMView()
     var views: [MPRDCMView] { [mprView1!, mprView2!, mprView3!] }
-    init() {
+    let isInitializing = false
+    var _clippingRangeThickness: Float = 1
+    let preferenceStore = Store()
+    weak var lastSelectedPlane: MPRDCMView?
+    weak var planeFollowedWhileTyping: MPRDCMView?
+    func refreshThickSlabSliderPosition() {}
+    override init() {
+        super.init()
         for view in views { view.controller = self }
-        window?.firstResponder = mprView2
+        window?.makeFirstResponder(mprView2)
+        window?.focusChanges = 0
     }
-    func selectedView() -> MPRDCMView? { mprView1 }
 '''
 
 finishing_checks = r'''
@@ -306,7 +359,7 @@ finishing_checks = r'''
     thin.delayedFullLODRendering(thin.mprView1)
     expect(counts(thin) == [0, 1, 1], "a thin slab's scrolled plane is kept, the other two follow the cross")
     expect(thin.views[1].lowLODAtReconstruction == [false], "the other planes are reconstructed at full LOD")
-    expect(thin._lowLOD, "the interactive LOD is set back after the pass")
+    expect(!thin._lowLOD, "the pass that ends the scroll leaves the interactive LOD off")
     expect(thin.window!.firstResponder === thin.mprView2, "the first responder is given back")
     expect(thin.views.allSatisfy { $0.needsDisplay && !$0.camera!.forceUpdate }, "every view redraws, nothing stays invalidated")
 
@@ -331,6 +384,21 @@ finishing_checks = r'''
     thickGesture.delayedFullLODRendering(nil)
     expect(counts(thickGesture) == [1, 1, 1], "a gesture's pass reconstructs every plane of a thick slab")
 
+    // A thicker slab set after a scroll is as fine as one set without it,
+    // whether the pass had planes to redraw or not.
+    let untouched = Controller()
+    untouched._lowLOD = false
+    untouched.setClippingRangeThicknessValue(10)
+    for hasView in [true, false] {
+        let scrolled = Controller()
+        scrolled.delayedFullLODRendering(hasView ? scrolled.mprView1 : nil)
+        for view in scrolled.views { view.coarseness = [] }
+        scrolled.setClippingRangeThicknessValue(10)
+        expect(scrolled.hiddenVRView!.lowResLODFactor > 1, "a thick slab moves at a reduced resolution")
+        expect(scrolled.views.map(\.coarseness) == untouched.views.map(\.coarseness),
+               "the thickness set after a scroll draws the planes \(scrolled.views.map(\.coarseness)) times coarser, not \(untouched.views.map(\.coarseness))")
+    }
+
     // Without a view, a thin slab has nothing to finish; a frame change still
     // reconstructs every plane.
     let gesture = Controller()
@@ -340,11 +408,43 @@ finishing_checks = r'''
     frame.updateViewsAccordingToFrame(frame.mprView1)
     expect(counts(frame) == [1, 1, 1], "a frame change reconstructs every plane")
 
+    // The next time of a 4D series while a thickness is typed: the three
+    // planes are of it, led by the plane selected before, and the field keeps
+    // its editor. A real field in a real window shows what it had confirmed.
+    let screen = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 100), styleMask: .titled, backing: .buffered, defer: false)
+    let field = NSTextField(frame: NSRect(x: 10, y: 10, width: 80, height: 22))
+    screen.contentView?.addSubview(field)
+    screen.makeFirstResponder(field)
+    let editor = screen.firstResponder as? NSTextView
+    expect(editor?.isFieldEditor == true, "the field is edited with the editor of the window")
+    let playing = Controller()
+    playing.window!.firstResponder = editor
+    for (index, digit) in ["1", "2"].enumerated() {
+        editor?.insertText(digit, replacementRange: NSRange(location: NSNotFound, length: 0))
+        playing.updateViewsAccordingToFrame(nil)
+        expect(counts(playing) == Array(repeating: index + 1, count: 3), "a frame of the player reconstructs the three planes while a field is edited, not \(counts(playing))")
+    }
+    expect(playing.window!.focusChanges == 0 && playing.window!.firstResponder === editor, "a frame of the player takes the focus of the field being edited")
+    expect(field.currentEditor() === editor && editor?.string == "12", "the field holds what was typed")
+    expect(playing.views.map(\.led) == [0, 2, 0], "the plane selected before leads the others, not \(playing.views.map(\.led))")
+    expect(playing.selectedView() === playing.mprView2, "the plane selected before stays the selected one while a field is edited")
+    expect(!playing.leadsOtherPlanes(playing.mprView2!), "without the focus a plane leads only during the update")
+
+    // Without a field being edited the focus goes round as before: the plane
+    // with it leads, and the third one when none has it.
+    let stopped = Controller()
+    stopped.updateViewsAccordingToFrame(nil)
+    expect(stopped.views.map(\.led) == [0, 1, 0] && stopped.window!.firstResponder === stopped.mprView2, "the plane with the focus leads and keeps it")
+    let button = NSButton()
+    stopped.window!.firstResponder = button
+    stopped.updateViewsAccordingToFrame(nil)
+    expect(stopped.views.map(\.led) == [0, 1, 1] && stopped.window!.firstResponder === button, "the third plane leads when the focus is in none, and it is given back")
+
     let closing = Controller()
     closing.horos_windowWillClose = true
     closing.delayedFullLODRendering(closing.mprView1)
     expect(counts(closing) == [0, 0, 0], "a closing window is left alone")
-    print("PASS: the end of a scroll keeps a thin slab's final plane and brings the other planes to the cross")
+    print("PASS: the end of a scroll keeps a thin slab's final plane and brings the other planes to the cross, and a frame of the player leaves the field being typed in alone")
 }
 MainActor.assumeIsolated { run() }
 '''

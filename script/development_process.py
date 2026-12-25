@@ -17,12 +17,13 @@ installed application and not another checkout's development bundle.
 list prints "Development process: PID" per match and exits 1 without one.
 quit sends SIGTERM to each match and waits for it to end, exiting 1 if one stays.
 """
+from contextlib import closing
 import ctypes
 import os
+import select
 import signal
 import subprocess
 import sys
-import time
 
 PROC_PIDPATHINFO_MAXSIZE = 4096
 _libc = ctypes.CDLL(None, use_errno=True)
@@ -54,6 +55,21 @@ def development_processes(executable):
     return matches
 
 
+def terminate(pid, timeout):
+    """Send SIGTERM and observe exit without collecting the parent's status."""
+    # A terminated process still answers kill(pid, 0) until its parent waits.
+    # Subscribe before signalling so even an immediate exit reaches the queue.
+    event = select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                          flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT)
+    with closing(select.kqueue()) as queue:
+        try:
+            queue.control([event], 0, 0)
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return True
+        return bool(queue.control(None, 1, max(0, timeout)))
+
+
 def main():
     if len(sys.argv) != 3 or sys.argv[1] not in ('list', 'quit'):
         print(__doc__.strip().splitlines()[2], file=sys.stderr)
@@ -64,17 +80,7 @@ def main():
             print('Development process:', pid)
         return 0 if matches else 1
     for pid in matches:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            continue
-        for _ in range(50):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.1)
-        else:
+        if not terminate(pid, timeout=5):
             print('Development process did not stop; build not started.', file=sys.stderr)
             return 1
     return 0

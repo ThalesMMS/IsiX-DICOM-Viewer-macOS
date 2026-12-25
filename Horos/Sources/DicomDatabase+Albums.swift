@@ -83,25 +83,8 @@ func albumsFileEntry(_ album: NSManagedObject) -> AlbumsFileEntry {
 /// index instead. The copy is opened read-only, with the first of `models` its
 /// store is of, and closed again; nothing is written beside it.
 func albumsFileEntries(ofIndexAtPath path: String, models: [NSManagedObjectModel]) -> NSArray? {
-    let url = URL(fileURLWithPath: path)
-    guard FileManager.default.fileExists(atPath: path),
-          let metadata = try? NSPersistentStoreCoordinator.metadataForPersistentStore(ofType: NSSQLiteStoreType, at: url, options: nil),
-          let model = models.first(where: { $0.isConfiguration(withName: nil, compatibleWithStoreMetadata: metadata) }),
-          model.entitiesByName["Album"] != nil else { return nil }
-
-    let coordinator = NSPersistentStoreCoordinator(managedObjectModel: model)
-    let options: [String: Any] = [NSReadOnlyPersistentStoreOption: true,
-                                  NSSQLitePragmasOption: ["journal_mode": "delete"]]
-    guard let store = try? coordinator.addPersistentStore(ofType: NSSQLiteStoreType, configurationName: nil, at: url, options: options) else { return nil }
-    defer { try? coordinator.remove(store) }
-
-    let context = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
-    context.persistentStoreCoordinator = coordinator
-    context.undoManager = nil
-
-    // The value is returned from the context's queue rather than written to a
-    // variable captured by its block.
-    let albums: [Any]? = context.performAndWait {
+    // The rebuild writes the file with the array's own writer.
+    return readIndex(atPath: path, models: models, entity: "Album") { context -> [Any]? in
         var result: [Any]? = nil
         let raised = HorosObjCException.caught {
             let request = NSFetchRequest<NSFetchRequestResult>(entityName: "Album")
@@ -118,25 +101,64 @@ func albumsFileEntries(ofIndexAtPath path: String, models: [NSManagedObjectModel
             DicomDatabaseObjC.log(raised, stack: true, "albumsFileEntries(ofIndexAtPath:models:)")
             result = nil
         }
+        return result
+    }.map { $0 as NSArray }
+}
+
+/// What `read` answers of the index at `path`, on the queue of a context over it
+/// opened read-only with the first of `models` its store is of, and closed again.
+/// Nil for no file, for what is not an index, for one of none of `models` and for
+/// a model without `entity`.
+func readIndex<Value>(atPath path: String, models: [NSManagedObjectModel], entity: String, _ read: (NSManagedObjectContext) -> Value?) -> Value? {
+    let url = URL(fileURLWithPath: path)
+    guard FileManager.default.fileExists(atPath: path),
+          let metadata = try? NSPersistentStoreCoordinator.metadataForPersistentStore(ofType: NSSQLiteStoreType, at: url, options: nil),
+          let model = models.first(where: { $0.isConfiguration(withName: nil, compatibleWithStoreMetadata: metadata) }),
+          model.entitiesByName[entity] != nil else { return nil }
+
+    let coordinator = NSPersistentStoreCoordinator(managedObjectModel: model)
+    let options: [String: Any] = [NSReadOnlyPersistentStoreOption: true,
+                                  NSSQLitePragmasOption: ["journal_mode": "delete"]]
+    guard let store = try? coordinator.addPersistentStore(ofType: NSSQLiteStoreType, configurationName: nil, at: url, options: options) else { return nil }
+    defer { try? coordinator.remove(store) }
+
+    let context = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+    context.persistentStoreCoordinator = coordinator
+    context.undoManager = nil
+
+    // The value is returned from the context's queue rather than written to a
+    // variable captured by its block.
+    return context.performAndWait {
+        let result = read(context)
         context.reset()
         return result
     }
-    // The rebuild writes the file with the array's own writer.
-    return albums.map { $0 as NSArray }
 }
 
 public extension DicomDatabase {
 
     // MARK: - Albums
 
+    /// Without an answer, as the plugins know it: a failure goes to the log.
     @objc(loadAlbumsFromPath:)
     dynamic func loadAlbums(fromPath path: String!) {
-        CoreDataAlbumStore(database: self).importAlbumsFile(atPath: path)
+        guard let path else { return }
+        do {
+            _ = try CoreDataAlbumStore(database: self).importAlbumsFile(atPath: path)
+        } catch {
+            NSLog("--- the albums of %@ could not be read: %@", path as NSString, error as NSError)
+        }
     }
 
+    /// Without an answer, as the plugins know it: a failure goes to the log.
     @objc(saveAlbumsToPath:)
     dynamic func saveAlbums(toPath path: String!) {
-        CoreDataAlbumStore(database: self).exportAlbumsFile(toPath: path)
+        guard let path else { return }
+        do {
+            if try CoreDataAlbumStore(database: self).exportAlbumsFile(toPath: path) == 0 { NSLog("--- no albums to save") }
+        } catch {
+            NSLog("--- albums could not be saved to %@: %@", path as NSString, error as NSError)
+        }
     }
 
     @objc(albums)

@@ -10,7 +10,8 @@ DicomDatabase moved to Swift, the Swift publisher reaches those classes through
 their Swift symbols and type metadata accessors, which the probe's Objective-C
 stand-ins do not define. The probe is linked with -undefined dynamic_lookup, so a
 missing one is no link error: the first request that reaches it jumps to address 0
-and the server dies without a word. The stand-ins below define them.
+and the server dies without a word. The stand-ins below define them, and link()
+says which ones the publisher names and none defines.
 """
 from __future__ import annotations
 
@@ -61,7 +62,7 @@ PROTOCOL_MODULE = "IsiXDICOMNetwork"
 # replies, all Swift of module Horos. ProtectedMode, which it asks only when
 # sharing is switched on (-toggleSharing:), is left out: the probe starts the
 # server itself, and ProtectedMode.o would bring DCMPix with it.
-SWIFT_PUBLISHER_OBJECTS = ["BonjourDiscovery", "ListenBindFailure", "MainActorCallbacks", "HistoricalArchive"]
+SWIFT_PUBLISHER_OBJECTS = ["DatabaseIndexBackup", "BonjourDiscovery", "ListenBindFailure", "MainActorCallbacks", "HistoricalArchive"]
 
 # AppController is Swift, and final: the Swift BonjourPublisher.o calls
 # its members by their Swift symbols, which the probe's Objective-C stand-in does
@@ -87,7 +88,8 @@ import Foundation
 }
 """
 # ProcessGraph.o makes the viewers' registry, caches and sync state, and keeps
-# the places of the menus, the window arranger and the DICOM listener it makes
+# the places of the menus, the window arranger, the keeper of the database
+# window and the DICOM listener it makes
 # on first use: their classes, empty, stand in for them, because the real ones
 # bring the viewer with them. The server path uses none of them.
 PROCESS_GRAPH_MEMBERS_STAND_IN = """
@@ -97,6 +99,7 @@ public final class ColourTableCache { public init() {} }
 public final class ViewerSyncState { public init() {} }
 public final class ApplicationMenus {}
 public final class ViewerWindowArranger {}
+public final class DatabaseWindowKeeper {}
 public final class DICOMListenerController {}
 """
 # ProcessGraph.o also makes the Notification Center delivery and the PACS
@@ -171,8 +174,10 @@ public final class DCMTKStoreSCU {
 }
 // What a send that failed throws, declared as the application declares it.
 struct StoreSendFailure: Error {
-    let name: String
+    enum Category: String { case store, secureStore, network, generic }
+    let category: Category
     let reason: String
+    let logReason: String
     var recorded = true
 }
 """
@@ -182,7 +187,18 @@ struct StoreSendFailure: Error {
 # Horos defines the accessor and answers them as the probe's Objective-C
 # stand-in does, with the probe's database recorder (the default one, or the
 # other local database HOROS_PROBE_SHOWN_DATABASE names).
+# ProcessGraph.o reads the browser's delete queue through two stored properties,
+# at the field offsets Swift exports for them: the stand-ins declare both with
+# the application's names and types, so that the compiler exports the same
+# symbols. The server queues no file for deletion, which the queue says aloud.
 BROWSER_STAND_IN = """
+public final class DatabaseDeleteQueue: Sendable {
+    public init() {}
+    public func add(_ file: String, in folder: String?) { fatalError("the server queued a file for deletion: \\(file)") }
+}
+public final class BrowserTransferState: NSObject, @unchecked Sendable {
+    public let deleteQueue = DatabaseDeleteQueue()
+}
 @objc(SharedDatabaseProbeBrowserController) public class BrowserController: NSObject {
     private static let instance = BrowserController()
     @objc public dynamic class func currentBrowser() -> BrowserController! { return instance }
@@ -192,6 +208,7 @@ BROWSER_STAND_IN = """
             .takeUnretainedValue() as? NSObject
     }
     @objc(refreshDatabase:) public func refreshDatabase(_ sender: Any?) {}
+    public let transferState = BrowserTransferState()
 }
 """
 # The window's list of sources (BonjourBrowser) is Swift too: the publisher
@@ -232,18 +249,24 @@ __attribute__((swiftcall)) ProbeMetadataResponse ProbeDicomDatabaseMetadata(size
     return (ProbeMetadataResponse){ swift_getObjCClassMetadata((const void *)[NSClassFromString(@"DicomDatabase") self]), 0 };
 }
 """
-# AnnotationsSRPruning is Swift of module Horos: once the publisher has indexed a
-# peer's generated objects (SENDG), it orders the earlier annotations SRs of
-# their studies out of that database, by the Swift symbol of
-# removeEarlier(than:in:). The real one deletes rows of a Core Data store, which
-# the probe's database does not have: the stand-in hands the order to the
-# database's recorder, with what it was given.
+# AnnotationsSRPruning is Swift of module Horos: the publisher indexes a peer's
+# files within indexingUpload(_:_:), which tells the index which of them a client
+# generated, and once those of a SENDG are indexed and answered it settles them
+# (settleUpload(_:in:)), which orders the earlier annotations SRs of their
+# studies out of that database. The real one reads and deletes rows of a Core
+# Data store, which the probe's database does not have: the stand-in indexes,
+# and hands the order to the database's recorder, with what it was given. An
+# earlier publisher orders them out itself, by removeEarlier(than:in:).
 PRUNING_STAND_IN = """
 import Foundation
 
 enum AnnotationsSRPruning {
     static func removeEarlier(than added: [Any]?, in database: DicomDatabase) {
         database.removeAnnotationsSRs(earlierThan: added)
+    }
+    static func indexingUpload<T>(_ paths: [String], _ index: () throws -> T) rethrows -> T { try index() }
+    static func settleUpload(_ added: [Any]?, in database: DicomDatabase) {
+        removeEarlier(than: added, in: database)
     }
 }
 """
@@ -252,6 +275,42 @@ PRUNING_STAND_IN_HEADER = """
 @interface DicomDatabase : NSObject
 - (void)removeAnnotationsSRsEarlierThan:(NSArray *)added NS_SWIFT_NAME(removeAnnotationsSRs(earlierThan:));
 @end
+"""
+# SharedPatientCorrection is Swift of module Horos too: it corrects a study of a
+# Core Data store and its files, which the probe has none of. The stand-in has
+# no study to correct, as the real one for a study the index does not have. Nor
+# has SharedReplacedImages images to take out of one.
+CORRECTION_STAND_IN = """
+import Foundation
+import IsiXDICOMNetwork
+
+enum SharedPatientCorrection {
+    static func apply(_ correction: SharedDatabasePatientCorrection, in database: DicomDatabase,
+                      accepted: () -> Void, working: () -> Void) -> Int? { nil }
+}
+enum SharedReplacedImages {
+    static func series(losing replaced: SharedDatabaseReplacedImages, in database: DicomDatabase) -> Set<URL> { [] }
+    @MainActor static func closeViewers(of series: Set<URL>) -> Bool { true }
+    static func remove(_ replaced: SharedDatabaseReplacedImages, in database: DicomDatabase) -> Bool? { false }
+}
+"""
+# ImportedFileNames and CoreDataAlbumStore too: the first keeps the name and the
+# date of an uploaded file that is not DICOM and writes them in it, the second
+# finds or makes an album by the name a client gave it. The probe's database has
+# no albums, and no request of the tests names one or sends such a file.
+UPLOAD_STAND_IN = """
+import Foundation
+import IsiXDatabase
+
+public final class DicomAlbum: NSObject {}
+struct CoreDataAlbumStore {
+    let database: DicomDatabase
+    init(database: DicomDatabase) { self.database = database }
+    func sharedAlbum(named name: String, creating: Bool) -> DicomAlbum? { nil }
+}
+public final class ImportedFileNames: NSObject {
+    static func remember(_ origin: ImportedFileOrigin, forPath path: String) {}
+}
 """
 
 
@@ -344,6 +403,57 @@ def _pruning_stand_in(work: Path) -> list[Path]:
     return [output]
 
 
+def _correction_stand_in(work: Path, module: Path) -> list[Path]:
+    """The object of CORRECTION_STAND_IN, for a publisher that corrects the
+    patient of a study; `module` is the folder of the protocol's module."""
+    if "SharedPatientCorrection." not in sources.source_text("BonjourPublisher"):
+        return []
+    source, header, output = work / "CorrectionStandIn.swift", work / "CorrectionStandIn.h", work / "CorrectionStandIn.o"
+    source.write_text(CORRECTION_STAND_IN)
+    header.write_text(PRUNING_STAND_IN_HEADER)
+    subprocess.run(["xcrun", "swiftc", "-module-name", "Horos", "-parse-as-library", "-suppress-warnings", "-wmo", "-c",
+                    "-target", "arm64-apple-macos26.0", "-I", str(module), "-import-objc-header", str(header), str(source),
+                    "-o", str(output)], check=True, capture_output=True)
+    return [output]
+
+
+def _upload_stand_in(work: Path, modules: Path) -> list[Path]:
+    """The object of UPLOAD_STAND_IN, for a publisher that takes files that are
+    not DICOM or albums by their name; `modules` is the folder of IsiXDatabase."""
+    text = sources.source_text("BonjourPublisher")
+    if "ImportedFileNames." not in text and "CoreDataAlbumStore(" not in text:
+        return []
+    source, header, output = work / "UploadStandIn.swift", work / "UploadStandIn.h", work / "UploadStandIn.o"
+    source.write_text(UPLOAD_STAND_IN)
+    header.write_text(PRUNING_STAND_IN_HEADER)
+    subprocess.run(["xcrun", "swiftc", "-module-name", "Horos", "-parse-as-library", "-suppress-warnings", "-wmo", "-c",
+                    "-target", "arm64-apple-macos26.0", "-I", str(modules), "-import-objc-header", str(header), str(source),
+                    "-o", str(output)], check=True, capture_output=True)
+    return [output]
+
+
+# What the server reaches only when sharing is switched on, which the probe never
+# does (see SWIFT_PUBLISHER_OBJECTS), by the name in the symbol.
+NOT_REACHED = ("13ProtectedMode",)
+
+
+def missing_symbols(publisher: Path, image: Path) -> list[str]:
+    """The Swift symbols of the application that the object of the publisher names
+    and nothing linked in `image` defines, less those it does not reach. A
+    request that calls one jumps to address 0 and the server is gone, so every
+    answer after it is empty. What only ProcessGraph.o names is not told: it
+    makes what the server path never asks for."""
+    def undefined(file: Path) -> set[str]:
+        return set(subprocess.run(["nm", "-u", "-j", str(file)], check=True, capture_output=True, text=True).stdout.split())
+
+    missing = [each for each in undefined(publisher) & undefined(image)
+               if each.startswith("_$s5Horos") and not any(name in each for name in NOT_REACHED)]
+    if not missing:
+        return []
+    return sorted(subprocess.run(["xcrun", "swift-demangle", "--compact"], input="\n".join(missing), check=True, capture_output=True,
+                                 text=True).stdout.splitlines())
+
+
 def _protocol_module(work: Path, optimized: bool) -> list[Path]:
     """The static library of the protocol's module, for a publisher that imports it,
     optimized as the app builds it for a Release publisher."""
@@ -388,9 +498,9 @@ def _probe_source(work: Path) -> tuple[Path, list[Path]]:
                                 '@interface ProbeContext : NSManagedObjectContext @end')
     recorder = recorder.replace('@implementation ProbeContext\n',
         '@implementation ProbeContext\n- (instancetype)init { return [super initWithConcurrencyType:NSPrivateQueueConcurrencyType]; }\n')
-    assert '- (instancetype)independentDatabase { return self; }' in recorder
-    recorder = recorder.replace('- (instancetype)independentDatabase { return self; }',
-        '- (instancetype)independentDatabase { return self; }\n- (instancetype)privateQueueIndependentDatabase { return self; }')
+    assert '- (instancetype)independentDatabase {' in recorder
+    recorder = recorder.replace('- (instancetype)independentDatabase {',
+        '- (instancetype)privateQueueIndependentDatabase { return [self independentDatabase]; }\n- (instancetype)independentDatabase {')
     patched = work / "probe-shared-database-server.m"
     patched.write_text(recorder)
     return patched, [helper_object]
@@ -413,17 +523,25 @@ def link(objects: list[Path], swift_publisher: bool, work: Path, output: Path, o
             object_probe.build_internal_module("IsiXDatabase", modules, "arm64-apple-macos26.0")
             # ... and the worker that reslices the series of the viewers.
             object_probe.build_internal_module("IsiXImaging", modules, "arm64-apple-macos26.0")
+            objects += _upload_stand_in(work, modules)
             objects += sorted(modules.glob("lib*.a"))
         objects += _pruning_stand_in(work)
         probe_source, helpers = _probe_source(work)
         objects += helpers
-        objects += _protocol_module(work, "/Release/" in str(objects[0]))
+        protocol = _protocol_module(work, "/Release/" in str(objects[0]))
+        objects += protocol
+        if protocol:
+            objects += _correction_stand_in(work, protocol[0].parent)
     sdk = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True, check=True).stdout.strip()
     subprocess.run(["xcrun", "clang", "-fno-objc-arc", optimization, "-g0", "-mmacosx-version-min=26.0"] +
                    (["-DHOROS_PROBE_SWIFT_PUBLISHER"] if swift_publisher else []) +
                    [str(probe_source)] + [str(o) for o in objects] +
-                   ["-framework", "Cocoa", "-framework", "CoreData", "-framework", "Network", "-lc++",
+                   ["-framework", "Cocoa", "-framework", "CoreData", "-framework", "Network", "-lc++", "-lsqlite3",
                     f"-L{sdk}/usr/lib/swift", "-L/usr/lib/swift", "-Wl,-rpath,/usr/lib/swift",
                     "-Wl,-undefined,dynamic_lookup", "-o", str(output)],
                    check=True, capture_output=True)
+    missing = missing_symbols(objects[0], output)
+    if missing:
+        print("the server dies at a request that calls one of these Swift symbols of the application, which no stand-in of "
+              "tools/shared_database_probe.py gives:\n  " + "\n  ".join(missing), file=sys.stderr)
     return output

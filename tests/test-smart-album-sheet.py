@@ -8,6 +8,10 @@ This runs the controller's real -control:textView:doCommandBySelector: and
 -cancelOperation: against a stub that records -cancelAction:, and checks that
 the content-criterion checkbox is laid out by constraints, not frames.
 
+The study list gives the sheet the album's name, filter and album before it asks
+for the window: the nib chooses between the rows and the text of the filter, and
+sets the checkbox, as it loads (test-smart-album-editor-reopen.py opens it so).
+
 SmartWindowController is Swift: the handlers are compiled from its
 Swift source into the stub, and the assertions read the Swift spelling.
 """
@@ -75,6 +79,14 @@ if 'translatesAutoresizingMaskIntoConstraints = false' not in installer or 'NSLa
     failures.append('the checkbox is not laid out by constraints')
 if re.search(r'f\.origin\.y \+= ', installer):
     failures.append('the checkbox installer still moves frames by hand')
+
+study_list = (root / 'Horos/Sources/StudyListContent.swift').read_text()
+opening = study_list[study_list.index('    func editAlbum(atRow row: Int?) {'):]
+opening = opening[:opening.index('\n    }\n')]
+steps = ['controller.name = album.name', 'controller.predicate = ', 'controller.album = album', 'controller.window']
+places = [opening.find(step) for step in steps]
+if -1 in places or places != sorted(places):
+    failures.append(f'Edit Album loads the sheet before it has the album: {places}')
 
 for failure in failures:
     print('FAIL: ' + failure)

@@ -41,6 +41,7 @@
 import Cocoa
 import IsiXImaging
 import IsiXPreferences
+import IsiXVolumeRendering
 
 /// The window level, colour table, opacity and shading of the VR window:
 /// the menus of the presets in the preferences (WLWW3, CLUT, OPACITY), the
@@ -265,16 +266,21 @@ extension VRController {
         // or a preset saved when a language had its own words for it: under the
         // name the menu lists, by which the presets have the second.
         guard let str = AnyLanguage.tableName(stored: str) else { return }
-        horos_curOpacityMenu = str
-        if AnyLanguage.says(str, "Linear Table") {
-            vrView?.setOpacity([])
-            NotificationCenter.default.post(name: .OsirixUpdateOpacityMenu, object: horos_curOpacityMenu, userInfo: nil)
-            opacityPopup()?.menu?.item(at: 0)?.title = str
-        } else if let aOpacity = opacityTablePresets[str] {
-            vrView?.setOpacity(aOpacity.storedPoints)
-            NotificationCenter.default.post(name: .OsirixUpdateOpacityMenu, object: horos_curOpacityMenu, userInfo: nil)
-            opacityPopup()?.menu?.item(at: 0)?.title = horos_curOpacityMenu ?? ""
-        }
+        let table = opacityTable(named: str)
+        horos_curOpacityMenu = table.name
+        vrView?.setOpacity(table.points)
+        NotificationCenter.default.post(name: .OsirixUpdateOpacityMenu, object: horos_curOpacityMenu, userInfo: nil)
+        opacityPopup()?.menu?.item(at: 0)?.title = table.name
+    }
+
+    /// The opacity table the window and the previews of its presets draw for
+    /// `name`: the stored one, or the linear one, which has no points and is
+    /// not stored, when that is its name or when there is none of that name (a
+    /// table deleted since). Neither keeps the table it had before.
+    final func opacityTable(named name: String?) -> (name: String, points: [String]) {
+        if let name, AnyLanguage.says(name, "Linear Table") { return (name, []) }
+        if let name, let stored = opacityTablePresets[name] { return (name, stored.storedPoints) }
+        return (NSLocalizedString("Linear Table", comment: ""), [])
     }
 
     @IBAction @objc(AddOpacity:)
@@ -302,6 +308,12 @@ extension VRController {
     }
 
     private func applyVolumeMode(_ selected: Int) {
+        if selected == 5 || selected == 6 {
+            modePopup?.selectItem(withTag: vrView?.cinematic != nil ? 4 : (modeMatrix?.selectedCell()?.tag ?? 0))
+            if selected == 5 { vrView?.showVolumeStructures(self) }
+            else { vrView?.showVolumeMeasurement(self) }
+            return
+        }
         let tag = selected == 4 ? 0 : selected
         modeMatrix?.selectCell(withTag: tag)
         modePopup?.selectItem(withTag: selected)
@@ -377,7 +389,11 @@ extension VRController {
     public final func loadAdvancedCLUTOpacity(_ sender: Any!) {
         let title = ((sender as AnyObject?)?.value(forKey: "title") as? String) ?? ""
         if NSApplication.shared.currentEvent?.modifierFlags.contains(.shift) == true {
-            if let window {
+            if let window, clutOpacityView?.savedCLUTFolder?.holds(title) != true {
+                HorosAlertPanel.begin(withTitle: NSLocalizedString("Remove a Color Look Up Table", comment: ""),
+                                      message: String(format: NSLocalizedString("The CLUT “%@” comes with the application and cannot be deleted.", comment: "Alert of the 3D window when a 16-bit CLUT of the application is chosen with Shift; %@ is its name"), title),
+                                      defaultButton: nil, alternateButton: nil, otherButton: nil, modalFor: window)
+            } else if let window {
                 HorosAlertPanel.begin(withTitle: NSLocalizedString("Remove a Color Look Up Table", comment: ""),
                                       message: String(format: NSLocalizedString("Are you sure you want to delete this CLUT : '%@'", comment: ""), title),
                                       defaultButton: NSLocalizedString("Delete", comment: ""),
@@ -449,12 +465,16 @@ extension VRController {
     }
 
     final func delete16BitCLUT(_ name: String, returnCode: Int32) {
-        guard returnCode == 1, vrView?.isRGB() != true else { return }
-        let path = (browserWindowGraph?.database?.clutsDirPath() ?? "") + name + ".plist"
-        if FileManager.default.fileExists(atPath: path) {
-            try? FileManager.default.removeItem(atPath: path)
-        } else {
-            NSLog("**** Error: CLUT plist not found!")
+        guard returnCode == 1, vrView?.isRGB() != true, let folder = clutOpacityView?.savedCLUTFolder else { return }
+        do {
+            try folder.delete(name)
+            // The volume keeps the curves, which are no longer those of a saved CLUT.
+            if horos_curCLUTMenu == name { horos_curCLUTMenu = NSLocalizedString("16-bit CLUT", comment: "") }
+        } catch {
+            if let window {
+                HorosAlertPanel.begin(withTitle: NSLocalizedString("The CLUT could not be deleted", comment: "Title of an alert of the 3D window, followed by the system's reason"),
+                                      message: error.localizedDescription, defaultButton: nil, alternateButton: nil, otherButton: nil, modalFor: window)
+            }
         }
         NotificationCenter.default.post(name: .OsirixUpdateCLUTMenu, object: horos_curCLUTMenu, userInfo: nil)
     }

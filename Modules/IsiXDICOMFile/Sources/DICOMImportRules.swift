@@ -9,6 +9,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import IsiXImaging
 
 /// What the import makes of the attributes it reads from a DICOM file: the
 /// slice location, the image and series identifiers, the cardiac phase, and
@@ -19,19 +20,31 @@ public enum DICOMImportRules {
     // MARK: - Geometry
 
     /// The coordinate of `origin` along the axis the plane's normal mostly
-    /// points along, 0 when no axis dominates (two components equal). The
-    /// normal is the cross product of the row and column directions of
-    /// `orientation` (Image Orientation (Patient), six values).
+    /// points along (`ImagePlaneGeometry.dominantAxis`, which the viewer uses
+    /// too), 0 without a normal. The normal is the cross product of the row and
+    /// column directions of `orientation` (Image Orientation (Patient), six values).
     public static func sliceLocation(origin: [Double], orientation: [Double]) -> Double {
         guard origin.count >= 3, orientation.count >= 6 else { return 0 }
-        let normal = (orientation[1] * orientation[5] - orientation[2] * orientation[4],
-                      orientation[2] * orientation[3] - orientation[0] * orientation[5],
-                      orientation[0] * orientation[4] - orientation[1] * orientation[3])
-        var location = 0.0
-        if abs(normal.0) > abs(normal.1) && abs(normal.0) > abs(normal.2) { location = origin[0] }
-        if abs(normal.1) > abs(normal.0) && abs(normal.1) > abs(normal.2) { location = origin[1] }
-        if abs(normal.2) > abs(normal.0) && abs(normal.2) > abs(normal.1) { location = origin[2] }
-        return location
+        let axis = ImagePlaneGeometry.dominantAxis(ofNormal: orientation[1] * orientation[5] - orientation[2] * orientation[4],
+                                                   orientation[2] * orientation[3] - orientation[0] * orientation[5],
+                                                   orientation[0] * orientation[4] - orientation[1] * orientation[3])
+        return axis.map { origin[$0] } ?? 0
+    }
+
+    // MARK: - Origin
+
+    /// The key, in the attributes read from a file, that says that this
+    /// application wrote it. A rebuild has nothing else to tell a mask made here
+    /// from one that came with the exam.
+    public static let madeHereKey = "IsiXMadeHere"
+
+    /// Whether a file is a mask that this application saved: a segmentation with
+    /// the application's name as both Manufacturer and Manufacturer's Model Name.
+    /// A development build adds a word to the name. A mask saved by the
+    /// application on another computer says the same.
+    public static func isMaskMadeHere(modality: String?, manufacturer: String?, modelName: String?) -> Bool {
+        guard modality == "SEG", let manufacturer = manufacturer?.trimmingCharacters(in: .whitespaces) else { return false }
+        return manufacturer.hasPrefix("IsiX DICOM Viewer") && manufacturer == modelName?.trimmingCharacters(in: .whitespaces)
     }
 
     // MARK: - Identifiers
@@ -56,6 +69,32 @@ public enum DICOMImportRules {
         return (imageID as NSString).intValue >= 99999
     }
 
+    /// The Instance Number the database keeps for a file: that of
+    /// `identifier`, its image identifier, which is the one of the slice
+    /// location when the number `read` reaches 99999. A file of one frame that
+    /// states no position has no location to be numbered by, and every such
+    /// file of a series would get 10000: it keeps the number read. The frames
+    /// of a file count from its identifier, which the key of its series holds
+    /// too.
+    public static func storedInstanceNumber(read: String?, identifier: String?, hasPosition: Bool, frames: Int) -> Int32 {
+        let kept = !hasPosition && frames <= 1 ? read ?? identifier : identifier
+        return ((kept ?? "") as NSString).intValue
+    }
+
+    /// The frames, counted from 0, that `value`, the Frame of Interest
+    /// Description (0028,6022) of a file of `frames` frames, marks as key
+    /// images: the numbers this application lists there. The attribute is free
+    /// text for everybody else: a list with anything but a number marks none,
+    /// and a frame the file does not have is left out.
+    public static func keyFrames(in value: String?, frames: Int) -> [Int] {
+        var marked: [Int] = []
+        for item in (value ?? "").components(separatedBy: "\\") {
+            guard let frame = Int(item.trimmingCharacters(in: .whitespaces)) else { return [] }
+            if frame >= 0 && frame < max(1, frames) { marked.append(frame) }
+        }
+        return marked
+    }
+
     /// The double-to-int conversion of the processor: toward zero, saturated
     /// at the bounds of Int32, NaN to 0.
     public static func cInt(_ value: Double) -> Int32 {
@@ -78,6 +117,36 @@ public enum DICOMImportRules {
 
     private static func isDigit(_ byte: UInt8) -> Bool {
         byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9")
+    }
+
+    // MARK: - Localizers
+
+    /// The modalities of the projection images, each of which the preferences
+    /// can file as a series of its own or in one series of the study.
+    public static let projectionModalities: Set<String> = ["MG", "CR", "DR", "DX", "RF"]
+
+    /// Whether a single-frame image goes in the series of its study's
+    /// localizers. LOCALIZER or REF in its Image Type says so. Its own Series
+    /// Description says so too when it holds one of `names`, except in two
+    /// cases where such a word names the exam ("bone survey"): a CT image whose
+    /// Image Type states another kind in its third value, and a radiograph.
+    public static func isLocalizer(modality: String?, imageType: [String], seriesDescription: String?, names: String?) -> Bool {
+        if imageType.contains("LOCALIZER") || imageType.contains("REF") { return true }
+        if let modality, projectionModalities.contains(modality) { return false }
+        let kind = imageType.count > 2 ? imageType[2].trimmingCharacters(in: .whitespaces) : ""
+        if modality == "CT", !kind.isEmpty, kind != "LOCALIZER" { return false }
+        return holdsLocalizerName(seriesDescription, names: names)
+    }
+
+    /// Whether `text` holds one of `names`, separated by commas, whatever the
+    /// case. The space around a name, which the preferences do not show, is not
+    /// of it, and a name of nothing else is none.
+    public static func holdsLocalizerName(_ text: String?, names: String?) -> Bool {
+        guard let text, !text.isEmpty else { return false }
+        return (names?.components(separatedBy: ",") ?? []).contains { listed in
+            let name = listed.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !name.isEmpty && (text as NSString).range(of: name, options: .caseInsensitive).location != NSNotFound
+        }
     }
 
     /// What the import groups a file's series under, before the localizer and
@@ -105,24 +174,36 @@ public enum DICOMImportRules {
 
         /// The grouping identifier, as the import has always built it.
         public var identifier: String? {
+            identifier(record: nil)
+        }
+
+        /// Replaying the rule against a stored key can record the exact
+        /// contributions without changing the identifier used for import.
+        func identifier(record: ((SeriesGroupingEvidence.Rule, String) -> Void)?) -> String? {
             var identifier = seriesInstanceUID ?? patientName
             if cardiacTime != -1 && separateCardiac4D && modality != "SC" {
                 identifier = String(format: "%@ %2.2d", describe(identifier), Int32(truncatingIfNeeded: cardiacTime))
+                record?(.cardiac, String(cardiacTime))
             }
             if let seriesNumber {
                 identifier = String(format: "%8.8d %@", (seriesNumber as NSString).intValue, describe(identifier))
+                record?(.number, String((seriesNumber as NSString).intValue))
             }
             if let imageType, useSeriesDescription {
                 identifier = "\(describe(identifier)) \(imageType)"
+                record?(.imageType, imageType)
             }
             if let seriesDescription, useSeriesDescription {
                 identifier = "\(describe(identifier)) \(seriesDescription)"
+                record?(.description, seriesDescription)
             }
             if let hiddenSOPClassUID {
                 identifier = "\(describe(identifier)) \(hiddenSOPClassUID)"
+                record?(.sopClass, hiddenSOPClassUID)
             }
             if let echoTime, splitMultiEchoMR {
                 identifier = "\(describe(identifier)) TE-\(echoTime)"
+                record?(.echo, echoTime)
             }
             return identifier
         }
@@ -271,6 +352,8 @@ public enum DICOMImportRules {
         case absent(floatPixels: Bool, doubleFloatPixels: Bool, icon: (columns: UInt16, rows: UInt16)?)
         /// Native pixel data of `length` bytes.
         case native(length: UInt)
+        /// Native OF/OD. Both the VR and the byte count must match the declared layout.
+        case floating(bits: UInt16, length: UInt)
         /// Encapsulated pixel data, whose length says nothing.
         case encapsulated
     }
@@ -286,6 +369,21 @@ public enum DICOMImportRules {
         return photometric == "YBR_FULL_422" || photometric == "YBR_PARTIAL_422" ? 2 : samplesPerPixel
     }
 
+    /// OF/OD have no fragments or final byte of padding. Require the exact
+    /// frame count even in a scanner that has only read the header.
+    public static func floatingPixelDataProblem(columns: Int, rows: Int, frames: Int, samples: Int, allocated: Int,
+                                                bits: Int, photometry: String?, length: UInt, complete: Bool) -> String? {
+        guard (1...65535).contains(columns), (1...65535).contains(rows), allocated == bits,
+              (bits == 32 || bits == 64), samples == 1, frames > 0, photometry == "MONOCHROME2", complete else {
+            return "invalid floating point image layout"
+        }
+        let stride = UInt(columns) * UInt(rows) * UInt(bits / 8)
+        guard length % stride == 0, length / stride == UInt(frames) else {
+            return "floating point pixel data has \(length) bytes for \(frames) frames of \(stride) bytes"
+        }
+        return nil
+    }
+
     /// The problem of a picture of `columns` x `rows`, whose samples are
     /// `bitsAllocated` bits and `samplesPerPixel` (each 0 when the file does
     /// not state it), laid out as `photometricInterpretation` says, in
@@ -299,16 +397,20 @@ public enum DICOMImportRules {
         switch pixels {
         case let .absent(floatPixels, doubleFloatPixels, icon):
             if floatPixels {
-                return "its pixels are in Float Pixel Data (7fe0,0008), which this application does not read"
+                return "its pixels are in Float Pixel Data (7fe0,0008) with an invalid or conflicting pixel layout"
             }
             if doubleFloatPixels {
-                return "its pixels are in Double Float Pixel Data (7fe0,0009), which this application does not read"
+                return "its pixels are in Double Float Pixel Data (7fe0,0009) with an invalid or conflicting pixel layout"
             }
             if let icon {
                 return "its only picture is a \(icon.columns) x \(icon.rows) preview icon in "
                     + "Icon Image Sequence (0088,0200), not the \(columns) x \(rows) image it declares"
             }
             return "it carries no pixel data at all"
+        case let .floating(bits, length):
+            return floatingPixelDataProblem(columns: Int(columns), rows: Int(rows), frames: frames, samples: Int(samplesPerPixel),
+                                            allocated: Int(bitsAllocated), bits: Int(bits), photometry: photometricInterpretation,
+                                            length: length, complete: true)
         case .native(let length):
             if length == 0 { return "its pixel data is empty" }
             guard bitsAllocated > 0, samplesPerPixel > 0 else { return nil }
@@ -325,6 +427,55 @@ public enum DICOMImportRules {
         case .encapsulated:
             return nil
         }
+    }
+
+    /// What a file has to fill the frames it declares.
+    public enum FramePixels {
+        /// Native pixel data of `length` bytes.
+        case native(length: UInt)
+        /// Encapsulated pixel data: its fragments without the offset table, and
+        /// the bytes they take.
+        case encapsulated(fragments: Int, length: UInt, transferSyntax: String?)
+        /// No picture of a stated size, in a file of `fileLength` bytes.
+        case none(fileLength: UInt)
+    }
+
+    /// How many frames of the `declared` a file can have, one at least: each
+    /// becomes a row of the database, and a damaged Number of Frames can state
+    /// two thousand million of them. An intact file has them all. The bits of
+    /// the frames follow one another without padding (PS3.5 8.1.1).
+    public static func storedFrames(declared: Int, columns: UInt16, rows: UInt16, bitsAllocated: UInt16, samplesPerPixel: UInt16,
+                                    photometricInterpretation: String? = nil, pixels: FramePixels) -> Int {
+        guard declared > 1 else { return declared }
+        let limit: Int
+        switch pixels {
+        case let .native(length) where rows > 0 && columns > 0:
+            let samples = storedSamplesPerPixel(Int(max(1, samplesPerPixel)), photometricInterpretation: photometricInterpretation)
+            // Four 16-bit numbers: within 64 bits.
+            let frame = UInt64(rows) * UInt64(columns) * UInt64(samples) * UInt64(max(1, bitsAllocated))
+            limit = Int(clamping: min(UInt64(length), UInt64(UInt32.max)) * 8 / frame)
+        case let .encapsulated(fragments, _, syntax) where hasAFragmentForEachFrame(syntax):
+            limit = fragments
+        case let .native(length), let .encapsulated(_, length, _), let .none(length):
+            // A video is one stream, and an object without a picture has none:
+            // its frames cannot be counted. The least a frame takes, coded or
+            // described, is a few bytes; a number the bytes cannot hold says nothing.
+            limit = UInt(declared) <= length / 8 ? declared : 1
+        }
+        return max(1, min(declared, limit))
+    }
+
+    /// The transfer syntaxes of still images, where a fragment holds bytes of
+    /// one frame alone (PS3.5 A.4): RLE, JPEG and its successors, encapsulated
+    /// uncompressed and deflated frames. In a video, a multi-component JPEG
+    /// 2000 and a private syntax, one fragment can hold them all.
+    private static func hasAFragmentForEachFrame(_ syntax: String?) -> Bool {
+        let family = "1.2.840.10008.1.2.4."
+        guard let syntax else { return false }
+        if syntax.hasPrefix(family), let member = Int(syntax.dropFirst(family.count)) {
+            return (50...91).contains(member) || (110...112).contains(member) || (201...203).contains(member)
+        }
+        return ["1.2.840.10008.1.2.5", "1.2.840.10008.1.2.1.98", "1.2.840.10008.1.2.8.1"].contains(syntax)
     }
 
     /// The problem of an object that declares no picture and is of none of the

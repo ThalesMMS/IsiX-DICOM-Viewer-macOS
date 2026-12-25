@@ -59,6 +59,8 @@ parser.add_argument('--first-size', type=int, default=32, help='square dimension
 parser.add_argument('--instance-delay', type=float, default=0, help='pause before each object, observing C-CANCEL')
 parser.add_argument('--stall-after', type=int, default=-1, help='ignore cancellation and pause 30s after this many objects')
 parser.add_argument('--instances', type=int, default=6)
+parser.add_argument('--series-each', action='store_true',
+                    help='put each instance after the sixth in a series of its own: 22 instances make 20 series')
 parser.add_argument('--duplicate-instance', type=int)
 parser.add_argument('--repair-flag', type=Path)
 parser.add_argument('--fail-image-query', action='store_true')
@@ -96,7 +98,7 @@ PLAN = [
     ('US', UltrasoundMultiFrameImageStorage, 4, 8),
     ('US', UltrasoundMultiFrameImageStorage, 4, 12),
 ]
-PLAN += [('CT', CTImageStorage, 1, 1)] * (arguments.instances - len(PLAN))
+PLAN += [('CT', CTImageStorage, 5 + extra if arguments.series_each else 1, 1) for extra in range(arguments.instances - len(PLAN))]
 SERIES = {}
 
 

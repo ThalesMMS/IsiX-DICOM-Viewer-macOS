@@ -100,10 +100,12 @@ public struct ArchiveListing: Equatable, Sendable {
     /// Read with zipinfo; nil when the archive cannot be listed. What it says
     /// may be false: the expansion is measured as well.
     public static func read(_ archive: String) -> ArchiveListing? {
+        guard let literal = try? ZipLiteralPath(archive) else { return nil }
+        defer { literal.remove() }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/zipinfo")
         // One line an entry (-s), neither the header nor the totals (--h-t).
-        task.arguments = ["-s", "--h-t", archive]
+        task.arguments = ["-s", "--h-t", literal.path]
         let output = Pipe()
         task.standardOutput = output
         task.standardError = FileHandle.nullDevice
@@ -289,6 +291,9 @@ public final class ArchiveExpansionRegistry: Sendable {
         if let holder = shareOfFolder(holding: archive) { return holder.inside }
         return ArchiveExpansionShare(account: ArchiveExpansionAccount(budget: budget()))
     }
+
+    /// Whether `path` is inside a folder an archive was expanded into.
+    public func holds(_ path: String) -> Bool { shareOfFolder(holding: path) != nil }
 
     /// `folder` holds what an archive of `share` expanded to.
     public func record(_ share: ArchiveExpansionShare, expandedInto folder: String) {

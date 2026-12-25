@@ -130,20 +130,30 @@ public final class RetrievePlan: NSObject, @unchecked Sendable {
         set { lock.lock(); listed = newValue; lock.unlock() }
     }
     private var listed = false
+    private var partialListing = false
 
-    @objc public func markSeriesListed() { seriesListed = true }
+    @objc public func markSeriesListed() { markSeriesListed(partial: false) }
+
+    func markSeriesListed(partial: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        partialListing = partial
+        listed = true
+    }
 
     /// Whether this plan asks for each series on its own instead of the study
     /// in one request: when the order is not the node's own, or a rule may
     /// leave a series out.
     @objc public var controlsSeries: Bool { order != .asListed || hasExclusionRules }
 
-    /// Whether the study can still be asked for in one request once its series
-    /// are known: the node's own order, and no series left out.
-    @objc public var wholeStudySuffices: Bool {
+    /// A truncated series list can hide a match for an exclusion rule.
+    /// Limit both the initial request and any retry to eligible series.
+    var allowsWholeStudy: Bool {
         lock.lock(); defer { lock.unlock() }
-        return order == .asListed && excluded.isEmpty
+        return excluded.isEmpty && (!partialListing || rules.isEmpty)
     }
+
+    /// Whether one request also respects the desired order.
+    @objc public var wholeStudySuffices: Bool { order == .asListed && allowsWholeStudy }
 
     /// Puts `uid` first among what has not started.
     @objc(prioritizeSeries:)
@@ -239,6 +249,11 @@ public final class RetrievePlan: NSObject, @unchecked Sendable {
         return true
     }
 
+    /// Whether a retrieve of `study` from `endpoint` that takes series is under way.
+    static func isRunning(study: String, endpoint: String) -> Bool {
+        active.withLock { $0[key(endpoint: endpoint, study: study)] != nil }
+    }
+
     /// The URLs, stably in the order of their series (a WADO-URI `seriesUID`
     /// parameter); a URL without one keeps its place before the others.
     @objc(orderURLs:)
@@ -308,6 +323,12 @@ public final class RetrievePlan: NSObject, @unchecked Sendable {
     public static func exclusionRule(for description: String, rules: [String]) -> String? {
         guard !description.isEmpty else { return nil }
         return validRules(rules).first { description.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+    }
+
+    /// Of the series a retrieve left out, `[description, rule]` by UID, those
+    /// that `rules` still leave out: one whose rule has gone is to be asked for.
+    static func stillExcluded(_ excluded: [String: [String]], rules: [String]) -> Set<String> {
+        Set(excluded.filter { exclusionRule(for: $0.value.first ?? "", rules: rules) != nil }.keys)
     }
 
     /// Rules trimmed, without empty ones or repeats, in order.

@@ -44,6 +44,13 @@ import IsiXPreferences
 extension DicomFile {
     /// The settings shared by the threads that import.
     static let importSettings = ImportSettingsStore()
+
+    /// The settings the next import reads, for what the application writes to be
+    /// filed by it with the study it is made for.
+    static func currentImportSettings() -> ImportSettings {
+        setDefaults()
+        return importSettings.settings
+    }
 }
 
 /// Where the import settings are read: the preferences of the process graph.

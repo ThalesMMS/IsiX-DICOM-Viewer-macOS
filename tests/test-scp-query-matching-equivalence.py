@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The listener fetches with exactly the conditions the Objective-C++ listener built.
+"""Compare unchanged predicates with the former listener and exercise corrected matches.
 
 The listener's C-FIND, C-MOVE and C-GET turned their identifier into the
 conditions of a Core Data fetch in -[OsiriXSCPDataHandler
@@ -19,10 +19,11 @@ revision that still has the Objective-C++ handler:
 - the patient name search (the browser's on the old side, the database's on
   the new one) and the string decoding are the same
   stand-ins on both sides;
-- for every identifier below - each key of each level, with values, empty
-  and absent, wildcards, date and time ranges, lists, unknown keys and
-  unknown levels - the three conditions (the fetch, the series of an IMAGE
-  request and its instances) must print the same.
+- for unchanged rules the three conditions (the fetch, the series of an
+  IMAGE request and its instances) must print the same ordered terms after
+  flattening consecutive ANDs. Corrected rules
+  instead have explicit expected matches in a small synthetic index, including
+  the time filter that runs after the database fetch.
 
 Exits 2 without the Debug build, or when the history does not reach a
 revision with the Objective-C++ handler (a shallow clone).
@@ -117,7 +118,7 @@ extern "C" {
 /// The identifier of `pairs` ([tag, value or NSNull]) as the adapter holds it.
 IsiXDCMTKDataset *HorosTestIdentifier(NSArray *pairs);
 /// The old handler's three conditions of it, printed; "nil" for none.
-NSArray<NSString *> *HorosTestOldPredicates(IsiXDCMTKDataset *identifier);
+NSArray *HorosTestOldPredicates(IsiXDCMTKDataset *identifier);
 #ifdef __cplusplus
 }
 #endif
@@ -145,9 +146,7 @@ OLD_PROGRAM = r'''
 @implementation NSString (HorosTest)
 + (NSString *)stringWithUTF8String:(const char *)bytes DICOMEncoding:(NSString *)encoding
 {
-    NSString *text = [NSString stringWithCString:bytes encoding:NSUTF8StringEncoding];
-    if (!text) text = [NSString stringWithCString:bytes encoding:NSISOLatin1StringEncoding];
-    return [encoding isEqualToString:@"ISO_IR 101"] ? [@"L2:" stringByAppendingString:text] : text;
+    return [NSString stringWithCString:bytes encoding:[encoding isEqualToString:@"ISO_IR 101"] ? NSISOLatin2StringEncoding : NSISOLatin1StringEncoding];
 }
 + (NSStringEncoding)encodingForDICOMCharacterSet:(NSString *)name { return NSISOLatin1StringEncoding; }
 @end
@@ -172,21 +171,21 @@ IsiXDCMTKDataset *HorosTestIdentifier(NSArray *pairs)
         unsigned tag = [pair[0] unsignedIntValue];
         DcmTagKey key(tag >> 16, tag & 0xffff);
         if ([pair[1] isKindOfClass:[NSNull class]]) dataset->insertEmptyElement(key, OFTrue);
-        else dataset->putAndInsertString(key, [pair[1] UTF8String], OFTrue);
+        // A character is a byte.
+        else dataset->putAndInsertString(key, [pair[1] cStringUsingEncoding:NSISOLatin1StringEncoding], OFTrue);
     }
     return IsiXDCMTKDatasetTakingOwnership(dataset);
 }
 
-NSArray<NSString *> *HorosTestOldPredicates(IsiXDCMTKDataset *identifier)
+NSArray *HorosTestOldPredicates(IsiXDCMTKDataset *identifier)
 {
     OsiriXSCPDataHandler *handler = [[OsiriXSCPDataHandler alloc] init];
     NSPredicate *instances = nil, *series = nil;
     NSPredicate *fetch = [handler predicateForDataset:IsiXDCMTKDatasetStorage(identifier)
                        compressedSOPInstancePredicate:&instances seriesLevelPredicate:&series];
-    NSArray *printed = @[fetch ? fetch.predicateFormat : @"nil", series ? series.predicateFormat : @"nil",
-                         instances ? instances.predicateFormat : @"nil"];
+    NSArray *conditions = @[fetch ?: NSNull.null, series ?: NSNull.null, instances ?: NSNull.null];
     [handler release];
-    return printed;
+    return conditions;
 }
 '''.replace('METHODS', OLD_METHODS)
 
@@ -211,34 +210,62 @@ SERIES_KEYS = ['StudyInstanceUID', 'SeriesInstanceUID', 'SeriesDescription', 'Se
 IMAGE_KEYS = ['StudyInstanceUID', 'SeriesInstanceUID', 'SOPInstanceUID', 'InstanceNumber', 'NumberOfFrames', 'Modality',
               'Private']
 VALUES = {
-    'PatientName': ['DOE^JANE', '*', 'DO*', ''], 'PatientID': ['P1', 'P*', '*1', '*1*', 'P*1X', '*', ''],
-    'AccessionNumber': ['A1', 'A*'], 'StudyInstanceUID': ['1.2.3'], 'StudyID': ['7'], 'StudyDescription': ['BRAIN*', 'CT HEAD'],
-    'InterpretationStatusID': ['READ'], 'ImageComments': ['*NOTE*', 'NOTE'], 'StudyComments': ['NOTE'],
-    'InstitutionName': ['ISIX*'], 'ReferringPhysicianName': ['SMITH*'], 'PerformingPhysicianName': ['*JONES'],
-    'ModalitiesInStudy': ['CT', 'CT\\MR', 'CT\\MR\\SR'], 'Modality': ['CT', 'CT\\MR'],
+    'PatientName': ['DOE^JANE', '*', 'DO*', ''], 'StudyInstanceUID': ['1.2.3'], 'StudyID': ['7'],
+    'InterpretationStatusID': ['READ'], 'Modality': ['CT', 'CT\\MR'],
     'PatientBirthDate': ['19800102', '19800102-19900102', '-19900102', '19800102-'],
     'StudyDate': ['20260102', '20260102-20260105', '-20260105', '20260102-', '20260102-20260105-20260107'],
-    'StudyTime': ['101500', '080000-170000', '-120000', '120000-'],
     'NumberOfStudyRelatedInstances': ['4'], 'PatientSex': ['F'], 'SeriesInstanceUID': ['1.2.3.4'], 'Private': ['X'],
-    'SeriesDescription': ['AX*', 'AXIAL'], 'SeriesNumber': ['3'], 'SeriesDate': ['20260102', '20260102-20260103', '-20260103'],
-    'SeriesTime': ['101500', '080000-090000', '090000-'], 'SOPInstanceUID': ['1.2.3.4.5', '1.2.3.4.5\\1.2.3.4.6'],
+    'SeriesNumber': ['3'], 'SeriesDate': ['20260102', '20260102-20260103', '-20260103'],
+    'SOPInstanceUID': ['1.2.3.4.5', '1.2.3.4.5\\1.2.3.4.6'],
     'InstanceNumber': ['12', 'x'], 'NumberOfFrames': ['3'],
+}
+# Row numbers in the driver's synthetic index. The old predicate cannot be
+# the oracle for a rule whose behavior changed.
+EXPECTED = {
+    'STUDY': {
+        'PatientID': {'P1': [0], 'P*': [0, 1], '*1': [0, 1, 2], '*1*': [0, 1, 2], 'P*1X': [],
+                      'P*1': [0, 1], 'P?': [0], '*': [0, 1, 2], '': [0, 1, 2]},
+        'AccessionNumber': {'A1': [0], 'A*': [0, 1], 'A?': [0]},
+        'StudyDescription': {'BRAIN*': [0], 'CT HEAD': [1]},
+        'ImageComments': {'*NOTE*': [0, 1], 'NOTE': [0]}, 'StudyComments': {'NOTE': [0]},
+        'InstitutionName': {'ISIX*': [0]}, 'ReferringPhysicianName': {'SMITH*': [0]},
+        'PerformingPhysicianName': {'*JONES': [0]},
+        'ModalitiesInStudy': {'CT': [0], 'CT\\MR': [0, 2], 'CT\\MR\\SR': [0, 2]},
+        'Modality': {'CT': [0], 'CT\\MR': [0, 2]},
+        'StudyTime': {'101500': [0], '080000-170000': [0, 1, 2], '-120000': [0, 2], '120000-': [1]},
+    },
+    'SERIES': {
+        'Modality': {'CT': [0], 'CT\\MR': [0, 2]},
+        'SeriesDescription': {'AX*': [0, 1], 'AXIAL': [0]},
+        'SeriesTime': {'101500': [0], '080000-090000': [1, 2], '090000-': [0, 1]},
+    },
 }
 CASES = []
 for level, keys in (('STUDY', STUDY_KEYS), ('SERIES', SERIES_KEYS), ('IMAGE', IMAGE_KEYS)):
     CASES.append((level, []))
+    revised = EXPECTED.get(level, {})
     for key in keys:
         CASES.append((level, [[T[key], None]]))
-        for value in VALUES[key]:
-            CASES.append((level, [[T[key], value]]))
-    CASES.append((level, [[T[key], VALUES[key][0]] for key in keys]))
-    CASES.append((level, [[T['SpecificCharacterSet'], 'ISO_IR 101'], *[[T[key], VALUES[key][-1]] for key in keys]]))
-# Dates and times of one request bound one range together.
-CASES += [('STUDY', [[T['StudyDate'], '20260102-20260105'], [T['StudyTime'], '080000-170000']]),
-          ('STUDY', [[T['StudyDate'], '20260102-'], [T['StudyTime'], '120000-']]),
-          ('STUDY', [[T['StudyDate'], '-20260105'], [T['StudyTime'], '-120000']]),
-          ('SERIES', [[T['SeriesDate'], '20260102-20260103'], [T['SeriesTime'], '080000-090000']]),
-          ('STUDY', [[T['SpecificCharacterSet'], 'ISO_IR 192\\ISO 2022 IR 87'], [T['StudyDescription'], 'CT*']]),
+        if key in revised:
+            for value, matches in revised[key].items():
+                CASES.append((level, [[T[key], value]], matches))
+        else:
+            for value in VALUES[key]:
+                CASES.append((level, [[T[key], value]]))
+    unchanged = [key for key in keys if key not in revised]
+    CASES.append((level, [[T[key], VALUES[key][0]] for key in unchanged]))
+    CASES.append((level, [[T['SpecificCharacterSet'], 'ISO_IR 101'],
+                          *[[T[key], VALUES[key][-1] or '\xa3UK*'] for key in unchanged]]))  # Łuk in Latin-2
+CASES += [('STUDY', [[T['StudyDate'], '20260102-20260105'], [T['StudyTime'], '080000-101500']], [0, 2]),
+          ('STUDY', [[T['StudyDate'], '20260102-'], [T['StudyTime'], '120000-']], [1]),
+          ('STUDY', [[T['StudyDate'], '-20260105'], [T['StudyTime'], '-120000']], [0, 2]),
+          ('SERIES', [[T['SeriesDate'], '20260102-20260103'], [T['SeriesTime'], '080000-090000']], [1]),
+          ('STUDY', [[T['SpecificCharacterSet'], 'ISO_IR 192\\ISO 2022 IR 87'], [T['StudyDescription'], 'CT*']], [1, 2]),
+          # Names after escape sequences, in a term that is not the first.
+          ('STUDY', [[T['SpecificCharacterSet'], '\\ISO 2022 IR 87'], [T['PatientName'], '*\x1b$B;3ED\x1b(B*']], [0]),
+          ('STUDY', [[T['SpecificCharacterSet'], '\\ISO 2022 IR 87'], [T['PatientName'], '*\x1b$B;3\x1b(B?^*']], [0]),
+          ('STUDY', [[T['SpecificCharacterSet'], '\\ISO 2022 IR 149'], [T['PatientName'], '*\x1b$)C\xfb\xf3^*']], [1]),
+          ('STUDY', [[T['PatientID'], 'P*'], [T['StudyInstanceUID'], '1.2.1\\1.2.3\\1.2.1']], [0]),
           ('PATIENT', [[T['PatientID'], 'P1']]), ('study', [[T['PatientID'], 'P1']])]
 # A request without a level, or with an empty one, is refused before it is matched (SCPRequestCheck).
 
@@ -259,6 +286,33 @@ ENVIRONMENT
 enum Session {
 ELEMENTS
 }
+func day(_ day: Int, _ hour: Int, _ minute: Int = 0) -> Date {
+    Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 1, day: day, hour: hour, minute: minute))!
+}
+let studies: [[String: Any]] = [
+    ["hasDICOM": true, "name": "YAMADA^TAROU=山田^太郎", "patientID": "P1", "accessionNumber": "A1", "studyInstanceUID": "1.2.1",
+     "studyName": "BRAIN HEAD", "comment": "NOTE", "institutionName": "ISIX SITE", "referringPhysician": "SMITH^J",
+     "performingPhysician": "A JONES", "date": day(2, 10, 15), "modality": "CT\\PT",
+     "series": [["modality": "CT", "comment": ""], ["modality": "PT", "comment": ""]]],
+    ["hasDICOM": true, "name": "HONG^GILDONG=洪^吉洞", "patientID": "P1XP1", "accessionNumber": "A1XA1", "studyInstanceUID": "1.2.2",
+     "studyName": "CT HEAD", "date": day(3, 16), "modality": "OCT", "series": [["modality": "OCT", "comment": "NOTE B"]]],
+    ["hasDICOM": true, "patientID": "p1", "accessionNumber": "a1", "studyInstanceUID": "1.2.3",
+     "studyName": "CT HEAD CT HEAD", "date": day(5, 8), "modality": "MR", "series": [["modality": "MR", "comment": ""]]],
+]
+let series: [[String: Any]] = [
+    ["study": studies[0], "name": "AXIAL", "modality": "CT", "date": day(2, 10, 15)],
+    ["study": studies[0], "name": "AXIAL PT", "modality": "PT", "date": day(2, 9)],
+    ["study": studies[2], "name": "SAG", "modality": "MR", "date": day(5, 8)],
+]
+// A date range is now built as the listener reads its key, so consecutive
+// ANDs can be grouped differently. Keep every term in order and all OR groups.
+func terms(_ predicate: NSPredicate?) -> [String] {
+    guard let predicate else { return ["nil"] }
+    guard let compound = predicate as? NSCompoundPredicate, compound.compoundPredicateType == .and else {
+        return [predicate.predicateFormat]
+    }
+    return compound.subpredicates.flatMap { terms($0 as? NSPredicate) }
+}
 let cases = try! JSONSerialization.jsonObject(with: Data(CommandLine.arguments[1].utf8)) as! [[Any]]
 var differences = 0
 for (index, item) in cases.enumerated() {
@@ -267,15 +321,27 @@ for (index, item) in cases.enumerated() {
     if let level { pairs.append([NSNumber(value: 0x00080052), level]) }
     pairs += (item[1] as! [[Any]]).map { [$0[0], $0[1] is NSNull ? NSNull() : $0[1]] }
     let identifier = HorosTestIdentifier(pairs)
-    let old = HorosTestOldPredicates(identifier)
     let elements = Session.elements(of: identifier)
     let declared = identifier.rawValue(forTag: DICOMTag.specificCharacterSet.rawValue).map { Array($0) }
     let raw = identifier.rawValue(forTag: DICOMTag.queryRetrieveLevel.rawValue).map { String(decoding: $0, as: UTF8.self) }
     let new = SCPQueryMatching.predicates(level: raw, elements: elements,
                                           characterSet: SCPQueryMatching.characterSet(ofSpecificCharacterSet: declared),
                                           environment: ListenerMatchingEnvironment())
-    let printed: [String] = [new.predicate?.predicateFormat ?? "nil", new.seriesLevel?.predicateFormat ?? "nil",
-                   new.compressedSOPInstance?.predicateFormat ?? "nil"]
+    if item.count == 3 {
+        let level = SCPQueryLevel(rawValue: raw!)!
+        let query = SCPLocalQuery.find(level: level, predicates: new, keys: [], maximumCount: 0)
+        let rows = level == .study ? studies : series
+        let matches = rows.indices.filter { i in
+            query.predicate?.evaluate(with: rows[i]) == true && (query.filter?.evaluate(with: rows[i]) ?? true)
+        }
+        if matches != item[2] as! [Int] {
+            differences += 1
+            print("DIFFERENT case \(index) \(item): matches \(matches)")
+        }
+        continue
+    }
+    let old = HorosTestOldPredicates(identifier).map { terms($0 as? NSPredicate) }
+    let printed = [new.predicate, new.seriesLevel, new.compressedSOPInstance].map(terms)
     if printed != old {
         differences += 1
         print("DIFFERENT case \(index) \(item): old \(old) new \(printed)")
@@ -336,7 +402,7 @@ with tempfile.TemporaryDirectory(prefix='horos-scp-matching-') as temporary:
     print(run.stdout[-6000:], end='')
     if run.returncode:
         print(run.stderr[-2000:])
-        print('FAIL: the listener\'s conditions differ from those of %s (exit %d)' % (reference[:12], run.returncode))
+        print('FAIL: the listener differs from expected matches or %s (exit %d)' % (reference[:12], run.returncode))
         sys.exit(1)
-print('PASS: for %d identifiers the listener fetches with the conditions of the Objective-C++ handler of %s'
-      % (len(CASES), reference[:12]))
+print('PASS: %d identifiers with explicit matches and %d predicate comparisons with %s'
+      % (sum(len(item) == 3 for item in CASES), sum(len(item) == 2 for item in CASES), reference[:12]))

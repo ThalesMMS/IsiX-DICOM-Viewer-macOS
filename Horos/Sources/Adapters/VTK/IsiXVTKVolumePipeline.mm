@@ -27,6 +27,7 @@
 #include <vtkFixedPointRayCastImage.h>
 #include <vtkImageData.h>
 #include <vtkImageImport.h>
+#include <vtkMath.h>
 #include <vtkMatrix4x4.h>
 #include <vtkOutlineFilter.h>
 #include <vtkPiecewiseFunction.h>
@@ -785,6 +786,18 @@ static vtkPlaneCollection *IsiXVTKAppliedCrop(IsiXVTKVolumeViewObjects *o)
     });
 }
 
+- (void)getFramedCenter:(double *)center
+{
+    vtkRenderer *renderer = _o->aRenderer;
+    if (!renderer) return;
+    IsiXVTKVolumeRun("framedCenter", {}, [&] {
+        double b[6];
+        renderer->ComputeVisiblePropBounds( b);
+        if (!vtkMath::AreBoundsInitialized( b)) return;
+        for (int axis = 0; axis < 3; axis++) center[axis] = (b[2 * axis] + b[2 * axis + 1]) / 2.0;
+    });
+}
+
 - (void)getVolumePosition:(double *)position fused:(BOOL)fused
 {
     vtkVolume *volume = fused ? _o->blendingVolume : _o->volume;
@@ -954,6 +967,10 @@ static vtkPlaneCollection *IsiXVTKAppliedCrop(IsiXVTKVolumeViewObjects *o)
     if (!o->blendingReader) return;
     IsiXVTKVolumeRun("setBlendingImportVoxels", {o->blendingReader}, [&] {
         o->blendingReader->SetImportVoidPointer( voxels);
+        // The same buffer, with the voxels of another time: without a new
+        // import, the range of the former ones stays, and with it a table of
+        // colours and opacities too short for larger values.
+        o->blendingReader->Modified();
         o->blendingReader->GetOutput()->Modified();
     });
 }
@@ -1029,8 +1046,40 @@ static vtkPlaneCollection *IsiXVTKAppliedCrop(IsiXVTKVolumeViewObjects *o)
 
 #pragma mark Full-depth capture
 
+/// The opacity of the three colours of a fused series in colour; one of values has none of them.
+static void IsiXVTKSetFusedColourOpacity(IsiXVTKVolumeViewObjects *o, vtkPiecewiseFunction *opacity)
+{
+    if (!o->blendingReader || o->blendingReader->GetNumberOfScalarComponents() != 4) return;
+    for (int component = 1; component <= 3; ++component) o->blendingVolumeProperty->SetScalarOpacity( component, opacity);
+}
+
+static void IsiXVTKCaptureFusedFullDepth(IsiXVTKVolumeViewObjects *o, IsiXVTKScalarRange range, BOOL preparing)
+{
+    if (!o->blendingVolumeMapper) return;
+    o->blendingVolumeMapper->SetIntermixIntersectingGeometry( 0);
+
+    vtkPiecewiseFunction *tempOpacity = vtkPiecewiseFunction::New();
+
+    tempOpacity->AddPoint(range.start, 0);
+    tempOpacity->AddPoint(range.end, 1);
+
+    o->blendingVolumeProperty->SetScalarOpacity( tempOpacity);
+
+    vtkPiecewiseFunction *opaque = vtkPiecewiseFunction::New();
+    opaque->AddPoint(0, 1);
+    opaque->AddPoint(255, 1);
+    IsiXVTKSetFusedColourOpacity(o, opaque);
+    opaque->Delete();
+
+    if (preparing) o->blendingVolumeMapper->PerVolumeInitialization( o->aRenderer, o->blendingVolume);
+
+    o->blendingVolumeMapper->SetFullDepthCapture( true);
+
+    tempOpacity->Delete();
+}
+
 - (void)prepareFullDepthWithRange:(IsiXVTKScalarRange)range blendingRange:(IsiXVTKScalarRange)blendingRange
-                          volume:(BOOL *)volumeDone
+                  preparingVolume:(BOOL)preparing volume:(BOOL *)volumeDone
 {
     IsiXVTKVolumeViewObjects *o = _o;
     *volumeDone = NO;
@@ -1044,7 +1093,7 @@ static vtkPlaneCollection *IsiXVTKAppliedCrop(IsiXVTKVolumeViewObjects *o)
             tempOpacity->AddPoint(range.end, 1);
 
             o->volumeProperty->SetScalarOpacity( tempOpacity);
-            o->volumeMapper->PerVolumeInitialization( o->aRenderer, o->volume);
+            if (preparing) o->volumeMapper->PerVolumeInitialization( o->aRenderer, o->volume);
 
             o->volumeMapper->SetFullDepthCapture( true);
 
@@ -1053,25 +1102,17 @@ static vtkPlaneCollection *IsiXVTKAppliedCrop(IsiXVTKVolumeViewObjects *o)
             *volumeDone = YES;
         }
 
-        if (o->blendingVolumeMapper) {
-            o->blendingVolumeMapper->SetIntermixIntersectingGeometry( 0);
-
-            vtkPiecewiseFunction *tempOpacity = vtkPiecewiseFunction::New();
-
-            tempOpacity->AddPoint(blendingRange.start, 0);
-            tempOpacity->AddPoint(blendingRange.end, 1);
-
-            o->blendingVolumeProperty->SetScalarOpacity( tempOpacity);
-            o->blendingVolumeMapper->PerVolumeInitialization( o->aRenderer, o->blendingVolume);
-
-            o->blendingVolumeMapper->SetFullDepthCapture( true);
-
-            tempOpacity->Delete();
-        }
+        IsiXVTKCaptureFusedFullDepth(o, blendingRange, preparing);
     });
 }
 
-- (void)restoreFullDepth:(BOOL *)volumeDone
+- (void)prepareFusedFullDepthWithRange:(IsiXVTKScalarRange)range preparingVolume:(BOOL)preparing
+{
+    IsiXVTKVolumeViewObjects *o = _o;
+    IsiXVTKVolumeRun("prepareFusedFullDepth", {}, [&] { IsiXVTKCaptureFusedFullDepth(o, range, preparing); });
+}
+
+- (void)restoreFullDepthPreparingVolume:(BOOL)preparing volume:(BOOL *)volumeDone
 {
     IsiXVTKVolumeViewObjects *o = _o;
     *volumeDone = NO;
@@ -1081,7 +1122,7 @@ static vtkPlaneCollection *IsiXVTKAppliedCrop(IsiXVTKVolumeViewObjects *o)
             o->volumeMapper->SetFullDepthCapture( false);
 
             o->volumeProperty->SetScalarOpacity( o->opacityTransferFunction);
-            o->volumeMapper->PerVolumeInitialization( o->aRenderer, o->volume);
+            if (preparing) o->volumeMapper->PerVolumeInitialization( o->aRenderer, o->volume);
 
             *volumeDone = YES;
         }
@@ -1091,7 +1132,8 @@ static vtkPlaneCollection *IsiXVTKAppliedCrop(IsiXVTKVolumeViewObjects *o)
             o->blendingVolumeMapper->SetFullDepthCapture( false);
 
             o->blendingVolumeProperty->SetScalarOpacity( o->blendingOpacityTransferFunction);
-            o->blendingVolumeMapper->PerVolumeInitialization( o->aRenderer, o->blendingVolume);
+            IsiXVTKSetFusedColourOpacity(o, o->blendingOpacityTransferFunction);
+            if (preparing) o->blendingVolumeMapper->PerVolumeInitialization( o->aRenderer, o->blendingVolume);
         }
     });
 }

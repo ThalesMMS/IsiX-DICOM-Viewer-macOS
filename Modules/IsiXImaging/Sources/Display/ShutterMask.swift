@@ -44,23 +44,25 @@ import Foundation
 /// outside the rectangle, the circle and the polygon becomes the black index
 /// (a grey picture) or zero (a colour one).
 ///
-/// The rectangle is held inside the picture and rounded first; the offsets
-/// are computed in double precision as the Objective-C computed them, with the
-/// multiplication fused into the addition (`y * width + x`).
+/// The rectangle is rounded and held inside the picture first
+/// (`heldRect`); whatever rectangle it is given, a mask reads and writes only
+/// the rows and columns the picture has.
 public enum ShutterMask {
-    /// `rect` held inside a picture of `width` × `height` and rounded, as
-    /// -applyShutter keeps it.
+    /// `rect` rounded and held inside a picture of `width` × `height`, as
+    /// -applyShutter keeps it: the rectangle a rendering of the image uses.
+    /// Rounded after it is held, an origin and a size that both end in a half
+    /// would both go up and leave the picture by a pixel.
     public static func heldRect(_ rect: CGRect, width: Int, height: Int) -> CGRect {
-        var r = rect
-        if r.origin.x < 0 { r.size.width += r.origin.x; r.origin.x = 0 }
-        if r.origin.y < 0 { r.size.height += r.origin.y; r.origin.y = 0 }
-        if r.size.width + r.origin.x > CGFloat(width) { r.size.width = CGFloat(width) - r.origin.x }
-        if r.size.height + r.origin.y > CGFloat(height) { r.size.height = CGFloat(height) - r.origin.y }
-        r.origin.y = CGFloat(Float(r.origin.y).rounded())
-        r.origin.x = CGFloat(Float(r.origin.x).rounded())
-        r.size.width = CGFloat(Float(r.size.width).rounded())
-        r.size.height = CGFloat(Float(r.size.height).rounded())
-        return r
+        ImageRendering.shutterRect(rect, width: width, height: height)
+    }
+
+    /// The whole pixels of a side of `limit` pixels that `length` from
+    /// `origin` covers: none outside the side, whatever the two values are.
+    private static func covered(from origin: CGFloat, length: CGFloat, limit: Int) -> Range<Int> {
+        let start = origin.rounded(.towardZero), end = start + length.rounded(.towardZero)
+        // Also false for a value that is not a number.
+        guard limit > 0, start < CGFloat(limit), end > max(start, 0) else { return 0..<0 }
+        return Int(max(start, 0))..<Int(min(end, CGFloat(limit)))
     }
 
     /// A grey picture shuttered: `black` outside `rect` (held), outside the
@@ -73,15 +75,10 @@ public enum ShutterMask {
         defer { free(temp) }
         memset(temp, Int32(black), count)
 
-        let offset = ImagePlaneCoordinates.cLong(Double(rect.origin.x).addingProduct(Double(rect.origin.y), Double(width)))
-        let rowBytes = Int(ImagePlaneCoordinates.cUnsignedLong(Double(rect.size.width)))
-        var rows = ImagePlaneCoordinates.cInt(Double(rect.size.height))
-        var source = picture + offset, destination = temp + offset
-        while rows > 0 {
-            rows -= 1
-            memcpy(destination, source, rowBytes)
-            destination += width
-            source += width
+        let columns = covered(from: rect.origin.x, length: rect.size.width, limit: width)
+        for y in covered(from: rect.origin.y, length: rect.size.height, limit: height) {
+            let first = y * width + columns.lowerBound
+            memcpy(temp + first, picture + first, columns.count)
         }
 
         if circleRadius != 0 {
@@ -91,11 +88,7 @@ public enum ShutterMask {
         }
 
         if let polygon {
-            for y in 0..<max(height, 0) {
-                for x in 0..<max(width, 0) where !contains(polygon, count: polygonCount, x: Float(x), y: Float(y)) {
-                    temp[x + y * width] = black
-                }
-            }
+            eraseOutsidePolygon(temp, width: width, height: height, polygon: polygon, count: polygonCount, black: black)
         }
 
         memcpy(picture, temp, count)
@@ -124,15 +117,10 @@ public enum ShutterMask {
         guard let temp = calloc(1, count) else { return }
         defer { free(temp) }
 
-        let offset = ImagePlaneCoordinates.cLong((Double(rect.origin.x) * 4).addingProduct(Double(rect.origin.y) * Double(width), 4))
-        let rowBytes = Int(ImagePlaneCoordinates.cUnsignedLong(Double(rect.size.width) * 4))
-        var rows = ImagePlaneCoordinates.cInt(Double(rect.size.height))
-        var source = picture + offset, destination = temp + offset
-        while rows > 0 {
-            rows -= 1
-            memcpy(destination, source, rowBytes)
-            destination += width * 4
-            source += width * 4
+        let columns = covered(from: rect.origin.x, length: rect.size.width, limit: width)
+        for y in covered(from: rect.origin.y, length: rect.size.height, limit: height) {
+            let first = (y * width + columns.lowerBound) * 4
+            memcpy(temp + first, picture + first, columns.count * 4)
         }
 
         memcpy(picture, temp, count)
@@ -142,21 +130,61 @@ public enum ShutterMask {
     /// a point on a left or bottom edge is inside, on a right or top one outside).
     public static func contains(_ p: UnsafePointer<CGPoint>, count: Int, x: Float, y: Float) -> Bool {
         var inside = false
-        let px = Double(x), py = Double(y)
+        let px = CGFloat(x), py = CGFloat(y)
         var i = 0, j = Int(Int32(truncatingIfNeeded: count) &- 1)
         while i < count {
-            let a = p[i], b = p[j]
-            if ((a.y <= py && py < b.y) || (b.y <= py && py < a.y)) && px < (b.x - a.x) * (py - a.y) / (b.y - a.y) + a.x {
-                inside.toggle()
-            }
+            if let edge = crossing(p[i], p[j], y: py), px < edge { inside.toggle() }
             j = i
             i += 1
         }
         return inside
     }
 
-    /// `black` outside the circle of `radius` around (cx, cy); nothing when the
-    /// centre is outside the picture.
+    /// Where the edge between `a` and `b` crosses the line `y`; nil when it
+    /// does not (an edge has its upper point, not its lower one).
+    @inline(__always)
+    private static func crossing(_ a: CGPoint, _ b: CGPoint, y: CGFloat) -> CGFloat? {
+        guard (a.y <= y && y < b.y) || (b.y <= y && y < a.y) else { return nil }
+        return (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x
+    }
+
+    /// `black` in the pixels `contains` finds outside the polygon. The edges
+    /// are crossed once a row, not once a pixel: the window's every step draws
+    /// the picture again, and a radiograph has millions of pixels.
+    private static func eraseOutsidePolygon(_ buffer: UnsafeMutablePointer<UInt8>, width: Int, height: Int,
+                                            polygon: UnsafePointer<CGPoint>, count: Int, black: UInt8) {
+        guard width > 0, height > 0 else { return }
+        let points = UnsafeBufferPointer(start: polygon, count: max(count, 0))
+        // For each crossing of the row, the first pixel that is not left of it.
+        var crossings: [Int] = []
+        crossings.reserveCapacity(points.count)
+        for y in 0..<height {
+            crossings.removeAll(keepingCapacity: true)
+            if var previous = points.last {
+                for point in points {
+                    // No pixel is left of a crossing that is not a number.
+                    if let x = crossing(point, previous, y: CGFloat(y)), !x.isNaN {
+                        crossings.append(Int(min(max(x.rounded(.up), 0), CGFloat(width))))
+                    }
+                    previous = point
+                }
+            }
+            crossings.sort()
+            // A pixel is inside with an odd number of crossings to its right:
+            // from the right edge, where it has none, each one changes sides.
+            let row = buffer + y * width
+            var end = width, outside = true
+            for start in crossings.reversed() {
+                if outside { memset(row + start, Int32(black), end - start) }
+                outside.toggle()
+                end = start
+            }
+            if outside { memset(row, Int32(black), end) }
+        }
+    }
+
+    /// `black` outside the circle of `radius` around the zero-based pixel
+    /// (cx, cy). A centre outside the picture leaves it untouched.
     public static func eraseOutsideCircle(_ buffer: UnsafeMutablePointer<UInt8>, width: Int32, height: Int32, cx: Int32, cy: Int32,
                                           radius rad: Int32, black: UInt8) {
         let inw = rad &* 2

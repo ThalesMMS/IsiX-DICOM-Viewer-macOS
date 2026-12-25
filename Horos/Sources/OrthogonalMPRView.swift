@@ -104,7 +104,6 @@ private func cInt(_ x: Double) -> Int32 {
     @objc(FullScreenON) func fullScreenON() -> Bool
     @objc(thickSlabController) func thickSlabController() -> AnyObject?
     @objc(setCurWLWWMenu:) func setCurWLWWMenu(_ str: NSString?)
-    @objc(factorPET2SUV) func factorPET2SUV() -> Float
     @objc(applyWLWWForString:) func applyWLWW(forString str: NSString?)
     @objc(ApplyOpacityString:) func applyOpacityString(_ str: NSString?)
     @objc(setCurrentTool:) func setCurrentTool(_ tool: ToolMode)
@@ -187,6 +186,14 @@ public class OrthogonalMPRView: DCMView {
     /// view that is only given counts (setThickSlabXY::) centres its bands
     /// on the crossing.
     var slabRows: ClosedRange<Int>? { didSet { if slabRows != oldValue { needsDisplay = true } } }
+    /// What a reformatted view keeps of the ROIs drawn on its planes, while they are not on screen.
+    let planeROIs = ReconstructionPlaneROIs()
+    /// The plane the ROIs on screen were last shown on.
+    private var shownPlane: PlaneInPatient?
+    /// The points and the brushes of the original view on that plane, made again for each one.
+    private var mirroredROIs: [ROI] = []
+    /// The ROI lists of a view that has none of a series: the one of the image shown.
+    private var ownROILists: NSMutableArray?
     private var _curWLWWMenu: String? = nil
     private var _curCLUTMenu: String? = nil
     private var _curOpacityMenu: String? = nil
@@ -395,9 +402,10 @@ public class OrthogonalMPRView: DCMView {
         self.setIndex(0)
     }
 
+    /// Other images under the ROIs the view has.
     @objc(setPixList::)
     public dynamic func setPixList(_ pix: NSMutableArray!, _ files: NSArray!) {
-        self.setPixList(pix, files, nil)
+        self.setPixList(pix, files, self.horos_dcmRoiList)
     }
 
     @objc(pixList)
@@ -418,6 +426,11 @@ public class OrthogonalMPRView: DCMView {
         if rois !== self.horos_curRoiList {
             self.horos_curRoiList = rois
         }
+        // A reformatted view shows its image again for a colour table or a reslice, and lists the ROIs it finds here.
+        if self.horos_dcmRoiList == nil || self.horos_dcmRoiList === ownROILists {
+            ownROILists = rois.map { NSMutableArray(object: $0) }
+            self.horos_dcmRoiList = ownROILists
+        }
 
         for r in self.horos_curRoiList ?? NSMutableArray() {
             self.roiSet(r as? ROI)
@@ -426,6 +439,66 @@ public class OrthogonalMPRView: DCMView {
 
     public override var dcmRoiList: NSMutableArray! {
         return self.horos_dcmRoiList
+    }
+
+    /// The ROIs on screen that were drawn on this reformatted view. A point
+    /// drawn here was handed to the original view, and comes back mirrored.
+    var drawnROIs: [ROI] {
+        (self.horos_curRoiList ?? []).compactMap { $0 as? ROI }.filter { roi in
+            roi.type != .t2DPoint && !mirroredROIs.contains { $0 === roi }
+        }
+    }
+
+    /// The ROIs drawn on this reformatted view, on screen or not, for an undo step.
+    func planeROIState(in volume: ReconstructionPlaneROIs.Volume) -> [ReconstructionPlaneROIs.Entry]? {
+        planeROIs.state(of: drawnROIs, on: shownPlane, volume: volume, copied: { ReconstructionROIUndo.copy(of: $0) })
+    }
+
+    /// Those of a step in place of these; they are on screen once the view shows its ROIs again.
+    func putBack(_ entries: [ReconstructionPlaneROIs.Entry], in volume: ReconstructionPlaneROIs.Volume) {
+        for roi in drawnROIs + planeROIs.waiting { ViewerROIEdits.post(.OsirixRemoveROI, roi) }
+        for entry in entries { entry.item.isUnlistedCopy = false }
+        ROI.releasingAnnounced {
+            planeROIs.putBack(entries, volume: volume)
+            self.setCurRoiList(NSMutableArray(array: mirroredROIs))
+        }
+    }
+
+    /// The ROIs of a reformatted view, whose plane is now `plane`: those
+    /// `mirrored` from the original view, and those drawn here on this plane.
+    /// The ones drawn on another plane wait for it, for as long as `volume`
+    /// is what the planes cut.
+    func showROIs(mirrored: NSMutableArray?, on plane: PlaneInPatient?, volume: ReconstructionPlaneROIs.Volume) {
+        // Held until the end: a ROI says it is removed as it is released, and who hears it reads these lists.
+        let former = (self.horos_curRoiList, mirroredROIs)
+        defer { withExtendedLifetime(former) {} }
+
+        let drawn = drawnROIs
+        // With nothing mirrored the list is the same one: who is taking ROIs off it goes on doing so.
+        if self.horos_curRoiList == nil || drawn.count != self.horos_curRoiList.count {
+            self.horos_curRoiList = NSMutableArray(array: drawn)
+        }
+
+        // The mirrored ones are made on the plane shown: they neither leave nor follow.
+        let previous = shownPlane ?? plane
+        planeROIs.keep(from: self, movedFrom: previous, to: plane, volume: volume)
+        if previous != plane { planeROIs.follow(in: self, pix: self.curDCM, from: previous, to: plane) }
+        for roi in drawn { roi.recompute() }
+
+        mirroredROIs = mirrored?.compactMap { $0 as? ROI } ?? []
+        if !mirroredROIs.isEmpty {
+            self.horos_curRoiList = NSMutableArray(array: mirroredROIs + (self.horos_curRoiList as? [ROI] ?? []))
+        }
+        self.setCurRoiList(self.horos_curRoiList)
+        planeROIs.restore(to: self, pix: self.curDCM, shown: plane, volume: volume)
+        shownPlane = plane
+        self.needsDisplay = true
+    }
+
+    /// The ROIs drawn on this reformatted view, on screen or not, are deleted, all but the locked ones, as in the 2D viewer.
+    func deletePlaneROIs() {
+        planeROIs.removeUnlocked()
+        self.setCurRoiList(NSMutableArray(array: mirroredROIs + drawnROIs.filter { $0.locked }))
     }
 
     @objc(setController:)
@@ -714,10 +787,8 @@ public class OrthogonalMPRView: DCMView {
     }
 
     public override dynamic func keyDown(with event: NSEvent) {
-        let characters = event.characters as NSString?
-        if (characters?.length ?? 0) == 0 { return }
-
-        let c = characters!.character(at: 0)
+        // 0 for a dead key: the superclass finds the hot key it may be.
+        let c = event.characters?.utf16.first ?? 0
         if c == unichar(UInt8(ascii: " ")) {
             _controller?.toggleDisplayResliceAxes(self)
         } else if c == unichar(NSEnterCharacter) || c == unichar(NSCarriageReturnCharacter) || c == 27 { // 27 : escape
@@ -825,6 +896,24 @@ public class OrthogonalMPRView: DCMView {
         return _curOpacityMenu
     }
 
+    /// A point of a reformatted view, the coronal one (`inX`) or the sagittal, as one of the original view: on the row or the
+    /// column of the crossing, and with it the list of its slice, where it goes. All of a row is one slice, so the row is
+    /// taken whole before the series is counted from its other end. Nil in a window without lists.
+    private func pointOnOriginalView(of roi: ROI, inX: Bool) -> (point: ROI, slice: NSMutableArray)? {
+        guard let controller = _controller, let view = controller.originalView(), let images = view.dcmPixList, let lists = view.dcmRoiList,
+              images.count > 0, lists.count > 0, let place = roi.points.firstObject as? MyPoint else { return nil }
+        let row = OrthogonalThickSlab.index(row: cLong(place.y), count: images.count, ascending: controller.sign() > 0)
+        let slice = min(max(row, 0), min(images.count, lists.count) - 1)
+        guard let list = lists.object(at: slice) as? NSMutableArray else { return nil }
+
+        // The position of its image, as a point drawn on the original view has.
+        let point: ROI = ROI(type: .t2DPoint, Float(view.pixelSpacingX), Float(view.pixelSpacingY),
+                             DCMPix.originCorrected(accordingToOrientation: images.object(at: slice) as? DCMPix))
+        point.rect = inX ? NSMakeRect(CGFloat(place.x), CGFloat(view.crossPositionY()), 0, 0)
+                         : NSMakeRect(CGFloat(view.crossPositionX()), CGFloat(place.x), 0, 0)
+        return (point, list)
+    }
+
     // overwrite the DCMView method:
     @objc(addROI:)
     private dynamic func addROI(_ note: Notification) {
@@ -836,22 +925,7 @@ public class OrthogonalMPRView: DCMView {
         if !objIsEqualTo(self, sender) { // && ![self isEqualTo:[controller xReslicedView]] && ![self isEqualTo:[controller yReslicedView]])
             let controller = _controller
             if (objIsEqualTo(controller?.xReslicedView(), sender) || objIsEqualTo(controller?.yReslicedView(), sender)) && objIsEqualTo(controller?.originalView(), self) {
-                if addedROI?.type == .t2DPoint {
-                    let originalView = controller?.originalView()
-                    let new2DPointROI: ROI = ROI(type: .t2DPoint, Float(originalView?.pixelSpacingX ?? 0), Float(originalView?.pixelSpacingY ?? 0), NSMakePoint(originalView?.origin.x ?? 0, originalView?.origin.y ?? 0))
-
-                    var irect = NSZeroRect
-                    if objIsEqualTo(controller?.xReslicedView(), sender) {
-                        irect.origin.x = CGFloat((addedROI!.points.object(at: 0) as! MyPoint).x)
-                        irect.origin.y = CGFloat(controller?.originalView()?.crossPositionY() ?? 0)
-                    } else {
-                        irect.origin.x = CGFloat(controller?.originalView()?.crossPositionX() ?? 0)
-                        irect.origin.y = CGFloat((addedROI!.points.object(at: 0) as! MyPoint).x)
-                    }
-                    irect.size.width = 0
-                    irect.size.height = 0
-                    new2DPointROI.rect = irect
-
+                if let addedROI, let (new2DPointROI, slice) = pointOnOriginalView(of: addedROI, inX: objIsEqualTo(controller?.xReslicedView(), sender)) {
                     controller?.originalView()?.roiSet(new2DPointROI)
 
                     for loopItem in self.horos_curRoiList ?? NSMutableArray() {
@@ -870,11 +944,13 @@ public class OrthogonalMPRView: DCMView {
                         existsAlready = false
                         finalName = roiName + String(format: "%d", counter)
                         counter += 1
+                        // On the slices of the series the window leaves out too.
+                        let lists = controller?.roiListsOfSeries ?? controller?.originalView()?.dcmRoiList
                         var i = 0
-                        while i < (controller?.originalView()?.dcmRoiList?.count ?? 0) {
+                        while i < (lists?.count ?? 0) {
                             var x = 0
-                            while x < ((controller?.originalView()?.dcmRoiList?.object(at: i) as? NSArray)?.count ?? 0) {
-                                if (((controller?.originalView()?.dcmRoiList?.object(at: i) as? NSArray)?.object(at: x) as? ROI)?.name) == finalName {
+                            while x < ((lists?.object(at: i) as? NSArray)?.count ?? 0) {
+                                if (((lists?.object(at: i) as? NSArray)?.object(at: x) as? ROI)?.name) == finalName {
                                     existsAlready = true
                                 }
                                 x += 1
@@ -882,20 +958,11 @@ public class OrthogonalMPRView: DCMView {
                             i += 1
                         }
                     } while existsAlready
-                    addedROI?.name = finalName
+                    addedROI.name = finalName
                     new2DPointROI.name = finalName
 
                     // add the 2D Point ROI to the ROI list
-                    // The former expression mixed a long and a float: the count
-                    // went through a float, as here.
-                    let pointY = (addedROI!.points.object(at: 0) as! MyPoint).y
-                    var slice: Int = cLong(((controller?.sign() ?? 0) > 0) ? Float((controller?.originalView()?.dcmPixList?.count ?? 0) - 1) - pointY : pointY)
-
-                    let roiCount = controller?.originalView()?.dcmRoiList?.count ?? 0
-                    if slice < 0 { slice = 0 }
-                    if slice >= roiCount { slice = roiCount - 1 }
-
-                    ((controller?.originalView()?.dcmRoiList as NSArray?)?.object(at: slice) as? NSMutableArray)?.add(new2DPointROI)
+                    slice.add(new2DPointROI)
                 }
                 controller?.loadROIonReslicedViews(cLong(controller?.originalView()?.crossPositionX() ?? 0), cLong(controller?.originalView()?.crossPositionY() ?? 0))
             }
@@ -911,68 +978,48 @@ public class OrthogonalMPRView: DCMView {
 
         let controller = _controller
         if ((note?.userInfo as NSDictionary?)?.value(forKey: "action") as? String) == "mouseUp" && self.window?.firstResponder === self {
-            if roi?.parent != nil {
+            if let roi, roi.parent != nil {
                 var reslicedview: Int32 = 0
 
                 // the ROI has a parent. Thus it is on a resliced view. Which one?
                 NSLog("roi is 2D Point and has parent")
-                var irect = NSZeroRect
                 if controller?.xReslicedView()?.curRoiList?.contains(roi as Any) == true {
                     reslicedview = 1
 
                     NSLog("this Point belongs to xReslicedView")
-                    irect.origin.x = CGFloat((roi!.points.object(at: 0) as! MyPoint).x)
-                    irect.origin.y = CGFloat(controller?.originalView()?.crossPositionY() ?? 0)
                 } else if controller?.yReslicedView()?.curRoiList?.contains(roi as Any) == true {
                     reslicedview = 2
 
                     NSLog("this Point belongs to yReslicedView")
-                    irect.origin.x = CGFloat(controller?.originalView()?.crossPositionX() ?? 0)
-                    irect.origin.y = CGFloat((roi!.points.object(at: 0) as! MyPoint).x)
                 } else {
                     NSLog("nobody contains this Point")
                     return
                 }
 
-                let originalView = controller?.originalView()
-                let new2DPointROI: ROI = ROI(type: .t2DPoint, Float(originalView?.pixelSpacingX ?? 0), Float(originalView?.pixelSpacingY ?? 0), NSMakePoint(originalView?.origin.x ?? 0, originalView?.origin.y ?? 0))
+                guard let (new2DPointROI, slice) = pointOnOriginalView(of: roi, inX: reslicedview == 1) else { return }
 
                 // remove the parent ROI on original view. (will be replaced by the new one)
                 var i = 0
                 while i < (controller?.originalView()?.dcmRoiList?.count ?? 0) {
                     let list = controller?.originalView()?.dcmRoiList?.object(at: i) as? NSMutableArray
-                    if let parentROI = roi?.parent, list?.contains(parentROI) == true {
+                    if let parentROI = roi.parent, list?.contains(parentROI) == true {
                         NSLog("Point removed in originalView")
                         list?.remove(parentROI)
                     }
                     i += 1
                 }
 
-                // create the new ROI
-                irect.size.width = 0
-                irect.size.height = 0
-                new2DPointROI.rect = irect
                 controller?.originalView()?.roiSet(new2DPointROI)
 
                 // copy the name
-                new2DPointROI.name = roi?.name
+                new2DPointROI.name = roi.name
 
                 // add the 2D Point ROI to the ROI list
-                // The former expression mixed a long and a float, as in -addROI:.
-                let pointY = (roi!.points.object(at: 0) as! MyPoint).y
-                var slice: Int = cLong(((controller?.sign() ?? 0) > 0) ? Float((controller?.originalView()?.dcmPixList?.count ?? 0) - 1) - pointY : pointY)
-
-                let roiCount = controller?.originalView()?.dcmRoiList?.count ?? 0
-                if slice < 0 { slice = 0 }
-                if slice >= roiCount { slice = roiCount - 1 }
-
-                NSLog("slice : %d", Int32(truncatingIfNeeded: slice))
-
-                ((controller?.originalView()?.dcmRoiList as NSArray?)?.object(at: slice) as? NSMutableArray)?.add(new2DPointROI)
+                slice.add(new2DPointROI)
                 controller?.originalView()?.needsDisplay = true
 
                 // This is my new father
-                roi?.parent = new2DPointROI
+                roi.parent = new2DPointROI
 
                 switch reslicedview {
                 case 2: controller?.loadROIonXReslicedView(cLong(controller?.originalView()?.crossPositionY() ?? 0))
@@ -1211,17 +1258,21 @@ public class OrthogonalMPRView: DCMView {
 
             NotificationCenter.default.post(name: NSNotification.Name.OsirixChangeWLWW, object: self.curDCM, userInfo: nil)
 
-            // The window of the series, in the image's values.
+            // The window of the series, in the image's values. The PET-CT and endoscopy windows have no place of their own
+            // for that of images inverted, normalized or made colour, which is none for the images of the files.
             HorosObjCException.logged("-[OrthogonalMPRView mouseDraggedWindowLevel:]") {
+                if ViewerImageViews.derivedWindows(in: self.windowController()) == nil,
+                   self.controller()?.firtsDCMPixInOriginalDCMPixList()?.hasOtherValues == true { return }
                 let factor: Float
                 if (self.curDCM?.suvConverted ?? false) == false {
                     factor = 1
                 } else if self.is2DViewer() == true {
-                    factor = messages(self.windowController())?.factorPET2SUV() ?? 0
+                    factor = self.windowSUVFactor()
                 } else {
                     return
                 }
-                ImagePresentationStore(series: self.seriesObj(), image: nil)
+                ImagePresentationStore(series: self.seriesObj(), image: nil,
+                                       derivedWindows: ViewerImageViews.derivedWindows(in: self.windowController()))
                     .storeWindow(width: self.windowLevelState.width / factor,
                                  storedLevel: self.curDCM?.storedWindowLevel(forCalibratedLevel: self.windowLevelState.level / factor) ?? 0,
                                  image: .untouched)

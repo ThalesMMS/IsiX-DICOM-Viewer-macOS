@@ -49,6 +49,13 @@ enum AutoQueryRestoration {
         // Wait until first-use setup has opened a database for that fetch.
         guard !DatabaseFirstUse.hasPendingChoice, database?.managedObjectContext != nil else { return }
 
+        // Asked before the preferences: nothing is retrieved in protected mode, and
+        // what they say waits, unchanged, for the next normal start.
+        guard !ProtectedMode.isActive else {
+            ProtectedMode.skip("Auto-Query")
+            return
+        }
+
         if defaults[NetworkPreferences.restartsAutoQueryAndRetrieve]
             && NetworkPreferences.holdsValue(NetworkPreferences.autoQueryInstances, in: defaults) {
             guard QueryController.currentAuto() == nil else { return }
@@ -60,7 +67,8 @@ enum AutoQueryRestoration {
             restarting?.showWindow(sender)
             // The controller keeps itself: +currentAutoQueryController answers it.
             if let controller = QueryController(autoQuery: true) { _ = Unmanaged.passRetained(controller) }
-            QueryController.currentAuto()?.switchAutoRetrieving(sender)
+            // Every instance with an interval asks its nodes now, whichever is shown.
+            QueryController.currentAuto()?.refreshAutoQR(sender)
             Thread.sleep(forTimeInterval: 0.5)
             restarting?.close()
         } else {

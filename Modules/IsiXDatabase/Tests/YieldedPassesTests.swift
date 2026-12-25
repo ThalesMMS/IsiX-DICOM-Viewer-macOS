@@ -47,4 +47,32 @@ import Testing
         passes.askAgain("a.sql")
         #expect(!passes.isWaiting("a.sql"))
     }
+
+    @Test func aPassGivesWayForAMinuteAtMost() {
+        var passes = YieldedPasses()
+        var gaveWay: [Bool] = []
+        for now in [1000.0, 1000.25, 1059.75, 1060, 1060.25, 1120, 1120.25] {
+            gaveWay.append(passes.mayYield("a.sql", at: now))
+        }
+        // The one that runs ends the wait: the next begins another, and each
+        // wait has one pass that runs.
+        #expect(gaveWay == [true, true, true, false, true, true, false])
+    }
+
+    @Test func aPassThatRunsEndsTheWait() {
+        var passes = YieldedPasses()
+        let first = passes.mayYield("a.sql", at: 1000)
+        passes.ran("a.sql")
+        // Another load, long after: it counts from its own beginning.
+        let second = passes.mayYield("a.sql", at: 5000)
+        let third = passes.mayYield("a.sql", at: 5059)
+        #expect(first && second && third)
+    }
+
+    @Test func eachDatabaseHasItsOwnMinute() {
+        var passes = YieldedPasses()
+        let a = passes.mayYield("a.sql", at: 1000), b = passes.mayYield("b.sql", at: 1050)
+        let laterA = passes.mayYield("a.sql", at: 1061), laterB = passes.mayYield("b.sql", at: 1061)
+        #expect(a && b && !laterA && laterB)
+    }
 }

@@ -46,14 +46,20 @@ NS_ASSUME_NONNULL_BEGIN
 /// the association fails where they would be added, with DCMTK's
 /// ASC_BADPRESENTATIONCONTEXTID.
 @property BOOL presentationContextsRefused;
-/// The E_TransferSyntax the presentation contexts prefer.
-@property NSInteger preferredTransferSyntax;
+/// The UID of the transfer syntax the presentation contexts prefer; Explicit VR
+/// Little Endian unless set.
+@property (copy) NSString *preferredTransferSyntax;
 /// How a C-GET proposes the storage classes it receives its sub-operations
 /// on: 0, with an SCP/SCU Role Selection item naming this end the SCP (SCU 0,
 /// SCP 1), as the standard asks; 1, with an item naming both roles (SCU 1,
 /// SCP 1); 2, with no item, which leaves the default roles. 0 unless set;
 /// other services do not read it.
 @property NSInteger getStorageRoles;
+/// Whether a C-GET proposes the classes videos are stored in and no other, with
+/// a context for each video transfer syntax. NO unless set: the storage classes,
+/// with all the video syntaxes in one context of each class, of which the peer
+/// takes one before it knows what it is asked for.
+@property BOOL getsVideosAlone;
 @property int acseTimeout;
 @property int dimseTimeout;
 /// When positive, the time allowed to connect, in place of acseTimeout.
@@ -159,6 +165,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// accepted, whatever role it answered for them; 0 for another service and
 /// before the association. With none, no sub-operation can arrive.
 @property (readonly) NSUInteger acceptedGetStorageContextCount;
+/// Whether the peer accepted one of those in the transfer syntax of a video.
+@property (readonly) BOOL acceptsVideosOfGet;
 - (BOOL)acceptsAbstractSyntax:(NSString *)abstractSyntax NS_SWIFT_NAME(acceptsAbstractSyntax(_:));
 /// The identifier of a presentation context the peer accepted for
 /// `abstractSyntax`, in `transferSyntax` when given; 0 when there is none.
@@ -173,16 +181,19 @@ NS_ASSUME_NONNULL_BEGIN
 /// C-ECHO.
 - (nullable NSError *)echoWithStatus:(uint16_t *)status NS_SWIFT_NAME(echo(withStatus:));
 
-/// C-FIND in the Study Root model; `response` receives a copy of each match.
+/// C-FIND in the Study Root model; `response` receives a copy of each match
+/// and answers whether the search goes on. After a NO the peer is sent one
+/// C-CANCEL and the matches that still arrive are let go: the search ends with
+/// the peer's final response, 0xFE00 when it honoured the C-CANCEL.
 - (IsiXDCMTKFindResult *)findWithIdentifier:(IsiXDCMTKDataset *)identifier
-                                   response:(NS_NOESCAPE void (^)(IsiXDCMTKDataset *match))response
+                                   response:(NS_NOESCAPE BOOL (^)(IsiXDCMTKDataset *match))response
     NS_SWIFT_NAME(find(withIdentifier:response:));
 
 /// C-FIND in the information model `abstractSyntax` (Study Root, or the
-/// Modality Worklist); `response` receives a copy of each match.
+/// Modality Worklist); `response` as in -findWithIdentifier:response:.
 - (IsiXDCMTKFindResult *)findWithIdentifier:(IsiXDCMTKDataset *)identifier
                              abstractSyntax:(NSString *)abstractSyntax
-                                   response:(NS_NOESCAPE void (^)(IsiXDCMTKDataset *match))response
+                                   response:(NS_NOESCAPE BOOL (^)(IsiXDCMTKDataset *match))response
     NS_SWIFT_NAME(find(withIdentifier:abstractSyntax:response:));
 
 /// C-MOVE in the Study Root model to `destination`, or to this end's title.
@@ -192,6 +203,18 @@ NS_ASSUME_NONNULL_BEGIN
                                     destination:(nullable NSString *)destination
                                        progress:(NS_NOESCAPE void (^)(BOOL counted, NSUInteger accounted, NSUInteger finished))progress
     NS_SWIFT_NAME(move(withIdentifier:destination:progress:));
+
+/// The same, telling an active retrieve from an idle peer in the gaps between
+/// responses: `arrivals` changes while instances reach this end, and is nil when
+/// they go to another node. The DIMSE timeout without a response or an arrival
+/// ends the C-MOVE; `unseenTimeout` stands for it, when longer, until the first
+/// of either, and throughout without `arrivals`.
+- (IsiXDCMTKRetrieveResult *)moveWithIdentifier:(IsiXDCMTKDataset *)identifier
+                                    destination:(nullable NSString *)destination
+                                       arrivals:(nullable NS_NOESCAPE NSUInteger (^)(void))arrivals
+                                  unseenTimeout:(int)unseenTimeout
+                                       progress:(NS_NOESCAPE void (^)(BOOL counted, NSUInteger accounted, NSUInteger finished))progress
+    NS_SWIFT_NAME(move(withIdentifier:destination:arrivals:unseenTimeout:progress:));
 
 /// C-GET in the Study Root model, its C-STORE sub-operations on this
 /// association, stored as the listener stores what it receives, in the

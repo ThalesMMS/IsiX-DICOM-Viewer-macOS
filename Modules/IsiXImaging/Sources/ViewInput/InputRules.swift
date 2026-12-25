@@ -313,8 +313,19 @@ public enum ViewInput {
 /// movie and its slab.
 public enum WheelSteps {
 
-    /// The image index after adding a wheel change, and the increment the
-    /// synchronized viewers are sent. Ordinary steps truncate toward zero; the
+    /// A wheel event's deltas with the axes as the user turned the wheel.
+    /// While Shift is held the system delivers the turn of a wheel with clicks
+    /// as a horizontal scroll, and no vertical one; the gestures with Shift
+    /// are looked for in the vertical one. A trackpad's scroll, in points
+    /// (`precise`), keeps its axes. A wheel tilted sideways with Shift held
+    /// sends the same event as one turned, and is taken for it.
+    public static func turned(deltaX: Float, deltaY: Float, precise: Bool, shift: Bool) -> (x: Float, y: Float) {
+        if precise || !shift || deltaY != 0 || deltaX == 0 { return (deltaX, deltaY) }
+        return (0, deltaX)
+    }
+
+    /// The image index after adding a wheel change, and the images it was
+    /// moved by, before the ends of the series are looked at. Ordinary steps truncate toward zero; the
     /// index is clamped to the 32-bit range before it is converted, so a large
     /// event cannot wrap it to the other end of the series, while a series of
     /// more than 32767 images is stepped through whole. A change that is not

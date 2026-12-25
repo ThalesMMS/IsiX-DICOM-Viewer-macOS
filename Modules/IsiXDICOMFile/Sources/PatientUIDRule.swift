@@ -108,6 +108,77 @@ public enum PatientUIDRule {
         return birthDate(inUID: studyUID) ?? stored()
     }
 
+    /// A patient as a file or a study of the database names them.
+    public struct Patient: Equatable, Sendable {
+        public var name: String?, patientID: String?
+        /// YYYYMMDD.
+        public var birthDate: String?
+
+        public init(name: String?, patientID: String?, birthDate: String?) {
+            self.name = name
+            self.patientID = patientID
+            self.birthDate = birthDate
+        }
+
+        /// The identifier the import gives a file that says this: a file
+        /// without a name is of the patient "No name", and one whose date
+        /// cannot be read has none.
+        func uid(settings: ImportSettings) -> String {
+            func stated(_ text: String?) -> String? { text.flatMap { $0.isEmpty ? nil : $0 } }
+            let day = birthDate.flatMap { DICOMCalendarDate.date(with: $0, calendarFormat: "%Y%m%d") }
+                .flatMap { DICOMCalendarDate.string(from: $0, calendarFormat: "%Y%m%d") }
+            return PatientUIDRule.uid(name: (stated(name) ?? "No name") as NSString, patientID: stated(patientID), birthDate: day, settings: settings)
+        }
+
+        /// Whether both name one patient by the name, the ID and the day of
+        /// birth together, whichever of them the preferences leave out of the
+        /// identifier. Capitals and what the import cleans do not tell.
+        public func isSame(as other: Patient) -> Bool {
+            let everyPart = ImportSettings()
+            return uid(settings: everyPart) == other.uid(settings: everyPart)
+        }
+    }
+
+    /// The patient a document the application makes from a file of a study is
+    /// to say in place of the file's, nil when it says what the file does.
+    ///
+    /// The import files a document by its patient identifier. That of the file
+    /// is the study's, and the file has the name as it was written, with its
+    /// components. After patients were unified, or studies merged, in the
+    /// database alone, the files keep the patient they had: a document that
+    /// repeated it would be filed apart from its study. It takes the name and
+    /// the ID of the study's record, and the day of birth the study's patient
+    /// identifier keeps. A study identified under other preferences, which
+    /// neither the file nor the record match, keeps the file's patient while
+    /// both say the same.
+    ///
+    /// - Parameters:
+    ///   - file: what the file says, its text decoded.
+    ///   - study: what the study's record says.
+    ///   - studyUID: the study's patient identifier.
+    public static func documentPatient(inFile file: Patient, ofStudy study: Patient, studyUID: String?, settings: ImportSettings) -> Patient? {
+        // As the import compares them (IsiXDatabase's ImportMatching).
+        func same(_ one: String, _ other: String) -> Bool {
+            (one as NSString).compare(other, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) == .orderedSame
+        }
+        let ownUID = file.uid(settings: settings)
+        guard let studyUID, !studyUID.isEmpty, !same(ownUID, studyUID) else { return nil }
+        var patient = study
+        if settings.usePatientBirthDateForUID { patient.birthDate = birthDate(inUID: studyUID) }
+        return !same(patient.uid(settings: settings), studyUID) && same(study.uid(settings: settings), ownUID) ? nil : patient
+    }
+
+    /// The patient the files of a study are to say once a merge writes them,
+    /// nil when it is the one `file` says. As `documentPatient`, and also when
+    /// what the record says otherwise is a part the preferences leave out of
+    /// the identifier, which files a document in its study all the same.
+    public static func mergedPatient(inFile file: Patient, ofStudy study: Patient, studyUID: String?, settings: ImportSettings) -> Patient? {
+        if let patient = documentPatient(inFile: file, ofStudy: study, studyUID: studyUID, settings: settings) { return patient }
+        var patient = study
+        patient.birthDate = birthDate(inUID: studyUID) ?? study.birthDate
+        return file.isSame(as: patient) ? nil : patient
+    }
+
     private static func isCalendarDay(_ text: Substring) -> Bool {
         text.utf8.count == 8 && text.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
     }

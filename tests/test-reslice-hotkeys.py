@@ -116,21 +116,23 @@ int main() { @autoreleasepool {
     // The production methods need defaults' objectForKey:/setObject:forKey: only.
     NSMutableDictionary *defaultValues=[NSMutableDictionary dictionary];
 DEFAULTS
-    check(SetKeyImageAction==52 && ResliceAxialHotKeyAction==53 && ResliceSagittalHotKeyAction==55);
+    check(SetKeyImageAction==52 && ResliceAxialHotKeyAction==53 && ResliceSagittalHotKeyAction==55 && CobbAngleHotKeyAction==56);
     check(![[defaultValues objectForKey:@"HOTKEYS"] objectForKey:@""]);
     check([[[defaultValues objectForKey:@"HOTKEYS"] objectForKey:@"l"] intValue]==LengthHotKeyAction);
     [storage addEntriesFromDictionary:defaultValues];
     Pane *p=newPane(); [p mainViewDidLoad];
-    check([p actions].count==56);
-    for(int i=53;i<56;i++) check(![[p actions][i] objectForKey:@"key"]);
+    check([p actions].count==57);
+    for(int i=53;i<57;i++) check(![[p actions][i] objectForKey:@"key"]);
     check([[[p actions][53] objectForKey:@"action"] isEqual:@"Reslice Axial"]);
+    check([[[p actions][CobbAngleHotKeyAction] objectForKey:@"action"] isEqual:@"Cobb's Angle Tool"]);
     NSArrayController *controller=[[objc_getClass("HotKeyArrayController") alloc] initWithContent:[p actions]];
     [p setValue:controller forKey:@"arrayController"];
-    NSArray *keys=@[@"f",@"g",@"j"];
-    for(int i=0;i<3;i++) { [controller setSelectionIndex:53+i]; [p setKey:keys[i]]; }
+    // Three planes, then the Cobb's Angle tool: none has a key until the user gives one.
+    NSArray *keys=@[@"f",@"g",@"j",@"k"];
+    for(int i=0;i<4;i++) { [controller setSelectionIndex:53+i]; [p setKey:keys[i]]; }
     [p shouldUnselect];
     Pane *reloaded=newPane(); [reloaded mainViewDidLoad];
-    for(int i=0;i<3;i++) check([[[reloaded actions][53+i] objectForKey:@"key"] isEqual:keys[i]]);
+    for(int i=0;i<4;i++) check([[[reloaded actions][53+i] objectForKey:@"key"] isEqual:keys[i]]);
     // Existing assignments remain intact; conflicts and removal use the real pane.
     check([[[storage objectForKey:@"HOTKEYS"] objectForKey:@"l"] intValue]==LengthHotKeyAction);
     [controller setSelectionIndex:53]; [p setKey:@"l"]; [p shouldUnselect];
@@ -209,7 +211,7 @@ with tempfile.TemporaryDirectory(prefix='horos-reslice-hotkeys-') as folder:
     imaging = isix_modules.module_flags('IsiXImaging', p / 'modules', ['-target', 'arm64-apple-macos26.0'])
     # The pane loads its nib through instantiatePaneNib, beside the panes' folders.
     library = object_probe.swift_dylib([pane, pane.parent / 'HotKeyArrayController.swift', p / 'dispatch.swift',
-                                        source_path('MainActorCallbacks'),
+                                        source_path('MainActorCallbacks'), source_path('KeyboardLayoutKeys'),
                                         pane.parent.parent / 'PaneCatalogTranslation.swift'], [],
                                        p / 'libHotKeysPane.dylib',
                                        bridging_header=bridging, frameworks=('Cocoa', 'PreferencePanes'),

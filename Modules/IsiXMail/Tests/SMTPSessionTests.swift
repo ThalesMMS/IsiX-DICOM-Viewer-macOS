@@ -52,6 +52,75 @@ struct SMTPSessionTests {
         #expect(s.succeeded)
     }
 
+    @Test func aGreetingOfSeveralLinesIsAnsweredOnce() throws {
+        let greeting = ["220-host ESMTP", "220-We do not authorize", "220 and/or bulk"]
+        var plain = session()
+        #expect(try run(&plain, greeting) == [.send("HELO client.local")])
+        var tls = session(.required)
+        #expect(try run(&tls, greeting) == [.send("EHLO client.local")])
+        #expect(try run(&tls, ["250-server", "250 STARTTLS"]) == [.send("STARTTLS")])
+        #expect(try run(&tls, ["220-go", "220 ahead"]) == [.startTLS, .send("EHLO client.local")])
+    }
+
+    @Test func aReplyOfSeveralLinesCountsOnce() throws {
+        var s = session(credentials: SMTPSession.Credentials(username: "tim", password: "secret"))
+        _ = try run(&s, ["220 ready", "250 AUTH PLAIN"])
+        #expect(try run(&s, ["235-2.7.0", "235 accepted"]) == [.send("MAIL FROM: <sender@example.test>")])
+        #expect(try run(&s, ["250-sender", "250 ok"]) == [.send("RCPT TO: <a@example.test>"), .send("RCPT TO: <b@example.test>")])
+        // Two lines about the first recipient say nothing of the second.
+        #expect(try run(&s, ["250-ok", "250 ok"]) == [])
+        #expect(try run(&s, ["250-ok", "250 ok"]) == [.send("DATA")])
+        #expect(try s.receive("354-go") == [])
+        #expect(try sent(s.receive("354 on")).last == ".")
+        #expect(try s.receive("250-queued") == [])
+        #expect(!s.succeeded)
+        #expect(try s.receive("250 as 1") == [.send("QUIT")])
+        #expect(s.succeeded)
+        #expect(try run(&s, ["221-bye", "221 now"]) == [.close])
+    }
+
+    @Test func nothingIsDeliveredBeforeTheMessageIsSent() throws {
+        let one = SMTPMessage(sender: SMTPAddress(email: "s@example.test"), recipients: [SMTPAddress(email: "r@example.test")],
+                              subject: "s", body: "b")
+        var s = SMTPSession(tlsMode: .none, credentials: nil, hostname: "client.local", message: one)
+        #expect(try run(&s, ["220 ok", "250 h", "250-sender", "250 ok", "250 rcpt ok"]).last == .send("DATA"))
+        #expect(!s.succeeded)
+        // An acceptance with no message sent is no acceptance.
+        #expect(throws: SMTPError.unexpectedReply(status: .data, code: 250)) { try s.receive("250 queued") }
+        #expect(!s.succeeded)
+    }
+
+    @Test func aRecipientTheServerForwardsToIsAccepted() throws {
+        var s = session()
+        #expect(try run(&s, ["220 ready", "250 hello", "250 sender ok", "251 User not local; will forward", "252 Cannot verify"]).last == .send("DATA"))
+    }
+
+    @Test func loginAnswersTheUserThenThePasswordWhateverTheServerAsks() throws {
+        func base64(_ string: String) -> String { Data(string.utf8).base64EncodedString() }
+        let challenges = [("334 " + base64("username:"), "334 " + base64("password:")), ("334 " + base64("User Name"), "334 " + base64("Pass")),
+                          ("334 ", "334"), ("334 not base64", "334 " + base64("Username:"))]
+        for (first, second) in challenges {
+            var s = session(credentials: SMTPSession.Credentials(username: "tim", password: "secret"))
+            #expect(try run(&s, ["220 ready", "250 AUTH LOGIN"]).last == .send("AUTH LOGIN"))
+            #expect(try s.receive(first) == [.send(base64("tim"))])
+            #expect(try s.receive(second) == [.send(base64("secret"))])
+            var third = s
+            #expect(throws: SMTPError.unexpectedReply(status: .auth, code: 334)) { try third.receive(first) }
+            #expect(try s.receive("235 ok") == [.send("MAIL FROM: <sender@example.test>")])
+        }
+    }
+
+    @Test func anErrorOfSeveralLinesKeepsAllItsText() throws {
+        var s = session()
+        _ = try run(&s, ["220 ready", "250 hello", "250 sender ok"])
+        #expect(try s.receive("550-5.7.1 Not from this address.") == [])
+        #expect(throws: SMTPError.serverError(code: 550, message: "5.7.1 Not from this address. See the policy.")) {
+            try s.receive("550 See the policy.")
+        }
+        #expect(PortalMailFailure.smtp(.serverError(code: 550, message: "5.7.1 Not from this address. See the policy.")).logText
+                == "Error 550: 5.7.1 Not from this address. See the policy.")
+    }
+
     @Test func startTLSIsUsedWhenOffered() throws {
         var s = session(.required)
         #expect(try s.receive("220 ready") == [.send("EHLO client.local")])
@@ -80,6 +149,23 @@ struct SMTPSessionTests {
         var plain = session()
         #expect(throws: SMTPError.stalledWithoutTLS) { try plain.serverStayedSilent() }
         #expect(SMTPError.stalledWithoutTLS.reason == "Connection stalled, probably wants TLS handshake, user said no TLS")
+    }
+
+    @Test func silenceMeansTLSOnlyWhereTheServerMayAwaitIt() {
+        let timeouts = SMTPTimeouts()
+        for port in [25, 587] {
+            #expect(!timeouts.mayAwaitTLS(onPort: port))
+            for mode in [SMTPTLSMode.none, .ifPossible, .required] {
+                #expect(timeouts.greeting(onPort: port, tlsMode: mode) == 30)
+            }
+        }
+        for port in [465, 2525] {
+            #expect(timeouts.mayAwaitTLS(onPort: port))
+            #expect(timeouts.greeting(onPort: port, tlsMode: .none) == 30)
+            #expect(timeouts.greeting(onPort: port, tlsMode: .ifPossible) == 1)
+            #expect(timeouts.greeting(onPort: port, tlsMode: .required) == 1)
+        }
+        #expect(timeouts.reply == 60 && timeouts.acceptance == 300)
     }
 
     @Test func authenticationPrefersCRAMMD5ThenPLAINThenLOGIN() throws {
@@ -172,6 +258,53 @@ struct SMTPSessionTests {
         #expect(bare.suffix(2) == ["", "."])
     }
 
+    @Test func theDateIsWrittenAsRFC5322AsksInAnyTimeZone() throws {
+        // 1 February 2026, 02:03:04 UTC.
+        let date = Date(timeIntervalSince1970: 1_769_911_384)
+        for (offset, text) in [(0, "Sun, 01 Feb 2026 02:03:04 +0000"), (-3 * 3600, "Sat, 31 Jan 2026 23:03:04 -0300"),
+                               (5 * 3600 + 1800, "Sun, 01 Feb 2026 07:33:04 +0530")] {
+            let zone = try #require(TimeZone(secondsFromGMT: offset))
+            #expect(SMTPMessage.dateText(date, timeZone: zone) == text)
+        }
+    }
+
+    private func fields(_ name: String, in message: SMTPMessage) throws -> [String] {
+        try message.dataLines().prefix { !$0.isEmpty }.filter { $0.lowercased().hasPrefix(name.lowercased() + ":") }
+    }
+
+    @Test func theMessageCarriesItsDateAndIdentifier() throws {
+        let date = Date(timeIntervalSince1970: 1_769_911_384)
+        var m = SMTPMessage(sender: SMTPAddress(email: "sender@example.test"), recipients: [SMTPAddress(email: "a@example.test")],
+                            subject: "s", body: "b", date: date, identifier: "0123")
+        #expect(try fields("Date", in: m) == ["Date: " + SMTPMessage.dateText(date)])
+        #expect(try fields("Message-ID", in: m) == ["Message-ID: <0123@example.test>"])
+        // The caller's own are kept, however their names are written, and are the only ones.
+        m.headers = [.field(name: "DATE", value: "Sun, 01 Feb 2026 00:00:00 +0000"), .field(name: "Message-Id", value: "<own@example.test>")]
+        #expect(try fields("Date", in: m) == ["DATE: Sun, 01 Feb 2026 00:00:00 +0000"])
+        #expect(try fields("Message-ID", in: m) == ["Message-Id: <own@example.test>"])
+        // No domain, or one that would break the identifier.
+        for email in ["portal", "portal@", "portal@exa mple.test", "portal@exämple.test"] {
+            m.sender = SMTPAddress(email: email)
+            #expect(m.messageID == "<0123@localhost>")
+        }
+    }
+
+    @Test func aPortalMessageKeepsItsIdentifierOnEveryPortAndSharesItWithNoOther() throws {
+        let mail = PortalMail(body: "b", subject: "s", sender: "Portal <portal@example.test>", recipients: "a@example.test")
+        func session() throws -> SMTPSession {
+            try PortalMailServer(host: "h", tlsMode: .none).session(sending: mail, password: nil, hostname: "client.local").get()
+        }
+        func identifiers(_ session: SMTPSession) throws -> [String] {
+            var s = session
+            return sent(try run(&s, ["220 ready", "250 hello", "250 ok", "250 ok", "354 go on"])).filter { $0.hasPrefix("Message-ID: ") }
+        }
+        // A delivery starts each port from the same session.
+        let first = try session(), second = try session()
+        #expect(try identifiers(first).count == 1)
+        #expect(try identifiers(first) == identifiers(first))
+        #expect(try identifiers(first) != identifiers(second))
+    }
+
     @Test func addressesSplitAsBefore() throws {
         #expect(try SMTPAddress.split("Name <a@b.c>") == SMTPAddress(email: "a@b.c", name: "Name"))
         #expect(try SMTPAddress.split("<a@b.c>") == SMTPAddress(email: "a@b.c", name: ""))
@@ -181,6 +314,31 @@ struct SMTPSessionTests {
         #expect(throws: SMTPError.invalidAddress) { try SMTPAddress.split(">a@b.c<") }
         #expect(try SMTPAddress.recipients("a@b.c, , <>, B <d@e.f>") == [SMTPAddress(email: "a@b.c"), SMTPAddress(email: "d@e.f", name: "B")])
         #expect(throws: SMTPError.emptyDestination) { try SMTPAddress.recipients(" , <>") }
+    }
+
+    /// An address that ends its RCPT TO and goes on with a message of its own.
+    private let injection = "x <<a@b.test>\r\nRCPT TO:<victim@out.test>\r\nDATA\r\nSubject: result\r\n\r\ntext\r\n.\r\nVRFY <x>"
+
+    @Test func anAddressWithAControlCharacterIsRefused() throws {
+        for address in [injection, "a@b.c\r\nBcc: d@e.f", "a@b.c\rx", "a@b.c\nx", "a\0@b.c", "a\t@b.c", "a\u{7F}@b.c", "a\u{85}@b.c", "a\u{9B}@b.c",
+                        "a\u{2028}@b.c", "a\u{2029}@b.c", "Na\r\nme <a@b.c>", "Na\u{2028}me <a@b.c>", "Name <a@b.c\r\nx>"] {
+            #expect(throws: SMTPError.invalidAddress, "\(address.debugDescription)") { try SMTPAddress.split(address) }
+            #expect(throws: SMTPError.invalidAddress, "\(address.debugDescription)") { try SMTPAddress.recipients("ok@b.c, " + address) }
+        }
+        // Around an address they were left out, and still are.
+        #expect(try SMTPAddress.split(" \r\na@b.c\n") == SMTPAddress(email: "a@b.c"))
+        #expect(try SMTPAddress.recipients("a@b.c,\r\n José 山田 <d@e.f>\r\n") == [SMTPAddress(email: "a@b.c"), SMTPAddress(email: "d@e.f", name: "José 山田")])
+    }
+
+    @Test func noCommandNamesAnAddressWithALineBreak() throws {
+        let safe = SMTPAddress(email: "a@example.test"), unsafe = SMTPAddress(email: "a@b.test>\r\nRCPT TO:<victim@out.test")
+        for (sender, recipients) in [(unsafe, [safe]), (safe, [safe, unsafe])] {
+            let message = SMTPMessage(sender: sender, recipients: recipients, subject: "s", body: "b")
+            var s = SMTPSession(tlsMode: .none, credentials: nil, hostname: "client.local", message: message)
+            #expect(try s.receive("220 ready") == [.send("HELO client.local")])
+            #expect(throws: SMTPError.invalidAddress) { try s.receive("250 hello") }
+            #expect(throws: SMTPError.invalidAddress) { try message.dataLines() }
+        }
     }
 
     @Test func replyLinesAndTheLineBuffer() throws {

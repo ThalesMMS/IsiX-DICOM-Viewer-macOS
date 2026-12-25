@@ -17,6 +17,14 @@
 import AppKit
 import ObjectiveC
 
+/// Optional read-only brush access. A separate protocol keeps the existing
+/// viewer backend independent of the host's ability to copy brush pixels.
+@_spi(IsiXHost)
+@MainActor
+public protocol IsiXBrushMaskBackend: AnyObject {
+    func brushMask(of id: IsiXROIID) throws -> IsiXROIMask
+}
+
 /// One viewer, as the host implements it.
 @_spi(IsiXHost)
 @MainActor

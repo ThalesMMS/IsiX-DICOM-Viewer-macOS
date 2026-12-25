@@ -11,9 +11,18 @@
 import AppKit
 
 extension ViewerController {
+    // Protect publication of the reference, never the processing operation
+    // itself. Its owner may be waiting on the condition on another thread.
+    private nonisolated static let processorsLockAccess = NSLock()
+
     nonisolated var horos_processorsLock: NSConditionLock? {
-        get { _processorsLock }
-        set { _processorsLock = newValue }
+        get { Self.processorsLockAccess.withLock { _processorsLock } }
+        set {
+            var previous = newValue
+            Self.processorsLockAccess.withLock { swap(&_processorsLock, &previous) }
+            // A plugin may have provided a subclass with a reentrant deinit.
+            withExtendedLifetime(previous) {}
+        }
     }
     var horos_thickSlab: ThickSlabController? {
         get { _thickSlab.wrappedValue }

@@ -19,7 +19,9 @@ did it in Objective-C, running the same probe against both:
   made of). The records are of what a slab makes of its images, so each slab
   of the records is asked as it is found now: with the images it had, from
   the image in their middle. They are reduced in the same order, from the
-  near end of the slab on, and give the same floats;
+  near end of the slab on. For RGB, a scalar reference replaces two invalid
+  historical expectations: the mean copied a single plane and pixel readings
+  treated the first plane's ARGB bytes as a float;
 * the shutter: rectangle, circle and polygon, grey and colour;
 * -ConvertToBW: and -ConvertToRGB::: in every mode;
 * the pictures: -image, -generateThumbnailImageWithWW:WL:, the icon's size and
@@ -35,13 +37,15 @@ Once DCMPix itself is Swift, no revision of DCMPix.m links with this checkout's
 Swift: the reference is then what the probe answered against the last
 Objective-C class, kept for each configuration in
 tests/fixtures/dcmpix-display-records.json (HOROS_RECORD_GOLDEN=1 on a checkout
-of that class writes them).
+of that class writes them). A shutter past the edge of the image is not that
+class's, which ended it one pixel outside: shutter_past_edge_reference.
 
 HOROS_TEST_CONFIGURATION=Release compares the Release builds.
 """
 from pathlib import Path
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -284,21 +288,16 @@ static void thickSlab( void)
     NSArray *colours = series( 5, YES);
     for( int mode = 1; mode <= 3; mode++) for( int direction = 0; direction < 2; direction++)
     {
-        // The slab of the records: three images from image 2 on, which are
-        // the slab of the image in their middle. The mean of a colour slab is
-        // the image itself, image 2, while a pixel is read through the slab.
-        DCMPix *middle = colours[ direction ? 1 : 3];
-        DCMPix *p = mode == 1 ? colours[ 2] : middle;
+        // Three planes, starting at plane 2 in each direction.
+        DCMPix *p = colours[ direction ? 1 : 3];
         [p setFusion: mode :3 :direction];
-        [middle setFusion: mode :3 :direction];
         float *f = [p computeThickSlabRGB];
         NSMutableArray *values = [NSMutableArray array];
-        for( int i = 0; i < 4; i++) [values addObject: hd( [middle getPixelValueX: points[ i][ 0] Y: points[ i][ 1]])];
+        for( int i = 0; i < 4; i++) [values addObject: hd( [p getPixelValueX: points[ i][ 0] Y: points[ i][ 1]])];
         [p changeWLWW: 127 :256];
         [rgb addObject: @[floats( p, f), values, eightBit( p)]];
         free( f);
         [p setFusion: 0 :-1 :-1];
-        [middle setFusion: 0 :-1 :-1];
     }
     // The last image alone: a slab of one image is that image.
     DCMPix *last = colours[ 4];
@@ -363,6 +362,25 @@ static void shutters( void)
         p.shutterRect = rects[ i];
         [p changeWLWW: 20 :600];
         [out addObject: @[eightBit( p), @[hd( p.shutterRect.origin.x), hd( p.shutterRect.origin.y), hd( p.shutterRect.size.width), hd( p.shutterRect.size.height)]]];
+    }
+    // The last of them, whose origin and size both end in a half and whose far sides are past the image, against
+    // the picture without a shutter: how many pixels are not as the rectangle says, and how many it leaves.
+    {
+        DCMPix *shuttered = grey( 33, 27, 3), *open = grey( 33, 27, 3);
+        shuttered.shutterEnabled = YES;
+        shuttered.shutterRect = rects[ 3];
+        [shuttered setBlackIndex: 51];
+        [shuttered changeWLWW: 20 :600];
+        [open changeWLWW: 20 :600];
+        const unsigned char *a = (const unsigned char*) [shuttered baseAddr], *b = (const unsigned char*) [open baseAddr];
+        long wrong = 0, left = 0;
+        for( long y = 0; y < 27; y++) for( long x = 0; x < 33; x++)
+        {
+            const BOOL inside = x >= 26 && y >= 19;
+            if( inside) left++;
+            if( a[ y * 33 + x] != (inside ? b[ y * 33 + x] : 51)) wrong++;
+        }
+        record( @"shutter-past-edge", @[@(wrong), @(left)]);
     }
     // The circle and the polygon of the grey image.
     long radii[] = { 9, 20, 1};
@@ -627,6 +645,68 @@ def build(revision, folder):
     return roi_harness.build(revision, folder, PROBE, config=configuration, dcmpix_swift=keep, app_swift=APP_SWIFT)
 
 
+def projected_colour_reference(records):
+    """Keep historical extrema hashes and the single plane. Derive the corrected readings from colour() above."""
+    def hex_float(value):
+        rounded = struct.unpack('f', struct.pack('f', value))[0]
+        mantissa, exponent = rounded.hex().split('p')
+        return mantissa.rstrip('0').rstrip('.') + 'p' + exponent
+
+    for mode, reduce in enumerate((lambda b: (sum(b) + 1) // 3, max, min)):
+        for direction, planes in enumerate(((2, 3, 4), (2, 1, 0))):
+            image = [reduce([(i * 29 + plane * 3 * 17 + i // (19 * 4) * 5) % 256 for plane in planes])
+                     for i in range(19 * 13 * 4)]
+            record = records['thick-slab-colour'][mode * 2 + direction]
+            points = ((0, 0), (5, 7), (18, 12), (9, 3))
+            offsets = [4 * (x + y * 19) for x, y in points]
+            record[1] = [hex_float(sum(image[i + 1:i + 4]) / 3) for i in offsets]
+            if mode == 0:
+                # hashOf(), before and after the identity colour window.
+                digest = 1469598103934665603
+                for byte in image:
+                    digest = (digest ^ byte) * 1099511628211 % (1 << 64)
+                record[0] = record[2] = f'{digest:016x}'
+
+
+def fraction_thumbnail_reference(records):
+    """The thumbnails of a grey image whose values have a fraction, through a window narrower than 256, are drawn in
+    floating point; the Objective-C cut the values to whole numbers first. Derived from greyData(37, 29, 0) above for
+    the windows -100/50 and 5/1; the one of width -10, and every wider one, keep their records."""
+    width, height, across, down, ratio = 37, 29, 68, 53, struct.unpack('f', struct.pack('f', 37 / 68))[0]
+    samples = []
+    for i in range(across * down):
+        x, y = int(i % across * ratio), int(i // across * ratio)
+        samples.append(((x * 37 + y * 11 + (x * y) % 13) % 251) * 7.25 - 600 + (900 if x == y else 0))
+
+    def digest(shades):
+        value = 1469598103934665603
+        for shade in shades:
+            value = (value ^ shade) * 1099511628211 % (1 << 64)
+        return f'{value:016x}'
+
+    for index, level, window in ((21, -100, 50), (22, 5, 1)):
+        # The record is of whole numbers: it shows that these are the pixels sampled.
+        low = level - window // 2
+        high = max(level + window // 2, low + 1)
+        whole = digest((min(max(int(v), low), high) - low) * 255 // (high - low) for v in samples)
+        record = records['thumbnail'][index]
+        assert record[-1] == whole, 'the thumbnail record %d is not the one of the window %d/%d' % (index, level, window)
+        record[-1] = digest(min(max(int((v - level + window / 2) * 255 / window + 0.5), 0), 255) for v in samples)
+
+
+def shutter_past_edge_reference(records, current, failures):
+    """A shutter's rectangle ends with the image. The Objective-C held (25.5, 18.5, 30, 30) inside an image of 33 x 27
+    and rounded the origin and the size afterwards, both up: from (26, 19) its 8 columns and 9 rows ended one past the
+    image. Rounded first, 7 columns and 8 rows are left, those up to the edges. The probe compares its picture pixel by
+    pixel with the one without a shutter, so the record takes the picture's hash from there."""
+    past = current.pop('shutter-past-edge', None)
+    records.pop('shutter-past-edge', None)
+    if past != [0, 7 * 8]:
+        failures.append(f'a shutter past the edge of the image does not leave the 7 x 8 pixels up to it: {past}')
+        return
+    records['shutter'][3] = [current['shutter'][3][0], ['0x1.ap+4', '0x1.3p+4', '0x1.cp+2', '0x1p+3']]  # 26, 19, 7, 8
+
+
 def check_expectations(records, failures):
     """What the records must show whatever the revision: each part did its work."""
     window = records.get('window-8bit', [])
@@ -691,6 +771,11 @@ def main():
         print(f'FAIL: {error}')
         sys.exit(1)
     check_expectations(current, failures)
+    if swift_class:
+        projected_colour_reference(previous)
+        fraction_thumbnail_reference(previous)
+        shutter_past_edge_reference(previous, current, failures)
+        against += ' with independent expectations of the RGB projections, of the thumbnails of fractions and of a shutter past the edge'
     for problem in roi_harness.diff(previous, current):
         failures.append('differs from the reference: ' + problem)
     for failure in failures:

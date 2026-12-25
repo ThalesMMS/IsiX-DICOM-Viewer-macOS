@@ -3,7 +3,7 @@
 
 Database window > File > Import > Import Images and PDFs into Selected Study…,
 the same item of the list's contextual menu and a drop of such files on a
-study row convert JPEG, PNG and TIFF files into Secondary Capture images and
+study row convert JPEG, PNG, TIFF and HEIC files into Secondary Capture images and
 PDF files into Encapsulated PDF documents of a new series of that study
 (StudyFileImporter). The attributes are IsiXDICOMFile's StudyFileImport; the
 objects are written by StudyFileDICOMWriter through the DCMTK file adapter.
@@ -15,6 +15,16 @@ driver that converts synthetic files this test writes itself:
 - an RGB PNG, an RGB TIFF and a grey PNG, whose pixels must come back
   identical; an RGBA PNG, composited over black; a JPEG made of the RGB PNG by
   sips, within the error of its compression;
+- a colour and a grey JPEG of four unequal blocks in each of the eight Exif
+  orientations, which must come out as the Finder shows them: the pixels of
+  the JPEG without an orientation, turned and mirrored as the Exif standard
+  defines each one;
+- images and TIFFs of several pages together: one instance per page, in the
+  order of the pages, numbered through the files; the smaller copy a TIFF
+  keeps of a page is not one, wherever it is; a TIFF with a page compressed in
+  a way ImageIO does not read gives its other pages and says one is missing;
+- an HEIC and an HEIF photo with a Display P3 profile and the orientation of a
+  phone held upright, which must come out turned, with its colours in sRGB;
 - an Encapsulated PDF written by HorosDICOMWriter with the values the
   reports' conversion gives an object without a source file (an empty
   patient name, series 0, a report description), over which the study's
@@ -73,36 +83,74 @@ def png(path, rows, colour_type):
     raw = b''.join(b'\0' + bytes(v for pixel in row for v in (pixel if channels > 1 else (pixel,))) for row in rows)
     def chunk(kind, data):
         return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data) & 0xffffffff)
-    header = struct.pack('>IIBBBBB', WIDTH, HEIGHT, 8, colour_type, 0, 0, 0)
+    header = struct.pack('>IIBBBBB', len(rows[0]), len(rows), 8, colour_type, 0, 0, 0)
     path.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
 
 
-def tiff(path, rows):
-    """A baseline uncompressed RGB TIFF, little endian, one strip."""
-    data = bytes(v for row in rows for pixel in row for v in pixel)
-    entries = [(256, 3, 1, WIDTH), (257, 3, 1, HEIGHT), (258, 3, 3, None), (259, 3, 1, 1), (262, 3, 1, 2),
-               (273, 4, 1, None), (277, 3, 1, 3), (278, 3, 1, HEIGHT), (279, 4, 1, len(data)), (284, 3, 1, 1)]
-    ifd_offset = 8
-    ifd_size = 2 + len(entries) * 12 + 4
-    bits_offset = ifd_offset + ifd_size
-    data_offset = bits_offset + 6
-    ifd = struct.pack('<H', len(entries))
-    for tag, kind, count, value in entries:
-        if tag == 258:
-            value = bits_offset
-        elif tag == 273:
-            value = data_offset
-        ifd += struct.pack('<HHI', tag, kind, count) + (struct.pack('<HH', value, 0) if kind == 3 and count == 1
-                                                         else struct.pack('<I', value))
-    ifd += struct.pack('<I', 0)
-    path.write_bytes(b'II*\0' + struct.pack('<I', ifd_offset) + ifd + struct.pack('<HHH', 8, 8, 8) + data)
+def oriented_jpeg(path, jpeg, orientation):
+    """The JPEG file `jpeg` with an Exif block that says `orientation` and nothing else, in place of its own."""
+    kept, at = b'', 2
+    while jpeg[at + 1] != 0xda:
+        end = at + 2 + struct.unpack('>H', jpeg[at + 2:at + 4])[0]
+        if jpeg[at + 1] != 0xe1:
+            kept += jpeg[at:end]
+        at = end
+    exif = b'Exif\0\0' + struct.pack('>2sHIHHHIHHI', b'MM', 42, 8, 1, 0x0112, 3, 1, orientation, 0, 0)
+    path.write_bytes(jpeg[:2] + b'\xff\xe1' + struct.pack('>H', len(exif) + 2) + exif + kept + jpeg[at:])
 
+
+def tiff(path, *pages):
+    """A baseline RGB TIFF, little endian, each page of one strip: its rows,
+    its NewSubfileType and its compression, 1 for none."""
+    file = b'II*\0' + struct.pack('<I', 8)
+    for index, (rows, subfile, compression) in enumerate(pages):
+        width, height = len(rows[0]), len(rows)
+        data = bytes(v for row in rows for pixel in row for v in pixel)
+        entries = [(254, 4, 1, subfile), (256, 3, 1, width), (257, 3, 1, height), (258, 3, 3, None), (259, 3, 1, compression),
+                   (262, 3, 1, 2), (273, 4, 1, None), (277, 3, 1, 3), (278, 3, 1, height), (279, 4, 1, len(data)), (284, 3, 1, 1)]
+        bits_offset = len(file) + 2 + len(entries) * 12 + 4
+        data_offset = bits_offset + 6
+        ifd = struct.pack('<H', len(entries))
+        for tag, kind, count, value in entries:
+            if tag == 258:
+                value = bits_offset
+            elif tag == 273:
+                value = data_offset
+            ifd += struct.pack('<HHI', tag, kind, count) + (struct.pack('<HH', value, 0) if kind == 3 and count == 1
+                                                             else struct.pack('<I', value))
+        data += b'\0' * (len(data) % 2)
+        ifd += struct.pack('<I', data_offset + len(data) if index + 1 < len(pages) else 0)
+        file += ifd + struct.pack('<HHH', 8, 8, 8) + data
+    path.write_bytes(file)
+
+
+# Two rows of two blocks, 16 and 32 pixels wide and 16 high: whole blocks of the JPEG compression.
+BLOCKS = [[(250, 250, 250), (200, 60, 40)], [(40, 160, 70), (30, 40, 120)]]
 
 PDF = b'%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n'
 
 PROBE = r'''
+import CoreGraphics
 import Foundation
+import ImageIO
 import IsiXDICOMFile
+
+/// Writes at `url` an HEIC photo as a phone does: `blocks`, two rows of two
+/// colours of the Display P3 space, 64 and 128 pixels wide and 64 high, with
+/// the Exif orientation 6.
+private func writePhoto(_ blocks: [[[UInt8]]], to url: URL) -> Bool {
+    var pixels = Data()
+    for row in 0..<128 {
+        for column in 0..<192 { pixels.append(contentsOf: blocks[row / 64][column < 64 ? 0 : 1] + [255]) }
+    }
+    guard let space = CGColorSpace(name: CGColorSpace.displayP3), let provider = CGDataProvider(data: pixels as CFData),
+          let image = CGImage(width: 192, height: 128, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 192 * 4, space: space,
+                              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: provider,
+                              decode: nil, shouldInterpolate: false, intent: .defaultIntent),
+          let file = CGImageDestinationCreateWithURL(url as CFURL, "public.heic" as CFString, 1, nil) else { return false }
+    CGImageDestinationAddImage(file, image, [kCGImagePropertyOrientation: 6, kCGImageDestinationLossyCompressionQuality: 1] as CFDictionary)
+    return CGImageDestinationFinalize(file)
+}
 
 @_cdecl("StudyImportProbeMain")
 public func studyImportProbeMain(_ folderText: UnsafePointer<CChar>) -> Int32 {
@@ -113,7 +161,7 @@ public func studyImportProbeMain(_ folderText: UnsafePointer<CChar>) -> Int32 {
         .patientName: "Müller^José", .patientID: "PID-738", .patientBirthDate: "19700131", .patientSex: "O",
         .studyInstanceUID: "1.2.826.0.1.3680043.2.1125.77.1", .studyID: "42", .studyDate: "20260926",
         .studyTime: "123456", .accessionNumber: "ACC-1", .studyDescription: "Tórax",
-        .referringPhysicianName: "House^Gregory"])
+        .referringPhysicianName: "House^Gregory", .institutionName: "Hôpital 1", .performingPhysicianName: "Cuddy^Lisa"])
     let numbers = StudyFileImport.newSeriesNumbers(existing: [1, 2, 5002], count: 2)
     let imageSeries = StudyFileImport.Series(uid: IsiXDCMTKFile.generateUID(root: .series), number: numbers[0],
                                              description: StudyFileImport.seriesDescription(of: .image))
@@ -143,6 +191,48 @@ public func studyImportProbeMain(_ folderText: UnsafePointer<CChar>) -> Int32 {
             return 1
         }
     }
+    for name in ["colour", "grey"].flatMap({ kind in (0...8).map { "\(kind)-orientation-\($0)" } }) {
+        do {
+            let pixels = try StudyFileDICOMWriter.pixels(ofImageAt: folder.appendingPathComponent("\(name).jpg"))
+            let attributes = StudyFileImport.attributes(of: .image, study: study, series: imageSeries, instanceNumber: instance,
+                                                        documentTitle: name, created: created)
+            try StudyFileDICOMWriter.writeSecondaryCapture(pixels, attributes: attributes, to: folder.appendingPathComponent("\(name).dcm").path)
+            instance += 1
+        } catch {
+            print("FAIL: \(name): \(error)")
+            return 1
+        }
+    }
+    for name in ["photo.heic", "photo.heif"] {
+        let url = folder.appendingPathComponent(name)
+        guard StudyFileImport.kind(ofPath: url.path) == .image, writePhoto(%(blocks)s, to: url) else {
+            print("FAIL: \(name) is not taken, or this Mac writes no HEIC")
+            return 1
+        }
+        let image = StudyFileDICOMWriter.writeSecondaryCaptures(ofImageAt: url, attributes: {
+            StudyFileImport.attributes(of: .image, study: study, series: imageSeries, instanceNumber: $0 + 1, documentTitle: name, created: created)
+        }, to: { url.appendingPathExtension("dcm").path })
+        guard image.written.count == 1, image.failure == nil else {
+            print("FAIL: \(name) gave \(image)")
+            return 1
+        }
+    }
+    // The files of one import, numbered as StudyFileImporter numbers them.
+    var number = 1
+    for (name, count, pages) in [("page1.png", 1, 1), ("page2.tif", 3, 3), ("page3.tif", 2, 3), ("page4.png", 1, 1), ("notes.txt", 0, 1)] {
+        let first = number
+        let image = StudyFileDICOMWriter.writeSecondaryCaptures(ofImageAt: folder.appendingPathComponent(name), attributes: {
+            StudyFileImport.attributes(of: .image, study: study, series: imageSeries, instanceNumber: first + $0,
+                                       documentTitle: name, created: created)
+        }, to: {
+            folder.appendingPathComponent("import-\(UUID().uuidString).dcm").path
+        })
+        number += image.written.count
+        guard image.written.count == count, image.pages == pages, (image.failure == nil) == (count == pages) else {
+            print("FAIL: \(name) gave \(image)")
+            return 1
+        }
+    }
     do {
         _ = try StudyFileDICOMWriter.pixels(ofImageAt: folder.appendingPathComponent("notes.txt"))
         print("FAIL: a text file was read as an image")
@@ -160,7 +250,7 @@ public func studyImportProbeMain(_ folderText: UnsafePointer<CChar>) -> Int32 {
     var ok = report.setValues([StudyFileImport.encapsulatedPDFStorage], forName: "SOPClassUID")
     for (name, value) in [("PatientsName", ""), ("PatientID", "0"), ("SeriesNumber", "0"), ("StudyID", "1"),
                           ("InstanceNumber", "1"), ("SeriesDescription", "Report PDF"), ("Modality", "OT"),
-                          ("ConversionType", "WSD"), ("BurnedInAnnotation", "NO"),
+                          ("ConversionType", "WSD"), ("BurnedInAnnotation", "YES"),
                           ("MIMETypeOfEncapsulatedDocument", "application/pdf"),
                           ("StudyInstanceUID", HorosDICOMWriter.newStudyInstanceUID()),
                           ("SeriesInstanceUID", HorosDICOMWriter.newSeriesInstanceUID()),
@@ -196,6 +286,7 @@ int main(int argc, char **argv) { @autoreleasepool { return StudyImportProbeMain
 '''
 
 CHECK = r'''
+import glob
 import sys
 import numpy as np
 import pydicom
@@ -235,6 +326,7 @@ def study_and_series(ds, name, sop_class, modality, series_number):
     expect(ds.StudyID == '42' and ds.StudyDate == '20260926' and ds.StudyTime == '123456', '%%s: study' %% name)
     expect(ds.AccessionNumber == 'ACC-1' and ds.StudyDescription == 'Tórax', '%%s: accession, description' %% name)
     expect(str(ds.ReferringPhysicianName) == 'House^Gregory', '%%s: referring physician' %% name)
+    expect(ds.InstitutionName == 'Hôpital 1' and str(ds.PerformingPhysicianName) == 'Cuddy^Lisa', '%%s: institution, performer' %% name)
     expect(ds.Modality == modality and ds.ConversionType == 'WSD', '%%s: modality %%s, conversion' %% (name, ds.Modality))
     expect(int(ds.SeriesNumber) == series_number, '%%s: series number %%s' %% (name, ds.SeriesNumber))
     expect(len(ds.ContentDate) == 8 and len(ds.ContentTime) >= 6, '%%s: content date and time' %% name)
@@ -272,6 +364,60 @@ jpeg_error = np.abs(images['rgb-jpg'].pixel_array.astype(int) - rgb)
 expect(jpeg_error.mean() <= 16 and images['rgb-jpg'].pixel_array[0, 0].min() >= 200,
        'jpeg: mean error %%.2f, top left %%s' %% (jpeg_error.mean(), images['rgb-jpg'].pixel_array[0, 0]))
 
+# Exif: the side of the image shown the first stored row and the first stored column are on.
+turned = {
+    0: lambda a: a,                    # no Exif block
+    1: lambda a: a,                    # top, left
+    2: lambda a: a[:, ::-1],           # top, right
+    3: lambda a: a[::-1, ::-1],        # bottom, right
+    4: lambda a: a[::-1],              # bottom, left
+    5: lambda a: a.swapaxes(0, 1),     # left, top
+    6: lambda a: np.rot90(a, -1),      # right, top
+    7: lambda a: a[::-1, ::-1].swapaxes(0, 1),  # right, bottom
+    8: lambda a: np.rot90(a),          # left, bottom
+}
+blocks = np.array(%(blocks)r)
+for kind in ('colour', 'grey'):
+    stored = pydicom.dcmread('%%s/%%s-orientation-0.dcm' %% (folder, kind)).pixel_array
+    expect(stored.shape[:2] == (32, 48) and stored.ndim == (3 if kind == 'colour' else 2), '%%s blocks: %%s' %% (kind, stored.shape))
+    source = np.repeat(np.repeat(blocks, [16, 16], axis=0), [16, 32], axis=1)
+    error = np.abs(stored.astype(int) - (source if kind == 'colour' else source[:, :, 1])).max()
+    expect(error <= 6, '%%s blocks: off the source by %%d' %% (kind, error))
+    for orientation, turn in turned.items():
+        ds = pydicom.dcmread('%%s/%%s-orientation-%%d.dcm' %% (folder, kind, orientation))
+        expect((ds.Rows, ds.Columns) == turn(stored).shape[:2] and np.array_equal(ds.pixel_array, turn(stored)),
+               '%%s JPEG of orientation %%d: %%d x %%d, not as it is shown' %% (kind, orientation, ds.Columns, ds.Rows))
+
+def srgb_of_p3(colour):
+    """The sRGB values of a Display P3 colour: the two spaces have the same curve and the same white."""
+    v = np.array(colour) / 255.0
+    linear = np.where(v <= 0.04045, v / 12.92, ((v + 0.055) / 1.055) ** 2.4)
+    linear = np.clip(np.array([[1.2249, -0.2247, 0.0], [-0.0420, 1.0419, 0.0], [-0.0197, -0.0786, 1.0979]]) @ linear, 0, 1)
+    return 255 * np.where(linear <= 0.0031308, linear * 12.92, 1.055 * linear ** (1 / 2.4) - 0.055)
+
+for name in ('photo.heic', 'photo.heif'):
+    ds = pydicom.dcmread('%%s/%%s.dcm' %% (folder, name))
+    expect(ds.SOPClassUID == '1.2.840.10008.5.1.4.1.1.7' and ds.PhotometricInterpretation == 'RGB', '%%s: not a Secondary Capture' %% name)
+    expect((ds.Rows, ds.Columns) == (192, 128), '%%s: %%d x %%d, not upright' %% (name, ds.Columns, ds.Rows))
+    if (ds.Rows, ds.Columns) != (192, 128):
+        continue
+    # Upright, the first stored row is at the right and the first stored column at the top.
+    for (stored_row, stored_column), rows, columns in (((0, 0), (0, 64), (64, 128)), ((0, 1), (64, 192), (64, 128)),
+                                                       ((1, 0), (0, 64), (0, 64)), ((1, 1), (64, 192), (0, 64))):
+        # Away from the edges, which the compression blends.
+        block = ds.pixel_array[rows[0] + 8:rows[1] - 8, columns[0] + 8:columns[1] - 8].astype(float)
+        expected = srgb_of_p3(blocks[stored_row][stored_column])
+        error = np.abs(block - expected).max()
+        expect(error <= 6, '%%s: block %%d, %%d off by %%.1f' %% (name, stored_row, stored_column, error))
+
+# page1.png is shade 0; page2.tif has shades 1, 2 and 3; the second of the three pages of page3.tif is unread; page4.png.
+imported = sorted((pydicom.dcmread(path) for path in glob.glob(folder + '/import-*.dcm')), key=lambda ds: int(ds.InstanceNumber))
+expect([int(ds.InstanceNumber) for ds in imported] == [1, 2, 3, 4, 5, 6, 7],
+       'pages: instances %%s' %% [int(ds.InstanceNumber) for ds in imported])
+for instance, (ds, shade) in enumerate(zip(imported, [0, 1, 2, 3, 4, 6, 7]), 1):
+    expect(ds.SeriesInstanceUID == images['rgb-png'].SeriesInstanceUID, 'page %%d: another series' %% instance)
+    expect(np.array_equal(ds.pixel_array, (rgb + 30 * shade).astype(np.uint8)), 'page %%d: not the pixels of its page' %% instance)
+
 p = pydicom.dcmread(folder + '/letter.dcm')
 study_and_series(p, 'pdf', '1.2.840.10008.5.1.4.1.1.104.1', 'DOC', 4)
 expect(p.SeriesInstanceUID != g.SeriesInstanceUID, 'pdf: a series of its own')
@@ -279,14 +425,16 @@ expect(p.SeriesDescription == 'Imported PDF' and p.DocumentTitle == 'letter', 'p
 expect(int(p.InstanceNumber) == 1 and p.MIMETypeOfEncapsulatedDocument == 'application/pdf', 'pdf: instance, MIME type')
 pdf = open(folder + '/letter.pdf', 'rb').read()
 expect(p.EncapsulatedDocument.rstrip(b'\0') == pdf.rstrip(b'\0'), 'pdf: bytes')
-expect(p.BurnedInAnnotation == 'NO' and p.ConceptNameCodeSequence == [], 'pdf: the conversion\'s own attributes stay')
+expect(p.BurnedInAnnotation == 'YES' and p.ConceptNameCodeSequence == [], 'pdf: the conversion\'s own attributes stay')
 
 for failure in failures:
     print('FAIL: ' + failure)
 if not failures:
-    print('PASS: 5 Secondary Captures and 1 Encapsulated PDF carry the study, their series and the source pixels')
+    print('PASS: 5 Secondary Captures and 1 Encapsulated PDF carry the study, their series and the source pixels, '
+          '2 JPEGs come out as shown in the 8 orientations, a photo in HEIC upright and in sRGB, and a TIFF '
+          'gives an instance for each of its pages')
 sys.exit(1 if failures else 0)
-''' % {'width': WIDTH, 'height': HEIGHT}
+''' % {'width': WIDTH, 'height': HEIGHT, 'blocks': BLOCKS}
 
 with tempfile.TemporaryDirectory(prefix='isix-study-file-import-') as work:
     work = Path(work)
@@ -294,17 +442,30 @@ with tempfile.TemporaryDirectory(prefix='isix-study-file-import-') as work:
     out.mkdir()
     rows = rgb_pixels()
     png(out / 'rgb.png', rows, 2)
-    tiff(out / 'rgb.tif', rows)
+    tiff(out / 'rgb.tif', (rows, 0, 1))
+    pages = [[[tuple((v + 30 * shade) % 256 for v in pixel) for pixel in row] for row in rows] for shade in range(8)]
+    png(out / 'page1.png', pages[0], 2)
+    tiff(out / 'page2.tif', (pages[1], 2, 1), ([row[:3] for row in rows[:2]], 1, 1), (pages[2], 2, 1), (pages[3], 2, 1))
+    tiff(out / 'page3.tif', (pages[4], 2, 1), (pages[5], 2, 34999), (pages[6], 2, 1))
+    png(out / 'page4.png', pages[7], 2)
     png(out / 'grey.png', [[pixel[1] for pixel in row] for row in rows], 0)
     png(out / 'rgba.png', [[pixel + ((x * 36 + y * 20) % 256,) for x, pixel in enumerate(row)] for y, row in enumerate(rows)], 6)
     subprocess.run(['sips', '-s', 'format', 'jpeg', '-s', 'formatOptions', '100', str(out / 'rgb.png'),
                     '--out', str(out / 'rgb.jpg')], check=True, capture_output=True)
+    blocks = [[row[0]] * 16 + [row[1]] * 32 for row in BLOCKS for _ in range(16)]
+    for kind, colour_type in (('colour', 2), ('grey', 0)):
+        png(work / (kind + '.png'), blocks if colour_type else [[pixel[1] for pixel in row] for row in blocks], colour_type)
+        subprocess.run(['sips', '-s', 'format', 'jpeg', '-s', 'formatOptions', '100', str(work / (kind + '.png')),
+                        '--out', str(out / (kind + '-orientation-0.jpg'))], check=True, capture_output=True)
+        for orientation in range(1, 9):
+            oriented_jpeg(out / f'{kind}-orientation-{orientation}.jpg',
+                          (out / (kind + '-orientation-0.jpg')).read_bytes(), orientation)
     (out / 'letter.pdf').write_bytes(PDF)
     (out / 'notes.txt').write_text('not an image\n')
 
     objects = horos_reader.host_objects(products, work)
     modules = work / 'modules'
-    (work / 'probe.swift').write_text(PROBE)
+    (work / 'probe.swift').write_text(PROBE.replace('%(blocks)s', str([[list(colour) for colour in row] for row in BLOCKS])))
     probe = work / 'probe.o'
     subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', '-strict-concurrency=complete', '-parse-as-library',
                     '-module-name', 'StudyImportProbe', '-target', 'arm64-apple-macos15.0', '-wmo', '-c',

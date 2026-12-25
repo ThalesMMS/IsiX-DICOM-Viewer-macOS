@@ -47,9 +47,9 @@ import IsiXPreferences
 /// a new series.
 ///
 /// The series is either open in 4D, one b-value per movie frame, or a single
-/// stack that holds every b-value at each position. The b-value of a frame is
-/// read from its first file and can be corrected in the dialog, since a
-/// header need not carry it; in a single stack each image's own is read. The
+/// stack that holds every b-value at each position. The b-value of a frame
+/// must agree across its files and can be supplied in the dialog when
+/// absent. In a single stack each image's own is read. The
 /// fit, the numbers of the dialog and the pixels stored are IsiXImaging's
 /// SyntheticDiffusion. The files are written by DICOMExport over the header
 /// of each slice's image at the highest b-value, then say what they are: the
@@ -62,15 +62,7 @@ import IsiXPreferences
 
     static var title: String { NSLocalizedString("Synthetic DWI", comment: "Title of the synthetic diffusion-weighted image export") }
 
-    /// The diffusion series the viewer shows.
-    struct Source: Sendable {
-        /// The images of each slice.
-        var slices: [[T2FitMapping.Coordinate]]
-        /// In 4D, the b-value read for each movie frame; nil for a single stack.
-        var frameBValues: [Double?]?
-        /// In a single stack, the b-value of each image.
-        var imageBValues: [T2FitMapping.Coordinate: Double] = [:]
-    }
+    typealias Source = SyntheticDiffusion.Series
 
     /// What the user asked for.
     struct Request: Sendable {
@@ -104,7 +96,7 @@ import IsiXPreferences
     /// ones of the images in a single stack.
     static func shownBValues(of source: Source) -> String {
         if let frames = source.frameBValues { return SyntheticDiffusion.text(of: frames) }
-        return SyntheticDiffusion.text(of: Set(source.imageBValues.values).sorted().map(Optional.some))
+        return SyntheticDiffusion.text(of: Set(source.movies[0].compactMap(\.bValue)).sorted().map(Optional.some))
     }
 
     private func present(_ source: Source, bValues: String, target: String, name: String?) {
@@ -173,66 +165,54 @@ import IsiXPreferences
 
     static func message(for refusal: SyntheticDiffusion.Refusal) -> String {
         switch refusal {
-        case .noImages, .unpairedPositions:
+        case .noImages, .inconsistentBValues:
             return NSLocalizedString("Synthetic DWI needs a 2D viewer showing a diffusion series: either opened in 4D, with one b-value per frame, or a single series that holds two or more b-values at each position.", comment: "")
+        case .unpairedPositions, .incompatibleGeometry:
+            return NSLocalizedString("Check the series geometry and selection.", comment: "")
         case .sizeMismatch:
             return NSLocalizedString("Synthetic DWI needs images that all have pixels and the same width and height.", comment: "")
         case .tooFewBValues, .missingBValue:
             return NSLocalizedString("The images of this series do not carry two or more b-values.", comment: "")
+        case .outOfRange:
+            return NSLocalizedString("The synthetic DWI could not be written.", comment: "")
         }
     }
 
     // MARK: - The series on screen
 
-    private var movieCount: Int { Int(viewer.maxMovieIndex()) }
-
-    private func list(_ items: Any?) -> [Any] { items as? [Any] ?? [] }
-
-    func pix(at coordinate: T2FitMapping.Coordinate) -> DCMPix? {
-        let images = list(movieCount > 1 ? viewer.pixList(coordinate.movie) : viewer.pixList())
-        return images.indices.contains(coordinate.slice) ? images[coordinate.slice] as? DCMPix : nil
-    }
-
-    func file(at coordinate: T2FitMapping.Coordinate) -> DicomImage? {
-        let files = list(movieCount > 1 ? viewer.fileList(coordinate.movie) : viewer.fileList())
-        return files.indices.contains(coordinate.slice) ? files[coordinate.slice] as? DicomImage : nil
-    }
-
-    /// The slices of the series and the b-values read from its files.
     func source() -> Result<Source, SyntheticDiffusion.Refusal> {
-        if movieCount > 1 {
-            let sliceCount = list(viewer.pixList(0)).count
-            guard sliceCount > 0 else { return .failure(.noImages) }
-            let frames = (0..<movieCount).map { movie in
-                file(at: T2FitMapping.Coordinate(movie: movie, slice: 0)).flatMap(Self.bValue(of:))
-            }
-            return .success(Source(slices: SyntheticDiffusion.slices(movieCount: movieCount, sliceCount: sliceCount), frameBValues: frames))
-        }
-        let origins = list(viewer.pixList()).map { item -> SIMD3<Double> in
-            guard let pix = item as? DCMPix else { return SIMD3(.nan, .nan, .nan) }
-            return SIMD3(pix.originX, pix.originY, pix.originZ)
-        }
-        switch SyntheticDiffusion.slices(origins: origins) {
-        case .failure(let refusal):
-            return .failure(refusal)
-        case .success(let slices):
-            var source = Source(slices: slices, frameBValues: nil)
-            for coordinate in slices.joined() {
-                guard let value = file(at: coordinate).flatMap(Self.bValue(of:)) else { return .failure(.missingBValue) }
-                source.imageBValues[coordinate] = value
-            }
-            guard slices.allSatisfy({ slice in Set(slice.compactMap { source.imageBValues[$0] }).count >= 2 }) else {
-                return .failure(.tooFewBValues)
-            }
-            return .success(source)
-        }
+        read().map { $0.source }
     }
 
-    /// The b-value of one image, read from its file.
-    static func bValue(of image: DicomImage) -> Double? {
-        guard let path = image.completePath(),
-              let object = DCMObject.object(contentsOfFile: path, decodingPixelData: false, lastGroup: 0x2001) else { return nil }
-        return BValueSplit.bValue(BValueSplit.tags.map { object.attributeValue(forKey: $0) })
+    /// Take both lists together so that all later accesses use the same
+    /// ordering, including the template of the derived image.
+    private func read() -> Result<(source: Source, pixels: [[DCMPix]]), SyntheticDiffusion.Refusal> {
+        viewer.checkEverythingLoaded()
+        var movies: [[SyntheticDiffusion.Plane]] = []
+        var pixels: [[DCMPix]] = []
+        let headers = DiffusionHeaders()
+        for movie in 0..<max(1, Int(viewer.maxMovieIndex())) {
+            guard let images = viewer.pixList(movie) as? [DCMPix], !images.isEmpty,
+                  let files = viewer.fileList(movie) as? [DicomImage], files.count == images.count else { return .failure(.noImages) }
+            var planes: [SyntheticDiffusion.Plane] = []
+            for (pix, file) in zip(images, files) {
+                guard pix.imageObjectID == file.objectID, let path = file.completePath() else { return .failure(.noImages) }
+                guard !pix.isRGB, pix.fImage != nil else { return .failure(.sizeMismatch) }
+                guard pix.isOriginDefined, let reference = pix.frameofReferenceUID else { return .failure(.incompatibleGeometry) }
+                guard let header = headers.header(of: path, hasFrames: (file.numberOfFrames?.intValue ?? 1) > 1) else {
+                    return .failure(.missingBValue)
+                }
+                var axes = [Double](repeating: 0, count: 9)
+                pix.orientationDouble(&axes)
+                planes.append(.init(file: path, frame: pix.frameNo, bValue: DiffusionHeaders.bValue(of: header, frame: pix.frameNo),
+                                    reference: reference, origin: SIMD3(pix.originX, pix.originY, pix.originZ),
+                                    row: SIMD3(axes[0], axes[1], axes[2]), column: SIMD3(axes[3], axes[4], axes[5]),
+                                    spacing: SIMD2(pix.pixelSpacingX, pix.pixelSpacingY), width: pix.pwidth, height: pix.pheight))
+            }
+            pixels.append(images)
+            movies.append(planes)
+        }
+        return SyntheticDiffusion.series(movies).map { ($0, pixels) }
     }
 
     // MARK: - The new series
@@ -248,35 +228,42 @@ import IsiXPreferences
     /// Computes every slice, writes the series, indexes it in the database
     /// the browser shows and opens it in a viewer.
     func export(_ source: Source, _ request: Request) -> Result<Void, Failure> {
+        // A stack may finish sorting while the sheet is up. Rebuild the
+        // coordinates and refuse a changed selection or changed b-values.
+        let current: Source, pixels: [[DCMPix]]
+        switch read() {
+        case .failure(let refusal): return .failure(Failure(message: Self.message(for: refusal)))
+        case .success(let snapshot): (current, pixels) = snapshot
+        }
+        guard current.matches(source) else { return .failure(Failure(message: Self.message(for: .incompatibleGeometry))) }
         let computed: [Slice]
-        switch compute(source, request) {
+        switch compute(current, pixels: pixels, request) {
         case .failure(let refusal): return .failure(Failure(message: Self.message(for: refusal)))
         case .success(let slices): computed = slices
         }
 
         let maximum = computed.reduce(Float(0)) { max($0, $1.samples.max() ?? 0) }
-        let slope = SyntheticDiffusion.storedSlope(maximum: maximum)
+        guard let (window, slope) = SyntheticDiffusion.storage(maximum: maximum) else {
+            return .failure(Failure(message: Self.message(for: .outOfRange)))
+        }
         let exporter = DICOMExport()
         exporter.beginSeries(withNumber: Self.seriesNumber())
         exporter.setSeriesDescription(request.seriesName)
 
         var written: [String] = []
         for slice in computed {
-            guard let pix = pix(at: slice.template), let source = file(at: slice.template)?.completePath() else {
-                return .failure(Failure(message: NSLocalizedString("Synthetic DWI needs the original files of the series.", comment: "")))
-            }
+            let pix = pixels[slice.template.movie][slice.template.slice]
             var stored = SyntheticDiffusion.stored(slice.samples, slope: slope)
             var orientation = [Float](repeating: 0, count: 9), origin = [Float](repeating: 0, count: 3)
             pix.orientation(&orientation)
             pix.origin(&origin)
-            exporter.setSourceFile(source)
+            exporter.setSourceFile(current[slice.template].file)
             exporter.setModalityAsSource(true)
             exporter.setPixelSpacing(Float(pix.pixelSpacingX), Float(pix.pixelSpacingY))
             exporter.setSliceThickness(pix.sliceThickness)
             exporter.setSlicePosition(Float(pix.sliceLocation))
             exporter.setOrientation(&orientation)
             exporter.setPosition(&origin)
-            let window = max(1, Int(maximum.rounded()))
             exporter.setDefaultWWWL(window, window / 2)
             let path: String? = stored.withUnsafeMutableBytes { bytes in
                 guard let pixels = bytes.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
@@ -290,11 +277,11 @@ import IsiXPreferences
                 exporter.writeNextAsDerivedValues()
                 return exporter.writeDCMFile(nil)
             }
+            if let path { written.append(path) }
             guard let path, Self.describe(fileAt: path, target: request.target, from: slice.bValues) else {
                 written.forEach { try? FileManager.default.removeItem(atPath: $0) }
                 return .failure(Failure(message: NSLocalizedString("The synthetic DWI could not be written.", comment: "")))
             }
-            written.append(path)
         }
 
         let images = GeneratedSeriesImport(processGraph: processGraph).add(written, marksKeyImages: false) ?? []
@@ -308,25 +295,21 @@ import IsiXPreferences
     }
 
     /// The image of every slice at the b-value asked for.
-    private func compute(_ source: Source, _ request: Request) -> Result<[Slice], SyntheticDiffusion.Refusal> {
+    private func compute(_ source: Source, pixels: [[DCMPix]], _ request: Request) -> Result<[Slice], SyntheticDiffusion.Refusal> {
         guard !source.slices.isEmpty else { return .failure(.noImages) }
         var computed: [Slice] = []
         for coordinates in source.slices {
             var acquisitions: [SyntheticDiffusion.Acquisition] = []
-            var size: (width: Int, height: Int)?
             for coordinate in coordinates {
                 guard let value = request.frameBValues.map({ $0.indices.contains(coordinate.movie) ? $0[coordinate.movie] : nil })
-                        ?? source.imageBValues[coordinate] else { return .failure(.missingBValue) }
-                guard let pix = pix(at: coordinate), !pix.isRGB, pix.pwidth > 0, pix.pheight > 0, let samples = pix.fImage else {
-                    return .failure(.sizeMismatch)
-                }
-                if size == nil { size = (pix.pwidth, pix.pheight) }
-                guard let size, size.width == pix.pwidth, size.height == pix.pheight else { return .failure(.sizeMismatch) }
+                        ?? source[coordinate].bValue else { return .failure(.missingBValue) }
+                let pix = pixels[coordinate.movie][coordinate.slice]
+                guard let samples = pix.fImage else { return .failure(.sizeMismatch) }
                 acquisitions.append(SyntheticDiffusion.Acquisition(
-                    bValue: value, samples: Array(UnsafeBufferPointer(start: samples, count: size.width * size.height))))
+                    bValue: value, samples: Array(UnsafeBufferPointer(start: samples, count: pix.pwidth * pix.pheight))))
             }
-            guard let size, let highest = SyntheticDiffusion.template(of: acquisitions.map(\.bValue)) else { return .failure(.noImages) }
-            switch SyntheticDiffusion.image(of: acquisitions, pixels: size.width * size.height, at: request.target) {
+            guard let highest = SyntheticDiffusion.template(of: acquisitions.map(\.bValue)) else { return .failure(.noImages) }
+            switch SyntheticDiffusion.image(of: acquisitions, pixels: acquisitions[highest].samples.count, at: request.target) {
             case .failure(let refusal): return .failure(refusal)
             case .success(let samples):
                 computed.append(Slice(samples: samples, template: coordinates[highest], bValues: acquisitions.map(\.bValue)))

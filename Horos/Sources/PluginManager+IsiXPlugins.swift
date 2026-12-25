@@ -157,11 +157,17 @@ extension PluginManager {
 
     /// Why a bundle cannot be installed, or nil when it can: a bundle that does
     /// not inspect clean by its format's rules, such as one for another
-    /// architecture or a former plugin renamed to `.isixplugin`. Read from its
-    /// files only.
+    /// architecture or a former plugin renamed to `.isixplugin`, read from its
+    /// files only; and a plugin made for Horos or OsiriX whose port to the
+    /// current API is installed, which would stay beside the port and never load.
     class func pluginInstallRefusal(atPath path: String!) -> String? {
         guard let path, !path.isEmpty else { return NSLocalizedString("Check the plugin bundle, architecture and signature.", comment: "") }
-        return PluginAdmission.refusal(forBundleAt: URL(fileURLWithPath: path))?.summary
+        if let refusal = PluginAdmission.refusal(forBundleAt: URL(fileURLWithPath: path)) { return refusal.summary }
+        guard PluginAdmission.kind(of: path) == .formerAPI else { return nil }
+        let folders = [PluginManager.activeDirectories(), PluginManager.inactiveDirectories()].flatMap { $0 as? [String] ?? [] }
+        guard let port = SameNamePlugins.installed(namedAs: path, in: folders).first(where: { PluginAdmission.kind(of: $0) == .version1 }) else { return nil }
+        return String(format: NSLocalizedString("%@, the version of this plugin for the current plugin API, is installed and is the one that loads. To install this one, delete that one in Plugins Manager first.", comment: "The file name of the installed plugin"),
+                      (port as NSString).lastPathComponent)
     }
 
     /// Whether the plugin manager may activate, deactivate, move or delete the

@@ -99,6 +99,13 @@ else:
     require('ToolbarPolicy.shouldKeepDetachedToolbarVisible(whenFullScreen: viewer.horos_FullScreenOn)' in text('Horos/Sources/ViewerToolbarItemFactory.swift'),
             'the toolbar panel is shown again while fullscreen is on')
 panel = (root / 'Horos/Sources/ToolbarPanel.swift').read_text()
+viewer_life = text('Horos/Sources/ViewerSessionGraph+ViewerLife.swift')
+require(re.search(r'if viewer\?\.window\?\.toolbar !== toolbar\s*\{\s*installDetachedToolbar\(\)', panel),
+        'initializing the hidden panel steals the toolbar from the single viewer')
+require(re.search(r'win\.toolbar = nil\s*\w+\.horos_toolbarPanel\?\.installDetachedToolbar\(\)', viewer_life),
+        'the first viewer does not hand its toolbar to the panel when a second viewer opens')
+require('panel.toolbar = toolbar' in panel and 'ToolbarPolicy.adopt(toolbar: toolbar, in: panel)' in panel,
+        'the detached panel does not install and adopt the existing toolbar')
 require(panel.count('ToolbarPolicy.shouldKeepDetachedToolbarVisible(whenFullScreen:') == 3,
         'the detached panel can come back by itself while its viewer is in fullscreen')
 panel_window = (root / 'Horos/Sources/ToolBarNSWindow.swift').read_text()

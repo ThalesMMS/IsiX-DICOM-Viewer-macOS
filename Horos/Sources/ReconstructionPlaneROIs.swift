@@ -11,11 +11,13 @@
 import AppKit
 import IsiXImaging
 
-/// The ROIs of a plane of the 3D MPR or of the curved MPR that are not on the
-/// screen: a ROI is drawn on one plane, so the view takes it out of its list
-/// when its plane moves, and it used to be gone for good. The view now hands
-/// it over here with the plane it was on, and gets it back when the plane
-/// returns: parallel, and within half the thickness of the slab on screen
+/// The ROIs of a plane of the 3D MPR, of the curved MPR, of a section across
+/// its path or of a reformatted view of the orthogonal MPR that are not on
+/// the screen: a ROI is drawn on
+/// one plane, so the view takes it out of its list when its plane moves, and
+/// it used to be gone for good. The view now hands it over here with the plane
+/// it was on, and gets it back when the plane returns: parallel, and within
+/// half the thickness of the slab on screen
 /// (PlaneInPatient, in IsiXImaging, has the rule).
 ///
 /// The ROIs are kept as they are, in memory only, for as long as the window
@@ -38,76 +40,86 @@ final class ReconstructionPlaneROIs {
         }
     }
 
-    private typealias Entry = PlaneMeasurementShelf<ROI, Volume>.Entry
+    typealias Entry = PlaneMeasurementShelf<ROI, Volume>.Entry
 
     private var shelf = PlaneMeasurementShelf<ROI, Volume>()
 
-    /// A ROI on screen that came back, and the plane it came back from: the
-    /// one it is kept with again, so that it stays where it was first drawn.
-    private struct Returned {
-        weak var roi: ROI?
-        let plane: PlaneInPatient
-    }
-
-    private var returned: [Returned] = []
+    /// The plane each ROI on screen was drawn on.
+    private var drawn = MeasurementAnchors<ROI>()
 
     /// Made anywhere, so that a view keeps one from its declaration.
     nonisolated init() {}
 
-    /// The plane of `view` moved: its ROIs leave its list, all but the
-    /// mirrored points, and are kept with the plane they were on. `cosines`
-    /// are that plane's 9, as the view keeps them, and `pix` still has its
-    /// origin and thickness: the origin, in mm, places the plane.
+    /// The plane of `view` goes from `previous` to `next`, however far: the
+    /// ROIs drawn on a plane that `next` does not show leave its list, all but
+    /// the mirrored points, and are kept with the plane they were drawn on. A
+    /// ROI drawn since the last move was drawn on `previous`. A brush leaves
+    /// too when the plane is turned inside itself: its mask has the rows and
+    /// the columns of the image it was painted on, and would lose pixels
+    /// resampled at each step of the turn.
     ///
     /// A ROI leaves unselected, and the one being drawn stops being the view's
     /// current one: no press goes on editing a ROI that is not on screen. An
     /// unfinished ROI, one without a pixel size and any ROI of a plane that
     /// cannot be placed are dropped, as every ROI was.
-    func keep(from view: DCMView, pix: DCMPix?, cosines: [Float], volume: Volume) {
+    func keep(from view: DCMView, movedFrom previous: PlaneInPatient?, to next: PlaneInPatient?, volume: Volume) {
         letGo(shelf.show(volume))
         guard let list = view.curRoiList else { return }
-        let plane = Self.plane(cosines: cosines, pix: pix)
 
         // Held until the end: the last reference of a ROI posts its removal,
         // and what observes it must find the list and the shelf whole.
-        var leaving: [ROI] = []
-        for index in stride(from: list.count - 1, through: 0, by: -1) {
-            let roi = list.object(at: index) as? ROI
-            if roi?.type == .t2DPoint { continue }
-            if let roi { leaving.append(roi) }
-            list.removeObject(at: index)
-        }
+        let leaving = drawn.leaving(list.compactMap { $0 as? ROI }.filter { $0.type != .t2DPoint }, from: previous, to: next) { $0.type == .tPlain }
+        for roi in leaving { list.removeObject(identicalTo: roi) }
 
-        for roi in leaving.reversed() {
+        for roi in leaving {
             if view.horos_curROI === roi {
                 view.horos_curROI = nil
                 view.horos_drawingROI = false
             }
             roi.roImode = ROI_sleep
-            guard let plane, Self.pixelGrid(of: roi) != nil, roi.valid() else { continue }
+            guard let previous, Self.pixelGrid(of: roi) != nil, roi.valid() else { continue }
             letGo(shelf.forget { $0 === roi })
-            shelf.keep(roi, on: plane, firstOn: returned.first { $0.roi === roi }?.plane)
+            shelf.keep(roi, on: previous, firstOn: drawn.plane(of: roi))
         }
-        // Every ROI that had come back has left again, or is gone.
-        returned.removeAll()
+        drawn.forget(leaving)
+    }
+
+    /// The ROIs left on `view`, whose plane went from `previous` to `next`, go
+    /// with the image, which `pix` now is: each stays where it is in the
+    /// patient, moved and scaled, or turned with the plane. That is not an
+    /// edit: a locked ROI goes too, and is still locked. `grid` is where the
+    /// image is on its plane, when `pix` does not say it.
+    func follow(in view: DCMView, pix: DCMPix?, from previous: PlaneInPatient?, to next: PlaneInPatient?, grid: PlanePixelGrid? = nil) {
+        guard let pix, let image = grid ?? Self.pixelGrid(of: pix) else { return }
+        for case let roi as ROI in view.curRoiList ?? [] {
+            if let previous, let next, next.keepsAxes(of: previous) ? next.middle != nil : roi.type != .tPlain,
+               let map = Self.reprojection(of: roi, drawnOn: previous, to: next, image: image) {
+                Self.unlocked(roi) { Self.place(roi, by: map) }
+                roi.recompute()
+            } else {
+                roi.setOriginAndSpacing(Float(image.spacing.x), Float(image.spacing.y), NSPoint(x: image.origin.x, y: image.origin.y), false, false)
+            }
+        }
     }
 
     /// `view` shows a plane: the ROIs kept for it come back to its list, each
     /// where it is in the patient, asleep, with its statistics to compute
-    /// again on the pixels now under it. `cosines` and `pix` are
-    /// the plane's on screen.
+    /// again on the pixels now under it. `shown` is the plane on screen, which
+    /// `pix` shows, by its place and thickness: those of the slab, whichever
+    /// of its images `pix` is.
     ///
     /// A ROI that would land outside the image stays kept until the image
     /// reaches it: a ROI off the image is not moved with the image afterwards.
-    func restore(to view: DCMView, pix: DCMPix?, cosines: [Float], volume: Volume) {
+    /// `grid` is where the image is on its plane, when `pix` does not say it.
+    func restore(to view: DCMView, pix: DCMPix?, shown: PlaneInPatient?, volume: Volume, grid: PlanePixelGrid? = nil) {
         letGo(shelf.show(volume))
-        guard !shelf.isEmpty, let list = view.curRoiList, let pix,
-              let shown = Self.plane(cosines: cosines, pix: pix),
-              let image = Self.pixelGrid(of: pix) else { return }
+        guard !shelf.isEmpty, let list = view.curRoiList, let pix, let shown,
+              let image = grid ?? Self.pixelGrid(of: pix) else { return }
 
         // What was put back on the screen by other means, as after an export,
-        // is not kept any more.
-        letGo(shelf.forget { list.indexOfObjectIdentical(to: $0) != NSNotFound })
+        // is not kept any more, and still belongs to the plane it was drawn on.
+        let putBack = shelf.forget { list.indexOfObjectIdentical(to: $0) != NSNotFound }
+        for entry in putBack { drawn.set(entry.plane, for: entry.item) }
 
         let width = Double(pix.pwidth), height = Double(pix.pheight)
         let returning = shelf.take(shownOn: shown) { entry in
@@ -123,17 +135,89 @@ final class ReconstructionPlaneROIs {
             view.roiSet(roi)
             roi.recompute()
             list.add(roi)
-            returned.append(Returned(roi: roi, plane: entry.plane))
+            drawn.set(entry.plane, for: roi)
         }
         if !returning.isEmpty {
             view.needsDisplay = true
         }
     }
 
-    /// Nothing is kept any more: the window closes, or the ROIs of the view
-    /// are all deleted.
+    /// The same, for a view whose image has the plane's place and thickness.
+    func restore(to view: DCMView, pix: DCMPix?, cosines: [Float], volume: Volume) {
+        restore(to: view, pix: pix, shown: Self.plane(cosines: cosines, pix: pix), volume: volume)
+    }
+
+    /// The ROIs of a view as they are now, copies each with the plane it was
+    /// drawn on: `shown`, those on screen, on `plane`, and the ones that wait for
+    /// theirs. An unfinished one is left out. Nil when one cannot be placed or
+    /// `copied`.
+    func state(of shown: [ROI], on plane: PlaneInPatient?, volume: Volume, copied: (ROI) -> ROI?) -> [Entry]? {
+        var state = PlaneMeasurementShelf<ROI, Volume>()
+        for entry in shelf.volume == volume ? shelf.entries : [] {
+            guard let copy = copied(entry.item) else { return nil }
+            state.keep(copy, on: entry.plane)
+        }
+        for roi in shown where roi.valid() {
+            guard let plane, Self.pixelGrid(of: roi) != nil, let copy = copied(roi) else { return nil }
+            state.keep(copy, on: plane, firstOn: drawn.plane(of: roi))
+        }
+        return state.entries
+    }
+
+    /// `entries`, a state, take the place of the ROIs of the view, whose list
+    /// has none of them any more: each waits for its plane, the one shown included.
+    func putBack(_ entries: [Entry], volume: Volume) {
+        drawn.removeAll()
+        letGo(shelf.show(volume))
+        letGo(shelf.removeAll())
+        for entry in entries { shelf.keep(entry.item, on: entry.plane) }
+    }
+
+    /// The ROI of `entry`, one of a state, waits for its plane with the others.
+    func keep(_ entry: Entry, volume: Volume) {
+        letGo(shelf.show(volume))
+        shelf.keep(entry.item, on: entry.plane)
+    }
+
+    /// `roi` is deleted: it waits for no plane.
+    func remove(_ roi: ROI) {
+        letGo(shelf.forget { $0 === roi })
+        drawn.forget([roi])
+    }
+
+    /// The ROIs of the planes that are not on screen.
+    var waiting: [ROI] { shelf.entries.map(\.item) }
+
+    /// Delete All in `view`: its ROIs leave its list, all but the locked ones,
+    /// as in the 2D viewer, and its image is shown again. `deletePoint` takes
+    /// out of the series the point each mark that goes is of; the mark of a
+    /// locked point is locked.
+    static func deleteUnlocked(in view: DCMView, deletePoint: (ROI) -> Void) {
+        func unlocked() -> [ROI] { (view.curRoiList ?? []).compactMap { $0 as? ROI }.filter { !$0.locked } }
+        for point in unlocked().compactMap(\.parent) { deletePoint(point) }
+        // Read again: a view makes its marks again when a point goes. Held
+        // until the end: the last reference of a ROI posts its removal.
+        let leaving = unlocked()
+        withExtendedLifetime(leaving) {
+            for roi in leaving { view.curRoiList?.removeObject(identicalTo: roi) }
+            // Shown again without them. The view starts a new list each time:
+            // its images are of no series, whose lists it would read.
+            let staying = (view.curRoiList ?? []).compactMap { $0 as? ROI }
+            view.setIndex(view.curImage)
+            guard let list = view.curRoiList else { return }
+            for roi in staying where list.indexOfObjectIdentical(to: roi) == NSNotFound { list.add(roi) }
+        }
+    }
+
+    /// The same for the planes that are not on screen: only their locked ROIs
+    /// come back.
+    func removeUnlocked() {
+        letGo(shelf.forget { !$0.locked })
+    }
+
+    /// Nothing is kept any more: the window closes.
     func removeAll() {
-        returned.removeAll()
+        drawn.removeAll()
         letGo(shelf.removeAll())
     }
 
@@ -142,7 +226,9 @@ final class ReconstructionPlaneROIs {
 
     // MARK: - Geometry
 
-    private static func plane(cosines: [Float], pix: DCMPix?) -> PlaneInPatient? {
+    /// The plane of `cosines`, the 9 the view keeps, that `pix` shows: its
+    /// origin, in mm, and its thickness place it. nil when it is nowhere.
+    static func plane(cosines: [Float], pix: DCMPix?) -> PlaneInPatient? {
         guard let pix else { return nil }
         return PlaneInPatient(cosines: cosines.map(Double.init),
                               imageOrigin: [pix.originX, pix.originY, pix.originZ], slabThickness: pix.sliceThickness)
@@ -162,8 +248,9 @@ final class ReconstructionPlaneROIs {
 
     private static func reprojection(of roi: ROI, drawnOn kept: PlaneInPatient, to shown: PlaneInPatient,
                                      image: PlanePixelGrid) -> PlaneReprojection? {
-        guard let drawn = pixelGrid(of: roi) else { return nil }
-        return PlaneReprojection(from: kept, grid: drawn, to: shown, grid: image)
+        let laid = kept.laid(on: shown)
+        guard let drawn = pixelGrid(of: roi), let grid = PlanePixelGrid(origin: drawn.origin + laid.shift, spacing: drawn.spacing) else { return nil }
+        return PlaneReprojection(from: laid.plane, grid: grid, to: shown, grid: image)
     }
 
     private static func pixel(_ point: NSPoint) -> SIMD2<Double> {
@@ -199,8 +286,8 @@ final class ReconstructionPlaneROIs {
         let origin = NSPoint(x: map.shownGrid.origin.x, y: map.shownGrid.origin.y)
 
         if map.shown.keepsAxes(of: map.kept) {
-            let lean = map.shown.inPlaneShift(of: map.kept)
-            roi.imageOrigin = NSPoint(x: Double(roi.imageOrigin.x) + lean.x, y: Double(roi.imageOrigin.y) + lean.y)
+            let lean = map.shown.inPlaneShift(of: map.kept), kept = map.keptGrid.origin
+            roi.moveImageOrigin(by: NSPoint(x: kept.x - roi.imageOrigin.x + lean.x, y: kept.y - roi.imageOrigin.y + lean.y))
             roi.setOriginAndSpacing(Float(map.shownGrid.spacing.x), Float(map.shownGrid.spacing.y), origin, false, false)
             return
         }
@@ -210,7 +297,7 @@ final class ReconstructionPlaneROIs {
             return NSPoint(x: spot.x, y: spot.y)
         }
 
-        if roi.type == .tText {
+        if roi.type == .tText || roi.type == .t2DPoint {
             var rect = roi.rect
             rect.origin = landed(rect.origin)
             rect.size.width *= CGFloat(map.keptGrid.spacing.x / map.shownGrid.spacing.x)
@@ -235,8 +322,10 @@ final class ReconstructionPlaneROIs {
     /// A lock keeps the user's hand off a ROI, and a locked ROI does not
     /// move: the plane's own move is not an edit, so the lock is lifted for
     /// it. A hidden ROI answers locked whatever its lock, which stays as it is.
+    /// So does the mark of a point of the series, whose lock is that point's:
+    /// put back on the mark, it would lock for good a point that is only hidden.
     private static func unlocked(_ roi: ROI, _ body: () -> Void) {
-        let locked = !roi.hidden && roi.locked
+        let locked = roi.parent == nil && !roi.hidden && roi.locked
         if locked { roi.locked = false }
         body()
         if locked { roi.locked = true }

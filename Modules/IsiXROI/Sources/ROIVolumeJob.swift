@@ -94,10 +94,23 @@ public struct ROIVolumeJob: Sendable {
         points.append(contentsOf: contour)
     }
 
-    /// Whether an image without ROI lies between two images with ROIs: the
-    /// values under ROIs with such a gap are not measured.
-    public var hasMissingImage: Bool {
-        zip(occupiedImages, occupiedImages.dropFirst()).contains { $0 + 1 < $1 }
+    /// The images without ROI between two images with ROIs. The volume leaves
+    /// their gaps out, and the values under ROIs with such a gap are not
+    /// measured.
+    public var missingImages: [Int] {
+        zip(occupiedImages, occupiedImages.dropFirst()).flatMap { Array(($0 + 1)..<max($0 + 1, $1)) }
+    }
+
+    /// The numbers of images as text, consecutive ones as a range: "4, 9–12",
+    /// in at most two lines of eight entries, which the ROI Volume window has
+    /// room for; "…" stands for the others.
+    public static func imageList(_ numbers: [Int]) -> String {
+        let entries = IndexSet(numbers).rangeView.map { range in
+            range.count == 1 ? "\(range.lowerBound)" : "\(range.lowerBound)–\(range.upperBound - 1)"
+        }
+        let shown = min(entries.count, 16)
+        return stride(from: 0, to: shown, by: 8).map { entries[$0..<min($0 + 8, shown)].joined(separator: ", ") }
+            .joined(separator: ",\r") + (shown < entries.count ? ", …" : "")
     }
 
     /// The failure of a volume of `volumeCm3` over `occupiedPlaneCount`

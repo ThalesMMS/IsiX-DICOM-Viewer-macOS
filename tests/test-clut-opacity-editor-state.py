@@ -106,12 +106,22 @@
    an open end's height on to the series' maximum, short of any curve above
    it; the editor drew the curve dropping to 0 at 3071 HU, and now draws it
    on to the top of its range, short of a curve above it.
+14. Series of a small range. Neighbouring points stood 10 units apart in any
+   series: in a PET in SUV, from 0 to 20, the new curve, at 9, 10, 11 and 12,
+   went to -9, -8, 2 and 12 as the editor opened, and no curve fitted in the
+   range. They now stand a 400th of the series' range apart, 10 at most, so
+   that a CT is edited as before, and the selected point is told from its
+   neighbours at that distance; the labels have decimals in a small range.
+15. The save sheet, with real alerts over it. A name with «/», or a failed
+   write, closed the sheet and gave the menu a name nothing was saved under;
+   a name in use replaced its CLUT without a word. The sheet now stays, with
+   the name typed and the curves, after an alert, and asks before replacing.
 
 CLUTOpacityView.swift is compiled as it is, with doubles for the VRView and
 its controller (the VRView's -setAdvancedCLUT: reads -redComponent of each
 color, as VRView does; a revision whose editor sent them through the former
 Objective-C++ bridge gets a double of the bridge), BrowserController (no
-database, so nothing is saved) and a private pasteboard in place of the
+database, except where a CLUT is saved or read) and a private pasteboard in place of the
 general one. Exceptions are caught in
 Objective-C. `<git revision>` as an optional argument reads the source from
 that revision: that is the negative control.
@@ -149,6 +159,7 @@ bridge = r'''
 #import <Accelerate/Accelerate.h>
 BRIDGE_IMPORT
 #import "HorosObjCException.h"
+#import "HorosAlertPanel.h"
 
 extern NSString* const OsirixUpdateVolumeDataNotification;
 extern NSString* const OsirixUpdateCLUTMenuNotification;
@@ -284,9 +295,10 @@ import AppKit
 final class VRController: NSObject {
     /// How many times the editor named the CLUT in the menu.
     static var named = 0
+    static var name: String?
     static let shared = VRController()
     func clutOpacityDrawer() -> HorosCLUTPanel? { nil }
-    func setCurCLUTMenu(_ name: String!) { VRController.named += 1 }
+    func setCurCLUTMenu(_ name: String!) { VRController.named += 1; VRController.name = name }
 }
 
 final class VRView: NSView {
@@ -1108,6 +1120,164 @@ if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "removal" {
             sameInVolume(view, "after \(step) following a CLUT chosen in the menu")
         }
     }
+    // 14. The points of a curve stand as close as the range of the series
+    // allows: a PET in SUV or an ADC map spans 20 units, or one. The window the
+    // editor gives the volume, which the VR sends back as it opens, leaves the
+    // new curve where it is, and a narrower one, or one far above it, takes it
+    // whole, in its proportions. In a CT they stay 10 HU apart, windowed or dragged.
+    for (low, high, opened, windowed) in [(0.0, 1.0, [0.45, 0.5, 0.55, 0.6], [0.0, 0.1, 0.2, 0.3]),
+                                          (0, 20, [9, 10, 11, 12], [0, 2, 4, 6]),
+                                          (-1024, 3071, [12, 202, 404, 549], [-160, -18.473, 131.9926, 240]),
+                                          (-1024, 3071, [12, 202, 404, 549], [500, 1207.6350, 1959.9628, 2500])] {
+        let label = "in a series from \(low) to \(high)", spacing = min(10, (high - low) / 400)
+        let view = CLUTOpacityView(frame: NSRect(x: 0, y: 0, width: 600, height: 200))
+        HARNESS_VR_VIEW
+        view.setHUmin(Float(low), HUmax: Float(high))
+        _ = render(view)
+        func xs() -> [Double] { curvePoints(view)[0].map { Double($0[0]) } }
+        func near(_ a: [Double], _ b: [Double]) -> Bool { a.count == b.count && zip(a, b).allSatisfy { abs($0 - $1) < 1e-3 * spacing + 1e-3 * (high > 50 ? 1 : 0) } }
+        /// The VR's answer to the window the editor gives it.
+        func sendWindowBack() {
+            view.setCLUTtoVRView(false)
+            var wl: Float = 0, ww: Float = 0
+            HarnessGetWL(&wl, &ww)
+            view.setWL(wl, ww: ww)
+        }
+        view.newCurve()
+        sendWindowBack()
+        pass()
+        if !near(xs(), opened) { fail("\(label) the editor opens with its curve at \(xs()), not at \(opened)") }
+
+        view.setWL(Float((windowed[0] + windowed[3]) / 2), ww: Float(windowed[3] - windowed[0]))
+        pass()
+        if !near(xs(), windowed) { fail("\(label) a window from \(windowed[0]) to \(windowed[3]) leaves the curve at \(xs()), not at \(windowed)") }
+
+        // The second point dragged to the top and past the third, also at the
+        // top, stops short of it; dragged back, it leaves the third in place.
+        let third = windowed[2]
+        view.replacePoint(at: 2, inCurveAt: 0, with: NSPoint(x: third, y: 0.999))
+        func drag(from: NSPoint, to: NSPoint) {
+            let transform = view.transform()
+            for (type, point) in [(NSEvent.EventType.leftMouseDown, from), (.leftMouseDragged, to), (.leftMouseUp, to)] {
+                let event = NSEvent.mouseEvent(with: type, location: transform.transform(point), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                               windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+                switch type {
+                case .leftMouseDown: view.mouseDown(with: event)
+                case .leftMouseUp: view.mouseUp(with: event)
+                default: view.mouseDragged(with: event)
+                }
+                pass()
+            }
+        }
+        let second = curvePoints(view)[0][1]
+        drag(from: NSPoint(x: Double(second[0]), y: Double(second[1])), to: NSPoint(x: third + spacing / 2, y: 1.2))
+        if !near(xs(), [windowed[0], third - spacing, third, windowed[3]]) {
+            fail("\(label) the second point dragged past the third, at \(third), leaves the curve at \(xs())")
+        }
+        let fourPixels = 4 / Double(view.transform().transformStruct.m11)
+        drag(from: NSPoint(x: third - spacing - fourPixels, y: 0.999), to: NSPoint(x: windowed[1], y: 0.4))
+        if !near(xs(), windowed) { fail("\(label) the second point dragged back from the third leaves the curve at \(xs()), not at \(windowed)") }
+        LABEL_CHECK
+    }
+
+    // 15. The save sheet: it closes, and the menu takes the name, only once
+    // the curves are saved, and a name in use is replaced only when asked.
+    do {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("horos-save-sheet-\(UUID().uuidString)").path
+        try! FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        HarnessSetCLUTsPath(folder)
+        func allowWriting(_ allowed: Bool) { try! FileManager.default.setAttributes([.posixPermissions: allowed ? 0o700 : 0o500], ofItemAtPath: folder) }
+        defer {
+            HarnessSetCLUTsPath(nil)
+            allowWriting(true)
+            try? FileManager.default.removeItem(atPath: folder)
+        }
+        func window(_ width: CGFloat, _ height: CGFloat) -> NSWindow {
+            let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: width, height: height), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            return window
+        }
+        let parent = window(600, 200), sheet = window(251, 79)
+        let view = editor(), field = NSTextField(string: ""), saveButton = NSButton()
+        saveButton.tag = 1
+        parent.contentView = view
+        sheet.contentView?.addSubview(field)
+        view.chooseNameAndSaveWindow = sheet
+        view.clutSavedName = field
+        view.newCurve()
+        parent.orderFront(nil)
+        defer { parent.orderOut(nil) }
+        func wait(_ done: () -> Bool) {
+            let limit = Date(timeIntervalSinceNow: 5)
+            while !done() && limit.timeIntervalSinceNow > 0 { pass() }
+        }
+        func sheetIsOpen() -> Bool { parent.attachedSheet === sheet }
+        func files() -> [String] { try! FileManager.default.contentsOfDirectory(atPath: folder).sorted() }
+        /// The name typed in the sheet, and its Save button.
+        func save(_ name: String) {
+            if !sheetIsOpen() { view.chooseNameAndSave(nil); wait(sheetIsOpen) }
+            field.stringValue = name
+            view.save(saveButton)
+            wait { sheet.attachedSheet != nil || !sheetIsOpen() }
+        }
+        /// Clicks a button of the alert over the sheet; false without that alert.
+        func answer(_ title: String) -> Bool {
+            func buttons(_ view: NSView) -> [NSButton] { ((view as? NSButton).map { [$0] } ?? []) + view.subviews.flatMap(buttons) }
+            guard let alert = sheet.attachedSheet, let button = alert.contentView.flatMap({ buttons($0).first { $0.title == title } }) else { return false }
+            button.performClick(nil)
+            wait { sheet.attachedSheet !== alert }
+            return true
+        }
+        let first = curvePoints(view)
+        /// The sheet after an attempt that saved nothing.
+        func expectOpen(_ when: String, _ name: String, _ named: Int, _ curves: [[[Float]]]) {
+            if !sheetIsOpen() || field.stringValue != name { fail("\(when), the sheet is \(sheetIsOpen() ? "open with the name \(field.stringValue)" : "closed")") }
+            if VRController.named != named { fail("\(when), the menu took the name \(VRController.name ?? "none")") }
+            if curvePoints(view) != curves { fail("\(when), the editor's curves changed") }
+        }
+
+        var named = VRController.named
+        save("Bone/Skin")
+        if !answer("OK") { fail("a name with «/» is not refused with an alert") }
+        expectOpen("after a name with «/»", "Bone/Skin", named, first)
+        named = VRController.named
+        allowWriting(false)
+        save("Bone")
+        if !answer("OK") { fail("a CLUT that could not be written raises no alert") }
+        allowWriting(true)
+        expectOpen("after a failed write", "Bone", named, first)
+        if files() != [] { fail("the refused names left the files \(files())") }
+
+        save("Bone")
+        if sheetIsOpen() || VRController.name != "Bone" || files() != ["Bone.plist"] {
+            fail("a CLUT saved as Bone leaves the sheet \(sheetIsOpen() ? "open" : "closed"), the menu at \(VRController.name ?? "none") and the files \(files())")
+        }
+        func savedPoints() -> [[[Float]]] {
+            ((CLUTOpacityView.presetFromFile(withName: "Bone")?["curves"] as? [[NSValue]]) ?? []).map { $0.map { [Float($0.pointValue.x), Float($0.pointValue.y)] } }
+        }
+        if savedPoints() != first { fail("the CLUT saved as Bone reads back as \(savedPoints())") }
+
+        view.newCurve()
+        let second = curvePoints(view)
+        named = VRController.named
+        save("Bone")
+        if !answer("Cancel") { fail("a name in use is taken without a question") }
+        expectOpen("after Cancel in the question", "Bone", named, second)
+        if savedPoints() != first { fail("the CLUT was replaced without a yes") }
+        // The write fails after the yes: the alert follows the question.
+        save("Bone")
+        allowWriting(false)
+        if !answer("Replace") { fail("a name in use, saved again, asks nothing") }
+        wait { sheet.attachedSheet != nil }
+        if !answer("OK") { fail("a replacement that could not be written raises no alert") }
+        allowWriting(true)
+        expectOpen("after a failed replacement", "Bone", named, second)
+        save("Bone")
+        if !answer("Replace") { fail("the question does not come back after a failed replacement") }
+        wait { !sheetIsOpen() }
+        if sheetIsOpen() || savedPoints() != second || VRController.name != "Bone" { fail("Replace leaves \(savedPoints().count) curves saved and the sheet \(sheetIsOpen() ? "open" : "closed")") }
+    }
+
     _ = runLoopKeeper
     print("removal done")
     exit(0)
@@ -1715,8 +1885,16 @@ if let nibPath = ProcessInfo.processInfo.environment["HOROS_CLUT_PANEL_NIB"] {
 }
 '''
 
+def login_volume_folder():
+    """The temporary folder macOS gives the user, on the volume of the login,
+    wherever TMPDIR points: LaunchServices refuses to launch an application
+    (error -10810) from an external volume."""
+    return subprocess.run(['getconf', 'DARWIN_USER_TEMP_DIR'], capture_output=True, text=True, check=True).stdout.strip()
+
+
 failures = []
-with tempfile.TemporaryDirectory(prefix='horos-clut-editor-') as tmp:
+with tempfile.TemporaryDirectory(prefix='horos-clut-editor-') as tmp, \
+        tempfile.TemporaryDirectory(prefix='horos-clut-probe-', dir=login_volume_folder()) as probe_tmp:
     p = Path(tmp)
     (p / 'CLUTOpacityView.swift').write_bytes(read('Horos/Sources/CLUTOpacityView.swift'))
     uses_bridge = b'CLUTOpacityViewVRBridge' in read('Horos/Sources/CLUTOpacityView.swift')
@@ -1738,13 +1916,16 @@ with tempfile.TemporaryDirectory(prefix='horos-clut-editor-') as tmp:
         current_main = current_main.replace(
             'NSKeyedArchiver.archivedData(withRootObject: valid)',
             'try! NSKeyedArchiver.archivedData(withRootObject: valid, requiringSecureCoding: false)')
+    # A former editor writes its labels whole, with nothing to ask it.
+    current_main = current_main.replace('LABEL_CHECK', '' if revision else (
+        'if view.labelFormat("%.0f") != (high > 50 ? "%.0f" : "%.4f") { fail("\\(label) the labels are written with \\(view.labelFormat("%.0f"))") }'))
     if not revision:
         current_main = current_main.replace('if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "overlap" {',
                                             PANEL_TEST + '\nif CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "overlap" {')
     (p / 'main.swift').write_text(current_main)
     # The editor's paste decodes through the restricted unarchiver,
     # which catches NSUnarchiver's exceptions with HorosObjCException.
-    for name in ('HorosObjCException.h', 'HorosObjCException.m'):
+    for name in ('HorosObjCException.h', 'HorosObjCException.m', 'HorosAlertPanel.h', 'HorosAlertPanel.m'):
         (p / name).write_bytes(read('Horos/Sources/' + name))
     swift_sources = [str(p / 'CLUTOpacityView.swift'), str(p / 'main.swift')]
     if not uses_bridge:
@@ -1753,6 +1934,11 @@ with tempfile.TemporaryDirectory(prefix='horos-clut-editor-') as tmp:
     # The save sheet ends through NSWindow's -orderOutAndEndSheet.
     (p / 'NSWindow+N2.swift').write_bytes(read('Nitrogen/Sources/NSWindow+N2.swift'))
     swift_sources.append(str(p / 'NSWindow+N2.swift'))
+    try:
+        (p / 'CLUTOpacityView+Saving.swift').write_bytes(read('Horos/Sources/CLUTOpacityView+Saving.swift'))
+        swift_sources.append(str(p / 'CLUTOpacityView+Saving.swift'))
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        pass   # a revision before it
     try:
         (p / 'HistoricalArchive.swift').write_bytes(read('Horos/Sources/HistoricalArchive.swift'))
         swift_sources.append(str(p / 'HistoricalArchive.swift'))
@@ -1810,11 +1996,12 @@ with tempfile.TemporaryDirectory(prefix='horos-clut-editor-') as tmp:
     if build.returncode:
         print(build.stderr[-2000:])
         failures.append('the doubles do not compile')
-    build = subprocess.run(['xcrun', 'clang', '-c', '-fobjc-exceptions', '-w', str(p / 'HorosObjCException.m'),
-                            '-o', str(p / 'HorosObjCException.o')], capture_output=True, text=True)
-    if build.returncode:
-        print(build.stderr[-2000:])
-        failures.append('HorosObjCException does not compile')
+    for name in ('HorosObjCException', 'HorosAlertPanel'):
+        build = subprocess.run(['xcrun', 'clang', '-c', '-fobjc-exceptions', '-w', str(p / f'{name}.m'),
+                                '-o', str(p / f'{name}.o')], capture_output=True, text=True)
+        if build.returncode:
+            print(build.stderr[-2000:])
+            failures.append(f'{name} does not compile')
     if not failures:
         warning_flags = ['-suppress-warnings'] if revision else [
             '-warnings-as-errors', '-swift-version', '6', '-default-isolation', 'MainActor',
@@ -1822,9 +2009,12 @@ with tempfile.TemporaryDirectory(prefix='horos-clut-editor-') as tmp:
         # The editor takes the rule of a curve's open end from IsiXVolumeRendering; a revision before that imports nothing.
         module_flags = isix_modules.module_flags('IsiXVolumeRendering', p / 'modules') \
             if b'import IsiXVolumeRendering' in read('Horos/Sources/CLUTOpacityView.swift') else []
+        # The reader of the legacy CLUTs walks an archive with IsiXROI's TypedStreamWalker.
+        if any(b'import IsiXROI' in Path(each).read_bytes() for each in swift_sources):
+            module_flags += isix_modules.module_flags('IsiXROI', p / 'modules')
         build = subprocess.run(['xcrun', 'swiftc', *warning_flags, *module_flags, '-import-objc-header', str(p / 'Bridge.h'),
                                 '-I', str(p), *swift_sources,
-                                str(p / 'Doubles.o'), str(p / 'HorosObjCException.o'), '-o', str(p / 'test')],
+                                str(p / 'Doubles.o'), str(p / 'HorosObjCException.o'), str(p / 'HorosAlertPanel.o'), '-o', str(p / 'test')],
                                capture_output=True, text=True)
         if build.returncode:
             print(build.stderr[-3000:])
@@ -1836,7 +2026,9 @@ with tempfile.TemporaryDirectory(prefix='horos-clut-editor-') as tmp:
         if not revision:
             # LaunchServices gives the existing AppKit probe its own GUI
             # identity; a bare CLI cannot become active/key on this SDK.
-            app = p / 'CLUTResponderProbe.app'
+            # It is opened, with all it reads and writes, from the login volume.
+            probe = Path(probe_tmp)
+            app = probe / 'CLUTResponderProbe.app'
             macos = app / 'Contents/MacOS'
             macos.mkdir(parents=True)
             shutil.copy2(p/'test', macos/'Probe')
@@ -1845,11 +2037,13 @@ with tempfile.TemporaryDirectory(prefix='horos-clut-editor-') as tmp:
                 'CFBundleExecutable': 'Probe', 'CFBundleName': 'CLUT Responder Probe',
                 'CFBundlePackageType': 'APPL',
             }))
-            stdout, stderr = p/'native.stdout', p/'native.stderr'
+            shutil.copytree(plist_folder, probe / plist_folder.name)
+            shutil.copy2(p/'CLUTPanel.nib', probe)
+            stdout, stderr = probe/'native.stdout', probe/'native.stderr'
             launched = subprocess.run(['open', '-n', '-W', '-a', str(app),
                                        '--stdout', str(stdout), '--stderr', str(stderr),
-                                       '--env', 'HOROS_PLIST_CLUTS=' + str(plist_folder),
-                                       '--env', 'HOROS_CLUT_PANEL_NIB=' + str(p/'CLUTPanel.nib')],
+                                       '--env', 'HOROS_PLIST_CLUTS=' + str(probe / plist_folder.name),
+                                       '--env', 'HOROS_CLUT_PANEL_NIB=' + str(probe/'CLUTPanel.nib')],
                                       capture_output=True, text=True, timeout=120)
             done = subprocess.CompletedProcess(launched.args, launched.returncode,
                 stdout.read_text() if stdout.exists() else '',
@@ -1901,5 +2095,7 @@ print('PASS: removing curves clears the selected curve and the colors, the selec
       'a curve\'s open end at 3071 HU stays out of its windowing and its square, '
       'and takes the colour given to the point before it, '
       'stays open after a click on its line or the Delete key on the point before it, and is drawn on as the volume holds it, '
+      'the points of a curve stand as close as the range of the series allows, 10 HU apart in a CT, '
+      'the save sheet closes only once the curves are saved and asks before it replaces a CLUT, '
       'the volume receives what the editor shows, Remove All Curves '
       'is undone and a CLUT loaded forgets the undo history')

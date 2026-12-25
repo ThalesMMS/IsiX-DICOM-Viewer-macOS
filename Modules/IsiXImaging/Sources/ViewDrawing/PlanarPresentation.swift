@@ -151,6 +151,16 @@ public enum PlanarPresentation {
         return isRGB && !packed && (fused || colorTransfer || redFactor != 1.0 || greenFactor != 1.0 || blueFactor != 1.0)
     }
 
+    /// The four tables of a fused picture that has its colours already, as the
+    /// ray caster of a volume gives them: the fusion's alpha table, and the
+    /// colours as they are, times the channel factors. The fused series' own
+    /// colour table made them; through it again, orange turns red.
+    public static func colouredPictureTable(alpha: UnsafePointer<UInt8>?, redFactor: Float, greenFactor: Float, blueFactor: Float) -> [UInt8] {
+        let same = (0..<256).map { UInt8($0) }
+        return colourTable(red: same, green: same, blue: same, alpha: alpha,
+                           redFactor: redFactor, greenFactor: greenFactor, blueFactor: blueFactor)
+    }
+
     /// The four tables a colour image's bytes are looked up in, alpha, red,
     /// green and blue, 256 entries each: the alpha table (the fusion's, or
     /// opaque), and the colours, times the channel factors when any is not 1,

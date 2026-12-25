@@ -101,6 +101,18 @@ for key, value in [('transferFunction', 'pix.transferTable'), ('transferLevel', 
     if 'snapshot["%s"] = %s' % (key, value) not in snapshot:
         failures.append('the snapshot does not pass %s as %s, which is what the host reads' % (key, value))
 
+# A window that is a sigmoid (VOI LUT Function) goes through the same stage,
+# with the table and the window the 8-bit representation is drawn with.
+sigmoid = snapshot[snapshot.index('} else if !source.volumeSlab && !noScale && pix.drawsSigmoidWindow {'):]
+sigmoid = sigmoid[:sigmoid.index('\n        }')]
+for key, value in [('transferFunction', 'SigmoidWindow.table'), ('transferLevel', 'pix.wl'),
+                   ('transferWidth', 'pix.ww * SigmoidWindow.span'), ('transferInverted', 'pix.displayInverted')]:
+    if 'snapshot["%s"] = %s' % (key, value) not in sigmoid:
+        failures.append('the snapshot does not pass %s as %s for a sigmoid window' % (key, value))
+display = read('Horos/Sources/DCMPix+Display.swift')
+if 'level: iwl,\n' + ' ' * 57 + 'window: iww * SigmoidWindow.span' not in display:
+    failures.append('the 8-bit representation does not draw a sigmoid window through its table')
+
 # --- one upload for both backends --------------------------------------------
 update = pilot[pilot.index('func update(_ next: PlanarFrame)'):pilot.index('func clear()')]
 textures = renderer[renderer.index('struct PlanarTextures'):renderer.index('final class PlanarMetalRenderer')]
@@ -270,6 +282,7 @@ long hostScale8(unsigned char *source, unsigned char *output, int width, int hei
 
 DRIVER = r'''
 import AppKit
+import IsiXImaging
 import Metal
 import OpenGL.GL
 
@@ -295,6 +308,8 @@ func expect(_ ok: Bool, _ reason: @autoclosure () -> String) { if !ok { print("F
             tables.append((name, hostTable4096(preset["Points"] as! [Any])!))
         }
         expect(tables.count == 4, "the menu's tables were not all built")
+        // And the curve of a window the file says is a sigmoid.
+        tables.append(("Sigmoid window", SigmoidWindow.table))
 
         // A PET-like source with odd dimensions: calibrated values across and
         // beyond each window, fractions, values on table-index boundaries, and
@@ -507,7 +522,7 @@ func expect(_ ok: Bool, _ reason: @autoclosure () -> String) { if !ok { print("F
             do { _ = try PlanarFrame(value); expect(false, "accepted a malformed \(key)") } catch {}
         }
         expect(source.withUnsafeBytes { Data($0) } == floats, "the source samples changed")
-        print("PASS: \(exact) texel-centre pixels exact (3 tables, Linear unchanged, 3 windows, both polarities, 1x/2x/3x\(pilot == nil ? "" : ", Metal 4 pilot identical")); \(compared) pixels against the original OpenGL program, \(boundary) float32 boundary cases; \(rgbChecked) RGB pixels exact")
+        print("PASS: \(exact) texel-centre pixels exact (4 tables, Linear unchanged, 3 windows, both polarities, 1x/2x/3x\(pilot == nil ? "" : ", Metal 4 pilot identical")); \(compared) pixels against the original OpenGL program, \(boundary) float32 boundary cases; \(rgbChecked) RGB pixels exact")
     }
 }
 '''

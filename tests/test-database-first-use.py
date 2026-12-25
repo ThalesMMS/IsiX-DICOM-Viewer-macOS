@@ -12,12 +12,17 @@ An installation that still opens a Horos database is recommended, before the
 database opens, to move to one of its own. Moving stops opening it, points the
 location at the folder holding it and imports its studies; keeping it can stop
 the question for that folder, except when opening it would upgrade its model.
+
+A folder that takes no files is refused with the reason before anything of the
+location is stored, and the question stays on screen; the alerts are answered
+by the test.
 """
 from pathlib import Path
 import plistlib,subprocess,sys,tempfile
 import xml.etree.ElementTree as ET
 root=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(root/'tests'))
+import isix_modules  # noqa: E402
 import process_graph_stand_in  # noqa: E402
 
 # In every language, the explanation of a Horos database left alone names the
@@ -25,7 +30,7 @@ import process_graph_stand_in  # noqa: E402
 # language's main menu, and no longer the import of DATABASE.noindex as files.
 LEFT_ALONE=('A Horos database was found at %@. It was not opened or changed: IsiX DICOM Viewer keeps a database of its own.\n\n'
  'To bring its studies over, choose File > Import > Import Studies from Horos or OsiriX… once this step is done. '
- 'The import takes the studies the Horos database lists, with their albums, comments and states, leaves out the files of '
+ 'The import takes the studies the Horos database lists, with their albums, comments, states and locks, leaves out the files of '
  'studies deleted in Horos, and asks whether to copy the files or only link to them.')
 literal=LEFT_ALONE.replace('\n','\\n')
 if 'NSLocalizedString("%s", comment: "First use, Horos database left alone")'%literal not in (root/'Horos/Sources/DatabaseFirstUse.swift').read_text():
@@ -190,10 +195,36 @@ assert(DatabaseLocation.adoptedHorosDirectories(launch).isEmpty,"moving stops op
 assert(launch.integer(forKey:"DEFAULT_DATABASELOCATION")==1 && launch.string(forKey:"DEFAULT_DATABASELOCATIONURL")==documents.path)
 assert(DatabaseFirstUse.horosDatabaseToOpen(defaults:launch,documents:documents)==nil)
 assert(DatabaseLocation.baseDirectory(forPath:documents.path,horosDataAdopted:{_ in false})==documents.appendingPathComponent("IsiX Data").path,"the database beside it")
-print("PASS: fresh install prompts, also beside a Horos database it explains and leaves alone; configured, explicit, existing and adopted locations preserved; each answer about a Horos database does what it says; an installation on a Horos database is asked, and moving or keeping does what it says")
+// A folder that takes no files: refused with the reason, asked again, nothing stored.
+MainActor.assumeIsolated {
+ _=NSApplication.shared // an alert needs it
+ var answers:[NSApplication.ModalResponse]=[],shown:[String]=[]
+ let answer:@convention(block)(NSAlert)->NSApplication.ModalResponse={ alert in
+  shown.append(alert.messageText+" "+alert.informativeText)
+  return answers.isEmpty ? .alertThirdButtonReturn : answers.removeFirst()
+ }
+ method_setImplementation(class_getInstanceMethod(NSAlert.self,#selector(NSAlert.runModal))!,imp_implementationWithBlock(answer))
+ let closed=documents.deletingLastPathComponent().appendingPathComponent("Closed").resolvingSymlinksInPath()
+ try! FileManager.default.createDirectory(at:closed,withIntermediateDirectories:true,attributes:[.posixPermissions:0o500])
+ defer {try? FileManager.default.setAttributes([.posixPermissions:0o700],ofItemAtPath:closed.path)}
+ let fresh="horos-first-use-refused-\(UUID().uuidString)",none=UserDefaults(suiteName:fresh)!
+ defer {none.removePersistentDomain(forName:fresh)}
+ // Use Documents, the refusal, then Quit at the question that is back.
+ answers=[.alertFirstButtonReturn,.alertFirstButtonReturn,.alertThirdButtonReturn]
+ assert(!DatabaseFirstUse.chooseLocation(defaults:none,documents:closed))
+ assert(shown.count==3 && shown[0]==shown[2] && shown[1].contains(closed.path) && shown[1].contains("cannot be kept"),"\(shown)")
+ assert((none.persistentDomain(forName:fresh) ?? [:]).isEmpty,"nothing stored")
+ assert(try! FileManager.default.contentsOfDirectory(atPath:closed.path).isEmpty)
+ try! FileManager.default.setAttributes([.posixPermissions:0o700],ofItemAtPath:closed.path)
+ answers=[.alertFirstButtonReturn];shown=[]
+ assert(DatabaseFirstUse.chooseLocation(defaults:none,documents:closed) && shown.count==1)
+ assert(none.string(forKey:"DEFAULT_DATABASELOCATIONURL")==closed.path && none.bool(forKey:DatabasePreferences.databaseLocationChoiceCompleted.name))
+ assert(try! FileManager.default.contentsOfDirectory(atPath:closed.path).isEmpty,"the database is made as it opens")
+}
+print("PASS: fresh install prompts, also beside a Horos database it explains and leaves alone; configured, explicit, existing and adopted locations preserved; each answer about a Horos database does what it says; an installation on a Horos database is asked, and moving or keeping does what it says; a folder that takes no files is refused and nothing is stored")
 '''
 with tempfile.TemporaryDirectory(prefix='horos-first-use-') as tmp:
  p=Path(tmp);(p/'main.swift').write_text(main)
  sources=['CloudFileAccess.swift','DatabaseLocation.swift','PreferencesContinuity.swift','ForeignDatabaseChoice.swift','DatabaseFirstUse.swift','MainActorCallbacks.swift']
- subprocess.run(['xcrun','--sdk','macosx','swiftc',*process_graph_stand_in.swift_flags(p/'isix'),*[str(root/'Horos/Sources'/s) for s in sources],str(p/'main.swift'),'-o',str(p/'test')],check=True,timeout=300)
+ subprocess.run(['xcrun','--sdk','macosx','swiftc',*process_graph_stand_in.swift_flags(p/'isix'),*isix_modules.module_flags('IsiXStorage',p/'isix'),'-Xlinker','-force_load','-Xlinker',str(p/'isix'/'libIsiXStorage.a'),*[str(root/'Horos/Sources'/s) for s in sources],str(p/'main.swift'),'-o',str(p/'test')],check=True,timeout=300)
  subprocess.run([str(p/'test'),str(p/'Documents')],check=True,timeout=120)

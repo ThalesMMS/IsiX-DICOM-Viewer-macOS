@@ -14,19 +14,19 @@ import AppKit
 
 /// The placeholders of the series a DICOMweb node's rule left out of the
 /// selected study, as the preview, the viewers' series list and the cells'
-/// action reach them; the browser's ViewerOpener makes and lays them out.
+/// action reach them; ExcludedSeriesCells makes and lays them out.
 extension BrowserController {
 
     /// What the thumbnails show after the series of the selected study.
     @objc var horosExcludedSeries: [ExcludedSeries] {
-        get { viewerOpener.excludedSeries }
-        set { viewerOpener.excludedSeries = newValue }
+        get { viewerOpener.excludedSeriesCells.series }
+        set { viewerOpener.excludedSeriesCells.series = newValue }
     }
 
     /// The placeholders of `item` when it is a study, none otherwise.
     @objc(horosPrepareExcludedSeriesOf:)
     func horosPrepareExcludedSeries(of item: Any?) {
-        viewerOpener.prepareExcludedSeries(of: item)
+        viewerOpener.excludedSeriesCells.prepare(for: item)
     }
 
     /// The placeholders of a local study: neither their series nor their middle
@@ -34,15 +34,15 @@ extension BrowserController {
     @objc(horosExcludedSeriesOfLocalStudy:database:)
     static func horosExcludedSeries(ofLocalStudy study: DicomStudy, database: String) -> [ExcludedSeries] {
         guard let uid = study.studyInstanceUID else { return [] }
-        return ViewerOpener.excludedSeries(ofLocalStudy: study, studyUID: uid, database: database)
+        return ExcludedSeriesCells.placeholders(ofLocalStudy: study, studyUID: uid, database: database)
     }
 
     /// Fills the cells after the series' with the placeholders.
     @objc func horosLayOutExcludedSeriesCells() {
-        viewerOpener.layOutExcludedSeriesCells()
+        viewerOpener.excludedSeriesCells.layOut()
     }
 
     @objc func horosRetrieveExcludedSeries(_ sender: Any?) {
-        ViewerOpener.retrieveExcludedSeries(sender)
+        ExcludedSeriesCells.retrieve(sender)
     }
 }

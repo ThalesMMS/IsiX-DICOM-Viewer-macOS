@@ -27,15 +27,14 @@ static IsiXLegacyDatabaseBridge *Bridge(void) { return [IsiXLegacyDatabaseBridge
     NSMutableData *ownPixels;
     long width, height;
     int samplesPerPixel, bitsPerSample;
-    BOOL isSigned, positionSet, slicePositionSet, geometrySet;
+    BOOL isSigned, modalityAsSource, positionSet, slicePositionSet, geometrySet;
     int offset;
     float slope, spacingX, spacingY, slicePosition;
     double sliceThickness;
     float orientation[6], position[3];
     long windowWidth, windowLevel;
     NSString *seriesDescription, *seriesUID;
-    NSNumber *seriesNumber;
-    long instanceNumber;
+    long seriesNumber, instanceNumber;
 }
 
 @synthesize metaDataDict, rotateRawDataBy90degrees;
@@ -81,6 +80,9 @@ static NSMutableDictionary<NSString*, NSDictionary*> *KnownFiles(void)
     windowLevel = -1;
     seriesDescription = @"IsiX SC";
     seriesUID = [IsiXLegacyDatabaseBridge freshUID];
+    // Each -writeDCMFile: is a request of its own: without a number here, the
+    // images of an exporter given none would not be sure to have the same.
+    seriesNumber = 5000;
     instanceNumber = 1;
     return self;
 }
@@ -133,19 +135,19 @@ static NSMutableDictionary<NSString*, NSDictionary*> *KnownFiles(void)
 - (void) setSigned: (BOOL) s { isSigned = s; }
 - (void) setOffset: (int) o { offset = o; }
 - (void) setSlope: (float) s { slope = s; }
-- (void) setModalityAsSource: (BOOL) v {}
+- (void) setModalityAsSource: (BOOL) v { modalityAsSource = v; }
 - (NSString*) seriesDescription { return seriesDescription; }
 - (void) setSeriesDescription: (NSString*) desc { seriesDescription = [desc copy]; }
 
 - (void) setSeriesNumber: (long) no
 {
-    if (seriesNumber.longValue != no) seriesUID = [IsiXLegacyDatabaseBridge freshUID];
-    seriesNumber = @(no);
+    if (seriesNumber != no) seriesUID = [IsiXLegacyDatabaseBridge freshUID];
+    seriesNumber = no;
 }
 
 - (void) beginSeriesWithNumber: (long) no
 {
-    seriesNumber = @(no);
+    seriesNumber = no;
     seriesUID = [IsiXLegacyDatabaseBridge freshUID];
     instanceNumber = 1;
 }
@@ -223,9 +225,9 @@ static NSMutableDictionary<NSString*, NSDictionary*> *KnownFiles(void)
     }
     NSArray *level = windowWidth != -1 ? @[@(windowWidth), @(windowLevel)] : nil;
     NSString *written = [Bridge() writeDerivedImageWithStudy: source[@"study"] source: source[@"sop"] seriesUID: seriesUID
-                                                seriesNumber: seriesNumber seriesDescription: seriesDescription ?: @""
+                                                seriesNumber: @(seriesNumber) seriesDescription: seriesDescription ?: @""
                                               instanceNumber: instanceNumber samples: samples width: width height: height
-                                                       color: color geometry: geometry windowLevel: level path: dstPath];
+                                                       color: color keepsModality: modalityAsSource geometry: geometry windowLevel: level path: dstPath];
     if (written) instanceNumber++;
     return written;
 }

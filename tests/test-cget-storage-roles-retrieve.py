@@ -19,7 +19,9 @@ tools/serve-cget-fixture.py is the node, under a Python with pynetdicom:
 - with --refuse-storage-roles scp, the first form is associated with no storage
   context accepted, and released without a C-GET; both roles and no role
   selection are answered without a role selection item and the study arrives
-  on contexts accepted with the default roles.
+  on contexts accepted with the default roles;
+- with --video, a node that converts nothing also serves a video, which arrives
+  in the syntax it is stored in, MPEG-4.
 
 Which form follows which, and what is remembered of a node, is the rule of
 GetStorageRoles in IsiXDICOMNetwork, tested there; the Swift that applies it
@@ -61,7 +63,7 @@ DRIVER = r'''
 // The C-MOVE loop is the application's own and is not exercised here.
 OFCondition HorosDIMSEMoveUser(T_ASC_Association*, T_ASC_PresentationContextID, T_DIMSE_C_MoveRQ*, DcmDataset*,
     DIMSE_MoveUserCallback, void*, T_DIMSE_BlockingMode, int, T_ASC_Network*, DIMSE_SubOpProviderCallback, void*,
-    T_DIMSE_C_MoveRSP*, DcmDataset**, DcmDataset**, OFBool) { return EC_IllegalCall; }
+    T_DIMSE_C_MoveRSP*, DcmDataset**, DcmDataset**, OFBool, NSUInteger (NS_NOESCAPE ^)(void), int) { return EC_IllegalCall; }
 
 static NSString *receiving, *published;
 static int stored = 0;
@@ -150,7 +152,10 @@ int main(int argc, char **argv)
 '''
 
 INSTANCES = 6
-SERVED_CLASSES = 4
+# One for each of the four classes served, and one more for the video of the
+# multiframe ultrasound.
+SERVED_CONTEXTS = 5
+VIDEO_CLASS, VIDEO_SYNTAX = b'1.2.840.10008.5.1.4.1.1.77.1.1.1', b'1.2.840.10008.1.2.4.102'
 failures = []
 
 
@@ -229,11 +234,11 @@ check('failure.refusedInEveryForm && getBatchRefusal?.hold(notice: response, of:
       'in a retrieve of several studies each study refused in every form gives its own notice')
 # One memory for a retrieve: made where a queued retrieve begins, for all its
 # turns, or by the retrieve itself when it has no turns.
-queued = query[query.index('nonisolated func performQueuedRetrieve('):query.index('nonisolated func performRetrieve(_ array: [Any], turns:')]
+queued = query[query.index('nonisolated func performQueuedRetrieve('):query.index('nonisolated func performRetrieve(_ array: [Any], to destination: DICOMNode?, turns:')]
 check(query.count('GetBatchRefusal()') == 2 and 'let getRefusals = batch ? batchRefusals ?? GetBatchRefusal() : nil' in query,
       'the refusals of a retrieve of several studies are not of that retrieve alone')
 check(queued.index('let getRefusals = GetBatchRefusal()') < queued.index('while true {')
-      and 'self.performRetrieve(handed.items, turns: turns, getRefusals: getRefusals)' in queued,
+      and 'self.performRetrieve(handed.items, to: destination, turns: turns, getRefusals: getRefusals)' in queued,
       'a queued retrieve makes a new memory of the refusals in each turn')
 batch = query[query.index('let getRefusals = batch ? batchRefusals ?? GetBatchRefusal() : nil'):]
 asked = batch.index('object.move(d as? [AnyHashable: Any]')
@@ -289,10 +294,10 @@ with tempfile.TemporaryDirectory(prefix='isix-cget-storage-roles-') as temporary
     (work / 'build').mkdir()
     executable = build(work / 'build', DRIVER, extra=[ADAPTERS / 'IsiXDCMTKQueryRetrieveSCU.mm'],
                        extra_mrc=[ADAPTERS / 'IsiXDCMTKGetUser.mm'])
-    arrived = {'associated': 1, 'service': 1, 'storage': SERVED_CLASSES, 'sent': 1, 'good': 1, 'completed': INSTANCES,
+    arrived = {'associated': 1, 'service': 1, 'storage': SERVED_CONTEXTS, 'sent': 1, 'good': 1, 'completed': INSTANCES,
                'failed': 0, 'status': 0, 'stored': INSTANCES, 'released': 1, 'files': INSTANCES, 'left': 0}
     refused = {'associated': 1, 'service': 1, 'storage': 0, 'sent': 0, 'stored': 0, 'released': 1, 'files': 0, 'left': 0}
-    for name, options, forms in (('standard', (), (0,)), ('refusing', ('--refuse-storage-roles', 'scp'), (0, 1, 2))):
+    for name, options, forms in (('standard', (), (0,)), ('video', ('--video',), (0, 1)), ('refusing', ('--refuse-storage-roles', 'scp'), (0, 1, 2))):
         folder = work / name
         folder.mkdir()
         process, port, study = serve(python, folder / 'node', *options)
@@ -309,16 +314,28 @@ with tempfile.TemporaryDirectory(prefix='isix-cget-storage-roles-') as temporary
         check(proposed == [[('scp', 'both', 'none')[form]] for form in forms], '%s: the node saw the forms %r' % (name, proposed))
         for association, form in zip(associations, forms):
             # One role selection item for each storage class proposed, or none at all.
-            classes = len(association['contexts']) - 1
+            classes = len({context['abstractSyntax'] for context in association['contexts']}) - 1
             check(classes > 100, '%s: %d storage classes were proposed' % (name, classes))
             check(association['roleSelectionItems'] == (0 if form == 2 else classes),
                   '%s: form %d carried %d role selection items for %d storage classes'
                   % (name, form, association['roleSelectionItems'], classes))
         accepted = [a['storageContextsAccepted'] for a in associations]
         retrievals = record.get('retrievals', [])
-        if name == 'standard':
+        if name == 'video':
+            # Its class has one accepted context, the one of the video syntaxes.
+            whole = {**arrived, **{key: INSTANCES + 1 for key in ('completed', 'stored', 'files')}, 'storage': SERVED_CONTEXTS + 1}
+            for form in forms:
+                check({k: answers[form].get(k) for k in whole} == whole, 'video: form %d did not bring the study with its video: %r'
+                      % (form, answers[form]))
+                # The file meta information names the class and the syntax, and
+                # the stream is the one the node holds.
+                videos = [data for data in (path.read_bytes() for path in (folder / ('published-%d' % form)).iterdir())
+                          if VIDEO_CLASS in data[:1024]]
+                check(len(videos) == 1 and VIDEO_SYNTAX in videos[0][:1024] and bytes(range(256)) * 64 in videos[0],
+                      'video: form %d did not keep the video in the syntax it is stored in' % form)
+        elif name == 'standard':
             check({k: answers[0].get(k) for k in arrived} == arrived, 'standard: the first form did not bring the study: %r' % answers[0])
-            check(accepted == [SERVED_CLASSES], 'standard: the node accepted %r storage contexts' % accepted)
+            check(accepted == [SERVED_CONTEXTS], 'standard: the node accepted %r storage contexts' % accepted)
             check(len(retrievals) == 1, 'standard: the node served %d C-GETs' % len(retrievals))
         else:
             check({k: answers[0].get(k) for k in refused} == refused,
@@ -326,7 +343,7 @@ with tempfile.TemporaryDirectory(prefix='isix-cget-storage-roles-') as temporary
             for form in (1, 2):
                 check({k: answers[form].get(k) for k in arrived} == arrived,
                       'refusing: form %d did not bring the study on contexts of the default roles: %r' % (form, answers[form]))
-            check(accepted == [0, SERVED_CLASSES, SERVED_CLASSES], 'refusing: the node accepted %r storage contexts' % accepted)
+            check(accepted == [0, SERVED_CONTEXTS, SERVED_CONTEXTS], 'refusing: the node accepted %r storage contexts' % accepted)
             check(all(a['roleSelectionItemsAnswered'] == 0 for a in associations),
                   'refusing: the node answered role selection items')
             check(len(retrievals) == 2, 'refusing: the node served %d C-GETs, expected the two of the accepted forms' % len(retrievals))
@@ -336,4 +353,5 @@ for failure in failures:
 if failures:
     sys.exit(1)
 print('ok: a standard node brings the study to the SCP role on one association; a node that refuses that role is '
-      'released without a C-GET, and brings the study with both roles and without role selection')
+      'released without a C-GET, and brings the study with both roles and without role selection; a video '
+      'arrives in its own syntax')

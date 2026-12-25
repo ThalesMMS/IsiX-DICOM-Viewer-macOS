@@ -49,12 +49,10 @@ public enum PETSUVConversion {
     /// and weight, and SUV values at all.
     public static func canConvert(isRGB: Bool, units: String?, philipsFactor: Float,
                                   radionuclideTotalDoseCorrected: Float, patientsWeight: Float, hasSUV: Bool) -> Bool {
-        if isRGB { return false }
-        if !(units == "CNTS" && philipsFactor != 0) {
-            if radionuclideTotalDoseCorrected <= 0 { return false }
-            if patientsWeight <= 0 { return false }
-        }
-        return hasSUV
+        guard !isRGB, hasSUV else { return false }
+        if units == "CNTS" { return philipsFactor.isFinite && philipsFactor > 0 }
+        return units == "BQML" && radionuclideTotalDoseCorrected.isFinite &&
+               radionuclideTotalDoseCorrected > 0 && patientsWeight.isFinite && patientsWeight > 0
     }
 
     /// The factor that turns the values of a slice into SUV: the Philips

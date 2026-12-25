@@ -105,6 +105,19 @@ public final class WADOCredentials: NSObject {
         server.removeObject(forKey: identifierKey)
     }
 
+    /// Removes from the Keychain the credentials of the nodes `before` that no
+    /// node `after` names. The change of the list stands when the Keychain
+    /// refuses: the log says so, without the item's identifier.
+    static func removeUnused(before: [PropertyListValue], after: [PropertyListValue]) {
+        for identifier in WADOCredentialRules.unusedIdentifiers(before: before, after: after) {
+            do {
+                try DICOMwebCredentials.remove(identifier: identifier)
+            } catch {
+                NSLog("WADO: the credential of a node that left Locations could not be removed from the Keychain (%ld)", (error as NSError).code)
+            }
+        }
+    }
+
     // MARK: Migration
 
     /// Moves every plain `WADOPassword` of `SERVERS` to the Keychain and

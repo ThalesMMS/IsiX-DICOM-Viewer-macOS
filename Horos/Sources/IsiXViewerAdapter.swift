@@ -11,8 +11,87 @@
 import AppKit
 @_spi(IsiXHost) import IsiXPluginKit
 import IsiXROI
+import IsiXImaging
 import IsiXSegmentation
 import Synchronization
+
+/// A reader's accepted component in the current native image grid. The
+/// ordinal is local to this snapshot. No patient, study, file or ROI names.
+struct ReviewedMaskTarget: Codable, Sendable {
+    let organ: String
+    let component, label, z, x, y, width, height: Int
+    let volumeMM3: Double
+    let contrast: String
+    let segmentsMM3: [String: Double]
+
+    /// The same target on the image `z` of the viewer.
+    func at(_ z: Int) -> Self {
+        Self(organ: organ, component: component, label: label, z: z, x: x, y: y, width: width, height: height,
+             volumeMM3: volumeMM3, contrast: contrast, segmentsMM3: segmentsMM3)
+    }
+}
+
+/// Optional in-process reader for clients that also run on earlier hosts.
+/// Require an authorized handle to the actual layer and version the payload
+/// separately from the stable plugin ABI.
+@MainActor @objc(IsiXReviewedMaskAccess)
+private final class ReviewedMaskAccess: NSObject {
+    private struct Snapshot: Encodable {
+        let version = 1
+        let phase, columns, rows, slices: Int
+        let targets: [ReviewedMaskTarget]
+    }
+    private typealias Check = @MainActor @Sendable () -> Bool
+    private typealias Read = @MainActor @Sendable () async throws -> (Data, Check)?
+
+    @objc static func request(_ request: NSMutableDictionary) {
+        guard let handle = request["viewer"] as? IsiXViewer,
+              let descriptor = request["layer"] as? IsiXMaskLayer,
+              (try? handle.maskLayers().contains(descriptor)) == true,
+              let adapter = IsiXPluginHost.shared.viewer(withID: handle.id) as? IsiXViewerAdapter,
+              let (layer, frames, places) = adapter.reviewedMask(descriptor) else { return }
+        let id = layer.id, key = layer.key, revision = layer.voxelRevision
+        let saved = layer.currentSeriesInstanceUID, review = layer.anatomyReview
+        let read: Read = {
+            let worker = Task.detached(priority: .utility) { () throws -> (Data, PulmonaryReviewFile?) in
+                try Task.checkCancellation()
+                var targets: [ReviewedMaskTarget]
+                var file: PulmonaryReviewFile?
+                if review?.kind == .liver {
+                    targets = ViewerMaskLayers.liverTargets(in: layer, frames: frames)
+                } else {
+                    var session = try PulmonaryReviewSession(layer: layer, frames: frames)
+                    file = try PulmonaryReviewFile(folder: PulmonaryReviewSession.localFolder, session: &session)
+                    targets = try session.acceptedSections(frames: frames).map {
+                        ReviewedMaskTarget(organ: "lung", component: $0.seed, label: 2, z: $0.slice,
+                            x: $0.x, y: $0.y, width: $0.width, height: $0.height,
+                            volumeMM3: $0.volumeMM3, contrast: "unknown", segmentsMM3: [:])
+                    }
+                }
+                try Task.checkCancellation()
+                targets = targets.map { $0.at(places[$0.z]) }
+                let snapshot = Snapshot(phase: key.phase, columns: layer.volume.columns,
+                                        rows: layer.volume.rows, slices: layer.volume.slices, targets: targets)
+                return (try JSONEncoder().encode(snapshot), file)
+            }
+            let (data, file) = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: { worker.cancel() }
+            try Task.checkCancellation()
+            let check: Check = {
+                guard (try? handle.maskLayers().contains(descriptor)) == true,
+                      let (current, source, now) = adapter.reviewedMask(descriptor),
+                      current.id == id, current.key == key, current.voxelRevision == revision,
+                      current.currentSeriesInstanceUID == saved, current.anatomyReview == review,
+                      source == frames, now == places else { return false }
+                return file?.isCurrent ?? true
+            }
+            guard check() else { return nil }
+            return (data, check)
+        }
+        request["read"] = read
+    }
+}
 
 /// The identities the plugin API gives the application's objects: one
 /// identifier per 2D viewer, kept for as long as the viewer lives, one per
@@ -23,7 +102,6 @@ final class IsiXObjectIdentities {
     typealias ROIPlace = ROIIdentityIndex<ROI>.Place
 
     private let viewerIDs = NSMapTable<ViewerController, NSUUID>.weakToStrongObjects()
-    private let pixCommits = NSMapTable<DCMPix, NSNumber>.weakToStrongObjects()
     private var closed = Set<IsiXViewerID>()
     /// The ROIs of each open viewer a plugin was told of, by identifier.
     private var roiIndexes: [IsiXViewerID: ROIIdentityIndex<ROI>] = [:]
@@ -108,13 +186,6 @@ final class IsiXObjectIdentities {
     }
 
     func isClosed(_ id: IsiXViewerID) -> Bool { closed.contains(id) }
-
-    /// How many times plugins committed pixels to this image.
-    func commitCount(of pix: DCMPix) -> UInt64 { pixCommits.object(forKey: pix)?.uint64Value ?? 0 }
-
-    func countCommit(to pix: DCMPix) {
-        pixCommits.setObject(NSNumber(value: commitCount(of: pix) + 1), forKey: pix)
-    }
 }
 
 /// A 2D viewer for plugins. It holds the viewer weakly and hands out copies
@@ -143,6 +214,27 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         return viewer
     }
 
+    /// A layer a reader reviewed, the images its slices are of, and where the
+    /// viewer's stack has each: a 3D window may have turned it since.
+    fileprivate func reviewedMask(_ descriptor: IsiXMaskLayer) -> (MaskLayer, [MaskSourceSlice], places: [Int])? {
+        guard let viewer = try? openViewer(), Int(viewer.curMovieIndex()) == descriptor.phase,
+              let owner = ViewerMaskLayers.existing(for: viewer), !owner.masksHidden, owner.globalOpacity > 0,
+              let layer = owner.hostLayer(descriptor.id.rawValue), layer.isVisible, layer.opacity > 0,
+              layer.key.phase == descriptor.phase, owner.shownSeriesInstanceUID == layer.key.seriesInstanceUID,
+              layer.volume.columns == descriptor.columns, layer.volume.rows == descriptor.rows,
+              layer.volume.slices == descriptor.slices, let laid = owner.navigationImages(layer: layer) else { return nil }
+        if PulmonaryCandidates.accepts(layer), layer.anatomyReview == nil,
+           let frames = ViewerPulmonarySource.frames(layer: layer, viewer: viewer) {
+            return (layer, frames, laid.indices)
+        }
+        guard layer.anatomyReview?.kind == .liver,
+              let frames = ViewerMaskLayers.reviewFrames(of: layer, in: viewer),
+              frames.count == descriptor.slices, frames.allSatisfy({ $0.frameNumber == nil }),
+              laid.images.allSatisfy({ $0.modalityString == "CT" })
+        else { return nil }
+        return (layer, frames, laid.indices)
+    }
+
     private func phaseCount(_ viewer: ViewerController) -> Int { max(Int(viewer.maxMovieIndex()), 1) }
 
     /// The ROIs of one image, as the viewer keeps them.
@@ -151,6 +243,13 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
     /// The viewer's lists of ROIs of a time point, one per image.
     static func roiLists(of viewer: ViewerController, phase: Int) -> [ROIList?] {
         ((viewer.roiList(phase) as NSArray?) ?? []).map { $0 as? ROIList }
+    }
+
+    /// The ROIs of one image alone: a plugin that goes through a series asks
+    /// for each, and the lists of the others are not gone through every time.
+    private static func roiList(of viewer: ViewerController, slice: Int, phase: Int) -> ROIList? {
+        guard let lists = viewer.roiList(phase), (0..<lists.count).contains(slice) else { return nil }
+        return lists[slice] as? ROIList
     }
 
     private struct Located {
@@ -168,8 +267,7 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         let list: NSMutableArray = viewer.pixList(p) ?? NSMutableArray()
         let s = slice ?? Int(viewer.imageView()?.curImage ?? 0)
         guard (0..<list.count).contains(s), let pix = list[s] as? DCMPix else { throw IsiXPluginError.sliceOutOfRange(s) }
-        let lists = Self.roiLists(of: viewer, phase: p)
-        return Located(viewer: viewer, pix: pix, slice: s, phase: p, rois: s < lists.count ? lists[s] : nil)
+        return Located(viewer: viewer, pix: pix, slice: s, phase: p, rois: Self.roiList(of: viewer, slice: s, phase: p))
     }
 
     // MARK: series and images
@@ -177,7 +275,7 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
     func seriesSummary() throws -> IsiXSeriesSummary {
         let viewer = try openViewer()
         let series = viewer.currentSeries()
-        return IsiXSeriesSummary(sliceCount: (viewer.pixList(Int(viewer.curMovieIndex())) ?? NSMutableArray()).count,
+        return IsiXSeriesSummary(sliceCount: viewer.pixList(Int(viewer.curMovieIndex()))?.count ?? 0,
                                  phaseCount: phaseCount(viewer),
                                  currentSlice: Int(viewer.imageView()?.curImage ?? 0),
                                  currentPhase: Int(viewer.curMovieIndex()),
@@ -207,16 +305,26 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         viewer.setMovieIndex(Int16(phase))
     }
 
-    /// Identifies the image's buffer as it is now: the image object, its
-    /// buffer's address and the commits made to it.
+    /// Identifies the image's pixels as they are now: the number the image
+    /// gives them, which a commit and an edit of the application's own change
+    /// and no other image ever has, and the buffer that holds them.
     private func token(of pix: DCMPix) -> UInt64 {
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        for value in [UInt64(UInt(bitPattern: ObjectIdentifier(pix).hashValue)),
-                      UInt64(UInt(bitPattern: pix.fImage)), identities.commitCount(of: pix),
+        for value in [UInt64(UInt(bitPattern: pix.fImage)), pix.pixelsVersion,
                       UInt64(bitPattern: Int64(pix.pwidth)), UInt64(bitPattern: Int64(pix.pheight)), pix.isRGB ? 1 : 0] {
             hash = (hash ^ value) &* 0x0000_0100_0000_01B3
         }
         return hash
+    }
+
+    /// OsirixUpdateVolumeData: the application changed the pixels of a time
+    /// point in place. Most edits say so to each image too; those of a window
+    /// on the volume, which writes in its buffer, only here. The notice of the
+    /// commits names their images, each marked as it was written: a plugin
+    /// that reads and commits image by image goes on.
+    static func volumeChanged(_ note: Notification) {
+        guard note.userInfo?[ViewerWrittenImages.key] == nil else { return }
+        for pix in (note.object as? [DCMPix]) ?? [] { pix.renewPixelsVersion() }
     }
 
     static func geometry(of pix: DCMPix) -> IsiXImageGeometry {
@@ -241,6 +349,12 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
     func image(slice: Int?, phase: Int?) throws -> IsiXImage {
         let located = try locate(slice: slice, phase: phase)
         let pix = located.pix
+        let pixels = try Self.copiedPixels(of: pix)
+        return IsiXImage(version: IsiXImageVersion(viewer: viewerID, slice: located.slice, phase: located.phase, token: token(of: pix)),
+                         geometry: Self.geometry(of: pix), attributes: attributes(of: located), pixels: pixels)
+    }
+
+    static func copiedPixels(of pix: DCMPix) throws -> IsiXPixelData {
         let width = Int(pix.pwidth), height = Int(pix.pheight)
         guard width > 0, height > 0, let buffer = pix.fImage else { throw IsiXPluginError.hostFailure("The image has no pixels.") }
         let pixels: IsiXPixelData
@@ -259,8 +373,7 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
             pixels = .float32(try IsiXPixelBuffer(width: width, height: height,
                                                   samples: Array(UnsafeBufferPointer(start: buffer, count: width * height))))
         }
-        return IsiXImage(version: IsiXImageVersion(viewer: viewerID, slice: located.slice, phase: located.phase, token: token(of: pix)),
-                         geometry: Self.geometry(of: pix), attributes: attributes(of: located), pixels: pixels)
+        return pixels
     }
 
     private func attributes(of located: Located) -> IsiXImageAttributes {
@@ -268,9 +381,14 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         // The image's own series and study: the phases of a 4D viewer may be
         // series of their own, and the viewer's are those of the phase shown.
         let series = pix.imageObj()?.series ?? located.viewer.currentSeries()
+        return Self.attributes(of: pix, series: series, study: series?.study?.studyInstanceUID ?? located.viewer.currentStudy()?.studyInstanceUID)
+    }
+
+    static func attributes(of pix: DCMPix, series: DicomSeries?, study: String?) -> IsiXImageAttributes {
+        let acquisition = (pix.value(forKey: "acquisitionTime") as? Date) ?? pix.imageObj()?.date
         return IsiXImageAttributes(
             modality: pix.modalityString ?? series?.modality,
-            studyInstanceUID: series?.study?.studyInstanceUID ?? located.viewer.currentStudy()?.studyInstanceUID,
+            studyInstanceUID: study,
             seriesInstanceUID: series?.seriesDICOMUID ?? series?.seriesInstanceUID,
             sopInstanceUID: pix.imageObj()?.sopInstanceUID(),
             echoTime: pix.echotime.flatMap { Double($0) },
@@ -278,8 +396,8 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
             // The image's own acquisition time; without one (it is kept only
             // for some modalities), the date and time the database filed the
             // image under: acquisition, else content, series or study.
-            acquisitionDate: (pix.value(forKey: "acquisitionTime") as? Date) ?? pix.imageObj()?.date,
-            rescaleSlope: Double(pix.slope), rescaleIntercept: Double(pix.offset), isSUV: pix.suvConverted)
+            acquisitionDate: acquisition?.addingTimeInterval(pix.cineFrameOffsetSeconds ?? 0),
+            rescaleSlope: Double(pix.slope), rescaleIntercept: Double(pix.offset), isSUV: pix.valuesAreSUV)
     }
 
     func attributes(slice: Int?, phase: Int?) throws -> IsiXImageAttributes {
@@ -326,10 +444,7 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         @unknown default:
             throw IsiXPluginError.dimensionMismatch
         }
-        identities.countCommit(to: pix)
-        pix.computePixMinPixMax()
-        pix.needToCompute8bitRepresentation = true
-        located.viewer.needsDisplayUpdate()
+        ViewerWrittenImages.wrote(pix, at: located.phase, rois: (located.rois as? [ROI]) ?? [], in: located.viewer)
     }
 
     /// A new viewer with copies of the source images whose pixels are the
@@ -361,6 +476,15 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
             }
             guard let copy = source.pix.copy() as? DCMPix else { throw IsiXPluginError.hostFailure("The source image could not be copied.") }
             copy.fImage = destination
+            // Computed values are not of the source's Image Type, by which MR series share a window.
+            copy.imageType = nil
+            copy.valuesWereReplaced = true
+            // Nor of its unit, unless the plugin says so.
+            switch series.valueUnit {
+            case .source: break
+            case .named(let unit): copy.calculatedUnit = unit
+            default: copy.calculatedUnit = ""
+            }
             copy.tot = series.images.count
             copy.frameNo = index
             copy.id = index
@@ -395,7 +519,7 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
 
     private static let kinds: [(ToolMode, IsiXROIKind)] = [
         (.t2DPoint, .point), (.tMesure, .line), (.tROI, .rectangle), (.tOval, .oval), (.tCPolygon, .polygon),
-        (.tOPolygon, .polyline), (.tAngle, .angle), (.tText, .text), (.tPlain, .brush),
+        (.tOPolygon, .polyline), (.tAngle, .angle), (.tText, .text), (.tPlain, .brush), (.tPencil, .pencil),
     ]
 
     private static func kind(of mode: ToolMode) -> IsiXROIKind {
@@ -586,6 +710,7 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         let located = try locate(slice: draft.slice, phase: draft.phase)
         guard let list = located.rois else { throw IsiXPluginError.sliceOutOfRange(located.slice) }
         let roi = try make(draft, on: located)
+        PluginROIUndo.willChange(located.viewer)
         let view = located.viewer.imageView()
         view?.roiSet(roi)
         list.add(roi)
@@ -619,7 +744,7 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         // One plugin batch is one edit. A rejected draft must leave both
         // the ROI lists and the viewer's undo/redo history untouched.
         guard !made.isEmpty else { return [] }
-        viewer.add(toUndoQueue: "roi")
+        PluginROIUndo.willChange(viewer)
         let view = viewer.imageView()
         for (roi, located) in made {
             view?.roiSet(roi)
@@ -720,6 +845,7 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         }
         let viewer = try openViewer()
         let found = find(matching: query, in: viewer)
+        if !found.isEmpty, Self.isEdit(update) { PluginROIUndo.willChange(viewer) }
         try ROI.changingQuietly {
             for item in found {
                 Self.applyStyle(color: update.color, opacity: update.opacity, to: item.roi)
@@ -744,6 +870,7 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         var found = find(matching: query, in: viewer)
         let count = found.count
         guard count > 0 else { return 0 }
+        PluginROIUndo.willChange(viewer)
         ROI.releasingAnnounced {
             autoreleasepool {
                 take(found, out: viewer, together: true)
@@ -779,8 +906,7 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
 
     private func roiList(at place: Place, of viewer: ViewerController) -> ROIList? {
         guard (0..<phaseCount(viewer)).contains(place.phase) else { return nil }
-        let lists = Self.roiLists(of: viewer, phase: place.phase)
-        return lists.indices.contains(place.slice) ? lists[place.slice] : nil
+        return Self.roiList(of: viewer, slice: place.slice, phase: place.phase)
     }
 
     /// Where a ROI of this viewer is, by its identifier: on the image it was
@@ -816,7 +942,17 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
 
     func removeROI(_ id: IsiXROIID) throws {
         let (roi, list, located) = try find(id)
+        PluginROIUndo.willChange(located.viewer)
         take([Found(roi: roi, list: list, place: Place(phase: located.phase, slice: located.slice))], out: located.viewer, together: false)
+    }
+
+    /// Whether an update changes anything of a ROI: which ones are selected and
+    /// which show their text box are no edits, and have nothing to undo.
+    private static func isEdit(_ update: IsiXROIUpdate) -> Bool {
+        var edit = update
+        edit.isSelected = nil
+        edit.showsTextBox = nil
+        return edit != IsiXROIUpdate()
     }
 
     /// What an update changes besides the points, the kind, the colour and
@@ -848,6 +984,7 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         if let group = update.group, group != .none, !ROIDraftRules.isGroup(group.rawValue) {
             throw IsiXPluginError.invalidROI("The group is not a number.")
         }
+        if Self.isEdit(update) { PluginROIUndo.willChange(located.viewer) }
         if let points = update.points?.map(Self.hostPoint) {
             if kind != current {
                 roi.isSpline = false
@@ -886,22 +1023,32 @@ final class IsiXViewerAdapter: IsiXViewerBackend {
         return Self.measure(roi, on: target.pix)
     }
 
-    /// The host's measurement of the ROI's outline on the pixels of `pix`.
+    /// The host's measurement of the ROI's outline on the pixels of `pix`,
+    /// with the precision of the ROI's label, which stays as it was.
     private static func measure(_ roi: ROI, on pix: DCMPix) -> IsiXROIStatistics {
-        var mean: Float = 0, total: Float = 0, deviation: Float = 0, minimum: Float = 0, maximum: Float = 0
-        pix.computeROI(roi, &mean, &total, &deviation, &minimum, &maximum)
+        let mean, total, deviation, minimum, maximum: Float
+        switch pix.measured(roi) {
+        case .mapped(let s):
+            (mean, total, deviation) = (Float(s.mean), Float(s.total), Float(s.deviation))
+            (minimum, maximum) = (Float(s.minimum), Float(s.maximum))
+        case .pixels(let s):
+            (mean, total, deviation, minimum, maximum) = (s.mean, s.total, s.deviation, s.minimum, s.maximum)
+        }
         let kind = Self.kind(of: roi.type)
         var area: Double?
         var length: Double?
         switch kind {
-        case .rectangle, .oval, .polygon, .brush:
+        case .rectangle, .oval, .polygon, .pencil, .brush:
+            guard roi.hasPhysicalScale else { break }
             area = Double(roi.roiArea()) * 100 // cm² to mm²
         case .line:
+            guard roi.hasPhysicalScale, (roi.points?.count ?? 0) >= 2 else { break }
             length = Double(roi.mesureLength(nil)) * 10 // cm to mm
         case .polyline:
+            guard roi.hasPhysicalScale else { break }
             let points = ((roi.points as NSArray?) ?? []).compactMap { ($0 as? MyPoint)?.point }
             length = zip(points, points.dropFirst()).reduce(0) { sum, pair in
-                sum + Double(roi.length(pair.0, pair.1)) * 10
+                sum + Double(roi.mesureLength(nil, pointA: pair.0, pointB: pair.1)) * 10
             }
         default:
             break
@@ -985,11 +1132,38 @@ extension IsiXViewerAdapter {
         return viewer
     }
 
+    /// Refuses the images at `slices` that hold values nobody acquired: zeros,
+    /// water in a CT, where the file was cut short or could not be read, and
+    /// the lowest value of the series in one inserted in a spacing gap. The
+    /// viewer says so over the image; to a plugin they would pass for others.
+    private func requirePixels(of images: [DCMPix], at slices: [Int], in viewer: ViewerController) throws {
+        // Asked for its pixels, an image is read, and knows then what it lacks.
+        let lacking = slices.filter { images[$0].fImage == nil || images[$0].lacksPixels }
+        guard !lacking.isEmpty else { return }
+        let inserted = lacking.filter { images[$0].missingPixelsReason == ViewerSpacingGapFill.emptySliceNotice }
+        func say(_ format: String, _ slices: [Int]) -> String? {
+            guard !slices.isEmpty else { return nil }
+            let numbers = slices.map { ShownSliceNumber.of($0, among: images.count, in: viewer) }
+            return String(format: format, ShownSliceNumber.text(numbers) as NSString)
+        }
+        let texts = [
+            say(NSLocalizedString("Some slices of this series were inserted empty to fill spacing gaps, and were not acquired: %@. They cannot be measured or segmented.",
+                                  comment: "The numbers of the slices, as the viewer shows them"), inserted),
+            say(NSLocalizedString("Some slices of this series have no pixels, because their files are incomplete or could not be read: %@. They cannot be measured or segmented.",
+                                  comment: "The numbers of the slices, as the viewer shows them"), lacking.filter { !inserted.contains($0) }),
+        ]
+        throw IsiXPluginError.hostFailure(texts.compactMap { $0 }.joined(separator: " "))
+    }
+
     private func borrow(phase: Int, of viewer: ViewerController) throws -> BorrowedPhase {
         guard (0..<phaseCount(viewer)).contains(phase) else { throw IsiXPluginError.phaseOutOfRange(phase) }
+        // Said later, during the read, what was committed before it would make it stale.
+        ViewerWrittenImages.tell()
         let listed = viewer.pixList(phase).map { Array($0) } ?? []
         let images = listed.compactMap { $0 as? DCMPix }
         guard let first = images.first, images.count == listed.count else { throw IsiXPluginError.hostFailure("The phase has no images.") }
+        // First of all: an image that was not read may have another size too.
+        try requirePixels(of: images, at: Array(images.indices), in: viewer)
         let columns = Int(first.pwidth), rows = Int(first.pheight)
         var values: [UnsafePointer<Float>] = []
         for pix in images {
@@ -1064,8 +1238,8 @@ extension IsiXViewerAdapter {
                              volume: statistics.volumeMm3)
     }
 
-    /// The ROIs, measured as getROIValue samples each for the 2D statistics,
-    /// on their own images, image by image on the main actor - the ROIs are
+    /// The ROIs, measured as each is for the 2D statistics, with the values
+    /// its file maps the pixels to where it does, on their own images, image by image on the main actor - the ROIs are
     /// the viewer's objects - letting other work run between two images.
     func volumeStatistics(of ids: [IsiXROIID], progress: IsiXTaskProgress?) async throws -> IsiXVolumeStatistics {
         let job = MaskJobProgress(progress)
@@ -1084,22 +1258,25 @@ extension IsiXViewerAdapter {
         let images = (viewer.pixList(phase).map { Array($0) } ?? []).compactMap { $0 as? DCMPix }
         let spacing = IsiXVolume.sliceSpacing(of: images.map(Self.geometry(of:)))
         var statistics = VoxelStatistics()
+        var agreement = QuantitativeAgreement()
         let slices = bySlice.keys.sorted()
+        try requirePixels(of: images, at: slices, in: viewer)
         for (done, slice) in slices.enumerated() {
             if Task.isCancelled || job.isCancelled() { throw CancellationError() }
             let pix = try locate(slice: slice, phase: phase).pix
             var union = ROIPixelUnion(width: Int(pix.pwidth), height: Int(pix.pheight))
             for roi in bySlice[slice] ?? [] {
-                var count = 0
-                var locations: UnsafeMutablePointer<Float>?
-                let values = pix.getROIValue(&count, roi, &locations)
-                defer {
-                    free(values)
-                    free(locations)
+                let samples = pix.measuredSamples(roi, located: true)
+                if let quantitative = samples.quantitative {
+                    agreement.add(quantitative)
+                } else if !samples.values.isEmpty {
+                    agreement.addPixels()
                 }
-                if let values, let locations { union.add(values: values, locations: locations, count: count) }
+                if let problem = agreement.problem { throw IsiXPluginError.hostFailure(problem.message) }
+                union.add(values: samples.values, locations: samples.locations, count: samples.values.count)
             }
-            union.drain(into: &statistics, voxelVolumeMm3: abs(pix.pixelSpacingX * pix.pixelSpacingY) * spacing)
+            union.drain(into: &statistics, voxelVolumeMm3: abs(pix.pixelSpacingX * pix.pixelSpacingY) * spacing,
+                        nanIsMissing: pix.quantitativePlane != nil)
             job.report(Double(done + 1) / Double(slices.count))
             await Task.yield()
         }
@@ -1120,12 +1297,126 @@ extension IsiXViewerAdapter {
         guard borrowed.columns == labels.columns, borrowed.rows == labels.rows, sources.images.count == labels.slices else {
             throw IsiXPluginError.dimensionMismatch
         }
+        // The stack may have been put in another order since the layer was
+        // laid: each slice is measured on the image that lies where it does.
+        guard let imageOfSlice = ViewerMaskLayers.images(of: layer, among: borrowed.images) else {
+            throw IsiXPluginError.dimensionMismatch
+        }
         let spacing = IsiXVolume.sliceSpacing(of: borrowed.geometries)
-        let voxelVolumes = borrowed.images.map { abs($0.pixelSpacingX * $0.pixelSpacingY) * spacing }
+        let voxelVolumes = imageOfSlice.map { abs(borrowed.images[$0].pixelSpacingX * borrowed.images[$0].pixelSpacingY) * spacing }
         let statistics = try await offMain(borrowed, in: viewer, job) { isCancelled, report in
-            try MaskLabelStatistics.measure(label: label, in: labels, voxelVolumesMm3: voxelVolumes, values: { sources.images[$0] },
+            try MaskLabelStatistics.measure(label: label, in: labels, voxelVolumesMm3: voxelVolumes,
+                                            values: { sources.images[imageOfSlice[$0]] },
                                             isCancelled: isCancelled, report: report)
         }
         return Self.pluginStatistics(statistics)
+    }
+}
+
+extension IsiXViewerAdapter: IsiXBrushMaskBackend {
+    func brushMask(of id: IsiXROIID) throws -> IsiXROIMask {
+        let (roi, _, located) = try find(id)
+        guard roi.type == .tPlain else { throw IsiXPluginError.unsupportedROIKind(Self.kind(of: roi.type)) }
+        let width = Int(roi.textureWidth), height = Int(roi.textureHeight)
+        let x = Int(roi.textureUpLeftCornerX), y = Int(roi.textureUpLeftCornerY)
+        let left = max(0, x), top = max(0, y)
+        let right = min(Int(located.pix.pwidth), x + width)
+        let bottom = min(Int(located.pix.pheight), y + height)
+        guard let buffer = roi.textureBuffer, left < right, top < bottom else {
+            throw IsiXPluginError.invalidROI("The brush has no pixels inside the image.")
+        }
+        // A native brush may have padding outside the acquired image. Copy
+        // only the intersecting rows while the ROI is on the main actor.
+        var bytes = [UInt8]()
+        bytes.reserveCapacity((right - left) * (bottom - top))
+        for row in top..<bottom {
+            let offset = (row - y) * width + left - x
+            bytes.append(contentsOf: UnsafeBufferPointer(start: buffer + offset, count: right - left))
+        }
+        guard bytes.contains(where: { $0 != 0 }) else {
+            throw IsiXPluginError.invalidROI("The brush is empty.")
+        }
+        return try IsiXROIMask(width: right - left, height: bottom - top, column: left, row: top, values: bytes)
+    }
+}
+
+extension IsiXViewerAdapter: IsiXCurvedMPRBackend {
+    func openCurvedMPR(studyInstanceUID: String, seriesInstanceUID: String, phase: Int,
+                       geometry: [IsiXImageGeometry], patientPoints: [IsiXVector3]) throws {
+        let source = try openViewer()
+        let changed = IsiXPluginError.invalidValue("The source geometry has changed. Review the path again.")
+        func checkSource(afterOpening: Bool) throws {
+            let current = try seriesSummary()
+            guard current.currentPhase == phase else {
+                throw IsiXPluginError.invalidValue("Return to the reviewed phase before opening curved MPR.")
+            }
+            guard current.sliceCount == geometry.count, let pixels = source.pixList(phase),
+                  pixels.count == geometry.count else {
+                throw IsiXPluginError.invalidValue("The source slice count has changed. Review the full series again.")
+            }
+            guard current.studyInstanceUID == studyInstanceUID, current.seriesInstanceUID == seriesInstanceUID else {
+                throw IsiXPluginError.invalidValue("Return to the reviewed study and series before opening curved MPR.")
+            }
+            guard source.horos_blending == nil else {
+                throw IsiXPluginError.invalidValue("Turn off image fusion before opening a reviewed curve.")
+            }
+            // During opening, computeInterval may reverse the entire stack.
+            // The accepted path already uses patient coordinates. A complete
+            // reversal with the opposite signed interval leaves it unchanged.
+            let reversed = afterOpening && (pixels.firstObject as? DCMPix).map {
+                Self.geometry(of: $0) != geometry.first
+            } == true
+            for index in geometry.indices {
+                var expected = geometry[reversed ? geometry.count - 1 - index : index]
+                if reversed { expected.sliceInterval = -expected.sliceInterval }
+                guard let pix = pixels[index] as? DCMPix, !pix.isRGB else {
+                    throw IsiXPluginError.invalidValue("Curved MPR requires a grayscale image at every slice.")
+                }
+                guard let series = pix.imageObj()?.series else {
+                    throw IsiXPluginError.invalidValue("Unable to identify every source slice. Reopen the original series.")
+                }
+                guard (series.seriesDICOMUID ?? series.seriesInstanceUID) == seriesInstanceUID,
+                      series.study?.studyInstanceUID == studyInstanceUID else {
+                    throw IsiXPluginError.invalidValue("Every slice must belong to the reviewed study and series.")
+                }
+                guard Self.geometry(of: pix) == expected else { throw changed }
+            }
+        }
+
+        try checkSource(afterOpening: false)
+        let path = CPRCurvedPath()
+        path.addPatientNodes(patientPoints.map { N3VectorMake(CGFloat($0.x), CGFloat($0.y), CGFloat($0.z)) })
+        guard path.nodes.count == patientPoints.count, path.nodes.count >= 3 else {
+            throw IsiXPluginError.invalidValue("The reviewed points cannot form this centerline.")
+        }
+        guard let controller = source.threeDViewerLauncher.windowForReviewedCurve() else {
+            throw IsiXPluginError.invalidValue("Select a single grayscale volume eligible for curved MPR.")
+        }
+        // Loading and order review can run the event loop. Recheck all slices
+        // after the window has opened, before changing its phase or its path.
+        try checkSource(afterOpening: true)
+        guard let index = Int32(exactly: phase),
+              controller.installReviewedCurve(path, source: source, phase: index) else {
+            throw IsiXPluginError.invalidValue("Curved MPR must be paused with an empty path in the selected series.")
+        }
+    }
+}
+
+extension IsiXViewerAdapter: IsiXPlanarCalibrationBackend {
+    func planarCalibration(slice:Int?, phase:Int?) throws -> IsiXPlanarCalibration {
+        let pix = try locate(slice:slice,phase:phase).pix
+        pix.checkLoad()
+        let field = pix.radiographicField
+        var regions = [IsiXUltrasoundCalibration]()
+        if pix.modalityString == "US", let stored = pix.usRegions {
+            for case let r as USRegion in stored {
+                regions.append((Int(r.regionLocationMinX0),Int(r.regionLocationMinY0),
+                                Int(r.regionLocationMaxX1),Int(r.regionLocationMaxY1),
+                                Int(r.regionSpatialFormat),Int(r.regionDataType),Int(r.regionFlags),
+                                Int(r.physicalUnitsXDirection),Int(r.physicalUnitsYDirection),
+                                r.physicalDeltaX,r.physicalDeltaY))
+            }
+        }
+        return (regions,pix.viewPosition ?? "",field?.orientation ?? [],field?.apertures ?? [:])
     }
 }

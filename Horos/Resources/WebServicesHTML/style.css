@@ -395,3 +395,16 @@ div#overlay img {
 	min-width: 50pt;
 	min-height: 50pt;
 }
+
+#volume {text-align:center; margin: 1em auto; max-width: 62rem;}
+#volume [hidden], #volume[hidden] {display:none;}
+#ct-panel {background:#12191f;color:#eaf1f5;padding:.8rem;margin-top:.7rem;font-size:14px;}
+#ct-status {font-variant-numeric:tabular-nums;}
+.ct-controls {display:flex; flex-wrap:wrap; justify-content:center; align-items:center; gap:.85rem; margin-bottom:.75rem;}
+.ct-controls label {display:flex; align-items:center; gap:.35rem; color:inherit;}
+.ct-controls input {width:6rem; margin:0; padding:0;}
+#ct-view {position:relative; display:grid; grid-template-columns:1fr 1fr; grid-template-rows:1fr 1fr;
+          aspect-ratio:1; width:min(100%,78vh); margin:0 auto .65rem;}
+#ct-view canvas {position:absolute; width:100%; height:100%; left:0; top:0; cursor:crosshair;}
+#ct-view span {z-index:1; pointer-events:none; border:1px solid #26333c; padding:.45rem; text-align:left;
+               font:12px system-ui; color:#c4e5f0; text-shadow:0 1px 3px #000;}

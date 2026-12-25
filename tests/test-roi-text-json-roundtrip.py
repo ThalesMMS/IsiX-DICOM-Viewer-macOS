@@ -13,6 +13,11 @@ already documented text as "1 point"), the importer puts that point back in
 rect.origin, and a text ROI written by the old exporter, which has no position
 left, is skipped with a reason while the rest of the file imports.
 
+A brush is written with its mask and comes back with the same pixels at the same
+place. One whose sides or origin no image can have is refused with a reason: the
+product of two enormous sides used to stop the application, and the origin was
+cut to 32 bits, which put the brush elsewhere.
+
 The harness compiles the real ViewerController+ROIInterchange.swift,
 ROIInterchange.swift, ROIAssociation.swift, ROIArchiveFormat.swift and
 ROIIntersliceGeometry.swift with doubles for ViewerController, ROI, DCMPix and
@@ -78,6 +83,16 @@ extension Notification.Name {
 }
 let ROI_selected = 2
 
+/// The saving of ROI files, which these checks do not reach.
+enum HistoricalArchive { static func archiveRootObject(_ object: Any, toFile path: String) throws {} }
+enum HorosAlertPanel {
+    static func runCritical(title: String?, message: String, defaultButton: String?, alternateButton: String?, otherButton: String?) {}
+}
+func onMainRunLoop(_ body: () -> Void) { body() }
+
+/// The number a viewer writes on an image; the document does not have it.
+enum ShownSliceNumber { static func of(_ index: Int, among count: Int, in viewer: ViewerController?) -> Int { index + 1 } }
+
 let HorosObjCExceptionKey = "HorosObjCException"
 enum HorosObjCException { static func perform(_ block: () -> Void) throws { block() } }
 
@@ -134,6 +149,10 @@ public class ROI: NSObject {
         type = .tPlain; pixelSpacingX = Double(spacingX); pixelSpacingY = Double(spacingY); self.imageOrigin = imageOrigin
         super.init()
         name = textName
+        let count = Int(textWidth) * Int(textHeight)
+        let mask = UnsafeMutablePointer<UInt8>.allocate(capacity: count)
+        mask.update(from: texture, count: count)
+        (textureBuffer, textureWidth, textureHeight, textureUpLeftCornerX, textureUpLeftCornerY) = (mask, textWidth, textHeight, positionX, positionY)
     }
     public func setOriginAndSpacing(_ sx: Float, _ sy: Float, _ origin: NSPoint) {
         pixelSpacingX = Double(sx); pixelSpacingY = Double(sy); imageOrigin = origin
@@ -198,6 +217,8 @@ public class DCMPix: NSObject {
     public var originY = -16.0
     public var originZ: Double
     public var frameofReferenceUID: String? = "1.2.3.4.for"
+    /// False for a plane the camera placed: its origin is its corner.
+    public var originIsFirstPixelCentre = true
     init(sop: String, number: Int, z: Double) {
         image = DicomImage(sop: sop, number: number, keys: ["series.study.studyInstanceUID": "1.2.3.4.study",
                                                              "series.seriesDICOMUID": "1.2.3.4.series",
@@ -209,7 +230,8 @@ public class DCMPix: NSObject {
         for (i, v) in [Float(1), 0, 0, 0, 1, 0, 0, 0, 1].enumerated() { o[i] = v }
     }
     public func convertX(_ x: Float, pixY y: Float, toDICOMCoords d: UnsafeMutablePointer<Float>, pixelCenter: Bool) {
-        d[0] = Float(originX) + x * Float(pixelSpacingX); d[1] = Float(originY) + y * Float(pixelSpacingY); d[2] = Float(originZ)
+        let back: Float = pixelCenter ? 0.5 : 0
+        d[0] = Float(originX) + (x - back) * Float(pixelSpacingX); d[1] = Float(originY) + (y - back) * Float(pixelSpacingY); d[2] = Float(originZ)
     }
     public class func originCorrected(accordingToOrientation pix: DCMPix) -> NSPoint { NSMakePoint(pix.originX, pix.originY) }
 }
@@ -335,7 +357,19 @@ let records = (json["images"] as! [[String: Any]]).flatMap { $0["rois"] as! [[St
 let textRecord = records.first { $0["type"] as? String == "text" }
 let textPoints = textRecord?["points"] as? [[Double]] ?? []
 check(textPoints == [[40.5, 22.25]], "the text ROI is exported with points \(textPoints), not its anchor [[40.5, 22.25]]")
-check((textRecord?["pointsPatient"] as? [[Double]])?.first == [4.25, -4.875, 0], "the text ROI's patient point is not its anchor in millimetres")
+check((textRecord?["pointsPatient"] as? [[Double]])?.first == [4, -5.125, 0], "the text ROI's patient point is not its anchor in millimetres")
+// The image's position is the centre of its first pixel, (0.5, 0.5) of a ROI's points.
+func patientPoint(_ x: Double, _ y: Double, corner: Bool = false) -> [Double] {
+    let pix = DCMPix(sop: "1.2.3.4.9", number: 9, z: 50)
+    pix.originX = -100; pix.originY = -100; pix.originIsFirstPixelCentre = !corner
+    let mark = make(.tMesure, "mark", on: pix)
+    mark.points = NSMutableArray(array: [MyPoint(NSMakePoint(x, y))])
+    return ViewerROIInterchange.record(for: mark, pix: pix)?.patientPoints.first ?? []
+}
+check(patientPoint(0.5, 0.5) == [-100, -100, 50], "the centre of the first pixel is at \(patientPoint(0.5, 0.5)), not at the image's position")
+check(patientPoint(200.5, 200.5) == [0, 0, 50], "the centre of pixel (200, 200) is at \(patientPoint(200.5, 200.5))")
+check(patientPoint(0, 0, corner: true) == [-100, -100, 50], "a plane whose origin is its corner has it at \(patientPoint(0, 0, corner: true))")
+check(json["positionRevision"] as? Int == 2, "the document does not say how its millimetres were worked out")
 check(json["version"] as? Int == 3, "a document with a path is version \(String(describing: json["version"])), not 3")
 let pathRecords = records.filter { $0["volumePath"] != nil }
 check(pathRecords.count == 1, "the path is exported \(pathRecords.count) times, not once")
@@ -413,6 +447,87 @@ do {
           "the refusal of a series of layers reads \(lines)")
 }
 
+// An image without calibration has no pixel spacing: what is exported from it is imported back.
+let uncalibrated = ViewerController()
+let capture = DCMPix(sop: "1.2.3.4.7", number: 1, z: 0)
+capture.pixelSpacingX = 0; capture.pixelSpacingY = 0
+uncalibrated.pixes = [NSMutableArray(array: [capture])]
+let arrow = make(.tArrow, "Arrow", on: capture)
+arrow.points = NSMutableArray(array: [MyPoint(NSMakePoint(10, 12.5)), MyPoint(NSMakePoint(30, 20))])
+let ellipse = make(.tOval, "Oval", on: capture)
+ellipse.rect = NSMakeRect(20, 24, 5, 7)
+uncalibrated.rois = [NSMutableArray(array: [NSMutableArray(array: [arrow, ellipse])])]
+let captureURL = work.appendingPathComponent("capture.json")
+do {
+    try uncalibrated.exportROIInterchange(to: captureURL)
+    uncalibrated.rois = [NSMutableArray(array: [NSMutableArray()])]
+    try uncalibrated.importROIInterchange(fromPath: captureURL.path)
+    let back = (uncalibrated.roiList(0).object(at: 0) as! NSArray).map { $0 as! ROI }
+    check(back.map { $0.type } == [.tArrow, .tOval] && points(back.first) == [NSMakePoint(10, 12.5), NSMakePoint(30, 20)]
+          && back.last?.rect == NSMakeRect(20, 24, 5, 7), "an image without calibration gets back \(back.map { ($0.type.rawValue, points($0), $0.rect) })")
+} catch {
+    failures.append("the ROIs of an image without calibration are not imported back: \((error as NSError).localizedDescription)")
+}
+if let text = try? String(contentsOf: captureURL, encoding: .utf8) {
+    for (what, spacing) in [("a negative spacing", "-0.5, -0.5"), ("one spacing of 0", "0.5, 0"), ("the other", "0, 0.5"), ("a spacing without end", "1e999, 1e999"), ("one value", "0")] {
+        let damaged = text.replacingOccurrences(of: #"("pixelSpacing" : \[)[^\]]*"#, with: "$1" + spacing, options: .regularExpression)
+        do {
+            _ = try ROIInterchange.decode(Data(damaged.utf8))
+            failures.append("\(what) is taken")
+        } catch {
+            let reason = (error as NSError).localizedDescription
+            check(damaged != text && !reason.isEmpty && (spacing.contains("e999") || reason.contains("invalid pixel spacing")), "\(what) is refused with \(reason)")
+        }
+    }
+}
+
+// A brush, partly out of the image, and the same file with sides and origins no image has.
+let painted = ViewerController()
+painted.pixes = [NSMutableArray(array: [pixes[0]])]
+var paint: [UInt8] = [0, 255, 255, 255, 0, 255]
+let brush: ROI = ROI(texture: &paint, textWidth: 3, textHeight: 2, textName: "Brush", positionX: -1, positionY: 62, spacingX: 0.5, spacingY: 0.5, imageOrigin: .zero)
+painted.rois = [NSMutableArray(array: [NSMutableArray(array: [brush])])]
+let brushURL = work.appendingPathComponent("brush.json")
+do {
+    try painted.exportROIInterchange(to: brushURL)
+    painted.rois = [NSMutableArray(array: [NSMutableArray()])]
+    try painted.importROIInterchange(fromPath: brushURL.path)
+    let back = (painted.roiList(0).object(at: 0) as! NSArray).map { $0 as! ROI }
+    check(back.count == 1 && back[0].type == .tPlain && back[0].textureWidth == 3 && back[0].textureHeight == 2
+          && back[0].textureUpLeftCornerX == -1 && back[0].textureUpLeftCornerY == 62
+          && Array(UnsafeBufferPointer(start: back[0].textureBuffer, count: 6)) == paint, "the brush comes back as \(back)")
+} catch {
+    failures.append("a brush is not imported back: \((error as NSError).localizedDescription)")
+}
+let brushFile = try! JSONSerialization.jsonObject(with: Data(contentsOf: brushURL)) as! [String: Any]
+/// The reason the file is refused for with other values in its brush, and that of the inspection before an import.
+func refusal(_ values: [String: Any]) -> [String] {
+    var file = brushFile
+    file["images"] = (brushFile["images"] as! [[String: Any]]).map { image -> [String: Any] in
+        var image = image
+        image["rois"] = (image["rois"] as! [[String: Any]]).map { roi -> [String: Any] in
+            var roi = roi
+            roi["brush"] = (roi["brush"] as! [String: Any]).merging(values) { $1 }
+            return roi
+        }
+        return image
+    }
+    let data = try! JSONSerialization.data(withJSONObject: file)
+    let inspected = ROIArchiveFormat.inspectJSON(data)
+    do { _ = try ROIInterchange.decode(data); return ["taken"] } catch let error as ROIInterchangeError where error.code == .invalidROI {
+        return [error.reason, inspected.canImport ? "inspected as good" : inspected.reason]
+    } catch { return ["\(error)"] }
+}
+for (width, height) in [(1 << 40, 1 << 40), (1 << 62, 4), (65536, 1), (1, 65536), (0, 0), (-3, -2)] {
+    let reasons = refusal(["width": width, "height": height, "maskBase64": Data(count: max(0, min(width, 65536) * min(height, 1))).base64EncodedString()])
+    check(reasons.count == 2 && reasons.allSatisfy { $0.contains("mask size does not match \(width)x\(height)") }, "a brush of \(width) x \(height): \(reasons)")
+}
+for (key, value) in [("originX", 1 << 32), ("originY", -(1 << 32) - 5), ("originX", (1 << 24) + 1), ("originY", Int.min)] {
+    let reasons = refusal([key: value])
+    check(reasons.count == 2 && reasons.allSatisfy { $0.contains("origin is too far") }, "a brush with \(key) \(value): \(reasons)")
+}
+check(refusal(["originX": 1 << 24]) == ["taken"], "a brush at the limit is refused")
+
 // A file written before the fix: the text ROI has no position left.
 var legacy = json
 legacy["images"] = (json["images"] as! [[String: Any]]).map { image -> [String: Any] in
@@ -439,7 +554,7 @@ do {
 }
 
 if failures.isEmpty {
-    print("PASS: polyline, 2D point, text label, Length and a path through the volume survive export and import; a layer, a path without vertices and a path of another series are left out and said, capped when many; a path takes no spline flag either way; a positionless text label from an old file is skipped and reported")
+    print("PASS: polyline, 2D point, text label, Length and a path through the volume survive export and import; a layer, a path without vertices and a path of another series are left out and said, capped when many; a path takes no spline flag either way; a positionless text label from an old file is skipped and reported; an image without calibration gets its ROIs back; a brush comes back whole, and one with sides or an origin no image has is refused")
 }
 finish()
 '''

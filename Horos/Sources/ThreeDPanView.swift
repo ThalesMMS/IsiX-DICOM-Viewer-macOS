@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXImaging
 
 /// One of the two pads of the 3D position panel: dragging in it moves the data
 /// set, along the axes the panel's mode gives the pad.
@@ -67,54 +68,11 @@ public final class ThreeDPanView: NSImageView {
     }
 
     public override func mouseDragged(with theEvent: NSEvent) {
-        // Left undefined before for a tag or mode out of range; zero here.
-        var move: [Float] = [0, 0, 0]
         // [controller mode]: 0 without a controller, as a message to nil.
-        let mode = controller?.mode() ?? 0
+        let mode = Int(controller?.mode() ?? 0)
         let location = theEvent.locationInWindow
-
-        switch self.tag {
-        case 0:
-            switch mode {
-            case 0: // Axial
-                move[0] = Float(mouseDownPoint.x - location.x)
-                move[1] = Float(-(mouseDownPoint.y - location.y))
-                move[2] = 0
-            case 1: // Coronal
-                move[0] = Float(mouseDownPoint.x - location.x)
-                move[1] = 0
-                move[2] = Float(-(mouseDownPoint.y - location.y))
-            case 2: // Sag
-                move[0] = 0
-                move[1] = Float(mouseDownPoint.x - location.x)
-                move[2] = Float(-(mouseDownPoint.y - location.y))
-            default:
-                break
-            }
-        case 1:
-            switch mode {
-            case 0: // Axial
-                move[0] = Float(mouseDownPoint.x - location.x)
-                move[1] = 0
-                move[2] = Float(-(mouseDownPoint.y - location.y))
-            case 1: // Coronal
-                move[0] = Float(mouseDownPoint.x - location.x)
-                move[1] = Float(-(mouseDownPoint.y - location.y))
-                move[2] = 0
-            case 2: // Sag
-                move[0] = Float(mouseDownPoint.x - location.x)
-                move[1] = Float(-(mouseDownPoint.y - location.y))
-                move[2] = 0
-            default:
-                break
-            }
-        default:
-            break
-        }
-
-        move[0] /= 2.0
-        move[1] /= 2.0
-        move[2] /= 2.0
+        var move = PositionPanelMove.drag(right: Float(location.x - mouseDownPoint.x), up: Float(location.y - mouseDownPoint.y),
+                                          mode: mode, pad: self.tag)
 
         move.withUnsafeMutableBufferPointer { buffer in
             controller?.movePositionPosition(buffer.baseAddress)

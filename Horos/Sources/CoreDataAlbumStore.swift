@@ -131,6 +131,19 @@ struct CoreDataAlbumStore {
         }
     }
 
+    /// The album of studies named `name`, which a client of the shared database
+    /// made in its copy of the index: with `creating`, it is made when there is
+    /// none. nil without one, and when a smart album has the name.
+    func sharedAlbum(named name: String, creating: Bool) -> DicomAlbum? {
+        let found = (database.objects(forEntity: database.albumEntity(), predicate: NSPredicate(format: "name == %@", name)) ?? []).compactMap { $0 as? DicomAlbum }
+        if let album = found.first(where: { $0.smartAlbum?.boolValue != true }) { return album }
+        guard creating, found.isEmpty, !name.isEmpty, let context = database.managedObjectContext else { return nil }
+        let album = NSEntityDescription.insertNewObject(forEntityName: "Album", into: context) as? DicomAlbum
+        album?.name = name
+        NotificationCenter.default.post(name: .O2DatabaseInvalidateAlbumsCache, object: database, userInfo: nil)
+        return album
+    }
+
     /// Renames `album`, numbered when another album has the name. Answers
     /// whether it was renamed.
     func rename(_ album: DicomAlbum, to requested: String) -> Bool {
@@ -200,16 +213,34 @@ struct CoreDataAlbumStore {
     }
 
     /// The filters of the default albums of a former version, as they are
-    /// stored now.
+    /// stored now, and the smart albums without the studies it tied to them.
     func modifyDefaultAlbums() {
         if let exception = HorosObjCException.caught({
             for album in fetchAlbums() {
-                if let predicate = DatabaseAlbumCatalog.modifiedDefaultPredicate(album.predicateString) {
+                let smartName = album.smartAlbum?.boolValue == true ? album.name : nil
+                if let predicate = DatabaseAlbumCatalog.modifiedDefaultPredicate(album.predicateString, smartAlbumName: smartName,
+                                                                                names: AnyLanguage.texts(of:)) {
                     album.predicateString = predicate
                 }
             }
+            releaseStudiesOfSmartAlbums()
         }) {
             DicomDatabaseObjC.log(exception, stack: true, "-[DicomDatabase modifyDefaultAlbums]")
+        }
+    }
+
+    /// Takes out of the smart albums the studies an earlier version tied to
+    /// them, which the automatic cleanup kept for ever. The index of a shared
+    /// database is a copy: its server does it.
+    private func releaseStudiesOfSmartAlbums() {
+        guard database.isLocal(), let context = database.managedObjectContext else { return }
+        do {
+            let released = try AlbumStudies.releaseFromSmartAlbums(in: context)
+            guard released != 0 else { return }
+            NSLog("---- database: %ld smart album(s) no longer keep the studies tied to them", released)
+            _ = database.save(nil)
+        } catch {
+            NSLog("---- database: the smart albums could not be read: %@", error.localizedDescription)
         }
     }
 
@@ -241,11 +272,11 @@ struct CoreDataAlbumStore {
         let variables = SmartAlbumDateVariables(now: Date(), timeZone: NSTimeZone.default)
         var predicate: NSPredicate?
         if let exception = HorosObjCException.caught({
-            predicate = NSPredicate(format: variables.expandedFormat(string))
+            predicate = variables.predicate(ofFormat: string)
         }) {
             exception.raise()
         }
-        return predicate?.withSubstitutionVariables(variables.substitutionVariables)
+        return predicate
     }
 
     /// The album's predicate, or one that keeps nothing when its format
@@ -267,46 +298,84 @@ struct CoreDataAlbumStore {
         return AlbumsFileCandidate(name: album.name, isSmart: album.smartAlbum?.boolValue ?? false, studyInstanceUIDs: Set(uids))
     }
 
+    /// Runs `body` in the block of `context`, and throws its error on, or the
+    /// error `failure` makes of an exception it raised.
+    private func perform<Value>(in context: NSManagedObjectContext, _ function: String, failure: (NSException) -> any Error,
+                                _ body: () throws -> Value) throws -> Value {
+        var outcome: Result<Value, any Error>?
+        N2ManagedObjectContextPerformAndWait(context) {
+            if let exception = HorosObjCException.caught({ outcome = Result(catching: body) }) {
+                DicomDatabaseObjC.log(exception, stack: true, function)
+                outcome = .failure(failure(exception))
+            }
+        }
+        guard let outcome else { throw AlbumsFileError.albumsNotRead }
+        return try outcome.get()
+    }
+
     /// Restores the albums of the file at `path`: an entry finds the album it
     /// stands for or creates it, and a study the database does not have is
     /// created as a marker study, with a series of marker, which hold only
-    /// what the file says of it.
-    func importAlbumsFile(atPath path: String?) {
-        guard let path, let data = FileManager.default.contents(atPath: path),
-              let entries = AlbumsFileEntry.entries(ofPropertyList: try? PropertyListSerialization.propertyList(from: data, format: nil)),
-              let context = database.managedObjectContext else { return }
+    /// what the file says of it. Answers how many albums came in.
+    ///
+    /// Throws when the file cannot be read or is not one of albums, and when the
+    /// database cannot save them; the database then stays as it was. What it had
+    /// not saved yet is saved first, for that not to go with the albums.
+    func importAlbumsFile(atPath path: String) throws -> AlbumsFileImport {
+        let entries = try AlbumsFileEntry.entries(ofFileAtPath: path)
+        guard let context = database.managedObjectContext else { throw AlbumsFileError.albumsNotRead }
 
-        N2ManagedObjectContextPerformAndWait(context) {
-            if let exception = HorosObjCException.caught({
-                let request = NSFetchRequest<NSManagedObject>(entityName: "Album")
-                request.predicate = NSPredicate(value: true)
-                var remaining = ((try? context.fetch(request)) ?? []).compactMap { $0 as? DicomAlbum }
-
-                for entry in entries {
-                    let album: DicomAlbum?
-                    if let index = DatabaseAlbumCatalog.indexOfAlbum(for: entry, among: remaining.map(Self.candidate)) {
-                        // Found once: the next entry of the same name finds another album.
-                        album = remaining.remove(at: index)
-                    } else {
-                        album = NSEntityDescription.insertNewObject(forEntityName: "Album", into: context) as? DicomAlbum
-                        album?.name = entry.name
-                        if entry.isSmart {
-                            album?.smartAlbum = NSNumber(value: true)
-                            album?.predicateString = entry.predicateString
-                        }
-                    }
-                    guard let album, !(album.smartAlbum?.boolValue ?? false) else { continue }
-                    album.smartAlbum = NSNumber(value: false)
-                    for study in entry.studies {
-                        importStudy(study, into: album, in: context)
-                    }
+        return try perform(in: context, "-[DicomDatabase loadAlbumsFromPath:]", failure: Self.importError) {
+            if context.hasChanges { try context.save() }
+            var imported = AlbumsFileImport()
+            do {
+                // What raises leaves nothing half done either.
+                try HorosObjCException.throwing(Self.importError) {
+                    imported = try importAlbums(entries, in: context)
+                    try context.save()
                 }
+            } catch {
+                context.rollback()
+                throw error
+            }
+            return imported
+        }
+    }
 
-                try? context.save()
-            }) {
-                DicomDatabaseObjC.log(exception, stack: true, "-[DicomDatabase loadAlbumsFromPath:]")
+    /// The error of an import that raised `exception`.
+    private static func importError(_ exception: NSException) -> NSError {
+        NSError(domain: "HorosAlbumsFile", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: exception.reason ?? NSLocalizedString("unknown error", comment: "")])
+    }
+
+    private func importAlbums(_ entries: [AlbumsFileEntry], in context: NSManagedObjectContext) throws -> AlbumsFileImport {
+        let request = NSFetchRequest<NSManagedObject>(entityName: "Album")
+        request.predicate = NSPredicate(value: true)
+        var remaining = try context.fetch(request).compactMap { $0 as? DicomAlbum }
+        var imported = AlbumsFileImport()
+
+        for entry in entries {
+            let album: DicomAlbum?
+            if let index = DatabaseAlbumCatalog.indexOfAlbum(for: entry, among: remaining.map(Self.candidate)) {
+                // Found once: the next entry of the same name finds another album.
+                album = remaining.remove(at: index)
+                imported.found += 1
+            } else {
+                album = NSEntityDescription.insertNewObject(forEntityName: "Album", into: context) as? DicomAlbum
+                album?.name = entry.name
+                if entry.isSmart {
+                    album?.smartAlbum = NSNumber(value: true)
+                    album?.predicateString = entry.predicateString
+                }
+                imported.added += 1
+            }
+            guard let album, !(album.smartAlbum?.boolValue ?? false) else { continue }
+            album.smartAlbum = NSNumber(value: false)
+            for study in entry.studies {
+                importStudy(study, into: album, in: context)
             }
         }
+        return imported
     }
 
     /// Adds the study of the file to `album`: the database's studies of its
@@ -337,39 +406,33 @@ struct CoreDataAlbumStore {
         }
     }
 
-    /// Writes the albums to the file at `path`, whole and atomically. An
+    /// Writes the albums to the file at `path`, whole and atomically, and answers
+    /// how many: 0 when the database has none, and then no file is written. An
     /// album that cannot be read is left out, and the others are saved.
-    func exportAlbumsFile(toPath path: String?) {
-        guard let context = database.managedObjectContext else { return }
-        N2ManagedObjectContextPerformAndWait(context) {
-            if let exception = HorosObjCException.caught({
-                try? context.save()
+    ///
+    /// Throws `AlbumsFileError.albumsNotRead` when the database gives none of the
+    /// albums it has, and the error of a file that could not be written.
+    func exportAlbumsFile(toPath path: String) throws -> Int {
+        guard let context = database.managedObjectContext else { throw AlbumsFileError.albumsNotRead }
+        return try perform(in: context, "-[DicomDatabase saveAlbumsToPath:]", failure: { _ in AlbumsFileError.albumsNotRead }) {
+            try? context.save()
 
-                let request = NSFetchRequest<NSManagedObject>(entityName: "Album")
-                request.predicate = NSPredicate(value: true)
-                let albums = (try? context.fetch(request)) ?? []
-                var entries: [Any] = []
-                for album in albums {
-                    if let exception = HorosObjCException.caught({ entries.append(albumsFileEntry(album).propertyList) }) {
-                        DicomDatabaseObjC.log(exception, stack: true, "-[DicomDatabase saveAlbumsToPath:] album left out")
-                    }
+            let request = NSFetchRequest<NSManagedObject>(entityName: "Album")
+            request.predicate = NSPredicate(value: true)
+            guard let albums = try? context.fetch(request) else { throw AlbumsFileError.albumsNotRead }
+            var entries: [Any] = []
+            for album in albums {
+                if let exception = HorosObjCException.caught({ entries.append(albumsFileEntry(album).propertyList) }) {
+                    DicomDatabaseObjC.log(exception, stack: true, "-[DicomDatabase saveAlbumsToPath:] album left out")
                 }
-
-                if entries.isEmpty {
-                    NSLog("--- no albums to save")
-                } else if let path, !Self.write(entries, toFile: path) {
-                    NSLog("--- albums could not be saved to %@", path as NSString)
-                }
-            }) {
-                DicomDatabaseObjC.log(exception, stack: true, "-[DicomDatabase saveAlbumsToPath:]")
             }
-        }
-    }
 
-    /// Writes the entries of the albums file as the XML property list it
-    /// always was, atomically.
-    static func write(_ entries: [Any], toFile path: String) -> Bool {
-        guard let data = try? PropertyListSerialization.data(fromPropertyList: entries, format: .xml, options: 0) else { return false }
-        return (try? data.write(to: URL(fileURLWithPath: path), options: .atomic)) != nil
+            if entries.isEmpty {
+                guard albums.isEmpty else { throw AlbumsFileError.albumsNotRead }
+                return 0
+            }
+            try AlbumsFileEntry.write(entries, toFile: path)
+            return entries.count
+        }
     }
 }

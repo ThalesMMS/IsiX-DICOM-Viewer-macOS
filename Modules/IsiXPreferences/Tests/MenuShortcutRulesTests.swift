@@ -18,9 +18,17 @@ struct MenuShortcutRulesTests {
     private func keys(_ key: String, _ flags: UInt) -> MenuShortcut { MenuShortcut(keyEquivalent: key, modifierFlags: flags) }
 
     private func conflict(_ shortcut: MenuShortcut, to id: String = "plugin.new", assignments: [String: MenuShortcut] = [:],
-                          occupied: [OccupiedMenuShortcut] = [], hotKeys: [String] = []) -> MenuShortcutConflict? {
-        MenuShortcutRules.conflict(assigning: shortcut, toCommand: id, assignments: assignments, occupied: occupied,
-                                   viewerHotKeys: hotKeys)
+                          existing: Set<String>? = nil, occupied: [OccupiedMenuShortcut] = [], hotKeys: [String] = []) -> MenuShortcutConflict? {
+        MenuShortcutRules.conflict(assigning: shortcut, toCommand: id, assignments: assignments,
+                                   existing: existing ?? Set(assignments.keys), occupied: occupied, viewerHotKeys: hotKeys)
+    }
+
+    /// Every assigned command exists unless `existing` says which do.
+    private func decision(_ suggested: MenuShortcut, for id: String = "isixplugin.org.example.run", offered: [String: String] = [:],
+                          assignments: [String: MenuShortcut] = [:], existing: Set<String>? = nil,
+                          occupied: [OccupiedMenuShortcut] = [], hotKeys: [String] = []) -> SuggestedShortcutDecision {
+        MenuShortcutRules.decision(suggesting: suggested, forCommand: id, offered: offered, assignments: assignments,
+                                   existing: existing ?? Set(assignments.keys), occupied: occupied, viewerHotKeys: hotKeys)
     }
 
     @Test func theKeyboardTellsShortcutsApartByCharacterAndTheFourModifiers() {
@@ -60,23 +68,16 @@ struct MenuShortcutRulesTests {
     }
 
     @Test func aSuggestedShortcutThatIsFreeIsAssigned() {
-        let decision = MenuShortcutRules.decision(suggesting: keys("k", shift), forCommand: "isixplugin.org.example.run",
-                                                  offered: [:], assignments: [:], occupied: [], viewerHotKeys: ["k"])
         // Shift alone gets Command, and is then no hot key of the viewer.
-        #expect(decision == .assign)
+        #expect(decision(keys("k", shift), hotKeys: ["k"]) == .assign)
         #expect(keys("k", shift).withMenuModifier == keys("k", shift | command))
         #expect(keys("k", option).withMenuModifier == keys("k", option))
     }
 
     @Test func aSuggestedShortcutSomethingElseHasIsRefused() {
-        let taken = MenuShortcutRules.decision(suggesting: keys("q", command), forCommand: "isixplugin.org.example.run",
-                                               offered: [:], assignments: [:],
-                                               occupied: [OccupiedMenuShortcut(title: "Quit", shortcut: keys("q", command))],
-                                               viewerHotKeys: [])
+        let taken = decision(keys("q", command), occupied: [OccupiedMenuShortcut(title: "Quit", shortcut: keys("q", command))])
         #expect(taken == .refuse(.menu(title: "Quit", commandID: nil)))
-        let assigned = MenuShortcutRules.decision(suggesting: keys("k", command), forCommand: "isixplugin.org.example.run",
-                                                  offered: [:], assignments: ["reconstruction.mip": keys("k", command)],
-                                                  occupied: [], viewerHotKeys: [])
+        let assigned = decision(keys("k", command), assignments: ["reconstruction.mip": keys("k", command)])
         #expect(assigned == .refuse(.assignment(commandID: "reconstruction.mip")))
     }
 
@@ -85,17 +86,33 @@ struct MenuShortcutRulesTests {
         let suggested = keys("k", command)
         let record = MenuShortcutRules.offerRecord(of: suggested)
         // Offered before: assigned then and removed by the user since, or refused then.
-        #expect(MenuShortcutRules.decision(suggesting: suggested, forCommand: id, offered: [id: record], assignments: [:],
-                                           occupied: [], viewerHotKeys: []) == .leave)
+        #expect(decision(suggested, for: id, offered: [id: record]) == .leave)
         // The user gave the command a shortcut before the plugin suggested one.
-        #expect(MenuShortcutRules.decision(suggesting: suggested, forCommand: id, offered: [:],
-                                           assignments: [id: keys("j", command)], occupied: [], viewerHotKeys: []) == .leave)
+        #expect(decision(suggested, for: id, assignments: [id: keys("j", command)]) == .leave)
         // A later version of the plugin suggests other keys: offered once more.
-        #expect(MenuShortcutRules.decision(suggesting: keys("l", command), forCommand: id, offered: [id: record], assignments: [:],
-                                           occupied: [], viewerHotKeys: []) == .assign)
+        #expect(decision(keys("l", command), for: id, offered: [id: record]) == .assign)
         // The same keys written another way are the same offer.
         #expect(MenuShortcutRules.offerRecord(of: keys("K", 0)) == MenuShortcutRules.offerRecord(of: keys("k", command | shift)))
-        #expect(MenuShortcutRules.decision(suggesting: keys("", command), forCommand: id, offered: [:], assignments: [:],
-                                           occupied: [], viewerHotKeys: []) == .leave)
+        #expect(decision(keys("", command), for: id) == .leave)
+    }
+
+    @Test func theKeysOfACommandThatIsGoneAreFree() {
+        let assignments = ["plugin.Gone.Do It": keys("j", command), "plugin.Gone.Other": keys("l", command),
+                           "reconstruction.mip": keys("k", command)]
+        let existing: Set<String> = ["reconstruction.mip", "reconstruction.3dMPR"]
+        #expect(conflict(keys("j", command), to: "reconstruction.3dMPR", assignments: assignments, existing: existing) == nil)
+        #expect(decision(keys("j", command), assignments: assignments, existing: existing) == .assign)
+        // The one whose keys are given goes, the other waits for its plugin.
+        #expect(MenuShortcutRules.leftBehind(withKeysOf: keys("j", command), givenTo: "reconstruction.3dMPR",
+                                             assignments: assignments, existing: existing) == ["plugin.Gone.Do It"])
+        // A command that exists keeps its keys, and is never left behind; nor is the command given them.
+        #expect(conflict(keys("k", command), to: "reconstruction.3dMPR", assignments: assignments, existing: existing)
+                == .assignment(commandID: "reconstruction.mip"))
+        #expect(decision(keys("k", command), assignments: assignments, existing: existing)
+                == .refuse(.assignment(commandID: "reconstruction.mip")))
+        #expect(MenuShortcutRules.leftBehind(withKeysOf: keys("k", command), givenTo: "reconstruction.3dMPR",
+                                             assignments: assignments, existing: existing).isEmpty)
+        #expect(MenuShortcutRules.leftBehind(withKeysOf: keys("j", command), givenTo: "plugin.Gone.Do It",
+                                             assignments: assignments, existing: existing).isEmpty)
     }
 }

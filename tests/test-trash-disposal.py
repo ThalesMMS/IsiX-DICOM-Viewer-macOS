@@ -43,10 +43,12 @@ ROOT = Path(__file__).resolve().parents[1]
 # consumer wired to it: a privileged forced mv could replace an existing item.
 plugin_source = (ROOT / "Horos/Sources/PluginManager.swift").read_text()
 plugin_removal = plugin_source.split("public class func deletePlugin(withName", 1)[1].split("// MARK: plugins", 1)[0]
-assert "trashItem(at: pluginURL, resultingItemURL: nil)" in plugin_removal
+assert "trashing: { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }" in plugin_source
+assert "PluginManager.folderChange().moveToTrash(pluginURL)" in plugin_removal
 assert 'executeCommand("/bin/mv"' not in plugin_removal
 assert "performFileOperation" not in plugin_removal
-assert "if returnPath != nil" in plugin_removal
+assert plugin_removal.index("moveToTrash(pluginURL") < plugin_removal.index("} catch {") < plugin_removal.index("askForRestartAfterPluginChanges()")
+assert "return nil" in plugin_removal.split("} catch {", 1)[1].split("askForRestartAfterPluginChanges()", 1)[0]
 sys.path.insert(0, str(ROOT / "tools"))
 import object_probe  # noqa: E402
 sys.path.insert(0, str(ROOT / "tests"))

@@ -113,6 +113,16 @@ print('PASS: About path, pbx resources, README/NOTICE, the fork author in every 
 # Every local license link must resolve to a nonempty readable bundled text.
 index = root / 'Binaries/Splash/ThirdParty/licenses.html'
 index_text = index.read_text(encoding='utf-8')
+plugin_license = 'IsiXPlugins/LICENSE.txt'
+plugin_reader = 'Rendered/' + plugin_license + '.html'
+if '<link rel="license" href="' + plugin_license + '">' not in index_text:
+    fail('the shared MIT license has no original text link')
+for page, prefix in ((about, './ThirdParty/'), (licenses, './ThirdParty/'), (index_text, '')):
+    if '<a href="' + prefix + plugin_reader + '">' not in page:
+        fail('the plugin license must be readable offline from About and the license catalogs')
+    for credit in ('Oleksandr Berezovskyi', 'DicomFix', 'MSK Measure', 'CaseAnon', 'CineRender', 'PerfMap', 'MIT'):
+        if credit not in page:
+            fail('missing plugin credit on the About path: ' + credit)
 for link in re.findall(r'href="([^"]+)"', index_text):
     if ':' in link or link.startswith('#'):
         continue
@@ -211,12 +221,15 @@ with tempfile.TemporaryDirectory(prefix='horos-notice-audit-') as scratch:
         shutil.copyfile(root / name, resources / name)
     shutil.copytree(root / 'Binaries/Splash', resources / 'Splash')
     command = [sys.executable, str(root / 'tools/audit-release-bundle.py'), str(bundle), '--notices']
-    def audit(expected):
+    def audit(expected, missing=None):
         result = subprocess.run(command, capture_output=True, text=True)
         if result.returncode != expected:
             fail('release notice auditor unexpected result: ' + result.stdout + result.stderr)
+        if missing and missing not in json.loads(result.stdout)['missingNotices']:
+            fail('the notice auditor did not identify the altered file: ' + missing)
     audit(0)
     for relative in ('NOTICE', 'Splash/ThirdParty/Native/ITK/NOTICE',
+                     'Splash/ThirdParty/' + plugin_license, 'Splash/ThirdParty/' + plugin_reader,
                      'Splash/ThirdParty/Rendered/Native/ITK/NOTICE.html',
                      'Splash/ThirdParty/Native/Legacy/NOTICES.txt',
                      'Splash/ThirdParty/Provenance.json'):
@@ -232,5 +245,35 @@ with tempfile.TemporaryDirectory(prefix='horos-notice-audit-') as scratch:
     wrapper.write_bytes(saved.replace(b'<pre>', b'<pre>modified notice'))
     audit(1)
     wrapper.write_bytes(saved)
+    # Check the original independently of the HTML reader, even when the same
+    # edit was made to both files in the package.
+    command[-1] = '--notices-only'
     audit(0)
-print('PASS: release notice auditor rejects missing/empty texts and changed HTML readers')
+    # The license can be intact but unreachable, or a stale page can list
+    # the wrong author. Each copy on the offline path is checked in isolation.
+    for relative, before, after in (
+            ('NOTICE', b'Oleksandr Berezovskyi', b'Unknown'),
+            ('Splash/ThirdParty/Provenance.json', b'"id": "isix-plugins"', b'"id": "unknown"'),
+            ('Splash/about.html', b'Oleksandr Berezovskyi', b'Unknown'),
+            ('Splash/licenses.html', b'IsiXPlugins/LICENSE.txt.html', b'unavailable.html'),
+            ('Splash/ThirdParty/licenses.html', b'IsiXPlugins/LICENSE.txt.html', b'unavailable.html'),
+            ('Splash/ThirdParty/' + plugin_reader, b'CaseAnon', b'Unknown')):
+        path = resources / relative
+        saved = path.read_bytes()
+        if before not in saved:
+            fail('missing credit in the source fixture: ' + relative)
+        path.write_bytes(saved.replace(before, after))
+        audit(1, relative)
+        path.write_bytes(saved)
+    original = resources / 'Splash/ThirdParty' / plugin_license
+    wrapper = resources / 'Splash/ThirdParty' / plugin_reader
+    source = (index.parent / plugin_license).read_bytes()
+    rendered = wrapper.read_bytes()
+    original.write_bytes(source.replace(b'Copyright (c) 2026', b'Copyright (c) 2025'))
+    audit(1, 'Splash/ThirdParty/' + plugin_license)
+    wrapper.write_bytes(rendered.replace(b'Copyright (c) 2026', b'Copyright (c) 2025'))
+    audit(1, 'Splash/ThirdParty/' + plugin_license)
+    original.write_bytes(source)
+    wrapper.write_bytes(rendered)
+    audit(0)
+print('PASS: release notice auditor rejects missing or changed credits, broken links and modified MIT texts')

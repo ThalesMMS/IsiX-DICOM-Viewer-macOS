@@ -61,15 +61,15 @@ import IsiXPreferences
         SeriesListLayout.storedPlacement(in: preferences)
     }
 
-    /// The pane of the split view the list was placed in last: where it lives
-    /// unless a floating panel has it, and where a panel puts it back.
-    private weak var placedDock: NSView?
-
-    /// The pane of the split view the series list belongs in.
+    /// The pane of the split view the series list belongs in, where a floating
+    /// panel puts it back: the one it is in or, while a panel has it, the one
+    /// it was placed in last. The stored edge says it only before the first
+    /// placement: once it changes, the panes are still in the order of the
+    /// former edge, and the pane at the new one is the image's.
     var listDock: NSView? {
         guard let splitView = viewer.horos_splitView else { return nil }
         if let home = viewer.horos_previewMatrixScrollView?.superview, splitView.subviews.contains(home) { return home }
-        if let placedDock, splitView.subviews.contains(placedDock) { return placedDock }
+        if let placed = viewer.horos_seriesListDock, splitView.subviews.contains(placed) { return placed }
         return SeriesListLayout.dock(of: splitView, placement: placement)
     }
 
@@ -118,7 +118,7 @@ extension SeriesListPresenter {
         if let scrollView = viewer.horos_previewMatrixScrollView {
             SeriesListLayout.place(scrollView, in: splitView, floating: floating, visible: visible, thumbnailWidth: thickness(),
                                    placement: placement)
-            if let home = scrollView.superview, splitView.subviews.contains(home) { placedDock = home }
+            if let home = scrollView.superview, splitView.subviews.contains(home) { viewer.horos_seriesListDock = home }
         }
         splitView.resizeSubviews(withOldSize: splitView.bounds.size)
         if visible && viewer.horos_needsToBuildSeriesMatrix {
@@ -903,6 +903,7 @@ extension SeriesListPresenter {
             }
 
             for case let cell as NSButtonCell in matrix?.cells ?? [] {
+                MRThumbnailLabels.clear(cell)
                 cell.lineBreakMode = .byWordWrapping
                 cell.font = NSFont.boldSystemFont(ofSize: browser.fontSize("dbSmallMatrixFont"))
                 cell.backgroundColor = nil
@@ -1204,6 +1205,7 @@ extension SeriesListPresenter {
         let seriesDateText = curSeries.displayDate.map { UserDefaults.formatDateTime($0) ?? "(null)" } ?? ""
         cell?.title = String(format: "%@\r%@\r%@", name ?? "", seriesDateText,
                              viewerSingularPluralCount(Int(counted.count), word(counted.singular), word(counted.plural)))
+        MRThumbnailLabels.bind(cell, in: viewer.horos_previewMatrix, to: curSeries)
 
         if let colour = build.model.colour(of: position) {
             cell?.backgroundColor = Self.color(of: colour)

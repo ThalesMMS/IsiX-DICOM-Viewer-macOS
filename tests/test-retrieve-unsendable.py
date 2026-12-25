@@ -68,7 +68,7 @@ mismatch.finish()
 let refused = begin("12.1")
 refused.updateImportedUIDs(["1.2.1", "1.2.2"])
 refused.record(uid: "1.2.3", status: 0); refused.record(uid: "1.2.4", status: 0xa700)
-refused.recordUnsent(requested: ["1.2.3", "1.2.4", "1.2.5"], series: "", status: 0xA702, failed: 2, remaining: 0)
+refused.recordUnsent(requested: ["1.2.3", "1.2.4", "1.2.5"], series: "", status: 0xB000, failed: 2, remaining: 0)
 precondition(refused.unsendableUIDs == ["1.2.5"], "\(refused.unsendableUIDs)")
 precondition(!refused.nothingLeftToAsk, "the instance refused here is still to ask for")
 refused.finish()
@@ -83,7 +83,7 @@ study.finish()
 let series = begin("14.1")
 series.updateImportedUIDs([])
 series.record(uid: "1.2.4", status: 0)
-series.recordUnsent(requested: [], series: "B", status: 0xA702, failed: 1, remaining: 0)
+series.recordUnsent(requested: [], series: "B", status: 0xB000, failed: 1, remaining: 0)
 precondition(series.unsendableUIDs == ["1.2.5"] && !series.nothingLeftToAsk)
 series.finish()
 print(first.path)
@@ -133,10 +133,11 @@ assert get.index('inventory?.record(operation: "C-GET"') < get.index('inventory.
 assert 'recordUnsent' not in move, 'C-MOVE stores may arrive in another process: nothing to infer'
 begin = method('func beginRetrieveInventory(forCGET')
 assert 'if noSmartMode { currentRetrieveInventory()?.forgetPeerFailures() }' in begin
-move_flow = method('private func retrieveDIMSE(')
+move_flow = method('private func askImageLevel(') + method('private func retrieveDIMSE(')
 assert '(inventory?.isComplete == true || inventory?.nothingLeftToAsk == true)' in move_flow, \
     'a retrieve still asks when only unsendable instances are missing'
-assert move_flow.count('!unsendableUIDs.contains(uid)') == 1 and 'if get {' in move_flow, \
+assert move_flow.count('!unsendableUIDs.contains(uid)') == 1 and 'if get {' in move_flow \
+    and 'imageLevelRequests(leavingOut: unsendableUIDs.union(localObjectUIDs))' in move_flow, \
     'IMAGE level still asks for unsendable instances'
 assert move_flow.count('!RetrieveThreadGroup.anyCancelled(threads) || currentRetrieveInventory()?.nothingLeftToAsk == true') == 1, \
     'an IMAGE level refusal of only unsendable instances still falls back to the STUDY level'

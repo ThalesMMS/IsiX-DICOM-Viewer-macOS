@@ -283,6 +283,9 @@ typedef BOOL (^IsiXVTKMetalImageRenderer)(IsiXVTKVolumeView *view, BOOL fused);
 /// The volume's placement.
 - (void)getVolumeBounds:(double *)bounds;
 - (void)getVolumeCenter:(double *)center;
+/// The centre of all that is drawn, where a reset camera looks; `center` is left
+/// as it is when nothing is.
+- (void)getFramedCenter:(double *)center;
 - (void)getVolumePosition:(double *)position fused:(BOOL)fused;
 - (void)setBlendingPickable:(BOOL)pickable;
 /// The user matrix of the volume, or the fused series', as a transform.
@@ -316,10 +319,16 @@ typedef BOOL (^IsiXVTKMetalImageRenderer)(IsiXVTKVolumeView *view, BOOL fused);
 - (void)buildBlendingColourFromTable:(const double *)table start:(double)start end:(double)end;
 
 /// Full-depth capture: each ray caster's opacity over its scalar range, its
-/// capture switched on; and back.
+/// capture switched on; and back. `preparing` also builds the ray caster's
+/// tables and its map of the volume, which reads every voxel; every cast
+/// builds what it finds out of date, so without it the next one does.
 - (void)prepareFullDepthWithRange:(IsiXVTKScalarRange)range blendingRange:(IsiXVTKScalarRange)blendingRange
-                          volume:(BOOL *)volumeDone;
-- (void)restoreFullDepth:(BOOL *)volumeDone;
+                  preparingVolume:(BOOL)preparing volume:(BOOL *)volumeDone;
+/// The same for the fused series' ray caster alone, over a volume in colour.
+/// In both, a fused series in colour is cast opaque: its picture has the
+/// colours of the voxels, not times their opacity.
+- (void)prepareFusedFullDepthWithRange:(IsiXVTKScalarRange)range preparingVolume:(BOOL)preparing;
+- (void)restoreFullDepthPreparingVolume:(BOOL)preparing volume:(BOOL *)volumeDone NS_SWIFT_NAME(restoreFullDepth(preparingVolume:volume:));
 
 /// A preset preview's pipeline over `voxels`, as the previews built theirs.
 - (BOOL)makePreviewImport:(void *)voxels rgb:(BOOL)rgb width:(long)width height:(long)height depth:(long)depth
@@ -403,11 +412,14 @@ typedef BOOL (^IsiXVTKMetalImageRenderer)(IsiXVTKVolumeView *view, BOOL fused);
 - (void)setCropBoxHandleSize:(double)size;
 /// Runs the box's callback: its planes onto the ray casters.
 - (void)executeCropCallback;
-/// The box, in the volume's frame, min and max of each axis; NO without one.
-- (BOOL)getCroppingBox:(double *)box;
 /// The planes in place on the volume's ray caster, origins and normals three
 /// doubles each, when there are six; and the volume's bounds.
 - (BOOL)getAppliedCropOrigins:(double *)origins normals:(double *)normals bounds:(double *)bounds;
+/// Six planes are in place on the volume's ray caster.
+@property (nonatomic, readonly) BOOL hasAppliedCrop;
+/// Takes the crop off the volume's and the fused series' ray casters, when there
+/// is one, and puts the box around the volume again.
+- (void)removeCrop;
 /// Puts the box at `matrix` (sixteen doubles) after placing it.
 - (void)setCropBoxTransform:(const double *)matrix;
 /// The six planes a camera keeps: the applied ones when there are six,

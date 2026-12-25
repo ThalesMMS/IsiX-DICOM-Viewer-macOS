@@ -171,6 +171,30 @@ public final class ShortcutTaskPlugin: IsiXPlugin, CustomStringConvertible {
     public func deactivate() {}
 }
 
+/// Observes every event, and says which of the database's it was told.
+public final class DatabaseEventPlugin: IsiXPlugin, CustomStringConvertible {
+    private var observation: IsiXObservation?
+    private let summary = Mutex("")
+
+    public init() {}
+
+    public nonisolated var description: String { summary.withLock { $0 } }
+
+    public func activate(with context: IsiXPluginContext) throws {
+        observation = try context.observe { [weak self] event in
+            let told: String
+            switch event {
+            case .imagesAdded(let added): told = "images complete \(added.isComplete)"
+            case .studyArrived(let arrival): told = "study \(arrival.study.studyInstanceUID)"
+            default: told = "other"
+            }
+            self?.summary.withLock { $0 += ($0.isEmpty ? "" : "|") + told }
+        }
+    }
+
+    public func deactivate() {}
+}
+
 /// Asks the database to open series together in one viewer: too few, one
 /// named twice, one the database lacks, then three it has, last first.
 public final class FourDPlugin: IsiXPlugin, CustomStringConvertible {
@@ -191,6 +215,44 @@ public final class FourDPlugin: IsiXPlugin, CustomStringConvertible {
                 lines.append("\(error)")
             }
         }
+        summary.withLock { $0 = lines.joined(separator: "|") }
+    }
+
+    public func deactivate() {}
+}
+
+/// Asks for a derived series of one image, with windows and geometries the
+/// files cannot hold and with one they can.
+public final class DerivedSeriesPlugin: IsiXPlugin, CustomStringConvertible {
+    private let summary = Mutex("")
+
+    public init() {}
+
+    public nonisolated var description: String { summary.withLock { $0 } }
+
+    public func activate(with context: IsiXPluginContext) throws {
+        let database = try context.database()
+        var lines: [String] = []
+        func write(_ change: (inout IsiXDerivedSeriesRequest) -> Void) throws {
+            var request = IsiXDerivedSeriesRequest(studyInstanceUID: "1.2", seriesDescription: "Derived",
+                                                   images: [.float32(try IsiXPixelBuffer(width: 1, height: 1, samples: [1]))])
+            change(&request)
+            do { lines.append("written \(try database.writeDerivedSeries(request).count)") } catch { lines.append("\(error)") }
+        }
+        func geometry(x: Double = 0, spacing: Double = 1, row: Double = 1) -> IsiXImageGeometry {
+            IsiXImageGeometry(columns: 1, rows: 1, columnSpacing: spacing, rowSpacing: 1, imagePosition: IsiXVector3(x: x, y: 0, z: 0),
+                              rowDirection: IsiXVector3(x: row, y: 0, z: 0), columnDirection: IsiXVector3(x: 0, y: 1, z: 0),
+                              sliceThickness: 1, sliceInterval: 1, sliceLocation: 0)
+        }
+        for (center, width) in [(Double.nan, 1), (1, .nan), (1, .infinity), (1e30, 1), (-1e30, 1), (40.5, 400)] {
+            try write { $0.windowLevel = IsiXWindowLevel(center: center, width: width) }
+        }
+        for one in [geometry(x: .nan), geometry(spacing: .infinity), geometry(row: 1e300), geometry()] { try write { $0.geometries = [one] } }
+        // The modality of the source: with the source, without it, and in colour.
+        try write { $0.keepsSourceModality = true; $0.sourceSOPInstanceUID = "1.2.1" }
+        try write { $0.keepsSourceModality = true }
+        let colour = IsiXPixelData.rgba8(try IsiXPixelBuffer(width: 1, height: 1, channels: 4, samples: [1, 2, 3, 255]))
+        try write { $0.keepsSourceModality = true; $0.sourceSOPInstanceUID = "1.2.1"; $0.images = [colour] }
         summary.withLock { $0 = lines.joined(separator: "|") }
     }
 
@@ -996,6 +1058,74 @@ public final class VolumeProbePlugin: IsiXPlugin, CustomStringConvertible {
     }
 }
 
+/// Reads where the images of the viewer lie, then delivers a mask, two ROIs
+/// and a derived series computed from them, with that geometry or without it.
+public final class SourceGeometryPlugin: IsiXPlugin, CustomStringConvertible {
+    private let summary = Mutex("")
+    private var read: [IsiXImageGeometry] = []
+
+    public init() {}
+
+    public nonisolated var description: String { summary.withLock { $0 } }
+
+    private func deliver(to viewer: IsiXViewer, _ geometry: [IsiXImageGeometry]?) -> String {
+        func attempt(_ body: () throws -> Void) -> String {
+            do { try body(); return "ok" } catch { return "\(error)" }
+        }
+        let count = read.count, first = read[0]
+        let mask = attempt {
+            let volume = try IsiXLabelVolume(columns: first.columns, rows: first.rows, slices: count,
+                                             storage: .uint8(Data(count: first.columns * first.rows * count)))
+            var draft = IsiXMaskLayerDraft(name: "source", labels: [], volume: volume)
+            draft.sourceGeometry = geometry
+            try viewer.addMaskLayer(draft)
+        }
+        // On the second and the last image.
+        let slices = [1, count - 1]
+        let rois = attempt {
+            let drafts = slices.map { IsiXROIDraft(kind: .point, points: [IsiXPixelPoint(x: 1, y: 1)], slice: $0) }
+            if let geometry { try viewer.addROIs(drafts, sourceGeometry: slices.filter(geometry.indices.contains).map { geometry[$0] }) }
+            else { try viewer.addROIs(drafts) }
+        }
+        let derived = attempt {
+            var series = IsiXDerivedSeries(images: try slices.map {
+                IsiXDerivedImage(sourceSlice: $0, pixels: try IsiXPixelBuffer(width: first.columns, height: first.rows,
+                                                                              samples: [Float](repeating: 0, count: first.columns * first.rows)))
+            })
+            series.sourceGeometry = geometry.map { all in slices.filter(all.indices.contains).map { all[$0] } }
+            _ = try viewer.openDerivedSeries(series)
+        }
+        return [mask, rois, derived].joined(separator: ",")
+    }
+
+    public func activate(with context: IsiXPluginContext) throws {
+        func register(_ id: String, _ body: @escaping @MainActor (SourceGeometryPlugin, IsiXViewer) throws -> String) throws {
+            try context.register(IsiXCommand(id: id, title: id, requirement: .viewer)) { [weak self] invocation in
+                guard let self, let viewer = invocation.viewer else { return }
+                let line = try body(self, viewer)
+                self.summary.withLock { $0 = line }
+            }
+        }
+        try register("read") { plugin, viewer in
+            plugin.read = try (0..<viewer.series().sliceCount).map { try viewer.geometry(slice: $0) }
+            return "\(plugin.read.count)"
+        }
+        try register("checked") { $0.deliver(to: $1, $0.read) }
+        try register("short") { $0.deliver(to: $1, Array($0.read.dropLast())) }
+        try register("unchecked") { $0.deliver(to: $1, nil) }
+        try register("units") { _, viewer in
+            let geometry = try viewer.geometry(slice: 0)
+            let pixels = try IsiXPixelBuffer(width: geometry.columns, height: geometry.rows,
+                                             samples: [Float](repeating: 0, count: geometry.columns * geometry.rows))
+            return [nil, .source, .named("ml/100 ml/min")].map { (unit: IsiXValueUnit?) in
+                var series = IsiXDerivedSeries(images: [IsiXDerivedImage(sourceSlice: 0, pixels: pixels)])
+                series.valueUnit = unit
+                do { _ = try viewer.openDerivedSeries(series); return "ok" } catch { return "\(error)" }
+            }.joined(separator: ",")
+        }
+    }
+}
+
 public final class MPRPlugin: IsiXPlugin, CustomStringConvertible {
     private var tokens = [IsiXObservation]()
     private let events = Mutex([String]())
@@ -1035,4 +1165,42 @@ public final class MPRPlugin: IsiXPlugin, CustomStringConvertible {
         })
         tokens.append(try window.addOverlay(on: plane.index) { [weak self] _, _ in self?.record("draw") })
     }
+}
+
+/// Uses the network in four tasks, one for each case, and notes how each ended:
+/// a send called once its task was cancelled, one the host cancels half-way,
+/// one left alone, and a query of a node that does not answer.
+public final class NetworkPlugin: IsiXPlugin, CustomStringConvertible {
+    private let notes = Mutex<[String: String]>([:])
+
+    public init() {}
+
+    public nonisolated var description: String {
+        notes.withLock { $0.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }.joined(separator: "|") }
+    }
+
+    public func activate(with context: IsiXPluginContext) throws {
+        let network = try context.network()
+        func start(_ name: String, _ body: @escaping @Sendable () async throws -> String) throws {
+            try context.startTask(named: name) { [weak self] _ in
+                let note: String
+                do { note = try await body() } catch is CancellationError { note = "cancelled" } catch { note = "\(error)" }
+                self?.notes.withLock { $0[name] = note }
+            }
+        }
+        @Sendable func send(_ count: Int, to node: String) async throws -> String {
+            let files = (0..<count).map { URL(fileURLWithPath: "/image-\($0)") }
+            let result = try await network.send(IsiXSendRequest(files: files), to: node)
+            return "sent \(result.sent) failed \(result.failed)"
+        }
+        try start("early") {
+            while !Task.isCancelled { try? await Task.sleep(nanoseconds: 1_000_000) }
+            return try await send(400, to: "early")
+        }
+        try start("half-way") { try await send(400, to: "half-way") }
+        try start("whole") { try await send(5, to: "whole") }
+        try start("query") { "found \(try await network.find(IsiXNetworkQuery(level: .study), on: "query").count)" }
+    }
+
+    public func deactivate() {}
 }

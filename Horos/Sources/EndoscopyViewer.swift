@@ -66,8 +66,6 @@ private let ViewAngleToolbarItemIdentifier = "ViewAngle"
 @objc private protocol EndoscopyVRViewMessages: NSObjectProtocol {
     @objc(setProjectionMode:) func setProjectionMode(_ mode: Int32)
     @objc(projectionMode) func projectionMode() -> Int32
-    @objc(viewAngle) func viewAngle() -> Double
-    @objc(setViewAngle:) func setViewAngle(_ angle: Double)
     @objc(cameraWithThumbnail:) func camera(withThumbnail produceThumbnail: Bool) -> Camera?
     @objc(convert3Dto2Dpoint::) func convert3Dto2Dpoint(_ pt3D: UnsafeMutablePointer<Double>!, _ pt2D: UnsafeMutablePointer<Double>!)
     @objc(setCamera:) func setCamera(_ cam: Camera?)
@@ -165,7 +163,7 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
 
     // MARK: - Outlets
 
-    @IBOutlet private var mprController: OrthogonalMPRController?
+    @IBOutlet private(set) var mprController: OrthogonalMPRController?
     @objc public private(set) dynamic var vrController: EndoscopyVRController!
 
     @IBOutlet private var topSplitView: NSSplitView?
@@ -234,6 +232,9 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
     private var isFlyPathLocked = false
     private var flyAssistantPositionIndex: Int32 = 0
     private var centerlineResampleStepLength: Float = 0
+    /// The voxel size and the threshold the assistant was last made with.
+    private var assistantResampleSize: Float = 0
+    private var assistantThreshold: Float = -600
     private var lockCameraFocusOnPath = false
     private var isShowCenterLine = false
     private var isLookingBackwards = false
@@ -241,6 +242,11 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
     /// [vrController view], as the messages it answers.
     private var vrView: EndoscopyVRViewMessages? {
         return vrViewMessages(vrController?.view())
+    }
+
+    /// The 2D viewer the window was opened from, which its VR controller keeps.
+    public override dynamic func viewer() -> ViewerController! {
+        return vrController?.viewer()
     }
 
     // MARK: - Properties
@@ -290,11 +296,12 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
         }
         vrController?.load3DState()
 
-        // A saved endoscopy keeps the angle it was saved with; another state
-        // starts at the endoscopy's own.
-        let savedAngle = vrView?.projectionMode() == 2 ? vrView?.viewAngle() : nil
-        vrView?.setProjectionMode(2) // endoscopy mode
-        if let savedAngle { vrView?.setViewAngle(savedAngle) }
+        // A saved endoscopy keeps the camera and the angle it was saved with:
+        // setting the mode, even again, frames the volume from outside. Another
+        // state starts at the endoscopy's own.
+        if vrView?.projectionMode() != 2 {
+            vrView?.setProjectionMode(2) // endoscopy mode
+        }
 
         //[[vrController view] setEngine:1]; // Open GL engine
 
@@ -584,8 +591,19 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
         vrView?.setCamera(curCamera)
     }
 
+    /// Whether a view of another window posted `note`: every endoscopy hears the
+    /// arrows, the wheel and the focal point of the others. One without a view
+    /// is for all, and the views of this one are its own in full screen too,
+    /// where they lie in another window.
+    private func isFromAnotherWindow(_ note: Notification?) -> Bool {
+        guard let view = note?.object as? NSView, view.window !== self.window else { return false }
+        let own: [AnyObject?] = [mprController?.originalView(), mprController?.xReslicedView(), mprController?.yReslicedView(), vrController?.view() as AnyObject?]
+        return !own.contains { $0 === view }
+    }
+
     @objc(changeFocalPoint:)
     private dynamic func changeFocalPoint(_ note: Notification?) {
+        if self.isFromAnotherWindow(note) { return }
         let sender = endoscopyView(unsafeBitCast(note?.object as AnyObject?, to: OrthogonalMPRView?.self))
         if objIsEqualTo(sender, mprController?.originalView()) {
             endoscopyView(mprController?.xReslicedView())?.setFocalShiftX(sender?.focalShiftX() ?? 0)
@@ -631,12 +649,13 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
         // A point of the path lies between two slices, at the centre of a
         // resampled voxel: its place in the patient is between the places the
         // two slices give it, and not the nearer slice's, half a slice off the
-        // path drawn. A point past the last slice is held to it.
+        // path drawn. A camera past the last slice is held to it, and what it
+        // looks at is not: beside the first or the last slice, held there too,
+        // it would be where the camera is.
         let sliceCount = pixList?.count ?? 0
-        func patientPoint(_ voxel: OSIVoxel) -> [Float] {
+        func patientPoint(_ voxel: OSIVoxel, _ at: (lower: Int, upper: Int, fraction: Double)) -> [Float] {
             var lower = [Float](repeating: 0, count: 3), upper = [Float](repeating: 0, count: 3)
             guard sliceCount > 0 else { return lower }
-            let at = EndoscopyNavigation.slices(around: Double(voxel.z), count: sliceCount)
             for (index, into) in [(at.lower, 0), (at.upper, 1)] {
                 var point = [Float](repeating: 0, count: 3)
                 unsafeBitCast(pixList?.object(at: index) as AnyObject?, to: DCMPix?.self)?
@@ -645,8 +664,9 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
             }
             return EndoscopyNavigation.blend(lower, upper, at: at.fraction)
         }
-        pos = patientPoint(position)
-        fp = patientPoint(focalPoint)
+        pos = patientPoint(position, EndoscopyNavigation.slices(around: Double(position.z), count: sliceCount))
+        let focalSlice = EndoscopyNavigation.focalSlice(Double(focalPoint.z), from: Double(position.z), count: sliceCount)
+        fp = patientPoint(focalPoint, EndoscopyNavigation.slices(towards: focalSlice, count: sliceCount))
         pos[0] *= factor
         pos[1] *= factor
         pos[2] *= factor
@@ -763,6 +783,8 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
         vrController?.flyThruController()?.exportButtonOption()?.isHidden = false
         vrController?.flyThruController()?.exportButtonOption()?.target = self
         vrController?.flyThruController()?.exportButtonOption()?.action = #selector(setExportAllViews(_:))
+        // The panel is a new one each time it opens, its box off: the choice is the window's.
+        vrController?.flyThruController()?.exportButtonOption()?.state = _exportAllViews ? .on : .off
     }
 
     //- (IBAction) centerline: (id) sender
@@ -913,6 +935,9 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
         // out, never closed here, so it is not released a second time.
         CompanionPanels.takeOffScreen(pathAssistantPanel, assistantSettingPanel,
                                       vrController?.shadingPanel, vrController?.vrView?.point3DInfoPanel)
+
+        // Its own window does not close: the 3D view is a part of this one.
+        vrController?.saveStateAsWindowCloses()
 
         NotificationCenter.default.post(name: NSNotification.Name.OsirixWindow3dClose, object: self, userInfo: nil)
         NotificationCenter.default.post(name: NSNotification.Name.OsirixWindow3dClose, object: vrController, userInfo: nil)	//<- to close the FlyThru controller !
@@ -1445,7 +1470,7 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
 
         isLookingBackwards = false
         pathAssistantLookBackButton?.state = .off
-        pathAssistantExportToFlyThruButton?.isEnabled = true
+        pathAssistantExportToFlyThruButton?.isEnabled = false
 
         if pointB == nil {
             pointB = Point3D()
@@ -1454,41 +1479,26 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
         pointB?.y = endoscopyView(mprController?.originalView())?.crossPositionY() ?? 0
         pointB?.z = Float(mprController?.originalView()?.curImage ?? 0)
 
+        // The former path goes from the views too, and the arrows' place on it:
+        // the search may find nothing to put there.
         centerline?.removeAllObjects()
+        flyAssistantPositionIndex = 0
+        self.updateCenterlineInMPRViews()
 
-        var waiting = self.showWaiting(NSLocalizedString("Finding Path...", comment: ""))
-        var err = assistant.createCenterline(centerline, fromPointA: pointA, toPointB: pointB, withSmoothing: true)
+        let waiting = self.showWaiting(NSLocalizedString("Finding Path...", comment: ""))
+        let err = assistant.createCenterline(centerline, fromPointA: pointA, toPointB: pointB, withSmoothing: true)
         waiting?.close()
 
-        // The distance transform runs on its own thread: until it ends the
-        // assistant is asked again, for up to ten seconds, and a path found
-        // then is drawn and looked at as one found at once.
+        // The path solver computes its distance map synchronously. If the
+        // map or seed is unavailable, waiting cannot change that result.
         if err == ERROR_DISTTRANSNOTFINISH {
-            var i: Int32
-            waiting = self.showWaiting(NSLocalizedString("Distance Transform...", comment: ""))
-
-            i = 0
-            while i < 5 {
-                sleep(2)
-                err = assistant.createCenterline(centerline, fromPointA: pointA, toPointB: pointB, withSmoothing: true)
-                if err != ERROR_DISTTRANSNOTFINISH {
-                    break
-                }
-                i += 1
-            }
-            waiting?.close()
-            if err == ERROR_CANNOTFINDPATH {
-                HorosAlertPanel.run(title: NSLocalizedString("Can't find path", comment: ""), message: NSLocalizedString("Path Assistant can not find a path from current location.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-                return
-            } else if err == ERROR_DISTTRANSNOTFINISH {
-                HorosAlertPanel.run(title: NSLocalizedString("Unexpected error", comment: ""), message: NSLocalizedString("Path Assistant failed to initialize!", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-                return
-            }
+            HorosAlertPanel.run(title: NSLocalizedString("Unexpected error", comment: ""), message: NSLocalizedString("Path Assistant failed to initialize!", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            return
         }
 
         if err == 0 {
             self.updateCenterlineInMPRViews()
-            flyAssistantPositionIndex = 0
+            pathAssistantExportToFlyThruButton?.isEnabled = hasPathToExport
             // The camera looks from the first point of the path to its fifth,
             // or to its last when the path is shorter; a path of one point
             // gives no direction, and the camera stays.
@@ -1504,16 +1514,19 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
         }
     }
 
+    /// A step of the fly-thru goes from one point of the path to the next.
+    private var hasPathToExport: Bool { (centerline?.count ?? 0) > 1 }
+
     private func pathAssistantLockPath(_ sender: Any!) {
         isLookingBackwards = false
         pathAssistantLookBackButton?.state = .off
-        pathAssistantExportToFlyThruButton?.isEnabled = true
 
         isFlyPathLocked = true
         assistant?.downSampleCenterline(withLocalRadius: centerline)
         assistant?.createSmoothedCenterlin(centerline, withStepLength: centerlineResampleStepLength)
 
         self.updateCenterlineInMPRViews()
+        pathAssistantExportToFlyThruButton?.isEnabled = hasPathToExport
         flyAssistantPositionIndex = 0
         self.flyThruAssistantGoForward(nil)
     }
@@ -1586,28 +1599,26 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
 
             vrController?.flyThruController()?.stepsArrayController?.flyThruTag(2) // reset fly thru
 
-            flyAssistantPositionIndex = 0
-            while flyAssistantPositionIndex < numberOfPointsInCenterline - 1 {
+            // The steps have an index of their own: the arrows' place on the path is a point of it.
+            for step in stride(from: 0, to: numberOfPointsInCenterline - 1, by: Int(increment)) {
                 // move camera
-                let cpos = unsafeBitCast((centerline as NSArray?)?.object(at: Int(flyAssistantPositionIndex)) as AnyObject?, to: OSIVoxel?.self)
+                let cpos = unsafeBitCast((centerline as NSArray?)?.object(at: Int(step)) as AnyObject?, to: OSIVoxel?.self)
                 let fpos: OSIVoxel?
                 //            if (/*NO*/YES) {
                 fpos = assistant?.computeMaximizingViewDirection(from: cpos,
-                                                                 lookingAt: unsafeBitCast((centerline as NSArray?)?.object(at: Int(flyAssistantPositionIndex + 1)) as AnyObject?, to: OSIVoxel?.self))
+                                                                 lookingAt: unsafeBitCast((centerline as NSArray?)?.object(at: Int(step + 1)) as AnyObject?, to: OSIVoxel?.self))
                 //            }
                 //            else
                 //            {
                 //                fpos = [centerline objectAtIndex:flyAssistantPositionIndex+1];
                 //            }
-                self.setCameraAtPosition(cpos, towardsPosition: fpos)
+                self.placeCamera(at: cpos, towards: fpos, pathIndex: step)
 
                 // add current camera to Fly Thru
-                vrController?.flyThruController()?.stepsArrayController?.addObject(vrController?.flyThruController()?.currentCamera as Any)
+                vrController?.flyThruController()?.stepsArrayController?.addCurrentCamera()
                 vrController?.flyThruController()?.stepsArrayController?.resetCameraIndexes()
-
-                // prepare the next move
-                flyAssistantPositionIndex += increment
             }
+            flyAssistantPositionIndex = 0
         }
     }
 
@@ -1667,6 +1678,7 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
 
         assistant = FlyAssistant(volume: assistantInputData, widthDimension: &dim, spacing: &spacing, resampleVoxelSize: resamplesize)
         centerlineResampleStepLength = 3.0 //mm
+        assistantResampleSize = resamplesize
         if let assistant = assistant {
             //[assistant setThreshold:-600.0 Asynchronous:YES];
 
@@ -1709,15 +1721,38 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
         pathAssistantExportToFlyThruButton?.isEnabled = false
     }
 
+    /// What is typed for one of the assistant's settings, held to the range of
+    /// the slider beside it, the only one the panel offers: a voxel of 0 mm, or
+    /// far below the slider's, asks for a map no memory holds, and a step of 0
+    /// for a path without end. The value in use stays when the field is empty,
+    /// and when it is the one there: the size the assistant opens with follows
+    /// the pixels and may lie outside the slider. nil, after an alert, for what
+    /// is not a number.
+    private func assistantSetting(_ field: NSTextField?, _ slider: NSSlider?, inUse: Float) -> Float? {
+        guard let typed = TypedNumber.accepted(in: field, empty: inUse) else { return nil }
+        guard let slider, typed != inUse else { return typed }
+        return min(max(typed, Float(slider.minValue)), Float(slider.maxValue))
+    }
+
     @IBAction @objc(applyNewSettingForFlyAssistant:)
     public dynamic func applyNewSettingForFlyAssistant(_ sender: Any!) {
+        guard let resamplesize = self.assistantSetting(assistantPanelTextResampleSize, assistantPanelSliderResampleSize, inUse: assistantResampleSize),
+              let threshold = self.assistantSetting(assistantPanelTextThreshold, assistantPanelSliderThreshold, inUse: assistantThreshold),
+              let stepLength = self.assistantSetting(assistantPanelTextStepLength, assistantPanelSliderStepLength, inUse: centerlineResampleStepLength) else { return }
+        // The fields and the sliders show what is used: 0.8, and not the double of its float, 0.800000011920929.
+        for (field, slider, value) in [(assistantPanelTextResampleSize, assistantPanelSliderResampleSize, resamplesize),
+                                       (assistantPanelTextThreshold, assistantPanelSliderThreshold, threshold),
+                                       (assistantPanelTextStepLength, assistantPanelSliderStepLength, stepLength)] {
+            field?.doubleValue = Double("\(value)") ?? Double(value)
+            slider?.floatValue = value
+        }
         // [assistant release]: the new assistant replaces it.
         var (dim, spacing) = self.assistantGeometry()
-        let resamplesize = assistantPanelTextResampleSize?.floatValue ?? 0
         assistant = FlyAssistant(volume: assistantInputData, widthDimension: &dim, spacing: &spacing, resampleVoxelSize: resamplesize)
-        let threshold = assistantPanelTextThreshold?.floatValue ?? 0
-        centerlineResampleStepLength = assistantPanelTextStepLength?.floatValue ?? 0
+        centerlineResampleStepLength = stepLength
         if let assistant = assistant {
+            assistantResampleSize = resamplesize
+            assistantThreshold = threshold
             assistant.firstVoxelCentre = Self.assistantFirstVoxelCentre
             let waiting = self.showWaiting(NSLocalizedString("Distance Transform...", comment: ""))
             assistant.setThreshold(threshold, asynchronous: false)
@@ -1730,6 +1765,7 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
 
     @objc(flyThruAssistantGoForward:)
     public dynamic func flyThruAssistantGoForward(_ note: Notification?) {
+        if self.isFromAnotherWindow(note) { return }
         if flyAssistantMode == NAVIGATORMODE_2POINT || isFlyPathLocked {
             if Int(flyAssistantPositionIndex) + 1 < (centerline?.count ?? 0) {
                 let cpos = unsafeBitCast((centerline as NSArray?)?.object(at: Int(flyAssistantPositionIndex)) as AnyObject?, to: OSIVoxel?.self)
@@ -1752,7 +1788,7 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
             dir.y = Float(endoscopyView(mprController?.originalView())?.focalShiftY() ?? 0)
             dir.z = EndoscopyNavigation.sliceDirection(ofRowShift: Float(endoscopyView(mprController?.xReslicedView())?.focalShiftY() ?? 0), sign: sign)
 
-            var err = assistant?.caculateNextPosition(from: pt, towards: dir) ?? 0
+            let err = assistant?.caculateNextPosition(from: pt, towards: dir) ?? ERROR_NOENOUGHMEM
             if err == ERROR_NOENOUGHMEM {
                 HorosAlertPanel.run(title: NSLocalizedString("Not enough memory", comment: ""), message: NSLocalizedString("Path Assistant cannot allocate enough memory. Close other studies or open a smaller series.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
                 return
@@ -1760,38 +1796,12 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
                 HorosAlertPanel.run(title: NSLocalizedString("Can't find path", comment: ""), message: NSLocalizedString("Path Assistant can not find a path from current location.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
                 return
             } else if err == ERROR_DISTTRANSNOTFINISH {
-                var i: Int32
-                let waiting = self.showWaiting(NSLocalizedString("Distance Transform...", comment: ""))
-
-                i = 0
-                while i < 5 {
-                    sleep(2)
-                    err = assistant?.caculateNextPosition(from: pt, towards: dir) ?? 0
-                    if err != ERROR_DISTTRANSNOTFINISH {
-                        break
-                    }
-                    i += 1
-                }
-                waiting?.close()
-                if err == ERROR_CANNOTFINDPATH {
-                    HorosAlertPanel.run(title: NSLocalizedString("Can't find path", comment: ""), message: NSLocalizedString("Path Assistant can not find a path from current location.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-                    return
-                } else if err == ERROR_DISTTRANSNOTFINISH {
-                    HorosAlertPanel.run(title: NSLocalizedString("Unexpected error", comment: ""), message: NSLocalizedString("Path Assistant failed to initialize!", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-                    return
-                }
+                HorosAlertPanel.run(title: NSLocalizedString("Unexpected error", comment: ""), message: NSLocalizedString("Path Assistant failed to initialize!", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+                return
             }
 
             let cpos = OSIVoxel.point(withPoint3D: pt)
-            var foclength: Float = 30
-            if dir.z > 0 {
-                foclength = (Float(Int(truncatingIfNeeded: pixListIvar?.count ?? 0) - 1) - pt.z) / dir.z
-            } else if dir.z < 0 {
-                foclength = (1 - pt.z) / dir.z
-            }
-            if foclength > 30 {
-                foclength = 30
-            }
+            let foclength = EndoscopyNavigation.focalLength(from: pt.z, along: dir.z, count: pixListIvar?.count ?? 0, maximum: 30)
 
             dir.x = pt.x + dir.x * foclength; dir.y = pt.y + dir.y * foclength; dir.z = pt.z + dir.z * foclength
             let fpos = OSIVoxel.point(withPoint3D: dir)
@@ -1807,6 +1817,7 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
 
     @objc(flyThruAssistantGoBackward:)
     public dynamic func flyThruAssistantGoBackward(_ note: Notification?) {
+        if self.isFromAnotherWindow(note) { return }
         if flyAssistantMode == NAVIGATORMODE_BASIC && isFlyPathLocked == false {
             if (centerline?.count ?? 0) < 2 {
                 return
@@ -1818,6 +1829,8 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
             flyAssistantPositionIndex = Int32(truncatingIfNeeded: (centerline?.count ?? 0) - 1)
             self.updateCenterlineInMPRViews()
         } else if flyAssistantMode == NAVIGATORMODE_2POINT || isFlyPathLocked {
+            // Held to the path, which may have been made shorter since the arrows last moved.
+            flyAssistantPositionIndex = min(flyAssistantPositionIndex, Int32(truncatingIfNeeded: max((centerline?.count ?? 0) - 1, 0)))
             if flyAssistantPositionIndex > 0 {
                 let cpos = unsafeBitCast((centerline as NSArray?)?.object(at: Int(flyAssistantPositionIndex - 1)) as AnyObject?, to: OSIVoxel?.self)
                 let fpos = unsafeBitCast((centerline as NSArray?)?.object(at: Int(flyAssistantPositionIndex)) as AnyObject?, to: OSIVoxel?.self)
@@ -1872,6 +1885,12 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
 
     @objc(setCameraAtPosition:TowardsPosition:)
     public dynamic func setCameraAtPosition(_ cpos: OSIVoxel!, towardsPosition fpos: OSIVoxel!) {
+        self.placeCamera(at: cpos, towards: fpos, pathIndex: flyAssistantPositionIndex)
+    }
+
+    /// The camera at `cpos`, looking towards `fpos` as far as the lumen is wide
+    /// around the path's point `pathIndex`.
+    private func placeCamera(at cpos: OSIVoxel!, towards fpos: OSIVoxel!, pathIndex: Int32) {
         let dir = OSIVoxel.point(withX: 0, y: 0, z: 0, value: nil)
         dir.x = fpos.x - cpos.x
         dir.y = fpos.y - cpos.y
@@ -1893,23 +1912,14 @@ public final class EndoscopyViewer: Window3DController, NSToolbarDelegate, NSSpl
             localradius = centerlineResampleStepLength
         }
         let neighborrange = cInt32(Double(localradius) * 4.0 / Double(centerlineResampleStepLength))
-        localradius = assistant?.averageRadius(at: flyAssistantPositionIndex, on: centerline, inRange: neighborrange) ?? 0
+        localradius = assistant?.averageRadius(at: pathIndex, on: centerline, inRange: neighborrange) ?? 0
         //float localradius = 30;
         if localradius < centerlineResampleStepLength {
             localradius = centerlineResampleStepLength
         }
-        var foclength = Float(Double(localradius) * 2.0)
-        if foclength < 1.0 {
-            foclength = 1.0
-        }
-        if dir.z > 0 {
-            foclength = (Float(Int(truncatingIfNeeded: pixListIvar?.count ?? 0) - 1) - cpos.z) / dir.z
-        } else if dir.z < 0 {
-            foclength = (1 - cpos.z) / dir.z
-        }
-        if Double(foclength) > Double(localradius) * 2.0 {
-            foclength = Float(Double(localradius) * 2.0)
-        }
+        // The other point stands ahead of the path's, or behind it when the path's is the one looked at.
+        let foclength = EndoscopyNavigation.focalLength(from: cpos.z, along: lockCameraFocusOnPath ? -dir.z : dir.z,
+                                                        count: pixListIvar?.count ?? 0, maximum: Float(Double(localradius) * 2.0))
 
         if lockCameraFocusOnPath {
             dir.x = -dir.x * foclength + cpos.x

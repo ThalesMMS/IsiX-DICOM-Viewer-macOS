@@ -9,6 +9,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import AppKit
+import IsiXImaging
 import IsiXROI
 
 /// Shows the ROI Enhancement curves of a 2D viewer in a chart window of that
@@ -31,8 +32,11 @@ final class ROIEnhancementChartPresenter: NSObject, ROIEnhancementPresenting {
     /// a viewer without a window.
     @MainActor static func show(for viewer: ViewerController) -> ROIEnhancement.Result? {
         guard let viewerWindow = viewer.window else { return nil }
-        let measured = ViewerROIEnhancement.measurement(of: viewer)
+        if let existing = chart(of: viewer), !existing.context.isCurrent(in: viewer) { existing.close() }
         let open = chart(of: viewer)
+        let context = open?.context ?? DCEContext(viewer: viewer)
+        let measured = ViewerROIEnhancement.measurement(of: viewer,
+            at: context.synchronized ? nil : open?.controls.selected, timeline: open?.controls.timeline ?? context.timeline)
         guard measured.code == .success else {
             // A chart left open follows its viewer. One that keeps the curves
             // of this image, measured in another phase, is the answer, and is
@@ -42,12 +46,24 @@ final class ROIEnhancementChartPresenter: NSObject, ROIEnhancementPresenting {
                 open.window?.orderFront(nil)
                 return measured.result
             }
+            let maps = measured.code == .missingROI && context.failure == nil
             HorosAlertPanel.begin(withTitle: ViewerROIEnhancement.title, message: measured.reason,
-                                  defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil,
-                                  modalFor: viewerWindow, completionHandler: nil)
+                                  defaultButton: NSLocalizedString("OK", comment: ""),
+                                  alternateButton: maps ? NSLocalizedString("DCE Maps…", comment: "") : nil, otherButton: nil,
+                                  modalFor: viewerWindow) { [weak viewer] response in
+                MainActor.assumeIsolated {
+                    guard maps, response == HorosAlertPanel.alternateResponse, let viewer,
+                          context.isCurrent(in: viewer), let window = viewer.window else { return }
+                    let panel = chart(of: viewer) ?? ROIEnhancementChartWindowController(viewer: viewer, attachedTo: window, context: context)
+                    charts[ObjectIdentifier(viewer)] = panel
+                    panel.show(ViewerROIEnhancement.measurement(of: viewer, timeline: panel.controls.timeline))
+                    panel.window?.orderFront(nil)
+                    panel.openMaps()
+                }
+            }
             return measured.result
         }
-        let chart = open ?? ROIEnhancementChartWindowController(viewer: viewer, attachedTo: viewerWindow)
+        let chart = open ?? ROIEnhancementChartWindowController(viewer: viewer, attachedTo: viewerWindow, context: context)
         charts[ObjectIdentifier(viewer)] = chart
         chart.show(measured)
         chart.window?.orderFront(nil)
@@ -118,14 +134,19 @@ struct ROIEnhancementChartContent {
 final class ROIEnhancementChartWindowController: NSWindowController, NSWindowDelegate {
     private(set) weak var viewer: ViewerController?
     private weak var viewerWindow: NSWindow?
+    let context: DCEContext
+    let controls: DCEChartControls
+    private var sourcePoll: Timer?
     let chartView = ROIEnhancementChartView(frame: NSRect(x: 0, y: 0, width: 560, height: 340))
     let exportButton = NSButton(title: NSLocalizedString("Export CSV…", comment: "ROI Enhancement chart: save the curves shown as CSV"),
                                 target: nil, action: nil)
     private var ended = false
+    /// A save sheet may outlive an in-place edit of the same series.
+    private var pixelRevision = 0
     /// The curves last measured and where the viewer was then: what the chart
     /// goes on showing on another phase of that image, where the ROI is not
     /// (`ROIEnhancementChart.keepsCurves`).
-    private var lastCurves: (content: ROIEnhancementChartContent, place: ROIEnhancementChart.Place?)?
+    private var lastCurves: (content: ROIEnhancementChartContent, place: ROIEnhancementChart.Place?, rois: [ObjectIdentifier])?
 
     /// The image and the phase a viewer shows, the image itself and the
     /// number of phases, with the ROIs of that image there, by identity: what
@@ -144,10 +165,11 @@ final class ROIEnhancementChartWindowController: NSWindowController, NSWindowDel
 
     private func shown() -> Shown? {
         guard let viewer, let view = viewer.imageView() else { return nil }
-        let slice = Int(view.curImage)
-        let phase = Int(viewer.horos_curMovieIndex)
+        let slice = context.synchronized ? Int(view.curImage) : controls.selected.slice
+        let phase = context.synchronized ? Int(viewer.horos_curMovieIndex) : controls.selected.phase
         let rois = ViewerROISlices(viewer, movie: phase)?.rois(at: slice) ?? []
-        return Shown(slice: slice, phase: phase, phases: Int(viewer.maxMovieIndex()), image: view.curDCM.map { ObjectIdentifier($0) },
+        let image = context.synchronized ? view.curDCM : context.pix(phase: phase, slice: slice, in: viewer)
+        return Shown(slice: slice, phase: phase, phases: Int(viewer.maxMovieIndex()), image: image.map { ObjectIdentifier($0) },
                      rois: rois.map { ObjectIdentifier($0) })
     }
 
@@ -155,7 +177,10 @@ final class ROIEnhancementChartWindowController: NSWindowController, NSWindowDel
     /// measured from: another image or phase, another series, or other ROIs
     /// on the image.
     private var showsAnotherImage: Bool {
-        measuredFrom == nil || shown() != measuredFrom
+        guard measuredFrom != nil, shown() == measuredFrom else { return true }
+        guard let viewer, let kept = lastCurves, let place = kept.place else { return false }
+        let rois = ViewerROISlices(viewer, movie: place.phase)?.rois(at: place.slice) ?? []
+        return rois.map(ObjectIdentifier.init) != kept.rois
     }
 
     /// The least time between two measurements, in seconds, after a ROI edit
@@ -174,33 +199,50 @@ final class ROIEnhancementChartWindowController: NSWindowController, NSWindowDel
     /// the spacing counts.
     @objc private(set) var measurementCount = 0
 
-    init(viewer: ViewerController, attachedTo viewerWindow: NSWindow) {
+    init(viewer: ViewerController, attachedTo viewerWindow: NSWindow, context: DCEContext) {
         self.viewer = viewer
         self.viewerWindow = viewerWindow
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 560, height: 390),
+        self.context = context
+        self.controls = DCEChartControls(context: context)
+        let width = min(1080, max(680, (viewerWindow.screen?.visibleFrame.width ?? 1120) - 40))
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: 590),
                             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: true)
         panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = false
         panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = true
-        panel.contentMinSize = NSSize(width: 360, height: 260)
+        panel.contentMinSize = NSSize(width: 680, height: 470)
         super.init(window: panel)
         panel.delegate = self
 
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: 560, height: 390))
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 590))
         chartView.translatesAutoresizingMaskIntoConstraints = false
-        exportButton.translatesAutoresizingMaskIntoConstraints = false
+        controls.view.translatesAutoresizingMaskIntoConstraints = false
+        controls.changed = { [weak self] in self?.measure() }
+        controls.navigated = { [weak self] in self?.navigate() }
+        controls.maps.target = self
+        controls.maps.action = #selector(openMaps)
+        controls.csv.target = self
+        controls.csv.action = #selector(exportCSV(_:))
+        controls.png.target = self
+        controls.png.action = #selector(exportCSV(_:))
         exportButton.target = self
         exportButton.action = #selector(exportCSV(_:))
+        let buttons = NSStackView(views: [controls.maps, controls.csv, controls.png, exportButton])
+        buttons.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(chartView)
-        content.addSubview(exportButton)
+        content.addSubview(controls.view)
+        content.addSubview(buttons)
         NSLayoutConstraint.activate([
             chartView.topAnchor.constraint(equalTo: content.topAnchor),
             chartView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             chartView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            exportButton.topAnchor.constraint(equalTo: chartView.bottomAnchor, constant: 10),
-            exportButton.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
-            exportButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
+            controls.view.topAnchor.constraint(equalTo: chartView.bottomAnchor, constant: 8),
+            controls.view.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
+            controls.view.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
+            buttons.topAnchor.constraint(equalTo: controls.view.bottomAnchor, constant: 10),
+            buttons.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
+            buttons.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
         ])
         panel.contentView = content
 
@@ -215,7 +257,18 @@ final class ROIEnhancementChartWindowController: NSWindowController, NSWindowDel
         center.addObserver(self, selector: #selector(roiListChanged(_:)), name: .OsirixROIRemovedFromArray, object: nil)
         center.addObserver(self, selector: #selector(roiListChanged(_:)), name: .OsirixRemoveROI, object: nil)
         center.addObserver(self, selector: #selector(imageChanged(_:)), name: .OsirixDCMUpdateCurrentImage, object: nil)
+        center.addObserver(self, selector: #selector(volumeChanged(_:)), name: .OsirixUpdateVolumeData, object: nil)
         center.addObserver(self, selector: #selector(viewerWindowWillClose(_:)), name: NSWindow.willCloseNotification, object: viewerWindow)
+
+        // A replacement with the same slice and phase may emit no change
+        // notification, especially when synchronization has been disabled.
+        sourcePoll = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.ended else { return }
+                guard let viewer = self.viewer, self.context.isCurrent(in: viewer) else { self.close(); return }
+                if self.context.synchronized && self.showsAnotherImage { self.scheduleRefresh(afterROIEdit: false) }
+            }
+        }
     }
 
     @available(*, unavailable)
@@ -227,16 +280,29 @@ final class ROIEnhancementChartWindowController: NSWindowController, NSWindowDel
     /// reason takes their place. Answers whether the chart shows curves.
     @discardableResult
     func show(_ measured: ViewerROIEnhancement.Measurement) -> Bool {
+        guard !ended, let viewer, context.isCurrent(in: viewer) else { close(); return false }
+        // The menu can present a measurement before a queued edit refresh.
+        // A retained curve from another phase must also use the new pixels.
+        refreshRetainedCurves(in: viewer)
+        roiEditPending = false
         lastMeasured = ProcessInfo.processInfo.systemUptime
         measuredFrom = shown()
         measurementCount += 1
         let content = ROIEnhancementChartContent(measured)
         if !content.series.isEmpty {
-            lastCurves = (content, measured.place)
+            lastCurves = (content, measured.place, measuredFrom?.rois ?? [])
             chartView.content = content
         } else if measured.code == .missingROI, let kept = lastCurves,
                   ROIEnhancementChart.keepsCurves(measuredAt: kept.place, nowAt: measured.place) {
-            chartView.content = kept.content
+            var retained = kept.content
+            let times = controls.timeline.seconds
+            retained.timeAxis = times == nil ? .phase : .seconds
+            for i in retained.series.indices {
+                for j in retained.series[i].samples.indices {
+                    retained.series[i].samples[j].time = times?[j] ?? Double(j + 1)
+                }
+            }
+            chartView.content = retained
         } else {
             // The curves of an image are forgotten where they were measured,
             // once its ROI is gone, and with a series that cannot be measured;
@@ -245,18 +311,67 @@ final class ROIEnhancementChartWindowController: NSWindowController, NSWindowDel
             chartView.content = content
         }
         exportButton.isEnabled = !chartView.content.series.isEmpty
+        controls.display(chartView.content, at: measured.place)
+        DCEMaps.update(viewer: viewer, context: context.failure == nil ? context : nil,
+                       parameters: controls.parameters, phase: controls.selected.phase)
         window?.title = ROIEnhancementChart.windowTitle(feature: ViewerROIEnhancement.title, viewerTitle: viewerWindow?.title ?? "")
         return !chartView.content.series.isEmpty
     }
 
+    @objc func openMaps() {
+        guard !ended, let viewer, context.isCurrent(in: viewer), let parameters = controls.parameters else { return }
+        DCEMaps.present(viewer: viewer, context: context, parameters: parameters,
+                        phase: controls.selected.phase, slice: controls.selected.slice)
+    }
+
+    private func navigate() {
+        guard let viewer else { return }
+        let place = controls.selected
+        context.navigate(phase: place.phase, slice: place.slice, in: viewer)
+        measure()
+    }
+
+    private func measure() {
+        guard !ended, let viewer, context.isCurrent(in: viewer) else { close(); return }
+        show(ViewerROIEnhancement.measurement(of: viewer, at: context.synchronized ? nil : controls.selected,
+                                              timeline: controls.timeline))
+    }
+
     // MARK: - Following the viewer
+
+    /// A filter can replace samples without changing image identity or geometry.
+    /// Every phase contributes to the curves, even with synchronization off.
+    @objc nonisolated private func volumeChanged(_ note: Notification) {
+        guard let object = note.object as AnyObject? else { return }
+        let list = ObjectIdentifier(object)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { pixelsChanged(in: list) }
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.pixelsChanged(in: list) }
+        }
+    }
+
+    private func pixelsChanged(in list: ObjectIdentifier) {
+        guard !ended, let viewer, (0..<Int(viewer.maxMovieIndex())).contains(where: {
+            viewer.pixList($0).map(ObjectIdentifier.init) == list
+        }) else { return }
+        pixelRevision &+= 1
+        DCEMaps.pixelsChanged(in: viewer)
+        // A revert notifies once per phase. Withdraw old results immediately
+        // and coalesce the measurements as for edits of the source ROI.
+        if !chartView.content.series.isEmpty {
+            chartView.content = ROIEnhancementChartContent()
+            controls.display(chartView.content, at: nil)
+            exportButton.isEnabled = false
+        }
+        scheduleRefresh(afterROIEdit: true)
+    }
 
     /// A ROI changed: only one of the image shown changes the curves. Dragging
     /// a ROI announces every step.
     @objc private func roiChanged(_ note: Notification) {
-        guard let roi = note.object as? ROI, let viewer,
-              let slices = ViewerROISlices(viewer, movie: Int(viewer.horos_curMovieIndex)),
-              slices.rois(at: Int(viewer.imageView().curImage)).contains(where: { $0 === roi }) else { return }
+        guard let roi = note.object as? ROI, let current = shown(),
+              current.rois.contains(ObjectIdentifier(roi)) || lastCurves?.rois.contains(ObjectIdentifier(roi)) == true else { return }
         scheduleRefresh(afterROIEdit: true)
     }
 
@@ -279,7 +394,8 @@ final class ROIEnhancementChartWindowController: NSWindowController, NSWindowDel
     /// table: those that another viewer hands on to it while a ROI is drawn
     /// there, for one. Only another image, or other ROIs on it, are measured.
     @objc private func imageChanged(_ note: Notification) {
-        guard let view = note.object as? DCMView, let viewer, viewer.imageView() === view, showsAnotherImage else { return }
+        guard let view = note.object as? DCMView, let viewer, viewer.imageView() === view,
+              context.synchronized, showsAnotherImage else { return }
         scheduleRefresh(afterROIEdit: false)
     }
 
@@ -334,8 +450,37 @@ final class ROIEnhancementChartWindowController: NSWindowController, NSWindowDel
         // Images that came back, before their turn, to the one the curves
         // were measured from have nothing new to measure.
         if !roiEditPending, !showsAnotherImage { return }
-        roiEditPending = false
-        show(ViewerROIEnhancement.measurement(of: viewer))
+        measure()
+    }
+
+    private func refreshRetainedCurves(in viewer: ViewerController) {
+        // A curve retained on a different phase still belongs to its original
+        // ROI. Follow edits and deletions there even with viewer sync off.
+        if let retained = lastCurves, var place = retained.place, let current = shown(),
+           current.phase != place.phase || current.slice != place.slice {
+            func identities(_ location: ROIEnhancementChart.Place) -> [ObjectIdentifier] {
+                let rois = ViewerROISlices(viewer, movie: location.phase)?.rois(at: location.slice) ?? []
+                return rois.map(ObjectIdentifier.init)
+            }
+            var ids = identities(place)
+            if roiEditPending || ids != retained.rois {
+                // A shared ROI may have been removed from the phase last
+                // displayed while remaining on the one it was drawn in.
+                if ids.isEmpty {
+                    for phase in 0..<context.phaseCount {
+                        let candidate = ROIEnhancementChart.Place(slice: place.slice, phase: phase)
+                        let original = identities(candidate)
+                        if original.contains(where: retained.rois.contains) {
+                            place = candidate
+                            ids = original
+                            break
+                        }
+                    }
+                }
+                let previous = ViewerROIEnhancement.measurement(of: viewer, at: place, timeline: controls.timeline)
+                lastCurves = previous.curves.isEmpty ? nil : (ROIEnhancementChartContent(previous), place, ids)
+            }
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -343,6 +488,9 @@ final class ROIEnhancementChartWindowController: NSWindowController, NSWindowDel
         ended = true
         pending?.invalidate()
         pending = nil
+        sourcePoll?.invalidate()
+        sourcePoll = nil
+        if let viewer { DCEMaps.update(viewer: viewer, context: nil, parameters: nil) }
         NotificationCenter.default.removeObserver(self)
         if let window { window.parent?.removeChildWindow(window) }
         ROIEnhancementChartPresenter.forget(self)
@@ -350,21 +498,42 @@ final class ROIEnhancementChartWindowController: NSWindowController, NSWindowDel
 
     // MARK: - Export
 
-    /// Saves the curves shown when the button was pressed where a save panel says.
+    func pngData() -> Data? {
+        chartView.layoutSubtreeIfNeeded()
+        guard !chartView.content.series.isEmpty,
+              let bitmap = chartView.bitmapImageRepForCachingDisplay(in: chartView.bounds) else { return nil }
+        chartView.cacheDisplay(in: chartView.bounds, to: bitmap)
+        return bitmap.representation(using: .png, properties: [:])
+    }
+
+    /// Keep the original five-column export separate from the DCE table.
     @objc private func exportCSV(_ sender: Any?) {
-        guard let window, !chartView.content.series.isEmpty else { return }
+        guard !ended, let viewer, context.isCurrent(in: viewer), let window, !chartView.content.series.isEmpty else { return }
+        if showsAnotherImage || roiEditPending { measure() }
+        guard !chartView.content.series.isEmpty else { return }
+        let revision = pixelRevision
         let series = chartView.content.series
         let timeAxis = chartView.content.timeAxis
-        let seriesName = (viewer?.fileList()?.firstObject as? DicomImage)?.series?.name ?? ""
+        let seriesName = (viewer.fileList()?.firstObject as? DicomImage)?.series?.name ?? ""
         let panel = NSSavePanel()
         panel.canSelectHiddenExtension = false
-        panel.allowedContentTypes = [.commaSeparatedText]
-        panel.nameFieldStringValue = ROIEnhancementChart.fileName(seriesName: seriesName)
-        panel.beginSheetModal(for: window) { result in
+        let png = (sender as? NSButton) === controls.png
+        let metrics = (sender as? NSButton) === controls.csv
+        let file = ROIEnhancementChart.fileName(seriesName: seriesName)
+        let stem = String(file.dropLast(4))
+        let data: Data?
+        if png { data = pngData() }
+        else if metrics { data = controls.metricsFile() }
+        else { data = ROIEnhancementChart.file(series, axis: timeAxis) }
+        guard let data else { return }
+        panel.allowedContentTypes = png ? [.png] : [.commaSeparatedText]
+        panel.nameFieldStringValue = png ? stem + ".png" : (metrics ? stem + " DCE.csv" : file)
+        panel.beginSheetModal(for: window) { [weak self] result in
             MainActor.assumeIsolated {
-                guard result == .OK, let url = panel.url else { return }
+                guard result == .OK, let url = panel.url, let self, !self.ended, self.pixelRevision == revision,
+                      let source = self.viewer, self.context.isCurrent(in: source) else { return }
                 do {
-                    try ROIEnhancementChart.file(series, axis: timeAxis).write(to: url, options: .atomic)
+                    try data.write(to: url, options: .atomic)
                 } catch {
                     ViewerROICSVExport.presentError(error)
                 }
@@ -490,8 +659,7 @@ final class ROIEnhancementChartView: NSView {
 
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: plot.insetBy(dx: -3, dy: -3)).addClip()
-        for (index, series) in content.series.enumerated() {
-            let ink = colour(at: index)
+        func drawSegment(_ series: ROIEnhancementChart.Series, ink: NSColor) {
             let band = ROIEnhancementChart.band(series, time: time, value: value).map(point)
             if band.count > 2 {
                 let path = NSBezierPath()
@@ -502,7 +670,7 @@ final class ROIEnhancementChartView: NSView {
                 path.fill()
             }
             let mean = ROIEnhancementChart.line(series, .mean, time: time, value: value).map(point)
-            guard let first = mean.first else { continue }
+            guard let first = mean.first else { return }
             let line = NSBezierPath()
             line.lineWidth = 2
             line.lineJoinStyle = .round
@@ -514,6 +682,10 @@ final class ROIEnhancementChartView: NSView {
             for sample in mean {
                 NSBezierPath(ovalIn: NSRect(x: sample.x - 2.5, y: sample.y - 2.5, width: 5, height: 5)).fill()
             }
+        }
+        for (index, series) in content.series.enumerated() {
+            let ink = colour(at: index)
+            for segment in series.segments { drawSegment(segment, ink: ink) }
         }
         NSGraphicsContext.restoreGraphicsState()
 

@@ -84,8 +84,7 @@ fileprivate let ReportToolbarItemIdentifier = "Report.icns"
 fileprivate let BurnerToolbarItemIdentifier = "Burner.icns"
 fileprivate let ToggleDrawerToolbarItemIdentifier = "StartupDisk.tif"
 fileprivate let SearchToolbarItemIdentifier = "Search"
-fileprivate let TimeIntervalToolbarItemIdentifier = "TimeInterval"
-fileprivate let ModalityFilterToolbarItemIdentifier = "ModalityFilter"
+fileprivate let FiltersToolbarItemIdentifier = DatabaseToolbarConfiguration.filters
 fileprivate let XMLToolbarItemIdentifier = "XML.icns"
 fileprivate let MailToolbarItemIdentifier = "Mail.icns"
 fileprivate let OpenKeyImagesAndROIsToolbarItemIdentifier = "ROIsAndKeys.tif"
@@ -141,9 +140,9 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
     func isImageTileMenu() -> Bool { item.menu === browser.horos_imageTileMenu }
     func mainWindowIsViewer() -> Bool { NSApp.mainWindow?.windowController is ViewerController }
     func commentsAutoFill() -> Bool { preferences[DatabasePreferences.commentsAutoFill] }
-    func roiImageCount() -> Int { browser.roiImages(item)?.count ?? 0 }
-    func roisAndKeyImageCount() -> Int { browser.roisAndKeyImages(item)?.count ?? 0 }
-    func keyImageCount() -> Int { browser.keyImages(item)?.count ?? 0 }
+    func hasROIImages() -> Bool { browser.markedImages.hasROIImages(item) }
+    func hasROIsOrKeyImages() -> Bool { browser.markedImages.hasROIsOrKeyImages(item) }
+    func hasKeyImages() -> Bool { browser.markedImages.hasKeyImages(item) }
     func isThumbnailMenuItem() -> Bool { browser.isThumbnailMenuItem(item) }
 
     func selectionHasLinkedFiles(fromThumbnails: Bool) -> Bool {
@@ -158,7 +157,6 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
     }
 
     // Compared as the former pointers were: two nils are the same.
-    func firstResponderIsThumbnails() -> Bool { browser.window?.firstResponder === browser.horos_oMatrix }
     func isListMenuItem() -> Bool { item.menu === browser.horos_databaseOutline?.menu }
     func firstResponderIsList() -> Bool { browser.window?.firstResponder === browser.horos_databaseOutline }
     func firstResponderIsHistory() -> Bool { browser.window?.firstResponder === browser.horos_comparativeTable }
@@ -179,11 +177,22 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
         self.preferences = preferences
     }
 
+    private var filters: [(view: NSView?, title: String)] {
+        [(browser.horos_timeIntervalView, NSLocalizedString("Time Interval", comment: "")),
+         (browser.horos_modalityFilterView, NSLocalizedString("Modality", comment: ""))]
+    }
+    /// The nib's two filters in one view, laid out once.
+    private lazy var filtersView = DatabaseBrowserLayout.filtersView(filters)
+
     // MARK: - The toolbar
 
     /// Makes the window's toolbar, with this object as its delegate. AppKit
     /// saves its customization under the toolbar's identifier.
     func install() {
+        DatabaseToolbarConfiguration.update(toolbar: DatabaseToolbarIdentifier, defaults: defaultIdentifiers, in: .standard)
+
+        DatabasePanelButtons.install(in: browser.horos_bottomSplit, browser: browser)
+
         // Create a new toolbar instance, and attach it to our document window
         let toolbar = NSToolbar(identifier: DatabaseToolbarIdentifier)
         browser.horos_toolbar = toolbar
@@ -430,20 +439,10 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
 
             // Use a custom view, a text field, for the search item
             newItem.view = browser.horos_searchView
-        } else if itemIdent == TimeIntervalToolbarItemIdentifier {
-            newItem.label = NSLocalizedString("Time Interval", comment: "")
-            newItem.paletteLabel = NSLocalizedString("Time Interval", comment: "")
-            newItem.toolTip = NSLocalizedString("Time Interval", comment: "")
-
-            // Use a custom view, a text field, for the search item
-            newItem.view = browser.horos_timeIntervalView
-        } else if itemIdent == ModalityFilterToolbarItemIdentifier {
-            newItem.label = NSLocalizedString("Modality", comment: "")
-            newItem.paletteLabel = NSLocalizedString("Modality", comment: "")
-            newItem.toolTip = NSLocalizedString("Modality", comment: "")
-
-            // Use a custom view, a text field, for the search item
-            newItem.view = browser.horos_modalityFilterView
+        } else if itemIdent == FiltersToolbarItemIdentifier {
+            newItem.label = NSLocalizedString("Filters", comment: "")
+            newItem.paletteLabel = newItem.label
+            newItem.view = filtersView
         } else if itemIdent == ResetSplitViewsItemIdentifier {
             newItem.label = NSLocalizedString("Restore Views", comment: "")
             newItem.paletteLabel = NSLocalizedString("Restore Views", comment: "")
@@ -508,13 +507,21 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
 
         if let toolbarItem {
             ToolbarPolicy.prepare(toolbarItem) // +[HorosToolbarPolicy prepareItem:]
+            if itemIdent == FiltersToolbarItemIdentifier {
+                // In the menu of the items that do not fit, each filter goes by its name, not by its present choice.
+                for (heading, filter) in zip(toolbarItem.menuFormRepresentation?.submenu?.items ?? [], filters) { heading.title = filter.title }
+            }
         }
 
         return toolbarItem
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        return [
+        defaultIdentifiers.map { NSToolbarItem.Identifier($0) }
+    }
+
+    private var defaultIdentifiers: [String] {
+        [
             //          ToggleDrawerToolbarItemIdentifier, // removed from default items because we have a dedicated button on the bottom left of this window
             ImportToolbarItemIdentifier,
             ExportToolbarItemIdentifier,
@@ -533,18 +540,16 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
             MovieToolbarItemIdentifier,
             ReportToolbarItemIdentifier,
             NSToolbarItem.Identifier.flexibleSpace.rawValue,
-            TimeIntervalToolbarItemIdentifier,
-            ModalityFilterToolbarItemIdentifier,
+            FiltersToolbarItemIdentifier,
             SearchToolbarItemIdentifier,
-        ].map { NSToolbarItem.Identifier($0) }
+        ]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         var identifiers: [Any] = [
             ViewersToolbarItemIdentifier,
             SearchToolbarItemIdentifier,
-            TimeIntervalToolbarItemIdentifier,
-            ModalityFilterToolbarItemIdentifier,
+            FiltersToolbarItemIdentifier,
             NSToolbarItem.Identifier.flexibleSpace.rawValue,
             ToolbarPolicy.spaceItemIdentifier,
             ImportToolbarItemIdentifier,
@@ -730,6 +735,8 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
             if itemIdentifier == ImportToolbarItemIdentifier { return false }
             if itemIdentifier == TrashToolbarItemIdentifier { return false }
             if itemIdentifier == QueryToolbarItemIdentifier { return false }
+            // The menu's own rule, which Anonymize follows here too.
+            if let action, BrowserMenuValidation.needsLocalDatabase(NSStringFromSelector(action)) { return false }
         }
 
         if itemIdentifier == OpenKeyImagesAndROIsToolbarItemIdentifier {
@@ -852,7 +859,7 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
 
         browser.horos_splitDrawer?.saveDefault("SplitDrawer")
         browser.horos_splitAlbums?.saveDefault("SplitAlbums")
-        browser.horos_splitViewHorz?.saveDefault("SplitHorz2")
+        DatabaseBrowserLayout.saveStudyList(in: browser.horos_splitViewHorz)
         browser.horos_splitComparative?.saveDefault("SplitComparative")
         browser.horos_splitViewVert?.saveDefault("SplitVert2")
         preferences.set(false, for: Self.splitDrawerHidden)
@@ -885,8 +892,12 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
                 }
 
                 if !(browser.horos_databaseIvar?.isReadOnly ?? false) {
-                    add("Edit Album", #selector(BrowserController.albumTableDoublePressed(_:)))
-                    menu.addItem(.separator())
+                    if row > 0 {
+                        // The album clicked, as Delete Album: a right click selects nothing.
+                        add("Edit Album", #selector(editClickedAlbum(_:)))
+                        menu.items.last?.target = self
+                        menu.addItem(.separator())
+                    }
                     add("Add Album", #selector(BrowserController.addAlbum(_:)))
                     add("Add Smart Album", #selector(BrowserController.addSmartAlbum(_:)))
                     menu.addItem(.separator())
@@ -923,6 +934,9 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
         var group: NSMenu
 
         add(NSLocalizedString("Display only this patient", comment: ""), "searchForCurrentPatient:")
+        if isWritable {
+            add(NSLocalizedString("Query Selected Patient from Q&R Window...", comment: ""), "querySelectedStudy:")
+        }
 
         menu.addItem(.separator())
         add(NSLocalizedString("Open Images", comment: ""), "viewerDICOM:")
@@ -975,6 +989,7 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
             DatabaseStudyCommands.addContextualItems(to: menu)
             StudyStates.addContextualItems(to: menu)
             StudyOpeningCommands.addContextualItem(to: menu)
+            IncompleteStudyMarks.addContextualItems(to: menu)
         }
 
         if isWritable {
@@ -992,9 +1007,6 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
             add(NSLocalizedString("Rebuild Selected Thumbnails", comment: ""), "rebuildThumbnails:", to: group)
             add(NSLocalizedString("Regenerate Auto-Fill Comment field", comment: ""), "regenerateAutoComments:", to: group)
             add(NSLocalizedString("Copy Linked Files to Database Folder", comment: ""), "copyToDBFolder:", to: group)
-
-            menu.addItem(.separator())
-            add(NSLocalizedString("Query Selected Patient from Q&R Window...", comment: ""), "querySelectedStudy:")
         }
 
         let autoroutingRules = preferences.object(forKey: RoutingRule.preferenceKey) as? [Any]
@@ -1017,10 +1029,11 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
                 } else {
                     ruleTitle = name as? String ?? ""
                 }
-                let item = NSMenuItem(title: ruleTitle, action: NSSelectorFromString("applyRoutingRule:"), keyEquivalent: "")
+                // A rule that is off is applied too, chosen by its name.
+                let isOff = RoutingRule(propertyList: routingRule)?.isActivated == false
+                let item = NSMenuItem(title: isOff ? ruleTitle + " (" + NSLocalizedString("Off", comment: "") + ")" : ruleTitle,
+                                      action: NSSelectorFromString("applyRoutingRule:"), keyEquivalent: "")
                 item.representedObject = routingRule
-                // Disabled whether the rule is activated or not.
-                item.isEnabled = false
                 submenu.addItem(item)
             }
 
@@ -1039,17 +1052,15 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
         ContextMenuPruning.hideUnavailableItems(in: menu, groups: groups, defaultTarget: browser)
     }
 
+    /// The albums table's contextual menu: edits the album clicked.
+    @objc func editClickedAlbum(_ sender: Any?) {
+        browser.studyList.editAlbum(atRow: browser.horos_albumTable?.clickedRow)
+    }
+
     /// The Help menu of the menu bar.
     func addHelpMenu() {
-        let mainMenu = NSApplication.shared.mainMenu
-        let helpItem = mainMenu?.addItem(withTitle: NSLocalizedString("Help", comment: ""), action: nil, keyEquivalent: "")
-        let helpMenu = NSMenu(title: NSLocalizedString("Help", comment: ""))
-        helpItem?.submenu = helpMenu
-
-        helpMenu.addItem(withTitle: NSLocalizedString("Professional support", comment: ""), action: NSSelectorFromString("openHorosSupport:"), keyEquivalent: "")
-        helpMenu.addItem(withTitle: NSLocalizedString("Community support", comment: ""), action: NSSelectorFromString("openCommunityPage:"), keyEquivalent: "")
-        helpMenu.addItem(.separator())
-        helpMenu.addItem(withTitle: NSLocalizedString("Report a bug", comment: ""), action: NSSelectorFromString("openBugReportPage:"), keyEquivalent: "")
+        guard let mainMenu = NSApp.mainMenu else { return }
+        NSApp.helpMenu = TaskHelpMenu.shared.install(in: mainMenu)
     }
 
     // MARK: - Validating the commands
@@ -1057,6 +1068,8 @@ extension BrowserMenuState: @MainActor BrowserMenuFacts {
     /// Whether a command of the browser is enabled; also titles it after the
     /// selection and checks it.
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        // A 2D viewer's: the browser answers it only for plugins built with later SDK headers.
+        if menuItem.action == #selector(ViewerController.loadWindowsState(_:)) { return false }
         let outline = browser.horos_databaseOutline
         let selection = outline?.selectedRowIndexes ?? IndexSet()
 

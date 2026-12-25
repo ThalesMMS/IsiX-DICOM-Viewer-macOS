@@ -11,8 +11,8 @@ type in between makes it easy to lose:
 - DICOMweb: the identity checks come before the publication, and `queue.take` and
   `inventory.record` follow it at once, with nothing in between that could
   wait, so that a retrieve never asks twice for what it has;
-- WADO-URI: hidden write, magic check, count, rename, in that order, so that the
-  scan never sees a file that is not checked or not counted.
+- WADO-URI: hidden write, magic check, rename, count, in that order, so that the
+  scan only sees checked files and only published instances count.
 
 And what is left of the old way: no file of the app asks for the import of the
 queue, imports it, or writes a received file into it, other than through
@@ -86,8 +86,11 @@ for word in ('await', 'Task', 'DispatchQueue', 'Thread.sleep', 'requestImport'):
 
 # --- WADO-URI ----------------------------------------------------------------------
 download = member(text('WADODownload.swift'), 'private func didFinishLoading(task: Int) {')
-in_order(download, 'WADO', 'let draft = IngestDraft(', 'd.write(toFile: file, atomically: true)', 'WADORequestRules.looksLikeDICOM(head)',
-         'ingest.discard(draft)', 'countOfSuccesses += 1', 'ingest.publish(draft, preset: .wado)')
+body = (root / 'Modules/IsiXDICOMNetwork/Sources/WADOResponseFile.swift').read_text()
+in_order(body, 'WADO draft', 'let target = IngestDraft(', 'open(target.path', 'return writeAll(data)')
+in_order(download, 'WADO', 'WADORequestRules.looksLikeDICOM(head)', 'entry.body.finish()',
+         'ingest.publish(draft, preset: .wado)', 'guard publication.succeeded else', 'countOfSuccesses += 1',
+         'manifest?.recordSuccess(')
 hidden = indicator.swift_code((root / 'Modules/IsiXContracts/Sources/DICOMIngesting.swift').read_text(encoding='utf-8'))
 check('"." + name' in (root / 'Modules/IsiXContracts/Sources/DICOMIngesting.swift').read_text(encoding='utf-8') and 'func hiddenPath' in hidden,
       'a draft is no longer hidden from the scan')

@@ -40,6 +40,17 @@
 import Foundation
 import IsiXPreferences
 
+/// Where the images of a study are, for what deleting them returns to the
+/// volume of the database.
+public enum CleanupStudyFiles: Equatable, Sendable {
+    /// At least one is in the folder of the database.
+    case inDatabaseFolder
+    /// All of them are linked originals, some on the volume of the database.
+    case linkedOnDatabaseVolume
+    /// All of them are linked originals, on other volumes or not there.
+    case linkedElsewhere
+}
+
 /// One study of a database, read once on the thread of its context, as far as
 /// the rules of the automatic cleanup look at it.
 public struct CleanupStudyRow: Equatable, Identifiable, Sendable {
@@ -51,14 +62,25 @@ public struct CleanupStudyRow: Equatable, Identifiable, Sendable {
     public let dateAdded: Date?
     public let isLocked: Bool
     public let isInAlbum: Bool
+    /// A window of a viewer shows it (`OpenStudies`): neither rule takes it.
+    public let isOpen: Bool
+    /// Only the space rule looks at it.
+    public let files: CleanupStudyFiles
     public let comment: String?
     public let comment2: String?
     public let comment3: String?
     public let comment4: String?
+    /// Those comments are as the import copied them from the files, which bring
+    /// them again: nobody wrote them here.
+    public let commentsAreFromFiles: Bool
+    /// It has a report, ROIs, masks, key images, or a comment of a series or an
+    /// image: work that may exist nowhere else, while the images often do.
+    public let hasUserWork: Bool
 
     public init(id: Int, patientUID: String?, date: Date?, dateOpened: Date?, dateAdded: Date?,
-                isLocked: Bool, isInAlbum: Bool,
-                comment: String? = nil, comment2: String? = nil, comment3: String? = nil, comment4: String? = nil) {
+                isLocked: Bool, isInAlbum: Bool, isOpen: Bool = false, files: CleanupStudyFiles = .inDatabaseFolder, hasUserWork: Bool = false,
+                comment: String? = nil, comment2: String? = nil, comment3: String? = nil, comment4: String? = nil,
+                commentsAreFromFiles: Bool = false) {
         self.id = id
         self.patientUID = patientUID
         self.date = date
@@ -66,15 +88,24 @@ public struct CleanupStudyRow: Equatable, Identifiable, Sendable {
         self.dateAdded = dateAdded
         self.isLocked = isLocked
         self.isInAlbum = isInAlbum
+        self.isOpen = isOpen
+        self.files = files
+        self.hasUserWork = hasUserWork
         self.comment = comment
         self.comment2 = comment2
         self.comment3 = comment3
         self.comment4 = comment4
+        self.commentsAreFromFiles = commentsAreFromFiles
     }
 
-    /// Whether any of its four comments has text.
+    /// Whether any of its four comments has text that was written here, or may have been.
     var hasComments: Bool {
-        [comment, comment2, comment3, comment4].contains { ($0 as NSString?)?.length ?? 0 != 0 }
+        !commentsAreFromFiles && [comment, comment2, comment3, comment4].contains { ($0 as NSString?)?.length ?? 0 != 0 }
+    }
+
+    /// Whether the preference about comments keeps it out of both rules.
+    func isKept(by preferences: AutoCleanupPreferences) -> Bool {
+        preferences.keepsStudiesWithComments && (hasComments || hasUserWork)
     }
 }
 
@@ -105,7 +136,8 @@ public struct AutoCleanupPreferences: Equatable, Sendable {
     /// AUTOCLEANINGDONTCONTAIN: 0 keeps the studies without the text, 1 those
     /// with it, and any other value keeps both.
     public var commentFilterMode = 0
-    /// dontDeleteStudiesWithComments.
+    /// dontDeleteStudiesWithComments: studies with other work of the user
+    /// (`CleanupStudyRow.hasUserWork`) are kept too.
     public var keepsStudiesWithComments = false
     /// AUTOCLEANINGDELETEORIGINAL: linked originals are deleted too.
     public var deletesLinkedOriginals = false
@@ -154,15 +186,37 @@ public struct AutoCleanupPreferences: Equatable, Sendable {
         spaceModeSetting = defaults[Keys.autocleanSpaceMode]
     }
 
-    /// Whether every retention period is more than one day. Otherwise the
-    /// scheduled cleanup does nothing at all.
-    public var retentionPeriodsAreValid: Bool {
-        logRetentionDays > 1 && producedRetentionDays > 1 && openedRetentionDays > 1
+    /// Whether the scheduled cleanup deletes old log entries: with no days at all
+    /// it would delete all of them.
+    public var deletesOldLogs: Bool {
+        logRetentionDays >= 1
     }
 
-    /// Whether the date rule runs: it is on, with at least one of its conditions.
+    /// Whether the date rule runs: it is on, with at least one of its conditions,
+    /// and may use the period of each.
     public var runsDateRule: Bool {
+        asksForDateRule && datePeriodsAreValid
+    }
+
+    /// Whether the date rule would run but for the period of one of its
+    /// conditions. Nothing else of the cleanup waits for it.
+    public var pausesDateRule: Bool {
+        asksForDateRule && !datePeriodsAreValid
+    }
+
+    private var asksForDateRule: Bool {
         dateRuleEnabled && (usesDateProduced || usesDateOpened)
+    }
+
+    /// Whether each period that a condition in use reads is more than one day.
+    private var datePeriodsAreValid: Bool {
+        (!usesDateProduced || producedRetentionDays > 1) && (!usesDateOpened || openedRetentionDays > 1)
+    }
+
+    /// Only rules that actually consult the opening history need its
+    /// series fetch. A space rule may run on demand outside a scheduled pass.
+    public func needsSeriesOpenings(dateRule: Bool, spaceRule: Bool) -> Bool {
+        (dateRule && usesDateOpened) || (spaceRule && spaceMode == 1)
     }
 }
 
@@ -172,6 +226,14 @@ public enum AutoCleanupPolicyError: Error, Equatable {
     case missingCommentFilterText
     /// The stored order of the space rule is neither a number nor a string.
     case unreadableSpaceMode
+    /// A rule needs the series opening history, but the data is incomplete.
+    case unreadableSeriesOpenings
+    /// The space rule needs to know where the files of the studies are, but
+    /// the data is incomplete.
+    case unreadableStudyFiles
+    /// The rules keep the studies with work of the user, and the data that says
+    /// which they are is incomplete.
+    case unreadableUserWork
 }
 
 /// What the free space of the database's volume asks of the space rule.
@@ -182,6 +244,91 @@ public enum SpaceCleanupTrigger: Equatable, Sendable {
     case limitSoonReached
     /// Not enough space: delete.
     case clean
+}
+
+/// What the studies deleted for space gave back to the volume of one database,
+/// from one pass to the next.
+///
+/// A deletion can return nothing at all: a file copied within an APFS volume is
+/// a clone that shares its blocks with the original, and a local snapshot keeps
+/// the blocks of every file it saw. The rule never gets the space it wants from
+/// such studies, and without this it would go on until none is left.
+public struct SpaceReturns: Equatable, Sendable {
+    /// The rule stops after this many studies in a row that returned nothing.
+    public static let maximumWithoutReturn = 3
+
+    /// The studies deleted since the last one that returned space. It outlives
+    /// the stop: when the rule tries again, one more study is enough to end it.
+    private var withoutReturn = 0
+    /// The free bytes when the rule stopped; nil while it may run.
+    private var freeWhenStopped: UInt64?
+
+    public init() {}
+
+    /// Whether deleting files that occupied `occupied` bytes returned space: a
+    /// tenth of it is enough, because something else may be writing meanwhile.
+    /// Clones and snapshots return nothing.
+    public static func returnedSpace(occupied: UInt64, freeBefore: UInt64, freeAfter: UInt64) -> Bool {
+        freeAfter > freeBefore && freeAfter - freeBefore >= occupied / 10
+    }
+
+    /// Notes one study deleted, with `free` bytes left after it.
+    public mutating func record(returnedSpace: Bool, free: UInt64) {
+        withoutReturn = returnedSpace ? 0 : withoutReturn + 1
+        freeWhenStopped = withoutReturn >= Self.maximumWithoutReturn ? free : nil
+    }
+
+    /// Whether the rule stays stopped with `free` bytes now, when it wants
+    /// `requested` megabytes: until the free space moves by a tenth of them, up
+    /// or down. The free space of a volume in use always moves a little, and
+    /// that says nothing about what a deletion would return.
+    public func holdsRule(free: UInt64, requested: Int) -> Bool {
+        guard let freeWhenStopped else { return false }
+        let moved = free > freeWhenStopped ? free - freeWhenStopped : freeWhenStopped - free
+        return Double(moved) < Double(requested) * 1048576 / 10
+    }
+
+    /// `holdsRule(free:requested:)` at the start of a pass, which ends the stop
+    /// when it no longer holds, also on a pass that has nothing to delete.
+    public mutating func beginPass(free: UInt64, requested: Int) -> Bool {
+        let holds = holdsRule(free: free, requested: requested)
+        if !holds { freeWhenStopped = nil }
+        return holds
+    }
+
+    /// Whether the studies deleted in this pass stopped the rule.
+    public var stopsRule: Bool { freeWhenStopped != nil }
+}
+
+/// How many studies the cleanup deleted that the user was not told about yet.
+///
+/// An import cleans before each batch, and each of those passes may delete
+/// studies: a notice after every one of them would ask for a click per batch.
+/// So one notice counts all the studies since the last, and the next one waits.
+public struct CleanupDeletionNotice: Equatable, Sendable {
+    /// The least time from one notice to the next.
+    public static let interval: TimeInterval = 60 * 60
+
+    private var untold = 0
+    private var lastTold: Date?
+
+    public init() {}
+
+    /// Notes `count` studies deleted.
+    public mutating func record(deleted count: Int) {
+        untold += count
+    }
+
+    /// The number of studies to tell now, which then count as told; nil when
+    /// there is none, or when it is too soon.
+    public mutating func take(at now: Date) -> Int? {
+        if untold == 0 { return nil }
+        // Either way: a clock set back would otherwise hold the notice until it catches up.
+        if let lastTold, abs(now.timeIntervalSince(lastTold)) < Self.interval { return nil }
+        defer { untold = 0 }
+        lastTold = now
+        return untold
+    }
 }
 
 /// What the automatic cleanup deletes: the rules, on rows of values. Whoever
@@ -230,7 +377,8 @@ public enum AutoCleanupPolicy {
             if dateProduced && dateOpened {
                 eligible += group.filter { study in
                     if study.isLocked { return false }
-                    if preferences.keepsStudiesWithComments && study.hasComments { return false }
+                    if study.isOpen { return false }
+                    if study.isKept(by: preferences) { return false }
                     return true
                 }
             }
@@ -303,34 +451,23 @@ public enum AutoCleanupPolicy {
 
     // MARK: Space rule
 
-    /// What the space rule may delete, and whether it left out a study only
-    /// because it was just added.
-    public struct SpaceCandidates: Equatable, Sendable {
-        /// The studies it may delete, in the order it deletes them. The rule
-        /// stops as soon as there is enough space.
-        public let rows: [CleanupStudyRow]
-        /// A study was left out only because it was added in the last two hours.
-        public let leftOutRecentlyAdded: Bool
-    }
-
-    /// The studies the space rule may delete: oldest date first, for the date
+    /// The studies the space rule may delete, in the order it deletes them until
+    /// there is enough space: oldest date first, for the date
     /// `preferences.spaceMode` chooses, and those without one last, in the
     /// order they came.
-    public static func spaceCandidates(in rows: [CleanupStudyRow], preferences: AutoCleanupPreferences, now: Date) throws -> SpaceCandidates {
+    public static func spaceCandidates(in rows: [CleanupStudyRow], preferences: AutoCleanupPreferences, now: Date) throws -> [CleanupStudyRow] {
         guard let mode = preferences.spaceMode else { throw AutoCleanupPolicyError.unreadableSpaceMode }
 
-        var leftOutRecentlyAdded = false
         var dated: [(row: CleanupStudyRow, date: Date?, position: Int)] = []
         for study in rows {
             if study.isLocked { continue }
-            if preferences.keepsStudiesWithComments && study.hasComments { continue }
+            if study.isOpen { continue }
+            if study.isKept(by: preferences) { continue }
             // Like the date rule, never a study in an album.
             if study.isInAlbum { continue }
+            if !canFreeSpace(study, preferences: preferences) { continue }
             // A study with no date added counts as added now.
-            if (study.dateAdded?.timeIntervalSince(now) ?? 0) > -spaceRuleGrace {
-                leftOutRecentlyAdded = true
-                continue
-            }
+            if (study.dateAdded?.timeIntervalSince(now) ?? 0) > -spaceRuleGrace { continue }
             dated.append((study, priorityDate(of: study, mode: mode), dated.count))
         }
 
@@ -345,7 +482,19 @@ public enum AutoCleanupPolicy {
             case (nil, _?): return false
             }
         }
-        return SpaceCandidates(rows: dated.map { $0.row }, leftOutRecentlyAdded: leftOutRecentlyAdded)
+        return dated.map { $0.row }
+    }
+
+    /// Whether deleting `study` can return space to the volume of the database.
+    /// Linked originals only return theirs when the preferences delete them, and
+    /// only to the volume they are on: without that, the study would leave the
+    /// index and nothing else would change.
+    private static func canFreeSpace(_ study: CleanupStudyRow, preferences: AutoCleanupPreferences) -> Bool {
+        switch study.files {
+        case .inDatabaseFolder: return true
+        case .linkedOnDatabaseVolume: return preferences.deletesLinkedOriginals
+        case .linkedElsewhere: return false
+        }
     }
 
     /// The date that orders `study` for the space rule. 0: oldest studies.
@@ -374,6 +523,16 @@ public enum AutoCleanupPolicy {
         return Int(megabytes)
     }
 
+    /// The free megabytes the space rule asks for, when copying `copied` bytes
+    /// onto a volume with `free` bytes of `capacity` would leave less: the rule
+    /// would then delete studies. Nil when enough is left or the rule is off.
+    public static func thresholdCrossed(byCopying copied: UInt64, free: UInt64, capacity: UInt64, preferences: AutoCleanupPreferences) -> Int? {
+        guard preferences.spaceRuleEnabled else { return nil }
+        let requested = cleanupThreshold(setting: preferences.spaceSizeSetting, capacity: capacity)
+        let left = free > copied ? free - copied : 0
+        return spaceTrigger(free: left / 1048576, requested: requested) == .clean ? requested : nil
+    }
+
     /// What `free` megabytes ask of the space rule when it wants `requested`.
     public static func spaceTrigger(free: UInt64, requested: Int) -> SpaceCleanupTrigger {
         if free < UInt64(bitPattern: Int64(requested)) { return .clean }
@@ -385,6 +544,14 @@ public enum AutoCleanupPolicy {
     /// deletes more than `maximumStudiesPerRule`.
     public static func spaceRuleStops(free: UInt64, requested: Int, deleted: Int) -> Bool {
         free >= UInt64(bitPattern: Int64(requested)) || deleted >= maximumStudiesPerRule
+    }
+
+    /// Whether a pass of the space rule ended because no study is left that it
+    /// may delete, whatever keeps the others, with `free` megabytes, less than
+    /// it wants: only the user can free more. Not when something else stopped
+    /// the pass before its last candidate.
+    public static func lacksCandidates(free: UInt64, requested: Int, stopped: Bool) -> Bool {
+        !stopped && spaceTrigger(free: free, requested: requested) == .clean
     }
 
     // MARK: Logs

@@ -26,6 +26,7 @@ from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('output', type=Path)
+parser.add_argument('--follow-up', action='store_true', help='two dated studies plus a different-patient control')
 args = parser.parse_args()
 out = args.output.resolve()
 if out == root or root in out.parents:
@@ -60,15 +61,28 @@ def rotation_x(deg):
 R = rotation_x(5) @ rotation_z(10)
 t = np.array([5.0, -3.0, 2.0])
 T = np.eye(4); T[:3, :3] = R; T[:3, 3] = t
-study = generate_uid()
+if args.follow_up:
+    T = np.eye(4)
+
+
+def uid(key):
+    return generate_uid(entropy_srcs=['manual-follow-up', key]) if args.follow_up else generate_uid()
+
+
+study = uid('fixed-study')
 patient_name, patient_id = 'REGISTRATION^SYNTHETIC', 'SYNTHETIC-378'
 series_info = {}
-for label, folder, frame_uid, transform in (('fixed', 'series-a', generate_uid(), np.eye(4)), ('moving', 'series-b', generate_uid(), T)):
-    series_uid = generate_uid()
+cases = [('fixed', 'series-a', uid('fixed-frame'), np.eye(4)), ('moving', 'series-b', uid('moving-frame'), T)]
+if args.follow_up:
+    cases[1] = ('moving', 'series-b', uid('fixed-frame'), T)
+    cases.append(('control', 'series-c', uid('control-frame'), np.eye(4)))
+for label, folder, frame_uid, transform in cases:
+    series_uid = uid(label + '-series')
+    exam = uid(label + '-study') if args.follow_up else study
     (out / folder).mkdir()
     sops = []
     for k in range(frames):
-        sop = generate_uid(); sops.append(sop)
+        sop = uid(f'{label}-{k}'); sops.append(sop)
         position = transform[:3, :3] @ (origin + np.array([0, 0, k * spacing[2]])) + transform[:3, 3]
         row_dir = transform[:3, :3] @ np.array([1.0, 0, 0]); col_dir = transform[:3, :3] @ np.array([0, 1.0, 0])
         meta = FileMetaDataset()
@@ -76,11 +90,17 @@ for label, folder, frame_uid, transform in (('fixed', 'series-a', generate_uid()
         path = out / folder / f'{k + 1:03}.dcm'
         ds = FileDataset(str(path), {}, file_meta=meta, preamble=b'\0' * 128)
         ds.SOPClassUID = CTImageStorage; ds.SOPInstanceUID = sop
-        ds.StudyInstanceUID = study; ds.SeriesInstanceUID = series_uid; ds.FrameOfReferenceUID = frame_uid
+        ds.StudyInstanceUID = exam; ds.SeriesInstanceUID = series_uid; ds.FrameOfReferenceUID = frame_uid
         ds.PatientName = patient_name; ds.PatientID = patient_id
         ds.StudyDate = '20260913'; ds.StudyTime = '130000'; ds.Modality = 'CT'
         ds.StudyDescription = 'Synthetic registration pair'; ds.SeriesDescription = 'Registration ' + label
         ds.SeriesNumber = 1 if label == 'fixed' else 2; ds.InstanceNumber = k + 1
+        if args.follow_up:
+            ds.SeriesNumber = 1
+            if label == 'moving':
+                ds.StudyDate = '20260813'
+            if label == 'control':
+                ds.PatientID = 'SYNTHETIC-CONTROL'
         ds.Rows = rows; ds.Columns = columns; ds.PixelSpacing = [spacing[1], spacing[0]]
         ds.SliceThickness = spacing[2]; ds.SpacingBetweenSlices = spacing[2]
         ds.ImageOrientationPatient = [float(v) for v in np.concatenate([row_dir, col_dir])]
@@ -90,12 +110,17 @@ for label, folder, frame_uid, transform in (('fixed', 'series-a', generate_uid()
         ds.RescaleSlope = 1; ds.RescaleIntercept = 0; ds.WindowCenter = 100; ds.WindowWidth = 1600
         ds.PixelData = volume[k].tobytes()
         ds.save_as(path, enforce_file_format=True)
-    series_info[label] = {'folder': folder, 'seriesInstanceUID': series_uid, 'frameOfReferenceUID': frame_uid, 'sopInstanceUIDs': sops}
+    series_info[label] = {'folder': folder, 'seriesInstanceUID': series_uid, 'frameOfReferenceUID': frame_uid, 'sopInstanceUIDs': sops,
+                          'studyInstanceUID': exam}
 
 files = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in out.rglob('*.dcm')}
 manifest = {'synthetic': True, 'patientID': patient_id, 'studyInstanceUID': study, 'rows': rows, 'columns': columns, 'frames': frames,
             'spacing': spacing, 'originA': origin.tolist(), 'transformRowMajor': T.flatten().tolist(),
             'transformDescription': 'B patient frame = T · A patient frame; 10 deg about z, then 5 deg about x, then (5, -3, 2) mm',
             'markersColumnRowSlice': markers, 'series': series_info, 'sha256': files}
+if args.follow_up:
+    manifest['transformDescription'] = 'B patient frame = A patient frame, shared frame UID'
+    manifest['followUp'] = {'priorMM': 10, 'currentMM': 12, 'editedMM': 14, 'slice': 7,
+                            'priorDate': '2026-08-13', 'currentDate': '2026-09-13'}
 (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
 print(json.dumps({'output': str(out), 'series': {k: v['seriesInstanceUID'] for k, v in series_info.items()}, 'markers': markers}))

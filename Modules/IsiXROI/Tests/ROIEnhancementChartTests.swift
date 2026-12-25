@@ -163,6 +163,13 @@ import Testing
         let value = try #require(Chart.valueAxis(of: [gap]))
         #expect(Chart.line(gap, .mean, time: time, value: value).count == 7)
         #expect(Chart.band(gap, time: time, value: value).count == 14)
+        #expect(gap.segments.map { $0.samples.count } == [2, 5])
+        #expect(gap.segments.map { $0.name } == [gap.name, gap.name])
+        gap.samples[0].mean = .infinity
+        gap.samples[7].mean = .nan
+        #expect(gap.segments.map { $0.samples.count } == [1, 4])
+        #expect(Chart.timeAxis(of: [gap], kind: .seconds) == time)
+        #expect(Chart.rows([gap], axis: .seconds).count == 9)
     }
 
     // MARK: Phases and colours

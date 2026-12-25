@@ -84,6 +84,7 @@ private func debugAssert(_ condition: @autoclosure () -> Bool) {
     @objc(bluePlaneColor) var bluePlaneColor: NSColor! { get }
     @objc(curvedVolumeData) var curvedVolumeData: CPRVolumeData! { get }
     @objc(generatedHeight) var generatedHeight: CGFloat { get }
+    @objc(displayTransverseLines) var displayTransverseLines: Bool { get }
     @objc(displayCrossLines) var displayCrossLines: Bool { get }
     /// Sent as -[DCMView rotation] in the former class (a cast).
     @objc(rotation) var rotation: Float { get }
@@ -310,6 +311,17 @@ public final class CPRView: NSView {
         return self.reformationViewMessages?.curDCM
     }
 
+    func redraw() {
+        ReconstructionRedraw.redraw([_straightenedView, _stretchedView])
+    }
+
+    /// The opacity table of the images both views have, shown or not: the one
+    /// hidden shows its image as it is when nothing asks for another.
+    func showOpacityTable(_ table: Data?) {
+        _straightenedView?.curDCM?.transferFunction = table
+        _stretchedView?.curDCM?.transferFunction = table
+    }
+
     @objc public dynamic var curImage: Int {
         return self.reformationViewMessages?.curImage ?? 0
     }
@@ -515,8 +527,11 @@ public final class CPRView: NSView {
     }
 
     @objc public dynamic var displayTransverseLines: Bool {
-        get { return _straightenedView?.displayTransverseLines ?? false }
-        set { _straightenedView?.displayTransverseLines = newValue }
+        get { return self.reformationViewMessages?.displayTransverseLines ?? false }
+        set {
+            _straightenedView?.displayTransverseLines = newValue
+            _stretchedView?.displayTransverseLines = newValue
+        }
     }
 
     @objc public dynamic var displayCrossLines: Bool {

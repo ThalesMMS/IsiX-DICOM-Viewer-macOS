@@ -44,6 +44,46 @@ import IsiXDICOMFile
 import IsiXImaging
 import IsiXDatabase
 
+/// Bind the renderer to the app's bundled converter and PDF service.
+enum StructuredReportRenderer {
+    /// Writes the XHTML of the report at `source` to `xml` with the bundled
+    /// dsr2html, which gets `timeout` seconds in all, and answers whether it is
+    /// there, whole: a part of a report can be printed as if it were all of it.
+    static func convert(_ source: String, to xml: String, timeout: TimeInterval, cancelled: (() -> Bool)? = nil) -> Bool {
+        guard let resources = Bundle.main.resourcePath as NSString? else { return false }
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        return StructuredReportConversion.convert(source, to: xml, whenAbsent: DICOMCharacterSet.characterSetWhenAbsent()) { arguments in
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { return nil }
+            let task = Process()
+            task.environment = ["DCMDICTPATH": resources.appendingPathComponent("dicom.dic")]
+            task.launchPath = resources.appendingPathComponent("dsr2html")
+            task.arguments = arguments
+            task.standardOutput = FileHandle.nullDevice
+            task.standardError = FileHandle.nullDevice
+            guard HorosRunTaskUntilExitCheckingCancellation(task, remaining, cancelled, nil), task.terminationReason == .exit else { return nil }
+            return task.terminationStatus
+        }
+    }
+
+    static func pdf(for source: String?, in folder: String = FileManager.default.tmpDirPath(),
+                    timeout: TimeInterval = EncapsulatedDocument.conversionTimeout) -> String? {
+        guard let source else { return nil }
+        return EncapsulatedDocument.reportPDF(of: source, in: folder) { snapshot, xml in
+            guard convert(snapshot, to: xml, timeout: timeout) else {
+                NSLog("Structured report conversion failed")
+                return false
+            }
+            guard case .success(true)? = DecompressService.shared?.updateReportPDF(
+                atPath: xml, timeout: EncapsulatedDocument.renderingTimeout) else {
+                NSLog("Structured report PDF rendering failed")
+                return false
+            }
+            return true
+        }
+    }
+}
+
 /// The objects -loadDICOMWithDCMTK shows without reading pixel data: an
 /// encapsulated PDF (its page frameNo), an encapsulated CDA, an image file
 /// carried whole in encapsulated pixel data, a structured report (the PDF made
@@ -99,35 +139,13 @@ extension DCMPix {
         getData(from: image)
     }
 
-    /// A structured report: rendered to XML by dsr2html, then to PDF by the
-    /// Decompress service (at most ten seconds each), both kept in the temporary folder.
+    /// Loading for display bounds each conversion stage to ten seconds.
     private func loadStructuredReport(_ dcmObject: DCMObject) -> Bool {
-        let files = FileManager.default
         var loaded = false
         if let exception = HorosObjCException.caught({
-            _ = files.confirmDirectory(atPath: (files.tmpDirPath() as NSString).appendingPathComponent("dicomsr_osirix"))
-            let rendering = EncapsulatedDocument.renderings(of: srcFile ?? "", in: files.tmpDirPath())
-            let resources = Bundle.main.resourcePath ?? ""
-            if !files.fileExists(atPath: rendering.xml) {
-                let task = Process()
-                task.environment = ["DCMDICTPATH": (resources as NSString).appendingPathComponent("/dicom.dic")]
-                task.launchPath = (resources as NSString).appendingPathComponent("/dsr2html")
-                task.arguments = ["+X1", "--unknown-relationship", "--ignore-constraints", "--ignore-item-errors", "--skip-invalid-items",
-                                  srcFile ?? "", rendering.xml]
-                // Not -waitUntilExit, which keeps the run loop going, and not
-                // without a deadline: a helper that never ends is stopped. What
-                // it had written by then is not a rendering; without it the
-                // report is shown as when no XML is made.
-                var taskError: NSError?
-                if !HorosRunTaskUntilExit(task, EncapsulatedDocument.conversionTimeoutOnDisplay, &taskError) {
-                    NSLog("****** dsr2html failed: %@", taskError?.localizedDescription ?? "(null)")
-                    try? files.removeItem(atPath: rendering.xml)
-                }
-            }
-            if !files.fileExists(atPath: rendering.pdf) {
-                DecompressService.shared?.updateReportPDF(atPath: rendering.xml, timeout: EncapsulatedDocument.renderingTimeout)
-            }
-            loadPDFPage((try? Data(contentsOf: URL(fileURLWithPath: rendering.pdf))).flatMap { NSPDFImageRep(data: $0) })
+            let path = StructuredReportRenderer.pdf(for: srcFile, timeout: EncapsulatedDocument.conversionTimeoutOnDisplay)
+            let data = path.flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }
+            loadPDFPage(data.flatMap { NSPDFImageRep(data: $0) })
             loadCustomImageAnnotationsPapyLink(-1, dcmLink: dcmObject)
             loaded = true
         }) {

@@ -119,6 +119,27 @@ public struct SliceGapFill: Sendable, Equatable {
         return filled.emptyCount == 0 ? .noGaps(step: step) : .fill(filled)
     }
 
+    /// Plan another time point independently. Its missing slices may be
+    /// different, but every resulting index must name the same patient point.
+    public static func plan(matching target: [SIMD3<Double>], origins: [SIMD3<Double>],
+                            normal: SIMD3<Double>, tolerance: Double) -> SliceGapFill? {
+        let candidate: SliceGapFill
+        switch plan(positions: positions(origins: origins, normal: normal)) {
+        case .fill(let fill):
+            candidate = fill
+        case .noGaps(let step):
+            candidate = SliceGapFill(step: step, slices: origins.indices.map(Slice.original))
+        case .refused:
+            return nil
+        }
+        guard candidate.slices.count == target.count else { return nil }
+        for (slice, expected) in zip(candidate.slices, target) {
+            let delta = origin(of: slice, origins: origins) - expected
+            guard (delta * delta).sum() <= tolerance * tolerance else { return nil }
+        }
+        return candidate
+    }
+
     /// The positions of slices along `normal` (x, y, z) from their `origins`.
     /// Without a normal, the direction from the first origin to the last.
     public static func positions(origins: [SIMD3<Double>], normal: SIMD3<Double>) -> [Double] {

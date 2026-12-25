@@ -40,6 +40,7 @@
 #import "N2Shell.h"
 #import <Foundation/Foundation.h>
 #import "NSScreen+N2.h"
+#import "IsiXImaging-Swift.h"
 
 
 @implementation NSUserDefaults (OsiriX)
@@ -110,6 +111,21 @@ __attribute__((used)) NSString* const OsirixCanActivateDefaultDatabaseOnlyDefaul
 #ifdef OSIRIX_VIEWER
 
 __attribute__((used)) NSString* const O2NonViewerScreensDefaultsKey = @"NonViewerScreens";
+// The same screens by the lasting identity of their displays, which is what decides
+// (IsiXViewerScreenExclusions): the numbers of the list above change between sessions.
+static NSString* const NonViewerScreenIdentitiesDefaultsKey = @"NonViewerScreenIdentities";
+
+// Writes the record of the excluded screens, and the list of their numbers for who reads it.
+-(void)setNonViewerScreensRecord:(NSDictionary*)record {
+    NSArray* numbers = [IsiXViewerScreenExclusions numbersOfRecord:record];
+    // The list first: whoever is told of it and reads the two takes it by the numbers of now.
+    // One imposed by a profile or given at launch stays, and writing it at every read would only notify.
+    if (![numbers isEqual:[self arrayForKey:O2NonViewerScreensDefaultsKey]]
+        && ![self objectIsForcedForKey:O2NonViewerScreensDefaultsKey] && ![self hasArgumentOverrideForKey:O2NonViewerScreensDefaultsKey])
+        [self setObject:numbers forKey:O2NonViewerScreensDefaultsKey];
+    if (![record isEqual:[self dictionaryForKey:NonViewerScreenIdentitiesDefaultsKey]])
+        [self setObject:record forKey:NonViewerScreenIdentitiesDefaultsKey];
+}
 
 -(NSArray*)screensNotUsedForViewers {
     NSArray* nonIDs = [self arrayForKey:O2NonViewerScreensDefaultsKey];
@@ -135,12 +151,17 @@ __attribute__((used)) NSString* const O2NonViewerScreensDefaultsKey = @"NonViewe
         nonIDs = mnonIDs;
     }
     
-    NSMutableArray* screens = [[[NSScreen screens] mutableCopy] autorelease];
-    for (NSInteger i = (long)screens.count-1; i >= 0; --i) {
-        NSScreen* screen = [screens objectAtIndex:i];
-        if (![nonIDs containsObject:[NSNumber numberWithUnsignedInteger:[screen screenNumber]]])
-            [screens removeObjectAtIndex:i];
-    }
+    NSMutableDictionary* connected = [NSMutableDictionary dictionary];
+    for (NSScreen* screen in [NSScreen screens])
+        [connected setObject:[NSNumber numberWithUnsignedInteger:[screen screenNumber]] forKey:[screen isix_displayIdentity]];
+
+    NSDictionary* record = [IsiXViewerScreenExclusions recordFromStored:[self dictionaryForKey:NonViewerScreenIdentitiesDefaultsKey] numbers:nonIDs connected:connected];
+    [self setNonViewerScreensRecord:record];
+
+    NSMutableArray* screens = [NSMutableArray array];
+    for (NSScreen* screen in [NSScreen screens])
+        if ([record objectForKey:[screen isix_displayIdentity]])
+            [screens addObject:screen];
     
     return screens;
 }
@@ -157,15 +178,13 @@ __attribute__((used)) NSString* const O2NonViewerScreensDefaultsKey = @"NonViewe
 }
 
 -(void)screen:(NSScreen*)screen setIsUsedForViewers:(BOOL)flag {
-    NSMutableArray* a = [[[self arrayForKey:O2NonViewerScreensDefaultsKey] mutableCopy] autorelease];
-    if (!a) a = [NSMutableArray array];
+    if (!screen || flag == [self screenIsUsedForViewers:screen])
+        return;
 
-    if (!flag && [self screenIsUsedForViewers:screen])
-        [a addObject:[NSNumber numberWithUnsignedInteger:screen.screenNumber]];
-    if (flag && ![self screenIsUsedForViewers:screen])
-        [a removeObject:[NSNumber numberWithUnsignedInteger:screen.screenNumber]];
-
-    [self setObject:a forKey:O2NonViewerScreensDefaultsKey];
+    // As the question above left it.
+    NSMutableDictionary* record = [[[self dictionaryForKey:NonViewerScreenIdentitiesDefaultsKey] mutableCopy] autorelease];
+    [record setValue:flag ? nil : [NSNumber numberWithUnsignedInteger:[screen screenNumber]] forKey:[screen isix_displayIdentity]];
+    [self setNonViewerScreensRecord:record];
 }
 
 

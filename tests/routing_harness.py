@@ -6,8 +6,9 @@ The doubles are the same whatever the revision:
   Series and Image as DicomStudy, DicomSeries and DicomImage, answering by key
   as Core Data does and by property as Swift reads them), saved, so that the
   images have the permanent IDs an import gives them;
-- DicomDatabase, over that model: one local main database, its own
-  private-queue database, the smart-album predicate (the filter text itself);
+- DicomDatabase, over that model: a local main database, its own
+  private-queue database, the smart-album predicate (the filter text itself),
+  and another database a case may open and make the active one;
 - DCMTKStoreSCU, which records every association it is asked for and never
   opens one, failing for a file whose name says "fail";
 - the C-FIND of a destination (QueryController.queryStudyInstanceUID), which
@@ -121,6 +122,10 @@ func makeModel() -> NSManagedObjectModel {
 
 public class DicomDatabase: NSObject, @unchecked Sendable {
     nonisolated(unsafe) static var shared: DicomDatabase!
+    /// A second open database, the active one when there is one.
+    nonisolated(unsafe) static var other: DicomDatabase?
+    /// How many times the images of some IDs were read on the main thread.
+    nonisolated(unsafe) static var readsOnMain = 0
     let context: NSManagedObjectContext
     let folder: String
     // What the former routing kept in the database.
@@ -142,14 +147,20 @@ public class DicomDatabase: NSObject, @unchecked Sendable {
     var managedObjectContext: NSManagedObjectContext! { context }
     func isMainDatabase() -> Bool { true }
     func isLocal() -> Bool { true }
-    class func allDatabases() -> [Any]! { shared.map { [$0] } ?? [] }
-    class func activeLocal() -> DicomDatabase! { shared }
+    class func allDatabases() -> [Any]! { [shared, other].compactMap { $0 } }
+    class func activeLocal() -> DicomDatabase! { other ?? shared }
+    class func sqlFilePath(forBasePath path: String!) -> String! { (path as NSString).appendingPathComponent("Database.sql") }
+    class func baseDirPath(forPath path: String!) -> String! { path }
+    /// The databases of the harness are in memory: a closed one cannot be opened.
+    convenience init?(atPath path: String!) { return nil }
     class func `default`() -> DicomDatabase! { shared }
     func privateQueueIndependentDatabase() -> Any! { self }
     func performBlockAndWait(_ block: () -> Void) { context.performAndWait(block) }
     func studyEntity() -> NSEntityDescription! { context.persistentStoreCoordinator!.managedObjectModel.entitiesByName["Study"] }
+    func imageEntity() -> NSEntityDescription! { context.persistentStoreCoordinator!.managedObjectModel.entitiesByName["Image"] }
 
     func objects(withIDs objectIDs: [Any]!) -> [Any]! {
+        if Thread.isMainThread { Self.readsOnMain += 1 }
         var found: [Any] = []
         context.performAndWait {
             for identifier in objectIDs ?? [] {
@@ -235,7 +246,14 @@ struct StoreSendFailure: Error {
     var logReason: String { reason }
 }
 
+/// The report of a double's send: it names no file, as when no association opened.
+struct StoreReport {
+    func filesToTryAgain(of files: [String]) -> [String] { files }
+}
+
 final class DCMTKStoreSCU: NSObject {
+    let report = StoreReport()
+    let openedAssociation = true
     let files: [String]
     let line: String
 
@@ -278,12 +296,20 @@ final class DCMTKQueryNode: NSObject {
 
 /// The image counts each destination answers for a study, by Study Instance UID.
 nonisolated(unsafe) var remoteCounts: [String: [Int]] = [:]
+/// How many C-FINDs of a destination were asked on the main thread, where each opens a modal window.
+nonisolated(unsafe) var queriesOnMain = 0
 
 final class QueryController: NSObject {
     class func queryStudyInstanceUID(_ an: String!, server aServer: [AnyHashable: Any]!, showErrors: Bool) -> [Any]! {
+        if Thread.isMainThread { queriesOnMain += 1 }
         record("cfind \(an ?? "") @ \(aServer?["AETitle"] as? String ?? "")")
         return (remoteCounts[an ?? ""] ?? []).map { DCMTKQueryNode(NSNumber(value: $0)) }
     }
+}
+
+/// The dictionary of DICOM attributes, of one.
+enum DICOMKeyword {
+    static func standardTag(for keyword: String?) -> (group: UInt32, element: UInt32)? { keyword == "ContrastBolusAgent" ? (0x18, 0x10) : nil }
 }
 
 #if ROUTING_ACTOR
@@ -384,6 +410,24 @@ enum DicomDatabaseObjC {
     }
 }
 
+enum ProtectedMode {
+    static let isActive = false
+}
+
+/// The harness never quits, and no other process has its databases.
+final class IncomingImportGate: Sendable {
+    static let shared = IncomingImportGate()
+    let isStopped = false
+}
+
+enum DatabaseHold {
+    static func isInUseElsewhere(_ path: String?) -> Bool { false }
+}
+
+extension NSString {
+    func resolvingSymlinksAndAliases() -> String { self as String }
+}
+
 struct HarnessNodePreferences: DICOMNodePreferences {
     func object(forKey key: String) -> Any? { UserDefaults.standard.object(forKey: key) }
     func bool(forKey key: String) -> Bool { UserDefaults.standard.bool(forKey: key) }
@@ -402,6 +446,13 @@ enum DICOMNodeService {
     nonisolated func isNetworkLogsActive() -> Bool { false }
     nonisolated var database: DicomDatabase! { nil }
     nonisolated func addFile(toDeleteQueue file: String!) {}
+    nonisolated let transferState = TransferState()
+    struct TransferState: Sendable { let deleteQueue = DatabaseDeleteQueue() }
+}
+
+// The browser's queue of files to delete, which the process graph adds to.
+struct DatabaseDeleteQueue: Sendable {
+    func add(_ file: String, in folder: String?) {}
 }
 
 @MainActor final class AppController: NSObject {
@@ -424,6 +475,7 @@ enum DICOMNodeService {
 }
 @MainActor final class UserNotificationDelivery { nonisolated init() {} }
 @MainActor final class ViewerWindowArranger { nonisolated init(processGraph: ProcessGraph) {} }
+@MainActor final class DatabaseWindowKeeper { nonisolated init(processGraph: ProcessGraph) {} }
 @MainActor final class ApplicationMenus {
     init(recentStudiesMenu: @escaping @MainActor () -> NSMenu?, processGraph: ProcessGraph) {}
 }

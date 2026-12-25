@@ -74,27 +74,63 @@ public struct FusionBlend: Sendable, Equatable {
             self.yFlipped = yFlipped
         }
 
-        /// The pan in pixels of the image at full resolution (`scaleRatio`
-        /// the inverse of the view's scale), unflipped and turned back.
-        func unturnedOrigin(scaleRatio: Float, deg2rad: Double) -> CGPoint {
+        /// Where the view shows the centre of its image, in pixels of the image
+        /// at full resolution (`scaleRatio` the inverse of the view's scale).
+        func imageCentre(scaleRatio: Float, deg2rad: Double) -> CGPoint {
             var point = origin
             point.x *= CGFloat(scaleRatio)
             point.y *= CGFloat(scaleRatio)
-            if xFlipped { point.x = -point.x }
-            if yFlipped { point.y = -point.y }
-            return ImagePlaneCoordinates.rotate(point, around: .zero, angle: Float(Double(-rotation) * deg2rad))
+            return ViewTransform.imageCentre(pan: point, angle: Float(Double(rotation) * deg2rad), xFlipped: xFlipped, yFlipped: yFlipped)
         }
     }
 
     /// The offset of the fused image over the image when -mergeFused renders
-    /// both at the image's full resolution: the difference of their pans,
-    /// with y pointing down.
+    /// both at the image's full resolution: the way between their centres as
+    /// the views show them, with y pointing down.
     public static func mergeOffset(image: Placement, fused: Placement, scaleRatio: Float, deg2rad: Double) -> CGPoint {
-        var offset = fused.unturnedOrigin(scaleRatio: scaleRatio, deg2rad: deg2rad)
-        let imageOrigin = image.unturnedOrigin(scaleRatio: scaleRatio, deg2rad: deg2rad)
+        var offset = fused.imageCentre(scaleRatio: scaleRatio, deg2rad: deg2rad)
+        let imageOrigin = image.imageCentre(scaleRatio: scaleRatio, deg2rad: deg2rad)
         offset.x -= imageOrigin.x
         offset.y -= imageOrigin.y
         offset.y = -offset.y
         return offset
+    }
+
+    /// Whether an image and the one fused over it hold values of one scale, as
+    /// two parts of a long radiograph do: only those are merged by their
+    /// values. A PET over a CT is not, nor counts over SUV. What is not known
+    /// of either one tells nothing.
+    public static func sharesScale(modality: String?, unit: String?, fusedModality: String?, fusedUnit: String?) -> Bool {
+        func differ(_ a: String?, _ b: String?) -> Bool {
+            guard let a, let b, !a.isEmpty, !b.isEmpty else { return false }
+            return a != b
+        }
+        return !differ(modality, fusedModality) && !differ(unit, fusedUnit)
+    }
+
+    /// From the pixels of an image to those of the one of size `image` it is
+    /// drawn over: `topLeft`, `topRight` and `bottomLeft` are its pixels under
+    /// those corners of the image. Nil when it has no extent there.
+    public static func fusedPlacement(image: CGSize, topLeft: CGPoint, topRight: CGPoint, bottomLeft: CGPoint) -> CGAffineTransform? {
+        let forth = CGAffineTransform(a: (topRight.x - topLeft.x) / image.width, b: (topRight.y - topLeft.y) / image.width,
+                                      c: (bottomLeft.x - topLeft.x) / image.height, d: (bottomLeft.y - topLeft.y) / image.height,
+                                      tx: topLeft.x, ty: topLeft.y)
+        let determinant = forth.a * forth.d - forth.b * forth.c
+        guard determinant.isFinite, determinant != 0 else { return nil }
+        return forth.inverted()
+    }
+
+    /// The rectangle, in whole pixels of an image of size `image`, that holds
+    /// it and all of the image of size `fused` drawn over it. `topLeft`,
+    /// `topRight` and `bottomLeft` are the pixels of the fused image under
+    /// those corners of the image. The image alone when the fused one has no
+    /// extent there.
+    public static func pictureArea(image: CGSize, fused: CGSize, topLeft: CGPoint, topRight: CGPoint, bottomLeft: CGPoint) -> CGRect {
+        let whole = CGRect(origin: .zero, size: image)
+        guard let place = fusedPlacement(image: image, topLeft: topLeft, topRight: topRight, bottomLeft: bottomLeft) else { return whole }
+        let union = whole.union(CGRect(origin: .zero, size: fused).applying(place))
+        guard union.minX.isFinite, union.minY.isFinite, union.maxX.isFinite, union.maxY.isFinite else { return whole }
+        let x = union.minX.rounded(), y = union.minY.rounded()
+        return CGRect(x: x, y: y, width: union.maxX.rounded() - x, height: union.maxY.rounded() - y)
     }
 }

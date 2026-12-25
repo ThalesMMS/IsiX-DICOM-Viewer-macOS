@@ -21,7 +21,10 @@ format and entry point; it must never be instantiated:
 - as a CPR path file's root, and under the keys of a curved path and of its
   bezier path (the statement CPRController's Load Path runs is taken from
   CPRController.swift, or CPRController.m before its move to Swift, and compiled).
-What the formats hold still reads back: real ROIs (polygon, brush, volume
+An archive that no archiver wrote - a reference out of every range, types that
+take no byte, any byte of a real one changed - is refused in a time its size
+bounds, and does not end the process (TypedStreamWalkerTests has the walk's own
+cases). What the formats hold still reads back: real ROIs (polygon, brush, volume
 length, volume path) made and archived by the ROI the application is built from, with
 zero padding after them as a DICOM value has, and in a big-endian
 ("typedstream") archive; a CLUT curve and colours; a CPR path saved as
@@ -400,6 +403,42 @@ refused(RestrictedUnarchiver.unarchiveROIs(with: archive(NSMutableArray(array: [
 refused(RestrictedUnarchiver.unarchiveROIs(with: Data("not an archive".utf8)), "data that is no archive")
 refused(RestrictedUnarchiver.unarchiveROIs(with: NSKeyedArchiver.archivedData(withRootObject: [ArchiveMarker()])),
         "a keyed archive where a ROI archive belongs")
+
+// An archive that says anything at all is refused, and never ends the process:
+// a reference of eight bytes outside the numbers there are, and types that
+// take no byte, which ask a long walk of a small archive.
+func stream(_ types: String, _ body: [UInt8]) -> Data {
+    let text = Array(types.utf8)
+    let length = text.count < 128 ? [UInt8(text.count)] : [0x81, UInt8(text.count & 0xff), UInt8(text.count >> 8)]
+    return Data([4, 11] + Array("streamtyped".utf8) + [0x81, 0xe8, 0x03, 0x84, 1, UInt8(ascii: "@"), 0x84, 0x84, 0x84, 8]
+                + Array("NSObject".utf8) + [0, 0x85, 0x84] + length + text + body)
+}
+for reference: Int64 in [.max, .max - 109, .min, -111, 1 << 40] {
+    refused(RestrictedUnarchiver.unarchiveROIs(with: stream("@", [0x87] + withUnsafeBytes(of: reference.littleEndian, Array.init) + [0x86])),
+            "a reference to the entry \(reference)")
+}
+for (label, data) in [("nested arrays of nothing", stream("[800[800[800[0c]]]]", [UInt8](repeating: 0, count: 900))),
+                      ("a chain of empty types, repeated", stream(String(repeating: "[0c]", count: 8000),
+                                                                  [UInt8](repeating: 0x94, count: 8000) + [0x86]))] {
+    // The least of three runs: another process may take the processor in one.
+    // A tenth of the time is enough optimized, as the application is.
+    let seconds = (0..<3).map { _ in
+        let start = DispatchTime.now().uptimeNanoseconds
+        refused(RestrictedUnarchiver.unarchiveROIs(with: data), label)
+        return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
+    }.min()!
+    check(seconds < 1, "\(label): refused after \(seconds) s")
+}
+// Every byte of a small archive, given other values: walked to its names or
+// refused. What the walk accepts is NSUnarchiver's to read, and not read here.
+let small = [UInt8](archive(NSMutableArray(array: [polygon()])))
+for index in small.indices {
+    for value: UInt8 in [0, 1, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x92, 0x93, 0xff, small[index] ^ 1, small[index] ^ 0x80] {
+        var bytes = small
+        bytes[index] = value
+        _ = try? RestrictedUnarchiver.classNames(in: Data(bytes))
+    }
+}
 
 // The CLUT editor: a curve (its points and colours) and one colour.
 let curve = ["curve": [NSValue(point: NSPoint(x: 10, y: 0)), NSValue(point: NSPoint(x: 200, y: 0.5))],
@@ -858,7 +897,8 @@ def swift_load_statement():
     controller = source('Horos/Sources/CPRController.swift').decode('utf-8')
     assert 'pathLibrary.load(fromFile: path)' in swift_function(controller, 'public dynamic func loadBezierPathFromFile(_ path: String!)')
     library = path_library()
-    assert 'Self.path(from: current.path)' in swift_function(library, 'func load(fromFile file: String?) -> Bool')
+    assert 'Self.read(file)' in swift_function(library, 'func load(fromFile file: String?) -> Bool')
+    assert 'Self.path(from: current.path)' in swift_function(library, 'private static func read(_ file: String?) -> FilePaths?')
     decode = swift_function(library, 'private static func path(from archive: Data) -> CPRCurvedPath?').replace('private static func', 'func', 1)
     return decode + '\n        let newCurvedPath = path(from: data as Data)\n'
 

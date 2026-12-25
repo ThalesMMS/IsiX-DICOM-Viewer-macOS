@@ -16,6 +16,7 @@ import sys
 import tempfile
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import isix_modules  # noqa: E402
 from sources import is_swift, source_path  # noqa: E402
 assert is_swift('MyPoint'), 'MyPoint is expected in Swift'
 parser = argparse.ArgumentParser(description=__doc__)
@@ -52,6 +53,7 @@ with tempfile.TemporaryDirectory(prefix='horos-crosshair-objc-') as temporary:
                     str(root/'Horos/Sources/ROIIntersliceGeometry.swift'),
                     str(root/'Horos/Sources/SRSurfacePointGeometry.swift'),
                     str(root/'Horos/Sources/VRInteractionGeometry.swift'),str(source_path('MyPoint')),
+                    *isix_modules.module_flags('IsiXVolumeRendering',work/'modules'),
                     '-o',str(work/'libHoros.dylib')],check=True)
     subprocess.run(['xcrun','clang','-fno-objc-arc','-I'+str(work),'-I'+str(root/'Horos/Sources'),
                     str(work/'Check.m'),

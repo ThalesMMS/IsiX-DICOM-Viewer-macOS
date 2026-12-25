@@ -12,6 +12,7 @@
 
 import AppKit
 import IsiXPreferences
+import IsiXDatabase
 
 /// Adds field choices to the existing export accessory without duplicating its controls.
 @objc(HorosExportFolderOptions)
@@ -20,6 +21,10 @@ public final class ExportFolderOptions: NSView {
     private let study = NSPopUpButton()
     private let series = NSPopUpButton()
     private let custom = NSButton(checkboxWithTitle: NSLocalizedString("Customize folder names", comment: ""), target: nil, action: nil)
+    private let viewer = NSButton(checkboxWithTitle: NSLocalizedString("Include portable viewer (Windows/Linux, Java, DICOMDIR)", comment: "DICOM export"), target: nil, action: nil)
+    /// Below the password of the ZIP file, the last of the former controls.
+    private let encryption: ZIPEncryptionChoice
+    var includesViewer: Bool { viewer.isEnabled && viewer.state == .on }
     private var observer: NSObjectProtocol?
     /// Where the folder names and the DICOMDIR switch are read, and the
     /// accepted names kept: the preferences of the process.
@@ -27,14 +32,23 @@ public final class ExportFolderOptions: NSView {
 
     @objc(initWithLegacyView:)
     public init(legacyView: NSView) {
-        let height = legacyView.frame.height
-        super.init(frame: NSRect(x: 0, y: 0, width: max(540, legacyView.frame.width), height: height + 158))
-        legacyView.setFrameOrigin(.zero)
+        let width = max(540, legacyView.frame.width)
+        encryption = ZIPEncryptionChoice(width: width)
+        let height = encryption.frame.height + legacyView.frame.height
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: height + 185))
+        addSubview(encryption)
+        legacyView.setFrameOrigin(NSPoint(x: 0, y: encryption.frame.height))
         addSubview(legacyView)
         custom.frame = NSRect(x: 16, y: height + 130, width: 500, height: 22)
         custom.target = self
         custom.action = #selector(updateControls)
         addSubview(custom)
+        viewer.frame = NSRect(x: 16, y: height + 157, width: frame.width - 32, height: 22)
+        viewer.isEnabled = PortableMedia.available(in: Bundle.main.resourceURL)
+        viewer.toolTip = NSLocalizedString("Extract a protected ZIP before starting the viewer. The viewer requires Java.", comment: "Portable viewer")
+        viewer.target = self
+        viewer.action = #selector(updateControls)
+        addSubview(viewer)
         // Each key is a literal argument, so the catalog check that reads
         // NSLocalizedString calls finds these labels like any other.
         let fields: [(String, NSPopUpButton, [String])] = [
@@ -78,8 +92,9 @@ public final class ExportFolderOptions: NSView {
     isolated deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
 
     @objc private func updateControls() {
-        let ordinary = !preferences[ApplicationPreferences.addDICOMDIRForExport]
+        let ordinary = !includesViewer && !preferences[ApplicationPreferences.addDICOMDIRForExport]
         custom.isEnabled = ordinary
+        encryption.isEnabled = preferences[ApplicationPreferences.encryptsExport]
         for popup in [patient, study, series] { popup.isEnabled = ordinary && custom.state == .on }
     }
 
@@ -88,6 +103,6 @@ public final class ExportFolderOptions: NSView {
         let fields = ExportFolderFields(customized: custom.state == .on, patient: patient.indexOfSelectedItem,
                                         study: study.indexOfSelectedItem, series: series.indexOfSelectedItem)
         preferences.set(fields, for: ApplicationPreferences.exportFolderFields)
-        return fields.customized && !preferences[ApplicationPreferences.addDICOMDIRForExport] ? fields.namingOptions : nil
+        return fields.customized && !includesViewer && !preferences[ApplicationPreferences.addDICOMDIRForExport] ? fields.namingOptions : nil
     }
 }

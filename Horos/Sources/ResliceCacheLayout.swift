@@ -41,6 +41,15 @@ public final class ResliceCacheLayout: NSObject {
         return width * height * slices
     }
 
+    /// Whether the copy of a volume is made on a Mac with `memory` bytes: it
+    /// is as large as the volume, which stays loaded too, and only saves time.
+    /// It takes a quarter of the memory at most; above that the images are read
+    /// themselves.
+    static func isWorthKeeping(width: Int, height: Int, slices: Int, memory: UInt64) -> Bool {
+        let elements = elementCount(width: width, height: height, slices: slices)
+        return elements > 0 && UInt64(elements) <= memory / 4 / UInt64(MemoryLayout<Float>.size)
+    }
+
     /// First element of a slice's transposed image.
     @objc(sliceBaseForSlice:width:height:)
     public static func sliceBase(slice: Int, width: Int, height: Int) -> Int {

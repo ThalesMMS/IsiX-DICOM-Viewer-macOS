@@ -445,7 +445,7 @@ Drücken Sie die Rückschritttaste, um eine Weiterleitung zu löschen</string>
                                     <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" id="309">
                                         <font key="font" metaFont="miniSystem"/>
                                         <string key="title" base64-UTF8="YES">
-TGVlcmVyIEZpbHRlciBsZWl0ZXQD4oCoQUxMRSBCaWxkZXIgd2VpdGVyCg
+TGVlcmVyIEZpbHRlciBsZWl0ZXTigKhBTExFIEJpbGRlciB3ZWl0ZXIK
 </string>
                                         <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
                                         <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>

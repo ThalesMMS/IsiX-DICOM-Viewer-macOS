@@ -39,6 +39,7 @@
 
 import AppKit
 import CoreData
+import IsiXDatabase
 import IsiXDICOMDataset
 import IsiXDICOMFile
 import IsiXStorage
@@ -97,20 +98,33 @@ public final class Reports: NSObject {
         super.init()
     }
 
+    /// The name of the report of a study, which no other study has
+    /// (ReportFileName). Without an accession number the Study Instance UID
+    /// itself is in it, as it always was.
     @objc(getUniqueFilename:)
     public class func getUniqueFilename(_ study: Any!) -> String! {
         let object = study as AnyObject?
-        let s = object?.value(forKey: "accessionNumber")
-
-        if ((s as AnyObject?) as? NSString)?.length ?? 0 > 0 {
-            let joined = (object?.value(forKey: "patientUID") as AnyObject? as? NSString)?
-                .appendingFormat("-%@", formatArgument(object?.value(forKey: "accessionNumber")))
-            return DicomFile.nSreplaceBadCharacter(joined as String?)
-        } else {
-            let joined = (object?.value(forKey: "patientUID") as AnyObject? as? NSString)?
-                .appendingFormat("-%@", formatArgument(object?.value(forKey: "studyInstanceUID")))
-            return DicomFile.nSreplaceBadCharacter(joined as String?)
+        let studyInstanceUID = String(format: "%@", formatArgument(object?.value(forKey: "studyInstanceUID")))
+        if let patientAndAccession = patientAndAccession(object) {
+            return ReportFileName.name(patientAndAccession: patientAndAccession, studyInstanceUID: studyInstanceUID)
         }
+        let joined = (object?.value(forKey: "patientUID") as AnyObject? as? NSString)?.appending("-" + studyInstanceUID)
+        return DicomFile.nSreplaceBadCharacter(joined)
+    }
+
+    /// The patient and the accession number of a study as a file name has them,
+    /// nil without either. Alone it was the name of the report, and studies of
+    /// one order shared it.
+    private class func patientAndAccession(_ study: AnyObject?) -> String? {
+        guard let accession = study?.value(forKey: "accessionNumber") as AnyObject? as? NSString, accession.length > 0,
+              let patient = study?.value(forKey: "patientUID") as AnyObject? as? NSString else { return nil }
+        return DicomFile.nSreplaceBadCharacter(patient.appendingFormat("-%@", accession) as String)
+    }
+
+    /// The names the report of a study may have from before the name said the
+    /// study, the latest first. Another study of the patient can have them too.
+    class func formerFilenames(_ study: NSManagedObject) -> [String] {
+        [patientAndAccession(study), getOldUniqueFilename(study)].compactMap { $0 }
     }
 
     @objc(getOldUniqueFilename:)
@@ -199,7 +213,7 @@ public final class Reports: NSObject {
                 }
 
                 if let attribute = lastObj as? DCMAttribute {
-                    lastObj = attribute.value() as AnyObject?
+                    lastObj = attribute.reportText() as NSString?
                 }
 
                 if let string = lastObj as? NSString {
@@ -233,17 +247,23 @@ public final class Reports: NSObject {
         }
     }
 
+    /// Makes the report of `study` in the folder `path`, from the template, and
+    /// opens it. It takes the place of no file: one already there is a report,
+    /// of another study or one this study had.
     @objc(createNewReport:destination:type:)
     @discardableResult
     public func createNewReport(_ study: NSManagedObject!, destination path: String!, type: Int32) -> Bool {
         let uniqueFilename = Reports.getUniqueFilename(study)
+        func unused(_ destination: String) -> String {
+            ReportFileName.unused(destination, fileExists: FileManager.default.fileExists(atPath:))
+        }
 
         switch type {
         case 0:
-            return createNewWordReport(forStudy: study, toDestinationPath: wordReportDestination(inDirectory: path, uniqueFilename: uniqueFilename))
+            return createNewWordReport(forStudy: study, toDestinationPath: unused(wordReportDestination(inDirectory: path, uniqueFilename: uniqueFilename)))
 
         case 1:
-            let destinationFile = String(format: "%@%@.rtf", formatArgument(path), formatArgument(uniqueFilename))
+            let destinationFile = unused(String(format: "%@%@.rtf", formatArgument(path), formatArgument(uniqueFilename)))
             let templatePath = (BrowserDatabaseSource.process.browserDatabase?.baseDirPath as NSString?)?.appendingPathComponent("ReportTemplate.rtf")
             let values = reportFieldValues(forStudy: study)
             let paths = firstSeriesImagePaths(study)
@@ -265,22 +285,39 @@ public final class Reports: NSObject {
                 return false
             }
             study?.setValue(destinationFile, forKey: "reportURL")
+            tellPartsLeftOut(ofTemplateAt: templatePath)
             if let reportURL = study?.value(forKey: "reportURL") as? String {
                 NSWorkspace.shared.openDocument(atPath: reportURL, applicationIdentifiers: ["com.apple.TextEdit"])
             }
 
         case 2:
-            let destinationFile = String(format: "%@%@.%@", formatArgument(path), formatArgument(uniqueFilename), "pages")
+            let destinationFile = unused(String(format: "%@%@.%@", formatArgument(path), formatArgument(uniqueFilename), "pages"))
             return createNewPagesReport(forStudy: study, toDestinationPath: destinationFile)
 
         case 5:
-            let destinationFile = String(format: "%@%@.%@", formatArgument(path), formatArgument(uniqueFilename), "odt")
+            let destinationFile = unused(String(format: "%@%@.%@", formatArgument(path), formatArgument(uniqueFilename), "odt"))
             return createNewOpenDocumentReport(forStudy: study, toDestinationPath: destinationFile)
 
         default:
             break
         }
         return true
+    }
+
+    /// The templates, with their dates, whose parts left out the user was told of.
+    private static let templatesTold = Mutex<Set<String>>([])
+
+    /// An RTF report is filled in and written again by the system, and edited
+    /// in TextEdit, which would drop them at the first save: neither keeps the
+    /// headers, the footers and the pictures of a template made in Word. The
+    /// user is told when a report is made from one, once until it changes.
+    private func tellPartsLeftOut(ofTemplateAt path: String?) {
+        guard let path, let template = FileManager.default.contents(atPath: path), RichTextParts(rtf: template)?.hasParts == true else { return }
+        let changed = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+        guard Self.templatesTold.withLock({ $0.insert("\(path) \(changed?.timeIntervalSinceReferenceDate ?? 0)").inserted }) else { return }
+        HorosAlertPanel.run(title: NSLocalizedString("Report", comment: ""),
+                            message: String(format: NSLocalizedString("The template %@ has headers, footers, pictures or shapes, and the report was created without them: TextEdit does not keep them in an RTF document. For reports with a letterhead, use a Pages or Microsoft Word template.", comment: "RTF report; the name of the template file"), (path as NSString).lastPathComponent as NSString),
+                            defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
     }
 
     // the sweetly wrapped method is all we need to know:
@@ -459,38 +496,16 @@ public final class Reports: NSObject {
         // allKeys of the entity's own NSDictionary: the columns keep its order.
         let properties = ((model?.entitiesByName["Study"] as NSObject?)?.value(forKey: "attributesByName") as? NSDictionary)?.allKeys ?? []
 
-        let file = NSMutableString(string: "")
-
-        for name in properties {
-            file.append(name as AnyObject as? String ?? "")
-            file.append("\t")
-        }
-
-        file.append("\r")
-
         let date = DateFormatter()
         date.dateStyle = .short
 
-        for name in properties {
+        let fields = properties.map { name -> (name: String, value: String?) in
             let value = (name as AnyObject as? String).flatMap { study?.value(forKey: $0) }
-            let string: String?
-
-            if let value = value as? NSDate {
-                string = date.string(from: value as Date)
-            } else {
-                string = (value as AnyObject? as? NSObject)?.description
-            }
-
-            if let string = string {
-                file.append(DicomFile.nSreplaceBadCharacter(string))
-            } else {
-                file.append("")
-            }
-
-            file.append("\t")
+            let string = (value as? NSDate).map { date.string(from: $0 as Date) } ?? (value as AnyObject? as? NSObject)?.description
+            return (name as AnyObject as? String ?? "", string)
         }
 
-        let rtf = NSMutableAttributedString(string: file as String)
+        let rtf = NSMutableAttributedString(string: ReportMergeData.text(fields))
 
         guard let path = path,
               let data = rtf.rtf(from: NSRange(location: 0, length: rtf.length), documentAttributes: [:]) else { return nil }
@@ -771,9 +786,6 @@ public final class Reports: NSObject {
         if let aPath = aPath {
             NSWorkspace.shared.openDocument(atPath: aPath, applicationIdentifiers: ["org.libreoffice.script", "org.openoffice.script"], fallbackToDefault: true)
         }
-        Thread.sleep(forTimeInterval: 1)
-
-        // end
         return true
     }
 

@@ -127,6 +127,9 @@ public final class DCMTKStoreSCU: NSObject, @unchecked Sendable {
     private let filesToSend: [String]
     private let numberOfFiles: Int
     private var numberSent = 0 { didSet { _numberSent = Int32(truncatingIfNeeded: numberSent) } }
+    /// Whether the node opened an association for the files: false when it
+    /// could not be reached or refused it, and no file was tried.
+    var openedAssociation = false
     private var numberErrors = 0 { didSet { _numberErrors = Int32(truncatingIfNeeded: numberErrors) } }
     /// Readable by key, as the Objective-C++ ivar was: the native send
     /// diagnostics attribute each reported path to its own send through it.
@@ -171,11 +174,10 @@ public final class DCMTKStoreSCU: NSObject, @unchecked Sendable {
     var _shouldAbort = false
 
     /// The send setting that matches the listener's preferred syntax for
-    /// incoming images, an E_TransferSyntax value.
+    /// incoming images, as the preferences store it (`ListenerPreferredSyntax`).
     @objc(sendSyntaxForListenerSyntax:)
     public static func sendSyntax(forListenerSyntax listenerSyntax: Int32) -> Int32 {
-        let uid = IsiXDCMTKTransferSyntax(dcmtkValue: Int(listenerSyntax)).uid
-        return Int32(StoreSendSyntax.setting(forListenerTransferSyntax: uid))
+        Int32(StoreSendSyntax.setting(forListenerTransferSyntax: ListenerPreferredSyntax.transferSyntax(code: Int(listenerSyntax))))
     }
 
     @objc(initWithCallingAET:calledAET:hostname:port:filesToSend:transferSyntax:compression:extraParameters:)
@@ -361,14 +363,22 @@ public final class DCMTKStoreSCU: NSObject, @unchecked Sendable {
                            operation: Operation?) throws {
         // Every selected path is reported on; the readable storage objects
         // among them decide the presentation contexts.
-        let classes = filesToSend.compactMap { IsiXDCMTKStoreFile.storageSOPClassOfFile(atPath: $0) }
-        let association = try link.open(classes: classes, network: network)
+        var classes: [String] = [], videos: [StoragePresentationPlan.Video] = []
+        for path in filesToSend {
+            var syntax: NSString?
+            guard let sopClass = IsiXDCMTKStoreFile.storageSOPClassOfFile(atPath: path, transferSyntax: &syntax) else { continue }
+            classes.append(sopClass)
+            if let syntax = syntax as String?, TransferSyntaxUID.isVideo(syntax) {
+                videos.append(StoragePresentationPlan.Video(sopClass: sopClass, transferSyntax: syntax))
+            }
+        }
+        let association = try link.open(classes: classes, videos: videos, network: network)
 
         let sender = StoreFileSender(association: association, report: report, network: network, temporaryFiles: temporaryFiles)
         var condition: (any Error)?
         var associationLost = false
         for path in filesToSend {
-            condition = try sender.send(path)
+            condition = sender.send(path)
             if condition == nil {
                 numberSent += 1
             } else {
@@ -429,21 +439,56 @@ public final class DCMTKStoreSCU: NSObject, @unchecked Sendable {
     }
 }
 
-/// The folder the converted copies of one send are written to, made in the
-/// database's temporary folder for the first file and removed when the send
-/// ends; each copy has a name of its own.
+/// The folder the converted copies of one send are written to, made for the
+/// first copy and removed when the send ends; each copy has a name of its own.
+/// A send that converts nothing makes none.
 final class StoreTemporaryFiles {
+    /// Where the folder may be made, in order of preference.
+    private let parents: () -> [String]
     private var folder: String?
     private var seed: UInt = 0
 
-    /// The path of the next copy; nil when it would be too long for DCMTK.
-    func nextPath() -> String? {
-        if folder == nil {
-            folder = FileManager.default.tmpDirectoryPath(inDir: BrowserDatabaseSource.process.activeLocalDatabase?.tempDirPath())
+    /// The database's temporary folder, next to the files it is sending, and
+    /// the user's, for a database that cannot be written: its disk full, read
+    /// only or gone, or no database at all.
+    init(parents: @escaping () -> [String] = {
+        [BrowserDatabaseSource.process.activeLocalDatabase?.tempDirPath(), NSTemporaryDirectory()].compactMap { $0 }
+    }) {
+        self.parents = parents
+    }
+
+    /// The path of the next copy. Throws what the file system said of the last
+    /// place tried when no folder could be made; the next copy tries again.
+    func nextPath() throws -> String {
+        let folder = try self.folder ?? makeFolder()
+        self.folder = folder
+        defer { seed += 1 }
+        return "\(folder)/\(seed).dcm"
+    }
+
+    private func makeFolder() throws -> String {
+        let files = FileManager.default
+        var failure: any Error = CocoaError(.fileNoSuchFile)
+        for parent in parents() {
+            let path = (parent as NSString).appendingPathComponent("send-" + UUID().uuidString)
+            do {
+                try files.createDirectory(atPath: parent, withIntermediateDirectories: true)
+                // The copies are the patient's: for this user only.
+                try files.createDirectory(atPath: path, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                return path
+            } catch {
+                failure = error
+            }
         }
-        let path = "\(folder ?? "(null)")/\(seed).dcm"
-        seed += 1
-        return strlen((path as NSString).fileSystemRepresentation) >= 4096 ? nil : path
+        throw failure
+    }
+
+    /// Why there was no folder, as the report and the log write it: the
+    /// system's word for it ("No space left on device"), without the path.
+    static func reason(of error: any Error) -> String {
+        let error = error as NSError
+        let cause = error.userInfo[NSUnderlyingErrorKey] as? NSError ?? error
+        return cause.domain == NSPOSIXErrorDomain ? String(cString: strerror(Int32(cause.code))) : "\(cause.domain) \(cause.code)"
     }
 
     func remove() {

@@ -167,12 +167,118 @@ import Testing
             #expect(back.count == entries.count)
             for (one, other) in zip(back, entries) {
                 #expect(one.name == other.name && one.windowPosition == other.windowPosition && one.screenIndex == other.screenIndex)
-                #expect(one.windowLevel.bitPattern == other.windowLevel.bitPattern && one.scale.bitPattern == other.scale.bitPattern)
+                #expect(one.windowLevel?.bitPattern == other.windowLevel?.bitPattern && one.scale?.bitPattern == other.scale?.bitPattern)
                 #expect(one.x == other.x && one.y == other.y && one.xFlipped == other.xFlipped && one.yFlipped == other.yFlipped)
                 #expect(one.seriesDICOMUID == other.seriesDICOMUID && one.syncSettings == other.syncSettings && one.date == other.date)
                 #expect(one.propagateSettings == other.propagateSettings && one.lastWindowsTilingRowsColumns == other.lastWindowsTilingRowsColumns)
             }
         }
+    }
+
+    @Test func savedFrameFollowsTheInstanceAcrossPhasesAndReordering() throws {
+        typealias Reference = ViewerWorkspaceEntry.ImageReference
+        struct Image {
+            let ref: Reference
+            let marker: UInt16
+            init(_ sop: String, _ frame: Int, _ marker: UInt16, store: String = "a", series: String = "1.2.3") {
+                ref = Reference(storeID: store, seriesUID: series, sopInstanceUID: sop, frame: frame)!
+                self.marker = marker
+            }
+        }
+        let a = Image("1.2.1", 0, 11), b = Image("1.2.2", 0, 21), c = Image("1.2.2", 1, 22)
+        let earlier = Image("1.2.0", 0, 10)
+        var generator = Generator(state: 9)
+        var (entry, _) = Self.randomCase(&generator)
+        entry.index = 2
+        entry.imageReference = c.ref
+        entry.xFlipped = true
+        entry.yFlipped = false
+        entry.scale = 1.75
+        let data = try ViewerWorkspaceEntry.propertyList([entry.withoutLayout])
+        let decoded = try #require(ViewerWorkspaceEntry.entries(from: data).first)
+        #expect(decoded.imageReference == c.ref)
+        #expect(decoded.xFlipped == true && decoded.yFlipped == false && decoded.scale == 1.75)
+        let state = try #require((PropertyListSerialization.propertyList(from: data, format: nil) as? [[String: Any]])?.first)
+        for (phases, time, index) in [([[earlier, a, b, c]], 0, 3), ([[b, c]], 0, 1), ([[c, b, a]], 0, 0),
+                                      ([[a, b], [earlier, c]], 1, 1), ([[c], [b]], 0, 0)] {
+            let selected = ViewerWorkspaceEntry.selection(in: state, phases: phases, reference: { $0.ref })
+            #expect(selected == .image(phase: time, index: index))
+            if case let .image(t, i) = selected { #expect(phases[t][i].marker == 22) }
+        }
+        for list in [[earlier, a, b], [c, c], [Image("1.2.2", 1, 99, store: "b")],
+                     [Image("1.2.2", 1, 99, series: "1.2.4")]] {
+            #expect(ViewerWorkspaceEntry.selection(in: state, phases: [list], reference: { $0.ref }) == .unavailable)
+        }
+        for bad in ["", true, -1, 1.5, "1"] as [Any] {
+            var corrupt = state
+            var reference = try #require(state["imageReference"] as? [String: Any])
+            reference["frame"] = bad
+            corrupt["imageReference"] = reference
+            #expect(ViewerWorkspaceEntry.selection(in: corrupt, phases: [[a, b, c]], reference: { $0.ref }) == .unavailable)
+        }
+        #expect(ViewerWorkspaceEntry.selection(in: ["index": 2], phases: [[a, b, c]], reference: { $0.ref }) == .legacy)
+    }
+
+    @Test func aLayoutThatCameWithItsStudyNamesTheImagesOfThisDatabase() {
+        typealias Reference = ViewerWorkspaceEntry.ImageReference
+        func viewer(_ study: String, _ store: String?) -> [String: Any] {
+            var viewer: [String: Any] = ["studyInstanceUID": study, "scale": 1.75, "wl": 40, "xFlipped": true]
+            if let store { viewer["imageReference"] = ["storeID": store, "seriesUID": "1.2.3", "sopInstanceUID": "1.2.2", "frame": 1] as [String: Any] }
+            return viewer
+        }
+        let images = [Reference(storeID: "here", seriesUID: "1.2.3", sopInstanceUID: "1.2.1", frame: 1)!,
+                      Reference(storeID: "here", seriesUID: "1.2.3", sopInstanceUID: "1.2.2", frame: 1)!]
+        func select(_ viewer: [String: Any]) -> ViewerWorkspaceEntry.Selection {
+            ViewerWorkspaceEntry.selection(in: viewer, phases: [images], reference: { $0 })
+        }
+        func stores(_ viewers: [[String: Any]]) -> [String?] {
+            viewers.map { ($0["imageReference"] as? [String: Any])?["storeID"] as? String }
+        }
+        // The study and its prior, written in another database.
+        let brought = [viewer("S", "there"), viewer("P", "there"), viewer("P", "third"), viewer("S", nil)]
+        #expect(select(brought[0]) == .unavailable)
+        let adopted = ViewerWorkspaceEntry.adopting(brought, study: "S", storeID: "here")
+        #expect(stores(adopted) == ["here", "here", "third", nil])
+        #expect(select(adopted[0]) == .image(phase: 0, index: 1))
+        #expect(select(adopted[2]) == .unavailable)
+        #expect(adopted[0]["scale"] as? Double == 1.75 && adopted[0]["wl"] as? Int == 40 && adopted[0]["xFlipped"] as? Bool == true)
+        // A layout saved here keeps the reference to an image of another database.
+        let own = [viewer("S", "here"), viewer("P", "there")]
+        #expect(stores(ViewerWorkspaceEntry.adopting(own, study: "S", storeID: "here")) == ["here", "there"])
+        for (study, store) in [(nil, "here"), ("S", nil), ("S", ""), ("X", "here")] as [(String?, String?)] {
+            #expect(stores(ViewerWorkspaceEntry.adopting(brought, study: study, storeID: store)) == stores(brought))
+        }
+    }
+
+    @Test func aDerivedSeriesDoesNotStandForItsFiles() throws {
+        typealias Viewer = (derived: Bool, series: Set<String>)
+        func kept(_ viewers: Viewer...) -> [ViewerWindowsState.Kept] { ViewerWindowsState.kept(viewers) }
+        // The series and its mask, in either order; a map of a 4D viewer's first series.
+        #expect(kept((false, ["ct"]), (true, ["ct"])) == [.whole, .nothing])
+        #expect(kept((true, ["ct"]), (false, ["ct"])) == [.nothing, .whole])
+        #expect(kept((false, ["t1", "t2"]), (true, ["t1"])) == [.whole, .nothing])
+        // Alone with its series: beside another one, and two of the same.
+        #expect(kept((true, ["ct"]), (false, ["mr"])) == [.seriesOnly, .whole])
+        #expect(kept((true, ["ct"]), (true, ["ct"]), (false, ["mr"])) == [.seriesOnly, .nothing, .whole])
+        // Nothing derived: the same series twice stays twice.
+        #expect(kept((false, ["ct"]), (false, ["ct"]), (false, ["mr"])) == [.whole, .whole, .whole])
+        #expect(kept() == [])
+
+        var g = Generator(state: 3477)
+        let (shown, _) = Self.randomCase(&g)
+        var saved = shown
+        saved.imageReference = .init(storeID: "a", seriesUID: "1.2.3", sopInstanceUID: "1.2.1", frame: 0)
+        saved.syncRelativeDiff = 2
+        let data = try ViewerWorkspaceEntry.propertyList([saved, saved.withoutPresentation])
+        let entries = try #require(PropertyListSerialization.propertyList(from: data, format: nil) as? [[String: Any]])
+        let gone = Set(["index", "imageReference", "wl", "ww", "scale", "x", "y", "rotation", "xFlipped", "yFlipped", "syncRelativeDiff"])
+        #expect(Set(entries[0].keys).subtracting(entries[1].keys) == gone && gone.isSuperset(of: Set(entries[0].keys).symmetricDifference(entries[1].keys)))
+        #expect(entries[1]["window position"] as? String == shown.windowPosition && entries[1]["rows"] as? Int == shown.rows)
+        #expect(entries.map(ViewerWorkspaceEntry.hasPresentation) == [true, false])
+        #expect(entries.map(ViewerWorkspaceEntry.isExplicit) == [true, true])
+        #expect(!ViewerWorkspaceEntry.isExplicit(["index": 2, "scale": 1.0]))
+        #expect(ViewerWorkspaceEntry.selection(in: entries[1], phases: [[0]], reference: { _ in nil }) == .legacy)
+        #expect(try ViewerWorkspaceEntry.entries(from: data)[1].scale == nil)
     }
 
     @Test func theStoredPreferenceKeepsItsKind() {

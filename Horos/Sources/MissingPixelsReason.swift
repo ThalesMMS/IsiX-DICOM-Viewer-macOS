@@ -10,7 +10,7 @@
 //  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
-import Foundation
+import AppKit
 
 /// Why a frame has no picture in it.
 ///
@@ -47,6 +47,49 @@ public final class MissingPixelsReason: NSObject {
     /// The frame could not be loaded, for a reason nothing further up named.
     @objc public static func reasonForUnreadableFrame() -> String {
         return NSLocalizedString("This image could not be read",
+                                 comment: "shown over an empty frame")
+    }
+
+    /// The page of a structured report could not be made from the file.
+    public static func reasonForUnreadableReport() -> String {
+        return NSLocalizedString("This structured report could not be shown",
+                                 comment: "shown over an empty frame")
+    }
+
+    /// Pixels of one bit are drawn when they are grey and native: a compressed
+    /// frame, or one of several samples, would be drawn as noise.
+    public static func reasonForOneBitPixels() -> String {
+        return NSLocalizedString("Compressed or color 1-bit images are not shown",
+                                 comment: "shown over an empty frame")
+    }
+
+    /// A black picture with `sentence` in the middle of it, for a movie, which
+    /// has no text over its frames. Nil when it has no size.
+    public static func picture(saying sentence: String, width: Int, height: Int) -> NSImage? {
+        guard width > 0, height > 0,
+              let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8, samplesPerPixel: 1,
+                                            hasAlpha: false, isPlanar: false, colorSpaceName: .calibratedWhite, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+        let bounds = NSRect(x: 0, y: 0, width: width, height: height)
+        let centred = NSMutableParagraphStyle()
+        centred.alignment = .center
+        let text = NSAttributedString(string: sentence, attributes: [.foregroundColor: NSColor.white, .paragraphStyle: centred])
+        let lines = text.boundingRect(with: bounds.size, options: .usesLineFragmentOrigin).height
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        NSColor.black.setFill()
+        bounds.fill()
+        text.draw(with: bounds.insetBy(dx: 0, dy: max(0, (bounds.height - lines) / 2)), options: .usesLineFragmentOrigin)
+        NSGraphicsContext.restoreGraphicsState()
+        let picture = NSImage(size: bounds.size)
+        picture.addRepresentation(bitmap)
+        return picture
+    }
+
+    /// The image is of a shared database, whose server did not give its file.
+    /// It may give it later: nothing is wrong with the image.
+    @objc public static func reasonForSharedFileNotDownloaded() -> String {
+        return NSLocalizedString("This image was not downloaded from the shared database",
                                  comment: "shown over an empty frame")
     }
 

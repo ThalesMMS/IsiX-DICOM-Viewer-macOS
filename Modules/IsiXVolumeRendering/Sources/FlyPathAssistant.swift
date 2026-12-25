@@ -79,8 +79,9 @@ import Foundation
 /// The arithmetic is the Objective-C++ class's, rounding included: clang
 /// fused each multiplication into the addition or subtraction that used it
 /// (one rounding, as `fma`), and the same sums are written here with
-/// `addingProduct`. Seven things differ, where the class put the path up to
-/// a voxel off the lumen's axis or short of its end: the lumen is sampled at
+/// `addingProduct`. Eight things differ, where the class put the path off the
+/// lumen's axis or short of its end: the distance transform covers the voxels
+/// on the volume's faces too, the lumen is sampled at
 /// the centres of the resampled voxels, a centerline runs through their
 /// centres from the first point given to the second, the two searches of a
 /// centerline meet on voxels both have settled, the thinning keeps the
@@ -195,24 +196,38 @@ public final class FlyPathAssistant: @unchecked Sendable {
     }
 
     /// Allocates the distance map for voxels of `vsize` millimetres; 1
-    /// (`noEnoughMemory`) when it cannot.
+    /// (`noEnoughMemory`) when it cannot. A size that is not a positive number,
+    /// or so small that the map has more voxels than its 32-bit indices count,
+    /// is refused with the same code and leaves the map in use as it was: the
+    /// count used to be cut to 32 bits, and past 2^32 voxels a small map was
+    /// allocated and written by its real dimensions.
     @discardableResult
     public func setResampleVoxelSize(_ vsize: Float) -> Int32 {
+        guard vsize.isFinite, vsize > 0 else { return Self.noEnoughMemory }
+        let width = Self.resampledCount(inputWidth, spacing: inputSpacing.x, voxelSize: vsize)
+        let height = Self.resampledCount(inputHeight, spacing: inputSpacing.y, voxelSize: vsize)
+        let depth = Self.resampledCount(inputDepth, spacing: inputSpacing.z, voxelSize: vsize)
+        let image = width.multipliedReportingOverflow(by: height)
+        let volume = image.partialValue.multipliedReportingOverflow(by: depth)
+        guard min(width, height, depth) >= 0, !image.overflow, !volume.overflow,
+              max(image.partialValue, volume.partialValue) <= Int(Int32.max) else {
+            NSLog("the distance map would have too many voxels")
+            return Self.noEnoughMemory
+        }
+
         resampleVoxelSize = vsize
         free(distmap)
         distmap = nil
-        distmapWidth = Self.resampledCount(inputWidth, spacing: inputSpacing.x, voxelSize: vsize)
-        distmapHeight = Self.resampledCount(inputHeight, spacing: inputSpacing.y, voxelSize: vsize)
-        distmapDepth = Self.resampledCount(inputDepth, spacing: inputSpacing.z, voxelSize: vsize)
-
+        distmapWidth = width
+        distmapHeight = height
+        distmapDepth = depth
         resampleScale = SIMD3(Float(distmapWidth) / Float(inputWidth),
                               Float(distmapHeight) / Float(inputHeight),
                               Float(distmapDepth) / Float(inputDepth))
 
-        distmapImageSize = Int(Int32(truncatingIfNeeded: distmapWidth &* distmapHeight))
-        distmapVolumeSize = Int(Int32(truncatingIfNeeded: distmapWidth &* distmapHeight &* distmapDepth))
-        guard distmapVolumeSize >= 0,
-              let map = malloc(max(distmapVolumeSize, 0) * MemoryLayout<Float>.size)?.assumingMemoryBound(to: Float.self) else {
+        distmapImageSize = image.partialValue
+        distmapVolumeSize = volume.partialValue
+        guard let map = malloc(distmapVolumeSize * MemoryLayout<Float>.size)?.assumingMemoryBound(to: Float.self) else {
             NSLog("no enough memory for distance map")
             return Self.noEnoughMemory
         }
@@ -356,7 +371,11 @@ public final class FlyPathAssistant: @unchecked Sendable {
     /// passes over blocks of 32 slices, in parallel, until a forward pass
     /// changes nothing. The blocks share their border slices without a lock,
     /// as they did: the passes repeat until nothing changes, and every order
-    /// of the updates ends at the same distances.
+    /// of the updates ends at the same distances. The voxels on the volume's
+    /// faces are measured as the others, from the neighbours they have: what
+    /// lies outside is neither lumen nor wall. The former passes left them at
+    /// `farAway`, and a lumen's point on the first slice had a radius of
+    /// 3.4e38, which thinned the whole path to its two ends.
     public func distanceTransform() {
         guard let distmap else { return }
         thresholdImage()
@@ -402,26 +421,46 @@ public final class FlyPathAssistant: @unchecked Sendable {
         }
     }
 
+    /// The distance of a voxel on a face of the volume, `current` so far, from
+    /// the neighbours it has.
+    private static func faceDistance(_ map: UnsafeMutablePointer<Float>, _ current: Float, x: Int, y: Int, z: Int,
+                                     width w: Int, height h: Int, depth d: Int, imageSize: Int) -> Float {
+        var nearest = current
+        for nz in max(z - 1, 0)...min(z + 1, d - 1) {
+            for ny in max(y - 1, 0)...min(y + 1, h - 1) {
+                for nx in max(x - 1, 0)...min(x + 1, w - 1) {
+                    nearest = min(nearest, map[nz * imageSize + ny * w + nx] + chamferStep(nx - x, ny - y, nz - z))
+                }
+            }
+        }
+        return nearest
+    }
+
     /// One block of the forward pass; the number of updates it made. The
     /// voxel is written after each of its neighbours' slices once it changed,
     /// as the former loop did.
     private static func forwardPass(_ map: UnsafeMutablePointer<Float>, block: Int, width w: Int, height h: Int,
                                     depth d: Int, imageSize: Int) -> Int {
-        var starti = block * slicesPerBlock
-        var endi = starti + slicesPerBlock
-        if starti == 0 { starti = 1 }
-        if endi >= d - 1 { endi = d - 1 }
+        let starti = block * slicesPerBlock
+        let endi = min(starti + slicesPerBlock, d)
         var changes = 0
         var z = starti
         while z < endi {
-            var y = 1
-            while y < h - 1 {
-                var x = 1
-                while x < w - 1 {
+            var y = 0
+            while y < h {
+                let rowOnFace = z == 0 || z == d - 1 || y == 0 || y == h - 1
+                var x = 0
+                while x < w {
                     let index = z * imageSize + y * w + x
                     var changed = false
                     var current = map[index]
-                    if current > 0 {
+                    if current > 0 && (rowOnFace || x == 0 || x == w - 1) {
+                        let nearest = faceDistance(map, current, x: x, y: y, z: z, width: w, height: h, depth: d, imageSize: imageSize)
+                        if nearest < current {
+                            map[index] = nearest
+                            changes += 1
+                        }
+                    } else if current > 0 {
                         for dz in -1...1 {
                             for dy in -1...1 {
                                 for dx in -1...1 {
@@ -450,20 +489,27 @@ public final class FlyPathAssistant: @unchecked Sendable {
     /// One block of the backward pass, from its last slice to its first.
     private static func backwardPass(_ map: UnsafeMutablePointer<Float>, block: Int, width w: Int, height h: Int,
                                      depth d: Int, imageSize: Int) -> Int {
+        // The block's slices and the first of the next one; the volume's first slice is the first block's.
         let starti = block * slicesPerBlock
-        var endi = starti + slicesPerBlock
-        if endi >= d - 1 { endi = d - 2 }
+        var z = min(starti + slicesPerBlock, d - 1)
+        let first = block == 0 ? 0 : starti + 1
         var changes = 0
-        var z = endi
-        while z > starti {
-            var y = h - 2
-            while y > 0 {
-                var x = w - 2
-                while x > 0 {
+        while z >= first {
+            var y = h - 1
+            while y >= 0 {
+                let rowOnFace = z == 0 || z == d - 1 || y == 0 || y == h - 1
+                var x = w - 1
+                while x >= 0 {
                     let index = z * imageSize + y * w + x
                     var changed = false
                     var current = map[index]
-                    if current > 0 {
+                    if current > 0 && (rowOnFace || x == 0 || x == w - 1) {
+                        let nearest = faceDistance(map, current, x: x, y: y, z: z, width: w, height: h, depth: d, imageSize: imageSize)
+                        if nearest < current {
+                            map[index] = nearest
+                            changes += 1
+                        }
+                    } else if current > 0 {
                         for dz in -1...1 {
                             for dy in -1...1 {
                                 for dx in -1...1 {
@@ -776,8 +822,11 @@ public final class FlyPathAssistant: @unchecked Sendable {
     public func averageRadius(at index: Int, on line: [SIMD3<Float>], range: Int) -> Float {
         var sum: Float = 0
         var counter = 0
-        for i in -range..<max(range, -range) where index + i >= 0 && index + i < line.count {
-            sum += radius(at: line[index + i])
+        // Only the points of the line are gone through: the callers divide by the
+        // step between them, and a step of 0 gives a range of two thousand million.
+        let reach = min(max(range, 0), Int(Int32.max))
+        for i in stride(from: max(index - reach, 0), to: min(index + reach, line.count), by: 1) {
+            sum += radius(at: line[i])
             counter += 1
         }
         return counter != 0 ? sum / Float(counter) : 0

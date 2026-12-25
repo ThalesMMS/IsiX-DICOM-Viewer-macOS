@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-"""The endoscopy's 2D WL/WW item and the Path Assistant's retry.
+"""The endoscopy's 2D WL/WW item and synchronous Path Assistant.
 
 1. The toolbar item of the MPR (2D) WL/WW view set usesItemFromMenu on the 3D
    popup, the VR controller's, and never on its own, wlww2DPopup. Each item
    now has the title of its own popup shown (PresetPullDownTitle.show(on:),
    which tells the cell what to draw: the menu's item, or the name cut in the
    middle when it does not fit).
-2. -pathAssistantSetPointB:, when the distance transform had not finished,
-   asked the assistant again for up to ten seconds; a path it found then
-   (err == 0) was neither drawn in the MPR views nor looked at by the camera.
-   The retry now comes first, and what it finds goes through the same
-   handling as a path found at once.
+2. A path found by the solver is drawn and followed. Failure to build the
+   distance map must leave the camera alone without sleeping on the main thread.
 
 `<git revision>` as an optional argument reads the sources from that revision:
 that is the negative control.
@@ -66,33 +63,34 @@ if 'vrController?.wlwwPopup()' in item_2d:
 if 'PresetPullDownTitle.show(on: vrController?.wlwwPopup())' not in item_3d:
     failures.append('the WLWW3D item no longer has the title of the 3D popup shown')
 
-# 2. The retry of -pathAssistantSetPointB:.
+# 2. Both path commands wait only for the synchronous calculation itself.
 point_b = block(viewer, 'public dynamic func pathAssistantSetPointB(_ sender: Any!) {')
 if not point_b:
     failures.append('-pathAssistantSetPointB: is missing')
-retry = block(point_b, 'if err == ERROR_DISTTRANSNOTFINISH {')
+forward = block(viewer, 'public dynamic func flyThruAssistantGoForward(_ note: Notification?)')
+for command, solver in [(point_b, 'createCenterline('), (forward, 'caculateNextPosition(')]:
+    if command.count(solver) != 1 or 'sleep(' in command:
+        failures.append('the synchronous path solver must run once per command')
+    failure = block(command, 'if err == ERROR_DISTTRANSNOTFINISH {')
+    if 'Path Assistant failed to initialize!' not in failure or 'return' not in failure:
+        failures.append('missing distance map must report failure and return')
 success = block(point_b, 'if err == 0 {')
-if not retry or not success:
-    failures.append('the retry or the handling of a path found is missing')
+if not success:
+    failures.append('missing successful path handling')
 else:
-    if 'createCenterline' not in retry or 'while i < 5' not in retry:
-        failures.append('the retry no longer asks the assistant again')
-    if point_b.find('if err == ERROR_DISTTRANSNOTFINISH {') > point_b.find('if err == 0 {'):
-        failures.append('a path the retry finds does not reach the handling of a path found')
-    if 'if err == 0' in retry:
-        failures.append('the retry handles a path found apart from a path found at once')
     for needed, what in [('self.updateCenterlineInMPRViews()', 'draw the path in the MPR views'),
-                         ('self.setCameraPosition(cpos, focalPoint: fpos)', 'move the camera to the path'),
-                         ('flyAssistantPositionIndex = 0', 'start the fly-through at the path')]:
+                         ('self.setCameraPosition(cpos, focalPoint: fpos)', 'move the camera to the path')]:
         if needed not in success:
             failures.append(f'a path found does not {what}')
-    for message in ('Path Assistant can not find a path from current location.', 'Path Assistant failed to initialize!'):
-        if message not in retry:
-            failures.append(f'the retry lost the alert «{message}»')
+    # Before the search, whatever it answers.
+    if not -1 < point_b.find('centerline?.removeAllObjects()') < point_b.find('flyAssistantPositionIndex = 0') < point_b.find('createCenterline('):
+        failures.append('a search does not start the fly-through at its path')
+    if 'Path Assistant can not find a path from A to B.' not in point_b:
+        failures.append('missing alert when no path is found')
 
 if failures:
     for failure in failures:
         print('FAIL:', failure, file=sys.stderr)
     sys.exit(1)
 
-print('PASS: the 2D WL/WW item sets its own popup, and a path found on retry is drawn and looked at')
+print('PASS: the 2D WL/WW item sets its own popup and the path commands do not sleep')

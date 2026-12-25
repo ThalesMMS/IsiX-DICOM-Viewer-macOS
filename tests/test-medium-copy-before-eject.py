@@ -89,7 +89,7 @@ for pane in root.glob('Preference Panes/OSIGeneralPreferencePane/*.lproj/'
 # --- the wait -----------------------------------------------------------------
 # The copy runs on the scan's thread: what follows it runs when it has ended,
 # and no thread can be left to wait for, or given up on.
-at = code.find('let copy = copying(paths)')
+at = code.find('let copy = copying(paths')
 if at < 0:
     failures.append('the copy is no longer waited for where it is started')
 else:
@@ -106,8 +106,15 @@ else:
         condition = code[eject - 200:eject + 300]
         if 'copyStopped: copy.stopped' not in condition or 'MediaScanRules.ejectsAfterCopy(' not in condition:
             failures.append('a cancelled copy would still eject the medium')
-    if 'isVolume && ejectPreference && !copyStopped' not in rules:
-        failures.append('the rule of the eject no longer looks at the copy having ended')
+    if 'isVolume && ejectPreference && !copyStopped && lostFiles == 0' not in rules:
+        failures.append('the rule of the eject no longer looks at the copy having ended with every file')
+    # A medium with a damaged file, or one whose copy lost some, stays for
+    # another try; so does one with such a file in an archive.
+    lost = re.sub(r'//[^\n]*', '', (root / 'Horos/Sources/MediaImportJob.swift').read_text(encoding='utf-8'))
+    if ('lostFiles: losses.files' not in condition or 'losses.files += damaged.count' not in code
+            or 'losses.files += copy.lostFiles' not in code or 'questions: self.questions, losses: self.losses)' not in code
+            or 'lostFiles: failedCopies + damaged.count' not in lost):
+        failures.append('a medium is ejected with files that were damaged or not copied')
 
 # --- reading past the index ---------------------------------------------------
 if 'DatabasePreferences.scanDiskBeyondDICOMDIR' not in code:
@@ -124,6 +131,10 @@ else:
     if 'indexedPaths' not in code:
         failures.append('the files the index already named are not skipped, so they would be '
                         'read twice')
+    # Asked for each file of the medium, of a set and never of the list the
+    # loop itself fills: that takes a time growing with the square of the files.
+    if 'if scannedAnyway.contains(path) { continue }' not in code or 'dicomFilePaths.contains(' in code:
+        failures.append('each file of the medium is looked for among all those found before it')
 
 if 'ScanDiskBeyondDICOMDIR' not in defaults:
     failures.append('the preference is not registered, so it has no documented default')

@@ -570,12 +570,20 @@ private struct ConvolvedSlices: @unchecked Sendable {
         }
     }
 
-    /// Deletes the stored filter `name` and tells the menus.
+    /// Deletes the stored filter `name` and tells the menus. Every viewer
+    /// that has it applied goes to "No Filter", as one with a deleted colour
+    /// table goes to "No CLUT": its image would stay filtered under a name no
+    /// menu lists, which the filter editor could not apply again on Cancel.
     func deleteFilter(_ name: String, in viewer: ViewerController) {
         var filters = convolutionFilters
         filters.set(nil, named: name)
         filters.write(to: preferences)
 
+        let displayed = (ViewerController.getDisplayed2DViewers() ?? []).compactMap { $0 as? ViewerController }
+        // The first may be displayed too: it has no filter by its second turn.
+        for shown in [viewer] + displayed where viewerIsEqualToString(shown.horos_curConvMenu, name) {
+            shown.applyConvString(NSLocalizedString("No Filter", comment: ""))
+        }
         menus.announce(.OsirixUpdateConvolutionMenu, current: viewer.horos_curConvMenu, presetsChanged: true)
     }
 
@@ -609,17 +617,32 @@ private struct ConvolvedSlices: @unchecked Sendable {
     }
 
     /// The weights of the editor for a filter of `size`, in the order of the
-    /// stored matrix.
+    /// stored matrix; 0 for an empty cell and, in what is shown while it is
+    /// typed, for one that is not a number yet.
     func editorWeights(size: Int, in viewer: ViewerController) -> [Float] {
         ConvolutionKernelBook.readingOrder(size: size).map {
-            viewer.horos_convMatrix?.cell(atRow: $0.row, column: $0.column)?.floatValue ?? 0
+            TypedNumber.value(in: viewer.horos_convMatrix?.cell(atRow: $0.row, column: $0.column), empty: 0) ?? 0
         }
+    }
+
+    /// The normalization of the editor, 0 while it is empty or not a number.
+    private func editorNormalization(in viewer: ViewerController) -> Float {
+        TypedNumber.value(in: viewer.horos_matrixNorm, empty: 0) ?? 0
+    }
+
+    /// Whether every weight of the editor, and the normalization unless it is
+    /// to be written, is a number; said when one is not.
+    private func editorHoldsNumbers(withNormalization: Bool, in viewer: ViewerController) -> Bool {
+        let cells = (0..<25).map { viewer.horos_convMatrix?.cell(withTag: $0) }
+        return cells.allSatisfy { TypedNumber.accepted(in: $0, empty: 0) != nil }
+            && (!withNormalization || TypedNumber.accepted(in: viewer.horos_matrixNorm, empty: 0) != nil)
     }
 
     /// The "Sum" button: the normalization becomes the sum of the 25 cells.
     func sumEditorWeights(in viewer: ViewerController) {
-        let texts = (0..<25).map { viewer.horos_convMatrix?.cell(withTag: $0)?.stringValue ?? "" }
-        viewer.horos_matrixNorm?.floatValue = ConvolutionKernelBook.sum(of: texts)
+        guard editorHoldsNumbers(withNormalization: false, in: viewer) else { return }
+        let weights = (0..<25).map { TypedNumber.value(in: viewer.horos_convMatrix?.cell(withTag: $0), empty: 0) ?? 0 }
+        viewer.horos_matrixNorm?.floatValue = ConvolutionKernelBook.sum(of: weights)
 
         viewer.convMatrixAction(viewer)
     }
@@ -631,7 +654,7 @@ private struct ConvolvedSlices: @unchecked Sendable {
         var weights = ConvolutionKernelBook.Kernel(size: size, normalization: 0, weights: Array(read.prefix(max(0, size &* size)))).weights
 
         weights.withUnsafeMutableBufferPointer {
-            viewer.setConv($0.baseAddress, Int16(truncatingIfNeeded: size), viewer.horos_matrixNorm?.floatValue ?? 0)
+            viewer.setConv($0.baseAddress, Int16(truncatingIfNeeded: size), editorNormalization(in: viewer))
         }
         if let imageView = viewer.horos_imageView { imageView.setIndex(imageView.curImage) }
     }
@@ -649,9 +672,13 @@ private struct ConvolvedSlices: @unchecked Sendable {
     }
 
     /// The end of the filter editor: OK (a non-zero tag) stores its filter
-    /// under its name; either way the current filter is applied again.
+    /// under its name; either way the current filter is applied again. With a
+    /// weight that is not a number, OK leaves the editor open.
     func endFilterEditor(_ sender: Any?, in viewer: ViewerController) {
         NSLog("endConv")
+
+        let tag = ViewerSender.tag(sender)
+        if tag != 0 && !editorHoldsNumbers(withNormalization: true, in: viewer) { return }
 
         for column in 0..<ConvolutionKernelBook.gridSide {
             for row in 0..<ConvolutionKernelBook.gridSide {
@@ -659,11 +686,10 @@ private struct ConvolvedSlices: @unchecked Sendable {
             }
         }
 
-        let tag = ViewerSender.tag(sender)
         if tag != 0 {
             let size = viewer.horos_sizeMatrix?.selectedCell()?.tag ?? 0
             let weights = (viewer.getMatrix(Int16(truncatingIfNeeded: size)) as? [NSNumber] ?? []).map(\.floatValue)
-            let kernel = ConvolutionKernelBook.Kernel(size: size, normalization: viewer.horos_matrixNorm?.floatValue ?? 0, weights: weights)
+            let kernel = ConvolutionKernelBook.Kernel(size: size, normalization: editorNormalization(in: viewer), weights: weights)
             if let name = viewer.horos_matrixName?.stringValue, let stored = PropertyListValue(kernel.storedForm),
                let preset = ConvolutionPreset(propertyList: stored) {
                 var filters = convolutionFilters
@@ -696,28 +722,38 @@ private struct ConvolvedSlices: @unchecked Sendable {
         let convolution = SeriesConvolution()
         let slices = ConvolvedSlices(frames: (0..<viewer.horos_movieCount).map { viewer.horos_pixArray($0) })
 
-        // Each slice through its own filter, the slices of every frame shared
-        // out by their index in the first frame.
-        convolution.perform(over: slices.frames.first?.count ?? 0) { share in
+        // Partition the longest frame once, then intersect each disjoint
+        // share with the slices actually present at each time point.
+        let depth = slices.frames.map(\.count).max() ?? 0
+        convolution.perform(over: depth) { share in
             for frame in slices.frames {
-                for index in share where index < frame.count {
+                for index in share.clamped(to: frame.indices) {
                     frame[index].applyConvolutionOnSourceImage()
                 }
             }
         }
 
         if viewer.isDataVolumicIn4D(true) {
-            for (x, frame) in slices.frames.enumerated() {
+            for (x, filtered) in slices.frames.enumerated() {
+                // The check may have left out an end slice of another matrix:
+                // the volume is that of the slices shown now, which are copies
+                // without the filter, and those filtered above have let go of
+                // their pixels.
+                let frame = viewer.horos_pixArray(x)
                 // A colour series has no pass across its slices. The edge is
                 // the first pixel as the slices' own filter left it.
-                guard let pix = frame.first, !pix.isRGB, let volume = viewer.horos_volumeData(at: x) as? NSData else { continue }
-                let weights = SeriesConvolution.kernel(weights: pix.kernel(), normalization: pix.normalization())
+                guard let filter = filtered.first, let pix = frame.first, !pix.isRGB,
+                      let volume = viewer.horos_volumeData(at: x) as? NSData else { continue }
+                let weights = SeriesConvolution.kernel(weights: filter.kernel(), normalization: filter.normalization())
                 convolution.finishGreyVolume(UnsafeMutablePointer(mutating: volume.bytes.assumingMemoryBound(to: Float.self)),
                                              width: pix.pwidth, height: pix.pheight, depth: frame.count,
-                                             kernel: weights, size: Int(pix.kernelsize()), edge: pix.fImage.pointee)
+                                             kernel: weights, size: Int(filter.kernelsize()), edge: pix.fImage.pointee)
             }
         }
 
+        // The across-slice pass can change the extrema again. Refresh them
+        // before the viewer redraws or any observer reads the edited volume.
+        viewer.recomputePixMinMax()
         viewer.applyConvString(NSLocalizedString("No Filter", comment: ""))
 
         NotificationCenter.default.post(name: .OsirixUpdateVolumeData, object: viewer.horos_pixList(at: Int(viewer.horos_curMovieIndex)), userInfo: nil)

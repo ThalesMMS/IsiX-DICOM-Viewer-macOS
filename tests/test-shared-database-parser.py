@@ -24,6 +24,8 @@ by a recorder - and talks to it over loopback:
     without answering anything for a path outside the database, with `..`, or of
     another shape, even after valid ones; SETVA writes only the keys the client
     sets, typed, and clearing reportURL deletes only a report of the database;
+    SETVA, ADDAL and REMAL close without changing or saving anything when they
+    name an object the index does not have;
     DBSIZ answers an index of 4 GiB or more with the value that says so.
 
     python3 tests/test-shared-database-parser.py                 # the built objects
@@ -40,6 +42,7 @@ import os
 import queue
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -265,6 +268,19 @@ try:
         check(closed and [r["object"] for r in relations] == ["x-coredata://probe/Study/s1", "x-coredata://probe/Study/s2"],
               f"{command}: closed={closed} events={events}")
 
+    # An object the index does not have: refused, with nothing saved, not even what the request names before it.
+    studies = '( "x-coredata://probe/Study/s1", "x-coredata://probe/Study/gone" )'
+    for label, request in {
+            "SETVA": b"SETVA\0" + text("x-coredata://probe/Study/gone") + text("v") + text("comment"),
+            "ADDAL study": b"ADDAL\0" + text('{ albumStudies = %s; albumUID = "x-coredata://probe/Album/a1"; }' % studies),
+            "REMAL study": b"REMAL\0" + text('{ albumStudies = %s; albumUID = "x-coredata://probe/Album/a1"; }' % studies),
+            "ADDAL album": b"ADDAL\0" + text('{ albumStudies = ( "x-coredata://probe/Study/s1" ); albumUID = "x-coredata://probe/Album/gone"; }'),
+            "REMAL album": b"REMAL\0" + text('{ albumStudies = ( "x-coredata://probe/Study/s1" ); albumUID = "x-coredata://probe/Album/gone"; }')}.items():
+        response, closed = open_server.exchange([request])
+        events = open_server.drain()
+        check(closed and response == b"" and not mutations(events) and not any(e["event"] == "save" for e in events),
+              f"{label} the index does not have: closed={closed} events={events}")
+
     # SENDD: three files, split inside the count, a size, the data and between files.
     files = [os.urandom(1024), os.urandom(70_000), os.urandom(300_000)]
     request = b"SENDD\0" + i32(len(files)) + b"".join(i32(len(f)) + f for f in files)
@@ -280,6 +296,19 @@ try:
     if added:
         uploaded = [Path(p).read_bytes() for p in added[0]["paths"]]
         check(uploaded == files, "SENDD: uploaded bytes differ")
+
+    uploads = open_server.scratch / "uploads"
+    before = set(uploads.iterdir())
+    open_server.exchange([request[:-1]], close_after_send=True)
+    check(not mutations(open_server.drain(0.5)) and set(uploads.iterdir()) == before,
+          "an interrupted upload left partial files or indexed them")
+    uploads.chmod(0o500)
+    try:
+        response, closed = open_server.exchange([b"SENDD\0" + i32(1) + i32(3) + b"abc"])
+        check(closed and not response and not mutations(open_server.drain()) and set(uploads.iterdir()) == before,
+              "a failed upload was listed")
+    finally:
+        uploads.chmod(0o700)
 
     # DICOM: fetch two files of the database by absolute path.
     data_folder = open_server.scratch / "DATABASE.noindex" / "10000"
@@ -419,9 +448,34 @@ try:
     check(closed and not mutations(open_server.drain()), "SETVA naming the reports folder's parent wrote something")
 
     index_file = open_server.scratch / "Database.sql"
+    # The recorder's last import is 1234.5 s after the reference date; a later save of the index says it changed.
+    for saved, expected in ((978307200, 1234.5), (978307200 + 5000, 5000.0)):
+        os.utime(index_file, (saved, saved))
+        response, closed = open_server.exchange([b"VERSI\0"])
+        check(closed and response == struct.pack(">d", expected), f"VERSI of an index saved at {saved} answered {response!r}")
     size = index_file.stat().st_size
     response, closed = open_server.exchange([b"DBSIZ\0"])
     check(closed and response == struct.pack(">I", size), f"DBSIZ answered {response!r} for {size} bytes")
+    writer = sqlite3.connect(index_file)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("CREATE TABLE growth(data BLOB)")
+    writer.execute("INSERT INTO growth VALUES(zeroblob(100000))")
+    writer.commit()
+    writer.execute("INSERT INTO growth VALUES(zeroblob(100000))")
+    copy = open_server.scratch / "snapshot.sql"
+    snapshot, closed = open_server.exchange([b"DATAB\0"])
+    check(closed and len(snapshot) == size, "request used a different snapshot from the announced size")
+    announced, _ = open_server.exchange([b"DBSIZ\0"])
+    writer.commit()
+    snapshot, _ = open_server.exchange([b"DATAB\0"])
+    check(len(snapshot) > size and announced == struct.pack(">I", len(snapshot)), "missing WAL pages")
+    copy.write_bytes(snapshot)
+    reader = sqlite3.connect(copy)
+    check(reader.execute("PRAGMA integrity_check").fetchone() == ("ok",) and
+          reader.execute("SELECT count(*) FROM growth").fetchone() == (1,), "snapshot is inconsistent")
+    reader.close()
+    writer.close()
+    size = index_file.stat().st_size
     try:
         with open(index_file, "r+b") as handle:
             handle.truncate(5 << 30)  # sparse

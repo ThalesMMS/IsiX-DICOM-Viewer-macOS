@@ -53,6 +53,26 @@ import Testing
         #expect(PluginBundleVersion.declared(byBundleAt: try bundle("B.osirixplugin", ["CFBundleShortVersionString": "2.1"])) == "2.1")
         #expect(PluginBundleVersion.declared(byBundleAt: try bundle("C.horosplugin", ["CFBundleName": "C"])) == nil)
         #expect(PluginBundleVersion.declared(byBundleAt: try bundle("D.horosplugin", nil)) == nil)
+        // The format says which key is the version, whatever the case of the extension; the other is the fallback.
+        let both = ["CFBundleVersion": "1", "CFBundleShortVersionString": "1.4.0"]
+        for (name, version) in [("E.isixplugin", "1.4.0"), ("F.IsiXPlugin", "1.4.0"), ("E.horosplugin", "1"), ("E.osirixplugin", "1")] {
+            #expect(PluginBundleVersion.declared(byBundleAt: try bundle(name, both)) == version, "\(name)")
+        }
+        #expect(PluginBundleVersion.declared(byBundleAt: try bundle("G.isixplugin", ["CFBundleVersion": "7"])) == "7")
+        #expect(PluginBundleVersion.declared(byBundleAt: try bundle("H.isixplugin", ["CFBundleVersion": "7", "CFBundleShortVersionString": ""])) == "7")
+        #expect(PluginBundleVersion.declared(byBundleAt: try bundle("I.isixplugin", ["CFBundleName": "I"])) == nil)
+
+        // Two copies of a version 1 plugin of one build: the newer release
+        // stands for it, in the user's folder or in the computer's.
+        for (user, computer) in [("1.0.0", "1.4.0"), ("1.4.0", "1.0.0"), ("1.9", "1.10")] {
+            let copies = try [("User \(user)", user), ("Computer \(user)", computer)].enumerated().map { rank, copy in
+                let url = try bundle(copy.0 + "/T.isixplugin", ["CFBundleVersion": "1", "CFBundleShortVersionString": copy.1])
+                return candidate(url.path, PluginBundleVersion.declared(byBundleAt: url), rank: rank)
+            }
+            let newer = user == "1.4.0" ? copies[0] : copies[1]
+            #expect(SameNamePlugins.preferred(among: copies, canLoad: { _ in true }) == newer, "\(user) and \(computer)")
+            #expect(SameNamePlugins.preferred(among: copies.reversed(), canLoad: { _ in true }) == newer, "\(user) and \(computer)")
+        }
     }
 
     @Test func oneNameWhateverTheExtensionAndTheCase() {
@@ -60,6 +80,18 @@ import Testing
         #expect(SameNamePlugins.nameKey("/a/One.horosplugin") != SameNamePlugins.nameKey("/a/Other.horosplugin"))
         // The decomposed form a file system may hand back is the same name.
         #expect(SameNamePlugins.nameKey("/a/Cafe\u{301}.horosplugin") == SameNamePlugins.nameKey("/a/Caf\u{e9}.horosplugin"))
+    }
+
+    @Test func findsWhatIsInstalledUnderTheNameOfABundleInAnyFormat() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for entry in ["On/Reader.v2.horosplugin", "On/Reader.isixplugin", "On/notes.txt", "Off/reader.V2.isixplugin"] {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(entry), withIntermediateDirectories: true)
+        }
+        let folders = ["On", "Off", "Missing"].map { root.appendingPathComponent($0).path }
+        #expect(SameNamePlugins.installed(namedAs: "/tmp/Reader.v2.osirixplugin", in: folders)
+                == [folders[0] + "/Reader.v2.horosplugin", folders[1] + "/reader.V2.isixplugin"])
+        #expect(SameNamePlugins.installed(namedAs: "/tmp/Other.isixplugin", in: folders).isEmpty)
     }
 
     /// The case of the two installers of one author: the older build under
@@ -87,7 +119,7 @@ import Testing
         let system = candidate("/s/Plugins/QA.horosplugin", "1.0", rank: 2)
         #expect(SameNamePlugins.preferred(among: [system, user]) == user)
         #expect(SameNamePlugins.preferred(among: [user, system]) == user)
-        // Then the format: the current API, then Horos, then OsiriX.
+        // Then the format: Horos, then OsiriX, both after the current API.
         let v1 = candidate("/u/Plugins/QA.isixplugin", "1.0")
         let horos = candidate("/u/Plugins/QA.horosplugin", "1.0")
         let osirix = candidate("/u/Plugins/QA.osirixplugin", "1.0")
@@ -97,6 +129,28 @@ import Testing
         }
         #expect(SameNamePlugins.preferred(among: [osirix, horos]) == horos)
         #expect(SameNamePlugins.preferred(among: [horos, osirix]) == horos)
+    }
+
+    /// A port and the plugin it was made from: the versions follow different
+    /// schemes, so the port stands for the plugin whatever they say, in any
+    /// folder, as long as this Mac can load it.
+    @Test func thePortToTheCurrentAPIStandsForThePluginWhateverTheVersions() {
+        for (portVersion, formerVersion) in [("1", "3.3"), ("1", "1"), ("4", "3.3"), (nil, "1.0"), ("1", nil)] as [(String?, String?)] {
+            for former in ["/u/Plugins/Foo.horosplugin", "/u/Plugins/Foo.osirixplugin"] {
+                let port = candidate("/s/Plugins/Foo.isixplugin", portVersion, rank: 2)
+                let old = candidate(former, formerVersion, rank: 1)
+                for order in [[port, old], [old, port]] {
+                    #expect(SameNamePlugins.setAside(among: order, canLoad: { _ in true }) == [.init(bundle: old, preferred: port)],
+                            "\(portVersion ?? "-") and \(formerVersion ?? "-")")
+                    #expect(SameNamePlugins.setAside(among: order, canLoad: { $0 == old.path }) == [.init(bundle: port, preferred: old)])
+                }
+            }
+        }
+        // Between the two former formats the higher version still decides.
+        let port = candidate("/u/Plugins/Foo.isixplugin", "1"), horos = candidate("/u/Plugins/Foo.horosplugin", "1.1")
+        let osirix = candidate("/u/Plugins/Foo.osirixplugin", "2.0")
+        #expect(SameNamePlugins.preferred(among: [horos, port, osirix], canLoad: { _ in true }) == port)
+        #expect(SameNamePlugins.preferred(among: [horos, port, osirix], canLoad: { $0 != port.path }) == osirix)
     }
 
     @Test func aDeclaredVersionComesBeforeNoneAndTwoWithoutVersionFollowTheStatedOrder() {

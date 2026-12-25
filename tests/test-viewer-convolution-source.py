@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """The 2D viewer's convolution filters: "apply on source" and saved filters.
 
-Two defects of the "convolution" block of ViewerController, kept by the Swift
-translation and fixed since:
+The editor, the per-slice pass and the final ranges of the edited volume:
 
 * "Apply on source" of a 4D colour series hung on a Mac with more than one
   core: the pass across the slices set a worker condition to the number of
@@ -12,7 +11,12 @@ translation and fixed since:
   still skip the pass across its slices;
 * the read of a saved filter took its coefficients and normalization with
   longValue, so a filter saved with 0.5 ran with 0; the Option click that
-  opens a filter in the editor read the normalization the same way.
+  opens a filter in the editor read the normalization the same way;
+* directional filters must reopen in the same cells used for the preview;
+* each time point has its own depth. Compare the source and preview, count
+  each application and check the slice and series extrema after both passes;
+* the volume check asked between both passes may leave an end slice of another
+  matrix out: the pass across the slices is over the new volume, and inside it.
 
 The convolution part of ViewerColourTables.swift, with the members it reads,
 is compiled with xcrun swiftc into a class over stand-ins of the viewer, its
@@ -59,6 +63,12 @@ except ValueError:
     sys.exit('FAIL: %s has no convolution section' % PATH)
 members = block(r'private var convolutionFilters:') + block(r'private func stored<')
 snapshot = block(r'private struct ConvolvedSlices')
+window_path = 'Horos/Sources/ViewerWindowLevel.swift'
+window = (root / window_path).read_text()
+refresh = block(r'func recomputePixMinMax\(', window, window_path) + block(r'private func forEachPETSlice\(', window, window_path)
+pix_path = 'Horos/Sources/DCMPix.swift'
+pix = (root / pix_path).read_text()
+extrema = block(r'var minValueOfSeries:', pix, pix_path) + block(r'var maxValueOfSeries:', pix, pix_path)
 # The `%@` argument of the question asked before a saved filter is deleted.
 format_argument = block(r'func viewerFormatArgument\(', support_source, SUPPORT_PATH)
 
@@ -96,10 +106,20 @@ final class Event { var modifierFlags = ModifierFlags() }
 @MainActor final class NSWindow {
     var sheets = 0
     func beginSheet(_ sheet: NSWindow, completionHandler: ((Int) -> Void)?) { sheets += 1 }
-    func orderOutAndEndSheet(returnCode: NSApplication.ModalResponse) {}
+    var ended = 0
+    func orderOutAndEndSheet(returnCode: NSApplication.ModalResponse) { ended += 1 }
 }
 enum Alignment { case center }
-final class Cell { var floatValue: Float = 0; var stringValue = ""; var isEnabled = true; var alignment = Alignment.center; var tag = 0 }
+/// What a control holds: a number given to it, or the text typed over it.
+@MainActor class Holder: TypedNumberSource {
+    var objectValue: Any?
+    var floatValue: Float {
+        get { (objectValue as? NSNumber)?.floatValue ?? (stringValue as NSString).floatValue }
+        set { objectValue = NSNumber(value: newValue) }
+    }
+    var stringValue: String { get { objectValue.map { "\($0)" } ?? "" } set { objectValue = newValue as NSString } }
+}
+@MainActor final class Cell: Holder { var isEnabled = true; var alignment = Alignment.center; var tag = 0 }
 @MainActor final class Matrix {
     var cells = (0..<25).map { _ in Cell() }
     var selected = Cell()
@@ -108,7 +128,7 @@ final class Cell { var floatValue: Float = 0; var stringValue = ""; var isEnable
     func selectCell(withTag t: Int) { selected.tag = t }
     func selectedCell() -> Cell? { selected }
 }
-@MainActor final class TextField { var floatValue: Float = 0; var stringValue = "" }
+@MainActor final class TextField: Holder {}
 final class MenuItem { var title: String?; var tag = 0; init(_ t: String?) { title = t } }
 @MainActor final class Menu { let first = MenuItem(nil); func item(at i: Int) -> MenuItem? { first } }
 @MainActor final class Popup { var menu: Menu? = Menu() }
@@ -125,16 +145,43 @@ final class DCMPix: @unchecked Sendable {
     var norm: Float = 9
     private let lock = NSLock()
     private var filtered = 0
+    weak var horos_pixArray: NSArray?
+    var horos_minValueOfSeries: Float = 0, horos_maxValueOfSeries: Float = 0
+    private var seriesMinimumKnown = false, seriesMaximumKnown = false
+    var fullwl: Float = 0, fullww: Float = 0
+    var samples: [Float] { Array(UnsafeBufferPointer(start: fImage, count: pwidth * pheight)) }
+    func computePixMinPixMax() {
+        (fullwl, fullww) = ImageWindow.full(fImage, count: pwidth * pheight, isRGB: isRGB)
+    }
+EXTREMA
     init(rgb: Bool, pixels: UnsafeMutablePointer<Float>) {
         isRGB = rgb
         fImage = pixels
         kernelStorage.initialize(repeating: 1, count: 25)
+        computePixMinPixMax()
     }
+    deinit { kernelStorage.deallocate() }
     func kernel() -> UnsafeMutablePointer<Float>! { kernelStorage }
     func normalization() -> Float { norm }
     func kernelsize() -> Int16 { size }
-    func setConvolutionKernel(_ weights: UnsafeMutablePointer<Float>!, _ size: Int16, _ norm: Float) {}
-    func applyConvolutionOnSourceImage() { lock.lock(); filtered += 1; lock.unlock() }
+    func setConvolutionKernel(_ weights: UnsafeMutablePointer<Float>!, _ size: Int16, _ norm: Float) {
+        guard let weights else { return }
+        self.size = size
+        self.norm = norm
+        kernelStorage.update(from: weights, count: Int(size) * Int(size))
+    }
+    func preview() -> [Float] {
+        let filter = ImageConvolution(weights: kernelStorage, size: Int(size), normalization: norm)
+        let output = filter.filtered(fImage, width: pwidth, height: pheight)!
+        defer { free(output) }
+        return Array(UnsafeBufferPointer(start: output, count: pwidth * pheight))
+    }
+    func applyConvolutionOnSourceImage() {
+        lock.lock()
+        defer { lock.unlock() }
+        filtered += 1
+        if !isRGB { fImage.update(from: preview(), count: pwidth * pheight) }
+    }
     var timesFiltered: Int { lock.lock(); defer { lock.unlock() }; return filtered }
 }
 
@@ -151,8 +198,10 @@ final class DCMPix: @unchecked Sendable {
 @MainActor final class ViewerController {
     var horos_curConvMenu: String? = "Blur"
     var horos_curMovieIndex: Int16 = 0
-    let volumes: [NSMutableData]
-    let frames: [[DCMPix]]
+    var volumes: [NSMutableData]
+    var frames: [[DCMPix]]
+    var lists: [NSArray]
+    var leavesFirstSliceOut = false
     var horos_imageView: ImageView? = ImageView()
     var horos_convPopup: Popup? = Popup()
     var horos_matrixName: TextField? = TextField()
@@ -167,30 +216,55 @@ final class DCMPix: @unchecked Sendable {
     var sessionGraph: Graph { Graph(viewer: self) }
     let preferences: MemoryPreferences
 
-    init(rgb: Bool, preferences: MemoryPreferences) {
+    init(rgb: Bool, preferences: MemoryPreferences, depths: [Int] = [5, 5, 5]) {
         self.preferences = preferences
-        volumes = (0..<3).map { frame in
-            let data = NSMutableData(length: 5 * 12 * MemoryLayout<Float>.size)!
+        volumes = depths.enumerated().map { frame, depth in
+            let data = NSMutableData(length: depth * 12 * MemoryLayout<Float>.size)!
             let floats = data.mutableBytes.assumingMemoryBound(to: Float.self)
-            for i in 0..<60 { floats[i] = Float((i * 7 + frame) % 11) }
+            for i in 0..<(depth * 12) { floats[i] = Float(100 + i * 7 + frame) }
             return data
         }
-        frames = volumes.map { data in
+        frames = zip(volumes, depths).map { data, depth in
             let floats = data.mutableBytes.assumingMemoryBound(to: Float.self)
-            return (0..<5).map { DCMPix(rgb: rgb, pixels: floats + $0 * 12) }
+            return (0..<depth).map { DCMPix(rgb: rgb, pixels: floats + $0 * 12) }
         }
+        lists = frames.map { $0 as NSArray }
+        for (frame, list) in zip(frames, lists) { for slice in frame { slice.horos_pixArray = list } }
     }
+    var viewer: ViewerController { self }
+    var horos_maxMovieIndex: Int { frames.count }
+REFRESH
     var horos_movieCount: Int { frames.count }
     func horos_pixArray(_ i: Int) -> [DCMPix] { frames[i] }
     func horos_pixList(at i: Int) -> [DCMPix]? { frames[i] }
     func horos_volumeData(at i: Int) -> NSObject? { volumes[i] }
-    func isDataVolumicIn4D(_ checkEverythingLoaded: Bool) -> Bool { true }
+    func isDataVolumicIn4D(_ checkEverythingLoaded: Bool) -> Bool {
+        if leavesFirstSliceOut {
+            // As the volume check does with an end slice of another matrix: copies
+            // without the filter, in a new volume, here with a slice of guard after it.
+            leavesFirstSliceOut = false
+            let kept = Array(frames[0].dropFirst()), volume = NSMutableData(length: (kept.count + 1) * 12 * MemoryLayout<Float>.size)!
+            let floats = volume.mutableBytes.assumingMemoryBound(to: Float.self)
+            let copies = kept.enumerated().map { i, slice in
+                (floats + i * 12).update(from: slice.fImage, count: 12)
+                return DCMPix(rgb: slice.isRGB, pixels: floats + i * 12)
+            }
+            for i in 0..<12 { floats[kept.count * 12 + i] = -7 }
+            (frames, volumes, lists) = ([copies], [volume], [copies as NSArray])
+            for slice in copies { slice.horos_pixArray = lists[0] }
+        }
+        return frames.allSatisfy { $0.count > 4 }
+    }
+    static func getDisplayed2DViewers() -> NSMutableArray! { [] }
     func applyConvString(_ str: String!) { tables.applyFilter(str, in: self) }
     func setConv(_ m: UnsafeMutablePointer<Float>!, _ s: Int16, _ norm: Float) {
         conv = m == nil ? nil : (s, norm, (0..<Int(s) * Int(s)).map { m[$0] })
+        tables.setFilter(m, size: s, normalization: norm, in: self)
     }
-    func convMatrixAction(_ sender: Any!) {}
-    func getMatrix(_ size: Int16) -> NSMutableArray! { NSMutableArray() }
+    func convMatrixAction(_ sender: Any!) { tables.editorChanged(in: self) }
+    func getMatrix(_ size: Int16) -> NSMutableArray! {
+        NSMutableArray(array: tables.editorWeights(size: Int(size), in: self).map { NSNumber(value: $0) })
+    }
 }
 
 SNAPSHOT
@@ -229,6 +303,58 @@ SECTION
     check(viewer.horos_matrixNorm?.floatValue == 7.25, "the editor shows the normalization \(viewer.horos_matrixNorm?.floatValue ?? -1), not 7.25")
     check(viewer.window?.sheets == 1, "the editor did not open")
 
+    for size in [3, 5] {
+        let name = "Above \(size)"
+        let grid = viewer.horos_convMatrix!
+        viewer.horos_sizeMatrix?.selectCell(withTag: size)
+        viewer.horos_matrixNorm?.floatValue = 1
+        viewer.horos_matrixName?.stringValue = name
+        for cell in grid.cells { cell.floatValue = 0 }
+        grid.cell(atRow: 1, column: 2)?.floatValue = 1
+        viewer.convMatrixAction(nil)
+        let slot = (size / 2 - 1) * size + size / 2
+        check(viewer.conv?.matrix.firstIndex(of: 1) == slot, "preview transposed the \(size) × \(size) kernel")
+        let save = MenuItem(name)
+        save.tag = 1
+        viewer.tables.endFilterEditor(save, in: viewer)
+        check(viewer.conv?.matrix.firstIndex(of: 1) == slot, "saving transposed the kernel")
+        for cell in grid.cells { cell.floatValue = 0 }
+        NSApplication.shared.currentEvent?.modifierFlags = .option
+        viewer.tables.filterChosen(MenuItem(name), in: viewer)
+        NSApplication.shared.currentEvent?.modifierFlags = []
+        check(grid.cell(atRow: 1, column: 2)?.floatValue == 1 && grid.cell(atRow: 2, column: 1)?.floatValue == 0,
+              "reopening put the weight in a different cell")
+    }
+
+    // The weights typed, with the region's decimal separator or a point: shown, summed and saved whole.
+    do {
+        let grid = viewer.horos_convMatrix!, save = MenuItem("Typed")
+        save.tag = 1
+        viewer.horos_sizeMatrix?.selectCell(withTag: 3)
+        viewer.horos_matrixName?.stringValue = "Typed"
+        for half in ["0.5", "0,5"] where half == "0.5" || Locale.current.decimalSeparator == "," {
+            for cell in grid.cells { cell.stringValue = "" }
+            grid.cell(atRow: 1, column: 1)?.stringValue = half
+            grid.cell(atRow: 2, column: 2)?.stringValue = "1"
+            viewer.tables.sumEditorWeights(in: viewer)
+            check(viewer.horos_matrixNorm?.floatValue == 1.5, "Sum of \(half) and 1 is \(viewer.horos_matrixNorm?.floatValue ?? -1)")
+            check(viewer.conv?.matrix.max() == 1 && viewer.conv?.matrix.contains(0.5) == true && viewer.conv?.norm == 1.5, "\(half) is shown as \(String(describing: viewer.conv))")
+            viewer.tables.endFilterEditor(save, in: viewer)
+            viewer.applyConvString("Typed")
+            check(viewer.conv?.matrix.contains(0.5) == true && viewer.conv?.norm == 1.5, "\(half) is saved as \(String(describing: viewer.conv))")
+        }
+        // Not a number: said, and the editor stays open with the normalization it had. Cancel leaves it.
+        let ended = viewer.horos_addConvWindow!.ended, said = alerts
+        grid.cell(atRow: 1, column: 1)?.stringValue = "abc"
+        viewer.tables.sumEditorWeights(in: viewer)
+        viewer.tables.endFilterEditor(save, in: viewer)
+        check(alerts == said + 2 && viewer.horos_addConvWindow!.ended == ended && viewer.horos_matrixNorm?.floatValue == 1.5, "a weight that is not a number is taken")
+        save.tag = 0
+        viewer.tables.endFilterEditor(save, in: viewer)
+        check(alerts == said + 2 && viewer.horos_addConvWindow!.ended == ended + 1, "Cancel asks for a number")
+        alerts = 0
+    }
+
     // Apply on source, a 4D colour series: every slice filtered once, no pass
     // across the slices, and it returns.
     let colour = ViewerController(rgb: true, preferences: preferences)
@@ -238,16 +364,55 @@ SECTION
     check(zip(colour.volumes, before).allSatisfy { Data($0.0) == $0.1 }, "a colour series went through the pass across its slices")
     check(colour.horos_curConvMenu == "No Filter", "the filter stays on after apply on source")
 
-    // A 4D scalar series: every slice filtered once, each time point across its
-    // slices, and the first row of each slice is the first pixel.
-    let scalar = ViewerController(rgb: false, preferences: preferences)
-    let original = scalar.volumes.map { Data($0) }
-    let first = scalar.frames.map { $0[0].fImage.pointee }
-    scalar.tables.applyFilterToPixels(in: scalar)
-    check(scalar.frames.allSatisfy { $0.allSatisfy { $0.timesFiltered == 1 } }, "a scalar series' slices were not each filtered once")
-    check(zip(scalar.volumes, original).allSatisfy { Data($0.0) != $0.1 }, "a time point was not filtered across its slices")
-    for (frame, value) in zip(scalar.frames, first) {
-        check(frame.allSatisfy { slice in (0..<slice.pwidth).allSatisfy { slice.fImage[$0] == value } }, "a first row is not the first pixel")
+    // A non-idempotent filter distinguishes an omitted slice from a repeated one.
+    for depths in [[3], [3, 3], [3, 4], [4, 3], [5, 6], [6, 5], [5, 5, 5]] {
+        let scalar = ViewerController(rgb: false, preferences: preferences, depths: depths)
+        let original = scalar.frames.map { $0.map(\.samples) }
+        let limits = scalar.frames.map { ($0[0].minValueOfSeries, $0[0].maxValueOfSeries) }
+        var weights: [Float] = [0, 0, 0, 0, 2, 0, 0, 0, 0]
+        scalar.setConv(&weights, 3, 1)
+        let preview = scalar.frames.map { $0.map { $0.preview() } }
+        for (t, frame) in scalar.frames.enumerated() {
+            check(frame.map(\.samples) == original[t], "the preview edited time point \(t)")
+            check(limits[t] == (frame[0].minValueOfSeries, frame[0].maxValueOfSeries), "the preview changed the range")
+            for (i, slice) in frame.enumerated() {
+                check(preview[t][i].dropFirst(slice.pwidth).elementsEqual(original[t][i].dropFirst(slice.pwidth).map { 2 * $0 }),
+                      "incorrect preview at \(t), \(i)")
+            }
+        }
+        scalar.tables.applyFilterToPixels(in: scalar)
+        let across = scalar.isDataVolumicIn4D(true)
+        for (t, frame) in scalar.frames.enumerated() {
+            for (i, slice) in frame.enumerated() {
+                check(slice.timesFiltered == 1, "filtered \(t), \(i) in \(depths) \(slice.timesFiltered) times")
+                let expected = across ? Array(repeating: original[t][0][0], count: slice.pwidth)
+                    + preview[t][i].dropFirst(slice.pwidth).map { 2 * $0 } : preview[t][i]
+                check(slice.samples == expected, "wrong volume at \(t), \(i) in \(depths)")
+                check(slice.fullwl - slice.fullww / 2 == expected.min() && slice.fullwl + slice.fullww / 2 == expected.max(),
+                      "stale slice range at \(t), \(i)")
+            }
+            let values = frame.flatMap(\.samples)
+            check(frame.allSatisfy { $0.minValueOfSeries == values.min() && $0.maxValueOfSeries == values.max() },
+                  "stale series range at time point \(t)")
+        }
+    }
+
+    // The volume check leaves the first slice out, of another matrix: the pass
+    // across the slices is over the volume there is now, by the filter chosen.
+    do {
+        let mixed = ViewerController(rgb: false, preferences: preferences, depths: [6])
+        let original = mixed.frames[0].map(\.samples)
+        var weights: [Float] = [0, 0, 0, 0, 2, 0, 0, 0, 0]
+        mixed.setConv(&weights, 3, 1)
+        mixed.leavesFirstSliceOut = true
+        mixed.tables.applyFilterToPixels(in: mixed)
+        check(mixed.frames[0].count == 5, "the first slice was not left out")
+        for (i, slice) in mixed.frames[0].enumerated() {
+            let expected = Array(repeating: original[1][0], count: 4) + original[i + 1].dropFirst(4).map { 4 * $0 }
+            check(slice.samples == expected, "slice \(i) without the first one: \(slice.samples), not \(expected)")
+        }
+        let floats = mixed.volumes[0].bytes.assumingMemoryBound(to: Float.self)
+        check((60..<72).allSatisfy { floats[$0] == -7 }, "the pass across the slices wrote past the end of the volume")
     }
 
     // Without a filter: said so, nothing filtered.
@@ -260,21 +425,23 @@ SECTION
 MainActor.assumeIsolated { run() }
 '''
 harness = harness.replace('FORMAT_ARGUMENT', format_argument).replace('SNAPSHOT', snapshot).replace('MEMBERS', members).replace('SECTION', section)
+harness = harness.replace('EXTREMA', extrema).replace('REFRESH', refresh)
 
 with tempfile.TemporaryDirectory() as work:
     program = Path(work) / 'main.swift'
     program.write_text(harness)
     flags = module_flags('IsiXImaging', Path(work) / 'modules') + module_flags('IsiXPreferences', Path(work) / 'modules')
     binary = Path(work) / 'convolution'
-    built = subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', '-suppress-warnings', str(program), *flags, '-o', str(binary)],
+    built = subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', '-suppress-warnings', str(program), str(root / 'Horos/Sources/TypedNumber.swift'), *flags, '-o', str(binary)],
                            capture_output=True, text=True)
     if built.returncode:
         sys.exit('FAIL: the harness does not build:\n' + built.stderr[-4000:])
     try:
-        ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
+        # A region with a decimal comma, where a point is read too.
+        ran = subprocess.run([str(binary), '-AppleLocale', 'pt_BR', '-AppleICUNumberSymbols', '{}'], capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired:
         sys.exit('FAIL: apply on source never returns')
     if ran.returncode:
         sys.exit(ran.stderr.strip() or 'FAIL: the harness exited with %d' % ran.returncode)
 
-print('ok: apply on source returns for a 4D colour series and saved filters keep their fractional coefficients')
+print('ok: editor round trip, fractional presets, seven scalar series layouts, volume and slice ranges, 4D colour completion')

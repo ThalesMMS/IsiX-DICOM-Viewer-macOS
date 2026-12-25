@@ -38,6 +38,63 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXROI
+
+/// What the ROI Volume window says of a measure: the volume, which also names
+/// the series exported from the window, and the statistics below it. A value
+/// the measure does not have is never a zero: with images without a contour,
+/// the volume is said to be partial, the images are named and the statistics
+/// are said not to be available.
+struct ROIVolumeText {
+    var volume: String
+    var all: String
+
+    /// `data` is the dictionary -computeVolume:... fills, and `imageNumber`
+    /// the number shown for the image at an index.
+    init(name: String?, data: [String: Any], imageNumber: (Int) -> Int) {
+        // Floats promoted to double, as the former variadic arguments were.
+        func value(_ key: String) -> Double? { (data[key] as? NSNumber).map { Double($0.floatValue) } }
+        let missing = (data["missingImages"] as? [NSNumber] ?? []).map { imageNumber($0.intValue) }
+
+        if let cm3 = value("volume") {
+            volume = cm3 < 0.01
+                ? String(format: NSLocalizedString("Volume : %2.4f mm\u{00B3}", comment: "mm\u{00B3} == mm3"), cm3 * 1000.0)
+                : String(format: NSLocalizedString("Volume : %2.4f cm\u{00B3}", comment: "cm\u{00B3} == mm3"), cm3)
+            if !missing.isEmpty {
+                volume = String(format: NSLocalizedString("%@ (partial)", comment: "The volume of a ROI measured without the gaps between its contours, e.g. Volume : 12.0000 cm\u{00B3} (partial)"), volume)
+            }
+        } else {
+            volume = NSLocalizedString("Not possible to compute a volume!", comment: "")
+        }
+
+        all = ""
+        if let name, !name.isEmpty {
+            all += String(format: NSLocalizedString("%@\r", comment: ""), name)
+        }
+        all += volume
+
+        if !missing.isEmpty {
+            all += "\r" + String(format: NSLocalizedString("Images without a contour, left out of the volume: %@", comment: "ROI Volume window: the numbers of the images, e.g. 4, 9\u{2013}12"), ROIVolumeJob.imageList(missing))
+            all += "\r" + NSLocalizedString("Not available with these gaps: Mean, SDev, Total, Min, Max", comment: "ROI Volume window: the statistics that images without a contour keep from being measured")
+        }
+        if let problem = data["valuesProblem"] as? String { all += "\r" + problem }
+        // The unit is that of the values the file maps the pixels to, which
+        // can be small, as those of an ADC in mm\u{00B2}/s.
+        let unit = data["unit"] as? String
+        let scale = [data["quantity"] as? String, unit].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+        let decimals = unit == nil ? nil : MeasuredValueFormat.decimals(minimum: value("min") ?? 0, maximum: value("max") ?? 0)
+        if let mean = value("mean"), let deviation = value("dev"), let total = value("total") {
+            all += String(format: MeasuredValueFormat.format(NSLocalizedString("\rMean: %2.4f SDev: %2.4f Total: %2.4f", comment: ""), decimals: decimals), mean, deviation, total)
+            if let unit, !unit.isEmpty { all += " " + unit }
+        }
+        if let minimum = value("min"), let maximum = value("max") {
+            all += String(format: MeasuredValueFormat.format(NSLocalizedString("\rMin: %2.4f Max: %2.4f ", comment: ""), decimals: decimals), minimum, maximum) + scale
+        }
+        if let skewness = value("skewness"), let kurtosis = value("kurtosis") {
+            all += String(format: NSLocalizedString("\rSkewness: %2.4f Kurtosis: %2.4f ", comment: ""), skewness, kurtosis)
+        }
+    }
+}
 
 /// Window Controller for ROI Volume display.
 ///
@@ -117,12 +174,6 @@ public final class ROIVolumeController: Window3DController {
         }
     }
 
-    /// [value floatValue] of a statistic, promoted to double as the former
-    /// variadic arguments were.
-    private static func statistic(_ data: NSDictionary, _ key: String) -> Double {
-        return Double((data.value(forKey: key) as AnyObject?)?.floatValue ?? 0)
-    }
-
     /// -initWithWindowNibName:@"ROIVolume", through the Objective-C initializer
     /// the window controllers override. nil when the ROI gives no volume.
     @objc(initWithRoi:viewer:)
@@ -136,31 +187,14 @@ public final class ROIVolumeController: Window3DController {
             return nil
         }
 
-        let s = NSMutableString()
-
-        if let name = iroi?.name, (name as NSString).length > 0 {
-            s.append(String(format: NSLocalizedString("%@\r", comment: ""), name))
+        let view = iviewer?.imageView(), count = iviewer?.pixList()?.count ?? 0
+        let text = ROIVolumeText(name: iroi?.name, data: data as? [String: Any] ?? [:]) { index in
+            // The number the viewer shows as "Im: N/count".
+            view?.flippedData == true ? count - index : index + 1
         }
 
-        let volumeString: String
-
-        // The float compared as a double, as C promoted it.
-        if Double((data.object(forKey: "volume") as AnyObject?)?.floatValue ?? 0) < 0.01 {
-            volumeString = String(format: NSLocalizedString("Volume : %2.4f mm\u{00B3}", comment: "mm\u{00B3} == mm3"), Double((data.object(forKey: "volume") as AnyObject?)?.floatValue ?? 0) * 1000.0)
-        } else {
-            volumeString = String(format: NSLocalizedString("Volume : %2.4f cm\u{00B3}", comment: "cm\u{00B3} == mm3"), Double((data.object(forKey: "volume") as AnyObject?)?.floatValue ?? 0))
-        }
-
-        s.append(volumeString)
-
-        s.append(String(format: NSLocalizedString("\rMean: %2.4f SDev: %2.4f Total: %2.4f", comment: ""), ROIVolumeController.statistic(data, "mean"), ROIVolumeController.statistic(data, "dev"), ROIVolumeController.statistic(data, "total")))
-        s.append(String(format: NSLocalizedString("\rMin: %2.4f Max: %2.4f ", comment: ""), ROIVolumeController.statistic(data, "min"), ROIVolumeController.statistic(data, "max")))
-        if data.value(forKey: "skewness") != nil && data.value(forKey: "kurtosis") != nil {
-            s.append(String(format: NSLocalizedString("\rSkewness: %2.4f Kurtosis: %2.4f ", comment: ""), ROIVolumeController.statistic(data, "skewness"), ROIVolumeController.statistic(data, "kurtosis")))
-        }
-
-        volumeFieldOutlet?.stringValue = s as String
-        seriesNameOutlet?.stringValue = volumeString
+        volumeFieldOutlet?.stringValue = text.all
+        seriesNameOutlet?.stringValue = text.volume
 
         let nc = NotificationCenter.default
         nc.addObserver(self,

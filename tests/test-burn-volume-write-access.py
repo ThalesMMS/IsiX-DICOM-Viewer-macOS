@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A volume the application may not write on is said before anything on it is touched.
 
-Writing a medium to a USB volume empties the volume and then copies the files.
+Writing a medium to a USB volume stages the payload before replacing the files.
 The emptying discarded its errors, so a volume the system kept from the
 application (the privacy setting of removable volumes, or the App Sandbox for a
 path no panel gave) went through the confirmation, the preparation of the files
@@ -22,11 +22,11 @@ from sources import source_text  # noqa: E402
 source = source_text('BurnerWindowController')
 failures = []
 
-# The copy: the probe empties the volume or answers why not, and nothing else removes from it.
+# The copy: probe first, then let the publication transaction handle replacement.
 copy = source[source.index('private static func copyToVolume('):source.index('public func renameVolume(to name')]
-if 'VolumeWriteProbe.empty(' not in copy:
+if 'VolumeWriteProbe.refusal(writingTo:' not in copy:
     failures.append('the volume is emptied without asking whether it takes a file')
-elif copy.index('VolumeWriteProbe.empty(') > copy.index('copyItem(atPath: folder'):
+elif copy.index('VolumeWriteProbe.refusal(writingTo:') > copy.index('ExportPublication.writeMedium('):
     failures.append('the volume is asked after the copy started')
 if 'removeItem(' in copy:
     failures.append('the copy to a volume removes from it by itself again')
@@ -37,7 +37,7 @@ if 'volumeRefusalMessage(refusal' not in copy:
 burn = source[source.index('public func burn(_ sender: Any?)'):source.index('private func burnJob(')]
 if 'self.volumeTakesFiles(volumePath) == false' not in burn:
     failures.append('a burn to a volume starts without asking whether the volume takes a file')
-elif burn.index('self.volumeTakesFiles(volumePath)') > burn.index('The ENTIRE content of the selected media'):
+elif burn.index('self.volumeTakesFiles(volumePath)') > burn.index('volumeErasureQuestion('):
     failures.append('the volume is asked after the user confirmed that it is emptied')
 
 # What the user is told, and the way to the settings.
@@ -52,11 +52,15 @@ if 'Open Privacy Settings' not in asked or 'NSWorkspace.shared.open(url)' not in
 if 'x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders' not in source:
     failures.append('the privacy settings are no longer opened at Files & Folders')
 # The App Sandbox gives a volume only through a panel, opened at the volume chosen.
-if 'NSOpenPanel()' not in asked or 'panel.directoryURL = URL(fileURLWithPath: volumePath' not in asked:
+access = source_text('SandboxFileAccess')
+panel = access[access.index('static func ask(forVolume path: String'):]
+if 'SandboxFileAccess.ask(forVolume: volumePath' not in asked or 'panel.directoryURL = URL(fileURLWithPath: path' not in panel:
     failures.append('a sandboxed application no longer asks for the volume in a panel')
-elif asked.index('BurnerWindowController.isSandboxed') > asked.index('NSOpenPanel()'):
+elif not 0 < panel.find('panel.runModal() == .OK') < panel.find('return panel.urls.first'):
+    failures.append('the answer of the panel for the volume is not read, and gives no access')
+elif asked.index('SandboxFileAccess.isSandboxed') > asked.index('SandboxFileAccess.ask('):
     failures.append('the panel for the volume is shown outside the App Sandbox')
-if 'APP_SANDBOX_CONTAINER_ID' not in source:
+if 'APP_SANDBOX_CONTAINER_ID' not in access:
     failures.append('the App Sandbox is no longer recognised when the application runs')
 
 # The description the system shows when it asks for removable volumes.

@@ -62,11 +62,11 @@ else:
 # --- opening a series makes a viewer rather than taking one ------------------
 at = browser.find('@objc(databaseOpenStudy:)\n    func databaseOpenStudy(_ item: NSManagedObject!)')
 facade = browser[at:at + 200] if at >= 0 else ''
-at = opener.find('func openStudy(_ item: NSManagedObject?) {')
+at = opener.find('func openStudy(_ item: NSManagedObject?, request: ViewerOpeningRequest? = nil) {')
 opening = opener[at:at + 1400] if at >= 0 and 'viewerOpener.openStudy(item)' in facade else ''
 if not opening:
     failures.append('databaseOpenStudy: is gone')
-elif not re.search(r'open\([^\n]*,\s*movie:\s*false\s*,\s*viewer:\s*nil\s*\)', opening):
+elif not re.search(r'open\([^\n]*,\s*movie:\s*false\s*,\s*viewer:\s*nil\s*,\s*request:\s*request\s*\)', opening):
     failures.append('opening a series no longer asks for a new viewer, so the second series would '
                     'replace the first in the same window')
 

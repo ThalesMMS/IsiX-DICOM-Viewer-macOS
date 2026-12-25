@@ -146,7 +146,7 @@ protocol ROIPlacementImage: AnyObject {
             points.append(NSValue(point: pt))
 
             var d: [Float] = [0, 0, 0]
-            pix.convertX(Float(pt.x), pixY: Float(pt.y), toDICOMCoords: &d, pixelCenter: false)
+            pix.convertX(Float(pt.x), pixY: Float(pt.y), toDICOMCoords: &d, pixelCenter: pix.originIsFirstPixelCentre)
             patientPoints.append([Double(d[0]), Double(d[1]), Double(d[2])])
         }
 
@@ -252,6 +252,7 @@ protocol ROIPlacementImage: AnyObject {
                 let record = ROIInterchangeImage()
 
                 record.index = x
+                record.shownNumber = ShownSliceNumber.of(x, among: pixes.count, in: viewer)
                 record.temporalIndex = y
                 record.sopInstanceUID = pix.imageObj()?.sopInstanceUID()
                 record.frame = pix.frameNo
@@ -354,7 +355,8 @@ protocol ROIPlacementImage: AnyObject {
     // MARK: - Conversion from interchange records
 
     /// The ROI of `record` on the image `pix`; nil for an invalid Length or
-    /// path, a brush whose mask is not its size, or an unknown type.
+    /// path, a brush whose mask is not its size or lies out of any image, or an
+    /// unknown type.
     static func roi(from record: ROIInterchangeROI, pix: DCMPix) -> ROI? {
         let origin = DCMPix.originCorrected(accordingToOrientation: pix)
         var roi: ROI? = nil
@@ -373,17 +375,17 @@ protocol ROIPlacementImage: AnyObject {
             roi = physical
         } else if record.typeCode == Int(ToolMode.tPlain.rawValue) {
             let length = record.brushMask?.count ?? 0
-            if UInt(length) != UInt(bitPattern: record.brushWidth) &* UInt(bitPattern: record.brushHeight) {
-                return nil
-            }
+            guard let width = Int32(exactly: record.brushWidth), let height = Int32(exactly: record.brushHeight), width >= 0, height >= 0,
+                  length == Int(width) * Int(height),
+                  let originX = Int32(exactly: record.brushOriginX), let originY = Int32(exactly: record.brushOriginY) else { return nil }
 
             guard let buffer = malloc(length)?.assumingMemoryBound(to: UInt8.self) else { return nil }
             if length > 0, let mask = record.brushMask {
                 mask.copyBytes(to: buffer, count: length)
             }
 
-            roi = ROI(texture: buffer, textWidth: Int32(truncatingIfNeeded: record.brushWidth), textHeight: Int32(truncatingIfNeeded: record.brushHeight), textName: record.name,
-                      positionX: Int32(truncatingIfNeeded: record.brushOriginX), positionY: Int32(truncatingIfNeeded: record.brushOriginY),
+            roi = ROI(texture: buffer, textWidth: width, textHeight: height, textName: record.name,
+                      positionX: originX, positionY: originY,
                       spacingX: Float(pix.pixelSpacingX), spacingY: Float(pix.pixelSpacingY), imageOrigin: origin)
             free(buffer)
         } else {
@@ -458,8 +460,8 @@ protocol ROIPlacementImage: AnyObject {
         return series.skippedROIs
     }
 
-    /// Asks for a destination and writes every ROI of the series.
-    static func runExportPanel(for viewer: ViewerController) {
+    /// The panel that asks where to export the ROIs of the series.
+    static func exportPanel(for viewer: ViewerController) -> NSSavePanel {
         let panel = NSSavePanel()
 
         panel.canSelectHiddenExtension = false
@@ -467,29 +469,69 @@ protocol ROIPlacementImage: AnyObject {
 
         let seriesName = ((viewer.fileList()?.firstObject as? DicomImage)?.series?.name as NSString?) ?? ""
         panel.nameFieldStringValue = NSString(format: "%@ ROIs.%@", seriesName.length != 0 ? seriesName : "Series", ROIInterchange.fileExtension) as String
+        return panel
+    }
 
+    /// Asks for a destination and writes every ROI of the series.
+    static func runExportPanel(for viewer: ViewerController) {
+        let panel = exportPanel(for: viewer)
         guard let window = viewer.window else { return }
         panel.beginSheetModal(for: window) { result in
             guard result == .OK, let url = panel.url else {
                 return
             }
+            exportTelling(viewer, to: url)
+        }
+    }
 
-            do {
-                let leftOut = try export(viewer, to: url)
-                if !leftOut.isEmpty {
-                    let alert = NSAlert()
-                    alert.alertStyle = .warning
-                    alert.messageText = NSLocalizedString("ROIs Export Warning", comment: "")
-                    alert.informativeText = String(format: NSLocalizedString("%@ was exported, but some ROIs were left out.\n\n%@", comment: ""),
-                                                   url.lastPathComponent, listed(leftOut))
-                    alert.runModal()
-                }
-            } catch {
+    /// Writes every ROI of the series to `url`, and tells the user which were
+    /// left out or why there is no file.
+    static func exportTelling(_ viewer: ViewerController, to url: URL) {
+        do {
+            let leftOut = try export(viewer, to: url)
+            if !leftOut.isEmpty {
                 let alert = NSAlert()
-                alert.alertStyle = .critical
-                alert.messageText = NSLocalizedString("ROIs Export Error", comment: "")
-                alert.informativeText = (error as NSError).localizedDescription
+                alert.alertStyle = .warning
+                alert.messageText = NSLocalizedString("ROIs Export Warning", comment: "")
+                alert.informativeText = String(format: NSLocalizedString("%@ was exported, but some ROIs were left out.\n\n%@", comment: ""),
+                                               url.lastPathComponent, listed(leftOut))
                 alert.runModal()
+            }
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = NSLocalizedString("ROIs Export Error", comment: "")
+            alert.informativeText = (error as NSError).localizedDescription
+            alert.runModal()
+        }
+    }
+
+    // MARK: - ROI files
+
+    /// Saves `rois`, a list of ROIs (.roi) or the lists of the images of each
+    /// time point (.rois_series), as the typedstream that released
+    /// Horos/OsiriX read, or tells why there is no file.
+    static func saveArchive(_ rois: Any, toFile path: String) {
+        telling(path) { try HistoricalArchive.archiveRootObject(rois, toFile: path) }
+    }
+
+    /// Saves the values of ROIs as an XML property list, or tells why there is no file.
+    static func saveXML(_ values: Any, to url: URL) {
+        telling(url.path) {
+            try PropertyListSerialization.data(fromPropertyList: values, format: .xml, options: 0).write(to: url, options: .atomic)
+        }
+    }
+
+    private static func telling(_ path: String, _ save: () throws -> Void) {
+        do {
+            try save()
+        } catch {
+            let reason = String(format: NSLocalizedString("%@ was not saved.\n\n%@", comment: "A file of ROIs: its name, and the reason the system gives"),
+                                (path as NSString).lastPathComponent, (error as NSError).localizedDescription)
+            // The save panel is still answering: the alert waits for it to end.
+            onMainRunLoop {
+                HorosAlertPanel.runCritical(title: NSLocalizedString("ROIs Save Error", comment: ""), message: reason,
+                                            defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
             }
         }
     }

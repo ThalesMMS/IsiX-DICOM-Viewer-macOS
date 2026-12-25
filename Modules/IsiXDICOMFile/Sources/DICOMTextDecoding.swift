@@ -43,15 +43,22 @@ import Foundation
 /// convertString reads them and as +[DicomFile stringWithBytes:encodings:]
 /// always did: in the value's first character set, switching at each ISO 2022
 /// escape sequence, and back to the first one at each delimiter (a line break,
-/// a form feed, and, in a person name, `^` and `=`).
+/// a form feed, and, in a person name, `^` and `=`). Those two are no
+/// delimiters inside the multi-byte Japanese sets, nor `^` as the second byte
+/// of a character of GB18030 or GBK.
+///
+/// Bytes the character set does not have do not take the text around them
+/// away: a character cut at the end of the value is left out, and what is
+/// otherwise not in the character set declared is read as Latin-1, which most
+/// such text is in. The log is told, of the length and not of the text.
 public enum DICOMTextDecoding {
 
-    /// `bytes`, NUL-terminated, read starting in `encodings[0]`.
-    /// `encodingForTerm` answers the encoding of an ISO 2022 term
-    /// ("ISO 2022 IR 100"); it is asked only at an escape sequence.
-    public static func decode(_ bytes: UnsafePointer<CChar>, encodings: UnsafePointer<UInt>,
+    /// `length` bytes of `bytes`, up to its NUL when nil, read starting in
+    /// `encodings[0]`. `encodingForTerm` answers the encoding of an ISO 2022
+    /// term ("ISO 2022 IR 100"); it is asked only at an escape sequence.
+    public static func decode(_ bytes: UnsafePointer<CChar>, length: Int? = nil, encodings: UnsafePointer<UInt>,
                               encodingForTerm: (String) -> UInt) -> NSMutableString {
-        let fromLength = strlen(bytes)
+        let fromLength = length ?? strlen(bytes)
         let result = NSMutableString()
         var checkPNDelimiters = true
         var currentEncoding = encodings[0]
@@ -59,16 +66,26 @@ public enum DICOMTextDecoding {
         var first = 0        // where the characters not yet converted start
         var current = 0      // the next byte
         var escapeLength = 0
+        var isAsDeclared = true   // whether the characters converted so far were in their character set
 
-        func append(from start: Int, length: Int) {
-            if let text = NSString(bytes: bytes + start, length: length, encoding: currentEncoding) {
-                result.append(text as String)
-            }
+        func append(from start: Int, length: Int, endsValue: Bool = false) {
+            let read = text(bytes + start, length: length, encoding: currentEncoding, mayBeCut: endsValue && isAsDeclared)
+            result.append(read.text)
+            isAsDeclared = isAsDeclared && read.isAsDeclared
         }
 
         while position < fromLength {
             let c0 = UInt8(bitPattern: bytes[current])
             current += 1
+            if c0 >= 0x81, c0 != 0xFF, current < fromLength, currentEncoding == gb18030 || currentEncoding == gbk {
+                // The rest of a character of two bytes, or half of the rest of one of four.
+                let c1 = UInt8(bitPattern: bytes[current])
+                if c1 >= 0x40 || (0x30...0x39).contains(c1) {
+                    current += 1
+                    position += 2
+                    continue
+                }
+            }
             let isEscape = c0 == 0x1B
             let isDelimiter = c0 == 0x0A || c0 == 0x0C || c0 == 0x0D
                 || ((c0 == 0x5E || c0 == 0x3D) && checkPNDelimiters)
@@ -102,6 +119,7 @@ public enum DICOMTextDecoding {
                     case (0x29, 0x49): term = "ISO 2022 IR 13"      // Japanese
                     case (0x28, 0x4A): term = "ISO 2022 IR 13"      // Japanese, as dcmtk reads it
                     case (0x2D, 0x54): term = "ISO 2022 IR 166"     // Thai
+                    case (0x2D, 0x62): term = "ISO 2022 IR 203"     // Latin alphabet No. 9
                     case (0x24, 0x42): term = "ISO 2022 IR 87"      // Japanese, multi-byte
                     case (0x24, 0x28):                              // Japanese, multi-byte
                         escapeLength = 3
@@ -146,9 +164,127 @@ public enum DICOMTextDecoding {
         // What is left after the last delimiter or escape sequence.
         let convertLength = current - first
         if convertLength > 0 && first + convertLength <= fromLength && convertLength - (escapeLength + 1) >= 0 {
-            append(from: first, length: convertLength)
+            append(from: first, length: convertLength, endsValue: true)
         }
         return result
+    }
+
+    private static let gb18030 = DICOMCharacterSet.encoding(forDICOMCharacterSet: "GB18030")
+    private static let gbk = DICOMCharacterSet.encoding(forDICOMCharacterSet: "GBK")
+    private static let korean = DICOMCharacterSet.encoding(forDICOMCharacterSet: "ISO 2022 IR 149")
+
+    /// `length` bytes in one encoding, and whether they are in it, but for a
+    /// character cut at the end of a value that `mayBeCut`.
+    private static func text(_ bytes: UnsafePointer<CChar>, length: Int, encoding: UInt,
+                             mayBeCut: Bool) -> (text: String, isAsDeclared: Bool) {
+        func read(_ encoding: UInt, from start: Int = 0, to end: Int) -> String? {
+            NSString(bytes: bytes + start, length: end - start, encoding: encoding) as String?
+        }
+        if let text = read(encoding, to: length) { return (text, true) }
+        // GB18030 has the characters of GBK, and more that are found under its name.
+        let wider = encoding == gbk ? gb18030 : encoding
+        if wider != encoding, let text = read(wider, to: length) { return (text, true) }
+
+        // The multi-byte Japanese sets have two bytes for each character after their escape sequence, ESC $ B or ESC $ ( D.
+        var escape = 0
+        if length > 3, bytes[0] == 0x1B, bytes[1] == 0x24 {
+            if bytes[2] == 0x42 { escape = 3 } else if bytes[2] == 0x28, bytes[3] == 0x44 { escape = 4 }
+        }
+        let complete: Int?
+        if escape > 0 {
+            complete = (length - escape) % 2 == 1 ? length - 1 : bytes[length - 1] == 0x20 ? length - 2 : nil
+        } else {
+            complete = mayBeCut ? lengthBeforeCutCharacter(bytes, length: length, encoding: wider) : nil
+        }
+        if let complete, complete >= escape, let text = read(wider, to: complete) {
+            NSLog("A DICOM text ends inside a character: the last %ld of its %ld bytes are left out", length - complete, length)
+            return (text, true)
+        }
+        NSLog("%ld bytes of a DICOM text are not in the character set it declares: they are read as Latin-1", length)
+        return (read(String.Encoding.isoLatin1.rawValue, from: escape, to: length) ?? "", false)
+    }
+
+    /// The length of the characters before the one the text is cut in, but for
+    /// the spaces that complete a value; nil when it is not cut.
+    private static func lengthBeforeCutCharacter(_ bytes: UnsafePointer<CChar>, length: Int, encoding: UInt) -> Int? {
+        func byte(_ index: Int) -> UInt8 { UInt8(bitPattern: bytes[index]) }
+        var end = length
+        while end > 0, byte(end - 1) == 0x20 { end -= 1 }
+        let isUTF8 = encoding == String.Encoding.utf8.rawValue
+        var start = 0, isASCII = true
+        while start < end {
+            let lead = byte(start)
+            var count = 1
+            if isUTF8 {
+                switch lead {
+                case 0xC2...0xDF: count = 2
+                case 0xE0...0xEF: count = 3
+                case 0xF0...0xF4: count = 4
+                default: break
+                }
+            } else if encoding == gb18030, (0x81...0xFE).contains(lead) {
+                count = start + 1 < end && (0x30...0x39).contains(byte(start + 1)) ? 4 : 2
+            } else if encoding == korean, (0x81...0xFE).contains(lead) {
+                count = 2
+            }
+            if start + count > end {
+                guard isUTF8 else { return start }
+                // One byte after ASCII alone is rather a letter of Latin-1, as the
+                // É of JOSÉ, unless it starts the accented letters of UTF-8.
+                if isASCII, start + 1 == end, !(0xC2...0xC5).contains(lead) { return nil }
+                return (start + 1..<end).allSatisfy { byte($0) & 0xC0 == 0x80 } ? start : nil
+            }
+            isASCII = isASCII && lead < 0x80
+            start += count
+        }
+        return nil
+    }
+
+    /// The first of the values, separated by backslashes, of `bytes` that
+    /// declare `characterSet`. The byte of the backslash is no separator as the
+    /// second byte of a character: in the multi-byte Japanese sets, after their
+    /// escape sequence, and in GB18030 and GBK.
+    public static func firstValue(_ bytes: [UInt8], declaring characterSet: String?) -> [UInt8] {
+        let encoding = DICOMCharacterSet.encodings(forSpecificCharacterSet: characterSet)[0]
+        let isChinese = encoding == gb18030 || encoding == gbk
+        var isJapanese = false
+        var index = 0
+        while index < bytes.count {
+            let byte = bytes[index]
+            let next = index + 1 < bytes.count ? bytes[index + 1] : 0
+            switch byte {
+            case 0x5C where !isJapanese:
+                return Array(bytes[..<index])
+            case 0x1B:
+                let sequence = bytes[(index + 1)...]
+                let isShort = sequence.starts(with: [0x24, 0x42])
+                isJapanese = isShort || sequence.starts(with: [0x24, 0x28, 0x44])
+                index += isJapanese ? (isShort ? 3 : 4) : 1
+            case 0x0A, 0x0C, 0x0D:
+                isJapanese = false
+                index += 1
+            case 0x21...0x7E where isJapanese:
+                index += 2
+            case 0x81...0xFE where isChinese && (next >= 0x40 || (0x30...0x39).contains(next)):
+                index += 2
+            default:
+                index += 1
+            }
+        }
+        return bytes
+    }
+
+    /// A comment or another text of no fixed form, NUL-terminated, in the
+    /// character sets of its file, with its punctuation and line breaks. Text
+    /// that is not in the character set its file declares is read as Latin-1
+    /// rather than lost.
+    public static func freeText(_ bytes: UnsafePointer<CChar>, encodings: UnsafePointer<UInt>) -> String {
+        let length = strlen(bytes)
+        if memchr(bytes, 0x1B, length) != nil {
+            return decode(bytes, encodings: encodings) { DICOMCharacterSet.encoding(forDICOMCharacterSet: $0) } as String
+        }
+        // Without an escape sequence all of it is in the first character set.
+        return text(bytes, length: length, encoding: encodings[0], mayBeCut: true).text
     }
 
     private static func delimiter(_ c: UInt8) -> String {

@@ -3,7 +3,9 @@
 
 JPEGExif is Swift: the source (tests/sources.py) is compiled as
 module Horos, and the same Objective-C program calls it through the
-compatibility header and the generated interface."""
+compatibility header and the generated interface. The picture of a JPEG or
+TIFF with texture and noise keeps every pixel when its EXIF is added: a JPEG
+was compressed a second time for it."""
 from pathlib import Path
 import subprocess,sys,tempfile
 sys.path.insert(0,str(Path(__file__).resolve().parent))
@@ -15,6 +17,14 @@ program=r'''
 #import <Cocoa/Cocoa.h>
 #import <ImageIO/ImageIO.h>
 #import "JPEGExif.h"
+static NSData *decodedPixels(NSURL *url){
+ CGImageSourceRef source=CGImageSourceCreateWithURL((CFURLRef)url,NULL);
+ CGImageRef image=source?CGImageSourceCreateImageAtIndex(source,0,NULL):NULL;
+ NSData *data=image?[(NSData*)CGDataProviderCopyData(CGImageGetDataProvider(image)) autorelease]:nil;
+ if(image)CGImageRelease(image);
+ if(source)CFRelease(source);
+ return data;
+}
 int main(int argc,char **argv){@autoreleasepool{
  NSString *folder=[NSString stringWithUTF8String:argv[1]];
  [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL];
@@ -22,8 +32,12 @@ int main(int argc,char **argv){@autoreleasepool{
   NSURL *url=[NSURL fileURLWithPath:[folder stringByAppendingPathComponent:[@"image." stringByAppendingString:format]]];
   NSBitmapImageRep *bitmap=[[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:16 pixelsHigh:16 bitsPerSample:8 samplesPerPixel:3 hasAlpha:NO isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0] autorelease];
   memset(bitmap.bitmapData,100,bitmap.bytesPerRow*16);
+  // Texture and noise, which a second compression changes.
+  unsigned seed=7;
+  for(NSInteger i=0;i<bitmap.bytesPerRow*16;i++){seed=seed*1103515245u+12345u;bitmap.bitmapData[i]=(unsigned char)(seed>>16);}
   NSData *original=[bitmap representationUsingType:[format isEqual:@"jpeg"]?NSBitmapImageFileTypeJPEG:NSBitmapImageFileTypeTIFF properties:@{}];
   [original writeToURL:url atomically:YES];
+  NSData *pixels=decodedPixels(url);
   NSDictionary *exif=@{(NSString*)kCGImagePropertyExifUserComment:@"Synthetic test metadata",(NSString*)kCGImagePropertyExifDateTimeOriginal:@"2026:09:08 12:00:00"};
   [JPEGExif addExif:url properties:exif format:format];
   CGImageSourceRef image=CGImageSourceCreateWithURL((CFURLRef)url,NULL);
@@ -34,6 +48,7 @@ int main(int argc,char **argv){@autoreleasepool{
   CGImageRef decoded=CGImageSourceCreateImageAtIndex(image,0,NULL);
   if(!decoded || CGImageGetWidth(decoded)!=16 || CGImageGetHeight(decoded)!=16)return 3;
   CGImageRelease(decoded);CFRelease(image);
+  if(!pixels || ![decodedPixels(url) isEqual:pixels]){printf("FAIL: the EXIF of a %s changed its pixels\n",format.UTF8String);return 7;}
   NSData *before=[NSData dataWithContentsOfURL:url];
   [JPEGExif addExif:url properties:exif format:@"unsupported"];
   if(![[NSData dataWithContentsOfURL:url] isEqual:before])return 4;

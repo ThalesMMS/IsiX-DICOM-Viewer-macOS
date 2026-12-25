@@ -67,21 +67,37 @@ extension BrowserController {
 
     #if !OSIRIX_LIGHT
 
+    /// The Patient ID of a row of the list: of its study, local or of a node,
+    /// or of a surgical record. Nil without one.
+    func patientID(ofRow item: Any?) -> String? {
+        guard let ID = rowValue(studyOfRow(item), "patientID") as? String,
+              !ID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return ID
+    }
+
     /// Query/Retrieve on the patient ID of the study selected in the list.
+    /// Without one nothing is asked: the query would be for every study the
+    /// nodes have.
     @objc(querySelectedStudy:)
     func querySelectedStudy(_ sender: Any!) {
         window?.makeKeyAndOrderFront(sender)
+
+        let item = selectedOutlineItem()
+        let ID = patientID(ofRow: item)
+        if item != nil && ID == nil {
+            HorosAlertPanel.runInformational(title: NSLocalizedString("No Patient ID", comment: ""),
+                                             message: NSLocalizedString("The selected study has no Patient ID, so the other studies of its patient cannot be queried.", comment: ""),
+                                             defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            return
+        }
+
         if QueryController.current() == nil {
             // The controller keeps itself as the current one.
             _ = QueryController(autoQuery: false)
         }
         QueryController.current()?.showWindow(self)
 
-        guard let outline = horos_databaseOutline else { return }
-        let row = outline.selectedRowIndexes.first ?? NSNotFound
-        guard row != NSNotFound, let item = outline.item(atRow: row) else { return }
-        let study = (item as? DicomStudy) ?? (item as? DicomSeries)?.study
-        QueryController.current()?.queryPatientID(study?.patientID)
+        if let ID { QueryController.current()?.queryPatientID(ID) }
     }
 
     /// Query/Retrieve (tag 0) or the automatic query (tag 1); with Shift,

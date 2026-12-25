@@ -41,8 +41,9 @@ import AppKit
 import IsiXPreferences
 
 /// The outline of the query window: keys other than function keys and Tab go
-/// to the window controller (the query window's type-to-search), and only an
-/// item that is one of its rows is expanded.
+/// to the window controller (the query window's type-to-search), only an item
+/// that is one of its rows is expanded, and the context menu opens on the row
+/// under the pointer.
 ///
 /// Implemented in Swift: the Objective-C name and
 /// <Horos/QueryOutlineView.h> are those of the former class, which
@@ -80,43 +81,26 @@ public final class QueryOutlineView: NSOutlineView {
 
     // MARK: Waiting for a study's series
 
-    /// AppKit asks for a study's series in the middle of expanding its row,
-    /// and the data source waits for them in a modal session, which keeps
-    /// delivering main-queue work. A reload or a new list arriving then
-    /// changes the rows under that expansion: AppKit raises "should not be
-    /// expanded already!" when the answer comes, or goes on to read rows that
-    /// no longer exist. So what changes the rows waits with it, and runs once
-    /// AppKit has finished.
-    private var childrenWaits = 0
-    private var heldWork: [@MainActor () -> Void] = []
+    /// What changes the rows while the data source waits for a study's series
+    /// runs after it.
+    private let childrenWait = OutlineChildrenWait()
 
-    var isWaitingForChildren: Bool { childrenWaits > 0 }
+    var isWaitingForChildren: Bool { childrenWait.isWaiting }
 
     func beginWaitingForChildren() {
-        childrenWaits += 1
+        childrenWait.begin()
     }
 
     func endWaitingForChildren() {
-        childrenWaits -= 1
-        guard childrenWaits == 0, !heldWork.isEmpty else { return }
-        // Not here: AppKit is still expanding the row that asked.
-        DispatchQueue.main.async { [self] in runHeldWork() }
+        childrenWait.end()
     }
 
     func holdUntilChildrenArrive(_ work: @escaping @MainActor () -> Void) {
-        heldWork.append(work)
-    }
-
-    private func runHeldWork() {
-        // A later expansion began first; its end runs this.
-        guard childrenWaits == 0 else { return }
-        let work = heldWork
-        heldWork = []
-        work.forEach { $0() }
+        childrenWait.hold(work)
     }
 
     public override func reloadData() {
-        guard childrenWaits == 0 else {
+        guard !childrenWait.isWaiting else {
             holdUntilChildrenArrive { [weak self] in self?.reloadData() }
             return
         }
@@ -164,6 +148,51 @@ public final class QueryOutlineView: NSOutlineView {
             }
         }
         super.mouseDown(with: event)
+    }
+
+    /// The menu's commands act on the selection, as the keys and the buttons
+    /// that send the same actions do, and AppKit opens a context menu without
+    /// changing it: the row under the pointer is selected first, or the
+    /// commands would act on another study. A row that is part of a multiple
+    /// selection keeps it. Outside the rows there is no study to act on, so
+    /// there is no menu.
+    public override func menu(for event: NSEvent) -> NSMenu? {
+        let clickedRow = row(at: convert(event.locationInWindow, from: nil))
+        guard clickedRow >= 0 else { return nil }
+        contextItem = item(atRow: clickedRow) as AnyObject?
+        contextItemIsGone = false
+        if !isRowSelected(clickedRow) {
+            selectRowIndexes(IndexSet(integer: clickedRow), byExtendingSelection: false)
+        }
+        return super.menu(for: event)
+    }
+
+    /// The item of the row the context menu was opened on last.
+    private(set) weak var contextItem: AnyObject?
+    /// Whether a new list came without the study of that row.
+    private var contextItemIsGone = false
+
+    /// A new list replaced the rows, maybe with the context menu open: `item`
+    /// is the study of `contextItem` in it, nil when it is not there.
+    func replaceContextItem(with item: Any?) {
+        contextItem = item as AnyObject?
+        contextItemIsGone = item == nil
+    }
+
+    /// The row of a command that can only act on one study. Sent by the
+    /// context menu, it is the row the menu was opened on, wherever its study
+    /// is by now, -1 when the study left the list meanwhile: that menu keeps a
+    /// multiple selection, whose `selectedRow` is the last row selected and
+    /// may be another patient's. A button, a key or the menu bar takes the
+    /// selection. So does a menu whose row is not selected: a right click
+    /// selects its row, so it is an earlier click's, and the menu came without one.
+    func rowForSingleStudyCommand(from sender: Any?) -> Int {
+        if let menu, (sender as? NSMenuItem)?.menu === menu {
+            if contextItemIsGone { return -1 }
+            let clicked = contextItem.map { row(forItem: $0) } ?? -1
+            if clicked >= 0, isRowSelected(clicked) { return clicked }
+        }
+        return selectedRow
     }
 
     /// Does not call super, as the former class did not.

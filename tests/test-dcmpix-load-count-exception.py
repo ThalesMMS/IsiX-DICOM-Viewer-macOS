@@ -14,7 +14,7 @@ main thread for ten seconds, logged that it had given up, and dropped nothing.
 Source level: the load runs in `DCMPixParsedFileCache.counted`, which runs it
 in `LoadsInProgress.counted` under the application's exception guard and
 raises again what that answers; the module's scope is the only caller of
-`countIn()` and of `countOut()`, one call of each around the guarded body, so
+`countIn(_:)` and of `countOut(_:)`, one call of each around the guarded body, so
 that every way out of the scope counts the load out once. The purge waits in
 `LoadsInProgress.whenNoneInProgress`, and the application holds no count of
 its own.
@@ -84,58 +84,60 @@ COUNTER = 'Modules/IsiXImaging/Sources/LoadsInProgress.swift'
 counter_source = (ROOT / COUNTER).read_text(errors='replace') if (ROOT / COUNTER).is_file() else ''
 counter = code(counter_source)
 
-counted = code(body(loading_source, '    static func counted<T>(_ body: () -> T) -> T {'))
+counted = code(body(loading_source, '    static func counted<T>(of key: String?, _ body: () -> T) -> T {'))
 load = code(body(loading_source, '    final func loadDICOM() -> Bool {'))
-purge = code(body(loading_source, '    static func purge() {'))
-scope = code(body(counter_source, '    public func counted(_ body: () -> Void) -> NSException? {'))
-wait = code(body(counter_source, '    public func whenNoneInProgress(_ body: () -> Void) -> Wait {'))
+purge = code(body(loading_source, '    private static func drop(where leaves: (String) -> Bool) {'))
+scope = code(body(counter_source, '    public func counted(of file: String, _ body: () -> Void) -> NSException? {'))
+wait = code(body(counter_source, '    public func whenNoneInProgress(of concerns: (_ file: String) -> Bool, _ body: () -> Void) -> Wait {'))
 if not counted:
-    failures.append('DCMPixParsedFileCache.counted(_:) is gone from %s' % LOADING)
+    failures.append('DCMPixParsedFileCache.counted(of:_:) is gone from %s' % LOADING)
 else:
     order = [counted.find(step) for step in ('loads.counted(', '.raise()')]
     if -1 in order or order != sorted(order):
-        failures.append('counted(_:) must run its body in the counted scope of the loads in progress and raise again '
+        failures.append('counted(of:_:) must run its body in the counted scope of the loads in progress and raise again '
                         'what that scope answers')
     if 'defer' in counted:
-        failures.append('counted(_:) leaves its scope by a defer, which an NSException skips')
+        failures.append('counted(of:_:) leaves its scope by a defer, which an NSException skips')
 if 'static let loads = LoadsInProgress { HorosObjCException.caught($0) }' not in code(loading_source):
     failures.append('the loads in progress are not counted under the exception guard of the application')
 if 'NSConditionLock' in code(loading_source):
     failures.append('%s keeps a count of its own beside the one of the module' % LOADING)
 if not scope:
-    failures.append('LoadsInProgress.counted(_:) is gone from %s' % COUNTER)
+    failures.append('LoadsInProgress.counted(of:_:) is gone from %s' % COUNTER)
 else:
-    order = [scope.find(step) for step in ('countIn()', 'caught(body)', 'countOut()', 'return raised')]
+    order = [scope.find(step) for step in ('countIn(file)', 'caught(body)', 'countOut(file)', 'return raised')]
     if -1 in order or order != sorted(order):
-        failures.append('LoadsInProgress.counted(_:) must count the load in, run the body under the guard, count the '
+        failures.append('LoadsInProgress.counted(of:_:) must count the load in, run the body under the guard, count the '
                         'load out and only then answer what the body raised')
     if 'defer' in scope:
-        failures.append('LoadsInProgress.counted(_:) counts the load out by a defer, which an NSException skips')
+        failures.append('LoadsInProgress.counted(of:_:) counts the load out by a defer, which an NSException skips')
 if not wait:
-    failures.append('LoadsInProgress.whenNoneInProgress(_:) is gone from %s' % COUNTER)
+    failures.append('LoadsInProgress.whenNoneInProgress(of:_:) is gone from %s' % COUNTER)
 else:
-    order = [wait.find(step) for step in ('count.lock(whenCondition: 0, before: Date(timeIntervalSinceNow: limit))',
-                                          'caught(body)', 'count.unlock()', 'return .ran(raised: raised)')]
+    order = [wait.find(step) for step in ('Date(timeIntervalSinceNow: limit)', 'gate.lock()', 'files.count(where: concerns)',
+                                          'gate.wait(until: end)', 'caught(body)', 'gate.unlock()\n        return .ran(raised: raised)')]
     if -1 in order or order != sorted(order) or 'defer' in wait:
-        failures.append('whenNoneInProgress(_:) must wait for no load, run the body under the guard, leave the count and '
+        failures.append('whenNoneInProgress(of:_:) must wait for no load, run the body under the guard, leave the count and '
                         'only then answer what the body raised')
 if 'public static let purgeLimit: TimeInterval = 10' not in counter:
     failures.append('the purge no longer waits ten seconds at most')
-if 'loads.whenNoneInProgress {' not in purge or 'during 10 secs : purgeCacheLock condition: %d' not in purge:
-    failures.append('purge() no longer waits for the loads in progress, or no longer logs that it gave up')
-if 'DCMPixParsedFileCache.counted {' not in load:
+if 'loads.whenNoneInProgress(of: leaves) {' not in purge or 'during 10 secs : purgeCacheLock condition: %d' not in purge:
+    failures.append('the purge no longer waits for the loads in progress, or no longer logs that it gave up')
+if 'drop { _ in true }' not in code(body(loading_source, '    static func purge() {')):
+    failures.append('purge() no longer drops every file')
+if 'DCMPixParsedFileCache.counted(of: key) {' not in load:
     failures.append('loadDICOM() no longer runs its load in DCMPixParsedFileCache.counted')
-for call in ('countIn()', 'countOut()'):
+for call in ('countIn(file)', 'countOut(file)'):
     found = len(re.findall(r'(?<!func )\b%s' % re.escape(call), counter))
     if found != 1 or scope.count(call) != 1:
-        failures.append('%s must be called once, by LoadsInProgress.counted(_:): found %d' % (call, found))
+        failures.append('%s must be called once, by LoadsInProgress.counted(of:_:): found %d' % (call, found))
 callers = {}
 for path in sorted((ROOT / 'Horos/Sources').glob('*.swift')):
     found = len(re.findall(r'\bloads\s*\.\s*counted\s*\(', code(path.read_text(errors='replace'))))
     if found:
         callers[path.name] = found
 if callers != {'DCMPix+Loading.swift': 1}:
-    failures.append('the counted scope of the loads must have one caller, DCMPixParsedFileCache.counted(_:): found %s'
+    failures.append('the counted scope of the loads must have one caller, DCMPixParsedFileCache.counted(of:_:): found %s'
                     % (callers or 'no call'))
 
 if failures:
@@ -159,6 +161,7 @@ extern "C" NSMutableDictionary **ProbeParsedFiles( void) __asm__( "PARSED_FILES"
 extern "C" id *ProbeLoads( void) __asm__( "LOADS");
 // The lock of the cache, the application's own.
 extern "C" id<NSLocking> *ProbeLock( void) __asm__( "CACHE_LOCK");
+extern "C" void ProbeWatch( void) __attribute__((swiftcall)) __asm__( "CACHE_OBSERVER");
 
 // An entry of the cache that raises when the load counts its new user.
 @interface RaisingGroup : NSMutableDictionary { NSMutableDictionary *backing; }
@@ -204,6 +207,18 @@ static DCMPix *pixOf( NSString *path)
     return pix;
 }
 
+static void idlePass(CFStringRef mode)
+{
+    // A timer keeps the test process's otherwise empty run loop alive long
+    // enough to reach beforeWaiting, including in a second common mode.
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent() + 1, 0, 0, 0,
+                                                             ^(CFRunLoopTimerRef) {});
+    CFRunLoopAddTimer(CFRunLoopGetMain(), timer, mode);
+    CFRunLoopRunInMode(mode, 0.03, false);
+    CFRunLoopTimerInvalidate(timer);
+    CFRelease(timer);
+}
+
 int main( int argc, char *argv[]) {
     @autoreleasepool {
         NSString *folder = [NSString stringWithUTF8String: argv[1]];
@@ -213,6 +228,10 @@ int main( int argc, char *argv[]) {
         [[@"never read: its entry is in the cache" dataUsingEncoding: NSUTF8StringEncoding] writeToFile: cached atomically: YES];
 
         expect( loads() == 0, "a load is counted before any started");
+        ProbeWatch();
+        CFStringRef panelMode = CFSTR("test sheet mode");
+        CFRunLoopAddCommonMode(CFRunLoopGetMain(), panelMode);
+        idlePass(kCFRunLoopDefaultMode);
 
         // An early return: the file gives no parsed object.
         @autoreleasepool {
@@ -252,11 +271,16 @@ int main( int argc, char *argv[]) {
             expect( loads() == 0, "the purge left the count of loads taken");
             expect( anotherThreadTakesTheLock(), "the purge left the lock of the cache taken");
             [pix release];
+
+            [*ProbeLock() lock];
+            [*ProbeLock() lock];
+            idlePass(round == 0 ? kCFRunLoopDefaultMode : panelMode);
+            expect( anotherThreadTakesTheLock(), "the idle observer left the main thread holding the recursive lock");
         }
     }
     if( failures) { fprintf( stderr, "FAIL: %d check%s\n", failures, failures == 1 ? "" : "s"); return 1; }
     printf( "a load that returns early and two that raise inside the counted scope leave no load counted, the lock of the cache free "
-            "and the purge immediate");
+            "and the purge immediate. Main loop idle passes release all levels in both common modes");
     return 0;
 }
 '''
@@ -277,6 +301,10 @@ for placeholder, member in (('PARSED_FILES', '11parsedFiles'), ('LOADS', '5loads
         print('FAIL: DCMPix+Loading.o has no DCMPixParsedFileCache.%s' % member.lstrip('0123456789'))
         raise SystemExit(1)
     probe = probe.replace(placeholder, addressor.group(1))
+watch = re.search(r'^(_\$s\w*DCMPixParsedFileCache\w*watchTheMainRunLoopyyFZ)$', listing, re.M)
+if not watch:
+    raise SystemExit('FAIL: the app object has no main run loop observer installer')
+probe = probe.replace('CACHE_OBSERVER', watch.group(1))
 
 with tempfile.TemporaryDirectory(prefix='horos-load-count-') as name:
     work = Path(name)

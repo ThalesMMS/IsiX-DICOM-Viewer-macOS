@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -146,7 +147,24 @@ project = (root / 'Horos.xcodeproj/project.pbxproj').read_text()
 assert 'dciodvfy.lock.json in Resources' in project
 assert 'dciodvfy-x86_64.lock.json in Resources' in project
 unzip = (root / 'Horos/Scripts/Horos/Unzip.sh').read_text()
-assert 'stage-dciodvfy.py" || exit $?' in unzip and 'unzip -uo dciodvfy.zip' not in unzip
+assert 'path = DICOMUtilities/dciodvfy; sourceTree = BUILT_PRODUCTS_DIR;' in project
+assert '"$(BUILT_PRODUCTS_DIR)/DICOMUtilities/dciodvfy"' in project
+assert not re.search(r'^\s*(unzip|expand)\b.*dciodvfy', unzip, re.M)
+stage = unzip[unzip.index('validator='):unzip.index('set -- weasis-portable')]
+with tempfile.TemporaryDirectory(prefix='validator-parallel-') as directory:
+    folder = Path(directory)
+    # Isolate the default output of the actual phase from the developer checkout.
+    stage = stage.replace('"$validator" --arch', '"$validator" --output "$LOCAL" --arch')
+    local = folder / 'native/dciodvfy'
+    jobs = [subprocess.Popen(['/bin/sh', '-ec', stage],
+                            env=dict(os.environ, SRCROOT=str(root), ARCHS=arch, LOCAL=str(local),
+                                     BUILT_PRODUCTS_DIR=str(folder / arch))) for arch in locks]
+    for job in jobs:
+        assert job.wait(timeout=60) == 0
+    for arch, pin in locks.items():
+        helper = folder / arch / 'DICOMUtilities/dciodvfy'
+        assert hashlib.sha256(helper.read_bytes()).hexdigest() == pin['helperSHA256']
+    assert hashlib.sha256(local.read_bytes()).hexdigest() == locks['arm64']['helperSHA256']
 controller = (root / 'Horos/Sources/XMLController.swift').read_text()
 start = controller.index('public func verify(')
 verify = controller[start:controller.index('@IBAction', start)]

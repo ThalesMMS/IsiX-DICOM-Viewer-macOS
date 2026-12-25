@@ -12,8 +12,9 @@
 //
 // The values of the pixels inside a ROI, read from the plugin's copy of the
 // image: the pixels whose centre lies inside the ROI's outline (even-odd
-// rule), or set in a brush ROI's mask. The application's statistics
-// (computeROI) stay the application's; these are for what the legacy plugin
+// rule), or set in a brush ROI's mask. computeROI takes the application's
+// statistics of a ROI of the viewer on the viewer's own pixels; these are for
+// the ROIs and the pixels only the plugin has, and for what the legacy plugin
 // computed itself, as a median.
 
 #import "IsiXLegacyBridgeInternal.h"
@@ -32,20 +33,22 @@ static BOOL IsiXInside(NSArray<IsiXLegacyMyPoint*> *outline, double x, double y)
     return inside;
 }
 
-- (float) isixValueAtColumn: (long) column row: (long) row
-{
-    if (column < 0 || row < 0 || column >= self.pwidth || row >= self.pheight || !self.fImage) return 0;
-    long index = row * self.pwidth + column;
-    if (!self.isRGB) return self.fImage[index];
-    const unsigned char *argb = (const unsigned char*) self.fImage + index * 4;
-    return (argb[1] + argb[2] + argb[3]) / 3.f;
-}
-
 - (float*) getROIValue: (long*) numberOfValues :(IsiXLegacyROI*) roi :(float**) locations
 {
     NSMutableData *values = [NSMutableData data], *where = [NSMutableData data];
+    // Asked once: for a viewer's image each of these goes to the session.
+    const float *pixels = self.fImage;
+    const BOOL isRGB = self.isRGB;
+    const long width = self.pwidth, height = self.pheight;
     void (^take)(long, long) = ^(long column, long row) {
-        float value = [self isixValueAtColumn: column row: row], location[2] = { column, row };
+        long index = row * width + column;
+        float value = 0, location[2] = { column, row };
+        if (pixels && isRGB)
+        {
+            const unsigned char *argb = (const unsigned char*) pixels + index * 4;
+            value = (argb[1] + argb[2] + argb[3]) / 3.f;
+        }
+        else if (pixels) value = pixels[index];
         [values appendBytes: &value length: sizeof value];
         [where appendBytes: location length: sizeof location];
     };
@@ -55,13 +58,14 @@ static BOOL IsiXInside(NSArray<IsiXLegacyMyPoint*> *outline, double x, double y)
             for (long c = 0; c < roi.textureWidth; c++)
             {
                 long column = roi.textureUpLeftCornerX + c, row = roi.textureUpLeftCornerY + r;
-                if (roi.textureBuffer[r * roi.textureWidth + c] && column >= 0 && row >= 0 && column < self.pwidth && row < self.pheight)
+                if (roi.textureBuffer[r * roi.textureWidth + c] && column >= 0 && row >= 0 && column < width && row < height)
                     take(column, row);
             }
     }
     else
     {
-        NSArray<IsiXLegacyMyPoint*> *outline = roi.points;
+        // The outline the viewer shows, as the application measures it.
+        NSArray<IsiXLegacyMyPoint*> *outline = roi.splinePoints;
         if (outline.count >= 3)
         {
             double minX = INFINITY, minY = INFINITY, maxX = -INFINITY, maxY = -INFINITY;
@@ -70,8 +74,8 @@ static BOOL IsiXInside(NSArray<IsiXLegacyMyPoint*> *outline, double x, double y)
                 minX = MIN(minX, p.x); maxX = MAX(maxX, p.x);
                 minY = MIN(minY, p.y); maxY = MAX(maxY, p.y);
             }
-            long firstRow = MAX(0, (long) floor(minY)), lastRow = MIN(self.pheight - 1, (long) ceil(maxY));
-            long firstColumn = MAX(0, (long) floor(minX)), lastColumn = MIN(self.pwidth - 1, (long) ceil(maxX));
+            long firstRow = MAX(0, (long) floor(minY)), lastRow = MIN(height - 1, (long) ceil(maxY));
+            long firstColumn = MAX(0, (long) floor(minX)), lastColumn = MIN(width - 1, (long) ceil(maxX));
             // Pixel centres are at half coordinates, as ROI points are.
             for (long row = firstRow; row <= lastRow; row++)
                 for (long column = firstColumn; column <= lastColumn; column++)
@@ -89,6 +93,37 @@ static BOOL IsiXInside(NSArray<IsiXLegacyMyPoint*> *outline, double x, double y)
         memcpy(*locations, where.bytes, where.length);
     }
     return result;
+}
+
+- (IsiXLegacyROIStatistics*) isixOwnStatisticsOf: (IsiXLegacyROI*) roi
+{
+    switch (roi.type)
+    {
+        case tROI: case tOval: case tCPolygon: case tOPolygon: case tPencil: case tPlain: break;
+        default: return nil;
+    }
+    if (!self.fImage) return nil;
+    long count = 0;
+    float *values = [self getROIValue: &count :roi :NULL];
+    IsiXLegacyROIStatistics *statistics = nil;
+    if (count > 0)
+    {
+        double total = 0, squares = 0;
+        float low = values[0], high = values[0];
+        for (long i = 0; i < count; i++)
+        {
+            total += values[i];
+            if (values[i] < low) low = values[i];
+            if (values[i] > high) high = values[i];
+        }
+        double mean = total / count;
+        for (long i = 0; i < count; i++) squares += (values[i] - mean) * (values[i] - mean);
+        // The deviation of a sample (n - 1), as the application's; one pixel has none.
+        statistics = [[IsiXLegacyROIStatistics alloc] initWithMean: mean deviation: count > 1 ? sqrt(squares / (count - 1)) : 0
+                                                           minimum: low maximum: high total: total];
+    }
+    free(values);
+    return statistics;
 }
 
 @end

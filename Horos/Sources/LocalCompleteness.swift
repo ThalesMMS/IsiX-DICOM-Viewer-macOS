@@ -80,10 +80,11 @@ public final class LocalCompleteness: NSObject {
         guard remoteCountIsKnown else {
             return localCount > 0 ? "? (\(localCount) local)" : "?"
         }
-        let percent = Int((fraction * 100).rounded())
         if exceedsRemote {
             return ">100% (\(localCount)/\(remoteCount))"
         }
+        // Rounded, but 100 only when nothing is missing and 0 only when nothing is here.
+        let percent = isComplete ? 100 : min(max(Int((fraction * 100).rounded()), localCount > 0 ? 1 : 0), 99)
         let text = "\(percent)% (\(localCount)/\(remoteCount))"
         return unsendableCount > 0 && !completeButExpectedAbsences ? text + " · \(unsendableCount) not sendable" : text
     }

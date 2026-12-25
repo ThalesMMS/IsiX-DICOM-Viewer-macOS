@@ -57,15 +57,129 @@ extension DCMTKQueryNode {
     static let retrieveInventories: RetrieveInventoryStore = {
         let store = RetrieveInventoryStore()
         store.observe(.default, storesCompleted: Notification.Name("HorosDICOMStoreCompleted"),
+                      storesProgressed: Notification.Name("HorosDICOMStoreProgressed"),
+                      versionsKept: Notification.Name("HorosOwnReportVersionKept"),
                       databaseChanges: [.NSManagedObjectContextDidSave, .NSManagedObjectContextObjectsDidChange])
         return store
     }()
 
-    /// What a retrieve finds already here: the series of the active local
-    /// database, read on its private queue from any thread. A node of a query
-    /// tree is made by nibs and plugins, which the graph does not reach: it
-    /// takes the graph of the single entry, as its imports do.
-    static let localSeries: any LocalSeriesReading = DatabaseIngest.process.processGraph.localStudyReader(reading: .activeLocal)
+    /// The database the retrieve of this node under way fills and is judged by:
+    /// the one that was active when it began, whatever database is opened
+    /// meanwhile. The active one for a node that is not retrieving into a
+    /// database here: its row says what is in the one that is open.
+    var retrieveDatabase: DicomDatabase? {
+        guard let folder = retrieveDatabaseFolder.current else { return DicomDatabase.activeLocal() }
+        return DicomDatabase.existingDatabase(atPath: folder)
+    }
+
+    /// What a retrieve finds already here: the series of its database, read on
+    /// its private queue from any thread. A node of a query tree is made by nibs
+    /// and plugins, which the graph does not reach: it takes the graph of the
+    /// single entry, as its imports do.
+    private var localSeries: any LocalSeriesReading {
+        DatabaseIngest.process.processGraph.localStudyReader(reading: .retrieve { [self] in retrieveDatabase })
+    }
+
+    /// The patient this node's answer gives the study, or the study of the
+    /// series; nil for a node that does not say.
+    var answeredPatient: StudyPatientIdentity? {
+        guard let study = self as? DCMTKStudyQueryNode ?? (self as? DCMTKSeriesQueryNode)?.study else { return nil }
+        return StudyPatientIdentity(patientID: study.patientIDValue, name: study.nameValue, databaseKey: study.patientUID())
+    }
+
+    /// Among local copies of this node's study, the one of its patient; nil
+    /// when each is under another. The first one for a node that does not say.
+    func ownCopy(among copies: [DicomStudy]) -> DicomStudy? {
+        guard let patient = answeredPatient else { return copies.first }
+        return patient.choose(among: copies) { StudyPatientIdentity($0) }
+    }
+
+    /// The studies retrieved for the patient of an answer that the node sent
+    /// under another, whole or in part: it corrected its index and not all it
+    /// sends, and asking again brings the same files. Until the app quits, the
+    /// copy here then counts as received, as it does for the patient it is of.
+    private static let sentAsAnothers = Mutex<Set<[String]>>([])
+    /// Those of them whose last retrieve told it, and who waits to open the study has not asked since.
+    private static let toldByRetrieve = Mutex<Set<[String]>>([])
+
+    private func sentAsAnothersKey(_ patient: StudyPatientIdentity) -> [String] {
+        [inventoryEndpoint(), inventoryStudyUID ?? "", patient.patientID ?? "", patient.name ?? ""]
+    }
+
+    /// Whether the node was seen to send this study under another patient than
+    /// it answers.
+    private var isSentAsAnothers: Bool {
+        guard let patient = answeredPatient else { return false }
+        let key = sentAsAnothersKey(patient)
+        return Self.sentAsAnothers.withLock { $0.contains(key) }
+    }
+
+    /// The patient a local copy of this node's study has to be of to count as
+    /// received; nil when any does.
+    var patientOfCopies: StudyPatientIdentity? { isSentAsAnothers ? nil : answeredPatient }
+
+    /// What is here of this node's study, without a copy under another
+    /// patient: that one was received before the study was corrected.
+    private var localSeriesOfPatient: PatientSeriesReader {
+        let patient = patientOfCopies
+        return PatientSeriesReader(reader: localSeries, patient: patient)
+    }
+
+    /// Tells that what the node sent of this study is under another patient,
+    /// and whose, when it was seen to send it so; answers whether it told. The
+    /// study asked for is then not here to be opened, and another patient's is
+    /// not opened in its place. `copies` are the patients of its local copies:
+    /// with one that is not another's, only a part came so.
+    ///
+    /// A retrieve says so as it ends (`endingRetrieve`). What waits to open the
+    /// study then finds it told, and does not tell it twice.
+    @discardableResult
+    func tellStudySentAsAnothers(copies: [StudyPatientIdentity], endingRetrieve: Bool = false) -> Bool {
+        guard isSentAsAnothers, let patient = answeredPatient, let other = copies.first(where: { patient.isAnother(than: $0) }) else { return false }
+        let key = sentAsAnothersKey(patient)
+        let told = Self.toldByRetrieve.withLock { told in
+            if endingRetrieve {
+                told.insert(key)
+                return false
+            }
+            return told.remove(key) != nil
+        }
+        if told { return true }
+        func text(_ patient: StudyPatientIdentity) -> String {
+            String(format: "%@ (%@)", (patient.name ?? "").replacingOccurrences(of: "^", with: " "), patient.patientID ?? "")
+        }
+        let partly = copies.contains { !patient.isAnother(than: $0) }
+        let message = partly
+            ? NSLocalizedString("The server lists this study under %1$@, but sent part of it under another patient: %2$@. That part is in the database under that patient.",
+                                comment: "notice of a retrieve; each patient's name and ID")
+            : NSLocalizedString("The server lists this study under %1$@, but sent it under another patient: %2$@. It is in the database under that patient, and is not opened by itself.",
+                                comment: "notice of a retrieve; each patient's name and ID")
+        Self.postNotice(NSLocalizedString("DICOM Query & Retrieve", comment: ""), String(format: message, text(patient), text(other)))
+        return true
+    }
+
+    /// Forgets that a retrieve told it: another one begins, or the person asks
+    /// for the study again, and is told again.
+    func forgetStudySentAsAnothersTold() {
+        guard let patient = answeredPatient else { return }
+        let key = sentAsAnothersKey(patient)
+        Self.toldByRetrieve.withLock { _ = $0.remove(key) }
+    }
+
+    /// Called when instances this retrieve received did not reach the index:
+    /// notes a study some of which they are, here under another patient, and
+    /// answers the patients of its series, that one first.
+    func noteStudySentAsAnothers() -> [StudyPatientIdentity] {
+        guard let patient = answeredPatient, let studyUID = inventoryStudyUID, let inventory = currentRetrieveInventory(),
+              let series = try? localSeries.series(ofStudyInstanceUID: studyUID) else { return [] }
+        let sent = series.filter { patient.isAnother(than: $0.patient) && inventory.awaitsImport(ofAnyOf: $0.sopInstanceUIDs) }
+        guard !sent.isEmpty else { return [] }
+        NSLog("---- the node sent the study %@, or part of it, under another patient than it answered", studyUID)
+        let key = sentAsAnothersKey(patient)
+        Self.sentAsAnothers.withLock { _ = $0.insert(key) }
+        inventory.invalidateImportRefresh()
+        return (sent + series).compactMap(\.patient)
+    }
 
     /// The inventory this retrieve began, without loading one.
     @objc func currentRetrieveInventory() -> RetrieveInventory? {
@@ -103,7 +217,7 @@ extension DCMTKQueryNode {
         if let inventory = currentRetrieveInventory() { return inventory }
         guard let study = inventoryStudyUID, !study.isEmpty else { return nil }
         guard let loaded = Self.retrieveInventories.load(study: study, series: inventorySeriesUID, endpoint: inventoryEndpoint(),
-                                                         database: DicomDatabase.activeLocal()?.dataBaseDirPath ?? "") else { return nil }
+                                                         database: retrieveDatabase?.dataBaseDirPath ?? "") else { return nil }
         // Another thread may have loaded or begun one while this one read the disk.
         return retrieveInventoryStorage.modify { current in
             if current == nil { current = loaded }
@@ -126,13 +240,13 @@ extension DCMTKQueryNode {
         return inventory
     }
 
-    /// Reconciles the inventory with what the local database holds now;
-    /// answers whether anything changed.
+    /// Reconciles the inventory with what the database of the retrieve holds
+    /// now; answers whether anything changed. Nothing does once it is closed.
     @objc @discardableResult
     func refreshRetrieveInventory() -> Bool {
-        guard let inventory = retrieveInventory, inventory.beginImportRefresh() else { return false }
+        guard retrieveDatabase != nil, let inventory = retrieveInventory, inventory.beginImportRefresh() else { return false }
         do {
-            return try inventory.refreshImported(from: Self.localSeries)
+            return try inventory.refreshImported(from: localSeriesOfPatient)
         } catch {
             NSLog("---- retrieve inventory: the local instances of %@ could not be read: %@", inventoryStudyUID ?? "(null)",
                   LogText.error(error))
@@ -141,13 +255,48 @@ extension DCMTKQueryNode {
         }
     }
 
-    /// The SOP Instance UIDs of a study already in the active local database,
-    /// read on a private queue from any thread. A read that fails is logged and
+    /// Whether the last retrieve of this study or series leaves nothing to ask
+    /// for: what it listed is still here, and the node reports the same count.
+    /// What was made here and sent to the node is then in its listing too.
+    func lastRetrieveStands(reported: Int) -> Bool {
+        guard let inventory = retrieveInventory else { return false }
+        // Read again also when nothing changed here: a row of the same study
+        // under another patient shares the inventory.
+        inventory.invalidateImportRefresh()
+        refreshRetrieveInventory()
+        if inventory.standsByPeerCounters(reported: reported) { return true }
+        // A DICOMweb node lists everything it has: what it counts besides, its listing left out.
+        let listingShort = DICOMwebSources.isDICOMwebServer(extraParameters()) && inventory.unlistedCount > 0
+        return inventory.matchesReportedCount(reported) && inventory.isSatisfied && !listingShort
+    }
+
+    /// Whether `inventory`, this node's, leaves nothing to ask for: what is
+    /// missing is what the node cannot send, or of series its rules left out
+    /// and leave out still. The study is not complete for that, and the window
+    /// goes on saying so; a rule removed since has its series asked for.
+    func leavesNothingToAsk(_ inventory: RetrieveInventory) -> Bool {
+        let excluded = inventory.excludedSeries
+        guard !excluded.isEmpty else { return inventory.isSatisfied }
+        return inventory.isSatisfied(leavingOut: RetrievePlan.stillExcluded(excluded, rules: seriesExclusionRules))
+    }
+
+    /// The rules by which a retrieve of a study from this node leaves series
+    /// out: a DICOMweb node's as Locations has them now, a WADO-URI node's as
+    /// the query found them, as the retrieve reads each. C-MOVE and C-GET have none.
+    private var seriesExclusionRules: [String] {
+        let parameters = extraParameters() ?? [:]
+        if DICOMwebSources.isDICOMwebServer(parameters) { return DICOMwebSources.node(forServer: parameters)?.excludedSeries ?? [] }
+        guard Int(Self.int32(parameters["retrieveMode"])) == DICOMRetrieveMode.wado.rawValue else { return [] }
+        return RetrievePlan.exclusionRules(forStoredValue: parameters[RetrievePlan.wadoExclusionKey])
+    }
+
+    /// The SOP Instance UIDs of a study already in the database of the retrieve,
+    /// not under another patient, read on a private queue from any thread. A read that fails is logged and
     /// gives nothing, so the retrieve asks for every instance.
     func localSOPInstanceUIDs(ofStudy studyInstanceUID: String?, series seriesInstanceUID: String?) -> [String] {
-        guard let studyInstanceUID, !studyInstanceUID.isEmpty, DicomDatabase.activeLocal() != nil else { return [] }
+        guard let studyInstanceUID, !studyInstanceUID.isEmpty, retrieveDatabase != nil else { return [] }
         do {
-            return try Self.localSeries.sopInstanceUIDs(ofStudyInstanceUID: studyInstanceUID, seriesInstanceUID: seriesInstanceUID)
+            return try localSeriesOfPatient.sopInstanceUIDs(ofStudyInstanceUID: studyInstanceUID, seriesInstanceUID: seriesInstanceUID)
         } catch {
             let failure = error as NSError
             if dontCatchExceptions, failure.domain == HorosObjCExceptionErrorDomain,
@@ -168,22 +317,32 @@ extension DCMTKQueryNode {
             return
         }
         if retrieveInventory == nil { return }
-        let queued: Bool = synchronized {
-            if retrieveInventoryRefreshQueued { return true }
-            retrieveInventoryRefreshQueued = true
-            return false
+        let queued = retrieveInventoryRefreshLock.withLock {
+            defer { retrieveInventoryRefreshQueued = true }
+            return retrieveInventoryRefreshQueued
         }
         if queued { return }
         Self.refreshQueue.async { [self] in
             autoreleasepool {
-                synchronized { retrieveInventoryRefreshQueued = false }
+                retrieveInventoryRefreshLock.withLock { retrieveInventoryRefreshQueued = false }
                 if refreshRetrieveInventory() {
+                    tellCountHere()
                     DispatchQueue.main.async { [self] in
                         NotificationCenter.default.post(name: NSNotification.Name(Self.retrieveInventoryDidRefreshNotification), object: self)
                     }
                 }
             }
         }
+    }
+
+    /// Tells the viewers how many instances of what this node names are in the
+    /// index, and of how many when the node listed them.
+    func tellCountHere() {
+        guard let study = inventoryStudyUID, let inventory = currentRetrieveInventory() else { return }
+        let confirmed = inventory.inventoryConfirmed, viewing = RetrieveViewing.shared
+        if confirmed { viewing.expectedCount(studyUID: study, seriesUID: inventorySeriesUID, expected: inventory.scopeExpectedCount) }
+        viewing.importedCountChanged(studyUID: study, seriesUID: inventorySeriesUID,
+                                     localCount: confirmed ? inventory.scopeImportedCount : inventory.localUniqueCount)
     }
 
     /// Lists what a DIMSE retrieve of this node expects, as the inventory it
@@ -249,7 +408,7 @@ extension DCMTKQueryNode {
                   listing == .notImplemented ? refusalStatus.map { " (C-FIND status \(RetrieveListing.text(ofStatus: Int($0))))" } ?? "" : "")
         }
         replaceRetrieveInventory(Self.retrieveInventories.begin(study: study, series: inventorySeriesUID, endpoint: inventoryEndpoint(),
-                                                                database: DicomDatabase.activeLocal()?.dataBaseDirPath ?? "",
+                                                                database: retrieveDatabase?.dataBaseDirPath ?? "",
                                                                 instances: instances, confirmed: confirmed && !Thread.current.isCancelled,
                                                                 reported: numberImagesValue?.intValue ?? 0, seriesReported: seriesCounts.mapValues { $0.intValue },
                                                                 listing: listing, listingStatus: refusalStatus))
@@ -258,6 +417,18 @@ extension DCMTKQueryNode {
         // A forced retrieve asks again for what the peer said it cannot send.
         if noSmartMode { currentRetrieveInventory()?.forgetPeerFailures() }
         refreshRetrieveInventory()
+    }
+
+    /// Why the retrieve that has just ended did not arrive whole, for the
+    /// notification of one nobody asked for by hand: what failed in it
+    /// (`quietFailure`), and how the study stands when its listing is known.
+    var incompleteRetrieveReason: String {
+        if let error = reportedDICOMwebError { return error.localizedDescription }
+        let failure = quietFailure?.current, inventory = currentRetrieveInventory()
+        let standing = failure == nil || inventory?.inventoryConfirmed == true
+            ? inventory?.summary(localized: { NSLocalizedString($0, comment: "how a retrieve stands, in the notice of an incomplete retrieve") })
+            : nil
+        return [failure, standing].compactMap { $0 }.joined(separator: "\n")
     }
 
     /// Says in the activity window and the notices that a retrieve was

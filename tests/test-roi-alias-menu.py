@@ -18,9 +18,11 @@ Checked here:
   same in every language's menu;
 * the command: it is validated by the rule, takes one undo step before it
   changes anything, and sets the two alias fields the archive keeps;
-* the undo snapshot, compiled as it is in ViewerController.m: a ROI shown on
-  every image comes back as one copy shared by every image, so undo and redo
-  keep it one ROI; and a ROI copy keeps the image the alias was made on.
+* the undo snapshot, compiled as it is in the sources: a ROI shown on every
+  image, or propagated as aliases without that flag, comes back as one copy
+  shared by every image and time point that lists it, so undo and redo keep it
+  one ROI, while the ROIs propagated as copies stay apart; and a ROI copy keeps
+  the image the alias was made on.
 """
 import private_tmpdir  # noqa: F401
 from pathlib import Path
@@ -148,6 +150,9 @@ from sources import class_text  # noqa: E402
 roi = class_text('ROI')
 copy = roi[re.search(r'public (?:dynamic )?func copyROI\(with zone: NSZone\?\) -> ROI\? \{', roi).start():]
 copy = copy[:copy.index('\n    }\n')]
+if 'duplicate(reduceBrush: true)' in copy:
+    copy = roi[roi.index('private func duplicate(reduceBrush: Bool) -> ROI? {'):]
+    copy = copy[:copy.index('\n    }\n')]
 if 'c._originalIndexForAlias = _originalIndexForAlias' not in copy:
     failures.append('a ROI copy forgets the image its alias was made on')
 
@@ -232,6 +237,9 @@ enum HorosObjCException {
 func viewerObjCTry(_ body: () -> Void) -> NSException? { body(); return nil }
 func check(_ condition: Bool, _ line: Int = #line) { if !condition { NSLog("FAIL line %d", line); exit(1) } }
 class ROI: NSObject, NSCopying {
+    var persistentID: UUID?
+    var isUnlistedCopy = false
+    func undoCopy() -> ROI? { copy() as? ROI }
     var isAliased = false
     var originalIndexForAlias: Int32 = 0
     required override init() {}
@@ -261,6 +269,7 @@ BODY}
 let v = Viewer()
 let alias = ROI(); alias.isAliased = true; alias.originalIndexForAlias = 1
 let a = ROI(), b = ROI()
+a.persistentID = UUID()
 let other = ROI(); other.isAliased = true; other.originalIndexForAlias = 0
 v.lists = [NSMutableArray(array: [NSMutableArray(array: [a, alias, other]), NSMutableArray(array: [alias, other]), NSMutableArray(array: [b, other, alias])])]
 let slices = (v.prepareObject(forUndo: "roi") as! ViewerUndoState).rois[0]
@@ -269,7 +278,20 @@ check(alias0 !== alias && alias0.isAliased && alias0.originalIndexForAlias == 1)
 check(alias0 === alias1 && alias1 === alias2)
 check(slices[0][2] === slices[1][1] && slices[1][1] === slices[2][1] && slices[0][2] !== alias0)
 check(slices[0][0] !== a && slices[2][0] !== b && slices[0][0] !== slices[2][0])
-print("undo snapshot: one shared copy per ROI shown on every image")
+check(slices[0][0].persistentID == a.persistentID && (a.copy() as? ROI)?.persistentID == nil)
+check(slices[0][0].isUnlistedCopy && !a.isUnlistedCopy)
+
+// Propagate, on some images and on every time point: the ROI is not flagged.
+let linked = ROI(), phases = ROI(), copies = [ROI(), ROI()]
+v.horos_maxMovieIndex = 2
+v.lists = [NSMutableArray(array: [NSMutableArray(array: [linked, phases, copies[0]]), NSMutableArray(array: [linked, alias])]),
+           NSMutableArray(array: [NSMutableArray(array: [phases, alias]), NSMutableArray(array: [copies[1], alias])])]
+let states = (v.prepareObject(forUndo: "roi") as! ViewerUndoState).rois
+check(states[0][0][0] === states[0][1][0] && states[0][0][0] !== linked)
+check(states[0][0][1] === states[1][0][0] && states[0][0][1] !== phases && states[0][0][1] !== states[0][0][0])
+check(states[0][1][1] === states[1][0][1] && states[1][0][1] === states[1][1][1] && states[1][1][1].isAliased)
+check(states[0][0][2] !== states[1][1][0] && states[0][0][2] !== copies[0] && states[1][1][0] !== copies[1])
+print("undo snapshot: one copy per ROI, shared by every image and time point that shows it")
 '''.replace('BODY', undo_body).replace('ADD', '' if undo_objc else undo_add)
 undo_driver = r'''
 #import <Foundation/Foundation.h>

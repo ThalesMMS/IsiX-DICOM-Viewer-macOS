@@ -167,6 +167,9 @@ public class VRView: VTKView, NSDraggingSource, NSMenuItemValidation {
     final var horos_data8: UnsafeMutablePointer<CChar>?
     /// Whether horos_data8 holds the current float volume: see -horosEnsureData8.
     final var horos_data8IsCurrent = false
+    /// In a hidden view (horosIsHiddenRenderer), whether the volume, or the
+    /// fused series, was replaced after the ray caster last drew it.
+    final var horos_volumeAwaitsCast = false, horos_fusedAwaitsCast = false
     final var horos_factor: Float = 0
     final var horos_superSampling: Float = 0
     final var horos_valueFactor: Float = 0
@@ -175,6 +178,7 @@ public class VRView: VTKView, NSDraggingSource, NSMenuItemValidation {
     final var horos_isRGB = false
     final var horos_firstTime = false
     final var horos_alertDisplayed = false
+    /// firstPixel and secondPixel, which plugins link to; the view uses neither.
     final var horos_firstPixel: Float = 0
     final var horos_secondPixel: Float = 0
     /// The conversion buffers into VTK's 16 bits (horos_srcf, horos_dst8).
@@ -225,6 +229,9 @@ public class VRView: VTKView, NSDraggingSource, NSMenuItemValidation {
     final var horos_appliedResolution = false
     final var horos_gDataValuesChanged = false
     final var horos_fullDepthMode: Int32 = 0
+    /// Over a volume in colour, which has no values to capture, whether the
+    /// ray caster of the fused series is in the capture.
+    final var horos_fusedFullDepth = false
     final var horos_fullDepthEngineCopy: Int32 = 0
     final var horos_noWaitDialog = false
     /// The wait window of the best rendering; nothing opens one any more.
@@ -433,6 +440,9 @@ public class VRView: VTKView, NSDraggingSource, NSMenuItemValidation {
     // MARK: - Life
 
     final var cinematic: CinematicDisplay?
+    final let structures = VRStructureDisplay()
+    final let volumeQuality = VolumeQualityIndicator()
+    final let volumeShadows = VolumeShadowDisplay()
 
     public override init(frame: NSRect) {
         super.init(frame: frame)
@@ -627,7 +637,10 @@ public class VRView: VTKView, NSDraggingSource, NSMenuItemValidation {
 
     /// The volume's ray caster (a vtkVolumeMapper *), made when there is none,
     /// and the volume (a vtkVolume *): pointers for the VTK adapter.
-    @objc public func mapper() -> UnsafeMutableRawPointer! { horos_vtk.mapperHandleCreatingIfNeeded() }
+    @objc public func mapper() -> UnsafeMutableRawPointer! {
+        prepareHiddenVolumeForHandle()
+        return horos_vtk.mapperHandleCreatingIfNeeded()
+    }
 
     @objc(setMapper:)
     public func setMapper(_ mapper: UnsafeMutableRawPointer!) { horos_vtk.takeMapperHandle(mapper) }

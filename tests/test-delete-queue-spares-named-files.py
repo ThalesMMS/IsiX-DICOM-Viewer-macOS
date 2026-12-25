@@ -17,7 +17,31 @@ the records out, which of its files records still name, and those stay.
   number, by name in the data folder, by path outside it. The file goes once
   its last record has. A batch of three thousand files asks the store once for
   the numbers and once for the other names. With no database open for the
-  folder the queue deletes as it did.
+  folder the queue keeps the originals and retries when the store returns.
+- linked originals: what the user deletes with the images, StudyDeletion's, asks the
+  same index: the file of a linked multiframe stays until its last frame goes, and an
+  ANALYZE pair and its empty folder go once no record names them.
+- sends: a file that a DICOM send has yet to read stays, queued and in the saved
+  queue, without a deletion thread for it at each turn of the timer, and goes
+  once the send is over.
+- waiting: the automatic cleanup counts the files that wait as space about to come
+  back. It is told of them from the moment they are queued until their batch ends,
+  whether they are in memory or in the saved queue, and of none while the saved
+  queue cannot be read.
+- rebuild: the queue that a cancelled batch left saved is ended before a rebuild
+  lists the files of the database, with the former index still there to say which
+  of them another study names. The rebuild finds those and none of a deleted study,
+  which would be back in the list with its deletion forgotten. While they wait,
+  all of them, those of a send included, are what Find Unindexed Files leaves alone.
+- link: a data folder that is a link to another disk. The images name their files
+  under the link and the folder is read where it leads: a file another image names
+  stays there too.
+- during a batch: a batch held after its first file, as one of thousands on a
+  slow disk. Saving the queue, which every change of database does on the main
+  thread, waited for its last file; it returns at once, and what was queued
+  meanwhile, a file of the batch among it, is still in the saved queue when the
+  batch ends, and goes with the next. Quitting stops the batch at the next file
+  and the next launch deletes the rest.
 - text: an image queues its file after the save of the deletion went well, so
   the index the queue asks no longer has its record.
 
@@ -63,30 +87,46 @@ import Foundation
 
 // What DatabaseDeleteQueue.swift reaches in the application.
 enum ActivityThread {
-    static func startListed(name: String, configure: (Thread) -> Void, _ body: @escaping @Sendable () -> Void) {}
+    static func startListed(name: String, keepsAwake: Bool, configure: (Thread) -> Void, _ body: @escaping @Sendable () -> Void) {
+        started += 1
+        Thread(block: body).start()
+    }
+    nonisolated(unsafe) static var started = 0
 }
 enum BrowserObjC {
     static func singularPlural(_ count: Int, _ singular: String, _ plural: String) -> String { return "\(count) \(count == 1 ? singular : plural)" }
 }
+/// Holds a batch where it says how far it is, after its first file.
+enum Pace {
+    nonisolated(unsafe) static var held = false
+    static let reached = DispatchSemaphore(value: 0), goesOn = DispatchSemaphore(value: 0)
+}
 extension Thread {
-    var status: String? { get { return nil } set {} }
+    var status: String? { get { return nil } set { if Pace.held { Pace.held = false; Pace.reached.signal(); Pace.goesOn.wait() } } }
     var progress: CGFloat { get { return 0 } set {} }
 }
+
+/// The files that sends have yet to read.
+final class Sends: @unchecked Sendable { var files: Set<String> = [] }
 
 /// The databases that are open, by their folders.
 final class DicomDatabase {
     nonisolated(unsafe) static var open: [String: DicomDatabase] = [:]
-    static func existingDatabase(atPath path: String!) -> DicomDatabase! { return open[path] }
+    /// Held by a test to make the deletion wait at the index.
+    static let asking = NSLock()
+    static func existingDatabase(atPath path: String!) -> DicomDatabase! { return asking.withLock { open[path] } }
     let folder: String
     var managedObjectContext: NSManagedObjectContext?
     init(folder: String) { self.folder = folder }
-    func dataDirPath() -> String! { return (folder as NSString).appendingPathComponent("DATABASE.noindex") }
+    var dataBaseDirPath: String! { return folder }
+    func dataDirPath() -> String! { return ((folder as NSString).appendingPathComponent("DATABASE.noindex") as NSString).resolvingSymlinksInPath }
 }
 '''
 
 DRIVER = r'''
 import CoreData
 import Foundation
+import IsiXDatabase
 
 var failures: [String] = []
 @MainActor func check(_ condition: Bool, _ message: String) { if !condition { failures.append(message) } }
@@ -125,13 +165,62 @@ let outside = (base as NSString).appendingPathComponent("elsewhere") as NSString
     }
 }
 
+// A linked image and its companion must survive a refused deletion.
+let folder = outside.appendingPathComponent("linked-pair")
+let header = (folder as NSString).appendingPathComponent("test.hdr")
+let pixels = (folder as NSString).appendingPathComponent("test.img")
+write(header)
+write(pixels)
+record(string: header)
+let readOnly = NSPersistentStoreCoordinator(managedObjectModel: model)
+_ = try readOnly.addPersistentStore(ofType: NSSQLiteStoreType, configurationName: nil,
+    at: coordinator.persistentStores[0].url, options: [NSReadOnlyPersistentStoreOption: true])
+@MainActor func removeLink(_ store: NSPersistentStoreCoordinator) throws -> Bool {
+    let worker = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+    worker.persistentStoreCoordinator = store
+    let query = NSFetchRequest<NSManagedObject>(entityName: "Image")
+    query.predicate = NSPredicate(format: "pathString == %@", header)
+    let row = try worker.fetch(query).first!
+    worker.delete(row)
+    let saved: Bool
+    do {
+        try worker.save()
+        saved = true
+    } catch {
+        worker.rollback()
+        saved = false
+    }
+    StudyDeletion.removeLinkedFiles([header], deletionSaved: saved) { IndexedDataFiles.stillNamed(among: $0, inDatabaseAt: base) }
+    return saved
+}
+check(try !removeLink(readOnly), "the read-only store accepted the deletion")
+check(files.fileExists(atPath: header) && files.fileExists(atPath: pixels), "the refused save lost the linked files")
+check(try removeLink(coordinator), "the retry on a writable store failed")
+check(!files.fileExists(atPath: folder), "the saved deletion left the pair or its empty folder")
+
+// A linked multiframe file is the file of all its frames: it goes with the last of them.
+let multiframe = outside.appendingPathComponent("multiframe.dcm")
+write(multiframe)
+let linkedFrames = [record(string: multiframe), record(string: multiframe), record(string: multiframe)]
+@MainActor func removeFrames(_ frames: [NSManagedObject]) -> StudyDeletion.OriginalsLeft {
+    try! context.performAndWait { () throws -> Void in
+        frames.forEach(context.delete)
+        try context.save()
+    }
+    return StudyDeletion.removeLinkedFiles(frames.map { _ in multiframe }, deletionSaved: true) { IndexedDataFiles.stillNamed(among: $0, inDatabaseAt: base) }
+}
+let partly = removeFrames(Array(linkedFrames[..<2]))
+check(files.fileExists(atPath: multiframe) && partly.inUse == [multiframe], "deleting two of three frames deleted the linked file, which the third shows")
+let wholly = removeFrames([linkedFrames[2]])
+check(!files.fileExists(atPath: multiframe) && wholly.inUse.isEmpty && wholly.failed.isEmpty, "a linked file stays without any of its frames")
+
 /// As the application does: the record leaves the index, the save goes well, and then its file is queued.
 @MainActor func delete(_ records: [NSManagedObject], queueing paths: [String], in queue: DatabaseDeleteQueue) {
     try! context.performAndWait { () throws -> Void in
         records.forEach(context.delete)
         try context.save()
     }
-    paths.forEach(queue.add)
+    paths.forEach { queue.add($0, in: base) }
 }
 
 let queue = DatabaseDeleteQueue()
@@ -172,20 +261,203 @@ many.forEach(write)
 let kept = [1000, 2500, 3999]
 kept.forEach { record(number: $0) }
 record(string: "150.jpg")
-many.forEach(queue.add)
+many.forEach { queue.add($0, in: base) }
 FileHandle.standardError.write(Data("BATCH BEGINS\n".utf8))
 run()
 FileHandle.standardError.write(Data("BATCH ENDS\n".utf8))
 let left = many.filter { files.fileExists(atPath: $0) }.map { ($0 as NSString).lastPathComponent }.sorted()
 check(left == ["1000.dcm", "150.jpg", "2500.dcm", "3999.dcm"], "of a batch of 3300 files, those left on the disk are \(left.count): \(left.prefix(8))")
 
-// No database is open for the folder: the queue deletes as it did.
+// Switching to another database must still consult the owning index.
+write(numbered(12))
+record(number: 12)
+write(numbered(13))
+queue.add(numbered(12), in: base)
+queue.add(numbered(13), in: base)
+run(outside as String)
+check(files.fileExists(atPath: numbered(12)), "a database switch lost an indexed file")
+check(!files.fileExists(atPath: numbered(13)), "a database switch skipped a valid deletion")
+
+// No index can be consulted. Keep both the file and the pending request.
 DicomDatabase.open = [:]
 record(number: 9)
 write(numbered(9))
-queue.add(numbered(9))
+queue.add(numbered(9), in: base)
 run()
-check(!files.fileExists(atPath: numbered(9)), "with no index to ask, the queue kept its files")
+let pending = (base as NSString).appendingPathComponent(DatabaseDeleteQueue.savedQueueName)
+check(files.fileExists(atPath: numbered(9)) && files.fileExists(atPath: pending), "unavailable index lost a file or its journal")
+DicomDatabase.open[base] = database
+run()
+check(files.fileExists(atPath: numbered(9)) && !files.fileExists(atPath: pending), "pending queue did not retry against the original index")
+
+// The files that wait, as the cleanup asks for them.
+check(queue.waitingFiles(in: base).isEmpty, "files wait after the last batch: \(queue.waitingFiles(in: base).count)")
+write(numbered(20))
+queue.add(numbered(20), in: base)
+check(queue.waitingFiles(in: base) == [numbered(20)], "a queued file does not wait")
+check(queue.waitingFiles(in: outside as String).isEmpty, "a file waits in another database")
+// The deletion under way, held at the index, and another file behind it.
+DicomDatabase.asking.lock()
+queue.startDeletion(in: { base }) { _ in }
+while queue.count > 0 {
+    check(queue.waitingFiles(in: base) == [numbered(20)], "a file stopped waiting while the queue was saved")
+}
+write(numbered(21))
+queue.add(numbered(21), in: base)
+check(queue.waitingFiles(in: base) == [numbered(20), numbered(21)], "the files of a batch in progress and behind it: \(queue.waitingFiles(in: base))")
+DicomDatabase.asking.unlock()
+queue.deleteNow(in: base) { failures in fatalError("\(failures)") }
+check(queue.waitingFiles(in: base).isEmpty && !files.fileExists(atPath: numbered(20)) && !files.fileExists(atPath: numbered(21)), "files wait after they were deleted")
+
+// Files of a send that is not over: they stay, queued and saved, and no thread starts for them alone.
+let sends = Sends()
+let sending = DatabaseDeleteQueue(filesBeingSent: { sends.files })
+sends.files = [numbered(30), numbered(31)]
+for number in 30...32 { write(numbered(number)); sending.add(numbered(number), in: base) }
+sending.deleteQueued(in: base) { reported += $0.map(\.path) }
+check(files.fileExists(atPath: numbered(30)) && files.fileExists(atPath: numbered(31)), "a file was deleted before it was sent")
+check(!files.fileExists(atPath: numbered(32)), "a file no send has stayed on the disk")
+check(sending.count == 2 && files.fileExists(atPath: pending), "the files of the send are not kept for later: \(sending.count)")
+check(sending.waitingFiles(in: base).isEmpty, "the cleanup counts the files of the send as space about to come back")
+let started = ActivityThread.started
+for _ in 0..<3 {
+    sending.takeBackSavedQueue(in: base)
+    sending.startDeletion(in: { base }) { _ in }
+}
+check(sending.count == 2 && ActivityThread.started == started, "each turn of the timer queues the files of the send again, or starts a thread for them")
+// One was sent, then the send ends; the next launch would find the last in the saved queue.
+sends.files = [numbered(31)]
+sending.deleteQueued(in: base) { reported += $0.map(\.path) }
+check(!files.fileExists(atPath: numbered(30)) && files.fileExists(atPath: numbered(31)) && sending.count == 1, "the file that was sent does not go")
+sends.files = []
+let relaunched = DatabaseDeleteQueue()
+relaunched.takeBackSavedQueue(in: base)
+check(relaunched.count == 1, "the next launch does not find the file")
+sending.deleteQueued(in: base) { reported += $0.map(\.path) }
+check(!files.fileExists(atPath: numbered(31)) && sending.count == 0 && !files.fileExists(atPath: pending), "the files stay after the send is over")
+
+// The user deletes two studies and rebuilds at once. The batch under way is cancelled as it
+// begins and leaves its queue saved; one of the files is also the file of a study that stays.
+@MainActor func scan() -> Set<String> {
+    return Set(RebuildScan.files(dataFolder: data as String, roisFolder: nil) { try? files.contentsOfDirectory(atPath: $0) })
+}
+let before = scan()
+let ofTheDeleted = record(number: 40), alsoOfTheDeleted = record(number: 41)
+record(number: 41)
+[40, 41].map(numbered).forEach(write)
+let interrupted = DatabaseDeleteQueue(filesBeingSent: { sends.files })
+delete([ofTheDeleted, alsoOfTheDeleted], queueing: [numbered(40), numbered(41)], in: interrupted)
+let batchEnded = DispatchSemaphore(value: 0)
+Thread {
+    Thread.current.cancel()
+    interrupted.deleteQueued(in: base) { failures in fatalError("\(failures)") }
+    batchEnded.signal()
+}.start()
+batchEnded.wait()
+check(interrupted.count == 0 && files.fileExists(atPath: pending), "the cancelled batch did not leave its queue saved")
+check(scan() == before.union([numbered(40), numbered(41)]), "a rebuild that does not end the queue should find the files of the deleted study: the test no longer tests it")
+sends.files = [numbered(40)]
+check(interrupted.pendingFiles(in: base) == [numbered(40), numbered(41)], "Find Unindexed Files is not told of all the files to delete")
+sends.files = []
+let rebuilding = DispatchSemaphore(value: 0)
+Thread {
+    interrupted.deleteNow(in: base) { failures in fatalError("\(failures)") }
+    rebuilding.signal()
+}.start()
+rebuilding.wait()
+check(scan() == before.union([numbered(41)]), "a rebuild finds the files of a deleted study, or not the one another study names")
+check(interrupted.pendingFiles(in: base).isEmpty && !files.fileExists(atPath: pending), "files wait after the rebuild ended the queue")
+
+/// Starts a batch of `queue` that stops after its first file, until `Pace.goesOn`.
+@MainActor func startHeldBatch(of queue: DatabaseDeleteQueue) -> DispatchSemaphore {
+    let ended = DispatchSemaphore(value: 0)
+    Pace.held = true
+    Thread {
+        queue.deleteQueued(in: base) { failures in fatalError("\(failures)") }
+        ended.signal()
+    }.start()
+    Pace.reached.wait()
+    return ended
+}
+/// Saves the queue as a change of database does; ends the test if it waits for the batch.
+@MainActor func saveDuringBatch(_ queue: DatabaseDeleteQueue) {
+    let saved = DispatchSemaphore(value: 0)
+    Thread { queue.save(in: base); saved.signal() }.start()
+    if saved.wait(timeout: .now() + 1) != .success {
+        print("FAIL: saving the queue waits for the batch in progress")
+        exit(1)
+    }
+}
+@MainActor func savedQueue() -> [String] {
+    return files.contents(atPath: pending).flatMap { try? PropertyListDecoder().decode([String].self, from: $0) } ?? []
+}
+
+// Another database is chosen during a batch. 63 is of the batch and stays, as a record names
+// it; then that record goes and 63 is queued again, with 64.
+(60...64).map(numbered).forEach(write)
+let last63 = record(number: 63)
+let switched = DatabaseDeleteQueue()
+(60...63).forEach { switched.add(numbered($0), in: base) }
+var ended = startHeldBatch(of: switched)
+check(!files.fileExists(atPath: numbered(60)) && files.fileExists(atPath: numbered(61)), "the batch is not held after its first file")
+delete([last63], queueing: [numbered(63), numbered(64)], in: switched)
+saveDuringBatch(switched)
+check(Set(savedQueue()) == Set((60...64).map(numbered)), "the files queued during a batch are not saved: \(savedQueue())")
+Pace.goesOn.signal()
+ended.wait()
+check(!files.fileExists(atPath: numbered(61)) && !files.fileExists(atPath: numbered(62)), "the batch did not go on after the queue was saved")
+check(files.fileExists(atPath: numbered(63)) && Set(savedQueue()) == [numbered(63), numbered(64)],
+      "the end of the batch lost what was queued meanwhile: \(savedQueue())")
+switched.deleteQueued(in: outside as String) { reported += $0.map(\.path) }
+check(!files.fileExists(atPath: numbered(63)) && !files.fileExists(atPath: numbered(64)) && !files.fileExists(atPath: pending) && switched.count == 0,
+      "the files queued during a batch were not deleted after it")
+
+// The application quits during a batch, with another file queued.
+(70...74).map(numbered).forEach(write)
+let quitting = DatabaseDeleteQueue()
+(70...73).forEach { quitting.add(numbered($0), in: base) }
+ended = startHeldBatch(of: quitting)
+quitting.add(numbered(74), in: base)
+check(!quitting.stop(before: Date(timeIntervalSinceNow: 0.1)), "a batch that goes on is said to have stopped")
+Pace.goesOn.signal()
+check(quitting.stop(before: Date(timeIntervalSinceNow: 5)), "the batch did not stop")
+ended.wait()
+check((71...74).allSatisfy { files.fileExists(atPath: numbered($0)) }, "the batch went on after it was asked to stop")
+quitting.save(in: base)
+quitting.deleteQueued(in: base) { reported += $0.map(\.path) }
+check((71...74).allSatisfy { files.fileExists(atPath: numbered($0)) }, "a batch started while the application quits")
+let nextLaunch = DatabaseDeleteQueue()
+nextLaunch.takeBackSavedQueue(in: base)
+nextLaunch.deleteQueued(in: base) { reported += $0.map(\.path) }
+check(!(71...74).contains { files.fileExists(atPath: numbered($0)) } && !files.fileExists(atPath: pending), "the next launch did not delete the rest")
+
+// The data folder is a link to another disk: the images name their files under the link.
+let linkedBase = outside.appendingPathComponent("linked-database") as NSString
+let disk = outside.appendingPathComponent("disk")
+for path in [linkedBase as String, disk] { try files.createDirectory(atPath: path, withIntermediateDirectories: true) }
+try files.createSymbolicLink(atPath: linkedBase.appendingPathComponent("DATABASE.noindex"), withDestinationPath: disk)
+let linkedDatabase = DicomDatabase(folder: linkedBase as String)
+linkedDatabase.managedObjectContext = context
+DicomDatabase.open[linkedBase as String] = linkedDatabase
+let underTheLink = [50, 51].map { linkedBase.appendingPathComponent("DATABASE.noindex/10000/\($0).dcm") }
+underTheLink.forEach(write)
+record(number: 50)
+let throughTheLink = DatabaseDeleteQueue()
+underTheLink.forEach { throughTheLink.add($0, in: linkedBase as String) }
+throughTheLink.deleteNow(in: linkedBase as String) { failures in fatalError("\(failures)") }
+check(files.fileExists(atPath: underTheLink[0]), "a file another image names was deleted from a data folder that is a link")
+check(!files.fileExists(atPath: underTheLink[1]), "a file nobody names stays in a data folder that is a link")
+
+let corrupt = Data([0, 1, 2, 3])
+try corrupt.write(to: URL(fileURLWithPath: pending))
+write(numbered(14))
+queue.add(numbered(14), in: base)
+queue.takeBackSavedQueue(in: base)
+queue.save(in: base)
+run()
+check(queue.waitingFiles(in: base).isEmpty, "files that an unreadable queue keeps on the disk count as space to come")
+check(files.contents(atPath: pending) == corrupt && files.fileExists(atPath: numbered(14)) && queue.count == 1,
+      "an unreadable queue was removed, overwritten, or consumed")
 check(reported.isEmpty, "the queue reported files it could not delete: \(reported)")
 
 for failure in failures { print("FAIL: \(failure)") }
@@ -229,11 +501,42 @@ start = image.find('    public override func validateForDelete() throws {')
 if start < 0:
     fail('validateForDelete not found in ' + IMAGE)
 deleting = image[start:image.index('\n    }\n', start)]
-queued = deleting.find('queueForDeletion(path)')
+queued = deleting.find('queueForDeletion(path, in: folder)')
 after_save = deleting.find('context.perform(afterSuccessfulSave: {')
 if queued < 0 or after_save < 0 or after_save > queued:
     fail('an image no longer queues its file after the save of its deletion went well: the index the queue asks could still have its record')
 if deleting.count('queueForDeletion(') != 2:
     fail('an image queues its file somewhere else than after the save')
+if not revision:
+    # The rebuild of the browser: on its thread, before the index changes, with the folder read while the browser has its database.
+    maintenance = (root / 'Horos/Sources/BrowserController+DatabaseMaintenance.swift').read_text()
+    start = maintenance[maintenance.index('    func startRebuild(complete: Bool)'):]
+    start = start[:start.index('\n    }\n')]
+    places = [start.find(text) for text in ('let folder = self.database?.baseDirPath', 'browser.database = nil', 'ActivityThread.startUnlisted(',
+                                            'StudyDeletionJob.finishDeletions(in: folder, for: browser)', 'rebuilding.rebuildIndex(complete: complete)')]
+    if -1 in places or places != sorted(places):
+        fail('the rebuild does not end the pending deletions before it reads the files: %s' % places)
+    finish = (root / 'Horos/Sources/StudyDeletionJob.swift').read_text()
+    finish = finish[finish.index('static func finishDeletions('):]
+    # A move of the database, unlike a change of it, waits: the paths of the files are in the folder that moves.
+    agreement = (root / 'Horos/Sources/BrowserQuitAgreement.swift').read_text()
+    if not 0 <= agreement.find('deleteQueue.waitForBatch()') < agreement.find('        closeViewersAndDetachDatabase()'):
+        fail('the database can move while its files are being deleted')
+    if '.deleteQueue.deleteNow(in: folder,' not in finish[:finish.index('\n    }\n')]:
+        fail('finishDeletions does not empty the queue of the folder')
+print('ok: rebuild - the pending deletions end before a rebuild lists the files')
+print('ok: sends - a file goes once it was sent')
+print('ok: waiting - the cleanup is told of the queued files until they are gone')
+print('ok: during a batch - saving the queue does not wait, nothing queued is lost, and quitting stops at the next file')
 print('ok: text - an image queues its file once the save that took its record out went well')
+if not revision:
+    backlog = (root / 'Horos/Sources/StoredThumbnailBacklog.swift').read_text()
+    if not 0 <= backlog.find('guard !preferences[NetworkPreferences.hidesListenerErrors]') < backlog.find('removeStudyThatEndedTheApplication(database, context)'):
+        fail('a hidden recovery prompt could still delete a study')
+    if not 0 <= backlog.find('let answer = HorosAlertPanel.run(') < backlog.find('guard answer == HorosAlertPanel.defaultResponse') < backlog.find('context.delete(doomed)'):
+        fail('thumbnail recovery can delete a study without explicit confirmation')
+    if 'ThumbnailPath' in (root / 'Horos/Sources/DicomSeries.swift').read_text() or 'id.write(toFile: marker' not in backlog:
+        fail('thumbnail recovery markers must be confined to the backlog operation')
+    if '@objc(searchDeadProcesses)' not in (root / 'Horos/Sources/BrowserController+StudyList.swift').read_text():
+        fail('the legacy browser selector disappeared')
 print('PASS: the delete queue leaves on the disk a file that a record of the index still names')

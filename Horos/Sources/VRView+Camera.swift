@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXImaging
 import IsiXVolumeRendering
 
 // The camera of VRView: the Camera objects the presets, the fly-through and
@@ -161,6 +162,8 @@ extension VRView {
         if planeCount >= 0 {
             copyCropCorners(to: cam, planeCount: planeCount, origins: cropOrigins, normals: cropNormals)
         }
+        // Without a crop, the planes just read are the box's, around the volume.
+        if planeCount == 6 && !vtk.hasAppliedCrop { cam.markWithoutCrop() }
 
         // fusion percentage
         cam.fusionPercentage = horos_blendingFactor
@@ -237,9 +240,15 @@ extension VRView {
             cropNormals[3 * i + 2] = Double(plane.normal.z)
         }
 
-        vtk.setCropPlanesOrigins(cropOrigins, normals: cropNormals)
+        if cam.holdsNoCrop {
+            // Taken without a crop: none is put, and the one in place goes.
+            vtk.removeCrop()
+        } else {
+            vtk.setCropPlanesOrigins(cropOrigins, normals: cropNormals)
+        }
 
         vtk.hideCropBox()
+        restoreUnplacedCrop()
 
         // fusion percentage
         setBlendingFactor(cam.fusionPercentage)
@@ -463,6 +472,7 @@ extension VRView {
         if let measurementTools, let measurementCell {
             measurementTools.setToolTip(measurementHelp, for: measurementCell)
         }
+        measurementCell?.setAccessibilityLabel(NSLocalizedString("Length", comment: ""))
         measurementCell?.setAccessibilityHelp(measurementHelp)
 
         if vtk.cameraParallelProjection {
@@ -731,45 +741,30 @@ extension VRView {
             phi -= 180
         }
 
-        let angles = String(format: "S-I: %2.1f\nL-R: %2.1f\nRoll: %2.1f", Double(theta) - 90.0, Double(psi), Double(phi))
-        vtk.setOrientationText(angles, at: 4)
+        let context = volumeOrientation
+        let letters = context.displayLetters
+        let angles = String(format: "%@-%@: %2.1f\n%@-%@: %2.1f\nRoll: %2.1f",
+                            context == .biped ? "S" : letters.superior, context == .biped ? "I" : letters.inferior,
+                            Double(theta) - 90.0, context == .biped ? "L" : letters.left, context == .biped ? "R" : letters.right,
+                            Double(psi), Double(phi))
+        vtk.setOrientationText(context.limitation ?? angles, at: 4)
 
-        vtk.setOrientationText(orientationText(Array(vectors[0..<3]), inversion: true), at: 0)
-        vtk.setOrientationText(orientationText(Array(vectors[0..<3]), inversion: false), at: 1)
-        vtk.setOrientationText(orientationText(Array(vectors[3..<6]), inversion: false), at: 2)
-        vtk.setOrientationText(orientationText(Array(vectors[3..<6]), inversion: true), at: 3)
+        let row = (vectors[0], vectors[1], vectors[2]), column = (vectors[3], vectors[4], vectors[5])
+        vtk.setOrientationText(letters.text(row, inverted: true) + " ", at: 0)
+        vtk.setOrientationText(letters.text(row, inverted: false) + " ", at: 1)
+        vtk.setOrientationText(letters.text(column, inverted: false) + " ", at: 2)
+        vtk.setOrientationText(letters.text(column, inverted: true) + " ", at: 3)
     }
 
-    /// The letters of up to three axes of `vector`, the largest first, and a space.
-    private func orientationText(_ vector: [Float], inversion inv: Bool) -> String {
-        let sign: Float = inv ? -1 : 1
-        let orientationX = sign * vector[0] < 0 ? NSLocalizedString("R", comment: "R: Right") : NSLocalizedString("L", comment: "L: Left")
-        let orientationY = sign * vector[1] < 0 ? NSLocalizedString("A", comment: "A: Anterior") : NSLocalizedString("P", comment: "P: Posterior")
-        let orientationZ = sign * vector[2] < 0 ? NSLocalizedString("I", comment: "I: Inferior") : NSLocalizedString("S", comment: "S: Superior")
-
-        var optr = ""
-        var absX = abs(vector[0]), absY = abs(vector[1]), absZ = abs(vector[2])
-
-        // get first 3 AXIS
-        for _ in 0..<3 {
-            if Double(absX) > 0.2 && absX >= absY && absX >= absZ {
-                optr += orientationX; absX = 0
-            } else if Double(absY) > 0.2 && absY >= absX && absY >= absZ {
-                optr += orientationY; absY = 0
-            } else if Double(absZ) > 0.2 && absZ >= absX && absZ >= absY {
-                optr += orientationZ; absZ = 0
-            } else {
-                break
-            }
-        }
-
-        return optr + " "
+    var volumeOrientation: AnatomicalOrientation {
+        DCMPix.orientationOfVolume(horos_pixList, first: horos_firstObject)
     }
 
     @objc(getOrientationText:vector:inversion:)
     func getOrientationText(_ o: UnsafeMutablePointer<CChar>!, vector: UnsafeMutablePointer<Float>!, inversion inv: Bool) {
-        let text = orientationText([vector[0], vector[1], vector[2]], inversion: inv)
-        _ = text.withCString { strcpy(o, $0) }
+        guard let o, let vector else { return }
+        let text = volumeOrientation.displayLetters.text((vector[0], vector[1], vector[2]), inverted: inv)
+        strcpy(o, text + " ")
     }
 
     // MARK: - Window centre

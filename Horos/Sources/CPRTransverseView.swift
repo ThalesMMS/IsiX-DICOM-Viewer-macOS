@@ -38,6 +38,8 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXImaging
+import simd
 
 // The OpenGL enumerants ROICanvasGL.h names, which Swift cannot import: that
 // header imports Horos-Swift.h.
@@ -62,23 +64,6 @@ private func roiVertex2f(_ x: Float, _ y: Float) { ROICanvas.current?.vertex(x: 
 private func roiLoadIdentity() { ROICanvas.current?.loadIdentity() }
 private func roiScalef(_ x: Float, _ y: Float, _ z: Float) { ROICanvas.current?.scale(x: Double(x), y: Double(y), z: Double(z)) }
 private func roiTranslatef(_ x: Float, _ y: Float, _ z: Float) { ROICanvas.current?.translate(x: Double(x), y: Double(y), z: Double(z)) }
-
-/// A float converted to int as the arm64 code of the former C did (fcvtzs):
-/// toward zero, saturated, NaN to 0; a Swift conversion traps instead.
-private func cInt32(_ x: Double) -> Int32 {
-    if x.isNaN { return 0 }
-    if x >= 2147483647.0 { return Int32.max }
-    if x <= -2147483648.0 { return Int32.min }
-    return Int32(x)
-}
-
-/// A double converted to NSUInteger as the arm64 code of the former C did
-/// (fcvtzu): toward zero, saturated, negative and NaN to 0.
-private func cUInt(_ x: Double) -> UInt {
-    if x.isNaN || x <= 0 { return 0 }
-    if x >= 18446744073709551615.0 { return UInt.max }
-    return UInt(x)
-}
 
 /// The MIN and MAX macros of Foundation, which differ from Swift's min and max
 /// when an operand is NaN.
@@ -109,7 +94,7 @@ public final class CPRTransverseView: DCMView {
     /// _delegate: assigned, not retained.
     private unowned(unsafe) var _delegate: CPRViewDelegate? = nil
 
-    private var _curvedPath: CPRCurvedPath? = nil
+    private(set) var _curvedPath: CPRCurvedPath? = nil
     private var _displayInfo: CPRDisplayInfo? = nil
     private var _sectionType: Int = 0
     private var _sectionWidth: CGFloat = 0
@@ -126,7 +111,7 @@ public final class CPRTransverseView: DCMView {
 
     private var _renderingScale: CGFloat = 0
 
-    private var previousScale: Float = 0
+    private(set) var previousScale: Float = 0
 
     private var stanStringAttrib: NSMutableDictionary? = nil
 
@@ -137,6 +122,12 @@ public final class CPRTransverseView: DCMView {
     /// generator, so this stays nil unless a plugin stores one, which the
     /// view then releases with itself.
     var _generator: CPRGenerator? = nil
+
+    /// The ROIs of the sections of the path that are not on screen.
+    let planeROIs = ReconstructionPlaneROIs()
+
+    /// The section on screen.
+    private var shownSection: Section?
 
     // The former -dealloc only released _volumeData, _generatedVolumeData,
     // _curvedPath, _displayInfo, _lastRequest and stanStringAttrib: Swift
@@ -218,6 +209,7 @@ public final class CPRTransverseView: DCMView {
         set {
             if newValue !== _volumeData {
                 _volumeData = newValue
+                lastRequest = nil
                 self._setNeedsNewRequest()
             }
         }
@@ -388,39 +380,25 @@ public final class CPRTransverseView: DCMView {
     }
 
     public override func mouseDown(with event: NSEvent) {
+        self.cprController?.pathSteps.end()
         previousScale = self.scaleValue
 
         var clickCount: Int32 = 1
 
         if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .leftMouseUp || event.type == .rightMouseUp {
-            clickCount = Int32(truncatingIfNeeded: event.clickCount)
+            clickCount = Int32(truncatingIfNeeded: ViewROIEditing.clickCount(event.clickCount))
         }
 
         if clickCount == 2 {
             var tempPt = self.convert(event.locationInWindow, from: nil)
             tempPt = self.convert(fromNSView2GL: tempPt)
 
-            let windowController = self.cprController
-
             let tool = self.getTool(event)
 
             if self.roiTool(tool) && self.click(inROI: tempPt) != nil {
                 self.cprController?.roiGetInfo(self)
-            } else if frameZoomed.boolValue == false {
-                splitPosition.0 = cInt32(Double((windowController?.mprView1?.frame.origin.x ?? 0) + (windowController?.mprView1?.frame.size.width ?? 0)))	// vert
-                splitPosition.1 = cInt32(Double((windowController?.mprView1?.frame.origin.y ?? 0) + (windowController?.mprView1?.frame.size.height ?? 0)))	// hori12
-                splitPosition.2 = cInt32(Double((windowController?.mprView3?.frame.origin.y ?? 0) + (windowController?.mprView3?.frame.size.height ?? 0)))	// horiz2
-
-                frameZoomed = ObjCBool(true)
-
-                windowController?.verticalSplit?.setPosition(windowController?.verticalSplit?.minPossiblePositionOfDivider(at: 0) ?? 0, ofDividerAt: 0)
-                windowController?.horizontalSplit1?.setPosition(windowController?.horizontalSplit1?.minPossiblePositionOfDivider(at: 0) ?? 0, ofDividerAt: 0)
-                windowController?.horizontalSplit2?.setPosition(windowController?.horizontalSplit2?.minPossiblePositionOfDivider(at: 0) ?? 0, ofDividerAt: 0)
             } else {
-                frameZoomed = ObjCBool(false)
-                windowController?.verticalSplit?.setPosition(CGFloat(splitPosition.0), ofDividerAt: 0)
-                windowController?.horizontalSplit1?.setPosition(CGFloat(splitPosition.1), ofDividerAt: 0)
-                windowController?.horizontalSplit2?.setPosition(CGFloat(splitPosition.2), ofDividerAt: 0)
+                self.cprController?.togglePaneZoom(ofPlane: nil)
             }
         } else {
             super.mouseDown(with: event)
@@ -438,7 +416,9 @@ public final class CPRTransverseView: DCMView {
     }
 
     @objc(pixelsPerMm) public dynamic func pixelsPerMm() -> Float {
-        return Float(CGFloat(self.curDCM?.pwidth ?? 0) / (_sectionWidth / _renderingScale))
+        guard _sectionWidth > 0, _renderingScale > 0 else { return 0 }
+        let scale = Float(CGFloat(self.curDCM?.pwidth ?? 0) / (_sectionWidth / _renderingScale))
+        return scale.isFinite ? scale : 0
     }
 
     public override func mouseMoved(with theEvent: NSEvent) {
@@ -460,7 +440,7 @@ public final class CPRTransverseView: DCMView {
                 line = N3LineMake(N3VectorMake(CGFloat(self.curDCM?.pwidth ?? 0) / 2.0, 0, 0), N3VectorMake(0, 1, 0))
                 line = N3LineApplyTransform(line, N3AffineTransformInvert(self.viewToPixTransform()))
 
-                if N3VectorDistanceToLine(N3VectorMakeFromNSPoint(viewPoint), line) < 20.0 {
+                if pixelsPerMm > 0 && N3VectorDistanceToLine(N3VectorMakeFromNSPoint(viewPoint), line) < 20.0 {
                     newMouseTransverseSectionType = _sectionType
                     newMouseTransverseSectionDistance = (pixVector.y - CGFloat(self.curDCM?.pheight ?? 0) / 2.0) / pixelsPerMm
                 } else {
@@ -527,26 +507,31 @@ public final class CPRTransverseView: DCMView {
     }
 
     public override func scrollWheel(with theEvent: NSEvent) {
+        // A step that leaves the path as it is, at an end of it too, is no edit.
+        guard let path = _curvedPath else { return }
+
         if theEvent.modifierFlags.contains(.command) {
-            let transverseSectionSpacing = cMin(cMax((_curvedPath?.transverseSectionSpacing ?? 0) + theEvent.deltaY * 0.4, 0.0), 300)
-
-            _delegate?.cprViewWillEditCurvedPath?(self)
-
-            _curvedPath?.transverseSectionSpacing = transverseSectionSpacing
-
-            _delegate?.cprViewDidEditCurvedPath?(self)
-
-            self._setNeedsNewRequest()
+            let spacing = cMin(cMax(path.transverseSectionSpacing + theEvent.deltaY * 0.4, 0.0), 300)
+            if spacing != path.transverseSectionSpacing {
+                self._wheelStep(.sectionSpacing, theEvent) { path.transverseSectionSpacing = spacing }
+            }
         } else {
-            var transverseSectionPosition: CGFloat
-
-            transverseSectionPosition = cMin(cMax((_curvedPath?.transverseSectionPosition ?? 0) + theEvent.deltaY * 0.002, 0.0), 1.0)
-
-            _delegate?.cprViewWillEditCurvedPath?(self)
-            _curvedPath?.transverseSectionPosition = transverseSectionPosition
-            _delegate?.cprViewDidEditCurvedPath?(self)
-            self._setNeedsNewRequest()
+            let position = cMin(cMax(path.transverseSectionPosition + theEvent.deltaY * 0.002, 0.0), 1.0)
+            if position != path.transverseSectionPosition {
+                self._wheelStep(.sectionPosition, theEvent) { path.transverseSectionPosition = position }
+            }
         }
+    }
+
+    /// A wheel step that changes the path. Those of one scroll are one edit to undo.
+    private func _wheelStep(_ adjustment: CurvedPathAdjustment, _ event: NSEvent, _ change: () -> Void) {
+        let controller = self.cprController
+        controller?.pathSteps.beginStep(from: self, adjustment, at: event.timestamp)
+        _delegate?.cprViewWillEditCurvedPath?(self)
+        change()
+        _delegate?.cprViewDidEditCurvedPath?(self)
+        controller?.pathSteps.endStep()
+        self._setNeedsNewRequest()
     }
 
     public override func drawFrame(_ aRect: NSRect) {
@@ -563,12 +548,13 @@ public final class CPRTransverseView: DCMView {
         // [rArray retain], balanced by the autorelease below.
         if let rArray = rArray { _ = Unmanaged.passUnretained(rArray).retain() }
 
+        let origin = DCMPix.originCorrected(accordingToOrientation: self.curDCM) // as a paste takes it
         var i = 0
         while i < (rArray?.count ?? 0) {
             let r = rArray!.object(at: i) as! ROI
 
             r.displayCMOrPixels = true // We don't want the value in pixels
-            r.imageOrigin = NSMakePoint(CGFloat(self.curDCM?.originX ?? 0), CGFloat(self.curDCM?.originY ?? 0))
+            r.imageOrigin = origin
 
             if r.type == .t3Dpoint || r.type == .t2DPoint {
                 NotificationCenter.default.post(name: NSNotification.Name.OsirixRemoveROI, object: r, userInfo: nil)
@@ -701,8 +687,6 @@ public final class CPRTransverseView: DCMView {
             return
         }
 
-        // An internal snapshot, independent of the list setPixels clears.
-        let previousROIs = self.curRoiList?.compactMap { ($0 as? ROI)?.copy() as? ROI }
         var inlineBuffer = CPRVolumeDataInlineBuffer()
         var newPix: DCMPix?
 
@@ -735,6 +719,8 @@ public final class CPRTransverseView: DCMView {
 
             self.generatedVolumeData?.releaseInlineBuffer(&inlineBuffer)
             newPix?.displayInverted = self.cprController?.originalPix?.displayInverted ?? false
+            newPix?.transferFunction = self.cprController?.reformationOpacityTable
+            newPix?.takeValueUnit(from: self.cprController?.originalPix)
 
             var orientation = [Float](repeating: 0, count: 6)
             self.generatedVolumeData?.getOrientation(&orientation)
@@ -752,22 +738,147 @@ public final class CPRTransverseView: DCMView {
                 j += 1
             }
 
+            let previous = shownSection, staying = self.takeROIs(to: Section(volume, cutting: _volumeData))
             self.setPixels(pixArray, files: nil, rois: nil, firstImage: 0, level: CChar(UInt8(ascii: "i")), reset: true)
             self.setScaleValueCentered(1)
 
             self.cprController?.propagateWLWW(self.cprController?.mprView1)
 
-            let roiArray = previousROIs.map { NSArray(array: $0) }
-            for object in roiArray ?? NSArray() {
-                let r = object as! ROI
-                r.pix = self.curDCM
-                r.setOriginAndSpacing(Float(self.curDCM?.pixelSpacingX ?? 0), Float(self.curDCM?.pixelSpacingY ?? 0), NSMakePoint(CGFloat(self.curDCM?.originX ?? 0), CGFloat(self.curDCM?.originY ?? 0)), false, false)
-                r.curView = self
-            }
-
-            self.curRoiList?.addObjects(from: (roiArray as? [Any]) ?? [])
+            self.showROIs(staying, from: previous)
         }
         self.needsDisplay = true
+    }
+
+    // MARK: - The ROIs of the sections
+
+    /// A section of the path in the patient, and where the pixels of its
+    /// picture are on it. The picture says only which way the section looks:
+    /// its origin is counted from the middle, the same all along the path.
+    private struct Section {
+        let plane: PlaneInPatient
+        let grid: PlanePixelGrid
+
+        init?(_ picture: CPRVolumeData?, cutting source: CPRVolumeData?) {
+            guard let picture else { return nil }
+            let toPatient = N3AffineTransformInvert(picture.volumeTransform)
+            func patient(_ x: CGFloat, _ y: CGFloat) -> SIMD3<Double> {
+                let point = N3VectorApplyTransform(N3VectorMake(x, y, 0), toPatient)
+                return SIMD3(Double(point.x), Double(point.y), Double(point.z))
+            }
+            let corner = patient(0, 0), row = patient(1, 0) - corner, column = patient(0, 1) - corner, normal = simd_cross(row, column)
+            let thickness = PlaneInPatient.sectionThickness(smallestSpacing: Double(source?.minPixelSpacing ?? 0))
+            guard let plane = PlaneInPatient(cosines: [row, column, normal].flatMap { [$0.x, $0.y, $0.z] }, imageOrigin: [corner.x, corner.y, corner.z],
+                                             slabThickness: thickness)?.section(about: patient(CGFloat(picture.pixelsWide) / 2, CGFloat(picture.pixelsHigh) / 2)),
+                  let grid = PlanePixelGrid(origin: plane.inPlane(corner), spacing: SIMD2(Double(picture.pixelSpacingX), Double(picture.pixelSpacingY)))
+            else { return nil }
+            (self.plane, self.grid) = (plane, grid)
+        }
+    }
+
+    /// What the path is drawn in: the volume of the window and its time.
+    private var planeVolume: ReconstructionPlaneROIs.Volume {
+        return ReconstructionPlaneROIs.Volume(of: self.cprController?.originalPix, time: Int(self.cprController?.curMovieIndex ?? 0))
+    }
+
+    /// The view goes to `section`, or to none, and its picture is not shown
+    /// yet: the ROIs drawn on a section that this one does not show leave the
+    /// screen and wait for theirs. The answer is those that stay, for the list
+    /// of the new picture.
+    private func takeROIs(to section: Section?) -> [ROI] {
+        if let origin = shownSection?.grid.origin { self.countROIs(from: NSPoint(x: origin.x, y: origin.y)) }
+        planeROIs.keep(from: self, movedFrom: shownSection?.plane, to: section?.plane, volume: planeVolume)
+        shownSection = section
+        return (self.curRoiList ?? []).compactMap { $0 as? ROI }
+    }
+
+    /// The new picture is shown: the ROIs that stay go with the section, moved,
+    /// scaled or turned with it, and those that waited for it come back.
+    private func showROIs(_ staying: [ROI], from previous: Section?) {
+        guard let pix = self.curDCM else { return }
+        self.curRoiList?.addObjects(from: staying)
+        for roi in staying {
+            roi.roImode = Int(ROI_sleep)
+            roi.pix = pix
+            roi.curView = self
+        }
+        planeROIs.follow(in: self, pix: pix, from: previous?.plane, to: shownSection?.plane, grid: shownSection?.grid)
+        planeROIs.restore(to: self, pix: pix, shown: shownSection?.plane, volume: planeVolume, grid: shownSection?.grid)
+        self.countROIs(from: DCMPix.originCorrected(accordingToOrientation: pix))
+        for roi in staying { roi.recompute() }
+    }
+
+    /// The ROIs on screen have the origin a paste compares, which is not one
+    /// of the patient; between two sections they need the one they have there.
+    private func countROIs(from origin: NSPoint) {
+        for case let roi as ROI in self.curRoiList ?? [] {
+            roi.moveImageOrigin(by: NSPoint(x: origin.x - roi.imageOrigin.x, y: origin.y - roi.imageOrigin.y))
+        }
+    }
+
+    // A deletion undone brings back the ROIs of the section (ReconstructionROIPlane).
+
+    var shownPlane: PlaneInPatient? { shownSection?.plane }
+
+    func leftScreen(_ roi: ROI) {
+        guard let origin = shownSection?.grid.origin else { return }
+        roi.moveImageOrigin(by: NSPoint(x: origin.x - roi.imageOrigin.x, y: origin.y - roi.imageOrigin.y))
+    }
+
+    func showKeptROIs(of volume: ReconstructionPlaneROIs.Volume) {
+        self._sendNewRequestIfNeeded()
+        guard let pix = self.curDCM, let section = shownSection else { return }
+        self.countROIs(from: NSPoint(x: section.grid.origin.x, y: section.grid.origin.y))
+        planeROIs.restore(to: self, pix: pix, shown: section.plane, volume: volume, grid: section.grid)
+        self.countROIs(from: DCMPix.originCorrected(accordingToOrientation: pix))
+    }
+
+    /// Puts copies in the place of the ROIs on screen, until the function
+    /// returned is called: a rotation exported turns the section under them,
+    /// and an oval turned is a polygon. Called with the path as it was.
+    func lendROICopies() -> () -> Void {
+        self._sendNewRequestIfNeeded()
+        let lent = (self.curRoiList ?? []).compactMap { $0 as? ROI }, copies = lent.compactMap { $0.copy() as? ROI }
+        for copy in copies {
+            copy.isUnlistedCopy = true
+            copy.pix = self.curDCM
+            copy.curView = self
+        }
+        if !lent.isEmpty { self.curRoiList?.setArray(copies) }
+        return { [self] in
+            self._sendNewRequestIfNeeded()
+            for copy in copies { self.curRoiList?.removeObject(identicalTo: copy) }
+            for roi in lent { roi.pix = self.curDCM }
+            self.curRoiList?.addObjects(from: lent)
+        }
+    }
+
+    /// The origin of a section's picture, counted from its middle, in its own plane.
+    private static func fromMiddle(_ pix: DCMPix?) -> NSPoint { NSPoint(x: pix?.originX ?? 0, y: pix?.originY ?? 0) }
+
+    // MARK: - Clipboard
+
+    /// On the clipboard beside the ROIs copied from a section: the origin of
+    /// its picture, counted from the middle.
+    private static let sectionOriginType = NSPasteboard.PasteboardType("IsiXSectionROIOrigin")
+
+    public override func copy(_ sender: Any!) {
+        super.copy(sender)
+        let pb = NSPasteboard.general
+        guard pb.types?.contains(roiObjectType) == true, let section = self.curDCM else { return }
+        let origin = Self.fromMiddle(section)
+        pb.addTypes([Self.sectionOriginType], owner: nil)
+        pb.setPropertyList([Double(origin.x), Double(origin.y)], forType: Self.sectionOriginType)
+    }
+
+    /// A ROI copied from a section goes as far from the middle of this one, in
+    /// mm: the middle is the vessel. The origins projected on the rows and
+    /// columns, which a paste compares, are of the same plane only on the
+    /// section copied from, and only until it turns.
+    func willPlacePastedROI(_ roi: ROI) {
+        guard let section = self.curDCM,
+              let copied = NSPasteboard.general.propertyList(forType: Self.sectionOriginType) as? [Double], copied.count == 2 else { return }
+        let here = Self.fromMiddle(section), projected = DCMPix.originCorrected(accordingToOrientation: section)
+        roi.imageOrigin = NSPoint(x: projected.x + (copied[0] - here.x), y: projected.y + (copied[1] - here.y))
     }
 
     /// Since we don't generate these asynchronously anymore, should we really
@@ -779,9 +890,19 @@ public final class CPRTransverseView: DCMView {
         var normal: N3Vector
         var tangent: N3Vector
         var cross: N3Vector
-        var mmPerPixel: CGFloat
-
         if (_curvedPath?.bezierPath?.elementCount() ?? 0) >= 3 {
+            // The path can arrive before its generated height sets sectionWidth.
+            // Keep the request pending until both the section and the view are sized.
+            let size = self.convertToBacking(self.bounds.size)
+            let width = size.width * 1.4, height = size.height * 1.4
+            guard _sectionWidth > 0, _renderingScale > 0,
+                  let columns = Int(exactly: width.rounded(.towardZero)),
+                  let rows = Int(exactly: height.rounded(.towardZero)) else { return }
+            let bytes = VolumeAllocation.byteCount(width: columns, height: rows, slices: 1, bytesPerVoxel: 4)
+            guard PlanarPresentation.accepts(width: columns, height: rows, planeBytes: bytes) else { return }
+            let mmPerPixel = (_sectionWidth / _renderingScale) / width
+            guard (0.00001...1000).contains(mmPerPixel) else { return }
+
             subdividedAndFlattenedBezierPath = _curvedPath?.bezierPath?.mutableCopy() as? N3MutableBezierPath
             subdividedAndFlattenedBezierPath?.subdivide(N3BezierDefaultSubdivideSegmentLength)
             subdividedAndFlattenedBezierPath?.flatten(N3BezierDefaultFlatness)
@@ -792,10 +913,9 @@ public final class CPRTransverseView: DCMView {
 
             cross = N3VectorNormalize(N3VectorCrossProduct(tangent, normal))
 
-            // * 1.4 : to full the view area, if the matrix is rotated
-            mmPerPixel = (_sectionWidth / _renderingScale) / (self.convertToBacking(self.bounds.size).width * 1.4)
-
-            request = CPRObliqueSliceGeneratorRequest(center: vector, pixelsWide: cUInt(Double(self.convertToBacking(self.bounds.size).width * 1.4)), pixelsHigh: cUInt(Double(self.convertToBacking(self.bounds.size).height * 1.4)), xBasis: N3VectorScalarMultiply(cross, mmPerPixel), yBasis: N3VectorScalarMultiply(normal, mmPerPixel))
+            request = CPRObliqueSliceGeneratorRequest(center: vector, pixelsWide: UInt(columns), pixelsHigh: UInt(rows),
+                                                      xBasis: N3VectorScalarMultiply(cross, mmPerPixel),
+                                                      yBasis: N3VectorScalarMultiply(normal, mmPerPixel))
 
             request.interpolationMode = self.cprController?.selectedInterpolationMode ?? 0
 
@@ -806,6 +926,8 @@ public final class CPRTransverseView: DCMView {
                 self.lastRequest = request
             }
         } else {
+            self.lastRequest = nil // The same path asks again when it comes back.
+            _ = self.takeROIs(to: nil)
             self.setPixels(nil, files: nil, rois: nil, firstImage: 0, level: CChar(UInt8(ascii: "i")), reset: true)
         }
 
@@ -842,6 +964,8 @@ public final class CPRTransverseView: DCMView {
         }
     }
 }
+
+extension CPRTransverseView: PastedROIPlacement, ReconstructionROIPlane {}
 
 // MARK: - Stenosis tool
 

@@ -31,7 +31,7 @@
                             <rect key="frame" x="2" y="0.0" width="684" height="69"/>
                             <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
                             <subviews>
-                                <button toolTip="IsiX DICOM Viewer에 연결하여 최신 버전 확인." id="535">
+                                <button toolTip="IsiX를 시작할 때마다 이 주소에서 설정을 읽어옵니다." id="535">
                                     <rect key="frame" x="15" y="43" width="395" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <buttonCell key="cell" type="check" title="시작 시 이 URL로 설정 동기화:" bezelStyle="regularSquare" imagePosition="left" alignment="left" scrollable="YES" lineBreakMode="clipping" inset="2" id="536">
@@ -149,7 +149,7 @@
                             <rect key="frame" x="2" y="2" width="684" height="37"/>
                             <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
                             <subviews>
-                                <button toolTip="IsiX DICOM Viewer에 연결하여 최신 버전 확인." id="171">
+                                <button toolTip="메타데이터 창에서 DICOM 파일에 저장된 속성을 변경할 수 있게 합니다." id="171">
                                     <rect key="frame" x="15" y="11" width="405" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <buttonCell key="cell" type="check" title="DICOM 편집을 허용하십시오. 메타데이터 창을 참조하십시오." bezelStyle="regularSquare" imagePosition="left" alignment="left" scrollable="YES" lineBreakMode="clipping" inset="2" id="184">

@@ -37,6 +37,7 @@
 //
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
+import CoreData
 import Foundation
 
 // The rules of the browser's study list that need neither AppKit nor the
@@ -88,6 +89,44 @@ public enum EntireDatabaseResult {
 
 /// The predicate the studies of the list are filtered with.
 public enum StudyListPredicate {
+    /// A comparison against a stored attribute may use SQL. A display name
+    /// can differ from its persisted value (spacing, delimiters, case), so
+    /// compare it on the managed object. Leave custom predicates on the queue
+    /// which supplied them.
+    public enum Evaluation: Comparable, Sendable {
+        case store, managedObjects, originalContext
+    }
+
+    public static func evaluation(of predicate: NSPredicate) -> Evaluation {
+        if let compound = predicate as? NSCompoundPredicate,
+           let parts = compound.subpredicates as? [NSPredicate],
+           compound.compoundPredicateType == .and || compound.compoundPredicateType == .or {
+            return parts.map(evaluation).max() ?? .originalContext
+        }
+        guard let comparison = predicate as? NSComparisonPredicate,
+              comparison.comparisonPredicateModifier == .direct,
+              comparison.leftExpression.expressionType == .keyPath,
+              comparison.rightExpression.expressionType == .constantValue else { return .originalContext }
+        let key = comparison.leftExpression.keyPath
+        let value = comparison.rightExpression.constantValue
+        let operation = comparison.predicateOperatorType
+        if key == "date", value is Date, operation == .greaterThanOrEqualTo || operation == .lessThanOrEqualTo {
+            return .store
+        }
+        guard let text = value as? String, !text.isEmpty,
+              [.equalTo, .contains, .beginsWith, .endsWith].contains(operation),
+              comparison.options.isSubset(of: [.caseInsensitive, .diacriticInsensitive]) else { return .originalContext }
+        switch key {
+        case "patientID", "id", "comment", "comment2", "comment3", "comment4", "modality", "accessionNumber",
+             "studyInstanceUID", "note":
+            return .store
+        case "name", "studyName", "performingPhysician", "referringPhysician", "institutionName":
+            return .managedObjects
+        default:
+            return .originalContext
+        }
+    }
+
     /// The studies of the time interval: from the start to the end, or from
     /// the start on. An interval with an end and no start starts at the
     /// reference date.
@@ -100,9 +139,91 @@ public enum StudyListPredicate {
         return NSPredicate(format: "date >= CAST(%lf, \"NSDate\")", start?.timeIntervalSinceReferenceDate ?? 0)
     }
 
-    /// The studies of a modality.
-    public static func modality(_ modality: String) -> NSPredicate {
-        return NSPredicate(format: "modality CONTAINS %@", modality)
+    /// Match a whole code in the backslash-separated list. The same predicate
+    /// runs on in-memory album rows and in a federated Core Data fetch.
+    public static func modality(_ modality: String, insensitive: Bool = false) -> NSPredicate {
+        let options = insensitive ? "[cd]" : ""
+        return NSPredicate(format: "modality ==\(options) %@ OR modality BEGINSWITH\(options) %@ OR " +
+                            "modality ENDSWITH\(options) %@ OR modality CONTAINS\(options) %@",
+                           modality, modality + "\\", "\\" + modality, "\\" + modality + "\\")
+    }
+
+    /// `predicate` with each comparison `change` answers another for; the same
+    /// object when it answers none.
+    private static func rewritten(_ predicate: NSPredicate, _ change: (NSComparisonPredicate) -> NSPredicate) -> NSPredicate {
+        if let compound = predicate as? NSCompoundPredicate, let parts = compound.subpredicates as? [NSPredicate] {
+            let changed = parts.map { rewritten($0, change) }
+            return zip(changed, parts).allSatisfy { $0 === $1 } ? predicate : NSCompoundPredicate(type: compound.compoundPredicateType, subpredicates: changed)
+        }
+        return (predicate as? NSComparisonPredicate).map(change) ?? predicate
+    }
+
+    /// The end of the day that starts at `start`, for a BETWEEN, which takes
+    /// its end too: a millisecond before the next midnight, the date of a
+    /// study of the next day that has no time. A day that starts at 1 o'clock,
+    /// where the summer time comes at midnight, ends at midnight all the same.
+    public static func endOfDay(startingAt start: Date, calendar: Calendar = .current) -> Date {
+        (calendar.dateInterval(of: .day, for: start)?.end ?? start.addingTimeInterval(86400)).addingTimeInterval(-0.001)
+    }
+
+    /// An album's filter with the end of each day that ends before it starts
+    /// put right. The smart album editor wrote the last day of a month as
+    /// `date BETWEEN {the day, the first of the same month}`, which no study meets.
+    public static func rightingReversedDays(_ predicate: NSPredicate, calendar: Calendar = .current) -> NSPredicate {
+        rewritten(predicate) { comparison in
+            guard comparison.predicateOperatorType == .between, comparison.rightExpression.expressionType == .aggregate,
+                  let ends = comparison.rightExpression.collection as? [NSExpression], ends.count == 2,
+                  ends.allSatisfy({ $0.expressionType == .constantValue }),
+                  let start = ends[0].constantValue as? Date, let end = ends[1].constantValue as? Date, end < start else { return comparison }
+            let day = NSExpression(forAggregate: [ends[0], NSExpression(forConstantValue: endOfDay(startingAt: start, calendar: calendar))])
+            return NSComparisonPredicate(leftExpression: comparison.leftExpression, rightExpression: day,
+                                         modifier: comparison.comparisonPredicateModifier, type: .between, options: comparison.options)
+        }
+    }
+
+    /// The code a `modality(_:insensitive:)` predicate looks for; nil for any
+    /// other predicate.
+    public static func modalityCode(of predicate: NSPredicate) -> String? {
+        guard let compound = predicate as? NSCompoundPredicate, compound.compoundPredicateType == .or,
+              let first = compound.subpredicates.first as? NSComparisonPredicate, first.rightExpression.expressionType == .constantValue,
+              let code = first.rightExpression.constantValue as? String else { return nil }
+        let format = predicate.predicateFormat
+        return [true, false].contains { modality(code, insensitive: $0).predicateFormat == format } ? code : nil
+    }
+
+    /// The studies with nothing written under `key`: no text, or an empty one.
+    public static func blank(_ key: String) -> NSPredicate {
+        NSPredicate(format: "%K == '' OR %K == nil", key, key)
+    }
+
+    /// The key a `blank(_:)` predicate looks at; nil for any other predicate.
+    public static func blankKey(of predicate: NSPredicate) -> String? {
+        guard let compound = predicate as? NSCompoundPredicate, compound.compoundPredicateType == .or,
+              let first = compound.subpredicates.first as? NSComparisonPredicate, first.leftExpression.expressionType == .keyPath
+        else { return nil }
+        let key = first.leftExpression.keyPath
+        return blank(key).predicateFormat == predicate.predicateFormat ? key : nil
+    }
+
+    /// The number of a study state in a filter, where the smart album editor
+    /// also wrote the digits the user typed; nil when it is no number.
+    public static func studyState(_ constant: Any?) -> Int? {
+        if let number = constant as? NSNumber { return number.intValue }
+        return (constant as? String).flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+    }
+
+    /// An album's filter with `stateText CONTAINS n`, which the smart album
+    /// editor wrote for a study state, as `stateText == n`. The state is a
+    /// number: the store looked for n among its digits, so that state 1 also
+    /// found 10 to 19, and a study in memory raised.
+    public static func comparingWholeStates(_ predicate: NSPredicate) -> NSPredicate {
+        rewritten(predicate) { comparison in
+            guard comparison.predicateOperatorType == .contains,
+                  comparison.leftExpression.expressionType == .keyPath, comparison.leftExpression.keyPath == "stateText",
+                  comparison.rightExpression.expressionType == .constantValue,
+                  let state = studyState(comparison.rightExpression.constantValue) else { return comparison }
+            return NSPredicate(format: "stateText == %ld", state)
+        }
     }
 
     /// `predicate` and `previous`, or `predicate` alone.
@@ -132,6 +253,40 @@ public enum StudyListPredicate {
         }
         if let test { predicate = test }
         return (predicate ?? NSPredicate(value: true), filtered)
+    }
+}
+
+/// An immutable request evaluated only on its own private Core Data queue.
+/// Only predicates built from known keys, simple operators and literals can
+/// leave the browser's context. The reader never passes a managed object back.
+public final class StudyListCount: @unchecked Sendable {
+    private let reader = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+    private let predicate: NSPredicate
+    private let useStore: Bool
+
+    public init?(predicate: NSPredicate, context: NSManagedObjectContext) {
+        let evaluation = StudyListPredicate.evaluation(of: predicate)
+        guard evaluation != .originalContext, !context.hasChanges,
+              let coordinator = context.persistentStoreCoordinator else { return nil }
+        reader.persistentStoreCoordinator = coordinator
+        self.predicate = predicate
+        useStore = evaluation == .store
+    }
+
+    public func count() async throws -> Int {
+        try await reader.perform {
+            let request = NSFetchRequest<NSManagedObject>(entityName: "Study")
+            if self.useStore {
+                request.predicate = self.predicate
+                let result = try self.reader.count(for: request)
+                if result != NSNotFound { return result }
+                request.predicate = nil
+            }
+            request.fetchBatchSize = 256
+            return try self.reader.fetch(request).reduce(into: 0) { count, study in
+                if self.predicate.evaluate(with: study) { count += 1 }
+            }
+        }
     }
 }
 
@@ -301,6 +456,66 @@ public enum StudyListOrder {
         return current
     }
 
+    /// The value a descriptor compares a row by: what it reads of this row is
+    /// the value read of the other.
+    private final class SortKey: NSObject {
+        private let stored: Any?
+
+        init(_ row: NSObject, _ path: String) {
+            stored = row.value(forKeyPath: path)
+        }
+
+        override func value(forKey key: String) -> Any? { stored }
+        override func value(forKeyPath keyPath: String) -> Any? { stored }
+    }
+
+    /// The rows sorted by `descriptors`, the first that tells two rows apart
+    /// deciding, the order of equal rows kept.
+    ///
+    /// A descriptor reads the values of both rows at each comparison, dozens of
+    /// times for each row, and some are not stored: the name shown is formatted
+    /// after the preferences, the number of series is counted. Each value is
+    /// read once per row here, and only if a comparison needs it. The descriptor
+    /// stays in charge of collation and of missing values. One of a subclass,
+    /// and one without a key, compare the rows themselves.
+    public static func sorted(_ rows: [Any], by descriptors: [NSSortDescriptor]) -> [Any] {
+        guard rows.count > 1, !descriptors.isEmpty else { return rows }
+        let paths = descriptors.map { type(of: $0) == NSSortDescriptor.self ? $0.key : nil }
+        var keys = [[SortKey?]](repeating: Array(repeating: nil, count: rows.count), count: descriptors.count)
+        func compared(_ row: Int, by descriptor: Int) -> Any {
+            if let key = keys[descriptor][row] { return key }
+            guard let path = paths[descriptor], let object = rows[row] as? NSObject else { return rows[row] }
+            let key = SortKey(object, path)
+            keys[descriptor][row] = key
+            return key
+        }
+        return rows.indices.sorted { a, b in
+            for (index, descriptor) in descriptors.enumerated() {
+                switch descriptor.compare(compared(a, by: index), to: compared(b, by: index)) {
+                case .orderedAscending: return true
+                case .orderedDescending: return false
+                case .orderedSame: continue
+                }
+            }
+            return a < b
+        }.map { rows[$0] }
+    }
+
+    /// Before a sort by the number of series: reads from the store, at once,
+    /// the series of the studies whose series were not read yet. The count of
+    /// each would read them study by study. A fetch that fails leaves them so.
+    public static func readSeries(of rows: [Any], sortedBy descriptors: [NSSortDescriptor], in context: NSManagedObjectContext) {
+        guard descriptors.first?.key == "noSeries" else { return }
+        let unread = rows.compactMap { $0 as? NSManagedObject }.filter {
+            $0.managedObjectContext === context && $0.entity.name == "Study" && $0.hasFault(forRelationshipNamed: "series")
+        }
+        guard unread.count > 1 else { return }
+        let request = NSFetchRequest<NSManagedObject>(entityName: "Study")
+        request.predicate = NSPredicate(format: "SELF IN %@", unread)
+        request.relationshipKeyPathsForPrefetching = ["series"]
+        _ = try? context.fetch(request)
+    }
+
     /// A row of a list grouped by patient.
     public enum Row: Equatable, Sendable {
         /// A study of the list.
@@ -344,22 +559,110 @@ public enum StudyListOrder {
 
 // MARK: - A patient's other studies under an album
 
+/// The beginnings a patient UID is looked for under, ignoring case and
+/// diacritics: those of the patient UIDs of a list.
+private struct PatientUIDBeginnings {
+    /// Folded and in order. None begins with another: what begins with the
+    /// longer one begins with the shorter one. The beginning of a UID is then
+    /// the last one that does not follow it, if any.
+    private var beginnings: [String] = []
+
+    init(_ patientUIDs: [String?]) {
+        for uid in Set(patientUIDs.compactMap { $0 }).map(Self.folded).sorted() where !uid.isEmpty {
+            if let last = beginnings.last, uid.hasPrefix(last) { continue }
+            beginnings.append(uid)
+        }
+    }
+
+    var isEmpty: Bool { beginnings.isEmpty }
+
+    static func folded(_ uid: String) -> String {
+        var folded = uid.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+        folded.makeContiguousUTF8()
+        return folded
+    }
+
+    /// The beginning `uid` has; nil for none, and for no UID.
+    func beginning(of uid: String?) -> String? {
+        guard let uid else { return nil }
+        let folded = Self.folded(uid)
+        var low = 0, high = beginnings.count
+        while low < high {
+            let middle = (low + high) / 2
+            if beginnings[middle] <= folded { low = middle + 1 } else { high = middle }
+        }
+        guard low > 0, folded.hasPrefix(beginnings[low - 1]) else { return nil }
+        return beginnings[low - 1]
+    }
+}
+
 /// The other studies of the patients an album or a search lists, shown with
 /// the studies it found.
 public enum SamePatientStudies {
-    /// The predicate that finds every study of the patients of the list: a
-    /// study whose patient UID begins with one of `patientUIDs`, ignoring case
-    /// and diacritics. A row without a patient UID asks for nothing: the store
-    /// refuses a comparison with nil, and the whole fetch with it. Nil when no
-    /// row has one, and nothing is fetched then.
-    public static func predicate(patientUIDs: [String?]) -> NSPredicate? {
-        let comparisons: [NSPredicate] = patientUIDs.compactMap { uid in
-            guard let uid, !uid.isEmpty else { return nil }
-            return NSComparisonPredicate(leftExpression: NSExpression(forKeyPath: "patientUID"),
-                                         rightExpression: NSExpression(forConstantValue: uid),
-                                         modifier: .direct, type: .beginsWith, options: [.caseInsensitive, .diacriticInsensitive])
+    /// Every study of the patients of the list: those whose patient UID begins
+    /// with one of `patientUIDs`, ignoring case and diacritics. A row without a
+    /// patient UID asks for nothing, and nothing is fetched when no row has one.
+    ///
+    /// The store compares each study with each beginning when the fetch asks
+    /// for them, an index being no help to a comparison without case, and took
+    /// seconds in a large database. The patient UIDs are read once instead, and
+    /// compared here. Those of the changes `context` has not saved are the ones
+    /// it has now. Called on the queue of `context`.
+    public static func studies(ofPatients patientUIDs: [String?], in context: NSManagedObjectContext) throws -> [NSManagedObject] {
+        let patients = PatientUIDBeginnings(patientUIDs)
+        guard !patients.isEmpty else { return [] }
+
+        let identifier = NSExpressionDescription()
+        identifier.name = "identifier"
+        identifier.expression = .expressionForEvaluatedObject()
+        identifier.expressionResultType = .objectIDAttributeType
+        let reading = NSFetchRequest<NSDictionary>(entityName: "Study")
+        reading.resultType = .dictionaryResultType
+        reading.includesPendingChanges = false
+        reading.propertiesToFetch = [identifier, "patientUID"]
+        reading.predicate = NSPredicate(format: "patientUID != nil")
+
+        let unsaved = context.insertedObjects.union(context.updatedObjects).filter { $0.entity.name == "Study" }
+        let unsavedIDs = Set(unsaved.map(\.objectID))
+        var found: [NSManagedObjectID] = try context.fetch(reading).compactMap { row in
+            guard let study = row["identifier"] as? NSManagedObjectID, let uid = row["patientUID"] as? String,
+                  patients.beginning(of: uid) != nil, !unsavedIDs.contains(study) else { return nil }
+            return study
         }
-        return comparisons.isEmpty ? nil : NSCompoundPredicate(orPredicateWithSubpredicates: comparisons)
+        found += unsaved.filter { patients.beginning(of: $0.value(forKey: "patientUID") as? String) != nil }.map(\.objectID)
+        guard !found.isEmpty else { return [] }
+
+        let request = NSFetchRequest<NSManagedObject>(entityName: "Study")
+        request.predicate = NSPredicate(format: "SELF IN %@", found)
+        return try context.fetch(request)
+    }
+
+    /// What a row of the list grouped by patient asks its patient's other
+    /// studies by: its patient UID, as in the list that is not grouped, two
+    /// services giving two patients the same ID. Nil, and nothing asked, for a
+    /// row without a patient ID, missing or blank: its UID says too little to
+    /// tell its patient from another.
+    public static func groupedPatientUID(_ patientUID: String?, patientID: String?) -> String? {
+        guard let patientID, patientID.contains(where: { !$0.isWhitespace }) else { return nil }
+        return patientUID
+    }
+
+    /// For each patient UID of the list, the studies among those `found` by
+    /// `studies(ofPatients:in:)` for the list, given by their own patient UIDs,
+    /// that are of that patient: in the order found, none for a row that asks
+    /// for nothing.
+    public static func related(to patientUIDs: [String?], among found: [String?]) -> [[Int]] {
+        let patients = PatientUIDBeginnings(patientUIDs)
+        var byBeginning: [String: [(index: Int, uid: String)]] = [:]
+        for (index, uid) in found.enumerated() {
+            guard let uid, let beginning = patients.beginning(of: uid) else { continue }
+            byBeginning[beginning, default: []].append((index, PatientUIDBeginnings.folded(uid)))
+        }
+        return patientUIDs.map { uid in
+            guard let uid, let beginning = patients.beginning(of: uid) else { return [] }
+            let folded = PatientUIDBeginnings.folded(uid)
+            return (byBeginning[beginning] ?? []).filter { $0.uid.hasPrefix(folded) }.map(\.index)
+        }
     }
 
     /// The rows shown, before they are sorted: the studies `fetched` for the
@@ -468,13 +771,10 @@ public enum SelectionImages {
         return same(name, noAutodeletionName) && id == noAutodeletionID
     }
 
-    /// What a selected study loses: its "No Autodeletion" series once it has
-    /// images, the study itself when it has neither images nor that series
-    /// (only when every object, not only images, is asked).
-    public static func studyCleanup(imageCount: Int, hasNoAutodeletionSeries: Bool,
-                                    onlyImages: Bool) -> (deleteSeries: Bool, deleteStudy: Bool) {
-        return (imageCount != 0 && hasNoAutodeletionSeries,
-                !onlyImages && imageCount == 0 && !hasNoAutodeletionSeries)
+    /// Whether a selected study loses its "No Autodeletion" series: once it
+    /// has images. The study itself is never deleted for being selected.
+    public static func losesNoAutodeletionSeries(imageCount: Int, hasNoAutodeletionSeries: Bool) -> Bool {
+        return imageCount != 0 && hasNoAutodeletionSeries
     }
 }
 
@@ -492,7 +792,7 @@ public enum DistantSearch {
     public static func comparativeServers(chosen: [NSDictionary], candidates: [NSDictionary]) -> (servers: [Int], incomplete: Bool) {
         var descriptions: [Any] = [], addresses: [Any] = []
         for node in chosen {
-            let server = node.value(forKey: "server") as AnyObject?
+            let server = node.object(forKey: "server") as AnyObject?
             if let description = server?.value(forKey: "Description") { descriptions.append(description) }
             if let address = server?.value(forKey: "Address") { addresses.append(address) }
         }

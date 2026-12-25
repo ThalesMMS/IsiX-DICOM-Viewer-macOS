@@ -27,6 +27,17 @@ import Testing
         #expect(SeriesBrowsing.edgeImage(movingBy: 1, count: 10, flipped: false) == 0)
     }
 
+    @Test func theNumberOfAnImageIsTheOneItsAnnotationWrites() {
+        func number(_ image: Int, flipped: Bool) -> Int { SeriesBrowsing.shownNumber(ofViewImage: image, count: 300, flipped: flipped) }
+        #expect([0, 56, 299].map { number($0, flipped: false) } == [1, 57, 300])
+        // "Im: 244/300": the annotation counts a flipped series from the other end.
+        #expect([0, 56, 299].map { number($0, flipped: true) } == [300, 244, 1])
+        // A stack turned end for end to make a volume keeps the number of each
+        // image on screen: the image 4 is then the image 295 of a flipped series.
+        #expect(number(4, flipped: false) == number(295, flipped: true))
+        #expect(SeriesBrowsing.shownNumber(ofViewImage: 0, count: 1, flipped: true) == 1)
+    }
+
     @Test func browsingLoopsOrBounces() {
         #expect(SeriesBrowsing.step(from: 4, direction: 1, flipped: false, count: 5, loops: true) == (0, 1))
         #expect(SeriesBrowsing.step(from: 0, direction: 1, flipped: true, count: 5, loops: true) == (4, 1))

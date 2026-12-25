@@ -11,9 +11,13 @@
 import AppKit
 
 extension ViewerController {
+    // The public selector also runs on worker threads. Only protect the
+    // reference here. Never wait for the ROI lock or the UI inside this lock.
+    private nonisolated static let roiLockAccess = NSLock()
+
     nonisolated var horos_roiLock: NSRecursiveLock? {
-        get { _roiLock }
-        set { _roiLock = newValue }
+        get { Self.roiLockAccess.withLock { _roiLock } }
+        set { Self.roiLockAccess.withLock { _roiLock = newValue } }
     }
     var horos_ROINamesArray: [String]? {
         get { _ROINamesArray as? [String] }

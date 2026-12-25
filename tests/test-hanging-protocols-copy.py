@@ -18,6 +18,13 @@ compiled into the same library, with HorosObjCException, and the pane calls it
 - a stored string or array (a damaged preference): no exception, and the stored
   value is left exactly as it was;
 - nothing stored or registered: an empty dictionary to edit, no exception;
+- windows: a protocol whose level and width are no preset's is shown as «Other»,
+  shows no sheet of its own accord and keeps them when the pane is left, as do the
+  default and the full dynamic; «Default WL & WW», and «Other» with its sheet
+  cancelled, store 0/0;
+- presets: one made or removed in the pane, or in a viewer while the pane is open,
+  changes the window and the menu item of no other protocol, in any modality; the
+  protocols that used the one removed in the pane go to the default window;
 - 500 visits to one pane with 400 protocols: less than 1 KiB retained per visit.
 
 Formerly the damaged values raised (`-deepMutableCopy` sent to a string,
@@ -36,6 +43,7 @@ root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "tools"))
 sys.path.insert(0, str(root / "tests"))
 import object_probe  # noqa: E402
+import isix_modules  # noqa: E402
 from sources import source_path  # noqa: E402
 import process_graph_stand_in  # noqa: E402  - the layouts read the catalog's keys through PreferencesSource
 
@@ -62,6 +70,7 @@ with tempfile.TemporaryDirectory(prefix="horos-hanging-protocols-") as temporary
         objects.append(Path(temporary) / (source.stem + ".o"))
         subprocess.run(["xcrun", "clang", "-c", "-fno-objc-arc", "-arch", "arm64", "-mmacosx-version-min=26.0",
                         "-I", str(root / "Horos/Sources"), str(source), "-o", str(objects[-1])], check=True)
+    modules, target = Path(temporary) / "isix", ["-target", "arm64-apple-macos26.0"]
     try:
         pane = object_probe.swift_dylib([source_path("OSIHangingPreferencePanePref"), source_path("WindowLayoutManager"),
                                          # The pane's main-actor callbacks.
@@ -73,8 +82,9 @@ with tempfile.TemporaryDirectory(prefix="horos-hanging-protocols-") as temporary
                                         Path(temporary) / "libHangingPane.dylib", bridging_header=bridging,
                                         include_dirs=(root / "Horos/Sources", root / "Nitrogen/Sources"),
                                         frameworks=("Cocoa", "PreferencePanes"),
-                                        flags=process_graph_stand_in.swift_flags(Path(temporary) / "isix",
-                                                                                 ["-target", "arm64-apple-macos26.0"]))
+                                        flags=[*process_graph_stand_in.swift_flags(modules, target),
+                                               # Which protocol a study takes, which WindowLayoutManager asks.
+                                               *isix_modules.module_flags("IsiXImaging", modules, target)])
     except subprocess.CalledProcessError as error:
         print(f"the pane does not compile: {error}")
         raise SystemExit(1)
@@ -122,9 +132,34 @@ if case.get("exception") or not case.get("mutable_throughout"):
 if result["retained_bytes_per_visit"] > 1024:
     failures.append(f"{result['retained_bytes_per_visit']:.0f} bytes retained per visit")
 
+windows = result["windows"]
+kept = ["-600/1600", "0/0", "1/1", "-500/1400"]
+for name, wanted in (("selected", "Default"), ("asked_on_showing", False), ("asked_on_adding", False),
+                     # Other, Default WL & WW, Full dynamic and the last of the five presets.
+                     ("tags", [0, 100, 101, 5]), ("left", {"CR": ["0/0"], "CT": kept}), ("asked_on_other", True),
+                     ("cancelled", {"CR": ["0/0"], "CT": ["0/0", "0/0", "1/1", "0/0"]})):
+    if windows[name] != wanted:
+        failures.append(f"windows, {name}: {windows[name]}, not {wanted}")
+
+presets = result["presets"]
+DEFAULT, FULL, OTHER = "Default WL & WW", "Full dynamic", "Other"
+untouched = {"CR": ["0/0"], "CT": ["0/0", "-500/1400", "50/100", "-600/1600"], "PT": ["1/1", "40/350", "50/100"]}
+of_the_viewer = {"CR": [DEFAULT], "CT": [DEFAULT, "CT - Pulmonary", OTHER, OTHER], "PT": [FULL, "CT - Abdomen", OTHER]}
+for name, wanted in (("created_shown", {"CR": [DEFAULT], "CT": ["Angio", "CT - Pulmonary", "CT - Brain", OTHER],
+                                        "PT": [FULL, "CT - Abdomen", "CT - Brain"]}),
+                     ("removed_shown", {"CR": [DEFAULT], "CT": ["Angio", "CT - Pulmonary", "CT - Brain", OTHER],
+                                        "PT": [FULL, DEFAULT, "CT - Brain"]}),
+                     ("asked", False),
+                     ("left", {"CR": ["0/0"], "CT": ["300/600", "-500/1400", "50/100", "-600/1600"], "PT": ["1/1", "0/0", "50/100"]}),
+                     ("viewer_shown", of_the_viewer), ("viewer_next", of_the_viewer),
+                     ("viewer_left", untouched), ("viewer_untold_left", untouched)):
+    if presets[name] != wanted:
+        failures.append(f"presets, {name}: {presets[name]}, not {wanted}")
+
 for failure in failures:
     print("FAIL:", failure)
 if failures:
     raise SystemExit(1)
 print(f"ok: the pane copies natively, isolates and keeps its edits typed, leaves damaged values alone, "
+      f"keeps the windows that are no preset's and those of the other presets, "
       f"and retains {result['retained_bytes_per_visit']:.0f} bytes per visit")

@@ -157,10 +157,43 @@ private func files(_ prefix: String, _ count: Int) -> [String] {
                      Item(patientUID: "P2", patientName: "Beta", path: "/b-roi", isAppSeries: true),
                      Item(patientUID: "P3", patientName: "Gamma", path: nil)]
         #expect(DICOMSendSelection.batches(of: items, sendsAppSeries: false)
-                == [.init(patientName: "Alpha", files: ["/a1"]), .init(patientName: "Gamma", files: [])])
+                == [.init(patientName: "Alpha", files: ["/a1"])])
         #expect(DICOMSendSelection.batches(of: items, sendsAppSeries: true)
-                == [.init(patientName: "Alpha", files: ["/roi", "/a1"]), .init(patientName: "Beta", files: ["/b-roi"]),
-                    .init(patientName: "Gamma", files: [])])
+                == [.init(patientName: "Alpha", files: ["/roi", "/a1"]), .init(patientName: "Beta", files: ["/b-roi"])])
+    }
+
+    /// A batch of no file has no part, and would count as sent.
+    @Test func imagesWithoutAFileMakeNoBatchAndAreCounted() {
+        let gone = [Item(patientUID: nil, patientName: nil, path: nil), Item(patientUID: nil, patientName: nil, path: nil)]
+        #expect(DICOMSendSelection.batches(of: gone, sendsAppSeries: true).isEmpty)
+        #expect(DICOMSendSelection.filesMissing(in: gone, sendsAppSeries: true) == (2, 2))
+        let some = gone + [Item(patientUID: "P1", patientName: "Alpha", path: "/a1"),
+                           Item(patientUID: "P1", patientName: "Alpha", path: nil, isAppSeries: true)]
+        #expect(DICOMSendSelection.batches(of: some, sendsAppSeries: false) == [.init(patientName: "Alpha", files: ["/a1"])])
+        #expect(DICOMSendSelection.filesMissing(in: some, sendsAppSeries: false) == (2, 3))
+        #expect(DICOMSendSelection.filesMissing(in: some, sendsAppSeries: true) == (3, 4))
+    }
+
+    /// The ROIs go with their image; the annotations and the report with any image of the study.
+    @Test func theImagesTakeTheReportsOfTheirStudyAndTheirOwnROIs() {
+        func image(_ path: String, _ uid: String, _ study: String) -> Item {
+            Item(patientUID: "P1", patientName: "Alpha", path: path, study: study, sopInstanceUID: uid)
+        }
+        func sr(_ path: String, of study: String, annotates: String? = nil) -> DICOMSendSelection.Companion {
+            .init(item: Item(patientUID: "P1", patientName: "Alpha", path: path, isAppSeries: true, study: study), annotates: annotates)
+        }
+        let companions = [sr("/roi1", of: "s1", annotates: "1.1"), sr("/roi2", of: "s1", annotates: "1.2"), sr("/notes", of: "s1"),
+                          sr("/report", of: "s1"), sr("/other", of: "s2")]
+        func files(_ items: [Item]) -> [String?] { DICOMSendSelection.completing(items, with: companions).map(\.path) }
+        #expect(files([image("/1", "1.1", "s1")]) == ["/1", "/roi1", "/notes", "/report"])
+        #expect(files([image("/1", "1.1", "s1"), image("/2", "1.2", "s1"), image("/3", "2.1", "s2")])
+                == ["/1", "/2", "/3", "/roi1", "/roi2", "/notes", "/report", "/other"])
+        #expect(files([image("/9", "9.1", "s9")]) == ["/9"])
+        #expect(files([Item(patientUID: nil, patientName: nil, path: "/n")]) == ["/n"])
+        #expect(files([]).isEmpty)
+
+        #expect(DICOMSendSelection.annotatedImage(ofComment: "1.2.840.1-12") == "1.2.840.1")
+        for other in [nil, "", "-1", "1.2.840.1"] { #expect(DICOMSendSelection.annotatedImage(ofComment: other) == nil) }
     }
 
     @Test func pathsAreComparedByTheirCodeUnits() {
@@ -266,5 +299,70 @@ private func files(_ prefix: String, _ count: Int) -> [String] {
             #expect(await transport.stored.isEmpty == !expectStore)
             #expect(outcome == (expectStore ? .sent : direct))
         }
+    }
+
+    /// The node that fails the files of `refuses` on the first try, and notes
+    /// what the queue says is unfinished at each part and before the new try.
+    private actor WatchedNode: DICOMSendTransport {
+        let queue: DICOMSendQueue
+        let refuses: Set<String>
+        var seen: [[DICOMUnfinishedSend]] = []
+        private var tries = 0
+
+        init(_ queue: DICOMSendQueue, refuses: Set<String>) {
+            self.queue = queue
+            self.refuses = refuses
+        }
+        func store(_ part: DICOMStorePart) async -> DICOMSendOutcome { .sent }
+        func tryStore(_ part: DICOMStorePart) async -> DICOMSendTry {
+            seen.append(queue.unfinishedSends)
+            let unsent = tries == 0 ? part.files.filter(refuses.contains) : []
+            return DICOMSendTry(outcome: unsent.isEmpty ? .sent : .failed, unsent: unsent)
+        }
+        func sendByDICOMweb(_ request: DICOMSendRequest) async -> DICOMSendOutcome { .sent }
+        func sendByDirectTransfer(_ request: DICOMSendRequest) async -> DICOMSendOutcome { .failed }
+        func waitBeforeTry(_ number: Int, of request: DICOMSendRequest, seconds: TimeInterval) async -> Bool {
+            seen.append(queue.unfinishedSends)
+            tries += 1
+            return true
+        }
+    }
+
+    @Test func theFilesASendHasYetToReadAreKnownUntilItIsOver() async {
+        let queue = DICOMSendQueue()
+        let transport = WatchedNode(queue, refuses: ["/a2"])
+        var sent = request([.init(patientName: "Alpha", files: ["/a1", "/a2"]), .init(patientName: "Beta", files: ["/b1"])])
+        sent.options.retry = .fiveTimes
+        #expect(await queue.send(sent, through: transport) == .sent)
+        // Running: all; after the first batch, what it left and the next; waiting for the new try, and during it, what was left.
+        #expect(await transport.seen.map { $0.map(\.files) } == [[["/a1", "/a2", "/b1"]], [["/a2", "/b1"]], [["/a2"]], [["/a2"]]])
+        #expect(await transport.seen.allSatisfy { $0.first?.destination == "PACS" })
+        #expect(queue.unfinishedSends.isEmpty && queue.pendingSends == 0)
+    }
+
+    @Test func aSendThatWaitsForItsTurnOrIsCancelledIsKnownToo() async {
+        let transport = StandInTransport()
+        await transport.set(waits: ["/w1"])
+        let queue = DICOMSendQueue()
+        let running = queue.enqueue(request([.init(patientName: nil, files: ["/w1"])], most: 1), through: transport)
+        while await transport.stored.isEmpty { await Task.yield() }
+        let waiting = queue.enqueue(request([.init(patientName: nil, files: ["/q1", "/q2"])], most: 1), through: transport)
+        #expect(queue.unfinishedSends.map(\.files) == [["/w1"], ["/q1", "/q2"]])
+        running.cancel()
+        #expect(await running.value == .cancelled)
+        #expect(await waiting.value == .sent)
+        #expect(queue.unfinishedSends.isEmpty)
+    }
+
+    @Test func theMissingFilesAreCountedOnceForEachDestination() {
+        var other = node
+        other[DICOMNode.Key.description] = .string("Workstation")
+        func send(_ destination: DICOMNode, _ files: [String]) -> DICOMUnfinishedSend {
+            DICOMUnfinishedSend(DICOMSendRequest(destination: destination, batches: [.init(patientName: nil, files: files)], transferSyntax: 5))
+        }
+        let sends = [send(node, ["/1", "/2", "/9"]), send(other, ["/2"]), send(node, ["/2"]), send(node, ["/8"])]
+        let missing = DICOMUnfinishedSend.missing(of: ["/1", "/2", "/3"], in: sends)
+        #expect(missing.map(\.destination) == ["PACS", "Workstation"] && missing.map(\.count) == [2, 1])
+        #expect(DICOMUnfinishedSend.missing(of: ["/3"], in: sends).isEmpty)
     }
 }

@@ -79,6 +79,12 @@ public struct VoxelStatistics: Sendable, Equatable {
         volumeMm3 += Double(n) * voxelVolumeMm3
     }
 
+    /// Adds voxels of the region that have no value: they fill it, and are
+    /// not measured.
+    mutating func addVoxelsWithoutValue(_ count: Int, voxelVolumeMm3: Double) {
+        volumeMm3 += Double(count) * voxelVolumeMm3
+    }
+
     /// Adds what `other` gathered.
     public mutating func merge(_ other: VoxelStatistics) {
         guard other.count > 0 else { return }
@@ -142,9 +148,12 @@ public struct ROIPixelUnion {
     }
 
     /// Adds the pixels of the union to `statistics`, each voxel
-    /// `voxelVolumeMm3`, and empties the union for the next image.
-    public mutating func drain(into statistics: inout VoxelStatistics, voxelVolumeMm3: Double) {
-        values.withUnsafeBufferPointer { statistics.add($0, voxelVolumeMm3: voxelVolumeMm3) }
+    /// `voxelVolumeMm3`, and empties the union for the next image. With
+    /// `nanIsMissing`, a NaN is a pixel without a value: only its volume is added.
+    public mutating func drain(into statistics: inout VoxelStatistics, voxelVolumeMm3: Double, nanIsMissing: Bool = false) {
+        let measured = nanIsMissing ? values.filter { !$0.isNaN } : values
+        measured.withUnsafeBufferPointer { statistics.add($0, voxelVolumeMm3: voxelVolumeMm3) }
+        statistics.addVoxelsWithoutValue(values.count - measured.count, voxelVolumeMm3: voxelVolumeMm3)
         for index in indices { marked[index] = false }
         indices.removeAll(keepingCapacity: true)
         values.removeAll(keepingCapacity: true)

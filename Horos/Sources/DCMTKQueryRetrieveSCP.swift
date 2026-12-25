@@ -125,7 +125,7 @@ final class DCMTKQueryRetrieveSCP: NSObject, @unchecked Sendable {
         let settings = IsiXDCMTKListenerSettings()
         settings.port = listenerPort
         settings.aeTitle = ListenerAETitleRules.trimmed(listenerAETitle)
-        settings.preferredTransferSyntax = preferences[NetworkPreferences.preferredSyntaxForIncoming]
+        settings.preferredTransferSyntax = ListenerPreferredSyntax.transferSyntax(code: preferences[NetworkPreferences.preferredSyntaxForIncoming])
         settings.timeout = Int32(truncatingIfNeeded: timeout)
         settings.connectionTimeout = Int32(truncatingIfNeeded: ListenerLimits.connectionTimeout(configured: configuredConnection, timeout: timeout))
         settings.maxAssociations = Int32(ListenerLimits.configuredMaximumAssociations)
@@ -163,7 +163,11 @@ final class DCMTKQueryRetrieveSCP: NSObject, @unchecked Sendable {
 
         // Every way out of the set-up closes the port opened above and frees the
         // TLS layer: the port was otherwise left listening, accepting connections
-        // nothing answered, until the application quit.
+        // nothing answered, until the application quit. The certificate, the key
+        // and the trusted certificates written for DCMTK go too, whatever ends
+        // the listener: the next start would keep them, and use the former
+        // identity, or its certificate with the key of the new one.
+        defer { if secure { Self.eraseTLSFiles() } }
         if secure, let message = setUpTLS(listener) {
             Self.displayListenerError(message)
             _ = listener.close()
@@ -191,13 +195,16 @@ final class DCMTKQueryRetrieveSCP: NSObject, @unchecked Sendable {
         _ = listener.close()
         Self.serving.withLock { if secure { $0.tls = false } else { $0.plain = false } }
         stateLock.withLock { isRunning = false }
+    }
 
-        if secure {
-            let files = FileManager.default
-            try? files.removeItem(atPath: DICOMTLS.keyPath(forLabel: TLS_KEYCHAIN_IDENTITY_NAME_SERVER, withStringID: Self.tlsStringID))
-            try? files.removeItem(atPath: DICOMTLS.certificatePath(forLabel: TLS_KEYCHAIN_IDENTITY_NAME_SERVER, withStringID: Self.tlsStringID))
-            try? files.removeItem(atPath: DICOMTLS.trustedCertificatesFolder(withStringID: Self.tlsStringID))
-        }
+    /// Removes the key, the certificate and the folder of trusted certificates
+    /// that the TLS listener takes from the Keychain, under names that are the
+    /// same at every start.
+    private static func eraseTLSFiles() {
+        let files = FileManager.default
+        try? files.removeItem(atPath: DICOMTLS.keyPath(forLabel: TLS_KEYCHAIN_IDENTITY_NAME_SERVER, withStringID: tlsStringID))
+        try? files.removeItem(atPath: DICOMTLS.certificatePath(forLabel: TLS_KEYCHAIN_IDENTITY_NAME_SERVER, withStringID: tlsStringID))
+        try? files.removeItem(atPath: DICOMTLS.trustedCertificatesFolder(withStringID: tlsStringID))
     }
 
     /// The TLS layer: the trusted certificates of the Keychain when peers are
@@ -211,6 +218,8 @@ final class DCMTKQueryRetrieveSCP: NSObject, @unchecked Sendable {
         } catch {
             return "unable to create TLS transport layer"
         }
+        // The export keeps a file it finds: what another start left is not this one's.
+        Self.eraseTLSFiles()
         // An unknown stored value becomes the strictest.
         let stored = preferences[NetworkPreferences.tlsListenerCertificateVerification]?.intValue ?? 0
         let verification = TLSVerificationPolicy.normalise(Int(stored))

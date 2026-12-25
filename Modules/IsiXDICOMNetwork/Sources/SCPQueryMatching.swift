@@ -109,77 +109,61 @@ public enum SCPRequestCheck {
 /// character sets and dates, which DCM.framework reads, and the browser's
 /// patient name search.
 public protocol SCPMatchingEnvironment {
-    /// A date or time as DCM.framework reads it (a DCMCalendarDate).
+    /// A date as the application reads it.
     associatedtype CalendarValue
 
-    /// `bytes` read in the DICOM character set `characterSet`, nil when they
-    /// cannot be (+[NSString stringWithUTF8String:DICOMEncoding:]).
+    /// `bytes` read in the Specific Character Set `characterSet`, with all its
+    /// terms, as the text of a file is; nil when they cannot be. The set is
+    /// nil for a value that has none.
     func string(_ bytes: [UInt8], characterSet: String?) -> String?
     /// The browser's condition for the patient name `name`; nil when there is
     /// no browser.
     func patientNamePredicate(_ name: String?) -> NSPredicate?
     /// The condition that an image's compressed SOP Instance UID is `uid`.
     func sopInstanceUIDPredicate(_ uid: String) -> NSPredicate
-    /// +[DCMCalendarDate dicomDate:] and +dicomTime:.
+    /// +[DCMCalendarDate dicomDate:].
     func date(_ string: String?) -> CalendarValue?
-    func time(_ string: String?) -> CalendarValue?
     func isQuery(_ value: CalendarValue) -> Bool
     func queryString(_ value: CalendarValue) -> String?
-    /// The first and the last instant of the day `value` names, as reference-date intervals.
+    /// The start of the given day and of the next day, as reference-date intervals.
     func startOfDay(_ value: CalendarValue?) -> TimeInterval
     func endOfDay(_ value: CalendarValue?) -> TimeInterval
-    /// -[DCMCalendarDate dateAsNumber]: a time of day as the database keeps it.
-    func timeNumber(_ value: CalendarValue) -> NSNumber?
-    /// The instant at the time of day of the TM `time` on the day of the DA `date`.
-    func instant(date: String, time: String) -> TimeInterval
     /// Writes a line of the listener's diagnostics.
     func log(_ message: String)
 }
 
 /// The conditions a request identifier sets on the database: one on the
 /// level's entity, one on the series when an IMAGE request names its study or
-/// series (the images are then those of the matching series), and the SOP
-/// Instance UIDs an IMAGE request asks for, applied after the fetch.
+/// series (the images are then those of the matching series), and conditions
+/// evaluated in memory before counting or limiting matches.
 public struct SCPFetchPredicates {
     public var predicate: NSPredicate?
     public var seriesLevel: NSPredicate?
     public var compressedSOPInstance: NSPredicate?
+    var timeOfDay: NSPredicate?
 }
 
 /// How the listener turns a request identifier into conditions on its database.
 public enum SCPQueryMatching {
 
-    /// The character set a request's values are read in: the first of its
-    /// Specific Character Set (raw value `value`), ISO_IR 100 when it has none.
+    /// The character set a request's values are read in: its Specific
+    /// Character Set (raw value `value`) with every term, since a value goes
+    /// from one to another at an escape sequence, ISO_IR 100 when it has none.
     /// nil when the value is not UTF-8.
     public static func characterSet(ofSpecificCharacterSet value: [UInt8]?) -> String? {
         guard let value else { return "ISO_IR 100" }
-        guard let text = NSString(bytes: value, length: value.count, encoding: String.Encoding.utf8.rawValue) else { return nil }
-        return text.components(separatedBy: "\\").first
+        return NSString(bytes: value, length: value.count, encoding: String.Encoding.utf8.rawValue) as String?
     }
 
-    /// The condition that `field` matches `text` as the listener reads a
-    /// value: a '*' strictly inside a value of more than three characters makes
-    /// a LIKE pattern; otherwise leading and trailing '*' make it CONTAINS,
-    /// ENDSWITH or BEGINSWITH and a value without one must both start and end
-    /// with it. Every comparison ignores case and diacritics; no value matches
-    /// everything. `any`: `field` is a to-many key path.
-    public static func wildcardPredicate(_ text: String?, field: String, any: Bool = false) -> NSPredicate {
-        let s = (text ?? "") as NSString
-        if text != nil, s.length > 3 {
-            for i in 1..<(s.length - 1) where s.character(at: i) == UInt16(UInt8(ascii: "*")) {
-                return predicate(any ? "ANY %K LIKE[cd] %@" : "%K LIKE[cd] %@", field, text)
-            }
-        }
-        let v = text.map { ($0 as NSString).replacingOccurrences(of: "*", with: "") }
-        guard let v, !v.isEmpty else { return NSPredicate(value: true) }
-        let star = UInt16(UInt8(ascii: "*"))
-        let first = s.character(at: 0) == star, last = s.character(at: s.length - 1) == star
-        let prefix = any ? "ANY " : ""
-        if first && last { return predicate("\(prefix)%K CONTAINS[cd] %@", field, v) }
-        if first { return predicate("\(prefix)%K ENDSWITH[cd] %@", field, v) }
-        if last { return predicate("\(prefix)%K BEGINSWITH[cd] %@", field, v) }
-        return predicate("(\(prefix)%K BEGINSWITH[cd] %@) AND (\(prefix)%K ENDSWITH[cd] %@)", field, v, field, v)
+    /// LIKE preserves every '*' and '?' and matches the whole value. Descriptive
+    /// text retains the listener's folding of case and accents. Identifiers and
+    /// codes distinguish them, including the literal parts of a pattern.
+    public static func wildcardPredicate(_ text: String?, field: String, any: Bool = false,
+                                         caseSensitive: Bool = false) -> NSPredicate {
+        guard let text, !text.allSatisfy({ $0 == "*" }) else { return NSPredicate(value: true) }
+        let comparison = text.contains("*") || text.contains("?") ? "LIKE" : "=="
+        let options = caseSensitive ? "" : "[cd]"
+        return predicate("\(any ? "ANY " : "")%K \(comparison)\(options) %@", field, text)
     }
 
     /// The conditions of a request whose Query/Retrieve Level value is
@@ -188,45 +172,25 @@ public enum SCPQueryMatching {
     public static func predicates<Environment: SCPMatchingEnvironment>(
         level: String?, elements: [SCPIdentifierElement], characterSet: String?,
         environment: Environment) -> SCPFetchPredicates {
-        typealias Value = Environment.CalendarValue
         let queryLevel = level.flatMap(SCPQueryLevel.init(rawValue:))
         var result = SCPFetchPredicates()
         var compound: NSPredicate?
-        // The bounds of a date or time range: applied together after the loop.
-        var startTime: String?, endTime: String?, startDate: String?, endDate: String?
 
         func text(_ element: SCPIdentifierElement, _ set: String?) -> String? {
             element.value.flatMap { environment.string($0, characterSet: set) }
         }
-        func dashTrimmed(_ string: String?) -> String? {
-            string.map { ($0 as NSString).trimmingCharacters(in: CharacterSet(charactersIn: "-")) }
+        func identifier(_ element: SCPIdentifierElement, field: String) -> NSPredicate {
+            guard let value = text(element, characterSet) else { return NSPredicate(value: false) }
+            return wildcardPredicate(value, field: field, caseSensitive: true)
         }
-        // A date or time of the study or the series: an exact one is a
-        // condition, a range gives its bounds.
-        func range(_ value: Value?, isTime: Bool) -> NSPredicate? {
-            guard let value else { return nil }
-            let query = environment.isQuery(value) ? environment.queryString(value) : nil
-            if environment.isQuery(value), query?.hasPrefix("-") == true {
-                if isTime { endTime = dashTrimmed(query) } else { endDate = dashTrimmed(query) }
-            } else if environment.isQuery(value), query?.hasSuffix("-") == true {
-                if isTime { startTime = dashTrimmed(query) } else { startDate = dashTrimmed(query) }
-            } else if environment.isQuery(value) {
-                let values = (query ?? "").components(separatedBy: "-")
-                if query != nil, values.count == 2 {
-                    if isTime { startTime = values[0]; endTime = values[1] } else { startDate = values[0]; endDate = values[1] }
-                }
-            } else if isTime {
-                return predicate("dicomTime == %@", environment.timeNumber(value))
-            } else {
-                return NSPredicate(format: "date >= CAST(%lf, \"NSDate\") AND date < CAST(%lf, \"NSDate\")",
-                                   environment.startOfDay(value), environment.endOfDay(value))
+        func modalities(_ element: SCPIdentifierElement, study: Bool) -> NSPredicate {
+            let codes = text(element, nil)?.split(separator: "\\").map { $0.trimmingCharacters(in: .whitespaces) } ?? []
+            if codes.contains(where: { $0.contains("*") || $0.contains("?") }) {
+                return NSCompoundPredicate(orPredicateWithSubpredicates: codes.map {
+                    wildcardPredicate($0, field: study ? "series.modality" : "modality", any: study, caseSensitive: true)
+                })
             }
-            return nil
-        }
-        func modalities(_ element: SCPIdentifierElement) -> NSPredicate {
-            let list = text(element, nil)?.components(separatedBy: "\\") ?? []
-            if list.count <= 1 { return predicate("(modality CONTAINS[cd] %@)", list.last) }
-            return predicate("(ANY series.modality IN %@)", list)
+            return predicate(study ? "ANY series.modality IN %@" : "modality IN %@", codes)
         }
         func unknown(_ element: SCPIdentifierElement, _ name: String) {
             if element.length > 0 { environment.log("***** DICOM SCP - \(name) LEVEL: unknown key: \(element.name)\r") }
@@ -236,7 +200,7 @@ public enum SCPQueryMatching {
             let tag = element.tag
             if tag == .specificCharacterSet || tag == .queryRetrieveLevel || tag == .numberOfStudyRelatedInstances { continue }
             var condition: NSPredicate?
-            let present = element.value != nil
+            let present = element.length > 0 && element.value != nil
             switch queryLevel {
             case .study:
                 switch tag {
@@ -246,9 +210,14 @@ public enum SCPQueryMatching {
                         // "*" alone narrows nothing: universal matching, as an empty value.
                         if let compoundCondition = condition as? NSCompoundPredicate, compoundCondition.subpredicates.isEmpty { condition = nil }
                     }
-                case .patientID: if present { condition = wildcardPredicate(text(element, nil), field: "patientID") }
-                case .accessionNumber: if present { condition = wildcardPredicate(text(element, nil), field: "accessionNumber") }
-                case .studyInstanceUID: if present { condition = predicate("studyInstanceUID == %@", text(element, nil)) }
+                case .patientID: if present { condition = identifier(element, field: "patientID") }
+                case .accessionNumber: if present { condition = identifier(element, field: "accessionNumber") }
+                case .studyInstanceUID:
+                    if present {
+                        let uids = text(element, nil)?.split(separator: "\\").map(String.init) ?? []
+                        condition = uids.count == 1 ? predicate("studyInstanceUID == %@", uids[0])
+                                                    : predicate("studyInstanceUID IN %@", uids)
+                    }
                 case .studyID: if present { condition = predicate("id == %@", text(element, nil)) }
                 case .studyDescription: if present { condition = wildcardPredicate(text(element, characterSet), field: "studyName") }
                 case .interpretationStatusID: if present { condition = predicate("stateText == %@", text(element, nil)) }
@@ -262,12 +231,12 @@ public enum SCPQueryMatching {
                 case .institutionName: if present { condition = wildcardPredicate(text(element, characterSet), field: "institutionName") }
                 case .referringPhysicianName: if present { condition = wildcardPredicate(text(element, characterSet), field: "referringPhysician") }
                 case .performingPhysicianName: if present { condition = wildcardPredicate(text(element, characterSet), field: "performingPhysician") }
-                case .modalitiesInStudy, .modality: if present { condition = modalities(element) }
+                case .modalitiesInStudy, .modality: if present { condition = modalities(element, study: true) }
                 case .patientBirthDate:
                     let value = present ? environment.date(text(element, nil)) : nil
-                    condition = birthDate(value, environment)
-                case .studyDate: condition = range(present ? environment.date(text(element, nil)) : nil, isTime: false)
-                case .studyTime: condition = range(present ? environment.time(text(element, nil)) : nil, isTime: true)
+                    condition = datePredicate(value, field: "dateOfBirth", environment)
+                case .studyDate: if present { condition = datePredicate(environment.date(text(element, nil)), field: "date", environment) }
+                case .studyTime: if present { result.timeOfDay = timeFilter(text(element, nil)) }
                 default: unknown(element, "STUDY")
                 }
             case .series:
@@ -280,9 +249,9 @@ public enum SCPQueryMatching {
                     }
                 case .seriesDescription: if present { condition = wildcardPredicate(text(element, characterSet), field: "name") }
                 case .seriesNumber: if present { condition = predicate("id == %@", text(element, characterSet)) }
-                case .modality: if present { condition = predicate("study.modality CONTAINS[cd] %@", text(element, nil)) }
-                case .seriesDate: condition = range(present ? environment.date(text(element, nil)) : nil, isTime: false)
-                case .seriesTime: condition = range(present ? environment.time(text(element, nil)) : nil, isTime: true)
+                case .modality: if present { condition = modalities(element, study: false) }
+                case .seriesDate: if present { condition = datePredicate(environment.date(text(element, nil)), field: "date", environment) }
+                case .seriesTime: if present { result.timeOfDay = timeFilter(text(element, nil)) }
                 default: unknown(element, "SERIES")
                 }
             case .image:
@@ -302,6 +271,11 @@ public enum SCPQueryMatching {
                         let uids = text(element, nil)?.components(separatedBy: "\\") ?? []
                         condition = NSPredicate(format: "compressedSopInstanceUID != NIL")
                         result.compressedSOPInstance = NSCompoundPredicate(orPredicateWithSubpredicates: uids.map(environment.sopInstanceUIDPredicate))
+                    } else if element.length > 0 {
+                        // A list too long for the VR UI comes as UN, without a
+                        // text: the request named images, not the whole series.
+                        environment.log("***** DICOM SCP - IMAGE LEVEL: unreadable \(element.name) (\(element.length) bytes): no image matches\r")
+                        condition = NSPredicate(value: false)
                     }
                 case .instanceNumber:
                     if present { condition = NSPredicate(format: "instanceNumber == %d", intValue(text(element, nil))) }
@@ -329,54 +303,67 @@ public enum SCPQueryMatching {
             compound = compound.map { NSCompoundPredicate(andPredicateWithSubpredicates: [$0, hasDICOM]) } ?? hasDICOM
         }
 
-        // A date range, its bounds at the times of a time range when it has one.
-        var start: TimeInterval = 0, end: TimeInterval = 0
-        if let startDate {
-            start = startTime.map { environment.instant(date: startDate, time: $0) }
-                ?? environment.startOfDay(environment.date(startDate))
-        }
-        if let endDate {
-            end = endTime.map { environment.instant(date: endDate, time: $0) }
-                ?? environment.endOfDay(environment.date(endDate))
-        }
-        var dates: NSPredicate?
-        if start != 0 && end != 0 {
-            dates = NSCompoundPredicate(andPredicateWithSubpredicates: [
-                NSPredicate(format: "date >= CAST(%lf, \"NSDate\")", start),
-                NSPredicate(format: "date < CAST(%lf, \"NSDate\")", end)])
-        } else if start != 0 {
-            dates = NSPredicate(format: "date  >= CAST(%lf, \"NSDate\")", start)
-        } else if end != 0 {
-            dates = NSPredicate(format: "date < CAST(%lf, \"NSDate\")", end)
-        }
-        if let dates {
-            compound = NSCompoundPredicate(andPredicateWithSubpredicates: [dates] + (compound.map { [$0] } ?? []))
-        }
         result.predicate = compound
         return result
     }
 
-    /// The Patient's Birth Date condition: before, after or between days, or
-    /// on one day.
-    private static func birthDate<Environment: SCPMatchingEnvironment>(
-        _ value: Environment.CalendarValue?, _ environment: Environment) -> NSPredicate? {
+    /// DA restricts the fetch to whole local days. The upper bound is the
+    /// start of the next calendar day, including on daylight saving transitions.
+    private static func datePredicate<Environment: SCPMatchingEnvironment>(
+        _ value: Environment.CalendarValue?, field: String, _ environment: Environment) -> NSPredicate? {
         guard let value else { return nil }
-        let query = environment.isQuery(value) ? environment.queryString(value) : nil
-        let trimmed = query.map { ($0 as NSString).trimmingCharacters(in: CharacterSet(charactersIn: "-")) }
-        if environment.isQuery(value), query?.hasPrefix("-") == true {
-            return NSPredicate(format: "(dateOfBirth < CAST(%lf, \"NSDate\"))", environment.endOfDay(environment.date(trimmed)))
-        }
-        if environment.isQuery(value), query?.hasSuffix("-") == true {
-            return NSPredicate(format: "(dateOfBirth >= CAST(%lf, \"NSDate\"))", environment.startOfDay(environment.date(trimmed)))
-        }
+        var lower: Environment.CalendarValue? = value, upper: Environment.CalendarValue? = value
         if environment.isQuery(value) {
-            let values = (query ?? "").components(separatedBy: "-")
-            guard query != nil, values.count == 2 else { return nil }
-            return NSPredicate(format: "(dateOfBirth >= CAST(%lf, \"NSDate\")) AND (dateOfBirth < CAST(%lf, \"NSDate\"))",
-                               environment.startOfDay(environment.date(values[0])), environment.endOfDay(environment.date(values[1])))
+            guard let bounds = environment.queryString(value)?.components(separatedBy: "-"), bounds.count == 2 else { return nil }
+            lower = bounds[0].isEmpty ? nil : environment.date(bounds[0])
+            upper = bounds[1].isEmpty ? nil : environment.date(bounds[1])
         }
-        return NSPredicate(format: "(dateOfBirth >= CAST(%lf, \"NSDate\")) AND (dateOfBirth < CAST(%lf, \"NSDate\"))",
-                           environment.startOfDay(value), environment.endOfDay(value))
+        var days: [NSPredicate] = []
+        if let lower {
+            days.append(NSPredicate(format: "%K >= CAST(%lf, \"NSDate\")", field, environment.startOfDay(lower)))
+        }
+        if let upper {
+            days.append(NSPredicate(format: "%K < CAST(%lf, \"NSDate\")", field, environment.endOfDay(upper)))
+        }
+        return days.count == 2 ? NSCompoundPredicate(andPredicateWithSubpredicates: days) : days.first
+    }
+
+    /// Without combined date/time negotiation, the inclusive TM interval
+    /// applies on each matching day. Both entities store the instant in "date".
+    static func timeFilter(_ text: String?, timeZone: TimeZone = NSTimeZone.default) -> NSPredicate {
+        func microseconds(_ bound: String) -> Int? {
+            let parts = bound.components(separatedBy: ".")
+            guard parts.count <= 2, let clock = DICOMDateTime.time(parts[0]) else { return nil }
+            let seconds = (clock.hour * 60 + clock.minute) * 60 + clock.second
+            var fraction = 0
+            if parts.count == 2 {
+                guard (1...6).contains(parts[1].count), parts[1].allSatisfy({ $0.isASCII && $0.isNumber }),
+                      let digits = Int(parts[1].padding(toLength: 6, withPad: "0", startingAt: 0)) else { return nil }
+                fraction = digits
+            }
+            return seconds * 1_000_000 + fraction
+        }
+        let bounds = text?.trimmingCharacters(in: .whitespaces).components(separatedBy: "-") ?? []
+        let lower: Int?, upper: Int?
+        switch bounds.count {
+        case 1:
+            lower = microseconds(bounds[0])
+            upper = lower
+        case 2:
+            lower = bounds[0].isEmpty ? 0 : microseconds(bounds[0])
+            upper = bounds[1].isEmpty ? 86_400_000_000 - 1 : microseconds(bounds[1])
+        default: return NSPredicate(value: false)
+        }
+        guard let lower, let upper, lower <= upper else { return NSPredicate(value: false) }
+        let timestamp = NSExpression(forKeyPath: "date")
+        return NSPredicate { record, _ in
+            guard let date = timestamp.expressionValue(with: record, context: nil) as? Date else { return false }
+            // Use the offset at this instant. Elapsed time since local midnight
+            // can differ from wall time when the clock skips or repeats an hour.
+            let local = date.timeIntervalSinceReferenceDate + Double(timeZone.secondsFromGMT(for: date))
+            let seconds = local - floor(local / 86_400) * 86_400
+            return (lower...upper).contains(Int((seconds * 1_000_000).rounded()))
+        }
     }
 
     /// -[NSString intValue] of a value, 0 for none.

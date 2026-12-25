@@ -107,19 +107,6 @@ import IsiXPreferences
     }
 
     @objc(containsLocalizerInString:) func containsLocalizer(in str: String!) -> Bool {
-        guard let str, !str.isEmpty else { return false }
-        let strings = PreferencesSource.process.preferences[DatabasePreferences.localizerNames]?.components(separatedBy: ",") ?? []
-        for string in strings {
-            var localizerString = string as NSString
-            if localizerString.hasPrefix(" ") { localizerString = localizerString.substring(from: 1) as NSString }
-            // The Objective-C cut two characters for the trailing space.
-            if localizerString.hasSuffix(" ") {
-                localizerString = localizerString.substring(to: max(0, localizerString.length - 2)) as NSString
-            }
-            if (str as NSString).range(of: localizerString as String, options: .caseInsensitive).location != NSNotFound {
-                return true
-            }
-        }
-        return false
+        DICOMImportRules.holdsLocalizerName(str, names: PreferencesSource.process.preferences[DatabasePreferences.localizerNames])
     }
 }

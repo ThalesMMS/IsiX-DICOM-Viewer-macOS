@@ -64,19 +64,35 @@ public enum ColourChannels {
     /// The grey floats of `pixels` (`width` × `height`) through the window
     /// `level`/`window` into 8 bits, written back over them as ARGB: in the red
     /// (0), green (1) or blue (2) channel, the rest zero, or in all three and
-    /// the alpha (3). Another mode leaves the floats as they are. The alpha is
-    /// not the mean yet: `fillAlpha` does that.
-    public static func toARGB(_ pixels: UnsafeMutablePointer<Float>, width: Int, height: Int, mode: Int, level: Int, window: Int) {
+    /// the alpha (3). Another mode leaves the floats as they are. `inverted`
+    /// writes 255 minus each shade, what the screen shows of a MONOCHROME1
+    /// image. The alpha is not the mean yet: `fillAlpha` does that.
+    public static func toARGB(_ pixels: UnsafeMutablePointer<Float>, width: Int, height: Int, mode: Int, level: Float, window: Float,
+                              inverted: Bool = false) {
+        toARGB(pixels, width: width, height: height, mode: mode, minimum: level - window / 2, maximum: level + window / 2,
+               inverted: inverted)
+    }
+
+    /// The same for the whole numbers -ConvertToRGB::: takes, whose half
+    /// window is a whole number too: what legacy plugins call.
+    public static func toARGB(_ pixels: UnsafeMutablePointer<Float>, width: Int, height: Int, mode: Int, level: Int, window: Int,
+                              inverted: Bool = false) {
+        toARGB(pixels, width: width, height: height, mode: mode, minimum: Float(level - window / 2), maximum: Float(level + window / 2),
+               inverted: inverted)
+    }
+
+    private static func toARGB(_ pixels: UnsafeMutablePointer<Float>, width: Int, height: Int, mode: Int, minimum: Float, maximum: Float,
+                               inverted: Bool) {
         let count = width * height
         guard let planar = malloc(count) else { return }
         defer { free(planar) }
         var source = vImage_Buffer(data: UnsafeMutableRawPointer(pixels), height: vImagePixelCount(height),
                                    width: vImagePixelCount(width), rowBytes: width * MemoryLayout<Float>.size)
         var eight = vImage_Buffer(data: planar, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width)
-        let minimum = level - window / 2, maximum = level + window / 2
-        vImageConvert_PlanarFtoPlanar8(&source, &eight, Float(maximum), Float(minimum), vImage_Flags(0))
+        vImageConvert_PlanarFtoPlanar8(&source, &eight, maximum, minimum, vImage_Flags(0))
 
         let grey = planar.assumingMemoryBound(to: UInt8.self)
+        if inverted { WindowRendering.invert(grey, count: count) }
         let argb = UnsafeMutableRawPointer(pixels).assumingMemoryBound(to: UInt8.self)
         switch mode {
         case 0, 1, 2:

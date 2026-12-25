@@ -91,14 +91,6 @@ order = [loop.find(part) for part in ('camera.parallelScale = scale', 'camera.fo
                                       'follower.restoreCamera()', 'follower.updateViewMPR(false)')]
 require(-1 not in order and order == sorted(order),
         'a plane that follows takes the scale, then is reconstructed once, without a sender')
-# The window keeps its low level of detail on after the full pass of a wheel
-# step: the planes that follow are drawn at full detail, and the flag is given back.
-require('var lowLOD: Bool { get set }' in body(sync, 'protocol ZoomSyncedWindow'),
-        'the window of Sync Zoom must say whether its planes are drawn at the low level of detail')
-lod = [changed.find(part) for part in ('let wasLow = window.lowLOD', 'window.lowLOD = false',
-                                       'defer { window.lowLOD = wasLow }', 'for index in followers')]
-require(-1 not in lod and lod == sorted(lod),
-        'the planes that follow must be reconstructed at full detail, with the low level of detail given back after')
 require(changed.rstrip('} \n').endswith('plane.restoreCamera()'),
         'the shared 3D view must be left on the camera of the plane the zoom came from')
 
@@ -107,7 +99,10 @@ require(changed.rstrip('} \n').endswith('plane.restoreCamera()'),
 # zoom of the selected plane as before.
 for name, state in (('MPRController', 'Self'), ('CPRController', 'MPRController')):
     text = sources.source_text(name)
-    require('@objc public dynamic var lowLOD: Bool {' in text, name + ' must give Sync Zoom its low level of detail')
+    # Nothing redraws the planes that follow after them: the pass that ends an interaction leaves its coarser resolution off.
+    deferred = body(text, 'dynamic func delayedFullLODRendering(_ sender: Any')
+    require('_lowLOD = false' in deferred and '_lowLOD = true' not in deferred,
+            name + ' must leave the low level of detail off after the full pass of a wheel step')
     require('private(set) lazy var zoomSync = MPRZoomSynchronizer(window: self)' in text
             and '_ = zoomSync' in body(text, 'func awakeFromNib()'),
             name + ' must keep a synchronizer from the loading of its nib')

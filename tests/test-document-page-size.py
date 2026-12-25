@@ -11,11 +11,18 @@ to the row, and only the second opening was sharp.
 
 Both sides now take the pixels from one rule, NSImage.displayedPixels().
 
+The import measured the first page alone, too: a page on its side in an upright
+document, or the opposite, was drawn into the place of the first page, one side
+cut and the other whole, so its first opening showed it deformed. Each frame
+has the size of its own page now, and a place too small for its page, as the
+rows stored before have, takes it smaller and in its proportions.
+
 Compiled and run, as they stand: that rule, the import's measure of a rendered
-document (DicomFile+DICOMReading.swift) and the viewer's drawing with its
-reconciling of the stored size (DCMPix+NonDICOM.swift), in stand-ins of
-DicomFile and DCMPix. Read: the import of a PDF file, which is too long to
-stand alone.
+document (DicomFile+DICOMReading.swift), the sizes of its pages
+(DocumentPageSizes.swift) and the viewer's drawing with its reconciling of the
+stored size (DCMPix+NonDICOM.swift), in stand-ins of DicomFile and DCMPix. Read:
+the import and the opening of a PDF file, which are too long to stand alone, and
+the rows of the database.
 """
 from pathlib import Path
 import json
@@ -60,6 +67,13 @@ check('displayedPixels()' in adopt, 'the import of a rendered document no longer
 image_file = member(readers, '    func readImageFile() -> Bool {', '\n    }\n\n')
 check('otherImage.displayedPixels()' in image_file,
       'the import of an image or PDF file no longer measures by the shared rule')
+check('DocumentPageSizes.elements(document?.displayedPageSizes(horos_numberOfFrames) ?? [])' in image_file,
+      'the import of a PDF file no longer measures each page')
+check('otherImage.size = pdf.size' in non_dicom, 'a page of a PDF file is drawn in the size of the first one')
+indexer = read('DicomFileIndexer.swift')
+for side in ('height', 'width'):
+    check('image?.setValue(DocumentPageSizes.value("%s", ofFrame: Int(f), curDict.object(forKey:)), forKey: "%s")' % (side, side) in indexer,
+          'the row of a frame no longer has the %s of its page' % side)
 for name, text in (('DCMPix+NonDICOM.swift', get_data), ('DicomFile+DICOMReading.swift', adopt),
                    ('DicomFile+NonDICOMReaders.swift', image_file)):
     for other in ('cgImage(forProposedRect', 'tiffRepresentation', '.ctm'):
@@ -154,6 +168,55 @@ func imported(_ document: Data) -> DicomFile {
     return file
 }
 
+/// An upright A4 page and one on its side, in this order or the opposite, each
+/// with a black square of 200 points in its middle: at its first opening, in the
+/// places of the sizes the import stored, and in those of a row stored before,
+/// which has the size of the first page for both.
+func mixed(uprightFirst: Bool) -> [String: Any] {
+    let upright = CGSize(width: 595, height: 842), side = CGSize(width: 842, height: 595)
+    let data = NSMutableData()
+    let context = CGContext(consumer: CGDataConsumer(data: data as CFMutableData)!, mediaBox: nil, nil)!
+    for size in uprightFirst ? [upright, side] : [side, upright] {
+        var box = CGRect(origin: .zero, size: size)
+        context.beginPage(mediaBox: &box)
+        context.setFillColor(CGColor(gray: 0, alpha: 1))
+        context.fill(CGRect(x: size.width / 2 - 100, y: size.height / 2 - 100, width: 200, height: 200))
+        context.endPage()
+    }
+    context.closePDF()
+
+    let elements = NSMutableDictionary()
+    let file = DicomFile()
+    file.adoptRenderedDocument(NSPDFImageRep(data: data as Data), elements: elements)
+    elements["width"] = file.horos_width
+    elements["height"] = file.horos_height
+    func stored(_ side: String, _ page: Int) -> Int { (DocumentPageSizes.value(side, ofFrame: page, elements.object(forKey:)) as! NSNumber).intValue }
+    return ["pages": (0..<2).map { page in
+        ["row": [stored("width", page), stored("height", page)],
+         "shown": square(data as Data, page, width: stored("width", page), height: stored("height", page)),
+         "shown by a former row": square(data as Data, page, width: file.horos_width, height: file.horos_height)] as [String: Any]
+    }]
+}
+
+/// The size `page` is drawn with in a place of that size, and that of its square.
+func square(_ document: Data, _ page: Int, width: Int, height: Int) -> [Int] {
+    let pix = DCMPix()
+    let place = UnsafeMutablePointer<Float>.allocate(capacity: width * height)
+    defer { place.deallocate() }
+    pix.horos_fExternalOwnedImage = place
+    pix.horos_savedWidthInDB = Int32(width)
+    pix.horos_savedHeightInDB = Int32(height)
+    let rep = NSPDFImageRep(data: document)!
+    rep.currentPage = page
+    let image = NSImage()
+    image.addRepresentation(rep)
+    pix.getData(from: image)
+    let bytes = UnsafeRawPointer(pix.horos_fImage).assumingMemoryBound(to: UInt8.self)
+    func dark(_ x: Int, _ y: Int) -> Bool { bytes[(y * pix.horos_width + x) * 4 + 2] < 128 }
+    return [pix.horos_width, pix.horos_height, (0..<pix.horos_width).filter { dark($0, pix.horos_height / 2) }.count,
+            (0..<pix.horos_height).filter { dark(pix.horos_width / 2, $0) }.count]
+}
+
 /// The page as a viewer shows it: in a place of the volume of the size stored.
 func shown(_ document: Data, storedWidth: Int, storedHeight: Int) -> [String: Any] {
     let pix = DCMPix()
@@ -181,6 +244,8 @@ for (name, width, height) in [("A4", 595.0, 842.0), ("A4 in fractions", 595.28, 
     results[name] = ["frames": file.horos_numberOfFrames, "width": file.horos_width, "height": file.horos_height,
                      "first opening": shown(document, storedWidth: file.horos_width, storedHeight: file.horos_height)]
 }
+results["upright first"] = mixed(uprightFirst: true)
+results["on its side first"] = mixed(uprightFirst: false)
 // A row written before: the page at one pixel a point.
 results["row at one pixel a point"] = shown(pdfData(width: 595, height: 842, pages: 1), storedWidth: 595, storedHeight: 842)
 // A document that renders to nothing keeps the placeholder.
@@ -203,6 +268,7 @@ def run():
         built = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-suppress-warnings',
                                 '-module-cache-path', str(work / 'modules'),
                                 str(SOURCES / 'NSImage+DisplayedPixels.swift'),
+                                str(ROOT / 'Modules/IsiXDICOMFile/Sources/DocumentPageSizes.swift'),
                                 str(work / 'Harness.swift'), str(work / 'main.swift'), '-o', str(binary)],
                                capture_output=True, text=True)
         if built.returncode != 0:
@@ -232,6 +298,15 @@ if results is not None:
         # A page of whole points only: the other is drawn a fraction of a pixel wider.
         check(name == 'A4 in fractions' or first['darkest'] == 0,
               '%s: a bar of one pixel is not black at the first opening (%s): the page was squeezed' % (name, first['darkest']))
+    for name, sizes in (('upright first', [[1190, 1684], [1684, 1190]]), ('on its side first', [[1684, 1190], [1190, 1684]])):
+        for page, size in zip(results[name]['pages'], sizes, strict=True):
+            check(page['row'] == size, '%s: a page of %s is stored as %s' % (name, size, page['row']))
+            check(page['shown'] == size + [400, 400],
+                  '%s: a page of %s with a square of 400 is drawn as %s at the first opening' % (name, size, page['shown']))
+            width, height, across, down = page['shown by a former row']
+            check(width <= sizes[0][0] and height <= sizes[0][1], '%s: a page is drawn past its place' % name)
+            check(abs(across - down) <= 1 and across > 250,
+                  '%s: by a former row, the square is %s x %s' % (name, across, down))
     before = results['row at one pixel a point']
     check((before['width'], before['height']) == (595, 842),
           'a page whose row says 595 x 842 is drawn past the place the volume lends it: %s x %s'

@@ -40,6 +40,9 @@
 import Cocoa
 import Synchronization
 import IsiXDatabase
+import IsiXDICOMFile
+import IsiXDICOMNetwork
+import IsiXImaging
 import IsiXPreferences
 
 /// How many requests that are not urgent may be connected to one remote database at once.
@@ -58,6 +61,7 @@ private enum SharedDatabaseClientFailure: Error, @unchecked Sendable {
     /// What -addObject: of a mutable array raised on nil.
     static let nilObject = failed(.invalidArgumentException, "*** -[__NSArrayM insertObject:atIndex:]: object cannot be nil")
     static let notConnected = failed(.objectInaccessibleException, NSLocalizedString("Failed to connect to the remote host. Is database sharing activated on the distant computer?", comment: ""))
+    static let noFile = failed(.invalidArgumentException, "File not available.")
     static let invalidResponse = failed(.internalInconsistencyException, NSLocalizedString("Invalid response data from remote host.", comment: ""))
 
     /// The exception an Objective-C caller receives for `error`.
@@ -151,43 +155,26 @@ private final class RemoteDicomDatabaseDirectoryRemoval {
     }
 }
 
-/// What the server did not receive of the files a shared database added. They
-/// stay where the sending found them, in the temporary folder of the database
-/// or where the person had them, and each update of the index sends them again,
-/// as they were added. The person is told of the first failure, and of the next
-/// only once everything has arrived in between.
-private final class RemoteDicomDatabaseWaitingUploads: Sendable {
-    struct Batch: Sendable {
-        let paths: [String]
-        let generatedByOsiriX: Bool
-    }
+/// What one upload sends, for the thread that sends: the files, and for each
+/// what the archive the user gave waits for, nil when it is of none. Empty
+/// for a sending that is repeated.
+private final class RemoteDicomDatabaseSentFiles: NSObject {
+    let uploads: [SharedUpload]
+    let ofArchives: [ImportedArchiveTracker.SentFile?]
 
-    private let state = Mutex<(batches: [Batch], told: Bool)>(([], false))
-
-    /// Keeps `batch` for the next attempt: whether the person is to be told now.
-    func keep(_ batch: Batch) -> Bool {
-        state.withLock { state in
-            defer { state.told = true }
-            state.batches.append(batch)
-            return !state.told
-        }
+    init(uploads: [SharedUpload], ofArchives: [ImportedArchiveTracker.SentFile?]) {
+        self.uploads = uploads
+        self.ofArchives = ofArchives
     }
+}
 
-    /// The batches that wait, which no longer do: an attempt keeps again what
-    /// fails, and two attempts never send the same file.
-    func takeAll() -> [Batch] {
-        state.withLock { state in
-            defer { state.batches = [] }
-            return state.batches
-        }
-    }
-
-    /// An upload arrived whole: with nothing waiting, the next failure is told.
-    func arrived() {
-        state.withLock { state in
-            if state.batches.isEmpty { state.told = false }
-        }
-    }
+/// The name on the server of the file of an image added here. The path in the
+/// index is not it until the server gives it: the index numbers a new file as
+/// this copy of it would, and the server may have given that number to a file
+/// of another patient.
+private enum RemoteDicomDatabaseFileName: Sendable {
+    case awaited
+    case given(String)
 }
 
 /// An index an update replaced: its file, and the coordinator that opened it,
@@ -195,14 +182,6 @@ private final class RemoteDicomDatabaseWaitingUploads: Sendable {
 private struct RemoteDicomDatabaseReplacedIndex {
     weak var coordinator: NSPersistentStoreCoordinator?
     let url: URL
-}
-
-/// A key image marked on an image the database had just added, which the
-/// server learns of once an update brings the image: its SOP instance, as the
-/// index keeps it, and its frame.
-private struct RemoteDicomDatabaseWaitingKeyImage {
-    let sopInstanceUID: Data
-    let frameID: NSNumber?
 }
 
 @objc(RemoteDicomDatabase)
@@ -226,20 +205,37 @@ public final class RemoteDicomDatabase: DicomDatabase {
     private var _timestamp: TimeInterval = 0
     private var _connectionsSemaphoreId: DispatchSemaphore? = nil
     private var _password: String? = nil
+    /// Of the address and the host, which an update changes from its thread.
+    private let addressLock = NSLock()
     private var _requiresAuthenticatedRequests = false
     private var _authenticationKnown = false
     /// Set by deinit for a main database: removes its base directory after the superclasses' -dealloc.
     private var _baseBaseDirRemoval: RemoteDicomDatabaseDirectoryRemoval? = nil
-    /// The main database's: the files its uploads could not send yet.
-    private let waitingUploads = RemoteDicomDatabaseWaitingUploads()
+    /// The main database's: the files its server could not be sent yet.
+    private(set) var waitingUploads = SharedUploadQueue.opened(address: nil, port: 0)
+    /// The main database's: the images of the server that edited ones replace, in another study or with other identifiers, until it takes them out.
+    private var replacedImages = SharedDatabaseReplacedImagesStore.opened(in: nil, waiting: [])
+    /// The main database's: the requests for the files of the images that load.
+    let imageRequests = SharedImageRequests()
+    /// The main database's: the names on the server of the files added since the last update.
+    private let fileNames = SharedIndexRows<RemoteDicomDatabaseFileName>()
     /// The indexes updates replaced, until nothing uses them. On the main thread.
     private var _replacedIndexes: [RemoteDicomDatabaseReplacedIndex] = []
-    /// The main database's: key images the server does not have yet. On the main thread.
-    private var _waitingKeyImages: [RemoteDicomDatabaseWaitingKeyImage] = []
+    /// The main database's: the rows added since the last update.
+    private let addedRows = SharedIndexRows<Bool>()
+    /// The main database's: the changes on their way to the server, and what it holds of their values.
+    private let changes = SharedEditQueue()
+    let journal = SharedEditJournal()
+    /// The main database's: what one update of its index leaves for the next.
+    let updates = SharedDatabaseUpdates()
+    /// Whether what went back is about to be shown.
+    private let showsWhatWentBack = Atomic(false)
+    /// The main database's: what was edited in such rows, until an update brings them.
+    let waitingEdits = Mutex(SharedRowEdits())
 
     @objc public private(set) dynamic var address: String? {
-        get { return _address }
-        set { _address = newValue }
+        get { return addressLock.withLock { _address } }
+        set { addressLock.withLock { _address = newValue } }
     }
 
     @objc public private(set) dynamic var port: Int {
@@ -248,9 +244,12 @@ public final class RemoteDicomDatabase: DicomDatabase {
     }
 
     @objc public private(set) dynamic var host: Host? {
-        get { return _host }
-        set { _host = newValue }
+        get { return addressLock.withLock { _host } }
+        set { addressLock.withLock { _host = newValue } }
     }
+
+    /// The server is somewhere else now: what is asked from here on goes there.
+    func serverMoved(to host: Host, at address: String) { addressLock.withLock { (_host, _address) = (host, address) } }
 
     /// Private, as before; set by key-value coding by the probes.
     @objc dynamic var password: String? {
@@ -302,6 +301,7 @@ public final class RemoteDicomDatabase: DicomDatabase {
             // a database created with it was never found again. A database whose
             // first update fails is released, as -initWithHost:port:update: did.
             let db = RemoteDicomDatabase(host: host, port: outputPort, update: false)
+            db?.updates.location.withLock { $0 = location }
             if flagUpdate {
                 try db?.updateIndex()
             }
@@ -350,6 +350,10 @@ public final class RemoteDicomDatabase: DicomDatabase {
         self.host = host
         self.address = host?.address
         self.port = port
+        waitingUploads = .opened(address: self.address, port: port)
+        replacedImages = .opened(in: waitingUploads.directory, waiting: waitingUploads.origins)
+        NotificationCenter.default.addObserver(self, selector: #selector(contextDidSave(_:)), name: .NSManagedObjectContextDidSave, object: nil)
+        _ = Self.finishesChangesAtQuit
 
         if flagUpdate {
             do {
@@ -361,6 +365,11 @@ public final class RemoteDicomDatabase: DicomDatabase {
             }
         }
     }
+
+    /// Quitting waits for the changes made just before it.
+    private static let finishesChangesAtQuit: Void = {
+        _ = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in SharedEditQueue.finish() }
+    }()
 
     deinit {
         // Out of the registry, and its lock left, before waiting for an update:
@@ -407,9 +416,11 @@ public final class RemoteDicomDatabase: DicomDatabase {
     }
 
     @objc func _updateTimerCallback() {
-        _ = self.initiateUpdate()
+        _ = self.initiateUpdate(ifChanged: true)
         self.requestPassForFilesThatWait()
         self.sendWhatWaits()
+        // The end of any upload asks again for what got no answer, one without files too.
+        if self.replacedImages.hasArrived { self.send([]) }
     }
 
     /// The action of the update timer. Its user info holds the database
@@ -453,28 +464,49 @@ public final class RemoteDicomDatabase: DicomDatabase {
     /// it is gone at the next update and nobody else ever had it.
     public override func addFilesDescribed(inDictionaries dicomFilesArray: [Any]!, postNotifications: Bool, rereadExistingItems: Bool, generatedByOsiriX: Bool, importedFiles: Bool, returnArray: Bool) -> [Any]! {
 
+        // The files of an archive the user gave, by their name in the data
+        // folder: where the archive is followed is the path of the file that came,
+        // also when a repaired copy of it is indexed.
+        let archives = ImportedArchiveTracker.shared
+        var ofArchives: [String: String] = [:]
+        // Those that are not DICOM, by their name too.
+        var named = Set<String>()
+        for case let fields as NSDictionary in dicomFilesArray ?? [] {
+            guard let path = fields["filePath"] as? String else { continue }
+            if (fields["fileType"] as? String)?.hasPrefix("DICOM") == false { named.insert((path as NSString).lastPathComponent) }
+            let source = fields[DicomFileIndexer.sourceFileKey] as? String ?? path
+            if archives.follows(source) { ofArchives[(path as NSString).lastPathComponent] = source }
+        }
+
         let objectIDs = super.addFilesDescribed(inDictionaries: dicomFilesArray, postNotifications: postNotifications, rereadExistingItems: rereadExistingItems, generatedByOsiriX: generatedByOsiriX, importedFiles: importedFiles, returnArray: true)
 
         let r = (self.objects(withIDs: objectIDs) as NSArray?) ?? NSArray()
 
-        let filesToSend = NSMutableArray(capacity: r.count)
-        let filesToSendObjectIDs = NSMutableArray(capacity: r.count)
-        var pathsToSend = Set<String>()
+        var filesToSend: [String] = []
+        // The images of each file, one per frame.
+        var imagesToSend: [[NSManagedObjectID]] = []
+        var sourcesToSend: [String?] = []
+        var namesToSend: [ImportedFileOrigin?] = []
+        // The place among the files to send of each path met.
+        var pathsToSend: [String: Int] = [:]
         for i in 0..<r.count {
             let image = r.object(at: i) as! DicomImage
-            let found = image.completePath()
+            let found = image.completePathOfAddedFile()
 
             // The frames of a multi-frame object are images of one file, which goes
             // once. The next frame finds it where the first moved it, or, with a path
             // remembered from before the move, where it was: both are known, so it
             // never removes at the destination what the first moved there.
-            if let found, pathsToSend.contains(found) {
+            if let found, let place = pathsToSend[found] {
+                imagesToSend[place].append(image.objectID)
                 continue
             }
             var path = found
-            if let found { pathsToSend.insert(found) }
+            var source: String?
+            let name = found.flatMap { named.contains(($0 as NSString).lastPathComponent) ? SharedUpload.name(ofFileAt: $0) : nil }
 
-            if let imagePath = path, (imagePath as NSString).hasPrefix(self.dataDirPath()) { // is in DATABASE dir, remote databases work in TEMP dir only
+            if let imagePath = path, DatabaseCopyRule.isManagedFile(imagePath, in: self.dataDirPath()) {
+                source = ofArchives[(imagePath as NSString).lastPathComponent]
                 let tpath = self.localPath(for: image)
                 if let tpath {
                     try? FileManager.default.removeItem(atPath: tpath)
@@ -482,38 +514,85 @@ public final class RemoteDicomDatabase: DicomDatabase {
                 }
                 path = tpath
             }
-            if let path, path != found, !pathsToSend.insert(path).inserted {
+            let place = path.flatMap { pathsToSend[$0] } ?? filesToSend.count
+            if let found { pathsToSend[found] = place }
+            if let path { pathsToSend[path] = place }
+            if place < filesToSend.count {
+                imagesToSend[place].append(image.objectID)
                 continue
             }
 
-            raisingForObjectiveC { try remoteDicomDatabaseAdd(filesToSend, path) }
-            filesToSendObjectIDs.add(image.objectID)
+            guard let path else { raisingForObjectiveC { () throws -> Never in throw SharedDatabaseClientFailure.nilObject } }
+            filesToSend.append(path)
+            sourcesToSend.append(source)
+            namesToSend.append(name)
+            imagesToSend.append([image.objectID])
         }
 
         if filesToSend.count > 0 {
-            self.send(Array(filesToSend), images: Array(filesToSendObjectIDs), generatedByOsiriX: generatedByOsiriX)
+            server.fileNames.set(.awaited, of: imagesToSend.joined())
+            // The import counts a file as taken once this returns. One of an
+            // archive is in the shared database only once the server has it.
+            let temporary = (self.tempDirPath() ?? "") + "/"
+            let uploads = filesToSend.indices.map {
+                SharedUpload(path: filesToSend[$0], generatedByViewer: generatedByOsiriX, images: imagesToSend[$0].count,
+                             isTemporary: filesToSend[$0].hasPrefix(temporary), name: namesToSend[$0])
+            }
+            for isNamed in [false, true] {
+                let places = uploads.indices.filter { (uploads[$0].name != nil) == isNamed }
+                guard !places.isEmpty else { continue }
+                self.send(places.map { uploads[$0] }, images: places.map { imagesToSend[$0] }, ofArchives: places.map { sourcesToSend[$0].flatMap(archives.sent) })
+            }
         }
         return returnArray ? objectIDs : nil
     }
 
-    /// Sends `paths` from a thread of its own, and updates the images of
-    /// `objectIDs`, when there is one per file, with the names the server gave.
-    private func send(_ paths: [Any], images objectIDs: [Any], generatedByOsiriX: Bool) {
-        // Only the main database knows the server: an independent one, which
-        // is what imports and works off the main thread, has no address.
-        let server = self.isMainDatabase() ? self : (self.mainDatabase as? RemoteDicomDatabase) ?? self
+    /// The database that knows the server: an independent one, which is what
+    /// imports and works off the main thread, has no address.
+    var server: RemoteDicomDatabase {
+        self.isMainDatabase() ? self : (self.mainDatabase as? RemoteDicomDatabase) ?? self
+    }
+
+    /// The path the server is asked for the file of `image` by; nil while the
+    /// server has not said how it named a file added here.
+    func serverPath(of image: DicomImage) -> String? {
+        switch server.fileNames[image.objectID] {
+        case .awaited: nil
+        case .given(let name): name
+        case nil: image.path()
+        }
+    }
+
+    /// Whether a file of `image` was sent from here since the last update, named or not yet.
+    func hasNewName(_ image: DicomImage) -> Bool { server.fileNames[image.objectID] != nil }
+    func give(_ image: DicomImage, name: String) { server.fileNames.set(.given(name), of: [image.objectID]) }
+
+    /// Whether the file of `image` was added here since the last update, or is
+    /// being sent, or waits, since before it: its sending may not have read it yet.
+    func isSentFromHere(_ image: DicomImage) -> Bool {
+        server.fileNames[image.objectID] != nil || server.isAddedHere(image)
+            || self.localPath(for: image).map(server.waitingUploads.isPending(fileAt:)) == true
+    }
+
+    /// Sends `uploads`, of one kind, from a thread of its own, and updates the
+    /// images of each, when `objectIDs` has them, with the names the server gave.
+    func send(_ uploads: [SharedUpload], images objectIDs: [[NSManagedObjectID]] = [], ofArchives: [ImportedArchiveTracker.SentFile?] = []) {
+        server.waitingUploads.began(uploads)
         (RemoteDicomDatabase.self as AnyObject).performSelector(inBackground: #selector(RemoteDicomDatabase._uploadFilesAtPathsGeneratedByOsiriX(_:)),
-                                                                with: NSArray(objects: paths, objectIDs, NSNumber(value: generatedByOsiriX), server))
+                                                                with: NSArray(objects: uploads.map(\.path), objectIDs, NSNumber(value: uploads.first?.generatedByViewer ?? false), server,
+                                                                              RemoteDicomDatabaseSentFiles(uploads: uploads, ofArchives: ofArchives)))
     }
 
     @objc(_uploadFilesAtPathsGeneratedByOsiriX:)
     class func _uploadFilesAtPathsGeneratedByOsiriX(_ io: NSArray) {
         autoreleasepool {
             let paths = ((io.object(at: 0) as? [Any]) ?? []).compactMap { $0 as? String }
-            let objIDs = (io.object(at: 1) as? [Any]) ?? []
+            let objIDs = (io.object(at: 1) as? [[NSManagedObjectID]]) ?? []
             let byOsiriX = (io.object(at: 2) as? NSNumber)?.boolValue ?? false
             guard let remoteDB = io.object(at: 3) as? RemoteDicomDatabase else { return }
-            var arrived = 0
+            let sent = io.count > 4 ? io.object(at: 4) as? RemoteDicomDatabaseSentFiles : nil
+            let uploads = sent?.uploads ?? paths.map { SharedUpload(path: $0, generatedByViewer: byOsiriX) }
+            var tally = SharedUploadTally(images: uploads.map(\.images))
             var failure: Error?
             // Core Data, which raises, reads the images.
             HorosObjCException.logged("+[RemoteDicomDatabase _uploadFilesAtPathsGeneratedByOsiriX:]", stack: true) {
@@ -527,23 +606,23 @@ public final class RemoteDicomDatabase: DicomDatabase {
                 ThreadsManager.default().addThreadAndStart(thread)
 
                 N2ManagedObjectContextPerformAndWait(iContext) {
-                    var images: [Any] = []
+                    var images: [[NSObject]] = []
                     // Identifiers of an index an update has replaced since the addition
                     // are not looked up in the new one, which Core Data refuses by raising.
-                    let sameIndex = (objIDs.first as? NSManagedObjectID)?.persistentStore?.persistentStoreCoordinator === iContext?.persistentStoreCoordinator
-                    for oid in objIDs where sameIndex {
-                        // An object that cannot be read is left out; the others go.
+                    let sameIndex = objIDs.first?.first?.persistentStore?.persistentStoreCoordinator === iContext?.persistentStoreCoordinator
+                    for ofFile in objIDs where sameIndex {
+                        // A file with an object that cannot be read keeps no name; it goes all the same.
+                        images.append([])
                         HorosObjCException.caught {
-                            if let iContext, let oid = oid as? NSManagedObjectID {
-                                images.append(iContext.object(with: oid))
-                            }
+                            if let iContext { images[images.count - 1] = ofFile.map(iContext.object(with:)) }
                         }
                     }
 
                     // An update of the index since the addition leaves the identifiers
                     // without their images; the files go all the same.
                     do {
-                        try remoteDB.uploadFiles(atPaths: paths, imageObjects: images.count == paths.count ? images : nil, generatedByOsiriX: byOsiriX, arrived: &arrived)
+                        try remoteDB.uploadFiles(atPaths: paths, imageObjects: images.count == paths.count ? images : nil, generatedByOsiriX: byOsiriX,
+                                                 separately: uploads.contains { $0.refusals > 0 }, names: uploads.compactMap(\.name), tally: &tally)
                     } catch {
                         failure = error
                     }
@@ -552,40 +631,68 @@ public final class RemoteDicomDatabase: DicomDatabase {
             if let failure {
                 LogText.log(SharedDatabaseClientFailure.exception(for: failure), stack: true, in: "+[RemoteDicomDatabase _uploadFilesAtPathsGeneratedByOsiriX:]")
             }
-            remoteDB.recordUpload(of: paths, arrived: arrived, generatedByOsiriX: byOsiriX)
+            remoteDB.removeReplacedImages(filed: tally.confirmed.map { uploads[$0].origin })
+            remoteDB.waitingUploads.forget(tally.confirmed.map { uploads[$0] })
+            remoteDB.recordUpload(of: uploads, tally)
+            if sent != nil { remoteDB.waitingUploads.ended(uploads) }
+            Self.settle(sent?.ofArchives ?? [], confirmed: tally.confirmed)
         }
     }
 
-    /// After an upload of `paths`, of which the first `arrived` reached the
-    /// server: the others wait for the next update, which sends them again, and
-    /// the person learns that they have not arrived yet.
-    private func recordUpload(of paths: [String], arrived: Int, generatedByOsiriX: Bool) {
-        guard arrived < paths.count else {
+    /// After an upload: the archives the user gave learn which of their files
+    /// the server has, the ones at `confirmed`. A file sent again later, by an
+    /// update, is one its archive no longer waits for: the archive is kept.
+    /// Quitting cuts the sending short: the archive stays, and nobody is asked.
+    private class func settle(_ archived: [ImportedArchiveTracker.SentFile?], confirmed: IndexSet) {
+        guard !IncomingImportGate.shared.isStopped else { return }
+        let archives = ImportedArchiveTracker.shared
+        archives.refused(archived.enumerated().compactMap { confirmed.contains($0.offset) ? nil : $0.element })
+        archives.accepted(archived.enumerated().compactMap { confirmed.contains($0.offset) ? $0.element : nil })
+    }
+
+    /// After an upload: the files the server does not have wait for the next
+    /// update, which sends them again, and the person learns that they have not
+    /// arrived yet, or that the server does not take one.
+    private func recordUpload(of uploads: [SharedUpload], _ tally: SharedUploadTally) {
+        // An upload without files (_updateTimerCallback) says nothing of whether the server is there: taken for one
+        // that arrived, it had the person told at each update of the files that still wait.
+        guard !uploads.isEmpty else { return }
+        let missing = IndexSet(integersIn: uploads.indices).subtracting(tally.confirmed)
+        guard !missing.isEmpty else {
             waitingUploads.arrived()
             return
         }
-        let tell = waitingUploads.keep(.init(paths: Array(paths[arrived...]), generatedByOsiriX: generatedByOsiriX))
+        let notice = waitingUploads.keep(unanswered: missing.subtracting(tally.refused).map { uploads[$0] }, refused: tally.refused.map { uploads[$0] })
         let thread = Thread.current
         let failed = NSLocalizedString("Sending failed. Will re-try later...", comment: "")
         thread.status = failed
-        // Quitting cancels the sending, and nothing tries again after it.
-        guard tell, !thread.isCancelled else { return }
+        // Quitting cancels the sending: the next opening tries again.
+        guard let notice, !thread.isCancelled else { return }
         let title = self.name ?? ""
+        let message = notice == .sentAgain ? failed
+            : NSLocalizedString("The files were not sent to the shared database. Check the other computer and send them again.", comment: "")
         onMainRunLoop {
-            _ = HorosAlertPanel.run(title: title, message: failed, defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            _ = HorosAlertPanel.run(title: title, message: message, defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
         }
     }
 
-    /// The update timer's turn to send again what the server has not received:
-    /// each batch as it was added, without the files that are gone since.
+    /// Sends again what the server has not received, as it was added, when its
+    /// index opens and at each turn of the update timer, without the files that
+    /// are gone since. Those it did not
+    /// file go one by one, or one it never takes would hold the others back.
     private func sendWhatWaits() {
-        for batch in waitingUploads.takeAll() {
-            let paths = batch.paths.filter { FileManager.default.fileExists(atPath: $0) }
-            if paths.count < batch.paths.count {
-                NSLog("---- shared database: %lu file(s) waiting to be sent are no longer there", UInt(batch.paths.count - paths.count))
-            }
-            if !paths.isEmpty {
-                self.send(paths, images: [], generatedByOsiriX: batch.generatedByOsiriX)
+        let all = waitingUploads.takeAll()
+        let waiting = all.filter(\.isStillThere), gone = all.filter { !$0.isStillThere }
+        if !gone.isEmpty {
+            NSLog("---- shared database: %lu file(s) waiting to be sent are no longer there", UInt(gone.count))
+            waitingUploads.forget(gone)
+        }
+        for generated in [true, false] {
+            for refused in [false, true] {
+                for isNamed in [false, true] {
+                    let uploads = waiting.filter { $0.generatedByViewer == generated && ($0.refusals > 0) == refused && ($0.name != nil) == isNamed }
+                    if !uploads.isEmpty { self.send(uploads) }
+                }
             }
         }
     }
@@ -599,8 +706,13 @@ public final class RemoteDicomDatabase: DicomDatabase {
 
     /// The request of -synchronousRequest:urgent:dataHandlerTarget:selector:context:,
     /// which throws what the Objective-C method raises. A request that fails
-    /// on every attempt is logged and answers nil.
+    /// on every attempt is logged and answers nil. Only the main database
+    /// knows the server and is authenticated with it: what an independent one
+    /// asks leaves from there, and its answer still goes to `target`.
     private func sendRequest(_ request: NSData?, urgent: Bool, dataHandlerTarget target: AnyObject? = nil, selector sel: Selector? = nil, context: UnsafeMutableRawPointer? = nil) throws -> NSData? {
+        if !self.isMainDatabase(), let server = self.mainDatabase as? RemoteDicomDatabase {
+            return try server.sendRequest(request, urgent: urgent, dataHandlerTarget: target, selector: sel, context: context)
+        }
         var request: NSData = request ?? NSData()
         if request.length >= 6 {
             let command = NSString(bytes: request.bytes, length: 5, encoding: String.Encoding.ascii.rawValue)
@@ -721,9 +833,7 @@ public final class RemoteDicomDatabase: DicomDatabase {
         }
     }
 
-    @objc func fetchDatabaseVersion() -> String? {
-        return raisingForObjectiveC { try self.requestDatabaseVersion() }
-    }
+    @objc func fetchDatabaseVersion() -> String? { raisingForObjectiveC { try self.requestDatabaseVersion() } }
 
     private func requestDatabaseVersion() throws -> String? {
         let request = NSMutableData(bytes: "DBVER", length: 6)
@@ -731,9 +841,7 @@ public final class RemoteDicomDatabase: DicomDatabase {
         return NSString(data: response as Data, encoding: String.Encoding.utf8.rawValue) as String?
     }
 
-    @objc func fetchIsPasswordProtected() -> Bool {
-        return raisingForObjectiveC { try self.requestIsPasswordProtected() }
-    }
+    @objc func fetchIsPasswordProtected() -> Bool { raisingForObjectiveC { try self.requestIsPasswordProtected() } }
 
     private func requestIsPasswordProtected() throws -> Bool {
         let request = NSMutableData(bytes: "ISPWD", length: 6)
@@ -777,9 +885,7 @@ public final class RemoteDicomDatabase: DicomDatabase {
         return Int32(bigEndian: big) != 0
     }
 
-    @objc func fetchDatabaseIndexSize() -> UInt32 {
-        return raisingForObjectiveC { try self.requestDatabaseIndexSize() }
-    }
+    @objc func fetchDatabaseIndexSize() -> UInt32 { raisingForObjectiveC { try self.requestDatabaseIndexSize() } }
 
     private func requestDatabaseIndexSize() throws -> UInt32 {
         let request = NSMutableData(bytes: "DBSIZ", length: 6)
@@ -846,6 +952,8 @@ public final class RemoteDicomDatabase: DicomDatabase {
 
         if !(try self.authenticate()) { return nil }
 
+        // Before the index: what changes there while it comes has a later date.
+        let date = try self.requestDatabaseTimestamp()
         let databaseIndexSize = UInt(try self.requestDatabaseIndexSize())
 
         if databaseIndexSize == 0 {
@@ -854,7 +962,7 @@ public final class RemoteDicomDatabase: DicomDatabase {
 
         thread.enterOperation()
         thread.status = NSLocalizedString("Transferring database index...", comment: "")
-        let path: String? = FileManager.default.tmpFilePath(inDir: self.baseDirPath)
+        let path = self.newIndexFile()
         let fileStream = path.flatMap { OutputStream(toFileAtPath: $0, append: false) }
         var complete = false
         defer {
@@ -878,7 +986,8 @@ public final class RemoteDicomDatabase: DicomDatabase {
         if received != databaseIndexSize {
             throw SharedDatabaseClientFailure.failed(.objectInaccessibleException, String(format: NSLocalizedString("Incomplete remote database index: received %lu of %lu bytes.", comment: ""), received, databaseIndexSize))
         }
-        complete = true
+        (complete, _timestamp) = (true, date)
+        updates.dates.withLock { $0.downloaded(to: path, dated: date) }
         thread.status = NSLocalizedString("Done.", comment: "")
         return path
     }
@@ -910,9 +1019,7 @@ public final class RemoteDicomDatabase: DicomDatabase {
         }
     }
 
-    @objc func fetchDatabaseTimestamp() -> TimeInterval {
-        return raisingForObjectiveC { try self.requestDatabaseTimestamp() }
-    }
+    @objc func fetchDatabaseTimestamp() -> TimeInterval { raisingForObjectiveC { try self.requestDatabaseTimestamp() } }
 
     private func requestDatabaseTimestamp() throws -> TimeInterval {
         let request = NSMutableData(bytes: "VERSI", length: 6)
@@ -971,6 +1078,10 @@ public final class RemoteDicomDatabase: DicomDatabase {
             return
         }
 
+        // What an earlier opening of this server's database could not send goes now.
+        let opens = _updateTimer == nil
+        defer { if opens { self.sendWhatWaits() } }
+
         // Core Data opens the index and its contexts, which raises.
         HorosObjCException.logged("-[RemoteDicomDatabase updateOnMainThread:]", stack: true) {
             let context = self.context(atPath: path)
@@ -989,11 +1100,20 @@ public final class RemoteDicomDatabase: DicomDatabase {
             let previousContext = self.managedObjectContext
             if let previousContext { _ = Unmanaged.passRetained(previousContext).autorelease() }
 
-            MainActor.assumeIsolated { BrowserDatabaseSource.process.processGraph.currentBrowser?.willChangeContext() }
+            // A browser that shows another database holds nothing of this one.
+            let this = ObjectIdentifier(self)
+            MainActor.assumeIsolated {
+                if let browser = BrowserDatabaseSource.process.processGraph.currentBrowser, let shown = browser.database,
+                   ObjectIdentifier(shown) == this {
+                    browser.studyList.holdList()
+                    browser.willChangeContext()
+                }
+            }
 
             self.managedObjectContext = context
+            self.updates.dates.withLock { $0.opened(path) }
 
-            self.markWaitingKeyImages(in: context)
+            self.sendWaitingEdits(in: context)
 
             NotificationCenter.default.post(name: .OsirixAddToDB, object: self)
             NotificationCenter.default.post(name: ._O2AddToDBAnyway, object: self)
@@ -1036,12 +1156,14 @@ public final class RemoteDicomDatabase: DicomDatabase {
         raisingForObjectiveC { try self.updateIndex() }
     }
 
-    /// -update: downloads the server's index and its date, and has the main
-    /// thread open it; throws what the Objective-C method raises.
-    private func updateIndex() throws {
+    /// -update: downloads the server's index, and has the main thread open it;
+    /// throws what the Objective-C method raises. With `ifChanged`, only an index
+    /// the server gives another date than that of the one in use.
+    private func updateIndex(ifChanged: Bool = false) throws {
         let thread = Thread.current
 
-        NSLog("-- Remote database update")
+        // The index the server gives now has what was changed here before.
+        if !Thread.isMainThread { changes.wait() }
 
         thread.enterOperation()
         _updateLock?.lock()
@@ -1051,14 +1173,19 @@ public final class RemoteDicomDatabase: DicomDatabase {
             _updateLock?.unlock()
             thread.exitOperation()
         }
+        if ifChanged, try self.hasIndexOfNow() { return self.record(.succeeded(Date())) }
+        NSLog("-- Remote database update")
         thread.status = NSLocalizedString("Downloading index...", comment: "")
         guard let path = try self.downloadDatabaseIndex() else {
             throw SharedDatabaseClientFailure.failed(.genericException, "Cancelled.")
         }
 
-        self._timestamp = try self.requestDatabaseTimestamp()
+        // Here, off the main thread, and before the opening can make the patient
+        // identifiers again from the dates: they keep the day of birth.
+        DatabaseStartupRepairs.repairBirthDates(ofDownloadedIndex: path, model: self.managedObjectModel, current: NSTimeZone.default)
 
         self.performSelector(onMainThread: #selector(RemoteDicomDatabase.updateOnMainThread(_:)), with: path, waitUntilDone: false)
+        self.record(.succeeded(Date()))
     }
 
     @objc(updateThread:)
@@ -1068,9 +1195,11 @@ public final class RemoteDicomDatabase: DicomDatabase {
             thread.name = NSLocalizedString("Updating remote database...", comment: "")
             ThreadsManager.default().addThreadAndStart(thread)
             do {
-                try self.updateIndex()
+                try self.updateIndex(ifChanged: obj as? Bool ?? false)
             } catch {
                 LogText.log(SharedDatabaseClientFailure.exception(for: error), stack: true, in: "-[RemoteDicomDatabase updateThread:]")
+                self.record(.failed(reason: SharedDatabaseClientFailure.exception(for: error).reason ?? ""))
+                self.followServer()
             }
         }
     }
@@ -1083,10 +1212,18 @@ public final class RemoteDicomDatabase: DicomDatabase {
             .filter { ($0 as? ViewerController)?.database.map(ObjectIdentifier.init) == database }.count
     }
 
-    @objc public func initiateUpdate() -> Thread? {
+    /// Brings the server's index again, on a thread of its own. Not when the
+    /// browser shows another database: this one stays open for a report the
+    /// editor has, and nobody reads its index; opening it again brings a new one.
+    @objc public func initiateUpdate() -> Thread? { self.initiateUpdate(ifChanged: false) }
+
+    /// The timer's turn, with `ifChanged`, asks for the date of the index first.
+    private func initiateUpdate(ifChanged: Bool) -> Thread? {
+        guard BrowserDatabaseSource.process.browserDatabase === self else { return nil }
 
         let me = ObjectIdentifier(self)
         if !SharedIndexReplacement.replacesIndex(openViewersOfDatabase: onMainActorSync({ Self.openViewers(of: me) })) {
+            self.record(.heldBack)
             return nil
         }
 
@@ -1097,14 +1234,20 @@ public final class RemoteDicomDatabase: DicomDatabase {
         // The update lists itself in Activity once it runs. The
         // database serializes its updates under its update lock.
         let database = UncheckedSendableBox(self)
-        return ActivityThread.startUnlisted(name: NSLocalizedString("Updating remote database...", comment: "")) { _ in
-            database.value.updateThread(nil)
+        return ActivityThread.startUnlisted(name: NSLocalizedString("Updating remote database...", comment: ""), keepsAwake: false) { _ in
+            database.value.updateThread(ifChanged)
         }
     }
 
-    @objc func needsUpdate() -> Bool {
-        let timestamp = self.fetchDatabaseTimestamp()
-        return timestamp != _timestamp
+    @objc func needsUpdate() -> Bool { self.fetchDatabaseTimestamp() != _timestamp }
+
+    /// Whether the index in use is the server's of now, by the date it gives. One
+    /// that has to be asked its password again, or refuses, is left to a whole
+    /// update, which says why.
+    private func hasIndexOfNow() throws -> Bool {
+        guard self.authenticationKnown else { return false }
+        guard let answer = try self.sendRequest(NSData(bytes: "VERSI", length: 6), urgent: true) else { throw SharedDatabaseClientFailure.notConnected }
+        return SharedDatabaseReply.modificationTime(in: answer as Data).map { self.isIndexOfNow(dated: $0) } ?? false
     }
 
     @objc(fetchFileModificationDate:)
@@ -1133,109 +1276,235 @@ public final class RemoteDicomDatabase: DicomDatabase {
 
     @objc(object:setValue:forKey:)
     public func object(_ object: NSManagedObject?, setValue value: Any?, forKey key: String?) {
-        raisingForObjectiveC { try self.setRemoteValue(value, forKey: key, of: object) }
+        self.setRemoteValue(value, forKey: key, of: object)
     }
 
-    /// -object:setValue:forKey: on the server, and the date of its index after it.
-    private func setRemoteValue(_ value: Any?, forKey key: String?, of object: NSManagedObject?) throws {
+    /// The same, for a value the person typed: one the server does not take is
+    /// told by `refused` alone, with the reason, on the main thread and once
+    /// the value here is again what it was.
+    func object(_ object: NSManagedObject?, setValue value: Any?, forKey key: String?, refused: @escaping @MainActor @Sendable (_ reason: String) -> Void) {
+        self.setRemoteValue(value, forKey: key, of: object, refused: refused)
+    }
+
+    /// Has the server give `object` a value, from a queue of its own: the caller
+    /// is the main thread, and a server that does not answer takes its time. A
+    /// value it does not take goes back here to what it was, and the person is
+    /// told; with `failed`, that is called instead, and with `refused` the
+    /// person is told by it.
+    ///
+    /// The server finds a row by its identifier in the index it gave: what
+    /// is said of an image added here is said of the series or the study it is
+    /// in, when the server has that, and waits for the next update otherwise.
+    private func setRemoteValue(_ value: Any?, forKey key: String?, of object: NSManagedObject?, failed: (@Sendable () -> Void)? = nil,
+                                refused: (@MainActor @Sendable (_ reason: String) -> Void)? = nil) {
+        var object = object, key = key
+        if let added = object, let path = key, server.isAddedHere(added) {
+            let (row, last) = Self.row(of: added, keyPath: path)
+            guard let row, !server.isAddedHere(row) else { return server.wait(toSet: .init(value), forKey: last, of: row) }
+            (object, key) = (row, last)
+        }
         let request = NSMutableData(bytes: "SETVA", length: 6)
         RemoteDicomDatabase._data(request, appendStringUTF8: object?.objectID.uriRepresentation().absoluteString)
         RemoteDicomDatabase._data(request, appendStringUTF8: (value as? NSNumber)?.stringValue ?? value)
         RemoteDicomDatabase._data(request, appendStringUTF8: key)
-        _ = try self.sendRequest(request, urgent: true)
-        _timestamp = try self.requestDatabaseTimestamp()
+        let written = object.flatMap { object in key.map { Self.row(of: object, keyPath: $0) } }
+        guard failed == nil, let row = written?.row, let key = written?.key, row.entity.attributesByName[Self.stored(key)] != nil else {
+            return server.send(change: request as Data, tells: failed == nil, taken: {}, failed: failed ?? {})
+        }
+        let id = row.objectID, value = SharedRowEdit.Value(value), context = UncheckedSendableBox(row.managedObjectContext), journal = server.journal
+        let database = UncheckedSendableBox(server), reason = SharedDatabaseCommand.actionRequired(for: request as Data) ?? ""
+        let change = journal.begin(id, key, former: .init(row.committedValues(forKeys: [Self.stored(key)])[Self.stored(key)]))
+        server.send(change: request as Data, tells: refused == nil, taken: { journal.taken(id, key, value) }, failed: {
+            guard let former = journal.refused(id, key, change: change) else { return }
+            context.value?.perform {
+                defer { if let refused { onMainRunLoop { refused(reason) } } }
+                guard let row = try? context.value?.existingObject(with: id) else { return }
+                row.willAccessValue(forKey: nil) // a fault has no stored value
+                guard SharedRowEdit.Value(row.primitiveValue(forKey: RemoteDicomDatabase.stored(key))) != former else { return }
+                RemoteDicomDatabase.write(former.object, forKey: key, in: row)
+                // The annotations SR waits for the server with the value it did not take.
+                if key.hasPrefix("comment") || key == "stateText" || key == "isKeyImage" {
+                    let series = row as? DicomSeries ?? (row as? DicomImage)?.series
+                    (row as? DicomStudy ?? series?.study)?.archiveAnnotationsAsDICOMSR()
+                }
+                _ = (context.value as? N2ManagedObjectContext)?.database?.save(nil)
+                database.value.showWhatWentBack()
+            }
+        })
     }
 
-    /// Marks on the server, as key images, `images` this database has just
-    /// added, which are marked here already. They are records of the local copy
-    /// of the index, which the server does not know: `object(_:setValue:forKey:)`
-    /// names an object by its identifier in the index, and theirs would name no
-    /// image of the server's, or another one it numbered the same. The marks
-    /// wait for the update whose index has the images, after their upload. On
-    /// the main thread.
-    @objc(markAddedImagesAsKeyImages:)
-    public func markAddedImagesAsKeyImages(_ images: [DicomImage]) {
-        // The update that brings the images is the main database's.
-        let server = self.isMainDatabase() ? self : (self.mainDatabase as? RemoteDicomDatabase) ?? self
-        for image in images {
-            guard let sopInstanceUID = image.compressedSopInstanceUID else { continue }
-            server._waitingKeyImages.append(RemoteDicomDatabaseWaitingKeyImage(sopInstanceUID: sopInstanceUID, frameID: image.frameID))
+    /// Sends `request`, a change of the server's index, in its turn. The person
+    /// learns of the first of a run of failures, when `tells`.
+    func send(change request: Data, tells: Bool = true, taken: @escaping @Sendable () -> Void, failed: @escaping @Sendable () -> Void) {
+        let database = UncheckedSendableBox(self), title = self.name ?? ""
+        changes.add(tells: tells, { database.value.isTaken(request) }, ended: { outcome in
+            guard case .failed(let isFirst) = outcome else { return taken() }
+            failed()
+            guard isFirst, let message = SharedDatabaseCommand.actionRequired(for: request) else { return }
+            let tell: @MainActor @Sendable () -> Void = {
+                _ = HorosAlertPanel.run(title: title, message: message, defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            }
+            // On the main thread only as the application quits, whose run loop ends.
+            if Thread.isMainThread { MainActor.assumeIsolated(tell) } else { onMainRunLoop(tell) }
+        })
+    }
+
+    /// Shows in the list and in the viewers the values that went back, after
+    /// each change the server did not take, also when the person knows already
+    /// that it takes none: the controls stay as the person left them otherwise.
+    /// Once for the values that go back together, as of all the images marked at
+    /// once.
+    func showWhatWentBack() {
+        guard !showsWhatWentBack.exchange(true, ordering: .relaxed) else { return }
+        let database = UncheckedSendableBox(self)
+        onMainRunLoop {
+            database.value.showsWhatWentBack.store(false, ordering: .relaxed)
+            BrowserDatabaseSource.process.processGraph.currentBrowser?.refreshDatabase(nil)
+            for case let viewer as ViewerController in ViewerController.getDisplayed2DViewers() ?? [] { viewer.studyAnnotations.showStored() }
         }
     }
 
-    /// After an update: the waiting key images the new index has are marked in
-    /// it, as the server will hold them, and on the server, now that it can name
-    /// them. The others, and those the server did not take, wait for a next
-    /// update. The local mark is the stored value alone: the mark made when the
-    /// image was added already did what marking does besides. On the main
+    /// Whether the server took `request`, which it says with an empty answer.
+    private func isTaken(_ request: Data) -> Bool {
+        guard self.answer(to: request, for: "-[RemoteDicomDatabase object:setValue:forKey:]") != nil else { return false }
+        do {
+            _timestamp = try self.requestDatabaseTimestamp()
+        } catch {
+            // Without the date of the index the change is made all the same.
+            LogText.log(SharedDatabaseClientFailure.exception(for: error), stack: false, in: "-[RemoteDicomDatabase object:setValue:forKey:]")
+        }
+        return true
+    }
+
+    /// Whether `row` was added to this copy of the index: the server does not
+    /// know it by its identifier, which may name a row of its own.
+    func isAddedHere(_ row: NSManagedObject) -> Bool {
+        row.objectID.isTemporaryID || addedRows[row.objectID] == true
+    }
+
+    /// What a context of this database saves: the rows it inserts are of this copy alone.
+    @objc private func contextDidSave(_ notification: Notification) {
+        guard let context = notification.object as? N2ManagedObjectContext, (context.database as? RemoteDicomDatabase)?.server === self,
+              let inserted = notification.userInfo?[NSInsertedObjectsKey] as? Set<NSManagedObject> else { return }
+        addedRows.set(true, of: inserted.map(\.objectID))
+    }
+
+    /// The row the last key of `keyPath` is of, and that key.
+    private static func row(of object: NSManagedObject, keyPath: String) -> (row: NSManagedObject?, key: String) {
+        guard let image = object as? DicomImage, keyPath.hasPrefix("series.") else { return (object, keyPath) }
+        return (row(keyPath.hasPrefix("series.study.") ? .study : .series, of: image), (keyPath as NSString).pathExtension)
+    }
+
+    private static func row(_ kind: SharedRowEdit.Row, of image: DicomImage) -> NSManagedObject? {
+        switch kind {
+        case .image: image
+        case .series: image.series
+        case .study: image.series?.study
+        }
+    }
+
+    /// `value` of a row added here waits for the update that brings the row.
+    func wait(toSet value: SharedRowEdit.Value, forKey key: String, of row: NSManagedObject?) {
+        var kind = SharedRowEdit.Row.image, images = [row as? DicomImage]
+        if let series = row as? DicomSeries {
+            (kind, images) = (.series, (series.images ?? []).map { $0 as? DicomImage })
+        } else if let study = row as? DicomStudy {
+            (kind, images) = (.study, (study.series ?? []).flatMap { (($0 as? DicomSeries)?.images ?? []).map { $0 as? DicomImage } })
+        }
+        guard let image = images.lazy.compactMap({ $0 }).first(where: { $0.compressedSopInstanceUID != nil }) else {
+            NSLog("---- shared database: a value of a new row without an image is not sent to the server")
+            return
+        }
+        waitingEdits.withLock { $0.add(.init(instance: image.compressedSopInstanceUID, frame: image.frameID, row: kind, key: key, value: value)) }
+    }
+
+    /// What the server did not take waits for the next update.
+    func keepWaiting(_ edit: SharedRowEdit) { waitingEdits.withLock { $0.keep(edit) } }
+
+    /// After an update: what was edited in rows the new index has now is
+    /// written in it, as the server will hold it, and on the server, which can
+    /// be told their identifiers now. The others, and what the server did not
+    /// take, wait for a next update. The local value is the stored one alone:
+    /// the edit itself did already what setting it does besides. On the main
     /// thread, before the browser is told of the new index.
-    private func markWaitingKeyImages(in context: NSManagedObjectContext?) {
-        guard !_waitingKeyImages.isEmpty, let context else { return }
-        let waiting = _waitingKeyImages
-        _waitingKeyImages = []
-        let yes = NSNumber(value: true)
-        for mark in waiting {
-            var images: [DicomImage] = []
+    private func sendWaitingEdits(in context: NSManagedObjectContext?) {
+        guard let context else { return }
+        for edit in waitingEdits.withLock({ $0.take() }) {
+            let album = SharedAlbum(key: edit.key)
+            var rows: [NSManagedObject] = []
             N2ManagedObjectContextPerformAndWait(context) {
                 let request = NSFetchRequest<DicomImage>(entityName: DicomDatabaseImageEntityName)
-                request.predicate = NSPredicate(format: "compressedSopInstanceUID == %@", mark.sopInstanceUID as NSData)
-                images = ((try? context.fetch(request)) ?? []).filter { $0.frameID == mark.frameID }
-                for image in images {
-                    image.storedIsKeyImage = yes
+                request.predicate = NSPredicate(format: "compressedSopInstanceUID == %@", edit.instance as NSData)
+                let images = (try? context.fetch(request)) ?? []
+                rows = edit.row == .image ? images.filter { $0.frameID == edit.frame } : images.prefix(1).compactMap { Self.row(edit.row, of: $0) }
+                for row in rows where album == nil { Self.write(edit.value.object, forKey: edit.key, in: row) }
+            }
+            let database = UncheckedSendableBox(self)
+            for row in rows {
+                if let album {
+                    (row as? DicomStudy).map { self.setMembership(edit, of: $0, in: album) }
+                } else {
+                    self.setRemoteValue(edit.value.object, forKey: edit.key, of: row, failed: { database.value.keepWaiting(edit) })
                 }
             }
-            if images.isEmpty {
-                _waitingKeyImages.append(mark)
-                continue
-            }
-            do {
-                // A request without an answer throws when the date is asked.
-                for image in images {
-                    try self.setRemoteValue(yes, forKey: "isKeyImage", of: image)
-                }
-            } catch {
-                _waitingKeyImages.append(mark)
-                LogText.log(SharedDatabaseClientFailure.exception(for: error), stack: false, in: "-[RemoteDicomDatabase markWaitingKeyImages]")
-            }
+            if rows.isEmpty { self.keepWaiting(edit) }
         }
     }
 
-    private enum RemoteDicomDatabaseStudiesAlbumAction { case add, remove }
+    /// The attribute the index keeps `key` in.
+    private static func stored(_ key: String) -> String { key == "isKeyImage" ? "storedIsKeyImage" : key }
 
-    private func _studies(_ dicomStudies: [Any]?, album dicomAlbum: DicomAlbum?, action: RemoteDicomDatabaseStudiesAlbumAction) throws {
-        let command: String
-        switch action {
-        case .add: command = "ADDAL"
-        case .remove: command = "REMAL"
+    /// The stored value alone.
+    private static func write(_ value: Any?, forKey key: String, in row: NSManagedObject) {
+        if key == "isKeyImage", let image = row as? DicomImage { return image.takeKeyImageAnnotation(value as? NSNumber ?? false) }
+        guard row.entity.attributesByName[key] != nil else { return }
+        row.willChangeValue(forKey: key)
+        row.setPrimitiveValue(value, forKey: key)
+        row.didChangeValue(forKey: key)
+    }
+
+    /// Has the server give a study of its index another patient, and the files
+    /// it keeps of it, before the edited images are sent there.
+    func correctPatient(_ correction: SharedDatabasePatientCorrection) -> SharedDatabasePatientCorrection.Answer {
+        .init(self.answer(to: correction.request, for: "-[RemoteDicomDatabase correctPatient:]"))
+    }
+
+    /// The server's answer to `request`; nil, and a line in the log, without one.
+    private func answer(to request: Data, for method: String) -> Data? {
+        do {
+            // The request logs a failure and answers nil.
+            return try self.sendRequest(request as NSData, urgent: true) as Data?
+        } catch {
+            LogText.log(SharedDatabaseClientFailure.exception(for: error), stack: true, in: method)
+            return nil
         }
+    }
 
-        let studiesIds = NSMutableArray()
-        for dicomStudy in dicomStudies ?? [] {
-            studiesIds.add((dicomStudy as! NSManagedObject).objectID.uriRepresentation().absoluteString)
+    /// An edited file is about to be sent, which the import files under
+    /// `identity`: once the server has it, `image` is to leave its place there.
+    func replace(_ image: SharedDatabaseReplacedImagesQueue.Image, with identity: EditedStudyRule.Identity) {
+        replacedImages.add(image, goingTo: identity.studyInstanceUID, patientUID: identity.patientUID)
+    }
+
+    /// Has the server take images out of a study, which an upload brought in
+    /// another or with other identifiers; without images, asks whether it can.
+    func removeReplacedImages(_ replaced: SharedDatabaseReplacedImages) -> SharedDatabaseReplacedImages.Answer {
+        .init(self.answer(to: replaced.request, for: "-[RemoteDicomDatabase removeReplacedImages:]"))
+    }
+
+    /// Has the server take out the images that the files at `paths`, which it
+    /// filed, replace, and those of an earlier request it did not answer. What
+    /// it does not answer now waits for the next update, or the next opening.
+    func removeReplacedImages(filed paths: [String]) {
+        for (request, images) in SharedDatabaseReplacedImagesQueue.requests(for: replacedImages.filed(paths)) {
+            replacedImages.ended(images, answered: self.removeReplacedImages(request) != .unanswered)
         }
-        let albumId = dicomAlbum?.objectID.uriRepresentation().absoluteString
-
-        // +dictionaryWithObjectsAndKeys: ends at the first nil object.
-        let params = NSMutableDictionary()
-        params.setObject(studiesIds, forKey: "albumStudies" as NSString)
-        if let albumId { params.setObject(albumId, forKey: "albumUID" as NSString) }
-
-        let request = NSMutableData(bytes: command, length: 6)
-        RemoteDicomDatabase._data(request, appendStringUTF8: NSDictionary(dictionary: params).description)
-
-        _ = try self.sendRequest(request, urgent: true)
-
-        _timestamp = try self.requestDatabaseTimestamp()
     }
 
     public override func addStudies(_ dicomStudies: [Any]!, to dicomAlbum: DicomAlbum!) {
+        let members = (dicomAlbum?.studies ?? []).compactMap { ($0 as? NSManagedObject)?.objectID }
         super.addStudies(dicomStudies, to: dicomAlbum)
-        raisingForObjectiveC { try self._studies(dicomStudies, album: dicomAlbum, action: .add) }
-    }
-
-    @objc(removeStudies:fromAlbum:)
-    public func removeStudies(_ dicomStudies: [Any]?, fromAlbum dicomAlbum: DicomAlbum?) {
-        raisingForObjectiveC { try self._studies(dicomStudies, album: dicomAlbum, action: .remove) }
+        self.tellServer(.add, of: dicomStudies, in: dicomAlbum, members: members)
     }
 
     @objc(uploadFilesAtPaths:imageObjects:)
@@ -1243,37 +1512,64 @@ public final class RemoteDicomDatabase: DicomDatabase {
         return self.uploadFiles(atPaths: paths, imageObjects: images, generatedByOsiriX: false)
     }
 
-    @objc(data:readInteger:)
-    class func data(_ data: NSMutableData, readInteger valp: UnsafeMutablePointer<UInt32>) -> Bool {
-        if data.length < 4 {
-            return false
-        }
-        var big: UInt32 = 0
-        data.getBytes(&big, range: NSRange(location: 0, length: 4))
-        data.replaceBytes(in: NSRange(location: 0, length: 4), withBytes: nil, length: 0)
-        valp.pointee = UInt32(bigEndian: big)
-        return true
-    }
-
     @objc(uploadFilesAtPaths:imageObjects:generatedByOsiriX:)
     public func uploadFiles(atPaths paths: [Any]?, imageObjects images: [Any]?, generatedByOsiriX: Bool) {
-        var arrived = 0
-        raisingForObjectiveC { try self.uploadFiles(atPaths: paths, imageObjects: images, generatedByOsiriX: generatedByOsiriX, arrived: &arrived) }
+        _ = self.upload(filesAt: paths, imageObjects: images, generatedByOsiriX: generatedByOsiriX)
     }
 
-    /// The upload, which counts in `arrived` the files of the requests the
-    /// server answered, the first of `paths`. A request that gets no answer ends
-    /// it: the files after it are sent by a next attempt, in their order, and
-    /// those before it are not sent twice.
-    private func uploadFiles(atPaths paths: [Any]?, imageObjects images: [Any]?, generatedByOsiriX: Bool, arrived: inout Int) throws {
+    /// Sends files now, and answers how many the server does not have for all
+    /// that: those it gave no answer to, and those that are not DICOM and that it
+    /// did not file. The latter go in requests of their own, with their name and
+    /// date, once the server said that it takes such files; one of a format it
+    /// does not take stays here. A cancelled sending leaves out what it had not
+    /// come to. Raises as the Objective-C method does.
+    func upload(filesAt paths: [Any]?, imageObjects images: [Any]?, generatedByOsiriX: Bool) -> Int {
+        let paths = paths ?? [], answer = NamedFilesAnswer()
+        var places: [Bool: [Int]] = [:], missing = 0
+        for (place, path) in paths.enumerated() {
+            // A file that is not there fails the upload, as before.
+            let path = path as? String ?? "", isNamed = FileManager.default.fileExists(atPath: path) && !DicomFile.isDICOMFile(path)
+            if isNamed, let refusal = self.refusalOfNamedFile(path, answer) {
+                // Another extension than those the import knows can be a part of a name with a point in it, a patient's.
+                let ending = (path as NSString).pathExtension.lowercased(), format = ImportFormats.isTakenFromClient(ending) ? ending : "unknown"
+                NSLog("---- shared database: a file of the format %@ %@", format, refusal)
+                // The question gets no answer either once the sending is cancelled.
+                missing += Thread.current.isCancelled ? 0 : 1
+            } else {
+                places[isNamed, default: []].append(place)
+            }
+        }
+        for isNamed in [false, true] {
+            guard let places = places[isNamed] else { continue }
+            let sent = places.map { paths[$0] }
+            var tally = SharedUploadTally()
+            raisingForObjectiveC {
+                try self.uploadFiles(atPaths: sent, imageObjects: images.map { images in places.compactMap { $0 < images.count ? (images[$0] as? NSObject).map { [$0] } : nil } },
+                                     generatedByOsiriX: generatedByOsiriX, separately: false,
+                                     names: isNamed ? sent.map { SharedUpload.name(ofFileAt: $0 as? String ?? "") } : [], tally: &tally)
+            }
+            missing += tally.unfiled + (Thread.current.isCancelled ? 0 : sent.count - tally.answered)
+        }
+        return missing
+    }
+
+    /// The upload, which counts in `tally` the files of the requests the
+    /// server answered, the first of `paths`. A request that gets no answer, or
+    /// a part of one, ends it: the files after it are sent by a next attempt, in
+    /// their order, and those before it are not sent twice. `images` are those
+    /// of each file; `separately` sends each file in a request of its own.
+    /// `names` are those of the files when they are not DICOM, and empty otherwise:
+    /// each goes with the date its file was created.
+    private func uploadFiles(atPaths paths: [Any]?, imageObjects images: [[NSObject]]?, generatedByOsiriX: Bool, separately: Bool,
+                             names: [ImportedFileOrigin] = [], tally: inout SharedUploadTally) throws {
         let paths: NSArray = (paths as NSArray?) ?? NSArray()
-        let images = images as NSArray?
+        let isNamed = !names.isEmpty && names.count == paths.count
         let thread = Thread.current
         thread.enterOperation()
         defer { thread.exitOperation() }
         for path in paths {
             if !FileManager.default.fileExists(atPath: (path as? String) ?? "") {
-                throw SharedDatabaseClientFailure.failed(.invalidArgumentException, "File not available.")
+                throw SharedDatabaseClientFailure.noFile
             }
         }
         var failure: Error? = nil
@@ -1281,51 +1577,53 @@ public final class RemoteDicomDatabase: DicomDatabase {
         // saves: Core Data raises.
         let raised = HorosObjCException.caught {
             do {
-                let request = NSMutableData(bytes: generatedByOsiriX ? "SENDG" : "SENDD", length: 6)
+                let request = NSMutableData(bytes: isNamed ? "SENDN" : generatedByOsiriX ? "SENDG" : "SENDD", length: 6)
                 RemoteDicomDatabase._data(request, appendInt: UInt32(truncatingIfNeeded: paths.count))
                 let filesInRequest = NSMutableArray()
-                let dbObjsInRequest: NSMutableArray? = images != nil ? NSMutableArray() : nil
+                var imagesInRequest: [[NSObject]] = []
+                var formatsInRequest: [String] = []
 
                 for i in 0..<paths.count {
                     let path = paths.object(at: i)
                     thread.progress = 1.0 * Double(i - filesInRequest.count / 2) / Double(paths.count)
 
                     filesInRequest.add(path)
-                    if let dbObjsInRequest { try remoteDicomDatabaseAdd(dbObjsInRequest, images!.object(at: i)) }
+                    if let images, i < images.count { imagesInRequest.append(images[i]) }
+                    formatsInRequest.append(isNamed ? (names[i].name as NSString).pathExtension.lowercased() : "dcm")
 
-                    let fileData = NSData(contentsOfFile: (path as? String) ?? "")
-                    RemoteDicomDatabase._data(request, appendInt: UInt32(truncatingIfNeeded: fileData?.length ?? 0))
-                    if let fileData { request.append(fileData as Data) }
+                    // One that is gone since the sending began fails it: it is no file of no bytes.
+                    guard let fileData = NSData(contentsOfFile: (path as? String) ?? "") else { throw SharedDatabaseClientFailure.noFile }
+                    if isNamed {
+                        let created = (try? FileManager.default.attributesOfItem(atPath: path as? String ?? ""))?[.creationDate] as? Date
+                        guard let field = SharedDatabaseFileName(name: names[i].name, folderKey: names[i].folderKey, created: created)?.field else { throw SharedDatabaseClientFailure.noFile }
+                        request.append(field)
+                    }
+                    RemoteDicomDatabase._data(request, appendInt: UInt32(truncatingIfNeeded: fileData.length))
+                    request.append(fileData as Data)
 
-                    if request.length > 32 * 1024 * 1024 || ((path as AnyObject) === (paths.lastObject as AnyObject?) && filesInRequest.count > 0) { // we split the send in smaller chunks to avoid allocation problems
+                    if separately || request.length > 32 * 1024 * 1024 || i == paths.count - 1 { // we split the send in smaller chunks to avoid allocation problems
                         let count = NSMutableData()
                         RemoteDicomDatabase._data(count, appendInt: UInt32(truncatingIfNeeded: filesInRequest.count))
                         request.replaceBytes(in: NSRange(location: 6, length: count.length), withBytes: count.bytes, length: count.length)
 
                         // The request logs a failure and answers nil.
-                        guard let response = try self.sendRequest(request, urgent: true)?.mutableCopy() as? NSMutableData else {
+                        guard let response = try self.sendRequest(request, urgent: true) else {
                             break
                         }
-                        arrived += filesInRequest.count
-                        if let dbObjsInRequest, dbObjsInRequest.count > 0, response.length > 0 {
-                            var n: UInt32 = 0
-                            if RemoteDicomDatabase.data(response, readInteger: &n) {
-                                if Int(n) == dbObjsInRequest.count {
-                                    for j in 0..<Int(n) {
-                                        var number: UInt32 = 0
-                                        if RemoteDicomDatabase.data(response, readInteger: &number) {
-                                            let image = dbObjsInRequest.object(at: j) as! NSObject
-                                            image.setValue(String(format: "%d.dcm", Int32(bitPattern: number)), forKey: "path")
-                                            image.setValue(NSNumber(value: true), forKey: "inDatabaseFolder")
-                                        } else { break }
-                                    }
-                                }
-                            }
+                        // A server that refuses the request, which one that asks for a
+                        // password from now on does, or fails to write a file closes the
+                        // connection, which reads as an empty answer.
+                        guard let reply = SharedDatabaseUploadReply(response as Data) else {
+                            NSLog("---- shared database: the server closed the connection without a whole answer to %ld file(s)", filesInRequest.count)
+                            server.authenticationKnown = false
+                            break
                         }
+                        tally.answered(files: filesInRequest.count, filed: reply.pathNumbers.count, filedFiles: isNamed ? reply.fileCount : nil)
+                        self.giveNames(to: imagesInRequest, of: formatsInRequest, from: reply)
 
                         request.length = 6 + count.length
                         filesInRequest.removeAllObjects()
-                        dbObjsInRequest?.removeAllObjects()
+                        (imagesInRequest, formatsInRequest) = ([], [])
                     }
 
                     if thread.isCancelled {
@@ -1333,15 +1631,34 @@ public final class RemoteDicomDatabase: DicomDatabase {
                     }
                 }
 
-                if images != nil {
-                    try? ((images?.lastObject as? NSManagedObject)?.managedObjectContext)?.save()
-                }
+                try? (images?.joined().first as? NSManagedObject)?.managedObjectContext?.save()
             } catch {
                 failure = error
             }
         }
         if let raised { throw SharedDatabaseClientFailure.raised(raised) }
         if let failure { throw failure }
+    }
+
+    /// Gives the images of each file of a request the name the server gave the
+    /// file, a number and its format. When its answer does not say which name is of which file, they get
+    /// none, and wait for the update that brings the server's index.
+    private func giveNames(to files: [[NSObject]], of formats: [String], from reply: SharedDatabaseUploadReply) {
+        guard !files.isEmpty else { return }
+        guard let numbers = reply.fileNumbers(images: files.map(\.count)) else {
+            let imageCount = files.joined().count
+            NSLog("---- shared database: the server answered %ld name(s) for %ld image(s) of %ld file(s), which are not asked for until the next update",
+                  reply.pathNumbers.count, imageCount, files.count)
+            return
+        }
+        for ((images, number), format) in zip(zip(files, numbers), formats) {
+            let name = "\(number).\(format)"
+            for image in images {
+                image.setValue(name, forKey: "path")
+                image.setValue(NSNumber(value: true), forKey: "inDatabaseFolder")
+            }
+            server.fileNames.set(.given(name), of: images.compactMap { ($0 as? NSManagedObject)?.objectID })
+        }
     }
 
     @objc(cacheDataForImage:maxFiles:)
@@ -1356,6 +1673,7 @@ public final class RemoteDicomDatabase: DicomDatabase {
         if FileManager.default.fileExists(atPath: localPath ?? "") {
             return localPath
         }
+        guard self.serverPath(of: image) != nil else { return nil }
 
         let localPaths = NSMutableArray()
         let remotePaths = NSMutableArray()
@@ -1377,10 +1695,11 @@ public final class RemoteDicomDatabase: DicomDatabase {
             if FileManager.default.fileExists(atPath: iLocalPath ?? "") || (iLocalPath.map { localPaths.contains($0) } ?? false) {
                 continue
             }
+            guard let remotePath = self.serverPath(of: iImage) else { continue }
 
             raisingForObjectiveC {
                 try remoteDicomDatabaseAdd(localPaths, iLocalPath)
-                try remoteDicomDatabaseAdd(remotePaths, iImage.path())
+                try remoteDicomDatabaseAdd(remotePaths, remotePath)
             }
 
             let width = iImage.width()?.int32Value ?? 0
@@ -1396,12 +1715,68 @@ public final class RemoteDicomDatabase: DicomDatabase {
             return nil
         }
 
-        return raisingForObjectiveC { try self.download(remotePaths as? [Any], to: localPaths as? [Any]) } ? localPath : nil
+        // The file of this image may have come without some of those fetched with it.
+        return raisingForObjectiveC { try self.download(remotePaths as? [Any], to: localPaths as? [Any]) }
+            || FileManager.default.fileExists(atPath: localPath ?? "") ? localPath : nil
+    }
+
+    /// The copy here of the file of `image`, when it was fetched already.
+    func cachedFile(of image: DicomImage) -> String? {
+        self.localPath(for: image).flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
+    }
+
+    /// Whether the server takes files that are not DICOM, once it was asked: one
+    /// object for all the files of a call of the indexer.
+    final class NamedFilesAnswer { var value: Bool? }
+
+    /// Why a file that is not DICOM is not added; nil when it is. It goes to the
+    /// server with its name, by which it is read there. One with an earlier
+    /// version of the application, which closes the connection at the question,
+    /// takes it for a damaged DICOM file, and it was gone here at the next update.
+    func refusalOfNamedFile(_ path: String?, _ answer: NamedFilesAnswer) -> String? {
+        if ImportFormats.isTakenFromClient(((path ?? "") as NSString).pathExtension) {
+            let taken = answer.value ?? (self.answer(to: SharedDatabaseFileName.question, for: "-[RemoteDicomDatabase refusalOfNamedFile:]")
+                .flatMap(SharedDatabaseUploadReply.init) != nil)
+            answer.value = taken
+            if taken { return nil }
+        }
+        return NSLocalizedString("is not DICOM, and the computer that shares the database cannot take it: it did not answer, or has an earlier version of the application. Import it on that computer",
+                                 comment: "Follows the name of a refused file")
+    }
+
+    /// Whether the files of `images` are on this computer.
+    func hasFiles(of images: [DicomImage]) -> Bool {
+        images.allSatisfy { image in (image.completePath() as String?).map(FileManager.default.fileExists(atPath:)) ?? false }
+    }
+
+    /// Downloads the files of `images` that are not on this computer, several
+    /// in a request as -cacheDataForImage:maxFiles: does; whether it has them
+    /// all then.
+    func downloadFiles(of images: [DicomImage]) -> Bool {
+        var wanted = Set<String>(), remotePaths: [String] = [], localPaths: [String] = [], size = 0
+        func request() -> Bool {
+            defer { (remotePaths, localPaths, size) = ([], [], 0) }
+            do {
+                return localPaths.isEmpty ? true : try self.download(remotePaths, to: localPaths)
+            } catch {
+                LogText.log(SharedDatabaseClientFailure.exception(for: error), stack: true, in: "-[RemoteDicomDatabase downloadFilesOfImages:]")
+                return false
+            }
+        }
+        for image in images {
+            guard let path = image.completePath() as String?, !FileManager.default.fileExists(atPath: path), wanted.insert(path).inserted else { continue }
+            guard path == self.localPath(for: image), let remotePath = self.serverPath(of: image) else { return false }
+            remotePaths.append(remotePath)
+            localPaths.append(path)
+            size += (image.width()?.intValue ?? 0) * (image.height()?.intValue ?? 0) * 2 * max(1, image.numberOfFrames?.intValue ?? 1)
+            if size >= 50 * 512 * 512 * 2, !request() { return false }
+        }
+        return request() && self.hasFiles(of: images)
     }
 
     @objc(refreshCacheDataForImage:)
     public func refreshCacheData(for image: DicomImage?) -> String? {
-        guard let image, let path = image.path(), (path as NSString).length > 0 else { return nil }
+        guard let image, let path = self.serverPath(of: image), (path as NSString).length > 0 else { return nil }
         let destination = self.localPath(for: image)
         let remotePaths = NSMutableArray(object: path)
         let localPaths = NSMutableArray()
@@ -1442,7 +1817,8 @@ public final class RemoteDicomDatabase: DicomDatabase {
     func _connection(_ connection: AnyObject?, handleData_fetchDataForImage data: NSData?, context: NSMutableDictionary) -> Int {
         // Writes what arrived of the files to temporary files and moves each,
         // once whole, to the local path the server named; raises what breaks
-        // the protocol or cannot be written.
+        // the protocol or cannot be written. A file the server cannot read
+        // comes without bytes: it stays among those that remain.
         return raisingForObjectiveC { () throws -> Int in
             let values = context.object(forKey: "state") as! NSMutableArray
             let remaining = context.object(forKey: "remaining") as! NSMutableSet
@@ -1480,7 +1856,6 @@ public final class RemoteDicomDatabase: DicomDatabase {
                         var big: UInt32 = 0
                         data!.getBytes(&big, range: NSRange(location: readSize, length: 4))
                         let l = UInt32(bigEndian: big)
-                        if l == 0 { throw SharedDatabaseClientFailure.failed(NSExceptionName(rawValue: "RemoteDownload"), "Empty remote image.") }
                         values.add(NSNumber(value: l)) // [3]
 
                         let path: String? = FileManager.default.tmpFilePath(inDir: self.tempDirPath())
@@ -1541,12 +1916,13 @@ public final class RemoteDicomDatabase: DicomDatabase {
                         (values.object(at: 5) as! OutputStream).close()
                         values.removeLastObject() // rm [5]
 
+                        let isLost = (values.object(at: 3) as? NSNumber)?.uint32Value == 0
                         let existing = try? FileManager.default.attributesOfItem(atPath: path as String)
                         if let existing, (existing[.type] as? String) != FileAttributeType.typeRegular.rawValue {
                             throw SharedDatabaseClientFailure.failed(NSExceptionName(rawValue: "RemoteDownload"), "The cache destination is not a regular file.")
                         }
                         let temporary = values.object(at: 4) as! NSString
-                        if rename(temporary.fileSystemRepresentation, path.fileSystemRepresentation) != 0 {
+                        if !isLost, rename(temporary.fileSystemRepresentation, path.fileSystemRepresentation) != 0 {
                             let installationCode = errno
                             var installationError: NSError? = nil
                             // Normally cache and temporary files share a volume. Only
@@ -1556,7 +1932,7 @@ public final class RemoteDicomDatabase: DicomDatabase {
                             }
                         }
                         try? FileManager.default.removeItem(atPath: temporary as String)
-                        remaining.remove(path)
+                        if !isLost { remaining.remove(path) }
 
                         values.removeLastObject() // rm [4]
                         values.removeLastObject() // rm [3]
@@ -1574,42 +1950,6 @@ public final class RemoteDicomDatabase: DicomDatabase {
 
             return readSize
         }
-    }
-
-    @objc(sendMessage:)
-    func sendMessage(_ message: NSDictionary?) -> NSData? { // ------------------------------------ this seems to be unused
-        let request = NSMutableData(bytes: "NEWMS", length: 6)
-
-        let data = message.flatMap { try? PropertyListSerialization.data(fromPropertyList: $0, format: .binary, options: 0) }
-        RemoteDicomDatabase._data(request, appendInt: UInt32(truncatingIfNeeded: data?.count ?? 0))
-        if let data { request.append(data) }
-
-        return self.synchronousRequest(request, urgent: true)
-    }
-
-    @objc(storeScuImages:toDestinationAETitle:address:port:transferSyntax:)
-    public func storeScuImages(_ dicomImages: [Any]?, toDestinationAETitle aet: String?, address: String?, port: Int, transferSyntax exsTransferSyntax: Int32) {
-        let imagePaths = NSMutableArray()
-        for image in dicomImages ?? [] {
-            let path: String? = (image as! DicomImage).path()
-            if !(path.map { imagePaths.contains($0) } ?? false) {
-                raisingForObjectiveC { try remoteDicomDatabaseAdd(imagePaths, path) }
-            }
-        }
-
-        let request = NSMutableData(bytes: "DCMSE", length: 6)
-
-        RemoteDicomDatabase._data(request, appendStringUTF8: aet)
-        RemoteDicomDatabase._data(request, appendStringUTF8: address)
-        RemoteDicomDatabase._data(request, appendStringUTF8: NSNumber(value: Int32(truncatingIfNeeded: port)).stringValue)
-        RemoteDicomDatabase._data(request, appendStringUTF8: NSNumber(value: DCMTKStoreSCU.sendSyntax(forListenerSyntax: exsTransferSyntax)).stringValue)
-
-        RemoteDicomDatabase._data(request, appendInt: UInt32(truncatingIfNeeded: imagePaths.count))
-        for path in imagePaths {
-            RemoteDicomDatabase._data(request, appendStringUTF8: path)
-        }
-
-        _ = self.synchronousRequest(request, urgent: true)
     }
 
     public override func cleanForFreeSpaceMB(_ freeMemoryRequested: Int) {

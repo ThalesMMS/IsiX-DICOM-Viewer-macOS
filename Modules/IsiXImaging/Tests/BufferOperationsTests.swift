@@ -42,6 +42,53 @@ struct BufferOperationsTests {
         #expect(colour.level == 127.5 && colour.width == 255)
     }
 
+    @Test func pixelsThatAreNotFiniteAreLeftOutOfTheFullWindow() {
+        func full(_ pixels: [Float]) -> [Float] {
+            let window = pixels.withUnsafeBufferPointer { ImageWindow.full($0.baseAddress!, count: $0.count, isRGB: false) }
+            return [window.level, window.width]
+        }
+        let side = 64, ramp = (0..<side * side).map { Float($0) / 100 }
+        // Every value finite: the window of the smallest and the largest, to the bit.
+        #expect(full(ramp) == [ramp.last! / 2, ramp.last!])
+        let middle = side * side / 2 + 7
+        for hole in [Float.nan, .infinity, -.infinity] {
+            for place in [0, middle, ramp.count - 1] {
+                var image = ramp
+                image[place] = hole
+                let low: Float = place == 0 ? ramp[1] : 0, high = place == ramp.count - 1 ? ramp[place - 1] : ramp.last!
+                #expect(full(image) == [low + (high - low) / 2, high - low], "\(hole) at \(place)")
+            }
+            var framed = ramp
+            for i in framed.indices where [0, side - 1].contains(i % side) || [0, side - 1].contains(i / side) { framed[i] = hole }
+            let low = ramp[side + 1], high = ramp[(side - 1) * side - 2]
+            #expect(full(framed) == [low + (high - low) / 2, high - low], "\(hole) all around")
+            #expect(full([Float](repeating: hole, count: 9)) == [10, 20], "nothing but \(hole)")
+        }
+    }
+
+    @Test func aSeriesOpenedOnAFlatImageTakesTheRangeOfTheFirstOneThatHasARange() {
+        typealias Extremes = (low: Float, high: Float)
+        func window(_ level: Float, _ width: Float, _ images: [Extremes]) -> [Float]? {
+            ImageWindow.inPlaceOfFlat(level: level, width: width, extremes: images).map { [$0.level, $0.width] }
+        }
+        // A map of small values whose first slices are empty: 20 wide, it was black.
+        let map: [Extremes] = [(0, 0), (0, 0), (0, 0.002), (0, 0.001)]
+        #expect(window(10, 20, map) == [0.001, 0.002])
+        // The window of the padding of a CT, and one that is not exact so far from zero.
+        #expect(window(-1014, 20, [(-1024, -1024), (-1024, 3071)]) == [1023.5, 4095])
+        let far = [Float](repeating: 3e7 + 2, count: 4).withUnsafeBufferPointer { ImageWindow.full($0.baseAddress!, count: 4, isRGB: false) }
+        #expect(window(far.level, far.width, [(3e7 + 2, 3e7 + 2), (0, 3e7)]) == [1.5e7, 3e7])
+        // Another window, of the file or of the user, stays; so does that of images all flat, or none.
+        #expect(window(40, 400, map) == nil)
+        #expect(window(12, 20, map) == nil)
+        #expect(window(10, 20, [(0, 0), (5, 5)]) == nil)
+        #expect(window(10, 20, []) == nil)
+        // Ten to thirty is the range of an image, and not of a flat one.
+        #expect(window(20, 20, [(10, 30), (0, 0)]) == nil)
+        // Values that are not numbers give no range.
+        #expect(window(10, 20, [(0, 0), (-.infinity, .infinity), (.nan, .nan), (0, 4)]) == [2, 4])
+    }
+
     @Test func aShiftedDifferenceIsZeroWhereTheOtherImageHasNoPixel() {
         let a: [Float] = [1, 2, 3, 4, 5, 6], b: [Float] = [10, 20, 30, 40, 50, 60]
         let result = a.withUnsafeBufferPointer { a in
@@ -122,6 +169,16 @@ struct BufferOperationsTests {
         let corrected = SUVComputation.correctedDose(decayCorrection: "START", dose: 1000, halflife: 100, injection: injection,
                                                      acquisition: injection.addingTimeInterval(100))
         #expect(abs(corrected.dose - 500) < 0.001 && corrected.decayFactor == nil)
+        // Injected as the acquisition starts, or during it: up to its end, which has to be known.
+        func dose(_ delay: Double, end: Double?, halflife: Float = 100) -> Float {
+            SUVComputation.correctedDose(decayCorrection: "START", dose: 1000, halflife: halflife, injection: injection,
+                                         acquisition: injection - delay, acquisitionEnd: end.map { injection - delay + $0 }).dose
+        }
+        #expect(dose(0, end: 300) == 1000 && dose(-100, end: 300) == corrected.dose)
+        #expect(abs(dose(100, end: 300) - 2000) < 0.001 && abs(dose(300, end: 300) - 8000) < 0.01)
+        #expect(dose(301, end: 300) == 0 && dose(0, end: nil) == 0 && dose(100, end: nil) == 0)
+        // Beyond what a dose can hold.
+        #expect(dose(100, end: 300, halflife: 0.1) == 0)
         let admin = SUVComputation.correctedDose(decayCorrection: "ADMIN", dose: 1000, halflife: 0, injection: nil, acquisition: nil)
         #expect(admin.dose == 1000 && admin.decayFactor == 1)
         #expect(SUVComputation.correctedDose(decayCorrection: "START", dose: 1000, halflife: 100, injection: injection,
@@ -138,7 +195,8 @@ struct BufferOperationsTests {
         #expect(check("BQML", "ADMIN", factor: 0, halflife: 0, times: false) == .init(hasSUV: true, correctsDose: true))
         #expect(check("CNTS", "START").hasSUV == false)
         #expect(check("CNTS", "START", philips: 0.5).hasSUV)
-        #expect(check("BQML", "NONE", rgb: true) == .init(hasSUV: false, correctsDose: true))
+        #expect(check("BQML", "NONE", rgb: true) == .init(hasSUV: false, correctsDose: false))
+        #expect(!check("BQML", "NONE").hasSUV)
         #expect(check("GML", "START").hasSUV == false)
         #expect(check("BQML", "START", times: false).hasSUV == false)
         #expect(check("BQML", "START", dose: 0).hasSUV == false)

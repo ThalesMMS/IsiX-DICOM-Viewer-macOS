@@ -178,8 +178,8 @@ extension DCMPixelDataAttribute {
     /// Expands one segmented palette lookup table (PS 3.3 C.7.9.2): a stream of
     /// segments, each a type and a length, then whatever that type needs. Nothing in
     /// the stream is trusted - not the length to stay inside the stream, not the
-    /// total to stay inside the table.
-    private static func expandSegmentedPalette(_ segmented: NSData?, into table: inout [UInt16]) -> Int {
+    /// total to stay inside the table, not an offset to point at a segment.
+    static func expandSegmentedPalette(_ segmented: NSData?, into table: inout [UInt16]) -> Int {
         guard let segmented, !table.isEmpty else { return 0 }
         let count = segmented.length / 2
         let stream = segmented.bytes
@@ -188,14 +188,28 @@ extension DCMPixelDataAttribute {
         }
         let entries = table.count
         var filled = 0
-        var at = 0
-        while at + 1 < count && filled < entries {
-            let type = word(at)
+        /// Expands the discrete or linear segment at the word `at`, and moves
+        /// past it. False when there is none there.
+        func expandSegment(_ at: inout Int) -> Bool {
+            guard at + 1 < count, word(at) <= 1 else { return false }
+            let isLinear = word(at) == 1
             var length = word(at + 1)
             at += 2
-            if type == 0 {
+            if isLinear {
+                // Linear: interpolate from the last entry to one value.
+                guard at < count else { return false }
+                let from = filled > 0 ? Int(table[filled - 1]) : 0
+                let to = word(at)
+                var index = 1
+                while index <= length && filled < entries {
+                    table[filled] = UInt16(truncatingIfNeeded: from + ((to - from) * index) / length)
+                    filled += 1
+                    index += 1
+                }
+                at += 1
+            } else {
                 // Discrete: one value per entry.
-                if at + length > count { length = count - at }
+                length = min(length, count - at)
                 var index = 0
                 while index < length && filled < entries {
                     table[filled] = UInt16(word(at + index))
@@ -203,34 +217,98 @@ extension DCMPixelDataAttribute {
                     index += 1
                 }
                 at += length
-            } else if type == 1 {
-                // Linear: interpolate from the last entry to one value.
-                if at >= count { break }
-                let from = filled > 0 ? Int(table[filled - 1]) : 0
-                let to = word(at)
-                var index = 1
-                while index <= length && filled < entries {
-                    table[filled] = UInt16(truncatingIfNeeded: from + ((to - from) * index) / (length > 0 ? length : 1))
-                    filled += 1
-                    index += 1
-                }
-                at += 1
-            } else {
-                // Indirect, and anything else: expanding it is not implemented, and
-                // carrying on would put every following segment at the wrong index.
-                NSLog("Palette segment type %d is not expanded; %ld entries were read", type, filled)
-                break
             }
+            return true
+        }
+        /// Expands again the segments an indirect one names: as many as its
+        /// length, from the byte of the stream its two words give, the low one
+        /// first. False when they are not discrete or linear segments of the
+        /// stream. One that adds no entry counts as none: the table bounds the
+        /// work only while every segment fills some of it.
+        func expandIndirectSegment(at: Int) -> Bool {
+            guard at + 3 < count else { return false }
+            let offset = word(at + 2) | word(at + 3) << 16
+            guard offset.isMultiple(of: 2) else { return false }
+            var source = offset / 2
+            for _ in 0..<word(at + 1) where filled < entries {
+                let before = filled
+                guard expandSegment(&source), filled > before else { return false }
+            }
+            return true
+        }
+        var at = 0
+        while at + 1 < count && filled < entries {
+            let type = word(at)
+            if type == 2 {
+                if expandIndirectSegment(at: at) {
+                    at += 4
+                    continue
+                }
+            } else if expandSegment(&at) {
+                continue
+            }
+            // Carrying on would put every following segment at the wrong index.
+            NSLog("Palette segment type %ld cannot be expanded; %ld entries were read", type, filled)
+            break
         }
         return filled
     }
 
+    /// The numbers a palette frame's samples hold, at most one per pixel. Bits
+    /// Allocated is the room of a sample, Bits Stored how much of it is the
+    /// number. The rest may hold anything, an overlay for one.
+    private struct PaletteIndices {
+        let count: Int
+        private let samples: UnsafeRawPointer
+        private let areBytes: Bool
+        var bytesPerIndex: Int { areBytes ? 1 : 2 }
+        private let mask: Int
+        private var lowestBit = 0
+
+        /// Nil for samples that are neither bytes nor 16-bit words. `data` has
+        /// to outlive the indices.
+        init?(_ data: NSData, pixels: Int, bitsAllocated: Int, bitsStored: Int, highBit: Int) {
+            // An attribute made without its object's pixel module says only the bits stored.
+            let allocated = bitsAllocated == 0 && bitsStored > 0 && bitsStored <= 16 ? (bitsStored <= 8 ? 8 : 16) : bitsAllocated
+            guard allocated == 8 || allocated == 16 else { return nil }
+            let stored = bitsStored > 0 ? min(bitsStored, allocated) : allocated
+            // A decoder answers bytes for up to 8 bits stored in 16, and files
+            // exist that are written so: the frame then has one byte per pixel,
+            // and maybe the one that makes its length even.
+            let isPacked = stored <= 8 && data.length < pixels * 2 && (pixels...pixels + 1).contains(data.length)
+            samples = data.bytes
+            areBytes = allocated == 8 || isPacked
+            count = min(pixels, areBytes ? data.length : data.length / 2)
+            mask = (1 << stored) - 1
+            // High Bit places older samples higher in their word. Files that
+            // say so of samples that begin at bit 0 use no bit above them.
+            if highBit >= stored, highBit < (areBytes ? 8 : 16), (0..<count).contains(where: { sample($0) > mask }) {
+                lowestBit = highBit + 1 - stored
+            }
+        }
+
+        /// The pixels arrive in host order, like every other image here.
+        private func sample(_ index: Int) -> Int {
+            areBytes ? Int(samples.load(fromByteOffset: index, as: UInt8.self))
+                : Int(samples.loadUnaligned(fromByteOffset: index * 2, as: UInt16.self))
+        }
+
+        subscript(index: Int) -> Int { (sample(index) >> lowestBit) & mask }
+    }
+
     /// A palette colour frame as RGB, through its three lookup tables, 8- or
-    /// 16-bit, plain or segmented. Nil when the tables cannot be read.
+    /// 16-bit, plain or segmented. Nil when the tables or the indices cannot
+    /// be read: a frame without a picture is named, a black one is not.
     @objc(convertPaletteToRGB:)
     public func convertPaletteToRGB(_ data: NSData) -> NSData? {
+        var shortIndices: ShortIndices?
+        return convertPaletteToRGB(data, shortIndices: &shortIndices)
+    }
+
+    /// `shortIndices` is left as it is by a frame with an index for every pixel.
+    func convertPaletteToRGB(_ data: NSData, shortIndices: inout ShortIndices?) -> NSData? {
         do {
-            return try paletteToRGB(data)
+            return try paletteToRGB(data, shortIndices: &shortIndices)
         } catch let exception as PaletteException {
             NSLog("Exception converting Palette to RGB: %@", exception.name)
         } catch {
@@ -239,7 +317,7 @@ extension DCMPixelDataAttribute {
         return nil
     }
 
-    private func paletteToRGB(_ data: NSData) throws -> NSData? {
+    private func paletteToRGB(_ data: NSData, shortIndices: inout ShortIndices?) throws -> NSData? {
         let object = dcmObject
         let height = Int(rows), width = Int(columns)
         // A missing Photometric Interpretation reads as a palette, as it did.
@@ -254,7 +332,9 @@ extension DCMPixelDataAttribute {
         var depths = [0, 0, 0]
         for (colour, name) in ["Red", "Green", "Blue"].enumerated() {
             let descriptor = object?.attributeArray(withName: "\(name)PaletteColorLookupTableDescriptor")
-            counts[colour] = Int(UInt16(truncatingIfNeeded: try Self.intValue(try Self.element(descriptor, 0))))
+            // The descriptor has 16 bits for the number of entries, and says 65536 as 0.
+            let entries = Int(UInt16(truncatingIfNeeded: try Self.intValue(try Self.element(descriptor, 0))))
+            counts[colour] = entries > 0 ? entries : 65536
             firsts[colour] = Int(try Self.intValue(try Self.element(descriptor, 1)))
             depths[colour] = Int(UInt16(truncatingIfNeeded: try Self.intValue(try Self.element(descriptor, 2))))
         }
@@ -298,25 +378,24 @@ extension DCMPixelDataAttribute {
                 if table.valueMultiplicity > 1 {
                     // Some objects arrive parsed into numbers rather than bytes.
                     let values = table.values ?? NSMutableArray()
-                    var wanted = counts[colour] > 0 ? counts[colour] : values.count
-                    wanted = min(wanted, values.count, 65536)
-                    for index in 0..<max(wanted, 0) {
+                    let wanted = min(counts[colour], values.count)
+                    for index in 0..<wanted {
                         raw[colour].append(UInt16(truncatingIfNeeded: try Self.intValue(values.object(at: index))))
                     }
                 } else {
                     guard let bytes = try Self.dataValue(table.value()) else { continue }
                     if depths[colour] == 16 {
                         let available = bytes.length / 2
-                        let wanted = min(counts[colour] > 0 ? counts[colour] : available, available, 65536)
-                        for index in 0..<max(wanted, 0) {
+                        let wanted = min(counts[colour], available)
+                        for index in 0..<wanted {
                             raw[colour].append(UInt16(littleEndian: bytes.bytes.loadUnaligned(fromByteOffset: index * 2,
                                                                                               as: UInt16.self)))
                         }
                     } else {
                         let available = bytes.length
-                        let wanted = min(counts[colour] > 0 ? counts[colour] : available, available, 65536)
+                        let wanted = min(counts[colour], available)
                         let entries = bytes.bytes.assumingMemoryBound(to: UInt8.self)
-                        for index in 0..<max(wanted, 0) {
+                        for index in 0..<wanted {
                             raw[colour].append(UInt16(entries[index]))
                         }
                     }
@@ -342,62 +421,40 @@ extension DCMPixelDataAttribute {
             NSLog("Palette color lookup tables of %d/%d/%d bits are not read", depths[0], depths[1], depths[2])
         }
 
-        var rgbData: NSMutableData?
+        guard found || found16 else { return nil }
+        let pixels = max(height * width, 0)
+        guard let indices = PaletteIndices(data, pixels: pixels, bitsAllocated: Int(bitsAllocated), bitsStored: Int(pixelDepth),
+                                           highBit: Int(Self.int(object?.attributeValue(withName: "HighBit")))) else {
+            NSLog("Palette indices of %d bits stored in %d are not read", pixelDepth, bitsAllocated)
+            return nil
+        }
+        // An object can declare a picture larger than the pixels it carries.
+        if indices.count < pixels {
+            NSLog("Palette pixel data holds %ld of the %ld pixels the object declares", indices.count, pixels)
+            shortIndices = (data.length, pixels * indices.bytesPerIndex)
+        }
+        // Three bytes per pixel, whatever the tables: the display path reads
+        // eight bits per sample.
+        guard let output = NSMutableData(length: pixels * 3) else { return nil }
+        let image = output.mutableBytes.assumingMemoryBound(to: UInt8.self)
         if found {
-            let total = height * width * 3
-            guard let output = NSMutableData(length: max(total, 0)) else { return nil }
-            rgbData = output
-            let image = output.mutableBytes.assumingMemoryBound(to: UInt8.self)
-            // An object can declare a picture larger than the pixels it carries.
-            let available = data.length / (pixelDepth == 16 ? 2 : 1)
-            var pixels = height * width
-            if available < pixels {
-                NSLog("Palette pixel data holds %ld of the %ld pixels the object declares", available, pixels)
-                pixels = available
-            }
-            func put(_ index: Int, _ value: Int) {
+            for index in 0..<indices.count {
+                let value = indices[index]
                 image[index * 3] = clutRed[Self.paletteEntry(for: value, first: firsts[0], entries: counts[0])]
                 image[index * 3 + 1] = clutGreen[Self.paletteEntry(for: value, first: firsts[1], entries: counts[1])]
                 image[index * 3 + 2] = clutBlue[Self.paletteEntry(for: value, first: firsts[2], entries: counts[2])]
             }
-            switch pixelDepth {
-            case 8:
-                let samples = data.bytes.assumingMemoryBound(to: UInt8.self)
-                for index in 0..<max(pixels, 0) { put(index, Int(samples[index])) }
-            case 16:
-                // The pixels arrive in host order, like every other image here.
-                for index in 0..<max(pixels, 0) {
-                    put(index, Int(data.bytes.loadUnaligned(fromByteOffset: index * 2, as: UInt16.self)))
-                }
-            default:
-                break
-            }
-        }
-
-        if found16 {
-            if pixelDepth != 16 { NSLog("Segmented Palette with a non-16 bit image???") }
-            // Three bytes per pixel, like the other palette: the display path
-            // reads eight bits per sample.
-            let total = Int(rows) * Int(columns) * 3
-            guard let output = NSMutableData(length: max(total, 0)) else { return nil }
-            rgbData = output
-            let image = output.mutableBytes.assumingMemoryBound(to: UInt8.self)
-            let available = data.length / 2
-            var pixels = height * width
-            if available < pixels {
-                NSLog("Segmented palette pixel data holds %ld of the %ld pixels the object declares", available, pixels)
-                pixels = available
-            }
+        } else {
             let largest = shortTables.map { $0.max() ?? 0 }.max() ?? 0
             let eightBitValues = largest <= 255
-            for index in 0..<max(pixels, 0) {
-                let value = Int(data.bytes.loadUnaligned(fromByteOffset: index * 2, as: UInt16.self))
+            for index in 0..<indices.count {
+                let value = indices[index]
                 for colour in 0..<3 {
                     let entry = shortTables[colour][Self.paletteEntry(for: value, first: firsts[colour], entries: counts[colour])]
                     image[index * 3 + colour] = eightBitValues ? UInt8(truncatingIfNeeded: entry) : UInt8(entry >> 8)
                 }
             }
         }
-        return rgbData
+        return output
     }
 }

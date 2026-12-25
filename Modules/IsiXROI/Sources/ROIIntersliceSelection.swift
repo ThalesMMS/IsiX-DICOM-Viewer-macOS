@@ -38,8 +38,11 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 // Which two 2D points of the viewers a measure between slices joins. The
-// app lists the points (each with its ROI, its viewer, its slice and whether
-// it is selected) and measures them; the choice of the pair is this rule.
+// app lists the points (each with its ROI, its viewer, its slice, whether it is
+// selected and the Frame of Reference of its slice) and measures them; the
+// choice of the pair is this rule.
+
+import Foundation
 
 /// A 2D point a measure between slices can start or end on.
 public struct ROIIntersliceCandidate: Equatable, Sendable {
@@ -51,16 +54,49 @@ public struct ROIIntersliceCandidate: Equatable, Sendable {
     public var slice: Int
     /// Whether the point is selected (selected, being modified or being drawn).
     public var isSelected: Bool
+    /// The Frame of Reference the millimetres of its slice are in, nil when
+    /// the slice has none (ROIIntersliceSelection.frameOfReference(_:on:hasPosition:)).
+    public var frameOfReference: String?
 
-    public init(roi: ObjectIdentifier, viewer: ObjectIdentifier, slice: Int, isSelected: Bool) {
+    public init(roi: ObjectIdentifier, viewer: ObjectIdentifier, slice: Int, isSelected: Bool, frameOfReference: String?) {
         self.roi = roi
         self.viewer = viewer
         self.slice = slice
         self.isSelected = isSelected
+        self.frameOfReference = frameOfReference
     }
 }
 
 public enum ROIIntersliceSelection {
+
+    /// The Frame of Reference the millimetres of an image are in: nil on an
+    /// image without a pixel spacing, an orientation, a position or a Frame of
+    /// Reference, where a distance to another image has no meaning. A position
+    /// alone does not tell: a stack without any is given one by its spacing
+    /// when it is shown in 3D.
+    public static func frameOfReference(_ uid: String?, on plane: ROIImagePlane?, hasPosition: Bool) -> String? {
+        guard hasPosition, let plane, plane.isValid,
+              let uid = uid?.trimmingCharacters(in: .whitespacesAndNewlines), !uid.isEmpty else { return nil }
+        return uid
+    }
+
+    /// Whether the positions of another window can be measured against those
+    /// of the viewer: the window shows the same study, or one of the two is the
+    /// other's resampled by a registration, whose images have the positions of
+    /// the reference. A series of another study fused with the viewer's is
+    /// only drawn over it: its positions include how the patient lay then.
+    public static func sharesPositions(study: String?, withStudy other: String?, isRegistered: Bool) -> Bool {
+        if isRegistered { return true }
+        guard let study, !study.isEmpty else { return false }
+        return study == other
+    }
+
+    /// Whether a distance can be measured between two candidates: on
+    /// different slices, whose positions are in one Frame of Reference.
+    public static func canMeasure(_ first: ROIIntersliceCandidate, _ second: ROIIntersliceCandidate) -> Bool {
+        guard let frame = first.frameOfReference, frame == second.frameOfReference else { return false }
+        return onDistinctSlices(first, second)
+    }
 
     /// Whether two candidates are two points on different slices: not the
     /// same ROI, and in other viewers or on other slices of one viewer.
@@ -71,32 +107,30 @@ public enum ROIIntersliceSelection {
     }
 
     /// The indices of the two candidates to measure between, nil when no two
-    /// are on different slices.
+    /// can be measured (canMeasure).
     ///
     /// The pool is the selected candidates when there are at least two, all
     /// of them otherwise. The `preferred` ROI (the one a contextual menu was
-    /// opened on; its last candidate when it is on several slices) goes with
-    /// the first of the pool on another slice. Otherwise the first pair of
-    /// the pool, in order, on different slices; otherwise, with one selected
-    /// candidate, that one with the first candidate on another slice.
+    /// opened on; its last candidate first when it is on several slices) goes
+    /// with the first of the pool it can be measured with, and with none there
+    /// is no pair: two other points are not what was asked for. Without it,
+    /// the first pair of the pool, in order; otherwise, with one selected
+    /// candidate, that one with the first candidate it can be measured with.
     public static func pair(of candidates: [ROIIntersliceCandidate], preferred: ObjectIdentifier?) -> (first: Int, second: Int)? {
-        var selected: [Int] = []
-        var preferredIndex: Int?
-        for (index, candidate) in candidates.enumerated() {
-            if let preferred, candidate.roi == preferred { preferredIndex = index }
-            if candidate.isSelected { selected.append(index) }
-        }
-
+        let selected = candidates.indices.filter { candidates[$0].isSelected }
         let pool = selected.count >= 2 ? selected : Array(candidates.indices)
-        if let preferredIndex {
-            for other in pool where onDistinctSlices(candidates[preferredIndex], candidates[other]) {
-                return (preferredIndex, other)
+
+        let asked = candidates.indices.filter { candidates[$0].roi == preferred }
+        if !asked.isEmpty {
+            for index in asked.reversed() {
+                if let other = pool.first(where: { canMeasure(candidates[index], candidates[$0]) }) { return (index, other) }
             }
+            return nil
         }
 
         for i in pool.indices {
             for j in pool.indices where j > i {
-                if onDistinctSlices(candidates[pool[i]], candidates[pool[j]]) {
+                if canMeasure(candidates[pool[i]], candidates[pool[j]]) {
                     return (pool[i], pool[j])
                 }
             }
@@ -104,7 +138,7 @@ public enum ROIIntersliceSelection {
 
         if selected.count == 1 {
             let chosen = selected[0]
-            for other in candidates.indices where onDistinctSlices(candidates[chosen], candidates[other]) {
+            for other in candidates.indices where canMeasure(candidates[chosen], candidates[other]) {
                 return (chosen, other)
             }
         }

@@ -54,12 +54,13 @@ if find_viewer is not None:
     # The arranger's lookup, with the messages it sends any window controller.
     start = arranger.index('private enum ViewerMessages {')
     messages = arranger[start:arranger.index('\n}\n', start) + 3]
-    helpers = (method(arranger, '    private static func windowWillClose(') or '') + '\n}\n\n' + messages + '\nextension AppController {\n'
+    helpers = (''.join(method(arranger, '    private static func %s(' % name) or '' for name in ('openControllers', 'windowWillClose'))
+               + '\n}\n\n' + messages + '\nextension AppController {\n')
     find_viewer += '''
     @objc(FindViewer::) func FindViewer(_ nib: String!, _ pixList: NSArray!) -> Any! { findViewer(nibName: nib, pixList: pixList) }
 '''
-    # The calls of the class's own static helper read as calls of the stand-in.
-    find_viewer = find_viewer.replace('Self.windowWillClose', 'AppController.windowWillClose')
+    # The calls of the class's own static helpers read as calls of the stand-in.
+    find_viewer = re.sub(r'\bSelf\.(openControllers|windowWillClose)\b', r'AppController.\1', find_viewer)
 else:
     application = read('Horos/Sources/AppController.swift')
     find_viewer = method(application, '    @objc(FindViewer::) public func FindViewer(')

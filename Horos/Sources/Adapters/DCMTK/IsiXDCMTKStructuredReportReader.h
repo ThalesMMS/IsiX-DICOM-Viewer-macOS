@@ -44,6 +44,12 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSArray<NSString *> *)referencedImageInstancesOfReportAtPath:(NSString *)path
     NS_SWIFT_NAME(referencedImageInstances(ofReportAtPath:));
 
+/// Visits each IMAGE in tree order with its SOP Instance UID and one-based
+/// Referenced Frame Numbers. An empty list denotes the whole instance.
++ (void)enumerateImageReferencesOfReportAtPath:(NSString *)path
+                                   usingBlock:(void (NS_NOESCAPE ^)(NSString *, NSArray<NSNumber *> *))visit
+    NS_SWIFT_NAME(enumerateImageReferences(ofReportAtPath:using:));
+
 @end
 
 /// The kinds of report the app writes.
@@ -109,8 +115,8 @@ typedef NS_ENUM(NSInteger, IsiXDCMTKReportField) {
 
 /// Adds the root container, named by the coded entry.
 - (void)addRootContainerWithCode:(NSString *)code scheme:(NSString *)scheme meaning:(NSString *)meaning;
-/// Adds a text item the root contains, below the current item, named by the
-/// coded entry, with `value` when given.
+/// Adds a text item for a nonempty value, returning to the root so the
+/// next content item is a sibling. An absent value adds no item.
 - (void)addTextWithCode:(NSString *)code scheme:(NSString *)scheme meaning:(NSString *)meaning
                   value:(nullable NSString *)value;
 /// Adds an image reference the root contains, below the current item, named
@@ -157,17 +163,39 @@ typedef NS_ENUM(NSInteger, IsiXDCMTKReportField) {
 /// A header field's value, as the bytes DCMTK holds (no terminating NUL).
 - (NSData *)valueOfField:(IsiXDCMTKReportField)field;
 /// Sets a header field to the C string `value`, bytes as they are; NULL
-/// sets it empty.
-- (void)setValue:(nullable const char *)value ofField:(IsiXDCMTKReportField)field;
+/// sets it empty. Whether DCMTK took it: a value it refuses is not set, and
+/// the name of the field is logged.
+- (BOOL)setValue:(nullable const char *)value ofField:(IsiXDCMTKReportField)field;
+/// The same for a value a file of the study already has, which DCMTK does not
+/// check. Its check knows ASCII and Latin-1 alone: it refuses a name with an
+/// accent when no character set is declared, and one in ISO 2022 IR 87 or
+/// GB18030 when the second byte of a character is that of a backslash. Applies
+/// to the character set, the patient's name and ID, the referring physician's
+/// name, the study description and ID and the accession number; any other field
+/// is checked.
+- (BOOL)setUncheckedValue:(nullable const char *)value ofField:(IsiXDCMTKReportField)field;
 
 /// Makes the document a new series of the study `studyInstanceUID`, taken as
 /// the scanner wrote it (a component with a leading zero included). The
 /// condition's text when DCMTK refuses it.
 - (BOOL)createNewSeriesInStudy:(NSString *)studyInstanceUID error:(NSError **)error;
 
+/// Makes the document read a new instance of its series, with a SOP Instance
+/// UID of its own, that says in its Predecessor Documents Sequence which ones it
+/// takes the place of: the first version of the document, and the one read. The
+/// condition's text when DCMTK refuses it.
+- (BOOL)reviseInstance:(NSError **)error;
+
+/// Says when this version of the document is written: the Instance Creation
+/// Date and Time (DA and TM) and the Timezone Offset From UTC they are in
+/// (+HHMM or -HHMM) of the files prepared from now on. DCMTK keeps the date
+/// of the first version in a document read back and written again: of two
+/// versions neither of which names the other, this says which is the later.
+- (void)setVersionDate:(NSString *)date time:(NSString *)time timezoneOffset:(NSString *)timezoneOffset;
+
 /// Builds the file to write: `encapsulatedDocument` when it has bytes, the
-/// private DCMTK coding scheme, the document, and `seriesInstanceUID` over
-/// the document's when given. Kept for -writePreparedFileToPath:error:.
+/// private DCMTK coding scheme, the document, the version date when set, and
+/// `seriesInstanceUID` over the document's when given. Kept for -writePreparedFileToPath:error:.
 - (BOOL)prepareFileWithEncapsulatedDocument:(nullable NSData *)encapsulatedDocument
                           seriesInstanceUID:(nullable NSString *)seriesInstanceUID error:(NSError **)error;
 /// Writes the prepared file, Explicit VR Little Endian, beside `path` and

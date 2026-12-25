@@ -380,10 +380,11 @@ extension FlyPathAssistant {
     /// A centerline resampled along `spline` every `stepLength` (input
     /// coordinates): the points are the spline's knots, evenly spaced in t,
     /// and the new ones as many as whole steps fit in the line's length. nil
-    /// for two points or fewer, which stay as they are.
+    /// for two points or fewer, and for a step that is not a positive number:
+    /// the line stays as it is.
     public static func smoothedCenterline(_ line: [SIMD3<Float>], stepLength: Float,
                                           spline: FlyPathSpline) -> [SIMD3<Float>]? {
-        guard line.count > 2 else { return nil }
+        guard line.count > 2, stepLength.isFinite, stepLength > 0 else { return nil }
         var deltaT = Float(1.0 / Double(Float(line.count - 1)))
         var previous = line[0]
         var total: Float = 0

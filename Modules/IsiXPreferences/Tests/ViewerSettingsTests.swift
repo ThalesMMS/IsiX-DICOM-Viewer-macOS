@@ -19,7 +19,7 @@ private func readElsewhere<Value: Sendable>(_ snapshot: PreferenceSnapshot<Value
 
 /// Preferences in memory with the application's registered values beneath them.
 private func registeredPreferences() -> MemoryPreferences {
-    MemoryPreferences(registered: DefaultPreferences.defaults(in: testEnvironment, store: MemoryPreferences()) as? [String: Any] ?? [:])
+    MemoryPreferences(registered: DefaultPreferences.defaults(in: testEnvironment) as? [String: Any] ?? [:])
 }
 
 /// What the image loading, the image views and the ROIs keep of the preferences: read from the catalog's keys,
@@ -98,6 +98,22 @@ private func registeredPreferences() -> MemoryPreferences {
         #expect(WindowLevelSettings(preferences: MemoryPreferences()) == WindowLevelSettings(), "absent is 0 and false")
     }
 
+    @Test func petWindowKeepsWhatFollowsADecimalComma() {
+        let store = registeredPreferences()
+        let keys = [ViewerPreferences.petWindowFrom, ViewerPreferences.petWindowTo, ViewerPreferences.petWindowFromSUV, ViewerPreferences.petWindowToSUV]
+        func window() -> [Float] {
+            let settings = WindowLevelSettings(preferences: store)
+            return [settings.petWindowFrom, settings.petWindowTo, settings.petWindowFromSUV, settings.petWindowToSUV]
+        }
+        // The text the pane stored in a region with a decimal comma and in one with a point, and the number it stores now.
+        for (index, key) in keys.enumerated() {
+            for (stored, read) in [("2,5" as Any, Float(2.5)), ("2.5", 2.5), (" 0,8", 0.8), ("12", 12), ("abc", 0), ("1,250.5", 1), (2.5, 2.5), (Float(0.8), 0.8)] {
+                store.set(stored, forKey: key.name)
+                #expect(window()[index] == read, "\(key.name): \(stored)")
+            }
+        }
+    }
+
     @Test func roiSettingsAreReadAgainAndWrittenBack() async {
         let store = registeredPreferences()
         let snapshot = PreferenceSnapshot(ROISettings())
@@ -107,14 +123,17 @@ private func registeredPreferences() -> MemoryPreferences {
         #expect(!onMain)
         #expect(first.loaded && first.thickness == 2 && first.regionOpacity == 0.5 && first.colorG == 65535)
         #expect(first.spline && first.drawPlainEdge && !first.textNameOnly && !first.textIfMouseIsOver)
+        #expect(!first.lengthAngles)
 
         // An opacity or a thickness below 0.3 is read as 0.3.
         store.set(Float(0.1), for: ViewerPreferences.roiOpacity)
         store.set(Float(0), for: ViewerPreferences.roiThickness)
         store.set(true, for: ViewerPreferences.roiTextNameOnly)
+        store.set(true, for: ViewerPreferences.roiLengthAngles)
         snapshot.replace(ROISettings(preferences: store))
         let (second, _) = await readElsewhere(snapshot)
         #expect(second.opacity == 0.3 && second.thickness == 0.3 && second.textNameOnly)
+        #expect(second.lengthAngles)
 
         // A ROI changed "globally" changes the settings, which are written back as the panes write them.
         snapshot.update { $0.regionThickness = 9 }

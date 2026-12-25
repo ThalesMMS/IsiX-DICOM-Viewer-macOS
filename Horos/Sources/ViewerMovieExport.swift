@@ -136,6 +136,24 @@ struct ViewerMoviePlan: Sendable, Equatable {
     /// The image, step or 4D frame that frame `frame` shows.
     func sample(frame: Int32) -> Int32 { frame &+ from }
 
+    /// The images the movie shows, among the `images` of the series: those it
+    /// walks, from the last one when the viewer shows them flipped; none for a
+    /// movie that stays on the viewer's own.
+    func imagesShown(of images: Int, flipped: Bool) -> [Int] {
+        guard let moved = Dimension(rawValue: Int(dimension)), moved == .images || moved == .keyImages else { return [] }
+        return stride(from: Int(from), to: Int(to), by: Int(Swift.max(interval, 1)))
+            .map { flipped ? images - 1 - $0 : $0 }.filter { (0..<images).contains($0) }
+    }
+
+    /// Whether the frames may be cropped to what the image fills of the view.
+    /// The movie has one size, its first frame's: cropped, images of several
+    /// sizes, or each at a zoom of its own (settings not propagated in the
+    /// series), give frames of several sizes. They are then the whole view.
+    static func cropsFrames(ofImageSizes sizes: [CGSize], propagatesSettings: Bool) -> Bool {
+        guard let first = sizes.first else { return true }
+        return sizes.count == 1 || (propagatesSettings && sizes.allSatisfy { $0 == first })
+    }
+
     /// The blending slider's value (-256 to 256) of a sample of a blending
     /// movie of `frames` frames; a movie of one frame stays on the first step.
     static func blendingValue(sample: Int32, frames: Int32) -> Int32 {
@@ -275,9 +293,17 @@ struct ViewerMoviePlan: Sendable, Equatable {
         updateImageCount()
     }
 
-    /// Closes the sheet; OK (a sender whose tag is not 0) makes its movie.
+    /// Closes the sheet; OK (a sender whose tag is not 0) makes its movie, with
+    /// the value still being typed in a field. The end of a field's edit, even
+    /// one without a change, shows the image the field points at: the viewer
+    /// goes back to its own, which the fusion and 4D movies are made of.
     func endSheet(_ sender: Any?) {
         let tag = viewerActionTag(sender)
+        if tag != 0 {
+            let image = viewer.horos_imageView?.curImage
+            if viewer.horos_quicktimeWindow?.endFieldEditing() == false { return }
+            showAgain(image: image)
+        }
         viewer.horos_quicktimeWindow?.orderOutAndEndSheet(returnCode: NSApplication.ModalResponse(rawValue: tag))
 
         if tag != 0 {
@@ -298,7 +324,9 @@ struct ViewerMoviePlan: Sendable, Equatable {
 
     /// Makes the movie of a choice of the sheet (-exportQuicktimeIn:::::mode:):
     /// QuicktimeExport asks the frames, writes the movie where the user says,
-    /// and the movie opens when the preferences ask for it.
+    /// and the movie opens when the preferences ask for it. The frames are the
+    /// viewer's own, moved from one to the next: it shows again what it showed
+    /// once the movie is made, cancelled or failed.
     func export(dimension: Int, from: Int, to: Int, interval: Int, allViewers: Bool, mode: String?) {
         let plan = ViewerMoviePlan(dimension: dimension, from: from, to: to, interval: interval, allViewers: allViewers,
                                    images: viewer.getNumberOfImages(), frames4D: Int(viewer.maxMovieIndex()),
@@ -310,18 +338,50 @@ struct ViewerMoviePlan: Sendable, Equatable {
         _ = Unmanaged.passUnretained(movie).retain().autorelease()
 
         let name = (viewer.fileList()?.firstObject as? DicomImage)?.series?.study?.name
+        let shown = Shown(image: viewer.horos_imageView?.curImage, blending: viewer.blendingSlider()?.doubleValue,
+                          movieIndex: viewer.horos_curMovieIndex)
+        // Of this process alone and while the movie is made: nothing of it is stored.
+        let smartCropping = TemporaryPreference(ViewerPreferences.allowSmartCropping)
+        if !ViewerMoviePlan.cropsFrames(ofImageSizes: imageSizes(of: plan),
+                                        propagatesSettings: viewer.horos_imageView?.copysettingsinseries ?? true) {
+            smartCropping.set(false)
+        }
+        defer { smartCropping.restore() }
         let path = movie.createMovieQTKit(false, plan.producesImageFiles, name, plan.framesPerSecond)
+        showAgain(shown, after: ViewerMoviePlan.Dimension(rawValue: Int(plan.dimension)))
 
         if let path, !FileManager.default.fileExists(atPath: path) {
             _ = HorosAlertPanel.run(title: NSLocalizedString("Export", comment: ""), message: NSLocalizedString("Failed to export this file.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
         }
 
-        if preferences[ReconstructionPreferences.opensViewer] {
-            if let path {
-                _ = NSWorkspace.shared.open(URL(fileURLWithPath: path))
-            }
-            Thread.sleep(forTimeInterval: 1)
+        if preferences[ReconstructionPreferences.opensViewer], let path {
+            _ = NSWorkspace.shared.open(URL(fileURLWithPath: path))
         }
+    }
+
+    /// The size of each image the movie of `plan` shows. An image not loaded
+    /// yet is not read for it: the sizes are then all those of the database.
+    private func imageSizes(of plan: ViewerMoviePlan) -> [CGSize] {
+        let dimension = ViewerMoviePlan.Dimension(rawValue: Int(plan.dimension)), current = Int(viewer.horos_curMovieIndex)
+        func image(_ index: Int, of phase: Int) -> (slice: DCMPix, file: DicomImage?)? {
+            guard let slices = viewer.horos_pixList(at: phase), slices.count > 0 else { return nil }
+            // As the view does: an image past the last one is the last one.
+            let index = min(index, slices.count - 1), files = viewer.horos_fileList(at: phase)
+            guard let slice = slices.object(at: index) as? DCMPix else { return nil }
+            return (slice, index < (files?.count ?? 0) ? files?.object(at: index) as? DicomImage : nil)
+        }
+        let shown: [(slice: DCMPix, file: DicomImage?)]
+        if dimension == .frames4D {
+            shown = (plan.from..<max(plan.to, plan.from)).compactMap { image(viewer.horos_imageView?.curImage ?? 0, of: Int($0)) }
+        } else {
+            shown = plan.imagesShown(of: viewer.getNumberOfImages(), flipped: viewer.horos_imageView?.flippedData ?? false)
+                .compactMap { image($0, of: current) }
+                .filter { dimension != .keyImages || $0.file?.isKeyImage()?.boolValue ?? false }
+        }
+        if shown.allSatisfy({ $0.slice.isLoaded() }) {
+            return shown.map { CGSize(width: $0.slice.pwidth, height: $0.slice.pheight) }
+        }
+        return shown.map { CGSize(width: $0.file?.width()?.doubleValue ?? 0, height: $0.file?.height()?.doubleValue ?? 0) }
     }
 
     /// The plan of the movie being made, as the viewer keeps it.
@@ -386,6 +446,46 @@ struct ViewerMoviePlan: Sendable, Equatable {
         }
 
         return viewer.horos_imageView?.nsimage(false, allViewers: plan.allViewers)
+    }
+
+    /// What a movie moves in the viewer, as it was before the first frame.
+    private struct Shown {
+        let image: Int?
+        let blending: Double?
+        let movieIndex: Int16
+    }
+
+    /// Puts back what a movie of `dimension` moved, the way its frames did.
+    private func showAgain(_ shown: Shown, after dimension: ViewerMoviePlan.Dimension?) {
+        switch dimension {
+        case .images, .keyImages:
+            showAgain(image: shown.image)
+
+        case .blending:
+            guard let slider = viewer.blendingSlider(), let blending = shown.blending, slider.doubleValue != blending else { return }
+            slider.doubleValue = blending
+            viewer.blendingSlider(slider)
+
+        case .frames4D:
+            if viewer.horos_curMovieIndex != shown.movieIndex {
+                viewer.moviePosSlider()?.intValue = Int32(shown.movieIndex)
+                viewer.moviePosSliderAction(viewer.moviePosSlider())
+            }
+            // A 4D frame with fewer images leaves the viewer at its last one.
+            showAgain(image: shown.image)
+
+        case nil:
+            return
+        }
+        displayImageViews()
+    }
+
+    /// Puts back image `image` of the series when the viewer shows another one.
+    private func showAgain(image: Int?) {
+        guard let imageView = viewer.horos_imageView, let image, image >= 0, imageView.curImage != image else { return }
+        imageView.setIndex(image)
+        imageView.sendSyncMessage(0)
+        viewer.adjustSlider()
     }
 
     private func displayImageViews() {

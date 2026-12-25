@@ -159,10 +159,13 @@ public struct VolumeShading {
     public let ambient: Float, diffuse: Float, specular: Float, specularPower: Float
     /// Sum over the lights of intensity × ambient colour, and of intensity.
     public let lightAmbient: Float, lightIntensity: Float
+    public let shadowStrength: Float, interactiveShadows: Bool
     public init(enabled: Bool, ambient: Float = 0.15, diffuse: Float = 0.9, specular: Float = 0.3, specularPower: Float = 15,
-                lightAmbient: Float = 0, lightIntensity: Float = 1) {
+                lightAmbient: Float = 0, lightIntensity: Float = 1, shadowStrength: Float = 0, interactiveShadows: Bool = false) {
         self.enabled = enabled; self.ambient = ambient; self.diffuse = diffuse; self.specular = specular; self.specularPower = specularPower
         self.lightAmbient = lightAmbient; self.lightIntensity = lightIntensity
+        self.shadowStrength = shadowStrength.isFinite ? min(1, max(0, shadowStrength)) : 0
+        self.interactiveShadows = interactiveShadows
     }
     /// The coefficients the kernel applies: ambient, diffuse, specular, power.
     var terms: SIMD4<Float> { SIMD4(ambient * lightAmbient, diffuse * lightIntensity, specular * lightIntensity, specularPower) }
@@ -207,6 +210,14 @@ public struct VolumeMaskLayer {
     }
 
     var paletteRows: Int { palette.count / (Self.paletteWidth * 4) }
+}
+
+/// Retain a completed immutable selection by identity across camera changes.
+/// The input image is never rewritten. One byte per image voxel in slice order.
+final class VolumeVisibility {
+    let bytes: Data
+    let revision = UUID()
+    init(_ bytes: Data) { self.bytes = bytes }
 }
 
 public struct VolumeRenderRequest {
@@ -297,6 +308,7 @@ public final class VolumeMetalRenderer {
         float4 clip;         // near, far, parallel(1/0), sampleStep
         float4 window;       // level, width, mode, shadingEnabled
         float4 shading;      // ambient, diffuse, specular (each with the lights folded in), specularPower
+        float4 shadow;       // strength, samples, step (mm), unused
         float4 cropMin;      // xyz, w: crop enabled
         float4 cropMax;      // xyz, w: how many mask layers
         float4 windowCenter; // xy: VTK's window centre in half widths and heights; z: write the picture
@@ -500,28 +512,34 @@ public final class VolumeMetalRenderer {
         return float(((word >> 22u) ^ word) >> 8u) * (1.0 / 16777216.0);
     }
 
-    // One scattering event, lit by the environment and an extended source
-    // above and to the left of the camera. Integrate transmittance towards
-    // the sampled point on the light, in millimetres as on the primary ray.
-    static float illumination(texture3d<float, access::sample> volume, constant Params &p,
-                              device const float *opacity, float3 v, float3 dims, thread uint &state) {
-        float angle = 6.2831853 * uniformSample(state);
-        float radius = 0.32 * sqrt(uniformSample(state));
-        float3 light = normalize(-p.forward.xyz + (-0.65 + radius * cos(angle)) * p.right.xyz
-                                 + (0.85 + radius * sin(angle)) * p.up.xyz);
+    #endif
+    #if VOLUME_CINEMATIC || VOLUME_SHADOWS
+    // The transfer function gives opacity per millimetre along the light ray.
+    static float transmission(texture3d<float, access::sample> volume, constant Params &p,
+                              device const float *opacity, float3 v, float3 dims, float3 light,
+                              float step, uint count
+                              #if VOLUME_MASKS
+                              , texture3d<ushort, access::read> kept
+                              #endif
+                              ) {
         float3 delta = (p.worldToVoxel * float4(light, 0.0)).xyz;
-        float3 gradient = (float4(scalarGradient(volume, v, dims), 0.0) * p.worldToVoxel).xyz;
-        float diffuse = length(gradient) > 1e-5 ? max(0.0, dot(-normalize(gradient), light)) : 0.0;
-        float visibility = 1.0, step = p.clip.w;
+        float visibility = 1.0;
         float3 lo = p.cropMin.w != 0.0 ? p.cropMin.xyz : float3(-0.5);
         float3 hi = p.cropMin.w != 0.0 ? p.cropMax.xyz : dims - 0.5;
-        for (uint i = 1; i <= p.size.z; ++i) {
+        for (uint i = 1; i <= count; ++i) {
             float3 q = v + delta * (float(i) * step);
             if (any(q < lo) || any(q > hi)) break;
+            #if VOLUME_SHADOWS
+            float depth = dot((p.voxelToWorld * float4(q, 1.0)).xyz - p.eye.xyz, p.forward.xyz);
+            if (depth < p.clip.x || depth > p.clip.y) break;
+            #endif
             bool clipped = false;
             for (uint j = 0; j < p.clipping.x; ++j)
                 if (dot(p.planes[j], float4(q, 1.0)) < 0.0) { clipped = true; break; }
             if (clipped) break;
+            #if VOLUME_MASKS
+            if (p.shadow.w > 0.0 && !kept.read(uint3(clamp(q + 0.5, float3(0.0), dims - 1.0))).r) continue;
+            #endif
             bool inside;
             float value = sampleVolume(volume, q, inside, true);
             if (!inside) break;
@@ -530,6 +548,29 @@ public final class VolumeMetalRenderer {
             if (a > 0.0) visibility *= pow(1.0 - a, step);
             if (visibility < 0.005) break;
         }
+        return visibility;
+    }
+    #endif
+    #if VOLUME_CINEMATIC
+    // One scattering event, lit by the environment and an extended source
+    // above and to the left of the camera.
+    static float illumination(texture3d<float, access::sample> volume, constant Params &p,
+                              device const float *opacity, float3 v, float3 dims, thread uint &state
+                              #if VOLUME_MASKS
+                              , texture3d<ushort, access::read> kept
+                              #endif
+                              ) {
+        float angle = 6.2831853 * uniformSample(state);
+        float radius = 0.32 * sqrt(uniformSample(state));
+        float3 light = normalize(-p.forward.xyz + (-0.65 + radius * cos(angle)) * p.right.xyz
+                                 + (0.85 + radius * sin(angle)) * p.up.xyz);
+        float3 gradient = (float4(scalarGradient(volume, v, dims), 0.0) * p.worldToVoxel).xyz;
+        float diffuse = length(gradient) > 1e-5 ? max(0.0, dot(-normalize(gradient), light)) : 0.0;
+        float visibility = transmission(volume, p, opacity, v, dims, light, p.clip.w, p.size.z
+                                       #if VOLUME_MASKS
+                                       , kept
+                                       #endif
+                                       );
         // Isotropic scattering with a diffuse component at boundaries.
         return 0.18 + visibility * (0.25 + 0.85 * diffuse);
     }
@@ -548,6 +589,8 @@ public final class VolumeMetalRenderer {
                              array<texture3d<ushort, access::read>, 4> maskLabels [[texture(3)]],
                              array<texture3d<ushort, access::read>, 4> maskBricks [[texture(7)]],
                              texture2d<float, access::read> maskPalette [[texture(11)]],
+                             texture3d<ushort, access::read> kept [[texture(12)]],
+                             texture2d<uint, access::write> hits [[texture(13)]],
                              constant MaskParams &masks [[buffer(7)]],
                              #endif
                              uint2 gid [[thread_position_in_grid]]) {
@@ -626,6 +669,7 @@ public final class VolumeMetalRenderer {
         // The mask layers, and the label of each the ray is inside.
         uint maskCount = mode == 0 ? uint(p.cropMax.w) : 0u;
         uint within[4] = {0u, 0u, 0u, 0u};
+        uint firstHit = 0;
         #endif
         if (hit && tEnd >= tStart) {
             // The last sample is included when it lies on the exit within a
@@ -650,6 +694,10 @@ public final class VolumeMetalRenderer {
                 // with a 15-bit shift: its samples sit at v * 32767 / 32768.
                 if (anchored) v *= 32767.0 / 32768.0;
                 #if VOLUME_MASKS
+                if (p.shadow.w > 0.0 && !kept.read(uint3(clamp(v + 0.5, float3(0.0), dims - 1.0))).r) {
+                    for (uint m = 0; m < maskCount; ++m) within[m] = 0;
+                    continue;
+                }
                 if (maskCount != 0) {
                     for (uint m = 0; m < maskCount; ++m) {
                         float3 lv = (masks.worldToLabel[m] * float4(world, 1.0)).xyz;
@@ -666,6 +714,9 @@ public final class VolumeMetalRenderer {
                         // Not inside the label yet: its surface is further on.
                         if (maskOccupancy(maskLabels[m], lv, ldims, label) < 0.5) continue;
                         within[m] = label;
+                        // Match the displayed surface, including clipping, opacity,
+                        // nearer labels and the depth of opaque scene geometry.
+                        if (!firstHit && acc.a < 0.99) firstHit = (m << 16) | label;
                         // The surface's normal in the world, as the image's
                         // gradient is taken there. A ray that starts inside
                         // a label, at a crop's face, finds none: the face
@@ -780,7 +831,12 @@ public final class VolumeMetalRenderer {
                         // A ray with no event keeps the background.
                         transmittance *= 1.0 - alpha;
                         if (1.0 - transmittance <= threshold) continue;
-                        acc = float4(colour * illumination(volume, p, opacity, v, dims, state), 1.0);
+                        float light = illumination(volume, p, opacity, v, dims, state
+                                                   #if VOLUME_MASKS
+                                                   , kept
+                                                   #endif
+                                                   );
+                        acc = float4(acc.rgb + (1.0 - acc.a) * colour * light, 1.0);
                         break;
                     }
                     #endif
@@ -796,6 +852,15 @@ public final class VolumeMetalRenderer {
                             fade = clamp((3.0 - depth) * 0.5, 0.0, 1.0);
                             gradient = carried;
                         }
+                        #if VOLUME_SHADOWS
+                        // Use the centre of the extended source for stable
+                        // contact shadows. Ambient light remains independent.
+                        if (fade > 0.0 && length(gradient) > 1e-6) {
+                            float3 light = normalize(-p.forward.xyz - 0.65 * p.right.xyz + 0.85 * p.up.xyz);
+                            float visibility = transmission(volume, p, opacity, v, dims, light, p.shadow.z, uint(p.shadow.y));
+                            fade *= mix(1.0, visibility, p.shadow.x);
+                        }
+                        #endif
                         colour = mix(colour * p.shading.x, shade(colour, gradient, p.forward.xyz, p.shading), fade);
                     }
                     acc.rgb += (1.0 - acc.a) * alpha * colour;
@@ -833,6 +898,11 @@ public final class VolumeMetalRenderer {
             rgb = p.background.xyz;
         }
         rgb = clamp(rgb, 0.0, 1.0);
+        #if VOLUME_MASKS
+        // Picking uses the deterministic preview. A stochastic sample might
+        // see through an opaque surface or lose a thin, translucent label.
+        if (p.windowCenter.w == 0.0 && maskCount > 0) hits.write(uint4(firstHit), gid);
+        #endif
         if (p.windowCenter.z != 0.0) {
             // The two buffers below as the host converts them
             // (RayCastPicture.composite), in the format and row order the
@@ -858,16 +928,31 @@ public final class VolumeMetalRenderer {
     /// The regular pipeline stays independent of the stochastic shader.
     var cinematicSample: UInt32 = 0
     private var cinematicPipeline: MTLComputePipelineState?
+    private var maskedCinematicPipeline: MTLComputePipelineState?
+    private var shadowPipeline: MTLComputePipelineState?
 
-    private func scatteringKernel() throws -> MTLComputePipelineState {
-        if let cinematicPipeline { return cinematicPipeline }
+    private func shadowKernel() throws -> MTLComputePipelineState {
+        if let shadowPipeline { return shadowPipeline }
         var options = macros
-        options["VOLUME_CINEMATIC"] = true
+        options["VOLUME_SHADOWS"] = true
         let (pipelines, _) = try MetalComputePipelineCache.pipelines(
             device: device, configuration: MetalComputePipelineCache.Configuration(
                 source: Self.shader, macros: options, functions: ["volumeRender"]))
         let made = pipelines["volumeRender"]!
-        cinematicPipeline = made
+        shadowPipeline = made
+        return made
+    }
+
+    private func scatteringKernel(masked: Bool) throws -> MTLComputePipelineState {
+        if let kept = masked ? maskedCinematicPipeline : cinematicPipeline { return kept }
+        var options = macros
+        options["VOLUME_CINEMATIC"] = true
+        if masked { options["VOLUME_MASKS"] = true }
+        let (pipelines, _) = try MetalComputePipelineCache.pipelines(
+            device: device, configuration: MetalComputePipelineCache.Configuration(
+                source: Self.shader, macros: options, functions: ["volumeRender"]))
+        let made = pipelines["volumeRender"]!
+        if masked { maskedCinematicPipeline = made } else { cinematicPipeline = made }
         return made
     }
 
@@ -887,7 +972,7 @@ public final class VolumeMetalRenderer {
     /// On Metal 4, a residency set holding the installed volume and its bounds, used by every pass on them.
     private var volumeResidency: MTLResidencySet?
     private var volumeResidentResources: Set<ObjectIdentifier> = []
-    private var uploaded: ResliceVolume?
+    private var uploaded: Placement?
     private var outputBuffer: MTLBuffer?, scalarBuffer: MTLBuffer?
     private var geometryDepthBuffer: MTLBuffer?
     /// Per-resource diagnostics for bounded reuse and resize validation, in BGRA/scalar/depth order.
@@ -949,6 +1034,58 @@ public final class VolumeMetalRenderer {
 
     public var isReady: Bool { texture != nil }
 
+    /// The size and the place of a volume on the GPU, which holds a copy of its voxels.
+    private struct Placement: Equatable {
+        let width: Int, height: Int, depth: Int
+        let voxelToWorld: simd_float4x4
+
+        init(_ volume: ResliceVolume) {
+            (width, height, depth, voxelToWorld) = (volume.width, volume.height, volume.depth, volume.voxelToWorld)
+        }
+    }
+
+    // MARK: Times of a 4D series
+
+    /// A volume on the GPU with what goes with it.
+    private struct HeldVolume {
+        /// What it was uploaded from, by which it is found again: held, so that no other object takes its address.
+        let source: NSData
+        let texture: MTLTexture, brickRanges: MTLBuffer, residency: MTLResidencySet?, residentResources: Set<ObjectIdentifier>
+        let placement: Placement, bytes: Int, colour: Bool
+    }
+    /// The volumes of times that are not shown, for a player that comes back to them.
+    private var heldVolumes: [ObjectIdentifier: HeldVolume] = [:]
+    var heldBytes: Int { heldVolumes.values.reduce(0) { $0 + $1.bytes } }
+    /// Volumes copied to the GPU so far.
+    private(set) var volumeUploads = 0
+
+    /// Leaves the volume shown, that of `former`, for that of `source`, which is `width` × `height` × `depth`.
+    /// The one left is held if it fits in `limit` bytes with the others and the next one. Those already held are
+    /// not let go for it: the player goes around the times, and would find gone each one it comes to. False
+    /// when `source`'s is not held as described, and has to be uploaded.
+    func changeVolume(from former: NSData?, to source: NSData, volume: (width: Int, height: Int, depth: Int), voxelToWorld: simd_float4x4,
+                      colour: Bool, limit: Int) -> Bool {
+        let next = heldVolumes.removeValue(forKey: ObjectIdentifier(source))
+        if let former, former !== source, let texture, let brickRanges, let uploaded,
+           heldBytes + volumeBytes + VolumeAllocation.byteCount(width: volume.width, height: volume.height, slices: volume.depth, bytesPerVoxel: 4) <= limit {
+            heldVolumes[ObjectIdentifier(former)] = HeldVolume(source: former, texture: texture, brickRanges: brickRanges, residency: volumeResidency,
+                                                              residentResources: volumeResidentResources, placement: uploaded,
+                                                              bytes: volumeBytes, colour: colourVolume)
+        }
+        guard let next, next.colour == colour, next.placement.voxelToWorld == voxelToWorld,
+              (next.placement.width, next.placement.height, next.placement.depth) == volume else {
+            texture = nil; brickRanges = nil; uploaded = nil; volumeBytes = 0; volumeResidency = nil; volumeResidentResources = []
+            return false
+        }
+        texture = next.texture; brickRanges = next.brickRanges; uploaded = next.placement; volumeBytes = next.bytes
+        volumeResidency = next.residency; volumeResidentResources = next.residentResources
+        colourVolume = colour
+        return true
+    }
+
+    /// Lets go of the volumes that are not shown.
+    func releaseHeldVolumes() { heldVolumes = [:] }
+
     /// Same refusal as the MPR engine: named dimensions, no silent reduction.
     public func memoryRequirement(width: Int, height: Int, depth: Int) throws -> Int {
         try MPRMetalReslicer.memoryRequirement(device: device, width: width, height: height, depth: depth)
@@ -958,8 +1095,17 @@ public final class VolumeMetalRenderer {
     /// a float is, uploaded as they are.
     public func upload(_ volume: ResliceVolume, colour: Bool = false) throws {
         let traceStart = MetalPerformanceTrace.now()
-        let (texture, bytes) = try MPRMetalReslicer.makeTexture(device: device, volume: volume,
-                                                                pixelFormat: colour ? .rgba8Unorm : .r32Float)
+        let format: MTLPixelFormat = colour ? .rgba8Unorm : .r32Float
+        let texture: MTLTexture, bytes: Int
+        do {
+            (texture, bytes) = try MPRMetalReslicer.makeTexture(device: device, volume: volume, pixelFormat: format)
+        } catch {
+            // The volume shown goes before those that are not.
+            guard !heldVolumes.isEmpty else { throw error }
+            releaseHeldVolumes()
+            (texture, bytes) = try MPRMetalReslicer.makeTexture(device: device, volume: volume, pixelFormat: format)
+        }
+        volumeUploads += 1
         colourVolume = colour
         let grid = SIMD3((volume.width + 7) / 8, (volume.height + 7) / 8, (volume.depth + 7) / 8)
         guard let ranges = device.makeBuffer(length: grid.x * grid.y * grid.z * 8, options: .storageModePrivate)
@@ -988,7 +1134,7 @@ public final class VolumeMetalRenderer {
                                          gpuEndTime: times.gpuEndTime, failed: false, finishedAt: times.observedAt,
                                          extra: ["bytes": bytes])
             brickRanges = ranges
-            self.texture = texture; uploaded = volume; volumeBytes = bytes
+            self.texture = texture; uploaded = Placement(volume); volumeBytes = bytes
             volumeResidency = residency
             volumeResidentResources = [ObjectIdentifier(texture), ObjectIdentifier(ranges)]
             return
@@ -1006,15 +1152,17 @@ public final class VolumeMetalRenderer {
                                      command: command, finishedAt: completedAt, extra: ["bytes": bytes])
         guard command.status == .completed else { throw command.error ?? ResliceFailure.device("The volume bounds failed.") }
         brickRanges = ranges
-        self.texture = texture; uploaded = volume; volumeBytes = bytes
+        self.texture = texture; uploaded = Placement(volume); volumeBytes = bytes
     }
 
     public func release() {
         texture = nil; uploaded = nil; volumeBytes = 0; volumeResidency = nil; volumeResidentResources = []
+        releaseHeldVolumes()
         outputBuffer = nil; scalarBuffer = nil; geometryDepthBuffer = nil
         brickRanges = nil
         colourTable = nil; opacityTable = nil
         maskVolumes = []; maskPalette = nil; maskParameters = nil
+        visibility = nil; keptVolume = nil; hitImage = nil; hitRegion = nil
     }
 
     // MARK: Mask layers
@@ -1037,10 +1185,40 @@ public final class VolumeMetalRenderer {
     private var maskVolumes: [MaskVolume] = []
     private var maskPalette: (keys: [String], texture: MTLTexture)?
     private var maskParameters: (bytes: Data, buffer: MTLBuffer)?
+    var visibility: VolumeVisibility?
+    private var keptVolume: (selection: VolumeVisibility, texture: MTLTexture)?
+    private var hitImage: MTLTexture?
+    private var hitRegion: (viewport: SIMD2<Int>, origin: SIMD2<Int>, keys: [String])?
+
+    /// Normalized viewport coordinates from the top left. A previous frame
+    /// cannot select a different layer after an edit or a series change.
+    func structureHit(at point: SIMD2<Double>) -> (voxelKey: String, label: Int)? {
+        guard let region = hitRegion, let image = hitImage, point.x >= 0, point.y >= 0,
+              point.x < 1, point.y < 1 else { return nil }
+        let x = Int(point.x * Double(region.viewport.x)) - region.origin.x
+        let y = Int(point.y * Double(region.viewport.y)) - region.origin.y
+        guard x >= 0, y >= 0, x < image.width, y < image.height else { return nil }
+        // Once a click, not once a frame: only a click reads the image.
+        do {
+            try MetalReadback.bringToCPU(image, queue: queue, failure: ResliceFailure.device("Metal could not read the structure hit image."))
+        } catch {
+            NSLog("The structure under the click is not known: %@", String(describing: error))
+            return nil
+        }
+        var hit: UInt32 = 0
+        image.getBytes(&hit, bytesPerRow: 4, from: MTLRegionMake2D(x, y, 1, 1), mipmapLevel: 0)
+        let index = Int(hit >> 16)
+        guard hit != 0, region.keys.indices.contains(index) else { return nil }
+        return (region.keys[index], Int(hit & 65535))
+    }
     /// Label volumes and palettes made so far.
     public private(set) var maskVolumeUploads = 0, maskPaletteUploads = 0
     /// Bytes of the label volumes on the GPU.
     public var maskBytes: Int { maskVolumes.reduce(0) { $0 + $1.bytes } }
+    var interactionBytes: Int {
+        (keptVolume?.selection.bytes.count ?? 0)
+            + (hitImage.map { $0.width * $0.height * 4 } ?? 0)
+    }
 
     // Bound in the places of the layers a render does not draw; never read.
     private lazy var noMaskVolume: MTLTexture? = {
@@ -1070,14 +1248,38 @@ public final class VolumeMetalRenderer {
     /// label volumes, four brick volumes, the palette and the parameters.
     /// Nil keeps the layers of an earlier render; nil and none bind nothing,
     /// and the render runs the kernel that knows no layer.
-    private func maskBindings(_ layers: [VolumeMaskLayer]?) throws
+    private func maskBindings(_ request: VolumeRenderRequest, image: MTLTexture, scattering: Bool) throws
         -> (pipeline: MTLComputePipelineState?, textures: [MTLTexture], parameters: MTLBuffer?, count: Int) {
-        guard let layers else { return (nil, [], nil, 0) }
-        guard !layers.isEmpty else {
+        guard request.mode == .composite, let layers = request.masks else { return (nil, [], nil, 0) }
+        if !scattering { hitRegion = nil }
+        if visibility == nil { keptVolume = nil }
+        guard !layers.isEmpty || visibility != nil else {
             maskVolumes = []; maskPalette = nil; maskParameters = nil
+            hitImage = nil; hitRegion = nil
             return (nil, [], nil, 0)
         }
         guard let noMaskVolume else { throw ResliceFailure.memory("Metal refused the mask bindings.") }
+        if let visibility, keptVolume?.selection !== visibility {
+            let w = image.width, h = image.height, d = image.depth
+            guard visibility.bytes.count == w * h * d else { throw ResliceFailure.geometry("The selection does not match the volume.") }
+            let descriptor = MTLTextureDescriptor()
+            descriptor.textureType = .type3D; descriptor.pixelFormat = .r8Uint
+            descriptor.width = w; descriptor.height = h; descriptor.depth = d
+            descriptor.storageMode = .shared; descriptor.usage = .shaderRead
+            guard let texture = device.makeTexture(descriptor: descriptor) else { throw ResliceFailure.memory("Metal refused the structure selection.") }
+            visibility.bytes.withUnsafeBytes { raw in
+                texture.replace(region: MTLRegionMake3D(0, 0, 0, w, h, d), mipmapLevel: 0, slice: 0,
+                                withBytes: raw.baseAddress!, bytesPerRow: w, bytesPerImage: w * h)
+            }
+            keptVolume = (visibility, texture)
+        }
+        if hitImage == nil || !scattering && (hitImage?.width != request.width || hitImage?.height != request.height) {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Uint, width: request.width,
+                                                                     height: request.height, mipmapped: false)
+            descriptor.storageMode = MetalReadback.storageMode; descriptor.usage = .shaderWrite
+            hitImage = device.makeTexture(descriptor: descriptor)
+        }
+        guard let hitImage else { throw ResliceFailure.memory("Metal refused the structure hit image.") }
         // Layers that left go before the new ones come, so that replacing a
         // layer does not hold both on the GPU.
         maskVolumes.removeAll { kept in !layers.contains { $0.voxelKey == kept.key } }
@@ -1094,7 +1296,7 @@ public final class VolumeMetalRenderer {
         if let kept = maskPalette, kept.keys == keys {
             palette = kept.texture
         } else {
-            var bytes = Data()
+            var bytes = layers.isEmpty ? Data(count: VolumeMaskLayer.paletteWidth * 4) : Data()
             for layer in layers { bytes.append(layer.palette) }
             let width = VolumeMaskLayer.paletteWidth, rows = bytes.count / (width * 4)
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: rows, mipmapped: false)
@@ -1129,8 +1331,11 @@ public final class VolumeMetalRenderer {
             buffer = made
         }
         let none = max(0, VolumeMaskLayer.maximumLayers - volumes.count)
-        return (try maskKernels().render, volumes.map(\.labels) + Array(repeating: noMaskVolume, count: none)
-                    + volumes.map(\.bricks) + Array(repeating: noMaskVolume, count: none) + [palette], buffer, volumes.count)
+        let render = try scattering ? scatteringKernel(masked: true) : maskKernels().render
+        let textures = volumes.map(\.labels) + Array(repeating: noMaskVolume, count: none)
+            + volumes.map(\.bricks) + Array(repeating: noMaskVolume, count: none)
+            + [palette, keptVolume?.texture ?? noMaskVolume, hitImage]
+        return (render, textures, buffer, volumes.count)
     }
 
     /// Uploads a layer's labels and marks the bricks that hold one, before any render reads them.
@@ -1207,7 +1412,7 @@ public final class VolumeMetalRenderer {
     struct Params {
         var worldToVoxel: simd_float4x4, voxelToWorld: simd_float4x4
         var eye: SIMD4<Float>, forward: SIMD4<Float>, right: SIMD4<Float>, up: SIMD4<Float>
-        var clip: SIMD4<Float>, window: SIMD4<Float>, shading: SIMD4<Float>
+        var clip: SIMD4<Float>, window: SIMD4<Float>, shading: SIMD4<Float>, shadow: SIMD4<Float>
         var cropMin: SIMD4<Float>, cropMax: SIMD4<Float>, windowCenter: SIMD4<Float>, background: SIMD4<Float>
         var size: SIMD4<UInt32>
         var viewport: SIMD4<UInt32>
@@ -1276,6 +1481,9 @@ public final class VolumeMetalRenderer {
         }
         func finished(_ output: MTLBuffer, _ scalar: MTLBuffer, milliseconds: Double) -> VolumeRenderResult {
             renderCount &+= 1
+            if cinematicSample == 0, request.mode == .composite, let layers = request.masks, !layers.isEmpty {
+                hitRegion = (request.viewportSize, request.viewportOrigin, layers.map(\.voxelKey))
+            }
             if picture != nil { return VolumeRenderResult(bgra: Data(), scalar: Data(), milliseconds: milliseconds) }
             return VolumeRenderResult(bgra: Data(bytes: output.contents(), count: count * 4), scalar: scalarResult(scalar),
                                       milliseconds: milliseconds)
@@ -1287,7 +1495,8 @@ public final class VolumeMetalRenderer {
         let clut = try colourTexture(for: request.transfer.colour)
         let opacity = try opacityBuffers(for: request.transfer.opacity)
         // A projection draws no masks, and keeps those a composite render of the same view put there.
-        let masks = try maskBindings(request.mode == .composite ? request.masks : nil)
+        let scattering = cinematicSample > 0 && request.mode == .composite && !colourVolume
+        let masks = try maskBindings(request, image: texture, scattering: scattering)
         // A harmless bound buffer when there is no geometry; the shader only
         // reads it when clipping.y is set. Reuse the allocation between frames.
         var depthBuffer = opacity.values
@@ -1311,6 +1520,7 @@ public final class VolumeMetalRenderer {
             clip: SIMD4(range.x, range.y, camera.parallel ? 1 : 0, request.sampleStep),
             window: SIMD4(request.transfer.level, request.transfer.width, Float(request.mode.rawValue), request.shading.enabled ? 1 : 0),
             shading: request.shading.terms,
+            shadow: .zero,
             cropMin: SIMD4(request.crop?.minimum ?? SIMD3(0, 0, 0), request.crop == nil ? 0 : 1),
             cropMax: SIMD4(request.crop?.maximum ?? SIMD3(0, 0, 0), Float(masks.count)),
             windowCenter: SIMD4(camera.windowCenter.x, camera.windowCenter.y, picture == nil ? 0 : 1, 0),
@@ -1321,9 +1531,20 @@ public final class VolumeMetalRenderer {
             planes: (Self.noPlanes, Self.noPlanes, Self.noPlanes, Self.noPlanes),
             clipping: SIMD4(UInt32(request.clippingPlanes.count), request.geometryDepth == nil ? 0 : 1,
                             UInt32(request.transfer.opacity.count - 1), colourVolume ? 1 : 0))
-        let scattering = cinematicSample > 0 && request.mode == .composite && !colourVolume && masks.count == 0
-        let pipeline = scattering ? try scatteringKernel() : self.pipeline
-        if scattering { params.windowCenter.w = Float(cinematicSample) }
+        params.shadow.w = visibility == nil ? 0 : 1
+        let pipeline: MTLComputePipelineState
+        if scattering {
+            params.windowCenter.w = Float(cinematicSample)
+            pipeline = try masks.pipeline ?? scatteringKernel(masked: false)
+        } else if request.shading.enabled, request.shading.shadowStrength > 0, request.mode == .composite,
+                  !colourVolume, masks.count == 0, camera.eyeShear == 0 {
+            // Both settings trace the same 24 mm neighbourhood.
+            let samples: Float = request.shading.interactiveShadows ? 6 : 24
+            params.shadow = SIMD4(request.shading.shadowStrength, samples, 24 / samples, 0)
+            pipeline = try shadowKernel()
+        } else {
+            pipeline = self.pipeline
+        }
         withUnsafeMutableBytes(of: &params.planes) { raw in
             for (index, plane) in request.clippingPlanes.enumerated() { raw.storeBytes(of: plane, toByteOffset: index * 16, as: SIMD4<Float>.self) }
         }
@@ -1348,6 +1569,7 @@ public final class VolumeMetalRenderer {
                     // The job retains these resources until feedback. In particular, the next render
                     // must not write CPU depth bytes into memory the pending job may still read.
                     outputBuffer = nil; scalarBuffer = nil; geometryDepthBuffer = nil
+                    hitImage = nil; hitRegion = nil
                 }
                 throw error
             }
@@ -1397,6 +1619,8 @@ public final class VolumeMetalRenderer {
 /// Objective-C face for the 3D view's host (VRController+VolumeMetal.swift). Vectors travel as number arrays.
 @objc(HorosVolumeRenderer)
 public final class VolumeRendererBridge: NSObject {
+    var shadowStrength: Float = 0
+    var interactiveShadows = false
     private let engine: VolumeMetalRenderer
     var cinematicSample: UInt32 {
         get { engine.cinematicSample }
@@ -1424,7 +1648,12 @@ public final class VolumeRendererBridge: NSObject {
     @objc public var backendName: String { engine.backend.name }
 
     @objc public var isReady: Bool { engine.isReady }
-    @objc public var volumeBytes: Int { engine.volumeBytes }
+    /// Of the volume shown and of those held for other times.
+    @objc public var volumeBytes: Int { engine.volumeBytes + engine.heldBytes }
+    var volumeUploads: Int { engine.volumeUploads }
+    /// What the volumes of one window may take together while some are of times it does not show: a quarter
+    /// of what Metal advises for all.
+    var heldVolumesLimit: Int { Int(engine.device.recommendedMaxWorkingSetSize / 4) }
     @objc public var colourTableUploads: Int { engine.colourTableUploads }
     /// Set for the next renders of the host's: a composite render writes this
     /// texture and hands back no bytes.
@@ -1433,8 +1662,14 @@ public final class VolumeRendererBridge: NSObject {
     /// render draws. Nil draws none and keeps those on the GPU; an empty
     /// list lets them go.
     public var maskLayers: [VolumeMaskLayer]?
+    var visibility: VolumeVisibility? {
+        get { engine.visibility }
+        set { engine.visibility = newValue }
+    }
+    func structureHit(at point: SIMD2<Double>) -> (voxelKey: String, label: Int)? { engine.structureHit(at: point) }
     public var maskVolumeUploads: Int { engine.maskVolumeUploads }
     public var maskBytes: Int { engine.maskBytes }
+    var interactionBytes: Int { engine.interactionBytes }
     public var renderCount: Int { engine.renderCount }
 
     /// What a render into `pictureTarget` did not hand back.
@@ -1451,13 +1686,18 @@ public final class VolumeRendererBridge: NSObject {
         do { try engine.upload(volume) } catch let failure as ResliceFailure { throw failure.nsError }
     }
 
-    /// `transform` is the voxel-to-world affine, 16 numbers row-major, as the
-    /// host's 3D viewer places its volume: cosines × spacing and the DICOM origin.
-    @objc public func uploadVolume(_ voxels: NSData, width: Int, height: Int, depth: Int, transform: [NSNumber]) throws {
+    /// The voxel-to-world affine of 16 numbers row-major, as the host's 3D
+    /// viewer places its volume: cosines × spacing and the DICOM origin.
+    private static func affine(_ transform: [NSNumber]) throws -> simd_float4x4 {
         guard transform.count == 16 else { throw ResliceFailure.geometry("The volume transform needs 16 numbers.").nsError }
         let m = transform.map { $0.floatValue }
-        let affine = simd_float4x4(rows: [SIMD4(m[0], m[1], m[2], m[3]), SIMD4(m[4], m[5], m[6], m[7]),
-                                          SIMD4(m[8], m[9], m[10], m[11]), SIMD4(m[12], m[13], m[14], m[15])])
+        return simd_float4x4(rows: [SIMD4(m[0], m[1], m[2], m[3]), SIMD4(m[4], m[5], m[6], m[7]),
+                                    SIMD4(m[8], m[9], m[10], m[11]), SIMD4(m[12], m[13], m[14], m[15])])
+    }
+
+    /// `transform` is that of `affine(_:)`.
+    @objc public func uploadVolume(_ voxels: NSData, width: Int, height: Int, depth: Int, transform: [NSNumber]) throws {
+        let affine = try Self.affine(transform)
         do {
             let volume = try ResliceVolume(width: width, height: height, depth: depth, voxels: voxels as Data, voxelToWorld: affine)
             try engine.upload(volume)
@@ -1465,17 +1705,26 @@ public final class VolumeRendererBridge: NSObject {
     }
 
     /// An RGB series' ARGB bytes, alpha first, four to a voxel as a float is,
-    /// placed by the same column-major transform.
+    /// placed by the same transform.
     @objc public func uploadColourVolume(_ voxels: NSData, width: Int, height: Int, depth: Int, transform: [NSNumber]) throws {
-        guard transform.count == 16 else { throw ResliceFailure.geometry("The volume transform needs 16 numbers.").nsError }
-        let m = transform.map { $0.floatValue }
-        let affine = simd_float4x4(rows: [SIMD4(m[0], m[1], m[2], m[3]), SIMD4(m[4], m[5], m[6], m[7]),
-                                          SIMD4(m[8], m[9], m[10], m[11]), SIMD4(m[12], m[13], m[14], m[15])])
+        let affine = try Self.affine(transform)
         do {
             let volume = try ResliceVolume(width: width, height: height, depth: depth, voxels: voxels as Data, voxelToWorld: affine)
             try engine.upload(volume, colour: true)
         } catch let failure as ResliceFailure { throw failure.nsError }
     }
+
+    /// Shows the volume of `source` if the GPU still holds it from when its
+    /// time was shown, and holds that of `former`, shown until now, while all
+    /// fit in `limit` bytes. False when it has to be uploaded.
+    func showHeldVolume(of source: NSData, leaving former: NSData?, width: Int, height: Int, depth: Int, transform: [NSNumber],
+                        colour: Bool, limit: Int) throws -> Bool {
+        engine.changeVolume(from: former, to: source, volume: (width, height, depth), voxelToWorld: try Self.affine(transform),
+                            colour: colour, limit: limit)
+    }
+
+    /// The voxels of the volumes held for other times may be others by now.
+    func releaseHeldVolumes() { engine.releaseHeldVolumes() }
 
     /// The picture VTK's ray caster makes of a projection, from the
     /// reduced scalars: `VTKKWRCHelper_LookupColorMax` writes the colour of the
@@ -1631,7 +1880,8 @@ public final class VolumeRendererBridge: NSObject {
             // Five numbers are the material, lit by VTK's own headlight; seven
             // add the renderer's lights, intensity × ambient colour and intensity.
             let volumeShading = VolumeShading(enabled: s[0] != 0, ambient: s[1], diffuse: s[2], specular: s[3], specularPower: s[4],
-                                              lightAmbient: s.count > 6 ? s[5] : 0, lightIntensity: s.count > 6 ? s[6] : 1)
+                                              lightAmbient: s.count > 6 ? s[5] : 0, lightIntensity: s.count > 6 ? s[6] : 1,
+                                              shadowStrength: shadowStrength, interactiveShadows: interactiveShadows)
             let cropBox: (minimum: SIMD3<Float>, maximum: SIMD3<Float>)? = crop.isEmpty ? nil :
                 (SIMD3(crop[0].floatValue, crop[1].floatValue, crop[2].floatValue), SIMD3(crop[3].floatValue, crop[4].floatValue, crop[5].floatValue))
             let request = try VolumeRenderRequest(camera: volumeCamera, transfer: transfer, mode: renderingMode, shading: volumeShading,

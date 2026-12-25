@@ -62,17 +62,52 @@ import Testing
         #expect(Declaration(info: ["MenuTitles": 7]).menuTitles == nil)
     }
 
+    @Test func mixedMenuEntries() {
+        let mixed: [Any] = [["title": "Start", "symbolName": "star"], "(-", "One", "-", ["title": "End"],
+                            ["unknown": "Ignored"], 3, ["title": " "]]
+        let declaration = Declaration(info: ["MenuTitles": mixed, "ToolbarNames": ["Start", "Run", "-", "(-"]])
+        #expect(declaration.menuTitles == ["Start", "(-", "One", "(-", "End"])
+        #expect(declaration.registration(answersFilterImage: true) == .filter(titles: ["Start", "One", "End", "Run"]))
+        #expect(Declaration(info: ["MenuTitles": ["title": "Single"]]).menuTitles == ["Single"])
+        for separators in [["-"], ["(-"], ["-", "(-"]] {
+            let empty = Declaration(info: ["MenuTitles": separators, "ToolbarNames": ["Tool"]])
+            #expect(empty.menuTitles == nil)
+            #expect(empty.registration(answersFilterImage: true) == .filter(titles: ["Tool"]))
+        }
+    }
+
     @Test func requirementsLoadFirst() {
         func pending(_ name: String, _ requirements: [String] = []) -> Declaration.Pending {
             Declaration.Pending(path: "/p/\(name).horosplugin", name: name, requirements: requirements)
         }
-        let (order, unmet) = Declaration.loadOrder([pending("A", ["C"]), pending("B"), pending("C"), pending("D", ["Missing"])])
+        let (order, unmet, cycles) = Declaration.loadOrder([pending("A", ["C"]), pending("B"), pending("C"), pending("D", ["Missing"])])
         #expect(order.map(\.name) == ["C", "A", "B", "D"])
+        #expect(cycles.isEmpty)
         #expect(unmet.count == 1 && unmet[0].plugin == "D" && unmet[0].requirement == "Missing")
         // A requirement already before its plugin stays where it is.
         #expect(Declaration.loadOrder([pending("C"), pending("A", ["C"])]).order.map(\.name) == ["C", "A"])
         // A chain: each plugin after the one it requires.
         #expect(Declaration.loadOrder([pending("A", ["B"]), pending("B", ["C"]), pending("C")]).order.map(\.name) == ["C", "B", "A"])
+    }
+
+    /// Plugins that require each other load once each, and the caller is told which they are.
+    @Test(.timeLimit(.minutes(1))) func requirementsInACircleEnd() {
+        func order(_ plugins: [(file: String, name: String, requires: [String])]) -> (order: [String], cycles: [[String]]) {
+            let result = Declaration.loadOrder(plugins.map { Declaration.Pending(path: $0.file, name: $0.name, requirements: $0.requires) })
+            #expect(result.unmet.isEmpty)
+            return (result.order.map(\.path), result.cycles.map { $0.map(\.path) })
+        }
+        let two = order([("a", "A", ["B"]), ("x", "X", []), ("b", "B", ["A"])])
+        #expect(two.order == ["b", "a", "x"] && two.cycles == [["a", "b"]])
+        // D is outside the circle, and still loads after what it requires.
+        let three = order([("d", "D", ["A"]), ("a", "A", ["B"]), ("b", "B", ["C"]), ("c", "C", ["A"])])
+        #expect(three.order == ["c", "b", "a", "d"] && three.cycles == [["a", "b", "c"]])
+        // Two packages with one name, which both require.
+        let same = order([("n1", "N", ["N"]), ("n2", "N", ["N"])])
+        #expect(same.order == ["n2", "n1"] && same.cycles == [["n1", "n2"]])
+        // One that requires itself asks for nothing.
+        let itself = order([("n", "N", ["N"])])
+        #expect(itself.order == ["n"] && itself.cycles.isEmpty)
     }
 
     @Test func readsTheBundlesInfoPlist() throws {

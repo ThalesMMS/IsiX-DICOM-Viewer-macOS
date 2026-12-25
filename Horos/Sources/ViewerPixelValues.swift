@@ -10,6 +10,7 @@
 
 import AppKit
 import IsiXImaging
+import IsiXROI
 
 /// Changes the pixels of every image of every time point of a viewer in
 /// memory, then shows them: the pixel rules are IsiXImaging's PixelInversion
@@ -39,6 +40,8 @@ import IsiXImaging
                 PixelInversion.invertGrayscale(buffer, count: count)
             }
         }
+        for pix in images { pix.valuesWereReplaced = true }
+        moveDefaultWindows { PixelInversion.window($1, colour: $0.isRGB) }
         show(window: PixelInversion.window(shown, colour: colour))
     }
 
@@ -53,9 +56,23 @@ import IsiXImaging
         guard let roi = viewer.selectedROI(), ![ToolMode.tText, .tArrow, .tAngle, .tDynAngle].contains(roi.type) else {
             return .failure(.noROI)
         }
-        var mean: Float = 0
-        pix.computeROI(roi, &mean, nil, nil, nil, nil)
-        return .success(Double(mean))
+        return .success(Self.mean(of: roi, in: pix))
+    }
+
+    /// The mean of the pixels that are divided. Where the file maps its
+    /// pixels to real world values, a ROI measures those, in their own unit,
+    /// and the pixels are on the scale of the file's rescale.
+    private static func mean(of roi: ROI, in pix: DCMPix) -> Double {
+        guard pix.quantitativePlane?.isMapped == true else {
+            var mean: Float = 0
+            pix.computeROI(roi, &mean, nil, nil, nil, nil)
+            return Double(mean)
+        }
+        var count = 0
+        let values = pix.getROIValue(&count, roi, nil)
+        defer { free(values) }
+        let samples = ROIPixelSamples(values: values.map { UnsafePointer($0) }, count: count)
+        return Double(ROIPixelStatistics(samples: samples, deviation: false, higherMoments: false).mean)
     }
 
     enum NormalizationProblem: Error {
@@ -114,6 +131,10 @@ import IsiXImaging
         forEachImage { pix, buffer, count in
             if !pix.isRGB { ROIMeanNormalization.scale(buffer, count: count, by: factor) }
         }
+        // A ratio to the ROI's mean, no longer in HU or SUV; those that share a buffer too.
+        for pix in images where !pix.isRGB { pix.calculatedUnit = "" }
+        moveDefaultWindows { $0.isRGB ? $1 : ROIMeanNormalization.window($1, factor: factor) }
+        viewer.setWindowTitle(viewer)
         show(window: ROIMeanNormalization.window(shown, factor: factor))
     }
 
@@ -134,6 +155,10 @@ import IsiXImaging
         alert.informativeText = String(format: NSLocalizedString("Every pixel of the series is divided by the ROI mean, %@, and multiplied by this value:",
                                                                  comment: "Normalize Series by ROI Mean dialog; %@ is the ROI mean"),
                                        formatter.string(from: NSNumber(value: mean)) ?? String(mean))
+        if viewer.horos_imageView?.curDCM?.quantitativePlane?.isMapped == true {
+            alert.informativeText += "\n\n" + NSLocalizedString("The mean is on the scale of the pixels, before the Real World Value Mapping of the file. It can differ from the mean in the label of the ROI.",
+                                                                 comment: "Normalize Series by ROI Mean dialog, for a file with a Real World Value Mapping (DICOM)")
+        }
         alert.addButton(withTitle: NSLocalizedString("Normalize", comment: "Button of the Normalize Series by ROI Mean dialog"))
         alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
         alert.accessoryView = field
@@ -157,6 +182,20 @@ import IsiXImaging
 
     // MARK: Pixels and display
 
+    /// Every image of every time point.
+    private var images: [DCMPix] { (0..<max(viewer.horos_movieCount, 1)).flatMap { viewer.horos_pixArray($0) } }
+
+    /// The window of the file, which Default WL & WW and the resets give, goes
+    /// with the pixels as the one on screen does: that of each image once, of
+    /// two that share a buffer too. An image whose file states none still has
+    /// none, and Revert Series reads those of the files again.
+    private func moveDefaultWindows(_ moved: (DCMPix, PixelWindow) -> PixelWindow) {
+        for pix in images where pix.savedWW != 0 {
+            let window = moved(pix, PixelWindow(level: Double(pix.savedWL), width: Double(pix.savedWW)))
+            (pix.savedWL, pix.savedWW) = (Float(window.level), Float(window.width))
+        }
+    }
+
     /// Runs `body` once on each pixel buffer of every image of every time
     /// point, with its pixel count, under the ROI lock. A buffer that two
     /// images share is changed once. A colour image's buffer holds its ARGB
@@ -165,37 +204,18 @@ import IsiXImaging
         var seen = Set<UInt>()
         viewer.horos_roiLock?.lock()
         defer { viewer.horos_roiLock?.unlock() }
-        for movie in 0..<max(viewer.horos_movieCount, 1) {
-            for pix in viewer.horos_pixArray(movie) {
-                guard let buffer = pix.fImage, pix.pwidth > 0, pix.pheight > 0,
-                      seen.insert(UInt(bitPattern: buffer)).inserted else { continue }
-                body(pix, buffer, Int(pix.pwidth) * Int(pix.pheight))
-            }
+        for pix in images {
+            guard let buffer = pix.fImage, pix.pwidth > 0, pix.pheight > 0,
+                  seen.insert(UInt(bitPattern: buffer)).inserted else { continue }
+            body(pix, buffer, Int(pix.pwidth) * Int(pix.pheight))
         }
     }
 
-    /// After the pixels changed: each image's full range and 8-bit picture
-    /// are computed again, and the series' range; the window level becomes
-    /// `window` on every image; the ROIs are measured again; and the views
-    /// that read the volume (MPR, 3D) are told it changed.
+    /// Shows the changed pixels of every time point, with `window` on every image.
     private func show(window: PixelWindow) {
-        for movie in 0..<max(viewer.horos_movieCount, 1) {
-            let slices = viewer.horos_pixArray(movie)
-            for pix in slices {
-                pix.computePixMinPixMax()
-                pix.kill8bitsImage()
-            }
-            // Zero makes the series' range be found again when it is next read.
-            for pix in slices {
-                pix.minValueOfSeries = 0
-                pix.maxValueOfSeries = 0
-            }
+        ViewerChangedPixels.show(images, in: viewer) {
+            viewer.setWL(Float(window.level), ww: Float(window.width))
+            viewer.needsDisplayUpdate()
         }
-
-        viewer.setWL(Float(window.level), ww: Float(window.width))
-        viewer.needsDisplayUpdate()
-        ViewerROISetPixels.recomputeROIs(in: viewer)
-
-        postViewerNotification(.OsirixUpdateVolumeData, viewer.horos_pixList(at: Int(viewer.horos_curMovieIndex)))
     }
 }

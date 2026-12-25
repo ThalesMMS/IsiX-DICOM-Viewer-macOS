@@ -55,7 +55,7 @@ final class HTTPServerListener: @unchecked Sendable {
     }
 
     private let port: Int
-    private let tls: HTTPServerTLSIdentity?
+    private var tls: HTTPServerTLSIdentity?
     private let childInitializer: @Sendable (Channel) -> EventLoopFuture<Void>
     private let lock = NSLock()
     private var channel: Channel?
@@ -73,6 +73,30 @@ final class HTTPServerListener: @unchecked Sendable {
     /// the one asked for unless that was 0. Waits for the port to open.
     @discardableResult
     func start() throws -> Int {
+        try lock.withLock { try bind(port: port, tls: tls) }
+    }
+
+    /// Network.framework captures the identity at bind time. Only the
+    /// accepting socket is replaced. Existing TLS connections keep their
+    /// negotiated sessions and the previous pair remains available on error.
+    func replaceIdentity(_ replacement: HTTPServerTLSIdentity) throws {
+        try lock.withLock {
+            guard let old = tls, let channel, let port = channel.localAddress?.port else {
+                throw NWError.posix(.ENOTCONN)
+            }
+            try channel.close().wait()
+            self.channel = nil
+            do {
+                _ = try bind(port: port, tls: replacement)
+                tls = replacement
+            } catch {
+                _ = try bind(port: port, tls: old)
+                throw error
+            }
+        }
+    }
+
+    private func bind(port: Int, tls: HTTPServerTLSIdentity?) throws -> Int {
         var bootstrap = NIOTSListenerBootstrap(group: Self.group)
             .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
             .childChannelOption(ChannelOptions.autoRead, value: false)
@@ -81,8 +105,15 @@ final class HTTPServerListener: @unchecked Sendable {
             bootstrap = bootstrap.tlsOptions(tls.listenerOptions())
         }
         do {
-            let channel = try bootstrap.bind(host: "::", port: port).wait()
-            lock.withLock { self.channel = channel }
+            var host = "::"
+            #if DEBUG
+            if Bundle.main.bundleIdentifier?.hasSuffix(".local-development") == true,
+               ProcessInfo.processInfo.environment["ISIX_PORTAL_TEST_DIRECTORY"] != nil {
+                host = "127.0.0.1"
+            }
+            #endif
+            let channel = try bootstrap.bind(host: host, port: port).wait()
+            self.channel = channel
             return channel.localAddress?.port ?? port
         } catch {
             throw BindFailure(errnoCode: Self.errnoCode(of: error), underlying: error)

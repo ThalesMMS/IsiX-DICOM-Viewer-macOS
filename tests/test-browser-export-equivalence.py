@@ -12,12 +12,13 @@ produce:
 * +replaceNotAdmitted:preserveHyphens: on names with punctuation, accents,
   combining marks, wide and non-Latin characters;
 * the patient, study and series folders of a DICOM export, with and without
-  DICOMDIR (ISO 9660 components);
+  DICOMDIR (except that invalid DICOM file IDs now obey the character and
+  length limits);
 * the name of each exported file when the name is taken, and the renames done
   afterwards;
 * where a movie export records its files (+setPath:relativeTo:...);
 * the arguments given to /usr/bin/zip, and when nothing is archived (less
-  the former "-P <password>": the password is now typed on zip's terminal);
+  the former "-P <password>": an encrypted archive is now made without zip);
 * the private SR series an export leaves out.
 
     python3 tests/test-browser-export-equivalence.py [--reference REV]
@@ -299,16 +300,23 @@ for c in cases[3] as! [NSDictionary] {
     }
     records.append("movie \(c["label"]!): " + lines.joined(separator: " "))
 }
+// An encrypted archive is made in the process, without zip: what the former code
+// asked zip for differed from the plain archive only by its -e.
+func asFormerly(_ arguments: [String], encrypted: Bool) -> [String] {
+    encrypted ? Array(arguments[0..<2]) + ["-e"] + arguments[2...] : arguments
+}
 for c in cases[4] as! [NSDictionary] {
     let items = (c["items"] as! [String]).map { root + "/" + $0 }
     let encrypted = ZipCommand.encrypts(c["password"] as? String)
     if let names = ZipCommand.entryNames(items, exists: { FileManager.default.fileExists(atPath: $0) }), !names.isEmpty {
-        let args = ZipCommand.recursiveArguments(encrypted: encrypted, archive: "/archive.zip", names: names)
-        records.append("zip \(c["label"]!): \(args.joined(separator: "|")) in \(((items[0] as NSString).deletingLastPathComponent as NSString).lastPathComponent)")
+        let args = asFormerly(ZipCommand.recursiveArguments(archive: "/archive.zip", names: names), encrypted: encrypted)
+        // The names have "./" in front since: one that starts with a hyphen was an option.
+        let former = args.map { $0.hasPrefix("./") ? String($0.dropFirst(2)) : $0 }
+        records.append("zip \(c["label"]!): \(former.joined(separator: "|")) in \(((items[0] as NSString).deletingLastPathComponent as NSString).lastPathComponent)")
     } else {
         records.append("zip \(c["label"]!): <none> in -")
     }
-    records.append("flat \(c["label"]!): " + ZipCommand.flatArguments(encrypted: encrypted, archive: "/flat.zip", files: c["items"] as! [String]).joined(separator: "|"))
+    records.append("flat \(c["label"]!): " + asFormerly(ZipCommand.flatArguments(archive: "/flat.zip", files: c["items"] as! [String]), encrypted: encrypted).joined(separator: "|"))
 }
 var kept: NSArray = (cases[5] as! [NSDictionary]).map { ["series": $0, "completePath": $0["label"]!] as NSDictionary } as NSArray
 for predicate in ExportSeriesFilter.predicates() { kept = kept.filtered(using: predicate) as NSArray }
@@ -377,7 +385,15 @@ with tempfile.TemporaryDirectory(prefix='horos-browser-export-') as tmp:
     if objc.returncode or swift.returncode:
         sys.exit('FAIL: a driver failed:\n' + objc.stderr[-1500:] + swift.stderr[-1500:])
     a, b = objc.stdout.splitlines(), swift.stdout.splitlines()
-    # The one intended difference: the Objective-C gave zip the password as
+    # DICOM file IDs cannot contain apostrophes or tabs or grow past eight
+    # characters when uppercased. Keep every other spelling in the reference.
+    allowed = {
+        "patient 1 [O'Neill-Smith] -> [O'NEILL]": "patient 1 [O'Neill-Smith] -> [ONEILL]",
+        "patient 1 [ß straße] -> [SS_STRASSE]": "patient 1 [ß straße] -> [SS_STRAS]",
+        "patient 1 [tab\there] -> [TAB\tHERE]": "patient 1 [tab\there] -> [TABHERE]",
+    }
+    a = [allowed.get(line, line) for line in a]
+    # The Objective-C gave zip the password as
     # "-P <password>", which ps shows to every process; the module asks for
     # -e only and the password is typed on zip's terminal. The reference's
     # -P and password go before comparing, and no password may be left.

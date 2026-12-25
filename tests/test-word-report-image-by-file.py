@@ -53,6 +53,9 @@ and its output are named after a folder made for that one report, the merged
 document - which has no file before it is saved - is taken only if its name was
 not open before, and the saved output is closed by its full path. Those are
 checked by test-word-report-merge-script.py.
+
+A .doc or a .docx that Word has open is refused before it is copied: its file
+would be replaced under the document Word keeps.
 """
 from pathlib import Path
 import struct
@@ -83,6 +86,13 @@ for needle, reason in (('posix full name of candidate', 'the document is not tol
                        ('with timeout of 60 seconds', 'drawing waits on the main thread for more than a minute')):
     if needle not in by_file:
         failures.append(reason)
+
+# The application's entry asks Word before anything is copied, whatever the kind of Word report.
+entry = (root / 'Horos/Sources/WordDocumentFigures.swift').read_text()
+entry = entry[entry.index('public static func insert(reportPath: String, sources: [String]) -> Bool {'):]
+asked, copied = entry.find('case .word:\n'), entry.find('return insert(reportPath: reportPath')
+if not 0 <= asked < entry.find('guard isClosedInWord(reportPath,') < copied or 'docx' in entry[:copied]:
+    failures.append('a Word report that is open in Word is not refused before it is copied, a .doc as a .docx')
 
 program = r'''
 import Foundation
@@ -265,6 +275,26 @@ check(ReportImageInsertion.wordFiles(in: NSAppleEventDescriptor(typeCode: 0x6D73
       && ReportImageInsertion.wordFiles(in: list([text("/a.doc"), text("b.doc")])) == ["/a.doc", "b.doc"], "the files of an answer are not read as they are")
 print("PASS: the figures go into the document whose file is the copy, in any order and spelling, never into a namesake, and nothing of the insertion is left open")
 
+// A report Word has open is for the user to close, whichever of the two kinds it is; a namesake is not it.
+for name in ["Synthetic study.doc", "Synthetic study.docx"] {
+    let report = file(name, in: "REPORTS"), namesake = real(file(name, in: "Documents"))
+    func isClosed(_ files: [String], running: Bool = true, deaf: Bool = false) -> (Bool, Word) {
+        ReportImageInsertion.lastError = nil
+        let word = Word(files.map { Word.Document(name: name, file: $0) })
+        word.deaf = deaf
+        return (ReportImageInsertion.isClosedInWord(report, wordIsRunning: running, send: word.send), word)
+    }
+    for spelling in [report, real(report)] {
+        let (closed, word) = isClosed([namesake, spelling])
+        check(!closed && word.documents.allSatisfy { $0.isOpen && $0.saved == 0 } && word.sent == 1, "\(name), open in Word as \(spelling), was let go of")
+        check(ReportImageInsertion.lastErrorMessage().hasPrefix("The report is open in Microsoft Word."), "the refusal says: \(ReportImageInsertion.lastErrorMessage())")
+    }
+    check(isClosed([namesake, name]).0, "a namesake of \(name) was taken for it")
+    check(isClosed([real(report)], running: false).1.sent == 0, "a Word that is not running was asked")
+    check(!isClosed([], deaf: true).0, "a Word that does not answer was taken for one with nothing open")
+}
+print("PASS: a .doc or a .docx open in Word is refused, and a namesake of it is not")
+
 // The script names the two documents by the paths Word gave, and compares them exactly.
 let script = ReportImageInsertion.wordScript(documentAt: "/private/var/it's \"here\"/Horos-inserted-report.doc",
                                              figuresAt: "/private/var/it's \"here\"/Horos-inserted-figures.docx", count: 2)
@@ -446,6 +476,11 @@ file = opened(doc)
 holds = held(file)
 check(holds?.readOnly == false && holds?.pictures == ["255x255", "340x170"] && holds?.text == reportText + "/\r/\r",
       "Word opens the .doc to be changed: its text, then two figures at their sizes, a paragraph each, and nothing after: \(String(describing: holds))")
+// Open in Word, it is refused as a .docx is.
+let docBefore = bytes(doc)
+(done, seconds) = timed { ReportImageInsertion.insert(reportPath: doc, sources: [first]) }
+check(!done && ReportImageInsertion.lastErrorMessage().contains("open in Microsoft Word") && bytes(doc) == docBefore,
+      String(format: "a .doc that Word has open is refused in %.1f s and left as it was: %@", seconds, ReportImageInsertion.lastErrorMessage()))
 close([file])
 // Once more: the third figure goes after the two.
 (done, seconds) = timed { ReportImageInsertion.insert(reportPath: doc, sources: [second]) }
@@ -485,7 +520,7 @@ if live:
     with tempfile.TemporaryDirectory(prefix='horos-word-live-') as directory:
         work = Path(directory).resolve()
         (work / 'main.swift').write_text(LIVE)
-        (work / 'bridge.h').write_text('#include "%s"\n#include "%s"\n' % (
+        (work / 'bridge.h').write_text('#import "%s"\n#include "%s"\n#include "%s"\n' % (root / 'Horos/Sources/HorosReportFileReplacement.h',
             root / 'Horos/Sources/ThirdParty/Libarchive/archive.h', root / 'Horos/Sources/ThirdParty/Libarchive/archive_entry.h'))
         built = subprocess.run(['xcrun', 'swiftc', '-import-objc-header', str(work / 'bridge.h'),
                                 *(str(root / 'Horos/Sources' / name) for name in (
@@ -518,7 +553,7 @@ if live:
 with tempfile.TemporaryDirectory(prefix='horos-word-by-file-') as directory:
     work = Path(directory)
     (work / 'main.swift').write_text(program)
-    built = subprocess.run(['xcrun', 'swiftc',
+    built = subprocess.run(['xcrun', 'swiftc', '-import-objc-header', str(root / 'Horos/Sources/HorosReportFileReplacement.h'),
                             str(root / 'Horos/Sources/ReportImagePlacement.swift'),
                             str(root / 'Horos/Sources/PagesApplication.swift'),
                             str(root / 'Horos/Sources/PagesDocumentFill.swift'),

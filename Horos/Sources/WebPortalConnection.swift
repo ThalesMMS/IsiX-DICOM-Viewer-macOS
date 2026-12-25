@@ -41,6 +41,8 @@ import CFNetwork
 import CoreData
 import Foundation
 import IsiXPreferences
+import IsiXKeychain
+import OSLog
 import Synchronization
 import IsiXHTTPServer
 import IsiXDICOMFile
@@ -113,13 +115,6 @@ private func messageLength(_ object: Any?) -> Int {
     return 0
 }
 
-/// -uppercaseString of a parameter value.
-private func messageUppercaseString(_ object: Any) -> String? {
-    if let string = object as? NSString { return string.uppercased }
-    (object as AnyObject as? NSObject)?.doesNotRecognizeSelector(#selector(getter: NSString.uppercased))
-    return nil
-}
-
 /// One query/form name or value; delimiters and literal '+' are encoded.
 private func messagePercentEscaped(_ object: Any) -> String {
     if let string = object as? NSString {
@@ -170,14 +165,17 @@ func raiseInvalidArgument(_ reason: String, name: NSExceptionName = .invalidArgu
 @objc(WebPortalConnection)
 public final class WebPortalConnection: HTTPConnection {
     private let sendLock = NSLock()
+    let templateLock = NSRecursiveLock()
     private var sessionValue: WebPortalSession?
 
     // POST / PUT support
-    private var dataStartIndex: Int32 = 0
     private var multipartData: NSMutableArray?
-    private var postHeaderOK = false
     private var postBoundary: NSData?
     private var POSTfilename: String?
+    private var uploadFile: PortalUploadFile?
+    /// The status that answers a body of which the rest is not read.
+    private var bodyRefusal: Int?
+    private var receivedPiece = false
 
     private var independentDicomDatabaseValue: DicomDatabase?
     private var independentDicomDatabaseThread: Thread?
@@ -192,13 +190,10 @@ public final class WebPortalConnection: HTTPConnection {
     /// The other local databases the federated search includes, one
     /// private-queue database each for this connection, keyed by path.
     private func connectionFederatedDatabases() -> [String: DicomDatabase] {
-        let localPaths = PreferencesSource.process.preferences[DatabasePreferences.localDatabaseSources]?.propertyList.object as? [[String: Any]]
-        let included = FederatedSearch.includedPaths(fromLocalDatabasePaths: localPaths,
-                                                     defaultPath: DicomDatabase.default()?.baseDirPath,
-                                                     defaultIncluded: FederatedSearch.isDefaultDatabaseIncluded)
         var databases: [String: DicomDatabase] = [:]
-        for path in included where !FederatedSearch.pathsEqual(path, portal?.dicomDatabase?.baseDirPath) {
-            if federatedDatabases[path] == nil,
+        for path in FederatedStudySearch(source: .process).includedPaths() where !FederatedSearch.pathsEqual(path, portal?.dicomDatabase?.baseDirPath) {
+            if let held = federatedDatabases[path], WebPortal.isIndexReplaced(under: held) { federatedDatabases[path] = nil }
+            if federatedDatabases[path] == nil, !DatabaseHold.isInUseElsewhere(path),
                let database = DicomDatabase(atPath: path)?.privateQueueIndependentDatabase() as? DicomDatabase {
                 federatedDatabases[path] = database
             }
@@ -289,6 +284,11 @@ public final class WebPortalConnection: HTTPConnection {
         return (CFHTTPMessageCopyRequestURL(request)?.takeRetainedValue() as NSURL?)?.relativeString
     }
 
+    /// The path of the request as the router serves it.
+    private func routedPath() -> String? {
+        HorosWebRequestPath(requestURL()?.components(separatedBy: "?").first)
+    }
+
     @objc public func requestIsIPhone() -> Bool {
         return requestHeader("User-Agent")?.n2Contains("iPhone") ?? false
     }
@@ -347,7 +347,8 @@ public final class WebPortalConnection: HTTPConnection {
                 N2LogStackTraceMessage("***************** [NSThread currentThread] != _independentDicomDatabaseThread")
             }
 
-            return database
+            // Not replaced here: the request is inside the queue of this one.
+            return WebPortal.isIndexReplaced(under: database) ? nil : database
         }
 
         NotificationCenter.default.removeObserver(self, name: .NSManagedObjectContextDidSave, object: nil)
@@ -385,6 +386,8 @@ public final class WebPortalConnection: HTTPConnection {
             body()
             return
         }
+        // A connection outlives its requests, and maybe a rebuild: the next one has the index in place, or none yet.
+        if let held = independentDicomDatabaseValue, WebPortal.isIndexReplaced(under: held) { independentDicomDatabaseValue = nil }
         let dicom = independentDicomDatabase
         let web = independentWebDatabase
         let federated = connectionFederatedDatabases()
@@ -394,7 +397,7 @@ public final class WebPortalConnection: HTTPConnection {
         let previous = keys.map { dictionary[$0] }
         dictionary[keys[0]] = dicom
         dictionary[keys[1]] = web
-        dictionary[keys[2]] = federated as NSDictionary
+        dictionary[keys[2]] = federated
         defer {
             for (key, value) in zip(keys, previous) { dictionary[key] = value }
         }
@@ -509,17 +512,15 @@ public final class WebPortalConnection: HTTPConnection {
     }
 
     public override func isPasswordProtected(_ path: String!) -> Bool {
-        let p = path as NSString?
-        if p?.hasPrefix("/wado") == true
-            || p?.hasPrefix("/images/") == true
-            || p?.isEqual(to: "/") == true
-            || p?.hasSuffix(".js") == true
-            || p?.hasSuffix(".css") == true
-            || p?.hasPrefix("/password_forgotten") == true
-            || p?.hasPrefix("/index") == true
-            || p?.hasPrefix("/weasis/") == true
-            || p?.isEqual(to: "/favicon.ico") == true
-            || p?.isEqual(to: "/testdbalive") == true {
+        if requiresSecondFactor {
+            // Only the exact assets used by the login form are public. In
+            // particular a plugin, WADO or a URL suffix is no exemption.
+            return !["/sha1-min.js", "/functions.js", "/style.css", "/style+iOS.css", "/slider/slider.css"].contains(path ?? "")
+        }
+        // It has no accounts; what it does not serve, it does not have.
+        if portal?.isWADOOnly == true { return false }
+        // The path the router serves, not the query the engine gives with it.
+        if let page = HorosWebRequestPath(path?.components(separatedBy: "?").first), PortalPublicPaths.contains(page) {
             return false
         }
 
@@ -635,23 +636,43 @@ public final class WebPortalConnection: HTTPConnection {
     /// engine reads it as the HTTPDataResponse it is.
     public override func httpResponse(forMethod method: String!, uri path: String!) -> (any NSObjectProtocol & HTTPResponse)! {
         let url = requestURL()
+        // Before the plugins are asked for a page too.
+        if portal?.isWADOOnly == true, let refusal = PortalWADOOnlyRules.refusal(path: routedPath()) {
+            response?.setStatusCode(Int32(refusal))
+            return nil
+        }
         let urlComponents = url.flatMap { URLComponents(string: $0) }
 
         // Keep the encoded query; ExtractParams owns the single form decode.
         // A '?' inside a value is part of the query, not another URL boundary.
         self.GETParams = urlComponents?.percentEncodedQuery
 
+        // Keep reset codes and new passwords out of templates and plugins.
+        if HorosWebRequestPath(url?.components(separatedBy: "?").first) == "/password_reset" {
+            guard !requiresSecondFactor, portal?.passwordRestoreAllowed == true else {
+                response?.setStatusCode(404)
+                return nil
+            }
+            let form = (multipartData?.lastObject as? Data).flatMap { String(data: $0, encoding: .utf8) }
+            passwordResetPage(method: method, fields: Self.ExtractParams(method == "POST" ? form : GETParams) as? [AnyHashable: Any] ?? [:])
+            return response
+        }
+
         let params = NSMutableDictionary()
         // GET params
         // -addEntriesFromDictionary: of the dictionary itself, so the entries go in
         // in the same order, and the parameters enumerate in the same order.
         WebPortalConnection.ExtractParams(self.GETParams).map { params.addEntries(from: $0 as? [AnyHashable: Any] ?? [:]) }
+        let queryNames = Set(params.allKeys.compactMap { $0 as? String })
+        var form: [AnyHashable: Any] = [:]
         // POST params
         if (method as NSString?)?.isEqual(to: "POST") == true, multipartData?.count == 1 {
             let data = multipartData?.lastObject as? NSData
             let POSTParams = data.flatMap { NSString(bytes: $0.bytes, length: $0.length, encoding: String.Encoding.utf8.rawValue) }
-            WebPortalConnection.ExtractParams(POSTParams as String?).map { params.addEntries(from: $0 as? [AnyHashable: Any] ?? [:]) }
+            form = WebPortalConnection.ExtractParams(POSTParams as String?) as? [AnyHashable: Any] ?? [:]
+            params.addEntries(from: form)
         }
+        params.removeObject(forKey: "formToken")
         self.parameters = params
         if let parameters = parameters {
             response?.tokens.setObject(parameters, forKey: "Request" as NSString)
@@ -665,6 +686,14 @@ public final class WebPortalConnection: HTTPConnection {
         }
 
         self.requestedPath = requestedPath
+
+        if let refusal = PortalFormRules.refusal(path: requestedPath, method: method, query: queryNames,
+                                                  form: Set(form.keys.compactMap { $0 as? String }),
+                                                  submitted: form["formToken"] as? String, expected: sessionValue?.formToken) {
+            response?.setStatusCode(Int32(refusal))
+            if refusal == 403 { response?.data = Data(PortalFormRules.staleFormExplanation.utf8) }
+            return nil
+        }
 
         // The path as it is now: a plugin or a page may change it.
         func currentPath() -> NSString? {
@@ -835,7 +864,7 @@ public final class WebPortalConnection: HTTPConnection {
         } else if equals("/admin/") || equals("/admin/index") {
             try adminIndexPage()
         } else if equals("/admin/user") {
-            try adminUserPage()
+            processAdminUserHtml()
         } else if equals("/quitOsiriX") && (user?.isAdmin?.boolValue ?? false) {
             // The orderly quit, from the main run loop: exit() on this thread
             // would destroy the static objects of the DICOM library while the
@@ -879,10 +908,47 @@ public final class WebPortalConnection: HTTPConnection {
         return path
     }
 
+    /// Whether whoever sends this request may upload, by the rule the main page
+    /// offers the form with. Without a login required, a request without a
+    /// user may.
+    private func uploadSender() -> PortalUploadSender {
+        if requiresSecondFactor && server?.tlsIdentity == nil { return .unknown }
+        fillSessionAndUserVariables()
+        if isAuthenticated() { return user?.uploadDICOM?.boolValue == true ? .allowed : .forbidden }
+        return requiresSecondFactor || portal?.authenticationRequired ?? false ? .unknown : .allowed
+    }
+
+    /// Reads no more of this body; the request is answered with `status` once
+    /// the body ends.
+    private func refuseRestOfBody(_ status: Int) {
+        resetPOST()
+        bodyRefusal = status
+    }
+
+    /// A body starts: what a former request of this connection left is
+    /// forgotten, and a body the portal will not take is refused unread.
+    public override func prepareForBody(withSize contentLength: UInt64) {
+        resetPOST()
+        bodyRefusal = nil
+        receivedPiece = false
+        if portal?.isWADOOnly == true {
+            engine?.refuseBody(status: PortalWADOOnlyRules.bodyRefusal(path: routedPath()))
+            return
+        }
+        var refusal: Int? = 400
+        guardingBody {
+            refusal = PortalBodyRules.refusal(length: contentLength) {
+                var sender = PortalUploadSender.unknown
+                self.withConnectionDatabases { sender = self.uploadSender() }
+                return sender
+            }
+        }
+        if let refusal { engine?.refuseBody(status: refusal) }
+    }
+
     @objc public func resetPOST() {
-        dataStartIndex = 0
+        uploadFile = nil
         multipartData = NSMutableArray()
-        postHeaderOK = false
 
         postBoundary = nil
 
@@ -920,12 +986,24 @@ public final class WebPortalConnection: HTTPConnection {
         return false
     }
 
-    @objc public func closeFileHandleAndClean() {
+    @objc public func closeFileHandleAndClean() { _ = importUpload() }
+
+    /// Imports the file received, or what the archive received holds, and
+    /// removes what was not imported. Says what became of it; nil when its
+    /// sender may not upload any more.
+    private func importUpload() -> PortalUploadOutcome? {
+        var outcome = PortalUploadOutcome()
         var file: String?
         //	NSString *root = [[BrowserController currentBrowser] INCOMINGPATH];
         let filesArray = NSMutableArray()
 
-        (multipartData?.lastObject as? FileHandle)?.closeFile()
+        if requiresSecondFactor {
+            fillSessionAndUserVariables()
+            guard server?.tlsIdentity != nil, isAuthenticated(), user?.uploadDICOM?.boolValue == true else {
+                if let name = POSTfilename { try? FileManager.default.removeItem(atPath: name) }
+                return nil
+            }
+        }
 
         // A folder of this upload's own, in the user's temporary folder: the former
         // /tmp/osirixUnzippedFolder was shared by every upload and could be put in
@@ -938,10 +1016,18 @@ public final class WebPortalConnection: HTTPConnection {
             if let name = POSTfilename {
                 let share = ArchiveExpansionShare(account: ArchiveExpansionAccount(budget: .uploaded))
                 do {
-                    if case .failure(let refusal) = try ProtectedZipArchiver.extract(name, to: unzipFolder, password: nil, in: nil, share: share, continuing: { true }) {
+                    switch try ProtectedZipArchiver.extract(name, to: unzipFolder, password: nil, in: nil, share: share, continuing: { true }) {
+                    case .failure(let refusal):
+                        outcome.obstacle = .tooLarge
                         NSLog("***** the uploaded archive was not expanded: it %@", refusal.logText)
+                    case .success(let status) where status != 0 && status != 1: // 1: warnings, with everything expanded
+                        outcome.obstacle = ArchivePasswordRule.needsPassword(afterStatus: status) ? .password : .unreadable
+                        NSLog("***** the uploaded archive was not wholly expanded: unzip ended with %d", status)
+                    case .success:
+                        break
                     }
                 } catch {
+                    outcome.obstacle = .unreadable
                     NSLog("***** unzipFile exception: %@", error as NSError)
                 }
             }
@@ -989,9 +1075,11 @@ public final class WebPortalConnection: HTTPConnection {
                 guard let file, (try? FileManager.default.moveItem(atPath: oFile, toPath: file)) != nil else {
                     NSLog("****** the upload %@ could not be moved into the database folder and stays there", oFile)
                     uploadIsTheOnlyCopy = true
+                    outcome.notStored += 1
                     continue
                 }
 
+                outcome.imported += 1
                 addObject(file, to: filesAccumulator)
 
                 let studyInstanceUID = f.element(forKey: "studyID") as? String, patientUID = f.element(forKey: "patientUID") as? String
@@ -1024,6 +1112,8 @@ public final class WebPortalConnection: HTTPConnection {
                         NSLog("****** studyInstanceUID && patientUID == nil upload POST")
                     }
                 }
+            } else {
+                outcome.ignored += 1
             }
         }
 
@@ -1041,6 +1131,7 @@ public final class WebPortalConnection: HTTPConnection {
         multipartData = nil
         postBoundary = nil
         POSTfilename = nil
+        return outcome
     }
 
     /// -compare:options: of the patient UIDs: a message to nil answers
@@ -1097,223 +1188,327 @@ public final class WebPortalConnection: HTTPConnection {
                         raiseInvalidArgument("+entityForName: nil is not a legal NSManagedObjectContext parameter searching for entity name 'Study'",
                                              name: .internalInconsistencyException)
                     }
-                    let studyLink = NSEntityDescription.insertNewObject(forEntityName: "Study", into: context)
+                    let isAdded = context.savePortalChange(to: [user]) {
+                        let studyLink = NSEntityDescription.insertNewObject(forEntityName: "Study", into: context)
 
-                    studyLink.setValue((studyUID as? NSObject)?.copy(), forKey: "studyInstanceUID")
-                    studyLink.setValue((studyPatientUID as? NSObject)?.copy(), forKey: "patientUID")
-                    studyLink.setValue(Date(timeIntervalSinceReferenceDate: PreferencesSource.process.preferences[WebPortalPreferences.lastNotificationsDate]), forKey: "dateAdded")
+                        studyLink.setValue((studyUID as? NSObject)?.copy(), forKey: "studyInstanceUID")
+                        studyLink.setValue((studyPatientUID as? NSObject)?.copy(), forKey: "patientUID")
+                        studyLink.setValue(Date(timeIntervalSinceReferenceDate: PreferencesSource.process.preferences[WebPortalPreferences.lastNotificationsDate]), forKey: "dateAdded")
 
-                    studyLink.setValue(user, forKey: "user")
-
-                    do {
-                        try HorosObjCException.perform {
-                            try? self.user.managedObjectContext?.save()
-                        }
-                    } catch {
-                        NSLog("*********** [user.managedObjectContext save:NULL]")
+                        studyLink.setValue(user, forKey: "user")
                     }
 
                     studiesArrayStudyInstanceUID = ((user?.studies as NSSet?)?.allObjects as NSArray?)?.value(forKey: "studyInstanceUID") as? NSArray
                     studiesArrayPatientUID = ((user?.studies as NSSet?)?.allObjects as NSArray?)?.value(forKey: "patientUID") as? NSArray
 
-                    portal?.updateLogEntry(forStudy: study, withMessage: "Add Study to User", forUser: user?.name, ip: nil)
+                    if isAdded { portal?.updateLogEntry(forStudy: study, withMessage: "Add Study to User", forUser: user?.name, ip: nil) }
                 }
             }
         }
 
-        if user?.name != nil && PreferencesSource.process.preferences[NetworkPreferences.webServerTagUploadedStudiesWithUsername] {
-            for case let study as NSManagedObject in studies ?? [] {
-                var comment = study.value(forKey: "comment") as? String
+        markUploaded((studies ?? []).compactMap { $0 as? NSManagedObject })
+    }
 
-                if comment == nil {
-                    comment = String()
-                }
-
-                comment = comment! + NSLocalizedString("Uploaded by ", comment: "")
-                comment = comment! + user.name
-
+    /// Says in the comment of the studies just received who sent them, when the
+    /// preference asks for it.
+    private func markUploaded(_ studies: [NSObject]) {
+        guard let name = user?.name, PreferencesSource.process.preferences[NetworkPreferences.webServerTagUploadedStudiesWithUsername] else { return }
+        for study in studies {
+            if let comment = PortalUploadMark.comment(study.value(forKey: "comment") as? String, adding: NSLocalizedString("Uploaded by ", comment: ""), of: name) {
                 study.setValue(comment, forKey: "comment")
             }
         }
     }
 
+    public override func processDataChunk(_ postDataChunk: Data!) {
+        guardingBody { self.processDataChunkUnguarded(postDataChunk) }
+    }
+
     // A request body the portal cannot parse must not end the connection thread:
     // only four serve the portal, so four such requests would stop it.
-    public override func processDataChunk(_ postDataChunk: Data!) {
+    private func guardingBody(_ step: () -> Void) {
         do {
-            try HorosObjCException.perform {
-                self.processDataChunkUnguarded(postDataChunk)
-            }
+            try HorosObjCException.perform { step() }
         } catch {
             if let exception = caughtException(error) {
                 _N2LogExceptionImpl(exception, false, "-[WebPortalConnection processDataChunk:]")
             }
             resetPOST()
+            bodyRefusal = 400
         }
     }
 
     private func processDataChunkUnguarded(_ postDataChunk: Data!) {
-        // Override me to do something useful with a POST.
-        // If the post is small, such as a simple form, you may want to simply append the data to the request.
-        // If the post is big, such as a file upload, you may want to store the file to disk.
-        //
-        // Remember: In order to support LARGE POST uploads, the data is read in chunks.
-        // This prevents a 50 MB upload from being stored in RAM.
-        // The size of the chunks are limited by the POST_CHUNKSIZE definition.
-        // Therefore, this method may be called multiple times for the same POST request.
-
-        //NSLog(@"processPostDataChunk");
-
-        let chunk = postDataChunk as NSData?
-        let chunkLength = UInt(chunk?.length ?? 0)
-
-        if !postHeaderOK {
-            if multipartData == nil {
-                resetPOST()
+        guard bodyRefusal == nil, let chunk = postDataChunk else { return }
+        do {
+            if let uploadFile {
+                try uploadFile.append(chunk)
+                return
             }
+            guard !receivedPiece else { refuseRestOfBody(413); return }
+            receivedPiece = true
 
-            var startedUpload = false
-            var separatorBytes: UInt16 = 0x0A0D
-            let separatorData = NSData(bytes: &separatorBytes, length: 2)
-
-            let l = Int32(truncatingIfNeeded: separatorData.length)
-
-            // Signed: a body shorter than the separator (0 or 1 byte) used to wrap
-            // the unsigned difference around and read past the chunk.
-            var i: Int32 = 0
-            while Int(i) < Int(chunkLength) - Int(l) {
-                defer { i = i &+ 1 }
-                let searchRange = NSRange(location: Int(i), length: Int(l))
-
-                // If MacOS 10.6 : we should use - (NSRange)rangeOfData:(NSData *)dataToFind options:(NSDataSearchOptions)mask range:(NSRange)searchRange
-
-                if chunk?.subdata(with: searchRange) == separatorData as Data {
-                    let newDataRange = NSRange(location: Int(dataStartIndex), length: Int(bitPattern: UInt(bitPattern: Int(i &- dataStartIndex))))
-                    if i >= dataStartIndex {
-                        dataStartIndex = i &+ l
-                        i = i &+ (l &- 1)
-                        let newData = chunk?.subdata(with: newDataRange)
-
-                        if let newData = newData, newData.count != 0 {
-                            multipartData?.add(newData as NSData)
-                        } else {
-                            postHeaderOK = true
-
-                            let info = multipartData?.object(at: 1) as? NSData
-                            let postInfo = info.flatMap { NSString(bytes: $0.bytes, length: $0.length, encoding: String.Encoding.utf8.rawValue) }
-
-                            postBoundary = (multipartData?.object(at: 0) as? NSData)?.copy() as? NSData
-                            startedUpload = true
-
-                            do {
-                                try HorosObjCException.perform {
-                                    self.createUploadFile(postInfo: postInfo, chunk: chunk, chunkLength: chunkLength)
-                                }
-                            } catch {
-                                NSLog("******* POST processDataChunk : %@", caughtException(error) ?? (error as NSError))
-                            }
-
-                            break
-                        }
-                    }
-                }
+            // The engine hands a complete form to us in one piece. Forms do
+            // not carry a multipart header, even when thousands of studies
+            // were selected on the administration page.
+            let type = requestHeader("Content-Type")?.lowercased ?? ""
+            guard type.hasPrefix("multipart/form-data") else {
+                guard chunk.count <= HTTPServerLimits.portalFormBody else { refuseRestOfBody(413); return }
+                multipartData = NSMutableArray(object: chunk as NSData)
+                return
             }
-
-            // For other POST, like account update. Not for an upload that began in
-            // this chunk: replacing the list dropped its file handle.
-
-            if chunkLength < 4096 && !startedUpload {
-                multipartData = NSMutableArray()
-                multipartData?.add(chunk as Any)
+            let separator = Data([13, 10, 13, 10])
+            guard let headerEnd = chunk.range(of: separator),
+                  let header = String(data: chunk[..<headerEnd.lowerBound], encoding: .utf8) else {
+                throw PortalUploadFile.Failure.malformed
             }
-        } else {
-            var fileDataRange = NSRange(location: 0, length: Int(chunkLength))
-
-            let eof = checkEOF(chunk, range: &fileDataRange)
-
-            do {
-                try HorosObjCException.perform {
-                    if let handle = self.multipartData?.lastObject as? FileHandle {
-                        if let chunk = chunk {
-                            handle.write(chunk.subdata(with: fileDataRange))
-                        }
-                    } else {
-                        NSLog("******* we should not be here - processDataChunk Error")
-                        self.resetPOST()
-                    }
-                }
-            } catch {
-                NSLog("******* writeData processDataChunk exception: %@", caughtException(error) ?? (error as NSError))
-                resetPOST()
+            let lines = header.components(separatedBy: "\r\n")
+            guard let first = lines.first, let disposition = lines.dropFirst().first(where: { $0.lowercased().hasPrefix("content-disposition:") }),
+                  let start = disposition.range(of: "filename=\"", options: .caseInsensitive)?.upperBound,
+                  let end = disposition[start...].firstIndex(of: "\""), end > start else {
+                throw PortalUploadFile.Failure.malformed
             }
+            var refusal: Int? = 401
+            self.withConnectionDatabases { refusal = self.uploadSender().refusal }
+            if let refusal { refuseRestOfBody(refusal); return }
 
-            if eof {
-                closeFileHandleAndClean()
-                resetPOST()
-            }
+            try self.createUploadFile(boundary: Data(first.utf8), name: String(disposition[start..<end]))
+            try uploadFile?.append(chunk[headerEnd.upperBound...])
+        } catch PortalUploadFile.Failure.malformed {
+            refuseRestOfBody(400)
+        } catch {
+            refuseRestOfBody(500)
         }
     }
 
-    /// The @try part of -processDataChunk: once the multipart header is read:
-    /// the upload's file in /tmp.
-    private func createUploadFile(postInfo: NSString?, chunk: NSData?, chunkLength: UInt) {
-        // A message to nil answered a zeroed range.
-        let filenameRange = postInfo?.range(of: "filename") ?? NSRange(location: 0, length: 0)
-        var fileExtension: String?
+    private func createUploadFile(boundary: Data, name: String) throws {
+        uploadFile = try PortalUploadFile(folder: URL(fileURLWithPath: Self.uploadFolder(), isDirectory: true),
+                                          firstLine: boundary, filename: name)
+        postBoundary = boundary as NSData
+    }
 
-        if filenameRange.location != NSNotFound {
-            let filename = postInfo?.substring(from: filenameRange.location + filenameRange.length) as NSString?
-
-            let components = filename?.components(separatedBy: "\"")
-
-            if (components?.count ?? 0) >= 3 {
-                fileExtension = (components![1] as NSString).pathExtension
+    /// What became of the upload the request brought; nil when it brought none
+    /// or it was refused.
+    private func finishUpload() -> PortalUploadOutcome? {
+        guard let uploadFile else { return nil }
+        do {
+            POSTfilename = try uploadFile.finish().path
+            guard let outcome = importUpload() else {
+                refuseRestOfBody(401)
+                return nil
             }
-
-            let root = WebPortalConnection.uploadFolder() as NSString
-
-            var inc: Int32 = 1
-
-            repeat {
-                let path = root.appendingPathComponent(String(format: "WebPortal Upload %d", inc)) as NSString
-                inc += 1
-                // -stringByAppendingPathExtension: raised NSInvalidArgumentException on a nil extension.
-                guard let fileExtension else { raiseInvalidArgument("*** -[NSPathStore2 stringByAppendingPathExtension:]: nil argument") }
-                POSTfilename = path.appendingPathExtension(fileExtension)
-            } while POSTfilename.map { FileManager.default.fileExists(atPath: $0) } ?? false
-
-            var fileDataRange = NSRange(location: Int(dataStartIndex),
-                                        length: Int(bitPattern: chunkLength &- UInt(bitPattern: Int(dataStartIndex))))
-
-            let eof = checkEOF(chunk, range: &fileDataRange)
-
-            let contents = chunk?.subdata(with: fileDataRange)
-            if let name = POSTfilename {
-                FileManager.default.createFile(atPath: name, contents: contents, attributes: nil)
-            }
-            let file = POSTfilename.flatMap { FileHandle(forUpdatingAtPath: $0) }
-
-            if let file = file {
-                _ = try? file.seekToEnd()
-                multipartData?.add(file)
-            } else {
-                NSLog("***** Failed to create file - processDataChunk : %@", POSTfilename ?? "(null)")
-            }
-
-            if eof {
-                // Finished in one short? No multiparts finally...
-                closeFileHandleAndClean()
-                resetPOST()
-            }
+            resetPOST()
+            return outcome
+        } catch PortalUploadFile.Failure.malformed {
+            refuseRestOfBody(400)
+        } catch {
+            refuseRestOfBody(500)
         }
+        return nil
+    }
+
+    /// Answers an upload with what became of it, as text: the page shows it.
+    private func answer(_ upload: PortalUploadOutcome) {
+        let body = Data(upload.message.utf8)
+        engine?.sendErrorResponse(status: upload.status,
+                                  headers: [("Content-Type", "text/plain; charset=utf-8"), ("Content-Length", String(body.count)),
+                                            ("Cache-Control", "no-store")],
+                                  body: body, closeAfter: false)
     }
 
     // MARK: Session, custom authentication
 
+    private var requiresSecondFactor: Bool {
+        PreferencesSource.process.preferences[WebPortalPreferences.requiresSecondFactor]
+    }
+
+    private func passwordResetPage(method: String?, fields: [AnyHashable: Any]) {
+        let response = self.response!
+        response.mimeType = "text/html; charset=utf-8"
+        response.mutableHTTPHeaders["Cache-Control"] = "no-store"
+        response.mutableHTTPHeaders["Referrer-Policy"] = "no-referrer"
+        response.mutableHTTPHeaders["Content-Security-Policy"] = "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+        func page(_ content: String) {
+            response.setDataWith("""
+                <!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+                <title>Reset password</title><main><h1>Reset password</h1>\(content)<p><a href="/">Sign in</a></p></main></html>
+                """)
+        }
+        let unavailable = "<p>This link is invalid or has expired. Request a new link.</p>"
+        guard let links = portal?.passwordResetLinks, let code = fields["code"] as? String,
+              let identity = links.account(for: code) else { page(unavailable); return }
+        // A matching code is a server-generated hexadecimal string.
+        let form = """
+            <form action="/password_reset" method="post">
+            <input name="code" type="hidden" value="\(code)">
+            <p><label>New password <input name="password" type="password" autocomplete="new-password" required></label></p>
+            <p><label>Repeat password <input name="repeat" type="password" autocomplete="new-password" required></label></p>
+            <button type="submit">Save password</button></form>
+            """
+        guard method == "POST" else { page(form); return }
+        guard let db = independentWebDatabase, let context = db.managedObjectContext,
+              let id = context.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: identity.id),
+              let account = (try? context.existingObject(with: id)) as? WebPortalUser else {
+            page(unavailable)
+            return
+        }
+        context.refresh(account, mergeChanges: false)
+        guard let value = fields["password"] as? String, value != HASHPASSWORD, value == fields["repeat"] as? String,
+              !value.isEmpty, value.utf8.count <= 256 else {
+            page("<p>Enter the same new password twice, up to 256 bytes.</p>" + form)
+            return
+        }
+        var password: NSString? = value as NSString
+        do { try account.validatePassword(&password) }
+        catch {
+            page("<p>\((error.localizedDescription as NSString).xmlEscapedString())</p>" + form)
+            return
+        }
+        guard let current = account.resetIdentity, current == identity, links.consume(code, for: current) else {
+            page(unavailable)
+            return
+        }
+        account.password = value
+        account.convertPasswordToHashIfNeeded()
+        guard account.password == HASHPASSWORD, account.passwordHash?.isEmpty == false, db.save() == true else {
+            context.rollback()
+            page("<p>Unable to save your password. Request a new link.</p>")
+            return
+        }
+        portal?.revokeSessions(forAccount: identity.id)
+        portal?.updateLogEntry(forStudy: nil, withMessage: "Password reset completed", forUser: account.name, ip: peerAddress)
+        page("<p>Password updated.</p>")
+    }
+
+    private struct PendingLogin {
+        let id: NSManagedObjectID
+        let ticket: PortalSecondFactor.Ticket
+    }
+
+    private var answeredFactor = false
+
+    private func auditFactor(_ event: String) {
+        Logger(subsystem: "org.isix.WebPortal", category: "Authentication").notice("\(event, privacy: .public)")
+        portal?.updateLogEntry(forStudy: nil, withMessage: event, forUser: nil, ip: peerAddress)
+    }
+
+    /// These pages never go through the regular templates, custom appearance
+    /// or plugins. Neither request parameters nor the setup key are reflected.
+    private func factorPage(_ contents: String, status: Int = 200, cookie: String? = nil) {
+        answeredFactor = true
+        resetPOST()
+        user = nil
+        let body = Data("""
+            <!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+            <title>IsiX · Two-step sign-in</title>
+            <style>body{font:1rem system-ui;margin:10vh auto;max-width:32em;padding:1em;color-scheme:light dark}
+            code{display:block;padding:1em 0;overflow-wrap:anywhere}button,input{font:inherit;padding:.45em;margin:.4em 0}</style>
+            <main><h1>Two-step sign-in</h1>\(contents)</main></html>
+            """.utf8)
+        var headers = [("Content-Type", "text/html; charset=utf-8"), ("Content-Length", String(body.count)),
+                       ("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer"),
+                       ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")]
+        if let cookie { headers.append(("Set-Cookie", "\(SessionCookieName)=\(cookie); Path=/; Secure; HttpOnly; SameSite=Strict")) }
+        if status == 303 { headers.append(("Location", "/main")) }
+        engine?.sendErrorResponse(status: status, headers: headers, body: body, closeAfter: false)
+    }
+
+    private func beginFactor(for account: WebPortalUser, plugin: Bool) {
+        guard !account.objectID.isTemporaryID,
+              let prompt = WebPortalServer.secondFactor.begin(account: account.objectID.uriRepresentation().absoluteString) else {
+            auditFactor("Second factor unavailable or temporarily blocked")
+            factorPage("Sign-in is temporarily unavailable. Try again later.", status: 429)
+            return
+        }
+        auditFactor(plugin ? "Second factor requested after plugin login" : "Second factor requested after local login")
+        showFactor(prompt, for: account.objectID)
+    }
+
+    private func showFactor(_ prompt: PortalSecondFactor.Prompt, for id: NSManagedObjectID) {
+        portal?.retireSession(sessionValue)
+        guard let pending = portal?.newSession() else { factorPage("Sign-in unavailable.", status: 503); return }
+        pending.setObject(PendingLogin(id: id, ticket: prompt.ticket), forKey: "PendingLogin")
+        let instructions = prompt.enrollmentKey.map {
+            "<p>Enter this setup key in your authenticator app (TOTP, SHA-1, 6 digits, 30 seconds).</p><code>\($0)</code>"
+        } ?? "<p>If you lost your device, enter your single-use recovery code to replace it and sign out every session.</p>"
+        factorPage("""
+            \(instructions)<p>Confirm within three minutes.</p>
+            <form action="/second-factor" method="post" autocomplete="off">
+            <input type="hidden" name="nonce" value="\(prompt.ticket.nonce)">
+            <label>Verification code<br><input required autofocus name="verification" maxlength="32" autocomplete="one-time-code"></label>
+            <button type="submit">Verify</button></form><a href="/">Start over</a>
+            """, cookie: pending.sid)
+    }
+
+    private func confirmFactor(_ params: [AnyHashable: Any]) {
+        guard let nonce = params["nonce"] as? String, let code = params["verification"] as? String,
+              let pending = sessionValue?.object(forKey: "PendingLogin") as? PendingLogin,
+              pending.ticket.nonce == nonce,
+              let context = independentWebDatabase?.managedObjectContext,
+              let account = (try? context.existingObject(with: pending.id)) as? WebPortalUser,
+              !account.isDeleted, let name = account.name, !name.isEmpty else {
+            factorPage("Sign in again to continue.", status: 401)
+            return
+        }
+        sessionValue?.setObject(nil, forKey: "PendingLogin")
+        portal?.retireSession(sessionValue)
+        switch WebPortalServer.secondFactor.verify(pending.ticket, nonce: nonce, code: code) {
+        case .verified(let grant, let recovery):
+            guard let verified = portal?.newSession() else { factorPage("Sign-in unavailable.", status: 503); return }
+            verified.setObject(grant, forKey: "SecondFactorGrant")
+            verified.setObject(pending.id, forKey: SessionUserIDKey)
+            verified.setObject(name, forKey: SessionUsernameKey)
+            if let recovery {
+                auditFactor("Second factor enrolled")
+                factorPage("""
+                    <p>Save this single-use recovery code somewhere safe. It will only be shown once.</p>
+                    <code>\(recovery)</code><a href="/main">Continue</a>
+                    """, cookie: verified.sid)
+            } else {
+                auditFactor("Second factor verified")
+                factorPage("", status: 303, cookie: verified.sid)
+            }
+        case .recovered(let prompt):
+            portal?.revokeSessions(forAccount: pending.id.uriRepresentation())
+            auditFactor("Second factor recovery used; previous key and sessions revoked")
+            showFactor(prompt, for: pending.id)
+        case .rejected:
+            auditFactor("Second factor rejected")
+            factorPage("Invalid or expired code. <a href=\"/\">Sign in again</a>.", status: 401)
+        case .throttled:
+            auditFactor("Second factor temporarily blocked")
+            factorPage("Too many attempts. Try again in five minutes.", status: 429)
+        case .unavailable:
+            auditFactor("Second factor storage unavailable")
+            factorPage("Sign-in unavailable.", status: 503)
+        }
+    }
+
+    /// Neither local nor plugin authentication promotes the anonymous cookie
+    /// or any tokens created before sign-in.
+    private func beginAuthenticatedSession(for account: WebPortalUser) {
+        portal?.retireSession(sessionValue)
+        sessionValue = nil
+        user = account
+        // A password just converted to its hash, or an account a plugin just
+        // made: the next request starts from what the file has.
+        if let context = account.managedObjectContext, context.hasChanges, context === independentWebDatabase?.managedObjectContext {
+            try? context.save()
+        }
+        session.setObject(account.objectID, forKey: SessionUserIDKey)
+        session.setObject(account.name, forKey: SessionUsernameKey)
+    }
+
+    /// Shared by every connection, as the attempts come through many.
+    private static let signInLimiter = PortalSignInLimiter()
+
     @objc public func fillSessionAndUserVariables() {
+        // Another connection may have changed the account since the last request
+        // of this one. The main thread's context is the settings window's.
+        if !Thread.isMainThread { independentWebDatabase?.managedObjectContext?.beginPortalRequest() }
+
         let method = request().flatMap { CFHTTPMessageCopyRequestMethod($0)?.takeRetainedValue() } as NSString?
-        let url = requestURL()
-        webPortalConnectionDLog("HTTP %@ %@", method ?? "(null)", url ?? "(null)")
+        webPortalConnectionDLog("HTTP %@", method ?? "(null)")
 
         //	NSDictionary* headers = [(id)CFHTTPMessageCopyAllHeaderFields(request) autorelease];
         //	NSLog(@"HEADERS: %@", headers);
@@ -1330,45 +1525,54 @@ public final class WebPortalConnection: HTTPConnection {
             }
         }
 
-        if method?.isEqual(to: "GET") == true { // GET... check for tokens
+        if !requiresSecondFactor && method?.isEqual(to: "GET") == true { // GET... check for tokens
             let url = requestURL()
             let urlComponenents = (url as NSString?)?.components(separatedBy: "?")
             if let urlComponenents = urlComponenents, urlComponenents.count > 1 {
                 let params = WebPortalConnection.ExtractParams(urlComponenents.last)
                 let username = params?.object(forKey: "username")
                 let token = params?.object(forKey: "token")
-                //            NSString* sha1 = [params objectForKey:@"sha1"];
-
-                let sid = params?.object(forKey: "sid")
-                if let sid = sid {
-                    self.session = sessionForParameter(sid)
-                }
-
+                // Session IDs travel only in cookies. Named links carry a
+                // separate token, including range requests for the same movie.
                 if let username = username, let token = token { // has token, user exists
                     if (url as NSString?)?.hasPrefix("/movie.") == true {
                         self.session = sessionForParameters(username: username, token: token, doConsume: false) //We keep the token valid for video players...iOS uses multiple range GET requests
                     } else {
                         self.session = sessionForParameters(username: username, token: token, doConsume: true)
                     }
-                } else if let token = token {
-                    let temp = sessionForParameter(messageUppercaseString(token) as Any)
-                    if let temp = temp {
-                        self.session = temp
-                    }
                 }
             }
+        }
+
+        // A cookie minted with a second factor cannot become a regular
+        // single-factor link or session when the administrator changes policy.
+        if !requiresSecondFactor && sessionValue?.object(forKey: "SecondFactorGrant") != nil {
+            self.session = nil
         }
 
         if method?.isEqual(to: "POST") == true && multipartData?.count == 1 { // POST auth ?
             let data = multipartData?.lastObject as? NSData
             let paramsString = data.flatMap { NSString(bytes: $0.bytes, length: $0.length, encoding: String.Encoding.utf8.rawValue) }
             let params = WebPortalConnection.ExtractParams(paramsString as String?)
+            if requiresSecondFactor && (requestURL() == "/second-factor" || params?["verification"] != nil) {
+                confirmFactor(params as? [AnyHashable: Any] ?? [:])
+                return
+            }
 
             if params?.object(forKey: "login") != nil {
                 let username = params?.object(forKey: "username")
                 let sha1 = params?.object(forKey: "sha1")
 
-                var authenticatedByPlugin = false
+                // Before any password is looked at, a plugin's included, and
+                // the same whether anyone has that name.
+                let typedName = username as? String ?? "", address = peerAddress ?? ""
+                if Self.signInLimiter.refuses(account: typedName, address: address) {
+                    refuseRestOfBody(429)
+                    response?.setDataWith("<p>Too many failed sign-ins. Try again in 15 minutes.</p>")
+                    return
+                }
+
+                var authenticatedByPlugin = false, refusedByPlugin = false
 
                 if PreferencesSource.process.preferences[NetworkPreferences.allowPluginAuthenticationForWebPortal] { // Authentication through a plugin? For example, add an LDAP plugin...
                     let selector = NSSelectorFromString("authenticateConnection:parameters:")
@@ -1379,17 +1583,16 @@ public final class WebPortalConnection: HTTPConnection {
                             let u = plugin?.perform(selector, with: self, with: params)?.takeUnretainedValue() as? WebPortalUser
 
                             if let u = u {
+                                if requiresSecondFactor { beginFactor(for: u, plugin: true); return }
                                 authenticatedByPlugin = true
 
-                                self.user = u
-
-                                self.session.setObject(self.user.objectID, forKey: SessionUserIDKey)
-                                self.session.setObject(self.user.name, forKey: SessionUsernameKey)
-                                self.session.deleteChallenge()
+                                beginAuthenticatedSession(for: u)
                                 portal?.updateLogEntry(forStudy: nil,
                                                        withMessage: String(format: "Successful login (plugin) for user name: %@", self.user.name ?? "(null)"),
                                                        forUser: nil, ip: peerAddress)
+                                break
                             }
+                            refusedByPlugin = true
                         }
                     }
                 }
@@ -1398,23 +1601,23 @@ public final class WebPortalConnection: HTTPConnection {
                    let username = username as? String, let sha1 = sha1 as? String {
                     let r = NSFetchRequest<NSFetchRequestResult>(entityName: "User")
                     r.predicate = WebPortalUserLookup.predicate(forName: username)
+                    // A reset may have committed on another connection since
+                    // this context last read the account.
+                    r.shouldRefreshRefetchedObjects = true
                     let matches = (try? independentWebDatabase?.managedObjectContext?.fetch(r)) as? [NSManagedObject]
                     self.user = WebPortalUserLookup.user(among: matches ?? [], forName: username) as? WebPortalUser
 
-                    self.user?.convertPasswordToHashIfNeeded()
-
-                    let sha1internal = self.user?.passwordHash as NSString?
-
-                    if (sha1internal?.length ?? 0) > 0,
-                       (sha1 as NSString).compare(sha1internal! as String, options: [.literal, .caseInsensitive]) == .orderedSame {
-                        self.session.setObject(self.user.objectID, forKey: SessionUserIDKey)
-                        self.session.setObject(username, forKey: SessionUsernameKey)
-                        self.session.deleteChallenge()
+                    // As long for a name nobody has as for a wrong password.
+                    if self.user?.hasPassword(withDigest: sha1) ?? PortalPasswordDigest.matches(sha1, stored: nil) {
+                        if requiresSecondFactor { beginFactor(for: self.user, plugin: false); return }
+                        beginAuthenticatedSession(for: self.user)
                         portal?.updateLogEntry(forStudy: nil,
                                                withMessage: String(format: "Successful login for user name: %@", username),
                                                forUser: nil, ip: peerAddress)
                     } else {
-                        Thread.sleep(forTimeInterval: 2) // To avoid brute-force attacks
+                        // Counted, not made to wait: this thread serves the
+                        // connections of other people too.
+                        let isLast = Self.signInLimiter.countFailure(account: typedName, address: address)
 
                         // The digest the browser sends is taken over the name as it was
                         // typed, and the stored one is taken over the name as it is
@@ -1429,16 +1632,33 @@ public final class WebPortalConnection: HTTPConnection {
                             entry = String(format: "Unsuccessful login attempt for user name: %@ - the name is registered as \"%@\", and the password is bound to that spelling, so it has to be typed the same way", username, name)
                         }
 
-                        portal?.updateLogEntry(forStudy: nil, withMessage: entry, forUser: nil, ip: peerAddress)
+                        if requiresSecondFactor { auditFactor("Local login rejected") }
+                        else { portal?.updateLogEntry(forStudy: nil, withMessage: entry, forUser: nil, ip: peerAddress) }
+                        // Once: a refused attempt is not written, or insisting would fill the log.
+                        if isLast {
+                            let blocked = "Sign-in blocked for 15 minutes after too many wrong passwords"
+                            if requiresSecondFactor { auditFactor(blocked) }
+                            else { portal?.updateLogEntry(forStudy: nil, withMessage: "\(blocked), for user name: \(username)", forUser: nil, ip: peerAddress) }
+                        }
                     }
+                } else if refusedByPlugin && !authenticatedByPlugin && messageLength(username) != 0,
+                          Self.signInLimiter.countFailure(account: typedName, address: address) {
+                    // Without the digest the page sends no account is looked at
+                    // here, but the plugin was given a password to try.
+                    NSLog("Web portal: sign-in blocked for 15 minutes after too many attempts refused by a plugin")
                 }
 
                 resetPOST()
             }
 
             if params?.object(forKey: "logout") != nil {
-                self.session.setObject(nil, forKey: SessionUserIDKey)
-                self.session.setObject(nil, forKey: SessionUsernameKey)
+                guard let token = params?["formToken"] as? String, token == sessionValue?.formToken else {
+                    refuseRestOfBody(403)
+                    response?.data = Data(PortalFormRules.staleFormExplanation.utf8)
+                    return
+                }
+                portal?.retireSession(sessionValue)
+                self.session = nil
                 self.user = nil
 
                 resetPOST()
@@ -1454,32 +1674,23 @@ public final class WebPortalConnection: HTTPConnection {
                 guard let objectID = userID as? NSManagedObjectID else {
                     raiseInvalidArgument("*** -[NSManagedObjectContext objectWithID:]: \(type(of: userID)) is not an object ID")
                 }
-                self.user = context.object(with: objectID) as? WebPortalUser
+                // The account may have been deleted, by the administrator or at
+                // the end of its term, since the session began: that session
+                // is no longer anyone's, and the visitor signs in again.
+                var verified = !requiresSecondFactor
+                if requiresSecondFactor, let grant = session.object(forKey: "SecondFactorGrant") as? PortalSecondFactor.Grant {
+                    verified = WebPortalServer.secondFactor.isCurrent(grant, account: objectID.uriRepresentation().absoluteString)
+                }
+                self.user = verified ? WebPortalUser.existing(objectID, in: context) : nil
+                if self.user == nil {
+                    self.session = nil
+                }
             } else {
                 self.user = nil
             }
-
-            if let lastActivity = session.object(forKey: SessionLastActivityDateKey) as? Date {
-                if Date().timeIntervalSince(lastActivity) > Double(PreferencesSource.process.preferences[NetworkPreferences.webServerTimeOut]) {
-                    self.session.setObject(nil, forKey: SessionUserIDKey) // logout
-                    self.session.setObject(nil, forKey: SessionUsernameKey) // logout
-                    self.user = nil
-
-                    resetPOST()
-                }
-            }
-
-            self.session.setObject(Date(), forKey: SessionLastActivityDateKey)
         } else {
             self.user = nil
         }
-    }
-
-    /// -sessionForId: of a parameter value. A value that is not a string
-    /// (NSNull, or an array) equalled no session id, and found none.
-    private func sessionForParameter(_ sid: Any) -> WebPortalSession? {
-        guard let sid = sid as? String else { return nil }
-        return portal?.session(forId: sid)
     }
 
     /// -sessionForUsername:token:(doConsume:) of parameter values. A user name
@@ -1499,6 +1710,9 @@ public final class WebPortalConnection: HTTPConnection {
         // end the connection thread; four of them stopped the portal. It now
         // gets a generic 400 and the thread goes on serving.
         defer {
+            self.answeredFactor = false
+            self.bodyRefusal = nil
+            self.resetPOST()
             self.response = nil
             self.user = nil
             self.session = nil
@@ -1533,8 +1747,29 @@ public final class WebPortalConnection: HTTPConnection {
 
     private func replyToHTTPRequestUnguarded() {
         self.response = WebPortalResponse(webPortalConnection: self)
+        if requiresSecondFactor && server?.tlsIdentity == nil {
+            factorPage("This portal requires HTTPS.", status: 403)
+            return
+        }
+
+        let upload = finishUpload()
+        if let bodyRefusal {
+            response?.setStatusCode(Int32(bodyRefusal))
+            handleResourceNotFound()
+            return
+        }
+        if let upload {
+            answer(upload)
+            return
+        }
 
         fillSessionAndUserVariables()
+        if answeredFactor { return }
+        if let bodyRefusal {
+            response?.setStatusCode(Int32(bodyRefusal))
+            handleResourceNotFound()
+            return
+        }
 
         var webPortalDefaultTitle = PreferencesSource.process.preferences[WebPortalPreferences.title]
 

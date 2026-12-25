@@ -1278,6 +1278,12 @@ Gw
                                             <action selector="setTool:" target="-2" id="828"/>
                                         </connections>
                                     </menuItem>
+                                    <menuItem title="Ângulo de Cobb" tag="27" id="CbA-ng-Itm">
+                                        <modifierMask key="keyEquivalentModifierMask"/>
+                                        <connections>
+                                            <action selector="setTool:" target="-2" id="CbA-ng-Act"/>
+                                        </connections>
+                                    </menuItem>
                                     <menuItem title="Retângulo" tag="6" keyEquivalent="" id="715">
                                         <modifierMask key="keyEquivalentModifierMask"/>
                                         <connections>

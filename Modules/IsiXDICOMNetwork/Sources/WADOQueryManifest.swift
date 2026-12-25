@@ -13,7 +13,7 @@ import Foundation
 /// A WADO query manifest, the XML a server or an XML-RPC call hands over to
 /// retrieve its instances one WADO-URI request each:
 ///
-///     <wado_query wadoURL="http://host/wado">
+///     <wado_query wadoURL="http://host/wado" additionnalParameters="&amp;token=...">
 ///       <Patient><Study StudyInstanceUID="..."><Series SeriesInstanceUID="...">
 ///         <Instance SOPInstanceUID="..."/>
 ///
@@ -33,10 +33,15 @@ public struct WADOQueryManifest: Equatable, Sendable {
 
     /// The `wadoURL` of the last `wado_query`; nil when it has none.
     public var wadoURL: String?
+    /// What the address of each image ends in, from the same `wado_query`:
+    /// `additionnalParameters`, as the schema spells it. A server that asks
+    /// for a token puts it there, so it is never written to a log.
+    public var additionalParameters: String?
     public var studies: [Study]
 
-    public init(wadoURL: String? = nil, studies: [Study] = []) {
+    public init(wadoURL: String? = nil, additionalParameters: String? = nil, studies: [Study] = []) {
         self.wadoURL = wadoURL
+        self.additionalParameters = additionalParameters
         self.studies = studies
     }
 
@@ -60,15 +65,17 @@ public struct WADOQueryManifest: Equatable, Sendable {
     }
 
     /// One WADO-URI request per instance, in the manifest's order, each asking
-    /// for the original transfer syntax.
+    /// for the original transfer syntax and ending in the additional parameters.
     public func urls() -> [URL] {
         let base = (wadoURL ?? "(null)") + "?requestType=WADO"
+        var ending = additionalParameters?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !ending.isEmpty && !ending.hasPrefix("&") { ending = "&" + ending }
         var urls: [URL] = []
         for study in studies {
             for series in study.series {
                 for instance in series.instances {
                     let text = base + "&studyUID=\(study.uid)&seriesUID=\(series.uid)&objectUID=\(instance)"
-                        + "&contentType=application/dicom&useOrig=true"
+                        + "&contentType=application/dicom&useOrig=true" + ending
                     if let url = NSURL(string: text) as URL? { urls.append(url) }
                 }
             }
@@ -97,6 +104,7 @@ public struct WADOQueryManifest: Equatable, Sendable {
             switch elementName {
             case "wado_query":
                 manifest.wadoURL = attributeDict["wadoURL"]
+                manifest.additionalParameters = attributeDict["additionnalParameters"]
             case "Study":
                 let uid = attributeDict["StudyInstanceUID"]
                 if let uid, studies[uid] == nil {

@@ -20,15 +20,17 @@ clamped) and two percentages, shutter rectangles (rounded, clamped at the image
 edge, with a black index and inverted polarity), circle and polygon, a
 subtraction under a shutter, and a colour image under a rectangle. For each:
 
-* the frame takes those bytes and nothing else: a table, a slab or a filter in
-  the same snapshot is already in them and is not applied again;
+* the frame takes those bytes and nothing else: a table or a filter in the same
+  snapshot is already in them and is not applied again, nor are the samples
+  read, which is where the snapshot puts a reduced slab;
 * the upload and both backends' textures are the bytes; a 2x enlargement is
   `vImageScale_Planar8` of them, as the host enlarges its buffer;
 * the render at every texel centre is the CLUT entry of the byte, through the
   level 0.5, width 1 read; a colour image's bytes are drawn as they are.
 
-Also checked in the sources: the snapshot no longer refuses either mode and
-hands over `pix.baseAddr`, one byte per pixel or four for colour.
+Also checked in the sources: the snapshot no longer refuses either mode, hands
+over `pix.baseAddr`, one byte per pixel or four for colour, and reduces no slab
+beside those bytes, which already carry it.
 
 `<git revision>` as an optional argument reads the sources from that revision,
 the negative control.
@@ -74,6 +76,8 @@ if 'pix.baseAddr' not in snapshot or 'snapshot["hostBytes"]' not in snapshot:
     failures.append('the snapshot does not hand over the host\'s bytes')
 elif '(source.colourBytes ? 4 : 1)' not in snapshot or 'let colour = isRGB || packed' not in presentation:
     failures.append('the host\'s bytes are not one byte per pixel, four for colour')
+if 'if source.scalarSlab && hostBytes == nil {' not in snapshot:
+    failures.append('the snapshot reduces a slab the host\'s bytes already carry')
 if failures:
     for failure in failures:
         print('FAIL:', failure)
@@ -405,8 +409,8 @@ func texture(_ image: MTLTexture, bytesPerPixel: Int) -> Data {
             }
             let frame = try PlanarFrame(snapshot())
             expect(frame.hostBytes == host, "\(label): the frame did not take the host's bytes")
-            expect(frame.transfer == nil && frame.slab == nil && frame.convolution == nil,
-                   "\(label): a table, slab or filter would apply again to bytes that already carry it")
+            expect(frame.transfer == nil && frame.convolution == nil,
+                   "\(label): a table or filter would apply again to bytes that already carry it")
             let (uploaded, format, size) = try frame.uploadPixels(device: device)
             expect(uploaded == host && format == (colour ? .rgba8Unorm : .r8Unorm) && size == bytesPerPixel,
                    "\(label): the upload is not the host's bytes")

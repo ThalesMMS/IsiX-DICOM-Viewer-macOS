@@ -70,8 +70,10 @@ import IsiXPreferences
     @objc(updateSetWLWW:)
     func updateSetWLWW(_ sender: Any!) {
         if ViewerSender.tag(sender) == 0 {
-            let level = Float(WindowLevelText.value(from: wlsetOutlet?.stringValue ?? "", fallback: 0))
-            let width = Float(WindowLevelText.width(from: wwsetOutlet?.stringValue ?? "", fallback: 1))
+            let level = Float(WindowLevelText.value(from: wlsetOutlet?.stringValue ?? "", fallback: .nan))
+            let width = Float(WindowLevelText.width(from: wwsetOutlet?.stringValue ?? "", fallback: .nan))
+            // A field without a number leaves the window as it is.
+            guard level.isFinite, width.isFinite else { return }
 
             setWLWW(level, width)
 
@@ -79,8 +81,9 @@ import IsiXPreferences
             fromsetOutlet?.stringValue = WindowLevelText.string(for: Double(range.from))
             tosetOutlet?.stringValue = WindowLevelText.string(for: Double(range.to))
         } else {
-            let from = Float(WindowLevelText.value(from: fromsetOutlet?.stringValue ?? "", fallback: 0))
-            let to = Float(WindowLevelText.value(from: tosetOutlet?.stringValue ?? "", fallback: 0))
+            let from = Float(WindowLevelText.value(from: fromsetOutlet?.stringValue ?? "", fallback: .nan))
+            let to = Float(WindowLevelText.value(from: tosetOutlet?.stringValue ?? "", fallback: .nan))
+            guard from.isFinite, to.isFinite else { return }
 
             let levelAndWidth = ThreeDWindowLevelSheet.levelAndWidth(from: from, to: to)
             setWLWW(levelAndWidth.level, levelAndWidth.width)
@@ -144,10 +147,15 @@ import IsiXPreferences
     func endNameWLWW(_ sender: Any!) {
         NSLog("endNameWLWW")
 
-        let iwl = Float(WindowLevelText.value(from: wlOutlet?.stringValue ?? "", fallback: 0))
-        let iww = Float(WindowLevelText.width(from: wwOutlet?.stringValue ?? "", fallback: 1))
+        let iwl = Float(WindowLevelText.value(from: wlOutlet?.stringValue ?? "", fallback: .nan))
+        let iww = Float(WindowLevelText.width(from: wwOutlet?.stringValue ?? "", fallback: .nan))
 
         let tag = ViewerSender.tag(sender)
+        // A field without a number makes no preset: the sheet stays to be corrected.
+        guard tag == 0 || (iwl.isFinite && iww.isFinite) else {
+            NSSound.beep()
+            return
+        }
         addWLWWWindowOutlet?.orderOutAndEndSheet(returnCode: NSApplication.ModalResponse(rawValue: tag))
 
         if tag != 0 {

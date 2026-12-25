@@ -6,8 +6,11 @@
 <script language="JavaScript">
 	
 	var savedStudies;
+	var removedBefore; // by a form that was refused, which this page corrects
 	
-	function onload() {
+	// Called as soon as the list is there: a function of the page named onload takes
+	// the place of window.onload in some browsers, which then never call it.
+	function rememberStudies() {
 		var form = document.getElementById('userEditionForm');
 		
 		savedStudies = new Array();
@@ -16,6 +19,7 @@
 			var o = form.studies.options[i];
 			savedStudies.push(new Array(o.value, o.text));
 		}
+		removedBefore = form.removedStudies.value;
 	}
 	
 	function revertToSaved(form) {
@@ -38,10 +42,9 @@
 		return true;
 	}
 	
-	window.onload = onload;
-	
-	function confirmDelete() {
-		return confirm("Do you really want to delete the user named \"%X:EditedUser.name%\"?");
+	function confirmDelete(form) {
+		// The account the server deletes, from the form: a script does not undo the escapes of HTML.
+		return confirm("Do you really want to delete the user named \"" + form.originalName.value + "\"?");
 	}
 	
 	function daysInMonth(year, month) {
@@ -121,11 +124,21 @@
 	}
 	
 	function willSubmit(form) {
-		form.remainingStudies.value = "";
-		
+		// Only what was removed here: the user may have got other studies since this page was made.
+		var listed = new Object();
 		var i;
 		for (i = 0; i < form.studies.options.length; ++i)
-			form.remainingStudies.value += (form.remainingStudies.value.length? "," : "") + escape(form.studies.options[i].value);
+			listed[escape(form.studies.options[i].value)] = true;
+		
+		var shown = removedBefore.split(",");
+		for (i = 0; i < savedStudies.length; ++i)
+			shown.push(escape(savedStudies[i][0]));
+		
+		var removed = new Array();
+		for (i = 0; i < shown.length; ++i)
+			if (shown[i].length && !listed[shown[i]])
+				removed.push(shown[i]);
+		form.removedStudies.value = removed.join(",");
 		
 		setTimeout('clear_password()', 200);
 		
@@ -140,6 +153,7 @@
 
 	%[IF:EditedUser%
 	<form method="POST" action="" class="basic form" id="userEditionForm">
+		<input type="hidden" name="formToken" value="%X:Info.formToken%" />
 		<input type="hidden" name="originalName" value="%X:EditedUser.originalName%" />
 		<table class="wide form">
 			<tr><td><label for="name">Name:</label></td><td><input type="text" name="name" id="name" value="%X:EditedUser.name%" /></td></tr>
@@ -166,8 +180,10 @@
 					%]FOREACH:EditedUser.studies:Study%
 				</select>
 				<button type="button" name="removeSelectedStudiesButton" onClick="removeSelectedStudies(this.form)">Remove Selected Studies</button>
-				<input type="hidden" name="remainingStudies" value="" />
+				<!-- Set by willSubmit: a study it does not name is left as it is. -->
+				<input type="hidden" name="removedStudies" value="%X:RemovedStudies%" />
 			<script language="JavaScript">
+				rememberStudies();
 				selectedStudiesChanged(document.getElementById('userEditionForm'))
 			</script>
 			</td></tr>
@@ -178,7 +194,7 @@
 			<tr><td><label><input type="checkbox" name="shareStudyWithUser" onchange="adjustForm(this)"%[IF:EditedUser.shareStudyWithUser% checked="checked"%]IF:EditedUser.shareStudyWithUser%/>Authorized to share a study with another user</label></td></tr>
             <tr><td style="padding-left:20px"><label><input type="checkbox" name="createTemporaryUser" onchange="adjustForm(this)"%[IF:EditedUser.createTemporaryUser% checked="checked"%]IF:EditedUser.createTemporaryUser%/>Authorized to create a temporary user</label></td></tr>
 			<tr><td><label><input type="checkbox" name="downloadZIP" onchange="adjustForm(this)"%[IF:EditedUser.downloadZIP% checked="checked"%]IF:EditedUser.downloadZIP%/>Authorized to download DICOM ZIP files</label></td></tr>
-			<tr><td style="padding-left:20px"><label><input type="checkbox" name="encryptedZIP" onchange="adjustForm(this)"%[IF:EditedUser.encryptedZIP% checked="checked"%]IF:EditedUser.encryptedZIP%/>Encrypt ZIP files with user password</label></td></tr>
+			<tr><td style="padding-left:20px"><label><input type="checkbox" name="encryptedZIP" onchange="adjustForm(this)"%[IF:EditedUser.encryptedZIP% checked="checked"%]IF:EditedUser.encryptedZIP%/>Encrypt ZIP files with a password shown at each download</label></td></tr>
 			<tr><td><label><input type="checkbox" name="uploadDICOM" onchange="adjustForm(this)"%[IF:EditedUser.uploadDICOM% checked="checked"%]IF:EditedUser.uploadDICOM%/>Authorized to upload DICOM files</label></td></tr>
             <tr><td><label><input type="checkbox" name="downloadReport" onchange="adjustForm(this)"%[IF:EditedUser.downloadReport% checked="checked"%]IF:EditedUser.downloadReport%/>Authorized to view the report</label></td></tr>
 			<tr><td style="padding-left:20px"><label><input type="checkbox" name="uploadDICOMAddToSpecificStudies" onchange="adjustForm(this)"%[IF:EditedUser.uploadDICOMAddToSpecificStudies% checked="checked"%]IF:EditedUser.uploadDICOMAddToSpecificStudies%/>Add uploaded files to specific studies</label></td></tr>
@@ -212,7 +228,7 @@
 			</script>
 		</table>
 		<div class="separated">
-			<button type="submit" name="action" value="save"  onClick="return willSubmit(this.form)">Save Changes</button><button type="reset" onClick="return revertToSaved(this.form)">Revert to Saved</button><button type="submit" name="action" value="delete" onClick="return confirmDelete()">Delete User</button>
+			<button type="submit" name="action" value="save"  onClick="return willSubmit(this.form)">Save Changes</button><button type="reset" onClick="return revertToSaved(this.form)">Revert to Saved</button>%[IF:EditedUser.originalName%<button type="submit" name="action" value="delete" onClick="return confirmDelete(this.form)">Delete User</button>%]IF:EditedUser.originalName%
 		</div>
 	</form>
 	%]IF:EditedUser%

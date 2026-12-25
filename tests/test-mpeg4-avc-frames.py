@@ -9,14 +9,23 @@ order they were coded rather than the order they are shown, which is a different
 sequence as soon as the stream has B pictures and which VideoToolbox does not
 correct for.
 
-The fixture and ffmpeg are not in this repository. Make one with
+Two streams encoded here say what a frame costs. A group of pictures can be the
+whole video, so a frame asked for in the middle of one keeps in memory itself
+and what the decoder gives back ahead of it, not everything decoded on the way.
+A frame that does not decode costs no more than its own group, leaves nothing
+of another group behind, and the frames outside the damage come out as those of
+the intact stream.
+
+The fixture and ffmpeg are not in this repository. Without a fixture only the
+streams encoded here are checked. Make one with
 
     python3 tools/generate-mpeg4-fixture.py <dir> [--b-frames 3]
 
-Usage: python test-mpeg4-avc-frames.py MPEG4_FIXTURE [MPEG4_FIXTURE...]
+Usage: python test-mpeg4-avc-frames.py [MPEG4_FIXTURE...]
        each being a directory holding one instance written by that generator
 """
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -24,17 +33,19 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from python_with import prefer  # noqa: E402
-prefer('import pydicom')
-if len(sys.argv) < 2:
-    print('skipped: needs an MPEG-4 AVC fixture directory: MPEG4_FIXTURE', file=sys.stderr)
-    raise SystemExit(2)
+if len(sys.argv) > 1:
+    prefer('import pydicom')
 if shutil.which('ffmpeg') is None:
     print('skipped: needs ffmpeg to decode the reference frames: MPEG4_FIXTURE', file=sys.stderr)
     raise SystemExit(2)
-try:
-    import pydicom
-except ImportError:
-    print('skipped: needs pydicom to read the fixture: MPEG4_FIXTURE', file=sys.stderr)
+if len(sys.argv) > 1:
+    try:
+        import pydicom
+    except ImportError:
+        print('skipped: needs pydicom to read the fixture: MPEG4_FIXTURE', file=sys.stderr)
+        raise SystemExit(2)
+if ' libx264 ' not in subprocess.run(['ffmpeg', '-v', 'error', '-encoders'], capture_output=True, text=True).stdout:
+    print('skipped: needs ffmpeg with libx264 to encode the streams: MPEG4_FIXTURE', file=sys.stderr)
     raise SystemExit(2)
 
 root = Path(__file__).resolve().parents[1]
@@ -45,7 +56,7 @@ import Foundation
 // Writes each frame, in the order the frames are shown, as raw RGB.
 let arguments = CommandLine.arguments
 let stream = FileManager.default.contents(atPath: arguments[1])!
-guard let decoder = H264StreamDecoder(annexBStream: stream) else {
+guard let decoder = H264StreamDecoder(encapsulatedStream: stream) else {
     FileHandle.standardError.write(Data("the stream was refused\n".utf8))
     exit(1)
 }
@@ -70,6 +81,116 @@ for index in order {
 precondition(decoder.rgbFrame(at: decoder.frameCount) == nil)
 precondition(decoder.rgbFrame(at: -1) == nil)
 '''
+
+# Compiled with a decoder that also counts, in `decodes` and `mostHeld`, the
+# access units it submits and the most pictures it keeps at once.
+cost_harness = r'''
+import Foundation
+
+// STREAM INDEX...: for each frame asked for, its hash (or "lost"), the access
+// units submitted for it, the most pictures kept meanwhile, and those of other
+// groups still kept after it.
+let decoder = H264StreamDecoder(encapsulatedStream: FileManager.default.contents(atPath: CommandLine.arguments[1])!)!
+let asked = CommandLine.arguments.count > 2 ? CommandLine.arguments[2...].map { Int($0)! } : Array(0..<decoder.frameCount)
+for index in asked {
+    decoder.decodes = 0
+    decoder.mostHeld = 0
+    let rgb = decoder.rgbFrame(at: index)
+    let hash = rgb.map { data in String(data.reduce(UInt64(14695981039346656037)) { ($0 ^ UInt64($1)) &* 1099511628211 }) }
+    print(index, hash ?? "lost", decoder.decodes, decoder.mostHeld, decoder.heldOfOtherGroups(than: index))
+}
+'''
+
+
+def counting(source):
+    """The decoder's source with its counters added to the two fields they read."""
+    for field, counter in (
+            ('    private var submitted = 0 ', '    var decodes = 0\n    private var submitted = 0 { didSet { '
+             'if submitted == oldValue + 1 { decodes += 1 } } } '),
+            ('    private var held: [Int: Data] = [:] ', '    var mostHeld = 0\n    private var held: [Int: Data] = [:] '
+             '{ didSet { mostHeld = max(mostHeld, held.count) } } ')):
+        assert source.count(field) == 1, 'the decoder no longer declares %r' % field.strip()
+        source = source.replace(field, counter)
+    return source + '''
+extension H264StreamDecoder {
+    func heldOfOtherGroups(than index: Int) -> Int {
+        held.keys.filter { order.groupOfDisplay[order.decodeToDisplay[$0]] != order.groupOfDisplay[index] }.count
+    }
+}
+'''
+
+
+def encode(path, frames, group, b_frames):
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=30',
+                    '-frames:v', str(frames), '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-bf', str(b_frames),
+                    '-g', str(group), '-keyint_min', str(group), '-sc_threshold', '0', '-threads', '1',
+                    '-x264-params', 'slices=1:open-gop=0:b-pyramid=none', '-f', 'h264', '-y', str(path)], check=True)
+
+
+def cut_slice(stream, picture):
+    """The stream with the slice of one coded picture cut short: the picture is still counted."""
+    starts = [m.start() for m in re.finditer(b'\x00\x00\x01', stream)] + [len(stream)]
+    slices = [i for i in range(len(starts) - 1) if stream[starts[i] + 3] & 0x1f in (1, 5)]
+    at = slices[picture]
+    begin, end = starts[at], starts[at + 1]
+    keep = begin + 3 + max(12, (end - begin) // 8)
+    assert keep < end - 4, 'the slice is too short to cut'
+    return stream[:keep] + stream[end - (1 if stream[end - 1:end] == b'\x00' and end < len(stream) else 0):]
+
+
+def cost(program, stream, *indices):
+    lines = subprocess.run([str(program), str(stream), *map(str, indices)],
+                           check=True, capture_output=True, text=True).stdout.splitlines()
+    return [(int(a), b, int(c), int(d), int(e)) for a, b, c, d, e in (line.split() for line in lines)]
+
+
+def check_cost(work):
+    (work / 'cost').mkdir()
+    (work / 'cost/main.swift').write_text(cost_harness)
+    (work / 'cost/H264StreamDecoder.swift').write_text(
+        counting((root / 'Horos/Sources/H264StreamDecoder.swift').read_text()))
+    program = work / 'cost/cost'
+    subprocess.run(['xcrun', 'swiftc', '-O', str(work / 'cost/H264StreamDecoder.swift'),
+                    str(root / 'Horos/Sources/H264PictureOrder.swift'),
+                    str(work / 'cost/main.swift'), '-o', str(program)], check=True)
+
+    # One group for the whole video, as many encoders make it.
+    for b_frames in (0, 2):
+        single = work / ('single-%d.h264' % b_frames)
+        encode(single, 200, 1000, b_frames)
+        frames = cost(program, single)
+        assert len(frames) == 200 and all(f[1] != 'lost' for f in frames)
+        middle, = cost(program, single, 100)
+        assert middle[1] == frames[100][1], 'the frame in the middle is not the one played'
+        assert 100 <= middle[2] <= 110, '%d access units for frame 100 of one group' % middle[2]
+        assert middle[3] <= 16, 'frame 100 of one group kept %d pictures' % middle[3]
+        print('one group, %d B pictures: frame 100 took %d access units and kept %d pictures'
+              % (b_frames, middle[2], middle[3]))
+
+    # A slice cut in the middle of the third of six groups.
+    group, count = 30, 180
+    intact = work / 'intact.h264'
+    encode(intact, count, group, 0)
+    damaged = work / 'damaged.h264'
+    damaged.write_bytes(cut_slice(intact.read_bytes(), 75))
+    good, seen = cost(program, intact), cost(program, damaged)
+    assert len(seen) == len(good) == count, 'the damage changed the number of frames'
+    lost = [f[0] for f in seen if f[1] == 'lost']
+    assert 75 in lost, 'the cut slice decoded: the check measures nothing'
+    assert all(75 <= index < 90 for index in lost), 'lost outside the damage: %s' % lost
+    for index in [*range(75), *range(90, count)]:
+        assert seen[index][1] == good[index][1], 'frame %d differs from the intact stream' % index
+    total = sum(f[2] for f in seen)
+    assert total < (len(lost) + 1) * group + count, '%d access units for %d frames' % (total, count)
+    assert max(f[2] for f in seen) <= group, 'one frame took %d access units' % max(f[2] for f in seen)
+    assert max(f[3] for f in seen) <= 16, '%d pictures kept at once' % max(f[3] for f in seen)
+    assert not any(f[4] for f in seen), 'pictures of another group are kept'
+    # Asked for again, a lost frame costs its group again, no more.
+    again = cost(program, damaged, 75, 75, 74, 100)
+    assert [f[1] for f in again] == ['lost', 'lost', good[74][1], good[100][1]]
+    assert max(f[2] for f in again) <= group
+    print('a slice cut: %d of %d frames lost, %d access units, at most %d pictures kept'
+          % (len(lost), count, total, max(f[3] for f in seen)))
 
 
 def blocks(frame, width, height, side=8):
@@ -97,6 +218,10 @@ def distance(a, b):
 
 with tempfile.TemporaryDirectory(prefix='horos-mpeg4-frames-') as tmp:
     work = Path(tmp)
+    check_cost(work)
+    if len(sys.argv) < 2:
+        print('PASS: the streams encoded here; no MPEG4_FIXTURE was given to compare with ffmpeg')
+        raise SystemExit(0)
     (work / 'main.swift').write_text(harness)
     subprocess.run(['xcrun', 'swiftc', '-O',
                     str(root / 'Horos/Sources/H264StreamDecoder.swift'),
@@ -108,18 +233,17 @@ with tempfile.TemporaryDirectory(prefix='horos-mpeg4-frames-') as tmp:
         instances = sorted(fixture.glob('*.dcm'))
         assert len(instances) == 1, '%s holds %d instances' % (fixture, len(instances))
         dataset = pydicom.dcmread(str(instances[0]))
-        assert str(dataset.file_meta.TransferSyntaxUID) == '1.2.840.10008.1.2.4.102', \
+        syntax = str(dataset.file_meta.TransferSyntaxUID)
+        assert syntax in {f'1.2.840.10008.1.2.4.{uid}{suffix}' for uid in range(102, 106) for suffix in ('', '.1')}, \
             '%s is not MPEG-4 AVC' % instances[0]
 
-        # One fragment for the whole video, which is what the syntax requires:
-        # the frames are not one per fragment, and the first item is the basic
-        # offset table, which is empty.
+        # Fragments are byte ranges of the complete stream.
         items = list(pydicom.encaps.generate_fragments(dataset.PixelData))
         assert items[0] == b'', 'the basic offset table is not empty'
         fragments = [item for item in items[1:] if item]
-        assert len(fragments) == 1, '%d fragments' % len(fragments)
-        stream = work / ('%d.h264' % number)
-        stream.write_bytes(fragments[0])
+        assert len(fragments) > 1 if syntax.endswith('.1') else len(fragments) == 1
+        stream = work / ('%d.video' % number)
+        stream.write_bytes(b''.join(fragments))
 
         for shuffled in (False, True):
             frames = work / ('%d-%s' % (number, 'shuffled' if shuffled else 'ordered'))

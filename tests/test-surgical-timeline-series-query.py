@@ -22,7 +22,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 MODEL = root / 'Horos/Models/OsiriXDB_DataModel.xcdatamodeld'
-RULES = [root / 'Modules/IsiXDatabase/Sources' / name for name in ('DatabaseMaintenanceRules.swift', 'StudyListRules.swift')]
+RULES = [root / 'Modules/IsiXDatabase/Sources' / name for name in ('DatabaseMaintenanceRules.swift', 'ImageROIFile.swift', 'StudyListRules.swift')]
 failures = []
 
 DRIVER = r'''
@@ -135,7 +135,7 @@ timeline = browser[browser.index('func surgicalProcedureTimelineEvents()'):]
 timeline = timeline[:timeline.index('\n    }\n')]
 if 'surgicalReportPaths(in: database)' not in timeline:
     failures.append('the timeline does not read the reports the query finds')
-if 'existingPaths: surgicalReportPaths(in: database)' not in browser:
+if 'let reports = surgicalReportPaths(in: database)' not in browser or browser.count('existingPaths: reports') != 2:
     failures.append('an import does not compare the log with the reports the query finds')
 
 for failure in failures:

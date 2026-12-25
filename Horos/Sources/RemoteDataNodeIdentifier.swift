@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import Synchronization
 
 /// -[NSString isEqualToString:] of a string that may be nil (a message to nil
 /// answered NO).
@@ -149,6 +150,12 @@ fileprivate func dicomNodeEndpoint(_ node: DataNodeIdentifier) -> DicomNodeEndpo
     return dicomNodeEndpoint(location: node.location, port: node.port, aetitle: node.aetitle)
 }
 
+/// The endpoint of a server of the preferences.
+fileprivate func dicomNodeEndpoint(_ server: [AnyHashable: Any]) -> DicomNodeEndpoint? {
+    return dicomNodeEndpoint(location: server["Address"] as? String, port: UInt(bitPattern: Int(dataNodeIntValue(server["Port"]))),
+                             aetitle: server["AETitle"] as? String)
+}
+
 // RemoteDataNodeIdentifier, RemoteDatabaseNodeIdentifier and
 // DicomNodeIdentifier are implemented in Swift: the Objective-C
 // names, the selectors and <Horos/DataNodeIdentifier.h> are those of the
@@ -210,20 +217,39 @@ public final class RemoteDatabaseNodeIdentifier: RemoteDataNodeIdentifier {
             return false
         }
 
-        var selfHost: Host? = nil
-        var selfPort = 0
-        _ = Swift.type(of: self).location(self.location, port: self.port, to: &selfHost, port: &selfPort)
-
-        var dniHost: Host? = nil
-        var dniPort = 0
-        _ = Swift.type(of: self).location(dni.location, port: self.port, to: &dniHost, port: &dniPort)
-
-        if selfHost != nil && dniHost != nil && selfPort == dniPort && dataNodeIsEqual(selfHost?.address, dniHost?.address) {
+        // Without asking the resolver, which can take many seconds to say that
+        // a name leads nowhere: the Sources list compares on the main thread,
+        // at each movement of a drag. The former code asked it for both nodes.
+        if dni === self {
             return true
         }
-
-        return false
+        return answeringPort == dni.answeringPort && !hosts.isDisjoint(with: dni.hosts)
     }
+
+    private let knownAddresses = Mutex<[String]>([])
+
+    /// The addresses the host name of the location leads to, as last told by who
+    /// asked the resolver; none for a location that is an address itself. The
+    /// database open and Bonjour know this computer by its address, so until
+    /// they are known the node is not the same as those.
+    var addresses: [String] {
+        get { knownAddresses.withLock { $0 } }
+        set { knownAddresses.withLock { $0 = newValue } }
+    }
+
+    /// The addresses of `host`, which `location` was looked up as: asks the
+    /// resolver, unless the host has asked already. Never on the main thread.
+    static func addresses(of host: Host?, at location: String?) -> [String] {
+        guard let host, let location, location.rangeOfCharacter(from: .letters) != nil else { return [] }
+        return host.addresses
+    }
+
+    private var hosts: Set<String> {
+        let names = addresses + (location.map { [$0] } ?? [])
+        return Set(names.map(dicomNodeCanonicalHost).filter { !$0.isEmpty })
+    }
+
+    private var answeringPort: UInt { port != 0 ? port : 8780 }
 
     @objc(location:port:toAddress:port:)
     public class func location(_ location: String!, port: UInt, toAddress address: AutoreleasingUnsafeMutablePointer<NSString?>!, port outputPort: UnsafeMutablePointer<Int>!) -> String! {
@@ -299,26 +325,35 @@ public final class DicomNodeIdentifier: RemoteDataNodeIdentifier {
         return hasher.finalize()
     }
 
-    /// Where to send this node images: its own host, port and AE title, or
-    /// those of an "AET@host" location, as a C-STORE needs them. The host is
-    /// the one entered or resolved, not the canonical form nodes compare. None
-    /// for a node Bonjour has not resolved.
-    public func storeDestination() -> (address: String, port: Int, aet: String)? {
-        guard let address = dicomNodeAddress(location: self.location, port: self.port, aetitle: self.aetitle) else { return nil }
-        return (address.host, address.port, address.aet)
-    }
-
     public override func isEqual(to d: [AnyHashable: Any]!) -> Bool {
         if super.isEqual(to: d) {
             return true
         }
 
         // A server of the preferences: the same host, port and AE title.
-        guard let d, let mine = dicomNodeEndpoint(self),
-              let theirs = dicomNodeEndpoint(location: d["Address"] as? String, port: UInt(bitPattern: Int(dataNodeIntValue(d["Port"]))), aetitle: d["AETitle"] as? String) else {
+        guard let d, let mine = dicomNodeEndpoint(self), let theirs = dicomNodeEndpoint(d) else {
             return false
         }
         return mine == theirs
+    }
+
+    /// Which of `servers`, the destinations a send may choose, this node is: the
+    /// last with its host, port and AE title, else the last with its host and
+    /// port. Bonjour names a node by its service, and the one the user entered
+    /// at the same place, which stands for it among the destinations, has its
+    /// own AE title. Nil when none is this node.
+    ///
+    /// `hosts` are the other addresses and the name of that service: one that
+    /// answers at several may be among the destinations by another of them.
+    func index(among servers: [[AnyHashable: Any]], alsoAt hosts: [String] = []) -> Int? {
+        if let same = servers.lastIndex(where: { isEqual(to: $0) }) { return same }
+        guard let mine = dicomNodeEndpoint(self) else { return nil }
+        let known = Set(hosts.map { dicomNodeCanonicalHost($0) }).union([mine.host])
+        let there = servers.indices.filter { index in
+            guard let theirs = dicomNodeEndpoint(servers[index]) else { return false }
+            return known.contains(theirs.host) && theirs.port == mine.port
+        }
+        return there.last { dicomNodeEndpoint(servers[$0])?.aet == mine.aet } ?? there.last
     }
 
     @objc(location:port:toAddress:port:aet:)

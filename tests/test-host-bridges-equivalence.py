@@ -41,7 +41,8 @@ import history_reference  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 BRIDGES = ['MPRHostBridge.m', 'PlanarHostBridge.m', 'RegistrationHostBridge.m', 'RegisteredGIFHostBridge.m']
-MODULE = ['ViewerReconstruction/MPRPlaneRules.swift', 'ViewDrawing/PlanarPresentation.swift', 'ViewerFusion/FusionComparison.swift']
+MODULE = ['ViewerReconstruction/MPRPlaneRules.swift', 'ViewDrawing/PlanarPresentation.swift', 'ViewerFusion/FusionComparison.swift',
+          'Calibration/CalibrationNumber.swift']
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument('--reference', help='the revision whose Objective-C bridges are the reference')
@@ -462,7 +463,8 @@ for _ in 0..<20000 {
     let stop = coin() ? uniform(0, 1) : pick(odd)
     check("slider value", same(reference_slider(stop, lo, hi), FusionComparison.sliderValue(stop: stop, minimum: lo, maximum: hi)), "\(stop) \(lo) \(hi)")
     let typed = coin() ? uniform(-100, 100) : pick(odd)
-    check("offset", same(reference_offset(typed), FusionComparison.offset([typed])[0]), "\(typed)")
+    check("offset", FusionComparison.offset(["\(typed)"], locale: Locale(identifier: "en_US_POSIX")).map { same(reference_offset(typed), $0[0]) } ?? !typed.isFinite,
+          "\(typed)")
     let points = (0..<Int(next() % 9)).map { _ in SIMD3<Float>(Float(uniform(-400, 400)), Float(uniform(-400, 400)), Float(coin() ? uniform(-400, 400) : pick(odd))) }
     var refLo = [Double](repeating: 0, count: 3), refHi = [Double](repeating: 0, count: 3)
     reference_bounds(points.flatMap { [$0.x, $0.y, $0.z] }, points.count, &refLo, &refHi)

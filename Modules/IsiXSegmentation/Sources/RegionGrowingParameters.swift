@@ -125,13 +125,20 @@ public enum RegionGrowingRules {
         previewGrowingRegion || directlyGenerate
     }
 
+    /// A name cannot identify a preview because a permanent ROI can be given
+    /// the same name, including when the viewer click grows it directly.
+    public static func growsDirectly(fromViewerClick: Bool, growingModeTag: Int, directlyGenerate: Bool) -> Bool {
+        fromViewerClick && growingModeTag != 1 && directlyGenerate
+    }
+
     /// The name of the ROI a preview grows: the preview's name, unless the
     /// preview comes from a click in the viewer, the growing mode is not 3D
     /// (tag 1) and clicks grow the ROI directly, which then takes the name
     /// typed in the window.
     public static func previewROIName(fromViewerClick: Bool, growingModeTag: Int, directlyGenerate: Bool,
                                       typedName: String, previewName: String) -> String {
-        if fromViewerClick && growingModeTag != 1 && directlyGenerate { return typedName }
+        if growsDirectly(fromViewerClick: fromViewerClick, growingModeTag: growingModeTag,
+                         directlyGenerate: directlyGenerate) { return typedName }
         return previewName
     }
 
@@ -142,9 +149,9 @@ public enum RegionGrowingRules {
     }
 
     /// The slice a preview grows from: the whole volume (-1) when 3D previews
-    /// are on, else the current image.
-    public static func previewSlice(preview3D: Bool, currentImage: Int) -> Int {
-        preview3D ? -1 : currentImage
+    /// are on and the series is a volume, else the current image.
+    public static func previewSlice(preview3D: Bool, volumic: Bool, currentImage: Int) -> Int {
+        preview3D && volumic ? -1 : currentImage
     }
 
     /// The slice a computation grows from: the whole volume (-1) in the 3D
@@ -168,5 +175,21 @@ public enum RegionGrowingRules {
             maximum = Int(sliderMaxValue)
         }
         return (maximum &+ 1) &- Int(sliderValue)
+    }
+}
+
+/// The masks and polygons created by a single preview across slices and time
+/// points. Only the viewer owns them. A locked or renamed result is kept.
+public final class RegionGrowingPreview<Mask: AnyObject> {
+    private let masks = NSHashTable<Mask>(options: [.weakMemory, .objectPointerPersonality])
+
+    public init() {}
+
+    public func record(_ mask: Mask) {
+        masks.add(mask)
+    }
+
+    public func canDiscard(_ mask: Mask, locked: Bool, name: String?, previewName: String) -> Bool {
+        !locked && name == previewName && masks.contains(mask)
     }
 }

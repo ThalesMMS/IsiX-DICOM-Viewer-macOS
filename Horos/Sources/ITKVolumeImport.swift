@@ -42,8 +42,9 @@ import IsiXSegmentation
 
 /// A series' volume handed to ITK, as the region growing and the resampling
 /// read it: the size, origin and spacing of IsiXSegmentation's
-/// VolumeImportGeometry, from the first slice, over the viewer's voxels (or
-/// over a halved copy the volume keeps). ITK is reached through the adapter's
+/// VolumeImportGeometry, from the first slice (from the one asked for when the
+/// slices have different matrices), over the viewer's voxels (or over a halved
+/// copy the volume keeps). ITK is reached through the adapter's
 /// IsiXITKVolume.
 @objc(ITKVolumeImport)
 public final class ITKVolumeImport: NSObject {
@@ -52,16 +53,24 @@ public final class ITKVolumeImport: NSObject {
     /// `slice`: -1 the whole volume, -2 the whole volume with the slices
     /// 1000 mm apart, else that slice alone; halved along every axis when
     /// `resampleData` and the whole volume is imported. nil without slices or
-    /// voxels, or when ITK refuses the volume.
+    /// voxels, when the whole volume is asked of slices of different matrices,
+    /// or when ITK refuses the volume.
     @objc(volumeWithPix:voxels:slice:resampleData:)
     public class func volume(pix: NSArray?, voxels: UnsafeMutablePointer<Float>?, slice: Int,
                              resampleData: Bool) -> IsiXITKVolume? {
         guard let pix, let first = pix.firstObject as? DCMPix, let voxels else { return nil }
 
-        let geometry = VolumeImportGeometry.of(width: first.pwidth, height: first.pheight, sliceCount: pix.count,
-                                               originX: first.originX, originY: first.originY, originZ: first.originZ,
-                                               pixelSpacingX: first.pixelSpacingX, pixelSpacingY: first.pixelSpacingY,
-                                               sliceInterval: first.sliceInterval, slice: slice, halve: resampleData)
+        let slices = pix.compactMap { $0 as? DCMPix }.enumerated().map { index, image in
+            VolumeImportGeometry.Slice(width: image.pwidth, height: image.pheight,
+                                       originX: image.originX, originY: image.originY, originZ: image.originZ,
+                                       pixelSpacingX: image.pixelSpacingX, pixelSpacingY: image.pixelSpacingY,
+                                       sliceInterval: image.sliceInterval,
+                                       voxelOffset: index == slice ? image.fImage.map { $0 - voxels } : nil)
+        }
+        guard let geometry = VolumeImportGeometry.of(slices: slices, slice: slice, halve: resampleData) else {
+            NSLog("ITK volume refused: images of different matrices are not a volume")
+            return nil
+        }
 
         var data = voxels + geometry.voxelOffset
         var owner: NSMutableData? = nil

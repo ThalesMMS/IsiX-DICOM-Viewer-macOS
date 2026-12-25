@@ -25,7 +25,9 @@ import Foundation
 /// is and whatever its extension; the rules of that choice are the plugin
 /// loader's, given here as `Rules`. A plugin of IsiX is only ever replaced by
 /// a higher version of itself, or, when this Mac cannot load it, by a bundle
-/// of its name that it can. The source folders are only read.
+/// of its name that it can, and always by one of its own format: the plugin
+/// that comes in takes the name of the one it replaces, and the extension
+/// decides the loader. The source folders are only read.
 ///
 /// Installers also leave symbolic links: one real bundle in the folder of one
 /// application and a link to it in the folder of another. A link or a Finder
@@ -83,6 +85,10 @@ public struct LegacyPluginImport: Sendable {
         public var isPlugin: @Sendable (String) -> Bool
         /// The version the bundle at a URL declares.
         public var version: @Sendable (URL) -> String?
+        /// Whether the bundles at two URLs are of one plugin format, so that
+        /// one can take the place, and the name, of the other. Judged by their
+        /// names; no bundle is opened.
+        public var sameFormat: @Sendable (URL, URL) -> Bool
         /// How two declared versions compare; nil when they cannot be compared.
         public var compare: @Sendable (String?, String?) -> ComparisonResult?
         /// Whether the first of two bundles of one name stands for the plugin.
@@ -97,12 +103,14 @@ public struct LegacyPluginImport: Sendable {
         public var failedToLoad: @Sendable (Found) -> Bool
 
         public init(isPlugin: @escaping @Sendable (String) -> Bool, version: @escaping @Sendable (URL) -> String?,
+                    sameFormat: @escaping @Sendable (URL, URL) -> Bool,
                     compare: @escaping @Sendable (String?, String?) -> ComparisonResult?,
                     isPreferred: @escaping @Sendable (Found, Found) -> Bool,
                     canLoad: @escaping @Sendable (URL) -> Bool = { _ in true },
                     failedToLoad: @escaping @Sendable (Found) -> Bool = { _ in false }) {
             self.isPlugin = isPlugin
             self.version = version
+            self.sameFormat = sameFormat
             self.compare = compare
             self.isPreferred = isPreferred
             self.canLoad = canLoad
@@ -124,6 +132,10 @@ public struct LegacyPluginImport: Sendable {
         /// IsiX has a plugin of its name that is newer, or that cannot be
         /// compared with it: that one stays.
         case installedKept(installed: Found)
+        /// IsiX has the plugin in another format, as its port to the current
+        /// plugin API: neither takes the place of the other, whatever their
+        /// versions, which follow different schemes, and whether they load.
+        case otherFormat(installed: Found)
         /// The copy failed, for the reason given.
         case copyFailed(String)
     }
@@ -400,6 +412,10 @@ public struct LegacyPluginImport: Sendable {
                 survey.additions.append(Addition(source: source, replaces: nil))
                 continue
             }
+            guard rules.sameFormat(source.url, existing.url) else {
+                survey.skipped.append(Skipped(name: source.name, version: source.version, reason: .otherFormat(installed: existing)))
+                continue
+            }
             let order = rules.compare(source.version, existing.version)
             // A plugin of IsiX this Mac cannot load is refused at every launch,
             // whatever version it declares: the Intel-only build of a plugin,
@@ -531,6 +547,8 @@ public struct LegacyPluginImport: Sendable {
             for source in inSources {
                 let key = nameKey(source.url)
                 let existing = installedByName[key]
+                // Of another format it is not offered; the command says why.
+                if let existing, !rules.sameFormat(source.url, existing.url) { continue }
                 // A plugin of IsiX left out at the last launch is offered
                 // another build of its name, whatever their versions say, once
                 // for each version of it: the record holds the version shown,

@@ -20,9 +20,10 @@ program = r'''
 #include "dcmtk/dcmdata/dcxfer.h"
 #include <cstdio>
 int main() {
-    for (int i = 100; i <= 108; ++i) {
+    for (int index = 0; index < 16; ++index) {
         char uid[64];
-        snprintf(uid, sizeof uid, "1.2.840.10008.1.2.4.%d", i);
+        snprintf(uid, sizeof uid, "1.2.840.10008.1.2.4.%d%s",
+                 100 + index % 9, index >= 9 ? ".1" : "");
         DcmXfer syntax(uid);
         if (syntax.getXfer() == EXS_Unknown || !syntax.usesEncapsulatedFormat() ||
             !syntax.isPixelDataLossyCompressed() || syntax.isPixelDataLosslessCompressed() ||
@@ -50,4 +51,4 @@ with tempfile.TemporaryDirectory(prefix='horos-video-ts-') as temporary:
     subprocess.run(['xcrun', 'clang++', '-std=c++11', str(source), *flags,
                     '-o', str(binary)], check=True, timeout=60)
     subprocess.run([str(binary)], check=True, timeout=30)
-print('PASS: DCMTK recognizes all nine video transfer syntaxes')
+print('PASS: DCMTK recognizes nine video transfer syntaxes and seven fragmentable variants')

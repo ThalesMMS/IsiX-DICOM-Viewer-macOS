@@ -22,7 +22,9 @@ driver that:
 The FluoView reading came from FVTiff.m: the former file, read from the
 history, is built in a second driver that prints the XML of the description
 and the header's dimensions for the same files, and the adapter must print the
-same. A description line longer than the former 255-character buffer is left
+same. The former file advanced by the size a dimension has in memory, 104 bytes
+on 64 bits, where the file has 100: it is built here advancing by 100, and what
+a packed header says is checked against the values written. A description line longer than the former 255-character buffer is left
 out of that comparison: it overran the buffer, as did a shorter one after a
 block's end line, which moved the former copy one character further into it.
 """
@@ -87,11 +89,11 @@ def tiff(pages, extra=()):
 
 
 def fluoview_header(dimensions):
-    """An Olympus MM header: 284 bytes, then ten dimensions of 104 bytes (name,
-    size, origin, resolution)."""
-    header = bytearray(284 + 10 * 104 + 132)
+    """An Olympus MM header: 284 bytes, then ten packed dimensions of 100 bytes
+    (name, size, origin, resolution, units), then the rest of its 1456 bytes."""
+    header = bytearray(284 + 10 * 100 + 172)
     for index, (name, size, *place) in enumerate(dimensions):
-        at = 284 + 104 * index
+        at = 284 + 100 * index
         header[at:at + len(name)] = name.encode()
         struct.pack_into('<I', header, at + 16, size)
         if place:
@@ -202,6 +204,20 @@ int main(int argc, char **argv)
         IsiXVTKTIFFPages *read = [IsiXVTKTIFF pagesOfFileAtPath:pages error:&error];
         check(read && !error && read.count == 2 && read.width == 7 && read.height == 9,
               "its two pages are counted, with the largest width and height");
+        for (int orientation = 1; orientation <= 8; orientation++) {
+            NSString *name = [NSString stringWithFormat:@"orientation%d.tif", orientation];
+            NSString *file = [folder stringByAppendingPathComponent:name];
+            IsiXVTKTIFFPages *index = [IsiXVTKTIFF pagesOfFileAtPath:file error:NULL];
+            check(index.count == 2 && index.width == (orientation < 5 ? 7 : 9) &&
+                  index.height == (orientation < 5 ? 9 : 6),
+                  "the index applies each directory's orientation before comparing dimensions");
+        }
+        void *tif = HorosTIFFOpen(pages);
+        unsigned char plane[45] = {};
+        check(tif && !HorosTIFFReadPlane(tif, 0, plane, 44) &&
+              HorosTIFFReadPlane(tif, 0, plane, sizeof(plane)) && plane[44] == 12,
+              "a complete native plane fits exactly and a short buffer is refused");
+        if (tif) HorosTIFFClose(tif);
         check(![IsiXVTKTIFF hasFluoViewHeaderAtPath:pages], "a plain TIFF has no FluoView header");
         error = nil;
         check([IsiXVTKTIFF fluoViewHeaderOfFileAtPath:pages error:&error] == nil &&
@@ -218,6 +234,30 @@ int main(int argc, char **argv)
               header.dimensions[3].initial == 'C' && header.dimensions[2].origin == 1.5 &&
               header.dimensions[2].resolution == 2.25,
               "each dimension has its name, initial, size, origin and resolution");
+        // A stack of 20 slices and 2 channels, its Y and Z origins zero or not.
+        for (int placed = 0; placed < 2; placed++) {
+            NSString *file = [folder stringByAppendingPathComponent:placed ? @"stack-placed.tif" : @"stack.tif"];
+            NSArray<IsiXVTKFluoViewDimension *> *read = [IsiXVTKTIFF fluoViewHeaderOfFileAtPath:file error:NULL].dimensions;
+            const struct { const char *name; NSUInteger size; double origin, resolution; } expected[10] = {
+                {"X", 6, placed ? 1500.5 : 0, 0.25}, {"Y", 4, placed ? -103.4 : 0, 0.5},
+                {"Z", 20, placed ? 12.5 : 0, 1.75}, {"Ch", 2, 0, 1}, {""}, {""}, {""}, {""}, {""}, {""}};
+            bool same = read.count == 10;
+            for (int i = 0; same && i < 10; i++)
+                same = !strcmp(read[i].name.UTF8String, expected[i].name) && read[i].initial == expected[i].name[0] &&
+                    read[i].size == expected[i].size && read[i].origin == expected[i].origin &&
+                    read[i].resolution == expected[i].resolution;
+            check(same, placed ? "20 slices and 2 channels, away from the origin, are read as written"
+                               : "20 slices and 2 channels at the origin are read as written");
+        }
+        // One byte short of the ten dimensions.
+        NSString *shortTag = [folder stringByAppendingPathComponent:@"short.tif"];
+        error = nil;
+        check(![IsiXVTKTIFF hasFluoViewHeaderAtPath:shortTag] &&
+              [IsiXVTKTIFF fluoViewHeaderOfFileAtPath:shortTag error:&error] == nil &&
+              error.code == IsiXVTKErrorCodeNoFluoViewHeader &&
+              [IsiXVTKTIFF pagesOfFileAtPath:shortTag error:NULL].count == 3 &&
+              [IsiXVTKTIFF hasFluoViewHeaderAtPath:[folder stringByAppendingPathComponent:@"complete.tif"]],
+              "a header without its ten dimensions is refused and its file is a plain TIFF of three pages");
         NSXMLDocument *xml = [IsiXVTKTIFF fluoViewXMLOfFileAtPath:fluoview];
         check([[[xml.rootElement elementsForName:@"Acquisition Parameters"].firstObject elementsForName:@"Date"].firstObject
                   .stringValue isEqualToString:@"02/29/2024"], "its description is the XML of the metadata window");
@@ -252,9 +292,18 @@ int main(int argc, char **argv)
 with tempfile.TemporaryDirectory(prefix='isix-vtk-tiff-') as folder:
     work = Path(folder)
     (work / 'pages.tif').write_bytes(tiff([(5, 9), (7, 3)]))
+    for orientation in range(1, 9):
+        tag = (274, 3, 1, struct.pack('<H', orientation))
+        (work / f'orientation{orientation}.tif').write_bytes(tiff([(5, 9), (7, 6)], [tag]))
     fluoview = fluoview_header([('X', 6, 0.0, 0.5), ('Y', 4, -1.0, 0.75), ('Z', 3, 1.5, 2.25), ('Ch', 2)])
     (work / 'fluoview.tif').write_bytes(tiff([(6, 4)], [(270, 2, len(DESCRIPTION), DESCRIPTION),
                                                         (34361, 1, len(fluoview), fluoview)]))
+    for name, origins in (('stack', (0.0, 0.0, 0.0)), ('stack-placed', (1500.5, -103.4, 12.5))):
+        stack = fluoview_header([('X', 6, origins[0], 0.25), ('Y', 4, origins[1], 0.5), ('Z', 20, origins[2], 1.75),
+                                 ('Ch', 2, 0.0, 1.0)])
+        (work / (name + '.tif')).write_bytes(tiff([(6, 4)] * 40, [(34361, 1, len(stack), stack)]))
+    for name, length in (('short', 1283), ('complete', 1284)):
+        (work / (name + '.tif')).write_bytes(tiff([(6, 4)] * 3, [(34361, 1, length, fluoview[:length])]))
     (work / 'text.tif').write_text('not a TIFF at all')
     # A header whose first directory lies past the end of the file.
     (work / 'damaged.tif').write_bytes(b'II*\0' + struct.pack('<I', 1 << 20) + b'\0' * 16)
@@ -288,7 +337,12 @@ with tempfile.TemporaryDirectory(prefix='isix-vtk-tiff-') as folder:
     if former is None:
         print('skipped: the history does not reach FVTiff.m')
         raise SystemExit(2)
-    (work / 'FVTiff.m').write_bytes(history_reference.show(former, 'Horos/Sources/FVTiff.m'))
+    text = history_reference.show(former, 'Horos/Sources/FVTiff.m')
+    advance = b'data += sizeof(FV_MM_DIM_INFO);'
+    if text.count(advance) != 1:
+        print('FAIL: the former FVTiff.m does not advance from one dimension to the next as this test expects')
+        raise SystemExit(1)
+    (work / 'FVTiff.m').write_bytes(text.replace(advance, b'data += 100;'))
     (work / 'FVTiff.h').write_bytes(history_reference.show(former, 'Horos/Sources/FVTiff.h'))
     (work / 'former.m').write_text(FORMER_DRIVER)
     built = subprocess.run(['xcrun', 'clang', '-fno-objc-arc', str(work / 'former.m'), str(work / 'FVTiff.m'),

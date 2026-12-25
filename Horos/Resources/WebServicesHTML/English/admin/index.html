@@ -12,7 +12,10 @@
 		%[FOREACH:Users:User%
 		<div><a href="/admin/user?name=%U:User.name%">→ %X:User.name%</a></div>
 		%]FOREACH:Users:User%
-		<form method="GET" action="/admin/user"><button type="submit" name="action" value="new">Create New User</button></form>
+		<form method="POST" action="/admin/user">
+			<input type="hidden" name="formToken" value="%X:Info.formToken%" />
+			<button type="submit" name="action" value="new">Create New User</button>
+		</form>
 	</div>
 </div>
 	

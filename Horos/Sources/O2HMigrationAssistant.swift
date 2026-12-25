@@ -30,7 +30,7 @@
 import Cocoa
 import IsiXPreferences
 
-/// Offers, at startup, to import the database of an OsiriX installation
+/// Offers, at startup, to import the studies of an OsiriX installation
 /// (~/Documents/OsiriX Data/DATABASE.noindex), and remembers the answer in
 /// O2H_MIGRATION_USER_ACTION.
 ///
@@ -177,25 +177,27 @@ public final class O2HMigrationAssistant: NSWindowController {
         window?.close()
     }
 
+    /// Imports the studies as File > Import > Import Studies from Horos or
+    /// OsiriX does (LegacyStudiesImport): with the database beside the images,
+    /// its dialog counts them and leaves out what the former application had
+    /// deleted, and the albums, comments and states come with them. Without
+    /// that database the folder is copied whole, whatever the Database settings
+    /// say. The answer counts as given once an import began: until then it is
+    /// "Ask me later", and so it stays when the user cancels that dialog.
     @IBAction @objc(doMigrationFromOsiriX:)
     public func doMigrationFromOsiriX(_ sender: Any!) {
-        O2HMigrationAssistant.record(O2HMigrationAssistant.migrationAccepted)
+        O2HMigrationAssistant.record(O2HMigrationAssistant.migrationPostponed)
 
-        DispatchQueue.main.async {
-            let osirixPath = O2HMigrationAssistant.osirixDatabasePath
+        // This window is modal: it closes before the dialog of the import opens.
+        let browser: BrowserController? = browserController
+        window?.close()
 
-            var isDirectory: ObjCBool = false
-            if FileManager.default.fileExists(atPath: osirixPath, isDirectory: &isDirectory) && isDirectory.boolValue {
-                // The files of the former application are always copied into
-                // the database, whatever the Database settings say: this
-                // import is told so, and the settings are not written.
-                self.browserController?.droppedFiles.add([osirixPath], overriding: [
-                    "COPYDATABASE": NSNumber(value: true),
-                    "COPYDATABASEMODE": NSNumber(value: Int(always)), // AppController.h: always = 0
-                ])
+        guard let browser, O2HMigrationAssistant.isOsiriXInstalled() else { return }
+        let osirixPath = O2HMigrationAssistant.osirixDatabasePath
+        onMainRunLoop {
+            LegacyStudiesImport.shared.importImagesFolder(osirixPath, into: browser, copyingWholeFolder: true) { started in
+                if started { O2HMigrationAssistant.record(O2HMigrationAssistant.migrationAccepted) }
             }
-
-            self.window?.close()
         }
     }
 }

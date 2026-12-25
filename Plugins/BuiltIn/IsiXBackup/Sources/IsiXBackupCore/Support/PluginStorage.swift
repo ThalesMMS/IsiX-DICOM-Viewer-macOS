@@ -41,7 +41,7 @@ public struct PluginStorage: Sendable {
     /// Creates `directory` with permissions `0700`, or brings an existing one
     /// (and the files in it) back to `0700`/`0600`. Refuses a symbolic link or
     /// a file in its place.
-    public static func prepare(directory: URL, fileManager: FileManager = .default) throws -> PluginStorage {
+    public static func prepare(directory: URL, fileManager: FileManager = .default, repairFiles: Bool = true) throws -> PluginStorage {
         let path = directory.path
         if let attributes = try? fileManager.attributesOfItem(atPath: path) {
             guard attributes[.type] as? FileAttributeType == .typeDirectory else {
@@ -52,6 +52,8 @@ public struct PluginStorage: Sendable {
                                             attributes: [.posixPermissions: directoryPermissions])
         }
         try fileManager.setAttributes([.posixPermissions: directoryPermissions], ofItemAtPath: path)
+        // The compressed store can have millions of files. Its writer already sets 0600.
+        guard repairFiles else { return PluginStorage(directory: directory) }
         for name in try fileManager.contentsOfDirectory(atPath: path) {
             let file = (path as NSString).appendingPathComponent(name)
             if (try? fileManager.attributesOfItem(atPath: file))?[.type] as? FileAttributeType == .typeRegular {

@@ -110,10 +110,7 @@ public final class IVUSImportTriage: NSObject {
 
     @objc(detectDICOMAtPath:)
     public static func detectDICOM(atPath path: String) -> Bool {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else {
-            return false
-        }
-        return hasDICOMPreamble(data)
+        DICOMTriageReader(path: path)?.hasPreamble == true
     }
 
     @objc(assessPath:)
@@ -123,7 +120,7 @@ public final class IVUSImportTriage: NSObject {
 
     /// The assessment of a file another triage may also be reading.
     static func assess(_ file: DICOMTriageFile) -> IVUSImportAssessment {
-        guard let data = file.data, hasDICOMPreamble(data), let parsed = file.parsed else {
+        guard let parsed = file.parsed else {
             return IVUSImportAssessment(
                 detectedDICOM: false, appliesToFile: false,
                 sopClassUID: nil, modality: nil, manufacturer: nil,
@@ -145,15 +142,18 @@ public final class IVUSImportTriage: NSObject {
         let rows = parsed.int(group: 0x0028, element: 0x0010) ?? 0
         let columns = parsed.int(group: 0x0028, element: 0x0011) ?? 0
         let bitsAllocated = parsed.int(group: 0x0028, element: 0x0100) ?? 0
-        let samples = max(parsed.int(group: 0x0028, element: 0x0002) ?? 1, 1)
+        let samples = parsed.int(group: 0x0028, element: 0x0002) ?? 1
         let photometric = parsed.string(group: 0x0028, element: 0x0004)
         let hasRegions = parsed.contains(group: 0x0018, element: 0x6011)
         let acquisition = parsed.string(group: 0x0018, element: 0x3100)
         let hasAcquisition = acquisition != nil
         let modalityName = (modality ?? "").trimmingCharacters(in: .whitespaces).uppercased()
-        let applies = modalityName == "US" || modalityName == "IVUS"
-            || ultrasoundSOPClasses.contains(sop ?? "")
-            || hasRegions || hasAcquisition
+        // The report or the raw data of an ultrasound exam carries its modality and
+        // has no image to judge: the other gate answers for it.
+        let applies = !parsed.isStoredWithoutImage
+            && (modalityName == "US" || modalityName == "IVUS"
+                || ultrasoundSOPClasses.contains(sop ?? "")
+                || hasRegions || hasAcquisition)
         let hasPaletteLUT = parsed.contains(group: 0x0028, element: 0x1101)
             || parsed.contains(group: 0x0028, element: 0x1102)
             || parsed.contains(group: 0x0028, element: 0x1103)
@@ -177,11 +177,25 @@ public final class IVUSImportTriage: NSObject {
         var reasons: [String] = []
         var error: String?
 
-        if rows < 1 || columns < 1 {
+        // A malformed file can use a wider VR for these US attributes. Three
+        // 16-bit factors and at most four bytes per sample fit in a 64-bit Int.
+        let validCount = 1...Int(UInt16.max)
+        if !validCount.contains(rows) || !validCount.contains(columns) {
             let text = "image size is \(rows) by \(columns), which the thumbnail stack cannot load"
             reasons.append(text)
             error = text
-        } else if bitsAllocated != 8 && bitsAllocated != 16 && bitsAllocated != 32 {
+        } else if !validCount.contains(samples) {
+            let text = "SamplesPerPixel is \(samples), which the pixel stack cannot load"
+            reasons.append(text)
+            error = text
+        } else if let bits = parsed.floatingPixelBits {
+            if let text = DICOMImportRules.floatingPixelDataProblem(
+                columns: columns, rows: rows, frames: frames, samples: samples, allocated: bitsAllocated, bits: bits,
+                photometry: photometric, length: UInt(parsed.pixelDataBytes), complete: parsed.completeFloatingPixels) {
+                reasons.append(text)
+                error = text
+            }
+        } else if bitsAllocated != 8 && bitsAllocated != 16 && bitsAllocated != 32 && !parsed.hasDrawnOneBitPixels {
             let text = "BitsAllocated is \(bitsAllocated), which the pixel stack cannot load"
             reasons.append(text)
             error = text
@@ -196,7 +210,7 @@ public final class IVUSImportTriage: NSObject {
         } else if parsed.encapsulated == false {
             let bytesPerSample = max(bitsAllocated / 8, 1)
             // Native YBR_FULL_422 stores two samples per pixel of the three it declares.
-            let oneFrame = rows * columns * bytesPerSample
+            let oneFrame = bitsAllocated == 1 ? OneBitPixels.byteCount(rows * columns) : rows * columns * bytesPerSample
                 * DICOMImportRules.storedSamplesPerPixel(samples, photometricInterpretation: photometric)
             if oneFrame > 0 && parsed.pixelDataBytes > 0 && parsed.pixelDataBytes < oneFrame {
                 let text = "Pixel Data is \(parsed.pixelDataBytes) bytes where \(oneFrame) are needed for one frame"
@@ -218,11 +232,6 @@ public final class IVUSImportTriage: NSObject {
             hasPaletteLUT: hasPaletteLUT,
             recordedError: error, incompatibilityReasons: reasons,
             thumbnailCompatible: thumbnailOK, mayMergeIntoIncoming: thumbnailOK)
-    }
-
-    private static func hasDICOMPreamble(_ data: Data) -> Bool {
-        guard data.count >= 132 else { return false }
-        return data[128..<132].elementsEqual("DICM".utf8)
     }
 
 }

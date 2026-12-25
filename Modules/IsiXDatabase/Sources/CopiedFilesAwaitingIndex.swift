@@ -10,6 +10,73 @@
 
 import Foundation
 
+/// Publish each copied file under its allocated name only after the reader
+/// and writer have both finished. Other imports may use the same folder.
+public enum DatabaseFileCopy {
+    /// The header is what the indexer opens. Publish it only after its
+    /// matching image is in place, retaining both originals on failure.
+    public static func movePair(header: String, image: String, to storedHeader: String, beside storedImage: String) throws {
+        let manager = FileManager.default
+        guard try manager.attributesOfItem(atPath: image)[.type] as? FileAttributeType == .typeRegular else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        try copy(image, to: storedImage, readOnly: false)
+        do {
+            try manager.moveItem(atPath: header, toPath: storedHeader)
+        } catch {
+            _ = unlink(storedImage)
+            throw error
+        }
+        _ = unlink(image)
+    }
+
+    /// The same for a pair that stays where it is. Neither file is left in the
+    /// data folder when the other cannot be copied; `image` is nil when the
+    /// header has none beside it, and is then no image.
+    public static func copyPair(header: String, image: String?, to storedHeader: String, beside storedImage: String, readOnly: Bool) throws {
+        guard let image else { throw CocoaError(.fileNoSuchFile) }
+        try copy(image, to: storedImage, readOnly: readOnly)
+        do {
+            try copy(header, to: storedHeader, readOnly: readOnly)
+        } catch {
+            _ = unlink(storedImage)
+            throw error
+        }
+    }
+
+    public static func copy(_ source: String, to destination: String, readOnly: Bool) throws {
+        let original = URL(fileURLWithPath: source).resolvingSymlinksInPath()
+        let info = try original.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard info.isRegularFile == true, let size = info.fileSize else { throw CocoaError(.fileReadUnknown) }
+        try publish(destination) { temporary in
+            if readOnly {
+                let task = Process()
+                task.executableURL = URL(fileURLWithPath: "/bin/cp")
+                task.arguments = [original.path, temporary]
+                task.standardError = FileHandle.nullDevice
+                try task.run()
+                task.waitUntilExit()
+                guard task.terminationReason == .exit && task.terminationStatus == 0 else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+            } else {
+                try FileManager.default.copyItem(atPath: original.path, toPath: temporary)
+            }
+            let copied = try URL(fileURLWithPath: temporary).resourceValues(forKeys: [.fileSizeKey])
+            guard copied.fileSize == size else { throw CocoaError(.fileWriteUnknown) }
+        }
+    }
+
+    static func publish(_ destination: String, rename volume: VolumeRename = .system, writer: (String) throws -> Void) throws {
+        let folder = (destination as NSString).deletingLastPathComponent
+        let temporary = (folder as NSString).appendingPathComponent(".copy-\(UUID().uuidString)")
+        defer { _ = unlink(temporary) }
+        try writer(temporary)
+        let code = volume.withoutReplacing(temporary, destination)
+        guard code == 0 else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+    }
+}
+
 /// The files one copy put in the data folder of a database, one at a time,
 /// and has not indexed yet.
 ///
@@ -23,6 +90,10 @@ import Foundation
 /// file cut short by the crash is not taken for a copy. What was written down
 /// is struck out when an indexing ran to its end; what stays is indexed at
 /// the next launch.
+///
+/// The scan of the incoming folder keeps what it moves here too, each file
+/// written down before its move: a rename is whole or did not happen, and a
+/// file that is not in the data folder is not looked for.
 ///
 /// For one thread: the copy that owns it.
 public final class CopiedFilesAwaitingIndex {

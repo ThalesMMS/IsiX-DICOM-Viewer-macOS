@@ -24,6 +24,8 @@ import Foundation
     @objc let tag: UInt32
     @objc let vr: String
     @objc let values: [Any]
+    /// Pixel data read in fragments, compressed: its one value is these, as the file has them.
+    @objc var isEncapsulated = false
 
     @objc init(tag: UInt32, vr: String, values: [Any]) {
         self.tag = tag
@@ -224,14 +226,16 @@ import Foundation
         guard transferSyntax == explicitLittleEndian || transferSyntax == implicitLittleEndian else { return nil }
         let explicit = transferSyntax == explicitLittleEndian
         var dataset = elements.filter { $0.tag >> 16 != 0x0002 && $0.vr != "SQ" && $0.tag & 0xFFFF != 0 }.sorted { $0.tag < $1.tag }
-        // Text that is not ASCII is written in Latin-1 when the plugin declared
-        // ISO_IR 100, and otherwise in UTF-8, declared as ISO_IR 192.
-        let declared = (dataset.first { $0.tag == 0x0008_0005 }?.values.first as? String)?.trimmingCharacters(in: .whitespaces)
-        let encoding: String.Encoding = declared == "ISO_IR 100" ? .isoLatin1 : .utf8
+        // Text that is not ASCII is written in Latin-1 when ISO_IR 100 is
+        // declared, and otherwise in UTF-8, declared as ISO_IR 192 whatever
+        // set the file the text comes from had.
+        let declared = dataset.first { $0.tag == 0x0008_0005 }?.values.map { text($0, vr: "CS").trimmingCharacters(in: .whitespaces) }
+        let encoding: String.Encoding = declared == ["ISO_IR 100"] ? .isoLatin1 : .utf8
         let nonASCII = dataset.contains { element in
             characterSetVRs.contains(element.vr) && element.values.contains { !text($0, vr: element.vr).allSatisfy(\.isASCII) }
         }
-        if nonASCII && declared == nil {
+        if nonASCII && encoding == .utf8 {
+            dataset.removeAll { $0.tag == 0x0008_0005 }
             dataset.append(IsiXLegacyDICOMElement(tag: 0x0008_0005, vr: "CS", values: ["ISO_IR 192"]))
             dataset.sort { $0.tag < $1.tag }
         }
@@ -285,10 +289,12 @@ import Foundation
 
     private static let undefinedLength: UInt32 = 0xFFFF_FFFF
 
-    /// Values of an element as the legacy framework gave them.
-    private static func values(of bytes: Data, vr: String) -> [Any] {
+    /// Values of an element as the legacy framework gave them; the text of the
+    /// character set VRs in the dataset's set, when it declares one.
+    private static func values(of bytes: Data, vr: String, characterSet: IsiXLegacyCharacterSet? = nil) -> [Any] {
         if textVRs.contains(vr) {
-            var text = String(data: bytes, encoding: .utf8) ?? String(data: bytes, encoding: .isoLatin1) ?? ""
+            var text = (characterSetVRs.contains(vr) ? characterSet?.text(of: bytes) : nil)
+                ?? String(data: bytes, encoding: .utf8) ?? String(data: bytes, encoding: .isoLatin1) ?? ""
             while let last = text.last, last == " " || last == "\0" { text.removeLast() }
             let parts = ["LT", "ST", "UT", "UR"].contains(vr) ? [text] : text.components(separatedBy: "\\")
             return parts.map { part -> Any in
@@ -383,6 +389,8 @@ import Foundation
         }
         if transferSyntax == explicitBigEndian || transferSyntax == deflatedExplicitLittleEndian { return nil }
         let explicit = transferSyntax != implicitLittleEndian
+        // Declared before any text of the dataset: the elements are in the order of their tags.
+        var characterSet: IsiXLegacyCharacterSet?
         while reader.offset < data.count {
             guard let group = reader.u16(reader.offset), let element = reader.u16(reader.offset + 2),
                   let header = elementHeader(reader, at: reader.offset, explicit: explicit) else { return nil }
@@ -392,7 +400,9 @@ import Foundation
                     // Encapsulated pixel data: everything up to the sequence delimiter, as it is.
                     guard let end = skipUndefined(reader, from: header.valueOffset, explicit: explicit),
                           let bytes = reader.bytes(header.valueOffset, end - header.valueOffset) else { return nil }
-                    elements.append(IsiXLegacyDICOMElement(tag: tag, vr: "OB", values: [bytes]))
+                    let pixels = IsiXLegacyDICOMElement(tag: tag, vr: "OB", values: [bytes])
+                    pixels.isEncapsulated = true
+                    elements.append(pixels)
                     reader.offset = end
                 } else {
                     guard let end = skipUndefined(reader, from: header.valueOffset, explicit: explicit) else { return nil }
@@ -402,7 +412,9 @@ import Foundation
                 continue
             }
             guard let bytes = reader.bytes(header.valueOffset, Int(header.length)) else { return nil }
-            elements.append(IsiXLegacyDICOMElement(tag: tag, vr: header.vr, values: header.vr == "SQ" ? [] : values(of: bytes, vr: header.vr)))
+            let decoded = header.vr == "SQ" ? [] : values(of: bytes, vr: header.vr, characterSet: characterSet)
+            if tag == 0x0008_0005 { characterSet = IsiXLegacyCharacterSet(terms: decoded.compactMap { $0 as? String }) }
+            elements.append(IsiXLegacyDICOMElement(tag: tag, vr: header.vr, values: decoded))
             reader.offset = header.valueOffset + Int(header.length)
         }
         return IsiXLegacyDICOMDataset(transferSyntax: transferSyntax, elements: elements)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A viewer never keeps a fused or registered viewer that was freed.
+"""A viewer never keeps a fused or registered viewer that was freed, or that shows another anatomy.
 
 A 2D viewer keeps the viewer of its fused series, and its registered one,
 without retaining them, as the plugin SDK has those instance variables kept,
@@ -29,6 +29,15 @@ memory:
 - a registered viewer freed;
 - a fused viewer the register never knew, written from outside and freed;
 - the fusion of two other viewers, which stays.
+
+So is the change of the series of a viewer others are registered on (the same
+section, with the rule of ViewerReferenceLines.swift, which is compiled whole):
+the registration ends, in both ways it is read, with a series of another frame
+of reference, or of an unknown one that is another series, after which the lines
+and the synchronization go by study and frame of reference again; it stays with
+another series of the same frame, and with the same series read again. The call
+is checked in ViewerSeriesLoad.swift: the former frame is read before the series
+is released, the new one once the first image is shown.
 
 The negative control is run too: the same probe with the freeing and the
 closing as they were (the fusion ended by the viewer's own call alone) must
@@ -79,6 +88,16 @@ assert closed, 'the closing of a viewer window no longer has the other viewers f
 
 graph = (SOURCES / 'ViewerSessionGraph.swift').read_text(encoding='utf-8')
 assert 'processGraph.viewerRegistry.viewerWasMade(viewer)' in graph, 'the graph of a viewer no longer says the viewer was made'
+
+load = (SOURCES / 'ViewerSeriesLoad.swift').read_text(encoding='utf-8')
+replaced = load[load.index('    private func replace(_ given: GivenSeries'):]
+steps = ['let previousFrame = viewer.horos_imageView?.curDCM?.frameofReferenceUID', 'finalize(viewerStays: true)',
+         'viewer.horos_imageView?.setIndexWithReset(0, true)',
+         'ViewerFusion.seriesChanged(in: viewer, from: previousFrame, to: viewer.horos_imageView?.curDCM?.frameofReferenceUID,',
+         'viewer.horos_imageView?.becomeMainWindow()']
+places = [replaced.find(step) for step in steps]
+assert -1 not in places and places == sorted(places), \
+    f'the change of a series no longer ends the registrations on it between its first image and the next synchronization: {places}'
 
 DOUBLES = r'''
 import Foundation
@@ -281,6 +300,33 @@ nonisolated(unsafe) let former = CommandLine.arguments.contains("former")
         a = nil
     }
 
+    // The viewer another is registered on shows another series.
+    for (previous, new, sameSeries, stays) in [
+        ("1.2.3", "9.8.7", false, false), ("1.2.3", "1.2.3", false, true), ("1.2.3 ", "1.2.3", false, true),
+        (nil, nil, true, true), (nil, nil, false, false), ("", "", true, true), ("", "", false, false),
+        ("1.2.3", nil, false, false), ("", "1.2.3", false, false), ("1.2.3", "1.2.3", true, true),
+    ] as [(String?, String?, Bool, Bool)] {
+        let registry = ViewerRegistry()
+        let reference = ViewerController("reference", registry: registry), moved = ViewerController("moved", registry: registry)
+        let another = ViewerController("another", registry: registry), onAnother = ViewerController("onAnother", registry: registry)
+        moved.horos_assignRegisteredViewer(reference)
+        onAnother.horos_assignRegisteredViewer(another)
+        moved.fuse(with: reference)
+        ViewerFusion.seriesChanged(in: reference, from: previous, to: new, sameSeries: sameSeries, among: registry.aliveViewers)
+        let what = "\(previous ?? "none") to \(new ?? "none")\(sameSeries ? ", the same series" : "")"
+        let registered = moved._registeredViewer.holds(reference) || reference._registeredViewer.holds(moved)
+        check(registered == stays, "the registration \(stays ? "ended" : "stayed") with the change from \(what)")
+        check(onAnother._registeredViewer.holds(another), "a registration on another viewer ended with the change from \(what)")
+        check(moved._blendingController.holds(reference) && moved.ended == 0, "a fusion ended with the change of a registration")
+        // Two studies, as the application's own preferences relate them.
+        let world = ViewerReferenceLines.sameThreeDWorld(destinationFrame: "1.2.3", sourceFrame: new, destinationStudy: "A", sourceStudy: "B",
+                                                         useFrameOfReference: true)
+        check(ViewerReferenceLines.admitSynchronization(sameWorld: world, registered: registered, sameStudyOnly: true, manualSync: false) == stays
+              && ViewerReferenceLines.shouldComputeLines(sameWorld: world, registered: registered) == stays,
+              "the synchronization or the lines do not go by the registration after the change from \(what)")
+        for viewer in [moved, onAnother] { viewer.horos_assignBlendingController(nil); viewer.horos_assignRegisteredViewer(nil) }
+    }
+
     // The fusion of two other viewers stays.
     do {
         let registry = ViewerRegistry()
@@ -319,6 +365,7 @@ with tempfile.TemporaryDirectory() as tmp:
     binary = tmp / 'probe'
     build = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-module-name', 'Probe',
                             str(tmp / 'Doubles.swift'), str(tmp / 'ViewerControllerStorage.swift'), str(tmp / 'main.swift'),
+                            str(SOURCES / 'ViewerReferenceLines.swift'),
                             '-o', str(binary)], capture_output=True, text=True)
     if build.returncode:
         print(build.stderr, file=sys.stderr)
@@ -336,5 +383,6 @@ with tempfile.TemporaryDirectory() as tmp:
         print(f'FAIL: the control found nothing in the former freeing (status {control.returncode})', file=sys.stderr)
         sys.exit(1)
 
-print('PASS: no viewer keeps a fused or registered viewer that closed or was freed, in any order; '
+print('PASS: no viewer keeps a fused or registered viewer that closed or was freed, in any order, or a registration on '
+      'a series of another frame of reference; '
       'the former freeing read a freed viewer')

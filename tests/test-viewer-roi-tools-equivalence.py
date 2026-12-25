@@ -24,9 +24,11 @@ compares everything they produce:
   a blended and of a registered viewer, preferred, selected or not;
 * brush: the filters (in parallel), their sheet and radius, the conversions
   of ovals, polygons and brushes, the merge, -convertBrushPolygon:, and the
-  operations of pixel fills;
-* suv: the SUV sheet, its values, the injection time sheet, the conversion
-  of the pixels and of the window in every case, the end of the sheet;
+  operations of pixel fills. What the conversions did wrong is corrected in
+  the reference first;
+* suv: for the historical conversion only, the SUV sheet, injection time,
+  pixels and window. Current SUVbw applies stricter input checks. Its
+  references are test-suvbw-reference.py and test-suv-decay-correction.py.
 * tools: the brush palette and the calcium scoring window (open, closing),
   the calibration warning, -newROI:, -newPoint::, -roiLock, and the
   calibration number of many entries in several locales.
@@ -44,7 +46,7 @@ stand-ins of the viewer, its image view, slices, ROIs, panels and the
 classes they call, which record what they are given; the two records must be
 identical.
 
-    python3 tests/test-viewer-roi-tools-equivalence.py [--reference REV] [--current REV] [--dump DIR]
+    python3 tests/test-viewer-roi-tools-equivalence.py [--scenario undo] [--reference REV] [--current REV] [--dump DIR]
 """
 import argparse
 import difflib
@@ -76,8 +78,10 @@ SCENARIOS = ['undo', 'volumelength', 'geometry', 'brush', 'suv', 'tools']
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument('--reference')
 parser.add_argument('--current')
+parser.add_argument('--scenario', choices=SCENARIOS, action='append')
 parser.add_argument('--dump', type=Path, help='write the programs and the records of both to this folder')
 args = parser.parse_args()
+scenarios = args.scenario or SCENARIOS
 
 HEADER = r'''#pragma clang diagnostic ignored "-Wnullability-completeness"
 #import <Cocoa/Cocoa.h>
@@ -154,7 +158,7 @@ extern NSMutableArray *harnessWindows;
 /// A new window named `name` (+1).
 HarnessWindow *NewWindow(NSString *name);
 
-@class ViewerController, DCMView, ROI;
+@class ViewerController, DCMView, ROI, DicomImage;
 
 /// A slice: its geometry and PET values, as DCMPix.h declares them.
 @interface DCMPix : NSObject {
@@ -169,6 +173,10 @@ HarnessWindow *NewWindow(NSString *name);
 @property(nonatomic, setter=setRGB:) BOOL isRGB;
 @property double pixelSpacingX, pixelSpacingY;
 @property(readonly) double originX, originY, originZ;
+@property(readonly) BOOL isOriginDefined;
+@property(copy) NSString *frameofReferenceUID;
+@property(retain) DicomImage *harnessImage;
+- (DicomImage*) imageObj;
 @property(readonly) float philipsFactor;
 @property(readonly) BOOL hasSUV;
 @property(nonatomic) float patientsWeight, halflife, radionuclideTotalDose, radionuclideTotalDoseCorrected, decayFactor;
@@ -217,12 +225,19 @@ HarnessWindow *NewWindow(NSString *name);
 @property(nonatomic, retain, getter=comments, setter=setComments:) NSString *commentsString;
 @property(nonatomic, getter=ROImode, setter=setROIMode:) NSInteger roImode;
 @property(nonatomic) BOOL locked, isAliased, isSpline;
+@property(nonatomic, copy) NSUUID *persistentID;
+@property(nonatomic, assign) DCMPix *pix;
+@property BOOL isUnlistedCopy;
+- (ROI *)undoCopy;
+- (nullable NSData *)editedContent; // what tells who edited a length: every one is this viewer's here
++ (void)releasingAnnounced:(void (NS_NOESCAPE ^)(void))body;
 @property(nonatomic) NSTimeInterval groupID;
 @property(nonatomic) float thickness, opacity;
 @property(nonatomic, getter=rgbcolor, setter=setColor:) RGBColor rgbcolor;
 @property(nonatomic, assign) DCMView *curView;
 @property(nonatomic, setter=setROIRect:) NSRect rect;
 @property(nonatomic) double pixelSpacingX, pixelSpacingY;
+@property(nonatomic) NSPoint imageOrigin;
 @property(readonly) unsigned char *textureBuffer;
 @property(readonly) int textureWidth, textureHeight, textureUpLeftCornerX, textureUpLeftCornerY;
 @property(copy) NSString *label;
@@ -234,6 +249,8 @@ HarnessWindow *NewWindow(NSString *name);
 - (NSPoint) pointAtIndex:(NSUInteger)index NS_SWIFT_NAME(point(at:));
 - (void) addPoint:(NSPoint)point NS_SWIFT_NAME(addPoint(_:));
 - (void) mergeWithTexture:(ROI*)r NS_SWIFT_NAME(merge(withTexture:));
+- (void) addMarginToBuffer:(int)margin;
+- (void) setColor:(RGBColor)color globally:(BOOL)globally;
 - (BOOL) reduceTextureIfPossible;
 + (NSPoint) pointBetweenPoint:(NSPoint)a and:(NSPoint)b ratio:(float)r NS_SWIFT_NAME(pointBetweenPoint(_:and:ratio:));
 /// What tells one state of the ROI from another, for the undo of the viewer.
@@ -264,12 +281,13 @@ HarnessWindow *NewWindow(NSString *name);
 
 @interface DicomSeries : NSObject
 @property(retain) DicomStudy *study;
-@property(copy) NSString *seriesDICOMUID;
+@property(copy) NSString *seriesDICOMUID, *name;
 @end
 
 @interface DicomStudy : NSObject
 @property(retain) NSMutableDictionary *harnessPaths;
 @property(retain) DicomSeries *harnessSRSeries;
+@property(copy) NSString *studyInstanceUID;
 - (NSString*) roiPathForImage:(DicomImage*)image NS_SWIFT_NAME(roiPath(forImage:));
 - (DicomSeries*) roiSRSeries;
 @end
@@ -343,6 +361,8 @@ NS_SWIFT_NAME(ROIIntersliceGeometry)
 @interface PaletteController : NSWindowController
 @property BOOL windowWillClose;
 - (id) initWithViewer:(ViewerController*)viewer;
+// An open palette gives its mode to the viewer (tests/test-brush-palette-viewers.py).
+- (void) applyModeTo:(ViewerController*)viewer NS_SWIFT_NAME(applyMode(to:));
 @end
 
 @interface CalciumScoringWindowController : NSWindowController
@@ -390,6 +410,7 @@ NS_SWIFT_NAME(ROIIntersliceGeometry)
 }
 @property(nonatomic, retain) NSDate *injectionDateTime;
 @property(retain) ViewerController *blendedWindow;
+@property(copy) NSString *harnessStudy;
 @property(retain) NSMutableArray *harnessSelected, *harnessApply;
 - (NSMutableArray*) selectedROIs;
 - (ROI*) selectedROI;
@@ -403,6 +424,7 @@ NS_SWIFT_NAME(ROIIntersliceGeometry)
 - (void) horosLoadViewerPanels;
 - (ViewerController*) blendingController NS_SWIFT_NAME(blending());
 - (ViewerController*) registeredViewer;
+- (NSString*) studyInstanceUID;
 - (NSMutableArray*) roiList;
 - (NSMutableArray*) pixList;
 - (DCMView*) imageView;
@@ -684,6 +706,8 @@ HarnessWindow *NewWindow(NSString *name) {
 - (void) setAcquisitionTime:(NSDate*)v { Record([NSString stringWithFormat: @"%@ acquisitionTime %@", Name(self), Name(v)]); [v retain]; [_acquisitionTime release]; _acquisitionTime = v; }
 - (void) setRadiopharmaceuticalStartTime:(NSDate*)v { Record([NSString stringWithFormat: @"%@ radiopharmaceuticalStartTime %@", Name(self), Name(v)]); [v retain]; [_radiopharmaceuticalStartTime release]; _radiopharmaceuticalStartTime = v; }
 - (void) setSUVConverted:(BOOL)v { Record([NSString stringWithFormat: @"%@ SUVConverted %d", Name(self), v]); _SUVConverted = v; }
+- (BOOL) isOriginDefined { return YES; }
+- (DicomImage*) imageObj { return self.harnessImage; }
 - (void) setDisplaySUVValue:(BOOL)v { Record([NSString stringWithFormat: @"%@ displaySUVValue %d", Name(self), v]); _displaySUVValue = v; }
 - (void) computePixMinPixMax { Record([NSString stringWithFormat: @"%@ computePixMinPixMax", Name(self)]); }
 - (void) computeTotalDoseCorrected {
@@ -734,6 +758,9 @@ static NSString *Points(NSArray *points) {
 }
 
 @implementation ROI
+- (ROI *)undoCopy { return [[self copy] autorelease]; }
+- (NSData *)editedContent { return nil; }
++ (void)releasingAnnounced:(void (NS_NOESCAPE ^)(void))body { body(); }
 - (instancetype) initWithType:(ToolMode)type :(float)sx :(float)sy :(NSPoint)origin {
     if ((self = [super init])) {
         _type = type; _pixelSpacingX = sx; _pixelSpacingY = sy; _points = [NSMutableArray new];
@@ -793,6 +820,9 @@ static NSString *Points(NSArray *points) {
 - (NSPoint) pointAtIndex:(NSUInteger)index { return [[_points objectAtIndex: index] point]; }
 - (void) addPoint:(NSPoint)point { Record([NSString stringWithFormat: @"%@ addPoint (%a,%a)", Name(self), point.x, point.y]); [_points addObject: [MyPoint point: point]]; }
 - (void) mergeWithTexture:(ROI*)r { Record([NSString stringWithFormat: @"%@ mergeWithTexture %@", Name(self), Name(r)]); }
+// Only the regions of a brush of several are sent these, and those of the scenarios are of one.
+- (void) addMarginToBuffer:(int)margin { Record([NSString stringWithFormat: @"%@ addMargin %d", Name(self), margin]); }
+- (void) setColor:(RGBColor)color globally:(BOOL)globally { Record([NSString stringWithFormat: @"%@ color globally %d", Name(self), globally]); }
 - (BOOL) reduceTextureIfPossible { Record([NSString stringWithFormat: @"%@ reduceTextureIfPossible", Name(self)]); return self.harnessReduceEmpty; }
 + (NSPoint) pointBetweenPoint:(NSPoint)a and:(NSPoint)b ratio:(float)r { return NSMakePoint(a.x + (b.x - a.x) * r, a.y + (b.y - a.y) * r); }
 @end
@@ -925,11 +955,16 @@ static NSArray *Archive(NSString *path) {
 
 @implementation ITKSegmentation3D
 + (NSMutableArray*) extractContour:(unsigned char*)map width:(long)width height:(long)height numPoints:(long)numPoints {
-    // The contour's size is the first byte of the map: one of the test's.
-    long count = map ? map[0] : 0;
-    Record([NSString stringWithFormat: @"extractContour %ldx%ld numPoints %ld -> %ld points", width, height, numPoints, count]);
+    // The contour's size is the first painted byte of the map: one of the test's.
+    // An empty border, which the Objective-C did not give, changes nothing but the place in the map.
+    long left = width, top = height, right = -1, bottom = -1, count = 0;
+    for (long i = 0; map && i < width * height; i++) if (map[i]) {
+        if (!count) count = map[i];
+        left = MIN(left, i % width); right = MAX(right, i % width); top = MIN(top, i / width); bottom = MAX(bottom, i / width);
+    }
+    Record([NSString stringWithFormat: @"extractContour %ldx%ld numPoints %ld -> %ld points", right - left + 1, bottom - top + 1, numPoints, count]);
     NSMutableArray *points = [NSMutableArray array];
-    for (long i = 0; i < count; i++) [points addObject: [MyPoint point: NSMakePoint(i * 1.5 + 0.25, (i % 5) * 2.75 - i / 3.0)]];
+    for (long i = 0; i < count; i++) [points addObject: [MyPoint point: NSMakePoint(left + i * 1.5 + 0.25, top + (i % 5) * 2.75 - i / 4.0)]];
     return points;
 }
 @end
@@ -952,6 +987,7 @@ static long palettes = 0, calciums = 0;
     return self;
 }
 - (NSNibName) windowNibName { return @"PaletteBrush"; }
+- (void) applyModeTo:(ViewerController*)viewer {}
 - (void) dealloc { Record([NSString stringWithFormat: @"%@ dealloc", Name(self)]); [super dealloc]; }
 @end
 
@@ -1029,6 +1065,7 @@ IVAR_IMPLEMENTATIONS
 - (void) horosLoadViewerPanels { Record(@"horosLoadViewerPanels"); }
 - (ViewerController*) blendingController { return blendingController; }
 - (ViewerController*) registeredViewer { return registeredViewer; }
+- (NSString*) studyInstanceUID { return self.harnessStudy; }
 - (NSMutableArray*) roiList { return roiList[curMovieIndex]; }
 - (NSMutableArray*) pixList { return pixList[curMovieIndex]; }
 - (DCMView*) imageView { return imageView; }
@@ -1088,6 +1125,7 @@ static DCMPix *Pix(NSString *name, long z) {
     memcpy(p->orientationValues, o, sizeof(o));
     p->originValues[0] = -12.5 + z * 0.25; p->originValues[1] = 3.75 - z * 0.125; p->originValues[2] = z * 2.5 + 0.0625;
     p.pixelSpacingX = 0.625 + z * 0.001; p.pixelSpacingY = 0.75;
+    p.frameofReferenceUID = @"1.2.840";
     return p;
 }
 
@@ -1095,6 +1133,10 @@ static DCMPix *Pix(NSString *name, long z) {
 static ViewerController *Viewer(int movies, int slices) {
     ViewerController *v = [[[ViewerController alloc] init] autorelease];
     v->maxMovieIndex = movies;
+    v.harnessStudy = @"1.2.3";
+    DicomImage *shown = [[DicomImage new] autorelease];
+    shown.series = [[DicomSeries new] autorelease];
+    shown.series.name = [NSString stringWithFormat: @"series of %@", Name(v)];
     v->imageView = [DCMView new];
     Register(v->imageView, [NSString stringWithFormat: @"%@ view", Name(v)]);
     for (int m = 0; m < movies; m++) {
@@ -1103,6 +1145,7 @@ static ViewerController *Viewer(int movies, int slices) {
         v->roiList[m] = [NSMutableArray new];
         for (int z = 0; z < slices; z++) {
             [v->pixList[m] addObject: Pix([NSString stringWithFormat: @"%@ m%d s%d", Name(v), m, z], z)];
+            [v->pixList[m].lastObject setHarnessImage: shown];
             DicomImage *image = [[DicomImage new] autorelease];
             Register(image, [NSString stringWithFormat: @"%@ image m%d s%d", Name(v), m, z]);
             image->sop = [[NSString stringWithFormat: @"1.2.%d.%d", m, z] retain];
@@ -1426,6 +1469,15 @@ static void Geometry(void) {
         Pick(v, q);
         v->blendingController = blended;
         Pick(v, nil);
+        // Fused with a series of another study, then with the same one registered.
+        blended.harnessStudy = @"1.2.4";
+        Pick(v, q); Pick(blended, nil);
+        Record([NSString stringWithFormat: @"records %@", Name([v horosInterslicePointRecords])]);
+        blended->registeredViewer = v;
+        Pick(v, q);
+        blended->registeredViewer = nil;
+        blended.harnessStudy = @"1.2.3";
+        Pick(v, q);
         v->blendingController = v;
         v->registeredViewer = registered;
         ROI *r1 = R(t2DPoint, @"R1");
@@ -1992,6 +2044,8 @@ extension ROI {
         get { commentsString }
         set { commentsString = newValue }
     }
+    // An edit of the user: the ROIs of these scenarios carry no mark of a generated contour to lose.
+    func editByHand(_ edit: (ROI) -> Void = { _ in }) { edit(self) }
 }
 '''
 
@@ -2033,6 +2087,44 @@ func harnessCalibrationFloat(_ text: NSString?, _ locale: NSLocale, _ value: Uns
 }
 '''
 
+# The plane of an image of these scenarios, as the app's HorosVolumeLengthROI
+# gives it: a measure between slices asks for it.
+IMAGE_PLANE = '''
+import IsiXROI
+
+extension HorosVolumeLengthROI {
+    static func plane(of pix: DCMPix?) -> ROIImagePlane? {
+        guard let pix else { return nil }
+        var single = [Float](repeating: 0, count: 9)
+        pix.orientation(&single)
+        return ROIImagePlane(originX: pix.originX, y: pix.originY, z: pix.originZ, orientation: single.map(Double.init),
+                             spacingX: pix.pixelSpacingX, spacingY: pix.pixelSpacingY, hasFrameOfReference: pix.frameofReferenceUID?.isEmpty == false)
+    }
+}
+'''
+
+# The revised conversion deliberately rejects mixed units and invalid
+# frame factors that the historical implementation would apply. Independent
+# dose and pixel checks replace byte equivalence for those revisions.
+if 'suv' in scenarios and b'func showSUVReference(' in (read(args.current, WINDOW_LEVEL) or b''):
+    scenarios = [name for name in scenarios if name != 'suv']
+    checks = ('test-suvbw-reference.py', 'test-suv-decay-correction.py')
+    if args.scenario:
+        if args.current:
+            sys.exit('Run the independent SUV checks from the selected checkout: ' + ', '.join(checks))
+        import importlib.util
+        if any(importlib.util.find_spec(module) is None for module in ('numpy', 'pydicom')):
+            print('skipped: independent SUV checks need numpy and pydicom')
+            sys.exit(2)
+        for script in checks:
+            status = subprocess.run([sys.executable, str(Path(__file__).with_name(script))]).returncode
+            if status:
+                sys.exit(status)
+        if not scenarios:
+            sys.exit(0)
+    else:
+        print('The current SUV conversion is checked independently by ' + ' and '.join(checks))
+
 reference = args.reference
 if reference is None:
     head = read('HEAD', VC)
@@ -2044,6 +2136,67 @@ reference_vc = read(reference, VC)
 if reference_vc is None or MARK.encode() not in reference_vc:
     sys.exit('FAIL: %s has no Objective-C ROI tools in %s' % (reference, VC))
 reference_vc = reference_vc.decode('latin1')
+
+
+def corrected(before, after, what):
+    """The reference with a defect the Swift no longer has corrected the same way."""
+    if reference_vc.count(before) != 1:
+        sys.exit('FAIL: the reference %s does not %s as expected' % (reference, what))
+    return reference_vc.replace(before, after)
+
+
+# A brush keeps the origin of its image along the rows and columns, by which a
+# paste moves it, and not the first two patient coordinates.
+RAW_ORIGIN = 'imageOrigin: NSMakePoint([[imageView curDCM] originX], [[imageView curDCM] originY])];\n            if( [theNewROI reduce'
+reference_vc = corrected(RAW_ORIGIN, RAW_ORIGIN.replace('NSMakePoint([[imageView curDCM] originX], [[imageView curDCM] originY])',
+                                                        '[DCMPix originCorrectedAccordingToOrientation: [imageView curDCM]]'),
+                         'give a brush its origin')
+# The polygon of an oval is made on a copy: the ROI itself stays an oval.
+OVAL = '    if( selectedROI.type == tOval)\n    {\n        NSMutableArray *points = selectedROI.points;\n        if( selectedROI.type == tROI)\n            selectedROI.isSpline = NO;\n        \n        selectedROI.type = tCPolygon;\n        selectedROI.points = points;\n    }\n    \n    if( selectedROI.type == tCPolygon || selectedROI.type == tOPolygon || selectedROI.type == tPencil)\n    {\n        NSSize s;'
+reference_vc = corrected(OVAL, OVAL.replace('    {\n', '    {\n        selectedROI = [[selectedROI copy] autorelease];\n        selectedROI.locked = NO;\n', 1),
+                         'make the polygon of an oval')
+# A converted ROI has the pixels of the image whose list it goes in, not those of the image shown.
+for made in ('newROI = [self convertBrushROItoPolygon: selectedROI numPoints:100];', 'newROI = [self convertPolygonROItoBrush: selectedROI];'):
+    reference_vc = corrected(made, made + '''
+                    if( newROI)
+                    {
+                        DCMPix *own = [pixList[curMovieIndex] objectAtIndex: index];
+                        newROI.pixelSpacingX = own.pixelSpacingX;
+                        newROI.pixelSpacingY = own.pixelSpacingY;
+                        newROI.imageOrigin = [DCMPix originCorrectedAccordingToOrientation: own];
+                    }''', 'convert the ROIs applied')
+# A state of the undo holds one copy of each ROI, on however many images and
+# time points it is listed, whether or not it is marked as shown on all.
+MOVIES = '            for( int i = 0; i < maxMovieIndex; i++)\n            {\n                NSMutableArray *array = [NSMutableArray array];\n'
+ALIASES = '                NSMapTable *aliasCopies = [NSMapTable mapTableWithKeyOptions: NSPointerFunctionsStrongMemory|NSPointerFunctionsObjectPointerPersonality valueOptions: NSPointerFunctionsStrongMemory];\n'
+for before, after in ((ALIASES, ''), (MOVIES, ALIASES + MOVIES), ('identifier.length == 0 && r.isAliased)', 'identifier.length == 0)'),
+                      ('else if( r.isAliased) [aliasCopies', 'else [aliasCopies')):
+    reference_vc = corrected(before, after, 'copy the ROIs of a state')
+# A measure between slices takes no point of a fused series of another study
+# that is not registered with the viewer's, and names two series in its comment.
+FUSED = '''    if( self.blendingController && self.blendingController != self)
+        [viewers addObject: self.blendingController];
+    else if( self.blendedWindow && self.blendedWindow != self)
+        [viewers addObject: self.blendedWindow];
+'''
+reference_vc = corrected(FUSED, '''    ViewerController *fused = self.blendingController && self.blendingController != self ? self.blendingController : self.blendedWindow;
+    if( fused && fused != self && ([fused.studyInstanceUID isEqualToString: self.studyInstanceUID] || fused.registeredViewer == self || self.registeredViewer == fused))
+        [viewers addObject: fused];
+''', 'gather the fused viewer')
+COMMENT = '    [note setComments: measure.summary];\n'
+reference_vc = corrected(COMMENT, '''    [note setComments: [first objectForKey: @"viewer"] == [second objectForKey: @"viewer"] ? measure.summary : [NSString stringWithFormat: @"%@\\n%@ → %@", measure.summary,
+        [[[[first objectForKey: @"pix"] imageObj] series] name], [[[[second objectForKey: @"pix"] imageObj] series] name]]];
+'''.replace('→', '\\u2192'), 'comment the measure')
+# The brush that stays after a merge is told as changed: its mask is the union.
+MERGED = '                [roiListContained removeObject: r];\n            }\n'
+reference_vc = corrected(MERGED, MERGED + '            if( [rois count])\n                [[NSNotificationCenter defaultCenter] postNotificationName: OsirixROIChangeNotification object: f userInfo: nil];\n',
+                         'remove the merged brushes')
+# The merge of the selected brushes is an undo step, when there are two of them.
+MERGE_SELECTED = '- (IBAction) mergeBrushROI: (id) sender\n{\n'
+reference_vc = corrected(MERGE_SELECTED, MERGE_SELECTED + '''    int brushes = 0;
+    for( ROI *r in [self selectedROIs]) if( [r type] == tPlain) brushes++;
+    if( brushes > 1) [self addToUndoQueue: @"roi"];
+''', 'merge the selected brushes')
 current_vc = (read(args.current, VC) or b'').decode('latin1')  # empty once ViewerController.m is gone
 current_is_objc = MARK in current_vc
 
@@ -2098,6 +2251,8 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-roi-tools-') as tmp:
         shim.write_bytes(objc_shim(shim_source).encode('latin1'))
         sources = []
         for name in SWIFT_FILES:
+            if name == 'ViewerController+SUV.swift' and 'suv' not in scenarios:
+                continue
             text = read(args.current, 'Horos/Sources/' + name)
             if text is None:
                 sys.exit('FAIL: no Horos/Sources/%s' % name)
@@ -2128,16 +2283,34 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-roi-tools-') as tmp:
             retrieve = read(args.current, 'Horos/Sources/ViewerController+RetrieveAndView.swift').decode('utf-8')
             interchange = read(args.current, 'Horos/Sources/ViewerROIInterchange.swift').decode('utf-8')
             points = re.search(r'\n(    static func myPoints\(.*?\n)', interchange, re.S).group(1)
-            (swift / 'Moved.swift').write_text('import AppKit\n'
+            # The pixels a ROI takes from the image whose list it goes in.
+            taken = re.search(r'\n    final func takePixels\(.*?\n    }\n', read(args.current, 'Horos/Sources/ROI+Brush.swift').decode('utf-8'), re.S)
+            (swift / 'Moved.swift').write_text('import AppKit\n' + 'extension ROI {%s}\n' % (taken.group(0) if taken else '')
                                                + re.search(r'\nfunc postViewerNotification\(.*?\n}\n', retrieve, re.S).group(0)
-                                               + '\n@MainActor enum ViewerROIInterchange {\n' + points + '}\n')
+                                               + '\n@MainActor enum ViewerROIInterchange {\n' + points + '}\n'
+                                               # The reports here are of the study of their image, never of a merged one.
+                                               + 'enum StudyMergeContents { static func archiveFile(_ path: String?, ofStudyWithUID uid: String?) -> String? { path } }\n'
+                                               # No report here is only linked where it was: tests/test-roi-volume-persistence.py.
+                                               + 'extension DicomStudy { func roiFile(toWriteOver path: String) throws -> String { path } }\n')
             sources.append(str(swift / 'Moved.swift'))
-        (swift / 'Calibration.swift').write_text(CALIBRATION)
+        (swift / 'Calibration.swift').write_text(CALIBRATION + IMAGE_PLANE)
         sources += [str(swift / 'Helpers.swift'), str(swift / 'Calibration.swift')]
-        window_level = read(args.current, WINDOW_LEVEL)
+        window_level = read(args.current, WINDOW_LEVEL) if 'suv' in scenarios else None
         if window_level is not None:
             (swift / 'WindowLevelSUV.swift').write_text(window_level_suv(window_level.decode('utf-8'), support))
             sources.append(str(swift / 'WindowLevelSUV.swift'))
+        elif 'suv' not in scenarios:
+            graph = swift / 'ViewerSessionGraph.swift'
+            graph.write_text('''import Foundation
+import IsiXPreferences
+struct ViewerSessionGraph {
+    var preferences: any PreferenceStore { UserDefaults.standard }
+}
+extension ViewerController {
+    var sessionGraph: ViewerSessionGraph { ViewerSessionGraph() }
+}
+''')
+            sources.append(str(graph))
         # The guard the SUV sheet reverts a series in, once it has one.
         guards = read(args.current, 'Horos/Sources/PreferenceWorkGuards.swift')
         if guards is not None and window_level is not None and b'.whileWorking {' in window_level:
@@ -2173,7 +2346,7 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-roi-tools-') as tmp:
             (args.dump / program.name).write_bytes(program.read_bytes())
             (args.dump / program.name).chmod(0o755)
     failures = 0
-    for scenario in SCENARIOS:
+    for scenario in scenarios:
         results = {}
         for label, program in (('reference', reference_program), ('current', current_program)):
             try:
@@ -2196,5 +2369,4 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-roi-tools-') as tmp:
                 print('  ' + line)
     if failures:
         sys.exit(1)
-    print('PASS: the ROI undo, volume lengths, line constructions and measures between slices, brush filters and conversions, SUV, '
-          'calibration and tool windows are identical to the Objective-C in every scenario')
+    print('PASS: selected ROI tools agree with the Objective-C reference:', ', '.join(scenarios))

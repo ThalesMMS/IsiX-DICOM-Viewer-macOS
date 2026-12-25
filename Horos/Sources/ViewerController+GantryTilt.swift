@@ -43,33 +43,37 @@ import IsiXImaging
 // The gantry tilt correction of the 2D viewer's series is implemented in
 // Swift: a Swift extension of ViewerController, which stays Objective-C, with
 // the same selector (+correctGangtryTilt:). GantryTiltSlices reorients each
-// slice onto the plane of the series' middle slice with ITKTransform, by the
+// slice onto the plane of its time point's middle slice with ITKTransform, by the
 // parameters GantryTiltCorrection of the IsiXImaging module computes, and
 // moves it onto that plane.
 
 /// The slices of a tilted series, brought onto the plane of their middle one,
-/// on the main actor, where ITKTransform reorients them.
+/// on the main actor, where ITKTransform reorients them. A 4D series is
+/// corrected whole: every time point on the plane of its slice of the same
+/// index, so that the anatomy stays in place as the time points play.
 @MainActor struct GantryTiltSlices {
 
-    let slices: [DCMPix]
+    /// The slices of each time point.
+    let phases: [[DCMPix]]
 
-    /// Reorients every slice but the middle one onto its plane, calling
-    /// `progress` after each slice, then clears their intervals; false, with
-    /// nothing changed, when they do not all have the middle slice's
-    /// orientation. A slice that cannot be reoriented stops the correction.
-    /// The plane is that of slice `modelIndex` for a stack corrected as
-    /// another was, whose middle slice may be another by now.
+    init(slices: [DCMPix]) { phases = [slices] }
+    init(phases: [[DCMPix]]) { self.phases = phases }
+
+    /// Reorients every slice but the middle one of its time point onto its
+    /// plane, calling `progress` after each slice, then clears their
+    /// intervals. False, with nothing changed in any time point, when the
+    /// slices of one do not all have its middle slice's orientation, a slice is
+    /// in colour or a slice cannot be reoriented: the new pixels are all made
+    /// before any is put in place. The plane is that of slice `modelIndex` for
+    /// a stack corrected as another was, whose middle slice may be another by now.
     func correct(onto modelIndex: Int? = nil, progress: () -> Void) -> Bool {
-        guard !slices.isEmpty else { return false }
-        let model = slices[modelIndex.map { min(max($0, 0), slices.count - 1) } ?? slices.count / 2]
-        var orientation = [Double](repeating: 0, count: 9)
-        model.orientationDouble(&orientation)
-        let origin = [model.originX, model.originY, model.originZ]
+        guard let first = phases.first, phases.allSatisfy({ !$0.isEmpty }) else { return false }
+        let index = modelIndex ?? first.count / 2
+        let models = phases.map { $0[min(max(index, 0), $0.count - 1)] }
 
-        for p in slices {
-            var o = [Double](repeating: 0, count: 9)
-            p.orientationDouble(&o)
-            if !GantryTiltCorrection.hasModelOrientation(o, model: orientation) {
+        for (slices, model) in zip(phases, models) {
+            let orientation = Self.orientation(of: model)
+            for p in slices where !GantryTiltCorrection.hasModelOrientation(Self.orientation(of: p), model: orientation) {
                 HorosAlertPanel.runInformational(title: NSLocalizedString("Error!", comment: ""),
                                                  message: NSLocalizedString("These slices have not the same orientation. Gantry Tilt Correction cannot be applied to this dataset.", comment: ""),
                                                  defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
@@ -77,36 +81,62 @@ import IsiXImaging
             }
         }
 
-        for p in slices {
-            if p !== model {
-                var vectorSensor = [Double](repeating: 0, count: 9), vectorModel = [Double](repeating: 0, count: 9)
-                p.orientationDouble(&vectorSensor)
-                model.orientationDouble(&vectorModel)
-                let offset = [p.originX - origin[0], p.originY - origin[1], p.originZ - origin[2]]
-
-                var matrix = GantryTiltCorrection.parameters(sensor: vectorSensor, model: vectorModel,
-                                                             offset: GantryTiltCorrection.frameTranslation(offset: offset, model: vectorModel))
-                var size = 0
-                guard let resultBuff = ITKTransform.reorient2Dimage(&matrix, firstObject: model, firstObjectOriginal: p, length: &size) else {
-                    HorosAlertPanel.runInformational(title: NSLocalizedString("Error!", comment: ""), message: NSLocalizedString("Not Enough Memory", comment: ""),
+        var made: [(slice: DCMPix, model: DCMPix, pixels: UnsafeMutablePointer<Float>, size: Int)] = []
+        defer { for result in made { free(result.pixels) } }
+        for (slices, model) in zip(phases, models) {
+            let vectorModel = Self.orientation(of: model)
+            for p in slices {
+                // A colour is known once the pixels are read, and is no value to interpolate.
+                if p.fImage != nil, p.isRGB {
+                    HorosAlertPanel.runInformational(title: NSLocalizedString("Error!", comment: ""),
+                                                     message: NSLocalizedString("Color images cannot be resampled to another orientation.", comment: ""),
                                                      defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-                    break
+                    return false
                 }
-                memcpy(p.fImage, resultBuff, size)
-                free(resultBuff)
-
-                // Project the 3D point on the plane : dot product of normal plane vector (vectorModel) and distance between point and plane origin
-                var outputOrigin = GantryTiltCorrection.projectedOrigin(modelOrigin: origin, model: vectorModel, offset: offset)
-                p.setOriginDouble(&outputOrigin)
+                if p !== model {
+                    var matrix = GantryTiltCorrection.parameters(sensor: Self.orientation(of: p), model: vectorModel,
+                                                                 offset: GantryTiltCorrection.frameTranslation(offset: Self.offset(of: p, from: model), model: vectorModel))
+                    var size = 0
+                    guard let resultBuff = ITKTransform.reorient2Dimage(&matrix, firstObject: model, firstObjectOriginal: p, length: &size) else {
+                        HorosAlertPanel.runInformational(title: NSLocalizedString("Error!", comment: ""), message: NSLocalizedString("Not Enough Memory", comment: ""),
+                                                         defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+                        return false
+                    }
+                    made.append((p, model, resultBuff, size))
+                }
+                progress()
             }
-
-            progress()
         }
 
-        for p in slices {
+        for (p, model, pixels, size) in made {
+            memcpy(p.fImage, pixels, size)
+            p.pixelsWereEdited()
+
+            // Project the 3D point on the plane : dot product of normal plane vector (vectorModel) and distance between point and plane origin
+            let vectorModel = Self.orientation(of: model), offset = Self.offset(of: p, from: model)
+            let origin = [model.originX, model.originY, model.originZ]
+            var outputOrigin = GantryTiltCorrection.projectedOrigin(modelOrigin: origin, model: vectorModel, offset: offset)
+            // The content moved in the plane as the origin did; the overlays go with it, and the ROIs (GantryTiltROIs).
+            let shift = GantryTiltCorrection.pixelShift(offset: offset, model: vectorModel, spacingX: p.pixelSpacingX, spacingY: p.pixelSpacingY)
+            p.overlayLayer = p.overlayLayer?.moved(x: Int(shift.dx.rounded()), y: Int(shift.dy.rounded()))
+            p.gantryTiltShift = CGVector(dx: p.gantryTiltShift.dx + shift.dx, dy: p.gantryTiltShift.dy + shift.dy)
+            p.setOriginDouble(&outputOrigin)
+        }
+
+        for p in phases.joined() {
             p.sliceInterval = 0
         }
         return true
+    }
+
+    private static func orientation(of pix: DCMPix) -> [Double] {
+        var vectors = [Double](repeating: 0, count: 9)
+        pix.orientationDouble(&vectors)
+        return vectors
+    }
+
+    private static func offset(of pix: DCMPix, from model: DCMPix) -> [Double] {
+        [pix.originX - model.originX, pix.originY - model.originY, pix.originZ - model.originZ]
     }
 }
 
@@ -114,19 +144,23 @@ import IsiXImaging
 /// It is a type of its own so that the viewer's class only asks for it.
 @MainActor enum ViewerGantryTiltCorrection {
 
-    /// Brings every slice of the viewer's series onto the plane of its middle
-    /// slice, when they all have its orientation, and records the degrees the
-    /// series was corrected by.
+    /// Brings every slice of the viewer's series onto the plane of the middle
+    /// slice of its time point, whichever is shown, when they all have its
+    /// orientation, with their ROIs, and records the degrees the series was
+    /// corrected by.
     static func run(on viewerController: ViewerController) {
-        let slices = GantryTiltSlices(slices: viewerController.pixList() as? [DCMPix] ?? [])
+        // The 3D windows are given every time point, under one mark.
+        let slices = GantryTiltSlices(phases: (0..<viewerController.horos_movieCount).map { viewerController.horos_pixArray($0) })
 
-        let w = viewerController.startWaitProgressWindow(NSLocalizedString("Gantry Tilt Correction", comment: ""), slices.slices.count)
+        let w = viewerController.startWaitProgressWindow(NSLocalizedString("Gantry Tilt Correction", comment: ""), slices.phases.joined().count)
 
+        let rois = GantryTiltROIs(of: viewerController)
         var corrected = false
         let exception = HorosObjCException.caught {
             // The 3D views opened from this viewer say so.
             if slices.correct(progress: { viewerController.waitIncrement(by: w, 1) }) {
                 GantryTiltPolicy.setCorrected(degrees: viewerController.horos_titledGantryDegrees, for: viewerController)
+                rois.follow()
                 corrected = true
             }
         }

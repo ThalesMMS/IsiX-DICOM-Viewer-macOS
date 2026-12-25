@@ -71,11 +71,6 @@ if 'postOnMainThreadOnly(.OsirixRemoveROI)' not in roi_parts[3]:
 PROGRAM = r'''
 import Foundation
 
-extension Notification.Name {
-    static let OsirixRemoveROI = Notification.Name("OsirixRemoveROINotification")
-    static let OsirixROIRemovedFromArray = Notification.Name("OsirixROIRemovedFromArrayNotification")
-}
-
 enum HorosObjCException {
     static func caught(_ body: () -> Void) -> NSException? { body(); return nil }
 }
@@ -84,6 +79,7 @@ enum HorosObjCException {
 final class ROI: NSObject {
     let name: String
     var _parentROI: AnyObject?
+    var isUnlistedCopy = false
     var _textureBuffer: UnsafeMutableRawPointer?
     nonisolated(unsafe) static var deallocated = 0
 
@@ -101,6 +97,8 @@ final class ViewerController {
     func needsDisplayUpdate() { redraws += 1 }
 }
 
+/// How many times the viewer was told, before its lists change, that a plugin edits them (tests/test-isix-plugin-roi-undo.py).
+enum PluginROIUndo { nonisolated(unsafe) static var edits = 0; static func willChange(_ viewer: ViewerController) { edits += 1 } }
 struct IsiXROIQuery { var namePrefix: String }
 struct IsiXROIID: Hashable { var rawValue: String }
 enum IsiXPluginError: Error { case roiNotFound }
@@ -148,6 +146,7 @@ var listed = 0
 var arrays = 0
 let removal = center.addObserver(forName: .OsirixRemoveROI, object: nil, queue: nil) { note in
     guard let roi = note.object as? ROI else { return }
+    expect(note.userInfo == nil, "a removal must not carry the added detail")
     notices[roi.name, default: 0] += 1
     if adapter.viewer.lists.contains(where: { $0.indexOfObjectIdentical(to: roi) != NSNotFound }) { listed += 1 }
 }
@@ -172,6 +171,7 @@ expect(notices.count == total && notices.values.allSatisfy { $0 == 1 }, "\(notic
 expect(listed == total, "\(listed) of the notices found their ROI still in its list")
 expect(arrays == 1, "\(arrays) notices that ROIs left, not one")
 expect(adapter.viewer.redraws == 1, "\(adapter.viewer.redraws) redraws, not one")
+expect(PluginROIUndo.edits == 1, "\(PluginROIUndo.edits) states recorded for one removal")
 expect(adapter.viewer.lists.allSatisfy { $0.count == 1 && ($0[0] as? ROI)?.name.hasPrefix("user-") == true }, "the lists do not hold the ROIs left out, and only them")
 expect(ROI.deallocated == total - 1, "\(ROI.deallocated) ROIs deallocated when the removal returned, not \(total - 1)")
 
@@ -182,7 +182,8 @@ expect(ROI.deallocated == total && notices[keptName] == 2 && notices.values.redu
 
 // Nothing found.
 notices = [:]; arrays = 0; adapter.viewer.redraws = 0
-expect(try adapter.removeROIs(matching: IsiXROIQuery(namePrefix: "nobody")) == 0 && notices.isEmpty && arrays == 0 && adapter.viewer.redraws == 0,
+expect(try adapter.removeROIs(matching: IsiXROIQuery(namePrefix: "nobody")) == 0 && notices.isEmpty && arrays == 0 && adapter.viewer.redraws == 0
+       && PluginROIUndo.edits == 1,
        "a removal that finds nothing told or drew something")
 
 // The mark is gone: a ROI released now says that it goes.
@@ -205,7 +206,10 @@ with tempfile.TemporaryDirectory(prefix='isix-roi-removal-') as folder:
     work = Path(folder)
     program = PROGRAM.replace('@@ROI@@', '\n'.join(roi_parts)).replace('@@ADAPTER@@', '\n'.join(adapter_parts))
     (work / 'main.swift').write_text(program)
+    subprocess.run(['xcrun', 'clang', '-fobjc-arc', '-c', ROOT / 'Horos/Sources/Notifications.m',
+                    '-o', work / 'Notifications.o'], check=True)
     built = subprocess.run(['xcrun', 'swiftc', '-Onone', '-swift-version', '5', '-suppress-warnings',
+                            '-import-objc-header', ROOT / 'Horos/Sources/Notifications.h', work / 'Notifications.o',
                             str(work / 'main.swift'), '-o', str(work / 'removal')], capture_output=True, text=True, timeout=600)
     if built.returncode != 0:
         raise SystemExit('FAIL: the removal does not compile with its stand-ins\n' + built.stderr[-6000:])

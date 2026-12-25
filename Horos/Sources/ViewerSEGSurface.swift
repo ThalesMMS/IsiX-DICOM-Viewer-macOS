@@ -9,6 +9,8 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Cocoa
+import DicomData
+import IsiXDICOMFile
 
 extension ViewerController {
     /// The SEG Surfaces panel of the viewer's volume, made on the first request.
@@ -66,6 +68,13 @@ final class SEGSurfaceController: NSWindowController, NSTableViewDataSource, NST
     private var externalScenes: [IsiXVTKScene] = []
     /// The panel's actor of each segment, whose mesh the 2D views cut.
     private var meshes: [UInt16: IsiXVTKActor] = [:]
+    /// The segments as the actors show them.
+    private var shown: [SEGViewerSurface] = []
+    /// The actors of the segments in each of `externalScenes`, and their scale.
+    private var externalMeshes: [UnsafeRawPointer: (factor: Double, actors: [UInt16: IsiXVTKActor])] = [:]
+    private var importButton: NSButton!
+    /// The thread of the import in progress.
+    private var importing: Thread?
 
     init(viewer: ViewerController, volume: VolumeSession) {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 650),
@@ -139,7 +148,7 @@ final class SEGSurfaceController: NSWindowController, NSTableViewDataSource, NST
         button(NSLocalizedString("Delete", comment: ""), #selector(remove(_:)), NSRect(x: 140, y: 84, width: 120, height: 30), content)
         button(NSLocalizedString("Undo", comment: ""), #selector(undo(_:)), NSRect(x: 10, y: 45, width: 120, height: 30), content)
         button(NSLocalizedString("Redo", comment: ""), #selector(redo(_:)), NSRect(x: 140, y: 45, width: 120, height: 30), content)
-        button(NSLocalizedString("Import SEG...", comment: ""), #selector(importSEG(_:)), NSRect(x: 280, y: 12, width: 150, height: 32), content)
+        importButton = button(NSLocalizedString("Import SEG...", comment: ""), #selector(importSEG(_:)), NSRect(x: 280, y: 12, width: 150, height: 32), content)
         button(NSLocalizedString("Export Derived SEG...", comment: ""), #selector(exportSEG(_:)), NSRect(x: 435, y: 12, width: 210, height: 32), content)
 
         let nc = NotificationCenter.default
@@ -150,6 +159,7 @@ final class SEGSurfaceController: NSWindowController, NSTableViewDataSource, NST
         nc.addObserver(self, selector: #selector(sourceVolumeChanged(_:)), name: .OsirixUpdateVolumeData, object: nil)
         nc.addObserver(self, selector: #selector(windowWillClose(_:)), name: NSWindow.willCloseNotification, object: nil)
         nc.addObserver(self, selector: #selector(windowChanged(_:)), name: NSWindow.didBecomeMainNotification, object: nil)
+        nc.addObserver(self, selector: #selector(volumeRenderingShown(_:)), name: VRController.windowShown, object: nil)
         changed(nil)
     }
 
@@ -183,6 +193,7 @@ final class SEGSurfaceController: NSWindowController, NSTableViewDataSource, NST
     func sourceClosed(_ note: Notification?) {
         guard let viewer else { return }
         withExtendedLifetime(self) {
+            importing?.cancel()
             session.close()
             detachActors()
             window?.close()
@@ -215,6 +226,7 @@ final class SEGSurfaceController: NSWindowController, NSTableViewDataSource, NST
                   let closing = IsiXVTKScene(borrowingRendererOf: (controller as! Window3DController).view() as AnyObject) else { return }
             for actor in actors { closing.removeActor(actor) }
             externalScenes.removeAll { $0.rendererIdentity == closing.rendererIdentity }
+            externalMeshes[closing.rendererIdentity] = nil
         }
     }
 
@@ -233,27 +245,83 @@ final class SEGSurfaceController: NSWindowController, NSTableViewDataSource, NST
         guard let window else { return }
         panel.beginSheetModal(for: window) { [self] response in
             guard response == .OK, let url = panel.url else { return }
-            let diagnosis: String?
-            do {
-                let data = try NSData(contentsOf: url, options: .mappedIfSafe)
-                diagnosis = session.load(data as Data)
-            } catch {
-                diagnosis = error.localizedDescription
-            }
-            if let diagnosis {
-                showError(diagnosis)
-            } else {
-                surfaceView.surfaceScene.resetCamera()
-                surfaceView.needsDisplay = true
-            }
+            importSEG(at: url)
         }
+    }
+
+    /// Reads the file and makes its surfaces on a thread Activity lists, with
+    /// its progress and a Cancel that leaves the SEG shown as it is. One import
+    /// at a time.
+    private func importSEG(at url: URL) {
+        guard importing == nil, viewer != nil else { return }
+        let slices = viewer?.pixList() as? [DCMPix] ?? []
+        let reader = session.reader(sliceOrigins: slices.map { [$0.originX, $0.originY, $0.originZ] })
+        importButton.isEnabled = false
+        ActivityThread.startListed(name: NSLocalizedString("Loading DICOM SEG…", comment: ""), configure: { importing = $0 }) { [weak self] in
+            let thread = Thread.current
+            var shown = 0.0
+            let outcome: SEGFileReader.Outcome
+            do {
+                let data = try Data(contentsOf: url, options: .mappedIfSafe)
+                outcome = reader.read(data) { part in
+                    if part >= shown + 0.01 {
+                        shown = part
+                        thread.progress = CGFloat(part)
+                    }
+                    return !thread.isCancelled
+                }
+            } catch {
+                outcome = .refused(error.localizedDescription)
+            }
+            // Used here no more: the main thread takes it.
+            let read = UncheckedSendableBox(outcome)
+            onMainActor { [weak self] in self?.importEnded(read.value) }
+        }
+    }
+
+    private func importEnded(_ outcome: SEGFileReader.Outcome) {
+        // Cancelled by the user, or with the volume closed or changed meanwhile, there is nothing to show nor to tell.
+        let cancelled = importing?.isCancelled == true
+        importing = nil
+        importButton.isEnabled = true
+        guard !cancelled, viewer != nil else { return }
+        let diagnosis: String?
+        switch outcome {
+        case .surfaces(let read): diagnosis = session.show(read)
+        case .refused(let reason): diagnosis = reason
+        case .stopped: return
+        }
+        if let diagnosis {
+            showError(diagnosis)
+        } else {
+            surfaceView.surfaceScene.resetCamera()
+            surfaceView.needsDisplay = true
+        }
+    }
+
+    /// The patient and the study of the open series, as the first of its files
+    /// that can be read states them; nil when none can.
+    private func openSeriesHeader() -> DicomSEGHeader? {
+        let images = (viewer?.fileList() ?? []).compactMap { $0 as? DicomImage }
+        for path in images.lazy.compactMap({ $0.completePath() }) {
+            guard let header = MaskSegmentationStorage.studyHeader(URL(fileURLWithPath: path)) else { continue }
+            let numbers = (images.first?.series?.study?.series ?? []).compactMap { ($0 as? DicomSeries)?.id?.intValue }
+            return DicomSEGHeader(seriesNumber: KeyObjectDocumentContent.seriesNumber(after: numbers)) { header.string(for: $0) }
+        }
+        return nil
     }
 
     @objc(exportSEG:)
     func exportSEG(_ sender: Any?) {
+        // Without them the object is of no patient, and a database takes it for another study.
+        guard let header = openSeriesHeader() else {
+            showError(NSLocalizedString("The patient and the study could not be read from the files of the open series. The SEG was not exported.",
+                                        comment: "SEG Surfaces panel: Export Derived SEG refused; SEG is a DICOM segmentation object"))
+            return
+        }
         let data: Data
         do {
-            data = try session.exportDerived()
+            data = try session.exportDerived(header: header)
         } catch {
             showError(error.localizedDescription)
             return
@@ -355,50 +423,85 @@ final class SEGSurfaceController: NSWindowController, NSTableViewDataSource, NST
         }
         actors.removeAll()
         externalScenes.removeAll()
+        externalMeshes.removeAll()
         meshes.removeAll()
+        shown.removeAll()
+    }
+
+    /// The volume rendering views of the viewer on screen. They use patient
+    /// coordinates scaled by their volume factor.
+    private func volumeRenderings() -> [(view: AnyObject, scene: IsiXVTKScene, factor: Double)] {
+        NSApp.windows.compactMap { window in
+            guard window.isVisible, let controller = window.windowController, controller.isKind(of: VRController.self),
+                  ownsWindowController(controller) else { return nil }
+            let view = (controller as! Window3DController).view() as AnyObject
+            guard let scene = IsiXVTKScene(borrowingRendererOf: view) else { return nil }
+            return (view, scene, (view.value(forKey: "factor") as? NSNumber)?.doubleValue ?? 1)
+        }
+    }
+
+    private func present(_ surface: SEGViewerSurface, on actor: IsiXVTKActor) {
+        actor.setColor(red: surface.red, green: surface.green, blue: surface.blue)
+        actor.opacity = surface.opacity
+        actor.visible = surface.visible
     }
 
     @objc(windowChanged:)
     func windowChanged(_ note: Notification?) { changed(nil) }
 
+    /// A volume rendering window of the viewer opened: it has the surfaces from
+    /// its first picture, whether or not it becomes the main window.
+    @objc(volumeRenderingShown:)
+    func volumeRenderingShown(_ note: Notification) {
+        if ownsWindowController(note.object) { changed(nil) }
+    }
+
     @objc(changed:)
     func changed(_ note: Notification?) {
         guard Thread.isMainThread else { return }
         let selectedRow = table.selectedRow
-        detachActors()
-        if session.isCurrent {
-            for surface in session.snapshots {
-                guard let actor = try? IsiXVTKActor.mesh(vertices: surface.mesh.vertices, triangles: surface.mesh.triangles) else { continue }
+        let surfaces = session.isCurrent ? session.snapshots : []
+        let renderings = volumeRenderings()
+        // A name, a colour, an opacity or a visibility changes no mesh: the
+        // actors stay, unless a volume rendering window came or went.
+        let sameMeshes = shown.count == surfaces.count && zip(shown, surfaces).allSatisfy { $0.number == $1.number && $0.mesh === $1.mesh }
+        let sameViews = externalScenes.count == renderings.count
+            && renderings.allSatisfy { externalMeshes[$0.scene.rendererIdentity]?.factor == $0.factor }
+        if sameMeshes && sameViews {
+            for surface in surfaces {
+                for actors in [meshes] + externalMeshes.values.map({ $0.actors }) {
+                    if let actor = actors[surface.number] { present(surface, on: actor) }
+                }
+            }
+            shown = surfaces
+        } else {
+            let former = shown, formerMeshes = meshes
+            detachActors()
+            for surface in surfaces {
+                let isSame = former.contains { $0.number == surface.number && $0.mesh === surface.mesh }
+                guard let actor = (isSame ? formerMeshes[surface.number] : nil) ?? (try? IsiXVTKActor.mesh(vertices: surface.mesh.vertices, triangles: surface.mesh.triangles)) else { continue }
                 meshes[surface.number] = actor
-                actor.setColor(red: surface.red, green: surface.green, blue: surface.blue)
-                actor.opacity = surface.opacity
-                actor.visible = surface.visible
+                present(surface, on: actor)
                 surfaceView.surfaceScene.addActor(actor)
                 actors.append(actor)
             }
-        }
-        // The volume rendering windows use patient coordinates scaled by their
-        // volume factor. Each renderer gets its own actors: one view cannot
-        // change another's scale.
-        for window in NSApp.windows {
-            guard window.isVisible, let controller = window.windowController, controller.isKind(of: VRController.self),
-                  ownsWindowController(controller) else { continue }
-            let view = (controller as! Window3DController).view() as AnyObject
-            guard let scene = IsiXVTKScene(borrowingRendererOf: view) else { continue }
-            externalScenes.append(scene)
-            let factor = (view.value(forKey: "factor") as? NSNumber)?.doubleValue ?? 1
-            for surface in session.snapshots {
-                if !session.isCurrent { break }
-                guard let shared = meshes[surface.number], let actor = try? shared.actorSharingInput() else { continue }
-                actor.setUniformScale(factor)
-                actor.setColor(red: surface.red, green: surface.green, blue: surface.blue)
-                actor.opacity = surface.opacity
-                actor.visible = surface.visible
-                scene.addActor(actor)
-                actors.append(actor)
+            shown = surfaces
+            // Each renderer gets its own actors: one view cannot change another's scale.
+            for (_, scene, factor) in renderings {
+                var own: [UInt16: IsiXVTKActor] = [:]
+                for surface in surfaces {
+                    guard let shared = meshes[surface.number], let actor = try? shared.actorSharingInput() else { continue }
+                    actor.setUniformScale(factor)
+                    present(surface, on: actor)
+                    scene.addActor(actor)
+                    actors.append(actor)
+                    own[surface.number] = actor
+                }
+                externalScenes.append(scene)
+                externalMeshes[scene.rendererIdentity] = (factor, own)
             }
-            (view as? NSView)?.needsDisplay = true
         }
+        for rendering in renderings { (rendering.view as? NSView)?.needsDisplay = true }
         if !cameraInitialized && !actors.isEmpty {
             surfaceView.surfaceScene.resetCamera()
             cameraInitialized = true
@@ -410,7 +513,7 @@ final class SEGSurfaceController: NSWindowController, NSTableViewDataSource, NST
         }
         updateSelection()
         for window in NSApp.windows where ownsWindowController(window.windowController) {
-            window.contentView?.needsDisplay = true
+            ImageDrawingPause.redisplayImageViews(in: window.contentView)
         }
     }
 

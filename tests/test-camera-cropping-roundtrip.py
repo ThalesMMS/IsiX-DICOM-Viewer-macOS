@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Exercise the actual Camera/Point3D/N3Geometry plist codec.
 
+The time of a 4D series and the shift of the view a camera was captured with
+are in the file as the rest is, and are 0 when a file of an earlier version
+does not have them.
+
 Camera and Point3D are Swift: they are compiled with ASan and the
 check reaches them through their compatibility headers and the generated
 interface.
@@ -41,6 +45,9 @@ int main(void) { @autoreleasepool {
     original.wl = -40.25;
     original.ww = 350.5;
     original.fusionPercentage = 63.75;
+    original.movieIndexIn4D = 8;
+    original.windowCenterX = -0.125;
+    original.windowCenterY = 0.375;
     N3Vector normals[6] = {{.6,.8,0}, {-.6,-.8,0}, {-.8,.6,0},
                            {.8,-.6,0}, {0,0,1}, {0,0,-1}};
     N3Plane expected[6];
@@ -81,7 +88,17 @@ int main(void) { @autoreleasepool {
     for (NSDictionary *step in decoded[@"Step Cameras"]) {
         Camera *roundtrip = [[[Camera alloc] initWithDictionary:step] autorelease];
         CHECK([[roundtrip exportToXML] isEqual:exported], "all supported camera fields round-trip");
+        CHECK(roundtrip.movieIndexIn4D == 8, "the time of the 4D series is lost");
+        CHECK(roundtrip.windowCenterX == -0.125f && roundtrip.windowCenterY == 0.375f, "the shift of the view is lost");
     }
+
+    // A step of an earlier version has none of the three: the first time, a centred view, the rest as it was.
+    NSMutableDictionary *former = [NSMutableDictionary dictionaryWithDictionary:exported];
+    [former removeObjectsForKeys:@[@"movieIndexIn4D", @"windowCenterX", @"windowCenterY"]];
+    CHECK(former.count == 17, "the keys of an earlier version");
+    Camera *earlier = [[[Camera alloc] initWithDictionary:former] autorelease];
+    CHECK(earlier.movieIndexIn4D == 0 && earlier.windowCenterX == 0 && earlier.windowCenterY == 0, "defaults of an earlier version");
+    CHECK(earlier.fusionPercentage == 63.75f && earlier.position.z == 450.75f, "the rest of an earlier version");
 
     // Old exports only kept the last plane in key 0; missing planes stay invalid.
     NSDictionary *legacy = @{@"croppingPlanes 0": independent[@"croppingPlanes 5"]};
@@ -99,7 +116,7 @@ int main(void) { @autoreleasepool {
         for (NSValue *v in empty.croppingPlanes)
             CHECK(samePlane(v.N3PlaneValue, N3PlaneInvalid), "incomplete plane is invalid");
     }
-    if (!failures) puts("PASS: six ordered planes, independent loader, two-keyframe plist round-trip, legacy defaults");
+    if (!failures) puts("PASS: six ordered planes, independent loader, two-keyframe plist round-trip with the 4D time and the shift of the view, legacy defaults");
     return failures ? 1 : 0;
 } }
 '''

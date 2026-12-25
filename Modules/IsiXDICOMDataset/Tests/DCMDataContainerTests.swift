@@ -111,6 +111,16 @@ final class DCMDataContainerTests: XCTestCase {
         XCTAssertFalse(DCMValueRepresentation.isAffectedBySpecificCharacterSet("UI"))
     }
 
+    func testMidnightAndFractionsAreValidTimes() throws {
+        let values = "000000\\000000.250\\00\\0000\\010203"
+        let input = DCMDataContainer(data: Data(values.utf8), transferSyntax: .explicitVRLittleEndianTransferSyntax())
+        let times = try XCTUnwrap(input.nextTimes(withLength: Int32(values.utf8.count)) as? [DICOMCalendarDate])
+        XCTAssertEqual(times.map { $0.timeString() }, ["000000.000000", "000000.250000", "000000.000000", "000000.000000", "010203.000000"])
+        let invalid = DCMDataContainer(data: Data("000000000".utf8), transferSyntax: .explicitVRLittleEndianTransferSyntax())
+        XCTAssertEqual(invalid.nextDates(withLength: 8)?.count, 0)
+        XCTAssertEqual(invalid.nextTimes(withLength: 1)?.count, 0)
+    }
+
     func testPrimitivesRoundTrip() throws {
         let container = DCMDataContainer(data: Data(), transferSyntax: .explicitVRLittleEndianTransferSyntax())
         container.addUnsignedShort(0x0010)

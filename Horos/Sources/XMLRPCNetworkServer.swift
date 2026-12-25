@@ -23,8 +23,8 @@ import IsiXPreferences
 /// identifiers included. The socket listens on every interface, as a RIS on
 /// this Mac often calls the machine's own network address, and each request
 /// is judged by its peer address against the settings of the pane as they are
-/// when it arrives, after what a web page sends has been refused. Until the
-/// pane is told otherwise, only this Mac is answered.
+/// when it arrives, after what a web page sends has been refused. Once
+/// enabled, the default scope accepts any address.
 final class XMLRPCNetworkServer {
     private let listener: XMLRPCListener
 

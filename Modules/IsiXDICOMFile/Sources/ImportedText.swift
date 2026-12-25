@@ -67,6 +67,19 @@ public enum ImportedText {
         return result
     }
 
+    /// Whether two texts name the same patient, whichever of them went through
+    /// the cleaning: a node's answer did, the database keeps what the file
+    /// says. Both are cleaned here, the spaces an empty name component leaves
+    /// count as one, and the case of the letters, which a preference changes,
+    /// does not count. An empty name matches nothing.
+    public static func isSameName(_ one: String?, _ other: String?) -> Bool {
+        func words(_ name: String?) -> String {
+            (cleaned(name as NSString?).map { $0 as String } ?? "").split(separator: " ").joined(separator: " ")
+        }
+        let name = words(one)
+        return !name.isEmpty && name.caseInsensitiveCompare(words(other)) == .orderedSame
+    }
+
     /// Cleans `string` in place.
     public static func clean(_ string: NSMutableString) {
         let length = string.length

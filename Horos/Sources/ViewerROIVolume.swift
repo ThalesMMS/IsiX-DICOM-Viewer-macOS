@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Foundation
+import IsiXImaging
 import IsiXPreferences
 import IsiXROI
 
@@ -52,7 +53,9 @@ import IsiXROI
 @MainActor enum ViewerROIVolume {
 
     /// What a measure answers: the volume in cm³, the surface's points, the
-    /// statistics when they were asked for, and why there is no volume.
+    /// statistics when they were asked for (only the volume, "volume", and the
+    /// indices of the images without a contour, "missingImages", when there
+    /// are such images), and why there is no volume.
     struct Measurement {
         var volume: Float = 0
         var points: [ROIVolumeJob.Point] = []
@@ -67,12 +70,12 @@ import IsiXROI
 
     /// Measures the volume of the ROIs named like `selected`. With
     /// `generateMissingROIs`, ROIs are morphed into the images between two
-    /// ROIs of that name first (and, without `keepsGenerated`, the ones
-    /// generated before are deleted); `generated` receives each new one.
+    /// ROIs of that name first. Unless `keepsGenerated` is set, unlocked
+    /// generated contours are replaced. `generated` receives each new one.
     /// `surface` asks for the contour points, `values` for the statistics.
-    static func measure(_ selected: ROI?, in viewer: ViewerController, surface: Bool, values: Bool,
+    static func measure(_ selected: ROI?, in viewer: ViewerController, phase: Int? = nil, surface: Bool, values: Bool,
                         generateMissingROIs: Bool, keepsGenerated: Bool, generated: (ROI) -> Void) -> Measurement {
-        let movie = Int(viewer.horos_curMovieIndex)
+        let movie = phase ?? Int(viewer.horos_curMovieIndex)
         let images = viewer.horos_pixList(at: movie) as? [Any] ?? []
         let lists = ViewerROISlices(viewer, movie: movie)
         let name = selected?.name
@@ -89,7 +92,9 @@ import IsiXROI
             if !keepsGenerated {
                 viewer.roiDeleteGeneratedROIs(forName: name)
             }
-            morphMissingROIs(named: name, in: viewer, imageCount: images.count, generated: generated)
+            if let lists {
+                morphMissingROIs(named: name, in: viewer, lists: lists, images: images, generated: generated)
+            }
             NSLog("generated ROI done")
         }
 
@@ -181,11 +186,12 @@ import IsiXROI
         }
 
         if values {
-            if job.hasMissingImage {
-                NSLog("**** Warning cannot compute data on a ROI with missing slices. Turn generateMissingROIs to TRUE to solve this.")
-            } else {
-                measurement.statistics = statistics(of: measured, volume: volume, preferences: viewer.sessionGraph.preferences)
-            }
+            // A gap that generateMissingROIs left, as where the structure
+            // splits, is not measured: no statistics, and a partial volume.
+            let missing = job.missingImages
+            measurement.statistics = missing.isEmpty
+                ? statistics(of: measured, volume: volume, preferences: viewer.sessionGraph.preferences)
+                : ["volume": NSNumber(value: abs(volume)), "missingImages": missing.map { NSNumber(value: $0) }]
         }
 
         NSLog("data computation done")
@@ -199,37 +205,40 @@ import IsiXROI
         return measurement
     }
 
-    /// Morphs a ROI named `name` into each image between two images with
-    /// ROIs of that name, through the images of the current time point.
-    static func morphMissingROIs(named name: String?, in viewer: ViewerController, imageCount: Int, generated: (ROI) -> Void) {
-        guard let lists = ViewerROISlices(viewer, movie: Int(viewer.horos_curMovieIndex)) else { return }
-        var lastROI: ROI?
-        var lastImageIndex = -1
-        for x in 0..<imageCount {
-            guard let list = lists.list(at: x) else { continue }
-            var i = 0
-            while i < list.count {
-                let candidate = list.object(at: i) as? ROI
-                i += 1
-                guard let curROI = candidate, viewerIsEqualToString(curROI.name, name), curROI.isValidForVolume() else { continue }
-
-                if let lastROI, lastImageIndex + 1 < x {
-                    for y in (lastImageIndex + 1)..<x {
-                        let ratio = Float(y - lastImageIndex) / Float(x - lastImageIndex)
-                        if let c = viewer.roiMorphingBetween(lastROI, and: curROI, ratio: ratio) {
-                            c.comments = "morphing generated"
-                            c.name = name
-                            viewer.horos_imageView?.roiSet(c)
-                            lists.list(at: y)?.add(c)
-
-                            generated(c)
-                            postViewerNotification(.OsirixAddROI, viewer, ["ROI": c, "sliceNumber": NSNumber(value: x)])
-                        }
-                    }
+    /// Plan all pairs before inserting anything. A retained contour, including
+    /// a locked one, anchors its own component on that plane. The separate
+    /// regions of two brushes are paired each on its own, and what is made of
+    /// them on a plane is one brush.
+    static func morphMissingROIs(named name: String?, in viewer: ViewerController, lists: ViewerROISlices,
+                                 images: [Any], generated: (ROI) -> Void) {
+        let sources = images.indices.map { index in
+            lists.rois(at: index).filter { viewerIsEqualToString($0.name, name) && $0.isValidForVolume() }
+        }
+        let gaps = ROIMissingGeneration.gaps(in: sources, regions: ViewerBrushROIs.regions(of:)) { roi in
+            (roi.splinePoints() ?? []).compactMap { ($0 as? MyPoint).map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) } }
+        }
+        for gap in gaps {
+            for index in (gap.from + 1)..<gap.to {
+                let ratio = Float(index - gap.from) / Float(gap.to - gap.from)
+                guard let list = lists.list(at: index), let pix = images[index] as? DCMPix else { continue }
+                let parts = gap.pairs.compactMap { viewer.roiMorphingBetween($0.first, and: $0.last, ratio: ratio) }
+                guard let roi = parts.first else { continue }
+                for part in parts.dropFirst() {
+                    // The union of two masks leaves out their last row and column.
+                    part.isUnlistedCopy = true
+                    part.addMargin(toBuffer: 1)
+                    roi.addMargin(toBuffer: 1)
+                    roi.merge(withTexture: part)
                 }
-
-                lastImageIndex = x
-                lastROI = curROI
+                roi.comments = "morphing generated"
+                roi.name = name
+                viewer.horos_imageView?.roiSet(roi)
+                roi.pix = pix
+                // Made for the image shown.
+                roi.takePixels(of: pix)
+                list.add(roi)
+                generated(roi)
+                postViewerNotification(.OsirixAddROI, viewer, ["ROI": roi, "sliceNumber": NSNumber(value: index)])
             }
         }
     }
@@ -240,9 +249,12 @@ import IsiXROI
         let points: [Any]
         var offset: (x: Float, y: Float) = (0, 0)
         if roi.type == .tPlain {
-            points = ITKSegmentation3D.extractContour(roi.textureBuffer, width: Int(roi.textureWidth), height: Int(roi.textureHeight),
+            // The contour of a mask is open where it touches the edge: it is traced with a pixel of margin.
+            let mask = ROIBrushMask.addingMargin(1, to: roi.textureBuffer, width: roi.textureWidth, height: roi.textureHeight)
+            defer { free(mask) }
+            points = ITKSegmentation3D.extractContour(mask, width: Int(roi.textureWidth) + 2, height: Int(roi.textureHeight) + 2,
                                                       numPoints: 100, largestRegion: false) as? [Any] ?? []
-            offset = (Float(roi.textureUpLeftCornerX), Float(roi.textureUpLeftCornerY))
+            offset = (Float(roi.textureUpLeftCornerX - 1), Float(roi.textureUpLeftCornerY - 1))
         } else {
             points = roi.splinePoints() as? [Any] ?? []
         }
@@ -256,15 +268,29 @@ import IsiXROI
     }
 
     /// The statistics of the values under the measured ROIs, with the volume
-    /// and the ROIs, under the keys -computeVolume:... has always used.
+    /// and the ROIs, under the keys -computeVolume:... has always used. The
+    /// values are those the label of each ROI is of; where the file maps the
+    /// pixels to them, "quantity" and "unit" say what they are. Values that
+    /// cannot be put together have no statistics, and "valuesProblem" says why:
+    /// the volume, which is of the contours alone, stands.
     static func statistics(of measured: [(roi: ROI, pix: DCMPix)], volume: Double, preferences: any PreferenceStore) -> [String: Any] {
         var values: [Float] = []
+        var agreement = QuantitativeAgreement()
         for (roi, pix) in measured {
-            var count = 0
-            if let buffer = pix.getROIValue(&count, roi, nil) {
-                values.append(contentsOf: UnsafeBufferPointer(start: buffer, count: count))
-                free(buffer)
+            let samples = pix.measuredSamples(roi)
+            if let quantitative = samples.quantitative {
+                agreement.add(quantitative)
+            } else if !samples.values.isEmpty {
+                agreement.addPixels()
             }
+            values.append(contentsOf: samples.measured)
+        }
+        // The mutable list the dictionary has always held.
+        let rois = NSMutableArray(array: measured.map(\.roi))
+        // Without any value the statistics would be zeros.
+        let nothing = values.isEmpty && !measured.isEmpty && measured.allSatisfy { $0.pix.quantitativePlane != nil }
+        if let problem = agreement.problem?.message ?? (nothing ? NSLocalizedString("Not available", comment: "") : nil) {
+            return ["volume": NSNumber(value: abs(volume)), "rois": rois, "valuesProblem": problem]
         }
 
         let skewnessAndKurtosis = preferences[ViewerPreferences.roiComputesSkewnessAndKurtosis]
@@ -282,8 +308,11 @@ import IsiXROI
                                    "mean": NSNumber(value: statistics.mean), "total": NSNumber(value: statistics.total),
                                    "dev": NSNumber(value: statistics.deviation),
                                    "volume": NSNumber(value: abs(volume)),
-                                   // The mutable list the dictionary has always held.
-                                   "rois": NSMutableArray(array: measured.map(\.roi))]
+                                   "rois": rois]
+        if let scale = agreement.scale, scale.isMapped {
+            data["quantity"] = scale.quantity
+            data["unit"] = scale.unit
+        }
         if skewnessAndKurtosis {
             data["skewness"] = NSNumber(value: skewness)
             data["kurtosis"] = NSNumber(value: kurtosis)

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""The listener's local C-FIND, C-MOVE and C-GET answer what they answered
-before they read the database through LocalMetadataQuerying.
+"""Compare the listener's local C-FIND and retrieve results with the original store reader.
 
 SCPDatabaseSession fetched the matching objects of the index itself, in
 batches, kept them between responses and read their values with key-value
@@ -27,8 +26,11 @@ of the application's model. Over the same index, for every case below:
 - each C-GET's start, the files it sends in order, and the network log entry,
   with the network log on and off.
 
-The cases hold wildcards, ranges and exact dates and times (an exact time
-names an attribute the model does not have, which fails the fetch), lists of
+For corrected matching rules the old reader gets an independent query that
+selects the expected records in the synthetic index. All attributes, counts,
+order, files and logs still have to agree. Other queries are unchanged.
+
+The cases hold wildcards, ranges and exact dates and times, lists of
 UIDs, a request in ISO_IR 192 and values the response cannot write in its
 character set, ties of the order and records without a value, multi-frame
 files, a maximum count, levels the database does not read, a study whose log
@@ -87,6 +89,7 @@ extension AppController {
 }
 @MainActor final class UserNotificationDelivery { nonisolated init() {} }
 @MainActor final class ViewerWindowArranger { nonisolated init(processGraph: ProcessGraph) {} }
+@MainActor final class DatabaseWindowKeeper { nonisolated init(processGraph: ProcessGraph) {} }
 @MainActor final class ApplicationMenus {
     init(recentStudiesMenu: @escaping @MainActor () -> NSMenu?, processGraph: ProcessGraph) {}
 }
@@ -123,8 +126,9 @@ struct DatabaseIngest {
     static var process: DatabaseIngest { DatabaseIngest(processGraph: .process) }
     // A stored instance queued for import, which a query never stores.
     func instanceQueued(ofStudy studyUID: String) {}
-    var receivingFolder: String { "" }
-    func listenerFolder() -> IngestFolder { IngestFolder(path: "") }
+    func receivingFolder(of database: DicomDatabase?) -> String { "" }
+    func listenerFolder(of database: DicomDatabase?) -> IngestFolder { IngestFolder(path: "") }
+    func requestImport(of database: DicomDatabase?) {}
     func publish(fileAt path: String, named name: String, into folder: IngestFolder, preset: IngestPreset) -> IngestPublication {
         IngestPublication(errorNumber: EINVAL, folder: folder)
     }
@@ -157,11 +161,11 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 @interface DicomStudy : NSManagedObject
 @property (nonatomic, retain, nullable) NSSet *series;
-@property (nonatomic, retain, nullable) NSString *studyInstanceUID;
+@property (nonatomic, retain, nullable) NSString *studyInstanceUID, *patientID, *patientUID;
 @property (nonatomic, retain, nullable) NSNumber *stateText;
 @property (nonatomic, retain, nullable) NSString *comment;
+@property (nonatomic, readonly, nullable) NSString *name;
 - (nullable NSString *)type;
-- (nullable NSString *)name;
 - (nullable NSNumber *)rawNoFiles;
 - (nullable NSNumber *)noFiles;
 - (NSSet *)pathsForForkedProcess;
@@ -209,7 +213,7 @@ ENTITIES_M = r'''
 }
 @end
 @implementation DicomStudy
-@dynamic series, studyInstanceUID, stateText, comment;
+@dynamic series, studyInstanceUID, patientID, patientUID, stateText, comment;
 - (NSString *)type { return @"Study"; }
 // The accessor is not the stored value: a response reads the stored one, the log the accessor.
 - (NSString *)name
@@ -278,10 +282,17 @@ import CoreData
     nonisolated func isNetworkLogsActive() -> Bool { Self.logs }
     // The database it shows, which the process graph hands out to any thread.
     nonisolated(unsafe) var database: DicomDatabase?
-    nonisolated func addFile(toDeleteQueue file: String!) {}
+    nonisolated func addFile(toDeleteQueue file: String!, in folder: String? = nil) {}
+    nonisolated let transferState = TransferState()
+    struct TransferState: Sendable { let deleteQueue = DatabaseDeleteQueue() }
     nonisolated func patientsnamePredicate(_ s: String!, soundex: Bool) -> NSPredicate! {
         PatientNameMatching.namePredicate(s, soundex: nil)
     }
+}
+
+// The browser's queue of files to delete, which the process graph adds to.
+struct DatabaseDeleteQueue: Sendable {
+    func add(_ file: String, in folder: String?) {}
 }
 
 @MainActor final class AppController: NSObject {
@@ -299,6 +310,7 @@ final class DicomDatabase: N2ManagedDatabase, @unchecked Sendable {
     nonisolated(unsafe) static var instance: DicomDatabase?
     class func `default`() -> DicomDatabase? { instance }
     class func activeLocal() -> DicomDatabase? { instance }
+    class func existingDatabase(atPath path: String) -> DicomDatabase? { nil }
     func tempDirPathC() -> UnsafePointer<CChar>? { nil }
     func incomingDirPathC() -> UnsafePointer<CChar>? { nil }
     override var managedObjectModel: NSManagedObjectModel! { HorosTestModel.shared }
@@ -481,7 +493,18 @@ for item in cases {
         result["start"] = session.startRetrieve(withSOPClass: get, identifier: identifier, moveDestination: nil).rawValue
         result["count"] = session.retrieveCount
         var paths: [String] = []
-        while let path = session.nextRetrievePath() { paths.append(path); if paths.count > 200 { break } }
+        while let path = session.nextRetrievePath() {
+            paths.append(path)
+            #if ADAPTER_RESULTS
+            precondition(session.retrieveUID(forPath: path)?.isEmpty == false)
+            precondition(session.retrieveLog?["logMessage"] as? String != "Complete")
+            session.retrieveCompleted(UInt(paths.count), failed: 0, status: 0xff00)
+            #endif
+            if paths.count > 200 { break }
+        }
+        #if ADAPTER_RESULTS
+        session.retrieveCompleted(UInt(paths.count), failed: 0, status: 0)
+        #endif
         result["paths"] = paths
     }
     session.close()
@@ -525,14 +548,18 @@ def latin1(text):
 CASES = []
 
 
-def case(name, service, level, keys, unordered=False, **extra):
-    returned = [] if service == 'retrieve' or level not in RETURN else \
-        [[T[key], None] for key in RETURN[level] if key not in {k for k, _ in keys}]
-    CASES.append(dict(name=name, service=service, level=level, keys=[[T[k], v] for k, v in keys] + returned,
+def case(name, service, level, keys, unordered=False, control=None, **extra):
+    def identifier(filters):
+        returned = [] if service == 'retrieve' or level not in RETURN else \
+            [[T[key], None] for key in RETURN[level] if key not in {k for k, _ in filters}]
+        return [[T[k], v] for k, v in filters] + returned
+
+    CASES.append(dict(name=name, service=service, level=level, keys=identifier(keys),
+                      referenceKeys=identifier(control) if control is not None else identifier(keys),
                       unordered=unordered, **extra))
 
 
-# No database: a find fails, a retrieve matches nothing.
+# No database: both operations must report the failed read.
 case('find without a database', 'find', 'STUDY', [], database=False)
 case('retrieve without a database', 'retrieve', 'STUDY', [('StudyInstanceUID', '1.2.1')], database=False)
 
@@ -547,15 +574,13 @@ finds = [
     ('STUDY', [('StudyDescription', 'ct*')]), ('STUDY', [('StudyDescription', '*KNEE')]),
     ('STUDY', [('StudyDate', '20260102')]), ('STUDY', [('StudyDate', '20260102-20260103')]),
     ('STUDY', [('StudyDate', '-20260103')]), ('STUDY', [('StudyDate', '20260104-')]),
-    ('STUDY', [('StudyDate', '20260102-20260105'), ('StudyTime', '080000-120000')]),
-    ('STUDY', [('StudyTime', '101500')]),
     ('STUDY', [('PatientBirthDate', '19800102')]), ('STUDY', [('PatientBirthDate', '19700101-19790101')]),
-    ('STUDY', [('ModalitiesInStudy', 'CT\\MR')]), ('STUDY', [('ModalitiesInStudy', 'SR')]), ('STUDY', [('Modality', 'MR')]),
+    ('STUDY', [('ModalitiesInStudy', 'CT\\MR')]), ('STUDY', [('Modality', 'MR')]),
     ('STUDY', [('ReferringPhysicianName', 'SMITH*')]), ('STUDY', [('InstitutionName', 'ISIX*')]),
     ('STUDY', [('InterpretationStatusID', '2')]), ('STUDY', [('ImageComments', '*NOTE*')]), ('STUDY', [('StudyComments', 'NOTE A')]),
     ('STUDY', [('SpecificCharacterSet', 'ISO_IR 100'), ('PatientID', 'Q100')]),
     ('SERIES', []), ('SERIES', [('StudyInstanceUID', '1.2.1')]), ('SERIES', [('SeriesInstanceUID', '1.2.1.1\\1.2.2.2')]),
-    ('SERIES', [('Modality', 'CT')]), ('SERIES', [('SeriesDescription', 'AX*')]), ('SERIES', [('SeriesNumber', '2')]),
+    ('SERIES', [('SeriesDescription', 'AX*')]), ('SERIES', [('SeriesNumber', '2')]),
     ('SERIES', [('SeriesDate', '20260102')]), ('SERIES', [('SeriesDate', '20260102-20260103'), ('SeriesTime', '090000-110000')]),
     ('SERIES', [('SpecificCharacterSet', 'ISO_IR 100'), ('StudyInstanceUID', '1.2.3')]),
     ('IMAGE', []), ('IMAGE', [('SOPInstanceUID', '1.2.1.1.0\\1.2.1.1.3\\1.2.2.1.1')]), ('IMAGE', [('InstanceNumber', '2')]),
@@ -571,14 +596,30 @@ for keys in ([('StudyInstanceUID', '1.2.1')], [('StudyInstanceUID', '1.2.1'), ('
 for level in ('STUDY', 'SERIES', 'IMAGE'):
     case(f'find {level} at most 2', 'find', level, [], maximum=2)
 
+# Controls use the known local records, including the report of the CT
+# study, the afternoon study between two mornings, and the series without a date.
+first = [('StudyInstanceUID', '1.2.1')]
+case('find report study', 'find', 'STUDY', [('ModalitiesInStudy', 'SR')], control=first)
+case('find CT series only', 'find', 'SERIES', [('Modality', 'CT')],
+     control=[('SeriesInstanceUID', '1.2.1.1\\1.2.1.2\\1.2.3.1\\1.2.5.1')])
+case('find study UID list', 'find', 'STUDY', [('StudyInstanceUID', '1.2.1\\1.2.3\\1.2.1')], control=[('PatientID', '*100')])
+case('find case-sensitive patient', 'find', 'STUDY', [('PatientID', 'p100')], control=[('StudyInstanceUID', '9.9')])
+case('find wildcard accession', 'find', 'STUDY', [('AccessionNumber', 'A?')], control=[('AccessionNumber', 'A*')])
+case('find exact study time', 'find', 'STUDY', [('StudyTime', '101500')], control=first)
+case('find mornings on each day', 'find', 'STUDY',
+     [('StudyDate', '20260102-20260105'), ('StudyTime', '080000-120000')], control=[('PatientID', 'P*')])
+case('find afternoon series before limit', 'find', 'SERIES', [('SeriesTime', '143000-')],
+     control=[('SeriesInstanceUID', '1.2.3.1')], maximum=1)
+
 retrieves = [
     ('STUDY', [('StudyInstanceUID', '1.2.1')]), ('STUDY', []), ('STUDY', [('PatientID', 'P*')]),
-    ('STUDY', [('StudyInstanceUID', '1.2.5')]), ('STUDY', [('StudyInstanceUID', '9.9')]), ('STUDY', [('StudyTime', '101500')]),
+    ('STUDY', [('StudyInstanceUID', '1.2.5')]), ('STUDY', [('StudyInstanceUID', '9.9')]),
     ('SERIES', [('SeriesInstanceUID', '1.2.1.1')]), ('SERIES', [('StudyInstanceUID', '1.2.2')]),
     ('IMAGE', [('SOPInstanceUID', '1.2.1.1.5\\1.2.1.1.0')]), ('IMAGE', [('StudyInstanceUID', '1.2.1'), ('SeriesInstanceUID', '1.2.1.1')]),
     ('PATIENT', [('PatientID', 'P100')]),
 ]
 for logs in (False, True):
+    case(f'retrieve exact study time logs={logs}', 'retrieve', 'STUDY', [('StudyTime', '101500')], control=first, logs=logs)
     for level, keys in retrieves:
         case(f'retrieve {level} {keys} logs={logs}', 'retrieve', level, keys, logs=logs)
 
@@ -598,7 +639,8 @@ def build(side, work, n2_folder, archives, objects, modules):
     (work / 'standins.swift').write_text(STAND_INS + (NEW_STAND_INS if side == 'new' else ''))
     (work / 'main.swift').write_text(DRIVER)
     executable = work / 'driver'
-    built = subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', '-module-name', 'HorosTest', '-module-cache-path',
+    built = subprocess.run(['xcrun', 'swiftc', *(['-DADAPTER_RESULTS'] if side == 'new' else []),
+                            '-swift-version', '6', '-module-name', 'HorosTest', '-module-cache-path',
                             str(work / 'cache'), '-import-objc-header', str(n2_folder / 'Bridge.h'),
                             '-Xcc', '-I' + str(n2_folder), '-Xcc', '-I' + str(ADAPTERS), *modules, *sources,
                             str(work / 'standins.swift'), str(work / 'main.swift'), *objects,
@@ -673,9 +715,10 @@ def main():
         for name in ('IsiXDICOMFile', *CHANGED_MODULES, 'IsiXDatabase'):
             modules += isix_modules.module_flags(name, base / 'new/modules', target)
         old_flags = changed(base / 'old/modules') + shared
-        (base / 'cases.json').write_text(json.dumps(CASES))
         results = {}
         for side, flags_of_side in (('old', old_flags), ('new', modules)):
+            requests = [dict(item, keys=item['referenceKeys']) for item in CASES] if side == 'old' else CASES
+            (base / 'cases.json').write_text(json.dumps(requests))
             work = base / side
             work.mkdir(exist_ok=True)
             executable = build(side, work, n2_folder, archives, objects, flags_of_side)
@@ -709,7 +752,23 @@ def main():
                 if 'responses' in result:
                     result['responses'] = [settled(response) for response in result['responses']]
         responses = paths = 0
+        stopped = set()  # the keys of the retrieves the former log entry stopped
         for spec, before, after in zip(CASES, old, new):
+            if spec['name'] == 'retrieve without a database':
+                assert before['start'] == 0 and after['start'] == 5
+                before = dict(before, start=5)
+            if spec.get('logs') and spec['service'] == 'retrieve' and before['count'] == 0 \
+                    and before['log'] and not any('logNumberTotal' in value for value in before['log'][-1]):
+                # The former log entry stopped a retrieve whose first object has no study
+                # description, and which one comes first is up to the store. It no longer
+                # does: the files are those the former one sent with the log off.
+                quiet = next(result for other, result in zip(CASES, old)
+                             if other['service'] == 'retrieve' and not other.get('logs')
+                             and (other['level'], other['keys']) == (spec['level'], spec['keys']) and result['count'])
+                assert 'logMessage=text:Complete' in after['log'][-1]
+                assert f'logNumberReceived=number:{len(after["paths"])}' in after['log'][-1]
+                before = dict(quiet, name=before['name'], log=after['log'])
+                stopped.add(str(spec['keys']))
             if spec['unordered']:
                 before = dict(before, responses=sorted(before.get('responses', [])))
                 after = dict(after, responses=sorted(after.get('responses', [])))
@@ -729,6 +788,7 @@ def main():
                       f'{len(after.get("paths", []))} files, {len(after["log"])} log lines')
             responses += len(after.get('responses', []))
             paths += len(after.get('paths', []))
+        assert str([[T['StudyInstanceUID'], '1.2.5']]) in stopped
         matched = sum(1 for result in new if result.get('responses') or result.get('paths'))
         print(f'compared {len(CASES)} requests ({matched} with matches): {responses} responses and {paths} files, '
               f'{len(failures)} different')
@@ -737,7 +797,7 @@ def main():
     for failure in failures:
         print('FAIL:', failure)
     if not failures:
-        print(f'PASS: the local C-FIND and the files and log of C-GET answer as at {reference[:12]}: same matches, '
+        print(f'PASS: local C-FIND and C-GET match controls from {reference[:12]} for '
               'attributes, order, files and log entries')
     return 1 if failures else 0
 

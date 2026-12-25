@@ -94,4 +94,20 @@ import Testing
         union.drain(into: &statistics, voxelVolumeMm3: 1.5)
         #expect(statistics.count == 5 && statistics.maximum == 21 && statistics.minimum == 7)
     }
+
+    @Test func pixelWithoutAValueFillsTheRegionAndIsNotMeasured() {
+        var union = ROIPixelUnion(width: 4, height: 1)
+        let values: [Float] = [2, .nan, 4], at: [Float] = [0, 0, 1, 0, 2, 0]
+        union.add(values: values, locations: at, count: 3)
+        // The same pixel in a second ROI is still one.
+        union.add(values: [.nan], locations: [1, 0], count: 1)
+        var statistics = VoxelStatistics()
+        union.drain(into: &statistics, voxelVolumeMm3: 1.5, nanIsMissing: true)
+        #expect(statistics.count == 2 && statistics.mean == 3 && statistics.volumeMm3 == 4.5)
+        // Of the pixels themselves, a NaN is a value as any other.
+        union.add(values: values, locations: at, count: 3)
+        var pixels = VoxelStatistics()
+        union.drain(into: &pixels, voxelVolumeMm3: 1.5)
+        #expect(pixels.count == 3 && pixels.mean.isNaN && pixels.volumeMm3 == 4.5)
+    }
 }

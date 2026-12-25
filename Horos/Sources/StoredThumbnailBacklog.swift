@@ -13,8 +13,8 @@ import CoreData
 import IsiXPreferences
 
 /// The thumbnails the database stores with its series, for the series that
-/// still have none: sixty at a time, the next call going on. A series makes
-/// its thumbnail by reading its image, and writes the study it is working on
+/// still have none: sixty at a time, the next call going on. Only this batch
+/// reader needs recovery markers. It writes the study it is working on
 /// to «ThumbnailPath» in the database folder first: when that file is still
 /// there, the application ended while reading that study, and the user is
 /// asked to delete it before anything is read again.
@@ -28,20 +28,27 @@ struct StoredThumbnailBacklog {
     func build() {
         guard !ProtectedMode.isActive, preferences[DatabasePreferences.storeThumbnailsInDB],
               let database = browser.database, let context = database.managedObjectContext else { return }
-        removeStudyThatEndedTheApplication(database, context)
         // A session that shows no error makes no thumbnails behind the user's back.
         guard !preferences[NetworkPreferences.hidesListenerErrors] else { return }
+        removeStudyThatEndedTheApplication(database, context)
 
         browser.horos_DatabaseIsEdited = true
         defer { browser.horos_DatabaseIsEdited = false }
         let limit = Self.batch
+        let marker = (database.baseDirPath as NSString).appendingPathComponent("ThumbnailPath")
         context.performAndWait {
             _ = HorosObjCException.logged("StoredThumbnailBacklog.build") {
                 let request = NSFetchRequest<DicomSeries>(entityName: "Series")
                 request.predicate = NSPredicate(format: "thumbnail == NIL")
                 request.fetchLimit = limit
                 for series in (try? context.fetch(request)) ?? [] {
-                    autoreleasepool { _ = series.thumbnail }
+                    autoreleasepool {
+                        if let id = series.study?.objectID.uriRepresentation().absoluteString {
+                            try? id.write(toFile: marker, atomically: true, encoding: .ascii)
+                        }
+                        _ = series.thumbnail
+                        _ = unlink(marker)
+                    }
                 }
             }
         }
@@ -66,13 +73,10 @@ struct StoredThumbnailBacklog {
         }
         guard let study = found else { return }
 
-        var answer = HorosAlertPanel.defaultResponse
-        if !preferences[NetworkPreferences.hidesListenerErrors] {
-            answer = HorosAlertPanel.run(title: NSLocalizedString("Corrupted files", comment: ""),
+        let answer = HorosAlertPanel.run(title: NSLocalizedString("Corrupted files", comment: ""),
                                          message: String(format: NSLocalizedString("A corrupted study crashed IsiX DICOM Viewer:\r\r%@ / %@\r\rThis file will be deleted.\r\rYou can run IsiX DICOM Viewer in Protected Mode (shift + option keys at startup) if you have more crashes.\r\rShould I delete this corrupted study? (Highly recommended)", comment: ""), study.name ?? "", study.studyName ?? ""),
                                          defaultButton: NSLocalizedString("OK", comment: ""),
                                          alternateButton: NSLocalizedString("Cancel", comment: ""), otherButton: nil)
-        }
         guard answer == HorosAlertPanel.defaultResponse else { return }
         // The block is handed the study's identifier, which may cross to the
         // context's queue, and finds the study again there.

@@ -9,7 +9,9 @@ RetrieveInventory itself:
   only what neither arrived nor is in the index, leaving out what the peer
   declared it cannot send;
 - a failed or cancelled listing leaves completeness unknown and names nothing,
-  whatever arrived or the peer counted.
+  whatever arrived or the peer counted;
+- when QIDO stops early, browsing keeps its results but importing every UID
+  listed still leaves a cut WADO request to resume.
 
 And in the sources: the move does not list a DICOMweb study before its
 transfer; retrieveDICOMweb starts the listing thread first, asks for the whole
@@ -37,11 +39,44 @@ def check(condition, message):
         failures.append(message)
 
 
+# Exercise the query node's decision after reading the records. The UI and
+# thread status below stand in for the app's, with the notice suppressed.
+query = (root / 'Horos/Sources/DCMTKQueryNode+Query.swift').read_text()
+start = query.index('        if records != nil, error == nil, let warning,')
+decision = query[start:query.index('\n    }', start)]
 driver = r'''
 import Foundation
 import CoreData
 let directory=CommandLine.arguments[1]
 func check(_ ok:Bool,_ what:String){ if !ok { print("FAIL: "+what); exit(1) } }
+extension Thread {
+    var status: String { get { "" } set {} }
+}
+enum Query {
+    static func postNotice(_ title: String, _ message: String) { fatalError("unexpected notice") }
+    static func succeeded(records: [[String: String]]?, error: NSError? = nil, warning: NSString?, listsForRetrieve: Bool) -> Bool {
+        let showErrorMessageValue = false
+''' + decision + r'''
+    }
+}
+let page = (1...100).map { ["uid": "1.10.\($0)", "series": "1.10"] }
+let stopped: NSString = "QIDO repeated a page"
+check(Query.succeeded(records: page, warning: stopped, listsForRetrieve: false), "the partial page is still browsable")
+check(Query.succeeded(records: page, warning: nil, listsForRetrieve: true), "a complete page is usable as an inventory")
+let confirmed = Query.succeeded(records: page, warning: stopped, listsForRetrieve: true)
+let cut = RetrieveInventory.begin(study: "1.11", series: "", endpoint: "node", database: directory, instances: [], confirmed: false)
+let uids = page.compactMap { $0["uid"] }
+for uid in uids { cut.record(uid: uid, status: 0) }
+cut.confirm(instances: page, confirmed: confirmed, reported: 0, seriesReported: [:], discovery: confirmed ? "confirmed" : "failed")
+cut.updateImportedUIDs(uids)
+check(!cut.isComplete && cut.needsAttention, "all 100 listed instances arrived, but the listing stopped early")
+let queue = DICOMwebRetrieveQueue(limit: 1)
+let request = DICOMwebRetrieveRequest(path: "studies/1.11")
+let failure = DICOMwebRequestFailure(kind: .network, code: -1005, objectsHandedOver: 100, underlying: URLError(.networkConnectionLost))
+if let action = queue.recovery(of: request, failure: failure) { queue.apply(action, to: request, failure: failure) }
+let retry = confirmed ? [] : queue.takeInterrupted()
+check(retry.map(\.path) == [request.path], "the interrupted study must be resumed whole")
+cut.finish()
 let m=RetrieveInventory.begin(study:"1.1",series:"",endpoint:"node",database:directory,instances:[],confirmed:false,reported:5,seriesReported:[:])
 m.markDiscovery("in progress")
 check(!m.inventoryConfirmed && !m.isComplete && m.discoveryState=="in progress","the listing runs")
@@ -112,14 +147,18 @@ check('path += "/instances/\\(instance)"' in requests, 'an instance is asked for
 after = retrieve[retrieve.index('while !listing.isFinished'):]
 check(after.index('inventory.confirm(instances: instances') < after.index('inventory.unreceivedSeries'),
       'the listing is given to the inventory before the second pass')
-check('if !succeeded && !whole && excluded.isEmpty {\n                session.enqueue(base)' in after,
-      'a failed listing falls back to everything')
+check('if !succeeded && !whole && plan?.allowsWholeStudy != false {\n                session.enqueue(base)' in after,
+      'a failed listing falls back to everything the rules allow')
+check('if reason == nil && incomplete && !listed' in move, 'an unconfirmed inventory also ends the log as incomplete')
 check('thread.isCancelled ? "cancelled" : succeeded ? "confirmed" : "failed"' in after, 'the listing states')
 hierarchy = block('func queryImagesHierarchically(forStudy studyInstanceUID: String?) -> Bool')
 check('DICOMwebSources.isDICOMwebServer(extraParameters()) && seriesInstanceUIDs.count > 1' in hierarchy and
       'queryDICOMwebImages(ofSeries:' in hierarchy and 'for seriesInstanceUID in seriesInstanceUIDs {' in hierarchy,
       'parallel listing for DICOMweb only; DIMSE keeps the series loop')
 parallel = block('func queryDICOMwebImages(ofSeries seriesInstanceUIDs: [String], study studyInstanceUID: String) -> Bool')
+check('collector.listsForRetrieve = true' in retrieve and 'subQuery.listsForRetrieve = listsForRetrieve' in hierarchy
+      and 'listing.listsForRetrieve = listsForRetrieve' in parallel,
+      'direct, sequential and parallel QIDO listings require every page')
 check('min(4, seriesInstanceUIDs.count)' in parallel and 'workers.forEach { $0.cancel() }' in parallel,
       'at most four listings at once, cancelled with the thread')
 check('QueryIdentifiers.instanceListing(series: seriesInstanceUID,' in parallel and 'instanceNumbers: false' not in parallel,

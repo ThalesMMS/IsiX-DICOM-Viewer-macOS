@@ -71,7 +71,7 @@ extension BrowserController {
     /// to `no` files fetched at once (DatabaseImageFiles.localFile).
     @objc(getLocalDCMPath::)
     func getLocalDCMPath(_ obj: NSManagedObject!, _ no: Int) -> String! {
-        DatabaseImageFiles.localFile(of: obj, in: horos_databaseIvar, maxFiles: no)
+        DatabaseImageFiles.localFile(of: obj, in: FederatedStudySearch.database(of: obj, shown: horos_databaseIvar), maxFiles: no)
     }
 
     @objc(displayBonjourServices)

@@ -79,7 +79,7 @@ private struct Synthetic {
 
 /// What the viewer's reslice makes of `stack`: the plan, and the new slices
 /// placed as it places them, their pixels gathered by the worker.
-private func reslice(_ stack: PlacedStack, direction: Int) -> (plan: SeriesReslicePlan, stack: PlacedStack) {
+private func reslice(_ stack: PlacedStack, direction: Int, isRGB: Bool = false) -> (plan: SeriesReslicePlan, stack: PlacedStack) {
     let plan = SeriesReslicePlan(direction: direction, sliceCount: stack.count, width: stack.width, height: stack.height,
                                  spacingX: stack.spacingX, spacingY: stack.spacingY, sliceInterval: stack.interval)
     let reference = SeriesReslicePlan.referenceSliceIndex(sliceCount: stack.count)
@@ -95,10 +95,10 @@ private func reslice(_ stack: PlacedStack, direction: Int) -> (plan: SeriesResli
             guard let base = s.baseAddress, let out = p.baseAddress else { return }
             let destinations = (0..<plan.sliceCount).map { out + $0 * plan.width * plan.height }
             let job: SeriesResliceJob = direction == 0
-                ? .rows(of: (0..<count).map { UnsafePointer(base + $0 * sliceFloats) }, sourceWidth: stack.width, plan: plan, sign: 1,
-                        into: destinations)
+                ? .rows(of: (0..<count).map { UnsafePointer(base + $0 * sliceFloats) }, sourceWidth: stack.width, isRGB: isRGB,
+                        plan: plan, sign: 1, into: destinations)
                 : .columns(from: UnsafePointer(base + (count - 1) * sliceFloats), count: count, sliceFloatCount: sliceFloats,
-                           rowFloats: stack.width, plan: plan, sign: 1, into: destinations)
+                           rowFloats: stack.width, isRGB: isRGB, plan: plan, sign: 1, into: destinations)
             SeriesResliceWorker().gatherAndWait(job)
         }
     }
@@ -178,6 +178,53 @@ private func misplaced(_ resliced: PlacedStack, _ truth: Synthetic) -> (count: I
         SeriesReslice.resampleRows(source, rows: 3, into: &out, newRows: 6, width: 2, first: -0.25, step: 0.5)
         // Rows at -0.25 (the first), 0.25, 0.75, 1.25, 1.75, 2.25 (the last).
         #expect(out == [10, 20, 15, 25, 25, 35, 35, 45, 45, 55, 50, 60])
+    }
+
+    /// The four bytes of an ARGB pixel in the place of a float, as a colour slice keeps them.
+    private static func argb(_ red: UInt8, _ green: UInt8, _ blue: UInt8) -> Float {
+        unsafeBitCast(SIMD4<UInt8>(255, red, green, blue), to: Float.self)
+    }
+
+    private static func channels(_ pixel: Float) -> SIMD4<UInt8> { unsafeBitCast(pixel, to: SIMD4<UInt8>.self) }
+
+    @Test func resampledColourRowsAreSampledChannelByChannel() {
+        let source = [Self.argb(100, 100, 100), Self.argb(0, 255, 7), Self.argb(50, 50, 50), Self.argb(255, 0, 8)]	// 2 rows of 2
+        var out = [Float](repeating: 0, count: 6)
+        SeriesReslice.resampleColorRows(source, rows: 2, into: &out, newRows: 3, width: 2, first: 0, step: 0.5)
+        #expect(out.map(Self.channels) == [[255, 100, 100, 100], [255, 0, 255, 7], [255, 75, 75, 75], [255, 128, 128, 8],
+                                           [255, 50, 50, 50], [255, 255, 0, 8]])
+    }
+
+    @Test func colourSlicesKeepTheirColoursInTheNewPlanes() {
+        // 41 colour slices of 24×20, 2 mm apart: 82 rows of 1 mm, the three
+        // channels changing from slice to slice, each in its own way.
+        let ct = Self.axial()
+        func colour(_ slice: Int, _ x: Int, _ y: Int) -> SIMD4<UInt8> {
+            [255, UInt8((slice * 53 + x) % 256), UInt8((slice * 97 + y * 3) % 256), UInt8((slice * 151 + x * 5) % 256)]
+        }
+        var stack = ct.stack
+        stack.pixels = (0..<stack.count).flatMap { s in
+            (0..<stack.height).flatMap { y in (0..<stack.width).map { x in unsafeBitCast(colour(s, x, y), to: Float.self) } }
+        }
+        for direction in [0, 1] {
+            let (plan, resliced) = reslice(stack, direction: direction, isRGB: true)
+            #expect(plan.square && plan.height == 82)
+            var wrong = 0
+            for i in 0..<resliced.count {
+                for r in 0..<resliced.height {
+                    for x in 0..<resliced.width {
+                        let t = ct.truth(at: resliced.position(slice: i, x: Double(x), y: Double(r)))
+                        let place = min(max(t.slice, 0), Double(stack.count - 1))
+                        let k = min(Int(place), stack.count - 2), column = Int(t.x.rounded()), row = Int(t.y.rounded())
+                        let low = SIMD4<Double>(colour(k, column, row)), high = SIMD4<Double>(colour(k + 1, column, row))
+                        let got = Self.channels(resliced.pixel(slice: i, x: x, y: r))
+                        let difference = simd_abs(SIMD4<Double>(got) - (low + (high - low) * (place - Double(k))))
+                        if got[0] != 255 || difference.max() > 1 { wrong += 1 }
+                    }
+                }
+            }
+            #expect(wrong == 0, "direction \(direction): \(wrong) pixels of another colour")
+        }
     }
 
     @Test func coronalAndSagittalRowsLieWhereTheyHaveTheirPixels() {

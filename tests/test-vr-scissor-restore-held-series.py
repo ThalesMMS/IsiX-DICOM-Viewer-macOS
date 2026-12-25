@@ -100,10 +100,12 @@ if 'let slices = pixArray ?? []' not in prepare or 'DCMPix(path: source.srcFile'
 # origins only. A slice records the file it was decoded from when the file is
 # there.
 transforms = read('Horos/Sources/ViewerController+SeriesTransforms.swift')
-flip = method(transforms, '    func flip(_ step: SeriesReorientation.Step) {')
-rotate = method(transforms, '    func rotate(_ constant: Int32) {')
-if any(not re.search(r'for dcm in stacks\.joined\(\) \{.*?dcm\.setOrientationDouble\(&o\)', body, re.S) for body in (flip, rotate)) or \
-        'DataSetTransform(stacks: (0..<max(Int(horos_maxMovieIndex), 0)).map { horos_pixArray($0) })' not in transforms:
+plan = method(transforms, '    init?(viewer: ViewerController, operation: SeriesTransforms.Operation) {')
+apply = method(transforms, '    func apply() -> Bool {')
+if not re.search(r'for movie in 0\.\.<viewer\.horos_movieCount .*?viewer\.horos_pixArray\(movie\).*?'
+                 r'for \(index, pix\) in stack\.enumerated\(\).*?slices\.append\(pix\)', plan, re.S) or \
+        not re.search(r'operation\.apply\(to: buffers\).*?for dcm in slices .*?dcm\.setOrientationDouble\(&vectors\)', apply, re.S) or \
+        not all('DataSetTransform.perform(on: self, .' + op in transforms for op in ('flipVertically', 'flipHorizontally', 'rotate')):
     failures.append('premise: the 2D viewer\'s flips and rotations change the orientation of every slice of every time point')
 orientation = read('Horos/Sources/ViewerController+Orientation.swift')
 if not (-1 < orientation.find('succeed = processReslice(') < orientation.find('case .flipVertically: vertFlipDataSet(self)')):

@@ -19,16 +19,8 @@
         <p>The query/retrieve server includes adaptations from a donor fork of Horos, authored by <strong>Yves Starreveld</strong>, revision 23722fb552d96fa2d60c7f58a6d4ac2c27950f86. LICENSE and NOTICE preserve the credits and notices; COPYING.LESSER contains the LGPLv3 terms and COPYING the GNU GPLv3 they supplement. Reused excerpts keep their headers and are distinct from local modifications such as the Purview/HorosCloud notice, which the donor LICENSE does not contain and which is not removed.</p>
       </div>
       <div class="content-block">
-        <h2>Acknowledgments</h2>
-        <p>The Horos Project thanked these contributors in the release notes that shipped with Horos:</p>
-        <ul>
-          <li><strong>Alessandro Volz (@aglv)</strong> — Horos 3.3.0: Weasis version update, build system updates and support for Xcode 10; Horos 3.3.1 to 3.3.5: contributions to the bug fixes, enhancements and Mojave compatibility improvements.</li>
-          <li><strong>@dpatriarche</strong> — Horos 3.2.0: the 4D Player frame rate is persistently saved.</li>
-          <li><strong>@air-h-128k-il</strong> — Horos 3.2.0: ROI colour rotation UI.</li>
-        </ul>
-      </div>
-      <div class="content-block">
         <h2>Components</h2>
+        <p>IsiX adapts features from DicomFix, MSK Measure, CaseAnon, CineRender and PerfMap by <strong>Oleksandr Berezovskyi</strong>. Read the <a href="./ThirdParty/Rendered/IsiXPlugins/LICENSE.txt.html">MIT License and copyright notice</a>.</p>
         <div class="box-list">
           <div class="box"><div>Thales Matheus M Santos (ThalesMMS)</div><div class="box-link">LGPLv3 — modifications in this fork</div></div>
           <div class="box"><div>Horos Project</div><div class="box-link">LGPLv3 — LICENSE / COPYING.LESSER / COPYING</div></div>
@@ -39,10 +31,10 @@
           <div class="box"><div>VTK</div><div class="box-link"><a href="./ThirdParty/licenses.html">BSD-3-Clause — full texts and notices</a></div></div>
           <div class="box"><div>Selected anonymization compatibility data (GDCM dictionary)</div><div class="box-link"><a href="./ThirdParty/Rendered/Compatibility/SelectedAnonymizationCatalog-Copyright.txt.html">BSD-3-Clause — Mathieu Malaterre and CREATIS</a></div></div>
           <div class="box"><div>OpenJPEG</div><div class="box-link"><a href="./ThirdParty/licenses.html">BSD-2-Clause — full texts and notices</a></div></div>
-          <div class="box"><div>OpenSSL 3.5.9</div><div class="box-link"><a href="./OpenSSL-LICENSE.txt">Apache-2.0</a></div></div>
+          <div class="box"><div>OpenSSL 3.5.10</div><div class="box-link"><a href="./OpenSSL-LICENSE.txt">Apache-2.0</a></div></div>
           <div class="box"><div>CharLS</div><div class="box-link"><a href="./ThirdParty/licenses.html">BSD-3-Clause — full texts and notices</a></div></div>
-          <div class="box"><div>libtiff, libjpeg-turbo, libwebp, Zstandard, XZ Utils (liblzma)</div><div class="box-link">libtiff license, IJG/BSD-3-Clause/zlib, BSD-3-Clause, BSD-3-Clause or GPLv2, 0BSD — texts in ExternalLibraries</div></div>
-          <div class="box"><div>DICOM-Swift 4.2.0 (DicomWebClient / DicomWebOIDC / DicomSEG / DicomJPEGXLCodec) — Thales Matheus Mendonça Santos</div><div class="box-link"><a href="./DICOM-Swift-LICENSE.txt">Apache-2.0</a></div></div>
+          <div class="box"><div>libpng, libtiff, libjpeg-turbo, libwebp, Zstandard, XZ Utils (liblzma)</div><div class="box-link">PNG Reference Library License v2, libtiff license, IJG/BSD-3-Clause/zlib, BSD-3-Clause, BSD-3-Clause or GPLv2, 0BSD — texts in ExternalLibraries</div></div>
+          <div class="box"><div>DICOM-Swift 5.0.0 (DicomWebClient / DicomWebOIDC / DicomSEG / DicomJPEGXLCodec) — Thales Matheus Mendonça Santos</div><div class="box-link"><a href="./DICOM-Swift-LICENSE.txt">Apache-2.0</a></div></div>
           <div class="box"><div>SwiftNIO 2.105.0 and SwiftNIO Transport Services 1.28.0, with swift-collections 1.3.0 and swift-atomics 1.3.1 — The SwiftNIO Project, Apple Inc. and the Swift project authors</div><div class="box-link"><a href="./ThirdParty/Rendered/SwiftNIO/swift-nio/LICENSE.txt.html">Apache-2.0 — licenses and NOTICE</a></div></div>
           <div class="box"><div>Horos Cloud™ / Purview</div><div class="box-link">local notice preserved</div></div>
         </div>
@@ -50,6 +42,15 @@
         <p>KFSplitView compatibility: the former v1.3 by Ken Ferry (2003–2004), with contributions by Kirk Baker and John Pannell, carried <a href="https://creativecommons.org/licenses/by-nc/1.0/">CC BY-NC 1.0</a>. Its historical notices are preserved. The runtime implementation has been replaced by independently authored Swift/AppKit code, © 2026 Thales Matheus M Santos (ThalesMMS), LGPLv3; class names, selectors and saved positions remain compatible. This does not relicense the removed implementation.</p>
         <p>The DICOMweb client, the segmentation layers and the JPEG XL frame codec are built on DICOM-Swift; the public source is used unchanged. Its dictionary notices and the libjxl, Brotli and JXLSwift notices of its JPEG XL core are listed with third-party materials. Corresponding Source for LGPLv3 Horos must travel with a binary distribution.</p>
         <p>Full texts: LICENSE, COPYING.LESSER, COPYING (GNU GPLv3) and NOTICE in the application package; the licenses and versions of the bundled dynamic libraries in its ExternalLibraries folder.</p>
+      </div>
+      <div class="content-block">
+        <h2>Historical acknowledgments from Horos</h2>
+        <p>We thank everyone who contributed to Horos throughout its development. The following individual acknowledgments are preserved from the original Horos release notes for historical attribution. They do not represent an exhaustive list of contributors.</p>
+        <ul>
+          <li><strong>Alessandro Volz (@aglv)</strong> — Horos 3.3.0: Weasis version update, build system updates and support for Xcode 10; Horos 3.3.1 to 3.3.5: contributions to the bug fixes, enhancements and Mojave compatibility improvements.</li>
+          <li><strong>@dpatriarche</strong> — Horos 3.2.0: the 4D Player frame rate is persistently saved.</li>
+          <li><strong>@air-h-128k-il</strong> — Horos 3.2.0: ROI colour rotation UI.</li>
+        </ul>
       </div>
     </div>
   </body>

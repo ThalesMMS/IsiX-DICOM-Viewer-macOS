@@ -42,7 +42,8 @@ import Foundation
 
 /// The small picture of an image in the browser and the series list
 /// (-[DCMPix generateThumbnailImageWithWW:WL:]): the image shrunk to fit
-/// `previewSize` by sampling, through a linear window computed in integers.
+/// `previewSize` by sampling, through a linear window computed in integers, or
+/// in floating point where whole numbers would lose the shades.
 public enum ThumbnailIcon {
     /// The longest side of a thumbnail, in pixels.
     public static let previewSize: Float = 68
@@ -66,14 +67,24 @@ public enum ThumbnailIcon {
     /// The sampled rows and columns are computed once; the loop over the icon
     /// does only the window, so that it stays as fast as the C it replaces in a
     /// Debug build too.
+    ///
+    /// A grey image of small values that are not whole numbers (a fractional
+    /// anisotropy, an ADC in mm²/s, a probability, a low SUV) is drawn in
+    /// floating point (`drawGreyFractions`); every other one in integers.
     public static func draw(_ image: UnsafeRawPointer, into icon: UnsafeMutablePointer<UInt8>, width: Int32, height: Int32,
-                            iconWidth: Int, level: Int, window: Int, isRGB: Bool) {
-        let minimum = level - window / 2
-        var maximum = level + window / 2
-        var difference = maximum - minimum
+                            iconWidth: Int, level: Float, window: Float, isRGB: Bool) {
+        if !isRGB && drawGreyFractions(image.assumingMemoryBound(to: Float.self), into: icon, width: Int(width), height: Int(height),
+                                       iconWidth: iconWidth, level: level, window: window) {
+            return
+        }
+        // Wrapping: a level that is not finite is the last whole number there is.
+        let wholeLevel = ImagePlaneCoordinates.cLong(Double(level)), half = ImagePlaneCoordinates.cLong(Double(window)) / 2
+        let minimum = wholeLevel &- half
+        var maximum = wholeLevel &+ half
+        var difference = maximum &- minimum
         if difference <= 0 {
             difference = 1
-            maximum = minimum + 1
+            maximum = minimum &+ 1
         }
         let r = ratio(width: Int(width), height: Int(height))
         let destWidth = ImagePlaneCoordinates.cLong(Double(Float(width) / r))
@@ -135,6 +146,46 @@ public enum ThumbnailIcon {
                 i += 1
             }
         }
+    }
+
+    /// Draws the thumbnail of a grey image through a transfer function of 4096
+    /// entries over the window `level`/`window`, as `WindowRendering.throughTable`
+    /// draws the image: the same pixels `draw` samples, one byte each.
+    public static func drawGrey(_ image: UnsafePointer<Float>, into icon: UnsafeMutablePointer<UInt8>, width: Int, height: Int,
+                                iconWidth: Int, level: Float, window: Float, table: UnsafePointer<Float>) {
+        for (i, samples) in sampledRows(image, width: width, height: height).enumerated() {
+            WindowRendering.throughTable(samples, into: icon + iconWidth * i, width: samples.count, height: 1, level: level, window: window,
+                                         table: table, threads: 1)
+        }
+    }
+
+    /// The pixels a thumbnail samples, row by row; none for an image without size.
+    private static func sampledRows(_ image: UnsafePointer<Float>, width: Int, height: Int) -> [[Float]] {
+        let r = ratio(width: width, height: height)
+        let across = ImagePlaneCoordinates.cLong(Double(Float(width) / r)), down = ImagePlaneCoordinates.cLong(Double(Float(height) / r))
+        guard across > 0, down > 0 else { return [] }
+        let columns = (0..<across).map { ImagePlaneCoordinates.cLong(Double(Float($0) * r)) }
+        return (0..<down).map { row in
+            let line = image + width * ImagePlaneCoordinates.cLong(Double(r * Float(row)))
+            return columns.map { line[$0] }
+        }
+    }
+
+    /// Draws the thumbnail of a grey image as the viewer draws the image, when
+    /// cutting it to whole numbers would lose its shades: a window with fewer
+    /// whole numbers than there are shades, over values, or with limits, that
+    /// have a fraction. NO, with nothing drawn, for every other image.
+    private static func drawGreyFractions(_ image: UnsafePointer<Float>, into icon: UnsafeMutablePointer<UInt8>, width: Int, height: Int,
+                                          iconWidth: Int, level: Float, window: Float) -> Bool {
+        // Neither a window that is not a number nor one without a width passes.
+        guard window > 0, window < 256, level.isFinite else { return false }
+        func hasFraction(_ value: Float) -> Bool { value.isFinite && value != value.rounded(.towardZero) }
+        let rows = sampledRows(image, width: width, height: height)
+        guard hasFraction(level) || hasFraction(window) || rows.contains(where: { $0.contains(where: hasFraction) }) else { return false }
+        for (i, samples) in rows.enumerated() {
+            WindowRendering.linear(samples, into: icon + iconWidth * i, width: samples.count, height: 1, level: level, window: window)
+        }
+        return true
     }
 
     /// The grey thumbnail drawn with vectors (Accelerate), when they give the

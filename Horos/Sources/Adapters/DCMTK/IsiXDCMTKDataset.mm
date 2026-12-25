@@ -181,6 +181,20 @@ static NSData *IsiXDCMTKBytes(const OFString &value)
     return values;
 }
 
+- (NSArray<NSData *> *)stringArrayValuesForTag:(uint32_t)tag inItemsOfSequence:(uint32_t)sequenceTag
+{
+    NSMutableArray<NSData *> *values = [NSMutableArray array];
+    IsiXDCMTKGuard(NULL, "DcmItem::findAndGetSequenceItem", [&]() -> NSError * {
+        DcmItem *item = NULL;
+        for (signed long i = 0; _dataset->findAndGetSequenceItem(IsiXDCMTKTagKey(sequenceTag), item, i).good() && item; i++) {
+            OFString value;
+            if (item->findAndGetOFStringArray(IsiXDCMTKTagKey(tag), value).good()) [values addObject:IsiXDCMTKBytes(value)];
+        }
+        return nil;
+    });
+    return values;
+}
+
 - (BOOL)enumerateElementsUsingBlock:(void (NS_NOESCAPE ^)(uint32_t, NSData *))block error:(NSError **)error
 {
     return IsiXDCMTKGuard(error, "DcmItem::getElement", [&]() -> NSError * {

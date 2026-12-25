@@ -21,8 +21,8 @@ What is checked, in the eleven catalogs that are not the English one:
 - a translated text differs from the English one in every catalog. A language
   whose word is the English word is listed in SAME, with the word;
 - a kept text is the English one in every catalog: an abbreviation, a unit, the
-  letters of a measurement and the orientation letters, of which the place of
-  an image in its series shows the first byte;
+  letters of a measurement and the orientation letters, which the place of an
+  image in its series shows too;
 - every value takes the conversions of the English value, in its order unless
   they are numbered, begins and ends with the white space of its key (a field
   of a line is written after another: " Angle: 0" after "Zoom: 100%"), and has
@@ -61,6 +61,7 @@ PHRASES = {
     'mouseColour': 'X: %d px Y: %d px Value: R:%ld G:%ld B:%ld', 'mouseGrey': 'X: %d px Y: %d px Value: %2.2f %@',
     'fusedColour': 'Fused Image : X: %d px Y: %d px Value: R:%ld G:%ld B:%ld',
     'fusedGrey': 'Fused Image : X: %d px Y: %d px Value: %2.2f %@',
+    'fusedName': 'Fused Image',
     'suv': 'SUV: %.2f', 'fusedSUV': 'SUV (fused image): %.2f', 'zoom': 'Zoom: %0.0f%%', 'angle': ' Angle: %0.0f',
     'imageRange': 'Im: %ld-%ld/%ld %@', 'image': 'Im: %ld/%ld %@',
     'windowLevelDecimals': 'WL: %0.4f WW: %0.4f', 'windowLevel': 'WL: %d WW: %d',
@@ -82,18 +83,22 @@ TRANSLATED = {
     'Thickness: %0.2f mm Location: %0.2f mm', 'Thickness: %@ Location: %0.2f mm', 'Position: %@ ',
     # The notices under the top orientation letter, and the marks of a view.
     'Horizontally & Vertically Flipped', 'Horizontally Flipped', 'Vertically Flipped', 'VOI LUT Applied',
+    'Unreadable modality LUT: stored values', 'Sigmoid VOI LUT Function',
     'Different frame of reference', 'Different study', 'Reference lines are turned off', 'Planes do not intersect',
     'Previous', 'Tilt corrected (%0.1f\u00b0)',
     # The label of an ROI.
+    'Not available', 'Ambiguous',
     'Fused Image', 'Mean: %0.3f%@', 'SDev: %0.3f%@', 'Sum: %0.0f%@', 'Median: %@%@', 'Min: %0.3f%@', 'Max: %0.3f%@',
     'Skewness: %0.3f Kurtosis: %0.3f',
-    'Area: %0.1f %cm\u00b2', 'Area: %0.3f mm\u00b2', 'Area: %0.3f cm\u00b2', 'Area: %0.3f pix2',
+    'Area: %0.1f %cm\u00b2', 'Area: %0.3f mm\u00b2', 'Area: %0.3f cm\u00b2', 'Area: %0.3f px²',
+    'Scale ?', 'Detector', 'Mag. corrected', 'DICOM adjusted', 'DICOM calibrated', 'Manual',
     'Calcium Score: %0.1f', 'Calcium Volume: %0.1f', 'Calcium Mass: %0.1f',
     'Value: %0.3f%@', 'Fused Image Value: %0.3f%@',
     '2D Pos: X:n/a %@ Y:%0.3f %@', '2D Pos: X:%0.3f %@ Y:n/a %@', '2D Pos: X:n/a %@ Y:n/a %@',
     '2D Pos: X:%0.3f %@ Y:%0.3f %@', '2D Pos: X:%0.3f px Y:%0.3f px', '3D Pos: X:%0.3f mm Y:%0.3f mm Z:%0.3f mm',
     'Length: %@', 'Length: X=%0.3f %@, Y=%0.3f %@', '3D Length: %@',
     'Angle: %0.2f%@', 'Angle 2: %0.2f%@', 'Angle: %0.3f%@ / %0.3f%@',
+    'Angle: %0.2f%@ with: %@', 'Length 1: %@', 'Length 2: %@',
     # The names the Viewers pane gives the statistics of that label.
     'Area (ROI statistic)', 'Mean (ROI statistic)', 'SDev (ROI statistic)', 'Sum (ROI statistic)',
     'Median (ROI statistic)', 'Min (ROI statistic)', 'Max (ROI statistic)',
@@ -113,12 +118,14 @@ NOT_OF_THE_SET = {'Unnamed', 'N/A'}
 # The languages that write a text as English does, by the word they share with it.
 SAME = {
     'Zoom: %0.0f%%': {'de', 'es', 'it-IT', 'pt-BR'},            # Zoom
+    'Manual': {'es', 'pt-BR'},                                    # Manual
     'Position: %@ ': {'de'},                                      # Position
     'Median: %@%@': {'de'}, 'Median (ROI statistic)': {'de'},     # Median
     'Min: %0.3f%@': {'de', 'it-IT'}, 'Max: %0.3f%@': {'de', 'it-IT'},
     'Min (ROI statistic)': {'de', 'fr', 'it-IT'}, 'Max (ROI statistic)': {'de', 'fr', 'it-IT'},
     'Area: %0.1f %cm\u00b2': {'it-IT'}, 'Area: %0.3f mm\u00b2': {'it-IT'}, 'Area: %0.3f cm\u00b2': {'it-IT'},
-    'Area: %0.3f pix2': {'it-IT'}, 'Area (ROI statistic)': {'it-IT'},
+    'Area: %0.3f px²': {'it-IT'}, 'Area (ROI statistic)': {'it-IT'},
+    'Detector': {'es', 'pt-BR'},
     '   Pixel: %@    %@ %@': {'de', 'it-IT', 'pt-BR'},            # Pixel
 }
 
@@ -313,6 +320,7 @@ for (language, texts) in languages {
     phrases.mouseGrey = texts["mouseGrey"]!
     phrases.fusedColour = texts["fusedColour"]!
     phrases.fusedGrey = texts["fusedGrey"]!
+    phrases.fusedName = texts["fusedName"]!
     phrases.suv = texts["suv"]!
     phrases.fusedSUV = texts["fusedSUV"]!
     phrases.zoom = texts["zoom"]!

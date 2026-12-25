@@ -65,4 +65,51 @@ public final class CroppedImageGeometry: NSObject {
         let bottom = max(top, min(row + max(height, 0), rows))
         return [left, top, right - left, bottom - top].map { NSNumber(value: $0) }
     }
+
+    /// The samples of the rectangle in every frame of native pixel data, in the
+    /// arrangement the data has: `samples` values together for each pixel, or a
+    /// whole plane of the frame for each of them (Planar Configuration 1). The
+    /// rectangle lies inside the image. Nil when the data has not one frame.
+    static func samples(_ pixels: UnsafeRawBufferPointer, columns: Int, rows: Int, bytesPerSample: Int,
+                        samples: Int, planar: Bool, rectangle: CropRectangle) -> Data? {
+        let planes = planar ? samples : 1, step = planar ? bytesPerSample : bytesPerSample * samples
+        let plane = rows * columns * step, frames = plane > 0 ? pixels.count / (plane * planes) : 0
+        guard frames > 0, let input = pixels.baseAddress else { return nil }
+        let length = rectangle.width * step
+        var cropped = Data(capacity: frames * planes * rectangle.height * length)
+        for index in 0 ..< frames * planes {
+            for row in rectangle.row ..< rectangle.row + rectangle.height {
+                let start = index * plane + (row * columns + rectangle.column) * step
+                cropped.append((input + start).assumingMemoryBound(to: UInt8.self), count: length)
+            }
+        }
+        return cropped
+    }
+}
+
+/// A rectangle inside an image, in pixels.
+struct CropRectangle: Equatable {
+    let column: Int, row: Int, width: Int, height: Int
+}
+
+/// Where a calibrated region of an ultrasound image lies: its first and last
+/// pixels in the image, and its reference pixel, counted from its first one.
+struct CroppedUltrasoundRegion: Equatable {
+    var minX: Int, minY: Int, maxX: Int, maxY: Int
+    var referenceX: Int?, referenceY: Int?
+
+    /// The region in the crop, or nil when nothing of it is in the rectangle.
+    /// The reference pixel moves only when the crop trims the region's first
+    /// column or row, by what it trims, and may then lie before it.
+    func cropped(to rectangle: CropRectangle) -> CroppedUltrasoundRegion? {
+        var region = self
+        region.minX = max(minX - rectangle.column, 0)
+        region.minY = max(minY - rectangle.row, 0)
+        region.maxX = min(maxX - rectangle.column, rectangle.width - 1)
+        region.maxY = min(maxY - rectangle.row, rectangle.height - 1)
+        guard region.minX <= region.maxX, region.minY <= region.maxY else { return nil }
+        region.referenceX = referenceX.map { $0 - (region.minX - (minX - rectangle.column)) }
+        region.referenceY = referenceY.map { $0 - (region.minY - (minY - rectangle.row)) }
+        return region
+    }
 }

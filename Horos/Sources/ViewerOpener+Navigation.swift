@@ -50,6 +50,20 @@ import IsiXPreferences
 /// -loadSeries:::keyImagesOnly: hand their work here.
 extension ViewerOpener {
 
+    /// Whether a viewer shows one of `children`, the series of the study asked
+    /// for: the same rows, or those of the same series of the same study and
+    /// patient (`PatientSeriesKey`).
+    func hasDisplayedSeries(from children: [Any]) -> Bool {
+        func identity(_ series: DicomSeries) -> PatientSeriesKey {
+            PatientSeriesKey(seriesUID: series.seriesInstanceUID, studyUID: series.study?.studyInstanceUID, patientUID: series.study?.patientUID)
+        }
+        let asked = children.compactMap { $0 as? DicomSeries }
+        return (ViewerController.getDisplayedSeries() ?? []).contains { shown in
+            guard let shown = shown as? DicomSeries else { return false }
+            return asked.contains { $0.objectID == shown.objectID || identity($0).isSameSeries(as: identity(shown)) }
+        }
+    }
+
     /// The image of the database whose study, series and SOP instance UIDs
     /// are those of the file at `path`, or of the first readable file of the
     /// folder at `path`.
@@ -102,6 +116,14 @@ extension ViewerOpener {
         return found
     }
 
+    /// Whether the selection of the list needs no change to be the row of
+    /// `item`: that row and no other, or, extending the selection, the last
+    /// row selected. `selectedRow` alone does not tell the others, which
+    /// would stay selected.
+    private func isSelected(_ item: Any?, in outline: NSOutlineView, extending: Bool) -> Bool {
+        outline.row(forItem: item) == outline.selectedRow && (extending || outline.numberOfSelectedRows <= 1)
+    }
+
     /// Selects the study of the image (or of the file at `path`) in the study
     /// list, and its series: expanded in the list, or as the selected
     /// thumbnail. Whether the study is in the list.
@@ -118,20 +140,16 @@ extension ViewerOpener {
         if expand {
             databaseOutline?.expandItem(study)
 
-            if (databaseOutline?.row(forItem: series) ?? 0) != (databaseOutline?.selectedRow ?? 0) {
-                if let databaseOutline {
-                    OutlineSelectionRestore.select(series, in: databaseOutline, extending: extendingSelection)
-                }
-                databaseOutline?.scrollRowToVisible(databaseOutline?.selectedRow ?? 0)
+            if let databaseOutline, !isSelected(series, in: databaseOutline, extending: extendingSelection) {
+                OutlineSelectionRestore.select(series, in: databaseOutline, extending: extendingSelection)
+                databaseOutline.scrollRowToVisible(databaseOutline.selectedRow)
             }
             return false
         }
 
-        if (databaseOutline?.row(forItem: study) ?? 0) != (databaseOutline?.selectedRow ?? 0) {
-            if let databaseOutline {
-                OutlineSelectionRestore.select(study, in: databaseOutline, extending: extendingSelection)
-            }
-            databaseOutline?.scrollRowToVisible(databaseOutline?.selectedRow ?? 0)
+        if let databaseOutline, !isSelected(study, in: databaseOutline, extending: extendingSelection) {
+            OutlineSelectionRestore.select(study, in: databaseOutline, extending: extendingSelection)
+            databaseOutline.scrollRowToVisible(databaseOutline.selectedRow)
         }
 
         let seriesID = series?.objectID
@@ -222,7 +240,7 @@ extension ViewerOpener {
     }
 
     /// The study of an image, a series or a study.
-    private static func study(of element: NSManagedObject?) -> DicomStudy? {
+    static func study(of element: NSManagedObject?) -> DicomStudy? {
         if let image = element as? DicomImage { return image.series?.study }
         if let series = element as? DicomSeries { return series.study }
         return element as? DicomStudy
@@ -320,24 +338,56 @@ extension ViewerOpener {
     }
 
     /// Opens the next (`direction` 1) or previous (-1) patient of the study
-    /// list with images, in place of the 2D viewers, whose workspace is saved.
+    /// list with images, in place of the 2D viewers, whose workspace is saved
+    /// when the preference asks for it. Which row that is, counted from the
+    /// patient on screen and not from the active window, is
+    /// `PatientNavigation`; without one the viewers stay as they are.
     ///
     /// The viewers of the patient left are closed here, not by the load of the
     /// first series of the next: "onlyDisplayImagesOfSamePatient" is off for
     /// this process while the patient changes (TemporaryPreferenceWork).
     func loadNextPatient(_ curImage: NSManagedObject?, direction: Int, viewer: ViewerController?) {
-        TemporaryPreferenceWork.during(ViewerPreferences.onlyDisplayImagesOfSamePatient, at: false) {
-            changePatient(curImage, direction: direction, viewer: viewer)
+        let study = (curImage as? DicomImage)?.series?.study
+        let rows = (browser.horos_originalOutlineViewArray ?? browser.horos_outlineViewArray ?? []).map { $0 as AnyObject }
+        let shown = processGraph.viewerRegistry.displayedViewers.compactMap { ($0.fileList()?.firstObject as? DicomImage)?.series?.study }
+
+        let destination = PatientNavigation.destination(
+            in: rows, direction: direction, current: study, shown: shown,
+            patientUID: { StudyListItem.patientUID($0) },
+            date: { ($0 as? DicomStudy)?.date ?? ($0 as? DCMTKStudyQueryNode)?.date() as Date? },
+            opens: { $0 is DCMTKStudyQueryNode || (($0 as? DicomStudy)?.images()?.count ?? 0) != 0 })
+        switch destination {
+        case .endOfList:
+            NSSound.beep()
+        case .notListed:
+            tellPatientIsNotListed(direction: direction, viewer: viewer)
+        case .row(let index):
+            guard ViewerUnstoredROIs.allowsLeaving(processGraph.viewerRegistry.displayedViewers) else { return }
+            TemporaryPreferenceWork.during(ViewerPreferences.onlyDisplayImagesOfSamePatient, at: false) {
+                changePatient(from: study, to: rows[index])
+            }
         }
     }
 
-    private func changePatient(_ curImage: NSManagedObject?, direction: Int, viewer: ViewerController?) {
+    /// Why the command opened nothing, on the window that shows the viewer's
+    /// images, the full screen one included; a beep without it.
+    private func tellPatientIsNotListed(direction: Int, viewer: ViewerController?) {
+        guard let window = viewer?.imageView()?.window, window.attachedSheet == nil else { return NSSound.beep() }
+        let alert = NSAlert()
+        alert.messageText = direction < 0 ? NSLocalizedString("Previous Patient", comment: "") : NSLocalizedString("Next Patient", comment: "")
+        alert.informativeText = StudyNotOpenedReason.reasonForStudyNotListed(nil)
+        alert.beginSheetModal(for: window, completionHandler: nil)
+    }
+
+    /// Closes the 2D viewers, which show `study`, and opens the row `next` of
+    /// the list.
+    private func changePatient(from study: DicomStudy?, to next: AnyObject) {
         arranger.cancelScheduledTiling()
 
         let viewers = processGraph.viewerRegistry.viewers ?? []
         if !viewers.isEmpty {
-            // Save workspace
-            viewer?.saveWindowsState(browser)
+            // Before they close, as +[ViewerController closeAllWindows] saves it.
+            ViewerWorkspaceArchiver(processGraph: processGraph).save(for: .automatic)
 
             // If multiple viewer are opened, apply it to the entire list
             for other in viewers { other.window?.orderOut(browser) }
@@ -346,40 +396,13 @@ extension ViewerOpener {
 
         arranger.cancelScheduledTiling()
 
-        let study = (curImage as? DicomImage)?.series?.study
-        let studiesList = browser.horos_originalOutlineViewArray ?? browser.horos_outlineViewArray ?? []
-
-        if var index = studiesList.firstIndex(where: { ($0 as AnyObject) === study }) {
-            var found = false
-            var nextStudy: Any? = nil
-            repeat {
-                index += direction
-                guard index >= 0 && index < studiesList.count else {
-                    NSSound.beep()
-                    break
-                }
-                nextStudy = studiesList[index]
-                let distant = nextStudy as? DCMTKStudyQueryNode
-                let nextPatientUID = (distant?.patientUID() ?? (nextStudy as? DicomStudy)?.patientUID) as NSString?
-                // compare: with a nil study.patientUID answers NSOrderedDescending,
-                // even for an empty string.
-                let studyPatientUID = study?.patientUID
-                if (nextPatientUID.map { uid in studyPatientUID.map { uid.compare($0, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) } ?? .orderedDescending } ?? .orderedSame) != .orderedSame { // skip empty studies
-                    if let distant {
-                        browser.retrieveComparativeStudy(distant, select: true, open: true)
-                        found = true
-                    } else if ((nextStudy as? DicomStudy)?.images()?.count ?? 0) != 0 {
-                        found = true
-                    }
-                }
-            } while !found
-
-            if found, let local = nextStudy as? DicomStudy {
-                if let databaseOutline = browser.horos_databaseOutline {
-                    OutlineSelectionRestore.select(local, in: databaseOutline, extending: false)
-                }
-                browser.databaseOpenStudy(local)
+        if let distant = next as? DCMTKStudyQueryNode {
+            browser.retrieveComparativeStudy(distant, select: true, open: true)
+        } else if let local = next as? DicomStudy {
+            if let databaseOutline = browser.horos_databaseOutline {
+                OutlineSelectionRestore.select(local, in: databaseOutline, extending: false)
             }
+            browser.databaseOpenStudy(local)
         }
 
         NotificationCenter.default.post(name: .OsirixDidLoadNewObject, object: study, userInfo: nil)
@@ -428,7 +451,7 @@ extension ViewerOpener {
             let study = currentSeries?.study
 
             let dbRequest = NSFetchRequest<NSFetchRequestResult>(entityName: "Study")
-            dbRequest.predicate = NSPredicate(format: "(patientUID BEGINSWITH[cd] %@)", argumentArray: [study?.patientUID ?? NSNull()])
+            dbRequest.predicate = PatientStudyOrder.Patient(identifier: study?.patientUID, name: study?.name).studiesPredicate
 
             if let exception = HorosObjCException.caught({
                 let studies = ((try? context?.fetch(dbRequest)) ?? []).compactMap { $0 as? DicomStudy }
@@ -516,6 +539,175 @@ extension ViewerOpener {
         return openSeriesImages(images, movie: modifiers.contains(.control), viewer: viewer, keyImagesOnly: keyImagesOnly, tryToFlipData: true)
     }
 
+    // MARK: - One patient at a time
+
+    /// Runs `work`, which opens images, as one command of the database window
+    /// (or as part of the one under way), given with the rows `items` selected
+    /// when each opens by itself. The viewers of other patients that were on
+    /// screen before it close after it, when "onlyDisplayImagesOfSamePatient"
+    /// says so.
+    func asOneCommand(choosing items: [Any] = [], _ work: () -> Void) {
+        let outer = command
+        command = outer ?? OpeningCommand(viewers: processGraph.viewerRegistry.displayedViewers, choosing: items)
+        // An Objective-C exception would leave the command under way.
+        let raised = HorosObjCException.caught {
+            work()
+            self.closeViewersOfOtherPatients()
+        }
+        command = outer
+        raised?.raise()
+    }
+
+    /// The command that opens the study `item`, or its series: the one under
+    /// way, the one that asked a node for the study, or a new one. Returns the
+    /// one under way, to be put back.
+    func beginStudyCommand(_ item: NSManagedObject?) -> OpeningCommand? {
+        let outer = command
+        if outer == nil, let uid = (item as? DicomStudy)?.studyInstanceUID, studyCommand?.arrived(uid) == true {
+            command = studyCommand
+        } else {
+            command = outer ?? OpeningCommand(viewers: processGraph.viewerRegistry.displayedViewers)
+            studyCommand = command
+        }
+        return outer
+    }
+
+    /// Once the command under way has something on screen (what it opened, or
+    /// `study`, which was there), closes the viewers of other patients that
+    /// were there before it, when only one patient's images are displayed at a
+    /// time. An opening that fails or is cancelled shows nothing and closes
+    /// nothing; the patients chosen together stay together; and with no
+    /// command (a plugin that opens images) no viewer closes.
+    func closeViewersOfOtherPatients(than study: DicomStudy? = nil) {
+        guard preferences[ViewerPreferences.onlyDisplayImagesOfSamePatient], let command else { return }
+        func patient(_ viewer: ViewerController) -> SeriesLoadRules.Patient {
+            SeriesLoadRules.Patient((viewer.fileList()?.firstObject as? DicomImage)?.series?.study)
+        }
+        let shown = processGraph.viewerRegistry.displayedViewers
+        let earlier = shown.filter { command.earlier.contains($0) }
+        var opened = shown.filter { !command.earlier.contains($0) }.map(patient)
+        if let study { opened.append(SeriesLoadRules.Patient(study)) }
+        let leaving = SeriesLoadRules.viewersOfOtherPatients(earlier.map(patient), opened: opened, chosen: command.chosen).map { earlier[$0] }
+        guard ViewerUnstoredROIs.allowsLeaving(leaving) else { return }
+        for viewer in leaving { viewer.window?.close() }
+    }
+
+    // MARK: - Several lines together
+
+    /// The selected database lines in the 4D player. More than two show
+    /// "Opening...", which only the tiling of the windows closes, and that is
+    /// a preference, does nothing beside a viewer in full screen and is not
+    /// reached after an error: the command closes it as it ends.
+    func openSelectionIn4D() {
+        defer { closeWaitWindow() }
+        var selectedItems: [Any] = []
+        if let outline = browser.horos_databaseOutline {
+            for index in outline.selectedRowIndexes {
+                if let item = outline.item(atRow: index) { selectedItems.append(item) }
+            }
+        }
+        asOneCommand { open(selectedItems, movie: true, viewer: nil) }
+    }
+
+    /// The images of the selection that have ROIs; with Esc down, exported
+    /// and closed.
+    func openROIImages(sender: Any?) {
+        let roisImagesArray = browser.roiImages(sender) ?? []
+        if !roisImagesArray.isEmpty {
+            BrowserController.horos_dontShowOpenSubSeries = true
+            asOneCommand { openViewer([roisImagesArray], movie: false, viewer: nil, keyImagesOnly: false) }
+            BrowserController.horos_dontShowOpenSubSeries = false
+            tileOrShowViewers()
+        } else {
+            _ = HorosAlertPanel.runInformational(title: NSLocalizedString("ROIs Images", comment: ""),
+                                                 message: NSLocalizedString("No images containing ROIs are found in this selection.", comment: ""),
+                                                 defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+        }
+        #if !OSIRIX_LIGHT
+        exportFirstViewerIfEscapeIsDown("ROIs images")
+        #endif
+    }
+
+    /// The key images of the selection; with Esc down, exported and closed.
+    func openKeyImages(sender: Any?) {
+        let selectedItems = selectedImages(sender: sender)
+        BrowserController.horos_dontShowOpenSubSeries = true
+        asOneCommand { openViewer([selectedItems], movie: false, viewer: nil, keyImagesOnly: true) }
+        BrowserController.horos_dontShowOpenSubSeries = false
+        tileOrShowViewers()
+        #if !OSIRIX_LIGHT
+        exportFirstViewerIfEscapeIsDown("Key images")
+        #endif
+    }
+
+    #if !OSIRIX_LIGHT
+    /// With Esc held down, the images just opened are exported and their
+    /// viewer closed.
+    private func exportFirstViewerIfEscapeIsDown(_ seriesName: String) {
+        guard CGEventSource.keyState(.combinedSessionState, key: 53) else { return }
+        if let v = ViewerController.getDisplayed2DViewers()?.first as? ViewerController {
+            v.exportAllImages(seriesName)
+            v.window?.close()
+        }
+    }
+    #endif
+
+    /// Opens the rows `items` of the study list in their order, each selected
+    /// and by its hanging protocol. Several open side by side as one command,
+    /// none with its saved layout. One that waits, for its comparatives or
+    /// for the headers of its series, holds those after it until it has opened
+    /// or was given up; another study asked for meanwhile, another row
+    /// selected or another database shown leaves the rest closed
+    /// (StudyOpeningQueue).
+    func openStudies(_ items: [Any]) {
+        let database = self.database
+        var row: NSManagedObjectID?
+        // The studies that open after a wait go by what was asked for them all.
+        let asked = ViewerOpeningRequest(of: browser)
+        var request: ViewerOpeningRequest?
+        let queue = StudyOpeningQueue(items, open: { [weak self] item in
+            guard let self, !Self.isGone(item) else { return }
+            if let outline = self.browser.horos_databaseOutline { OutlineSelectionRestore.select(item, in: outline, extending: false) }
+            row = self.selectedOpeningRowID
+            self.openStudy(item as? NSManagedObject, request: request)
+        }, waits: { [weak self] in
+            self?.isWaitingToOpen ?? false
+        }, stands: { [weak self] item in
+            // The list selects another row when the study leaves the database.
+            self?.database === database && (row == self?.selectedOpeningRowID || Self.isGone(item))
+        })
+        guard items.count > 1 else { return queue.goOn() }
+        asOneCommand(choosing: items) {
+            self.studyQueue = (queue, self.command)
+            self.endingWait {}
+        }
+        request = asked
+    }
+
+    /// Whether the row was deleted since it was chosen.
+    private static func isGone(_ item: Any) -> Bool {
+        (item as? NSManagedObject).map { $0.isDeleted || $0.managedObjectContext == nil } ?? false
+    }
+
+    /// Runs `work`, which ends the wait of a study that opens, then opens the
+    /// studies chosen with it, as part of their command. The automatic load of
+    /// the saved layout is off for this process meanwhile, not during the wait:
+    /// what else is opened then has its own.
+    func endingWait(_ work: () -> Void) {
+        guard let (studies, command) = studyQueue else { return work() }
+        let outer = self.command
+        self.command = command
+        // An Objective-C exception ends the queue, as it ended a loop.
+        let raised = HorosObjCException.caught {
+            self.asOneCommand {
+                TemporaryPreferenceWork.during(ViewerPreferences.automaticWorkspaceLoad, at: false) { studies.goOn(after: work) }
+            }
+        }
+        self.command = outer
+        if raised != nil || studies.isOver { studyQueue = nil }
+        raised?.raise()
+    }
+
     // MARK: - Series of several multi-frame files
 
     /// The times of a series held in several multi-frame files, a volume
@@ -559,4 +751,29 @@ extension ViewerOpener {
         }
         return openViewer([images], movie: movie, viewer: viewer, keyImagesOnly: keyImagesOnly, tryToFlipData: tryToFlipData)
     }
+}
+
+/// A command of the database window that opens images.
+@MainActor final class OpeningCommand {
+    /// The viewers that were on screen when it was given.
+    let earlier = NSHashTable<ViewerController>.weakObjects()
+    /// The patients of the rows it opens together, each by itself.
+    let chosen: [SeriesLoadRules.Patient]
+    /// The studies among them still to come from a node.
+    private var distant: Set<String>
+
+    init(viewers: [ViewerController], choosing items: [Any] = []) {
+        let nodes = items.compactMap { $0 as? DCMTKStudyQueryNode }
+        chosen = items.compactMap { $0 as? DicomStudy }.map { SeriesLoadRules.Patient($0) }
+            + nodes.map { SeriesLoadRules.Patient(uid: $0.patientUID(), id: $0.patientID()) }
+        distant = Set(nodes.compactMap { $0.studyInstanceUID() })
+        for viewer in viewers { earlier.add(viewer) }
+    }
+
+    /// Whether the study was still to come; it no longer is.
+    func arrived(_ studyInstanceUID: String) -> Bool { distant.remove(studyInstanceUID) != nil }
+}
+
+extension SeriesLoadRules.Patient {
+    init(_ study: DicomStudy?) { self.init(uid: study?.patientUID, id: study?.patientID) }
 }

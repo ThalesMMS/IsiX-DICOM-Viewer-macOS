@@ -20,6 +20,12 @@ on the frontmost key view and thin on the others. In those two cases the
 calls are still the same; the canvas must differ from the former one, and
 the frontmost key view's frame from the other windows'.
 
+So did the decimals of the fused series' CLUT bar: they followed the window of
+the image under it, and follow the fused series' own. In the cases that name
+`fusedLabels` the three labels of that bar are those, the former frame wrote
+others, and everything else it recorded, the image's own bar included, is the
+same.
+
 The graphics now ask HorosAnnotationLevel (compiled in) which elements the
 level shows; None, Graphic and Full draw as before, and a Custom level that
 shows every element draws what the former frame drew for it.
@@ -86,7 +92,27 @@ def swift_frame(text):
     frame = text[text.index('    /// -drawCrossLines:perpendicular: on a float[2][3] line'):text.index('    // MARK: - Fonts')]
     # The @try of the frame is HorosObjCException.caught, of the guards file.
     guards = objc_exception_guards.source(log=False).replace('import Foundation\n', '', 1)
-    return 'import Cocoa\nimport QuartzCore\n\n' + helpers + guards + 'extension DCMView {\n' + frame + '}\n'
+    editing = '''
+@MainActor enum ViewROIEditing { static var drawingDepth = 0 }
+extension DCMView {
+    // These images have no associated CAD reports.
+    func drawMammographyCAD(_ viewer: ViewerController) {}
+}
+// Which image a ROI was last measured on: tests/test-divided-viewer-roi-statistics.py.
+struct ROIDrawnImage: Equatable { init?(_ image: DCMPix?) { if image == nil { return nil } } }
+extension ROI {
+    var isAliased: Bool { false }
+    var drawnImage: ROIDrawnImage? { nil }
+    // There are no structure groups in these frame fixtures.
+    @MainActor func draw(_ scale: Float, in view: DCMView, viewer: ViewerController?) {
+        curView = view
+        let image = view.curDCM
+        draw(scale, Float(Double(image?.pwidth ?? 0) / 2), Float(Double(image?.pheight ?? 0) / 2),
+             Float(image?.pixelSpacingX ?? 0), Float(image?.pixelSpacingY ?? 0))
+    }
+}
+'''
+    return 'import Cocoa\nimport QuartzCore\n\n' + helpers + guards + editing + 'extension DCMView {\n' + frame + '}\n'
 
 
 if drawing_swift.exists():
@@ -471,7 +497,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         view->notice = c[@"notice"]; view->fallback = c[@"fallback"];
         if ([c[@"fused"] boolValue]) {
             DCMView *fused = [[DCMView alloc] initWithFrame:NSMakeRect(0, 0, 10, 10)];
-            fused->record = view->record; fused->fusedRed = table; fused->fusedWL = 120; fused->fusedWW = [c[@"fusedWW"] floatValue];
+            fused->record = view->record; fused->fusedRed = table; fused->fusedWL = c[@"fusedWL"] ? [c[@"fusedWL"] floatValue] : 120; fused->fusedWW = [c[@"fusedWW"] floatValue];
             DCMPix *fusedPix = [[DCMPix alloc] init]; fusedPix.displayInverted = [c[@"fusedInverted"] boolValue]; fused->curDCM = fusedPix;
             view->blendingView = fused;
         }
@@ -512,6 +538,12 @@ CASES = [
     dict(base, name='image CLUT bar, narrow window', clutBars=1, ww=20.5, wl=3.25, displayInverted=True),
     dict(base, name='both CLUT bars', clutBars=3, fused=True, fusedWW=300),
     dict(base, name='fused CLUT bar without table', clutBars=2, fused=True, fusedWW=80, fusedInverted=True),
+    dict(base, name='narrow fused window over a wide base', clutBars=3, fused=True, fusedWL=1.25, fusedWW=2.5,
+         fusedLabels=['0.0000', '1.2500', '2.5000']),
+    dict(base, name='narrow fused window, inverted', clutBars=2, fused=True, fusedWL=1.25, fusedWW=2.5, fusedInverted=True,
+         fusedLabels=['2.5000', '1.2500', '0.0000']),
+    dict(base, name='wide fused window over a narrow base', clutBars=3, ww=20.5, wl=3.25, fused=True, fusedWW=80,
+         fusedLabels=['80', '120', '160']),
     dict(base, name='key view of several viewers', viewers=3, front=True),
     dict(base, name='key view, not frontmost', viewers=3, front=False),
     dict(base, name='overflow', overflow=True, scale=4.0, origin=[120, 90], rotation=20),
@@ -568,6 +600,7 @@ def build(work, name, methods, swift_sources, frame_swift=None):
             (folder / 'PETTables.swift').write_text(
                 'import Foundation\n\n@MainActor enum PETBlendingTables {\n'
                 '    static var drawFusedSeries: Bool { UserDefaults.standard.string(forKey: "PET Clut Mode") == "B/W Inverse" }\n'
+                '    static func drawsSeries(of pix: DCMPix?) -> Bool { drawFusedSeries }\n'
                 '    static var isComputed: Bool { DCMView.horos_static_PETredTable != nil }\n'
                 '    static var redTable: UnsafeMutablePointer<UInt8>? { DCMView.horos_static_PETredTable }\n'
                 '    static var greenTable: UnsafeMutablePointer<UInt8>? { DCMView.horos_static_PETgreenTable }\n'
@@ -588,6 +621,13 @@ def build(work, name, methods, swift_sources, frame_swift=None):
     return folder / 'frame'
 
 
+def without_fused_labels(record):
+    """The record without the labels of the fused series' CLUT bar, and those
+    labels: the texts drawn from the left, which the image's bar has none of."""
+    fused = [entry for entry in record if re.fullmatch(r'text -?[\d.]+ \d+ -?\d+ -?\d+', entry)]
+    return [entry for entry in record if entry not in fused], [entry.split()[1] for entry in fused]
+
+
 def main():
     common = ['AnnotationOverlay.swift', 'ROICanvas.swift', 'PlanarPerformanceTrace.swift']
     with tempfile.TemporaryDirectory(prefix='horos-frame-equivalence-') as tmp:
@@ -603,7 +643,15 @@ def main():
     drawn = 0
     window_frames = {'key view of several viewers', 'key view, not frontmost'}
     after = {b['name']: b for b in outputs['after']}
+    fused_labels = {case['name']: case['fusedLabels'] for case in CASES if 'fusedLabels' in case}
     for a, b in zip(outputs['before'], outputs['after']):
+        if a['name'] in fused_labels:
+            (former, was), (current, now) = without_fused_labels(a['record']), without_fused_labels(b['record'])
+            if now != fused_labels[a['name']] or was == now:
+                failures.append('%s: the fused bar says %s, %s before' % (a['name'], now, was))
+            if former != current:
+                failures.append('%s: the calls differ\n  before %s\n  after  %s' % (a['name'], former, current))
+            continue
         if a['record'] != b['record']:
             failures.append('%s: the calls differ\n  before %s\n  after  %s' % (a['name'], a['record'], b['record']))
         if a['name'] in window_frames:
@@ -622,8 +670,8 @@ def main():
         for failure in failures:
             print('FAIL:', failure)
         return 1
-    print('frame equivalence: %d cases, the same canvas bytes and the same calls before the frame cycle and now%s '
-          '(%d cases draw more than the plain frame)' % (len(CASES), ', in Swift' if new_swift else '', drawn))
+    print('frame equivalence: %d cases, the same canvas bytes and the same calls before the frame cycle and now%s, '
+          'but for the decimals of the fused bar in %d (%d cases draw more than the plain frame)' % (len(CASES), ', in Swift' if new_swift else '', len(fused_labels), drawn))
     return 0
 
 

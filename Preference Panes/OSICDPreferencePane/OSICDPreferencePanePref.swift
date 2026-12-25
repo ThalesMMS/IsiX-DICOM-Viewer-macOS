@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXPreferences
 import PreferencePanes
 
 /// The CD/DVD preferences pane.
@@ -52,6 +53,11 @@ import PreferencePanes
 @objc(OSICDPreferencePanePref)
 public final class OSICDPreferencePanePref: NSPreferencePane {
     @IBOutlet var mainWindow: NSWindow?
+    /// Beside the path of the folder to burn: what it says when the folder cannot be read.
+    @IBOutlet private var supplementaryFolderStatus: NSTextField?
+
+    /// The path of an installation where no folder was chosen.
+    private static let noChosenFolder = "/~Documents/FolderToBurn"
 
     private var topLevelObjects: NSArray?
 
@@ -76,17 +82,26 @@ public final class OSICDPreferencePanePref: NSPreferencePane {
 
         let defaults = UserDefaults.standard
         if (defaults.string(forKey: "SupplementaryBurnPath") as NSString?)?.length ?? 0 <= 1 {
-            defaults.set("/~Documents/FolderToBurn", forKey: "SupplementaryBurnPath")
+            defaults.set(Self.noChosenFolder, forKey: "SupplementaryBurnPath")
         }
+        showWhetherFolderIsAvailable()
+    }
 
-        let path = (defaults.string(forKey: "SupplementaryBurnPath") as NSString?)?.expandingTildeInPath
-        if !(path.map { FileManager.default.fileExists(atPath: $0) } ?? false) {
-            defaults.set(false, forKey: "BurnSupplementaryFolder")
-        }
+    /// Says when the chosen folder cannot be read, and leaves the option as it
+    /// is: the volume the folder is on may only be out for now, and the burn
+    /// window asks before it makes a medium without it.
+    private func showWhetherFolderIsAvailable() {
+        let path = UserDefaults.standard.string(forKey: "SupplementaryBurnPath") ?? ""
+        let isMissing = path != Self.noChosenFolder && !BurnOptions.canList(folderAt: (path as NSString).expandingTildeInPath)
+        supplementaryFolderStatus?.stringValue = isMissing ? NSLocalizedString("Not available", comment: "") : ""
     }
 
     deinit {
         NSLog("dealloc OSICDPreferencePanePref")
+    }
+
+    public override func willSelect() {
+        assumeMainActor(self) { $0.showWhetherFolderIsAvailable() }
     }
 
     public override func willUnselect() {
@@ -104,11 +119,12 @@ public final class OSICDPreferencePanePref: NSPreferencePane {
         openPanel.canChooseFiles = false
 
         openPanel.begin { result in
-            if result != .OK {
-                return
-            }
+            // The access the panel gave is kept for the next launches: without it,
+            // the App Sandbox would refuse the folder once the application is reopened.
+            guard result == .OK, let folder = openPanel.url, SandboxFileAccess.remember(folder) else { return }
 
-            UserDefaults.standard.set(openPanel.url?.path, forKey: "SupplementaryBurnPath")
+            UserDefaults.standard.set(folder.path, forKey: "SupplementaryBurnPath")
+            self.showWhetherFolderIsAvailable()
         }
     }
 }

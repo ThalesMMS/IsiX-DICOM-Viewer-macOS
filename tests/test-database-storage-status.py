@@ -11,7 +11,9 @@ application process:
   link to a large file outside it adds up to the space its files take on
   disk (st_blocks), the link not followed.
 - once a minute: the folder is added up again only a minute after the last
-  time.
+  time ended, or 20 times what it took when that is longer. The minute counted
+  from its start: one that took 90 seconds was followed at once by another as
+  long as images came in. The line is driven with a clock that says so.
 - line: installed under the list of sources, which gives up the line's
   height, with the list's background (the pane under it draws nothing); it shows the size of the database folder and its disk's free
   space, turns red when the database says its disk is full, is left empty
@@ -123,9 +125,10 @@ func spin(_ seconds: TimeInterval, until done: () -> Bool) -> Bool {
         precondition(S.freeBytes(at: "/no/such/folder") == nil)
 
         // once a minute
-        precondition(S.mayRecompute(now: 5, last: 0))
-        precondition(!S.mayRecompute(now: 100, last: 50))
-        precondition(S.mayRecompute(now: 110, last: 50))
+        precondition(S.mayRecompute(now: 5, last: 0, duration: 0))
+        precondition(!S.mayRecompute(now: 100, last: 50, duration: 0.2))
+        precondition(S.mayRecompute(now: 110, last: 50, duration: 0.2))
+        precondition(!S.mayRecompute(now: 1090 + 1799, last: 1090, duration: 90) && S.mayRecompute(now: 1090 + 1800, last: 1090, duration: 90))
 
         // the line under the list
         let pane = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 300))
@@ -154,8 +157,37 @@ func spin(_ seconds: TimeInterval, until done: () -> Bool) -> Bool {
         database.full = false
         status.refreshFreeSpace()
 
-        // another local database, then a remote one
+        // After a short reading, an import is counted once the minute ends.
+        func add(_ name: String, to folder: String) {
+            try! Data(repeating: 1, count: 40_000).write(to: URL(fileURLWithPath: folder).appendingPathComponent(name))
+        }
+        let ended = ProcessInfo.processInfo.systemUptime
+        add("imported.dcm", to: tree)
+        status.uptime = { ended + 58 }
+        status.requestSize()
+        precondition(!spin(0.5) { status.shownDatabaseBytes?.int64Value != expected }, "counted again before the minute")
+        precondition(spin(10) { status.shownDatabaseBytes!.int64Value > expected }, "the import is not counted")
+
+        // A reading of 90 seconds, asked for again meanwhile: the next one waits
+        // 20 times as long, from its end. Another database does not wait.
+        let slow = DicomDatabase(path: args[4])
+        var clock = 100_000.0
+        status.uptime = { clock }
+        browser.database = slow
+        clock += 90
+        status.requestSize()
+        precondition(spin(10) { status.shownDatabaseBytes?.int64Value == 0 }, "the slow folder is not counted")
+        add("arrived.dcm", to: args[4])
+        clock += 1700
+        status.requestSize()
+        precondition(!spin(1) { status.shownDatabaseBytes?.int64Value != 0 }, "a long reading is followed by another at once")
+
+        // A save schedules a recount of the current folder in a minute.
+        // Switching databases must neither wait for it nor show its figures.
+        status.requestSize()
         browser.database = DicomDatabase(path: other)
+        precondition(label.toolTip?.hasSuffix("\n" + other) == true, "the label still describes the previous database")
+        precondition(label.stringValue == S.text(databaseBytes: nil, freeBytes: nil), "the label shows stale sizes")
         precondition(spin(10) { status.shownDatabaseBytes?.int64Value == 0 }, "the other database: \(String(describing: status.shownDatabaseBytes))")
         precondition(label.toolTip?.hasSuffix("\n" + other) == true)
         let remote = DicomDatabase(path: other)
@@ -183,10 +215,12 @@ with tempfile.TemporaryDirectory(prefix='horos-storage-status-') as directory:
     expected = sum(os.stat(tree / name).st_blocks * 512 for name in sizes)
     other = p / 'Other Data'
     other.mkdir()
+    slow = p / 'Slow Data'
+    slow.mkdir()
 
     (p / 'doubles.swift').write_text(DOUBLES)
     (p / 'main.swift').write_text(DRIVER)
     subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', '-parse-as-library',
                     str(root / 'Horos/Sources/DatabaseStorageStatus.swift'),
                     str(p / 'doubles.swift'), str(p / 'main.swift'), '-o', str(p / 'test')], check=True)
-    subprocess.run([str(p / 'test'), str(tree), str(expected), str(other)], check=True, timeout=120)
+    subprocess.run([str(p / 'test'), str(tree), str(expected), str(other), str(slow)], check=True, timeout=120)

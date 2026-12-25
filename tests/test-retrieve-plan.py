@@ -14,6 +14,12 @@ RetrievePlan, compiled alone:
 - a running plan is found by node and study, and no longer once it has ended;
 - a stored order outside the known ones reads as "as listed".
 
+The members of the query window that give a series to a running retrieve and
+end its viewing, compiled as they are with RetrieveViewing: a retrieve that no
+window asked for ends the viewing of each series given to it, once what it
+received was judged, and nothing stays kept; while another retrieve of the
+study goes on, it does not.
+
 And in the sources: DICOMweb asks for the study in one request when the order
 is the node's own and for each series in the plan's order otherwise, and its
 request pool starts the first pending request of the plan's order; WADO-URI
@@ -113,6 +119,110 @@ with tempfile.TemporaryDirectory(prefix='horos-retrieve-plan-') as tmp:
     print((run.stdout + run.stderr).strip())
     check(run.returncode == 0, 'the plan check failed')
 
+# A series opened during a retrieve that does not go through the window (PACS
+# On-Demand, XML-RPC, the web portal).
+window = (root / 'Horos/Sources/QueryController+Retrieve.swift').read_text(encoding='utf-8')
+
+
+def member(signature):
+    """A member from its signature to the brace that closes it."""
+    start = window.rindex('\n', 0, window.index(signature)) + 1
+    depth = 0
+    for end in range(window.index('{', start), len(window)):
+        depth += {'{': 1, '}': -1}.get(window[end], 0)
+        if depth == 0:
+            return window[start:end + 1]
+    raise ValueError(signature)
+
+
+taken = '    private nonisolated static let seriesTakenByRunningRetrieve = SeriesTakenByRunningRetrieve()'
+check(taken in window, 'the series given to a running retrieve are kept elsewhere')
+members = '\n\n'.join([taken] + [member(signature) for signature in (
+    'private final class SeriesTakenByRunningRetrieve:', 'nonisolated static func runningRetrieveKey(',
+    'nonisolated static func giveSeriesToRunningRetrieve(', 'nonisolated static func seriesTakenByRetrieve(',
+    'private nonisolated static func seriesTakenByEndedRetrieve(', 'nonisolated func studyTransferDidFinish(', 'nonisolated static func viewingStudyUID(', 'nonisolated static func viewingSeriesUID(')])
+viewing_driver = r'''
+import Foundation
+class DCMTKQueryNode: NSObject {
+    let ownUID: String
+    init(_ uid: String) { ownUID = uid }
+    @objc func uid() -> String? { ownUID }
+    func inventoryEndpoint() -> String { "node" }
+}
+final class DCMTKStudyQueryNode: DCMTKQueryNode {}
+final class DCMTKSeriesQueryNode: DCMTKQueryNode { func studyInstanceUID() -> String? { "9" } }
+final class QueryController: NSObject {
+MEMBERS
+    static func progressiveRetrieveViewingEnabled() -> Bool { true }
+    static var kept: Int { seriesTakenByRunningRetrieve.series.values.reduce(0) { $0 + $1.count } }
+    /// The viewings ended, with every image of theirs here.
+    var settled: [String] = []
+    func settleRetrieveViewing(forItems items: [Any]!, cancelled: Bool) {
+        for case let node as DCMTKQueryNode in items {
+            settled.append(node.ownUID + (cancelled ? " cancelled" : ""))
+            RetrieveViewing.shared.transferEnded(studyUID: Self.viewingStudyUID(node), seriesUID: Self.viewingSeriesUID(node), cancelled: cancelled,
+                                                 received: 4, expected: 4, failed: 0, inventoryConfirmed: true, localCount: 4, at: 2)
+        }
+    }
+}
+func check(_ ok: Bool, _ what: String) { if !ok { print("FAIL: " + what); exit(1) } }
+let series = DCMTKSeriesQueryNode("9.1"), viewing = RetrieveViewing.shared
+let windows = [QueryController(), QueryController()]
+for window in windows {
+    NotificationCenter.default.addObserver(window, selector: #selector(QueryController.studyTransferDidFinish(_:)),
+                                           name: RetrieveViewing.studyTransferDidFinishNotification, object: nil)
+}
+/// What the query node tells once a retrieve of the study was judged.
+func ends(settles: Bool = false, cancelled: Bool = false) {
+    viewing.transferFinished(studyUID: "9", seriesUID: "", settles: settles, resumes: false, cancelled: cancelled, expected: 40, failed: 0,
+                             inventoryConfirmed: true, localCount: 40, at: 2)
+}
+func settled() -> [String] { windows.flatMap(\.settled) }
+func open() {
+    viewing.begin(studyUID: "9", seriesUID: "9.1", at: 0)
+    check(QueryController.giveSeriesToRunningRetrieve(series), "the running retrieve does not take the series")
+    viewing.viewerOpened(studyUID: "9", seriesUID: "9.1", localCount: 1, at: 1)
+}
+let onDemand = RetrievePlan(order: .asListed)
+onDemand.begin(endpoint: "node", study: "9")
+open()
+// The plan ends before what arrived is in the index: the state is not read yet.
+onDemand.end(endpoint: "node", study: "9")
+ends(settles: true)
+check(viewing.state(studyUID: "9", seriesUID: "9.1")?.phase == .receiving && settled().isEmpty, "ended before the retrieve was judged, or by one of the window")
+ends()
+check(settled() == ["9.1"] && viewing.state(studyUID: "9", seriesUID: "9.1")?.phase == .complete, "still in transfer after the retrieve: \(settled())")
+check(QueryController.kept == 0, "a series stays kept after the retrieve")
+ends()
+check(settled() == ["9.1"], "a retrieve that took nothing ends a viewing: \(settled())")
+// Another retrieve of the study that began meanwhile brings the series.
+viewing.forgetAll()
+onDemand.begin(endpoint: "node", study: "9")
+open()
+ends()
+check(settled() == ["9.1"] && QueryController.kept == 1, "ended while the retrieve that took it goes on: \(settled())")
+onDemand.end(endpoint: "node", study: "9")
+let stopped = Thread { Thread.current.cancel(); ends(cancelled: true) }
+stopped.start()
+while !stopped.isFinished { usleep(1000) }
+check(settled() == ["9.1", "9.1 cancelled"] && viewing.state(studyUID: "9", seriesUID: "9.1")?.phase == .interrupted, "stopped: \(settled())")
+print("PASS: a retrieve that no window asked for ends the viewing of what was given to it")
+'''
+with tempfile.TemporaryDirectory(prefix='horos-retrieve-plan-window-') as tmp:
+    p = Path(tmp)
+    # Its @objc name is on the line above the member.
+    (p / 'main.swift').write_text(viewing_driver.replace('MEMBERS', members.replace(
+        '    nonisolated func studyTransferDidFinish(', '    @objc nonisolated func studyTransferDidFinish(')))
+    built = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-suppress-warnings', str(root / 'Horos/Sources/RetrievePlan.swift'),
+                            str(root / 'Horos/Sources/RetrieveViewing.swift'), str(p / 'main.swift'), '-o', str(p / 'test')],
+                           capture_output=True, text=True, timeout=300)
+    if built.returncode:
+        check(False, 'the window probe does not compile: ' + built.stderr[-3000:])
+    else:
+        run = subprocess.run([str(p / 'test')], capture_output=True, text=True, timeout=60)
+        print((run.stdout + run.stderr).strip())
+        check(run.returncode == 0, 'the viewing of a series given to a retrieve check failed')
+
 # The query node is Swift, split by responsibility into DCMTKQueryNode+*.swift;
 # the DICOMweb requests run on DICOMwebRetrieveSession, in +DICOMweb.
 sys.path.insert(0, str(root / 'tests'))
@@ -125,10 +235,12 @@ def block(name):
     return node[start:node.index('\n    }\n', start)]
 
 
+check('selector: #selector(studyTransferDidFinish(_:)), name: RetrieveViewing.studyTransferDidFinishNotification' in
+      (root / 'Horos/Sources/QueryController.swift').read_text(encoding='utf-8'), 'the window does not hear that a retrieve from elsewhere ended')
 retrieve = block('func retrieveDICOMweb() -> Bool')
 check('let perSeries = whole && plan?.controlsSeries == true' in retrieve and 'if whole && !perSeries { session.enqueue(base) }' in retrieve,
       'one request for the study unless the order is planned')
-check('for seriesUID in ordered { session.enqueue(DICOMwebRetrieveRequest.path(study: study, series: seriesUID), series: seriesUID) }' in retrieve,
+check('for seriesUID in ordered {\n                        session.enqueue(DICOMwebRetrieveRequest.path(study: study, series: seriesUID), series: seriesUID,' in retrieve,
       'each series in one multipart request, in the plan order')
 check('if plan.wholeStudySuffices || (ordered.isEmpty && !plan.excludesEverything) {\n                    session.enqueue(base)' in retrieve,
       'no series listed: the whole study')
@@ -149,7 +261,9 @@ listing = listing[:listing.index('return identifier')]
 check('.seriesNumber' in listing and 'QueryIdentifiers.seriesListing(study: studyInstanceUID)' in hierarchy and
       'plan.add(series: uid, number: seriesNumbersStorage?[uid] as? NSNumber,\n                             instances: seriesInstanceCountsStorage?[uid] as? NSNumber' in hierarchy,
       'the series listing gives the plan numbers and counts, before any pixel')
-check(hierarchy.count('retrievePlan?.markSeriesListed()') == 2, 'the plan learns the listing ended, failed or not')
+check('retrievePlan?.markSeriesListed()' in hierarchy
+      and 'retrievePlan?.markSeriesListed(partial: !confirmed && !seriesInstanceUIDs.isEmpty)' in hierarchy,
+      'the plan learns the listing ended and which answers were partial')
 wado = block('func wadoRetrieve(study: DCMTKQueryNode?, listing: [String: String]?)')
 check(wado.count('downloader.retrievePlan = plan') == 2 and wado.count('plan.order(urls: urlToDownload)') == 2,
       'WADO-URI study retrieves follow the plan')
@@ -158,7 +272,7 @@ check('NSSet(array:' not in download and download.count('RetrievePlan.unique(') 
 check('if let plan = self.retrievePlan, plan.revision != revision {' in download and 'remaining = plan.order(urls: remaining)' in download,
       'a priority reorders what has not started')
 query = (root / 'Horos/Sources/QueryController+Retrieve.swift').read_text(encoding='utf-8')
-check('if !retryEverything && QueryController.giveSeriesToRunningRetrieve(item) {' in query and
+check('if destination == nil && !retryEverything && QueryController.giveSeriesToRunningRetrieve(item) {' in query and
       'unstarted.removeObjects(in: takenItems)' in query and 'QueryController.seriesTakenByRetrieve(of: item)' in query,
       'a series of a running retrieve goes first in it, and its viewing ends with it')
 viewer = ''.join((root / 'Horos/Sources' / name).read_text(errors='ignore') for name in

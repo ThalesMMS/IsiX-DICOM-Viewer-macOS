@@ -40,13 +40,38 @@ PATTERNS = [
     r'(?i)(?<![\w/.-])horos(?:-[\w.]+)?#\d{1,5}(?!\w)',
 ]
 
+CSS_COLOR = re.compile(
+    r'\b(?:border(?:-\w+)*|(?:background|outline)(?:-color)?|(?:text|box)-shadow|color|fill|stroke)\s*:'
+    r'[^;{}#\n]*?(#[0-9]{3,4})(?=[\s;}"\']|$)', re.I)
+SERIES_LABEL = re.compile(r'" · (#\d+)"')
+REFERENCES = [re.compile(pattern) for pattern in PATTERNS]
+
+
+def cites_issue(text):
+    # Exempt just the literal. A comment on the same line still counts.
+    allowed = {match.span(1) for rule in (CSS_COLOR, SERIES_LABEL)
+               for match in rule.finditer(text)}
+    return any(match.span() not in allowed for rule in REFERENCES
+               for match in rule.finditer(text))
+
+
+number = '#' + '123'
+for literal in ('h2{border-top:1px solid ' + number + ';}', 'modality + " · ' + number + '"'):
+    if cites_issue(literal) or not cites_issue(literal + ' // see ' + number):
+        sys.exit('FAIL: literal and trailing issue reference were not distinguished')
+if not cites_issue('let note = "Fix ' + number + '"'):
+    sys.exit('FAIL: missed issue reference in code')
+
 command = ['git', '-C', str(root), 'grep', '-n', '-I', '-P']
 for pattern in PATTERNS:
     command += ['-e', pattern]
 if revision:
     command.append(revision)
 command += ['--', *SCOPE]
-output = subprocess.run(command, capture_output=True).stdout.decode('utf-8', 'replace')
+result = subprocess.run(command, stdout=subprocess.PIPE)
+if result.returncode not in (0, 1):
+    result.check_returncode()
+output = result.stdout.decode('utf-8', 'replace')
 
 hits = []
 for line in output.splitlines():
@@ -54,11 +79,8 @@ for line in output.splitlines():
     if path in ALLOWED_FILES or path == 'tests/test-no-issue-references.py':
         continue
     text = line.split(':', 3 if revision else 2)[-1]
-    # A hexadecimal colour (#fff, #a0a0a0) is not a number of four digits or less
-    # unless it is all digits; those with a letter never match \d{2,4}(?!\w).
-    if re.search(r'#[0-9]{3}(?:[0-9]{3})?\b', text) and re.search(r'(?i)(colou?r|rgb|fill|stroke|background)', text):
-        continue
-    hits.append(line)
+    if cites_issue(text):
+        hits.append(line)
 
 for hit in hits[:20]:
     print(f'FAIL: {hit[:200]}')

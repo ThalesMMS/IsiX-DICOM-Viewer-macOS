@@ -86,8 +86,6 @@ DCMPix* HorosBrowserEmptyPreviewPix(void);
 BOOL HorosBrowserCopyFileForPublication(NSString* source, NSString* destination, NSError** error);
 /// [database processFilesAtPaths:paths intoDirAtPath:nil mode:mode error:error].
 BOOL HorosBrowserProcessFiles(NSArray* paths, DicomDatabase* database, int mode, NSError** error);
-/// [DicomDir createDicomDirAtDir:path error:error].
-BOOL HorosBrowserCreateDicomDir(NSString* path, NSError** error);
 /// [[[NSUserDefaults standardUserDefaults] stringForKey: @"REPORTSMODE"] intValue].
 int HorosBrowserReportsMode(void);
 /// The formatter of a calendar format ("%Y%m%d.%H%M%S"), by DCMCalendarDate.

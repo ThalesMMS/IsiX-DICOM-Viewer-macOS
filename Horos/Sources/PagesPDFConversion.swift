@@ -75,26 +75,61 @@ public final class PagesPDFConversion: NSObject {
     @objc(convertReportAtPath:toPDFAtPath:error:)
     public static func convertReport(at reportPath: String,
                                      toPDFAt pdfPath: String) throws {
+        // The Pages a report is opened in and filled by, and no other: the
+        // report this converts may be open there with changes to save first.
+        let pages = PagesApplication.target()
+        try convertReport(at: reportPath, toPDFAt: pdfPath, in: pages, open: { copy in
+            guard let pages else { return }
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = false
+            // No waiting on the completion handler: it is delivered on the main
+            // queue, and report conversion runs on the main thread, so waiting
+            // here is a deadlock. The document is waited for by asking Pages.
+            NSWorkspace.shared.open([copy], withApplicationAt: pages.url,
+                                    configuration: configuration, completionHandler: nil)
+        }, send: PagesDocumentFill.execute)
+    }
+
+    /// Sends Pages a script with its arguments: what the script returned, or
+    /// nil when it failed, once the closure was told the error.
+    typealias Send = (String, [String], (Int, String) -> Void) -> NSAppleEventDescriptor?
+
+    /// The conversion, apart from Pages itself: `open` hands Pages the working
+    /// copy.
+    ///
+    /// Opening the copy needs no permission, and closing it does. So Pages is
+    /// asked something first, and a refusal ends the conversion there: opened,
+    /// the copy would stay in front of the user, with its file deleted. Once it
+    /// is open it is closed here, whether the export succeeded or not: a script
+    /// that times out does not reach a `close` of its own.
+    static func convertReport(at reportPath: String, toPDFAt pdfPath: String, in pages: PagesApplication.Target?,
+                              open: (URL) -> Void, send: Send,
+                              attempts: Int = 60, pause: TimeInterval = 0.5) throws {
         let report = URL(fileURLWithPath: reportPath).resolvingSymlinksInPath()
         let destination = URL(fileURLWithPath: pdfPath).resolvingSymlinksInPath()
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: report.path, isDirectory: &isDirectory) else {
-            throw failure(1, "The Pages report is missing. Nothing was converted.")
+            throw failure(1) { NSLocalizedString("The Pages report is missing. Nothing was converted.", bundle: $0, comment: "Why a Pages report was not converted to PDF") }
         }
         if destination.path == report.path || isInside(destination, parent: report) {
-            throw failure(2, "The PDF cannot replace the Pages report. The original report has been left unchanged.")
+            throw failure(2) { NSLocalizedString("The PDF cannot replace the Pages report. The original report has been left unchanged.", bundle: $0, comment: "Why a Pages report was not converted to PDF") }
         }
-        // The Pages a report is opened in and filled by, and no other: the
-        // report this converts may be open there with changes to save first.
-        guard let pages = PagesApplication.target() else {
-            throw failure(3, "Pages is not installed or could not be located. The original report has been left unchanged.")
+        guard let pages else {
+            throw failure(3) { NSLocalizedString("Pages is not installed or could not be located. The original report has been left unchanged.", bundle: $0, comment: "Why a Pages report was not converted to PDF") }
         }
-        let application = pages.url
         let identifier = pages.identifier
+        var isDenied = false
+        func ask(_ source: String, _ arguments: [String]) -> NSAppleEventDescriptor? {
+            send(pages.script(source), arguments) { number, _ in
+                if number == Int(errAEEventNotPermitted) { isDenied = true }
+            }
+        }
 
-        if let document = openDocumentID(for: report, identifier: identifier),
-           run(script(saveIfModifiedScriptSource, for: identifier), [document, identifier]) == nil {
-            throw failure(7, "The report open in Pages could not be saved, so the PDF would miss its last changes. No PDF was generated, and the report has been left open.")
+        let inventory = ask(inventoryScriptSource, [identifier])
+        if isDenied { throw notExported() }
+        if let inventory, let document = PagesApplication.Target.documentID(forFile: report.path, in: inventory),
+           ask(saveIfModifiedScriptSource, [document, identifier]) == nil {
+            throw failure(7) { NSLocalizedString("The report open in Pages could not be saved, so the PDF would miss its last changes. No PDF was generated, and the report has been left open.", bundle: $0, comment: "Why a Pages report was not converted to PDF") }
         }
 
         let work = FileManager.default.temporaryDirectory
@@ -102,7 +137,7 @@ public final class PagesPDFConversion: NSObject {
         do {
             try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         } catch {
-            throw failure(4, "The Pages report could not be copied for export. The original report has been left unchanged.")
+            throw failure(4) { NSLocalizedString("The Pages report could not be copied for export. The original report has been left unchanged.", bundle: $0, comment: "Why a Pages report was not converted to PDF") }
         }
         defer { try? FileManager.default.removeItem(at: work) }
 
@@ -110,32 +145,21 @@ public final class PagesPDFConversion: NSObject {
         do {
             try FileManager.default.copyItem(at: report, to: copy)
         } catch {
-            throw failure(4, "The Pages report could not be copied for export. The original report has been left unchanged.")
+            throw failure(4) { NSLocalizedString("The Pages report could not be copied for export. The original report has been left unchanged.", bundle: $0, comment: "Why a Pages report was not converted to PDF") }
         }
 
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = false
-        // No waiting on the completion handler: it is delivered on the main
-        // queue, and report conversion runs on the main thread, so waiting
-        // here is a deadlock. The script waits for the document by name.
-        NSWorkspace.shared.open([copy], withApplicationAt: application,
-                                configuration: configuration, completionHandler: nil)
+        // A Pages that is not running gave its documents without being asked.
+        _ = ask(accessScriptSource, [])
+        if isDenied { throw notExported() }
 
+        open(copy)
         var exported: URL?
-        for candidate in exportDestinations(identifier: identifier, work: work) {
-            if run(exportScript(for: identifier), [copy.lastPathComponent, candidate.path,
-                                  usesModernExport() ? "1" : "0", identifier]) != nil,
-               isUsablePDF(at: candidate.path) {
-                exported = candidate
-                break
-            }
-            if FileManager.default.fileExists(atPath: candidate.path) {
-                try? FileManager.default.removeItem(at: candidate)
-            }
+        if let document = pages.documentID(openedFrom: copy.path, attempts: attempts, pause: pause, send: ask) {
+            exported = export(document, to: exportDestinations(identifier: identifier, work: work),
+                              identifier: identifier, send: ask)
+            _ = ask(PagesDocumentFill.closeScript, [document])
         }
-        guard let exported else {
-            throw failure(5, "Pages could not export the report as PDF. Check that IsiX DICOM Viewer is allowed to control Pages in System Settings > Privacy & Security > Automation. The original report has been left unchanged.")
-        }
+        guard let exported else { throw notExported() }
 
         do {
             if FileManager.default.fileExists(atPath: destination.path) {
@@ -146,15 +170,35 @@ public final class PagesPDFConversion: NSObject {
             try FileManager.default.copyItem(at: exported, to: destination)
         } catch {
             try? FileManager.default.removeItem(at: destination)
-            throw failure(6, "The PDF was exported but could not be stored. The original report has been left unchanged.")
+            throw failure(6) { NSLocalizedString("The PDF was exported but could not be stored. The original report has been left unchanged.", bundle: $0, comment: "Why a Pages report was not converted to PDF") }
         }
         if exported.path != destination.path {
             try? FileManager.default.removeItem(at: exported)
         }
         guard isUsablePDF(at: destination.path) else {
             try? FileManager.default.removeItem(at: destination)
-            throw failure(5, "Pages could not export the report as PDF. The original report has been left unchanged.")
+            throw failure(5) { NSLocalizedString("Pages could not export the report as PDF. The original report has been left unchanged.", bundle: $0, comment: "Why a Pages report was not converted to PDF") }
         }
+    }
+
+    /// The first of `destinations` the open document `document` was exported to;
+    /// nil when Pages wrote a PDF to none.
+    private static func export(_ document: String, to destinations: [URL], identifier: String,
+                               send: PagesApplication.Target.Send) -> URL? {
+        for candidate in destinations {
+            if send(exportScriptSource, [document, candidate.path, usesModernExport() ? "1" : "0", identifier]) != nil,
+               isUsablePDF(at: candidate.path) {
+                return candidate
+            }
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                try? FileManager.default.removeItem(at: candidate)
+            }
+        }
+        return nil
+    }
+
+    private static func notExported() -> NSError {
+        failure(5) { NSLocalizedString("Pages could not export the report as PDF. Check that IsiX DICOM Viewer is allowed to control Pages in System Settings > Privacy & Security > Automation. The original report has been left unchanged.", bundle: $0, comment: "Why a Pages report was not converted to PDF") }
     }
 
     /// Closes the report if it is open in Pages, once validation has its DICOM
@@ -187,7 +231,7 @@ public final class PagesPDFConversion: NSObject {
     /// document whose file cannot be read is skipped: at worst the report is
     /// not saved first, as before.
     private static func openDocumentID(for report: URL, identifier: String) -> String? {
-        guard let inventory = runDescriptor(script(inventoryScriptSource, for: identifier), [identifier]) else { return nil }
+        guard let inventory = PagesDocumentFill.execute(script(inventoryScriptSource, for: identifier), [identifier]) else { return nil }
         return PagesApplication.Target.documentID(forFile: report.path, in: inventory)
     }
 
@@ -200,6 +244,21 @@ public final class PagesPDFConversion: NSObject {
     /// The documents Pages has open and their files: the question every
     /// conversation with Pages starts with.
     static let inventoryScriptSource = PagesApplication.Target.documentsScript
+
+    /// Starts Pages when it is not running, without a document, and asks it
+    /// something: macOS then asks the user for the permission to control it, or
+    /// refuses. A Pages that is not running cannot be asked, and there is no
+    /// other way to learn of a refusal before a document is opened.
+    static let accessScriptSource = """
+    on run argv
+      with timeout of 120 seconds
+      tell application id "__PAGES_BUNDLE_ID__"
+        launch
+        return (count of documents) as text
+      end tell
+      end timeout
+    end run
+    """
 
     /// Saving an unchanged document is not needed, and for one Pages has to
     /// convert it can ask where to save.
@@ -240,37 +299,21 @@ public final class PagesPDFConversion: NSObject {
     /// target held in a variable gives the compiler no terminology, and the
     /// script failed to compile with -2741. The identifier is that of the
     /// Pages found, which is safe to write into the source.
-    static func exportScript(for identifier: String) -> String {
-        return script(exportScriptSource, for: identifier)
-    }
-
-    private static let exportScriptSource = """
+    static let exportScriptSource = """
     on run argv
-      set nm to item 1 of argv
+      set documentId to item 1 of argv
       set dest to item 2 of argv
       set modern to item 3 of argv
       set bundleId to item 4 of argv
       with timeout of 600 seconds
       using terms from application id "__PAGES_BUNDLE_ID__"
       tell application id bundleId
-        set d to missing value
-        repeat with attempt from 1 to 60
-          repeat with candidate in documents
-            if (name of candidate) is nm then
-              set d to contents of candidate
-              exit repeat
-            end if
-          end repeat
-          if d is not missing value then exit repeat
-          delay 0.5
-        end repeat
-        if d is missing value then error "Pages did not open " & nm
+        set d to document id documentId
         if modern is "1" then
           export d to (POSIX file dest) as PDF
         else
           save d as "SLDocumentTypePDF" in (POSIX file dest)
         end if
-        close d saving no
       end tell
       end using terms from
       end timeout
@@ -304,39 +347,18 @@ public final class PagesPDFConversion: NSObject {
     }
 
     private static func run(_ source: String, _ arguments: [String]) -> String? {
-        guard let result = runDescriptor(source, arguments) else { return nil }
+        guard let result = PagesDocumentFill.execute(source, arguments) else { return nil }
         return result.stringValue ?? "done"
-    }
-
-    private static func runDescriptor(_ source: String, _ arguments: [String]) -> NSAppleEventDescriptor? {
-        guard let script = NSAppleScript(source: source) else {
-            NSLog("---- the script that exports a Pages report would not compile")
-            return nil
-        }
-        let list = NSAppleEventDescriptor.list()
-        for (index, value) in arguments.enumerated() {
-            list.insert(NSAppleEventDescriptor(string: value), at: index + 1)
-        }
-        let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass),
-                                           eventID: AEEventID(kAEOpenApplication),
-                                           targetDescriptor: nil,
-                                           returnID: AEReturnID(kAutoGenerateReturnID),
-                                           transactionID: AETransactionID(kAnyTransactionID))
-        event.setParam(list, forKeyword: AEKeyword(keyDirectObject))
-        var error: NSDictionary?
-        let result = script.executeAppleEvent(event, error: &error)
-        if let error {
-            NSLog("---- Pages did not complete the report request: %@", error)
-            return nil
-        }
-        return result
     }
 
     /// The failure of a conversion, logged: the error an Objective-C caller
     /// receives too.
-    private static func failure(_ code: Int, _ message: String) -> NSError {
-        NSLog("---- Pages PDF conversion failed: %@", message)
+    /// The error to show, in the language of the application, of a conversion
+    /// that failed; the log has it in English. A bundle without strings, as
+    /// that of a system class is, answers the key, which is the English text.
+    private static func failure(_ code: Int, _ message: (Bundle) -> String) -> NSError {
+        NSLog("---- Pages PDF conversion failed: %@", message(Bundle(for: NSObject.self)))
         return NSError(domain: "HorosPagesPDFConversion", code: code,
-                       userInfo: [NSLocalizedDescriptionKey: message])
+                       userInfo: [NSLocalizedDescriptionKey: message(.main)])
     }
 }

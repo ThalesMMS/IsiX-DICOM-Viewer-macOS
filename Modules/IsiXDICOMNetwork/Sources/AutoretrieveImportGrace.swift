@@ -11,6 +11,19 @@
 import Foundation
 import Synchronization
 
+/// Whether a retrieve asks for a study that may be on its way to the same place.
+public enum AutoretrieveInTransfer {
+    /// `count` is the number of images the node reports, 0 when it reports
+    /// none, which the standard lets it do; `inTransfer` is the number the
+    /// study being retrieved was recorded with, nil when it is not being
+    /// retrieved. A study on its way is asked for again only when its node
+    /// reports another number: one without a number is left to arrive.
+    public static func asks(count: Int32, inTransfer: Int32?) -> Bool {
+        guard let inTransfer else { return true }
+        return count > 0 && count != inTransfer
+    }
+}
+
 /// The studies an automatic retrieve brought, kept while the import catches
 /// up with them.
 ///

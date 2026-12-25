@@ -75,8 +75,11 @@ func text(_ data: Data?) -> String? {
 final class FakeViewer: IsiXViewerBackend {
     let viewerID = IsiXViewerID(rawValue: UUID())
     var isOpen = true
-    let columns = 6, rows = 4, sliceCount = 3
+    let columns = 6, rows = 4
+    var sliceCount = 3
     var current = 1
+    /// The SOP Instance and Series Instance UIDs of each image, when they are not those of the synthetic series.
+    var identity: (Int) -> (sop: String, series: String) = { (sopUID($0), seriesUID) }
 
     func slice(_ value: Int?) throws -> Int {
         let s = value ?? current
@@ -101,7 +104,8 @@ final class FakeViewer: IsiXViewerBackend {
     }
 
     func attributes(slice value: Int?, phase: Int?) throws -> IsiXImageAttributes {
-        IsiXImageAttributes(modality: "CT", studyInstanceUID: studyUID, seriesInstanceUID: seriesUID, sopInstanceUID: sopUID(try slice(value)))
+        let identity = identity(try slice(value))
+        return IsiXImageAttributes(modality: "CT", studyInstanceUID: studyUID, seriesInstanceUID: identity.series, sopInstanceUID: identity.sop)
     }
 
     func values(_ s: Int) -> [Float] { (0..<rows).flatMap { r in (0..<columns).map { c in sample(s, r, c) } } }
@@ -129,6 +133,7 @@ struct DerivedFile: Codable {
     var width: Int, height: Int, values: [Float]?, spacing: [Double]?
     /// A colour image's samples: red, green, blue and alpha of each pixel.
     var rgba: [UInt8]? = nil
+    var keepsModality = false
 }
 
 @MainActor
@@ -142,7 +147,14 @@ final class FakeHost: IsiXHostBackend, IsiXDatabaseBackend {
     var derived: [DerivedFile] = []
     var importedDICOM: [[String: Any]] = []
     var opened: [String] = []
+    /// How many times images were searched for, by series or by SOP Instance UID.
+    var imageSearches = 0
     let folder: URL
+    /// The folders made for derived images, one for each request, as the
+    /// application makes them; and the series one of whose folders gets a file
+    /// that is not the kit's.
+    var writtenFolders: [URL] = []
+    var sharedFolderSeries = "Legacy colour"
 
     init(folder: URL) {
         self.folder = folder
@@ -191,8 +203,8 @@ final class FakeHost: IsiXHostBackend, IsiXDatabaseBackend {
 
     func seriesRecords(inStudy uid: String) throws -> [IsiXSeries] { series.filter { $0.studyInstanceUID == uid } }
     func seriesRecord(withInstanceUID uid: String) throws -> IsiXSeries? { series.first { $0.seriesInstanceUID == uid } }
-    func images(inSeries uid: String) throws -> [IsiXDatabaseImage] { images.filter { $0.seriesInstanceUID == uid } }
-    func images(withSOPInstanceUID uid: String) throws -> [IsiXDatabaseImage] { images.filter { $0.sopInstanceUID == uid } }
+    func images(inSeries uid: String) throws -> [IsiXDatabaseImage] { imageSearches += 1; return images.filter { $0.seriesInstanceUID == uid } }
+    func images(withSOPInstanceUID uid: String) throws -> [IsiXDatabaseImage] { imageSearches += 1; return images.filter { $0.sopInstanceUID == uid } }
 
     func albums() throws -> [IsiXAlbum] { albumList.map { IsiXAlbum(name: $0.name, isSmart: $0.smart, studyCount: $0.studies.count) } }
 
@@ -280,23 +292,34 @@ final class FakeHost: IsiXHostBackend, IsiXDatabaseBackend {
             throw IsiXPluginError.invalidValue("The image \(source) is not of the study.")
         }
         var urls: [URL] = []
+        let written = FileManager.default.temporaryDirectory.appendingPathComponent("IsiX Plugin Files", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: written, withIntermediateDirectories: true)
+        writtenFolders.append(written)
+        if request.seriesDescription == sharedFolderSeries { try Data().write(to: written.appendingPathComponent("other.txt")) }
         for (index, image) in request.images.enumerated() {
             let geometry = request.geometries?[index]
             var file = DerivedFile(study: request.studyInstanceUID, source: request.sourceSOPInstanceUID,
                                    series: request.seriesInstanceUID ?? UUID().uuidString, seriesNumber: request.seriesNumber,
                                    description: request.seriesDescription, instance: request.firstInstanceNumber + index,
                                    width: 0, height: 0, values: nil, spacing: geometry.map { [$0.columnSpacing, $0.rowSpacing] })
+            file.keepsModality = request.keepsSourceModality
             switch image {
             case .float32(let buffer): (file.width, file.height, file.values) = (buffer.width, buffer.height, buffer.samples)
             case .rgba8(let buffer): (file.width, file.height, file.rgba) = (buffer.width, buffer.height, buffer.samples)
             @unknown default: throw IsiXPluginError.invalidValue("pixels")
             }
             derived.append(file)
-            let url = folder.appendingPathComponent("derived-\(derived.count).json")
+            let url = written.appendingPathComponent("derived-\(derived.count).json")
             try JSONEncoder().encode(file).write(to: url)
             urls.append(url)
         }
         return urls
+    }
+
+    /// What is left of the folders made for derived images.
+    func leftFolders() -> [[String]] {
+        writtenFolders.compactMap { try? FileManager.default.contentsOfDirectory(atPath: $0.path) }
     }
 
     func addImage(study: String, patient: String?, series uid: String, description: String?, modality: String?, sop: String,
@@ -401,6 +424,36 @@ func run(_ runtime: IsiXPluginRuntime, _ index: Int) -> String? {
     do { try runtime.run(commandID: runtime.commands[index].id); return nil } catch { return message(error) }
 }
 
+/// -fileList of the probe on viewers of 500 images, and how many searches it made.
+@MainActor
+func fileLists(_ runtime: IsiXPluginRuntime, host: FakeHost, folder: URL) -> [String: Any] {
+    guard let command = runtime.commands.firstIndex(where: { $0.title == "Database Probe File List" }) else { return [:] }
+    func add(_ sop: String, _ series: String, _ instance: Int, frame: Int = 0, of frames: Int = 1) {
+        host.images.append(IsiXDatabaseImage(sopInstanceUID: sop, seriesInstanceUID: series, studyInstanceUID: studyUID, instanceNumber: instance,
+                                             frame: frame, numberOfFrames: frames, file: folder.appendingPathComponent("source-0.dcm"), modality: "CT",
+                                             columns: 6, rows: 4, sliceLocation: nil, isKeyImage: false, comments: [], date: nil))
+    }
+    // A series of one file per image, of which the database lacks image 7 and has image 9 in another series;
+    // one of a single file; and one the database does not have.
+    for s in 0..<500 where s != 7 { add("9.1.\(s + 1)", s == 9 ? "9.4" : "9.1", s + 1) }
+    for s in 0..<500 { add("9.2.1", "9.2", 1, frame: s, of: 500) }
+    let shown: [(String, (Int) -> (sop: String, series: String))] = [
+        ("files", { ("9.1.\($0 + 1)", "9.1") }), ("frames", { _ in ("9.2.1", "9.2") }), ("absent", { ("9.3.\($0 + 1)", "9.3") })]
+    var result: [String: Any] = [:]
+    for (name, identity) in shown {
+        let viewer = FakeViewer()
+        viewer.sliceCount = 500
+        viewer.identity = identity
+        host.viewers = [viewer]
+        host.imageSearches = 0
+        result[name + "Error"] = run(runtime, command)
+        result[name + "Searches"] = host.imageSearches
+        let list = ProcessInfo.processInfo.environment["ISIX_LEGACY_PROBE_OUTPUT"].flatMap { NSArray(contentsOfFile: $0 + "-filelist.plist") }
+        result[name] = list as? [String] ?? []
+    }
+    return result
+}
+
 @MainActor
 func views(in view: NSView?) -> [NSView] {
     guard let view else { return [] }
@@ -487,10 +540,10 @@ func main() -> [String: Any] {
             output["nameAfterRefusal"] = host.studies.first { $0.studyInstanceUID == studyUID }?.patientName ?? ""
             output["albums"] = host.albumList.map { "\($0.name):\($0.studies.joined(separator: ","))" }
             output["derivedFiles"] = host.derived.filter { $0.rgba == nil }.map {
-                ["series": $0.series, "instance": $0.instance, "source": $0.source ?? "",
+                ["series": $0.series, "instance": $0.instance, "source": $0.source ?? "", "keepsModality": $0.keepsModality,
                  "values": ($0.values ?? []).map(Double.init), "spacing": $0.spacing ?? []] as [String: Any] }
             output["derivedColour"] = host.derived.filter { $0.rgba != nil }.map {
-                ["description": $0.description, "width": $0.width, "height": $0.height,
+                ["description": $0.description, "width": $0.width, "height": $0.height, "keepsModality": $0.keepsModality,
                  "rgba": ($0.rgba ?? []).map(Int.init)] as [String: Any] }
             output["importedDICOM"] = host.importedDICOM
             // -exportDICOMFileInt:withName:allViewers: of the image a viewer shows.
@@ -501,7 +554,22 @@ func main() -> [String: Any] {
             output["viewerExport"] = host.derived.dropFirst(before).map {
                 ["description": $0.description, "instance": $0.instance, "source": $0.source ?? "", "series": $0.series,
                  "valuesEqual": $0.values == viewer.values(viewer.current), "spacing": $0.spacing ?? []] as [String: Any] }
+            // The folders of the images imported are gone; the colour image's stays with it.
+            output["foldersAfterImport"] = host.leftFolders().map { $0.sorted() }
+            let beforeFiles = host.derived.count
+            output["exportToFilesError"] = run(runtime, 4) ?? ""
+            output["exportedToFiles"] = host.derived.dropFirst(beforeFiles).map {
+                ["series": $0.series, "instance": $0.instance, "number": $0.seriesNumber ?? -1] as [String: Any] }
+            output["foldersAfterFiles"] = host.leftFolders().map { $0.sorted() }
+            output["fileLists"] = fileLists(runtime, host: host, folder: folder)
+            let compressed = runtime.commands.firstIndex { $0.title == "Database Probe Compressed Object" }
+            output["compressedError"] = compressed.flatMap { run(runtime, $0) } ?? ""
+            output["compressed"] = ProcessInfo.processInfo.environment["ISIX_LEGACY_PROBE_OUTPUT"]
+                .flatMap { NSDictionary(contentsOfFile: $0 + "-compressed.plist") as? [String: Any] } ?? [:]
+            runtime.deactivate()
+            output["foldersAtEnd"] = host.leftFolders()
         }
+        host.writtenFolders.forEach { try? FileManager.default.removeItem(at: $0) }
         output["kitClass"] = NSClassFromString("IsiXLegacy\(name)_BrowserController") != nil
         result[name] = output
     }

@@ -16,7 +16,10 @@ MONOCHROME2 16-bit control):
 1. compress with JPEG-LS lossless writes 1.2.840.10008.1.2.4.80, and
    decompressList gives back the original samples;
 2. compress with JPEG-LS near-lossless (quality 2) writes .81, within 2 levels;
-3. the service and the application register dcmimage's colour support
+3. both keep the SOP Instance UID, in the dataset and in the meta header, and
+   so does decompressing them: the database, the PACS and the references of
+   other objects name the image by it;
+4. the service and the application register dcmimage's colour support
    (IsiXDCMTKCodecs.mm, compiled into both, includes the header outside any
    conditional).
 
@@ -93,6 +96,11 @@ def native_dicom(path, sop, samples, photometric, allocated, pixels):
     path.write_bytes(b'\0' * 128 + b'DICM' + meta + data)
 
 
+def instance_uids(data):
+    """The SOP Instance UID of the dataset and that of the meta header."""
+    return {(dataset_element(data, *tag) or b'').rstrip(b'\0 ') for tag in ((0x0008, 0x0018), (0x0002, 0x0003))}
+
+
 def dataset_element(data, group, number):
     """The value of a top-level element of an Explicit VR Little Endian file written by DCMTK."""
     at = 132
@@ -127,8 +135,8 @@ with tempfile.TemporaryDirectory(prefix='horos-jpegls-colour-') as folder:
         for index, (name, (samples, photometric, allocated, pixels)) in enumerate(sorted(cases.items())):
             where = f'{name}, JPEG-LS quality {quality}'
             source = work / f'q{quality}-{name}'
-            native_dicom(source, f'1.2.826.0.1.3680043.10.1035.3.{quality}.{index}'.encode(),
-                         samples, photometric, allocated, pixels)
+            sop = f'1.2.826.0.1.3680043.10.1035.3.{quality}.{index}'.encode()
+            native_dicom(source, sop, samples, photometric, allocated, pixels)
             out = work / f'out-{quality}-{index}'
             out.mkdir()
             result = subprocess.run([str(helper), str(out), 'SettingsPlist', str(settings), 'compress', str(source)],
@@ -142,6 +150,8 @@ with tempfile.TemporaryDirectory(prefix='horos-jpegls-colour-') as folder:
             if ts != syntax:
                 failures.append(f'{where}: wrote {ts}, {syntax} expected')
                 continue
+            if instance_uids(written.read_bytes()) != {sop}:
+                failures.append(f'{where}: the SOP Instance UID changed to {instance_uids(written.read_bytes())}')
             back = subprocess.run([str(helper), 'sameAsDestination', 'SettingsPlist', str(settings), 'decompressList',
                                    str(written)], capture_output=True, timeout=120)
             # Lossy compression adds sequences of undefined length before the
@@ -153,6 +163,8 @@ with tempfile.TemporaryDirectory(prefix='horos-jpegls-colour-') as folder:
             if back.returncode != 0 or decoded is None:
                 failures.append(f'{where}: decompressList failed ({back.returncode})')
                 continue
+            if instance_uids(data) != {sop}:
+                failures.append(f'{where}: the SOP Instance UID is {instance_uids(data)} once decompressed')
             decoded = decoded[:len(pixels)]
             width = 1 if allocated == 8 else 2
             a = decoded if width == 1 else struct.unpack(f'<{len(decoded) // 2}H', decoded)

@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXVolumeRendering
 
 // The crop of VRView: the clipping range of the slab (its thickness, in the
 // view's supersampled units and in millimetres, and whether it is on), the
@@ -110,6 +111,12 @@ extension VRView {
 
         if horos_clipRangeActivated {
             didChangeValue(forKey: "clippingRangeThicknessInMm")
+        }
+
+        // The ray casters of the MPR's hidden view take the mode of the new slab.
+        if horos_controller?.style() == "noNib" {
+            vtk.setVolumeBlendMode(rayCastMode(renderingMode, of: horos_firstObject))
+            setBlendingMode(renderingMode)
         }
 
         needsDisplay = true
@@ -265,6 +272,19 @@ extension VRView {
         let matrix = elements.map(\.doubleValue)
 
         vtk.setCropBoxTransform(matrix)
+    }
+
+    /// The whole volume again when the crop in place is the one a box takes
+    /// before the volume has bounds (UnplacedVolume): a camera kept from such a
+    /// view holds it. A crop made by hand stays.
+    func restoreUnplacedCrop() {
+        let vtk = horos_vtk
+        var origins = [Double](repeating: 0, count: 18), normals = [Double](repeating: 0, count: 18)
+        var bounds = [Double](repeating: 0, count: 6)
+        guard vtk.getAppliedCropOrigins(&origins, normals: &normals, bounds: &bounds),
+              UnplacedVolume.isCrop(origins: origins, normals: normals) else { return }
+        vtk.placeCropBox()
+        vtk.executeCropCallback()
     }
 
     @objc(showCropCube:)

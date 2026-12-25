@@ -13,6 +13,11 @@
 static inline NSString *HorosEscapeReportXML(NSString *value)
 {
     NSMutableString *escaped = HOROS_REPORT_AUTORELEASE([value ?: @"" mutableCopy]);
+    // What XML 1.0 has no way to write, not even as a reference: control
+    // characters other than tab and line breaks, and halves of a surrogate pair.
+    // One of them in a value makes the whole document unreadable.
+    [escaped replaceOccurrencesOfString:@"[^\\t\\n\\r\\x{20}-\\x{D7FF}\\x{E000}-\\x{FFFD}\\x{10000}-\\x{10FFFF}]" withString:@""
+                                options:NSRegularExpressionSearch range:NSMakeRange(0, escaped.length)];
     for (NSArray *pair in @[@[@"&", @"&amp;"], @[@"<", @"&lt;"], @[@">", @"&gt;"],
                              @[@"\"", @"&quot;"], @[@"'", @"&apos;"]])
         [escaped replaceOccurrencesOfString:pair[0] withString:pair[1] options:NSLiteralSearch range:NSMakeRange(0, escaped.length)];

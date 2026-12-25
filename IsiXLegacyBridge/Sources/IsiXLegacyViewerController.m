@@ -14,9 +14,10 @@
 // plugin may add ROIs to or remove ROIs from. Before the lists are handed out
 // again, when the viewer is updated and at the end of a command, the kit
 // compares them with what it handed out last: a new ROI is created in the
-// application, a missing one is removed, a changed one is updated; then the
-// lists are read again from the application, keeping the same objects for
-// the same ROIs.
+// application, a missing one is removed, one put in the list of another image
+// is made there, a changed one is updated; then the lists are read again from
+// the application, unless nothing changed since they were, keeping the same
+// objects for the same ROIs.
 
 #import "IsiXLegacyBridgeInternal.h"
 
@@ -31,6 +32,8 @@
     NSMutableDictionary<NSNumber*, NSMutableArray*> *roiLists;
     /// Per phase, per image: the ROIs handed out last.
     NSMutableDictionary<NSNumber*, NSArray<NSArray*>*> *handedOut;
+    /// Per phase: when its ROIs were read (IsiXLegacyROIChanges).
+    NSMutableDictionary<NSNumber*, NSNumber*> *readAt;
 }
 
 + (IsiXLegacyViewerController*) isixControllerForSession: (IsiXLegacyViewerSession*) s
@@ -47,6 +50,7 @@
     controller->pixLists = [NSMutableDictionary dictionary];
     controller->roiLists = [NSMutableDictionary dictionary];
     controller->handedOut = [NSMutableDictionary dictionary];
+    controller->readAt = [NSMutableDictionary dictionary];
     s.legacyController = controller;
     [[IsiXLegacyNotificationCenter defaultCenter] isixAddKitObserver: controller selector: @selector(isixROIChanged:) name: OsirixROIChangeNotification object: nil];
     return controller;
@@ -131,16 +135,22 @@
 
 - (NSMutableArray*) fileList: (long) phase
 {
-    NSMutableArray *files = [NSMutableArray array];
+    NSMutableArray *files = [NSMutableArray array], *infos = [NSMutableArray array];
     long count = [self pixList: phase].count;
+    for (long index = 0; index < count; index++) [infos addObject: [session infoWithSlice: index phase: phase] ?: (id) [NSNull null]];
+    // The database's images when the plugin reads the database.
+    NSArray *images = [IsiXLegacyDicomImage isixImagesOfPhase: infos];
     for (long index = 0; index < count; index++)
     {
+        if (images[index] != [NSNull null])
+        {
+            [files addObject: images[index]];
+            continue;
+        }
         NSMutableDictionary *file = [NSMutableDictionary dictionaryWithObjectsAndKeys: @(index), @"slice", @(phase), @"phase", nil];
-        IsiXLegacyImageInfo *info = [session infoWithSlice: index phase: phase];
+        IsiXLegacyImageInfo *info = infos[index] == [NSNull null] ? nil : infos[index];
         if (info.sopInstanceUID) file[@"sopInstanceUID"] = info.sopInstanceUID;
-        // The database's image when the plugin reads the database (IsiXLegacyViewerDatabase.m).
-        IsiXLegacyDicomImage *image = [IsiXLegacyDicomImage isixImageWithSOPInstanceUID: info.sopInstanceUID frame: index];
-        [files addObject: image ?: file];
+        [files addObject: file];
     }
     return files;
 }
@@ -169,32 +179,99 @@
 
 #pragma mark ROI lists
 
-/// Gives the application what the plugin changed in the lists of a phase.
-- (void) isixPushROIsOfPhase: (long) phase
+/// The image of a phase whose list has the ROI now; NSNotFound for none.
+- (NSUInteger) isixImageOfROI: (IsiXLegacyROI*) roi phase: (NSNumber*) phase
+{
+    NSArray<NSArray*> *lists = roiLists[phase];
+    for (NSUInteger slice = 0; slice < lists.count; slice++)
+        if ([lists[slice] indexOfObjectIdenticalTo: roi] != NSNotFound) return slice;
+    return NSNotFound;
+}
+
+/// Makes the ROI on this image from what the plugin has of it, and only then
+/// removes the one the application had, if any. When the application refuses,
+/// which is the failure of the command, the ROI stays where it was.
+- (void) isixMoveROI: (IsiXLegacyROI*) roi toSlice: (NSUInteger) slice phase: (long) phase
+{
+    IsiXLegacyROIState *former = roi.isixHostState;
+    IsiXLegacyROIState *made = [session addROI: [roi isixWantedState] slice: (NSInteger) slice phase: phase];
+    if (!made) return;
+    [roi isixBindToSession: session state: made];
+    if (former) [session removeROI: former];
+}
+
+/// Gives the application what the plugin changed in the lists of a phase. A
+/// ROI that is no longer in the list of its image but in another one moved
+/// there; one that is also in others stays, with a copy on each of these. YES
+/// when the lists were as handed out, and the application took what changed in
+/// their ROIs: they need no reading then.
+- (BOOL) isixPushROIsOfPhase: (long) phase
 {
     NSArray<NSMutableArray*> *lists = roiLists[@(phase)];
     NSArray<NSArray*> *previous = handedOut[@(phase)];
+    BOOL same = lists && lists.count == previous.count, accepted = YES;
+    for (NSUInteger slice = 0; same && slice < lists.count; slice++)
+    {
+        same = lists[slice].count == previous[slice].count;
+        for (NSUInteger i = 0; same && i < lists[slice].count; i++) same = lists[slice][i] == previous[slice][i];
+    }
+    if (same)
+    {
+        for (NSArray *list in previous)
+            for (IsiXLegacyROI *roi in list) if (![roi isixPush]) accepted = NO;
+        return accepted;
+    }
+
+    // The image of each ROI as the lists were handed out: a stack turned since changes the application's numbers.
+    NSMapTable<IsiXLegacyROI*, NSNumber*> *images = [NSMapTable mapTableWithKeyOptions: NSMapTableObjectPointerPersonality valueOptions: NSMapTableStrongMemory];
+    for (NSUInteger slice = 0; slice < previous.count; slice++)
+        for (IsiXLegacyROI *roi in previous[slice]) [images setObject: @(slice) forKey: roi];
     for (NSUInteger slice = 0; slice < lists.count; slice++)
     {
-        NSMutableArray *list = lists[slice];
-        if (slice < previous.count)
-            for (IsiXLegacyROI *roi in previous[slice])
-                if (roi.isixHostState && [list indexOfObjectIdenticalTo: roi] == NSNotFound)
-                {
-                    [session removeROI: roi.isixHostState];
-                    [roi isixUnbind];
-                }
-        for (IsiXLegacyROI *roi in [list copy])
+        NSArray *list = [lists[slice] copy];
+        for (NSUInteger i = 0; i < list.count; i++)
         {
-            if (![roi isKindOfClass: [IsiXLegacyROI class]]) continue;
-            if (roi.isixHostState) [roi isixPush];
+            IsiXLegacyROI *roi = list[i];
+            if (![roi isKindOfClass: [IsiXLegacyROI class]] || [list indexOfObjectIdenticalTo: roi] != i) continue;
+            IsiXLegacyROIState *state = roi.isixHostState;
+            // Whether the plugin left the ROI on the image it is on; one of another viewer stays there.
+            BOOL stays = state && roi.isixSession != session;
+            if (state && !stays)
+            {
+                NSNumber *image = state.hostPhase == phase ? [images objectForKey: roi] ?: @(state.hostSlice) : nil;
+                if (image && image.unsignedIntegerValue == slice)
+                {
+                    [roi isixPush];
+                    continue;
+                }
+                stays = image ? image.unsignedIntegerValue < lists.count && [lists[image.unsignedIntegerValue] indexOfObjectIdenticalTo: roi] != NSNotFound
+                              : [self isixImageOfROI: roi phase: @(state.hostPhase)] != NSNotFound;
+            }
+            if (stays) (void) [session addROI: [roi isixWantedState] slice: (NSInteger) slice phase: phase];
             else
             {
-                IsiXLegacyROIState *created = [session addROI: [roi isixWantedState] slice: slice phase: phase];
-                if (created) [roi isixBindToSession: session state: created];
+                [self isixMoveROI: roi toSlice: slice phase: phase];
+                if (roi.isixHostState != state) [images setObject: @(slice) forKey: roi];
             }
         }
     }
+    for (NSArray *list in previous)
+        for (IsiXLegacyROI *roi in list)
+        {
+            if (!roi.isixHostState || roi.isixSession != session || roi.isixHostState.hostPhase != phase
+                || [self isixImageOfROI: roi phase: @(phase)] != NSNotFound) continue;
+            NSUInteger slice = NSNotFound;
+            for (NSNumber *other in roiLists)
+                if ((slice = [self isixImageOfROI: roi phase: other]) != NSNotFound)
+                {
+                    [self isixMoveROI: roi toSlice: slice phase: other.longValue];
+                    break;
+                }
+            if (slice != NSNotFound) continue;
+            [session removeROI: roi.isixHostState];
+            [roi isixUnbind];
+        }
+    return NO;
 }
 
 /// Reads the ROIs of a phase again, keeping the objects of known ROIs.
@@ -210,18 +287,22 @@
     long count = images.count;
     while ((long) lists.count < count) [lists addObject: [NSMutableArray array]];
     while ((long) lists.count > count) [lists removeLastObject];
-    NSMutableArray *known = [NSMutableArray array];
-    for (NSArray *list in lists) [known addObjectsFromArray: list];
-    for (NSArray *list in handedOut[@(phase)]) [known addObjectsFromArray: list];
+    readAt[@(phase)] = @([IsiXLegacyROIChanges current]);
+    NSMutableDictionary<NSString*, IsiXLegacyROI*> *known = [NSMutableDictionary dictionary];
+    for (NSArray *all in @[lists, handedOut[@(phase)] ?: @[]])
+        for (NSArray *list in all)
+            for (IsiXLegacyROI *roi in list)
+            {
+                NSString *identifier = [roi isKindOfClass: [IsiXLegacyROI class]] ? roi.isixHostState.hostIdentifier : nil;
+                if (identifier && !known[identifier]) known[identifier] = roi;
+            }
     NSMutableArray *handed = [NSMutableArray arrayWithCapacity: count];
     for (long slice = 0; slice < count; slice++)
     {
         NSMutableArray *list = [NSMutableArray array];
         for (IsiXLegacyROIState *state in [session roisWithSlice: slice phase: phase])
         {
-            IsiXLegacyROI *roi = nil;
-            for (IsiXLegacyROI *candidate in known)
-                if ([candidate isKindOfClass: [IsiXLegacyROI class]] && [state isSameROIAs: candidate.isixHostState]) { roi = candidate; break; }
+            IsiXLegacyROI *roi = known[state.hostIdentifier];
             if (roi) [roi isixAdoptHostState: state];
             else roi = [[IsiXLegacyROI alloc] initWithIsiXState: state session: session];
             IsiXLegacyDCMPix *image = images[slice];
@@ -238,10 +319,12 @@
     handedOut[@(phase)] = handed;
 }
 
+/// Legacy plugins ask for the lists of the whole phase for each of its images:
+/// they are read again only when they may be others.
 - (NSMutableArray*) roiList: (long) phase
 {
-    [self isixPushROIsOfPhase: phase];
-    [self isixPullROIsOfPhase: phase];
+    BOOL unchanged = [self isixPushROIsOfPhase: phase];
+    if (!unchanged || ![readAt[@(phase)] isEqual: @([IsiXLegacyROIChanges current])]) [self isixPullROIsOfPhase: phase];
     return roiLists[@(phase)];
 }
 
@@ -262,6 +345,17 @@
     [pixLists removeAllObjects];
     [roiLists removeAllObjects];
     [handedOut removeAllObjects];
+    [readAt removeAllObjects];
+}
+
+/// The images of the lists stay the same objects, which the plugin may hold;
+/// the ROIs take the spacing of their image when the lists are read next.
+- (void) isixLegacyGeometryReloaded
+{
+    for (NSArray *list in [pixLists allValues])
+        for (IsiXLegacyDCMPix *image in list)
+            if ([image isKindOfClass: [IsiXLegacyDCMPix class]]) [image isixReloadInfo];
+    [readAt removeAllObjects];
 }
 
 - (void) needsDisplayUpdate

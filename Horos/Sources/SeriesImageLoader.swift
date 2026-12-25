@@ -54,7 +54,8 @@ import IsiXImaging
 ///
 /// `@unchecked Sendable`: the request hands the pixels to the loader alone.
 /// DCMPix guards its decoding with a lock of its own, and the loader only asks
-/// each slice to load and, once all are loaded, reads their frames.
+/// each slice to load and, once all are loaded, settles what a PET series has
+/// in common and reads their frames.
 struct SeriesLoadRequest: @unchecked Sendable {
     /// The viewer's pixel lists, the objects themselves: a result is accepted
     /// only while the viewer still shows them.
@@ -191,7 +192,9 @@ private struct DecodedSlices: @unchecked Sendable {
 /// disc, is decoded one slice after the other, so that a file of several
 /// frames is parsed once and probed for memory by one decoder at a time; a
 /// compressed one on as many decoders as SeriesLoadRules gives for the
-/// processors.
+/// processors. The slices whose file a shared database's server did not give
+/// are asked for once more at the end. The slices then give back the parsed
+/// files the frames of a multiframe file shared.
 enum SeriesDecoding {
 
     /// Decodes `slices`, reporting the share decoded to `progress` and taking
@@ -202,6 +205,22 @@ enum SeriesDecoding {
             decodeConcurrently(slices, progress: progress)
         } else {
             decodeInOrder(slices, progress: progress)
+        }
+        fetchMissingFiles(of: slices, progress: progress)
+        // The parsed files the slices shared, whole in memory, serve no loaded slice.
+        for pix in slices { pix.releaseParsedFile() }
+    }
+
+    /// Once more, one after the other, the slices whose file the server of a
+    /// shared database did not give: it may have been out of reach for a
+    /// moment, or refused a connection too many. Three refusals in a row are a
+    /// server that is still out of reach: the main thread may be waiting for
+    /// the series, and each request takes its time to fail.
+    private static func fetchMissingFiles(of slices: [DCMPix], progress: SeriesLoadProgress?) {
+        var refusals = 0
+        for pix in slices where refusals < 3 && progress?.isCancelled != true && pix.lacksSharedFile {
+            autoreleasepool { pix.loadSharedFileAgain() }
+            refusals = pix.lacksSharedFile ? refusals + 1 : 0
         }
     }
 
@@ -289,6 +308,9 @@ actor SeriesImageLoader {
 
         SeriesDecoding.decode(request.frames.flatMap { $0 }, progress: progress)
         if progress.isCancelled { return nil }
+        // Before the load is finished: who waits for it copies the slices or
+        // converts them to SUV at once.
+        DCMPix.settleDecayReferences(of: request.frames.flatMap { $0 })
         progress.report(1)
 
         var bounds: [Int: NSRect]? = nil

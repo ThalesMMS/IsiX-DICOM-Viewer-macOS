@@ -15,11 +15,13 @@ import Testing
 // The T1 fit on synthetic curves of known T1: the inversion recovery
 // magnitudes |A − B·exp(−TI/T1)| and the spoiled gradient echo signals
 // M0·sinα·(1 − E1)/(1 − cosα·E1), E1 = exp(−TR/T1), with and without noise,
+// the correction of a series read several times per inversion,
 // the voxels that fail and how they are counted, the choice of the method
 // from the images' acquisition, and the reading of that acquisition from a
 // classic or an enhanced MR data set.
 
 private let inversionTimes: [Double] = [50, 100, 200, 400, 800, 1600, 3200]
+private let lookLockerTimes: [Double] = [120, 200, 280, 1120, 1200, 2120, 3120, 4120]
 private let flipAngles: [Double] = [2, 5, 10, 15, 20]
 private let repetitionTime = 15.0
 
@@ -100,6 +102,55 @@ struct T1FittingTests {
         let model = T1Fitting.InversionRecovery(inversionTimes: [100, 400, 1600])
         #expect(model.fit([500, .nan, 900]).map { $0.t1 } == .failure(.belowThreshold))
         #expect(T1Fitting.InversionRecovery(inversionTimes: [100, 400]).fit([500, 900]).map { $0.t1 } == .failure(.belowThreshold))
+    }
+
+    // MARK: Several images read per inversion
+
+    /// The Look-Locker curve of a T1: A − B·exp(−TI/T1*), T1* = T1/(B/A − 1).
+    private func lookLocker(t1: Double, ratio: Double, times: [Double] = lookLockerTimes) -> [Double] {
+        inversionRecovery(t1: t1 / (ratio - 1), a: 1000, b: 1000 * ratio, times: times)
+    }
+
+    @Test(arguments: [(450.0, 2.1), (1000, 2.25), (1200, 2.3)])
+    func aSeriesReadSeveralTimesPerInversionIsCorrectedWhenAsked(_ t1: Double, _ ratio: Double) throws {
+        let images = lookLocker(t1: t1, ratio: ratio).map { [Float($0), Float($0)] }
+        let acquisitions = lookLockerTimes.map { T1Fitting.Acquisition(inversionTime: $0) }
+        let groups = [lookLockerTimes.indices.map { T1Fitting.Coordinate(movie: 0, slice: $0) }]
+        func map(_ correction: Bool) throws -> T1Fitting.SeriesMap {
+            try T1Fitting.map(groups: groups, size: (width: 2, height: 1), lookLockerCorrection: correction) {
+                T1Fitting.Image(width: 2, height: 1, acquisition: acquisitions[$0.slice], samples: images[$0.slice])
+            }.get()
+        }
+        let corrected = try map(true)
+        #expect(corrected.volume.allSatisfy { relativeError(Double($0), t1) < 0.01 }, "T1 \(t1): \(corrected.volume)")
+        #expect(corrected.lookLockerCorrected && !corrected.isApparent)
+        #expect(corrected.counts == T1Fitting.Counts(fitted: 2))
+        // Without it, the apparent T1, and the map says so.
+        let apparent = try map(false)
+        #expect(apparent.volume.allSatisfy { relativeError(Double($0), t1 / (ratio - 1)) < 1e-3 }, "T1 \(t1): \(apparent.volume)")
+        #expect(!apparent.lookLockerCorrected && apparent.isApparent)
+    }
+
+    @Test func theCorrectionRefusesARatioThatLeavesNoT1() {
+        #expect(T1Fitting.lookLockerCorrected((t1: 800, a: 1000, b: 1000)) == .failure(.outOfBounds))
+        #expect(T1Fitting.lookLockerCorrected((t1: 800, a: 1000, b: 900)) == .failure(.outOfBounds))
+        #expect(T1Fitting.lookLockerCorrected((t1: 6000, a: 1000, b: 3000)) == .failure(.outOfBounds))
+        #expect(T1Fitting.lookLockerCorrected((t1: 800, a: 1000, b: 2250)) == .success(1000))
+    }
+
+    @Test func aSeriesReadOncePerInversionIsNotCalledApparent() throws {
+        // Complete, incomplete and noisy inversions: the T1 as it is, nothing said.
+        var noise = Noise(state: 3)
+        let curves = (0..<64).map { index in
+            inversionRecovery(t1: 900, b: index % 2 == 0 ? 2000 : 1700).map { abs($0 + noise.next(15)) }
+        }
+        let images = inversionTimes.indices.map { index in curves.map { Float($0[index]) } }
+        let acquisitions = inversionTimes.map { T1Fitting.Acquisition(inversionTime: $0) }
+        let map = try T1Fitting.map(groups: [inversionTimes.indices.map { .init(movie: 0, slice: $0) }], size: (width: 8, height: 8)) {
+            T1Fitting.Image(width: 8, height: 8, acquisition: acquisitions[$0.slice], samples: images[$0.slice])
+        }.get()
+        #expect(map.counts.fitted == 64 && !map.isApparent && !map.lookLockerCorrected, "\(map.counts)")
+        #expect(map.volume.allSatisfy { relativeError(Double($0), 900) < 0.15 })
     }
 
     // MARK: Variable flip angle

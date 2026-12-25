@@ -64,6 +64,22 @@ for entries in fixtures {
     precondition(ApplicationMenuLookup.submenu(in: menu, identifier: "org.horos.menu.viewer") == nil)
 }
 precondition(ApplicationMenuLookup.submenu(in: nil, identifier: "org.horos.menu.viewer") == nil)
+MainActor.assumeIsolated {
+    let root = NSMenu()
+    let help = TaskHelpMenu.shared.install(in: root)
+    precondition(TaskHelpMenu.shared.install(in: root) === help && root.items.count == 1)
+    precondition(help.items.compactMap { $0.representedObject as? String } ==
+                 ["if-the-application-closes-while-it-opens", "plugins", "download-and-requirements"])
+    for (row, article) in zip(help.items, TaskHelpMenu.Article.allCases) {
+        precondition(row.target === TaskHelpMenu.shared && row.action != nil)
+        precondition(!article.instructions.isEmpty && row.title == article.title)
+        precondition(article.url.absoluteString == "https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS#" + article.rawValue)
+    }
+    precondition(help.items.suffix(4).compactMap { $0.action.map(NSStringFromSelector) } ==
+                 ["openHorosSupport:", "openCommunityPage:", "openBugReportPage:"])
+    precondition(TaskHelpMenu.Article(rawValue: "file:///private") == nil)
+}
+print("PASS: one Help menu after reinstall, offline instructions, public destinations and support actions")
 print("PASS: English/Japanese/Italian/Spanish resource menus, ten identities, reordered/identically translated titles, missing and empty menus")
 '''
 with tempfile.TemporaryDirectory(prefix='horos-menu-lookup-') as d:

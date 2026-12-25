@@ -134,7 +134,18 @@ checkBatch([0, 1], false, "C-MOVE and C-GET together")
 // The point of the batch rule: one WADO node keeps the batch alive.
 checkBatch([0, 2], false, "a WADO node among C-MOVE ones")
 checkBatch([1, 2], false, "a WADO node among C-GET ones")
-print("PASS: 8 retrieve modes, 7 stored-node shapes, 10 node lists and 7 batches; only a batch "
+// A batch sent to another node: that one's listener receives it.
+func checkSent(_ modes: [Int], to destination: String?, _ expected: Bool, _ what: String) {
+    let actual = RetrieveListenerRequirement.listenerRequired(forEveryRetrieveMode: modes.map { NSNumber(value: $0) }, moveDestination: destination)
+    precondition(actual == expected, "\(what): got \(actual), expected \(expected)")
+}
+checkSent([0, 0], to: "ARCHIVE", false, "a C-MOVE batch to another node")
+checkSent([0, 0], to: nil, true, "a C-MOVE batch to this computer")
+checkSent([0], to: "", true, "a C-MOVE batch to no title")
+checkSent([0, 2], to: nil, false, "a WADO node among C-MOVE ones, to this computer")
+checkSent([], to: "ARCHIVE", false, "an empty batch to another node")
+print("PASS: 8 retrieve modes, 7 stored-node shapes, 10 node lists and 12 batches; only a batch to "
+      + "this computer "
       + "in which every node needs the listener is refused")
 '''
 

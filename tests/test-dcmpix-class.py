@@ -11,14 +11,17 @@ the Objective-C DCMPix.m before the class moved to Swift:
 * the initializers: -init, -myinitEmpty, -initWithData::::::::: (float, ARGB,
   RGBA, a volume's own buffer), the lower-case aliases, -initWithPath::::::,
   -initWithContentsOfFile: and +dcmPixWithImageObj:, a missing file;
-* -copyWithZone:, every field it copies, and the buffer it shares;
+* -copyWithZone:, every field it copies, and the buffer it shares. Additional
+  lifetime checks exercise release, replacement and revert in both orders;
 * the accessors and setters with their own rules: the pixel spacing, the
   origin, the slice, the window, the buffer and who owns it, -setPixelX:Y:value:,
   the fusion and stack, the shutter, the transfer function, the subtraction's
   offset;
 * the series' minimum and maximum, the full window, -isLoaded;
 * the image arithmetic and the subtraction of a mask (DSA), its sliders;
-* the SUV: the dose correction, -checkSUV, -appliedFactorPET2SUV, -copySUVfrom:;
+* the SUV: the dose correction, -checkSUV, -appliedFactorPET2SUV, -copySUVfrom:.
+  Where the class answers another SUV than the Objective-C one on purpose,
+  CHANGED_ON_PURPOSE states its answer;
 * -revert and -revert:; loading from a file through -CheckLoad (an image that is
   not DICOM, a file that cannot be read, a volume's buffer, the protected
   mode, -CheckLoadFromThread:), the count of decodes, the file revision;
@@ -31,6 +34,7 @@ the Objective-C DCMPix.m before the class moved to Swift:
 Floating-point values are hexadecimal and buffers are hashes of their bytes.
 
     python3 tests/test-dcmpix-class.py            # compare with the records
+    python3 tests/test-dcmpix-class.py --copy     # only copies and their lifetime
     python3 tests/test-dcmpix-class.py --record   # rewrite the records (from the Objective-C class only)
 
 HOROS_TEST_CONFIGURATION=Release runs the Release build.
@@ -51,6 +55,22 @@ SKIPPED = 2
 # The app's Swift the class reaches while loading a file: the file revision and
 # the sentences that explain a missing picture.
 APP_SWIFT = ('PreviewWindowing', 'FileRevision', 'MissingPixelsReason')
+# What the class answers on purpose where the Objective-C class answered something
+# else: only a START or ADMIN dose can be brought to the time the values refer to,
+# so any other correction has a dose of zero, which means no SUV; and an image
+# has no SUV while its corrected dose is not known, as in the one of -copySUVfrom:,
+# whose source never computed it. A copy has the SUV of its source, and its Image Type,
+# by which MR series share a window. The place of each value in the records, and the value.
+CHANGED_ON_PURPOSE = {
+    ('copy', 'text', 6): 'ORIGINAL\\PRIMARY',  # the Objective-C copy left imageType out
+    ('copy-suv', 0): True,  # the Objective-C copy left hasSUV out
+    ('suv-NONE', 0, 0): '0x0p+0',
+    ('suv-NONE', 1): False,
+    ('suv-NONE', 2): '0x0p+0',
+    ('suv-OTHER', 0, 0): '0x0p+0',
+    ('suv-OTHER', 2): '0x0p+0',
+    ('suv-copy', 'flags', 5): False,  # hasSUV
+}
 configuration = roi_harness.configuration()
 
 PROBE = r'''
@@ -242,6 +262,72 @@ static DCMPix *configured( void)
     return p;
 }
 
+static void requireCopy( BOOL condition, const char *message)
+{
+    if (!condition) { fprintf(stderr, "Copy lifetime: %s\n", message); exit(1); }
+}
+
+enum Drop { discard, replace, revert, redirect, borrow };
+
+static void copyLifetime( BOOL sourceFirst, enum Drop action)
+{
+    float input[] = {1, 2, 3, 4}, volume[] = {5, 6, 7, 8};
+    DCMPix *source = [[DCMPix alloc] initWithData:input :32 :2 :2 :1 :1 :0 :0 :0];
+    DCMPix *copy = [source copy];
+    requireCopy(source.fImage && source.fImage != input && copy.fImage == source.fImage, "initial storage");
+    [copy setPixelX:1 Y:1 value:42];
+    requireCopy(source.fImage[3] == 42, "shared pixel edit");
+    DCMPix *first = sourceFirst ? source : copy;
+    DCMPix *last = sourceFirst ? copy : source;
+    if (action == replace) {
+        float *replacement = malloc(sizeof volume);
+        memcpy(replacement, volume, sizeof volume);
+        first.fImage = replacement;
+        requireCopy(first.fImage != last.fImage && first.fImage[3] == 8, "replacement");
+    } else if (action == revert) {
+        [first revert:NO];
+        requireCopy(!first.isLoaded, "revert did not drop the image");
+    } else if (action == redirect || action == borrow) {
+        if (action == redirect) [first freefImageWhenDone:NO];
+        first.fImage = volume;
+        if (action == borrow) [first freefImageWhenDone:NO];
+        requireCopy(first.fImage == volume, "external volume");
+    }
+    [first release];
+    requireCopy(last.fImage[0] == 1 && last.fImage[3] == 42, "surviving pixels");
+    [last setPixelX:0 Y:0 value:17];
+    requireCopy(last.fImage[0] == 17 && volume[0] == 5, "surviving write");
+    [last release];
+}
+
+static void copyOwnership( void)
+{
+    for (enum Drop action = discard; action <= borrow; action++) {
+        copyLifetime(NO, action);
+        copyLifetime(YES, action);
+    }
+    float input[] = {1, 2, 3, 4}, other[] = {5, 6, 7, 8};
+    DCMPix *source = [[DCMPix alloc] initWithData:input :32 :2 :2 :1 :1 :0 :0 :0 :YES];
+    DCMPix *copy = [source copy];
+    requireCopy(copy.fImage == input, "borrowed volume");
+    copy.fImage = other;
+    requireCopy(source.fImage == input && copy.fImage == other, "different borrowed volumes");
+    [copy release];
+    [source release];
+
+    // A caller may take ownership after the last other reference is gone.
+    source = [[DCMPix alloc] initWithData:input :32 :2 :2 :1 :1 :0 :0 :0];
+    copy = [source copy];
+    DCMPix *third = [copy copy];
+    [source release];
+    [copy release];
+    float *handedBack = third.fImage;
+    [third freefImageWhenDone:NO];
+    [third release];
+    requireCopy(handedBack[0] == 1 && handedBack[3] == 4, "caller ownership");
+    free(handedBack);
+}
+
 static void copying( void)
 {
     DCMPix *plane = [[[DCMPix alloc] init] autorelease];
@@ -257,10 +343,16 @@ static void copying( void)
     record( @"copy", raw( copy));
     record( @"copy-shares-pixels", @(IV( copy, float*, fImage) == IV( p, float*, fImage)));
     record( @"copy-source", @[orNull( copy.srcFile), @([copy ID]), @(copy.frameNo)]);
-    // The copy shares the buffer and does not own it; it is given its own before both go.
-    float *own = malloc( 17 * 11 * sizeof( float));
-    memcpy( own, IV( p, float*, fImage), 17 * 11 * sizeof( float));
-    IV( copy, float*, fImage) = own;
+    // A copy has the SUV its source has, with the corrected dose it was given,
+    // and none when the source has none.
+    p.decayFactor = 1.25f;
+    p.radionuclideTotalDoseCorrected = 2e8f;
+    [p checkSUV];
+    DCMPix *pet = [[p copy] autorelease];
+    [p setValue: @NO forKey: @"hasSUV"];
+    DCMPix *none = [[p copy] autorelease];
+    record( @"copy-suv", @[@(pet.hasSUV), hd( pet.radionuclideTotalDoseCorrected), hd( pet.decayFactor), @(none.hasSUV)]);
+    copyOwnership();
 }
 
 static void setters( void)
@@ -632,17 +724,20 @@ int main( int argc, const char **argv)
         gRecords = [NSMutableArray new];
         gFolder = [[NSString stringWithUTF8String: argv[ 1]] retain];
         [[NSUserDefaults standardUserDefaults] setVolatileDomain: @{@"UseShutter": @NO, @"DisplayDICOMOverlays": @YES} forName: NSArgumentDomain];
-        initializers();
+        BOOL copyOnly = argc > 2 && strcmp(argv[2], "--copy") == 0;
+        if (!copyOnly) initializers();
         copying();
-        setters();
-        buffers();
-        series();
-        arithmetic();
-        suv();
-        loading();
-        keyValueCoding();
-        classMethods();
-        if( argc > 2) record( @"missing-selectors", missingSelectors( [NSString stringWithUTF8String: argv[ 2]]));
+        if (!copyOnly) {
+            setters();
+            buffers();
+            series();
+            arithmetic();
+            suv();
+            loading();
+            keyValueCoding();
+            classMethods();
+            if( argc > 2) record( @"missing-selectors", missingSelectors( [NSString stringWithUTF8String: argv[ 2]]));
+        }
         for( NSDictionary *r in gRecords)
         {
             NSData *json = [NSJSONSerialization dataWithJSONObject: r options: NSJSONWritingSortedKeys error: nil];
@@ -655,9 +750,21 @@ int main( int argc, const char **argv)
 '''
 
 
-def run(harness, folder):
+def with_changes(records):
+    """The Objective-C class's records with CHANGED_ON_PURPOSE in their places."""
+    for (*places, last), value in CHANGED_ON_PURPOSE.items():
+        holder = records
+        for place in places:
+            holder = holder[place]
+        assert holder[last] != value, f'{places + [last]} is no change: the Objective-C class answered {value!r} too'
+        holder[last] = value
+    return records
+
+
+def run(harness, folder, copy_only):
     try:
-        done = subprocess.run([str(harness), str(folder), str(SELECTORS)], capture_output=True, text=True, timeout=60)
+        done = subprocess.run([str(harness), str(folder), '--copy' if copy_only else str(SELECTORS)],
+                              capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired:
         raise RuntimeError('the probe did not finish in 60 s')
     if done.returncode:
@@ -671,6 +778,9 @@ def run(harness, folder):
 
 def main():
     write = '--record' in sys.argv[1:]
+    copy_only = '--copy' in sys.argv[1:]
+    if copy_only and write:
+        sys.exit('--copy and --record cannot be combined')
     with tempfile.TemporaryDirectory(prefix='horos-dcmpix-class-') as tmp:
         tmp = Path(tmp)
         try:
@@ -684,11 +794,11 @@ def main():
         files = tmp / 'files'
         files.mkdir()
         try:
-            records = run(harness, files)
+            records = run(harness, files, copy_only)
         except RuntimeError as error:
             print(f'FAIL: {error}')
             sys.exit(1)
-    missing = records.pop('missing-selectors', None)
+    missing = [] if copy_only else records.pop('missing-selectors', None)
     if missing is None:
         print('FAIL: the probe did not check the selectors')
         sys.exit(1)
@@ -702,15 +812,21 @@ def main():
         RECORDS.write_text(json.dumps(records, indent=1, sort_keys=True) + '\n')
         print(f'wrote {len(records)} records to {RECORDS.relative_to(ROOT)}')
         return
-    expected = json.loads(RECORDS.read_text())
-    failures = [f'differs from the Objective-C class: {problem}' for problem in roi_harness.diff(expected, records)]
+    expected = with_changes(json.loads(RECORDS.read_text()))
+    if copy_only:
+        expected = {k: v for k, v in expected.items() if k == 'copy' or k.startswith('copy-')}
+    failures = [f'differs from the records: {problem}' for problem in roi_harness.diff(expected, records)]
     failures += [f'no longer answers {selector}, which the Objective-C header declared' for selector in missing]
     for failure in failures:
         print('FAIL:', failure)
     if failures:
         sys.exit(1)
+    if copy_only:
+        print(f'PASS: {len(records)} copy records, release, replacement, revert, shared edits and ownership in {configuration}')
+        return
     print(f'PASS: {len(records)} records (initializers, copy, setters, buffers, series, arithmetic, subtraction, SUV, '
-          f'loading, key-value coding, class methods) identical to the Objective-C class, and all '
+          f'loading, key-value coding, class methods) identical to the Objective-C class but for the '
+          f'{len(CHANGED_ON_PURPOSE)} values changed on purpose, and all '
           f'{len(SELECTORS.read_text().split())} declared selectors answered, in {configuration}')
 
 

@@ -326,17 +326,17 @@ public extension ViewerController {
 
     @objc(lockSelectedROIs:)
     func lockSelectedROIs(_ sender: Any!) {
-        setSelectedROIsLocked(true)
+        ViewerROISelection.setLocked(true, in: self)
     }
 
     @objc(unlockSelectedROIs:)
     func unlockSelectedROIs(_ sender: Any!) {
-        setSelectedROIsLocked(false)
+        ViewerROISelection.setLocked(false, in: self)
     }
 
     @objc(makeSelectedROIsUnselectable:)
     func makeSelectedROIsUnselectable(_ sender: Any!) {
-        ViewerROISelection.changeSelected(in: self) { $0.selectable = false }
+        ViewerROISelection.makeSelectedUnselectable(in: self)
     }
 
     @objc(makeAllROIsSelectable:)
@@ -413,7 +413,8 @@ public extension ViewerController {
 // MARK: - Selection, groups and order
 
 /// The selection, the groups, the locks and the order of the ROIs of the
-/// image a viewer shows.
+/// image a viewer shows. The menu commands that lock ROIs or make them
+/// selectable reach those of the other images too, when the user says so.
 @MainActor enum ViewerROISelection {
 
     /// The ROI the commands of one ROI start from: the last selected one or,
@@ -472,11 +473,75 @@ public extension ViewerController {
         changeSelected(in: viewer) { $0.groupID = group }
     }
 
-    static func makeAllSelectable(in viewer: ViewerController) {
-        viewer.add(toUndoQueue: "roi")
-        for roi in ViewerShownROIs(viewer).rois {
-            roi.selectable = true
+    // MARK: Commands that can reach the series
+
+    /// What a command does with ROIs of images that are not shown.
+    enum Reach { case image, series, cancel }
+    typealias ReachQuestion = @MainActor (ROICommandReach<ROI>, String) -> Reach
+
+    /// The ROIs of the current time point that `matches`, by whether the
+    /// image `index`, the one shown when nil, has them.
+    static func reach(in viewer: ViewerController, shown index: Int? = nil, _ matches: (ROI) -> Bool) -> ROICommandReach<ROI> {
+        let images = ViewerROISlices(viewer, movie: Int(viewer.horos_curMovieIndex))?.all ?? []
+        return ROICommandReach(images.map { $0.filter(matches) }, shown: index ?? Int(viewer.horos_imageView?.curImage ?? 0))
+    }
+
+    static func isSelected(_ roi: ROI) -> Bool { ROISelection.isSelected(roi.roImode) }
+
+    static func setLocked(_ locked: Bool, in viewer: ViewerController, ask: ReachQuestion = askReach) {
+        change(in: viewer, isSelected, otherwise: selectedElsewhere, ask: ask) { $0.locked = locked }
+    }
+
+    static func makeSelectedUnselectable(in viewer: ViewerController, ask: ReachQuestion = askReach) {
+        change(in: viewer, isSelected, otherwise: selectedElsewhere, ask: ask) { $0.selectable = false }
+    }
+
+    static func makeAllSelectable(in viewer: ViewerController, ask: ReachQuestion = askReach) {
+        change(in: viewer, { !$0.selectable },
+               otherwise: NSLocalizedString("ROIs of other images cannot be selected either.", comment: "Make All ROIs Selectable: title of the question about the images it applies to"),
+               ask: ask) { $0.selectable = true }
+    }
+
+    private static var selectedElsewhere: String {
+        NSLocalizedString("ROIs of other images are selected too.", comment: "Lock Selected ROIs and the commands beside it: title of the question about the images they apply to")
+    }
+
+    /// Applies `change` to the ROIs that `matches`, as one undo step: those of
+    /// the image shown or, when other images have some, those `ask` answers.
+    private static func change(in viewer: ViewerController, _ matches: (ROI) -> Bool, otherwise title: String, ask: ReachQuestion, _ change: (ROI) -> Void) {
+        let reach = reach(in: viewer, matches)
+        var rois = reach.shown
+        if reach.goesPastTheImage {
+            switch ask(reach, title) {
+            case .image: break
+            case .series: rois = reach.series
+            case .cancel: return
+            }
         }
+        viewer.add(toUndoQueue: "roi")
+        rois.forEach(change)
+    }
+
+    /// How many ROIs of how many images, as the question and the save panel say it.
+    static func seriesTitle(_ reach: ROICommandReach<ROI>) -> String {
+        String(format: NSLocalizedString("Series (%ld ROI(s), %ld image(s))", comment: "What a command on ROIs applies to"), reach.series.count, reach.imageCount)
+    }
+
+    /// Asks whether the command is for the image shown or for the series.
+    /// With nothing to change on the image shown only the series is offered.
+    private static func askReach(_ reach: ROICommandReach<ROI>, _ title: String) -> Reach {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = NSLocalizedString("Apply the command to the image shown only, or to the whole series?", comment: "")
+        var answers: [Reach] = [.series, .cancel]
+        if !reach.shown.isEmpty {
+            alert.addButton(withTitle: NSLocalizedString("This Image Only", comment: "What a command on ROIs applies to"))
+            answers.insert(.image, at: 0)
+        }
+        alert.addButton(withTitle: seriesTitle(reach))
+        alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
+        let index = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        return answers.indices.contains(index) ? answers[index] : .cancel
     }
 
     /// Brings `roi` to the front of the image's list, with its group.
@@ -585,7 +650,8 @@ public extension ViewerController {
     }
 
     /// Adds `rois`, or copies of them, to the images of `plan`, and shows the
-    /// image again.
+    /// image again. A copy is given the image it goes to, on which it is
+    /// measured before that image is shown.
     static func apply(_ plan: ROIPropagationPlan, _ rois: [ROI], in viewer: ViewerController) {
         for destination in plan.destinations {
             guard let list = ViewerROISlices(viewer, movie: destination.movie)?.list(at: destination.slice) else { continue }
@@ -596,6 +662,7 @@ public extension ViewerController {
                 }
                 let copy = roi.copy() as? ROI
                 if plan.unaliasesCopies { copy?.isAliased = false }
+                copy?.pix = viewerPix(viewer, destination.movie, destination.slice)
                 viewerArrayAdd(copy, to: list)
             }
         }
@@ -607,19 +674,46 @@ public extension ViewerController {
 
 // MARK: - Set pixels
 
-/// One fill of the Set Pixels sheet: an image, inside or outside one of its
-/// ROIs or whole. Run on another thread while the main thread waits; the
-/// image and the ROI are only touched by the fills of that image.
+/// One writer per pixel buffer. While the main thread waits under the ROI
+/// lock the regions are read-only, including those shared across time points.
 struct ViewerROIPixelFill: @unchecked Sendable {
     let pix: DCMPix
-    let roi: ROI?
+    var rois: [ROI]
     let job: ROISetPixelsJob
     /// The index of the image in its series.
     let slice: Int
 
     func run() {
-        pix.fillROI(roi, newVal: job.newValue, minValue: job.minValue, maxValue: job.maxValue, outside: job.outside,
-                    orientationStack: 2, stackNo: slice, restore: job.revert, addition: false)
+        func fill(_ roi: ROI?) {
+            pix.fillROI(roi, newVal: job.newValue, minValue: job.minValue, maxValue: job.maxValue, outside: job.fillsOutside,
+                        orientationStack: 2, stackNo: slice, restore: job.revert, addition: false)
+        }
+        guard rois.count > 1 else { return fill(rois.first) }
+        // Inside and restore are idempotent. Keep their existing rasterizers
+        // and serialize the regions that can overlap in this buffer.
+        guard job.fillsOutside else {
+            for roi in rois { fill(roi) }
+            return
+        }
+
+        guard let image = pix.fImage else { return }
+        let width = pix.horos_width, height = pix.horos_height
+        let count = max(1, pix.horos_pixArray?.count ?? 0)
+        let plane = ROIPlane(pixels: image, width: width, height: height, sliceCount: count,
+                             orientation: 2, stackNo: slice, isRGB: pix.isRGB)
+        guard plane.isValid, VRScissorBounds.undoByteCount(width: width, height: height, sliceCount: count) > 0 else { return }
+        var union = ROIFillUnion(width: width, height: height)
+        for region in rois {
+            guard let roi = roiMessages(region) else { return }
+            if roi.type == .tPlain {
+                union.include(brush: DCMPix.texture(roi))
+            } else {
+                let points = roi.isSpline ? roi.splinePoints() : roi.points
+                union.include(polygon: points?.map { ROIPixelPoint(pointMessages($0).point) } ?? [])
+            }
+        }
+        union.fillOutside(on: plane, minimum: job.minValue, maximum: job.maxValue, value: job.newValue)
+        pix.pixelsWereEdited()
     }
 
     /// Runs `fills` side by side and returns when they are all done.
@@ -636,10 +730,29 @@ struct ViewerROIPixelFill: @unchecked Sendable {
 /// The Set Pixels sheet and its fills, and the ROIs measured again after them.
 @MainActor enum ViewerROISetPixels {
 
+    /// The target offered when the sheet opened. A change in selection, its
+    /// name or the source time point must not redirect a pending edit.
+    private static let targetKey = IdentityToken()
+    private struct Target {
+        let roi: ROI
+        let name: String
+        let movie: Int
+
+        @MainActor init?(in viewer: ViewerController, autoSelect: Bool = false) {
+            if autoSelect { _ = viewer.selectedROI() }
+            guard let selected = ViewerShownROIs(viewer).selected.last, selected.selectable, !selected.hidden,
+                  let name = selected.name else { return nil }
+            self.roi = selected
+            self.name = name
+            movie = Int(viewer.horos_curMovieIndex)
+        }
+    }
+
     /// Fills the sheet from the series and the selection and opens it: the
     /// inside or outside choice is only offered with a ROI selected.
     static func beginSheet(in viewer: ViewerController) {
-        let selectedRoi = viewer.selectedROI()
+        let selectedRoi = Target(in: viewer, autoSelect: true)
+        objc_setAssociatedObject(viewer, targetKey.key, selectedRoi, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
 
         let first = viewerPix(viewer, 0, 0)
         viewer.horos_maxValueText?.floatValue = first?.maxValueOfSeries ?? 0
@@ -690,33 +803,53 @@ struct ViewerROIPixelFill: @unchecked Sendable {
         }
     }
 
+    /// The bounds and the new value of the sheet, those that are in use; nil,
+    /// and said, when one is not a number.
+    private static func typedValues(in viewer: ViewerController) -> (minimum: Float, maximum: Float, new: Float)? {
+        var minimum = -Float.greatestFiniteMagnitude, maximum = Float.greatestFiniteMagnitude, new: Float = 0
+        if viewer.horos_checkMaxValue?.state == .on {
+            guard let typed = TypedNumber.accepted(in: viewer.horos_maxValueText) else { return nil }
+            maximum = typed
+        }
+        if viewer.horos_checkMinValue?.state == .on {
+            guard let typed = TypedNumber.accepted(in: viewer.horos_minValueText) else { return nil }
+            minimum = typed
+        }
+        if (viewer.horos_newValueMatrix?.selectedTag() ?? 0) == 0 {
+            guard let typed = TypedNumber.accepted(in: viewer.horos_newValueText) else { return nil }
+            new = typed
+        }
+        return (minimum, maximum, new)
+    }
+
     /// Closes the sheet and, when it was accepted (`tag` 1), sets the pixels
     /// it asks for, then the window level and every ROI are computed again.
+    /// A value that is not a number keeps the sheet open.
     static func endSheet(_ tag: Int, sender: Any?, in viewer: ViewerController) {
+        let values = tag == 1 ? typedValues(in: viewer) : nil
+        if tag == 1 && values == nil { return }
+
         for movie in 0..<Int(viewer.horos_maxMovieIndex) {
             viewer.saveROI(movie)
         }
 
         viewer.horos_roiSetPixWindow?.orderOut(sender)
         ViewerROIPanels.endSheet(viewer.horos_roiSetPixWindow, tag)
-        guard tag == 1 else { return }
-
-        // The last selected ROI of the image shown.
-        let selected = ViewerShownROIs(viewer).selected.last
+        let target = objc_getAssociatedObject(viewer, targetKey.key) as? Target
+        objc_setAssociatedObject(viewer, targetKey.key, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        guard let values else { return }
 
         let outside = (viewer.horos_InOutROI?.selectedCell()?.tag ?? 0) != 0
         let allRois = Int16(truncatingIfNeeded: viewer.horos_AllROIsRadio?.selectedCell()?.tag ?? 0)
-
-        var minValue: Float = -Float.greatestFiniteMagnitude
-        var maxValue: Float = Float.greatestFiniteMagnitude
-        if viewer.horos_checkMaxValue?.state == .on { maxValue = viewer.horos_maxValueText?.floatValue ?? 0 }
-        if viewer.horos_checkMinValue?.state == .on { minValue = viewer.horos_minValueText?.floatValue ?? 0 }
+        if allRois != 2 {
+            guard let target, let current = Target(in: viewer), current.roi === target.roi,
+                  current.movie == target.movie, sameText(current.name, target.name) else { return }
+        }
 
         let propagateIn4D = viewer.horos_setROI4DSeries?.state == .on
-        let newValue = viewer.horos_newValueText?.floatValue ?? 0
         let revertToSaved = (viewer.horos_newValueMatrix?.selectedTag() ?? 0) != 0
 
-        viewer.roiSetPixels(selected, allRois, propagateIn4D, outside, minValue, maxValue, newValue, revertToSaved)
+        viewer.roiSetPixels(target?.roi, allRois, propagateIn4D, outside, values.minimum, values.maximum, values.new, revertToSaved)
 
         // The window level again, then every ROI measured again.
         var level: Float = 0, width: Float = 0
@@ -755,20 +888,30 @@ struct ViewerROIPixelFill: @unchecked Sendable {
         let movie = Int(viewer.horos_curMovieIndex)
         let slices = ViewerROISlices(viewer, movie: movie)
         let roisBySlice = (0..<viewerPixCount(viewer, movie)).map { slices?.rois(at: $0) ?? [] }
-        let fills = job.fills(movie: movie, movieCount: Int(viewer.horos_maxMovieIndex),
+        let counts = (0..<Int(viewer.horos_maxMovieIndex)).map { viewerPixCount(viewer, $0) }
+        let fills = job.fills(movie: movie, sliceCounts: counts,
                               roiNames: roisBySlice.map { $0.map(\.name) }, selectedName: selected?.name)
-        let work = fills.compactMap { fill -> ViewerROIPixelFill? in
-            guard let pix = viewerPix(viewer, fill.movie, fill.slice) else { return nil }
-            return ViewerROIPixelFill(pix: pix, roi: fill.roi.map { roisBySlice[fill.slice][$0] }, job: job, slice: fill.slice)
-        }
 
         let first = viewerPix(viewer, movie, 0)
         var restoreReady = true
         if job.revert {
             restoreReady = first?.prepareRestore() ?? false
         }
-        if restoreReady && !work.isEmpty {
+        if restoreReady && !fills.isEmpty {
             viewer.horos_roiLock?.lock()
+            var work: [ViewerROIPixelFill] = []
+            var owners: [UInt: Int] = [:]
+            for fill in fills {
+                guard let pix = viewerPix(viewer, fill.movie, fill.slice), let buffer = pix.fImage else { continue }
+                let address = UInt(bitPattern: buffer)
+                let regions = fill.rois.map { roisBySlice[fill.slice][$0] }
+                if let index = owners[address] {
+                    work[index].rois.append(contentsOf: regions)
+                } else {
+                    owners[address] = work.count
+                    work.append(ViewerROIPixelFill(pix: pix, rois: regions, job: job, slice: fill.slice))
+                }
+            }
             ViewerROIPixelFill.runSideBySide(work)
             viewer.horos_roiLock?.unlock()
         }
@@ -833,17 +976,20 @@ struct ViewerROIPixelFill: @unchecked Sendable {
     /// `roi` as a polygon of `points` points: a polygon or a pencil resampled,
     /// a brush through its contour; nil for another kind of ROI.
     static func isoContour(_ roi: ROI?, points: Int32, in viewer: ViewerController) -> ROI? {
-        var roi = roi
+        guard let roi = contour(roi, brushPoints: points, in: viewer) else { return nil }
+        roi.points = ROI.resamplePoints(roi.splinePoints() as? [Any], number: points)
+        return roi
+    }
+
+    private static func contour(_ roi: ROI?, brushPoints: Int32, in viewer: ViewerController) -> ROI? {
         switch roi?.type {
         case .tCPolygon?, .tOPolygon?, .tPencil?:
-            break
+            return roi
         case .tPlain?:
-            roi = viewer.convertBrushROItoPolygon(roi, numPoints: points)
+            return viewer.convertBrushROItoPolygon(roi, numPoints: brushPoints)
         default:
             return nil
         }
-        roi?.points = ROI.resamplePoints(roi?.splinePoints() as? [Any], number: points)
-        return roi
     }
 
     /// The ROI between `a` and `b` at `ratio`: a length between two lengths,
@@ -863,30 +1009,25 @@ struct ViewerROIPixelFill: @unchecked Sendable {
         let first = polygon(a?.copy() as? ROI)
         let second = polygon(b?.copy() as? ROI)
 
-        // MAX of two NSUInteger, stored in an int, and a third more.
-        var maxPoints = Int32(truncatingIfNeeded: max(first?.points?.count ?? 0, second?.points?.count ?? 0))
-        maxPoints += maxPoints / 3
+        // Only brush conversion needs a fixed sample count.
+        let count = max(first?.points?.count ?? 0, second?.points?.count ?? 0)
+        let brushPoints = Int32(clamping: count + count / 3)
+        guard let a = contour(first, brushPoints: brushPoints, in: viewer),
+              let b = contour(second, brushPoints: brushPoints, in: viewer) else { return nil }
 
-        first?.isAliased = false
-        second?.isAliased = false
-
-        // A brush becomes a polygon through its contour; both get maxPoints points.
-        guard let a = isoContour(first, points: maxPoints, in: viewer),
-              let b = isoContour(second, points: maxPoints, in: viewer) else { return nil }
-
-        let aPoints = a.points ?? []
-        let bPoints = b.points ?? []
-        if aPoints.count != Int(maxPoints) || bPoints.count != Int(maxPoints) {
-            NSLog("***** NoOfPoints !")
-            return nil
-        }
-
-        var made = viewer.horos_unretainedNewROI(a.type == .tOPolygon ? .tOPolygon : .tCPolygon)
-        for index in 0..<aPoints.count {
-            let point = ROI.pointBetweenPoint((aPoints[index] as? MyPoint)?.point ?? .zero, and: (bPoints[index] as? MyPoint)?.point ?? .zero,
-                                              ratio: ratio)
-            made?.points?.add(MyPoint.point(point))
-        }
+        // Interpolate spline controls once, when they pair one to one. For
+        // other pairs, use the drawn paths and leave the result unsmoothed:
+        // a point added between two controls would lie inside the curve. Two
+        // samples a pixel keep the area to a few thousandths.
+        let closed = a.type != .tOPolygon
+        let spline = a.isSpline && b.isSpline
+            && ROIPlanarGeometry.pairsVertices(of: ROI.points(of: a.points), and: ROI.points(of: b.points), closed: closed)
+        func path(_ roi: ROI) -> [CGPoint] { ROI.points(of: spline ? roi.points : roi.splinePoints(2)) }
+        let points = ROIPlanarGeometry.interpolatedContour(from: path(a), to: path(b), closed: closed, ratio: ratio)
+        guard !points.isEmpty else { return nil }
+        var made = viewer.horos_unretainedNewROI(closed ? .tCPolygon : .tOPolygon)
+        made?.isSpline = spline
+        made?.points = ROI.myPoints(points)
 
         if input?.type == .tPlain {
             made = viewer.convertPolygonROItoBrush(made)
@@ -898,6 +1039,10 @@ struct ViewerROIPixelFill: @unchecked Sendable {
     /// `roi` as a polygon with the same points: a length gets a middle point
     /// and opens, a rectangle (no longer a spline) and an oval close.
     private static func polygon(_ roi: ROI?) -> ROI? {
+        // Only copies pass here. A locked rectangle would ignore its corners
+        // when its type changes to a polygon.
+        roi?.locked = false
+        roi?.isAliased = false
         switch roi?.type {
         case .tMesure?:
             roi?.points?.insert(MyPoint.point(ROI.pointBetweenPoint(roi?.point(at: 0) ?? .zero, and: roi?.point(at: 1) ?? .zero, ratio: 0.5)), at: 1)

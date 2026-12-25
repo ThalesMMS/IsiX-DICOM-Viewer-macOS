@@ -23,10 +23,10 @@ file). The app dying is recorded against the step that killed it, and the app
 is relaunched on the same database for the rest.
 
 Checks against the generator (valid cases, wherever a series was made): one
-frame per slice of the first volume, the columns and rows, the in-plane spacing
-and the slice thickness, and every sampled value as stored (Horos does not apply
-scl_slope/scl_inter). Bad cases: not indexed, or indexed and shown as unreadable;
-never a crash.
+frame per slice of every volume, the columns and rows, the in-plane spacing
+and the slice thickness, and every sampled intensity after NIfTI calibration.
+RGB samples and scalar values with zero slope remain unchanged. Bad files
+must be refused or shown as unreadable without a crash.
 
     local-validation/venv/bin/python tools/exercise-native-nifti-import.py \\
         --app build/Variants/candidate/HorosDevelopment.app --out local-validation/delta4/631-app/candidate
@@ -233,7 +233,8 @@ def check(result: dict, expected: dict) -> list:
         for uri, series in outcome["series"].items():
             viewer = series.get("viewer") or {}
             frames = viewer.get("frames") or []
-            record(name, len(frames) == nz, f"{len(frames)} frames in the viewer, {nz} slices")
+            record(name, len(frames) == nz * case["volumes"],
+                   f"{len(frames)} frames in the viewer, {nz} slices of {case['volumes']} volume(s)")
             by_frame = {}
             for index, frame in enumerate(frames):
                 ok = (frame["width"], frame["height"]) == (nx, ny) and not frame["unreadable"]
@@ -249,6 +250,8 @@ def check(result: dict, expected: dict) -> list:
                    f"thickness {first['thickness']}")
             wrong = []
             for k, i, j, value in case["samples"]:
+                if case["format"] in ("nii", "ni1") and case["datatype_code"] != 128 and case["scl_slope"] != 0:
+                    value = value * case["scl_slope"] + case["scl_inter"]
                 frame = by_frame.get(k)
                 if frame is None:
                     wrong.append(f"no frame {k}")
@@ -256,7 +259,7 @@ def check(result: dict, expected: dict) -> list:
                 got = frame["values"][series["points"].index([i, j])]
                 if got is None or abs(got - value) > 1e-3 * max(1.0, abs(value)):
                     wrong.append(f"({i}, {j}, {k}) = {got}, expected {value}")
-            record(name, not wrong, f"sampled values as stored{': ' + '; '.join(wrong[:3]) if wrong else ''}")
+            record(name, not wrong, f"sampled display values{': ' + '; '.join(wrong[:3]) if wrong else ''}")
     return checks
 
 

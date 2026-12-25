@@ -48,7 +48,8 @@ public enum DroppedItem: Equatable, Sendable {
     case folder
     /// An XML WADO manifest, as Weasis writes them: its images are downloaded.
     case wadoManifest
-    /// A `.dcmURLs` list of WADO URLs, one per line: downloaded, then deleted.
+    /// A `.dcmURLs` list of WADO URLs, one per line: downloaded, then deleted
+    /// if all of them arrived.
     case wadoURLList
     /// A ZIP archive: expanded into the database's import folder.
     case archive
@@ -138,12 +139,17 @@ public struct DroppedAction: Equatable, Sendable {
 /// Everything to do for the paths dropped together, in order: each path,
 /// and for a folder each file in it as the file system lists it. A `.dcmURLs`
 /// list found in a folder is the list itself, never the folder: its download
-/// deletes the list when done.
+/// deletes the list when all of it arrived.
+///
+/// `continuing` is asked before each path and each entry of a folder, with
+/// how many things there are to do so far; false ends the walk there, for a
+/// caller that then does none of them.
 public enum DroppedItemsPlan {
     public static func actions(forDroppedPaths paths: [String], fileManager: FileManager = .default,
-                               isArchive: (String) -> Bool) -> [DroppedAction] {
+                               continuing: (_ found: Int) -> Bool = { _ in true }, isArchive: (String) -> Bool) -> [DroppedAction] {
         var actions: [DroppedAction] = []
         for path in paths {
+            guard continuing(actions.count) else { break }
             var isDirectory: ObjCBool = false
             let exists = DroppedPathRule.isHidden((path as NSString).lastPathComponent) == false
                 && fileManager.fileExists(atPath: path, isDirectory: &isDirectory)
@@ -155,7 +161,7 @@ public enum DroppedItemsPlan {
             case .folder:
                 guard let entries = fileManager.enumerator(atPath: path) else { continue }
                 var walk = DroppedFolderWalk()
-                while let relativePath = entries.nextObject() as? String {
+                while continuing(actions.count), let relativePath = entries.nextObject() as? String {
                     let itemPath = (path as NSString).appendingPathComponent(relativePath)
                     let isRegular = (entries.fileAttributes?[.type] as? String) == FileAttributeType.typeRegular.rawValue
                     let entry = walk.item(forRelativePath: relativePath, path: itemPath, isRegularFile: isRegular,
@@ -170,19 +176,83 @@ public enum DroppedItemsPlan {
         }
         return actions
     }
+
+    /// The files to import, each once, where it came first: a DICOMDIR names
+    /// again the files of the folder it is in, and a folder may be dropped with
+    /// files of its own.
+    public static func withoutRepeats(_ files: [String]) -> [String] {
+        var seen = Set<String>()
+        return files.filter { seen.insert(($0 as NSString).standardizingPath).inserted }
+    }
 }
 
-/// A `.dcmURLs` list: one URL per line, the lines ending in CR or in LF,
-/// whichever the text has more of (at least as many CRs counts as CR).
-/// Empty lines are dropped; a CR left before an LF stays in the line.
-public enum DownloadURLList {
-    public static func lines(of text: String?) -> [String] {
-        guard let text = text as NSString? else { return [] }
-        let byCR = text.components(separatedBy: "\r")
-        let byLF = text.components(separatedBy: "\n")
-        let lines = byCR.count >= byLF.count ? byCR : byLF
-        return lines.filter { ($0 as NSString).length > 0 }
+/// A DICOMDIR that gave no file to import, and why: chosen alone in the App
+/// Sandbox, it is the one file of its folder the application may read, and the
+/// images it names are beside it.
+public struct DicomdirRefusal: Equatable, Sendable {
+    public enum Reason: Equatable, Sendable {
+        /// Its folder may not be read.
+        case noAccess
+        /// None of the files it names is in its folder.
+        case filesNotFound
     }
+
+    public let dicomdir: String
+    public let reason: Reason
+
+    /// nil when it gave files. `listingError` is what the listing of its
+    /// folder failed with, nil when the folder was read.
+    public init?(_ dicomdir: String, files: Int, listingError: (any Error)?) {
+        guard files == 0 else { return nil }
+        self.dicomdir = dicomdir
+        reason = listingError.map(Self.deniesAccess) == true ? .noAccess : .filesNotFound
+    }
+
+    private static func deniesAccess(_ error: any Error) -> Bool {
+        if (error as? CocoaError)?.code == .fileReadNoPermission { return true }
+        return [.EPERM, .EACCES].contains((error as? POSIXError)?.code)
+    }
+
+    /// Whether the user is told: not when the other files of its folder were
+    /// given with it, as they are imported whatever it names.
+    public func isTold(amid actions: [DroppedAction]) -> Bool {
+        let folder = (dicomdir as NSString).deletingLastPathComponent + "/"
+        return !actions.contains { $0.item == .file && $0.path.hasPrefix(folder) }
+    }
+}
+
+/// A `.dcmURLs` list: one URL per line. The web portal ends its lines in CR,
+/// others in LF or CRLF, and a text may mix them; the spaces around a line and
+/// the empty lines are no part of the list.
+public struct DownloadURLList: Equatable, Sendable {
+    /// What is downloaded, in the order of the list.
+    public let urls: [URL]
+    /// The lines that are not URLs. They do not keep the others from being
+    /// downloaded.
+    public let refused: [String]
+
+    /// The list `text` holds; nil is a list that could not be read.
+    public init(text: String?) {
+        var urls: [URL] = [], refused: [String] = []
+        for line in Self.lines(of: text) {
+            // Any text makes a relative URL; one that is downloaded has a scheme.
+            if let url = URL(string: line), url.scheme != nil { urls.append(url) } else { refused.append(line) }
+        }
+        (self.urls, self.refused) = (urls, refused)
+    }
+
+    public static func lines(of text: String?) -> [String] {
+        (text ?? "").components(separatedBy: CharacterSet(charactersIn: "\r\n"))
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    /// Nothing in it: it could not be read, or has no line.
+    public var isEmpty: Bool { urls.isEmpty && refused.isEmpty }
+
+    /// Whether the list has nothing more to give and is deleted: each of its
+    /// lines was a URL and all of them `arrived`. Otherwise it is kept, to be
+    /// opened again.
+    public func isSpent(arrived: Bool) -> Bool { arrived && !urls.isEmpty && refused.isEmpty }
 }
 
 /// When an archive being imported needs a password, from `unzip`'s status.
@@ -195,9 +265,11 @@ public enum ArchivePasswordRule {
 
     /// After a password was given: also 1, when only the encrypted entries of a
     /// mixed archive fail, and 2, when a wrong password passed ZIP's short
-    /// header check and failed decompression or its CRC.
-    public static func needsPasswordAgain(afterStatus status: Int32) -> Bool {
-        return status == 5 || status == 82 || status == 1 || status == 2
+    /// header check and failed decompression or its CRC. A damaged archive also
+    /// ends with 2: when the user gave the same password again (`repeated`), it
+    /// is not the password, and the reason is told instead of asking for ever.
+    public static func needsPasswordAgain(afterStatus status: Int32, repeated: Bool = false) -> Bool {
+        return status == 5 || status == 82 || status == 1 || (status == 2 && !repeated)
     }
 }
 
@@ -242,19 +314,93 @@ public enum DatabaseCopyRule {
         case askUser
     }
 
-    /// The files of `paths` that are not already inside the database's data
-    /// folder: their path does not start with the folder's, code unit by code
-    /// unit.
-    public static func filesOutside(dataDirectory: String, in paths: [String]) -> [String] {
-        return paths.filter {
-            ($0 as NSString).commonPrefix(with: dataDirectory, options: .literal).utf16.elementsEqual(dataDirectory.utf16) == false
+    /// Only the data folder owns the files the index may store by basename,
+    /// replace or discard. The configured folder itself may be a resolved
+    /// volume link. A link below it must never give the index ownership of
+    /// its target, nor may a similarly named folder or a parent traversal.
+    public static func isManagedFile(_ path: String?, in dataDirectory: String?) -> Bool {
+        managedPath(path, in: dataDirectory, allowMissing: false)
+    }
+
+    private static func managedPath(_ path: String?, in dataDirectory: String?, allowMissing: Bool) -> Bool {
+        guard let path, var directory = dataDirectory, directory.hasPrefix("/"), !path.utf8.contains(0) else { return false }
+        while directory.hasSuffix("/") { directory.removeLast() }
+        guard !directory.isEmpty, path.utf8.starts(with: (directory + "/").utf8) else { return false }
+
+        let relative = (path as NSString).substring(from: directory.utf16.count + 1)
+        let components = (relative as NSString).pathComponents.filter { $0 != "." && $0 != "/" }
+        guard !components.isEmpty, !components.contains("..") else { return false }
+        for (index, component) in components.enumerated() {
+            directory += "/" + component
+            var info = stat()
+            guard lstat((directory as NSString).fileSystemRepresentation, &info) == 0 else { return allowMissing && errno == ENOENT }
+            let expected = index == components.count - 1 ? S_IFREG : S_IFDIR
+            guard info.st_mode & S_IFMT == expected else { return false }
         }
+        return true
+    }
+
+    /// Whether an image already indexed keeps the file the database holds for
+    /// it when another file of the same image arrives. Only a file of the data
+    /// folder takes the place of one: a link would leave the image depending
+    /// on a medium or a folder that can go away, and the copy, which nothing
+    /// would name any more, would be deleted. When the stored file is missing
+    /// or is itself a link, the file that arrives is taken.
+    public static func keepsStoredCopy(_ storedFile: String?, whenManagedFileArrives arrivingIsManaged: Bool, in dataDirectory: String?) -> Bool {
+        !arrivingIsManaged && isManagedFile(storedFile, in: dataDirectory)
+    }
+
+    /// Whether an image already indexed takes the file that arrives for it because
+    /// its own is a link, to a file outside the data folder, and the one that
+    /// arrives is a copy inside it: that copy is the only one the database has.
+    public static func takesPlaceOfLink(_ storedFile: String?, isInDatabaseFolder: Bool, whenManagedFileArrives arrivingIsManaged: Bool,
+                                        in dataDirectory: String?) -> Bool {
+        arrivingIsManaged && !isInDatabaseFolder && storedFile?.isEmpty == false && !isManagedFile(storedFile, in: dataDirectory)
+    }
+
+    /// Whether a file that arrives under the identifiers of a stored one is
+    /// another file and not a copy of it, for identifiers that come from a name.
+    /// False when either is missing, or they are the same file.
+    public static func isOtherContent(_ arrivingFile: String, thanStored storedFile: String?) -> Bool {
+        let files = FileManager.default
+        guard let storedFile, storedFile != arrivingFile, files.fileExists(atPath: storedFile), files.fileExists(atPath: arrivingFile) else { return false }
+        return !files.contentsEqual(atPath: storedFile, andPath: arrivingFile)
+    }
+
+    public static func filesOutside(dataDirectory: String, in paths: [String]) -> [String] {
+        // Copy planning also accepts prospective paths. Indexing and deletion
+        // require a regular file that is still present.
+        paths.filter { !managedPath($0, in: dataDirectory, allowMissing: true) }
+    }
+
+    /// Of the files and folders `given` to an import, those that `linked`, the
+    /// files it indexed where they are, are or lie in: what has to be read
+    /// again after the application is opened again. What only gave files that
+    /// were copied, or none, is left out.
+    public static func origins(_ given: [String], ofLinked linked: [String]) -> [String] {
+        func plain(_ path: String) -> String { path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path }
+        let wanted = Set(given.map(plain))
+        var found = Set<String>()
+        for file in linked {
+            var path = file
+            while !wanted.contains(path) {
+                let parent = (path as NSString).deletingLastPathComponent
+                if parent.isEmpty || parent == path { break }
+                path = parent
+            }
+            if wanted.contains(path) { found.insert(path) }
+        }
+        return given.filter { found.contains(plain($0)) }
     }
 
     /// `firstPath` is the first file of the import, which stands for all of
-    /// them; `isOnCD` is asked only in the CD mode.
-    public static func decision(copyEnabled: Bool, mode: Int, hasFilesOutside: Bool,
-                                firstPath: String, isOnCD: (String) -> Bool) -> Decision {
+    /// them; `isOnCD` is asked only in the CD mode. Into a shared database
+    /// (`isShared`) the files are always copied, whatever the preference: what
+    /// goes to its server is the copy, and a link would name a file of this
+    /// computer in the index of another.
+    public static func decision(copyEnabled: Bool, mode: Int, hasFilesOutside: Bool, firstPath: String,
+                                isShared: Bool = false, isOnCD: (String) -> Bool) -> Decision {
+        if isShared { return hasFilesOutside ? .copy : .link }
         guard copyEnabled && hasFilesOutside else { return .link }
         switch mode {
         case notMainDrive:

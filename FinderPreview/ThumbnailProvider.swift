@@ -16,11 +16,16 @@ import QuickLookThumbnailing
 /// Finder icon thumbnail. The process is this extension, not Horos.
 @objc(ThumbnailProvider)
 final class ThumbnailProvider: QLThumbnailProvider {
+    static func fittedSize(_ original: CGSize, in bounds: CGSize) -> CGSize {
+        let scale = min(bounds.width / original.width, bounds.height / original.height)
+        return CGSize(width: original.width * scale, height: original.height * scale)
+    }
+
     override func provideThumbnail(for request: QLFileThumbnailRequest,
                                    _ handler: @escaping (QLThumbnailReply?, Error?) -> Void) {
         switch FinderPreview.load(request.fileURL) {
         case .image(let image):
-            let size = request.maximumSize
+            let size = Self.fittedSize(image.size, in: request.maximumSize)
             handler(QLThumbnailReply(contextSize: size, currentContextDrawing: {
                 image.draw(in: NSRect(origin: .zero, size: size),
                            from: NSRect(origin: .zero, size: image.size),

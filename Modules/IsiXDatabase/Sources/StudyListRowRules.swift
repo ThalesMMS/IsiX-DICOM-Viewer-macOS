@@ -219,13 +219,16 @@ public enum StudyListCell {
     }
 
     /// The age column: at the study (0), at the acquisition (1), or both when
-    /// they differ ("45/46 y").
+    /// they differ ("45/46 y"). A row may have one of the two alone, or none:
+    /// a study without a birth date, a surgical record.
     public static func age(display: Int, yearOld: () -> Any?, acquisition: () -> Any?, suffix: String) -> Any? {
         switch display {
         case 0: return yearOld()
         case 1: return acquisition()
         default:
             let old = yearOld(), atAcquisition = acquisition()
+            if RowValues.isBlank(old) { return atAcquisition }
+            if RowValues.isBlank(atAcquisition) { return old }
             let a = old as? NSString, b = atAcquisition as? NSString
             if let a, let b, a.isEqual(to: b as String) { return old }
             if let a, let b, a.hasSuffix(suffix), b.hasSuffix(suffix) {
@@ -397,17 +400,15 @@ public enum StudyListRowStyle {
     }
 
     /// The tool tip of the icon before a study's name. `now`, `acquired` and
-    /// `added` are seconds since the reference date; the day starts at
-    /// midnight GMT, as the former code computed it.
-    public static func toolTip(now: Double, acquired: Double?, added: Double?) -> ToolTip? {
-        let day = 60.0 * 60 * 24
-        let today0 = (now / day).rounded(.down) * day
+    /// `added` are seconds since the reference date, and so is `todayStart`,
+    /// the local midnight the icon goes by (`recency`).
+    public static func toolTip(now: Double, acquired: Double?, added: Double?, todayStart: Double) -> ToolTip? {
         let acquiredAgo = RowValues.interval(now, since: acquired)
         let addedAgo = RowValues.interval(now, since: added)
         if acquiredAgo <= 60 * 10 { return .tenMinutes }
         if acquiredAgo <= 60 * 60 { return .hour }
         if acquiredAgo <= 4 * 60 * 60 { return .fourHours }
-        if RowValues.interval(acquired, since: today0) >= 0 { return .today }
+        if RowValues.interval(acquired, since: todayStart) >= 0 { return .today }
         if addedAgo <= 60 { return .addedMinute }
         return nil
     }
@@ -598,7 +599,8 @@ public enum ComparativeHistory {
         now - last > refreshInterval
     }
 
-    /// A study retrieved from the history is waited for 10 seconds.
+    /// A study retrieved from a node is waited for 10 seconds from `since`, the
+    /// moment its retrieve was seen to have ended (RetrievedStudyWait).
     public static func stillWaiting(now: TimeInterval, since: TimeInterval) -> Bool {
         now - since < 10
     }
@@ -663,6 +665,17 @@ public enum OutlineSelection {
         sameText(type, "Series") && imageCount() == 1 && RowValues.int(frames()) > 1
     }
 
+    /// The positions among `rows` of the thumbnails that were selected, by
+    /// their identifiers and in their order, without those that are gone: a
+    /// row takes another place when others come before it.
+    public static func positions<ID: Hashable>(of selected: [ID], in rows: [ID?]) -> [Int] {
+        var places: [ID: Int] = [:]
+        for (place, id) in rows.enumerated() {
+            if let id, places[id] == nil { places[id] = place }
+        }
+        return selected.compactMap { places[$0] }
+    }
+
     /// The thumbnails of the series of a study are made on the main thread
     /// when fewer than 5 are missing: faster, and no blinking. The missing
     /// ones are counted only for a study.
@@ -694,9 +707,42 @@ public enum StudyMerge {
         return (prefix(otherNames) + ((name as? String) ?? ""), prefix(otherIDs) + ((patientID as? String) ?? ""))
     }
 
-    /// Whether merging a study changes its patient: a different ID or name.
-    public static func changesPatient(destinationID: Any?, destinationName: Any?, studyID: Any?, studyName: Any?) -> Bool {
-        !same(destinationID as? String, studyID as? String) || !same(destinationName as? String, studyName as? String)
+    /// The patient of a study in the index: what the files of a study are filed
+    /// by besides its Study Instance UID, and what a merge and a unification
+    /// compare. A missing text is an empty one, and the date of birth is a day.
+    public struct PatientIdentity: Equatable, Sendable {
+        public let name: String, patientID: String, patientUID: String
+        /// YYYYMMDD; nil without one.
+        public let birthDay: String?
+
+        /// - Parameters:
+        ///   - birthDate: the instant the study stores, midnight of the day of
+        ///     birth where the computer was at the import.
+        ///   - identifierDay: the day of birth its patient identifier ends with.
+        public init(name: Any?, patientID: Any?, patientUID: Any?, birthDate: Any?, identifierDay: String?, timeZone: TimeZone = .current) {
+            self.name = name as? String ?? ""
+            self.patientID = patientID as? String ?? ""
+            self.patientUID = patientUID as? String ?? ""
+            birthDay = (birthDate as? Date).map { StoredBirthDate.day(of: $0, identifierDay: identifierDay, readIn: timeZone) }
+        }
+    }
+
+    /// Whether merging a study changes its patient. The name and the ID alone
+    /// do not tell: a file is filed by the date of birth too.
+    public static func changesPatient(from study: PatientIdentity, to destination: PatientIdentity) -> Bool {
+        study != destination
+    }
+
+    /// The edits that give the files of a study the patient of another: `values`
+    /// are the patient ID, the name and the date of birth (empty when the other
+    /// has none), and `former` what the files keep of the study's own, each only
+    /// when it is another.
+    public static func patientEdits(from study: PatientIdentity, to destination: PatientIdentity, values: [Any?],
+                                    former: (names: String, ids: String)) -> [(tag: String, value: Any)] {
+        var edits = edits(tags: patientTags, values: values)
+        if study.patientID != destination.patientID { edits.append((patientTags[3], former.ids)) }
+        if study.name != destination.name { edits.append((patientTags[4], former.names)) }
+        return edits
     }
 
     /// Patient ID, name, birth date, other IDs and other names.
@@ -728,6 +774,101 @@ public enum StudyMerge {
     public static func mergesSeriesOnly<Rows: Sequence>(_ rowIsSeries: Rows) -> Bool where Rows.Element == Bool {
         rowIsSeries.allSatisfy { $0 }
     }
+
+    /// Whether a file whose Study Instance UID is `fileUID` says what the study
+    /// `studyUID` is, in which the index has it. A merge that changes the index
+    /// alone leaves the files with the study they came from. Without both there
+    /// is nothing to tell them apart by.
+    public static func isFile(ofStudy fileUID: String?, inStudy studyUID: String?) -> Bool {
+        let ignored = CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\0"))
+        guard let fileUID = fileUID?.trimmingCharacters(in: ignored), !fileUID.isEmpty,
+              let studyUID = studyUID?.trimmingCharacters(in: ignored), !studyUID.isEmpty else { return true }
+        return fileUID == studyUID
+    }
+
+    /// The file, among those of the study `studyUID`, that says what the study
+    /// is: the first that says it is of that study. A document, a PDF or a
+    /// structured report, only when there is nothing else: a report the
+    /// application writes has no study date, and its PDF has a Study ID of its
+    /// own and repeats the file it was made from, which was once that of another
+    /// study. `reading` answers nil for a file that cannot be read, which is
+    /// passed by.
+    public static func ownFile(among paths: some Sequence<String>, ofStudy studyUID: String?,
+                               reading: (String) -> (studyUID: String?, isDocument: Bool)?) -> String? {
+        var document: String?
+        for path in paths {
+            guard let file = reading(path), isFile(ofStudy: file.studyUID, inStudy: studyUID) else { continue }
+            if !file.isDocument { return path }
+            document = document ?? path
+        }
+        return document
+    }
+
+    /// Where the report of a study is.
+    public enum Report: Equatable, Sendable {
+        /// The study has none.
+        case missing
+        /// Only in the structured report made from it: the study has no link to
+        /// a document, as one whose link an earlier merge dropped.
+        case archived
+        /// In the document or at the web address the study has a link to.
+        case attached
+    }
+
+    /// The study whose report stays the report of the merged one, the study
+    /// that stays being the first of `reports`: the first with a report it can
+    /// open, or else with an archived one. Nil when no study has a report.
+    public static func keptReport(_ reports: [Report]) -> Int? {
+        reports.firstIndex(of: .attached) ?? reports.firstIndex(of: .archived)
+    }
+
+    /// The studies whose report the merged one keeps in a series: a study has
+    /// one report, and theirs is not the one that stays.
+    public static func reportsInSeries(_ reports: [Report]) -> [Int] {
+        let kept = keptReport(reports)
+        return reports.indices.filter { $0 != kept && reports[$0] != .missing }
+    }
+
+    /// What the user gave a study besides its report and its albums.
+    public struct Annotations: Equatable, Sendable {
+        public var isLocked: Bool
+        /// The number of its state, 0 for none.
+        public var state: Int32
+        public var note: String?
+        /// The four comments, in order.
+        public var comments: [String?]
+
+        public init(isLocked: Bool = false, state: Int32 = 0, note: String? = nil, comments: [String?] = [nil, nil, nil, nil]) {
+            self.isLocked = isLocked
+            self.state = state
+            self.note = note
+            self.comments = comments
+        }
+    }
+
+    /// The annotations of the study that stays, `studies[0]`, once the others
+    /// are merged into it. It is locked when any of them was: the lock keeps the
+    /// images from the cleanup and from Delete, and those images are now its
+    /// own. Its state stays, and is otherwise the first one found. A note or a
+    /// comment follows the one it has, unless it says the same.
+    public static func annotations(merging studies: [Annotations]) -> Annotations {
+        var merged = studies.first ?? Annotations()
+        merged.isLocked = studies.contains { $0.isLocked }
+        merged.state = studies.first { $0.state != 0 }?.state ?? 0
+        merged.note = joined(studies.map(\.note), by: "\n")
+        for index in merged.comments.indices {
+            merged.comments[index] = joined(studies.map { $0.comments[index] }, by: " - ")
+        }
+        return merged
+    }
+
+    /// The texts that say something, each once; the first as it is when no
+    /// other adds to it.
+    private static func joined(_ texts: [String?], by separator: String) -> String? {
+        var said: [String] = []
+        for case let text? in texts where !text.allSatisfy(\.isWhitespace) && !said.contains(text) { said.append(text) }
+        return said.isEmpty ? texts.first ?? nil : said.joined(separator: separator)
+    }
 }
 
 // MARK: - Deleting
@@ -745,11 +886,12 @@ public enum StudyDeletion {
     }
 
     /// Whether the thumbnails are deleted rather than the selected rows: not
-    /// without a sender, and not from the list's menu or with the list or the
-    /// history focused. A thumbnail's menu, the thumbnails focused or any
-    /// other sender delete the thumbnails.
-    public static func deletesThumbnails(hasSender: Bool, listAsked: () -> Bool) -> Bool {
-        hasSender && !listAsked()
+    /// without a sender, always from a thumbnail's menu, whatever is focused,
+    /// and otherwise not from the list's menu or with the list or the history
+    /// focused. The thumbnails focused or any other sender delete the
+    /// thumbnails.
+    public static func deletesThumbnails(hasSender: Bool, thumbnailsAsked: () -> Bool, listAsked: () -> Bool) -> Bool {
+        hasSender && (thumbnailsAsked() || !listAsked())
     }
 
     public enum Question: Equatable, Sendable {
@@ -765,6 +907,21 @@ public enum StudyDeletion {
         return smartAlbum() ? .delete : .deleteOrRemove
     }
 
+    /// What a question that names what it deletes says.
+    public enum Subject: Equatable, Sendable {
+        /// The only study: its patient's name and its date, those it has.
+        case study(String)
+        case studies(Int)
+    }
+
+    /// The subject of the question about these studies, each with the name of
+    /// its patient and its date as shown.
+    public static func subject(_ studies: [(patientName: String?, date: String?)]) -> Subject {
+        guard studies.count == 1 else { return .studies(studies.count) }
+        let known = [studies[0].patientName, studies[0].date].compactMap { $0 }.filter { !$0.isEmpty }
+        return .study(known.joined(separator: " \u{2014} "))
+    }
+
     /// The file that goes with a deleted one: the .img of an ANALYZE .hdr.
     public static func companionFile(of path: String) -> String? {
         let path = path as NSString
@@ -772,12 +929,78 @@ public enum StudyDeletion {
         return (path.deletingPathExtension as NSString).appendingPathExtension("img")
     }
 
-    /// The folder of a deleted file goes when it is left empty, or holds only
-    /// a .DS_Store.
+    /// A failed listing or a hidden entry must keep the folder.
     public static func removesFolder(contents: [String]?) -> Bool {
-        let contents = contents ?? []
-        if contents.isEmpty { return true }
-        return contents.count == 1 && (contents[0] as NSString).uppercased.hasSuffix(".DS_STORE")
+        contents?.isEmpty == true
+    }
+
+    /// The originals of deleted linked images that stay on the disk.
+    public struct OriginalsLeft: Sendable {
+        /// Images that stay in the database use them, as the other frames of a
+        /// multiframe file.
+        public var inUse: [String] = []
+        /// The index could not be asked about them.
+        public var unanswered: [String] = []
+        /// They could not be deleted, with the error number of each.
+        public var failed: [(path: String, code: Int32)] = []
+
+        /// None left.
+        public init() {}
+    }
+
+    /// Only discard linked originals once the store has committed the deletion,
+    /// and only those that no image left in the database uses: `stillNamed`
+    /// says which ones records name, or nil when it cannot be known.
+    /// unlink and rmdir refuse to recursively remove a directory.
+    @discardableResult
+    public static func removeLinkedFiles(_ paths: [String?], deletionSaved: Bool, stillNamed: ([String]) -> Set<String>?) -> OriginalsLeft {
+        var left = OriginalsLeft(), seen = Set<String>()
+        // The frames of a file all give its path.
+        let files = paths.compactMap { $0 }.filter { $0.hasPrefix("/") && !$0.utf8.contains(0) && seen.insert($0).inserted }
+        guard deletionSaved, !files.isEmpty else { return left }
+        guard let named = stillNamed(files) else {
+            left.unanswered = files
+            return left
+        }
+        /// False when the file is not deleted now; one already gone is no failure.
+        func delete(_ path: String) -> Bool {
+            if unlink(path) == 0 { return true }
+            let code = errno
+            if code != ENOENT { left.failed.append((path, code)) }
+            return false
+        }
+        for path in files {
+            if named.contains(path) {
+                left.inUse.append(path)
+                continue
+            }
+            guard delete(path) else { continue }
+            if let companion = companionFile(of: path) { _ = delete(companion) }
+            let folder = (path as NSString).deletingLastPathComponent
+            if removesFolder(contents: try? FileManager.default.contentsOfDirectory(atPath: folder)) {
+                _ = rmdir(folder)
+            }
+        }
+        return left
+    }
+
+    /// What a deletion does to an open viewer.
+    public enum OpenViewer: Equatable, Sendable {
+        /// It holds images that go.
+        case closes
+        /// It stays, and its list has series of a study that loses some.
+        case listsSeriesAgain
+        case stays
+    }
+
+    /// What becomes of a viewer when series lose images, given the series of
+    /// all the images it holds, in every phase, and their studies. One image
+    /// of such a series is enough to close it, on screen or not: a viewer may
+    /// have a series for each phase, or combine several in one.
+    public static func openViewer<Row: Hashable>(series: Set<Row>, studies: Set<Row>,
+                                                 losingSeries: Set<Row>, losingStudies: Set<Row>) -> OpenViewer {
+        if !series.isDisjoint(with: losingSeries) { return .closes }
+        return studies.isDisjoint(with: losingStudies) ? .stays : .listsSeriesAgain
     }
 
     /// Whether every selected row is a study of a node, which cannot be
@@ -799,9 +1022,11 @@ public enum StudyDeletion {
         remainingImages == 0 ? .remove : .recount
     }
 
-    /// A study goes with its last image series: the series that hold no
-    /// images of their own, such as a structured report, do not keep it.
-    public static func study(remainingImageSeries: Int) -> Leftover {
-        remainingImageSeries == 0 ? .remove : .recount
+    /// A study goes with the last image of its image series, given the number
+    /// of images each of them still has: neither an image series without any
+    /// nor the series the list does not show, such as the ROIs, keep it. One
+    /// whose images could not be read, nil, does.
+    public static func study(imagesOfImageSeries: some Sequence<Int?>) -> Leftover {
+        imagesOfImageSeries.allSatisfy { $0 == 0 } ? .remove : .recount
     }
 }

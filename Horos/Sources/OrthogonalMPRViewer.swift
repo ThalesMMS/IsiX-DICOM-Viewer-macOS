@@ -236,14 +236,16 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
 
     private var toolbar: NSToolbar?
     private var isFullWindow = false
+    private var enlargedViewTool = EnlargedViewTool(cross: Int(ToolMode.tCross.rawValue), contrast: Int(ToolMode.tWL.rawValue))
     private var displayResliceAxes: Int = 0
 
     private var exportDCM: DICOMExport?
 
     private var transferFunction: NSData? // For opacity
+    let volumeEdits = OrthogonalVolumeEdits()
 
     // 4D
-    private var _curMovieIndex: Int16 = 0
+    private var _curMovieIndex: Int16 = 0 { didSet { titleFollows(time: Int(_curMovieIndex)) } }
     private var _maxMovieIndex: Int16 = 0
     private var lastTime: TimeInterval = 0
     private var lastMovieTime: TimeInterval = 0
@@ -348,22 +350,16 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
 
     @objc(Display3DPoint:)
     private dynamic func Display3DPoint(_ note: Notification!) {
-        let v = note?.object as AnyObject?
+        guard let list = viewerIvar?.pixList(), note?.object as AnyObject? === list,
+              let controller, let images = controller.originalDCMPixList(),
+              let info = note?.userInfo, let x = info["x"], let y = info["y"], let z = info["z"] else { return }
 
-        if v === viewerIvar?.pixList() {
-            var view = controller?.originalView()
-
-            let userInfo = note?.userInfo as NSDictionary?
-            let x = intValueOf(userInfo?.value(forKey: "x"))
-            let y = intValueOf(userInfo?.value(forKey: "y"))
-            view?.setCrossPosition(Float(Double(x) + 0.5), Float(Double(y) + 0.5))
-
-            view = controller?.xReslicedView()
-
-            let z = intValueOf(userInfo?.value(forKey: "z"))
-            let count = controller?.originalDCMPixList()?.count ?? 0
-            view?.setCrossPosition(Float(Double(view?.crossPositionX() ?? 0) + 0.5), Float(Double(count - 1 - Int(z)) + 0.5))
-        }
+        // Both views take pixel centres. Only the row changes with the stack order.
+        let column = Float(intValueOf(x)) + 0.5
+        let row = OrthogonalThickSlab.row(index: Int(intValueOf(z)), count: images.count,
+                                          ascending: controller.sign() > 0)
+        controller.originalView()?.setCrossPosition(column, Float(intValueOf(y)) + 0.5)
+        controller.xReslicedView()?.setCrossPosition(column, Float(row) + 0.5)
     }
 
     @objc(CloseViewerNotification:)
@@ -372,8 +368,13 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
         let v = note?.object as AnyObject?
 
         if v === viewerIvar {
-            self.window?.performClose(self)
-            return
+            // The images point into the volume the viewer is about to free: a view that outlives it must not read it.
+            if let volume = viewerIvar?.horos_volumeData(at: Int(_curMovieIndex)) as? NSData {
+                for case let image as DCMPix in controller?.originalDCMPixList() ?? [] { image.noteReleased(volume: volume) }
+            }
+            // -performClose: is refused by a window with a sheet: it is ended as cancelled, and the window closes.
+            for sheet in self.window?.sheets.reversed() ?? [] { sheet.orderOutAndEndSheet(returnCode: .cancel) }
+            self.window?.close()
         }
     }
 
@@ -416,6 +417,7 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
         NotificationCenter.default.addObserver(self, selector: #selector(CloseViewerNotification(_:)), name: NSNotification.Name.OsirixCloseViewer, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(Display3DPoint(_:)), name: NSNotification.Name.OsirixDisplay3dPoint, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(dcmExportTextFieldDidChange(_:)), name: NSControl.textDidChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(volumeDataChanged(_:)), name: NSNotification.Name.OsirixUpdateVolumeData, object: nil)
 
         splitView?.delegate = self
 
@@ -504,29 +506,12 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
         return viewerIvar
     }
 
-    public override dynamic func add(toUndoQueue what: String!) {
-        viewerIvar?.add(toUndoQueue: what)
-    }
+    /// The edits of the three views, and their undo, whichever keeps the ROIs: this window or the 2D viewer.
+    public override dynamic func add(toUndoQueue what: String!) { controller?.roiUndo.record(what) }
 
-    @IBAction public override dynamic func redo(_ sender: Any!) {
-        viewerIvar?.redo(sender)
+    @IBAction public override dynamic func redo(_ sender: Any!) { controller?.roiUndo.step(.redo, sender) }
 
-        controller?.originalView()?.setIndex(controller?.originalView()?.curImage ?? 0)
-        controller?.originalView()?.needsDisplay = true
-        controller?.loadROIonReslicedViews(cLong(Double(controller?.originalView()?.crossPositionX() ?? 0)), cLong(Double(controller?.originalView()?.crossPositionY() ?? 0)))
-        controller?.xReslicedView()?.needsDisplay = true
-        controller?.yReslicedView()?.needsDisplay = true
-    }
-
-    @IBAction public override dynamic func undo(_ sender: Any!) {
-        viewerIvar?.undo(sender)
-
-        controller?.originalView()?.setIndex(controller?.originalView()?.curImage ?? 0)
-        controller?.originalView()?.needsDisplay = true
-        controller?.loadROIonReslicedViews(cLong(Double(controller?.originalView()?.crossPositionX() ?? 0)), cLong(Double(controller?.originalView()?.crossPositionY() ?? 0)))
-        controller?.xReslicedView()?.needsDisplay = true
-        controller?.yReslicedView()?.needsDisplay = true
-    }
+    @IBAction public override dynamic func undo(_ sender: Any!) { controller?.roiUndo.step(.undo, sender) }
 
     public override dynamic func applyCLUTString(_ str: String!) {
         controller?.applyCLUTString(str)
@@ -771,6 +756,7 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
     }
 
     public override dynamic func windowDidBecomeKey(_ aNotification: Notification) {
+        super.windowDidBecomeKey(aNotification)
         NotificationCenter.default.post(name: NSNotification.Name.OsirixUpdateCLUTMenu, object: curCLUTMenuIvar, userInfo: nil)
         NotificationCenter.default.post(name: NSNotification.Name.OsirixUpdateWLWWMenu, object: curWLWWMenuIvar, userInfo: nil)
         //[[NSNotificationCenter defaultCenter] postNotificationName: OsirixUpdateConvolutionMenuNotification object: curConvMenu userInfo: nil];
@@ -841,14 +827,12 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
             if displayResliceAxes != 0 { controller?.displayResliceAxes(displayResliceAxes) }
             splitView?.needsDisplay = true
             controller?.restoreScaleValue()
-            // if current tool is wlww, then set current tool to cross tool
-            self.setCurrentTool(.tCross)
+            if let tool = enlargedViewTool.returning(with: Int(controller?.currentTool() ?? 0)) { useTool(tag: tool) }
         } else {
             controller?.saveViewsFrame()
             controller?.saveScaleValue()
             controller?.displayResliceAxes(0)
-            // if current tool is cross tool, then set current tool to wlww
-            self.setCurrentTool(.tWL)
+            if let tool = enlargedViewTool.enlarging(with: Int(controller?.currentTool() ?? 0)) { useTool(tag: tool) }
 
             let splitViewSize = splitView?.frame.size ?? NSZeroSize
 
@@ -939,6 +923,7 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
 
     /// The former #ifdef EXPORTTOOLBARITEM branch, compiled out, is not translated.
     public override dynamic func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if TextEditingMenuKeys.takeKey(of: item) { return false }
         var valid = false
         if item.action == #selector(togglePatientCrosshair(_:)) {
             item.state = PatientCrosshairController.shared.isVisible ? .on : .off
@@ -947,7 +932,6 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
         if item.action == #selector(clearPatientCrosshair(_:)) {
             return PatientCrosshairController.shared.currentPoint != nil
         }
-
         if item.action == #selector(changeTool(_:)) {
             valid = true
             if item.tag == Int(controller?.currentTool() ?? 0) { item.state = .on }
@@ -1325,26 +1309,9 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
                 return
             }
 
-            let im = self.keyView()?.nsimage(false)
-
-            //[[im TIFFRepresentation] writeToFile:[panel filename] atomically:NO];
-
-            let representations: [NSImageRep]?
-            let bitmapData: Data?
-
-            representations = im?.representations
-
-            bitmapData = NSBitmapImageRep.representationOfImageReps(in: representations ?? [], using: .jpeg, properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))])
-
-            if let path = panel.url?.path {
-                (bitmapData as NSData?)?.write(toFile: path, atomically: true)
-            }
-
-            if self.preferenceStore[ReconstructionPreferences.opensViewer] {
-                if let url = panel.url {
-                    NSWorkspace.shared.open(url)
-                }
-            }
+            guard let url = panel.url else { return }
+            PictureFileExport.save(self.keyView()?.nsimage(false), as: .jpeg, to: url,
+                                   opensFile: self.preferenceStore[ReconstructionPreferences.opensViewer])
         }
     }
 
@@ -1382,7 +1349,7 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
     /// Captures the key view, or all the views of the window, and writes the
     /// image with `exportDCM`: the path of the file, nil when none was written.
     private func writeDICOMFile(_ screenCapture: Bool) -> String? {
-        let curPix = self.keyView()?.curDCM
+        let sampleScale = CaptureSampleScale(source: controller?.firtsDCMPixInOriginalDCMPixList())
 
         var width = 0, height = 0, spp = 0, bpp = 0
         var cwl: Float = 0, cww: Float = 0
@@ -1452,7 +1419,7 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
                                                         origin: &imOrigin,
                                                         spacing: &imSpacing,
                                                         offset: &offset,
-                                                        isSigned: &isSigned)
+                                                        isSigned: &isSigned, sampleScale: sampleScale)
         }
 
         if let data = data {
@@ -1463,24 +1430,19 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
 
             self.keyView()?.getWLWW(&cwl, &cww)
 
-            if viewerIvar?.modality() == "PT" {
-                let slope = (viewerIvar?.imageView()?.curDCM?.appliedFactorPET2SUV() ?? 0) * (viewerIvar?.imageView()?.curDCM?.slope ?? 0)
-                exportDCM?.setSlope(slope)
-            }
-            exportDCM?.setDefaultWWWL(cLong(Double(cww)), cLong(Double(cwl)))
+            exportDCM?.setSlope(sampleScale.slope)
+            exportDCM?.valuesAreSUV = sampleScale.valuesAreSUV; exportDCM?.setUnit(of: [self.keyView()?.curDCM])
+            exportDCM?.setDefaultWindow(width: cww, level: cwl)
             exportDCM?.clearGeometry() // the exporter is kept: the views side by side carry nothing of an earlier view
             exportDCM?.setPixelSpacing(imSpacing[0], imSpacing[1])
 
             if self.preferenceStore[ReconstructionPreferences.exportIncludesAllViews] == false {
-                exportDCM?.setSliceThickness(curPix?.sliceThickness ?? 0)
-                exportDCM?.setSlicePosition(Float(curPix?.sliceLocation ?? 0))
+                // A slab lies midway between its ends: the image shown is its first row, or one of its images.
+                let plane = SyncedSlab.place(&imOrigin, of: self.keyView())
+                exportDCM?.setSliceThickness(plane.thickness)
+                exportDCM?.setSlicePosition(plane.location)
 
                 self.keyView()?.orientationCorrected(toView: &o)
-
-                //		if( screenCapture)
-                //			[[self keyView] orientationCorrectedToView: o];	// <- Because we do screen capture !!!!! We need to apply the rotation of the image
-                //		else
-                //			[curPix orientation: o];
 
                 exportDCM?.setOrientation(&o)
 
@@ -1627,6 +1589,7 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
 
     @objc(exportDICOMFile:)
     public dynamic func exportDICOMFile(_ sender: Any!) {
+        guard reconstructionSource?.allowsVolumeOperation() != false else { return }
         guard let dcmExportWindow = dcmExportWindow else {
             HorosAlertPanel.runCritical(title: NSLocalizedString("Error", comment: ""), message: NSLocalizedString("DICOM Files Export not supported", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
             return
@@ -2455,7 +2418,12 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
 
     @IBAction @objc(roiDeleteAll:)
     public dynamic func roiDeleteAll(_ sender: Any!) {
-        viewerIvar?.roiDeleteAll(sender)
+        controller?.roiUndo.recording {
+            // Not those of a 2D viewer whose ROIs are not shown here.
+            if controller?.hasOwnROIs == true { controller?.deleteOwnROIs() } else { viewerIvar?.roiDeleteAll(sender) }
+            controller?.xReslicedView()?.deletePlaneROIs()
+            controller?.yReslicedView()?.deletePlaneROIs()
+        }
         controller?.originalView()?.needsDisplay = true
         controller?.loadROIonReslicedViews(cLong(Double(controller?.originalView()?.crossPositionX() ?? 0)), cLong(Double(controller?.originalView()?.crossPositionY() ?? 0)))
         controller?.xReslicedView()?.needsDisplay = true
@@ -2476,13 +2444,9 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
 
             movieTextSlide?.stringValue = String(format: NSLocalizedString("%0.0f im/s", comment: "im/s = images per second"), Double(movieRateSlider?.floatValue ?? 0))
         } else {
-            movieTimer = Timer.scheduledTimer(timeInterval: 0, target: self, selector: #selector(performMovieAnimation(_:)), userInfo: nil, repeats: true)
-            if let movieTimer = movieTimer {
-                RunLoop.current.add(movieTimer, forMode: .modalPanel)
-                RunLoop.current.add(movieTimer, forMode: .eventTracking)
-            }
-
-            lastMovieTime = Date.timeIntervalSinceReferenceDate
+            movieTimer = CinePlayback.playbackTimer(rate: movieRateSlider?.floatValue ?? 0, target: self,
+                                                     selector: #selector(performMovieAnimation(_:)))
+            lastMovieTime = ProcessInfo.processInfo.systemUptime
 
             moviePlayStop?.title = NSLocalizedString("Stop", comment: "")
         }
@@ -2490,27 +2454,17 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
 
     @objc(performMovieAnimation:)
     private dynamic func performMovieAnimation(_ sender: Any!) {
-        let thisTime = Date.timeIntervalSinceReferenceDate
-        var val: Int16
+        guard let timer = sender as? Timer, timer === movieTimer, timer.isValid else { return }
+        lastMovieTime = ProcessInfo.processInfo.systemUptime
+        var val = _curMovieIndex
+        val += 1
 
-        //	if( [self isEverythingLoaded] == NO) return;
+        if val < 0 { val = 0 }
+        if val >= _maxMovieIndex { val = 0 }
 
-        //	if( loadingPercentage < 0.5) return;
+        _curMovieIndex = val
 
-        if thisTime - lastMovieTime > 1.0 / Double(movieRateSlider?.floatValue ?? 0) {
-            val = _curMovieIndex
-            val += 1
-
-            if val < 0 { val = 0 }
-            if val >= _maxMovieIndex { val = 0 }
-
-            _curMovieIndex = val
-
-            self.setMovieIndex(val)
-            //		[self propagateSettings];
-
-            lastMovieTime = thisTime
-        }
+        self.setMovieIndex(val)
     }
 
     @objc(curMovieIndex)
@@ -2518,6 +2472,15 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
 
     @objc(maxMovieIndex)
     public dynamic func maxMovieIndex() -> Int16 { return _maxMovieIndex }
+
+    /// Whoever opened the window gave it the lists of the movie frame `time`:
+    /// the control, Play and the patient crosshair start from that frame. The
+    /// initializer, which plugins also call, has no way to know it.
+    func opened(onMovieFrame time: Int) {
+        guard time >= 0, time < Int(_maxMovieIndex) else { return }
+        _curMovieIndex = Int16(time)
+        moviePosSlider?.intValue = Int32(time)
+    }
 
     @objc(setMovieIndex:)
     public dynamic func setMovieIndex(_ i: Int16) {
@@ -2530,15 +2493,7 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
 
         moviePosSlider?.intValue = Int32(_curMovieIndex)
 
-        controller?.reslicer()?.setOriginalDCMPixList(viewerIvar?.pixList(Int(i)))
-        controller?.reslicer()?.useYcache = false
-        controller?.originalView()?.setPixels(viewerIvar?.pixList(Int(i)), files: viewerIvar?.fileList(Int(i)), rois: viewerIvar?.roiList(Int(i)), firstImage: 0, level: CChar(UInt8(ascii: "i")), reset: false)
-
-        controller?.setFusion()
-
-        //	[self setWindowTitle: self];
-
-        //	if( wasDataFlipped) [self flipDataSeries: self];
+        controller?.showTime(pixList: viewerIvar?.pixList(Int(i)), files: viewerIvar?.fileList(Int(i)), rois: viewerIvar?.roiList(Int(i)))
 
         controller?.originalView()?.setIndex(Int(truncatingIfNeeded: index))
         //[[controller originalView] sendSyncMessage: 0];
@@ -2549,6 +2504,8 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
 
     @objc(movieRateSliderAction:)
     public dynamic func movieRateSliderAction(_ sender: Any!) {
+        movieTimer = CinePlayback.updateRate(movieRateSlider?.floatValue ?? 0, timer: movieTimer,
+                                             target: self, selector: #selector(performMovieAnimation(_:)))
         movieTextSlide?.stringValue = String(format: NSLocalizedString("%0.0f im/s", comment: "im/s = images per second"), Double(movieRateSlider?.floatValue ?? 0))
     }
 
@@ -2631,9 +2588,16 @@ public final class OrthogonalMPRViewer: Window3DController, NSSplitViewDelegate,
     public dynamic func setCurrentTool(_ currentTool: ToolMode) {
         if currentTool.rawValue >= 0 {
             if currentTool == .tCross { PatientCrosshairController.shared.setVisible(true) }
-            controller?.setCurrentTool(currentTool)
-            toolsMatrix?.selectCell(withTag: Int(currentTool.rawValue))
+            useTool(tag: Int(currentTool.rawValue))
         }
+    }
+
+    /// The tool of the views and of the palette. The patient crosshair, which
+    /// the user shows by choosing the cross, stays as it is.
+    private func useTool(tag: Int) {
+        guard let tool = ToolMode(rawValue: Int16(truncatingIfNeeded: tag)) else { return }
+        controller?.setCurrentTool(tool)
+        toolsMatrix?.selectCell(withTag: tag)
     }
 
     @objc(bringToFrontROI:)

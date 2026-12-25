@@ -11,6 +11,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import IsiXHTTPServer
 
 /// Which archive the Web Portal hands a client, and how it labels it.
 ///
@@ -109,5 +110,61 @@ public final class WebPortalArchiveFormat: NSObject, Sendable {
         let scalars = folded.unicodeScalars.map { $0.isASCII && $0.value >= 0x20 && $0 != "\"" ? Character($0) : "_" }
         let ascii = String(scalars)
         return ascii.isEmpty ? "IsiX DICOM Viewer.\(pathExtension)" : ascii
+    }
+}
+
+/// An archive for an account whose archives are encrypted.
+///
+/// The password of the account cannot open it: the portal keeps no password,
+/// and what it has in its place is the same for every account. The first
+/// request for the archive answers a page instead, with a password made for
+/// this download and a link that asks for the file. The page stays open while
+/// the browser saves the file, and works for the links of every page, those of
+/// the user's own pages too.
+enum WebPortalEncryptedArchive {
+    enum Answer {
+        case archive(password: String)
+        case page(String)
+    }
+
+    /// Shared by every connection: a browser may ask for the file on another one.
+    static let passwords = PortalArchivePasswords()
+    private static let codeParameter = "archiveCode"
+
+    /// What a request with these parameters gets, once the account may have the
+    /// study or series that `xid` names.
+    static func answer(to parameters: [String: Any]?, account: String, passwords: PortalArchivePasswords = passwords) -> Answer {
+        let item = parameters?["xid"] as? String ?? ""
+        if let code = parameters?[codeParameter] as? String, let password = passwords.password(for: code, item: item, account: account) {
+            return .archive(password: password)
+        }
+        // A code that is no longer good gets another password, never a file
+        // that the password on the screen does not open.
+        let offer = passwords.offer(item, to: account)
+        // To the address of this request, which names the study and the format.
+        var query = [("xid", item), (codeParameter, offer.code)]
+        if let archive = parameters?["archive"] as? String { query.append(("archive", archive)) }
+        let link = "?" + query.map { "\($0)=" + ($1.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "") }.joined(separator: "&amp;")
+        let title = NSLocalizedString("Encrypted ZIP file", comment: "web portal, page shown before an encrypted archive is downloaded")
+        return .page("""
+            <!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+            <title>\(title)</title>
+            <style>body{font:1rem system-ui;margin:10vh auto;max-width:32em;padding:1em;color-scheme:light dark}
+            code{display:block;padding:1em 0;font-size:1.4em;user-select:all}</style>
+            <main><h1>\(title)</h1>
+            <p>\(NSLocalizedString("This password opens the file. It is made for this download only: copy it before you leave this page.", comment: "web portal, page shown before an encrypted archive is downloaded"))</p>
+            <code>\(offer.password)</code>
+            <p><a href="\(link)">\(NSLocalizedString("Download", comment: "web portal, page shown before an encrypted archive is downloaded"))</a></p></main></html>
+            """)
+    }
+
+    /// The headers of the page: the password stays out of the caches, and the
+    /// address with its code is told to no other site.
+    static let pageHeaders = ["Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                              "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"]
+
+    /// Why a WADO request, which has no page to show a password in, gets no archive.
+    static var refusal: String {
+        NSLocalizedString("The ZIP files of this account are encrypted with a password that the web portal shows at each download. Download this study from its page in the web portal.", comment: "web portal, answer to a WADO request for a whole study or series")
     }
 }

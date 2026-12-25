@@ -55,7 +55,6 @@
 #import "NSString+N2.h"
 #import "HorosFileCopy.h"
 #import "DicomDatabase.h"
-#import "DicomDir.h"
 
 __attribute__((used)) NSString * const O2AlbumDragType = @"Osirix Album drag";
 __attribute__((used)) NSString * const O2PasteboardTypeDatabaseObjectXIDs = @"com.opensource.osirix.database.xids";
@@ -101,11 +100,6 @@ BOOL HorosBrowserCopyFileForPublication(NSString* source, NSString* destination,
 BOOL HorosBrowserProcessFiles(NSArray* paths, DicomDatabase* database, int mode, NSError** error)
 {
     return [database processFilesAtPaths:paths intoDirAtPath:nil mode:mode error:error];
-}
-
-BOOL HorosBrowserCreateDicomDir(NSString* path, NSError** error)
-{
-    return [DicomDir createDicomDirAtDir:path error:error];
 }
 
 int HorosBrowserReportsMode(void)

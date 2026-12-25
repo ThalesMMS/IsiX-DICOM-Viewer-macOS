@@ -83,6 +83,9 @@ import Testing
                 let plain = PlanarPresentation.colourTable(red: up.baseAddress!, green: down.baseAddress!, blue: up.baseAddress!,
                                                            alpha: down.baseAddress!, redFactor: 1, greenFactor: 1, blueFactor: 1)
                 #expect(plain[0] == 255 && plain[256 + 4] == 4 && plain[512 + 4] == 251)
+                // A picture that has its colours keeps them, under the fusion's alpha.
+                let coloured = PlanarPresentation.colouredPictureTable(alpha: down.baseAddress!, redFactor: 1, greenFactor: 1, blueFactor: 1)
+                #expect(coloured == reversed + ramp + ramp + ramp)
             }
         }
         #expect(PlanarPresentation.convertedByte(.nan) == 0 && PlanarPresentation.convertedByte(-3) == 253)

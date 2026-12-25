@@ -71,6 +71,8 @@ if swift is None:
     set_export, put_back, guard = '[self setStringID: @"export"];', '[self setStringID: str];', 'if('
 else:
     capture = block(swift, '@objc(getRawPixelsViewWidth:height:spp:bpp:screenCapture:force8bits:removeGraphical:squarePixels:allowSmartCropping:origin:spacing:offset:isSigned:)')
+    if 'sampleScale: nil)' in capture:
+        capture = block(swift, '@nonobjc func getRawPixelsViewWidth(')
     set_export, put_back, guard = 'self.stringID = "export"', 'self.stringID = formerID', 'if '
 start = capture.find(set_export)
 end = capture.find(put_back, start)

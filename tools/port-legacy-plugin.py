@@ -5,10 +5,13 @@ that builds with the porting kit IsiXLegacyBridge.
     tools/port-legacy-plugin.py --source <legacy plugin folder> --output <folder>
         [--name ModuleName] [--sdk <folder with IsiXPluginKit.framework>]
         [--arc | --mrc] [--framework Accelerate ...] [--exclude <file name> ...]
-        [--shared-kit <path of the kit, relative to the project>]
-    tools/port-legacy-plugin.py --collection <horosplugins> [--output <folder>] --report <report.json>
+        [--shared-kit <path of the kit, relative to the project>] [--replace]
+    tools/port-legacy-plugin.py --collection <horosplugins> [--output <folder>] --report <report.json> [--replace]
 
-The legacy folder is only read. The project is written to <output>/<Module>:
+The legacy folder is only read: an output that would put the project on it,
+in it or around it is refused. The project is written to <output>/<Module>,
+where nothing may exist yet; --replace replaces a project converted before,
+with whatever was changed in it by hand, once the new one is complete:
 
 - <Module>.xcodeproj and Config/<Module>.xcconfig: one bundle target,
   .isixplugin, macOS 15, arm64 and x86_64, IsiXPluginKit linked from the SDK
@@ -52,8 +55,9 @@ IsiXLegacyPortSupport.h and IsiXLegacyCalendarDate.h):
   and -descriptionWithCalendarFormat:timeZone:locale:;
 - file paths: NSFileManager's -removeFileAtPath:handler:, -copyPath:toPath:handler:,
   -movePath:toPath:handler:, -createDirectoryAtPath:attributes:,
-  -directoryContentsAtPath:, -fileAttributesAtPath:traverseLink: and
-  +[NSString stringWithContentsOfFile:] on their ...Item...:error: forms;
+  -directoryContentsAtPath: and -fileAttributesAtPath:traverseLink: on their
+  ...Item...:error: forms; +[NSString stringWithContentsOfFile:] as the kit's
+  function, which reads a file that is not Unicode as before;
 - garbage collection: the collector's calls, which do nothing without it,
   and GCC_ENABLE_OBJC_GC; NSMakeCollectable() in manual reference counting;
 - the former SDK, architectures and system: the project's settings, and in
@@ -78,10 +82,12 @@ import difflib
 import hashlib
 import importlib.util
 import json
+import os
 import plistlib
 import re
 import shutil
 import sys
+import tempfile
 import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -104,7 +110,7 @@ inv = load_inventory()
 
 # ---------------------------------------------------------------- data: Info.plist
 
-BASE_CAPABILITIES = ['viewer.read', 'viewer.write', 'roi']
+BASE_CAPABILITIES = ['viewer.read', 'viewer.write', 'viewer.unit', 'roi']
 RENAMED_KEYS = {'pluginType': 'IsiXLegacyPluginType', 'MenuTitles': 'IsiXLegacyMenuTitles'}
 # Former keys the application refuses: what each meant, when it has no equivalent.
 DROPPED_KEYS = {
@@ -123,6 +129,8 @@ WRITE_USE = re.compile(r'\b(setComment[234]?|setStateText|setReportURL|setLocked
 # Files imported into the database, and DICOM written into a study.
 IMPORT_USE = re.compile(r'\b(addFilesToDatabase|addFiles|addFilesAtPaths|addFilesAndFolderToDatabase'
                         r'|importFilesFromIncomingDir|copyFilesIntoDatabaseIfNeeded|writeDCMFile|exportDICOMFileInt)\s*:')
+# DICOM written with the modality of its source image.
+MODALITY_USE = re.compile(r'\bsetModalityAsSource\s*:')
 # The legacy notifications of the database, by constant or by name in text:
 # the kit relays them from the events of the database, which need database.read.
 DATABASE_NOTIFICATION_USE = re.compile(r'\bOsirixAddToDB(Complete)?Notification\b')
@@ -819,8 +827,11 @@ class Rewriter:
         for message in self.selector_messages('stringWithContentsOfFile:'):
             if message.receiver[0] not in ('NSString', 'NSMutableString'):
                 continue
-            part = message.parts[0]
-            grouped(message, [(part[4], part[4], ' usedEncoding:NULL error:NULL')], 'file-path')
+            kind = message.receiver[0]
+            call = self.as_call(message, 'IsiXLegacyStringWithContentsOfFile', [f'[{kind} class]', 'stringWithContentsOfFile'])
+            if kind != 'NSString':
+                call = f'(({kind} *){call})'
+            edits.append((message.start, message.end + 1, call, 'file-path', category))
         return edits
 
     # -- NSCalendarDate
@@ -1350,6 +1361,8 @@ class Plugin:
             capabilities.append('database.write')
         if IMPORT_USE.search(code):
             capabilities.append('database.import')
+        if MODALITY_USE.search(code):
+            capabilities.append('database.modality')
         if 'database.read' not in capabilities and DATABASE_NOTIFICATION_USE.search(literal):
             capabilities.append('database.read')
         if SEND_USE.search(code) or (NODES_USE.search(code) and not QUERY_USE.search(code)):
@@ -1772,14 +1785,52 @@ def shared_kit_folder(path):
     return str(Path(text).as_posix())
 
 
-def convert(source, output=None, name=None, arc=None, frameworks=(), exclude=(), sdk=None, shared_kit=None):
+class DestinationError(ValueError):
+    """The project cannot be written there without destroying something else."""
+
+
+def check_apart(folder, destination):
+    """Raise DestinationError when `destination` is the legacy `folder`, contains it or is inside it."""
+    folder, destination = Path(folder).resolve(), Path(destination).resolve()
+
+    def within(path, container):
+        # By identity, not by name: the volume may ignore case.
+        return container.exists() and any(p.exists() and os.path.samefile(p, container) for p in (path, *path.parents))
+
+    if within(destination, folder) or within(folder, destination):
+        raise DestinationError(f'the project would be written to {destination}, which overlaps the legacy folder '
+                               f'{folder}, and that folder is only read: choose an output outside it')
+
+
+def check_vacant(project, replace):
+    """Raise DestinationError when something at `project` is not to be replaced."""
+    if not os.path.lexists(project):
+        return
+    if not replace:
+        raise DestinationError(f'{project} already exists: choose another output, or replace it with --replace, '
+                               'which discards the changes made in it by hand')
+    if not (project / 'Config' / 'port.json').is_file():
+        raise DestinationError(f'{project} is not a converted project (it has no Config/port.json), so it is not '
+                               'replaced: choose another output or move it away')
+
+
+def convert(source, output=None, name=None, arc=None, frameworks=(), exclude=(), sdk=None, shared_kit=None,
+            replace=False, legacy_folder=None):
     """Convert the legacy plugin at `source`. With `output`, write the project
     to <output>/<module> and return its report with 'project' set; without it,
     only return the report. With `shared_kit`, the kit's folder relative to
-    the project, the project uses that copy of the kit instead of its own."""
+    the project, the project uses that copy of the kit instead of its own.
+    A project already there is replaced only with `replace`, and only once the
+    new one is complete. `legacy_folder` is the plugin's own folder when
+    `source` is a copy of it: the project is written apart from both."""
     kit_folder = shared_kit_folder(shared_kit) if shared_kit else KIT_FOLDER
     plugin = Plugin(source, name, arc, frameworks, exclude)
     module = plugin.module
+    if output is not None:
+        project = Path(output) / module
+        for folder in filter(None, (plugin.source, legacy_folder)):
+            check_apart(folder, project)
+        check_vacant(project, replace)
     rewrites, leftovers, texts, contents, originals = [], [], [], {}, {}
     literal_texts = []
     diff = []
@@ -1824,8 +1875,6 @@ def convert(source, output=None, name=None, arc=None, frameworks=(), exclude=(),
         except Exception:
             original_text = decode(original_info)[0]
         diff.insert(0, unified_diff(original_text, info_xml, 'Info.plist', 'Config/Info.plist'))
-    header_folders = sorted({str(Path('Sources') / Path(r).parent) for r in plugin.files
-                             if Path(r).suffix.lower() in HEADERS and not in_library(r)} | {'Sources'})
     report = {
         'format': REPORT_FORMAT,
         'plugin': plugin.source.name,
@@ -1851,9 +1900,34 @@ def convert(source, output=None, name=None, arc=None, frameworks=(), exclude=(),
     if output is None:
         return report
 
-    project = Path(output) / module
-    if project.exists():
-        shutil.rmtree(project)
+    # Built next to its place and moved there complete: a failure leaves what was there.
+    project.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f'.{module}-', dir=project.parent))
+    previous = staging / '.previous'  # no module name has a dot
+    try:
+        write_project(staging / module, plugin, report, info, contents, originals, diff, sdk, shared_kit, kit_folder)
+        if replace and project.exists():
+            os.rename(project, previous)
+        try:
+            os.rename(staging / module, project)
+        except BaseException:
+            if previous.exists():
+                os.rename(previous, project)
+            raise
+    finally:
+        if project.exists() or not previous.exists():  # never the only copy of the former project
+            shutil.rmtree(staging, ignore_errors=True)
+    report['project'] = str(project)
+    return report
+
+
+def write_project(project, plugin, report, info, contents, originals, diff, sdk, shared_kit, kit_folder):
+    """Write the converted project to the new folder `project`. `contents` are
+    the rewritten files and `originals` the same files as they were, by their
+    path in the plugin; `report` receives the compiled nibs' renamed classes."""
+    module = plugin.module
+    header_folders = sorted({str(Path('Sources') / Path(r).parent) for r in plugin.files
+                             if Path(r).suffix.lower() in HEADERS and not in_library(r)} | {'Sources'})
     (project / 'Config').mkdir(parents=True)
     sources_dir = project / 'Sources'
     for relative, path in sorted(plugin.files.items()):
@@ -1888,7 +1962,7 @@ def convert(source, output=None, name=None, arc=None, frameworks=(), exclude=(),
         (porting / 'original').mkdir(parents=True, exist_ok=True)
         shutil.copy2(plugin.info_path, porting / 'original' / 'Info.plist')
     (porting / 'rewrites.diff').write_text(''.join(diff))
-    (project / 'Config' / 'Info.plist').write_text(info_xml)
+    (project / 'Config' / 'Info.plist').write_text(plistlib.dumps(info).decode())
     prefix = ['// The prefix header of the ported plugin, written by tools/port-legacy-plugin.py:',
               '// the porting kit\'s, then the plugin\'s own.', '#include "IsiXLegacyPrefix.h"']
     if plugin.prefix:
@@ -1937,8 +2011,6 @@ def convert(source, output=None, name=None, arc=None, frameworks=(), exclude=(),
     (xcodeproj / 'project.pbxproj').write_text(
         pbxproj(module, [dict(s, path=f'Sources/{s["path"]}') for s in plugin.sources], kit_sources,
                 [dict(r, path=f'Sources/{r["path"]}') for r in plugin.resources], browse, plugin.arc, kit_folder))
-    report['project'] = str(project)
-    return report
 
 
 def summary_of(report):
@@ -1997,16 +2069,19 @@ def report_markdown(report, kit=KIT_FOLDER):
 
 # ---------------------------------------------------------------- collection
 
-def convert_collection(collection, output=None):
-    """Every plugin folder of a collection such as horosplugins: one report."""
+def convert_collection(collection, output=None, replace=False):
+    """Every plugin folder of a collection such as horosplugins: one report.
+    Nothing is converted when the output of one overlaps the collection."""
     collection = Path(collection)
     plugins = {}
-    for name, path, kind in inv.collection_entries(collection):
-        if kind == 'no-sources':
-            continue
-        target = Path(output) / re.sub(r'[^\w.-]+', '_', name) if output else None
+    entries = [(name, path, Path(output) / re.sub(r'[^\w.-]+', '_', name) if output else None)
+               for name, path, kind in inv.collection_entries(collection) if kind != 'no-sources']
+    if output:
+        for _, _, target in entries:
+            check_apart(collection, target)
+    for name, path, target in entries:
         try:
-            report = convert(path, target)
+            report = convert(path, target, replace=replace)
             report.pop('project', None)
             plugins[name] = report
         except Exception as error:
@@ -2036,6 +2111,8 @@ def main(argv=None):
     parser.add_argument('--exclude', action='append', default=[], help='a file name to leave out of the build')
     parser.add_argument('--shared-kit', metavar='RELATIVE_PATH',
                         help='use the kit at this path, relative to the project (../IsiXLegacyBridge), instead of a copy')
+    parser.add_argument('--replace', action='store_true',
+                        help='replace a project converted before, with the changes made in it by hand')
     arguments = parser.parse_args(argv)
     if arguments.shared_kit:
         if arguments.collection:
@@ -2050,19 +2127,27 @@ def main(argv=None):
             return 2
         if not arguments.report and not arguments.output:
             parser.error('--collection needs --report or --output')
-        report = convert_collection(arguments.collection, arguments.output)
+        try:
+            report = convert_collection(arguments.collection, arguments.output, arguments.replace)
+        except DestinationError as error:
+            sys.exit(str(error))
         if arguments.report:
             arguments.report.write_text(json.dumps(report, indent=1, ensure_ascii=False) + '\n')
         converted = len(report['plugins']) - len(report['errors'])
         print(f'{converted} of {len(report["plugins"])} plugins converted'
               + (f'; failed: {", ".join(report["errors"])}' if report['errors'] else ''))
+        for name in report['errors']:
+            print(f'{name}: {report["plugins"][name]["error"]}', file=sys.stderr)
         return 1 if report['errors'] else 0
     if not arguments.source.is_dir():
         parser.error(f'{arguments.source} is not a folder')
     if not arguments.output:
         parser.error('--source needs --output')
-    report = convert(arguments.source, arguments.output, arguments.name, arguments.arc, arguments.framework,
-                     arguments.exclude, arguments.sdk, arguments.shared_kit)
+    try:
+        report = convert(arguments.source, arguments.output, arguments.name, arguments.arc, arguments.framework,
+                         arguments.exclude, arguments.sdk, arguments.shared_kit, arguments.replace)
+    except DestinationError as error:
+        sys.exit(str(error))
     if arguments.report:
         arguments.report.write_text(json.dumps(report, indent=1, ensure_ascii=False) + '\n')
     print(report['project'])

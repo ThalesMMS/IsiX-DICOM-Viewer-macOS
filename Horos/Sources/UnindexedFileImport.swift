@@ -128,13 +128,24 @@ private struct UnindexedImportOutcome: Sendable {
         return paths
     }
 
+    /// The files of `searched` that wait to be deleted: those of the exams the
+    /// user deleted, which the index no longer has. Asked after the index: a
+    /// record leaves it before its file is queued. Named as the search names
+    /// them, where the links of the data folder lead.
+    private nonisolated static func filesToDelete(of searched: SearchedDatabase) -> Set<String> {
+        let database = searched.database
+        guard let folder = database.baseDirPath, let pending = DatabaseIngest.process.processGraph.deleteQueue?.pendingFiles(in: folder) else { return [] }
+        let dataFolder = database.dataDirPath(), link = IndexedDataFiles.dataFolderAsNamed(of: database)
+        return Set(pending.map { DeleteQueueRules.path($0, inDataFolder: dataFolder, linkedAs: link) })
+    }
+
     /// Searches the data folder of `searched` on `thread`, which shows its
     /// progress and whose cancelling stops it.
     private nonisolated static func searchFolders(of searched: SearchedDatabase, on thread: Thread) -> (search: UnindexedFileSearch, report: UnindexedFileReport)? {
         guard let search = definition(of: searched) else { return nil }
         thread.status = NSLocalizedString("Scanning database directory...", comment: "")
         guard let indexed = indexedPaths(of: searched, in: search) else { return nil }
-        let report = search.search(indexed: indexed, openFiles: OpenFileList.paths(under: search.dataFolder),
+        let report = search.search(indexed: indexed, waiting: filesToDelete(of: searched), openFiles: OpenFileList.paths(under: search.dataFolder),
                                    isCancelled: { thread.isCancelled },
                                    progress: { done, total in ActivityProgressCount.set(done: done, total: total, setsProgress: true, on: thread) })
         return (search, report)
@@ -153,7 +164,8 @@ private struct UnindexedImportOutcome: Sendable {
             defer { lock?.unlock() }
 
             guard let before = indexedPaths(of: searched, in: search) else { return UnindexedImportOutcome(indexed: 0, offered: files.count) }
-            let still = search.stillUnindexed(files, indexed: before, openFiles: OpenFileList.paths(under: search.dataFolder))
+            let still = search.stillUnindexed(files, indexed: before, waiting: filesToDelete(of: searched),
+                                              openFiles: OpenFileList.paths(under: search.dataFolder))
             if !still.isEmpty {
                 _ = ingest.indexOnOwnContext(still, preset: .rebuild, of: database) { _, _ in }
             }
@@ -170,6 +182,9 @@ private struct UnindexedImportOutcome: Sendable {
         let busy = report.count(.recentlyChanged) + report.count(.open)
         if busy > 0 {
             lines.append(String(format: NSLocalizedString("%ld file(s) changed in the last few minutes or open in an application were left alone.", comment: ""), busy))
+        }
+        if report.count(.waitingForDeletion) > 0 {
+            lines.append(String(format: NSLocalizedString("%ld file(s) of deleted studies, waiting to be removed from the disk, were left alone.", comment: ""), report.count(.waitingForDeletion)))
         }
         if report.count(.notDICOM) > 0 {
             lines.append(String(format: NSLocalizedString("%ld file(s) that are not DICOM were left alone.", comment: ""), report.count(.notDICOM)))

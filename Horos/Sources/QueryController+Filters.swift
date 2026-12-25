@@ -51,20 +51,24 @@ extension QueryController {
     // MARK: Dates
 
     /// The StudyDate and StudyTime filters of the date choice `tag`, from the
-    /// dates `from` and `to` of the pickers.
+    /// dates `from` and `to` of the pickers. The last hours or minutes that
+    /// began on an earlier day have a StudyDate only: one pair cannot ask for
+    /// them, and this one finds more studies, never fewer.
     @objc(getDateAndTimeQueryFilterWithTag:fromDate:toDate:date:time:)
     public nonisolated class func getDateAndTimeQueryFilter(withTag tag: Int32, fromDate from: Date?, toDate to: Date?,
                                                             date dateQueryFilter: AutoreleasingUnsafeMutablePointer<QueryFilter?>?,
                                                             time timeQueryFilter: AutoreleasingUnsafeMutablePointer<QueryFilter?>?) {
-        let (date, time) = dateAndTimeQueryFilters(tag: tag, from: from, to: to)
+        let (date, time, _) = dateAndTimeQueryFilters(tag: tag, from: from, to: to)
         dateQueryFilter?.pointee = date
         timeQueryFilter?.pointee = time
     }
 
     /// The StudyDate filter, always, and the StudyTime filter when the choice
     /// has one. A missing date reads as the reference date, as a message to
-    /// nil did.
-    nonisolated static func dateAndTimeQueryFilters(tag: Int32, from: Date?, to: Date?) -> (date: QueryFilter?, time: QueryFilter?) {
+    /// nil did. `days` are the queries to ask instead, one after the other,
+    /// when the choice is a period that began on an earlier day.
+    nonisolated static func dateAndTimeQueryFilters(tag: Int32, from: Date?, to: Date?)
+        -> (date: QueryFilter?, time: QueryFilter?, days: [QueryDateFilter.DayQuery]) {
         let reference = Date(timeIntervalSinceReferenceDate: 0)
         let criteria = QueryDateFilter.criteria(tag: tag, from: from ?? reference, to: to ?? reference,
                                                 now: Date(),
@@ -84,7 +88,7 @@ extension QueryController {
         let time = criteria.time.map {
             QueryFilter(object: $0, ofSearchType: QueryDateFilter.Match.exactMatch.rawValue, forKey: "StudyTime")
         }
-        return (date, time)
+        return (date, time, criteria.days)
     }
 
     /// Enables the date pickers that the date choice of `sender` reads.
@@ -101,7 +105,7 @@ extension QueryController {
             fromDate.isEnabled = false
             toDate.isEnabled = false
         }
-        (_dateQueryFilter, _timeQueryFilter) = QueryController.dateAndTimeQueryFilters(tag: tag, from: fromDate.dateValue, to: toDate.dateValue)
+        (_dateQueryFilter, _timeQueryFilter, _) = QueryController.dateAndTimeQueryFilters(tag: tag, from: fromDate.dateValue, to: toDate.dateValue)
     }
 
     /// The age of the birth date chosen, beside it.
@@ -184,8 +188,9 @@ extension QueryController {
         return NSMutableDictionary(dictionary: windowFilters(withDICOMNodes: includeDICOMNodes).propertyList)
     }
 
-    /// The filters of the window, with the checked nodes (or the selected
-    /// one) when `includeDICOMNodes`, and the retrieve settings of the
+    /// The filters of the window, with the checked nodes when
+    /// `includeDICOMNodes` (in the Query/Retrieve window the selected one when
+    /// none is), and the automatic query's with the retrieve settings of the
     /// preferences.
     func windowFilters(withDICOMNodes includeDICOMNodes: Bool) -> QueryWindowFilters {
         var filters = QueryWindowFilters()
@@ -194,9 +199,10 @@ extension QueryController {
             var state = QueryWindowState()
             state.sources = currentSources()
             state.selectedSourceRow = sourcesTable?.selectedRow ?? -1
-            let checked = state.checkedNodes()
-            filters.nodes = checked.nodes
-            filters.nodeAETitles = checked.aeTitles
+            let chosen = state.chosenNodes(selectedCounts: !autoQueryValue)
+            // An instance of the automatic query with no box checked, as when
+            // its node left Locations, keeps the nodes it was saved with.
+            if !autoQueryValue || !chosen.isEmpty { filters.nodeReferences = chosen }
         }
 
         filters.patientName = searchFieldName.stringValue
@@ -224,11 +230,7 @@ extension QueryController {
 
         filters.refreshSetting = Int32(truncatingIfNeeded: autoRefreshQueryResults)
 
-        for key in QueryWindowFilters.retrieveSettingKeys {
-            if let value = preferences.object(forKey: key.rawValue).flatMap(PropertyListValue.init) {
-                filters.retrieveSettings[key.rawValue] = value
-            }
-        }
+        filters.readRetrieveSettings(from: preferences, automatic: autoQueryValue)
 
         return filters
     }
@@ -246,38 +248,11 @@ extension QueryController {
     }
 
     /// Shows `filters` in the window: the nodes it names are checked, and the
-    /// first of them selected; its retrieve settings go to the preferences.
+    /// first of them selected. In the automatic query's window, the retrieve
+    /// settings go to the preferences.
     func applyFilters(_ filters: QueryWindowFilters) {
-        if let r = filters.nodes {
-            let rAE = filters.nodeAETitles ?? []
-
-            if !r.isEmpty {
-                willChangeValue(forKey: "sourcesArray")
-
-                let sources = currentSources()
-                for case let src as NSObject in sourcesArray {
-                    src.setValue(NSNumber(value: false), forKey: "activated")
-                }
-
-                var first = true
-
-                for (i, v) in r.enumerated() {
-                    let ae: String? = i < rAE.count ? rAE[i] : nil
-
-                    for (index, source) in sources.enumerated() where source.addressAndPort == v && (ae == nil || ae == source.aeTitle) {
-                        (sourcesArray[index] as? NSObject)?.setValue(NSNumber(value: true), forKey: "activated")
-
-                        if first {
-                            first = false
-                            sourcesTable?.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
-                            sourcesTable?.scrollRowToVisible(index)
-                        }
-                    }
-                }
-
-                didChangeValue(forKey: "sourcesArray")
-            }
-        }
+        let nodes = filters.nodeReferences
+        if !nodes.isEmpty { checkSources(currentWindowState().rows(for: nodes).compactMap { $0 }) }
 
         if let refresh = filters.refreshSetting {
             autoRefreshQueryResults = Int(refresh)
@@ -348,12 +323,21 @@ extension QueryController {
             }
         }
 
-        for key in QueryWindowFilters.retrieveSettingKeys {
-            if let value = filters.retrieveSettings[key.rawValue] {
-                preferences.set(value.object, forKey: key.rawValue)
-            }
-        }
+        filters.writeRetrieveSettings(to: preferences, automatic: autoQueryValue)
         captureWindowState()
+    }
+
+    /// Checks the sources at `rows` and no other, and selects the first of them.
+    func checkSources(_ rows: [Int]) {
+        willChangeValue(forKey: "sourcesArray")
+        for (index, source) in sourcesArray.enumerated() {
+            (source as? NSObject)?.setValue(NSNumber(value: rows.contains(index)), forKey: "activated")
+        }
+        if let first = rows.first {
+            sourcesTable?.selectRowIndexes(IndexSet(integer: first), byExtendingSelection: false)
+            sourcesTable?.scrollRowToVisible(first)
+        }
+        didChangeValue(forKey: "sourcesArray")
     }
 
     /// The preset of the menu item `sender`; with Shift, deletes it.

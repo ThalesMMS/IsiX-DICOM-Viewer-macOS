@@ -32,6 +32,8 @@ test checks what it reports:
   overlay drawing in the image's pixels in a graphics state of its own, both
   gone once their token is invalidated or the plugin deactivated; the same
   overlay and input on a viewer the plugin opened through the database;
+- the events of the database: a batch of images, and a study that stopped
+  arriving, told only with its capability;
 - ROIs many at a time: made all or none, named by a query, changed and
   removed together, told to the host once and drawn once; their comment,
   group, lock and hidden state; the identifier that finds a ROI again; text
@@ -52,6 +54,17 @@ test checks what it reports:
   read with what overlap left out; a host that predates the calls copies the
   images one at a time and measures nothing; each refused without the
   capability;
+- results of a task: a mask, ROIs and a derived series given with the geometry
+  of the images they were computed from are made while the images lie there,
+  whatever slice interval was measured since, and refused as stale, with
+  nothing made, once the stack was turned end for end; without the geometry
+  they are made as before, and with it refused without the capability; a
+  derived series carries the unit declared, none by default, and needs a
+  capability to declare one;
+- the network in a task: cancelling the task stops a send at its next file
+  and throws CancellationError, a send called after the cancellation sends
+  nothing, one left alone answers what it sent, and a cancelled query returns
+  while the node has not answered;
 - the same for x86_64 under Rosetta, when Rosetta is installed.
 """
 from pathlib import Path
@@ -290,6 +303,19 @@ VOLUME = {
                    'reads': 0},
 }
 
+STALE = ','.join(['staleImage'] * 3) + ' made 0 0 0'
+SOURCE = {
+    'declared': ['as read read: 4 made 0 0 0', 'as read checked: ok,ok,ok made 1 2 1',
+                 'as read short: ' + ','.join(['dimensionMismatch'] * 3) + ' made 0 0 0',
+                 'interval checked: ok,ok,ok made 1 2 1', f'reversed checked: {STALE}',
+                 'reversed unchecked: ok,ok,ok made 1 2 1', f'fewer checked: {STALE}'],
+}
+SOURCE['undeclared'] = ['as read read: 4 made 0 0 0', *(
+    f'{call}: ' + ','.join(['capabilityNotDeclared(viewer.source)'] * 3) + ' made 0 0 0'
+    for call in ['as read checked', 'as read short', 'interval checked', 'reversed checked'])]
+SOURCE['undeclared'] += ['reversed unchecked: ok,ok,ok made 1 2 1', 'fewer checked: '
+                         + ','.join(['capabilityNotDeclared(viewer.source)'] * 3) + ' made 0 0 0']
+
 
 def verify(arch, report):
     tag = f'{arch}: '
@@ -407,6 +433,11 @@ def verify(arch, report):
     # Input: only the kinds asked for, taken when the handler says so, none
     # once the token is invalidated or the plugin deactivated. Drawing: in the
     # image's pixels, in a graphics state of its own, until the token goes.
+    # The end of a study's arrival is told only to a plugin that declared
+    # database.arrival besides database.read, also when it observes everything:
+    # one built before the event existed goes on as it was.
+    check(probe.get('databaseEvents') == {'declared': 'images complete true|study 1.2', 'read': 'images complete true', 'arrival': ''},
+          tag + f'events of the database: {probe.get("databaseEvents")}')
     # Several series in one viewer: the kit refuses fewer than two series and
     # one named twice itself, the host says which one the database lacks, and
     # the series reach it in the order asked. Without viewer.read the viewer
@@ -414,7 +445,8 @@ def verify(arch, report):
     # host; a host that lacks the call answers so.
     four_d = probe['fourD']
     few = 'invalidValue("A 4D viewer needs at least two series.")'
-    refused = [few, few, 'invalidValue("Series 1.2.1 is named more than once.")']
+    refused = [few, few, 'invalidValue("Series 1.2.1 is named more than once. '
+               'The parts the database keeps of one series are named by their databaseKey.")']
     check(four_d.get('declared') == '|'.join(refused + ['notFound("series 1.2.9")', 'viewer open true']),
           tag + f'4D: {four_d.get("declared")}')
     check(four_d.get('hostOpened') == ['1.2.3 1.2.1 1.2.2'], tag + f'4D order: {four_d.get("hostOpened")}')
@@ -424,6 +456,21 @@ def verify(arch, report):
           and four_d.get('hostOpenedUndeclared') == 0, tag + f'4D undeclared: {four_d}')
     former = 'hostFailure("This application does not open several series in one viewer for plugins.")'
     check(four_d.get('formerHost') == '|'.join(refused + [former, former]), tag + f'4D on a former host: {four_d.get("formerHost")}')
+    # A derived series: a window that is NaN, infinite or beyond any value, and a
+    # geometry with a value no file can hold, never reach the host; others do.
+    derived = probe['derivedSeries']
+    window = f'invalidValue("The window of a derived series is not a finite centre and width of at most {2 ** 31 - 1}.")'
+    geometry = 'invalidValue("The geometry of image 1 has a value that is not a finite number.")'
+    # The modality of its source is kept only of a source named, in grayscale, with the capability.
+    modality = {'': ['written 1', 'invalidValue("A derived series that keeps the modality of its source names that image.")',
+                     'invalidValue("A colour image cannot keep the modality of its source.")'],
+                'Undeclared': ['capabilityNotDeclared(database.modality)'] * 3}
+    for name, answers in modality.items():
+        check(derived.get('record' + name) == '|'.join([window] * 5 + ['written 1'] + [geometry] * 3 + ['written 1'] + answers),
+              tag + f'derived series {name}: {derived.get("record" + name)}')
+        check(derived.get('written' + name) == ['window 40.5 400.0, 0 geometries', 'window none, 1 geometries']
+              + (['window none, 0 geometries, modality of 1.2.1'] if not name else []),
+              tag + f'derived series written {name}: {derived.get("written" + name)}')
     # ROI colour and opacity: a draft's reach the host and come back with the
     # ROI, an update changes them and a later one without them keeps them,
     # nil leaves the host's default, values out of 0...1 are refused by the
@@ -499,6 +546,13 @@ def verify(arch, report):
     # `viewer.volume` the kit refuses the volume calls and only the
     # segmentation read, which needs `dicom.seg`, runs.
     volume = probe['volume']
+    for key, expected in SOURCE.items():
+        found = probe['source'][key].get('lines')
+        check(found == expected, tag + f'source geometry, {key}: {found}')
+        found = probe['source'][key].get('units')
+        check(found == ("ok,ok,ok opened none|the source's|ml/100 ml/min" if key == 'declared' else
+                        'ok,capabilityNotDeclared(viewer.unit),capabilityNotDeclared(viewer.unit) opened none'),
+              tag + f'unit of a derived series, {key}: {found}')
     for key, expected in VOLUME.items():
         got = volume.get(key, {})
         check(got.get('lines') == expected['lines'], tag + f'volume, {key}: {got.get("lines")}')
@@ -523,6 +577,12 @@ def verify(arch, report):
     # together, is the plugin's as one the context gave it: an overlay is
     # added to it and drawn, with the redraw that shows it, its clicks reach
     # the input handler, and the overlay goes with its token.
+    network = probe['network']
+    check(network.get('record') == 'early: cancelled|half-way: cancelled|query: cancelled|whole: sent 5 failed 0',
+          tag + f'network calls of tasks: {network}')
+    check(network.get('early') == 0, tag + f'a send called after the cancellation sent {network.get("early")} files')
+    check(network.get('filesAfterCancel') in (0, 1), tag + f'{network.get("filesAfterCancel")} files went after the send was cancelled')
+    check(network.get('queryAnswered') == 0, tag + 'a cancelled query waited for the node')
     opened_viewer = probe['openedViewer']
     check(opened_viewer.get('record') == 'one series: overlay|two series: overlay|input '
           'drawn one series,two series seen one series,two series', tag + f'opened viewer: {opened_viewer.get("record")}')
@@ -532,7 +592,7 @@ def verify(arch, report):
 
     refused = report['refused']
     other_architecture = ('architectureMismatch(found: ["x86_64"], required: "arm64")'
-                          if arch == 'arm64' else 'nativeCodeUnderRosetta(found: ["arm64"])')
+                          if arch == 'arm64' else 'nativeCodeUnderRosetta(found: ["arm64"], hostHasArm64: false)')
     expected_refusals = {
         'NoVersion.isixplugin': ['missingAPIVersion'],
         'ZeroVersion.isixplugin': ['unsupportedAPIVersion(0)'],

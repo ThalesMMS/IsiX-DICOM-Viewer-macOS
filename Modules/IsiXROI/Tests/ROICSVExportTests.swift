@@ -33,26 +33,101 @@ import Testing
     ]
 
     @Test func roiFile() {
-        let text = Export.csv(Export.roiRows(Self.entries))
-        let expected = "ROI,Series,Series Instance UID,Image,Instance Number,Type,Name,Area,Length,Unit,Mean,SD,Min,Max,Ratio,Numerator ROI,Denominator ROI\r\n"
-            + "1,\"Abdomen, portal\",1.2.3.4,3,12,Oval,\"liver \"\"left\"\"\",12.3457,,cm,52.250,3.500,-10.000,120.000,,,\r\n"
-            + "2,\"Abdomen, portal\",1.2.3.4,1,,Length,span,,42.0000,px,,,,,,,\r\n"
-            + "3,\"Abdomen, portal\",1.2.3.4,2,5,Text,\"line one\nline two, more\",,,cm,,,,,,,\r\n"
+        var entries = Self.entries
+        entries[0].scaleSource = "DICOM calibrated"
+        entries[1].scaleSource = "Pixels"
+        entries[1].timePoint = 3
+        let text = Export.csv(Export.roiRows(entries))
+        let expected = "ROI,Series,Series Instance UID,Image,Instance Number,Type,Name,Area,Length,Unit,Mean,SD,Min,Max,Ratio,Numerator ROI,Denominator ROI,Scale Source,Angle (°),Time Point\r\n"
+            + "1,\"Abdomen, portal\",1.2.3.4,3,12,Oval,\"liver \"\"left\"\"\",12.3457,,cm,52.250,3.500,-10.000,120.000,,,,DICOM calibrated,,1\r\n"
+            + "2,\"Abdomen, portal\",1.2.3.4,1,,Length,span,,42.0000,px,,,,,,,,Pixels,,3\r\n"
+            + "3,\"Abdomen, portal\",1.2.3.4,2,5,Text,\"line one\nline two, more\",,,cm,,,,,,,,,,1\r\n"
         #expect(text == expected)
     }
 
     @Test func pointFile() {
-        let text = Export.csv(Export.pointRows(Self.entries))
-        let expected = "ROI,Image,Name,Point,X (px),Y (px),Patient X (mm),Patient Y (mm),Patient Z (mm)\r\n"
-            + "1,3,\"liver \"\"left\"\"\",1,10.500,20.250,-100.125,50.000,3.000\r\n"
-            + "2,1,span,1,0.000,0.000,,,\r\n"
+        var entries = Self.entries
+        entries[1].timePoint = 3
+        let text = Export.csv(Export.pointRows(entries))
+        let expected = "ROI,Image,Name,Point,X (px),Y (px),Patient X (mm),Patient Y (mm),Patient Z (mm),Time Point\r\n"
+            + "1,3,\"liver \"\"left\"\"\",1,10.500,20.250,-100.125,50.000,3.000,1\r\n"
+            + "2,1,span,1,0.000,0.000,,,,3\r\n"
             // A patient point without three coordinates is not written.
-            + "2,1,span,2,42.000,0.000,,,\r\n"
+            + "2,1,span,2,42.000,0.000,,,,3\r\n"
         #expect(text == expected)
     }
 
+    @Test func quantitativeRowsIncludeCoverageAndPreservePrecision() {
+        var entries = Self.entries
+        var measurement = Export.Statistics(mean: 1, deviation: 0, minimum: 1, maximum: Double(1).nextUp)
+        measurement.mapping = .init(quantity: "Length", unit: "mm", count: 2, requested: 3, ambiguous: false)
+        entries[0].statistics = measurement
+        let rows = Export.roiRows(entries)
+        #expect(rows[1][13] == "1.0000000000000002")
+        #expect(Array(rows[1].suffix(5)) == ["Length", "mm", "2", "3", ""])
+        #expect(rows.allSatisfy { $0.count == rows[0].count })
+        measurement = Export.Statistics(mean: .nan, deviation: .nan, minimum: .nan, maximum: .nan)
+        measurement.mapping = .init(quantity: "", unit: "", count: 0, requested: 3, ambiguous: true)
+        entries[0].statistics = measurement
+        let row = Export.roiRows(entries)[1]
+        #expect(row[10...13].allSatisfy { $0.isEmpty })
+        #expect(row.last == "Ambiguous")
+    }
+
+    @Test func statisticsOfAMapOfSmallValuesKeepTheirDigits() {
+        func row(_ mean: Double, _ deviation: Double, _ minimum: Double, _ maximum: Double) -> [String] {
+            var entries = Self.entries
+            entries[0].statistics = .init(mean: mean, deviation: deviation, minimum: minimum, maximum: maximum)
+            return Array(Export.roiRows(entries)[1][10...13])
+        }
+        // An ADC map in mm²/s, as the Floats of its image give the values: two tissues read apart.
+        #expect(row(Double(Float(0.00062)), Double(Float(0.0000412)), Double(Float(0.0004)), Double(Float(0.0009))) == ["0.0006200", "0.0000412", "0.0004000", "0.0009000"])
+        #expect(row(0.00149, 0.0001, 0.0011, 0.002) == ["0.001490", "0.000100", "0.001100", "0.002000"])
+        #expect(row(-0.00062, 0, -0.002, 0.0001) == ["-0.000620", "0.000000", "-0.002000", "0.000100"])
+        // CT, MR and PET are written as they were, a mean near zero among them.
+        #expect(row(45, 12.5, -10, 80) == ["45.000", "12.500", "-10.000", "80.000"])
+        #expect(row(3.215, 0.4, 1.1, 5.25) == ["3.215", "0.400", "1.100", "5.250"])
+        #expect(row(0.02, 8, -30, 30) == ["0.020", "8.000", "-30.000", "30.000"])
+        #expect(row(0, 0, 0, 0) == ["0.000", "0.000", "0.000", "0.000"])
+    }
+
+    @Test func theScaleOfTheValuesGivesTheDecimals() {
+        #expect(MeasuredValueFormat.decimals(minimum: 0, maximum: 0.1) == nil)
+        #expect(MeasuredValueFormat.decimals(minimum: -30, maximum: 0.02) == nil)
+        #expect(MeasuredValueFormat.decimals(minimum: 0, maximum: 0) == nil)
+        #expect(MeasuredValueFormat.decimals(minimum: .nan, maximum: .nan) == nil)
+        #expect(MeasuredValueFormat.decimals(minimum: 0, maximum: 0.0999) == 5)
+        #expect(MeasuredValueFormat.decimals(minimum: 0.0004, maximum: 0.002) == 6)
+        // The formats of the label, as the catalogs have them, by position or not.
+        for (usual, small) in [("Mean: %0.3f%@", "Mean: %0.6f%@"), ("Sum: %0.0f%@", "Sum: %0.6f%@"), ("Wert: %1$.3f%2$@", "Wert: %1$.6f%2$@"), ("%@\t%.3f\t%.3f", "%@\t%.6f\t%.6f")] {
+            #expect(MeasuredValueFormat.format(usual, decimals: 6) == small)
+            #expect(MeasuredValueFormat.format(usual, decimals: nil) == usual)
+        }
+    }
+
+    @Test func anglesHaveAColumnOfTheirOwn() {
+        func row(_ code: Int, angle: Double?) -> [String] {
+            var entry = Export.Entry(seriesDescription: "Spine", seriesInstanceUID: "1.2.3.4", image: 1, instanceNumber: 1, typeCode: code, name: "a",
+                                     area: nil, length: nil, unit: .centimetre, statistics: nil, points: [])
+            entry.scaleSource = "Detector"
+            entry.angle = angle
+            return Export.roiRows([entry])[1]
+        }
+        let area = Export.roiHeader.firstIndex(of: "Area")!, mean = Export.roiHeader.firstIndex(of: "Mean")!
+        for code in [Export.TypeCode.angle, Export.TypeCode.dynamicAngle] {
+            let fields = row(code, angle: 26.5651)
+            #expect(fields.suffix(3) == ["Detector", "26.565", "1"] && fields.count == Export.roiHeader.count)
+            #expect(fields[area] == "" && fields[mean...mean + 3].allSatisfy(\.isEmpty))
+        }
+        let column = Export.roiHeader.firstIndex(of: "Angle (°)")!
+        #expect(row(Export.TypeCode.axis, angle: nil)[column] == "")
+        #expect(row(Export.TypeCode.angle, angle: .nan)[column] == "")
+        #expect(Export.roiHeader.suffix(3) == ["Scale Source", "Angle (°)", "Time Point"])
+        #expect(Export.pointHeader.last == "Time Point")
+    }
+
     @Test func headersAreFixed() {
-        #expect(Export.csv([Export.roiHeader]) == "ROI,Series,Series Instance UID,Image,Instance Number,Type,Name,Area,Length,Unit,Mean,SD,Min,Max,Ratio,Numerator ROI,Denominator ROI\r\n")
+        #expect(Export.csv([Export.roiHeader]) == "ROI,Series,Series Instance UID,Image,Instance Number,Type,Name,Area,Length,Unit,Mean,SD,Min,Max,Ratio,Numerator ROI,Denominator ROI,Scale Source,Angle (°),Time Point\r\n")
         #expect(Export.roiRows([]) == [Export.roiHeader])
         #expect(Export.pointRows([]) == [Export.pointHeader])
     }
@@ -93,9 +168,15 @@ import Testing
         #expect(Export.hasLength(typeCode: Export.TypeCode.length) && !Export.hasArea(typeCode: Export.TypeCode.length))
         #expect(!Export.hasStatistics(typeCode: Export.TypeCode.length))
         #expect(Export.hasStatistics(typeCode: Export.TypeCode.tagt) && !Export.hasArea(typeCode: Export.TypeCode.tagt))
-        for code in [Export.TypeCode.text, Export.TypeCode.arrow, Export.TypeCode.angle, Export.TypeCode.point] {
+        for code in [Export.TypeCode.text, Export.TypeCode.arrow, Export.TypeCode.angle, Export.TypeCode.point,
+                     Export.TypeCode.axis, Export.TypeCode.dynamicAngle] {
             #expect(!Export.hasArea(typeCode: code) && !Export.hasLength(typeCode: code) && !Export.hasStatistics(typeCode: code))
         }
+        // Two lines are drawn with the scale of the image, but enclose nothing.
+        for code in [Export.TypeCode.axis, Export.TypeCode.dynamicAngle, Export.TypeCode.length, Export.TypeCode.oval] {
+            #expect(Export.hasScale(typeCode: code))
+        }
+        #expect(!Export.hasScale(typeCode: Export.TypeCode.angle) && !Export.hasScale(typeCode: Export.TypeCode.text))
         #expect(Export.typeName(Export.TypeCode.closedPolygon) == "Closed Polygon")
         #expect(Export.typeName(Export.TypeCode.brush) == "Brush")
         // The two-line ROI of type 27 is the Cobb's Angle tool.

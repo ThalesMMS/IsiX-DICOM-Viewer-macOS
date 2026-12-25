@@ -209,7 +209,7 @@ check('succeeded' in guard and 'client.retrieveFallbackTransferSyntax' in guard 
 check('if let cut = session.queue.firstCut' in retrieve and '$0.interrupted.first?.failure' in queue
       and 'state.interrupted.append(again)' in queue,
       'a cut is a request kept to be resumed, not an error that stops the retrieve')
-check('(whole || fallbackOnly || !asked.contains(uid))' in retrieve[second:], 'that pass asks again for what was asked before the cut')
+check('(whole || fallbackOnly || askedWhole[seriesUID] == true || !asked.contains(uid))' in retrieve[second:], 'that pass asks again for what was asked before the cut')
 check('fallback: fallbackOnly))' in queue and 'fallbackOnly: request.fallback, handler: handler)' in queue
       and 'queue.perform(request, with: client, stagingDirectory: staging, handler: handler)' in session,
       'its requests ask the client for the fallback syntax alone')

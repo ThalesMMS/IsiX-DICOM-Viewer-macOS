@@ -46,7 +46,7 @@ extension SecondaryCaptureExport {
         let corrected = usesDetector && factor != 1 && source.hasImagePosition != true
         let original = corrected ? detector / factor : (pixel ?? detector)
         var ratio = detector / original
-        if image.transform.quarterTurns % 2 != 0 { ratio = SIMD2(ratio.y, ratio.x) }
+        if image.transform.swapsAxes { ratio = SIMD2(ratio.y, ratio.x) }
         func string(_ v: SIMD2<Double>) -> String {
             String(format: "%.9g\\%.9g", v.x, v.y)
         }

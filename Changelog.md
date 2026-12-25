@@ -7,9 +7,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+### WADO of the web portal
+
+- **Only accept WADO request from identified user**, on by default, now does what it says. A request without a session of the portal, or without the token of one, gets status 401, even when it names the study, the series and the image; an account gets only the studies it sees in the portal. The manifest of the Java viewer and the `.dcmURLs` files carry the token of the session they were made in, and stop working when it ends. A viewer that asks for images by their three UIDs alone, another IsiX that retrieves from this one by WADO included, needs that option off, or the WADO-only server, which is unchanged.
+- `frameNumber` counts the frames of an object from 1, as DICOM does; it counted from 0. 0 still answers the first frame, and a number the object does not have answers 404.
+- An image whose file is missing or cannot be read answers 404. It answered 200 with a grey gradient, or a black picture, in its place.
+
+### Dates of birth on days without a midnight
+
+- Where daylight saving time began at midnight (Brazil from 1985 to 2018, Italy mostly from 1966 to 1979, and Chile, Cuba, Lebanon, Egypt and Paraguay, among others), a patient born on that very day was imported without a date of birth and without an age, and the day was not read in query results and DICOMDIRs. It is now read. Studies already imported without a date of birth get it only when the database is rebuilt. Until then, new files of such a patient are listed under another entry, because the date is part of what identifies a patient.
+
+### Hanging protocols of PET-CT, PET-MR and SPECT-CT
+
+- A study of several modalities now takes the hanging protocol of PT, then that of NM, and then those of its other modalities in alphabetical order; a PET-CT took the one of CT, and a PET-MR the one of MR. A protocol whose name is in the study description still comes before a default, also when it is stored under CT or MR. If you changed only the default protocol of CT, PET-CT studies now open with the default of PT.
+
+### Raw data of 8 bits
+
+- **Import Raw Data** wrote the 8-bit types as signed, and the values from 128 to 255 were shown as -128 to -1. They are now unsigned. Images imported before keep the wrong sign in their files: import the raw data again.
+
+### Areas of small outlines in radiographs
+
+- The area of a small polygon or pencil outline far from the upper left corner of a large image, such as a radiograph or a mammogram, was off by some per cent, and changed when the outline was moved. It is now the same anywhere in the image. In small images, as in CT and MR, an area may differ from the one of earlier versions in its last digit.
+
 ### Radiograph measurements
 
-- DX, MG and IO images without an image position now use calibrated Pixel Spacing directly. Previous versions could apply magnification twice, understating distances, areas and print scale. Detector spacing still uses the estimated magnification factor. Manual calibration is unchanged.
+- CR, DX, MG and IO images without an image position, and all RF and XA images, now use calibrated Pixel Spacing directly. Previous versions could apply magnification twice, understating distances, areas and print scale. Detector spacing still uses the estimated magnification factor. Manual calibration is unchanged.
+
+### Calcium scoring
+
+- In CT series with overlapping slices, the calcium volume and mass counted the overlapped tissue twice, while the score did not. They now count it once: with slices of 3 mm every 1.5 mm both are half of what earlier versions gave. Do not compare them with values reported before for such series. Contiguous series keep their score, volume and mass.
+- A lesion in a series of one or two slices now has a score; it was 0. Without a slice thickness in the file, the score, the volume and the mass show a dash. The score is not normalized to slices of 3 mm.
 
 ### Plugins: three formats in 6.0
 
@@ -24,6 +51,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- The DICOM listener no longer answers the queries and retrieves (C-FIND, C-MOVE, C-GET) of any computer that reaches the Mac. A new installation answers this Mac and the active DICOM nodes listed in Locations, by address or host name; any other computer gets the DICOM status 0124H (not authorized), and the log says which address asked. **Answer queries from** in the Listener settings widens it to the local network or to any address, without a restart. Receiving studies (C-STORE) and C-ECHO stay open to any address. An installation from before this version, or one that takes over the preferences of Horos, keeps answering any address until that setting is changed, and the Listener settings say so in red. Two new installations that found each other only through Bonjour now have to list each other in Locations to query one another.
+- With **Activate C-FIND SCP support** or **Activate C-GET SCP support** off, such a request is refused with that same status instead of ending the association.
 - The application is named IsiX DICOM Viewer and has its own icon and bundle identifier, `thalesmms.isis.workstation`. On first launch it copies the preferences of an installation made as Horos, and opens that installation's database where it is.
 - Objects the application writes carry IsiX DICOM Viewer as manufacturer; a new installation takes the computer's name as its AE title, or `ISIX` when the computer has none. An AE title already saved is kept.
 - The About window describes the fork and shows its licenses; the Partners tab and the bundled Horos Cloud installer are gone. Help, support and bug report commands open this fork's page and issue tracker.

@@ -48,7 +48,10 @@ struct ActivitySendTransport: DICOMSendTransport {
                 Self.report(failure)
             }
             if thread.isCancelled { return DICOMSendTry(outcome: .cancelled, report: report) }
-            return DICOMSendTry(outcome: .failed, unsent: storeSCU.report.filesToTryAgain(of: part.files), report: report)
+            let settled = storeSCU.report.settled().map {
+                DICOMSettledFiles(failed: $0.failedCount, detail: $0.localizedDetail(limit: 5))
+            }
+            return DICOMSendTry(outcome: .failed, unsent: storeSCU.report.filesToTryAgain(of: part.files), settled: settled, report: report)
         }
     }
 
@@ -66,17 +69,31 @@ struct ActivitySendTransport: DICOMSendTransport {
             let sent = DICOMwebSendActivity.sendHoldingNotice(files: request.allFiles, patientName: request.batches.first?.patientName,
                                                               to: request.destination.propertyList, thread: thread)
             if thread.isCancelled { return DICOMSendTry(outcome: .cancelled, report: sent.notice) }
-            return DICOMSendTry(outcome: sent.failed ? .failed : .sent, unsent: sent.unsent, report: sent.notice)
+            return DICOMSendTry(outcome: sent.failed ? .failed : .sent, unsent: sent.unsent, settled: sent.settled, report: sent.notice)
         }
     }
 
+    /// One notification and one alert, like those of the last try.
+    func tell(_ settled: [DICOMSettledFiles], of request: DICOMSendRequest) async {
+        let summary = settled.lazy.filter { $0.failed > 0 }.map(\.summary).joined(separator: "\n")
+        let detail = settled.map(\.detail).joined(separator: "\n\n")
+        if request.route == .dicomweb {
+            DICOMwebSendActivity.tell(summary: summary, detail: detail)
+            return
+        }
+        PreferencesSource.process.processGraph.userNotifications.post(title: NSLocalizedString("DICOM Send", comment: ""),
+                                                                      description: summary, name: "send")
+        Self.report(StoreSendFailure(category: .store, reason: detail))
+    }
+
     /// A thread of the Activity window that counts down to the next try, with
-    /// the files it will send; its Cancel ends the send.
+    /// the files it will send; its Cancel ends the send. The tries may go on for
+    /// hours, and the Mac may sleep between them.
     func waitBeforeTry(_ number: Int, of request: DICOMSendRequest, seconds: TimeInterval) async -> Bool {
         let name = String(format: "%@ %@", NSLocalizedString("Sending...", comment: ""), request.batches.first?.patientName ?? "(null)")
         let tries = request.options.retry.mostRetries.map { $0 + 1 }
         let files = request.fileCount
-        return await ActivityThread.run(name: name) {
+        return await ActivityThread.run(name: name, keepsAwake: false) {
             let thread = Thread.current
             let end = Date(timeIntervalSinceNow: seconds)
             while !thread.isCancelled {

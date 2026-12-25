@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import CoreData
 import DiscRecording
 import DiscRecordingUI
 import IsiXContracts
@@ -65,6 +66,9 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
     private var isExtracting = false
     private var isSettingUpBurn = false
     private var windowWillClose = false
+    /// Whether the window can burn: not once it closed, with its files let go,
+    /// although AppKit lists it for as long as something still holds it.
+    var isOpen: Bool { !windowWillClose }
 
     // Pointers, as the former ivars: tools/probe-burn-size-estimate.m sets
     // `files` and `sizeField` by name.
@@ -72,6 +76,19 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
     private var anonymizedFiles: NSMutableArray?
     private var dbObjectsID: NSMutableArray?
     private var originalDbObjectsID: NSMutableArray?
+    /// The databases those objects are of.
+    private var sources: [ObjectSource] = []
+
+    /// A database the objects of the window are of, as it was when the window
+    /// opened: the browser may show another one meanwhile, a search may have
+    /// brought the rows from one that nothing else keeps open, and an update
+    /// gives the database of another computer a new index, without them.
+    private struct ObjectSource {
+        /// The context of the main thread.
+        let context: NSManagedObjectContext
+        /// The database of the burn thread, whose context keeps that index.
+        let reader: DicomDatabase
+    }
 
     // Instance variables of an older header of the former Horos and OsiriX
     // plugin SDK, each exported at its field's offset for the plugins built
@@ -96,6 +113,8 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
     @IBOutlet var passwordWindow: NSWindow!
 
     private var cdName: String?
+    /// The folder of the medium is made inside it, and named as the disc.
+    private let mediaWorkspace = ExportWorkspace.media.location()
     private var burnAnimationTimer: Timer?
     private var irisAnimationTimer: Timer?
     private var _multiplePatients = false
@@ -112,6 +131,8 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
     private var writeDMGPath: String?
     private var writeVolumePath: String?
     private var anonymizationTags: NSArray?
+    /// Whether the documents go on an anonymized medium, as the user answered.
+    private var includesDocuments = false
     private var sizeInMb: Int32 = 0
 
     private var burnAnimationIndex: Int32 = 0
@@ -163,50 +184,48 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
 
     /// Builds the disc image at `imagePathIn` from `directoryPathIn`, on the burn
     /// thread; `failure` says why when the image was not written.
-    nonisolated private static func makeDiskImage(_ imagePathIn: String?, from directoryPathIn: String?) -> (written: Bool, failure: String?) {
-        var imagePath: NSString? = imagePathIn as NSString?
-        var directoryPath: NSString? = directoryPathIn as NSString?
+    nonisolated private static func makeDiskImage(_ imagePathIn: String?, from directoryPathIn: String?, cancelled: () -> Bool = { false }) -> (written: Bool, failure: String?) {
+        guard let imagePath = imagePathIn, let source = directoryPathIn,
+              imagePath.hasPrefix("/"), source.hasPrefix("/") else {
+            return (false, CocoaError(.fileWriteInvalidFileName).localizedDescription)
+        }
+        let staged: ExportArchive
+        do { staged = try ExportArchive(destinationPath: imagePath) }
+        catch { return (false, error.localizedDescription) }
+        let temporaryImage = staged.archivePath + ".dmg"
+        #if MACAPPSTORE
+        // Creating from a folder attaches a writable disk, which the sandbox
+        // refuses. Build the filesystem in a file, then compress it offline.
+        let rawImage = staged.archivePath + ".raw.dmg"
+        let commands = [
+            ["makehybrid", "-o", rawImage, source, "-hfs"],
+            ["convert", rawImage, "-format", "UDZO", "-o", temporaryImage],
+        ]
+        #else
+        let commands = [["create", temporaryImage, "-srcfolder", source]]
+        #endif
 
-        if let imagePath = imagePath {
-            try? FileManager.default.removeItem(atPath: imagePath as String)
+        for arguments in commands {
+            guard !cancelled() else { return (false, CocoaError(.userCancelled).localizedDescription) }
+            let makeImageTask = Process()
+            makeImageTask.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            makeImageTask.arguments = arguments
+            var taskError: NSError?
+            if HorosRunTaskUntilExit(makeImageTask, 1800, &taskError) == false {
+                NSLog("****** disk image creation failed: %@", taskError?.localizedDescription ?? "(null)")
+                return (false, taskError?.localizedDescription)
+            }
+            if makeImageTask.terminationStatus != 0 {
+                NSLog("****** disk image creation failed: hdiutil exited %d", makeImageTask.terminationStatus)
+                return (false, String(format: NSLocalizedString("The disc image could not be created at %@ (hdiutil exited %d). The files were not written.", comment: ""), imagePath, makeImageTask.terminationStatus))
+            }
         }
 
-        let makeImageTask = Process()
-
-        makeImageTask.launchPath = "/bin/sh"
-
-        imagePath = imagePath?.replacingOccurrences(of: "\"", with: "\\\"") as NSString?
-        directoryPath = directoryPath?.replacingOccurrences(of: "\"", with: "\\\"") as NSString?
-
-        let cmdString = String(format: "hdiutil create \"%@\" -srcfolder \"%@\"",
-                               imagePath ?? "(null)",
-                               directoryPath ?? "(null)")
-
-        let args = ["-c", cmdString]
-
-        makeImageTask.arguments = args
-
-        // Building the image is the slow part of a burn, so the deadline is
-        // generous; what it rules out is waiting forever for a shell that never
-        // returns, which is what the unbounded poll here used to do.
-        var taskError: NSError?
-        if HorosRunTaskUntilExit(makeImageTask, 1800, &taskError) == false {
-            NSLog("****** disk image creation failed: %@", taskError?.localizedDescription ?? "(null)")
-            return (false, taskError?.localizedDescription)
-        }
-
-        // The task finishing is not the task succeeding. hdiutil reports a full
-        // destination, a read-only one or a bad path by exiting non-zero, and that
-        // used to be ignored: the window played the success sound and closed itself
-        // with no disc image anywhere.
-        if makeImageTask.terminationStatus != 0 {
-            NSLog("****** disk image creation failed: hdiutil exited %d", makeImageTask.terminationStatus)
-            return (false, String(format: NSLocalizedString("The disc image could not be created at %@ (hdiutil exited %d). The files were not written.", comment: ""), imagePath ?? "(null)", makeImageTask.terminationStatus))
-        }
-
-        if FileManager.default.fileExists(atPath: (imagePath ?? "") as String) == false {
-            return (false, String(format: NSLocalizedString("The disc image %@ was not created. The files were not written.", comment: ""), imagePath ?? "(null)"))
-        }
+        do {
+            guard !cancelled() else { throw CocoaError(.userCancelled) }
+            try FileManager.default.moveItem(atPath: temporaryImage, toPath: staged.archivePath)
+            try staged.commit()
+        } catch { return (false, error.localizedDescription) }
 
         return (true, nil)
     }
@@ -218,7 +237,7 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
         // database window of the process.
         openingWindow.withLock { $0 = PreferencesSource.process.processGraph.browserWindow }
 
-        try? FileManager.default.removeItem(atPath: folderToBurn())
+        removeWorkspace()
 
         files = (theFiles as NSArray?)?.mutableCopy() as? NSMutableArray
         burning = false
@@ -233,18 +252,17 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
         self.init(windowNibName: "BurnViewer")
         openingWindow.withLock { $0 = PreferencesSource.process.processGraph.browserWindow }
 
-        try? FileManager.default.removeItem(atPath: folderToBurn())
+        removeWorkspace()
 
         files = (theFiles as NSArray?)?.mutableCopy() as? NSMutableArray // file paths
-        dbObjectsID = (managedObjects as NSArray?)?.mutableCopy() as? NSMutableArray
-        originalDbObjectsID = dbObjectsID?.mutableCopy() as? NSMutableArray
+        takeObjects(managedObjects)
 
         files?.removeDuplicatedStrings(inSyncWithThisArray: dbObjectsID)
 
         var patient: NSString?
         _multiplePatients = false
 
-        for managedObject in browserWindow?.database?.objects(withIDs: dbObjectsID as? [Any]) ?? [] {
+        for case let managedObject? in rows(dbObjectsID as? [Any]) {
             let newPatient = (managedObject as AnyObject).value(forKeyPath: "series.study.patientUID") as? NSString
 
             if patient == nil {
@@ -341,6 +359,8 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
             cancelled = false
 
             sizeField?.stringValue = ""
+            // Whatever ends this before the burn starts, the window waits again with the size.
+            defer { if !isSettingUpBurn { estimateFolderSize(nil) } }
 
             cdName = nameField?.stringValue
 
@@ -348,8 +368,7 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
                 cdName = "UNTITLED"
             }
 
-            try? FileManager.default.removeItem(atPath: folderToBurn())
-            try? FileManager.default.removeItem(atPath: (FileManager.default.tmpDirPath() as NSString).appendingPathComponent("burnAnonymized"))
+            removeWorkspace()
 
             writeVolumePath = nil
 
@@ -360,7 +379,37 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
 
             // The options the burn starts with: the window's controls are disabled
             // from here until it ends, and the burn thread reads these.
-            let options = BurnOptions(preferences)
+            var options = BurnOptions(preferences)
+
+            guard IncompleteStudyMarks.shared.confirmsLeaving(rows(dbObjectsID as? [Any]), title: NSLocalizedString("Burn Warning", comment: "")) else {
+                return
+            }
+
+            // This medium only: the option stays on, for when the folder is back.
+            if options.lacksSupplementaryFolder {
+                guard Self.burnsWithoutSupplementaryFolder(options.supplementaryFolderPath) else {
+                    return
+                }
+                options.includesSupplementaryFolder = false
+            }
+
+            // Asked, and said, before the fields are asked for.
+            includesDocuments = false
+            if let documents = anonymizableContent(anonymized: options.anonymized)?.documents, documents.count > 0 {
+                switch documents.choose() {
+                case .leaveOut: break
+                case .include: includesDocuments = true
+                case .cancel:
+                    return
+                }
+            }
+            if options.anonymized && mediaContent(anonymized: true).files.isEmpty {
+                _ = HorosAlertPanel.run(title: NSLocalizedString("Burn Warning", comment: ""),
+                                        message: NSLocalizedString("There are no files to burn. The ROIs, annotations, reports and window layouts the app keeps in a study identify the patient and do not go on an anonymized medium.", comment: "Burn window, with the anonymization on"),
+                                        defaultButton: NSLocalizedString("OK", comment: ""),
+                                        alternateButton: nil, otherButton: nil)
+                return
+            }
 
             if options.anonymized {
                 let panelController = Anonymization.showPanel(forDefaultsKey: "AnonymizationFields", modalFor: window, modalDelegate: nil, didEnd: nil, representedObject: nil)
@@ -369,7 +418,12 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
                     return
                 }
 
-                anonymizationTags = panelController?.anonymizationViewController?.tagsValues() as NSArray?
+                // Asked here, before the burn takes the fields to its thread.
+                let media = mediaContent(anonymized: true), paths = media.files as? [String] ?? []
+                let images = rows(media.dbObjectsID).map { $0 as? DicomImage }
+                guard let tags = AnonymizationIdentityLeft.confirm(panelController?.anonymizationViewController?.tagsValues() as NSArray?, paths: paths,
+                                                                   images: images.count == paths.count ? images : []) else { return }
+                anonymizationTags = tags
             } else {
                 anonymizedFiles = nil
             }
@@ -405,9 +459,8 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
                             return
                         }
 
-                        let result = HorosAlertPanel.runCritical(title: NSLocalizedString("USB Writing", comment: ""), message: String(format: NSLocalizedString("The ENTIRE content of the selected media (%@) will be deleted, before writing the new data. Do you confirm?", comment: ""), self.writeVolumePath ?? "(null)"), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: NSLocalizedString("Cancel", comment: ""), otherButton: nil)
-
-                        if result != HorosAlertPanel.defaultResponse {
+                        let answer = BurnerWindowController.volumeErasureQuestion(self.writeVolumePath ?? "(null)").runModal()
+                        if BurnerWindowController.erasesVolume(answer) == false {
                             self.buttonsDisabled = false
                             self.runBurnAnimation = false
                             self.burning = false
@@ -425,9 +478,6 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
                         if savePanel.runModal() == .OK {
                             self.writeDMGPath = savePanel.url?.path
                             self.writeDMG = self.writeDMGPath != nil
-                            if let writeDMGPath = self.writeDMGPath {
-                                try? FileManager.default.removeItem(atPath: writeDMGPath)
-                            }
                         } else {
                             self.buttonsDisabled = false
                             self.runBurnAnimation = false
@@ -440,6 +490,7 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
 
                     if options.encrypted {
                         var result = NSApplication.ModalResponse(rawValue: 0)
+                        ZIPEncryptionChoice.show(in: self.passwordWindow)
                         repeat {
                             self.window!.beginSheet(self.passwordWindow, completionHandler: nil)
 
@@ -490,22 +541,106 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
         }
     }
 
+    /// Asks whether to make a medium without the supplementary folder, which
+    /// cannot be read now.
+    private static func burnsWithoutSupplementaryFolder(_ path: String?) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = NSLocalizedString("The supplementary folder is not available", comment: "Burn window")
+        alert.informativeText = String(format: NSLocalizedString("The folder to include in every medium cannot be read:\n%@\n\nIf it is on a disk or a server that is not connected, connect it and burn again. Otherwise, choose the folder again in the CD/DVD preferences.", comment: "Burn window; %@ is the path of the folder"), path ?? "")
+        alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
+        alert.addButton(withTitle: NSLocalizedString("Continue Without the Folder", comment: "Burn window"))
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     /// What the burn thread needs from the window, taken on the main thread
     /// before the thread starts, with the options in the preferences now
     /// unless the burn read them already.
     private func burnJob(_ options: BurnOptions? = nil) -> BurnJob {
         let options = options ?? BurnOptions(preferences)
-        return BurnJob(files: (files?.copy() as? NSArray) ?? NSArray(),
-                       dbObjectsID: dbObjectsID?.copy() as? NSArray,
-                       originalDbObjectsID: originalDbObjectsID?.copy() as? NSArray,
+        // The window may be open for long: the reports go as they are now, in
+        // the files of the SRs it took.
+        let images = rows(dbObjectsID as? [Any]).compactMap { $0 as? DicomImage }
+        if !options.anonymized, let browser = browserWindow?.browser {
+            _ = browser.reports.archivingReports(of: images)
+        }
+        let content = mediaContent(anonymized: options.anonymized)
+        return BurnJob(files: content.files as NSArray,
+                       readers: sources.map(\.reader),
+                       dbObjectsID: content.dbObjectsID ?? [],
+                       originalDbObjectsID: originalDbObjectsID as? [Any] ?? [],
                        anonymizationTags: anonymizationTags?.copy() as? NSArray,
+                       openedReports: options.addsReports ? browserWindow?.browser.reports.openedSharedReports(for: images) ?? OpenedSharedReports() : OpenedSharedReports(),
+                       workspace: mediaWorkspace.path,
                        folder: folderToBurn(),
                        name: cdName,
                        options: options,
                        writeDMGPath: writeDMGPath,
                        writeVolumePath: writeVolumePath,
                        compressionMode: compressionMode?.selectedTag() ?? 0,
-                       password: password)
+                       password: password,
+                       strongEncryption: preferences[ApplicationPreferences.strongZIPEncryption])
+    }
+
+    /// Takes the objects of the window's files, by their IDs, and the databases
+    /// they are of, as they are now. A plug-in may give the IDs, or their URIs.
+    private func takeObjects(_ managedObjects: [Any]?) {
+        let shown = browserWindow?.database
+        let identifiers = (managedObjects ?? []).map { object -> Any in
+            if let object = object as? NSManagedObject { return object.objectID }
+            return object is NSManagedObjectID ? object : (shown?.object(withID: object) as? NSManagedObject)?.objectID ?? object
+        }
+        dbObjectsID = NSMutableArray(array: identifiers)
+        originalDbObjectsID = NSMutableArray(array: identifiers)
+        sources = DICOMFolderExport.databases(of: identifiers.compactMap { $0 as? NSManagedObjectID }).compactMap { database in
+            guard let context = database.managedObjectContext, let reader = database.privateQueueIndependentDatabase() as? DicomDatabase else { return nil }
+            return ObjectSource(context: context, reader: reader)
+        }
+    }
+
+    /// The objects of the window with these IDs, in step with them.
+    private func rows(_ identifiers: [Any]?) -> [NSManagedObject?] {
+        Self.objects(withIDs: identifiers ?? [], in: sources.map(\.context))
+    }
+
+    /// The objects `identifiers` name, in step with them, each read in the one
+    /// of `contexts` whose store holds it: nil for one that is no longer there.
+    nonisolated private static func objects(withIDs identifiers: [Any], in contexts: [NSManagedObjectContext]) -> [NSManagedObject?] {
+        identifiers.map { identifier in
+            guard let objectID = identifier as? NSManagedObjectID, let coordinator = objectID.persistentStore?.persistentStoreCoordinator,
+                  let context = contexts.first(where: { $0.persistentStoreCoordinator === coordinator }) else { return nil }
+            return try? context.existingObject(with: objectID)
+        }
+    }
+
+    /// The files of a burn and their database objects, in step: those of the
+    /// window, on an anonymized medium without the app's own structured reports
+    /// and, unless the user includes them, the other documents.
+    /// The window keeps them: it can burn again without the anonymization.
+    private func mediaContent(anonymized: Bool) -> (files: [Any], dbObjectsID: [Any]?) {
+        guard let content = anonymizableContent(anonymized: anonymized) else { return (files as? [Any] ?? [], dbObjectsID as? [Any]) }
+        if includesDocuments { return (content.files, content.dbObjectsID) }
+        return (content.documents.others.map { content.files[$0] }, content.documents.others.map { content.dbObjectsID[$0] })
+    }
+
+    /// The files an anonymized medium can have, and the documents among them:
+    /// all but the app's own structured reports. Anonymizing replaces fields of
+    /// the header, and these have the patient's name and identifiers, or the
+    /// whole report, in their content. An object the database no longer finds
+    /// stays, and the burn stops for it. Nil when the medium is not
+    /// anonymized or the window has no objects for its files.
+    private func anonymizableContent(anonymized: Bool) -> (files: [Any], dbObjectsID: [Any], documents: AnonymizationDocuments)? {
+        let paths = files as? [Any] ?? []
+        guard anonymized, let objects = dbObjectsID as? [Any], objects.count == paths.count else { return nil }
+        let ownReports = ExportSeriesFilter.ownReports(reportClasses: DICOMSOPClass.structuredReportSyntaxes())
+        var kept: (files: [Any], dbObjectsID: [Any], images: [DicomImage?]) = ([], [], [])
+        for ((path, object), image) in zip(zip(paths, objects), rows(objects)) {
+            if let image, ownReports.evaluate(with: image) { continue }
+            kept.files.append(path)
+            kept.dbObjectsID.append(object)
+            kept.images.append(image as? DicomImage)
+        }
+        return (kept.files, kept.dbObjectsID, AnonymizationDocuments(of: kept.images))
     }
 
     // MARK: - Burn thread
@@ -517,9 +652,18 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
     /// of the window; immutable, its arrays copies.
     private final class BurnJob: @unchecked Sendable {
         let files: NSArray
-        let dbObjectsID: NSArray?
-        let originalDbObjectsID: NSArray?
+        /// The databases the objects are of, for the burn thread.
+        let readers: [DicomDatabase]
+        let dbObjectsID: [Any]
+        let originalDbObjectsID: [Any]
+        /// The reports of a shared database opened here: those that may be
+        /// older than the one of the other computer, and those edited here that
+        /// it does not have.
+        let openedReports: OpenedSharedReports
         let anonymizationTags: NSArray?
+        /// The private folder of the burn, removed whole, and the one in it
+        /// that is put on the medium and names it.
+        let workspace: String
         let folder: String
         let name: String?
         let options: BurnOptions
@@ -527,14 +671,18 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
         let writeVolumePath: String?
         let compressionMode: Int
         let password: String?
+        let strongEncryption: Bool
 
-        init(files: NSArray, dbObjectsID: NSArray?, originalDbObjectsID: NSArray?, anonymizationTags: NSArray?,
-             folder: String, name: String?, options: BurnOptions, writeDMGPath: String?, writeVolumePath: String?,
-             compressionMode: Int, password: String?) {
+        init(files: NSArray, readers: [DicomDatabase], dbObjectsID: [Any], originalDbObjectsID: [Any], anonymizationTags: NSArray?,
+             openedReports: OpenedSharedReports, workspace: String, folder: String, name: String?, options: BurnOptions, writeDMGPath: String?,
+             writeVolumePath: String?, compressionMode: Int, password: String?, strongEncryption: Bool) {
             self.files = files
+            self.readers = readers
             self.dbObjectsID = dbObjectsID
             self.originalDbObjectsID = originalDbObjectsID
+            self.openedReports = openedReports
             self.anonymizationTags = anonymizationTags
+            self.workspace = workspace
             self.folder = folder
             self.name = name
             self.options = options
@@ -542,6 +690,7 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
             self.writeVolumePath = writeVolumePath
             self.compressionMode = compressionMode
             self.password = password
+            self.strongEncryption = strongEncryption
         }
     }
 
@@ -559,26 +708,41 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
         }
 
         autoreleasepool {
-            // The burn reads its images on a private-queue context, on its queue:
-            // off the main thread, the browser's database comes from the process graph.
-            let idatabase = self.browserWindow?.processGraph.browserDatabase?.privateQueueIndependentDatabase() as AnyObject?
-            N2ManagedObjectContextPerformAndWait((idatabase as? DicomDatabase)?.managedObjectContext) {
-                // Retained and never released, as before.
-                if let idatabase = idatabase {
-                    _ = Unmanaged.passUnretained(idatabase).retain()
+            // The burn reads its images on private-queue contexts, one for each of
+            // their databases, on the queues of all of them.
+            let readers = job.readers
+            DICOMFolderExport.perform(on: readers[...]) {
+                for reader in readers {
+                    // Retained and never released, as before.
+                    _ = Unmanaged.passUnretained(reader).retain()
+                    // What an earlier burn of the window read may have changed.
+                    reader.managedObjectContext?.refreshAllObjects()
                 }
 
-                let dbObjects = ((idatabase as? DicomDatabase)?.objects(withIDs: job.dbObjectsID as? [Any]) as NSArray?)?.mutableCopy() as? NSMutableArray
-                let originalDbObjects = ((idatabase as? DicomDatabase)?.objects(withIDs: job.originalDbObjectsID as? [Any]) as NSArray?)?.mutableCopy() as? NSMutableArray
+                let contexts = readers.compactMap { $0.managedObjectContext }
+                let found = Self.objects(withIDs: job.dbObjectsID, in: contexts), originals = Self.objects(withIDs: job.originalDbObjectsID, in: contexts)
+                let missing = max(found.count(where: { $0 == nil }), originals.count(where: { $0 == nil }))
+                let dbObjects: NSMutableArray? = NSMutableArray(array: found.compactMap { $0 })
+                let originalDbObjects: NSMutableArray? = NSMutableArray(array: originals.compactMap { $0 })
                 self.dbObjects = dbObjects
                 self.originalDbObjects = originalDbObjects
 
                 if let exception = HorosObjCException.caught({
+                    for reader in readers { job.openedReports.associateEditedDocuments(in: reader) }
                     var files = job.files
+                    var discPanelOwnsFiles = false
+                    defer {
+                        // File and volume writes finish on this worker. A
+                        // physical disc panel continues reading after return.
+                        if !discPanelOwnsFiles {
+                            try? FileManager.default.removeItem(atPath: job.workspace)
+                            try? FileManager.default.removeItem(atPath: job.workspace + "-anonymous")
+                        }
+                    }
 
-                    if let anonymizationTags = job.anonymizationTags {
+                    if missing == 0, let anonymizationTags = job.anonymizationTags {
                         var anonymizationError: NSError?
-                        let anonOut = Anonymization.anonymizeFiles(job.files, dicomImages: dbObjects, toPath: (FileManager.default.tmpDirPath() as NSString).appendingPathComponent("burnAnonymized"), withTags: anonymizationTags, error: &anonymizationError)
+                        let anonOut = Anonymization.anonymizeFiles(job.files, dicomImages: dbObjects, toPath: job.workspace + "-anonymous", withTags: anonymizationTags, error: &anonymizationError)
                         if anonOut == nil {
                             // A requested anonymized burn must never fall back to the source files.
                             let anonymizationError = anonymizationError
@@ -587,6 +751,7 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
                                 self.buttonsDisabled = false
                                 self.runBurnAnimation = false
                                 self.burning = false
+                                self.estimateFolderSize(nil)
                                 if !(anonymizationError?.domain == NSCocoaErrorDomain && anonymizationError?.code == NSUserCancelledError) {
                                     AnonymizationErrorPresenter.present(error: anonymizationError)
                                 }
@@ -600,21 +765,26 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
                         onMainActor { self.anonymizedFiles = anonymizedFiles }
                     }
 
-                    self.prepareContent(job, files: files, dbObjects: dbObjects, originalDbObjects: originalDbObjects)
+                    // The files are all there, by their paths: a medium with them would
+                    // look whole, without the reports and the pages of what is missing.
+                    let preparationFailure = missing == 0
+                        ? self.prepareContent(job, files: files, dbObjects: dbObjects, originalDbObjects: originalDbObjects)
+                        : String(format: NSLocalizedString("Images of this burn that can no longer be read in their database: %ld. Nothing was written. Close this window, select the studies again, then burn them.", comment: "Burn window: images deleted, or their database gone, since it was opened"), missing)
 
                     onMainActor {
                         self.isSettingUpBurn = false
                         self.burning = true
                     }
 
-                    var failed = false
-                    var burnFailure: String?
+                    var failed = preparationFailure != nil && !self.cancelled
+                    var burnFailure = preparationFailure
+                    var volumeKeepsPrevious = false
 
-                    if FileManager.default.fileExists(atPath: job.folder) && self.cancelled == false {
+                    if !failed && FileManager.default.fileExists(atPath: job.folder) && self.cancelled == false {
                         if files.count != 0 {
                             switch job.options.destination {
                             case Int(DMGFile.rawValue):
-                                let result = BurnerWindowController.makeDiskImage(job.writeDMGPath, from: job.folder)
+                                let result = BurnerWindowController.makeDiskImage(job.writeDMGPath, from: job.folder, cancelled: { self.cancelled })
                                 if result.written == false {
                                     failed = true
                                     burnFailure = result.failure
@@ -623,16 +793,18 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
                             case Int(CDDVD.rawValue):
                                 // Disc Recording's panels, on the main thread once the state above is
                                 // published; outside the main queue block, as they are modal.
+                                discPanelOwnsFiles = true
                                 onMainActor {
                                     self.performSelector(onMainThread: #selector(self.burnCD(_:)), with: nil, waitUntilDone: false)
                                 }
                                 return
 
                             case Int(USBKey.rawValue):
-                                let result = BurnerWindowController.copyToVolume(job.writeVolumePath, from: job.folder, name: job.name)
+                                let result = BurnerWindowController.copyToVolume(job.writeVolumePath, from: job.folder, name: job.name, cancelled: { self.cancelled })
                                 if result.written == false {
                                     failed = true
                                     burnFailure = result.failure
+                                    volumeKeepsPrevious = result.keepsPrevious
                                 }
 
                             default:
@@ -641,7 +813,7 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
                         }
                     }
 
-                    let result = (failed: failed, failure: burnFailure)
+                    let result = (failed: failed, failure: burnFailure, keepsPrevious: volumeKeepsPrevious)
                     onMainActor {
                         self.failed = result.failed
                         self.burnFailure = result.failure
@@ -658,7 +830,9 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
                             let message = self.burnFailure ?? NSLocalizedString("The files were not written.", comment: "")
                             onMainRunLoop {
                                 let alert = NSAlert()
-                                alert.messageText = NSLocalizedString("The medium was not created", comment: "")
+                                alert.messageText = result.keepsPrevious
+                                    ? NSLocalizedString("Files of the previous contents are still on the volume", comment: "Burn window: the new files were written, but not everything the volume had could be deleted")
+                                    : NSLocalizedString("The medium was not created", comment: "")
                                 alert.informativeText = message
                                 alert.addButton(withTitle: NSLocalizedString("OK", comment: ""))
                                 alert.runModal()
@@ -669,9 +843,19 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
                             NSSound(named: "Glass.aiff")?.play()
                             self.window?.performSelector(onMainThread: #selector(NSWindow.performClose(_:)), with: self, waitUntilDone: false)
                         }
+                        if self.failed || self.cancelled { self.estimateFolderSize(nil) }
                     }
                 }) {
                     NSLog("*** exception: %@", exception)
+                    // Or the window could neither burn again nor close, and it keeps another from opening.
+                    onMainActor {
+                        self.browserWindow?.browser.sourceList.endWritingVolumes()
+                        self.isSettingUpBurn = false
+                        self.buttonsDisabled = false
+                        self.runBurnAnimation = false
+                        self.burning = false
+                        self.estimateFolderSize(nil)
+                    }
                 }
             }
         }
@@ -679,6 +863,9 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
 
     @IBAction @objc(setAnonymizedCheck:)
     public func setAnonymizedCheck(_ sender: Any?) {
+        // An anonymized medium has fewer files.
+        includesDocuments = false
+        estimateFolderSize(sender)
         if anonymizedCheckButton?.state == .on {
             if (nameField?.stringValue as NSString?)?.isEqual(to: defaultTitle()) == true {
                 setCDTitle(String(format: "Archive-%@", BurnerWindowController.calendarDescription(Date(), "%Y%m%d")))
@@ -702,7 +889,13 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
 
     @objc(folderToBurn)
     public func folderToBurn() -> String! {
-        return (FileManager.default.tmpDirPath() as NSString).appendingPathComponent(cdName ?? "(null)")
+        return ExportWorkspace.mediaRoot(named: cdName, in: mediaWorkspace).path
+    }
+
+    /// What a burn of the window left, whatever name its disc had.
+    private func removeWorkspace() {
+        try? FileManager.default.removeItem(at: mediaWorkspace)
+        try? FileManager.default.removeItem(atPath: mediaWorkspace.path + "-anonymous")
     }
 
     @objc(volumes)
@@ -734,13 +927,6 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
         return result.written
     }
 
-    /// Whether the application runs in the App Sandbox, which lets it write only
-    /// where the user pointed in a panel: a volume chosen in the window's menu is
-    /// not one of those places.
-    nonisolated private static var isSandboxed: Bool {
-        ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
-    }
-
     /// Where System Settings lists the applications that may use removable volumes.
     nonisolated private static let privacySettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")
 
@@ -748,7 +934,7 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
     /// on it was changed and, where the user can do something about it, what.
     nonisolated private static func volumeRefusalMessage(_ refusal: VolumeWriteProbe.Refusal, volumePath: String) -> String {
         switch refusal {
-        case .notPermitted where isSandboxed:
+        case .notPermitted where SandboxFileAccess.isSandboxed:
             return String(format: NSLocalizedString("IsiX DICOM Viewer was not given access to %@, and nothing on it was changed. Start again and, in the panel that opens, select the volume itself.", comment: ""), volumePath)
         case .notPermitted:
             return String(format: NSLocalizedString("macOS did not let IsiX DICOM Viewer write on %@, and nothing on it was changed. Allow IsiX DICOM Viewer to use removable volumes in System Settings > Privacy & Security > Files & Folders, then start again.", comment: ""), volumePath)
@@ -761,23 +947,37 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
         }
     }
 
-    /// Whether the volume takes a file. In the App Sandbox the user is first asked
-    /// for the volume in a panel, which is what gives the application the access.
+    /// The question before a volume is emptied. No key answers Erase: Burn, the
+    /// step before, is pressed with Return, and what the volume has is kept
+    /// nowhere else. Escape answers Cancel.
+    static func volumeErasureQuestion(_ volumePath: String) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = NSLocalizedString("USB Writing", comment: "")
+        alert.informativeText = String(format: NSLocalizedString("The ENTIRE content of the selected media (%@) will be deleted, before writing the new data. Do you confirm?", comment: ""), volumePath)
+        let erase = alert.addButton(withTitle: NSLocalizedString("Erase", comment: ""))
+        erase.hasDestructiveAction = true
+        // The mark alone does not take Return from the first button on every macOS.
+        erase.keyEquivalent = ""
+        alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "")).keyEquivalent = "\u{1b}"
+        return alert
+    }
+
+    /// Whether the answer to `volumeErasureQuestion` is Erase.
+    static func erasesVolume(_ response: NSApplication.ModalResponse) -> Bool {
+        response == .alertFirstButtonReturn
+    }
+
+    /// Whether the volume takes a file. The App Sandbox lets the application write
+    /// only where the user pointed in a panel, and a volume chosen in the window's
+    /// menu is not one of those places: there the user is first asked for it.
     /// A volume that does not take it is said here, with the way to the privacy
     /// settings when they are what keeps the application from it.
     private func volumeTakesFiles(_ volumePath: String) -> Bool {
         var refusal = VolumeWriteProbe.refusal(writingTo: volumePath)
-        if refusal == .notPermitted && BurnerWindowController.isSandboxed {
-            let panel = NSOpenPanel()
-            panel.canChooseDirectories = true
-            panel.canChooseFiles = false
-            panel.allowsMultipleSelection = false
-            panel.directoryURL = URL(fileURLWithPath: volumePath, isDirectory: true)
-            panel.message = String(format: NSLocalizedString("To write on %@, IsiX DICOM Viewer needs your permission: select the volume and click Allow.", comment: ""), volumePath)
-            panel.prompt = NSLocalizedString("Allow", comment: "")
-            if panel.runModal() != .OK {
-                return false
-            }
+        if refusal == .notPermitted && SandboxFileAccess.isSandboxed {
+            let message = String(format: NSLocalizedString("To write on %@, IsiX DICOM Viewer needs your permission: select the volume and click Allow.", comment: ""), volumePath)
+            guard SandboxFileAccess.ask(forVolume: volumePath, message: message) != nil else { return false }
             refusal = VolumeWriteProbe.refusal(writingTo: volumePath)
         }
         guard let refusal else { return true }
@@ -787,7 +987,7 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
         alert.alertStyle = .critical
         alert.messageText = NSLocalizedString("USB Writing", comment: "")
         alert.informativeText = BurnerWindowController.volumeRefusalMessage(refusal, volumePath: volumePath)
-        if refusal == .notPermitted && BurnerWindowController.isSandboxed == false, let url = BurnerWindowController.privacySettingsURL {
+        if refusal == .notPermitted && SandboxFileAccess.isSandboxed == false, let url = BurnerWindowController.privacySettingsURL {
             alert.addButton(withTitle: NSLocalizedString("Open Privacy Settings", comment: ""))
             alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
             if alert.runModal() == .alertFirstButtonReturn {
@@ -800,27 +1000,20 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
         return false
     }
 
-    /// Erases the volume at `writeVolumePath`, copies `folder` to it, names it
-    /// after `name` and ejects it, on the burn thread; `failure` says why when the
-    /// files were not written.
-    nonisolated private static func copyToVolume(_ writeVolumePath: String?, from folder: String, name: String?) -> (written: Bool, failure: String?) {
-        NSLog("Erase volume : %@", writeVolumePath ?? "(null)")
-
-        // The volume is emptied before the copy, so a copy that then fails leaves the
-        // key both erased and empty. It used to fail in silence - the error was
-        // discarded and the window closed with the success sound - so a written
-        // medium could not be told from one that was not. A volume that takes no
-        // file is not emptied at all: what was on it stays.
+    /// Stage every file before replacing the confirmed volume contents.
+    nonisolated private static func copyToVolume(_ writeVolumePath: String?, from folder: String, name: String?, cancelled: () -> Bool = { false }) -> (written: Bool, failure: String?, keepsPrevious: Bool) {
         let writeVolume = (writeVolumePath ?? "") as NSString
-        if let refusal = VolumeWriteProbe.empty(writeVolumePath ?? "") {
-            NSLog("****** the volume did not take a file: %@", String(describing: refusal))
-            return (false, volumeRefusalMessage(refusal, volumePath: writeVolumePath ?? "(null)"))
+        if let refusal = VolumeWriteProbe.refusal(writingTo: writeVolumePath ?? "") {
+            return (false, volumeRefusalMessage(refusal, volumePath: writeVolumePath ?? "(null)"), false)
         }
-
-        var copyError: NSError?
-        if FileManager.default.copyItem(atPath: folder, toPath: writeVolumePath ?? "", byReplacingExisting: true, error: &copyError) == false {
-            NSLog("****** copy to the volume failed: %@", copyError?.localizedDescription ?? "(null)")
-            return (false, String(format: NSLocalizedString("The files could not be copied to %@: %@", comment: ""), writeVolumePath ?? "(null)", copyError?.localizedDescription ?? NSLocalizedString("the copy did not finish", comment: "")))
+        do {
+            try ExportPublication.writeMedium(from: URL(fileURLWithPath: folder), to: writeVolume as String, cancelled: cancelled)
+        } catch let error as ExportPublication.PreviousContentsLeft {
+            // The volume may still have images of another patient: it is not
+            // renamed, nor ejected as one that is ready.
+            return (false, error.localizedDescription, true)
+        } catch {
+            return (false, String(format: NSLocalizedString("The files could not be copied to %@: %@", comment: ""), writeVolume as String, error.localizedDescription), false)
         }
 
         var newName = name ?? ""
@@ -849,7 +1042,7 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
 
         NSLog("Ejecting new DICOM Volume: %@", ejectedPath)
 
-        return (true, nil)
+        return (true, nil, false)
     }
 
     // diskutil used to be waited for by polling -isRunning with no deadline, three
@@ -904,6 +1097,7 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
         buttonsDisabled = false
         runBurnAnimation = false
         burning = false
+        estimateFolderSize(nil)
     }
 
     // MARK: -
@@ -970,6 +1164,8 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
 
             if succeed {
                 window?.perform(#selector(NSWindow.performClose(_:)), with: nil, afterDelay: 1)
+            } else {
+                estimateFolderSize(nil)
             }
 
             return true
@@ -1015,8 +1211,7 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
         if isExtracting || isSettingUpBurn || burning {
             return false
         } else {
-            try? FileManager.default.removeItem(atPath: folderToBurn())
-            try? FileManager.default.removeItem(atPath: (FileManager.default.tmpDirPath() as NSString).appendingPathComponent("burnAnonymized"))
+            removeWorkspace()
 
             filesToBurn = nil
             files = nil
@@ -1095,19 +1290,45 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
 
     @objc(produceHtml:dicomObjects:)
     nonisolated func produceHtml(_ burnFolder: String!, dicomObjects originalDbObjects: NSMutableArray!) {
-        //We want to create html only for the images, not for PR, and hidden DICOM SR
-        let images = NSMutableArray(capacity: originalDbObjects?.count ?? 0)
-
-        for obj in originalDbObjects ?? [] {
-            let object = obj as AnyObject
-            if DicomStudy.displaySeries(withSOPClassUID: object.value(forKeyPath: "series.seriesSOPClassUID") as? String, andSeriesDescription: object.value(forKeyPath: "series.name") as? String) {
-                images.add(obj)
-            }
-        }
-
         // -exportQuicktimeInt:::, without the window: the class method is the one
         // made for any thread.
-        BrowserController.exportQuicktime(images as? [Any], burnFolder, true, browserWindow?.browser, nil)
+        BrowserController.exportQuicktime(imagesOfPages(in: originalDbObjects), burnFolder, true, browserWindow?.browser, nil)
+    }
+
+    /// The objects the HTML pages show: the images, not the PR nor the hidden DICOM SR.
+    nonisolated private func imagesOfPages(in objects: NSMutableArray?) -> [DicomImage] {
+        (objects ?? []).compactMap { $0 as? DicomImage }.filter {
+            DicomStudy.displaySeries(withSOPClassUID: $0.series?.seriesSOPClassUID, andSeriesDescription: $0.series?.name)
+        }
+    }
+
+    /// Adds the HTML pages of a burn. Without them the medium is not the one that
+    /// was asked for: the user says whether it is made all the same, and false
+    /// stops the burn. The question is asked from the run loop, which leaves the
+    /// main queue served; this thread waits, with the queues of the databases
+    /// opened for this burn alone, which the main thread never waits for.
+    nonisolated private func addHTMLPages(to burnFolder: String, of objects: NSMutableArray?) -> Bool {
+        let images = imagesOfPages(in: objects)
+        let problem: String
+        do {
+            let pages = try SelectionMovieExport().writeSeries(of: images, to: burnFolder, html: true, browser: browserWindow?.browser, seriesPaths: nil)
+            if pages.wroteFiles || images.isEmpty {
+                SelectionMovieExport.present(pages.gaps)
+                return true
+            }
+            problem = pages.gaps.first?.reason ?? CocoaError(.fileReadUnknown).localizedDescription
+        } catch {
+            problem = error.localizedDescription
+        }
+        return onMainRunLoopSync {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = NSLocalizedString("The HTML pages could not be made", comment: "Burn window")
+            alert.informativeText = String(format: NSLocalizedString("%@\n\nThe medium can be made without the HTML pages, with everything else it was to have. If you stop, no medium is made.", comment: "Burn window; %@ is the error"), problem)
+            alert.addButton(withTitle: NSLocalizedString("Stop", comment: "Burn window: make no medium"))
+            alert.addButton(withTitle: NSLocalizedString("Continue Without HTML Pages", comment: "Burn window"))
+            return alert.runModal() == .alertSecondButtonReturn
+        }
     }
 
     @objc(getSizeOfDirectory:)
@@ -1171,276 +1392,249 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
             let job = self.burnJob()
             return (job, (self.anonymizedFiles?.copy() as? NSArray) ?? job.files)
         }
-        prepareContent(job, files: files, dbObjects: dbObjects, originalDbObjects: originalDbObjects)
+        if let error = prepareContent(job, files: files, dbObjects: dbObjects, originalDbObjects: originalDbObjects) {
+            onMainActor { self.failed = true; self.burnFailure = error }
+        }
     }
 
     /// Copies `files` into the job's folder, with the DICOMDIR and what the
     /// preferences add, on the burn thread. Reads the job, not the window, and
     /// shows the final size on the main thread.
-    nonisolated private func prepareContent(_ job: BurnJob, files: NSArray, dbObjects: NSMutableArray?, originalDbObjects: NSMutableArray?) {
-        let thread = Thread.current
-
+    nonisolated private func prepareContent(_ job: BurnJob, files: NSArray, dbObjects: NSMutableArray?, originalDbObjects: NSMutableArray?) -> String? {
         onMainActor { self.finalSizeField?.stringValue = "" }
-
+        var failure: String?
         if let e = HorosObjCException.caught({
-            let selectedCompressionMode = job.compressionMode
-            let options = job.options
+            do { try self.stageContent(job, files: files, dbObjects: dbObjects, originalDbObjects: originalDbObjects) }
+            catch { failure = error.localizedDescription }
+        }) {
+            _N2LogExceptionImpl(e, false, "-[BurnerWindowController prepareCDContent::]")
+            failure = e.reason ?? CocoaError(.fileWriteUnknown).localizedDescription
+        }
+        if failure != nil || cancelled {
+            try? FileManager.default.removeItem(atPath: job.workspace)
+        }
+        return failure
+    }
 
-            let enumerator: NSEnumerator? = files.objectEnumerator()
+    nonisolated private func stageContent(_ job: BurnJob, files: NSArray, dbObjects: NSMutableArray?, originalDbObjects: NSMutableArray?) throws {
+        let thread = Thread.current
+        let selectedCompressionMode = job.compressionMode
+        let options = job.options
 
-            let burnFolder = job.folder
-            let subFolder = String(format: "%@/DICOM", burnFolder)
-            let manager = FileManager.default
-            var i: Int32 = 0
+        let enumerator: NSEnumerator? = files.objectEnumerator()
 
-            //create burn Folder and dicomdir.
+        let burnFolder = job.folder
+        let subFolder = String(format: "%@/DICOM", burnFolder)
+        let manager = FileManager.default
+        var i: Int32 = 0
 
-            if !manager.fileExists(atPath: burnFolder) {
-                try? manager.createDirectory(atPath: burnFolder, withIntermediateDirectories: true, attributes: nil)
+        guard files.count > 0 else { throw CocoaError(.fileNoSuchFile) }
+        try manager.createDirectory(atPath: job.workspace, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try manager.createDirectory(atPath: burnFolder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try manager.createDirectory(atPath: subFolder, withIntermediateDirectories: false)
+
+        let newFiles = NSMutableArray()
+        let compressedArray = NSMutableArray()
+        let bigEndianFilesToConvert = NSMutableArray()
+
+        while let file = enumerator?.nextObject() as? String, self.cancelled == false {
+            try autoreleasepool {
+                let newPath = String(format: "%@/%05d", subFolder, i)
+                i += 1
+
+                try manager.copyItem(atPath: file, toPath: newPath)
+
+                if DicomFile.isDICOMFile(newPath) {
+                    if (DicomFile.getDicomField("TransferSyntaxUID", forFile: newPath) as NSString?)?.isEqual(to: DCMTransferSyntax.explicitVRBigEndianUID) == true {
+                        bigEndianFilesToConvert.add(newPath)
+                    }
+
+                    switch selectedCompressionMode {
+                    case 0:
+                        break
+
+                    case 1:
+                        compressedArray.add(newPath)
+
+                    case 2:
+                        compressedArray.add(newPath)
+
+                    default:
+                        break
+                    }
+                }
+
+                newFiles.add(newPath)
             }
-            if !manager.fileExists(atPath: subFolder) {
-                try? manager.createDirectory(atPath: subFolder, withIntermediateDirectories: true, attributes: nil)
-            }
+        }
 
-            // The bundled DICOMDIR template is absent; do not copy it.
+        if bigEndianFilesToConvert.count != 0 {
+            _ = DatabaseIngest.process.fileConverting(of: nil).convertNow(bigEndianFilesToConvert.map { "\($0)" }, mode: .decompress, into: nil)
+        }
 
-            let newFiles = NSMutableArray()
-            let compressedArray = NSMutableArray()
-            let bigEndianFilesToConvert = NSMutableArray()
+        var unlisted: [String] = []
+        if newFiles.count > 0 && self.cancelled == false {
+            // Any database converts the copies, which are of none.
+            let ingest = DatabaseIngest.process
+            let conversion = (job.readers.first ?? ingest.browserDatabase).map { ingest.fileConverting(of: $0) }
+            // The conversion catches and logs what the Decompress
+            // service and the database raise; a failed conversion
+            // leaves the files as they were.
+            switch selectedCompressionMode {
+            case 1:
+                // The user's lists stay as they are, for what arrives meanwhile.
+                try? conversion?.convertInChunks(compressedArray.map { "\($0)" }, mode: .compress, into: nil,
+                                                 compression: options.jpegInsteadOfJPEG2000 ? .losslessJPEG : .preferences)
 
-            while let file = enumerator?.nextObject() as? String, self.cancelled == false {
-                autoreleasepool {
-                    let newPath = String(format: "%@/%05d", subFolder, i)
-                    i += 1
+            case 2:
+                try? conversion?.convertInChunks(compressedArray.map { "\($0)" }, mode: .decompress, into: nil)
 
-                    try? manager.copyItem(atPath: file, toPath: newPath)
-
-                    if DicomFile.isDICOMFile(newPath) {
-                        if (DicomFile.getDicomField("TransferSyntaxUID", forFile: newPath) as NSString?)?.isEqual(to: DCMTransferSyntax.explicitVRBigEndianUID) == true {
-                            bigEndianFilesToConvert.add(newPath)
-                        }
-
-                        switch selectedCompressionMode {
-                        case 0:
-                            break
-
-                        case 1:
-                            compressedArray.add(newPath)
-
-                        case 2:
-                            compressedArray.add(newPath)
-
-                        default:
-                            break
-                        }
-                    }
-
-                    newFiles.add(newPath)
-                }
-            }
-
-            if bigEndianFilesToConvert.count != 0 {
-                _ = DatabaseIngest.process.fileConverting(of: nil).convertNow(bigEndianFilesToConvert.map { "\($0)" }, mode: .decompress, into: nil)
-            }
-
-            if newFiles.count > 0 && self.cancelled == false {
-                // The conversion reads the compression lists of the preferences, so JPEG
-                // instead of JPEG 2000 is the lists switched to JPEG for the while, and
-                // put back as they were stored, each as any property list.
-                let compressionLists = (DatabasePreferences.compressionSettings.reading(as: PropertyListValue?.self),
-                                        DatabasePreferences.compressionSettingsLowRes.reading(as: PropertyListValue?.self))
-                var savedCompressionLists: (PropertyListValue, PropertyListValue)?
-
-                if options.jpegInsteadOfJPEG2000 && selectedCompressionMode == 1 {
-                    let full = self.preferences[compressionLists.0]
-                    let lowResolution = self.preferences[compressionLists.1]
-                    let jpeg: [PropertyListValue] = [.dictionary(["modality": .string(NSLocalizedString("default", comment: "")),
-                                                                  "compression": .integer(Int(compression_JPEG)),
-                                                                  "quality": .string("0")])]
-                    self.preferences.set(jpeg, for: DatabasePreferences.compressionSettings)
-                    self.preferences.set(jpeg, for: DatabasePreferences.compressionSettingsLowRes)
-                    if let full, let lowResolution {
-                        savedCompressionLists = (full, lowResolution)
-                    }
-                }
-
-                let ingest = DatabaseIngest.process
-                let browserConversion = ingest.browserDatabase.map { ingest.fileConverting(of: $0) }
-                // The conversion catches and logs what the Decompress
-                // service and the database raise; a failed conversion
-                // leaves the files as they were.
-                switch selectedCompressionMode {
-                case 1:
-                    try? browserConversion?.convertInChunks(compressedArray.map { "\($0)" }, mode: .compress, into: nil)
-
-                case 2:
-                    try? browserConversion?.convertInChunks(compressedArray.map { "\($0)" }, mode: .decompress, into: nil)
-
-                default:
-                    break
-                }
-
-                if let saved = savedCompressionLists {
-                    self.preferences.set(saved.0, for: compressionLists.0)
-                    self.preferences.set(saved.1, for: compressionLists.1)
-                }
-
-                thread.name = NSLocalizedString("Burning...", comment: "")
-                thread.status = NSLocalizedString("Writing DICOMDIR...", comment: "")
-                DicomDir.createDicomDir(atDir: burnFolder)
-
-                if options.includesWeasis && self.cancelled == false {
-                    thread.name = NSLocalizedString("Burning...", comment: "")
-                    thread.status = NSLocalizedString("Adding Weasis...", comment: "")
-
-                    let weasisPath = (Bundle.main.resourcePath as NSString?)?.appendingPathComponent("weasis") as NSString?
-                    for subpath in (weasisPath.flatMap { try? manager.contentsOfDirectory(atPath: $0 as String) } ?? []) {
-                        try? manager.copyItem(atPath: weasisPath!.appendingPathComponent(subpath), toPath: (burnFolder as NSString).appendingPathComponent(subpath))
-                    }
-
-                    let burnWeasisPath = (burnFolder as NSString).appendingPathComponent("weasis") as NSString
-                    let skips = [".DS_Store"]
-                    for path in Horos.weasisCustomizationPaths().reversed() { // reversed to mimic the WebPortal priorities
-                        let weasisPath = path as NSString
-                        let de = manager.enumerator(atPath: weasisPath as String)
-                        while let subpath = de?.nextObject() as? NSString {
-                            if !skips.contains(subpath.lastPathComponent) {
-                                let dest = burnWeasisPath.appendingPathComponent(subpath as String)
-                                if (de?.fileAttributes?[FileAttributeKey.type] as? NSObject)?.isEqual(FileAttributeType.typeDirectory.rawValue) == true {
-                                    try? manager.createDirectory(atPath: dest, withIntermediateDirectories: true, attributes: nil)
-                                } else {
-                                    if manager.fileExists(atPath: dest) {
-                                        try? manager.removeItem(atPath: dest)
-                                    }
-                                    try? manager.copyItem(atPath: weasisPath.appendingPathComponent(subpath as String), toPath: dest)
-                                }
-                            }
-                        }
-                    }
-
-                    // Change Label in Autorun.inf
-                    var encoding: UInt = 0
-                    var autorunInf = try? NSString(contentsOfFile: (burnFolder as NSString).appendingPathComponent("Autorun.inf"), usedEncoding: &encoding)
-
-                    if (autorunInf?.length ?? 0) != 0 {
-                        autorunInf = autorunInf?.replacingOccurrences(of: "Label=Weasis", with: String(format: "Label=%@", job.name ?? "(null)")) as NSString?
-
-                        try? manager.removeItem(atPath: (burnFolder as NSString).appendingPathComponent("Autorun.inf"))
-                        try? autorunInf?.write(toFile: (burnFolder as NSString).appendingPathComponent("Autorun.inf"), atomically: true, encoding: encoding)
-                    }
-                }
-
-                if options.addsHTML && self.cancelled == false {
-                    thread.name = NSLocalizedString("Burning...", comment: "")
-                    thread.status = NSLocalizedString("Adding HTML pages...", comment: "")
-                    self.produceHtml(burnFolder, dicomObjects: originalDbObjects)
-                }
-
-                if let supplementaryBurnPath = self.supplementaryFolder(of: options), self.cancelled == false {
-                    thread.name = NSLocalizedString("Burning...", comment: "")
-                    thread.status = NSLocalizedString("Adding Supplementary folder...", comment: "")
-                    if manager.fileExists(atPath: supplementaryBurnPath) {
-                        let enumerator = manager.enumerator(atPath: supplementaryBurnPath)
-                        while let file = enumerator?.nextObject() as? String {
-                            try? manager.copyItem(atPath: String(format: "%@/%@", supplementaryBurnPath, file), toPath: String(format: "%@/%@", burnFolder, file))
-                        }
-                    } else {
-                        self.preferences.set(false, for: ApplicationPreferences.burnSupplementaryFolder)
-                    }
-                }
-
-                if options.addsReports && self.cancelled == false {
-                    thread.name = NSLocalizedString("Burning...", comment: "")
-                    thread.status = NSLocalizedString("Adding Reports...", comment: "")
-
-                    let studies = NSMutableArray()
-
-                    for im in dbObjects ?? [] {
-                        let image = im as AnyObject
-                        if image.value(forKeyPath: "series.study.reportURL") != nil {
-                            if let study = image.value(forKeyPath: "series.study"), studies.contains(study) == false {
-                                studies.add(study)
-                            }
-                        }
-                    }
-
-                    for case let study as DicomStudy in studies {
-                        let reportURL = study.value(forKey: "reportURL") as? NSString
-                        let modality = self.cleanString(forFile: study.value(forKey: "modality") as? String) ?? "(null)"
-                        let date = self.cleanString(forFile: BrowserController.dateTime(withSecondsFormat: study.value(forKey: "date") as? Date)) ?? "(null)"
-
-                        if reportURL?.hasPrefix("http://") == true || reportURL?.hasPrefix("https://") == true {
-                            var enc: UInt = 0
-                            let urlContent = URL(string: reportURL! as String).flatMap { try? NSString(contentsOf: $0, usedEncoding: &enc) }
-
-                            try? urlContent?.write(toFile: String(format: "%@/Report-%@ %@.%@", burnFolder, modality, date, self.cleanString(forFile: reportURL!.pathExtension) ?? "(null)"), atomically: true, encoding: enc)
-                        } else {
-                            // Convert to PDF
-
-                            // A report that cannot become a PDF goes on the medium as it is.
-                            var pdfPath: String?
-                            do {
-                                pdfPath = try study.reportPDFInTmp()
-                            } catch {
-                                let e = StudyDocumentError.exception(of: error)
-                                NSLog("****** report not converted to PDF for the medium, copied as it is: %@", e.reason ?? e.name.rawValue)
-                            }
-
-                            if ((pdfPath as NSString?)?.length ?? 0) == 0 || manager.fileExists(atPath: pdfPath!) == false {
-                                if let reportURL = reportURL {
-                                    try? manager.copyItem(atPath: reportURL as String, toPath: String(format: "%@/Report-%@ %@.%@", burnFolder, modality, date, self.cleanString(forFile: reportURL.pathExtension) ?? "(null)"))
-                                }
-                            } else {
-                                try? manager.copyItem(atPath: pdfPath!, toPath: String(format: "%@/Report-%@ %@.pdf", burnFolder, modality, date))
-                            }
-                            // The PDF in the temporary folder is ours to remove once on the medium.
-                            if let pdfPath { try? manager.removeItem(atPath: pdfPath) }
-                        }
-
-                        if self.cancelled {
-                            break
-                        }
-                    }
-                }
-            }
-
-            if options.encrypted && self.cancelled == false {
-                if self.cancelled == false {
-                    thread.name = NSLocalizedString("Burning...", comment: "")
-                    thread.status = NSLocalizedString("Encrypting...", comment: "")
-
-                    // ZIP method - zip test.zip /testFolder -r -e -P hello
-
-                    BrowserController.encryptFileOrFolder(burnFolder, inZIPFile: ((burnFolder as NSString).deletingLastPathComponent as NSString).appendingPathComponent("encryptedDICOM.zip"), password: job.password)
-                    onMainActor { self.password = "" }
-
-                    try? manager.removeItem(atPath: burnFolder)
-                    try? manager.createDirectory(atPath: burnFolder, withIntermediateDirectories: true, attributes: nil)
-
-                    try? manager.moveItem(atPath: ((burnFolder as NSString).deletingLastPathComponent as NSString).appendingPathComponent("encryptedDICOM.zip"), toPath: (burnFolder as NSString).appendingPathComponent("encryptedDICOM.zip"))
-                    try? (NSLocalizedString("The images are encrypted with a password in this ZIP file: first, unzip this file to read the content. Use an Unzip application to extract the files.", comment: "") as NSString).write(toFile: (burnFolder as NSString).appendingPathComponent("ReadMe.txt"), atomically: true, encoding: String.Encoding.ascii.rawValue)
-                }
+            default:
+                break
             }
 
             thread.name = NSLocalizedString("Burning...", comment: "")
-            thread.status = String(format: NSLocalizedString("Writing %3.2fMB...", comment: ""), Double(Float(self.getSizeOfDirectory(burnFolder).int64Value / 1024)))
+            thread.status = NSLocalizedString("Writing DICOMDIR...", comment: "")
+            // What the DICOMDIR does not list goes on the medium all the same.
+            unlisted = try DicomDir.index(folder: burnFolder).keys.map { burnFolder + "/" + $0 }
+            if options.includesWeasis && !self.cancelled,
+               PortableMedia.available(in: Bundle.main.resourceURL) {
+                try DICOMFolderExport.installPortableViewer(at: burnFolder,
+                    expected: Set(newFiles.compactMap { $0 as? String }).subtracting(unlisted), cancelled: { self.cancelled })
+                // Keep the user's local configuration overrides within the supplied package.
+                let resource = URL(fileURLWithPath: burnFolder).appendingPathComponent("weasis")
+                for path in Horos.weasisCustomizationPaths().reversed() where manager.fileExists(atPath: path) {
+                    let source = URL(fileURLWithPath: path)
+                    try PortableMedia.checkTree(source)
+                    guard let entries = manager.enumerator(atPath: path) else { throw CocoaError(.fileReadUnknown) }
+                    while let relative = entries.nextObject() as? String {
+                        if relative.hasSuffix(".DS_Store") { continue }
+                        let dest = resource.appendingPathComponent(relative)
+                        if entries.fileAttributes?[.type] as? FileAttributeType == .typeDirectory {
+                            try manager.createDirectory(at: dest, withIntermediateDirectories: true)
+                        } else {
+                            if manager.fileExists(atPath: dest.path) { try manager.removeItem(at: dest) }
+                            try manager.copyItem(at: source.appendingPathComponent(relative), to: dest)
+                        }
+                    }
+                }
+            }
 
-            let finalSize = String(format: NSLocalizedString("Final files size to burn: %3.2fMB", comment: ""), Double(Float(self.getSizeOfDirectory(burnFolder).int64Value / 1024)))
-            onMainActor { self.finalSizeField?.stringValue = finalSize }
-        }) {
-            _N2LogExceptionImpl(e, false, "-[BurnerWindowController prepareCDContent::]")
-        }
-    }
+            if options.addsHTML && self.cancelled == false {
+                thread.name = NSLocalizedString("Burning...", comment: "")
+                thread.status = NSLocalizedString("Adding HTML pages...", comment: "")
+                if !self.addHTMLPages(to: burnFolder, of: originalDbObjects) {
+                    self.cancelled = true
+                    return
+                }
+            }
 
-    /// The supplementary folder to put on the medium, nil when none. A path
-    /// that cannot be used turns the option off in the preferences, so that the
-    /// window's checkbox, bound to it, shows it off.
-    nonisolated private func supplementaryFolder(of options: BurnOptions) -> String? {
-        guard let folder = options.usableSupplementaryFolder(exists: { FileManager.default.fileExists(atPath: $0) }) else {
-            preferences.set(false, for: ApplicationPreferences.burnSupplementaryFolder)
-            return nil
+            if options.includesSupplementaryFolder && self.cancelled == false {
+                thread.name = NSLocalizedString("Burning...", comment: "")
+                thread.status = NSLocalizedString("Adding Supplementary folder...", comment: "")
+                // It was there when the burn started: gone since, it stops the burn
+                // rather than leave a medium without it.
+                guard let supplementaryBurnPath = options.usableSupplementaryFolder() else {
+                    throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: options.supplementaryFolderPath ?? ""])
+                }
+                let source = URL(fileURLWithPath: supplementaryBurnPath)
+                try PortableMedia.checkTree(source)
+                for item in try manager.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) {
+                    if self.cancelled { throw CocoaError(.userCancelled) }
+                    try manager.copyItem(at: item, to: URL(fileURLWithPath: burnFolder).appendingPathComponent(item.lastPathComponent))
+                }
+            }
+
+            if options.addsReports && self.cancelled == false {
+                thread.name = NSLocalizedString("Burning...", comment: "")
+                thread.status = NSLocalizedString("Adding Reports...", comment: "")
+
+                let studies = NSMutableArray()
+
+                for im in dbObjects ?? [] {
+                    let image = im as AnyObject
+                    if image.value(forKeyPath: "series.study.reportURL") != nil {
+                        if let study = image.value(forKeyPath: "series.study"), studies.contains(study) == false {
+                            studies.add(study)
+                        }
+                    }
+                }
+
+                var skipped = 0
+                for case let study as DicomStudy in studies {
+                    if self.cancelled { break }
+                    let modality = self.cleanString(forFile: study.value(forKey: "modality") as? String) ?? "(null)"
+                    let date = self.cleanString(forFile: BrowserController.dateTime(withSecondsFormat: study.value(forKey: "date") as? Date)) ?? "(null)"
+                    let report = MediaReport(folder: URL(fileURLWithPath: burnFolder), modality: modality, date: date)
+                    do {
+                        guard let path = study.value(forKey: "reportURL") as? String, !path.isEmpty else {
+                            throw CocoaError(.fileReadInvalidFileName)
+                        }
+                        if let url = URL(string: path), ["http", "https"].contains(url.scheme?.lowercased()) {
+                            try report.download(url) { self.cancelled }
+                        } else {
+                            var pdfPath: String?
+                            let fromItsSR = job.openedReports.rowsConvertingTheirSR.contains(study.objectID)
+                            do {
+                                pdfPath = try study.reportPDFInTmp(fromItsSR: fromItsSR)
+                            } catch {
+                                // The document here may be an earlier one: left out, and said, rather than burned.
+                                if fromItsSR { throw error }
+                                NSLog("Report not converted to PDF for the medium. Copying the original.")
+                            }
+                            defer {
+                                if let pdfPath { try? manager.removeItem(atPath: pdfPath) }
+                            }
+                            if let pdfPath, !pdfPath.isEmpty, manager.fileExists(atPath: pdfPath) {
+                                try manager.copyItem(atPath: pdfPath, toPath: report.destination(extension: "pdf").path)
+                            } else {
+                                try manager.copyItem(atPath: path, toPath: report.destination(extension: (path as NSString).pathExtension).path)
+                            }
+                        }
+                    } catch {
+                        if self.cancelled { break }
+                        skipped += 1
+                    }
+                }
+                if skipped > 0 && !self.cancelled {
+                    let message = String(format: NSLocalizedString("Reports omitted from the medium: %ld. The remaining files will be included.", comment: ""), skipped)
+                    onMainRunLoop {
+                        let alert = NSAlert()
+                        alert.messageText = NSLocalizedString("Adding Reports...", comment: "")
+                        alert.informativeText = message
+                        alert.runModal()
+                    }
+                }
+            }
         }
-        return options.includesSupplementaryFolder ? folder : nil
+
+        if options.encrypted && !self.cancelled {
+            defer { onMainActor { self.password = "" } }
+            guard let password = job.password, !password.isEmpty else { throw CocoaError(.fileWriteNoPermission) }
+            thread.status = NSLocalizedString("Encrypting...", comment: "")
+            let archive = burnFolder + ".zip"
+            defer { try? manager.removeItem(atPath: archive) }
+            try ProtectedZipArchiver().archive(items: [burnFolder], to: archive, password: password, strongEncryption: job.strongEncryption,
+                                               deletingSources: false)
+            try manager.removeItem(atPath: burnFolder)
+            try manager.createDirectory(atPath: burnFolder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            try manager.moveItem(atPath: archive, toPath: (burnFolder as NSString).appendingPathComponent("encryptedDICOM.zip"))
+            let instructions = job.strongEncryption
+                ? NSLocalizedString("The images are encrypted with a password in this ZIP file: first, unzip this file to read the content. Use an unzip application that supports AES-256 to extract the files.", comment: "ReadMe.txt of an encrypted medium")
+                : NSLocalizedString("The images are encrypted with a password in this ZIP file: first, unzip this file to read the content. Use an Unzip application to extract the files.", comment: "")
+            try instructions.write(toFile: (burnFolder as NSString).appendingPathComponent("ReadMe.txt"), atomically: true, encoding: .utf8)
+        }
+
+        thread.name = NSLocalizedString("Burning...", comment: "")
+        thread.status = String(format: NSLocalizedString("Writing %3.2fMB...", comment: ""), Double(Float(self.getSizeOfDirectory(burnFolder).int64Value / 1024)))
+
+        let finalSize = String(format: NSLocalizedString("Final files size to burn: %3.2fMB", comment: ""), Double(Float(self.getSizeOfDirectory(burnFolder).int64Value / 1024)))
+        onMainActor { self.finalSizeField?.stringValue = finalSize }
+        if !unlisted.isEmpty && !self.cancelled {
+            let count = unlisted.count
+            // Not waited for: this thread has the queues of the databases.
+            onMainRunLoop { DICOMFolderExport.presentUnlistedFiles(count: count) }
+        }
     }
 
     @IBAction @objc(estimateFolderSize:)
@@ -1448,23 +1642,25 @@ public final class BurnerWindowController: NSWindowController, NSWindowDelegate 
         var size = 0
         let manager = FileManager.default
 
-        for file in files ?? [] {
-            let fattrs = (file as? String).flatMap { try? manager.attributesOfItem(atPath: $0) } as NSDictionary?
-            size += Int(truncatingIfNeeded: (fattrs?.fileSize() ?? 0) / 1024)
+        let options = BurnOptions(preferences)
+        let media = mediaContent(anonymized: options.anonymized).files
+
+        for file in media {
+            let attributes = (file as? String).flatMap { try? manager.attributesOfItem(atPath: $0) }
+            let bytes = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
+            size += Int(truncatingIfNeeded: bytes / 1024)
         }
 
-        let options = BurnOptions(preferences)
-
         if options.includesWeasis {
-            size += 17 * 1024 // About 17MB
+            size += PortableMedia.packageBytes(in: Bundle.main.resourceURL) / 1024
         }
 
         // The size of the folder as the preference writes it, its tilde not expanded.
-        if supplementaryFolder(of: options) != nil {
+        if options.includesSupplementaryFolder && !options.lacksSupplementaryFolder {
             size += Int(getSizeOfDirectory(options.supplementaryFolderPath).int64Value)
         }
 
-        sizeField?.stringValue = String(format: "%@ %d  %@ %3.2fMB", NSLocalizedString("No of files:", comment: ""), Int32(truncatingIfNeeded: files?.count ?? 0), NSLocalizedString("Files size (without compression):", comment: ""), Double(size) / 1024.0)
+        sizeField?.stringValue = String(format: "%@ %d  %@ %3.2fMB", NSLocalizedString("No of files:", comment: ""), Int32(truncatingIfNeeded: media.count), NSLocalizedString("Files size (without compression):", comment: ""), Double(size) / 1024.0)
     }
 
     // MARK: -

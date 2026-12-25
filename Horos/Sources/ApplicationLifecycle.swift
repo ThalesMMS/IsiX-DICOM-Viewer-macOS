@@ -39,6 +39,7 @@
 
 import Cocoa
 import CoreData
+import IsiXDatabase
 import IsiXPreferences
 import IsiXStorage
 
@@ -60,7 +61,8 @@ import IsiXStorage
     /// runs out; Quit ends the process.
     func run() {
         let dialog = NSPanel.alert(withTitle: DatabaseLocation.dataDirectoryName, message: message,
-                                   defaultButton: "Quit", alternateButton: "Continue", icon: nil)
+                                   defaultButton: NSLocalizedString("Quit", comment: ""),
+                                   alternateButton: NSLocalizedString("Continue", comment: ""), icon: nil)
         let session = NSApp.beginModalSession(for: dialog)
         let deadline = Date.timeIntervalSinceReferenceDate + DatabaseVolume.waitLimit
         waiting: while true {
@@ -96,6 +98,16 @@ import IsiXStorage
     @MainActor private enum Once {
         static var initialized = false
         static var pluginManager: PluginManager?
+        /// The hold on the database this process opened, kept to its end.
+        static var databaseUse: DatabaseUseLock?
+        /// The hold on the temporary folder, which the copies one user opens
+        /// share, on different databases too, kept to the end of the process.
+        /// Made without asking the file manager for that folder: it raises when
+        /// the folder cannot be made, and a raise in here ends the process.
+        static let temporaryFolder = TemporaryFolderUse(in: NSTemporaryDirectory())
+        /// What arrives before the application controller and AppKit take it.
+        static let requests = LaunchRequests(openFiles: { appController?.externalRequests.open(files: $0) },
+                                             openLink: { appController?.externalRequests.open(link: $0) })
     }
 
     private unowned let controller: AppController
@@ -151,6 +163,10 @@ import IsiXStorage
         Task { await ActivityThread.runUnlisted(name: "DNS resolve") { AppController.DNSResolve(nil) } }
 
         Once.initialized = true
+        // From here on, another copy leaves this one its temporary files.
+        _ = Once.temporaryFolder
+        // Before the first alert, and before the database opens.
+        Once.requests.receive()
 
         srandom(UInt32(truncatingIfNeeded: time(nil)))
 
@@ -163,6 +179,10 @@ import IsiXStorage
         ApplicationPreferencesSetup.register()
 
         waitForDatabaseVolumes(preferences: PreferencesSource.process.preferences)
+
+        // Before the first thing a start moves or deletes: the folders of the
+        // database and the temporary one are those of a copy already open.
+        if !DatabaseFirstUse.hasPendingChoice { takeDatabase() }
 
         // Before the main menu's nib binds the Web Portal's accounts, which
         // opens them: an import from the earlier versions' folder must come first.
@@ -181,11 +201,9 @@ import IsiXStorage
                 PluginUpdateRecovery.shouldOfferDatabaseRebuild(loadingFileExists: true, pluginMarkerExists: pluginMarkerExists) {
                 let result = HorosAlertPanel.runInformational(title: NSLocalizedString("IsiX DICOM Viewer crashed during last startup", comment: ""), message: NSLocalizedString("Previous crash is maybe related to a corrupt database or corrupted images.\r\rShould I run IsiX DICOM Viewer in Protected Mode (recommended) (no images displayed)? To allow you to delete the crashing/corrupted images/studies.\r\rOr Should I rebuild the local database? All albums, comments and status will be lost.", comment: ""), defaultButton: NSLocalizedString("Continue normally", comment: ""), alternateButton: NSLocalizedString("Protected Mode", comment: ""), otherButton: NSLocalizedString("Rebuild Database", comment: ""))
 
-                if result == HorosAlertPanel.otherResponse {
-                    NEEDTOREBUILD = true
-                    COMPLETEREBUILD = true
-                }
                 if result == HorosAlertPanel.alternateResponse { ProtectedMode.activate() }
+                withdrawIndex(for: result == HorosAlertPanel.otherResponse ? .rebuildDatabase
+                    : result == HorosAlertPanel.alternateResponse ? .protectedMode : .continueNormally)
             }
 
             if let path {
@@ -214,6 +232,76 @@ import IsiXStorage
         if !DatabaseFirstUse.hasPendingChoice {
             Reports.checkForWordTemplates()
             Reports.checkForPagesTemplate()
+        }
+    }
+
+    /// Takes the database this process opens, or ends here when another copy of
+    /// the application has it: two of them would write in one index, and this one
+    /// would clear, on opening and on quitting, the folders the other one is
+    /// receiving into. A copy that restarts opens only once the former process has
+    /// ended, and finds the database free.
+    private static func takeDatabase() {
+        // The folder the database opens in, which an alias may stand for.
+        guard let folder = (DicomDatabase.defaultBaseDirPath() as NSString?)?.resolvingSymlinksAndAliases() else { return }
+        switch DatabaseUseLock.take(inFolder: folder) {
+        case .taken(let lock):
+            Once.databaseUse = lock
+        case .unavailable(let error):
+            NSLog("---- whether another copy uses the database in %@ cannot be known here: %@", folder as NSString, error.localizedDescription as NSString)
+        case .inUse(let holder):
+            NSLog("******** the database in %@ is open in another copy of the application (process %d): this one ends", folder as NSString, holder ?? 0)
+            // None to show when it is another user's, or another Mac's.
+            let other = holder.flatMap { NSRunningApplication(processIdentifier: $0) }
+            let message = String(format: NSLocalizedString("Another copy of IsiX DICOM Viewer is using the database in %@. Two copies cannot use the same database at the same time.\n\nTo use this copy, quit the other one first and open this one again.", comment: "A second copy opened on the same database"), folder as NSString)
+            let quit = NSLocalizedString("Quit", comment: "")
+            let answer = HorosAlertPanel.runCritical(title: NSLocalizedString("IsiX DICOM Viewer is already open", comment: "A second copy opened on the same database"), message: message,
+                                                     defaultButton: other == nil ? quit : NSLocalizedString("Show Open Copy", comment: "A second copy opened on the same database: button that brings the first one to the front"),
+                                                     alternateButton: other == nil ? nil : quit, otherButton: nil)
+            if let other, answer == HorosAlertPanel.defaultResponse {
+                NSApp.yieldActivation(to: other)
+                other.activate(from: .current, options: [.activateAllWindows])
+            }
+            abandonLaunch()
+        }
+    }
+
+    /// The temporary folder and the TLS files of an earlier run: only once no
+    /// other copy has the database, and while none has any other open.
+    private static func removeTemporaryFolder() {
+        Once.temporaryFolder.whileAlone {
+            DICOMTLS.eraseKeys()
+            try? FileManager.default.removeItem(atPath: FileManager.default.tmpDirPath())
+        }
+    }
+
+    /// Carries out Rebuild Database after a start that did not finish: before the
+    /// database opens, as opening its index may be what ends the application. The
+    /// opening finds none and rebuilds it. One that cannot be moved opens as it is,
+    /// and so does one whose files are on a volume that is not mounted.
+    private static func withdrawIndex(for choice: FailedStartChoice) {
+        guard let folder = DicomDatabase.defaultBaseDirPath(), let index = DicomDatabase.sqlFilePath(forBasePath: folder) else { return }
+        do {
+            guard let backup = try IndexWithdrawal.carryOut(choice, index: index, versionFile: (folder as NSString).appendingPathComponent("DB_VERSION"),
+                                                               dataFolder: DatabaseVolume.dataFolder(ofDatabaseIn: folder),
+                                                               resolvingLinks: { ($0 as NSString).resolvingSymlinksAndAliases() }) else { return }
+            NSLog("---- the database is rebuilt as asked after a start that did not finish; its former index is in %@", backup as NSString)
+            // Exported to the plugins of the former SDK; nothing here reads them.
+            NEEDTOREBUILD = true
+            COMPLETEREBUILD = true
+        } catch let missing as IndexWithdrawal.MissingDataFolder {
+            NSLog("******** the database in %@ is not rebuilt: its data folder, %@, is not there", folder as NSString, missing.folder as NSString)
+            let message = if let volume = missing.volume {
+                String(format: NSLocalizedString("The database will not be rebuilt, because its images are on the volume %@, which is not mounted.\n\nIts index was left as it is. Connect the volume before you rebuild the database.", comment: "Rebuild Database chosen after a start that did not finish"), volume as NSString)
+            } else {
+                String(format: NSLocalizedString("The database will not be rebuilt, because the folder of its images was not found: %@\n\nIts index was left as it is.", comment: "Rebuild Database chosen after a start that did not finish"), missing.folder as NSString)
+            }
+            HorosAlertPanel.runCritical(title: NSLocalizedString("Rebuild Database", comment: ""), message: message,
+                                        defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+        } catch {
+            NSLog("******** the index of %@ could not be set aside: %@", folder as NSString, error.localizedDescription as NSString)
+            HorosAlertPanel.runCritical(title: NSLocalizedString("Rebuild Database", comment: ""),
+                                        message: String(format: NSLocalizedString("The database will not be rebuilt, because its current index could not be set aside: %@\n\nThe database will open as it is.", comment: "Rebuild Database chosen after a start that did not finish"), error.localizedDescription as NSString),
+                                        defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
         }
     }
 
@@ -270,15 +358,15 @@ import IsiXStorage
                                                        chosenFolder: preferences[DatabasePreferences.databaseLocationURL]),
            !FileManager.default.fileExists(atPath: volume) {
             let chosen = preferences[DatabasePreferences.databaseLocationURL] ?? "(null)"
-            DatabaseVolumeWait(volume: volume, message: String(format: NSLocalizedString("IsiX DICOM Viewer is configured to use the database located at %@. This volume is currently not available, most likely because it hasn't yet been mounted by the system, or because it is not plugged in or is turned off, or because you don't have write permissions for this location. IsiX DICOM Viewer will wait for a few minutes, then give up and switch to a database in the current user's home directory.", comment: ""), chosen as NSString)).run()
+            DatabaseVolumeWait(volume: volume, message: String(format: NSLocalizedString("IsiX DICOM Viewer is configured to use the database located at %@. This volume is currently not available: the system may not have mounted it yet, it may be unplugged or turned off, or you may not have write permission for this location. IsiX DICOM Viewer will wait for a few minutes, then open the database in the current user's home directory for this launch only. The next launch will look for this volume again. To change the location permanently, choose another one in Settings > Database.", comment: "Alert while a launch waits for the volume of the database"), chosen as NSString)).run()
+            SandboxFileAccess.restore(onVolumeJustMounted: volume)
 
             if let exception = HorosObjCException.caught({
                 dataBasePath = DicomDatabase.baseDirPath(forMode: Int32(truncatingIfNeeded: preferences[DatabasePreferences.databaseLocation]),
                                                          path: preferences[DatabasePreferences.databaseLocationURL])
             }) {
                 _ = exception
-                // The Documents folder instead, kept from now on, or for this
-                // launch alone when the launch was given its location.
+                // The Documents folder instead, for this launch alone.
                 ApplicationPreferencesSetup.fallBackToDocumentsDatabase()
             }
         }
@@ -288,11 +376,11 @@ import IsiXStorage
         // waited for too.
         dataBasePath = DicomDatabase.baseDirPath(forPath: dataBasePath) // the data directory's path
         // An alias in DBFOLDER_LOCATION is not followed to its volume.
-        let dataFolderLocation = ((dataBasePath as NSString?)?.appendingPathComponent("DBFOLDER_LOCATION"))
-            .flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }
+        let dataFolderLocation = DatabaseVolume.dataFolder(ofDatabaseIn: dataBasePath)
         if let volume = DatabaseVolume.dataVolume(dataFolderLocation: dataFolderLocation),
            !FileManager.default.fileExists(atPath: volume) {
             DatabaseVolumeWait(volume: volume, message: String(format: NSLocalizedString("IsiX DICOM Viewer is configured to use the database with data located at %@. This volume is currently not available, most likely because it hasn't yet been mounted by the system, or because it is not plugged in or is turned off, or because you don't have write permissions for this location. IsiX DICOM Viewer will wait for a few minutes, then give up and ignore this highly dangerous situation.", comment: ""), (dataFolderLocation ?? "(null)") as NSString)).run()
+            SandboxFileAccess.restore(onVolumeJustMounted: volume)
         }
     }
 
@@ -303,8 +391,10 @@ import IsiXStorage
             appController = self.controller
             OsiriX = self.controller
 
-            DICOMTLS.eraseKeys()
-            try? FileManager.default.removeItem(atPath: FileManager.default.tmpDirPath())
+            ExportWorkspace.recover()
+            // With first use to answer, whether another copy has the database is
+            // known only then, and it may be using this folder.
+            if !DatabaseFirstUse.hasPendingChoice { ApplicationLifecycle.removeTemporaryFolder() }
 
             if let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .localDomainMask).first,
                let bundleName = Bundle.main.object(forInfoDictionaryKey: kCFBundleNameKey as String) as? String,
@@ -334,11 +424,12 @@ import IsiXStorage
     // MARK: - Launch
 
     /// -applicationWillFinishLaunching: the database chosen at first use, the
-    /// menus, DCMTK and the listener, the database and browser classes, the
-    /// Web Portal, Bonjour, XML-RPC, the presets menus, the launch count and
-    /// the files an interrupted run left in the temporary folders.
+    /// menus, DCMTK, the files an interrupted run left in the temporary folders
+    /// and then the listener, the database and browser classes, the Web Portal,
+    /// Bonjour, XML-RPC, the presets menus and the launch count.
     func willFinishLaunching() {
         // The event that launched the app: the link itself when one did.
+        if Once.requests.receivedLink { launchedForURL = true }
         if let launch = NSAppleEventManager.shared().currentAppleEvent,
            launch.eventClass == AEEventClass(kInternetEventClass), launch.eventID == AEEventID(kAEGetURL) {
             launchedForURL = true
@@ -352,6 +443,8 @@ import IsiXStorage
                 exit(0)
             }
             ApplicationPreferencesSetup.useDefaultDatabaseLocation()
+            ApplicationLifecycle.takeDatabase()
+            ApplicationLifecycle.removeTemporaryFolder()
             browser?.completeFirstUseDatabaseSetup()
             // Whatever had to wait for the database chosen at first use.
             DatabaseFirstUse.databaseDidOpen()
@@ -382,6 +475,9 @@ import IsiXStorage
 
         appController = controller
         controller.initDCMTK()
+        // Before the listener starts: it writes in the temporary folder what it is
+        // receiving, which would be taken for the leftovers of an interrupted run.
+        moveInterruptedFilesToIncoming()
         controller.restartSTORESCP()
 
         DicomDatabase.initializeDicomDatabaseClass()
@@ -424,8 +520,6 @@ import IsiXStorage
         ApplicationPreferencesSetup.applyViewerValues()
 
         controller.initTilingWindows()
-
-        moveInterruptedFilesToIncoming()
     }
 
     /// What a run that ended abruptly left in the temporary and decompression
@@ -456,6 +550,7 @@ import IsiXStorage
     func didFinishLaunching() {
         ViewerController.installROIInterchangeMenuItems()
         ViewerLengthRatio.installMenuItem()
+        ViewerMSKMeasurements.shared.install()
         ViewerStructureCommand.installMenuItem()
         ViewerController.installRegistrationMenuItems()
         ViewerController.installSeriesListPlacementMenuItems()
@@ -466,6 +561,7 @@ import IsiXStorage
         BrowserController.installSurgicalProcedureImportMenu()
         DatabaseStudyCommands.installMenuItem()
         ViewerMasksCommands.installMenuItems()
+        ViewerWindowCommands.install()
 
         // The progress of the running activities on the Dock icon.
         DockProgress.shared.start()
@@ -474,6 +570,8 @@ import IsiXStorage
         ROISeriesPropagation.start()
         // The labels of ratios of two lengths, written again when a length changes.
         ROIRatioLabels.start()
+        // The PI-RADS drafts not saved when the session ended, as their studies open.
+        ProstateReportEditor.offerKeptDraftsAsStudiesOpen()
         controller.receivingIndicator.start()
 
         processGraph.dicomListener.observeSessionSwitches()
@@ -526,9 +624,14 @@ import IsiXStorage
             Task { await ActivityThread.runUnlisted(name: "Preferences from URL") { OSIGeneralPreferencePanePref.addPreferences(from: url) } }
         }
 
+        if let reports = browser?.reports {
+            _ = LaunchEnd.keeps("CopiesOfReportsKeptWhileQuitting") { reports.tellCopiesKeptWhileQuitting() }
+        }
+        _ = LaunchEnd.keeps("ReportDraftsKeptAtTheEndOfTheSession") { KeptReportDrafts.process.offer() }
         // What was asked for during the launch and has a modal window is
         // shown from now on, from the main run loop.
         LaunchEnd.reach()
+        LaunchedWindow.checkSoon(browser?.window)
         // Which application the system gives the links to: looked at now,
         // with nothing modal, since a link may be what launched the app.
         LinkSchemeStartupCheck(preferences: preferences).run()
@@ -574,7 +677,7 @@ import IsiXStorage
             return
         }
 
-        browser?.syncReportsIfNecessary()
+        browser?.reports.applicationBecameActive()
 
         if !preferences[NetworkPreferences.hidesListenerErrors] { // Server mode
             if (browser?.window?.isMiniaturized ?? false) || !(browser?.window?.isVisible ?? false) {
@@ -703,13 +806,14 @@ import IsiXStorage
         NSLog("******** the application moved to Applications and could not quit: a quit is under way or a modal window is open")
     }
 
-    /// Ends the process for a launch that cannot go on, once the database is
-    /// open: the listener and an import of the incoming folder may be running
-    /// by then, an alert having served the main run loop, and `exit()` would
-    /// destroy the static objects of the DICOM library under them. Nothing of
-    /// this launch is worth an orderly quit, which would also put what waits
-    /// in the incoming folder in the Trash: the process ends at once, without
-    /// running static destructors, and the next launch finds the folder as it was.
+    /// Ends the process for a launch that cannot go on: before the database is
+    /// open, when another copy has it, or after. Once it is open, the listener
+    /// and an import of the incoming folder may be running, an alert having
+    /// served the main run loop, and `exit()` would destroy the static objects of
+    /// the DICOM library under them. Nothing of this launch is worth an orderly
+    /// quit, which would also put what waits in the incoming folder in the Trash:
+    /// the process ends at once, without running static destructors, and the next
+    /// launch finds the folder as it was.
     static func abandonLaunch() -> Never {
         PreferencesSource.process.processGraph.preferences.synchronize()
         _exit(0)
@@ -748,7 +852,7 @@ import IsiXStorage
             agrees: { [unowned self] asking in
                 // Drain the modal panel's temporary objects before AppKit
                 // enters its termination loop.
-                autoreleasepool { BrowserQuitAgreement(browser: self.browser).allowsQuit(asking: asking) }
+                autoreleasepool { BrowserQuitAgreement(browser: self.browser, goesOnQuitting: true).allowsQuit(asking: asking) }
             },
             begin: { [unowned self] in
                 self.processGraph.databaseIngest.stopScheduler()
@@ -763,6 +867,7 @@ import IsiXStorage
             // destroys DCMTK crashed quitting.
             stopImports: { IncomingImportGate.shared.stop() },
             resumeImports: { IncomingImportGate.shared.reopen() },
+            stopDeletion: { [processGraph] deadline in processGraph.deleteQueue?.stop(before: deadline) ?? true },
             // exit() destroys DCMTK's static loggers while a listener thread
             // that is still running reads them: the listener reads its abort
             // only after waiting up to a second for an association, so a fixed
@@ -816,8 +921,9 @@ import IsiXStorage
 
     /// -applicationWillTerminate: the viewers closed, the threads cancelled,
     /// the database window, the Web Portal, Bonjour and DCMTK put away, and the
-    /// temporary folders emptied: what is still in the incoming folder goes to
-    /// the Trash, where it stays recoverable.
+    /// temporary folders emptied: what is still in the incoming folder, or was
+    /// taken from it to be converted, goes to the Trash, where it stays
+    /// recoverable, or stays for the next opening while the import is paused.
     func willTerminate() {
         // Every orderly end comes through here, also one that did not come
         // through the Quit command (the Dock, the system shutting down): the
@@ -825,7 +931,8 @@ import IsiXStorage
         // asked for.
         PluginManager.endProtectForCrash()
 
-        DICOMTLS.eraseKeys()
+        // Another copy still open goes on using them, and erases them as it quits.
+        Once.temporaryFolder.whileAlone { DICOMTLS.eraseKeys() }
 
         xmlrpcNetworkServer = nil
         controller.xmlrpcServer = nil
@@ -855,34 +962,69 @@ import IsiXStorage
         let database = processGraph.activeLocalDatabase
         ApplicationLifecycle.empty(database?.dumpDirPath(), named: "dumpDirectory")
 
-        let keepsIncoming = preferences[DatabasePreferences.keepsIncomingFolderFiles] || reopensAtOnce
-        if !keepsIncoming {
+        clearReceptionFolders(of: database)
+
+        // What another copy still open has there is left to it.
+        Once.temporaryFolder.whileAlone {
+            // Delete all process_state files
+            let processFolder = String(cString: HorosDICOMProcessFolder())
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: processFolder)) ?? [] where name.hasPrefix("process_state-") {
+                try? FileManager.default.removeItem(atPath: (processFolder as NSString).appendingPathComponent(name))
+            }
+
+            try? FileManager.default.removeItem(atPath: (FileManager.default.tmpDirPath() as NSString).appendingPathComponent("zippedCD"))
+
+            ApplicationLifecycle.empty(FileManager.default.tmpDirPath(), named: "tmpDirPath")
+        }
+
+        // The threads of the exports were cancelled and waited for, but one may
+        // still be reading a file, and one on the main thread is under this call.
+        ExportPublication.withdrawAll(before: Date().addingTimeInterval(QuitTimeLimits.person.each))
+    }
+
+    /// The folders a received file goes through before it is in the database.
+    /// TEMP.noindex holds receptions that did not end, and is deleted. A file in
+    /// DECOMPRESSION.noindex was received whole and taken from the incoming folder
+    /// to be converted, or could not be converted: it is the only copy, as in the
+    /// incoming folder, and both go to the Trash, or stay when they are the queue
+    /// of the next opening.
+    private func clearReceptionFolders(of database: DicomDatabase?) {
+        let admission = database.map { processGraph.databaseIngest.admission(of: $0) }
+        let queue = IncomingQueueOnQuit(keptByPreference: preferences[DatabasePreferences.keepsIncomingFolderFiles],
+                                        reopensAtOnce: reopensAtOnce,
+                                        pauseAnnounced: database?.incomingImportWaitingForSpace ?? false,
+                                        volumeFull: admission?.isVolumeFull() ?? false,
+                                        indexClosed: admission?.indexIsClosed ?? false)
+        if !queue.keepsUnfinishedReceptions {
             ApplicationLifecycle.empty(database?.tempDirPath(), named: "tempDirectory")
-            ApplicationLifecycle.empty(database?.decompressionDirPath(), named: "decompressionDirectory")
         }
-
-        // Delete all process_state files
-        let processFolder = String(cString: HorosDICOMProcessFolder())
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: processFolder)) ?? [] where name.hasPrefix("process_state-") {
-            try? FileManager.default.removeItem(atPath: (processFolder as NSString).appendingPathComponent(name))
+        if !queue.staysInPlace {
+            ApplicationLifecycle.sendToTrash(database?.decompressionDirPath())
         }
-
-        try? FileManager.default.removeItem(atPath: (FileManager.default.tmpDirPath() as NSString).appendingPathComponent("zippedCD"))
-
-        ApplicationLifecycle.empty(FileManager.default.tmpDirPath(), named: "tmpDirPath")
 
         // EMPTY THE INCOMING.noindex DIRECTORY... into the Trash: what is still there
         // was received and never imported, so it stays recoverable.
         let incomingDirectoryPath = processGraph.databaseIngest.incomingFolderPath(of: database)
-        if FileManager.default.fileExists(atPath: incomingDirectoryPath ?? "") && !keepsIncoming {
-            do {
-                try IncomingFolderOnQuit.sendToTrashIfPending(incomingDirectoryPath ?? "", resultingPath: nil)
-            } catch let incomingError {
-                NSLog("******** FAILED to clean the INCOMING.noindex directory: %@ (%@)", (incomingDirectoryPath ?? "(null)") as NSString, incomingError.localizedDescription as NSString)
-            }
+        if !queue.staysInPlace {
+            ApplicationLifecycle.sendToTrash(incomingDirectoryPath)
+        } else {
+            let waiting = [incomingDirectoryPath, database?.decompressionDirPath()]
+                .reduce(0) { $0 + IncomingFolderOnQuit.pendingEntries(inFolder: $1 ?? "").count }
+            NSLog("---- quit: %ld received file(s) or folder(s) not imported yet stay in place for the next opening", waiting)
         }
 
         _ = FileManager.default.confirmDirectory(atPath: incomingDirectoryPath)
+    }
+
+    /// Sends a folder of received files to the Trash when it holds any, and logs
+    /// one that stays.
+    private static func sendToTrash(_ folder: String?) {
+        guard let folder else { return }
+        do {
+            try IncomingFolderOnQuit.sendToTrashIfPending(folder, resultingPath: nil)
+        } catch {
+            NSLog("******** FAILED to send the received files of %@ to the Trash: %@", folder as NSString, error.localizedDescription as NSString)
+        }
     }
 
     /// Removes a folder of the database or of the application, or moves it to

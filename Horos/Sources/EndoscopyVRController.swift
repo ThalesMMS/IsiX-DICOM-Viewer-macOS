@@ -47,17 +47,11 @@ private func setObject(_ dict: NSMutableDictionary?, _ object: Any?, _ key: Stri
 }
 
 /// [NSString stringWithFormat:@"VRENDOSCOPY-%@", [[fileList objectAtIndex:0] valueForKey:@"uniqueFilename"]],
-/// in the directory of the 3D states of `database`, which is created if missing.
-@MainActor private func endoscopyStatePath(_ fileList: NSArray?, in database: DicomDatabase?) -> String? {
-    let path = database?.statesDirPath()
-    var isDir: ObjCBool = true
-
-    if !FileManager.default.fileExists(atPath: path ?? "", isDirectory: &isDir) && isDir.boolValue {
-        try? FileManager.default.createDirectory(atPath: path ?? "", withIntermediateDirectories: true, attributes: nil)
-    }
+/// in `folder`, the 3D states of the database the window opened from.
+@MainActor private func endoscopyStatePath(_ fileList: NSArray?, in folder: String?) -> String? {
     let unique = (fileList?.object(at: 0) as AnyObject?)?.value(forKey: "uniqueFilename")
     let name = NSString(format: "VRENDOSCOPY-%@", (unique as? NSObject) ?? ("(null)" as NSString))
-    return (path as NSString?)?.appendingPathComponent(name as String)
+    return (folder as NSString?)?.appendingPathComponent(name as String)
 }
 
 /// The VRController of the endoscopy window: its 3D view looks from the camera
@@ -144,6 +138,7 @@ public final class EndoscopyVRController: VRController {
         // (-horosStateIsSeries) and scissors restore
         // (-horosScissorRestoreRefusal).
         horosSlicesFromFiles = vC.map { !$0.postprocessed() } ?? false
+        horosStatesFolder = shownStatesFolder()
         horosRecordSliceGeometry()
         collect2DPoints(withColour: false)
 
@@ -195,7 +190,7 @@ public final class EndoscopyVRController: VRController {
         // Without a file list, the volume was never given: the view never had
         // a volume, and its state is not the series'.
         guard let files = horosFileList(), files.count > 0 else { return }
-        let str = endoscopyStatePath(files, in: browserWindowGraph?.database)
+        let str = endoscopyStatePath(files, in: horosStatesFolder)
 
         let dict = volumeView?.get3DStateDictionary()
         setObject(dict, horos_curCLUTMenu, "CLUTName")
@@ -209,7 +204,7 @@ public final class EndoscopyVRController: VRController {
 
     public override func load3DState() {
         NSLog("Load Endoscopy 3d State")
-        let str = endoscopyStatePath(horosFileList(), in: browserWindowGraph?.database)
+        let str = endoscopyStatePath(horosFileList(), in: horosStatesFolder)
 
         // The saved state is read when the window holds the series as its
         // files have it, whatever its 2D viewer shows now.

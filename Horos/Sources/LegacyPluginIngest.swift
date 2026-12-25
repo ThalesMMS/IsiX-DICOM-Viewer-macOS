@@ -44,7 +44,8 @@ enum LegacyPluginIngest {
             return nil
         }
         let options = IngestOptions(postNotifications: notify, dicomOnly: dicomOnly, rereadExistingItems: reread,
-                                    generatedByOsiriX: generatedByOsiriX, importedFiles: false, returnArray: true)
+                                    generatedByOsiriX: generatedByOsiriX, importedFiles: false, returnArray: true,
+                                    appliesRoutingRules: true)
         let preset = IngestPreset(name: "legacyPluginAddFiles", source: .plugin, options: options)
         return database.objects(withIDs: DatabaseIngest.process.index(files, preset: preset, in: database))
     }

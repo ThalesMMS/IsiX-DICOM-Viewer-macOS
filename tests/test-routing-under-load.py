@@ -77,7 +77,7 @@ if results:
 
 # --- the send ------------------------------------------------------------------
 at = queue_source.find('private func send(_ batch: [RoutedFile]')
-body = queue_source[at:at + 3000] if at >= 0 else ''
+body = queue_source[at:queue_source.find('\n    }\n', at)] if at >= 0 else ''
 if not body:
     failures.append('RoutingQueue.send(_:to:for:through:) is gone')
 else:

@@ -119,6 +119,45 @@ protocol PlanarPilotRenderer: AnyObject {
 @available(macOS 26.0, *)
 extension PlanarMetal4Renderer: PlanarPilotRenderer {}
 
+/// Draws the last of several pictures once more. A layer that presents with the
+/// Core Animation transaction shows one drawable for each: of two pictures
+/// presented in one, the first stayed on screen and the last, whose graphics are
+/// over it, was never seen. That is what an event does that displays a view and
+/// then changes it, a jump to a slice that is then centred.
+///
+/// A transaction is not told from the next one here: it can last longer than the
+/// event. A picture that follows another in its event, or within two refreshes
+/// of the screen, is drawn again when the view has been quiet for a moment: any
+/// picture before that puts it off. The one drawn again is not one of several
+/// for the image that comes next, or a series that plays would be drawn twice
+/// at every image.
+@MainActor final class PlanarPictureSettling {
+    private static let refreshes: CFTimeInterval = 0.034
+    private var lastPicture: CFTimeInterval = -1
+    private var inEvent = false, drawsAgain = false
+    private var redraw: Task<Void, Never>?
+
+    /// A picture was presented; `again` asks for the view's picture anew.
+    func presented(again: @escaping @MainActor () -> Void) {
+        let now = CACurrentMediaTime()
+        if inEvent || redraw != nil || now - lastPicture < Self.refreshes {
+            redraw?.cancel()
+            redraw = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled, let self else { return }
+                redraw = nil
+                drawsAgain = true
+                again()
+            }
+        }
+        lastPicture = drawsAgain ? -1 : now
+        drawsAgain = false
+        guard !inEvent else { return }
+        inEvent = true
+        RunLoop.main.perform(inModes: [.common]) { [weak self] in MainActor.assumeIsolated { self?.inEvent = false } }
+    }
+}
+
 /// The DCMView's picture, drawn by Metal into the view's CAMetalLayer.
 /// The host still owns input, geometry, graphics, ROIs and plugin
 /// notifications. No viewer or database is retained here, and only immutable
@@ -133,6 +172,7 @@ public final class PlanarHostRenderer: NSObject {
     private var maskPass: PlanarMaskPass?
     private weak var presentedLayer: CAMetalLayer?
     private var presentation: (frame: PlanarFrame, size: CGSize, inverted: Bool)?
+    private let settling = PlanarPictureSettling()
     @objc public private(set) var failureReason: String?
 
     /// For integration probes: the GPU time of the last frame's command.
@@ -258,6 +298,7 @@ public final class PlanarHostRenderer: NSObject {
             renderedFrameCount += 1
             presentedLayer = layer
             presentation = (frame, size, inverted)
+            settle(layer)
             return true
         } catch {
             failureReason = error.localizedDescription
@@ -277,6 +318,16 @@ public final class PlanarHostRenderer: NSObject {
         let value: Double = white != inverted ? 1 : 0
         try? passes.clear(drawable.texture, to: MTLClearColorMake(value, value, value, 1))
         drawable.present()
+        settle(layer)
+    }
+
+    /// Has the view of `layer` draw its picture again if the one just presented may not have reached the screen.
+    private func settle(_ layer: CAMetalLayer) {
+        settling.presented { [weak self, weak layer] in
+            guard let self, let view = layer?.superlayer?.delegate as? NSView else { return }
+            presentation = nil
+            view.needsDisplay = true
+        }
     }
 
     /// The pixels `snapshot` draws into a `width` x `height` target, BGRA, rows
@@ -417,7 +468,7 @@ final class PlanarMaskPass {
     func draw(_ frame: PlanarFrame, into target: MTLTexture) throws {
         guard !frame.masks.isEmpty else { return }
         var keptPlanes: [String: MTLTexture] = [:], keptPalettes: [String: MTLTexture] = [:]
-        var bound: [(labels: MTLTexture, palette: MTLTexture)] = []
+        var bound: [(labels: MTLTexture, palette: MTLTexture, strokes: UInt32)] = []
         for mask in frame.masks {
             let labels: MTLTexture
             if let kept = keptPlanes[mask.planeKey] ?? planes[mask.planeKey] { labels = kept } else {
@@ -432,7 +483,7 @@ final class PlanarMaskPass {
             }
             keptPlanes[mask.planeKey] = labels
             keptPalettes[mask.paletteKey] = palette
-            bound.append((labels, palette))
+            bound.append((labels, palette, mask.isStrokes ? 1 : 0))
         }
         (planes, palettes) = (keptPlanes, keptPalettes)
         let pass = MTLRenderPassDescriptor()
@@ -443,7 +494,8 @@ final class PlanarMaskPass {
         var parameters = PlanarMetalRenderer.parameters(for: frame, width: target.width, height: target.height)
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&parameters, length: 4 * MemoryLayout<SIMD4<Float>>.stride, index: 0)
-        for (labels, palette) in bound {
+        for (labels, palette, strokes) in bound {
+            withUnsafeBytes(of: strokes) { encoder.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1) }
             encoder.setFragmentTexture(labels, index: 0); encoder.setFragmentTexture(palette, index: 1)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }

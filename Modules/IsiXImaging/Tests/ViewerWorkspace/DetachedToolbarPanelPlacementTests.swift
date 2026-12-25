@@ -9,12 +9,65 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Testing
+import Foundation
 import IsiXImaging
 
 /// The detached toolbar panel of a 2D viewer goes with its viewer, by one way.
 @Suite struct DetachedToolbarPanelPlacementTests {
 
     typealias Placement = DetachedToolbarPanelPlacement
+
+    @Test func titlesCanCollapseWithoutCoveringAnAttachedToolbar() {
+        #expect(Placement.canExtendImage(compact: true, attachedToolbarVisible: false, fullscreen: false))
+        #expect(!Placement.canExtendImage(compact: true, attachedToolbarVisible: true, fullscreen: false))
+        #expect(!Placement.canExtendImage(compact: true, attachedToolbarVisible: false, fullscreen: true))
+        #expect(!Placement.canExtendImage(compact: false, attachedToolbarVisible: false, fullscreen: false))
+    }
+
+    @Test func topWindowsReclaimOnlyThePanelStrip() {
+        let shown = CGRect(x: -1600, y: 40, width: 1600, height: 860)
+        let hidden = CGRect(x: -1600, y: 40, width: 1600, height: 934)
+        let top = CGRect(x: -1600, y: 470, width: 800, height: 430)
+        let expanded = Placement.adjusting(top, from: shown, to: hidden)
+        #expect(expanded.maxY == 974)
+        #expect(Placement.adjusting(expanded, from: hidden, to: shown) == top)
+        let lower = top.offsetBy(dx: 0, dy: -430)
+        #expect(Placement.adjusting(lower, from: shown, to: hidden) == lower)
+        #expect(Placement.adjusting(top, from: shown, to: .zero) == top)
+    }
+
+    @Test func eachScreenReservesItsOwnVisiblePartOfThePanel() {
+        #expect(Placement.hiddenHeight(screenTop: 1282, visibleTop: 1252, panelHeight: 104) == 30)
+        #expect(Placement.hiddenHeight(screenTop: -10, visibleTop: -32, panelHeight: 104) == 22)
+        #expect(Placement.hiddenHeight(screenTop: 1080, visibleTop: 1080, panelHeight: 104) == 0)
+        #expect(Placement.hiddenHeight(screenTop: 1080, visibleTop: 0, panelHeight: 104) == 0)
+    }
+
+    @Test func repeatedTogglesKeepEveryTileOnItsOwnDisplay() {
+        let main = CGRect(x: 119, y: 0, width: 1254, height: 900)
+        let above = CGRect(x: -220, y: 1008, width: 2160, height: 1170)
+        for (shown, strip) in [(main, CGFloat(74)), (above, CGFloat(82))] {
+            let hidden = CGRect(x: shown.minX, y: shown.minY, width: shown.width, height: shown.height + strip)
+            for (columns, rows) in [(2, 2), (6, 3)] {
+                let width = shown.width / CGFloat(columns)
+                let height = shown.height / CGFloat(rows)
+                for row in 0..<rows {
+                    for column in 0..<columns {
+                        let tile = CGRect(x: shown.minX + CGFloat(column) * width,
+                                          y: shown.minY + CGFloat(row) * height, width: width, height: height)
+                        var current = tile
+                        for _ in 0..<3 {
+                            let bigger = Placement.adjusting(current, from: shown, to: hidden)
+                            #expect(bigger.minY == tile.minY)
+                            #expect(bigger.height == tile.height + (row == rows - 1 ? strip : 0))
+                            current = Placement.adjusting(bigger, from: hidden, to: shown)
+                            #expect(current == tile)
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// A viewer on screen, on a screen, on the desktop in view, unless told otherwise.
     func step(viewerVisible: Bool = true, viewerInView: Bool = true, viewerHasScreen: Bool = true,

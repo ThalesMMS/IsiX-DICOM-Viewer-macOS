@@ -34,8 +34,9 @@ licence files and ORIGIN.md, whose list of files and SHA-256 is the folder as
 it is), with no build product and no project. A plugin whose build is more
 than its Swift (TotalSegmentator: an engine, MLX and its Metal library) is
 fetched instead: its line gives its repository on GitHub, the revision and the
-script that builds it, and its folder holds ORIGIN.md alone, naming the same
-repository and revision. tools/build-isix-builtin-plugins.py
+script that builds it. Its ORIGIN.md names the same repository and revision
+and inventories the local sources adapted in a disposable copy.
+tools/build-isix-builtin-plugins.py
 builds them, optimized and exporting nothing, against the IsiXPluginKit of the
 application, refusing code in another language, and embeds them: each signed, then the application over them with
 its entitlements and runtime kept. script/build_appstore.sh does that in both
@@ -329,9 +330,66 @@ check(not products, f'Plugins/BuiltIn holds build products or projects: {product
 fetched = [entry for entry in entries if tool.is_fetched(entry)]
 for entry in fetched:
     folder = BUILT_IN / entry['folder']
-    check(sorted(path.name for path in folder.rglob('*')) == ['ORIGIN.md'],
-          f'{entry["folder"]} is built from its repository, and its folder holds more than ORIGIN.md')
     origin = (folder / 'ORIGIN.md').read_text(encoding='utf-8')
+    if entry['folder'] == 'TotalSegmentator':
+        listed = {path: digest for digest, path in re.findall(r'^([0-9a-f]{64})  (\S[^\n]*)$', origin, re.M)}
+        present = {path.relative_to(folder).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                   for path in folder.rglob('*') if path.is_file() and path.name != 'ORIGIN.md'}
+        check(present == listed and 'Plugin/Sources/SeriesPlan.swift' in listed,
+              'the local TotalSegmentator adapters no longer match their inventory')
+        check(all(re.fullmatch(r'Plugin/(Info\.plist|Resources/(en|pt-BR)\.lproj/(InfoPlist|Localizable)\.strings'
+                               r'|Sources/\w+\.swift)|Tests/\w+\.swift', path) for path in present),
+              'the local TotalSegmentator adapters include an unexpected file')
+        with tempfile.TemporaryDirectory() as scratch:
+            checkout = Path(scratch) / 'checkout'
+            (checkout / 'Plugin/Sources').mkdir(parents=True)
+            upstream = checkout / 'Plugin/Sources/Chooser.swift'
+            upstream.write_text('original')
+            (checkout / 'engine').write_text('pinned')
+            staged = tool.build_sources(entry, checkout, scratch)
+            check(upstream.read_text() == 'original' and (staged / 'engine').read_text() == 'pinned'
+                  and not (staged / 'Tests').exists() and not (checkout / 'Plugin/Sources/SeriesPlan.swift').exists()
+                  and all(hashlib.sha256((staged / name).read_bytes()).hexdigest() == digest
+                          for name, digest in present.items() if name.startswith('Plugin/')),
+                  'the staged TotalSegmentator adapters modified the checkout or misplaced files')
+            copy_root = Path(scratch) / 'BuiltIn'
+            shutil.copytree(folder, copy_root / entry['folder'])
+            tool.BUILT_IN = copy_root
+            try:
+                (copy_root / entry['folder'] / 'Plugin/Sources/SeriesPlan.swift').write_text('changed')
+                try:
+                    tool.build_sources(entry, checkout, Path(scratch) / 'changed')
+                    check(False, 'a modified TotalSegmentator adapter was accepted without its new checksum')
+                except SystemExit as error:
+                    check('ORIGIN.md' in str(error), 'the builder rejected the adapter for an unrelated reason')
+            finally:
+                tool.BUILT_IN = BUILT_IN
+    else:
+        check(sorted(path.name for path in folder.rglob('*')) == ['ORIGIN.md'],
+              f'{entry["folder"]} is built from its repository, and its folder holds more than ORIGIN.md')
+    if entry['folder'] == 'AnySeg':
+        with tempfile.TemporaryDirectory() as scratch:
+            checkout = Path(scratch) / 'checkout'
+            (checkout / 'script').mkdir(parents=True)
+            package = '.product(name: "MLX", package: "mlx-swift")'
+            script = "OBJECTS = ['AnySegEngine', 'MLX', 'Cmlx']\nargs = ['EXCLUDED_SOURCE_FILE_NAMES=*_nax.cpp',]"
+            (checkout / 'Package.swift').write_text(package)
+            (checkout / 'script/build.py').write_text(script)
+            staged = tool.build_sources(entry, checkout, scratch)
+            build = (staged / 'script/build.py').read_text()
+            compile(build, 'script/build.py', 'exec')
+            check('moduleAliases: ["MLX": "IsiXAnySegMLX"]' in (staged / 'Package.swift').read_text()
+                  and "'IsiXAnySegMLX'" in build and '-DCmlx=IsiXAnySegCmlx' in build
+                  and '-Dmlx_swift_Cmlx_SWIFTPM_MODULE_BUNDLER_FINDER=IsiXAnySegBundleFinder' in build
+                  and (checkout / 'Package.swift').read_text() == package
+                  and (checkout / 'script/build.py').read_text() == script,
+                  'the staged MLX build lost its private class names or touched the checkout')
+            (checkout / 'Package.swift').write_text(package + package)
+            try:
+                tool.build_sources(entry, checkout, Path(scratch) / 'changed')
+                check(False, 'ambiguous package reference accepted')
+            except SystemExit as error:
+                check('MLX class isolation' in str(error), 'unexpected staging failure')
     source = re.search(r'^\| Source \| (https://github\.com/ThalesMMS/\S+), branch `[^`]+` \|$', origin, re.M)
     check(source and entry['repository'] in (source.group(1), source.group(1) + '.git')
           and f'| Revision | `{entry["revision"]}` ' in origin and '| Licence | LGPL-3.0-only' in origin,

@@ -121,7 +121,7 @@ with tempfile.TemporaryDirectory(prefix='horos-servers-argument-') as folder:
     (folder / 'DICOMNodeService.swift').write_bytes(read('Horos/Sources/DICOMNodeService.swift'))
     (folder / 'DICOMwebNode.swift').write_bytes(read('Horos/Sources/DICOMwebNode.swift'))
     # The node service's Bonjour discovery, which it starts.
-    discovery = [folder / 'DICOMBonjourDiscovery.swift', folder / 'BonjourDiscovery.swift']
+    discovery = [folder / 'DICOMBonjourDiscovery.swift', folder / 'BonjourDiscovery.swift', folder / 'MainActorCallbacks.swift']
     for path in discovery:
         path.write_bytes(read('Horos/Sources/' + path.name))
     (folder / 'Credentials.swift').write_text(CREDENTIALS)

@@ -581,13 +581,20 @@ public final class ROIAssociation: NSObject {
         return source.image.imagePosition.count == 3 && source.image.imageOrientation.count == 6 && !source.points.isEmpty
     }
 
+    /// The points of `source` on another image's plane, and how far from it
+    /// the farthest one is, in mm.
+    ///
+    /// They are worked out from the points in pixels and the position and
+    /// orientation of the image they are on, which the application writes in
+    /// every document. The points in the patient serve only a document without
+    /// that geometry: those of the documents written before they counted from
+    /// the first pixel's centre lie half a pixel past the ROI.
     private static func transformedPoints(_ source: ROIAssociationItem,
                                           onto target: ROIAssociationImage) -> (points: [[Double]], through: Double)? {
         guard let targetSlice = slicePoint(for: target) else { return nil }
         let patients: [[Double]]
-        if source.patientPoints.count == source.points.count, source.patientPoints.allSatisfy({ $0.count == 3 }) {
-            patients = source.patientPoints
-        } else if !source.points.isEmpty, let sourceSlice = slicePoint(for: source.image) {
+        if source.image.imagePosition.count == 3, source.image.imageOrientation.count == 6, !source.points.isEmpty {
+            guard let sourceSlice = slicePoint(for: source.image) else { return nil }
             patients = source.points.compactMap { pixel -> [Double]? in
                 guard pixel.count == 2 else { return nil }
                 let point = ROISlicePoint(pixelX: pixel[0], pixelY: pixel[1],
@@ -596,11 +603,13 @@ public final class ROIAssociation: NSObject {
                                           colX: sourceSlice.colX, colY: sourceSlice.colY, colZ: sourceSlice.colZ,
                                           normalX: sourceSlice.normalX, normalY: sourceSlice.normalY, normalZ: sourceSlice.normalZ,
                                           spacingX: sourceSlice.spacingX, spacingY: sourceSlice.spacingY,
-                                          pixelCenter: false)
+                                          pixelCenter: sourceSlice.pixelCenter)
                 let patient = ROIIntersliceGeometry.patientPoint(from: point)
                 return [patient.x, patient.y, patient.z]
             }
             guard patients.count == source.points.count else { return nil }
+        } else if source.patientPoints.count == source.points.count, source.patientPoints.allSatisfy({ $0.count == 3 }) {
+            patients = source.patientPoints
         } else {
             return nil
         }
@@ -617,8 +626,12 @@ public final class ROIAssociation: NSObject {
         return (out, maxThrough)
     }
 
+    /// The plane of an image as a ROI's points are counted on it: from the
+    /// corner of the first pixel, whose centre is the image's position. Nil
+    /// for an image without calibration, whose pixels have no size there.
     private static func slicePoint(for image: ROIAssociationImage) -> ROISlicePoint? {
-        guard image.imagePosition.count == 3, image.imageOrientation.count == 6 else { return nil }
+        guard image.imagePosition.count == 3, image.imageOrientation.count == 6,
+              image.pixelSpacingX > 0, image.pixelSpacingY > 0 else { return nil }
         let iop = image.imageOrientation
         let row = SIMD3(iop[0], iop[1], iop[2])
         let col = SIMD3(iop[3], iop[4], iop[5])
@@ -629,7 +642,7 @@ public final class ROIAssociation: NSObject {
                              colX: iop[3], colY: iop[4], colZ: iop[5],
                              normalX: normal.x, normalY: normal.y, normalZ: normal.z,
                              spacingX: image.pixelSpacingX, spacingY: image.pixelSpacingY,
-                             pixelCenter: false)
+                             pixelCenter: true)
     }
 
     private static func normal(of image: ROIAssociationImage) -> SIMD3<Double>? {

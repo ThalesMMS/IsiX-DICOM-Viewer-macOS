@@ -14,7 +14,7 @@ import Foundation
 /// Pinned, open CT models. Share verified installations with the model
 /// library. No image, selection, or study identifier enters the downloader.
 public struct CTOrganModel: Sendable {
-    public enum Failure: Error { case missing, invalidModel, unavailable, invalidImage, ambiguous, truncated }
+    public enum Failure: Error { case missing, damaged, invalidModel, unavailable, invalidImage, ambiguous, truncated }
     public enum Scope: Sendable {
         case organs, extended
 
@@ -104,11 +104,61 @@ public struct CTOrganModel: Sendable {
         weights = try tensors.verified(at: directory.appending(path: tensors.name))
     }
 
+    /// Throws `missing` or `damaged` when a download can bring the model back.
     public static func installed(_ scope: Scope = .organs) async throws -> Self {
-        let url = directory(in: root, scope: scope)
-        guard FileManager.default.fileExists(atPath: url.path) else { throw Failure.missing }
-        return try Self(directory: url, scope: scope)
+        try installed(at: directory(in: root, scope: scope), scope: scope)
     }
+
+    static func installed(at url: URL, scope: Scope = .organs) throws -> Self {
+        guard FileManager.default.fileExists(atPath: url.path) else { throw Failure.missing }
+        do {
+            return try Self(directory: url, scope: scope)
+        } catch let cancellation as CancellationError {
+            throw cancellation
+        } catch {
+            throw Failure.damaged
+        }
+    }
+
+    /// Removes what a download left when the application quit during it. A
+    /// recent folder can be of another process that is still downloading.
+    static func removeAbandonedDownloads(in root: URL, now: Date = Date()) {
+        let fm = FileManager.default
+        let found = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        for url in found where url.lastPathComponent.hasPrefix(stagingPrefix) {
+            guard let changed = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                  now.timeIntervalSince(changed) > 24 * 60 * 60 else { continue }
+            try? fm.removeItem(at: url)
+        }
+    }
+
+    /// Puts a complete download in its place. An installation that validates,
+    /// which another process may have made meanwhile, is kept; one that does
+    /// not is replaced.
+    static func install<Model>(_ staging: URL, at destination: URL, validate: (URL) throws -> Model) throws -> Model {
+        let fm = FileManager.default
+        let model = try validate(staging)
+        try Task.checkCancellation()
+        if !fm.fileExists(atPath: destination.path) {
+            do {
+                try fm.moveItem(at: staging, to: destination)
+                return model
+            } catch {
+                // Another process may have installed it since the line above.
+                guard fm.fileExists(atPath: destination.path) else { throw error }
+            }
+        }
+        do {
+            return try validate(destination)
+        } catch let cancellation as CancellationError {
+            throw cancellation
+        } catch {
+            _ = try fm.replaceItemAt(destination, withItemAt: staging, options: .usingNewMetadataOnly)
+            return model
+        }
+    }
+
+    private static let stagingPrefix = ".install-"
 
     /// Only called after the user requests the download. Incomplete installs
     /// are invisible to readers, including other processes sharing the store.
@@ -117,7 +167,8 @@ public struct CTOrganModel: Sendable {
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
         let fm = FileManager.default
-        let staging = root.appending(path: ".install-" + UUID().uuidString, directoryHint: .isDirectory)
+        removeAbandonedDownloads(in: root)
+        let staging = root.appending(path: stagingPrefix + UUID().uuidString, directoryHint: .isDirectory)
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: staging) }
         for asset in assets(scope) {
@@ -128,11 +179,6 @@ public struct CTOrganModel: Sendable {
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Failure.invalidModel }
             try fm.moveItem(at: file, to: staging.appending(path: asset.name))
         }
-        let model = try Self(directory: staging, scope: scope)
-        try Task.checkCancellation()
-        let destination = directory(in: root, scope: scope)
-        if fm.fileExists(atPath: destination.path) { return try Self(directory: destination, scope: scope) }
-        try fm.moveItem(at: staging, to: destination)
-        return model
+        return try install(staging, at: directory(in: root, scope: scope)) { try Self(directory: $0, scope: scope) }
     }
 }

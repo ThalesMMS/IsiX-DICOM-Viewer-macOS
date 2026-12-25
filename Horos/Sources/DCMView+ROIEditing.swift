@@ -41,7 +41,6 @@ import Cocoa
 import IsiXImaging
 import IsiXPreferences
 import IsiXROI
-import UniformTypeIdentifiers
 
 // The ROI editing and the clipboard of DCMView are implemented in Swift: an
 // extension of DCMView, with the same selectors. Stopping the
@@ -62,9 +61,25 @@ private func logROIEditingException(_ exception: NSException, _ function: Static
     }
 }
 
-private let roiObjectType = NSPasteboard.PasteboardType("ROIObject")
+/// Puts the ROIs read from the clipboard in groups of their own (ROIGroups.renewed).
+private func renewGroups(ofPasted pasted: some Sequence) {
+    let rois = pasted.compactMap { $0 as? ROI }
+    for (roi, group) in zip(rois, ROIGroups.renewed(rois.map(\.groupID), now: Date.timeIntervalSinceReferenceDate)) {
+        roi.groupID = group
+    }
+}
+
+let roiObjectType = NSPasteboard.PasteboardType("ROIObject")
 
 extension DCMPix: ROIPlacementImage {} // whether a ROI keeps its pixels: ViewerROIInterchange.place(_:on:)
+
+/// A view whose images are not placed by their origin, as a paste places a ROI.
+@MainActor protocol PastedROIPlacement {
+    /// `roi`, from the clipboard, still has the origin and the spacing of the
+    /// image it was copied from, and is about to be placed by them on the image
+    /// shown: the view changes them here.
+    func willPlacePastedROI(_ roi: ROI)
+}
 
 extension DCMView {
 
@@ -151,18 +166,12 @@ extension DCMView {
 
     @objc(decreaseThickness:)
     @IBAction public dynamic func decreaseThickness(_ sender: Any!) {
-        for case let r as ROI in self.horos_curRoiList ?? [] where r.roImode == Int(ROI_selected) {
-            r.thickness = r.thickness - 1
-        }
-        self.display()
+        ViewROIEditing.changeThickness(by: -1, in: self)
     }
 
     @objc(increaseThickness:)
     @IBAction public dynamic func increaseThickness(_ sender: Any!) {
-        for case let r as ROI in self.horos_curRoiList ?? [] where r.roImode == Int(ROI_selected) {
-            r.thickness = r.thickness + 1
-        }
-        self.display()
+        ViewROIEditing.changeThickness(by: 1, in: self)
     }
 
     // MARK: - Menu validation
@@ -175,9 +184,10 @@ extension DCMView {
 
         if action == NSSelectorFromString("roiSaveSelected:") || action == NSSelectorFromString("increaseThickness:")
             || action == NSSelectorFromString("decreaseThickness:") {
-            for case let r as ROI in self.horos_curRoiList ?? [] where r.roImode == Int(ROI_selected) {
-                valid = true
-            }
+            valid = (self.horos_curRoiList ?? []).contains { ($0 as? ROI)?.roImode == Int(ROI_selected) }
+                || (action == NSSelectorFromString("roiSaveSelected:") && ViewROIEditing.selectionPastTheImage(of: self, in: roiEditingViewer) != nil)
+        } else if let answer = LaterPluginSDKViewerAnswers.windowValidates(item, of: self) {
+            valid = answer
         } else if action == NSSelectorFromString("copy:") && item.tag == 1 { // copy all viewers
             if ViewerController.numberOf2DViewer() > 1 {
                 valid = true
@@ -195,9 +205,7 @@ extension DCMView {
             valid = true
             item.state = item.tag == Int(SliceSyncSettings.mode) ? .on : .off
         } else if action == NSSelectorFromString("mergeFusedImages:") {
-            if self.horos_blending != nil {
-                valid = true
-            }
+            valid = FusedImageFlattening(view: self).isPossible
         } else if action == NSSelectorFromString("annotMenu:") {
             valid = true
             item.state = item.tag == PreferencesSource.process.preferences[ViewerPreferences.annotations] ? .on : .off
@@ -235,8 +243,6 @@ extension DCMView {
                 ViewerROIInterchange.place(item, on: self.curDCM, from: (path as NSString).lastPathComponent, noting: &spacingChanges)
                 item.roImode = Int(ROI_selected)
                 item.curView = self
-
-                ROIEventEmitter.selected(item)
             }
 
             markROIImageAsKeyImageIfAsked()
@@ -244,6 +250,8 @@ extension DCMView {
             if let roiArray {
                 self.horos_curRoiList?.addObjects(from: roiArray as [AnyObject])
             }
+            // Told once they are on the image: a 3D window shows the points of its viewer's images alone.
+            for case let item as ROI in roiArray ?? [] { ROIEventEmitter.selected(item) }
         }
 
         self.needsDisplay = true
@@ -252,42 +260,24 @@ extension DCMView {
 
     @objc(roiSaveSelected:)
     @IBAction public dynamic func roiSaveSelected(_ sender: Any!) {
-        let panel = NSSavePanel()
-
-        let selectedROIs = NSMutableArray()
-        for case let r as ROI in self.horos_curRoiList ?? [] where r.roImode == Int(ROI_selected) {
-            selectedROIs.add(r)
-        }
-
-        if selectedROIs.count > 0 {
-            panel.canSelectHiddenExtension = false
-            panel.allowedContentTypes = [UTType(filenameExtension: "roi")!]
-            panel.nameFieldStringValue = (selectedROIs.object(at: 0) as? ROI)?.name ?? ""
-
-            panel.begin { result in
-                if result != .OK {
-                    return
-                }
-                // Compatibility: .roi is a typedstream shared with released Horos/OsiriX.
-                if let path = panel.url?.path {
-                    _ = try? HistoricalArchive.archiveRootObject(selectedROIs, toFile: path)
-                }
-            }
-        } else {
-            HorosAlertPanel.runCritical(title: NSLocalizedString("ROIs Save Error", comment: ""),
-                                        message: NSLocalizedString("No ROI(s) selected to save!", comment: ""),
-                                        defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-        }
+        ViewROIEditing.saveSelected(of: self, in: roiEditingViewer)
     }
 
     @objc(roiLoadFromXML:)
     public dynamic func roiLoad(fromXML xml: [AnyHashable: Any]!) {
         let xml = xml ?? [:]
+        loadROI(fromXML: xml, to: ViewROIEditing.XMLImages(of: self, in: roiEditingViewer, for: [xml]).destination(of: xml))
+    }
 
-        // Single ROI
-        if let slice = xml["Slice"] {
-            let number = (slice as? NSNumber)?.int32Value ?? (slice as? NSString)?.intValue ?? 0
-            self.setIndex(Int(truncatingIfNeeded: number - 1))
+    /// Adds the ROI of `xml` to the image of `destination`, which is shown;
+    /// nothing without that image.
+    private func loadROI(fromXML xml: [AnyHashable: Any], to destination: ROIXMLPlacement.Destination) {
+        switch destination {
+        case .missing: return
+        case .shown: break
+        case .image(let movie, let index):
+            if let viewer = roiEditingViewer, movie != Int(viewer.curMovieIndex()) { viewer.setMovieIndex(Int16(movie)) }
+            self.setIndex(index)
 
             if self.is2DViewer() {
                 roiEditingViewer?.adjustSlider()
@@ -299,34 +289,10 @@ extension DCMView {
             self.needsDisplay = true
         }
 
-        let pointsStringArray = xml["ROIPoints"] as? [Any] ?? []
-
-        let type: ToolMode
-        switch ROIEditing.xmlShape(pointCount: pointsStringArray.count) {
-        case .length: type = .tMesure
-        case .point: type = .t2DPoint
-        case .polygon: type = .tCPolygon
-        }
-
-        let pix = self.curDCM
-        guard let roi = ROI(type: type, Float(pix?.pixelSpacingX ?? 0), Float(pix?.pixelSpacingY ?? 0),
-                            DCMPix.originCorrected(accordingToOrientation: pix)) else { return }
-        roi.name = xml["Name"] as? String
-        roi.comments = xml["Comments"] as? String
-
-        if type == .t2DPoint {
-            var irect = NSRect.zero
-            let point = NSPointFromString(pointsStringArray[0] as? String ?? "")
-            irect.origin.x = point.x
-            irect.origin.y = point.y
-            roi.rect = irect
-        }
-
-        if pointsStringArray.count > 0 {
-            let points = pointsStringArray.map { MyPoint.point(NSPointFromString($0 as? String ?? "")) }
-            roi.points = NSMutableArray(array: points)
+        if let roi = ViewROIEditing.roi(fromXML: xml, on: self.curDCM) {
             roi.roImode = Int(ROI_selected)
             roi.curView = self
+            roi.pix = self.curDCM   // measured on it, also once another image is shown
             markROIImageAsKeyImageIfAsked()
 
             self.horos_curRoiList?.add(roi)
@@ -340,23 +306,22 @@ extension DCMView {
             DCMView.setDefaults()
         }
 
+        let (ready, refused) = ViewROIEditing.placedXML(ofFiles: filenames ?? [], in: self, viewer: roiEditingViewer)
+        // Every file read has a ROI with points.
+        if !ready.isEmpty { sendToWindowController("addToUndoQueue:", "roi") }
+
         // Unselect all ROIs
         for case let r as ROI in self.horos_curRoiList ?? [] {
             r.roImode = Int(ROI_sleep)
         }
 
-        for case let file as String in filenames ?? [] {
-            let xml = ViewROIEditing.propertyList(atPath: file)
-            if let roiArray = xml?["ROI array"] as? [Any] {
-                for case let x as [AnyHashable: Any] in roiArray {
-                    self.roiLoad(fromXML: x)
-                }
-            } else {
-                self.roiLoad(fromXML: xml)
-            }
+        for item in ready {
+            loadROI(fromXML: item.entry, to: item.destination)
         }
 
         self.needsDisplay = true
+
+        ViewROIEditing.presentRefusedXML(refused)
     }
 
     // MARK: - Undo
@@ -381,6 +346,7 @@ extension DCMView {
             sendToWindowController("addToUndoQueue:", "roi")
 
             let roiArray = RestrictedUnarchiver.unarchiveROIs(with: archivedData) ?? []
+            renewGroups(ofPasted: roiArray)
 
             // Unselect all ROIs
             for case let r as ROI in self.horos_curRoiList ?? [] {
@@ -410,8 +376,8 @@ extension DCMView {
                 }
                 planarROIs.append(r)
                 r.isAliased = false
-
                 r.pix = self.curDCM
+                (self as? PastedROIPlacement)?.willPlacePastedROI(r)
                 ViewerROIInterchange.place(r, on: self.curDCM, from: "", noting: &spacingChanges)
 
                 r.roImode = Int(ROI_selected)
@@ -483,9 +449,11 @@ extension DCMView {
     @IBAction public dynamic func cut(_ sender: Any!) {
         self.copy(sender)
 
-        var removed = false
+        // As the Delete key: the step stays only if a ROI goes.
+        ViewerUndoQueue.gestureBegan(on: self)
+        defer { ViewerUndoQueue.gestureEnded(on: self) }
 
-        sendToWindowController("addToUndoQueue:", "roi")
+        var removed = false
 
         let drawLock = DCMView.horos_static_drawLock
         drawLock?.lock()
@@ -539,12 +507,14 @@ extension DCMView {
         ROIEventEmitter.selected(next)
     }
 
-    /// A physical Length is one object shared by slice lists. Removing only the
-    /// visible alias would resurrect it on the next slice and at the next save.
+    /// A physical Length, and a ROI shown on all the images of the series, is one
+    /// object shared by slice lists. Removing it from the visible one alone would
+    /// leave it on the next slice, and the next save would keep it, or lose it
+    /// from every slice when the visible one is where it was drawn.
     @objc(removeROIFromSliceOrVolume:)
     public dynamic func removeROI(fromSliceOrVolume roi: ROI!) {
         guard let roi else { return }
-        if self.is2DViewer() && roi is HorosVolumeLengthROI {
+        if self.is2DViewer() && (roi is HorosVolumeLengthROI || roi.isAliased) {
             for case let slice as NSMutableArray in self.horos_dcmRoiList ?? [] {
                 slice.removeObject(identicalTo: roi)
             }
@@ -553,6 +523,7 @@ extension DCMView {
         }
     }
 
+    /// Removes the ROIs of the group from the current image; the locked ones stay, as when they are deleted themselves.
     @objc(deleteROIGroupID:)
     public dynamic func deleteROIGroupID(_ groupID: TimeInterval) {
         let drawLock = DCMView.horos_static_drawLock
@@ -564,7 +535,7 @@ extension DCMView {
             guard let rArray else { return }
             var i = 0
             while i < rArray.count {
-                if let r = rArray.object(at: i) as? ROI, r.groupID == groupID {
+                if let r = rArray.object(at: i) as? ROI, r.groupID == groupID, !r.locked {
                     // The notification can change the array and release the ROI (a
                     // mirrored 2D point's owner removes it): the ROI removed is the
                     // one notified, kept until then.

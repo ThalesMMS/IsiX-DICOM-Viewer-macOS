@@ -12,17 +12,32 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+@class IsiXDCMTKAssociationParameters;
+@class IsiXDCMTKPresentationContext;
+
 /// Where the sub-operations of a C-MOVE the listener received go: the
-/// destination's address, and the transfer syntaxes they offer it for every
+/// destination's address, and the transfer syntaxes they offer it for each
 /// storage SOP class. The application finds it (MoveDestinations.swift);
 /// the move context of the DCMTK adapter (IsiXDCMTKMoveContext.hpp) asks.
 @interface IsiXDCMTKMoveDestination : NSObject
 - (instancetype)initWithHost:(NSString *)host port:(int)port
-            transferSyntaxes:(NSArray<NSString *> *)transferSyntaxes NS_DESIGNATED_INITIALIZER;
+            transferSyntaxes:(NSArray<NSString *> *)transferSyntaxes;
+/// A destination that is only spoken to over TLS: `secureTransport` holds its
+/// TLS settings (nothing else of it is read), and `removeFiles` removes the
+/// files they name. It is called once, when the C-MOVE no longer needs them,
+/// whether the connection could be made or not.
+- (instancetype)initWithHost:(NSString *)host port:(int)port
+            transferSyntaxes:(NSArray<NSString *> *)transferSyntaxes
+             secureTransport:(nullable IsiXDCMTKAssociationParameters *)secureTransport
+                 removeFiles:(nullable void (^)(void))removeFiles NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 @property (readonly, copy) NSString *host;
 @property (readonly) int port;
 @property (readonly, copy) NSArray<NSString *> *transferSyntaxes;
+/// nil: a destination without TLS.
+@property (readonly, nullable) IsiXDCMTKAssociationParameters *secureTransport;
+/// Removes the files of secureTransport, the first time it is asked to.
+- (void)removeSecureTransportFiles;
 @end
 
 /// The destination of the move destination AE title `aeTitle`; nil when no
@@ -31,5 +46,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// that share the title.
 typedef IsiXDCMTKMoveDestination * _Nullable (^IsiXDCMTKMoveDestinationLookup)(NSString *aeTitle,
                                                                              NSString * _Nullable peerAddress);
+
+/// The presentation contexts to offer the destination for the instances the
+/// C-MOVE is about to send, each class in `transferSyntaxes`; `sopClasses` are
+/// those DCMTK lists, for the contexts the instances leave. nil: the listed
+/// classes alone.
+typedef NSArray<IsiXDCMTKPresentationContext *> * _Nullable (^IsiXDCMTKMoveContextPlan)(NSArray<NSString *> *transferSyntaxes,
+                                                                                         NSArray<NSString *> *sopClasses);
 
 NS_ASSUME_NONNULL_END

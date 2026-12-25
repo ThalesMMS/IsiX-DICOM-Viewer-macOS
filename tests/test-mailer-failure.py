@@ -187,7 +187,7 @@ with tempfile.TemporaryDirectory(prefix='horos-mailer-failure-') as folder:
     image = folder / 'a "b" \\ c.jpg'
     image.write_bytes(b'\xff\xd8\xff\xd9')
     subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', '-target', 'arm64-apple-macos15.0', '-module-name', 'MailerFailure',
-                    str(source_path('Mailer')), str(source_path('MailDraftComposer')),
+                    str(source_path('Mailer')), str(source_path('MailDraftComposer')), str(source_path('MainActorCallbacks')),
                     str(folder / 'ScriptStandIn.swift'), str(folder / 'main.swift'), '-o', str(folder / 'probe')], check=True)
     # The probe logs each script and each error of the script as the
     # application does: shown only when a check fails.

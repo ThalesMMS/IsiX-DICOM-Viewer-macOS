@@ -150,6 +150,29 @@ private func formerCapturedRect(bounds: NSRect, screenOrigin: NSPoint, includeAl
         }
     }
 
+    /// One view lies in a plane; a grid of tiles and several viewers do not. A
+    /// tiled viewer whose tiles are not asked for gives the view alone.
+    @Test func onlyAPictureOfOneViewLiesInAPlane() {
+        func inOnePlane(allViewers: Bool = false, allTiles: Bool = true, twoD: Bool = true, _ rows: Int, _ columns: Int) -> Bool {
+            ViewCaptureRequest(screenCapture: true, force8bits: true, removeGraphical: true, squarePixels: true, allTiles: allTiles,
+                               allowSmartCropping: true).liesInOnePlane(allViewers: allViewers, twoDViewer: twoD, rows: rows, columns: columns)
+        }
+        #expect(inOnePlane(1, 1) && inOnePlane(allTiles: false, 1, 1))
+        #expect(!inOnePlane(2, 2) && !inOnePlane(1, 2) && !inOnePlane(2, 1))
+        #expect(inOnePlane(allTiles: false, 2, 2) && inOnePlane(twoD: false, 2, 2))
+        #expect(!inOnePlane(allViewers: true, 1, 1) && !inOnePlane(allViewers: true, 2, 2) && !inOnePlane(allViewers: true, allTiles: false, 1, 1))
+    }
+
+    @Test func tilesOfOneScaleKeepTheirSpacing() {
+        func spacing(_ all: (x: Float, y: Float)...) -> [Float] {
+            let common = ViewCaptureRequest.commonSpacing(all)
+            return [common.x, common.y]
+        }
+        #expect(spacing((0.7, 0.8)) == [0.7, 0.8] && spacing((0.7, 0.8), (0.7, 0.8), (0.7, 0.8)) == [0.7, 0.8])
+        #expect(spacing((0.7, 0.7), (0.7, 0.7), (0.35, 0.35)) == [0, 0] && spacing((0.7, 0.7), (0, 0)) == [0, 0])
+        #expect(spacing() == [0, 0])
+    }
+
     @Test func theGridOfTilesHasTheFormerSizes() {
         for (columns, rows) in [(1, 2), (2, 1), (2, 2), (3, 4), (4, 4)] {
             let grid = ViewCaptureRequest.TileGrid(columns: columns, rows: rows)
@@ -248,6 +271,13 @@ private func formerCapturedRect(bounds: NSRect, screenOrigin: NSPoint, includeAl
             if modality == "PT" { slope = 2.5 * 0.75 }
             #expect(ViewCaptureRequest.sampleSlope(modality: modality, suvFactor: 2.5, slope: 0.75) == slope)
         }
+        // The steps of the file are for the values of the file: a PET made a
+        // ratio is scaled by its series, as any other map.
+        for (modality, calculated, rule) in [("PT", false, .source), ("PT", true, .series), ("RTDOSE", false, .dose), ("RTDOSE", true, .dose),
+                                             ("CT", false, .series), ("MR", true, .series), (nil, false, .series)]
+            as [(String?, Bool, ViewCaptureRequest.SampleScaleRule)] {
+            #expect(ViewCaptureRequest.sampleScaleRule(modality: modality, calculated: calculated) == rule)
+        }
         for invert in bools {
             for id in [nil, "export", "copy", "other"] {
                 let inverted = invert && id != "export"
@@ -286,9 +316,83 @@ private func formerCapturedRect(bounds: NSRect, screenOrigin: NSPoint, includeAl
         }
     }
 
+    /// Where a `view` that fits an image of `width` × `height` pixels shows it.
+    private func shown(_ width: Int, _ height: Int, in view: (width: Int, height: Int)) -> NSRect {
+        let frame = NSSize(width: view.width, height: view.height)
+        let scale = ViewTransform.fitScale(viewSize: frame, width: Double(width), height: Double(height), pixelRatio: 1, rotation: 0, fallback: 1)
+        let useful = ImagePlaneCoordinates.usefulRect(width: width, height: height, scale: scale, pixelRatio: 1, rotation: 0)
+        return CaptureRaster.smartCrop(usefulSize: useful.size, origin: .zero, frameSize: frame).rect
+    }
+
+    /// The views are those the captures of the database are drawn in, on a
+    /// screen of 1728 × 1117 points, some of them at two pixels a point.
+    @Test func thePictureThatHoldsTheImageHasTheSidesOfAWideOne() {
+        for (image, view, size) in [((1280, 960), (1280, 1024), Int32(1280)), ((1280, 960), (2560, 2048), 1280), ((1920, 1080), (1728, 1080), 1728),
+                                    ((3000, 2500), (3456, 2234), 1728), ((2800, 1400), (1728, 1117), 1728)] {
+            let rect = shown(image.0, image.1, in: view)
+            let square = ViewCaptureRequest.thumbnailGeometry(width: view.0, height: view.1, size: size)
+            #expect(CGFloat(square.columns.count) < rect.width - 100, "the square cuts \(image)")
+            let whole = ViewCaptureRequest.thumbnailGeometry(width: view.0, height: view.1, size: size, holding: rect)
+            #expect(CGFloat(whole.columns.lowerBound) <= rect.minX && CGFloat(whole.columns.upperBound) >= rect.maxX, "\(image)")
+            #expect(CGFloat(whole.rows.lowerBound) <= rect.minY && CGFloat(whole.rows.upperBound) >= rect.maxY, "\(image)")
+            #expect(whole.columns.upperBound <= view.0 && whole.rows.upperBound <= view.1)
+            // In proportion, by the one factor the spacing is divided by.
+            #expect(max(whole.width, whole.height) == Int(size))
+            #expect(abs(Float(whole.width) - Float(whole.columns.count) * whole.rescale) <= 0.51)
+            #expect(abs(Float(whole.height) - Float(whole.rows.count) * whole.rescale) <= 0.51)
+        }
+    }
+
+    @Test func thePictureThatHoldsASquareOrTallImageIsTheSquareOfTheThumbnail() {
+        for (image, view) in [((512, 512), (1024, 1024)), ((512, 512), (2048, 1800)), ((600, 800), (1024, 1024)), ((2500, 3000), (1728, 1117))] {
+            #expect(ViewCaptureRequest.thumbnailGeometry(width: view.0, height: view.1, size: 1024, holding: shown(image.0, image.1, in: view))
+                    == ViewCaptureRequest.thumbnailGeometry(width: view.0, height: view.1, size: 1024), "\(image) in \(view)")
+        }
+        // Taller than the square: whole too.
+        let tall = ViewCaptureRequest.thumbnailGeometry(width: 1024, height: 1117, size: 1117, holding: shown(1000, 2000, in: (1024, 1117)))
+        #expect(tall.columns == 0..<1024 && tall.rows == 0..<1117 && tall.width == 1024 && tall.height == 1117)
+    }
+
+    @Test func theCornersOfAWideImageAreInItsPictureAtTheirDistance() {
+        // An image of 1280 × 960 in a view of two pixels a point, white in its four corners.
+        let width = 2560, height = 2048, spp = 3
+        let rect = shown(1280, 960, in: (width, height))
+        let mark = 40
+        var capture = [UInt8](repeating: 0, count: width * height * spp)
+        for x in 0..<mark {
+            for y in 0..<mark {
+                for (column, row) in [(Int(rect.minX) + x, Int(rect.minY) + y), (Int(rect.maxX) - 1 - x, Int(rect.minY) + y),
+                                      (Int(rect.minX) + x, Int(rect.maxY) - 1 - y), (Int(rect.maxX) - 1 - x, Int(rect.maxY) - 1 - y)] {
+                    for sample in 0..<spp { capture[(row * width + column) * spp + sample] = 255 }
+                }
+            }
+        }
+        let geometry = ViewCaptureRequest.thumbnailGeometry(width: width, height: height, size: 1280, holding: rect)
+        var picture = [UInt8](repeating: 0, count: geometry.width * geometry.height * spp)
+        capture.withUnsafeMutableBytes { source in
+            picture.withUnsafeMutableBytes { target in
+                CaptureRaster.scaleRGB(source.baseAddress! + spp * (geometry.rows.lowerBound * width + geometry.columns.lowerBound),
+                                       width: geometry.columns.count, height: geometry.rows.count, sourceRowBytes: width * spp,
+                                       into: target.baseAddress!, destinationWidth: geometry.width, destinationHeight: geometry.height)
+            }
+        }
+        var columns: [Int] = [], rows: [Int] = []
+        for y in 0..<geometry.height {
+            for x in 0..<geometry.width where picture[(y * geometry.width + x) * spp] > 127 {
+                columns.append(x)
+                rows.append(y)
+            }
+        }
+        #expect(columns.count == 4 * (mark / 2) * (mark / 2), "the four marks: \(columns.count) pixels")
+        // The width and the height of the image, 0.25 mm a pixel: as far apart in the picture.
+        let spacing = ViewCaptureRequest.screenSpacing(pixelSpacingX: 0.25, scale: 2) / geometry.rescale
+        #expect(abs(Float((columns.max() ?? 0) - (columns.min() ?? 0) + 1) * spacing - 320) <= 0.5)
+        #expect(abs(Float((rows.max() ?? 0) - (rows.min() ?? 0) + 1) * spacing - 240) <= 0.5)
+    }
+
     @Test func severalViewsAreAssembledAsBefore() {
-        for views in 0...3 {
-            for rects in 0...3 {
+        for views in 0...4 {
+            for rects in 0...4 {
                 #expect(ViewCaptureRequest.assemblesViews(viewCount: views, rectCount: rects) == (views > 1 && views == rects))
             }
         }

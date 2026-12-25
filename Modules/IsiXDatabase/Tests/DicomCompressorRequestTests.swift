@@ -74,13 +74,13 @@ import IsiXPreferences
         #expect(told["DecompressMoveIfFail"] == nil)
         // The settings choose JPEG for an image of any size.
         let target = DecompressConversion.targetSyntax(compress: true, settings: DecompressConversion.settings(from: asked.preferences),
-                                                       modality: "CT", rows: 512, columns: 512,
+                                                       modality: "CT", photometricInterpretation: "MONOCHROME2", rows: 512, columns: 512,
                                                        originalSyntax: DecompressConversion.explicitLittleEndian,
                                                        pixelDataCompressed: false)
         #expect(target?.syntax == "1.2.840.10008.1.2.4.70")
         // With the application's own settings the same image goes to JPEG 2000.
         let own = DecompressConversion.targetSyntax(compress: true, settings: DecompressConversion.settings(from: request(nil).preferences),
-                                                    modality: "CT", rows: 512, columns: 512,
+                                                    modality: "CT", photometricInterpretation: "MONOCHROME2", rows: 512, columns: 512,
                                                     originalSyntax: DecompressConversion.explicitLittleEndian,
                                                     pixelDataCompressed: false)
         #expect(own?.syntax == "1.2.840.10008.1.2.4.90")
@@ -144,6 +144,29 @@ import IsiXPreferences
     private func environment() -> CompressionHelperRun.Environment {
         CompressionHelperRun.Environment(progress: { _ in }, now: { 0 }, sleep: { _ in }, logStackTrace: { _ in },
                                          logLaunchFailure: { _ in }, crashed: { _ in })
+    }
+
+    @Test func aSharedCrashOnlyReportsInterruptedFilesOfThisChunk() {
+        final class Failed: CompressionHelperProcess {
+            func launch() throws {}
+            var isRunning: Bool { false }
+            func terminate() {}
+            var terminationStatus: Int32 { 1 }
+            var endedOnUncaughtSignal: Bool { true }
+            var interruptedFiles: [String] { ["a1", "b1"] }
+        }
+        DispatchQueue.concurrentPerform(iterations: 2) { index in
+            let prefix = index == 0 ? "a" : "b"
+            let files = (0..<3).map { prefix + String($0) }
+            var reported: [String] = []
+            let environment = CompressionHelperRun.Environment(progress: { _ in }, now: { 0 }, sleep: { _ in },
+                                                               logStackTrace: { _ in }, logLaunchFailure: { _ in },
+                                                               crashed: { reported += $0 })
+            #expect(!CompressionHelperRun.run(files, mode: "compress", destination: nil, environment: environment) { _ in Failed() })
+            #expect(reported.isEmpty)
+            #expect(!CompressionHelperRun.run(files, mode: "compress", destination: "/out", environment: environment) { _ in Failed() })
+            #expect(reported == [files[1]])
+        }
     }
 
     // A thread cancelled while a batch runs: that batch ends, and the ones

@@ -73,7 +73,9 @@ public enum Stenosis {
         /// The in-plane sampling of a section, in mm.
         public var pixel = 0.1
         /// No lumen reaches farther than this from the centerline, in mm: the
-        /// jugular or the external carotid beyond it are left out.
+        /// jugular or the external carotid beyond it are left out. A vessel
+        /// wider than this is cut there too, and its sections say so
+        /// (`Section.lumenAtLimit`).
         public var maxRadius = 8.0
         /// The lumen is what lies between these fractions of the intensity at
         /// the centerline of each section: the lower one is the edge (half of
@@ -236,16 +238,26 @@ public enum Stenosis {
         /// past the stent. Its lumen is the threshold's, and may hold the
         /// struts and their blur.
         public var strutRingMissed = false
+        /// Whether the lumen runs into the limit of `Settings.maxRadius` (see
+        /// `reachesLimit(_:size:settings:)`): the vessel goes on past it, and
+        /// the area and the diameter are those of the part within.
+        public var lumenAtLimit = false
         /// Whether the stretch the section was measured in holds a stent (see
         /// `Struts.holdsStent(_:places:blurred:)`), which lets its sections
         /// be read as a wider blur leaves a ring: a section measured again
         /// alone is read as its stretch was.
         public var stretchHoldsStent = false
         /// The vessel around the lumen and its plaque, when the section was
-        /// measured with plaque limits and its vessel has an outer wall.
+        /// measured with plaque limits and its vessel has an outer wall. A
+        /// section without contrast has one too where its vessel is all plaque.
         public var wall: Wall?
 
         public var isValid: Bool { area > 0 }
+        /// Whether the centerline has no contrast here, so no lumen was
+        /// looked for: an occlusion, a lumen so tight that its partial volume
+        /// dims it under `Settings.minimumLumenValue`, or a path outside the
+        /// vessel, which the intensity alone does not tell apart.
+        public var lacksContrast: Bool { !isValid && lumenTaken == nil }
         /// The diameter of the circle of the same area, √(4A/π).
         public var equivalentDiameter: Double { (4 * area / .pi).squareRoot() }
     }
@@ -530,11 +542,14 @@ public enum Stenosis {
     }
 
     /// The smallest width of a mask over directions every 2°, in pixels: the
-    /// distance between the outermost pixel centers on each direction.
+    /// distance between the outermost pixel centers on each direction, and
+    /// the one pixel that the halves of those two beyond their centers add. A
+    /// row of n pixels is n wide, as the area counts it, and only an empty
+    /// mask has no width.
     public static func minimumWidth(of mask: [Bool], size: Int) -> Double {
         var points: [SIMD2<Double>] = []
         for y in 0..<size { for x in 0..<size where mask[y * size + x] { points.append(SIMD2(Double(x), Double(y))) } }
-        guard points.count > 1 else { return points.isEmpty ? 0 : 1 }
+        guard !points.isEmpty else { return 0 }
         var best = Double.infinity
         for step in 0..<90 {
             let angle = Double(step) * .pi / 90
@@ -546,7 +561,25 @@ public enum Stenosis {
             }
             best = min(best, high - low)
         }
-        return best
+        return best + 1
+    }
+
+    /// The share of the circle of `Settings.maxRadius` a lumen has to fill to
+    /// be cut by it. A vessel wider than the circle fills all of it, and one
+    /// of 12 mm with the centerline 3 mm off its middle a quarter; a branch or
+    /// a neighbour 3 mm wide that reaches the circle, about a sixteenth.
+    static let limitShare = 1.0 / 6
+
+    /// Whether a lumen runs into the limit of `Settings.maxRadius`: whether
+    /// it holds the samples just inside that circle, one every 2°, along at
+    /// least `limitShare` of it. A neighbour that the limit leaves out does
+    /// not count, as it is not in the mask.
+    static func reachesLimit(_ mask: [Bool], size: Int, settings: Settings) -> Bool {
+        let c = Double(size / 2), radius = settings.maxRadius / settings.pixel - 1
+        let held = Struts.directions.filter { d in
+            mask[Int((c + radius * d.y).rounded()) * size + Int((c + radius * d.x).rounded())]
+        }.count
+        return Double(held) >= limitShare * Double(Struts.rays)
     }
 
     /// The outline of a mask, one point every 2°: along each ray, the last
@@ -709,8 +742,10 @@ public enum Stenosis {
         let erased = place.erasures.contains { !$0.points.isEmpty }
             ? erasedMask(place.erasures, frame: place.frame, size: size, pixel: settings.pixel) : []
         guard let grown = lumen(values: values, size: size, settings: settings, struts: struts) else {
-            return Section(position: place.position, relativePosition: place.relativePosition, frame: place.frame, area: 0, minDiameter: 0,
-                           centerValue: 0, contrast: contrast ?? 0, contour: [], strutRingMissed: struts == .missed)
+            var measured = Section(position: place.position, relativePosition: place.relativePosition, frame: place.frame, area: 0, minDiameter: 0,
+                                   centerValue: 0, contrast: contrast ?? 0, contour: [], strutRingMissed: struts == .missed)
+            if let limits = settings.plaque { measured.wall = occludedWall(values: values, size: size, settings: settings, limits: limits, contrast: contrast) }
+            return measured
         }
         let found = segment(grown, values: values, size: size, settings: settings, contrast: contrast, erased: erased)
         let mask = found.mask
@@ -721,7 +756,8 @@ public enum Stenosis {
                        minDiameter: minimumWidth(of: mask, size: size) * settings.pixel, centerValue: found.centerValue,
                        contrast: contrast ?? found.centerValue, contour: outline(of: mask, size: size).map(inPatientSpace),
                        holeContours: holeOutlines(of: mask, size: size).map { $0.map(inPatientSpace) }, corrected: found.erasedSome,
-                       lumenTaken: found.lumenTaken, calciumBeside: found.calciumBeside, strutRingMissed: struts == .missed)
+                       lumenTaken: found.lumenTaken, calciumBeside: found.calciumBeside, strutRingMissed: struts == .missed,
+                       lumenAtLimit: reachesLimit(mask, size: size, settings: settings))
         if let limits = settings.plaque { measured.wall = wall(values: values, size: size, lumen: mask, settings: settings, limits: limits) }
         return measured
     }
@@ -855,7 +891,7 @@ public enum Stenosis {
     /// The default reference: the distal end of the stretch, a quarter of it,
     /// between 2 and 10 mm. In mm from the start.
     public static func defaultReference(stretch: Double) -> ClosedRange<Double> {
-        let width = min(max(stretch / 4, 2), 10, stretch)
+        let width = min(max(stretch / 4, minimumReferenceWidth), 10, stretch)
         return (stretch - width)...stretch
     }
 
@@ -863,7 +899,28 @@ public enum Stenosis {
     /// its proximal end, a quarter of it, between 2 and 10 mm. In mm from
     /// the start.
     public static func defaultProximalReference(stretch: Double) -> ClosedRange<Double> {
-        0...min(max(stretch / 4, 2), 10, stretch)
+        0...min(max(stretch / 4, minimumReferenceWidth), 10, stretch)
+    }
+
+    /// What a reference may be cut to and still be one: the least the default
+    /// ones are.
+    static let minimumReferenceWidth = 2.0
+
+    /// The reference on the same part of the vessel once the start of its
+    /// stretch moves: `reference` is in mm from `start`, the result in mm from
+    /// `newStart`. Both, and `end`, are relative positions of a centerline
+    /// `length` mm long, in either order.
+    ///
+    /// What the new stretch no longer holds is cut off. Nil when nothing worth
+    /// measuring is left: less than 2 mm of it, unless it was that short, or
+    /// none, as when the start crossed the end and the stretch runs back from it.
+    public static func reference(_ reference: ClosedRange<Double>, whenStartMovesFrom start: Double, to newStart: Double,
+                                 end: Double, length: Double) -> ClosedRange<Double>? {
+        guard (end >= start) == (end >= newStart) else { return nil }
+        let moved = (end >= start ? 1 : -1) * (newStart - start) * length
+        let low = max(reference.lowerBound - moved, 0), high = min(reference.upperBound - moved, abs(end - newStart) * length)
+        guard high - low >= min(reference.upperBound - reference.lowerBound, minimumReferenceWidth) - 1e-6 else { return nil }
+        return low...max(low, high)
     }
 
     /// One of the references of a stretch: where it is, in mm from the
@@ -904,14 +961,20 @@ public enum Stenosis {
         public var correctedCount = 0
         /// The sections with contrast at the centerline whose whole lumen
         /// the calcium and its margin took, and those the eraser emptied:
-        /// left out of the numbers, as sections without contrast are, so the
-        /// summary has to say how many.
+        /// left out of the numbers, so the summary has to say how many.
         public var takenByCalciumCount = 0
         public var takenByHandCount = 0
         /// Whether a section outside the reference lost its whole lumen to
         /// the calcium: the narrowest lumen may be among those left out, and
         /// the stenosis then at least as severe as the numbers say.
         public var takenByCalciumOutsideReference = false
+        /// The sections without contrast at the centerline
+        /// (`Section.lacksContrast`), left out of the numbers too, and
+        /// whether one of them lies outside the reference: an occlusion or
+        /// the tightest lumen of the stretch may be among them, and the
+        /// numbers are then those of what is left beside it.
+        public var withoutContrastCount = 0
+        public var withoutContrastOutsideReference = false
         /// The sections with contrast at the centerline, and those of them
         /// where calcium touched the lumen or was taken out of it; and
         /// whether it did at the section of the minimum area. Elsewhere,
@@ -930,6 +993,14 @@ public enum Stenosis {
         public var strutRingMissedCount = 0
         public var minimumStrutRingMissed = false
         public var referenceStrutRingMissed = false
+        /// The valid sections whose lumen the limit of the measure cuts
+        /// (`Section.lumenAtLimit`), and whether the section of the minimum
+        /// area, the one of the minimum diameter, or one of the reference, is
+        /// among them: the numbers they come into are not the vessel's.
+        public var atLimitCount = 0
+        public var minimumAtLimit = false
+        public var minimumDiameterAtLimit = false
+        public var referenceAtLimit = false
         /// The two references of a stretch measured against a proximal and
         /// a distal one; nil when it was measured against one. The
         /// reference area and diameter are then those between the two, at
@@ -941,9 +1012,10 @@ public enum Stenosis {
     /// The degree of the stretch; nil without a valid section in the stretch
     /// and in the reference. Sections corrected by hand count as the others
     /// do, with what was left of their lumen, in the stretch and in the
-    /// reference alike. Sections whose lumen was taken whole are left out of
-    /// the numbers, and counted; the result says whether one of the calcium's
-    /// lies outside the reference, where the narrowest lumen may be.
+    /// reference alike. Sections whose lumen was taken whole, and those
+    /// without contrast, are left out of the numbers, and counted; the result
+    /// says whether one of the calcium's, or one without contrast, lies
+    /// outside the reference, where the narrowest lumen may be.
     public static func result(of sections: [Section], reference: ClosedRange<Double>) -> Result? {
         result(of: sections, references: [reference])
     }
@@ -998,13 +1070,18 @@ public enum Stenosis {
                       takenByCalciumCount: sections.filter { $0.lumenTaken == .byCalcium }.count,
                       takenByHandCount: sections.filter { $0.lumenTaken == .byHand }.count,
                       takenByCalciumOutsideReference: sections.contains { $0.lumenTaken == .byCalcium && !inReference($0.position) },
+                      withoutContrastCount: sections.filter(\.lacksContrast).count,
+                      withoutContrastOutsideReference: sections.contains { $0.lacksContrast && !inReference($0.position) },
                       sectionsWithContrast: sections.filter { $0.centerValue > 0 }.count,
                       calciumBesideCount: sections.filter { $0.centerValue > 0 && $0.calciumBeside }.count,
                       minimumCalciumBeside: minimum.calciumBeside,
                       contrast: contrasts.isEmpty ? 0 : Double(contrasts[contrasts.count / 2]),
                       strutRingMissedCount: valid.filter { sections[$0].strutRingMissed }.count,
                       minimumStrutRingMissed: minimum.strutRingMissed,
-                      referenceStrutRingMissed: referenceSections.contains { $0.strutRingMissed })
+                      referenceStrutRingMissed: referenceSections.contains { $0.strutRingMissed },
+                      atLimitCount: valid.filter { sections[$0].lumenAtLimit }.count,
+                      minimumAtLimit: minimum.lumenAtLimit, minimumDiameterAtLimit: narrowest?.lumenAtLimit ?? false,
+                      referenceAtLimit: referenceSections.contains { $0.lumenAtLimit })
         if references.count == 2 { (result.proximalReference, result.distalReference) = (first, last) }
         return result
     }
@@ -1987,7 +2064,7 @@ public enum Stenosis {
     // MARK: - Masks
 
     /// The pixel of the mask nearest to `pixel` within `within` pixels.
-    private static func nearest(in mask: [Bool], size: Int, to pixel: Int, within: Int) -> Int? {
+    static func nearest(in mask: [Bool], size: Int, to pixel: Int, within: Int) -> Int? {
         if mask[pixel] { return pixel }
         let (px, py) = (pixel % size, pixel / size)
         var best: (Int, Int)? = nil

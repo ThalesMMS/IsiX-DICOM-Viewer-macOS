@@ -196,17 +196,14 @@ extension SRView {
         }
 
         if event.clickCount > 1 && tool != .t3Dpoint {
-            // A double click shows the surface's point in the 2D viewers.
+            // A double click shows the surface's point in the 2D viewers. One of
+            // a fused series may be beyond the slices: no image is of it.
             let pick = VRInteractionGeometry.backingPoint(event.locationInWindow, in: self)
             var world = IsiXVTKPoint(x: 0, y: 0, z: 0)
-            guard pickSurface(atDisplayX: pick.x, y: pick.y, world: &world) else { return }
-            var dc = [world.x, world.y, world.z], sc = [0.0, 0.0, 0.0]
-            convert3Dto2Dpoint(&dc, &sc)
-            let spacingX = firstObject?.pixelSpacingX ?? 0, spacingY = firstObject?.pixelSpacingY ?? 0
-            NotificationCenter.default.post(name: .OsirixDisplay3dPoint, object: pixList,
-                                            userInfo: ["x": NSNumber(value: SRView.cInt(CGFloat(sc[0] * spacingX))),
-                                                       "y": NSNumber(value: SRView.cInt(CGFloat(sc[1] * spacingY))),
-                                                       "z": NSNumber(value: SRView.cInt(CGFloat(sc[2])))])
+            guard pickSurface(atDisplayX: pick.x, y: pick.y, world: &world),
+                  let voxel = seriesVoxel(atWorld: SIMD3(world.x, world.y, world.z)),
+                  let pixList, (0..<pixList.count).contains(voxel.slice) else { return }
+            NotificationCenter.default.post(name: .OsirixDisplay3dPoint, object: pixList, userInfo: voxel.displayedPoint)
             return
         }
 
@@ -257,7 +254,9 @@ extension SRView {
 
     override func keyDown(with event: NSEvent) {
         guard let character = event.characters?.utf16.first else { return }
-        if character == UInt16(UInt8(ascii: " ")) {
+        if character == 27 && horosStereoMode() == StereoMode.twoScreens.rawValue {
+            horosSetStereoMode(StereoMode.off.rawValue)
+        } else if character == UInt16(UInt8(ascii: " ")) {
             if let outline {
                 if scene.contains(outline) { scene.removeActor(outline) } else { scene.addActor(outline) }
             }
@@ -266,7 +265,8 @@ extension SRView {
             (window?.windowController as? Window3DController)?.offFullScreen()
         } else if Int(character) == NSDeleteFunctionKey || Int(character) == NSDeleteCharacter
                     || Int(character) == NSBackspaceCharacter || Int(character) == NSDeleteCharFunctionKey {
-            if isAny3DPointSelected() { removeSelected3DPoint() } else { yaw(-90.0) }
+            // Without a point selected the key does nothing, as in the volume rendering.
+            if isAny3DPointSelected() { removeSelected3DPoint() }
         } else {
             super.keyDown(with: event)
         }

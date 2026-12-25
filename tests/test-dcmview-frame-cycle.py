@@ -14,8 +14,10 @@ Checked in the sources:
 - the cycle keeps nothing between frames (no view, no cache, no renderer) and
   the graphics are static functions of what they are given;
 - VRView's drawRect: begins the cycle, catches VTK's C++ exceptions in its own
-  method, reports a failure once and restores the 4D pixels after the first
-  frame.
+  method and reports a failure once;
+- the frames of a view opened on any time of a 4D volume write no byte of it:
+  -drawRect:, and what it calls after the render, run over a stand-in of the
+  view whose volume is that of another time than the one it was made with.
 
 The drawing is read in DCMView+Drawing.swift, or in DCMView.m in revisions
 before it moved to Swift. `<git revision>` as an optional argument reads the
@@ -26,6 +28,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 root = Path(__file__).resolve().parents[1]
 revision = sys.argv[1] if len(sys.argv) > 1 else None
@@ -219,19 +222,16 @@ if swift_frame:
     view_render = read('VRView+Render.swift')
     draw = code(swift_block(view_render, 'public override func draw(_ aRect: NSRect)'))
     render = code(swift_block(view_render, 'func horosRenderFrame() -> Bool'))
-    first = code(swift_block(view_render, 'func horosFinishFirstFrame()'))
+    # Revisions that wrote two voxels of the first time into the one shown.
+    after_first = swift_block(view_render, 'func horosFinishFirstFrame()')
     draw_pieces = [('VRFrameCycle.begin(firstFrame: self.horos_firstTime)', 'the cycle begins with the first-frame flag'),
                    ('frame.render(succeeded: self.horosRenderFrame(), errorShown: self.horos_alertDisplayed)',
                     'the render\'s outcome is the cycle\'s'),
                    ('#selector(self.displayVTKError)', 'a failure is reported by the view\'s error'),
-                   ('frame.finish() == .firstFrameDone', 'the first frame\'s completion'),
+                   ('frame.finish()', 'the first frame\'s completion'),
                    ('self.horos_hasChanged = true', 'the frame marks the view changed')]
     render_pieces = ('rendered = (try? self.horos_vtk.renderWindow()) != nil', 'self.updateLineMeasurementProjections()',
                      'self.computeOrientationText()')
-    # The 16-bit copy is made again from the restored pixels when VTK's CPU
-    # mapper next reads it, with the movie range guard applied then.
-    first_pieces = ('data[0 + width] = horos_firstPixel', 'data[1 + width] = horos_secondPixel',
-                    'horos_data8IsCurrent = false')
 else:
     draw = code(block(vr, '- (void) drawRect:(NSRect)aRect'))
     render = code(block(vr, '- (BOOL) horosRenderFrame'))
@@ -256,8 +256,62 @@ render_window = code(block(adapter, '- (BOOL)renderWindowWithError:'))
 if not (all(piece in render for piece in render_pieces)
         and 'IsiXVTKVolumeTry(error, "render", {}, [&] { o->horosRenderWindow->Render(); });' in render_window):
     failures.append('the render does not project the measurements, orient and render under a C++ catch')
-if not all(piece in first for piece in first_pieces):
+if not swift_frame and not all(piece in first for piece in first_pieces):
     failures.append('the first frame no longer restores the 4D volume\'s pixels')
+
+VOLUME = r"""
+import AppKit
+import Foundation
+
+struct Slice { let pwidth = 4 }
+struct Viewer { func maxMovieIndex() -> Int16 { 3 } }
+struct Controller { func viewer2D() -> Viewer? { Viewer() } }
+struct VRFrameCycle {
+    enum Completion { case done, firstFrameDone }
+    let first: Bool
+    static func begin(firstFrame: Bool) -> VRFrameCycle { VRFrameCycle(first: firstFrame) }
+    func render(succeeded: Bool, errorShown: Bool) -> Bool { !succeeded && !errorShown }
+    @discardableResult func finish() -> Completion { first ? .firstFrameDone : .done }
+}
+class HostView: NSObject { func draw(_ rect: NSRect) {} }
+final class VRView: HostView {
+    nonisolated(unsafe) static var horos_drawLock: NSRecursiveLock?
+    var minimumStep = 0, horos_firstTime = true, horos_alertDisplayed = false, horos_hasChanged = false
+    let horosCanDrawFrame = true, horos_isRGB = false, horos_firstObject: Slice? = Slice(), horos_controller: Controller? = Controller()
+    var horos_data: UnsafeMutablePointer<Float>?, horos_data8IsCurrent = true
+    /// What the view read of the time it was made with, whose every voxel is 0.
+    let horos_firstPixel: Float = 0, horos_secondPixel: Float = 0
+    func horosRenderFrame() -> Bool { true }
+    @objc func displayVTKError() {}
+    DRAW
+}
+let count = 4 * 4 * 2, volume = UnsafeMutablePointer<Float>.allocate(capacity: count)
+var failed = false
+for time in 0..<3 {
+    let values = (0..<count).map { Float(time * 1000 + $0) }
+    volume.update(from: values, count: count)
+    let view = VRView()
+    view.horos_data = volume
+    for frame in 1...3 {
+        view.draw(.zero)
+        let read = Array(UnsafeBufferPointer(start: volume, count: count))
+        if read != values && !failed {
+            failed = true
+            print("FAIL: frame \(frame) of a view opened on time \(time) changes the voxels \((0..<count).filter { read[$0] != values[$0] }) of its volume")
+        }
+    }
+    if !view.horos_hasChanged { failed = true; print("FAIL: the frame was not drawn") }
+}
+exit(failed ? 1 : 0)
+"""
+if swift_frame:
+    with tempfile.TemporaryDirectory(prefix='horos-vr-first-frame-') as folder:
+        main = Path(folder) / 'main.swift'
+        methods = [swift_block(view_render, 'public override func draw(_ aRect: NSRect)').replace('public override', 'override', 1), after_first]
+        main.write_text(VOLUME.replace('DRAW', ''.join(each + '\n    }\n' for each in methods if each), 1))
+        subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-suppress-warnings', str(main), '-o', str(main.with_suffix(''))], check=True)
+        if subprocess.run([str(main.with_suffix(''))], timeout=60).returncode:
+            failures.append('drawing a 4D volume writes into it')
 
 if failures:
     for failure in failures:

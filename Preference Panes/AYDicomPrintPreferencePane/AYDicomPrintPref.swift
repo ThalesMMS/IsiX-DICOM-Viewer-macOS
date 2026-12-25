@@ -46,6 +46,7 @@
 //
 
 import Cocoa
+import IsiXDICOMNetwork
 import UniformTypeIdentifiers
 import PreferencePanes
 
@@ -115,7 +116,17 @@ public final class AYDicomPrintPref: NSPreferencePane {
     private func awakeFromNibOnMainActor() {
         AYDicomPrintWindowController.updateAllPreferencesFormat()
 
-        // select default printer
+        selectDefaultPrinter()
+
+        // set printer defaults for undo
+        if let defaults = UserDefaults.standard.object(forKey: "AYDicomPrinter") as? [Any] {
+            m_PrinterDefaults = NSArray(array: defaults)
+        }
+    }
+
+    /// Shows the default printer. The table takes one selected row, and a list
+    /// that was just loaded has none.
+    private func selectDefaultPrinter() {
         let printer = (m_PrinterController?.arrangedObjects as? NSArray) ?? NSArray()
 
         for i in 0..<printer.count {
@@ -125,11 +136,6 @@ public final class AYDicomPrintPref: NSPreferencePane {
                 m_PrinterController?.setSelectionIndex(i)
                 break
             }
-        }
-
-        // set printer defaults for undo
-        if let defaults = UserDefaults.standard.object(forKey: "AYDicomPrinter") as? [Any] {
-            m_PrinterDefaults = NSArray(array: defaults)
         }
     }
 
@@ -158,46 +164,28 @@ public final class AYDicomPrintPref: NSPreferencePane {
                 return
             }
 
-            guard let r = NSArray(contentsOf: panel.url!) else {
+            guard let controller = self.m_PrinterController,
+                  let loaded = NSArray(contentsOf: panel.url!) as? [[String: Any]] else {
                 return
             }
 
-            if HorosAlertPanel.runInformational(title: NSLocalizedString("Load printers", comment: ""),
-                                                message: NSLocalizedString("Should I add or replace the printer list? If you choose 'replace', the current list will be deleted.", comment: ""),
-                                                defaultButton: NSLocalizedString("Add", comment: ""),
-                                                alternateButton: NSLocalizedString("Replace", comment: ""),
-                                                otherButton: nil) == HorosAlertPanel.defaultResponse {
+            let replacing = HorosAlertPanel.runInformational(title: NSLocalizedString("Load printers", comment: ""),
+                                                             message: NSLocalizedString("Should I add or replace the printer list? If you choose 'replace', the current list will be deleted.", comment: ""),
+                                                             defaultButton: NSLocalizedString("Add", comment: ""),
+                                                             alternateButton: NSLocalizedString("Replace", comment: ""),
+                                                             otherButton: nil) != HorosAlertPanel.defaultResponse
 
-            } else {
-                self.m_PrinterController?.remove(contentsOf: (self.m_PrinterController?.arrangedObjects as? [Any]) ?? [])
+            let configured = (controller.arrangedObjects as? NSArray) ?? NSArray()
+            let printers = DICOMPrinterList.merging(loaded, into: configured.compactMap { $0 as? [String: Any] }, replacing: replacing)
+            if configured.isEqual(to: printers) {
+                return
             }
 
-            self.m_PrinterController?.add(contentsOf: r as! [Any])
-
-            @MainActor func arranged() -> NSArray {
-                return (self.m_PrinterController?.arrangedObjects as? NSArray) ?? NSArray()
-            }
-
-            var i = 0
-            while i < arranged().count {
-                let server = arranged().object(at: i) as! NSObject
-
-                var x = 0
-                while x < arranged().count {
-                    let c = arranged().object(at: x) as! NSObject
-
-                    if c !== server {
-                        if isEqualString(server.value(forKey: "host"), c.value(forKey: "host")) &&
-                            isEqualString(server.value(forKey: "port"), c.value(forKey: "port")) {
-                            self.m_PrinterController?.remove(atArrangedObjectIndex: i)
-                            i -= 1
-                            x = arranged().count
-                        }
-                    }
-                    x += 1
-                }
-                i += 1
-            }
+            // Removed and added: the controller writes the list to the
+            // preferences then, not when its content is set.
+            controller.remove(atArrangedObjectIndexes: IndexSet(integersIn: 0..<configured.count))
+            controller.add(contentsOf: printers.map { NSMutableDictionary(dictionary: $0) })
+            self.selectDefaultPrinter()
         }
     }
 

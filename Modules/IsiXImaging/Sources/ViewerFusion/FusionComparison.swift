@@ -31,10 +31,14 @@ public enum FusionComparison {
         return minimum.addingProduct(stop, maximum - minimum)
     }
 
-    /// The manual offset in millimetres from the values typed in its fields:
-    /// what is not a finite number counts as 0.
-    public static func offset(_ values: [Double]) -> [Double] {
-        return values.map { $0.isFinite ? $0 : 0 }
+    /// The manual offset in millimetres from the texts typed in its fields,
+    /// read in `locale` (CalibrationNumber): an empty one is 0. Nil when one
+    /// is not a number.
+    public static func offset(_ texts: [String], locale: Locale) -> [Double]? {
+        let values = texts.map { text -> Double? in
+            text.allSatisfy(\.isWhitespace) ? 0 : CalibrationNumber.double(text, locale: locale)
+        }
+        return values.contains(nil) ? nil : values.compactMap { $0 }
     }
 
     /// The axis-aligned box, in patient millimetres, around these points

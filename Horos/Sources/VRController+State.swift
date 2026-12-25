@@ -44,7 +44,7 @@ import IsiXPreferences
 
 /// The VR window's state in the database's folder of 3D states: the view's
 /// camera and settings, the colour table and the opacity (or the 16-bit CLUT)
-/// of the series in this rendering mode, written when the window goes and
+/// of the series in this rendering mode, written when the window closes and
 /// read when it opens, when the window holds the series (horosStateIsSeries).
 /// The scissors' state has a file of its own per series. Without a saved
 /// state, the window shows the presentation of a first opening
@@ -83,9 +83,11 @@ extension VRController {
 
     // MARK: - Saved state
 
-    /// The folder of the 3D states, made if missing.
-    final func statesDirectory() -> String {
-        let path = browserWindowGraph?.database?.statesDirPath() ?? ""
+    /// The folder of the 3D states of the database shown, made if missing.
+    /// Asked once, when the window opens, and kept (horosStatesFolder): the
+    /// database is then the one of the window's series.
+    final func shownStatesFolder() -> String? {
+        guard let path = browserWindowGraph?.database?.statesDirPath() else { return nil }
         var isDir: ObjCBool = true
         if !FileManager.default.fileExists(atPath: path, isDirectory: &isDir) {
             try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true, attributes: nil)
@@ -137,11 +139,29 @@ extension VRController {
         viewer2DStorage == nil || horosSlicesFromFiles
     }
 
+    /// Whether the scissors state may be saved from and loaded into the window's
+    /// volume. Its file is the series' and holds the voxels alone, in the order
+    /// of the series' slices: a reslice keeps their number, so the volume of
+    /// another plane would be taken for it. The window holds the series
+    /// (-horosStateIsSeries) and its 2D viewer did not turn the slices in place.
+    final func horosScissorStateIsSeries() -> Bool {
+        horosStateIsSeries() && horosSlicesKeepGeometryAsRead()
+    }
+
+    /// Writes the state while the window closes. The controller goes later,
+    /// once a quit or a change of database that closed the window is over, and
+    /// the view may have lost what the state is made of. A state that raises an
+    /// Objective-C exception is logged and not written; the window still closes.
+    final func saveStateAsWindowCloses() {
+        if let e = HorosObjCException.caught({ save3DState() }) {
+            _N2LogExceptionImpl(e, false, "-[VRController save3DState]")
+        }
+    }
+
     @objc(save3DState)
     public func save3DState() {
         guard horosStateIsSeries() else { return }
-        let path = statesDirectory()
-        guard let str = stateFile(in: path), let dict = vrView?.get3DStateDictionary() else { return }
+        guard let path = horosStatesFolder, let str = stateFile(in: path), let dict = vrView?.get3DStateDictionary() else { return }
         if let clut = horos_curCLUTMenu { dict.setObject(clut, forKey: "CLUTName" as NSString) }
         dict.setObject(NSNumber(value: vrView?.advancedCLUT() ?? false), forKey: "isAdvancedCLUT" as NSString)
         if vrView?.advancedCLUT() != true, let opacity = horos_curOpacityMenu {
@@ -164,8 +184,7 @@ extension VRController {
     }
 
     private func applySavedState() {
-        let path = statesDirectory()
-        let str = stateFile(in: path)
+        let str = horosStatesFolder.flatMap { stateFile(in: $0) }
         let dict: NSDictionary? = horosStateIsSeries() ? str.flatMap { NSDictionary(contentsOfFile: $0) } : nil
 
         vrView?.set3DStateDictionary(dict as? [AnyHashable: Any])

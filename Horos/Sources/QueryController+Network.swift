@@ -146,6 +146,8 @@ extension QueryController {
     public nonisolated class func retrieveStudies(_ studies: [Any]!, showErrors: Bool, checkForPreviousAutoRetrieve: Bool) {
         let studies = studies ?? []
         let dictionary = NSMutableDictionary()
+        // A node that refuses its WADO-URI credential is asked for no other study.
+        let refusedCredentials = WADORefusedCredentials()
 
         var i = 0
         for case let object as DCMTKQueryNode in studies {
@@ -164,6 +166,8 @@ extension QueryController {
             var proceedToDownload = true
 
             let key = QueryController.stringID(forStudy: object)
+            // These retrieves come to this computer, whatever the window's menu says.
+            let transfer = StudyTransfer(item: key)
             let totalFiles = int32(object.value(forKey: "numberImages"))
             if checkForPreviousAutoRetrieve, !autoretrieveImportGrace.asks(key, count: totalFiles, now: Date.timeIntervalSinceReferenceDate) {
                 continue
@@ -175,8 +179,8 @@ extension QueryController {
                     // We only want to re-retrieve the study if they are new
                     // files compared to last time... we are maybe currently in
                     // the middle of a retrieve...
-                    if (inTransfer[key] ?? 0) != totalFiles {
-                        inTransfer[key] = totalFiles
+                    if AutoretrieveInTransfer.asks(count: totalFiles, inTransfer: inTransfer[transfer]) {
+                        inTransfer[transfer] = totalFiles
                     } else {
                         proceedToDownload = false
                     }
@@ -186,6 +190,7 @@ extension QueryController {
             guard proceedToDownload else { continue }
 
             var arrived = false
+            object.refusedCredentials = refusedCredentials
             do {
                 try HorosObjCException.perform {
                     object.setShowErrorMessage(showErrors)
@@ -205,9 +210,17 @@ extension QueryController {
             } catch {
                 log(error, "+[QueryController retrieveStudies:showErrors:checkForPreviousAutoRetrieve:]")
             }
+            object.refusedCredentials = nil
 
             if checkForPreviousAutoRetrieve {
-                RetrieveInTransfer.withLock { $0[key] = nil }
+                RetrieveInTransfer.withLock { $0[transfer] = nil }
+                // One that asked the node for nothing, stopped before it or
+                // with all it lists here, told the viewers nothing: a double
+                // click made meanwhile left its viewing to it, whose viewer may
+                // be open on what was here. A viewing that ended stays as it did.
+                RetrieveViewing.shared.transferEnded(studyUID: viewingStudyUID(object), seriesUID: viewingSeriesUID(object), cancelled: !arrived,
+                                                     received: 0, expected: 0, failed: 0, inventoryConfirmed: false, localCount: 0,
+                                                     at: Date.timeIntervalSinceReferenceDate)
                 if arrived { autoretrieveImportGrace.arrived(key, count: totalFiles, now: Date.timeIntervalSinceReferenceDate) }
             }
         }
@@ -307,14 +320,16 @@ extension QueryController {
                     qm.addFilter(encoding, forDescription: "SpecificCharacterSet")
                 }
 
+                var days: [QueryDateFilter.DayQuery] = []
                 let built = QueryStudyFilters.build(filters as? [String: Any] ?? [:],
                                                     permissions: QueryStudyFilters.Permissions(defaults: .standard),
                                                     birthDate: { birth in
                                                         DICOMCalendarDate.queryDate(DICOMCalendarDate.string(from: birth, calendarFormat: "%Y%m%d"))
                                                     },
                                                     studyDateAndTime: { code, from, to in
-                                                        let (date, time) = QueryController.dateAndTimeQueryFilters(tag: code, from: from as? Date,
-                                                                                                                   to: to as? Date)
+                                                        let (date, time, parts) = QueryController.dateAndTimeQueryFilters(
+                                                            tag: code, from: from as? Date, to: to as? Date)
+                                                        days = parts
                                                         return (date.flatMap { DICOMCalendarDate.queryDate($0.filteredValue() as String?) },
                                                                 time.flatMap { DICOMCalendarDate.queryDate($0.filteredValue() as String?) })
                                                     })
@@ -335,20 +350,39 @@ extension QueryController {
                 }
                 Thread.current.supportsCancel = true
 
-                qm.performQuery(showErrors)
-
-                let studiesForThisNode = qm.queries()
-
-                if studiesForThisNode == nil {
-                    NSLog("queryStudiesForFilters failed for this node: %@", (server["Description"] as? String) ?? "(null)")
+                if days.isEmpty {
+                    qm.performQuery(showErrors)
+                    found = (qm.queries() as? [Any], answered(qm))
+                } else {
+                    let joined = answers(of: qm, days: days, ask: { qm.performQuery(showErrors) })
+                    found = (qm.queries() == nil ? nil : joined.studies, joined.answered)
                 }
 
-                found = (studiesForThisNode as? [Any], answered(qm))
+                if found.studies == nil {
+                    NSLog("queryStudiesForFilters failed for this node: %@", (server["Description"] as? String) ?? "(null)")
+                }
             }
         } catch {
             QueryController.log(error, "+[QueryController queryStudiesForFilters:servers:showErrors:]")
         }
         return found
+    }
+
+    /// What the node of `manager` answers to its filters with the dates of
+    /// `days` in turn, each query run by `ask`, which says whether it ran:
+    /// the studies joined, and whether the node answered every query. The
+    /// manager keeps the answer to the query before one that was cancelled or
+    /// did not run: it is not counted again.
+    nonisolated static func answers(of manager: QueryArrayController, days: [QueryDateFilter.DayQuery],
+                                    ask: () -> Bool) -> (studies: [Any], answered: Bool) {
+        let joined = QueryResultMerge.answers(of: days, stops: { Thread.current.isCancelled }, ask: { day -> (studies: [AnyObject], answered: Bool) in
+            manager.filters()?.removeObject(forKey: "StudyTime")
+            manager.addFilter(day.date, forDescription: "StudyDate")
+            if let time = day.time { manager.addFilter(time, forDescription: "StudyTime") }
+            guard ask(), !Thread.current.isCancelled else { return ([], false) }
+            return (((manager.queries() as? [Any]) ?? []).map { $0 as AnyObject }, answered(manager))
+        }, uid: queryUID, images: queryImageCount)
+        return (joined.studies, joined.answered)
     }
 
     /// Whether the node of `manager` answered its last query: false when it
@@ -438,7 +472,7 @@ extension QueryController {
                     matchesPatient = false
                 }
             }
-            if usePatientName && DicomFile.nSreplaceBadCharacter(s?.name()) != study?.name {
+            if usePatientName && !ImportedText.isSameName(s?.name(), study?.name) {
                 matchesPatient = false
             }
             if let identity, let candidate = s?.comparativeIdentity {
@@ -519,22 +553,23 @@ extension QueryController {
     nonisolated static let autoretrieveImportGrace = AutoretrieveImportGrace()
 }
 
-/// The studies being retrieved, by -stringIDForStudy:, with the number of
-/// images their node reported: a study is not asked for again while that
-/// number stays the same. `previousAutoRetrieve` of the former class.
+/// The studies being retrieved, by -stringIDForStudy: and where they go, with
+/// the number of images their node reported: a study is not asked for again to
+/// the same place while that number stays the same. `previousAutoRetrieve` of
+/// the former class.
 enum RetrieveInTransfer {
-    private static let counts = Mutex<[String: Int32]>([:])
-    /// The same studies and numbers as the dictionary an older header of the
+    private static let counts = Mutex<[StudyTransfer: Int32]>([:])
+    /// The same studies and numbers, wherever they go, as the dictionary an older header of the
     /// former plugin SDK declared in the window, which a plugin built with it
     /// reads there: made equal to the counts, under their lock, whenever they
     /// change.
     nonisolated(unsafe) static let ofOlderSDK = NSMutableDictionary()
 
-    static func withLock<T: Sendable>(_ body: (inout [String: Int32]) -> T) -> T {
+    static func withLock<T: Sendable>(_ body: (inout [StudyTransfer: Int32]) -> T) -> T {
         counts.withLock { counts in
             let before = counts
             let result = body(&counts)
-            if counts != before { ofOlderSDK.setDictionary(counts) }
+            if counts != before { ofOlderSDK.setDictionary(StudyTransfer.countsByItem(counts)) }
             return result
         }
     }

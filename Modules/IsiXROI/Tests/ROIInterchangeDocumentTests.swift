@@ -211,6 +211,15 @@ struct ROIInterchangeDocumentTests {
         #expect(read.images[0].rois[0].volumePath?.positionRevision == ROIPatientPositionRevision.current)
     }
 
+    @Test func theRevisionOfTheMillimetresIsWrittenAndReadBack() throws {
+        var written = document(rois: [polygon])
+        #expect(written.positionRevision == nil)
+        #expect(!String(decoding: try written.encoded(), as: UTF8.self).contains("positionRevision"))
+        written.positionRevision = ROIPatientPositionRevision.current
+        #expect(String(decoding: try written.encoded(), as: UTF8.self).contains("\"positionRevision\" : 2"))
+        #expect(try ROIInterchangeDocument.decoded(from: written.encoded()) == written)
+    }
+
     @Test func aDocumentWithoutAPathIsWrittenAsBefore() throws {
         #expect(document(rois: [polygon]).version == 1)
         #expect(!String(decoding: try document(rois: [polygon]).encoded(), as: UTF8.self).contains("volumePath"))

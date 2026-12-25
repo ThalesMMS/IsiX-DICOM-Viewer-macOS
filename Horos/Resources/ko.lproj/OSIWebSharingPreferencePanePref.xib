@@ -863,9 +863,9 @@ DQ
                         </connections>
                     </textField>
                     <button tag="-1" id="500">
-                        <rect key="frame" x="190" y="213" width="310" height="18"/>
+                        <rect key="frame" x="190" y="213" width="542" height="18"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
-                        <buttonCell key="cell" type="check" title="ZIP 파일 암호화, 사용자 비밀번호" imagePosition="left" alignment="left" controlSize="small" scrollable="YES" lineBreakMode="clipping" inset="2" id="501">
+                        <buttonCell key="cell" type="check" title="다운로드할 때마다 표시되는 비밀번호로 ZIP 파일 암호화" imagePosition="left" alignment="left" controlSize="small" scrollable="YES" lineBreakMode="clipping" inset="2" id="501">
                             <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                             <font key="font" metaFont="smallSystem"/>
                         </buttonCell>

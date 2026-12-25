@@ -271,10 +271,10 @@ public final class BonjourBrowser: NSObject {
     @objc public func buildLocalPathsList() {
         let preferences = processGraph.preferences
         let dbArray = preferences[DatabasePreferences.localDatabaseSources.reading(as: [PropertyListValue]?.self)]?.map(\.object) ?? []
-        let defaultPath = DicomDatabase.baseDirPath(forMode: Int32(truncatingIfNeeded: preferences[DatabasePreferences.defaultDatabaseLocation]),
-                                                    path: preferences[DatabasePreferences.defaultDatabaseLocationURL])
-
         removeServices(ofType: DatabaseSourceKind.localPath.rawValue)
+        guard !dbArray.isEmpty else { return }
+
+        let defaultPath = DatabaseLocation.defaultPath(in: preferences)
 
         for case let entry as [String: Any] in dbArray {
             let path = entry["Path"] as? NSString

@@ -109,8 +109,8 @@ struct PlanarVolumeSlab: Equatable {
 /// The keys name the bytes - equal keys, equal bytes - so frames compare
 /// their masks, and the pass keeps their textures, without reading them.
 struct PlanarMaskPlane: Equatable {
-    /// A viewer lays at most this many.
-    static let maximumCount = 4
+    /// A viewer lays at most four masks, over the DICOM overlays of the image.
+    static let maximumCount = 5
 
     let labels: Data
     let bytesPerLabel: Int
@@ -118,6 +118,10 @@ struct PlanarMaskPlane: Equatable {
     let palette: Data
     let paletteRows: Int
     let planeKey: String, paletteKey: String
+    /// Its labels are strokes, as those of a DICOM overlay: in a picture reduced
+    /// to fit, a screen pixel that covers part of one shows it. A mask shows the
+    /// label at the pixel's centre, which leaves out a line finer than the pixel.
+    var isStrokes = false
 
     static func == (lhs: PlanarMaskPlane, rhs: PlanarMaskPlane) -> Bool {
         lhs.planeKey == rhs.planeKey && lhs.paletteKey == rhs.paletteKey && lhs.width == rhs.width
@@ -461,18 +465,16 @@ struct PlanarFrame: Equatable {
 ///   pass is not bit for bit: it sums each window row by row, one rounding per
 ///   product and per sum, which stays within the float summation bound of
 ///   vImage's result (`tests/test-planar-convolution.py`);
-/// - colour, `vImageConvolve_ARGB8888`, the kernel in integers and the
-///   normalisation as divisor, the first byte left alone: each other byte is
-///   clamp((Σ + divisor / 2) / divisor) with C division, a divisor of zero taken
-///   as one, bit for bit.
+/// - colour, the first byte left alone and a divisor of zero treated as one.
+///   Integral filters match `vImageConvolve_ARGB8888` exactly. Fractional
+///   filters divide the float sum before rounding to the nearest byte.
 struct PlanarConvolution: Equatable {
     let size: Int
     let colour: Bool
-    /// The scalar weights, `(float) kernel[i] / (float) normalization` as the host computes them.
+    /// The host normalizes scalar weights up front and colour sums at the end.
     let weights: [Float]
-    /// The colour kernel and divisor, converted as the host converts them for vImage.
-    let integers: [Int32]
-    let divisor: Int32
+    let divisor: Float
+    let integral: Bool
 
     init?(size: Int, kernel: [Float], normalization: Float, colour: Bool) {
         guard size >= 1, size <= 5, size % 2 == 1, kernel.count >= size * size, normalization.isFinite,
@@ -481,9 +483,9 @@ struct PlanarConvolution: Equatable {
         self.size = size
         self.colour = colour
         let used = Array(kernel.prefix(size * size))
-        weights = used.map { normalization != 0 ? $0 / normalization : $0 }
-        integers = used.map { Int32($0.rounded(.towardZero)) }
-        divisor = Int32(normalization.rounded(.towardZero))
+        weights = colour || normalization == 0 ? used : used.map { $0 / normalization }
+        divisor = normalization == 0 ? 1 : normalization
+        integral = colour && Int32(exactly: divisor) != nil && used.allSatisfy { Int16(exactly: $0) != nil }
     }
 }
 
@@ -493,7 +495,7 @@ final class PlanarConvolutionPass {
     static let shader = #"""
     #include <metal_stdlib>
     using namespace metal;
-    struct ConvolutionParams { uint width; uint height; uint size; int divisor; };
+    struct ConvolutionParams { uint width; uint height; uint size; float divisor; uint integral; };
     // vImageConvolve_PlanarF with edge extension: a correlation over the clamped
     // neighbourhood, summed row by row. DCMPix then writes the source's first
     // value over the first row.
@@ -512,25 +514,34 @@ final class PlanarConvolutionPass {
         }
         destination[id.y * p.width + id.x] = id.y == 0 ? source[0] : sum;
     }
-    // vImageConvolve_ARGB8888 with edge extension and the first byte left alone:
-    // integer sums, (sum + divisor / 2) / divisor with C division, clamped.
-    kernel void planarConvolveARGB(device const uchar4 *source [[buffer(0)]], constant int *weights [[buffer(1)]],
+    // Extend the edges and keep the alpha of the centre pixel. The integer
+    // path matches vImage even when a large sum would lose float precision.
+    kernel void planarConvolveARGB(device const uchar4 *source [[buffer(0)]], constant float *weights [[buffer(1)]],
         device uchar4 *destination [[buffer(2)]], constant ConvolutionParams &p [[buffer(3)]],
         uint2 id [[thread_position_in_grid]]) {
         if (id.x >= p.width || id.y >= p.height) return;
         int n = int(p.size), radius = n / 2;
         int3 sum = int3(0);
+        float3 weighted = float3(0);
         for (int j = 0; j < n; ++j) {
             uint y = uint(clamp(int(id.y) + j - radius, 0, int(p.height) - 1));
             for (int i = 0; i < n; ++i) {
                 uint x = uint(clamp(int(id.x) + i - radius, 0, int(p.width) - 1));
-                sum += int3(source[y * p.width + x].yzw) * weights[j * n + i];
+                uchar3 rgb = source[y * p.width + x].yzw;
+                float weight = weights[j * n + i];
+                if (p.integral) sum += int3(rgb) * int(weight);
+                else weighted += float3(rgb) * weight;
             }
         }
-        int divisor = p.divisor == 0 ? 1 : p.divisor;
-        int3 value = clamp((sum + divisor / 2) / divisor, 0, 255);
-        uchar4 kept = source[id.y * p.width + id.x];
-        destination[id.y * p.width + id.x] = uchar4(kept.x, uchar(value.x), uchar(value.y), uchar(value.z));
+        uchar3 value;
+        if (p.integral) {
+            int divisor = int(p.divisor);
+            value = uchar3(clamp((sum + divisor / 2) / divisor, 0, 255));
+        } else {
+            value = uchar3(clamp(round(weighted / p.divisor), 0.0f, 255.0f));
+        }
+        uint index = id.y * p.width + id.x;
+        destination[index] = uchar4(source[index].x, value);
     }
     """#
 
@@ -598,19 +609,14 @@ final class PlanarConvolutionPass {
     private func encode(_ convolution: PlanarConvolution, source: MTLBuffer, destination: MTLBuffer,
                         width: Int, height: Int, command: MTLCommandBuffer) throws {
         guard let encoder = command.makeComputeCommandEncoder() else { throw PlanarMetalRenderer.failure() }
-        struct Params { var width: UInt32; var height: UInt32; var size: UInt32; var divisor: Int32 }
+        struct Params { var width: UInt32; var height: UInt32; var size: UInt32; var divisor: Float; var integral: UInt32 }
         var parameters = Params(width: UInt32(width), height: UInt32(height), size: UInt32(convolution.size),
-                                divisor: convolution.divisor)
+                                divisor: convolution.divisor, integral: convolution.integral ? 1 : 0)
         let pipeline = convolution.colour ? argb : scalar
         encoder.setComputePipelineState(pipeline)
         encoder.setBuffer(source, offset: 0, index: 0)
-        if convolution.colour {
-            var weights = convolution.integers
-            encoder.setBytes(&weights, length: weights.count * MemoryLayout<Int32>.stride, index: 1)
-        } else {
-            var weights = convolution.weights
-            encoder.setBytes(&weights, length: weights.count * MemoryLayout<Float>.stride, index: 1)
-        }
+        var weights = convolution.weights
+        encoder.setBytes(&weights, length: weights.count * MemoryLayout<Float>.stride, index: 1)
         encoder.setBuffer(destination, offset: 0, index: 2)
         encoder.setBytes(&parameters, length: MemoryLayout<Params>.stride, index: 3)
         let side = 16
@@ -999,6 +1005,63 @@ final class PlanarMetalRenderer {
         }
         return clamp(sum,low,high);
     }
+    // What one target pixel covers of the image: its sides across and down the
+    // target, in image pixels, and how many samples are averaged along each.
+    // One, the sample at the pixel's centre, unless the picture is reduced:
+    // there, that sample reads the four texels around it and leaves out the
+    // others the pixel covers, so that a detail finer than the pixel comes and
+    // goes with its position. A sample to each image pixel, or less, weighs all
+    // of them alike; sixteen along a side bound the work, and past a reduction
+    // of sixteen the samples lie further apart than the image's pixels.
+    // Sides are measured in the image's own pixels, not in those the host
+    // enlarged it to, which are drawn as they are at 1:1.
+    struct PlanarFootprint { float2 across; float2 down; int2 count; };
+    static PlanarFootprint planarFootprint(constant Params &p, float2 size) {
+        PlanarFootprint f;
+        f.across=p.mapping.zw/size.x; f.down=p.geometry.xy/size.y;
+        float2 sides=float2(length(f.across),length(f.down));
+        // Within a hundredth of 1:1 is 1:1: the sides are computed in float.
+        f.count=p.window.w == 1.0 ? int2(1) : clamp(int2(ceil(sides-0.01)),int2(1),int2(16));
+        return f;
+    }
+    // The texels of a layer, clamped to its edge, whatever holds them.
+    struct PlanarTextureTexels {
+        texture2d<float> image;
+        float4 read(int2 xy) const thread {
+            return image.read(uint2(clamp(xy,int2(0),int2(image.get_width()-1,image.get_height()-1))));
+        }
+    };
+    static bool planarFinite(float v) { return (as_type<uint>(v)&0x7f800000u)!=0x7f800000u; }
+    // The mean of the linear samples spread evenly over a footprint around
+    // `pixel`, before the window and the CLUT. A scalar texel is held within the
+    // window and half its width on each side first, as in planarBoundedCubic: a
+    // CT's padding, or metal, would otherwise be all the mean shows. A sample
+    // that reads a texel of no value is left out, and a mean of none has none.
+    template<typename Texels> static float4 planarMean(Texels texels, float2 pixel, PlanarFootprint f, constant Params &p) {
+        bool scalar=p.window.z == 0;
+        float bottom=p.window.x-p.window.y*0.5, top=p.window.x+p.window.y*0.5, margin=abs(p.window.y)*0.5;
+        float shownLow=min(bottom,top)-margin, shownHigh=max(bottom,top)+margin;
+        // Offsets are added to the fraction of the centre, not to its
+        // coordinate, whose float is coarse at the far end of a large image.
+        float2 centre=pixel*p.output.w-0.5, part=fract(centre);
+        int2 origin=int2(floor(centre));
+        float4 sum=float4(0); float samples=0;
+        for(int j=0;j<f.count.y;++j) for(int i=0;i<f.count.x;++i) {
+            float2 offset=(float2(i,j)+0.5)/float2(f.count)-0.5;
+            float2 xy=part+(offset.x*f.across+offset.y*f.down)*p.output.w, weight=fract(xy);
+            int2 base=origin+int2(floor(xy));
+            float4 a=texels.read(base), b=texels.read(base+int2(1,0));
+            float4 c=texels.read(base+int2(0,1)), d=texels.read(base+int2(1,1));
+            if(scalar) {
+                if(!(planarFinite(a.r)&&planarFinite(b.r)&&planarFinite(c.r)&&planarFinite(d.r)))continue;
+                float4 shown=clamp(float4(a.r,b.r,c.r,d.r),shownLow,shownHigh);
+                a.r=shown.x; b.r=shown.y; c.r=shown.z; d.r=shown.w;
+            }
+            sum+=mix(mix(a,b,weight.x),mix(c,d,weight.x),weight.y);
+            samples+=1;
+        }
+        return samples>0?sum/samples:float4(NAN,0,0,1);
+    }
     // The colour an image contributes at a target position; `inside` is false
     // off the view or the image.
     static float4 planarShade(float2 position, constant Params &p, texture2d<float> image,
@@ -1015,7 +1078,9 @@ final class PlanarMetalRenderer {
         constexpr sampler linearSampler(coord::normalized,address::clamp_to_edge,filter::linear);
         constexpr sampler nearestSampler(coord::normalized,address::clamp_to_edge,filter::nearest);
         float4 sampled;
-        if(p.window.w == 1.0) sampled=image.sample(nearestSampler,pixel/dimensions);
+        PlanarFootprint footprint=planarFootprint(p,size);
+        if(any(footprint.count>1)) sampled=planarMean(PlanarTextureTexels{image},pixel,footprint,p);
+        else if(p.window.w == 1.0) sampled=image.sample(nearestSampler,pixel/dimensions);
         else if(p.window.z != 0) sampled=image.sample(linearSampler,pixel/dimensions);
         else if(p.window.w == 2.0) {
             // An inverted window has a negative width: its bounds swap.
@@ -1047,6 +1112,10 @@ final class PlanarMetalRenderer {
         if(s.format==1) return float4(float(pixels[i])/255.0,0,0,1);
         return float4(((device const uchar4 *)pixels)[i])/255.0;
     }
+    struct PlanarBufferTexels {
+        device const uchar *pixels; constant PlanarSource *source;
+        float4 read(int2 xy) const thread { return planarTexel(pixels,*source,xy); }
+    };
     // planarShade for a layer larger than any texture. The same location and
     // colour; the scalar interpolation is the texture path's arithmetic, and a
     // colour one is computed in float where the texture's sampler quantizes.
@@ -1063,7 +1132,9 @@ final class PlanarMetalRenderer {
         if(any(pixel<0.0)||any(pixel>=dimensions))return float4(0);
         inside=true;
         float4 sampled;
-        if(p.window.w == 1.0) sampled=planarTexel(pixels,s,int2(floor(pixel/dimensions*float2(s.width,s.height))));
+        PlanarFootprint footprint=planarFootprint(p,size);
+        if(any(footprint.count>1)) sampled=planarMean(PlanarBufferTexels{pixels,&s},pixel,footprint,p);
+        else if(p.window.w == 1.0) sampled=planarTexel(pixels,s,int2(floor(pixel/dimensions*float2(s.width,s.height))));
         else {
             float2 xy=pixel*p.output.w-0.5;
             int2 base=int2(floor(xy));
@@ -1111,6 +1182,7 @@ final class PlanarMetalRenderer {
     // interpolated, in its palette colour, blended source-alpha over. Label
     // 0, a label past the palette and a transparent entry leave the picture.
     fragment float4 planarMaskFragment(Vertex in [[stage_in]], constant Params &p [[buffer(0)]],
+        constant uint &strokes [[buffer(1)]],
         texture2d<uint, access::read> labels [[texture(0)]], texture2d<float, access::read> palette [[texture(1)]]) {
         // The location as planarShade computes it; the labels are the image's
         // pixels, never enlarged.
@@ -1121,6 +1193,15 @@ final class PlanarMetalRenderer {
         float2 pixel=p.mapping.xy+point.x*p.mapping.zw+point.y*p.geometry.xy;
         if(any(pixel<0.0)||any(pixel>=float2(labels.get_width(),labels.get_height())))discard_fragment();
         uint label=labels.read(uint2(pixel)).r;
+        if(strokes!=0u&&label==0u) {
+            // The image pixels the screen pixel covers, spread as in planarMean.
+            float2 across=p.mapping.zw/size.x, down=p.geometry.xy/size.y;
+            int2 n=clamp(int2(ceil(float2(length(across),length(down))-0.01)),int2(1),int2(16));
+            for(int j=0;j<n.y&&label==0u;++j) for(int i=0;i<n.x&&label==0u;++i) {
+                float2 offset=(float2(i,j)+0.5)/float2(n)-0.5, at=pixel+offset.x*across+offset.y*down;
+                if(all(at>=0.0)&&all(at<float2(labels.get_width(),labels.get_height())))label=labels.read(uint2(at)).r;
+            }
+        }
         if(label==0u||label/256u>=palette.get_height())discard_fragment();
         float4 colour=palette.read(uint2(label%256u,label/256u));
         if(colour.a<=0.0)discard_fragment();
@@ -1229,31 +1310,12 @@ final class PlanarMetalRenderer {
             NSLocalizedString("Metal could not draw this image.", comment: "")])
     }
 
-    /// The storage of a texture the GPU draws into and the CPU then reads.
-    /// An Apple GPU keeps one copy, shared by both. The Intel and AMD GPUs of
-    /// an x86_64 Mac draw into their own memory: there the texture is managed,
-    /// and `bringToCPU` copies what was drawn before it is read. Read without
-    /// it, such a texture gives the zeros it was made with: a black picture.
-    static var readbackStorageMode: MTLStorageMode {
-        #if arch(x86_64)
-        return .managed
-        #else
-        return .shared
-        #endif
-    }
+    /// The storage of a texture a capture draws into and then reads.
+    static var readbackStorageMode: MTLStorageMode { MetalReadback.storageMode }
 
     /// Waits until the CPU's copy of `texture` holds what the GPU drew.
-    /// Nothing to wait for where the two share one memory.
     static func bringToCPU(_ texture: MTLTexture, queue: MTLCommandQueue?) throws {
-        #if arch(x86_64)
-        guard texture.storageMode == .managed else { return }
-        guard let command = (queue ?? texture.device.makeCommandQueue())?.makeCommandBuffer(),
-              let blit = command.makeBlitCommandEncoder() else { throw failure() }
-        blit.synchronize(resource: texture)
-        blit.endEncoding()
-        command.commit(); command.waitUntilCompleted()
-        guard command.status == .completed else { throw command.error ?? failure() }
-        #endif
+        try MetalReadback.bringToCPU(texture, queue: queue, failure: failure())
     }
 
     func update(_ frame: PlanarFrame) throws {

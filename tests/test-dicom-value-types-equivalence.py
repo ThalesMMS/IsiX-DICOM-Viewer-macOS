@@ -17,13 +17,23 @@ questions:
 * SOP classes: every predicate on every UID the former table named, on prefixes,
   nil and empty values; every list; with and without the preferences that add
   and hide displayed classes;
-* character sets: the encoding of every term in its spellings, of unknown and
+* character sets: the encoding of every term in its spellings (those of the
+  four terms the former read wrongly are written here), of unknown and
   multiple values, with and without DefaultCharacterSetWhenAbsent; the
   encodings of a value; text decoded through ISO 2022 escapes and person name
   delimiters;
 * tags: every tag of the dictionary by group and element, every name (and its
   other 2011 spelling) of the dictionary, tag strings in their forms, private
   tags, comparison and equality.
+
+Some answers changed on purpose since, and are worked out from the former ones
+(as_now); every instant, component and number of a date stays:
+
+* a DT that states its offset keeps it in its calendar format, and so in its
+  description and its archive: a file's default time zone took its place before;
+* a quote in a format is one quote in the text, where the former wrote two;
+* Parametric Map Storage is among the image classes, and so the supported ones;
+* the escape sequence of JIS X 0212 is one, and not text, at the end of a value.
 
 Both sides run with the host's DCMTK services (`HorosDICOMDates`,
 `HorosDICOMDictionaries`, compiled from Horos/Sources/Adapters/DCMTK against the
@@ -110,10 +120,14 @@ OUTPUT_FORMATS = ['%Y%m%d', '%H%M%S', '%Y%m%d%H%M%S', '%Y-%m-%d %H:%M:%S %z', '%
 INSTANTS = [796_552_200.0, 796_514_400.0, 793_800_000.5, 815_011_200.0, 0.25, -1_000_000_000.123456, 762_469_200.999999]
 TERMS = ['ISO_IR 100', 'ISO 2022 IR 100', 'iso_ir 100', 'ISO-IR-100', 'ISO_IR 101', 'ISO_IR 109', 'ISO_IR 110',
          'ISO_IR 144', 'ISO_IR 127', 'ISO_IR 126', 'ISO_IR 138', 'ISO_IR 148', 'ISO_IR 166', 'ISO_IR 13', 'ISO 2022 IR 13',
-         'ISO 2022 IR 87', 'ISO 2022 IR 159', 'ISO 2022 IR 149', 'ISO 2022 IR 58', 'ISO_IR 192', 'GB18030', 'GBK',
+         'ISO 2022 IR 87', 'ISO 2022 IR 159', 'ISO 2022 IR 149', 'ISO 2022 IR 58', 'ISO_IR 192', 'GB18030', 'GBK', 'ISO_IR 203',
          'ISO_IR 6', 'ISO 2022 IR 6', 'UTF-8', 'utf_8', 'WINDOWS-1251', 'windows_1250', 'CP1252', 'cp1253', 'WINDOWS 1254',
          'CP1255', 'CP1256', 'WINDOWS-1257', 'CP1258', 'KOI8-R', '', 'ISO_IR 100\\ISO_IR 144', '\\ISO 2022 IR 87',
          'ISO 2022 IR 6\\ISO 2022 IR 87', 'X' * 60 + '\\ISO_IR 100']
+# The former read these terms wrongly, or as Latin-1 for not knowing them. The
+# encodings of now, as Foundation numbers those of CFStringEncodingExt.h.
+CORRECTED = {term: str(0x80000000 | encoding) for term, encoding in
+             {'ISO 2022 IR 58': 0x0632, 'ISO 2022 IR 159': 0x0822, 'GBK': 0x0631, 'ISO_IR 203': 0x020F}.items()}
 CODES = ['ISO_IR 100', 'ISO 2022 IR 6\\ISO 2022 IR 87', '\\ISO 2022 IR 149', 'ISO_IR 192', '',
          'A\\B\\C\\D\\E\\F\\G\\H\\I\\J\\K\\L', 'ISO 2022 IR 6\\ISO 2022 IR 13\\ISO 2022 IR 87']
 # Text bytes, as hex, with the character set value they are read in.
@@ -493,13 +507,53 @@ def compile_and_run(work, host):
     return runs
 
 
+def followed(text, last, ends):
+    """`text`, a printed list, with the classes of `ends` after `last`."""
+    return text.replace(f'"{last}"', ',\\n    '.join(f'"{uid}"' for uid in [last] + ['1.2.840.10008.5.1.4.1.1.' + end for end in ends]))
+
+
+def as_now(kind, value, former):
+    """What the former answered, `former`, with what changed on purpose since."""
+    if former == 'nil':
+        return former
+    if kind in ('structuredReportSyntaxes', 'allSupportedSyntaxes'):
+        # After the last of the report classes the former had, X-Ray Radiation Dose SR.
+        former = followed(former, '1.2.840.10008.5.1.4.1.1.88.67', ['88.34', '88.35'] + ['88.%d' % end for end in range(68, 77)])
+    if kind == 'structuredReportSyntaxes':
+        return former
+    if kind in ('imageSyntaxes', 'allSupportedSyntaxes'):
+        # After the last of the image classes the former had, Hardcopy Color Image Storage.
+        return followed(former, '1.2.840.10008.5.1.1.30', (
+            '30', '4.3', '13.1.4', '13.1.5', '14.1', '14.2', '77.1.5.5', '77.1.5.6', '77.1.6', '77.1.7'))
+    if kind == 'text':
+        return former.removesuffix('\x1b$(D')
+    # The one format with quotes is "%Y'%m'%d".
+    former = re.sub(r"(?<=\d)''(?=\d\d(?!\d))", "'", former)
+    if kind == 'archive' and re.search(r'[+-]\d{4}$', value):
+        return re.sub(r'(<string>%Y[%mdHMS]*)(</string>)', r'\1%z\2', former)
+    if kind == 'dicomDateTime' and re.search(r'[+-]\d{4}$', value):
+        # The fields of dateSummary: the calendar format, the description (twice), those of
+        # the copy and of the date after it. The offset is the one dateTimeString: writes.
+        fields = former.split(' | ')
+        offset = fields[11][-5:]
+        assert fields[3].startswith('%Y') and re.fullmatch(r'[+-]\d{4}', offset), former
+        if '%z' not in fields[3]:
+            fields[3] += '%z'
+            fields[5], fields[6] = fields[5] + offset, fields[6] + offset
+            for index, addition in ((-4, offset), (-3, '%z')):
+                assert fields[index].startswith(('copy ', 'add ')), former
+                fields[index] += addition
+        former = ' | '.join(fields)
+    return former
+
+
 def main():
     from dcmtk_build import INSTALL
     if not (INSTALL / 'include/dcmtk/config/osconfig.h').is_file():
         print('skipped: needs a current build from script/build_and_run.sh --verify')
         sys.exit(2)
     failures = []
-    counts = {}
+    counts, counts_as_now = {}, {True: 0, False: 0}
     with tempfile.TemporaryDirectory(prefix='horos-value-types-') as folder:
         work = Path(folder)
         for host in (True, False):
@@ -513,10 +567,23 @@ def main():
                         # A query date is made now: its instant and fraction are not compared.
                         left, right = (re.sub(r'((?:NS\.time|DCM\.microseconds)</key>(?:\\[nt])*<(?:real|integer)>)[^<]*', r'\1', side)
                                        for side in (left, right))
+                    if (kind, value, host) == ('dicomDateTime', 'invalid', False) and right == 'nil' != left:
+                        # Without the host's parser a text with no date in it was January 1 of the current year.
+                        continue
+                    if kind == 'encoding' and value in CORRECTED:
+                        if left == right:
+                            failures.append('%s: the former already read %s as now' % (label, value))
+                        left = CORRECTED[value]
+                    if left != right:
+                        changed = as_now(kind, value, left)
+                        counts_as_now[changed == right] += 1
+                        left = changed
                     if left != right:
                         failures.append('%s %s %r:\n  former  %s\n  current %s' % (label, kind, value, left[:600], right[:600]))
                 if not any(line.startswith('archive\t') for line in lines):
                     failures.append('%s: no archive was compared' % label)
+    if not counts_as_now[True]:
+        failures.append('no answer changed as as_now has it: the former is not the one it was written for')
     if failures:
         for failure in failures[:40]:
             print('FAIL:', failure)

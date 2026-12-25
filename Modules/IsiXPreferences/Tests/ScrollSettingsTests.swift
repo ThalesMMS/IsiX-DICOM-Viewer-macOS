@@ -14,7 +14,7 @@ import Testing
 
 /// Preferences in memory with the application's registered values beneath them.
 private func registeredPreferences() -> MemoryPreferences {
-    MemoryPreferences(registered: DefaultPreferences.defaults(in: testEnvironment, store: MemoryPreferences()) as? [String: Any] ?? [:])
+    MemoryPreferences(registered: DefaultPreferences.defaults(in: testEnvironment) as? [String: Any] ?? [:])
 }
 
 /// The scroll wheel's preferences against what the image view read before ScrollSettings: each key by its

@@ -40,7 +40,6 @@
 import Cocoa
 import IsiXImaging
 import IsiXPreferences
-import UniformTypeIdentifiers
 
 // The file-level statics of the former OrthogonalMPRPETCTViewer.m.
 private let PETCTToolbarIdentifier = "PETCT Viewer Toolbar Identifier"
@@ -59,68 +58,36 @@ private let WLWWToolbarItemIdentifier = "WLWW"
 private let VRPanelToolbarItemIdentifier = "MIP.tif"
 private let ThreeDPositionToolbarItemIdentifier = "3DPosition"
 
-@MainActor private func HorosFusionLayerFromView(_ view: DCMView?) -> OrthogonalFusionLayer? {
-    guard let pix = view?.curDCM else {
-        return nil
-    }
-
-    var samples: UnsafeMutablePointer<Float>? = pix.fImage
-    var freeSamples = false
-    if samples == nil {
-        samples = pix.computefImage()
-        if samples != nil && samples != pix.fImage {
-            freeSamples = true
+/// The images `view` draws, its own and the one fused over it, as it draws them: their samples, windows, opacity tables and
+/// colours. Nil where one of them is a colour image, or cannot be drawn.
+@MainActor private func HorosFusionLayersShown(in view: DCMView?) -> (image: OrthogonalFusionLayer, fused: OrthogonalFusionLayer?)? {
+    func layer(_ pix: DCMPix?, _ drawn: NSDictionary) -> OrthogonalFusionLayer? {
+        guard let pix, let samples = drawn["pixels"] as? Data, let colours = drawn["clut"] as? Data, drawn["isColor"] as? Bool != true,
+              let level = drawn["level"] as? NSNumber, let width = drawn["widthWindow"] as? NSNumber else { return nil }
+        let layer = OrthogonalFusionLayer()
+        layer.samples = samples
+        layer.width = pix.pwidth
+        layer.height = pix.pheight
+        layer.origin = [pix.originX, pix.originY, pix.originZ].map { NSNumber(value: $0) }
+        var orientation = [Float](repeating: 0, count: 9)
+        pix.orientation(&orientation)
+        layer.orientation = orientation.map { NSNumber(value: $0) }
+        layer.spacing = [NSNumber(value: pix.pixelSpacingX), NSNumber(value: pix.pixelSpacingY)]
+        layer.sliceLocation = pix.sliceLocation
+        layer.sliceThickness = pix.sliceThickness
+        layer.windowCenter = level.doubleValue
+        layer.windowWidth = width.doubleValue
+        layer.colours = colours
+        if let table = drawn["transferFunction"] as? Data, let level = drawn["transferLevel"] as? NSNumber, let width = drawn["transferWidth"] as? NSNumber {
+            layer.opacity = .init(table: table, level: level.floatValue, width: width.floatValue, inverted: drawn["transferInverted"] as? Bool == true)
         }
+        return layer
     }
-    guard let floats = samples else {
-        return nil
-    }
-
-    let count = pix.pwidth * pix.pheight
-    if count <= 0 {
-        if freeSamples { free(floats) }
-        return nil
-    }
-
-    let layer = OrthogonalFusionLayer()
-    layer.samples = Data(bytes: floats, count: count * MemoryLayout<Float>.size)
-    if freeSamples { free(floats) }
-    layer.width = pix.pwidth
-    layer.height = pix.pheight
-    layer.origin = [NSNumber(value: pix.originX),
-                    NSNumber(value: pix.originY),
-                    NSNumber(value: pix.originZ)]
-    var orientation = [Float](repeating: 0, count: 9)
-    pix.orientation(&orientation)
-    var axes = [NSNumber]()
-    for i in 0..<9 {
-        axes.append(NSNumber(value: orientation[i]))
-    }
-    layer.orientation = axes
-    layer.spacing = [NSNumber(value: pix.pixelSpacingX),
-                     NSNumber(value: pix.pixelSpacingY)]
-    layer.sliceLocation = pix.sliceLocation
-    layer.sliceThickness = pix.sliceThickness
-    var wl: Float = 0, ww: Float = 0
-    view?.getWLWW(&wl, &ww)
-    layer.windowCenter = Double(wl)
-    layer.windowWidth = Double(ww)
-    return layer
-}
-
-@MainActor private func HorosPETFusionLUT() -> Data? {
-    guard let red = DCMView.peTredTable(), let green = DCMView.peTgreenTable(), let blue = DCMView.peTblueTable() else {
-        return nil
-    }
-    var lut = Data(count: 768)
-    lut.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
-        for i in 0..<256 {
-            bytes[i * 3] = red[i]
-            bytes[i * 3 + 1] = green[i]
-            bytes[i * 3 + 2] = blue[i]
-        }
-    }
-    return lut
+    guard let view else { return nil }
+    let drawn = view.horosPlanarSnapshot()
+    guard let image = layer(view.curDCM, drawn) else { return nil }
+    guard let over = drawn["fusion"] as? NSDictionary else { return (image, nil) }
+    return layer(view.blending?.curDCM, over).map { (image, $0) }
 }
 
 /// [a isEqual: b], nil answering NO.
@@ -159,16 +126,6 @@ private func addObject(_ array: NSMutableArray?, _ object: Any?) {
     _ = array?.perform(#selector(NSMutableArray.add(_:)), with: object)
 }
 
-/// +[NSArray arrayWithObjects:...]: the list ends at the first nil.
-private func arrayWithObjects(_ objects: [AnyObject?]) -> [AnyObject] {
-    var array = [AnyObject]()
-    for object in objects {
-        guard let object = object else { break }
-        array.append(object)
-    }
-    return array
-}
-
 /// N2LogExceptionWithStackTrace for an exception HorosObjCException caught.
 private func logException(_ error: Error, _ function: StaticString) {
     guard let exception = (error as NSError).userInfo[HorosObjCExceptionKey] as? NSException else { return }
@@ -201,11 +158,6 @@ private func cLong(_ x: Double) -> Int {
 @MainActor private func exportImageCount(_ from: NSSlider?, _ to: NSSlider?, _ interval: NSSlider?) -> Int32 {
     return Int32(truncatingIfNeeded: OrthogonalFusionSliceExport.seriesImageCount(
         from: Int(from?.intValue ?? 0), to: Int(to?.intValue ?? 0), interval: Int(interval?.intValue ?? 0)))
-}
-
-/// abs() of an int, as C: abs(INT_MIN) stays INT_MIN.
-private func cAbs(_ a: Int32) -> Int32 {
-    return a == Int32.min ? a : abs(a)
 }
 
 /// The PET-CT fusion window: three rows of orthogonal MPR views, CT, fused
@@ -267,13 +219,14 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
 
     /// viewer and blendingViewerController, retained.
     private var viewerIvar: ViewerController?
-    private var blendingViewerController: ViewerController?
+    private(set) var blendingViewerController: ViewerController?
 
     private var minSplitViewsSize: Float = 0
 
     private var toolbar: NSToolbar?
 
     private var isFullWindow = false
+    private var enlargedViewTool = EnlargedViewTool(cross: Int(ToolMode.tCross.rawValue), contrast: Int(ToolMode.tWL.rawValue))
     private var displayResliceAxes: Int = 0
 
     /// filesList: assigned, not retained; the viewer that opened the window owns it.
@@ -284,11 +237,12 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
     private var exportDCM: DICOMExport?
 
     private var transferFunction: NSData? // For opacity
+    let volumeEdits = OrthogonalVolumeEdits()
 
     private var fistCTSlice = 0, fistPETSlice = 0, sliceRangeCT = 0, sliceRangePET = 0
 
     // 4D
-    private var _curMovieIndex: Int16 = 0
+    private var _curMovieIndex: Int16 = 0 { didSet { titleFollows(time: Int(_curMovieIndex)) } }
     private var _maxMovieIndex: Int16 = 0
     private var lastTime: TimeInterval = 0
     private var lastMovieTime: TimeInterval = 0
@@ -400,30 +354,29 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
 
     @objc(Display3DPoint:)
     private dynamic func Display3DPoint(_ note: Notification!) {
-        let v = note?.object as AnyObject?
-        let userInfo = note?.userInfo as NSDictionary?
+        guard let source = note?.object as AnyObject?, let info = note?.userInfo,
+              let x = info["x"], let y = info["y"], let z = info["z"] else { return }
 
-        if blendingViewerController?.pixList() === v {
-            var view = PETController?.originalView()
-
-            view?.setCrossPosition(floatValueOf(userInfo?.value(forKey: "x")), floatValueOf(userInfo?.value(forKey: "y")))
-
-            view = PETController?.xReslicedView()
-
-            let z = Int(intValueOf(userInfo?.value(forKey: "z")))
-            view?.setCrossPosition(view?.crossPositionX() ?? 0, Float(Double((PETController?.originalDCMPixList()?.count ?? 0) - 1 - (z + fistPETSlice)) + 0.5))
+        let target: OrthogonalMPRPETCTController?
+        let first: Int
+        if source === blendingViewerController?.pixList() {
+            target = PETController
+            first = fistPETSlice
+        } else if source === viewerIvar?.pixList() {
+            target = CTController
+            first = fistCTSlice
+        } else {
+            return
         }
 
-        if viewerIvar?.pixList() === v {
-            var view = CTController?.originalView()
-
-            view?.setCrossPosition(floatValueOf(userInfo?.value(forKey: "x")), floatValueOf(userInfo?.value(forKey: "y")))
-
-            view = CTController?.xReslicedView()
-
-            let z = Int(intValueOf(userInfo?.value(forKey: "z")))
-            view?.setCrossPosition(view?.crossPositionX() ?? 0, Float(Double((CTController?.originalDCMPixList()?.count ?? 0) - 1 - (z + fistCTSlice)) + 0.5))
-        }
+        // The sender indexes its entire series. Both crossings must stay put
+        // when the slice lies outside this modality's shared range.
+        let index = Int(intValueOf(z)) - first
+        guard let target, let images = target.originalDCMPixList(), (0..<images.count).contains(index) else { return }
+        let row = OrthogonalThickSlab.row(index: index, count: images.count, ascending: target.sign() > 0)
+        let column = Float(intValueOf(x)) + 0.5
+        target.originalView()?.setCrossPosition(column, Float(intValueOf(y)) + 0.5)
+        target.xReslicedView()?.setCrossPosition(column, Float(row) + 0.5)
     }
 
     @objc(initPixList:)
@@ -431,63 +384,20 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
         let petPixList = blendingViewerController?.pixList()
 
         // takes the intersection of the CT and the PET stack
-        var signCT: Float, signPET: Float
-        signCT = (pixDCM(pixListStorage, 0)?.sliceInterval ?? 0 > 0) ? 1.0 : -1.0
-        signPET = (pixDCM(petPixList, 0)?.sliceInterval ?? 0 > 0) ? 1.0 : -1.0
-        _ = signCT
-
-        var firstCTSlice: Float, lastCTSlice: Float, heightCTStack: Float, firstPETSlice: Float, firstPETSliceIndex: Float, heightPETStack: Float
-        firstCTSlice = Float(pixDCM(pixListStorage, 0)?.sliceLocation ?? 0)
-        lastCTSlice = Float((pixListStorage?.lastObject as? DCMPix)?.sliceLocation ?? 0)
-        heightCTStack = Float(fabs(Double(firstCTSlice - lastCTSlice)))
-        firstPETSliceIndex = Float(Double(firstCTSlice) / (pixDCM(petPixList, 0)?.sliceInterval ?? 0))
-        firstPETSlice = Float(pixDCM(petPixList, 0)?.sliceLocation ?? 0)
-
-        heightPETStack = Float(Double(heightCTStack) / (pixDCM(petPixList, 0)?.sliceInterval ?? 0))
-        _ = firstPETSliceIndex
-        _ = heightPETStack
-
-        var maxCTSlice: Float, minCTSlice: Float, maxPETSlice: Float, minPETSlice: Float
-        if signCT > 0 {
-            maxCTSlice = Float((pixListStorage?.lastObject as? DCMPix)?.sliceLocation ?? 0)
-            minCTSlice = Float(pixDCM(pixListStorage, 0)?.sliceLocation ?? 0)
-        } else {
-            maxCTSlice = Float(pixDCM(pixListStorage, 0)?.sliceLocation ?? 0)
-            minCTSlice = Float((pixListStorage?.lastObject as? DCMPix)?.sliceLocation ?? 0)
+        func stack(_ list: NSMutableArray?) -> CommonSliceRange.Stack {
+            let first = pixDCM(list, 0)
+            return .init(first: Float(first?.sliceLocation ?? 0), last: Float((list?.lastObject as? DCMPix)?.sliceLocation ?? 0),
+                         interval: first?.sliceInterval ?? 0, count: list?.count ?? 0)
         }
-
-        if signPET > 0 {
-            maxPETSlice = Float((petPixList?.lastObject as? DCMPix)?.sliceLocation ?? 0)
-            minPETSlice = Float(pixDCM(petPixList, 0)?.sliceLocation ?? 0)
-        } else {
-            maxPETSlice = Float(pixDCM(petPixList, 0)?.sliceLocation ?? 0)
-            minPETSlice = Float((petPixList?.lastObject as? DCMPix)?.sliceLocation ?? 0)
-        }
-
-        var higherCommunSlice: Float, lowerCommunSlice: Float
-        higherCommunSlice = (maxCTSlice < maxPETSlice) ? maxCTSlice : maxPETSlice
-        lowerCommunSlice = (minCTSlice > minPETSlice) ? minCTSlice : minPETSlice
-
-        var higherCTSliceIndex: Int, lowerCTSliceIndex: Int, higherPETSliceIndex: Int, lowerPETSliceIndex: Int
-        higherCTSliceIndex = cLong(Double(higherCommunSlice - firstCTSlice) / (pixDCM(pixListStorage, 0)?.sliceInterval ?? 0))
-        lowerCTSliceIndex = cLong(Double(lowerCommunSlice - firstCTSlice) / (pixDCM(pixListStorage, 0)?.sliceInterval ?? 0))
-        higherPETSliceIndex = cLong(Double(higherCommunSlice - firstPETSlice) / (pixDCM(petPixList, 0)?.sliceInterval ?? 0))
-        lowerPETSliceIndex = cLong(Double(lowerCommunSlice - firstPETSlice) / (pixDCM(petPixList, 0)?.sliceInterval ?? 0))
-
-        fistCTSlice = (higherCTSliceIndex < lowerCTSliceIndex) ? higherCTSliceIndex : lowerCTSliceIndex
-        fistPETSlice = (higherPETSliceIndex < lowerPETSliceIndex) ? higherPETSliceIndex : lowerPETSliceIndex
-        sliceRangeCT = Int(cAbs(Int32(truncatingIfNeeded: higherCTSliceIndex &- lowerCTSliceIndex))) + 1
-        sliceRangePET = Int(cAbs(Int32(truncatingIfNeeded: higherPETSliceIndex &- lowerPETSliceIndex))) + 1
-
-        if fistCTSlice < 0 { fistCTSlice = 0 }
-        if fistPETSlice < 0 { fistPETSlice = 0 }
-
-        // long + long against an NSUInteger count: compared unsigned, as in C.
-        if UInt(bitPattern: fistCTSlice &+ sliceRangeCT) > UInt(pixListStorage?.count ?? 0) { sliceRangeCT = (pixListStorage?.count ?? 0) &- fistCTSlice }
-        if UInt(bitPattern: fistPETSlice &+ sliceRangePET) > UInt(petPixList?.count ?? 0) { sliceRangePET = (petPixList?.count ?? 0) &- fistPETSlice }
+        let common = CommonSliceRange(stack(pixListStorage), stack(petPixList))
+        fistCTSlice = common.firstStart
+        sliceRangeCT = common.firstCount
+        fistPETSlice = common.secondStart
+        sliceRangePET = common.secondCount
 
         let rangeCT = NSMakeRange(fistCTSlice, sliceRangeCT)
         let rangePET = NSMakeRange(fistPETSlice, sliceRangePET)
+        for (row, range) in [(CTController, rangeCT), (PETController, rangePET), (PETCTController, rangeCT)] { row?.slicesOfSeries = range }
 
         // initialisations
         if vData != nil {
@@ -524,6 +434,7 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
                                                selector: #selector(Display3DPoint(_:)),
                                                name: NSNotification.Name.OsirixDisplay3dPoint,
                                                object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(volumeDataChanged(_:)), name: NSNotification.Name.OsirixUpdateVolumeData, object: nil)
 
         NotificationCenter.default.addObserver(self,
                                                selector: #selector(dcmExportTextFieldDidChange(_:)),
@@ -644,10 +555,11 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
             PETCTController?.applyCLUTString(str)
         } else if (PETController?.containsView(self.keyView()) ?? false) || (PETCTController?.containsView(self.keyView()) ?? false) {
             PETController?.applyCLUTString(str)
-            // refresh PETCT views
-            PETCTController?.originalView()?.setIndex(PETCTController?.originalView()?.curImage ?? 0)
-            PETCTController?.xReslicedView()?.setIndex(PETCTController?.xReslicedView()?.curImage ?? 0)
-            PETCTController?.yReslicedView()?.setIndex(PETCTController?.yReslicedView()?.curImage ?? 0)
+            // The fused row draws the PET with the table shared by every fused series until one is chosen here.
+            for view in [PETCTController?.originalView(), PETCTController?.xReslicedView(), PETCTController?.yReslicedView()] {
+                (view as? OrthogonalMPRPETCTView)?.drawsPETInColoursOfItsRow = true
+            }
+            self.showInFusedRow(PETController)
         }
 
         // the PETCT will display the PET CLUT in CLUTpoppuMenu
@@ -711,16 +623,23 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
 
             PETController?.superSetWLWW(iwl, iww)
 
-            PETCTController?.originalView()?.loadTextures()
-            PETCTController?.xReslicedView()?.loadTextures()
-            PETCTController?.yReslicedView()?.loadTextures()
-
-            PETCTController?.xReslicedView()?.needsDisplay = true
-            PETCTController?.yReslicedView()?.needsDisplay = true
-            PETCTController?.originalView()?.needsDisplay = true
+            self.showInFusedRow(PETController)
 
             PETController?.setCurWLWWMenu(curWLWWMenuIvar)
             PETCTController?.setCurWLWWMenu(curWLWWMenuIvar)
+        }
+    }
+
+    /// The row of the CT or of the PET shows other images, or the same ones in
+    /// another window: the fused row draws them too. It has the window of the
+    /// CT; the PET is drawn from the views of its own row.
+    func showInFusedRow(_ row: OrthogonalMPRPETCTController?) {
+        if row === CTController, let shown = row?.windowLevelShown {
+            PETCTController?.adjustViews(shown.level, shown.width)
+        }
+        for view in [PETCTController?.originalView(), PETCTController?.xReslicedView(), PETCTController?.yReslicedView()] {
+            view?.loadTextures()
+            view?.needsDisplay = true
         }
     }
 
@@ -854,14 +773,17 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
             }
         }
 
+        // The table is applied to the images a row reslices. The fused row reslices none: it shows those of the two others, so it follows them.
         if CTController?.containsView(self.keyView()) ?? false {
             CTController?.applyOpacityString(str)
+            CTController?.refreshViews()
+            PETCTController?.refreshViews()
         } else if (PETController?.containsView(self.keyView()) ?? false) || (PETCTController?.containsView(self.keyView()) ?? false) {
             PETCTController?.applyOpacityString(str)
             PETController?.applyOpacityString(str)
+            PETController?.refreshViews()
+            PETCTController?.refreshViews()
         }
-
-        keyOrthogonalView?.controller()?.refreshViews()
     }
 
     public override dynamic func applyOpacity(_ sender: Any!) {
@@ -933,14 +855,11 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
 
     @objc(toggleDisplayResliceAxes)
     private dynamic func toggleDisplayResliceAxes() {
-        //	if(!isFullWindow)
-        //	{
         displayResliceAxes += 1
         if displayResliceAxes >= 3 { displayResliceAxes = 0 }
         CTController?.toggleDisplayResliceAxes(self)
         PETController?.toggleDisplayResliceAxes(self)
         PETCTController?.toggleDisplayResliceAxes(self)
-        //	}
     }
 
     @objc(flipVolume)
@@ -955,76 +874,20 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
     /// The former NSInvocation of the controller's -resliceFrom…:: selector,
     /// whose target was each controller in turn: `reslice` sends it.
     private func resliceFromView(_ view: Selector, _ reslice: (OrthogonalMPRPETCTController, Float, Float) -> Void, _ x: Float, _ y: Float, _ sender: Any!) {
-        var x = x, y = y
-        let senderView = viewOf(sender, view)
-
-        x = x - Float(senderView?.curDCM?.pwidth ?? 0) / 2.0
-        y = y - Float(senderView?.curDCM?.pheight ?? 0) / 2.0
-
-        var vectorP = [Float](repeating: 0, count: 9), senderOrigin = [Float](repeating: 0, count: 3), destOrigin = [Float](repeating: 0, count: 3)
-
-        senderView?.curDCM?.orientation(&vectorP)
-        senderOrigin[0] = Float((senderView?.curDCM?.originX ?? 0) * Double(vectorP[0]) + (senderView?.curDCM?.originY ?? 0) * Double(vectorP[1]) + (senderView?.curDCM?.originZ ?? 0) * Double(vectorP[2]))
-        senderOrigin[1] = Float((senderView?.curDCM?.originX ?? 0) * Double(vectorP[3]) + (senderView?.curDCM?.originY ?? 0) * Double(vectorP[4]) + (senderView?.curDCM?.originZ ?? 0) * Double(vectorP[5]))
-        senderOrigin[2] = Float((senderView?.curDCM?.originX ?? 0) * Double(vectorP[6]) + (senderView?.curDCM?.originY ?? 0) * Double(vectorP[7]) + (senderView?.curDCM?.originZ ?? 0) * Double(vectorP[8]))
-
-        var offset: NSPoint
-        offset = NSMakePoint(0, 0)
-        var destWidth: Float, destHeight: Float, senderPixelSpacingX: Float, senderPixelSpacingY: Float, destPixelSpacingX: Float, destPixelSpacingY: Float
-        var newX: Float, newY: Float
-        var isSenderXFlipped: Bool, isSenderYFlipped: Bool, isDestXFlipped: Bool, isDestYFlipped: Bool
-        var xSignSender: Int32, ySignSender: Int32, xSignDest: Int32, ySignDest: Int32
-
-        senderPixelSpacingX = Float(senderView?.curDCM?.pixelSpacingX ?? 0)
-        senderPixelSpacingY = Float(senderView?.curDCM?.pixelSpacingY ?? 0)
-        isSenderXFlipped = senderView?.xFlipped ?? false
-        isSenderYFlipped = senderView?.yFlipped ?? false
-        xSignSender = (isSenderXFlipped) ? 1 : 1
-        ySignSender = (isSenderYFlipped) ? 1 : 1
-        _ = xSignSender
-        _ = ySignSender
-
-        let controllersArray: [AnyObject]
-
-        if (sender as AnyObject?) === PETController { controllersArray = arrayWithObjects([PETController, CTController, PETCTController]) }
-        else { controllersArray = arrayWithObjects([CTController, PETController, PETCTController]) }
-
-        for controller in controllersArray {
-            let destView = viewOf(controller, view)
-
-            destPixelSpacingX = Float(destView?.curDCM?.pixelSpacingX ?? 0)
-            destPixelSpacingY = Float(destView?.curDCM?.pixelSpacingY ?? 0)
-            destWidth = Float(destView?.curDCM?.pwidth ?? 0)
-            destHeight = Float(destView?.curDCM?.pheight ?? 0)
-            isDestXFlipped = destView?.xFlipped ?? false
-            isDestYFlipped = destView?.yFlipped ?? false
-            xSignDest = (isDestXFlipped) ? 1 : 1
-            ySignDest = (isDestYFlipped) ? 1 : 1
-
-            destView?.curDCM?.orientation(&vectorP)
-            destOrigin[0] = Float((destView?.curDCM?.originX ?? 0) * Double(vectorP[0]) + (destView?.curDCM?.originY ?? 0) * Double(vectorP[1]) + (destView?.curDCM?.originZ ?? 0) * Double(vectorP[2]))
-            destOrigin[1] = Float((destView?.curDCM?.originX ?? 0) * Double(vectorP[3]) + (destView?.curDCM?.originY ?? 0) * Double(vectorP[4]) + (destView?.curDCM?.originZ ?? 0) * Double(vectorP[5]))
-            destOrigin[2] = Float((destView?.curDCM?.originX ?? 0) * Double(vectorP[6]) + (destView?.curDCM?.originY ?? 0) * Double(vectorP[7]) + (destView?.curDCM?.originZ ?? 0) * Double(vectorP[8]))
-
-            //	NSLog( @"PET: %f %f", offset.x, offset.y);
-
-            offset.x = CGFloat(destOrigin[0] + destPixelSpacingX * destWidth / 2 - (senderOrigin[0] + senderPixelSpacingX * Float(senderView?.curDCM?.pwidth ?? 0) / 2))
-            offset.y = CGFloat(destOrigin[1] + destPixelSpacingY * destHeight / 2 - (senderOrigin[1] + senderPixelSpacingY * Float(senderView?.curDCM?.pheight ?? 0) / 2))
-            offset.x /= CGFloat(destPixelSpacingX)
-            offset.y /= CGFloat(destPixelSpacingY)
-
-            newX = Float(xSignDest) * x * senderPixelSpacingX / destPixelSpacingX + destWidth / 2.0
-            newY = Float(ySignDest) * y * senderPixelSpacingY / destPixelSpacingY + destHeight / 2.0
-
-            newX = Float(Double(newX) - Double(offset.x))
-            newY = Float(Double(newY) - Double(offset.y))
-
-            newX = (newX < 0) ? 0 : newX
-            newY = (newY < 0) ? 0 : newY
-            newX = (newX > destWidth) ? destWidth : newX
-            newY = (newY > destHeight) ? destHeight : newY
-
-            reslice(unsafeDowncast(controller, to: OrthogonalMPRPETCTController.self), newX, newY)
+        // Where the images are before the rows, the sender's first, show others.
+        func image(_ row: Any?) -> OrthogonalCrossing.Image? {
+            guard let pix = viewOf(row, view)?.curDCM else { return nil }
+            var cosines = [Double](repeating: 0, count: 9)
+            pix.orientationDouble(&cosines)
+            return .init(origin: SIMD3(pix.originX, pix.originY, pix.originZ), orientation: cosines,
+                         spacing: SIMD2(pix.pixelSpacingX, pix.pixelSpacingY), width: pix.pwidth, height: pix.pheight)
+        }
+        let crossed = image(sender)
+        let rows = (sender as AnyObject?) === PETController ? [PETController, CTController, PETCTController] : [CTController, PETController, PETCTController]
+        for row in rows.compactMap({ $0 }) {
+            guard let crossed, let shown = image(row) else { reslice(row, 0, 0); continue }
+            let position = OrthogonalCrossing.position(x: x, y: y, from: crossed, to: shown)
+            reslice(row, position.x, position.y)
         }
     }
 
@@ -1065,6 +928,9 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
             self.resliceFromOriginal(keyController.originalView()?.crossPositionX() ?? 0, keyController.originalView()?.crossPositionY() ?? 0, keyController)
         }
 
+        // The views of the fused row open turned as the series was saved, and turn those of the two other rows with them.
+        for row in [CTController, PETController, PETCTController] { row?.applyOrientation() }
+
         PETCTController?.yReslicedView()?.xFlipped = CTController?.yReslicedView()?.xFlipped ?? false
         PETCTController?.yReslicedView()?.yFlipped = CTController?.yReslicedView()?.yFlipped ?? false
 
@@ -1088,8 +954,6 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
 
         NotificationCenter.default.removeObserver(self)
 
-        //	[[NSUserDefaults standardUserDefaults] setBool:[modalitySplitView isVertical] forKey: @"orthogonalMPRPETCTVerticalNSSplitView"];
-
         if let timer = movieTimer {
             timer.invalidate()
             movieTimer = nil
@@ -1111,6 +975,7 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
     }
 
     public override dynamic func windowDidBecomeKey(_ aNotification: Notification) {
+        super.windowDidBecomeKey(aNotification)
         if (CTController?.containsView(self.keyView()) ?? false)
             || (PETController?.containsView(self.keyView()) ?? false)
             || (PETCTController?.containsView(self.keyView()) ?? false) {
@@ -1184,6 +1049,10 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
         CTController?.resetImage()
         PETController?.resetImage()
         PETCTController?.resetImage()
+        // Each row is centred on its own images: the PET goes back over the CT.
+        for view in [CTController?.originalView(), CTController?.xReslicedView(), CTController?.yReslicedView()] {
+            CTController?.blendingPropagate(view)
+        }
     }
 
     // MARK: - NSToolbar Related Methods
@@ -1569,6 +1438,14 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
         }
     }
 
+    /// The tool of the rows as a view fills the window, or as the views come back.
+    private func useToolOfViews(enlarging: Bool) {
+        let used = Int(CTController?.currentTool() ?? 0)
+        guard let tag = enlarging ? enlargedViewTool.enlarging(with: used) : enlargedViewTool.returning(with: used),
+              let tool = ToolMode(rawValue: Int16(truncatingIfNeeded: tag)) else { return }
+        self.setCurrentTool(tool)
+    }
+
     @objc(fullWindowPlan::)
     public dynamic func fullWindowPlan(_ index: Int32, _ sender: Any!) {
         self.expandAllSplitViews()
@@ -1589,13 +1466,7 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
             PETController?.displayResliceAxes(displayResliceAxes)
             PETCTController?.displayResliceAxes(displayResliceAxes)
 
-            // if current tool is wlww, then set current tool to cross tool
-            if (toolsMatrix?.selectedTag() ?? 0) == 0 {
-                CTController?.setCurrentTool(.tCross)
-                PETController?.setCurrentTool(.tCross)
-                PETCTController?.setCurrentTool(.tCross)
-                toolsMatrix?.selectCell(withTag: 8)
-            }
+            self.useToolOfViews(enlarging: false)
 
             originalSplitView?.resizeSubviews(withOldSize: originalSplitView?.bounds.size ?? NSZeroSize)
             xReslicedSplitView?.resizeSubviews(withOldSize: xReslicedSplitView?.bounds.size ?? NSZeroSize)
@@ -1617,13 +1488,7 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
             PETController?.displayResliceAxes(displayResliceAxes)
             PETCTController?.displayResliceAxes(displayResliceAxes)
 
-            // if current tool is cross tool, then set current tool to wlww
-            if (toolsMatrix?.selectedTag() ?? 0) == 8 {
-                CTController?.setCurrentTool(.tWL)
-                PETController?.setCurrentTool(.tWL)
-                PETCTController?.setCurrentTool(.tWL)
-                toolsMatrix?.selectCell(withTag: 0)
-            }
+            self.useToolOfViews(enlarging: true)
 
             if index == 0 {
                 collapse(modalitySplitView, 1)
@@ -1672,6 +1537,7 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
             CTController?.restoreScaleValue()
             PETController?.restoreScaleValue()
             PETCTController?.restoreScaleValue()
+            self.useToolOfViews(enlarging: false)
             isFullWindow = false
         } else {
             CTController?.saveViewsFrame()
@@ -1741,13 +1607,7 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
             PETCTController?.displayResliceAxes(displayResliceAxes)
             //		}
 
-            // if current tool is wlww, then set current tool to cross tool
-            if (toolsMatrix?.selectedTag() ?? 0) == 0 {
-                CTController?.setCurrentTool(.tCross)
-                PETController?.setCurrentTool(.tCross)
-                PETCTController?.setCurrentTool(.tCross)
-                toolsMatrix?.selectCell(withTag: 8)
-            }
+            self.useToolOfViews(enlarging: false)
 
             isFullWindow = false
         } else {
@@ -1764,13 +1624,7 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
             PETController?.displayResliceAxes(displayResliceAxes)
             PETCTController?.displayResliceAxes(displayResliceAxes)
 
-            // if current tool is cross tool, then set current tool to wlww
-            if (toolsMatrix?.selectedTag() ?? 0) == 8 {
-                CTController?.setCurrentTool(.tWL)
-                PETController?.setCurrentTool(.tWL)
-                PETCTController?.setCurrentTool(.tWL)
-                toolsMatrix?.selectCell(withTag: 0)
-            }
+            self.useToolOfViews(enlarging: true)
 
             if objIsEqual(sender, CTController) {
                 collapse(originalSplitView, 2)
@@ -2128,93 +1982,45 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
         email.mailShowingFailure(image: path)
     }
 
+    /// The image of the key view, or all of its images: the cross of the view
+    /// they are cut from walks them, then goes back to where it was.
     @objc(exportJPEG:)
     private dynamic func exportJPEG(_ sender: Any!) {
-        let panel = NSSavePanel()
-
-        panel.canSelectHiddenExtension = true
-        panel.allowedContentTypes = [UTType(filenameExtension: "jpg")!]
-        panel.nameFieldStringValue = ((filesList?.object(at: 0) as AnyObject?)?.value(forKeyPath: "series.name") as? String) ?? ""
-        if !["jpg", "jpeg"].contains((panel.nameFieldStringValue as NSString).pathExtension.lowercased()) {
-            panel.nameFieldStringValue += ".jpg"
+        guard let shown = self.keyOrthogonalView, let keyController = shown.controller(), let split = self.modalitySplitView else {
+            NSSound.beep()
+            return
         }
+        let walked: OrthogonalMPRView?
+        let count: Int
+        var walksColumns = false
+        if objIsEqualTo(shown, keyController.originalView()) {
+            walked = keyController.xReslicedView()
+            count = walked?.curDCM?.pheight ?? 0
+        } else if objIsEqualTo(shown, keyController.xReslicedView()) {
+            walked = keyController.originalView()
+            count = walked?.curDCM?.pheight ?? 0
+        } else {
+            // The y view: the columns of the original slices, as many as
+            // their width; the former code walked their height.
+            walked = keyController.originalView()
+            count = walked?.curDCM?.pwidth ?? 0
+            walksColumns = true
+        }
+        guard let view = walked else { return }
+        let oldX = view.crossPositionX(), oldY = view.crossPositionY()
+        let x = Float(cLong(Double(oldX))) + 0.5, y = Float(cLong(Double(oldY))) + 0.5
 
-        panel.begin { result in
-            if result != .OK {
-                return
-            }
-
-            // Every image of the key view's series. The former single image
-            // branch never ran: its flag was always set.
-            var deltaX = 0, deltaY = 0, x = 0, y = 0, oldX = 0, oldY = 0, max = 0
-            var view: OrthogonalMPRView? = nil
-
-            let keyController = self.keyOrthogonalView?.controller()
-            if objIsEqualTo(self.keyView(), keyController?.originalView()) {
-                deltaX = 0
-                deltaY = 1
-                view = keyController?.xReslicedView()
-                x = cLong(Double(view?.crossPositionX() ?? 0))
-                y = 0
-                oldX = cLong(Double(view?.crossPositionX() ?? 0))
-                oldY = cLong(Double(view?.crossPositionY() ?? 0))
-                max = view?.curDCM?.pheight ?? 0
-            } else if objIsEqualTo(self.keyView(), keyController?.xReslicedView()) {
-                deltaX = 0
-                deltaY = 1
-                view = keyController?.originalView()
-                x = cLong(Double(view?.crossPositionX() ?? 0))
-                y = 0
-                oldX = cLong(Double(view?.crossPositionX() ?? 0))
-                oldY = cLong(Double(view?.crossPositionY() ?? 0))
-                max = view?.curDCM?.pheight ?? 0
-            } else if objIsEqualTo(self.keyView(), keyController?.yReslicedView()) {
-                // x walks the columns of the original slices: as many as their
-                // width; the former code walked their height.
-                deltaX = 1
-                deltaY = 0
-                view = keyController?.originalView()
-                x = 0
-                y = cLong(Double(view?.crossPositionY() ?? 0))
-                oldX = cLong(Double(view?.crossPositionX() ?? 0))
-                oldY = cLong(Double(view?.crossPositionY() ?? 0))
-                max = view?.curDCM?.pwidth ?? 0
-            }
-
-            // The images are name.1.jpg, name.2.jpg…: OPENVIEWER opens the
-            // first one written, not the name of the panel, which is none.
-            var firstImage: URL? = nil
-            var i = 0
-            while i < max {
-                view?.setCrossPosition(Float(Double(x + i * deltaX) + 0.5), Float(Double(y + i * deltaY) + 0.5))
-                self.modalitySplitView?.display()
-
-                let im = self.keyView()?.nsimage(false)
-
-                //[[im TIFFRepresentation] writeToFile:[[[panel filename] stringByDeletingPathExtension] stringByAppendingPathExtension:[NSString stringWithFormat:@"%d.tif", i+1]] atomically:NO];
-
-                let representations: [NSImageRep]?
-                let bitmapData: Data?
-
-                representations = im?.representations
-
-                bitmapData = NSBitmapImageRep.representationOfImageReps(in: representations ?? [], using: .jpeg, properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))])
-
-                if let url = panel.url?.deletingPathExtension().appendingPathExtension(String(format: "%d.jpg", Int32(truncatingIfNeeded: i + 1))) {
-                    if (bitmapData as NSData?)?.write(to: url, atomically: true) ?? false, firstImage == nil {
-                        firstImage = url
-                    }
-                }
-                i += 1
-            }
-            view?.setCrossPosition(Float(Double(oldX) + 0.5), Float(Double(oldY) + 0.5))
-            view?.needsDisplay = true
-
-            if self.preferenceStore[ReconstructionPreferences.opensViewer] {
-                if let url = firstImage {
-                    NSWorkspace.shared.open(url)
-                }
-            }
+        let name = ((filesList?.firstObject as AnyObject?)?.value(forKeyPath: "series.name") as? String) ?? ""
+        let export = SeriesJPEGExport(name: name, count: count, window: self.window, capture: { shown.nsimage(false) }, show: { index in
+            let row = Float(index) + 0.5
+            view.setCrossPosition(walksColumns ? row : x, walksColumns ? y : row)
+            split.display()
+        }, restore: {
+            view.setCrossPosition(oldX, oldY)
+            view.needsDisplay = true
+        })
+        if let firstImage = export.run(), self.preferenceStore[ReconstructionPreferences.opensViewer] {
+            NSWorkspace.shared.open(firstImage)
         }
     }
 
@@ -2242,6 +2048,7 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
         onMainActor {
             if keyPath == ReconstructionPreferences.controllerKeyPath(ReconstructionPreferences.exportIncludesAllViews) {
                 self.dcmFormat?.selectCell(withTag: 1) // Screen capture
+                self.offerStoredFormat()
             } else if keyPath == "syncSeriesState" {
                 OrthogonalMPRViewer.updateSyncSeriesToolbarItemUI(self)
             }
@@ -2262,6 +2069,7 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
     /// image with `exportDCM`: the path of the file, nil when none was written.
     private func writeDICOMFile(_ screenCapture: Bool, view curView: DCMView!) -> String? {
         let curPix = curView?.curDCM
+        let sampleScale = CaptureSampleScale(source: (curView as? OrthogonalMPRView)?.controller()?.firtsDCMPixInOriginalDCMPixList())
         var width = 0, height = 0, spp = 0, bpp = 0
         var cwl: Float = 0, cww: Float = 0
         var o = [Float](repeating: 0, count: 9), imOrigin = [Float](repeating: 0, count: 3), imSpacing = [Float](repeating: 0, count: 2)
@@ -2273,16 +2081,9 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
         let includeAllViews = self.preferenceStore[ReconstructionPreferences.exportIncludesAllViews]
 
         if includeAllViews == false && curView?.blending != nil {
-            let primary = HorosFusionLayerFromView(curView)
-            let secondary = HorosFusionLayerFromView(curView?.blending)
-            // The former code handed a nil primary layer to the helper, which
-            // does not take one: without it there is no fused frame.
-            if let primary = primary {
-                fusion = OrthogonalFusionSliceExport.slice(fromPrimary: primary,
-                                                           secondary: secondary,
-                                                           lut: HorosPETFusionLUT(),
-                                                           blendingFactor: Double(curView?.blendingFactor ?? 0),
-                                                           instanceNumber: 0)
+            // On the pixels of the CT, whatever the zoom, and in RGB in either format of the sheet.
+            if let shown = HorosFusionLayersShown(in: curView) {
+                fusion = OrthogonalFusionSliceExport.slice(showing: shown.image, under: shown.fused)
             }
             if let fused = fusion {
                 width = fused.width
@@ -2368,7 +2169,9 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
                                                     views: views as? [Any],
                                                     viewsRect: viewsRect as? [Any])
         } else if data == nil {
-            data = curView?.getRawPixelsWidth(&width,
+            // A row folded away has nothing on the screen to capture: its samples are written.
+            let screenCapture = screenCapture && !(curView?.visibleRect.isEmpty ?? true)
+            data = curView?.getRawPixelsViewWidth(&width,
                                               height: &height,
                                               spp: &spp,
                                               bpp: &bpp,
@@ -2376,12 +2179,11 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
                                               force8bits: screenCapture,
                                               removeGraphical: true,
                                               squarePixels: false,
-                                              allTiles: false,
                                               allowSmartCropping: true,
                                               origin: &imOrigin,
                                               spacing: &imSpacing,
                                               offset: &offset,
-                                              isSigned: &isSigned)
+                                              isSigned: &isSigned, sampleScale: sampleScale)
         }
 
         if let data = data {
@@ -2394,11 +2196,9 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
 
             curView?.getWLWW(&cwl, &cww)
 
-            if ((curController?.originalDCMFilesList()?.object(at: 0) as AnyObject?)?.value(forKeyPath: "series.modality") as? String) == "PT" {
-                let slope = (curController?.firtsDCMPixInOriginalDCMPixList()?.appliedFactorPET2SUV() ?? 0) * (curController?.firtsDCMPixInOriginalDCMPixList()?.slope ?? 0)
-                exportDCM?.setSlope(slope)
-            }
-            exportDCM?.setDefaultWWWL(cLong(Double(cww)), cLong(Double(cwl)))
+            exportDCM?.setSlope(sampleScale.slope)
+            exportDCM?.valuesAreSUV = sampleScale.valuesAreSUV; exportDCM?.setUnit(of: [curView?.curDCM])
+            exportDCM?.setDefaultWindow(width: cww, level: cwl)
             exportDCM?.clearGeometry() // the exporter is kept: the views side by side carry nothing of an earlier view
             exportDCM?.setPixelSpacing(imSpacing[0], imSpacing[1])
 
@@ -2447,12 +2247,13 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
 
         if tagOf(sender) != 0 { //User clicks OK Button
             let producedFiles = NSMutableArray()
+            let screenCapture = (dcmFormat?.selectedCell()?.tag ?? 1) != 0
 
             if (dcmSelection?.selectedCell()?.tag ?? 0) == 0 { // current image only
                 if self.preferenceStore[ReconstructionPreferences.petCTExportsThreeModalities] == false {
                     // The image went into the series of the previous export.
                     self.beginExportSeries(5300 + Window3DController.horos_calendarMinuteOfHourPlusSecondOfMinute())
-                    addObject(producedFiles, self.exportDICOMFileInt(true))
+                    addObject(producedFiles, self.exportDICOMFileInt(screenCapture))
                 } else {
                     var nCT: Int, nPETCT: Int, nPET: Int
                     nCT = 15300 + Window3DController.horos_calendarMinuteOfHourPlusSecondOfMinute()
@@ -2462,25 +2263,25 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
                     let keyController = keyOrthogonalView?.controller()
                     if objIsEqualTo(self.keyView(), keyController?.originalView()) {
                         self.beginExportSeries(nCT)
-                        addObject(producedFiles, self.exportDICOMFileInt(true, view: self.CTController?.originalView()))
+                        addObject(producedFiles, self.exportDICOMFileInt(screenCapture, view: self.CTController?.originalView()))
                         self.beginExportSeries(nPETCT)
-                        addObject(producedFiles, self.exportDICOMFileInt(true, view: self.PETCTController?.originalView()))
+                        addObject(producedFiles, self.exportDICOMFileInt(screenCapture, view: self.PETCTController?.originalView()))
                         self.beginExportSeries(nPET)
-                        addObject(producedFiles, self.exportDICOMFileInt(true, view: self.PETController?.originalView()))
+                        addObject(producedFiles, self.exportDICOMFileInt(screenCapture, view: self.PETController?.originalView()))
                     } else if objIsEqualTo(self.keyView(), keyController?.xReslicedView()) {
                         self.beginExportSeries(nCT)
-                        addObject(producedFiles, self.exportDICOMFileInt(true, view: self.CTController?.xReslicedView()))
+                        addObject(producedFiles, self.exportDICOMFileInt(screenCapture, view: self.CTController?.xReslicedView()))
                         self.beginExportSeries(nPETCT)
-                        addObject(producedFiles, self.exportDICOMFileInt(true, view: self.PETCTController?.xReslicedView()))
+                        addObject(producedFiles, self.exportDICOMFileInt(screenCapture, view: self.PETCTController?.xReslicedView()))
                         self.beginExportSeries(nPET)
-                        addObject(producedFiles, self.exportDICOMFileInt(true, view: self.PETController?.xReslicedView()))
+                        addObject(producedFiles, self.exportDICOMFileInt(screenCapture, view: self.PETController?.xReslicedView()))
                     } else if objIsEqualTo(self.keyView(), keyController?.yReslicedView()) {
                         self.beginExportSeries(nCT)
-                        addObject(producedFiles, self.exportDICOMFileInt(true, view: self.CTController?.yReslicedView()))
+                        addObject(producedFiles, self.exportDICOMFileInt(screenCapture, view: self.CTController?.yReslicedView()))
                         self.beginExportSeries(nPETCT)
-                        addObject(producedFiles, self.exportDICOMFileInt(true, view: self.PETCTController?.yReslicedView()))
+                        addObject(producedFiles, self.exportDICOMFileInt(screenCapture, view: self.PETCTController?.yReslicedView()))
                         self.beginExportSeries(nPET)
-                        addObject(producedFiles, self.exportDICOMFileInt(true, view: self.PETController?.yReslicedView()))
+                        addObject(producedFiles, self.exportDICOMFileInt(screenCapture, view: self.PETController?.yReslicedView()))
                     }
                 }
             } else { // all images of the series
@@ -2578,7 +2379,7 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
 
                                 for index in indices {
                                     i = index.intValue
-                                    if exportSlice({ self.exportDICOMFileInt(false) }) {
+                                    if exportSlice({ self.exportDICOMFileInt(screenCapture) }) {
                                         break
                                     }
                                 }
@@ -2597,7 +2398,7 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
                                     var aborted = false
                                     for index in indices {
                                         i = index.intValue
-                                        if exportSlice({ self.exportDICOMFileInt(false, view: seriesView) }) {
+                                        if exportSlice({ self.exportDICOMFileInt(screenCapture, view: seriesView) }) {
                                             aborted = true
                                             break
                                         }
@@ -2627,6 +2428,7 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
 
     @objc(exportDICOMFile:)
     public dynamic func exportDICOMFile(_ sender: Any!) {
+        guard reconstructionSource?.allowsVolumeOperation() != false else { return }
         let max = self.exportSeriesLength()
         dcmFrom?.maxValue = Double(max)
         dcmTo?.maxValue = Double(max)
@@ -2650,12 +2452,21 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
         dcmIntervalTextField?.intValue = 1
 
         self.updateExportImageCount()
+        self.offerStoredFormat()
 
         self.checkView(dcmBox, (dcmSelection?.selectedCell()?.tag ?? 0) == 1)
 
         if let dcmExportWindow = dcmExportWindow, let window = self.window {
             window.beginSheet(dcmExportWindow, completionHandler: nil)
         }
+    }
+
+    /// "As stored in memory" is a choice of the rows of the CT and of the PET: a fused image, and all the views side by side,
+    /// have no stored values.
+    private func offerStoredFormat() {
+        let offered = !self.preferenceStore[ReconstructionPreferences.exportIncludesAllViews] && !(PETCTController?.containsView(self.keyView()) ?? false)
+        dcmFormat?.cell(withTag: 0)?.isEnabled = offered
+        if !offered { dcmFormat?.selectCell(withTag: 1) }
     }
 
     @IBAction @objc(changeFromAndToBounds:)
@@ -2861,13 +2672,9 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
 
             movieTextSlide?.stringValue = String(format: NSLocalizedString("%0.0f im/s", comment: "im/s = images per second"), Double(movieRateSlider?.floatValue ?? 0))
         } else {
-            movieTimer = Timer.scheduledTimer(timeInterval: 0, target: self, selector: #selector(performMovieAnimation(_:)), userInfo: nil, repeats: true)
-            if let movieTimer = movieTimer {
-                RunLoop.current.add(movieTimer, forMode: .modalPanel)
-                RunLoop.current.add(movieTimer, forMode: .eventTracking)
-            }
-
-            lastMovieTime = Date.timeIntervalSinceReferenceDate
+            movieTimer = CinePlayback.playbackTimer(rate: movieRateSlider?.floatValue ?? 0, target: self,
+                                                     selector: #selector(performMovieAnimation(_:)))
+            lastMovieTime = ProcessInfo.processInfo.systemUptime
 
             moviePlayStop?.title = NSLocalizedString("Stop", comment: "")
         }
@@ -2875,22 +2682,17 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
 
     @objc(performMovieAnimation:)
     private dynamic func performMovieAnimation(_ sender: Any!) {
-        let thisTime = Date.timeIntervalSinceReferenceDate
-        var val: Int16
+        guard let timer = sender as? Timer, timer === movieTimer, timer.isValid else { return }
+        lastMovieTime = ProcessInfo.processInfo.systemUptime
+        var val = _curMovieIndex
+        val += 1
 
-        if thisTime - lastMovieTime > 1.0 / Double(movieRateSlider?.floatValue ?? 0) {
-            val = _curMovieIndex
-            val += 1
+        if val < 0 { val = 0 }
+        if val >= _maxMovieIndex { val = 0 }
 
-            if val < 0 { val = 0 }
-            if val >= _maxMovieIndex { val = 0 }
+        _curMovieIndex = val
 
-            _curMovieIndex = val
-
-            self.setMovieIndex(val)
-
-            lastMovieTime = thisTime
-        }
+        self.setMovieIndex(val)
     }
 
     @objc(curMovieIndex)
@@ -2901,6 +2703,15 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
     @objc(maxMovieIndex)
     public dynamic func maxMovieIndex() -> Int16 {
         return _maxMovieIndex
+    }
+
+    /// Whoever opened the window gave it the lists of the movie frame `time`:
+    /// the control, Play and the patient crosshair start from that frame. The
+    /// initializer, which plugins also call, has no way to know it.
+    func opened(onMovieFrame time: Int) {
+        guard time >= 0, time < Int(_maxMovieIndex) else { return }
+        _curMovieIndex = Int16(time)
+        moviePosSlider?.intValue = Int32(time)
     }
 
     @objc(setMovieIndex:)
@@ -2918,25 +2729,13 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
         let rangeCT = NSMakeRange(fistCTSlice, sliceRangeCT)
         let rangePET = NSMakeRange(fistPETSlice, sliceRangePET)
 
-        var cPix = viewerIvar?.pixList(Int(i))
-        var subPix = NSMutableArray(array: cPix?.subarray(with: rangeCT) ?? [])
-
-        CTController?.reslicer()?.setOriginalDCMPixList(subPix)
-        CTController?.reslicer()?.useYcache = false
-        CTController?.originalView()?.setPixels(subPix, files: viewerIvar?.fileList(Int(i))?.subarray(with: rangeCT) as NSArray?, rois: viewerIvar?.roiList(Int(i)), firstImage: 0, level: CChar(UInt8(ascii: "i")), reset: false)
-
-        //	if( wasDataFlipped) [self flipDataSeries: self];
+        CTController?.showTime(pixList: viewerIvar?.pixList(Int(i))?.subarray(with: rangeCT) as NSArray?,
+                               files: viewerIvar?.fileList(Int(i))?.subarray(with: rangeCT) as NSArray?, rois: viewerIvar?.roiList(Int(i)))
         CTController?.originalView()?.setIndex(Int(truncatingIfNeeded: index))
-        //[[CTController originalView] sendSyncMessage:0];
-
-        cPix = blendingViewerController?.pixList(Int(i))
-        subPix = NSMutableArray(array: cPix?.subarray(with: rangePET) ?? [])
 
         index = Int32(PETController?.originalView()?.curImage ?? 0)
-        PETController?.reslicer()?.setOriginalDCMPixList(subPix)
-        PETController?.reslicer()?.useYcache = false
-        PETController?.originalView()?.setPixels(subPix, files: blendingViewerController?.fileList(Int(i))?.subarray(with: rangePET) as NSArray?, rois: blendingViewerController?.roiList(Int(i)), firstImage: 0, level: CChar(UInt8(ascii: "i")), reset: false)
-        //	if( wasDataFlipped) [self flipDataSeries: self];
+        PETController?.showTime(pixList: blendingViewerController?.pixList(Int(i))?.subarray(with: rangePET) as NSArray?,
+                                files: blendingViewerController?.fileList(Int(i))?.subarray(with: rangePET) as NSArray?, rois: blendingViewerController?.roiList(Int(i)))
         PETController?.originalView()?.setIndex(Int(truncatingIfNeeded: index))
         CTController?.refreshViews()
         PETController?.refreshViews()
@@ -2955,17 +2754,23 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
 
     @objc(movieRateSliderAction:)
     public dynamic func movieRateSliderAction(_ sender: Any!) {
+        movieTimer = CinePlayback.updateRate(movieRateSlider?.floatValue ?? 0, timer: movieTimer,
+                                             target: self, selector: #selector(performMovieAnimation(_:)))
         movieTextSlide?.stringValue = String(format: NSLocalizedString("%0.0f im/s", comment: "im/s = images per second"), Double(movieRateSlider?.floatValue ?? 0))
     }
 
     @objc(moviePosSliderAction:)
     public dynamic func moviePosSliderAction(_ sender: Any!) {
         self.setMovieIndex(Int16(truncatingIfNeeded: moviePosSlider?.intValue ?? 0))
-        //	[self propagateSettings];
     }
 
     @objc(viewerController)
     public dynamic func viewerController() -> ViewerController! {
+        return viewerIvar
+    }
+
+    /// The CT viewer, which the commands sent to the 2D viewer of a 3D window reach.
+    public override dynamic func viewer() -> ViewerController! {
         return viewerIvar
     }
 
@@ -2999,6 +2804,20 @@ public final class OrthogonalMPRPETCTViewer: Window3DController, NSSplitViewDele
 
     @objc(setMode:toROIGroupWithID:)
     public dynamic func setMode(_ mode: Int, toROIGroupWithID groupID: TimeInterval) {}
+
+    /// The undo steps of the row of the key view.
+    private var roiUndoOfKeyRow: ReconstructionROIUndo? { (self.keyView() as? OrthogonalMPRView)?.controller()?.roiUndo }
+
+    public override dynamic func add(toUndoQueue what: String!) { roiUndoOfKeyRow?.record(what) }
+
+    @IBAction public override dynamic func undo(_ sender: Any!) { stepROIs(.undo, sender) }
+
+    @IBAction public override dynamic func redo(_ sender: Any!) { stepROIs(.redo, sender) }
+
+    private func stepROIs(_ direction: ViewerUndoQueue.Direction, _ sender: Any!) {
+        guard let steps = roiUndoOfKeyRow else { return NSSound.beep() }
+        steps.step(direction, sender)
+    }
 
     // MARK: -
 

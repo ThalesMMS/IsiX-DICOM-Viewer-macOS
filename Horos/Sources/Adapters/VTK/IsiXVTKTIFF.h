@@ -23,7 +23,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// The directories (pages) of a TIFF, and the largest width and height among them.
+/// The directories of a TIFF and their largest displayed width and height.
 @interface IsiXVTKTIFFPages : NSObject
 @property (readonly) NSInteger count;
 @property (readonly) NSInteger width;
@@ -57,8 +57,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// Whether libtiff opens the file at `path`.
 + (BOOL)opensFileAtPath:(NSString *)path;
 
-/// The pages of the TIFF at `path`: each directory counted, the width and
-/// height read from each (a directory without them keeps the previous one's).
+/// Count each directory and apply its orientation before comparing dimensions.
 + (nullable IsiXVTKTIFFPages *)pagesOfFileAtPath:(NSString *)path error:(NSError **)error;
 
 /// Whether the first directory of the TIFF at `path` has a FluoView MM header.
@@ -90,12 +89,16 @@ FOUNDATION_EXPORT int HorosTIFFGetUInt16(void *tif, uint32_t tag, uint16_t *valu
 FOUNDATION_EXPORT int HorosTIFFGetUInt32(void *tif, uint32_t tag, uint32_t *value);
 FOUNDATION_EXPORT long HorosTIFFScanlineSize(void *tif);
 FOUNDATION_EXPORT int HorosTIFFReadScanline(void *tif, void *buffer, uint32_t row);
+/// Read one complete plane, or all interleaved samples at plane zero. Preserve
+/// native sample precision and storage order, removing edge tile padding.
+FOUNDATION_EXPORT BOOL HorosTIFFReadPlane(void *tif, uint16_t plane, void *buffer, long bytes);
 FOUNDATION_EXPORT int HorosTIFFReadRGBAImage(void *tif, uint32_t width, uint32_t height, uint32_t *raster);
 FOUNDATION_EXPORT void * _Nullable HorosTIFFMalloc(long size);
 FOUNDATION_EXPORT void HorosTIFFFree(void *buffer);
 
 FOUNDATION_EXPORT const uint32_t HorosTIFFTagImageWidth, HorosTIFFTagImageLength, HorosTIFFTagBitsPerSample,
-    HorosTIFFTagSamplesPerPixel, HorosTIFFTagDataType, HorosTIFFTagPlanarConfig, HorosTIFFTagSampleFormat;
+    HorosTIFFTagSamplesPerPixel, HorosTIFFTagDataType, HorosTIFFTagPlanarConfig, HorosTIFFTagSampleFormat,
+    HorosTIFFTagOrientation, HorosTIFFTagPhotometric;
 FOUNDATION_EXPORT const uint16_t HorosTIFFPlanarConfigSeparate, HorosTIFFSampleFormatIEEEFloat, HorosTIFFSampleFormatSignedInteger,
     HorosTIFFDataTypeSignedShort, HorosTIFFDataTypeSignedLong;
 

@@ -76,7 +76,7 @@ def check_case(state, case):
         uid = '2.25.'+str(uuid.uuid5(uuid.NAMESPACE_URL,namespace+name).int)
         assert layer['series'].split()[-1] == uid, 'Wrong analytic fixture identity'
         if shutter:
-            assert layer['shutterRect'] == [40,40,176,176]
+            assert layer['shutterRect'] == [39,39,177,177]  # columns and rows 40 to 216, counted from one
         if mode.startswith('gaussian'):
             assert layer['kernelSize'] == 5 and layer['kernelNormalization'] == 52
             assert layer['kernel'] == [1,1,2,1,1,1,2,4,2,1,2,4,8,4,2,1,2,4,2,1,1,1,2,1,1]

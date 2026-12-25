@@ -41,6 +41,7 @@ import Cocoa
 import CoreData
 import IsiXDICOMDataset
 import IsiXDICOMFile
+import IsiXDatabase
 import IsiXPreferences
 
 fileprivate let ROIDATABASE = "/ROIs/"
@@ -96,17 +97,6 @@ fileprivate func dicomImageSet(_ object: Any?) -> NSSet {
         return NSSet()
     }
     return NSSet(object: object)
-}
-
-/// -[NSMutableArray addObject:], which raises for nil.
-fileprivate func dicomImageAdd(_ array: NSMutableArray, _ object: Any?) {
-    guard let object = object else {
-        NSException(name: .invalidArgumentException,
-                    reason: "*** -[__NSArrayM insertObject:atIndex:]: object cannot be nil",
-                    userInfo: nil).raise()
-        return
-    }
-    array.add(object)
 }
 
 /// [NSDictionary dictionaryWithObjectsAndKeys:…]: the list ends at the first nil.
@@ -338,8 +328,12 @@ public final class DicomImage: NSManagedObject {
         return NSData(bytesNoCopy: dicomImageEncode(s)!, length: Int(length), freeWhenDone: true) as Data
     }
 
+    /// The file of the ROIs folder with the ROIs of the image: that of an image
+    /// that is not DICOM, else one of a former version.
     @objc(SRPath)
     public func srPath() -> String! {
+        if let path = roiFilePath, FileManager.default.fileExists(atPath: path) { return path }
+
         let roiPath = self.srPath(forFrame: self.frameID?.int32Value ?? 0)
 
         if let roiPath = roiPath, FileManager.default.fileExists(atPath: roiPath) {
@@ -627,13 +621,8 @@ public final class DicomImage: NSManagedObject {
                     //[params addObjectsFromArray: [NSArray arrayWithObjects: @"-i", [NSString stringWithFormat: @"%@=%@", [dict objectForKey: @"field"], [dict objectForKey: @"value"]], nil]];
                 }
 
-                let files = NSMutableArray(array: (dict?.object(forKey: "files") as? [Any]) ?? [])
-
-                XMLController.modifyDicom(tagAndValues as? [Any], dicomFiles: files as? [Any])
-
-                for loopItem in files {
-                    try? FileManager.default.removeItem(atPath: (loopItem as! NSString).appending(".bak"))
-                }
+                let files = dict?.object(forKey: "files") as? [Any] ?? []
+                XMLController.annotateDicom(tagAndValues as? [Any], dicomFiles: files)
             }) {
                 _N2LogExceptionImpl(e, true, "-[DicomImage dcmodifyThread:]")
             }
@@ -670,91 +659,95 @@ public final class DicomImage: NSManagedObject {
         _isKeyImage = nil
     }
 
+    /// Gives the image the mark its entry in the study's annotations SR has, in
+    /// the database alone: the SR and the file have it already. The value cached
+    /// here is dropped, so isKeyImage() answers the new one at once.
+    func takeKeyImageAnnotation(_ isKeyImage: NSNumber) {
+        objc_sync_enter(self)
+        defer { objc_sync_exit(self) }
+        storedIsKeyImage = isKeyImage
+        _isKeyImage = nil
+    }
+
     @objc(setIsKeyImage:)
     public dynamic func setIsKey(_ f: NSNumber!) {
-        HorosObjCException.synchronized(self) {
-            autoreleasepool {
-                _isKeyImage = nil
+        DicomImage.setIsKey(f, of: [self])
+    }
 
-                if (f?.boolValue ?? false) != ((self.primitiveValue(forKey: "storedIsKeyImage") as? NSNumber)?.boolValue ?? false) {
-                    if (self.series?.study?.hasDICOM?.boolValue ?? false) == true
-                        && PreferencesSource.process.preferences[DatabasePreferences.savedCommentsAndStatusInDICOMFiles]
-                        && (DicomDatabase(for: self.managedObjectContext)?.isLocal() ?? false) {
-                        var c: String? = nil
+    /// Makes `images` key images, or no longer. Those whose mark changes have
+    /// it in the database first; then each of their files is written once, on
+    /// one thread, and each study archives its annotations once: an SR has all
+    /// the marks of the study, so one per image made files to be deleted, and
+    /// the application waited for each.
+    @nonobjc static func setIsKey(_ f: NSNumber?, of images: [DicomImage]) {
+        let changed = Dictionary(grouping: images.filter { $0.storeIsKey(f) }) { $0.series?.study }
 
-                        if (self.numberOfFrames?.int32Value ?? 0) > 1 {
-                            DicomStudy.dbModifyLock()?.lock()
-                            if let e = HorosObjCException.caught({
-                                let dcmObject: DCMObject? = self.completePath().flatMap { DCMObject.object(contentsOfFile: $0) }
-
-                                if dcmObject?.attributes?.object(forKey: "0028,6022") != nil { // DCM_FramesOfInterestDescription
-                                    let frame = self.frameID?.int32Value ?? 0
-
-                                    let keyFrames = NSMutableArray(array: ((dcmObject?.attributes?.object(forKey: "0028,6022") as? DCMAttribute)?.values as? [Any]) ?? []) // DCM_FramesOfInterestDescription
-
-                                    var found = false
-                                    for k in keyFrames {
-                                        if dicomImageIntValue(k) == frame { // corresponding frame
-                                            if (f?.boolValue ?? false) == false {
-                                                keyFrames.remove(k)
-                                            }
-
-                                            found = true
-                                            break
-                                        }
-                                    }
-
-                                    if (f?.boolValue ?? false) == true && found == false {
-                                        dicomImageAdd(keyFrames, self.frameID?.stringValue)
-                                    }
-
-                                    c = keyFrames.componentsJoined(by: "\\")
-                                } else {
-                                    if f?.boolValue ?? false {
-                                        c = self.frameID?.stringValue
-                                    }
-                                }
-
-                                let dict = dicomImageDictionary([(dicomImageArray(self.completePath()), "files"), ("(0028,6022)", "field"), (c, "value")]) // c can be nil : it's important to have it at the end
-
-                                let t = Thread(target: self, selector: #selector(DicomImage.dcmodifyThread(_:)), object: dict)
-                                t.name = NSLocalizedString("Updating DICOM files...", comment: "")
-                                ThreadsManager.default()?.addThreadAndStart(t)
-                            }) {
-                                _N2LogExceptionImpl(e, true, "-[DicomImage setIsKeyImage:]")
-                            }
-                            DicomStudy.dbModifyLock()?.unlock()
-                        } else {
-                            if f?.boolValue ?? false {
-                                c = "0" // frame 0 is key image
-                            }
-
-                            let dict = dicomImageDictionary([(dicomImageArray(self.completePath()), "files"), ("(0028,6022)", "field"), (c, "value")]) // c can be nil : it's important to have it at the end
-
-                            let t = Thread(target: self, selector: #selector(DicomImage.dcmodifyThread(_:)), object: dict)
-                            t.name = NSLocalizedString("Updating DICOM files...", comment: "")
-                            ThreadsManager.default()?.addThreadAndStart(t)
-                        }
-                    }
-
-                    let previousValue = self.primitiveValue(forKey: "storedIsKeyImage") as? NSNumber
-
-                    self.willChangeValue(forKey: "storedIsKeyImage")
-
-                    if (f?.boolValue ?? false) == false {
-                        self.setPrimitiveValue(nil, forKey: "storedIsKeyImage")
-                    } else {
-                        self.setPrimitiveValue(f, forKey: "storedIsKeyImage")
-                    }
-
-                    self.didChangeValue(forKey: "storedIsKeyImage")
-
-                    if (f?.int32Value ?? 0) != (previousValue?.int32Value ?? 0) {
-                        (self.value(forKeyPath: "series.study") as? DicomStudy)?.archiveAnnotationsAsDICOMSR()
-                    }
-                }
+        var paths: [String] = []
+        for case let (study?, images) in changed where study.hasDICOM?.boolValue == true
+            && PreferencesSource.process.preferences[DatabasePreferences.savedCommentsAndStatusInDICOMFiles]
+            && (DicomDatabase(for: study.managedObjectContext)?.isLocal() ?? false) {
+            if let e = HorosObjCException.caught({ paths += askKeyFrames(inFilesOf: images, of: study) }) {
+                _N2LogExceptionImpl(e, true, "-[DicomImage setIsKeyImage:]")
             }
         }
+        if let writer = changed.values.first?.first, !paths.isEmpty {
+            let t = Thread(target: writer, selector: #selector(DicomImage.writeKeyFramesThread(_:)), object: paths)
+            t.name = NSLocalizedString("Updating DICOM files...", comment: "")
+            ThreadsManager.default()?.addThreadAndStart(t)
+        }
+
+        for study in changed.keys { study?.archiveAnnotationsAsDICOMSR() }
+    }
+
+    /// Gives the image the mark in the database alone. Answers whether it had another.
+    private func storeIsKey(_ f: NSNumber?) -> Bool {
+        let isKey = f?.boolValue ?? false
+        return HorosObjCException.synchronized(self) {
+            _isKeyImage = nil
+            guard isKey != ((self.primitiveValue(forKey: "storedIsKeyImage") as? NSNumber)?.boolValue ?? false) else { return false }
+
+            self.willChangeValue(forKey: "storedIsKeyImage")
+            self.setPrimitiveValue(isKey ? f : nil, forKey: "storedIsKeyImage")
+            self.didChangeValue(forKey: "storedIsKeyImage")
+            return true
+        }
+    }
+
+    /// Has each file of `images` list its key frames as the database marks them
+    /// now: all of them, read from the rows of the study, whose series can share
+    /// the frames of one file. The list a file has may lack a mark that still
+    /// waits to be written. Answers the files.
+    private static func askKeyFrames(inFilesOf images: [DicomImage], of study: DicomStudy) -> [String] {
+        var frames: [String: [Int]] = [:]
+        for path in DicomImage.databaseFiles(of: images) { frames[path] = [] }
+        guard !frames.isEmpty else { return [] }
+
+        for case let series as DicomSeries in study.series ?? [] {
+            for case let image as DicomImage in series.images ?? [] where image.storedIsKeyImage?.boolValue == true {
+                guard let path = image.completePath() else { continue }
+                frames[path]?.append(KeyImageAnnotation.Row(frameID: image.frameID, numberOfFrames: image.numberOfFrames).frame ?? 0)
+            }
+        }
+        for (path, frames) in frames { KeyFrameWrites.shared.ask(frames, forFileAt: path) }
+        return frames.keys.sorted()
+    }
+
+    /// Writes the key frames waiting for the files at `paths`, those asked last
+    /// when the turn of each comes; nothing in one another thread wrote.
+    @objc private func writeKeyFramesThread(_ paths: [String]) {
+        for (written, path) in paths.enumerated() {
+            if paths.count > 1 { Thread.current.progress = CGFloat(written) / CGFloat(paths.count) }
+            autoreleasepool { writeKeyFrames(path) }
+        }
+    }
+
+    private func writeKeyFrames(_ path: String) {
+        DicomStudy.dbModifyLock()?.lock()
+        defer { DicomStudy.dbModifyLock()?.unlock() }
+        guard let frames = KeyFrameWrites.shared.take(forFileAt: path) else { return }
+
+        // A nil value, which takes the attribute out of the file, ends the list: it is the last.
+        dcmodifyThread(dicomImageDictionary([(dicomImageArray(path), "files"), ("(0028,6022)", "field"), (KeyFrameWrites.value(of: frames), "value")]))
     }
 
     // MARK: -
@@ -962,6 +955,12 @@ public final class DicomImage: NSManagedObject {
         var result: String? = nil
 
         if let e = HorosObjCException.caught({
+            // Where a linked file is, and not the copy of it that a shared database fetched.
+            if !supportNonLocalDatabase && self.inDatabaseFolder()?.boolValue == false {
+                result = self.path()
+                return
+            }
+
             if self.completePathCache != nil && download == false {
                 result = self.completePathCache
                 return
@@ -1009,6 +1008,18 @@ public final class DicomImage: NSManagedObject {
                         return
                     }
                 }
+            } else if !isLocal, let shared = db as? RemoteDicomDatabase {
+                // The path of a linked file is one of the computer that shares the
+                // database: here there is the copy that computer gives of it. A file
+                // added from this computer is where it was until the server has it.
+                let copy = shared.localPath(for: self), path: String? = self.path()
+                if copy.map(FileManager.default.fileExists(atPath:)) != true, let path, FileManager.default.fileExists(atPath: path) {
+                    result = path
+                    return
+                }
+                self.completePathCache = download ? shared.cacheData(for: self, maxFiles: 1) : copy
+                result = self.completePathCache
+                return
             }
 
             result = self.path()
@@ -1037,6 +1048,13 @@ public final class DicomImage: NSManagedObject {
         return self.completePath(withDownload: false)
     }
 
+    /// The file of an image just added here to a shared database, which goes
+    /// from here to the server: for a file left where it was, that one, and never
+    /// a copy fetched before of what the server had for the same image.
+    func completePathOfAddedFile() -> String! {
+        return self.inDatabaseFolder()?.boolValue == false ? self.completePathWithNoDownloadAndLocalOnly() : self.completePath()
+    }
+
     public override func validateForDelete() throws {
         var failure: Error? = nil
         do {
@@ -1048,16 +1066,18 @@ public final class DicomImage: NSManagedObject {
 
         HorosObjCException.synchronized(self) {
             if delete {
+                removeROIFileAfterDeletion()
                 if (self.inDatabaseFolder()?.boolValue ?? false) == true {
                     let path = self.completePath()
                     let analyzePath: String? = dicomImageIsEqual((self.path() as NSString?)?.pathExtension, "hdr") ?
                         (((path as NSString?)?.deletingPathExtension as NSString?)?.appendingPathExtension("img")) : nil
                     if let context = self.managedObjectContext as? N2ManagedObjectContext,
                        context.responds(to: #selector(N2ManagedObjectContext.perform(afterSuccessfulSave:))) {
+                        let folder = DicomDatabase(for: context)?.baseDirPath
                         context.perform(afterSuccessfulSave: {
-                            BrowserDatabaseSource.process.processGraph.queueForDeletion(path)
+                            BrowserDatabaseSource.process.processGraph.queueForDeletion(path, in: folder)
                             if let analyzePath = analyzePath {
-                                BrowserDatabaseSource.process.processGraph.queueForDeletion(analyzePath)
+                                BrowserDatabaseSource.process.processGraph.queueForDeletion(analyzePath, in: folder)
                             }
                         })
                     }
@@ -1120,13 +1140,28 @@ public final class DicomImage: NSManagedObject {
         return graphicAnnotationSequence
     }
 
+    /// The picture of the image, of its own frame of a multiframe file.
+    private func framePix() -> DCMPix? {
+        return DCMPix(path: self.completePath(), 0, 0, nil, Int(self.frameID?.int32Value ?? 0), Int(dicomImageIntValue(self.value(forKeyPath: "series.id"))), isBonjour: false, imageObj: self)
+    }
+
     @objc public func image() -> NSImage! {
         return HorosObjCException.synchronized(self) { () -> NSImage? in
-            let pix = DCMPix(path: self.completePath(), 0, 0, nil, 0, Int(dicomImageIntValue(self.value(forKeyPath: "series.id"))), isBonjour: false, imageObj: self)
+            let pix = self.framePix()
             let data = pix?.image()?.tiffRepresentation
             let thumbnail = data.flatMap { NSImage(data: $0) }
 
             return thumbnail
+        }
+    }
+
+    /// `image()` for a document: in the proportions of the viewer, and nil for
+    /// an image whose file cannot be read or lacks its pixels, which is black
+    /// there.
+    func imageWithPixels() -> NSImage? {
+        return HorosObjCException.synchronized(self) { () -> NSImage? in
+            guard let pix = self.framePix(), let data = pix.deliveredImage()?.tiffRepresentation, !pix.lacksPixels else { return nil }
+            return NSImage(data: data)
         }
     }
 
@@ -1135,7 +1170,7 @@ public final class DicomImage: NSManagedObject {
             if let thumbnail = _thumbnail {
                 return thumbnail
             }
-            let pix = DCMPix(path: self.completePath(), 0, 0, nil, 0, Int(dicomImageIntValue(self.value(forKeyPath: "series.id"))), isBonjour: false, imageObj: self)
+            let pix = self.framePix()
             let data = pix?.generateThumbnailImage(withWW: 0, wl: 0)?.tiffRepresentation
             let thumbnail = data.flatMap { NSImage(data: $0) }
             return thumbnail
@@ -1194,7 +1229,15 @@ public final class DicomImage: NSManagedObject {
         return self.imageAsDICOMScreenCaptureDictionary(exporter) as? [AnyHashable: Any]
     }
 
+    /// For the callers of the selector, which put what it answers in an array:
+    /// an image without a picture gives a dictionary without a file, as one
+    /// whose write failed does.
     @objc(imageAsDICOMScreenCapture:)
+    public func imageAsDICOMScreenCaptureResult(_ exporter: DICOMExport!) -> NSDictionary! {
+        return self.imageAsDICOMScreenCaptureDictionary(exporter) ?? NSDictionary()
+    }
+
+    /// Nil for an image that cannot be read.
     public func imageAsDICOMScreenCaptureDictionary(_ exporter: DICOMExport!) -> NSDictionary! {
         if Thread.isMainThread == false {
             N2LogStackTraceMessage("****** this function works only on MAIN thread")
@@ -1209,11 +1252,13 @@ public final class DicomImage: NSManagedObject {
         var dicomImage: NSDictionary? = nil
 
         if let e = HorosObjCException.caught({
-            let pix = DCMPix(path: self.completePath(), 0, 0, nil, Int(self.frameID?.int32Value ?? 0), Int(self.series?.id?.int32Value ?? 0), isBonjour: false, imageObj: self)
+            // The file of a shared database is fetched when it is not here yet.
+            let pix = DCMPix(path: self.completePathResolved(), 0, 0, nil, Int(self.frameID?.int32Value ?? 0), Int(self.series?.id?.int32Value ?? 0), isBonjour: false, imageObj: self)
 
             pix?.checkLoad()
 
-            if let pix = pix, pix.pwidth != 0 && pix.pheight != 0 {
+            // What an image that cannot be read shows is a notice, not the image.
+            if let pix = pix, !pix.notAbleToLoadImage, pix.pwidth != 0 && pix.pheight != 0 {
                 var frame = NSRect(x: 0, y: 0, width: CGFloat(pix.pwidth), height: CGFloat(pix.pheight))
 
                 // Not smaller than @"DicomImageScreenCapture" prefs
@@ -1229,7 +1274,7 @@ public final class DicomImage: NSManagedObject {
                 win.isReleasedWhenClosed = false
 
                 let roisImage = self.series?.study?.roiForImage(self, inArray: nil)
-                let rois: Any? = roisImage != nil ? dicomImageUnarchive(SRAnnotation.roi(fromDICOM: roisImage?.completePath())) : nil
+                let rois: Any? = roisImage != nil ? dicomImageUnarchive(SRAnnotation.roi(fromDICOM: roisImage?.completePathResolved())) : nil
 
                 let view: DCMView? = DCMView(frame: frame, imageRows: self.height()?.int32Value ?? 0, imageColumns: self.width()?.int32Value ?? 0)
                 view?.annotationType = Int32(annotGraphics)
@@ -1242,7 +1287,11 @@ public final class DicomImage: NSManagedObject {
 
                 let size = Int32(frame.size.width > frame.size.height ? frame.size.width : frame.size.height)
 
-                dicomImage = view.flatMap { dicomImageExport($0, exporter, size) }
+                // Not the square of -exportDCMCurrentImage:size:, which leaves out the sides of a wide image.
+                dicomImage = view.map {
+                    ViewSecondaryCapture(view: $0).write(through: exporter, size: size, views: nil, viewsRect: nil,
+                                                         exportSpacingAndOrigin: true, holdingImage: true) as NSDictionary
+                }
 
                 view?.removeFromSuperview()
             }
@@ -1303,15 +1352,6 @@ fileprivate func dicomImageObject(withContentsOfFile file: Any?) -> DCMObject? {
     let selector = NSSelectorFromString("objectWithContentsOfFile:decodingPixelData:")
     let send = unsafeBitCast(DCMObject.method(for: selector), to: Send.self)
     return send(DCMObject.self, selector, file as AnyObject?, false)?.takeUnretainedValue() as? DCMObject
-}
-
-/// -[DCMView exportDCMCurrentImage:size:], answering the dictionary the view
-/// made rather than a Swift copy of it.
-fileprivate func dicomImageExport(_ view: DCMView, _ exporter: DICOMExport?, _ size: Int32) -> NSDictionary? {
-    typealias Send = @convention(c) (AnyObject, Selector, AnyObject?, Int32) -> Unmanaged<AnyObject>?
-    let selector = NSSelectorFromString("exportDCMCurrentImage:size:")
-    let send = unsafeBitCast(view.method(for: selector), to: Send.self)
-    return send(view, selector, exporter, size)?.takeUnretainedValue() as? NSDictionary
 }
 
 /// [NSMutableArray arrayWithObject:], which raises for nil.

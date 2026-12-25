@@ -36,6 +36,10 @@ resize = split[a:b] + '        sender.adjustSubviews()\n    }\n'
 a = split.index('    @objc(splitViewDidResizeSubviews:)')
 b = split.index('        if (notification.object as AnyObject?) === horos_splitViewVert {', a)
 save = split[a:b] + '    }\n'
+a = split.index('    @objc(splitView:canCollapseSubview:)')
+collapse = split[a:split.index('    @objc(comparativeToggle:)', a)]
+if 'DatabaseBrowserLayout.restoreStudyList(in: horos_splitViewHorz)' not in sources.source_text('BrowserController+Window'):
+    sys.exit('FAIL: the window restores its study list without showing it again')
 # [[split subviews] objectAtIndex:], as the production file spells it.
 a = split.index('fileprivate func objcSubview(')
 subview = split[a:split.index('\n}\n', a) + 3]
@@ -51,11 +55,12 @@ enum BrowserController {
 let MINIMUMSIZEFORCOMPARATIVEDRAWER_HORZ: CGFloat = 50
 // The browser's layout is the main actor's.
 @MainActor class BrowserProbe: NSObject, NSSplitViewDelegate {
- var horos_splitDrawer, horos_splitAlbums, horos_splitViewHorz, horos_splitComparative, horos_splitViewVert: NSSplitView?
+ var horos_splitDrawer, horos_splitAlbums, horos_splitViewHorz, horos_splitComparative, horos_splitViewVert, horos_bottomSplit: NSSplitView?
  var horos_splitViewVertDividerRatio: CGFloat = 0
  let preferences: any PreferenceStore = UserDefaults.standard
 LAYOUT
 TOGGLE
+COLLAPSE
 RESIZE
 SAVE
 }
@@ -182,6 +187,73 @@ MainActor.assumeIsolated { autoreleasepool {
  b.restoreViews()
  check(defaults.double(forKey: historyKey) == 192, "horizontal mode preserves width preference")
  BrowserController.horizontal = false
+ // The study list. AppKit autosaves the split of the nib too: a list dragged to nothing was restored collapsed,
+ // over the frames the window had saved, and stayed so.
+ let autosaved = "NSSplitView Subview Frames horizontal"
+ @MainActor func newWindow(_ list: CGFloat?, autosavedCollapsed: Bool) -> NSSplitView {
+  let collapsed = autosavedCollapsed ? "YES" : "NO"
+  defaults.set(["0.000000, 0.000000, 1180.000000, 394.000000, \(collapsed), NO", "0.000000, 1.000000, 1180.000000, 786.000000, NO, NO"], forKey: autosaved)
+  if let list { defaults.set([NSStringFromRect(NSMakeRect(0, 0, 1180, list)), NSStringFromRect(NSMakeRect(0, list + 1, 1180, 786 - list))], forKey: "SplitHorz2") }
+  else { defaults.removeObject(forKey: "SplitHorz2") }
+  let v = split(false, 1180, 787, 2)
+  v.dividerStyle = .thin
+  for pane in v.subviews { pane.isHidden = false }
+  v.adjustSubviews()
+  let window = NSWindow(contentRect: v.frame, styleMask: [.titled], backing: .buffered, defer: true)
+  window.isReleasedWhenClosed = false
+  window.contentView = v
+  b.horos_splitViewHorz = v
+  v.delegate = b
+  v.autosaveName = "horizontal"
+  return v
+ }
+ let left = newWindow(394, autosavedCollapsed: true)
+ check(left.isSubviewCollapsed(left.subviews[0]), "AppKit no longer restores a collapsed list; look at this test again")
+ for (saved, expected) in [(394, 394), (250, 250), (0, 393), (20, 393), (780, 393), (nil, 394)] as [(CGFloat?, CGFloat)] {
+  let v = newWindow(saved, autosavedCollapsed: true)
+  DatabaseBrowserLayout.restoreStudyList(in: v)
+  visible(v)
+  check(v.autosaveName == nil && !v.isSubviewCollapsed(v.subviews[0]), "the list stays collapsed")
+  check(abs(v.subviews[0].frame.height - expected) <= 1, "saved \(String(describing: saved)): the list has \(v.subviews[0].frame.height)")
+  // Another pass of layout, or a larger window, does not collapse it again.
+  v.window?.setContentSize(NSMakeSize(1400, 900))
+  v.window?.layoutIfNeeded()
+  RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+  check(!v.isSubviewCollapsed(v.subviews[0]) && v.subviews[0].frame.height >= 60, "the list collapsed later")
+ }
+ let kept = newWindow(300, autosavedCollapsed: false)
+ DatabaseBrowserLayout.restoreStudyList(in: kept)
+ check(abs(kept.subviews[0].frame.height - 300) <= 1, "the saved height changed: \(kept.subviews[0].frame.height)")
+ check(!b.splitView(kept, canCollapseSubview: kept.subviews[0]) && b.splitView(kept, canCollapseSubview: kept.subviews[1]),
+       "the study list can be dragged out of sight")
+ // The series and the preview, hidden and shown by their button, hidden still at the next launch.
+ let heights = kept.subviews.map(\.frame.height)
+ DatabaseBrowserLayout.togglePreviews(in: kept)
+ check(!DatabaseBrowserLayout.isPaneShown(1, in: kept) && abs(kept.subviews[0].frame.height - kept.bounds.height) <= 1, "the list does not take the place")
+ check(kept.needsLayout, "the divider's line stays across the list")
+ DatabaseBrowserLayout.saveStudyList(in: kept)
+ let next = split(false, 1180, 787, 2)
+ next.dividerStyle = .thin
+ for pane in next.subviews { pane.isHidden = false }
+ DatabaseBrowserLayout.restoreStudyList(in: next)
+ check(DatabaseBrowserLayout.isPaneShown(0, in: next) && !DatabaseBrowserLayout.isPaneShown(1, in: next), "the pane hidden came back at the next launch")
+ for shown in [next, kept] {
+  DatabaseBrowserLayout.togglePreviews(in: shown)
+  visible(shown)
+  check(zip(shown.subviews, heights).allSatisfy { abs($0.frame.height - $1) <= 1 }, "shown again as \(shown.subviews.map(\.frame)), not \(heights)")
+ }
+ DatabaseBrowserLayout.saveStudyList(in: kept)
+ check(!defaults.bool(forKey: "SplitPreviewsHidden"))
+ b.horos_splitViewHorz = kept
+ DatabaseBrowserLayout.togglePreviews(in: kept)
+ b.restoreViews()
+ check(DatabaseBrowserLayout.isPaneShown(1, in: kept) && !defaults.bool(forKey: "SplitPreviewsHidden"), "Restore Views leaves the pane hidden")
+ check(!DatabaseBrowserLayout.isPaneShown(0, in: nil) && !DatabaseBrowserLayout.isPaneShown(2, in: kept))
+ DatabaseBrowserLayout.togglePreviews(in: nil)
+ for key in ["SplitPreviewsHidden", "DatabasePreviewsHeight"] { defaults.removeObject(forKey: key) }
+ DatabaseBrowserLayout.restoreStudyList(in: nil)
+ DatabaseBrowserLayout.restoreStudyList(in: split(false, 0, 0, 0))
+ defaults.removeObject(forKey: autosaved)
  // The divider limits leave the study list its room.
  let limits = DatabaseBrowserLayout.sidebarDividerLimits(available: 1600)
  check(limits.location == 160 && limits.location + limits.length == 400)
@@ -195,7 +267,7 @@ MainActor.assumeIsolated { autoreleasepool {
  }
  NSLog("PASS: horizontal/vertical hidden and collapsed panes, 640/1600 widths, toggle from zero, saved layout, visibility flags, empty split")
 } }
-""".replace('SUBVIEW', subview).replace('LAYOUT', layout).replace('TOGGLE', toggle).replace('RESIZE', resize).replace('SAVE', save)
+""".replace('SUBVIEW', subview).replace('LAYOUT', layout).replace('TOGGLE', toggle).replace('COLLAPSE', collapse).replace('RESIZE', resize).replace('SAVE', save)
 with tempfile.TemporaryDirectory(prefix='horos-layout-') as tmp:
     p = Path(tmp)
     (p / 'main.swift').write_text(harness_defaults.SWIFT + code)

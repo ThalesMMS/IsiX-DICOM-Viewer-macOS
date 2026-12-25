@@ -44,8 +44,9 @@ assert hook < body.index('_vrView?.render()')
 assert 'if imagePtr == nil && self.frame.size.width > 0' in body
 assert '} else if imagePtr == nil {\n                imagePtr = _vrView?.image(inFullDepthWidth:' in body
 for setter in ('_pix?.setOrigin(&porigin)', '_pix?.pixelSpacingX = Double(resolution)', '_pix?.setOrientation(&orientation)',
-               '_pix?.sliceThickness = _vrView?.getClippingRangeThicknessInMm() ?? 0'):
+               '_pix?.sliceThickness = sliceThickness'):
     assert hook < body.index(setter) < body.index('self.setWLWW(previousWL, previousWW)')
+assert hook < body.index('let sliceThickness = _vrView?.getClippingRangeThicknessInMm() ?? 0') < body.index('_pix?.sliceThickness = ')
 assert body.index('if let blendingView = self.blending {') > hook, 'the hook belongs to the primary plane, not the fused one'
 # The view calls its Metal plane's methods directly: they are Swift, and the
 # protocol that let Swift see an Objective-C category of the view is gone.
@@ -121,7 +122,16 @@ for name in ('MPRHostBridge.m', 'PlanarHostBridge.m'):
     assert name not in project, name + ' is still in the Xcode project'
 assert 'private static let shared: MPRCubicDisplayObserver = {' in controller, \
     'the preference observer is owned for the life of the app'
-assert 'NSWindow.willCloseNotification' in controller and 'releaseVolume()' in controller, 'closing the window must free the GPU volume'
+# The controller's own closing method frees them: it removes the controller from the notification center, so an
+# observer of the window's closing would not be called.
+window = (root / 'Horos/Sources/MPRController.swift').read_text()
+closing = window[window.index('public override dynamic func windowWillClose('):]
+closing = closing[:closing.index('\n    }\n')]
+dropped = controller[controller.index('func horosMPRDropReslicers()'):]
+dropped = dropped[:dropped.index('\n    }\n')]
+assert closing.count('horosMPRDropReslicers()') == 1 and 'horosMPRReleaseVolume()' in dropped and 'releaseVolume()' in controller and \
+    all(f'state.{name} = nil' in dropped for name in ('reslicer', 'fusedReslicer', 'colourReslicers')), \
+    'closing the window must free the GPU volume'
 assert 'toggleMPRMetal' not in bridge and 'HorosMPRMetal"' not in bridge, \
     'no preference or per-window switch leads back to the original renderer'
 assert 'menuForEvent' not in bridge, 'the MPR options live in Settings → 3D, not in a contextual menu'

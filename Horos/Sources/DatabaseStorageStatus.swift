@@ -18,11 +18,12 @@ import CoreData
 ///
 /// The folder can hold millions of files, so its size is added up on a
 /// background queue, and again only when the database changes (images
-/// indexed or deleted, another database chosen), at most once a minute. The
-/// free space is read at the same time and every 30 seconds; it is the
-/// figure the database itself checks before taking new files, and the line
-/// turns to the alert colour when that check says the disk is full. A remote
-/// database has no folder here, and the line is left empty.
+/// indexed or deleted, another database chosen): a minute after the last time
+/// ended at the soonest, and later still when it took long. The free space is
+/// read at the same time and every 30 seconds; it is the figure the database
+/// itself checks before taking new files, and the line turns to the alert
+/// colour when that check says the disk is full. A remote database has no
+/// folder here, and the line is left empty.
 @objc(HorosDatabaseStorageStatus)
 @MainActor
 public final class DatabaseStorageStatus: NSObject {
@@ -65,9 +66,17 @@ public final class DatabaseStorageStatus: NSObject {
     }
 
     /// Whether the folder may be added up again `now`, the last time having
-    /// been `last` (0: never).
-    public nonisolated static func mayRecompute(now: TimeInterval, last: TimeInterval) -> Bool {
-        last <= 0 || now - last >= sizeInterval
+    /// ended at `last` (0: never) and taken `duration`.
+    public nonisolated static func mayRecompute(now: TimeInterval, last: TimeInterval, duration: TimeInterval) -> Bool {
+        last <= 0 || now - last >= pause(after: duration)
+    }
+
+    /// The rest between two readings of the folder: a minute, or 20 times what
+    /// the last one took. On a slow disk or a server, where one can take longer
+    /// than a minute, the folder is read 5% of the time at the most, and leaves
+    /// the disk to the images that arrive.
+    public nonisolated static func pause(after duration: TimeInterval) -> TimeInterval {
+        max(sizeInterval, 20 * duration)
     }
 
     public nonisolated static let sizeInterval: TimeInterval = 60
@@ -86,10 +95,14 @@ public final class DatabaseStorageStatus: NSObject {
     private var coordinator: ObjectIdentifier?
     private var databaseBytes: Int64?
     private var freeBytes: Int64?
+    /// When the folder was last added up, to the end, and how long it took.
     private var lastSize: TimeInterval = 0
+    private var lastDuration: TimeInterval = 0
+    /// The clock of the two, which the checks set.
+    var uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     private var computing = false
     private var sizeWanted = false
-    private var sizeScheduled = false
+    private var scheduledSize: DispatchWorkItem?
 
     /// Puts the line under the list of sources of `browser`, once.
     @objc(installInBrowser:)
@@ -153,21 +166,31 @@ public final class DatabaseStorageStatus: NSObject {
     private func databaseDidChange() {
         let database = browser?.database
         guard let database, database.isLocal(), let folder = database.dataBaseDirPath, !folder.isEmpty else {
-            path = nil
+            changeFolder(to: nil)
             coordinator = nil
-            databaseBytes = nil
-            freeBytes = nil
             label.stringValue = ""
             label.toolTip = nil
             return
         }
         coordinator = database.managedObjectContext?.persistentStoreCoordinator.map { ObjectIdentifier($0) }
         if folder != path {
-            path = folder
-            databaseBytes = nil
-            lastSize = 0
+            changeFolder(to: folder)
+            if computing { show() }
         }
         requestSize()
+    }
+
+    /// The delay belongs to the previous folder. A scan already
+    /// in progress checks the path when it finishes and starts the next one.
+    private func changeFolder(to folder: String?) {
+        scheduledSize?.cancel()
+        scheduledSize = nil
+        sizeWanted = false
+        path = folder
+        databaseBytes = nil
+        freeBytes = nil
+        lastSize = 0
+        lastDuration = 0
     }
 
     /// Images indexed or deleted, in any context of the database shown.
@@ -184,24 +207,24 @@ public final class DatabaseStorageStatus: NSObject {
         }
     }
 
-    /// Adds the folder up now, or as soon as a minute has passed since the
-    /// last time.
+    /// Adds the folder up now, or as soon as the pause after the last time ends.
     @objc public func requestSize() {
         guard path != nil else { return }
         sizeWanted = true
-        let now = ProcessInfo.processInfo.systemUptime
-        if computing || sizeScheduled { return }
-        if Self.mayRecompute(now: now, last: lastSize) {
+        let now = uptime()
+        if computing || scheduledSize != nil { return }
+        if Self.mayRecompute(now: now, last: lastSize, duration: lastDuration) {
             computeSize()
         } else {
-            sizeScheduled = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + (Self.sizeInterval - (now - lastSize))) {
+            let recount = DispatchWorkItem {
                 MainActor.assumeIsolated {
                     guard let status = DatabaseStorageStatus.installed else { return }
-                    status.sizeScheduled = false
+                    status.scheduledSize = nil
                     if status.sizeWanted { status.computeSize() }
                 }
             }
+            scheduledSize = recount
+            DispatchQueue.main.asyncAfter(deadline: .now() + (Self.pause(after: lastDuration) - (now - lastSize)), execute: recount)
         }
     }
 
@@ -209,7 +232,7 @@ public final class DatabaseStorageStatus: NSObject {
         guard let path, !computing else { return }
         computing = true
         sizeWanted = false
-        lastSize = ProcessInfo.processInfo.systemUptime
+        let start = uptime()
         show()
         DispatchQueue.global(qos: .utility).async {
             let bytes = DatabaseStorageStatus.folderSize(at: URL(fileURLWithPath: path, isDirectory: true))
@@ -219,6 +242,8 @@ public final class DatabaseStorageStatus: NSObject {
                     guard let status = DatabaseStorageStatus.installed else { return }
                     status.computing = false
                     guard status.path == path else { status.requestSize(); return }
+                    status.lastSize = status.uptime()
+                    status.lastDuration = status.lastSize - start
                     status.databaseBytes = bytes
                     status.freeBytes = free
                     status.show()

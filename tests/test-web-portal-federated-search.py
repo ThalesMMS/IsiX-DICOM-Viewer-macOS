@@ -38,7 +38,9 @@ checks = [
     ('class' in swift and 'HorosFederatedSearch' in swift, 'Swift federated search is the new component'),
     ('@objc(federatedStudiesMatchingPredicate:excludingDatabasePath:applyingUser:)' in plugins,
      'the browser publishes the aggregate query'),
-    ('FederatedStudySearch(source: .process).found(matching: filterPredicate' in study_list, 'a UI search asks the chosen databases'),
+    ('guard filterPredicate != nil, let local = list else' in study_list
+     and 'FederatedStudySearch(source: .process).found(matching: predicate,' in study_list,
+     'only a text search asks the chosen databases, with the complete list predicate'),
     # A database opened for a path is kept by nobody else, and its studies
     # lose their context with it: the search hands the databases over with
     # the studies, and the list holds those of the rows it has.

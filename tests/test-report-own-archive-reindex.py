@@ -19,6 +19,14 @@ and checks that:
   file even though the file changed during the archive;
 - a report SR from elsewhere, with other contents, is still attached as a new
   file, and the previous report is not overwritten;
+- one from before the last edit of the attached file leaves that file attached, in
+  an import, which archives it again once the document that came is copied, and in
+  a rebuild;
+- the report it replaces is retired with the SRs the study had, and one the
+  study archived itself never is;
+- a received report goes back and forth between computers ten times with one
+  identifier in its name, a name former versions made too long is imported, and
+  no report is overwritten;
 - the registration covers the same file reached through /tmp or /private/tmp,
   ends with the indexing, and the archive registers its SR around the indexing.
 
@@ -26,6 +34,7 @@ and checks that:
 that revision, the negative control.
 """
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -70,7 +79,10 @@ if swift_import is not None:
     branch = block(database, 'if DICOMSR && isEqualString(curDict.object(forKey: "seriesDescription"), "OsiriX Report SR")')
     helpers = [block(database, 'private func %s(' % name) for name in ('isEqualString', 'objcLength')]
     same = block(capi, 'BOOL DicomDatabaseReportsHaveSameContents(NSString* existing, NSString* incoming)')
-    if None in helpers or same is None:
+    prepare = [block(read('Horos/Sources/HorosImportFileSafety.h') or '', 'static inline NSString *HorosPrepareImportedReport('),
+               block(capi, 'NSString* DicomDatabasePrepareImportedReport(')]
+    declaration = re.search(r'NSString\* _Nullable DicomDatabasePrepareImportedReport\([^;]*;', read('Horos/Sources/DicomDatabase+CAPI.h') or '')
+    if None in helpers + prepare or same is None or declaration is None:
         failures.append('the helpers the report branch uses were not found')
         branch = None
 else:
@@ -81,8 +93,7 @@ if branch is None:
 if 'ReportArchiveIndexing.indexing(dstPath)' not in archive or \
         archive.find('ReportArchiveIndexing.indexing(dstPath)') > archive.find('dicomStudyAddGeneratedFiles('):
     failures.append('archiveReportAsDICOMSR does not register its SR around the indexing')
-if 'else if ReportAttachment.isOnVolumeThatIsOut(self.reportURL' not in archive or \
-        archive.find('isOnVolumeThatIsOut') > archive.find('//empty or deleted report?'):
+if not re.search(r'switch ReportAttachment\.absence\(of: self\.reportURL.*?case \.onVolumeThatIsOut:\s*break\b', archive, re.S):
     failures.append('a report on a volume that is out is taken for one that was deleted')
 if 'ReportArchiveIndexing.swift in Sources' not in project:
     failures.append('ReportArchiveIndexing.swift is not compiled into the app')
@@ -157,30 +168,31 @@ NSString *HarnessImport(NSString *srPath, NSString *attachedReport, NSString *ex
 
 # The Swift branch, in a stand-in of the importer with the names it reads.
 swift_header = r'''
-#import <Foundation/Foundation.h>
+#import <CoreData/CoreData.h>
 BOOL DicomDatabaseReportsHaveSameContents(NSString * _Nullable existing, NSString * _Nullable incoming);
-NSString * _Nullable DicomDatabasePrepareImportedReport(id _Nullable context, NSString * _Nullable extractedPath,
-                                                       NSString * _Nullable reportsDirectory, NSError **error);
+#pragma clang assume_nonnull begin
+PREPARE_DECLARATION
+#pragma clang assume_nonnull end
 '''
 
 swift_wrappers = r'''
 #import <Foundation/Foundation.h>
+#import <CoreData/CoreData.h>
 #import "HorosReportFileReplacement.h"
+#import "HorosReportExtraction.h"
 
-// Production names the new file this way; the transaction around it is not
-// what is tested here.
-NSString *DicomDatabasePrepareImportedReport(id context, NSString *extractedPath, NSString *reportsDirectory, NSError **error)
-{
-    NSString *filename = [NSString stringWithFormat:@"%@-%@", NSUUID.UUID.UUIDString, extractedPath.lastPathComponent];
-    NSString *destination = [reportsDirectory stringByAppendingPathComponent:filename];
-    return [NSFileManager.defaultManager moveItemAtPath:extractedPath toPath:destination error:error] ? destination : nil;
-}
+// The transaction around the new file is not what is tested here: there is no context.
+@interface N2ManagedObjectContext : NSManagedObjectContext
+- (void)performAfterDiscardingChanges:(void (^)(void))work;
+@end
+
+PREPARE
 
 SAME
 '''
 
 swift_branch = r'''
-import Foundation
+import CoreData
 
 enum DicomDatabaseObjC {
     static func arg(_ object: Any?) -> CVarArg {
@@ -196,17 +208,45 @@ final class Study: NSObject {
     var image: NSObject?
     var reportURL: String? { values["reportURL"] as? String }
     func reportImage() -> NSObject? { image }
+    func primitiveValue(forKey key: String) -> Any? { values[key] }
     func setPrimitiveValue(_ value: Any?, forKey key: String) {
         if let value { values[key] = value } else { values.removeValue(forKey: key) }
     }
 }
 
+// The report of another version of the app, under the name it gave: none here.
+struct DatabaseReportConsistency {
+    let database: Importer
+    func formerReport(of study: Study?, withContentsOf archived: String) -> String? { nil }
+    func retireReport(_ stored: String?, archivedIn archives: [String], telling: @escaping (String) -> Void) { retired.append((stored, archives)); telling("retired") }
+    func keepReceived(_ received: String?, archivedIn archives: [String], telling: @escaping (String) -> Void) -> Bool {
+        if keeps, archives == ["former.dcm"], received != nil { telling("received") }
+        return keeps
+    }
+    // What says so is test-report-attachment-discovery.py's.
+    func hasEditedReport(_ study: Study, archivedIn archives: [String]) -> Bool {
+        archives == ["former.dcm", newSR] && study.reportURL == edited
+    }
+}
+// The document that was edited after the SR that comes, and that SR.
+nonisolated(unsafe) var edited: String?, newSR = ""
+// Whether the document of the SR that comes can be copied, and what the user was told of.
+nonisolated(unsafe) var keeps = true, told: [String] = []
+final class ImportBatch { var editedReports: [Study] = [] }
+nonisolated(unsafe) var added = ImportBatch()
+// The document each replacement asks to retire, with the SRs the study had: test-report-attachment-discovery.py retires them.
+nonisolated(unsafe) var retired: [(document: String?, archives: [String])] = []
+
 final class Importer: NSObject {
-    var managedObjectContext: NSObject? = nil
+    var managedObjectContext: NSManagedObjectContext? = nil
     // The indexer, a type of its own, reaches its database as `database`.
     var database: Importer { self }
-    func importReport(_ newFile: String, study: Study?, extracted preparedReportPath: String?, directory reportsDirPath: String) -> String? {
-        let DICOMSR = true
+    func isLocal() -> Bool { !shared }
+    var shared = false
+    func tellingOfOtherReport(of study: Study?) -> (String) -> Void { { told.append($0) } }
+    func importReport(_ path: String, study: Study?, extracted preparedReportPath: String?, directory reportsDirPath: String, rebuilding: Bool) -> String? {
+        let newFile: String? = path
+        let DICOMSR = true, formerArchives = ["former.dcm"]
         let curDict: NSMutableDictionary = ["seriesDescription": "OsiriX Report SR", "patientName": "SYNTHETIC^REPORT"]
         let image = study?.image
         BRANCH
@@ -214,12 +254,36 @@ final class Importer: NSObject {
     }
 }
 
-func HarnessImport(_ srPath: String, _ attachedReport: String, _ extracted: String, _ reportsDirectory: String) -> String? {
+func HarnessImport(_ srPath: String, _ attachedReport: String, _ extracted: String, _ reportsDirectory: String, rebuilding: Bool = false, shared: Bool = false) -> String? {
     let study = Study()
     study.values = ["reportURL": attachedReport]
     study.image = NSObject()
-    return Importer().importReport(srPath, study: study, extracted: extracted, directory: reportsDirectory)
+    let importer = Importer()
+    importer.shared = shared
+    return importer.importReport(srPath, study: study, extracted: extracted, directory: reportsDirectory, rebuilding: rebuilding)
 }
+'''
+
+edited_report = r'''
+// A report edited after the SR that comes stays, in an import, which archives it
+// again, and in a rebuild, which archives them all at its end. In the copy of a
+// shared database the other computer says which report the study has. The document
+// of the SR an import archives over is kept first; without a copy the SR stays.
+if told != ["retired"] { failures.append("the user is told of a report that was replaced: \(told)") }
+retired = []
+(edited, newSR) = (attached, sr)
+for (rebuilding, shared, copied) in [(false, false, true), (false, false, false), (true, false, true), (false, true, true)] {
+    (keeps, told) = (copied, [])
+    let before = copies()
+    added = ImportBatch()
+    result = HarnessImport(sr, attached, extracted(), reports, rebuilding: rebuilding, shared: shared)
+    let kept = result == attached && copies() == before && retired.isEmpty
+    if kept == shared || added.editedReports.count != (rebuilding || shared || !copied ? 0 : 1) ||
+        told != (shared ? ["retired"] : rebuilding || !copied ? [] : ["received"]) {
+        failures.append("an edited report, rebuilding \(rebuilding), shared \(shared), copied \(copied), told \(told): \(result ?? "no report"), archived again \(added.editedReports.count)")
+    }
+}
+(edited, keeps) = (nil, true)
 '''
 
 driver = r'''
@@ -257,6 +321,7 @@ var result: String? = nil
 ReportArchiveIndexing.indexing(sr) {
     result = HarnessImport(sr, attached, extracted(), reports)
 }
+if !retired.isEmpty { failures.append("the study's own SR retired the document being edited") }
 if result != attached { failures.append("the study's own SR moved it to \(result ?? "no report")") }
 if !copies().isEmpty { failures.append("the study's own SR left copies in REPORTS: \(copies())") }
 if contents(attached) != "first draft and the last sentence" { failures.append("the edited report changed") }
@@ -290,7 +355,33 @@ if result == attached || received.count != 1 {
 } else if contents((reports as NSString).appendingPathComponent(received[0])) != "first draft" {
     failures.append("the received report does not hold the SR's contents")
 }
+if retired.map({ $0.document }) != [attached] || retired.first?.archives != ["former.dcm"] {
+    failures.append("the report a received one replaced is not retired: \(retired)")
+}
 if contents(attached) != "first draft and the last sentence" { failures.append("a received report overwrote the previous one") }
+
+EDITEDREPORT
+// The report goes to another computer and back, edited each time: the SR names
+// the document as this computer did. It starts with a name some trips made
+// under a former version, which another identifier makes too long for a volume.
+func trip(_ name: String, _ text: String) -> String? {
+    let path = (directory as NSString).appendingPathComponent("extracted-\(UUID().uuidString)/\(name)")
+    write(text, path)
+    var imported: String?
+    imported = HarnessImport(sr, attached, path, reports)
+    return imported.map { ($0 as NSString).lastPathComponent }
+}
+let before = copies()
+var name = (0..<6).map { _ in UUID().uuidString + "-" }.joined() + "SYNTHETIC-1.pages"
+for number in 1...10 {
+    guard let next = trip(name, "trip \(number)") else { failures.append("trip \(number) does not import a name of \(name.count) characters"); break }
+    name = next
+}
+let made = copies().filter { !before.contains($0) }
+if made.count != 10 || Set(made.compactMap { contents((reports as NSString).appendingPathComponent($0)) }).count != 10 {
+    failures.append("ten trips left \(made.count) reports, not one each")
+}
+if name.count != 37 + "SYNTHETIC-1.pages".count || !name.hasSuffix("-SYNTHETIC-1.pages") { failures.append("after ten trips the report is \(name)") }
 
 for failure in failures { print("FAIL: \(failure)") }
 exit(failures.isEmpty ? 0 : 1)
@@ -299,10 +390,10 @@ exit(failures.isEmpty ? 0 : 1)
 if branch is not None and registry.exists() and swift_import is not None:
     with tempfile.TemporaryDirectory(prefix='horos-own-report-archive-') as directory:
         work = Path(directory)
-        (work / 'harness.h').write_text(swift_header)
-        (work / 'wrappers.m').write_text(swift_wrappers.replace('SAME', same))
+        (work / 'harness.h').write_text(swift_header.replace('PREPARE_DECLARATION', declaration.group()))
+        (work / 'wrappers.m').write_text(swift_wrappers.replace('SAME', same).replace('PREPARE', '\n\n'.join(prepare)))
         (work / 'branch.swift').write_text(swift_branch.replace('HELPERS', '\n\n'.join(helpers)).replace('BRANCH', branch))
-        (work / 'main.swift').write_text(driver)
+        (work / 'main.swift').write_text(driver.replace('EDITEDREPORT', edited_report))
         compile_objc = subprocess.run(['xcrun', 'clang', '-c', '-fobjc-arc', '-x', 'objective-c',
                                        '-I', str(root / 'Horos/Sources'), '-I', str(work),
                                        str(work / 'wrappers.m'), '-o', str(work / 'wrappers.o')],
@@ -311,7 +402,8 @@ if branch is not None and registry.exists() and swift_import is not None:
             failures.append('the report helpers do not compile:\n' + compile_objc.stderr[-3000:])
         else:
             link = subprocess.run(['xcrun', 'swiftc', '-import-objc-header', str(work / 'harness.h'),
-                                   str(registry), str(work / 'branch.swift'), str(work / 'main.swift'),
+                                   str(registry), str(root / 'Modules/IsiXDatabase/Sources/ReportFiles.swift'),
+                                   str(work / 'branch.swift'), str(work / 'main.swift'), '-larchive',
                                    str(work / 'wrappers.o'), '-o', str(work / 'driver')],
                                   capture_output=True, text=True)
             if link.returncode != 0:
@@ -328,7 +420,9 @@ elif branch is not None and registry.exists():
         work = Path(directory)
         (work / 'harness.h').write_text(header)
         (work / 'harness.mm').write_text(harness.replace('BRANCH', branch))
-        (work / 'main.swift').write_text(driver)
+        # That importer retires nothing: the driver is told that it did.
+        (work / 'main.swift').write_text(driver.replace('EDITEDREPORT', '').replace('retired.map({ $0.document }) != [attached]', 'false').replace('retired.first?.archives != ["former.dcm"]', 'false')
+                                         .replace('!retired.isEmpty', 'false').replace(': \\(retired)', ''))
         compile_objc = subprocess.run(['xcrun', 'clang', '-c', '-fobjc-arc', '-x', 'objective-c++',
                                        '-I', str(root / 'Horos/Sources'), '-I', str(work),
                                        str(work / 'harness.mm'), '-o', str(work / 'harness.o')],

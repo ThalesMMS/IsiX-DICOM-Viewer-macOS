@@ -32,6 +32,9 @@ import tempfile
 import time
 
 root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root / 'tools'))
+import native_app  # noqa: E402
+
 helper = root / 'script/development_process.py'
 launcher = (root / 'script/build_and_run.sh').read_text()
 failures = []
@@ -51,6 +54,39 @@ report("split('/')[-4:]" not in launcher and "split('/')[-4:]" not in (root / 't
 report('development_process.development_processes(' in (root / 'tools/native_app.py').read_text(),
        'tools/native_app.py does not use the checkout-specific lookup')
 
+# The launcher also owns direct children. Wait for the signal handler to
+# be installed before starting the clock. A terminated child still answers
+# kill(pid, 0) until the parent's wait reaps it.
+for ignore, by_pid in ((False, False), (True, False), (False, True), (True, True)):
+    handler = 'signal.SIG_IGN' if ignore else 'lambda *_: sys.exit(23)'
+    code = f'import signal, sys\nsignal.signal(signal.SIGTERM, {handler})\nprint("ready", flush=True)\nsignal.pause()'
+    child = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE, text=True)
+    try:
+        report(child.stdout.readline().strip() == 'ready', 'child failed to set up its signal handler')
+        if ignore and by_pid:
+            report(not native_app.development_process.terminate(child.pid, timeout=0.05) and child.poll() is None,
+                   'the build launcher forced a process to exit after its grace period')
+        timeout = 0.25 if ignore else 3
+        started = time.monotonic()
+        if by_pid:
+            native_app.stop_pid(child.pid, timeout=timeout)
+            result = child.wait(timeout=5)
+        else:
+            result = native_app.stop(child, timeout=timeout)
+        elapsed = time.monotonic() - started
+        if ignore:
+            report(result == -signal.SIGKILL and elapsed >= 0.24,
+                   f'ignored SIGTERM did not escalate after the grace period ({result}, {elapsed:.3f} s)')
+        else:
+            report(result == 23 and elapsed < 2,
+                   f'exited child waited for the full grace period ({result}, {elapsed:.3f} s)')
+        report(native_app.stop(child) == result, 'second stop lost the exit status')
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+        child.stdout.close()
+
 BUNDLE = 'build/Development/HorosDevelopment.app/Contents/MacOS/IsiX DICOM Viewer'
 with tempfile.TemporaryDirectory(prefix='horos-development-process-') as directory:
     folder = Path(directory).resolve()
@@ -65,6 +101,27 @@ with tempfile.TemporaryDirectory(prefix='horos-development-process-') as directo
         executable.parent.mkdir(parents=True)
         executable.write_bytes(program.read_bytes())
         executable.chmod(0o755)
+
+    # Here the driver owns the process. Its Popen must still be able to read
+    # the actual status after either helper found and stopped it by PID.
+    for command in ('stop_all', 'quit'):
+        child = subprocess.Popen([str(own)])
+        try:
+            started = time.monotonic()
+            if command == 'stop_all':
+                native_app.stop_all(own.parents[2])
+            else:
+                result = subprocess.run([sys.executable, str(helper), 'quit', str(own)],
+                                        capture_output=True, text=True, timeout=10)
+                report(result.returncode == 0, 'quit failed with an unreaped process: ' + result.stderr)
+            elapsed = time.monotonic() - started
+            report(child.wait(timeout=5) == -signal.SIGTERM, f'{command} lost the child exit status')
+            report(elapsed < 4, f'{command} waited for an exited child ({elapsed:.3f} s)')
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
     def start(command, cwd=None):
         # As the application is: not a child of whoever looks for it. A child
         # that ended would linger unreaped and still answer to its PID.

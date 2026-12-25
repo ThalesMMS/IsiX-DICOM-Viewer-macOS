@@ -12,10 +12,9 @@ a chart window of that viewer; without, the reason is told in a sheet on the
 viewer's window. Either way the filter answers 0, so the plugin alert does not
 follow.
 
-Compiled here, in the Swift 6 mode of the app, from the three sources -
-ROIEnhancement.swift, ViewerController+ROIEnhancement.swift and
-ROIEnhancementChartWindow.swift - with stand-ins for the viewer, its images
-and its ROIs, and run:
+Compiled here, in the Swift 6 mode of the app, from the chart, DCE
+controls and map window, with stand-ins for the viewer, its images,
+its ROIs and the DICOM writer, and run:
 
 * a series with one phase, and a dynamic series without a ROI: the filter
   answers 0, the reason is begun as a sheet on the viewer's window, the filter
@@ -36,6 +35,17 @@ and its ROIs, and run:
   each sample counts the pixels it was measured from;
 * a ROI of another viewer changed, added or removed: nothing is measured
   again;
+* a pixel edit in any source phase withdraws curves and maps, cancels a
+  staged export and measures again without a navigation or ROI change;
+* the maps open with the minimum baseline estimated from noisy air, keep it
+  or the one the user types over slices and metrics, and export the threshold
+  and the scale they show;
+* another slice shown while the RGB series is written, or while the save panel
+  of the PNG is open, does not stop the export: the series has every slice, the
+  file the map of the slice of the click, and the maps then follow the viewer;
+* pixels, mask ROIs, settings or a series that change do stop it, and the
+  window says why, or the viewer when the window goes with its series, unless
+  the viewer is closing; Cancel stops it without a word;
 * a second viewer has a chart of its own, and phases without dates are
   charted by their number, from 1 as the viewer counts them;
 * the chart draws its curves in the ROI's colour; ROIs of one colour get a
@@ -82,6 +92,8 @@ for source in sources:
     if not source.is_file():
         raise SystemExit(f'FAIL: {source.relative_to(root)} is missing')
 engine, viewer, chart = (source.read_text(encoding='utf-8') for source in sources)
+sources += [root / 'Horos/Sources' / name for name in ('DCEContext.swift', 'DCEChartControls.swift', 'DCEMapWindow.swift',
+                                                    'ShownSliceNumber.swift')]
 
 menus = (root / 'Horos/Sources/NativeFilterMenus.swift').read_text(encoding='utf-8')
 if '("ROI Enhancement", "ROIEnhancementFilter", true)' not in menus or 'NSSelectorFromString("executeFilter:")' not in menus:
@@ -96,6 +108,9 @@ if 'HorosAlertPanel.begin(withTitle: ViewerROIEnhancement.title, message: measur
     failures.append('the reason of a refusal is not told on the viewer\'s window')
 if 'NSSavePanel()' not in chart or 'ROIEnhancementChart.file(' not in chart:
     failures.append('the chart does not export its curves through a save panel')
+export = (root / 'Horos/Sources/DCEMapExport.swift').read_text(encoding='utf-8')
+if 'range \\(scale.lowerBound)...\\(scale.upperBound)' not in export or 'minimum baseline \\(settings.minimumBaseline)' not in export:
+    failures.append('the derivation of the RGB series does not record its scale and its minimum baseline')
 if 'NSNib' in chart or 'windowNibName' in chart or list((root / 'Horos/Resources').glob('*.lproj/ROIEnhancement*.xib')):
     failures.append('the chart window is built in code, without a nib to localize')
 if 'phantom' in viewer or 'phantom' in chart:
@@ -117,6 +132,9 @@ if project.count('/* ROIEnhancementChartWindow.swift in Sources */') != 2 or 'pa
 
 STAND_INS = r'''
 import AppKit
+import IsiXImaging
+import IsiXROI
+import UniformTypeIdentifiers
 
 // What the three sources name of the application, reduced to what they use.
 extension NSNotification.Name {
@@ -125,14 +143,27 @@ extension NSNotification.Name {
     static let OsirixRemoveROI = NSNotification.Name("OsirixRemoveROINotification")
     static let OsirixROIRemovedFromArray = NSNotification.Name("OsirixROIRemovedFromArrayNotification")
     static let OsirixDCMUpdateCurrentImage = NSNotification.Name("OsirixDCMUpdateCurrentImageNotification")
+    static let OsirixUpdateVolumeData = NSNotification.Name("OsirixUpdateVolumeDataNotification")
+}
+
+final class DicomStudy: NSObject {
+    let objectID = NSObject()
+    var studyInstanceUID: String? = "1.2.3"
 }
 
 final class DicomSeries: NSObject {
+    let objectID = NSObject()
+    var study: DicomStudy? = DicomStudy()
+    var seriesDICOMUID: String? = "1.2.3.4"
     var name: String? = "Perfusion: 4D"
 }
 
 final class DicomImage: NSObject {
+    let objectID = NSObject()
+    var instance = "1.2.3.4.5"
+    func sopInstanceUID() -> String! { instance }
     var date: Date?
+    var instanceNumber: NSNumber?
     var series: DicomSeries? = DicomSeries()
 }
 
@@ -146,14 +177,44 @@ final class ROI: NSObject {
 }
 
 final class DCMPix: NSObject {
+    var pwidth = 96, pheight = 80
+    var pixelSpacingX = 1.0, pixelSpacingY = 1.0
+    var originX = 0.0, originY = 0.0, originZ = 0.0
+    var isOriginDefined = true
+    var frameNo = 0
+    var horos_numberOfFrames: Int32 = 1
+    var stackMode: Int16 = 0, stack: Int16 = 1
+    var isRGB = false
+    var generated = false
+    var srcFile: String?
+    var frameofReferenceUID: String? = "1.2"
+    private let plane = NSMutableData(length: 96 * 80 * MemoryLayout<Float>.stride)!
+    var fImage: UnsafeMutablePointer<Float>? { plane.mutableBytes.assumingMemoryBound(to: Float.self) }
+    var signal: Float? {
+        didSet { fImage?.update(repeating: signal ?? .nan, count: pwidth * pheight) }
+    }
+    func thickSlabVRActivated() -> Bool { false }
+    func orientation(_ v: UnsafeMutablePointer<Float>!) {
+        for i in 0..<9 { v[i] = i % 4 == 0 ? 1 : 0 }
+    }
     var phase = 0
     var image: DicomImage? = DicomImage()
     var rescaleType: String! = "HU"
     var suvConverted = false
+    let calculatedUnit: String? = nil
     @objc dynamic var acquisitionTime: NSDate?
     nonisolated(unsafe) static var measurements = 0
 
     func imageObj() -> DicomImage? { image }
+
+    /// The files map no pixel to another value; test-mapped-values-in-every-measure.py has those that do.
+    enum Measured { case mapped(QuantitativeStatistics), pixels(ROIPixelStatistics) }
+    func measured(_ roi: ROI?) -> Measured {
+        var count = 0
+        let values = getROIValue(&count, roi, nil)
+        defer { free(values) }
+        return .pixels(ROIPixelStatistics(samples: ROIPixelSamples(values: values.map { UnsafePointer($0) }, count: count), deviation: true, higherMoments: false))
+    }
 
     /// The pixels inside the ROI, malloc'd for the caller to free: as many as
     /// its area, their mean the ROI's level, 5 below it the least and 7.5
@@ -161,7 +222,7 @@ final class DCMPix: NSObject {
     func getROIValue(_ numberOfValues: UnsafeMutablePointer<Int>?, _ roi: ROI?,
                      _ locations: UnsafeMutablePointer<UnsafeMutablePointer<Float>?>?) -> UnsafeMutablePointer<Float>! {
         DCMPix.measurements += 1
-        let value = (roi?.level ?? 0) + Float(phase) * 10
+        let value = signal ?? ((roi?.level ?? 0) + Float(phase) * 10)
         let count = Int(roi?.area ?? 0)
         numberOfValues?.pointee = count
         guard count >= 4, let values = malloc(count * MemoryLayout<Float>.size)?.assumingMemoryBound(to: Float.self) else {
@@ -172,12 +233,23 @@ final class DCMPix: NSObject {
         values[0] = value - 5
         values[1] = value + 7.5
         values[2] = value - 2.5
+        // In the first row, from where the noisy slice below has tissue.
+        if let locations, let points = malloc(2 * count * MemoryLayout<Float>.size)?.assumingMemoryBound(to: Float.self) {
+            for index in 0..<count {
+                points[2 * index] = Float(24 + index)
+                points[2 * index + 1] = 0
+            }
+            locations.pointee = points
+        }
         return values
     }
 }
 
 final class DCMView: NSView {
+    func setIndex(_ index: Int) { curImage = index }
+    func sendSyncMessage(_ code: Int) {}
     var curImage = 0
+    var flippedData = false
     weak var viewer: ViewerController?
 
     /// The image shown, of the viewer's current phase.
@@ -193,6 +265,7 @@ final class DCMView: NSView {
 class ViewerController: NSWindowController {
     let view = DCMView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
     var pixels: [[DCMPix]] = []
+    private lazy var lists = pixels.map { NSMutableArray(array: $0) }
     /// The ROIs of each image of each phase.
     var rois: [[[ROI]]] = []
     var closing = false
@@ -207,9 +280,11 @@ class ViewerController: NSWindowController {
         window.isReleasedWhenClosed = false
         window.title = title
         super.init(window: window)
+        let study = DicomStudy()
         for phase in 0..<phases {
             pixels.append((0..<2).map { _ in
                 let pix = DCMPix()
+                pix.image?.series?.study = study
                 pix.phase = phase
                 pix.image?.date = dated ? Date(timeIntervalSince1970: 1_000_000 + 2 * Double(phase)) : nil
                 return pix
@@ -223,8 +298,10 @@ class ViewerController: NSWindowController {
     required init?(coder: NSCoder) { nil }
 
     func maxMovieIndex() -> Int16 { Int16(pixels.count) }
+    func setMovieIndex(_ index: Int16) { horos_curMovieIndex = index }
+    func adjustSlider() {}
     func imageView() -> DCMView! { view }
-    func pixList(_ movie: Int) -> NSMutableArray! { movie < pixels.count ? NSMutableArray(array: pixels[movie]) : nil }
+    func pixList(_ movie: Int) -> NSMutableArray! { movie < lists.count ? lists[movie] : nil }
     func pixList() -> NSMutableArray! { pixList(0) }
     func fileList() -> NSMutableArray! { NSMutableArray(array: pixels[0].compactMap(\.image)) }
     func windowWillClose() -> Bool { closing }
@@ -247,6 +324,7 @@ class ViewerController: NSWindowController {
 }
 
 @MainActor enum HorosAlertPanel {
+    static let alternateResponse = 0
     static var begun: [(title: String?, message: String, window: NSWindow)] = []
 
     static func begin(withTitle title: String?, message: String, defaultButton: String?, alternateButton: String?,
@@ -255,14 +333,84 @@ class ViewerController: NSWindowController {
     }
 }
 
+/// Takes the place of the panel of AppKit, for the test to answer.
+@MainActor final class NSSavePanel {
+    static var last: NSSavePanel?
+    var url: URL?
+    var canSelectHiddenExtension = false
+    var allowedContentTypes: [UTType] = []
+    var nameFieldStringValue = ""
+    private var handler: ((NSApplication.ModalResponse) -> Void)?
+
+    func beginSheetModal(for window: NSWindow, completionHandler: @escaping (NSApplication.ModalResponse) -> Void) {
+        handler = completionHandler
+        Self.last = self
+    }
+    func answer(_ response: NSApplication.ModalResponse) {
+        let answered = handler
+        handler = nil
+        answered?(response)
+    }
+    func cancel(_ sender: Any?) { answer(.cancel) }
+}
+
 @MainActor enum ViewerROICSVExport {
     static func presentError(_ error: Error) {}
+}
+
+enum DicomFile {
+    static func acquisitionTiming(forFile path: String!) -> [AnyHashable: Any]! {
+        path == "no-acquisition-time" ? [:] : ["AcquisitionTime": path!]
+    }
+}
+
+struct IsiXDCMTKFile {
+    var frame: Int?
+    var dataset: Self { self }
+    static func file(atPath path: String) throws -> Self? {
+        path == "enhanced" ? Self() : nil
+    }
+    func item(at index: Int, ofSequence tag: UInt32) -> Self? {
+        if tag == 0x5200_9230 { return Self(frame: index) }
+        return tag == 0x0020_9111 && index == 0 ? self : nil
+    }
+    func stringArray(forTag tag: UInt32) -> Data? {
+        guard tag == 0x0018_9074, let frame else { return nil }
+        return String(format: "202612190900%02d", frame).data(using: .ascii)
+    }
+}
+
+@MainActor final class DCEMapExport {
+    enum Failure: Error { case write }
+    static var parameters: DCEParameters?
+    static var settings: DCEMapPlane.Settings?
+    static var scale: ClosedRange<Double>?
+    static var afterFirstSlice: (() -> Void)?
+    static var discarded = 0, committed = 0
+    /// The slices of the last series.
+    static var slices: [Int] = []
+
+    init(viewer: ViewerController, context: DCEContext, settings: DCEMapPlane.Settings, scale: ClosedRange<Double>) throws {
+        Self.parameters = settings.parameters
+        Self.settings = settings
+        Self.scale = scale
+        Self.slices = []
+    }
+    func append(rgb: [UInt8], slice: Int, viewer: ViewerController, context: DCEContext) throws {
+        Self.slices.append(slice)
+        if slice == 0 { Self.afterFirstSlice?() }
+    }
+    func commit(viewer: ViewerController, context: DCEContext, stillCurrent: @escaping @MainActor () -> Bool) async throws {
+        if stillCurrent() { Self.committed += 1 }
+    }
+    func discardStaging() { Self.discarded += 1 }
 }
 '''
 
 DRIVER = r'''
 import AppKit
 import IsiXROI
+import IsiXImaging
 
 var failed = false
 @MainActor func expect(_ condition: Bool, _ message: String) {
@@ -277,6 +425,22 @@ var failed = false
         && abs(Double(colour.blueComponent) - other.blue) < 0.01
 }
 func close(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 1e-6 }
+
+@MainActor func mapItem(_ view: NSView?, _ id: String) -> NSView? {
+    guard let view else { return nil }
+    if view.identifier?.rawValue == "DCEMap." + id { return view }
+    for child in view.subviews {
+        if let item = mapItem(child, id) { return item }
+    }
+    return nil
+}
+@MainActor func waitFor(_ ready: () -> Bool) {
+    let end = Date(timeIntervalSinceNow: 5)
+    while !ready() && Date() < end { turn(0.02) }
+}
+@MainActor func invoke(_ item: NSControl?) {
+    if let item { _ = item.sendAction(item.action, to: item.target) }
+}
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
@@ -599,6 +763,415 @@ if let chart, let window = chart.window {
            "the item does not open the chart again")
     ROIEnhancementChartPresenter.chart(of: undated)?.close()
 }
+
+// DCE keeps the conventional chart on incompatible grids and never attaches
+// a retained curve or its export to a same-size replacement study.
+let dce = ViewerController(phases: 7, dated: false, title: "DCE")
+dce.window?.orderFront(nil)
+let target = ROI(), background = ROI()
+target.name = "fast, left"
+background.name = "empty"
+background.area = 1
+for (t, value) in [100, 100, 180, 250, 214, 170, 155].enumerated() {
+    for image in dce.pixels[t] {
+        image.srcFile = String(format: "0900%02d", t * 7)
+        image.signal = Float(value)
+    }
+}
+dce.rois[0][0] = [target, background]
+let dceFilter = ROIEnhancementFilter()
+_ = dceFilter.prepareFilter(dce)
+expect(dceFilter.filterImage("ROI Enhancement") == 0, "DCE failed to open")
+if let chart = ROIEnhancementChartPresenter.chart(of: dce) {
+    let panel = chart.controls
+    func interval(_ text: String) {
+        panel.interval.stringValue = text
+        panel.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: panel.interval))
+    }
+    expect(panel.timeline.source == .acquisitionTime && panel.timeline.seconds?.last == 42, "DICOM timing was lost")
+    expect(panel.table.numberOfRows == 2 && panel.results.count == 2, "expected both ROIs in the DCE table")
+    let rows = String(decoding: panel.metricsFile() ?? Data(), as: UTF8.self)
+    expect(rows.contains("\"fast, left\",ROI mean,1,1...2,3,7,acquisitionTime") &&
+           rows.contains("washIn,11.428571,%/s") && rows.contains("timeToPeak,14.000000,s") &&
+           rows.contains("auc,280.000000,%·s") && rows.contains("washOut,38.000000,%") &&
+           rows.contains("subtraction,55.000000,HU") && rows.contains("peak,NA,"), "DCE CSV: \(rows)")
+    // Flipped, the viewer numbers its images from the other end, and so do the
+    // open chart and its CSV, with the Instance Number of the image of each phase.
+    expect(rows.contains(",Unit,Instance Number") && panel.slice.itemTitles == ["1", "2"], "the slices before the flip: \(rows)")
+    for (phase, images) in dce.pixels.enumerated() where phase != 2 { images[0].image?.instanceNumber = NSNumber(value: 10 * phase + 1) }
+    dce.view.flippedData = true
+    center.post(name: ShownSliceNumber.changed, object: nil)
+    let flipped = String(decoding: panel.metricsFile() ?? Data(), as: UTF8.self)
+    expect(panel.slice.itemTitles == ["2", "1"] && panel.selected.slice == 0, "the slices after the flip: \(panel.slice.itemTitles)")
+    expect(flipped.contains("\"fast, left\",ROI mean,2,1...2,3,7,acquisitionTime") && flipped.contains(",1|11||31|41|51|61"),
+           "DCE CSV of a flipped series: \(flipped)")
+    dce.view.flippedData = false
+    center.post(name: ShownSliceNumber.changed, object: nil)
+    expect(panel.slice.itemTitles == ["1", "2"], "the slices flipped back")
+    expect(chart.pngData()?.starts(with: [137, 80, 78, 71]) == true, "the chart PNG is unavailable")
+    dce.pixels[3][0].signal = .nan
+    center.post(name: .OsirixUpdateVolumeData, object: dce.pixList(3))
+    expect(!chart.exportButton.isEnabled && panel.metricsFile() == nil && chart.pngData() == nil,
+           "old values were exportable before the pixel edit was remeasured")
+    turn()
+    let broken = chart.chartView.content.series.first
+    expect(broken?.segments.map { $0.samples.count } == [3, 3],
+           "the chart connected measurements across a missing phase")
+    let unavailable = String(decoding: panel.metricsFile() ?? Data(), as: UTF8.self)
+    expect(panel.results.first?.values[.peak] == nil && !unavailable.contains("peak,150.000000,"),
+           "the DCE table or CSV kept a stale result after a missing phase")
+    dce.pixels[3][0].signal = 250
+    center.post(name: .OsirixUpdateVolumeData, object: dce.pixList(3))
+    turn()
+    expect(panel.results.first?.values[.peak] == 150, "restoring the phase failed to refresh the curve")
+    chart.openMaps()
+    let maps = app.windows.first { $0.windowController is DCEMaps }
+    let preview = mapItem(maps?.contentView, "preview") as? NSImageView
+    let rgb = mapItem(maps?.contentView, "dicom") as? NSButton
+    let png = mapItem(maps?.contentView, "png") as? NSButton
+    waitFor { rgb?.isEnabled == true }
+    expect(preview?.image != nil && png?.isEnabled == true, "initial map did not render")
+    let counter = mapItem(maps?.contentView, "slice") as? NSSlider
+    expect(counter?.accessibilityValueDescription() == "1 / 2", "the maps' counter: \(counter?.accessibilityValueDescription() ?? "-")")
+    dce.view.flippedData = true
+    center.post(name: ShownSliceNumber.changed, object: nil)
+    expect(counter?.accessibilityValueDescription() == "2 / 2" && preview?.image != nil, "the maps' counter of a flipped series")
+    dce.view.flippedData = false
+    center.post(name: ShownSliceNumber.changed, object: nil)
+    let previous = preview?.image, measured = chart.measurementCount
+    center.post(name: .OsirixUpdateVolumeData, object: still.pixList(0))
+    turn()
+    expect(preview?.image === previous && chart.measurementCount == measured, "another viewer invalidated this map")
+
+    // Invert the source between the two planes of the RGB batch. No ROI,
+    // selection, timing, geometry or source identity changes.
+    func invert() {
+        for phase in dce.pixels {
+            for image in phase { image.signal = -(image.signal ?? 0) }
+        }
+        center.post(name: .OsirixUpdateVolumeData, object: dce.pixList(0))
+    }
+    DCEMapExport.afterFirstSlice = {
+        invert()
+        expect(preview?.image == nil && png?.isEnabled == false && rgb?.isEnabled == false,
+               "a pixel edit left the old map or its exports available")
+    }
+    if let rgb { invoke(rgb) }
+    waitFor { DCEMapExport.discarded > 0 }
+    DCEMapExport.afterFirstSlice = nil
+    turn()
+    expect(DCEMapExport.parameters == panel.parameters, "the maps received different phases")
+    expect(DCEMapExport.discarded == 1 && DCEMapExport.committed == 0, "a changed source published a mixed RGB series")
+    let word = (mapItem(maps?.contentView, "status") as? NSTextField)?.stringValue ?? ""
+    expect(word.contains("Export interrupted: the source pixels changed."), "a pixel edit ended the export with: \(word)")
+    expect(chart.chartView.content.series.first?.samples[3].mean == -250 && panel.results.first?.values[.peak] == nil &&
+           preview?.image == nil && rgb?.isEnabled == false, "the inverted source retained the original peak")
+    invert()
+    waitFor { rgb?.isEnabled == true }
+    expect(panel.results.first?.values[.peak] == 150 && preview?.image != nil, "reverting did not restore the peak")
+    panel.early.selectItem(at: 1)
+    invoke(panel.early)
+    expect(panel.results.first?.values[.auc] == 1085, "new early phase did not update AUC")
+    panel.early.selectItem(at: 0)
+    invoke(panel.early)
+    panel.phase.selectItem(at: 4)
+    invoke(panel.phase)
+    expect(dce.horos_curMovieIndex == 4 && panel.results.count == 2, "changing phase from the chart lost the curves")
+    dce.pixels[3][0].signal = 300
+    center.post(name: .OsirixUpdateVolumeData, object: dce.pixList(3))
+    turn()
+    expect(panel.results.first?.values[.peak] == 200, "a retained curve ignored the edited phase")
+    dce.pixels[3][0].signal = 250
+    center.post(name: .OsirixUpdateVolumeData, object: dce.pixList(3))
+    turn()
+    dce.rois[0][0].removeLast()
+    center.post(name: .OsirixROIRemovedFromArray, object: nil)
+    turn()
+    expect(panel.results.count == 1, "the retained curve kept a deleted ROI")
+    dce.rois[0][0].append(background)
+    center.post(name: .OsirixAddROI, object: dce.view, userInfo: ["ROI": background])
+    turn()
+    expect(panel.results.count == 2, "the chart ignored another ROI on the retained phase")
+    interval("3,5")
+    waitFor { rgb?.isEnabled == true }
+    if let rgb { invoke(rgb) }
+    waitFor { DCEMapExport.committed == 1 }
+    expect(chart.chartView.content.series.first?.samples.last?.time == 21 &&
+           panel.results.first?.values[.auc] == 140 && DCEMapExport.parameters?.seconds?.last == 21 && DCEMapExport.committed == 1,
+           "manual time did not update the retained chart and maps")
+    interval("")
+    expect(panel.results.first?.values[.auc] == 280, "automatic time was not restored")
+    panel.slice.selectItem(at: 1)
+    invoke(panel.slice)
+    expect(dce.view.curImage == 1 && panel.results.isEmpty && panel.maps.isEnabled, "slice sync or whole-series maps")
+    panel.sync.performClick(nil)
+    panel.slice.selectItem(at: 0)
+    invoke(panel.slice)
+    expect(dce.view.curImage == 1 && panel.results.count == 2, "sync off still moved the viewer")
+    dce.view.curImage = 0
+    dce.horos_curMovieIndex = 0
+    panel.sync.performClick(nil)
+    expect(panel.selected.phase == 0 && panel.selected.slice == 0, "sync on did not catch up")
+    dce.pixels[4][1] = DCMPix()
+    dce.pixList(4)[1] = dce.pixels[4][1]
+    dce.pixels[4][1].image?.series?.study = dce.pixels[0][0].image?.series?.study
+    expect(!chart.context.isCurrent(in: dce), "same-sized replacement not detected")
+    turn(0.65)
+    expect(ROIEnhancementChartPresenter.chart(of: dce) == nil && maps?.isVisible == false,
+           "same-sized replacement kept a chart or map")
+    dce.pixels[4][1].isRGB = true
+    _ = dceFilter.filterImage("ROI Enhancement")
+    let conventional = ROIEnhancementChartPresenter.chart(of: dce)
+    expect(conventional?.context.failure?.problem == .rgb && conventional?.controls.maps.isEnabled == false &&
+           conventional?.exportButton.isEnabled == true, "late RGB should block DCE and preserve conventional curves")
+    conventional?.close()
+    dce.pixels[4][1].isRGB = false
+    dce.pixels[3][0].isOriginDefined = false
+    expect(DCEContext(viewer: dce).failure?.problem == .position, "absent patient position accepted as a zero origin")
+    dce.pixels[3][0].isOriginDefined = true
+    let planeContext = DCEContext(viewer: dce)
+    let last = dce.pixels[6][1]
+    let oldPath = last.srcFile, oldImage = last.image, oldStudy = last.image?.series?.study
+    last.frameNo += 1
+    expect(!planeContext.isCurrent(in: dce), "an in-place frame change kept the previous clock")
+    last.frameNo -= 1
+    last.srcFile = "replaced"
+    expect(!planeContext.isCurrent(in: dce), "an in-place path change kept the previous clock")
+    last.srcFile = oldPath
+    last.image?.instance = "1.2.3.4.7"
+    expect(!planeContext.isCurrent(in: dce), "a different instance was accepted")
+    last.image?.instance = "1.2.3.4.5"
+    last.image = DicomImage()
+    last.image?.series = oldImage?.series
+    expect(!planeContext.isCurrent(in: dce), "a replaced image with the same UID was accepted")
+    last.image = oldImage
+    last.image?.series?.study = DicomStudy()
+    expect(!planeContext.isCurrent(in: dce) && DCEContext(viewer: dce).failure?.problem == .identity,
+           "distinct study records sharing a UID were accepted as a single patient")
+    last.image?.series?.study = oldStudy
+    expect(planeContext.isCurrent(in: dce), "a restored measurement source remained invalid")
+    dce.pixels[5][0].originX += 3
+    expect(!planeContext.isCurrent(in: dce), "in-place change to the measurement plane was undetected")
+    dce.pixels[5][0].originX -= 3
+    expect(planeContext.isCurrent(in: dce), "restoring a plane with the same identity was rejected")
+    dce.pixels[5][0].stackMode = 2
+    dce.pixels[5][0].stack = 3
+    expect(!planeContext.isCurrent(in: dce) && DCEContext(viewer: dce).failure?.problem == .slab,
+           "a projected slab cannot be measured alongside a per-voxel map")
+    dce.pixels[5][0].stackMode = 0
+    for (index, stack) in dce.pixels.enumerated() {
+        stack[1].srcFile = "enhanced"
+        stack[1].frameNo = 2 + index * 4
+    }
+    let enhanced = DCEContext(viewer: dce)
+    expect(enhanced.timeline.source == .frameAcquisitionDateTime &&
+           enhanced.timeline.seconds == [0,4,8,12,16,20,24], "frame-level DICOM times were ignored")
+    dce.view.curImage = 0
+    dce.horos_curMovieIndex = 0
+    let raw = dce.roiEnhancementProcessCurrentSeries()
+    let phases = ((raw["curves"] as? [NSDictionary])?.first?["samples"] as? [NSDictionary])?.compactMap {
+        ($0["timeSeconds"] as? NSNumber)?.doubleValue
+    }
+    expect(phases == enhanced.timeline.seconds, "the viewer selector used the current slice instead of the chart clock: \(phases ?? [])")
+    for (index, stack) in dce.pixels.enumerated() {
+        for pix in stack {
+            pix.srcFile = "no-acquisition-time"
+            pix.image?.date = Date(timeIntervalSince1970: Double(7 * index))
+            pix.acquisitionTime = NSDate(timeIntervalSince1970: Double(7 * index))
+        }
+    }
+    _ = dceFilter.filterImage("ROI Enhancement")
+    if let undated = ROIEnhancementChartPresenter.chart(of: dce) {
+        let p = undated.controls
+        expect(p.timeline.source == .index && p.results.first?.values[.timeToPeak] == nil &&
+               undated.chartView.content.series.first?.samples.last?.time == 7,
+               "the archive dates were mistaken for acquisition times")
+        p.interval.stringValue = "3.5"
+        p.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+        expect(p.timeline.source == .manual && p.results.first?.values[.timeToPeak] == 7 &&
+               undated.chartView.content.series.first?.samples.last?.time == 21,
+               "the manual interval did not calibrate the untimed series")
+        p.interval.stringValue = ""
+        p.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+        expect(p.timeline.source == .index && p.results.first?.values[.auc] == nil,
+               "removing an override retained a physical time scale")
+        undated.close()
+    } else { expect(false, "the undated DCE series was refused") }
+} else {
+    expect(false, "the DCE chart is missing")
+}
+dce.window?.close()
+
+// A slice with noise in the air around the tissue, and one that is all tissue.
+// The first sets the minimum baseline; the second would estimate none.
+let noisy = ViewerController(phases: 7, dated: false, title: "Noisy")
+noisy.window?.orderFront(nil)
+let part = ROI()
+noisy.rois[0][0] = [part]
+var state: UInt64 = 20261223
+@MainActor func noise() -> Float {
+    // Rayleigh, as the magnitude of an image without signal, for a deviation of 3.
+    state = state &* 6364136223846793005 &+ 1442695040888963407
+    return Float(3 * (-2 * log(1 - Double(state >> 11) / 9007199254740992)).squareRoot()).rounded()
+}
+for (t, value) in [100, 100, 118, 140, 140, 138, 136].enumerated() {
+    for (z, image) in noisy.pixels[t].enumerated() {
+        image.srcFile = String(format: "0900%02d", t * 7)
+        for i in 0..<image.pwidth * image.pheight {
+            image.fImage?[i] = z == 1 || (24..<72).contains(i % image.pwidth) ? 3 * Float(value) : noise()
+        }
+    }
+}
+let noisyFilter = ROIEnhancementFilter()
+_ = noisyFilter.prepareFilter(noisy)
+expect(noisyFilter.filterImage("ROI Enhancement") == 0, "the noisy series failed to open")
+if let chart = ROIEnhancementChartPresenter.chart(of: noisy) {
+    chart.openMaps()
+    let maps = app.windows.first { $0.windowController is DCEMaps && $0.isVisible }
+    let rgb = mapItem(maps?.contentView, "dicom") as? NSButton
+    let cutoff = mapItem(maps?.contentView, "cutoff") as? NSTextField
+    let high = mapItem(maps?.contentView, "high") as? NSTextField
+    let slices = mapItem(maps?.contentView, "slice") as? NSSlider
+    let metric = mapItem(maps?.contentView, "metric") as? NSPopUpButton
+    waitFor { rgb?.isEnabled == true }
+    let opening = cutoff?.stringValue ?? ""
+    let estimate = ImageValueInput.decimal(opening) ?? 0
+    expect((12...300).contains(estimate) && high?.stringValue == "40", "opened with a minimum baseline of \(opening) and a scale to \(high?.stringValue ?? "")")
+    func show(slice: Int) {
+        slices?.integerValue = slice
+        invoke(slices)
+        waitFor { rgb?.isEnabled == true }
+    }
+    func type(_ text: String) {
+        cutoff?.stringValue = text
+        (maps?.windowController as? DCEMaps)?.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: cutoff))
+        waitFor { rgb?.isEnabled == true }
+    }
+    show(slice: 1)
+    metric?.selectItem(at: 0)
+    invoke(metric)
+    waitFor { rgb?.isEnabled == true }
+    expect(cutoff?.stringValue == opening, "another slice or metric changed the minimum baseline to \(cutoff?.stringValue ?? "")")
+    metric?.selectItem(at: 1)
+    invoke(metric)
+    show(slice: 0)
+    type("0")
+    expect((ImageValueInput.decimal(high?.stringValue ?? "") ?? 0) > 400, "zero typed by the user was not taken: \(high?.stringValue ?? "")")
+    show(slice: 1)
+    show(slice: 0)
+    expect(cutoff?.stringValue == "0", "the zero typed by the user became \(cutoff?.stringValue ?? "")")
+    type(opening)
+    let published = DCEMapExport.committed
+    invoke(rgb)
+    waitFor { DCEMapExport.committed > published }
+    expect(DCEMapExport.settings?.minimumBaseline == estimate && DCEMapExport.scale == 0...40,
+           "the RGB series left the threshold or the scale shown: \(String(describing: DCEMapExport.settings)) \(String(describing: DCEMapExport.scale))")
+
+    // An export goes on while the viewer shows another slice.
+    let png = mapItem(maps?.contentView, "png") as? NSButton
+    let restrict = mapItem(maps?.contentView, "region") as? NSButton
+    func said() -> String { (mapItem(maps?.contentView, "status") as? NSTextField)?.stringValue ?? "" }
+    /// What the chart does once the viewer has moved.
+    func follow() { DCEMaps.update(viewer: noisy, context: chart.context, parameters: chart.controls.parameters) }
+    /// Exports the series with `change` between its two planes, and waits for the map that follows.
+    func export(_ change: @escaping () -> Void) -> Bool {
+        waitFor { rgb?.isEnabled == true }
+        let published = DCEMapExport.committed, ended = DCEMapExport.discarded
+        DCEMapExport.afterFirstSlice = change
+        invoke(rgb)
+        waitFor { DCEMapExport.discarded > ended }
+        DCEMapExport.afterFirstSlice = nil
+        waitFor { rgb?.isEnabled == true }
+        return DCEMapExport.committed > published
+    }
+    waitFor { rgb?.isEnabled == true }
+    let scrolled = export { noisy.view.curImage = 1; follow() }
+    expect(scrolled && DCEMapExport.slices == [0, 1], "scrolling the viewer lost the RGB series: \(DCEMapExport.slices) \(said())")
+    expect(said().contains("RGB series added"), "the series was added without a word: \(said())")
+    expect(slices?.integerValue == 1 && slices?.accessibilityValueDescription() == "2 / 2", "the maps did not follow the viewer after the export")
+    show(slice: 0)
+    expect(export { slices?.integerValue = 1; invoke(slices) } && slices?.accessibilityValueDescription() == "2 / 2" && noisy.view.curImage == 1,
+           "the slider of the maps lost the RGB series: \(said())")
+    show(slice: 0)
+    expect(!export { metric?.selectItem(at: 0); invoke(metric) } && said().contains("Export interrupted: the map settings"),
+           "another metric ended the export with: \(said())")
+    metric?.selectItem(at: 1)
+    invoke(metric)
+    let cancelled = export { invoke(mapItem(maps?.contentView, "cancel") as? NSButton) }
+    expect(!cancelled && said().isEmpty, "Cancel ended the export with: \(said())")
+
+    // A mask belongs to the slice and the phase it was drawn on.
+    restrict?.state = .on
+    invoke(restrict)
+    noisy.rois[0][1] = [ROI()]
+    expect(export { noisy.view.curImage = 1; follow() }, "scrolling away from the ROI of the mask lost the RGB series: \(said())")
+    show(slice: 0)
+    expect(!export { part.area = 20; follow() } && said().contains("Export interrupted: the ROIs"), "another mask ended the export with: \(said())")
+    restrict?.state = .off
+    invoke(restrict)
+    waitFor { rgb?.isEnabled == true }
+
+    // The PNG is the map of the slice whose number its name has.
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+    defer { try? FileManager.default.removeItem(at: file) }
+    func save(_ change: () -> Void) -> Bool {
+        try? FileManager.default.removeItem(at: file)
+        invoke(png)
+        change()
+        NSSavePanel.last?.url = file
+        NSSavePanel.last?.answer(.OK)
+        return FileManager.default.fileExists(atPath: file.path)
+    }
+    expect(save { noisy.view.curImage = 1; follow() } && NSSavePanel.last?.nameFieldStringValue == "DCE-peak-1.png",
+           "the PNG was not written after another slice: \(said())")
+    let corner = (try? Data(contentsOf: file)).flatMap { NSBitmapImageRep(data: $0) }?.colorAt(x: 0, y: 40)
+    expect((corner?.redComponent ?? 1) + (corner?.greenComponent ?? 1) + (corner?.blueComponent ?? 1) == 0, "the PNG has another slice, without air")
+    show(slice: 0)
+    expect(!save { center.post(name: .OsirixUpdateVolumeData, object: noisy.pixList(2)) } && said().contains("Export interrupted: the source pixels"),
+           "a pixel edit refused the PNG with: \(said())")
+    waitFor { rgb?.isEnabled == true }
+    expect(said() == "Export interrupted: the source pixels changed.", "the next map erased the reason: \(said())")
+
+    // Another series closes the maps: the viewer says what was lost.
+    let told = HorosAlertPanel.begun.count
+    let replaced = export {
+        noisy.pixels[4][1].frameNo += 1
+        follow()
+    }
+    expect(!replaced && maps?.isVisible == false && HorosAlertPanel.begun.count == told + 1 && HorosAlertPanel.begun.last?.window === noisy.window &&
+           HorosAlertPanel.begun.last?.message.contains("Export interrupted: the series changed") == true,
+           "another series ended the export with: \(HorosAlertPanel.begun.dropFirst(told))")
+    chart.close()
+} else { expect(false, "the noisy series has no chart") }
+
+/// Opens the maps of the noisy series again, ends an export with `change`, and
+/// counts the sheets that the viewer was given.
+@MainActor func sheets(after change: @escaping () -> Void) -> Int? {
+    guard noisyFilter.filterImage("ROI Enhancement") == 0, let chart = ROIEnhancementChartPresenter.chart(of: noisy) else { return nil }
+    chart.openMaps()
+    guard let maps = app.windows.first(where: { $0.windowController is DCEMaps && $0.isVisible }),
+          let rgb = mapItem(maps.contentView, "dicom") as? NSButton else { return nil }
+    waitFor { rgb.isEnabled }
+    let told = HorosAlertPanel.begun.count, published = DCEMapExport.committed, ended = DCEMapExport.discarded
+    DCEMapExport.afterFirstSlice = change
+    invoke(rgb)
+    waitFor { DCEMapExport.discarded > ended && !maps.isVisible }
+    DCEMapExport.afterFirstSlice = nil
+    guard DCEMapExport.discarded > ended, DCEMapExport.committed == published, !maps.isVisible else { return nil }
+    return HorosAlertPanel.begun.count - told
+}
+// Turning the volume announces new pixels, and the planes are others too.
+let turned = sheets {
+    noisy.pixels[4][1].frameNo += 1
+    center.post(name: .OsirixUpdateVolumeData, object: noisy.pixList(4))
+}
+expect(turned == 1, "new pixels on other planes closed the maps with \(String(describing: turned)) sheets")
+// The chart, which hears of it first, closes the maps of a viewer that closes.
+let left = sheets {
+    noisy.closing = true
+    noisy.window?.close()
+}
+expect(left == 0, "a closing viewer was given \(String(describing: left)) sheets")
 
 // What is not a viewer of the application goes on through the selector.
 final class Outsider: NSObject, ROIEnhancementViewerProcessing {

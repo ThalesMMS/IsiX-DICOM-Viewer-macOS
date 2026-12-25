@@ -44,7 +44,11 @@ another viewer hands back; a pan moves the others as many millimetres; the
 zoom going on gives the former alignment, the locked one between studies, and
 keeping it again moves nothing.
 
-    python3 tests/test-viewer-navigation-equivalence.py [--reference REV] [--current REV] [--dump DIR]
+So does the lock between studies when the viewers change plane: the offset
+taken on axial slices is not applied to coronal ones, whose viewers show the
+open lock until they are locked there, and is back on the axial ones.
+
+    python3 tests/test-viewer-navigation-equivalence.py [--scenario NAME] [--reference REV] [--current REV] [--dump DIR]
 """
 import argparse
 import difflib
@@ -68,12 +72,33 @@ SCENARIOS = ['sync', 'resync', 'navigation', '4d', 'study', 'registration']
 # Run on the Swift alone: rules of the zoom kept to each viewer, where the
 # Objective-C differs on purpose.
 KEPT_ZOOM_SCENARIOS = ['zoomkept', 'zoomkept-locked']
+# The same for the planes the lock between studies holds in, once the process's
+# ViewerSyncState keeps them.
+LOCK_PLANE_SCENARIOS = ['lock-planes']
 # A revert differs from the Objective-C on purpose: it tells of the volume of
 # every time of the series, where the reference told of the current one, and
 # says that the volume was read from its files, for the 3D windows to forget
 # the copies they kept of it. Of each run of such records the one the reference
 # has at that place is compared, without the mark.
 READ_FROM_FILES = ' HorosVolumeReadFromFiles=0x0p+0'
+
+
+# The "Browse" player tells the synchronized viewers how far each image moved
+# it, which those that follow by relative index move by; the reference told them
+# 0, and they stayed. A message with exactly that move is compared as the 0.
+def moves_as_the_reference_sent(records):
+    told, shown, moved = [], {}, {}
+    for line in records:
+        index = re.fullmatch(r'(.+) setIndex (-?\d+)', line)
+        message = re.fullmatch(r'(.+) sendSyncMessage (-?\d+)', line)
+        if index:
+            view, image = index[1], int(index[2])
+            moved[view] = image - shown.get(view, image)
+            shown[view] = image
+        elif message and int(message[2]) == moved.pop(message[1], 0):
+            line = message[1] + ' sendSyncMessage 0'
+        told.append(line)
+    return told
 
 
 def as_the_reference_told(expected, got):
@@ -93,6 +118,21 @@ def as_the_reference_told(expected, got):
             told.append(line)
     close()
     return told
+
+
+def points_put_to_use(records):
+    """The reference handed the points to the registration before it looked at
+    their names, and then refused them: those of a refused one are left out."""
+    kept, points = [], []
+    for line in records:
+        if line.startswith('horn '):
+            points.append(line)
+            continue
+        if not line.startswith('critical alert: '):
+            kept += points
+        points = []
+        kept.append(line)
+    return kept + points
 
 
 # The window arranger the study navigation asks for a tiling put off: over the
@@ -149,6 +189,27 @@ extension ViewerController {
     @MainActor var sessionGraph: HarnessSessionGraph { HarnessSessionGraph() }
 }
 '''
+# The viewers register without a scale, where the Objective-C had one, and ask
+# first. The fit's arithmetic is PointSetRegistrationTests': here both sides give
+# their points to the same stand-in, and the question is answered yes.
+RIGID = 'PointSetRegistration.rigid(model: modelPoints, sensor: sensorPoints)'
+RIGID_STAND_IN = r'''
+extension ViewerRegistrationSession {
+    func agreesToRegister(_ moving: ViewerController) -> Bool { true }
+
+    static func recorded(_ model: [SIMD3<Double>], _ sensor: [SIMD3<Double>]) -> [Double]? {
+        let horn = HornRegistration()
+        for (m, s) in zip(model, sensor) {
+            horn.addModelPointX(m.x, y: m.y, z: m.z)
+            horn.addSensorPointX(s.x, y: s.y, z: s.z)
+        }
+        var given = [Double](repeating: .nan, count: 16)
+        horn.computeVTK(&given)
+        return [given[0], given[1], given[2], given[9], given[3], given[4], given[5], given[10],
+                given[6], given[7], given[8], given[11], 0, 0, 0, 1]
+    }
+}
+'''
 
 
 # The cine (CinePlayback.swift) and the study opening (ViewerStudyOpening.swift)
@@ -171,6 +232,21 @@ enum GantryTiltPolicy {
     @MainActor static func correctedDegrees(of viewer: ViewerController?) -> NSNumber? { nil }
 }
 
+/// The ROIs that go with the slices of a corrected series: none here.
+/// The positions typed for a stack, forgotten once it is read again: test-voi-lut-asks-before-rereading.py.
+@MainActor struct ViewerStackArrangement {
+    let viewer: ViewerController
+    func forgetManualPositions() {}
+}
+/// No order was chosen with Sort By: test-dicom-tag-sorting.py.
+extension ViewerController {
+    func computeIntervalInOrderShown() { computeInterval() }
+}
+@MainActor struct GantryTiltROIs {
+    init(of viewer: ViewerController) {}
+    func follow() {}
+}
+
 extension VRController {
     static let horosReadFromFilesKey = "HorosVolumeReadFromFiles"
 }
@@ -187,6 +263,26 @@ class Window3DController: NSWindowController {
 
 extension ViewerController {
     @MainActor static func correctGangtryTilt(_ viewer: ViewerController) {}
+    // These navigation scenarios use series without XA subtraction.
+    var horos_enableSubtraction: Bool { false }
+    var maskSubtraction: HarnessSubtraction { HarnessSubtraction() }
+    // No 3D window uses the series of these viewers.
+    var horosSeriesLoad: HarnessSeriesLoad { HarnessSeriesLoad() }
+}
+
+struct HarnessSeriesLoad {
+    var acceptsAnotherSeries: Bool { true }
+    func tellSeriesStays() { preconditionFailure("unexpected refusal of another series") }
+}
+
+// The Masks panel, which hears of the phase shown, is not open here.
+struct ViewerMaskLayers {
+    static func existing(for viewer: ViewerController) -> Self? { nil }
+    var phaseHandler: (() -> Void)? { nil }
+}
+
+struct HarnessSubtraction {
+    func prepareMovieFrame() { preconditionFailure("unexpected subtraction in an ordinary movie") }
 }
 
 typealias ProcessGraph = HarnessSessionProcessGraph
@@ -212,6 +308,9 @@ extension DCMView {
 }
 
 extension DCMPix {
+    // Navigation fixtures have no decoded pixel buffers.
+    func borrowPixelsIfContained(in volume: NSData?) {}
+
     // The same NSData object, as the app's NSData property hands it.
     var transferTable: NSData? {
         get { value(forKey: "transferFunction") as? NSData }
@@ -256,6 +355,19 @@ import AppKit
 import IsiXImaging
 import IsiXPreferences
 
+// No application menu or anatomical registration session in these scenarios.
+extension NSMenu {
+    func horosItem(sending action: Selector) -> (item: NSMenuItem, menu: NSMenu)? { nil }
+}
+
+extension DCMView {
+    @objc func syncronize(_ sender: Any?) { preconditionFailure("unexpected menu action") }
+}
+
+enum ViewerAnatomicalSync {
+    static func toggle(_ viewer: ViewerController) { preconditionFailure("unexpected CT registration") }
+}
+
 @MainActor final class ViewerSyncState {
     static let harness = ViewerSyncState()
     private var lockPans: [ObjectIdentifier: CGPoint] = [:]
@@ -272,12 +384,22 @@ ZOOMPAN    var seriesLocked: Bool {
     weak var draggedViewer: ViewerController?
 }
 
+/// The framing of the two series of a fusion: tests/test-fused-framing-follows.py.
+@MainActor enum ViewerFusedPair {
+    static func frame(with viewer: ViewerController, fresh: Bool, baseLeads: Bool = false, leads: Bool = false, takesShown: Bool = false,
+                      before: SettingsPropagation.ZoomPan? = nil) {}
+}
+
 final class ViewerRegistry: Sendable {
+    @MainActor var aliveViewers: [ViewerController] { displayedViewers }
     @MainActor var displayedViewers: [ViewerController] { (ViewerController.getDisplayed2DViewers() as? [ViewerController]) ?? [] }
 }
 
 /// The files of the stand-ins are not database images.
 final class DicomImage: NSObject {
+    struct Series { let study: Study? }
+    struct Study { let patientUID: String?, patientID: String? }
+    let series: Series? = nil
     func completePath() -> String! { nil }
 }
 
@@ -314,14 +436,42 @@ ZOOM_PAN_STAND_IN = '''    private var zoomPans: [ObjectIdentifier: SettingsProp
 '''
 
 
+def lock_state(text):
+    """The tree's ViewerSyncState, with the harness's flag told of the series lock, and what it reads of a slice."""
+    observer = 'didSet { if !seriesLocked { locks.removeAllObjects() } }'
+    assert text.count(observer) == 1 and text.count('    nonisolated init() {}\n') == 1, 'ViewerSyncState changed'
+    text = text.replace(observer, 'didSet { ViewerController.horos_setSYNCSERIES(seriesLocked); if !seriesLocked { locks.removeAllObjects() } }')
+    return text.replace('    nonisolated init() {}\n', '    nonisolated init() {}\n    static let harness = ViewerSyncState()\n') + '''
+func horosPlaneNormal(_ pix: DCMPix?) -> SIMD3<Float> {
+    var vectors = [Float](repeating: 0, count: 9)
+    pix?.orientation(&vectors)
+    return SIMD3(vectors[6], vectors[7], vectors[8])
+}
+
+/// No viewer here shows a mask series, nor images whose values were changed.
+struct HarnessImageViews { var isMask: Bool { false } }
+enum ViewerImageViews { static func hasOtherValues(_ viewer: ViewerController) -> Bool { false } }
+
+extension ViewerController {
+    var imageViewsState: HarnessImageViews { HarnessImageViews() }
+    @objc func harnessFollowSeriesLockPlane() { settingsPropagator.followSeriesLockPlane() }
+    @objc func harnessMoveLockTo(_ tile: DCMView) { ViewerSyncState.harness.moveLock(from: imageView(), to: tile) }
+}
+'''
+
+
 def registration_session(text):
     """The point-based part of ViewerRegistrationSession, closed as a type of its own."""
     start = text.index('@MainActor struct ViewerRegistrationSession {')
     end = text.index(SESSION_END, start)
-    return 'import AppKit\nimport IsiXImaging\n\n' + text[start:end].rstrip() + '\n}\n' + SESSION_STAND_IN
+    part, stand_in = text[start:end].rstrip(), SESSION_STAND_IN
+    if RIGID in part:
+        part, stand_in = part.replace(RIGID, 'Self.recorded(modelPoints, sensorPoints)'), stand_in + RIGID_STAND_IN
+    return 'import AppKit\nimport IsiXImaging\n\n' + part + '\n}\n' + stand_in
 
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument('--scenario', choices=SCENARIOS, help='compare only one navigation scenario with the reference')
 parser.add_argument('--reference')
 parser.add_argument('--current')
 parser.add_argument('--dump', type=Path, help='write the records of both programs to this folder')
@@ -399,6 +549,8 @@ FOUNDATION_EXPORT NSInteger HorosRunCriticalAlertPanel(NSString * _Nullable titl
 @property double sliceLocation;
 // Never set here: without a frame of reference the Sync button follows the studies alone.
 @property (copy) NSString *frameofReferenceUID;
+// Never set here: no scenario has two MR series, whose window goes on only between comparable signals.
+@property (copy) NSString *repetitiontime, *echotime, *imageType;
 @property(nonatomic, setter=setRGB:) BOOL isRGB;
 @property BOOL SUVConverted;
 @property(nonatomic, retain) NSData *transferFunction;
@@ -433,6 +585,8 @@ FOUNDATION_EXPORT NSInteger HorosRunCriticalAlertPanel(NSString * _Nullable titl
 @property(nonatomic) float syncRelativeDiff;
 @property long syncSeriesIndex;
 @property(nonatomic) float scaleValue, rotation;
+// The density of its screen: not drawn, and in no window, every view here has the same.
+@property(nonatomic) float horos_previousScalingFactor;
 @property(nonatomic) NSPoint origin;
 @property(readonly) double pixelSpacing, pixelSpacingX, pixelSpacingY;
 @property NSInteger rows, columns;
@@ -543,6 +697,7 @@ NS_SWIFT_NAME(FourDSeriesGuard)
 @interface LoadingStateProbe : NSObject
 @property BOOL browseAheadOfLoad;
 @property BOOL movieAheadOfLoad;
+@property BOOL seriesDelivered;
 @end
 
 NS_SWIFT_UI_ACTOR
@@ -630,7 +785,7 @@ NS_SWIFT_UI_ACTOR
 @property(assign) long horos_speedometer;
 @property(assign) float horos_direction;
 @property(retain, nullable) NSThread* horos_loadingThread NS_SWIFT_NONISOLATED;
-@property(readonly) LoadingStateProbe* loadingState;
+@property(readonly) LoadingStateProbe* loadingState NS_SWIFT_NONISOLATED;
 @property(assign) BOOL horos_windowWillClose;
 @property(assign) BOOL horos_requestLoadingCancel;
 @property(assign) BOOL horos_checkEverythingLoadedFlag;
@@ -789,7 +944,7 @@ NSInteger HorosRunCriticalAlertPanel(NSString *title, NSString *format, NSString
 
 @implementation DCMView
 - (id) windowController { return nil; }
-@synthesize flippedData, syncRelativeDiff, syncSeriesIndex, scaleValue, rotation, origin, rows, columns;
+@synthesize flippedData, syncRelativeDiff, syncSeriesIndex, scaleValue, rotation, origin, rows, columns, horos_previousScalingFactor;
 - (NSMutableArray*) dcmPixList { return pixListValue; }
 - (NSInteger) curImage { return curImageValue; }
 - (DCMPix*) curDCM { return curImageValue >= 0 && curImageValue < (NSInteger)pixListValue.count ? [pixListValue objectAtIndex: curImageValue] : nil; }
@@ -897,7 +1052,7 @@ NSInteger HorosRunCriticalAlertPanel(NSString *title, NSString *format, NSString
 - (id) initWithViewer: (ViewerController *) viewer { if ((self = [super init])) Record([@"itk viewer " stringByAppendingString: Name(viewer)]); return self; }
 - (ViewerController*) computeAffineTransformWithParameters: (double*) p resampleOnViewer:(ViewerController*) v {
     NSMutableString *line = [NSMutableString stringWithFormat: @"itk transform on %@:", Name(v)];
-    for (int i = 0; i < 16; i++) [line appendFormat: @" %a", p[i]];
+    for (int i = 0; i < 12; i++) [line appendFormat: @" %a", p[i]];
     Record(line); return nil;
 }
 - (ViewerController*) computeAffineTransformWithParameters: (double*) p resampleOnViewer:(ViewerController*) v rescale: (BOOL) rescale {
@@ -1245,6 +1400,9 @@ static void syncScenario(void) {
     State(a);
     [b notificationSyncSeries: [NSNotification notificationWithName: OsirixSyncSeriesNotification object: a userInfo: @{@"sliceLocation": @2.75f}]];
     State(b);
+    // The viewer whose button it is hears of the lock too.
+    [a notificationSyncSeries: [NSNotification notificationWithName: OsirixSyncSeriesNotification object: a userInfo: @{@"sliceLocation": @2.75f}]];
+    State(a);
     [a SyncSeries: nil];
     [b notificationSyncSeries: [NSNotification notificationWithName: OsirixSyncSeriesNotification object: a userInfo: @{@"sliceLocation": @2.75f}]];
     State(b);
@@ -1427,6 +1585,95 @@ static void zoomKeptLocked(void) {
          [NSString stringWithFormat: @"C scale %g image pan %g %g, expected %g image pan %g %g", c->imageView.scaleValue,
           pc.x, pc.y, ScaleFor(a, c), expected.x, expected.y]);
     ZoomKeptAgain(a, c, @"locked");
+}
+
+// The plane the viewer shows, its first slice at `location`, as a change of series leaves it.
+static void ShowPlane(ViewerController *v, const float *vectors, double location) {
+    for (NSUInteger i = 0; i < v->pixList[0].count; i++) {
+        DCMPix *pix = v->pixList[0][i];
+        for (int k = 0; k < 9; k++) pix->vectors[k] = vectors[k];
+        pix.sliceLocation = location + i;
+    }
+    [v performSelector: NSSelectorFromString(@"harnessFollowSeriesLockPlane")];
+}
+
+static BOOL IsLocked(ViewerController *v) {
+    NSImage *locked = [NSImage toolbarImageNamed: @"SyncLock.pdf"], *shown = nil;
+    for (NSToolbarItem *item in v->toolbar.items) if ([item.itemIdentifier isEqualToString: @"Sync.pdf"]) shown = item.image;
+    BOOL closed = [Name(shown) isEqualToString: Name(locked)];
+    return v->imageView.syncSeriesIndex != -1 && closed;
+}
+
+static BOOL IsOpen(ViewerController *v) {
+    NSImage *open = [NSImage toolbarImageNamed: @"Sync.pdf"], *shown = nil;
+    for (NSToolbarItem *item in v->toolbar.items) if ([item.itemIdentifier isEqualToString: @"Sync.pdf"]) shown = item.image;
+    return v->imageView.syncSeriesIndex == -1 && [Name(shown) isEqualToString: Name(open)];
+}
+
+static void lockPlanes(void) {
+    static const float coronal[9] = {1, 0, 0, 0, 0, -1, 0, 1, 0}, sagittal[9] = {0, 1, 0, 0, 0, -1, -1, 0, 0};
+    ViewerController *a = Viewer(@"PA", @"1.2.1", @"CT", 1, 6, axial, 0, 0.7);
+    ViewerController *c = Viewer(@"PC", @"1.2.9", @"CT", 1, 6, axial, 0, 0.7);
+    viewers2D = [@[a, c] mutableCopy];
+    for (ViewerController *v in viewers2D)
+        [[NSNotificationCenter defaultCenter] addObserver: v selector: @selector(notificationSyncSeries:) name: OsirixSyncSeriesNotification object: nil];
+    Defaults(@{});
+    [a SetSyncButtonBehavior: nil];
+    ShowPlane(a, axial, 100); ShowPlane(c, axial, 160);
+    [a SyncSeries: nil];
+    #define Offset (c->imageView.syncRelativeDiff - a->imageView.syncRelativeDiff)
+    #define Told [NSString stringWithFormat: @"A index %ld, C index %ld, offset %g, SYNCSERIES %d", a->imageView.syncSeriesIndex, c->imageView.syncSeriesIndex, Offset, SYNCSERIES]
+    Rule(IsLocked(a) && IsLocked(c) && Near(Offset, 60), @"locked on axial slices", Told);
+    ShowPlane(a, coronal, -40);
+    Rule(IsOpen(a) && IsLocked(c), @"the viewer on coronal slices shows the open lock, the one on axial slices the closed one", Told);
+    ShowPlane(c, coronal, -35);
+    Rule(IsOpen(a) && IsOpen(c), @"neither follows the other on coronal slices", Told);
+    [c SyncSeries: nil];
+    Rule(SYNCSERIES && IsLocked(a) && IsLocked(c) && Near(Offset, 5), @"the button locks them there", Told);
+    ShowPlane(a, axial, 100);
+    ShowPlane(c, sagittal, 10);
+    Rule(IsLocked(a) && IsOpen(c), @"the plane each shows decides", Told);
+    ShowPlane(c, axial, 160);
+    Rule(IsLocked(a) && IsLocked(c) && Near(Offset, 60), @"back on axial slices, the first alignment", Told);
+    ShowPlane(a, coronal, -40); ShowPlane(c, coronal, -35);
+    Rule(IsLocked(a) && IsLocked(c) && Near(Offset, 5), @"back on coronal slices, theirs", Told);
+    [a SyncSeries: nil];
+    Rule(!SYNCSERIES && IsOpen(a) && IsOpen(c), @"the closed lock opens", Told);
+    ShowPlane(a, axial, 100); ShowPlane(c, axial, 160);
+    Rule(IsOpen(a) && IsOpen(c), @"opened, it is in every plane", Told);
+    // A workspace gives the offsets, then locks the planes shown.
+    a->imageView.syncRelativeDiff = 0; c->imageView.syncRelativeDiff = 25;
+    ResetView(a, 40, 400, 1, NSMakePoint(0, 0), 0); ResetView(c, 40, 400, 1, NSMakePoint(10, 0), 0);
+    [ViewerController activateSYNCSERIESBetweenStudies];
+    Rule(IsLocked(a) && IsLocked(c) && Near(Offset, 25), @"a workspace locks them at its offsets", Told);
+    // The images of one series may turn, as a rotating projection's do: the pan of the lock stays.
+    for (ViewerController *v in viewers2D)
+        for (DCMPix *pix in v->pixList[0]) for (int k = 0; k < 9; k++) pix->vectors[k] = coronal[k];
+    Defaults(@{@"COPYSETTINGS": @YES});
+    [a propagateSettings];
+    Rule(Near(c->imageView.origin.x, 10), @"images of the series in another plane keep the pan of the lock",
+         [NSString stringWithFormat: @"C origin %g", c->imageView.origin.x]);
+    Defaults(@{});
+    ShowPlane(a, axial, 100); ShowPlane(c, axial, 160);
+    // Another tile of A becomes the one it goes by.
+    DCMView *first = a->imageView, *tile = [[DCMView alloc] initWithFrame: NSMakeRect(0, 0, 100, 100)];
+    tile->pixListValue = [a->pixList[0] retain];
+    tile->spacing = first->spacing; tile.scaleValue = 1;
+    [a performSelector: NSSelectorFromString(@"harnessMoveLockTo:") withObject: tile];
+    a->imageView = tile;
+    Rule(IsLocked(a) && first.syncSeriesIndex == -1 && Near(Offset, 25), @"the lock goes with the tile clicked", Told);
+    ShowPlane(a, coronal, -40);
+    Rule(IsOpen(a), @"and opens with it in another plane", Told);
+    ShowPlane(a, axial, 100);
+    [a SyncSeries: nil];
+    Rule(!SYNCSERIES && IsOpen(a) && IsOpen(c), @"its closed lock opens at the first press", Told);
+    a->imageView.syncRelativeDiff = 0; c->imageView.syncRelativeDiff = 25;
+    [ViewerController activateSYNCSERIESBetweenStudies];
+    ShowPlane(a, coronal, -40);
+    Rule(IsOpen(a), @"on axial slices only", Told);
+    a->windowWillClose = YES;
+    [a SyncSeries: nil];
+    Rule(!SYNCSERIES && IsOpen(c), @"a viewer that closes on another plane opens the lock", Told);
 }
 
 static void resync(void) {
@@ -1711,6 +1958,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     // The Swift's alone, not in "all".
     if ([scenario isEqual: @"zoomkept"]) { Record(@"== zoomkept"); zoomKept(); }
     if ([scenario isEqual: @"zoomkept-locked"]) { Record(@"== zoomkept-locked"); zoomKeptLocked(); }
+    if ([scenario isEqual: @"lock-planes"]) { Record(@"== lock-planes"); lockPlanes(); }
     for (NSString *line in Records()) printf("%s\n", line.UTF8String);
 } return 0; }
 '''
@@ -1859,6 +2107,7 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-navigation-') as tmp:
         return program
 
     reference_program = objc_program('reference', reference_vc)
+    lock_planes = False  # whether the current side keeps the plane of each lock between studies
     zoom_offsets = False  # whether the current side keeps the pan of each view's own zooms apart
     if current_is_objc:
         current_program = objc_program('current', current_vc)
@@ -1944,7 +2193,15 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-navigation-') as tmp:
             fusion = read(args.current, 'Horos/Sources/ViewerFusion.swift').decode('utf-8')
             start = fusion.index('    func reSyncOrigin() {')
             resync = fusion[start:fusion.index('\n    }\n', start) + 7]
-            (swift / 'Sync.swift').write_text(SYNC_STAND_IN.replace('RESYNC', resync)
+            stand_in = SYNC_STAND_IN
+            state = (read(args.current, 'Horos/Sources/ViewerSyncState.swift') or b'').decode('utf-8')
+            lock_planes = 'func lockPlace(of ' in state
+            if lock_planes:
+                (swift / 'ViewerSyncState.swift').write_text(lock_state(state))
+                sources.append(str(swift / 'ViewerSyncState.swift'))
+                start = stand_in.index('@MainActor final class ViewerSyncState {')
+                stand_in = stand_in[:start] + stand_in[stand_in.index('\n}\n', start) + 3:]
+            (swift / 'Sync.swift').write_text(stand_in.replace('RESYNC', resync)
                                               .replace('ZOOMPAN', ZOOM_PAN_STAND_IN if zoom_offsets else ''))
             sources.append(str(swift / 'Sync.swift'))
         exception = subprocess.run(['xcrun', 'clang', '-c', '-fobjc-arc', '-I', str(folder), str(folder / 'HorosObjCException.m'),
@@ -1961,14 +2218,16 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-navigation-') as tmp:
 
     failures = 0
     for scenario in SCENARIOS:
+        if args.scenario and args.scenario != scenario:
+            continue
         expected = run_scenario = None
         result_reference = subprocess.run([str(reference_program), scenario], capture_output=True, text=True, timeout=300)
         result_current = subprocess.run([str(current_program), scenario], capture_output=True, text=True, timeout=300)
         for label, result in (('reference', result_reference), ('current', result_current)):
             if result.returncode:
                 sys.exit('FAIL: %s %s stopped (%d):\n%s' % (label, scenario, result.returncode, (result.stdout + result.stderr)[-3000:]))
-        expected, got = result_reference.stdout.splitlines(), as_the_reference_told(result_reference.stdout.splitlines(),
-                                                                                    result_current.stdout.splitlines())
+        expected = points_put_to_use(result_reference.stdout.splitlines())
+        got = as_the_reference_told(expected, moves_as_the_reference_sent(points_put_to_use(result_current.stdout.splitlines())))
         if args.dump:
             args.dump.mkdir(parents=True, exist_ok=True)
             (args.dump / ('%s-reference.txt' % scenario)).write_text(result_reference.stdout)
@@ -1980,7 +2239,13 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-navigation-') as tmp:
             print('FAIL: %s differs (%s against the Objective-C of %s):' % (scenario, current_label, reference))
             for line in list(difflib.unified_diff(expected, got, 'reference', 'current', lineterm='', n=1))[:60]:
                 print('  ' + line)
-    for scenario in KEPT_ZOOM_SCENARIOS:
+    for scenario in KEPT_ZOOM_SCENARIOS + LOCK_PLANE_SCENARIOS:
+        if args.scenario:
+            continue
+        if scenario in LOCK_PLANE_SCENARIOS and not lock_planes:
+            failures += 1
+            print('FAIL: %s, the %s applies the offset of one plane in another' % (scenario, current_label))
+            continue
         if not zoom_offsets:
             print('%s: not run, the %s hands on the pan of each viewer\'s own zooms' % (scenario, current_label))
             continue
@@ -2005,7 +2270,7 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-navigation-') as tmp:
     # user asks for in one view (Scale to Fit, Actual Size) is that view's own
     # zoom, as the rules above have it.
     geometry = read(args.current, 'Horos/Sources/DCMView+Geometry.swift')
-    if zoom_offsets and geometry is not None:
+    if zoom_offsets and geometry is not None and not args.scenario:
         geometry = geometry.decode('utf-8')
 
         def body(signature):
@@ -2035,5 +2300,8 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-navigation-') as tmp:
             print('fits: the application\'s fits frame afresh, the user\'s are the view\'s own zoom (%s)' % current_label)
     if failures:
         sys.exit(1)
-    print('PASS: synchronization, registration, series, 4D and study navigation are identical to the Objective-C in every scenario'
-          + (', and the zoom kept to each viewer keeps its rules' if zoom_offsets else ''))
+    if args.scenario:
+        print('PASS: selected navigation checks passed for ' + args.scenario)
+    else:
+        print('PASS: synchronization, registration, series, 4D and study navigation are identical to the Objective-C in every scenario'
+              + (', and the zoom kept to each viewer keeps its rules' if zoom_offsets else ''))

@@ -49,4 +49,33 @@ public final class NSFullScreenWindow: NSWindow {
     public override var canBecomeKey: Bool {
         return true
     }
+
+    /// The window whose content this one shows, when no delegate tells it:
+    /// the 3D window behind the two screens of the stereo.
+    weak var coveredWindow: NSWindow?
+
+    // The borderless image window has no close button. The original 2D
+    // window owns both the menu validation and the delegate's close policy.
+    private var viewerWindowForClose: NSWindow? {
+        if let coveredWindow { return coveredWindow }
+        guard let viewer = delegate as? ViewerController,
+              viewer.horos_FullScreenWindow === self,
+              let original = viewer.horos_StartingWindow, original !== self else { return nil }
+        return original
+    }
+
+    public override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(performClose(_:)), let original = viewerWindowForClose {
+            return original.validateMenuItem(menuItem)
+        }
+        return super.validateMenuItem(menuItem)
+    }
+
+    public override func performClose(_ sender: Any?) {
+        if let original = viewerWindowForClose {
+            original.performClose(sender)
+        } else {
+            super.performClose(sender)
+        }
+    }
 }

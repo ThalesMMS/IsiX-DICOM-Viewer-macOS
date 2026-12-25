@@ -26,7 +26,7 @@ failures = []
 server = (ROOT / 'Horos/Sources/Adapters/DCMTK/IsiXDCMTKSCPDatabase.mm').read_text()
 callback = server[server.find('void storeCallback('):]
 callback = callback[:callback.find('\n}\n')]
-if not re.search(r'HorosDataSetLacksDeclaredPixels\(\*dataset\)\)\s*\{\s*context->setStatus\(STATUS_STORE_Error_DataSetDoesNotMatchSOPClass\)',
+if not re.search(r'HorosDataSetLacksDeclaredPixels\(received\)\)\s*\{\s*context->setStatus\(STATUS_STORE_Error_DataSetDoesNotMatchSOPClass\)',
                  callback):
     failures.append('the store callback does not refuse an image with empty Pixel Data')
 if callback.find('HorosDataSetLacksDeclaredPixels') > callback.find('context->callbackHandler('):

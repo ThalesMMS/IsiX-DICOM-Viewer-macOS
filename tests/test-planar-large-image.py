@@ -13,7 +13,8 @@ the texture path takes, with the same mapping, must draw the same picture -
 bit for bit for float samples, for one-byte samples (the opacity table's
 bytes) and with nearest sampling, where the arithmetic is the same; within one
 level for colour bytes, which the texture's sampler interpolates with quantized
-weights and the buffer path in float. Wide and tall images, a fused layer read
+weights and the buffer path in float. So must it when the picture is reduced
+and each target pixel shows the mean of the pixels it covers. Wide and tall images, a fused layer read
 from a buffer, and the Metal 4 pilot, identical to Metal 3, are covered.
 
 Also checked in the sources: the snapshot's new ceiling (65535 pixels a side,
@@ -78,14 +79,15 @@ func clut() -> Data {
 }
 // A view of tw x th pixels over pixels starting at (x0 + 0.375, y0 + 0.25), 0.9375 of a pixel apart:
 // off-centre samples, so the interpolation is exercised.
-func mapping(_ x0: Double, _ y0: Double) -> [Double] {
-    [x0 + 0.375, y0 + 0.25, x0 + 0.375 + Double(tw) * 0.9375, y0 + 0.25, x0 + 0.375, y0 + 0.25 + Double(th) * 0.9375]
+// Reduced, 3 and 4.5 pixels apart, it goes past the image's edge.
+func mapping(_ x0: Double, _ y0: Double, _ step: Double) -> [Double] {
+    [x0 + 0.375, y0 + 0.25, x0 + 0.375 + Double(tw) * step, y0 + 0.25, x0 + 0.375, y0 + 0.25 + Double(th) * step]
 }
 func layer(width: Int, height: Int, pixels: Data, colour: Bool, x0: Double, y0: Double, nearest: Bool = false,
-           table: Data? = nil) -> NSMutableDictionary {
+           table: Data? = nil, step: Double = 0.9375) -> NSMutableDictionary {
     let value: NSMutableDictionary = ["width": width, "height": height, "pixels": pixels, "clut": clut(),
         "frameIdentity": "large", "level": 300.0, "widthWindow": 1400.0, "isColor": colour,
-        "screenToPixel": mapping(x0, y0), "viewSize": [tw, th], "softwareScale": 1, "nearest": nearest]
+        "screenToPixel": mapping(x0, y0, step), "viewSize": [tw, th], "softwareScale": 1, "nearest": nearest]
     if colour { value["hostBytes"] = pixels }
     if let table { value["transferFunction"] = table; value["transferLevel"] = 300.0; value["transferWidth"] = 1400.0 }
     return value
@@ -129,14 +131,15 @@ func layer(width: Int, height: Int, pixels: Data, colour: Bool, x0: Double, y0: 
 
             let cases: [(String, Bool, Bool, Data?)] = [("float", false, false, nil), ("nearest", false, true, nil),
                                                         ("opacity table", false, false, curveData), ("colour", true, false, nil)]
-            for (label, colour, nearest, table) in cases {
+            for step in [0.9375, 3, 4.5] { for (kind, colour, nearest, table) in cases {
+                let label = "\(kind), \(step) pixels apart"
                 let largeData = colour ? Data(bytes) : floatData(floats)
                 let smallData = colour ? Data(crop(bytes, 4)) : floatData(crop(floats, 1))
                 let big = try draw(layer(width: w, height: h, pixels: largeData, colour: colour, x0: x0, y0: y0,
-                                         nearest: nearest, table: table))
+                                         nearest: nearest, table: table, step: step))
                 expect(metal.image?.width == 1, "\(label) \(w) x \(h): the layer was not put in a buffer")
                 let small = try draw(layer(width: cw, height: ch, pixels: smallData, colour: colour,
-                                           x0: x0 - Double(cx), y0: y0 - Double(cy), nearest: nearest, table: table))
+                                           x0: x0 - Double(cx), y0: y0 - Double(cy), nearest: nearest, table: table, step: step))
                 expect(metal.image?.width == cw, "\(label): the crop was not drawn from a texture")
                 let difference = zip(big, small).map { abs(Int($0) - Int($1)) }.max()!
                 if colour {
@@ -144,8 +147,9 @@ func layer(width: Int, height: Int, pixels: Data, colour: Bool, x0: Double, y0: 
                 } else {
                     expect(difference == 0, "\(label) \(w) x \(h): the buffer path differs from the texture path by \(difference)")
                 }
+                expect(Set(big).count > 2, "\(label) \(w) x \(h): nothing of the layer is in view")
                 largest = max(largest, difference); compared += tw * th
-            }
+            }}
             // A fused layer read from a buffer, over a small image.
             let image: NSMutableDictionary = layer(width: 8, height: 8, pixels: floatData((0..<64).map { Float($0 * 20) }),
                                                    colour: false, x0: 0.0, y0: 0.0)

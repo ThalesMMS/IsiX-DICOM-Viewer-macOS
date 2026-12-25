@@ -37,6 +37,12 @@ names a search field's predicate bindings give its menu and placeholder from
 the catalog (the Japanese copy writes them). The settings window must read
 its "Show All" title from the catalog when it loads.
 
+In the languages whose copies are in Horos/Resources, the tooltip of every
+table column of a pane and the name of every item of the toolbars of the
+settings and query windows (the one the sheet that customizes a toolbar shows)
+must read as the catalog has it: both are kept apart from the title beside
+them, and stayed in English in six of those copies.
+
 Every title must fit its control, as tests/pane_titles.py measures them, in
 every window of the Japanese copies and of the Base nibs with the Spanish and
 Italian texts; every pop-up must be as wide as its widest item needs, and
@@ -342,6 +348,28 @@ for base in bases:
             copy_runs.append(((language, base.name), panes.compile_nib(source.read(other).decode('utf-8'), work,
                                                                        f'copy-{language}-{base.stem}'), None, spec(base.name, language)))
 check(len(bases) >= 15 and counted > 800, f'only {counted} texts found in {len(bases)} panes')
+
+# --- The tooltips of the table columns and the toolbar items' names, in the copies of Horos/Resources ---
+
+# A column keeps its header's tooltip, and a toolbar item the name it has where the toolbar is customized, in attributes
+# of their own: six copies had them in English beside a translated title. A word a language writes as English does has
+# itself in the catalog ("Navigation" in German).
+NAMED_APART = (('tableColumn', 'headerToolTip'), ('toolbarItem', 'paletteLabel'))
+found_apart = set()
+for english_path in bases + [ROOT / f'Horos/Resources/en.lproj/{name}.xib' for name in ('PreferencesWindow', 'Query')]:
+    english_root = ET.fromstring(source.read(english_path).decode('utf-8'))
+    named = [(element.get('id'), attribute, element.get(attribute)) for tag, attribute in NAMED_APART
+             for element in english_root.iter(tag) if (element.get(attribute) or '').strip()]
+    found_apart |= {attribute for _, attribute, _ in named}
+    for language in OTHER_COPY_LANGUAGES if named else ():
+        copied = ET.fromstring(source.read(ROOT / f'Horos/Resources/{language}.lproj' / english_path.name).decode('utf-8'))
+        by_id = {element.get('id'): element for tag, _ in NAMED_APART for element in copied.iter(tag)}
+        for identifier, attribute, text in named:
+            shown = by_id[identifier].get(attribute) if identifier in by_id else None
+            check(text in catalogs[language], f'{language}: {english_path.name}: {text!r} has no translation in the catalog')
+            check(shown == catalogs[language].get(text), f'{language}: {english_path.name}: the {attribute} of {identifier} reads '
+                  f'{shown!r}, and the catalog {catalogs[language].get(text)!r}')
+check(found_apart == {attribute for _, attribute in NAMED_APART}, f'only {sorted(found_apart)} found in the nibs')
 
 # --- What the panes and the settings window read in code ----------------------------
 

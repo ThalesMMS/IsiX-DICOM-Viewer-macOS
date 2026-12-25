@@ -11,7 +11,7 @@
 import Foundation
 import ObjectiveC
 
-/// The series a 2D viewer showed before a change of plane, held for the 3D
+/// The series a 2D viewer showed before replacing it, held for the 3D
 /// windows opened on it.
 ///
 /// An MPR, a volume rendering and the other 3D windows do not own the slices,
@@ -51,6 +51,11 @@ public final class PreviousSeriesHold: NSObject {
     public static func hold(_ objects: [AnyObject], releasedBy viewer: AnyObject, for owner: AnyObject) {
         objc_setAssociatedObject(owner, holdsKey.key, holds(of: owner) + [PreviousSeriesHold(objects, viewer: viewer)],
                                  .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+
+    /// A closed window may outlive its last use of the volume.
+    static func release(for owner: AnyObject) {
+        objc_setAssociatedObject(owner, holdsKey.key, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     }
 
     /// Whether `owner` shows a series `viewer` no longer has.

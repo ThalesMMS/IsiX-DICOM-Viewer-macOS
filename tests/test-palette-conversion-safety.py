@@ -16,7 +16,10 @@ The null load and the crash are the blue table being read from the green
 attribute when there is no green one. The overflows are a table read to the
 number of entries the descriptor claims rather than the number it holds.
 
-The same thirteen cases now produce no findings at all. The conversion is the
+The same thirteen cases now produce no findings at all. Ten more check the
+colours: a segmented table of 65536 entries, which its descriptor says as 0,
+and indirect segments, good ones and those whose offset is outside the stream,
+at an odd byte, or at no segment that can be repeated. The conversion is the
 IsiXDICOMDataset module's: tools/exercise-palette-conversion.swift is compiled
 with the module's sources and drives it with real DCMObjects. A Swift bounds
 check that stops the driver counts as a finding too.
@@ -55,6 +58,10 @@ else:
                 for line in output.splitlines():
                     if 'WRONG SIZE' in line:
                         failures.append('the conversion answered the wrong size: %s' % line.strip())
+            failures.extend(line for line in output.splitlines() if 'WRONG COLOURS' in line)
+            colours = [line for line in output.splitlines() if line.startswith('colours of ')]
+            if len(colours) < 10:
+                failures.append('only %d of the 10 colour cases ran; the driver stopped early' % len(colours))
             cases = [line for line in output.splitlines() if 'bytes  (expected' in line]
             if len(cases) < 13:
                 failures.append('only %d of the 13 cases ran; the driver stopped early' % len(cases))
@@ -67,4 +74,4 @@ for failure in failures:
 if failures:
     sys.exit(1)
 print('ok: thirteen truncated, extreme and absent palettes convert without reading or writing '
-      'outside a buffer')
+      'outside a buffer, and segmented ones give the colours of their tables')

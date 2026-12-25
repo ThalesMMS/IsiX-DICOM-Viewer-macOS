@@ -113,26 +113,21 @@ public enum LaunchPreferenceMigrations {
 
     /// The location to open cannot be reached, as when its volume is not
     /// mounted: the database of the Documents folder is opened instead, and
-    /// both the location opened and the default one become Documents.
+    /// both the location opened and the default one are Documents.
     ///
-    /// For a launch given its location as an argument, either the one opened
-    /// or the default one, that is the launch's alone, as for
-    /// `copyDefaultDatabaseLocation`: stored, Documents would replace the
-    /// location kept for the launches without arguments, and the argument
-    /// would still hide it from this launch. Nothing is stored then: answered,
-    /// by key, is Documents, which the caller gives this launch only. The
-    /// location of a launch without arguments is stored as it always was.
-    @discardableResult
-    public static func fallBackToDocumentsDatabase(in store: any PreferenceStore) -> [String: Any] {
+    /// For this launch alone, so nothing is stored: a disk that was unplugged
+    /// once would otherwise be forgotten, and the launches after it, with the
+    /// disk back, would go on in Documents as if its studies were lost.
+    /// Answered, by key, are the values the caller gives this launch only.
+    ///
+    /// The erasing of the default database at each startup is off with them:
+    /// who switched it on accepted it for the database configured, not for the
+    /// one that stands in for it.
+    public static func fallBackToDocumentsDatabase() -> [String: Any] {
         let documents = 0
-        guard DatabasePreferences.location.isGivenAsLaunchArgument(in: store)
-                || DatabasePreferences.defaultLocation.isGivenAsLaunchArgument(in: store) else {
-            store.set(documents, for: DatabasePreferences.databaseLocation)
-            store.set(documents, for: DatabasePreferences.defaultDatabaseLocation)
-            return [:]
-        }
         return [DatabasePreferences.databaseLocation.name: documents,
-                DatabasePreferences.defaultDatabaseLocation.name: documents]
+                DatabasePreferences.defaultDatabaseLocation.name: documents,
+                DatabasePreferences.erasesEntireDatabaseAtStartup.name: false]
     }
 
     /// What every launch starts from: no plugin environment yet, no 12-bit
@@ -235,6 +230,13 @@ public enum LaunchPreferenceMigrations {
         guard kept.count != ((stored as? [Any])?.count ?? 0) else { return [] }
         store.set(kept, forKey: key)
         return entries.compactMap { $0["Path"] as? String }.filter(isTemporary)
+    }
+
+    /// The filters of the Query window that earlier versions stored each time it
+    /// closed, with the patient last searched for: nothing read them.
+    public static func forgetLastQuery(in store: any PreferenceStore) {
+        guard store.object(forKey: NetworkPreferences.savedQuerySettings.name) != nil else { return }
+        store.remove(NetworkPreferences.savedQuerySettings)
     }
 
     /// The offset from GMT of the first launch, kept.

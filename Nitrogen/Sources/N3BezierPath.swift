@@ -74,6 +74,9 @@ import IsiXGeometry
     /// The length, measured on first use; 0 until then and after each change.
     final var measuredLength: CGFloat = 0
     final let lengthLock = NSLock()
+    /// The length through each element, measured on first use; nil until then,
+    /// and of no use once measuredLength is 0 again.
+    final var lengthsThroughElements: [Double]?
     /// Counts the changes of a mutable path, for the mutation check of fast
     /// enumeration.
     final let mutations: UnsafeMutablePointer<UInt> = {
@@ -284,17 +287,30 @@ import IsiXGeometry
     }
 
     func length() -> CGFloat {
-        lengthLock.withLock {
-            if measuredLength == 0.0 {
-                measuredLength = core.length
-            }
-            return measuredLength
+        lengthLock.withLock { lockedLength() }
+    }
+
+    /// length(), with lengthLock held.
+    private final func lockedLength() -> CGFloat {
+        if measuredLength == 0.0 {
+            measuredLength = core.length
+            lengthsThroughElements = nil
         }
+        return measuredLength
     }
 
     @objc(lengthThroughElementAtIndex:)
     func lengthThroughElement(at element: Int) -> CGFloat {
-        core.length(throughSegmentAt: element, flatness: N3BezierDefaultFlatness)
+        // A caller asks for one element after another: measured from the start
+        // each time, a path of n elements took a time in n squared.
+        lengthLock.withLock {
+            _ = lockedLength()
+            let lengths = lengthsThroughElements ?? core.cumulativeLengths(flatness: N3BezierDefaultFlatness)
+            lengthsThroughElements = lengths
+            assert(element < lengths.count)
+            guard element >= 0, let whole = lengths.last else { return 0 }
+            return element < lengths.count ? lengths[element] : whole
+        }
     }
 
     @objc(N3BezierCore)
@@ -520,10 +536,12 @@ import IsiXGeometry
         changing { core = core.addingEndpoints(atIntersectionsWith: plane.plane3) }
     }
 
-    /// Moves the element; the measured length stays, as it always did.
+    /// Moves the element; the measured length stays, as it always did, and the
+    /// lengths through the elements are measured again.
     @objc(setVectorsForElementAtIndex:control1:control2:endpoint:)
     func setVectorsForElementAt(_ index: Int, control1: N3Vector, control2: N3Vector, endpoint: N3Vector) {
         core.setVectors(at: index, control1: control1.vector3, control2: control2.vector3, endpoint: endpoint.vector3)
+        lengthLock.withLock { lengthsThroughElements = nil }
     }
 }
 

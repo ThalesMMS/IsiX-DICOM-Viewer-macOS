@@ -41,6 +41,10 @@ else:
     display = (root / 'Horos/Sources/DCMPix+Display.swift').read_text(encoding='utf-8')
     start = display.index('    @objc(generateThumbnailImageWithWW:WL:)')
     method = display[start:display.index('\n    }\n', start) + 7]
+    # The window kept in the database, and the first picture made with it.
+    start = display.index('    final func windowToShow(')
+    end = display.index('    @objc(checkImageAvailble::)')
+    method += display[start:display.index('\n    }\n', end) + 7]
     icon_function = ''
 
 code = r'''
@@ -104,6 +108,10 @@ final class DCMPix: NSObject {
     var horos_ww: Float = 0, horos_wl: Float = 0, horos_fullww: Float = 0, horos_fullwl: Float = 0
     var srcFile: String?
     var displayInverted: Bool { inverseVal && !horos_isRGB }
+    var drawsSigmoidWindow = false
+    var horos_savedWL: Float = 0, horos_savedWW: Float = 0, replacedFileWindow: (level: Float, width: Float)?
+    var horos_baseAddr: UnsafeMutablePointer<CChar>?
+    func allocate8bitRepresentation() { horos_baseAddr = .allocate(capacity: 1) }
     func checkLoad() {}
     func computePixMinPixMax() { horos_fullww = 4096; horos_fullwl = 2048 }
 METHOD
@@ -130,6 +138,13 @@ for k in 0..<before.count { check(inverted[k] == 255 - before[k], "MONOCHROME1 i
 // Window values of 0 use the image's own window, inverted all the same.
 check(bytes(p.generateThumbnailImage(withWW: 0, wl: 0)!)[0] > 245, "the automatic window is not inverted")
 
+// A window that is a sigmoid is not white or black at its edges, 1024 and 3072
+// at the columns 17 and 51, reversed too.
+p.drawsSigmoidWindow = true
+let curve = bytes(p.generateThumbnailImage(withWW: 2048, wl: 2048)!)
+check(abs(Int(curve[17]) - 225) <= 1 && abs(Int(curve[34]) - 127) <= 2 && abs(Int(curve[51]) - 30) <= 1,
+      "the sigmoid is \\(curve[17]) \\(curve[34]) \\(curve[51])")
+
 // An RGB image never takes the MONOCHROME1 polarity.
 let rgb = DCMPix()
 rgb.horos_width = 68; rgb.horos_height = 68; rgb.horos_isRGB = true; rgb.inverseVal = true
@@ -138,6 +153,21 @@ memset(colour, 0, 68 * 68 * 4)
 for k in 0..<(68 * 68) { colour.storeBytes(of: UInt8(200), toByteOffset: k * 4 + 1, as: UInt8.self) }
 rgb.horos_fImage = colour.assumingMemoryBound(to: Float.self)
 check(bytes(rgb.generateThumbnailImage(withWW: 256, wl: 127)!)[0] > 190, "an RGB icon was inverted")
+
+// The window the file of a colour image states, 40/400, kept in the database
+// when the image was shown through it, is not the user's: the icon and the
+// first picture have the image's own colours. Any other window is applied.
+check(bytes(rgb.generateThumbnailImage(withWW: 400, wl: 40)!)[0] > 220, "the window is not applied")
+rgb.replacedFileWindow = (40, 400)
+rgb.horos_ww = 255; rgb.horos_wl = 127
+check(abs(Int(bytes(rgb.generateThumbnailImage(withWW: 400, wl: 40)!)[0]) - 200) <= 2, "the icon has the window of the file")
+rgb.checkImageAvailble(400, 40)
+check(rgb.horos_ww == 0 && rgb.horos_wl == 0, "the picture has the window of the file")
+rgb.checkImageAvailble(400, 40)
+check(rgb.horos_ww == 400 && rgb.horos_wl == 40, "a window given to the picture shown is not taken")
+rgb.horos_baseAddr = nil
+rgb.checkImageAvailble(300, 40)
+check(rgb.horos_ww == 300 && rgb.horos_wl == 40, "the window of the user is not taken")
 print("PASS: MONOCHROME1 icons reversed, MONOCHROME2 and RGB icons unchanged")
 '''.replace('METHOD', method)
 

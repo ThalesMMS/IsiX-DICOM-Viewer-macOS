@@ -145,11 +145,23 @@ import IsiXPreferences
     /// A player's timer, which sleeps between frames. It stays a repeating
     /// Timer for as long as the player plays: plugins read that it is not nil.
     private func playerTimer(rate: Float, selector: Selector) -> Timer {
+        Self.playbackTimer(rate: rate, target: viewer, selector: selector)
+    }
+
+    static func playbackTimer(rate: Float, target: AnyObject, selector: Selector) -> Timer {
         let interval = CineCadence.frameInterval(rate: rate)
-        let timer = Timer(timeInterval: interval, target: viewer, selector: selector, userInfo: nil, repeats: true)
+        let timer = Timer(timeInterval: interval, target: target, selector: selector, userInfo: nil, repeats: true)
         timer.tolerance = CineCadence.tolerance(interval: interval)
         for mode in Self.timerModes { RunLoop.current.add(timer, forMode: mode) }
         return timer
+    }
+
+    /// A repeating timer keeps its original period even when its fire date changes.
+    static func updateRate(_ rate: Float, timer: Timer?, target: AnyObject, selector: Selector) -> Timer? {
+        guard let timer, timer.isValid else { return nil }
+        guard timer.timeInterval != CineCadence.frameInterval(rate: rate) else { return timer }
+        timer.invalidate()
+        return playbackTimer(rate: rate, target: target, selector: selector)
     }
 
     /// Wakes a player's `timer` after its tick: when the frame after
@@ -193,9 +205,12 @@ import IsiXPreferences
             if waited { return }
             viewer.horos_direction = step.direction
 
+            // The viewers that follow by relative index move by the images the
+            // message says: a loop from the last to the first goes back by all.
+            let previous = imageView.stackNavigation.current
             imageView.setIndex(step.image)
             viewer.adjustSlider()
-            imageView.sendSyncMessage(0)
+            imageView.sendSyncMessage(imageView.stackNavigation.current - previous)
 
             viewer.horos_lastTime = CineCadence.frameTime(now: thisTime, lastFrame: viewer.horos_lastTime, rate: viewer.horos_speedSlider?.floatValue ?? 0)
 

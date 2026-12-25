@@ -14,8 +14,9 @@ changing or nothing changing at all:
 There is no (0018,1074) at the top level, so an edit that lands there is visible
 too, as an element that did not exist before.
 
---charset-cases additionally writes separate Latin-1, UTF-8, absent-charset
-and ISO 2022 series with Unicode filenames. Their first item inherits the root
+--charset-cases additionally writes separate Latin-1, UTF-8, absent-charset,
+ISO 2022 (the Japanese one with a Japanese study description), JIS X 0201 and
+GBK series with Unicode filenames. Their first item inherits the root
 charset; the second declares a local override, inherited by a child item.
 PatientName appears at each depth so editing the wrong leaf is visible.
 """
@@ -121,7 +122,9 @@ if arguments.charset_cases:
     # Keep the normal dose fixture intact and add separate, importable series.
     # Names are ASCII initially so every destination is valid before editing.
     for name, charset in [('latin1', 'ISO_IR 100'), ('utf8', 'ISO_IR 192'),
-                          ('absent', None), ('extensions', ['', 'ISO 2022 IR 100'])]:
+                          ('absent', None), ('extensions', ['', 'ISO 2022 IR 100']),
+                          ('japanese', ['', 'ISO 2022 IR 87']), ('korean', ['', 'ISO 2022 IR 149']),
+                          ('katakana', 'ISO_IR 13'), ('gbk', 'GBK')]:
         case = deepcopy(dataset)
         case.SOPInstanceUID = generate_uid()
         case.file_meta.MediaStorageSOPInstanceUID = case.SOPInstanceUID
@@ -131,6 +134,8 @@ if arguments.charset_cases:
             del case.SpecificCharacterSet
         else:
             case.SpecificCharacterSet = charset
+        if name == 'japanese':
+            case.StudyDescription = '検査 CT'
         for index, item in enumerate(case.RadiopharmaceuticalInformationSequence):
             item.PatientName = 'ORIGINAL^ITEM'
             child = Dataset()

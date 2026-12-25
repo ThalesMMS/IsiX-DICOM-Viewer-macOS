@@ -198,9 +198,6 @@ private struct SharedManagedObjectModel: @unchecked Sendable {
 /// `static NSString* const SqlFileName`.
 private let SqlFileName = "Database.sql"
 
-/// `#define PATIENTUIDVERSION` of -contextAtPath:.
-private let PATIENTUIDVERSION = "2.0"
-
 public extension DicomDatabase {
 
     // MARK: - Instance
@@ -310,11 +307,7 @@ public extension DicomDatabase {
             if let coordinator = context?.persistentStoreCoordinator, coordinator.persistentStores.count == 1 {
                 let metaData = coordinator.metadata(for: coordinator.persistentStores.last!) as NSDictionary
 
-                let defaults = PreferencesSource.process.preferences
-                let PatientUIDVersion = String(format: "%@ - %d - %d - %d", PATIENTUIDVERSION,
-                                               Int32(defaults[DatabasePreferences.usePatientBirthDateForUID] ? 1 : 0),
-                                               Int32(defaults[DatabasePreferences.usePatientIDForUID] ? 1 : 0),
-                                               Int32(defaults[DatabasePreferences.usePatientNameForUID] ? 1 : 0))
+                let PatientUIDVersion = DatabasePreferences.patientUIDVersion(in: PreferencesSource.process.preferences)
 
                 if metaData.object(forKey: "patientUIDVersion") == nil || !DicomDatabaseObjC.isEqual(metaData.object(forKey: "patientUIDVersion") as? String, PatientUIDVersion) {
                     rebuildPatientUIDs = true //recompute patient UIDs
@@ -336,6 +329,14 @@ public extension DicomDatabase {
         return context
     }
 
+    /// None from when a complete rebuild takes the index away until the main database opens the new one: the
+    /// numbers of the former index name the rows of other studies in the new one.
+    @objc(privateQueueIndependentContext)
+    override func privateQueueIndependentContext() -> NSManagedObjectContext! {
+        let context = super.privateQueueIndependentContext()
+        return databaseWriterGate.isRetired(context?.persistentStoreCoordinator) ? nil : context
+    }
+
     @objc(save:)
     override func save(_ err: NSErrorPointer) -> Bool {
 
@@ -345,7 +346,16 @@ public extension DicomDatabase {
         var saveError: NSError? = nil
 
         let context = self.managedObjectContext
+        // A context made before a rebuild replaced the index: its rows are those of other studies there.
+        if databaseWriterGate.isRetired(context?.persistentStoreCoordinator) {
+            NSLog("DicomDatabase save refused: a rebuild replaced the index of this context")
+            err?.pointee = CocoaError(.persistentStoreSave) as NSError
+            return false
+        }
+        var hadChanges = false
+        var raised: String? = nil
         N2ManagedObjectContextPerformAndWait(context) {
+        hadChanges = context?.hasChanges ?? false
         if let exception = HorosObjCException.caught({
             b = super.save(&saveError)
 
@@ -356,8 +366,11 @@ public extension DicomDatabase {
             }
         }) {
             DicomDatabaseObjC.log(exception, stack: true, "-[DicomDatabase save:]")
+            raised = exception.reason
         }
         }
+        // Most callers do not look at the answer.
+        DatabaseNotice.saved(b, by: self, hadChanges: hadChanges, reason: saveError?.localizedDescription ?? raised)
 
         err?.pointee = saveError
         return b

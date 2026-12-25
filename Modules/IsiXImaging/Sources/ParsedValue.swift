@@ -48,6 +48,17 @@ public struct AttributeReadException: Error, Equatable, Sendable {
 /// nil answers zero, nil or NO; a number or a string answers; anything else
 /// does not understand the message and raises.
 enum ParsedValue {
+    /// Reject malformed offsets instead of letting the integer parser consume
+    /// a second sign. The sign belongs to the entire HHMM value.
+    static func utcOffset(_ raw: String?) -> Int? {
+        guard let value = raw?.trimmingCharacters(in: .whitespaces), !value.isEmpty else { return 0 }
+        guard value.count == 5, value.first == "+" || value.first == "-",
+              value.dropFirst().utf8.allSatisfy({ (48...57).contains($0) }),
+              let hhmm = Int(value.dropFirst()), hhmm <= (value.first == "-" ? 1200 : 1400),
+              hhmm % 100 < 60 else { return nil }
+        return (hhmm / 100 * 60 + hhmm % 100) * 60 * (value.first == "-" ? -1 : 1)
+    }
+
     static func object(_ value: Any?) -> AnyObject? {
         guard let value else { return nil }
         return value as AnyObject
@@ -65,6 +76,34 @@ enum ParsedValue {
         if let number = object as? NSNumber { return number.doubleValue }
         if let string = object as? NSString { return string.doubleValue }
         throw AttributeReadException.unrecognizedSelector("doubleValue", sentTo: object)
+    }
+
+    /// The first number of a value: a number, a string ("800", or the first
+    /// of "1000000800\8\0\0"), an array of either, or bytes read without a
+    /// dictionary - text, or a little-endian float for a tag known to be FL or FD.
+    static func number(_ value: Any?, floatData: Bool = false) -> Double? {
+        switch value {
+        case let n as NSNumber:
+            return n.doubleValue
+        case let s as String:
+            let first = s.split(whereSeparator: { $0 == "\\" }).first.map(String.init) ?? s
+            return Double(first.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0"))))
+        case let a as [Any]:
+            // An array read from Objective-C bridges to [Any] as well.
+            return a.first.flatMap { number($0, floatData: floatData) }
+        case let d as Data:
+            if floatData && d.count == 4 {
+                let bits = d.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
+                return Double(Float(bitPattern: UInt32(littleEndian: bits)))
+            }
+            if floatData && d.count == 8 {
+                let bits = d.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+                return Double(bitPattern: UInt64(littleEndian: bits))
+            }
+            return String(data: d, encoding: .ascii).flatMap { number($0) }
+        default:
+            return nil
+        }
     }
 
     static func int(_ value: Any?) throws -> Int32 {

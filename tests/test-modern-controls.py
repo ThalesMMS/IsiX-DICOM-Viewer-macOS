@@ -29,9 +29,9 @@ else:
     def suv_piece(first, end):
         start = suv_source.index(first)
         return suv_source[start:suv_source.index(end, start) + len(end)]
-    suv_update = suv_piece('    func updateSUVValues() {', '\n    }\n')
+    suv_update = (suv_piece('    private struct SUVEdit {', '\n    }\n') + suv_piece('    func updateSUVValues() {', '}\n')
+                  + suv_piece('    private func proposedSUV() -> SUVEdit? {', '\n    }\n'))
     suv_slices = suv_piece('    private func forEachPETSlice(', '\n    }\n')
-    suv_interval = suv_piece('fileprivate func timeInterval(', '\n}\n')
 pix_source = class_text('DCMPix')
 # The SUV dates: IsiXImaging joins the DICOM date to each time (DT strings),
 # and DCMPix turns those into DCMCalendarDate objects.
@@ -500,18 +500,27 @@ func HorosSUVLoadedDate(_ date: String, _ radio: String, _ time: String, _ injec
     if not suv_objc:
         (tmp/'SUV.swift').write_text('''import AppKit
 import IsiXImaging
+// An 18F-FDG slice of 70 kg and 12.5 MBq, corrected to the acquisition.
 final class DCMPix: NSObject {
     var acquisitionTime: Date?
     var radiopharmaceuticalStartTime: Date?
-    var radionuclideTotalDose: Float = 0
-    var radionuclideTotalDoseCorrected: Float = 0
-    func computeTotalDoseCorrected() { radionuclideTotalDoseCorrected = radionuclideTotalDose }
+    var suvDecayTime: Date? { acquisitionTime }
+    let suvDecayReference: SUVDecayReference? = nil
+    let hasSUV = true
+    let units: String! = "BQML"
+    let decayCorrection: String! = "START"
+    let halflife: Float = 6586.2
+    let decayFactor: Float = 1
+    let patientsWeight: Float = 70
+    let radionuclideTotalDose: Float = 12_500_000
+    let suvEdited = false, injectionTimeIsGiven = false, acquisitionTimeIsGiven = false
 }
 final class SUVImage { var curDCM: DCMPix? }
+// The sheet has one more message, for a weight or a dose; it counts apart.
 var suvAlertCount = 0
 enum HorosAlertPanel {
     static func run(title: String?, message: String, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int {
-        suvAlertCount += 1
+        suvAlertCount += message == NSLocalizedString("Injection time CANNOT be after acquisition time !", comment: "") ? 1 : 100
         return 1
     }
 }
@@ -519,6 +528,8 @@ final class SUVDriver: NSObject {
     var horos_suvForm: HorosFormView?
     var horos_imageView: SUVImage?
     var horos_maxMovieIndex: Int16 = 1
+    // The times of the date sheet, which this form does not open.
+    let horos_editedRadiopharmaceuticalStartTime: Date? = nil, horos_editedAcquisitionTime: Date? = nil
     var pixes: [DCMPix] = []
     func horos_pixArray(_ index: Int) -> [DCMPix] { pixes }
 }
@@ -527,9 +538,11 @@ final class SUVWindowLevel {
     let viewer: SUVDriver
     init(viewer: SUVDriver) { self.viewer = viewer }
 }
-''' + suv_interval + '''
 extension SUVWindowLevel {
-''' + suv_update + suv_slices + '''}
+''' + suv_update + suv_slices + '''
+    /// What the sheet says of the scale is text of the panel, not of the form.
+    private func showSUVReference(_ pix: DCMPix, scale: Double?, edit: SUVEdit? = nil) {}
+}
 func HorosSUVValidate(_ form: HorosFormView, _ acquisition: Date) -> Int {
     suvAlertCount = 0
     let pix = DCMPix()
@@ -554,6 +567,7 @@ func HorosSUVValidate(_ form: HorosFormView, _ acquisition: Date) -> Int {
                     '-strict-concurrency=complete', '-warnings-as-errors',
                     *date_flags, '-import-objc-header', str(tmp/'Dates.h'),
                     str(root/'Horos/Sources/HorosModernControls.swift'), str(root/'Horos/Sources/ToolBarNSWindow.swift'),
+                    *([] if suv_objc else [str(root/'Horos/Sources/TypedNumber.swift')]),
                     str(root/'Horos/Sources/ToolbarPolicy.swift'), str(root/'Horos/Sources/ToolbarImage.swift'),
                     str(root/'Horos/Sources/ToolbarMenuBridge.swift'), str(tmp/'main.swift'), *suv_swift,
                     *date_objects, '-L', str(modules), '-lIsiXDICOMFile', '-lIsiXImaging',

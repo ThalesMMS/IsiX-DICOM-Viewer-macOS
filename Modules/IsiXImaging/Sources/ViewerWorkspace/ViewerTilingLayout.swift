@@ -177,6 +177,15 @@ public struct ViewerTilingLayout: Sendable, Equatable {
         public var viewer: Int
         public var frame: CGRect
 
+        /// Adjacent columns share a boundary. Round both edges to whole
+        /// points before sizing the window so a fractional column width
+        /// cannot leave a gap or extend past the end of the row.
+        public var windowFrame: CGRect {
+            let left = CGFloat(roundf(Float(frame.minX)))
+            let right = CGFloat(roundf(Float(frame.maxX)))
+            return CGRect(x: left, y: frame.origin.y, width: right - left, height: frame.height)
+        }
+
         public init(viewer: Int, frame: CGRect) {
             self.viewer = viewer
             self.frame = frame
@@ -367,6 +376,10 @@ public struct ViewerTilingLayout: Sendable, Equatable {
 
         var rows = options.rows
         var columns = options.columns
+        // The grid is a hanging protocol's, which is that of each screen: the
+        // opening gives as many series as the grid holds on all of them. The
+        // grid of the menus and the default one are those of all the screens.
+        var isProtocolGrid = false
 
         if let request {
             let lowerRows = request.rows ?? 0, lowerColumns = request.columns ?? 0
@@ -385,12 +398,15 @@ public struct ViewerTilingLayout: Sendable, Equatable {
             if upperRows != 0 && upperColumns != 0 {
                 rows = upperRows
                 columns = upperColumns
+                isProtocolGrid = true
             } else if upperRows != 0 {
                 rows = upperRows
                 columns = Int32(floor(Double(Float(viewerCount) / Float(rows))))
             } else if upperColumns != 0 {
                 columns = upperColumns
                 rows = Int32(floor(Double(Float(viewerCount) / Float(columns))))
+            } else if lowerRows == 0 && lowerColumns == 0 {
+                isProtocolGrid = options.hasHangingProtocol
             }
         } else if !options.hasHangingProtocol || viewerCount < rows * columns {
             if landscape {
@@ -400,6 +416,8 @@ public struct ViewerTilingLayout: Sendable, Equatable {
                 columns = numberOfMonitors
                 rows = 2
             }
+        } else {
+            isProtocolGrid = true
         }
 
         if rows <= 0 {
@@ -414,10 +432,17 @@ public struct ViewerTilingLayout: Sendable, Equatable {
         let fixedRows = request?.rows != nil
         let fixedColumns = request?.columns != nil
 
-        // Excess viewers: room is made for them.
+        // The viewers of a protocol that fill more than one screen are shared
+        // among all of them, one more on the first ones: a grid not full
+        // leaves no screen empty.
+        let sharesScreens = isProtocolGrid && viewerCount > rows * columns
+        let protocolRows = rows, protocolColumns = columns
+
+        // Excess viewers: room is made for them, on the other screens first
+        // when the grid is a protocol's.
         if viewerCount > rows * columns {
             let viewerCountPerScreen = Float(viewerCount) / Float(numberOfMonitors)
-            var columnsPerScreen = Int32(ceil(Double(Float(columns) / Float(numberOfMonitors))))
+            var columnsPerScreen = isProtocolGrid ? columns : Int32(ceil(Double(Float(columns) / Float(numberOfMonitors))))
 
             while viewerCountPerScreen > Float(rows * columnsPerScreen) {
                 if fixedRows {
@@ -464,6 +489,12 @@ public struct ViewerTilingLayout: Sendable, Equatable {
             // One study per screen; the last screen takes the studies left.
             var columnsForThisScreen = Int32(ceil(Double(Float(columns) / Float(numberOfMonitors))))
             var rowsForThisScreen = rows
+            if sharesScreens {
+                // The grid made for equal shares may be narrower than the
+                // protocol's, which a study with more viewers fills.
+                columnsForThisScreen = max(columnsForThisScreen, protocolColumns)
+                rowsForThisScreen = max(rowsForThisScreen, protocolRows)
+            }
 
             var i: Int32 = 0
             while i < numberOfMonitors && Int(i) < studies.count {
@@ -534,20 +565,13 @@ public struct ViewerTilingLayout: Sendable, Equatable {
             lastRows = 1
             lastColumns = viewerCount
         } else if viewerCount <= columns {
-            // One row, one column more on the first screens.
-            let columnsPerScreen = Int32(ceil(Double(Float(columns) / Float(numberOfMonitors))))
-            let extraViewers = viewerCount % numberOfMonitors
-
+            // One row, one viewer more on the first screens: each screen is
+            // divided by the viewers it has, whatever the columns asked for,
+            // so that no window leaves it or covers the next one's.
             for i in 0..<viewerCount {
-                let monitorIndex = i / columnsPerScreen
-                let viewerPosition = i % columnsPerScreen
+                let (monitorIndex, viewerPosition, viewersOnScreen) = Self.share(of: i, viewerCount: viewerCount, screens: numberOfMonitors)
                 var frame = screens[Int(monitorIndex)].rowRect
-
-                if monitorIndex < extraViewers {
-                    frame.size.width /= CGFloat(columnsPerScreen)
-                } else {
-                    frame.size.width /= CGFloat(columnsPerScreen - 1)
-                }
+                frame.size.width /= CGFloat(viewersOnScreen)
 
                 frame.origin.x += frame.size.width * CGFloat(viewerPosition)
 
@@ -571,12 +595,15 @@ public struct ViewerTilingLayout: Sendable, Equatable {
 
             if viewerCount != 0 {
                 for i in 0..<viewerCount {
-                    monitorIndex = i / (columnsPerScreen * rowsPerScreen)
+                    monitorIndex = sharesScreens ? Self.share(of: i, viewerCount: viewerCount, screens: numberOfMonitors).screen
+                        : i / (columnsPerScreen * rowsPerScreen)
 
                     if monitorIndex == numberOfMonitors { monitorIndex = numberOfMonitors - 1 }
 
                     if monitorIndex != previousIndex {
-                        placements += Self.grid(viewersForThisScreen, monitorIndex: previousIndex, screens: screens, numberOfMonitors: numberOfMonitors,
+                        // A shared screen may have empty cells: each is the last one, for the stretching.
+                        placements += Self.grid(viewersForThisScreen, monitorIndex: previousIndex, screens: screens,
+                                                numberOfMonitors: sharesScreens ? previousIndex + 1 : numberOfMonitors,
                                                 rowsPerScreen: rowsPerScreen, columnsPerScreen: columnsPerScreen,
                                                 stretchesWindows: options.stretchesWindows)
                         viewersForThisScreen.removeAll()
@@ -618,6 +645,18 @@ public struct ViewerTilingLayout: Sendable, Equatable {
     }
 
     // MARK: - Helpers
+
+    /// The screen of the viewer at `place` when `viewerCount` viewers, at
+    /// least one per screen, are shared among `screens`, one more on the first
+    /// ones; its position there, and how many viewers that screen has.
+    static func share(of place: Int32, viewerCount: Int32, screens: Int32) -> (screen: Int32, position: Int32, viewers: Int32) {
+        let fewest = viewerCount / screens, extra = viewerCount % screens
+        let onFirstScreens = extra * (fewest + 1)
+        if place < onFirstScreens {
+            return (place / (fewest + 1), place % (fewest + 1), fewest + 1)
+        }
+        return (extra + (place - onFirstScreens) / fewest, (place - onFirstScreens) % fewest, fewest)
+    }
 
     /// The frames of a grid of `rowsPerScreen` × `columnsPerScreen` windows
     /// on one screen, row after row from the top. On the last screen the

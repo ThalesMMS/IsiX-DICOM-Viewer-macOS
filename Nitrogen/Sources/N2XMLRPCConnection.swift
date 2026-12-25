@@ -65,7 +65,8 @@ public protocol N2XMLRPCConnectionDelegate: NSObjectProtocol {
 
 /// One connection of the XML-RPC interface: it reads a request from the bytes
 /// received so far, calls the delegate's method and writes the answer, then
-/// closes after the answer has left or after its 10-second deadline.
+/// closes after the answer has left. The request has 10 seconds to arrive, and
+/// the answer 10 more to leave; the method in between takes the time it needs.
 ///
 /// The connection does not touch the network: a subclass carries the bytes
 /// (XMLRPCInterfaceConnection, over the interface's listener) and names the
@@ -106,8 +107,12 @@ open class N2XMLRPCConnection: N2Connection {
     /// @synchronized blocks did, since close() may come from another thread.
     final var timeout: Timer?
     private let lock = NSLock()
+    /// Whether the deadline waits for the method to end; under `lock`, and
+    /// cleared by close(), after which no deadline starts again.
+    private var deadlineSuspended = false
 
-    /// How long a connection may stay open, from open() to its answer.
+    /// How long the request may take to arrive, from open(), and then the
+    /// answer to leave.
     static let deadline: TimeInterval = 10
 
     public override init() {
@@ -135,19 +140,41 @@ open class N2XMLRPCConnection: N2Connection {
 
     /// Starts the deadline, on the current thread's run loop.
     open override func open() {
-        lock.withLock {
-            timeout?.invalidate()
-            timeout = Timer.scheduledTimer(timeInterval: Self.deadline, target: self,
-                                           selector: #selector(timeoutDidFire(_:)), userInfo: nil, repeats: false)
-        }
+        lock.withLock { startDeadline() }
 
         super.open()
+    }
+
+    /// With `lock` held.
+    private func startDeadline() {
+        timeout?.invalidate()
+        timeout = Timer.scheduledTimer(timeInterval: Self.deadline, target: self,
+                                       selector: #selector(timeoutDidFire(_:)), userInfo: nil, repeats: false)
+    }
+
+    /// Runs `body`, which carries out a request that has arrived whole, with
+    /// the deadline stopped, and starts a new one for the answer. Left running,
+    /// a deadline that passed during the method would fire as soon as this
+    /// thread is back in its run loop, and close the connection on an answer
+    /// that has only been queued. A connection never opened has none.
+    private func withDeadlineSuspended(_ body: () -> Void) {
+        lock.withLock {
+            deadlineSuspended = timeout != nil
+            timeout?.invalidate()
+            timeout = nil
+        }
+        body()
+        lock.withLock {
+            if deadlineSuspended { startDeadline() }
+            deadlineSuspended = false
+        }
     }
 
     open override func close() {
         lock.withLock {
             timeout?.invalidate()
             timeout = nil
+            deadlineSuspended = false
         }
 
         super.close()
@@ -202,7 +229,7 @@ open class N2XMLRPCConnection: N2Connection {
         if !request.isComplete { return }
 
         executed = true
-        handleRequest(request)
+        withDeadlineSuspended { handleRequest(request) }
     }
 
     /// Asked once per request, as soon as the headers are complete and before
@@ -229,7 +256,12 @@ open class N2XMLRPCConnection: N2Connection {
 
         let document: XMLDocument
         do {
-            document = try XMLDocument(data: content, options: [])
+            document = try XMLRPCRequestDocument.document(of: content)
+        } catch let refusal as XMLRPCCodingError {
+            // Whole or not, the request is answered: more of it changes nothing.
+            NSLog("--- XML-RPC request refused: it has a document type, or its values are nested too deep")
+            writeDocument(XMLRPCRequestContract.fault(forUnparsableRequest: refusal.reason).document, version: version)
+            return
         } catch {
             if !content.isEmpty {
                 // The parser's description quotes the place of the document it stopped at.
@@ -295,8 +327,6 @@ open class N2XMLRPCConnection: N2Connection {
 
                     debugLog("\tXMLRPC done, took %f seconds.", -dateBeforeCall.timeIntervalSinceNow)
 
-                    // A string that is not valid UTF-16 has no UTF-8 form: the
-                    // answer is then empty, as it was.
                     let responseData = try XMLRPCValueCoder.response(value: result, options: self.formatOptions)
                         .data(using: String.Encoding.utf8.rawValue) ?? Data()
                     self.writeResponse(XMLRPCHTTPResponse.methodResponse(responseData, version: version))

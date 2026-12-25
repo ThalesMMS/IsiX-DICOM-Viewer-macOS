@@ -5,10 +5,15 @@ The views of the three controls of the database window's toolbar - the time
 interval, the modality filter and the search field - are taken from the main
 nib of each language, laid out by DatabaseBrowserLayout and put in a toolbar:
 
-- each filter is as wide as the widest of its items needs and no wider, unless
-  the least width is: its cell, in the toolbar, gives every item it shows a
-  rect that holds the whole title, and at the least width, the one every
-  filter had, the widest item of a filter that grew is cut;
+- the filters are one item, one above the other and of one width, as wide as
+  the widest item of the two needs and no wider, unless the least width is:
+  the cell of each, in the toolbar, gives every item it shows a rect that holds
+  the whole title, and at the least width the widest item is cut;
+- Soundex is under the search field and as wide, and the rows of the two items
+  are on the same lines; the toolbar is high enough for both and every item,
+  an icon too, has its middle on one line, clear of its label;
+- the title of a sidebar pane and the square over a permanent scroller are one
+  background, with no divider;
 - the search field has the greatest width of its range while the toolbar has
   room, and is at the least one at the narrowest window that still shows every
   item: it gives what it can before an item goes to the overflow menu, and the
@@ -84,18 +89,23 @@ import AppKit
             let buttons = searchView.subviews.compactMap { $0 as? NSButton }
             let soundex = buttons[0], results = buttons[1]
             results.isHidden = true
-            for view in filters { DatabaseBrowserLayout.prepareFilterView(view) }
+            let filtersView = DatabaseBrowserLayout.filtersView(filters.enumerated().map { ($0.element, "Filter \($0.offset)") })
             DatabaseBrowserLayout.prepareSearchView(searchView)
             // Rebuilding/customizing the toolbar must not add duplicate constraints.
+            let constraints = searchView.constraints.count
             DatabaseBrowserLayout.prepareSearchView(searchView)
-            for view in filters { DatabaseBrowserLayout.prepareFilterView(view) }
+            precondition(searchView.constraints.count == constraints)
+            precondition(descendants(NSPopUpButton.self, in: filtersView).map { $0.toolTip } == ["Filter 0", "Filter 1"])
 
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 700),
                                   styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             // Toolbars of one identifier share their items, and this one is given more further down: each nib has its own.
             let toolbar = NSToolbar(identifier: .init("DatabaseLayoutTest-\(url.deletingPathExtension().lastPathComponent)"))
-            host.items = (filters + [searchView]).enumerated().map { index, view in
+            let icon = NSView()
+            icon.widthAnchor.constraint(equalToConstant: 32).isActive = true
+            icon.heightAnchor.constraint(equalToConstant: 32).isActive = true
+            host.items = [icon, filtersView, searchView].enumerated().map { index, view in
                 let item = NSToolbarItem(itemIdentifier: .init("control\(index)"))
                 item.label = "Filter \(index)"
                 item.view = view
@@ -103,6 +113,7 @@ import AppKit
             }
             toolbar.delegate = host
             toolbar.displayMode = .iconAndLabel
+            window.toolbarStyle = .expanded
             window.toolbar = toolbar
             split.frame = NSRect(x: 0, y: 0, width: 192, height: 600)
             window.contentView!.addSubview(split)
@@ -138,6 +149,39 @@ import AppKit
                 let header = table.headerView!
                 let headerFrame = header.convert(header.bounds, to: scroll)
                 precondition(!headerFrame.intersects(scroll.contentView.frame), "Header overlaps scrollable rows")
+                scroll.scrollerStyle = .legacy
+                scroll.hasVerticalScroller = true
+                scroll.tile()
+                func picture(_ view: NSView) -> NSBitmapImageRep {
+                    let image = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+                    view.cacheDisplay(in: view.bounds, to: image)
+                    return image
+                }
+                // A column wider than what the scroller leaves goes under it with the counts of the albums.
+                table.tableColumns[0].width = 400
+                scroll.tile()
+                precondition(table.frame.width <= scroll.contentView.frame.width + 0.5 && table.tableColumns[0].width > 100,
+                             "The rows are \(table.frame.width) points in \(scroll.contentView.frame.width)")
+                let corner = table.cornerView!
+                precondition(corner.frame.width >= 10 && header.superview!.frame.width + corner.frame.width >= scroll.frame.width - 6,
+                             "The pane's title and its corner end at \(header.superview!.frame.width + corner.frame.width) of \(scroll.frame.width) points")
+                // One background from the title to the edge of the pane, line by line, with no divider in it.
+                var drawn: [NSColor] = []
+                for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                    window.appearance = NSAppearance(named: appearance)
+                    let image = picture(header), square = picture(corner)
+                    for y in 0..<min(image.pixelsHigh, square.pixelsHigh) {
+                        let edge = image.colorAt(x: 1, y: y)!
+                        precondition(edge.alphaComponent == 1, "The title has no background of its own")
+                        for x in (image.pixelsWide * 9 / 10)..<image.pixelsWide {
+                            precondition(image.colorAt(x: x, y: y) == edge, "A divider in the pane's title, at \(x), \(y) of \(image.pixelsWide)")
+                        }
+                        precondition(square.colorAt(x: square.pixelsWide / 2, y: y) == edge, "The corner has another colour at line \(y)")
+                    }
+                    drawn.append(image.colorAt(x: 1, y: 2)!)
+                }
+                window.appearance = nil
+                precondition(drawn[0] != drawn[1], "The title does not follow the appearance")
                 // The pane's title names it and does nothing: no control look, no tracking, no resizing.
                 precondition(header is DatabaseSidebarHeaderView, "Sidebar title is still a clickable column header")
                 precondition(!(table.tableColumns.first?.headerCell.stringValue ?? "").isEmpty, "Sidebar title lost")
@@ -159,19 +203,34 @@ import AppKit
                     settle(window)
                     let searchFrame = search.convert(search.bounds, to: searchView)
                     let soundexFrame = soundex.convert(soundex.bounds, to: searchView)
-                    precondition(searchFrame.maxX + 4 <= soundexFrame.minX, "Soundex overlaps search")
-                    precondition(abs(searchFrame.midY - soundexFrame.midY) < 1)
+                    let above = searchView.isFlipped ? searchFrame.maxY <= soundexFrame.minY + 1 : searchFrame.minY + 1 >= soundexFrame.maxY
+                    precondition(above, "Soundex overlaps search: \(searchFrame) \(soundexFrame)")
                     precondition(search.frame.height >= search.intrinsicContentSize.height)
+                    precondition(searchView.bounds.insetBy(dx: -1, dy: -1).contains(searchFrame.union(soundexFrame)))
+                    precondition(abs(searchFrame.width - searchView.bounds.width) < 1)
                     if showResults {
                         let resultFrame = results.convert(results.bounds, to: searchView)
-                        precondition(soundexFrame.maxX + 4 <= resultFrame.minX)
+                        precondition(soundexFrame.maxX + 4 <= resultFrame.minX && abs(resultFrame.midY - soundexFrame.midY) < 1)
+                        precondition(resultFrame.maxX <= searchView.bounds.maxX + 1, "The result button is cut")
+                        precondition(resultFrame.width >= results.intrinsicContentSize.width - 1)
+                    } else {
+                        // The nib's button is drawn within its alignment rectangle: the two controls share both edges.
+                        let aligned = soundex.alignmentRect(forFrame: soundexFrame)
+                        precondition(abs(aligned.width - search.alignmentRect(forFrame: searchFrame).width) <= 2, "Soundex is as wide as the field")
                     }
-                    for view in filters {
-                        let popup = descendants(NSPopUpButton.self, in: view).first!
-                        let frame = popup.convert(popup.bounds, to: view)
-                        precondition(abs(frame.midY - view.bounds.midY) < 1)
-                        precondition(popup.frame.height >= popup.intrinsicContentSize.height)
-                        precondition(view.bounds.contains(frame))
+                    let popups = descendants(NSPopUpButton.self, in: filtersView)
+                    let lines = popups.map { $0.convert($0.bounds, to: nil).midY }
+                    precondition(popups.count == 2 && popups[0].frame.width == popups[1].frame.width && lines[0] > lines[1])
+                    precondition(popups.allSatisfy { $0.frame.height >= $0.intrinsicContentSize.height })
+                    precondition(filtersView.bounds.insetBy(dx: -1, dy: -1).contains(popups.map { $0.convert($0.bounds, to: filtersView) }.reduce(.null) { $0.union($1) }))
+                    precondition(abs(lines[0] - search.convert(search.bounds, to: nil).midY) < 1 && abs(lines[1] - soundex.convert(soundex.bounds, to: nil).midY) < 1,
+                                 "The rows of the filters and of the search are not on the same lines")
+                    // The toolbar grows with them, and an icon stays in their middle.
+                    let middles = [icon, filtersView, searchView].map { $0.convert($0.bounds, to: nil).midY }
+                    precondition(middles.allSatisfy { abs($0 - middles[0]) < 1 }, "The items are not centred: \(middles)")
+                    if mode == .iconAndLabel {
+                        let bar = filtersView.superview!.convert(filtersView.superview!.bounds, to: nil)
+                        precondition(filtersView.convert(filtersView.bounds, to: nil).minY >= bar.minY + 16, "The filters cover their label")
                     }
                 }
             }
@@ -179,8 +238,9 @@ import AppKit
             toolbar.displayMode = .iconAndLabel
             results.isHidden = true
             settle(window)
-            // Each filter shows whichever of its items is chosen whole, and is no wider than the widest asks.
+            // Each filter shows whichever of its items is chosen whole, and is no wider than the widest of both asks.
             var filterWidths: [CGFloat] = []
+            var widestOfBoth: CGFloat = 0, isCut = false
             for view in filters {
                 let popup = descendants(NSPopUpButton.self, in: view).first!
                 let cell = popup.cell as! NSPopUpButtonCell
@@ -200,13 +260,15 @@ import AppKit
                 popup.setFrameSize(NSSize(width: DatabaseBrowserLayout.filterMinimumWidth, height: frame.height))
                 let cutAtLeastWidth = cell.titleRect(forBounds: popup.bounds).width < widest.rounded(.up) - 0.5
                 popup.frame = frame
-                precondition(frame.width < DatabaseBrowserLayout.filterMinimumWidth + 6 || cutAtLeastWidth,
-                             "\(name): \"\(widestItem?.title ?? "")\" is whole at the least width, in a filter of \(frame.width) points")
+                isCut = isCut || cutAtLeastWidth
+                widestOfBoth = max(widestOfBoth, widest)
                 popup.selectItem(at: 0)
-                precondition(popup.frame.width == DatabaseBrowserLayout.filterWidth(itemWidths: [widest]),
-                             "\(name): a filter of \(popup.frame.width) points for an item of \(widest)")
                 filterWidths.append(popup.frame.width)
             }
+            precondition(filterWidths[0] < DatabaseBrowserLayout.filterMinimumWidth + 6 || isCut,
+                         "\(name): every item is whole at the least width, in filters of \(filterWidths) points")
+            precondition(filterWidths.allSatisfy { $0 == DatabaseBrowserLayout.filterWidth(itemWidths: [widestOfBoth]) },
+                         "\(name): filters of \(filterWidths) points for an item of \(widestOfBoth)")
             // The search field: the greatest width of its range while the toolbar has room, the least one at the
             // narrowest window that still shows every item.
             host.fillers = (0..<8).map { index in
@@ -235,7 +297,8 @@ import AppKit
                 if showsEveryItem(at: middle) { whole = middle } else { cut = middle }
             }
             precondition(showsEveryItem(at: whole))
-            precondition(search.frame.width == range.lowerBound,
+            // The narrowest window is known to four points, and what is over goes to the field.
+            precondition(search.frame.width >= range.lowerBound && search.frame.width < range.lowerBound + 4,
                          "\(name): the search field has \(search.frame.width) points at \(whole), the narrowest window with every item")
             precondition(filters.map { descendants(NSPopUpButton.self, in: $0).first!.frame.width } == filterWidths,
                          "\(name): a filter gave width to the toolbar")
@@ -286,5 +349,6 @@ with tempfile.TemporaryDirectory(prefix='horos-database-browser-') as folder:
     swift.write_text(code)
     binary = work / 'test'
     subprocess.run(['xcrun', 'swiftc', *process_graph_stand_in.swift_flags(work / 'isix'),
-                    str(root / 'Horos/Sources/DatabaseBrowserLayout.swift'), str(swift), '-o', str(binary)], check=True)
+                    str(root / 'Horos/Sources/DatabaseBrowserLayout.swift'), str(root / 'Horos/Sources/NSSplitViewSave.swift'),
+                    str(swift), '-o', str(binary)], check=True)
     subprocess.run([str(binary), *map(str, nibs)], check=True)

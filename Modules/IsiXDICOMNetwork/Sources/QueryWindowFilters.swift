@@ -14,8 +14,7 @@ import IsiXPreferences
 /// The filters of the Query window as one value: what was typed and chosen in
 /// it, the nodes to ask, and the retrieve settings a preset keeps with them.
 ///
-/// The window's presets (`QRPresets`), its saved settings
-/// (`savedDICOMQuerySettings`) and the instances of the automatic query keep
+/// The window's presets (`QRPresets`) and the instances of the automatic query keep
 /// these filters as a dictionary with the keys the window has always written.
 /// `init(propertyList:)` reads such a dictionary the way the window read it:
 /// a number may also be given as text, and a value of the wrong type counts as
@@ -53,6 +52,10 @@ public struct QueryWindowFilters: Equatable, Sendable {
     public var nodes: [String]?
     /// The AE title of each of those nodes, by position.
     public var nodeAETitles: [String]?
+    /// All that is known of each of those nodes, by position, to find it again
+    /// when its address or AE title changes or another node has them too; nil
+    /// in a preset of an earlier version.
+    var savedReferences: [QueryNodeReference]?
     public var patientName: String?
     public var patientID: String?
     public var accessionNumber: String?
@@ -84,6 +87,31 @@ public struct QueryWindowFilters: Equatable, Sendable {
     public var retrieveSettings: [String: PropertyListValue] = [:]
 
     public init() {}
+
+    /// The nodes to ask, in order; empty when the preset names none.
+    ///
+    /// What else was saved of a node counts only beside the same address and
+    /// AE title: an earlier version that saves other nodes in an instance
+    /// leaves there what it does not know, of the nodes before.
+    public var nodeReferences: [QueryNodeReference] {
+        get {
+            (nodes ?? []).enumerated().map { index, address in
+                let titles = nodeAETitles ?? [], references = savedReferences ?? []
+                let plain = QueryNodeReference(address: address, aeTitle: index < titles.count ? titles[index] : nil)
+                guard index < references.count, references.count == nodes?.count, references[index].address == plain.address,
+                      references[index].aeTitle == plain.aeTitle else { return plain }
+                return references[index]
+            }
+        }
+        set {
+            let references = newValue.map {
+                QueryNodeReference(address: $0.address ?? "", aeTitle: $0.aeTitle ?? "", identifier: $0.identifier, name: $0.name)
+            }
+            nodes = references.map { $0.address ?? "" }
+            nodeAETitles = references.map { $0.aeTitle ?? "" }
+            savedReferences = references
+        }
+    }
 
     /// The search field shown, nil when the tab is none of them.
     public var field: QueryWindowField? {
@@ -143,6 +171,34 @@ public struct QueryWindowFilters: Equatable, Sendable {
         .studyDescription, .studyComments, .customField,
     ]
 
+    // MARK: The retrieve settings
+
+    /// Takes the retrieve settings of `preferences`, as a preset or an instance
+    /// of the automatic query keeps them. The Query window (`automatic` false)
+    /// has none: only the automatic query retrieves by itself, and both windows
+    /// share these preferences.
+    public mutating func readRetrieveSettings(from preferences: any PreferenceStore, automatic: Bool) {
+        guard automatic else { return }
+        for key in Self.retrieveSettingKeys {
+            if let value = preferences.object(forKey: key.rawValue).flatMap(PropertyListValue.init) {
+                retrieveSettings[key.rawValue] = value
+            }
+        }
+    }
+
+    /// Gives the retrieve settings to `preferences`, when the automatic query's
+    /// window shows these filters. Shown in the Query window, a preset that has
+    /// them, as those saved there by earlier versions do, leaves alone what the
+    /// automatic query is running with.
+    public func writeRetrieveSettings(to preferences: any PreferenceStore, automatic: Bool) {
+        guard automatic else { return }
+        for key in Self.retrieveSettingKeys {
+            if let value = retrieveSettings[key.rawValue] {
+                preferences.set(value.object, forKey: key.rawValue)
+            }
+        }
+    }
+
     // MARK: The dictionary of a preset
 
     /// The filters of a preset dictionary.
@@ -151,6 +207,9 @@ public struct QueryWindowFilters: Equatable, Sendable {
 
         nodes = value(.dicomNodes) as? [String]
         nodeAETitles = value(.dicomNodesAETitle) as? [String]
+        savedReferences = (value(.dicomNodesReference) as? [Any])?.map {
+            QueryNodeReference(propertyList: $0) ?? QueryNodeReference(address: nil, aeTitle: nil)
+        }
         for field in Self.textFields {
             setText(value(Self.presetKey(of: field)) as? String, of: field)
         }
@@ -181,13 +240,9 @@ public struct QueryWindowFilters: Equatable, Sendable {
 
     /// The dictionary of the preset, with the keys the window writes.
     public var propertyList: [String: Any] {
-        var list: [String: Any] = [:]
+        var list = nodesPropertyList
         func set(_ key: AutoQueryInstance.Key, _ object: Any?) { list[key.rawValue] = object }
 
-        if let nodes {
-            set(.dicomNodes, nodes)
-            set(.dicomNodesAETitle, nodeAETitles ?? [])
-        }
         for field in Self.textFields {
             set(Self.presetKey(of: field), text(of: field))
         }
@@ -211,6 +266,15 @@ public struct QueryWindowFilters: Equatable, Sendable {
         for (key, setting) in retrieveSettings {
             list[key] = setting.object
         }
+        return list
+    }
+
+    /// The part of the dictionary that names the nodes; empty when there are none.
+    var nodesPropertyList: [String: Any] {
+        guard let nodes else { return [:] }
+        var list: [String: Any] = [AutoQueryInstance.Key.dicomNodes.rawValue: nodes,
+                                   AutoQueryInstance.Key.dicomNodesAETitle.rawValue: nodeAETitles ?? []]
+        list[AutoQueryInstance.Key.dicomNodesReference.rawValue] = savedReferences?.map(\.propertyList)
         return list
     }
 
@@ -283,6 +347,10 @@ public struct QueryWindowQuery: Equatable, Sendable {
     }
 
     public var filters: [Filter] = []
+    /// The StudyDate and StudyTime to ask with in turn, in place of those of
+    /// `filters`, when the last hours or minutes began on an earlier day
+    /// (`QueryDateFilter.Criteria.days`); empty when `filters` is the whole query.
+    public var days: [QueryDateFilter.DayQuery] = []
     /// Whether a field, a date or a modality was asked for. A query that asks
     /// for nothing may take long: the window asks first, or refuses it.
     public var asksForSomething = false
@@ -348,6 +416,7 @@ extension QueryWindowFilters {
                                                 allowFutureQuery: settings.allowsFutureQuery, timeZone: timeZone)
         query.unknownDateChoice = criteria.unknownTag
         if settings.allowsStudyDate {
+            query.days = criteria.days
             if let date = QueryDateFilter.studyDateValue(criteria.date, now: now, allowFutureQuery: settings.allowsFutureQuery,
                                                          timeZone: timeZone) {
                 send("StudyDate", date)

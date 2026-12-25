@@ -22,6 +22,8 @@ three, the least and the most an algorithm has:
   field as with three;
 * the controller keeps the form under its constraints when the nib gives it a
   height;
+* 3D Preview, like the 3D growing mode, is enabled only when the images are a
+  volume (dataVolumic);
 * the check of overlaps itself reports two controls put one over the other.
 
 An optional directory argument receives a PNG image of the panel in each language.
@@ -51,7 +53,8 @@ let app = NSApplication.shared
 app.appearance = NSAppearance(named: .aqua)
 final class Owner: NSObject {
     @objc var params: HorosFormView?
-    @objc var dataVolumic: Bool { true }
+    @objc let dataVolumic: Bool
+    init(volumic: Bool = true) { dataVolumic = volumic }
     override func value(forUndefinedKey key: String) -> Any? { nil }
     override func setValue(_ value: Any?, forUndefinedKey key: String) {}
     @objc func preview(_ sender: Any?) {}
@@ -137,8 +140,25 @@ func overlaps(_ list: [(String, NSRect)]) -> [String] {
     return (window, found)
 }
 
+/// Whether the panel offers the 3D preview over a series that is `volumic`.
+@MainActor func offers3DPreview(_ c: Case, volumic: Bool) -> Bool? {
+    let owner = Owner(volumic: volumic)
+    var objects: NSArray?
+    NSNib(nibData: try! Data(contentsOf: URL(fileURLWithPath: c.nib)), bundle: nil).instantiate(withOwner: owner, topLevelObjects: &objects)
+    func find(_ view: NSView) -> NSButton? {
+        let bound = view.infoForBinding(.value)?[.observedKeyPath] as? String
+        if let button = view as? NSButton, bound == "values.preview3DGrowingRegion" { return button }
+        return view.subviews.lazy.compactMap(find).first
+    }
+    let window = (objects as! [Any]).compactMap { $0 as? NSWindow }.first!
+    objc_setAssociatedObject(window, "owner", owner, .OBJC_ASSOCIATION_RETAIN)
+    return find(window.contentView!)?.isEnabled
+}
+
 MainActor.assumeIsolated {
 for c in cases {
+    if offers3DPreview(c, volumic: true) != true { failures.append("\(c.language): a volume has no 3D preview") }
+    if offers3DPreview(c, volumic: false) != false { failures.append("\(c.language): 3D Preview is offered for images that are no volume") }
     let (one, _) = panel(c, fields: 1)
     let (three, found) = panel(c, fields: 3)
     if one.frame.size != three.frame.size { failures.append("\(c.language): the panel changes size with the fields of the algorithm") }

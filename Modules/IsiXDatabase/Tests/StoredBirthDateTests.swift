@@ -70,6 +70,19 @@ import Testing
         #expect(StoredBirthDate.day(of: home, identifierDay: "19691231", writtenIn: saoPaulo) == "19700101")
     }
 
+    @Test func oneDayIsOneWhereverTwoStudiesWereImported() {
+        let auckland = TimeZone(identifier: "Pacific/Auckland")!
+        for zone in [saoPaulo, paris, chicago, auckland] {
+            for current in [saoPaulo, manaus, auckland] {
+                #expect(StoredBirthDate.day(of: stored("19700101", in: zone), identifierDay: "19700101", readIn: current) == "19700101")
+            }
+        }
+        // A day after, though in the east it is within a day of the identifier's; and the identifier of another patient.
+        #expect(StoredBirthDate.day(of: stored("19700102", in: auckland), identifierDay: "19700101", readIn: auckland) == "19700102")
+        #expect(StoredBirthDate.day(of: stored("19500101", in: saoPaulo), identifierDay: "19800101", readIn: saoPaulo) == "19500101")
+        #expect(StoredBirthDate.day(of: stored("19500101", in: saoPaulo), identifierDay: nil, readIn: saoPaulo) == "19500101")
+    }
+
     @Test func aTextThatIsNotADayHasNoMidnight() {
         #expect(StoredBirthDate.midnight(of: "19700231", in: saoPaulo) == nil)
         #expect(StoredBirthDate.midnight(of: "1970011", in: saoPaulo) == nil)

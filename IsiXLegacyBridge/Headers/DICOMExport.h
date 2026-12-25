@@ -65,6 +65,7 @@ ISIX_LEGACY_CLASS(DICOMExport)
 - (void) setModalityAsSource: (BOOL) v;
 - (NSString*) seriesDescription;
 - (void) setSeriesDescription: (NSString*) desc;
+/// 5000 until it is set. Another number begins another series.
 - (void) setSeriesNumber: (long) no;
 - (void) beginSeriesWithNumber: (long) no;
 - (void) setDefaultWWWL: (long) ww :(long) wl;

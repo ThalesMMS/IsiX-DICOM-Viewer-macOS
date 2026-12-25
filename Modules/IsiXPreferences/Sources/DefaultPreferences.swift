@@ -55,26 +55,19 @@ public final class DefaultPreferences: NSObject {
 
     /// A new dictionary at each call, which the caller may change. `viewer` is
     /// the application, false for the Decompress helper; `appStore` the build for
-    /// the Mac App Store. A super-sampling the user stored below the default is
-    /// raised to it in the standard preferences.
+    /// the Mac App Store. No preference is written.
     @objc(defaultsForViewer:appStore:)
     public static func defaults(forViewer viewer: Bool, appStore: Bool) -> NSMutableDictionary {
-        defaults(in: .current(viewer: viewer, appStore: appStore), store: UserDefaults.standard)
+        defaults(in: .current(viewer: viewer, appStore: appStore))
     }
 
-    /// The registered values of the catalog in `environment`, raising in `store`
-    /// a super-sampling stored below the default.
-    public static func defaults(in environment: PreferenceEnvironment, store: any PreferenceStore) -> NSMutableDictionary {
+    /// The registered values of the catalog in `environment`.
+    public static func defaults(in environment: PreferenceEnvironment) -> NSMutableDictionary {
         let values = NSMutableDictionary()
         for key in catalog {
             if let value = key.registration?.value(in: environment) {
                 values[key.name] = value
             }
-        }
-        let superSampling = VolumeRenderingPreferences.superSampling
-        let minimum = Float.reading(values[superSampling.name])
-        if store[superSampling] < minimum {
-            store.set(minimum, for: superSampling)
         }
         return values
     }

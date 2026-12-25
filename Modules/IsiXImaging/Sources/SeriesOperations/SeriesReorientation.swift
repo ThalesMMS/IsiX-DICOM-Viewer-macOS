@@ -112,3 +112,28 @@ public struct SeriesReorientation: Sendable, Equatable {
         }
     }
 }
+
+/// What a viewer does when it is asked for the plane of another orientation tool.
+public enum PlaneChangeWay: Sendable, Equatable {
+    /// The plane is the one shown.
+    case none
+    /// The plane is the one of the files: the series is read from them again,
+    /// with all its slices and the ROIs saved with these. A reslice of a
+    /// reslice has other slices, which have no ROIs and save none.
+    case readFiles
+    /// The slices shown are resliced.
+    case reslice
+
+    /// From the tool `current` to `target`, by their tags. `filesPlane` is the
+    /// tool of the files the slices shown were made of by changes of plane
+    /// alone; nil for any other slices. `isEdited`: something was done to them
+    /// that is in no file and that the reading would undo, a cut or a filter,
+    /// which a reslice keeps. A series of several time points is resliced.
+    public init(from current: Int, to target: Int, filesPlane: Int?, isEdited: Bool, timePoints: Int) {
+        if current == target {
+            self = .none
+        } else {
+            self = target == filesPlane && !isEdited && timePoints == 1 ? .readFiles : .reslice
+        }
+    }
+}

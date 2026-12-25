@@ -51,7 +51,6 @@ import Foundation
 public final class FrameLoad: NSObject {
     private var layout = FrameLayout(width: 0, height: 0, bitsAllocated: 16, bitsStored: 16, isSigned: false, slope: 1, offset: 0)
     private var photometry = FramePhotometry(bitsAllocated: 16, planarConfiguration: 0)
-    private var overlays: [OverlayBitmap] = []
     private var raised: AttributeReadException?
 
     // MARK: - what the image declares
@@ -72,6 +71,17 @@ public final class FrameLoad: NSObject {
         layout.offset = offset
     }
 
+    /// Reads High Bit (0028,0102), which places the samples in the words of
+    /// frames that keep them: native ones, and RLE, which packs the words as
+    /// they are. The other codecs give samples that begin at bit 0, whatever
+    /// the object still says.
+    public func readHighBit(from dataset: DICOMAttributeSource, transferSyntax: String?, isEncapsulated: Bool) {
+        layout.highBit = nil
+        guard !isEncapsulated || transferSyntax == "1.2.840.10008.1.2.5",
+              let highBit = AttributeValueCoercion.numberValue(dataset, "HighBit", file: file) else { return }
+        layout.highBit = Int16(truncatingIfNeeded: AttributeValueCoercion.int(highBit))
+    }
+
     @objc public var planarConfiguration: Int {
         get { photometry.planarConfiguration }
         set { photometry.planarConfiguration = newValue }
@@ -84,15 +94,15 @@ public final class FrameLoad: NSObject {
     /// The preference that 32-bit Pixel Data always holds integers.
     @objc public var thirtyTwoBitPixelsAreIntegers = false
 
-    /// An overlay plane to draw into the pixels. Only the planes to be shown
-    /// are added; the bitmap must outlive the loading.
-    @objc(addOverlay:rows:columns:originX:originY:)
-    public func addOverlay(_ pixels: UnsafePointer<UInt8>?, rows: Int32, columns: Int32, originX: Int32, originY: Int32) {
-        guard let pixels else { return }
-        overlays.append(OverlayBitmap(pixels: pixels, rows: rows, columns: columns, originX: originX, originY: originY))
-    }
+    /// The step of a modality LUT that is a table, which the image applies to
+    /// the samples of a whole grey frame before its VOI LUT (`FrameLoader`).
+    public var modalityLUT: ((UnsafeMutablePointer<UInt16>) -> Bool)?
 
     // MARK: - loading
+
+    public func measurements(of bytes: NSData?, dataset: DICOMAttributeSource, frame: Int) -> QuantitativeFrame? {
+        QuantitativeFrame.integer(bytes, layout: layout, dataset: dataset, frame: frame)
+    }
 
     /// The frame's position along the normal: an RT Dose object's frames are
     /// planes of one grid, each placed by its Grid Frame Offset Vector value
@@ -133,7 +143,7 @@ public final class FrameLoad: NSObject {
             try photometry.read(from: dataset, frameLength: length, width: layout.width, height: layout.height,
                                 keepsNuclearMedicinePolarity: keepsNuclearMedicinePolarity, file: file)
             var loader = FrameLoader(layout: layout, photometry: photometry, externalImage: externalImage)
-            loader.overlays = overlays
+            loader.modalityLUT = modalityLUT
             loader.voiLUT = voiLUT
             if photometry.bitsAllocated == 32 && !photometry.isRGB {
                 loader.thirtyTwoBitWordsAreIntegers = dataset.attributeValue(withName: "PixelRepresentation") != nil

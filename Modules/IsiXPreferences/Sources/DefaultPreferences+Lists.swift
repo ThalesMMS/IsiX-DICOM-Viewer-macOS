@@ -121,6 +121,7 @@ extension ViewerPreferences {
             "",     //ResliceAxialHotKeyAction
             "",     //ResliceCoronalHotKeyAction
             "",     //ResliceSagittalHotKeyAction
+            "",     //CobbAngleHotKeyAction
         ]
         var hotKeys: [String: Int] = [:]
         // A key listed twice keeps its last action (\ is the dictation's).

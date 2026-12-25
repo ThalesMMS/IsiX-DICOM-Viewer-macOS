@@ -83,7 +83,7 @@ def body(text, signature):
 
 def declaration(text, name):
     """The line that declares the stored property `name`, or None."""
-    match = re.search(rf'^[ \t]*(?:private[ \t]+)?(?:(?:weak|unowned(?:\(unsafe\))?)[ \t]+)?var[ \t]+{re.escape(name)}[ \t]*:[^\n]*$',
+    match = re.search(rf'^[ \t]*(?:private(?:\(set\))?[ \t]+)?(?:(?:weak|unowned(?:\(unsafe\))?)[ \t]+)?var[ \t]+{re.escape(name)}[ \t]*:[^\n]*$',
                       text, re.M)
     return match.group(0).strip() if match else None
 

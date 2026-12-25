@@ -15,6 +15,10 @@ to set. The senders are the palette of each window's own nib, compiled and
 loaded with the class the nib names, each cell clicked in turn; a plain
 NSMatrix; another subclass of NSMatrix; and a menu item.
 
+Read from the sources: a view that fills the window, and the views that come
+back, change the tool only as EnlargedViewTool of IsiXImaging says, which has
+tests of its own, and never through the action that shows the patient crosshair.
+
 `<git revision>` as an optional argument reads the two viewers from that
 revision: that is the negative control.
 """
@@ -219,5 +223,16 @@ with tempfile.TemporaryDirectory(prefix='horos-orthogonal-tool-palette-') as fol
     sys.stderr.write(result.stderr)
     if result.returncode:
         sys.exit(1)
+
+# What a view filling the window does with the tool: the rule's, in every way in and out of it.
+mpr, petct = source_of('OrthogonalMPRViewer'), source_of('OrthogonalMPRPETCTViewer')
+filling = block(mpr, 'public dynamic func fullWindowView(', 'OrthogonalMPRViewer fullWindowView')
+if (filling.count('enlargedViewTool.returning(with:') != 1 or filling.count('enlargedViewTool.enlarging(with:') != 1 or 'setCurrentTool(' in filling
+        or 'PatientCrosshair' in block(mpr, 'private func useTool(', 'OrthogonalMPRViewer useTool')):
+    sys.exit('FAIL: OrthogonalMPRViewer: a view filling the window takes the tool of the user, or shows the patient crosshair')
+for name, ways in (('fullWindowPlan', ('false', 'true')), ('fullWindowView', ('false', 'true')), ('fullWindowModality', ('false',))):
+    filling = block(petct, f'public dynamic func {name}(', f'OrthogonalMPRPETCTViewer {name}')
+    if any(filling.count(f'useToolOfViews(enlarging: {way})') != 1 for way in ways) or 'setCurrentTool(' in filling:
+        sys.exit(f'FAIL: OrthogonalMPRPETCTViewer: {name} takes the tool of the user')
 
 print('PASS: changeTool(_:) of both orthogonal viewers takes the tool from the clicked cell of any matrix')

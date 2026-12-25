@@ -60,6 +60,24 @@ else:
             failures.append(f'{name}: its structure differs from the English nib')
 
 controller = (root / 'Horos/Sources/PluginManagerController.swift').read_text(encoding='utf-8')
+footer = 'NSLocalizedString("IsiX does not validate plugins for clinical use."'
+if controller.count(footer) != 1 or not re.search(
+        r'func addClinicalUseNotice\(\).*?tabView\.superview.*?' + re.escape(footer) + r'.*?content\.addSubview\(notice\)',
+        controller, re.S):
+    failures.append('the two tabs must share a single clinical use notice outside their lists')
+if not re.search(r'func windowDidLoad\(\)\s*\{[^}]*addClinicalUseNotice\(\)', controller):
+    failures.append('the manager must add the shared notice when loading its window')
+focus = re.search(r'func windowDidBecomeMain\([^)]*\)\s*\{(.*?)\}', controller, re.S)
+if not focus or 'Alert' in focus.group(1) or 'addClinicalUseNotice' in focus.group(1):
+    failures.append('focusing the manager must neither show a dialog nor add another notice')
+# Opening the manager is no reason to close what is being read: no plugin is unloaded while the application runs.
+# The file has more than one window controller; the manager's is the one that lists the plugins.
+show = next((body for body in re.findall(r'override func showWindow\(.*?\n    \}\n', controller, re.S)
+             if 'refreshPluginList()' in body), '')
+if 'super.showWindow(sender)' not in show:
+    failures.append('PluginManagerController.swift no longer shows its window in showWindow: revisit the check below')
+elif re.search(r'ViewerController|ViewerRegistry|viewerRegistry|closeAllWindows|ViewerUnstoredROIs', show):
+    failures.append('opening the manager closes the viewers, or asks to')
 for gone in ('OSIRIX_PLUGIN_LIST', 'osirixPlugin', 'availableOsiriXPlugins', 'downloadOsiriXPlugin',
              'setOsiriXPluginDownloadURL', 'validatedInHorosBox',
              'HOROS_PLUGIN_LIST', 'HorosLoadPluginCatalog', 'horosPlugin', 'availableHorosPlugins', 'downloadHorosPlugin',

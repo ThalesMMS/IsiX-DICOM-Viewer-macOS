@@ -40,6 +40,8 @@ final class DCMPix: NSObject {
     /// What the file holds; nil for one that cannot be read.
     var file: (width: Int, height: Int, colour: Bool)?
     var loads = 0, computed = 0
+    /// The DICOM overlays, laid over the image and not in the picture kept.
+    var shownOverlay: OverlayLayer?
 
     func checkLoad() {
         guard loads == 0 else { return }
@@ -109,6 +111,21 @@ _ = pix.baseAddr
 let before = pix.computed
 image = pix.image()
 check(image != nil && rep(image!).pixelsWide == 16 && pix.computed == before + 1, "a picture already read was drawn \(pix.computed - before) times")
+
+// The DICOM overlays shown are white in the image, grey and colour, and the picture kept has none.
+for colour in [false, true] {
+    pix = DCMPix()
+    pix.file = (16, 16, colour)
+    pix.shownOverlay = [UInt8(1)].withUnsafeBufferPointer {
+        OverlayLayer([OverlayBitmap(pixels: $0.baseAddress!, rows: 1, columns: 1, originX: 3, originY: 2)], width: 16, height: 16)
+    }
+    image = pix.image()
+    let samples = colour ? 3 : 1, stroke = 2 * 16 + 3
+    let bytes = rep(image!).bitmapData!
+    check((0..<samples).allSatisfy { bytes[stroke * samples + $0] == 255 }, "the image does not show the overlay")
+    check(bytes[(stroke + 1) * samples] == (colour ? 4 : 8), "the overlay reached the pixel beside it")
+    check(UInt8(bitPattern: pix.horos_baseAddr![colour ? stroke * 4 + 1 : stroke]) == (colour ? 3 : 7), "the overlay was drawn in the picture kept")
+}
 print("PASS: the image of a picture is made from its file when nothing had read it, grey and colour, and is none when the file cannot be read")
 '''.replace('METHODS', methods)
 

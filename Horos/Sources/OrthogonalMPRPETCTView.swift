@@ -80,6 +80,20 @@ public final class OrthogonalMPRPETCTView: OrthogonalMPRView {
         self.controller()?.setBlendingFactor(f)
     }
 
+    /// Whether the PET over the image has the colours of its own row, even in
+    /// the PET mode that draws every fused series with the blending table. The
+    /// window opens with that table, and a table chosen in it is for both rows.
+    var drawsPETInColoursOfItsRow = false
+
+    public override dynamic func blendingColorTables(_ a: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>!, _ r: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>!,
+                                                     _ g: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>!, _ b: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>!) {
+        if drawsPETInColoursOfItsRow, let pet = self.horos_blending {
+            pet.colorTables(a, r, g, b)
+        } else {
+            super.blendingColorTables(a, r, g, b)
+        }
+    }
+
     @objc(superSetBlendingFactor:)
     public dynamic func superSetBlendingFactor(_ f: Float) {
         super.setBlendingFactor(f)

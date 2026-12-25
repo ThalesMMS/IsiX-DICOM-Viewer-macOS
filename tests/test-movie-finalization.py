@@ -10,7 +10,7 @@ import sources
 root=Path(__file__).resolve().parents[1]
 path=sources.source_path('QuicktimeExport')
 s=(subprocess.check_output(['git','show',sys.argv[1]+':'+str(path.relative_to(root))]).decode('utf-8') if len(sys.argv)>1 else sources.source_text('QuicktimeExport'))
-a=s.index('                if writer.status == .writing {\n                    writerInput?.markAsFinished()')
+a=s.rindex('                if writer.status == .writing {', 0, s.index('                    writerInput?.markAsFinished()'))
 b=s.index('                _ = (object as AnyObject?)?.perform(',a)
 body=s[a:b]
 code=r'''
@@ -19,6 +19,7 @@ import AVFoundation
 final class Writer {
  var status: AVAssetWriter.Status
  var fail = false, called = false
+ var end: CMTime?
  var error: Error?
  init(_ status: AVAssetWriter.Status) { self.status = status }
  func finishWriting(completionHandler: @escaping () -> Void) {
@@ -30,6 +31,7 @@ final class Writer {
   }
  }
  func cancelWriting() { status = .cancelled }
+ func endSession(atSourceTime time: CMTime) { end = time }
 }
 final class Input {
  func markAsFinished() {}
@@ -38,10 +40,12 @@ func fail(_ message: String) -> Never { FileHandle.standardError.write(("FAIL: "
 for scenario in 0..<5 {
  let writer = Writer(scenario == 3 ? .failed : .writing); writer.fail = scenario == 1
  let writerInput: Input? = Input()
+ let nextPresentationTimeStamp = CMTime(value: 17, timescale: 29)
  var completed = false, failed = scenario == 4, aborted = scenario == 2; var error: NSError? = nil
  _ = (failed, aborted)
 BODY
  if scenario == 0 && (!completed || writer.status != .completed) { fail("returned before writer finished") }
+ if scenario == 0 && writer.end != nextPresentationTimeStamp { fail("missing or rounded last frame duration") }
  if scenario == 1 && (completed || error?.code != 17) { fail("failed finalization reported success or lost error") }
  if (scenario == 2 || scenario == 4) && (completed || writer.called || writer.status != .cancelled) { fail("cancelled writer finalized") }
  if scenario == 3 && (completed || writer.called) { fail("failed writer finalized again") }
@@ -58,8 +62,8 @@ with tempfile.TemporaryDirectory(prefix='horos-movie-finalization-') as folder:
 # finalization sequence against a delayed writer peer, while the
 # QuicktimeExport path above retains its cancellation/failure scenarios.
 browser = sources.source_text('SelectionMovieExport')
-a = browser.index('                let finished = DispatchSemaphore(value: 0)')
-b = browser.index('                finished.wait()\n', a) + len('                finished.wait()\n')
+a = browser.index('let finished = DispatchSemaphore(value: 0)')
+b = browser.index('finished.wait()\n', a) + len('finished.wait()\n')
 native_body = browser[a:b]
 native = r'''
 import Foundation
@@ -102,11 +106,11 @@ if len(sys.argv) == 1:
         path = root / 'Horos/Sources' / filename
         text = path.read_bytes().decode('mac_roman') if path.is_file() else ''
         if filename == 'DCMPix.m' and 'AVURLAsset *asset = [AVURLAsset URLAssetWithURL:' not in text:
-            # DCMPix reads a movie in Swift (DCMPix+NonDICOM.swift), where ARC keeps the
+            # DCMPix reads a movie in Swift (MovieFrames of IsiXImaging), where ARC keeps the
             # tracks the callback gives: it waits for them, then reads the frame. The
             # frame it reads is checked by test-dcmpix-non-dicom-formats; the Objective-C
             # sequence left is DicomFile's, run for both legs.
-            swift = (root / 'Horos/Sources/DCMPix+NonDICOM.swift').read_text()
+            swift = (root / 'Modules/IsiXImaging/Sources/NonDICOM/MovieFrames.swift').read_text()
             for needle in ('asset.loadTracks(withMediaType: .video)', 'loaded.signal()', 'loaded.wait()',
                            'AVAssetReader(asset: asset)', 'kCVPixelFormatType_32ARGB'):
                 if needle not in swift:

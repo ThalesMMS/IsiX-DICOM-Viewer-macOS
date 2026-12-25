@@ -34,6 +34,8 @@ public enum DICOMwebFailureKind: Int, Sendable {
     /// The response was not what the service must return.
     case invalidResponse
     case cancelled
+    /// This Mac had no room left for what the node sent.
+    case diskFull
 }
 
 /// A DICOMweb request that failed: what the retrieve decides on, and the
@@ -46,13 +48,18 @@ public struct DICOMwebRequestFailure: Error, Sendable {
     public var retryAfter: String?
     /// The objects a response handed over before it failed.
     public var objectsHandedOver: Int
+    /// Whether the node was not asked, for want of a token from its identity
+    /// provider: every other request of the node needs the same token.
+    public var isOfSignIn: Bool
     public var underlying: any Error
 
-    public init(kind: DICOMwebFailureKind, code: Int, retryAfter: String? = nil, objectsHandedOver: Int = 0, underlying: any Error) {
+    public init(kind: DICOMwebFailureKind, code: Int, retryAfter: String? = nil, objectsHandedOver: Int = 0, isOfSignIn: Bool = false,
+                underlying: any Error) {
         self.kind = kind
         self.code = code
         self.retryAfter = retryAfter
         self.objectsHandedOver = objectsHandedOver
+        self.isOfSignIn = isOfSignIn
         self.underlying = underlying
     }
 
@@ -95,8 +102,10 @@ public protocol DICOMwebRetrieving: AnyObject {
 /// at most `maximumAttempts` times in all, or, once something arrived,
 /// resumed with what is still missing. An instance or series the node does
 /// not have or refuses to send is skipped. Authentication, credentials, the
-/// node's settings, TLS, a redirect and a cancellation stop the retrieve:
-/// asking again cannot help.
+/// node's settings, TLS, a redirect, a full disk and a cancellation stop the
+/// retrieve: asking again cannot help. So does an identity provider still
+/// unavailable after the last attempt, which each of the other requests would
+/// ask as many times again.
 public enum DICOMwebRecovery {
     /// The order is that of the log's words for it.
     public enum Action: Int, Sendable {
@@ -122,7 +131,7 @@ public enum DICOMwebRecovery {
     public static func action(for failure: DICOMwebRequestFailure, attempts: Int) -> Action {
         let transient: Bool
         switch failure.kind {
-        case .none, .configuration, .credentials, .tls, .authentication, .redirect, .cancelled:
+        case .none, .configuration, .credentials, .tls, .authentication, .redirect, .cancelled, .diskFull:
             return .stop
         case .network, .timeout, .invalidResponse:
             transient = true
@@ -131,7 +140,7 @@ public enum DICOMwebRecovery {
         case .http:
             transient = transientStatuses.contains(failure.code)
         }
-        guard transient, attempts < maximumAttempts else { return .skip }
+        guard transient, attempts < maximumAttempts else { return failure.isOfSignIn ? .stop : .skip }
         return failure.objectsHandedOver > 0 ? .resume : .retry
     }
 

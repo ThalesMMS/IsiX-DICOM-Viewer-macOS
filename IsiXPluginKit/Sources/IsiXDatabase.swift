@@ -10,6 +10,55 @@
 
 import Foundation
 
+/// Which study of the database, or which series of it, a record was read
+/// from. DICOM identifiers do not tell: an exam and its anonymized copy that
+/// kept the UIDs are two studies of the database with the same ones. Compare
+/// it and give the record back; it says nothing else, and a value kept from
+/// an earlier session may name no record.
+public struct IsiXDatabaseRecordID: Hashable, Sendable {
+    /// The study, as the host names it.
+    @_spi(IsiXHost) public let study: String
+    /// The Series Instance UID, in the identifier of a series: the parts the
+    /// database keeps of one series in one study are one record.
+    @_spi(IsiXHost) public let series: String?
+
+    @_spi(IsiXHost)
+    public init(study: String, series: String? = nil) {
+        self.study = study
+        self.series = series
+    }
+}
+
+/// The studies of one database, in the order they were added to it. Unlike
+/// `IsiXStudy.dateAdded`, the date the last file came in, it does not change
+/// when a study gets more files or is received again.
+extension IsiXDatabaseRecordID: Comparable {
+    public static func < (one: IsiXDatabaseRecordID, other: IsiXDatabaseRecordID) -> Bool {
+        // The host's name of a study ends in its number, counted up.
+        let order = one.study.compare(other.study, options: .numeric)
+        return order == .orderedSame ? (one.series ?? "") < (other.series ?? "") : order == .orderedAscending
+    }
+}
+
+/// Which local database the user has selected in Sources: plugins read and
+/// change that one.
+public struct IsiXDatabaseInfo: Hashable, Sendable {
+    /// The name Sources shows.
+    public let name: String
+    /// The same for this database in every session, while its folder stays
+    /// where it is.
+    public let identifier: String
+    /// Whether it is the application's own database, not one the user added.
+    public let isDefault: Bool
+
+    @_spi(IsiXHost)
+    public init(name: String, identifier: String, isDefault: Bool) {
+        self.name = name
+        self.identifier = identifier
+        self.isDefault = isDefault
+    }
+}
+
 /// A study of the database, copied when it was read.
 public struct IsiXStudy: Hashable, Sendable {
     public var studyInstanceUID: String
@@ -38,6 +87,8 @@ public struct IsiXStudy: Hashable, Sendable {
     public var report: String? = nil
     /// A locked study cannot be deleted.
     public var isLocked: Bool = false
+    /// The study of the database this is, for `IsiXDatabase.series(of:)`.
+    public var databaseID: IsiXDatabaseRecordID? = nil
 
     @_spi(IsiXHost)
     public init(studyInstanceUID: String, patientID: String?, patientName: String?, studyDescription: String?,
@@ -67,6 +118,14 @@ public struct IsiXSeries: Hashable, Sendable {
     public var comments: [String] = []
     /// The series' state, an index of `IsiXDatabase.states`: 0 is empty.
     public var state: Int = 0
+    /// The series of the database this is, for `IsiXDatabase.images(of:)`.
+    public var databaseID: IsiXDatabaseRecordID? = nil
+    /// The name of this series alone, given in place of its UID to the calls of
+    /// `IsiXDatabase` that take a series: the database may keep one DICOM
+    /// series as several, an echo or a cardiac phase each, which have the same
+    /// `seriesInstanceUID` and different keys. No DICOM identifier, and of no use
+    /// in another session. Needs `database.series`.
+    public var databaseKey: String? = nil
 
     @_spi(IsiXHost)
     public init(seriesInstanceUID: String, studyInstanceUID: String, seriesDescription: String?, modality: String?,
@@ -123,19 +182,37 @@ public struct IsiXDerivedSeriesRequest: Sendable, Equatable {
     /// Slope: exact for whole values from -32768 to 32767, otherwise scaled
     /// to that range.
     public var images: [IsiXPixelData]
-    /// An image of the study whose patient, study and modality the files
-    /// copy; nil takes any image of the study.
+    /// An image of the study whose patient and study the files copy; nil
+    /// takes the first one of the study, by series and instance number, that
+    /// is not a document, and with `geometries` one that has a position.
     public var sourceSOPInstanceUID: String? = nil
     /// The Series Instance UID to write, to add images to a series written
     /// before; nil makes a new one. At most 64 characters, digits and dots.
     public var seriesInstanceUID: String? = nil
+    /// The Series Number to write. The database keeps images of one Series
+    /// Instance UID apart when their numbers differ. nil, with
+    /// `seriesInstanceUID`, takes the number that series has in the study, or
+    /// one made from the UID, the same for each request; without it, the
+    /// series is new and has a number made from the time. A series begun with
+    /// a number and not imported yet needs that number again.
     public var seriesNumber: Int? = nil
     /// The Instance Number of the first image; the others follow.
     public var firstInstanceNumber: Int = 1
     /// The geometry of each image (spacing, thickness, position and
-    /// orientation), one per image; nil writes none.
+    /// orientation), one per image; nil writes none. A value that is not
+    /// finite throws `invalidValue`, here and in the window. The place the
+    /// viewer gives an image whose file has none (axial, with x and y at 0) is
+    /// left out when `sourceSOPInstanceUID` names such an image.
     public var geometries: [IsiXImageGeometry]? = nil
     public var windowLevel: IsiXWindowLevel? = nil
+    /// Whether the files are of the modality, the SOP class and the unit of
+    /// `sourceSOPInstanceUID` (a CT stays a CT in HU), and not secondary
+    /// captures: for images that measure what that one does, as a CT with less
+    /// noise. A map measures something else. Grayscale images only, in the
+    /// unit of the source's file, which for a PET is not SUV. Without
+    /// `sourceSOPInstanceUID`, or with a colour image, it throws
+    /// `invalidValue`. Needs `database.modality`.
+    public var keepsSourceModality: Bool = false
 
     public init(studyInstanceUID: String, seriesDescription: String, images: [IsiXPixelData]) {
         self.studyInstanceUID = studyInstanceUID
@@ -151,6 +228,10 @@ public struct IsiXDerivedSeriesRequest: Sendable, Equatable {
 /// for code on the main actor that cannot wait, and the rest of the database
 /// - queries, images, changes, albums, viewers - is synchronous
 /// (IsiXDatabaseAccess.swift).
+///
+/// It follows the user: when another local database is selected in Sources,
+/// the next call reads that one. Work that takes long holds to one database
+/// with `pinned()`.
 @MainActor
 public final class IsiXDatabase {
     let host: any IsiXHostBackend
@@ -159,15 +240,21 @@ public final class IsiXDatabase {
     /// plugin carries as one its context gives it: the plugin draws over it
     /// at once, without asking the context for the viewer again.
     let registry: ObservationRegistry?
+    /// The one database this object reads, when it was made by `pinned()`.
+    let pin: IsiXDatabaseInfo?
 
-    init(host: any IsiXHostBackend, capabilities: Set<IsiXCapability>, registry: ObservationRegistry?) {
+    init(host: any IsiXHostBackend, capabilities: Set<IsiXCapability>, registry: ObservationRegistry?, pin: IsiXDatabaseInfo? = nil) {
         self.host = host
         self.capabilities = capabilities
         self.registry = registry
+        self.pin = pin
     }
 
+    /// What every call checks first: the capability, and that the database is
+    /// still the one the object is held to.
     func require(_ capability: IsiXCapability) throws {
         guard capabilities.contains(capability) else { throw IsiXPluginError.capabilityNotDeclared(capability) }
+        if let pin, try backend().databaseInfo().identifier != pin.identifier { throw IsiXPluginError.databaseChanged(pin.name) }
     }
 
     /// The studies selected in the database window, or of the selected series.
@@ -183,7 +270,7 @@ public final class IsiXDatabase {
 
     public func series(inStudy studyInstanceUID: String) async throws -> [IsiXSeries] {
         try require(.databaseRead)
-        return try await host.series(inStudy: studyInstanceUID)
+        return joinedParts(try await host.series(inStudy: studyInstanceUID))
     }
 
     /// The segmentation series (Label Map and Segmentation Storage) of the
@@ -243,17 +330,22 @@ public final class IsiXDatabase {
                                                      phase: phase, progress: progress)
     }
 
-    /// Writes the images as a new series of secondary capture DICOM files of
-    /// the study, in a new temporary folder, and returns the files in order.
+    /// Writes the images as a new series of DICOM files of the study, secondary
+    /// captures unless the request keeps the modality of its source image, in
+    /// a new temporary folder, and returns the files in order.
     /// Nothing is added to the database: import the files with
     /// `importFiles(at:)`. The files are the plugin's; remove them when done.
+    /// Cancelling the task throws `CancellationError` and leaves no file.
     public func writeDerivedSeries(_ request: IsiXDerivedSeriesRequest) async throws -> [URL] {
         try require(.databaseImport)
+        if request.keepsSourceModality { try require(.databaseModality) }
         try request.validate()
         return try await host.writeDerivedSeries(request)
     }
 
-    /// Copies DICOM files into the database and indexes them.
+    /// Copies DICOM files into the database and indexes them, off the main
+    /// actor. Cancelling the task throws `CancellationError`: the copies not
+    /// indexed yet are removed, the images indexed before stay.
     public func importFiles(at urls: [URL]) async throws -> IsiXImportResult {
         try require(.databaseImport)
         return try await host.importFiles(at: urls)

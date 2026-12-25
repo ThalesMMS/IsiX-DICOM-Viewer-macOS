@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deleting the colour or opacity table a viewer has applied leaves it on a table that exists.
+"""Deleting the colour table, opacity table or filter a viewer has applied leaves it on one that exists.
 
 A stored colour table or opacity table is deleted from the 2D viewer's menu,
 with Shift. When the table deleted was the one the viewer had applied, the
@@ -11,10 +11,17 @@ The viewer now goes to the table every menu has, «No CLUT» for the colours
 and the linear table for the opacity, and announces that name with the
 changed list. A viewer with another table applied keeps it.
 
-Checked here on the two deletions of ViewerColourTables.swift, compiled with
-stand-ins for the stored tables, the menus' cache and the viewer (which
-applies a table as the viewer does: «No CLUT», the linear table or a stored
-one, the name kept and announced):
+A convolution filter is deleted from its menu the same way. Every viewer on
+the deleted filter goes to «No Filter», the one that deleted it and the other
+displayed ones: a viewer left on it kept the image filtered, and its filter
+editor, cancelled, applied the missing filter again and could only show an
+error.
+
+Checked here on the three deletions of ViewerColourTables.swift, compiled with
+stand-ins for the stored tables, the menus' cache and the viewers (which
+apply a table as the viewer does: «No CLUT», the linear table or a stored
+one, the name kept and announced; or a filter: «No Filter» or a stored one,
+an error for any other):
 
 1. deleting the applied table removes it from the stored ones, applies the
    fixed table once, and the last announcement carries its name and says the
@@ -22,7 +29,11 @@ one, the name kept and announced):
 2. deleting another table applies nothing, keeps the viewer's name and
    announces it with the changed list;
 3. a viewer without a name applies nothing;
-4. no announcement carries the name of the deleted table.
+4. no announcement carries the name of the deleted table;
+5. the same three for a filter, with a second and a third viewer displayed: the
+   one on the deleted filter leaves it once, the one on another keeps it, and
+   applying the name each viewer is left with, as the cancelled editor does,
+   shows no error.
 
 `<git revision>` as an optional argument reads the source from that revision:
 that is the negative control.
@@ -51,7 +62,8 @@ def function(signature):
 
 
 deletions = function('    func deleteColourTable(_ name: String, in viewer: ViewerController) {\n') + '\n' + \
-    function('    func deleteOpacityTable(_ name: String, in viewer: ViewerController) {\n')
+    function('    func deleteOpacityTable(_ name: String, in viewer: ViewerController) {\n') + '\n' + \
+    function('    func deleteFilter(_ name: String, in viewer: ViewerController) {\n')
 
 program = r'''
 import Foundation
@@ -59,6 +71,7 @@ import Foundation
 extension Notification.Name {
     static let OsirixUpdateCLUTMenu = Notification.Name("UpdateCLUTMenu")
     static let OsirixUpdateOpacityMenu = Notification.Name("UpdateOpacityMenu")
+    static let OsirixUpdateConvolutionMenu = Notification.Name("UpdateConvolutionMenu")
 }
 func viewerIsEqualToString(_ a: String?, _ b: String?) -> Bool {
     guard let a, let b else { return false }
@@ -69,6 +82,7 @@ func viewerIsEqualToString(_ a: String?, _ b: String?) -> Bool {
 final class Preferences {
     var colour: [String] = ["Hot", "PET"]
     var opacity: [String] = ["Bone", "Smooth"]
+    var filters: [String] = ["Edges", "Blur"]
 }
 struct Tables {
     var names: [String]
@@ -88,7 +102,18 @@ final class Menus {
 // and then its name is kept and announced.
 final class ViewerController {
     let preferences: Preferences, menus: Menus
-    var horos_curCLUTMenu: String?, horos_curOpacityMenu: String?
+    var horos_curCLUTMenu: String?, horos_curOpacityMenu: String?, horos_curConvMenu: String?
+    var errors = 0
+    static var displayed: [ViewerController] = []
+    static func getDisplayed2DViewers() -> [Any]! { displayed }
+    func applyConvString(_ name: String!) {
+        if let name, name == NSLocalizedString("No Filter", comment: "") || preferences.filters.contains(name) {
+            applied.append("filter: " + name)
+            horos_curConvMenu = name
+        } else {
+            errors += 1
+        }
+    }
     var applied: [String] = []
     init(_ preferences: Preferences, _ menus: Menus) { self.preferences = preferences; self.menus = menus }
     func applyCLUTString(_ name: String!) {
@@ -110,6 +135,7 @@ final class ViewerColourTables {
     let menus = Menus()
     var colourTables: Tables { Tables(names: preferences.colour) { self.preferences.colour = $0 } }
     var opacityTables: Tables { Tables(names: preferences.opacity) { self.preferences.opacity = $0 } }
+    var convolutionFilters: Tables { Tables(names: preferences.filters) { self.preferences.filters = $0 } }
 
 DELETIONS
 }
@@ -176,6 +202,36 @@ check(run.viewer.applied.isEmpty && run.viewer.horos_curCLUTMenu == nil && run.v
 check(run.tables.menus.told == [Told(menu: .OsirixUpdateCLUTMenu, current: nil, presetsChanged: true),
                                 Told(menu: .OsirixUpdateOpacityMenu, current: nil, presetsChanged: true)],
       "a viewer without a name tells: \(run.tables.menus.told)")
+
+// 5. The filters, with the viewer that deletes among the displayed ones or not.
+let noFilter = NSLocalizedString("No Filter", comment: "")
+for listed in [true, false] {
+    let tables = ViewerColourTables()
+    let viewers = ["Edges", "Edges", "Blur", nil].map { filter in
+        let viewer = ViewerController(tables.preferences, tables.menus)
+        viewer.horos_curConvMenu = filter
+        return viewer
+    }
+    ViewerController.displayed = listed ? viewers : Array(viewers[1...])
+    tables.deleteFilter("Edges", in: viewers[0])
+    check(tables.preferences.filters == ["Blur"], "the filter is still stored: \(tables.preferences.filters)")
+    check(viewers.map(\.applied) == [["filter: " + noFilter], ["filter: " + noFilter], [], []],
+          "deleting the applied filter applies: \(viewers.map(\.applied))")
+    check(viewers.map(\.horos_curConvMenu) == [noFilter, noFilter, "Blur", nil], "the viewers are on: \(viewers.map(\.horos_curConvMenu))")
+    check(tables.menus.told == [Told(menu: .OsirixUpdateConvolutionMenu, current: noFilter, presetsChanged: true)],
+          "deleting the applied filter tells: \(tables.menus.told)")
+    for viewer in viewers[..<3] { viewer.applyConvString(viewer.horos_curConvMenu) }
+    check(viewers.allSatisfy { $0.errors == 0 }, "cancelling the filter editor shows an error")
+    // The rest are on another filter: nothing is applied.
+    viewers.forEach { $0.applied = [] }
+    tables.preferences.filters.append("Sharpen")
+    tables.menus.told = []
+    tables.deleteFilter("Sharpen", in: viewers[2])
+    check(viewers.allSatisfy(\.applied.isEmpty) && viewers.map(\.horos_curConvMenu) == [noFilter, noFilter, "Blur", nil],
+          "deleting a filter no viewer has applies: \(viewers.map(\.applied))")
+    check(tables.menus.told == [Told(menu: .OsirixUpdateConvolutionMenu, current: "Blur", presetsChanged: true)],
+          "deleting a filter no viewer has tells: \(tables.menus.told)")
+}
 exit(failed ? 1 : 0)
 '''.replace('DELETIONS', deletions)
 
@@ -198,10 +254,11 @@ with tempfile.TemporaryDirectory(prefix='horos-delete-applied-table-') as direct
 # The names the deletions apply are the ones the viewer's own application of a
 # table takes as the fixed tables.
 if 'viewerIsEqualToString(name, NSLocalizedString("No CLUT", comment: ""))' not in source or \
-        'AnyLanguage.says(name, "Linear Table")' not in source:
-    failures.append('the viewer no longer applies «No CLUT» and the linear table by the names the deletions give')
+        'AnyLanguage.says(name, "Linear Table")' not in source or \
+        'viewerIsEqualToString(name, NSLocalizedString("No Filter", comment: ""))' not in source:
+    failures.append('the viewer no longer applies «No CLUT», the linear table and «No Filter» by the names the deletions give')
 
 if failures:
     sys.exit('FAIL:\n' + '\n'.join(failures))
-print('PASS: deleting the applied colour or opacity table leaves the viewer on «No CLUT» or the linear table, '
+print('PASS: deleting the applied colour table, opacity table or filter leaves the viewers on «No CLUT», the linear table or «No Filter», '
       'announced with the changed list; deleting another table changes nothing applied')

@@ -5,19 +5,19 @@ The ordering is the browser's ViewerOpener's (ViewerOpener.swift): its
 SeriesOrder sort of the study's series and of each comparative study's
 (ordered(_:by:)), the series kept of each comparative study
 (comparativeSeries(of:by:)) and a study standing for its first series
-(seriesLevel(_:)). They are copied out of that file, with the file's own
+(seriesLevel(_:)). A rule of a prior study takes the series of an exam earlier
+than the one opened, and never those of a later one. They are copied out of that file, with the file's own
 plistBool/plistInteger helpers, into a Swift program around stub
 DicomSeries/DicomStudy classes.
 
-The sort calls -[NSString contains:], Swift (n2Contains in
-NSString+N2.swift): the program is compiled together with that source, so the
-method it runs is the application's, not a copy.
+The production ranking comes from the same imaging module as the application.
 """
 from pathlib import Path
 import re, subprocess, sys, tempfile
 root=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(root/'tools'))
 import object_probe  # noqa: E402
+import isix_modules  # noqa: E402
 s=(root/'Horos/Sources/ViewerOpener.swift').read_text()
 def static(name):
     a=s.index('    nonisolated static func %s(' % name)
@@ -28,6 +28,7 @@ helpers=''.join(re.search(r'\nnonisolated private func %s\(.*?\n}\n'%name,s,re.S
 code=r'''
 import Foundation
 import CoreData
+import IsiXImaging
 HELPERS
 func check(_ c: @autoclosure () -> Bool, line: Int = #line) {
     if !c() { fputs("failed: check at line \(line)\n", stderr); exit(1) }
@@ -35,10 +36,13 @@ func check(_ c: @autoclosure () -> Bool, line: Int = #line) {
 @objc(DicomSeries) class DicomSeries: NSManagedObject {
     @NSManaged var name: String!
     @NSManaged var comment: String!
+    @NSManaged var modality: String!
+    @NSManaged var seriesDICOMUID: String!
 }
 @objc(DicomStudy) class DicomStudy: NSObject {
     var imageSeriesArray: NSArray = []
     var pixelSeries: NSArray = []
+    @objc var date: Date?
     @objc func imageSeriesContainingPixels(_ pixels: Bool) -> NSArray! { return pixelSeries }
     @objc func imageSeries() -> NSArray! { return imageSeriesArray }
 }
@@ -57,7 +61,7 @@ func comparative(_ input: [Any], _ currentHangingProtocol: [AnyHashable: Any]!) 
 @_cdecl("hanging_main") public func hangingMain() -> Int32 { autoreleasepool {
     let entity = NSEntityDescription(); entity.name = "Series"; entity.managedObjectClassName = "DicomSeries"
     var properties: [NSPropertyDescription] = []
-    for name in ["name", "comment"] {
+    for name in ["name", "comment", "modality", "seriesDICOMUID"] {
         let a = NSAttributeDescription(); a.name = name; a.attributeType = .stringAttributeType; a.isOptional = true; properties.append(a)
     }
     entity.properties = properties
@@ -95,9 +99,24 @@ func comparative(_ input: [Any], _ currentHangingProtocol: [AnyHashable: Any]!) 
     check(expanded([study], ["SeriesOrder": "T2" as NSString]).isEqual(to: one))
     check(expanded([study], ["SeriesOrder": "T2" as NSString, "NumberOfSeriesPerComparative": NSNumber(value: 0)]).isEqual(to: one))
     check(expanded([study], [:]).isEqual(to: [input[1]]))
+    let second = DicomStudy()
+    second.imageSeriesArray = [input[1], input[2]]
+    second.pixelSeries = second.imageSeriesArray
+    check(expanded([study, second], ["SeriesOrder": "T2" as NSString, "NumberOfSeriesPerComparative": NSNumber(value: 1)]).isEqual(to: [input[0], input[1]]))
     study.pixelSeries = []
     check(expanded([study], ["SeriesOrder": "T2" as NSString, "NumberOfSeriesPerComparative": NSNumber(value: 1)]).isEqual(to: one))
     check(expanded([], ["SeriesOrder": "T2" as NSString]).count == 0)
+    // A rule for a prior study, asked of an exam before and one after the study opened.
+    study.pixelSeries = study.imageSeriesArray
+    let opened = Date(timeIntervalSinceReferenceDate: 0)
+    let rules: [AnyHashable: Any] = ["SeriesMetadataRules": [["role": "PRIOR", "plane": "SAGITTAL"]], "NumberOfSeriesPerComparative": NSNumber(value: 1)]
+    func beside(_ date: Date?) -> [Any] {
+        study.date = date
+        return ViewerOpener.comparativeSeries(of: [study], beside: opened, by: rules, metadata: [input[2].objectID: ["plane": "SAGITTAL"]])
+    }
+    check((beside(opened.addingTimeInterval(-3600)) as NSArray).isEqual(to: [input[2]]))
+    check((beside(nil) as NSArray).isEqual(to: [input[2]]))
+    check((beside(opened.addingTimeInterval(3600)) as NSArray).isEqual(to: [input[1]]))
     NSLog("PASS: single/multiple comparative selection and fallback; current/comparative series names; unrelated comments, case modes, fallback and missing names")
     return 0
 } }
@@ -105,10 +124,9 @@ func comparative(_ input: [Any], _ currentHangingProtocol: [AnyHashable: Any]!) 
 with tempfile.TemporaryDirectory(prefix='horos-hanging-name-') as directory:
  p=Path(directory);(p/'hanging.swift').write_text(code)
  (p/'main.c').write_text('int hanging_main(void);\nint main(void) { return hanging_main(); }\n')
- (p/'bridging.h').write_text('#define HOROS_BRIDGING_HEADER 1\n#import <Cocoa/Cocoa.h>\n#import "NSString+N2.h"\n')
- # NSString (N2) calls NSMutableString (N2), Swift too; the blocks and the
- # string methods are compiled as one module, as they are in the application.
- library=object_probe.swift_dylib([p/'hanging.swift',root/'Nitrogen/Sources/NSString+N2.swift',root/'Nitrogen/Sources/NSMutableString+N2.swift'],[],p/'libHanging.dylib',
-                                  bridging_header=p/'bridging.h',include_dirs=(root/'Nitrogen/Sources',),frameworks=('Cocoa','CoreData'))
+ (p/'bridging.h').write_text('#import <Cocoa/Cocoa.h>\n')
+ library=object_probe.swift_dylib([p/'hanging.swift'],[],p/'libHanging.dylib',
+                                  flags=isix_modules.module_flags('IsiXImaging', p/'modules', extra=['-target', 'arm64-apple-macos26.0']),
+                                  bridging_header=p/'bridging.h',frameworks=('Cocoa','CoreData'))
  subprocess.run(['xcrun','clang',str(p/'main.c'),str(library),'-Wl,-rpath,'+str(p),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)

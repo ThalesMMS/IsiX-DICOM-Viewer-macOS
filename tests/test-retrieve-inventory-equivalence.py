@@ -107,6 +107,9 @@ func manifest(_ path: String) -> String {
           var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return "none" }
     object["updated"] = nil
     object["queried"] = nil
+    // Written since: what each says is covered by the module's tests.
+    object["refusalsSetApart"] = nil
+    object["earlierResponses"] = nil
     for key in ["imported", "httpRejected", "peerFailed", "unoffered", "duplicateInventory"] {
         if let list = object[key] as? [String] { object[key] = list.sorted() }
     }

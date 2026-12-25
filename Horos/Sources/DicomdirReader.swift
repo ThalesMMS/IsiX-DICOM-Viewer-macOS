@@ -79,13 +79,13 @@ private enum DirectoryTag {
     static let columns: UInt32 = 0x0028_0011
     static let iconImageSequence: UInt32 = 0x0088_0200
 
-    static let read: [NSNumber] = [
+    static let read: [UInt32] = [
         referencedFileID, referencedSOPClassUIDInFile, referencedSOPInstanceUIDInFile, referencedTransferSyntaxUIDInFile,
         specificCharacterSet, sopClassUID, sopInstanceUID, studyDate, studyTime, accessionNumber, modality,
         institutionName, referringPhysicianName, studyDescription, seriesDescription, performingPhysicianName,
         patientName, patientID, patientBirthDate, patientSex, studyInstanceUID, seriesInstanceUID, studyID,
         seriesNumber, instanceNumber, numberOfFrames, rows, columns, iconImageSequence,
-    ].map { NSNumber(value: $0) }
+    ]
 }
 
 /// The elements of one DICOMDIR record, read once each: an element read is
@@ -139,21 +139,24 @@ private struct DirectoryElements {
 struct DicomdirReader {
 
     /// What a DICOMDIR names: the entries to index, and the files to read
-    /// anyway. Those are the files it names that are multi-frame and alone in
-    /// their series, and, when it looks incomplete, the files a full parse
-    /// finds. Empty when the validation before importing refuses the DICOMDIR,
+    /// anyway. Those are the multi-frame files it does not describe well enough
+    /// (MediaScanRules.readsFile), and, when it looks incomplete, the files a full
+    /// parse finds. Empty when the validation before importing refuses the DICOMDIR,
     /// or a record names its file with no text, which stops the reading of the
     /// index.
     struct Index {
         var entries: [Any] = []
         var pathsToScanAnyway: [Any] = []
+        /// The files it names that are not on the medium under any spelling.
+        var missingFiles: [String] = []
     }
 
     func read(at path: String, withPaths listed: [String]) -> Index {
         let basePath = (path as NSString).deletingLastPathComponent
         guard let fileSet = MediaScanRules.FileSetDirectory(basePath), fileSet.contains(path) else { return Index() }
         let thread = Thread.current
-        let pathsToScanAnyway = NSMutableArray()
+        // Each once: a full parse names the files taken out below again.
+        let pathsToScanAnyway = NSMutableOrderedSet()
 
         if PreferencesSource.process.preferences[DatabasePreferences.validateFilesBeforeImporting] {
             // The DICOMDIR is read in the Decompress service first, where one
@@ -177,7 +180,10 @@ struct DicomdirReader {
 
         guard let items = dicomdirItems(at: path) else { return Index() }
 
+        let missingFiles = MediaScanRules.missingFiles(named: items.compactMap { ($0 as? NSDictionary)?["filePath"] as? String }, listed: listed)
+
         var notFoundFiles = false
+        lazy var listedFiles = MediaScanRules.ListedFiles(listed)
 
         // file paths are sometimes wrong the DICOMDIR, see if these files exist
         var i = items.count - 1
@@ -194,7 +200,7 @@ struct DicomdirReader {
             if !fileSet.contains(filepath) || !FileManager.default.fileExists(atPath: filepath, isDirectory: &isDirectory)
                 || isDirectory.boolValue {
                 notFoundFiles = true
-                guard let listedPath = MediaScanRules.listedPath(matching: referencedPath, in: listed, fileSet: fileSet)
+                guard let listedPath = MediaScanRules.listedPath(matching: referencedPath, in: listedFiles, fileSet: fileSet)
                 else {
                     items.removeObject(at: i)
                     i -= 1
@@ -204,10 +210,9 @@ struct DicomdirReader {
                 item["filePath"] = filepath
             }
 
-            // some DICOMDIR files only list 1 image for 1 multiframe DICOM file
-            let scuid = item["SOPClassUID"] as? String
-            if DICOMSOPClass.isMultiframe(scuid)
-                && MediaScanRules.isOnlyEntryOfItsSeries(at: i, seriesIDs: items.map { ($0 as? NSDictionary)?["seriesID"] as? String }) {
+            if DICOMSOPClass.isMultiframe(item["SOPClassUID"] as? String)
+                && MediaScanRules.readsFile(ofMultiframeEntryAt: i, numberOfFrames: (item["numberOfFrames"] as? NSNumber)?.intValue ?? 0,
+                                            seriesIDs: items.map { ($0 as? NSDictionary)?["seriesID"] as? String }) {
                 pathsToScanAnyway.add(filepath)
                 items.removeObject(at: i)
             }
@@ -235,7 +240,32 @@ struct DicomdirReader {
             }
         }
 
-        return Index(entries: items.map { $0 }, pathsToScanAnyway: pathsToScanAnyway.map { $0 })
+        // An index need not state the date of birth, and the files do. Copied, they are filed under
+        // a patient with it, and the ROIs and key images made while browsing, written with what the
+        // index knew, under another without it: a study of their own, with no image.
+        let undated = items.compactMap { $0 as? NSMutableDictionary }.filter { $0["patientBirthDate"] == nil }
+        for study in Dictionary(grouping: undated, by: { [$0["studyID"] as? String, $0["patientUID"] as? String] }).values {
+            guard !thread.isCancelled else { break }
+            guard let date = DicomdirReader.birthDate(inFirstReadableOf: study.compactMap { $0["filePath"] as? String }) else { continue }
+            for item in study {
+                item["patientBirthDate"] = date
+                item["patientUID"] = DicomFile.patientUID(item)
+            }
+        }
+
+        return Index(entries: items.map { $0 }, pathsToScanAnyway: pathsToScanAnyway.map { $0 }, missingFiles: missingFiles)
+    }
+
+    /// The date of birth in the first of the files that can be read, as the
+    /// import of the file reads it; nil when it states none.
+    private static func birthDate(inFirstReadableOf paths: [String]) -> DICOMCalendarDate? {
+        for path in paths {
+            guard let file = try? IsiXDCMTKFile.file(atPath: path) else { continue }
+            let stated = withExtendedLifetime(file) { file.dataset.string(forTag: DirectoryTag.patientBirthDate).map { String(cString: $0) } }
+            guard let stated, !stated.isEmpty else { return nil }
+            return DICOMCalendarDate.date(with: stated, calendarFormat: "%Y%m%d")
+        }
+        return nil
     }
 
     /// The entries of the DICOMDIR's records that name a file, as the index
@@ -247,7 +277,8 @@ struct DicomdirReader {
         let basePath = (path as NSString).deletingLastPathComponent
         let records: [IsiXDCMTKDirectoryRecord]
         do {
-            records = try IsiXDCMTKDicomDir.fileRecords(ofDicomDirAtPath: path, tags: DirectoryTag.read)
+            let tags = DirectoryTag.read.map { NSNumber(value: $0) }
+            records = try IsiXDCMTKDicomDir.fileRecords(ofDicomDirAtPath: path, tags: tags)
         } catch {
             NSLog("(scanAtPath): the DICOMDIR %@ could not be read: %@", path, error.localizedDescription)
             return items

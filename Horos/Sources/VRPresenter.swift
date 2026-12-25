@@ -40,6 +40,8 @@ public final class VRPresenter: NSObject {
 
     @objc public let layer: CAMetalLayer
     @objc public private(set) var failureReason: String?
+    var beginningFrame: (() -> Void)?
+    var presentationHandler: (() -> (@MainActor @Sendable () -> Void)?)?
 
     private let device: MTLDevice
     private let queue: MTLCommandQueue
@@ -269,6 +271,7 @@ public final class VRPresenter: NSObject {
 
     /// Starts a frame `width` × `height` pixels on the background colour.
     @objc public func begin(width: Int, height: Int, red: Double, green: Double, blue: Double) -> Bool {
+        beginningFrame?()
         failureReason = nil
         guard width > 0, height > 0, width <= 16384, height <= 16384 else {
             failureReason = "The 3D view has no size."
@@ -572,11 +575,21 @@ public final class VRPresenter: NSObject {
                   sourceSize: MTLSizeMake(width, height, 1), to: drawable.texture, destinationSlice: 0,
                   destinationLevel: 0, destinationOrigin: MTLOriginMake(0, 0, 0))
         blit.endEncoding()
+        let presented = presentationHandler?()
         if layer.presentsWithTransaction {
             next.commit()
             next.waitUntilScheduled()
             drawable.present()
+            // The drawable and its badge must enter the same Core Animation
+            // transaction. A later callback can miss that transaction.
+            if let presented { MainActor.assumeIsolated { presented() } }
         } else {
+            if let presented {
+                drawable.addPresentedHandler { frame in
+                    guard frame.presentedTime > 0 else { return }
+                    DispatchQueue.main.async { presented() }
+                }
+            }
             next.present(drawable)
             next.commit()
         }

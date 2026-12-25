@@ -11,6 +11,19 @@
 #endif
 #endif
 
+// Fill the fields of one XML file of a package in place. NO when it is not a
+// document of this root element, or is no longer XML once filled.
+static inline BOOL HorosFillOpenDocumentPart(NSString *path, NSString *root, void (^fill)(NSMutableString *), NSError **error)
+{
+    NSMutableString *content = [NSMutableString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:error];
+    if (!content || !fill) return NO;
+    NSXMLDocument *xml = HOROS_REPORT_AUTORELEASE([[NSXMLDocument alloc] initWithXMLString:content options:NSXMLNodeLoadExternalEntitiesNever error:error]);
+    if (!xml || ![xml.rootElement.localName isEqualToString:root]) return NO;
+    fill(content);
+    if (!HOROS_REPORT_AUTORELEASE([[NSXMLDocument alloc] initWithXMLString:content options:NSXMLNodeLoadExternalEntitiesNever error:error])) return NO;
+    return [content writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:error];
+}
+
 // Render a private package and publish only after a complete ZIP has been closed.
 static inline BOOL HorosCreateOpenDocument(NSString *templatePath, NSString *destination,
     void (^fill)(NSMutableString *), NSError **error)
@@ -20,16 +33,13 @@ static inline BOOL HorosCreateOpenDocument(NSString *templatePath, NSString *des
         if (!directory) return NO;
         struct archive *writer = NULL;
         @try {
-            NSString *contentPath = [directory stringByAppendingPathComponent:@"content.xml"];
             NSString *mime = [NSString stringWithContentsOfFile:[directory stringByAppendingPathComponent:@"mimetype"] encoding:NSUTF8StringEncoding error:NULL];
             if (![mime isEqualToString:@"application/vnd.oasis.opendocument.text"]) return NO;
-            NSMutableString *content = [NSMutableString stringWithContentsOfFile:contentPath encoding:NSUTF8StringEncoding error:preparationError];
-            if (!content || !fill) return NO;
-            NSXMLDocument *xml = HOROS_REPORT_AUTORELEASE([[NSXMLDocument alloc] initWithXMLString:content options:NSXMLNodeLoadExternalEntitiesNever error:preparationError]);
-            if (!xml || ![xml.rootElement.localName isEqualToString:@"document-content"]) return NO;
-            fill(content);
-            if (!HOROS_REPORT_AUTORELEASE([[NSXMLDocument alloc] initWithXMLString:content options:NSXMLNodeLoadExternalEntitiesNever error:preparationError])) return NO;
-            if (![content writeToFile:contentPath atomically:YES encoding:NSUTF8StringEncoding error:preparationError]) return NO;
+            if (!HorosFillOpenDocumentPart([directory stringByAppendingPathComponent:@"content.xml"], @"document-content", fill, preparationError)) return NO;
+            // The page headers and footers are in styles.xml, which a package need not have.
+            NSString *styles = [directory stringByAppendingPathComponent:@"styles.xml"];
+            if ([NSFileManager.defaultManager fileExistsAtPath:styles] &&
+                !HorosFillOpenDocumentPart(styles, @"document-styles", fill, preparationError)) return NO;
             NSString *output = [prepared stringByAppendingString:@".new"];
             writer = archive_write_new();
             if (!writer || archive_write_set_format_zip(writer) != ARCHIVE_OK ||

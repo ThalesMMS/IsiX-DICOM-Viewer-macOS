@@ -1,3 +1,13 @@
+//  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS)
+//
+//  This file is free software: you can redistribute it and/or modify it under the
+//  terms of the GNU Lesser General Public License as published by the Free
+//  Software Foundation, version 3 of the License.
+//
+//  It is distributed in the hope that it will be useful, but WITHOUT ANY
+//  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+//  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
+
 import Foundation
 
 enum AgentEvent {
@@ -82,9 +92,16 @@ final class ChatAgent {
         }
     }
 
+    /// A question that got no answer leaves the conversation: the window keeps it for trying again,
+    /// and two user messages in a row are refused by the models that want the roles to alternate.
+    ///
     /// A request that failed half-way can leave tool calls without results, which every server
     /// rejects on the next turn. Answer them and close the turn so the conversation can go on.
     private func repairAfterInterruption() {
+        if messages.last?.role == .user {
+            messages.removeLast()
+            return
+        }
         guard let index = messages.lastIndex(where: { $0.role == .assistant && !$0.toolCalls.isEmpty }) else { return }
         let answered = Set(messages[(index + 1)...].compactMap(\.toolCallID))
         for call in messages[index].toolCalls where !answered.contains(call.id) {

@@ -21,6 +21,9 @@ and driven by a DCMTK SCU over the loopback:
   resources, and the same association answers the next request;
 - an association its peer aborts tells the database it ended incomplete and
   the host the error, of the peer-abort kind; each database is closed;
+- a peer the host does not answer has its C-FIND, C-GET and C-MOVE refused
+  with the status 0124H and no database opened, its C-ECHO and C-STORE taken,
+  and its association kept;
 - a peer that stops in the middle of a message, with the connection open,
   against a second listener that waits 2 s: one writes the command of a
   C-FIND-RQ and nothing of its identifier, another the command of a C-STORE-RQ
@@ -71,6 +74,9 @@ enum { Succeed = 0, ThrowCxx, RaiseObjC };
 static std::atomic<int> findFailure{Succeed}, retrieveFailure{Succeed}, publishFailure{Succeed};
 static std::atomic<int> stored{0}, endedStores{0}, closedDatabases{0}, incomplete{0}, endedAssociations{0}, peerAborts{0};
 static std::atomic<int> starved{0};
+// The host refuses what reads the database, and how many times it did for this address.
+static std::atomic<bool> refusing{false};
+static std::atomic<int> refused{0}, openedDatabases{0};
 static NSString *receiving = nil, *published = nil;
 // The messages of the associations that ended on the no-data condition, in order.
 static NSMutableArray<NSString *> *starvedMessages = nil;
@@ -131,9 +137,14 @@ static void fail(int how, const char *what)
 @interface Host : NSObject <IsiXDCMTKListenerHost>
 @end
 @implementation Host
-- (id<IsiXDCMTKSCPDatabase>)databaseForCallingAETitle:(NSString *)callingAETitle { return [Database new]; }
+- (id<IsiXDCMTKSCPDatabase>)databaseForCallingAETitle:(NSString *)callingAETitle { openedDatabases++; return [Database new]; }
 - (IsiXDCMTKMoveDestination *)moveDestinationForAETitle:(NSString *)aeTitle peerAddress:(NSString *)peerAddress { return nil; }
-- (BOOL)answersCommand:(IsiXDCMTKListenerCommand)command { return YES; }
+- (BOOL)answersCommand:(IsiXDCMTKListenerCommand)command fromAddress:(NSString *)peerAddress
+{
+    if (!refusing || command == IsiXDCMTKListenerCommandEcho || command == IsiXDCMTKListenerCommandStore) return YES;
+    if ([peerAddress isEqual:@"127.0.0.1"] || [peerAddress isEqual:@"::ffff:127.0.0.1"]) refused++;
+    return NO;
+}
 - (NSUInteger)maximumConcurrentAssociations { return 4; }
 - (BOOL)isListenerAETitle:(NSData *)calledAETitle { return YES; }
 - (uint16_t)finalStatusOfGet:(uint16_t)proposed completed:(NSUInteger)completed failed:(NSUInteger)failed
@@ -156,7 +167,7 @@ static IsiXDCMTKListener *makeListener(int port, Host *host, int timeout = 10)
     IsiXDCMTKListenerSettings *settings = [IsiXDCMTKListenerSettings new];
     settings.port = port;
     settings.aeTitle = @"ADAPTERSCP";
-    settings.preferredTransferSyntax = EXS_LittleEndianExplicit;
+    settings.preferredTransferSyntax = @UID_LittleEndianExplicitTransferSyntax;
     settings.timeout = timeout;
     settings.connectionTimeout = 5;
     settings.maxAssociations = 8;
@@ -194,7 +205,8 @@ static OFCondition associate(DcmSCU &scu, int port)
     syntaxes.push_back(UID_LittleEndianExplicitTransferSyntax);
     syntaxes.push_back(UID_LittleEndianImplicitTransferSyntax);
     for (const char *model : {UID_VerificationSOPClass, UID_FINDStudyRootQueryRetrieveInformationModel,
-                              UID_GETStudyRootQueryRetrieveInformationModel, UID_SecondaryCaptureImageStorage})
+                              UID_GETStudyRootQueryRetrieveInformationModel, UID_MOVEStudyRootQueryRetrieveInformationModel,
+                              UID_SecondaryCaptureImageStorage})
         scu.addPresentationContext(model, syntaxes);
     OFCondition result = scu.initNetwork();
     return result.good() ? scu.negotiateAssociation() : result;
@@ -228,6 +240,19 @@ static Uint16 get(DcmSCU &scu)
     OFCondition result = scu.sendCGETRequest(scu.findAnyPresentationContextID(UID_GETStudyRootQueryRetrieveInformationModel, ""),
                                              &keys, &responses);
     Uint16 status = result.good() && !responses.empty() ? responses.back()->m_status : 0xFFFF;
+    for (RetrieveResponse *response : responses) delete response;
+    return status;
+}
+
+static Uint16 move(DcmSCU &scu)
+{
+    DcmDataset keys;
+    keys.putAndInsertString(DCM_QueryRetrieveLevel, "STUDY");
+    keys.putAndInsertString(DCM_StudyInstanceUID, "1.2.826.0.1.3680043.8.498.1486.1");
+    OFList<RetrieveResponse *> responses;
+    OFCondition result = scu.sendMOVERequest(scu.findAnyPresentationContextID(UID_MOVEStudyRootQueryRetrieveInformationModel, ""),
+                                             "ADAPTERSCU", &keys, &responses);
+    Uint16 status = result.good() && responses.size() == 1 ? responses.back()->m_status : 0xFFFF;
     for (RetrieveResponse *response : responses) delete response;
     return status;
 }
@@ -300,7 +325,7 @@ struct RawPeer
     // Writes one PDV, in a PDU of its own: all of `dataset` as the last
     // fragment, or, with `whole` false, its first half as a fragment that is
     // not the last.
-    bool write(DcmDataset &dataset, T_ASC_PresentationContextID context, DUL_DATAPDV type, bool whole)
+    bool write(DcmDataset &dataset, T_ASC_PresentationContextID context, DUL_DATAPDV type, bool whole, bool truncate = false)
     {
         std::vector<char> buffer(16384);
         DcmOutputBufferStream stream(buffer.data(), (offile_off_t)buffer.size());
@@ -313,7 +338,7 @@ struct RawPeer
         stream.flushBuffer(bytes, length);
         if (written.bad() || length < 4) return false;
         DUL_PDV pdv = {};
-        pdv.fragmentLength = whole ? (unsigned long)length : ((unsigned long)length / 2) & ~1UL;
+        pdv.fragmentLength = whole ? (unsigned long)length - (truncate ? 2 : 0) : ((unsigned long)length / 2) & ~1UL;
         pdv.presentationContextID = context;
         pdv.pdvType = type;
         pdv.lastPDV = whole ? OFTrue : OFFalse;
@@ -447,6 +472,28 @@ int main(int argc, char **argv)
         check(waitFor(incomplete, 1) && waitFor(peerAborts, 1) && waitFor(closedDatabases, 2),
               "an association its peer aborts ends incomplete, with the peer-abort error, and closes its database");
 
+        // A peer whose address the host does not answer: a DICOM failure for
+        // what reads the database, which is not opened, and the association
+        // goes on.
+        {
+            const int openedBefore = openedDatabases, endedBefore = endedAssociations;
+            const int storedBefore = stored;
+            refusing = true;
+            DcmSCU scu;
+            check(associate(scu, port).good(), "an association of a peer that is not answered is accepted");
+            size_t matches = 0;
+            check(find(scu, &matches) == 0x0124 && matches == 0, "its C-FIND is refused as not authorized, without a match");
+            check(get(scu) == 0x0124, "so is its C-GET");
+            check(move(scu) == 0x0124, "and its C-MOVE");
+            check(refused == 3, "the host was asked for each, with the peer's numeric address");
+            check(openedDatabases == openedBefore, "and no database was opened");
+            check(scu.sendECHORequest(scu.findAnyPresentationContextID(UID_VerificationSOPClass, "")).good(), "its C-ECHO is answered");
+            check(store(scu, 21) == STATUS_Success && waitFor(stored, storedBefore + 1), "and its C-STORE is stored");
+            refusing = false;
+            check(find(scu, &matches) == STATUS_Success && matches == 2, "answered from now on, the same association gets its matches");
+            check(scu.releaseAssociation().good() && waitFor(endedAssociations, endedBefore + 1), "and is released");
+        }
+
         // A peer that begins a message and sends no more of it, with the
         // connection open, against a listener of its own that waits 2 s.
         {
@@ -517,6 +564,29 @@ int main(int argc, char **argv)
                 peer.close();
             }
             check(peerAborts == 1, "none of the three ends is a peer abort");
+
+            // The last PDV ends before the last sample of Pixel Data. No
+            // timeout is necessary to tell that this instance is incomplete.
+            {
+                RawPeer peer;
+                check(peer.associate(quietPort), "the peer can start a new store");
+                const int closedBefore = closedDatabases, storedBefore = stored;
+                const NSUInteger publishedBefore = publishedFiles().count;
+                DcmDataset command, dataset;
+                RawPeer::fillCommand(command, UID_SecondaryCaptureImageStorage, DIMSE_C_STORE_RQ, "1.2.826.0.1.3680043.8.498.1486.2.10");
+                fillInstance(dataset, 10);
+                check(peer.write(command, peer.storage, DUL_COMMANDPDV, true) &&
+                      peer.write(dataset, peer.storage, DUL_DATASETPDV, true, true), "a final PDV omits one sample");
+                check(waitFor(closedDatabases, closedBefore + 1, 400), "the listener ends the incomplete store");
+                check(publishedFiles().count == publishedBefore && stored == storedBefore,
+                      "the truncated instance cannot be recorded, indexed or offered for retrieval");
+                peer.close();
+                DcmSCU scu;
+                check(associate(scu, quietPort).good() && store(scu, 11) == STATUS_Success &&
+                      publishedFiles().count == publishedBefore + 1 && stored == storedBefore + 1,
+                      "a complete store still succeeds");
+                scu.releaseAssociation();
+            }
 
             stopQuiet = true;
             for (int i = 0; i < 400 && !quietStopped; i++) usleep(25000);

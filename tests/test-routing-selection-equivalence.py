@@ -18,7 +18,8 @@ change, and with this tree's routing, over the doubles of routing_harness.py,
 and every case must record the same lines: what is queued for each rule (its
 destination name, its tries left and its files), each association (calling and
 called AE titles, host, port, transfer syntax, compression, its files and the
-TLS settings it reads), in order, and each C-FIND of a destination.
+TLS settings it reads), in order for each destination, which no longer waits
+for the others, and each C-FIND of a destination.
 
 - modality: two rules by modality, to two nodes, given as the menu gives one;
 - preferences: the rules of the preferences, as the pane writes them (numbers
@@ -36,15 +37,40 @@ TLS settings it reads), in order, and each C-FIND of a destination.
 - bad-filter: a filter that cannot be read and one that cannot be evaluated
   queue nothing, and the other rule still does;
 - scheduled: a delay of 0 hours and an open time window are applied by
-  themselves after the run loop turns, an unreadable window now;
+  themselves after the run loop turns. A window that cannot be read was applied
+  at once, and now queues nothing: the one deliberate difference;
 - failure: a batch that fails is queued again with one try fewer, reported
-  once, and dropped when its tries are spent; the next patient is sent;
+  once, and dropped when its tries are spent; the next patient is sent. The
+  next try now waits for the 30 seconds the rule promises;
 - missing-gone: a file not on disk and an image deleted after queueing are not
   sent, and a patient without an ID is a batch per image.
+
+Five cases are of this tree only. The Routing pane asks why a filter cannot be a
+rule's before it stores it:
+- filter-problem: one that cannot be read and one that asks for a field no image
+  has, though another comparison decides before it, have a reason, without the
+  address of the image it was tried on. An attribute that image does not have,
+  a filter that matches nothing and an empty one have none, nor has an unknown
+  field without an image to try it on.
+A filter by a DICOM attribute read from the file ended the whole rule when one
+image of the import did not have it:
+- attribute: only the images that match are queued, by the attribute, by it or
+  another condition, and by its negation, which an image without it does not
+  match. A name that is no attribute still ends its rule, and only that one.
+
+The former routing applied a rule with a schedule on the main thread, to the
+database active at that time:
+- scheduled-thread: neither the images nor the destination are asked for on the
+  main thread, whose modal window would stop the application at each study;
+- scheduled-other-database: the rule is applied to the images of the database
+  they came to while another one is active;
+- scheduled-later: a rule whose time has not come leaves the images in the
+  folder of their database, and queues nothing.
 
 Exits 2 when the history does not reach the revision before the routing moved.
 """
 import private_tmpdir  # noqa: F401  - its own TMPDIR for the tools it runs
+import itertools
 from pathlib import Path
 import subprocess
 import sys
@@ -75,6 +101,18 @@ new_sources = {Path(path).name: (ROOT / path).read_text(encoding='utf-8')
                             'Horos/Sources/DatabaseRoutingDelivery.swift')}
 
 DRIVER = harness.DRIVER_PRELUDE + r'''
+/// The contrast agent of the files that have one: the others raise, as Core
+/// Data does for the application's images.
+nonisolated(unsafe) var contrast: [String: String] = [:]
+extension DicomImage {
+    override func value(forUndefinedKey key: String) -> Any? {
+        guard key == "ContrastBolusAgent", let agent = contrast[(pathString as NSString).lastPathComponent] else {
+            return super.value(forUndefinedKey: key)
+        }
+        return agent
+    }
+}
+
 UserDefaults.standard.register(defaults: [
     "SERVERS": servers,
     "ShowErrorMessagesForAutorouting": false,
@@ -156,6 +194,38 @@ case "scheduled":
     ]])
     apply(nil, imported)
     spin(1)
+#if ROUTING_ACTOR
+case "filter-problem":
+    for filter in ["", "series.study.modality == \"NONE\"", "series.study.ContrastBolusAgent == \"Yes\" OR series.study.modality == \"CT\"",
+                   "(series.study.modality contains[c] CT\")", "series.study.modality != \"NONE\" OR (series.study.modalty == \"CT\")"] {
+        record(DatabaseRoutingCatalog.problem(ofFilter: filter, in: DicomDatabase.shared) ?? "none")
+    }
+    record(DatabaseRoutingCatalog.problem(ofFilter: "series.study.modalty == 1", in: DicomDatabase(folder: folder)) ?? "none")
+case "attribute":
+    contrast = ["p1-ct-2.dcm": "IODINE", "p2-mr-1.dcm": "GADOLINIUM"]
+    apply([rule("agent", "PACS", "ContrastBolusAgent == \"IODINE\""),
+           rule("either", "ARCHIVE", "ContrastBolusAgent == \"IODINE\" OR series.study.modality == \"MR\""),
+           rule("both", "PACS", "ContrastBolusAgent != \"NONE\" AND series.study.modality == \"MR\""),
+           rule("not", "ARCHIVE", "NOT (ContrastBolusAgent == \"IODINE\")"),
+           rule("noAttribute", "PACS", "ContrastBolusAgent == \"IODINE\" OR ContrastBolusAgnt == \"IODINE\"")], imported)
+    // What is queued is the choice: nothing is left to send.
+    for image in imported { try! FileManager.default.removeItem(atPath: image.completePath()) }
+case "scheduled-thread":
+    remoteCounts = ["1.2.1": [3]]
+    apply([rule("asks", "ARCHIVE", "", ["cfindTest": true, "scheduleType": 1, "delayTime": 0])], ct + mr)
+    spin(1)
+    record("on the main thread: \(DicomDatabase.readsOnMain) reads, \(queriesOnMain) queries")
+case "scheduled-other-database":
+    let active = folder + "/other"
+    try! FileManager.default.createDirectory(atPath: active, withIntermediateDirectories: true)
+    DicomDatabase.other = DicomDatabase(folder: active)
+    apply([rule("later", "PACS", "", ["scheduleType": 1, "delayTime": 0])], ct)
+    spin(1)
+case "scheduled-later":
+    apply([rule("later", "PACS", "", ["scheduleType": 1, "delayTime": 1])], ct)
+    spin(1)
+    record("kept: \(FileManager.default.fileExists(atPath: folder + "/PendingRouting.plist"))")
+#endif
 case "failure":
     let failing = study("P4", "1.2.4", "CT", "FAIL", days: 0, files: plain("p4-fail-1", "p4-fail-2"))
     apply([rule("retried", "PACS", "", ["failureRetry": "1"])], ct + failing)
@@ -173,6 +243,10 @@ recordQueue()
 drain()
 recordQueue()
 if CommandLine.arguments[1] == "failure" {
+#if ROUTING_ACTOR
+    // The next try is 30 seconds after the failure; the former queue made it with the next drain.
+    spin(30.5)
+#endif
     drain()
     recordQueue()
 }
@@ -181,10 +255,30 @@ if CommandLine.arguments[1] == "failure" {
 CASES = ('modality', 'preferences', 'dedupe', 'unresolved', 'priors', 'cfind', 'bad-filter', 'scheduled', 'failure',
          'missing-gone')
 
+CT = 'p1-ct-1.dcm,p1-ct-2.dcm,p1-ct-sr.dcm'
+MR = 'p2-mr-1.dcm,p2-mr-gen.dcm,p2-mr-imp.dcm'
+# The cases of this tree only, and what they record.
+OWN = {
+    'filter-problem': ['none', 'none', 'none', 'Unable to parse the format string "(series.study.modality contains[c] CT")"',
+                       '[<DicomStudy> valueForUndefinedKey:]: the entity Study is not key value coding-compliant for the key "modalty".', 'none'],
+    'attribute': ['queue agent -> PACS retry 0 | p1-ct-2.dcm', f'queue either -> ARCHIVE retry 0 | p1-ct-2.dcm,{MR}',
+                  'queue both -> PACS retry 0 | p2-mr-1.dcm', 'queue not -> ARCHIVE retry 0 | p2-mr-1.dcm'],
+    'scheduled-thread': ['on the main thread: 0 reads, 0 queries', f'queue asks -> ARCHIVE retry 0 | {MR}',
+                         f'store HARNESS -> ARCH@127.0.0.1:104 syntax 5 compression 1.0 | {MR} | tls - -',
+                         'cfind 1.2.1 @ ARCH', 'cfind 1.2.2 @ ARCH'],
+    'scheduled-other-database': [f'queue later -> PACS retry 0 | {CT}',
+                                 f'store HARNESS -> PACS@127.0.0.1:11112 syntax 0 compression 1.0 | {CT} | tls - -'],
+    'scheduled-later': ['kept: true'],
+}
+
 
 def comparable(lines):
-    """The records in order; the C-FIND lines as a set, asked in any order."""
-    records = [line for line in lines if not line.startswith('cfind ')]
+    """The records in order; the C-FIND lines as a set, asked in any order, and
+    the associations of a drain by destination, in their order for each one."""
+    records = []
+    for sends, group in itertools.groupby((line for line in lines if not line.startswith('cfind ')),
+                                          key=lambda line: line.startswith('store ')):
+        records += sorted(group, key=lambda line: line.split(' syntax ')[0]) if sends else group
     return records + sorted(line for line in lines if line.startswith('cfind '))
 
 
@@ -213,6 +307,12 @@ with tempfile.TemporaryDirectory(prefix='horos-routing-equivalence-') as directo
             outputs[side] = comparable(lines[1:])
         if any(failure.startswith(case + ':') for failure in failures):
             continue
+        if case == 'scheduled':
+            # The rule with the unreadable window is the only one of the ultrasound study.
+            unreadable = [line for line in outputs['old'] if 'nopid-us-' in line]
+            if len(unreadable) != 3:
+                failures.append(f'{case}: the former routing sent something else for the unreadable window: {unreadable}')
+            outputs['old'] = [line for line in outputs['old'] if line not in unreadable]
         if outputs['old'] != outputs['new']:
             failures.append(f'{case}: the routing differs\n  before: {outputs["old"]}\n  now:    {outputs["new"]}')
         elif not outputs['new']:
@@ -221,6 +321,16 @@ with tempfile.TemporaryDirectory(prefix='horos-routing-equivalence-') as directo
             print(f'ok: {case} ({len(outputs["new"])} records)')
             if '--verbose' in sys.argv:
                 print('\n'.join('    ' + line for line in outputs['new']))
+
+    for case, expected in OWN.items():
+        data = folder / f'data-new-{case}'
+        data.mkdir()
+        result = harness.run(builds['new'], case, data)
+        lines = result.stdout.strip().splitlines()
+        if result.returncode != 0 or lines[:1] != ['finished'] or comparable(lines[1:]) != expected:
+            failures.append(f'{case}: expected {expected}\n  now: {(result.stdout + result.stderr)[-1500:]}')
+        else:
+            print(f'ok: {case}')
 
 if failures:
     for failure in failures:

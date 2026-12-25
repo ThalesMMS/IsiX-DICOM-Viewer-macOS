@@ -60,6 +60,43 @@ import Testing
         #expect(KeyImageNavigation.landing(count: 0, nextSeries: false, flipped: false, isKey: Self.isKey) == nil)
     }
 
+    /// Marking or unmarking all asks when some images are marked, in any time point, and not all.
+    @Test func markingAllLosesAPartialSelection() {
+        #expect(KeyImageNavigation.marksLost(markingAll: [Array(0..<8)], isKey: Self.isKey) == 2)
+        #expect(KeyImageNavigation.marksLost(markingAll: [[0, 1, 3]], isKey: Self.isKey) == nil)
+        #expect(KeyImageNavigation.marksLost(markingAll: [[2, 5]], isKey: Self.isKey) == nil)
+        #expect(KeyImageNavigation.marksLost(markingAll: [[Int]](), isKey: Self.isKey) == nil)
+        // A 4D series: a whole time point marked is some of the images.
+        #expect(KeyImageNavigation.marksLost(markingAll: [[2, 5], [0, 1], [3, 4]], isKey: Self.isKey) == 2)
+        #expect(KeyImageNavigation.marksLost(markingAll: [[0, 1], [3, 5]], isKey: Self.isKey) == 1)
+        #expect(KeyImageNavigation.marksLost(markingAll: [[2], [5]], isKey: Self.isKey) == nil)
+        #expect(KeyImageNavigation.marksLost(markingAll: [[0], [1]], isKey: Self.isKey) == nil)
+    }
+
+    /// A single time point: the images of the series, or its key images.
+    @Test func thePopupOpensTheSeries() {
+        let all = KeyImageNavigation.opening(onlyKeyImages: false, phases: [[0, 1]], series: Array(0..<8), isKey: Self.isKey)
+        #expect(all.lists == [Array(0..<8)] && !all.isMovie && all.phasesToKeep.isEmpty)
+        let keys = KeyImageNavigation.opening(onlyKeyImages: true, phases: [], series: Array(0..<8), isKey: Self.isKey)
+        #expect(keys.lists == [[2, 5]] && !keys.isMovie && keys.phasesToKeep.isEmpty)
+        #expect(KeyImageNavigation.opening(onlyKeyImages: true, phases: [], series: [0, 1], isKey: Self.isKey).lists.isEmpty)
+    }
+
+    /// Several time points, of one series or of several: the key images of
+    /// all of them, and then the same time points again.
+    @Test func thePopupBringsTheTimePointsBack() {
+        let phases = [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
+        let series = { () -> [Int] in Issue.record("the series of a 4D viewer is not what it shows"); return [] }
+        let keys = KeyImageNavigation.opening(onlyKeyImages: true, phases: phases, series: series(), isKey: Self.isKey)
+        #expect(keys.lists == [[2, 5]] && !keys.isMovie && keys.phasesToKeep == phases)
+        // Chosen again over the key images, with the marks of then.
+        let again = KeyImageNavigation.opening(onlyKeyImages: true, phases: keys.phasesToKeep, series: series(), isKey: { $0 == 7 })
+        #expect(again.lists == [[7]] && again.phasesToKeep == phases)
+        let all = KeyImageNavigation.opening(onlyKeyImages: false, phases: keys.phasesToKeep, series: series(), isKey: Self.isKey)
+        #expect(all.lists == phases && all.isMovie && all.phasesToKeep.isEmpty)
+        #expect(KeyImageNavigation.opening(onlyKeyImages: true, phases: phases, series: series(), isKey: { _ in false }).lists.isEmpty)
+    }
+
     @Test func theKeyImagesOfAFrame() {
         #expect(KeyImageNavigation.keyImages(count: 8, isKey: { $0 == 2 || $0 == 5 }) == IndexSet([2, 5]))
         #expect(KeyImageNavigation.keyImages(count: 0, isKey: { _ in true }).isEmpty)

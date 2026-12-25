@@ -12,7 +12,7 @@ defaults' writes to the process's argument domain.
 - scan: no test's harness writes the standard defaults (-set...:forKey:,
   -removeObjectForKey:, set(_:forKey:), removeObject(forKey:), directly or
   through a variable bound to them) without compiling harness_defaults in.
-  The two tests whose harness has a domain of its own, removed when it ends,
+  The tests whose harness has a domain of its own, removed when it ends,
   are named below. A test that compiles nothing but a plugin bundle, which the
   development application loads (tools/native_app.py, --LoadPlugin), has no
   harness: its source runs in the application, whose standard defaults are
@@ -41,7 +41,9 @@ revision = sys.argv[1] if len(sys.argv) > 1 else None
 
 # Harnesses that run under a domain of their own, removed when they end.
 OWN_DOMAIN = {
+    'test-custom-annotation-tokens.py': 'its harness is a uniquely named executable, whose domain it removes',
     'test-dicomweb-nodes.py': 'its node service driver is a uniquely named executable that removes its domain',
+    'test-preferences-url-sync-main-thread.py': 'its probe is an app with a bundle identifier of its own, whose domain it removes',
     'test-table-slider-views.py': 'its probe is an app with a bundle identifier of its own, whose domain it removes',
 }
 
@@ -125,8 +127,16 @@ def runs_in_the_application(text):
 def compiles_defaults_in(text, builders):
     if 'harness_defaults.OBJC' in text or 'harness_defaults.SWIFT' in text:
         return True
-    return any(re.search(r'\b' + re.escape(module) + r'\.' + function + r'\(', text)
-               for module, functions in builders.items() for function in functions)
+    for module, functions in builders.items():
+        # The module as the test calls it: `import module`, `import module as name`, or a function taken from it.
+        named = re.search(r'^import ' + re.escape(module) + r'(?: as (\w+))?\b', text, re.M)
+        taken = re.search(r'^from ' + re.escape(module) + r' import ([^#\n]*)', text, re.M)
+        for function in functions:
+            if named and re.search(r'\b' + (named.group(1) or re.escape(module)) + r'\.' + function + r'\(', text):
+                return True
+            if taken and function in re.findall(r'\w+', taken.group(1)) and re.search(r'(?<![\w.])' + function + r'\(', text):
+                return True
+    return False
 
 
 failures = []

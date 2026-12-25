@@ -137,6 +137,14 @@ func horosPlaneNormal(_ pix: DCMPix?) -> SIMD3<Float> {
     return SIMD3(orientation.6, orientation.7, orientation.8)
 }
 
+/// How far the slice location of the centre of `pix` is from the one of its
+/// corner, as in the other images of its series; 0 while it is not loaded.
+private func centreOffset(of pix: DCMPix?) -> Float {
+    guard let pix, pix.isLoaded() else { return 0 }
+    return Float(SeriesLoadRules.centreOffset(centreLocation: pix.sliceLocation, origin: SIMD3(pix.originX, pix.originY, pix.originZ),
+                                              normal: SIMD3<Double>(horosPlaneNormal(pix))))
+}
+
 /// The origin of an image's plane.
 func horosPlaneOrigin(_ pix: DCMPix) -> SIMD3<Float> {
     var origin: Float3 = zero3
@@ -213,25 +221,42 @@ func horosPlaneOrigin(_ pix: DCMPix) -> SIMD3<Float> {
         let way = (horosPlaneOrigin(nearEnd) + horosPlaneOrigin(farEnd)) / 2 - horosPlaneOrigin(shown)
         for axis in 0..<3 { origin[axis] += way[axis] }
     }
+
+    /// The plane an exported picture of `view` lies in: the thickness and the
+    /// location of the slab it is shown through, and `origin`, that of the
+    /// picture as it was captured from the image shown, moved to the same
+    /// plane. Without a slab they are the image's own.
+    static func place(_ origin: inout [Float], of view: DCMView?) -> (thickness: Double, location: Float) {
+        guard let view else { return (0, 0) }
+        var thickness: Float = 0, location: Float = 0
+        view.getThickSlabThickness(&thickness, location: &location)
+        SyncedSlab(shownIn: view).moveToCentre(&origin, from: view.curDCM)
+        return (Double(thickness), location)
+    }
 }
 
 /// The presentation state of the series and of the image, which -setWLWW:: and
 /// -discretelySetWLWW:: record the same way: the window in the image's values
-/// (an SUV window of the 2D viewer converted back), on the series, and on the
-/// image when its window is its own.
+/// (an SUV window of the 2D viewer converted back, by the factor of the slice
+/// shown), on the series, and on the image when its window is its own. A viewer
+/// of images made from the series keeps its window to itself, as it does its scale.
+/// That of a subtracted image is not a window of its values (SubtractionWindow),
+/// and nothing records it.
 @MainActor
 private func storeWindowLevelInPresentationState(_ view: DCMView, _ context: String) {
+    if view.curDCM?.subtractedfImage != nil { return }
     HorosObjCException.logged(context) {
         let factor: Float
         if (view.curDCM?.suvConverted ?? false) == false {
             factor = 1
         } else if view.is2DViewer() == true {
-            factor = (view.windowController() as? ViewerController)?.factorPET2SUV() ?? 0
+            factor = view.windowSUVFactor()
         } else {
             return
         }
         let window = view.windowLevelState
-        let store = ImagePresentationStore(series: view.seriesObj(), image: view.imageObj())
+        let store = ImagePresentationStore(series: view.seriesObj(), image: view.imageObj(),
+                                           derivedWindows: ViewerImageViews.derivedWindows(in: view.windowController()))
         store.storeWindow(width: window.width / factor,
                           storedLevel: view.curDCM?.storedWindowLevel(forCalibratedLevel: window.level / factor) ?? 0,
                           image: view.horos_curImage >= 0 && view.horos_COPYSETTINGSINSERIES == false ? .same : .cleared)
@@ -258,7 +283,9 @@ extension DCMView {
         let otherPixObject = objcID(note?.object)
         let otherPix = otherPixObject as? DCMPix
 
-        if self.horos_curImage < 0 || self.horos_COPYSETTINGSINSERIES == false {
+        // The images of a subtraction have one window, whatever they keep.
+        let subtracted = self.curDCM?.subtractedfImage != nil && otherPix?.subtractedfImage != nil
+        if self.horos_curImage < 0 || (self.horos_COPYSETTINGSINSERIES == false && !subtracted) {
             return
         }
 
@@ -365,11 +392,13 @@ extension DCMView {
         }
     }
 
-    /// What converts the view's window to SUV: the 2D viewer's PET-to-SUV
-    /// factor, 1 in another viewer.
+    /// What converts the window of the files to SUV: in the 2D viewer the
+    /// factor of the slice shown, 1 before the conversion and in another viewer.
+    /// The viewer's own factor is that of a conversion made in it: one opened
+    /// with copies already converted still has 1.
     final func windowSUVFactor() -> Float {
         guard self.is2DViewer() else { return 1 }
-        return (self.windowController() as? ViewerController)?.factorPET2SUV() ?? 0
+        return self.curDCM?.appliedFactorPET2SUV() ?? 1
     }
 
     @objc(setFusion::)
@@ -409,6 +438,7 @@ extension DCMView {
     @objc(multiply:)
     public dynamic func multiply(_ bV: DCMView!) {
         self.curDCM?.imageArithmeticMultiplication(bV?.curDCM)
+        self.curDCM?.measureChangedPixels()
 
         self.reapplyWindowLevel()
         self.loadTextures()
@@ -423,6 +453,7 @@ extension DCMView {
     @objc(subtract:absolute:)
     public dynamic func subtract(_ bV: DCMView!, absolute abs: Bool) {
         self.curDCM?.imageArithmeticSubtraction(bV?.curDCM, absolute: abs)
+        self.curDCM?.measureChangedPixels()
 
         self.reapplyWindowLevel()
         self.loadTextures()
@@ -520,26 +551,22 @@ extension DCMView {
         (self.horos_dcmFilesList?.object(at: index) as? DicomImage)?.series?.study?.studyInstanceUID
     }
 
-    /// The slice location of an image of the view's series: the loaded
-    /// image's, or the database's while it is not loaded.
-    private func syncLocation(at index: Int) -> Float {
+    /// The slice location of an image of the view's series: the loaded image's,
+    /// or the database's, its corner's, moved to its centre by `centreOffset`.
+    private func syncLocation(at index: Int, centreOffset: Float) -> Float {
         if let pix = self.horos_dcmPixList?.object(at: index) as? DCMPix, pix.isLoaded() {
             return Float(pix.sliceLocation)
         }
-        return (self.horos_dcmFilesList?.object(at: index) as? DicomImage)?.sliceLocation?.floatValue ?? 0
+        return ((self.horos_dcmFilesList?.object(at: index) as? DicomImage)?.sliceLocation?.floatValue ?? 0) + centreOffset
     }
 
-    /// The distance between the first two images, from the loaded images
-    /// when both are, else from the database.
-    private func syncSliceInterval() -> Float {
-        let first = self.horos_dcmPixList?.object(at: 0) as? DCMPix, second = self.horos_dcmPixList?.object(at: 1) as? DCMPix
-        if let first, let second, second.isLoaded() && first.isLoaded() {
-            return Float(abs(second.sliceLocation - first.sliceLocation))
-        }
-        func stored(_ index: Int) -> Float {
-            (self.horos_dcmFilesList?.object(at: index) as? DicomImage)?.sliceLocation?.floatValue ?? 0
-        }
-        return abs(stored(1) - stored(0))
+    /// The interval between the slices of the series, from the images when
+    /// all are loaded, else from the database.
+    final func syncSliceInterval() -> Float {
+        let images = (self.horos_dcmPixList ?? []).compactMap { $0 as? DCMPix }
+        let positions = images.allSatisfy { $0.isLoaded() } ? images.map { Float($0.sliceLocation) }
+            : (self.horos_dcmFilesList ?? []).compactMap { ($0 as? DicomImage)?.sliceLocation?.floatValue }
+        return SliceSynchronizer.sliceInterval(positions: positions, sliceThickness: Float(self.curDCM?.sliceThickness ?? 0))
     }
 
     /// The rules of the synchronization, with the tolerances of the preferences.
@@ -573,16 +600,15 @@ extension DCMView {
 
     @objc(sendSyncMessage:)
     public dynamic func sendSyncMessage(_ inc: Int) {
+        // A plugin navigating viewers independently must not propagate the
+        // last slice or change the user's persistent synchronization mode.
+        if Thread.current.threadDictionary["org.isix.viewer.independentNavigation"] as? Bool == true { return }
         if self.horos_dcmPixList == nil { return }
 
         if ViewerController.numberOf2DViewer() > 1 && self.horos_isKeyView && self.is2DViewer() {
-            let instructions = self.syncMessage(inc)
-
-            if let instructions {
+            if let instructions = self.syncMessage(inc) {
                 self.postSyncMessage(instructions)
-
-                // most subclasses just need this. NO sync notification for subclasses.
-                if self.horos_blending != nil { // We have to reload the blending image..
+                if self.horos_blending != nil {
                     self.loadTextures()
                     self.needsDisplay = true
                 }
@@ -704,10 +730,8 @@ extension DCMView {
                 let point3D = message.patientPoint != nil
                 let sharedPoint = message.sharesPatientCrosshair
 
-                if otherView === self.horos_blending || self === otherView?.blending {
-                    self.horos_syncOnLocationImpossible = false
-                    otherView?.setSyncOnLocationImpossible(false)
-                }
+                // The two series of a fusion keep together whatever the Sync menu says; the layer is hidden otherwise.
+                let fusedPair = ViewerFusedPair(self, hearing: otherView)
 
                 if message.offset == nil {
                     NSLog("***** err offsetsync")
@@ -745,8 +769,7 @@ extension DCMView {
                                                                             useFrameOfReference: useFrameOfReference,
                                                                             sameStudyOnly: sameStudyOnly,
                                                                             registered: registeredViewer)
-                // Kept for diagnosis and logged when it changes, never drawn;
-                // nothing is missing while the lines are turned off.
+                // Log changes only. Disabled reference lines are never missing.
                 self.referenceLineAbsenceReason = DISPLAYCROSSREFERENCELINES != 0 ? relationshipReason : nil
                 if relationshipReason != self.horos_loggedReferenceLineReason {
                     self.horos_loggedReferenceLineReason = relationshipReason
@@ -754,11 +777,13 @@ extension DCMView {
                         NSLog("-- %@%@\r%@\r%@", ViewerReferenceLines.logPrefix() as NSString, relationshipReason as NSString, objcLogArg(oFrameofReferenceUIDObject), objcLogArg(self.curDCM?.frameofReferenceUID as NSString?))
                     }
                 }
-
-                if ViewerReferenceLines.admitSynchronization(sameWorld: same3DReferenceWorld,
-                                                             registered: registeredViewer,
-                                                             sameStudyOnly: sameStudyOnly,
-                                                             manualSync: self.horos_syncSeriesIndex != -1) { // We received a message from the keyWindow -> display the slice cut to our window!
+                let admitted = fusedPair?.follows
+                    ?? ViewerReferenceLines.admitSynchronization(sameWorld: same3DReferenceWorld, registered: registeredViewer,
+                                                                 sameStudyOnly: sameStudyOnly, manualSync: self.horos_syncSeriesIndex != -1)
+                if !point3D, let receiver = self.windowController() as? ViewerController,
+                   let otherView, ViewerAnatomicalSync.session(receiver)?.move(to: self, from: otherView) == true {
+                    if self.referenceLines.hasLine { self.invalidateReferenceLines(); self.needsDisplay = true }
+                } else if admitted { // We received a message from the keyWindow -> display the slice cut to our window!
                     if same3DReferenceWorld || registeredViewer {
                         // Double-Click -> find the nearest point on our plane, go to this plane and draw the intersection!
                         if let patientPoint = message.patientPoint {
@@ -789,7 +814,8 @@ extension DCMView {
                         }
                     }
 
-                    let mode = Int(SliceSyncSettings.mode)
+                    let locked = self.horos_syncSeriesIndex != -1, placesFusedPair = fusedPair?.comparesPlanes ?? false
+                    let mode = Int(FusedPairSync.mode(SliceSyncSettings.mode, placedByPosition: placesFusedPair && !locked))
 
                     // Absolute Vodka
                     if mode == syncroABS && point3D == false && self.horos_syncSeriesIndex == -1 {
@@ -809,16 +835,15 @@ extension DCMView {
                     }
 
                     // Based on Location
-                    if !sharedPoint && ((mode == syncroLOC && point3D == false) || self.horos_syncSeriesIndex != -1) {
+                    if placesFusedPair || (!sharedPoint && ((mode == syncroLOC && point3D == false) || locked)) {
                         if self.horos_volumicSeries == true && (otherView?.volumicSeries ?? false) == true {
                             // We don't need to be very strict, except by hand.
                             if self.sliceSynchronizer.followsByLocation(receiverNormal: horosPlaneNormal(self.curDCM),
                                                                         sourceNormal: horosPlaneNormal(otherView?.curDCM),
-                                                                        manual: self.horos_syncSeriesIndex != -1) {
+                                                                        manual: locked) {
                                 // we need to avoid the situations where a localizer blocks two series from synchronizing
                                 var noSlicePosition = false
                                 var index: Int32 = -1
-                                var smallestdiff: Float = -1
                                 let fileCount = self.horos_dcmFilesList?.count ?? 0
 
                                 if ((self.windowController() as? ViewerController)?.isEverythingLoaded() ?? false)
@@ -832,7 +857,7 @@ extension DCMView {
                                     var oPixOrientation: Float9 = zero9; withFloats(&oPixOrientation) { oPix?.orientation($0) }
                                     index = withFloats(&centerPix) { c in
                                         withFloats(&oPixOrientation) { o in
-                                            self.findPlane(forPoint: c, preferParallelTo: o, localPoint: nil, distanceWithPlane: &smallestdiff, preferImageType: objcGetter(oPix, #selector(getter: DCMPix.imageType)) as? NSString)
+                                            self.findPlane(forPoint: c, preferParallelTo: o, localPoint: nil, distanceWithPlane: nil, preferImageType: objcGetter(oPix, #selector(getter: DCMPix.imageType)) as? NSString)
                                         }
                                     }
                                 } else {
@@ -841,30 +866,28 @@ extension DCMView {
                                     let acrossWorlds = registeredViewer == false && same3DReferenceWorld == false
                                     let bothByHand = (otherView?.syncSeriesIndex ?? 0) != -1 && self.horos_syncSeriesIndex != -1
                                     let correction: Float? = acrossWorlds && bothByHand ? self.horos_syncRelativeDiff - (otherView?.syncRelativeDiff ?? 0) : nil
-                                    noSlicePosition = acrossWorlds && !bothByHand && sameStudyOnly && fileCount > 0
+                                    noSlicePosition = acrossWorlds && !bothByHand && sameStudyOnly && fusedPair == nil && fileCount > 0
 
-                                    let sourceType = oPix?.imageType
+                                    let sourceType = oPix?.imageType, cornerToCentre = centreOffset(of: self.curDCM)
                                     let found = SliceSynchronizer.nearestLocation(count: fileCount, current: Int(self.horos_curImage), target: message.location,
-                                                                                  correction: correction, location: { self.syncLocation(at: $0) },
+                                                                                  correction: correction, location: { self.syncLocation(at: $0, centreOffset: cornerToCentre) },
                                                                                   matchesType: { i in
                                         !(sourceType?.isEmpty ?? true) && objcStringEqual((self.horos_dcmPixList?.object(at: i) as? DCMPix)?.imageType, sourceType)
                                     })
                                     index = Int32(truncatingIfNeeded: found.index)
-                                    smallestdiff = found.distance
+                                    // Told where the other stands, not that it was scrolled, a view locked
+                                    // by hand stays when the other is as level with it as its series goes.
+                                    if diff == 0, fusedPair == nil, let correction, let otherView, fileCount > 0 {
+                                        let otherCorner = centreOffset(of: otherView.curDCM)
+                                        let here = self.syncLocation(at: Int(self.horos_curImage), centreOffset: cornerToCentre)
+                                        if SliceSynchronizer.showsNearest(to: here - correction, shown: message.location, count: otherView.horos_dcmFilesList?.count ?? 0,
+                                                                          location: { otherView.syncLocation(at: $0, centreOffset: otherCorner) }) { index = prevImage }
+                                    }
                                 }
 
                                 if noSlicePosition == false {
                                     if index >= 0 {
                                         newImage = index
-                                    }
-
-                                    if (self.horos_dcmPixList?.count ?? 0) > 1 {
-                                        if SliceSynchronizer.locationIsImpossible(distance: smallestdiff, sliceInterval: self.syncSliceInterval()) {
-                                            if otherView === self.horos_blending || self === otherView?.blending {
-                                                self.horos_syncOnLocationImpossible = true
-                                                otherView?.setSyncOnLocationImpossible(true)
-                                            }
-                                        }
                                     }
 
                                     newImage = Int32(truncatingIfNeeded: SliceSynchronizer.clampedIndex(Int(newImage), count: fileCount))
@@ -907,7 +930,9 @@ extension DCMView {
                     let otherViewer: NSWindowController? = otherView?.window?.windowController
                     if newImage != prevImage {
                         if self.horos_avoidRecursiveSync <= 1 {
-                            if (selfViewer !== frontMostViewer && otherViewer === frontMostViewer) || (otherViewer as? ViewerController)?.timer != nil {
+                            if FusedPairSync.movesReceiver(fusedPair?.receiver, senderInFront: otherViewer === frontMostViewer,
+                                                           receiverInFront: selfViewer === frontMostViewer,
+                                                           senderPlays: (otherViewer as? ViewerController)?.timer != nil, senderMoved: diff != 0) {
                                 if self.horos_listType == CChar(UInt8(ascii: "i")) { self.setIndex(Int(newImage)) }
                                 else { self.setIndexWithReset(Int(newImage), true) }
                                 (self.windowController() as? ViewerController)?.adjustSlider()
@@ -935,14 +960,36 @@ extension DCMView {
                     self.invalidateReferenceLines()
                     self.needsDisplay = true
                 }
+                // By the image it shows now, which may not be the one found.
+                fusedPair?.checkLayer()
             }
 
+            let moved = Int32(self.horos_curImage) != prevImage
             if let blendingView = self.horos_blending, noteObject !== blendingView {
-                blendingView.sync(notification(NSNotification.Name.OsirixSync, object: self, userInfo: self.syncMessage(0)))
+                ViewerFusedPair(self, hearing: blendingView)?.takeOverlayAlong(baseMoved: moved, after: noteObject)
             }
 
             self.horos_avoidRecursiveSync = self.horos_avoidRecursiveSync &- 1
+
+            if self.horos_avoidRecursiveSync == 0 { ViewerFusedPair.settle(self, moved: moved, after: noteObject) }
         }
+    }
+
+    /// Follows `other` as if it had just told where it is.
+    final func hearSync(of other: DCMView) {
+        self.sync(notification(NSNotification.Name.OsirixSync, object: other, userInfo: other.syncMessage(0)))
+    }
+
+    /// The slice of this view's series level with the one `other`, of another
+    /// study, shows, by the offsets the two were locked at by hand.
+    final func slice(lockedWith other: DCMView) -> Int? {
+        guard self.horos_curImage >= 0, other.horos_curImage >= 0 else { return nil }
+        let corner = centreOffset(of: self.curDCM)
+        let shown = other.syncLocation(at: Int(other.horos_curImage), centreOffset: centreOffset(of: other.curDCM))
+        let found = SliceSynchronizer.nearestLocation(count: self.horos_dcmFilesList?.count ?? 0, current: Int(self.horos_curImage), target: shown,
+                                                      correction: self.horos_syncRelativeDiff - other.horos_syncRelativeDiff,
+                                                      location: { self.syncLocation(at: $0, centreOffset: corner) }, matchesType: { _ in false })
+        return found.index < 0 ? nil : found.index
     }
 
     @objc(roiSelected:)
@@ -952,7 +999,7 @@ extension DCMView {
         for loopItem in winList {
             if loopItem.windowController?.windowNibName == "ROI" {
                 if self.is2DViewer() {
-                    (loopItem.windowController as? ROIWindow)?.setROI(note?.object as? ROI, self.windowController() as? ViewerController)
+                    (loopItem.windowController as? ROIWindow)?.showSelected(note?.object as? ROI, of: self.windowController() as? ViewerController)
                 }
             }
         }

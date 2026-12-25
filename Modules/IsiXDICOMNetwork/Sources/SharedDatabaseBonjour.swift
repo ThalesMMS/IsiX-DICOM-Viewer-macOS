@@ -26,18 +26,11 @@ public struct SharedDatabaseAnnouncement: Sendable, Equatable {
     public var dicomPort: String?
     /// The identifier of this installation, when it has one.
     public var uid: String?
-    /// The direct transfer between Horos peers, when it is offered: both are
-    /// announced only when not empty.
-    public var directTransferVersion: String?
-    public var directTransferPort: String?
 
-    public init(aeTitle: String?, dicomPort: String?, uid: String?,
-                directTransferVersion: String? = nil, directTransferPort: String? = nil) {
+    public init(aeTitle: String?, dicomPort: String?, uid: String?) {
         self.aeTitle = aeTitle
         self.dicomPort = dicomPort
         self.uid = uid
-        self.directTransferVersion = directTransferVersion
-        self.directTransferPort = directTransferPort
     }
 
     /// The TXT record: its keys and their texts.
@@ -45,12 +38,6 @@ public struct SharedDatabaseAnnouncement: Sendable, Equatable {
         var record = ["AETitle": aeTitle ?? "OSIRIX", "port": dicomPort ?? "11112"]
         if let uid {
             record["UID"] = uid
-        }
-        if let directTransferVersion, !directTransferVersion.isEmpty {
-            record["HorosDirectTransferVersion"] = directTransferVersion
-        }
-        if let directTransferPort, !directTransferPort.isEmpty {
-            record["HorosDirectTransferPort"] = directTransferPort
         }
         return record
     }

@@ -199,8 +199,6 @@ private let cases: [(String, FormerViewer)] = [
                                                         image(a, te: 40, seed: 5), image(b, te: 40, seed: 6)]])),
     ("positions within 1e-4 mm", FormerViewer(movies: [[image(a, te: 10, seed: 1), image(a + 0.00005, te: 30, seed: 2),
                                                         image(c, te: 10, seed: 3), image(c - 0.00009, te: 30, seed: 4)]])),
-    ("a position with one image: the whole stack", FormerViewer(movies: [[image(a, te: 10, seed: 1), image(a, te: 20, seed: 2),
-                                                                          image(b, te: 30, seed: 3)]])),
     ("one image", FormerViewer(movies: [[image(a, te: 10, seed: 1)]])),
     ("several movie frames", FormerViewer(movies: [[image(a, te: 10, seed: 1), image(b, te: 10, seed: 2)],
                                                    [image(a, te: 25, seed: 3), image(b, te: 25, seed: 4)],
@@ -219,6 +217,29 @@ private let cases: [(String, FormerViewer)] = [
 ]
 
 struct T2FitMappingTests {
+    @Test func incompletePositionsRefuseTheEntireStackBeforeReadingPixels() {
+        for origins in [[a, a, b], [a, b], [a, b, b], [a, b, a, c, b]] {
+            let groups = T2FitMapping.groups(origins: origins)
+            #expect(groups.count == Set(origins).count)
+            #expect(groups.allSatisfy { group in Set(group.map { origins[$0.slice] }).count == 1 })
+            var reads = 0
+            let outcome = T2FitMapping.map(groups: groups, size: (width: 1, height: 1), echo: { _ in
+                reads += 1
+                return nil
+            }, fit: stubFit)
+            #expect(outcome == .refused(code: 1, reason: "T2 Fit Map needs at least two echoes."))
+            #expect(reads == 0)
+        }
+    }
+
+    @Test func movieFramesRequireTheSamePositionsInOrder() {
+        let aligned = T2FitMapping.groups(movieOrigins: [[a, b], [a + 0.00005, b], [a, b]])
+        #expect(aligned == T2FitMapping.groups(movieCount: 3, sliceCount: 2))
+        for frames in [[[a, b], [a]], [[a], [a, b]], [[a, b], [b, a]], [[a, b], [a, c]]] {
+            #expect(T2FitMapping.groups(movieOrigins: frames).isEmpty)
+        }
+    }
+
     @Test(arguments: cases.indices)
     func theMapIsTheFormerOne(_ index: Int) {
         let (name, viewer) = cases[index]

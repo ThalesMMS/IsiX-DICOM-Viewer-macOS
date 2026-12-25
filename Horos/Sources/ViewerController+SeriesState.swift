@@ -49,8 +49,14 @@ enum ViewerFrameListFields {
 
 extension ViewerController {
     nonisolated func horos_fileList(at index: Int) -> NSMutableArray? { ViewerFrameListFields.fileList(of: self)[index] }
-    func horos_setFileList(_ value: NSMutableArray?, at index: Int) { ViewerFrameListFields.fileList(of: self).set(value, at: index) }
-    func horos_assignFileList(_ value: NSMutableArray?, at index: Int) { ViewerFrameListFields.fileList(of: self).assign(value, at: index) }
+    func horos_setFileList(_ value: NSMutableArray?, at index: Int) {
+        ViewerFrameListFields.fileList(of: self).set(value, at: index)
+        ViewerOpenStudies.show(value, at: index, in: self)
+    }
+    func horos_assignFileList(_ value: NSMutableArray?, at index: Int) {
+        ViewerFrameListFields.fileList(of: self).assign(value, at: index)
+        ViewerOpenStudies.show(value, at: index, in: self)
+    }
     nonisolated func horos_pixList(at index: Int) -> NSMutableArray? { ViewerPixListField.slots(of: self)[index] }
     func horos_setPixList(_ value: NSMutableArray?, at index: Int) { ViewerPixListField.slots(of: self).set(value, at: index) }
     func horos_assignPixList(_ value: NSMutableArray?, at index: Int) { ViewerPixListField.slots(of: self).assign(value, at: index) }
@@ -63,9 +69,13 @@ extension ViewerController {
     func horos_volumeData(at index: Int) -> NSObject? { ViewerFrameListFields.volumeData(of: self)[index] }
     func horos_setVolumeData(_ value: NSObject?, at index: Int) { ViewerFrameListFields.volumeData(of: self).set(value, at: index) }
     func horos_assignVolumeData(_ value: NSObject?, at index: Int) { ViewerFrameListFields.volumeData(of: self).assign(value, at: index) }
+    // The SDK selector is synchronous even on a worker. Keep the short at
+    // its exported offset and only lock the load or store of that short.
+    private nonisolated static let movieIndexAccess = NSLock()
+
     nonisolated var horos_curMovieIndex: Int16 {
-        get { _curMovieIndex }
-        set { _curMovieIndex = newValue }
+        get { Self.movieIndexAccess.withLock { _curMovieIndex } }
+        set { Self.movieIndexAccess.withLock { _curMovieIndex = newValue } }
     }
     var horos_isDataVolumicIn4DLevel: Int32 {
         get { _isDataVolumicIn4DLevel }

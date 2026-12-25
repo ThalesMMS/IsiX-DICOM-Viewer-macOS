@@ -12,6 +12,7 @@ import Foundation
 import IsiXDatabase
 import IsiXDICOMNetwork
 import IsiXPreferences
+import Synchronization
 
 /// A study a node found, kept as the query node the study list, the history
 /// and the retrieves read by key-value coding.
@@ -64,12 +65,33 @@ struct QueryControllerDistantStudies: DistantStudyQuerying {
     /// dictionaries QueryController asks.
     func comparativeServers() -> [[String: Any]] {
         let candidates = RISRequestServers.candidates()
-        let found = DistantSearch.comparativeNodes(chosen: preferences[NetworkPreferences.pacsOnDemandNodes],
-                                                   candidates: candidates.map { ($0["Description"], $0["Address"]) })
+        let chosen = preferences[NetworkPreferences.pacsOnDemandNodes]
+        let found = DistantSearch.comparativeNodes(chosen: chosen, identifierKey: DICOMwebSources.nodeKey,
+                                                   candidates: candidates.map { ($0[DICOMwebSources.nodeKey], $0["Description"], $0["Address"]) })
         if found.incomplete {
             NSLog("**** comparativeNodesDescription.count != comparativeNodesAddress.count")
         }
+        sayWhenNoneIsListed(of: chosen ?? [], found: found.servers.count)
         return found.servers.map { candidates[$0] }
+    }
+
+    private static let missingNodes = Mutex(PACSOnDemandMissingNodes())
+
+    /// With PACS On-Demand on and none of the chosen nodes in Locations, the
+    /// searches answer as if no other study existed: said once, in the notices
+    /// panel, which interrupts nothing.
+    private func sayWhenNoneIsListed(of chosen: [PropertyListValue], found: Int) {
+        guard preferences[NetworkPreferences.searchesComparativeStudiesOnDICOMNodes],
+              !preferences[NetworkPreferences.hidesListenerErrors] else { return }
+        let mayStillAppear = preferences[NetworkPreferences.searchDICOMBonjour]
+        guard Self.missingNodes.withLock({ $0.says(chosen: chosen.count, available: found, mayStillAppear: mayStillAppear) }) else { return }
+        let names = chosen.compactMap { entry -> String? in
+            guard case .dictionary(let node) = entry else { return nil }
+            return node["name"]?.stringValue
+        }
+        NetworkNotices.post(title: NSLocalizedString("PACS On-Demand", comment: "title of a notice"),
+                            message: String(format: NSLocalizedString("None of the nodes chosen for PACS On-Demand (%@) is on in Locations: only the studies on this computer are shown. Turn them on in Settings > Locations, or choose others in Settings > PACS On-Demand.", comment: "notice; %@ is a list of DICOM node names"),
+                                            names.joined(separator: ", ")))
     }
 
     // MARK: DistantStudyQuerying
@@ -135,6 +157,12 @@ struct QueryControllerDistantStudies: DistantStudyQuerying {
     /// What the node `server` finds for `filters`, asked on this thread, and
     /// whether it answered.
     func studiesNow(matching filters: [String: PropertyListValue], on server: DistantServer) -> DistantNodeAnswer {
+        // A form of the name that the character set of the queries cannot write
+        // finds nothing: a later one, without diacritics, may still be written.
+        let characterSet = PreferencesSource.process.preferences[NetworkPreferences.queryCharacterSet]
+        if case .string(let name)? = filters["PatientsName"], !(name as NSString).canBeConverted(to: NSString.encoding(forDICOMCharacterSet: characterSet)) {
+            return DistantNodeAnswer(studies: [], answered: true)
+        }
         let found = QueryController.queryStudies(forFilters: filters.mapValues(\.object), server: server.properties, showErrors: false)
         return DistantNodeAnswer(studies: Self.summaries(of: found.studies ?? []), answered: found.answered)
     }

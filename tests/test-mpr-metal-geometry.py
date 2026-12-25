@@ -127,6 +127,14 @@ int main(){@autoreleasepool{
  mapper->SetImageRenderer(nullptr,nullptr);
  assert(!mapper->GetExternalImageValid());
  mapper->Render(renderer,volume);assert(raycasts==beforeExternal+2);
+ // The CPU fallback also needs a fresh image for a reformation, even
+ // while window redraws are reusing the previous image for annotations.
+ dontRenderVolumeRenderingOsiriX=1;
+ mapper->RenderForReformation(renderer,volume);
+ assert(dontRenderVolumeRenderingOsiriX==1 && raycasts==beforeExternal+3);
+ mapper->Render(renderer,volume);
+ assert(raycasts==beforeExternal+3);
+ dontRenderVolumeRenderingOsiriX=0;
  // Capture the same opaque geometry that terminates VTK's CPU rays, at
  // different LODs and in perspective. The upper-right plane detects row
  // inversion and image-origin errors; its depth is known independently.

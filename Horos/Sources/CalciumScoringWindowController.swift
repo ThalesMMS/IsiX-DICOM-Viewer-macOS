@@ -127,6 +127,10 @@ public final class CalciumScoringWindowController: NSWindowController, NSWindowD
     /// The view printed and saved as a PDF.
     @IBOutlet var _printView: NSView?
 
+    /// The time points whose lesions the table sums: the one shown when the
+    /// window opened and each one clicked on, or given a lesion, since.
+    var scoredTimePoints: Set<Int32> = []
+
     /// The texts of the nib come from the catalog in a language that has no
     /// copy of it.
     public override func loadWindow() {
@@ -145,6 +149,24 @@ public final class CalciumScoringWindowController: NSWindowController, NSWindowD
          NSLocalizedString("Right Coronary Artery", comment: "")]
     }
 
+    /// Which vessel a lesion counts for, by the name it was saved with in any
+    /// language of the application.
+    static let lesionNames = CalciumScoringNames(
+        arteries: zip(defaultVesselNames, ["Left Coronary Artery", "Left Anterior Descending Artery",
+                                           "Left Circumflex Artery", "Right Coronary Artery"]).map { ($0, savedTexts(of: $1)) },
+        previews: savedTexts(of: "Segmentation Preview"))
+
+    /// `key` in every language, as the catalogs write it now and as they wrote it.
+    private static func savedTexts(of key: String) -> Set<String> {
+        AnyLanguage.texts(of: key).union(CalciumScoringNames.formerTexts[key, default: []])
+    }
+
+    /// The row of the table `roi` counts in.
+    static func vessel(of roi: ROI) -> String {
+        let name = roi.name ?? ""
+        return lesionNames.vessel(of: name) ?? name
+    }
+
     // MARK: - Life cycle
 
     /// -initWithWindowNibName:@"CalciumScoring"; the window loads when shown.
@@ -156,7 +178,6 @@ public final class CalciumScoringWindowController: NSWindowController, NSWindowD
         upperThreshold = CalciumScoringScanner.defaultUpperThreshold
         ctType = Int32(truncatingIfNeeded: PreferencesSource.process.preferences[ViewerPreferences.calciumScoreCTType])
 
-        storedROIs = NSMutableSet()
         let vesselNames = Self.defaultVesselNames
         storedVesselNames = vesselNames as NSArray
 
@@ -164,19 +185,17 @@ public final class CalciumScoringWindowController: NSWindowController, NSWindowD
         storedVessels = vessels
         for name in vesselNames {
             vessels.add(CalciumScoringVessels.row(name: name))
-            // get exisiting ROIs
-            if let roiList = viewer?.rois(withName: name) as? [Any] {
-                storedROIs.addObjects(from: roiList)
-            }
         }
-
         vessels.add(CalciumScoringVessels.row(name: NSLocalizedString("Total", comment: "")))
+        readROIs(adding: viewer.map { Int32($0.curMovieIndex()) })
 
         roiName = NSLocalizedString("Left Coronary Artery", comment: "")
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(mouseViewerDown(_:)), name: .OsirixMouseDown, object: nil)
         nc.addObserver(self, selector: #selector(drawStartingPoint(_:)), name: .HorosDrawObjectsCanvas, object: nil)
+        nc.addObserver(self, selector: #selector(addedROI(_:)), name: .OsirixAddROI, object: nil)
         nc.addObserver(self, selector: #selector(removeROI(_:)), name: .OsirixRemoveROI, object: nil)
+        nc.addObserver(self, selector: #selector(restoredROIs(_:)), name: ViewerUndoQueue.restoredROIs, object: nil)
     }
 
     public required init?(coder: NSCoder) {
@@ -186,6 +205,8 @@ public final class CalciumScoringWindowController: NSWindowController, NSWindowD
     public override func windowDidLoad() {
         super.windowDidLoad()
 
+        Self.showDashes(in: window?.contentView)
+        Self.showDashes(in: _printView)
         updateTotals()
 
         window?.delegate = self
@@ -201,6 +222,7 @@ public final class CalciumScoringWindowController: NSWindowController, NSWindowD
         closing = true
 
         NotificationCenter.default.removeObserver(self)
+        discardPreview()
 
         // The former [self autorelease]: balances the reference the viewer's
         // alloc/init left, once the current autorelease pool drains.
@@ -254,17 +276,20 @@ public final class CalciumScoringWindowController: NSWindowController, NSWindowD
         get { storedROIName }
         set {
             storedROIName = newValue
-            guard let roiName = newValue else { return }
-            let vesselNames = storedVesselNames as? [String] ?? []
-            if !CalciumScoringVessels.contains(vesselNames, name: roiName) {
-                self.vesselNames = storedVesselNames.adding(roiName) as NSArray
-                let rowNames = storedVessels.compactMap { ($0 as AnyObject).value(forKey: "vesselName") as? String }
-                if let index = CalciumScoringVessels.insertionIndex(forName: roiName, rowNames: rowNames) {
-                    let vessels = NSMutableArray(array: storedVessels)
-                    vessels.insert(CalciumScoringVessels.row(name: roiName), at: index)
-                    self.vessels = vessels
-                }
-            }
+            if let newValue { addVessel(Self.lesionNames.vessel(of: newValue) ?? newValue) }
+        }
+    }
+
+    /// Offers `name` among the vessels and gives it a row before the Total row,
+    /// unless it has them.
+    func addVessel(_ name: String) {
+        if CalciumScoringVessels.contains(storedVesselNames as? [String] ?? [], name: name) { return }
+        vesselNames = storedVesselNames.adding(name) as NSArray
+        let rowNames = storedVessels.compactMap { ($0 as AnyObject).value(forKey: "vesselName") as? String }
+        if let index = CalciumScoringVessels.insertionIndex(forName: name, rowNames: rowNames) {
+            let vessels = NSMutableArray(array: storedVessels)
+            vessels.insert(CalciumScoringVessels.row(name: name), at: index)
+            self.vessels = vessels
         }
     }
 
@@ -310,6 +335,46 @@ public final class CalciumScoringWindowController: NSWindowController, NSWindowD
     }
 
     // MARK: - The viewer
+
+    /// Whether the table sums `roi`: the masks this window marked, of every
+    /// vessel, the previews left out.
+    private func isLesion(_ roi: ROI) -> Bool {
+        Self.lesionNames.isLesion(named: roi.name ?? "", isMask: roi.type == .tPlain, isScored: roi.displayCalciumScoring)
+    }
+
+    /// Reads from the viewer the lesions the table sums, those of `timePoint`
+    /// from now on among them. The ones known stay: a click on a lesion
+    /// renamed since still replaces it.
+    func readROIs(adding timePoint: Int32? = nil) {
+        if let timePoint { scoredTimePoints.insert(timePoint) }
+        guard let viewer else { return }
+        for timePoint in scoredTimePoints.sorted() {
+            storedROIs.addObjects(from: ViewerROIQueries.rois(in: viewer, movie: Int(timePoint), matching: isLesion))
+        }
+    }
+
+    /// An undo or a redo put copies in place of every ROI of the viewer, the
+    /// scored lesions among them, after announcing the removal of each.
+    @objc(restoredROIs:)
+    func restoredROIs(_ note: Notification!) {
+        guard let viewer, (note.object as AnyObject?) === viewer else { return }
+        storedROIs = NSMutableSet()
+        readROIs()
+        updateTotals()
+    }
+
+    /// A ROI was pasted, imported or drawn in a viewer: a lesion of this one
+    /// enters the table, on whichever time point it is. The notice comes from
+    /// a view, a viewer or a tool, so the ROI is looked for in the lists.
+    @objc(addedROI:)
+    func addedROI(_ note: Notification!) {
+        guard let viewer, let roi = note.userInfo?["ROI"] as? ROI, isLesion(roi),
+              let timePoint = (0..<Int(viewer.horos_maxMovieIndex)).first(where: { timePoint in
+                  ViewerROISlices(viewer, movie: timePoint)?.all.contains { $0.contains { $0 === roi } } ?? false
+              }) else { return }
+        readROIs(adding: Int32(timePoint))
+        updateTotals()
+    }
 
     @objc(removeROI:)
     func removeROI(_ note: Notification!) {

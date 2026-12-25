@@ -75,12 +75,13 @@ check('EndoscopyViewer(pixList: horos_pixList(at: 0)' not in open_endo,
 check('horos_pixList(at: time)' in open_endo and 'horos_fileList(at: time)' in open_endo
       and 'horos_volumeData(at: time)' in open_endo and 'EndoscopyViewer(pixList: pix, files, volume,' in open_endo,
       'pixList, fileList and volumeData must share the wrapped time')
-check('findViewer(nibName: "Endoscopy", pixList: viewer.horos_pixList(at: 0))' in open_endo,
-      'FindViewer may still identify the series by pixList[0]')
+check('windowOnShownFrame(nibName: "Endoscopy")' in open_endo,
+      'the window open on the time shown must be found, and one of another time must not')
 
 endo_action = body(viewer, 'func openEndoscopy(_ sender: Any?)')
 rendering_checks = re.search(r'case \.volumeRenderingPanel, \.volumeRendering, \.surfaceRendering, \.endoscopy:\s*return (\[[^\]]*\])',
                              eligibility)
+check('windowOnShownFrame(nibName: "Endoscopy")' in endo_action, 'asking again must bring forward the endoscopy of the time shown')
 check('passesChecks(.endoscopy, sender: sender)' in endo_action and rendering_checks is not None
       and '.fourDFrames' in rendering_checks.group(1),
       'endoscopyViewer must keep the 4D geometry refusal')
@@ -91,6 +92,8 @@ open_sr = body(viewer, 'func surfaceRenderingWindow() -> SRController?')
 check('horos_pixList(at: time)' in open_sr and 'horos_fileList(at: time)' in open_sr
       and 'horos_volumeData(at: time)' in open_sr,
       'openSRViewer aligned time must stay')
+check('windowOnShownFrame(nibName: "SR")' in open_sr and 'windowOnShownFrame(nibName: "SR")' in body(viewer, 'func openSurfaceRendering(_ sender: Any?)'),
+      'the surface rendering open on the time shown must be found, and one of another time must not')
 
 if failures:
     for item in failures:

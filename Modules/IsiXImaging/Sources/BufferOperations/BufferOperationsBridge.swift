@@ -130,11 +130,11 @@ public final class ImageConvolutionBridge: NSObject {
 public final class SUVComputationBridge: NSObject {
     /// Sets `dose` to the corrected dose, and `decayFactor` when the
     /// correction decides it.
-    @objc(correctDose:decayFactor:decayCorrection:halflife:injection:acquisition:)
+    @objc(correctDose:decayFactor:decayCorrection:halflife:injection:acquisition:acquisitionEnd:)
     public static func correct(dose: UnsafeMutablePointer<Float>, decayFactor: UnsafeMutablePointer<Float>, decayCorrection: String?,
-                               halflife: Float, injection: Date?, acquisition: Date?) {
+                               halflife: Float, injection: Date?, acquisition: Date?, acquisitionEnd: Date?) {
         let corrected = SUVComputation.correctedDose(decayCorrection: decayCorrection, dose: dose.pointee, halflife: halflife,
-                                                     injection: injection, acquisition: acquisition)
+                                                     injection: injection, acquisition: acquisition, acquisitionEnd: acquisitionEnd)
         dose.pointee = corrected.dose
         if let factor = corrected.decayFactor { decayFactor.pointee = factor }
     }

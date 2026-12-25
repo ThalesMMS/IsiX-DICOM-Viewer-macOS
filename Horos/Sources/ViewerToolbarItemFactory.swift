@@ -209,7 +209,7 @@ private let maxScreens = 10
             button(NSLocalizedString("Browse", comment: ""), toolTip: NSLocalizedString("Browse this series", comment: ""), image: NSImage.toolbarImageNamed(Catalog.play),
                    target: viewer, action: #selector(ViewerController.playStop(_:)))
         case Catalog.syncSeries:
-            let image = ViewerController.horos_SYNCSERIES() ? "SyncLock.pdf" : Catalog.syncSeries
+            let image = ViewerController.horos_SYNCSERIES() && viewer.imageView()?.syncSeriesIndex != -1 ? "SyncLock.pdf" : Catalog.syncSeries
             button(NSLocalizedString("Sync", comment: ""), toolTip: NSLocalizedString("Syncronize slice position", comment: ""), image: NSImage.toolbarImageNamed(image),
                    target: viewer, action: #selector(ViewerController.syncSeries(_:)))
         case Catalog.reset:
@@ -227,6 +227,11 @@ private let maxScreens = 10
         case Catalog.roiManager:
             button(NSLocalizedString("ROI Manager", comment: ""), toolTip: nil, image: NSImage.toolbarImageNamed(Catalog.roiManager),
                    target: viewer, action: #selector(ViewerController.roiGetManager(_:)))
+        case Catalog.mskMeasurements:
+            button("MSK", toolTip: ViewerMSKMeasurements.title,
+                   image: NSImage(systemSymbolName: "figure.walk", accessibilityDescription: ViewerMSKMeasurements.title),
+                   target: viewer, action: #selector(ViewerController.showMSKMeasurements(_:)))
+            newItem.paletteLabel = ViewerMSKMeasurements.title
         case Catalog.suv:
             button(NSLocalizedString("SUV", comment: ""), toolTip: NSLocalizedString("Display SUVbw values", comment: ""), image: NSImage.toolbarImageNamed(Catalog.suv),
                    target: viewer, action: #selector(ViewerController.displaySUV(_:)))
@@ -490,6 +495,8 @@ private let maxScreens = 10
             facts.hasSUV = viewer.horos_imageView?.curDCM?.hasSUV ?? false
         case .twelveBitDisplay:
             facts.canDisplay12Bit = AppController.canDisplay12Bit()
+        case .valuesToGrow:
+            facts.isColour = viewer.horos_imageView?.curDCM?.isRGB ?? false
         }
         return Catalog.isEnabled(enablement, facts)
     }
@@ -514,7 +521,7 @@ private let maxScreens = 10
         if AppController.usetoolbarpanel() == false && preferences[ViewerPreferences.alwaysUsesToolbarPanel] == false {
             viewer.window?.toolbar = toolbar
             viewer.window?.showsToolbarButton = false
-            viewer.window?.toolbar?.isVisible = true
+            viewer.window?.toolbar?.isVisible = !ToolbarPolicy.viewerToolbarHidden
             ToolbarPolicy.adopt(toolbar: toolbar, in: viewer.window)
         }
     }

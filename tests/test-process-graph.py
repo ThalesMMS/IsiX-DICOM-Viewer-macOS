@@ -117,7 +117,7 @@ COMPOSITION = {
         ('property', 'self.init(windowNibName: "Navigator")',
          'processGraph = ProcessGraph.process'),
     'Horos/Sources/SCPDatabaseSession.swift':
-        ('init', 'self.init(callingAETitle: callingAETitle, processGraph: ProcessGraph.process)', None),
+        ('init', 'self.init(callingAETitle: callingAETitle, receiver: receiver, processGraph: ProcessGraph.process)', None),
     'Horos/Sources/QueryController.swift':
         ('property', 'self.init(windowNibName: "Query")',
          'processGraph = ProcessGraph.process'),
@@ -211,8 +211,8 @@ for path in sorted(readers | {p for p in listed.stdout.splitlines() if p.endswit
         continue
     if MAKES_READER.search(indicator.swift_code((root / path).read_text(encoding='utf-8', errors='replace'))):
         fail(f'{path} makes a LocalDatabaseStudyReader: ask the process graph for one')
-if len(MAKES_READER.findall(graph)) != 3:
-    fail('ProcessGraph.swift no longer makes the three readers of a local database')
+if len(MAKES_READER.findall(graph)) != 4:
+    fail('ProcessGraph.swift no longer makes the four readers of a local database')
 
 if shutil.which('xcrun') is None:
     print('skipped: needs xcrun (swiftc)', file=sys.stderr)
@@ -244,8 +244,17 @@ struct QueryControllerDistantStudies: DistantStudyQuerying {
     // The delete queue, which any thread adds to.
     nonisolated(unsafe) var queued: [String] = []
     nonisolated let queuing = NSLock()
-    nonisolated func addFile(toDeleteQueue file: String!) { queuing.lock(); queued.append(file); queuing.unlock() }
+    nonisolated var transferState: TransferState { TransferState(deleteQueue: DeleteQueue(browser: self)) }
+    struct TransferState { let deleteQueue: DeleteQueue }
+    struct DeleteQueue {
+        let browser: BrowserController
+        nonisolated func add(_ file: String, in folder: String?) {
+            browser.queuing.lock(); browser.queued.append(file); browser.queuing.unlock()
+        }
+    }
 }
+
+typealias DatabaseDeleteQueue = BrowserController.DeleteQueue
 
 // The application controller: main actor, with an accessor for any thread,
 // and the publisher it keeps, which it answers from any thread.
@@ -299,6 +308,12 @@ final class DicomStudy: NSObject {
 
 // The arrangement of the viewers' windows: main actor, made by the graph with the graph.
 @MainActor final class ViewerWindowArranger: NSObject {
+    let processGraph: ProcessGraph
+    nonisolated init(processGraph: ProcessGraph) { self.processGraph = processGraph }
+}
+
+// What keeps the database window on its screen: main actor, made by the graph with the graph.
+@MainActor final class DatabaseWindowKeeper {
     let processGraph: ProcessGraph
     nonisolated init(processGraph: ProcessGraph) { self.processGraph = processGraph }
 }
@@ -511,6 +526,9 @@ DispatchQueue.concurrentPerform(iterations: 4) { _ in
 let arranger = graph.windowArranger
 expect(arranger === graph.windowArranger && arranger.processGraph === graph,
        "the arrangement of the viewers' windows is made again, or with another graph")
+let keeper = graph.databaseWindowKeeper
+expect(keeper === graph.databaseWindowKeeper && keeper.processGraph === graph,
+       "the keeper of the database window is made again, or with another graph")
 let menus = graph.applicationMenus
 expect(menus === graph.applicationMenus && menus.processGraph === graph, "the menus are made again, or with another graph")
 expect(menus.recentStudiesMenu() == nil, "a Recent Studies menu before the nib set it")

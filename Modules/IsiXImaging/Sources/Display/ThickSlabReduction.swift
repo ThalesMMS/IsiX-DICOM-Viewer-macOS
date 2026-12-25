@@ -129,34 +129,89 @@ public enum ThickSlabReduction {
         }
     }
 
-    /// The value -getPixelValueX:Y: reads at `index`: through the slab when
-    /// `mode` is a slab mode, `current` being the first image of the slab
-    /// that has pixels and `neighbours` those after it; a colour pixel is the
-    /// mean of its red, green and blue. In a colour slab the first image's
-    /// value is its four bytes read as a float, as it always was.
-    public static func value(at index: Int, current: UnsafePointer<Float>, neighbours: [UnsafePointer<Float>]?, mode: Int,
-                             isRGB: Bool) -> Float {
-        func meanOfColour(_ pointer: UnsafePointer<Float>) -> Float {
-            let bytes = UnsafeRawPointer(pointer + index).assumingMemoryBound(to: UInt8.self)
-            return Float(Double(Int32(bytes[1]) + Int32(bytes[2]) + Int32(bytes[3])) / 3.0)
+    /// Borrowed pixels of the available planes, in display order. Resolve the
+    /// planes once for a whole profile, even when it crosses thousands of pixels.
+    public struct Samples {
+        private let first: UnsafePointer<Float>
+        private let rest: ArraySlice<UnsafePointer<Float>>
+        private let mode: Int
+
+        public init(first: UnsafePointer<Float>, rest: ArraySlice<UnsafePointer<Float>>, mode: Int) {
+            self.first = first
+            self.rest = rest
+            self.mode = mode
         }
-        guard let neighbours else {
-            return isRGB ? meanOfColour(current) : current[index]
-        }
-        var value = current[index]
-        var count = 1
-        for next in neighbours {
-            let v = isRGB ? meanOfColour(next) : next[index]
+
+        /// Reduce ARGB bytes independently, including alpha. A stack has at
+        /// most Int16.max planes. Round the exact sum once, with ties up.
+        private func argb(at index: Int) -> SIMD4<UInt8> {
+            func pixel(_ plane: UnsafePointer<Float>) -> SIMD4<UInt8> {
+                UnsafeRawPointer(plane + index).loadUnaligned(as: SIMD4<UInt8>.self)
+            }
+            var result = pixel(first)
+            guard !rest.isEmpty else { return result }
             switch mode {
-            case mean: value += v
-            case maximum: if v > value { value = v }
-            case minimum: if v < value { value = v }
+            case mean:
+                var sum = SIMD4<UInt32>(truncatingIfNeeded: result)
+                for plane in rest { sum &+= SIMD4<UInt32>(truncatingIfNeeded: pixel(plane)) }
+                let count = UInt32(rest.count + 1)
+                return SIMD4<UInt8>(truncatingIfNeeded: (sum &+ (count / 2)) / count)
+            case maximum:
+                for plane in rest { result = pointwiseMax(result, pixel(plane)) }
+            case minimum:
+                for plane in rest { result = pointwiseMin(result, pixel(plane)) }
             default: break
             }
-            count += 1
+            return result
         }
-        if mode == mean { value /= Float(count) }
-        return value
+
+        public func rgb(at index: Int) -> (red: Int, green: Int, blue: Int) {
+            let pixel = argb(at: index)
+            return (Int(pixel[1]), Int(pixel[2]), Int(pixel[3]))
+        }
+
+        /// Use the vectorized whole-plane fold for extrema. For the mean,
+        /// accumulate one pixel at a time without a second image-sized buffer.
+        public func renderColour(into output: UnsafeMutableRawPointer, pixels: Int) {
+            if rest.isEmpty || !(mean...minimum).contains(mode) {
+                memcpy(output, first, pixels * 4)
+            } else if mode == mean {
+                for i in 0..<pixels {
+                    output.storeBytes(of: argb(at: i), toByteOffset: i * 4, as: SIMD4<UInt8>.self)
+                }
+            } else {
+                var reduced = UnsafeRawPointer(first)
+                for plane in rest {
+                    foldBytes(reduced, plane, into: output, pixels: pixels, keepLarger: mode == maximum)
+                    reduced = UnsafeRawPointer(output)
+                }
+            }
+        }
+
+        public func value(at index: Int, isRGB: Bool) -> Float {
+            if isRGB {
+                let pixel = rgb(at: index)
+                return Float(pixel.red + pixel.green + pixel.blue) / 3
+            }
+            var value = first[index]
+            for next in rest {
+                let v = next[index]
+                switch mode {
+                case mean: value += v
+                case maximum: if v > value { value = v }
+                case minimum: if v < value { value = v }
+                default: break
+                }
+            }
+            if mode == mean { value /= Float(rest.count + 1) }
+            return value
+        }
+    }
+
+    /// A colour measurement averages the projected channels, excluding alpha.
+    public static func value(at index: Int, current: UnsafePointer<Float>, neighbours: [UnsafePointer<Float>]?, mode: Int,
+                             isRGB: Bool) -> Float {
+        Samples(first: current, rest: neighbours?[...] ?? [], mode: mode).value(at: index, isRGB: isRGB)
     }
 
     private struct Shared: @unchecked Sendable {

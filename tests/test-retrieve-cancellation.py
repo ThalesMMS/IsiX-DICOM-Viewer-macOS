@@ -82,7 +82,7 @@ if 'performSelector(onMainThread:' not in body('static func postNotice(', code):
 wado = sources.source_text('WADODownload')
 if '(self.WADODownloadDictionary?.count ?? 0) >= Int(WADOMaximumConcurrentDownloads)' not in wado:
     failures.append('WADO exceeds its configured concurrent requests')
-queue_guard = 'if aborted || self._abortAssociation || Thread.current.isCancelled'
+queue_guard = 'if self._abortAssociation || Thread.current.isCancelled || self.cannotGoOn {'
 start_task = 'session.dataTask(with:'
 if start_task not in wado:
     failures.append('WADO no longer starts its requests as URLSession tasks')

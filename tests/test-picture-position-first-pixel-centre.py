@@ -79,6 +79,12 @@ thumbnail = code('Horos/Sources/ViewSecondaryCapture.swift')
 if 'PlanePictureOrigin.firstPixelCentre(of: view, corner: geometry.origin, pixel: 1 / CGFloat(geometry.rescale), into: &imOrigin)' \
         not in thumbnail:
     failures.append('the thumbnail of a capture is not positioned by the centre of its own first pixel')
+# The square of the centre is what a plugin and the 3D windows ask; the capture
+# of an image of the database holds the whole image, however wide.
+if 'holdingImage: Bool = false' not in thumbnail or 'holding: holdingImage ? view.smartCrop() : nil' not in thumbnail:
+    failures.append('the capture of a view is not the square of its centre unless it is asked to hold the image')
+if 'holdingImage: true' not in block(code('Horos/Sources/DicomImage.swift'), 'func imageAsDICOMScreenCaptureOnMainActor('):
+    failures.append('the capture of an image of the database leaves out the sides of a wide image')
 
 for path in ('Horos/Sources/DCMView+MouseTracking.swift', 'Horos/Sources/DCMView+WindowLevel+Coordinates.swift'):
     text = code(path)
@@ -87,7 +93,7 @@ for path in ('Horos/Sources/DCMView+MouseTracking.swift', 'Horos/Sources/DCMView
         failures.append('%s: the position of the mouse takes every image\'s position for a centre' % path)
 
 export = code('Horos/Sources/VRView+Export.swift')
-written = block(export, 'func exportDCMCurrentImage(in16bit fullDepth: Bool)')
+written = block(export, 'func writeDCMCurrentImage(in16bit fullDepth: Bool)')
 if 'getOrigin(&corner)' not in written or \
         'var position = MPRPlaneRules.pixelCentre(corner: corner, cosines: cos, spacing: spacing).map { Float($0) }' not in written:
     failures.append('the full-depth export does not write the centre of its first pixel')

@@ -34,6 +34,12 @@ second in. The other half of
 the issue is that a slow medium stays cancellable, which is checked in source
 here: every loop that touches a file on the medium asks whether the thread was
 cancelled, and moves the progress the panel shows.
+
+The log is not the user: the damaged files are counted and named in the question
+about the disc, or in the alert at the end of a copy nobody was asked about, and
+the viewer, the leaflets and the DICOMDIR of a disc are not among them. The dialog
+is compiled as it is and opened from the nib of each language, never shown: the
+names must fit in it, above its buttons.
 """
 from pathlib import Path
 import re
@@ -97,10 +103,45 @@ for _ in 0..<7 { many.refuse(empty) }
 for _ in 0..<5 { many.refuse(text) }
 emit("many", many.summary)
 
+// What the user is told of a medium: the images that are damaged, and neither the
+// programs and texts that come with them nor its index.
+let dataSet = [UInt8](repeating: 0, count: 128) + Array("DICM".utf8) + Array("cut".utf8)
+let medium = ImportRefusals(considered: 0)
+for path in [write("IM000001", dataSet), write("IM000002", []), write("1.2.840.7", []), write("DICOMDIR", dataSet), write("DICOMDIR.BAK", []),
+             write("README", Array("Read me".utf8)), write("LEIAME.PDF", Array("%PDF".utf8)), write("AUTORUN.INF", Array("[autorun]".utf8)),
+             write("viewer.dll", [UInt8](repeating: 7, count: 400)), write("lock", []), write("setup.1st", [])] { medium.refuse(path) }
+try! FileManager.default.createSymbolicLink(atPath: directory.path + "/libviewer.so", withDestinationPath: "nowhere")
+medium.refuse(directory.path + "/libviewer.so")
+let unreadable = write("IM000003", dataSet)
+try! FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: unreadable)
+medium.refuse(unreadable)
+emit("damaged", medium.damagedFiles.map { ($0 as NSString).lastPathComponent }.joined(separator: " "))
+
 // One file considered, one refused.
 let single = ImportRefusals(considered: 1)
 single.refuse(empty)
 emit("single", single.summary)
+'''
+
+# Exercise the scan's decision with an ordinary index, a multi-frame entry
+# that the scan must reopen, and an index that could not be read. A second
+# index, a loose image and a broken link must still reach the normal filters.
+mark = re.search(r'if [^\n]*index\.[^\n]+\{\s*indexedPaths\.add\(dicomdirPath\)\s*\}', scan)
+if not mark or 'if indexedPaths.contains(path) { continue }' not in scan:
+    failures.append('a readable DICOMDIR can be reported as an unreadable image')
+else:
+    DRIVER += '''
+func remaining(_ index: (entries: [Any], pathsToScanAnyway: [Any])) -> [String] {
+    let dicomdirPath = directory.appendingPathComponent("DICOMDIR").path
+    let backup = directory.appendingPathComponent("extra/DICOMDIR").path
+    let indexedPaths = NSMutableSet()
+    ''' + mark.group() + '''
+    return [dicomdirPath, backup, text, link.path].filter { !indexedPaths.contains($0) }
+}
+let complete = remaining(([], []))
+precondition(complete.count == 4)
+precondition(remaining((["record"], [])) == Array(complete.dropFirst()))
+precondition(remaining(([], [text])) == Array(complete.dropFirst()))
 '''
 
 results = {}
@@ -142,6 +183,7 @@ if results:
                 'empty.dcm is empty, empty.dcm is empty, empty.dcm is empty, empty.dcm is empty, '
                 'empty.dcm is empty, notes.dcm was not recognised as DICOM, and 4 more '
                 '(7 is empty, 5 was not recognised as DICOM)',
+        'damaged': 'IM000001 IM000002 1.2.840.7 IM000003',
         'single': '1 of 1 file could not be indexed: empty.dcm is empty',
     }
     for key, want in expected.items():
@@ -183,6 +225,50 @@ else:
     elif 'if refusals.count != 0 {' not in code[at - 120:at]:
         failures.append('a medium with nothing wrong with it still logs a line')
 
+# --- and the user is told, once: in the question, or when the copy ends --------
+job = re.sub(r'//[^\n]*', '', (root / 'Horos/Sources/MediaImportJob.swift').read_text(encoding='utf-8'))
+if 'preset: .mediaScan, in: database, refusals: refusals)' not in code or 'var damaged = refusals.damagedFiles' not in code:
+    failures.append('the files the indexing of a medium refuses are lost')
+if not re.search(r'mode = questions\.whatToDo\(withMedium: path, instances: images\.count, damaged: damaged\)\s*damaged = \[\]', code):
+    failures.append('the question does not name the damaged files, or they are told again after the copy')
+if 'damagedOnMedium: damagedOnMedium).run()' not in code or 'let refusedSources = damagedOnMedium + damaged' not in job:
+    failures.append('a copy nobody was asked about does not say which files of the medium are damaged')
+if 'let damaged = unread.damagedFiles + counts.refusedSources' not in job or job.count('unread.refuse(srcPath)') != 3:
+    failures.append('the files of a medium read where they are that do not open are only logged')
+
+DIALOG = '''
+import AppKit
+NSApplication.shared.setActivationPolicy(.prohibited)
+func frames(_ damaged: Int) -> (label: NSTextField, buttons: [NSRect], content: NSRect) {
+    let dialog = DiscMountedAskTheUserDialogController(mountedPath: "/Volumes/CD", dicomFilesCount: 394)
+    let names = (1...max(damaged, 1)).map { "IMAGES/STUDY0001/SERIES0002/IM00000\\($0)" }
+    if damaged > 0 { dialog.addToQuestion("Damaged: \\(damaged)\\n" + names.joined(separator: "\\n")) }
+    let content = dialog.window!.contentView!
+    return (dialog.label!, content.subviews.filter { $0 is NSButton }.map(\\.frame), content.frame)
+}
+let plain = frames(0), told = frames(6)
+let needed = told.label.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: told.label.frame.width, height: 10_000)).height
+precondition(told.label.stringValue.hasPrefix(plain.label.stringValue) && told.label.stringValue.hasSuffix("IM000006"), "the files are not named")
+precondition(told.label.frame.height >= needed, "the names are cut: \\(told.label.frame) for \\(needed)")
+precondition(told.buttons == plain.buttons, "the buttons moved: \\(told.buttons)")
+precondition(told.buttons.allSatisfy { !$0.intersects(told.label.frame) } && told.content.contains(told.label.frame), "\\(told.label.frame) in \\(told.content)")
+'''
+with tempfile.TemporaryDirectory(prefix='horos-disc-dialog-') as directory:
+    work = Path(directory)
+    (work / 'main.swift').write_text(DIALOG)
+    pane = root / 'Preference Panes/OSICDPreferencePane'
+    built = subprocess.run(['xcrun', '--sdk', 'macosx', 'swiftc', '-suppress-warnings', '-module-name', 'Horos', '-o', str(work / 'dialog'),
+                            str(pane / 'DiscMountedAskTheUserDialogController.swift'), str(work / 'main.swift')], capture_output=True, text=True)
+    if built.returncode:
+        failures.append('the question about a disc does not compile:\n%s' % built.stderr[-1500:])
+    else:
+        nibs = sorted([*pane.glob('*.lproj/DiscMountedAskTheUserDialog.xib'), *root.glob('Horos/Resources/*.lproj/DiscMountedAskTheUserDialog.xib')])
+        for xib in nibs:
+            subprocess.run(['xcrun', 'ibtool', '--compile', str(work / 'DiscMountedAskTheUserDialog.nib'), str(xib)], check=True, capture_output=True)
+            run = subprocess.run([str(work / 'dialog')], capture_output=True, text=True, timeout=60)
+            if run.returncode:
+                failures.append('%s: the damaged files do not show: %s' % (xib.parent.name, run.stderr[-300:]))
+
 # --- and a slow medium stays cancellable, with progress to show --------------
 at = code.find('for i in 0..<allpaths.count {')
 if at < 0:
@@ -198,7 +284,7 @@ else:
 # progress it writes is that thread's.
 job = re.sub(r'//[^\n]*', '', (root / 'Horos/Sources/MediaImportJob.swift').read_text(encoding='utf-8'))
 copying = job[job.find('private func importing() -> MediaImportOutcome'):job.find('lane.finishAndWait()')]
-if 'let copy = copying(paths)' not in code or '.run()' not in code[code.find('func copying('):code.find('func eject(')]:
+if 'let copy = copying(paths' not in code or '.run()' not in code[code.find('func copying('):code.find('func eject(')]:
     failures.append('the copy no longer runs on the thread of the scan')
 if 'Thread.current.isCancelled' not in copying:
     failures.append('a copy from a slow medium cannot be cancelled while it runs')

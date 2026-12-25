@@ -76,6 +76,9 @@ extension DCMView {
     /// and a double-click with the zoom or rotate tool resets the zoom or
     /// turns the image.
     public func horosSetCurrentTool(_ i: ToolMode) {
+        if horos_currentTool == .t2DPoint && i != .t2DPoint {
+            ViewerMSKMeasurements.shared.changedTool(in: self)
+        }
         if horos_currentTool == .tBonesRemoval && i != .tBonesRemoval { ViewerBoneRemoval.cancel(in: window) }
         if i != self.horos_currentTool { self.cancelLengthPlacement() }
         var keepROITool = (i == .tROISelector || i == .tRepulsor || self.horos_currentTool == .tROISelector || self.horos_currentTool == .tRepulsor)

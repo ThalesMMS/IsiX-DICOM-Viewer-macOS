@@ -131,9 +131,6 @@ extension VRView {
             NSLog("maxValueOfSeries = %f", Double(horos_controller?.maximumValue() ?? 0))
             NSLog("minValueOfSeries = %f", Double(horos_controller?.minimumValue() ?? 0))
 
-            horos_firstPixel = volumeData[0 + pwidth]
-            horos_secondPixel = volumeData[1 + pwidth]
-
             // The 4D min/max guard is applied to the 16-bit copy after conversion
             // (applyMovieRangeGuardTo16BitVolume), not to the shared float volume.
             computeValueFactor()
@@ -346,8 +343,19 @@ extension VRView {
 
     // MARK: - The frames of a 4D series
 
+    /// Another time of the series, whose voxels are as they were when it was
+    /// last shown: the GPU can still hold them.
+    func showMovieFrame(_ volumeData: UnsafeMutablePointer<Float>!) {
+        invalidateOvalStatistics()
+        cinematic?.invalidate()
+        changeSource(volumeData, previousLOD: horos_LOD, previousLowResLODFactor: lowResLODFactor)
+    }
+
+    /// `volumeData`, read again even if the view shows it already: its voxels
+    /// may have been written over.
     @objc(movieChangeSource:showWait:)
     func movieChangeSource(_ volumeData: UnsafeMutablePointer<Float>!, showWait: Bool) {
+        invalidateOvalStatistics()
         horos_controller?.horosVolumeMetalRelease()
         let previousLOD = horos_LOD, previousLowResLODFactor = lowResLODFactor
         var www: WaitRendering? = nil
@@ -370,6 +378,9 @@ extension VRView {
     private func changeSource(_ volumeData: UnsafeMutablePointer<Float>!, previousLOD: Float, previousLowResLODFactor: Float) {
         let vtk = horos_vtk
         horos_data = volumeData
+        // The ray caster made below has drawn nothing of this volume.
+        let hidden = horosIsHiddenRenderer
+        horos_volumeAwaitsCast = hidden
 
         if horos_isRGB {
             vtk.setImportVoxels(UnsafeMutableRawPointer(volumeData))
@@ -396,8 +407,18 @@ extension VRView {
         }
 
         if let blendingController = horos_blendingController {
-            if horos_blendingData != blendingController.volumePtr() {
-                horos_blendingData = blendingController.volumePtr()
+            // The fused series' time is the one this window shows, not the one
+            // its 2D viewer shows, which no 4D player of this window moves.
+            let fusedTime = FourDSeriesGuard.fusionOverlayIndex(hostTime: Int(horos_controller?.curMovieIndex() ?? 0),
+                                                                hostCount: horos_controller?.movieFrames() ?? 1,
+                                                                overlayCount: Int(blendingController.maxMovieIndex()))
+            let fusedData = blendingController.volumePtr(fusedTime)
+            // On another scale, the voxels are converted again.
+            let rescaled = !horos_isBlendingRGB && refreshBlendingScale()
+            if rescaled { horos_blendingData = nil }
+            if horos_blendingData != fusedData {
+                horos_blendingData = fusedData
+                horos_fusedAwaitsCast = hidden
 
                 if horos_isBlendingRGB {
                     vtk.setBlendingImportVoxels(UnsafeMutableRawPointer(horos_blendingData!))
@@ -414,7 +435,10 @@ extension VRView {
 
                 setBlendingEngine(Int(engine), showWait: false)
             }
+            if rescaled { buildBlendingFunctions() }
         }
+        // The planes of a curved MPR are read with the capture always on.
+        if horosFullDepthMode || horos_fusedFullDepth { captureFullDepthInMappers() }
     }
 
     @objc(movieChangeSource:)
@@ -428,16 +452,48 @@ extension VRView {
     /// done since the volume changed. Only VTK's CPU mapper reads the copy,
     /// and the Metal engine does not: until something asks for it, its pages
     /// are never touched. 2 bytes a voxel, for each 3D window.
+    /// The float volume goes with the controller: a view that outlives it, with
+    /// a time never converted, keeps the copy it has.
     @objc(horosEnsureData8)
     func horosEnsureData8() {
-        guard !horos_data8IsCurrent, !horos_isRGB, horos_data8 != nil, horos_data != nil, horos_srcf.pointee.data != nil else { return }
+        guard !horos_controllerReleased, !horos_data8IsCurrent, !horos_isRGB, horos_data8 != nil, horos_data != nil, horos_srcf.pointee.data != nil else { return }
         BrowserController.multiThreadedImageConvert("FTo16U", horos_srcf, horos_dst8, -horos_OFFSET16, Float(1.0 / Double(horos_valueFactor)))
         horos_data8IsCurrent = true
         applyMovieRangeGuardTo16BitVolume()
         horos_vtk.markImportModified()
     }
 
+    /// Before a handle of VTK's leaves a hidden view: whoever takes it reaches
+    /// the 16-bit copy through it, and no frame of the view brings the copy up
+    /// to date.
+    @nonobjc func prepareHiddenVolumeForHandle() {
+        if horosIsHiddenRenderer { horosEnsureData8() }
+    }
+
     // MARK: - The fused series
+
+    /// The factor and the offset of the fused series into its 16 bits, for the
+    /// range of all its times as they are now, those loaded after the window
+    /// opened included. Whether they are others.
+    @nonobjc @discardableResult
+    func refreshBlendingScale() -> Bool {
+        let controller = horos_controller
+        controller?.readFusedRange()
+        let maximum = controller?.blendingMaximumValue() ?? 0, minimum = controller?.blendingMinimumValue() ?? 0
+        let previous = (horos_blendingValueFactor, horos_blendingOFFSET16)
+        if horos_blendingFirstObject?.suvConverted ?? false {
+            horos_blendingValueFactor = Float(maxDynamicValue / Double(maximum))
+            horos_blendingOFFSET16 = 0
+        } else {
+            // A first time of small values, fractions as a rule, keeps the fine
+            // steps it has alone: a later, larger one must not round it to 1.
+            let first = horos_blendingFirstObject.map { $0.maxValueOfSeries - $0.minValueOfSeries } ?? maximum - minimum
+            horos_blendingValueFactor = Double(maximum - minimum) > maxDynamicValue || min(first, maximum - minimum) < 50
+                ? Float(maxDynamicValue / Double(maximum - minimum)) : 1
+            horos_blendingOFFSET16 = -minimum
+        }
+        return previous != (horos_blendingValueFactor, horos_blendingOFFSET16)
+    }
 
     @objc(setBlendingPixSource:)
     func setBlendingPixSource(_ bC: ViewerController!) {
@@ -492,20 +548,7 @@ extension VRView {
                 dst8.pointee.data = blendingData8
                 srcf.pointee.data = UnsafeMutableRawPointer(horos_blendingData)
 
-                let controller = horos_controller
-                let maximum = controller?.blendingMaximumValue() ?? 0, minimum = controller?.blendingMinimumValue() ?? 0
-                if blendingFirstObject?.suvConverted ?? false {
-                    horos_blendingValueFactor = Float(maxDynamicValue / Double(maximum))
-                    horos_blendingOFFSET16 = 0
-                } else {
-                    if Double(maximum - minimum) > maxDynamicValue || maximum - minimum < 50 {
-                        horos_blendingValueFactor = Float(maxDynamicValue / Double(maximum - minimum))
-                        horos_blendingOFFSET16 = -minimum
-                    } else {
-                        horos_blendingValueFactor = 1
-                        horos_blendingOFFSET16 = -minimum
-                    }
-                }
+                refreshBlendingScale()
                 BrowserController.multiThreadedImageConvert("FTo16U", srcf, dst8, -horos_blendingOFFSET16,
                                                             Float(1.0 / Double(horos_blendingValueFactor)))
             }
@@ -579,12 +622,12 @@ extension VRView {
 
 extension VRView {
 
-    /// What the gantry tilt's mark says of the series now: nothing once its
-    /// viewer, or the window itself after a change of plane, has read the
-    /// slices from their files again.
+    /// What the gantry tilt's mark says of the window's volume now: nothing
+    /// once its viewer, or the window itself after a change of plane, has read
+    /// the slices from their files again.
     func tiltMarkText() -> String? {
         if horos_controller?.horosVolumeReadAgain == true { return nil }
-        return GantryTiltPolicy.correctedDegrees(of: horos_controller?.viewer2D())
+        return GantryTiltPolicy.correctedDegrees(in: horos_controller)
             .map { GantryTiltPolicy.overlayText(degrees: $0.floatValue) }
     }
 

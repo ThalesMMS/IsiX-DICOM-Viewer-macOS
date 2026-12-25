@@ -96,6 +96,14 @@ public struct MaskLabelVolume: Sendable {
         return data[start..<(start + planeByteCount)]
     }
 
+    /// The same labels with the slices from the other end.
+    func turned() throws -> MaskLabelVolume {
+        var data = Data(capacity: storage.data.count)
+        for slice in (0..<slices).reversed() { data.append(plane(slice)) }
+        return try MaskLabelVolume(columns: columns, rows: rows, slices: slices,
+                                   storage: bytesPerLabel == 1 ? .uint8(data) : .uint16(data))
+    }
+
     /// Replaces the labels of `range`, whole slices, with `storage`, which
     /// holds exactly those slices in the volume's kind.
     public mutating func replace(slices range: Range<Int>, with replacement: Storage) throws {

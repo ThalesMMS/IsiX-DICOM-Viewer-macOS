@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """French catalog coverage, formats and current interface connection preservation."""
 from collections import Counter
+import base64
 import importlib.util
 import json
 from pathlib import Path
@@ -53,12 +54,17 @@ assert len({french[key] == key for key in range_ends}) <= 1, \
 # shared residual list. An English sentence added later must be translated.
 unchanged_french_or_technical = set([' version ',
  'JPEG Baseline',  # a DICOM transfer syntax's own name
+ 'PACS On-Demand',  # the name of the feature
  'Action',
  'Annotation',  # the name of an annotation just added in the Annotation Layout pane
  'Reconstruction',
  'Surface',
  'Position',
  'Rotation',
+ 'Maximum', 'Original', 'Phase', 'Segment', 'Structure %ld',
+ 'Implant', 'Indication', 'Prostate', 'Sacrum', 'Sternum', 'Technique',
+ 'Distance AB.', 'Document', 'Minimum', 'Pause', 'Signal', 'Structures…',
+ '%ld voxels',
  '%d image',
  '%d images',
  '%d pages',
@@ -101,6 +107,7 @@ unchanged_french_or_technical = set([' version ',
  'Destination:',
  'Dilatation',
  'Direction:',
+ 'Distance',
  'Distance: ',
  'Distances: ',
  'Format',
@@ -211,14 +218,20 @@ assert len({p.name for p in sources}) == len(sources), 'Duplicate resource names
 def text_visible(node, parent_tag):
     return node.tag == 'string' and (node.get('key') in text_keys or parent_tag == 'objectValues')
 
+def text(node):
+    # Interface Builder writes in base64 a text that holds a character XML would not keep.
+    if node.get('base64-UTF8') == 'YES':
+        return base64.b64decode(node.text.strip() + '===').decode()
+    return node.text or ''
+
 def compare(source, target, parent_tag=''):
     assert source.tag == target.tag, source.get('id')
     assert source.attrib.keys() == target.attrib.keys(), source.get('id')
     for attr, value in source.attrib.items():
         expected = french[value] if attr in visible and value else value
         assert target.get(attr) == expected, (source.get('id'), attr, value)
-    expected_text = french.get(source.text, source.text) if text_visible(source, parent_tag) else source.text
-    assert (target.text or '').strip() == (expected_text or '').strip(), source.get('id')
+    expected_text = french.get(text(source), text(source)) if text_visible(source, parent_tag) else text(source)
+    assert text(target).strip() == expected_text.strip(), source.get('id')
     assert len(source) == len(target), source.get('id')
     for original, translated in zip(source, target):
         compare(original, translated, source.tag)

@@ -24,6 +24,21 @@ public enum QueryFilterAttribute: Equatable, Sendable {
         }
     }
 
+    /// `text` as the value of this date or time range, without the blanks
+    /// around it: a date (YYYYMMDD, or YYYY.MM.DD as the former standard wrote
+    /// it) or a time (HH to HHMMSS.FFFFFF, with colons or without), alone or
+    /// on either side of one hyphen. Nil for any other text: a node reads what
+    /// it does not understand as it likes, or as no filter at all.
+    public func rangeText(_ text: String) -> String? {
+        guard case .dateRange(let tag) = self else { return nil }
+        let day = "(0[1-9]|[12][0-9]|3[01])", month = "(0[1-9]|1[0-2])", sixty = "[0-5][0-9]"
+        let value = tag == .studyTime ? "([01][0-9]|2[0-3])(:?\(sixty)(:?(\(sixty)|60)(\\.[0-9]{1,6})?)?)?"
+            : "([0-9]{4}\(month)\(day)|[0-9]{4}\\.\(month)\\.\(day))"
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isRange = trimmed.range(of: "\\A((\(value))(-(\(value))?)?|-(\(value)))\\z", options: .regularExpression) != nil
+        return isRange ? trimmed : nil
+    }
+
     /// The attribute a filter named `key` sets, or nil when the name is not one
     /// of the Query window's own: then it is read as a keyword of the DICOM
     /// dictionary.

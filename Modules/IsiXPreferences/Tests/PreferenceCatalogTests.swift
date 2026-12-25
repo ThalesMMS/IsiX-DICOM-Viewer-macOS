@@ -61,7 +61,7 @@ private func forms(of registered: Any?) -> (text: Any, number: Any) {
 
     @Test func typedReadsMatchTheUserDefaultsAccessors() throws {
         let defaults = try #require(UserDefaults(suiteName: "IsiXPreferencesTests.catalog.\(UUID().uuidString)"))
-        let registered = DefaultPreferences.defaults(in: testEnvironment, store: MemoryPreferences())
+        let registered = DefaultPreferences.defaults(in: testEnvironment)
         var compared = 0
         func check(_ key: any CataloguedPreference, _ stored: Any?, _ scenario: String) {
             let memory = MemoryPreferences(registered: stored.map { [key.name: $0] } ?? [:])

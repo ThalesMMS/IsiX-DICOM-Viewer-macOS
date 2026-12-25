@@ -21,10 +21,10 @@ import Foundation
 
     static func main() {
         precondition(HorosDIMSEPolicy.compiledLibraryPath == "DCMTK")
-        precondition(HorosDIMSEPolicy.compiledLibraryVersion == "3.7.0+")
+        precondition(HorosDIMSEPolicy.compiledLibraryVersion == "3.7.1+")
         precondition(HorosDIMSEPolicy.bundledToolsPath == "DCMTK")
-        precondition(HorosDIMSEPolicy.bundledToolsVersion == "3.7.0+")
-        precondition(HorosDIMSEPolicy.implementationClassUID == "1.2.276.0.7230010.3.0.3.7.0")
+        precondition(HorosDIMSEPolicy.bundledToolsVersion == "3.7.1+")
+        precondition(HorosDIMSEPolicy.implementationClassUID == "1.2.276.0.7230010.3.0.3.7.1")
         precondition(!HorosDIMSEPolicy.compiledLibraryIsUpstreamUnpatched())
         precondition(!HorosDIMSEPolicy.dicomwebReplacesDIMSE())
         precondition(!HorosDIMSEPolicy.sourceFileWriteAPIsAllowed())

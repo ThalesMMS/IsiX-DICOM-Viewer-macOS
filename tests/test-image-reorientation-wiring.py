@@ -30,6 +30,10 @@ sources = root / 'Horos/Sources'
 LANGUAGES = ('ar', 'de', 'es', 'fr', 'hi', 'it-IT', 'ja-JP', 'ko', 'pt-BR', 'ru', 'zh-Hans')
 TITLE = 'Reorient All Images to Current Image'
 ACTION = 'reorientAllImagesToCurrentImage:'
+WARNINGS = (
+    'An image position is missing or invalid. Every image needs a position for reorientation.',
+    'All images must have the same frame of reference UID for reorientation.',
+)
 failures = []
 
 
@@ -66,6 +70,11 @@ for language in ('en',) + LANGUAGES:
         failures.append(f'{language}: the item is not right before Split Series by b-value')
     if item.get('keyEquivalent'):
         failures.append(f'{language}: the item has the shortcut {item.get("keyEquivalent")!r}')
+    strings = json.loads(subprocess.check_output(
+        ['plutil', '-convert', 'json', '-o', '-', str(resources / f'{language}.lproj/Localizable.strings')]))
+    for warning in WARNINGS:
+        if not strings.get(warning) or (language != 'en' and strings[warning] == warning):
+            failures.append(f'{language}: missing localized warning for {warning!r}')
     if language == 'en':
         english = (menu_title, item.get('id'))
         if item.get('title') != TITLE or menu_title != '2D Viewer':
@@ -73,8 +82,6 @@ for language in ('en',) + LANGUAGES:
         continue
     if english and item.get('id') != english[1]:
         failures.append(f'{language}: the item is not the English one')
-    strings = json.loads(subprocess.check_output(
-        ['plutil', '-convert', 'json', '-o', '-', str(resources / f'{language}.lproj/Localizable.strings')]))
     expected = strings.get(TITLE)
     if not expected or expected == TITLE:
         failures.append(f'{language}: no translation of {TITLE!r}')
@@ -102,7 +109,8 @@ for source, needle, what in (
         (command, 'setOrientationDouble(', 'the resampled images do not take the reference orientation'),
         (command, 'ViewerController.newWindow(', 'the result does not open in a new viewer'),
         (command, 'addMovieSerie(', 'the other time points are left out'),
-        (command, 'checkEverythingLoaded()', 'the pixels are not all read before they are copied'),
+        (command, 'ViewerLoadingWait(viewer: viewer, computesInterval: false).waitUntilLoaded()',
+         'the copy must wait for the pixels without recomputing the source interval'),
 ):
     if needle not in source:
         failures.append(what)

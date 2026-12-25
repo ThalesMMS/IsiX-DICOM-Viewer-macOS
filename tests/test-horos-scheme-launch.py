@@ -327,6 +327,23 @@ if 'LinkSchemeHandlers.decisions(' not in check:
 for modal in ('runModal', 'beginSheet', 'HorosAlertPanel', 'NSAlert('):
     if modal in check:
         failures.append('the launch check of the link schemes uses %s: a link may have launched the app' % modal)
+# The other application may be on a volume that does not answer, or that the
+# system asks the user about: neither the look nor the name of the
+# application is read on the main thread, and the notice does not wait for it.
+look = swift_block(check, check.find('    func run() {'))
+if not re.search(r'await ActivityThread\.runUnlisted\(name: "[^"]+"\) \{ LinkSchemeRegistry\.handlers\(\) \}', look) \
+        or check.count('LinkSchemeRegistry.handlers()') != 1:
+    failures.append('the launch waits on the main thread for which application opens the links')
+if not re.search(r'nonisolated static func handler\(of scheme: String\)', registry) \
+        or 'running.path == nil ? Bundle(url: application)?.bundleIdentifier : nil' not in registry:
+    failures.append('the bundle of the application that opens the links is read where its place is enough')
+name = swift_block(registry, registry.find('    static func displayName(ofApplicationAt path: String) async'))
+if registry.count('displayName(atPath:') != 1 or not re.search(
+        r'await ActivityThread\.runUnlisted\(name: "[^"]+"\) \{\s*FileManager\.default\.displayName\(atPath: path\)\s*\}', name):
+    failures.append('the name of the application that opens the links is read on the main thread')
+ask = swift_block(check, check.find('    func ask(about decisions:'))
+if 'displayName(atPath:' in check or not 0 <= ask.find('let body = show(') < ask.find('await LinkSchemeRegistry.displayName(ofApplicationAt: path)'):
+    failures.append('the notice of the link schemes waits for the name of the other application')
 
 if 'LSIsAppleDefaultForType' not in info:
     failures.append('Info.plist no longer claims the default role for the schemes')

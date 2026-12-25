@@ -50,7 +50,12 @@ import Security
 /// puts TLS above itself (nw_framer_prepend_application_protocol) and steps
 /// aside. Network.framework has no other way to start TLS on an open
 /// connection. A server that waits for the handshake before greeting (port
-/// 465) gets it after a second of silence.
+/// 465) gets it after a second of silence; on ports 25 and 587, where the
+/// server always speaks first, silence is only waited out.
+///
+/// From the opening to the end one wait is always in force, for what the
+/// server owes at that moment (`SMTPTimeouts`): a server that goes silent
+/// ends the conversation instead of holding the message for ever.
 ///
 /// Everything here runs on `queue`, the connection's queue; the framer hands
 /// its bytes over to it, and is written to through its own async.
@@ -71,15 +76,10 @@ final class SMTPConnection: @unchecked Sendable {
     /// sent; the app leaves it empty, and the system's evaluation applies alone.
     nonisolated(unsafe) static var testAnchorCertificates: [SecCertificate] = []
 
-    /// How long the TCP connection may take to open.
-    static let openTimeout: TimeInterval = 10
-    /// How long the server may stay silent once it is open before TLS is
-    /// started (or, without TLS, the conversation fails).
-    static let greetingTimeout: TimeInterval = 1
-
     private let queue = DispatchQueue(label: "IsiX.SMTPConnection")
     private let host: String
     private let port: Int
+    private let timeouts: SMTPTimeouts
     private var session: SMTPSession
     private var connection: NWConnection?
     private var completion: (@Sendable (Outcome) -> Void)?
@@ -95,10 +95,13 @@ final class SMTPConnection: @unchecked Sendable {
     private var isOpen = false
     private var heardFromServer = false
     private var isFinished = false
+    /// What happens when the wait in force ends.
+    private var expiry: DispatchWorkItem?
 
-    init(host: String, port: Int, session: SMTPSession) {
+    init(host: String, port: Int, session: SMTPSession, timeouts: SMTPTimeouts = SMTPTimeouts()) {
         self.host = host
         self.port = port
+        self.timeouts = timeouts
         self.session = session
     }
 
@@ -124,9 +127,31 @@ final class SMTPConnection: @unchecked Sendable {
         self.connection = connection
         connection.stateUpdateHandler = { [self] state in stateChanged(state) }
         connection.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + SMTPConnection.openTimeout) { [self] in
-            if !isOpen { finish(.closed(streamError: nil)) }
+        wait(timeouts.opening) { $0.finish(.closed(streamError: nil)) }
+    }
+
+    /// Puts a wait in force, in place of the one before.
+    private func wait(_ seconds: TimeInterval, then expired: @escaping @Sendable (SMTPConnection) -> Void) {
+        expiry?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !isFinished else { return }
+            expired(self)
         }
+        expiry = item
+        queue.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
+    /// Waits for the next line of the server, or for the handshake just started.
+    private func waitForReply() {
+        guard !isFinished else { return }
+        let isAccepting = session.hasSentMessage && !session.succeeded
+        wait(isAccepting ? timeouts.acceptance : timeouts.reply) { $0.timedOut() }
+    }
+
+    private func timedOut() {
+        let text = SMTPConnection.describe(.posix(.ETIMEDOUT))
+        NSLog("Stream error: %@", text)
+        finish(.closed(streamError: text))
     }
 
     private func stateChanged(_ state: NWConnection.State) {
@@ -151,13 +176,17 @@ final class SMTPConnection: @unchecked Sendable {
         guard !isFinished else { return }
         isOpen = true
         if let framer { self.framer = framer }
-        queue.asyncAfter(deadline: .now() + SMTPConnection.greetingTimeout) { [self] in
-            guard !isFinished, !heardFromServer else { return }
-            do throws(SMTPError) {
-                perform(try session.serverStayedSilent())
-            } catch {
-                finish(.failed(error))
-            }
+        wait(timeouts.greeting(onPort: port, tlsMode: session.tlsMode)) { $0.notGreeted() }
+    }
+
+    /// The server did not say a word since the connection opened.
+    private func notGreeted() {
+        guard timeouts.mayAwaitTLS(onPort: port) else { return timedOut() }
+        do throws(SMTPError) {
+            perform(try session.serverStayedSilent())
+            waitForReply()
+        } catch {
+            finish(.failed(error))
         }
     }
 
@@ -179,10 +208,15 @@ final class SMTPConnection: @unchecked Sendable {
     /// Bytes from the server, through the framer or the connection.
     fileprivate func received(_ data: Data) {
         guard !isFinished else { return }
-        heardFromServer = true
+        if !heardFromServer {
+            // Even half a line ends the wait for a server that says nothing.
+            heardFromServer = true
+            waitForReply()
+        }
         for line in lines.append(data) {
             do throws(SMTPError) {
                 perform(try session.receive(line))
+                waitForReply()
             } catch {
                 finish(.failed(error))
             }
@@ -253,17 +287,17 @@ final class SMTPConnection: @unchecked Sendable {
     private func finish(_ outcome: Outcome) {
         guard !isFinished else { return }
         isFinished = true
+        expiry?.cancel()
+        expiry = nil
         framer = nil
         connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
         let completion = self.completion
         self.completion = nil
-        if case .closed = outcome, session.succeeded {
-            completion?(.delivered)
-        } else {
-            completion?(outcome)
-        }
+        // Once the server took the message nothing makes it undelivered, not even
+        // a refused QUIT: another port would be given the same message again.
+        completion?(session.succeeded ? .delivered : outcome)
     }
 
     /// The error's text as the streams' NSError gave it.

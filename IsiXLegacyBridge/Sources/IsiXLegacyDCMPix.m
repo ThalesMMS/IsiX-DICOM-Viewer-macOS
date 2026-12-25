@@ -11,7 +11,7 @@
 // Compiled with ARC (-fobjc-arc), whatever the plugin's own setting.
 //
 // An image of a viewer reads its geometry and attributes when it is made and
-// its pixels from the session on first use; a copy keeps the values and the
+// again before each command, and its pixels from the session on first use; a copy keeps the values and the
 // pixel pointer of its source, as the legacy class did, and remembers which
 // image of which viewer it came from, so a new viewer can be opened on it.
 
@@ -46,29 +46,39 @@
     frameNo = slice;
     ID = slice;
     Tot = s.sliceCount;
-    info = [s infoWithSlice: slice phase: phase];
-    if (info)
-    {
-        pwidth = info.columns;
-        pheight = info.rows;
-        pixelSpacingX = info.spacingX;
-        pixelSpacingY = info.spacingY;
-        origin[0] = info.originX; origin[1] = info.originY; origin[2] = info.originZ;
-        for (int i = 0; i < 9 && i < (int) info.orientation.count; i++) orientation[i] = [info.orientation[i] doubleValue];
-        sliceLocation = info.sliceLocation;
-        sliceThickness = info.sliceThickness;
-        sliceInterval = info.sliceInterval;
-        slope = info.slope;
-        offset = info.intercept;
-        echotime = info.echoTime;
-        repetitiontime = info.repetitionTime;
-        modalityString = info.modality;
-    }
+    [self isixReloadInfo];
     localWW = s.windowWidth;
     localWL = s.windowCenter;
     savedWW = localWW;
     savedWL = localWL;
     return self;
+}
+
+/// A value the plugin set stays until the application's own changes.
+- (void) isixReloadInfo
+{
+    // A copy, or an image of the plugin, keeps what it was made with.
+    IsiXLegacyImageInfo *now = [session infoWithSlice: sourceSlice phase: sourcePhase];
+    if (!now) return;
+    IsiXLegacyImageInfo *before = info;
+#define TAKE(field, value) if (!before || before.value != now.value) field = now.value
+    TAKE(pwidth, columns);
+    TAKE(pheight, rows);
+    TAKE(pixelSpacingX, spacingX);
+    TAKE(pixelSpacingY, spacingY);
+    TAKE(sliceLocation, sliceLocation);
+    TAKE(sliceThickness, sliceThickness);
+    TAKE(sliceInterval, sliceInterval);
+    TAKE(slope, slope);
+    TAKE(offset, intercept);
+#undef TAKE
+    origin[0] = now.originX; origin[1] = now.originY; origin[2] = now.originZ;
+    for (int i = 0; i < 9 && i < (int) now.orientation.count; i++) orientation[i] = [now.orientation[i] doubleValue];
+    echotime = now.echoTime;
+    repetitiontime = now.repetitionTime;
+    modalityString = now.modality;
+    info = now;
+    if (!hasOwnPixels) rangeKnown = NO;
 }
 
 - (id) copyWithZone: (NSZone*) zone
@@ -250,11 +260,28 @@
 
 #pragma mark ROIs
 
+/// Whether the pixels are those the application has: a copy the plugin gave
+/// pixels of its own, or an image it changed and has not given back, are not.
+- (BOOL) isixHasApplicationPixels
+{
+    if (!sourceSession || (hasOwnPixels && !ownPixels)) return NO;
+    return [sourceSession hasApplicationPixels: hasOwnPixels ? ownPixels : NULL slice: sourceSlice phase: sourcePhase];
+}
+
+- (IsiXLegacyROIStatistics*) isixStatisticsOf: (IsiXLegacyROI*) roi
+{
+    if (roi.isixHostState && [self isixHasApplicationPixels])
+        return [sourceSession statisticsOf: roi.isixHostState slice: sourceSlice phase: sourcePhase];
+    IsiXLegacyROIStatistics *statistics = [self isixOwnStatisticsOf: roi];
+    if (!statistics)
+        [[IsiXLegacyDatabaseBridge shared] fail: [NSString stringWithFormat:
+            @"The ROI %@ cannot be measured on this image: it has no area, or covers no pixel the plugin can read.", roi.name ?: @""]];
+    return statistics;
+}
+
 - (void) computeROI: (IsiXLegacyROI*) roi :(float *) mean :(float *) total :(float *) dev :(float *) min :(float *) max
 {
-    IsiXLegacyROIStatistics *statistics = nil;
-    if (sourceSession && roi.isixHostState)
-        statistics = [sourceSession statisticsOf: roi.isixHostState slice: sourceSlice phase: sourcePhase];
+    IsiXLegacyROIStatistics *statistics = [self isixStatisticsOf: roi];
     if (mean) *mean = statistics.mean;
     if (total) *total = statistics.total;
     if (dev) *dev = statistics.deviation;

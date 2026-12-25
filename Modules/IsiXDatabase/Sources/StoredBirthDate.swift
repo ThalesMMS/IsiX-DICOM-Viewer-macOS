@@ -54,6 +54,16 @@ public enum StoredBirthDate {
         return offset >= -14 * 3600 && offset <= 12 * 3600 ? kept : nil
     }
 
+    /// The day of birth, as YYYYMMDD, that `stored` tells two studies of one
+    /// patient by, whichever time zones they were imported in: the day it is
+    /// midnight of in `current`, or else the one the study's patient identifier
+    /// keeps, when it is that day somewhere, and at last the day it reads as.
+    public static func day(of stored: Date, identifierDay: String?, readIn current: TimeZone) -> String {
+        let read = text(of: stored, in: current)
+        if midnight(of: read, in: current) == stored { return read }
+        return day(of: stored, identifierDay: identifierDay, writtenIn: nil) ?? read
+    }
+
     /// The day `instant` is in `zone`, as YYYYMMDD.
     public static func text(of instant: Date, in zone: TimeZone) -> String {
         let day = calendar(in: zone).dateComponents([.year, .month, .day], from: instant)

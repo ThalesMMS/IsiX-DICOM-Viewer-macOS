@@ -13,7 +13,8 @@ import Foundation
 /// The open JSON document regions of interest are exported to and imported
 /// from, as it is written: its keys are the names of the properties below,
 /// sorted, an absent optional is left out, and the text is pretty printed.
-/// Released versions read and wrote this form; it does not change.
+/// Released versions read and wrote this form: what is there does not
+/// change, and a key added to it is optional.
 ///
 /// The document is values only. Matching it against a loaded series and
 /// turning its records into ROIs is the application's.
@@ -28,21 +29,30 @@ public struct ROIInterchangeDocument: Codable, Sendable, Equatable {
     public static let fileExtension = "json"
     public static let pixelCoordinateSystem = "image pixels: x right, y down, origin at the top-left corner of pixel (0,0), one unit per pixel"
     public static let patientCoordinateSystem = "DICOM patient coordinates (LPS), millimetres"
+    /// The farthest from the first pixel a point can be, along either axis:
+    /// far beyond any image, as for the corner of a brush in an archive.
+    public static let maximumPixelCoordinate = 16_777_216.0
 
     public var format: String
     public var version: Int
     public var generator: String?
     public var created: String?
+    /// How `pointsPatient` was worked out from `points`
+    /// (ROIPatientPositionRevision), for who reads the millimetres: absent in
+    /// the documents written before, whose positions lie half a pixel past
+    /// the points, along the row and along the column.
+    public var positionRevision: Int?
     public var coordinateSystems: CoordinateSystems
     public var series: Series
     public var images: [Image]
 
     public init(format: String = ROIInterchangeDocument.formatIdentifier, version: Int, generator: String?, created: String?,
-                coordinateSystems: CoordinateSystems = CoordinateSystems(), series: Series, images: [Image]) {
+                positionRevision: Int? = nil, coordinateSystems: CoordinateSystems = CoordinateSystems(), series: Series, images: [Image]) {
         self.format = format
         self.version = version
         self.generator = generator
         self.created = created
+        self.positionRevision = positionRevision
         self.coordinateSystems = coordinateSystems
         self.series = series
         self.images = images

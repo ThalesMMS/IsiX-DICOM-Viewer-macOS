@@ -163,6 +163,8 @@ public enum ViewerPreferences {
     public static let roiLabelShowWH = PreferenceKey<Bool>("ROILabelShowWH", registered: true)
     public static let roiLengthDecimals = PreferenceKey<Int>("ROILengthDecimals", registered: "3")
     public static let roiLengthUnit = PreferenceKey<Int>("ROILengthUnit", registered: "0")
+    /// Opt in separately from the retired toolbar toggle, including on upgrade.
+    public static let roiLengthAngles = PreferenceKey<Bool>("ROILengthAngles", registered: false)
     public static let roiOpacity = PreferenceKey<Float>("ROIOpacity", registered: .float(1.0))
     public static let roiPrimaryMeasurementOnly = PreferenceKey<Bool>("ROIPRIMARYMEASUREMENTONLY", registered: false)
     public static let roiRegionColorB = PreferenceKey<Float>("ROIRegionColorB", registered: .float(0.0))
@@ -219,10 +221,20 @@ public enum ViewerPreferences {
     /// The windows of one study are tiled in the order of the series list, whatever the order they were
     /// opened in. Off until the user turns it on in the Viewers pane.
     public static let tileWindowsOrderBySeriesList = PreferenceKey<Bool>("tileWindowsOrderBySeriesList")
-    /// Two keys no pane writes, which a user sets by hand: the order by study date starts from the earliest
-    /// study, and the database's screen goes last when there are fewer viewers than screens.
+    /// The order by study date starts from the earliest study.
     public static let reversesTileWindowsOrderByStudyDate = PreferenceKey<Bool>("reversedTileWindowsOrderByStudyDate")
+    /// The database's screen goes last when there are fewer viewers than screens.
     public static let usesDatabaseScreenLast = PreferenceKey<Bool>("UseDBScreenAtLast")
+    /// The screen the database window opens on, by the lasting identity of its display, and the place of the
+    /// window on it: a rectangle from the corner of the screen's visible frame. While no screen is chosen, the
+    /// place is a whole frame, saved on a screen that was not connected.
+    public static let databaseScreen = PreferenceKey<String?>("DatabaseScreen")
+    public static let databaseScreenPlace = PreferenceKey<String?>("DatabaseScreenPlace")
+    /// The database window is out of sight while 2D viewers are open.
+    public static let hidesDatabaseWindowWhileReading = PreferenceKey<Bool>("HidesDatabaseWindowWhileReading")
+    /// The Selection of the image export sheet last chosen, a tag of its
+    /// matrix, which is bound to it in the nib. Absent, it is the image shown.
+    public static let imageExportSelection = PreferenceKey<Int>("exportJPEGSelectionTag")
     public static let toolPaletteSelectionStyle = PreferenceKey<Int>("ToolPaletteSelectionStyle", registered: "0")
     public static let transitionEffect = PreferenceKey<Int>("TRANSITIONEFFECT", registered: "0")
     public static let transitionType = PreferenceKey<Int>("TRANSITIONTYPE", registered: "0")
@@ -374,7 +386,7 @@ public enum ViewerPreferences {
         reserveScreenForDB, roiArrowThickness, roiColorB, roiColorG, roiColorR, roiColorRotation, roiDrawPlainEdge,
         roiJoinOverlappingOnAdjacentImage, roiLabelBackground, roiLabelBackgroundOpacity, roiLabelShowArea,
         roiLabelShowMax, roiLabelShowMean, roiLabelShowMedian, roiLabelShowMin, roiLabelShowSDev, roiLabelShowSum,
-        roiLabelShowWH, roiLengthDecimals, roiLengthUnit, roiOpacity, roiPrimaryMeasurementOnly, roiRegionColorB,
+        roiLabelShowWH, roiLengthAngles, roiLengthDecimals, roiLengthUnit, roiOpacity, roiPrimaryMeasurementOnly, roiRegionColorB,
         roiRegionColorG, roiRegionColorR, roiRegionOpacity, roiRegionThickness, roiSelectPreviousAfterDelete,
         roiTextColorB, roiTextColorG, roiTextColorR, roiTextIfSelected, roiTextNameOnly, roiTextThickness,
         roiThickness, sameStudy, savesROIs, scaleToFitOnOpen, screenCaptureSmartCropping, scrollWheelReversed,
@@ -384,7 +396,7 @@ public enum ViewerPreferences {
         softwareInterpolation, softwareInterpolationMaximum, splineForROI, squareWindowForPrinting, stackThickness,
         strechWindows, suvConversion, syntheticDWIBValue, tileWindowsOrderByStudyDate, tileWindowsOrderBySeriesList,
         reversesTileWindowsOrderByStudyDate,
-        usesDatabaseScreenLast, toolPaletteSelectionStyle, transitionEffect,
+        usesDatabaseScreenLast, databaseScreen, databaseScreenPlace, hidesDatabaseWindowWhileReading, toolPaletteSelectionStyle, transitionEffect,
         transitionType, twoClickLengthMeasurement, alwaysUsesToolbarPanel, useFloatingThumbnailsList, useFrameofReferenceUID, useShutter,
         useVOILUT, viewerWindowSize, zoomWithHorizonScroll,
         annotationsCustomHideROIs, annotationsCustomHideColorBar, annotationsCustomHideScaleRuler,
@@ -476,10 +488,12 @@ public struct WindowLevelSettings: Sendable, Equatable {
         petMinimumValue = store[ViewerPreferences.petMinimumValue]
         mouseWindowingNM = store[VolumeRenderingPreferences.mouseWindowingNM]
         defaultPETWindowLevel = store[ViewerPreferences.defaultPETWindowLevel]
-        petWindowFrom = store[ViewerPreferences.petWindowFrom]
-        petWindowTo = store[ViewerPreferences.petWindowTo]
-        petWindowFromSUV = store[ViewerPreferences.petWindowFromSUV]
-        petWindowToSUV = store[ViewerPreferences.petWindowToSUV]
+        // The PET pane stored the text of its fields, with the comma it was typed with.
+        func typed(_ key: PreferenceKey<Float>) -> Float { store[key.reading(as: TypedDecimal.self)].value }
+        petWindowFrom = typed(ViewerPreferences.petWindowFrom)
+        petWindowTo = typed(ViewerPreferences.petWindowTo)
+        petWindowFromSUV = typed(ViewerPreferences.petWindowFromSUV)
+        petWindowToSUV = typed(ViewerPreferences.petWindowToSUV)
     }
 
     /// Whether images of `modality` are windowed as PET.
@@ -546,6 +560,7 @@ public struct ROISettings: Sendable, Equatable {
     /// Whether the preferences were read: until then nothing is written back.
     public var loaded = false
     public var spline = false
+    public var lengthAngles = false
 
     /// The values before the preferences are read.
     public init() {}
@@ -571,6 +586,7 @@ public struct ROISettings: Sendable, Equatable {
         textIfMouseIsOver = store[ViewerPreferences.roiTextIfMouseIsOver]
         textNameOnly = store[ViewerPreferences.roiTextNameOnly]
         spline = store[ViewerPreferences.splineForROI]
+        lengthAngles = store[ViewerPreferences.roiLengthAngles]
         drawPlainEdge = store[ViewerPreferences.roiDrawPlainEdge]
         loaded = true
     }

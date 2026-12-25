@@ -67,10 +67,10 @@ public final class StudyNotOpenedReason: NSObject {
     }
 
     /// The study is in the database and is not in the list: it was added after
-    /// the list was built and nothing has refreshed it, or an album, a search or
-    /// a date filter is hiding it and showing the whole database did not bring
-    /// it back. The viewer opens from the list, so this is where an import that
-    /// arrived a moment ago stops.
+    /// the list was built and nothing has refreshed it, or an album, a search, a
+    /// date or a modality filter is hiding it and the whole database was not
+    /// shown, or did not bring it back. The viewer opens from the list, so this
+    /// is where an import that arrived a moment ago stops.
     @objc(reasonForStudyNotListed:)
     public static func reasonForStudyNotListed(_ studyInstanceUID: String?) -> String {
         return naming(NSLocalizedString("That study is not in the database list",

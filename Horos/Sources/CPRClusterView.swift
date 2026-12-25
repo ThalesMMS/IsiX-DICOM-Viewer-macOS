@@ -47,44 +47,76 @@ import AppKit
 /// private external, which a Release build, having no testability, leaves
 /// unexported. The attribute gives it public linkage and changes nothing else.
 @objc(CPRClusterView) @usableFromInline
-final class CPRClusterView: NSView {
+class CPRClusterView: NSView {
+    // SDK clients subclass this view in Objective-C. A final Swift class can
+    // send super.init to its own initializer on those derived instances.
     // The instance variables of the former Horos and OsiriX plugin SDK: a
     // plugin reads and writes each at the offset the application exports for
     // it, so each is a stored field of this class, never private, lazy, weak
     // or observed; the outlets lay the views out when one changes. A view a
     // plugin writes directly is laid out with the next frame.
-    var _mainView: NSView?, _topView: NSView?, _middleView: NSView?, _bottomView: NSView?
+    final var _mainView: NSView?, _topView: NSView?, _middleView: NSView?, _bottomView: NSView?
 
-    @IBOutlet @objc var mainView: NSView? {
+    /// A window can move its views into a replacement cluster while a client
+    /// keeps the original container. Preserve the outlets during editing.
+    /// At close, drop only the moved views belonging to this controller.
+    /// Assign the storage directly to avoid laying out another container.
+    final func disconnectMovedViews(panorama: NSView?, top: NSView?, middle: NSView?, bottom: NSView?) {
+        guard superview == nil, window == nil else { return }
+        if _mainView === panorama, panorama?.superview !== self { _mainView = nil }
+        if _topView === top, top?.superview !== self { _topView = nil }
+        if _middleView === middle, middle?.superview !== self { _middleView = nil }
+        if _bottomView === bottom, bottom?.superview !== self { _bottomView = nil }
+    }
+
+    /// A replacement subview tree may outlive the window. Let AppKit
+    /// finish closing it, then detach only this abandoned panorama.
+    final func detachAbandonedPanorama(_ panorama: CPRView?) {
+        guard superview == nil, window == nil, let panorama, let container = panorama.superview, container !== self else { return }
+        DispatchQueue.main.async { [weak panorama, weak container] in
+            guard let panorama, let container, panorama.superview === container,
+                  panorama.window == nil, panorama.delegate == nil else { return }
+            panorama.removeFromSuperview()
+        }
+    }
+
+    @IBOutlet @objc dynamic var mainView: NSView? {
         get { _mainView }
         set { if newValue !== _mainView { _mainView = newValue; updateClusterViewFrames() } }
     }
 
-    @IBOutlet @objc var topView: NSView? {
+    @IBOutlet @objc dynamic var topView: NSView? {
         get { _topView }
         set { if newValue !== _topView { _topView = newValue; updateClusterViewFrames() } }
     }
 
-    @IBOutlet @objc var middleView: NSView? {
+    @IBOutlet @objc dynamic var middleView: NSView? {
         get { _middleView }
         set { if newValue !== _middleView { _middleView = newValue; updateClusterViewFrames() } }
     }
 
-    @IBOutlet @objc var bottomView: NSView? {
+    @IBOutlet @objc dynamic var bottomView: NSView? {
         get { _bottomView }
         set { if newValue !== _bottomView { _bottomView = newValue; updateClusterViewFrames() } }
     }
 
-    override var frame: NSRect {
+    override dynamic var frame: NSRect {
         didSet { updateClusterViewFrames() }
     }
 
-    private func updateClusterViewFrames() {
+    // A subclass may place the panorama in a different container. Dispatch
+    // both outlet and frame changes through its original layout selector.
+    @objc(_updateClusterViewFrames) dynamic func updateClusterViewFrames() {
         let rightViewHeight = floor(bounds.height / 3)
         let rightViewWidth = min(rightViewHeight, bounds.width)
         let rightViewX = bounds.width - rightViewWidth
 
-        for view in [bottomView, middleView, topView, mainView] {
+        // A client can move the panorama out of this cluster and retain the
+        // outlet for synchronization. Its new parent owns its constraints
+        // and size. Still initialize the frame of an unattached outlet.
+        let panorama = mainView
+        let localPanorama = panorama?.superview == nil || panorama?.superview === self ? panorama : nil
+        for view in [bottomView, middleView, topView, localPanorama] {
             view?.translatesAutoresizingMaskIntoConstraints = true
         }
 
@@ -92,6 +124,6 @@ final class CPRClusterView: NSView {
         middleView?.frame = NSRect(x: rightViewX, y: rightViewHeight, width: rightViewWidth, height: rightViewHeight)
         topView?.frame = NSRect(x: rightViewX, y: rightViewHeight * 2.0, width: rightViewWidth,
                                 height: bounds.height - 2.0 * rightViewHeight)
-        mainView?.frame = NSRect(x: 0, y: 0, width: rightViewX, height: bounds.height)
+        localPanorama?.frame = NSRect(x: 0, y: 0, width: rightViewX, height: bounds.height)
     }
 }

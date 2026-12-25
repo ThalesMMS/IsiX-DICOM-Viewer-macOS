@@ -125,7 +125,7 @@ import IsiXImaging
             curPix.patientsWeight = firstPix.patientsWeight
             curPix.radionuclideTotalDose = firstPix.radionuclideTotalDose
             curPix.radionuclideTotalDoseCorrected = firstPix.radionuclideTotalDoseCorrected
-            curPix.acquisitionTime = firstPix.acquisitionTime
+            curPix.copyDecayTime(from: firstPix)
             curPix.decayCorrection = firstPix.decayCorrection
             curPix.decayFactor = firstPix.decayFactor
             curPix.units = firstPix.units
@@ -136,6 +136,8 @@ import IsiXImaging
             curPix.tot = plan.sliceCount
             curPix.frameNo = i
             curPix.id = i
+            // A shutter is drawn on the pixels of one plane: in another it hides anything.
+            curPix.removeShutter()
 
             if let firstFile { files.append(firstFile) }
 
@@ -167,19 +169,20 @@ import IsiXImaging
 
             curPix.sliceThickness = direction == 0 ? firstPix.pixelSpacingY : firstPix.pixelSpacingX
             curPix.sliceInterval = 0
+            curPix.takeAnnotations(from: firstPix, placed: true)
 
             viewer.waitIncrement(by: waitWindow, 1)
         }
 
         let job: SeriesResliceJob
         if direction == 0 {
-            job = .rows(of: gathered, sourceWidth: firstPix.pwidth, plan: plan, sign: sign, into: destinations)
+            job = .rows(of: gathered, sourceWidth: firstPix.pwidth, isRGB: firstPix.isRGB, plan: plan, sign: sign, into: destinations)
         } else {
             // The columns are read backwards from the last slice gathered.
             job = .columns(from: gathered[sign > 0 ? count - 1 : 0], count: count,
                            sliceFloatCount: Int(Int32(truncatingIfNeeded: firstPix.pwidth &* firstPix.pheight)),
                            rowFloats: Int(Int32(truncatingIfNeeded: firstPix.pwidth &* 4) / 4),
-                           plan: plan, sign: sign, into: destinations)
+                           isRGB: firstPix.isRGB, plan: plan, sign: sign, into: destinations)
         }
         worker.gatherAndWait(job)
 

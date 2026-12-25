@@ -16,7 +16,7 @@ import Testing
 /// under the name the code and the nibs used, read as the accessor the code called, with the value the
 /// application registered or none.
 @Suite struct NetworkPreferencesTests {
-    private let factory = DefaultPreferences.defaults(in: testEnvironment, store: MemoryPreferences()) as? [String: Any] ?? [:]
+    private let factory = DefaultPreferences.defaults(in: testEnvironment) as? [String: Any] ?? [:]
 
     /// The key's name, the type it is read as, and that it is in the catalog.
     private func check<Value>(_ key: PreferenceKey<Value>, _ name: String, _ type: Value.Type,
@@ -41,6 +41,8 @@ import Testing
             (NetworkPreferences.dicomSendAllowed, "DICOMSENDALLOWED", Bool.self, "1"),
             (NetworkPreferences.activateCFINDSCP, "activateCFINDSCP", Bool.self, "1"),
             (NetworkPreferences.activateCGETSCP, "activateCGETSCP", Bool.self, "1"),
+            // Whose queries are answered: the nodes of Locations.
+            (NetworkPreferences.listenerQueryScope, "ListenerQueryScope", Int.self, "0"),
             (NetworkPreferences.maximumNumberOfConcurrentDICOMAssociations, "maximumNumberOfConcurrentDICOMAssociations", Int.self, "20"),
             (NetworkPreferences.maximumNumberOfCFindObjects, "maximumNumberOfCFindObjects", Int.self, "10000"),
             (NetworkPreferences.qrRemoveDuplicateEntries, "QRRemoveDuplicateEntries", Bool.self, "1"),
@@ -108,6 +110,7 @@ import Testing
         check(NetworkPreferences.autoQueryPatientModeIndex, "AutoQRPatientModeMatrixIndex", Int.self)
         check(NetworkPreferences.queryRefreshSetting, "autoRefreshQueryResults", Int.self)
         check(NetworkPreferences.autoQueryRefreshSetting, "autoRefreshQueryResultsAutoQR", Int.self)
+        check(NetworkPreferences.pauseBackgroundQueries, "PauseBackgroundQueries", Bool.self)
         check(NetworkPreferences.keepsQueryWindowOnTop, "KeepQRWindowOnTop", Bool.self)
         check(NetworkPreferences.betweenDatesMode, "betweenDatesMode", Bool.self)
         check(NetworkPreferences.customIntervalWithHoursAndMinutes, "customIntervalWithHoursAndMinutes", Bool.self)
@@ -138,7 +141,7 @@ import Testing
             NetworkPreferences.autoRetrieving, NetworkPreferences.restartsAutoQueryAndRetrieve, NetworkPreferences.querySources,
             NetworkPreferences.autoQuerySources, NetworkPreferences.queryLastDateFilter, NetworkPreferences.queryPatientModeIndex,
             NetworkPreferences.autoQueryPatientModeIndex, NetworkPreferences.queryRefreshSetting,
-            NetworkPreferences.autoQueryRefreshSetting, NetworkPreferences.keepsQueryWindowOnTop, NetworkPreferences.betweenDatesMode,
+            NetworkPreferences.autoQueryRefreshSetting, NetworkPreferences.pauseBackgroundQueries, NetworkPreferences.keepsQueryWindowOnTop, NetworkPreferences.betweenDatesMode,
             NetworkPreferences.customIntervalWithHoursAndMinutes, NetworkPreferences.searchesComparativeStudiesOnDICOMNodes,
             NetworkPreferences.pacsOnDemandNodes, NetworkPreferences.searchesSmartAlbumStudiesOnDICOMNodes, NetworkPreferences.sendsROIs, NetworkPreferences.sendTransferSyntax,
             NetworkPreferences.lastSendServer, NetworkPreferences.lastSendWhat, NetworkPreferences.xmlrpcWithPACSOnDemand,

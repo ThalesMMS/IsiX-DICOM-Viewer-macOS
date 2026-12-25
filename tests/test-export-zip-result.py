@@ -7,22 +7,35 @@ The ZIP archives are Swift: the browser's selectors of the former SDK
 arguments of ZipCommand. They are compiled here as they are, with the real
 HorosAlertPanel, and called from this Objective-C driver through the generated
 interface.
+
+An archive of files with one that is not there is not made, and an alert says so:
+the selector that asks for it answers nothing.
 """
 from pathlib import Path
 import subprocess,tempfile,zipfile,sys
 root=Path(__file__).resolve().parents[1]
 s=(root/'Horos/Sources/DICOMFolderExport.swift').read_text()
 # The export packs all its patient folders into one archive, not one per folder.
-call='try Self.archive(patientFolders, to: folderClaims.archivePath(forFolders: patientFolders)'
+call='try Self.archive(patientFolders, to: publication.staging.appendingPathComponent(output).path'
 assert call in s, 'the export no longer packs its patient folders into one archive'
 packing=s[s.rindex('if encryptExport && !exportAborted',0,s.index(call)):s.index(call)]
 assert 'for ' not in packing, 'the export still packs each patient folder on its own'
+assert 'hidingNames: true' in s[s.index(call):s.index(call)+400], 'the names of the patients can be read in the archive of the export'
 archive=s[s.index('    // MARK: Archive\n'):s.index('    // MARK: Messages\n')]
 progress=s[s.index('/// The window of an archive made on the main thread.'):]
 harness=r'''
 import Foundation
+/// The alerts shown.
+@MainActor @objc(HarnessAlerts) final class HarnessAlerts: NSObject { @objc static var shown: [String] = [] }
 enum DICOMFolderExport {
 ARCHIVE
+    static func incompleteExportError(reason: String?) -> NSError {
+        NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError, userInfo: [NSLocalizedFailureReasonErrorKey: reason ?? ""])
+    }
+    static func presentError(_ error: NSError) {
+        let reason = error.localizedFailureReason ?? ""
+        MainActor.assumeIsolated { HarnessAlerts.shown.append(reason) }
+    }
 }
 PROGRESS
 '''.replace('ARCHIVE',archive).replace('PROGRESS',progress)
@@ -125,6 +138,22 @@ int main(int argc,char **argv){@autoreleasepool{
  if([BrowserController prepareProtectedEmailAttachment:@"/missing-source" destination:email password:@"synthetic-password" error:&emailError] || !emailError)return 5;
  if(![saved isEqual:[NSData dataWithContentsOfFile:email]])return 6;
  if(![[NSFileManager defaultManager] fileExistsAtPath:original])return 7;
+ // The flat archive, from the main thread and from another, which does not wait for the alert.
+ NSString *flat=[root stringByAppendingPathComponent:@"flat.zip"], *present=[here stringByAppendingPathComponent:@"image.txt"], *gone=[root stringByAppendingPathComponent:@"gone.dcm"];
+ [BrowserController encryptFiles:@[present] inZIPFile:flat password:@""];
+ if(HarnessAlerts.shown.count || ![[NSFileManager defaultManager] fileExistsAtPath:flat])return 12;
+ [BrowserController encryptFiles:@[present, gone] inZIPFile:flat password:@""];
+ if(HarnessAlerts.shown.count!=1 || ![HarnessAlerts.shown[0] containsString:@"gone.dcm"] || [[NSFileManager defaultManager] fileExistsAtPath:flat])return 13;
+ dispatch_semaphore_t ended=dispatch_semaphore_create(0);
+ dispatch_async(dispatch_get_global_queue(0,0),^{[BrowserController encryptFiles:@[present, gone] inZIPFile:flat password:@"synthetic-password"];dispatch_semaphore_signal(ended);});
+ if(dispatch_semaphore_wait(ended,dispatch_time(DISPATCH_TIME_NOW,20*NSEC_PER_SEC)))return 14;
+ NSDate *limit=[NSDate dateWithTimeIntervalSinceNow:10];
+ while(HarnessAlerts.shown.count<2 && limit.timeIntervalSinceNow>0)[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+ if(HarnessAlerts.shown.count!=2 || [[NSFileManager defaultManager] fileExistsAtPath:flat])return 15;
+ // Nothing to put in it: the reason of the alert is a text of the app, in the user's language.
+ [BrowserController encryptFiles:@[here] inZIPFile:flat password:@"synthetic-password"];
+ if(HarnessAlerts.shown.count!=3 || ![HarnessAlerts.shown[2] isEqual:@"ZIP export could not be completed. The uncompressed source files were kept."])return 16;
+ puts("PASS: an archive of files with one missing is not made, and an alert names it");
  puts("PASS: ZIP result and NSError; failed sources preserved; successful deleteSource honored");
 }}
 '''
@@ -136,7 +165,8 @@ with tempfile.TemporaryDirectory(prefix='horos-zip-result-') as folder:
  (p/'Archive.swift').write_text('import AppKit\n'+harness)
  subprocess.run(['xcrun','swiftc','-parse-as-library','-wmo','-swift-version','6','-module-name','Harness','-import-objc-header',str(p/'Bridge.h'),
                  '-Xcc','-I','-Xcc',str(sources),'-emit-objc-header-path',str(p/'Harness-Swift.h'),'-c',
-                 str(p/'ZIPExport.swift'),str(p/'Archive.swift'),str(root/'Modules/IsiXDatabase/Sources/ProtectedZipArchiver.swift'),str(root/'Modules/IsiXDatabase/Sources/ZipPasswordTerminal.swift'),
+                 str(p/'ZIPExport.swift'),str(p/'Archive.swift'),str(sources/'MainActorCallbacks.swift'),str(root/'Modules/IsiXDatabase/Sources/ProtectedZipArchiver.swift'),
+                 str(root/'Modules/IsiXDatabase/Sources/ZipCodePageNames.swift'),str(root/'Modules/IsiXDatabase/Sources/ZipEncryptedArchive.swift'),
                  str(root/'Modules/IsiXDatabase/Sources/ExportRules.swift'),str(root/'Modules/IsiXDatabase/Sources/StudyListRules.swift'),'-o',str(p/'swift.o')],check=True)
  for source,arc in ((p/'stubs.m',False),(sources/'HorosObjCException.m',True),(sources/'HorosAlertPanel.m',False)):
   subprocess.run(['xcrun','clang','-c','-fblocks','-fobjc-arc' if arc else '-fno-objc-arc','-I',str(p),'-I',str(sources),str(source),'-o',str(p/(source.name+'.o'))],check=True)

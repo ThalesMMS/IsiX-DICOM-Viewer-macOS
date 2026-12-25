@@ -15,6 +15,11 @@ if not outline.is_file():
 code = r'''
 import Foundation
 
+/// No report is read here.
+enum SurgicalReportReader {
+    static func content(ofFile path: String) -> SurgicalReportContent? { nil }
+}
+
 func fail(_ message: String) -> Never {
     fputs("FAIL: \(message)\n", stderr)
     exit(1)
@@ -38,13 +43,8 @@ var store: [SurgicalProcedureRecord] = []
 let preview = SurgicalProcedureImport.preview(table: try SurgicalProcedureImport.parseCSV(csv),
                                                patients: patients, existing: store)
 _ = try SurgicalProcedureImport.commit(preview, into: &store, now: Date(timeIntervalSince1970: 1_700_000_000))
-let events = SurgicalProcedureImport.timeline(surgical: store, otherSR: [
-    try SurgicalProcedureImport.encodeGenericStructuredReport(
-        sopClassUID: SurgicalProcedureImport.comprehensiveSRSOPClassUID,
-        seriesDescription: "Vendor Comprehensive SR",
-        text: "Unrelated findings"),
-])
-expect(events.count, 1, "vendor SR stays out of the SURG index")
+let events = SurgicalProcedureImport.timeline(surgical: store)
+expect(events.count, 1, "one event for one record")
 expect(events[0].displayModality, "SURG", "SURG modality")
 
 let dicts = SurgicalProcedureImport.timelineEvents(fromSRPaths: [])
@@ -114,6 +114,11 @@ let noIDMerged = SurgicalProcedureOutline.array(
     insertingEvents: [event("d", "", "No, Identifier"), event("h", "", "Absent, Patient")], intoStudies: noIDStudies)
 expect(noIDMerged.count, 3, "a record of a patient with no ID, out of the list, stays out")
 expect((noIDMerged[1] as? SurgicalProcedureOutlineRow)?.eventID, "d", "a patient with no ID keeps the record after the study")
+
+// The name of the report has its components, the one of the study is as the list shows it.
+let components = SurgicalProcedureOutline.array(
+    insertingEvents: [event("i", "", "SOUZA^MARIA^^")], intoStudies: [["name": "Souza Maria", "patientID": ""]] as [Any])
+expect((components.last as? SurgicalProcedureOutlineRow)?.eventID, "i", "a name with its components finds the study")
 
 // Records of one patient stay in the order given, after that patient's last study.
 let ordered = SurgicalProcedureOutline.array(

@@ -5,9 +5,9 @@ Discovered by tools/run-tests.py, with no build, fixture or Git history needed.
 Git supplies tracked AND non-ignored new files; generated/ignored build outputs
 are outside the checkout contract. Exceptions name individual vendored files,
 so adding our own Swift source under a vendor directory does not bypass this.
-The plugins the store package carries (Plugins/BuiltIn) are copies of their
-own repositories: a Swift file there is exempt only while its SHA-256 is the
-one its folder's ORIGIN.md lists, so an edit or a new file needs the header.
+In Plugins/BuiltIn, a Swift file from a checked-in plugin snapshot is exempt
+only while its SHA-256 matches ORIGIN.md. For plugins built from a pinned
+checkout, the local adaptations always need the project's own header.
 
 swift-converted-headers.json records which files were converted (including
 helpers) and pins their original comment blocks. This prevents replacing a
@@ -62,6 +62,10 @@ def built_in_snapshots(root):
         return {}
     exceptions = {}
     for entry in json.loads(manifest.read_text(encoding="utf-8"))["plugins"]:
+        # Only the swiftVersion entries are snapshots. For repository builds
+        # ORIGIN.md pins our local changes that the builder overlays.
+        if set(entry) != {"folder", "swiftVersion"}:
+            continue
         folder = Path("Plugins/BuiltIn") / entry["folder"]
         origin = root / folder / "ORIGIN.md"
         listed = re.findall(r"^([0-9a-f]{64})  (\S[^\n]*)$", origin.read_text(encoding="utf-8"), re.M) if origin.is_file() else []
@@ -75,12 +79,13 @@ def built_in_snapshots(root):
 
 
 def check_snapshot_rejections():
-    """A listed copy is exempt; the same path edited, or a file ORIGIN.md does not list, is not."""
+    """Exempt only intact listed copies and check local adaptations as project sources."""
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)
         folder = root / "Plugins/BuiltIn/Copy"
         (folder / "Sources").mkdir(parents=True)
-        (root / "Plugins/BuiltIn/BuiltInPlugins.json").write_text('{"plugins": [{"folder": "Copy", "swiftVersion": "6"}]}')
+        manifest = root / "Plugins/BuiltIn/BuiltInPlugins.json"
+        manifest.write_text('{"plugins": [{"folder": "Copy", "swiftVersion": "6"}]}')
         listed, unlisted = folder / "Sources/Listed.swift", folder / "Sources/Unlisted.swift"
         listed.write_text("struct Listed {}\n")
         unlisted.write_text("struct Unlisted {}\n")
@@ -89,7 +94,15 @@ def check_snapshot_rejections():
         assert set(built_in_snapshots(root)) == {"Plugins/BuiltIn/Copy/Sources/Listed.swift"}
         listed.write_text("struct Listed { var edited = true }\n")
         assert built_in_snapshots(root) == {}, "an edited copy kept its exemption"
-    return 2
+        manifest.write_text(json.dumps({"plugins": [{
+            "folder": "Copy", "repository": "https://example.org/plugin.git",
+            "revision": "1" * 40, "script": "script/build.py"
+        }]}))
+        digest = hashlib.sha256(listed.read_bytes()).hexdigest()
+        (folder / "ORIGIN.md").write_text(f"```\n{digest}  Sources/Listed.swift\n```\n")
+        assert built_in_snapshots(root) == {}, "a local adaptation was exempted by its build digest"
+        assert header_error(listed.read_bytes()), "a local adaptation without attribution passed"
+    return 3
 
 
 def swift_files(root):

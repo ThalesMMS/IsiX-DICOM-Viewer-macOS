@@ -79,9 +79,27 @@ public final class SendController: NSWindowController {
 
     // Ivars of the former class.
     private var _files: [Any] = []
+    /// The images among the files, each once, with what a send reads of them,
+    /// read as they were chosen. The index of a shared database is replaced
+    /// every two minutes: under an open sheet, or while the files were
+    /// downloaded, its images lose their path, their series and their patient.
+    private var _chosen: [Chosen] = []
+    /// Where the ROIs, annotations and reports of the studies of those images
+    /// are read, once the sheet opened, and those read since "Include ROIs,
+    /// Comments, Reports" was on: for the number of files of the sheet, and for
+    /// a send whose images lost their data since. Nil until they were read.
+    private var _companionsSource: SendCompanionsSource?
+    private var _companions: [DICOMSendSelection.Companion]?
+    /// The thread that reads them, if any.
+    private var _companionsReading: Thread?
+    private struct Chosen {
+        let image: DicomImage
+        let item: DICOMSendSelection.Item
+    }
     private var _numberFiles: String?
     private var _keyImageIndex: Int = 0
-    private var _serverIndex: Int = 0
+    /// The destinations as the sheet lists them, and the one chosen.
+    private var _destinations: SendDestinationList
     private var _destinationServer: [AnyHashable: Any]?
     /// Set by +sendFiles:toNode:usingSyntax:, whose sends take the series of
     /// the application with them whatever the setting says.
@@ -108,6 +126,7 @@ public final class SendController: NSWindowController {
     @IBOutlet @objc var numberImagesTextField: NSTextField!
     @IBOutlet @objc var addressAndPort: NSTextField!
     @IBOutlet @objc var syntaxListOffis: NSPopUpButton!
+    @IBOutlet @objc var sendButton: NSButton!
 
     /// The texts of the nib come from the catalog in a language that has no
     /// copy of it.
@@ -165,6 +184,7 @@ public final class SendController: NSWindowController {
             if SendController.destinations().count > 0 {
                 let sendController = SendController(files: files)
                 _ = Unmanaged.passRetained(sendController) // given back once the send is queued
+                sendController.readCompanions()
 
                 if let sheet = sendController.window {
                     if let parent = NSApp.mainWindow {
@@ -186,16 +206,14 @@ public final class SendController: NSWindowController {
     /// Send.xib enables the "Only key images" radio with `self.hasKeyImages`.
     @objc(hasKeyImages)
     public func hasKeyImages() -> Bool {
-        let predicate = NSPredicate(format: "isKeyImage == YES")
-        return _files.contains { predicate.evaluate(with: $0) }
+        return _chosen.contains { $0.item.isKeyImage }
     }
 
     /// Send.xib enables the "Only Secondary Captures" radio with
     /// `self.hasSecondaryCapturesImages`.
     @objc(hasSecondaryCapturesImages)
     public func hasSecondaryCapturesImages() -> Bool {
-        let predicate = NSPredicate(format: "modality CONTAINS[c] %@", "SC")
-        return _files.contains { predicate.evaluate(with: $0) }
+        return _chosen.contains { $0.item.isSecondaryCapture }
     }
 
     @objc(initWithFiles:)
@@ -205,6 +223,8 @@ public final class SendController: NSWindowController {
 
     init(files: [Any]!, processGraph: ProcessGraph) {
         self.processGraph = processGraph
+        _destinations = SendDestinationList(SendController.destinations(),
+                                            choosing: processGraph.preferences[NetworkPreferences.lastSendServer])
         super.init(window: nil)
 
         NSLog("SendController initWithFiles: %d files", Int32(truncatingIfNeeded: files?.count ?? 0))
@@ -212,33 +232,23 @@ public final class SendController: NSWindowController {
         liveSendControllers.wrappingAdd(1, ordering: .relaxed)
 
         _files = files ?? []
+        _chosen = Self.read(_files)
         // The browser's copies of the files and, below, of the sheet and of
         // the destination of a send, for a plugin built with an older header
         // of the former SDK, when the browser itself showed the sheet. The
         // files leave the browser when the sheet ends or the send is queued.
         BrowserOlderInstanceVariables.send(files: _files, of: processGraph.browserWindow)
 
-        // The files, each once; the images without one count as one more.
-        let completePaths = Set(_files.compactMap { $0 as? DicomImage }.map { $0.completePath() })
-        setNumberFiles(String(format: "%d", Int32(truncatingIfNeeded: completePaths.count)))
+        showNumberOfFiles()
 
-        let preferences = processGraph.preferences
-        _serverIndex = preferences[NetworkPreferences.lastSendServer]
-
-        // NSInteger against the NSUInteger count: a negative index was a huge
-        // unsigned one, and went back to 0 too.
-        let serverCount = SendController.destinations().count
-        if _serverIndex < 0 || _serverIndex >= serverCount {
-            _serverIndex = 0
-        }
-
-        _keyImageIndex = SendWhatFilter.resolvedIndex(preferences[NetworkPreferences.lastSendWhat],
+        _keyImageIndex = SendWhatFilter.resolvedIndex(processGraph.preferences[NetworkPreferences.lastSendWhat],
                                                       hasKeyImages: self.hasKeyImages(),
                                                       hasSecondaryCaptures: self.hasSecondaryCapturesImages())
 
         NSUserDefaultsController.shared.addObserver(self, forValuesKey: NetworkPreferences.dicomNodes.name, options: .initial, context: nil)
         NSUserDefaultsController.shared.addObserver(self, forValuesKey: NetworkPreferences.dicomwebNodes.name, options: [], context: nil)
         NSUserDefaultsController.shared.addObserver(self, forValuesKey: NetworkPreferences.sendControllerConcurrentThreads.name, options: .initial, context: nil)
+        NSUserDefaultsController.shared.addObserver(self, forValuesKey: NetworkPreferences.sendsROIs.name, options: [], context: nil)
 
         NotificationCenter.default.addObserver(self,
                                                selector: #selector(updateDestinationPopup(_:)),
@@ -246,8 +256,77 @@ public final class SendController: NSWindowController {
                                                object: nil)
     }
 
+    /// The images among `files`, each once, as values.
+    private static func read(_ files: [Any]) -> [Chosen] {
+        var seen = Set<ObjectIdentifier>()
+        let images = files.compactMap { $0 as? DicomImage }.filter { seen.insert(ObjectIdentifier($0)).inserted }
+        var items: [DICOMSendSelection.Item] = []
+        if !readsDatabase({ items = DICOMSendSelection.items(of: images) }) {
+            // One image has no file; the others are sent.
+            items = images.map { image in
+                var item = DICOMSendSelection.Item(patientUID: nil, patientName: nil, path: nil)
+                readsDatabase { item = DICOMSendSelection.items(of: [image])[0] }
+                return item
+            }
+        }
+        return zip(images, items).map(Chosen.init)
+    }
+
+    /// Whether `work` went through: Core Data raises for an image deleted
+    /// since it was chosen, which is logged.
+    @discardableResult private static func readsDatabase(_ work: () -> Void) -> Bool {
+        do {
+            try HorosObjCException.perform { work() }
+            return true
+        } catch {
+            NSLog("***** SendController exception: %@", LogText.error(error))
+            return false
+        }
+    }
+
+    /// Reads what the sheet's "Include ROIs, Comments, Reports" adds to the
+    /// images, which may be one series of a study, or one image, from now on
+    /// and only while it is on. In a shared database they are files to
+    /// download: the sheet does not wait for them, and shows how many files
+    /// there are with them once they came.
+    func readCompanions() {
+        _companionsSource = SendCompanionsSource(images: _chosen.map(\.image))
+        readCompanionsIfIncluded()
+    }
+
+    private func readCompanionsIfIncluded() {
+        showNumberOfFiles()
+        guard processGraph.preferences[NetworkPreferences.sendsROIs] else { return stopReadingCompanions() }
+        guard let source = _companionsSource, _companions == nil, _companionsReading == nil else { return }
+        _companionsReading = ActivityThread.startUnlisted(name: "DICOM Send: ROIs, annotations and reports") { [weak self] _ in
+            let companions = source.read(), reading = ObjectIdentifier(Thread.current)
+            onMainActor { [weak self] in
+                guard let self, let current = self._companionsReading, ObjectIdentifier(current) == reading else { return }
+                self._companionsReading = nil
+                self._companions = companions
+                self.showNumberOfFiles()
+            }
+        }
+    }
+
+    private func stopReadingCompanions() {
+        _companionsReading?.cancel()
+        _companionsReading = nil
+    }
+
+    /// The files of the images, each once, and those that go with them when
+    /// the sheet includes them; the images without a file count as one more.
+    private func showNumberOfFiles() {
+        var items = _chosen.map(\.item)
+        if let _companions, processGraph.preferences[NetworkPreferences.sendsROIs] {
+            items = DICOMSendSelection.completing(items, with: _companions)
+        }
+        setNumberFiles(String(format: "%d", Int32(truncatingIfNeeded: Set(items.map(\.path)).count)))
+    }
+
     public required init?(coder: NSCoder) {
         processGraph = ProcessGraph.process
+        _destinations = SendDestinationList([], choosing: 0)
         super.init(coder: coder)
     }
 
@@ -263,6 +342,8 @@ public final class SendController: NSWindowController {
         if keyPath == NetworkPreferences.controllerKeyPath(NetworkPreferences.dicomNodes) || keyPath == NetworkPreferences.controllerKeyPath(NetworkPreferences.dicomwebNodes) {
             updateDestinationPopup(nil)
         }
+
+        if keyPath == NetworkPreferences.controllerKeyPath(NetworkPreferences.sendsROIs), _companionsSource != nil { readCompanionsIfIncluded() }
 
         // The current node keeps the thread count chosen for it. A list given
         // as an argument of the launch is not written back to the preferences.
@@ -290,11 +371,6 @@ public final class SendController: NSWindowController {
         if !_files.isEmpty {
             updateDestinationPopup(nil)
 
-            let count = SendController.destinations().count
-            if _serverIndex < count {
-                newServerList?.selectItem(at: _serverIndex)
-            }
-
             _ = keyImageMatrix?.selectCell(withTag: _keyImageIndex)
 
             selectServer(newServerList)
@@ -305,6 +381,7 @@ public final class SendController: NSWindowController {
         NSUserDefaultsController.shared.removeObserver(self, forValuesKey: NetworkPreferences.dicomNodes.name)
         NSUserDefaultsController.shared.removeObserver(self, forValuesKey: NetworkPreferences.dicomwebNodes.name)
         NSUserDefaultsController.shared.removeObserver(self, forValuesKey: NetworkPreferences.sendControllerConcurrentThreads.name)
+        NSUserDefaultsController.shared.removeObserver(self, forValuesKey: NetworkPreferences.sendsROIs.name)
 
         NotificationCenter.default.removeObserver(self)
 
@@ -323,20 +400,19 @@ public final class SendController: NSWindowController {
         _numberFiles = numberFiles
     }
 
+    /// The node of the send once it is queued, and until then the one the
+    /// sheet shows; nil when that one left the list.
     @objc(server)
     public func server() -> Any! {
-        if let destinationServer = _destinationServer {
-            return destinationServer
-        }
-
-        return server(at: Int32(truncatingIfNeeded: _serverIndex))
+        return _destinationServer ?? _destinations.chosen
     }
 
     // MARK: Accessors functions
 
     @objc(serverAtIndex:)
     public func server(at index: Int32) -> Any! {
-        let serversArray = SendController.destinations()
+        // As listed in the menu, whose places these are.
+        let serversArray = _destinations.destinations
 
         if index > -1 && Int(index) < serversArray.count {
             return serversArray[Int(index)]
@@ -347,10 +423,11 @@ public final class SendController: NSWindowController {
 
     @IBAction @objc(selectServer:)
     public func selectServer(_ sender: Any!) {
-        _serverIndex = (sender as? NSPopUpButton)?.indexOfSelectedItem ?? 0
+        let index = (sender as? NSPopUpButton)?.indexOfSelectedItem ?? 0
+        _destinations.choose(index)
 
         let preferences = processGraph.preferences
-        preferences.set(_serverIndex, for: NetworkPreferences.lastSendServer)
+        if _destinations.index != nil { preferences.set(index, for: NetworkPreferences.lastSendServer) }
 
         let server = self.server() as? [AnyHashable: Any]
         if let server {
@@ -362,13 +439,27 @@ public final class SendController: NSWindowController {
                 preferences.set(Int(intValue(server["SendControllerConcurrentThreads"])), for: NetworkPreferences.sendControllerConcurrentThreads)
             }
         }
+        showDestination()
+    }
+
+    /// The address of the destination chosen, and whether the sheet can send:
+    /// not to one that left the list, until another is chosen.
+    private func showDestination() {
+        let server = self.server() as? [AnyHashable: Any]
+        sendButton?.isEnabled = server != nil
+        guard let server else {
+            addressAndPort?.stringValue = NSLocalizedString("No longer available: choose a destination.",
+                                                            comment: "Send sheet, in place of the address of the destination chosen, which left the list")
+            syntaxListOffis?.isEnabled = false
+            return
+        }
 
         // A DICOMweb node sends in its own Send Syntax, to {address}/studies.
         if DICOMwebSources.isDICOMwebServer(server) {
             addressAndPort?.stringValue = DICOMwebSources.storeURL(forServer: server)
             syntaxListOffis?.isEnabled = false
         } else {
-            addressAndPort?.stringValue = String(format: "%@ : %@", describe(server?["Address"]), describe(server?["Port"]))
+            addressAndPort?.stringValue = String(format: "%@ : %@", describe(server["Address"]), describe(server["Port"]))
             syntaxListOffis?.isEnabled = true
         }
     }
@@ -395,27 +486,26 @@ public final class SendController: NSWindowController {
     public func endSelectServer(_ sender: Any!) {
         let tag = (sender as? NSControl)?.tag ?? (sender as? NSMenuItem)?.tag ?? 0
 
+        // The destination left the list: the sheet stays for another choice.
+        guard tag == 0 || self.server() != nil else { return }
+
         self.window?.orderOutAndEndSheet(returnCode: NSApplication.ModalResponse(rawValue: NSApplication.ModalResponse.RawValue(tag)))
-        var objectsToSend = _files
+        var chosen = _chosen
         BrowserOlderInstanceVariables.send(files: nil, of: processGraph.browserWindow)
+        // What a send takes is read again as it is then.
+        defer { stopReadingCompanions() }
 
         if tag != 0 { //User clicks OK Button
-            if _keyImageIndex == 1 {
-                let predicate = NSPredicate(format: "isKeyImage == YES")
-                objectsToSend = objectsToSend.filter { predicate.evaluate(with: $0) }
-            }
+            if _keyImageIndex == 1 { chosen = chosen.filter { $0.item.isKeyImage } }
 
-            if _keyImageIndex == 2 {
-                let predicate = NSPredicate(format: "modality CONTAINS[c] %@", "SC")
-                objectsToSend = objectsToSend.filter { predicate.evaluate(with: $0) }
-            }
+            if _keyImageIndex == 2 { chosen = chosen.filter { $0.item.isSecondaryCapture } }
 
-            // Remove duplicates: an object chosen twice is sent once.
-            var seen = Set<ObjectIdentifier>()
-            objectsToSend = objectsToSend.filter { seen.insert(ObjectIdentifier($0 as AnyObject)).inserted }
-
-            if !objectsToSend.isEmpty {
-                sendToNode(self.server() as? [AnyHashable: Any], objects: objectsToSend)
+            if !chosen.isEmpty {
+                guard IncompleteStudyMarks.shared.confirmsLeaving(chosen.map(\.image), title: NSLocalizedString("DICOM Send", comment: "")) else {
+                    _ = Unmanaged.passUnretained(self).autorelease()
+                    return
+                }
+                send(chosen, to: self.server() as? [AnyHashable: Any], withCompanions: true)
             } else {
                 HorosAlertPanel.run(title: NSLocalizedString("DICOM Send", comment: ""), message: NSLocalizedString("There are no files of selected type to send.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
 
@@ -437,37 +527,94 @@ public final class SendController: NSWindowController {
     /// an autorelease pool of its own, as the former send did when it ended.
     @objc(sendToNode:objects:)
     public func sendToNode(_ node: [AnyHashable: Any]!, objects: [Any]!) {
-        defer {
-            DispatchQueue.main.async { _ = Unmanaged.passUnretained(self).autorelease() }
-        }
+        send(objects.map(Self.read) ?? _chosen, to: node)
+    }
 
+    /// `withCompanions` is the sheet's: whoever asks for a send without it, a
+    /// plugin or a script, chose what goes. The send is queued now, or, when
+    /// companions go with it, as soon as they were read off the main thread:
+    /// the controller, which quitting counts as a send, stays until then.
+    private func send(_ chosen: [Chosen], to node: [AnyHashable: Any]?, withCompanions: Bool = false) {
         _destinationServer = node
         BrowserOlderInstanceVariables.send(destination: node, of: processGraph.browserWindow)
-        if let request = sendRequest(to: node, objects: objects ?? _files) {
+        let sendsAppSeries = _alwaysSendsAppSeries || processGraph.preferences[NetworkPreferences.sendsROIs]
+        sendROIs = sendsAppSeries
+        let items = itemsToSend(chosen, sendsAppSeries: sendsAppSeries)
+        // With the settings of now, whatever another sheet shows meanwhile.
+        let request = sendRequest(to: node, batches: [])
+        guard withCompanions, sendsAppSeries else { return queue(items, request, sendsAppSeries: sendsAppSeries) }
+        // As they are now, unless the index was replaced: then as the sheet read them.
+        var isIndexReplaced = true
+        Self.readsDatabase { isIndexReplaced = !chosen.allSatisfy { $0.image.series?.study != nil } }
+        if let _companions, isIndexReplaced { return queue(DICOMSendSelection.completing(items, with: _companions), request, sendsAppSeries: true) }
+        guard let source = _companionsSource ?? (isIndexReplaced ? nil : SendCompanionsSource(images: chosen.map(\.image))) else {
+            return queue(items, request, sendsAppSeries: true)
+        }
+        ActivityThread.startListed(name: NSLocalizedString("Sending...", comment: ""), configure: {
+            $0.status = NSLocalizedString("Downloading files...", comment: "")
+        }) { [weak self] in
+            let companions = source.read(), isCancelled = Thread.current.isCancelled
+            // Queuing may open an alert.
+            onMainRunLoop { [weak self] in
+                guard let self else { return }
+                if isCancelled {
+                    self.giveBack()
+                } else {
+                    self.queue(DICOMSendSelection.completing(items, with: companions), request, sendsAppSeries: true)
+                }
+            }
+        }
+    }
+
+    /// Queues the send of `items` as `request` says, and gives the controller back.
+    private func queue(_ items: [DICOMSendSelection.Item], _ request: DICOMSendRequest, sendsAppSeries: Bool) {
+        defer { giveBack() }
+        var request = request
+        request.batches = DICOMSendSelection.batches(of: items, sendsAppSeries: sendsAppSeries)
+        if !request.batches.isEmpty {
             processGraph.dicomSendQueue.enqueue(request, through: ActivitySendTransport())
         }
+        reportFilesMissing(DICOMSendSelection.filesMissing(in: items, sendsAppSeries: sendsAppSeries))
+    }
+
+    /// Gives back the reference that whoever made the controller never released.
+    private func giveBack() {
+        DispatchQueue.main.async { _ = Unmanaged.passUnretained(self).autorelease() }
+    }
+
+    /// Says how many of the images asked for stayed behind for want of a file:
+    /// nothing else would, since the sends of the others end well.
+    private func reportFilesMissing(_ files: (missing: Int, asked: Int)) {
+        guard files.missing > 0 else { return }
+        let message = files.missing == files.asked
+            ? NSLocalizedString("Nothing was sent: the files of the selected images are not available. If they are in a shared database, check that it is connected, then select the images again.",
+                                comment: "DICOM Send, no image of the send has a file")
+            : String(format: NSLocalizedString("Images not sent because their files are not available: %ld of %ld. The others are being sent.",
+                                               comment: "DICOM Send, some images of the send have no file: how many, of how many"), files.missing, files.asked)
+        HorosAlertPanel.runCritical(title: NSLocalizedString("DICOM Send", comment: ""), message: message, defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
     }
 
     // MARK: The request
 
-    /// The send of the images among `objects` to `node`, with the settings of
-    /// the preferences; nil when nothing is left to send.
-    private func sendRequest(to node: [AnyHashable: Any]?, objects: [Any]) -> DICOMSendRequest? {
-        let preferences = processGraph.preferences
-        let sendsAppSeries = _alwaysSendsAppSeries || preferences[NetworkPreferences.sendsROIs]
-        sendROIs = sendsAppSeries
-        let images = objects.compactMap { $0 as? DicomImage }
-        var items: [DICOMSendSelection.Item] = []
-        do {
-            // Core Data raises for an image deleted since it was chosen.
-            try HorosObjCException.perform {
-                items = DICOMSendSelection.items(of: images, markingAppSeries: !sendsAppSeries)
+    /// The images chosen, as they were read, and the reports that had to be
+    /// archived for them. A file already among them goes once.
+    private func itemsToSend(_ chosen: [Chosen], sendsAppSeries: Bool) -> [DICOMSendSelection.Item] {
+        var items = chosen.map(\.item)
+        guard sendsAppSeries else { return items }
+        Self.readsDatabase {
+            // The reports go as they are now, not as the last activation
+            // found them: an SR there was is written over in its own file.
+            let images = chosen.map(\.image)
+            if let reports = processGraph.currentBrowser?.reports {
+                items += DICOMSendSelection.items(of: Array(reports.archivingReports(of: images).dropFirst(images.count)))
             }
-        } catch {
-            NSLog("***** sendToNode exception: %@", LogText.error(error))
         }
-        let batches = DICOMSendSelection.batches(of: items, sendsAppSeries: sendsAppSeries)
-        guard !batches.isEmpty else { return nil }
+        return items
+    }
+
+    /// The send of `batches` to `node`, with the settings of the preferences.
+    private func sendRequest(to node: [AnyHashable: Any]?, batches: [DICOMSendRequest.Batch]) -> DICOMSendRequest {
+        let preferences = processGraph.preferences
 
         // The destination named, or else the one the sheet shows.
         let entry = (node ?? self.server() as? [AnyHashable: Any]) as? [String: Any] ?? [:]
@@ -500,13 +647,17 @@ public final class SendController: NSWindowController {
 
     // MARK: serversArray functions
 
+    /// Lists the destinations as they are now, with the one chosen still
+    /// chosen: the menu, the address, the syntax and the node Send goes to
+    /// change together, or none does.
     @objc(updateDestinationPopup:)
     public func updateDestinationPopup(_ note: Notification!) {
-        if let newServerList = newServerList {
-            let currentTitle = newServerList.selectedItem?.title
+        let before = _destinations, listed = SendController.destinations()
+        _destinations.replace(with: listed)
 
+        if let newServerList = newServerList {
             newServerList.removeAllItems()
-            for destination in SendController.destinations() {
+            for destination in _destinations.destinations {
                 var title = String(format: "%@ - %@", describe(destination["AETitle"]), describe(destination["Description"]))
 
                 while newServerList.indexOfItem(withTitle: title) != -1 {
@@ -516,11 +667,15 @@ public final class SendController: NSWindowController {
                 newServerList.addItem(withTitle: title)
             }
 
-            for d in newServerList.itemArray {
-                if let currentTitle = currentTitle, d.title == currentTitle {
-                    newServerList.select(d)
-                }
+            newServerList.selectItem(at: _destinations.index ?? -1)
+
+            let preferences = processGraph.preferences
+            if let index = _destinations.index, index != before.index { preferences.set(index, for: NetworkPreferences.lastSendServer) }
+            // The syntax set for this send stays, unless the node's own changed.
+            if let chosen = _destinations.chosen, intValue(chosen["TransferSyntax"]) != intValue(before.chosen?["TransferSyntax"]) {
+                preferences.set(Int(intValue(chosen["TransferSyntax"])), for: NetworkPreferences.sendTransferSyntax)
             }
+            showDestination()
         }
     }
 }

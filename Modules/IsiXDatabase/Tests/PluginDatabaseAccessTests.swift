@@ -242,6 +242,37 @@ private struct SaveFailure: Error {}
             _ = try PluginStudyQuery(dateFrom: Date(timeIntervalSince1970: 2), dateTo: Date(timeIntervalSince1970: 1)).predicate()
         }
     }
+
+    /// The first search of a database reads the series with their studies; one
+    /// whose studies still have theirs, or with few studies, reads no series again.
+    @Test func theSeriesOfManyStudiesAreReadTogetherOnlyWhenUnread() throws {
+        let store = try PluginAccessStore()
+        let many = PluginStudyQuery.fewStudies + 50
+        for index in 0..<many {
+            store.study("1.4.\(index)", name: "A", date: Date(timeIntervalSince1970: TimeInterval(index)), modalities: index % 2 == 0 ? ["CT", "SR"] : ["MR"])
+        }
+        try store.context.save()
+
+        func isRead(_ study: NSManagedObject) -> Bool { !study.hasFault(forRelationshipNamed: "series") }
+        func record(_ study: NSManagedObject) -> [String] {
+            [study.value(forKey: "studyInstanceUID") as? String ?? ""]
+                + (study.value(forKey: "series") as? Set<NSManagedObject> ?? []).compactMap { $0.value(forKey: "modality") as? String }.sorted()
+        }
+        let plain = try store.reopened().fetch(PluginStudyQuery().fetchRequest())
+        #expect(!plain.contains(where: isRead))
+
+        let context = try store.reopened()
+        let first = try PluginStudyQuery.studies(PluginStudyQuery().fetchRequest(), in: context)
+        #expect(first.count == many && first.allSatisfy(isRead))
+        #expect(first.map(record) == plain.map(record))
+
+        let again = try PluginStudyQuery().fetchRequest()
+        #expect(try PluginStudyQuery.studies(again, in: context) == first)
+        #expect(again.relationshipKeyPathsForPrefetching == nil)
+
+        let few = try PluginStudyQuery.studies(PluginStudyQuery(limit: 3).fetchRequest(), in: store.reopened())
+        #expect(few.map(record) == plain.prefix(3).map(record))
+    }
 }
 
 @Suite struct PluginAlbumRulesTests {

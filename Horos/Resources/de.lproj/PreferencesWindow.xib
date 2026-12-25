@@ -48,7 +48,7 @@
                             </connections>
                         </segmentedControl>
                     </toolbarItem>
-                    <toolbarItem implicitItemIdentifier="23BBC721-B7F6-47DA-B459-270759FABEDD" label="Alle einblenden" paletteLabel="Show All" id="626">
+                    <toolbarItem implicitItemIdentifier="23BBC721-B7F6-47DA-B459-270759FABEDD" label="Alle einblenden" paletteLabel="Alle einblenden" id="626">
                         <nil key="toolTip"/>
                         <size key="minSize" width="116" height="25"/>
                         <size key="maxSize" width="160" height="25"/>

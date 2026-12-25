@@ -20,6 +20,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import isix_modules  # noqa: E402  - DicomSEG.swift reads text with IsiXDICOMFile's DICOMCharacterSet
 from python_with import interpreter_or_skip  # noqa: E402
 
 root = Path(__file__).resolve().parents[1]
@@ -137,6 +138,6 @@ with tempfile.TemporaryDirectory(prefix='horos-seg-threshold-') as directory:
     (path / 'check.py').write_text(CHECK)
     objects = path / 'objects'
     objects.mkdir()
-    subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', str(source), str(path / 'main.swift'), '-o', str(path / 'test')], check=True)
+    subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', *isix_modules.module_flags('IsiXDICOMFile', path / 'modules'), str(source), str(path / 'main.swift'), '-o', str(path / 'test')], check=True)
     subprocess.run([str(path / 'test'), str(objects)], check=True)
     subprocess.run([python, str(path / 'check.py'), str(objects)], check=True)

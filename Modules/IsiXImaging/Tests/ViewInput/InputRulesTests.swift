@@ -159,6 +159,20 @@ import Testing
         }
     }
 
+    @Test func aWheelTurnedWithShiftIsAVerticalScroll() {
+        // The system's own event for a wheel with clicks: with Shift the turn is horizontal, its sign kept.
+        for turn: Float in [-3, 3, 0.1] {
+            let r = WheelSteps.turned(deltaX: turn, deltaY: 0, precise: false, shift: true)
+            #expect(r.x == 0 && r.y == turn)
+        }
+        // Without Shift, in points or with a vertical part, the axes are the user's.
+        for (x, y, precise, shift) in [(-3, 0, false, false), (0, -3, false, false), (-3, 0, true, true), (0, -3, true, true),
+                                       (2, -3, false, true), (0, -3, false, true), (0, 0, false, true)] as [(Float, Float, Bool, Bool)] {
+            let r = WheelSteps.turned(deltaX: x, deltaY: y, precise: precise, shift: shift)
+            #expect(r.x == x && r.y == y)
+        }
+    }
+
     @Test func movieIndexGoesAroundAsTheC() {
         #expect(WheelSteps.movieIndex(current: 0, count: 10, delta: -1) == 1)
         #expect(WheelSteps.movieIndex(current: 9, count: 10, delta: -3) == 1)

@@ -162,6 +162,9 @@ extension BrowserController {
             resizeSplitViewVert()
             return
         }
+        // The list goes without a selection only until a row is selected
+        // (HeldOutlineList).
+        outline?.allowsEmptySelection = false
 
         if isDistantRow(item) {
             // Check to see if already in retrieving mode, if not download it
@@ -181,6 +184,7 @@ extension BrowserController {
             horos_DatabaseIsEdited = false
         }
         let refreshMatrix = OutlineSelection.matrixNeedsRefresh(sameItem: sameRow, files: nowFiles, previousFiles: horos_previousNoOfFiles)
+            || previewPane.showsFormerPatient(of: studyOfRow(item))
 
         horos_previousNoOfFiles = nowFiles
 
@@ -191,6 +195,8 @@ extension BrowserController {
         if (horos_previousItem as AnyObject?) !== (item as AnyObject) {
             horos_previousItem = item
             patientHistory.selectionChanged(to: studyOfRow(item))
+        } else {
+            patientHistory.selectedStudyRefreshed(studyOfRow(item))
         }
 
         if isDistantRow(item) {

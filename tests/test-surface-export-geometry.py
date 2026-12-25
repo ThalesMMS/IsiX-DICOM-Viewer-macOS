@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Compare real STL/OBJ vertices for asymmetric, transformed surface actors."""
+"""Compare real STL/OBJ vertices for asymmetric, transformed surface actors.
+
+The STL is the binary file of the exporter's own writer: its size, vertices and
+the turn of its faces are checked."""
 from pathlib import Path
 import subprocess,sys,tempfile
 root=Path(__file__).resolve().parents[1]
@@ -79,7 +82,10 @@ int main(int argc,char **argv){
  auto renderer=vtkSmartPointer<vtkRenderer>::New();renderer->AddActor(a);renderer->AddActor(b);renderer->AddActor(hidden);
  auto window=vtkSmartPointer<vtkRenderWindow>::New();window->AddRenderer(renderer);
  std::string prefix=argv[1],stl=prefix+".stl";
- auto sw=vtkSmartPointer<vtkSTLWriter>::New();sw->SetInputData(geometry);sw->SetFileName(stl.c_str());sw->Write();
+ HorosSurfaceSTLWriter(geometry,stl.c_str())->Write();
+ // Binary: a header of 80 bytes, the count, and 50 bytes a triangle.
+ std::ifstream bytes(stl,std::ios::binary);std::stringstream held;held<<bytes.rdbuf();
+ assert(held.str().size()==84+50*8 && held.str().compare(0,5,"solid")!=0);
  auto ow=vtkSmartPointer<vtkOBJExporter>::New();ow->SetRenderWindow(window);ow->SetFilePrefix(prefix.c_str());ow->Write();
  std::set<VertexKey> objVertices,stlVertices,expected;
  std::ifstream in(prefix+".obj");std::string line;
@@ -87,13 +93,20 @@ int main(int argc,char **argv){
  auto reader=vtkSmartPointer<vtkSTLReader>::New();reader->SetFileName(stl.c_str());reader->Update();
  assert(reader->GetOutput()->GetNumberOfPolys()==8);
  for(vtkIdType i=0;i<reader->GetOutput()->GetNumberOfPoints();i++){auto p=reader->GetOutput()->GetPoint(i);stlVertices.insert(key(p[0],p[1],p[2]));}
+ // The faces are turned as in the actors: each corner after the other as the mesh has them.
+ for(vtkIdType c=0;c<8;c++){
+  vtkIdType count;const vtkIdType *written;double p[4],q[4];p[3]=1;
+  reader->GetOutput()->GetPolys()->GetCellAtId(c,count,written);assert(count==3);
+  std::array<VertexKey,3> face;for(int i=0;i<3;i++){reader->GetOutput()->GetPoint(written[i],p);face[i]=key(p[0],p[1],p[2]);}
+  for(int i=0;i<3;i++){points->GetPoint(faces[c%4][i],p);p[3]=1;(c<4?a:b)->GetMatrix()->MultiplyPoint(p,q);assert(face[i]==key(q[0],q[1],q[2]));}
+ }
  for(auto actor:{a,b})for(int i=0;i<4;i++){double p[4],q[4];points->GetPoint(i,p);p[3]=1;actor->GetMatrix()->MultiplyPoint(p,q);expected.insert(key(q[0],q[1],q[2]));}
  assert(expected.size()==8 && objVertices==expected && stlVertices==expected);
  assert((*stlVertices.begin())[0]<0);
  assert(HorosSurfaceExportGeometry(nullptr,0)->GetNumberOfPoints()==0);
  b->SetVisibility(0);assert(HorosSurfaceExportGeometry(actors,4)->GetNumberOfPolys()==4);
  double original[3];points->GetPoint(0,original);assert(original[0]==0 && original[1]==0 && original[2]==0);
- puts("PASS: STL and OBJ preserve both asymmetric actors, negative coordinates, origin/rotation/scale/user transform; hidden actors excluded and source unmodified");
+ puts("PASS: binary STL and OBJ preserve both asymmetric actors, negative coordinates, origin/rotation/scale/user transform; hidden actors excluded and source unmodified");
 }
 '''.replace('VISIBLE_ACTORS',visible_actors)
 with tempfile.TemporaryDirectory(prefix='horos-surface-export-') as folder:

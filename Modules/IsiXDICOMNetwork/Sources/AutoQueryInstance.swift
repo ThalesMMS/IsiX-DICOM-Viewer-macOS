@@ -31,6 +31,7 @@ public struct AutoQueryInstance: Identifiable, Hashable, Sendable {
         case instanceName
         case dicomNodes = "DICOMNodes"
         case dicomNodesAETitle = "DICOMNodesAETitle"
+        case dicomNodesReference = "DICOMNodesReference"
         case searchFieldName
         case searchFieldRefPhysician
         case searchInstitutionName

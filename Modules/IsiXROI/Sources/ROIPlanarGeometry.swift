@@ -48,6 +48,11 @@ import Foundation
 /// fused multiply-add wherever the Objective-C compiler fused `a * b + c` on
 /// Apple silicon (`-ffp-contract=on`). Changing any of these changes the last
 /// digit of a measurement a user may already have written down.
+///
+/// The area of a polygon is the exception: summed in `Float` from the corner of
+/// the image, a small outline far from it lost some per cent of its area to
+/// rounding. It is summed in `Double` from the first vertex, and the last digit
+/// of an area may differ from the one of earlier versions.
 @objc(IsiXROIPlanarGeometry)
 public final class ROIPlanarGeometry: NSObject {
     /// `M_PI / 180.0f`, kept in a `float` as the ROI code always kept it.
@@ -63,6 +68,27 @@ public final class ROIPlanarGeometry: NSObject {
         let inset: CGFloat = centres ? 0.5 : 0
         return CGPoint(x: (origin.x - destination.x + inset * (newSpacing.width - spacing.width)) / spacing.width,
                        y: (origin.y - destination.y + inset * (newSpacing.height - spacing.height)) / spacing.height)
+    }
+
+    /// The origin another image has as it is shown over the one of `origin`:
+    /// `corner`, in its pixels, is what lies there on the corner of that one.
+    /// `translation` to it gives the way of the picture, also of a series moved
+    /// by hand, which the positions of the images know nothing of.
+    public static func origin(ofImageShowing corner: CGPoint, atTheCornerOf origin: CGPoint, spacing: CGSize,
+                              newSpacing: CGSize, centres: Bool) -> CGPoint {
+        let inset: CGFloat = centres ? 0.5 : 0
+        return CGPoint(x: origin.x + inset * (newSpacing.width - spacing.width) - corner.x * newSpacing.width,
+                       y: origin.y + inset * (newSpacing.height - spacing.height) - corner.y * newSpacing.height)
+    }
+
+    /// How much further, in mm, the middle of the height of a picture of
+    /// `newHeight` rows is from its first one than in a picture of `height`
+    /// rows: a ROI moved by it stays as far from the middle. The origins are
+    /// at the corner of the pictures or, with `centres`, at the centre of
+    /// their first pixels.
+    public static func middleShift(height: Int, spacing: CGFloat, newHeight: Int, newSpacing: CGFloat, centres: Bool) -> CGFloat {
+        let inset: CGFloat = centres ? 1 : 0
+        return ((CGFloat(newHeight) - inset) * newSpacing - (CGFloat(height) - inset) * spacing) / 2
     }
 
     /// The point at `ratio` of the way from `a` to `b`.
@@ -153,6 +179,87 @@ public final class ROIPlanarGeometry: NSObject {
             }
         }
         return ordered
+    }
+
+    /// Pair vertices before interpolation. Sampling each outline independently
+    /// at equal intervals can cut across corners and pair opposite edges.
+    public static func interpolatedContour(from first: [CGPoint], to second: [CGPoint],
+                                           closed: Bool, ratio: Float) -> [CGPoint] {
+        guard ratio.isFinite else { return [] }
+        var a = orderedContour(first, closed: closed)
+        var b = orderedContour(second, closed: closed)
+        let minimum = closed ? 3 : 2
+        guard a.count >= minimum, b.count >= minimum else { return [] }
+        if !closed {
+            // Pair the nearer ends without ever rotating an open path.
+            let u = a[a.count - 1], v = b[b.count - 1]
+            if (u.x - a[0].x) * (v.x - b[0].x) + (u.y - a[0].y) * (v.y - b[0].y) < 0 {
+                b.reverse()
+            }
+        }
+        if a.count == b.count {
+            return zip(a, b).map { point(between: $0, and: $1, ratio: ratio) }
+        }
+
+        // For different vertex counts, sample both paths at every corner of
+        // either path, measured as a fraction of its length.
+        if closed {
+            a.append(a[0])
+            b.append(b[0])
+        }
+        func fractions(_ path: [CGPoint]) -> [CGFloat] {
+            var distances: [CGFloat] = [0]
+            for (p, q) in zip(path, path.dropFirst()) {
+                distances.append(distances[distances.count - 1] + hypot(q.x - p.x, q.y - p.y))
+            }
+            let total = distances[distances.count - 1]
+            guard total > 0, total.isFinite else { return [] }
+            return distances.map { $0 / total }
+        }
+        func sample(_ path: [CGPoint], _ marks: [CGFloat], _ index: Int, at t: CGFloat) -> CGPoint {
+            if marks[index] == t { return path[index] }
+            let r = (t - marks[index - 1]) / (marks[index] - marks[index - 1])
+            return point(between: path[index - 1], and: path[index], ratio: Float(r))
+        }
+        let fa = fractions(a), fb = fractions(b)
+        var result = [CGPoint]()
+        var i = 0, j = 0
+        while i < fa.count && j < fb.count {
+            let t = min(fa[i], fb[j])
+            if closed && t == 1 { break }
+            result.append(point(between: sample(a, fa, i, at: t), and: sample(b, fb, j, at: t), ratio: ratio))
+            if fa[i] == t { i += 1 }
+            if fb[j] == t { j += 1 }
+        }
+        return result
+    }
+
+    /// Whether `interpolatedContour` pairs the vertices of the two paths one
+    /// to one, so that the vertices of a smoothed path can stand for it. It
+    /// adds points on the straight lines between them otherwise, inside the
+    /// curve drawn.
+    public static func pairsVertices(of first: [CGPoint], and second: [CGPoint], closed: Bool) -> Bool {
+        orderedContour(first, closed: closed).count == orderedContour(second, closed: closed).count
+    }
+
+    /// A closed path starts at the uppermost of its leftmost vertices and
+    /// follows the same winding regardless of the drawing direction.
+    private static func orderedContour(_ points: [CGPoint], closed: Bool) -> [CGPoint] {
+        var path = [CGPoint]()
+        for p in points {
+            guard p.x.isFinite, p.y.isFinite else { return [] }
+            if path.last != p { path.append(p) }
+        }
+        guard closed, path.count >= 3 else { return path }
+        if path.first == path.last { path.removeLast() }
+        let start = path.indices.min { (path[$0].x, path[$0].y) < (path[$1].x, path[$1].y) }!
+        let origin = path[start]
+        var area: CGFloat = 0
+        for i in path.indices {
+            let p = path[i], q = path[(i + 1) % path.count]
+            area += (p.x - origin.x) * (q.y - origin.y) - (p.y - origin.y) * (q.x - origin.x)
+        }
+        return path.indices.map { path[(start + (area < 0 ? path.count - $0 : $0)) % path.count] }
     }
 
     /// The outline of an oval ROI, whose frame keeps its centre and half
@@ -276,8 +383,14 @@ public final class ROIPlanarGeometry: NSObject {
 
     // MARK: Angles
 
+    /// A length has a direction only after its two ends are distinct.
+    public static func definesDirection(from a: CGPoint, to b: CGPoint) -> Bool {
+        a != b && a.x.isFinite && a.y.isFinite && b.x.isFinite && b.y.isFinite
+    }
+
     /// The angle at `vertex` between the rays to `a` and `b`, in degrees,
-    /// with the pixel spacing applied when both are known.
+    /// with the pixel spacing applied when both are known; 0 when `a` or `b`
+    /// is at the vertex, where a ray has no direction.
     @objc(angleAt:from:to:spacingX:spacingY:)
     public static func angle(at vertex: CGPoint, from a: CGPoint, to b: CGPoint, spacingX: Double, spacingY: Double) -> Float {
         var px: Float = 1, py: Float = 1
@@ -290,10 +403,11 @@ public final class ROIPlanarGeometry: NSObject {
         let ay = Float((-(vertex.y * sy)).addingProduct(a.y, sy))
         let bx = Float((-(vertex.x * sx)).addingProduct(b.x, sx))
         let by = Float((-(vertex.y * sy)).addingProduct(b.y, sy))
-        if ax == 0 && ay == 0 { return 0 }
+        if (ax == 0 && ay == 0) || (bx == 0 && by == 0) { return 0 }
         let dot = (ay * by).addingProduct(ax, bx)
         let lengths = Double((ay * ay).addingProduct(ax, ax)).squareRoot() * Double((by * by).addingProduct(bx, bx)).squareRoot()
-        let cosine = Float(Double(dot) / lengths)
+        // Rounding may take the cosine of aligned points just past 1, where acos is not a number.
+        let cosine = min(max(Float(Double(dot) / lengths), -1), 1)
         return Float(acos(Double(cosine)) / Double(degreesToRadians))
     }
 
@@ -362,8 +476,18 @@ public final class ROIPlanarGeometry: NSObject {
         return magnitude(from: point, to: intersection)
     }
 
+    /// Whether a click at `point` is on the segment `start`-`end`: beside it,
+    /// not beyond its ends, and less than `radius` from it on the screen, in
+    /// the unit `scale` gives an image pixel. Beyond the ends there is no
+    /// distance to compare, whatever the scale.
+    public static func isOnSegment(_ point: CGPoint, from start: CGPoint, to end: CGPoint, scale: Float, radius: Float) -> Bool {
+        guard let distance = self.distance(from: point, toSegmentFrom: start, to: end) else { return false }
+        return distance * scale < radius
+    }
+
     /// `-DistancePointLine::::`: 1 and the distance when `point` projects on
-    /// the segment, else 0 and a distance of 100.
+    /// the segment, else 0 and a distance of 100. The 100 is no distance: it
+    /// is for the plugins that call that method, `isOnSegment` for the rest.
     @objc(distanceFromPoint:toSegmentFrom:to:distance:)
     public static func distance(from point: CGPoint, toSegmentFrom start: CGPoint, to end: CGPoint,
                                 distance: UnsafeMutablePointer<Float>) -> Int32 {
@@ -384,20 +508,18 @@ public final class ROIPlanarGeometry: NSObject {
 
     // MARK: Areas and centroids
 
-    /// The area of the polygon through `points`, in square pixels.
+    /// The area of the polygon through `points`, in square pixels: the same
+    /// wherever in the image the polygon is.
     @objc(areaOfPolygon:count:)
     public static func area(ofPolygon points: UnsafePointer<CGPoint>?, count: Int) -> Float {
         guard let points, count > 0 else { return 0 }
-        var area: Float = 0
+        let origin = points[0]
+        var twice = 0.0
         for i in 0..<count {
-            let j = (i + 1) % count
-            let xi = Float(points[i].x), yi = Float(points[i].y)
-            let xj = Float(points[j].x), yj = Float(points[j].y)
-            area = area.addingProduct(xi, yj)
-            area = area.addingProduct(-yi, xj)
+            let a = points[i], b = points[(i + 1) % count]
+            twice += (a.x - origin.x) * (b.y - origin.y) - (a.y - origin.y) * (b.x - origin.x)
         }
-        area *= 0.5
-        return abs(area)
+        return Float(abs(twice) / 2)
     }
 
     /// The area of the ellipse inscribed in a rectangle whose half sides are

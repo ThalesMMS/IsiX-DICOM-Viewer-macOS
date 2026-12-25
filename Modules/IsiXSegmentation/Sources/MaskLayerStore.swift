@@ -79,6 +79,54 @@ public struct MaskPlacement: Sendable, Equatable {
         return (delta * delta).sum().squareRoot() <= Self.positionTolerance
             && zip(orientation, shown.prefix(6)).allSatisfy { abs($0 - $1) <= Self.directionTolerance }
     }
+
+    /// For each slice, the index in `shown` of the image that lies where the
+    /// slice was laid: the viewer may have turned its stack end for end, or
+    /// put it in the order of the positions, since. Nil unless each slice has
+    /// one image and each image one slice. Images that share a position -
+    /// several echoes, or images without one - are told apart only by a stack
+    /// in the order it had, or in the opposite one.
+    public func images(among shown: [(origin: SIMD3<Double>, orientation: [Double])]) -> [Int]? {
+        guard shown.count == origins.count else { return nil }
+        func lies(_ slice: Int, _ image: Int) -> Bool {
+            holds(slice: slice, origin: shown[image].origin, orientation: shown[image].orientation)
+        }
+        let slices = Array(origins.indices)
+        if slices.allSatisfy({ lies($0, $0) }) { return slices }
+        let last = slices.count - 1
+        if slices.allSatisfy({ lies($0, last - $0) }) { return slices.reversed() }
+        var found: [Int] = []
+        for slice in slices {
+            let here = slices.filter { lies(slice, $0) }
+            guard here.count == 1 else { return nil }
+            found.append(here[0])
+        }
+        return Set(found).count == found.count ? found : nil
+    }
+}
+
+/// The image of a file a slice of a layer was laid on. The stack a viewer
+/// shows cannot answer it later: a change of plane makes every slice a copy of
+/// the first, the image's record included, and the stack may be turned end for
+/// end.
+public struct MaskSliceImage: Sendable, Hashable {
+    public let sopInstanceUID: String
+    /// The frame of a multi-frame image, from 1; nil for a single frame.
+    public let frameNumber: Int?
+
+    /// Nil without an identifier.
+    public init?(sopInstanceUID: String?, frameNumber: Int?) {
+        guard let sopInstanceUID, !sopInstanceUID.isEmpty else { return nil }
+        self.sopInstanceUID = sopInstanceUID
+        self.frameNumber = frameNumber
+    }
+
+    /// The images of a layer's `slices`, when each is known and none stands
+    /// for two slices; otherwise nil: the slices were computed, not read.
+    static func known(_ images: [MaskSliceImage?], slices: Int) -> [MaskSliceImage]? {
+        let named = images.compactMap { $0 }
+        return named.count == slices && images.count == slices && Set(named).count == slices ? named : nil
+    }
 }
 
 /// The image a 2D view shows, where a layer is asked for its labels.
@@ -117,12 +165,25 @@ public struct MaskLayer: Sendable {
     public private(set) var isVisible: Bool
     /// The series the layer was saved as, once it was.
     public var savedSeriesInstanceUID: String?
+    /// A complete persisted segmentation matching the current voxels and
+    /// label meanings. Retain the historical UIDs for the panel after edits.
+    public private(set) var currentSeriesInstanceUID: String?
+    /// The title that segmentation was written with, which names the layer
+    /// when it is opened again; `name` is what the viewer calls it meanwhile.
+    public private(set) var savedTitle: String?
+    /// Whether that segmentation was written from this layer, which then
+    /// still holds its voxels and names as they were in memory, and not those
+    /// the file gives back.
+    public var isSavedHere: Bool { currentSeriesInstanceUID != nil && segmentationInstanceUID == nil }
     /// The segmentation series whose segment numbers the label values are:
     /// the series the layer was read from, or saved as a label map. What
     /// the user sets of its labels is remembered under it
     /// (`MaskLabelPresentationMemory`); nil for any other layer, a layer
     /// saved as BINARY among them, whose segments are numbered anew.
     public var segmentationSeriesInstanceUID: String?
+    /// Original object of a layer, including when its series contains several
+    /// objects or overlapping segments required more than one layer.
+    public private(set) var segmentationInstanceUID: String?
     /// The opacity the viewer gives every layer, from 0 to 1, times the
     /// layer's own: the palette blends both (`MaskLayerStore.globalOpacity`).
     public private(set) var viewerOpacity: Double = 1
@@ -131,16 +192,32 @@ public struct MaskLayer: Sendable {
     /// says so: what a reformatted plane samples. Nil without, and then the
     /// layer is drawn only over the images it was laid on.
     public let grid: MaskVolumeGrid?
+    /// The image each slice was laid on, whatever stack the viewer shows
+    /// since; nil for a layer laid on slices that are not the files'.
+    public let sliceImages: [MaskSliceImage]?
     /// What the 2D picture blends: made again when a label, the opacity or
     /// the visibility changes, not when a slice is drawn.
     public private(set) var palette: MaskPalette
     /// Advance when the voxels, and when the palette, change: a texture made
     /// for one revision is not drawn for another.
     public private(set) var voxelRevision = 0
+    /// DICOM Tracking UID by segment number, valid only for the directly
+    /// loaded, unedited segmentation. Display-only changes preserve it.
+    public private(set) var trackingUIDs = [Int: String]()
+    /// What made each segment of the segmentation the layer was read from or
+    /// saved as. An edit keeps it, as the origin of what was edited.
+    public private(set) var segmentAlgorithms = [Int: MaskSegmentAlgorithm]()
+    public private(set) var anatomyReview: AnatomyReviewRecord?
     public private(set) var paletteRevision = 0
 
     public init(id: UUID = UUID(), name: String, key: MaskVolumeKey, volume: MaskLabelVolume, labels: [MaskLabel],
-                opacity: Double = 0.5, isVisible: Bool = true, placement: MaskPlacement? = nil) throws {
+                opacity: Double = 0.5, isVisible: Bool = true, placement: MaskPlacement? = nil,
+                sliceImages: [MaskSliceImage?] = [], anatomyReview: AnatomyReviewRecord? = nil) throws {
+        if let anatomyReview {
+            guard anatomyReview.belongs(to: key),
+                  Set(anatomyReview.regions.keys) == Set(labels.map(\.value)) else { throw MaskLayerError.dimensionMismatch }
+            self.anatomyReview = anatomyReview
+        }
         if let problem = MaskPalette.problem(with: labels, maximumLabel: volume.storage.maximumLabel) {
             throw MaskLayerError.invalidValue(problem)
         }
@@ -156,6 +233,7 @@ public struct MaskLayer: Sendable {
         self.opacity = opacity
         self.isVisible = isVisible
         self.placement = placement
+        self.sliceImages = MaskSliceImage.known(sliceImages, slices: volume.slices)
         grid = placement.flatMap { MaskVolumeGrid(columns: volume.columns, rows: volume.rows, placement: $0) }
         palette = MaskPalette(labels: self.labels, layerOpacity: opacity)
     }
@@ -179,6 +257,13 @@ public struct MaskLayer: Sendable {
         }
         if let name { self.name = name }
         let paletteChanges = changed != nil || (opacity.map { $0 != self.opacity } ?? false)
+        if changed != nil && !sameMeanings(as: merged) {
+            currentSeriesInstanceUID = nil
+            segmentationInstanceUID = nil
+            trackingUIDs.removeAll()
+            markAlgorithmsEdited()
+            anatomyReview = nil
+        }
         labels = merged
         if let opacity { self.opacity = opacity }
         if let isVisible { self.isVisible = isVisible }
@@ -200,6 +285,108 @@ public struct MaskLayer: Sendable {
     public mutating func replace(slices: Range<Int>, with storage: MaskLabelVolume.Storage) throws {
         try volume.replace(slices: slices, with: storage)
         voxelRevision += 1
+        currentSeriesInstanceUID = nil
+        segmentationInstanceUID = nil
+        trackingUIDs.removeAll()
+        markAlgorithmsEdited()
+        anatomyReview = nil
+    }
+
+    /// A segment an algorithm made and someone changed is the work of both. A
+    /// review is over with the change, and is not the origin of anything.
+    private mutating func markAlgorithmsEdited() {
+        segmentAlgorithms = segmentAlgorithms.filter { !$0.value.isAnatomyReview }.mapValues(\.edited)
+    }
+
+    private func sameMeanings(as other: [MaskLabel]) -> Bool {
+        labels.elementsEqual(other) { a, b in
+            a.value == b.value && a.name == b.name && a.category == b.category && a.type == b.type
+        }
+    }
+
+    public mutating func markRead(from uid: String, complete: Bool, instance: String? = nil, tracking: [Int:String] = [:],
+                                  algorithms: [Int:MaskSegmentAlgorithm] = [:], review: AnatomyReviewRecord? = nil) {
+        segmentationSeriesInstanceUID = uid
+        segmentationInstanceUID = voxelRevision == 0 ? instance : nil
+        currentSeriesInstanceUID = complete && voxelRevision == 0 ? uid : nil
+        // A part of a segmentation was made by its algorithm all the same.
+        bind(tracking: tracking, algorithms: algorithms)
+        anatomyReview = currentSeriesInstanceUID == nil ? nil : review.flatMap {
+            $0.belongs(to: key) && Set($0.regions.keys) == Set(labels.map(\.value)) ? $0 : nil
+        }
+    }
+
+    private mutating func bind(tracking: [Int:String], algorithms: [Int:MaskSegmentAlgorithm]) {
+        let values = Set(labels.map(\.value))
+        segmentAlgorithms = algorithms.filter { values.contains($0.key) }
+        let occurrences = Dictionary(grouping:tracking.values,by:{ $0 })
+        trackingUIDs = currentSeriesInstanceUID == nil ? [:] : tracking.filter { number,value in
+            values.contains(number) && occurrences[value]?.count == 1 &&
+            (1...64).contains(value.utf8.count) && value.contains(".") &&
+            value.split(separator:".",omittingEmptySubsequences:false).allSatisfy { part in
+                !part.isEmpty && (part.count == 1 || part.first != "0") && part.utf8.allSatisfy { (48...57).contains($0) }
+            }
+        }
+    }
+
+    /// Encoding is asynchronous. Never associate an older file with a layer
+    /// edited while the writer ran, even if its total voxel count is unchanged.
+    public mutating func markSaved(as uid: String, labelMap: Bool, snapshot: MaskLayer, title: String? = nil,
+                                   tracking: [Int:String] = [:], algorithms: [Int:MaskSegmentAlgorithm] = [:]) {
+        guard id == snapshot.id, voxelRevision == snapshot.voxelRevision,
+              sameMeanings(as: snapshot.labels), anatomyReview == snapshot.anatomyReview else { return }
+        savedSeriesInstanceUID = uid
+        currentSeriesInstanceUID = uid
+        // A Series Description holds 64 characters, without the spaces around them.
+        savedTitle = title.map { String($0.prefix(64)).trimmingCharacters(in: .whitespaces) }
+        bind(tracking: tracking, algorithms: algorithms)
+        if labelMap { segmentationSeriesInstanceUID = uid }
+    }
+
+    /// Where each slice was laid and the image it was laid on, for what
+    /// names them outside the viewer, whatever stack it shows since. The
+    /// slices name no image when the layer does not know them; nil without
+    /// positions.
+    public var sourceSlices: [MaskSourceSlice]? {
+        placement.map { placement in
+            placement.origins.enumerated().map { index, origin in
+                MaskSourceSlice(sopInstanceUID: sliceImages?[index].sopInstanceUID, frameNumber: sliceImages?[index].frameNumber,
+                                origin: origin, orientation: placement.orientation)
+            }
+        }
+    }
+
+    /// The images the layer lies on, whatever stack the viewer shows since:
+    /// its own, or `shown`, those of the stack, for a layer that knows none.
+    /// These are put in the order of the slices, which the stack may have
+    /// been turned from since.
+    public func sourceSlices(shown: @autoclosure () -> [MaskSourceSlice]?) -> [MaskSourceSlice]? {
+        guard sliceImages == nil else { return sourceSlices }
+        guard let shown = shown() else { return nil }
+        let places = placement?.images(among: shown.map { (origin: $0.origin, orientation: $0.orientation) })
+        return places.map { $0.map { shown[$0] } } ?? shown
+    }
+
+    /// The same layer with its slices counted from the other end, as it would
+    /// be laid on a stack turned end for end.
+    func turned() throws -> MaskLayer {
+        var copy = try MaskLayer(
+            id: id, name: name, key: key, volume: volume.turned(), labels: labels, opacity: opacity, isVisible: isVisible,
+            placement: placement.flatMap {
+                MaskPlacement(orientation: $0.orientation, origins: $0.origins.reversed(), columnSpacing: $0.columnSpacing,
+                              rowSpacing: $0.rowSpacing, sliceThickness: $0.sliceThickness)
+            }, sliceImages: sliceImages?.reversed() ?? [], anatomyReview: anatomyReview)
+        copy.setViewerOpacity(viewerOpacity)
+        copy.savedSeriesInstanceUID = savedSeriesInstanceUID
+        copy.currentSeriesInstanceUID = currentSeriesInstanceUID
+        copy.savedTitle = savedTitle
+        copy.segmentationSeriesInstanceUID = segmentationSeriesInstanceUID
+        copy.segmentationInstanceUID = segmentationInstanceUID
+        copy.voxelRevision = voxelRevision
+        copy.trackingUIDs = trackingUIDs
+        copy.segmentAlgorithms = segmentAlgorithms
+        copy.paletteRevision = paletteRevision
+        return copy
     }
 
     /// Whether the layer's labels are those of the image at `place`: the
@@ -255,6 +442,17 @@ public struct MaskLayerStore: Sendable {
     /// The order the layers were laid in, which is the order they are drawn in.
     private var order: [UUID] = []
 
+    /// Save only the eye settings. Opacity, colour, edited voxels and
+    /// segmentation metadata must survive a temporary isolation.
+    private struct Isolation: Sendable {
+        let id: UUID
+        let hidden: Bool
+        let labels: [Int: Bool]
+        var layers: [UUID: Bool]
+    }
+    private var isolation: Isolation?
+    public var volumeIsolation: UUID? { isolation?.id }
+
     /// The opacity the viewer gives every layer, from 0 to 1, times each
     /// layer's own. It stays when layers come and go.
     public private(set) var globalOpacity: Double = 1
@@ -303,8 +501,62 @@ public struct MaskLayerStore: Sendable {
         guard self.layer(layer.id) == nil else { throw MaskLayerError.invalidValue("The layer is laid already.") }
         var laid = layer
         laid.setViewerOpacity(globalOpacity)
+        if let selected = volumeIsolation, self.layer(selected)?.key == layer.key {
+            try laid.update(isVisible: false)
+            isolation?.layers[layer.id] = layer.isVisible
+        }
         byVolume[layer.key, default: []].append(laid)
         order.append(layer.id)
+    }
+
+    /// A nearer surface from another layer may obscure the selected label,
+    /// even at a voxel inside it. Hide the other layers on this phase only.
+    /// Commit the switch together so a rejected selection leaves the old one
+    /// intact. With no active isolation, Restore shows the requested layer.
+    public mutating func isolateInVolume(layer id: UUID, labels: Set<Int>?) throws {
+        guard let target = layer(id) else { throw MaskLayerError.layerNotFound }
+        var next = self
+        try next.endIsolation()
+        if let labels, let selected = next.layer(id) {
+            guard !labels.isEmpty, labels.isSubset(of: Set(selected.labels.map(\.value))) else {
+                throw MaskLayerError.invalidValue("Choose labels of the selected layer.")
+            }
+            let siblings = next.layers(on: selected.key)
+            next.isolation = Isolation(id: id, hidden: next.isHidden,
+                labels: Dictionary(uniqueKeysWithValues: selected.labels.map { ($0.value, $0.isVisible) }),
+                layers: Dictionary(uniqueKeysWithValues: siblings.map { ($0.id, $0.isVisible) }))
+            for sibling in siblings where sibling.id != id && sibling.isVisible {
+                try next.modify(sibling.id) { try $0.update(isVisible: false) }
+            }
+            let chosen = selected.labels.map { label in
+                var changed = label
+                changed.isVisible = labels.contains(label.value)
+                return changed
+            }
+            try next.modify(id) { try $0.update(isVisible: true, labels: chosen) }
+            next.setHidden(false)
+        } else if isolation == nil {
+            let shown = MaskLabelBrowsing.setting(target.labels, visible: true)
+            try next.modify(id) { try $0.update(isVisible: true, labels: shown) }
+            next.setHidden(false)
+        }
+        self = next
+    }
+
+    private mutating func endIsolation() throws {
+        guard let saved = isolation else { return }
+        for (id, visible) in saved.layers {
+            try modify(id) { layer in
+                let labels = id == saved.id ? layer.labels.map { label in
+                    var changed = label
+                    changed.isVisible = saved.labels[label.value] ?? label.isVisible
+                    return changed
+                } : nil
+                try layer.update(isVisible: visible, labels: labels)
+            }
+        }
+        setHidden(saved.hidden)
+        isolation = nil
     }
 
     /// Changes the layer `id` in place and returns it as it is afterwards.
@@ -323,7 +575,9 @@ public struct MaskLayerStore: Sendable {
 
     @discardableResult
     public mutating func remove(_ id: UUID) throws -> MaskLayer {
+        if id == volumeIsolation { try endIsolation() }
         guard let layer = layer(id) else { throw MaskLayerError.layerNotFound }
+        isolation?.layers[id] = nil
         byVolume[layer.key]?.removeAll { $0.id == id }
         if byVolume[layer.key]?.isEmpty == true { byVolume[layer.key] = nil }
         order.removeAll { $0 == id }
@@ -331,12 +585,13 @@ public struct MaskLayerStore: Sendable {
         return layer
     }
 
-    /// The layers left when the viewer shows the series of `key`, any of its
-    /// phases, are kept; the others are removed, and returned. Nil removes
-    /// every layer: the viewer closes, or shows no series.
+    /// The layers of the series of `shown`, the volumes of the phases the
+    /// viewer shows, are kept on any phase: the phases may be one series each.
+    /// The others are removed, and returned. Without a volume every layer is
+    /// removed: the viewer closes, or shows no series.
     @discardableResult
-    public mutating func detach(keepingSeriesOf key: MaskVolumeKey?) -> [MaskLayer] {
-        let leaving = layers.filter { layer in key.map { !layer.key.sameSeries(as: $0) } ?? true }
+    public mutating func detach(keepingSeriesOf shown: [MaskVolumeKey]) -> [MaskLayer] {
+        let leaving = layers.filter { layer in !shown.contains(where: layer.key.sameSeries) }
         for layer in leaving { _ = try? remove(layer.id) }
         return leaving
     }

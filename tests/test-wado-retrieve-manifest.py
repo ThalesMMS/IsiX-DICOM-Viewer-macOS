@@ -245,7 +245,7 @@ if 'for url in urls { manifest?.recordAbandoned(url: url) }' not in download:
 if re.search(r'String\(format: "\.WADO-%d-%ld", (self\.)?WADOThreads', download):
     failures.append('the incoming filename is the thread count again, so batches overwrite '
                     'each other')
-if 'UUID().uuidString' not in download:
+if 'UUID().uuidString' not in (root / 'Modules/IsiXDICOMNetwork/Sources/WADOResponseFile.swift').read_text():
     failures.append('the incoming filename is not unique per file')
 
 # The successes of every pass count, so the caller's sub-operation total is right.
@@ -281,10 +281,10 @@ for expected, missing in (
         ('"WADOMaximumConcurrentDownloads"', 'the number of requests at once is not configurable')):
     if expected not in rules:
         failures.append(missing)
-# The server's certificate and any credentials are left to the system: a
-# delegate that answers challenges could accept any certificate.
-if 'didReceive challenge' in download or 'URLAuthenticationChallenge' in download or \
-        'serverTrust' in download:
+# The server's certificate is left to the system, and no credential is given
+# to a challenge: a delegate that did could accept any certificate, or send
+# again what the server has just refused.
+if 'serverTrust' in download or '.useCredential' in download or 'URLCredential(' in download:
     failures.append('the session answers authentication challenges itself')
 
 # --- https is trusted the way the system trusts it -------------------

@@ -42,6 +42,23 @@ import Synchronization
 import IsiXDICOMFile
 import IsiXPreferences
 
+/// The browser hands the sheet the selected files and their images in step.
+struct AnonymizationSelection {
+    let paths: [String]
+    let images: [DicomImage]
+    let teachingScope: [NSManagedObject]
+
+    static func templatePath(for representedObject: Any?) -> String? {
+        if let selection = representedObject as? Self {
+            return selection.paths.isEmpty ? nil : selection.paths[selection.paths.count / 2]
+        }
+        // Legacy callers pass an array whose first item holds the paths.
+        guard let paths = (representedObject as? NSArray)?.firstObject as? NSArray,
+              paths.count > 0 else { return nil }
+        return paths.object(at: paths.count / 2) as? String
+    }
+}
+
 /// What a panel shown by Anonymization carries until it ends: where to save
 /// the configuration and whom to tell.
 @objc(AnonymizationPanelRepresentation)
@@ -163,6 +180,16 @@ public final class Anonymization: NSObject {
         return out
     }
 
+    /// Private elements can share a placeholder and repeating groups can
+    /// share a name. Only store and display a name the reader can reverse.
+    static func fieldKey(for tag: DICOMAttributeTag) -> String {
+        guard let name = tag.name, name != "Unknown",
+              tag.isEqual(toTag: DICOMAttributeTag.tag(withName: oldKeys[name] ?? name)) else {
+            return tag.stringValue
+        }
+        return name
+    }
+
     @objc(tagsValuesDictionaryFromArray:)
     public class func tagsValuesDictionary(from arr: [Any]?) -> [String: Any] {
         var out: [String: Any] = [:]
@@ -171,9 +198,7 @@ public final class Anonymization: NSObject {
             let tag = a[0] as! DICOMAttributeTag
             let v = a.count > 1 ? a[1] : ""
 
-            let k: String = tag.name ?? tag.stringValue
-
-            out[k] = v
+            out[fieldKey(for: tag)] = v
         }
 
         return out
@@ -234,10 +259,7 @@ public final class Anonymization: NSObject {
             try HorosObjCException.perform {
                 templateDicomFileValue.withLock { $0 = nil }
 
-                // Messages to nil answer nil, as they did: no represented object, no template file.
-                guard let outer = representedObject as? NSArray else { return }
-                guard let first = outer.object(at: 0) as? NSArray else { return }
-                let template = first.object(at: first.count / 2) as? String
+                let template = AnonymizationSelection.templatePath(for: representedObject)
                 templateDicomFileValue.withLock { $0 = template }
             }
         } catch {
@@ -345,6 +367,16 @@ public final class Anonymization: NSObject {
                                     defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
     }
 
+    /// The working folder holds copies of the originals until a batch ends.
+    private class func tellWorkingFolderStays(_ path: String) {
+        let message = String(format: NSLocalizedString("The working folder of the anonymization could not be removed. It can hold copies of the original images, which identify the patient. Delete it in the Finder:\n\n%@", comment: ""), path)
+        if Thread.isMainThread {
+            error(message)
+        } else {
+            onMainRunLoop { Anonymization.error(message) }
+        }
+    }
+
     @objc(anonymizeFiles:dicomImages:toPath:withTags:)
     public class func anonymizeFiles(_ files: NSArray?, dicomImages: NSArray?, toPath dirPath: String?, withTags intags: NSArray?) -> NSDictionary? {
         anonymizeFiles(files, dicomImages: dicomImages, toPath: dirPath, withTags: intags, error: nil)
@@ -391,6 +423,7 @@ public final class Anonymization: NSObject {
         //////////////////////
 
         let tags = NSMutableArray(capacity: intags.count)
+        var selected: [(tag: UInt32, value: String)] = []
 
         for case let intag as NSArray in intags {
             let tag = intag.object(at: 0) as! DICOMAttributeTag
@@ -412,6 +445,22 @@ public final class Anonymization: NSObject {
             }
 
             tags.add(val.map { NSArray(objects: tag, $0) } ?? NSArray(object: tag))
+            selected.append((UInt32(truncatingIfNeeded: tag.longValue), val.map { "\($0)" } ?? ""))
+        }
+
+        // Refused for the whole batch before anything is copied: files without
+        // the identifier of their exam or series would be mixed with others.
+        let blank = SelectedFieldAnonymization.fieldsMissingValue(selected)
+        guard blank.isEmpty else {
+            // As the sheet names them, with their numbers.
+            let names = blank.map { number in
+                let tag = DICOMAttributeTag(group: Int32(number >> 16), element: Int32(number & 0xffff))
+                return "\(tag.name.map { "\($0) " } ?? "")\(SelectedFieldAnonymization.tagText(number))"
+            }
+            outError?.pointee = NSError(domain: "HorosAnonymization", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: String(format: NSLocalizedString("These fields need a value and cannot be blank:\n\n%@\n\nWithout them, different exams or series would be mixed together. Enter a value, or deselect the field. The original images have been preserved.", comment: "Anonymization: the names of the fields, one in each line"), names.joined(separator: "\n")),
+                "HorosAnonymizationFileResults": fileResults(false)])
+            return nil
         }
 
         //////////////////////
@@ -422,8 +471,12 @@ public final class Anonymization: NSObject {
 
         var filenameTranslation: NSMutableDictionary? = NSMutableDictionary(capacity: files.count)
 
-        var stagingError: NSError?
-        guard let tempDirPath = HorosCreateAnonymizationStagingDirectory(dirPath, &stagingError) else {
+        // The copies of the originals stay out of the destination, which can be
+        // the disk or the synchronized folder handed to someone else: only
+        // anonymized files reach it. That it can be written to is found out now,
+        // with a folder made there and removed, and not after the whole batch.
+        guard let destinationProbe = HorosCreateAnonymizationStagingDirectory(dirPath, nil), rmdir(destinationProbe) == 0,
+              let tempDirPath = HorosCreateAnonymizationStagingDirectory(NSTemporaryDirectory(), nil) else {
             outError?.pointee = NSError(domain: "HorosAnonymization", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: NSLocalizedString("Cannot create the anonymization working folder. Check destination permissions and available space. The originals were preserved.", comment: ""),
                 "HorosAnonymizationFileResults": fileResults(false)])
@@ -649,9 +702,16 @@ public final class Anonymization: NSObject {
 
                             } while FileManager.default.fileExists(atPath: filePath)
 
+                            // The destination can be another volume: the file is
+                            // copied there under a hidden name, and takes its own
+                            // once it is whole.
+                            let partialPath = (fileDirPath as NSString).appendingPathComponent(".horos-anonymization-" + UUID().uuidString)
                             do {
-                                try FileManager.default.moveItem(atPath: tempFilePath as String, toPath: filePath)
+                                try FileManager.default.copyItem(atPath: tempFilePath as String, toPath: partialPath)
+                                try FileManager.default.moveItem(atPath: partialPath, toPath: filePath)
                             } catch {
+                                // Removed below, with the files already published.
+                                if FileManager.default.fileExists(atPath: partialPath) { publishedFiles.add(partialPath) }
                                 recordFailure(files.object(at: inputIndex), NSLocalizedString("An anonymized file could not be moved to the export folder.", comment: ""))
                                 filenameTranslation = nil
                                 anonymationSuccess = false
@@ -693,6 +753,7 @@ public final class Anonymization: NSObject {
         cancelled = cancelled || splashCancelled()
         try? FileManager.default.removeItem(atPath: tempDirPath)
         if let splash { MainActor.assumeIsolated { splash.close() } }
+        if FileManager.default.fileExists(atPath: tempDirPath) { tellWorkingFolderStays(tempDirPath) }
 
         //////////////////////
         //////////////////////

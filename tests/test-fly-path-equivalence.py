@@ -15,14 +15,14 @@ generated volumes.
 
 The contract is FlyAssistant.mm's arithmetic, bit for bit, but where it put a
 centerline up to a voxel off the lumen's axis or short of its end; there the
-module's points lie within half a resampled voxel of the original's. Eight of
-the ten corrections below choose another path (another lumen, another meeting
+module's points lie within half a resampled voxel of the original's. Nine of
+the eleven corrections below choose another path (another lumen, another meeting
 voxel, other thresholds, another grid, other seeds): the reference driver
-applies all ten to FlyAssistant.mm's own code, so that everything after them still compares bit
+applies all eleven to FlyAssistant.mm's own code, so that everything after them still compares bit
 for bit, and the half voxel holds between the module's points and the
 original's on the same path. How far a corrected path lies from the
 uncorrected original's is not bounded here: on these volumes the lumen's
-sampling alone moves points by one to three voxels, by design. The ten
+sampling alone moves points by one to three voxels, by design. The eleven
 corrections:
 
 - the threshold image: a resampled voxel takes the input's value at its
@@ -35,6 +35,11 @@ corrections:
   there are slices, which lie along x and across the rows, and a voxel of
   lumen was added where such a run started or ended beside the lumen. The
   closing of each slice is the original's. In the driver's -thresholdImage;
+- the passes of the distance transform cover the voxels on the volume's faces,
+  measured from the neighbours they have: the original left them at 3.4e38,
+  and a path from a point on the first slice, whose radius that was, was
+  thinned to its two ends. The loops of the two passes and the reads of
+  their neighbours, patched in its text;
 - the seeds of the two searches are planted within the volume along each
   axis: the original checked the linear index alone, so a point of the first
   or last column, row or slice planted neighbours at the other end of the
@@ -691,6 +696,13 @@ static void holdLumenThresholds(float pixVal, std::vector<float> values, float &
 
 '''
 
+# The loops over a voxel's neighbours in the two passes of the distance transform, up to their first line (a comment
+# in the forward one, the read in the backward one), and the check put before it.
+NEIGHBOURS = ('\n\t\t\t\t\t\t\tfor (dz=-1; dz<=1; dz++) {\n\t\t\t\t\t\t\t\tfor (dy=-1; dy<=1; dy++) {'
+              '\n\t\t\t\t\t\t\t\t\tfor (dx=-1; dx<=1; dx++) {\n\t\t\t\t\t\t\t\t\t\t')
+INSIDE = ('if (x+dx < 0 || x+dx >= distmapWidth || y+dy < 0 || y+dy >= distmapHeight || z+dz < 0 || z+dz >= distmapDepth)'
+          ' continue;\n')
+
 # The changes made in FlyAssistant.mm's text, each found there once: what it is, the original, the correction.
 TEXT_CORRECTIONS = [
     # The searches meet on a voxel the other one has settled (labelled and optimized), not on one it has only reached.
@@ -735,6 +747,17 @@ TEXT_CORRECTIONS = [
      '      [self computeIntervalThresholdsFrom:pixVal];\n'
      '      holdLumenThresholds(pixVal, values, thresholdA, thresholdB); }\n'
      '    NSLog(@"Opt. thresholds'),
+    # The two passes of the distance transform cover the volume's faces, from the neighbours within it.
+    ('the forward pass\'s first slice', '\n\t\t\tif (starti==0) {\n\t\t\t\tstarti=1;', '\n\t\t\tif (starti==0) {\n\t\t\t\tstarti=0;'),
+    ('the forward pass\'s last slice', '\n\t\t\t\tendi=distmapDepth-1;', '\n\t\t\t\tendi=distmapDepth;'),
+    ('the forward pass\'s rows', '\n\t\t\t\tfor (y=1; y<distmapHeight-1; y++) {\n\t\t\t\t\tfor (x=1; x<distmapWidth-1; x++) {',
+     '\n\t\t\t\tfor (y=0; y<distmapHeight; y++) {\n\t\t\t\t\tfor (x=0; x<distmapWidth; x++) {'),
+    ('the forward pass\'s neighbours', NEIGHBOURS + '//int di=', NEIGHBOURS + INSIDE + '//int di='),
+    ('the backward pass\'s last slice', '\n\t\t\t\tendi=distmapDepth-2;', '\n\t\t\t\tendi=distmapDepth-1;'),
+    ('the backward pass\'s first slice', '\n\t\t\tfor (z=endi; z>starti; z--) {', '\n\t\t\tfor (z=endi; z>=starti; z--) {'),
+    ('the backward pass\'s rows', '\n\t\t\t\tfor (y=distmapHeight-2; y>0; y--) {\n\t\t\t\t\tfor (x=distmapWidth-2; x>0; x--) {',
+     '\n\t\t\t\tfor (y=distmapHeight-1; y>=0; y--) {\n\t\t\t\t\tfor (x=distmapWidth-1; x>=0; x--) {'),
+    ('the backward pass\'s neighbours', NEIGHBOURS + 'newdist=', NEIGHBOURS + INSIDE + 'newdist='),
     # The seeds are planted within the volume along each axis, as the search goes on: the linear index alone let a
     # point of a face plant its neighbours at the other end of the row, of the slice or of the volume before.
     ('the seeds\' neighbours',
@@ -905,5 +928,5 @@ for failure in failures:
 if failures:
     raise SystemExit(1)
 print('PASS: FlyPathAssistant gives the histogram, thresholds, distance maps, centerlines, steps, radii and view '
-      'directions of FlyAssistant.mm (reference ' + reference[:12] + ') with its seven corrections, bit for bit, and '
+      'directions of FlyAssistant.mm (reference ' + reference[:12] + ') with its eleven corrections, bit for bit, and '
       'its centerlines within half a voxel of the original\'s points, in Debug and Release')

@@ -65,11 +65,9 @@ public struct PreferenceChange: Sendable, Equatable {
     /// The viewers draw their images again: the interpolation, the ROIs' labels
     /// and their statistics, the length unit.
     public var viewerRefresh = false
-    /// The viewers read their series again: the DICOM overlays.
-    public var viewerReload = false
-    /// The viewers and the database's preview are only redrawn, their images
-    /// are not touched: the mark of a previous study, the polarity of the
-    /// document pages in Dark Mode.
+    /// Redraw the viewers and database preview without reloading images when
+    /// the DICOM overlays, a layer over the picture, reference lines, previous
+    /// study marks or document polarity change.
     public var viewerRedraw = false
     /// The viewers find again which of them show a previous exam, and draw
     /// its marks again: what a study is compared with, or the colours of a
@@ -86,8 +84,11 @@ public struct PreferenceChange: Sendable, Equatable {
     public var databaseRefresh = false
     /// The database list's columns changed.
     public var databaseColumns = false
-    /// The web, XML-RPC or listener settings changed: they apply when the
-    /// application starts again.
+    /// The identifier of a patient is made of other fields: those of the
+    /// studies in the open databases are made again.
+    public var patientUIDFields = false
+    /// The XML-RPC server's settings, or those of the incoming files, changed:
+    /// they apply when the application starts again.
     public var listenerRestart = false
     /// The text preferences whose previous value was there but was not text,
     /// in the order they are looked at. A key seen for the first time is not
@@ -105,8 +106,8 @@ public struct PreferenceChange: Sendable, Equatable {
 
         seriesListMode = compared.switchChanged(ViewerPreferences.useFloatingThumbnailsList)
         seriesListVisible = compared.integerChanged(ViewerPreferences.seriesListVisible)
-        viewerReload = compared.integerChanged(ViewerPreferences.displayDICOMOverlays)
         viewerRefresh = compared.switchChanged(ViewerPreferences.roiPrimaryMeasurementOnly)
+            || compared.switchChanged(ViewerPreferences.roiLengthAngles)
             || Self.statisticKeys.contains { compared.switchChanged($0) }
             || compared.integerChanged(ViewerPreferences.roiTextNameOnly)
             || compared.integerChanged(ViewerPreferences.roiTextIfSelected)
@@ -116,6 +117,8 @@ public struct PreferenceChange: Sendable, Equatable {
             || compared.integerChanged(ViewerPreferences.softwareInterpolation)
         viewerRedraw = compared.switchChanged(ViewerPreferences.showPreviousExamLabel)
             || compared.switchChanged(ViewerPreferences.invertsDocumentPagesInDarkMode)
+            || compared.switchChanged(ViewerPreferences.displayCrossReferenceLines)
+            || compared.integerChanged(ViewerPreferences.displayDICOMOverlays)
         previousStudyMarks = compared.integerChanged(ViewerPreferences.previousExamReference)
             || compared.switchChanged(ViewerPreferences.previousExamColoursLoneWindow)
         lengthPresentation = compared.numberChanged(ViewerPreferences.roiLengthUnit)
@@ -134,6 +137,7 @@ public struct PreferenceChange: Sendable, Equatable {
             || compared.integerChanged(DatabasePreferences.hidesPatientName)
             || compared.integerChanged(DatabasePreferences.seriesOrder)
             || compared.integerChanged(DatabasePreferences.keepStudiesOfSamePatientTogether)
+        patientUIDFields = DatabasePreferences.patientUIDFields.contains { compared.switchChanged($0) }
         databaseColumns = compared.dictionaryChanged(DatabasePreferences.databaseColumns)
     }
 
@@ -144,14 +148,13 @@ public struct PreferenceChange: Sendable, Equatable {
                                  ViewerPreferences.roiLabelShowMin, ViewerPreferences.roiLabelShowMax]
 
     /// The servers' settings that apply when the application starts again: the
-    /// XML-RPC and web servers (whether they run, their ports, HTTPS), the
-    /// listener's check interval and where incoming files go. Who the XML-RPC
-    /// server answers is read for every call; HTTPS is set as it starts.
+    /// XML-RPC server (whether it runs, its port, HTTPS), the listener's check
+    /// interval and where incoming files go. Who the XML-RPC server answers is
+    /// read for every call; HTTPS is set as it starts. The web server is
+    /// stopped, started and restarted as its settings change.
     static var listenerKeys: [PreferenceKey<Int>] {
         [NetworkPreferences.xmlrpcServer.reading(as: Int.self), NetworkPreferences.xmlrpcServerPort,
-         NetworkPreferences.xmlrpcServerHTTPS.reading(as: Int.self), NetworkPreferences.webServer.reading(as: Int.self),
-         NetworkPreferences.webServerPort, WebPortalPreferences.usesSSL.reading(as: Int.self),
-         NetworkPreferences.listenerCheckInterval,
+         NetworkPreferences.xmlrpcServerHTTPS.reading(as: Int.self), NetworkPreferences.listenerCheckInterval,
          DatabasePreferences.addsIncomingFilesToDefaultDatabaseOnly.reading(as: Int.self)]
     }
 

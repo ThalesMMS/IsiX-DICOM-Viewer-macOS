@@ -23,13 +23,13 @@ struct ImageRenderingTurnTests {
     /// `values` (width × height) rendered at their own size, flipped and
     /// turned, into `outputWidth` × `outputHeight`.
     private func rendered(_ values: [Float], width: Int, height: Int, xFlipped: Bool = false, yFlipped: Bool = false,
-                          rotation: Float, outputWidth: Int, outputHeight: Int) throws -> [Float] {
+                          rotation: Float, outputWidth: Int, outputHeight: Int, background: Float = -1000) throws -> [Float] {
         let source = malloc(values.count * 4)!
         values.withUnsafeBytes { _ = memcpy(source, $0.baseAddress!, values.count * 4) }
         let output = try #require(ImageRendering.rotatedImage(
             source, ownsSource: true, width: width, height: height, xFlipped: xFlipped, yFlipped: yFlipped,
             scaledWidth: UInt(width), scaledHeight: UInt(height), rotation: rotation,
-            outputWidth: Int32(outputWidth), outputHeight: Int32(outputHeight), background: -1000, backgroundOffset: 0))
+            outputWidth: Int32(outputWidth), outputHeight: Int32(outputHeight), background: background, backgroundOffset: 0))
         defer { free(output) }
         return Array(UnsafeBufferPointer(start: output.assumingMemoryBound(to: Float.self), count: outputWidth * outputHeight))
     }
@@ -164,6 +164,41 @@ struct ImageRenderingTurnTests {
             let values = output.assumingMemoryBound(to: Float.self)
             #expect(values[0] == -1024, "the corner of a turn by \(rotation)° is \(values[0])")
             #expect(abs(values[side * 2 * side + side] - 500) < 0.01, "the centre of a turn by \(rotation)°")
+        }
+    }
+
+    /// A colour picture goes where the grey one goes: each of its colours is
+    /// the grey rendering of that channel, moved as it is by a mirror or a
+    /// quarter turn, and opaque black fills the corners of any other turn.
+    @Test func aColourPictureTurnsAsAGreyImage() throws {
+        let wide = 24, high = 16
+        let channels = [[Float](repeating: 255, count: wide * high)] + (1...3).map { channel in
+            (0..<(wide * high)).map { Float(60 + ($0 % wide) * 3 * channel % 90 + ($0 / wide) * 4) }
+        }
+        // Four pixels or more inside the image: at its edges the resampling of the two kinds of pixels differs.
+        let inside: [Float] = (0..<(wide * high)).map { (4..<20).contains($0 % wide) && (4..<12).contains($0 / wide) ? 255 : 0 }
+        var picture = (0..<(wide * high)).flatMap { pixel in channels.map { UInt8($0[pixel]) } }
+        for (rotation, size) in [(Float(0), (24, 16)), (90, (16, 24)), (180, (24, 16)), (270, (16, 24)), (30, (30, 30))] {
+            for (xFlipped, yFlipped) in [(false, false), (true, false), (false, true), (true, true)] {
+                let turned = try #require(picture.withUnsafeMutableBytes {
+                    ImageRendering.rotatedPicture($0.baseAddress!, width: wide, height: high, xFlipped: xFlipped, yFlipped: yFlipped,
+                                                  scaledWidth: UInt(wide), scaledHeight: UInt(high), rotation: rotation,
+                                                  outputWidth: Int32(size.0), outputHeight: Int32(size.1))
+                }).assumingMemoryBound(to: UInt8.self)
+                defer { free(turned) }
+                func grey(_ values: [Float]) throws -> [Float] {
+                    try rendered(values, width: wide, height: high, xFlipped: xFlipped, yFlipped: yFlipped, rotation: rotation,
+                                 outputWidth: size.0, outputHeight: size.1, background: 0)
+                }
+                let mask = try grey(inside)
+                for (channel, values) in channels.enumerated().dropFirst() {
+                    let wanted = try grey(values)
+                    let compared = wanted.indices.filter { rotation != 30 || mask[$0] > 254 }
+                    let worst = compared.map { abs(Float(turned[$0 * 4 + channel]) - wanted[$0]) }.max() ?? .infinity
+                    #expect(worst <= (rotation == 30 ? 2 : 0), "channel \(channel), \(rotation)°, flipped \(xFlipped)/\(yFlipped)")
+                }
+                if rotation == 30 { #expect((0..<4).map { turned[$0] } == [255, 0, 0, 0]) }
+            }
         }
     }
 

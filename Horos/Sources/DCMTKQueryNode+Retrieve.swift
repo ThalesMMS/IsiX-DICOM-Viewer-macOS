@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXContracts
 import IsiXDICOMNetwork
 import IsiXPreferences
 
@@ -55,6 +56,32 @@ extension DCMTKQueryNode {
         return 0
     }
 
+    /// The node that asks for `transfer`: this one for this computer, and for
+    /// another a copy of it, with a state of its own. A node runs one C-MOVE at
+    /// a time and keeps one inventory: this one may be bringing the study here,
+    /// or be asked to, while the copy has it sent there.
+    func nodeToAsk(for transfer: StudyTransfer) -> DCMTKQueryNode {
+        guard transfer.destination != nil else { return self }
+        let node = type(of: self).init(dataset: nil, callingAET: callingAETitle, calledAET: calledAETitle, hostname: _hostname, port: _port,
+                                       transferSyntax: transferSyntax, compression: compression,
+                                       extraParameters: extraParametersStorage as? [AnyHashable: Any])
+        node.specificCharacterSet = specificCharacterSet
+        node.uidValue = uidValue
+        (node as? DCMTKSeriesQueryNode)?.studyInstanceUIDValue = (self as? DCMTKSeriesQueryNode)?.studyInstanceUIDValue
+        node.descriptionValue = descriptionValue
+        node.nameValue = nameValue
+        node.patientIDValue = patientIDValue
+        node.accessionNumberValue = accessionNumberValue
+        node.birthdateValue = birthdateValue
+        node.dateValue = dateValue
+        node.timeValue = timeValue
+        node.modalityValue = modalityValue
+        node.numberImagesValue = numberImagesValue
+        node.showErrorMessageValue = showErrorMessageValue
+        node.noSmartMode = noSmartMode
+        return node
+    }
+
     @objc(move:)
     func move(_ dictionary: [AnyHashable: Any]!) {
         move(dictionary, retrieveMode: Int32(DICOMRetrieveMode.cMove.rawValue))
@@ -66,9 +93,15 @@ extension DCMTKQueryNode {
         let childrenCopy = children()
         var semaphore: DispatchSemaphore?
         if isAutoRetrieve {
-            semaphore = type(of: self).semaphore(forServerHostAndPort: "\(_hostname ?? "(null)"):\(_port)")
-            semaphore?.wait()
+            let key = "\(_hostname ?? "(null)"):\(_port)"
+            while semaphore == nil {
+                if Thread.current.isCancelled || HorosDICOMGlobalAbortRequested() != 0 { return }
+                let slot = type(of: self).semaphore(forServerHostAndPort: key)
+                if slot.wait(timeout: .now() + .milliseconds(200)) == .success { semaphore = slot }
+            }
         }
+        defer { semaphore?.signal() }
+        if Thread.current.isCancelled { return }
         var reportedDICOMwebFailure = false
         var dicomwebLog: DICOMwebRetrieveLog?
         var dicomwebIndexed = true, dicomwebShort = false, incomplete = false
@@ -76,6 +109,7 @@ extension DCMTKQueryNode {
         lastRetrieveIncomplete = false
         lastRetrieveMissing = -1
         retrieveFailureTold = false
+        forgetStudySentAsAnothersTold()
         // A DICOMweb node always retrieves into this database, whatever the
         // move destination. Only a node DICOMwebSources made is one: a SERVERS
         // entry left with the former DICOMweb mode stays a DIMSE node.
@@ -89,6 +123,24 @@ extension DCMTKQueryNode {
         // Whether the STUDY or SERIES level stopped on a request the node did
         // not answer: the rounds that ask again for omissions are not asked.
         var requestUnanswered = false
+        // The database it goes to, to its end: opening another one meanwhile
+        // left part of the study in each. Held here, so that the importer goes
+        // on with its folder. Once it ends, the row says again what is in the
+        // database that is open: one that did not receive the study has none of it.
+        let database = localRetrieve ? DicomDatabase.activeLocal() : nil
+        let folder = database?.baseDirPath
+        retrieveDatabaseFolder.modify { $0 = folder }
+        defer {
+            retrieveDatabaseFolder.modify { $0 = nil }
+            if let database, database !== DicomDatabase.activeLocal() { currentRetrieveInventory()?.invalidateImportRefresh() }
+        }
+        // What a C-MOVE asks for comes on associations of the node, each made
+        // by the listener.
+        let moves = localRetrieve && !dicomweb && !get && Int(retrieveMode) != DICOMRetrieveMode.wado.rawValue
+        let arrival = moves ? folder.map { SCPDatabaseSession.moveArrivals.begin(node: calledAETitle ?? "", database: $0) } : nil
+        defer { if let arrival { SCPDatabaseSession.moveArrivals.end(arrival) } }
+        // What the viewers that show the study are told while it arrives.
+        var viewing: RetrieveArrivals?
         // Shared by the C-GETs of this retrieve, and of no other.
         let getRefusal = get && !dicomweb ? GetRetrieveRefusal() : nil
         getRetrieveRefusal = getRefusal
@@ -97,6 +149,10 @@ extension DCMTKQueryNode {
             do {
                 // A DICOMweb retrieve lists the node's instances beside its transfer.
                 if localRetrieve && !dicomweb { beginRetrieveInventory(forCGET: get) } else { replaceRetrieveInventory(nil) }
+                // Nothing is to arrive of a study that is whole here.
+                if localRetrieve && !Thread.current.isCancelled && (noSmartMode || currentRetrieveInventory()?.isSatisfied != true) {
+                    viewing = beginArrivals(settles: dict[Self.settlesViewingKey] != nil)
+                }
                 if dicomweb {
                     reportedDICOMwebError = nil
                     // The patient and the study, from the study this series belongs
@@ -146,6 +202,8 @@ extension DCMTKQueryNode {
             // import/conversion workers are idle. Not on the main thread, which
             // the wait would hold.
             var receivedIndexed = true
+            // The patients the study came under, when the node answers another.
+            var others: [StudyPatientIdentity] = []
             if !Thread.isMainThread {
                 let patience = TimeInterval(max(10, 3 * PreferencesSource.process.preferences[NetworkPreferences.listenerCheckInterval]))
                 // Nudged while it waits, so what arrived last is not left for the
@@ -153,12 +211,15 @@ extension DCMTKQueryNode {
                 receivedIndexed = inventory.waitForReceivedImports(refreshing: { [self] in
                     refreshRetrieveInventory()
                     if inventory.receivedAwaitingImportCount > 0 {
-                        DatabaseIngest.process.requestImport()
+                        DatabaseIngest.process.requestImport(of: database)
                     }
-                }, importInProgress: { DatabaseIngest.process.isImporting },
+                }, importInProgress: { DatabaseIngest.process.isImporting(in: database) },
                    patience: patience, cancelled: { Thread.current.isCancelled })
+                if !receivedIndexed && !Thread.current.isCancelled { others = noteStudySentAsAnothers() }
             }
             refreshRetrieveInventory()
+            // It is in the index after all, under them, and judged as received.
+            if !others.isEmpty { receivedIndexed = inventory.receivedAwaitingImportCount == 0 }
             // A node that refused the listing of its series or instances, or
             // answered it without naming any, as one that answers the STUDY
             // level alone does, left nothing to compare what arrived with. Its
@@ -179,7 +240,7 @@ extension DCMTKQueryNode {
             // complete, whatever the listing says. Its rules may leave series
             // out, which the count includes.
             counted = inventory.reportedCount
-            here = inventory.localUniqueCount
+            here = inventory.localCountWithVersions
             dicomwebShort = dicomweb && inventory.inventoryConfirmed && counted > here && inventory.excludedSeries.isEmpty
             incomplete = inventory.needsAttention || !receivedIndexed || dicomwebShort
             if inventory.inventoryConfirmed {
@@ -195,6 +256,7 @@ extension DCMTKQueryNode {
             // Nor is the retrieve told incomplete over the notice of a C-GET
             // refused in every form, which said why nothing arrived, or over
             // that of a C-MOVE or C-GET that failed, which said why it stopped.
+            if showErrorMessageValue { tellStudySentAsAnothers(copies: others, endingRetrieve: true) }
             if incomplete && showErrorMessageValue && !deferFailureNotice && !reportedDICOMwebFailure && !Thread.current.isCancelled
                 && getRefusal?.tellsIncompleteRetrieve != false && !retrieveFailureTold {
                 let summary = inventory.summary(localized: {
@@ -208,6 +270,10 @@ extension DCMTKQueryNode {
                 // The counts; the notice also says where the manifest is.
                 NSLog("---- retrieve incomplete: %@%@", dicomwebShort ? "the node counts more instances than it lists; " : "", inventory.summary)
             }
+        }
+        if let viewing {
+            endArrivals(viewing, incomplete: incomplete, broken: reportedDICOMwebFailure || requestUnanswered || listenerMissing,
+                        nodeCount: dicomwebShort ? counted : 0)
         }
         lastRetrieveIncomplete = !Thread.current.isCancelled && (incomplete || reportedDICOMwebFailure)
         if let dicomwebLog {
@@ -229,9 +295,9 @@ extension DCMTKQueryNode {
             if reason == nil && reportedDICOMwebFailure { reason = "Failed" }
             if reason == nil && !dicomwebIndexed { reason = "Not imported" }
             if reason == nil && dicomwebShort { reason = "Listing short" }
+            if reason == nil && incomplete && !listed { reason = "Inventory unconfirmed" }
             dicomwebLog.finish(received: received, expected: expected, missing: missing, cancelled: Thread.current.isCancelled, reason: reason)
         }
-        semaphore?.signal()
         setChildren(childrenCopy)
         if listenerMissing {
             // What the exception raised here said, as the callers logged it.
@@ -239,9 +305,131 @@ extension DCMTKQueryNode {
         }
     }
 
+    // MARK: What the viewers say meanwhile
+
+    /// In the order given to `move`: whoever gave it ends the viewings of what
+    /// it asked for (`settleRetrieveViewing`), after its last study.
+    static let settlesViewingKey = "settlesViewing"
+
+    /// A retrieve the viewers follow, from its first request to its end.
+    struct RetrieveArrivals {
+        let study: String
+        let settles: Bool
+        let batches: any NSObjectProtocol
+    }
+
+    /// Tells the viewers that what this node names is arriving, however it was
+    /// asked for: one that opens it meanwhile says so over the image, with the
+    /// count of what is here after each batch the database adds.
+    private func beginArrivals(settles: Bool) -> RetrieveArrivals? {
+        guard PreferencesSource.process.preferences[NetworkPreferences.progressiveRetrieveViewing],
+              let study = inventoryStudyUID, !study.isEmpty else { return nil }
+        RetrieveViewing.shared.transferBegan(studyUID: study, seriesUID: inventorySeriesUID, at: Date.timeIntervalSinceReferenceDate)
+        tellCountHere()
+        let batches = NotificationCenter.default.addObserver(forName: .OsirixAddToDB, object: nil, queue: nil) { [weak self] note in
+            // An independent database tells it first, on its own thread; the
+            // main one tells it again, on the main thread.
+            guard Thread.isMainThread, (note.object as? DicomDatabase)?.isMainDatabase() == true,
+                  (note.userInfo?[OsirixAddToDBNotificationImagesArray] as? [Any] ?? []).contains(where: {
+                      ($0 as? DicomImage)?.series?.study?.studyInstanceUID == study
+                  }),
+                  // The count reads the index: only for a study somebody looks at.
+                  MainActor.assumeIsolated({ DatabaseIngest.process.processGraph.viewersShow(studyInstanceUID: study) }) else { return }
+            // Without a listing yet, there is none to compare with but an old one.
+            if let self, self.currentRetrieveInventory() != nil { self.refreshRetrieveInventoryWithoutWaiting() }
+        }
+        return RetrieveArrivals(study: study, settles: settles, batches: batches)
+    }
+
+    /// Tells the viewers how it ended, once what arrived is in the index:
+    /// `incomplete` by the inventory, or `broken` by a request that failed.
+    /// `nodeCount` is what the node says it holds, when it lists fewer.
+    private func endArrivals(_ arrivals: RetrieveArrivals, incomplete: Bool, broken: Bool, nodeCount: Int) {
+        NotificationCenter.default.removeObserver(arrivals.batches)
+        let inventory = currentRetrieveInventory(), confirmed = inventory?.inventoryConfirmed == true
+        let asked = Int(countOfSuboperations), received = Int(countOfSuccessfulSuboperations)
+        let here = confirmed ? inventory?.scopeImportedCount ?? 0 : inventory?.localUniqueCount ?? 0
+        // Whole by the inventory: all of it is here but what the node cannot
+        // send, whatever stopped the retrieve after that.
+        let whole = confirmed && !incomplete, cancelled = !whole && Thread.current.isCancelled, stopped = cancelled || !whole && broken
+        RetrieveViewing.shared.transferFinished(
+            studyUID: arrivals.study, seriesUID: inventorySeriesUID, settles: arrivals.settles,
+            // Of the queue, it may have yielded.
+            resumes: arrivals.settles && cancelled, cancelled: stopped,
+            expected: whole ? here : confirmed ? max(inventory?.scopeExpectedCount ?? 0, nodeCount) : stopped ? asked : 0,
+            failed: whole || stopped ? 0 : max(inventory?.rejectedUIDs.count ?? 0, asked - received, 0),
+            inventoryConfirmed: confirmed, localCount: here, at: Date.timeIntervalSinceReferenceDate)
+    }
+
     /// A C-MOVE needs this end's listener, unless it names another destination.
     private func requireListener(destination: String?) throws {
         if !DCMTKQueryRetrieveSCP.store() && destination == nil { throw ListenerNotActivated() }
+    }
+
+    /// Asks at the IMAGE level for `wanted`, each series on its own, for peers
+    /// that refuse a request across series, and in several requests when its
+    /// UIDs do not fit in one; `here` is how many instances of the
+    /// study came before them. Returns whether the level leaves nothing for the
+    /// STUDY or SERIES level to ask.
+    private func askImageLevel(for wanted: [(series: String?, instances: [String])], study: String?, here: Int, get: Bool,
+                               destination: String?) -> Bool {
+        let wanted = wanted.flatMap { part in
+            QueryIdentifiers.requestLists(of: part.instances).map { (series: part.series, instances: $0) }
+        }
+        let requests = wanted.map { QueryIdentifiers.retrieve(instances: $0.instances, series: $0.series, study: study) }
+        let owner = ObservedThread.current
+        let listener = !get && !DCMTKQueryRetrieveSCP.store() && destination == nil
+        // The bar is this thread's and shows the study: what
+        // is here, then each request's instances as they arrive.
+        let retrieve = Thread.current
+        let reports = RetrievePartProgress.parts(here: here, asked: wanted.map { $0.instances.count }).map {
+            RetrievePartReport(owner: retrieve, part: $0)
+        }
+        reports.first?.report(accounted: 0, finished: 0)
+        let threads = [ActivityThread.startUnlisted(name: "IMAGE level retrieve") { [self] _ in
+            var pass = ImageLevelRetrievePass()
+            for (request, report) in zip(requests, reports) {
+                Thread.current.threadDictionary[RetrievePartReport.key] = report
+                // The inventory takes every answer of the node to a
+                // C-MOVE or C-GET: a request that failed without one
+                // was carried by no association.
+                let answeredBefore = currentRetrieveInventory()?.answeredOperationCount ?? 0
+                let succeeded: Bool
+                if get {
+                    succeeded = setupNetwork(service: .getStudyRoot, identifier: request, destination: destination, quietly: true)
+                } else if listener {
+                    NSLog("DICOM Network Failure: DICOM Listener is not activated")
+                    succeeded = false
+                } else {
+                    succeeded = setupNetwork(service: .moveStudyRoot, identifier: request, destination: destination, quietly: true)
+                }
+                let answered = (currentRetrieveInventory()?.answeredOperationCount ?? 0) > answeredBefore
+                pass.record(ImageLevelRetrievePass.Answer(succeeded: succeeded, answered: answered),
+                            retrieveGivenUp: owner.isCancelled,
+                            refusedInEveryForm: getRetrieveRefusal?.asksAgain == false)
+                if !pass.asksNext { break }
+            }
+            // The worker tells its retrieve that the level failed by
+            // cancelling its own thread: after its last request, since
+            // one asked on a cancelled thread is given up before the
+            // node answers it. The series that follow a failure of one
+            // request alone are asked like the others.
+            if pass.failed {
+                NSLog("***** IMAGE Level retrieve failed... try STUDY/SERIES Level retrieve")
+                Thread.current.cancel()
+            }
+        }]
+        // Until every thread has finished. Asking whether one was
+        // still executing ended the wait at once: a thread just
+        // started has not begun executing, so the IMAGE level was
+        // judged, and the move closed, while its images were
+        // still arriving.
+        RetrieveThreadGroup.wait(for: threads, propagatingCancellationOf: Thread.current)
+        // A worker one of whose requests failed has cancelled
+        // itself. A failure that left out only what the peer
+        // cannot send needs no STUDY level: the other series
+        // were asked all the same.
+        return !RetrieveThreadGroup.anyCancelled(threads) || currentRetrieveInventory()?.nothingLeftToAsk == true
     }
 
     /// The DIMSE retrieve: at the IMAGE level, of what a study is missing,
@@ -252,7 +440,7 @@ extension DCMTKQueryNode {
     private func retrieveDIMSE(_ dict: [AnyHashable: Any], retrieveMode: Int32, get: Bool, localRetrieve: Bool,
                                destination: String?, childrenCopy: [Any]?) throws -> Bool {
         let inventory = currentRetrieveInventory()
-        var localObjectUIDs: [String] = []
+        var localObjectUIDs = Set<String>()
         // Nothing to ask either when what is missing is only what the peer
         // declared it cannot send: asking again failed each time, then fetched
         // the whole study again.
@@ -268,9 +456,15 @@ extension DCMTKQueryNode {
             if self is DCMTKStudyQueryNode { studyInstanceUID = uid() }
             // A local study with images: a C-MOVE or C-GET at the IMAGE level
             // retrieves only the images it is missing.
-            localObjectUIDs.append(contentsOf: localSOPInstanceUIDs(ofStudy: studyInstanceUID, series: nil))
-            if (!localObjectUIDs.isEmpty || preferences[NetworkPreferences.multipleAssociationsRetrieve]) && !Thread.current.isCancelled {
-                let study = studyInstanceUID
+            localObjectUIDs = Set(localSOPInstanceUIDs(ofStudy: studyInstanceUID, series: nil))
+            let study = studyInstanceUID
+            let asksImageLevel = (!localObjectUIDs.isEmpty || preferences[NetworkPreferences.multipleAssociationsRetrieve]) && !Thread.current.isCancelled
+            if asksImageLevel, let missing = inventory?.imageLevelRequests(leavingOut: unsendableUIDs.union(localObjectUIDs)) {
+                // The node confirmed its listing as this retrieve began: it is
+                // not asked for it again, one association for each series.
+                retrievedDone = missing.isEmpty || askImageLevel(for: missing.map { ($0.series, $0.instances) }, study: study,
+                                                                 here: localObjectUIDs.count, get: get, destination: destination)
+            } else if asksImageLevel {
                 let cFindThread = ActivityThread.startUnlisted(name: "IMAGE level C-FIND") { [self] _ in cFind(study: study) }
                 // What the listing showed so far: instances, any that is not
                 // here, and an entry that could not be read.
@@ -314,68 +508,11 @@ extension DCMTKQueryNode {
                         })
                         if (!seriesUIDsToRetrieve.isEmpty || !imagesWithoutSeries.isEmpty) && !Thread.current.isCancelled {
                             askedForInstances = true
-                            // Each series is retrieved on its own, for peers that
-                            // refuse a request across series.
-                            let requests: [DICOMQueryIdentifier] = !seriesUIDsToRetrieve.isEmpty
-                                ? seriesOrder.map { QueryIdentifiers.retrieve(instances: seriesUIDsToRetrieve[$0] ?? [], series: $0, study: study) }
-                                : [QueryIdentifiers.retrieve(instances: imagesWithoutSeries, series: nil, study: study)]
-                            let owner = ObservedThread.current
-                            let listener = !get && !DCMTKQueryRetrieveSCP.store() && destination == nil
-                            // The bar is this thread's and shows the study: what
-                            // is here, then each request's instances as they arrive.
-                            let counts = !seriesUIDsToRetrieve.isEmpty ? seriesOrder.map { seriesUIDsToRetrieve[$0]?.count ?? 0 }
-                                                                       : [imagesWithoutSeries.count]
+                            let wanted: [(series: String?, instances: [String])] = !seriesUIDsToRetrieve.isEmpty
+                                ? seriesOrder.map { ($0, seriesUIDsToRetrieve[$0] ?? []) } : [(nil, imagesWithoutSeries)]
                             let here = localObjectUIDs.count + askedBefore
-                            askedBefore += counts.reduce(0, +)
-                            let retrieve = Thread.current
-                            let reports = RetrievePartProgress.parts(here: here, asked: counts).map {
-                                RetrievePartReport(owner: retrieve, part: $0)
-                            }
-                            reports.first?.report(accounted: 0, finished: 0)
-                            let threads = [ActivityThread.startUnlisted(name: "IMAGE level retrieve") { [self] _ in
-                                var pass = ImageLevelRetrievePass()
-                                for (request, report) in zip(requests, reports) {
-                                    Thread.current.threadDictionary[RetrievePartReport.key] = report
-                                    // The inventory takes every answer of the node to a
-                                    // C-MOVE or C-GET: a request that failed without one
-                                    // was carried by no association.
-                                    let answeredBefore = currentRetrieveInventory()?.answeredOperationCount ?? 0
-                                    let succeeded: Bool
-                                    if get {
-                                        succeeded = setupNetwork(service: .getStudyRoot, identifier: request, destination: destination, quietly: true)
-                                    } else if listener {
-                                        NSLog("DICOM Network Failure: DICOM Listener is not activated")
-                                        succeeded = false
-                                    } else {
-                                        succeeded = setupNetwork(service: .moveStudyRoot, identifier: request, destination: destination, quietly: true)
-                                    }
-                                    let answered = (currentRetrieveInventory()?.answeredOperationCount ?? 0) > answeredBefore
-                                    pass.record(ImageLevelRetrievePass.Answer(succeeded: succeeded, answered: answered),
-                                                retrieveGivenUp: owner.isCancelled,
-                                                refusedInEveryForm: getRetrieveRefusal?.asksAgain == false)
-                                    if !pass.asksNext { break }
-                                }
-                                // The worker tells its retrieve that the level failed by
-                                // cancelling its own thread: after its last request, since
-                                // one asked on a cancelled thread is given up before the
-                                // node answers it. The series that follow a failure of one
-                                // request alone are asked like the others.
-                                if pass.failed {
-                                    NSLog("***** IMAGE Level retrieve failed... try STUDY/SERIES Level retrieve")
-                                    Thread.current.cancel()
-                                }
-                            }]
-                            // Until every thread has finished. Asking whether one was
-                            // still executing ended the wait at once: a thread just
-                            // started has not begun executing, so the IMAGE level was
-                            // judged, and the move closed, while its images were
-                            // still arriving.
-                            RetrieveThreadGroup.wait(for: threads, propagatingCancellationOf: Thread.current)
-                            // A worker one of whose requests failed has cancelled
-                            // itself. A failure that left out only what the peer
-                            // cannot send needs no STUDY level: the other series
-                            // were asked all the same.
-                            retrievedDone = !RetrieveThreadGroup.anyCancelled(threads) || currentRetrieveInventory()?.nothingLeftToAsk == true
+                            askedBefore += wanted.reduce(0) { $0 + $1.instances.count }
+                            retrievedDone = askImageLevel(for: wanted, study: study, here: here, get: get, destination: destination)
                         } else if childrenArray.isEmpty {
                             // The IMAGE level did work when it found everything here already.
                             NSLog("***** IMAGE Level retrieve failed... try STUDY/SERIES Level retrieve")
@@ -455,12 +592,13 @@ extension DCMTKQueryNode {
         for round in 0..<2 {
             if inventory.retrySeries(afterRound: round, cancelled: Thread.current.isCancelled).isEmpty { break }
             let patience = TimeInterval(max(10, 3 * PreferencesSource.process.preferences[NetworkPreferences.listenerCheckInterval]))
+            let database = retrieveDatabase
             _ = inventory.waitForReceivedImports(refreshing: { [self] in
                 refreshRetrieveInventory()
                 if inventory.receivedAwaitingImportCount > 0 {
-                    DatabaseIngest.process.requestImport()
+                    DatabaseIngest.process.requestImport(of: database)
                 }
-            }, importInProgress: { DatabaseIngest.process.isImporting },
+            }, importInProgress: { DatabaseIngest.process.isImporting(in: database) },
                patience: patience, cancelled: { Thread.current.isCancelled })
             let series = inventory.retrySeries(afterRound: round, cancelled: Thread.current.isCancelled)
             if series.isEmpty { break }
@@ -473,15 +611,17 @@ extension DCMTKQueryNode {
                 if Thread.current.isCancelled { return }
                 // Another retrieve/import may have filled this series while an earlier one ran.
                 refreshRetrieveInventory()
-                let uids = inventory.retrySeries(afterRound: round, cancelled: Thread.current.isCancelled)[seriesUID] ?? []
-                if uids.isEmpty { continue }
-                let request = QueryIdentifiers.retrieve(instances: uids, series: seriesUID, study: inventoryStudyUID)
-                let answeredBefore = inventory.answeredOperationCount
-                let succeeded = setupNetwork(service: get ? .getStudyRoot : .moveStudyRoot, identifier: request, destination: destination)
-                pass.record(ImageLevelRetrievePass.Answer(succeeded: succeeded, answered: inventory.answeredOperationCount > answeredBefore),
-                            retrieveGivenUp: Thread.current.isCancelled,
-                            refusedInEveryForm: getRetrieveRefusal?.asksAgain == false)
-                if !pass.asksNext { return }
+                let missing = inventory.retrySeries(afterRound: round, cancelled: Thread.current.isCancelled)[seriesUID] ?? []
+                for uids in QueryIdentifiers.requestLists(of: missing) {
+                    if Thread.current.isCancelled { return }
+                    let request = QueryIdentifiers.retrieve(instances: uids, series: seriesUID, study: inventoryStudyUID)
+                    let answeredBefore = inventory.answeredOperationCount
+                    let succeeded = setupNetwork(service: get ? .getStudyRoot : .moveStudyRoot, identifier: request, destination: destination)
+                    pass.record(ImageLevelRetrievePass.Answer(succeeded: succeeded, answered: inventory.answeredOperationCount > answeredBefore),
+                                retrieveGivenUp: Thread.current.isCancelled,
+                                refusedInEveryForm: getRetrieveRefusal?.asksAgain == false)
+                    if !pass.asksNext { return }
+                }
             }
         }
     }

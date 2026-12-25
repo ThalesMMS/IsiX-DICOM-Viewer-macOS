@@ -86,6 +86,152 @@ public final class DICOMCharacterSet: NSObject, NSCopying {
         return chosen.isEmpty ? nil : chosen
     }
 
+    /// What a document is to declare as its Specific Character Set for text it
+    /// carries byte for byte from a file that declares `declared`, so that the
+    /// text reads there as it reads in the file.
+    ///
+    /// That is what the file declares. A file that declares nothing, or the
+    /// ASCII repertoire, and has other characters all the same is read as
+    /// `whenAbsent` or Latin-1, and the document says so: another system has no
+    /// way to know. Nil when there is nothing to say, the file declaring
+    /// nothing and the text being ASCII.
+    public static func declaration(forTextOfFileDeclaring declared: String?, isASCII: Bool,
+                                   whenAbsent: String? = characterSetWhenAbsent()) -> String? {
+        let stated = declared.flatMap { $0.isEmpty ? nil : $0 }
+        if isASCII { return stated }
+        let read = stated ?? whenAbsent ?? "ISO_IR 100"
+        return normalized(read) == "ISO IR 6" ? "ISO_IR 100" : read
+    }
+
+    /// A text of a document about a study, one of whose files the document is made from.
+    public enum DocumentText: Equatable, Sendable {
+        /// The bytes of the file.
+        case ofFile([UInt8])
+        /// A text the study has in the index.
+        case ofStudy(String)
+
+        var isASCII: Bool {
+            switch self {
+            case .ofFile(let bytes): bytes.allSatisfy { $0 < 0x80 }
+            case .ofStudy(let text): text.utf8.allSatisfy { $0 < 0x80 }
+            }
+        }
+    }
+
+    /// What a document made from a file that declares `declared` is to declare,
+    /// nil for nothing, and the bytes of its `texts` in that, nil for those
+    /// there are not.
+    ///
+    /// The bytes of the file stay as they are, and the texts of the study go in
+    /// what the file declares. When one of them does not fit there, the
+    /// document is in UTF-8 and all its texts are converted.
+    public static func document(with texts: [DocumentText?], ofFileDeclaring declared: String?,
+                                whenAbsent: String? = characterSetWhenAbsent()) -> (characterSet: String?, values: [[UInt8]?]) {
+        let characterSet = declaration(forTextOfFileDeclaring: declared, isASCII: texts.allSatisfy { $0?.isASCII ?? true },
+                                       whenAbsent: whenAbsent)
+        var values: [[UInt8]?] = []
+        for text in texts {
+            switch text {
+            case nil: values.append(nil)
+            case .ofFile(let bytes)?: values.append(bytes)
+            case .ofStudy(let text)?:
+                guard let bytes = encoded(text, forReadersOf: characterSet) else {
+                    let converted = texts.map { text -> [UInt8]? in
+                        switch text {
+                        case nil: nil
+                        case .ofFile(let bytes)?: Array(decoded(bytes, declaring: characterSet).utf8)
+                        case .ofStudy(let text)?: Array(text.utf8)
+                        }
+                    }
+                    return ("ISO_IR 192", converted)
+                }
+                values.append(bytes)
+            }
+        }
+        return (characterSet, values)
+    }
+
+    /// The text of the bytes of a file that declares `characterSet`, as the import reads it.
+    public static func decoded(_ bytes: [UInt8], declaring characterSet: String?) -> String {
+        let encodings = encodings(forSpecificCharacterSet: characterSet)
+        return (bytes.map { CChar(bitPattern: $0) } + [0]).withUnsafeBufferPointer { bytes in
+            DICOMTextDecoding.decode(bytes.baseAddress!, encodings: encodings) { encoding(forDICOMCharacterSet: $0) } as String
+        }
+    }
+
+    /// The bytes of `text` in a term of `characterSet` that has its characters,
+    /// which read as `text` there; nil when there is no such term.
+    private static func encoded(_ text: String, forReadersOf characterSet: String?) -> [UInt8]? {
+        if DocumentText.ofStudy(text).isASCII { return Array(text.utf8) }
+        guard let characterSet else { return nil }
+        let terms = characterSet.components(separatedBy: "\\")
+        for (index, term) in terms.enumerated() {
+            let name = normalized(term)
+            // Before other terms, an empty one is ASCII; this table reads it, and IR 6, as more.
+            if terms.count > 1, name.isEmpty || name == "ISO IR 6" { continue }
+            // The encodings that read these write no escape sequence, or that of another term too.
+            if name == "ISO IR 58" || name == "ISO IR 159" { continue }
+            guard let data = text.data(using: String.Encoding(rawValue: encoding(forDICOMCharacterSet: term))) else { continue }
+            let bytes = [UInt8](data)
+            // Text starts in the first term: another takes over at an escape sequence, which only the
+            // seven-bit encodings of this table write.
+            if index > 0, bytes.contains(where: { $0 >= 0x80 }) { continue }
+            // Half-width katakana alone, of what the encoding this table has for it can write.
+            if name == "ISO IR 13", bytes.count != text.utf16.count { continue }
+            if decoded(bytes, declaring: characterSet) == text { return bytes }
+        }
+        return nil
+    }
+
+    /// The ASCII closest to `text`, for a file no character set of which has
+    /// it and whose own texts cannot change theirs: other scripts in Latin
+    /// letters, letters without their accents, a dash as a hyphen. What has no
+    /// ASCII is left out, which may be all of it.
+    public static func asciiVersion(of text: String) -> String {
+        let latin = text.applyingTransform(StringTransform("Any-Latin; Latin-ASCII"), reverse: false) ?? text
+        // A backslash would be the end of one value and the start of another.
+        let printable = latin.unicodeScalars.map { $0 == "\\" ? "/" : $0 }.filter { (0x20...0x7e).contains($0.value) }
+        return String(String.UnicodeScalarView(printable)).trimmingCharacters(in: .whitespaces)
+    }
+
+    // MARK: Writing into text of a declared character set
+
+    /// Whether a value written into text that declares `declared` may only be
+    /// ASCII: there is no encoder here for code extensions (as
+    /// SelectedFieldAnonymization has it) nor for JIS X 0201.
+    @objc(writesOnlyASCIIDeclaring:)
+    public static func writesOnlyASCII(declaring declared: String) -> Bool {
+        let name = spelled(declared)
+        return SelectedFieldAnonymization.usesCodeExtensions(Array(name.utf8)) || name == "ISO IR 13"
+    }
+
+    /// Whether `text` is ASCII that reads the same in text declaring `declared`,
+    /// whose terms write more only after an escape sequence or in bytes above
+    /// it. An ESC would switch the repertoire. In JIS X 0201, when the text
+    /// starts in it, two codes of ASCII are the yen sign and the overline.
+    @objc(isASCII:inTextDeclaring:)
+    public static func isASCII(_ text: String, inTextDeclaring declared: String) -> Bool {
+        guard text.utf8.allSatisfy({ $0 < 0x80 && $0 != 0x1b }) else { return false }
+        let first = spelled(declared).components(separatedBy: "\\")[0].trimmingCharacters(in: .whitespaces)
+        return !["ISO IR 13", "ISO 2022 IR 13"].contains(first) || !text.contains { $0 == "\\" || $0 == "~" }
+    }
+
+    /// A value with spaces and in capitals, however the file spells it.
+    private static func spelled(_ value: String) -> String {
+        value.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ").uppercased()
+    }
+
+    /// A term as the table below has it: with spaces, in capitals and without
+    /// the mark of code extensions.
+    private static func normalized(_ term: String) -> String {
+        term.replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "ISO 2022", with: "ISO")
+            // Every term below is written in capitals; a file that writes its own in
+            // lower case is naming the same thing.
+            .uppercased()
+    }
+
     private static func cf(_ encoding: CFStringEncodings) -> UInt {
         CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(encoding.rawValue))
     }
@@ -120,12 +266,7 @@ public final class DICOMCharacterSet: NSObject, NSCopying {
             guard let chosen = characterSetWhenAbsent() else { return latin1 }
             term = chosen
         }
-        term = term.replacingOccurrences(of: "-", with: " ")
-        term = term.replacingOccurrences(of: "_", with: " ")
-        term = term.replacingOccurrences(of: "ISO 2022", with: "ISO")
-        // Every term below is written in capitals; a file that writes its own in
-        // lower case is naming the same thing.
-        term = term.uppercased()
+        term = normalized(term)
         switch term {
         case "ISO IR 100", "ISO IR 6": return latin1
         case "ISO IR 127": return cf(.isoLatinArabic)
@@ -137,11 +278,19 @@ public final class DICOMCharacterSet: NSObject, NSCopying {
         case "ISO IR 126": return cf(.isoLatinGreek)
         case "ISO IR 138": return cf(.isoLatinHebrew)
         case "ISO IR 166": return cf(.isoLatinThai)
+        case "ISO IR 203": return cf(.isoLatin9)
         case "GB18030": return cf(.GB_18030_2000)
+        // Not GB18030, which has these characters and more: what is written in
+        // GBK is to stay in it.
+        case "GBK": return cf(.GBK_95)
         case "ISO IR 192", "UTF 8": return String.Encoding.utf8.rawValue
         case "ISO IR 13": return cf(.macJapanese)
-        case "ISO IR 58": return cf(.ISO_2022_CN)
+        // The bytes after the escape sequence of GB 2312 are those of EUC-CN,
+        // which GB18030 has; ISO-2022-CN is a seven-bit encoding of its own.
+        case "ISO IR 58": return cf(.GB_18030_2000)
         case "ISO IR 87": return String.Encoding.iso2022JP.rawValue
+        // JIS X 0212, which ISO-2022-JP does not have.
+        case "ISO IR 159": return cf(.ISO_2022_JP_1)
         case "ISO IR 149": return cf(.EUC_KR)
         // Not DICOM terms. Equipment writes them anyway, and a file that names
         // its code page is telling the truth about its bytes even when it names
@@ -168,107 +317,19 @@ public final class DICOMCharacterSet: NSObject, NSCopying {
         }
     }
 
-    /// Text of `length` bytes in the encodings of a value's terms, switching at
-    /// ISO 2022 escape sequences and back to the first at a delimiter, as
-    /// DCMTK 3.6's convertString does. Person name component delimiters are
-    /// delimiters except inside the multi-byte Japanese sets.
+    /// Text of `length` bytes in the encodings of a value's terms, as the
+    /// import reads it (DICOMTextDecoding): the selector plugins call.
     @objc(stringWithBytes:length:encodings:)
     public static func string(withBytes bytes: UnsafePointer<CChar>?, length: UInt32,
                               encodings: UnsafePointer<UInt>) -> String? {
         guard let bytes else { return nil }
-        let fromLength: Int
-        if length > 0 {
-            fromLength = Int(length)
-        } else {
-            NSLog("***** warning DCMCharacterSet stringWithBytes, length == 0, use C String length")
-            fromLength = strlen(bytes)
-        }
-        let result = NSMutableString()
-        var checkPNDelimiters = true
-        var currentEncoding = encodings[0]
-        var position = 0
-        var first = 0
-        var current = 0
-        var escapeLength = 0
-
-        func append(from start: Int, count: Int) {
-            if let text = NSString(bytes: bytes + start, length: count, encoding: currentEncoding) {
-                result.append(text as String)
+        if length == 0 { NSLog("***** warning DCMCharacterSet stringWithBytes, length == 0, use C String length") }
+        return DICOMTextDecoding.decode(bytes, length: length > 0 ? Int(length) : nil, encodings: encodings) { term in
+            let encoding = encoding(forDICOMCharacterSet: term)
+            if !(0..<10).contains(where: { encodings[$0] == encoding }) {
+                NSLog("*** encoding not found in declared SpecificCharacterSet (0008,0005)")
             }
-        }
-
-        while position < fromLength {
-            let c0 = UInt8(bitPattern: bytes[current]); current += 1
-            let isEscape = c0 == 0x1B
-            let isDelimiter = c0 == 0x0A || c0 == 0x0C || c0 == 0x0D || ((c0 == 0x5E || c0 == 0x3D) && checkPNDelimiters)
-            if isEscape || isDelimiter {
-                let convertLength = current - first - 1
-                if convertLength - (escapeLength + 1) >= 0 {
-                    append(from: first, count: convertLength)
-                }
-            }
-            if isEscape {
-                escapeLength = 2
-                if position + escapeLength < fromLength {
-                    var key: String?
-                    let c1 = UInt8(bitPattern: bytes[current]); current += 1
-                    let c2 = UInt8(bitPattern: bytes[current]); current += 1
-                    switch (c1, c2) {
-                    case (0x28, 0x42): key = "ISO 2022 IR 6"
-                    case (0x2d, 0x41): key = "ISO 2022 IR 100"
-                    case (0x2d, 0x42): key = "ISO 2022 IR 101"
-                    case (0x2d, 0x43): key = "ISO 2022 IR 109"
-                    case (0x2d, 0x44): key = "ISO 2022 IR 110"
-                    case (0x2d, 0x4c): key = "ISO 2022 IR 144"
-                    case (0x2d, 0x47): key = "ISO 2022 IR 127"
-                    case (0x2d, 0x46): key = "ISO 2022 IR 126"
-                    case (0x2d, 0x48): key = "ISO 2022 IR 138"
-                    case (0x2d, 0x4d): key = "ISO 2022 IR 148"
-                    case (0x29, 0x49), (0x28, 0x4a): key = "ISO 2022 IR 13"
-                    case (0x2d, 0x54): key = "ISO 2022 IR 166"
-                    case (0x24, 0x42): key = "ISO 2022 IR 87"
-                    case (0x24, 0x28):
-                        escapeLength = 3
-                        if position + escapeLength < fromLength {
-                            let c3 = UInt8(bitPattern: bytes[current]); current += 1
-                            if c3 == 0x44 { key = "ISO 2022 IR 159" }
-                        }
-                    case (0x24, 0x29):
-                        escapeLength = 3
-                        if position + escapeLength < fromLength {
-                            let c3 = UInt8(bitPattern: bytes[current]); current += 1
-                            if c3 == 0x43 { key = "ISO 2022 IR 149" } else if c3 == 0x41 { key = "ISO 2022 IR 58" }
-                        }
-                    default: break
-                    }
-                    if let key {
-                        currentEncoding = encoding(forDICOMCharacterSet: key)
-                        if !(0..<10).contains(where: { encodings[$0] == currentEncoding }) {
-                            NSLog("*** encoding not found in declared SpecificCharacterSet (0008,0005)")
-                        }
-                        checkPNDelimiters = key != "ISO 2022 IR 87" && key != "ISO 2022 IR 159"
-                        first = checkPNDelimiters ? current : current - (escapeLength + 1)
-                    } else {
-                        NSLog("*** key == nil")
-                    }
-                    position += escapeLength
-                    if checkPNDelimiters { escapeLength = 0 }
-                }
-                if position >= fromLength { NSLog("incomplete sequence") }
-            } else if isDelimiter {
-                result.append(String(UnicodeScalar(c0)))
-                if currentEncoding != encodings[0] {
-                    currentEncoding = encodings[0]
-                    checkPNDelimiters = true
-                }
-                first = current
-            }
-            position += 1
-        }
-        let convertLength = current - first
-        if convertLength > 0 && first + convertLength <= fromLength && convertLength - (escapeLength + 1) >= 0 {
-            append(from: first, count: convertLength)
-        }
-        return result as String
+            return encoding
+        } as String
     }
 }

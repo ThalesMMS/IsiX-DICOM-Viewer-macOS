@@ -71,8 +71,11 @@ end_body = body(live, 'func endSelectServer(_ sender: Any!)')
 check(end_body, 'endSelectServer: is missing')
 check('_keyImageIndex == 1' in end_body, 'endSelectServer: must still filter key images at 1')
 check('_keyImageIndex == 2' in end_body, 'endSelectServer: must still filter SC at 2')
-check('isKeyImage == YES' in end_body, 'key-image filter must stay isKeyImage')
-check('modality CONTAINS[c]' in end_body, 'SC filter must stay modality CONTAINS SC')
+check('$0.item.isKeyImage' in end_body, 'key-image filter must stay isKeyImage')
+check('$0.item.isSecondaryCapture' in end_body, 'SC filter must stay modality CONTAINS SC')
+items = strip(source_text('DICOMSendSelection+DicomImage'))
+check('isKeyImage == YES' in items, 'an image is a key image by its isKeyImage')
+check('modality?.range(of: "SC", options: .caseInsensitive)' in items, 'a secondary capture is told by a modality that contains SC')
 
 check('tag="1"' in send_xib and 'tag="2"' in send_xib,
       'Send.xib must keep Key Images tag 1 and Secondary Capture tag 2')

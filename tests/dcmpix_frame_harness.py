@@ -126,7 +126,7 @@ static NSMutableArray *harnessVOICalls;
 - (NSString*) transferSyntax { return uid; }
 @end
 
-@interface DCMPixelDataAttribute : DCMAttribute { @public NSArray *frames; DCMTransferSyntax *syntax; }
+@interface DCMPixelDataAttribute : DCMAttribute { @public NSArray *frames, *shortIndices; DCMTransferSyntax *syntax; }
 - (NSData*) decodeFrameAtIndex:(int) index;
 @property(readonly) DCMTransferSyntax *transferSyntax;
 @end
@@ -190,6 +190,7 @@ static DCMObject *dataset(NSDictionary *json)
                 [frames addObject: frame];
             }
             pixels->frames = [frames retain];
+            pixels->shortIndices = [value[@"shortIndices"] retain];
             pixels->syntax = [DCMTransferSyntax new];
             pixels->syntax->uid = [value[@"syntax"] ?: @"1.2.840.10008.1.2.1" copy];
             pixels->values = [@[frames.firstObject ?: [NSData data]] retain];
@@ -418,7 +419,7 @@ def swift_class_pieces():
     frames = (sources / 'DCMPix+FrameLoading.swift').read_text(encoding='utf-8')
     loading = (sources / 'DCMPix+Loading.swift').read_text(encoding='utf-8')
     attributes = (sources / 'DCMPix+ImageAttributes.swift').read_text(encoding='utf-8')
-    at = loading.index('if dcmObject.attributeValue(withName: "PixelData") != nil {')
+    at = loading.index('if dcmObject.attributeValue(forKey: "7FE0,0008")')
     end = loading.index('}', loading.index('self.loadAbsentPixelData()', at)) + 1
     return {
         'ARRAYS': between(pix, 'struct DCMPixArrays {', '\n}\n', include_end=True),
@@ -435,6 +436,7 @@ def swift_class_pieces():
 # DCMPix.swift stores it by; what the app around it does, as in PROGRAM.
 SWIFT_PROGRAM = r'''
 import Cocoa
+import IsiXDICOMFile
 import IsiXImaging
 import IsiXPreferences
 
@@ -455,14 +457,29 @@ enum H264StreamDecoder {
 enum MissingPixelsReason {
     static func reasonForEmptyFrame(_ frame: Int) -> String { String(format: "empty frame %d", Int32(frame)) }
     static func reasonForAbsentPixelData() -> String { "no pixel data" }
+    static func reasonForUnreadableFrame() -> String { "unreadable frame" }
     static func reasonForShortFrame(_ carried: Int, of needed: Int) -> String { "short \(carried) of \(needed)" }
+    static func reasonForOneBitPixels() -> String { "one bit" }
 }
+
+// Asked of pixels of one bit alone, which no fixture has: the loading replaced did not draw them.
+extension DCMPixelDataAttribute { var samplesPerPixel: Int32 { 1 } }
+// The parser's frame, and what it says of a palette colour one with fewer indices than pixels.
+extension DCMPixelDataAttribute {
+    typealias ShortIndices = (carried: Int, needed: Int)
+    func decodeFrame(at index: Int32, shortIndices: inout ShortIndices?) -> NSData? {
+        if let short = harnessShortIndices() as? [Int] { shortIndices = (short[0], short[1]) }
+        return decodeFrame(at: index)
+    }
+}
+extension DCMTransferSyntax { var isEncapsulated: Bool { false } }
 
 ARRAYS
 
 SOURCE
 
 final class DCMPix: NSObject {
+    final var quantitativeFrame: QuantitativeFrame?
     final var horos_width = 0
     final var horos_height = 0
     final var horos_bitsAllocated: Int16 = 0
@@ -477,6 +494,8 @@ final class DCMPix: NSObject {
     final var horos_fExternalOwnedImage: UnsafeMutablePointer<Float>?
     final var horos_savedWL: Float = 0
     final var horos_savedWW: Float = 0
+    var windowIsSigmoid = false
+    var replacedFileWindow: (level: Float, width: Float)?
     final var horos_wl: Float = 0
     final var horos_ww: Float = 0
     final var horos_frameNo = 0
@@ -490,8 +509,13 @@ final class DCMPix: NSObject {
 ARRAY_FIELDS
     var srcFile: String!
     var missingPixelsReason: String!
+    var frameIsShort = false
+    var modalityLUTIsUnreadable = false
 
 SLICELOCATION
+
+    // Of the app as well, and no fixture carries one: tests/test-voi-lut-sequence.py runs it.
+    final func applyModalityLUT(from dcmObject: DCMObject, to samples: UnsafeMutablePointer<UInt16>) -> Bool { false }
 
     // The VOI LUT step stays in the app: here it records what it was handed and
     // marks it, so that a difference in when it runs or on what shows.
@@ -565,6 +589,8 @@ LOAD
         d["flags"] = [NSNumber(value: horos_isRGB), NSNumber(value: horos_inverseVal), NSNumber(value: horos_bitsAllocated),
                       NSNumber(value: horos_bitsStored), NSNumber(value: horos_fIsSigned), NSNumber(value: horos_fPlanarConf),
                       hexf(horos_wl), hexf(horos_ww)]
+        // Only of the Swift loading, which leaves the window of a colour object out.
+        if let window = replacedFileWindow { d["replacedWindow"] = [hexf(window.level), hexf(window.width)] }
         d["external"] = NSNumber(value: horos_fImage != nil && horos_fImage == horos_fExternalOwnedImage)
         d["originZ"] = String(format: "%a", horos_originZ)
         d["reason"] = missingPixelsReason ?? NSNull()
@@ -622,11 +648,12 @@ SWIFT_HEADER = r'''
 @interface DCMTransferSyntax : NSObject { @public NSString *uid; }
 @property(readonly) NSString *transferSyntax;
 @end
-@interface DCMPixelDataAttribute : DCMAttribute { @public NSArray *frames; DCMTransferSyntax *syntax; }
+@interface DCMPixelDataAttribute : DCMAttribute { @public NSArray *frames, *shortIndices; DCMTransferSyntax *syntax; }
 // As DCMPixelDataAttribute.h declares it.
 - (NSMutableData*) decodeFrameAtIndex:(int) index;
 @property(readonly) DCMTransferSyntax *transferSyntax;
 - (NSArray*) harnessFrames;
+- (NSArray*) harnessShortIndices;
 @end
 @interface DCMObject : NSObject { @public NSMutableDictionary *attributes; }
 - (id) attributeValueWithName:(NSString*) name;
@@ -648,7 +675,8 @@ def compile_swift_class(work, name, module_folder):
     stand_ins = PROGRAM[PROGRAM.index('@interface DCMAttribute : NSObject'):PROGRAM.index('@interface HorosH264StreamDecoder')]
     stand_ins = stand_ins.replace('- (NSData*) decodeFrameAtIndex:(int) index {', '- (NSMutableData*) decodeFrameAtIndex:(int) index {')
     stand_ins = stand_ins.replace('- (DCMTransferSyntax*) transferSyntax { return syntax; }',
-                                  '- (DCMTransferSyntax*) transferSyntax { return syntax; }\n- (NSArray*) harnessFrames { return frames; }')
+                                  '- (DCMTransferSyntax*) transferSyntax { return syntax; }\n- (NSArray*) harnessFrames { return frames; }\n'
+                                  '- (NSArray*) harnessShortIndices { return shortIndices; }')
     objc = ('#import "Harness.h"\n#import "IsiXImaging-Swift.h"\n' + stand_ins
             .replace('@interface DCMAttribute : NSObject { @public NSArray *values; }\n- (id) value;\n- (NSArray*) values;\n@end\n', '')
             + parts['CATEGORY']
@@ -680,6 +708,7 @@ def compile_swift_class(work, name, module_folder):
     binary = work / name
     built = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-Onone', *isix_modules.module_flags('IsiXImaging', module_folder),
                             *isix_modules.module_flags('IsiXPreferences', module_folder),
+                            *isix_modules.module_flags('IsiXDICOMFile', module_folder),
                             '-import-objc-header', str(work / 'Harness.h'), str(work / (name + '.swift')), str(obj),
                             '-framework', 'Cocoa', '-framework', 'Accelerate', '-o', str(binary)], capture_output=True, text=True)
     if built.returncode != 0:

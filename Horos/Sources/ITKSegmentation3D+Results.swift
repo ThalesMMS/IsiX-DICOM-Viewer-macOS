@@ -50,11 +50,14 @@ extension ITKSegmentation3D {
 
     /// Sets the region's voxels of `destViewer`'s series to `inValue`
     /// (`setIn`) or to those of `srcViewer`'s, in every slice when the whole
-    /// volume grew (`slice` -1), else in `slice`.
+    /// volume grew (`slice` -1), else in `slice`. A series of as many time
+    /// points gets them in the one `srcViewer` shows, whichever it shows
+    /// itself; another one in the one it shows.
     @MainActor
     func fillSeries(of destViewer: ViewerController, from srcViewer: ViewerController, mask: IsiXITKMask, slice: Int,
                     setIn: Bool, inValue: Float) {
-        let destination: NSArray = destViewer.pixList() ?? NSMutableArray()
+        let sameMovies = destViewer.maxMovieIndex() == srcViewer.maxMovieIndex()
+        let destination: NSArray = (sameMovies ? destViewer.pixList(Int(srcViewer.curMovieIndex())) : destViewer.pixList()) ?? NSMutableArray()
         let source: NSArray = srcViewer.pixList() ?? NSMutableArray()
         let plane = mask.width * mask.height, maskWidth = mask.width, inside = RegionGrowingResult.inside
         for i in RegionGrowingResult.slices(slice: slice, sliceCount: destination.count) {
@@ -79,34 +82,46 @@ extension ITKSegmentation3D {
                 }
                 y += 1
             }
+            curPix.pixelsWereEdited()
         }
     }
 
     /// Adds the region to `srcViewer` as brush ROIs named `name`: one in each
     /// slice that holds part of it when the whole volume grew (`slice` -1),
     /// else one in `slice`; the preview ROI is coloured and commented, the
-    /// others merged with the brush ROIs there when `merge`.
+    /// others merged with the brush ROIs there when `merge`. The locked brush
+    /// ROIs the merge left out.
     @MainActor
-    func addBrushROIs(to srcViewer: ViewerController, mask: IsiXITKMask, slice: Int, name: String, merge: Bool) {
+    func addBrushROIs(to srcViewer: ViewerController, mask: IsiXITKMask, slice: Int, name: String, merge: Bool) -> Set<ObjectIdentifier> {
+        var locked: Set<ObjectIdentifier> = []
         let previewName = Self.previewName
         let isPreview = RegionGrowingResult.isPreview(name: name, previewName: previewName)
         let pixList: NSArray = srcViewer.pixList() ?? NSMutableArray()
         let roiList: NSArray = srcViewer.roiList() ?? NSMutableArray()
         let curDCM = srcViewer.imageView()?.curDCM
-        let spacingX = Float(curDCM?.pixelSpacingX ?? 0), spacingY = Float(curDCM?.pixelSpacingY ?? 0)
+        // Made for the image whose list it goes in, which places it when it is
+        // pasted or read from a file: another one than the viewer shows.
+        func brush(_ texture: UnsafeMutablePointer<UInt8>, width: Int32, height: Int32, on pix: DCMPix) -> ROI {
+            let roi: ROI = ROI(texture: texture, textWidth: width, textHeight: height, textName: name, positionX: 0, positionY: 0,
+                               spacingX: Float(pix.pixelSpacingX), spacingY: Float(pix.pixelSpacingY),
+                               imageOrigin: DCMPix.originCorrected(accordingToOrientation: pix))
+            // Measured on its image before that image is shown.
+            roi.pix = pix
+            return roi
+        }
         var buffer = mask.bytes
+        // Each plane of the mask has its size: that of the image, or of every image of the volume.
+        let width = Int32(truncatingIfNeeded: mask.width), height = Int32(truncatingIfNeeded: mask.height)
 
         if slice == -1 {
             for i in 0 ..< pixList.count {
                 guard let pix = pixList[i] as? DCMPix else { continue }
-                let width = Int32(truncatingIfNeeded: pix.pwidth), height = Int32(truncatingIfNeeded: pix.pheight)
 
                 if memchr(buffer, 255, Int(width &* height)) != nil {
-                    let theNewROI: ROI = ROI(texture: buffer, textWidth: width, textHeight: height, textName: name,
-                                             positionX: 0, positionY: 0, spacingX: spacingX, spacingY: spacingY,
-                                             imageOrigin: DCMPix.originCorrected(accordingToOrientation: curDCM))
+                    let theNewROI = brush(buffer, width: width, height: height, on: pix)
 
                     (roiList[i] as? NSMutableArray)?.add(theNewROI)
+                    preview?.record(theNewROI)
 
                     NotificationCenter.default.post(name: .OsirixAddROI, object: self,
                                                     userInfo: ["ROI": theNewROI, "sliceNumber": NSNumber(value: Int32(truncatingIfNeeded: i))])
@@ -122,7 +137,7 @@ extension ITKSegmentation3D {
                     theNewROI.sliceThickness = curDCM?.sliceThickness ?? 0
                 }
 
-                buffer += Int(height &* width)
+                buffer += mask.width * mask.height
             }
 
             // A preview must never absorb the user's existing brush ROIs:
@@ -133,7 +148,7 @@ extension ITKSegmentation3D {
                 let currentImageIndex = srcViewer.imageView()?.curImage ?? 0
 
                 for case let rois as NSMutableArray in roiList {
-                    srcViewer.mergeBrushROI(self, rois: rois as? [Any], roiList: rois)
+                    locked.formUnion(ViewerBrushROIs.mergeUnlocked(rois as? [Any] ?? [], of: rois, in: srcViewer))
                 }
 
                 srcViewer.imageView()?.setIndex(currentImageIndex)
@@ -142,15 +157,13 @@ extension ITKSegmentation3D {
             }
         } else {
             // The result of the segmentation only holds one slice.
-            guard let first = pixList.firstObject as? DCMPix else { return }
-            let width = Int32(truncatingIfNeeded: first.pwidth), height = Int32(truncatingIfNeeded: first.pheight)
+            guard let pix = pixList[slice] as? DCMPix else { return locked }
 
-            let theNewROI: ROI = ROI(texture: buffer, textWidth: width, textHeight: height, textName: name,
-                                     positionX: 0, positionY: 0, spacingX: spacingX, spacingY: spacingY,
-                                     imageOrigin: DCMPix.originCorrected(accordingToOrientation: curDCM))
+            let theNewROI = brush(buffer, width: width, height: height, on: pix)
             _ = theNewROI.reduceTextureIfPossible()
             theNewROI.sliceThickness = curDCM?.sliceThickness ?? 0
             (roiList[slice] as? NSMutableArray)?.add(theNewROI)
+            preview?.record(theNewROI)
             srcViewer.imageView()?.roiSet()
 
             NotificationCenter.default.post(name: .OsirixAddROI, object: self,
@@ -161,12 +174,14 @@ extension ITKSegmentation3D {
                 Self.markAsPreview(theNewROI, comment: NSLocalizedString("2D region growing preview (this image only)", comment: ""))
             } else if RegionGrowingResult.mergesSlice(name: name, previewName: previewName, merge: merge) {
                 srcViewer.imageView()?.selectAll(self)
-                srcViewer.mergeBrushROI(self)
+                // The segmentation recorded the state its result is undone to.
+                locked = ViewerBrushROIs.mergeSelected(in: srcViewer, recordsUndo: false)
             }
 
             theNewROI.roImode = Int(ROI_selected)
             NotificationCenter.default.post(name: .OsirixROISelected, object: theNewROI, userInfo: nil)
         }
+        return locked
     }
 
     /// Adds the region's outline to `srcViewer` as closed polygons named
@@ -182,16 +197,11 @@ extension ITKSegmentation3D {
         var image = [UInt8](repeating: 0, count: plane)
 
         for i in RegionGrowingResult.slices(slice: slice, sliceCount: pixList.count) {
-            guard let curPix = pixList[i] as? DCMPix else { continue }
-            let width = Int32(truncatingIfNeeded: curPix.pwidth), height = Int32(truncatingIfNeeded: curPix.pheight)
-
             var contour: IsiXVTKContour? = nil
             image.withUnsafeMutableBufferPointer { slice in
                 guard let base = slice.baseAddress else { return }
                 base.update(from: buffer, count: plane)
-                if curPix.pwidth * curPix.pheight <= plane {
-                    ContourTracing.clearBorder(base, width: curPix.pwidth, height: curPix.pheight)
-                }
+                ContourTracing.clearBorder(base, width: mask.width, height: mask.height)
                 do {
                     contour = try IsiXVTKContour.trace(base, width: mask.width, height: mask.height, tracer: .contourFilter,
                                                        largestRegion: true)
@@ -217,15 +227,19 @@ extension ITKSegmentation3D {
                 }
 
                 let roiSeriesList: NSArray = srcViewer.roiList() ?? NSMutableArray()
-                let roiImageList = roiSeriesList[slice == -1 ? i : (srcViewer.imageView()?.curImage ?? 0)] as? NSMutableArray
+                let image = slice == -1 ? i : (srcViewer.imageView()?.curImage ?? 0)
+                let roiImageList = roiSeriesList[image] as? NSMutableArray
 
                 newROI.name = name
+                // Made for the image shown.
+                if let pix = pixList[image] as? DCMPix { newROI.takePixels(of: pix) }
                 roiImageList?.add(newROI)
+                preview?.record(newROI)
                 srcViewer.imageView()?.roiSet()
                 srcViewer.needsDisplayUpdate()
             }
 
-            buffer += Int(height &* width)
+            buffer += plane
         }
     }
 

@@ -53,9 +53,15 @@ public final class RetrieveListenerRequirement: NSObject {
     /// that could have.
     @objc(listenerRequiredForEveryRetrieveMode:)
     public static func listenerRequired(forEveryRetrieveMode modes: [NSNumber]) -> Bool {
+        listenerRequired(forEveryRetrieveMode: modes, moveDestination: nil)
+    }
+
+    /// The same for a batch sent to `moveDestination`, nil or empty when that
+    /// is this computer: another node receives it on a listener of its own.
+    static func listenerRequired(forEveryRetrieveMode modes: [NSNumber], moveDestination: String?) -> Bool {
         guard !modes.isEmpty else { return false }
         return modes.allSatisfy {
-            listenerRequired(forRetrieveMode: $0.intValue, moveDestination: nil)
+            listenerRequired(forRetrieveMode: $0.intValue, moveDestination: moveDestination)
         }
     }
 

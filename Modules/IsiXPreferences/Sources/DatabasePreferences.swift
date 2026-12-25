@@ -156,6 +156,9 @@ public enum DatabasePreferences {
     /// The name of the report plugin the Database pane chose, which writes the new reports when
     /// `reportsMode` is 3 and gives the date of the study list's report column.
     public static let reportsPlugin = PreferenceKey<String?>("REPORTSPLUGIN")
+    /// The copies of reports of a shared database made while the application was
+    /// quitting, by their paths: the next launch tells the user of them.
+    public static let recoveredReportsToTell = PreferenceKey<[String]?>("RecoveredReportsToTell")
     /// Selecting an album, or showing another database, also clears the search field and the time
     /// interval; selecting "Database" keeps them.
     public static let clearsSearchWhenSelectingAlbum = PreferenceKey<Bool>("clearSearchAndTimeIntervalWhenSelectingAlbum")
@@ -179,6 +182,13 @@ public enum DatabasePreferences {
     public static let usePatientBirthDateForUID = PreferenceKey<Bool>("UsePatientBirthDateForUID", registered: "1")
     public static let usePatientIDForUID = PreferenceKey<Bool>("UsePatientIDForUID", registered: "1")
     public static let usePatientNameForUID = PreferenceKey<Bool>("UsePatientNameForUID", registered: "1")
+    /// The fields the identifier of a patient is made of.
+    static let patientUIDFields = [usePatientBirthDateForUID, usePatientIDForUID, usePatientNameForUID]
+    /// The rule those fields give, as a database keeps in its metadata the
+    /// one the identifiers of its studies were made with (patientUIDVersion).
+    public static func patientUIDVersion(in preferences: any PreferenceStore) -> String {
+        "2.0 - " + patientUIDFields.map { preferences[$0] ? "1" : "0" }.joined(separator: " - ")
+    }
     public static let useSeriesDescription = PreferenceKey<Bool>("useSeriesDescription", registered: "0")
     public static let useSoundexForName = PreferenceKey<Bool>("useSoundexForName", registered: "0")
     public static let validateFilesBeforeImporting = PreferenceKey<Bool>("validateFilesBeforeImporting", registered: "0")

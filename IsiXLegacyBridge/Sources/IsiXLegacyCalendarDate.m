@@ -62,6 +62,12 @@ static NSString *IsiXLegacyPattern(NSString *format)
         if (character == '%' && index + 1 < format.length) {
             NSString *specifier = [format substringWithRange: NSMakeRange(++index, 1)];
             NSString *field = fields[specifier];
+            // Next to another field ("%Y%m%d") the year has its four digits: a
+            // single y takes any number of them and leaves none for the others.
+            // Between separators y stays, which reads the year 65 as 1965.
+            BOOL touchesField = (pattern.length > 0 && literal.length == 0)
+                || (index + 1 < format.length && [format characterAtIndex: index + 1] == '%');
+            if ([specifier isEqualToString: @"Y"] && touchesField) field = @"yyyy";
             if (field) {
                 flush();
                 [pattern appendString: field];

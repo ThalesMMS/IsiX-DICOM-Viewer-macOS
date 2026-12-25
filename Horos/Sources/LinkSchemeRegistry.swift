@@ -28,20 +28,26 @@ struct LinkSchemeRegistry {
     let preferences: any PreferenceStore
 
     /// The application that is running.
-    static var running: Application {
+    nonisolated static var running: Application {
         Application(identifier: Bundle.main.bundleIdentifier, path: HorosSchemeURL.runningBundlePath())
     }
 
     /// The application the system opens `scheme` with; nil when it has none.
-    static func handler(of scheme: String) -> Application? {
+    ///
+    /// Its bundle is not opened where the place of the application that is
+    /// running is known: the two places then tell whether they are the same,
+    /// and the system may ask the user before it lets a bundle of another
+    /// volume be read, which holds the thread that reads it. The identifier
+    /// is read only for a copy that does not know where it is.
+    nonisolated static func handler(of scheme: String) -> Application? {
         guard let url = URL(string: "\(scheme)://example"),
               let application = NSWorkspace.shared.urlForApplication(toOpen: url) else { return nil }
-        return Application(identifier: Bundle(url: application)?.bundleIdentifier,
-                           path: application.resolvingSymlinksInPath().path)
+        let identifier = running.path == nil ? Bundle(url: application)?.bundleIdentifier : nil
+        return Application(identifier: identifier, path: application.resolvingSymlinksInPath().path)
     }
 
     /// The declared schemes, each with the application that opens it now.
-    static func handlers() -> [(scheme: String, handler: Application?)] {
+    nonisolated static func handlers() -> [(scheme: String, handler: Application?)] {
         LinkSchemeHandlers.declared.map { (scheme: $0, handler: handler(of: $0)) }
     }
 
@@ -49,14 +55,22 @@ struct LinkSchemeRegistry {
         LinkSchemeHandlers.isRunningApplication(application, running: running)
     }
 
-    /// An application as the user is told of it: the name the Finder shows
-    /// and where it is, since two copies can have one name.
-    static func describe(_ application: Application?) -> String {
+    /// An application as the user is told of it, without reading its bundle:
+    /// by its file name, or by `displayName` where it was read already.
+    static func describe(_ application: Application?, displayName: String? = nil) -> String {
         guard let application else {
             return NSLocalizedString("no application", comment: "Link schemes: in place of the name of the application that opens a scheme, when none does")
         }
-        guard let path = application.path else { return application.identifier ?? "?" }
-        return "\(FileManager.default.displayName(atPath: path)) (\(path))"
+        return application.description(displayName: displayName)
+    }
+
+    /// The name the Finder shows for the application at `path`, read on a
+    /// thread of its own: it is in the bundle, and the answer takes as long as
+    /// the volume, or the user the system asks about it, takes.
+    static func displayName(ofApplicationAt path: String) async -> String {
+        await ActivityThread.runUnlisted(name: "Name of the application that opens the links") {
+            FileManager.default.displayName(atPath: path)
+        }
     }
 
     // MARK: - The application that had a scheme before
@@ -150,9 +164,9 @@ struct LinkSchemeRegistry {
         }
     }
 
-    /// An application in a line of the log: its identifier and its path.
+    /// An application in a line of the log: its path, after its identifier when it was read.
     private static func logged(_ application: Application?) -> String {
         guard let application else { return "no application" }
-        return "\(application.identifier ?? "?") at \(application.path ?? "?")"
+        return [application.identifier, application.path].compactMap { $0 }.joined(separator: " at ")
     }
 }

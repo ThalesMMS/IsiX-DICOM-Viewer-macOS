@@ -11,9 +11,9 @@ same synthetic inputs and compares what they produce:
 * +compressionForModality:quality:resolution: for modalities (SR, a missing
   one, substrings, none matching) against Compression preferences with and
   without "same as default", low-resolution rows and missing values;
-* the raw data import: the layout of every pixel type, whether the file holds
-  the slices, and the bytes of each slice (big endian swapped) of a synthetic
-  file;
+* the raw data import: the layout of every pixel type (those of 8 bits are
+  unsigned since, see below), whether the file holds the slices, and the bytes
+  of each slice (big endian swapped) of a synthetic file;
 * the delete queue: the files it deletes, the folders it collects, and which
   of them it removes afterwards, in a synthetic tree of old, new, hidden-only,
   ROIs and nested folders;
@@ -24,6 +24,7 @@ same synthetic inputs and compares what they produce:
 import argparse
 import difflib
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -363,6 +364,21 @@ with tempfile.TemporaryDirectory(prefix='horos-browser-files-') as tmp:
     if objc.returncode or swift.returncode:
         sys.exit('FAIL: a driver failed:\n' + objc.stderr[-1500:] + swift.stderr[-1500:])
     a, b = objc.stdout.splitlines(), swift.stdout.splitlines()
+    # Swift deliberately keeps folders with hidden entries. Require exactly
+    # these additions to the legacy results, preserving every other comparison.
+    for tree, hidden in [('flat', 'b/.DS_Store'), ('kinds', 'hidden/.hidden')]:
+        prefix = f'delete {tree} left: '
+        index = next(i for i, line in enumerate(a) if line.startswith(prefix))
+        a[index] = prefix + ' '.join(sorted(a[index][len(prefix):].split() + [hidden.split('/')[0], hidden]))
+    # The Objective-C declared raw samples of 8 bits, RGB and grayscale, as
+    # signed, and the loader ignored it. It now follows the declaration, so
+    # those above 127 would show as negative: Swift declares them unsigned.
+    # Exactly those lines differ.
+    unsigned = [i for i, line in enumerate(a) if re.match(r'raw [01] \S+: spp ', line)]
+    if not unsigned or any(' signed 1 ' not in a[i] for i in unsigned):
+        failures.append('the reference no longer declares raw data of 8 bits as signed')
+    for i in unsigned:
+        a[i] = a[i].replace(' signed 1 ', ' signed 0 ')
     if args.dump:
         args.dump.mkdir(parents=True, exist_ok=True)
         (args.dump / 'reference.txt').write_text(objc.stdout)

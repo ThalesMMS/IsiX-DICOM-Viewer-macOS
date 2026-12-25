@@ -2,8 +2,10 @@
 """The sheet of the rebuild says that a complete rebuild undoes series split by hand.
 
 A split series (`RP-` at the end of its identifier) exists only in the index, and
-a complete rebuild groups the images by the series in their files: nothing is lost,
-but the split goes. The sheet says so, under its two choices, in every language.
+a complete rebuild groups the images by the series in their files: the split goes.
+So do the linked files it cannot read, whose place only the index holds. The sheet
+says so, under its two choices, in every language, and does not promise that nothing
+is lost.
 
 The sheet comes from MainMenu.xib of each language, with no room for a line whose
 length depends on the language, so the line is added when the sheet is first shown,
@@ -73,6 +75,8 @@ if helper is None or called is None:
 key = json.loads('"%s"' % called.group(1))
 if 'by hand' not in key or 'complete rebuild' not in key.lower():
     failures.append('the text does not say that a complete rebuild undoes what was done by hand: %r' % key)
+if 'Linked files that cannot be read' not in key or 'lost' in key:
+    failures.append('the text does not say that linked files may leave the list: %r' % key)
 
 # -ReBuildDatabaseSheet: forwards to DatabaseMaintenance.showRebuildSheet(), in the same file.
 sheet_method = re.search(r'    func showRebuildSheet\(.*?^    }\n', source, re.S | re.M)

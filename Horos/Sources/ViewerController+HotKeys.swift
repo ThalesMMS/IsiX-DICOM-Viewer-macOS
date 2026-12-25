@@ -73,7 +73,7 @@ private let hotKeyToolCrossTable: [Int32] = [
     -1,                                        // tLayerROI      24
     Int32(SelectorHotKeyAction.rawValue),      // tROISelector   25
     -1,                                        // tAxis          26
-    -1,                                        // tDynAngle      27
+    Int32(CobbAngleHotKeyAction.rawValue),     // tDynAngle      27
     -1,                                        // tCurvedROI     28
     -1,                                        // tTAGT          29
     -1,                                        // tStructureBrush 30

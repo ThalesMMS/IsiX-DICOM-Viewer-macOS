@@ -50,16 +50,30 @@ the cross), not the next one; the orthogonal MPR moves the cross of the view it
 reslices from, as the PET-CT does, so the current position reads it back; typing
 in a field of the sheet recounts "%d images".
 
+The frame is the one on screen: each image in the window, the opacity table and
+the colours its view draws it with, and the PET over the CT with the alpha of
+its own level. A mean at one opacity darkened the CT to half where the PET had
+no uptake, in the colours of the preferences. The layers the window takes from
+its view and the frame made of them are compared here with the planar
+renderer, given the same snapshot: the six modes of the fusion at three
+factors, two colour tables for each image, an opacity table and an inverted
+window, within one level. The images of the CT and of the PET are written in
+the format chosen in the sheet, which offers the stored values with a view of
+their rows as the key one; the series took them whatever the sheet said.
+
 The bounds of the sheet and the count come from one -exportSeriesLength,
 and without a key view of the window the count is 0
 (tests/test-orthogonal-export-sheet.py checks the rest of the sheet).
 """
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import isix_modules
+import process_graph_stand_in
 import sources
 
 root = Path(__file__).resolve().parents[1]
@@ -75,7 +89,7 @@ if not export_body:
 else:
     for wanted, why in (
         ('OrthogonalFusionSliceExport.slice(', 'fusion series still goes through the OpenGL front buffer'),
-        ('slice(fromPrimary:', 'nothing builds a fused frame from the two layers in memory'),
+        ('HorosFusionLayersShown(in: curView)', 'nothing builds a fused frame from the two layers in memory'),
         ('curView?.blending != nil', 'the fusion path does not look at the PET overlay'),
         ('pixelRGB', 'the fused RGB is never given to the DICOM writer'),
         ('setPosition(', 'Image Position (Patient) is not taken from the fused slice'),
@@ -97,11 +111,13 @@ if series_at < 0:
     failures.append('the PET/CT series export action is gone')
 else:
     series = source[series_at:source.find('func exportDICOMFile(', series_at)]
-    if 'exportDICOMFileInt(false' not in series:
-        failures.append('series export still forces screen capture of every frame')
+    formats = re.findall(r'exportDICOMFileInt\((\w+)', series)
+    if len(formats) != 12 or set(formats) != {'screenCapture'} \
+            or 'let screenCapture = (dcmFormat?.selectedCell()?.tag ?? 1) != 0' not in series:
+        failures.append('the images are not all written in the format of the sheet: %s' % formats)
 
 # The defects the Swift translation kept.
-if 'if let primary = primary' not in export_body:
+if 'if let shown = HorosFusionLayersShown(in: curView) {' not in export_body:
     failures.append('the fused frame is built without a primary layer (a view with no pixels)')
 
 
@@ -112,6 +128,15 @@ def method(text, signature, end_marker='\n    }\n'):
         return ''
     return text[start:text.find(end_marker, start) + len(end_marker)]
 
+
+# The stored values are offered as the sheet opens, and not with the fused row as the key one or all the views side by side.
+offer = method(source, 'private func offerStoredFormat()')
+if '!self.preferenceStore[ReconstructionPreferences.exportIncludesAllViews] && !(PETCTController?.containsView(self.keyView()) ?? false)' not in offer \
+        or 'dcmFormat?.cell(withTag: 0)?.isEnabled = offered' not in offer or 'if !offered { dcmFormat?.selectCell(withTag: 1) }' not in offer:
+    failures.append('the sheet offers the stored values where there are none, or not where there are')
+for signature in ('public dynamic func exportDICOMFile(', 'public override dynamic func observeValue('):
+    if 'self.offerStoredFormat()' not in method(source, signature):
+        failures.append('the formats the sheet offers are not set by %s' % signature.split('func ')[1])
 
 mpr_source = sources.source_text('OrthogonalMPRViewer')
 controller_source = sources.source_text('OrthogonalMPRPETCTController')
@@ -254,23 +279,33 @@ jpeg = method(mpr_source, 'private dynamic func exportJPEG(')
 if not jpeg or 'let all' in jpeg or 'if all' in jpeg:
     failures.append('OrthogonalMPRViewer: -exportJPEG: keeps its dead "all" branch')
 
-# The PET-CT JPEG series of the y view walks the columns (pwidth).
+# The PET-CT window exports to JPEG the image shown or all of them. The images of the y view are the columns (pwidth)
+# of the slices; the cross goes back to where it was; the file OPENVIEWER opens is the first one written.
 petct_jpeg = method(source, 'private dynamic func exportJPEG(')
-at = petct_jpeg.find('yReslicedView()) {')
-branch = petct_jpeg[at:petct_jpeg.find('}', at + len('yReslicedView()) {'))] if at >= 0 else ''
-if 'max = view?.curDCM?.pwidth' not in branch or 'pheight' in branch:
+columns = petct_jpeg[petct_jpeg.find('} else {'):petct_jpeg.find('walksColumns = true')]
+if 'count = walked?.curDCM?.pwidth' not in columns or 'pheight' in columns:
     failures.append('OrthogonalMPRPETCTViewer: the JPEG series of the y view walks the height of the slices')
-if 'let all' in petct_jpeg or 'if all' in petct_jpeg:
-    failures.append('OrthogonalMPRPETCTViewer: -exportJPEG: keeps its dead single-image branch')
+if 'let oldX = view.crossPositionX(), oldY = view.crossPositionY()' not in petct_jpeg \
+        or 'view.setCrossPosition(oldX, oldY)' not in petct_jpeg[petct_jpeg.find('restore: {'):]:
+    failures.append('OrthogonalMPRPETCTViewer: the JPEG export does not put the cross back where it was')
+if 'if let firstImage = export.run(), self.preferenceStore[ReconstructionPreferences.opensViewer]' not in petct_jpeg \
+        or 'NSWorkspace.shared.open(firstImage)' not in petct_jpeg:
+    failures.append('OrthogonalMPRPETCTViewer: the JPEG series opens another file than the first one written')
 
-# OPENVIEWER opens the first image the PET-CT JPEG series wrote.
-opened = petct_jpeg[petct_jpeg.find('preferenceStore[ReconstructionPreferences.opensViewer] {'):]
-if 'if let url = panel.url {' in opened or 'if let url = firstImage {' not in opened \
-        or 'NSWorkspace.shared.open(url)' not in opened:
-    failures.append('OrthogonalMPRPETCTViewer: the JPEG series opens the name of the panel, which it never writes')
-written = petct_jpeg[petct_jpeg.find('String(format: "%d.jpg"'):petct_jpeg.find('i += 1', petct_jpeg.find('String(format: "%d.jpg"'))]
-if 'write(to: url, atomically: true) ?? false, firstImage == nil' not in written or 'firstImage = url' not in written:
-    failures.append('OrthogonalMPRPETCTViewer: the image OPENVIEWER opens is not the first one written')
+# The files: those that exist are looked for before the first is written, and replaced only when the user says so; the
+# progress window can stop the export; the failures are told once, after the last image.
+jpeg_files = (root / 'Horos/Sources/SeriesJPEGExport.swift').read_text()
+asked = method((root / 'Horos/Sources/ExportFolderQuestion.swift').read_text(), 'static func ask(')
+walked = method(jpeg_files, 'private func exportAllImages(')
+if 'files.existing()' not in asked or 'case .alertSecondButtonReturn: return (files, true)' not in asked \
+        or 'return (files, false)' not in asked or 'canChooseDirectories = true' not in asked:
+    failures.append('ExportFolderQuestion: the images already in the folder are not asked about')
+order = [walked.find(step) for step in ('ExportFolderQuestion.ask(', 'splash?.setCancel(true)', 'show(index)', 'files.write(data, number: index + 1, replacing: replacing)',
+                                        'splash?.pollCancellation()', 'restore()', 'splash?.close()', 'if failures > 0 {')]
+if -1 in order or order != sorted(order):
+    failures.append('SeriesJPEGExport: the images are not asked about, walked, restored and told of in this order: %s' % order)
+if walked.count('tell(') != 1:
+    failures.append('SeriesJPEGExport: the failures are not told once')
 
 # Cancelling the three-modality series stops all three.
 petct_series = source[source.find('func endExportDICOMFileSettings('):source.find('func exportDICOMFile(', source.find('func endExportDICOMFileSettings('))]
@@ -477,7 +512,9 @@ let ct00 = OrthogonalFusionSliceExport.windowedByte(value: Double(ctValue(x: 0, 
                                                      windowCenter: 100, windowWidth: 200)
 let pt00 = OrthogonalFusionSliceExport.windowedByte(value: Double(ptValue(x: 0, y: 0, z: 0)),
                                                      windowCenter: 600, windowWidth: 400)
-let mixed = Int((Double(ct00) + Double(pt00)) / 2)
+/// The linear ramp of the fusion at 0: the PET hides as much of the CT as its level.
+func blend(_ ct: UInt8, _ pet: UInt8) -> Int { Int(((Double(pet) * Double(pet) + Double(ct) * (255 - Double(pet))) / 255).rounded()) }
+let mixed = blend(ct00, pt00)
 let firstRGB = [UInt8](first.pixelRGB)
 precondition(abs(Int(firstRGB[0]) - mixed) <= 1, "linear fusion R \(firstRGB[0]) against \(mixed)")
 precondition(firstRGB[0] == firstRGB[1] && firstRGB[1] == firstRGB[2], "identity LUT keeps gray")
@@ -491,11 +528,8 @@ let shifted = OrthogonalFusionSliceExport.slice(
                      windowCenter: 600, windowWidth: 400, samples: plane(width: 32, height: 32, z: 0, pet: true)),
     lut: lut, blendingFactor: 0, instanceNumber: 1)!
 let shiftedRGB = [UInt8](shifted.pixelRGB)
-let emptyMix = Int(Double(ct00) / 2)
-precondition(abs(Int(shiftedRGB[0]) - emptyMix) <= 1, "unaligned left edge mixes empty PET, got \(shiftedRGB[0])")
-let alignedMix = Int((Double(OrthogonalFusionSliceExport.windowedByte(value: Double(ctValue(x: 4, y: 0, z: 0)),
-                                                                     windowCenter: 100, windowWidth: 200))
-                       + Double(pt00)) / 2)
+precondition(shiftedRGB[0] == ct00, "the CT with no PET over it is \(shiftedRGB[0]), not \(ct00)")
+let alignedMix = blend(OrthogonalFusionSliceExport.windowedByte(value: Double(ctValue(x: 4, y: 0, z: 0)), windowCenter: 100, windowWidth: 200), pt00)
 precondition(abs(Int(shiftedRGB[4 * 3]) - alignedMix) <= 1,
              "shifted PET at column 4: \(shiftedRGB[4 * 3]) against \(alignedMix)")
 precondition(shifted.digest != first.digest, "a spatial shift must change the fused pixels")
@@ -518,6 +552,93 @@ precondition(resampled.digest != first.digest)
 print("PASS: fused PET/CT frames have distinct SHA-256 pixels and Image Position per slice, with PET sampled in patient space")
 '''
 
+SHOWN = r'''
+final class DCMPix {
+    let pwidth: Int, pheight: Int
+    var originX = -40.0, originY = 12.0, originZ = 90.0, pixelSpacingX = 0.9, pixelSpacingY = 0.9, sliceLocation = 90.0, sliceThickness = 3.0
+    init(_ width: Int, _ height: Int) { pwidth = width; pheight = height }
+    func orientation(_ o: UnsafeMutablePointer<Float>!) { for (i, value) in [Float(1), 0, 0, 0, 1, 0, 0, 0, 1].enumerated() { o[i] = value } }
+}
+/// A view by what it draws: the dictionary its snapshot is.
+final class DCMView {
+    var curDCM: DCMPix? = nil, blending: DCMView? = nil, drawn = NSDictionary()
+    func horosPlanarSnapshot() -> NSDictionary { drawn }
+}
+
+@main @MainActor struct Shown {
+    static let width = 64, height = 48
+    static func floats(_ values: [Float]) -> Data { values.withUnsafeBufferPointer { Data(buffer: $0) } }
+
+    /// What a view draws of its image, pixel over pixel of the picture.
+    static func snapshot(_ samples: [Float], level: Double, window: Double, colours: [[UInt8]], alpha: [UInt8]?) -> NSMutableDictionary {
+        let clut = PlanarPresentation.scalarTable(red: colours[0], green: colours[1], blue: colours[2], alpha: alpha, redFactor: 1, greenFactor: 1, blueFactor: 1)
+        return ["width": width, "height": height, "pixels": floats(samples), "clut": Data(clut), "frameIdentity": "image", "level": level, "widthWindow": window,
+                "isColor": false, "screenToPixel": [0.0, 0.0, Double(width), 0.0, 0.0, Double(height)], "viewSize": [width, height], "softwareScale": 1]
+    }
+
+    static func main() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { print("skipped: no Metal device"); exit(2) }
+        let renderer = try PlanarMetalRenderer(device: device)
+        let count = width * height
+        // Every level of one over many of the other, inside its bin of the window.
+        let ct = (0..<count).map { i in 300 - 700 + 1400 * (Float((i * 7 + i / 64 * 13) % 255) + 0.2) / 255 }
+        let pet = (0..<count).map { i in i % 11 == 0 ? Float(0) : 8 * (Float((i * 5 + i / 64) % 255) + 0.8) / 255 }
+        let grey = (0..<256).map { UInt8($0) }
+        let hot = [grey.map { UInt8(min(255, Int($0) * 3)) }, grey.map { UInt8(max(0, Int($0) - 100)) }, grey.map { UInt8(Int($0) * 7 % 256) }]
+        let cold = [grey.map { 255 - $0 }, grey.map { $0 / 2 }, grey]
+        let curve = floats((0..<4096).map { sqrt(Float($0) / 4095) })
+
+        let host = DCMView(), fused = DCMView()
+        host.curDCM = DCMPix(width, height); fused.curDCM = DCMPix(width, height); host.blending = fused
+        var frames: Set<[UInt8]> = [], largest = 0
+        func compare(_ what: String, _ change: (NSMutableDictionary, NSMutableDictionary) -> Void = { _, _ in }, mode: Int = 0, factor: Float = 0,
+                     under: [[UInt8]], over: [[UInt8]]) throws -> [UInt8] {
+            let layer = snapshot(pet, level: 4, window: 8, colours: over, alpha: ViewTransform.alphaTable(mode: mode, alpha: factor))
+            let drawn = snapshot(ct, level: 300, window: 1400, colours: under, alpha: nil)
+            change(drawn, layer)
+            drawn["fusion"] = layer
+            host.drawn = drawn
+            guard let shown = HorosFusionLayersShown(in: host), let frame = OrthogonalFusionSliceExport.slice(showing: shown.image, under: shown.fused) else {
+                print("FAIL: \(what): no frame"); exit(1)
+            }
+            try renderer.update(try PlanarFrame(drawn))
+            let picture = [UInt8](try renderer.renderBGRA(width: width, height: height)), written = [UInt8](frame.pixelRGB)
+            for i in 0..<count {
+                for channel in 0..<3 {
+                    let difference = abs(Int(written[i * 3 + channel]) - Int(picture[i * 4 + 2 - channel]))
+                    largest = max(largest, difference)
+                    if difference > 1 {
+                        print("FAIL: \(what): pixel \(i), channel \(channel): \(written[i * 3 + channel]) in the file, \(picture[i * 4 + 2 - channel]) on screen"); exit(1)
+                    }
+                }
+            }
+            frames.insert(written)
+            return written
+        }
+        for mode in 0..<6 { for factor: Float in [-120, 0, 120] { _ = try compare("mode \(mode), factor \(factor)", mode: mode, factor: factor, under: [grey, grey, grey], over: hot) } }
+        let plain = try compare("no uptake", under: [grey, grey, grey], over: hot)
+        for i in stride(from: 0, to: count, by: 11) {
+            let level = Int(OrthogonalFusionSliceExport.windowedByte(value: Double(ct[i]), windowCenter: 300, windowWidth: 1400))
+            if plain[i * 3 ..< i * 3 + 3].contains(where: { Int($0) != level }) { print("FAIL: a pixel with no uptake is \(plain[i * 3]), not \(level)"); exit(1) }
+        }
+        let made = frames.count
+        _ = try compare("colours of the PET", under: [grey, grey, grey], over: cold)
+        _ = try compare("colours of the CT", under: cold, over: hot)
+        _ = try compare("opacity table", { _, layer in
+            layer["transferFunction"] = curve; layer["transferLevel"] = 4.0; layer["transferWidth"] = 8.0
+        }, under: [grey, grey, grey], over: hot)
+        _ = try compare("inverted", { drawn, layer in drawn["widthWindow"] = -1400.0; layer["widthWindow"] = -8.0 }, under: [grey, grey, grey], over: hot)
+        if made != 18 || frames.count != made + 4 { print("FAIL: \(frames.count) frames, \(made) of them by mode and factor: a colour table, a mode or a factor changes nothing"); exit(1) }
+        fused.drawn = NSDictionary()
+        let colour = snapshot(pet, level: 4, window: 8, colours: hot, alpha: nil)
+        colour["isColor"] = true
+        (host.drawn as! NSMutableDictionary)["fusion"] = colour
+        if HorosFusionLayersShown(in: host) != nil { print("FAIL: a colour image is taken as samples"); exit(1) }
+        print("PASS: \(frames.count) fused frames within \(largest) level of the planar renderer, from the snapshot it draws")
+    }
+}
+'''
+
 with tempfile.TemporaryDirectory(prefix='horos-fusion-export-') as tmp:
     p = Path(tmp)
     (p / 'main.swift').write_text(main)
@@ -527,7 +648,7 @@ with tempfile.TemporaryDirectory(prefix='horos-fusion-export-') as tmp:
         raise SystemExit(1)
     compile = subprocess.run(
         ['xcrun', 'swiftc', '-swift-version', '5',
-         str(swift), str(p / 'main.swift'), '-framework', 'Foundation',
+         str(swift), str(p / 'main.swift'), *isix_modules.module_flags('IsiXImaging', p / 'isix'), '-framework', 'Foundation',
          '-framework', 'CryptoKit', '-o', str(p / 'test')],
         cwd=p, capture_output=True, text=True)
     if compile.returncode != 0:
@@ -537,6 +658,25 @@ with tempfile.TemporaryDirectory(prefix='horos-fusion-export-') as tmp:
     run = subprocess.run([str(p / 'test')], capture_output=True, text=True)
     sys.stdout.write(run.stdout)
     sys.stderr.write(run.stderr)
+    if run.returncode != 0:
+        raise SystemExit(run.returncode)
+
+    # The layers the window takes from its view and their frame, beside the planar renderer given the same snapshot.
+    layers = source[source.find('@MainActor private func HorosFusionLayersShown('):]
+    (p / 'Shown.swift').write_text('import AppKit\nimport IsiXImaging\nimport Metal\n' + layers[:layers.find('\n}\n') + 3] + SHOWN)
+    renderer = ('VolumeAllocation', 'VolumeSession', 'MPRMetalReslicer', 'MetalPerformanceTrace', 'MetalComputePipelineCache',
+                'Metal4ComputeSubmitter', 'PlanarMetalRenderer', 'PlanarMetal4Renderer')
+    compile = subprocess.run(
+        ['xcrun', 'swiftc', '-swift-version', '5', '-parse-as-library', '-suppress-warnings', str(swift), str(p / 'Shown.swift'),
+         *(str(root / f'Horos/Sources/{name}.swift') for name in renderer), *process_graph_stand_in.swift_flags(p / 'isix'),
+         *isix_modules.module_flags('IsiXImaging', p / 'isix'), '-o', str(p / 'shown')], cwd=p, capture_output=True, text=True)
+    if compile.returncode != 0:
+        sys.stderr.write('\n'.join(line for line in compile.stderr.splitlines() if 'error:' in line)[:4000] + '\n')
+        print('FAIL: the layers of the fused view do not compile beside the renderer')
+        raise SystemExit(1)
+    run = subprocess.run([str(p / 'shown')], capture_output=True, text=True, timeout=300)
+    sys.stdout.write(run.stdout)
+    sys.stderr.write(run.stderr[-3000:])
     if run.returncode != 0:
         raise SystemExit(run.returncode)
 

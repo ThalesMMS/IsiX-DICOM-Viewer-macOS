@@ -65,6 +65,10 @@ public struct VolumeResamplingPlan: Sendable, Equatable {
     public let zFactor: Float
     /// NO when the series has no slice interval.
     public let resamplesAlongZ: Bool
+    /// Source slices in one new slice, as the Z pass scales the stack. It is
+    /// not zFactor when that does not divide the slices exactly: the count is
+    /// rounded, and the pass fits all of the source in it.
+    public var sliceStep: Float { Float(Double(sourceCount) / Double(count)) }
 
     /// The plan, or nil when a factor gives a size that is not a count of pixels
     /// (zero, negative or not finite factor).
@@ -120,53 +124,58 @@ public struct VolumeResamplingPlan: Sendable, Equatable {
     }
 }
 
-/// What a resampled slice takes from the series' first two slices: the corner
-/// of the stack and the step between slices along the axis the slices are
-/// stacked on.
+/// Patient-space grid of a regular stack, including any in-plane drift.
 public struct ResampledStackOrigin: Sendable, Equatable {
-    /// The first slice's origin less half a pixel and half a slice thickness:
-    /// a DICOM origin is the centre of the first pixel.
+    /// The first slice's origin less half a pixel and half the step between
+    /// slices: a DICOM origin is the centre of the first pixel.
     public let corner: [Float]
-    /// The axis (0 x, 1 y, 2 z) the slices are stacked on, nil when the first
-    /// two slices do not have the same orientation or no axis dominates.
+    /// Dominant component of the normal, when unique. An oblique stack
+    /// can have a valid step even when no single component dominates.
     public let axis: Int?
-    /// The step between new slices along `axis`.
+    /// Projection of the step between new slices onto `axis`.
     public let interval: Float
+    private let step: SIMD3<Float>
+    private let xDirection: SIMD3<Double>
+    private let yDirection: SIMD3<Double>
+    private let normal: SIMD3<Double>
 
     /// `first` and `second` are the series' first two slices; `second` is nil
-    /// for a series of one slice.
+    /// for a series of one slice. `zFactor` is the plan's sliceStep.
     public init(first: SliceGeometry, second: SliceGeometry?, zFactor: Float) {
-        var corner = [Float(first.origin[0]), Float(first.origin[1]), Float(first.origin[2])]
-        corner[0] = Float(Double(corner[0]) - first.pixelSpacingX / 2.0)
-        corner[1] = Float(Double(corner[1]) - first.pixelSpacingY / 2.0)
-        corner[2] = Float(Double(corner[2]) - first.sliceThickness / 2.0)
-
-        var interval: Float = 0
-        var axis: Int? = nil
-        if let second, first.orientation == second.orientation {
-            let v = first.orientation
-            if let dominant = SliceStack.dominantAxis(v[6], v[7], v[8]) {
-                axis = dominant
-                interval = Float(second.origin[dominant] - first.origin[dominant])
-            }
+        let v = first.orientation
+        let oriented = v.count >= 9 && v.prefix(9).allSatisfy(\.isFinite) && v[6...8].contains { $0 != 0 }
+        xDirection = oriented ? SIMD3(Double(v[0]), Double(v[1]), Double(v[2])) : SIMD3(1, 0, 0)
+        yDirection = oriented ? SIMD3(Double(v[3]), Double(v[4]), Double(v[5])) : SIMD3(0, 1, 0)
+        normal = oriented ? SIMD3(Double(v[6]), Double(v[7]), Double(v[8])) : SIMD3(0, 0, 1)
+        let origin = SIMD3(first.origin[0], first.origin[1], first.origin[2])
+        var delta = SIMD3<Double>.zero
+        if let second, oriented, v == second.orientation {
+            delta = SIMD3(second.origin[0], second.origin[1], second.origin[2]) - origin
+            axis = SliceStack.dominantAxis(v[6], v[7], v[8])
+        } else {
+            axis = nil
         }
-        self.corner = corner
-        self.axis = axis
-        self.interval = interval * zFactor
+        let advance = SIMD3<Float>(delta) * zFactor
+        step = advance
+        interval = axis.map { advance[$0] } ?? 0
+        // The Z pass scales the stack by slices, whatever their thickness: with
+        // overlapping or spaced slices, a voxel is as deep as the step. Only
+        // without a step does the thickness stand for it.
+        let depth = delta == .zero ? normal * first.sliceThickness : delta
+        let size = xDirection * first.pixelSpacingX + yDirection * first.pixelSpacingY + depth
+        corner = (0..<3).map { Float(Double(Float(origin[$0])) - size[$0] / 2) }
     }
 
     /// The origin of new slice `z`, whose pixel spacing and thickness are given:
-    /// the corner moved along the axis, plus half a new pixel and half a new
-    /// thickness.
+    /// advance the corner by the full measured step, then return to the
+    /// centre of the first voxel in the new grid.
     public func origin(ofSlice z: Int, pixelSpacingX: Double, pixelSpacingY: Double, sliceThickness: Double) -> [Float] {
-        var origin = corner
-        if let axis {
-            origin[axis] = corner[axis].addingProduct(Float(z), interval)
+        let depth = step == .zero ? normal * sliceThickness : SIMD3<Double>(step)
+        let size = xDirection * pixelSpacingX + yDirection * pixelSpacingY + depth
+        return (0..<3).map { i in
+            let base = corner[i].addingProduct(Float(z), step[i])
+            return Float(Double(base) + size[i] / 2)
         }
-        origin[0] = Float(Double(origin[0]) + pixelSpacingX / 2.0)
-        origin[1] = Float(Double(origin[1]) + pixelSpacingY / 2.0)
-        origin[2] = Float(Double(origin[2]) + sliceThickness / 2.0)
-        return origin
     }
 }
 

@@ -55,6 +55,7 @@ root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('revision', nargs='?')
 parser.add_argument('--keep', type=Path, help='build in this folder and keep it')
+parser.add_argument('--export-only', action='store_true', help='check prone and supine export without the memory campaign')
 arguments = parser.parse_args()
 revision = arguments.revision
 
@@ -666,8 +667,67 @@ func memory(whole: Bool, slabWidth: CGFloat) {
     print("growth \(peak > before ? peak - before : 0) planes \(planes) plane-bytes \(200 * 160 * 4) seconds \(seconds)")
 }
 
+func exportPlanes() {
+    // Same physical volume, with either ascending or descending X and Y.
+    func volume(prone: Bool) -> CPRVolumeData {
+        let voxels = malloc(48 * 48 * 48 * 4)!.assumingMemoryBound(to: Float.self)
+        for z in 0..<48 {
+            for y in 0..<48 {
+                for x in 0..<48 {
+                    let col = prone ? 47 - x : x, row = prone ? 47 - y : y
+                    voxels[x + 48 * (y + 48 * z)] = Float(col + 2 * row + 10 * z) / 8 - 1200.125
+                }
+            }
+        }
+        var transform = N3AffineTransformIdentity
+        if prone {
+            transform.m11 = -1
+            transform.m22 = -1
+            transform.m41 = 47
+            transform.m42 = 47
+        }
+        return CPRVolumeData(floatBytesNoCopy: voxels, pixelsWide: 48, pixelsHigh: 48, pixelsDeep: 48,
+                             volumeTransform: transform, outOfBoundsValue: -1024, freeWhenDone: true)
+    }
+    let path = makePath()
+    let copy = path.copy() as! CPRCurvedPath
+    copy.angle += .pi
+    guard path.angle == 0.3 else { fail("rotating a copy changed the editable path") }
+    for mode in [none, mip, minIP, mean] {
+        var reference: [Float]?
+        for prone in [false, true] {
+            let input = volume(prone: prone)
+            guard input.minPixelSpacing == 1,
+                  input.unsignedInt16ImageRepForSlice(at: 48) == nil,
+                  input.unsignedInt16ImageRepForSlice(at: .max) == nil else { fail("spacing or depth") }
+            let request = makeRequest(.oblique, path: path, slabWidth: 6, sampleDistance: 0, mode: mode,
+                                      interpolation: nearest, size: (11, 11))
+            let operation = makeOperation(.oblique, request, input)
+            guard runOperation(operation), let output = operation.generatedVolume,
+                  output.pixelsDeep == (mode == none ? 7 : 1) else { fail("wrong depth for \(mode)") }
+            var decoded: [Float] = []
+            for index in 0..<output.pixelsDeep {
+                guard let rep = output.unsignedInt16ImageRepForSlice(at: index, exportCT: false),
+                      let pixels = rep.unsignedInt16Data() else { fail("absent export") }
+                for i in 0..<121 {
+                    let value = Float(rep.offset) + Float(pixels[i]) * Float(rep.slope)
+                    var original: Float = 0
+                    guard output.getFloat(&original, atPixelCoordinateX: UInt(i % 11), y: UInt(i / 11), z: index),
+                          abs(original - value) <= Float(rep.slope) / 2 + 0.0002 else { fail("lost fractional pixel") }
+                    decoded.append(value)
+                }
+            }
+            if let reference, decoded != reference { fail("orientation changed \(modeName(mode))") }
+            reference = decoded
+        }
+    }
+    print("Supine and prone slabs agree for seven planes, MIP, MinIP and mean, including fractional export.")
+}
+
 let arguments = CommandLine.arguments
 switch arguments[1] {
+case "export":
+    exportPlanes()
 case "same":
     same(Kind(rawValue: arguments[2])!)
 case "projection":
@@ -706,7 +766,10 @@ def build(folder, checked):
         (folder / Path(path).name).write_bytes(source(path))
     (folder / 'harness.h').write_text(BRIDGING)
     (folder / 'Harness.m').write_text(HARNESS_M)
-    (folder / 'main.swift').write_text(DRIVER)
+    driver = DRIVER
+    if 'exportCT:' not in (folder / 'CPRVolumeData.swift').read_text():
+        driver = driver.replace(', exportCT: false', '')
+    (folder / 'main.swift').write_text(driver)
     sanitizer = ['-fsanitize=address'] if checked else []
     objects = []
     if N3_LIBRARIES:
@@ -745,6 +808,9 @@ with tempfile.TemporaryDirectory(prefix='horos-cpr-slab-projection-') as tmp:
     tmp = arguments.keep or Path(tmp)
     try:
         checked = build(tmp / 'checked', checked=True)
+        if arguments.export_only:
+            result = subprocess.run([str(checked), 'export'], timeout=120)
+            sys.exit(result.returncode)
         measured = build(tmp / 'measured', checked=False)
     except subprocess.CalledProcessError as e:
         print('FAIL: the harness did not build:', (e.stderr or b'').decode(errors='replace')[-3000:])
@@ -752,7 +818,7 @@ with tempfile.TemporaryDirectory(prefix='horos-cpr-slab-projection-') as tmp:
 
     # ASan fills fresh allocations with 0xaa, so floats never written differ.
     env = dict(os.environ, ASAN_OPTIONS='malloc_fill_byte=170:max_malloc_fill_size=1048576:allocator_may_return_null=1:detect_leaks=0')
-    for case, claim in CHECKED_CASES:
+    for case, claim in CHECKED_CASES + [(['export'], 'supine and prone export')]:
         try:
             result = subprocess.run([str(checked), *case], capture_output=True, text=True, timeout=600, env=env)
         except subprocess.TimeoutExpired:

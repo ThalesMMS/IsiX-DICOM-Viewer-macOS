@@ -10,6 +10,12 @@
 
 import Foundation
 
+/// A parsed DT with at least a day and a time of day. Preserve the offset
+/// written in the value, falling back to the data set's offset when absent.
+public protocol DICOMDateTimeValue {
+    func dicomDateTimeString(defaultOffset: String) -> String?
+}
+
 /// A parsed DICOM data set, or one item of a sequence in it, as the image
 /// attribute reading asks it for values.
 ///

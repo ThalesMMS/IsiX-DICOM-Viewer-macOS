@@ -10,6 +10,17 @@
 
 /// The samples of a frame through a VOI LUT (PS 3.3 C.11.2), in place.
 public enum VOILUTMapping {
+    /// The second descriptor word has the sign of the modality output, even
+    /// when an implicit VR reader chose the sign of the stored pixels. A
+    /// negative slope puts the lowest output at the highest stored value.
+    public static func inputIsSigned(bitsStored: Int, signed: Bool, slope: Double, offset: Double) -> Bool {
+        let bits = (1...16).contains(bitsStored) ? bitsStored : 16
+        let extent = 1 << (bits - (signed ? 1 : 0))
+        let minimum = signed ? -extent : 0
+        let maximum = extent - 1
+        return Double(slope < 0 ? maximum : minimum) * slope + offset < 0
+    }
+
     /// Each of `count` 16-bit samples, read signed or unsigned, replaced by the
     /// table's entry for it: the first entry for a sample at or below `first`,
     /// the last for one at or past `first + number - 1`, truncated to 16 bits.

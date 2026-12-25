@@ -4,6 +4,20 @@
 #include <dcmtk/dcmtls/tlslayer.h>
 #include <dcmtk/dcmtls/tlsciphr.h>
 #include <dcmtk/ofstd/oflist.h>
+#include <sstream>
+#include <string>
+
+// The suites that can be selected, in DCMTK's order. Its table also names suites
+// the OpenSSL library was built without, which addCipherSuite refuses; what its
+// handler prints is the list addCipherSuite goes by, a name on each line.
+static inline OFList<OFString> HorosSupportedTLSCipherSuites()
+{
+    std::stringstream printed;
+    DcmTLSCiphersuiteHandler().printSupportedCiphersuites(printed);
+    OFList<OFString> suites;
+    for (std::string name; printed >> name;) suites.push_back(name.c_str());
+    return suites;
+}
 
 // Keep cipher configuration local to an association. An empty saved selection
 // uses the current DICOM TLS profile; explicit selections must all be accepted.

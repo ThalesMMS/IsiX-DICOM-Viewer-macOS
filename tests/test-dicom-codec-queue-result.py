@@ -105,9 +105,17 @@ struct DatabaseIngest {
  static let process = DatabaseIngest()
  func fileConversion(of database: DicomDatabase?) -> DatabaseFileConversion { DatabaseFileConversion(database: database) }
 }
+struct ImportDisposal {
+ let database: DicomDatabase
+ func availablePath(inDirectory directory: String, name: String) -> String? { nil }
+}
+extension DicomDatabase {
+ func decompressionDirPath() -> String? { nil }
+ func errorsDirPath() -> String? { nil }
+}
 struct DatabaseFileConversion: @unchecked Sendable {
  let database: DicomDatabase?
- func convertNow(_ paths: [String], mode: FileConversionMode, into destination: String?) -> Bool {
+ func convertNow(_ paths: [String], mode: FileConversionMode, into destination: String?, compression: ConversionCompression, interrupted: @escaping ([String]) -> Void) -> Bool {
   mode == .compress ? DicomDatabase.compressDicomFiles(atPaths: paths, intoDirAtPath: destination)
                     : DicomDatabase.decompressDicomFiles(atPaths: paths, intoDirAtPath: destination)
  }
@@ -131,7 +139,14 @@ WRAPPER
   let filesToCompress = files.compactMap { $0 as? String }
   let request = Request(compressionTag: compressionTag)
   let compresses = request.compressionTag == 1 || request.compressionTag == 2
+  func fail(_ error: NSError) {
+   exportAborted = true
+   Self.presentError(error)
+  }
+  func export() {
 CALLER
+  }
+  export()
   if alerts != (exportAborted ? 1 : 0) { NSException(name: NSExceptionName("alert"), reason: "missing error", userInfo: nil).raise() }
   return exportAborted
  }

@@ -41,12 +41,15 @@ import Cocoa
 import IsiXPreferences
 import IsiXContracts
 import IsiXDICOMNetwork
+import Synchronization
 
 /// What the session reported about one of its tasks, kept for the thread that
 /// runs the pass.
 private enum WADOTransferEvent {
     case response(Int, URLResponse)
     case data(Int, Data)
+    /// The time to the first byte of the answer, before its completion.
+    case firstByte(Int, TimeInterval)
     case completion(Int, Error?)
 }
 
@@ -58,26 +61,35 @@ private enum WADOTransferEvent {
 /// the session still reports - the cancellation of what did not finish - is
 /// dropped: nothing is written after the end of a pass.
 ///
-/// No authentication challenge is answered here, on purpose: the server's
-/// certificate is evaluated the way the system evaluates any https connection,
-/// and the node's credential goes in each request's `Authorization` header,
-/// never in the URL. A redirect is followed, but one to another origin leaves
-/// that header behind.
+/// No authentication challenge is given a credential here, on purpose: the
+/// server's certificate is evaluated the way the system evaluates any https
+/// connection, and the node's credential goes in each request's
+/// `Authorization` header, never in the URL. A server that refuses it is not
+/// sent it again: its 401 is what the request is told to have answered. A
+/// redirect is followed, but one to another origin leaves that header behind.
 ///
 /// @unchecked Sendable, as every URLSession delegate must be: the session's
-/// queue posts while the pass's thread takes. `events` and `closed` are read
-/// and written only with `condition` locked, the condition the taking thread
-/// waits on.
+/// queue posts while the pass's thread takes. `events`, `closed` and `woken` are
+/// read and written only with `condition` locked, the condition the taking
+/// thread waits on, and so is `refusals`.
 private final class WADOTransferMailbox: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let condition = NSCondition()
     private var events: [WADOTransferEvent] = []
+    private var bufferedBytes = 0
     private var closed = false
+    private var woken = false
+    /// The 401 of each task whose challenge was cancelled, until it has ended.
+    private var refusals: [Int: HTTPURLResponse] = [:]
 
     private func post(_ event: WADOTransferEvent) {
         condition.lock()
+        // A slow disk must also slow the serial delegate. Otherwise a whole
+        // study can accumulate here even though each response streams to disk.
+        while !closed && bufferedBytes >= 1_048_576 { condition.wait() }
         if closed == false {
+            if case let .data(_, data) = event { bufferedBytes += data.count }
             events.append(event)
-            condition.signal()
+            condition.broadcast()
         }
         condition.unlock()
     }
@@ -87,18 +99,31 @@ private final class WADOTransferMailbox: NSObject, URLSessionDataDelegate, @unch
     func take(waitingUpTo interval: TimeInterval) -> [WADOTransferEvent] {
         condition.lock()
         defer { condition.unlock() }
-        if events.isEmpty && closed == false {
+        if events.isEmpty && closed == false && woken == false {
             _ = condition.wait(until: Date(timeIntervalSinceNow: interval))
         }
+        woken = false
         let taken = events
         events.removeAll()
+        bufferedBytes = 0
+        condition.broadcast()
         return taken
+    }
+
+    /// Ends the wait of `take` though nothing happened to a request: a slot of
+    /// the node may be free.
+    func wake() {
+        condition.lock()
+        woken = true
+        condition.broadcast()
+        condition.unlock()
     }
 
     func close() {
         condition.lock()
         closed = true
         events.removeAll()
+        condition.broadcast()
         condition.unlock()
     }
 
@@ -112,8 +137,28 @@ private final class WADOTransferMailbox: NSObject, URLSessionDataDelegate, @unch
         post(.data(dataTask.taskIdentifier, data))
     }
 
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard let refusal = HTTPCredentialRefusal.answer(to: challenge, of: task) else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        condition.withLock { refusals[task.taskIdentifier] = refusal }
+        completionHandler(.cancelAuthenticationChallenge, nil)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        if let time = metrics.timeToFirstByte { post(.firstByte(task.taskIdentifier, time)) }
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        post(.completion(task.taskIdentifier, error))
+        let refusal = condition.withLock { refusals.removeValue(forKey: task.taskIdentifier) }
+        if let refusal, (error as? URLError)?.code == .cancelled {
+            post(.response(task.taskIdentifier, refusal))
+            post(.completion(task.taskIdentifier, nil))
+        } else {
+            post(.completion(task.taskIdentifier, error))
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -129,8 +174,21 @@ private final class WADOTransferMailbox: NSObject, URLSessionDataDelegate, @unch
 }
 
 /// The delegate of the Locations test request: only the redirect rule of a
-/// retrieve.
-private final class WADORedirectPolicy: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+/// retrieve, and its answer to a refused credential.
+private final class WADORedirectPolicy: NSObject, URLSessionTaskDelegate, Sendable {
+    /// The status of the answer that refused the credential; 0 for none.
+    let refusedStatus = Mutex(0)
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard let refusal = HTTPCredentialRefusal.answer(to: challenge, of: task) else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        refusedStatus.withLock { $0 = refusal.statusCode }
+        completionHandler(.cancelAuthenticationChallenge, nil)
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(WADOCredentials.redirect(request, from: task.originalRequest))
@@ -147,13 +205,17 @@ private final class WADOTransfer {
     let url: URL
     /// What was sent, which drops the wildcard for an endpoint that refused it.
     let sent: URL
-    let data = NSMutableData()
-    /// When the request was sent, for the automatic request limit.
-    let started = ProcessInfo.processInfo.systemUptime
+    let body: WADOResponseFile
+    let task: URLSessionDataTask
+    /// How long the answer took to begin, for the automatic request limit; 0
+    /// when it is not known.
+    var timeToFirstByte: TimeInterval = 0
 
-    init(url: URL, sent: URL) {
+    init(url: URL, sent: URL, folder: IngestFolder, task: URLSessionDataTask) {
         self.url = url
         self.sent = sent
+        self.task = task
+        body = WADOResponseFile(folder: folder)
     }
 }
 
@@ -178,6 +240,8 @@ public final class WADODownload: NSObject {
     // The pass that asks for those again sends none with the wildcard, whatever
     // the endpoint's mark says by then.
     private var passWithoutWildcard = false
+    private var lastActivity: TimeInterval = 0
+    private var outOfSpace = false
 
     // One entry for the whole download, including retries and attempts that
     // receive nothing. Diagnostic text never contains URLs, UIDs or error bodies.
@@ -215,6 +279,7 @@ public final class WADODownload: NSObject {
     }
 
     private func finishNetworkLog(completed: Bool, urls: [URL]) {
+        receiver = nil
         if !completed {
             for url in urls { manifest?.recordAbandoned(url: url) }
         }
@@ -235,6 +300,18 @@ public final class WADODownload: NSObject {
     /// The `Authorization` value every request carries, from the node's
     /// credential; nil for none. Never logged.
     @objc public var authorization: String?
+    /// The credentials refused during the operation this download is part of,
+    /// its studies sharing them; its own, for each of its lists of instances,
+    /// when it is part of none.
+    var refusedCredentials = WADORefusedCredentials()
+    /// Whether the node refused the credential: nothing more is asked of it.
+    /// A list of addresses, which is of no node, has none to refuse.
+    private var credentialRefused: Bool {
+        guard let node = limiterNode else { return false }
+        return refusedCredentials.contains(node: node, authorization: authorization)
+    }
+    /// No other request of this download can bring anything.
+    private var cannotGoOn: Bool { outOfSpace || credentialRefused }
     /// The node's automatic mode: its window moves with its answers, between
     /// 1 and `maximumConcurrentDownloads` (`NodeRequestLimiter`).
     @objc public var adaptiveRequests = false
@@ -244,6 +321,19 @@ public final class WADODownload: NSObject {
     @objc public var retrievePlan: RetrievePlan?
     /// The requests of this pass holding a slot of `limiterNode`.
     private var slotHeld = Set<Int>()
+    /// This pass among those who wait for a slot of `limiterNode`.
+    private var slotWaiter: NodeSlotWaiter?
+
+    /// Gives back what the pass still holds of the node's limiter: the slots
+    /// of requests it did not see end, and its place among those who wait.
+    private func leaveLimiter() {
+        if let node = limiterNode {
+            for _ in self.slotHeld { NodeRequestLimiter.shared.release(node: node) }
+            if let slotWaiter { NodeRequestLimiter.shared.leave(node: node, waiter: slotWaiter) }
+        }
+        slotHeld.removeAll()
+        slotWaiter = nil
+    }
     @objc public var countOfSuccesses: Int32 = 0
     @objc public var WADOGrandTotal: Int32 = 0
     @objc public var WADOBaseTotal: Int32 = 0
@@ -275,6 +365,8 @@ public final class WADODownload: NSObject {
             didReceive(response, task: task)
         case let .data(task, data):
             didReceive(data, task: task)
+        case let .firstByte(task, time):
+            WADODownloadDictionary?[task]?.timeToFirstByte = time
         case let .completion(task, error):
             if slotHeld.remove(task) != nil, let node = limiterNode { NodeRequestLimiter.shared.release(node: node) }
             guard startedTasks.contains(task) else {
@@ -298,6 +390,9 @@ public final class WADODownload: NSObject {
             NSLog("***** WADO http status code error: %d", Int32(truncatingIfNeeded: statusCode))
             recordNetworkIssue("HTTP \(statusCode)")
             report(NodeRequestLimiter.outcome(forStatus: statusCode), task: task, retryAfter: httpResponse?.value(forHTTPHeaderField: "Retry-After"))
+            if WADORequestRules.endsRetrieve(status: statusCode), let node = limiterNode {
+                refusedCredentials.insert(node: node, authorization: authorization)
+            }
 
             // The alert waits for the end of the retrieval, where the manifest can
             // say how many instances are missing instead of repeating the status of
@@ -331,7 +426,15 @@ public final class WADODownload: NSObject {
 
     private func didReceive(_ data: Data, task: Int) {
         autoreleasepool {
-            WADODownloadDictionary?[task]?.data.append(data)
+            guard let entry = WADODownloadDictionary?[task], !data.isEmpty else { return }
+            lastActivity = ProcessInfo.processInfo.systemUptime
+            let failure = entry.body.append(data)
+            if failure != 0 {
+                localFailure("write", code: failure, entry: entry)
+                entry.task.cancel()
+                WADODownloadDictionary?.removeValue(forKey: task)
+                return
+            }
 
             receivedData = receivedData &+ UInt(data.count)
 
@@ -353,11 +456,17 @@ public final class WADODownload: NSObject {
         }
     }
 
+    private func localFailure(_ operation: String, code: Int32, entry: WADOTransfer) {
+        let reason = "Local \(operation) failed (errno \(code))"
+        recordNetworkIssue(reason)
+        manifest?.recordFailure(forURL: entry.url, statusCode: 0, reason: reason, logReason: reason)
+        if code == ENOSPC || code == EDQUOT { outOfSpace = true }
+    }
+
     /// Tells the node's automatic mode what a request showed.
     private func report(_ outcome: RequestOutcome, task: Int, retryAfter: String? = nil) {
         guard adaptiveRequests, let node = limiterNode else { return }
-        let started = WADODownloadDictionary?[task]?.started
-        let latency = outcome == .success ? started.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0 : 0
+        let latency = outcome == .success ? WADODownloadDictionary?[task]?.timeToFirstByte ?? 0 : 0
         NodeRequestLimiter.shared.report(node: node, outcome: outcome, latency: latency, retryAfter: retryAfter)
     }
 
@@ -399,15 +508,25 @@ public final class WADODownload: NSObject {
                                                       description: error.localizedDescription, host: host)
     }
 
+    /// The database the retrieve this download is part of goes to; nil for the
+    /// one active when the download begins.
+    var database: DicomDatabase?
+    /// The database of the download under way, for each of its passes: another
+    /// one opened meanwhile left part of the study in each. Held, so that the
+    /// importer goes on with its folder.
+    private var receiver: DicomDatabase?
+
     /// The process graph, whose preferences each pass reads.
     private let processGraph: ProcessGraph
+    private let inactivityTimeout: Float?
 
     public override convenience init() {
         self.init(processGraph: ProcessGraph.process)
     }
 
-    init(processGraph: ProcessGraph) {
+    init(inactivityTimeout: Float? = nil, processGraph: ProcessGraph) {
         self.processGraph = processGraph
+        self.inactivityTimeout = inactivityTimeout
         super.init()
 
         showErrorMessage = true
@@ -420,96 +539,69 @@ public final class WADODownload: NSObject {
         autoreleasepool {
             let ingest = processGraph.databaseIngest
 
-            let entry = WADODownloadDictionary?[task]
-            let d = entry?.data
-            // The start of the body - its preamble and DICOM magic - is all
-            // the rules below read; the body itself is not copied.
-            let head = d.map { $0.subdata(with: NSRange(location: 0, length: min($0.length, 136))) } ?? Data()
-            let carriesObject = WADORequestRules.carriesObject(head)
-            if carriesObject { report(.success, task: task) }
-
-            if let d, carriesObject {
-                let downloaded = entry?.url
-                let `extension` = WADORequestRules.fileExtension(ofBody: head)
-
-                // The name has to be unique across every file this process leaves in
-                // the incoming directory. It used to be the remaining-thread count
-                // and the object pointer, and the count restarts on every call:
-                // -WADORetrieve: calls this object again for each batch of more than
-                // 50 instances, so a batch overwrote files an earlier one had
-                // written and the importer had not yet moved away. That is instances
-                // downloaded and then lost, without a word anywhere.
-                let filename = ("WADO-" + UUID().uuidString as NSString).appendingPathExtension(`extension`)!
-                let draft = IngestDraft(folder: ingest.admissionFolder(), name: filename)
-                let file = draft.path
-
-                d.write(toFile: file, atomically: true)
-
-                // A WADO endpoint behind a proxy answers 200 with a login page
-                // often enough to be worth one check, and an empty or tiny reply
-                // costs nothing to spot: a body with no DICOM magic is not a
-                // received instance, whatever the status said. The check is the
-                // magic and not a parse, because a parse of every downloaded file
-                // would cost more than it saves; a body truncated after the magic
-                // still gets through here and is caught by the importer.
-                let looksLikeDICOM = WADORequestRules.looksLikeDICOM(head)
-
-                if (`extension` as NSString).isEqual(to: "dcm") && looksLikeDICOM == false {
-                    NSLog("***** WADO: what arrived is not a DICOM object (%d bytes)", Int32(truncatingIfNeeded: d.length))
-                    recordNetworkIssue("Invalid DICOM response")
-                    ingest.discard(draft)
-                    if let downloaded {
-                        let refused = String(format: "what arrived is not a DICOM object (%d bytes)", Int32(truncatingIfNeeded: d.length))
-                        manifest?.recordFailure(forURL: downloaded, statusCode: 0, reason: refused, logReason: refused)
-                    }
-
-                    d.length = 0
-                    WADODownloadDictionary?.removeValue(forKey: task)
-                    WADOThreads -= 1
-                    return
-                }
-
-                countOfSuccesses += 1
-                if let downloaded {
-                    manifest?.recordSuccess(forURL: downloaded)
-                }
-
-                if countOfSuccesses == 1 {
-                    ingest.requestImport()
-                    // Retain the normal network log metadata once a valid file arrives.
-                    do {
-                        try HorosObjCException.perform {
-                            if DicomFile.isDICOMFile(file), let dcmFile = DicomFile(file) {
-                                logEntry?["logPatientName"] = dcmFile.element(forKey: "patientName")
-                                logEntry?["logStudyDescription"] = dcmFile.element(forKey: "studyDescription")
-                            }
-                        }
-                    } catch {
-                        recordNetworkIssue("Could not read log metadata")
-                    }
-                }
-                updateNetworkLog()
-
-                if WADOGrandTotal != 0 {
-                    Thread.current.progress = CGFloat(Float((WADOTotal - WADOThreads) + WADOBaseTotal) / Float(WADOGrandTotal))
-                    ActivityProgressCount.set(done: Int((WADOTotal - WADOThreads) + WADOBaseTotal), total: Int(WADOGrandTotal), on: Thread.current)
-                } else if WADOTotal != 0 {
-                    Thread.current.progress = CGFloat(1.0 - Double(Float(WADOThreads) / Float(WADOTotal)))
-                    ActivityProgressCount.set(done: Int(WADOTotal - WADOThreads), total: Int(WADOTotal), on: Thread.current)
-                }
-
-                // To remove the '.'
-                _ = ingest.publish(draft, preset: .wado)
+            defer {
+                WADODownloadDictionary?.removeValue(forKey: task)
+                WADOThreads -= 1
             }
-
-            if let entry, !carriesObject {
+            guard let entry = WADODownloadDictionary?[task] else { return }
+            let head = entry.body.head
+            guard WADORequestRules.carriesObject(head) else {
                 recordNetworkIssue("Empty or short response")
                 manifest?.recordFailure(forURL: entry.url, statusCode: 0, reason: "Empty or short response", logReason: "Empty or short response")
+                return
             }
-            d?.length = 0 // Free the memory immediately
-            WADODownloadDictionary?.removeValue(forKey: task)
+            guard WADORequestRules.fileExtension(ofBody: head) != "dcm" || WADORequestRules.looksLikeDICOM(head) else {
+                let refused = "what arrived is not a DICOM object (\(entry.body.count) bytes)"
+                recordNetworkIssue("Invalid DICOM response")
+                manifest?.recordFailure(forURL: entry.url, statusCode: 0, reason: refused, logReason: refused)
+                return
+            }
+            let result = entry.body.finish()
+            guard let draft = result.draft else {
+                localFailure("write", code: result.errorNumber, entry: entry)
+                return
+            }
 
-            WADOThreads -= 1
+            // Read the hidden file before the importer can take it, but only
+            // add the metadata to the log once the file has been published.
+            var patient: Any?
+            var study: Any?
+            if countOfSuccesses == 0 {
+                do {
+                    try HorosObjCException.perform {
+                        if DicomFile.isDICOMFile(draft.path), let dcmFile = DicomFile(draft.path) {
+                            patient = dcmFile.element(forKey: "patientName")
+                            study = dcmFile.element(forKey: "studyDescription")
+                        }
+                    }
+                } catch {
+                    recordNetworkIssue("Could not read log metadata")
+                }
+            }
+
+            let publication = ingest.publish(draft, preset: .wado)
+            guard publication.succeeded else {
+                localFailure("publication", code: publication.errorNumber, entry: entry)
+                return
+            }
+            entry.body.published()
+            countOfSuccesses += 1
+            manifest?.recordSuccess(forURL: entry.url)
+            report(.success, task: task)
+            if countOfSuccesses == 1 {
+                logEntry?["logPatientName"] = patient
+                logEntry?["logStudyDescription"] = study
+                ingest.requestImport(of: receiver)
+            }
+            updateNetworkLog()
+
+            if WADOGrandTotal != 0 {
+                Thread.current.progress = CGFloat(Float((WADOTotal - WADOThreads) + WADOBaseTotal) / Float(WADOGrandTotal))
+                ActivityProgressCount.set(done: Int((WADOTotal - WADOThreads) + WADOBaseTotal), total: Int(WADOGrandTotal), on: Thread.current)
+            } else if WADOTotal != 0 {
+                Thread.current.progress = CGFloat(1.0 - Double(Float(WADOThreads) / Float(WADOTotal)))
+                ActivityProgressCount.set(done: Int(WADOTotal - WADOThreads), total: Int(WADOTotal), on: Thread.current)
+            }
         }
     }
 
@@ -517,6 +609,7 @@ public final class WADODownload: NSObject {
     /// for - for what the requests report, and handles it on this thread.
     private func handleEvents(from mailbox: WADOTransferMailbox) {
         for event in mailbox.take(waitingUpTo: 0.1) {
+            if outOfSpace { break }
             autoreleasepool {
                 handle(event)
             }
@@ -537,6 +630,7 @@ public final class WADODownload: NSObject {
         var urlToDownload = urls
         let standalone = logEntry == nil
         if standalone {
+            receiver = database ?? DicomDatabase.activeLocal()
             manifest = RetrieveManifest(urls: urls)
             beginNetworkLog(urls)
         }
@@ -562,7 +656,7 @@ public final class WADODownload: NSObject {
                                                                 preferences: self.processGraph.preferences)
                             let WADOMaximumConcurrentDownloads = settings.maximumConcurrentDownloads
                             let node = self.limiterNode
-                            let timeout = settings.timeout
+                            let timeout = self.inactivityTimeout ?? settings.timeout
 
                             #if DEBUG
                             NSLog("------ WADO parameters: timeout:%2.2f [secs] / WADOMaximumConcurrentDownloads:%d [URLRequests]", Double(timeout), WADOMaximumConcurrentDownloads)
@@ -577,12 +671,15 @@ public final class WADODownload: NSObject {
                             // No queue given: the session makes a serial one of its own
                             // for the mailbox, which takes one event at a time.
                             let session = URLSession(configuration: configuration, delegate: mailbox, delegateQueue: nil)
+                            self.slotWaiter = NodeSlotWaiter { mailbox.wake() }
 
                             let passStart = self.countOfSuccesses // successes accumulate across passes
                             self.WADOThreads = Int32(truncatingIfNeeded: urlToDownload.count)
                             self.WADOTotal = self.WADOThreads
 
-                            var retrieveStartingDate = Date.timeIntervalSinceReferenceDate
+                            self.lastActivity = ProcessInfo.processInfo.systemUptime
+                            self.outOfSpace = false
+                            let folder = self.processGraph.databaseIngest.admissionFolder(of: self.receiver)
 
                             var aborted = false
                             var remaining = urlToDownload
@@ -591,16 +688,27 @@ public final class WADODownload: NSObject {
                                 // Dont download more than XXX images at the same time, nor
                                 // more than the node's slots shared with its other retrieves.
                                 while (self.WADODownloadDictionary?.count ?? 0) >= Int(WADOMaximumConcurrentDownloads)
-                                        || (node != nil && !NodeRequestLimiter.shared.tryAcquire(node: node!, limit: Int(WADOMaximumConcurrentDownloads), adaptive: self.adaptiveRequests)) {
+                                        || (node != nil && !NodeRequestLimiter.shared.tryAcquire(node: node!, limit: Int(WADOMaximumConcurrentDownloads), adaptive: self.adaptiveRequests, waiter: self.slotWaiter)) {
                                     self.handleEvents(from: mailbox)
 
-                                    if self._abortAssociation || Thread.current.isCancelled || HorosDICOMGlobalAbortRequested() != 0 || Date.timeIntervalSinceReferenceDate - retrieveStartingDate > Double(timeout) {
+                                    // With nothing of its own under way, the pass waits for
+                                    // the node's other retrieves to give it a slot: that is
+                                    // no inactivity of the node, however long they take.
+                                    if self.WADODownloadDictionary?.isEmpty != false { self.lastActivity = ProcessInfo.processInfo.systemUptime }
+
+                                    if self._abortAssociation || Thread.current.isCancelled || HorosDICOMGlobalAbortRequested() != 0 || self.cannotGoOn || ProcessInfo.processInfo.systemUptime - self.lastActivity > Double(timeout) {
                                         aborted = true
                                         break
                                     }
                                 }
-                                if aborted || self._abortAssociation || Thread.current.isCancelled { aborted = true; break }
-                                retrieveStartingDate = Date.timeIntervalSinceReferenceDate
+                                if aborted { break }
+                                if self._abortAssociation || Thread.current.isCancelled || self.cannotGoOn {
+                                    // The slot was taken for a request that is not sent.
+                                    if let node { NodeRequestLimiter.shared.release(node: node) }
+                                    aborted = true
+                                    break
+                                }
+                                self.lastActivity = ProcessInfo.processInfo.systemUptime
                                 // A priority given since the last request reorders what has not started.
                                 if let plan = self.retrievePlan, plan.revision != revision {
                                     revision = plan.revision
@@ -614,13 +722,14 @@ public final class WADODownload: NSObject {
                                 let request = WADORequestRules.request(for: sent, authorization: self.authorization, timeout: TimeInterval(timeout))
                                 let downloadTask = session.dataTask(with: request)
 
-                                self.WADODownloadDictionary?[downloadTask.taskIdentifier] = WADOTransfer(url: url, sent: sent)
+                                self.WADODownloadDictionary?[downloadTask.taskIdentifier] = WADOTransfer(
+                                    url: url, sent: sent, folder: folder, task: downloadTask)
                                 self.startedTasks.insert(downloadTask.taskIdentifier)
                                 if node != nil { self.slotHeld.insert(downloadTask.taskIdentifier) }
                                 self.network.requests += 1
                                 downloadTask.resume()
 
-                                if self._abortAssociation || Thread.current.isCancelled || HorosDICOMGlobalAbortRequested() != 0 || Date.timeIntervalSinceReferenceDate - retrieveStartingDate > Double(timeout) {
+                                if self._abortAssociation || Thread.current.isCancelled || HorosDICOMGlobalAbortRequested() != 0 || self.cannotGoOn || ProcessInfo.processInfo.systemUptime - self.lastActivity > Double(timeout) {
                                     aborted = true
                                     break
                                 }
@@ -630,7 +739,7 @@ public final class WADODownload: NSObject {
                                 while self.WADOThreads > 0 {
                                     self.handleEvents(from: mailbox)
 
-                                    if self._abortAssociation || Thread.current.isCancelled || HorosDICOMGlobalAbortRequested() != 0 || Date.timeIntervalSinceReferenceDate - retrieveStartingDate > Double(timeout) {
+                                    if self._abortAssociation || Thread.current.isCancelled || HorosDICOMGlobalAbortRequested() != 0 || self.cannotGoOn || ProcessInfo.processInfo.systemUptime - self.lastActivity > Double(timeout) {
                                         aborted = true
                                         break
                                     }
@@ -640,22 +749,19 @@ public final class WADODownload: NSObject {
                                     NSLog("**** [[WADODownloadDictionary allKeys] count] > 0")
                                 }
 
-                                self.processGraph.databaseIngest.requestImport()
+                                self.processGraph.databaseIngest.requestImport(of: self.receiver)
                             }
 
                             if aborted {
                                 self.network.cancelled = self._abortAssociation || Thread.current.isCancelled || HorosDICOMGlobalAbortRequested() != 0
-                                self.recordNetworkIssue(self.network.cancelled ? "Cancelled" : "Retrieval timed out")
+                                if !self.cannotGoOn { self.recordNetworkIssue(self.network.cancelled ? "Cancelled" : "Retrieval timed out") }
                             }
 
                             // The pass is over: what the session still reports is not
-                            // read, and whatever did not finish is cancelled. Nothing
-                            // it had received was written anywhere, since a download
-                            // stays in memory until it completes.
+                            // read. Dropping unfinished transfers discards their drafts.
                             mailbox.close()
                             session.invalidateAndCancel()
-                            if let node { for _ in self.slotHeld { NodeRequestLimiter.shared.release(node: node) } }
-                            self.slotHeld.removeAll()
+                            self.leaveLimiter()
 
                             self.WADODownloadDictionary = nil
                             self.startedTasks.removeAll()
@@ -676,6 +782,7 @@ public final class WADODownload: NSObject {
                     LogText.log(exception, stack: false, in: "-[WADODownload WADODownloadPass:]")
                 }
                 recordNetworkIssue("Internal retrieval error")
+                leaveLimiter()
                 result = false
             }
 
@@ -705,6 +812,13 @@ public final class WADODownload: NSObject {
         let manifest = RetrieveManifest(urls: unique)
         self.manifest = manifest
         self.countOfSuccesses = 0
+        // Refused to an earlier list of this retrieve, or to an earlier study of
+        // its operation, whose notice and log entry said so.
+        if credentialRefused {
+            for url in unique { manifest.recordAbandoned(url: url) }
+            return
+        }
+        receiver = database ?? DicomDatabase.activeLocal()
         beginNetworkLog(unique)
 
         // An instance that did not arrive is worth asking for again when the reason
@@ -757,8 +871,13 @@ public final class WADODownload: NSObject {
         }
 
         if manifest.isComplete == false && showErrorMessage && !Thread.current.isCancelled {
+            var message = manifest.summary
+            if credentialRefused {
+                message += "\n\n" + NSLocalizedString("The node refused the user name or password (HTTP 401), and nothing more was asked of it. Correct them for this node in Settings > Locations, then retrieve again.",
+                                                      comment: "notice of an incomplete WADO retrieve")
+            }
             Self.performSelector(onMainThread: #selector(Self.errorMessage(_:)),
-                                         with: [NSLocalizedString("WADO Retrieve Incomplete", comment: ""), manifest.summary, NSLocalizedString("Continue", comment: "")],
+                                         with: [NSLocalizedString("WADO Retrieve Incomplete", comment: ""), message, NSLocalizedString("Continue", comment: "")],
                                          waitUntilDone: false)
         }
     }
@@ -771,15 +890,17 @@ extension WADODownload {
     /// unknown to it, unless it refused the credential (401 or 403).
     static func probe(_ url: URL, authorization: String?, timeout: TimeInterval) -> Error? {
         let configuration = WADORequestRules.sessionConfiguration(timeout: timeout, ignoresLocalCache: false)
-        let session = URLSession(configuration: configuration, delegate: WADORedirectPolicy(), delegateQueue: nil)
+        let policy = WADORedirectPolicy()
+        let session = URLSession(configuration: configuration, delegate: policy, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let request = WADORequestRules.request(for: url, authorization: authorization, timeout: timeout)
         let finished = DispatchSemaphore(value: 0)
         let outcome = WADOProbeOutcome()
         session.dataTask(with: request) { _, response, error in
-            if let error {
+            let refused = policy.refusedStatus.withLock { $0 }
+            if let error, refused == 0 {
                 outcome.error = error
-            } else if let status = (response as? HTTPURLResponse)?.statusCode, WADORequestRules.refusesCredential(status: status) {
+            } else if let status = refused != 0 ? refused : (response as? HTTPURLResponse)?.statusCode, WADORequestRules.refusesCredential(status: status) {
                 outcome.error = NSError(domain: NSURLErrorDomain, code: NSURLErrorBadServerResponse, userInfo: [
                     NSLocalizedDescriptionKey: HTTPURLResponse.localizedString(forStatusCode: status) + " (HTTP \(status))"])
             }

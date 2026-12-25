@@ -32,8 +32,14 @@ else:
         failures.append('something other than a refused request leaves before the previous retrieve is reset')
 prepare = source[source.index('    private func prepareRetrieve('):]
 prepare = prepare[:prepare.index('\n    }\n')]
-# The fetch gives its files only at its end: every failure (no level, a read
-# that raised or failed, a log entry that could not be written) returns first.
+# A level with no local entity is a read that matches nothing: an empty list,
+# and only there. Otherwise the fetch gives its files only at its end: every
+# failure (a read that raised or failed) returns first and leaves no list.
+unknown = prepare[prepare.index('guard let queryLevel = '):]
+unknown = unknown[:unknown.index('\n        }\n')]
+if unknown.count('retrievePaths = ') != 1 or not unknown.rstrip().endswith('retrievePaths = []\n            return'):
+    failures.append('a level with no local entity does not leave an empty list')
+prepare = prepare.replace(unknown, '')
 if prepare.count('retrievePaths = ') != 1 or prepare.rfind('return') > prepare.index('retrievePaths = '):
     failures.append('a fetch that failed can still leave files to send')
 

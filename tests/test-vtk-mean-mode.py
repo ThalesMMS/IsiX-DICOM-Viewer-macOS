@@ -89,7 +89,17 @@ else:
     view_engine = read('Horos/Sources/VRView+Engine.swift')
     view_mode = method(view_engine, 'func setMode(_ modeID: Int)')
     view_blending_mode = method(view_engine, 'func setBlendingMode(_ modeID: Int)')
-    sets_volume, sets_blending = 'horos_vtk.setVolumeBlendMode(modeID)', 'horos_vtk.setBlendingBlendMode(modeID)'
+    # The MPR's hidden view draws a slab of a single sample as the mean, whatever its projection (MPRPlaneRules.rayCastMode).
+    sets_volume = 'horos_vtk.setVolumeBlendMode(rayCastMode(modeID, of: horos_firstObject))'
+    sets_blending = 'horos_vtk.setBlendingBlendMode(rayCastMode(modeID, of: horos_blendingFirstObject))'
+    ray_cast = method(view_engine, 'func rayCastMode(_ modeID: Int, of first: DCMPix?) -> Int')
+    if 'horos_controller?.style() == "noNib" else { return modeID }' not in ray_cast or \
+            'MPRPlaneRules.rayCastMode(modeID, thickness: getClippingRangeThicknessInMm(), sampleStep: step)' not in ray_cast:
+        failures.append('the ray casters of the MPR\'s hidden view do not draw a slab of a single sample as the mean')
+    thickness = method(read('Horos/Sources/VRView+Crop.swift'), 'private func applyClippingRangeThickness(_ thickness: Double)')
+    if not 0 <= thickness.find('horos_clippingRangeThickness = c') < thickness.find('vtk.setVolumeBlendMode(rayCastMode(renderingMode, of: horos_firstObject))') \
+            < thickness.find('setBlendingMode(renderingMode)'):
+        failures.append('a new thickness of the slab leaves the ray casters in the mode of the one before')
 if sets_volume not in view_mode or \
         'IsiXVTKSetBlendMode(mapper, mode);' not in method(pipeline, '- (void)setVolumeBlendMode:(long)mode') or \
         '_o->volumeMapper;' not in method(pipeline, '- (void)setVolumeBlendMode:(long)mode'):

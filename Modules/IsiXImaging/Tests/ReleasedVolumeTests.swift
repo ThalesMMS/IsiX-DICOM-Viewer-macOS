@@ -31,6 +31,40 @@ final class ReleasedVolumeTests: XCTestCase {
         withExtendedLifetime(made.data) {}
     }
 
+    func testBorrowedSliceReversalAndCopies() {
+        weak var kept: NSData?
+        var duplicate: SharedPixelBuffer?
+        autoreleasepool {
+            let made = volume()
+            kept = made.data
+            let base = UnsafeMutableRawPointer(mutating: made.start).assumingMemoryBound(to: Float.self)
+            let stride = sliceBytes / MemoryLayout<Float>.stride
+            for i in 0..<slices {
+                let pixels = base + i * stride
+                pixels[0] = Float(100 + i)
+                var shared: SharedPixelBuffer?
+                if i == 1 {
+                    shared = SharedPixelBuffer(takingOwnershipOf: pixels)
+                    duplicate = shared
+                }
+                XCTAssertTrue(SharedPixelBuffer.borrowIfContained(pixels, in: made.data, shared: &shared))
+                XCTAssertNil(shared)
+            }
+            var owner: SharedPixelBuffer?
+            XCTAssertFalse(SharedPixelBuffer.borrowIfContained(nil, in: made.data, shared: &owner))
+            XCTAssertFalse(SharedPixelBuffer.borrowIfContained(base + slices * stride, in: made.data, shared: &owner))
+            let own = malloc(sliceBytes)!.assumingMemoryBound(to: Float.self)
+            owner = SharedPixelBuffer(takingOwnershipOf: own)
+            XCTAssertFalse(SharedPixelBuffer.borrowIfContained(own, in: made.data, shared: &owner))
+            XCTAssertNotNil(owner)
+            SliceStack.reverseSlices(base, sliceCount: slices, sliceFloatCount: stride)
+            XCTAssertEqual((0..<slices).map { base[$0 * stride] }, [103, 102, 101, 100])
+        }
+        withExtendedLifetime(duplicate) { XCTAssertNotNil(kept) }
+        duplicate = nil
+        XCTAssertNil(kept)
+    }
+
     func testEverySliceOfAFreedVolumeIsRefused() {
         var note: ReleasedVolume!
         var start: UnsafeRawPointer!

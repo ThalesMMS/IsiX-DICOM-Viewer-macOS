@@ -61,9 +61,11 @@ extension DCMView {
         }
         self.cancelOpeningScaleToFitForInteraction()
         if self.event(toPlugins: event) { return }
-        guard let characters = event.characters as NSString?, characters.length > 0 else { return }
+        let character = event.characters?.utf16.first
+        // A dead key types nothing by itself, but may be a hot key.
+        guard character != nil || DCMView.hotKeyMap?.key(typedBy: event) != nil else { return }
 
-        var c = characters.character(at: 0)
+        var c = character ?? 0
 
         if (self.windowController() as AnyObject?) === PreferencesSource.process.processGraph.currentBrowser {
             super.keyDown(with: event)
@@ -73,9 +75,9 @@ extension DCMView {
         guard let dcmPixList = self.horos_dcmPixList else { return }
         let wc = inputMessages(self.windowController())
 
-        // The increment sent to the synchronized viewers; Home and End, and the
-        // keys that move no image, send none.
-        var inc = 0
+        // The synchronized viewers are sent how far the key moved this one from
+        // here: less than a page at the ends of the series, and the whole way
+        // with Home and End.
         let previmage = self.horos_curImage
 
         // The magnifier's keys, for the lens and, while the mouse holds a point,
@@ -128,15 +130,13 @@ extension DCMView {
                 super.keyDown(with: event)
             } else {
                 if flags.contains(.control) {
-                    inc = -Int(self.curDCM?.stack ?? 0)
-                    self.stackNavigation.current += inc
+                    self.stackNavigation.current -= Int(self.curDCM?.stack ?? 0)
 
                     _ = self.scrollThroughSeriesIfNecessary(Int32(self.horos_curImage))
 
                     if self.horos_curImage < 0 { self.stackNavigation.current = 0 }
                 } else {
                     if flags.contains(.option) { wc?.inputSetKeyImage(self) }
-                    inc = -page
                     self.stackNavigation.current -= page
 
                     _ = self.scrollThroughSeriesIfNecessary(Int32(self.horos_curImage))
@@ -149,15 +149,13 @@ extension DCMView {
                 super.keyDown(with: event)
             } else {
                 if flags.contains(.control) {
-                    inc = Int(self.curDCM?.stack ?? 0)
-                    self.stackNavigation.current += inc
+                    self.stackNavigation.current += Int(self.curDCM?.stack ?? 0)
 
                     _ = self.scrollThroughSeriesIfNecessary(Int32(self.horos_curImage))
 
                     if inputBeyondLast(Int(self.horos_curImage), dcmPixList.count) { self.stackNavigation.current = dcmPixList.count - 1 }
                 } else {
                     if flags.contains(.option) { wc?.inputSetKeyImage(self) }
-                    inc = page
                     self.stackNavigation.current += page
 
                     _ = self.scrollThroughSeriesIfNecessary(Int32(self.horos_curImage))
@@ -182,11 +180,9 @@ extension DCMView {
                 self.needsDisplay = true
             }
         } else if Int(c) == NSPageUpFunctionKey {
-            inc = -page
             self.stackNavigation.current -= page
             if self.horos_curImage < 0 { self.stackNavigation.current = 0 }
         } else if Int(c) == NSPageDownFunctionKey {
-            inc = page
             self.stackNavigation.current += page
             if inputBeyondLast(Int(self.horos_curImage), dcmPixList.count) { self.stackNavigation.current = dcmPixList.count - 1 }
         } else if Int(c) == NSHomeFunctionKey {
@@ -208,7 +204,8 @@ extension DCMView {
         } else {
             NSLog("Keydown: %d", Int32(c))
 
-            if self.actionForHotKey(event.characters as NSString?) == false { super.keyDown(with: event) }
+            let hotKey = DCMView.hotKeyMap?.key(typedBy: event) ?? event.characters
+            if self.actionForHotKey(hotKey as NSString?) == false { super.keyDown(with: event) }
         }
 
         if previmage != self.horos_curImage {
@@ -219,7 +216,11 @@ extension DCMView {
             }
 
             // SYNCRO
-            self.sendSyncMessage(inc)
+            // Command and an arrow open another series, and a hot key may show
+            // another plane: the image shown there is no number of slices moved.
+            let scrolls = [NSPageUpFunctionKey, NSPageDownFunctionKey, NSHomeFunctionKey, NSEndFunctionKey].contains(Int(c)) ||
+                ([NSLeftArrowFunctionKey, NSRightArrowFunctionKey].contains(Int(c)) && !flags.contains(.command))
+            self.sendSyncMessage(scrolls ? Int(self.horos_curImage) - Int(previmage) : 0)
 
             self.needsDisplay = true
         }
@@ -232,7 +233,8 @@ extension DCMView {
     /// Delete: the points selected in the ROIs being edited, or those ROIs,
     /// then the selected ones; a ROI's group goes with it.
     private func deleteSelectedROIs() {
-        inputMessages(self.windowController())?.inputAddToUndoQueue("roi")
+        ViewerUndoQueue.gestureBegan(on: self)
+        defer { ViewerUndoQueue.gestureEnded(on: self) }
 
         // NE PAS OUBLIER DE CHANGER EGALEMENT LE CUT !
         var removed = false

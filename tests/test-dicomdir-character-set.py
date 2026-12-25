@@ -117,6 +117,13 @@ final class DicomDirParser {
     func parseArray(_ files: NSMutableArray) {}
 }
 
+/// The files, asked for the date of birth the records do not carry: they state none.
+final class IsiXDCMTKFile {
+    struct Item { func string(forTag tag: UInt32) -> UnsafePointer<CChar>? { nil } }
+    let dataset = Item()
+    static func file(atPath path: String?) throws -> IsiXDCMTKFile { IsiXDCMTKFile() }
+}
+
 final class HorosObjCException {
     static func perform(_ body: () -> Void) throws { body() }
 }

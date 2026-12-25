@@ -146,6 +146,9 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
     /// what of the results is here, refresh once the database is quiet, open
     /// a retrieved item once it has arrived.
     let deferredCalls = DeferredCalls()
+    /// Only the last completed manual query owns a local results filter.
+    var resultFilter: (accessory: NSTitlebarAccessoryViewController, studies: [Any], modalities: StudyResultModalities)?
+
     /// The studies shown, in the order of the outline.
     var resultArray: NSMutableArray {
         get { QueryController.madeIfNil(&_resultArray) }
@@ -174,10 +177,10 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
     /// their lock.
     nonisolated(unsafe) final unowned(unsafe) var _queryManager: QueryArrayController?
     var autoQueryValue = false
-    /// Whether the window observes the preferences: only a controller that
-    /// loaded its window adds the observers, and removing one that was never
-    /// added raises.
-    var observesPreferences = false
+    /// Whether the window observes the nodes in the preferences, and whether
+    /// it is kept on top: only a controller that loaded its window adds the
+    /// observers, and removing one that was never added raises.
+    var observesNodes = false, observesWindowLevel = false
     var queryButtonPressed = false
     var designedMinimumSize = NSSize.zero
     /// The columns of the results are being fitted to their headers: their
@@ -196,11 +199,23 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
     var autoQRInstances: [AutoQueryInstance] = [] {
         didSet { autoQueryInstancesDidChange() }
     }
+    /// What became of the nodes of the automatic queries before their
+    /// instances were read, which happens after the window first lists its
+    /// nodes; nil from then on, when a change reaches them at once.
+    var nodeChangesBeforeInstances: [QueryNodeChange]? = []
+    /// The instances whose last run found no node to ask, for the window to
+    /// say so and the user to be told once.
+    var autoQRInstancesWithoutNode: Set<UUID> = []
     /// The answers of each instance's last query, shown with it.
     var autoQRAnswers: [UUID: [Any]] = [:]
+    /// What each node last answered to each automatic query and, by its
+    /// `windowRefreshID`, to the query of the window: what a node that does not
+    /// answer the next time keeps in the list.
+    var answersByNode: [UUID: QueryNodeAnswers<AnyObject>] = [:]
     /// When each automatic query runs; also the automatic refresh of the
     /// Query/Retrieve window, whose filters are its one instance.
     var autoQueryScheduler: AutoQueryScheduler?
+    var refreshWindowClosed = false
     /// The commands handed to the scheduler, run in the order they were given.
     var autoQuerySchedulerCommands: Task<Void, Never>?
     /// The instance of the Query/Retrieve window's automatic refresh.
@@ -315,6 +330,7 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
         center.addObserver(self, selector: #selector(observeStoreCompletedNotification(_:)), name: NSNotification.Name("HorosDICOMStoreCompleted"), object: nil)
         center.addObserver(self, selector: #selector(retrieveInventoryDidRefresh(_:)),
                            name: NSNotification.Name(DCMTKQueryNode.retrieveInventoryDidRefreshNotification), object: nil)
+        center.addObserver(self, selector: #selector(studyTransferDidFinish(_:)), name: RetrieveViewing.studyTransferDidFinishNotification, object: nil)
         center.addObserver(self, selector: #selector(observeDatabaseSave(_:)), name: .NSManagedObjectContextDidSave, object: nil)
         center.addObserver(self, selector: #selector(observeActiveDatabaseChange(_:)),
                            name: .OsirixActiveLocalDatabaseDidChange, object: nil)
@@ -379,9 +395,8 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
 
             let defaults = NSUserDefaultsController.shared
             defaults.addObserver(self, forKeyPath: NetworkPreferences.controllerKeyPath(NetworkPreferences.keepsQueryWindowOnTop), options: .initial, context: nil)
-            defaults.addObserver(self, forKeyPath: NetworkPreferences.controllerKeyPath(NetworkPreferences.dicomNodes), options: .initial, context: nil)
-            defaults.addObserver(self, forKeyPath: NetworkPreferences.controllerKeyPath(NetworkPreferences.dicomwebNodes), options: [], context: nil)
-            observesPreferences = true
+            observesWindowLevel = true
+            observeNodes()
         } else {
             if let content = window?.contentView {
                 view(content, recursiveBindEnableToObject: self, withKeyPath: "isUnlocked")
@@ -397,6 +412,10 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
             // Each instance starts counting from its own interval.
             autoQRInstances = AutoQueryInstanceStore.load(from: NodePreferences(processGraph: processGraph),
                                                           defaultName: NSLocalizedString("Default Instance", comment: ""))
+            // A node may have changed in Locations while no window was open.
+            let changes = nodeChangesBeforeInstances ?? []
+            nodeChangesBeforeInstances = nil
+            for change in changes { followNodes(change) }
             // An initializer does not run the property's observers: the
             // scheduler, made when the nib loaded, receives them here.
             autoQueryInstancesDidChange()
@@ -405,6 +424,8 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
             currentAutoQR = 0
 
             didChangeValue(forKey: "instancesMenuList")
+
+            observeNodes()
         }
 
         dicomFields = QueryController.publicDICOMFields()
@@ -426,11 +447,22 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
         }
     }
 
+    /// Follows the nodes of Locations, in either window: a query asks a node
+    /// where it is now.
+    private func observeNodes() {
+        let defaults = NSUserDefaultsController.shared
+        defaults.addObserver(self, forKeyPath: NetworkPreferences.controllerKeyPath(NetworkPreferences.dicomNodes), options: .initial, context: nil)
+        defaults.addObserver(self, forKeyPath: NetworkPreferences.controllerKeyPath(NetworkPreferences.dicomwebNodes), options: [], context: nil)
+        observesNodes = true
+    }
+
     isolated deinit {
         let defaults = NSUserDefaultsController.shared
-        if observesPreferences {
+        if observesNodes {
             defaults.removeObserver(self, forKeyPath: NetworkPreferences.controllerKeyPath(NetworkPreferences.dicomNodes))
             defaults.removeObserver(self, forKeyPath: NetworkPreferences.controllerKeyPath(NetworkPreferences.dicomwebNodes))
+        }
+        if observesWindowLevel {
             defaults.removeObserver(self, forKeyPath: NetworkPreferences.controllerKeyPath(NetworkPreferences.keepsQueryWindowOnTop))
         }
 
@@ -527,6 +559,15 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
             refreshGroup.frame = frame
         }
 
+        // Only the automatic query retrieves by itself: in the Query window the
+        // box and its settings did nothing but change that one's.
+        if !autoQueryValue {
+            let retrieving = [#selector(switchAutoRetrieving(_:)), #selector(autoRetrieveSettings(_:))]
+            for case let control as NSControl in refreshGroup?.subviews ?? [] {
+                if let action = control.action, retrieving.contains(action) { control.isHidden = true }
+            }
+        }
+
         PatientModeMatrix.selectTabViewItem(at: preferences[autoQueryValue ? NetworkPreferences.autoQueryPatientModeIndex : NetworkPreferences.queryPatientModeIndex])
 
         StudyStates.install(on: outlineView, columns: ["stateText", "serverStateText"], editable: false)
@@ -560,6 +601,7 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
 
         buildPresetsMenu()
 
+        installBackgroundQueryPreference()
         alreadyInDatabase?.image = NSImage.pieChartImage(withPercentage: 1.0)
         partiallyInDatabase?.image = NSImage.pieChartImage(withPercentage: 0.33)
 
@@ -639,6 +681,9 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
 
         outlineView.delegate = self
         outlineView.target = self
+        // The nib does not allow it, and then a list always has a row selected:
+        // another study's when the one selected leaves it.
+        outlineView.allowsEmptySelection = true
         outlineView.doubleAction = #selector(retrieveAndViewClick(_:))
         outlineView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("name"))?.dataCell = ImageAndTextCell()
 
@@ -686,6 +731,7 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
     }
 
     public func windowDidBecomeKey(_ notification: Notification) {
+        refreshWindowClosed = false
         captureWindowState()
         if workers.isPerformingCFind {
             return
@@ -694,6 +740,10 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
     }
 
     public func windowWillClose(_ notification: Notification) {
+        refreshWindowClosed = true
+        if preferences[NetworkPreferences.pauseBackgroundQueries] {
+            sendToAutoQueryScheduler { await $0.discardPending() }
+        }
         saveTableColumns()
 
         window?.acceptsMouseMovedEvents = false
@@ -723,7 +773,7 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
         var state = QueryWindowState()
         state.sortKeys = (outlineView?.sortDescriptors ?? []).map(QueryController.sortKey)
         state.visible = window?.isVisible ?? false
-        state.sendToIndex = sendToPopup?.indexOfSelectedItem ?? 0
+        state.sendToNode = sendToPopup?.selectedItem?.representedObject as? DICOMNode
         state.selectedSourceRow = sourcesTable?.selectedRow ?? -1
         state.fromDate = fromDate?.dateValue ?? Date()
         state.toDate = toDate?.dateValue ?? Date()
@@ -733,12 +783,15 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
 
     /// The rows of the sources table, as values.
     func currentSources() -> [QueryWindowSource] {
-        return sourcesArray.map { row in
-            let source = row as? [String: Any] ?? [:]
-            return QueryWindowSource(addressAndPort: source["AddressAndPort"] as? String, aeTitle: source["AETitle"] as? String,
-                                     activated: QueryController.bool(source["activated"]),
-                                     server: source["server"].flatMap { DICOMNode(propertyList: $0) })
-        }
+        return sourcesArray.map { QueryController.source(ofRow: $0) }
+    }
+
+    /// A row of the sources table, or one the preferences keep, as a value.
+    static func source(ofRow row: Any) -> QueryWindowSource {
+        let source = row as? [String: Any] ?? [:]
+        return QueryWindowSource(addressAndPort: source["AddressAndPort"] as? String, aeTitle: source["AETitle"] as? String,
+                                 activated: QueryController.bool(source["activated"]),
+                                 server: source["server"].flatMap { DICOMNode(propertyList: $0) })
     }
 
     /// A sort descriptor of the results list, by its parts.
@@ -828,18 +881,19 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
         pb.setString(string ?? "", forType: .string)
     }
 
+    /// Asked whenever the context menu opens, whatever is chosen in it: it
+    /// only looks, and leaves the database window as it is.
     @objc(validateMenuItem:)
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
         guard item.action == #selector(deleteSelection(_:)) else { return true }
 
-        processGraph.currentBrowser?.database = DicomDatabase.activeLocal()
-        processGraph.currentBrowser?.showEntireDatabase()
-
-        var valid = false
-        for row in outlineView.selectedRowIndexes where (localStudy(outlineView.item(atRow: row), context: nil)?.count ?? 0) > 0 {
-            valid = true
-        }
-        return valid
+        let nodes = outlineView.selectedRowIndexes.compactMap { outlineView.item(atRow: $0) as? DCMTKQueryNode }
+        // The local database, which the deletion turns to, and not the one the
+        // browser shows: that may be a CD's or another computer's.
+        guard !nodes.isEmpty, let local = DicomDatabase.activeLocal(),
+              let here = try? HorosLocalQueryReader.snapshot(ofStudyInstanceUIDs: nodes.compactMap(\.inventoryStudyUID), in: local)
+        else { return false }
+        return nodes.contains { (here.state(ofStudy: $0.inventoryStudyUID, for: $0.answeredPatient)?.fileCount ?? 0) > 0 }
     }
 
     @objc(deleteSelection:)
@@ -857,29 +911,32 @@ public final class QueryController: NSWindowController, NSWindowDelegate, NSOutl
         }
 
         guard let browser = processGraph.currentBrowser else { return }
-        browser.database = DicomDatabase.activeLocal()
+        if let local = DicomDatabase.activeLocal(), browser.database !== local {
+            browser.database = local
+            // It holds the studies of the database shown until now.
+            LocalStudyIndex.set(nil)
+        }
+        // Out of any album, or the deletion would not ask about the images in albums.
         browser.showEntireDatabase()
 
-        var extendingSelection = false
+        var studies: [DicomStudy] = []
         do {
             try HorosObjCException.perform {
                 for row in indices {
                     let item = self.outlineView.item(atRow: row)
                     if item is DCMTKStudyQueryNode {
-                        if let study = self.localStudy(item, context: nil)?.first,
-                           let series = (browser.childrenArray(study, onlyImages: false)?.first as AnyObject?) {
-                            let image = (series.value(forKey: "images") as? NSSet)?.anyObject() as? DicomImage
-                            _ = browser.findAndSelectFile(nil, image: image, shouldExpand: false, extendingSelection: extendingSelection)
-                            extendingSelection = true
+                        if let study = self.localStudy(item, context: nil)?.first as? DicomStudy {
+                            studies.append(study)
                         }
                     } else {
                         self.outlineView.deselectRow(row)
                     }
                 }
 
-                if extendingSelection {
-                    browser.delItem(nil)
-                }
+                // The studies themselves, not their rows in the database
+                // window: other rows may be selected there, and a study may
+                // have none.
+                browser.deletion.deleteStudies(studies)
             }
         } catch {
             QueryController.log(error, "-[QueryController deleteSelection:]")

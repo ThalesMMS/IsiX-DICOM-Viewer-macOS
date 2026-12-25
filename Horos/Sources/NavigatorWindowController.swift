@@ -133,14 +133,11 @@ public final class NavigatorWindowController: NSWindowController {
 
     @objc(closeViewerNotification:)
     private func closeViewerNotification(_ notif: Notification?) {
-        //	if( [notif object] == viewerController)
-        //	{
-        //		[self setViewer: nil];
-        //	}
-
-        if ((ViewerController.getDisplayed2DViewers() as NSArray?)?.count ?? 0) == 0 {
-            self.window?.close()
-        }
+        // A change of series also announces the old contents closing.
+        guard let closing = notif?.object as? ViewerController, closing === viewerController,
+              closing.horos_windowWillClose else { return }
+        let viewers = ViewerController.getDisplayed2DViewers() as? [ViewerController] ?? []
+        setViewer(viewers.first { $0 !== closing && !$0.horos_windowWillClose })
     }
 
     @objc(adjustWindowPositionWithTiling:)

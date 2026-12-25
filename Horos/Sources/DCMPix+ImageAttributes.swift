@@ -53,6 +53,38 @@ import IsiXImaging
 /// of the DICOM framework and the decay-corrected dose.
 extension DCMPix {
 
+    /// Each slice owns the vertices exposed to plugins, even with the shutter off.
+    final func copyShutter(to copy: DCMPix) {
+        copy.horos_shutterEnabled = horos_shutterEnabled
+        copy.horos_blackIndex = horos_blackIndex
+        copy.horos_shutterRect = horos_shutterRect
+        copy.horos_shutterCircular = horos_shutterCircular
+        copy.horos_shutterCircular_radius = horos_shutterCircular_radius
+        defer { copy.horos_olderShutterFieldsFollow() }
+
+        guard let polygon = horos_shutterPolygonal else { return }
+        let count = horos_shutterPolygonalSize
+        guard count > 0, let storage = calloc(count, MemoryLayout<NSPoint>.stride) else {
+            // An unavailable polygon must never reveal the pixels it hid.
+            copy.horos_shutterRect = NSZeroRect
+            return
+        }
+        let vertices = storage.bindMemory(to: NSPoint.self, capacity: count)
+        vertices.initialize(from: polygon, count: count)
+        copy.horos_shutterPolygonal = vertices
+        copy.horos_shutterPolygonalSize = count
+    }
+
+    /// Leaves the image without a shutter, on or stored: for a copy given the
+    /// pixels of a series the shutter was not made for.
+    @nonobjc final func removeShutter() {
+        horos_shutterCircular = .zero
+        horos_shutterCircular_radius = 0
+        horos_shutterPolygonalSize = 0
+        shutterRect = .zero // frees the polygon
+        shutterEnabled = false
+    }
+
     /// What the module starts from: this object's context and values.
     final func imageAttributeLoad() -> ImageAttributeLoad {
         let load = ImageAttributeLoad()
@@ -157,6 +189,7 @@ extension DCMPix {
         rescaleType = load.rescaleType
         horos_savedWL = load.storedWindowLevel
         horos_savedWW = load.storedWindowWidth
+        windowIsSigmoid = load.storedWindowIsSigmoid
 
         sopClassUID = load.sopClassUID
         referencedSOPInstanceUID = load.referencedSOPInstanceUID
@@ -171,6 +204,10 @@ extension DCMPix {
         horos_positionerPrimaryAngle = load.positionerPrimaryAngle
         horos_positionerSecondaryAngle = load.positionerSecondaryAngle
         horos_cineRate = load.cineRate
+        cineFrameOffsetSeconds = load.frameOffsetSeconds
+        radiographicField = load.radiographicField
+        patientOrientation = load.patientOrientation
+        measurementScaleSource = load.scaleSource
         load.getReferenceCoordinates(horos_arrays.referenceCoordinates)
 
         horos_shutterEnabled = load.shutterEnabled
@@ -211,11 +248,23 @@ extension DCMPix {
                 arrays.overlayData[i] = copy
             }
         }
+        overlayLayer = OverlayLayer((0..<DCMPixArrays.overlays).compactMap { i in
+            guard arrays.overlayOn[i], let bitmap = arrays.overlayData[i] else { return nil }
+            return OverlayBitmap(pixels: UnsafePointer(bitmap), rows: arrays.overlayRows[i], columns: arrays.overlayColumns[i],
+                                 originX: arrays.overlayOrigin[2 * i], originY: arrays.overlayOrigin[2 * i + 1])
+        }, width: horos_width, height: horos_height)
         for exception in load.overlayExceptions {
             _N2LogExceptionImpl(exception, true, "-[DCMPix adoptImageAttributeLoad:]")
         }
 
         horos_patientsWeight = load.patientsWeight
+        suvSource = load.suvParameters
+        suvEdited = false
+        horos_radiopharmaceuticalStartTime = nil
+        injectionTimeIsGiven = false
+        horos_acquisitionTime = nil
+        acquisitionTimeIsGiven = false
+        horos_radionuclideTotalDoseCorrected = 0
         horos_units = load.units as NSString?
         horos_decayCorrection = load.decayCorrection as NSString?
         horos_decayFactor = load.decayFactor
@@ -226,11 +275,21 @@ extension DCMPix {
             horos_radiopharmaceuticalStartTime = DICOMCalendarDate.dicomDateTime(injection) as NSDate?
             horos_acquisitionTime = DICOMCalendarDate.dicomDateTime(acquisition) as NSDate?
         }
+        placeInjectionOnReferenceDay()
         if load.needsTotalDoseCorrection { computeTotalDoseCorrected() }
 
         for size in load.databaseSizeUpdates {
             DCMPix.storeSize(size as NSDictionary, inDatabaseForImageID: horos_imageObjectID)
         }
+    }
+
+    /// An injection of which the file gives only the time of day was read on
+    /// the day of this image's own acquisition; the series' reference, once
+    /// that is known, tells its day.
+    @nonobjc final func placeInjectionOnReferenceDay() {
+        guard let suvDecayReference,
+              let injection = suvSource.injection(for: suvDecayReference, parse: { DICOMCalendarDate.dicomDateTime($0) as NSDate? as Date? }) else { return }
+        horos_radiopharmaceuticalStartTime = injection as NSDate
     }
 
     /// The SOP class, the image it refers to and the image type: read first,
@@ -248,6 +307,7 @@ extension DCMPix {
     /// kept, and the exception it raised is answered.
     final func readImageAttributes(from dcmObject: DCMObject) -> NSException? {
         let load = imageAttributeLoad()
+        anatomicalOrientation = AnatomicalOrientation(dataset: dcmObject.attributeSource, frame: load.frame)
         let read = load.readImage(from: dcmObject.attributeSource)
         adopt(load)
         return read ? nil : load.raisedException
@@ -257,4 +317,36 @@ extension DCMPix {
 extension DCMObject {
     /// The parsed object as the module reads it.
     var attributeSource: DICOMAttributeSource { self }
+}
+
+
+extension DCMPix {
+    /// A volume spanning several regions has no single region-specific
+    /// annotation. Ordinary volumes keep their constant-time lookup.
+    static func orientationOfVolume(_ images: (any Sequence)?, first: DCMPix?) -> AnatomicalOrientation {
+        let context = first?.anatomicalOrientation ?? .biped
+        guard context != .biped, let images else { return context }
+        for case let image as DCMPix in images where image.anatomicalOrientation != context {
+            return .unknown
+        }
+        return context
+    }
+
+    /// The letters at the edges of a view that shows this projection mirrored
+    /// and turned by `rotation` degrees, from its Patient Orientation; nil when
+    /// it has none, or none that can be said of that view.
+    final func projectionLetters(xFlipped: Bool, yFlipped: Bool, rotation: Float) -> (left: String, right: String, top: String, bottom: String)? {
+        patientOrientation.flatMap {
+            SecondaryCaptureExport.PixelTransform(xFlipped: xFlipped, yFlipped: yFlipped, rotation: rotation)
+                .edgeLetters(patientOrientation: $0, anatomy: anatomicalOrientation, letters: anatomicalOrientation.displayLetters)
+        }
+    }
+
+    /// The Patient Orientation this projection has once `operation` moves its
+    /// pixels, empty when it cannot be said: nil, of an image without one,
+    /// leaves an export that of the file, whose pixels are not moved.
+    final func patientOrientation(movedBy operation: SeriesTransforms.Operation) -> String? {
+        let transform = SecondaryCaptureExport.PixelTransform(of: operation)
+        return patientOrientation.map { transform.patientOrientation($0, anatomy: anatomicalOrientation) ?? "" }
+    }
 }

@@ -73,6 +73,21 @@ public extension NSWindow {
         }
     }
 
+    /// Ends the edit of a field of the window, so that the field's action and
+    /// binding run with what was typed: a click on a button leaves the edit in
+    /// progress, and the button's action would read the value of before. False
+    /// when the field refuses its text (a formatter): the window then stays,
+    /// with the edit, and nothing is done.
+    internal func endFieldEditing() -> Bool {
+        makeFirstResponder(nil)
+    }
+
+    /// Ends the edit of a field of the window without its text: the field
+    /// shows its value of before, and neither its action nor its binding runs.
+    internal func discardFieldEditing() {
+        (fieldEditor(false, for: nil)?.delegate as? NSControl)?.abortEditing()
+    }
+
     /// Takes a sheet off the screen and ends it, so that the completion handler
     /// given to -beginSheet:completionHandler: runs with `returnCode`. A sheet
     /// that has been ordered out no longer answers its sheetParent, so the

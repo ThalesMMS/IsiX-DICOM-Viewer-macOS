@@ -40,6 +40,34 @@
 import AppKit
 import IsiXPreferences
 
+/// The window over the whole screen that a viewer's image fills, of the 2D
+/// viewers and of the 3D ones (Window3DController): above the menu bar and
+/// every panel while it is the key window, and an ordinary window of its
+/// desktop while it is not, so that another application, or an alert of this
+/// one, comes over it.
+///
+/// Only the level changes. Hiding the window on deactivation would bring its
+/// desktop forward even when the user returns to the database's Space; this
+/// way AppKit keeps the current Space and chooses the key window.
+@MainActor enum FullScreenImageWindow {
+    static let keyLevel = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue - 1)
+
+    /// Gives a new window its level and keeps it on the desktop it opens on:
+    /// windows above normal level float across Spaces by default.
+    static func prepare(_ window: NSWindow) {
+        window.level = keyLevel
+        window.collectionBehavior = [.managed, .fullScreenNone]
+    }
+
+    /// The delegate's -windowDidBecomeKey: and -windowDidResignKey: (`isKey`),
+    /// for its full screen window, `image`, only: the delegate is that of the
+    /// original window too.
+    static func keyChanged(_ notification: Notification, isKey: Bool, image: NSWindow?) {
+        guard let window = notification.object as? NSWindow, window === image else { return }
+        window.level = isKey ? keyLevel : .normal
+    }
+}
+
 /// The full screen of a 2D viewer: its content moves into a borderless window
 /// over the whole screen (above the menu bar and the toolbar panel, without
 /// the slider strip) and back into its own window, keeping the image tiling,
@@ -70,6 +98,9 @@ import IsiXPreferences
         }
 
         viewer.setUpdateTilingViewsValue(false)
+        // The window had no place on the screen while it took its size.
+        ViewerFusedPair.frame(with: viewer, fresh: false)
+        ViewerFusedPair.checkLayers(of: viewer)
 
         if preferences[ViewerPreferences.alwaysScaleToFit] {
             viewer.horos_imageView?.scaleToFit()
@@ -100,7 +131,10 @@ import IsiXPreferences
         // the fullscreen window closed, another viewer became the main one,
         // and restoring COPYSETTINGS below made that one copy its zoom over
         // the fit this viewer takes back: the zoom flickered twice.
-        startingWindow?.makeKeyAndOrderFront(viewer)
+        // A viewer closed while the app is inactive must stay closed.
+        if NSApp.isActive {
+            startingWindow?.makeKeyAndOrderFront(viewer)
+        }
 
         let columns = viewer.horos_previousFullscreenColumns, rows = viewer.horos_previousFullscreenRows
         if untilesImages(columns: columns, rows: rows) {
@@ -164,7 +198,7 @@ import IsiXPreferences
         if let fullScreenWindow = viewer.horos_FullScreenWindow {
             fullScreenWindow.title = "myWindow"
             fullScreenWindow.isReleasedWhenClosed = false
-            fullScreenWindow.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue - 1)
+            FullScreenImageWindow.prepare(fullScreenWindow)
             fullScreenWindow.backgroundColor = .black
 
             viewer.horos_assignContentView(viewer.window?.contentView)

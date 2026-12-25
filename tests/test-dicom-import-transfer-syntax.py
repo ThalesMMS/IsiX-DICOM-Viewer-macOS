@@ -14,7 +14,7 @@ def element(tag, vr, value, order='<', implicit=False):
     header = struct.pack(order + 'HH', *tag)
     if implicit:
         return header + struct.pack(order + 'I', len(value)) + value
-    if vr in ('OB', 'OW', 'SQ', 'UN', 'UT'):
+    if vr in ('OB', 'OW', 'OF', 'OD', 'SQ', 'UN', 'UT'):
         return header + vr.encode() + b'\0\0' + struct.pack(order + 'I', len(value)) + value
     return header + vr.encode() + struct.pack(order + 'H', len(value)) + value
 
@@ -43,6 +43,20 @@ def fixture(syntax, sop='1.2.840.10008.5.1.4.1.1.2', image=True, frame_count=Non
 def item(payload, undefined=False, order='<'):
     return (struct.pack(order + 'HHI', 0xFFFE, 0xE000, 0xFFFFFFFF if undefined else len(payload))
             + payload + (struct.pack(order + 'HHI', 0xFFFE, 0xE00D, 0) if undefined else b''))
+
+
+def pixel_map(syntax, bits, vr):
+    data = fixture(syntax, sop='1.2.840.10008.5.1.4.1.1.30', image=False)
+    order = '>' if syntax.endswith('.2.2') else '<'
+    implicit = syntax == '1.2.840.10008.1.2'
+    data += element((8, 0x60), 'CS', b'US', order, implicit)
+    data += element((0x28, 2), 'US', struct.pack(order + 'H', 1), order, implicit)
+    data += element((0x28, 4), 'CS', b'MONOCHROME2 ', order, implicit)
+    data += element((0x28, 8), 'IS', b'2 ', order, implicit)
+    for tag, value in [(0x10, 7), (0x11, 9), (0x100, bits)]:
+        data += element((0x28, tag), 'US', struct.pack(order + 'H', value), order, implicit)
+    tag = {'OF': 8, 'OD': 9, 'OW': 16}[vr]
+    return data + element((0x7FE0, tag), vr, bytes(126 * bits // 8), order, implicit)
 
 
 def unknown_sequence(syntax, undefined_item=False, nesting=0):
@@ -81,6 +95,18 @@ for name in ["implicit", "explicit", "big"] {
     precondition(result.pixelDataBytes == 126 && result.mayMergeIntoIncoming)
     let ultrasound = IVUSImportTriage.assessPath(path + "/us-" + name)
     precondition(ultrasound.rows == 7 && ultrasound.columns == 9 && ultrasound.mayMergeIntoIncoming)
+    for vr in ["OF", "OD"] {
+        let map = path + "/" + vr + "-" + name
+        let result = EnhancedImportTriage.assessPath(map)
+        precondition(result.mayMergeIntoIncoming && result.recordedError == nil)
+        precondition(result.pixelDataBytes == (vr == "OF" ? 504 : 1008))
+        precondition(IVUSImportTriage.assessPath(map).mayMergeIntoIncoming)
+        for invalid in [map + "-short", map + "-wrong"] {
+            precondition(!EnhancedImportTriage.assessPath(invalid).mayMergeIntoIncoming)
+            precondition(!IVUSImportTriage.assessPath(invalid).mayMergeIntoIncoming)
+        }
+    }
+    precondition(!EnhancedImportTriage.assessPath(path + "/OW-" + name).mayMergeIntoIncoming)
 }
 let sr = EnhancedImportTriage.assessPath(path + "/sr")
 precondition(sr.mayMergeIntoIncoming && sr.rows == 0 && sr.columns == 0)
@@ -99,13 +125,18 @@ for name in try FileManager.default.contentsOfDirectory(atPath: path) where name
 let icon = EnhancedImportTriage.assessPath(path + "/icon-encapsulated")
 precondition(icon.detectedDICOM && icon.mayMergeIntoIncoming && icon.rows == 7 && icon.columns == 9,
              "an encapsulated icon made the file unreadable or replaced the root size")
+for name in ["split-header", "large-private-value"] {
+    let file = DICOMTriageFile(path: path + "/" + name)
+    precondition(file.transferSyntax == "1.2.840.10008.1.2.1")
+    let image = IVUSImportTriage.assess(file)
+    precondition(image.rows == 7 && image.columns == 9 && image.pixelDataBytes == 126)
+    precondition(EnhancedImportTriage.assess(file).mayMergeIntoIncoming)
+}
 for name in ["icon-unterminated", "icon-fragment-overrun", "icon-undefined-fragment"] {
-    let data = try Data(contentsOf: URL(fileURLWithPath: path + "/" + name))
-    precondition(DICOMTriageMetadata.parse(data) == nil, "Malformed icon fragments accepted: \(name)")
+    precondition(DICOMTriageFile(path: path + "/" + name).parsed == nil, "Malformed icon fragments accepted: \(name)")
 }
 for name in try FileManager.default.contentsOfDirectory(atPath: path) where name.hasPrefix("invalid-un-") {
-    let data = try Data(contentsOf: URL(fileURLWithPath: path + "/" + name))
-    precondition(DICOMTriageMetadata.parse(data) == nil, "Malformed UN sequence accepted: \(name)")
+    precondition(DICOMTriageFile(path: path + "/" + name).parsed == nil, "Malformed UN sequence accepted: \(name)")
 }
 // Deflated Explicit VR Little Endian is DICOM, only not readable here until it
 // is inflated: it is recognised as such, never as "not DICOM".
@@ -123,6 +154,12 @@ with tempfile.TemporaryDirectory(prefix='horos-import-syntax-') as directory:
     for name, syntax in [('implicit', '1.2.840.10008.1.2'), ('explicit', '1.2.840.10008.1.2.1'), ('big', '1.2.840.10008.1.2.2')]:
         (p/name).write_bytes(fixture(syntax))
         (p/('us-'+name)).write_bytes(fixture(syntax, '1.2.840.10008.5.1.4.1.1.6.1'))
+        for bits, vr in [(32, 'OF'), (64, 'OD')]:
+            valid = pixel_map(syntax, bits, vr)
+            (p/f'{vr}-{name}').write_bytes(valid)
+            (p/f'{vr}-{name}-short').write_bytes(valid[:-8])
+            (p/f'{vr}-{name}-wrong').write_bytes(pixel_map(syntax, 96 - bits, vr))
+        (p/f'OW-{name}').write_bytes(pixel_map(syntax, 64, 'OW'))
     (p/'sr').write_bytes(fixture('1.2.840.10008.1.2', '1.2.840.10008.5.1.4.1.1.88.11', image=False))
     (p/'missing').write_bytes(fixture('1.2.840.10008.1.2.1', image=False))
     (p/'overflow').write_bytes(fixture('1.2.840.10008.1.2.1', frame_count=9223372036854775807))
@@ -148,6 +185,13 @@ with tempfile.TemporaryDirectory(prefix='horos-import-syntax-') as directory:
         for case, private in malformed.items():
             (p/f'invalid-un-{name}-{case}').write_bytes(fixture(syntax, ultrasound_sop, private=private))
     (p/'icon-encapsulated').write_bytes(fixture('1.2.840.10008.1.2.1', private=icon_sequence()))
+    # The first read starts at the Part 10 marker. Straddle the end of its
+    # window with the next tag, then exercise a seek over a large private OB.
+    explicit = '1.2.840.10008.1.2.1'
+    prefix = len(fixture(explicit, image=False)) + 12
+    for name, length in [('split-header', 128 + 4096 - 4 - prefix), ('large-private-value', 1024 * 1024)]:
+        private = element((9, 0x1060), 'OB', bytes(length))
+        (p/name).write_bytes(fixture(explicit, private=private))
     frag = lambda tag, length: struct.pack('<HHI', 0xFFFE, tag, length)
     for case, fragments in {'icon-unterminated': frag(0xE000, 0) + frag(0xE000, 4) + b'abcd',
                             'icon-fragment-overrun': frag(0xE000, 0) + frag(0xE000, 4096) + b'abcd' + frag(0xE0DD, 0),
@@ -178,6 +222,15 @@ rules = (root/'Modules/IsiXDatabase/Sources/DatabaseImportRules.swift').read_tex
 routed = database.find('} else if isDeflatedDICOM(triageFile) {')
 checked = database.find('let isDicomFile = DicomFile.isDICOMFile(srcPath, compressed:')
 assert 0 <= routed < checked, 'deflated files are not routed before the probe'
+assert 'guard !triageFile.readFailed else { return }' in database[routed:checked], \
+    'a failed preamble read could route an incoming file to deletion'
+probed = database.index('mayTranscode: &mayTranscode, triage: triageFile)', checked)
+assert 'guard !triageFile.readFailed else { return }' in database[probed:database.index('if isDicomFile {', probed)], \
+    'an I/O error reading a private syntax could route an incoming file to deletion'
+stack = database.index('let stack = EnhancedImportTriage.assess(triageFile)', checked)
+decision = database.index('IncomingScanRules.triageRefusal(', stack)
+assert 'guard !triageFile.readFailed else { return }' in database[stack:decision], \
+    'a failed metadata or fragment read could be treated as an admission decision'
 assert 'conversion.convertScanned(deflatedPathArray, mode: .decompress)' in database, \
     'deflated files are not queued for decompression whatever the compression setting'
 # +isDICOMFile: was Objective-C++ in DicomFile.mm; it is Swift now
@@ -197,7 +250,8 @@ else:
     for line in ('let probe = IsiXDCMTKFileProbe.inspectFile(atPath: file)',
                  'compressed?.pointee = ObjCBool(probe.compressed)', 'image?.pointee = ObjCBool(probe.image)',
                  'mayTranscode?.pointee = ObjCBool(probe.mayTranscode)',
-                 'if probe.privateTransferSyntax, let file,\n               WrappedImageFragments.isDICOMFileWithPrivateTransferSyntax(atPath: file)'):
+                 'guard probe.privateTransferSyntax, let file else { return false }',
+                 'WrappedImageFragments.isDICOMFileWithPrivateTransferSyntax(triage ?? DICOMTriageFile(path: file))'):
         assert line in classification, line
 assert 'IncomingScanRules.queuesForConversion(mayTranscode: mayTranscode.boolValue' in database
 assert 'mayTranscode && (' in rules

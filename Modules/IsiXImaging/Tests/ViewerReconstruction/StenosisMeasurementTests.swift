@@ -777,6 +777,49 @@ private let margins = (0...10).map { Double($0) / 10 }
         #expect(plain.allSatisfy { $0.wall == nil } && Stenosis.plaque(of: plain, step: 1, limits: Stenosis.PlaqueLimits()) == nil)
     }
 
+    /// The same artery closed by plaque of 60 HU along three of its eleven
+    /// sections: the volume has them, whole. In a fourth section without
+    /// contrast at the centerline the lumen lies beside it, in a fifth the
+    /// vessel lies on the myocardium: they are left out, and counted.
+    @Test func thePlaqueOfAnOcclusionIsInTheVolumeAndWhatIsLeftOutIsCounted() throws {
+        var settings = Stenosis.Settings(vessel: .coronary)
+        settings.step = 1
+        let limits = try #require(settings.plaque)
+        func wall(_ r: Double) -> Double { r <= 2.7 ? 80 : r <= 3.3 ? 0 : -90 }
+        func open(_ x: Double, _ y: Double) -> Double { (x * x + y * y).squareRoot() <= 1.5 ? 400 : wall((x * x + y * y).squareRoot()) }
+        func closed(_ x: Double, _ y: Double) -> Double { (x * x + y * y).squareRoot() <= 1.5 ? 60 : wall((x * x + y * y).squareRoot()) }
+        func beside(_ x: Double, _ y: Double) -> Double { ((x - 1.7) * (x - 1.7) + y * y).squareRoot() <= 0.9 ? 400 : wall((x * x + y * y).squareRoot()) }
+        func onMuscle(_ x: Double, _ y: Double) -> Double { x < -2.5 ? 100 : closed(x, y) }
+        func measured(_ anatomy: (Int) -> (Double, Double) -> Double) -> [Stenosis.Section] {
+            let sections = (0...10).map { SyntheticSection(blur: 0.2, anatomy: anatomy($0)) }
+            let places = (0...10).map {
+                Stenosis.Place(position: Double($0), relativePosition: Double($0) / 10,
+                               frame: Stenosis.Frame(point: SIMD3(0, 0, Double($0)), tangent: SIMD3(0, 0, 1), normal: SIMD3(0, 1, 0)))
+            }
+            return Stenosis.sections(at: places, settings: settings, reference: 9...10, proximalReference: 0...2) {
+                sections[min(max(Int($0.z.rounded()), 0), 10)].sample($0)
+            }.sections
+        }
+
+        let occluded = measured { (4...6).contains($0) ? closed : open }
+        #expect(occluded.filter(\.lacksContrast).map(\.position) == [4, 5, 6])
+        let plaque = try #require(Stenosis.plaque(of: occluded, step: 1, limits: limits))
+        #expect(plaque.sectionCount == 11 && plaque.occludedCount == 3 && plaque.withoutLumenCount == 0 && plaque.withoutWallCount == 0)
+        let vessel: Double = .pi * 3.3 * 3.3, lumen: Double = .pi * 1.5 * 1.5
+        let put: Double = vessel * 11 - lumen * 8
+        #expect(abs(plaque.vesselVolume - vessel * 11) < 0.1 * vessel * 11, "vessel: \(plaque.vesselVolume) of \(vessel * 11) mm³")
+        #expect(abs(plaque.plaqueVolume - put) < 0.12 * put, "plaque: \(plaque.plaqueVolume) of \(put) mm³")
+        #expect(abs(plaque.vesselVolume - plaque.lumenVolume - plaque.plaqueVolume) < 1e-6)
+        // The whole vessel of an occluded section is plaque, with none of it calcium.
+        let whole = try #require(occluded[5].wall)
+        #expect(whole.plaqueArea == whole.vesselArea && whole.bandAreas[3] == 0)
+
+        let doubtful = measured { $0 == 4 ? beside : $0 == 5 ? onMuscle : open }
+        #expect(doubtful[4].lacksContrast && doubtful[5].lacksContrast)
+        let rest = try #require(Stenosis.plaque(of: doubtful, step: 1, limits: limits))
+        #expect(rest.sectionCount == 9 && rest.occludedCount == 0 && rest.withoutLumenCount == 2 && rest.withoutWallCount == 0 && rest.stretchCount == 11)
+    }
+
     @Test func aStretchWithoutCalciumMeasuresEachSectionAsItsCenterlineFindsIt() throws {
         var settings = Stenosis.Settings()
         settings.step = 2.5
@@ -989,7 +1032,7 @@ private let margins = (0...10).map { Double($0) / 10 }
         #expect(kept.isValid && kept.lumenTaken == nil && kept.calciumBeside)
         // Without contrast at the centerline nothing was taken: there was no lumen.
         let none = Stenosis.section(at: 0.5, position: 1, frame: frame, settings: settings, contrast: referenceContrast) { _ in 60 }
-        #expect(!none.isValid && none.lumenTaken == nil)
+        #expect(!none.isValid && none.lumenTaken == nil && none.lacksContrast && !taken.lacksContrast && !kept.lacksContrast)
 
         // In the stretch: left out of the numbers, and counted; outside the
         // reference, the narrowest lumen may be among them.
@@ -997,6 +1040,7 @@ private let margins = (0...10).map { Double($0) / 10 }
         let result = try #require(Stenosis.result(of: stretch, reference: 2.5...3))
         #expect(result.minimumArea == 5 && result.takenByCalciumCount == 1 && result.takenByHandCount == 0)
         #expect(result.takenByCalciumOutsideReference && result.calciumBesideCount == 1 && result.sectionsWithContrast == 4)
+        #expect(result.withoutContrastCount == 0 && !result.withoutContrastOutsideReference)
         let inReference = try #require(Stenosis.result(of: stretch, reference: 0.5...3))
         #expect(inReference.takenByCalciumCount == 1 && !inReference.takenByCalciumOutsideReference)
     }
@@ -1918,12 +1962,17 @@ private let margins = (0...10).map { Double($0) / 10 }
         let size = 161
         // One point: a disc. Off the plane, it is taken onto it.
         let dot = Stenosis.erasedMask([Stenosis.Erasure(points: [SIMD3(1, -2, 0.7)], radius: 0.5)], frame: frame, size: size, pixel: 0.1)
-        #expect(abs(Double(dot.filter { $0 }.count) * 0.01 - .pi * 0.25) < 0.05)
+        let disc = Double(dot.filter { $0 }.count) * 0.01
+        #expect(abs(disc - Double.pi * 0.25) < 0.05)
         // The section's x axis is the tangent across the normal: −x here.
-        #expect(dot[(80 - 20) * size + 80 - 10] && !dot[80 * size + 80])
+        let across: Int = 60 * size + 70, center: Int = 80 * size + 80
+        #expect(dot[across])
+        #expect(!dot[center])
         // Two points: the discs and the band between them.
         let line = Stenosis.erasedMask([Stenosis.Erasure(points: [SIMD3(-1, 0, 0), SIMD3(1, 0, 0)], radius: 0.2)], frame: frame, size: size, pixel: 0.1)
-        #expect(abs(Double(line.filter { $0 }.count) * 0.01 - (2 * 0.4 + .pi * 0.04)) < 0.25)
+        let erased = Double(line.filter { $0 }.count) * 0.01
+        let expected = 2 * 0.4 + Double.pi * 0.04
+        #expect(abs(erased - expected) < 0.25)
         #expect(Stenosis.erasedMask([Stenosis.Erasure(points: [], radius: 1)], frame: frame, size: size, pixel: 0.1).allSatisfy { !$0 })
     }
 
@@ -1984,6 +2033,53 @@ private let margins = (0...10).map { Double($0) / 10 }
         let erased = try #require(Stenosis.result(of: sections, reference: 2...3))
         #expect(erased.minimumArea == 12 && erased.correctedCount == 0)
         #expect(erased.takenByHandCount == 1 && erased.takenByCalciumCount == 0)
+        #expect(erased.withoutContrastCount == 0 && !erased.withoutContrastOutsideReference)
+    }
+
+    /// A vessel of 350 HU in tissue of 40 HU, occluded or left with a lumen
+    /// whose partial volume dims the centerline below the least contrast, for
+    /// 10 mm of a stretch of 40: the sections there are not in the numbers,
+    /// which grade the lumen beside them, and the result says so.
+    @Test(arguments: [(Stenosis.Vessel.carotid, 5.0, 0.0), (.carotid, 5.0, 0.6), (.carotid, 5.0, 0.7), (.carotid, 5.0, 0.8),
+                      (.coronary, 3.0, 0.0), (.coronary, 3.0, 0.6)])
+    func anOccludedOrNearlyOccludedVesselSaysItsSectionsWithoutContrastWereLeftOut(vessel: Stenosis.Vessel, healthy: Double, left: Double) throws {
+        var settings = Stenosis.Settings(vessel: vessel)
+        settings.step = 2
+        func tube(_ diameter: Double) -> SyntheticSection {
+            SyntheticSection(settings: settings, blur: 0.45) { x, y in (x * x + y * y).squareRoot() < diameter / 2 ? 350 : 40 }
+        }
+        let whole = tube(healthy), tight = tube(left)
+        let length = 40.0
+        func along(_ t: Double) -> Stenosis.Frame {
+            Stenosis.Frame(point: SIMD3(0, 0, t * length), tangent: SIMD3(0, 0, 1), normal: SIMD3(0, 1, 0))
+        }
+        func measured(_ sample: @escaping (SIMD3<Double>) -> Float) -> [Stenosis.Section] {
+            Stenosis.sections(from: 0, to: 1, length: length, settings: settings, frame: along, sample: sample)
+        }
+        let sections = measured { p in (13...23).contains(p.z) ? tight.sample(p) : whole.sample(p) }
+        #expect(sections.count == 21)
+        for section in sections { #expect(section.lacksContrast == (13...23).contains(section.position)) }
+
+        let proximal = Stenosis.defaultProximalReference(stretch: length), distal = Stenosis.defaultReference(stretch: length)
+        func degree(_ sections: [Stenosis.Section], _ distal: ClosedRange<Double>) throws -> Stenosis.Result {
+            try #require(vessel == .coronary ? Stenosis.result(of: sections, proximal: proximal, distal: distal)
+                                             : Stenosis.result(of: sections, reference: distal))
+        }
+        let result = try degree(sections, distal)
+        #expect(result.withoutContrastCount == 5 && result.withoutContrastOutsideReference)
+        #expect(result.takenByCalciumCount == 0 && result.takenByHandCount == 0 && result.sectionsWithContrast == 16)
+        // What the numbers alone say of it: no stenosis.
+        #expect(abs(result.nascetByDiameter) < 1 && abs(result.nascetByArea) < 1)
+
+        // All of them within the reference: counted, and no lumen of the
+        // stretch outside it is missing.
+        let within = try degree(sections, 12...40)
+        #expect(within.withoutContrastCount == 5 && !within.withoutContrastOutsideReference)
+
+        // The same vessel without the lesion leaves no section out.
+        let healthyResult = try degree(measured(whole.sample), distal)
+        #expect(healthyResult.withoutContrastCount == 0 && !healthyResult.withoutContrastOutsideReference)
+        #expect(healthyResult.sectionsWithContrast == 21)
     }
 
     /// A lumen of radius r at (cx, cy) with an edge that falls from `value`
@@ -2029,6 +2125,142 @@ private let margins = (0...10).map { Double($0) / 10 }
         #expect(corrected[0].corrected && corrected[0].area < sections[0].area * 0.6)
         for i in 1..<sections.count { #expect(!corrected[i].corrected && corrected[i].area == sections[i].area) }
         #expect(try #require(Stenosis.result(of: corrected, reference: reference)).correctedCount == 1)
+    }
+
+    // MARK: - The minimum diameter
+
+    @Test func theWidthOfAMaskCountsItsPixelsWhole() {
+        func width(_ columns: Int, _ rows: Int) -> Double {
+            let size = 21
+            let mask = (0..<(size * size)).map { (4..<(4 + columns)).contains($0 % size) && (4..<(4 + rows)).contains($0 / size) }
+            return Stenosis.minimumWidth(of: mask, size: size)
+        }
+        #expect(width(0, 0) == 0)
+        for (columns, rows, expected) in [(1, 1, 1.0), (2, 1, 1), (1, 12, 1), (12, 1, 1), (10, 10, 10)] {
+            #expect(abs(width(columns, rows) - expected) < 1e-9, "\(columns) × \(rows): \(width(columns, rows))")
+        }
+    }
+
+    /// Without blur, the diameter of a tube is its own wherever the
+    /// centerline falls between the samples.
+    @Test(arguments: [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0])
+    func theDiameterOfATubeIsItsOwnWhereverItLiesOnTheGrid(diameter: Double) {
+        let settings = Stenosis.Settings(vessel: .coronary)
+        let errors = (0..<12).map { i -> Double in
+            let x = settings.pixel * Double(i) / 12, y = settings.pixel * Double((i * 5) % 12) / 12
+            return Stenosis.section(at: 0, position: 0, frame: frame, settings: settings) { p in
+                ((p.x - x) * (p.x - x) + (p.y - y) * (p.y - y)).squareRoot() <= diameter / 2 ? 400 : 0
+            }.minDiameter - diameter
+        }
+        #expect(abs(errors.reduce(0, +) / 12) <= 0.05, "\(diameter) mm: \(errors)")
+    }
+
+    /// The margin around calcium takes a lumen of 1.2 mm down to a sliver:
+    /// what is left of it has a width as long as it has an area.
+    @Test func aLumenLeftAsASliverHasAWidth() {
+        var settings = Stenosis.Settings(vessel: .coronary)
+        let section = SyntheticSection(settings: settings, blur: 0.2) { x, y in
+            (x * x + y * y).squareRoot() <= 0.6 ? 400 : (0.8...2.5).contains(x) && abs(y) < 2 ? 1200 : 0
+        }
+        var thinnest = Double.infinity
+        for margin in 0...20 {
+            settings.calciumMargin = Double(margin) / 10
+            let measured = Stenosis.section(at: 0, position: 0, frame: frame, settings: settings, contrast: 400, sample: section.sample)
+            guard measured.area > 0 else { continue }
+            #expect(measured.minDiameter >= settings.pixel - 1e-9, "margin \(settings.calciumMargin) mm: \(measured.area) mm² and \(measured.minDiameter) mm")
+            thinnest = min(thinnest, measured.minDiameter)
+        }
+        #expect(thinnest < 2.5 * settings.pixel, "\(thinnest) mm")
+    }
+
+    // MARK: - The limit of the measure
+
+    /// A tube of 350 HU in tissue of 40, `healthy` mm across and `narrow` from
+    /// 8 to 12 mm of a stretch of 20, its middle `off` mm from the centerline,
+    /// with `beside` added to its anatomy; its sections, 2 mm apart.
+    private func tube(_ vessel: Stenosis.Vessel, healthy: Double, narrow: Double, off: Double = 0,
+                      beside: @escaping (Double, Double) -> Bool = { _, _ in false }) -> [Stenosis.Section] {
+        var settings = Stenosis.Settings(vessel: vessel)
+        settings.step = 2
+        func across(_ diameter: Double) -> SyntheticSection {
+            SyntheticSection(settings: settings, blur: 0.3) { x, y in
+                ((x - off) * (x - off) + y * y).squareRoot() <= diameter / 2 || beside(x, y) ? 350 : 40
+            }
+        }
+        let wide = across(healthy), tight = across(narrow)
+        return Stenosis.sections(from: 0, to: 1, length: 20, settings: settings) { t in
+            Stenosis.Frame(point: SIMD3(0, 0, t * 20), tangent: SIMD3(0, 0, 1), normal: SIMD3(0, 1, 0))
+        } sample: { p in (7.5...12.5).contains(p.z) ? tight.sample(p) : wide.sample(p) }
+    }
+
+    /// A vessel wider than the limit of its mode is measured as the circle of
+    /// that limit: the sections it cuts say so, and the result says whether
+    /// the reference or the narrowest section is one of them.
+    @Test(arguments: [(Stenosis.Vessel.carotid, 24.0, 12.0, 0.0, false), (.carotid, 22.0, 17.0, 0.0, true),
+                      (.carotid, 12.0, 8.0, 3.0, false), (.coronary, 10.0, 3.0, 0.0, false)])
+    func aVesselWiderThanTheLimitSaysItsLumenWasCut(vessel: Stenosis.Vessel, healthy: Double, narrow: Double, off: Double, minimumToo: Bool) throws {
+        let sections = tube(vessel, healthy: healthy, narrow: narrow, off: off)
+        #expect(sections.count == 11 && sections.allSatisfy(\.isValid))
+        for section in sections {
+            #expect(section.lumenAtLimit == (minimumToo || !(7.5...12.5).contains(section.position)), "at \(section.position) mm")
+        }
+        let proximal = Stenosis.defaultProximalReference(stretch: 20), distal = Stenosis.defaultReference(stretch: 20)
+        for result in [Stenosis.result(of: sections, reference: distal), Stenosis.result(of: sections, proximal: proximal, distal: distal)] {
+            let result = try #require(result)
+            #expect(result.referenceAtLimit && result.atLimitCount == (minimumToo ? 11 : 8))
+            #expect(result.minimumAtLimit == minimumToo && result.minimumDiameterAtLimit == minimumToo)
+        }
+    }
+
+    /// A vessel within the limit is not marked, nor is a carotid beside a
+    /// jugular that the limit crosses: the degrees are the vessel's.
+    @Test(arguments: [(6.0, 3.0, false), (14.0, 7.0, false), (6.0, 3.0, true)])
+    func aVesselWithinTheLimitSaysNothingOfIt(healthy: Double, narrow: Double, jugular: Bool) throws {
+        // 12 mm across, half a millimetre from the wall of the healthy vessel.
+        let sections = tube(.carotid, healthy: healthy, narrow: narrow) { x, y in
+            jugular && ((x - healthy / 2 - 6.5) * (x - healthy / 2 - 6.5) + y * y).squareRoot() <= 6
+        }
+        #expect(!sections.contains { $0.lumenAtLimit })
+        let result = try #require(Stenosis.result(of: sections, reference: Stenosis.defaultReference(stretch: 20)))
+        #expect(result.atLimitCount == 0 && !result.referenceAtLimit && !result.minimumAtLimit && !result.minimumDiameterAtLimit)
+        #expect(abs(result.referenceArea - .pi * healthy * healthy / 4) < 0.06 * result.referenceArea, "\(result.referenceArea) mm²")
+        #expect(abs(result.nascetByArea - 75) < 3 && abs(result.nascetByDiameter - 50) < 3, "\(result.nascetByArea) % and \(result.nascetByDiameter) %")
+    }
+
+    /// A reference is on the same part of the vessel after the start of the
+    /// stretch moved, whichever way the stretch was marked: on a centerline of
+    /// 100 mm, marked from 20 to 60 mm or from 80 to 40 mm along it.
+    @Test(arguments: [(0.2, 0.6), (0.8, 0.4)], [-5.0, 0, 5, 12])
+    func aReferenceStaysOnItsPartOfTheVesselWhenTheStartMoves(marked: (Double, Double), by mm: Double) throws {
+        let (start, end) = marked
+        let direction = end > start ? 1.0 : -1.0
+        let newStart = start + direction * mm / 100
+        // A distal reference and a proximal one, away from the start.
+        for reference in [30.0...40.0, 14.0...20.0] {
+            let kept = try #require(Stenosis.reference(reference, whenStartMovesFrom: start, to: newStart, end: end, length: 100))
+            for (before, after) in [(reference.lowerBound, kept.lowerBound), (reference.upperBound, kept.upperBound)] {
+                #expect(abs((start + direction * before / 100) - (newStart + direction * after / 100)) < 1e-9)
+            }
+            #expect(kept.upperBound <= 40 - mm + 1e-9)
+        }
+    }
+
+    @Test func aReferenceTheStretchNoLongerHoldsIsCutOrGoes() throws {
+        func moved(_ reference: ClosedRange<Double>, to newStart: Double) -> ClosedRange<Double>? {
+            Stenosis.reference(reference, whenStartMovesFrom: 0.2, to: newStart, end: 0.6, length: 100)
+        }
+        // Line 1 goes into the proximal reference: what is left of it, down to 2 mm.
+        let cut = try #require(moved(0...10, to: 0.26))
+        #expect(abs(cut.lowerBound) < 1e-9 && abs(cut.upperBound - 4) < 1e-9)
+        #expect(moved(0...10, to: 0.29) == nil)
+        #expect(moved(0...10, to: 0.35) == nil)
+        // One that was already shorter goes only when it is cut.
+        let short = try #require(moved(12...13, to: 0.3))
+        #expect(abs(short.lowerBound - 2) < 1e-9 && abs(short.upperBound - 3) < 1e-9)
+        #expect(moved(12...13, to: 0.325) == nil)
+        // Line 1 crosses line 2: the stretch runs back from it, past the reference.
+        #expect(moved(30...40, to: 0.8) == nil)
+        #expect(Stenosis.reference(5...10, whenStartMovesFrom: 0.8, to: 0.6, end: 0.7, length: 100) == nil)
     }
 
     @Test func aNeighbouringVesselSoftTissueAndNoContrastStayOut() {

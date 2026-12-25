@@ -108,8 +108,8 @@ public extension ViewerController {
         return horos_windowWillClose
     }
 
-    /// The window does not close while the toolbar is customized or with
-    /// Option held; with Shift held, every viewer closes instead.
+    /// The window does not close while the toolbar is customized, with
+    /// Option held, or when the user keeps ROIs that would be lost; with Shift held, every viewer closes instead.
     @objc(windowShouldClose:)
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if horos_toolbar?.customizationPaletteIsRunning == true { return false }
@@ -124,7 +124,7 @@ public extension ViewerController {
             return false
         }
 
-        return true
+        return ViewerUnstoredROIs.allowsLeaving([self])
     }
 
     @objc(windowDidMiniaturize:)

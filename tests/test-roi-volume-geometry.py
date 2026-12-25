@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Analytical ROI volume from ImagePositionPatient, not SpacingBetweenSlices."""
+"""Analytical ROI volume from ImagePositionPatient, not SpacingBetweenSlices.
+
+And what the ROI Manager and the label of a structure say of it: the volume of a
+group that has slices without ROI between its ROIs is marked as incomplete, and
+the follow-up of lesions does not take it as a measurement.
+"""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -170,10 +175,58 @@ precondition(ROIVolumeGeometry.volume(
     seriesOrigins: [origin(z: 0), origin(z: 5)],
     interpolateMissing: false, meshPointCount: 0) == nil)
 
+// The measurements of a group: a sphere of 30 mm on slices of 5 mm.
+let sphere = stride(from: -15.0, through: 15, by: 5).map { (z: $0, area: Double.pi * max(225 - $0 * $0, 0) / 100) }
+let sphereOrigins = sphere.map { SIMD3(0, 0, $0.z) }
+func group(without missing: Set<Double>) -> ROIGroupMeasurements {
+    let occupied = sphere.filter { $0.area > 0 && !missing.contains($0.z) }
+    return ROIGroupMeasurements.measure(occupied.map {
+        ROIGroupSlice(area: $0.area, origin: (0, 0, $0.z), normal: (0, 0, 1), count: 1, spacing: 5, section: nil)
+    }, origins: sphereOrigins)
+}
+func number(_ text: String?) -> String? { text?.replacingOccurrences(of: ",", with: ".") }
+
+let whole = group(without: [])
+precondition(whole.gapCount == 0 && whole.gapText == nil && number(whole.volumeText) == "11.8 cm³", "\(whole)")
+let oneGap = group(without: [0])
+precondition(oneGap.gapCount == 1 && number(oneGap.volumeText) == "5.105 cm³ (incomplete)", "\(oneGap) \(oneGap.volumeText ?? "nil")")
+precondition(oneGap.gapText?.hasSuffix(": 1") == true)
+// Every other slice: no interval is left to measure, and the reason is said.
+let alternate = group(without: [-5, 5])
+precondition(alternate.volume == 0 && alternate.gapCount == 2 && alternate.volumeText == "Slices without ROI", "\(alternate)")
+precondition(alternate.gapText?.hasSuffix(": 2") == true)
+// A single slice has no volume, and nothing missing between its ROIs.
+let single = group(without: [-10, -5, 5, 10])
+precondition(single.volume == 0 && single.gapCount == 0 && single.volumeText == nil && single.gapText == nil)
+
 print("PASS: physical trapezoid on regular/uneven/gap/disconnected/coronal phantoms; SBS ignored; mesh unused")
 '''
+sources = root / 'Horos/Sources'
+measurements = (sources / 'ROIGroupMeasurements.swift').read_text(encoding='utf-8')
+
+
+def between(text, start, end):
+    begin = text.index(start)
+    return text[begin:text.index(end, begin)]
+
+
+# The values of a slice, without what reads them from a ROI, and the measurements whole.
+group = ('import Foundation\nimport simd\n'
+         + between(measurements, 'struct ROIGroupSlice: Sendable {', '    /// Brush bytes belong') + '}\n'
+         + between(measurements, 'struct ROIGroupMeasurements: Sendable {', '/// Only structures seen in this viewer'))
+
+lesions = (sources / 'ViewerLesionSources.swift').read_text(encoding='utf-8')
+assert 'guard measurement.volume > 0, measurement.gapCount == 0 else { continue }' in lesions, \
+    'the follow-up of lesions takes a volume with slices left out'
+label = (sources / 'ROI+Label.swift').read_text(encoding='utf-8')
+assert '_textualBoxLine2 = measurements.volumeText as NSString?' in label, 'the label of a structure has a volume text of its own'
+manager = (sources / 'ROIManagerController.swift').read_text(encoding='utf-8')
+assert 'return result.volumeText ?? "—"' in manager and 'measurements[group.name]?.gapText ?? ""' in manager, \
+    'the ROI Manager does not say what a volume leaves out'
+
 with tempfile.TemporaryDirectory(prefix='horos-roi-volume-') as d:
     p = Path(d)
+    (p / 'group.swift').write_text(group)
     (p / 'main.swift').write_text(code)
     subprocess.run([
         'xcrun', 'swiftc',
@@ -181,6 +234,9 @@ with tempfile.TemporaryDirectory(prefix='horos-roi-volume-') as d:
         str(root / 'Horos/Sources/ROILineGeometry.swift'),
         str(root / 'Horos/Sources/ROIIntersliceGeometry.swift'),
         str(root / 'Horos/Sources/ROIVolumeGeometry.swift'),
+        str(root / 'Modules/IsiXROI/Sources/ROIVolumeDiameters.swift'),
+        str(root / 'Modules/IsiXROI/Sources/ROIPointsBetween.swift'),
+        str(p / 'group.swift'),
         str(p / 'main.swift'), '-o', str(p / 'test')
     ], check=True)
     subprocess.run([str(p / 'test')], check=True)

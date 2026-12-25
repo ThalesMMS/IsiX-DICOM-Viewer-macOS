@@ -1,3 +1,13 @@
+//  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS)
+//
+//  This file is free software: you can redistribute it and/or modify it under the
+//  terms of the GNU Lesser General Public License as published by the Free
+//  Software Foundation, version 3 of the License.
+//
+//  It is distributed in the hope that it will be useful, but WITHOUT ANY
+//  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+//  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
+
 import Foundation
 
 /// Whether the destination holds a study or a series, and how many instances.
@@ -69,5 +79,16 @@ public enum RemoteInventory {
         guard let value else { return nil }
         let trimmed = value.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0")))
         return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+extension RemotePresence {
+    /// `trustingPresence`: see `BackupPlanner`.
+    func covers(_ expected: Int, trustingPresence: Bool) -> Bool {
+        switch self {
+        case .absent: false
+        case .present(nil): trustingPresence
+        case .present(let count?): count >= expected
+        }
     }
 }

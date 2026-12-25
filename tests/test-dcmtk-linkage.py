@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 from dcmtk_build import ROOT, INSTALL, dcmtk_flags
 
-IMPLEMENTATION_UID = '1.2.276.0.7230010.3.0.3.7.0'
+IMPLEMENTATION_UID = '1.2.276.0.7230010.3.0.3.7.1'
 # The single authority for the compiled source: the original archive of one
 # upstream commit, verified by its SHA-256 and extracted read-only, unpatched.
 SOURCES = 'Horos/Scripts/external-sources.json'
@@ -20,7 +20,7 @@ assert entry['url'] == 'https://codeload.github.com/DCMTK/dcmtk/tar.gz/' + pin, 
 assert entry['archive'] == 'dcmtk-' + pin + '.tar.gz' and entry['root'] == 'dcmtk-' + pin
 assert re.fullmatch('[0-9a-f]{64}', entry['sha256']), entry['sha256']
 assert entry['readOnly'] is True and entry['sourcePatches'] == []
-assert entry['version'] == '3.7.0+', entry['version']
+assert entry['version'] == '3.7.1+', entry['version']
 project=(ROOT/'Horos.xcodeproj/project.pbxproj').read_text()
 assert 'Binaries/dcmtk-source' not in project
 for name in ('HorosDIMSEPolicy.swift','HorosDIMSEAssociationPolicy.swift','IsiXDCMTKGetUser.mm',
@@ -82,7 +82,7 @@ if '--source-only' in sys.argv:
     raise SystemExit(0)
 dcmtk_flags('dcmnet','dcmqrdb','dcmtls')
 configuration=(INSTALL/'include/dcmtk/config/osconfig.h').read_text()
-assert '#define PACKAGE_VERSION "3.7.0"' in configuration
+assert '#define PACKAGE_VERSION "3.7.1"' in configuration
 assert '#define PACKAGE_VERSION_SUFFIX "+"' in configuration
 print('PASS: pinned upstream archive, installed library version, build graph and application-owned DIMSE policy agree')
 

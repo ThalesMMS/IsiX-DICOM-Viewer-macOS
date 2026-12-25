@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXDatabase
 import IsiXDICOMNetwork
 
 /// The methods that act on the application, the browser and the viewers:
@@ -72,13 +73,16 @@ extension XMLRPCInterface {
     /// Method: OpenDB
     ///
     /// Parameters:
-    /// path: path of the folder containing the 'Horos Data' folder
+    /// path: path of the folder containing the 'IsiX Data' folder, or of the database's own folder
     ///
-    /// if path is valid, but not DB is found, OsiriX will create a new one
+    /// if path is valid, but no DB is found, a new one is created. A database
+    /// that cannot be opened or created, a Database.sql that is no index and
+    /// the folder of a Horos database that was never opened here from the
+    /// interface leave the database shown as it is.
     ///
     /// Example: {path: "/Users/antoinerosset/Documents/"}
     ///
-    /// Response: {error: "0"}
+    /// Response: {error: "0"}; {error: "-1"} when the database is not opened
     @objc(OpenDatabase:error:)
     public func openDatabase(_ paramDict: NSDictionary?, error: NSErrorPointer) -> NSDictionary? {
         Self.answering(error) {
@@ -88,9 +92,34 @@ extension XMLRPCInterface {
             guard FileManager.default.fileExists(atPath: path) else {
                 return Self.answer(-1)
             }
-            showInBrowser(DicomDatabase(atPath: path))
+            // The interface asks before it opens a Horos database, which converts its index.
+            let directory = DatabaseLocation.baseDirectory(forPath: path)
+            if let directory, DatabaseLocation.horosDataDirectory(forChosenPath: path) == directory {
+                reportNotOpened(path, because: .horosDatabase)
+                return Self.answer(-1)
+            }
+            // An index that is open may be locked by a write, and one with a journal is
+            // whole again only once it is opened: neither can be judged from outside.
+            let index = ((directory ?? path) as NSString).appendingPathComponent(DatabaseLocation.indexFileName)
+            if DicomDatabase.existingDatabase(atPath: path) == nil, FileManager.default.fileExists(atPath: index),
+               !FileManager.default.fileExists(atPath: index + "-journal"), !HorosHoldsDatabaseIndex(index) {
+                reportNotOpened(path, because: .unrecognizedIndex)
+                return Self.answer(-1)
+            }
+            // Opened before the browser leaves the database it shows, and closes its viewers.
+            guard let database = DicomDatabase(atPath: path) else {
+                reportNotOpened(path, because: .notOpened)
+                return Self.answer(-1)
+            }
+            showInBrowser(database)
             return Self.answer(0)
         }
+    }
+
+    /// Reports an OpenDB that leaves the database shown.
+    private func reportNotOpened(_ path: String, because refusal: RISRequestAlert.DatabaseRefusal) {
+        NSLog("XML-RPC OpenDB kept the database shown: %@", refusal.rawValue)
+        RISRequestAlert.report(RISRequestAlert.databaseNotOpened(at: path, because: refusal), code: -1)
     }
 
     /// Method: CloseAllWindows
@@ -112,9 +141,19 @@ extension XMLRPCInterface {
         onMainRunLoop { [processGraph] in processGraph.browserWindow?.browser.database = database.value }
     }
 
-    /// Searches the browser's list for `text`, from the main run loop.
-    private func searchInBrowser(_ text: String) {
-        onMainRunLoop { [processGraph] in processGraph.browserWindow?.browser.searchString = text }
+    /// Searches the browser's list for `text` in `field`, whichever field the
+    /// user searched last, from the main run loop. That one stays the field of
+    /// the next launch.
+    private func searchInBrowser(_ text: String, in field: StudySearchRules.Field) {
+        onMainRunLoop { [processGraph] in
+            guard let browser = processGraph.browserWindow?.browser else { return }
+            let cell = browser.horos_searchField?.cell as? NSSearchFieldCell
+            let menu = cell?.searchMenuTemplate
+            browser.applySearchType(field.rawValue, item: menu?.item(withTag: field.rawValue))
+            // The menu shown is a copy of the template, made when the template is set.
+            cell?.searchMenuTemplate = menu
+            browser.searchString = text
+        }
     }
 
     @objc(closeAllWindowsMainThread:)
@@ -224,7 +263,7 @@ extension XMLRPCInterface {
             guard let patientName = RISRequestRules.nonEmptyText(Self.parameter(paramDict, "PatientName")) else {
                 try Self.fail(400)
             }
-            searchInBrowser(patientName)
+            searchInBrowser(patientName, in: .patientName)
             return Self.answer(0)
         }
     }
@@ -234,7 +273,7 @@ extension XMLRPCInterface {
     /// Parameters:
     /// PatientID: patient ID
     ///
-    /// Example: {id: "0123456789"}
+    /// Example: {PatientID: "0123456789"}
     ///
     /// Response: {error: "0"}
     @objc(DisplayStudyListByPatientId:error:)
@@ -243,7 +282,7 @@ extension XMLRPCInterface {
             guard let patientID = RISRequestRules.nonEmptyText(Self.parameter(paramDict, "PatientID")) else {
                 try Self.fail(400)
             }
-            searchInBrowser(patientID)
+            searchInBrowser(patientID, in: .patientID)
             return Self.answer(0)
         }
     }

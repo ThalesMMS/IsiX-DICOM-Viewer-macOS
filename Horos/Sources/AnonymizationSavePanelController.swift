@@ -49,6 +49,40 @@ public final class AnonymizationSavePanelController: AnonymizationPanelControlle
     /// Valid after Save As... Atomic and retained in the former header; it is
     /// set and read on the main thread.
     @objc public var outputDir: String!
+    private(set) var creatingTeachingCases = false
+
+    /// Only the browser can create copies in a live database. Other clients
+    /// that present the same save panel keep their three original actions.
+    func offerTeachingCases() {
+        guard let view = window?.contentView,
+              let cancel = view.subviews.compactMap({ $0 as? NSButton }).first(where: {
+                  $0.action == #selector(actionCancel(_:))
+              }) else { return }
+        let button = NSButton(title: NSLocalizedString("Create Teaching Cases…", comment: ""), target: self,
+                              action: #selector(createTeachingCases(_:)))
+        button.identifier = NSUserInterfaceItemIdentifier("createTeachingCases")
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        view.addSubview(button)
+        NSLayoutConstraint.activate([
+            button.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            button.trailingAnchor.constraint(lessThanOrEqualTo: cancel.leadingAnchor, constant: -12),
+            button.firstBaselineAnchor.constraint(equalTo: cancel.firstBaselineAnchor)
+        ])
+        if let window {
+            let requiredWidth = view.fittingSize.width
+            if requiredWidth > view.bounds.width {
+                window.setContentSize(NSSize(width: requiredWidth, height: view.bounds.height))
+            }
+        }
+    }
+
+    @objc private func createTeachingCases(_ sender: NSButton) {
+        guard let window, let parent = window.sheetParent else { return }
+        creatingTeachingCases = true
+        end = 0 // Deliberately ignore the ordinary sheet's field replacement preferences.
+        parent.endSheet(window)
+    }
 
     @objc(initWithTags:values:)
     public required convenience init(tags shownDcmTags: [Any]!, values: [Any]!) {

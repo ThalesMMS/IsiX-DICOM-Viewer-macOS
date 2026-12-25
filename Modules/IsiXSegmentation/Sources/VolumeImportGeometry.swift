@@ -109,6 +109,46 @@ public struct VolumeImportGeometry: Equatable, Sendable {
                                     voxelOffset: voxelOffset, halved: halved)
     }
 
+    /// One image of a series, as it is handed to ITK.
+    public struct Slice: Equatable, Sendable {
+        public var width: Int
+        public var height: Int
+        /// Where its first voxel is, in millimetres.
+        public var originX: Double, originY: Double, originZ: Double
+        public var pixelSpacingX: Double, pixelSpacingY: Double, sliceInterval: Double
+        /// The voxels between the start of the series' volume and its own
+        /// first one; nil when it has none, or when they are not asked for.
+        public var voxelOffset: Int?
+
+        public init(width: Int, height: Int, originX: Double, originY: Double, originZ: Double,
+                    pixelSpacingX: Double, pixelSpacingY: Double, sliceInterval: Double, voxelOffset: Int?) {
+            (self.width, self.height) = (width, height)
+            (self.originX, self.originY, self.originZ) = (originX, originY, originZ)
+            (self.pixelSpacingX, self.pixelSpacingY, self.sliceInterval) = (pixelSpacingX, pixelSpacingY, sliceInterval)
+            self.voxelOffset = voxelOffset
+        }
+    }
+
+    /// The geometry of the series of `slices`, imported for `slice` and
+    /// `halve` as above. Images of one matrix are a volume, placed as the
+    /// first one. Images of several matrices are none, and the whole of them
+    /// is refused; one of them has its own size, place and spacing, and starts
+    /// where its own voxels do: the images before it take each its own area.
+    public static func of(slices: [Slice], slice: Int, halve: Bool) -> VolumeImportGeometry? {
+        guard let first = slices.first else { return nil }
+        func geometry(_ image: Slice) -> VolumeImportGeometry {
+            of(width: image.width, height: image.height, sliceCount: slices.count,
+               originX: image.originX, originY: image.originY, originZ: image.originZ,
+               pixelSpacingX: image.pixelSpacingX, pixelSpacingY: image.pixelSpacingY,
+               sliceInterval: image.sliceInterval, slice: slice, halve: halve)
+        }
+        if slices.allSatisfy({ $0.width == first.width && $0.height == first.height }) { return geometry(first) }
+        guard slices.indices.contains(slice), let offset = slices[slice].voxelOffset else { return nil }
+        var one = geometry(slices[slice])
+        one.voxelOffset = offset
+        return one
+    }
+
     /// The voxels of odd x, y and z of the `width` x `height` x `depth`
     /// volume at `data`, x fastest: the volume halved along every axis by
     /// taking one voxel of each 2 x 2 x 2 block, without interpolating.

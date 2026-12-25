@@ -49,16 +49,20 @@ public enum CalibrationNumber {
     /// in `locale` nor in en_US_POSIX, not finite, beyond float, or a nonzero
     /// value float rounds to zero.
     public static func parse(_ text: String, locale: Locale) -> Float? {
+        guard let number = double(text, locale: locale), abs(number) <= Double(Float.greatestFiniteMagnitude) else { return nil }
+        let result = Float(number)
+        return number != 0 && result == 0 ? nil : result
+    }
+
+    /// The same number in double precision: nil when `text` is empty, not a
+    /// whole number in `locale` nor in en_US_POSIX, or not finite.
+    public static func double(_ text: String, locale: Locale) -> Double? {
         let entry = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if entry.isEmpty { return nil }
         for candidate in [locale, Locale(identifier: "en_US_POSIX")] {
             let scanner = Scanner(string: entry)
             scanner.locale = candidate
-            if let number = scanner.scanDouble(), scanner.isAtEnd, number.isFinite, abs(number) <= Double(Float.greatestFiniteMagnitude) {
-                let result = Float(number)
-                if number != 0 && result == 0 { return nil }
-                return result
-            }
+            if let number = scanner.scanDouble(), scanner.isAtEnd, number.isFinite { return number }
         }
         return nil
     }

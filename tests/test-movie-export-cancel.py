@@ -12,9 +12,10 @@ path=sources.source_path('QuicktimeExport')
 source=(subprocess.check_output(['git','show',sys.argv[1]+':'+str(path.relative_to(root))]).decode('utf-8') if len(sys.argv)>1 else sources.source_text('QuicktimeExport'))
 a=source.index('            fileName = panel.url?.path')+len('            fileName = panel.url?.path')
 a=source.index('        }',a)+len('        }')
-# The write follows: a revision whose write raised kept its result in a variable;
-# one whose write throws returns it from the guard.
-ends=[source.find(m,a) for m in ('        var returned: String? = nil','        do {\n            return try HorosObjCException.throwing')]
+# Stop at the writer boundary. Accepting the save panel must leave the
+# destination intact until the writer succeeds.
+ends=[source.find(m,a) for m in ('        var returned: String? = nil','        do {\n            return try HorosObjCException.throwing',
+                               '        do {\n            guard let fileName else')]
 b=min(e for e in ends if e>=0)
 body=source[a:b]
 code=r'''
@@ -36,10 +37,11 @@ for response in [NSApplication.ModalResponse.cancel, .abort, .stop] {
   fail("rejected save request modified destination or reported success")
  }
 }
-if request(path, NSApplication.ModalResponse.OK.rawValue) != path || FileManager.default.fileExists(atPath: path) {
- fail("accepted overwrite did not proceed")
+if request(path, NSApplication.ModalResponse.OK.rawValue) != path ||
+   (try? Data(contentsOf: URL(fileURLWithPath: path))) != original {
+ fail("accepted overwrite must preserve the original until finalization")
 }
-print("PASS: Cancel/Abort/Stop preserve existing bytes and return nil; accepted overwrite proceeds")
+print("PASS: Cancel/Abort/Stop return nil and even OK preserves existing bytes before encoding")
 '''.replace('BODY',body)
 with tempfile.TemporaryDirectory(prefix='horos-movie-cancel-') as folder:
  p=Path(folder);(p/'main.swift').write_text(code)

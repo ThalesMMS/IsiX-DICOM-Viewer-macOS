@@ -1445,7 +1445,7 @@
             <toolbar key="toolbar" implicitIdentifier="C832A200-6D92-46DB-AC0C-AB843AF7212F" autosavesConfiguration="NO" allowsUserCustomization="NO" showsBaselineSeparator="NO" displayMode="iconOnly" sizeMode="regular" id="1102">
                 <allowedToolbarItems>
                     <toolbarItem implicitItemIdentifier="NSToolbarFlexibleSpaceItem" id="1118"/>
-                    <toolbarItem implicitItemIdentifier="0B43AA69-31E5-44AA-B706-1735CB33FB64" label="मार्गदर्शन" paletteLabel="Navigation" id="1105">
+                    <toolbarItem implicitItemIdentifier="0B43AA69-31E5-44AA-B706-1735CB33FB64" label="मार्गदर्शन" paletteLabel="मार्गदर्शन" id="1105">
                         <nil key="toolTip"/>
                         <size key="minSize" width="49" height="25"/>
                         <size key="maxSize" width="53" height="25"/>
@@ -1464,7 +1464,7 @@
                             </connections>
                         </segmentedControl>
                     </toolbarItem>
-                    <toolbarItem implicitItemIdentifier="49D15368-6723-47A7-8F90-2CD6E81BC31D" label="मिटाएँ" paletteLabel="Delete" image="NSRemoveTemplate" id="1114">
+                    <toolbarItem implicitItemIdentifier="49D15368-6723-47A7-8F90-2CD6E81BC31D" label="मिटाएँ" paletteLabel="मिटाएँ" image="NSRemoveTemplate" id="1114">
                         <nil key="toolTip"/>
                         <size key="minSize" width="40" height="25"/>
                         <size key="maxSize" width="40" height="25"/>
@@ -1481,7 +1481,7 @@
                             <binding destination="-2" name="enabled" keyPath="self.isUnlocked" id="1172"/>
                         </connections>
                     </toolbarItem>
-                    <toolbarItem implicitItemIdentifier="EDE26A27-4F8F-44D6-90DF-4D7D43114E1B" label="बनाएं" paletteLabel="Create" image="NSAddTemplate" id="1122">
+                    <toolbarItem implicitItemIdentifier="EDE26A27-4F8F-44D6-90DF-4D7D43114E1B" label="बनाएं" paletteLabel="बनाएं" image="NSAddTemplate" id="1122">
                         <nil key="toolTip"/>
                         <size key="minSize" width="40" height="25"/>
                         <size key="maxSize" width="40" height="25"/>
@@ -1498,7 +1498,7 @@
                             <binding destination="-2" name="enabled" keyPath="self.isUnlocked" id="1173"/>
                         </connections>
                     </toolbarItem>
-                    <toolbarItem implicitItemIdentifier="A9FB2C16-102A-4508-B57E-3A3E5D2040DD" label="प्रमाणीकरण" paletteLabel="Authentication" image="NSLockUnlockedTemplate" id="1103">
+                    <toolbarItem implicitItemIdentifier="A9FB2C16-102A-4508-B57E-3A3E5D2040DD" label="प्रमाणीकरण" paletteLabel="प्रमाणीकरण" image="NSLockUnlockedTemplate" id="1103">
                         <nil key="toolTip"/>
                         <size key="minSize" width="40" height="25"/>
                         <size key="maxSize" width="40" height="25"/>
@@ -1517,7 +1517,7 @@
                             <action selector="lockAutoQRWindow:" target="-2" id="1121"/>
                         </connections>
                     </toolbarItem>
-                    <toolbarItem implicitItemIdentifier="BE0D9FAA-22E1-4631-9644-AEE8E82702C6" label="उदाहरण सूची" paletteLabel="Instances List" id="1165" userLabel="Toolbar Item - Instances List">
+                    <toolbarItem implicitItemIdentifier="BE0D9FAA-22E1-4631-9644-AEE8E82702C6" label="उदाहरण सूची" paletteLabel="उदाहरण सूची" id="1165" userLabel="Toolbar Item - Instances List">
                         <nil key="toolTip"/>
                         <size key="minSize" width="100" height="25"/>
                         <size key="maxSize" width="212" height="25"/>

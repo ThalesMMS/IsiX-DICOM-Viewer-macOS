@@ -13,7 +13,8 @@
 import CoreData
 import Foundation
 
-/// Retrieve-and-view on the host viewer, as one session per requested item.
+/// Retrieve-and-view on the host viewer, as one session per requested item, and
+/// what the viewers say of every other transfer to this computer.
 ///
 /// Double-clicking a query result starts the configured transport and opens the
 /// existing 2D viewer as soon as anything viewable has landed. This type keeps
@@ -28,6 +29,12 @@ import Foundation
 /// (cancelled or ended with losses), *complete* (every expected instance
 /// imported and the inventory confirmed) or *unverified* (the peer's counters
 /// agree but no confirmed inventory exists).
+///
+/// A retrieve nobody double-clicked (the plain Retrieve command, the history, a
+/// link, an automatic one) has a session too, from its transfer: whoever opens
+/// the study meanwhile sees that it is arriving, or that it ended short. It
+/// waits to open nothing, hurries no import, and is forgotten once it has ended
+/// whole, or with nothing to compare what arrived with.
 
 @objc public enum RetrieveViewingPhase: Int {
     case waiting = 0      // transfer started, nothing local yet
@@ -47,18 +54,30 @@ public final class RetrieveViewingState: NSObject {
     @objc public let failedCount: Int
     @objc public let inventoryConfirmed: Bool
     @objc public let viewerOpened: Bool
+    /// Asked for by a double click, which opens it; false for a transfer the
+    /// viewers only follow.
+    let opensViewer: Bool
 
     init(studyInstanceUID: String, seriesInstanceUID: String, phase: RetrieveViewingPhase, localCount: Int,
-         expectedCount: Int, failedCount: Int, inventoryConfirmed: Bool, viewerOpened: Bool) {
+         expectedCount: Int, failedCount: Int, inventoryConfirmed: Bool, viewerOpened: Bool, opensViewer: Bool) {
         self.studyInstanceUID = studyInstanceUID; self.seriesInstanceUID = seriesInstanceUID; self.phase = phase
         self.localCount = localCount; self.expectedCount = expectedCount; self.failedCount = failedCount
         self.inventoryConfirmed = inventoryConfirmed; self.viewerOpened = viewerOpened
+        self.opensViewer = opensViewer
         super.init()
     }
 
     /// What the viewer draws over the image. Empty when nothing is in flight
     /// and the retrieve ended complete, so a finished series looks like any other.
-    @objc public var overlayText: String {
+    @objc public var overlayText: String { overlayText(localCount: localCount) }
+
+    /// The same for a viewer that shows `shown` instances: that many are here
+    /// before the transfer has counted any.
+    func overlayText(showing shown: () -> Int) -> String {
+        overlayText(localCount: localCount > 0 ? localCount : shown())
+    }
+
+    private func overlayText(localCount: Int) -> String {
         let expected = expectedCount > 0 ? " of \(expectedCount)" : ""
         switch phase {
         case .waiting:
@@ -81,6 +100,39 @@ public final class RetrieveViewingState: NSObject {
 
     /// True while MPR/3D must not assume a complete volume.
     @objc public var isPartial: Bool { phase == .waiting || phase == .receiving || phase == .interrupted }
+}
+
+/// A reconstruction consumes a snapshot. Even a confirmed inventory cannot
+/// make an older set of pixels current. A study-level count is never compared
+/// with the number of frames in a series.
+enum ReconstructionSourceStatus: Int, Comparable {
+    case local, complete, unverified, receiving, interrupted, stale
+
+    static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+
+    static func status(_ state: RetrieveViewingState?, changed: Bool, wasTracked: Bool) -> Self {
+        if changed { return .stale }
+        guard let state else { return wasTracked ? .unverified : .local }
+        switch state.phase {
+        case .waiting, .receiving: return .receiving
+        case .interrupted: return .interrupted
+        case .unverified: return .unverified
+        case .complete: return state.inventoryConfirmed ? .complete : .unverified
+        }
+    }
+
+    var permitsWholeVolume: Bool { self == .local || self == .complete }
+
+    var message: String {
+        switch self {
+        case .local: return ""
+        case .complete: return NSLocalizedString("Source inventory confirmed", comment: "")
+        case .receiving: return NSLocalizedString("Preview · receiving source images", comment: "")
+        case .interrupted: return NSLocalizedString("Preview · transfer interrupted", comment: "")
+        case .unverified: return NSLocalizedString("Preview · source inventory unverified", comment: "")
+        case .stale: return NSLocalizedString("Source changed · reopen from the updated 2D viewer", comment: "")
+        }
+    }
 }
 
 /// Reloads of an open viewer are coalesced: at most one per `delay`, and never
@@ -137,6 +189,10 @@ public final class RefreshCoalescer: NSObject {
 public final class RetrieveViewing: NSObject, @unchecked Sendable {
     @objc public static let shared = RetrieveViewing()
     @objc public static let stateDidChangeNotification = Notification.Name("HorosRetrieveViewingStateDidChange")
+    /// The transfer of a whole study has ended, and nobody calls
+    /// `transferEnded` for what was asked of it later. The object is the study's
+    /// UID; posted on the thread of the transfer.
+    static let studyTransferDidFinishNotification = Notification.Name("HorosStudyTransferDidFinish")
 
     private struct Entry {
         var seriesInstanceUID: String
@@ -146,11 +202,18 @@ public final class RetrieveViewing: NSObject, @unchecked Sendable {
         var failedCount = 0
         var inventoryConfirmed = false
         var viewerOpened = false
+        /// Double-clicked: a viewer opens on its first image.
+        var opensViewer = true
+        /// The transfers of the item to this computer under way.
+        var transfers = 0
         var cancelled = false
         var startedAt: TimeInterval
         var firstImageAt: TimeInterval?
         var finishedAt: TimeInterval?
         var reloads = 0
+
+        /// The transfer runs (or just ended) and the viewer it opens is not yet open.
+        var isPending: Bool { opensViewer && !viewerOpened && finishedAt == nil }
     }
 
     /// Guards `entries`, `lastImportNudge` and `lastShownStudyChecks`.
@@ -164,14 +227,23 @@ public final class RetrieveViewing: NSObject, @unchecked Sendable {
 
     // MARK: pending items
 
-    /// The item was double-clicked. Idempotent for the same study/series.
+    /// The item was double-clicked. Idempotent for the same study/series. A
+    /// transfer the viewers only followed becomes one that opens a viewer.
     @objc(beginStudyUID:seriesUID:at:)
     @discardableResult
     public func begin(studyUID: String, seriesUID: String, at now: TimeInterval) -> Bool {
         guard !studyUID.isEmpty else { return false }
         lock.lock(); defer { lock.unlock() }
         let key = Self.key(studyUID, seriesUID)
-        if let existing = entries[key], existing.finishedAt == nil { return false }
+        if var existing = entries[key], existing.finishedAt == nil {
+            if existing.opensViewer { return false }
+            existing.opensViewer = true
+            existing.viewerOpened = false
+            existing.startedAt = now
+            existing.firstImageAt = nil
+            entries[key] = existing
+            return true
+        }
         entries[key] = Entry(seriesInstanceUID: seriesUID, phase: .waiting, startedAt: now)
         return true
     }
@@ -179,14 +251,13 @@ public final class RetrieveViewing: NSObject, @unchecked Sendable {
     /// Pending: transfer running (or just ended) and the viewer is not yet open.
     @objc public var pendingStudyUIDs: [String] {
         lock.lock(); defer { lock.unlock() }
-        return entries.filter { !$0.value.viewerOpened && $0.value.finishedAt == nil }.map { $0.key.components(separatedBy: "|")[0] }
+        return entries.filter { $0.value.isPending }.map { $0.key.components(separatedBy: "|")[0] }
     }
 
     @objc(isPendingStudyUID:seriesUID:)
     public func isPending(studyUID: String, seriesUID: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard let entry = entries[Self.key(studyUID, seriesUID)] else { return false }
-        return !entry.viewerOpened && entry.finishedAt == nil
+        return entries[Self.key(studyUID, seriesUID)]?.isPending ?? false
     }
 
     /// Whether a database batch carrying these studies concerns a pending item.
@@ -195,9 +266,47 @@ public final class RetrieveViewing: NSObject, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         let wanted = Set(studyUIDs)
         return entries.contains { entry in
-            !entry.value.viewerOpened && entry.value.finishedAt == nil
-                && wanted.contains(entry.key.components(separatedBy: "|")[0])
+            entry.value.isPending && wanted.contains(entry.key.components(separatedBy: "|")[0])
         }
+    }
+
+    // MARK: transfers
+
+    /// Images of the item begin to arrive at this computer, whoever asked for
+    /// them. The session of a double click is the item's; without one, it has a
+    /// session that opens nothing.
+    func transferBegan(studyUID: String, seriesUID: String, at now: TimeInterval) {
+        guard !studyUID.isEmpty else { return }
+        let key = Self.key(studyUID, seriesUID)
+        lock.lock()
+        if seriesUID.isEmpty {
+            // The study brings its series again: what an earlier retrieve of
+            // one of them left out no longer answers for it.
+            entries = entries.filter { !($0.key.hasPrefix(key) && $0.key != key && $0.value.finishedAt != nil && $0.value.phase != .complete) }
+        }
+        if let existing = entries[key], existing.finishedAt == nil {
+            entries[key]?.transfers += 1
+        } else {
+            entries[key] = Entry(seriesInstanceUID: seriesUID, phase: .receiving, opensViewer: false, transfers: 1, startedAt: now)
+        }
+        lock.unlock()
+        notify(studyUID)
+    }
+
+    /// A transfer that `transferBegan` announced has ended; the item's session
+    /// ends with the last one under way. When who asked for it calls
+    /// `transferEnded` later, that ends instead the session of a double click
+    /// (`settles`), whose last images may still have to open the viewer, and
+    /// that of a transfer that may go on (`resumes`).
+    func transferFinished(studyUID: String, seriesUID: String, settles: Bool, resumes: Bool, cancelled: Bool, expected: Int, failed: Int,
+                          inventoryConfirmed: Bool, localCount: Int, at now: TimeInterval) {
+        update(studyUID, seriesUID, direct: true) { entry in
+            entry.transfers = max(entry.transfers - 1, 0)
+            guard entry.transfers == 0, !resumes, !(settles && entry.opensViewer) else { return }
+            Self.end(&entry, cancelled: cancelled, expected: expected, failed: failed, inventoryConfirmed: inventoryConfirmed,
+                     localCount: localCount, at: now)
+        }
+        if !settles && seriesUID.isEmpty { NotificationCenter.default.post(name: Self.studyTransferDidFinishNotification, object: studyUID) }
     }
 
     // MARK: transitions
@@ -230,9 +339,7 @@ public final class RetrieveViewing: NSObject, @unchecked Sendable {
     /// state follows it.
     @objc(importedCountChangedForStudyUID:seriesUID:localCount:)
     public func importedCountChanged(studyUID: String, seriesUID: String, localCount: Int) {
-        lock.lock(); let direct = entries[Self.key(studyUID, seriesUID)] != nil; lock.unlock()
-        guard direct else { return }
-        update(studyUID, seriesUID) { entry in
+        update(studyUID, seriesUID, direct: true) { entry in
             guard localCount > entry.localCount else { return }
             entry.localCount = localCount
             if entry.finishedAt != nil { entry.phase = Self.finalPhase(entry) }
@@ -241,18 +348,30 @@ public final class RetrieveViewing: NSObject, @unchecked Sendable {
 
     /// The transfer thread ended. `failed` counts sub-operations the peer or the
     /// receiver reported as failed; `expected` the peer's announced total.
+    /// Nothing ends while another transfer of the item is under way: that one
+    /// ends it. One that has ended is changed only by a confirmed listing: a
+    /// retrieve refused later interrupted nothing.
     @objc(transferEndedForStudyUID:seriesUID:cancelled:received:expected:failed:inventoryConfirmed:localCount:at:)
     public func transferEnded(studyUID: String, seriesUID: String, cancelled: Bool, received: Int, expected: Int,
                               failed: Int, inventoryConfirmed: Bool, localCount: Int, at now: TimeInterval) {
-        update(studyUID, seriesUID) { entry in
-            entry.finishedAt = now
-            entry.expectedCount = max(entry.expectedCount, expected)
-            entry.failedCount = failed
-            entry.inventoryConfirmed = inventoryConfirmed
-            entry.localCount = max(entry.localCount, localCount)
-            entry.cancelled = cancelled
-            entry.phase = Self.finalPhase(entry)
+        update(studyUID, seriesUID, direct: true) { entry in
+            guard entry.transfers == 0, entry.finishedAt == nil || (inventoryConfirmed && !cancelled) else { return }
+            Self.end(&entry, cancelled: cancelled, expected: expected, failed: failed, inventoryConfirmed: inventoryConfirmed,
+                     localCount: localCount, at: now)
         }
+    }
+
+    private static func end(_ entry: inout Entry, cancelled: Bool, expected: Int, failed: Int, inventoryConfirmed: Bool,
+                            localCount: Int, at now: TimeInterval) {
+        entry.finishedAt = now
+        // While it arrived, the count was of all the node listed: a confirmed
+        // end leaves out what the node cannot send, which is no loss.
+        entry.expectedCount = inventoryConfirmed ? expected : max(entry.expectedCount, expected)
+        entry.failedCount = failed
+        entry.inventoryConfirmed = inventoryConfirmed
+        entry.localCount = max(entry.localCount, localCount)
+        entry.cancelled = cancelled
+        entry.phase = finalPhase(entry)
     }
 
     private static func finalPhase(_ entry: Entry) -> RetrieveViewingPhase {
@@ -265,7 +384,9 @@ public final class RetrieveViewing: NSObject, @unchecked Sendable {
 
     @objc(expectedCountForStudyUID:seriesUID:expected:)
     public func expectedCount(studyUID: String, seriesUID: String, expected: Int) {
-        update(studyUID, seriesUID) { $0.expectedCount = max($0.expectedCount, expected) }
+        update(studyUID, seriesUID, direct: true) { entry in
+            if entry.finishedAt == nil { entry.expectedCount = max(entry.expectedCount, expected) }
+        }
     }
 
     /// The viewer that showed this item closed, or the item was dropped: the
@@ -280,17 +401,31 @@ public final class RetrieveViewing: NSObject, @unchecked Sendable {
         lock.lock(); entries.removeAll(); lock.unlock()
     }
 
-    private func update(_ study: String, _ series: String, _ change: (inout Entry) -> Void) {
+    /// Changes the session of the item; `direct`, of that item alone, and not
+    /// of the study its series is of.
+    private func update(_ study: String, _ series: String, direct: Bool = false, _ change: (inout Entry) -> Void) {
         lock.lock()
         var found = false
         if var entry = entries[Self.key(study, series)] {
-            change(&entry); entries[Self.key(study, series)] = entry; found = true
-        } else if series.isEmpty == false, var entry = entries[Self.key(study, "")] {
+            change(&entry)
+            entries[Self.key(study, series)] = isForgotten(entry, of: study) ? nil : entry
+            found = true
+        } else if !direct, series.isEmpty == false, var entry = entries[Self.key(study, "")] {
             // A study item covers every series that lands under it.
-            change(&entry); entries[Self.key(study, "")] = entry; found = true
+            change(&entry)
+            entries[Self.key(study, "")] = isForgotten(entry, of: study) ? nil : entry
+            found = true
         }
         lock.unlock()
         if found { notify(study) }
+    }
+
+    /// A transfer the viewers only followed leaves nothing once it has ended
+    /// without a loss known: the series looks like any other. One of a series
+    /// stays while its study is said to have ended short, which it did not.
+    private func isForgotten(_ entry: Entry, of study: String) -> Bool {
+        guard !entry.opensViewer, entry.finishedAt != nil, entry.phase != .interrupted else { return false }
+        return entry.seriesInstanceUID.isEmpty || entries[Self.key(study, "")] == nil
     }
 
     // The state changes on transfer, import and viewer threads; its observers are
@@ -314,7 +449,8 @@ public final class RetrieveViewing: NSObject, @unchecked Sendable {
         guard let entry else { return nil }
         return RetrieveViewingState(studyInstanceUID: studyUID, seriesInstanceUID: entry.seriesInstanceUID, phase: entry.phase,
                                     localCount: entry.localCount, expectedCount: entry.expectedCount, failedCount: entry.failedCount,
-                                    inventoryConfirmed: entry.inventoryConfirmed, viewerOpened: entry.viewerOpened)
+                                    inventoryConfirmed: entry.inventoryConfirmed, viewerOpened: entry.viewerOpened,
+                                    opensViewer: entry.opensViewer)
     }
 
     /// Seconds from the double-click to the first usable image, or -1.
@@ -335,11 +471,12 @@ public final class RetrieveViewing: NSObject, @unchecked Sendable {
 
     /// A C-STORE for a pending study just completed. The importer runs on a
     /// timer; nudging it makes the instance visible sooner. Throttled so a burst
-    /// of stores asks once, and only while something is pending or receiving.
+    /// of stores asks once, and only while a double-clicked item is pending or
+    /// receiving: a study nobody looks at waits for the timer.
     @objc(importNudgeWantedForStudyUID:at:)
     public func importNudgeWanted(studyUID: String, at now: TimeInterval) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        let live = entries.contains { $0.key.hasPrefix(studyUID + "|") && $0.value.finishedAt == nil }
+        let live = entries.contains { $0.key.hasPrefix(studyUID + "|") && $0.value.opensViewer && $0.value.finishedAt == nil }
         guard live, now - lastImportNudge >= 0.5 else { return false }
         lastImportNudge = now
         return true

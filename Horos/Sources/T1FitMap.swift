@@ -65,6 +65,9 @@ public final class T1FitMapFilter: NSObject {
 /// grouped as the T2 fit map groups its echoes (per slice across movie frames,
 /// otherwise by position), each image's inversion time, repetition time and
 /// flip angle are read from its file, and IsiXImaging's T1Fitting fits them.
+/// Before an inversion recovery series is fitted, the user says whether it read
+/// several images per inversion, which its T1 is then corrected for: no
+/// attribute states it the same way for every scanner.
 @MainActor struct ViewerT1FitMap {
 
     unowned let viewer: ViewerController
@@ -81,14 +84,33 @@ public final class T1FitMapFilter: NSObject {
         let images = ViewerT2FitMap(viewer: viewer)
         let probe = images.pix(at: T1Fitting.Coordinate(movie: 0, slice: 0))
         let reader = AcquisitionReader()
-        let result = T1Fitting.map(groups: images.groups(), size: probe.map { (width: $0.pwidth, height: $0.pheight) }) { coordinate in
+        let groups = images.groups()
+        var acquisitions: [T1Fitting.Coordinate: T1Fitting.Acquisition] = [:]
+        // The files are read up to the first slice that is neither acquisition:
+        // the fit refuses the series there, and there is nothing to ask.
+        var inversionRecovery = false
+        for group in groups {
+            for coordinate in group {
+                if let pix = images.pix(at: coordinate) { acquisitions[coordinate] = reader.acquisition(of: pix) }
+            }
+            guard let method = T1Fitting.method(for: group.compactMap { acquisitions[$0] }) else { inversionRecovery = false; break }
+            if method == .inversionRecovery { inversionRecovery = true }
+        }
+        var lookLocker = false
+        if inversionRecovery {
+            guard let choice = Self.askLookLockerCorrection() else { return Outcome(reason: "cancelled") }
+            lookLocker = choice
+        }
+        let result = T1Fitting.map(groups: groups, size: probe.map { (width: $0.pwidth, height: $0.pheight) },
+                                   lookLockerCorrection: lookLocker) { coordinate in
             guard let pix = images.pix(at: coordinate) else { return nil }
             // The samples are copied only from an image of the first one's
             // size: those are the only ones the fit can read.
             let width = probe?.pwidth ?? 0, height = probe?.pheight ?? 0
             let samples = pix.pwidth == width && pix.pheight == height
                 ? pix.fImage.map { Array(UnsafeBufferPointer(start: $0, count: width * height)) } : nil
-            return T1Fitting.Image(width: pix.pwidth, height: pix.pheight, acquisition: reader.acquisition(of: pix), samples: samples)
+            return T1Fitting.Image(width: pix.pwidth, height: pix.pheight, acquisition: acquisitions[coordinate] ?? T1Fitting.Acquisition(),
+                                   samples: samples)
         }
 
         switch result {
@@ -107,6 +129,21 @@ public final class T1FitMapFilter: NSObject {
         }
     }
 
+    /// Whether to correct the T1 for several images read per inversion, not
+    /// checked to begin with; nil when the user gives the map up.
+    private static func askLookLockerCorrection() -> Bool? {
+        let alert = NSAlert()
+        alert.messageText = T1FitMapFilter.menuTitle
+        alert.informativeText = NSLocalizedString("Sequences that read several images after each inversion, such as Look-Locker and MOLLI, give an apparent T1 (T1*), shorter than the T1. The correction computes the T1 from it. Leave it off for a conventional inversion recovery series: it would make its values wrong.", comment: "Asked before the T1 map of an inversion recovery series")
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = NSLocalizedString("Apply the Look-Locker correction", comment: "Checkbox, off by default, before the T1 map of an inversion recovery series")
+        alert.suppressionButton?.state = .off
+        alert.addButton(withTitle: NSLocalizedString("OK", comment: ""))
+        alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return alert.suppressionButton?.state == .on
+    }
+
     /// The map in a new 2D viewer, with the window of its whole range and
     /// what became of the voxels as its subtitle.
     private func open(_ map: T1Fitting.SeriesMap, templates: [DCMPix], files: [Any], summary: String) {
@@ -118,6 +155,7 @@ public final class T1FitMapFilter: NSObject {
             guard let copy = template.copy() as? DCMPix else { return nil }
             copy.echotime = nil
             copy.fImage = first + index * pixels
+            copy.valuesWereReplaced = true
             copy.id = index
             copy.tot = templates.count
             copy.computePixMinPixMax()
@@ -152,18 +190,26 @@ public final class T1FitMapFilter: NSObject {
         }
     }
 
-    /// The acquisition and what became of the voxels, for the map's subtitle.
+    /// The acquisition, whether an inversion recovery was corrected for several
+    /// images read per inversion, and what became of the voxels, for the map's
+    /// subtitle.
     static func summary(of map: T1Fitting.SeriesMap) -> String {
         var names: [String] = []
-        for method in map.methods where !names.contains(name(of: method)) { names.append(name(of: method)) }
+        for method in map.methods where !names.contains(name(of: method, in: map)) { names.append(name(of: method, in: map)) }
         return String(format: NSLocalizedString("%1$@: %2$ld of %3$ld voxels fitted; %4$ld below the signal threshold, %5$ld not converged, %6$ld out of bounds", comment: "Subtitle of a T1 map: the acquisition, then the voxel counts"),
                       names.joined(separator: ", ") as NSString, map.counts.fitted, map.counts.total,
                       map.counts.belowThreshold, map.counts.notConverged, map.counts.outOfBounds)
     }
 
-    private static func name(of method: T1Fitting.Method) -> String {
+    private static func name(of method: T1Fitting.Method, in map: T1Fitting.SeriesMap) -> String {
         switch method {
-        case .inversionRecovery: return NSLocalizedString("Inversion recovery", comment: "T1 map acquisition")
+        case .inversionRecovery:
+            let correction = map.lookLockerCorrected
+                ? NSLocalizedString("with Look-Locker correction", comment: "Subtitle of a T1 map, in parentheses after Inversion recovery")
+                : map.isApparent
+                ? NSLocalizedString("apparent T1, without Look-Locker correction", comment: "Subtitle of a T1 map, in parentheses after Inversion recovery")
+                : NSLocalizedString("without Look-Locker correction", comment: "Subtitle of a T1 map, in parentheses after Inversion recovery")
+            return "\(NSLocalizedString("Inversion recovery", comment: "T1 map acquisition")) (\(correction))"
         case .variableFlipAngle: return NSLocalizedString("Variable flip angle", comment: "T1 map acquisition")
         }
     }

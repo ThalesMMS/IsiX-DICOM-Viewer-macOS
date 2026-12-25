@@ -45,15 +45,34 @@ import Foundation
 public struct SUVParameters: Equatable, Sendable {
     public var patientsWeight: Float = 0
     public var units: String?
+    public var suvType: String?
+    public var multipleAdministrations = false
+    public var acquisitionSource: String?
+    /// PS3.3 C.8.9.1 specifies BW when GML lacks an explicit SUV Type.
+    public var alreadyNormalized: Bool { units == "GML" && (suvType == nil || suvType == "BW") }
     public var decayCorrection: String?
     public var decayFactor: Float = 0
     public var radionuclideTotalDose: Float = 0
     public var halflife: Float = 0
-    /// Injection and acquisition as DICOM date-times (YYYYMMDDHHMMSS.FFFFFF),
+    /// Injection and acquisition as DICOM date-times with optional UTC offsets,
     /// set when the object carries all three of a date, an acquisition time
     /// and an injection time; the app parses them with its own date type.
     public var radiopharmaceuticalStartDateTime: String?
     public var acquisitionDateTime: String?
+    /// What tells the one instant a START series was corrected to
+    /// (SUVDecayReference): the series, the time the preference puts before
+    /// the acquisition and its attribute, the Decay Factor of the object (0
+    /// when it has none), the duration of its frame in seconds, and the
+    /// injection when the object gives its time of day alone.
+    public var seriesInstanceUID: String?
+    public var referenceDateTime: String?
+    public var referenceSource: String?
+    public var statedDecayFactor: Float = 0
+    public var frameDuration: Double?
+    public var injectionTimeOfDay: String?
+    /// Only the injection or only the acquisition states its UTC offset, and
+    /// the object has no Timezone Offset From UTC: the other was read with it.
+    public var utcOffsetIsInferred = false
     /// Philips' own SUV scale factor (7053,1000).
     public var philipsFactor: Float = 0
 
@@ -76,15 +95,19 @@ public struct SUVParameters: Equatable, Sendable {
 extension ImageAttributeReader {
     /// The values needed for SUV.
     public mutating func readSUVParameters(from dataset: DICOMAttributeSource) throws {
+        attributes.suv = SUVParameters()
+        needsTotalDoseCorrection = false
         if dataset.attributeValue(withName: "PatientsWeight") != nil {
             attributes.suv.patientsWeight = AttributeValueCoercion.float(AttributeValueCoercion.numberValue(dataset, "PatientsWeight", file: file))
         } else {
             attributes.suv.patientsWeight = 0
         }
         attributes.suv.units = dataset.attributeValue(withName: "Units") as? String
+        attributes.suv.suvType = (dataset.attributeValue(forKey: "0054,1006") as? String)?.trimmingCharacters(in: .whitespaces)
         attributes.suv.decayCorrection = dataset.attributeValue(withName: "DecayCorrection") as? String
 
-        // Decay Factor is not used: the correction is computed from the times.
+        // The object's Decay Factor is not used: the correction is computed
+        // from the times, and statedDecayFactor only checks them.
         attributes.suv.decayFactor = 1
 
         let radiopharmaceutical: DICOMAttributeSource
@@ -94,45 +117,103 @@ extension ImageAttributeReader {
         case .notASequence(let attribute):
             throw AttributeReadException.unrecognizedSelector("sequence", sentTo: attribute)
         case .items(let items):
+            guard items.count <= 1 else {
+                attributes.suv.multipleAdministrations = true
+                return
+            }
             guard let first = items.first else { return }
             radiopharmaceutical = first
         }
 
         attributes.suv.radionuclideTotalDose = try ParsedValue.float(radiopharmaceutical.attributeValue(withName: "RadionuclideTotalDose"))
         attributes.suv.halflife = try ParsedValue.float(radiopharmaceutical.attributeValue(withName: "RadionuclideHalfLife"))
-
-        var preferredDate: String?
-        var preferredTime: String?
-        let priority = SUVParameters.acquisitionTimePriority(context.suvAcquisitionTimeField)
-        var v = 0
-        while v < priority.count {
-            if preferredDate == nil, let value = try ParsedValue.dicomString("dateString", of: dataset.attributeValue(withName: priority[v])) {
-                preferredDate = value
-            }
-            v += 1
-            if preferredTime == nil, let value = try ParsedValue.dicomString("timeString", of: dataset.attributeValue(withName: priority[v])) {
-                preferredTime = value
-            }
-            v += 1
-        }
-
-        let injection = try ParsedValue.dicomString("timeString", of: radiopharmaceutical.attributeValue(withName: "RadiopharmaceuticalStartTime"))
-
-        // TM values from the DICOM adapter include fractional seconds. A fixed
-        // whole-second format rejects that suffix and silently leaves both SUV
-        // dates nil, so the app parses the combined DICOM DT value.
-        if let preferredDate, let preferredTime, let injection {
-            attributes.suv.radiopharmaceuticalStartDateTime = preferredDate + injection
-            attributes.suv.acquisitionDateTime = preferredDate + preferredTime
-        }
-
+        try readSUVTimes(from: dataset, radiopharmaceutical: radiopharmaceutical)
         needsTotalDoseCorrection = true
     }
 
-    /// An NM object places its image by the detector that made it, frame by
-    /// frame one slice further along.
+    private mutating func readSUVTimes(from dataset: DICOMAttributeSource, radiopharmaceutical: DICOMAttributeSource) throws {
+        var preferredDate: String?
+        var preferredTime: String?
+        let zone = (dataset.attributeValue(forKey: "0008,0201") as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
+        guard zone.isEmpty || ParsedValue.utcOffset(zone) != nil else { return }
+        let start = (radiopharmaceutical.attributeValue(forKey: "0018,1078") as? DICOMDateTimeValue)?.dicomDateTimeString(defaultOffset: zone)
+        let acquisition = (dataset.attributeValue(forKey: "0008,002A") as? DICOMDateTimeValue)?.dicomDateTimeString(defaultOffset: zone)
+        func statedOffset(_ dateTime: String?) -> String { String((dateTime ?? "").drop { $0 != "+" && $0 != "-" }) }
+        // A series, study or content date cannot establish the acquisition of
+        // a START image. The one the preference puts before the acquisition is
+        // read apart, to be compared with those of the whole series.
+        let priority = attributes.suv.decayCorrection == "START" ? ["AcquisitionDate", "AcquisitionTime"]
+            : SUVParameters.acquisitionTimePriority(context.suvAcquisitionTimeField)
+        var v = 0
+        while v < priority.count {
+            if priority[v] == "AcquisitionDate", let acquisition {
+                preferredDate = String(acquisition.prefix(8))
+                preferredTime = String(acquisition.dropFirst(8))
+                attributes.suv.acquisitionSource = "AcquisitionDateTime"
+                break
+            }
+            if let date = try ParsedValue.dicomString("dateString", of: dataset.attributeValue(withName: priority[v])),
+               let time = try ParsedValue.dicomString("timeString", of: dataset.attributeValue(withName: priority[v+1])) {
+                preferredDate = date
+                preferredTime = time + zone
+                attributes.suv.acquisitionSource = priority[v+1]
+                break
+            }
+            v += 2
+        }
+
+        guard let preferredDate, var preferredTime else { return }
+        // Both times are of the clock of the scanner. An offset that only one
+        // of them states is the other's too: without it, that one would be
+        // read in the time zone of this computer.
+        let acquisitionOffset = statedOffset(preferredTime), startOffset = statedOffset(start)
+        let offset = !zone.isEmpty ? zone : acquisitionOffset.isEmpty ? startOffset : acquisitionOffset
+        if acquisitionOffset.isEmpty { preferredTime += offset }
+        // A dose may have been administered on a different day. Only the
+        // legacy TM needs to borrow the acquisition date.
+        if let start {
+            attributes.suv.radiopharmaceuticalStartDateTime = startOffset.isEmpty ? start + offset : start
+        } else if let injection = try ParsedValue.dicomString("timeString", of: radiopharmaceutical.attributeValue(withName: "RadiopharmaceuticalStartTime")) {
+            attributes.suv.radiopharmaceuticalStartDateTime = preferredDate + injection + offset
+            attributes.suv.injectionTimeOfDay = injection + offset
+        } else { return }
+        attributes.suv.utcOffsetIsInferred = zone.isEmpty && acquisitionOffset.isEmpty != startOffset.isEmpty
+        attributes.suv.acquisitionDateTime = preferredDate + preferredTime
+        if attributes.suv.decayCorrection == "START" {
+            // The other times of the object are of the same clock.
+            readDecayReference(from: dataset, offset: offset)
+        }
+    }
+
+    /// What this image says of the instant its whole series was corrected to.
+    private mutating func readDecayReference(from dataset: DICOMAttributeSource, offset: String) {
+        attributes.suv.seriesInstanceUID = dataset.attributeValue(forKey: "0020,000E") as? String
+        attributes.suv.statedDecayFactor = (try? ParsedValue.float(dataset.attributeValue(forKey: "0054,1321"))) ?? 0
+        if let milliseconds = try? ParsedValue.double(dataset.attributeValue(forKey: "0018,1242")), milliseconds > 0 {
+            attributes.suv.frameDuration = milliseconds / 1000
+        }
+        let priority = SUVParameters.acquisitionTimePriority(context.suvAcquisitionTimeField)
+        for v in stride(from: 0, to: priority.count, by: 2) where attributes.suv.referenceDateTime == nil {
+            if priority[v] == "AcquisitionDate" { break }
+            if let date = try? ParsedValue.dicomString("dateString", of: dataset.attributeValue(withName: priority[v])),
+               let time = try? ParsedValue.dicomString("timeString", of: dataset.attributeValue(withName: priority[v+1])) {
+                attributes.suv.referenceDateTime = date + time + offset
+                attributes.suv.referenceSource = priority[v+1]
+            }
+        }
+    }
+
+    /// An NM object places its image by the detector that made it, slice by
+    /// slice along the normal of the image; a frame is the next slice unless
+    /// the object says which one it shows. The orientation of the detector
+    /// replaces the object's own only when it states one. When nothing tells
+    /// which of several detectors made the frame and they are oriented
+    /// differently, as those of an anterior and a posterior view are, the image
+    /// has no orientation: left and right could be the wrong way round.
     public mutating func readDetectorGeometry(from dataset: DICOMAttributeSource) throws {
         let detector: DICOMAttributeSource
+        var place = context.frame
+        var orientationIsUnknown = false
         switch dataset.sequence(named: "DetectorInformationSequence") {
         case .absent:
             return
@@ -140,7 +221,20 @@ extension ImageAttributeReader {
             throw AttributeReadException.unrecognizedSelector("sequence", sentTo: attribute)
         case .items(let items):
             guard let first = items.first else { return }
-            detector = first
+            let frames = NuclearMedicineFrames(dataset)
+            if let made = frames.detector(of: context.frame, among: items.count) {
+                detector = items[made.item]
+                place = made.framesBefore
+            } else {
+                detector = first
+                let orientations = try items.map(Self.statedOrientation)
+                orientationIsUnknown = !orientations.allSatisfy { stated in
+                    stated.count == orientations[0].count && zip(stated, orientations[0]).allSatisfy { abs($0 - $1) < 0.001 }
+                }
+            }
+            // The slice the frame shows, where the object numbers them: the
+            // phases of a gated study are the same slices, one after the other.
+            if let slice = frames.slice(of: context.frame) { place = slice }
         }
 
         if let ipp = detector.attributeArray(withName: "ImagePositionPatient"), ipp.count >= 3 {
@@ -150,32 +244,45 @@ extension ImageAttributeReader {
             attributes.geometry.isOriginDefined = true
         }
 
-        let step = attributes.geometry.spacingBetweenSlices != 0 ? attributes.geometry.spacingBetweenSlices : attributes.geometry.sliceThickness
-        attributes.geometry.originZ = attributes.geometry.originZ.addingProduct(Double(context.frame), step)
-
-        for j in 0..<6 { attributes.geometry.orientation[j] = 0 }
-
-        if let iop = detector.attributeArray(withName: "ImageOrientationPatient") {
-            var allZero = true
-            for value in iop {
-                if try ParsedValue.float(value) != 0 { allZero = false }
-            }
-
-            if !allZero {
+        if orientationIsUnknown {
+            attributes.geometry.orientation.replaceSubrange(0..<6, with: repeatElement(0, count: 6))
+        } else if let iop = detector.attributeArray(withName: "ImageOrientationPatient") {
+            if try !Self.statedOrientation(of: detector).isEmpty {
+                for j in 0..<6 { attributes.geometry.orientation[j] = 0 }
                 readCosines(iop, name: "ImageOrientationPatient")
             } else if attributes.geometry.orientation[0..<6].allSatisfy({ $0 == 0 }) {
                 // Neither the detector nor the object says: an axial image.
                 attributes.geometry.orientation.replaceSubrange(0..<6, with: [1, 0, 0, 0, 1, 0])
             }
         }
+
+        // Spacing Between Slices is measured along the normal of the first
+        // slice, and its sign says to which side the others lie.
+        let step = attributes.geometry.spacingBetweenSlices != 0 ? attributes.geometry.spacingBetweenSlices : attributes.geometry.sliceThickness
+        let origin = FramePosition.origin(ofPlaneAt: Double(place) * step,
+                                          from: [attributes.geometry.originX, attributes.geometry.originY, attributes.geometry.originZ],
+                                          normal: FramePosition.normal(ofOrientation: attributes.geometry.orientation))
+        attributes.geometry.originX = origin[0]
+        attributes.geometry.originY = origin[1]
+        attributes.geometry.originZ = origin[2]
     }
 
-    /// Philips writes its SUV scale factor in a private element; a value that
-    /// is not a number is logged and left out.
+    /// The Image Orientation (Patient) of a detector; empty when it has none, or
+    /// one of zeros, which states nothing.
+    private static func statedOrientation(of detector: DICOMAttributeSource) throws -> [Float] {
+        let cosines = try (detector.attributeArray(withName: "ImageOrientationPatient") ?? []).map { try ParsedValue.float($0) }
+        return cosines.allSatisfy { $0 == 0 } ? [] : cosines
+    }
+
+    /// Philips writes its SUV scale factor in a private element, which comes as
+    /// bytes from an Implicit VR file, or from one whose element passed through
+    /// a system that did not know it and is marked UN. Bytes that are not a
+    /// number are logged, and only a positive factor is taken.
     public mutating func readPhilipsFactor(from dataset: DICOMAttributeSource) {
         guard let value = dataset.attributeValue(forKey: "7053,1000") else { return }
         do {
-            attributes.suv.philipsFactor = try ParsedValue.float(value)
+            let factor = try ParsedValue.number(value).map { Float($0) } ?? ParsedValue.float(value)
+            if factor.isFinite && factor > 0 { attributes.suv.philipsFactor = factor }
         } catch let exception as AttributeReadException {
             NSLog("philipsFactor exception")
             NSLog("%@", exception.reason)

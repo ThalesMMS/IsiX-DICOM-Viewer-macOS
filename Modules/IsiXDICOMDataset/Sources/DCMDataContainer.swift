@@ -300,7 +300,7 @@ public class DCMDataContainer: NSObject {
         nextText(length).flatMap { DICOMCalendarDate.dicomTime($0) }
     }
     @objc(nextTimesWithLength:) public func nextTimes(withLength length: Int32) -> NSMutableArray? {
-        dates(length, needsNumber: true) { DICOMCalendarDate.dicomTime($0) }
+        dates(length, needsNumber: false) { DICOMCalendarDate.dicomTime($0) }
     }
     @objc(nextDateTimeWithLength:) public func nextDateTime(withLength length: Int32) -> DICOMCalendarDate? {
         nextText(length).flatMap { DICOMCalendarDate.dicomDateTime($0) }

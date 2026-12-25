@@ -64,7 +64,7 @@ public final class ROIEnhancementPlugin: IsiXPlugin, CustomStringConvertible {
 
     private func note(_ line: String) {
         journal.withLock { $0.append(line) }
-        log.notice("ROIEnhancement: \(line, privacy: .public)")
+        log.notice("ROIEnhancement: \(line, privacy: .private)")
     }
 
     func show(_ viewer: IsiXViewer) throws {

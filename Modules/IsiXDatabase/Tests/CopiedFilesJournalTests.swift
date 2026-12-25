@@ -87,6 +87,24 @@ import Testing
         journal.clear(left)
     }
 
+    @Test func anAttemptTheProcessDidNotSurviveIsKnownToTheNextLaunch() throws {
+        let (folder, journal, files) = try database(files: 2)
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let left = try leave(files, preset: "incoming", in: journal)
+        #expect(!journal.wasInterruptedInAttempt(left))
+        journal.beginAttempt(left)
+        // The process ends here: the batch is still found, once, with its files.
+        #expect(journal.wasInterruptedInAttempt(left))
+        #expect(journal.entriesLeftByEarlierRuns() == [left])
+        #expect(journal.read(left)?.files == files)
+        // Quitting cut the attempt short: it ended, and the next launch may try.
+        journal.endAttempt(left)
+        #expect(!journal.wasInterruptedInAttempt(left))
+        journal.beginAttempt(left)
+        journal.clear(left)
+        #expect(!FileManager.default.fileExists(atPath: journal.folder))
+    }
+
     @Test func aDatabaseFolderThatMovedIsStillReadRight() throws {
         let (folder, journal, files) = try database(files: 2)
         let moved = folder + "-moved"

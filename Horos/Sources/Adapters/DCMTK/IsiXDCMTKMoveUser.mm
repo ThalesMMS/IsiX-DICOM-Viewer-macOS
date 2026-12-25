@@ -181,14 +181,18 @@ HorosDIMSEMoveUser(
                /* out */
                T_DIMSE_C_MoveRSP *response, DcmDataset **statusDetail,
                DcmDataset **rspIds,
-               OFBool ignorePendingDatasets)
+               OFBool ignorePendingDatasets,
+               NSUInteger (NS_NOESCAPE ^arrivals)(void), int unseenTimeout)
 {
     T_DIMSE_Message req, rsp;
     DIC_US msgId;
     int responseCount = 0;
     T_ASC_Association *subAssoc = NULL;
     DIC_US status = STATUS_Pending;
-    OFBool firstLoop = OFTrue;
+    NSUInteger received = arrivals ? arrivals() : 0;
+    // Nothing can be told of a peer that has not answered yet while nothing
+    // arrives, nor, between its responses, of one that sends to another node.
+    BOOL seen = NO;
     
     if (requestIdentifiers == NULL) return DIMSE_NULLKEY;
     
@@ -232,26 +236,26 @@ HorosDIMSEMoveUser(
          * and move responses over main assoc.
          */
         switch (readable) {
-            case 0:
-                /* none are readable, timeout */
-                if (cancelSent || (blockMode == DIMSE_BLOCKING) || firstLoop) {
-                    firstLoop = OFFalse;
-                } else if ((blockMode == DIMSE_NONBLOCKING) && (timer.getDiff() > timeout)) {
-                    ofConsole.lockCerr() << "timeout of " << timeout << " seconds elapsed while waiting for C-MOVE Responses" << endl;
-                    ofConsole.unlockCerr();
+            case 0: {
+                const NSUInteger count = arrivals ? arrivals() : 0;
+                const int limit = seen && arrivals ? timeout : MAX(timeout, unseenTimeout);
+                if (count != received) {
+                    received = count;
+                    seen = YES;
+                    timer.reset();
+                } else if (!cancelSent && blockMode == DIMSE_NONBLOCKING && timer.getDiff() >= limit) {
                     return DIMSE_NODATAAVAILABLE;
                 }
+            }
                 continue;    /* continue with main loop */
             case 1:
                 /* main association readable */
-                firstLoop = OFFalse;
                 break;
             case 2:
                 /* net/subAssoc readable */
                 if (subOpCallback) {
                     subOpCallback(subOpCallbackData, net, &subAssoc);
                 }
-                firstLoop = OFFalse;
                 continue;    /* continue with main loop */
         }
         
@@ -325,6 +329,8 @@ HorosDIMSEMoveUser(
                 break;
         }
         /* reset the timeout timer */
+        received = arrivals ? arrivals() : 0;
+        seen = YES;
         timer.reset();
     }
     
@@ -338,4 +344,17 @@ HorosDIMSEMoveUser(
     }
     
     return cond;
+}
+
+// The legacy entry point is reached by dynamically loaded plugins only.
+__attribute__((used, visibility("default")))
+OFCondition HorosDIMSEMoveUser(T_ASC_Association *assoc, T_ASC_PresentationContextID presID,
+    T_DIMSE_C_MoveRQ *request, DcmDataset *requestIdentifiers, DIMSE_MoveUserCallback callback, void *callbackData,
+    T_DIMSE_BlockingMode blockMode, int timeout, T_ASC_Network *net, DIMSE_SubOpProviderCallback subOpCallback,
+    void *subOpCallbackData, T_DIMSE_C_MoveRSP *response, DcmDataset **statusDetail, DcmDataset **rspIds,
+    OFBool ignorePendingDatasets)
+{
+    return HorosDIMSEMoveUser(assoc, presID, request, requestIdentifiers, callback, callbackData,
+        blockMode, timeout, net, subOpCallback, subOpCallbackData, response, statusDetail, rspIds,
+        ignorePendingDatasets, nil, timeout);
 }

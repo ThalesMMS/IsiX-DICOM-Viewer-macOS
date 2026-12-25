@@ -19,9 +19,13 @@ did it in Objective-C, running the same probe against both:
   crop, -renderNSImageInRectSize:..., -mergeWithDCMPix:offset: and
   -drawImage:inImage:offset:background:transparency:.
 
-Two things are not the Objective-C's and are checked on their own instead: the
-origin of a rendering, by where it puts the rendering's centre, and the pixels
-of a whole number of quarter turns, which are the source's values moved.
+Five things are not the Objective-C's and are checked on their own instead: the
+origin of a rendering, by where it puts the rendering's centre, the pixels of a
+whole number of quarter turns, which are the source's values moved, the
+shift between the centres of two images where one is not axial, by the centres
+themselves, the merge of two images in different windows, by that of the
+same images in one, and where -renderInRectSize:... puts an image mirrored one
+way, turned and panned, by where a view draws its pixels.
 
 Every value is recorded as hexadecimal floating point and every buffer by a hash
 of its bytes. ArbitraryRotate, which the orientation correction rotates with, is
@@ -62,6 +66,7 @@ configuration = roi_harness.configuration()
 
 # The rotation ArbitraryRotate does in the application (DCMView), for both revisions.
 ROTATION = r'''
+import CoreGraphics
 import IsiXImaging
 
 @_cdecl("probeArbitraryRotate")
@@ -71,6 +76,19 @@ public func probeArbitraryRotate(_ px: Double, _ py: Double, _ pz: Double, _ the
     out[0] = q.x
     out[1] = q.y
     out[2] = q.z
+}
+
+/// Where a view of `width` x `height` draws the point (`x`, `y`) of an image of
+/// square pixels at scale 1, from its upper left corner.
+@_cdecl("probeImageToView")
+public func probeImageToView(_ x: Double, _ y: Double, _ imageWidth: Int, _ imageHeight: Int, _ width: Double, _ height: Double,
+                             _ panX: Double, _ panY: Double, _ rotation: Double, _ flips: Int32, _ out: UnsafeMutablePointer<Double>) {
+    let viewport = ViewportState(scale: 1, origin: CGPoint(x: panX, y: panY), rotation: Float(rotation),
+                                 xFlipped: flips & 1 != 0, yFlipped: flips & 2 != 0)
+    let q = ViewTransform.imageToView(CGPoint(x: x, y: y), viewport: viewport, drawingSize: CGSize(width: width, height: height),
+                                      image: .init(width: imageWidth, height: imageHeight, pixelRatio: 1), deg2rad: Double.pi / 180)
+    out[0] = Double(q.x) + width / 2
+    out[1] = Double(q.y) + height / 2
 }
 '''
 
@@ -88,6 +106,8 @@ PROBE = r'''
 @end
 
 extern void probeArbitraryRotate( double px, double py, double pz, double theta, double rx, double ry, double rz, double *out);
+extern void probeImageToView( double x, double y, long imageWidth, long imageHeight, double width, double height,
+                              double panX, double panY, double rotation, int flips, double *out);
 
 XYZ ArbitraryRotate( XYZ p, double theta, XYZ r)
 {
@@ -183,6 +203,22 @@ static void orientations( NSArray *list)
     record( @"identical-orientation", same);
 }
 
+// Where the centre of an image lies along its own rows and columns, in mm. The origin is the centre of
+// the first pixel; an image without cosines is taken by its corner, at zero.
+static NSPoint centreInPlane( DCMPix *p)
+{
+    NSPoint o = [DCMPix originCorrectedAccordingToOrientation: p];
+    double half = [p is3DPlane] ? 0.5 : 0;
+    return NSMakePoint( o.x + ([p pwidth] / 2. - half) * [p pixelSpacingX], o.y + ([p pheight] / 2. - half) * [p pixelSpacingY]);
+}
+
+// How far +originDeltaBetween:And: is from the way between the two centres, in pixels of `q`.
+static NSNumber *shiftError( DCMPix *p, DCMPix *q)
+{
+    NSPoint d = [DCMPix originDeltaBetween: p And: q], a = centreInPlane( p), b = centreInPlane( q);
+    return @(fmax( fabs( d.x - (a.x - b.x) / [q pixelSpacingX]), fabs( d.y - (a.y - b.y) / [q pixelSpacingY] * [q pixelRatio])));
+}
+
 static void coordinates( NSArray *list)
 {
     float points[][ 2] = { {0, 0}, {10.5, 20.25}, {-3.7, 511.9}, {255.5, 0.125}, {1e4, -1e-3}, {31, 23}};
@@ -227,6 +263,9 @@ static void coordinates( NSArray *list)
         record( [NSString stringWithFormat: @"coordinates-%d", index], out);
         index++;
     }
+    NSMutableArray *shifts = [NSMutableArray array];
+    for( DCMPix *p in list) for( DCMPix *q in list) [shifts addObject: shiftError( p, q)];
+    record( @"origin-shifts", shifts);
     DCMPix *flat = makePix( 10, 10, 0, 0, 1, 2, 3, kAxial, 0);
     record( @"no-spacing", @[rc( [flat rectCoordinates]), pt( [DCMPix originDeltaBetween: flat And: list[ 0]]), pt( [DCMPix originDeltaBetween: list[ 0] And: flat])]);
 
@@ -281,6 +320,78 @@ static NSNumber *sameValues( DCMPix *source, DCMPix *render)
     free( a);
     free( b);
     return @(same);
+}
+
+// The pan that shows an image mirrored one way and turned by `degrees` where the Objective-C put it with
+// `pan`: it mirrored the pan before turning it, and a view does so after.
+static NSPoint formerPan( NSPoint pan, float degrees)
+{
+    return [DCMPix rotatePoint: pan aroundPoint: NSZeroPoint angle: 2 * degrees * (float) M_PI / 180];
+}
+
+static long pixelsOf( DCMPix *p, float value)
+{
+    long n = 0;
+    for( long i = 0; i < [p pwidth] * [p pheight]; i++) if( [p fImage][ i] == value) n++;
+    return n;
+}
+
+// The column and the row of the first pixel of `value` in `p`, or -1000 where it has none.
+static NSPoint firstPixelOf( DCMPix *p, float value)
+{
+    const long width = [p pwidth];
+    for( long i = 0; i < width * [p pheight]; i++) if( [p fImage][ i] == value) return NSMakePoint( i % width, i / width);
+    return NSMakePoint( -1000, -1000);
+}
+
+// Four squares of 5 x 5 pixels, each of a value of its own, in an image that a view smaller than it shows
+// mirrored, turned and panned: what -renderInRectSize:... gives without them where the view draws them, by
+// turn and mirrors, and whether some were in the view and some out of it. They are there to the half pixel
+// that an odd number of rows or columns leaves around the centre, and in the crop at the same place of the
+// image, which begins where the view first shows it.
+static NSArray *misplacedMarkers( void)
+{
+    const long w = 81, h = 61, corners[ 4][ 2] = { {4, 4}, {70, 8}, {10, 50}, {44, 34}};
+    const NSSize view = NSMakeSize( 70, 50);
+    const NSPoint pan = NSMakePoint( 21, -13);
+    float *data = calloc( w * h, sizeof( float));
+    for( int m = 0; m < 4; m++) for( long y = 0; y < 5; y++) for( long x = 0; x < 5; x++)
+        data[ (corners[ m][ 1] + y) * w + corners[ m][ 0] + x] = 100 * (m + 1);
+    DCMPix *image = [[[DCMPix alloc] initWithData: data :32 :w :h :1 :1 :0 :0 :0] autorelease];
+    free( data);
+    image.minValueOfSeries = 0;
+    image.srcFile = @"probe.dcm";
+    [image setValue: @"CR" forKey: @"modalityString"];
+
+    NSMutableArray *wrong = [NSMutableArray array];
+    long inside = 0, outside = 0;
+    for( int turn = 0; turn < 360; turn += 90) for( int f = 0; f < 4; f++)
+    {
+        DCMPix *whole = [image renderInRectSize: view atPosition: pan rotation: turn scale: 1 xFlipped: f & 1 yFlipped: f & 2 smartCrop: NO];
+        DCMPix *cut = [image renderInRectSize: view atPosition: pan rotation: turn scale: 1 xFlipped: f & 1 yFlipped: f & 2 smartCrop: YES];
+        double first[ 2], last[ 2];
+        probeImageToView( 0, 0, w, h, view.width, view.height, pan.x, pan.y, turn, f, first);
+        probeImageToView( w, h, w, h, view.width, view.height, pan.x, pan.y, turn, f, last);
+        const double left = fmax( 0, fmin( first[ 0], last[ 0])), top = fmax( 0, fmin( first[ 1], last[ 1]));
+        for( int m = 0; m < 4; m++)
+        {
+            double q[ 2];
+            probeImageToView( corners[ m][ 0] + 2.5, corners[ m][ 1] + 2.5, w, h, view.width, view.height, pan.x, pan.y, turn, f, q);
+            const float value = 100 * (m + 1);
+            const long x = floor( q[ 0]), y = floor( q[ 1]), shown = pixelsOf( whole, value);
+            BOOL right = whole != nil && cut != nil && [whole pwidth] == 70 && [whole pheight] == 50 && pixelsOf( cut, value) == shown;
+            if( x >= 4 && y >= 4 && x < 66 && y < 46)
+            {
+                const NSPoint a = firstPixelOf( whole, value), b = firstPixelOf( cut, value);
+                inside++;
+                right = right && shown == 25 && fabs( a.x - (q[ 0] - 2.5)) < 0.51 && fabs( a.y - (q[ 1] - 2.5)) < 0.51
+                    && fabs( a.x - b.x - left) < 0.51 && fabs( a.y - b.y - top) < 0.51;
+            }
+            else if( x < -4 || y < -4 || x >= 74 || y >= 54) { outside++; right = right && shown == 0; }
+            if( !right) [wrong addObject: [NSString stringWithFormat: @"%d degrees, mirrors %d, marker %d", turn, f, m]];
+        }
+    }
+    return @[wrong, @(inside > 16 && outside > 0)];
 }
 
 static void rendering( NSArray *list)
@@ -339,12 +450,14 @@ static void rendering( NSArray *list)
     NSSize sizes[] = { {64, 48}, {20, 10}};
     NSPoint positions[] = { {0, 0}, {5.5, -3.2}};
     for( int z = 0; z < 2; z++) for( int q = 0; q < 2; q++) for( int r = 0; r < 2; r++) for( int f = 0; f < 2; f++) for( int c = 0; c < 2; c++)
-        [inRect addObject: pixState( [oblique renderInRectSize: sizes[ z] atPosition: positions[ q] rotation: r * 30 scale: 1 + 0.3 * r
+        [inRect addObject: pixState( [oblique renderInRectSize: sizes[ z] atPosition: f ? formerPan( positions[ q], r * 30) : positions[ q]
+                                                     rotation: r * 30 scale: 1 + 0.3 * r
                                                      xFlipped: f yFlipped: NO smartCrop: c])];
-    [inRect addObject: pixState( [oblique renderInRectSize: NSMakeSize( 50, 40) atPosition: NSMakePoint( 2, 3) rotation: 15 scale: 0.9 xFlipped: NO yFlipped: YES])];
+    [inRect addObject: pixState( [oblique renderInRectSize: NSMakeSize( 50, 40) atPosition: formerPan( NSMakePoint( 2, 3), 15) rotation: 15 scale: 0.9 xFlipped: NO yFlipped: YES])];
     record( @"render-in-rect", inRect);
+    record( @"render-in-rect-markers", misplacedMarkers());
 
-    NSImage *image = [oblique renderNSImageInRectSize: NSMakeSize( 50, 40) atPosition: NSMakePoint( 2, 3) rotation: 15 scale: 0.9 xFlipped: NO yFlipped: YES];
+    NSImage *image = [oblique renderNSImageInRectSize: NSMakeSize( 50, 40) atPosition: formerPan( NSMakePoint( 2, 3), 15) rotation: 15 scale: 0.9 xFlipped: NO yFlipped: YES];
     NSBitmapImageRep *bitmap = (NSBitmapImageRep*) [[image representations] firstObject];
     record( @"render-image", @[@([image size].width), @([image size].height), NSStringFromClass( [bitmap class]) ?: @"",
                                [bitmap isKindOfClass: [NSBitmapImageRep class]] ? hashOf( [bitmap bitmapData], [bitmap bytesPerRow] * [bitmap pixelsHigh]) : @""]);
@@ -363,6 +476,20 @@ static void rendering( NSArray *list)
         [merged addObject: pixState( [base mergeWithDCMPix: otherWindow offset: offsets[ i]])];
     }
     record( @"merge", merged);
+    // The values of the second image in the window of the first, by hand.
+    DCMPix *inBaseWindow = makePix( 25, 35, 0.8, 0.8, -3, 8, 2, kAxial, 40);
+    [inBaseWindow changeWLWW: 40 :400];
+    for( int i = 0; i < 25 * 35; i++) [inBaseWindow fImage][ i] = ([otherWindow fImage][ i] - 100) * 400 / 1000 + 40;
+    NSMutableArray *windows = [NSMutableArray array];
+    for( int i = 0; i < 4; i++)
+    {
+        DCMPix *made = [base mergeWithDCMPix: otherWindow offset: offsets[ i]], *wanted = [base mergeWithDCMPix: inBaseWindow offset: offsets[ i]];
+        BOOL sameSize = made != nil && [made pwidth] == [wanted pwidth] && [made pheight] == [wanted pheight];
+        float worst = sameSize ? 0 : INFINITY;
+        for( long k = 0; sameSize && k < [made pwidth] * [made pheight]; k++) worst = fmaxf( worst, fabsf( [made fImage][ k] - [wanted fImage][ k]));
+        [windows addObject: @[@(sameSize && worst < 0.001), @([made wl]), @([made ww])]];
+    }
+    record( @"merge-windows", windows);
 
     NSMutableArray *drawn = [NSMutableArray array];
     float srcData[ 8 * 6], dstData[ 20 * 15];
@@ -430,6 +557,23 @@ def build(revision, folder):
     return roi_harness.build(revision, folder, PROBE, config=configuration, extra_swift=(str(rotation),), dcmpix_swift=keep)
 
 
+# The shift between the centres of two images. The Objective-C took the origin
+# to the corner of the first pixel along the patient's x and y, and not along
+# the image's rows and columns: images of different pixel sizes, prone, coronal
+# or sagittal, were shifted by up to half the difference of the pixels. The
+# shifts between the axial image and the one without cosines are still its own;
+# the others are checked against the centres.
+SHIFTS = 'origin-shifts'
+KEPT_SHIFTS = (0, 5)    # of the probe's images: the axial one and the one without cosines
+
+
+def without_corrected_shifts(name, value):
+    if not name.startswith('coordinates-') or not isinstance(value, list):
+        return value
+    kept = KEPT_SHIFTS if int(name.split('-')[1]) in KEPT_SHIFTS else ()
+    return value[:-1] + [[shift if i in kept else None for i, shift in enumerate(value[-1])]]
+
+
 # Two things a rendering gives are not the Objective-C's, are left out of the
 # comparison with its records and are checked on their own.
 #
@@ -444,6 +588,12 @@ def build(revision, folder):
 # as it does any turn; they are now the source's values, moved.
 RENDERS = ('render', 'render-background', 'render-shutter', 'render-in-rect')
 CENTRES, MOVED = 'render-centres', 'render-quarter-values'
+# The merge of images in different windows, every other one of the merges. The
+# Objective-C brought the first image to the window of the second with the wrong
+# arithmetic, and only when the levels differed, and kept its window.
+MERGES, WINDOWS = 'merge', 'merge-windows'
+# Where an image mirrored, turned and panned goes in a rectangle.
+MARKERS = 'render-in-rect-markers'
 ROTATIONS = (0, 90, 45, -30, 180, 270, 12.5)
 
 
@@ -469,8 +619,11 @@ def without(value, key):
 def comparable(records):
     out = {}
     for name, value in records.items():
-        if name in (CENTRES, MOVED):
+        if name in (CENTRES, MOVED, SHIFTS, WINDOWS, MARKERS):
             continue
+        if name == MERGES:
+            value = value[::2]
+        value = without_corrected_shifts(name, value)
         if name in RENDERS and isinstance(value, list):
             value = without(value, 'origin')
             exact = quarter_turns(name, len(value))
@@ -496,6 +649,30 @@ def check_renderings(records, failures):
     moved = records.get(MOVED) or []
     if len(moved) != 16 or not all(moved):
         failures.append(f'a mirror or a quarter turn at its own scale did not keep the values of its source: {moved}')
+
+
+def check_merged_windows(records, failures):
+    """The second image has the values of the first one's window, which the merged image keeps."""
+    merges = records.get(WINDOWS)
+    if merges != [[True, 40, 400]] * 4:
+        failures.append(f'two images in different windows were not merged in the window of the first: {merges}')
+
+
+def check_markers(records, failures):
+    """An image rendered into a rectangle has its marks where a view of that size draws them, and the crop loses none."""
+    wrong, exercised = records.get(MARKERS) or (['not recorded'], False)
+    if wrong or not exercised:
+        failures.append(f'marks of a mirrored, turned and panned image are not where the view shows them: {wrong or "none was in or out of the view"}')
+
+
+def check_shifts(records, failures):
+    """The shift between two images is the way between their centres, whatever their planes."""
+    shifts = records.get(SHIFTS) or []
+    if len(shifts) != 36:
+        failures.append('the shifts between the images were not recorded')
+    elif max(shifts) >= 1e-6:
+        worst = shifts.index(max(shifts))
+        failures.append(f'the shift from image {worst % 6} to image {worst // 6} is {max(shifts):.3f} pixels from the way between their centres')
 
 
 def check_expectations(records, failures):
@@ -560,6 +737,9 @@ def main():
         sys.exit(1)
     check_expectations(current, failures)
     check_renderings(current, failures)
+    check_merged_windows(current, failures)
+    check_shifts(current, failures)
+    check_markers(current, failures)
     for problem in roi_harness.diff(comparable(previous), comparable(current)):
         failures.append('differs from the reference: ' + problem)
     for failure in failures:

@@ -29,7 +29,12 @@ chamber full of contrast, a ball of 8 mm of radius at 400 HU centred at
 shows the chamber; one of the voxels within 4 mm of the three paths does
 not. Writes centerline-lad.txt, centerline-lcx.txt and centerline-rca.txt.
 
-    generate-coronary-stenosis-fixture.py [--plaque | --tree] <empty dir>
+--tandem adds two narrowings. --taper and --normal have none, in a
+tapering and a cylindrical vessel, respectively. For these three models,
+--evaluation changes the baseline, noise seed and lesion geometry. The
+truth is fixed before rasterization, separately from any lumen measurement.
+
+    generate-coronary-stenosis-fixture.py [--plaque | --tree | --tandem | --taper | --normal] [--evaluation] <empty dir>
 
 writes ct-NNN.dcm, centerline.txt (patient space, mm: the path of the vessel
 from z = 4 to 44) and truth.json. Needs pydicom and numpy.
@@ -45,9 +50,13 @@ from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 if any(a in ('-h', '--help') for a in sys.argv[1:]):
     print(__doc__)
     sys.exit(0)
-arguments = [a for a in sys.argv[1:] if a not in ('--plaque', '--tree')]
+models = ('--tandem', '--taper', '--normal')
+model = next((a[2:] for a in sys.argv[1:] if a in models), None)
+evaluation = '--evaluation' in sys.argv[1:]
+options = models + ('--plaque', '--tree', '--evaluation')
+arguments = [a for a in sys.argv[1:] if a not in options]
 plaque, tree = '--plaque' in sys.argv[1:], '--tree' in sys.argv[1:]
-if plaque and tree:
+if sum(a in options[:-1] for a in sys.argv[1:]) > 1 or (evaluation and not model):
     sys.exit(__doc__)
 # Any other option is a mistake, not the name of the destination.
 if len(arguments) != 1 or arguments[0].startswith('-'):
@@ -58,10 +67,18 @@ if any(destination.iterdir()):
     sys.exit('the destination is not empty')
 voxel, size, slices, center, fine = 0.4, 128, 120, 25.6, 4
 START, END, NARROW = 4.0, 44.0, (22.0, 26.0)
+# Centre z, half-width of the minimum plateau, fractional diameter loss.
+lesions = []
+if model == 'tandem':
+    lesions = [(16.5, 1.0, 0.35), (28.0, 1.4, 0.55)] if evaluation else [(14.0, 1.5, 0.50), (33.0, 1.0, 0.40)]
 
 
 def healthy(z):
     """The radius the vessel would have at z without the narrowing."""
+    if model == 'normal':
+        return 1.35 if evaluation else 1.5
+    if evaluation:
+        return 1.9 - 0.6 * min(max((z - START) / (END - START), 0), 1)
     return 1.75 - 0.5 * min(max((z - START) / (END - START), 0), 1)
 
 
@@ -74,6 +91,11 @@ RINGS = [(2.1, 150.0), (2.7, 80.0), (3.3, 0.0)]
 def radius(z):
     if plaque:
         return 1.5
+    if model:
+        share = 1.0
+        for middle, half, loss in lesions:
+            share -= loss * max(0, min(1, 1 + half - abs(z - middle)))
+        return healthy(z) * share
     low, high = NARROW
     if low <= z <= high:
         share = 0.5
@@ -119,7 +141,8 @@ kernel = numpy.exp(-numpy.arange(-reach, reach + 1) ** 2 / (2 * sigma * sigma))
 kernel /= kernel.sum()
 for axis in range(3):
     volume = numpy.apply_along_axis(lambda line: numpy.convolve(numpy.pad(line, reach, mode='edge'), kernel, mode='valid'), axis, volume)
-volume += numpy.random.default_rng(1978).normal(0, 20, volume.shape)
+seed = (2570 if evaluation else 2470) + models.index('--' + model) if model else 1978
+volume += numpy.random.default_rng(seed).normal(0, 20, volume.shape)
 
 study, series = generate_uid(), generate_uid()
 for k in range(slices):
@@ -139,6 +162,10 @@ for k in range(slices):
     d.AccessionNumber, d.StudyID = ('SYN1980', '1980') if tree else ('SYN1979', '1979') if plaque else ('SYN1978', '1978')
     d.SeriesNumber, d.InstanceNumber, d.Modality = 1, k + 1, 'CT'
     d.StudyDescription = 'synthetic coronary tree beside a chamber' if tree else 'synthetic coronary artery in fat with plaque and calcium' if plaque else 'synthetic tapering coronary artery with a 50 % narrowing'
+    if model:
+        d.PatientName, d.PatientID = 'CORONARY^' + model.upper(), 'SYN-' + str(seed)
+        d.AccessionNumber, d.StudyID = 'SYN' + str(seed), str(seed)
+        d.StudyDescription = 'synthetic coronary ' + model
     d.SeriesDescription = 'vessel 0.4 mm'
     d.ImageType = ['ORIGINAL', 'PRIMARY', 'AXIAL']
     d.ImagePositionPatient = [0.0, 0.0, k * voxel]
@@ -185,6 +212,16 @@ if plaque:
     }
     (destination / 'truth.json').write_text(json.dumps(truth, indent=2) + '\n')
     print(slices, 'slices; plaque at z 14-34 mm in three bands, calcium at z 20-28; centerline of 40 mm')
+    sys.exit(0)
+if model:
+    truth = {
+        'model': model, 'seed': seed, 'evaluation': evaluation,
+        'lesions': [{'position mm': z - START, 'half plateau mm': half,
+                     'diameter reduction %': round(100 * loss, 2),
+                     'area reduction %': round(100 * (1 - (1 - loss) ** 2), 2)} for z, half, loss in lesions],
+    }
+    (destination / 'truth.json').write_text(json.dumps(truth, indent=2) + '\n')
+    print(slices, 'slices;', model, 'seed', seed)
     sys.exit(0)
 middle = sum(NARROW) / 2
 truth = {

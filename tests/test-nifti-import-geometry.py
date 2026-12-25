@@ -75,15 +75,15 @@ pix = class_text('DCMPix')
 at = pix.find('if(jcod == NIFTI_A2P || jcod == NIFTI_P2A)')
 origins = pix[at:at + 1600] if at >= 0 else ''
 if at < 0 and 'loadNonDICOMImage' in pix:
-    # DCMPix reads NIfTI in Swift (DCMPix+NonDICOM.swift): the three stacking axes
-    # take the frame's advance, the frame number times the slice spacing.
+    # The viewer takes all three components of the position computed from
+    # the affine in IsiXImaging. The oblique case exercises them together.
     swift = (root / 'Horos/Sources/DCMPix+NonDICOM.swift').read_text()
-    at = swift.find('let advance = ')
-    block = swift[at:at + 1200] if at >= 0 else ''
-    if 'let advance = Double(horos_frameNo) * horos_sliceInterval' not in block:
-        failures.append('a slice does not advance by the slice spacing')
-    elif block.count('= advance') != 3 or 'horos_pixelSpacingX' in block.split('default:')[0]:
-        failures.append('%d of the 3 orientations advance by the slice spacing' % block.count('= advance'))
+    block = swift[swift.index('private func loadNIfTI('):swift.index('private func loadAnalyze(')]
+    if 'header.geometry(' not in block or 'slice(ofFrame: horos_frameNo)' not in block or 'NIfTIImage.geometry(' not in swift:
+        failures.append('a slice does not use its own NIfTI geometry')
+    for axis in 'xyz':
+        if f'horos_origin{axis.upper()} = origin.{axis}' not in block:
+            failures.append(f'a slice loses its {axis} coordinate')
 elif not origins:
     failures.append('the NIfTI origin block is gone')
 else:

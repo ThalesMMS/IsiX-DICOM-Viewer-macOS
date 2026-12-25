@@ -656,16 +656,6 @@
                                         <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
                                     </textFieldCell>
                                 </textField>
-                                <button misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="384">
-                                    <rect key="frame" x="70" y="102" width="77" height="20"/>
-                                    <buttonCell key="cell" type="check" title="البصمة الملونة" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" scrollable="YES" lineBreakMode="clipping" inset="2" id="566">
-                                        <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
-                                        <font key="font" metaFont="smallSystem"/>
-                                    </buttonCell>
-                                    <connections>
-                                        <binding destination="11" name="value" keyPath="selection.colorPrint" id="441"/>
-                                    </connections>
-                                </button>
                                 <box misplaced="YES" boxType="custom" borderType="line" title="Box" titlePosition="noTitle" translatesAutoresizingMaskIntoConstraints="NO" borderWidth="1" cornerRadius="4" id="487">
                                     <rect key="frame" x="222" y="8" width="527" height="106"/>
                                     <view key="contentView" id="NYc-bN-CyB">
@@ -834,33 +824,19 @@
                                         <constraint firstItem="523" firstAttribute="top" secondItem="497" secondAttribute="bottom" constant="8" symbolic="YES" id="zNZ-FE-c9i"/>
                                     </constraints>
                                 </box>
-                                <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="502">
-                                    <rect key="frame" x="31" y="104" width="34" height="13"/>
-                                    <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="الوضع:" id="578">
-                                        <font key="font" metaFont="label"/>
-                                        <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
-                                        <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
-                                    </textFieldCell>
-                                </textField>
                             </subviews>
                         </view>
                         <constraints>
-                            <constraint firstItem="384" firstAttribute="leading" secondItem="502" secondAttribute="trailing" constant="10" id="1Cl-L0-LXM"/>
                             <constraint firstItem="144" firstAttribute="leading" secondItem="382" secondAttribute="trailing" constant="8" symbolic="YES" id="5mb-B3-8Qw"/>
-                            <constraint firstItem="502" firstAttribute="baseline" secondItem="384" secondAttribute="baseline" id="9eX-HW-N87"/>
                             <constraint firstItem="487" firstAttribute="top" secondItem="141" secondAttribute="top" constant="32" id="FoF-CI-4Jw"/>
                             <constraint firstAttribute="bottom" secondItem="487" secondAttribute="bottom" constant="11" id="M2y-1f-isB"/>
                             <constraint firstItem="382" firstAttribute="leading" secondItem="141" secondAttribute="leading" constant="15" id="P8G-Hk-A75"/>
-                            <constraint firstItem="144" firstAttribute="top" secondItem="384" secondAttribute="bottom" constant="12" id="Pk6-lE-WNF"/>
                             <constraint firstAttribute="bottom" secondItem="382" secondAttribute="bottom" constant="77" id="R0H-dJ-5km"/>
                             <constraint firstItem="382" firstAttribute="leading" relation="greaterThanOrEqual" secondItem="141" secondAttribute="leading" constant="15" id="Sd4-Z5-Udx"/>
                             <constraint firstItem="487" firstAttribute="leading" secondItem="144" secondAttribute="trailing" constant="6" id="UqS-GQ-gpG"/>
-                            <constraint firstItem="384" firstAttribute="top" secondItem="141" secondAttribute="top" constant="25" id="ZUs-mY-ZiT"/>
+                            <constraint firstItem="144" firstAttribute="top" secondItem="141" secondAttribute="top" constant="53" id="Pk6-lE-WNF"/>
                             <constraint firstItem="382" firstAttribute="top" secondItem="144" secondAttribute="top" id="byN-HQ-um1"/>
                             <constraint firstAttribute="bottom" secondItem="144" secondAttribute="bottom" constant="34" id="elo-O2-7mh"/>
-                            <constraint firstItem="382" firstAttribute="trailing" secondItem="502" secondAttribute="trailing" id="f5j-ld-MEq"/>
-                            <constraint firstItem="502" firstAttribute="leading" relation="greaterThanOrEqual" secondItem="141" secondAttribute="leading" constant="15" id="gfa-2H-axJ"/>
-                            <constraint firstItem="487" firstAttribute="leading" relation="greaterThanOrEqual" secondItem="384" secondAttribute="trailing" constant="6" id="kS9-Ql-aJy"/>
                             <constraint firstAttribute="trailing" secondItem="487" secondAttribute="trailing" constant="16" id="xkU-YK-6Ua"/>
                         </constraints>
                     </box>

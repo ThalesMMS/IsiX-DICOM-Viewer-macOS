@@ -47,6 +47,18 @@ import AppKit
 // process's ViewerSyncState.
 
 extension ViewerController {
+    static func installCTSyncMenu() {
+        let action = #selector(ViewerController.synchronizeCTByAnatomy(_:))
+        guard let menu = NSApp.mainMenu, menu.horosItem(sending: action) == nil,
+              let entry = menu.horosItem(sending: #selector(DCMView.syncronize(_:))) else { return }
+        entry.menu.addItem(.separator())
+        entry.menu.addItem(withTitle: NSLocalizedString("Synchronize CT by anatomy", comment: ""),
+                           action: action, keyEquivalent: "")
+    }
+
+    @objc func synchronizeCTByAnatomy(_ sender: Any?) {
+        ViewerAnatomicalSync.toggle(self)
+    }
 
     /// The synchronization of this viewer with the others, for one call: the
     /// "Sync" button and the settings it hands on.

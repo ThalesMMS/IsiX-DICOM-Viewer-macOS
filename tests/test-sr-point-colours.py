@@ -19,6 +19,10 @@ Every colour, for the selected point and for all points, reaches the actors
 without an exception, as the RGB the surfaces get for it. The same methods of
 the revision before the fix, compiled the same way, end on the exception for a
 grey and a CMYK colour on each of the three paths.
+
+A point also keeps its own settings when another one is removed: each list the
+view keeps of its points loses the removed one, so the "display the position"
+box of each point left answers for the text beside that point.
 """
 import re
 import subprocess
@@ -32,6 +36,7 @@ import history_reference  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 POINTS = 'Horos/Sources/SRView+Points.swift'
 CONTROLLER = 'Horos/Sources/SRController.swift'
+VIEW = 'Horos/Sources/SRView.swift'
 MARKER = 'SRController.surfaceRGB('
 
 failures = []
@@ -66,6 +71,79 @@ SIGNATURES = (
     'func setAnnotation(_ annotation: String, for3DPointAt index: Int)',
     'func ibSetSelected3DPointAnnotationColor(',
 )
+LIST_SIGNATURES = (
+    'func add3DPoint(_ x: Double, _ y: Double, _ z: Double, _ radius: Float',
+    'func add3DPointActor(',
+    'func setAnnotation(withPosition displayPosition: Int',
+    'func setAnnotation(_ annotation: String, for3DPointAt index: Int)',
+    'func displayAnnotation(',
+    'func hideAnnotation(',
+    'func remove3DPoint(',
+)
+
+# The view's lists of its points, as SRView.swift declares them, with the
+# methods that add, annotate and remove a point.
+LISTS = r'''
+import AppKit
+
+struct IsiXVTKPoint { var x: Double, y: Double, z: Double }
+
+final class IsiXVTKActor {
+    let text: String
+    var position = IsiXVTKPoint(x: 0, y: 0, z: 0)
+    var dragable = false, pickable = false
+    init(_ text: String = "") { self.text = text }
+    static func sphere(at: IsiXVTKPoint, radius: Double) throws -> IsiXVTKActor { IsiXVTKActor() }
+    static func follower(text: String) throws -> IsiXVTKActor { IsiXVTKActor(text) }
+    func setColor(red: Double, green: Double, blue: Double) {}
+    func setUniformScale(_ scale: Double) {}
+    func followCamera(of scene: Scene) {}
+}
+
+final class Scene {
+    func addActor(_ actor: IsiXVTKActor) {}
+    func removeActor(_ actor: IsiXVTKActor) {}
+}
+
+enum SRController {
+SURFACE
+}
+
+final class View {
+FIELDS
+    var needsDisplay = false
+    let scene = Scene()
+    func unselectAllActors() {}
+
+METHODS
+
+    /// Every list of the points has one entry for each of them, and the box of
+    /// each answers for the text beside it.
+    func agree(_ when: String) {
+        for (label, value) in Mirror(reflecting: self).children {
+            guard let label, label.hasPrefix("point3D"), let list = value as? [Any] else { continue }
+            print(list.count == point3DActors.count ? "ok" : "BAD", when, label, list.count, "of", point3DActors.count)
+        }
+        for i in point3DActors.indices {
+            let shown = !point3DTexts[i].text.isEmpty
+            print(shown == (point3DDisplayPosition[i] != 0) ? "ok" : "BAD", when, "point", i, "text", shown, "box", point3DDisplayPosition[i])
+        }
+    }
+}
+
+let view = View()
+for x in 0..<3 { view.add3DPoint(Double(x), 0, 0, 1, 1, 0, 0) }
+view.setAnnotation(withPosition: 1, for3DPointAt: 0)
+view.setAnnotation(withPosition: 1, for3DPointAt: 2)
+view.agree("three-points")
+view.remove3DPoint(at: 0)
+view.agree("first-removed")
+view.add3DPoint(0, 0, 0, 1, 1, 0, 0)
+view.agree("recreated")
+view.remove3DPoint(at: 1)
+view.agree("middle-removed")
+print("done")
+'''
 
 HARNESS = r'''
 import AppKit
@@ -160,9 +238,31 @@ def build(points_text, controller_text, folder, label):
     return folder / label
 
 
+def lists_program(points_text, controller_text, view_text):
+    fields = re.findall(r'^    var point3D\w+: \[\w+\] = \[\]$', view_text, flags=re.M)
+    methods = '\n'.join(method(points_text, signature) for signature in LIST_SIGNATURES)
+    surface = method(controller_text, 'static func surfaceRGB')
+    return LISTS.replace('FIELDS', '\n'.join(fields)).replace('METHODS', methods).replace('SURFACE', surface)
+
+
+def run_lists(points_text, controller_text, folder):
+    source = folder / 'lists.swift'
+    source.write_text(lists_program(points_text, controller_text, (ROOT / VIEW).read_text(encoding='utf-8')))
+    built = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', str(source), '-o', str(folder / 'lists')],
+                           capture_output=True, text=True, timeout=600)
+    if built.returncode:
+        print('FAIL: the methods of the lists do not compile in the stand-in:\n%s' % built.stderr[-4000:])
+        raise SystemExit(1)
+    lines = subprocess.run([str(folder / 'lists')], capture_output=True, text=True, timeout=60).stdout.splitlines()
+    wrong = [line for line in lines if line.startswith('BAD')]
+    check(lines[-1:] == ['done'] and len(lines) > 40 and not wrong,
+          'every point keeps its own settings when points are removed and made again%s' % ''.join('\n  ' + line for line in wrong))
+
+
 controller = (ROOT / CONTROLLER).read_text(encoding='utf-8')
 with tempfile.TemporaryDirectory(prefix='isix-sr-points-') as name:
     folder = Path(name)
+    run_lists((ROOT / POINTS).read_text(encoding='utf-8'), controller, folder)
     current = build((ROOT / POINTS).read_text(encoding='utf-8'), controller, folder, 'current')
     run = subprocess.run([str(current)], capture_output=True, text=True, timeout=60)
     check(run.returncode == 0 and run.stdout.rstrip().endswith('done'),

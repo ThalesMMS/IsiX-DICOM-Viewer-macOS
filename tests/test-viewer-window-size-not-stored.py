@@ -75,6 +75,7 @@ work = work.replace('TemporaryPreferenceHolds.standard', 'holds')
 
 DRIVER = harness_defaults.DOMAINS + r'''
 import AppKit
+import CoreData
 import IsiXPreferences
 
 let suite = harnessDomainName("viewer-window-size-\(getpid())")
@@ -86,12 +87,35 @@ typealias Domain = [String: AnyHashable]
 func stored() -> Domain { (controlled.persistentDomain(forName: suite) ?? [:]).compactMapValues { $0 as? AnyHashable } }
 func launch() -> Domain { controlled.volatileDomain(forName: UserDefaults.argumentDomain).compactMapValues { $0 as? AnyHashable } }
 
-final class DicomStudy {}
+/// A protocol that arranges the series by their headers reads them first, and
+/// comes back with them. No protocol here does, and no database is open.
+enum HangingSeriesPlan { typealias Values = [String: String] }
+final class DicomDatabase {
+    var managedObjectContext: NSManagedObjectContext? { nil }
+    func isLocal() -> Bool { true }
+}
+final class DicomStudy {
+    var isDeleted: Bool { false }
+    var managedObjectContext: NSManagedObjectContext? { nil }
+}
+enum FederatedStudySearch { static func database(of item: Any?, shown: DicomDatabase?) -> DicomDatabase? { shown } }
+func onMainRunLoop(_ body: @escaping @MainActor () -> Void) { fatalError("no opening waits here") }
+
+/// What Open Special asked, which an opening that waits takes with it.
+struct ViewerOpeningRequest { init(of browser: Int) {} }
 
 @MainActor final class ViewerOpener {
+    let browser = 0
     let preferences: any PreferenceStore = controlled
     var tiled: () -> Void = {}
-    func openTiled(_ currentStudy: DicomStudy?, withProtocol currentHangingProtocol: [AnyHashable: Any]?, comparatives studies: [DicomStudy]) { tiled() }
+    var database: DicomDatabase? { nil }
+    var selectedOpeningRowID: NSManagedObjectID? { nil }
+    var metadataOpening: (id: UUID, task: Task<Void, Never>)?
+    static func needsHeaders(_ options: [AnyHashable: Any]?) -> Bool { false }
+    static func readMetadata(_ studies: [DicomStudy]) async -> [NSManagedObjectID: HangingSeriesPlan.Values] { [:] }
+    func endingWait(_ work: () -> Void) { work() }
+    func openTiled(_ currentStudy: DicomStudy?, withProtocol currentHangingProtocol: [AnyHashable: Any]?, comparatives studies: [DicomStudy],
+                   metadata: [NSManagedObjectID: HangingSeriesPlan.Values] = [:], request: ViewerOpeningRequest?) { tiled() }
 
 <OPEN PREPARED>
 }
@@ -133,7 +157,7 @@ MainActor.assumeIsolated {
                         during = (controlled[ViewerPreferences.autoTiling], controlled.integer(forKey: size))
                         if raises { NSException(name: .genericException, reason: "the opening", userInfo: nil).raise() }
                     }
-                    let raised = HorosObjCException.caught { opener.openPrepared(DicomStudy(), withProtocol: [:], comparatives: []) }
+                    let raised = HorosObjCException.caught { opener.openPrepared(DicomStudy(), withProtocol: [:], comparatives: [], request: nil) }
 
                     // The pane reads what is stored, where tiling is off: it stores no 0.
                     let sizeDuring = had.read
@@ -160,7 +184,7 @@ MainActor.assumeIsolated {
         let opener = ViewerOpener()
         var held: Bool?
         opener.tiled = { held = holds.isHeld(ViewerPreferences.autoTiling) }
-        opener.openPrepared(DicomStudy(), withProtocol: [:], comparatives: [])
+        opener.openPrepared(DicomStudy(), withProtocol: [:], comparatives: [], request: nil)
         check(held == false && stored() == before.0 && launch() == before.1, "\(had.name), tiling on: something was held or written")
     }
 }

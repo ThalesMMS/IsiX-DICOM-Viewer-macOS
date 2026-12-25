@@ -106,12 +106,88 @@ import Testing
 
     @Test func theNotesOnlyFillWhatIsEmpty() {
         let study = LegacyDatabase.Study(uid: "1", comments: ["first", "", "third", "fourth"], state: 4, albums: ["Teaching", "Cases"])
-        let nothing = study.notesMissing(comments: ["", "", "", ""], state: 0, albums: [])
-        #expect(nothing == LegacyDatabase.MissingNotes(comments: [0: "first", 2: "third", 3: "fourth"], state: 4, albums: ["Teaching", "Cases"]))
-        let some = study.notesMissing(comments: ["written here", "second", "", "fourth"], state: 2, albums: ["Cases"])
-        #expect(some == LegacyDatabase.MissingNotes(comments: [2: "third"], state: nil, albums: ["Teaching"]))
-        #expect(study.notesMissing(comments: ["a", "", "c", "d"], state: 1, albums: ["Teaching", "Cases"]).isEmpty)
-        #expect(LegacyDatabase.Study(uid: "2").notesMissing(comments: [], state: 0, albums: []).isEmpty)
+        let nothing = study.notesMissing(comments: ["", "", "", ""], state: 0, albums: [], isLocked: false)
+        #expect(nothing == LegacyDatabase.MissingNotes(comments: [0: "first", 2: "third", 3: "fourth"], state: 4, albums: ["Teaching", "Cases"], locks: false))
+        let some = study.notesMissing(comments: ["written here", "second", "", "fourth"], state: 2, albums: ["Cases"], isLocked: false)
+        #expect(some == LegacyDatabase.MissingNotes(comments: [2: "third"], state: nil, albums: ["Teaching"], locks: false))
+        #expect(study.notesMissing(comments: ["a", "", "c", "d"], state: 1, albums: ["Teaching", "Cases"], isLocked: false).isEmpty)
+        #expect(LegacyDatabase.Study(uid: "2").notesMissing(comments: [], state: 0, albums: [], isLocked: false).isEmpty)
+    }
+
+    @Test func aLockedStudyComesLocked() throws {
+        let documents = try Documents()
+        let data = documents.root.appendingPathComponent("Horos Data")
+        try makeDatabase(in: data, statements: [
+            "ALTER TABLE ZSTUDY ADD COLUMN ZLOCKEDSTUDY INTEGER",
+            "INSERT INTO ZSTUDY VALUES (1, 0, '1.1', NULL, NULL, NULL, NULL, 1)",
+            "INSERT INTO ZSTUDY VALUES (2, 0, '1.2', NULL, NULL, NULL, NULL, 0)",
+            "INSERT INTO ZSTUDY VALUES (3, 0, '1.3', 'unlocked', NULL, NULL, NULL, NULL)",
+            // The same study under two patients, the second of them locked.
+            "INSERT INTO ZSTUDY VALUES (4, 0, '1.4', NULL, NULL, NULL, NULL, 0)", "INSERT INTO ZSTUDY VALUES (5, 0, '1.4', NULL, NULL, NULL, NULL, 1)",
+        ])
+        let studies = try LegacyDatabase(folder: data).contents().studies
+        #expect(studies.map(\.uid) == ["1.1", "1.2", "1.3", "1.4"])
+        #expect(studies.map(\.isLocked) == [true, false, false, true])
+        // The lock alone is something to carry over.
+        #expect(studies.map(\.hasNotes) == [true, false, true, true])
+
+        // A database without the column is read, with no study locked.
+        let older = documents.root.appendingPathComponent("OsiriX Data")
+        try makeDatabase(in: older, statements: ["INSERT INTO ZSTUDY VALUES (1, 2, '1.1', 'kept', NULL, NULL, NULL)"])
+        #expect(try LegacyDatabase(folder: older).contents().studies == [LegacyDatabase.Study(uid: "1.1", comments: ["kept", "", "", ""], state: 2)])
+    }
+
+    @Test func theReportsAreFoundWhereTheDatabaseSays() throws {
+        let documents = try Documents()
+        let data = documents.root.appendingPathComponent("Horos Data")
+        let inside = data.appendingPathComponent("REPORTS/Laudo João.pages"), outside = documents.root.appendingPathComponent("Reports/2.rtf")
+        let gone = data.appendingPathComponent("REPORTS/3.rtf")
+        try makeDatabase(in: data, statements: [
+            "ALTER TABLE ZSTUDY ADD COLUMN ZREPORTURL VARCHAR",
+            "INSERT INTO ZSTUDY VALUES (1, 0, '1.1', NULL, NULL, NULL, NULL, 'REPORTS/Laudo João.pages')",
+            "INSERT INTO ZSTUDY VALUES (2, 0, '1.2', NULL, NULL, NULL, NULL, '\(outside.path)')",
+            "INSERT INTO ZSTUDY VALUES (3, 0, '1.3', NULL, NULL, NULL, NULL, 'REPORTS/3.rtf')",
+            "INSERT INTO ZSTUDY VALUES (4, 0, '1.4', NULL, NULL, NULL, NULL, 'https://reports.example/4')",
+            "INSERT INTO ZSTUDY VALUES (5, 0, '1.5', NULL, NULL, NULL, NULL, NULL)", "INSERT INTO ZSTUDY VALUES (6, 0, '1.6', NULL, NULL, NULL, NULL, '')",
+            // The same study under two patients, the second of them with a report.
+            "INSERT INTO ZSTUDY VALUES (7, 0, '1.7', NULL, NULL, NULL, NULL, '')",
+            "INSERT INTO ZSTUDY VALUES (8, 0, '1.7', NULL, NULL, NULL, NULL, 'http://reports.example/7')",
+        ])
+        // A Pages document can be a folder.
+        try FileManager.default.createDirectory(at: inside, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("report".utf8).write(to: outside)
+
+        let survey = try #require(LegacyDatabase(folder: data).survey())
+        #expect(survey.contents.studies.map { $0.report?.location }
+            == [inside.path, outside.path, gone.path, "https://reports.example/4", nil, nil, "http://reports.example/7"])
+        #expect(survey.contents.studies.map { $0.report?.isWebAddress } == [false, false, false, true, nil, nil, true])
+        #expect(survey.reportCount == 5)
+        #expect(survey.missingReports.map(\.location) == [gone.path])
+        // A report alone is not a note: it waits for the end of the import.
+        #expect(survey.contents.studies.filter(\.hasNotes).isEmpty)
+        #expect(LegacyDatabase.Report.places(of: survey.contents.studies.compactMap(\.report)) == [documents.root.path, "reports.example"])
+        #expect(LegacyDatabase.Report.places(of: survey.missingReports) == [data.appendingPathComponent("REPORTS").path])
+
+        // A database without the column has no report, and is read.
+        let older = documents.root.appendingPathComponent("OsiriX Data")
+        try makeDatabase(in: older, statements: ["INSERT INTO ZSTUDY VALUES (1, 2, '1.1', 'kept', NULL, NULL, NULL)"])
+        let without = try #require(LegacyDatabase(folder: older).survey())
+        #expect(without.listing == .read)
+        #expect(without.contents.studies.count == 1)
+        #expect(without.reportCount == 0)
+        #expect(without.missingReports.isEmpty)
+    }
+
+    @Test func aLockIsGivenAndNeverTaken() {
+        let locked = LegacyDatabase.Study(uid: "1", isLocked: true), unlocked = LegacyDatabase.Study(uid: "2", comments: ["first", "", "", ""])
+        let missing = locked.notesMissing(comments: [], state: 0, albums: [], isLocked: false)
+        #expect(missing.locks)
+        #expect(!missing.isEmpty)
+        #expect(locked.notesMissing(comments: [], state: 0, albums: [], isLocked: true).isEmpty)
+        // A study locked here stays so: the earlier one only gives its comment.
+        #expect(unlocked.notesMissing(comments: [], state: 0, albums: [], isLocked: true)
+            == LegacyDatabase.MissingNotes(comments: [0: "first"], state: nil, albums: [], locks: false))
     }
 
     @Test func theJoinTableIsFoundWhateverItsNumbers() throws {

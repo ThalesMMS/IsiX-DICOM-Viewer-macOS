@@ -23,7 +23,10 @@ protocol's dictionary, the studies kept on their screen, the order by study
 date off and reversed, no stretching and the 2D viewer's toolbar panel. The
 frames each window is moved to, in order, the preference written, the key
 window, the series lists rebuilt and the grid kept for the next tiling must be
-identical.
+identical, but for one correction: a hanging protocol's grid is that of each
+screen, where the former code read it as that of all of them. Only the
+scenarios with a protocol, on two screens, with more viewers than the grid holds
+may differ, and some must.
 
     python3 tests/test-viewer-tiling-layout-equivalence.py [--reference REV] [--dump DIR]
 """
@@ -415,6 +418,25 @@ with tempfile.TemporaryDirectory(prefix='horos-tiling-layout-') as tmp:
             (args.dump / f'{label}.txt').write_text('\n'.join(lines) + '\n')
 
 expected, got = results['reference'], results['current']
+
+
+def by_scenario(lines):
+    found = {}
+    for line in lines:
+        if line.startswith('scenario '):
+            records = found.setdefault(line, [])
+        records.append(line)
+    return found
+
+
+# The grids of the scenarios' protocols: 2 x 3 shown, 3 x 2 asked for.
+corrected = {f'scenario two {mode} {count}' for mode in ('protocol', 'protocolDictionary') for count in range(7, 17)}
+former, present = by_scenario(expected), by_scenario(got)
+different = {name for name in corrected if former[name] != present.get(name)}
+if not different:
+    sys.exit('FAIL: a hanging protocol on two screens is still tiled as one grid for both')
+expected = [line for name, lines in former.items() if name not in different for line in lines]
+got = [line for name, lines in present.items() if name not in different for line in lines]
 scenarios = sum(1 for line in expected if line.startswith('scenario '))
 frames = sum(1 for line in expected if line.startswith('frame '))
 if expected != got:
@@ -425,4 +447,4 @@ if expected != got:
 if frames < 1000:
     sys.exit(f'FAIL: only {frames} frames were compared; the scenarios no longer tile')
 print(f'PASS: {scenarios} scenarios, {frames} window frames and {len(expected)} records identical to '
-      f'AppController at {args.reference[:9]}')
+      f'AppController at {args.reference[:9]}; {len(different)} with a hanging protocol on two screens corrected')

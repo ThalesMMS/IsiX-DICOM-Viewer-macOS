@@ -332,7 +332,8 @@ for line, where in ((ACCEPTED_CONTROLS[0], scu), (ACCEPTED_CONTROLS[1], scu),
 # The send of the web portal has no one to show what ended it to: its log line
 # is given the reason for the log by the send, and nothing else.
 logging = re.search(r'\n    func sendLoggingFailure\(_ log: \(String\) -> Void\) \{\n(.*?)\n    \}\n', scu, re.S)
-if '.sendLoggingFailure { NSLog("Error: [WebServiceConnection sendImagesToDicomNodeThread:] %@", $0) }' not in portal_send \
+if '.sendLoggingFailure { failure = $0 }' not in portal_send \
+        or 'if let failure { NSLog("Error: [WebServiceConnection sendImagesToDicomNodeThread:] %@", failure) }' not in portal_send \
         or '.run(nil)' in portal_send or not logging \
         or [line.strip() for line in logging.group(1).splitlines()] != ['if let failure = sendReportingFailure() {',
                                                                         'log(failure.logReason)', '}']:
@@ -401,7 +402,7 @@ for line, argument in DICOMWEB_REFUSED_CONTROLS:
 client, integration, activity = (dicomweb[name] for name in ('DICOMwebClient.swift', 'DICOMwebIntegration.swift',
                                                              'DICOMwebSendActivity.swift'))
 DICOMWEB_ACCEPTED_CONTROLS = (
-    ('NSLog("DICOMweb send to %@: %@", destination, report.summary)', activity),
+    ('NSLog("DICOMweb send to %@: %@", destination, report.logSummary)', activity),
     ('NSLog("DICOMweb send to %@:\\n%@", destination, report.logDetail(limit: 20))', activity),
     ('NSLog("DICOMweb send to %@ failed: %@", destination, DICOMwebClient.logReason(for: error as NSError) ?? "(null)")', activity),
     ('NSLog("DICOMweb HTTP %ld: the node said: %@", status, shape ?? "(null)")', client),
@@ -425,6 +426,9 @@ if 'let detail = report.detail(limit: 20)' not in activity or 'alert(detail)' no
         or 'thread.status = report.statusLine' not in activity or 'alert(message)' not in activity:
     failures.append('the alert and the activity panel of a DICOMweb send no longer show the detail that names the files')
 shown = re.search(r'@objc\(detailWithLimit:\)\n    public func detail\(limit: Int\) -> String \{.*?\n    \}\n', integration, re.S)
+counted = re.search(r'\n    @objc public var logSummary: String \{.*?\n    \}\n', integration, re.S)
+if not counted or re.search(r'\bresults\b(?!\.count\b)|\breason|\bpath\b|\bsummary\b|statusLine|\bdetail|NSLocalizedString', counted.group(0)):
+    failures.append('the summary of a DICOMweb send for the log is no longer how many instances were stored, and nothing else')
 logged = re.search(r'@objc\(logDetailWithLimit:\)\n    public func logDetail\(limit: Int\) -> String \{.*?\n    \}\n', integration, re.S)
 if not shown or 'lastPathComponent' not in shown.group(0) or 'result.reason' not in shown.group(0):
     failures.append('the detail of a DICOMweb send the user is shown no longer names the file and gives the reason')
@@ -438,7 +442,7 @@ if not logged or 'StoreReport.logName(ofFileAtPath: result.path)' not in logged.
 # Every result that is not a success is given its reason for the log, and that
 # reason is a text of the client (`fixed`, a literal), one made of a DICOM
 # reason code (`coded`), the kind of an error, or the one a result already has.
-LOG_REASON = re.compile(r'logReason: (?:fixed|coded|result\.logReason|""|(?:"" \+ )?Self\.logSentence\(for: error\))$')
+LOG_REASON = re.compile(r'logReason: (?:fixed|coded|result\.logReason|""|(?:"" \+ )?(?:Self|DICOMwebClient)\.logSentence\(for: error\))$')
 constructions = 0
 for name in ('DICOMwebClient.swift', 'DICOMwebIntegration.swift'):
     text = dicomweb[name]

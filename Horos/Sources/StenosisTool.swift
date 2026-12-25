@@ -59,7 +59,24 @@ public final class StenosisTool: NSObject {
     /// which is read against one on each side of the narrowing; nil for a
     /// carotid, read against the distal one alone.
     private(set) var proximalReference: ClosedRange<Double>?
-    private(set) var settings = Stenosis.Settings()
+    /// A reference that was not the default one no longer fit the stretch, and
+    /// the default one took its place: the strip says it, until a reference is
+    /// moved or another stretch is chosen.
+    private(set) var referenceWasReplaced = false
+    /// The references of the last measure, and the stretch they were for.
+    private struct MeasuredReferences {
+        let stretch: Double
+        let distal: ClosedRange<Double>?
+        let proximal: ClosedRange<Double>?
+    }
+    private var measuredReferences: MeasuredReferences?
+    private(set) var settings = Stenosis.Settings() {
+        didSet {
+            guard settings != oldValue else { return }
+            invalidateReview()
+            phaseSelections = phaseSelections.filter { $0.value.review == nil }
+        }
+    }
     private(set) var sections: [Stenosis.Section] = []
     private(set) var result: Stenosis.Result?
     /// The plaque of the stretch, when it was measured as a coronary artery
@@ -74,10 +91,14 @@ public final class StenosisTool: NSObject {
 
     private enum Drag { case none, stretch(anchor: Double), start, end, referenceStart, referenceEnd, proximalStart, proximalEnd }
     private var drag = Drag.none
+    /// The stretch as the mouse took its line 1, whose references stay on their
+    /// part of the vessel: read from here at every move, one that goes out of
+    /// the stretch comes back with the line.
+    private var takenByStart: Selection?
 
     private let queue = DispatchQueue(label: "Stenosis sections", qos: .userInitiated)
     private var generation = 0
-    private var measuredPathNodes: NSArray?
+    private var measuredPathNodes: [NSValue]?
 
     /// What was erased by hand from the lumen of a section, kept by where the
     /// section is on the centerline: it goes back onto the section there
@@ -88,6 +109,182 @@ public final class StenosisTool: NSObject {
         var strokes: [Stenosis.Erasure]
     }
     private var corrections: [Correction] = []
+    private struct Selection {
+        let start: Double?
+        let end: Double?
+        let proximal: ClosedRange<Double>?
+        let distal: ClosedRange<Double>?
+        let corrections: [Correction]
+        var referenceWasReplaced = false
+    }
+    private var selection: Selection {
+        Selection(start: start, end: end, proximal: proximalReference, distal: reference, corrections: corrections,
+                  referenceWasReplaced: referenceWasReplaced)
+    }
+
+    private func restore(_ selection: Selection?) {
+        start = selection?.start
+        end = selection?.end
+        reference = selection?.distal
+        proximalReference = selection?.proximal
+        corrections = selection?.corrections ?? []
+        referenceWasReplaced = selection?.referenceWasReplaced ?? false
+        measuredReferences = nil
+        isErasing = false
+        drag = .none
+    }
+
+    private struct PhaseSelection {
+        let nodes: [NSValue]
+        let selection: Selection
+        let review: Review?
+    }
+    private var phase: Int32
+    private var phaseSelections: [Int32: PhaseSelection] = [:]
+
+    /// A correction belongs to one phase of one path. Never carry a result,
+    /// or a pending worker's pixels, across a change of source volume.
+    func volumeDidChange() {
+        guard let controller else { return }
+        if phase != controller.curMovieIndex {
+            // Playback discards the upsampled volume. Its proposals cannot
+            // be restored against native pixels when this phase returns.
+            if review?.highResolution == true { invalidateReview() }
+            if let nodes = measuredPathNodes {
+                phaseSelections[phase] = PhaseSelection(nodes: nodes, selection: selection, review: review)
+            }
+            phase = controller.curMovieIndex
+            let saved = phaseSelections.removeValue(forKey: phase)
+            let matching = saved?.nodes == (controller.curvedPath?.nodes as? [NSValue]) ? saved : nil
+            restore(matching?.selection)
+            review = matching?.review
+            measuredPathNodes = matching?.nodes
+        } else {
+            invalidateReview()
+        }
+        drag = .none
+        isErasing = false
+        sections = []
+        result = nil
+        plaque = nil
+        refresh(focus: review?.selected != nil)
+    }
+
+    // MARK: - Review of a coronary branch
+
+    /// IDs are offsets in an immutable survey, never in its filtered menu.
+    private struct Review {
+        let survey: CoronarySurvey
+        let positions: [Double]
+        let length: Double
+        let branch: String
+        let highResolution: Bool
+        var selected: Int?
+        var edits: [Int: Selection] = [:]
+        var rejected: [Int] = []
+        var limitations: Set<CoronarySurvey.Warning> = []
+
+        var visible: [Int] { survey.candidates.indices.filter { !rejected.contains($0) } }
+    }
+    private var review: Review?
+
+    private func invalidateReview() {
+        if review?.selected != nil { restore(nil) }
+        review = nil
+    }
+
+    fileprivate var canScan: Bool {
+        let window: Window3DController? = controller
+        guard let pixel = window?.pixList()?.firstObject as? DCMPix else { return false }
+        return pixel.modalityString == "CT" && !pixel.isRGB && length > 0
+    }
+
+    @objc func scanCoronaryBranch(_ sender: Any?) {
+        guard isActive, !computing, canScan else { return }
+        if let review {
+            choose(review.selected ?? review.visible.first)
+            return
+        }
+        if settings.vessel != .coronary {
+            settings.measure(as: .coronary)
+            settings.plaque = Stenosis.PlaqueLimits(bands: storedPlaqueBands)
+        }
+        restore(nil)
+        refresh(scanning: true)
+    }
+
+    private func choose(_ id: Int?) {
+        guard var review else { return }
+        if let prior = review.selected { review.edits[prior] = selection }
+        review.selected = id
+        review.limitations = []
+        self.review = review
+        if let id, let edit = review.edits[id] {
+            restore(edit)
+        } else if let id {
+            let candidate = review.survey.candidates[id]
+            let low = candidate.proximal.lowerBound, high = candidate.distal.upperBound
+            restore(Selection(start: low / review.length, end: high / review.length,
+                              proximal: 0...(candidate.proximal.upperBound - low),
+                              distal: (candidate.distal.lowerBound - low)...(high - low), corrections: []))
+        } else {
+            restore(nil)
+        }
+        refresh(focus: true)
+    }
+
+    @objc func chooseNarrowing(_ menu: NSPopUpButton) {
+        guard let id = menu.selectedItem?.tag, review?.visible.contains(id) == true else { return }
+        choose(id)
+    }
+
+    @objc func rejectNarrowing(_ sender: Any?) {
+        guard let selected = review?.selected else { return }
+        review?.rejected.append(selected)
+        choose(review?.visible.first)
+    }
+
+    @objc func undoRejection(_ sender: Any?) {
+        guard let restored = review?.rejected.popLast() else { return }
+        choose(restored)
+    }
+
+    fileprivate var selectedNarrowing: Int? { review?.selected }
+    fileprivate var canUndoRejection: Bool { review?.rejected.isEmpty == false }
+    fileprivate var choices: [(id: Int, title: String)] {
+        guard let review else { return [] }
+        return review.visible.map { id in
+            let candidate = review.survey.candidates[id]
+            let position = StenosisSummary.decimal(1, review.positions[id])
+            let diameter = StenosisSummary.decimal(2, candidate.diameter)
+            return (id, "\(review.branch) · \(phase + 1) · \(position) mm · Ø \(diameter) mm")
+        }
+    }
+
+    fileprivate var reviewNotes: String {
+        guard let review else { return "" }
+        var notes: [String] = []
+        if review.visible.isEmpty { notes.append(NSLocalizedString("No proposals to review", comment: "Coronary branch")) }
+        for warning in CoronarySurvey.Warning.allCases {
+            let local = review.limitations.contains(warning)
+            guard local || review.survey.warnings[warning] != nil else { continue }
+            let note: String
+            switch warning {
+            case .insufficientReference: note = NSLocalizedString("Insufficient reference", comment: "Coronary branch")
+            case .unresolvedStent: note = NSLocalizedString("Unresolved stent", comment: "Coronary branch")
+            case .possibleBranch: note = NSLocalizedString("Possible bifurcation", comment: "Coronary branch")
+            case .contourFailure: note = NSLocalizedString("Contour unavailable", comment: "Coronary branch")
+            case .weakContrast: note = NSLocalizedString("Low contrast", comment: "Coronary branch")
+            case .calcium: note = NSLocalizedString("Calcium near lumen", comment: "Coronary branch")
+            }
+            if !local, let mm = review.survey.warnings[warning] {
+                notes.append("\(note) · \(StenosisSummary.decimal(1, mm)) mm")
+            } else {
+                notes.append(note)
+            }
+        }
+        return notes.joined(separator: "\n")
+    }
     /// Whether a drag on the middle transverse view erases from the lumen.
     private(set) var isErasing = false
     /// The eraser's radius, in mm.
@@ -99,6 +296,7 @@ public final class StenosisTool: NSObject {
 
     init(controller: CPRController) {
         self.controller = controller
+        phase = controller.curMovieIndex
         toolbarButton = NSButton(title: NSLocalizedString("Stenosis", comment: "Curved MPR toolbar: the stenosis measuring tool"), target: nil, action: nil)
         super.init()
         toolbarButton.setButtonType(.pushOnPushOff)
@@ -139,6 +337,8 @@ public final class StenosisTool: NSObject {
             cprView.stenosisStrip = strip
             refresh()
         } else {
+            generation += 1
+            computing = false
             pathOverlays.forEach { $0.removeFromSuperview() }
             pathOverlays = []
             sectionOverlay?.removeFromSuperview()
@@ -155,7 +355,8 @@ public final class StenosisTool: NSObject {
 
     /// Takes the stretched view's mouse while the tool is on: a drag marks a
     /// new stretch, and near one of its lines moves that line. Returns whether
-    /// the tool took the event.
+    /// the tool took the event. The other buttons keep their tools: a right
+    /// click discarded the measure and the corrections of the lumen.
     @objc(handleMouseDown:inView:)
     public func handleMouseDown(_ event: NSEvent, in view: NSView) -> Bool { handle(event, .down, view) }
     @objc(handleMouseDragged:inView:)
@@ -164,13 +365,25 @@ public final class StenosisTool: NSObject {
     public func handleMouseUp(_ event: NSEvent, in view: NSView) -> Bool { handle(event, .up, view) }
 
     private func handle(_ event: NSEvent, _ phase: Phase, _ view: NSView) -> Bool {
-        guard isActive, let pathView = view as? StenosisPathView else { return false }
+        guard isActive, [.leftMouseDown, .leftMouseDragged, .leftMouseUp].contains(event.type),
+              let pathView = view as? StenosisPathView else { return false }
         let point = view.convert(event.locationInWindow, from: nil)
         let position = Double(pathView.stenosisRelativePosition(forViewPoint: point))
         switch phase {
         case .down:
             drag = line(near: point, in: pathView) ?? .stretch(anchor: position)
-            if case .stretch = drag { start = position; end = position; reference = nil; proximalReference = nil; sections = []; result = nil; corrections = []; contrast = nil }
+            takenByStart = selection
+            if case .stretch = drag {
+                if let selected = review?.selected {
+                    review?.edits[selected] = selection
+                    review?.selected = nil
+                    review?.limitations = []
+                }
+                generation += 1
+                computing = false
+                start = position; end = position; reference = nil; proximalReference = nil; sections = []; result = nil; corrections = []; contrast = nil
+                measuredReferences = nil; referenceWasReplaced = false
+            }
         case .dragged, .up:
             move(drag, to: position)
             if phase == .up {
@@ -227,15 +440,26 @@ public final class StenosisTool: NSObject {
         switch drag {
         case .none: break
         case .stretch(let anchor): start = anchor; end = t
-        case .start: start = t
+        case .start:
+            if let taken = takenByStart, let from = taken.start, let end {
+                let length = self.length
+                func kept(_ range: ClosedRange<Double>) -> ClosedRange<Double>? {
+                    Stenosis.reference(range, whenStartMovesFrom: from, to: t, end: end, length: length)
+                }
+                reference = taken.distal.flatMap(kept)
+                proximalReference = taken.proximal.flatMap(kept)
+            }
+            start = t
         case .end: end = t
         case .referenceStart, .referenceEnd:
             guard let current = reference else { return }
+            referenceWasReplaced = false
             let mm = min(max(stretchPosition(ofRelativePosition: t), 0), stretchLength)
             if case .referenceStart = drag { reference = min(mm, current.upperBound)...current.upperBound }
             else { reference = current.lowerBound...max(mm, current.lowerBound) }
         case .proximalStart, .proximalEnd:
             guard let current = proximalReference else { return }
+            referenceWasReplaced = false
             let mm = min(max(stretchPosition(ofRelativePosition: t), 0), stretchLength)
             if case .proximalStart = drag { proximalReference = min(mm, current.upperBound)...current.upperBound }
             else { proximalReference = current.lowerBound...max(mm, current.lowerBound) }
@@ -383,11 +607,24 @@ public final class StenosisTool: NSObject {
         }
     }
 
+    /// Whether the last measure had a reference that was not the default one of
+    /// its stretch: somebody placed it, or it is a proposal's.
+    private func hadOwnReference(_ side: KeyPath<MeasuredReferences, ClosedRange<Double>?>,
+                                 besides standard: (Double) -> ClosedRange<Double>) -> Bool {
+        guard let measured = measuredReferences, let range = measured[keyPath: side] else { return false }
+        return range != standard(measured.stretch)
+    }
+
     /// Measures the stretch again, off the main thread; the reference keeps
-    /// its place when it still fits, and is the distal quarter otherwise.
-    func refresh() {
+    /// its place when it still fits, and is the distal quarter otherwise,
+    /// which the strip says when it was not the default one.
+    func refresh(scanning: Bool = false, focus: Bool = false) {
         generation += 1
-        guard isActive, let controller, let start, let end, let path = controller.curvedPath,
+        result = nil
+        plaque = nil
+        sections = []
+        guard isActive, let controller, let start = scanning ? 0 : self.start, let end = scanning ? 1 : self.end,
+              let path = controller.curvedPath,
               let volume = controller.stenosisVolumeData,
               let flattened = path.bezierPath?.mutableCopy() as? N3MutableBezierPath, flattened.elementCount() >= 2 else {
             sections = []; result = nil; computing = false; contrast = nil
@@ -397,14 +634,28 @@ public final class StenosisTool: NSObject {
         flattened.subdivide(N3BezierDefaultSubdivideSegmentLength)
         flattened.flatten(N3BezierDefaultFlatness)
         let length = Double(flattened.length())
-        let stretch = abs(end - start) * length
-        if reference == nil || reference!.upperBound > stretch + 0.01 { reference = Stenosis.defaultReference(stretch: stretch) }
+        let rawStretch = abs(end - start) * length
+        // A proposal round-trips through relative coordinates. Preserve
+        // its last reference sample even if that loses a fraction of a ULP.
+        let aligned = (rawStretch / settings.step).rounded() * settings.step
+        let stretch = abs(rawStretch - aligned) < 1e-8 ? aligned : rawStretch
+        guard length > 0, stretch.isFinite, stretch >= 0 else {
+            computing = false
+            redraw()
+            return
+        }
+        if reference == nil || reference!.upperBound > stretch + 0.01 {
+            if hadOwnReference(\.distal, besides: Stenosis.defaultReference(stretch:)) { referenceWasReplaced = true }
+            reference = Stenosis.defaultReference(stretch: stretch)
+        }
         if settings.vessel != .coronary {
             proximalReference = nil
         } else if proximalReference == nil || proximalReference!.upperBound > stretch + 0.01 {
+            if hadOwnReference(\.proximal, besides: Stenosis.defaultProximalReference(stretch:)) { referenceWasReplaced = true }
             proximalReference = Stenosis.defaultProximalReference(stretch: stretch)
         }
-        measuredPathNodes = path.nodes.copy() as? NSArray
+        measuredReferences = MeasuredReferences(stretch: stretch, distal: reference, proximal: proximalReference)
+        measuredPathNodes = path.nodes as? [NSValue]
 
         let settings = self.settings
         let count = Int((stretch / settings.step).rounded(.down)) + 1
@@ -430,26 +681,55 @@ public final class StenosisTool: NSObject {
             frames[nearest].3 += correction.strokes
         }
         let measured = frames
-        let measuredReference = reference, measuredProximal = proximalReference
+        let measuredReference = scanning ? nil : reference, measuredProximal = scanning ? nil : proximalReference
+        let name = scanning ? controller.pathLibrary.shownPathName : ""
         computing = true
         redraw()
         let job = StenosisJob(volume: volume)
         let current = generation
         queue.async {
             let (sections, contrast) = job.measure(frames: measured, settings: settings, reference: measuredReference, proximalReference: measuredProximal, contrast: nil)
+            let survey = scanning ? CoronarySurvey(sections: sections, settings: settings) : nil
+            // The chart and transverse view open at minimum area. Minimum
+            // diameter can occur elsewhere in the same narrowing.
+            let positions: [Double] = survey?.candidates.map { candidate -> Double in
+                let first = Int((candidate.proximal.lowerBound / settings.step).rounded())
+                let last = Int((candidate.distal.upperBound / settings.step).rounded())
+                return sections[first...last].min(by: { $0.area < $1.area })?.position ?? candidate.minimumPosition
+            } ?? []
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard current == self.generation else { return }
+                    if let survey {
+                        let branch = name.isEmpty ? NSLocalizedString("Coronary", comment: "Unnamed coronary branch") : name
+                        self.review = Review(survey: survey, positions: positions, length: length, branch: branch,
+                                             highResolution: self.controller?.highResolutionMode == true)
+                        self.choose(survey.candidates.indices.first)
+                        return
+                    }
                     self.sections = sections
                     self.contrast = contrast
                     self.computing = false
                     self.updateResult()
+                    if focus, let mm = self.result?.minimumPosition ?? self.sections.min(by: { $0.area < $1.area })?.position {
+                        self.showSection(atStretchPosition: mm)
+                    }
                 }
             }
         }
     }
 
     private func updateResult() {
+        if review?.selected != nil, let proximalReference, let reference {
+            let warnings = CoronarySurvey.limitations(of: sections, settings: settings, proximal: proximalReference, distal: reference)
+            review?.limitations = warnings
+            if !warnings.isEmpty {
+                result = nil
+                plaque = nil
+                redraw()
+                return
+            }
+        }
         result = reference.flatMap { distal in
             proximalReference.map { Stenosis.result(of: sections, proximal: $0, distal: distal) } ?? Stenosis.result(of: sections, reference: distal)
         }
@@ -460,9 +740,11 @@ public final class StenosisTool: NSObject {
     /// The path changed in another view: measure again when its nodes did;
     /// a moved transverse section only needs its outline drawn again.
     @objc public func curvedPathDidChange() {
-        guard isActive else { return }
-        if let nodes = controller?.curvedPath?.nodes, let measured = measuredPathNodes, !nodes.isEqual(to: measured as! [Any]) {
+        if let measured = measuredPathNodes, measured != (controller?.curvedPath?.nodes as? [NSValue]) {
             // Another path: what was erased was erased on sections that are no longer there.
+            invalidateReview()
+            phaseSelections.removeAll()
+            measuredPathNodes = nil
             corrections = []
             refresh()
         } else {
@@ -847,10 +1129,12 @@ final class StenosisSectionOverlay: NSView {
             NSColor.systemYellow.setStroke()
             path.stroke()
         }
-        // A section whose lumen the calcium exclusion took whole shows its 0.0 mm².
-        guard section.isValid || section.corrected || section.lumenTaken != nil else { return }
+        // A section whose lumen the calcium exclusion took whole shows its
+        // 0.0 mm²; one without contrast was not measured, and says so.
         let area = StenosisSummary.decimal(1, section.area)
-        let text = section.corrected
+        let text = section.lacksContrast
+            ? NSLocalizedString("No contrast at the centerline", comment: "Stenosis: on the transverse view, instead of the area of a section where the centerline has no contrast, so no lumen was found")
+            : section.corrected
             ? String(format: NSLocalizedString("%@ mm², corrected by hand", comment: "Stenosis: area of a section whose lumen was corrected by hand, on the transverse view"), area)
             : String(format: NSLocalizedString("%@ mm²", comment: "Stenosis: area of the section on the transverse view"), area)
         // The transverse views are narrow (about 140 pt in the default CPR
@@ -871,7 +1155,7 @@ final class StenosisSectionOverlay: NSView {
 /// in the middle transverse view, and the copy button.
 @MainActor
 final class StenosisStrip: NSView {
-    static let height: CGFloat = 156
+    static let height: CGFloat = 206
     private weak var tool: StenosisTool?
     private let chart: StenosisChart
     /// The numbers, in a view that scrolls when the notes under them do not
@@ -902,6 +1186,10 @@ final class StenosisStrip: NSView {
     private let capture = NSButton(title: NSLocalizedString("Save Capture", comment: "Stenosis: saves an image of the strip and the summary in the study"), target: nil, action: nil)
     private let bands = NSButton(title: NSLocalizedString("Bands…", comment: "Stenosis: opens the limits of the bands the plaque is read with"), target: nil, action: nil)
     private var bandsEditor: StenosisBandsEditor?
+    private let scan = NSButton(title: NSLocalizedString("Scan coronary branch", comment: "Coronary CT"), target: nil, action: nil)
+    private let reject = NSButton(title: NSLocalizedString("Reject", comment: "Coronary proposal"), target: nil, action: nil)
+    private let restore = NSButton(title: NSLocalizedString("Undo rejection", comment: "Coronary proposal"), target: nil, action: nil)
+    private let proposals = NSPopUpButton(frame: .zero, pullsDown: false)
     /// The vessel the stretch is measured as, in the order of `Stenosis.Vessel.allCases`.
     private let vessel = NSSegmentedControl(labels: [
         NSLocalizedString("Carotid", comment: "Stenosis: measure the stretch as a carotid artery"),
@@ -929,7 +1217,7 @@ final class StenosisStrip: NSView {
         let rows = [(edgeLabel, edge, Self.edgeText(0.8)), (limitLabel, limit, Self.limitText(2)), (marginLabel, margin, Self.marginText(1))]
         let labelWidth = rows.map { ($0.2 as NSString).size(withAttributes: [.font: small]).width }.max().map { ceil($0) + 6 } ?? 150
         erase.setButtonType(.pushOnPushOff)
-        for button in [erase, undo, reset, copy, capture, bands] {
+        for button in [erase, undo, reset, copy, capture, bands, scan, reject, restore] {
             button.controlSize = .small
             button.font = small
             button.bezelStyle = .rounded
@@ -943,7 +1231,8 @@ final class StenosisStrip: NSView {
         vessel.action = #selector(vesselChanged(_:))
         vessel.sizeToFit()
         let controlsWidth = max(8 + labelWidth + 4 + sliderWidth + 8, 4 + undo.frame.width + 4 + reset.frame.width + 4 + bands.frame.width + 4,
-                                4 + erase.frame.width + 8 + vessel.frame.width + 4, 4 + copy.frame.width + 4 + capture.frame.width + 4)
+                                4 + erase.frame.width + 8 + vessel.frame.width + 4, 4 + copy.frame.width + 4 + capture.frame.width + 4,
+                                16 + scan.frame.width + reject.frame.width + restore.frame.width)
         self.controlsWidth = controlsWidth
 
         addSubview(chart)
@@ -974,7 +1263,7 @@ final class StenosisStrip: NSView {
         addSubview(controlsScroll)
         arrange()
         for (row, (label, slider, _)) in rows.enumerated() {
-            let y = 6 + CGFloat(row) * 24
+            let y = 56 + CGFloat(row) * 24
             label.font = small
             label.frame = NSRect(x: 8, y: y + 2, width: labelWidth, height: 16)
             controls.addSubview(label)
@@ -1020,6 +1309,22 @@ final class StenosisStrip: NSView {
         vessel.toolTip = NSLocalizedString("The vessel the stretch is measured as. A coronary artery has a narrower lumen, and its narrowing is read by diameter against a reference on each side of it.", comment: "Stenosis: tooltip of the Carotid/Coronary selector")
         vessel.frame.origin = NSPoint(x: erase.frame.maxX + 8, y: erase.frame.midY - vessel.frame.height / 2)
         controls.addSubview(vessel)
+        scan.target = tool
+        scan.action = #selector(StenosisTool.scanCoronaryBranch(_:))
+        scan.frame.origin = NSPoint(x: 4, y: 3)
+        reject.target = tool
+        reject.action = #selector(StenosisTool.rejectNarrowing(_:))
+        reject.frame.origin = NSPoint(x: scan.frame.maxX + 4, y: 3)
+        restore.target = tool
+        restore.action = #selector(StenosisTool.undoRejection(_:))
+        restore.frame.origin = NSPoint(x: reject.frame.maxX + 4, y: 3)
+        for button in [scan, reject, restore] { controls.addSubview(button) }
+        proposals.target = tool
+        proposals.action = #selector(StenosisTool.chooseNarrowing(_:))
+        proposals.controlSize = .small
+        proposals.font = small
+        proposals.frame = NSRect(x: 4, y: 28, width: controlsWidth - 8, height: 22)
+        controls.addSubview(proposals)
         update()
     }
 
@@ -1077,17 +1382,42 @@ final class StenosisStrip: NSView {
         margin.doubleValue = tool.settings.calciumMargin
         marginLabel.stringValue = Self.marginText(tool.settings.calciumMargin)
         vessel.selectedSegment = Stenosis.Vessel.allCases.firstIndex(of: tool.settings.vessel) ?? 0
-        let text: String
-        if tool.start == nil {
-            text = NSLocalizedString("Drag along the stretched view to choose the stretch to measure, from proximal to distal.", comment: "Stenosis: hint before a stretch is chosen")
-        } else if tool.computing {
+        scan.isEnabled = !tool.computing && tool.canScan
+        reject.isEnabled = tool.selectedNarrowing != nil && !tool.computing
+        restore.isEnabled = tool.canUndoRejection && !tool.computing
+        let choices = tool.choices
+        if proposals.itemTitles != choices.map(\.title) || proposals.itemArray.map(\.tag) != choices.map(\.id) {
+            proposals.removeAllItems()
+            for choice in choices {
+                proposals.addItem(withTitle: choice.title)
+                proposals.lastItem?.tag = choice.id
+            }
+        }
+        proposals.isEnabled = !choices.isEmpty
+        if let selected = tool.selectedNarrowing { proposals.selectItem(withTag: selected) }
+        else { proposals.select(nil) }
+        var text: String
+        if tool.computing {
             text = NSLocalizedString("Measuring…", comment: "Stenosis: while the sections are measured")
+        } else if tool.start == nil {
+            text = NSLocalizedString("Drag along the stretched view to choose the stretch to measure, from proximal to distal.", comment: "Stenosis: hint before a stretch is chosen")
         } else if let summary = tool.summary {
             // The numbers, and whether calcium above the limit touched the
             // lumen: the sliders beside them show the lumen edge and the limit.
             text = summary.strip.joined(separator: "\n")
+        } else if tool.selectedNarrowing != nil {
+            text = ""
         } else {
             text = NSLocalizedString("No lumen found in the stretch or its reference.", comment: "Stenosis: no result")
+        }
+        if !tool.computing, !tool.reviewNotes.isEmpty {
+            if tool.start == nil || text.isEmpty { text = tool.reviewNotes }
+            else { text += "\n" + tool.reviewNotes }
+        }
+        if !tool.computing, tool.start != nil, tool.referenceWasReplaced {
+            let note = NSLocalizedString("The reference no longer fit the stretch: the default one is used.", comment: "Stenosis: the reference that was placed is out of the stretch now, and the default one took its place")
+            // Under the first line: the numbers of a coronary artery are more than the strip shows without scrolling.
+            if text.isEmpty { text = note } else { text.insert(contentsOf: "\n" + note, at: text.firstIndex(of: "\n") ?? text.endIndex) }
         }
         // A coronary measure opens with its degree by diameter, which stands out.
         let emphasized = !tool.computing && tool.summary?.opensWithTheDegree == true

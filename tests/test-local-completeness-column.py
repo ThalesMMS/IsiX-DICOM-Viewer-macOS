@@ -51,6 +51,10 @@ let unknown = row("unknown", 4, nil)
 let zeroTotal = row("zeroTotal", 4, 0)
 let excess = row("excess", 12, 10)
 let nothingAtAll = row("nothingAtAll", 0, nil)
+_ = row("fiveMissing", 1995, 2000)
+_ = row("oneMissing", 299, 300)
+_ = row("largeAll", 2000, 2000)
+_ = row("oneHere", 1, 1000)
 
 // Sorting is numeric, and the unknown total is not a low percentage.
 let ordered = [all, unknown, half, excess, none].sorted { $0.compare($1) == .orderedAscending }
@@ -95,6 +99,12 @@ if results:
         # More here than the node reports is not proof that nothing is missing.
         'excess.text': '>100% (12/10)', 'excess.complete': 'no',
         'nothingAtAll.text': '?',
+        # 100 says that nothing is missing, and 0 that nothing is here: the
+        # rounding never reaches either on its own.
+        'fiveMissing.text': '99% (1995/2000)', 'fiveMissing.complete': 'no', 'fiveMissing.sort': '0.9975',
+        'oneMissing.text': '99% (299/300)', 'oneMissing.complete': 'no',
+        'largeAll.text': '100% (2000/2000)', 'largeAll.complete': 'yes',
+        'oneHere.text': '1% (1/1000)', 'oneHere.sort': '0.0010',
     }
     for key, value in expected.items():
         if results.get(key) != value:

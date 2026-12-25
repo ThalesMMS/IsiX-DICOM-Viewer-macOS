@@ -175,6 +175,8 @@ public final class IsiXPluginContext {
             guard info.capabilities.contains(.viewerRead), info.capabilities.contains(.roi) else { return }
         case .imagesAdded:
             guard info.capabilities.contains(.databaseRead) else { return }
+        case .studyArrived:
+            guard info.capabilities.contains(.databaseRead), info.capabilities.contains(.databaseArrival) else { return }
         }
         observations.deliver(event)
     }
@@ -186,5 +188,178 @@ public final class IsiXPluginContext {
         let viewer = info.capabilities.contains(.viewerRead)
             ? host.frontmostViewer().map { IsiXViewer(backend: $0, capabilities: info.capabilities, registry: observations) } : nil
         return IsiXCommandInvocation(command: command, viewer: viewer, parentWindow: host.parentWindow(forViewer: viewer?.id))
+    }
+}
+
+extension IsiXPluginContext {
+    /// Offers reviewed plain text to the study's editor. The host presents
+    /// the proposal and asks the user before changing any text. Requires
+    /// report and database.read. This call never writes the study's report.
+    ///
+    /// False means no editable destination accepted the proposal. True only
+    /// means that review started. The completion receives true on insertion,
+    /// false on refusal and nil on cancellation. Keep the source version
+    /// stable and verify its identity and contents again in isCurrent.
+    ///
+    /// The small dispatch stub ships with the caller. A plugin built against
+    /// this API can still load on an earlier v1 runtime and offer manual copy.
+    @_alwaysEmitIntoClient
+    public func reviewReportDraft(studyInstanceUID: String, seriesInstanceUID: String,
+                                  revision: UUID, operation: UUID, text: String,
+                                  isCurrent: @escaping @MainActor () -> Bool,
+                                  completion: @escaping @MainActor (Bool?) -> Void) -> Bool {
+        guard let entry = NSClassFromString("IsiXReportDraftBridgeV1") else { return false }
+        let request = NSMutableDictionary()
+        request["context"] = self
+        request["study"] = studyInstanceUID
+        request["series"] = seriesInstanceUID
+        request["revision"] = revision
+        request["operation"] = operation
+        request["text"] = text
+        request["current"] = isCurrent
+        request["completion"] = completion
+        let method = NSSelectorFromString("presentDraft:")
+        guard (entry as AnyObject).responds(to: method) else { return false }
+        _ = (entry as AnyObject).perform(method, with: request)
+        return request["presented"] as? Bool == true
+    }
+}
+
+/// Opting into draft review does not add a requirement to existing backends.
+@_spi(IsiXHost)
+@MainActor
+public protocol IsiXReportDraftBackend: AnyObject {
+    func presentReportDraft(studyUID: String, seriesUID: String, revision: UUID, operation: UUID,
+                            text: String, isCurrent: @escaping @MainActor () -> Bool,
+                            completion: @escaping @MainActor (Bool?) -> Void) -> Bool
+}
+
+@objc(IsiXReportDraftBridgeV1)
+@MainActor
+private final class ReportDraftBridge: NSObject {
+    @objc static func presentDraft(_ request: NSMutableDictionary) {
+        guard let context = request["context"] as? IsiXPluginContext, context.isActive,
+              context.info.capabilities.isSuperset(of: [.report, .databaseRead]),
+              let host = context.host as? any IsiXReportDraftBackend,
+              let study = request["study"] as? String, IsiXDatabase.isValidUID(study),
+              let series = request["series"] as? String, IsiXDatabase.isValidUID(series),
+              let revision = request["revision"] as? UUID, let operation = request["operation"] as? UUID,
+              let text = request["text"] as? String, !text.isEmpty, text.utf8.count <= 1_048_576,
+              let current = request["current"] as? @MainActor () -> Bool,
+              let completion = request["completion"] as? @MainActor (Bool?) -> Void else { return }
+        request["presented"] = host.presentReportDraft(
+            studyUID: study, seriesUID: series, revision: revision, operation: operation,
+            text: text, isCurrent: { [weak context] in
+                guard let context, context.isActive, current() else { return false }
+                return context.isActive
+            }, completion: { [weak context] accepted in
+                if context?.isActive == true { completion(accepted) }
+            })
+    }
+}
+
+extension IsiXPluginContext {
+    /// A local document import needs both database.read and database.import.
+    /// Keep the lookup in the caller so older v1 hosts can still load it.
+    @_alwaysEmitIntoClient
+    public var supportsStudyDocumentImport: Bool {
+        guard let entry = NSClassFromString("IsiXStudyDocumentBridgeV1") else { return false }
+        let check = NSSelectorFromString("checkAvailability:")
+        guard (entry as AnyObject).responds(to: check) else { return false }
+        let request = NSMutableDictionary()
+        request["context"] = self
+        _ = (entry as AnyObject).perform(check, with: request)
+        return request["available"] as? Bool == true
+    }
+
+    /// Import the confirmed PNG or PDF into the study shown in the preview.
+    /// Keep the same operation when retrying an uncertain import of that
+    /// document. Only a confirmed, indexed instance is returned as success.
+    /// Errors in IsiXStudyDocument have code 1 (unavailable), 2 (target
+    /// changed), 3 (creation failed), or 4 (import failed or uncertain).
+    @_alwaysEmitIntoClient
+    public func importStudyDocument(study: IsiXStudy, seriesInstanceUID: String, operation: UUID,
+                                    data: Data, isPDF: Bool, reviewed: Bool, title: String,
+                                    sourceSOPInstanceUIDs: [String], isCurrent: @escaping @MainActor () -> Bool,
+                                    onCreated: @escaping @MainActor () -> Void) throws
+        -> (seriesInstanceUID: String, sopInstanceUID: String, alreadyImported: Bool) {
+        let method = NSSelectorFromString("importDocument:")
+        guard let entry = NSClassFromString("IsiXStudyDocumentBridgeV1"),
+              (entry as AnyObject).responds(to: method) else {
+            throw NSError(domain: "IsiXStudyDocument", code: 1)
+        }
+        let request = NSMutableDictionary()
+        request["context"] = self
+        request["study"] = study
+        request["series"] = seriesInstanceUID
+        request["operation"] = operation
+        request["data"] = data
+        request["pdf"] = isPDF
+        request["reviewed"] = reviewed
+        request["title"] = title
+        request["sources"] = sourceSOPInstanceUIDs
+        request["current"] = isCurrent
+        request["created"] = onCreated
+        _ = (entry as AnyObject).perform(method, with: request)
+        guard let series = request["outputSeries"] as? String, let sop = request["outputSOP"] as? String,
+              let existing = request["existing"] as? Bool else {
+            throw NSError(domain: "IsiXStudyDocument", code: request["error"] as? Int ?? 1)
+        }
+        return (series, sop, existing)
+    }
+}
+
+@_spi(IsiXHost)
+@MainActor
+public protocol IsiXStudyDocumentBackend: AnyObject {
+    func importStudyDocument(study: IsiXStudy, seriesInstanceUID: String, operation: UUID,
+                             data: Data, isPDF: Bool, reviewed: Bool, title: String,
+                             sourceSOPInstanceUIDs: [String], isCurrent: @escaping @MainActor () -> Bool,
+                             onCreated: @escaping @MainActor () -> Void) throws
+        -> (seriesInstanceUID: String, sopInstanceUID: String, alreadyImported: Bool)
+}
+
+@objc(IsiXStudyDocumentBridgeV1)
+@MainActor
+private final class StudyDocumentBridge: NSObject {
+    private static func backend(_ context: IsiXPluginContext) -> (any IsiXStudyDocumentBackend)? {
+        guard context.isActive, context.info.capabilities.isSuperset(of: [.databaseRead, .databaseImport]) else { return nil }
+        return context.host as? any IsiXStudyDocumentBackend
+    }
+
+    @objc static func checkAvailability(_ request: NSMutableDictionary) {
+        guard let context = request["context"] as? IsiXPluginContext else { return }
+        request["available"] = backend(context) != nil
+    }
+
+    @objc static func importDocument(_ request: NSMutableDictionary) {
+        guard let context = request["context"] as? IsiXPluginContext, let host = backend(context) else { return }
+        guard let study = request["study"] as? IsiXStudy, IsiXDatabase.isValidUID(study.studyInstanceUID),
+              let series = request["series"] as? String, IsiXDatabase.isValidUID(series),
+              let sources = request["sources"] as? [String], sources.allSatisfy(IsiXDatabase.isValidUID),
+              let operation = request["operation"] as? UUID,
+              let current = request["current"] as? @MainActor () -> Bool,
+              let created = request["created"] as? @MainActor () -> Void else {
+            request["error"] = 2
+            return
+        }
+        guard let data = request["data"] as? Data, !data.isEmpty, data.count <= 128 * 1024 * 1024,
+              let isPDF = request["pdf"] as? Bool, let reviewed = request["reviewed"] as? Bool,
+              let title = request["title"] as? String else {
+            request["error"] = 3
+            return
+        }
+        do {
+            let result = try host.importStudyDocument(
+                study: study, seriesInstanceUID: series, operation: operation, data: data,
+                isPDF: isPDF, reviewed: reviewed, title: title, sourceSOPInstanceUIDs: sources,
+                isCurrent: { context.isActive && current() && context.isActive },
+                onCreated: { if context.isActive { created() } })
+            request["outputSeries"] = result.seriesInstanceUID
+            request["outputSOP"] = result.sopInstanceUID
+            request["existing"] = result.alreadyImported
+        } catch {
+            request["error"] = (error as NSError).domain == "IsiXStudyDocument" ? (error as NSError).code : 4
+        }
     }
 }

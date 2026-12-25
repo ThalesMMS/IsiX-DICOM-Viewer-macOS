@@ -32,7 +32,7 @@ import Testing
 
     /// The factory presets beneath a user's table, as the application's store holds them.
     private func store(withUserTables user: [String: Any] = [:]) -> MemoryPreferences {
-        let registered = DefaultPreferences.defaults(in: testEnvironment, store: MemoryPreferences()) as? [String: Any] ?? [:]
+        let registered = DefaultPreferences.defaults(in: testEnvironment) as? [String: Any] ?? [:]
         var values: [String: Any] = [:]
         if !user.isEmpty {
             var tables = registered["CLUT"] as? [String: Any] ?? [:]

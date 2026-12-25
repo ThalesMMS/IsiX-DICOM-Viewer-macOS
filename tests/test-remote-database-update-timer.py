@@ -18,7 +18,9 @@ database with a running timer is released:
   returns without waiting for the main thread, and the timer is not
   invalidated on that thread but on the main one, once it runs again;
 - the database is never called back once its deinit has begun, also when the
-  timer was overdue as the main thread came back.
+  timer was overdue as the main thread came back;
+- each firing asks for an update that brings the index only if it changed
+  (test-remote-database-index.py runs those updates).
 No app, no network and no database file are needed.
 """
 from pathlib import Path
@@ -104,7 +106,12 @@ final class RemoteDicomDatabase: DicomDatabase {
         super.init()
     }
 
-    @objc func _updateTimerCallback() { record("fired " + label) }
+TIMER_ACTION
+    func initiateUpdate(ifChanged: Bool) -> Thread? { record((ifChanged ? "fired " : "a whole update of ") + label); return nil }
+    let replacedImages = (hasArrived: false, 0)
+    func requestPassForFilesThatWait() {}
+    func sendWhatWaits() {}
+    func send(_ uploads: [String]) {}
 
 CALLBACK_CLASS
 
@@ -203,22 +210,22 @@ print("done")
 
 
 def sources():
-    """(the timer's former action, the creation of the timer, the deinit)."""
+    """(the timer's former action, the creation of the timer, the deinit, what a firing does)."""
     swift = SOURCE.read_text(encoding='utf-8', errors='replace')
     start = swift.index('class RemoteDicomDatabase: DicomDatabase {')
     callback = member(swift, '@objc(_updateTimerCallbackClass:)', start)
     update = member(swift, 'func updateOnMainThread(_ path: String?)', start)
     creation = member(update, 'if self._updateTimer == nil {')
-    return callback, creation, member(swift, 'deinit {', start)
+    return callback, creation, member(swift, 'deinit {', start), '    ' + member(swift, '@objc func _updateTimerCallback()', start)
 
 
 def main():
     if shutil.which('xcrun') is None:
         print('skipped: needs xcrun (swiftc)', file=sys.stderr)
         return SKIPPED
-    callback, creation, deinit = sources()
+    callback, creation, deinit, action = sources()
     swift = (HARNESS.replace('CALLBACK_CLASS', callback).replace('TIMER_CREATION', creation)
-             .replace('DEINIT', deinit))
+             .replace('DEINIT', deinit).replace('TIMER_ACTION', action))
     with tempfile.TemporaryDirectory(prefix='horos-remote-update-timer-') as directory:
         work = Path(directory)
         (work / 'main.swift').write_text(swift)

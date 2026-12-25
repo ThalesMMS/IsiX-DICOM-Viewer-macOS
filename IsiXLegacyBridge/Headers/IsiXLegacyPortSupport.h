@@ -8,7 +8,7 @@
 //  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
-// The AppKit calls legacy plugins made that macOS deprecated, rebuilt on the
+// The AppKit and Foundation calls legacy plugins made that macOS deprecated, on the
 // current API with the legacy behaviour: the same return values, the same
 // delegate callback with the same arguments. The converter
 // (tools/port-legacy-plugin.py) rewrites the legacy calls into these; the
@@ -122,5 +122,11 @@ ISIX_LEGACY_PORT_EXTERN NSArray *IsiXLegacyPanelFilenames(id panel);
 /// main bundle), its top-level objects retained for the owner as the legacy
 /// call left them. Returns NO when the nib is not found.
 ISIX_LEGACY_PORT_EXTERN BOOL IsiXLegacyLoadNibNamed(NSString *name, id owner);
+
+/// +[NSString stringWithContentsOfFile:], sent to `stringClass` (NSString or
+/// NSMutableString): the file's text in the encoding it declares or, without
+/// one, in UTF-8; when it is neither, in the default C string encoding, as the
+/// legacy call read it. nil when the file cannot be read.
+ISIX_LEGACY_PORT_EXTERN NSString *IsiXLegacyStringWithContentsOfFile(Class stringClass, NSString *path);
 
 #endif

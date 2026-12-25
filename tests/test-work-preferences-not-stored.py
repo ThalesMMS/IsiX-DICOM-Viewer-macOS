@@ -32,8 +32,9 @@ and given at the launch:
   * -mouseDraggedZoom: of the transverse view beside the image view's: the
     same scale and the origin of a zoom that is not centred on the click,
     whatever the setting says, with nothing read or written;
-  * the options the migration hands its import with the lines of the import
-    that read them: the files are copied whatever the settings say.
+  * the options the import of the migration is given, when it copies a folder
+    whole, with the lines of the import that read them: the files are copied
+    whatever the settings say.
 """
 from pathlib import Path
 import re
@@ -101,11 +102,12 @@ image_drag = block(source_text('DCMView+MouseDragging'), '    @objc(mouseDragged
 # The migration: what it tells its import, and how the import reads what it is told.
 migration = source_text('O2HMigrationAssistant')
 assert 'copyToDatabase' not in migration, 'the migration touches the copy settings'
-overrides = one(r'droppedFiles\.add\(\[osirixPath\], overriding: (\[\n(?:[^\n]*\n)+?\s*\])\)', migration, 'O2HMigrationAssistant')
 dropped = source_text('DroppedFilesImport')
-assert 'func add(_ paths: [String], overriding overrides: [AnyHashable: Any] = [:]) {' in dropped
-import_options = one(r'\n        importFiles\(files, options: (.+)\)\n', block(dropped, '    func add(_ paths: [String], overriding', 'DroppedFilesImport'), 'DroppedFilesImport')
-import_files = block(dropped, '    func importFiles(_ paths: [String], options: [AnyHashable: Any]) -> Bool {', 'DroppedFilesImport')
+take = block(dropped, '    private func take(_ contents: DropContents', 'DroppedFilesImport')
+overrides = one(r'overrides: \[AnyHashable: Any\] = copying \? (\[\n(?:[^\n]*\n)+?\s*\]) : \[:\]\n', take, 'DroppedFilesImport')
+import_options = one(r'\n        let options = (.+)\n', take, 'DroppedFilesImport')
+assert 'importFiles(contents.files, options: options, ' in take
+import_files = block(dropped, '    func importFiles(_ paths: [String], options: [AnyHashable: Any], ', 'DroppedFilesImport')
 copy_choice = one(r'\n(        var copyEnabled = [^\n]+\n        var mode = [^\n]+\n        if let value = options\["COPYDATABASE"\][^\n]+\n        if let value = options\["COPYDATABASEMODE"\][^\n]+\n)',
                   import_files, 'DroppedFilesImport')
 

@@ -107,6 +107,12 @@ public final class CIALayoutController: NSWindowController, NSTokenFieldDelegate
 
     private var annotationsLayout = NSMutableDictionary()
     private var currentModalityValue: String?
+    /// The layouts as the preferences had them when they were last read or
+    /// written here, and the layout the place holders had when it was shown:
+    /// what differs from them was changed here, and only that is written. No
+    /// layout shown when the place holders took one that was not stored.
+    private var storedLayouts = NSDictionary()
+    private var layoutAsShown: NSDictionary?
 
     private var skipTextViewDidChangeSelectionNotification = false
 
@@ -129,6 +135,7 @@ public final class CIALayoutController: NSWindowController, NSTokenFieldDelegate
         } else {
             annotationsLayout = NSMutableDictionary()
         }
+        storedLayouts = annotationsLayout.copy() as! NSDictionary
     }
 
     public override init(window: NSWindow?) {
@@ -257,6 +264,7 @@ public final class CIALayoutController: NSWindowController, NSTokenFieldDelegate
         pane?.addSpecialFieldButton?.isEnabled = false
 
         loadAnnotationLayout(forModality: currentModalityValue)
+        layoutAsShown = placedLayout()
 
         pane?.contentTokenField?.tokenizingCharacterSet = CharacterSet.whitespacesAndNewlines
     }
@@ -545,14 +553,9 @@ public final class CIALayoutController: NSWindowController, NSTokenFieldDelegate
         }
 
         // see if there is a selected Token in the NSTokenField
-        var aTokenIsSelected = false
-        var tokenIndexInContent: Int32 = 0
-        let range = pane?.contentTokenField?.currentEditor()?.selectedRange ?? NSRange(location: 0, length: 0)
-
-        if range.length == 1 { // one and only one is selected
-            aTokenIsSelected = true
-            tokenIndexInContent = Int32(truncatingIfNeeded: range.location)
-        }
+        let selectedTokenIndex = selectedTokenIndex()
+        var aTokenIsSelected = selectedTokenIndex != nil
+        let tokenIndexInContent = Int32(truncatingIfNeeded: selectedTokenIndex ?? 0)
 
         // next line validates the NSToken field content : same as if the user hit 'return'. we NEED that.
         if let tokenField = pane?.contentTokenField {
@@ -887,9 +890,41 @@ public final class CIALayoutController: NSWindowController, NSTokenFieldDelegate
         return resultArray as? [Any]
     }
 
+    /// The index, among the objects of a token field, of the token `selection` takes in its editor's `text`; nil when
+    /// the selection is not one token. A token is one character there, the attachment character, while text not made
+    /// into a token yet takes one per letter and counts as one object per word, `separators` apart.
+    static func tokenIndex(inEditorText text: String, selection: NSRange, separators: CharacterSet) -> Int? {
+        let text = text as NSString
+        guard selection.length == 1, selection.location < text.length,
+              Int(text.character(at: selection.location)) == NSTextAttachment.character else { return nil }
+        var index = 0
+        var isInWord = false
+        for scalar in text.substring(to: selection.location).unicodeScalars {
+            if Int(scalar.value) == NSTextAttachment.character {
+                index += 1
+                isInWord = false
+            } else if separators.contains(scalar) {
+                isInWord = false
+            } else if !isInWord {
+                index += 1
+                isInWord = true
+            }
+        }
+        return index
+    }
+
+    /// The index of the token selected in the content field, nil when none is.
+    private func selectedTokenIndex() -> Int? {
+        guard let field = prefPane?.contentTokenField, let editor = field.currentEditor(),
+              let index = Self.tokenIndex(inEditorText: editor.string, selection: editor.selectedRange, separators: field.tokenizingCharacterSet),
+              index < (field.objectValue as? NSArray)?.count ?? 0 else { return nil }
+        return index
+    }
+
     @objc public func textViewDidChangeSelection(_ aNotification: Notification) {
         if skipTextViewDidChangeSelectionNotification { return }
         skipTextViewDidChangeSelectionNotification = true
+        defer { skipTextViewDidChangeSelectionNotification = false }
 
         let pane = prefPane
         if let editor = pane?.contentTokenField?.currentEditor(), editor === (aNotification.object as AnyObject?) {
@@ -900,7 +935,8 @@ public final class CIALayoutController: NSWindowController, NSTokenFieldDelegate
 
                 if selectedRange.length == 1 {
                     let tokens = pane?.contentTokenField?.objectValue as? NSArray
-                    var selectedString = tokens?.subarray(with: selectedRange).first as? NSString
+                    // Nil for a letter of text that is no token yet: no menu applies to it.
+                    var selectedString = selectedTokenIndex().flatMap { tokens?.object(at: $0) as? NSString }
 
                     if selectedString?.hasPrefix("DICOM_") == true {
                         pane?.DICOMFieldsPopUpButton?.isEnabled = true
@@ -969,7 +1005,6 @@ public final class CIALayoutController: NSWindowController, NSTokenFieldDelegate
                 }
             }
         }
-        skipTextViewDidChangeSelectionNotification = false
     }
 
     @objc(setCustomDICOMFieldEditingEnable:)
@@ -1025,8 +1060,31 @@ public final class CIALayoutController: NSWindowController, NSTokenFieldDelegate
         saveAnnotationLayout(forModality: currentModalityValue)
     }
 
+    /// Stores the layout shown as that of `modality`, when it was changed
+    /// since it was shown, with every other layout changed here. The layouts
+    /// not changed here stay as the preferences have them now: they may have
+    /// been loaded or synchronized while the pane was open.
     @objc(saveAnnotationLayoutForModality:)
     public func saveAnnotationLayout(forModality modality: String!) {
+        let layout = placedLayout()
+        if modality != currentModalityValue || !layout.isEqual(layoutAsShown) {
+            ciaSetObject(annotationsLayout, layout, forKey: modality)
+            layoutAsShown = layout
+        }
+
+        let changed = annotationsLayout.allKeys.filter { !isEqualTo(annotationsLayout.object(forKey: $0), storedLayouts.object(forKey: $0)) }
+        guard !changed.isEmpty else { return }
+        let edited = annotationsLayout
+        reloadLayoutDictionary()
+        for key in changed {
+            ciaSetObject(annotationsLayout, edited.object(forKey: key), forKey: key as? String)
+        }
+        UserDefaults.standard.set(annotationsLayout, forKey: "CUSTOM_IMAGE_ANNOTATIONS")
+        storedLayouts = annotationsLayout.copy() as! NSDictionary
+    }
+
+    /// The layout of the place holders, as it is stored.
+    private func placedLayout() -> NSDictionary {
         let placeHolders = layoutView?.placeHolderArray
         let layoutViewDict = NSMutableDictionary()
 
@@ -1041,8 +1099,9 @@ public final class CIALayoutController: NSWindowController, NSTokenFieldDelegate
                 let annotations = NSMutableArray()
                 for case let annotation as CIAAnnotation in placeHolder?.annotationsArray() ?? [] {
                     let annot = NSMutableDictionary()
-                    ciaSetObject(annot, annotation.title, forKey: "title")
-                    ciaSetObject(annot, annotation.content, forKey: "content")
+                    ciaSetObject(annot, annotation.title ?? "", forKey: "title")
+                    // A copy: the annotation goes on changing its own.
+                    ciaSetObject(annot, annotation.content?.copy() ?? NSArray(), forKey: "content")
 
                     let contentToSave = NSMutableArray()
 
@@ -1127,9 +1186,7 @@ public final class CIALayoutController: NSWindowController, NSTokenFieldDelegate
                 layoutViewDict.setObject(annotations, forKey: placeHolderKeys[i] as NSString)
             }
         }
-        ciaSetObject(annotationsLayout, layoutViewDict, forKey: modality)
-
-        UserDefaults.standard.set(annotationsLayout, forKey: "CUSTOM_IMAGE_ANNOTATIONS")
+        return layoutViewDict
     }
 
     @IBAction public func switchModality(_ sender: Any?) {
@@ -1168,13 +1225,32 @@ public final class CIALayoutController: NSWindowController, NSTokenFieldDelegate
         pane?.sameAsDefaultButton?.isHidden = isDefault
         pane?.resetDefaultButton?.isHidden = !isDefault
         loadAnnotationLayout(forModality: currentModalityValue)
+        // Not saved before: a layout read from a file or the factory one was put in place of the stored one.
+        layoutAsShown = save ? placedLayout() : nil
 
         pane?.titleTextField?.stringValue = ""
         pane?.contentTokenField?.stringValue = ""
     }
 
+    /// Whether the images of `modality` show the default layout, as the viewer decides it: it has no layout of its
+    /// own, or its layout says so. A layout of its own without annotations is one the user emptied.
+    private func showsDefaultLayout(_ modality: String?) -> Bool {
+        if modality == "Default" { return false }
+        guard let layout = modality.flatMap({ annotationsLayout.object(forKey: $0) as? NSDictionary }) else { return true }
+        let same = layout.object(forKey: "sameAsDefault")
+        return ((same as? NSNumber)?.int32Value ?? (same as? NSString)?.intValue) == 1
+    }
+
     @objc(loadAnnotationLayoutForModality:)
     public func loadAnnotationLayout(forModality modality: String!) {
+        if showsDefaultLayout(modality) {
+            loadAnnotationLayout(forModality: "Default")
+            prefPane?.sameAsDefaultButton?.state = .on
+            layoutView?.isEnabled = false
+            prefPane?.orientationWidgetButton?.isEnabled = false
+            return
+        }
+
         removeAllAnnotations()
 
         let pane = prefPane
@@ -1183,13 +1259,11 @@ public final class CIALayoutController: NSWindowController, NSTokenFieldDelegate
         let palceHoldersForModality = modality.flatMap { annotationsLayout.object(forKey: $0) as? NSDictionary }
         let placeHolders = layoutView?.placeHolderArray
 
-        var n = 0
         for i in 0..<8 {
             let annotations = palceHoldersForModality?.object(forKey: placeHolderKeys[i]) as? NSArray
             let placeHolder = placeHolders?[i]
 
             for entry in annotations ?? [] {
-                n += 1
                 let entry = entry as? NSDictionary
                 let anAnnotation = CIAAnnotation(frame: NSMakeRect(10.0, 10.0, 75, 22))
                 anAnnotation.title = entry?.object(forKey: "title") as? String
@@ -1215,16 +1289,8 @@ public final class CIALayoutController: NSWindowController, NSTokenFieldDelegate
         }
 
         pane?.sameAsDefaultButton?.state = .off
-
-        if n == 0 && !((modality as NSString?)?.isEqual(to: "Default") ?? false) {
-            loadAnnotationLayout(forModality: "Default")
-            pane?.sameAsDefaultButton?.state = .on
-            layoutView?.isEnabled = false
-            pane?.orientationWidgetButton?.isEnabled = false
-        } else {
-            layoutView?.isEnabled = pane?.isUnlocked() ?? false
-            pane?.orientationWidgetButton?.isEnabled = pane?.isUnlocked() ?? false
-        }
+        layoutView?.isEnabled = pane?.isUnlocked() ?? false
+        pane?.orientationWidgetButton?.isEnabled = pane?.isUnlocked() ?? false
 
         layoutView?.needsDisplay = true
     }

@@ -18,8 +18,18 @@ import IsiXContracts
     /// Whether the countdown goes on this second; false holds every instance
     /// where it is (an edit in progress, or no query asked for yet).
     func shouldCountDown() -> Bool
+    func permitsPeriodicRefresh() -> Bool
     /// The seconds left before the next query of each instance that counts.
     func showCountdown(_ remaining: [UUID: Int])
+}
+
+public extension AutoQueryCountdownDisplay {
+    func permitsPeriodicRefresh() -> Bool { true }
+
+    fileprivate func permission() -> (manual: Bool, periodic: Bool) {
+        let ready = shouldCountDown()
+        return (ready, ready && permitsPeriodicRefresh())
+    }
 }
 
 /// When each instance of the automatic query runs, and what follows a query.
@@ -53,6 +63,9 @@ public actor AutoQueryScheduler {
     private var instances: [AutoQueryInstance] = []
     private var remaining: [UUID: Int] = [:]
     private var queue: [UUID] = []
+    private var requested = Set<UUID>()
+    private var queuedManually = Set<UUID>()
+    private var lifecycle = 0
     private var running: UUID?
     private var recent = RecentAutoRetrieves()
     private var ticking: Task<Void, Never>?
@@ -91,7 +104,10 @@ public actor AutoQueryScheduler {
         for instance in instances where remaining[instance.id] == nil {
             remaining[instance.id] = instance.refreshInterval ?? 0
         }
-        queue.removeAll { !ids.contains($0) }
+        let enabled = Set(instances.prefix(Self.maximumInstances).filter { $0.refreshInterval != nil }.map(\.id))
+        queue.removeAll { !enabled.contains($0) }
+        requested.formIntersection(enabled)
+        queuedManually.formIntersection(enabled)
     }
 
     /// Starts the countdown of `id` again from its interval, as choosing an
@@ -99,6 +115,7 @@ public actor AutoQueryScheduler {
     public func restartCountdown(of id: UUID) async {
         guard let instance = instances.first(where: { $0.id == id }) else { return }
         remaining[id] = instance.refreshInterval ?? 0
+        requested.remove(id)
         let shown = remaining
         await display?.showCountdown(shown)
     }
@@ -106,10 +123,21 @@ public actor AutoQueryScheduler {
     /// Runs every instance that counts within the next seconds: each gets two
     /// seconds left, and a second is counted at once.
     public func refreshNow() async {
-        for instance in instances.prefix(Self.maximumInstances) {
+        for instance in instances.prefix(Self.maximumInstances) where instance.refreshInterval != nil {
+            requested.insert(instance.id)
             remaining[instance.id] = Self.refreshDelay
         }
         await tick()
+    }
+
+    /// Runs the instance `id` alone within the next seconds, when it counts:
+    /// the others keep their countdown.
+    public func refreshNow(_ id: UUID) async {
+        guard instances.prefix(Self.maximumInstances).contains(where: { $0.id == id && $0.refreshInterval != nil }) else { return }
+        requested.insert(id)
+        remaining[id] = Self.refreshDelay
+        let shown = remaining
+        await display?.showCountdown(shown)
     }
 
     // MARK: The countdown
@@ -135,11 +163,21 @@ public actor AutoQueryScheduler {
     public func stop() {
         ticking?.cancel()
         ticking = nil
-        queue.removeAll()
+        discardPending()
         runner?.cancel()
         runner = nil
         runnerGeneration += 1
         running = nil
+    }
+
+    /// Closing a window drops waiting refreshes without interrupting a
+    /// transfer or a query that has already reached its port.
+    public func discardPending() {
+        lifecycle += 1
+        requested.removeAll()
+        queuedManually.removeAll()
+        queue.removeAll()
+        for instance in instances { remaining[instance.id] = instance.refreshInterval ?? 0 }
     }
 
     /// Whether the countdown is running.
@@ -155,18 +193,27 @@ public actor AutoQueryScheduler {
     /// an interval counts down, and those whose time has come are queued; the
     /// display then shows what is left.
     func tick() async {
-        let counts = await display?.shouldCountDown() ?? true
-        if counts {
+        let epoch = lifecycle
+        let permission = await display?.permission() ?? (manual: true, periodic: true)
+        guard epoch == lifecycle, !Task.isCancelled else { return }
+        if permission.manual {
             for instance in instances.prefix(Self.maximumInstances) {
                 guard let interval = instance.refreshInterval else { continue }
+                let manual = requested.contains(instance.id)
+                guard manual || permission.periodic else { continue }
                 let left = (remaining[instance.id] ?? interval) - 1
                 if left <= 0 {
-                    enqueue(instance.id)
+                    if manual {
+                        requested.remove(instance.id)
+                        queuedManually.insert(instance.id)
+                    }
+                    if !queue.contains(instance.id) { queue.append(instance.id) }
                     remaining[instance.id] = interval
                 } else {
                     remaining[instance.id] = left
                 }
             }
+            if permission.periodic || !queuedManually.isEmpty { resumeQueue() }
         }
         let shown = remaining
         await display?.showCountdown(shown)
@@ -174,11 +221,8 @@ public actor AutoQueryScheduler {
 
     // MARK: The runs
 
-    private func enqueue(_ id: UUID) {
-        if !queue.contains(id) {
-            queue.append(id)
-        }
-        guard runner == nil else { return }
+    private func resumeQueue() {
+        guard runner == nil, !queue.isEmpty else { return }
         runnerGeneration += 1
         let generation = runnerGeneration
         runner = Task { await self.drain(generation) }
@@ -187,7 +231,14 @@ public actor AutoQueryScheduler {
     /// Runs the queued instances one at a time.
     private func drain(_ generation: Int) async {
         while generation == runnerGeneration, !Task.isCancelled, !queue.isEmpty {
-            let id = queue.removeFirst()
+            // The previous request may have outlived the foreground session.
+            // A manual refresh can pass a suspended periodic request.
+            let permission = await display?.permission() ?? (manual: true, periodic: true)
+            guard generation == runnerGeneration, !Task.isCancelled, permission.manual,
+                  let position = queue.firstIndex(where: { permission.periodic || queuedManually.contains($0) })
+            else { break }
+            let id = queue.remove(at: position)
+            queuedManually.remove(id)
             guard let instance = instances.first(where: { $0.id == id }) else { continue }
             running = id
             await run(instance)

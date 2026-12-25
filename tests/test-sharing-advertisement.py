@@ -16,9 +16,12 @@ stand-ins for the listener, the service and the advertisement.
 What is announced moved to IsiXDICOMNetwork (SharedDatabaseAnnouncement). The
 same methods of the revision before that move are compiled with the same
 stand-ins, and both run the same lifecycle under several preferences (given in
-the argument domain, so nothing is written), direct transfer offered or not,
-and a missing sharing name: the services, the advertisements and the TXT
-records they publish must be the same at every step.
+the argument domain, so nothing is written) and a missing sharing name: the
+services, the advertisements and the TXT records they publish must be the same
+at every step. One change is deliberate: that revision started the listener of
+the direct transfer between peers and announced it, although no peer can be
+given its token and nothing imports what it takes. The publisher no longer
+does either, whatever the direct transfer offers.
 """
 from pathlib import Path
 import subprocess, sys, tempfile
@@ -61,16 +64,16 @@ let environment = ProcessInfo.processInfo.environment
 var sharingName: String? = environment["PROBE_NO_NAME"] == nil ? "synthetic sharing" : nil
 extension UserDefaults{static func bonjourSharingName()->String?{return sharingName}}
 final class AppController{static func uid()->String?{return "synthetic"}}
-// The direct transfer between Horos peers, offered as the environment says.
+// The direct transfer between Horos peers, offered as the environment says; a start of its listener is told on stderr.
 @objc(HorosDirectTransferPolicy) final class DirectTransferPolicy: NSObject {
  @objc class func bonjourTXTFields() -> NSDictionary? {
-  switch environment["PROBE_DIRECT"] {
-  case "full": return ["HorosDirectTransferVersion": "1", "HorosDirectTransferPort": "8781"]
-  case "empty": return ["HorosDirectTransferVersion": "", "HorosDirectTransferPort": ""]
-  case "number": return ["HorosDirectTransferVersion": NSNumber(value: 1), "HorosDirectTransferPort": "8781"]
-  default: return nil
-  }
+  return environment["PROBE_DIRECT"] == nil ? nil : ["HorosDirectTransferVersion": "1", "HorosDirectTransferPort": "8781"]
  }
+}
+@objc(HorosDirectTransferService) final class DirectTransferService: NSObject {
+ @objc class func sharedService()->DirectTransferService{return DirectTransferService()}
+ @objc func startIfSharingActive(){FileHandle.standardError.write(Data("direct transfer listening\n".utf8))}
+ @objc func stop(){}
 }
 final class Graph{var preferences:UserDefaults{return .standard}}
 final class Listener{var port=0}
@@ -133,7 +136,7 @@ print("ok: disabled startup, real port, disable, changed port, stale failure and
 
 # Preferences in the argument domain: read as UserDefaults.standard reads them, never written.
 CASES = [([], {}), (['-AETITLE', 'HOROS', '-AEPORT', '104'], {}), (['-AETITLE', '', '-AEPORT', ''], {}),
-         ([], {'PROBE_DIRECT': 'full'}), ([], {'PROBE_DIRECT': 'empty'}), ([], {'PROBE_DIRECT': 'number'}),
+         ([], {'PROBE_DIRECT': '1'}),
          (['-AETITLE', 'HOROS'], {'PROBE_NO_NAME': '1'})]
 
 failures = []
@@ -156,9 +159,15 @@ with tempfile.TemporaryDirectory(prefix='horos-sharing-') as t:
     for arguments, environment in CASES:
         outputs = {}
         for label, binary in binaries.items():
+            # The previous revision announces what the current one does when it is offered no direct transfer.
+            offered = environment if label == 'current' else {k: v for k, v in environment.items() if k != 'PROBE_DIRECT'}
             r = subprocess.run([str(binary), *arguments], capture_output=True, text=True, timeout=10,
-                               env={**environment, 'PATH': '/usr/bin:/bin'})
+                               env={**offered, 'PATH': '/usr/bin:/bin'})
             assert r.returncode == 0, (label, arguments, environment, r.stdout + r.stderr)
+            assert ('direct transfer listening' in r.stderr) == (label == 'previous'), (
+                label, 'sharing the database starts the listener of the direct transfer, which nobody can use'
+                if label == 'current' else 'the listener of the direct transfer is expected in the previous revision')
+            assert label == 'previous' or 'DirectTransfer' not in r.stdout, r.stdout
             outputs[label] = r.stdout
         if 'previous' in outputs and outputs['previous'] != outputs['current']:
             failures.append(f'{arguments} {environment}:\n previous:\n{outputs["previous"]} current:\n{outputs["current"]}')
@@ -169,6 +178,6 @@ if failures:
     sys.exit(1)
 if 'previous' in binaries:
     print(f'ok: services, advertisements and TXT records as at {reference[:10]}, in {len(CASES)} cases of '
-          'preferences, direct transfer and sharing name')
+          'preferences and sharing name, without the direct transfer')
 else:
     print('skipped the comparison: the history does not reach the revision before the announcement type')

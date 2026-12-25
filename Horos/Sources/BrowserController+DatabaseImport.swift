@@ -75,7 +75,13 @@ extension BrowserController {
     /// Finder; the plugin bundles among them are installed.
     @objc(subSelectFilesAndFoldersToAdd:)
     func subSelectFilesAndFolders(toAdd filenames: [Any]!) {
-        let plugins = droppedFiles.addOrOpen((filenames ?? []).compactMap { $0 as? String })
+        addChosenFiles((filenames ?? []).compactMap { $0 as? String }, inBackground: false)
+    }
+
+    /// The same, for what the user chose or opened: `inBackground` reads it on
+    /// a thread of the Activity list.
+    func addChosenFiles(_ paths: [String], inBackground: Bool) {
+        let plugins = droppedFiles.addOrOpen(paths, inBackground: inBackground)
         if !plugins.isEmpty { AppController.shared()?.installPlugins(plugins) }
     }
 
@@ -146,38 +152,20 @@ extension BrowserController {
 
         files.removeDuplicatedStrings(inSyncWithThisArray: objects)
 
-        if let exception = HorosObjCException.caught({
-            for case let image as NSManagedObject in objects {
-                if (image.value(forKey: "inDatabaseFolder") as? NSNumber)?.boolValue == false || image.value(forKey: "inDatabaseFolder") == nil {
-                    copyIntoDatabaseFolder(image, database: database)
-                }
-                splash?.increment(by: 1)
-                if splash?.aborted() == true { break }
+        let copy = LinkedFilesCopy(into: LinkedFilesFolder(database: database))
+        for case let image as DicomImage in objects {
+            if let exception = HorosObjCException.caught({
+                if image.inDatabaseFolder()?.boolValue != true { copy.copy(image) }
+            }) {
+                copy.countFailure()
+                BrowserObjC.log(exception, stack: true, "-[BrowserController copyToDBFolder:]")
             }
-        }) {
-            BrowserObjC.log(exception, stack: true, "-[BrowserController copyToDBFolder:]")
+            splash?.increment(by: 1)
+            if splash?.aborted() == true { break }
         }
+        copy.finish()
         splash?.close()
-    }
-
-    /// Copies a linked image's file into the data folder and points the
-    /// image, and the other frames of the same file, at the copy.
-    private func copyIntoDatabaseFolder(_ image: NSManagedObject, database: DicomDatabase) {
-        guard let source = image.value(forKey: "completePath") as? String else { return }
-        let isDICOM = (image.value(forKey: "fileType") as? NSString)?.hasPrefix("DICOM") ?? false
-        let pathExtension = DataFileExtension.forLinkedFile(pathExtension: (source as NSString).pathExtension, isDICOM: isDICOM)
-        guard let destination = database.uniquePathForNewDataFile(withExtension: pathExtension),
-              (try? FileManager.default.copyItem(atPath: source, toPath: destination)) != nil else { return }
-
-        let series = image.value(forKey: "series") as? NSManagedObject
-        series?.setValue(NSNumber(value: false), forKey: "mountedVolume")
-        for case let frame as NSManagedObject in ((image.value(forKeyPath: "series.images") as? NSSet)?.allObjects ?? []) {
-            if BrowserObjC.literallyEqual(frame.value(forKey: "completePath") as? String, source) {
-                frame.setValue(NSNumber(value: true), forKey: "inDatabaseFolder")
-                frame.setValue((destination as NSString).lastPathComponent, forKey: "path")
-                frame.setValue(NSNumber(value: false), forKey: "mountedVolume")
-            }
-        }
+        ImportFeedback.process.alertFilesNotCopied(copy.failures)
     }
 
     /// Imports files into the local database, copied or linked
@@ -188,4 +176,42 @@ extension BrowserController {
             filesInput?.removeAllObjects()
         }
     }
+}
+
+/// The local database whose linked files the command copies into its data
+/// folder. A save that fails is told by the database itself.
+private struct LinkedFilesFolder: LinkedFilesDatabase {
+    let database: DicomDatabase
+
+    func series(of image: DicomImage) -> DicomSeries? { image.series }
+
+    func images(of series: DicomSeries) -> [DicomImage] {
+        ((series.images as NSSet?)?.allObjects ?? []).compactMap { $0 as? DicomImage }
+    }
+
+    func file(of image: DicomImage) -> String? { image.completePath() }
+
+    func copy(_ file: String, of image: DicomImage) throws -> String {
+        let fileType: String? = image.fileType()
+        let isDICOM = fileType?.hasPrefix("DICOM") ?? false
+        let isHeader = HeaderImagePair.isHeader(file, fileType: fileType)
+        let pathExtension = isHeader ? "hdr" : DataFileExtension.forLinkedFile(pathExtension: (file as NSString).pathExtension, isDICOM: isDICOM)
+        guard let destination = database.uniquePathForNewDataFile(withExtension: pathExtension) else { throw CocoaError(.fileWriteUnknown) }
+        if isHeader {
+            // The voxels of an Analyze or NIfTI header go with it, under its new name.
+            try DatabaseFileCopy.copyPair(header: file, image: HeaderImagePair.imagePath(forHeader: file), to: destination,
+                                          beside: HeaderImagePair.imagePath(besideStoredHeader: destination), readOnly: false)
+        } else {
+            try DatabaseFileCopy.copy(file, to: destination, readOnly: false)
+        }
+        // Its name, which a rebuild of the index identifies it by, as it did where it was.
+        if !isDICOM { ImportedFileOrigin(inPlace: file).write(at: destination) }
+        return (destination as NSString).lastPathComponent
+    }
+
+    func open(_ name: String, for frame: DicomImage) {
+        frame.keepROIFile { frame.takeDatabaseFile(named: name, in: frame.series) }
+    }
+
+    func save() -> Bool { database.save() }
 }

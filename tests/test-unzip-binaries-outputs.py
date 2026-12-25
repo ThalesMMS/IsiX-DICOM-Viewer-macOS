@@ -25,30 +25,31 @@ assert phase, "the Unzip Binaries script phase is gone"
 outputs_block = re.search(r"outputPaths = \((.*?)\);", phase.group(1), re.S)
 assert outputs_block, "Unzip Binaries declares no outputs: a clean checkout races the copy of what it expands"
 outputs = [item.strip().strip(",").strip('"') for item in outputs_block.group(1).strip().splitlines() if item.strip()]
+# Each package copies the validator of its own build folder; the rest comes from Binaries/.
+VALIDATOR = "$(BUILT_PRODUCTS_DIR)/DICOMUtilities/dciodvfy"
+assert VALIDATOR in outputs, outputs
+outputs.remove(VALIDATOR)
 assert all(o.startswith("$(SRCROOT)/Binaries/") for o in outputs), outputs
 declared = {o.replace("$(SRCROOT)/", "") for o in outputs}
 
-# What the script expands: the top-level entries of each zip it unzips in Binaries/.
+# What the script expands: the folder each `expand ARCHIVE FOLDER` takes from its zip,
+# or creates for a whole zip when the line ends in `into`.
 expanded = set()
-for line in script.splitlines():
-    line = line.strip()
-    match = re.match(r"unzip -uo (\S+?)(?: -d (\S+))?$", line)
-    if not match:
-        continue
-    pattern, destination = match.groups()
-    for archive in sorted((ROOT / "Binaries").glob(pattern)):
-        if destination:
-            expanded.add(f"Binaries/{destination}")
-            continue
-        names = subprocess.run(["unzip", "-Z1", str(archive)], capture_output=True, text=True, check=True).stdout
-        for name in names.splitlines():
-            top = name.split("/", 1)[0]
-            if top and top != "__MACOSX":
-                expanded.add(f"Binaries/{top}")
+for archive, folder, into in re.findall(r'^expand (\S+) ("[^"]+"|\S+)( into)?$', script, re.M):
+    folder = folder.strip('"')
+    if into:
+        pattern = re.search(r"^set -- (\S+)$", script, re.M).group(1)
+        assert archive == '"$1"' and len(list((ROOT / "Binaries").glob(pattern))) == 1, (archive, pattern)
+    else:
+        names = subprocess.run(["unzip", "-Z1", str(ROOT / "Binaries" / archive)],
+                               capture_output=True, text=True, check=True).stdout
+        assert any(name.startswith(folder + "/") for name in names.splitlines()), (archive, folder)
+    expanded.add(f"Binaries/{folder}")
 assert "Binaries/DB_Previous_Models" in expanded and "Binaries/weasis" in expanded, expanded
 # The validator is not a bare unzip: the script stages it from its pinned
 # archive after checking the digest, and that staged helper is an output too.
-if re.search(r'stage-dciodvfy\.py"? \|\| exit \$\?', script):
+if re.search(r'^validator=.*/stage-dciodvfy\.py"$', script, re.M) and \
+        re.search(r'^/usr/bin/python3 "\$validator" --arch arm64 \|\| exit \$\?$', script, re.M):
     expanded.add("Binaries/" + json.loads((ROOT / "Binaries/dciodvfy.lock.json").read_text())["name"])
 
 # Resolve file reference paths through the group tree.

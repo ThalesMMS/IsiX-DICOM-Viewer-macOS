@@ -44,13 +44,35 @@ for entry in catalog.entries {
         let result = try await transport.stage(entry, in: folder)
         precondition(["good", "redirect"].contains(entry.name))
         precondition(PluginCatalog.identity(at: result)?.id == entry.identifier)
+        if entry.name == "good" {
+            let manager = FileManager.default
+            let absent = try entry.installedEntry(in: [])
+            precondition(absent == nil)
+            var copies: [(entry: URL, bundle: URL)] = []
+            for location in ["User/Active", "User/Inactive", "System/Active", "System/Inactive"] {
+                let directory = folder.appendingPathComponent(location)
+                try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+                let installed = directory.appendingPathComponent("Renamed.horosplugin")
+                try manager.copyItem(at: result, to: installed)
+                let target = try entry.installedEntry(in: [(installed, installed)])
+                precondition(target == installed)
+                copies.append((installed, installed))
+            }
+            let alias = folder.appendingPathComponent("Alias.horosplugin")
+            let target = try entry.installedEntry(in: [(alias, copies[0].bundle)])
+            precondition(target == alias)
+            do {
+                _ = try entry.installedEntry(in: copies)
+                preconditionFailure("ambiguous installation accepted")
+            } catch PluginCatalog.Failure.duplicates {}
+        }
     } catch let error as PluginCatalog.Failure {
         precondition(error == (entry.name == "hash" ? .hash : .bundle))
         precondition(["hash", "version", "identifier", "two"].contains(entry.name))
         if entry.name == "hash" { precondition(!FileManager.default.fileExists(atPath: folder.path)) }
     }
 }
-print("PASS: TLS, cross-host redirect, hash before extraction, identity, version, single root and refusal of HTTP")
+print("PASS: TLS, redirect, hash, identity, version, single root, refusal of HTTP, installation paths and duplicates")
 '''
 
 

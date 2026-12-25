@@ -106,7 +106,7 @@ static std::atomic<int> finds{0}, retrieves{0}, endedAssociations{0};
 @implementation Host
 - (id<IsiXDCMTKSCPDatabase>)databaseForCallingAETitle:(NSString *)callingAETitle { return [Database new]; }
 - (IsiXDCMTKMoveDestination *)moveDestinationForAETitle:(NSString *)aeTitle peerAddress:(NSString *)peerAddress { return nil; }
-- (BOOL)answersCommand:(IsiXDCMTKListenerCommand)command { return YES; }
+- (BOOL)answersCommand:(IsiXDCMTKListenerCommand)command fromAddress:(NSString *)peerAddress { return YES; }
 - (NSUInteger)maximumConcurrentAssociations { return 4; }
 - (BOOL)isListenerAETitle:(NSData *)calledAETitle { return YES; }
 - (uint16_t)finalStatusOfGet:(uint16_t)proposed completed:(NSUInteger)completed failed:(NSUInteger)failed
@@ -159,7 +159,7 @@ int main(int argc, char **argv)
         check(!settings.dumpsDatasets, "the settings of a listener start with the dump switch off");
         settings.port = port;
         settings.aeTitle = @"DUMPSCP";
-        settings.preferredTransferSyntax = EXS_LittleEndianExplicit;
+        settings.preferredTransferSyntax = @"1.2.840.10008.1.2.1";
         settings.timeout = 10;
         settings.connectionTimeout = 5;
         settings.maxAssociations = 8;

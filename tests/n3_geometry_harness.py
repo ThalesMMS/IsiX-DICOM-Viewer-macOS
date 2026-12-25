@@ -83,9 +83,10 @@ def libraries(folder):
     return [str(Path(folder) / 'libN3Geometry.a'), str(Path(folder) / 'libIsiXGeometry.a'), str(Path(folder) / 'NitrogenConstants.o')]
 
 
-def build_reference(folder, revision, configuration='debug'):
+def build_reference(folder, revision, configuration='debug', corrections=()):
     """Compiles the N3 Objective-C of `revision` in `folder`. Answers (clang
-    flags, link flags)."""
+    flags, link flags). `corrections` are the faults of that code that were
+    corrected since: (file, former text, corrected text), each found once."""
     folder = Path(folder)
     include = folder / 'include'
     include.mkdir(parents=True, exist_ok=True)
@@ -94,6 +95,12 @@ def build_reference(folder, revision, configuration='debug'):
         for extension in ('.h', '.m'):
             (include / (name + extension)).write_bytes(
                 subprocess.check_output(['git', '-C', str(ROOT), 'show', f'{revision}:Nitrogen/Sources/{name}{extension}']))
+        for file, former, corrected in corrections:
+            if file == name + '.m':
+                source = (include / file).read_bytes()
+                if source.count(former.encode()) != 1:
+                    raise ValueError(f'{file} of {revision} does not have once: {former}')
+                (include / file).write_bytes(source.replace(former.encode(), corrected.encode()))
         obj = folder / (name + '.o')
         run(['xcrun', 'clang', '-x', 'objective-c', *TARGET, '-include', 'Cocoa/Cocoa.h', '-fno-objc-arc', '-fvisibility=default',
              '-w', *OBJC_FLAGS[configuration], '-I', str(include), '-c', str(include / (name + '.m')), '-o', str(obj)])

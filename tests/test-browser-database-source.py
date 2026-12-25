@@ -73,6 +73,7 @@ ACTIVE = 'BrowserDatabaseSource.process.activeLocalDatabase'
 STORE = 'BrowserDatabaseSource.process.isInBrowserDatabase(self)'
 OBJECT = 'BrowserDatabaseSource.process.database(of: self)'
 BROWSER = 'BrowserDatabaseSource.process.processGraph.currentBrowser'
+DEFAULT = 'BrowserDatabaseSource.process.processGraph.defaultDatabase'
 LOGS = 'BrowserDatabaseSource.process.processGraph.networkLogsActive'
 DELETION = 'BrowserDatabaseSource.process.processGraph.queueForDeletion('
 
@@ -83,7 +84,9 @@ CASES = {
         OBJECT: 5,            # SWAPS below
     },
     'DicomStudy+Report.swift': {
-        OBJECT: 1,            # SWAPS below
+        OBJECT: 3,            # SWAPS below, the folder where the document of a report is looked for when its
+                              # editor moved it: that of the study's own database, when it is of this computer, and
+                              # the study's own database, where a second version of its report gets an SR of its own
     },
     'Reports.swift': {
         BROWSER_DATABASE: 4,  # the RTF and OpenDocument templates of the database the browser shows, and the
@@ -91,6 +94,7 @@ CASES = {
     },
     'IsiXDatabaseAdapter.swift': {
         ACTIVE: 1,            # the database a plugin reads and changes
+        DEFAULT: 1,           # whether that one is the application's own, as the plugin is told
         BROWSER: 5,           # the selection, the viewer of a series, the viewer of several series as phases,
                               # the albums after a change (two)
     },
@@ -106,7 +110,9 @@ CASES = {
                               # own database (DCMPix+Database.swift), not the browser's
     },
     'RemoteDicomDatabase.swift': {
-        BROWSER: 2,           # the password sheet; the context about to change
+        BROWSER: 3,           # the password sheet; the context about to change; the list drawn again when the
+                              # server did not take a change, which shows the former value
+        BROWSER_DATABASE: 1,  # whether the index is read: a report open in the editor keeps a database not shown
     },
     'PluginManager.swift': {
         BROWSER: 1,           # the database window: target of database plugins, holder of the plugin manager

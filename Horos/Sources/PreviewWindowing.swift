@@ -335,7 +335,7 @@ public final class PreviewAutomaticWindow: NSObject {
             .filter { $0 >= 0 && $0 < count }
             .map { buffer[$0] }
             .filter { $0.isFinite }
-        return window(buffer: buffer, code: code(modality), background: repeatedValue(in: corners))
+        return window(buffer: buffer, code: code(modality), candidates: corners)
     }
 
     /// The window for a flat run of values, with no shape to take corners from.
@@ -344,21 +344,23 @@ public final class PreviewAutomaticWindow: NSObject {
         guard let values, count > 0 else { return nil }
         let buffer = UnsafeBufferPointer(start: values, count: count)
         let ends = [0, count - 1].map { buffer[$0] }.filter { $0.isFinite }
-        return window(buffer: buffer, code: code(modality), background: repeatedValue(in: ends))
+        return window(buffer: buffer, code: code(modality), candidates: ends)
     }
 
     private static func window(buffer: UnsafeBufferPointer<Float>, code: String,
-                               background: Float?) -> PreviewWindow? {
+                               candidates: [Float]) -> PreviewWindow? {
         let count = buffer.count
         var samples: [Float] = []
         samples.reserveCapacity(min(count, sampleBudget))
         let step = max(1, count / sampleBudget)
+        let floor = toleranceFloor(buffer: buffer, step: step)
+        let background = repeatedValue(in: candidates, floor: floor)
         var index = 0
         while index < count {
             let value = buffer[index]
             index += step
             guard value.isFinite else { continue }
-            if let background, abs(value - background) <= tolerance(background) { continue }
+            if let background, abs(value - background) <= tolerance(background, floor: floor) { continue }
             // An MR frame is zero outside the body by construction, which is a
             // background even when the corners disagree.
             if code == "MR" && abs(value) <= Float.ulpOfOne { continue }
@@ -379,7 +381,11 @@ public final class PreviewAutomaticWindow: NSObject {
         // Counts and concentrations start at zero; clipping the low end of a
         // PET or NM frame moves the colour of every quiet voxel.
         if (code == "PT" || code == "NM") && low >= 0 { low = 0 }
-        let width = max(high - low, 1)
+        // Any width above zero: the values of a map can all be small fractions,
+        // an ADC in mm²/s for one, and a wider window would show it black.
+        // With no width the frame's own range is the better answer.
+        let width = high - low
+        guard width > 0 else { return nil }
         let level = low + width * 0.5
         guard width.isFinite, level.isFinite else { return nil }
         return PreviewWindow(level: level, width: width, source: .automatic)
@@ -389,16 +395,27 @@ public final class PreviewAutomaticWindow: NSObject {
         (modality ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
     }
 
-    private static func tolerance(_ value: Float) -> Float {
-        max(abs(value) * 0.00001, 0.0001)
+    private static func tolerance(_ value: Float, floor: Float) -> Float {
+        max(abs(value) * 0.00001, floor)
     }
 
-    private static func repeatedValue(in values: [Float]) -> Float? {
+    /// The least difference that tells two values apart, for a background near
+    /// zero: a ten-thousandth, or less in a frame whose values are all small,
+    /// where that much is already part of the picture.
+    private static func toleranceFloor(buffer: UnsafeBufferPointer<Float>, step: Int) -> Float {
+        var largest: Float = 0
+        for index in stride(from: 0, to: buffer.count, by: step) where buffer[index].isFinite {
+            largest = max(largest, abs(buffer[index]))
+        }
+        return min(largest * 0.00001, 0.0001)
+    }
+
+    private static func repeatedValue(in values: [Float], floor: Float) -> Float? {
         guard values.count >= 2 else { return nil }
         var best: Float?
         var bestCount = 1
         for candidate in values {
-            let limit = tolerance(candidate)
+            let limit = tolerance(candidate, floor: floor)
             let count = values.reduce(into: 0) { total, value in
                 if abs(value - candidate) <= limit { total += 1 }
             }

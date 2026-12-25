@@ -50,6 +50,27 @@ public enum PACSOnDemandNodeTable {
         return rows + free.map { .offered(server: $0) }
     }
 
+    /// Where a row that shows an unlisted node keeps the entry it was saved as.
+    private static let savedEntryKey = "unlistedEntry"
+
+    /// The row of a saved entry whose node is not listed: the entry, with the
+    /// name `naming` gives the node's, which says that it is missing.
+    public static func unlistedRow(_ entry: [String: Any], naming: (String) -> String) -> [String: Any] {
+        var row = entry
+        let name = entry["name"] as? String ?? (entry["server"] as? [String: Any])?["Description"] as? String ?? ""
+        row["name"] = naming(name)
+        row[savedEntryKey] = entry
+        return row
+    }
+
+    /// What is saved for a chosen row: the row, or for an unlisted node the
+    /// entry it was saved as.
+    public static func saving(_ row: [String: Any]) -> [String: Any] {
+        guard var entry = row[savedEntryKey] as? [String: Any] else { return row }
+        entry["activated"] = row["activated"]
+        return entry
+    }
+
     /// Whether a saved entry says which node it is: it holds the node it was
     /// saved with, or the AE title, name and address a node is recognised by.
     public static func namesNode(_ entry: [String: Any]) -> Bool {

@@ -38,7 +38,9 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXDICOMFile
 import IsiXPreferences
+import IsiXVolumeRendering
 
 /// Window Controller for FlyThru.
 ///
@@ -106,10 +108,19 @@ public final class FlyThruController: NSWindowController, NSWindowDelegate {
     /// index changes, as the former setter did.
     @objc public dynamic var curMovieIndex: Int32 = 0 {
         willSet {
-            if (flyThru?.pathCameras?.count ?? 0) > 0 {
-                ftAdapter?.setCurrentViewToCamera(flyThru?.pathCameras?.object(at: Int(newValue) - 1) as? Camera)
+            if let camera = pathCamera(atFrame: newValue) {
+                ftAdapter?.setCurrentViewToCamera(camera)
             }
         }
+    }
+
+    /// The camera of a frame of the path counted from 1, as curMovieIndex and
+    /// the slider count them, held to the first and the last; nil before a
+    /// path is computed.
+    private func pathCamera(atFrame frame: Int32) -> Camera? {
+        guard let pathCameras = flyThru?.pathCameras,
+              let index = FlyThruPath.index(ofFrame: Int(frame), count: pathCameras.count) else { return nil }
+        return pathCameras.object(at: index) as? Camera
     }
 
     @objc public var currentCamera: Camera? {
@@ -209,6 +220,9 @@ public final class FlyThruController: NSWindowController, NSWindowDelegate {
         }
 
         self.window?.delegate = nil
+
+        // The 3D window and its volume are not this panel's to keep once it is closed.
+        controller3D = nil
 
         // Balances the alloc of the caller, which never releases the window controller.
         _ = Unmanaged.passUnretained(self).autorelease()
@@ -315,7 +329,8 @@ public final class FlyThruController: NSWindowController, NSWindowDelegate {
 
             //	[nbFramesTextField setStringValue: [NSString stringWithFormat:@"%d",[flyThru numberOfFrames]]];
 
-            framesSlider?.maxValue = Double((flyThru?.numberOfFrames ?? 0) &- 1)
+            // From 1 to the last frame, as its binding has it.
+            framesSlider?.maxValue = Double(flyThru?.numberOfFrames ?? 0)
 
             let isVRController = NSClassFromString("VRController").map { controller3D?.isKind(of: $0) ?? false } ?? false
             if isVRController == false { // Only the VR supports LOD versus Best rendering mode
@@ -328,11 +343,8 @@ public final class FlyThruController: NSWindowController, NSWindowDelegate {
     }
 
     @IBAction public func flyThruSetCurrentViewToSliderPosition(_ sender: Any?) {
-        if let pathCameras = flyThru?.pathCameras, pathCameras.count > 0 {
-            var index = Int(framesSlider?.intValue ?? 0)
-            // An int against an NSUInteger: a negative index is past the end too.
-            if index < 0 || index > pathCameras.count { index = Int(Int32(truncatingIfNeeded: pathCameras.count - 1)) }
-            ftAdapter?.setCurrentViewToCamera(pathCameras.object(at: index) as? Camera)
+        if let camera = pathCamera(atFrame: framesSlider?.intValue ?? 0) {
+            ftAdapter?.setCurrentViewToCamera(camera)
         }
     }
 
@@ -346,10 +358,11 @@ public final class FlyThruController: NSWindowController, NSWindowDelegate {
 
             playButton?.title = NSLocalizedString("Play", comment: "")
 
-            ftAdapter?.setCurrentViewToCamera(flyThru?.pathCameras?.object(at: Int(curMovieIndex)) as? Camera)
-
             self.hideComputeBox = false
             self.hideExportBox = false
+
+            // The frame the slider shows, in full resolution.
+            ftAdapter?.setCurrentViewToCamera(pathCamera(atFrame: curMovieIndex))
         } else {
             let timer = Timer.scheduledTimer(timeInterval: 0.1, target: self, selector: #selector(performMovieAnimation(_:)), userInfo: nil, repeats: true)
             movieTimer = timer
@@ -396,9 +409,16 @@ public final class FlyThruController: NSWindowController, NSWindowDelegate {
         }
 
         //[framesSlider setIntValue:curMovieIndex];
-        ftAdapter?.setCurrentViewToLowResolutionCamera(flyThru?.pathCameras?.object(at: Int(curMovieIndex) - 1) as? Camera)
+        ftAdapter?.setCurrentViewToLowResolutionCamera(pathCamera(atFrame: curMovieIndex))
 
         lastMovieTime = thisTime
+    }
+
+    /// The first image of the volume shown: of a 4D series, that of its phase,
+    /// whose file has the times an export keeps.
+    private func firstImageOfPhaseShown() -> DCMPix? {
+        let images = (controller3D as? VRController)?.curPixList() ?? controller3D?.pixList()
+        return images?.firstObject as? DCMPix
     }
 
     @IBAction public func flyThruQuicktimeExport(_ sender: Any?) {
@@ -406,29 +426,21 @@ public final class FlyThruController: NSWindowController, NSWindowDelegate {
 
         ftAdapter?.prepareMovieGenerating()
 
+        let batch = SeriesExportBatch()
         let movieFrames = { self.window3DController()?.movieFrames() ?? 0 }
 
         if exportFormat == 0 {
-            var numberOfFrames = Int(flyThru?.numberOfFrames ?? 0)
-
-            if movieFrames() > 1 {
-                numberOfFrames /= movieFrames()
-                numberOfFrames *= movieFrames()
-            }
+            // Every frame of the path, however many times the series has: the
+            // time goes back to the first one after the last.
+            let numberOfFrames = Int(flyThru?.numberOfFrames ?? 0)
 
             let mov = QuicktimeExport(selector: self, #selector(imageForFrame(_:maxFrame:)), numberOfFrames)
             let firstFile = (self.window3DController()?.fileList() as NSArray?)?.object(at: 0) as AnyObject?
             _ = mov?.createMovieQTKit(true, false, firstFile?.value(forKeyPath: "series.study.name") as? String)
         } else {
             let dcmSequence = DICOMExport()
-            var numberOfFrames = Int(flyThru?.numberOfFrames ?? 0)
-
-            let producedFiles = NSMutableArray()
-
-            if movieFrames() > 1 {
-                numberOfFrames /= movieFrames()
-                numberOfFrames *= movieFrames()
-            }
+            let numberOfFrames = Int(flyThru?.numberOfFrames ?? 0)
+            batch.total = max(numberOfFrames, 0)
 
             let progress = Wait(string: NSLocalizedString("Creating series", comment: ""))
             progress?.showWindow(self)
@@ -438,10 +450,9 @@ public final class FlyThruController: NSWindowController, NSWindowDelegate {
             let calendar = Calendar.current
             dcmSequence.setSeriesNumber(8500 + calendar.component(.minute, from: now) + calendar.component(.second, from: Date()))
             dcmSequence.setSeriesDescription(dcmSeriesName)
-            dcmSequence.setSourceFile(((controller3D?.pixList() as NSArray?)?.object(at: 0) as? DCMPix)?.srcFile)
 
-            for i in 0 ..< max(numberOfFrames, 0) {
-                autoreleasepool {
+            for i in 0 ..< batch.total {
+                let written = autoreleasepool {
                     if movieFrames() > 1 {
                         self.setMovieFrame(forShortIndex: Int16(truncatingIfNeeded: i))
                     }
@@ -454,8 +465,13 @@ public final class FlyThruController: NSWindowController, NSWindowDelegate {
                     let view = controller3D?.view()
                     let dataPtr = flyThruView(view)?.getRawPixels(&width, &height, &spp, &bpp, true, true)
                     var o = [Float](repeating: 0, count: 9)
+                    var file: String?
 
                     if let dataPtr = dataPtr {
+                        // The camera brings the phase of its step, which may not be the one set above.
+                        let source = firstImageOfPhaseShown()
+                        dcmSequence.setSourceFile(source?.srcFile)
+                        if movieFrames() > 1 { dcmSequence.anatomyFrame = source?.frameNo }
                         dcmSequence.setPixelData(dataPtr, samplesPerPixel: Int32(truncatingIfNeeded: spp), bitsPerSample: Int32(truncatingIfNeeded: bpp), width: width, height: height)
 
                         flyThruView(controller3D?.view())?.getOrientation(&o)
@@ -475,25 +491,22 @@ public final class FlyThruController: NSWindowController, NSWindowDelegate {
 
                         // A rendering along the path, not the slice whose file it is written over.
                         dcmSequence.writeNextAsPlaneOfItsOwn()
-                        if let f = dcmSequence.writeDCMFile(nil) {
-                            producedFiles.add(NSDictionary(object: f, forKey: "file" as NSString))
-                        }
+                        file = dcmSequence.writeDCMFile(nil)
 
                         free(dataPtr)
 
                         progress?.increment(by: 1)
                     }
+                    return batch.take(file)
                 }
+                if !written { break }
             }
 
             progress?.close()
-
-            if producedFiles.count > 0 {
-                GeneratedSeriesImport.process.add(producedFiles.value(forKey: "file") as? [Any] ?? [])
-            }
         }
 
         ftAdapter?.endMovieGenerating()
+        GeneratedSeriesImport.process.add(batch.filesToImport())
     }
 
     @objc(imageForFrame:maxFrame:)
@@ -518,7 +531,7 @@ public final class FlyThruController: NSWindowController, NSWindowDelegate {
         while let cam = enumerator?.nextObject() {
             ftAdapter?.setCurrentViewToCamera(cam as? Camera)
             let im = ftAdapter?.getCurrentCameraImage(false)
-            (cam as? Camera)?.previewImage = im
+            (cam as? Camera)?.previewImage = stepsArrayControllerOutlet?.preview(of: im) ?? im
         }
     }
 

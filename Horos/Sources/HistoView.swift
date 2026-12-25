@@ -38,6 +38,8 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXImaging
+import IsiXROI
 
 // NSRectFill and NSFrameRectWithWidth, which the former views called, draw
 // with NSCompositingOperationCopy; the Swift overlay's fill() and
@@ -94,6 +96,24 @@ func roiChartTextAttributes(font: NSFont?, color: NSColor?, paragraphStyle: NSPa
     return attributes
 }
 
+/// The titles of the histogram and of the profile of values that the file maps
+/// the pixels to.
+enum MeasuredChartText {
+    /// `title`, with what the values are of when the file says it.
+    static func title(_ title: String, scale: QuantitativeScale?) -> String {
+        guard let text = scale?.text, !text.isEmpty else { return title }
+        return title + " (" + text + ")"
+    }
+}
+
+extension QuantitativeSamples {
+    /// Why there is nothing to draw, in the place of the values.
+    var notice: String? {
+        if ambiguous { return QuantitativeAgreement.Problem.ambiguous.message }
+        return scale == nil ? NSLocalizedString("Not available", comment: "") : nil
+    }
+}
+
 /// View for histogram display.
 ///
 /// Implemented in Swift: the Objective-C name, the selectors and
@@ -110,6 +130,13 @@ public final class HistoView: NSView {
     private var maxValue: Float = 0
     /// Retained, as before.
     private var curROI: ROI?
+
+    /// The range of the values where -setRange:: would cut it to whole numbers,
+    /// and what they are of, when the file maps the pixels to them.
+    struct Exact { var lower: Float, upper: Float, scale: String }
+    final var exact: Exact? { didSet { needsDisplay = true } }
+    /// What the view says in the place of the histogram, when there is none.
+    final var notice: String? { didSet { needsDisplay = true } }
 
     // The former setters assigned without retaining, and -dealloc released
     // them: a color set from outside was over-released. They are strong now.
@@ -196,6 +223,13 @@ public final class HistoView: NSView {
         backgroundColor?.set()
         boundsRect.fill(using: .copy)
 
+        if let notice {
+            (notice as NSString).draw(in: boundsRect.insetBy(dx: 4, dy: 0), withAttributes: boldFont)
+            borderColor?.set()
+            boundsRect.frame(withWidth: 1.0, using: .copy)
+            return
+        }
+
         var index = 0
         while index < dataSize {
             var value: Float = 0
@@ -243,7 +277,15 @@ public final class HistoView: NSView {
             index += 1
         }
 
-        if curMousePosition != -1 {
+        if curMousePosition != -1, let exact {
+            let step = (exact.upper - exact.lower) / Float(max(dataSize, 1))
+            let format = ChartValueFormat(from: exact.lower, to: exact.upper, whole: false)
+            func edge(_ position: Int) -> NSString {
+                format.text(exact.lower + Float(Swift.min(position, dataSize)) * step) as NSString
+            }
+            trace = String(format: NSLocalizedString("Total Pixels: %d\n\nRange:%@/%@ %@\n\nPixels for\nthis range:%d", comment: "Histogram of a ROI: the two values a bin spans, then their quantity and unit"),
+                           Int32(truncatingIfNeeded: pixels), edge(curMousePosition), edge(curMousePosition &+ bin), exact.scale as NSString, noAtMouse)
+        } else if curMousePosition != -1 {
             var ss = minV &+ roiChartQuotient(curMousePosition &* (maxV &- minV), dataSize)
             let ee = minV &+ roiChartQuotient((curMousePosition &+ bin) &* (maxV &- minV), dataSize)
 

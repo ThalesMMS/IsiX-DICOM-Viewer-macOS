@@ -17,7 +17,11 @@ everything they produce:
   negative interval, of one and two time points, in this viewer and in a new
   one, then -replaceSeriesWith::: and -copyViewerWindow;
 * transforms: the vertical and horizontal flips, the three rotations and the
-  square pixels of volumes of one and two time points;
+  square pixels of volumes of one and two time points. The reference uses
+  exact axis permutations, unchanged spacing precision and the displacement
+  of the first sample for every rotation. The Swift viewer also runs a
+  synthetic ROI and mixed-matrix check against explicit expectations, where
+  each slice also asks for its annotations once it has its new geometry;
 * orientation: every change of the orientation tool from every orientation,
   from the orientation matrix and directly, with key images displayed,
   blending, a fusion (activated or not), brushes, non volumic data, then
@@ -48,7 +52,7 @@ conversion). Both run over the same stand-ins of the viewer, its image view,
 slices, transform and panels, which record what they are given; the two
 records must be identical.
 
-    python3 tests/test-viewer-series-operations-equivalence.py [--reference REV] [--current REV] [--dump DIR]
+    python3 tests/test-viewer-series-operations-equivalence.py [--scenario NAME] [--reference REV] [--current REV] [--dump DIR]
 """
 import argparse
 import difflib
@@ -64,6 +68,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import private_tmpdir  # noqa: F401,E402  - its own TMPDIR for the tools it runs
 import history_reference  # noqa: E402
+import isix_modules  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 VC = 'Horos/Sources/ViewerController.m'
@@ -80,6 +85,7 @@ SCENARIOS = ['reslice', 'transforms', 'orientation', 'volumic', 'gantry', 'loadi
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument('--reference')
 parser.add_argument('--current')
+parser.add_argument('--scenario', action='append', choices=SCENARIOS, help='run only the named scenario, repeatable')
 parser.add_argument('--dump', type=Path, help='write the programs and the records of both to this folder')
 args = parser.parse_args()
 
@@ -89,6 +95,10 @@ if not (Path(ROOT / 'Horos/Sources/ViewerController+ImageLoading.swift').is_file
                        capture_output=True).returncode == 0):
     SWIFT_FILES.remove('ViewerController+ImageLoading.swift')
     SCENARIOS.remove('loading')
+if args.scenario:
+    if set(args.scenario) - set(SCENARIOS):
+        parser.error('scenario unavailable for this revision')
+    SCENARIOS = args.scenario
 
 HEADER = r'''#pragma clang diagnostic ignored "-Wnullability-completeness"
 #import <Cocoa/Cocoa.h>
@@ -150,7 +160,10 @@ NSInteger HorosRunCriticalAlertPanel(NSString *title, NSString *format, NSString
     BOOL loadRaises;
 }
 @property long pwidth, pheight;
+@property BOOL needToCompute8bitRepresentation;
 @property(setter=setfImage:) float *fImage;
+// The same pixels at another address, which the app's DCMPix tells from other pixels.
+- (void) relocatePixelsTo:(float*)address NS_SWIFT_NAME(relocatePixels(to:));
 @property(nonatomic, setter=setRGB:) BOOL isRGB;
 @property double pixelSpacingX, pixelSpacingY;
 @property(nonatomic) double pixelRatio;
@@ -162,6 +175,13 @@ NSInteger HorosRunCriticalAlertPanel(NSString *title, NSString *format, NSString
 @property(nonatomic) float minValueOfSeries, maxValueOfSeries, factorPET2SUV;
 @property float patientsWeight, radionuclideTotalDose, radionuclideTotalDoseCorrected, decayFactor;
 @property(retain) NSDate *acquisitionTime, *radiopharmaceuticalStartTime;
+- (void)copyDecayTimeFrom:(DCMPix*)other NS_SWIFT_NAME(copyDecayTime(from:));
+- (void)takeAnnotationsFrom:(DCMPix*)source placed:(BOOL)placed NS_SWIFT_NAME(takeAnnotations(from:placed:));
+- (void)removeShutter; // test-reslice-drops-shutter.py
+// The corner, the axes, the spacing and the matrix, now and as the slice last turned its annotations.
+@property(readonly, nonnull) NSArray<NSNumber*> *placeNumbers;
+@property(retain, nullable) NSArray<NSNumber*> *annotatedPlace;
+- (void)turnAnnotations;
 @property(retain) NSString *units, *decayCorrection;
 @property(retain) NSString *srcFile;
 @property(readonly) double originX, originY, originZ;
@@ -215,6 +235,7 @@ NS_SWIFT_NAME(GantryTiltPolicy)
 @interface DCMView : NSView
 @property(nonatomic) float scaleValue;
 @property BOOL drawing;
+@property(retain, nullable) DCMPix *curDCM; // Read by a revert, which no scenario makes.
 - (void) setIndex:(NSInteger) index;
 - (void) sendSyncMessage:(NSInteger) inc;
 - (void) scaleToFit;
@@ -256,6 +277,8 @@ NS_SWIFT_NAME(GantryTiltPolicy)
 - (void) addMovieSerie:(NSMutableArray*)f :(NSMutableArray*)d :(id)v;
 - (void) setImageIndex:(long)i;
 - (float) computeInterval;
+- (NSObject *)harnessVolume:(long)movie;
+- (float)computeIntervalFlipNow:(NSNumber *)flip;
 - (void) setWindowTitle:(id)sender;
 - (void) adjustSlider;
 - (id) startWaitProgressWindow:(NSString*)message :(long)max;
@@ -525,6 +548,7 @@ static atomic_long loads;
 long HarnessLoads(void) { return atomic_load(&loads); }
 
 @implementation DCMPix
+- (void) relocatePixelsTo:(float*)address { self.fImage = address; }
 - (id) copyWithZone:(NSZone*) zone {
     DCMPix *p = [[DCMPix allocWithZone: zone] init];
     memcpy(p->orientationValues, orientationValues, sizeof(orientationValues));
@@ -537,6 +561,16 @@ long HarnessLoads(void) { return atomic_load(&loads); }
     p.srcFile = self.srcFile; p.units = @"copied"; p.decayCorrection = @"copied";
     return p;
 }
+- (void)copyDecayTimeFrom:(DCMPix*)other { self.acquisitionTime = other.acquisitionTime; }
+- (void)takeAnnotationsFrom:(DCMPix*)source placed:(BOOL)placed {}
+- (void)removeShutter {}
+- (NSArray<NSNumber*>*)placeNumbers {
+    NSMutableArray *numbers = [NSMutableArray arrayWithObjects: @(self.pwidth), @(self.pheight), @(self.pixelSpacingX), @(self.pixelSpacingY), nil];
+    for (int i = 0; i < 3; i++) [numbers addObject: @(originValues[i])];
+    for (int i = 0; i < 6; i++) [numbers addObject: @(orientationValues[i])];
+    return numbers;
+}
+- (void)turnAnnotations { self.annotatedPlace = self.placeNumbers; }
 - (double) originX { return originValues[0]; }
 - (double) originY { return originValues[1]; }
 - (double) originZ { return originValues[2]; }
@@ -689,6 +723,8 @@ IVAR_IMPLEMENTATIONS
     maxMovieIndex++;
 }
 - (void) setImageIndex:(long)i { Record([NSString stringWithFormat: @"%@ setImageIndex %ld", Name(self), i]); }
+- (NSObject *)harnessVolume:(long)movie { return volumeData[movie]; }
+- (float)computeIntervalFlipNow:(NSNumber *)flip { return [self computeInterval]; }
 - (float) computeInterval { Record([NSString stringWithFormat: @"%@ computeInterval", Name(self)]); return 1; }
 - (void) setWindowTitle:(id)sender { Record([NSString stringWithFormat: @"%@ setWindowTitle %@", Name(self), Name(sender)]); }
 - (void) adjustSlider { Record([NSString stringWithFormat: @"%@ adjustSlider", Name(self)]); }
@@ -765,9 +801,215 @@ IVAR_IMPLEMENTATIONS
 @end
 '''
 
+# The legacy comparison has no ROIs. Run a separate probe through the same
+# compiled Swift actions, including two movie frames and an aliased contour.
+CONTOURS = r'''
+import AppKit
+import Accelerate
+import IsiXImaging
+
+struct Mask {
+    var buffer: UnsafeMutablePointer<UInt8>?
+    var width: Int32 = 0, height: Int32 = 0
+    var upLeftX: Int32 = 0, upLeftY: Int32 = 0
+    var downRightX: Int32 = 0, downRightY: Int32 = 0
+}
+
+final class MyPoint: NSObject {
+    var point: CGPoint
+    init(_ x: Double, _ y: Double) { point = CGPoint(x: x, y: y) }
+}
+
+final class ROI: NSObject {
+    enum Kind { case tPlain, tROI, tOval, t2DPoint, tText, tCPolygon }
+    let type: Kind
+    var rect: CGRect
+    var mask = Mask()
+    let points: NSMutableArray! = NSMutableArray()
+    var pix: DCMPix?
+    var _pix: DCMPix? { pix }
+    var pixelSpacingX = 0.7, pixelSpacingY = 0.45
+    var imageOrigin = CGPoint.zero
+    var changes = 0, recomputations = 0, refreshedMasks = 0
+    init(_ kind: Kind, _ frame: CGRect = .zero) { type = kind; rect = frame }
+    func postChange() { changes += 1 }
+    func recompute() { recomputations += 1 }
+    func textureBufferHasChanged() { refreshedMasks += 1 }
+}
+
+extension DCMPix {
+    // What the file says of the pixels it gave is not in these stand-ins.
+    func pixelsWereEdited() {}
+    var overlayLayer: OverlayLayer? { get { nil } set {} }
+    // Nor its Patient Orientation, whose turns the module's tests check.
+    var patientOrientation: String? { get { nil } set {} }
+    func patientOrientation(movedBy operation: SeriesTransforms.Operation) -> String? { nil }
+    nonisolated(unsafe) static var moves: [ObjectIdentifier: [SeriesTransforms.Operation]] = [:]
+    var seriesMoves: [SeriesTransforms.Operation] {
+        get { Self.moves[ObjectIdentifier(self)] ?? [] }
+        set { Self.moves[ObjectIdentifier(self)] = newValue }
+    }
+    nonisolated(unsafe) static var regions: [ObjectIdentifier: NSMutableArray] = [:]
+    var horos_usRegions: NSMutableArray? {
+        get { Self.regions[ObjectIdentifier(self)] }
+        set { Self.regions[ObjectIdentifier(self)] = newValue }
+    }
+    var gantryTiltShift: CGVector { get { .zero } set {} }
+    static func originCorrected(accordingToOrientation pix: DCMPix) -> CGPoint {
+        var v = [Double](repeating: 0, count: 9)
+        pix.orientationDouble(&v)
+        return CGPoint(x: pix.originX * v[0] + pix.originY * v[1], y: pix.originX * v[3] + pix.originY * v[4])
+    }
+}
+
+extension ViewerController {
+    func volumeData(_ movie: Int) -> NSData! { harnessVolume(movie) as? NSData }
+    var horos_windowWillClose: Bool { false }
+    var horos_requestLoadingCancel: Bool { false }
+    func putSlicesInSpatialOrder() {}
+}
+
+@MainActor struct ViewerLoadingWait {
+    let viewer: ViewerController
+    let computesInterval: Bool
+    func waitUntilLoaded() { precondition(!computesInterval) }
+}
+
+@MainActor struct ViewerROISlices {
+    static var frames: [[[ROI]]] = []
+    let movie: Int
+    init?(_ viewer: ViewerController, movie: Int) {
+        guard Self.frames.indices.contains(movie) else { return nil }
+        self.movie = movie
+    }
+    func rois(at index: Int) -> [ROI] { Self.frames[movie][index] }
+}
+
+@MainActor @objc(SeriesContourProbe) final class SeriesContourProbe: NSObject {
+    @objc(check:) static func check(_ viewer: ViewerController) {
+        let a = viewer.horos_pixArray(0), b = viewer.horos_pixArray(1)
+        let last = b[1]
+        last.pwidth = 10
+        last.pheight = 14
+        let frame = CGRect(x: 2, y: 3, width: 3, height: 2)
+        let rectangle = ROI(.tROI, frame), oval = ROI(.tOval, frame)
+        let text = ROI(.tText, frame), marker = ROI(.t2DPoint, frame)
+        let polygon = ROI(.tCPolygon), brush = ROI(.tPlain)
+        let corner = MyPoint(2.5, 3.5)
+        polygon.points.add(corner)
+        polygon.points.add(MyPoint(5.5, 3.5))
+        polygon.points.add(MyPoint(5.5, 6.5))
+        polygon.pix = a[1]
+        let selected = [polygon, rectangle, oval, text, marker, brush]
+        let originalMask: [UInt8] = [11, 22, 0, 0, 55, 66]
+        let mask = UnsafeMutablePointer<UInt8>.allocate(capacity: 6)
+        defer { mask.deallocate() }
+        mask.initialize(from: originalMask, count: 6)
+        brush.mask = Mask(buffer: mask, width: 3, height: 2, upLeftX: 2, upLeftY: 3, downRightX: 4, downRightY: 4)
+        ViewerROISlices.frames = [[[polygon, rectangle], [polygon, oval]], [[text], [marker, brush]]]
+        let originalSamples = (a + b).map { Array(UnsafeBufferPointer(start: $0.fImage, count: 140)) }
+        func samples() -> [[Float]] { (a + b).map { Array(UnsafeBufferPointer(start: $0.fImage, count: 140)) } }
+        func bytes() -> [UInt8] { Array(UnsafeBufferPointer(start: mask, count: 6)) }
+
+        // A calibrated region every image but the first shares, as the frames
+        // of a cine do, in lists another window holds too.
+        let region = USRegion(), lists = (a + b).dropFirst().map { _ in NSMutableArray(object: region) }
+        (region.regionLocationMinX0, region.regionLocationMaxX1) = (1, 6)
+        (region.regionLocationMinY0, region.regionLocationMaxY1) = (2, 4)
+        (region.physicalDeltaX, region.physicalDeltaY) = (0.02, 0.03)
+        let calibrated = region.values
+        for (pix, list) in zip((a + b).dropFirst(), lists) { pix.horos_usRegions = list }
+        func regions() -> [USRegion] { (a + b).flatMap { $0.horos_usRegions ?? [] }.compactMap { $0 as? USRegion } }
+
+        // The very last slice is outside the volume. No earlier slice, mask
+        // or ROI may have moved, even temporarily.
+        last.pheight = 15
+        viewer.rotateDataSet(Int32(kRotate90DegreesClockwise))
+        last.pheight = 14
+        viewer.rotateDataSet(257)
+        // One shared contour cannot occupy two different transformed positions.
+        ViewerROISlices.frames[1][1].append(text)
+        viewer.horzFlipDataSet(viewer)
+        ViewerROISlices.frames[1][1].removeLast()
+        precondition(!viewer.horos_postprocessed && samples() == originalSamples)
+        precondition(a[0].pwidth == 14 && a[0].pheight == 10 && a[0].originX == -10.5)
+        precondition((a + b).allSatisfy { $0.annotatedPlace == nil && $0.seriesMoves.isEmpty })
+        let places = (a + b).map(\.placeNumbers)
+        precondition(selected.allSatisfy { $0.changes == 0 } && rectangle.rect == frame && bytes() == originalMask)
+
+        func restored() {
+            for (pix, place) in zip(a + b, places) {
+                precondition(pix.annotatedPlace == pix.placeNumbers)
+                for (now, before) in zip(pix.placeNumbers, place) { precondition(abs(now.doubleValue - before.doubleValue) < 1e-9) }
+            }
+            precondition(samples() == originalSamples && bytes() == originalMask)
+            precondition(regions().count == lists.count && regions().allSatisfy { $0.values == calibrated })
+            precondition(corner.point == CGPoint(x: 2.5, y: 3.5))
+            precondition([rectangle, oval, text, marker].allSatisfy { $0.rect == frame })
+            precondition(brush.mask.upLeftX == 2 && brush.mask.upLeftY == 3 && brush.mask.width == 3 && brush.mask.height == 2)
+            precondition(selected.allSatisfy { $0.pixelSpacingX == 0.7 && $0.pixelSpacingY == 0.45 })
+        }
+        viewer.rotateDataSet(Int32(kRotate90DegreesClockwise))
+        for (pix, place) in zip(a + b, places) { precondition(pix.annotatedPlace == pix.placeNumbers && pix.placeNumbers != place) }
+        precondition(corner.point == CGPoint(x: 6.5, y: 2.5))
+        precondition(rectangle.rect == CGRect(x: 5, y: 2, width: 2, height: 3))
+        // Over the same pixels: one region still for the two images of a size,
+        // another for the last, which is higher. An image without any has
+        // none, and those given stay for the other window.
+        precondition(a[0].horos_usRegions == nil && regions().count == 3 && regions()[0] === regions()[1] && regions()[0] !== regions()[2])
+        for (moved, columns) in zip(regions().dropFirst(), [[5, 7], [9, 11]] as [[Int32]]) {
+            precondition([moved.regionLocationMinX0, moved.regionLocationMaxX1] == columns)
+            precondition(moved.regionLocationMinY0 == 1 && moved.regionLocationMaxY1 == 6)
+            precondition(moved.physicalDeltaX == -0.03 && moved.physicalDeltaY == 0.02)
+        }
+        precondition(region.values == calibrated && lists.allSatisfy { $0.count == 1 && ($0[0] as AnyObject) === region })
+        precondition(oval.rect == CGRect(x: 7, y: 2, width: 2, height: 3))
+        precondition(text.rect == CGRect(x: 7, y: 2, width: 3, height: 2))
+        precondition(marker.rect.origin == CGPoint(x: 11, y: 2))
+        precondition(brush.mask.upLeftX == 9 && brush.mask.upLeftY == 2 && brush.mask.width == 2 && brush.mask.height == 3)
+        precondition(brush.mask.downRightX == 10 && brush.mask.downRightY == 4 && bytes() == [0, 11, 55, 22, 66, 0])
+        precondition(polygon.pix === a[1] && rectangle.pix === a[0] && brush.pix === last && text.pix === b[0])
+        precondition(selected.allSatisfy { $0.pixelSpacingX == 0.45 && $0.pixelSpacingY == 0.7 &&
+            $0.imageOrigin == DCMPix.originCorrected(accordingToOrientation: $0.pix!) })
+        precondition(last.pwidth == 14 && last.pheight == 10 && a[0].pwidth == 10 && a[0].pheight == 14)
+        for (i, pix) in (a + b).enumerated() {
+            let current = samples()[i]
+            for j in 0..<140 {
+                let x = j % pix.pwidth, y = j / pix.pwidth
+                precondition(current[j] == originalSamples[i][(pix.pwidth - 1 - x) * pix.pheight + y])
+            }
+        }
+        viewer.rotateDataSet(Int32(kRotate270DegreesClockwise))
+        restored()
+        viewer.horzFlipDataSet(viewer)
+        precondition(corner.point == CGPoint(x: 11.5, y: 3.5) && bytes() == [0, 22, 11, 66, 55, 0])
+        viewer.horzFlipDataSet(viewer)
+        restored()
+        viewer.vertFlipDataSet(viewer)
+        precondition(corner.point == CGPoint(x: 2.5, y: 6.5) && bytes() == [0, 55, 66, 11, 22, 0])
+        viewer.vertFlipDataSet(viewer)
+        restored()
+        viewer.rotateDataSet(Int32(kRotate180DegreesClockwise))
+        precondition(corner.point == CGPoint(x: 11.5, y: 6.5) && bytes() == [66, 55, 0, 0, 22, 11])
+        viewer.rotateDataSet(Int32(kRotate180DegreesClockwise))
+        restored()
+        // Each slice says how it was moved, for an export over its file.
+        precondition((a + b).allSatisfy {
+            $0.seriesMoves == [.rotate(.clockwise90), .rotate(.clockwise270), .flipHorizontally, .flipHorizontally,
+                               .flipVertically, .flipVertically, .rotate(.clockwise180), .rotate(.clockwise180)]
+        })
+        precondition(brush.refreshedMasks == 8 && selected.allSatisfy { $0.changes == 8 && $0.recomputations == 8 })
+    }
+}
+'''
+
 DRIVER = r'''#import "Harness.h"
 
 extern long HarnessLoads(void);
+
+@protocol SeriesContourChecking
++ (void)check:(ViewerController *)viewer;
+@end
 
 static NSMutableArray *volumes;
 
@@ -921,6 +1163,12 @@ static void Reslice(void) {
         Record([NSString stringWithFormat: @"copy %@", Name(copy)]);
         Dump(copy);
     });
+    RUN("copyViewerWindow of a post-processed series", {
+        ViewerController *v = Volume(10, 8, 6, 2, Coronal, 0.5, 0.5, 1, NO);
+        v->postprocessed = YES;
+        ViewerController *copy = [v copyViewerWindow];
+        Record([NSString stringWithFormat: @"the copy is post-processed %d", copy->postprocessed]);
+    });
     RUN("copyViewerWindow without the second time point", {
         ViewerController *v = Volume(10, 8, 6, 3, Axial, 0.5, 0.5, 1, NO);
         v.harnessCopyFails = YES;
@@ -985,7 +1233,7 @@ static void Orientation(void) {
                         v->activatedFusion.state = variant == 2 ? NSControlStateValueOn : NSControlStateValueOff;
                         v->sliderFusion.integerValue = 7;
                     }
-                    if (variant == 0) {
+                    if (variant == 0 && to != from) { // The tool of the plane shown does nothing now, where the reference checked the volume.
                         [v->orientationMatrix selectCellWithTag: to];
                         [v setOrientationTool: v->orientationMatrix];
                     } else {
@@ -1006,11 +1254,13 @@ static void Orientation(void) {
         [v->orientationMatrix selectCellWithTag: 2];
         [v setOrientationTool: v->orientationMatrix];
         Record([NSString stringWithFormat: @"setOrientation -> %d", [v setOrientation: 1]]);
+        [v->orientationMatrix selectCellWithTag: v->currentOrientationTool]; // As a refusal leaves it now; the reference kept the cell clicked.
         Dump(v);
     });
     RUN("orientation tool from a sender without a matrix", {
         ViewerController *v = Volume(16, 12, 10, 1, Axial, 0.75, 0.75, 1.5, NO);
         Panels(v);
+        v->currentOrientationTool = 1; // Its tag is 0, another plane.
         [v setOrientationTool: nil];
         Dump(v);
     });
@@ -1064,6 +1314,9 @@ static void Orientation(void) {
 static void Volumic(void) {
     for (int c = 0; c < 20; c++) {
         for (int movie = 0; movie < 2; movie++) {
+            // An end slice of another matrix, in one time point of two: the reference dropped it and the other
+            // time point with it; it stays now. What is dropped is test-dicom-tag-sorting.py's.
+            if (c == 3 || c == 5) continue;
             Record([NSString stringWithFormat: @"== volumic case %d, movie %d", c, movie]);
             @autoreleasepool {
                 BOOL rgb = c == 9 || c == 10;
@@ -1177,6 +1430,11 @@ int main(int argc, const char **argv) { @autoreleasepool {
     NSString *scenario = @(argv[1]);
     if ([scenario isEqualToString: @"reslice"]) Reslice();
     else if ([scenario isEqualToString: @"transforms"]) Transforms();
+    else if ([scenario isEqualToString: @"contours"]) {
+        Class<SeriesContourChecking> probe = NSClassFromString(@"SeriesContourProbe");
+        if (!probe) return 4;
+        [probe check:Volume(14, 10, 2, 2, Axial, 0.7, 0.45, 1.5, NO)];
+    }
     else if ([scenario isEqualToString: @"orientation"]) Orientation();
     else if ([scenario isEqualToString: @"volumic"]) Volumic();
     else if ([scenario isEqualToString: @"gantry"]) Gantry();
@@ -1188,6 +1446,22 @@ int main(int argc, const char **argv) { @autoreleasepool {
 # The reference's statics, as ViewerController.m had them.
 REFERENCE_PRELUDE = r'''#import "Harness.h"
 static float deg2rad = M_PI/180.0;
+
+// The pixels and the origin of each slice, and their return.
+static NSArray *StackAsItWas(NSArray *pixList) {
+    NSMutableArray *kept = [NSMutableArray array];
+    for (DCMPix *p in pixList) {
+        double origin[3] = {p.originX, p.originY, p.originZ};
+        [kept addObject: @[[NSData dataWithBytes: p.fImage length: p.pwidth * p.pheight * sizeof(float)], [NSData dataWithBytes: origin length: sizeof(origin)]]];
+    }
+    return kept;
+}
+static void GiveBackStack(NSArray *pixList, NSArray *kept) {
+    [pixList enumerateObjectsUsingBlock: ^(DCMPix *p, NSUInteger i, BOOL *stop) {
+        memcpy(p.fImage, [kept[i][0] bytes], [kept[i][0] length]);
+        [p setOriginDouble: (double *)[kept[i][1] bytes]];
+    }];
+}
 '''
 
 
@@ -1259,6 +1533,28 @@ def objc_shim(text):
 # printed with the results: the difference is stated here rather than left out
 # of the comparison.
 REFERENCE_CORRECTIONS = [
+    ('the copy of a post-processed series is one too',
+     '    return new2DViewer;\n', '    [new2DViewer setPostprocessed: postprocessed];\n    return new2DViewer;\n'),
+    ('a turn swaps pixel spacings without rounding them',
+     '                float x = [dcm pixelSpacingX];\n                float y = [dcm pixelSpacingY];',
+     '                double x = [dcm pixelSpacingX];\n                double y = [dcm pixelSpacingY];'),
+    ('a multiple of 90 degrees is an exact axis permutation',
+     '            vector =  ArbitraryRotate(vector, -rot*deg2rad, rotationVector);\n'
+     '            o[ 0] = vector.x;\to[ 1] = vector.y;\to[ 2] = vector.z;\n'
+     '            \n'
+     '            vector.x = o[ 3];\tvector.y = o[ 4];\tvector.z = o[ 5];\n'
+     '            vector =  ArbitraryRotate(vector, -rot*deg2rad, rotationVector);\n'
+     '            o[ 3] = vector.x;\to[ 4] = vector.y;\to[ 5] = vector.z;',
+     '            for (int k = 0; k < 3; ++k) {\n'
+     '                double x = o[k], y = o[k+3];\n'
+     '                o[k] = rot == 90 ? -y : rot == 180 ? -x : y;\n'
+     '                o[k+3] = rot == 90 ? x : rot == 180 ? -y : -x;\n'
+     '            }'),
+    ('the half turn moves the origin against both new axes',
+     'case kRotate180DegreesClockwise:\tyy = [dcm pheight]-1;', 'case kRotate180DegreesClockwise:\tyy = 1-[dcm pheight];'),
+    ('the three-quarter turn moves the origin against the new column axis',
+     'case kRotate270DegreesClockwise:\tyy = 0;\t\t\t\t\t\txx = [dcm pwidth]-1;',
+     'case kRotate270DegreesClockwise:\tyy = 1-[dcm pheight]; xx = 0;'),
     # The rows of a reslice lie where their slices say they are. Squared, the
     # Objective-C gathered an even number of slices (12 of 13) and stretched
     # them over the new rows edge to edge with vImageScale: the rows were not
@@ -1443,6 +1739,46 @@ REFERENCE_CORRECTIONS = [
      '    if (corrected) [viewerController computeInterval];\n'
      '    \n'
      '    // We modified the view: OsiriX please update the display!\n'),
+    # A slice the transform could not reorient ended +correctGangtryTilt: with
+    # the slices before it corrected, the others tilted, and the series
+    # recorded as corrected. The Swift makes every slice before it puts any in
+    # place, so that a failure changes nothing. Five texts.
+    ('a gantry tilt correction that fails changes nothing (the stack as it was)',
+     '    BOOL corrected = NO;\n',
+     '    BOOL corrected = NO;\n'
+     '    NSArray *asItWas = StackAsItWas(pixList);\n'),
+    ('a gantry tilt correction that fails changes nothing (a slice not made)',
+     '@"Not Enough Memory", nil), NSLocalizedString(@"OK", nil), 0L, 0L);\n'
+     '                        break;\n',
+     '@"Not Enough Memory", nil), NSLocalizedString(@"OK", nil), 0L, 0L);\n'
+     '                        GiveBackStack(pixList, asItWas);\n'
+     '                        OK = NO;\n'
+     '                        break;\n'),
+    ('a gantry tilt correction that fails changes nothing (no interval cleared, no mark)',
+     '            for( DCMPix *p in pixList)\n'
+     '                [p setSliceInterval: 0];\n'
+     '            \n'
+     '            // The 3D views opened from this viewer say so.\n',
+     '            if (OK) for( DCMPix *p in pixList)\n'
+     '                [p setSliceInterval: 0];\n'
+     '            \n'
+     '            if (OK) {\n'),
+    ('a gantry tilt correction that fails changes nothing (end of the mark)',
+     '            corrected = YES;\n',
+     '            corrected = YES;\n'
+     '            }\n'),
+    ('a gantry tilt correction that fails changes nothing (an exception)',
+     '        N2LogException( exception);\n'
+     '    }\n'
+     '    \n'
+     '    [viewerController endWaitWindow: w];\n'
+     '    if (corrected)',
+     '        N2LogException( exception);\n'
+     '        GiveBackStack(pixList, asItWas);\n'
+     '    }\n'
+     '    \n'
+     '    [viewerController endWaitWindow: w];\n'
+     '    if (corrected)'),
 ]
 
 
@@ -1555,8 +1891,10 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-series-') as tmp:
                 '        viewer.horos_stacksFusion?.integerValue = slider?.integerValue ?? 0\n'
                 '    }\n}\n\n'
                 # What the viewer remembers of the series a change of plane made, one per viewer.
+                + re.search(r'\nfinal class PlaneChangeOriginals \{.*?\n\}\n', read(args.current, 'Horos/Sources/ViewerController+GeometryState.swift').decode('utf-8'), re.S).group(0) +
                 '@MainActor final class HarnessGeometryState {\n'
-                '    weak var planeChangedSeries: AnyObject?\n}\n\n'
+                '    weak var planeChangedSeries: AnyObject?\n'
+                '    let planeChangeOriginals = PlaneChangeOriginals()\n}\n\n'
                 'nonisolated(unsafe) private var harnessGeometryStateKey: UInt8 = 0\n\n'
                 'extension ViewerController {\n'
                 '    var geometryState: HarnessGeometryState {\n'
@@ -1572,6 +1910,22 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-series-') as tmp:
                 '    var isDeleted: Bool { false }\n}\n\n'
                 'extension DicomImage {\n'
                 '    @MainActor var series: HarnessSeries? { nil }\n}\n\n'
+                'enum ViewerImageViews {\n'
+                '    @MainActor static func hasOtherValues(_ viewer: ViewerController) -> Bool { false }\n}\n\n'
+                # A change of plane back to the files reads them again, unless one is gone, as
+                # here: it is resliced, as the reference does. Both ways, and the question about
+                # the ROIs drawn on other slices: test-failed-reslice-resample-keeps-viewer.py.
+                '@MainActor struct ViewerFilesPlane {\n'
+                '    let viewer: ViewerController\n'
+                '    func view(inPlane plane: Int32) -> PlaneChangeOriginals.FilesView { .init(plane: plane, image: nil, index: 0, scale: 0, origin: .zero) }\n'
+                '    func read(_ images: [NSObject]) -> Bool { false }\n'
+                '    func show(_ kept: PlaneChangeOriginals.FilesView) {}\n}\n\n'
+                '@MainActor enum ViewerRereadLoss {\n'
+                '    static func isPossible(in viewer: ViewerController) -> Bool { false }\n'
+                '    static func note(_ hadChanges: Bool, in viewer: ViewerController) {}\n}\n\n'
+                '@MainActor enum ViewerUnstoredROIs {\n'
+                '    static func allowsLeaving(_ viewers: [ViewerController], changingPlane: Bool = false) -> Bool { true }\n'
+                '    static func leavingAsAccepted(_ change: () -> Void) { change() }\n}\n\n'
                 '@MainActor struct BrowserKeyImages {\n'
                 '    init(processGraph: HarnessProcessGraph) {}\n'
                 '    func load(_ series: HarnessSeries, into viewer: ViewerController, keyImagesOnly: Bool) {}\n}\n\n'
@@ -1582,7 +1936,23 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-series-') as tmp:
                 '@MainActor struct HarnessSeriesLoad {\n'
                 '    func keepingPreviousSeriesForOtherWindows(_ change: () -> Void) { change() }\n}\n\n'
                 'extension ViewerController {\n'
-                '    var horosSeriesLoad: HarnessSeriesLoad { HarnessSeriesLoad() }\n}\n')
+                '    var horosSeriesLoad: HarnessSeriesLoad { HarnessSeriesLoad() }\n}\n\n'
+                # What a menu asks of the volume check: test-shared-slice-not-downloaded.py.
+                'extension ViewerController {\n'
+                '    func isEverythingLoaded() -> Bool { true }\n}\n\n'
+                'extension DCMPix {\n'
+                '    var horos_fImage: UnsafeMutablePointer<Float>? { fImage }\n}\n\n'
+                # The ROIs follow the correction of a gantry tilt: test-dicom-tag-sorting.py.
+                '@MainActor struct GantryTiltROIs {\n'
+                '    init(of viewer: ViewerController) {}\n'
+                '    func follow() {}\n}\n\n'
+                # No scenario here has an end slice to drop.
+                '@MainActor struct ViewerSortedFrame {\n'
+                '    static func leaveOut(slice index: Int, of viewer: ViewerController) -> Bool { false }\n}\n\n'
+                # A duplicated viewer starts without ROIs: -roiDeleteAll:, then its volume
+                # lengths forgotten, which test-roi-volume-persistence.py runs.
+                '@MainActor enum ViewerROIEdits {\n'
+                '    static func startWithoutROIs(_ viewer: ViewerController, sender: Any?) { viewer.roiDeleteAll(sender) }\n}\n')
             sources.append(str(swift / 'SessionGraph.swift'))
         # [sender tag] as the blocks send it, the @try of the blocks, and the
         # viewer's slices of a time point as an array.
@@ -1592,8 +1962,11 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-series-') as tmp:
         pix_array = re.search(r'\n    /// The DCMPix of movie frame `index`.*?\n    func horos_pixArray.*?\n    }\n', support, re.S).group(0)
         (swift / 'Helpers.swift').write_text('import AppKit\n' + sender + attempt + '\nextension ViewerController {' + pix_array + '}\n')
         sources.append(str(swift / 'Helpers.swift'))
-        libraries = []
-        for module in MODULES:
+        if 'DataSetTransform(viewer:' in (swift / 'ViewerController+SeriesTransforms.swift').read_text():
+            (swift / 'Contours.swift').write_text(CONTOURS)
+            sources.append(str(swift / 'Contours.swift'))
+        libraries = isix_modules.module_flags('IsiXImaging', folder / 'modules') if args.current is None else []
+        for module in (MODULES if args.current is not None else []):
             directory = folder / module
             found = module_sources(args.current, module)
             if not found:
@@ -1655,4 +2028,7 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-series-') as tmp:
                 print('  ' + line)
     if failures:
         sys.exit(1)
-    print('PASS: the reslice, flips, rotations, orientation tool, gantry tilt correction, volumic checks%s are identical to the Objective-C in every scenario' % (' and loading of the series' if 'loading' in SCENARIOS else ''))
+    if 'transforms' in SCENARIOS and not current_is_objc and (swift / 'Contours.swift').exists():
+        run([str(current_program), 'contours'], 'transforming the contours of the two time points')
+        print('contours: mixed slices, time points, aliases, native shapes, brush bytes and rejected transforms passed')
+    print('PASS: %s matched the corrected reference' % ', '.join(SCENARIOS))

@@ -95,8 +95,53 @@ public final class WebPortalDatabase: N2ManagedDatabase {
     public func newUser() -> WebPortalUser! {
         let newUser = NSEntityDescription.insertNewObject(forEntityName: WebPortalDatabaseUserEntityName, into: self.managedObjectContext)
 
-        newUser.setValue(Date(timeIntervalSinceReferenceDate: Date.timeIntervalSinceReferenceDate + Double(PreferencesSource.process.preferences[NetworkPreferences.temporaryUserDuration] * 60 * 60 * 24)), forKey: "deletionDate")
+        newUser.setValue(WebPortalUser.defaultDeletionDate(), forKey: "deletionDate")
 
         return newUser as? WebPortalUser
+    }
+}
+
+/// Each connection of the web portal has a context of its own over the file of
+/// the accounts, and keeps it from one request to the next. A browser uses
+/// several at once, so what one holds of an account may be older than what
+/// another saved: Core Data refuses to save over it, and what was refused stays
+/// pending and makes the next saves fail too.
+extension NSManagedObjectContext {
+    /// Leaves nothing of the requests before: what they did not save goes, and
+    /// the accounts are read again as they are asked for.
+    func beginPortalRequest() {
+        if hasChanges { rollback() }
+        refreshAllObjects()
+    }
+
+    /// Makes `change` on `objects`, read again before it, and saves it. When
+    /// another connection saved one of them at the same time the change is made
+    /// once more, on what that one left. False when it is not saved, or an
+    /// object is no longer in the file: nothing of the change is left, and an
+    /// object that `change` was given unsaved is gone.
+    func savePortalChange(to objects: [NSManagedObject], _ change: () throws -> Void) rethrows -> Bool {
+        let areStored = !objects.contains { $0.objectID.isTemporaryID }
+        for attempt in 1 ... 2 {
+            for object in objects where !object.objectID.isTemporaryID {
+                refresh(object, mergeChanges: false)
+                guard (try? existingObject(with: object.objectID)) != nil else {
+                    beginPortalRequest()
+                    return false
+                }
+            }
+            do { try change() } catch {
+                beginPortalRequest()
+                throw error
+            }
+            do {
+                try save()
+                return true
+            } catch {
+                NSLog("****** Web Portal: a change of the accounts was not saved: %@", error.localizedDescription)
+                beginPortalRequest()
+                guard attempt == 1, areStored, (error as NSError).code == NSManagedObjectMergeError else { break }
+            }
+        }
+        return false
     }
 }

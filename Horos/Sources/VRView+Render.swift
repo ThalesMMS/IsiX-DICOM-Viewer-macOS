@@ -54,6 +54,25 @@ import IsiXPreferences
 
 extension VRView {
 
+    // MARK: - The hidden view
+
+    /// The view of a 3D MPR or of a curved MPR, whose window is never shown:
+    /// it holds the camera and the volume, and the planes are made by Metal or
+    /// read from the ray caster after -render. It draws no frame of its own
+    /// accord. A change of the time shown, of the level of detail or of the
+    /// mode asked for one, which prepared and cast the whole volume on the CPU
+    /// for nobody to see. What reads the volume or a picture of it asks for it
+    /// (-render, -renderBlendedVolume, -horosEnsureData8), and the ray caster
+    /// takes the time shown then, once.
+    @nonobjc final var horosIsHiddenRenderer: Bool { horos_controller?.style() == "noNib" }
+
+    /// The frame of a hidden view, for a reader of the frame itself, as a
+    /// capture in 8 bits. -render leaves the renderer without drawing.
+    @nonobjc func drawHiddenFrame() {
+        horos_vtk.setRendererDraws(true)
+        draw(bounds)
+    }
+
     // MARK: - Renders
 
     @objc(render)
@@ -66,6 +85,7 @@ extension VRView {
         }
 
         horos_vtk.castVolumeImageFused(false)
+        horos_volumeAwaitsCast = false
     }
 
     @objc(renderBlendedVolume)
@@ -75,6 +95,7 @@ extension VRView {
         }
 
         horos_vtk.castVolumeImageFused(true)
+        horos_fusedAwaitsCast = false
     }
 
     @objc(displayVTKError)
@@ -113,9 +134,7 @@ extension VRView {
             self.perform(#selector(self.displayVTKError), with: nil, afterDelay: 0.1)
         }
 
-        if frame.finish() == .firstFrameDone {
-            self.horosFinishFirstFrame()
-        }
+        frame.finish()
 
         self.horos_hasChanged = true
     }
@@ -139,19 +158,6 @@ extension VRView {
             return false
         }
         return rendered
-    }
-
-    /// After the first frame: a 4D volume gets back the two marker pixels its
-    /// preparation borrowed, and its 16-bit copy is converted again.
-    func horosFinishFirstFrame() {
-        if !horos_isRGB && (horos_controller?.viewer2D()?.maxMovieIndex() ?? 0) > 1 {
-            let data = horos_data!
-            let width = Int(horos_firstObject?.pwidth ?? 0)
-            data[0 + width] = horos_firstPixel
-            data[1 + width] = horos_secondPixel
-
-            horos_data8IsCurrent = false
-        }
     }
 
     func displayLowRes() {
@@ -190,19 +196,30 @@ extension VRView {
     // MARK: - Presentation without OpenGL
 
     @objc(renderer)
-    public override func renderer() -> UnsafeMutableRawPointer? { horos_vtk.rendererHandle }
+    public override func renderer() -> UnsafeMutableRawPointer? {
+        prepareHiddenVolumeForHandle()
+        return horos_vtk.rendererHandle
+    }
 
     @objc(renderWindow)
-    public override func renderWindow() -> UnsafeMutableRawPointer? { horos_vtk.renderWindowHandle }
+    public override func renderWindow() -> UnsafeMutableRawPointer? {
+        prepareHiddenVolumeForHandle()
+        return horos_vtk.renderWindowHandle
+    }
 
     @objc(getVTKRenderWindow)
-    func getVTKRenderWindow() -> UnsafeMutableRawPointer? { horos_vtk.renderWindowHandle }
+    func getVTKRenderWindow() -> UnsafeMutableRawPointer? { renderWindow() }
 
     public override var wantsUpdateLayer: Bool { true }
 
     public override var isOpaque: Bool { true }
 
-    public override func updateLayer() { draw(bounds) }
+    /// A hidden view draws only its first frame, which makes the renderer's
+    /// light and ends the opening of the view.
+    public override func updateLayer() {
+        guard !horosIsHiddenRenderer || horos_firstTime else { return }
+        draw(bounds)
+    }
 
     // The frame is drawn by Metal into a layer of its own, the first of the view's
     // layer: the overlay's text and graphics are above it.
@@ -219,6 +236,12 @@ extension VRView {
             created.anchorPoint = .zero
             created.actions = ["bounds": NSNull(), "position": NSNull(), "contents": NSNull()]
             guard let presenter = VRPresenter(layer: created) else { return nil }
+            presenter.beginningFrame = { [weak self] in self?.volumeQuality.begin() }
+            presenter.presentationHandler = { [weak self] in
+                guard let self, self.horosCanDrawFrame, self.horos_controller?.volumeView === self,
+                      self.horos_controller?.style() != "noNib" else { return nil }
+                return self.volumeQuality.submission(in: self)
+            }
             horos_horosPresenter = presenter
             // HorosVRPresenter draws for the adapter (VTKAdapterDrawing.h).
             horos_vtk.setPresenter(presenter as AnyObject as? IsiXVTKFramePresenter)
@@ -271,8 +294,19 @@ extension VRView {
     }
 
     public override func setFrameSize(_ newSize: NSSize) {
+        let previous = frame.size, resized = newSize != previous
         super.setFrameSize(newSize)
         _ = prepareRenderWindow()
+        // The layers stretch the last frame, text included, over the new size
+        // until another is drawn. While the size is being dragged that would cast
+        // the volume at every step: the frame comes with the end of the drag.
+        if resized && !inLiveResize { needsDisplay = true }
+        if resized && horosCanDrawFrame { updateViewSizeText(from: previous) }
+    }
+
+    public override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        needsDisplay = true
     }
 
     public override func viewDidMoveToWindow() {
@@ -404,6 +438,14 @@ extension VRView {
         needsDisplay = true
     }
 
+    /// The window of the view closes: the two screens that show its content go
+    /// with it, and with them what kept this view alive.
+    func horosLeaveScreensAsWindowCloses() {
+        guard horosStereoMode() == StereoMode.twoScreens.rawValue else { return }
+        (horos_horosStereo as? StereoPresentation)?.windowCloses = true
+        horosSetStereoMode(StereoMode.off.rawValue)
+    }
+
     @objc(horosStereoMode)
     func horosStereoMode() -> Int {
         return (horos_horosStereo as? StereoPresentation)?.mode.rawValue ?? StereoMode.off.rawValue
@@ -485,6 +527,7 @@ extension VRView {
     // The adapter has checked that the mapper is the view's, or the fused
     // series', and that the renderer is the view's.
     func horosRenderMetalImageFused(_ fused: Bool) -> Bool {
+        volumeQuality.includesVolume = true
         // The MPR's hidden view is on the CPU engine; it asks for Metal plane by
         // plane, in volume rendering mode.
         let mprPlane = horos_controller?.style() == "noNib"
@@ -496,5 +539,73 @@ extension VRView {
         // VTK's CPU mapper draws this frame, and it reads the 16-bit copy.
         horosEnsureData8()
         return false
+    }
+}
+
+/// A sibling of the picture, outside the frame texture and annotation
+/// overlay used for copying, printing and exporting the image.
+@MainActor final class VolumeQualityIndicator {
+    var includesVolume = false
+    var quality = VolumeFrameQuality()
+    private var display = VolumePresentation()
+    private var badge: CATextLayer?
+
+    func begin() {
+        includesVolume = false
+        quality = VolumeFrameQuality()
+    }
+
+    func submission(in view: VRView) -> @MainActor @Sendable () -> Void {
+        if includesVolume {
+            let requested = Double(view.lod())
+            quality.include(imageDistance: Double(view.imageSampleDistance()), requested: requested)
+            if view.horosHasBlendingVolume {
+                let fused = view.horos_vtk.rayCastImageInfoFused(true)
+                quality.include(imageDistance: fused.sampleDistance, requested: requested)
+            }
+        }
+        let frame = display.submit(quality)
+        return { [weak self, weak view] in
+            guard let self, let view, self.display.present(frame) else { return }
+            self.update(in: view, quality: frame.quality)
+        }
+    }
+
+    private func update(in view: VRView, quality: VolumeFrameQuality) {
+        guard let layer = view.layer else { return }
+        var parts: [String] = []
+        func add(_ label: String, _ factor: Double) {
+            if factor > 1 {
+                parts.append(factor >= 1.01 ? label + String(format: " ×%.3g", factor) : label)
+            }
+        }
+        add(NSLocalizedString("Image preview", comment: ""), quality.imageFactor)
+        add(NSLocalizedString("Coarse sampling", comment: ""), quality.stepFactor)
+        if quality.refining { parts.append(NSLocalizedString("Refining", comment: "")) }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard !parts.isEmpty else {
+            badge?.removeFromSuperlayer()
+            badge = nil
+            return
+        }
+        let text = "  " + parts.joined(separator: " · ") + "  "
+        let message = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium),
+                                                                    .foregroundColor: NSColor.white])
+        let label = badge ?? CATextLayer()
+        label.name = "VolumeFrameQuality"
+        label.alignmentMode = .center
+        label.truncationMode = .end
+        label.contentsScale = layer.contentsScale
+        label.string = message
+        label.backgroundColor = NSColor.black.withAlphaComponent(0.68).cgColor
+        label.cornerRadius = 4
+        let width = min(ceil(message.size().width), layer.bounds.width)
+        label.frame = CGRect(x: floor(layer.bounds.midX - width / 2),
+                             y: layer.isGeometryFlipped ? 12 : layer.bounds.height - 29, width: width, height: 17)
+        label.autoresizingMask = [.layerMinXMargin, .layerMaxXMargin, layer.isGeometryFlipped ? .layerMaxYMargin : .layerMinYMargin]
+        if label.superlayer !== layer { layer.addSublayer(label) }
+        badge = label
     }
 }

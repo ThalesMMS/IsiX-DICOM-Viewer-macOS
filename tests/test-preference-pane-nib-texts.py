@@ -22,6 +22,11 @@ Three texts were wrong in the nibs:
    must end with the defined term as DICOM writes it (the French copy wrote
    "ISO IR 100" and the Hindi one transliterated it), and the item of each tag
    must name the term the pane stores for that tag.
+4. In the CD/DVD and General panes, "Eject the disk when done copying",
+   "Synchronize preferences at startup with this url" and "Allow DICOM Editing"
+   carried the tool tip of a neighbour, about indexing a disk or looking for
+   updates. No two buttons of these panes with different titles may show the
+   same tool tip, in the Base nib and in every copy.
 
 A tool tip of a Base nib must have a translation in the Spanish and Italian
 catalogs, which show the Base nib with the catalog's texts, and no tool tip of
@@ -130,6 +135,17 @@ for path in copies('OSILocationsPreferencePane', 'OSILocationsPreferencePanePref
         elif not title.endswith(term):
             failures.append(f'{name(path)}: "{title}" does not end with the defined term {term}')
 
+# 4. Each button of the CD/DVD and General panes has a tool tip of its own.
+BUTTON = re.compile(r'<button [^>]*toolTip="([^"]+)"[^>]*>.*?<buttonCell [^>]*title="([^"]*)"', re.S)
+for pane in ('OSICDPreferencePane', 'OSIGeneralPreferencePane'):
+    for path in copies(pane, f'{pane}Pref.xib'):
+        shown = {}
+        for tip, title in BUTTON.findall(path.read_text(encoding='utf-8')):
+            if shown.setdefault(tip, title) != title:
+                failures.append(f'{name(path)}: "{title}" shows the tool tip of "{shown[tip]}": "{tip}"')
+        if len(shown) < 2:
+            failures.append(f'{name(path)}: {len(shown)} buttons with a tool tip, not all of them')
+
 # Tool tips: translated where the catalog or the copy gives the text.
 TIP = re.compile(r'(?:toolTip|headerToolTip)="([^"]*)"')
 catalogs = {language: catalog(language) for language in ('es', 'it-IT')}
@@ -151,4 +167,5 @@ if failures:
     print(f'{len(failures)} failures')
     sys.exit(1)
 print('PASS: the nibs\' base64 strings decode, the CD/DVD reading modes carry their own tool tips, '
-      'each character set names its region and its defined term, and the panes\' tool tips are translated')
+      'each character set names its region and its defined term, no button of the CD/DVD and General panes shows the '
+      'tool tip of another, and the panes\' tool tips are translated')

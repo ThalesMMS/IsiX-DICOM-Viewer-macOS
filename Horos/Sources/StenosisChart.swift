@@ -24,6 +24,8 @@ struct StenosisChartContent {
         var corrected = false
         /// Whether the whole lumen was taken, by the calcium or by hand.
         var lumenTaken = false
+        /// Whether the centerline has no contrast there, so no lumen was found.
+        var lacksContrast: Bool { !isValid && !lumenTaken }
     }
 
     var sections: [Section]
@@ -47,9 +49,10 @@ protocol StenosisChartSource: AnyObject {
 
 /// The area of the lumen along the stretch, with the reference shaded, the
 /// narrowest section marked, the sections corrected by hand marked with a
-/// square, those whose whole lumen was taken with a cross on the axis, and
-/// the middle transverse section's position. A click shows that section in
-/// the middle transverse view.
+/// square, those whose whole lumen was taken with a cross on the axis, those
+/// without contrast at the centerline with a bar on it, and the middle
+/// transverse section's position. The line stops at a section left out and
+/// goes on after it. A click shows that section in the middle transverse view.
 ///
 /// The view is as wide and as high as the strip leaves it, down to nothing:
 /// where and whether anything is drawn comes from `Stenosis.ChartGeometry`,
@@ -93,9 +96,11 @@ final class StenosisChart: NSView {
         }
 
         let line = NSBezierPath()
-        for section in content.sections where section.isValid {
-            guard let point = chart.point(position: section.position, area: section.area) else { continue }
-            if line.isEmpty { line.move(to: point) } else { line.line(to: point) }
+        for run in chart.curve(content.sections.map { ($0.position, $0.isValid ? $0.area : nil) }) {
+            line.move(to: run[0])
+            for point in run.dropFirst() { line.line(to: point) }
+            // A section between two left out has no line to be on: a dot.
+            if run.count == 1 { line.appendOval(in: NSRect(x: run[0].x - 0.75, y: run[0].y - 0.75, width: 1.5, height: 1.5)) }
         }
         line.lineWidth = 1.5
         NSColor.controlAccentColor.setStroke()
@@ -114,6 +119,12 @@ final class StenosisChart: NSView {
             guard let x = chart.x(section.position) else { continue }
             taken.move(to: NSPoint(x: x - 3, y: plot.minY - 3)); taken.line(to: NSPoint(x: x + 3, y: plot.minY + 3))
             taken.move(to: NSPoint(x: x - 3, y: plot.minY + 3)); taken.line(to: NSPoint(x: x + 3, y: plot.minY - 3))
+        }
+        // Those without contrast at the centerline, left out too: a bar each,
+        // which run together into a band where a vessel is occluded.
+        for section in content.sections where section.lacksContrast {
+            guard let x = chart.x(section.position) else { continue }
+            taken.move(to: NSPoint(x: x, y: plot.minY - 3)); taken.line(to: NSPoint(x: x, y: plot.minY + 3))
         }
         taken.lineWidth = 1.5
         NSColor.systemRed.setStroke()

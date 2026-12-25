@@ -62,6 +62,9 @@ public final class ITKSegmentation3D: NSObject {
     final var itkImage: AnyObject?
     final var _resampledData = false
 
+    /// Set only when the panel is producing temporary ROIs.
+    @MainActor weak var preview: RegionGrowingPreview<ROI>?
+
     @objc(initWith:::)
     public convenience init?(_ pix: NSMutableArray?, _ volumeData: UnsafeMutablePointer<Float>?, _ slice: Int) {
         self.init(pix: pix, volume: volumeData, slice: slice, resampleData: false)

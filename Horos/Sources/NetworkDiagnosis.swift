@@ -33,20 +33,31 @@ import Foundation
 @objc(HorosNetworkDiagnosis)
 public final class NetworkDiagnosis: NSObject {
     /// Whether an address is one the Local Network privacy gate covers: the
-    /// private ranges, link-local, and mDNS names.
+    /// private ranges, link-local, both in IPv4 and IPv6, and mDNS names.
     @objc(isLocalNetworkAddress:)
     public static func isLocalNetworkAddress(_ address: String) -> Bool {
         let host = address.lowercased()
         if host.hasSuffix(".local") || host.hasSuffix(".local.") {
             return true
         }
-        let parts = host.split(separator: ".").compactMap { Int($0) }
-        guard parts.count == 4, parts.allSatisfy({ (0...255).contains($0) }) else {
+        var ipv4 = in_addr(), ipv6 = in6_addr()
+        let bytes: [UInt8]
+        if inet_pton(AF_INET, host, &ipv4) == 1 {
+            bytes = withUnsafeBytes(of: ipv4) { Array($0) }
+        } else if inet_pton(AF_INET6, String(host.prefix { $0 != "%" }), &ipv6) == 1 {   // without the zone, "%en0"
+            let address = withUnsafeBytes(of: ipv6) { Array($0) }
+            let isMappedIPv4 = address.prefix(12) == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+            guard isMappedIPv4 else {
+                // Link-local (fe80::/10) and unique local (fc00::/7).
+                return (address[0] == 0xfe && address[1] & 0xc0 == 0x80) || address[0] & 0xfe == 0xfc
+            }
+            bytes = Array(address.suffix(4))
+        } else {
             // A name we have not resolved. Assume the wider internet, so the
             // local-network advice is not given where it does not apply.
             return false
         }
-        switch (parts[0], parts[1]) {
+        switch (bytes[0], bytes[1]) {
         case (10, _), (192, 168), (169, 254):
             return true
         case (172, 16...31):
@@ -54,6 +65,12 @@ public final class NetworkDiagnosis: NSObject {
         default:
             return false
         }
+    }
+
+    /// Whether a node is on the local network by its name or by the address the
+    /// name resolves to: a name of the LAN may resolve to a public IPv6 address.
+    static func isLocalNetwork(host: String, resolvedAddress: @autoclosure () -> String?) -> Bool {
+        isLocalNetworkAddress(host) || resolvedAddress().map(isLocalNetworkAddress(_:)) ?? false
     }
 
     /// The catalogs of the log: English, the same text on every machine. The
@@ -109,6 +126,8 @@ public final class NetworkDiagnosis: NSObject {
         case EAI_NONAME_CODE:
             return String(format: NSLocalizedString("The name %@ could not be resolved. Check the spelling, or use the "
                 + "address.", bundle: bundle, comment: comment), host)
+                // The names of the LAN are resolved over it, which needs the permission too.
+                + localNetworkAdvice
         default:
             return String(format: NSLocalizedString("The connection to %@ failed: %@.", bundle: bundle, comment: comment),
                           where_, String(cString: strerror(code)))
@@ -277,7 +296,7 @@ public final class NetworkDiagnosis: NSObject {
             localized = protocolExplanation(flattened, in: .main) ?? protocolReason
         } else {
             let code = probe(host: host, port: port, timeout: 2)
-            let local = isLocalNetworkAddress(firstAddress(ofHost: host, port: port) ?? host)
+            let local = isLocalNetwork(host: host, resolvedAddress: firstAddress(ofHost: host, port: port))
             sentence = explanation(forErrno: code, host: host, port: port, isLocalNetwork: local)
             localized = explanation(forErrno: code, host: host, port: port, isLocalNetwork: local, in: .main)
             connectError = code

@@ -9,6 +9,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import IsiXContracts
 import IsiXPreferences
 
 // The rules the Query window applies to what the user typed and chose before a
@@ -63,11 +64,34 @@ public enum QueryDateFilter {
         public var match: Match
     }
 
+    /// The StudyDate and StudyTime of one query, as the query manager receives them.
+    public struct DayQuery: Equatable, Sendable {
+        public var date: String
+        /// Nil for whole days.
+        public var time: String?
+
+        public init(date: String, time: String? = nil) {
+            self.date = date
+            self.time = time
+        }
+    }
+
     /// What one date choice asks for: always a StudyDate filter, and a
     /// StudyTime range for a half day or the last hours or minutes.
     public struct Criteria: Equatable, Sendable {
         public var date: StudyDate
         public var time: String?
+        /// The queries that ask for exactly the last hours or minutes when
+        /// they began on an earlier day; empty for any other choice, which
+        /// `date` and `time` ask for in one query.
+        ///
+        /// A node applies a StudyTime range to each day of the StudyDate
+        /// range, not to the period from the first day at one time to the last
+        /// at another: «from yesterday, from 14:00» leaves out this morning.
+        /// So such a window is asked day by day and the answers are joined
+        /// (`QueryResultMerge.answers`). `date` alone, without a `time`, is
+        /// for who can ask only once: more studies than the window, never fewer.
+        public var days: [DayQuery] = []
         /// The tag is none of the choices above; the date filter is empty.
         public var unknownTag = false
     }
@@ -98,9 +122,15 @@ public enum QueryDateFilter {
         func daysAgo(_ days: Int) -> Date {
             calendar.date(byAdding: DateComponents(year: 0, month: 0, day: -days, hour: 0, minute: 0, second: 0), to: now) ?? now
         }
-        func since(_ start: Date) -> String {
-            let begin = format(start, "HHmmss", calendar) + ".000-"
-            return allowFutureQuery ? begin : begin + format(now, "HHmmss", calendar) + ".000"
+        var days: [DayQuery] = []
+        func since(_ start: Date) {
+            value = .date(start)
+            if calendar.isDate(start, inSameDayAs: now) {
+                let clock = clockRange(from: start, to: now, calendar)
+                time = clock.earliest + ".000-" + (allowFutureQuery ? "" : clock.latest + ".000")
+            } else {
+                days = daysSince(start, now: now, allowFutureQuery: allowFutureQuery, calendar)
+            }
         }
 
         switch tag {
@@ -121,18 +151,51 @@ public enum QueryDateFilter {
             time = tag == todayAM ? "000000.000-120000.000" : "120000.000-235959.000"
         default:
             if tag >= hoursBase && tag <= minutesBase {
-                let start = now.addingTimeInterval(-60 * 60 * TimeInterval(tag - hoursBase))
-                value = .date(start)
-                time = since(start)
+                since(now.addingTimeInterval(-60 * 60 * TimeInterval(tag - hoursBase)))
             } else if tag >= minutesBase && tag <= 300 {
-                let start = now.addingTimeInterval(-60 * TimeInterval(tag - minutesBase))
-                value = .date(start)
-                time = since(start)
+                since(now.addingTimeInterval(-60 * TimeInterval(tag - minutesBase)))
             } else {
                 unknownTag = true
             }
         }
-        return Criteria(date: StudyDate(value: value, match: match), time: time, unknownTag: unknownTag)
+        return Criteria(date: StudyDate(value: value, match: match), time: time, days: days, unknownTag: unknownTag)
+    }
+
+    /// The queries for the studies from `start`, on an earlier day, to `now`:
+    /// the first day from its time on, then the days after it, whole. Without
+    /// `allowFutureQuery` the current day ends at `now`, its second included,
+    /// so that the range is not empty at midnight.
+    private static func daysSince(_ start: Date, now: Date, allowFutureQuery: Bool, _ calendar: Calendar) -> [DayQuery] {
+        func midnight(_ days: Int, from date: Date) -> Date {
+            let day = calendar.startOfDay(for: date)
+            return calendar.startOfDay(for: calendar.date(byAdding: .day, value: days, to: day) ?? day)
+        }
+        func day(_ date: Date) -> String { format(date, "yyyyMMdd", calendar) }
+
+        let next = midnight(1, from: start), today = midnight(0, from: now)
+        let first = clockRange(from: start, to: next.addingTimeInterval(-1), calendar)
+        var queries = [DayQuery(date: day(start) + "-" + day(start), time: first.earliest + ".000-")]
+        if allowFutureQuery {
+            queries.append(DayQuery(date: day(next) + "-"))
+        } else {
+            if day(next) != day(today) {
+                queries.append(DayQuery(date: day(next) + "-" + day(midnight(-1, from: now))))
+            }
+            queries.append(DayQuery(date: day(today) + "-" + day(today),
+                                    time: "000000.000-" + clockRange(from: today, to: now, calendar).latest + ".999"))
+        }
+        return queries
+    }
+
+    /// The earliest and the latest time the clock shows from `start` to `end`,
+    /// instants of one day: those of `start` and `end`, unless the clock was
+    /// set back in between and showed an hour twice.
+    private static func clockRange(from start: Date, to end: Date, _ calendar: Calendar) -> (earliest: String, latest: String) {
+        func clock(_ date: Date) -> String { format(date, "HHmmss", calendar) }
+        guard let change = calendar.timeZone.nextDaylightSavingTimeTransition(after: start), !(change > end) else {
+            return (clock(start), clock(end))
+        }
+        return (min(clock(start), clock(change)), max(clock(end), clock(change.addingTimeInterval(-1))))
     }
 
     /// The format of the patient's birth date for the choice `tag` of its
@@ -212,6 +275,27 @@ public enum QueryModalityFilter {
     }
 }
 
+/// Study-level responses can contain several codes. Keep the raw codes,
+/// including those suppressed by the display formatter.
+public struct StudyResultModalities: Sendable {
+    private let codes: [Set<String>]
+    public let choices: [String]
+
+    public init(_ values: [String?]) {
+        codes = values.map { value in
+            Set((value ?? "").split(separator: "\\").map {
+                $0.trimmingCharacters(in: .whitespaces).uppercased()
+            }.filter { !$0.isEmpty })
+        }
+        choices = Set(codes.joined()).sorted()
+    }
+
+    public func indices(for choice: String?) -> [Int] {
+        guard let choice else { return Array(codes.indices) }
+        return codes.indices.filter { codes[$0].contains(choice) }
+    }
+}
+
 // MARK: - Search fields
 
 /// The search fields of the Query window, by the index of their tab, and the
@@ -267,10 +351,7 @@ public enum QueryWindowField: Int, CaseIterable, Sendable {
     /// Whether a value that the query's character set cannot write is
     /// reported, with the offer to switch to UTF-8.
     public var checksEncoding: Bool {
-        switch self {
-        case .patientID, .accessionNumber, .patientBirthDate: return false
-        default: return true
-        }
+        self != .patientBirthDate
     }
 
     /// The filter sent for `typed`, or nil when there is none. Fields matched
@@ -337,11 +418,29 @@ public enum QueryStudyFilters {
         }
     }
 
-    /// A filter left out, and why: a value of wildcards and two characters or
-    /// fewer, or nothing but wildcards.
+    /// A filter left out, and why: a value of wildcards and too few characters
+    /// to narrow a query, or nothing but wildcards or blanks.
     public enum Removal: Equatable, Sendable {
         case tooShort(key: String, value: String)
         case empty(key: String)
+    }
+
+    /// The value that asks a node for what begins with `typed`, as it was typed
+    /// in the web portal, or nil for less than two characters. Blanks are
+    /// collapsed, and the comma of a name separates its components as a blank
+    /// does. A backslash is left out: DICOM separates the values of an attribute
+    /// with it, and no study would match one half or the other.
+    public static func beginning(with typed: String, isName: Bool = false) -> String? {
+        var text = typed.replacingOccurrences(of: "\\", with: "")
+        if isName { text = text.replacingOccurrences(of: ",", with: " ") }
+        text = text.components(separatedBy: " ").filter { !$0.isEmpty }.joined(separator: " ")
+        return text.utf16.count >= 2 ? text + "*" : nil
+    }
+
+    /// The name filter with its last component as the given name, for the nodes
+    /// that tell the components apart; nil for a single one.
+    public static func separatingGivenName(_ filter: String) -> String? {
+        filter.range(of: " ", options: .backwards).map { filter.replacingCharacters(in: $0, with: "^") }
     }
 
     /// The filters for `filters`, keyed by the names the query nodes read.
@@ -349,8 +448,9 @@ public enum QueryStudyFilters {
     /// `birthDate` turns the PatientBirthDate value into the filter's object;
     /// `studyDateAndTime` turns a date choice (the "date" code, "fromDate",
     /// "toDate") into the StudyDate and StudyTime objects. Text values made only
-    /// of wildcards, or of wildcards and two characters or fewer, are removed;
-    /// `removed` lists them in the order they were met.
+    /// of wildcards or blanks, which ask for every study, or of wildcards and
+    /// too few characters (`DistantSearchText`), are removed; `removed` lists
+    /// them in the order they were met.
     public static func build(_ filters: [String: Any], permissions: Permissions,
                              birthDate: (Any) -> Any?,
                              studyDateAndTime: (_ code: Int32, _ from: Any?, _ to: Any?) -> (date: Any?, time: Any?))
@@ -396,11 +496,11 @@ public enum QueryStudyFilters {
         var removedKeys: Set<String> = []
         for (key, value) in result {
             guard let text = value as? String else { continue }
-            if text.contains("*") && (text.replacingOccurrences(of: "*", with: "") as NSString).length <= 2 {
+            if text.contains("*") && !DistantSearchText.isEnough(text) {
                 removed.append(.tooShort(key: key, value: text))
                 removedKeys.insert(key)
             }
-            if (text.replacingOccurrences(of: "*", with: "") as NSString).length == 0 {
+            if text.replacingOccurrences(of: "*", with: "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 removed.append(.empty(key: key))
                 removedKeys.insert(key)
             }
@@ -423,6 +523,25 @@ public enum QueryStudyFilters {
 
 /// How the studies found by several queries become one list.
 public enum QueryResultMerge {
+    /// What a node answers to `days` (`QueryDateFilter.Criteria.days`), asked
+    /// in turn with `ask`: their studies joined, those of one answer kept as
+    /// the node gave them, and whether it answered every one. A query that is
+    /// not answered, failed or given up, or `stops`, asked before every query
+    /// but the first, ends it: the next one would fail too, with a notice of
+    /// its own. What was found until then is kept.
+    public static func answers<Study>(of days: [QueryDateFilter.DayQuery], stops: () -> Bool,
+                                      ask: (QueryDateFilter.DayQuery) -> (studies: [Study], answered: Bool),
+                                      uid: (Study) -> AnyHashable?, images: (Study) -> Int32?) -> (studies: [Study], answered: Bool) {
+        var studies: [Study] = []
+        for (index, day) in days.enumerated() {
+            if index > 0 && stops() { return (studies, false) }
+            let found = ask(day)
+            merge(found.studies, into: &studies, indexingAdditions: false, uid: uid, images: images)
+            guard found.answered else { return (studies, false) }
+        }
+        return (studies, true)
+    }
+
     /// Adds the studies of `found` to `studies`: a study whose UID is already
     /// there is kept once, the copy that reports more images winning; a study
     /// without a UID is always added. With `indexingAdditions`, a study added
@@ -430,13 +549,19 @@ public enum QueryResultMerge {
     /// deduplicated too; without it, only the studies already there are.
     public static func merge<Study>(_ found: [Study], into studies: inout [Study], indexingAdditions: Bool,
                                     uid: (Study) -> AnyHashable?, images: (Study) -> Int32?) {
-        var uids = studies.map(uid)
+        // Where the first study of each UID is. A search of the list for every
+        // study found costs seconds for thousands of them, under the lock the
+        // window waits for.
+        var positions: [AnyHashable: Int] = [:]
+        positions.reserveCapacity(studies.count)
+        for (index, study) in studies.enumerated() {
+            if let key = uid(study), positions[key] == nil { positions[key] = index }
+        }
         for study in found {
             let key = uid(study)
-            let index = key.flatMap { key in uids.firstIndex(where: { $0 == key }) }
-            guard let index else {
+            guard let index = key.flatMap({ positions[$0] }) else {
+                if indexingAdditions, let key { positions[key] = studies.count }
                 studies.append(study)
-                if indexingAdditions { uids.append(key) }
                 continue
             }
             if let kept = images(studies[index]), let offered = images(study), kept < offered {

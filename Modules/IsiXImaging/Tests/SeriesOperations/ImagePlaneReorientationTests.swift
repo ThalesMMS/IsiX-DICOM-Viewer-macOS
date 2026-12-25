@@ -134,6 +134,23 @@ private func resample(_ image: ImagePlane, _ pixels: [Float], onto reference: Im
                 == [false, false, false, false, true, true, true, true, true])
     }
 
+    @Test func geometryRequiresDefinedPositionsAndOneFrameOfReference() {
+        var image = reference
+        image.origin = [0, 0, 0]
+        func issue(_ plane: ImagePlane, defined: Bool = true, uid: String? = "1.2.3", referenceUID: String? = "1.2.3")
+            -> ImagePlaneReorientation.GeometryIssue? {
+            ImagePlaneReorientation.geometryIssue(of: plane, originDefined: defined, frameOfReferenceUID: uid, referenceUID: referenceUID)
+        }
+        #expect(issue(image) == nil)
+        #expect(issue(image, defined: false) == .missingPosition)
+        #expect(issue(image, uid: "1.2.4") == .incompatibleFrame)
+        #expect(issue(image, uid: nil) == .incompatibleFrame)
+        #expect(issue(image, uid: nil, referenceUID: nil) == .incompatibleFrame)
+        #expect(issue(image, uid: " ", referenceUID: " ") == .incompatibleFrame)
+        image.origin[2] = .nan
+        #expect(issue(image) == .missingPosition)
+    }
+
     @Test func everyImageTakesTheReferenceOrientationOnItsOwnParallelPlane() {
         for image in series {
             let target = ImagePlaneReorientation.target(of: image, reference: reference)

@@ -1153,7 +1153,7 @@
                                         <menuItem isSeparatorItem="YES" id="13111">
                                             <modifierMask key="keyEquivalentModifierMask" command="YES"/>
                                         </menuItem>
-                                        <menuItem title="Pixelverschiebung NO" tag="7" keyEquivalent="9" id="13112">
+                                        <menuItem title="Pixelverschiebung NO" tag="9" keyEquivalent="9" id="13112">
                                             <connections>
                                                 <action selector="subCtrlOffset:" target="-1" id="13290"/>
                                             </connections>
@@ -1163,7 +1163,7 @@
                                                 <action selector="subCtrlOffset:" target="-1" id="13285"/>
                                             </connections>
                                         </menuItem>
-                                        <menuItem title="Pixelverschiebung NW" tag="9" keyEquivalent="7" id="13114">
+                                        <menuItem title="Pixelverschiebung NW" tag="7" keyEquivalent="7" id="13114">
                                             <connections>
                                                 <action selector="subCtrlOffset:" target="-1" id="13300"/>
                                             </connections>
@@ -1201,37 +1201,37 @@
                                         <menuItem isSeparatorItem="YES" id="13121">
                                             <modifierMask key="keyEquivalentModifierMask" command="YES"/>
                                         </menuItem>
-                                        <menuItem title="Kontrast verringern" tag="37" keyEquivalent="7" id="13122">
+                                        <menuItem title="Kontrast verringern" tag="34" keyEquivalent="7" id="13122">
                                             <modifierMask key="keyEquivalentModifierMask" option="YES" command="YES"/>
                                             <connections>
                                                 <action selector="subCtrlSliders:" target="-1" id="13276"/>
                                             </connections>
                                         </menuItem>
-                                        <menuItem title="Standardkontrast" tag="38" keyEquivalent="8" id="13123">
+                                        <menuItem title="Standardkontrast" tag="35" keyEquivalent="8" id="13123">
                                             <modifierMask key="keyEquivalentModifierMask" option="YES" command="YES"/>
                                             <connections>
                                                 <action selector="subCtrlSliders:" target="-1" id="13305"/>
                                             </connections>
                                         </menuItem>
-                                        <menuItem title="Kontrast erhöhen" tag="39" keyEquivalent="9" id="13124">
+                                        <menuItem title="Kontrast erhöhen" tag="36" keyEquivalent="9" id="13124">
                                             <modifierMask key="keyEquivalentModifierMask" option="YES" command="YES"/>
                                             <connections>
                                                 <action selector="subCtrlSliders:" target="-1" id="13212"/>
                                             </connections>
                                         </menuItem>
-                                        <menuItem title="Helligkeit verringern" tag="34" keyEquivalent="4" id="13125">
+                                        <menuItem title="Helligkeit verringern" tag="39" keyEquivalent="4" id="13125">
                                             <modifierMask key="keyEquivalentModifierMask" option="YES" command="YES"/>
                                             <connections>
                                                 <action selector="subCtrlSliders:" target="-1" id="13279"/>
                                             </connections>
                                         </menuItem>
-                                        <menuItem title="Standardhelligkeit" tag="35" keyEquivalent="5" id="13126">
+                                        <menuItem title="Standardhelligkeit" tag="38" keyEquivalent="5" id="13126">
                                             <modifierMask key="keyEquivalentModifierMask" option="YES" command="YES"/>
                                             <connections>
                                                 <action selector="subCtrlSliders:" target="-1" id="13226"/>
                                             </connections>
                                         </menuItem>
-                                        <menuItem title="Helligkeit erhöhen" tag="36" keyEquivalent="6" id="13127">
+                                        <menuItem title="Helligkeit erhöhen" tag="37" keyEquivalent="6" id="13127">
                                             <modifierMask key="keyEquivalentModifierMask" option="YES" command="YES"/>
                                             <connections>
                                                 <action selector="subCtrlSliders:" target="-1" id="13214"/>
@@ -1814,6 +1814,16 @@
                                                 <binding destination="12279" name="value" keyPath="values.ROIPRIMARYMEASUREMENTONLY" id="roi-primary-binding">
                                                     <dictionary key="options">
                                                         <integer key="NSConditionallySetsEnabled" value="0"/>
+                                                    </dictionary>
+                                                </binding>
+                                            </connections>
+                                        </menuItem>
+                                        <menuItem title="Winkel zur ersten Messlinie anzeigen" id="14760">
+                                            <connections>
+                                                <action selector="updateViews:" target="694" id="Len-ang-Act"/>
+                                                <binding destination="12279" name="value" keyPath="values.ROILengthAngles" id="14763">
+                                                    <dictionary key="options">
+                                                        <bool key="NSConditionallySetsEnabled" value="NO"/>
                                                     </dictionary>
                                                 </binding>
                                             </connections>
@@ -2446,13 +2456,6 @@ Gw
         <textField id="11391-field" identifier="11391" customClass="HorosFormField" tag="0" verticalHuggingPriority="750">
             <rect key="frame" x="112.5" y="54.0" width="96.5" height="19.0" />
             <textFieldCell scrollable="YES" lineBreakMode="clipping" selectable="YES" editable="YES" sendsActionOnEndEditing="YES" borderStyle="bezel" id="11391" key="cell" title="" alignment="left">
-                <numberFormatter key="formatter" formatterBehavior="10_0" positiveFormat="#,##0.000" negativeFormat="-#,##0.000" localizesFormat="NO" thousandSeparator="," id="11416">
-                    <attributedString key="attributedStringForZero">
-                        <fragment content="0.000" />
-                    </attributedString>
-                    <decimal key="minimum" value="0" />
-                    <decimal key="maximum" value="NaN" />
-                </numberFormatter>
                 <font key="font" metaFont="smallSystem" />
             </textFieldCell>
         </textField>
@@ -2466,13 +2469,6 @@ Gw
         <textField id="11393-field" identifier="11393" customClass="HorosFormField" tag="1" verticalHuggingPriority="750">
             <rect key="frame" x="112.5" y="27.0" width="96.5" height="19.0" />
             <textFieldCell scrollable="YES" lineBreakMode="clipping" selectable="YES" editable="YES" sendsActionOnEndEditing="YES" borderStyle="bezel" id="11393" key="cell" title="" alignment="left">
-                <numberFormatter key="formatter" formatterBehavior="10_0" positiveFormat="#,##0.000" negativeFormat="-#,##0.000" localizesFormat="NO" thousandSeparator="," id="11417">
-                    <attributedString key="attributedStringForZero">
-                        <fragment content="0.000" />
-                    </attributedString>
-                    <decimal key="minimum" value="0" />
-                    <decimal key="maximum" value="NaN" />
-                </numberFormatter>
                 <font key="font" metaFont="smallSystem" />
             </textFieldCell>
         </textField>
@@ -2486,13 +2482,6 @@ Gw
         <textField id="11392-field" identifier="11392" customClass="HorosFormField" tag="2" verticalHuggingPriority="750">
             <rect key="frame" x="112.5" y="0.0" width="96.5" height="19.0" />
             <textFieldCell scrollable="YES" lineBreakMode="clipping" selectable="YES" editable="YES" sendsActionOnEndEditing="YES" borderStyle="bezel" id="11392" key="cell" title="" alignment="left">
-                <numberFormatter key="formatter" formatterBehavior="10_0" positiveFormat="#,##0.000" negativeFormat="-#,##0.000" localizesFormat="NO" thousandSeparator="," id="11418">
-                    <attributedString key="attributedStringForZero">
-                        <fragment content="0.000" />
-                    </attributedString>
-                    <decimal key="minimum" value="0" />
-                    <decimal key="maximum" value="NaN" />
-                </numberFormatter>
                 <font key="font" metaFont="smallSystem" />
             </textFieldCell>
         </textField>
@@ -3051,14 +3040,14 @@ Gw
                         <binding destination="12279" name="value" keyPath="values.AddROIsForExport" id="14093"/>
                     </connections>
                 </button>
-                <textField verticalHuggingPriority="750" allowsCharacterPickerTouchBarItem="YES" id="13837">
+                <secureTextField verticalHuggingPriority="750" allowsCharacterPickerTouchBarItem="YES" id="13837">
                     <rect key="frame" x="133" y="14" width="237" height="19"/>
                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
-                    <textFieldCell key="cell" controlSize="small" scrollable="YES" lineBreakMode="clipping" selectable="YES" editable="YES" continuous="YES" sendsActionOnEndEditing="YES" state="on" borderStyle="bezel" drawsBackground="YES" id="13838">
+                    <secureTextFieldCell key="cell" controlSize="small" scrollable="YES" lineBreakMode="clipping" selectable="YES" editable="YES" continuous="YES" sendsActionOnEndEditing="YES" state="on" borderStyle="bezel" drawsBackground="YES" id="13838">
                         <font key="font" metaFont="smallSystem"/>
                         <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
                         <color key="backgroundColor" name="textBackgroundColor" catalog="System" colorSpace="catalog"/>
-                    </textFieldCell>
+                    </secureTextFieldCell>
                     <connections>
                         <binding destination="898" name="value" keyPath="passwordForExportEncryption" id="13839"/>
                         <binding destination="12279" name="enabled" keyPath="values.encryptForExport" id="13840"/>
@@ -3071,7 +3060,18 @@ Gw
                             </dictionary>
                         </binding>
                     </connections>
-                </textField>
+                </secureTextField>
+                <button id="pwR-vl-btn" customClass="IsiXPasswordRevealButton">
+                    <rect key="frame" x="374" y="12" width="24" height="23"/>
+                    <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
+                    <buttonCell key="cell" type="square" bezelStyle="shadowlessSquare" imagePosition="only" alignment="center" imageScaling="proportionallyDown" inset="2" id="pwR-vl-cel">
+                        <behavior key="behavior" lightByContents="YES"/>
+                        <font key="font" metaFont="system"/>
+                    </buttonCell>
+                    <connections>
+                        <outlet property="field" destination="13837" id="pwR-vl-out"/>
+                    </connections>
+                </button>
             </subviews>
         </customView>
         <window title="Fenster" allowsToolTipsWhenApplicationIsInactive="NO" autorecalculatesKeyViewLoop="NO" releasedWhenClosed="NO" visibleAtLaunch="NO" animationBehavior="default" id="12366" userLabel="subSampling">
@@ -4326,7 +4326,7 @@ Gw
                                 <buttonCell type="radio" title="Vollständig neu erstellen" imagePosition="left" alignment="left" controlSize="small" inset="2" id="14385">
                                     <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
                                     <font key="font" metaFont="smallSystem"/>
-                                    <string key="toolTip">Der SQL-Index wird gelöscht. IsiX DICOM Viewer importiert dann alle verfügbaren Dateien im DATABASE-Ordner. Verknüpfte Dateien außerhalb dieses Ordners werden NICHT erneut importiert.</string>
+                                    <string key="toolTip">Der SQL-Index wird neu erstellt. IsiX DICOM Viewer importiert alle verfügbaren Dateien im DATABASE-Ordner und indexiert die verknüpften Dateien außerhalb dieses Ordners erneut, die gelesen werden können.</string>
                                 </buttonCell>
                                 <buttonCell type="radio" title="DICOM-Dateien erneut importieren und bereinigen" imagePosition="left" alignment="left" controlSize="small" state="on" tag="1" inset="2" id="14384">
                                     <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>

@@ -7,7 +7,11 @@ import ctypes.util
 import json
 import math
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import isix_modules  # noqa: E402  - DicomSEG.swift reads text with IsiXDICOMFile's DICOMCharacterSet
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
@@ -131,7 +135,7 @@ try:
             if args.baseline else (root/source).read_bytes())
         (tmp/'main.swift').write_text(driver)
         (tmp/'cases.json').write_text(json.dumps(cases))
-        subprocess.run(['xcrun','swiftc',str(tmp/'DicomSEG.swift'),str(tmp/'main.swift'),'-o',str(tmp/'probe')],check=True)
+        subprocess.run(['xcrun','swiftc',*isix_modules.module_flags('IsiXDICOMFile', tmp/'modules'), str(tmp/'DicomSEG.swift'),str(tmp/'main.swift'),'-o',str(tmp/'probe')],check=True)
         results = json.loads(subprocess.check_output([str(tmp/'probe'),str(tmp/'cases.json')]))
     worst_encode = worst_decode = worst_roundtrip = 0
     for case,result in zip(cases,results):

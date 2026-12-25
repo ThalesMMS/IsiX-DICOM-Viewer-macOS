@@ -8,6 +8,7 @@ reserves, and a case whose driver cannot bind it is retried with another
 port, a few times. A listener that exits before READY fails with its exit
 code and its standard error.
 """
+import argparse
 import json
 import os
 from pathlib import Path
@@ -15,21 +16,25 @@ import re
 import socket
 import subprocess
 import tempfile
-from dcmtk_build import ROOT, BUILD, dcmtk_flags
+import dcmtk_build
+from dcmtk_build import ROOT, dcmtk_flags
 
 from python_with import interpreter
 python = Path(os.environ.get('HOROS_TEST_PYTHON') or interpreter('import pynetdicom') or '')
-openssl = BUILD/'OpenSSL.build/Install'
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--arch', choices=['arm64', 'x86_64'])
+target = dcmtk_build.codec_slice(parser.parse_args().arch)
+openssl = dcmtk_build.BUILD/'OpenSSL.build/Install'
 # The installation carries the record of the original release it was compiled
 # from; an installation from before that record is rebuilt, not trusted.
 record = openssl/'share/source.json'
 if not python.is_file() or not (openssl/'lib/libssl.a').is_file() or not record.is_file():
     print('skipped: needs built OpenSSL with its source record and a Python with pynetdicom, such as local-validation/fixture-venv')
     raise SystemExit(2)
-# The query node's mapping is in its DCMTK adapter, on the setting the node
-# normalised; the driver below normalises the same way.
-source = (ROOT/'Horos/Sources/Adapters/DCMTK/IsiXDCMTKQueryRetrieveSCU.mm').read_text()
-found = re.search(r'_layer->setCertificateVerification\((parameters\.certificateVerification == 0 \? DCV_requireCertificate.*?)\);',
+# The mapping of the associations asked of a node is in the DCMTK adapter, on the
+# setting the node normalised; the driver below normalises the same way.
+source = (ROOT/'Horos/Sources/Adapters/DCMTK/IsiXDCMTKClientTLS.hpp').read_text()
+found = re.search(r'layer\.setCertificateVerification\((parameters\.certificateVerification == 0 \? DCV_requireCertificate.*?)\);',
                   source, re.S)
 assert found, 'the adapter no longer maps the verification setting onto DCMTK'
 mapping = 'tLayer->setCertificateVerification(%s);' % found.group(1).replace('parameters.certificateVerification', 'certVerification')
@@ -51,6 +56,12 @@ int main(int argc,char**argv){@autoreleasepool{
   assert(!strcmp(DcmTLSTransportLayer::getOpenSSLVersionName(),OpenSSL_version(OPENSSL_VERSION)));
   puts(OpenSSL_version(OPENSSL_VERSION));return 0;
  }
+ if(argc==2 && !strcmp(argv[1],"suites")){
+  // What the sheets of the preferences list, and what DCMTK's table names.
+  for(const OFString&name:HorosSupportedTLSCipherSuites())printf("SUPPORTED %s\n",name.c_str());
+  for(size_t i=0;i<DcmTLSCiphersuiteHandler::getNumberOfCipherSuites();++i)printf("KNOWN %s\n",DcmTLSCiphersuiteHandler::getTLSCipherSuiteName(i));
+  return 0;
+ }
  assert(argc==8); const bool server=!strcmp(argv[1],"server");const int port=atoi(argv[2]);
  const int certVerification=(int)[HorosTLSVerificationPolicy normalise:atoi(argv[3])];
  const int RequirePeerCertificate=0,VerifyPeerCertificate=1;
@@ -58,7 +69,10 @@ int main(int argc,char**argv){@autoreleasepool{
  DcmTLSTransportLayer*tLayer=&layer;
  MAPPING
  OFList<OFString> suites;
- if(strcmp(argv[7],"default"))suites.push_back(argv[7]);
+ if(!strcmp(argv[7],"all")){
+  // Select All: every suite of the list that encrypts.
+  for(const OFString&name:HorosSupportedTLSCipherSuites())if(name.find("_WITH_NULL_")==OFString_npos)suites.push_back(name);
+ }else if(strcmp(argv[7],"default"))suites.push_back(argv[7]);
  check(HorosConfigureTLSCipherSuites(layer,suites));
  if(strcmp(argv[4],"none"))check(layer.addTrustedCertificateFile(argv[4],DCF_Filetype_PEM));
  if(strcmp(argv[5],"none")){
@@ -135,11 +149,11 @@ else:
 
 with tempfile.TemporaryDirectory(prefix='horos-tls-') as directory:
     p = Path(directory); (p/'main.mm').write_text(code); (p/'peer.py').write_text(peer)
-    subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-emit-library', '-module-name', 'Policy',
+    subprocess.run(['xcrun', 'swiftc', *target, '-parse-as-library', '-emit-library', '-module-name', 'Policy',
         '-emit-objc-header-path', str(p/'Policy-Swift.h'),
         str(ROOT/'Horos/Sources/TLSVerificationPolicy.swift'), str(ROOT/'Horos/Sources/HorosDIMSEAssociationPolicy.swift'),
         '-o', str(p/'libPolicy.dylib')], check=True)
-    subprocess.run(['xcrun', 'clang++', '-std=c++11', '-I'+str(openssl/'include'), str(p/'main.mm'),
+    subprocess.run(['xcrun', 'clang++', *target, '-std=c++11', '-I'+str(openssl/'include'), str(p/'main.mm'),
         *dcmtk_flags('dcmtls', 'dcmnet'), str(openssl/'lib/libssl.a'), str(openssl/'lib/libcrypto.a'),
         str(p/'libPolicy.dylib'), '-framework', 'Foundation', '-framework', 'Security', '-o', str(p/'driver')], check=True)
     # The installed record must name the release external-sources.json pins,
@@ -165,6 +179,8 @@ with tempfile.TemporaryDirectory(prefix='horos-tls-') as directory:
              ('server', 0, 'trusted', True), ('server', 1, 'trusted', True),
              ('server', 0, 'none', False), ('server', 1, 'none', True),
              ('server', 1, 'untrusted', False), ('server', 2, 'untrusted', True)]
+    # The same C-ECHO with every suite the preferences list selected.
+    every = [('client', 0, 'trusted', True), ('server', 0, 'trusted', True)]
     def listen(command, case):
         """Starts the listening side; returns it and the port it reports, or None if it could not bind."""
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -180,15 +196,16 @@ with tempfile.TemporaryDirectory(prefix='horos-tls-') as directory:
         raise AssertionError('%s: the listener stopped before READY, exit code %s, first line %r, stdout %r, stderr %r'
                              % (case, process.returncode, line, output, error))
 
-    for version, (role, mode, identity, success) in [(v, c) for v in ('TLSv1_2', 'TLSv1_3') for c in cases]:
-        case = (version, role, mode, identity)
+    for version, (role, mode, identity, success), selection in (
+            [(v, c, None) for v in ('TLSv1_2', 'TLSv1_3') for c in cases] + [('TLSv1_2', c, 'all') for c in every]):
+        case = (version, role, mode, identity, *([selection] if selection else []))
         cert = str(p/(identity+'.pem')) if identity != 'none' else 'none'
         key = str(p/(identity+'.key')) if identity != 'none' else 'none'
 
         def driver(port):
             return [str(p/'driver'), role, str(port), str(mode), str(p/'trusted.pem'),
                     str(p/'trusted.pem') if role=='server' else 'none', str(p/'trusted.key'),
-                    'TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256' if mode==1 else 'default']
+                    selection or ('TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256' if mode==1 else 'default')]
 
         def remote(port):
             return [str(python), str(p/'peer.py'), 'server' if role=='client' else 'client', str(port), str(p/'trusted.pem'), cert, key, version]
@@ -216,7 +233,7 @@ with tempfile.TemporaryDirectory(prefix='horos-tls-') as directory:
                 assert (process.returncode == 0) == success, (version, role, mode, identity, output, error)
         finally:
             if process.poll() is None: process.terminate(); process.wait(timeout=5)
-        print('PASS', version, role, mode, identity, 'accepted' if success else 'rejected', flush=True)
+        print('PASS', *case, 'accepted' if success else 'rejected', flush=True)
     # The listener's failures: one that stops before READY says why, and a port
     # another socket holds sends the driver's case to the retry.
     try:
@@ -235,4 +252,18 @@ with tempfile.TemporaryDirectory(prefix='horos-tls-') as directory:
     print('PASS: a listener that stops before READY reports its exit code and stderr; a taken port is retried', flush=True)
     rejected = subprocess.run([str(p/'driver'), 'client', '1', '2', 'none', 'none', 'none', 'NOT_A_TLS_CIPHER'], capture_output=True)
     assert rejected.returncode == 3, 'Unknown saved cipher must fail during configuration'
-    print('PASS: real TLS 1.2/1.3 C-ECHO, default/explicit profiles, three verification modes, unknown preference and invalid cipher')
+    # The list is DCMTK's table without what the library lacks, in its order, and
+    # what it leaves out is refused by its name, never dropped from a selection.
+    listed = [line.split() for line in subprocess.check_output([str(p/'driver'), 'suites'], text=True).splitlines()]
+    supported = [name for kind, name in listed if kind == 'SUPPORTED']
+    known = [name for kind, name in listed if kind == 'KNOWN']
+    lacking = [name for name in known if name not in supported]
+    assert supported == [name for name in known if name in supported], supported
+    assert 'TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256' in supported and 'TLS_RSA_WITH_3DES_EDE_CBC_SHA' in lacking, (supported, lacking)
+    for name in lacking:
+        refused = subprocess.run([str(p/'driver'), 'client', '1', '2', 'none', 'none', 'none', name], capture_output=True, text=True)
+        assert refused.returncode == 3 and name in refused.stderr, (name, refused)
+    # A node's selection is refused with that name too.
+    assert 'Unable to set selected cipher suites: %s", condition.text()]' in source, 'the refusal of a node does not name its suite'
+    print('PASS: %d of %d cipher suites are listed; each of the others is refused by its name' % (len(supported), len(known)))
+    print('PASS: real TLS 1.2/1.3 C-ECHO, default/explicit profiles, three verification modes, unknown preference, invalid cipher and every listed suite')

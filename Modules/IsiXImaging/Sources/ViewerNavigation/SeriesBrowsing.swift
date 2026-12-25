@@ -61,6 +61,12 @@ public enum SeriesBrowsing {
         flipped ? count - 1 - image : image
     }
 
+    /// The number the viewer writes for the view's image `image`, from 1:
+    /// that of its annotation, "Im: 244/300".
+    public static func shownNumber(ofViewImage image: Int, count: Int, flipped: Bool) -> Int {
+        userIndex(ofViewImage: image, count: count, flipped: flipped) + 1
+    }
+
     /// The strip slider's value for the view's image `image`.
     public static func sliderValue(forViewImage image: Int, count: Int, flipped: Bool) -> Int32 {
         Int32(truncatingIfNeeded: flipped ? count - image - 1 : image)

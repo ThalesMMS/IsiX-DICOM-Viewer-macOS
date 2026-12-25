@@ -11,6 +11,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import AppKit
+import IsiXKeychain
 import IsiXPreferences
 
 /// The "DICOMweb Nodes" area of the Locations pane.
@@ -564,6 +565,8 @@ final class DICOMwebAuthenticationEditor: NSObject {
     private let audience = NSTextField(string: "")
     private let redirectURI = NSTextField(string: "")
     private let certificate = NSPopUpButton()
+    /// What the items of `certificate` stand for, after "No client certificate".
+    private var certificateChoices: [ClientCertificateMenu.Choice] = []
     private let message = NSTextField(wrappingLabelWithString: "")
     private var grid: NSGridView?
     private var sheet: NSWindow?
@@ -624,17 +627,17 @@ final class DICOMwebAuthenticationEditor: NSObject {
             method.selectItem(at: existingSummary == nil ? 0 : 1)
         }
         // The Keychain's identities; one the node names that is no longer
-        // there stays listed, so saving does not drop it unasked.
+        // there stays listed, so saving does not drop it unasked. The items go
+        // in through the menu: the pop-up's own way of adding one takes out
+        // the item that already has its title.
         certificate.addItem(withTitle: NSLocalizedString("No client certificate", comment: "DICOMweb client certificate"))
-        var identities = DICOMwebCredentials.clientIdentities()
-        if let reference = node.clientIdentityReference, !identities.contains(where: { $0.reference == reference }) {
-            identities.append((node.clientIdentityName, reference))
+        let identities = DICOMwebCredentials.clientIdentities().map {
+            ClientCertificateMenu.Candidate(name: $0.name, reference: $0.reference, certificate: $0.certificate)
         }
-        for identity in identities {
-            certificate.addItem(withTitle: identity.name)
-            certificate.lastItem?.representedObject = identity.reference
-            if identity.reference == node.clientIdentityReference { certificate.select(certificate.lastItem) }
-        }
+        let listed = ClientCertificateMenu.choices(identities, inUse: node.clientIdentityReference.map { (node.clientIdentityName, $0) })
+        certificateChoices = listed.choices
+        for choice in listed.choices { certificate.menu?.addItem(NSMenuItem(title: choice.title, action: nil, keyEquivalent: "")) }
+        certificate.selectItem(at: listed.selected.map { $0 + 1 } ?? 0)
         certificate.setAccessibilityLabel(NSLocalizedString("Client certificate:", comment: "DICOMweb client certificate"))
         message.textColor = .secondaryLabelColor
         message.preferredMaxLayoutWidth = 400
@@ -745,7 +748,9 @@ final class DICOMwebAuthenticationEditor: NSObject {
             let change = try DICOMwebAuthentication.resolve(existingSummary: existingSummary, kind: kind,
                                                             username: username.stringValue, secret: secret,
                                                             headerName: headerName.stringValue)
-            let identity = (certificate.selectedItem?.representedObject as? Data).map { ($0, certificate.titleOfSelectedItem ?? "") }
+            let chosen = certificate.indexOfSelectedItem - 1
+            let identity = certificateChoices.indices.contains(chosen)
+                ? (reference: certificateChoices[chosen].reference, name: certificateChoices[chosen].name) : nil
             try apply?(DICOMwebAuthenticationResult(change: change, oidc: settings, identity: identity))
             end()
         } catch {

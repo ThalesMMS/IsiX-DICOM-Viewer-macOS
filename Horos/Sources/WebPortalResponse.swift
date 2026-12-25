@@ -38,8 +38,12 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import CryptoKit
+import IsiXDICOMDataset
+import IsiXVolumeRendering
 import IsiXDICOMFile
 import IsiXPreferences
+import IsiXHTTPServer
 
 // WebPortalResponse, WebPortalProxy, WebPortalProxyObjectTransformer and its
 // subclasses, and NSMutableDictionary (WebPortalProxy) are implemented in Swift.
@@ -53,8 +57,9 @@ import IsiXPreferences
 // exceptions of the Foundation methods (an out-of-range index raises, as
 // -objectAtIndex: and -characterAtIndex: did) stay those of the former code.
 
-/// The former `@synchronized(WebPortalResponseLock)`: a recursive lock, as
-/// @synchronized was, now a Sendable object of its own.
+/// The former `@synchronized(WebPortalResponseLock)` is retained for callers
+/// without a connection. Independent requests evaluate their own objects
+/// on their database queues and need no global serialization.
 private let WebPortalResponseLock = NSRecursiveLock()
 
 /// `-[obj class]`, the class Objective-C compared with, which is not always the
@@ -110,7 +115,6 @@ private func append(_ string: NSString?, to ret: NSMutableString) {
 @objc private protocol WebPortalListedStudy {
     @objc(studyInstanceUID) func studyInstanceUID() -> NSString?
     @objc(noFiles) func noFiles() -> NSNumber?
-    @objc(rawNoFiles) func rawNoFiles() -> NSNumber?
 }
 
 // MARK: - WebPortalResponse
@@ -154,7 +158,8 @@ public final class WebPortalResponse: HTTPDataResponse {
 
     @objc(setSessionId:)
     public func setSessionId(_ sessionId: String!) {
-        mutableHTTPHeaders.setObject("\(SessionCookieName)=\(sessionId ?? "(null)"); path=/", forKey: "Set-Cookie" as NSString)
+        let flags = PortalFormRules.cookieAttributes(tls: wpc?.server?.tlsIdentity != nil)
+        mutableHTTPHeaders.setObject("\(SessionCookieName)=\(sessionId ?? "(null)"); path=/\(flags)", forKey: "Set-Cookie" as NSString)
     }
 
     @objc public var mimeType: String! {
@@ -237,8 +242,9 @@ public final class WebPortalResponse: HTTPDataResponse {
         let parts = keyPath.components(separatedBy: ".") as NSArray
         var part0 = parts.object(at: 0) as! NSString
 
-        WebPortalResponseLock.lock()
-        defer { WebPortalResponseLock.unlock() }
+        let lock = (context as? WebPortalConnection)?.templateLock ?? WebPortalResponseLock
+        lock.lock()
+        defer { lock.unlock() }
 
         if objcIsKind(o, NSString.self) {
             return value(of: proxy(o, StringTransformer.create()), keyPath: keyPath, context: context)
@@ -643,18 +649,19 @@ public final class WebPortalProxy: NSObject {
     /// -valueForKey:context:, with the exception the last lookup raised
     /// returned instead of raised, for the template engine, which caught it.
     fileprivate func valueCatchingException(forKey key: String?, context: Any?) -> (AnyObject?, NSException?) {
-        WebPortalResponseLock.lock()
+        let lock = (context as? WebPortalConnection)?.templateLock ?? WebPortalResponseLock
+        lock.lock()
         for t in transformers ?? [] {
             var r: AnyObject?
             try? HorosObjCException.perform {
                 r = objcObject((t as! WebPortalProxyObjectTransformer).value(forKey: key, object: object, context: context))
             }
             if let r {
-                WebPortalResponseLock.unlock()
+                lock.unlock()
                 return (r, nil)
             }
         }
-        WebPortalResponseLock.unlock()
+        lock.unlock()
 
         var value: AnyObject?
         do {
@@ -700,6 +707,25 @@ public class WebPortalProxyObjectTransformer: NSObject {
     }
 }
 
+// MARK: - Permissions
+
+extension PortalPermissions {
+    /// Those of `user`, the account that signed in; nil in a portal without sign-in.
+    init(of user: WebPortalUser?) {
+        let account = user.map { user in
+            var account = Account()
+            account.isAdmin = user.isAdmin?.boolValue ?? false
+            account.downloadZIP = user.downloadZIP?.boolValue ?? false
+            account.downloadReport = user.downloadReport?.boolValue ?? false
+            account.sendDICOMtoSelfIP = user.sendDICOMtoSelfIP?.boolValue ?? false
+            account.sendDICOMtoAnyNodes = user.sendDICOMtoAnyNodes?.boolValue ?? false
+            account.canSeeAlbums = user.canSeeAlbums?.boolValue ?? false
+            return account
+        }
+        self.init(account: account, adminsDelete: PreferencesSource.process.preferences[WebPortalPreferences.adminCanDeleteStudies])
+    }
+}
+
 // MARK: - InfoTransformer
 
 @objc(InfoTransformer)
@@ -725,7 +751,8 @@ public final class InfoTransformer: WebPortalProxyObjectTransformer {
         let key = key as NSString?
         func matches(_ name: String) -> Bool { key?.isEqual(to: name) == true }
         let requestIsIOS = wpc?.requestIsIOS() ?? false
-        let authenticationRequired = wpc?.portal?.authenticationRequired ?? false
+        let secondFactor = PreferencesSource.process.preferences[WebPortalPreferences.requiresSecondFactor]
+        let authenticationRequired = secondFactor || (wpc?.portal?.authenticationRequired ?? false)
         let user = wpc?.user
         let connectedHost = wpc?.peerAddress as NSString?
 
@@ -736,7 +763,7 @@ public final class InfoTransformer: WebPortalProxyObjectTransformer {
             return NSNumber(value: wpc?.requestIsMacOS() ?? false)
         }
         if matches("proposeWeasis") {
-            return NSNumber(value: (wpc?.portal?.weasisEnabled ?? false) && !requestIsIOS)
+            return NSNumber(value: !secondFactor && (wpc?.portal?.weasisEnabled ?? false) && !requestIsIOS)
         }
         if matches("proposeFlash") {
             // Flash is gone from every browser, and the portal no longer makes
@@ -749,8 +776,11 @@ public final class InfoTransformer: WebPortalProxyObjectTransformer {
         if matches("newToken") {
             return wpc?.session?.createToken()
         }
+        if matches("formToken") {
+            return wpc?.session?.formToken
+        }
         if matches("passwordRestoreAllowed") {
-            return NSNumber(value: wpc?.portal?.passwordRestoreAllowed ?? false)
+            return NSNumber(value: !secondFactor && (wpc?.portal?.passwordRestoreAllowed ?? false))
         }
         if matches("baseUrl") {
             return wpc?.portalURL()
@@ -782,7 +812,7 @@ public final class InfoTransformer: WebPortalProxyObjectTransformer {
         }
         if matches("proposeReport") {
             if authenticationRequired && user == nil { return NSNumber(value: false) }
-            return NSNumber(value: user == nil || (user?.downloadReport?.boolValue ?? false))
+            return NSNumber(value: PortalPermissions(of: user).readsReports)
         }
         if matches("proposeDicomUpload") {
             if authenticationRequired && user == nil { return NSNumber(value: false) }
@@ -790,7 +820,7 @@ public final class InfoTransformer: WebPortalProxyObjectTransformer {
         }
         if matches("proposeDicomSend") {
             if authenticationRequired && user == nil { return NSNumber(value: false) }
-            return NSNumber(value: user == nil || (user?.sendDICOMtoSelfIP?.boolValue ?? false) || (user?.sendDICOMtoAnyNodes?.boolValue ?? false))
+            return NSNumber(value: PortalPermissions(of: user).sendsImages)
         }
         if matches("proposeWADORetrieve") {
             return NSNumber(value: wpc?.portal?.weasisEnabled ?? false)
@@ -810,10 +840,10 @@ public final class InfoTransformer: WebPortalProxyObjectTransformer {
 
         if matches("proposeZipDownload") {
             if authenticationRequired && user == nil { return NSNumber(value: false) }
-            return NSNumber(value: (user == nil || (user?.downloadZIP?.boolValue ?? false)) && !requestIsIOS)
+            return NSNumber(value: PortalPermissions(of: user).downloadsArchives && !requestIsIOS)
         }
         if matches("proposeDelete") {
-            return NSNumber(value: PreferencesSource.process.preferences[WebPortalPreferences.adminCanDeleteStudies] && (user?.isAdmin?.boolValue ?? false))
+            return NSNumber(value: PortalPermissions(of: user).deletesImages)
         }
         if matches("federatedSources") {
             return BrowserController.federatedSourceCatalog() as NSArray?
@@ -867,7 +897,7 @@ public final class InfoTransformer: WebPortalProxyObjectTransformer {
         }
 
         if matches("SID") {
-            return wpc?.session?.sid
+            return secondFactor ? nil : wpc?.session?.sid
         }
 
         if key?.hasPrefix("getParameters") == true || key?.hasPrefix("allParameters") == true {
@@ -921,6 +951,10 @@ public final class WebPortalUserTransformer: WebPortalProxyObjectTransformer {
     public override func value(forKey key: String!, object user: NSObject!, context wpc: Any!) -> Any! {
         if (key as NSString?)?.isEqual(to: "originalName") == true {
             return user?.value(forKey: "name")
+        }
+        // The date menus of the account's page are empty without a date.
+        if key == "deletionDate", let user = user as? WebPortalUser {
+            return user.proposedDeletionDate
         }
 
         return super.value(forKey: key, object: user, context: wpc)
@@ -1056,24 +1090,39 @@ public final class DicomStudyTransformer: WebPortalProxyObjectTransformer {
 
     /// Made once, not lazily by the first connection thread that needed it,
     /// where two threads could each make one.
-    private static let otherStudiesForThisPatientCache = PatientStudiesCache()
+    private static let otherStudiesForThisPatientCache = DistantStudiesCache()
 
-    /// The comparative studies of each patient, for a while.
+    /// What the DICOM nodes answered of each patient, for 30 seconds after they
+    /// answered: the part of a list that is slow to make. The studies of the
+    /// database are not kept here, for each account sees its own.
     ///
-    /// `@unchecked Sendable`: every use synchronizes on the dictionary itself
-    /// (objc_sync_enter/objc_sync_exit), as the former @synchronized did. That
-    /// lock is recursive, and must be: the fetch under it may post the change
-    /// of objects whose observer empties the cache on the same thread.
-    private final class PatientStudiesCache: @unchecked Sendable {
-        let studies = NSMutableDictionary()
+    /// `@unchecked Sendable`: every use holds the lock.
+    private final class DistantStudiesCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var answers: [String: (made: Date, studies: NSArray)] = [:]
+        private let now: @Sendable () -> Date
+
+        init(now: @escaping @Sendable () -> Date = { Date() }) { self.now = now }
+
+        func studies(ofPatient patient: String) -> NSArray? {
+            lock.withLock {
+                let now = now()
+                answers = answers.filter { (0..<30).contains(now.timeIntervalSince($0.value.made)) }
+                return answers[patient]?.studies
+            }
+        }
+
+        func keep(_ studies: NSArray, ofPatient patient: String) {
+            lock.withLock { answers[patient] = (now(), studies) }
+        }
+
+        func removeAll() {
+            lock.withLock { answers.removeAll() }
+        }
     }
-    private static let CACHETIMEOUT: TimeInterval = -30
 
     @objc public class func clearOtherStudiesForThisPatientCache() {
-        let cache = otherStudiesForThisPatientCache.studies
-        objc_sync_enter(cache)
-        cache.removeAllObjects()
-        objc_sync_exit(cache)
+        otherStudiesForThisPatientCache.removeAll()
     }
 
     @objc public override class func create() -> Any! {
@@ -1144,128 +1193,78 @@ public final class DicomStudyTransformer: WebPortalProxyObjectTransformer {
         return super.value(forKey: key as String?, object: study, context: wpc)
     }
 
+    /// Whether `user` is shown what the DICOM nodes have of a patient. The filter
+    /// of an account is asked of the database only, so an account that has one is
+    /// not, as in the albums. A deleted account answers no filter.
+    private static func listsDistantStudies(for user: WebPortalUser?) -> Bool {
+        guard pacsOnDemand else { return false }
+        guard let user else { return true }
+        return user.isExistingAccount && FederatedSearch.isUnrestrictedPermission(user.studyPredicate)
+    }
+
+    /// The identifier the database groups the studies of a patient by; nil when
+    /// it tells no one: a study without a name, which the import calls "No name",
+    /// a patient ID and a date of birth would share it with those of anybody.
+    private static func patientUID(of study: DicomStudy) -> String? {
+        guard let uid = study.patientUID else { return nil }
+        let told = uid.trimmingCharacters(in: CharacterSet(charactersIn: "- "))
+        return told.isEmpty || told.uppercased() == "NO NAME" ? nil : uid
+    }
+
+    /// What the DICOM nodes have of the patient of `study`, whose identifier is
+    /// `patientUID`; nil without nodes.
+    private static func distantStudies(ofPatientOf study: DicomStudy, patientUID: String) -> NSArray? {
+        if let kept = otherStudiesForThisPatientCache.studies(ofPatient: patientUID) { return kept }
+
+        let servers = PreferencesSource.process.processGraph.pacsOnDemand.nodes.comparativeServers() as NSArray?
+        guard let servers, servers.count != 0 else { return nil }
+        let preferences = PreferencesSource.process.preferences
+        let found = QueryController.queryStudies(forPatient: study, usePatientID: preferences[DatabasePreferences.usePatientIDForUID],
+                                                 usePatientName: preferences[DatabasePreferences.usePatientNameForUID],
+                                                 usePatientBirthDate: preferences[DatabasePreferences.usePatientBirthDateForUID],
+                                                 servers: servers as? [Any], showErrors: false) as NSArray? ?? []
+        otherStudiesForThisPatientCache.keep(found, ofPatient: patientUID)
+        return found
+    }
+
+    /// The studies of the patient of `study` that the account of `wpc` may see,
+    /// the most recent first. The patient is who the database says it is, not
+    /// whoever has the same patient ID: two hospitals number their own.
     private func otherStudies(for study: DicomStudy?, wpc: WebPortalConnection?) -> NSMutableArray? {
+        guard let study else { return nil }
+        guard let patientUID = Self.patientUID(of: study) else { return [study] }
+
         var otherStudies: NSMutableArray?
-        let patientID = study?.patientID
+        do {
+            try HorosObjCException.perform {
+                let predicate = NSPredicate(format: "(patientUID ==[cd] %@)", patientUID)
+                otherStudies = (WebPortalUser.studies(for: wpc?.user, predicate: predicate, sortBy: "date") as NSArray?)?.mutableCopy() as? NSMutableArray
 
-        // Cache system for comparative studies, if PACS On Demand is activated
-        if DicomStudyTransformer.pacsOnDemand {
-            let cache = DicomStudyTransformer.otherStudiesForThisPatientCache.studies
-            var failure: Error?
-            objc_sync_enter(cache)
-            do {
-                try HorosObjCException.perform {
-                    // REMOVE OLD KEYS
-                    let keysToRemove = NSMutableArray()
-                    for key in cache.allKeys {
-                        if (((cache.object(forKey: key) as? NSDictionary)?.object(forKey: "timeStamp") as? NSDate)?.timeIntervalSinceNow ?? 0) < DicomStudyTransformer.CACHETIMEOUT {
-                            keysToRemove.add(key)
-                        }
-                    }
-                    if keysToRemove.count != 0 {
-                        cache.removeObjects(forKeys: keysToRemove as! [Any])
-                    }
+                // PACS On Demand
+                guard Self.listsDistantStudies(for: wpc?.user) else { return }
+                // Merge local and distant studies
+                for distantStudyObject in Self.distantStudies(ofPatientOf: study, patientUID: patientUID) ?? [] {
+                    let distantStudy = unsafeBitCast(distantStudyObject as AnyObject, to: WebPortalListedStudy.self)
+                    let studyInstanceUID = distantStudy.studyInstanceUID()
+                    let studyInstanceUIDs = otherStudies?.value(forKey: "studyInstanceUID") as? NSArray
+                    if !(studyInstanceUID.map { studyInstanceUIDs?.contains($0) == true } ?? false) && (distantStudy.noFiles()?.intValue ?? 0) > 0 {
+                        otherStudies?.add(distantStudyObject)
+                    } else if PreferencesSource.process.preferences[WebPortalPreferences.prefersStudyWithMoreImages], let otherStudies {
+                        let index = studyInstanceUID.map { (otherStudies.value(forKey: "studyInstanceUID") as! NSArray).index(of: $0) } ?? NSNotFound
 
-                    if let patientID, let d = cache.object(forKey: patientID) as? NSDictionary {
-                        let timeStamp = d.object(forKey: "timeStamp") as? NSDate
-
-                        if (timeStamp?.timeIntervalSinceNow ?? 0) > DicomStudyTransformer.CACHETIMEOUT {
-                            let db = WebPortal.default()?.threadDicomDatabase()
-                            otherStudies = NSMutableArray(array: db?.objects(withIDs: d.object(forKey: "studyIDs") as? [Any]) ?? [])
+                        if index != NSNotFound, StudyListItem.hasMoreFiles(distantStudyObject, than: otherStudies.object(at: index)) {
+                            otherStudies.replaceObject(at: index, with: distantStudyObject)
                         }
                     }
                 }
-            } catch {
-                failure = error
             }
-            objc_sync_exit(cache)
-            if let e = (failure as NSError?)?.userInfo[HorosObjCExceptionKey] as? NSException {
-                _N2LogExceptionImpl(e, true, "-[DicomStudyTransformer valueForKey:object:context:]")
+        } catch {
+            if let e = (error as NSError).userInfo[HorosObjCExceptionKey] as? NSException {
+                NSLog("***** [WebPortalResponse object:valueForKeyPath:context] %@", e)
             }
         }
 
-        if otherStudies == nil {
-            do {
-                try HorosObjCException.perform {
-                    // predicateWithFormat: made a nil argument the nil constant.
-                    let predicate = patientID.map { NSPredicate(format: "(patientID == %@)", $0) } ?? NSPredicate(format: "(patientID == nil)")
-                    otherStudies = (WebPortalUser.studies(for: wpc?.user, predicate: predicate, sortBy: "date") as NSArray?)?.mutableCopy() as? NSMutableArray
-
-                    // PACS On Demand
-                    if DicomStudyTransformer.pacsOnDemand {
-                        let preferences = PreferencesSource.process.preferences
-                        let usePatientID = preferences[DatabasePreferences.usePatientIDForUID]
-                        let usePatientBirthDate = preferences[DatabasePreferences.usePatientBirthDateForUID]
-                        let usePatientName = preferences[DatabasePreferences.usePatientNameForUID]
-
-                        // Servers
-                        let servers = PreferencesSource.process.processGraph.pacsOnDemand.nodes.comparativeServers() as NSArray?
-
-                        if (servers?.count ?? 0) != 0 {
-                            // Distant studies
-                            let distantStudies = QueryController.queryStudies(forPatient: study, usePatientID: usePatientID, usePatientName: usePatientName, usePatientBirthDate: usePatientBirthDate, servers: servers as? [Any], showErrors: false) as NSArray?
-
-                            // Merge local and distant studies
-                            for distantStudyObject in distantStudies ?? [] {
-                                let distantStudy = unsafeBitCast(distantStudyObject as AnyObject, to: WebPortalListedStudy.self)
-                                let studyInstanceUID = distantStudy.studyInstanceUID()
-                                let studyInstanceUIDs = otherStudies?.value(forKey: "studyInstanceUID") as? NSArray
-                                if !(studyInstanceUID.map { studyInstanceUIDs?.contains($0) == true } ?? false) && (distantStudy.noFiles()?.intValue ?? 0) > 0 {
-                                    otherStudies?.add(distantStudyObject)
-                                } else if preferences[WebPortalPreferences.prefersStudyWithMoreImages], let otherStudies {
-                                    let index = studyInstanceUID.map { (otherStudies.value(forKey: "studyInstanceUID") as! NSArray).index(of: $0) } ?? NSNotFound
-
-                                    if index != NSNotFound
-                                        && (unsafeBitCast(otherStudies.object(at: index) as AnyObject, to: WebPortalListedStudy.self).rawNoFiles()?.int32Value ?? 0) < (distantStudy.noFiles()?.int32Value ?? 0) {
-                                        otherStudies.replaceObject(at: index, with: distantStudyObject)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch {
-                if let e = (error as NSError).userInfo[HorosObjCExceptionKey] as? NSException {
-                    NSLog("***** [WebPortalResponse object:valueForKeyPath:context] %@", e)
-                }
-            }
-
-            otherStudies?.sort(using: [NSSortDescriptor(key: "date", ascending: false)])
-        }
-        // Cache system for comparative studies, if PACS On Demand is activated
-        if DicomStudyTransformer.pacsOnDemand {
-            let cache = DicomStudyTransformer.otherStudiesForThisPatientCache.studies
-            var failure: Error?
-            objc_sync_enter(cache)
-            do {
-                try HorosObjCException.perform {
-                    let d = NSMutableDictionary()
-                    d.setObject(NSDate(), forKey: "timeStamp" as NSString)
-                    // dictionaryWithObjectsAndKeys: stopped at a nil value.
-                    // The IDs of the local studies and the distant studies
-                    // themselves, which have no objectID: -valueForKey:
-                    // @"objectID" raised on the first one. -objectsWithIDs:
-                    // answers them as they are.
-                    if let otherStudies {
-                        d.setObject(WebPortalUser.cachedArray(for: otherStudies) as Any, forKey: "studyIDs" as NSString)
-                    }
-                    // A patient without an ID has no entry (-setObject:forKey:
-                    // raised on the nil key).
-                    if let patientID {
-                        cache.setObject(d.copy(), forKey: patientID as NSString)
-                    }
-                }
-            } catch {
-                failure = error
-            }
-            objc_sync_exit(cache)
-            // Caching is an optimisation: a failure to cache the list used to
-            // answer nil, and the page showed no other study at all.
-            if let e = (failure as NSError?)?.userInfo[HorosObjCExceptionKey] as? NSException {
-                _N2LogExceptionImpl(e, true, "-[DicomStudyTransformer valueForKey:object:context:]")
-            }
-        }
-
+        otherStudies?.sort(using: [NSSortDescriptor(key: "date", ascending: false)])
         return otherStudies
     }
 }
@@ -1382,5 +1381,107 @@ private func objcAdd(_ object: NSString?, to array: NSMutableArray) {
         array.add(object)
     } else {
         NSException(name: .invalidArgumentException, reason: "*** -[__NSArrayM insertObject:atIndex:]: object cannot be nil", userInfo: nil).raise()
+    }
+}
+
+// MARK: - Volume responses
+
+extension WebPortalConnection {
+    /// This representation deliberately omits DICOM headers, descriptions
+    /// and file paths. A frame is usable only with the geometry it was listed
+    /// under. Re-read the header when serving it in case the series changed.
+    private func volumeSlice(_ image: DicomImage, in series: DicomSeries) -> RegularCTStack.Slice? {
+        guard image.series == series, image.numberOfFrames?.intValue == 1,
+              let path = image.completePathResolved(), let key = image.xid(),
+              let data = DCMObject.object(contentsOfFile: path, decodingPixelData: false, lastGroup: 0x0028)
+        else { return nil }
+        func value(_ tag: String) -> String {
+            guard let v = data.attributeValue(forKey: tag) else { return "" }
+            return String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        func numbers(_ tag: String) -> [Double] {
+            (data.attributeArray(forKey: tag) ?? []).map { Double(String(describing: $0)) ?? .nan }
+        }
+        let frame = value("0020,0052")
+        let slope = Double(value("0028,1053"))
+        let intercept = Double(value("0028,1052"))
+        guard value("0008,0016") == "1.2.840.10008.5.1.4.1.1.2",
+              value("0008,0060") == "CT", value("0028,0004") == "MONOCHROME2",
+              value("0020,000D") == series.study?.studyInstanceUID,
+              value("0020,000E") == series.seriesDICOMUID,
+              value("0008,0018") == image.sopInstanceUID(), !frame.isEmpty,
+              ["", "HU"].contains(value("0028,1054")), let slope, slope.isFinite, slope > 0,
+              let intercept, intercept.isFinite, let width = Int(value("0028,0011")), let height = Int(value("0028,0010"))
+        else { return nil }
+        let group = [frame, value("0020,0100"), value("0020,0012"), value("0018,1060")]
+        let position = numbers("0020,0032"), directions = numbers("0020,0037"), spacing = numbers("0028,0030")
+        let increment = value("0018,0088")
+        let fields = group + [value("0008,0018"), String(width), String(height), String(slope), String(intercept),
+                              String(describing: position), String(describing: directions), String(describing: spacing), increment]
+        let fingerprint = Data(SHA256.hash(data: Data(fields.joined(separator: "|").utf8))).base64EncodedString()
+        return RegularCTStack.Slice(key: key + "|" + fingerprint, columns: width, rows: height,
+                                    position: position, orientation: directions, pixelSpacing: spacing,
+                                    group: group, spacingBetweenSlices: increment.isEmpty ? nil : (Double(increment) ?? .nan))
+    }
+
+    func volumeResponse(_ operation: String) throws {
+        guard let response else { return }
+        response.mutableHTTPHeaders.setObject("private, no-store", forKey: "Cache-Control" as NSString)
+        response.mutableHTTPHeaders.setObject("same-origin", forKey: "Cross-Origin-Resource-Policy" as NSString)
+        response.mutableHTTPHeaders.setObject("nosniff", forKey: "X-Content-Type-Options" as NSString)
+        func refuse(_ code: Int32) {
+            response.setStatusCode(code)
+            response.mimeType = "text/plain"
+            response.data = Data("Volume unavailable".utf8)
+        }
+        guard isAuthenticated(), user != nil, let xid = stringParameter("xid"),
+              !FederatedSearch.isFederatedXID(xid as String), !xid.hasPrefix("POD:"),
+              let series = objectWithXID(xid) as? DicomSeries, series.study != nil else { refuse(403); return }
+        guard series.modality == "CT" else { refuse(422); return }
+        if operation == "access" {
+            response.mimeType = "text/plain"
+            response.data = Data("OK".utf8)
+            return
+        }
+        if operation == "grid" {
+            guard let images = series.sortedImages() as? [DicomImage], (3...2048).contains(images.count) else {
+                refuse(422); return
+            }
+            var slices = [RegularCTStack.Slice]()
+            for image in images {
+                guard let slice = autoreleasepool(invoking: { volumeSlice(image, in: series) }) else { refuse(422); return }
+                slices.append(slice)
+            }
+            guard let grid = RegularCTStack(slices) else { refuse(422); return }
+            let first = grid.first
+            func vector(_ v: SIMD3<Double>) -> [Double] { [v.x,v.y,v.z] }
+            let info: [String: Any] = ["size": [first.columns,first.rows,grid.keys.count],
+                                       "spacing": [first.spacing.x,first.spacing.y,grid.step],
+                                       "origin": vector(first.origin), "axes": [vector(first.x),vector(first.y),vector(grid.normal)],
+                                       "idleSeconds": Double(PreferencesSource.process.preferences[NetworkPreferences.webServerTimeOut]),
+                                       "frames": grid.keys]
+            response.mimeType = "application/json"
+            response.data = try JSONSerialization.data(withJSONObject: info)
+            return
+        }
+        guard operation == "frame", let id = stringParameter("frame") as String?,
+              let key = id.split(separator: "|").first.map(String.init), !key.hasPrefix("POD:"),
+              !FederatedSearch.isFederatedXID(key), let image = objectWithXID(key as NSString) as? DicomImage,
+              image.series == series, let slice = volumeSlice(image, in: series), slice.key == id
+        else { refuse(403); return }
+        guard let pix = DCMPix(path: image.completePathResolved(), 0, 1, nil, 0, 0, isBonjour: false, imageObj: image)
+        else { refuse(422); return }
+        pix.checkLoad()
+        guard !pix.isRGB, Int(pix.pwidth) == slice.columns, Int(pix.pheight) == slice.rows,
+              let pixels = pix.fImage else { refuse(422); return }
+        var body = Data(capacity: slice.rows * slice.columns * 2)
+        for sample in UnsafeBufferPointer(start: pixels, count: slice.rows * slice.columns) {
+            guard sample.isFinite, sample >= -32768, sample <= 32767 else { refuse(422); return }
+            let biased = UInt16(Int(sample.rounded()) + 32768)
+            body.append(UInt8(truncatingIfNeeded: biased))
+            body.append(UInt8(biased >> 8))
+        }
+        response.mimeType = "application/octet-stream"
+        response.data = body
     }
 }

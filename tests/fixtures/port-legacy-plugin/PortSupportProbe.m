@@ -121,7 +121,18 @@ int main(void)
         IsiXLegacyCalendarDate *later = [date dateByAddingYears: 0 months: 1 days: 3 hours: 0 minutes: 0 seconds: 0];
         NSInteger months = 0, days = 0;
         [later years: NULL months: &months days: &days hours: NULL minutes: NULL seconds: NULL sinceDate: date];
+        // Dates as DICOM writes them, without separators, and the other forms.
+        NSMutableArray *dates = [NSMutableArray array];
+        for (NSArray<NSString*> *form in @[
+                @[@"19650302", @"%Y%m%d"], @[@"20261223101112", @"%Y%m%d%H%M%S"], @[@"20261223 101112", @"%Y%m%d %H%M%S"],
+                @[@"02031965", @"%d%m%Y"], @[@"2026-12-23", @"%Y-%m-%d"], @[@"23.12.2026", @"%d.%m.%Y"], @[@"261223", @"%y%m%d"],
+                @[@"02/03/65", @"%d/%m/%Y"], @[@"unknown", @"%Y%m%d"]]) {
+            NSDate *value = [IsiXLegacyCalendarDate dateWithString: form[0] calendarFormat: form[1]];
+            [dates addObject: value ? [IsiXLegacyCalendarDate descriptionOfDate: value calendarFormat: @"%Y-%m-%d %H:%M:%S"
+                                                                       timeZone: nil locale: nil] : @"nil"];
+        }
         results[@"calendar"] = @{
+            @"dates": dates,
             @"components": @[@([date yearOfCommonEra]), @([date monthOfYear]), @([date dayOfMonth]), @([date hourOfDay]),
                              @([date minuteOfHour]), @([date secondOfMinute]), @([date dayOfWeek]), @([date dayOfYear])],
             @"text": [date descriptionWithCalendarFormat: @"%Y-%m-%d %H:%M:%S %z|%j|%w|%e|%I %p|%y|%a %b|%A %B|%%|%F"],
@@ -211,6 +222,37 @@ int main(void)
                               @"filenames": IsiXLegacyPanelFilenames([[PortProbeFiles alloc] init]) ?: @[],
                               @"notAPanel": @(IsiXLegacyPanelFilenames(@"text") == nil)};
         results[@"modalTexts"] = ModalTexts;
+
+        // +[NSString stringWithContentsOfFile:]: the text, and whether a mutable receiver gives a string that can change.
+        NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent: [[NSUUID UUID] UUIDString]];
+        [[NSFileManager defaultManager] createDirectoryAtPath: folder withIntermediateDirectories: YES attributes: nil error: NULL];
+        NSDictionary<NSString*, NSData*> *files = @{
+            @"ascii": [NSData dataWithBytes: "a;1" length: 3],
+            @"latin": [NSData dataWithBytes: "a\xE9;1" length: 4],
+            @"utf8": [@"a\u00e9;1" dataUsingEncoding: NSUTF8StringEncoding],
+            @"utf16": [@"a\u00e9;1" dataUsingEncoding: NSUTF16StringEncoding],
+        };
+        NSArray *(^readText)(NSString*) = ^(NSString *path) {
+            NSString *text = IsiXLegacyStringWithContentsOfFile([NSString class], path);
+            NSMutableString *changing = (NSMutableString*)IsiXLegacyStringWithContentsOfFile([NSMutableString class], path);
+            [changing appendString: @"+"];
+            return @[text ?: [NSNull null],
+                     changing ? @([changing isEqualToString: [text stringByAppendingString: @"+"]]) : [NSNull null]];
+        };
+        NSMutableDictionary *textFiles = [NSMutableDictionary dictionary];
+        for (NSString *name in files) {
+            NSString *path = [folder stringByAppendingPathComponent: name];
+            [files[name] writeToFile: path atomically: NO];
+            textFiles[name] = readText(path);
+        }
+        textFiles[@"missing"] = readText([folder stringByAppendingPathComponent: @"none"]);
+        textFiles[@"noPath"] = readText(nil);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        textFiles[@"latinLegacy"] = [NSString stringWithContentsOfFile: [folder stringByAppendingPathComponent: @"latin"]];
+#pragma clang diagnostic pop
+        [[NSFileManager defaultManager] removeItemAtPath: folder error: NULL];
+        results[@"textFiles"] = textFiles;
 
         NSData *json = [NSJSONSerialization dataWithJSONObject: results options: NSJSONWritingSortedKeys error: NULL];
         fwrite(json.bytes, 1, json.length, stdout);

@@ -125,6 +125,54 @@ import IsiXImaging
         #expect(letters(false, false, 30) == nil)
     }
 
+    /// What a view writes at its edges over a projection: left, right, top, bottom.
+    private static func edges(_ value: String, _ x: Bool = false, _ y: Bool = false, _ rotation: Float = 0,
+                              _ anatomy: AnatomicalOrientation = .biped) -> [String]? {
+        Transform(xFlipped: x, yFlipped: y, rotation: rotation)
+            .edgeLetters(patientOrientation: value, anatomy: anatomy, letters: anatomy.letters())
+            .map { [$0.left, $0.right, $0.top, $0.bottom] }
+    }
+
+    @Test func namesTheEdgesOfAProjection() {
+        // A chest from behind: superior and inferior, as over a CT, for head and foot.
+        #expect(Self.edges("L\\F") == ["R", "L", "S", "I"])
+        #expect(Self.edges("L\\F", true, false) == ["L", "R", "S", "I"])
+        #expect(Self.edges("L\\F", false, true) == ["R", "L", "I", "S"])
+        #expect(Self.edges("L\\F", false, false, 90) == ["I", "S", "R", "L"])
+        #expect(Self.edges("L\\F", false, false, 180) == ["L", "R", "I", "S"])
+        #expect(Self.edges("L\\F", false, false, 270) == ["S", "I", "L", "R"])
+        // A mammogram: the mediolateral oblique view of a right breast.
+        #expect(Self.edges("A\\FR") == ["P", "A", "SL", "IR"])
+        #expect(Self.edges("A\\FR", true, false) == ["A", "P", "SL", "IR"])
+        #expect(Self.edges("A\\FR", false, true) == ["P", "A", "IR", "SL"])
+        #expect(Self.edges("A\\FR", false, false, 90) == ["IR", "SL", "P", "A"])
+        #expect(Self.edges("A\\FR", false, false, 180) == ["A", "P", "IR", "SL"])
+        #expect(Self.edges("A\\FR", false, false, 270) == ["SL", "IR", "A", "P"])
+        // Another angle, no value or one that is not two directions across each other: no letter.
+        #expect(Self.edges("L\\F", false, false, 30) == nil)
+        for value in ["", "L", "\\F", "L\\F\\A", "X\\F", "LR\\F", "L\\L", "L\\R", "FR\\RF"] {
+            #expect(Self.edges(value) == nil, "\(value)")
+        }
+        // A quadruped has the terms of its region, and none without one.
+        #expect(Self.edges("LE\\CD", false, false, 0, .trunk) == ["RT", "LE", "CR", "CD"])
+        #expect(Self.edges("LEPA\\DI", true, false, 0, .distalForelimb) == ["LEPA", "RTD", "PR", "DI"])
+        #expect(Self.edges("L\\F", false, false, 0, .trunk) == nil)
+        #expect(Self.edges("LE\\DI", false, false, 0, .distalLimb) == nil)
+    }
+
+    /// Over a coronal CT the same view has the same letters, which come from its cosines.
+    @Test func theEdgesOfAProjectionAreThoseOfACT() {
+        let coronal: [Float] = [1, 0, 0, 0, 0, -1, 0, 1, 0], letters = OrientationLetters.english
+        for view in Self.views {
+            let o = ImagePlaneCoordinates.correctedOrientation(coronal, rotation: view.rotation, xFlipped: view.xFlipped,
+                                                               yFlipped: view.yFlipped)
+            let row = (o[0], o[1], o[2]), column = (o[3], o[4], o[5])
+            #expect(Self.edges("L\\F", view.xFlipped, view.yFlipped, view.rotation)
+                    == [letters.text(row, inverted: true), letters.text(row, inverted: false),
+                        letters.text(column, inverted: true), letters.text(column, inverted: false)], "\(view)")
+        }
+    }
+
     /// The letters agree with the orientation the export writes of the same
     /// view (ImagePlaneCoordinates.correctedOrientation), wherever an image
     /// has both.
@@ -177,7 +225,8 @@ import IsiXImaging
                              patientOrientation: dataset[0x0020_0020], anatomicalOrientationType: dataset[0x0010_2210],
                              hasImagePosition: placement.position, hasImageOrientation: placement.orientation,
                              imageOrientation: cosines?.count == 6 ? cosines : nil,
-                             keptValues: dataset.filter { (Export.keptAttributes + Export.radiographAttributes).contains($0.key) })
+                             keptValues: dataset.filter { (Export.keptAttributes + Export.radiographAttributes).contains($0.key) },
+                             sopClassUID: dataset[0x0008_0016])
     }
 
     /// The dataset written: the groups removed, then the edits made.
@@ -268,6 +317,118 @@ import IsiXImaging
         quadruped[0x0010_2210] = "QUADRUPED"
         quadruped[0x0020_0020] = "LE\\CD"
         #expect(Self.written(Self.stored(Transform(xFlipped: true, yFlipped: false, rotation: 0)), over: quadruped)[0x0020_0020] == "")
+    }
+
+    /// A radiograph mirrored or turned in the pixels of its series, whose
+    /// image keeps the letters of its new sides, then mirrored or turned again
+    /// by the view: the file written over the original says those it has.
+    @Test func aRadiographMovedInItsSeriesIsWrittenWithTheSidesItHas() {
+        func orientation(_ shown: String?, _ view: Transform = .identity, over file: String? = "L\\F") -> String? {
+            var dataset = Self.radiograph, transform = view
+            dataset[0x0020_0020] = file
+            transform.shownPatientOrientation = shown
+            return Self.written(Self.stored(transform), over: dataset)[0x0020_0020]
+        }
+        let mirror = Transform(xFlipped: true, yFlipped: false, rotation: 0)
+        #expect(orientation(mirror.patientOrientation("L\\F")) == "R\\F")
+        #expect(orientation(Transform(xFlipped: false, yFlipped: false, rotation: 180).patientOrientation("L\\F")) == "R\\H")
+        // Mirrored in the series and again by the view: as the file.
+        #expect(orientation("R\\F", mirror) == "L\\F")
+        // Each way to move the series, then each view: one move after the other.
+        let moves = Self.views.map { Transform(xFlipped: $0.xFlipped, yFlipped: $0.yFlipped, rotation: $0.rotation) }
+        for series in moves {
+            let shown = series.patientOrientation("L\\F")
+            #expect(orientation(shown) == shown)
+            for view in moves {
+                #expect(orientation(shown, view) == shown.flatMap { view.patientOrientation($0) }, "\(series) \(view)")
+                #expect(orientation(shown, view.derived()) == orientation(shown, view))
+                #expect(orientation(shown, view.turnedClockwise()) == shown.flatMap { view.turnedClockwise().patientOrientation($0) })
+            }
+        }
+        // Nothing moved: the value of the file, as it was written.
+        for file in ["L\\F", "l \\F ", "L", nil] {
+            #expect(orientation(nil, over: file) == file)
+            #expect(orientation(file.map { $0.uppercased().replacingOccurrences(of: " ", with: "") }, over: file) == file)
+        }
+        // Sides that cannot be said any more are not those of the file.
+        #expect(orientation("", over: "L") == "" && orientation("", mirror, over: "L") == "")
+        #expect(orientation("R\\F", .reformatted) == "")
+        // The letters alone do not take the image out of the place of its source.
+        var inPlace = Transform.identity
+        inPlace.shownPatientOrientation = "L\\F"
+        #expect(inPlace.isIdentity && inPlace.isUnmoved && !inPlace.derived().isIdentity)
+    }
+
+    /// A radiograph moved in the pixels of its series keeps nothing its file
+    /// placed in the former ones, whether or not it says its sides, unless the
+    /// series or the view put the pixels back.
+    @Test func aRadiographMovedInItsSeriesLosesWhatWasPlacedInItsPixels() {
+        func placed(_ moves: [SeriesTransforms.Operation], _ view: Transform = .identity, sides: String? = "L\\F") -> [UInt32: String] {
+            var dataset = Self.radiograph, transform = view
+            dataset[0x0020_0020] = sides
+            transform.showsImage(movedBy: moves)
+            return Self.written(Self.stored(transform), over: dataset).filter {
+                (Export.displayShutter + Export.collimator + Export.fieldOfViewPlacement).contains($0.key) || $0.key >> 24 == 0x60
+            }
+        }
+        let kept = placed([])
+        #expect(kept[0x0018_1600] != nil && kept[0x0018_1700] != nil && kept.keys.contains { $0 >> 24 == 0x60 })
+        let mirror = Transform(xFlipped: true, yFlipped: false, rotation: 0)
+        for sides in ["L\\F", nil] {
+            #expect(placed([], sides: sides) == kept)
+            for move in [.flipHorizontally, .flipVertically, .rotate(.clockwise90), .rotate(.clockwise180), .rotate(.clockwise270)]
+                as [SeriesTransforms.Operation] {
+                #expect(placed([move], sides: sides).isEmpty, "\(move)")
+            }
+            // Put back by the series, or by the view.
+            #expect(placed([.flipHorizontally, .flipHorizontally], sides: sides) == kept)
+            #expect(placed([.rotate(.clockwise90), .flipHorizontally, .rotate(.clockwise90), .flipHorizontally], sides: sides) == kept)
+            #expect(placed([.flipHorizontally], mirror, sides: sides) == kept)
+            #expect(placed([.flipVertically], mirror, sides: sides).isEmpty)
+        }
+        // The view undoes the series only when its pixels are those of the file: the two moves run on two marked corners.
+        let moves = Self.views.map { Transform(xFlipped: $0.xFlipped, yFlipped: $0.yFlipped, rotation: $0.rotation) }
+        for series in [.flipHorizontally, .flipVertically, .rotate(.clockwise90), .rotate(.clockwise180), .rotate(.clockwise270)]
+            as [SeriesTransforms.Operation] {
+            for view in moves {
+                let corners = [[0, 0], [1, 0]].map { corner in
+                    [Transform(of: series), view].reduce(corner) { at, move in
+                        var (x, y) = (move.mirrored ? 1 - at[0] : at[0], at[1])
+                        for _ in 0..<move.quarterTurns { (x, y) = (1 - y, x) }
+                        return [x, y]
+                    }
+                }
+                var shown = view
+                shown.showsImage(movedBy: [series])
+                #expect(shown.isIdentity == (corners == [[0, 0], [1, 0]]), "\(series) \(view)")
+                #expect(!shown.derived().isIdentity && shown.isUnmoved == view.isUnmoved)
+            }
+        }
+    }
+
+    @Test func quadrupedCaptureUsesFinalCosinesAndKeepsThePhysicalPlane() {
+        var source = Self.source(of: Self.radiograph)
+        source.anatomicalOrientation = .distalForelimb
+        source.anatomicalOrientationType = "QUADRUPED"
+        source.patientOrientation = "LEPA\\DI"
+        var image = Self.stored(Transform(xFlipped: true, yFlipped: false, rotation: 0))
+        image.orientation = Array(repeating: 0, count: 6)
+        #expect(Export.movedPatientOrientation(of: image, source: source) == "RTD\\DI")
+        image.transform = Transform(xFlipped: false, yFlipped: false, rotation: 90)
+        #expect(Export.movedPatientOrientation(of: image, source: source) == "PR\\LEPA")
+        source.patientOrientation = "DIDI\\LE"
+        #expect(Export.movedPatientOrientation(of: image, source: source) == "")
+        image.transform = .reformatted
+        let plane: [Float] = [0.8, -0.6, 0, 0, 0, 1]
+        image.orientation = plane
+        #expect(Export.movedPatientOrientation(of: image, source: source) == "LEPA\\PR")
+        source.anatomicalOrientation = .distalHindlimb
+        #expect(Export.movedPatientOrientation(of: image, source: source) == "LEPL\\PR")
+        source.anatomicalOrientation = .head
+        #expect(Export.movedPatientOrientation(of: image, source: source) == "LEV\\R")
+        source.anatomicalOrientation = .trunk
+        #expect(Export.movedPatientOrientation(of: image, source: source) == "LEV\\CR")
+        #expect(image.orientation == plane)
     }
 
     @Test func aRadiographInPlaceKeepsThem() {
@@ -473,6 +634,418 @@ import IsiXImaging
             #expect(turned.contains(.remove(tag)))
             #expect(!mirrored.contains(.remove(tag)))
             #expect(!inPlace.contains(.remove(tag)))
+        }
+    }
+
+    // MARK: - One image of an enhanced source
+
+    /// The class in the dataset and in the file meta after an export.
+    private static func storage(_ image: Export.Image, modalityAsSource: Bool = true, over source: Export.Source) -> [String?] {
+        var dataset = source.sopClassUID, meta = source.sopClassUID
+        for edit in Export.imageEdits(image, instanceNumber: 1, modalityAsSource: modalityAsSource, source: source) {
+            if case .put(0x0008_0016, let value) = edit { dataset = value }
+            if case .putMeta(0x0002_0002, let value) = edit { meta = value }
+        }
+        return [dataset, meta]
+    }
+
+    @Test func anImageOfAnEnhancedSourceIsOfTheSingleFrameClass() {
+        let root = "1.2.840.10008.5.1.4.1.1."
+        let classes: [(modality: String, source: String, written: String)] = [
+            ("CT", "2.1", "2"), ("CT", "2.2", "2"), ("MR", "4.1", "4"), ("MR", "4.4", "4"), ("PT", "130", "128"), ("PT", "128.1", "128"),
+            // The class of a single-frame source is its own, and so is one of another kind.
+            ("CT", "2", "2"), ("MR", "4", "4"), ("PT", "128", "128"), ("XA", "12.1.1", "12.1.1"), ("NM", "20", "20"),
+        ]
+        var curved = Self.slice(.reformatted)
+        curved.orientation = [0, 0, 0, 0, 0, 0]
+        curved.position = nil
+        var colour = Self.slice(bits: 8)
+        colour.samplesPerPixel = 3
+        for (modality, from, to) in classes {
+            var source = Self.axial
+            source.modality = modality
+            source.sopClassUID = root + from
+            for image in [Self.slice(), Self.slice(.reformatted), curved, Self.slice(bits: 32)] {
+                #expect(Self.storage(image, over: source) == [root + to, root + to], "\(modality) \(from)")
+            }
+            #expect(Self.storage(colour, over: source) == [Export.secondaryCaptureStorage, Export.secondaryCaptureStorage])
+            #expect(Self.storage(Self.slice(), modalityAsSource: false, over: source)
+                    == [Export.secondaryCaptureStorage, Export.secondaryCaptureStorage])
+        }
+        var unknown = Self.axial
+        unknown.sopClassUID = nil
+        #expect(Self.storage(Self.slice(), over: unknown) == [nil, nil])
+    }
+
+    /// Nothing but the class changes in what the viewer reads back: the place,
+    /// the spacing and the values are those written over a single-frame source.
+    @Test func anImageOfAnEnhancedSourceReadsBackAsBefore() throws {
+        var enhanced = Self.slice
+        enhanced[0x0008_0016] = "1.2.840.10008.5.1.4.1.1.2.1"
+        enhanced[0x5200_9229] = "groups"
+        enhanced[0x5200_9230] = "groups"
+        var image = Self.plane([1, 0, 0, 0, 0, -1], .reformatted)
+        image.offset = -1024
+        let written = Self.written(image, over: enhanced)
+        #expect(written == Self.written(image, over: Self.slice))
+        #expect(written[0x0008_0016] == "1.2.840.10008.5.1.4.1.1.2" && written[0x0008_0060] == "CT")
+        let read = try ExportedDataset(written).read()
+        #expect([read.geometry.originX, read.geometry.originY, read.geometry.originZ] == [-100, -80, 40])
+        #expect(read.geometry.pixelSpacingX == 0.25 && read.geometry.pixelSpacingY == 0.25)
+        #expect(read.rescale.slope == 1 && read.rescale.intercept == -1024 && read.rescale.rescaleType == "HU")
+    }
+
+    /// The times of an MR acquisition are in the functional groups of an
+    /// enhanced image and in the dataset of a single-frame one.
+    @Test func anImageOfAnEnhancedMRKeepsTheTimesOfItsFrame() {
+        var source = Self.axial
+        source.modality = "MR"
+        source.sopClassUID = "1.2.840.10008.5.1.4.1.1.4.1"
+        #expect(Export.frameAttributes(of: source).map(\.tag) == [0x0018_0080, 0x0018_1314, 0x0018_0081])
+        source.frameValues = [0x0018_0080: "2500", 0x0018_0081: "92.5"]
+        let edits = Export.imageEdits(Self.slice(), instanceNumber: 1, modalityAsSource: true, source: source)
+        #expect(edits.contains(.put(0x0018_0080, "2500")) && edits.contains(.put(0x0018_0081, "92.5")))
+        #expect(!edits.contains { if case .put(0x0018_1314, _) = $0 { return true }; return false })
+        for other in ["1.2.840.10008.5.1.4.1.1.4", "1.2.840.10008.5.1.4.1.1.2.1", "1.2.840.10008.5.1.4.1.1.130"] {
+            source.sopClassUID = other
+            #expect(Export.frameAttributes(of: source).isEmpty)
+        }
+    }
+
+    // MARK: - Over an ultrasound image
+
+    /// An ultrasound image of 1024 x 768 whose calibration, 0.2 mm a pixel,
+    /// is in its one region: 0.02 cm.
+    private static let ultrasound: [UInt32: String] = [
+        0x0008_0016: "1.2.840.10008.5.1.4.1.1.6.1", 0x0008_0060: "US", 0x0018_6011: "regions",
+        0x0028_0004: "MONOCHROME2", 0x0028_0010: "768", 0x0028_0011: "1024",
+    ]
+    private static let region: [String: [any Sendable]] = [
+        "RegionSpatialFormat": [1], "RegionDataType": [1], "RegionFlags": [0], "RegionLocationMinX0": [0], "RegionLocationMinY0": [0],
+        "RegionLocationMaxX1": [1023], "RegionLocationMaxY1": [767], "PhysicalUnitsXDirection": [3], "PhysicalUnitsYDirection": [3],
+        "ReferencePixelPhysicalValueX": [0.0], "ReferencePixelPhysicalValueY": [0.0], "PhysicalDeltaX": [0.02], "PhysicalDeltaY": [0.02],
+        "DopplerCorrectionAngle": [0.0],
+    ]
+
+    /// The image as the view shows it at `zoom`: a picture in colour, or its
+    /// values in memory.
+    private static func ultrasoundImage(zoom: Float = 1, picture: Bool, _ transform: Transform = .identity) -> Export.Image {
+        let spacing = ViewCaptureRequest.screenSpacing(pixelSpacingX: 0.2, scale: zoom)
+        return Export.Image(width: Int(1024 * zoom), height: Int(768 * zoom), samplesPerPixel: picture ? 3 : 1, bitsPerSample: picture ? 8 : 16,
+                            isSigned: false, offset: 0, slope: 1, windowWidth: -1, windowLevel: -1, spacingX: spacing, spacingY: spacing,
+                            sliceThickness: 0, orientation: [1, 0, 0, 0, 1, 0], position: [0, 0, 0], slicePosition: 0,
+                            transform: transform)
+    }
+
+    @Test func aPictureOfAnUltrasoundImageMeasuresAsTheImage() throws {
+        for zoom: Float in [1.8, 0.5] {
+            let written = Self.written(Self.ultrasoundImage(zoom: zoom, picture: true), over: Self.ultrasound)
+            #expect(written[Export.ultrasoundRegions] == nil)
+            let geometry = try ExportedDataset(written, items: [Export.ultrasoundRegions: Self.region]).read().geometry
+            // A structure of 50 mm takes 250 pixels of the image, and `zoom` times as many of the picture.
+            #expect(abs(geometry.pixelSpacingX * 250 * Double(zoom) - 50) < 0.001 && !geometry.pixelSpacingFromUltrasoundRegions)
+            #expect(geometry.pixelSpacingY == geometry.pixelSpacingX)
+        }
+    }
+
+    @Test func anUltrasoundImageKeepsItsRegionsOnlyInPlace() throws {
+        for picture in [false, true] {
+            let same = Self.written(Self.ultrasoundImage(picture: picture), over: Self.ultrasound)
+            #expect(same[Export.ultrasoundRegions] == "regions")
+            let read = try ExportedDataset(same, items: [Export.ultrasoundRegions: Self.region]).read()
+            #expect(read.geometry.pixelSpacingX == 0.2 && read.ultrasoundRegions?.count == 1)
+            for view in Self.views {
+                let moved = Transform(xFlipped: view.xFlipped, yFlipped: view.yFlipped, rotation: view.rotation)
+                let written = Self.written(Self.ultrasoundImage(picture: picture, moved), over: Self.ultrasound)
+                #expect((written[Export.ultrasoundRegions] != nil) == moved.isIdentity, "\(view)")
+            }
+        }
+    }
+
+    /// The corners of a region, its format and units, its scale and the
+    /// reference pixel of its columns.
+    private static func region(x: ClosedRange<Int32>, y: ClosedRange<Int32>, format: Int32 = 1, units: (Int32, Int32) = (3, 3),
+                               delta: (Double, Double), reference: Int32? = nil) -> UltrasoundRegion {
+        var region = UltrasoundRegion()
+        (region.regionSpatialFormat, region.regionDataType) = (format, 1)
+        (region.regionLocationMinX0, region.regionLocationMaxX1) = (x.lowerBound, x.upperBound)
+        (region.regionLocationMinY0, region.regionLocationMaxY1) = (y.lowerBound, y.upperBound)
+        (region.physicalUnitsXDirection, region.physicalUnitsYDirection) = units
+        (region.physicalDeltaX, region.physicalDeltaY) = delta
+        if let reference { (region.isReferencePixelY0Present, region.referencePixelY0) = (true, reference) }
+        return region
+    }
+    /// Tissue over a Doppler strip, in seconds and cm/s, whose zero is 201 rows down the strip.
+    private static let duplex = [region(x: 0...1023, y: 0...399, delta: (0.02, 0.02)),
+                                 region(x: 0...1023, y: 400...767, format: 3, units: (4, 7), delta: (0.005, -0.5), reference: 201)]
+    /// Two panels, the right one twice as deep.
+    private static let panels = [region(x: 0...511, y: 0...767, delta: (0.02, 0.02)), region(x: 512...1023, y: 0...767, delta: (0.04, 0.04))]
+    private static let panel = [region(x: 0...1023, y: 0...767, delta: (0.02, 0.02))]
+
+    /// A picture of the image, whose last region in centimetres has pixels of
+    /// `spacing` mm, at `zoom`: its first pixel is at `corner` of the image,
+    /// and it is mirrored left to right, or turned a quarter turn clockwise.
+    private static func picture(of regions: [UltrasoundRegion], spacing: Double, zoom: Double = 1, corner: (Double, Double) = (0, 0),
+                                size: (Int, Int) = (1024, 768), mirrored: Bool = false, turned: Bool = false, placed: Bool = true) -> Export.Image {
+        let plane = Export.UltrasoundPlane(origin: [10, -20, 5], row: [1, 0, 0], column: [0, 1, 0], spacingX: spacing, spacingY: spacing,
+                                           regions: regions)
+        let step = spacing / zoom
+        let rows: SIMD3<Double> = turned ? [0, -1, 0] : mirrored ? [-1, 0, 0] : [1, 0, 0], columns: SIMD3<Double> = turned ? [1, 0, 0] : [0, 1, 0]
+        let start = SIMD3(corner.0 - 0.5, corner.1 - 0.5, 0) * spacing
+        let position = plane.origin + start + (rows + columns) * step / 2
+        return Export.Image(width: size.0, height: size.1, samplesPerPixel: 3, bitsPerSample: 8, isSigned: false, offset: 0, slope: 1,
+                            windowWidth: -1, windowLevel: -1, spacingX: Float(step), spacingY: Float(step), sliceThickness: 0,
+                            orientation: [rows, columns].flatMap { [Float($0.x), Float($0.y), Float($0.z)] },
+                            position: [Float(position.x), Float(position.y), Float(position.z)], slicePosition: 0,
+                            transform: Transform.identity.derived(), shownUltrasound: placed ? plane : nil)
+    }
+
+    /// What the viewer reads of the picture written over an ultrasound image of `regions`.
+    private static func read(_ image: Export.Image, over regions: [UltrasoundRegion]) throws -> (attributes: ImageAttributes, regions: [USRegion]) {
+        var source = source(of: ultrasound)
+        source.ultrasoundRegions = regions
+        var dataset = ultrasound.filter { $0.key >> 16 != 0x0028 }
+        for edit in Export.imageEdits(image, instanceNumber: 1, modalityAsSource: true, source: source) {
+            switch edit {
+            case .put(let tag, let value): dataset[tag] = value
+            case .remove(let tag): dataset[tag] = nil
+            case .putMeta: break
+            }
+        }
+        #expect(dataset[Export.ultrasoundRegions] == nil)
+        let items = Export.ultrasoundItems(image, source: source)
+        #expect(items.isEmpty || dataset[0x0028_0030] == nil, "a Pixel Spacing beside regions of other scales")
+        let read = try ExportedDataset(dataset, regions: items).read()
+        return (read, (read.ultrasoundRegions ?? []).map { values in
+            let region = USRegion()
+            region.setValuesForKeys(values.keyedValues)
+            return region
+        })
+    }
+
+    @Test func aPictureOfADuplexKeepsTheUnitsOfItsStrip() throws {
+        // At 1.5 times, from the point (100, 50) of the image.
+        let (_, regions) = try Self.read(Self.picture(of: Self.duplex, spacing: 0.2, zoom: 1.5, corner: (100, 50)), over: Self.duplex)
+        #expect(regions.count == 2)
+        // Row 400 of the image is row (400 - 50) * 1.5 = 525 of the picture.
+        let tissue = try #require(USRegion.region(holding: (10, 10), (385, 10), in: regions))
+        #expect(abs((tissue.pixelSpacing?.x ?? 0) * 375 - 50) < 0.001, "50 mm take 250 pixels, 375 of the picture")
+        #expect(regions[0].regionLocationMaxY1 == 524 && regions[1].regionLocationMinY0 == 525)
+        #expect(USRegion.region(holding: (10, 500), (10, 600), in: regions) == nil)
+        let strip = try #require(USRegion.region(holding: (10, 530), (310, 760), in: regions))
+        #expect(strip.pixelSpacing == nil && strip.physicalUnitsXDirection == 4 && strip.physicalUnitsYDirection == 7)
+        #expect(abs(strip.physicalDeltaX * 300 - 1) < 1e-6, "a second takes 200 pixels")
+        // Row 500.5 of the image, 100.5 rows above the zero of the strip, and row 675.75 of the picture.
+        #expect(abs((strip.physicalPosition(x: 10, y: 675.75).y ?? 0) - 50.25) < 1e-3)
+    }
+
+    @Test func eachPanelOfAPictureMeasuresInItsOwnScale() throws {
+        for mirrored in [false, true] {
+            let corner = mirrored ? (1024.0, 0.0) : (0.0, 0.0)
+            let image = Self.picture(of: Self.panels, spacing: 0.4, zoom: 0.5, corner: corner, size: (512, 384), mirrored: mirrored)
+            let (_, regions) = try Self.read(image, over: Self.panels)
+            #expect(regions.map(\.regionLocationMinX0) == (mirrored ? [256, 0] : [0, 256]))
+            #expect(regions.map(\.regionLocationMaxX1) == (mirrored ? [511, 255] : [255, 511]))
+            #expect(regions.map { ($0.pixelSpacing?.x ?? 0) * 125 }.elementsEqual([50, 100]) { abs($0 - $1) < 0.001 })
+        }
+        // Turned, the panels lie one over the other: the first column of the image is the first row.
+        let turned = Self.picture(of: Self.panels, spacing: 0.4, corner: (0, 768), size: (768, 1024), turned: true)
+        let regions = try Self.read(turned, over: Self.panels).regions
+        #expect(regions.map(\.regionLocationMinY0) == [0, 512] && regions.map(\.regionLocationMaxX1) == [767, 767])
+        // The left panel alone has the scale of the left panel, and not that of the image.
+        let left = try Self.read(Self.picture(of: Self.panels, spacing: 0.4, zoom: 2, size: (1000, 700)), over: Self.panels).regions
+        #expect(left.count == 1 && abs((left[0].pixelSpacing?.x ?? 0) - 0.1) < 1e-6)
+        // The right one alone has that of the image, which is enough.
+        let right = try Self.read(Self.picture(of: Self.panels, spacing: 0.4, zoom: 2, corner: (512, 0), size: (1000, 700)), over: Self.panels)
+        #expect(right.regions.isEmpty && abs(right.attributes.geometry.pixelSpacingX - 0.2) < 1e-6)
+    }
+
+    @Test func aPictureOfUnknownPlaceHasNoScaleWhenTheRegionsHaveSeveral() throws {
+        for regions in [Self.duplex, Self.panels] {
+            let (read, written) = try Self.read(Self.picture(of: regions, spacing: 0.2, zoom: 1.5, placed: false), over: regions)
+            #expect(written.isEmpty && read.geometry.pixelSpacingX == 0)
+        }
+        // Turned by another angle, no region is a rectangle.
+        var oblique = Self.picture(of: Self.duplex, spacing: 0.2)
+        oblique.orientation = [0.8, 0.6, 0, -0.6, 0.8, 0]
+        #expect(try Self.read(oblique, over: Self.duplex).attributes.geometry.pixelSpacingX == 0)
+    }
+
+    @Test func anUltrasoundOfOneScaleIsWrittenWithItsPixelSpacing() throws {
+        // A colour Doppler box has the scale of the tissue it lies on, and a colour bar has none.
+        let box = [Self.panel[0], Self.region(x: 300...600, y: 200...500, delta: (0.02, -0.02)),
+                   Self.region(x: 1000...1020, y: 0...300, format: 0, units: (0, 0), delta: (0, 0))]
+        for regions in [Self.panel, box] {
+            for placed in [true, false] {
+                let (read, written) = try Self.read(Self.picture(of: regions, spacing: 0.2, zoom: 1.8, placed: placed), over: regions)
+                #expect(written.isEmpty && abs(read.geometry.pixelSpacingX * 450 - 50) < 0.001)
+            }
+        }
+    }
+
+    /// An image in place over a source whose regions are `stored`, as the
+    /// viewer reads it back: the regions of the source with the edits of the export.
+    private static func readInPlace(_ image: Export.Image, over stored: [UltrasoundRegion]) throws -> (attributes: ImageAttributes, regions: [USRegion]) {
+        var source = source(of: ultrasound)
+        source.ultrasoundRegions = stored
+        var dataset = ultrasound.filter { $0.key >> 16 != 0x0028 }
+        for edit in Export.imageEdits(image, instanceNumber: 1, modalityAsSource: true, source: source) {
+            switch edit {
+            case .put(let tag, let value): dataset[tag] = value
+            case .remove(let tag): dataset[tag] = nil
+            case .putMeta: break
+            }
+        }
+        #expect(dataset[Export.ultrasoundRegions] != nil && Export.ultrasoundItems(image, source: source).isEmpty, "the regions of the source went")
+        var written = stored
+        for (index, scale) in Export.ultrasoundScaleEdits(image, source: source).enumerated() {
+            for (tag, value) in scale {
+                let number = try #require(Double(value))
+                switch tag {
+                case 0x0018_602c: written[index].physicalDeltaX = number
+                case 0x0018_602e: written[index].physicalDeltaY = number
+                default: Issue.record("another attribute of the region changed")
+                }
+            }
+        }
+        let items = written.map { region -> [(tag: UInt32, value: String)] in
+            [(0x0018_6012, "\(region.regionSpatialFormat)"), (0x0018_6018, "\(region.regionLocationMinX0)"), (0x0018_601A, "\(region.regionLocationMinY0)"),
+             (0x0018_601C, "\(region.regionLocationMaxX1)"), (0x0018_601E, "\(region.regionLocationMaxY1)"),
+             (0x0018_6024, "\(region.physicalUnitsXDirection)"), (0x0018_6026, "\(region.physicalUnitsYDirection)"),
+             (0x0018_602C, "\(region.physicalDeltaX)"), (0x0018_602E, "\(region.physicalDeltaY)")]
+        }
+        let read = try ExportedDataset(dataset, regions: items).read()
+        return (read, (read.ultrasoundRegions ?? []).map { values in
+            let region = USRegion()
+            region.setValuesForKeys(values.keyedValues)
+            return region
+        })
+    }
+
+    /// `stored` as the ruler leaves them: the regions in centimetres, `factor` times as large.
+    private static func calibrated(_ stored: [UltrasoundRegion], by factor: Double) -> [UltrasoundRegion] {
+        stored.map { region in
+            var region = region
+            if region.pixelSpacing != nil { (region.physicalDeltaX, region.physicalDeltaY) = (region.physicalDeltaX * factor, region.physicalDeltaY * factor) }
+            return region
+        }
+    }
+
+    @Test func anImageInPlaceKeepsTheScaleTheUserGaveIt() throws {
+        // The image in memory in 16 bits, and the picture of the screen at the size of the image. Its place does not count.
+        for (samples, bits, placed) in [(1, 16, true), (3, 8, true), (1, 16, false)] {
+            for (stored, spacing) in [(Self.panel, 0.4), (Self.duplex, 0.4), (Self.panels, 0.8)] {
+                var image = Self.picture(of: Self.calibrated(stored, by: 2), spacing: spacing)
+                (image.samplesPerPixel, image.bitsPerSample, image.transform) = (samples, bits, .identity)
+                if !placed { image.position = nil }
+                // 250 pixels of the first region, 50 mm in the file, are the 100 mm the user said.
+                let (attributes, regions) = try Self.readInPlace(image, over: stored)
+                #expect(regions.count == stored.count)
+                let tissue = try #require(USRegion.region(holding: (10, 10), (260, 10), in: regions))
+                #expect(abs((tissue.pixelSpacing?.x ?? 0) * 250 - 100) < 1e-6 && abs((tissue.pixelSpacing?.y ?? 0) * 250 - 100) < 1e-6)
+                if stored.count == 1 { #expect(abs(attributes.geometry.pixelSpacingX - 0.4) < 1e-6) }
+                if stored == Self.duplex { #expect(regions[1].physicalDeltaX == 0.005 && regions[1].physicalDeltaY == -0.5) }
+                if stored == Self.panels { #expect(abs((regions[1].pixelSpacing?.x ?? 0) * 125 - 100) < 1e-6) }
+            }
+        }
+        // Mirrored in its series, the image gives its regions without a place. Mirrored back by the view, it keeps those of the
+        // source with the scale the user gave them; otherwise it has none, and no scale when they have several.
+        for stored in [Self.panel, Self.duplex] {
+            var image = Self.picture(of: Self.calibrated(stored, by: 2), spacing: 0.4)
+            image.shownUltrasound?.spacingX = 0
+            image.shownUltrasound?.spacingY = 0
+            image.transform = Transform(xFlipped: true, yFlipped: false, rotation: 0)
+            image.transform.showsImage(movedBy: [.flipHorizontally])
+            let (_, regions) = try Self.readInPlace(image, over: stored)
+            #expect(regions.count == stored.count && abs((regions.first?.pixelSpacing?.x ?? 0) * 250 - 100) < 1e-6)
+            image.transform = .identity
+            image.transform.showsImage(movedBy: [.flipHorizontally])
+            let (moved, written) = try Self.read(image, over: stored)
+            #expect(written.isEmpty && abs(moved.geometry.pixelSpacingX - (stored.count == 1 ? 0.4 : 0)) < 1e-6)
+        }
+        // Not calibrated again, or with the regions of another image, nothing of the source's changes.
+        for stored in [Self.panel, Self.duplex, Self.panels] {
+            var source = Self.source(of: Self.ultrasound)
+            source.ultrasoundRegions = stored
+            for shown in [stored, Array(Self.calibrated(stored, by: 2).dropLast())] {
+                var image = Self.picture(of: shown, spacing: 0.2)
+                image.transform = .identity
+                #expect(Export.ultrasoundScaleEdits(image, source: source).isEmpty)
+            }
+        }
+        // A capture at another zoom has none of the source's regions to edit, and the scale the user gave.
+        var source = Self.source(of: Self.ultrasound)
+        source.ultrasoundRegions = Self.panel
+        let zoomed = Self.picture(of: Self.calibrated(Self.panel, by: 2), spacing: 0.4, zoom: 2)
+        #expect(Export.ultrasoundScaleEdits(zoomed, source: source).isEmpty)
+        let (capture, written) = try Self.read(zoomed, over: Self.panel)
+        #expect(written.isEmpty && abs(capture.geometry.pixelSpacingX * 500 - 100) < 1e-4)
+        let (_, strip) = try Self.read(Self.picture(of: Self.calibrated(Self.duplex, by: 2), spacing: 0.4, zoom: 1.5), over: Self.duplex)
+        #expect(strip.count == 2 && abs((strip.first?.pixelSpacing?.x ?? 0) * 375 - 100) < 1e-4)
+    }
+
+    @Test func theScaleOfARegionIsReadOfItsText() {
+        let duplex = Self.duplex.map { region in
+            let text = [0x0018_6012: "\(region.regionSpatialFormat)", 0x0018_6024: "\(region.physicalUnitsXDirection)",
+                        0x0018_6026: "\(region.physicalUnitsYDirection) ", 0x0018_602C: "\(region.physicalDeltaX)",
+                        0x0018_602E: "\(region.physicalDeltaY)"] as [UInt32: String]
+            return Export.ultrasoundScale { text[$0] }
+        }
+        #expect(duplex.map { $0.pixelSpacing?.x } == [0.2, nil] && duplex.allSatisfy(\.measures))
+        #expect(!Export.ultrasoundScale { _ in nil }.measures)
+    }
+
+    // MARK: - Over a nuclear medicine reconstruction
+
+    /// A SPECT reconstruction, whose detector places its first frame.
+    private static let tomography: [UInt32: String] = [
+        0x0008_0016: "1.2.840.10008.5.1.4.1.1.20", 0x0008_0060: "NM",
+        0x0028_0004: "MONOCHROME2", 0x0028_0008: "3", 0x0028_0010: "64", 0x0028_0011: "64",
+        0x0054_0010: "1\\1\\1", 0x0054_0020: "1\\1\\1", 0x0054_0022: "detector", 0x0054_0030: "1", 0x0054_0050: "1",
+        0x0054_0060: "1", 0x0054_0070: "1", 0x0054_0080: "1\\2\\3", 0x0054_0090: "1", 0x0054_0100: "1",
+        0x0054_0081: "3", 0x0054_0400: "ID",
+    ]
+    private static let detector: [String: [any Sendable]] = ["ImagePositionPatient": ["-200", "-200", "100"],
+                                                    "ImageOrientationPatient": ["1", "0", "0", "0", "1", "0"]]
+
+    @Test func planesOfANuclearReconstructionReadBackWhereTheyLie() throws {
+        let coronal: [Float] = [1, 0, 0, 0, 0, -1], axial: [Float] = [1, 0, 0, 0, 1, 0]
+        // Three coronal planes cut through the volume, and its own three axial slices.
+        let planes: [([Float], [[Float]], Transform)] = [
+            (coronal, [-50, 0, 50].map { [-200, $0, 100] }, .reformatted),
+            (axial, [100, 104.5, 109].map { [-200, -200, $0] }, .identity),
+        ]
+        for (orientation, positions, transform) in planes {
+            for colour in [false, true] {
+                for position in positions {
+                    var image = Self.slice(transform, bits: colour ? 8 : 16)
+                    image.samplesPerPixel = colour ? 3 : 1
+                    image.offset = 0
+                    image.orientation = orientation
+                    image.position = position
+                    let written = Self.written(image, over: Self.tomography)
+                    #expect(Export.nuclearFrames.allSatisfy { written[$0] == nil })
+                    // The rest of its group stays.
+                    #expect(written[0x0054_0400] == "ID" && written[0x0008_0060] == (colour ? "SC" : "NM"))
+                    let geometry = try ExportedDataset(written, items: [0x0054_0022: Self.detector]).read().geometry
+                    #expect([geometry.originX, geometry.originY, geometry.originZ] == position.map(Double.init), "\(orientation)")
+                    #expect(geometry.orientation[0..<6].map { Float($0) } == orientation)
+                }
+            }
+        }
+    }
+
+    /// No CT or PET image has them: its dataset is written as it was.
+    @Test func whatPlacesNuclearFramesIsNotOfAPETOrACT() {
+        let edits = Export.imageEdits(Self.slice(), instanceNumber: 1, modalityAsSource: true, source: Self.axial)
+        #expect(Export.nuclearFrames.count == 10 && Export.nuclearFrames.allSatisfy { edits.contains(.remove($0)) })
+        var pet = Self.slice
+        pet[0x0008_0016] = "1.2.840.10008.5.1.4.1.1.128"
+        pet[0x0008_0060] = "PT"
+        for tag: UInt32 in [0x0054_0016, 0x0054_0081, 0x0054_1000, 0x0054_1001, 0x0054_1102, 0x0054_1300, 0x0054_1321] { pet[tag] = "PET" }
+        for dataset in [pet, Self.slice] {
+            let written = Self.written(Self.plane([1, 0, 0, 0, 1, 0]), over: dataset)
+            #expect(dataset.filter { $0.key >> 16 == 0x0054 } == written.filter { $0.key >> 16 == 0x0054 })
         }
     }
 }

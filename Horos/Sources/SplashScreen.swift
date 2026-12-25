@@ -57,6 +57,32 @@ public final class SplashScreen: NSWindowController, NSWindowDelegate {
 
     /// The navigation delegate of the three web views, which hold it weakly.
     private var pageNavigation: SplashPageNavigation?
+    private var backButtonObservations: [NSKeyValueObservation] = []
+
+    /// Keep navigation outside the document so plain text licenses work too.
+    private func installBackButton(in webView: WKWebView) {
+        guard let container = webView.superview else { return }
+        let button = NSButton(title: NSLocalizedString("Back", comment: "Return to the previous About page"),
+                              target: webView, action: #selector(WKWebView.goBack(_:)))
+        button.image = NSImage(systemSymbolName: "chevron.backward", accessibilityDescription: nil)
+        button.imagePosition = .imageLeading
+        button.sizeToFit()
+        button.autoresizingMask = [.minYMargin, .maxXMargin]
+        button.isHidden = true
+        container.addSubview(button)
+        webView.allowsBackForwardNavigationGestures = true
+        backButtonObservations.append(webView.observe(\.canGoBack, options: [.initial, .new]) { [weak button] view, _ in
+            MainActor.assumeIsolated {
+                guard let button, button.isHidden == view.canGoBack else { return }
+                let height = button.frame.height + 8
+                var frame = view.frame
+                frame.size.height += view.canGoBack ? -height : height
+                view.frame = frame
+                button.setFrameOrigin(NSPoint(x: 10, y: frame.maxY + 4))
+                button.isHidden = !view.canGoBack
+            }
+        })
+    }
 
     /// Waits for the bundled release notes page when the release's notes arrive first.
     private var releaseNotesLoading: NSKeyValueObservation?
@@ -76,6 +102,7 @@ public final class SplashScreen: NSWindowController, NSWindowDelegate {
             pageNavigation = SplashPageNavigation(pagesDirectory: pagesDirectory)
         }
         webView.navigationDelegate = pageNavigation
+        installBackButton(in: webView)
         webView.loadFileURL(pageURL, allowingReadAccessTo: pagesDirectory)
     }
 

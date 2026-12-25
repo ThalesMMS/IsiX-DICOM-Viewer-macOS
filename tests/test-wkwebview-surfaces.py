@@ -10,8 +10,13 @@ other WebView, is gone. This checks:
 1. No xib of the checkout declares a WebKit1 WebView or needs WebKit1's
    Interface Builder plugin, and iChatHelper.xib is gone from disk and from
    the project.
-2. Splash.xib, in every localization, connects each web view outlet to a
-   WKWebView.
+2. No xib holds a web view of Interface Builder's library: compiling one
+   archives the views WebKit puts inside it on the Mac that builds, among them
+   a private class macOS 15 does not have, and there the nib raised and the
+   About window never opened. Splash.xib, in every localization, connects each
+   web view outlet to a custom view of class WKWebView, which the application
+   makes with the WebKit it runs on, and the compiled nib names no other class
+   of WebKit.
 3. The two controllers name no WebKit1 type.
 4. The About pages' navigation delegate, compiled over WebKit and NSWorkspace
    doubles, lets the bundled pages and the files beside them load, opens a
@@ -23,6 +28,7 @@ other WebView, is gone. This checks:
 
     python3 tests/test-wkwebview-surfaces.py
 """
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import subprocess
@@ -63,6 +69,11 @@ else:
 
 # ---------------------------------------------------------------- 2
 
+archived = [str(xib.relative_to(root)) for xib in xibs
+            if re.search(r'<wkWebView\b|com\.apple\.WebKit2IBPlugin"', xib.read_text(encoding='utf-8', errors='replace'))]
+if archived:
+    fail('xibs archive a web view with the private views of the WebKit that builds it: ' + ', '.join(archived))
+
 outlets = {'Splash.xib': ['aboutWebView', 'partnersWebView', 'releaseNotesWebView']}
 for name, properties in outlets.items():
     copies = sorted(root.glob('Horos/Resources/*.lproj/' + name))
@@ -74,10 +85,27 @@ for name, properties in outlets.items():
             outlet = re.search(r'<outlet property="%s" destination="([^"]+)"' % prop, text)
             if not outlet:
                 fail(f'{xib.relative_to(root)} does not connect {prop}')
-            elif not re.search(r'<wkWebView\b[^>]*\bid="%s"' % re.escape(outlet.group(1)), text):
+            elif not re.search(r'<customView\b(?=[^>]*\bid="%s")(?=[^>]*\bcustomClass="WKWebView")' % re.escape(outlet.group(1)), text):
                 fail(f'{xib.relative_to(root)} connects {prop} to something that is not a WKWebView')
+
+
+def webkit_classes(xib, folder):
+    """The WebKit classes the compiled nib names, or what ibtool said."""
+    nib = folder / (xib.parent.name + '.nib')
+    built = subprocess.run(['xcrun', 'ibtool', '--compile', str(nib), '--minimum-deployment-target', '15.0', str(xib)],
+                           capture_output=True, text=True, timeout=120)
+    if built.returncode != 0:
+        return built.stdout + built.stderr
+    return sorted({name.decode() for name in re.findall(rb'WK[A-Z]\w+', nib.read_bytes())})
+
+
+with tempfile.TemporaryDirectory(prefix='horos-splash-nibs-') as temporary, ThreadPoolExecutor(4) as pool:
+    copies = sorted(root.glob('Horos/Resources/*.lproj/Splash.xib'))
+    for xib, classes in zip(copies, pool.map(lambda xib: webkit_classes(xib, Path(temporary)), copies)):
+        if classes != ['WKWebView']:
+            fail(f'{xib.relative_to(root)} compiles to a nib that needs other classes of WebKit: {classes}')
 if failures == 0:
-    print('PASS: every localization of Splash.xib connects its web views to WKWebViews')
+    print(f'PASS: the {len(copies)} localizations of Splash.xib connect their web views to WKWebViews made when the nib loads')
 
 # ---------------------------------------------------------------- 3
 

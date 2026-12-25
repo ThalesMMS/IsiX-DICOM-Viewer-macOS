@@ -103,7 +103,7 @@ for (name, file) in files {
     let dimensions = (file["dimensions"] as! [[Any]]).map {
         FluoViewSeries.Dimension(name: $0[0] as! String, size: $0[1] as! Int)
     }
-    let counts = FluoViewSeries.counts(dimensions)
+    let counts = FluoViewSeries.counts(dimensions, pages: file["pages"] as! Int)
     answers[name] = ["series": counts.series, "frames": counts.frames,
                      "descriptions": (0..<max(0, counts.series)).map { FluoViewSeries.description(ofSeries: $0, dimensions) }]
 }

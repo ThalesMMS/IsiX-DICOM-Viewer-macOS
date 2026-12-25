@@ -25,6 +25,8 @@ scheduling needs no run loop on the thread that asks.
 - the timer reaches every local database and follows the preference;
 - the Dock shows the count of the database the browser works with, on the main
   thread, through the graph;
+- in protected mode the timer does not start and what an earlier run copied is
+  not read; an import asked for still runs;
 - quitting cancels a pass that is running and waits for it, through the gate.
 
 A revision from before DatabaseIngest compiles the methods it had in an
@@ -219,10 +221,24 @@ nonisolated(unsafe) var lastNotice: String?
 nonisolated(unsafe) var throwNotification = false
 
 enum Probe {
-    private static let lock = NSLock()
+    private static let lock = NSCondition()
     nonisolated(unsafe) private static var counts: [String: Int] = [:]
-    static func add(_ name: String) { lock.withLock { counts[name, default: 0] += 1 } }
+    static func add(_ name: String) {
+        lock.withLock {
+            counts[name, default: 0] += 1
+            lock.broadcast()
+        }
+    }
     static func count(_ name: String) -> Int { lock.withLock { counts[name, default: 0] } }
+    static func waitFor(_ name: String, count: Int) -> Bool {
+        let deadline = Date(timeIntervalSinceNow: 5)
+        return lock.withLock {
+            while counts[name, default: 0] < count {
+                if !lock.wait(until: deadline) { return false }
+            }
+            return true
+        }
+    }
 }
 
 enum DicomDatabaseObjC {
@@ -249,6 +265,11 @@ final class ThreadsManager: NSObject {
 
 final class DockProbe {
     nonisolated(unsafe) static var badgeLabel: String?
+}
+
+struct DICOMTriageFile {
+    let path: String
+    var parsed: DICOMTriageMetadata? { nil }
 }
 
 struct DICOMTriageMetadata {
@@ -282,6 +303,11 @@ struct DICOMTriageMetadata {
     }
 }
 
+extension UserDefaults { static func dateTimeFormatter() -> DateFormatter! { DateFormatter() } }
+enum ProtectedMode {
+    nonisolated(unsafe) static var isActive = false
+    static func skip(_ service: StaticString) { print("skipped: \(service)") }
+}
 final class ProcessGraph: Sendable {
     static let process = ProcessGraph()
     let ingestScheduler = IngestScheduler()
@@ -335,7 +361,11 @@ class DicomDatabase: NSObject, @unchecked Sendable {
         self.incoming = incoming
     }
 
-    var sqlFilePath: String { main?.sqlFilePath ?? name }
+    var sqlFilePath: String {
+        if let main { return main.sqlFilePath }
+        Probe.add("identifier \(name)")
+        return name
+    }
     func isMainDatabase() -> Bool { main == nil }
     func isLocal() -> Bool { true }
     func isFileSystemFreeSizeLimitReached() -> Bool { full }
@@ -423,7 +453,8 @@ func idle(_ database: DicomDatabase) {
     check(quiet >= 10, "the pass over \(database.sqlFilePath) did not end")
 }
 
-func passes(_ database: DicomDatabase) -> Int { Probe.count("pass \(database.sqlFilePath)") }
+// Polling must not itself count as the scheduler reading an identifier.
+func passes(_ database: DicomDatabase) -> Int { Probe.count("pass \(database.name)") }
 
 let folder = CommandLine.arguments[1]
 let ingest = ProcessGraph.process.databaseIngest
@@ -471,6 +502,12 @@ db.initiateImportFilesFromIncomingDirUnlessAlreadyImporting()
 spin(seconds: 0.2)
 check(passes(db) == before, "viewer loading still postpones scheduling")
 loading = false
+// Let the postponed pass finish before testing a separate request.
+if RETRIES_VIEWER_PASS {
+    eventually("the pass resumes after the viewer loads") { passes(db) == before + 1 }
+    idle(db)
+    before = passes(db)
+}
 Thread.detachNewThread { db.initiateImportFilesFromIncomingDirUnlessAlreadyImporting() }
 eventually("a request from another thread") { passes(db) == before + 1 }
 idle(db)
@@ -548,8 +585,16 @@ db.imports = { worker in
     check(!Thread.isMainThread, "the pass runs on the main thread")
     check(RunLoop.current.currentMode == nil, "the thread of a pass runs a run loop")
     if requested.take() {
+        // The adapter queues both requests on the main run loop, where each
+        // names its database to end a wait for the viewers. Keep this
+        // worker inside the pass until the scheduler actor has read the
+        // database identifier for each one. A later request could legitimately
+        // start a separate pass.
+        let key = "identifier \(worker.name)"
+        let arrivals = Probe.count(key) + 4
         ProcessGraph.process.databaseIngest.requestImport(of: worker)
         ProcessGraph.process.databaseIngest.requestImport(of: worker)
+        check(Probe.waitFor(key, count: arrivals), "the scheduler did not receive both requests during a pass")
     }
     return 7
 }
@@ -597,6 +642,19 @@ let stopped = passes(db)
 spin(seconds: 1.5)
 check(passes(db) == stopped, "the timer went on with the interval at zero")
 
+// In protected mode the timer does not start: a file that ends the application
+// while it is scanned waits in the folder. What the user asks for still runs.
+ProtectedMode.isActive = true
+UserDefaults.standard.set(1, forKey: "LISTENERCHECKINTERVAL")
+ingest.syncTimerWithPreferences()
+spin(seconds: 2.5)
+check(passes(db) == stopped, "the timer runs in protected mode")
+ingest.requestImport(of: db)
+eventually("an import asked for in protected mode") { passes(db) == stopped + 1 }
+idle(db)
+ProtectedMode.isActive = false
+UserDefaults.standard.set(0, forKey: "LISTENERCHECKINTERVAL")
+
 // Indexing now passes the preset's six options, on the caller's thread, and
 // reads the preference then. What a cancelled pass left comes back.
 let current = Thread.current.description
@@ -614,6 +672,9 @@ _ = ingest.indexReturningIDs(["a.dcm"], preset: .sourceCopy, in: db)
 check(db.indexed["dicomOnly"] as? Bool == false, "the preference was kept from an earlier read")
 _ = ingest.indexReturningIDs(["a.dcm"], preset: .mediaScan, in: db)
 check(db.indexed["post"] as? Bool == false && db.indexed["imported"] as? Bool == true, "the media preset did not reach the indexer")
+// The entries of a DICOMDIR come back to the scan, and no rule is offered them.
+check(ingest.index(described: ["entry"], preset: .mediaDicomdir, in: db)?.count == 1 && db.indexed["routed"] as? Bool == false,
+      "the images a DICOMDIR names are routed before the medium is copied: \(db.indexed)")
 check(ingest.index(["a.dcm", "b.dcm"], preset: .generated) == 1, "the port does not say how many images were added")
 check(db.indexed["generated"] as? Bool == true, "the port did not pass the preset")
 
@@ -666,6 +727,11 @@ try! PropertyListSerialization.data(fromPropertyList: leftBatch, format: .binary
 let own = journal.record([copies[2]], preset: "dragAndDropDICOM")!
 db.files = false
 db.givenFiles = []
+ProtectedMode.isActive = true
+db.initiateImportFilesFromIncomingDirUnlessAlreadyImporting()
+idle(db)
+check(db.givenFiles.isEmpty && FileManager.default.fileExists(atPath: left), "the copies an earlier run left were read in protected mode, or forgotten")
+ProtectedMode.isActive = false
 db.initiateImportFilesFromIncomingDirUnlessAlreadyImporting()
 idle(db)
 check(db.givenFiles == [[copies[1], copies[2]]], "the copies an earlier run left were not indexed, or not only those the index lacks: \(db.givenFiles)")
@@ -675,6 +741,27 @@ check(FileManager.default.fileExists(atPath: own.path), "a batch an import of th
 db.initiateImportFilesFromIncomingDirUnlessAlreadyImporting()
 idle(db)
 check(db.givenFiles.count == 1, "the copies left were indexed twice")
+// The files of the incoming folder a run moved and did not index, as the scan
+// writes them down: with the options of that folder.
+db.givenFiles = []
+let scanned = journal.folder + "/scanned.copied"
+let scannedBatch = Data("incoming\n10000/1.dcm\n10000/2.dcm\n10000/3.dcm\n".utf8)
+try! scannedBatch.write(to: URL(fileURLWithPath: scanned))
+db.initiateImportFilesFromIncomingDirUnlessAlreadyImporting()
+idle(db)
+check(db.givenFiles == [[copies[1], copies[2]]] && !FileManager.default.fileExists(atPath: scanned), "what a run moved from the incoming folder was not indexed: \(db.givenFiles)")
+check(db.givenOptions == ["dicomOnly": false, "reread": false, "imported": false], "it was not indexed with the options of the incoming folder: \(db.givenOptions)")
+// Indexing it again ended the process: not tried once more, and the user is told, once a launch.
+db.givenFiles = []
+let fatal = journal.folder + "/fatal.copied"
+try! scannedBatch.write(to: URL(fileURLWithPath: fatal))
+journal.beginAttempt(journal.entriesLeftByEarlierRuns()[0])
+for _ in 1...2 {
+    db.initiateImportFilesFromIncomingDirUnlessAlreadyImporting()
+    idle(db)
+}
+check(db.givenFiles.isEmpty && FileManager.default.fileExists(atPath: fatal), "a batch whose indexing ended the process was tried again, or forgotten: \(db.givenFiles)")
+check(HorosAlertPanel.messages.count == 1 && HorosAlertPanel.messages[0].contains("2") && HorosAlertPanel.messages[0].contains("Find Unindexed Files"), "the user was not told once: \(HorosAlertPanel.messages)")
 // Quitting cancels the indexing part way: the batch stays for the next launch.
 try! PropertyListSerialization.data(fromPropertyList: leftBatch, format: .binary, options: 0).write(to: URL(fileURLWithPath: left))
 let cancelled = Thread {
@@ -685,6 +772,7 @@ cancelled.start()
 eventually("a cancelled indexing of the copies left ends") { cancelled.isFinished }
 check(FileManager.default.fileExists(atPath: left), "a batch whose indexing was cancelled was struck out")
 try! FileManager.default.removeItem(atPath: left)
+for name in ["fatal.copied", "fatal.copied.tried"] { try! FileManager.default.removeItem(atPath: journal.folder + "/" + name) }
 journal.clear(own)
 check(!FileManager.default.fileExists(atPath: journal.folder), "the folder of the batches outlives the last of them")
 db.base = nil
@@ -709,9 +797,10 @@ eventually("a pass inside the gate") {
     entered = entered || inside.wait(timeout: .now()) == .success
     return entered
 }
-ingest.stop()
+IncomingImportGate.shared.stop()
 let waited = Date()
 check(IncomingImportGate.shared.waitUntilIdle(before: Date(timeIntervalSinceNow: 5)), "the cancelled pass was still inside after 5 s")
+ingest.stopScheduler()
 check(Date().timeIntervalSince(waited) < 1, "waiting for a cancelled pass took too long")
 let refused = passes(db)
 db.initiateImportFilesFromIncomingDirUnlessAlreadyImporting()
@@ -722,6 +811,10 @@ print("PASS: queued bytes, retries, warning episodes and browser transitions; vi
 
 ingest_source=read('Horos/Sources/DatabaseIngest.swift')
 if ingest_source is not None:
+    ACTOR_DRIVER = ACTOR_DRIVER.replace('RETRIES_VIEWER_PASS', str('passesYieldedToViewers' in ingest_source).lower())
+    # Earlier adapters stopped the gate and scheduler in one call.
+    if 'func stopScheduler()' not in ingest_source:
+        ACTOR_DRIVER = ACTOR_DRIVER.replace('IncomingImportGate.shared.stop()', 'ingest.stop()').replace('ingest.stopScheduler()', '')
     # The warning is ImportFeedback's since it left DicomDatabase+ImportAlerts.swift.
     alerts=read('Horos/Sources/ImportFeedback.swift') or read('Horos/Sources/DicomDatabase+ImportAlerts.swift')
     instance=read('Horos/Sources/DicomDatabase+Instance.swift')
@@ -736,13 +829,19 @@ if ingest_source is not None:
         standins=(standins.replace('    var incomingImportSpaceWarningShown = false\n','')
                   .replace('    @objc func outlineViewRefresh() {}','    @objc func outlineViewRefresh() { refreshes += 1 }')
                   +'\nenum HorosAlertPanel {\n    static func run(title: String?, message: String, defaultButton: String?, alternateButton: String?,'
-                  ' otherButton: String?) -> Int { 0 }\n}\n\n'+feedback
+                  ' otherButton: String?) -> Int { messages.append(message); return 0 }\n    nonisolated(unsafe) static var messages: [String] = []\n}\n\n'+feedback
                   +'\nstruct DicomFileIndexer {\n    let database: DicomDatabase\n'
+                  '    var rebuilding = false, sourceCopyBatch = false, appliesRoutingRules: Bool?\n    var importRefusals: ImportRefusals?\n'
                   '    init(database: DicomDatabase, processGraph: ProcessGraph) { self.database = database }\n'
                   '    func addFiles(atPaths paths: NSArray?, postNotifications: Bool, dicomOnly: Bool, rereadExistingItems: Bool, generatedByOsiriX: Bool,\n'
                   '                  importedFiles: Bool, returnArray: Bool, unindexedPaths: NSMutableArray?) -> NSArray? {\n'
                   '        database.addFiles(atPaths: paths, postNotifications: postNotifications, dicomOnly: dicomOnly, rereadExistingItems: rereadExistingItems,\n'
                   '                          generatedByOsiriX: generatedByOsiriX, importedFiles: importedFiles, returnArray: returnArray, unindexedPaths: unindexedPaths)\n'
+                  '    }\n'
+                  '    func addDescribedFiles(_ files: [Any]?, postNotifications: Bool, rereadExistingItems: Bool, generatedByOsiriX: Bool,\n'
+                  '                           importedFiles: Bool, returnArray: Bool) -> [Any]? {\n'
+                  '        database.indexed = ["routed": appliesRoutingRules as Any]\n'
+                  '        return files\n'
                   '    }\n}\n')
     else:
         methods=(member(alerts,'    private final var mainDicomDatabase: DicomDatabase? {')
@@ -756,6 +855,7 @@ if ingest_source is not None:
         (p/'adapter.swift').write_text(ingest_source.replace('NSApp.dockTile.badgeLabel','DockProbe.badgeLabel'))
         (p/'activity.swift').write_text(read('Horos/Sources/ActivityThread.swift'))
         (p/'gate.swift').write_text(read('Horos/Sources/IncomingImportGate.swift'))
+        (p/'refusals.swift').write_text(read('Horos/Sources/ImportRefusals.swift'))
         (p/'callbacks.swift').write_text(read('Horos/Sources/MainActorCallbacks.swift'))
         (p/'standins.swift').write_text('import IsiXContracts\nimport IsiXDatabase\nimport IsiXPreferences\n'+standins.replace('HELPERS',helpers).replace('ALERTS',methods))
         (p/'main.swift').write_text(ACTOR_DRIVER.replace('SWIFT_DEFAULTS',harness_defaults.SWIFT))
@@ -765,7 +865,7 @@ if ingest_source is not None:
         built=subprocess.run(['xcrun','swiftc','-swift-version','6','-module-name','Probe','-import-objc-header',str(p/'Bridge.h'),
                               '-I',str(root/'Horos/Sources'),'-module-cache-path',str(p/'cache'),
                               *isix_modules.module_flags('IsiXDatabase',p/'internal'),
-                              str(p/'adapter.swift'),str(p/'activity.swift'),str(p/'gate.swift'),str(p/'callbacks.swift'),str(p/'standins.swift'),str(p/'main.swift'),
+                              str(p/'adapter.swift'),str(p/'activity.swift'),str(p/'gate.swift'),str(p/'refusals.swift'),str(p/'callbacks.swift'),str(p/'standins.swift'),str(p/'main.swift'),
                               str(p/'exception.o'),str(p/'log.o'),'-o',str(p/'probe')],capture_output=True,text=True,timeout=300)
         if built.returncode!=0:
             print('FAIL: the adapter does not compile with its stand-ins\n'+built.stderr[-3000:])

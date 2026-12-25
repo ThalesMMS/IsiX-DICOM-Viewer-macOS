@@ -60,12 +60,8 @@ public final class SRFlyThruAdapter: FlyThruAdapter {
     }
 
     public override dynamic func getCurrentCamera() -> Camera? {
-        let cam = flyThruView(view)?.camera()
-        // The image was rendered even for a nil camera, as the argument of a
-        // message to nil.
-        let image = flyThruView(view)?.nsimage(true)
-        cam?.previewImage = image
-        return cam
+        // With its picture: a second capture would render the view again.
+        return flyThruView(view)?.camera()
     }
 
     public override dynamic func setCurrentViewToCamera(_ cam: Camera?) {

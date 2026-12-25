@@ -186,10 +186,7 @@ public final class OSIGeneralPreferencePanePref: NSPreferencePane, NSTableViewDe
             defaultButton: NSLocalizedString("Cancel", comment: ""), alternateButton: NSLocalizedString("OK", comment: ""), otherButton: nil)
 
         if result == HorosAlertPanel.alternateResponse {
-            for k in UserDefaults.standard.dictionaryRepresentation().keys {
-                UserDefaults.standard.removeObject(forKey: k)
-            }
-
+            PreferenceTransfer.reset(.standard)
             UserDefaults.standard.synchronize()
         }
     }
@@ -203,79 +200,90 @@ public final class OSIGeneralPreferencePanePref: NSPreferencePane, NSTableViewDe
         save.allowedContentTypes = [UTType(filenameExtension: "plist")!]
         save.nameFieldStringValue = "IsiX-DICOM-Viewer-Preferences.plist"
 
-        if save.runModal() == .OK {
-            let defaultsPreferences = DefaultPreferences.applicationDefaults()
-            let customizedPreferences = NSMutableDictionary()
-
-            for k in UserDefaults.standard.dictionaryRepresentation().keys {
-                let value = UserDefaults.standard.object(forKey: k)
-                let defaultValue = defaultsPreferences.object(forKey: k)
-                if let value = value, defaultValue == nil || !(value as AnyObject).isEqual(defaultValue) {
-                    customizedPreferences.setObject(value, forKey: k as NSString)
-                }
-            }
-
-            if let url = save.url {
-                customizedPreferences.write(to: url, atomically: true)
+        if save.runModal() == .OK, let url = save.url, let domain = Bundle.main.bundleIdentifier {
+            let settings = PreferenceTransfer.export(from: .standard, domain: domain,
+                                                     registered: DefaultPreferences.applicationDefaults() as? [String: Any] ?? [:])
+            if !(settings as NSDictionary).write(to: url, atomically: true) {
+                _ = HorosAlertPanel.run(title: NSLocalizedString("Preferences", comment: ""),
+                    message: NSLocalizedString("Could not save the preferences file.", comment: ""),
+                    defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
             }
         }
     }
 
     @objc(errorMessage:)
     class func errorMessage(_ url: URL?) {
+        let message = url?.isFileURL == true
+            ? NSLocalizedString("Could not load the preferences file.", comment: "")
+            : String(format: NSLocalizedString("Failed to download and synchronize preferences from this URL: %@", comment: ""),
+                     url?.absoluteString ?? "(null)")
         _ = HorosAlertPanel.run(
             title: NSLocalizedString("Preferences", comment: ""),
-            message: String(format: NSLocalizedString("Failed to download and synchronize preferences from this URL: %@", comment: ""),
-                            url?.absoluteString ?? "(null)"),
+            message: message,
             defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
     }
 
     /// Also run on a thread of its own (the URL sync, and AppController at
-    /// launch): it only writes the user defaults and reports on the main thread.
+    /// launch): the file is read there, and the user defaults are written on the
+    /// main thread, all in one turn. The controls bound to them and the observers
+    /// of the defaults controller hear of a change on the thread that makes it.
+    ///
+    /// The settings of the file are added to those of this Mac: the ones the
+    /// user changed here and the file does not have stay.
     @objc(addPreferencesFromURL:)
     nonisolated class func addPreferences(from url: URL?) {
+        load(from: url, restoringDefaults: false)
+    }
+
+    /// As `addPreferences(from:)`, for a file the user confirmed to replace the
+    /// settings with: those at their default value in it go back to it here.
+    @objc(replacePreferencesFromURL:)
+    nonisolated class func replacePreferences(from url: URL?) {
+        load(from: url, restoringDefaults: true)
+    }
+
+    nonisolated private static func load(from url: URL?, restoringDefaults: Bool) {
         _ = registerTransformers
         autoreleasepool {
             var succeed = false
+            let isURLSync = !Thread.isMainThread
 
-            if let url = url {
-                NSLog("--- loading preferences from URL: %@", url as NSURL)
-
-                do {
-                    try HorosObjCException.perform {
-                        guard RemoteConfigurationURL.isAcceptable(url) else { return }
-                        var activated = false
-                        if !Thread.isMainThread {
-                            activated = UserDefaults.standard.bool(forKey: "SyncPreferencesFromURL")
-                        }
-
-                        if let customizedPreferences = NSDictionary(contentsOf: url) {
-                            for (key, value) in customizedPreferences {
-                                // A property list's keys are strings.
-                                guard let key = key as? String else { continue }
-                                UserDefaults.standard.set(value, forKey: key)
-                            }
-
-                            succeed = true
-
-                            if !Thread.isMainThread {
-                                UserDefaults.standard.set(url.absoluteString, forKey: "SyncPreferencesURL")
-                                UserDefaults.standard.set(activated, forKey: "SyncPreferencesFromURL")
-                            }
-                        }
-                    }
-                } catch {
-                    if let exception = (error as NSError).userInfo[HorosObjCExceptionKey] as? NSException {
-                        _N2LogExceptionImpl(exception, false, "+[OSIGeneralPreferencePanePref addPreferencesFromURL:]")
-                    }
+            if let url, RemoteConfigurationURL.isAcceptable(url),
+               let file = NSDictionary(contentsOf: url) as? [String: Any],
+               let values = PropertyListValue.dictionary(file) {
+                succeed = onMainRunLoopSync {
+                    OSIGeneralPreferencePanePref.write(values, from: url, restoringDefaults: restoringDefaults, isURLSync: isURLSync)
                 }
-                NSLog("--- loading preferences from URL: %@ - DONE", url as NSURL)
             }
 
             if !succeed {
                 (OSIGeneralPreferencePanePref.self as AnyObject).performSelector(
                     onMainThread: #selector(errorMessage(_:)), with: url, waitUntilDone: false)
             }
+        }
+    }
+
+    /// Writes the settings read from `url`; the URL sync keeps its own switch
+    /// and address, whatever the file says of them.
+    private static func write(_ values: [String: PropertyListValue], from url: URL,
+                              restoringDefaults: Bool, isURLSync: Bool) -> Bool {
+        do {
+            try HorosObjCException.perform {
+                let defaults = UserDefaults.standard
+                let activated = defaults.bool(forKey: "SyncPreferencesFromURL")
+                PreferenceTransfer.apply(values.mapValues(\.object), to: defaults,
+                                         restoringDefaults: restoringDefaults ? DefaultPreferences.applicationDefaults() as? [String: Any] : nil)
+                if isURLSync {
+                    defaults.set(url.absoluteString, forKey: "SyncPreferencesURL")
+                    defaults.set(activated, forKey: "SyncPreferencesFromURL")
+                }
+            }
+            return true
+        } catch {
+            if let exception = (error as NSError).userInfo[HorosObjCExceptionKey] as? NSException {
+                _N2LogExceptionImpl(exception, false, "+[OSIGeneralPreferencePanePref addPreferencesFromURL:]")
+            }
+            return false
         }
     }
 
@@ -296,7 +304,7 @@ public final class OSIGeneralPreferencePanePref: NSPreferencePane, NSTableViewDe
                 defaultButton: NSLocalizedString("Cancel", comment: ""), alternateButton: NSLocalizedString("OK", comment: ""), otherButton: nil)
 
             if result == HorosAlertPanel.alternateResponse {
-                Thread.detachNewThreadSelector(#selector(OSIGeneralPreferencePanePref.addPreferences(from:)),
+                Thread.detachNewThreadSelector(#selector(OSIGeneralPreferencePanePref.replacePreferences(from:)),
                                                toTarget: OSIGeneralPreferencePanePref.self,
                                                with: UserDefaults.standard.string(forKey: "SyncPreferencesURL").flatMap { NSURL(string: $0) })
             }
@@ -322,7 +330,7 @@ public final class OSIGeneralPreferencePanePref: NSPreferencePane, NSTableViewDe
                 defaultButton: NSLocalizedString("Cancel", comment: ""), alternateButton: NSLocalizedString("OK", comment: ""), otherButton: nil)
 
             if result == HorosAlertPanel.alternateResponse {
-                OSIGeneralPreferencePanePref.addPreferences(from: open.url)
+                OSIGeneralPreferencePanePref.replacePreferences(from: open.url)
             }
         }
 

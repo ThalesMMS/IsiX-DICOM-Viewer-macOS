@@ -41,6 +41,7 @@ import AppKit
 import IsiXContracts
 import IsiXDatabase
 import IsiXPreferences
+import Synchronization
 
 /// The single entry of every DICOM that comes in: `DICOMIngesting` over
 /// `DicomDatabase`.
@@ -96,17 +97,17 @@ struct DatabaseIngest: DICOMIngesting {
         database.map { admissionFolder(of: $0).path }
     }
 
-    /// The folder of the database that receives from the listener. Read from
-    /// the buffer the database keeps for the listener's threads: each C-STORE
-    /// asks, and this resolves nothing on disk.
-    func listenerFolder() -> IngestFolder {
-        IngestFolder(path: DicomDatabase.activeLocal()?.incomingDirPathC().map { String(cString: $0) } ?? "")
+    /// The folder of `database`, which receives an association of the listener.
+    /// Read from the buffer the database keeps for the listener's threads: each
+    /// C-STORE asks, and this resolves nothing on disk.
+    func listenerFolder(of database: DicomDatabase?) -> IngestFolder {
+        IngestFolder(path: database?.incomingDirPathC().map { String(cString: $0) } ?? "")
     }
 
     /// Where the listener writes a file until it is complete. On the volume
     /// of the incoming folder, so that publishing is a rename.
-    var receivingFolder: String {
-        guard let path = DicomDatabase.activeLocal()?.tempDirPathC() else { return "" }
+    func receivingFolder(of database: DicomDatabase?) -> String {
+        guard let path = database?.tempDirPathC() else { return "" }
         return String(cString: path)
     }
 
@@ -119,8 +120,11 @@ struct DatabaseIngest: DICOMIngesting {
             failure = EINVAL
         } else if destination.utf8.count >= Int(MAXPATHLEN) + 1 {
             failure = ENAMETOOLONG
-        } else if rename(path, destination) != 0 {
-            failure = errno
+        } else {
+            // Said before the rename, or a scan could meet the file first and
+            // wait to see it at rest.
+            IncomingArrivals.shared.published(path)
+            if rename(path, destination) != 0 { failure = errno }
         }
         if failure != 0 {
             NSLog("---- import: %@ could not publish %@ to the incoming folder (errno %d)", preset.name, name, failure)
@@ -173,11 +177,17 @@ struct DatabaseIngest: DICOMIngesting {
     /// Indexes `paths` in `database`, on the calling thread and in the
     /// caller's context, whose queue the caller is on. Returns the identifiers
     /// of the images, nil when the addition returned none, and the files a
-    /// cancelled pass did not reach, under the name they were read from.
-    func indexReturningIDs(_ paths: [Any], preset: IngestPreset, in database: DicomDatabase) -> (objectIDs: [Any]?, unindexed: [String]) {
+    /// cancelled pass did not reach, under the name they were read from. The
+    /// files it refused are added to `refusals`.
+    func indexReturningIDs(_ paths: [Any], preset: IngestPreset, in database: DicomDatabase,
+                           refusals: ImportRefusals? = nil) -> (objectIDs: [Any]?, unindexed: [String]) {
         let options = preset.options
         let unindexed = NSMutableArray()
-        let indexer = DicomFileIndexer(database: database, processGraph: processGraph)
+        var indexer = DicomFileIndexer(database: database, processGraph: processGraph)
+        indexer.rebuilding = preset == .rebuild
+        indexer.sourceCopyBatch = preset == .sourceCopyBatch
+        indexer.appliesRoutingRules = options.appliesRoutingRules
+        indexer.importRefusals = refusals
         let objectIDs = indexer.addFiles(atPaths: paths as NSArray, postNotifications: options.postNotifications,
                                          dicomOnly: options.dicomOnly.resolved(preference: processGraph.preferences[DatabasePreferences.onlyDICOM]),
                                          rereadExistingItems: options.rereadExistingItems, generatedByOsiriX: options.generatedByOsiriX,
@@ -197,9 +207,18 @@ struct DatabaseIngest: DICOMIngesting {
     /// Indexes the entries of a medium's index, whose files are not read, on
     /// the calling thread and in the caller's context, whose queue the caller
     /// is on. Returns the identifiers of the images. Through the database's
-    /// selector, which a remote database overrides to send what it adds.
+    /// selector, which a remote database overrides to send what it adds; but the
+    /// selector routes what it returns, so entries a medium's scan wants back
+    /// and no rule may take go to the indexer, in the medium's own database.
     func index(described entries: [Any], preset: IngestPreset, in database: DicomDatabase) -> [Any]? {
         let options = preset.options
+        if options.returnArray && !options.appliesRoutingRules {
+            var indexer = DicomFileIndexer(database: database, processGraph: processGraph)
+            indexer.appliesRoutingRules = false
+            return indexer.addDescribedFiles(entries, postNotifications: options.postNotifications, rereadExistingItems: options.rereadExistingItems,
+                                             generatedByOsiriX: options.generatedByOsiriX, importedFiles: options.importedFiles,
+                                             returnArray: true)
+        }
         return database.addFilesDescribed(inDictionaries: entries, postNotifications: options.postNotifications,
                                           rereadExistingItems: options.rereadExistingItems, generatedByOsiriX: options.generatedByOsiriX,
                                           importedFiles: options.importedFiles, returnArray: options.returnArray)
@@ -208,13 +227,15 @@ struct DatabaseIngest: DICOMIngesting {
     /// Indexes `paths` on a private-queue context of its own and on that queue,
     /// so that a long addition blocks nothing of `database`; `finish` runs there
     /// too, with that context's database and the identifiers of the images.
-    /// Returns the identifiers, nil when the addition returned none.
-    func indexOnOwnContext(_ paths: [String], preset: IngestPreset, of database: DicomDatabase,
+    /// Returns the identifiers, nil when the addition returned none. The files
+    /// it refused are added to `refusals`.
+    func indexOnOwnContext(_ paths: [String], preset: IngestPreset, of database: DicomDatabase, refusals: ImportRefusals? = nil,
                            finish: (DicomDatabase, [Any]?) -> Void) -> [Any]? {
         guard let worker = database.privateQueueIndependentDatabase() as? DicomDatabase else { return nil }
         var objectIDs: [Any]?
         worker.performBlockAndWait {
-            objectIDs = indexReturningIDs(paths, preset: preset, in: worker).objectIDs
+            objectIDs = indexReturningIDs(paths, preset: preset, in: worker, refusals: refusals).objectIDs
+            guard objectIDs != nil else { return }
             finish(worker, objectIDs)
         }
         return objectIDs
@@ -222,8 +243,9 @@ struct DatabaseIngest: DICOMIngesting {
 
     // MARK: Copies not indexed yet
 
-    /// Where the imports that copy into `database` write down the batches
-    /// they copied and have not indexed yet. Nil for a database with no
+    /// Where the imports that copy into `database`, and the scan of its
+    /// incoming folder, write down the batches they put in the data folder and
+    /// have not indexed yet. Nil for a database with no
     /// folder of its own.
     func copiedFilesJournal(of database: DicomDatabase) -> CopiedFilesJournal? {
         guard let folder = database.baseDirPath, !folder.isEmpty, let data = database.dataDirPath(), !data.isEmpty else { return nil }
@@ -231,11 +253,11 @@ struct DatabaseIngest: DICOMIngesting {
     }
 
     /// The options a batch written down under `name` is indexed with: those of
-    /// the copies, which are the only imports that write one down. A copy
-    /// between sources writes its batches down as its last one, which marks
-    /// nothing as imported.
+    /// the copies and of the incoming folder, which write them down. A copy
+    /// between sources writes its batches down as its last one, which stores
+    /// and routes the same.
     private func copyPreset(named name: String) -> IngestPreset {
-        let copies: [IngestPreset] = [.mediaCopyDICOM, .mediaCopyAnything, .dragAndDropDICOM, .dragAndDropAnything, .sourceCopy]
+        let copies: [IngestPreset] = [.incoming, .mediaCopyDICOM, .mediaCopyAnything, .dragAndDropDICOM, .dragAndDropAnything, .sourceCopy]
         return copies.first { $0.name == name } ?? .mediaCopyDICOM
     }
 
@@ -251,8 +273,8 @@ struct DatabaseIngest: DICOMIngesting {
         return paths
     }
 
-    /// Indexes, where they are, the files a run that ended had copied into
-    /// the data folder of `database` and not indexed: quitting cancels the
+    /// Indexes, where they are, the files a run that ended had put in the data
+    /// folder of `database` and not indexed: quitting cancels the
     /// indexing of a copy and waits for it only so long, and a crash asks
     /// nobody. On the thread of a pass, which holds the lock of the incoming
     /// import. Returns how many files it gave the index.
@@ -261,10 +283,12 @@ struct DatabaseIngest: DICOMIngesting {
     /// already has are left out: a run can end after saving the index and
     /// before striking the batch out, and importing such a file again would
     /// treat it as a second copy of its own image. A batch is struck out once
-    /// its indexing ran to the end. It is tried once in a run: one whose
-    /// indexing raises, which goes on to the caller, or that quitting cuts
-    /// short again, stays written down for the next launch and is not tried
-    /// at every pass.
+    /// its indexing ran to the end. It is tried once in a run: one that quitting
+    /// cuts short again stays written down for the next launch and is not tried
+    /// at every pass. One whose indexing ended the process, or raised, which goes
+    /// on to the caller, is not tried again: a file in it would end every
+    /// launch. The person is told, at each launch, until its files are in the
+    /// index or gone.
     @discardableResult
     func indexCopiesLeftByEarlierRuns(in database: DicomDatabase) -> Int {
         guard let journal = copiedFilesJournal(of: database) else { return 0 }
@@ -273,7 +297,7 @@ struct DatabaseIngest: DICOMIngesting {
         let given: Int? = whileAdmitted {
             guard let worker = database.privateQueueIndependentDatabase() as? DicomDatabase,
                   let indexed = indexedPaths(of: worker, dataFolder: journal.dataFolder) else { return 0 }
-            var given = 0
+            var given = 0, leftToTheUser = 0
             for entry in entries {
                 if Thread.current.isCancelled { break }
                 guard let batch = journal.read(entry) else {
@@ -282,21 +306,42 @@ struct DatabaseIngest: DICOMIngesting {
                 }
                 let files = CopiedFilesJournal.toIndex(batch, indexed: indexed)
                 journal.adopt(entry)
+                if !files.isEmpty && journal.wasInterruptedInAttempt(entry) {
+                    leftToTheUser += files.count
+                    continue
+                }
                 if !files.isEmpty {
-                    NSLog("---- import: indexing %lu file(s) an earlier run copied and did not index", UInt(files.count))
+                    NSLog("---- import: indexing %lu file(s) an earlier run put in the data folder and did not index", UInt(files.count))
+                    journal.beginAttempt(entry)
                     let preset = copyPreset(named: batch.preset)
+                    var saved = false
                     worker.performBlockAndWait {
-                        _ = indexReturningIDs(files, preset: preset, in: worker)
+                        saved = indexReturningIDs(files, preset: preset, in: worker).objectIDs != nil
                     }
+                    journal.endAttempt(entry)
+                    guard saved else { break }
                     given += files.count
                 }
                 if CopiedFilesJournal.isIndexed(ran: true, cancelled: Thread.current.isCancelled) {
                     journal.clear(entry)
                 }
             }
+            if leftToTheUser > 0 { tellInterruptedTwice(leftToTheUser) }
             return given
         }
         return given ?? 0
+    }
+
+    /// Says that `count` files are in the data folder and in no study, and how
+    /// to index them: indexing them by itself once more might end the
+    /// application again.
+    private func tellInterruptedTwice(_ count: Int) {
+        NSLog("---- import: %ld file(s) of the data folder are not in the index, and indexing them was interrupted before: left to Find Unindexed Files", count)
+        let command = [NSLocalizedString("File", comment: ""), NSLocalizedString("Files & Maintenance", comment: ""),
+                       NSLocalizedString("Find Unindexed Files…", comment: "")].joined(separator: " > ")
+        ImportFeedback(processGraph: processGraph).alertIncompleteImport(
+            String(format: NSLocalizedString("Files kept in the database folder that are in no study: %ld. The application closed while it was adding them, and does not try again by itself. To add them, choose %@.",
+                                             comment: "%ld is the number of files; %@ is a menu command with its menus"), count, command))
     }
 
     // MARK: Publishing and waiting for the answer
@@ -330,7 +375,7 @@ struct DatabaseIngest: DICOMIngesting {
         var stored: String?
         database.performBlockAndWait {
             _ = importQueueNow(in: database)
-            stored = instance.flatMap { storedPath(ofInstance: $0, in: database) }
+            stored = instance.flatMap { storedPath(ofInstance: $0.uid, study: $0.study, series: $0.series, in: database) }
         }
         if let stored {
             return .indexed(path: stored)
@@ -349,19 +394,30 @@ struct DatabaseIngest: DICOMIngesting {
 
     /// `DicomFile` turns down what DCMTK cannot read, such as an object with
     /// bytes after its Pixel Data, which the import repairs and takes.
-    private func instanceUID(ofFileAt path: String) -> String? {
-        if let instance = DicomFile(path, dicomOnly: true)?.element(forKey: "SOPUID") as? String { return instance }
-        let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
-        return data.flatMap(DICOMTriageMetadata.parse)?.string(group: 0x0008, element: 0x0018)
+    private func instanceUID(ofFileAt path: String) -> (uid: String, study: String?, series: String?)? {
+        if let file = DicomFile(path, dicomOnly: true), let uid = file.element(forKey: "SOPUID") as? String {
+            return (uid, file.element(forKey: "studyID") as? String, file.element(forKey: "seriesDICOMUID") as? String)
+        }
+        guard let fields = DICOMTriageFile(path: path).parsed,
+              let uid = fields.string(group: 0x0008, element: 0x0018) else { return nil }
+        return (uid, fields.string(group: 0x0020, element: 0x000D), fields.string(group: 0x0020, element: 0x000E))
     }
 
     /// The file of the instance `uid`, on the calling thread, in the context of
     /// `database`, whose queue the caller is on.
-    private func storedPath(ofInstance uid: String, in database: DicomDatabase) -> String? {
+    private func storedPath(ofInstance uid: String, study: String?, series: String?, in database: DicomDatabase) -> String? {
         guard let encoded = DicomImage.sopInstanceUIDEncode(uid) else { return nil }
-        let predicate = NSPredicate(format: "compressedSopInstanceUID == %@", encoded as NSData)
-        let images = database.objects(forEntity: DicomDatabaseImageEntityName, predicate: predicate) ?? []
-        return images.compactMap { $0 as? DicomImage }.first { $0.sopInstanceUID() == uid }?.completePath()
+        func lookup(_ predicate: NSPredicate) -> String? {
+            let images = database.objects(forEntity: DicomDatabaseImageEntityName, predicate: predicate) ?? []
+            return images.compactMap { $0 as? DicomImage }.first { $0.sopInstanceUID() == uid }?.completePath()
+        }
+        // Existing stores already index the Study and Series UIDs. Edited
+        // or regrouped series can have a different parent, so retain the
+        // unrestricted lookup when the selective one misses.
+        if let study, !study.isEmpty, let series, !series.isEmpty,
+           let path = lookup(NSPredicate(format: "series.study.studyInstanceUID == %@ AND series.seriesDICOMUID == %@ AND compressedSopInstanceUID == %@",
+                                         study, series, encoded as NSData)) { return path }
+        return lookup(NSPredicate(format: "compressedSopInstanceUID == %@", encoded as NSData))
     }
 
     // MARK: The queue
@@ -372,6 +428,25 @@ struct DatabaseIngest: DICOMIngesting {
 
     func requestImport(of database: DicomDatabase?) {
         database?.initiateImportFilesFromIncomingDirUnlessAlreadyImporting()
+    }
+
+    /// Asks for a pass over `database` in a few seconds, for a scan that left
+    /// a file still being written: the next interval may be far away, or never
+    /// come. One request waits for each database, however many scans ask.
+    func requestImport(of database: DicomDatabase?, after seconds: TimeInterval) {
+        guard let identifier = database?.sqlFilePath,
+              importsAskedForLater.withLock({ $0.insert(identifier).inserted }) else { return }
+        Task {
+            try? await Task.sleep(for: .seconds(seconds))
+            importsAskedForLater.withLock { _ = $0.remove(identifier) }
+            // The database may have been closed meanwhile.
+            onMainRunLoop {
+                for case let database as DicomDatabase in DicomDatabase.allDatabases() ?? []
+                where database.isLocal() && database.sqlFilePath == identifier {
+                    database.initiateImportFilesFromIncomingDirUnlessAlreadyImporting()
+                }
+            }
+        }
     }
 
     /// An instance of the study `studyUID` was queued for import. The importer
@@ -407,7 +482,11 @@ struct DatabaseIngest: DICOMIngesting {
     }
 
     var isImporting: Bool {
-        DicomDatabase.activeLocal()?.incomingImportInProgress ?? false
+        isImporting(in: DicomDatabase.activeLocal())
+    }
+
+    func isImporting(in database: DicomDatabase?) -> Bool {
+        database?.incomingImportInProgress ?? false
     }
 
     func isPassRunning(over database: DicomDatabase) -> Bool {
@@ -435,7 +514,8 @@ struct DatabaseIngest: DICOMIngesting {
             if pass.yieldsToViewers() {
                 // Put off, not dropped: the files it was asked for are in the
                 // queue, and the next request may be the timer's, many seconds
-                // away. One retry per database, until no viewer is loading.
+                // away. One retry per database, until no viewer is loading or
+                // the passes have given way for long enough.
                 if passesYieldedToViewers.yield(pass.ingestIdentifier) {
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(250))
@@ -458,8 +538,10 @@ struct DatabaseIngest: DICOMIngesting {
             lock?.lock()
             if let exception = HorosObjCException.caught({
                 // First, what an earlier run copied and did not index: a
-                // launch finds it at the first pass over the database.
-                var importCount = indexCopiesLeftByEarlierRuns(in: database)
+                // launch finds it at the first pass over the database. Not in
+                // protected mode, where only an import somebody asked for gets
+                // here: it takes what waits in the incoming folder, no more.
+                var importCount = ProtectedMode.isActive ? 0 : indexCopiesLeftByEarlierRuns(in: database)
                 if database.hasFilesToImport() {
                     let thread = Thread.current
                     thread.enterOperation()
@@ -498,7 +580,15 @@ struct DatabaseIngest: DICOMIngesting {
     }
 
     /// Follows the interval the Listener pane sets. Any thread.
+    ///
+    /// Never in protected mode: a file that ends the application while it is
+    /// scanned stays in the incoming folder, and would end each start again
+    /// before the user could do anything about it.
     func syncTimerWithPreferences() {
+        guard !ProtectedMode.isActive else {
+            ProtectedMode.skip("automatic import of incoming files")
+            return
+        }
         let processGraph = processGraph
         Task {
             await processGraph.ingestScheduler.syncTimer(seconds: processGraph.preferences[NetworkPreferences.listenerCheckInterval]) {
@@ -528,6 +618,9 @@ struct DatabaseIngest: DICOMIngesting {
     }
 }
 
+/// The databases, by the path of their index, a pass was asked for later.
+private let importsAskedForLater = Mutex<Set<String>>([])
+
 /// The passes that gave way to a viewer loading its series and are asked again.
 @MainActor private var passesYieldedToViewers = YieldedPasses()
 
@@ -547,10 +640,18 @@ private struct DatabaseIngestPass: IngestPassRunning, @unchecked Sendable {
     /// Loading a series comes first: we are not in a hurry for the incoming
     /// folder, and the user is waiting for that. On the main run loop, since a
     /// viewer changes its series there and reading one elsewhere races with it.
+    /// Not for ever: the images of a shared database whose computer went away
+    /// can take hours to give up, and the listener answers Success all that time.
     @MainActor
     func yieldsToViewers() -> Bool {
         if ingest.processGraph.viewersAreLoading {
-            return true
+            if passesYieldedToViewers.mayYield(ingestIdentifier, at: ProcessInfo.processInfo.systemUptime) {
+                return true
+            }
+            NSLog("---- import: a viewer has been loading its series for over %.0f s: %@ takes what is in its incoming folder meanwhile",
+                  YieldedPasses.longestWait, ingestIdentifier)
+        } else {
+            passesYieldedToViewers.ran(ingestIdentifier)
         }
         database.updateStorageAvailabilityWarning()
         return false

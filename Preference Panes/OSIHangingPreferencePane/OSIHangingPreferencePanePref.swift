@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXPreferences
 import PreferencePanes
 
 /// The Protocols preference pane: hanging protocols per modality, kept in the
@@ -72,6 +73,14 @@ public final class OSIHangingPreferencePanePref: NSPreferencePane {
     @IBOutlet var newHangingProtocolButton: NSButton?
 
     private var currentWLWWProtocol: NSMutableDictionary?
+    /// The presets the WL/WW menu lists, by which the protocols hold their tags.
+    private var presetMenu: HangingProtocolPresetMenu?
+    /// The pane is writing the tags itself: nobody chose an item.
+    private var writingTags = false
+    /// The token of the notice that a preference changed, a preset made in a viewer included.
+    private var presetsObserver: NSObjectProtocol?
+    /// The protocols the table showed when its WL/WW menus last changed.
+    private var shownProtocols: NSArray?
     /// The nib's top-level objects.
     private var _tlos: NSArray?
 
@@ -150,71 +159,82 @@ public final class OSIHangingPreferencePanePref: NSPreferencePane {
     @objc(convertWLWWToMenuTag:)
     public class func convertWLWWToMenuTag(_ hangingProtocol: NSMutableDictionary?) {
         guard let hangingProtocol else { return }
-
-        if floatValue(hangingProtocol.object(forKey: "WL")) == 0 && floatValue(hangingProtocol.object(forKey: "WW")) == 0 {
-            hangingProtocol.setObject(NSNumber(value: Int32(100)), forKey: "WLWW" as NSString) // Default
-            return
-        }
-
-        if floatValue(hangingProtocol.object(forKey: "WL")) == 1 && floatValue(hangingProtocol.object(forKey: "WW")) == 1 {
-            hangingProtocol.setObject(NSNumber(value: Int32(101)), forKey: "WLWW" as NSString) // Full Dynamic
-            return
-        }
-
-        let wlwwDict = UserDefaults.standard.dictionary(forKey: "WLWW3") as NSDictionary?
-        let sortedKeys = sortedPresetNames(wlwwDict)
-
-        for case let key as NSString in sortedKeys {
-            let a = wlwwDict?.object(forKey: key) as? NSArray
-
-            if floatValue(hangingProtocol.object(forKey: "WL")) == floatValue(a?.object(at: 0))
-                && floatValue(hangingProtocol.object(forKey: "WW")) == floatValue(a?.object(at: 1)) {
-                hangingProtocol.setObject(NSNumber(value: UInt(sortedKeys.index(of: key) + 1)), forKey: "WLWW" as NSString)
-                return
-            }
-        }
-
-        hangingProtocol.setObject(NSNumber(value: Int32(0)), forKey: "WLWW" as NSString)
+        tag(hangingProtocol, by: HangingProtocolPresetMenu(in: UserDefaults.standard))
     }
 
     @objc(convertMenuTagToWLWW:)
     public class func convertMenuTagToWLWW(_ hangingProtocol: NSMutableDictionary?) {
-        guard let hangingProtocol, hangingProtocol.object(forKey: "WLWW") != nil else { return }
+        guard let hangingProtocol else { return }
+        untag(hangingProtocol, by: HangingProtocolPresetMenu(in: UserDefaults.standard))
+    }
 
-        let tag = intValue(hangingProtocol.object(forKey: "WLWW"))
+    /// Gives a protocol the tag of the item that shows its window.
+    private static func tag(_ hangingProtocol: NSMutableDictionary, by menu: HangingProtocolPresetMenu) {
+        let tag = menu.tag(level: floatValue(hangingProtocol.object(forKey: "WL")), width: floatValue(hangingProtocol.object(forKey: "WW")))
+        hangingProtocol.setObject(NSNumber(value: tag), forKey: "WLWW" as NSString)
+    }
 
-        if tag == 100 || tag == 0 {
-            hangingProtocol.setObject(NSNumber(value: Int32(0)), forKey: "WL" as NSString) // Default
+    /// Gives a protocol the window of its tag in `menu`, and takes the tag away.
+    private static func untag(_ hangingProtocol: NSMutableDictionary, by menu: HangingProtocolPresetMenu) {
+        guard let stored = hangingProtocol.object(forKey: "WLWW") else { return }
+
+        switch integerValue(stored) {
+        case HangingProtocolPresetMenu.defaultTag:
+            hangingProtocol.setObject(NSNumber(value: Int32(0)), forKey: "WL" as NSString)
             hangingProtocol.setObject(NSNumber(value: Int32(0)), forKey: "WW" as NSString)
-            hangingProtocol.removeObject(forKey: "WLWW")
-            return
-        }
-
-        if tag == 101 {
-            hangingProtocol.setObject(NSNumber(value: Int32(1)), forKey: "WL" as NSString) // Full
+        case HangingProtocolPresetMenu.fullDynamicTag:
+            hangingProtocol.setObject(NSNumber(value: Int32(1)), forKey: "WL" as NSString)
             hangingProtocol.setObject(NSNumber(value: Int32(1)), forKey: "WW" as NSString)
-            hangingProtocol.removeObject(forKey: "WLWW")
-            return
+        case let tag:
+            // «Other» is a window that is no preset's, which only the protocol
+            // keeps; an entry that is no window leaves it as it is too.
+            if let preset = menu.preset(ofTag: tag) { setWindow(preset, of: hangingProtocol) }
         }
-
-        let wlwwDict = UserDefaults.standard.dictionary(forKey: "WLWW3") as NSDictionary?
-        let sortedKeys = sortedPresetNames(wlwwDict)
-
-        if tag > 0 && Int(tag) <= sortedKeys.count {
-            let key = sortedKeys.object(at: Int(tag) - 1)
-            let a = wlwwDict?.object(forKey: key) as? NSArray
-
-            // A preset that is not an array made the former -setObject:forKey:
-            // raise on nil; WL and WW are left as they are instead.
-            if let a {
-                hangingProtocol.setObject(a.object(at: 0), forKey: "WL" as NSString)
-                hangingProtocol.setObject(a.object(at: 1), forKey: "WW" as NSString)
-            }
-            hangingProtocol.removeObject(forKey: "WLWW")
-            return
-        }
-
         hangingProtocol.removeObject(forKey: "WLWW")
+    }
+
+    private static func setWindow(_ preset: WindowLevelPreset, of hangingProtocol: NSMutableDictionary) {
+        hangingProtocol.setObject(NSNumber(value: preset.level), forKey: "WL" as NSString)
+        hangingProtocol.setObject(NSNumber(value: preset.width), forKey: "WW" as NSString)
+    }
+
+    /// The protocols being edited, of every modality.
+    private var editedProtocols: [NSMutableDictionary] {
+        (hangingProtocols?.allValues ?? []).flatMap { list in ((list as? NSArray) ?? NSArray()).compactMap { $0 as? NSMutableDictionary } }
+    }
+
+    /// Changes tags of protocols without taking it for a choice in the menu.
+    private func writeTags(_ change: () -> Void) {
+        let writing = writingTags
+        writingTags = true
+        change()
+        writingTags = writing
+    }
+
+    /// Lists the presets as they are now, and takes every protocol of every
+    /// modality to the item that shows its window there.
+    private func listPresets() {
+        let menu = HangingProtocolPresetMenu(in: UserDefaults.standard)
+        let former = presetMenu
+        presetMenu = menu
+        guard let former, former != menu else { return }
+
+        writeTags {
+            for hangingProtocol in editedProtocols {
+                guard let stored = hangingProtocol.object(forKey: "WLWW") else { continue }
+                let tag = integerValue(stored)
+                let carried = menu.carry(tag, from: former, level: floatValue(hangingProtocol.object(forKey: "WL")),
+                                         width: floatValue(hangingProtocol.object(forKey: "WW")))
+                if let preset = carried.preset { OSIHangingPreferencePanePref.setWindow(preset, of: hangingProtocol) }
+                if carried.tag != tag { hangingProtocol.setValue(NSNumber(value: carried.tag), forKey: "WLWW") }
+            }
+        }
+    }
+
+    /// A preference changed: a preset may have been made, changed or removed in a viewer.
+    private func preferencesChanged() {
+        guard let presetMenu, presetMenu != HangingProtocolPresetMenu(in: UserDefaults.standard) else { return }
+        buildWLWWMenu()
     }
 
     @objc(AddCurrentWLWW:)
@@ -261,16 +281,8 @@ public final class OSIHangingPreferencePanePref: NSPreferencePane {
                 currentWLWWProtocol?.setValue(NSNumber(value: iwl), forKey: "WL")
                 currentWLWWProtocol?.setValue(NSNumber(value: iww), forKey: "WW")
 
-                let sortedKeys = OSIHangingPreferencePanePref.sortedPresetNames(presetsDict)
-
-                for case let key as NSString in sortedKeys {
-                    let a = presetsDict?.object(forKey: key) as? NSArray
-
-                    if floatValue(currentWLWWProtocol?.object(forKey: "WL")) == floatValue(a?.object(at: 0))
-                        && floatValue(currentWLWWProtocol?.object(forKey: "WW")) == floatValue(a?.object(at: 1)) {
-                        currentWLWWProtocol?.setObject(NSNumber(value: UInt(sortedKeys.index(of: key) + 1)), forKey: "WLWW" as NSString)
-                        break
-                    }
+                writeTags {
+                    currentWLWWProtocol?.setValue(NSNumber(value: presetMenu?.tag(ofPreset: name as String) ?? HangingProtocolPresetMenu.otherTag), forKey: "WLWW")
                 }
             } else {
                 _ = runAlertPanel(.critical, NSLocalizedString("WL / WW Error", comment: ""), NSLocalizedString("Provide a name for this setting.", comment: ""), NSLocalizedString("OK", comment: ""), nil)
@@ -303,30 +315,31 @@ public final class OSIHangingPreferencePanePref: NSPreferencePane {
     }
 
     @objc public func buildWLWWMenu() {
+        listPresets()
+
         WLWWPopup?.removeAllItems()
 
-        let sortedKeys = OSIHangingPreferencePanePref.sortedPresetNames(UserDefaults.standard.dictionary(forKey: "WLWW3") as NSDictionary?)
-
         WLWWPopup?.addItem(withTitle: NSLocalizedString("Default WL & WW", comment: ""), action: nil, keyEquivalent: "")
-        lastWLWWItem?.tag = 100
+        lastWLWWItem?.tag = HangingProtocolPresetMenu.defaultTag
 
         WLWWPopup?.addItem(withTitle: NSLocalizedString("Full dynamic", comment: ""), action: nil, keyEquivalent: "")
-        lastWLWWItem?.tag = 101
+        lastWLWWItem?.tag = HangingProtocolPresetMenu.fullDynamicTag
 
         WLWWPopup?.addItem(withTitle: NSLocalizedString("Other", comment: ""), action: nil, keyEquivalent: "")
-        lastWLWWItem?.tag = 0
+        lastWLWWItem?.tag = HangingProtocolPresetMenu.otherTag
 
         WLWWPopup?.addItem(NSMenuItem.separator())
 
-        for i in 0..<sortedKeys.count {
-            WLWWPopup?.addItem(withTitle: String(format: "%@", sortedKeys.object(at: i) as! CVarArg), action: nil, keyEquivalent: "")
-            lastWLWWItem?.tag = i + 1
+        for (index, name) in (presetMenu?.names ?? []).enumerated() {
+            WLWWPopup?.addItem(withTitle: name, action: nil, keyEquivalent: "")
+            lastWLWWItem?.tag = index + 1
         }
 
         // The nib's columns were drawn for the English headers and items ("Default WL & WW" in 150 points): where
         // a translation or a preset's name needs more, the column takes it from the columns with room to spare.
         if let table = protocolsTable {
             PaneFit.fitColumns(of: table)
+            table.needsDisplay = true
         }
     }
 
@@ -360,24 +373,22 @@ public final class OSIHangingPreferencePanePref: NSPreferencePane {
         if returnCode == 1 {
             let presetsDict = (UserDefaults.standard.dictionary(forKey: "WLWW3") as NSDictionary?)?.mutableCopy() as? NSMutableDictionary
 
-            let index = OSIHangingPreferencePanePref.sortedPresetNames(presetsDict).index(of: name)
+            // The protocols that use it go to the default window before it leaves
+            // the menu; every other one keeps its preset when the menu changes.
+            if let tag = presetMenu?.tag(ofPreset: name as String) {
+                writeTags {
+                    for p in editedProtocols where integerValue(p.value(forKey: "WLWW")) == tag {
+                        p.setValue(NSNumber(value: Int32(0)), forKey: "WL")
+                        p.setValue(NSNumber(value: Int32(0)), forKey: "WW")
+                        p.setValue(NSNumber(value: HangingProtocolPresetMenu.defaultTag), forKey: "WLWW")
+                    }
+                }
+            }
 
             presetsDict?.removeObject(forKey: name)
             UserDefaults.standard.set(presetsDict, forKey: "WLWW3")
 
             buildWLWWMenu()
-
-            // The former comparison was of an int with an NSUInteger + 1.
-            let wanted = UInt(bitPattern: index) &+ 1
-            for (_, list) in hangingProtocols ?? NSDictionary() {
-                for case let p as NSMutableDictionary in (list as? NSArray) ?? NSArray() {
-                    if UInt(bitPattern: Int(intValue(p.value(forKey: "WLWW")))) == wanted {
-                        p.setValue(NSNumber(value: Int32(0)), forKey: "WL")
-                        p.setValue(NSNumber(value: Int32(0)), forKey: "WW")
-                        p.setValue(NSNumber(value: Int32(100)), forKey: "WLWW")
-                    }
-                }
-            }
         }
     }
 
@@ -386,7 +397,7 @@ public final class OSIHangingPreferencePanePref: NSPreferencePane {
     }
 
     private func observeValueOnMainActor(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey: Any]?, context: UnsafeMutableRawPointer?) {
-        if keyPath == "arrangedObjects.WLWW" {
+        if keyPath == "arrangedObjects.WLWW" && !shownProtocolsChanged() && !writingTags {
             for case let d as NSMutableDictionary in arrayController?.selectedObjects ?? [] {
                 let tag = intValue(d.value(forKey: "WLWW"))
 
@@ -396,12 +407,9 @@ public final class OSIHangingPreferencePanePref: NSPreferencePane {
 
                 if tag != 0 && tag != 100 && tag != 101 {
                     if NSApplication.shared.currentEvent?.modifierFlags.contains(.shift) ?? false { // Delete
-                        let wlwwDict = UserDefaults.standard.dictionary(forKey: "WLWW3") as NSDictionary?
-                        let sortedKeys = OSIHangingPreferencePanePref.sortedPresetNames(wlwwDict)
-
-                        let name = sortedKeys.object(at: Int(tag) - 1) as! NSString
-
-                        beginDeleteSheet(name)
+                        if let name = presetMenu?.name(ofTag: Int(tag)) {
+                            beginDeleteSheet(name as NSString)
+                        }
                     }
                 }
             }
@@ -419,6 +427,20 @@ public final class OSIHangingPreferencePanePref: NSPreferencePane {
                 }
             }
         }
+    }
+
+    /// Whether the table shows other protocols than at the last call: another
+    /// modality, a protocol added or removed, another order. The array
+    /// controller reports it as it reports an item chosen in a WL/WW menu, and
+    /// a protocol that is on «Other» already must not ask for its values then:
+    /// cancelling that sheet would give it the default window.
+    @discardableResult
+    private func shownProtocolsChanged() -> Bool {
+        let shown = (arrayController?.arrangedObjects as? NSArray).map { NSArray(array: $0) } ?? NSArray()
+        let before = shownProtocols
+        shownProtocols = shown
+        guard let before, before.count == shown.count else { return true }
+        return (0..<shown.count).contains { before.object(at: $0) as AnyObject !== shown.object(at: $0) as AnyObject }
     }
 
     /// NSBeginAlertSheet(…, self, @selector(deleteWLWW:returnCode:contextInfo:), NULL, [name retain], …),
@@ -484,6 +506,8 @@ public final class OSIHangingPreferencePanePref: NSPreferencePane {
         // the application, and each return to it kept one more.
         hangingProtocols = nil
         hangingProtocolsUnusable = false
+        // The pane outlives its visits: the presets may have changed since the last one.
+        buildWLWWMenu()
 
         let saved = UserDefaults.standard.object(forKey: "HANGINGPROTOCOLS")
         if let saved = saved as? NSDictionary {
@@ -507,10 +531,11 @@ public final class OSIHangingPreferencePanePref: NSPreferencePane {
             }
         }
 
+        let menu = presetMenu ?? HangingProtocolPresetMenu(in: UserDefaults.standard)
         for (_, list) in hangingProtocols ?? NSDictionary() {
             let list = list as? NSArray
             for case let hangingProtocol as NSMutableDictionary in list ?? NSArray() {
-                OSIHangingPreferencePanePref.convertWLWWToMenuTag(hangingProtocol)
+                OSIHangingPreferencePanePref.tag(hangingProtocol, by: menu)
 
                 if list?.index(of: hangingProtocol) == 0 {
                     hangingProtocol.setValue(NSLocalizedString("Default", comment: ""), forKey: "Study Description")
@@ -533,6 +558,8 @@ public final class OSIHangingPreferencePanePref: NSPreferencePane {
 
         arrayController?.addObserver(self, forKeyPath: "arrangedObjects.WLWW", options: [], context: nil)
         arrayController?.addObserver(self, forKeyPath: "arrangedObjects.Study Description", options: [], context: nil)
+        shownProtocolsChanged()
+        presetsObserver = PreferenceChangeNotice.observe { [weak self] in self?.preferencesChanged() }
     }
 
     public override func willUnselect() {
@@ -542,12 +569,16 @@ public final class OSIHangingPreferencePanePref: NSPreferencePane {
     private func willUnselectOnMainActor() {
         _ = paneWindow?.makeFirstResponder(nil)
 
+        if let presetsObserver { NotificationCenter.default.removeObserver(presetsObserver) }
+        presetsObserver = nil
         arrayController?.removeObserver(self, forKeyPath: "arrangedObjects.WLWW")
         arrayController?.removeObserver(self, forKeyPath: "arrangedObjects.Study Description")
 
+        // By the menu the tags were taken from, whatever the presets are now.
+        let menu = presetMenu ?? HangingProtocolPresetMenu(in: UserDefaults.standard)
         for (_, list) in hangingProtocols ?? NSDictionary() {
             for case let hangingProtocol as NSMutableDictionary in (list as? NSArray) ?? NSArray() {
-                OSIHangingPreferencePanePref.convertMenuTagToWLWW(hangingProtocol)
+                OSIHangingPreferencePanePref.untag(hangingProtocol, by: menu)
 
                 hangingProtocol.setObject(NSNumber(value: WindowLayoutManager.windowsRows(forHangingProtocol: hangingProtocol as? [AnyHashable: Any])), forKey: "Rows" as NSString)
                 hangingProtocol.setObject(NSNumber(value: WindowLayoutManager.windowsColumns(forHangingProtocol: hangingProtocol as? [AnyHashable: Any])), forKey: "Columns" as NSString)
@@ -570,11 +601,6 @@ public final class OSIHangingPreferencePanePref: NSPreferencePane {
         let copy: CFPropertyList? = CFPropertyListCreateDeepCopy(kCFAllocatorDefault, value,
                                                                  CFOptionFlags(CFPropertyListMutabilityOptions.mutableContainers.rawValue))
         return copy as? NSMutableDictionary
-    }
-
-    /// The WLWW3 preset names in menu order.
-    private static func sortedPresetNames(_ presets: NSDictionary?) -> NSArray {
-        (presets?.allKeys as NSArray?)?.sortedArray(using: #selector(NSString.caseInsensitiveCompare(_:))) as NSArray? ?? NSArray()
     }
 }
 

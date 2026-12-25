@@ -34,7 +34,7 @@ helper = body('private static func openViewers(of database: ObjectIdentifier) ->
 if 'getDisplayed2DViewers()' not in helper or '.database.map(ObjectIdentifier.init) == database' not in helper:
     sys.exit('the helper must count only the viewers of this database:\n' + helper)
 
-for signature in ('@objc public func initiateUpdate() -> Thread?', 'func updateOnMainThread(_ path: String?)'):
+for signature in ('private func initiateUpdate(ifChanged: Bool) -> Thread?', 'func updateOnMainThread(_ path: String?)'):
     method = body(signature)
     if 'Self.openViewers(of:' not in method or 'SharedIndexReplacement.replacesIndex(openViewersOfDatabase:' not in method:
         sys.exit('%s must count its own viewers and ask SharedIndexReplacement:\n%s' % (signature, method))

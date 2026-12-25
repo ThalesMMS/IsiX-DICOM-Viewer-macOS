@@ -56,6 +56,64 @@ if 'await $0.setInstances(instances)' not in auto:
     failures.append('the window does not hand its instances to the scheduler')
 if 'autoQRInstances.first(where: { $0.id == instance.id })' not in auto:
     failures.append('a run does not query with the settings of its own instance')
+# A node that changes in Locations: the automatic query's window follows the
+# list of the nodes as the Query window does, its instances follow the node, and
+# neither the row selected nor another node takes the place of one that left
+# (the rules are in QueryWindowFiltersTests).
+query = (root / 'Horos/Sources/QueryController+Query.swift').read_text(encoding='utf-8')
+filters = (root / 'Horos/Sources/QueryController+Filters.swift').read_text(encoding='utf-8')
+made = window[window.find('public convenience init!(autoQuery autoQR: Bool)'):window.find('private func observeNodes()')]
+if made.count('observeNodes()') != 2 or 'observeNodes()' not in made[max(loaded - window.find('public convenience init!('), 0):]:
+    failures.append('only one of the two windows follows the nodes of Locations')
+if 'followNodes(change)' not in query[query.find('public func refreshSources()'):] or 'for change in changes { followNodes(change) }' not in made:
+    failures.append('the instances do not follow a node that changed in Locations')
+if 'state.chosenNodes(selectedCounts: !autoQueryValue)' not in filters:
+    failures.append('an instance may be saved with the row selected, a node nobody checked')
+prepared = auto[auto.find('func prepareAutoQueryRun('):]
+if not 0 <= prepared.find('guard !run.servers.isEmpty else {') < prepared.find('keepNoNode(of: current.id'):
+    failures.append('an instance without a node queries nobody and says that it found no study')
+# The earlier studies of a patient come from the nodes of the instance that found
+# the study, not from those checked in the window, which shows another one.
+ports = (root / 'Horos/Sources/QueryWindowAutoQueryPorts.swift').read_text(encoding='utf-8')
+earlier = ports[ports.find('func studies(ofPatientID patientID: String, for instance: AutoQueryInstance)'):]
+earlier = earlier[:earlier.find('\n    }\n')]
+if 'QueryWindowFilters(propertyList: instance.propertyList).nodeReferences' not in earlier or '.servers(for: nodes)' not in earlier or 'activated' in earlier:
+    failures.append('the earlier studies are asked of other nodes than those of the instance')
+# The retrieve settings are preferences both windows share: the Query window
+# neither takes them into its presets, writes them, nor offers them (the rule is
+# in QueryWindowFiltersTests).
+if 'readRetrieveSettings(from: preferences, automatic: autoQueryValue)' not in filters or \
+        'writeRetrieveSettings(to: preferences, automatic: autoQueryValue)' not in filters:
+    failures.append('a preset of the Query window changes what the automatic query retrieves')
+awake = window[window.find('private func windowAwoke()'):]
+awake = awake[:awake.find('\n    }\n')]
+if not all(part in awake for part in ('if !autoQueryValue {', '#selector(switchAutoRetrieving(_:))', '#selector(autoRetrieveSettings(_:))', 'control.isHidden = true')):
+    failures.append('the Query window offers the Auto-Retrieve box or its settings')
+# The filters of the Query window hold the patient last searched for: closing it
+# stores them nowhere, and only the launch names the key, to remove what an
+# earlier version left (LaunchPreferenceMigrations).
+for source in sorted((root / 'Horos/Sources').glob('*.swift')):
+    if any(name in source.read_text(encoding='utf-8') for name in ('savedQuerySettings', 'savedDICOMQuerySettings')):
+        failures.append('%s names the last query of the Query window' % source.name)
+if 'LaunchPreferenceMigrations.forgetLastQuery(in: preferences)' not in (
+        root / 'Horos/Sources/ApplicationPreferencesSetup.swift').read_text(encoding='utf-8'):
+    failures.append('the launch does not remove the last query an earlier version stored')
+
+# The Auto-Retrieve box: the instance takes it before it is read, only that one
+# queries, and the studies being retrieved are not forgotten.
+switch = auto[auto.find('public func switchAutoRetrieving(_ sender: Any?)'):]
+switch = switch[:switch.find('\n    }\n')]
+if not 0 <= switch.find('saveSettings()') < switch.find('shown.autoRetrieving') < switch.find('await $0.refreshNow(id)') or 'refreshAutoQR' in switch:
+    failures.append('switching Auto-Retrieve does not query the instance shown, alone, by the setting just chosen')
+if 'RetrieveInTransfer' in switch:
+    failures.append('switching Auto-Retrieve forgets the studies being retrieved')
+sheet = auto[auto.find('public func autoRetrieveSettings(_ sender: Any?)'):]
+sheet = sheet[:sheet.find('\n    }\n')]
+if 'if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }' not in sheet[sheet.find('// Cancel'):]:
+    failures.append('Cancel in the Auto-Retrieve settings keeps a setting that had no value before')
+restart = (root / 'Horos/Sources/AutoQueryRestoration.swift').read_text(encoding='utf-8')
+if 'currentAuto()?.refreshAutoQR(sender)' not in restart or 'await $0.refreshNow() }' not in auto:
+    failures.append('the restart at launch does not query every instance')
 
 # --- the scheduler, run --------------------------------------------------------
 DRIVER = r'''
@@ -67,7 +125,7 @@ func check(_ condition: Bool, _ what: String) { if !condition { print("FAIL: " +
 actor Queries: AutoQueryRunning {
     var runs: [AutoQueryInstance] = []
     func runQuery(of instance: AutoQueryInstance) async throws -> [AutoQueryStudy] { runs.append(instance); return [] }
-    func studies(ofPatientID patientID: String) async -> [AutoQueryStudy] { [] }
+    func studies(ofPatientID patientID: String, for instance: AutoQueryInstance) async -> [AutoQueryStudy] { [] }
 }
 struct NoRetrieve: AutoRetrieveStarting {
     func mayStartRetrieve() async -> Bool { false }
@@ -106,6 +164,24 @@ for second in 1...6 {
 }
 check(launches == ["2:D", "3:A", "4:D", "5:B", "6:A", "6:D"], "the instances started \(launches)")
 print("PASS: each instance counts its own interval and queries with its own filters")
+
+// The Auto-Retrieve box asks for the instance shown alone; the restart at launch, for each with an interval.
+let hourly = [stored("E", 60, "CT"), stored("F", 60, "MR"), stored("G", 0, "US")].compactMap { AutoQueryInstance(propertyList: $0) }
+await scheduler.setInstances(hourly)
+func names(after command: () async -> Void) async -> [String?] {
+    let before = await queries.runs.count
+    await command()
+    for _ in 0..<2 {
+        await scheduler.tick()
+        for _ in 0..<5000 where await !scheduler.pending.isEmpty { await Task.yield() }
+    }
+    return await queries.runs[before...].map(\.name)
+}
+let one = await names { await scheduler.refreshNow(hourly[1].id) }
+check(one == ["F"], "one instance asked for, and \(one) queried")
+let all = await names { await scheduler.refreshNow() }
+check(all == ["E", "F"], "a refresh of all queried \(all)")
+print("PASS: a refresh of one instance leaves the others alone")
 
 // The save: every instance, those read from the preferences included, goes
 // back without results, with its own values.

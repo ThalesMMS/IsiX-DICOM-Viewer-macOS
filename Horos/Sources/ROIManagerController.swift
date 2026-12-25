@@ -46,6 +46,47 @@ private enum ROIManagerCheck: String {
     case visible, locked, selectable
 }
 
+/// The comments of the inspector. Empty for ROIs of different comments, it
+/// says so in the place of the text, as the placeholder of a text field.
+private final class ROICommentsTextView: NSTextView {
+    var placeholder = "" {
+        didSet {
+            setAccessibilityPlaceholderValue(placeholder.isEmpty ? nil : placeholder)
+            needsDisplay = true
+        }
+    }
+
+    override func didChangeText() {
+        super.didChangeText()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard string.isEmpty, !placeholder.isEmpty else { return }
+        let origin = NSPoint(x: textContainerOrigin.x + (textContainer?.lineFragmentPadding ?? 0), y: textContainerOrigin.y)
+        (placeholder as NSString).draw(at: origin, withAttributes: [
+            .font: font ?? .systemFont(ofSize: NSFont.smallSystemFontSize), .foregroundColor: NSColor.placeholderTextColor])
+    }
+}
+
+/// The content of the window. Command-Delete deletes the selected ROIs, as
+/// Delete does in the list. The windows are asked about the key before the
+/// menu bar, where it is Delete All ROIs in this Series: left to the menu, it
+/// took every ROI of the viewer behind. While a name, a comment or the filter
+/// is typed, it is the text's.
+final class ROIManagerContentView: NSView {
+    var deleteSelection: (() -> Void)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard let window, window.isKeyWindow, TextEditingMenuKeys.isCommandDelete(event), !TextEditingMenuKeys.isEditingText(in: window) else {
+            return super.performKeyEquivalent(with: event)
+        }
+        deleteSelection?()
+        return true
+    }
+}
+
 /// Window Controller for ROI management
 ///
 /// Implemented in Swift: the Objective-C name, the selectors and
@@ -87,13 +128,19 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
     private var inspector: NSView!
     private var inspectorTitle: NSTextField!
     private var nameField: NSTextField!
+    /// The ROIs the name field was last filled for, and the name it was given.
+    private var nameShown: (rois: Set<ObjectIdentifier>, text: String) = ([], "")
     private var colorWell: NSColorWell!
     private var opacitySlider: NSSlider!
     private var thicknessSlider: NSSlider!
     private var visibleCheck: NSButton!
     private var lockedCheck: NSButton!
     private var selectableCheck: NSButton!
-    private var commentsView: NSTextView!
+    private var commentsView: ROICommentsTextView!
+    /// What was typed in it and is not in the ROIs yet.
+    private var commentEdit = ROICommentEdit<ROI>()
+    /// The undo steps of the edits made here.
+    private let undoSteps = ROIEditSteps()
     private var infoButton: NSButton!
 
     private var items: [AnyObject] = []
@@ -114,6 +161,9 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
     private var measurements: [String: ROIGroupMeasurements] = [:]
     private var measurementTask: Task<Void, Never>?
     private var volumeGeneration = 0
+    private var listedMovie: Int16?
+    /// The title of the nib, before the series listed.
+    private var nibTitle = ""
 
     /// The texts of the nib come from the catalog in a language that has no
     /// copy of it.
@@ -149,6 +199,8 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
                        selector: #selector(roiListModification(_:)),
                        name: NSNotification.Name.OsirixROIChange,
                        object: nil)
+        nc.addObserver(self, selector: #selector(roiListModification(_:)),
+                       name: NSNotification.Name.OsirixRecomputeROI, object: nil)
         nc.addObserver(self,
                        selector: #selector(fireUpdate(_:)),
                        name: NSNotification.Name.OsirixRemoveROI,
@@ -173,9 +225,36 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
 
     // MARK: - Window
 
+    /// Lists the ROIs of `other`, which asked for the window: there is one for
+    /// all the viewers. What is being typed goes to the ROIs it was typed for,
+    /// in the viewer listed until now. Asked again by that viewer, nothing
+    /// changes: its selection and the comment being typed stay.
+    func list(_ other: ViewerController) {
+        guard other !== viewer, !closing else { return }
+        // Ends the editing of a name, in the list or in the inspector.
+        window?.makeFirstResponder(nil)
+        storeComments()
+        syncingSelection = true
+        outline?.deselectAll(nil)
+        syncingSelection = false
+        selectionSequence.removeAll()
+        revealROI = nil
+        areas.removeAllObjects()
+        viewer = other
+        rebuild()
+    }
+
+    /// The series listed, which the names of its ROIs do not tell from another's.
+    private func updateTitle() {
+        guard let viewer else { return }
+        let title = [nibTitle, ViewerROINames.seriesTitle(of: viewer)].filter { !$0.isEmpty }.joined(separator: " - ")
+        if window?.title != title { window?.title = title }
+    }
+
     public override func windowDidLoad() {
         super.windowDidLoad()
         guard let window else { return }
+        nibTitle = window.title
         window.minSize = NSSize(width: 640, height: 320)
         // The nib holds the window at 800 points at the most, the size of the table it showed: the window could
         // not be made as wide as the list and its inspector, and a saved frame came back cut to 800.
@@ -199,7 +278,8 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
     }
 
     private func buildContent(in window: NSWindow) {
-        let content = NSView(frame: window.contentView?.bounds ?? .zero)
+        let content = ROIManagerContentView(frame: window.contentView?.bounds ?? .zero)
+        content.deleteSelection = { [weak self] in self?.deleteROI(nil) }
         window.contentView = content
 
         scopeControl = NSSegmentedControl(labels: [NSLocalizedString("This Slice", comment: "ROI Manager: list the ROIs of the image on screen"),
@@ -243,14 +323,17 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
         let swatch = NSImageCell()
         swatch.imageScaling = .scaleNone
         _ = column("color", "", 18, cell: swatch)
-        let name = column("name", NSLocalizedString("Name", comment: ""), 220)
+        let name = column("name", NSLocalizedString("Name", comment: ""), 184)
         (name.dataCell as? NSTextFieldCell)?.lineBreakMode = .byTruncatingTail
         name.isEditable = true
         name.minWidth = 80
         outline.outlineTableColumn = name
         _ = column("slice", NSLocalizedString("Slice", comment: "ROI Manager column"), 70)
         _ = column("count", "#", 40)
-        _ = column("measure", NSLocalizedString("Measure", comment: "ROI Manager column: area of a ROI, volume of a group"), 110)
+        // Room for a volume and its mark of incomplete.
+        let measure = column("measure", NSLocalizedString("Measure", comment: "ROI Manager column: area of a ROI, volume of a group"), 146)
+        (measure.dataCell as? NSTextFieldCell)?.lineBreakMode = .byTruncatingTail
+        _ = column("scaleSource", NSLocalizedString("Scale source", comment: "Origin of a measured distance or area"), 138)
         let diameters = column("diameters", NSLocalizedString("3D diameters (mm)", comment: "ROI Manager column"), 174)
         diameters.headerToolTip = NSLocalizedString("Longest 3D distance × maximum width perpendicular to it × thickness perpendicular to both.", comment: "ROI Manager diameters")
         diameters.headerCell.alignment = .center
@@ -368,7 +451,7 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
         visibleCheck = check(NSLocalizedString("Visible", comment: ""), #selector(inspectorCheckChanged(_:)))
         lockedCheck = check(NSLocalizedString("Locked", comment: ""), #selector(inspectorCheckChanged(_:)))
         selectableCheck = check(NSLocalizedString("Selectable", comment: ""), #selector(inspectorCheckChanged(_:)))
-        commentsView = NSTextView()
+        commentsView = ROICommentsTextView()
         commentsView.isRichText = false
         commentsView.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         commentsView.delegate = self
@@ -427,9 +510,10 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
         return Int(viewer.getNumberOfImages()) - 1 - slice
     }
 
-    /// Shows a slice of the viewer's lists.
+    /// Shows a slice of the viewer's lists, the one of a ROI the user chose.
     private func show(slice: Int) {
-        viewer?.setImageIndex(displayed(slice))
+        guard let viewer else { return }
+        ViewerSlices(viewer: viewer).show(index: displayed(slice), movingOthers: true)
     }
 
     private func slices() -> [[AnyObject]] {
@@ -464,6 +548,8 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
         coalescer.rebuilt()
         measurementTask?.cancel()
         volumeGeneration += 1
+        listedMovie = viewer?.curMovieIndex()
+        updateTitle()
         measurements.removeAll(keepingCapacity: true)
         let selected = Set(selectedROIs().map(ObjectIdentifier.init))
         let current = Int(viewer?.imageView()?.curImage ?? 0)
@@ -538,6 +624,7 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
     }
 
     private func area(of roi: ROI) -> Double {
+        guard ROICSVExport.hasArea(typeCode: Int(roi.type.rawValue)) else { return 0 }
         if let area = areas.object(forKey: roi) { return area.doubleValue }
         let area = Double(roi.roiArea())
         areas.setObject(NSNumber(value: area), forKey: roi)
@@ -562,7 +649,11 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
     /// timer: the parameter is not bridged to Notification.
     @objc(roiListModification:)
     public func roiListModification(_ note: NSNotification!) {
-        if let roi = note?.object as? ROI { areas.removeObject(forKey: roi) } else if note?.object == nil { areas.removeAllObjects() }
+        if let roi = note?.object as? ROI {
+            areas.removeObject(forKey: roi)
+        } else if note?.object == nil || note?.name == .OsirixRecomputeROI {
+            areas.removeAllObjects()
+        }
         scheduleRebuild()
     }
 
@@ -573,8 +664,12 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
 
     @objc(currentImageChanged:)
     func currentImageChanged(_ note: NSNotification!) {
-        // The series list does not change with the image on screen.
-        if scope == .slice { scheduleRebuild() }
+        // Every viewer posts it, at each image of a cine too: that of another
+        // viewer changes nothing here.
+        if let view = note?.object as? DCMView, view !== viewer?.imageView(),
+           viewer?.imageViews()?.contains(view) != true { return }
+        // Every phase owns a different series list, even at the same slice.
+        if scope == .slice || listedMovie != viewer?.curMovieIndex() { scheduleRebuild() }
     }
 
     @objc(roiSelected:)
@@ -635,8 +730,11 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
     public func outlineViewSelectionDidChange(_ notification: Notification) {
         let now = selectedRows().map { ObjectIdentifier($0.roi) }
         selectionSequence = selectionSequence.filter(now.contains) + now.filter { !selectionSequence.contains($0) }
+        // A list being made again passes through selections that are not the
+        // user's, and updates the inspector at its end.
+        guard !syncingSelection else { return }
         updateInspector()
-        guard !syncingSelection, let viewer, let view = viewer.imageView() else { return }
+        guard let viewer, let view = viewer.imageView() else { return }
         let rows = selectedRows()
         guard !rows.isEmpty else { return }
         syncingSelection = true
@@ -711,6 +809,23 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
         return cm2 < 1 ? String(format: "%.1f mm²", cm2 * 100) : String(format: "%.2f cm²", cm2)
     }
 
+    private func measureText(_ roi: ROI) -> String {
+        if let length = roi as? HorosVolumeLengthROI { return LengthPresentation.string(millimetres: length.distanceMM) }
+        if roi.type == .tMesure, (roi.points?.count ?? 0) >= 2 {
+            let length = Double(roi.mesureLength(nil))
+            return roi.hasPhysicalScale ? LengthPresentation.string(centimetres: length)
+                : LengthPresentation.string(pixels: length).replacingOccurrences(of: " pix", with: " px")
+        }
+        if let angle = roi.measuredAngle {
+            // With the decimals of its label on the image.
+            return angle.isFinite ? String(format: roi.type == .tAngle ? "%.3f°" : "%.2f°", angle) : "—"
+        }
+        if !roi.hasPhysicalScale, ROICSVExport.hasArea(typeCode: Int(roi.type.rawValue)) {
+            return String(format: "%.2f px²", abs(ViewerROICSVExport.pixelArea(of: roi)))
+        }
+        return Self.areaText(area(of: roi))
+    }
+
     private func checkValue(_ check: ROIManagerCheck, _ roi: ROI) -> Bool {
         switch check {
         case .visible: return !roi.hidden
@@ -729,7 +844,8 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
             case "color": return swatch(roi)
             case "name": return roi.name
             case "slice": return "\(displayed(row.slice) + 1)"
-            case "measure": return Self.areaText(area(of: roi))
+            case "measure": return measureText(roi)
+            case "scaleSource": return roi.measurementScaleLabel
             default: return nil
             }
         }
@@ -741,7 +857,13 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
                 let ends = [displayed(group.firstSlice) + 1, displayed(group.lastSlice) + 1].sorted()
                 return ends[0] == ends[1] ? "\(ends[0])" : "\(ends[0])–\(ends[1])"
             case "count": return "\(group.rows.count)"
+            case "scaleSource":
+                let sources = Set(rois(of: item).map(\.measurementScaleLabel).filter { !$0.isEmpty })
+                return sources.count == 1 ? sources.first : (sources.isEmpty ? nil : "…")
             case "measure":
+                let members = rois(of: item)
+                if members.count == 1, let roi = members.first { return measureText(roi) }
+                if members.contains(where: { !$0.hasPhysicalScale }) { return "—" }
                 if group.sliceCount >= 2 {
                     guard let result = measurements[group.name] else { return "…" }
                     return result.volumeText ?? "—"
@@ -757,6 +879,12 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
         return nil
     }
 
+    public func outlineView(_ outlineView: NSOutlineView, toolTipFor cell: NSCell, rect: NSRectPointer, tableColumn: NSTableColumn?, item: Any, mouseLocation: NSPoint) -> String {
+        guard tableColumn?.identifier.rawValue == "measure", let group = item as? ROIManagerGroup, group.sliceCount >= 2,
+              rois(of: item).allSatisfy(\.hasPhysicalScale) else { return "" }
+        return measurements[group.name]?.gapText ?? ""
+    }
+
     public func outlineView(_ outlineView: NSOutlineView, setObjectValue anObject: Any?, for tableColumn: NSTableColumn?, byItem item: Any?) {
         let column = tableColumn?.identifier.rawValue ?? ""
         if let check = ROIManagerCheck(rawValue: column) {
@@ -766,6 +894,8 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
         }
         guard column == "name" else { return }
         let editedROI = (item as? ROIManagerRow)?.roi as? ROI
+        let former = editedROI?.name ?? (item as? ROIManagerGroup)?.name
+        if former != anObject as? String { undoSteps.record(rois(of: item), in: viewer) }
 
         // ROIs that share a name are one object, renamed together on every
         // slice. "Unnamed" ones were never grouped by the user: only the
@@ -774,7 +904,7 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
             editedROI.name = anObject as? String
             NotificationCenter.default.post(name: NSNotification.Name.OsirixROIChange, object: editedROI, userInfo: nil)
         } else {
-            viewer?.renameSeriesROIwithName(editedROI?.name ?? (item as? ROIManagerGroup)?.name, newName: anObject as? String)
+            viewer?.renameSeriesROIwithName(former, newName: anObject as? String)
         }
 
         scheduleRebuild()
@@ -789,6 +919,7 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
 
     private func set(_ check: ROIManagerCheck, to value: Bool, for rois: [ROI]) {
         guard !rois.isEmpty else { return }
+        if rois.contains(where: { checkValue(check, $0) != value }) { undoSteps.record(rois, in: viewer) }
         for roi in rois {
             switch check {
             case .visible: roi.hidden = !value
@@ -808,70 +939,130 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
         set(check, to: value, for: selectedROIs())
     }
 
+    private func announceChange(of roi: ROI?) {
+        NotificationCenter.default.post(name: NSNotification.Name.OsirixROIChange, object: roi, userInfo: nil)
+    }
+
     @objc func nameEdited(_ sender: Any?) {
         let rois = selectedROIs()
         guard !rois.isEmpty, !nameField.stringValue.isEmpty else { return }
         let names = Set(rois.map { $0.name ?? "" })
+        if names != [nameField.stringValue] { undoSteps.record(rois, in: viewer) }
         if rois.count == 1, let roi = rois.first, ROIObjectJoin.isUnnamed(roi.name) {
             roi.name = nameField.stringValue
-            NotificationCenter.default.post(name: NSNotification.Name.OsirixROIChange, object: roi, userInfo: nil)
+            announceChange(of: roi)
         } else if names.count == 1, let name = names.first, !ROIObjectJoin.isUnnamed(name) {
             viewer?.renameSeriesROIwithName(name, newName: nameField.stringValue)
         } else {
             for roi in rois { roi.name = nameField.stringValue }
-            NotificationCenter.default.post(name: NSNotification.Name.OsirixROIChange, object: rois.first, userInfo: nil)
+            announceChange(of: rois.first)
         }
         scheduleRebuild()
     }
 
+    /// The colour of the well as a ROI keeps it.
+    private var colorInWell: RGBColor? {
+        guard let color = colorWell.color.usingColorSpace(.genericRGB) else { return nil }
+        return RGBColor(red: UInt16(color.redComponent * 65535), green: UInt16(color.greenComponent * 65535), blue: UInt16(color.blueComponent * 65535))
+    }
+
     @objc func colorChanged(_ sender: Any?) {
-        guard let color = colorWell.color.usingColorSpace(.genericRGB) else { return }
-        let rgb = RGBColor(red: UInt16(color.redComponent * 65535), green: UInt16(color.greenComponent * 65535), blue: UInt16(color.blueComponent * 65535))
-        for roi in selectedROIs() { roi.setColor(rgb, globally: false) }
+        guard let rgb = colorInWell else { return }
+        let rois = selectedROIs()
+        if rois.contains(where: { !ROIEditSteps.sameColor($0.rgbcolor, rgb) }) { undoSteps.record(.color, of: rois, in: viewer) }
+        for roi in rois { roi.setColor(rgb, globally: false) }
+        // What draws a ROI elsewhere, as the planes of an MPR do a point, is told of its colour.
+        for roi in rois { announceChange(of: roi) }
         viewer?.imageView()?.needsDisplay = true
         outline.reloadData(forRowIndexes: IndexSet(0..<outline.numberOfRows), columnIndexes: IndexSet(integer: 0))
     }
 
     @objc func opacityChanged(_ sender: Any?) {
-        for roi in selectedROIs() { roi.setOpacity(opacitySlider.floatValue, globally: false) }
+        let rois = selectedROIs(), opacity = opacitySlider.floatValue
+        if rois.contains(where: { $0.opacity != opacity }) { undoSteps.record(.opacity, of: rois, in: viewer) }
+        for roi in rois { roi.setOpacity(opacity, globally: false) }
         viewer?.imageView()?.needsDisplay = true
     }
 
     @objc func thicknessChanged(_ sender: Any?) {
-        for roi in selectedROIs() { roi.setThickness(thicknessSlider.floatValue, globally: false) }
+        // A ROI keeps the thickness rounded.
+        let rois = selectedROIs(), thickness = thicknessSlider.floatValue.rounded()
+        if rois.contains(where: { $0.thickness != thickness }) { undoSteps.record(.thickness, of: rois, in: viewer) }
+        for roi in rois { roi.setThickness(thickness, globally: false) }
         viewer?.imageView()?.needsDisplay = true
+    }
+
+    public func textDidChange(_ notification: Notification) {
+        guard (notification.object as AnyObject?) === commentsView else { return }
+        // The string of the view still wraps its storage: NSString(string:) copies it.
+        commentEdit.type(NSString(string: commentsView.string) as String)
     }
 
     public func textDidEndEditing(_ notification: Notification) {
         guard (notification.object as AnyObject?) === commentsView else { return }
-        for roi in selectedROIs() { roi.comments = commentsView.string }
+        storeComments()
+    }
+
+    /// The text view does not end its editing when the window is left for the viewer.
+    @objc(windowDidResignKey:)
+    public func windowDidResignKey(_ notification: NSNotification!) {
+        storeComments()
+    }
+
+    /// Stores the comment typed, as one undo step, in the ROIs it was typed
+    /// for: those the viewer still lists, not the ones an undo replaced.
+    private func storeComments() {
+        guard let edit = commentEdit.take() else { return }
+        commentsView.placeholder = ""
+        guard let viewer else { return }
+        let rois = ROIEditSteps.listed(edit.owners, in: viewer).filter { ($0.comments ?? "") != edit.text }
+        undoSteps.record(rois, in: viewer)
+        for roi in rois { roi.comments = edit.text }
     }
 
     private func updateInspector() {
         guard inspectorTitle != nil else { return }
         let rois = selectedROIs()
+        // The list was made again under the comment being typed: it stays in
+        // the field. With another selection it is stored first.
+        let typing = commentEdit.waits(for: rois)
+        if !typing { storeComments() }
         let controls: [NSControl] = [nameField, colorWell, opacitySlider, thicknessSlider, visibleCheck, lockedCheck, selectableCheck, infoButton]
         for control in controls { control.isEnabled = !rois.isEmpty }
         commentsView.isEditable = !rois.isEmpty
         guard let first = rois.first else {
             inspectorTitle.stringValue = NSLocalizedString("No ROI selected", comment: "ROI Manager inspector")
             nameField.stringValue = ""
-            commentsView.string = ""
+            nameShown = ([], "")
+            showComments(of: [])
             return
         }
         let names = Set(rois.map { $0.name ?? "" })
         inspectorTitle.stringValue = rois.count == 1 ? (first.name ?? "")
             : String(format: NSLocalizedString("%ld ROIs", comment: "ROI Manager inspector: how many are selected"), rois.count)
-        nameField.stringValue = names.count == 1 ? (names.first ?? "") : ""
+        // A name being typed for these ROIs stays while they keep the one the
+        // field was given: a change of colour makes the list again under it.
+        let name = names.count == 1 ? (names.first ?? "") : "", owners = Set(rois.map(ObjectIdentifier.init))
+        if nameField.currentEditor() == nil || nameShown != (owners, name) { nameField.stringValue = name }
+        nameShown = (owners, name)
         nameField.placeholderString = names.count == 1 ? NSLocalizedString("Name", comment: "") : NSLocalizedString("Several names", comment: "ROI Manager inspector")
         let rgb = first.rgbcolor
-        colorWell.color = NSColor(calibratedRed: CGFloat(rgb.red) / 65535, green: CGFloat(rgb.green) / 65535, blue: CGFloat(rgb.blue) / 65535, alpha: 1)
+        // Left alone when it has that colour: given again while the colour panel is open, it would change the panel's.
+        if !(colorInWell.map { ROIEditSteps.sameColor($0, rgb) } ?? false) {
+            colorWell.color = NSColor(calibratedRed: CGFloat(rgb.red) / 65535, green: CGFloat(rgb.green) / 65535, blue: CGFloat(rgb.blue) / 65535, alpha: 1)
+        }
         opacitySlider.floatValue = first.opacity
         thicknessSlider.floatValue = first.thickness
         visibleCheck.state = NSControl.StateValue(rawValue: ROIManagerModel.state(of: rois.map { !$0.hidden }))
         lockedCheck.state = NSControl.StateValue(rawValue: ROIManagerModel.state(of: rois.map(\.locked)))
         selectableCheck.state = NSControl.StateValue(rawValue: ROIManagerModel.state(of: rois.map(\.selectable)))
-        commentsView.string = Set(rois.map { $0.comments ?? "" }).count == 1 ? (first.comments ?? "") : ""
+        if !typing { showComments(of: rois) }
+    }
+
+    private func showComments(of rois: [ROI]) {
+        commentEdit.show(rois, comments: rois.map { $0.comments ?? "" })
+        commentsView.string = commentEdit.text
+        commentsView.placeholder = commentEdit.differs ? NSLocalizedString("Several comments", comment: "ROI Manager inspector: the selected ROIs have different comments") : ""
     }
 
     @objc func showInfo(_ sender: Any?) {
@@ -894,7 +1085,9 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
     @objc func setGroupedFromMenu(_ sender: NSMenuItem) {
         // A group is selected and deleted together, as -setSelectedROIsGrouped: makes it.
         let groupID: TimeInterval = sender.tag == 1 ? Date.timeIntervalSinceReferenceDate : 0
-        for roi in selectedROIs() { roi.groupID = groupID }
+        let rois = selectedROIs()
+        if rois.contains(where: { $0.groupID != groupID }) { undoSteps.record(rois, in: viewer) }
+        for roi in rois { roi.groupID = groupID }
         NotificationCenter.default.post(name: NSNotification.Name.OsirixROIChange, object: nil, userInfo: nil)
     }
 
@@ -1017,7 +1210,7 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
     /// the window used to save, kept for the callers of this selector.
     @objc(writeCSVToURL:error:)
     func writeCSV(to url: URL) throws {
-        var table = [ROIManagerModel.csvHeader]
+        var table = [ROIManagerModel.csvHeader + ["Scale Source"]]
         for row in ROIManagerModel.rows(of: items) {
             guard let roi = row.roi as? ROI else { continue }
             var s = ROIManagerStatistics()
@@ -1025,7 +1218,7 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
                 pix.computeROI(roi, &s.mean, &s.total, &s.deviation, &s.minimum, &s.maximum)
             }
             table.append(ROIManagerModel.csvRecord(name: roi.name ?? "", slice: displayed(row.slice), areaCm2: area(of: roi), statistics: s,
-                                                   hidden: roi.hidden, locked: roi.locked, comments: roi.comments ?? ""))
+                                                   hidden: roi.hidden, locked: roi.locked, comments: roi.comments ?? "") + [roi.measurementScaleCode])
         }
         try StudyMetadataExport.data(forCSV: StudyMetadataExport.csv(fromRows: table)).write(to: url, options: .atomic)
     }
@@ -1037,6 +1230,8 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
     @objc(CloseViewerNotification:)
     func CloseViewerNotification(_ note: NSNotification!) {
         if (note.object as AnyObject?) === viewer {
+            // Before the viewer saves its ROIs, which it does next.
+            storeComments()
             // A viewer that changes its data (a plane change, another
             // series) posts it too, and stays: the list follows its new ROIs.
             if viewer?.horos_windowWillClose == false {
@@ -1054,6 +1249,7 @@ public final class ROIManagerController: NSWindowController, NSOutlineViewDataSo
 
     @objc(windowWillClose:)
     public func windowWillClose(_ notification: NSNotification!) {
+        storeComments()
         closing = true
         measurementTask?.cancel()
         window?.acceptsMouseMovedEvents = false

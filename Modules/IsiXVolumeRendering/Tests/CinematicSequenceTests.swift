@@ -26,3 +26,15 @@ import IsiXVolumeRendering
     #expect(sequence.append(Data(count: 16)) == Data(count: 16))
     #expect(sequence.count == 1)
 }
+
+@Test func shadowControlsDoNotReplaceCinematicOrProjectionLighting() {
+    #expect(VolumeShadowSettings().strength == 0)
+    #expect(VolumeShadowSettings(enabled: true, intensity: .nan).strength == 0)
+    #expect(VolumeShadowSettings(enabled: true, intensity: -1).strength == 0)
+    #expect(VolumeShadowSettings(enabled: true, intensity: 2).strength == 1)
+    for flag in 0...7 {
+        let supported = VolumeShadowSettings.supported(composite: flag != 1, shaded: flag != 2, rgb: flag == 3,
+                                                       fused: flag == 4, stereo: flag == 5, masks: flag == 6, cinematic: flag == 7)
+        #expect(supported == (flag == 0))
+    }
+}

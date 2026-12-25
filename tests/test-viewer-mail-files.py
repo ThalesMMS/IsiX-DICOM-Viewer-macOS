@@ -15,7 +15,7 @@ s=sources.source_text('ViewerImageExporter')
 m=s.index('    func endImageSheet(');e=s.index('\n    }\n',m)
 method=s[m:e]
 a=method.index('if !((bitmapData as NSData?)?.write(toFile: jpegFile, atomically: true) ?? false) {')
-b=method.index('\n\n                JPEGExif.addExif(',a)
+b=method.index('\n                } else {',a)
 write=method[a:b]
 a=method.index('// The attachments in the order the images were written.')
 b=method.index('MailDraftComposer.compose(subject:',a)
@@ -34,7 +34,11 @@ for scenario in 0..<3 {
         var bitmapData: Data? = "synthetic image output".data(using: .utf8)
         if scenario == 1 && i == 1 { jpegFile = (root as NSString).appendingPathComponent("missing/0001.jpg") }
         if scenario == 2 && i == 0 { bitmapData = nil }
+        let goesOn = { () -> Bool in
         WRITE
+            return true
+        }()
+        if !goesOn { break }
     }
     if sharedImageExportFailed != (scenario != 0) { exit(1) }
     if mailExportFiles.count != (scenario == 0 ? 3 : scenario == 1 ? 1 : 0) { exit(2) }

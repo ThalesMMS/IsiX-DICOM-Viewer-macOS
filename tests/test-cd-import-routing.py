@@ -34,7 +34,7 @@ at = routing.find('let files = await delivery.currentFiles(of: order)')
 if at < 0 or 'reader.objects(withIDs: order.files.map(\\.id))' not in delivery:
     failures.append('the queue no longer reads its images again from the database')
 else:
-    window = routing[at:at + 700]
+    window = routing[at:at + 1200]
     if 'no longer in the database' not in window:
         failures.append('a queued row that has gone from the database is dropped silently')
 

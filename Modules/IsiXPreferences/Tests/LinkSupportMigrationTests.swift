@@ -57,7 +57,7 @@ import Testing
     }
 
     @Test func theRegisteredValuesAreClosed() {
-        let factory = DefaultPreferences.defaults(in: testEnvironment, store: MemoryPreferences()) as? [String: Any] ?? [:]
+        let factory = DefaultPreferences.defaults(in: testEnvironment) as? [String: Any] ?? [:]
         #expect(factory["httpXMLRPCServer"].map { "\($0)" } == "0")
         #expect(factory["httpXMLRPCServerAccessScope"].map { "\($0)" } == "0")
         #expect(factory["LinkSchemeSupport"].map { "\($0)" } == "0")

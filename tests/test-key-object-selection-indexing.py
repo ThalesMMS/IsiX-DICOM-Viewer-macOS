@@ -20,6 +20,8 @@ indexer does and saves; the cases are the images before the documents, the
 documents before the images, both in one import, images in two imports after
 the document, and an image the user took out of the key images, which stays out
 when another image arrives. CT4, which no document lists, is never marked.
+Multi-frame cases exercise repeated references, frame numbers outside the
+instance, whole-instance selection and manual removal of a single frame.
 
 The indexer's wiring (the rows it hands over, the call before the save) and
 the Xcode target are checked in the sources. Exits 2 when the Debug build's
@@ -101,6 +103,7 @@ import Foundation
 
 @objc(DicomImage) final class DicomImage: NSManagedObject {
     @NSManaged var sopUID: String?
+    @NSManaged var frameID: NSNumber!
     @NSManaged var path: String?
     @NSManaged var storedIsKeyImage: NSNumber!
     @NSManaged var series: DicomSeries!
@@ -142,6 +145,7 @@ func model() -> NSManagedObjectModel {
     study.properties = [attribute("studyInstanceUID", .stringAttributeType), studySeries]
     series.properties = [attribute("seriesSOPClassUID", .stringAttributeType), seriesStudy, seriesImages]
     image.properties = [attribute("sopUID", .stringAttributeType), attribute("path", .stringAttributeType),
+                        attribute("frameID", .integer32AttributeType),
                         attribute("storedIsKeyImage", .booleanAttributeType), imageSeries]
     let m = NSManagedObjectModel(); m.entities = [study, series, image]; return m
 }
@@ -153,6 +157,7 @@ import Foundation
 
 let folder = CommandLine.arguments[1]
 let study = "@@STUDY@@", other = "@@OTHER@@", ct = "@@CT@@"
+let enhancedCT = "1.2.840.10008.5.1.4.1.1.2.1"
 let kosClass = "1.2.840.10008.5.1.4.1.1.88.59"
 nonisolated(unsafe) var failures = 0
 func check(_ condition: Bool, _ what: String) {
@@ -160,7 +165,7 @@ func check(_ condition: Bool, _ what: String) {
 }
 
 // The documents, as ViewerKeyObjectDocument writes them.
-func writeDocument(_ name: String, code: String, meaning: String, images: [String]) -> String {
+func writeDocument(_ name: String, code: String, meaning: String, images: [String], frames: [String?] = []) -> String {
     let path = (folder as NSString).appendingPathComponent(name)
     let document = IsiXDCMTKStructuredReport()
     document.createNewDocument(.keyObjectSelection)
@@ -170,9 +175,14 @@ func writeDocument(_ name: String, code: String, meaning: String, images: [Strin
         document.setValue("1", of: .instanceNumber)
         document.addRootContainer(withCode: code, scheme: "DCM", meaning: meaning)
         check(document.setRootTemplate(identifier: "2010", mappingResource: "DCMR"), "the template of \(name)")
-        for image in images {
-            check(document.addSelectedImage(sopClass: ct, instance: image, frames: nil), "\(image) listed in \(name)")
-            try document.addEvidence(study: study, series: study + ".1", sopClass: ct, instance: image)
+        var evidence = Set<String>()
+        let sopClass = frames.isEmpty ? ct : enhancedCT
+        for (index, image) in images.enumerated() {
+            let numbers = frames.isEmpty ? nil : frames[index]
+            check(document.addSelectedImage(sopClass: sopClass, instance: image, frames: numbers), "\(image) listed in \(name)")
+            if evidence.insert(image).inserted {
+                try document.addEvidence(study: study, series: study + ".1", sopClass: sopClass, instance: image)
+            }
         }
         try document.prepareFile(withEncapsulatedDocument: nil, seriesInstanceUID: nil)
     } catch {
@@ -220,7 +230,7 @@ final class Database {
         return made
     }
 
-    enum File { case image(String, study: String), document(String) }
+    enum File { case image(String, study: String, frame: Int? = nil), document(String) }
 
     /// One import, as the indexer makes it: the rows, the marking, the save.
     func importFiles(_ files: [File]) {
@@ -229,9 +239,10 @@ final class Database {
             for file in files {
                 let image = NSEntityDescription.insertNewObject(forEntityName: "Image", into: context) as! DicomImage
                 switch file {
-                case .image(let uid, let studyUID):
+                case .image(let uid, let studyUID, let frame):
                     image.sopUID = uid
-                    image.series = seriesRow(ct, in: studyRow(studyUID))
+                    image.frameID = frame.map { NSNumber(value: $0) }
+                    image.series = seriesRow(frame == nil ? ct : enhancedCT, in: studyRow(studyUID))
                 case .document(let path):
                     image.sopUID = (path as NSString).lastPathComponent
                     image.path = path
@@ -255,6 +266,14 @@ final class Database {
     }
 
     func image(_ uid: String) -> DicomImage? { (fetch("Image") as [DicomImage]).first { $0.sopUID == uid } }
+
+    func keyFrames() -> [Int] {
+        context.performAndWait {
+            context.reset()
+            return (fetch("Image") as [DicomImage]).filter { $0.isKeyImage()?.boolValue == true }
+                .map { $0.frameID.intValue + 1 }.sorted()
+        }
+    }
 }
 
 let ct1 = study + ".1.1", ct2 = study + ".1.2", ct3 = study + ".1.3", ct4 = study + ".1.4", ct5 = study + ".1.5"
@@ -304,6 +323,35 @@ together.context.performAndWait {
 }
 together.importFiles([.image(ct5, study: study)])
 check(together.keyImages() == [ct2], "an image taken out stays out when another arrives: \(together.keyImages())")
+
+let multiframe: [Database.File] = (0..<4).map { .image(ct1, study: study, frame: $0) }
+let cases: [(String, [String?], [Int])] = [
+    ("subset", ["1,3"], [1, 3]), ("single", ["2"], [2]), ("repeated", ["1,3", "2,3"], [1, 2, 3]),
+    ("outside", ["5"], []), ("unrestricted", [nil], [1, 2, 3, 4]), ("whole", ["2", nil], [1, 2, 3, 4])
+]
+for (name, lists, expectedFrames) in cases {
+    let instances = Array(repeating: ct1, count: lists.count)
+    let file = writeDocument(name + ".dcm", code: "113000", meaning: "Of Interest", images: instances, frames: lists)
+    check(IsiXDCMTKStructuredReportReader.referencedImageInstances(ofReportAtPath: file) == instances,
+          "\(name) legacy UID list preserves repeated items")
+    let selection: [Database.File] = [.document(file)]
+    let orders = [[multiframe, selection], [selection, multiframe], [selection + multiframe]]
+    for (order, batches) in orders.enumerated() {
+        let db = Database("\(name)-\(order)")
+        for batch in batches { db.importFiles(batch) }
+        let result = db.keyFrames()
+        check(result == expectedFrames, "\(name) order \(order) marked frames \(result), expected \(expectedFrames)")
+    }
+}
+let split = Database("split")
+split.importFiles([.document(folder + "/subset.dcm"), multiframe[0]])
+check(split.keyFrames() == [1], "the first frame was selected")
+split.context.performAndWait {
+    split.image(ct1)?.storedIsKeyImage = nil
+    try! split.context.save()
+}
+split.importFiles(Array(multiframe.dropFirst()))
+check(split.keyFrames() == [3], "a manually cleared frame stays clear when other frames of the same UID arrive")
 
 exit(failures == 0 ? 0 : 1)
 '''
@@ -355,4 +403,4 @@ if failures:
     sys.exit(1)
 print('PASS: a Key Object Selection Document "Of Interest" written by the adapter marks the images of its study it '
       'lists, whether it is indexed before, after or with them, and not the others, those of another study, nor those '
-      'of a document of another title; an image taken out stays out; the indexer hands its images over before the save')
+      'of a document of another title; selected frames persist in every order, and manual removals stay out')

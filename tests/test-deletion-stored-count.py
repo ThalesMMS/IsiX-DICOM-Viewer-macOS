@@ -8,7 +8,9 @@ Deleting without asking (StudyDeletionJob.proceedDelete, which
 
 The part of proceedDelete after the images are deleted, DicomStudy's noFiles and
 series and DicomSeries' noFiles and horosImages are compiled from the sources, over a
-real SQLite store, with stand-ins for what is around them. The count is taken after
+real SQLite store, with stand-ins for what is around them. A study whose last shown
+image went stays while it has pictures of a class the app does not know, which no list
+shows, and goes with those of a segmentation or an object without a picture. The count is taken after
 the save, for until then each of those accessors walks all that was deleted, and in
 a large deletion that took more than twice as long; so a study that went, which has
 no context by then, must not be asked, and a deletion that could not be saved stores
@@ -60,6 +62,12 @@ END = next((end for end in ENDS if deletion and end in deletion), None)
 if deletion is None or START not in deletion or END is None:
     sys.exit('FAIL: the deletion in StudyDeletionJob.swift changed shape; this test is stale')
 tail = deletion[deletion.index(START):deletion.index(END)]
+# Which studies are left empty, the default of proceedDelete's parameter; an earlier revision decides in the tail.
+LEFTOVER = 'leftover: (DicomStudy) -> StudyDeletion.Leftover = '
+leftover = deletion[deletion.index(LEFTOVER):] if LEFTOVER in deletion else ''
+leftover = leftover[:leftover.index(') -> Bool {')] if leftover else 'leftover = 0'
+RULE = 'nonisolated static func leftover(of study: DicomStudy)'
+rule = 'enum StudyDeletionJob {\n    ' + member(deletion, RULE) + '\n}\n' if RULE in deletion else ''
 
 HARNESS = r'''
 import CoreData
@@ -73,6 +81,7 @@ enum DICOMSOPClass {
     static func isStructuredReport(_ uid: String?) -> Bool { uid == "SR" }
     static func isPresentationState(_ uid: String?) -> Bool { uid == "PR" }
     static func isSupportedPrivateClasses(_ uid: String?) -> Bool { uid == "PRIVATE" }
+    static func isUnrecognized(_ uid: String?) -> Bool { uid == "UNKNOWN" }
 }
 // The guards of HorosObjCException+Guards.swift, running each body.
 enum HorosObjCException {
@@ -106,6 +115,10 @@ func dicomSeriesIntValue(_ object: Any?) -> Int32 { (object as? NSNumber)?.int32
 
 @objc(DicomImage) final class DicomImage: NSManagedObject {
     @NSManaged var numberOfFrames: NSNumber?
+    /// The side of its frames; the 1 of an object without a picture.
+    @NSManaged var side: NSNumber?
+    func width() -> NSNumber! { side }
+    func height() -> NSNumber! { side }
 }
 
 @objc(DicomSeries) final class DicomSeries: NSManagedObject {
@@ -126,11 +139,12 @@ func dicomSeriesIntValue(_ object: Any?) -> Int32 { (object as? NSNumber)?.int32
     var studyInstanceUID: String? { name }
     @objc func modalities() -> String { "CT" }
     func imageSeries() -> NSArray? {
-        NSArray(array: (series?.allObjects ?? []).filter { ($0 as? DicomSeries)?.seriesSOPClassUID != "SR" })
+        NSArray(array: (series?.allObjects ?? []).filter { !["SR", "SEG", "UNKNOWN"].contains(($0 as? DicomSeries)?.seriesSOPClassUID) })
     }
     //STUDY
 }
 
+//RULE
 final class Database {
     var dataBaseDirPath: String? = nil
     var saves: (() throws -> Void)
@@ -140,7 +154,9 @@ final class Database {
     }
 }
 
+final class OpenReports { func forget(rows: Set<NSManagedObjectID>) {} }
 final class Browser {
+    let horos_reportFilesToCheck: OpenReports? = OpenReports()
     // The tail reads the browser as the job does, and as the browser itself did.
     var browser: Browser { self }
     var comparativePatientUID: String? = nil
@@ -151,6 +167,8 @@ final class Browser {
         var refreshComparative = false
         var saveError: NSError?
         var deletionSaved = false
+        var deletionInterrupted = false
+        let //LEFTOVER
         N2ManagedObjectContextPerformAndWait(context) {
         //TAIL
         _ = refreshComparative
@@ -190,7 +208,7 @@ func model() -> NSManagedObjectModel {
     study.properties = [attribute("name", .stringAttributeType), attribute("numberOfImages", .integer32AttributeType), attribute("modality", .stringAttributeType), studySeries]
     series.properties = [attribute("name", .stringAttributeType), attribute("numberOfImages", .integer32AttributeType), attribute("thumbnail", .binaryDataAttributeType),
                          attribute("seriesSOPClassUID", .stringAttributeType), seriesStudy, seriesImages]
-    image.properties = [attribute("numberOfFrames", .integer32AttributeType), imageSeries]
+    image.properties = [attribute("numberOfFrames", .integer32AttributeType), attribute("side", .integer32AttributeType), imageSeries]
     let model = NSManagedObjectModel()
     model.entities = [study, series, image]
     return model
@@ -208,7 +226,7 @@ let path = CommandLine.arguments[1]
 let schema = model()
 let context = open(path, schema)
 context.performAndWait {
-    func add(_ name: String, _ seriesOf: [(String, String?, Int, Int32)]) -> DicomStudy {
+    func add(_ name: String, side: Int32 = 64, _ seriesOf: [(String, String?, Int, Int32)]) -> DicomStudy {
         let study = NSEntityDescription.insertNewObject(forEntityName: "Study", into: context) as! DicomStudy
         study.name = name
         for (seriesName, uid, count, frames) in seriesOf {
@@ -219,6 +237,7 @@ context.performAndWait {
             for _ in 0..<count {
                 let image = NSEntityDescription.insertNewObject(forEntityName: "Image", into: context) as! DicomImage
                 image.numberOfFrames = NSNumber(value: frames)
+                image.side = NSNumber(value: uid == "UNKNOWN" ? side : 64)
                 image.setValue(series, forKey: "series")
             }
             series.numberOfImages = NSNumber(value: frames > 1 ? 0 - Int32(count) : Int32(count))
@@ -229,10 +248,15 @@ context.performAndWait {
     // KEEP loses an image of K1 and all of K3; K2 is untouched, and the report in
     // KEEP-SR is not counted. FRAMES keeps one multi-frame image of two. WHOLE goes.
     // REFUSED is a deletion the store does not take: it stays as it was.
+    // UNSEEN loses the only series shown, and has pictures of a class the app does not
+    // know; WHOLE-MASK has a segmentation then, and WHOLE-PLAN an object without a picture.
     let keep = add("KEEP", [("K1", "CT", 3, 1), ("K2", "CT", 2, 1), ("K3", "CT", 1, 1), ("KEEP-SR", "SR", 1, 1)])
     let frames = add("FRAMES", [("F1", "CT", 2, 5)])
     let whole = add("WHOLE", [("W1", "CT", 2, 1)])
     let refused = add("REFUSED", [("R1", "CT", 2, 1)])
+    let unseen = add("UNSEEN", [("U1", "CT", 1, 1), ("U2", "UNKNOWN", 2, 1)])
+    let mask = add("WHOLE-MASK", [("M1", "CT", 1, 1), ("M2", "SEG", 1, 1)])
+    let plan = add("WHOLE-PLAN", side: 1, [("P1", "CT", 1, 1), ("P2", "UNKNOWN", 1, 1)])
     try! context.save()
 
     func series(_ study: DicomStudy, _ name: String) -> DicomSeries {
@@ -240,8 +264,9 @@ context.performAndWait {
     }
     func images(_ series: DicomSeries) -> [NSManagedObject] { return (series.value(forKey: "images") as! NSSet).allObjects as! [NSManagedObject] }
     let k1 = series(keep, "K1"), k3 = series(keep, "K3"), f1 = series(frames, "F1"), w1 = series(whole, "W1")
-    for image in [images(k1).first!] + images(k3) + [images(f1).first!] + images(w1) { context.delete(image) }
-    Browser().finish(NSSet(array: [k1, k3, f1, w1]), NSSet(array: [keep, frames, whole]), context: context) { try context.save() }
+    let last = [series(unseen, "U1"), series(mask, "M1"), series(plan, "P1")]
+    for image in [images(k1).first!] + images(k3) + [images(f1).first!] + images(w1) + last.flatMap(images) { context.delete(image) }
+    Browser().finish(NSSet(array: [k1, k3, f1, w1] + last), NSSet(array: [keep, frames, whole, unseen, mask, plan]), context: context) { try context.save() }
     print("left unsaved:", context.hasChanges)
 
     let r1 = series(refused, "R1")
@@ -264,6 +289,7 @@ reading.performAndWait {
 
 source = HARNESS.replace('//SERIES', member(series, 'public func horosImages()') + '\n' + member(series, '@objc public func noFiles()')) \
                 .replace('//STUDY', member(study, '@objc public dynamic var series: NSSet!') + '\n' + member(study, '@objc public dynamic func noFiles()')) \
+                .replace('//RULE', rule).replace('//LEFTOVER', leftover) \
                 .replace('//TAIL', tail)
 
 EXPECTED = {
@@ -271,6 +297,8 @@ EXPECTED = {
     'study KEEP 4',
     # Multi-frame images are stored negative, and the albums read the absolute value.
     'study FRAMES -1',
+    # The class nobody knows is counted as noFiles counts it, and its series stays.
+    'study UNSEEN 2', 'series U2 2',
     'series K1 2', 'series K2 2', 'series F1 -1',
     # Not saved: as it was, and the image is there.
     'study REFUSED 2', 'series R1 2',
@@ -279,9 +307,13 @@ with tempfile.TemporaryDirectory(prefix='horos-deletion-count-') as folder:
     folder = Path(folder)
     (folder / 'main.swift').write_text(source, encoding='utf-8')
     # With the rules the deletion asks (StudyDeletion, ComparativeHistory), as the module has them.
-    rules = root / 'Modules/IsiXDatabase/Sources/StudyListRowRules.swift'
-    titles = root / 'Modules/IsiXDatabase/Sources/StudyListColumnTitles.swift'
-    built = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-suppress-warnings', str(folder / 'main.swift'), str(rules), str(titles), '-o', str(folder / 'test')],
+    # An earlier revision has no StoredBirthDate.
+    names = ('StudyListRowRules.swift', 'StudyListColumnTitles.swift', 'StoredBirthDate.swift')
+    texts = {name: read(f'Modules/IsiXDatabase/Sources/{name}') for name in names}
+    rules = [folder / name for name, text in texts.items() if text is not None]
+    for copy in rules:
+        copy.write_text(texts[copy.name], encoding='utf-8')
+    built = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-suppress-warnings', str(folder / 'main.swift'), *map(str, rules), '-o', str(folder / 'test')],
                            capture_output=True, text=True, timeout=200)
     if built.returncode:
         sys.exit('FAIL: does not compile:\n' + built.stderr[-2500:])
@@ -291,7 +323,7 @@ with tempfile.TemporaryDirectory(prefix='horos-deletion-count-') as folder:
 
 found = set(run.stdout.splitlines())
 failures = [f'not stored: {line}' for line in sorted(EXPECTED - found)]
-failures += [f'still in the index: {line}' for line in sorted(found) if line.split()[1] in ('WHOLE', 'K3', 'W1')]
+failures += [f'still in the index: {line}' for line in sorted(found) if line.split()[1] in ('WHOLE', 'WHOLE-MASK', 'WHOLE-PLAN', 'K3', 'W1', 'U1')]
 if 'left unsaved: true' in found:
     failures.append('the count was left in the context, not in the file')
 if 'where study.managedObjectContext != nil' not in tail:

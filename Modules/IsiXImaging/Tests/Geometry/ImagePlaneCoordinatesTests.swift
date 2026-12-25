@@ -59,6 +59,42 @@ struct ImagePlaneCoordinatesTests {
         }
     }
 
+    /// The shift between two images of columns 0.977 and 4.07 mm apart, and of rows as given, centred on the same point of the patient.
+    private func concentricDelta(_ cosines: [Double], rowSpacing: (Double, Double)) -> CGPoint {
+        let centre = SIMD3(12.5, -81.25, 433.0)
+        func plane(_ o: UnsafePointer<Double>, _ sx: Double, _ sy: Double, _ width: Int, _ height: Int) -> ImagePlaneCoordinates.Plane {
+            let along = Double(width - 1) / 2 * sx, down = Double(height - 1) / 2 * sy
+            let origin = centre - along * SIMD3(o[0], o[1], o[2]) - down * SIMD3(o[3], o[4], o[5])
+            return .init(originX: origin.x, originY: origin.y, originZ: origin.z, spacingX: sx, spacingY: sy, width: width, height: height, orientation: o)
+        }
+        return cosines.withUnsafeBufferPointer { o in
+            ImagePlaneCoordinates.originDelta(destination: plane(o.baseAddress!, 0.977, rowSpacing.0, 512, 327),
+                                              sender: plane(o.baseAddress!, 4.07, rowSpacing.1, 168, 110), senderRatio: rowSpacing.1 / 4.07)
+        }
+    }
+
+    @Test(arguments: [("axial, supine", [1.0, 0, 0, 0, 1, 0, 0, 0, 1]), ("axial, prone", [-1, 0, 0, 0, -1, 0, 0, 0, 1]),
+                      ("coronal", [1, 0, 0, 0, 0, -1, 0, 1, 0]), ("sagittal", [0, 1, 0, 0, 0, -1, -1, 0, 0]),
+                      ("oblique", [0.8, 0.6, 0, -0.36, 0.48, 0.8, 0.48, -0.64, 0.6])])
+    func imagesWithOneCentreAreNotShifted(_ name: String, _ cosines: [Double]) {
+        for spacing in [(0.977, 4.07), (1.25, 3.0)] {
+            let delta = concentricDelta(cosines, rowSpacing: spacing)
+            #expect(abs(delta.x) < 1e-9 && abs(delta.y) < 1e-9, "\(name), rows \(spacing) mm apart: \(delta)")
+        }
+    }
+
+    @Test func theShiftOfAxialSupineImagesIsTheOneItAlwaysWas() {
+        axial.withUnsafeBufferPointer { o in
+            let d = ImagePlaneCoordinates.Plane(originX: -249.51, originY: -431.02, originZ: -613.5, spacingX: 0.977, spacingY: 0.977, width: 512, height: 512,
+                                                orientation: o.baseAddress!)
+            let s = ImagePlaneCoordinates.Plane(originX: -340.7, originY: -521.3, originZ: -612, spacingX: 4.07, spacingY: 4.07, width: 168, height: 168,
+                                                orientation: o.baseAddress!)
+            let x = d.originX - d.spacingX / 2 + d.spacingX * 256 - (s.originX - s.spacingX / 2 + s.spacingX * 84)
+            let y = d.originY - d.spacingY / 2 + d.spacingY * 256 - (s.originY - s.spacingY / 2 + s.spacingY * 84)
+            #expect(ImagePlaneCoordinates.originDelta(destination: d, sender: s, senderRatio: 1) == CGPoint(x: x / s.spacingX, y: y / s.spacingY))
+        }
+    }
+
     @Test func pointsTurnAroundACentre() {
         let p = ImagePlaneCoordinates.rotate(CGPoint(x: 2, y: 1), around: CGPoint(x: 1, y: 1), angle: Float.pi / 2)
         #expect(abs(p.x - 1) < 1e-6 && abs(p.y - 2) < 1e-6)
@@ -182,10 +218,33 @@ struct ImageRenderingTests {
         #expect(destination == [1000.5, 9, 950, 9])
     }
 
-    @Test func aWindowIsShiftedThenScaled() {
-        var values: [Float] = [1, 2]
-        values.withUnsafeMutableBufferPointer { ImageRendering.adaptWindow($0.baseAddress!, count: 2, levelShift: 1, widthScale: 3) }
-        #expect(values == [6, 9])
+    /// Two parts of a radiograph in one image, each value of the second at the shade its own window gave it.
+    @Test func aValueKeepsItsShadeInAnotherWindow() throws {
+        func shade(_ value: Float, _ window: (level: Float, width: Float)) -> Float { (value - window.level) / window.width }
+        for (first, second) in [((2000, 3000), (1500, 2000)), ((40, 400), (5, 10)), ((40, 400), (40, 80))] as [((Float, Float), (Float, Float))] {
+            let conversion = try #require(ImageRendering.WindowConversion(fromLevel: second.0, width: second.1, toLevel: first.0, width: first.1))
+            #expect(conversion.converted(second.0) == first.0)
+            for value in [second.0 - second.1 / 2, second.0 + second.1 / 4, second.0 + second.1] {
+                #expect(abs(shade(conversion.converted(value), first) - shade(value, second)) < 1e-5)
+            }
+        }
+        #expect(ImageRendering.WindowConversion(fromLevel: 40, width: 400, toLevel: 40, width: 400) == nil)
+        #expect(ImageRendering.WindowConversion(fromLevel: 40, width: 0, toLevel: 50, width: 400) == nil)
+        #expect(ImageRendering.WindowConversion(fromLevel: 40, width: 400, toLevel: 50, width: 0) == nil)
+    }
+
+    @Test func theBackgroundOfAConvertedImageStaysTransparent() {
+        // The background, a value whose conversion lies below it, and one of the image.
+        var source: [Float] = [-1024, -100, 1500], destination: [Float] = [7, 8, 9]
+        let conversion = ImageRendering.WindowConversion(fromLevel: 1500, width: 100, toLevel: 2000, width: 3000)
+        source.withUnsafeMutableBytes { s in
+            destination.withUnsafeMutableBytes { d in
+                ImageRendering.draw(vImage_Buffer(data: s.baseAddress, height: 1, width: 3, rowBytes: 12),
+                                    into: vImage_Buffer(data: d.baseAddress, height: 1, width: 3, rowBytes: 12),
+                                    offset: .zero, background: -1024, transparency: true, conversion: conversion)
+            }
+        }
+        #expect(destination == [7, -46000, 2000] && source == [-1024, -100, 1500])
     }
 
     @Test func theShutterIsRoundedAndKeptInTheImage() {
@@ -241,5 +300,18 @@ struct ImageRenderingTests {
                                                                 scaledWidth: 10, scaledHeight: 8, rotation: 90, outputWidth: 8, outputHeight: 10,
                                                                 background: -5, backgroundOffset: 0))
         free(rendered)
+    }
+
+    @Test func aPanTurnedByAQuarterKeepsItsWholePixels() {
+        for quarter: Float in [90, 180, 270] {
+            let turned = ImagePlaneCoordinates.rotate(CGPoint(x: 21, y: -13), around: .zero,
+                                                      angle: -quarter * ImagePlaneCoordinates.degreesToRadians)
+            for offset in [25 - turned.y, 35 + turned.x, turned.x - 30, -turned.y - 40] {
+                #expect(ImagePlaneCoordinates.cInt(ImagePlaneCoordinates.wholePixels(offset)) == Int32(offset.rounded()))
+            }
+        }
+        #expect(ImagePlaneCoordinates.wholePixels(5.9999994) == 6 && ImagePlaneCoordinates.wholePixels(-35.9999994) == -36)
+        #expect(ImagePlaneCoordinates.wholePixels(5.5) == 5.5 && ImagePlaneCoordinates.wholePixels(-7.98) == -7.98)
+        #expect(ImagePlaneCoordinates.wholePixels(.nan).isNaN && ImagePlaneCoordinates.wholePixels(.infinity) == .infinity)
     }
 }

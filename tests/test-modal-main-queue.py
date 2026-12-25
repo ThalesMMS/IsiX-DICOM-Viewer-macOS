@@ -6,13 +6,15 @@ until someone answers, everything that waits for them stops, on a Mac with nobod
 at it too. A modal goes through `onMainRunLoop`, which runs it from the main run
 loop and leaves both served.
 
-Every .swift file of Horos/Sources is read through `swift_code` of
+Swift files in Horos/Sources, the plugins' Sources folders and any folder named on
+the command line, such as the sources of a plugin kept elsewhere, are read through `swift_code` of
 tools/swift-idiom-indicator.py, so comments and strings do not count and a brace
 inside them does not end a block. Inside the closure of
-`DispatchQueue.main.async`, `.sync` or `.asyncAfter`, of `Task { @MainActor`, in
-any of its forms, of `MainActor.run`, or of `onMainActor` and `onMainActorSync`,
-which go through the main queue when called off the main thread, these calls
-are refused: `runModal`,
+`DispatchQueue.main.async`, `.sync` or `.asyncAfter`, of a `Task` (including one
+that inherits its actor), of `MainActor.run`, or of `onMainActor` and `onMainActorSync`,
+which go through the main queue when called off the main thread, or of what a trace
+of the curved MPR finishes (`vesselTrace.start` and `.startMask` call it from their
+task), these calls are refused: `runModal`,
 `runModalSession`, `HorosAlertPanel.run*`, the `NSRun...AlertPanel` functions and
 their bridges, and `presentError`. An `onMainRunLoop` nested in the block has left
 it, and what it holds is not refused.
@@ -25,14 +27,15 @@ modal out lowers its entry in the same change.
 
 MOVED names the panels that went through `onMainRunLoop`: a file that loses one
 fails, so a panel cannot pass here by going somewhere this test does not read.
+A plugin cannot reach the application's `onMainRunLoop` and declares its own, which
+must go through the run loop too.
 
 INDIRECT names calls of functions that open a modal and that a block of the main
 queue used to make: each must stay inside an `onMainRunLoop` block, and not in a
 block of the queue or of the main actor nested in it.
 
 This reads calls where they are written. It does not see a modal in a function
-called from a block, unless INDIRECT names that call, a plain `Task {` that
-inherits the main actor from its caller, or a queue held in a variable.
+called from a block, unless INDIRECT names that call, or a queue held in a variable.
 
 The scan is checked on small programs that must be refused and accepted, and on
 mutations of the real sources.
@@ -54,6 +57,7 @@ LISTED = {
 }
 
 MOVED = {
+    'Horos/Sources/PluginCatalogPane.swift': 1,
     'Horos/Sources/ActivitySendTransport.swift': 1,
     'Horos/Sources/ArchiveImport.swift': 2,
     'Horos/Sources/BonjourBrowser.swift': 1,
@@ -65,23 +69,36 @@ MOVED = {
     'Horos/Sources/PluginManager.swift': 2,
     'Horos/Sources/QueryArrayController.swift': 1,
     'Horos/Sources/Reports.swift': 1,
+    # The failure and the question of an export, which the burn asks for off the main thread, and its notice.
+    'Horos/Sources/SelectionMovieExport.swift': 3,
     'Horos/Sources/ViewerOpener.swift': 1,
+    # What a plugin shows at the end of its task, called from a block of the main actor.
+    'Plugins/BuiltIn/Dcmtag2table/Sources/Dcmtag2tablePlugin.swift': 1,
+    'Plugins/Pilots/JPEGToDICOM/Sources/JPEGToDICOMPlugin.swift': 1,
+    'Plugins/Pilots/T2FitMap/Sources/T2FitMapPlugin.swift': 1,
 }
 
 INDIRECT = {
+    # The outcomes of what asks permission or reads an image off the main thread: who asked opens an alert for a failure.
+    'Horos/Sources/MailDraftComposer.swift': ('composeAfterConsent(status, subject:', 'completion(launchError.localizedDescription)'),
+    'Horos/Sources/PatientListAlbumWindow.swift': ('completion(recognized.lines,',),
+    'Horos/Sources/WordReportAutomation.swift': ('answerRequest(status, to:', 'completion(launchError as NSError)'),
     'Horos/Sources/AnonymizationErrorPresenter.swift': ('presentOnMainActor(supplied)',),
     'Horos/Sources/ArchiveImport.swift': ('ArchiveImport.offerToDelete(archive,',),
     'Horos/Sources/PluginManagerController.swift': ('self.finishDownload(',),
     'Horos/Sources/RISRequestAlert.swift': ('present(text)',),
+    # The question about ROIs not saved: a save made later ends in a block of the main queue.
+    'Horos/Sources/ROISaveJob.swift': ('ViewerUnsavedROIs.askAboutLeftSeries()',),
     'Horos/Sources/UpdateInstaller.swift': ('self?.downloaded(result)', 'self.verified(outcome)'),
     # The study opened once the comparatives it waited for are there: opening can show a sheet or an alert.
-    'Horos/Sources/ViewerOpener.swift': ('self.openPrepared(current, withProtocol: options, comparatives: comparisons)',),
+    'Horos/Sources/ViewerOpener.swift': ('self.openPrepared(current, withProtocol: options, comparatives: comparisons, request: request)',),
 }
 
 ON_MAIN = re.compile(r'\bDispatchQueue\s*\.\s*main\s*\.\s*(?:async|sync|asyncAfter)\b'
                      r'|\bMainActor\s*\.\s*run\b'
-                     r'|(?<!func )\bonMainActor(?:Sync)?\b')
-MAIN_ACTOR_TASK = re.compile(r'\bTask(?:\s*\.\s*detached)?\s*(?:\((?:[^()]|\([^()]*\))*\)\s*)?\{\s*@MainActor\b')
+                     r'|(?<!func )\bonMainActor(?:Sync)?\b'
+                     r'|\bvesselTrace\s*\.\s*start(?:Mask)?\b')
+TASK = re.compile(r'\bTask(?:\s*\.\s*detached)?\s*(?:\((?:[^()]|\([^()]*\))*\)\s*)?\{')
 RUN_LOOP = re.compile(r'\bonMainRunLoop(?:Sync)?\b')
 MODAL = re.compile(r'\brunModal(?:Session)?\s*\('
                    r'|\bHorosAlertPanel\s*\.\s*run\w*\s*\('
@@ -122,8 +139,7 @@ def blocks(code, pattern, start=0, end=None):
     """(first, last) of each closure of a call that `pattern` matches."""
     found = []
     for call in pattern.finditer(code, start, len(code) if end is None else end):
-        # The task's pattern ends inside its closure, at the attribute.
-        opening = code.rindex('{', 0, call.end()) if pattern is MAIN_ACTOR_TASK else closure_after(code, call.end())
+        opening = call.end() - 1 if pattern is TASK else closure_after(code, call.end())
         if opening is not None:
             found.append((opening, closing_brace(code, opening)))
     return found
@@ -138,7 +154,7 @@ def modals_on_main(text):
     """The line and the call of each modal inside a block of the queue or of the main actor."""
     code = indicator.swift_code(text)
     found = {}
-    for first, last in blocks(code, ON_MAIN) + blocks(code, MAIN_ACTOR_TASK):
+    for first, last in blocks(code, ON_MAIN) + blocks(code, TASK):
         left = blocks(code, RUN_LOOP, first, last)
         for modal in MODAL.finditer(code, first, last):
             if not any(start < modal.start() < end for start, end in left):
@@ -149,7 +165,7 @@ def modals_on_main(text):
 def left_on_main(code, at):
     """Whether `at` is inside a block of the queue or of the main actor, and not
     inside an `onMainRunLoop` block nested in it."""
-    for first, last in blocks(code, ON_MAIN) + blocks(code, MAIN_ACTOR_TASK):
+    for first, last in blocks(code, ON_MAIN) + blocks(code, TASK):
         if first < at < last and not any(start < at < end for start, end in blocks(code, RUN_LOOP, first, last)):
             return True
     return False
@@ -210,6 +226,8 @@ failures = []
 
 # --- what must be refused ------------------------------------------------------
 REFUSED = {
+    'inherited actor': 'Task { alert.runModal() }\n',
+    'inherited actor with capture': 'task = Task { [weak self] in self?.alert.runModal() }\n',
     'async': 'DispatchQueue.main.async {\n    NSAlert().runModal()\n}\n',
     'sync': 'DispatchQueue.main.sync { _ = alert.runModal() }\n',
     'asyncAfter': 'DispatchQueue.main.asyncAfter(deadline: .now() + 1) {\n    panel.runModal()\n}\n',
@@ -243,6 +261,8 @@ REFUSED = {
     'beside a run-loop block': 'DispatchQueue.main.async {\n    onMainRunLoop { done() }\n    alert.runModal()\n}\n',
     'onMainActorSync': 'onMainActorSync {\n    alert.runModal()\n}\n',
     'onMainActorSync in parentheses': 'if onMainActorSync({ alert.runModal() }) == .OK { done() }\n',
+    'the end of a trace': 'vesselTrace.startMask(labels: mask.data(), window: window) { [weak self] result in\n'
+                          '    guard let index = Choice(result).runModal() else { return }\n}\n',
     'onMainActor': 'onMainActor { [weak self] in\n    self?.alert.runModal()\n}\n',
 }
 for name, program in REFUSED.items():
@@ -260,6 +280,9 @@ ACCEPTED = {
     'before the block': 'alert.runModal()\nDispatchQueue.main.async { work() }\n',
     'a block with no closure': 'DispatchQueue.main.async(execute: work)\nalert.runModal()\n',
     'a block with no modal': 'DispatchQueue.main.async {\n    window.close()\n}\n',
+    'a question before a trace': 'guard let choice = Choice(names).runModal() else { return }\n'
+                                 'vesselTrace.startMask(window: window) { result in\n'
+                                 '    Choice(result).beginSheet(for: window) { show($0) }\n}\n',
     'a sheet': 'DispatchQueue.main.async {\n    alert.beginSheetModal(for: window) { _ in }\n}\n',
     'another queue': 'DispatchQueue.global().async {\n    alert.runModal()\n}\n',
     'a task of its own': 'Task.detached {\n    await work()\n}\nalert.runModal()\n',
@@ -287,10 +310,21 @@ if len(modals_on_main(nested)) != 1:
     failures.append('a modal inside two blocks counts twice')
 
 # --- the sources as they are ---------------------------------------------------
+paths = sorted(SOURCES.rglob('*.swift'))
+if len(paths) < 100:
+    failures.append('only %d Swift files under Horos/Sources: the scan has lost its way' % len(paths))
+paths.extend(path for path in sorted((root / 'Plugins').glob('**/Sources/**/*.swift'))
+             if not any(part.startswith('.') for part in path.relative_to(root).parts))
 sources = {path.relative_to(root).as_posix(): path.read_text(encoding='utf-8', errors='replace')
-           for path in sorted(SOURCES.rglob('*.swift'))}
-if len(sources) < 100:
-    failures.append('only %d Swift files under Horos/Sources: the scan has lost its way' % len(sources))
+           for path in paths}
+for folder in map(Path, sys.argv[1:]):
+    named = {path.as_posix(): path.read_text(encoding='utf-8', errors='replace')
+             for path in sorted(folder.resolve().rglob('*.swift'))}
+    if not named:
+        failures.append('no Swift files under %s' % folder)
+    sources.update(named)
+if 'Plugins/Pilots/JPEGToDICOM/Sources/JPEGToDICOMPlugin.swift' not in sources:
+    failures.append('the scan missed the plugin sources')
 failures.extend(problems(sources))
 
 # --- mutations of the real sources, each of which must be refused --------------
@@ -337,6 +371,13 @@ for path in MOVED:
     if len(problems({**sources, path: code})) <= len(baseline):
         failures.append('a panel that left onMainRunLoop for a function this test does not read passed in %s' % path)
 
+# The onMainRunLoop of a plugin's own must do what its name says.
+own = [path for path in MOVED if path.startswith('Plugins/')]
+for path in own:
+    body = re.search(r'\nprivate func onMainRunLoop\(.*?\n\}\n', sources.get(path, ''), re.S)
+    if not body or 'CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)' not in body.group():
+        failures.append('%s: its onMainRunLoop does not go through the main run loop' % path)
+
 # A call that opens a modal, back on the main queue, in a main-actor task, or
 # made where neither is, each must be refused.
 for path in INDIRECT:
@@ -357,6 +398,12 @@ for path in ('Horos/Sources/BonjourBrowser.swift', 'Horos/Sources/PluginManager.
     code = re.sub(r'\bonMainRunLoopSync\b', 'onMainActorSync', sources[path])
     if len(problems({**sources, path: code})) <= len(baseline):
         failures.append('a panel back in onMainActorSync passed in %s' % path)
+
+# The branch of a mask, asked by a modal at the end of its trace, must be refused.
+path = 'Horos/Sources/CPRController.swift'
+code = re.sub(r'(CurvedMPRMaskChoice\([^\n]*\))\.beginSheet\(for: window\) \{ \[weak self\] index in', r'if let index = \1.runModal() {', sources[path])
+if code == sources[path] or len(problems({**sources, path: code})) <= len(baseline):
+    failures.append('a modal at the end of a trace of the curved MPR passed')
 
 for failure in failures:
     print('FAIL: %s' % failure)

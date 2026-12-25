@@ -44,28 +44,30 @@ import Foundation
 public enum SUVComputation {
     /// The dose and decay factor after correction.
     ///
-    /// ADMIN and NONE mean the pixel values were not decay corrected back to
-    /// the injection time, so the dose applies as injected, with a factor of
-    /// one; nil `decayFactor` means it is left as it is. Otherwise the dose
-    /// decays over the time from injection to acquisition; without a half-life
-    /// or with an acquisition before the injection there is no usable
-    /// correction, and the dose is zero, which the SUV callers read as "no SUV".
-    public static func correctedDose(decayCorrection: String?, dose: Float, halflife: Float,
-                                     injection: Date?, acquisition: Date?) -> (dose: Float, decayFactor: Float?) {
-        if let decayCorrection, decayCorrection == "ADMIN" || decayCorrection == "NONE" {
-            return (dose, 1)
-        }
-        let elapsed = Float(-interval(injection, since: acquisition))
-        if halflife > 0 && elapsed > 0 {
-            // Float arithmetic in the exponent, the exponential and the product in double.
-            return (Float(Double(dose) * exp(Double(-elapsed * logf(2) / halflife))), nil)
-        }
-        return (0, nil)
+    /// ADMIN refers to the administration. START needs the activity remaining
+    /// at acquisition. NONE needs a frame-specific effective time that this
+    /// interface cannot establish. Zero is the legacy unavailable sentinel.
+    ///
+    /// A dynamic study is injected as its acquisition starts, or during it.
+    /// The pixels are still corrected to the start, so the dose is taken back
+    /// to it: more than was injected. That holds up to `acquisitionEnd`, the
+    /// end of the last frame of the series; an injection after it, or not
+    /// before `acquisition` when the end is unknown, is a wrong time.
+    public static func correctedDose(decayCorrection: String?, dose: Float, halflife: Float, injection: Date?, acquisition: Date?,
+                                     acquisitionEnd: Date? = nil) -> (dose: Float, decayFactor: Float?) {
+        guard dose.isFinite, dose > 0 else { return (0, nil) }
+        if decayCorrection == "ADMIN" { return (dose, 1) }
+        guard decayCorrection == "START", let injection, let acquisition else { return (0, nil) }
+        let elapsed = Float(acquisition.timeIntervalSince(injection))
+        let injectedInTime = elapsed > 0 || acquisitionEnd.map { !(injection > $0) } == true
+        guard halflife.isFinite, halflife > 0, elapsed.isFinite, injectedInTime else { return (0, nil) }
+        // Float arithmetic in the exponent, the exponential and the product in double.
+        let corrected = Float(Double(dose) * exp(Double(-elapsed * logf(2) / halflife)))
+        return (corrected.isFinite ? corrected : 0, nil)
     }
 
     /// What deciding whether an image has SUV found: whether it has, and
-    /// whether the dose correction has to run first (ADMIN and NONE, which
-    /// need no acquisition time).
+    /// whether the dose correction has to run first (ADMIN).
     public struct Availability: Equatable, Sendable {
         public let hasSUV: Bool
         public let correctsDose: Bool
@@ -78,14 +80,16 @@ public enum SUVComputation {
                                     halflife: Float, hasInjectionAndAcquisition: Bool, dose: Float,
                                     isRGB: Bool) -> Availability {
         let none = Availability(hasSUV: false, correctsDose: false)
-        guard units == "BQML" || units == "CNTS" else { return none }
-        if units == "CNTS" && philipsFactor == 0 { return none }
-        guard let decayCorrection, ["START", "NONE", "ADMIN"].contains(decayCorrection) else { return none }
-        let corrects = decayCorrection == "NONE" || decayCorrection == "ADMIN"
-        if !corrects {
-            if decayFactor == 0 || halflife <= 0 || !hasInjectionAndAcquisition { return none }
+        if units == "CNTS" {
+            return Availability(hasSUV: philipsFactor.isFinite && philipsFactor > 0 && !isRGB, correctsDose: false)
         }
-        return Availability(hasSUV: dose > 0 && !isRGB, correctsDose: corrects)
+        guard units == "BQML", decayCorrection == "START" || decayCorrection == "ADMIN" else { return none }
+        let corrects = decayCorrection == "ADMIN"
+        if !corrects {
+            guard decayFactor.isFinite, decayFactor > 0, halflife.isFinite, halflife > 0,
+                  hasInjectionAndAcquisition else { return none }
+        }
+        return Availability(hasSUV: dose.isFinite && dose > 0 && !isRGB, correctsDose: corrects)
     }
 
     /// The factor that converts the image's values to SUV, once they have

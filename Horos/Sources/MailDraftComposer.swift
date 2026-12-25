@@ -175,7 +175,9 @@ public final class MailDraftComposer: NSObject {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
         NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, launchError in
-            DispatchQueue.main.async {
+            // Who asked may open an alert in the completion: from the run loop,
+            // it leaves the main queue served.
+            onMainRunLoop {
                 if let launchError { completion(launchError.localizedDescription); return }
                 compose(subject: subject, filePaths: filePaths, scriptURL: nil,
                         using: { determineConsent(askingUser: true) }, completion: completion)
@@ -218,17 +220,24 @@ public final class MailDraftComposer: NSObject {
         requestPending = true
         DispatchQueue.global(qos: .userInitiated).async {
             let status = check()
-            DispatchQueue.main.async {
-                NSLog("Mail Automation consent returned: %d", status)
-                // Only captured value-type paths cross the consent wait. The
-                // script and completion stay on main, with no viewer/Core Data
-                // access from the worker. Revalidate attachments after waiting.
-                let error = compose(subject: subject, filePaths: filePaths,
-                                    scriptURL: scriptURL, injectedConsent: NSNumber(value: status))
-                requestPending = false
-                completion(error)
+            onMainRunLoop {
+                composeAfterConsent(status, subject: subject, filePaths: filePaths, scriptURL: scriptURL, completion: completion)
             }
         }
+    }
+
+    /// The end of a request, from the main run loop: `completion` may open an
+    /// alert, which a block of the main queue would keep the queue waiting for.
+    @MainActor private static func composeAfterConsent(_ status: OSStatus, subject: String, filePaths: [String], scriptURL: URL?,
+                                                       completion: @MainActor @Sendable (String?) -> Void) {
+        NSLog("Mail Automation consent returned: %d", status)
+        // Only captured value-type paths cross the consent wait. The
+        // script and completion stay on main, with no viewer/Core Data
+        // access from the worker. Revalidate attachments after waiting.
+        let error = compose(subject: subject, filePaths: filePaths,
+                            scriptURL: scriptURL, injectedConsent: NSNumber(value: status))
+        requestPending = false
+        completion(error)
     }
 
     private static func attachmentError(filePaths: [String]) -> String? {

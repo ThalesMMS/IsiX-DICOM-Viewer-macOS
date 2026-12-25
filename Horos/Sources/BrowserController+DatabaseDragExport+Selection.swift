@@ -69,6 +69,14 @@ fileprivate func objcIsDistant(_ object: Any?) -> Bool {
     return (object as AnyObject).isDistant?() ?? false
 }
 
+/// Whether the database has files of the row, whatever their number of images,
+/// which is 0 for a structured report. A study goes by the series the list
+/// shows: the notes and the ROIs kept beside a study are no document of it.
+fileprivate func hasFiles(_ item: Any?) -> Bool {
+    if let series = item as? DicomSeries { return (series.horosImages()?.count ?? 0) > 0 }
+    return ((item as? DicomStudy)?.imageSeries() ?? []).contains { hasFiles($0 as? DicomSeries) }
+}
+
 /// `[object intValue]` of an NSNumber or an NSString, 0 for nil.
 fileprivate func objcIntValue(_ object: Any?) -> Int32 {
     if let number = object as? NSNumber { return number.int32Value }
@@ -116,19 +124,19 @@ public extension BrowserController {
             // A surgical record has no images, here or on a node, to open or ask for.
             if item is SurgicalProcedureOutlineRow { return }
 
-            if objcIntValue(objcSend(item, "numberOfImages")) != 0 {
-                if objcIsDistant(item) {
-                    var study = item
+            if objcIsDistant(item) {
+                // Retrieved whatever number of images it has: a node need not
+                // give one (0020,1208), which is not to say that it has none.
+                var study = item
 
-                    if item is DCMTKSeriesQueryNode {
-                        study = (item as? DCMTKSeriesQueryNode)?.study
-                    }
-
-                    // Check to see if already in retrieving mode, if not download it
-                    retrieveComparativeStudy(study as? DCMTKStudyQueryNode, select: true, open: false)
-                } else {
-                    databaseOpenStudy(item as? NSManagedObject)
+                if item is DCMTKSeriesQueryNode {
+                    study = (item as? DCMTKSeriesQueryNode)?.study
                 }
+
+                // Check to see if already in retrieving mode, if not download it
+                retrieveComparativeStudy(study as? DCMTKStudyQueryNode, select: true, open: false)
+            } else if objcIntValue(objcSend(item, "numberOfImages")) != 0 || hasFiles(item) {
+                databaseOpenStudy(item as? NSManagedObject)
             } else {
                 querySelectedStudy(self)
             }

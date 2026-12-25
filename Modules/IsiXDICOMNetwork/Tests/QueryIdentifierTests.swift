@@ -43,6 +43,19 @@ struct QueryIdentifierTests {
         #expect(all.contains(.bodyPartExamined) && all.contains(.studyComments) && all.contains(.interpretationStatusID))
     }
 
+    @Test func aDateOrTimeRangeIsReadFromText() {
+        let date = QueryFilterAttribute.dateRange(.studyDate), time = QueryFilterAttribute.dateRange(.studyTime)
+        for text in ["20260115", "2026.01.15", "20260101-20260131", "20260101-", "-20260131"] { #expect(date.rangeText(text) == text) }
+        #expect(date.rangeText(" 20260115\n") == "20260115")
+        for text in ["", " ", "-", "*", "today", "2026-01-15", "20261315", "202601", "15/01/2026", "20260101-20260115-20260131", "٢٠٢٦٠١١٥"] {
+            #expect(date.rangeText(text) == nil, "\(text)")
+        }
+        for text in ["09", "0930", "093000", "09:30:00", "093000.123456", "080000-120000", "-12", "235960"] { #expect(time.rangeText(text) == text) }
+        for text in ["", "90000", "9:30", "2400", "093000.", "morning", "20260115"] { #expect(time.rangeText(text) == nil, "\(text)") }
+        #expect(QueryFilterAttribute.dateRange(.patientBirthDate).rangeText("19700131") == "19700131")
+        #expect(QueryFilterAttribute.text(.patientID).rangeText("20260115") == nil)
+    }
+
     @Test func eachLevelNamesItsParents() {
         let series = QueryIdentifiers.series(ofStudy: "1.2", options: QueryReturnKeyOptions(commentsAndStatus: true))
         #expect(series.string(.studyInstanceUID) == "1.2" && series.string(.queryRetrieveLevel) == "SERIES")
@@ -63,6 +76,28 @@ struct QueryIdentifierTests {
                 == ["(0008,0018)=3\\4", "(0008,0052)=IMAGE", "(0020,000d)=1", "(0020,000e)=2"])
         #expect(summary(QueryIdentifiers.retrieve(instances: ["3"], series: nil, study: "1"))
                 == ["(0008,0018)=3", "(0008,0052)=IMAGE", "(0020,000d)=1"])
+    }
+
+    /// A UID attribute of Explicit VR holds 65534 bytes: more instances go in more requests.
+    @Test func moreInstancesThanAnAttributeHoldsGoInSeveralRequests() {
+        let uids = (0..<1500).map { "1.2.826.0.1.3680043.8.498.10203040506070809010203.4.5.\(1000 + $0)" }
+        let lists = QueryIdentifiers.requestLists(of: uids)
+        #expect(lists.count == 2 && lists.flatMap { $0 } == uids)
+        for list in lists {
+            let value = QueryIdentifiers.retrieve(instances: list, series: "2", study: "1").value(.sopInstanceUID) ?? []
+            #expect(!value.isEmpty && value.count <= 65_534)
+        }
+        // What fits goes in one request, to the last byte.
+        #expect(QueryIdentifiers.requestLists(of: Array(uids.prefix(1000))) == [Array(uids.prefix(1000))])
+        let filling = Array(repeating: String(repeating: "1", count: 62), count: 1039) + [String(repeating: "2", count: 77)]
+        #expect(filling.joined(separator: "\\").utf8.count == 65_534)
+        #expect(QueryIdentifiers.requestLists(of: filling) == [filling])
+        #expect(QueryIdentifiers.requestLists(of: filling.dropLast() + [filling[1039] + "2"]).map(\.count) == [1039, 1])
+        #expect(QueryIdentifiers.requestLists(of: ["3"]) == [["3"]] && QueryIdentifiers.requestLists(of: []).isEmpty)
+        // The videos a C-GET asks for again too.
+        let refused = GetVideoPass.Answer(status: 0xB000, completed: 0, failed: 1500, warnings: 0, remaining: 0, failedUIDs: uids)
+        let videos = GetVideoPass.requests(after: refused, nodeTakesVideos: true) { _ in "2" }
+        #expect(videos.map(\.instances) == lists && videos.allSatisfy { $0.series == "2" })
     }
 
     @Test func theWalkListsSeriesThenInstances() {

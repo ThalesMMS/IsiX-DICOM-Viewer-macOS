@@ -453,6 +453,13 @@ public final class DirectTransferClient: NSObject {
 // @unchecked Sendable: the sharing, the preferences and the sending threads use
 // `shared`. `listener` and `_token` are read and written only between
 // `lock.lock()` and `lock.unlock()`.
+//
+/// The application only sends through it. Sharing the database neither starts
+/// the listener nor announces it: no window shows the token a peer needs, so
+/// it was an open port nobody could use, and what it takes stays in memory
+/// (`takeReceivedFiles(into:)`) after the sender was told that it arrived,
+/// with nothing to import it. Before anything starts it again, the files have
+/// to reach the incoming folder before the answer does.
 @objc(HorosDirectTransferService)
 public final class DirectTransferService: NSObject, @unchecked Sendable {
     @objc(sharedService)

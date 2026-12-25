@@ -87,7 +87,7 @@ if 'projection: renderingMode != 0)' not in bridge:
 if 'MetalPerformanceTrace.recordRefusal(fused ? "vr.fusion.refusal" : "vr.refusal", reason: reason)' not in hook:
     failures.append('a refused VR frame leaves no reason in the trace')
 # The planes are read by a helper both volumes share; the rule is the module's.
-helper = bridge[bridge.index('private static func cuttingPlanes('):bridge.index('private static func shading(')]
+helper = bridge[bridge.index('static func cuttingPlanes('):bridge.index('private static func shading(')]
 snapshot = bridge[bridge.index('@objc func horosVolumeSnapshot() -> NSDictionary {'):]
 for needle, why in [('try scene.voxelClippingPlanes()', 'the snapshot does not read VTK\'s voxel planes'),
                     ('VolumeCropPlanes.cuttingPlanes(voxelPlanes: planes, cropping: cropping', 'the snapshot does not keep only the cutting planes')]:

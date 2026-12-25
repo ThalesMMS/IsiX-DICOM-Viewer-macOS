@@ -141,6 +141,16 @@ public final class ToolModeCapability: NSObject {
         mode(toolMode)?.role == .actsOnROIs
     }
 
+    /// The tools that only a 2D viewer has: the planes of the 3D MPR and of the
+    /// curved MPR do not draw with them, nor do their windows offer them.
+    /// Chosen in a 2D viewer, or by a hot key, they leave those windows' tool alone.
+    static func needs2DViewer(toolMode: Int) -> Bool {
+        switch mode(toolMode)?.name {
+        case "tAxis", "tTAGT", "tStructureBrush": return true
+        default: return false
+        }
+    }
+
     /// Whether a ROI can be selected at all in this mode — and therefore whether
     /// the ROI-dependent commands, including the inside/outside choice of
     /// -roiSetPixelsSetup:, can be offered. Every other mode is refused for a

@@ -142,7 +142,7 @@ MainActor.assumeIsolated {
     // memory: nothing is stored in the preferences of this probe.
     check(!PreviousStudyMark.coloursLoneWindow, "nothing registered yet")
     let environment = PreferenceEnvironment(viewer: true, appStore: false, hostName: nil, graphicsMemory: 1 << 30)
-    UserDefaults.standard.register(defaults: DefaultPreferences.defaults(in: environment, store: MemoryPreferences()) as? [String: Any] ?? [:])
+    UserDefaults.standard.register(defaults: DefaultPreferences.defaults(in: environment) as? [String: Any] ?? [:])
     check(PreviousStudyMark.reference == .database, "the reference of a previous exam is the database until chosen otherwise")
     check(PreviousStudyMark.coloursLoneWindow, "a window alone on screen has the colours of a previous exam until turned off")
 }
@@ -198,6 +198,17 @@ if 'return studyOrders.order(of: patient, in: database.baseDirPath ?? "") {' not
     fail('the order of the studies of a patient is read from the database at every marking instead of once for a patient')
 if 'predicate: patient.studiesPredicate)' not in ordered or 'BEGINSWITH' in colouring or 'NSPredicate(format: "(name' in colouring:
     fail('the studies of a patient are found by the beginning of its identifier, which takes those of another patient')
+# So are those of the next and previous series, the Series menu of the MPR and
+# the series menu and list of the 2D viewer: with the identifier "-12345-" they
+# listed, and opened in the same window, the series of the patient "-12345-1-".
+for name, signature in (('ViewerOpener+Navigation.swift', '    func loadNextSeries('), ('MPRController.swift', '    private func patientStudies(of study: DicomStudy)'),
+                        ('ViewerController+SeriesPopup.swift', '    func patientStudies(of study: DicomStudy, ')):
+    text = (root / 'Horos/Sources' / name).read_text()
+    lookup = text[text.index(signature):]
+    lookup = lookup[:lookup.index('\n    }\n')]
+    if 'PatientStudyOrder.Patient(identifier: study' not in lookup or '.studiesPredicate' not in lookup \
+            or 'BEGINSWITH' in lookup or 'format: "(name' in lookup:
+        fail('%s finds the studies of a patient by the beginning of its identifier, which takes those of another patient' % name)
 if ordered.index('let history = browser?.comparativeStudies') > ordered.index('studyOrders.order(of: patient'):
     fail("the browser's history of the patient, which has the distant studies, no longer comes before the database")
 previous = colouring[colouring.index('    static func markPrevious('):]

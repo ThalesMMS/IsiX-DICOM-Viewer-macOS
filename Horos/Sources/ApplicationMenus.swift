@@ -246,7 +246,8 @@ final class ApplicationMenus: NSObject, NSMenuItemValidation {
 
     /// Fills the Load Workspace State DICOM SR menu with the states saved for
     /// the study selected in the database window, when it is the key window,
-    /// or else for the study of the first 2D viewer.
+    /// or else for the study of the viewer the user is working in, a 3D window
+    /// standing for the 2D viewer it was opened from.
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
@@ -255,8 +256,10 @@ final class ApplicationMenus: NSObject, NSMenuItemValidation {
             study = browser.selectedStudy()
         }
         if study == nil {
-            // A viewer without a study is passed over.
-            study = displayedViewers().lazy.compactMap { $0.currentStudy() }.first
+            // The viewers are listed in the order they were opened, which says
+            // nothing of the one in use: they serve only when that one has no study.
+            study = StudyViewers.activeViewer()?.currentStudy()
+                ?? displayedViewers().lazy.compactMap { $0.currentStudy() }.first
         }
 
         if let study {
@@ -357,22 +360,33 @@ final class ApplicationMenus: NSObject, NSMenuItemValidation {
         }
     }
 
-    /// Opens the study of a Recent Studies item, in its album, alone.
-    @objc func loadRecentStudy(_ sender: Any?) {
-        let item = sender as? NSMenuItem
+    /// The study of a Recent Studies item, nil when the database shown no
+    /// longer has it.
+    private func recentStudy(of item: NSMenuItem?) -> DicomStudy? {
+        guard let study = processGraph.browserDatabase?.object(withID: item?.representedObject) as? DicomStudy,
+              !study.isDeleted else { return nil }
+        return study
+    }
 
+    /// Opens the study of a Recent Studies item, in its album, alone. The
+    /// viewers close only for a study that is there to open: one that is gone
+    /// only leaves the menu, with a beep.
+    @objc func loadRecentStudy(_ sender: Any?) {
+        guard let study = recentStudy(of: sender as? NSMenuItem) else {
+            buildRecentStudiesMenu()
+            NSSound.beep()
+            return
+        }
+
+        guard ViewerUnstoredROIs.allowsLeaving(processGraph.viewerRegistry.displayedViewers) else { return }
         ViewerController.closeAllWindows()
 
-        let database = processGraph.browserDatabase
-        let study = database?.object(withID: item?.representedObject) as? DicomStudy
-        if let study, study.isDeleted == false {
-            let browser = processGraph.currentBrowser
-            if let albumName = recentStudies.album(ofStudy: study.objectID.uriRepresentation().absoluteString, in: database?.baseDirPath) {
-                browser?.selectAlbum(withName: albumName)
-            }
-            _ = browser?.selectThisStudy(study)
-            browser?.databaseOpenStudy(study)
+        let browser = processGraph.currentBrowser
+        if let albumName = recentStudies.album(ofStudy: study.objectID.uriRepresentation().absoluteString, in: processGraph.browserDatabase?.baseDirPath) {
+            browser?.selectAlbum(withName: albumName)
         }
+        _ = browser?.selectThisStudy(study)
+        browser?.databaseOpenStudy(study)
     }
 
     /// The Recent Studies menu: the recent studies of the database shown that
@@ -404,23 +418,13 @@ final class ApplicationMenus: NSObject, NSMenuItemValidation {
 
     /// Recent Studies: an item whose study is gone is off and disabled, one
     /// whose study a 2D viewer shows is checked. The workspace states are
-    /// always enabled.
+    /// always enabled. AppKit asks for each item and enables it as answered,
+    /// so that only the answer can disable it.
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if item.action == #selector(ApplicationMenus.loadRecentStudy(_:)) {
-            let database = processGraph.browserDatabase
-            let shown = Set(displayedViewers().compactMap { $0.currentStudy()?.objectID })
-            for item in recentStudiesMenu()?.items ?? [] {
-                let study = database?.object(withID: item.representedObject) as? DicomStudy
-                if study == nil || (study?.isDeleted ?? false) {
-                    item.isEnabled = false
-                    item.state = .off
-                } else {
-                    item.isEnabled = true
-                    let studyID = item.representedObject as? NSManagedObjectID
-                    item.state = studyID.map { shown.contains($0) } == true ? .on : .off
-                }
-            }
-        }
-        return true
+        guard item.action == #selector(ApplicationMenus.loadRecentStudy(_:)) else { return true }
+        let study = recentStudy(of: item)
+        let isShown = study.map { study in displayedViewers().contains { $0.currentStudy()?.objectID == study.objectID } } ?? false
+        item.state = isShown ? .on : .off
+        return study != nil
     }
 }

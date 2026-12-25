@@ -21,10 +21,12 @@ import Foundation
 /// ROI on each of 461 slices: 645 ms of filtering alone, against 45 ms for
 /// the whole list - reading the 461 SRs included - with one pass.
 ///
-/// A lookup answers what the filter's first result was: the first image, in
-/// the order the images were given, whose `sopInstanceUID` is the one asked
-/// for - and whose `frameID` is the frame, when a frame other than 0 is asked
-/// for. A nil UID finds the first image that has none.
+/// A lookup answers the first image, in the order the images were given, whose
+/// `sopInstanceUID` is the one asked for and whose `frameID` is the frame. The
+/// frames of a multiframe file share one UID and a study's images come in no
+/// order, so frame 0 is looked for as such too; an image of a single frame may
+/// have no `frameID`, and frame 0 then finds the first image with the UID. A
+/// nil UID finds images that have none.
 struct StudyImageIndex {
     private struct Key: Hashable {
         let uid: NSString?
@@ -49,8 +51,11 @@ struct StudyImageIndex {
         }
     }
 
-    /// The image with this UID; of this frame, unless the frame is 0.
+    /// The image with this UID and frame; for frame 0 with no image of its own,
+    /// the first with the UID.
     func image(sopInstanceUID uid: String?, frame: Int32) -> AnyObject? {
-        first[Key(uid: uid as NSString?, frame: frame == 0 ? nil : NSNumber(value: frame))]
+        let uid = uid as NSString?
+        if let image = first[Key(uid: uid, frame: NSNumber(value: frame))] { return image }
+        return frame == 0 ? first[Key(uid: uid, frame: nil)] : nil
     }
 }

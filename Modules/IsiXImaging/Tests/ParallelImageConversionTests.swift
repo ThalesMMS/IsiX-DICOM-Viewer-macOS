@@ -52,6 +52,21 @@ struct ParallelImageConversionTests {
         #expect(banded == whole)
     }
 
+    @Test(arguments: [(0, Float(-1024)), (150_000, 0.5), (199_999, -1025), (70_000, 64512), (65_536, .nan)])
+    func wordsAreExactForTheWholeNumbersTheyReachAlone(at index: Int, other: Float) {
+        // Several blocks, from the least to the largest number of 16 bits and an offset of 1024.
+        var values = (0..<200_000).map { Float($0 % 65536) - 1024 }
+        values[1] = -0.0
+        func exact(_ values: [Float]) -> (Bool, [UInt16]) {
+            var words = [UInt16](repeating: 0, count: values.count)
+            return (ParallelImageConversion.writeExactWords(values, to: &words, count: values.count, offset: 1024), words)
+        }
+        let (held, words) = exact(values)
+        #expect(held && words[1] == 1024 && words[65535] == 65535 && words[199_999] == UInt16(199_999 % 65536))
+        values[index] = other
+        #expect(exact(values).0 == (index == 0))
+    }
+
     @Test func anUnknownKindLeavesTheImageAndIsToldOncePerBand() {
         let counter = Counter()
         var source: [Float] = [1, 2, 3, 4]

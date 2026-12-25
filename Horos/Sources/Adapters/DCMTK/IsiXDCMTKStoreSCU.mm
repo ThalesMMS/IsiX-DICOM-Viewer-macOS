@@ -30,6 +30,8 @@
 #include <dcmtk/dcmjpeg/djrploss.h>
 #include <dcmtk/dcmjpeg/djrplol.h>
 #include <dcmtk/ofstd/ofstd.h>
+#include <cerrno>
+#include <cstring>
 #include <memory>
 #include <unistd.h>
 
@@ -82,16 +84,6 @@ static NSString *IsiXDCMTKString(const char *text)
     IsiXDCMTKTransferSyntax *syntax = nil;
     IsiXDCMTKGuard(NULL, "DcmXfer", [&]() -> NSError * {
         syntax = [self initWithXfer:DcmXfer(uid.UTF8String ?: "")];
-        return nil;
-    });
-    return syntax ?: [self initWithXfer:DcmXfer(EXS_Unknown)];
-}
-
-- (instancetype)initWithDCMTKValue:(NSInteger)value
-{
-    IsiXDCMTKTransferSyntax *syntax = nil;
-    IsiXDCMTKGuard(NULL, "DcmXfer", [&]() -> NSError * {
-        syntax = [self initWithXfer:DcmXfer((E_TransferSyntax)value)];
         return nil;
     });
     return syntax ?: [self initWithXfer:DcmXfer(EXS_Unknown)];
@@ -156,7 +148,14 @@ static NSString *IsiXDCMTKString(const char *text)
 
 - (BOOL)writeCopyToPath:(NSString *)path transferSyntax:(NSString *)transferSyntax quality:(int)quality
 {
+    return [self writeCopyToPath:path transferSyntax:transferSyntax quality:quality notSaved:NULL];
+}
+
+- (BOOL)writeCopyToPath:(NSString *)path transferSyntax:(NSString *)transferSyntax quality:(int)quality
+               notSaved:(NSString *__autoreleasing *)notSaved
+{
     BOOL written = NO;
+    NSString *reason = nil;
     IsiXDCMTKGuard(NULL, "DcmFileFormat::saveFile", [&]() -> NSError * {
         // A copy: this file keeps the representation it was read in.
         DcmFileFormat copy(*_file);
@@ -183,23 +182,63 @@ static NSString *IsiXDCMTKString(const char *text)
         if (!dataset->canWriteXfer(target)) return nil;
         copy.loadAllDataIntoMemory();
         unlink(path.fileSystemRepresentation);
-        written = copy.saveFile(path.fileSystemRepresentation, target).good() ? YES : NO;
+        errno = 0;
+        OFCondition saved = copy.saveFile(path.fileSystemRepresentation, target);
+        written = saved.good() ? YES : NO;
+        if (!written) {
+            // DCMTK tells a write cut short by a full disk as a stream that has
+            // to be drained: the system's word for it, when there is one.
+            reason = IsiXDCMTKString(errno ? strerror(errno) : saved.text());
+            // What was written of it only takes the room of the next one.
+            unlink(path.fileSystemRepresentation);
+        }
         return nil;
     });
+    if (notSaved) *notSaved = reason;
     return written;
 }
 
 + (NSString *)storageSOPClassOfFileAtPath:(NSString *)path
 {
-    NSString *sopClass = nil;
+    return [self storageSOPClassOfFileAtPath:path transferSyntax:NULL];
+}
+
++ (NSString *)storageSOPClassOfFileAtPath:(NSString *)path transferSyntax:(NSString *__autoreleasing *)transferSyntax
+{
+    NSString *sopClass = nil, *syntax = nil;
     IsiXDCMTKGuard(NULL, "DcmFileFormat::loadFileUntilTag", [&]() -> NSError * {
         char sopClassUID[128], sopInstanceUID[128];
+        E_TransferSyntax xfer = EXS_Unknown;
         if (HorosFindSOPClassAndInstanceInFile(path.fileSystemRepresentation, sopClassUID, sizeof(sopClassUID),
-                                               sopInstanceUID, sizeof(sopInstanceUID)) &&
-            dcmIsaStorageSOPClassUID(sopClassUID))
+                                               sopInstanceUID, sizeof(sopInstanceUID), OFFalse, &xfer) &&
+            dcmIsaStorageSOPClassUID(sopClassUID)) {
             sopClass = IsiXDCMTKString(sopClassUID);
+            if (xfer != EXS_Unknown) syntax = IsiXDCMTKString(DcmXfer(xfer).getXferID());
+        }
         return nil;
     });
+    if (transferSyntax) *transferSyntax = syntax;
+    return sopClass;
+}
+
++ (NSString *)sopClassOfFileAtPath:(NSString *)path transferSyntax:(NSString *__autoreleasing *)transferSyntax
+{
+    NSString *sopClass = nil, *syntax = nil;
+    IsiXDCMTKGuard(NULL, "DcmFileFormat::loadFileUntilTag", [&]() -> NSError * {
+        const char *file = IsiXDCMTKFileSystemPath(path);
+        DcmFileFormat format;
+        // The SOP Instance UID follows the SOP Class UID.
+        if (!file || format.loadFileUntilTag(file, EXS_Unknown, EGL_noChange, DCM_MaxReadLength,
+                                             ERM_autoDetect, DCM_SOPInstanceUID).bad()) return nil;
+        char sopClassUID[DIC_UI_LEN + 1];
+        if (HorosGetStringDOElement(format.getDataset(), DCM_SOPClassUID, sopClassUID, sizeof(sopClassUID)) && sopClassUID[0]) {
+            sopClass = IsiXDCMTKString(sopClassUID);
+            const E_TransferSyntax xfer = format.getDataset()->getOriginalXfer();
+            if (xfer != EXS_Unknown) syntax = IsiXDCMTKString(DcmXfer(xfer).getXferID());
+        }
+        return nil;
+    });
+    if (transferSyntax) *transferSyntax = syntax;
     return sopClass;
 }
 

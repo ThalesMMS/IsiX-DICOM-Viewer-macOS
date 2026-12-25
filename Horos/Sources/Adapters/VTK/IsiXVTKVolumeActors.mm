@@ -33,6 +33,7 @@
 #include <vtkRenderer.h>
 #include <vtkSphereSource.h>
 #include <vtkTextActor.h>
+#include <cstring>
 #include <vtkTextProperty.h>
 
 // Projected measurements have no surface depth. Anchor them in the original
@@ -301,7 +302,16 @@ static void IsiXVTKEmptyPolyData(vtkPolyData *data)
 {
     vtkTextActor *actor = index >= 0 && index < 5 ? _o->oText[index] : nullptr;
     if (!actor) return;
-    IsiXVTKVolumeRun("setOrientationText", {}, [&] { actor->SetInput( text); });
+    IsiXVTKVolumeRun("setOrientationText", {}, [&] {
+        actor->SetInput( text);
+        // The top and bottom anchors sit halfway across the picture. A
+        // longer direction can cross the right edge of a small viewport.
+        if (index == 2 || index == 3) {
+            const size_t length = text ? std::strcspn(text, " ") : 0;
+            if (length > 3) actor->GetTextProperty()->SetJustificationToCentered();
+            else actor->GetTextProperty()->SetJustificationToLeft();
+        }
+    });
 }
 
 - (void)showOrientationTexts:(BOOL)shown

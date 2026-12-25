@@ -1351,12 +1351,12 @@
    ],
    "external": 0,
    "log": [
-    "****** dsr2html failed: The file “dsr2html” doesn’t exist.",
+    "Structured report conversion failed",
     "not able to load the image : <folder>/sr-missing.dcm"
    ],
    "notAbleToLoad": true,
    "pixels": "fe72814514a90383",
-   "reason": "This image could not be read",
+   "reason": "This structured report could not be shown",
    "rgb": false,
    "size": [
     128,
@@ -1391,12 +1391,12 @@
    "events": [],
    "external": 1,
    "log": [
-    "****** dsr2html failed: The file “dsr2html” doesn’t exist.",
+    "Structured report conversion failed",
     "not able to load the image : <folder>/sr-missing.dcm"
    ],
    "notAbleToLoad": true,
    "pixels": "315446a086a23133",
-   "reason": "This image could not be read",
+   "reason": "This structured report could not be shown",
    "rgb": false,
    "size": [
     1,
@@ -1477,7 +1477,7 @@
    ],
    "notAbleToLoad": true,
    "pixels": "315446a086a23133",
-   "reason": "This image could not be read",
+   "reason": "This structured report could not be shown",
    "rgb": false,
    "size": [
     1,

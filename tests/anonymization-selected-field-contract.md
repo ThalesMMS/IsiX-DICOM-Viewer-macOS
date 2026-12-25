@@ -61,9 +61,14 @@ The separate insertion-fault executable replaces only the public SQ insertion
 result with a bad condition in its temporary copy of the production helper.
 This preserves the error/rollback checks without adding a production fault hook.
 
-The storage whitelist is the 65 IOD classes previously enabled by the GDCM
-storage gate, including DICOMDIR, retired classes, two Fuji classes and Siemens
-CSA. A normal instance needs nonempty root UI SOPClassUID and SOPInstanceUID;
+The storage whitelist is the union of the classes previously enabled by the GDCM
+storage gate (DICOMDIR, retired classes, two Fuji classes and Siemens CSA
+included) and Label Map Segmentation with every picture, structured report, key
+object, presentation state and radiotherapy class the app imports, as
+`DICOMSOPClass` lists them. One refused file refuses its whole batch, so a study
+the app shows must not have a class the anonymizer does not take. Classes added
+by the import preference stay out, and the rules of each field do not depend on
+the class. A normal instance needs nonempty root UI SOPClassUID and SOPInstanceUID;
 DICOMDIR uses its existing meta identity. Missing normal identity is refused
 instead of falling back to meta or inferring SOP Class from Modality. Emptying
 an SOP identity or choosing a class outside the whitelist is also refused.
@@ -74,6 +79,32 @@ generated to repair invalid inputs. A selected empty compressed
 PixelData is written with an empty BOT and no frames; clearing the byte-value
 base class alone would retain its compressed representation. Malformed binary VR at a
 textual field is explicitly refused, while valid existing textual VR is kept.
+
+Study Instance UID (0020,000D) and Series Instance UID (0020,000E) cannot be
+emptied either: without them an import groups files by the patient's name, and
+different exams become one study. A batch that selects one of them with no
+value, or with padding alone, is refused before any file is copied, and the
+message names the field. No UID is generated in their place. A given value is
+written as in any other field, and an input that already lacks them is accepted
+when they are not selected.
+
+The app's own structured reports (ROIs, report, annotations, window layout) are
+refused even though their classes are listed: the patient's name and
+identifiers, or the whole report, are in their content, which selected fields
+do not reach. A structured report with an Encapsulated Document (0042,0011) is
+one, and so is one whose Series Description has the name of those series. The
+file is reported with the reason and the batch leaves no output. An anonymized
+burn leaves them out before the batch.
+
+One content item is the exception to the root-only rule. A surgical procedure
+report of the app keeps its record in an item of the root Content Sequence,
+(0040,A730), whose concept name is RECORDJSON in 99HOROS; in the reports of
+former versions that record has the patient's name, ID and birth date and the
+path of the imported log. The item is removed from every structured report
+before the selected fields are changed, whatever its Series Description became,
+and the other items stay. No other system writes that code, so third-party
+structured reports are unchanged outside the root. `test-dcmtk-export-adapters.py`
+looks for the identifiers in the bytes of the output.
 
 Serialization uses the original transfer syntax, EWM_updateMeta,
 EGL_recalcGL, EPD_noChange and EET_UndefinedLength. Permitted changes are

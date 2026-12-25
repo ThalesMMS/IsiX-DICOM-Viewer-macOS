@@ -11,7 +11,8 @@ The second half compiles the app's own ViewerLengthRatio.swift and
 ViewerROICSVExport.swift against doubles of the viewer and of the ROI, with
 the real module IsiXROI, and uses them as the app does: the pair the
 selection names and its order, the label and where it goes, the label written
-again when a Length changes (on its image or on another one), a copy of a
+again when a Length changes (on its image or on another one) or its viewer is
+calibrated, and not when another is, a copy of a
 ratio dividing its own copies, the labels removed with a deleted Length, and
 the rows of the CSV file.
 """
@@ -124,6 +125,7 @@ extension Notification.Name {
     static let OsirixROISelected = Notification.Name("roiSelected")
     static let OsirixAddROI = Notification.Name("addROI")
     static let OsirixROIRemovedFromArray = Notification.Name("roiRemovedFromArray")
+    static let OsirixRecomputeROI = Notification.Name("recomputeROI")
 }
 
 public class MyPoint: NSObject {
@@ -141,8 +143,11 @@ public class ROI: NSObject {
     public var points: NSMutableArray! { NSMutableArray(array: stored.map { MyPoint($0) }) }
     public var isAliased = false
     public var originalIndexForAlias: Int32 = 0
+    /// As the application's, given another value without an announcement.
     public var pixelSpacingX: Double
     public var pixelSpacingY: Double
+    public var hasPhysicalScale: Bool { pixelSpacingX > 0 && pixelSpacingY > 0 }
+    public var measurementScaleCode: String { type == .tText ? "" : hasPhysicalScale ? "Detector" : "Pixels" }
     public var roImode = 0 { didSet { if roImode != oldValue { announce() } } }
     var ratioLink = ROIRatioLink.none
     var persistentID: UUID?
@@ -169,6 +174,7 @@ public class ROI: NSObject {
     public func plainArea() -> Float { 0 }
     public func area() -> Float { 0 }
     /// In cm, or in pixels without pixel spacing.
+    var measuredAngle: Float? { nil }
     public func mesureLength(_ pixels: UnsafeMutablePointer<Float>!) -> Float {
         let length = hypot(stored[1].x - stored[0].x, stored[1].y - stored[0].y)
         return Float(pixelSpacingX != 0 ? length * pixelSpacingX / 10 : length)
@@ -205,11 +211,16 @@ public class DCMPix: NSObject {
     init(_ image: DicomImage) { self.image = image }
     public func imageObj() -> DicomImage? { image }
     public class func originCorrected(accordingToOrientation pix: DCMPix!) -> NSPoint { .zero }
+    func quantitativeStatistics(for roi: ROI?, higherMoments: Bool = false) -> QuantitativeStatistics? {
+        check(false, "Lengths and ratio labels must not request quantitative pixel statistics")
+        return nil
+    }
     public func getROIValue(_ count: UnsafeMutablePointer<Int>?, _ roi: ROI?,
                             _ locations: UnsafeMutablePointer<UnsafeMutablePointer<Float>?>?) -> UnsafeMutablePointer<Float>! {
         count?.pointee = 0
         return UnsafeMutablePointer<Float>.allocate(capacity: 1)
     }
+    public var originIsFirstPixelCentre: Bool { true }
     public func convertX(_ x: Float, pixY y: Float, toDICOMCoords d: UnsafeMutablePointer<Float>, pixelCenter: Bool) {
         d[0] = x * 0.5; d[1] = y * 0.5; d[2] = 0
     }
@@ -400,7 +411,7 @@ check(betweenRow.image == 3 && betweenRow.ratio?.numerator == 1 && betweenRow.ra
       "the row of the label between images: \(String(describing: betweenRow.ratio))")
 check(entries[0].ratio == nil && entries[1].ratio == nil, "a Length has no ratio of its own")
 let csv = ROICSVExport.csv(ROICSVExport.roiRows(entries))
-check(csv.contains(",Text,4.5 cm / 10.0 cm = 0.45,,,cm,,,,,0.4500,1,2\r\n"), "the file:\n\(csv)")
+check(csv.contains(",Text,4.5 cm / 10.0 cm = 0.45,,,cm,,,,,0.4500,1,2,,,1\r\n"), "the file:\n\(csv)")
 
 // --- A deleted Length takes its labels, and only them
 select(skull, tendon)
@@ -435,6 +446,34 @@ ROIEventEmitter.willRemove(skull)
 lists[0].removeObject(identicalTo: skull)
 turn()
 check(labels(on: 0).isEmpty && otherList.count == 1, "a label is removed where its Length was, and only there: \(labels(on: 0).count) \(otherList.count)")
+
+// --- A calibration changes the scale of the Lengths of a viewer, and announces only the viewer
+do {
+    func scaled(_ spacing: Double) -> (ViewerController, [ROI], ROI) {
+        let lengths = [ROI(.tMesure, "a", spacing: spacing), ROI(.tMesure, "b", spacing: spacing)]
+        lengths[0].stored = [NSMakePoint(0, 0), NSMakePoint(50, 0)]
+        lengths[1].stored = [NSMakePoint(0, 0), NSMakePoint(100, 0)]
+        let calibrated = ViewerController()
+        calibrated.files = NSMutableArray(array: [images[0]])
+        calibrated.pixes = NSMutableArray(array: [DCMPix(images[0])])
+        calibrated.rois = NSMutableArray(array: [NSMutableArray(array: lengths)])
+        for roi in lengths { roi.roImode = ROISelection.selected }
+        calibrated.ratioOfSelectedLengths(nil)
+        return (calibrated, lengths, (calibrated.rois[0] as! [ROI]).last!)
+    }
+    func calibrate(_ lengths: [ROI]) { for roi in lengths { roi.pixelSpacingX = 1; roi.pixelSpacingY = 1 } }
+    let (plain, pixels, label) = scaled(0), (beside, others, untouched) = scaled(0.5)
+    ViewerController.displayed = [viewer, other, plain, beside]
+    check(label.name == "50.0 pix / 100.0 pix = 0.50" && untouched.name == "2.5 cm / 5.0 cm = 0.50", "before: \(label.name!), \(untouched.name!)")
+    calibrate(pixels)
+    calibrate(others)
+    NotificationCenter.default.post(name: .OsirixRecomputeROI, object: plain.view)
+    check(label.name == "50.0 pix / 100.0 pix = 0.50", "written again for a view: \(label.name!)")
+    NotificationCenter.default.post(name: .OsirixRecomputeROI, object: plain)
+    check(label.name == "5.0 cm / 10.0 cm = 0.50", "after the calibration: \(label.name!)")
+    check(untouched.name == "2.5 cm / 5.0 cm = 0.50", "the label of a viewer that was not calibrated: \(untouched.name!)")
+    ViewerController.displayed = [viewer, other]
+}
 
 // --- A Length moved to another image is not deleted: its label stays
 select(tendon)
@@ -484,11 +523,17 @@ if not failures:
              + '}\n')
     slices = whole(source('ViewerController+ROIState.swift'), '@MainActor struct ViewerROISlices {')
     shown = whole(source('ViewerController+ROI+Editing.swift'), '@MainActor struct ViewerShownROIs {')
+    # The exporter also compiles its area-ROI branch. Keep its actual value
+    # type without building the entire imaging module for these geometric ROIs.
+    statistics = whole((root / 'Modules/IsiXImaging/Sources/QuantitativeStatistics.swift').read_text(),
+                       'public struct QuantitativeStatistics: Sendable {') + 'public struct QuantitativeScale: Sendable { let quantity, unit: String }\n'
     with tempfile.TemporaryDirectory(prefix='horos-roi-ratio-') as tmp:
         tmp = Path(tmp)
         for name in ('ViewerLengthRatio.swift', 'ViewerROICSVExport.swift', 'ROIEventEmitter.swift'):
             shutil.copy(root / 'Horos/Sources' / name, tmp / name)
-        (tmp / 'Doubles.swift').write_text(DOUBLES + slices + shown + moved)
+        measure = (root / 'Horos/Sources/DCMPix+ROIMeasure.swift').read_text(encoding='utf-8')
+        measured = measure[measure.index('extension DCMPix {\n    /// The values the file maps the pixels to'):]
+        (tmp / 'Doubles.swift').write_text(DOUBLES + statistics + slices + shown + moved + measured)
         (tmp / 'main.swift').write_text(MAIN)
         build = subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', '-default-isolation', 'MainActor',
                                 *isix_modules.module_flags('IsiXROI', tmp / 'modules'),

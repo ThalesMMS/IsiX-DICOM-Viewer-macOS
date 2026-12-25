@@ -58,7 +58,7 @@ public enum VolumeRenderingPreferences {
     public static let growingRegionROIType = PreferenceKey<Int>("growingRegionROIType", registered: 0)
     public static let growingRegionType = PreferenceKey<Int>("growingRegionType", registered: 0)
     public static let growingRegionUpperThreshold = PreferenceKey<Int>("growingRegionUpperThreshold", registered: 100)
-    public static let last3DPreset = PreferenceKey<String?>("LAST_3D_PRESET", registered: "Softw Tissue CT")
+    public static let last3DPreset = PreferenceKey<String?>("LAST_3D_PRESET", registered: "Soft Tissue CT")
     public static let maximum3DTexture = PreferenceKey<Int>("MAX3DTEXTURE", registered: PreferenceDefault { environment in
         // The 3D texture sizes follow the memory the main display's GPU may use.
         let megabytes = environment.graphicsMemory / (1024 * 1024)
@@ -76,7 +76,7 @@ public enum VolumeRenderingPreferences {
     public static let previewGrowingRegion = PreferenceKey<Bool>("previewGrowingRegion", registered: true)
     public static let rescaleDuring3DResampling = PreferenceKey<Bool>("RescaleDuring3DResampling", registered: "1")
     public static let rotate3DAroundPointUnderMouse = PreferenceKey<Bool>("rotate3DAroundPointUnderMouse", registered: "0")
-    /// A stored value below this one is raised to it when the defaults are built.
+    /// The Final Render Quality slider of the 3D pane, from 2 to 4.
     public static let superSampling = PreferenceKey<Float>("superSampling", registered: "3.5")
     public static let threeDViewerOnAnotherScreen = PreferenceKey<Bool>("ThreeDViewerOnAnotherScreen", registered: "0")
     public static let useDelaunayFor3DRoi = PreferenceKey<Int>("UseDelaunayFor3DRoi", registered: "0")

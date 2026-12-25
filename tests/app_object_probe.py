@@ -115,7 +115,7 @@ DCMPIX_EXTENSION_OBJC = ('DCMPix+SwiftIvars', 'HorosObjCException', 'DCMPix+NonD
 DCMPIX_CLASS_OBJC = ('DCMPix+CAPI', 'DCMObject+IsiXAttributeSource')
 
 
-def dcmpix_extensions(obj):
+def dcmpix_extensions(obj, standing_in=()):
     """The build's objects of the Swift extensions of DCMPix that `obj` lacks,
     with the app Swift (by the symbols they need) and Objective-C they call."""
     if obj.stem != 'DCMPix':
@@ -133,7 +133,7 @@ def dcmpix_extensions(obj):
     if not wanted:
         return []
     import roi_harness  # noqa: E402  (its closure of the app's Swift objects)
-    swift = roi_harness.swift_closure(folder, wanted)
+    swift = roi_harness.swift_closure(folder, wanted, standing_in=standing_in)
     objc = DCMPIX_EXTENSION_OBJC + (DCMPIX_CLASS_OBJC if CLASS_MARKER not in listing else ())
     return swift + [folder / f'{name}.o' for name in objc if (folder / f'{name}.o').is_file()]
 
@@ -196,7 +196,10 @@ def link_and_run(work, sources, objects, run_arguments=(), *, compiler=('xcrun',
     texts = [Path(source).read_text(errors='replace') for source in sources]
     standing_in = set(always_stub) | {name for name in probe_classes
                                        if any(re.search(r'@implementation\s+%s\b' % re.escape(name), text) for text in texts)}
-    objects += [extension for o in list(objects) for extension in dcmpix_extensions(o)
+    # Apply these replacements while resolving dependencies. Dropping only
+    # ROI.o afterwards would leave categories and subclasses linked against
+    # Swift metadata that an Objective-C implementation of ROI cannot supply.
+    objects += [extension for o in list(objects) for extension in dcmpix_extensions(o, standing_in)
                 if extension not in objects and not defined_classes([extension]) & standing_in]
     linked_flags, linked_classes = module_link(objects, work / 'modules')
     # DCMModel.h, which the application's headers import for the dataset

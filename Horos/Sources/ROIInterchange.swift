@@ -108,7 +108,8 @@ public struct ROIInterchangeError: LocalizedError, CustomNSError {
     public var comments: String?
     /// Vertices in image pixel coordinates (x to the right, y down, origin at the top-left corner of pixel 0,0).
     public var points: [NSValue] = []
-    /// The same vertices in the DICOM patient coordinate system, millimetres, when the image geometry is known.
+    /// The same vertices in the DICOM patient coordinate system, millimetres, when the image geometry is known:
+    /// the centre of pixel 0,0, the point (0.5, 0.5), is the image's position.
     public var patientPoints: [[Double]] = []
     public var volumeLength: [String: Any]?
     /// An open polygon placed on several images: the path through the volume
@@ -139,6 +140,10 @@ public struct ROIInterchangeError: LocalizedError, CustomNSError {
 @objcMembers public final class ROIInterchangeImage: NSObject {
     /// Zero-based position of the image in the series as displayed by Horos.
     public var index: Int = 0
+    /// The number the viewer the series was read from writes on the image: in
+    /// a flipped series, not `index` plus 1. 0 for a series of no viewer; it
+    /// is not written to a document.
+    public var shownNumber: Int = 0
     /// Zero-based temporal position (4D series); 0 otherwise.
     public var temporalIndex: Int = 0
     public var sopInstanceUID: String?
@@ -148,6 +153,7 @@ public struct ROIInterchangeError: LocalizedError, CustomNSError {
     public var instanceNumber: Int = -1
     public var rows: Int = 0
     public var columns: Int = 0
+    /// Millimetres; 0 on both axes for an image without calibration.
     public var pixelSpacingX: Double = 0
     public var pixelSpacingY: Double = 0
     public var sliceThickness: Double = 0
@@ -287,6 +293,7 @@ private extension ROIInterchangeDocument.VolumeLength {
                                 version: Document.version(for: records),
                                 generator: generator,
                                 created: Document.timestamp(),
+                                positionRevision: ROIPatientPositionRevision.current,
                                 series: SeriesRecord(studyInstanceUID: series.studyInstanceUID,
                                                      seriesInstanceUID: series.seriesInstanceUID,
                                                      frameOfReferenceUID: series.frameOfReferenceUID,
@@ -335,7 +342,9 @@ private extension ROIInterchangeDocument.VolumeLength {
             guard record.rows > 0, record.columns > 0 else {
                 throw ROIInterchangeError(code: .invalidImage, reason: "Image \(record.index + 1) has invalid dimensions \(record.columns)x\(record.rows).")
             }
-            guard record.pixelSpacing.count == 2, record.pixelSpacing.allSatisfy({ $0 > 0 && $0.isFinite }) else {
+            // An image without calibration (a secondary capture, a photograph) has no pixel spacing, written as [0, 0].
+            guard record.pixelSpacing.count == 2,
+                  record.pixelSpacing == [0, 0] || record.pixelSpacing.allSatisfy({ $0 > 0 && $0.isFinite }) else {
                 throw ROIInterchangeError(code: .invalidImage, reason: "Image \(record.index + 1) has an invalid pixel spacing \(record.pixelSpacing).")
             }
             image.pixelSpacingX = record.pixelSpacing[0]
@@ -405,6 +414,9 @@ private extension ROIInterchangeDocument.VolumeLength {
                     guard point.count == 2, point.allSatisfy({ $0.isFinite }) else {
                         throw ROIInterchangeError(code: .invalidROI, reason: "ROI \"\(roiRecord.name)\" on image \(record.index + 1): point \(i + 1) is not a finite [x, y] pair.")
                     }
+                    guard point.allSatisfy({ abs($0) <= Document.maximumPixelCoordinate }) else {
+                        throw ROIInterchangeError(code: .invalidROI, reason: "ROI \"\(roiRecord.name)\" on image \(record.index + 1): point \(i + 1) is too far from the image.")
+                    }
                     roi.points.append(NSValue(point: NSMakePoint(point[0], point[1])))
                 }
                 if type == .text && roi.points.isEmpty {
@@ -457,10 +469,17 @@ private extension ROIInterchangeDocument.VolumeLength {
                     guard let brush = roiRecord.brush else {
                         throw ROIInterchangeError(code: .invalidROI, reason: "Brush ROI \"\(roiRecord.name)\" on image \(record.index + 1) has no mask.")
                     }
-                    guard brush.width > 0, brush.height > 0,
+                    // The sides are checked first: their product may not fit an Int.
+                    let sides = 1...Int(ROIArchiveCoder.maximumTextureSide)
+                    guard sides.contains(brush.width), sides.contains(brush.height),
                           let mask = Data(base64Encoded: brush.maskBase64),
                           mask.count == brush.width * brush.height else {
                         throw ROIInterchangeError(code: .invalidROI, reason: "Brush ROI \"\(roiRecord.name)\" on image \(record.index + 1): mask size does not match \(brush.width)x\(brush.height).")
+                    }
+                    // Within these limits, a corner plus a side fits the 32 bits of the ROI's texture.
+                    let corners = -Int(ROIArchiveCoder.maximumTextureCorner)...Int(ROIArchiveCoder.maximumTextureCorner)
+                    guard corners.contains(brush.originX), corners.contains(brush.originY) else {
+                        throw ROIInterchangeError(code: .invalidROI, reason: "Brush ROI \"\(roiRecord.name)\" on image \(record.index + 1): its origin is too far from the image.")
                     }
                     roi.brushWidth = brush.width
                     roi.brushHeight = brush.height

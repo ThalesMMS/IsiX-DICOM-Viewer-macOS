@@ -55,19 +55,78 @@ public enum KeyObjectSelectionMarking {
         }
     }
 
+    public struct Reference: Sendable, Equatable {
+        public let instance: String
+        /// DICOM frame numbers start at one. Only an absent list selects the whole instance.
+        public let frameNumbers: [Int]
+
+        public init(instance: String, frameNumbers: [Int] = []) {
+            self.instance = instance
+            self.frameNumbers = frameNumbers
+        }
+    }
+
     /// A key object selection of the study, as read from its file.
     public struct Document: Sendable, Equatable {
         /// Its title; nil when the file did not read as a report.
         public var title: Title?
-        /// The SOP Instance UIDs of the images it references.
-        public var referencedInstances: [String]
+        public var references: [Reference]
+        /// The original UID-only interface, in document order.
+        public var referencedInstances: [String] {
+            get { references.map(\.instance) }
+            set { references = newValue.map { Reference(instance: $0) } }
+        }
         /// Whether this import indexed it.
         public var isNew: Bool
 
         public init(title: Title?, referencedInstances: [String], isNew: Bool) {
+            self.init(title: title, references: referencedInstances.map { Reference(instance: $0) }, isNew: isNew)
+        }
+
+        public init(title: Title?, references: [Reference], isNew: Bool) {
             self.title = title
-            self.referencedInstances = referencedInstances
+            self.references = references
             self.isNew = isNew
+        }
+    }
+
+    /// Selections for one study. Keep old documents separate so they can only
+    /// mark newly indexed rows, even when other rows share the same UID.
+    public struct Selection: Sendable {
+        private struct Targets: Sendable {
+            var whole = Set<String>()
+            var frames: [String: Set<Int>] = [:]
+
+            mutating func add(_ references: [Reference]) {
+                for reference in references {
+                    if reference.frameNumbers.isEmpty {
+                        whole.insert(reference.instance)
+                    } else {
+                        frames[reference.instance, default: []].formUnion(reference.frameNumbers)
+                    }
+                }
+            }
+
+            func contains(_ instance: String, frameIndex: Int) -> Bool {
+                if whole.contains(instance) { return true }
+                guard frameIndex >= 0, frameIndex < Int.max else { return false }
+                return frames[instance]?.contains(frameIndex + 1) == true
+            }
+        }
+
+        private var current = Targets()
+        private var previous = Targets()
+
+        public init(documents: [Document]) {
+            for document in documents where isOfInterest(document.title) {
+                if document.isNew { current.add(document.references) }
+                else { previous.add(document.references) }
+            }
+        }
+
+        public func contains(instance: String, frameIndex: Int, isNew: Bool) -> Bool {
+            current.contains(instance, frameIndex: frameIndex)
+                || (isNew && previous.contains(instance, frameIndex: frameIndex))
         }
     }
 
@@ -78,7 +137,7 @@ public enum KeyObjectSelectionMarking {
             && title.scheme.trimmingCharacters(in: .whitespaces) == ofInterestCodingScheme
     }
 
-    /// The SOP Instance UIDs that become key images: those of
+    /// UID-only view for callers without frame information: those of
     /// `studyInstances`, every image of the study, that a new document "Of
     /// Interest" references, and those of `newInstances`, the images this
     /// import indexed, that one indexed before references.

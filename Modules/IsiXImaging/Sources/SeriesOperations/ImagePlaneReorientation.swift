@@ -68,6 +68,20 @@ public struct ImagePlane: Equatable, Sendable {
 
 public enum ImagePlaneReorientation {
 
+    public enum GeometryIssue: Sendable {
+        case missingPosition, incompatibleFrame
+    }
+
+    /// The plane through a slice's centre is meaningful only in the reference
+    /// image's coordinate system. A defined position may be exactly zero.
+    public static func geometryIssue(of image: ImagePlane, originDefined: Bool, frameOfReferenceUID: String?,
+                                     referenceUID: String?) -> GeometryIssue? {
+        guard originDefined, image.origin.count == 3, image.origin.allSatisfy(\.isFinite) else { return .missingPosition }
+        guard let referenceUID, !referenceUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              frameOfReferenceUID == referenceUID else { return .incompatibleFrame }
+        return nil
+    }
+
     /// The distance between the two copies of an image that the resampling
     /// reads: the slice interval ITKVolumeImport gives a volume imported for
     /// slice -2, as ITKTransform.reorient2Dimage imports it.

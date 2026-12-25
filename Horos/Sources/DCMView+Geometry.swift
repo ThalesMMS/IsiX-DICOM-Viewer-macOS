@@ -152,6 +152,18 @@ extension DCMView {
         self.horos_curImage >= 0 && !self.horos_COPYSETTINGSINSERIES
     }
 
+    /// Whether the zoom, the pan, the rotation and the flips of the view are those of the series: it is in
+    /// the 2D viewer, which shows the series and not images made from it. A plane made from the series, there
+    /// or in an MPR, has the files of the series, and what is done to it would be saved with them.
+    private var savesPresentation: Bool {
+        self.is2DViewer() && viewer?.isPostprocessed() == false
+    }
+
+    /// What the zoom and the pan saved with the series are relative to.
+    final var savedFraming: SavedFraming {
+        SavedFraming(points: self.frame.size, pixels: self.convertToBacking(self.bounds).size)
+    }
+
     // MARK: - Scale
 
     /// -setScaleValue:, the body of the property's setter (DCMView.swift); the setter
@@ -170,10 +182,8 @@ extension DCMView {
                 self.loadTextures()
             }
 
-            if self.is2DViewer() && self.horos_firstTimeDisplay {
-                if viewer?.isPostprocessed() == false {
-                    HorosObjCException.logged("-[DCMView setScaleValue:]") { self.saveScale() }
-                }
+            if self.horos_firstTimeDisplay && self.savesPresentation {
+                HorosObjCException.logged("-[DCMView setScaleValue:]") { self.saveScale() }
             }
 
             self.updateTilingViews()
@@ -181,9 +191,11 @@ extension DCMView {
         }
     }
 
-    /// The scale with the series (relative to the view's size) and the image.
+    /// The scale with the series (relative to the view's size) and the image;
+    /// none during a fit, whose pan comes after its scale.
     private func saveScale() {
-        self.presentationStore.storeScale(self.horos_scaleValue, frameSize: self.frame.size, fitted: self.isScaledFit(),
+        self.presentationStore.storeScale(self.horos_scaleValue, framing: self.savedFraming,
+                                          fitted: self.horos_scaleToFitNoReentry || self.isScaledFit(),
                                           imageKeeps: self.imageKeepsPresentation)
     }
 
@@ -207,7 +219,7 @@ extension DCMView {
                 self.loadTextures()
             }
 
-            if self.is2DViewer() {
+            if self.savesPresentation {
                 self.saveScale()
             }
 
@@ -226,14 +238,21 @@ extension DCMView {
 
     // MARK: - Fit
 
-    /// Whether the view shows the image fitted: not panned, and within 0.1
-    /// of the fitting scale.
+    /// Whether the view shows the image as -scaleToFit leaves it, neither
+    /// zoomed nor panned since (ViewTransform.isFitted).
     @objc(isScaledFit)
     public dynamic func isScaledFit() -> Bool {
-        let s = self.scaleToFit(for: self.curDCM)
-        let origin = self.horos_origin
-        if origin.x != 0 && origin.y != 0 { return false }
-        return abs(Double(s - self.scaleValue)) < 0.1
+        let fit = self.scaleToFit(for: self.curDCM)
+        let scale = ViewportState.boundedScale(fit) ?? fit
+        return ViewTransform.isFitted(scale: self.scaleValue, origin: self.horos_origin, fitScale: scale, fitOrigin: self.fitOrigin(scale: scale))
+    }
+
+    /// The pan of the image fitted at `scale`: that of its shutter's centre,
+    /// or none.
+    private func fitOrigin(scale: Float) -> NSPoint {
+        guard let pix = self.curDCM, pix.shutterEnabled else { return .zero }
+        return ViewTransform.shutterOrigin(width: pix.pwidth, height: pix.pheight, shutter: pix.shutterRect, scale: scale,
+                                           pixelRatio: pix.pixelRatio)
     }
 
     /// The scale at which `d` (its shutter, when it has one) fits the view,
@@ -259,17 +278,13 @@ extension DCMView {
 
         self.scaleValue = self.scaleToFit(for: self.curDCM)
 
-        if let pix = self.curDCM, pix.shutterEnabled {
-            self.viewport.origin = ViewTransform.shutterOrigin(width: pix.pwidth, height: pix.pheight, shutter: pix.shutterRect,
-                                                            scale: self.horos_scaleValue, pixelRatio: pix.pixelRatio)
-        } else {
-            self.viewport.origin = .zero
-        }
+        self.viewport.origin = self.fitOrigin(scale: self.horos_scaleValue)
         ViewerSettingsPropagator.reframed(self)
 
         self.needsDisplay = true
 
         self.horos_scaleToFitNoReentry = false
+        ViewerFusedPair.frameAlong(with: self, fresh: true)
     }
 
     /// The first draw also restores the presentation: restored now, it
@@ -354,7 +369,9 @@ extension DCMView {
             let ratio = abs((f.width / r.size.width) - (f.height / r.size.height))
             NSLog("screen pixel ratio: %f", ratio)
             if ratio < 0.01 {
-                self.scaleValue = Float(pix.pixelSpacingX / Double(f.width / r.size.width))
+                self.scaleValue = Float(ViewTransform.physicalScale(pixelSpacing: pix.pixelSpacingX, screenMillimetres: f, screenPoints: r.size,
+                                                                    backingScale: self.window?.backingScaleFactor ?? 0))
+                self.propagateIfMain()
             } else {
                 HorosAlertPanel.runCritical(title: NSLocalizedString("Actual Size Error", comment: ""),
                                             message: NSLocalizedString("Displayed pixels are non-squared pixel. Images cannot be displayed at actual size.", comment: ""),
@@ -397,9 +414,34 @@ extension DCMView {
             self.updateTilingViews()
             self.needsDisplay = true
 
-            if self.is2DViewer() && viewer?.isPostprocessed() == false {
-                self.presentationStore.storeOffset(x: x, y: y, imageKeeps: self.imageKeepsPresentation)
-            }
+            self.saveOffset()
+        }
+    }
+
+    /// The pan with the series (relative to the view's size) and the image.
+    private func saveOffset() {
+        if self.savesPresentation {
+            self.presentationStore.storeOffset(x: Float(self.horos_origin.x), y: Float(self.horos_origin.y), framing: self.savedFraming,
+                                               imageKeeps: self.imageKeepsPresentation)
+        }
+    }
+
+    /// The view is on a screen of `factor` pixels in a point: its scale and its
+    /// pan, in pixels of the screen, go with it. Those of a series fused over
+    /// another are in the pixels of that one's screen, so the image underneath
+    /// frames the pair, whichever of the two windows changed screen.
+    final func followBackingScale(_ factor: Double) {
+        let previous = Double(self.horos_previousScalingFactor)
+        self.horos_previousScalingFactor = Float(factor)
+        guard previous != 0 else { return }
+        self.viewport.scale = Float(Double(self.horos_scaleValue) * (factor / previous))
+        var origin = self.horos_origin
+        origin.x *= CGFloat(factor / previous)
+        origin.y *= CGFloat(factor / previous)
+        self.viewport.origin = origin
+        if let viewer = self.windowController() as? ViewerController, viewer.imageView() === self {
+            ViewerFusedPair.frame(with: viewer, fresh: false, baseLeads: true)
+            ViewerFusedPair.checkLayers(of: viewer)
         }
     }
 
@@ -412,7 +454,9 @@ extension DCMView {
             let rotation = ViewportState.normalizedRotation(x)
             self.viewport.rotation = rotation
 
-            self.presentationStore.storeRotation(rotation, imageKeeps: self.imageKeepsPresentation)
+            if self.savesPresentation {
+                self.presentationStore.storeRotation(rotation, imageKeeps: self.imageKeepsPresentation)
+            }
 
             self.updateTilingViews()
             self.needsDisplay = true
@@ -422,17 +466,20 @@ extension DCMView {
     /// -setXFlipped:, called by the property's setter (DCMView.swift).
     public func horosSetXFlipped(_ v: Bool) {
         self.viewport.xFlipped = v
+        // Before the tiles hear of it, which settles the pair by the series under.
+        ViewerFusedPair.flipAlong(with: self, horizontal: true)
         self.saveFlip(v, horizontal: true, function: "-[DCMView setXFlipped:]")
     }
 
     /// -setYFlipped:, called by the property's setter (DCMView.swift).
     public func horosSetYFlipped(_ v: Bool) {
         self.viewport.yFlipped = v
+        ViewerFusedPair.flipAlong(with: self, horizontal: false)
         self.saveFlip(v, horizontal: false, function: "-[DCMView setYFlipped:]")
     }
 
     private func saveFlip(_ v: Bool, horizontal: Bool, function: String) {
-        if self.is2DViewer() && viewer?.isPostprocessed() == false {
+        if self.savesPresentation {
             HorosObjCException.logged(function) {
                 let imageKeeps = self.imageKeepsPresentation && (self.horos_dcmFilesList?.count ?? 0) > Int(self.horos_curImage)
                 self.presentationStore.storeFlip(v, horizontal: horizontal, imageKeeps: imageKeeps)
@@ -540,6 +587,13 @@ extension DCMView {
     @objc(horosReshape)
     public dynamic func horosReshape() {
         guard self.horos_dcmPixList != nil else { return }
+        // Expanding a tile under its title reveals more of the image at
+        // the same scale. Do not distribute a resize to linked slices.
+        if ViewerWindowCommands.changingTitles {
+            horos_previousViewSize = frame.size
+            needsDisplay = true
+            return
+        }
         let is2DViewer = self.is2DViewer()
         let rect = self.frame
         let previous = self.horos_previousViewSize
@@ -595,11 +649,14 @@ extension DCMView {
             origin.x *= CGFloat(yChanged)
             origin.y *= CGFloat(yChanged)
             self.viewport.origin = origin
+            // Beside the scale, which its setter saved: the image's own pan is absolute.
+            if self.horos_firstTimeDisplay && self.imageKeepsPresentation { self.saveOffset() }
 
             if is2DViewer && self.window?.isMainWindow == true {
                 viewer?.propagateSettings()
             }
         }
+        ViewerFusedPair.frameAlong(with: self, fresh: false)
     }
 
     /// In a 2D viewer, the tile's place in the grid, fitted again if it was.
@@ -722,7 +779,21 @@ extension DCMView {
 
     @objc(updatePresentationStateFromSeries)
     public dynamic func updatePresentationStateFromSeries() {
+        guard self.is2DViewer(), let viewer, let current = viewer.imageView(), current !== self, current.superview === self.superview else {
+            self.updatePresentationState(fromSeriesOnlyImageLevel: false)
+            return
+        }
+        // Another tile than the one in use, drawn for the first time: nobody
+        // chose it. Announced as a change, it became the viewer's current view,
+        // the one the commands act on and a fusion draws, some slices away.
+        let wasUpdating = viewer.updateTilingViewsValue()
+        viewer.setUpdateTilingViewsValue(true)
         self.updatePresentationState(fromSeriesOnlyImageLevel: false)
+        // The settings of the series are those of the tile in use, once that
+        // one has them: before its own first drawing it is at no zoom of the
+        // series, and what a tile takes is saved with the series.
+        if self.horos_COPYSETTINGSINSERIES && self.horos_firstTimeDisplay && current.horos_firstTimeDisplay { self.setImageParamatersFrom(current) }
+        viewer.setUpdateTilingViewsValue(wasUpdating)
     }
 
     @objc(updatePresentationStateFromSeriesOnlyImageLevel:)
@@ -730,8 +801,8 @@ extension DCMView {
         self.updatePresentationState(fromSeriesOnlyImageLevel: onlyImage, scale: self.horos_firstTimeDisplay, offset: self.is2DViewer())
     }
 
-    /// Restores what the image, or else the series, saved: flips, scale
-    /// (absolute, or relative to the view's size), rotation, pan and window
+    /// Restores what the image, or else the series, saved: flips, scale and
+    /// pan (absolute, or relative to the view's size), rotation and window
     /// level, PET windows following their preference. `onlyImage` ignores
     /// the series; `scale` and `offset` restore those unless every view
     /// is fitted.
@@ -739,7 +810,7 @@ extension DCMView {
     public dynamic func updatePresentationState(fromSeriesOnlyImageLevel onlyImage: Bool, scale: Bool, offset: Bool) {
         guard let series = self.seriesObj() else { return }
         let image = self.imageObj()
-        let store = ImagePresentationStore(series: series, image: image)
+        let store = ImagePresentationStore(series: series, image: image, derivedWindows: ViewerImageViews.derivedWindows(in: self.windowController()))
         let rule = ViewportRestoration(onlyImage: onlyImage, restoresScale: scale, restoresOffset: offset,
                                        isPreview: self.horos_stringID == "previewDatabase",
                                        alwaysFit: PreferencesSource.process.preferences[ViewerPreferences.alwaysScaleToFit],
@@ -747,13 +818,18 @@ extension DCMView {
 
         // Each step reads what is saved when it comes: the one before wrote
         // the presentation again, and the other views of the series took it.
-        self.xFlipped = rule.flip(image: store.imageFlips.x, series: store.seriesFlips.x)
-        self.yFlipped = rule.flip(image: store.imageFlips.y, series: store.seriesFlips.y)
+        // A series drawn over another is flipped as that one, whatever it saved.
+        let base = ViewerFusedPair.base(under: self)
+        self.xFlipped = base?.xFlipped ?? rule.flip(image: store.imageFlips.x, series: store.seriesFlips.x)
+        self.yFlipped = base?.yFlipped ?? rule.flip(image: store.imageFlips.y, series: store.seriesFlips.y)
 
         let seriesScale = store.seriesScale
+        var fitted = false
         switch rule.scale(image: store.imageScale, series: seriesScale.scale, displayStyle: seriesScale.displayStyle,
-                          frameSize: self.frame.size) {
-        case .fit: self.scaleToFit()
+                          framing: self.savedFraming) {
+        case .fit:
+            self.scaleToFit()
+            fitted = true
         case .value(let restored): self.scaleValue = restored
         }
 
@@ -762,17 +838,34 @@ extension DCMView {
 
         if rule.restoresOrigin {
             let offsets = store.offsets
-            if let o = rule.origin(image: offsets.image, series: offsets.series) {
+            // No pan saved leaves the fit its own, that of a shutter off the centre.
+            if let o = rule.origin(image: offsets.image, series: offsets.series, displayStyle: store.seriesScale.displayStyle,
+                                   framing: self.savedFraming), !fitted || o != .zero {
                 self.origin = o
             }
         }
+        // Each series saved a framing of its own.
+        ViewerFusedPair.frameAlong(with: self, fresh: false)
 
-        // The window kept by the image, else by the series; a viewer other than
+        // A subtracted image has the window of the subtraction, which neither its
+        // file nor the database has (SubtractionWindow).
+        if self.curDCM?.subtractedfImage != nil {
+            SubtractionWindow.follow(in: self)
+            return
+        }
+
+        // The window kept by the image, else by the series, or by the viewer of
+        // images made from it; a viewer other than
         // the 2D one keeps its own when neither has one.
         let kept = store.storedWindow(imageOnly: onlyImage)
         var ww = kept.width ?? (self.is2DViewer() ? 0 : self.windowLevelState.width)
         var wl = kept.storedLevel.map { self.curDCM?.calibratedWindowLevel(forStoredLevel: $0) ?? 0 } ?? (self.is2DViewer() ? 0 : self.windowLevelState.level)
 
+        // That of the file, kept when the image was still shown through it, is not the user's.
+        if let shown = self.curDCM?.windowToShow(level: wl, width: ww) { (wl, ww) = shown }
+
+        // The slice's own default window is in the values it shows, SUV included.
+        let isOfFiles = ww != 0
         if ww == 0 {
             if self.horos_curImage >= 0 || !self.horos_COPYSETTINGSINSERIES || !self.is2DViewer() {
                 ww = self.curDCM?.savedWW ?? 0
@@ -790,13 +883,14 @@ extension DCMView {
         let restored = windowing.restored(stored: (wl, ww), current: current, petLike: petLike,
                                           suvConverted: self.curDCM?.suvConverted ?? false, seriesMaximum: self.curDCM?.maxValueOfSeries ?? 0,
                                           imageOnly: onlyImage) {
-            self.is2DViewer() ? (self.viewer?.factorPET2SUV() ?? 0) : nil
+            self.is2DViewer() ? (isOfFiles ? self.windowSUVFactor() : 1) : nil
         }
         if let restored {
             self.windowLevelState.level = restored.level
             self.windowLevelState.width = restored.width
             self.setWLWW(restored.level, restored.width)
         }
+        if !onlyImage { SeriesOpeningWindow.settle(self) }
     }
 
     // MARK: - Fusion
@@ -860,11 +954,11 @@ extension DCMView {
     }
 
     /// The colour tables the fused image is drawn with: the PET tables in
-    /// "B/W Inverse" PET mode, else the fused view's.
+    /// "B/W Inverse" PET mode over values, else the fused view's.
     @objc(blendingColorTables::::)
     public dynamic func blendingColorTables(_ a: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>!, _ r: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>!,
                                             _ g: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>!, _ b: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>!) {
-        if PETBlendingTables.drawFusedSeries {
+        if PETBlendingTables.drawsSeries(of: self.horos_blending?.curDCM) {
             a.pointee = self.horos_alphaTable
             r.pointee = PETBlendingTables.redTable
             g.pointee = PETBlendingTables.greenTable
@@ -890,74 +984,11 @@ extension DCMView {
         self.needsDisplay = true
     }
 
-    /// This view's image with the fused one over it, both as shown, at the
-    /// full resolution of this one.
-    public func mergeFused() -> DCMPix! {
-        guard let blending = self.horos_blending else { return nil }
-        let deg2rad = DCMView.horos_static_deg2rad
-        let oScale: Float = 1.0 // the back image at full resolution
-        let scaleRatio = Float(1.0 / Double(self.scaleValue))
-        let blendingScale = blending.scaleValue * scaleRatio
-
-        let fusedPix = blending.curDCM?.render(withRotation: blending.rotation, scale: blendingScale,
-                                               xFlipped: blending.xFlipped, yFlipped: blending.yFlipped)
-        let originalPix = self.curDCM?.render(withRotation: self.rotation, scale: oScale, xFlipped: self.xFlipped,
-                                              yFlipped: self.yFlipped)
-
-        let offset = FusionBlend.mergeOffset(
-            image: FusionBlend.Placement(origin: self.origin, rotation: self.rotation, xFlipped: self.xFlipped, yFlipped: self.yFlipped),
-            fused: FusionBlend.Placement(origin: blending.origin, rotation: blending.rotation, xFlipped: blending.xFlipped,
-                                         yFlipped: blending.yFlipped),
-            scaleRatio: scaleRatio, deg2rad: deg2rad)
-        return originalPix?.merge(with: fusedPix, offset: offset)
-    }
-
     /// A new viewer with the fused images (every slice when both series
     /// are volumes), in place of this one.
     @objc(mergeFusedImages:)
     @IBAction public dynamic func mergeFusedImages(_ sender: Any!) {
-        let applyToEntireSeries = self.horos_blending?.volumicSeries == true && self.volumicSeries
-
-        let pixA = NSMutableArray()
-        let objA = NSMutableArray()
-        var newData: NSMutableData?
-
-        if applyToEntireSeries {
-            let data = NSMutableData()
-            newData = data
-            let count = self.horos_dcmPixList.count
-            for i in 0..<count {
-                self.setIndex(Int(truncatingIfNeeded: i))
-                self.sendSyncMessage(1)
-                viewer?.propagateSettings()
-
-                let merged = self.mergeFused()
-                pixA.add(merged as Any)
-                objA.add(merged?.imageObj() as Any)
-                data.append(merged!.fImage, length: merged!.pheight * merged!.pwidth * MemoryLayout<Float>.size)
-            }
-            let last = pixA.lastObject as? DCMPix
-            let sliceBytes = (last?.pheight ?? 0) * (last?.pwidth ?? 0) * MemoryLayout<Float>.size
-            for i in 0..<count {
-                let pix = pixA.object(at: i) as? DCMPix
-                pix?.fImage = data.mutableBytes.advanced(by: sliceBytes * i).assumingMemoryBound(to: Float.self)
-                pix?.freefImage(whenDone: false)
-            }
-        } else {
-            let merged = self.mergeFused()
-            pixA.add(merged as Any)
-            objA.add(merged?.imageObj() as Any)
-            let data = NSMutableData(bytes: merged!.fImage, length: merged!.pheight * merged!.pwidth * MemoryLayout<Float>.size)
-            newData = data
-            merged?.fImage = data.mutableBytes.assumingMemoryBound(to: Float.self)
-            merged?.freefImage(whenDone: false)
-        }
-
-        (self.windowController() as? NSWindowController)?.close()
-
-        // +newWindow::: hands over the +1 of the viewer's alloc, which the viewer
-        // releases itself when its window closes: keep it, as the former code did.
-        if let viewer = ViewerController.newWindow(pixA, objA, newData) { _ = Unmanaged.passRetained(viewer) }
+        FusedImageFlattening(view: self).run()
     }
 
     // MARK: - SUV
@@ -968,8 +999,8 @@ extension DCMView {
         guard let pix = self.curDCM else { return Float.nan }
         let value = self.horos_pixelMouseValue
         if pix.suvConverted { return value }
-        if pix.units == "CNTS" { return value * pix.philipsFactor }
-        return ViewTransform.suv(value, weight: pix.patientsWeight, dose: pix.radionuclideTotalDoseCorrected, decay: pix.decayFactor)
+        guard let scale = pix.bodyWeightScale else { return .nan }
+        return value * Float(scale)
     }
 
     /// The fused image's value under the mouse in SUV.
@@ -978,9 +1009,8 @@ extension DCMView {
         let fused = self.horos_blending?.curDCM
         let value = self.horos_blendingPixelMouseValue
         if fused?.suvConverted == true { return value }
-        if fused?.units == "CNTS" { return value * (fused?.philipsFactor ?? 0) }
-        return ViewTransform.blendedSUV(value, weight: fused?.patientsWeight ?? 0, dose: fused?.radionuclideTotalDoseCorrected ?? 0,
-                                        decay: self.curDCM?.decayFactor ?? 0)
+        guard let scale = fused?.bodyWeightScale else { return .nan }
+        return value * Float(scale)
     }
 
     // MARK: - Study colours

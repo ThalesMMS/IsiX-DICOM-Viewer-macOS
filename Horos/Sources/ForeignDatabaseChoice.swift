@@ -81,6 +81,7 @@ public final class ForeignDatabaseChoice: NSObject {
         alert.alertStyle = .warning
         alert.messageText = NSLocalizedString("This folder holds a Horos database", comment: "Choosing a Horos database")
         alert.informativeText = String(format: NSLocalizedString("%@ is a database made by Horos. Opening it here upgrades it to the format of IsiX DICOM Viewer, and Horos may then no longer open it. The two applications working on one database can also damage it.\n\nImport Studies leaves the Horos database as it is and brings its studies into a database of IsiX DICOM Viewer.", comment: "Choosing a Horos database"), horosDirectory)
+            + "\n\n" + NSLocalizedString("Upgrading a large database can take several minutes.", comment: "Before opening a Horos database")
         alert.addButton(withTitle: NSLocalizedString("Import Studies", comment: "Choosing a Horos database"))
         alert.addButton(withTitle: NSLocalizedString("Open Anyway", comment: "Choosing a Horos database"))
         alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Choosing a Horos database"))

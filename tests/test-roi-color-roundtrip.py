@@ -43,6 +43,10 @@ final class ROI: NSObject {
     var name: String! = ""
 }
 CONVERSION
+enum ROIEditSteps {
+    enum Property { case color }
+    static func sameColor(_ a: RGBColor, _ b: RGBColor) -> Bool { false }
+}
 final class Peer: NSObject {
     var roi: ROI?
     var colorButton: NSColorWell!
@@ -50,6 +54,7 @@ final class Peer: NSObject {
     func loadColor() {
 LOAD    }
     func allWithSameName() -> Bool { return false }
+    func recordStep(_ property: ROIEditSteps.Property, changes: Bool) {}
     func setAllMatchingROIsToSameParams(as iROI: ROI!, withNewName newName: String!) { abort() }
 ACTION}
 func fail(_ message: String) -> Never { NSLog("FAIL: %@", message); exit(1) }

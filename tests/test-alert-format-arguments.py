@@ -35,6 +35,8 @@ import subprocess
 import sys
 import tempfile
 
+from isix_modules import module_flags
+
 SKIPPED = 2
 root = Path(__file__).resolve().parents[1]
 revision = sys.argv[1] if len(sys.argv) > 1 else None
@@ -537,6 +539,9 @@ MainActor.assumeIsolated {
 COPY
     do {
         let nameAndStudy = "\(hostile) / CT %d 50%"
+        // What the merge adds when the studies have more than one report.
+        let contents: Any? = nil
+        func reportsNotice(_ contents: Any?) -> String { "" }
 MERGE
     }
     do {
@@ -580,7 +585,8 @@ with tempfile.TemporaryDirectory(prefix='horos-alert-format-') as folder:
             print(built.stderr[-3000:], file=sys.stderr)
             sys.exit(1)
         objects.append(str(folder / f'{name}.o'))
-    built = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-module-cache-path', str(folder / 'cache'),
+    flags = [*module_flags('IsiXDatabase', folder / 'modules'), *module_flags('IsiXDICOMFile', folder / 'modules')]
+    built = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-module-cache-path', str(folder / 'cache'), *flags,
                             '-import-objc-header', str(folder / 'Bridging.h'), '-I', str(folder),
                             str(folder / 'PatientIdentityChoice.swift'), str(folder / 'main.swift'), *objects,
                             '-framework', 'Cocoa', '-o', str(folder / 'check')], capture_output=True, text=True, timeout=600)

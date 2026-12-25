@@ -122,6 +122,44 @@ import Foundation
         precondition(!PrintSelection.isPrintableSeries(sopClassUID: "1.2.840.10008.5.1.4.1.1.11.1",
                                                         modality: "PR", name: "GSPS", parentIsStudy: true))
 
+        // Of the radiotherapy objects only the portal image is a picture; the
+        // dose, the structures, the records and the plan are not printed, nor
+        // waveforms, segmentations and presentation states.
+        func printable(_ end: String) -> Bool {
+            PrintSelection.isPrintableSeries(sopClassUID: "1.2.840.10008.5.1.4.1.1." + end, modality: "OT", name: "Series", parentIsStudy: true)
+        }
+        precondition((1...5).map { printable("481.\($0)") } == [true, false, false, false, false])
+        precondition(["66.4", "66.7", "66", "11.1", "11.2", "9.1.1", "9.1.2", "9.4.1"].allSatisfy { !printable($0) })
+        precondition(["2", "4", "7", "104.2", "88.34", "88.59"].allSatisfy(printable))
+
+        func object(_ end: String, _ uid: String, name: String = "Series", ofStudy: Bool = true, listed: Bool = true, pictures: Bool = true) -> PrintRecord {
+            let record = PrintRecord(kind: "series", seriesSOPClassUID: "1.2.840.10008.5.1.4.1.1." + end, modality: "OT", seriesName: name,
+                                     path: "/tmp/\(uid)", imageCount: 1, numberOfFrames: 1, parentIsStudy: ofStudy)
+            record.seriesInstanceUID = uid; record.isListed = listed; record.hasPictures = pictures
+            return record
+        }
+        let portal = PrintSelection.job(from: [object("481.1", "portal", ofStudy: false)], source: "effective")
+        precondition(portal.entries.map(\.path) == ["/tmp/portal"] && portal.leftOutSeriesCount == 0 && PrintSelection.leftOutNotice(for: portal) == nil)
+
+        // What is left out and the user would look for is counted by series: a
+        // dose, an electrocardiogram of two rows, and pictures the list hides.
+        let radiotherapy = PrintSelection.job(from: [
+            object("2", "ct"), object("481.1", "portal"), object("481.2", "dose"), object("9.1.1", "ecg"), object("9.1.1", "ecg"),
+            object("99.1", "hidden pictures", listed: false), object("99.2", "hidden object", listed: false, pictures: false),
+            object("66.4", "mask", listed: false), object("11.1", "state", listed: false), object("88.11", "own", name: "OsiriX ROI SR", listed: false),
+        ], source: "effective")
+        precondition(radiotherapy.success && radiotherapy.entries.map(\.path) == ["/tmp/ct", "/tmp/portal"])
+        precondition(radiotherapy.leftOutSeriesCount == 3)
+        precondition(PrintSelection.leftOutNotice(for: radiotherapy)?.hasSuffix(": 3.") == true)
+
+        // The refusals are compared and logged in English; what is shown is looked up.
+        for refusal in [PrintSelection.emptySelectionRefusal, PrintSelection.cancelledRefusal, PrintSelection.prepareFailureRefusal] {
+            precondition(PrintSelection.localized(refusal: refusal) == refusal)
+        }
+        precondition(PrintSelection.unreadableEntryRefusal(title: "Axial", reason: "Frame 3 carries no pixels")
+                     == "\"Axial\" cannot be printed: Frame 3 carries no pixels. Nothing was printed.")
+        precondition(PrintSelection.unreadableEntryRefusal(title: "Axial", reason: "") == PrintSelection.unreadableEntryRefusal(title: "Axial"))
+
         print("PASS: effective selection, skip archives, expand frames in order, partial selection, cancel mid-expansion, no PHI in temp names")
     }
 }

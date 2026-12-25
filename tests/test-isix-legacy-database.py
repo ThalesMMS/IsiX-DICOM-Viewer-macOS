@@ -20,8 +20,15 @@ tools/build-isix-legacy-plugin.py (only the build and the Info.plist change):
 - the test's own probe (tests/fixtures/isix-legacy-bridge/DatabaseProbe),
   with manual reference counting and with ARC: selection, key-value coding
   of the legacy names, NSFetchRequest and NSPredicate, comments, state,
-  report and key image, albums, DCMObject written and read back, a derived
-  series of two images, and two changes the database must refuse.
+  report and key image, albums, DCMObject written and read back, the names
+  of files in several character sets read and written again, the frames of
+  files read and written again, a compressed one refused, the dates and times
+  written from a moment, a derived
+  series of two images, two changes the database must refuse, and the
+  temporary folders of the images written, of which none stays but the one
+  with a file that is not the kit's; and -fileList of viewers of 500 images,
+  which searches the database once for each series and once for each image the
+  series lacks, not once for each image.
 
 It checks that the kit compiles without warnings, that each bundle links
 only the kit and the system and declares the database capabilities it uses, and,
@@ -32,6 +39,7 @@ what each plugin did. With ISIX_LEGACY_DATABASE_REPORT set to a path, the
 harness's report is written there.
 """
 from pathlib import Path
+import datetime
 import importlib.util
 import json
 import os
@@ -54,12 +62,22 @@ ALLOWED_LIBRARY = re.compile(r'^(@rpath/IsiXPluginKit\.framework/Versions/A/IsiX
                              r'|/System/Library/Frameworks/\w+\.framework/Versions/\w+/\w+)$')
 # The capabilities follow what the sources use: the two plugins read and write
 # DICOM into the database; the probe also changes what the user can edit.
-BASE_CAPABILITIES = ['viewer.read', 'viewer.write', 'roi']
+BASE_CAPABILITIES = ['viewer.read', 'viewer.write', 'viewer.unit', 'roi']
 EXPECTED_CAPABILITIES = {'FloatDICOMExport': BASE_CAPABILITIES + ['database.read', 'database.import'],
                          'VolumeGenerator': BASE_CAPABILITIES + ['database.read', 'database.import'],
-                         'DatabaseProbeMRC': BASE_CAPABILITIES + ['database.read', 'database.write', 'database.import'],
-                         'DatabaseProbeARC': BASE_CAPABILITIES + ['database.read', 'database.write', 'database.import']}
+                         'DatabaseProbeMRC': BASE_CAPABILITIES + ['database.read', 'database.write', 'database.import', 'database.modality'],
+                         'DatabaseProbeARC': BASE_CAPABILITIES + ['database.read', 'database.write', 'database.import', 'database.modality']}
 STUDY = '1.2.826.0.1.3680043.9.1544.1'
+# What the kit reads from the names of DatabaseProbe, by character set, what a
+# file written from the same object declares, and whether it has the same bytes.
+YAMADA = '=\u5c71\u7530^\u592a\u90ce'
+NAMES = {'cyrillic': ('Иванов^Иван', 'ISO_IR 192', False), 'greek': ('Διονυσιος', 'ISO_IR 192', False),
+         'japanese': ('Yamada^Tarou' + YAMADA + '=やまだ^たろう', 'ISO_IR 192', False),
+         'katakana': ('ﾔﾏﾀﾞ^ﾀﾛｳ' + YAMADA, 'ISO_IR 192', False),
+         'korean': ('Hong^Gildong=\u6d2a^\u5409\u6d1e=홍^길동', 'ISO_IR 192', False),
+         'chinese': ('Wang^XiaoDong=王^小东', 'ISO_IR 192', False),
+         'latin1': ('Buc^Jérôme', 'ISO_IR 100', True), 'utf8': ('Buc^Jérôme', 'ISO_IR 192', True),
+         'undeclared': ('Buc^Jérôme', 'ISO_IR 192', False), 'ascii': ('Buc^Jerome', 'ISO_IR 144', True)}
 failures = []
 
 
@@ -203,11 +221,13 @@ with tempfile.TemporaryDirectory(prefix='isix-legacy-database-') as temporary:
             derived = probe.get('derivedFiles', [])
             values = [(i * 3 - 20) * 0.5 for i in range(24)]
             check(len(derived) == 2 and derived[0]['series'] == derived[1]['series'] and [d['instance'] for d in derived] == [1, 2]
+                  # The second one after -setModalityAsSource: YES, which a colour image does not follow.
+                  and [d['keepsModality'] for d in derived] == [False, True]
                   and all(d['values'] == values and d['spacing'] == [0.5, 0.5] and d['source'] == f'{STUDY}.1.1' for d in derived),
                   f'{module} derived: {derived}')
             # The former setter of DICOMExport takes the bits of a sample, as the application did.
             colour = probe.get('derivedColour', [])
-            check(colour == [{'description': 'Legacy colour', 'width': 2, 'height': 2,
+            check(colour == [{'description': 'Legacy colour', 'width': 2, 'height': 2, 'keepsModality': False,
                               'rgba': [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 10, 20, 30, 255]}],
                   f'{module} colour export: {colour}')
             # The image a viewer shows, exported twice under one name: one series, numbered 1 and 2,
@@ -217,6 +237,27 @@ with tempfile.TemporaryDirectory(prefix='isix-legacy-database-') as temporary:
                                              and e['source'] == f'{STUDY}.1.2' and e['spacing'] == [0.5, 0.5] for e in exported)
                   and [e['instance'] for e in exported] == [1, 2] and exported[0]['series'] == exported[1]['series'],
                   f'{module} viewer export: {exported}')
+            # A folder of its own for each image written: gone once it is imported or moved,
+            # or the plugin is deactivated, unless it has another file.
+            check([len(f) for f in probe.get('foldersAfterImport', [])] == [2], f'{module} after the import: {probe.get("foldersAfterImport")}')
+            check('missing' in probe.get('exportToFilesError', '') or 'third.dcm' in probe.get('exportToFilesError', ''),
+                  f'{module} export to files: {probe.get("exportToFilesError")}')
+            # An exporter the plugin gives no number, one request for each image: one series, numbered as it always was.
+            files = probe.get('exportedToFiles', [])
+            check(len(files) == 4 and {f['number'] for f in files} == {5000} and len({f['series'] for f in files}) == 1
+                  and [f['instance'] for f in files[:3]] == [1, 2, 3], f'{module} export without a series number: {files}')
+            check([len(f) for f in probe.get('foldersAfterFiles', [])] == [2, 1], f'{module} after moving: {probe.get("foldersAfterFiles")}')
+            check(probe.get('foldersAtEnd') == [['other.txt']], f'{module} at the end: {probe.get("foldersAtEnd")}')
+            check('does not decompress' in probe.get('compressedError', '') and probe.get('compressed') == {'read': 1, 'written': 0, 'file': 0},
+                  f'{module} compressed object: {probe.get("compressedError")} {probe.get("compressed")}')
+            lists = probe.get('fileLists', {})
+            files = [f'9.1.{s + 1} 0' for s in range(500)]
+            files[7] = 'slice 7 of phase 0: 9.1.8'
+            for name, expected, searches in (('files', files, 3), ('frames', [f'9.2.1 {s}' for s in range(500)], 1),
+                                             ('absent', [f'slice {s} of phase 0: 9.3.{s + 1}' for s in range(500)], 2)):
+                check(lists.get(name) == expected and lists.get(name + 'Searches') == searches and name + 'Error' not in lists,
+                      f'{module} -fileList of {name}: {lists.get(name + "Searches")} searches, {lists.get(name + "Error")}, '
+                      f'{[pair for pair in zip(lists.get(name, []), expected) if pair[0] != pair[1]][:3]} of {len(lists.get(name, []))}')
             check('only the image in memory' in probe.get('viewerExportError', ''), f'{module} capture: {probe.get("viewerExportError")}')
             dicom = probe.get('importedDICOM', [])
             check(len(dicom) == 1 and dicom[0]['patient'] == 'PROBE^OBJECT' and dicom[0]['words'] == [1, 2, 300, 40000]
@@ -237,6 +278,15 @@ with tempfile.TemporaryDirectory(prefix='isix-legacy-database-') as temporary:
         check(probe['objectWritten'] == 1 and probe['rereadName'] == 'PROBE^OBJECT' and probe['rereadSpacing'] == [0.5, 0.75]
               and probe['rereadDate'] == '20260102' and probe['rereadRows'] == 2 and probe['rereadPixels'] == 8
               and probe['tagByString'] == 'PatientName', tag + f'DCMObject {probe}')
+        # Frames read, the last one apart, written, NumberOfFrames of the file written, the same pixels.
+        check(probe['frames'] == [[10, 1, 1, 10, 1], [3, 1, 1, 3, 1], [10, 0, 1, 10, 1]] and probe['addedFrames'] == 2,
+              tag + f'frames {probe["frames"]}, two added {probe["addedFrames"]}')
+        moment = datetime.datetime.fromtimestamp(1700000000)
+        date, time = moment.strftime('%Y%m%d'), moment.strftime('%H%M%S.000000')
+        check(probe['dates'] == {'StudyDate': date, 'StudyTime': time, 'AcquisitionDateTime': date + time, 'ContentDate': date, 'ContentTime': time,
+                                 'SeriesDate': '20260102', 'SeriesTime': '1011'}, tag + f'dates written {probe["dates"]}')
+        for key, (name, declared, same) in NAMES.items():
+            check(probe['names'].get(key) == [name, declared, name, same], tag + f'{key} name {probe["names"].get(key)}')
         check(probe['addedObjectImages'] == 1 and probe['addedObjectPatient'] == 'PROBE^OBJECT', tag + f'added object {probe}')
         check(probe['derivedImages'] == 2 and probe['derivedSameSeries'] == 1 and probe['derivedSeriesName'] == 'Legacy export'
               and probe['kitFilesLeft'] == 0 and probe['colourWritten'] == 1, tag + f'derived {probe}')

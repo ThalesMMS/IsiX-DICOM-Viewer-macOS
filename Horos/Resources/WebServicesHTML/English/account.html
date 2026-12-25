@@ -10,7 +10,8 @@
 	<script src="/sha1-min.js" type="text/javascript"></script>
 	<script type="text/javascript">
 	function loginAction(form) {
-		form.sha1.value = hex_sha1(form.previouspassword.value+'%X:User.name%');
+		// The name comes from the form: a script does not undo the escapes of HTML.
+		form.sha1.value = hex_sha1(form.previouspassword.value+form.accountName.value);
 		form.previouspassword.value = '';
 		return true;
 	}
@@ -25,7 +26,10 @@
 		<div class="title">Password</div>
 		<div>
 			<form action="" method="POST">
+				<input type="hidden" name="formToken" value="%X:Info.formToken%" />
 				<input type="hidden" id="sha1" name="sha1" value="" />
+				<!-- Without a name: loginAction reads it, and it is not sent. -->
+				<input type="hidden" id="accountName" value="%X:User.name%" />
 				<table class="basic wide form">
 					<tr><td>Current Password:</td><td><input type="password" name="previouspassword" /></td></tr>
 					<tr><td>New Password:</td><td><input type="password" name="password" /></td></tr>
@@ -40,6 +44,7 @@
 		<div class="title">Personal Information</div>
 		<div>
 			<form action="/account" method="POST">
+				<input type="hidden" name="formToken" value="%X:Info.formToken%" />
 				<table class="basic wide form">
 					<tr><td>Email:</td><td><input type="text" name="email" value="%X:User.email%"/></td></tr>
 					<tr><td>Address:</td><td><input type="text" name="address" value="%X:User.address%"/></td></tr>

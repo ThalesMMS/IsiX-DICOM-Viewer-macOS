@@ -64,8 +64,7 @@ public extension ViewerController {
     /// in an alert, inside the plugin manager's crash protection.
     @objc(executeFilterFromBundle:title:)
     func executeFilter(from bundle: Bundle!, title name: String!) {
-        // A filter is looked up by name only; a bundle names none.
-        let filter: Any? = bundle == nil ? name.flatMap { PluginManager.plugins()?.object(forKey: $0) } : nil
+        let filter = PluginManager.filter(in: bundle, title: name)
 
         if !AppController.willExecutePlugin(filter) { return }
 
@@ -135,7 +134,8 @@ public extension ViewerController {
 
     @objc(executeFilter:)
     func executeFilter(_ sender: Any!) {
-        executeFilter(from: ViewerSender.string(sender, "title"))
+        executeFilter(from: (sender as? NSMenuItem)?.representedObject as? Bundle,
+                      title: ViewerSender.string(sender, "title"))
     }
 
     @objc(executeFilterFromToolbar:)
@@ -262,7 +262,10 @@ public extension ViewerController {
     func resample(xFactor: Float, yFactor: Float, zFactor: Float) -> Bool {
         if refusesChangeOfSeries() { return false }
         viewer.checkEverythingLoaded()
+        if zFactor != 1 { viewer.putSlicesInSpatialOrder() }
         viewer.horos_imageView?.stopROIEditingForce(true)
+        // Every ROI is saved with the files, which keep it: the copies of the new slices take nothing with them.
+        let areStored = ViewerUnstoredROIs.count(in: viewer, changingPlane: false) == 0
 
         var resampled: [(pix: NSMutableArray, files: NSMutableArray, data: NSData?)] = []
         let wasDataFlipped = viewer.horos_imageView?.flippedData ?? false
@@ -277,6 +280,10 @@ public extension ViewerController {
                 var snapshot: [ROI] = []
                 for case let roi as ROI in rois {
                     guard let copy = roi.copy() as? ROI else { return false }
+                    // A mark of a presentation state goes with the state on the new slices too, and
+                    // a hidden ROI stays hidden: a copy as the user makes it is neither.
+                    copy.isPresentationAnnotation = roi.isPresentationAnnotation
+                    copy._hidden = roi._hidden
                     snapshot.append(copy)
                 }
                 snapshots.append(snapshot)
@@ -294,6 +301,7 @@ public extension ViewerController {
         }
 
         let wasPostprocessed = viewer.horos_postprocessed
+        let originals = viewer.geometryState.planeChangeOriginals.images(of: viewer.horos_pixList(at: 0))
         viewer.horos_postprocessed = true
 
         for (j, series) in resampled.enumerated() {
@@ -314,6 +322,7 @@ public extension ViewerController {
         // the ratio back to 1.
         viewer.horos_resampleRatio = xFactor
         viewer.setPostprocessed(true)
+        viewer.geometryState.planeChangeOriginals.keep(originals, of: viewer.horos_pixList(at: 0))
 
         _ = viewer.computeInterval()
         viewer.setWindowTitle(viewer)
@@ -337,7 +346,10 @@ public extension ViewerController {
                 if source >= snapshots.count { source = snapshots.count - 1 }
                 guard let sliceROIs = rois.object(at: x) as? NSMutableArray else { continue }
                 for roi in snapshots[source] {
-                    if let copy = roi.copy() as? ROI { sliceROIs.add(copy) }
+                    guard let copy = roi.copy() as? ROI else { continue }
+                    copy.isPresentationAnnotation = roi.isPresentationAnnotation
+                    copy._hidden = roi._hidden
+                    sliceROIs.add(copy)
                 }
 
                 let current = viewer.horos_imageView?.curDCM
@@ -349,6 +361,7 @@ public extension ViewerController {
         }
         viewer.horos_imageView?.roiSet()
         if let imageView = viewer.horos_imageView { imageView.scaleValue = imageView.scaleValue * xFactor }
+        if areStored { ViewerROIAutosave.noteCopies(in: viewer) }
 
         return true
     }
@@ -373,11 +386,12 @@ public extension ViewerController {
               let buffer = plan.allocateBuffer() else { return nil }
 
         let stack = ResampledStackOrigin(first: sliceGeometry(first), second: originals.count > 1 ? sliceGeometry(originals[1]) : nil,
-                                         zFactor: plan.zFactor)
+                                         zFactor: plan.sliceStep)
 
         let newData = NSData(bytesNoCopy: buffer, length: MemoryLayout<Float>.size * plan.bufferFloatCount, freeWhenDone: true)
 
         var newPixList: [DCMPix] = []
+        var regions = ResampledUltrasoundRegions(plan)
         for z in 0..<plan.count {
             let curPix = originals[plan.sourceIndex(ofSlice: z)]
             guard let copyPix = curPix.copy() as? DCMPix else { return nil }
@@ -396,6 +410,11 @@ public extension ViewerController {
             copyPix.pixelSpacingY = geometry.pixelSpacingY
             copyPix.sliceThickness = geometry.sliceThickness
             copyPix.pixelRatio = geometry.pixelRatio
+            // A list of its own: the copy has the one of the source, which can
+            // be on screen in another window.
+            if let calibrated = curPix.horos_usRegions {
+                copyPix.horos_usRegions = NSMutableArray(array: regions.made(of: calibrated.compactMap { $0 as? USRegion }))
+            }
 
             var origin = stack.origin(ofSlice: z, pixelSpacingX: copyPix.pixelSpacingX, pixelSpacingY: copyPix.pixelSpacingY,
                                       sliceThickness: copyPix.sliceThickness)
@@ -404,6 +423,7 @@ public extension ViewerController {
             copyPix.computeSliceLocation()
 
             copyPix.sliceInterval = 0
+            copyPix.takeAnnotations(from: curPix, placed: true)
         }
 
         // X - Y resampling, then Z resampling.

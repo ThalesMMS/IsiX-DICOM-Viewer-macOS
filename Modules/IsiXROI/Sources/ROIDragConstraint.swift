@@ -68,6 +68,25 @@ public enum ROIDragConstraint {
         copysign(abs(height) * ratio, width)
     }
 
+    /// A rectangle whose corner `corner` is dragged to `point`: the corner
+    /// opposite it stays. The corners are numbered as the ROI's handles: 1 the
+    /// origin, 2 the end of the height, 3 the one opposite the origin, 4 the end
+    /// of the width. The size answered is never negative. Dragged past a side,
+    /// the rectangle turns over it, and the corner answered, the one the pointer
+    /// is then at, is the one the next drag moves.
+    public static func resized(_ rect: CGRect, corner: Int, to point: CGPoint) -> (rect: CGRect, corner: Int) {
+        guard (1...4).contains(corner) else { return (rect, corner) }
+        var atRight = corner >= 3, atEnd = corner == 2 || corner == 3
+        let fixed = CGPoint(x: atRight ? rect.origin.x : rect.origin.x + rect.size.width,
+                            y: atEnd ? rect.origin.y : rect.origin.y + rect.size.height)
+        // At the side itself the corner stays the one it was.
+        if point.x != fixed.x { atRight = point.x > fixed.x }
+        if point.y != fixed.y { atEnd = point.y > fixed.y }
+        let origin = CGPoint(x: min(point.x, fixed.x), y: min(point.y, fixed.y))
+        let size = CGSize(width: max(point.x, fixed.x) - origin.x, height: max(point.y, fixed.y) - origin.y)
+        return (CGRect(origin: origin, size: size), atRight ? (atEnd ? 3 : 4) : (atEnd ? 2 : 1))
+    }
+
     /// The end of a length whose other end is `first`, on the nearest of 0, 45
     /// and 90 degrees. The limits are tangents: under 0.5 horizontal, under
     /// 1.5 diagonal.

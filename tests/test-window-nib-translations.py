@@ -18,7 +18,8 @@ For every nib of a window and every language this requires one of the two:
   File's Owner of the nib overrides -loadWindow with
   loadWindowReadingCatalog(), or the nib's name is given to
   WindowNibCatalog.read or .instantiate), and a translation in the catalog for
-  every text the nib shows.
+  every text the nib shows. The settings window reads its title and its
+  toolbar by itself (READ_BY_CONTROLLER).
 
 What a nib shows is what tests/pane_translations.py lists for each of its
 top-level objects (windows, sheets, the views of toolbar items, menus), with
@@ -90,9 +91,16 @@ residual = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(residual)
 
 # Nibs that other tests answer for: the main menu and the About window have a
-# copy in every language, and the settings window reads its toolbar from the
-# catalog by itself.
-ELSEWHERE = {'MainMenu', 'Splash', 'PreferencesWindow'}
+# copy in every language.
+ELSEWHERE = {'MainMenu', 'Splash'}
+
+# Windows whose controller reads the texts from the catalog by itself, where the language has no copy of the nib:
+# the settings window's are its title and its toolbar. By nib, the source and what it has to do.
+READ_BY_CONTROLLER = {
+    'PreferencesWindow': ('PreferencesWindowController.swift',
+                          ('CatalogTranslation.translate(toolbar, with: CatalogTranslation.mainCatalog)',
+                           'window?.title = PreferencesWindowController.showAllTitle')),
+}
 
 # Texts that are the same in every language.
 SAME_EVERYWHERE = {
@@ -244,6 +252,12 @@ def reads_catalog(name, owner):
     return False
 
 
+def controller_reads(name):
+    """Whether the nib named `name` is one of READ_BY_CONTROLLER, and its controller still does so."""
+    source, statements = READ_BY_CONTROLLER.get(name, (None, ()))
+    return source is not None and all(statement in SWIFT[SOURCES / source] for statement in statements)
+
+
 CATALOGS = {}
 
 
@@ -271,7 +285,7 @@ def english_left(name, language):
             return [('the copy is not a XIB document', text) for text in distinct]
         return [('the copy writes it as English does', text)
                 for text in sorted({text for key, text in translatable.items() if texts.get(key) == text})]
-    if distinct and not reads_catalog(name, owner_class(english_path)):
+    if distinct and not reads_catalog(name, owner_class(english_path)) and not controller_reads(name):
         return [('the nib is not loaded through WindowNibCatalog', text) for text in distinct]
     return [('the catalog has no translation', text) for text in distinct if table(language).get(text, text) == text]
 

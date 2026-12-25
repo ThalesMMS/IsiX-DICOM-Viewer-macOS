@@ -135,28 +135,33 @@ public final class DataFileAllocator: Sendable {
     }
 
     /// Reads the data folder and goes on from what it holds: removes the
-    /// folders without a numbered file, which an interrupted import can leave,
+    /// empty folders, which an interrupted import can leave,
     /// and raises the number to the one after the files of the last folder,
     /// and to `highestRecorded`, the highest number a record of the index
     /// uses, whose file may be gone. Answers the number given last.
     @discardableResult
     public func resume(fromDataFolder dataFolder: String, folderSize: UInt64,
                        fileManager: FileManager = .default, highestRecorded: () -> UInt64 = { 0 }) -> UInt64 {
-        var numbered: [UInt64] = []
-        for name in (try? fileManager.contentsOfDirectory(atPath: dataFolder)) ?? [] {
+        let names = (try? fileManager.contentsOfDirectory(atPath: dataFolder)) ?? []
+        // From the highest number down: the first folder with a numbered file
+        // is the one that counts. The ones below it are not listed, since on a
+        // large database they hold hundreds of thousands of files.
+        let folders = names.map { (name: $0, number: ($0 as NSString).integerValue) }.sorted { $0.number > $1.number }
+        var last: (number: UInt64, files: [String])?
+        for (name, number) in folders {
             let folder = (dataFolder as NSString).appendingPathComponent(name)
             var isDirectory: ObjCBool = false
-            guard fileManager.fileExists(atPath: folder, isDirectory: &isDirectory), isDirectory.boolValue else { continue }
-            let files = (try? fileManager.contentsOfDirectory(atPath: folder)) ?? []
-            if files.contains(where: { DataFileNumbering.number(inName: $0) > 0 }) {
-                let number = (name as NSString).integerValue
-                if number > 0 { numbered.append(UInt64(number)) }
-            } else {
-                try? fileManager.removeItem(atPath: folder)
-            }
+            guard fileManager.fileExists(atPath: folder, isDirectory: &isDirectory), isDirectory.boolValue,
+                  fileManager.isReadableFile(atPath: folder) else { continue }
+            // Removes an empty folder only: one that holds anything is refused.
+            if rmdir(folder) == 0 { continue }
+            guard last == nil, number > 0, let files = try? fileManager.contentsOfDirectory(atPath: folder),
+                  files.contains(where: { DataFileNumbering.number(inName: $0) > 0 }) else { continue }
+            last = (UInt64(number), files)
         }
-        let resuming = DataFileNumbering.resumingNumber(known: lastNumber, numberedFolders: numbered, folderSize: folderSize) { folder in
-            (try? fileManager.contentsOfDirectory(atPath: (dataFolder as NSString).appendingPathComponent(String(folder)))) ?? []
+        let resuming = DataFileNumbering.resumingNumber(known: lastNumber, numberedFolders: last.map { [$0.number] } ?? [], folderSize: folderSize) { folder in
+            if let last, last.number == folder { return last.files }
+            return (try? fileManager.contentsOfDirectory(atPath: (dataFolder as NSString).appendingPathComponent(String(folder)))) ?? []
         }
         return raise(toAtLeast: max(resuming, highestRecorded()))
     }

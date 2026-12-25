@@ -24,13 +24,50 @@ public enum HTTPServerLimits {
     /// form's header in the first piece and the closing boundary at the end of
     /// a piece, so the pieces keep this size.
     public static let portalRequestBodyPiece = 2 * 1024 * 1024
+    /// The largest body of a form of the portal, and the largest one it reads
+    /// from a sender who may not upload.
+    public static let portalFormBody: UInt64 = 1024 * 1024
+    /// The largest upload: what an uploaded archive may expand to.
+    public static let portalUploadBody: UInt64 = 16 * 1024 * 1024 * 1024
     /// How long the portal waits for a response header, or an error response,
-    /// to be written before it closes the connection. Body writes, and reads,
-    /// have no deadline.
+    /// to be written before it closes the connection.
     public static let portalHeaderWriteDeadline: TimeInterval = 240
+    /// Wait only while the peer owes input, never while rendering a page or
+    /// streaming a movie to the client.
+    public static let portalIdleReadDeadline: TimeInterval = 60
+    public static let portalConnectionLimit = 128
     /// How long an XML-RPC connection may stay open, from its first byte to
     /// its answer.
     public static let xmlRPCConnectionDeadline: TimeInterval = 10
+}
+
+public enum PortalFormRules {
+    /// What the page of a 403 for a form without the session's proof says. In
+    /// English, as the pages.
+    public static let staleFormExplanation = "This form has expired or is out of date. Reload the page it is on and send it again."
+
+    public static func cookieAttributes(tls: Bool) -> String {
+        tls ? "; Secure; HttpOnly; SameSite=Strict" : "; HttpOnly; SameSite=Strict"
+    }
+
+    /// Navigation parameters may accompany a form. Mutating actions and the
+    /// anti-forgery proof must come from the form itself.
+    public static func refusal(path: String, method: String, query: Set<String>, form: Set<String>,
+                               submitted: String?, expected: String?) -> Int? {
+        let actions: Set<String>
+        switch path {
+        case "/account", "/admin/user", "/password_forgotten": actions = ["action"]
+        case "/study": actions = ["dicomSend", "shareStudy", "seriesToDelete", "WADOURLsRetrieve"]
+        case "/studyList": actions = ["delete"]
+        case "/quitOsiriX": actions = []
+        default: return nil
+        }
+        if !actions.isDisjoint(with: query) { return 405 }
+        guard path == "/quitOsiriX" || !actions.isDisjoint(with: form) else { return nil }
+        guard method == "POST" else { return 405 }
+        guard let expected, !expected.isEmpty, submitted == expected else { return 403 }
+        return nil
+    }
 }
 
 /// What a server does with a request whose header is complete, before its body.
@@ -79,6 +116,35 @@ public enum HTTPRequestRules {
             remaining -= next
         }
         return pieces
+    }
+}
+
+/// Who sends a body to the portal, as far as an upload is concerned.
+public enum PortalUploadSender: Equatable, Sendable {
+    /// Signed in with the right to upload, or anyone where no login is required.
+    case allowed
+    /// Signed in without that right.
+    case forbidden
+    /// Not signed in, where a login is required.
+    case unknown
+
+    /// The status that refuses an upload of this sender, nil when it is taken.
+    public var refusal: Int? {
+        switch self {
+        case .allowed: nil
+        case .forbidden: 403
+        case .unknown: 401
+        }
+    }
+}
+
+/// What the portal does with an announced body, before it reads any of it.
+public enum PortalBodyRules {
+    /// The status that refuses a body of `length` bytes, nil when it is read.
+    /// `sender` is asked only for a body too large to be a form.
+    public static func refusal(length: UInt64, sender: () -> PortalUploadSender) -> Int? {
+        if length <= HTTPServerLimits.portalFormBody { return nil }
+        return sender().refusal ?? (length > HTTPServerLimits.portalUploadBody ? 413 : nil)
     }
 }
 

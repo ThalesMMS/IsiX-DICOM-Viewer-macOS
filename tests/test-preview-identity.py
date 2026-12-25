@@ -57,6 +57,10 @@ expect(PreviewIdentity.refusalForPreviewing(frame("/a/seg.dcm", 0, sop: "1.2.840
 expect(PreviewIdentity.refusalForPreviewing(frame("/a/labelmap.dcm", 0, sop: "1.2.840.10008.5.1.4.1.1.66.7", modality: "OT"))?.contains("SOP class") == true, "a label map SEG by SOP class")
 expect(PreviewIdentity.refusalForPreviewing(frame("/a/ps.dcm", 0, sop: "1.2.840.10008.5.1.4.1.1.11.1"))?.contains("SOP class") == true, "presentation state")
 let pdf = "1.2.840.10008.5.1.4.1.1.104.1"
+expect(PreviewIdentity.isStudySample(frame("/a/ct.dcm", 0)), "local pixels can represent a study")
+expect(!PreviewIdentity.isStudySample(frame("", 0)), "no local path")
+expect(!PreviewIdentity.isStudySample(frame("/a/sr.dcm", 0, modality: "SR")), "do not sample SR")
+expect(!PreviewIdentity.isStudySample(frame("/a/pdf.dcm", 0, sop: pdf, modality: "DOC")), "do not sample report pages")
 expect(PreviewIdentity.isPreviewable(frame("/a/pdf.dcm", 0, sop: pdf, modality: "DOC", rows: 842, columns: 595, count: 2)), "a page of an encapsulated PDF")
 expect(PreviewIdentity.isPreviewable(frame("/a/pdf.dcm", 1, sop: pdf, modality: "OT", rows: 842, columns: 595, count: 2)), "its second page, modality OT")
 expect(PreviewIdentity.refusalForPreviewing(frame("/a/pdf.dcm", 2, sop: pdf, modality: "DOC", count: 2))?.contains("outside") == true, "a page past the end")

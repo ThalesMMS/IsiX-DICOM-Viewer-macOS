@@ -12,7 +12,8 @@ Japanese one was mostly in English.
 SplashScreen.swift is compiled here into a small application with the About
 nibs of two languages, compiled from the sources, and run in Spanish:
 
-- the window loads from the nib of the language, with its title and tabs;
+- the window loads from the nib of the language, with its title and tabs, and
+  a web view in each tab, asked for its page;
 - right after -affiche, with no turn of the run loop, it is opaque, visible,
   at the level of ordinary windows, does not hide when the application
   is left, moves to the desktop in use and may sit over a full-screen window;
@@ -32,6 +33,7 @@ import private_tmpdir  # noqa: F401
 from pathlib import Path
 import plistlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -74,6 +76,39 @@ enum ReleaseNotes {
     return found
 }
 
+@MainActor func checkNavigation(_ view: WKWebView, root: String, links: [String]) {
+    guard let button = view.superview?.subviews.compactMap({ $0 as? NSButton }).first(where: {
+        $0.target === view && $0.action == #selector(WKWebView.goBack(_:))
+    }) else { check(false, "missing Back button for " + root); return }
+    let original = view.frame
+    func waitFor(_ path: String, back: Bool) -> Bool {
+        let limit = Date().addingTimeInterval(5)
+        repeat {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            if !view.isLoading, view.url?.path.hasSuffix("/" + path) == true,
+               button.isHidden == !back, view.canGoBack == back { return true }
+        } while Date() < limit
+        check(false, "unexpected page or Back state for " + path)
+        return false
+    }
+    guard waitFor(root, back: false) else { return }
+    var history = [root]
+    for href in links {
+        view.evaluateJavaScript("document.querySelector('a[href=\"\(href)\"]').click()")
+        let path = String(href.split(separator: "/").last!)
+        guard waitFor(path, back: true) else { return }
+        check(button.frame.minY >= view.frame.maxY && button.frame.maxY <= view.superview!.bounds.maxY,
+              "Back overlaps the page or lies outside the tab")
+        history.append(path)
+    }
+    while history.count > 1 {
+        history.removeLast()
+        button.performClick(nil)
+        guard waitFor(history.last!, back: history.count > 1) else { return }
+    }
+    check(view.frame == original, "Back did not restore the original page size")
+}
+
 @MainActor func run() {
     let application = NSApplication.shared
     application.setActivationPolicy(.accessory)
@@ -81,6 +116,10 @@ enum ReleaseNotes {
     controller.showWindow(nil)
     controller.affiche()
     guard let window = controller.window else { check(false, "the About window did not load from its nib"); return }
+    for (name, page) in [("About", controller.aboutWebView), ("Release Notes", controller.releaseNotesWebView), ("Licenses", controller.partnersWebView)] {
+        check(page?.window === window || page?.superview != nil, "the nib brings no web view for the \(name) tab")
+        check(page?.navigationDelegate != nil, "the \(name) web view was not asked for its page")
+    }
     // No turn of the run loop since -affiche.
     check(window.alphaValue == 1, "the window opens at opacity \(window.alphaValue)")
     check(window.isVisible, "the window is not on screen")
@@ -128,6 +167,12 @@ enum ReleaseNotes {
     let fits = SplashScreen.centredFrame(NSSize(width: 600, height: 500), in: NSRect(x: 1920, y: 0, width: 1000, height: 700))
     check(fits == NSRect(x: 2120, y: 100, width: 600, height: 500), "the window is not centred on a second display: \(fits)")
     RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+    let plugins = "./ThirdParty/Rendered/IsiXPlugins/LICENSE.txt.html"
+    checkNavigation(controller.aboutWebView, root: "about.html", links: [plugins])
+    checkNavigation(controller.partnersWebView, root: "licenses.html", links: [plugins])
+    checkNavigation(controller.partnersWebView, root: "licenses.html", links: ["./OpenSSL-LICENSE.txt"])
+    checkNavigation(controller.aboutWebView, root: "about.html",
+                    links: ["./licenses.html", "./ThirdParty/licenses.html", "Rendered/Native/DCMTK/COPYRIGHT.html"])
 
     let missing = SplashScreen(windowNibName: "NoSuchNib")
     missing.affiche()
@@ -144,6 +189,7 @@ with tempfile.TemporaryDirectory(prefix='horos-about-') as directory:
     work = Path(directory)
     contents = work / 'About.app/Contents'
     (contents / 'MacOS').mkdir(parents=True)
+    shutil.copytree(ROOT / 'Binaries/Splash', contents / 'Resources/Splash')
     for language in ('en', 'es'):
         folder = contents / 'Resources' / f'{language}.lproj'
         folder.mkdir(parents=True)

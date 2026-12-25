@@ -73,13 +73,19 @@ NS_ASSUME_NONNULL_BEGIN
 /// as an export burns it: the general purpose USB and flash profile with
 /// JPEG, invented values where a file lacks a required one, no consistency
 /// or transfer syntax check, the default file-set ID and descriptor
-/// character set, explicit lengths without group lengths. Each series record
+/// character set, explicit lengths without group lengths. Files with one
+/// Patient ID and different names have a patient record for each name, with the
+/// ID they state. Each series record
 /// then gets the icon of its middle image (128 pixels), and the file is
-/// made readable by all (0755). The error's description is what failed, as
-/// "Couldn't add <file> to DICOMDIR: <condition>"; a C++ exception gives its
-/// text as IsiXDCMTKConditionTextKey.
-+ (BOOL)writeDicomDirAtPath:(NSString *)path folder:(NSString *)folder
-              relativePaths:(NSArray<NSString *> *)relativePaths error:(NSError **)error
+/// made readable by all (0755). Answers the files DCMTK does not index, as an
+/// instance of a private class or without an attribute the DICOMDIR requires,
+/// with its reason for each; the others are indexed. Nil, with an error, when
+/// it takes none of the files or cannot write. The error's description is what
+/// failed, as "Couldn't add <file> to DICOMDIR: <condition>"; a C++ exception
+/// gives its text as IsiXDCMTKConditionTextKey.
++ (nullable NSDictionary<NSString *, NSString *> *)writeDicomDirAtPath:(NSString *)path folder:(NSString *)folder
+                                                         relativePaths:(NSArray<NSString *> *)relativePaths
+                                                                 error:(NSError **)error
     NS_SWIFT_NAME(writeDicomDir(atPath:folder:relativePaths:));
 
 @end

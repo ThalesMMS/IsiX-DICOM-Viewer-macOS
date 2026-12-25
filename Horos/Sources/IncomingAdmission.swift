@@ -123,7 +123,7 @@ struct IncomingAdmission {
                 database.timeOfLastFreeSizeVerification = currentTime
 
                 if database.freeSizeLimitReached {
-                    NSLog("Warning: the volume used to store data for %@ is full; queued incoming files are preserved and new DICOM transfers will be rejected", DicomDatabaseObjC.arg(database.name))
+                    NSLog("Warning: the volume used to store data for %@ is full; queued incoming files are preserved, and new DICOM transfers are still accepted and wait with them", DicomDatabaseObjC.arg(database.name))
                 }
             } else {
                 return true
@@ -131,6 +131,12 @@ struct IncomingAdmission {
         }
 
         return database.freeSizeLimitReached
+    }
+
+    /// Whether the database has no index open: the import of the folder is
+    /// refused then, and the folder waits for an opening that opens it.
+    var indexIsClosed: Bool {
+        database.managedObjectContext?.persistentStoreCoordinator?.persistentStores.isEmpty != false
     }
 
     func hasFilesToImport() -> Bool {
@@ -184,8 +190,10 @@ struct IncomingAdmission {
         return imported
     }
 
-    // A scan reports for itself: whatever the last one refused stops being current
-    // the moment a new one starts.
+    // What is refused while files arrive adds up in one line, however many scans take
+    // them: a scan that takes files is part of the import under way or, after a
+    // quiet while, begins another, whose line starts anew. One that takes none
+    // leaves the line as it is.
     private func importAdmittedFilesFromIncomingDir(_ showGUI: NSNumber?, listenerCompressionSettings: Int32) -> Int {
         var compressedPathArray: [String] = []
         var deflatedPathArray: [String] = []
@@ -200,8 +208,22 @@ struct IncomingAdmission {
 
         var storageFull = false
         var scanFailed = false
+        // The files of an archive the user gave: those met here, and those moved to be indexed.
+        let archives = ImportedArchiveTracker.shared
+        // This scan, for the log of refusals, and the name each file it takes arrived with.
+        let pass = UUID()
+        var arrivedNames: [String: String] = [:]
+        var followedPaths: [String] = [], followedTaken: [String] = []
         // A link replaced by a copy is taken by the next scan, which is asked for at the end.
         var replacedLinks = false
+        // A file that may still be being written is left to a later scan, asked for at the end too.
+        let arrivals = IncomingArrivals.shared
+        var leftUnfinished = false
+        // What this pass moves into the data folder, written down until it is
+        // indexed or back here: a process that ends in between leaves files no
+        // folder is scanned for, and the next launch indexes them.
+        let journal = ingest.copiedFilesJournal(of: database)
+        let taken = CopiedFilesAwaitingIndex(journal: journal, preset: IngestPreset.incoming.name)
         let lock = database.importFilesFromIncomingDirLock
         lock?.lock()
         if let exception = HorosObjCException.caught({
@@ -239,6 +261,7 @@ struct IncomingAdmission {
 
                 let srcPath = DicomDatabaseObjC.appending(database.incomingDirPath(), pathname) ?? pathname
                 let lastPathComponent = (srcPath as NSString).lastPathComponent
+                if archives.follows(srcPath) { followedPaths.append(srcPath) }
 
                 // An archive is expanded into a directory of its own name inside this
                 // folder, and its entries are then imported one by one - here, and
@@ -286,7 +309,9 @@ struct IncomingAdmission {
                 switch IncomingLinkEntry.takeIn(srcPath, follow: !pathname.contains("/")) {
                 case .notALink:
                     break
-                case .replacedByCopy:
+                case .replacedByCopy(let copy):
+                    arrivals.published(copy)
+                    if let image = HeaderImagePair.imagePath(forHeader: copy) { arrivals.published(image) }
                     replacedLinks = true
                     continue
                 case .removed(let reason):
@@ -311,16 +336,11 @@ struct IncomingAdmission {
                 // Imported files may be read-only (for example, on a CD); do not require writability.
                 let fattrs = enumer.fileAttributes
 
-                if (fattrs?[.busy] as? NSNumber)?.boolValue == true {
-                    continue
-                }
-
                 let size = (fattrs?[.size] as? NSNumber)?.int64Value ?? 0
                 if DicomDatabaseObjC.isEqual(fattrs?[.type] as? String, FileAttributeType.typeDirectory.rawValue) {
-                    // Is this directory empty?? If yes, delete it!
-                    let dirContainsStuff = FileManager.default.enumerator(atPath: srcPath, filesOnly: false).nextObject() != nil
-
-                    if !dirContainsStuff {
+                    // Never remove a directory recursively after an empty
+                    // enumeration: a file may have arrived since the scan.
+                    if rmdir(srcPath) == 0 {
                         // The expansion has run out: this is the last moment
                         // at which anything can still say what the archive
                         // held. Without it an archive containing no DICOM at
@@ -329,7 +349,6 @@ struct IncomingAdmission {
                             NSLog("---- import: %@", ArchiveImportLedger.shared.verdictForArchive(srcPath, keptDirectoryName: ((database.errorsDirPath() ?? "") as NSString).lastPathComponent))
                         }
 
-                        removeItem(srcPath)
                         ArchiveExpansionRegistry.shared.forget(srcPath)
                     }
                 } else if size == 0 {
@@ -343,12 +362,26 @@ struct IncomingAdmission {
                         removeItem(srcPath)
                     }
                 } else if size > 0 {
+                    // A copy still going on under the file's own name: taken now, half
+                    // of it would be refused and deleted. A header brings its image
+                    // along, so it waits for it too.
+                    let isExpanded = { archives.follows(srcPath) || ArchiveExpansionRegistry.shared.holds(srcPath) }
+                    guard arrivals.isWhole(srcPath, attributes: fattrs, isExpanded: isExpanded),
+                          HeaderImagePair.imagePath(forHeader: srcPath).map({ arrivals.isWhole($0, isExpanded: isExpanded) }) ?? true else {
+                        leftUnfinished = true
+                        continue
+                    }
+
                     if unpackWADORSMultipart(srcPath, enclosingArchive: enclosingArchive) {
                         continue
                     }
 
                     let triageFile = DICOMTriageFile(path: srcPath)
-                    if ArchiveImportLedger.isArchiveName(srcPath) {
+                    if triageFile.readFailed {
+                        // An archive too: moved away to be expanded, it would come
+                        // back as a damaged one.
+                        disposal.reportUnread(srcPath)
+                    } else if ArchiveImportLedger.isArchiveName(srcPath) {
                         // A name of its own there: files of the same name come from
                         // different folders of INCOMING.
                         let compressedPath = disposal.availablePath(inDirectory: database.decompressionDirPath(), name: lastPathComponent)
@@ -362,6 +395,7 @@ struct IncomingAdmission {
                             }
                         } else if let compressedPath {
                             compressedPathArray.append(compressedPath)
+                            archives.moved(srcPath, to: compressedPath)
                             // One found in what an archive expanded to draws from that import's budget.
                             ArchiveExpansionRegistry.shared.archive(at: srcPath, movedTo: compressedPath)
                             if let enclosingArchive {
@@ -380,6 +414,7 @@ struct IncomingAdmission {
                             NSLog("---- import: %@ is deflated and could not be moved to the decompression folder (%@); it stays here and is tried again on the next scan", lastPathComponent, moveError.localizedDescription)
                         } else if let compressedPath {
                             deflatedPathArray.append(compressedPath)
+                            archives.moved(srcPath, to: compressedPath)
                             if let enclosingArchive {
                                 ArchiveImportLedger.shared.recordQueuedEntry(inArchive: enclosingArchive)
                             }
@@ -387,7 +422,10 @@ struct IncomingAdmission {
                     } else {
                         takeIncomingFile(srcPath, triageFile: triageFile, lastPathComponent: lastPathComponent,
                                               enclosingArchive: enclosingArchive, listenerCompressionSettings: listenerCompressionSettings,
-                                              filesArray: filesArray, compressedPathArray: &compressedPathArray)
+                                              pass: pass, filesArray: filesArray, taken: taken, arrivedNames: &arrivedNames,
+                                              compressedPathArray: &compressedPathArray)
+                        // A read failed on the way, and the file was left where it is.
+                        if triageFile.readFailed { disposal.reportUnread(srcPath) }
                     }
                 }
 
@@ -400,6 +438,8 @@ struct IncomingAdmission {
             if filesArray.count != 0 {
                 thread.status = DicomDatabaseObjC.localizedFileCount(filesArray.count)
             }
+
+            followedTaken = ((filesArray as? [String]) ?? []).filter { archives.follows($0) }
 
             if filesArray.count > 0 {
                 let plugins = PluginManager.preProcessPlugins() ?? NSArray()
@@ -421,7 +461,8 @@ struct IncomingAdmission {
                 var addedFiles: [Any]? = nil
                 var unindexedFiles: [String] = []
                 if thread.isCancelled == false {
-                    (addedFiles, unindexedFiles) = ingest.indexReturningIDs(Array(filesArray), preset: .incoming, in: database) // these are IDs!
+                    (addedFiles, unindexedFiles) = ingest.indexReturningIDs(Array(filesArray), preset: .incoming, in: database, // these are IDs!
+                                                                               refusals: ImportRefusals(considered: filesArray.count, sources: arrivedNames))
                 }
 
                 addedFilesCount = addedFiles?.count ?? 0
@@ -437,12 +478,29 @@ struct IncomingAdmission {
                           1000.0 * (Date.timeIntervalSinceReferenceDate - startTime) / Double(filesArray.count))
                 }
 
-                if addedFiles == nil { // Add failed or cancelled.... Keep these files: move them back to the INCOMING folder and try again later....
-                    disposal.returnFilesToIncomingDir((filesArray as? [String]) ?? [])
-                } else if unindexedFiles.count != 0 { // cancelled part way
+                if unindexedFiles.count != 0 {
+                    // Earlier chunks may already have committed their rows.
                     disposal.returnFilesToIncomingDir(unindexedFiles)
+                } else if addedFiles == nil {
+                    disposal.returnFilesToIncomingDir((filesArray as? [String]) ?? [])
+                }
+
+                // One that could not go back is in the data folder with no row:
+                // it stays written down, on its own.
+                let givenBack = unindexedFiles.isEmpty && addedFiles == nil ? (filesArray as? [String]) ?? [] : unindexedFiles
+                _ = journal?.record(givenBack.filter { FileManager.default.fileExists(atPath: $0) }, preset: IngestPreset.incoming.name)
+
+                // What went back is followed where it went, and what the indexer
+                // refused is settled already: the rest of what it was given is in
+                // the database.
+                if !followedTaken.isEmpty, addedFiles != nil || !unindexedFiles.isEmpty {
+                    archives.refused(unindexedFiles)
+                    let given = Set((filesArray as? [String]) ?? [])
+                    archives.accepted(followedTaken.filter { given.contains($0) })
                 }
             }
+            // Not after an exception, which leaves files with no row.
+            taken.settle(ran: true, cancelled: false)
         }) {
             DicomDatabaseObjC.log(exception, stack: true, "-[DicomDatabase importAdmittedFilesFromIncomingDir:listenerCompressionSettings:]")
             scanFailed = true
@@ -453,11 +511,17 @@ struct IncomingAdmission {
         if activityFeedbackShown {
             showReceiving(false)
         }
+        database.importFeedbackLog.importEnds(pass)
+        // A file of an archive that is no longer where the scan met it, or was
+        // taken and not indexed, and that nothing above follows any further, was
+        // kept aside or deleted, whichever way it went.
+        archives.refused(followedTaken + followedPaths.filter { !FileManager.default.fileExists(atPath: $0) })
+        if let folder = ingest.incomingFolderPath(of: database) { arrivals.forgetMissing(in: folder) }
         let finishing = HorosObjCException.caught {
             guard !storageFull else { return }
 
             // A cancelled pass starts no decompression: quitting is what cancels it,
-            // and it empties the decompression folder.
+            // and it sends what is left in the decompression folder to the Trash.
             if thread.isCancelled {
                 disposal.returnFilesToIncomingDir(deflatedPathArray)
                 disposal.returnFilesToIncomingDir(compressedPathArray)
@@ -469,6 +533,9 @@ struct IncomingAdmission {
             // without end.
             if !scanFailed, replacedLinks || enumer.nextObject() != nil { // there is more data, or copies of links to take
                 ingest.requestImport(of: database)
+            }
+            if !scanFailed, leftUnfinished {
+                ingest.requestImport(of: database, after: IncomingArrivals.quietPeriod)
             }
 
             #if !OSIRIX_LIGHT
@@ -509,10 +576,15 @@ struct IncomingAdmission {
         }
 
         let name = (srcPath as NSString).lastPathComponent
+        var parts: [String] = []
         let unpacked = WADORSMultipart.unpack(data, keepAside: {
             moveItem(srcPath, disposal.availablePath(inDirectory: database.errorsDirPath(), name: name)) == nil
         }, write: { part in
-            DicomDatabaseObjC.appending(database.incomingDirPath(), UUID().uuidString).map { (part as NSData).write(toFile: $0, atomically: false) } ?? false
+            guard let path = DicomDatabaseObjC.appending(database.incomingDirPath(), UUID().uuidString) else { return false }
+            parts.append(path)
+            guard (part as NSData).write(toFile: path, atomically: false) else { return false }
+            IncomingArrivals.shared.published(path)
+            return true
         })
         switch unpacked {
         case .notSplit:
@@ -521,6 +593,7 @@ struct IncomingAdmission {
             // This file no longer exists: continuing would test a missing path
             // and report it as unreadable.
             removeItem(srcPath)
+            ImportedArchiveTracker.shared.split(srcPath, into: parts)
             if let enclosingArchive { ArchiveImportLedger.shared.recordIndexedEntry(inArchive: enclosingArchive) }
         case .keptAside:
             database.addImportRefusalSummary(String(format: NSLocalizedString("%@ is not a DICOM file this database can index", comment: ""), name))
@@ -552,11 +625,17 @@ struct IncomingAdmission {
     /// decompression folder if the listener converts it, kept aside or deleted
     /// otherwise.
     private func takeIncomingFile(_ srcPath: String, triageFile: DICOMTriageFile, lastPathComponent: String, enclosingArchive: String?,
-                                  listenerCompressionSettings: Int32, filesArray: NSMutableArray, compressedPathArray: inout [String]) {
+                                  listenerCompressionSettings: Int32, pass: UUID, filesArray: NSMutableArray, taken: CopiedFilesAwaitingIndex,
+                                  arrivedNames: inout [String: String], compressedPathArray: inout [String]) {
+        // An I/O failure during the transfer syntax check says nothing about
+        // the file type. Leave it in the queue for the next scan.
+        guard !triageFile.readFailed else { return }
         var isJPEGCompressed: ObjCBool = false, isImage: ObjCBool = false, mayTranscode: ObjCBool = false
         var dstPath = DicomDatabaseObjC.appending(database.dataDirPath(), lastPathComponent)
 
-        let isDicomFile = DicomFile.isDICOMFile(srcPath, compressed: &isJPEGCompressed, image: &isImage, mayTranscode: &mayTranscode)
+        let isDicomFile = DicomFile.isDICOMFile(srcPath, compressed: &isJPEGCompressed, image: &isImage,
+                                              mayTranscode: &mayTranscode, triage: triageFile)
+        guard !triageFile.readFailed else { return }
 
         // Detection, enhanced reading and the thumbnail stack are
         // decided before a file leaves INCOMING. A zero-size or
@@ -565,6 +644,7 @@ struct IncomingAdmission {
         // is not consulted - the same gate applies to any vendor.
         if isDicomFile {
             let stack = EnhancedImportTriage.assess(triageFile)
+            guard !triageFile.readFailed else { return }
             let ivus = IVUSImportTriage.assess(triageFile)
             // IVUS/US objects decide for themselves: Implicit VR
             // Volcano-shaped cines that the Enhanced parser does
@@ -638,6 +718,7 @@ struct IncomingAdmission {
                         NSLog("---- import: %@ could not be moved to the decompression folder (%@); it stays here and is tried again on the next scan", lastPathComponent, moveError.localizedDescription)
                     } else if let compressedPath {
                         compressedPathArray.append(compressedPath)
+                        ImportedArchiveTracker.shared.moved(srcPath, to: compressedPath)
                         if let enclosingArchive {
                             ArchiveImportLedger.shared.recordQueuedEntry(inArchive: enclosingArchive)
                         }
@@ -652,28 +733,46 @@ struct IncomingAdmission {
 
             // A link was replaced by a copy before the scan got here, so this
             // file is the incoming folder's own.
-            let result = moveItem(srcPath, dstPath) == nil
-            if result, let pairedImage, let dstPath {
-                _ = moveItem(pairedImage, HeaderImagePair.imagePath(besideStoredHeader: dstPath))
+            guard let dstPath else { return }
+            taken.add(dstPath)
+            if let pairedImage {
+                do {
+                    try DatabaseFileCopy.movePair(header: srcPath, image: pairedImage, to: dstPath,
+                                                  beside: HeaderImagePair.imagePath(besideStoredHeader: dstPath))
+                    // The volume may not tell .img from .IMG, and the pair is asked for as .img first.
+                    for name in ["img", "IMG"] {
+                        ImportedArchiveTracker.shared.attached(((srcPath as NSString).deletingPathExtension as NSString).appendingPathExtension(name) ?? pairedImage, to: srcPath)
+                    }
+                } catch {
+                    database.addImportRefusalSummary("\(lastPathComponent): \(error.localizedDescription)")
+                    return
+                }
+            } else if let failure = moveItem(srcPath, dstPath) {
+                database.addImportRefusalSummary("\(lastPathComponent): \(failure.localizedDescription)")
+                return
             }
 
-            if result, let dstPath {
-                // A file that is not DICOM has no identity but
-                // its name, and the copy above replaced it with
-                // a number. -[DicomFile getImageFile] makes the
-                // study and the series out of that name, so
-                // every raster file came out with the same
-                // empty stem and they all fell into one series.
-                if isDicomFile == false {
-                    ImportedFileNames.remember(lastPathComponent, forPath: dstPath)
-                }
+            ImportedArchiveTracker.shared.moved(srcPath, to: dstPath)
+            database.importFeedbackLog.importBegins(pass)
+            arrivedNames[dstPath] = lastPathComponent
 
-                filesArray.add(dstPath)
-                if let enclosingArchive {
-                    ArchiveImportLedger.shared.recordIndexedEntry(inArchive: enclosingArchive)
-                }
+            // The raster reader uses the original filename, and the folder it
+            // came in, to identify and group images.
+            if isDicomFile == false {
+                let origin = ImportedFileOrigin(incomingFile: srcPath, in: ingest.incomingFolderPath(of: database) ?? "",
+                                                importedBy: database.importFeedbackLog.importIdentifier, written: .written(at: dstPath))
+                ImportedFileNames.remember(origin, forPath: dstPath)
+            }
+
+            filesArray.add(dstPath)
+            if let enclosingArchive {
+                ArchiveImportLedger.shared.recordIndexedEntry(inArchive: enclosingArchive)
             }
         } else { // DELETE or MOVE THIS UNKNOWN FILE ?
+            if let reason = ImportDisposal.readFailure(srcPath) {
+                disposal.reportUnread(srcPath, reason: reason)
+                return
+            }
             // Every file that arrives ends either as a study or
             // as a refusal that says so. This branch used to be
             // silent, so a file that was accepted by whatever
@@ -692,8 +791,14 @@ struct IncomingAdmission {
             // -addFilesAtPaths:, so it has to report for itself, or
             // the window says nothing about the file that was
             // dropped - which is what "rejected with no visible
-            // error" means to the person who sent it.
-            database.addImportRefusalSummary(String(format: NSLocalizedString("%@ is not a DICOM file this database can index", comment: ""), lastPathComponent))
+            // error" means to the person who sent it. The viewer and the
+            // leaflets of a disc are said apart from what may be an image.
+            let refusal = String(format: NSLocalizedString("%@ is not a DICOM file this database can index", comment: ""), lastPathComponent)
+            if IncomingScanRules.isUnexpandedArchive(named: lastPathComponent) || ImportRefusals.isDamaged(ImportRefusals.reason(for: srcPath), name: lastPathComponent) {
+                database.addImportRefusalSummary(refusal)
+            } else if !ImportRefusals.isMediaDirectory(srcPath) {
+                database.importFeedbackLog.addRefusals(refusal, ofDICOM: false)
+            }
 
             if preferences[DatabasePreferences.deletesListenerFiles] {
                 NSLog("---- import: %@ is not a DICOM file this database can index; deleted (DELETEFILELISTENER)", lastPathComponent)
@@ -704,11 +809,7 @@ struct IncomingAdmission {
             } else {
                 let kept = disposal.availablePath(inDirectory: database.errorsDirPath(), name: lastPathComponent)
                 if let moveError = moveItem(srcPath, kept) {
-                    NSLog("---- import: %@ is not a DICOM file this database can index, and could not be kept (%@); deleted", lastPathComponent, moveError.localizedDescription)
-                    removeItem(srcPath)
-                    if let enclosingArchive {
-                        ArchiveImportLedger.shared.recordDeletedEntry(inArchive: enclosingArchive)
-                    }
+                    NSLog("---- import: %@ could not be kept aside (%@); it stays in incoming", lastPathComponent, moveError.localizedDescription)
                 } else {
                     NSLog("---- import: %@ is not a DICOM file this database can index; kept in %@", lastPathComponent, ((database.errorsDirPath() ?? "") as NSString).lastPathComponent)
                     if let enclosingArchive {

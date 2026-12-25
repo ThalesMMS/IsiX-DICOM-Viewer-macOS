@@ -64,6 +64,20 @@ public enum CalciumScoringScanner {
     }
 }
 
+/// How much of the z axis the lesion on one slice stands for.
+public enum CalciumScoringSlice {
+    /// In mm: the distance between the slices when they overlap, so that the
+    /// tissue two of them show is counted once, and their thickness otherwise,
+    /// with a gap between them or with an interval that is not known (0, as in
+    /// a series of one or two slices). Nil without a thickness: nothing that
+    /// depends on it can be told.
+    public static func effectiveThickness(interval: Double, thickness: Double) -> Double? {
+        guard thickness.isFinite, thickness > 0 else { return nil }
+        let interval = abs(interval)
+        return interval.isFinite && interval > 0 ? min(interval, thickness) : thickness
+    }
+}
+
 /// A score, a mass and a volume, summed in single precision as the window
 /// summed them.
 public struct CalciumScoreSums: Equatable, Sendable {
@@ -78,6 +92,12 @@ public struct CalciumScoreSums: Equatable, Sendable {
     }
 
     public static let zero = CalciumScoreSums(score: 0, mass: 0, volume: 0)
+
+    /// Of a lesion on a slice without a thickness. A sum it is part of is not
+    /// known either.
+    public static let unknown = CalciumScoreSums(score: .nan, mass: .nan, volume: .nan)
+
+    public var isKnown: Bool { !score.isNaN && !mass.isNaN && !volume.isNaN }
 
     /// Adds `other`, score, mass and volume in turn.
     public mutating func add(_ other: CalciumScoreSums) {
@@ -96,23 +116,55 @@ public enum CalciumScoringVessels {
         return NSMutableDictionary(dictionary: ["vesselName": name, "score": zero, "mass": zero, "volume": zero])
     }
 
-    /// Whether `value` matches `pattern` as the predicate `x like pattern` does:
-    /// the whole string, `*` and `?` as wildcards, case and diacritics counted.
-    public static func matches(_ value: String, like pattern: String) -> Bool {
-        NSPredicate(format: "SELF like %@", pattern).evaluate(with: value)
-    }
-
     /// Whether `name` is one of `vesselNames`, compared as NSString compares.
     public static func contains(_ vesselNames: [String], name: String) -> Bool {
         vesselNames.contains(where: { ($0 as NSString).isEqual(to: name) })
     }
 
     /// Where a row for a new vessel name goes, if it needs one: before the last
-    /// row (the Total row), when no row's name matches the new name taken as a
-    /// pattern; nil when one does.
+    /// row (the Total row); nil when the table has a row of that name.
     public static func insertionIndex(forName name: String, rowNames: [String]) -> Int? {
-        if rowNames.contains(where: { matches($0, like: name) }) { return nil }
-        return rowNames.count - 1
+        rowNames.contains(name) ? nil : rowNames.count - 1
+    }
+}
+
+/// The vessel each scored lesion counts for. A lesion is saved with the name of
+/// its vessel as the table showed it, a name the user typed or one of the four
+/// arteries in the language the application ran in then; the table shows the
+/// arteries in the language it runs in now.
+public struct CalciumScoringNames: Sendable {
+    /// What the catalogs of the application once wrote for an artery or for the
+    /// preview, by the name in English, and no longer do: lesions were saved
+    /// with these names too.
+    public static let formerTexts: [String: Set<String>] = [
+        "Left Anterior Descending Artery": ["왼쪽 귀염둥이 동맥"],
+        "Left Circumflex Artery": ["Arteria Circumflex sinistra", "왼쪽 회접동맥"],
+        "Segmentation Preview": ["Segmentation Vista previa"],
+    ]
+
+    private let arteries: [(shown: String, texts: Set<String>)]
+    private let previews: Set<String>
+
+    /// `arteries`: how the table shows each, and its name in every language.
+    /// `previews`: the name of the mask a preview grows, in every language.
+    public init(arteries: [(shown: String, texts: Set<String>)], previews: Set<String>) {
+        self.arteries = arteries
+        self.previews = previews
+    }
+
+    /// The name of the row a lesion named `name` counts in: that of the artery
+    /// it names in any language, else its own; nil for a preview, which is no
+    /// lesion even when it was locked or saved.
+    public func vessel(of name: String) -> String? {
+        if arteries.contains(where: { $0.shown == name }) { return name }
+        if previews.contains(name) { return nil }
+        return arteries.first { $0.texts.contains(name) }?.shown ?? name
+    }
+
+    /// Whether the table sums a ROI: a mask the window marked as scored, of
+    /// whatever vessel. A user annotation can have the same name as a vessel.
+    public func isLesion(named name: String, isMask: Bool, isScored: Bool) -> Bool {
+        isMask && isScored && vessel(of: name) != nil
     }
 }
 
@@ -175,6 +227,20 @@ public enum CalciumScoringReport {
 
 /// Whether a ROI the region growing has just made overlaps an older one.
 public enum CalciumScoringOverlap {
+    /// Returns the scored masks to replace together. A locked lesion vetoes
+    /// the entire addition so it cannot be counted twice or partially replaced.
+    public static func replacements<Mask>(among masks: [Mask], committing: Bool,
+                                          belongsToScore: (Mask) -> Bool, isLocked: (Mask) -> Bool,
+                                          intersects: (Mask) -> Bool) -> [Mask]? {
+        guard committing else { return [] }
+        var editable = [Mask]()
+        for mask in masks where belongsToScore(mask) && intersects(mask) {
+            guard !isLocked(mask) else { return nil }
+            editable.append(mask)
+        }
+        return editable
+    }
+
     /// Whether a pixel with a nonzero value in one ROI is a pixel with a nonzero
     /// value in the other. `values` holds one value per pixel and `locations` two
     /// coordinates per pixel (x, y), cut to integers as a C cast of a float on

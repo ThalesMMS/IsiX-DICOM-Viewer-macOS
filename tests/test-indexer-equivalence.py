@@ -40,13 +40,70 @@ arrival reduced to whether they are today, the identifiers each batch returned,
 the notifications, the alerts and notices, the autorouting and the files left in
 the data folder. The two outputs must be the same, line by line.
 
-One change since the move is meant: a file of the same study and patient as the
-file before it, which takes the study from the cursor without findStudy, now
-also gives the study its date by the rule of findStudy (the earliest real date
-wins). Before, only the first file of a run of the same study did, so the date
-depended on the order of the files. The import of the revision before is
-compiled with that one rule added to its cursor, and the two orders must end
-with the same date, the earliest real one, in the checkout's rows.
+Two changes since the move are meant. A batch looks for the reports of the
+studies it filled a second time, once its files are in, by the names that do not
+say the study: each study once, and those lines are left out of the comparison.
+
+And a file of the same study and patient as the file before it, which takes the
+study from the cursor without findStudy, now also gives the study its date by
+the rule of findStudy (the earliest real date wins). Before, only the first file
+of a run of the same study did, so the date depended on the order of the files.
+The import of the revision before is compiled with that one rule added to its
+cursor, and the two orders must end with the same date, the earliest real one,
+in the checkout's rows.
+
+Cases the import before did not have run on the checkout alone: among them, the
+app's own SRs (ROIs, report, windows), which were written again under the same SOP
+Instance UID, and the ROIs and reports whose versions are instances of their own,
+brought in every order of arrival, with each version that does not stay told to
+the retrieves, which would go on missing it. The older version leaves the
+row, its file and the report of the study as they are, also when the web portal
+or a plugin brings it. And a study copied and edited here, whose original folder
+is linked afterwards, keeps what its copies say, while a new image enters and a
+copy that is gone gives way to the link. The comments that an
+import takes from the files are marked as such, not those written here. The report SR replaced without knowing
+which is newer goes to the folder of recovered reports. Nor does an older SR
+change what the study says, also when it is the first file of the exam read.
+
+A file that joins a study and is read for its fields (rereadExistingItems) wrote
+them all before, empty ones too: a capture of another program erased the accession
+number and the physicians. This difference is meant, and its cases are among those
+that run on the checkout alone: the study keeps what the file does not say, and only
+a file the database had, written again here, empties what it lost. So are the space
+cleaned before each batch, but in a rebuild, and the import refused while a rebuild
+has the index out of its place.
+
+So are the app's own SRs beside images. They are always read for the fields of the
+study, and one written before the study was corrected wrote the former values over
+it: it only gives what the study does not say. A study known by such an SR alone
+has its fields until the first image, which corrects them.
+
+And the date of a study whose files are read again, as Modify DICOM does after
+their dates were corrected. The earliest date won over the one of each file, so a
+study corrected to a later day kept a date no file has: it takes the earliest of
+its images now, the app's own SRs aside.
+
+And the files that are not DICOM, whose identifiers come from their names: one
+with the identifiers of an image of the database and other content is not
+deleted as a copy of it, nor takes its place. And two whose names identify no
+study are two studies, also when they come one after the other.
+
+And a study imported as links and then copied, or received, into the database:
+its images open the copies, which were deleted as second copies of the links, and
+keep their window, comments and key images.
+
+And a rebuild that keeps the index, after the user merged two series or two
+studies, split a series in 4D or corrected the patient in the database alone. The
+files still say what they said, and were given a second row where the user had
+taken the first one from: now the list stays as it was, and a file without a row
+is still indexed.
+
+And an exam corrected at its node and sent again, with the preference to replace
+the files: the list says what the new files say, and not only the files.
+
+And a multiframe file that comes again after some of its frames were deleted from
+the list: those rows open the file that came, which the rows of the other frames
+had deleted as a second copy.
 """
 from pathlib import Path
 import re
@@ -152,8 +209,8 @@ func relation(_ name: String, _ to: NSEntityDescription, many: Bool) -> NSRelati
 let studyStrings = ["studyInstanceUID", "accessionNumber", "modality", "patientSex", "patientID", "name", "patientUID", "id",
                     "studyName", "referringPhysician", "performingPhysician", "institutionName", "reportURL", "comment"]
 let seriesStrings = ["seriesDICOMUID", "seriesSOPClassUID", "seriesInstanceUID", "name", "modality", "seriesDescription", "comment"]
-let imageStrings = ["storedSOP", "storedPath", "comment", "extension", "fileType", "modality"]
-let imageNumbers = ["frameID", "instanceNumber", "inDatabaseFolder", "sliceLocation", "height", "width", "numberOfFrames",
+let imageStrings = ["storedSOP", "storedPath", "pathString", "comment", "extension", "fileType", "modality"]
+let imageNumbers = ["pathNumber", "frameID", "instanceNumber", "inDatabaseFolder", "sliceLocation", "height", "width", "numberOfFrames",
                     "numberOfSeries", "scale", "storedIsKeyImage", "importedFile", "generatedByOsiriX"]
 func model() -> NSManagedObjectModel {
     let study = NSEntityDescription(); study.name = "Study"; study.managedObjectClassName = NSStringFromClass(DicomStudy.self)
@@ -169,10 +226,10 @@ func model() -> NSManagedObjectModel {
     study.properties = studyStrings.map { attribute($0, .stringAttributeType) }
         + [attribute("dateOfBirth", .dateAttributeType), attribute("dateAdded", .dateAttributeType), attribute("date", .dateAttributeType),
            attribute("hasDICOM", .booleanAttributeType), attribute("stateText", .integer16AttributeType),
-           attribute("windowsState", .binaryDataAttributeType), studySeries, studyAlbums]
+           attribute("numberOfImages", .integer32AttributeType), attribute("lockedStudy", .booleanAttributeType), attribute("windowsState", .binaryDataAttributeType), studySeries, studyAlbums]
     series.properties = seriesStrings.map { attribute($0, .stringAttributeType) }
-        + [attribute("id", .integer32AttributeType), attribute("date", .dateAttributeType), attribute("dateAdded", .dateAttributeType),
-           attribute("windowWidth", .doubleAttributeType), attribute("windowLevel", .doubleAttributeType),
+        + [attribute("id", .integer32AttributeType), attribute("numberOfImages", .integer32AttributeType), attribute("date", .dateAttributeType), attribute("dateAdded", .dateAttributeType),
+           attribute("mountedVolume", .booleanAttributeType), attribute("windowWidth", .doubleAttributeType), attribute("windowLevel", .doubleAttributeType),
            attribute("thumbnail", .binaryDataAttributeType), seriesStudy, seriesImages]
     image.properties = imageStrings.map { attribute($0, .stringAttributeType) }
         + imageNumbers.map { attribute($0, .doubleAttributeType) }
@@ -202,11 +259,14 @@ func model() -> NSManagedObjectModel {
     @NSManaged var series: NSSet?
     @objc func modalities() -> String? {
         let all = ((series?.allObjects as? [DicomSeries]) ?? []).compactMap { $0.value(forKey: "modality") as? String }
-        return all.isEmpty ? nil : Set(all).sorted().joined(separator: "\\")
+        // A report beside images is not listed, as in the app.
+        let listed = Set(all).subtracting(["SR"])
+        return all.isEmpty ? nil : listed.isEmpty ? "SR" : listed.sorted().joined(separator: "\\")
     }
     @objc func noFiles() -> NSNumber? {
         NSNumber(value: ((series?.allObjects as? [DicomSeries]) ?? []).reduce(0) { $0 + (($1.value(forKey: "images") as? NSSet)?.count ?? 0) })
     }
+    static func displaySeries(withSOPClassUID uid: String!, andSeriesDescription description: String!) -> Bool { !(description ?? "").hasPrefix("OsiriX ") }
     func reapplyAnnotationsFromDICOMSR() { Record.add("reapply \(studyInstanceUID ?? "")") }
     func archiveAnnotationsAsDICOMSR() { Record.add("archive annotations \(studyInstanceUID ?? "")") }
     private func latest(named name: String) -> DicomImage? {
@@ -222,16 +282,44 @@ func model() -> NSManagedObjectModel {
     @NSManaged var name: String?
     @NSManaged var id: NSNumber?
     @NSManaged var seriesInstanceUID: String?
+    @NSManaged var seriesSOPClassUID: String?
+    @NSManaged var study: DicomStudy?
+    @NSManaged var modality: String?
+    @NSManaged var seriesDescription: String?
+    @NSManaged var date: Date?
+    @NSManaged var mountedVolume: NSNumber?
     @NSManaged var images: Set<AnyHashable>?
 }
 
 @objc(DicomImage) final class DicomImage: NSManagedObject {
     @NSManaged var frameID: NSNumber?
+    @NSManaged var comment: String?
+    @NSManaged var date: Date?
     @NSManaged var importedFile: NSNumber?
+    @NSManaged var pathNumber: NSNumber?
+    @NSManaged var pathString: String?
+    @NSManaged var series: DicomSeries?
+    var mountedVolume: NSNumber?
+    @objc func inDatabaseFolder() -> NSNumber? {
+        willAccessValue(forKey: "inDatabaseFolder"); defer { didAccessValue(forKey: "inDatabaseFolder") }
+        return primitiveValue(forKey: "inDatabaseFolder") as? NSNumber
+    }
+    @objc func setInDatabaseFolder(_ value: NSNumber?) {
+        willChangeValue(forKey: "inDatabaseFolder"); setPrimitiveValue(value, forKey: "inDatabaseFolder"); didChangeValue(forKey: "inDatabaseFolder")
+    }
     @objc func sopInstanceUID() -> String? { primitive("storedSOP") }
-    @objc func setSopInstanceUID(_ value: String?) { setPrimitive(value, "storedSOP") }
+    @objc func setSopInstanceUID(_ value: String?) {
+        setPrimitive(value, "storedSOP")
+        setValue(value.flatMap(Self.sopInstanceUIDEncode), forKey: "compressedSopInstanceUID")
+    }
     @objc func path() -> String? { primitive("storedPath") }
-    @objc func setPath(_ value: String?) { setPrimitive(value, "storedPath") }
+    // As the app, a number for a file of the data folder; the whole name too, of which these tests have others.
+    @objc func setPath(_ value: String?) {
+        setPrimitive(value, "storedPath")
+        let number = value.flatMap { $0.hasSuffix(".dcm") ? Int32($0.dropLast(4)) : nil }
+        pathNumber = number.map { NSNumber(value: $0) }
+        pathString = number == nil ? value : nil
+    }
     private func primitive(_ key: String) -> String? {
         willAccessValue(forKey: key); defer { didAccessValue(forKey: key) }; return primitiveValue(forKey: key) as? String
     }
@@ -281,6 +369,9 @@ extension Thread {
 final class N2ManagedObjectContext: NSManagedObjectContext, @unchecked Sendable {
     var defersSaves = false
     func perform(afterNextSuccessfulSave block: @escaping () -> Void) { block() }
+    // Kept for the test to run: these imports are all saved.
+    var discarding: [() -> Void] = []
+    func perform(afterDiscardingChanges block: @escaping () -> Void) { discarding.append(block) }
 }
 func N2ManagedObjectContextPerformAndWait(_ context: NSManagedObjectContext?, _ block: () -> Void) {
     if let context { context.performAndWait(block) } else { block() }
@@ -322,31 +413,53 @@ enum DicomDatabaseObjC {
 
 final class CloudReportAssociation {
     static func associateReports(inFiles files: NSArray, existingStudies: [Any], studyUIDsForSOPInstanceUIDs: ([String]) -> [String: String]) {}
+    static func associateReports(inFiles files: NSArray, mayBeReport: (NSDictionary) -> Bool, existingStudies: () -> [Any],
+                                 studyUIDsForSOPInstanceUIDs: ([String]) -> [String: String]) {}
 }
 enum PatientIdentity { static func difference(betweenUID: String, andUID: String) -> String { "\(betweenUID) / \(andUID)" } }
 enum ReportArchiveIndexing { static func isIndexingOwnArchive(atPath path: String?) -> Bool { false } }
 final class SRAnnotation {
     init?(contentsOfFile path: String?) { return nil }
     func dataEncapsulated() -> Data? { nil }
+    // An SR of these tests is a text file: creation date and time, content
+    // date and time, the document, and, of a version that says so, its instance
+    // and those it takes the place of, separated by bars.
+    private static func fields(_ path: String) -> [String]? {
+        let fields = (try? String(contentsOfFile: path, encoding: .utf8))?.components(separatedBy: "|")
+        return fields?.count == 5 || fields?.count == 7 ? fields : nil
+    }
+    static func lineage(ofFileAtPath path: String) -> OwnReportLineage? {
+        guard let fields = fields(path), fields.count == 7 else { return nil }
+        return OwnReportLineage(instance: fields[5], replaced: fields[6].components(separatedBy: ","))
+    }
+    static func version(ofFileAtPath path: String) -> OwnReportVersion? {
+        fields(path).map { OwnReportVersion(creationDate: $0[0], creationTime: $0[1], contentDate: $0[2], contentTime: $0[3], timezoneOffset: nil) }
+    }
+    static func haveSameDocument(_ path: String, _ other: String) -> Bool { fields(path)?[4] == fields(other)?[4] }
 }
 func DicomDatabaseUndefinedStudyDate() -> Date { undefinedDate }
 let undefinedDate = Date(timeIntervalSinceReferenceDate: -3_155_673_600)
 func DicomDatabaseCleanReportExtractionParent(_ path: String?) {}
 func DicomDatabaseQuarantineUnindexedImport(_ context: NSManagedObjectContext?, _ file: String?, _ data: String?, _ errors: String?) -> String? {
+    guard DatabaseCopyRule.isManagedFile(file, in: data) else { return nil }
     Record.add("quarantined \((file as NSString?)?.lastPathComponent ?? "")"); return nil
 }
 func DicomDatabaseRetireImportedFileAfterSave(_ context: NSManagedObjectContext?, _ former: String?, _ new: String?) {
     Record.add("retire \((former as NSString?)?.lastPathComponent ?? "") for \((new as NSString?)?.lastPathComponent ?? "")")
 }
 func DicomDatabaseReportsHaveSameContents(_ existing: String?, _ incoming: String?) -> Bool { false }
-func DicomDatabasePrepareImportedReport(_ context: NSManagedObjectContext?, _ path: String?, _ directory: String?, _ error: inout NSError?) -> String? {
+func DicomDatabasePrepareImportedReport(_ context: NSManagedObjectContext?, _ path: String?, _ directory: String?, _ filename: String, _ error: inout NSError?) -> String? {
     ((directory ?? "") as NSString).appendingPathComponent((path as NSString?)?.lastPathComponent ?? "report")
+}
+// As the revision compared with calls it.
+func DicomDatabasePrepareImportedReport(_ context: NSManagedObjectContext?, _ path: String?, _ directory: String?, _ error: inout NSError?) -> String? {
+    DicomDatabasePrepareImportedReport(context, path, directory, "", &error)
 }
 enum DatabaseRebuildService {
     static func contextWasReplaced(of database: DicomDatabase, since context: NSManagedObjectContext?) -> Bool { false }
 }
 
-final class DicomDatabase: NSObject {
+class DicomDatabase: NSObject {
     let folder: String
     let managedObjectContext: NSManagedObjectContext!
     let databaseWriterGate = DatabaseWriterGate()
@@ -366,6 +479,7 @@ final class DicomDatabase: NSObject {
     }
 
     var dataBaseDirPath: String! { folder }
+    var baseDirPath: String! { folder + "-base" }
     func dataDirPath() -> String! { folder }
     func reportsDirPath() -> String! { folder + "/REPORTS" }
     func errorsDirPath() -> String! { folder + "/NOT READABLE" }
@@ -384,12 +498,24 @@ final class DicomDatabase: NSObject {
         request.sortDescriptors = [NSSortDescriptor(key: "name", ascending: true)]
         return try! managedObjectContext.fetch(request)
     }
-    func checkForExistingReport(forStudy study: DicomStudy?) { Record.add("existing report? \(study?.studyInstanceUID ?? "")") }
-    func cleanForFreeSpace() {}
+    /// The studies whose report was looked for by its own name.
+    var lookedFor: [DicomStudy] = []
+    func checkForExistingReport(forStudy study: DicomStudy?) {
+        let again = lookedFor.contains { $0 === study }
+        Record.add("\(again ? "former" : "existing") report? \(study?.studyInstanceUID ?? "")")
+    }
+    /// The cleanings an import makes, one before each batch.
+    var cleanings = 0
+    func cleanForFreeSpace() { cleanings += 1 }
     func checkForCorrectContextThread() {}
     func isLocal() -> Bool { true }
     func allowAutorouting(withPostNotifications post: Bool, rereadExistingItems: Bool) -> Bool { true }
-    func alertToApplyRoutingRules(_ rules: [Any]?, toImages images: [Any]?) { Record.add("route \(images?.count ?? 0)") }
+    /// The images the routing rules were offered.
+    var offered: [DicomImage] = []
+    func alertToApplyRoutingRules(_ rules: [Any]?, toImages images: [Any]?) {
+        Record.add("route \(images?.count ?? 0)")
+        offered += (images ?? []).compactMap { $0 as? DicomImage }
+    }
     static func extractReportSR(_ file: String?, contentDate: Date?, error: inout NSError?) -> String? {
         if (file ?? "").contains("bad") {
             error = NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "unreadable report"])
@@ -414,6 +540,26 @@ extension DicomDatabase {
 '''
 
 INDEXER_STANDINS = r'''
+// No database of these tests is shared.
+final class RemoteDicomDatabase: DicomDatabase {
+    final class NamedFilesAnswer {}
+    func refusalOfNamedFile(_ path: String?, _ answer: NamedFilesAnswer) -> String? { nil }
+}
+// File reading is outside this test. Its dictionaries are already complete.
+enum DICOMImportRecovery {
+    static let recordKey = "IsiXRecoveredPixelData"
+    final class Record {
+        let frames = 1
+        func indexAtomically(in database: DicomDatabase, _ index: () -> Bool) -> Bool {
+            fatalError("unexpected repair in a prepared dictionary")
+        }
+        func indexedFrame(existing: String?) { fatalError("unexpected recovered frame") }
+    }
+}
+extension DicomImage {
+    func completePath() -> String? { path() }
+}
+
 // What the indexer is given.
 final class ProcessGraph: Sendable {
     static let process = ProcessGraph()
@@ -422,6 +568,7 @@ final class ProcessGraph: Sendable {
 struct ImportFeedback {
     init(processGraph: ProcessGraph) {}
     func alertRejectedReports(_ count: Int) { Record.add("alert rejected \(count)") }
+    func alertOtherReport(keptAt copy: String, patient: String, studyDate: Date?) { Record.add("alert other report \(copy)") }
     func notifyImport(imagesAdded: String?, newStudy: String?) {
         Record.add("notify \(imagesAdded?.replacingOccurrences(of: "\r", with: " ") ?? "-") | \(newStudy?.replacingOccurrences(of: "\r", with: " ") ?? "-")")
     }
@@ -431,7 +578,43 @@ struct ImportDisposal {
     func removeUnreadableDescribedFile(_ newFile: String?, dataDirPath: String?, errorsDirPath: String?, deleteFileListener: Bool) {
         Record.add("unreadable \((newFile as NSString?)?.lastPathComponent ?? "-")")
     }
+    func keepOtherContent(_ file: String, dataDirPath: String?, rebuilding: Bool) { Record.add("refused \((file as NSString).lastPathComponent)") }
 }
+// The report file with the name of a study, looked for as the import compared did.
+struct DatabaseReportConsistency {
+    let database: DicomDatabase
+    func attachExistingReport(to study: DicomStudy?, formerNames: Bool) {
+        precondition(!formerNames, "a former report name was looked for before the batch was in")
+        database.checkForExistingReport(forStudy: study)
+        if let study { database.lookedFor.append(study) }
+    }
+    // These databases have no report file.
+    func formerReport(of study: DicomStudy?, withContentsOf archived: String) -> String? { nil }
+    // What becomes of the document an SR replaces is test-report-attachment-discovery.py's.
+    func reportArchives(of study: DicomStudy?) -> [String] { [] }
+    func retireReport(_ stored: String?, archivedIn archives: [String], telling: @escaping (String) -> Void) {}
+    func keepReceived(_ received: String?, archivedIn archives: [String], telling: @escaping (String) -> Void) -> Bool { true }
+    func hasEditedReport(_ study: DicomStudy, archivedIn archives: [String]) -> Bool { false }
+    func archiveEdited(_ studies: [DicomStudy]) {}
+}
+// What an annotations SR earlier than the study's own adds is test-shared-database-annotations-sr-replacement.py's:
+// here, that each import asks and that what was added is archived once the import is saved, by the study of each image.
+enum AnnotationsSRArrivals {
+    static var isWatched = false, asked = 0, archived: [String] = []
+    static func take(from added: DicomDatabaseImportBatch, in database: DicomDatabase) {
+        guard isWatched else { return }
+        asked += 1
+        added.unitedAnnotations = Array(Set(added.indexedImages.compactMap { $0.value(forKeyPath: "series.study") as? DicomStudy }))
+    }
+    static func archive(_ studies: [DicomStudy]) {
+        for study in studies {
+            precondition(!study.isInserted && !study.hasChanges, "annotations were archived before the import was saved")
+            archived.append(study.studyInstanceUID ?? "")
+        }
+    }
+}
+// None of these files is a volume in two files.
+enum HeaderImagePair { static func imagePath(forHeader path: String?) -> String? { nil } }
 // The key images of the key object selections, which the import compared did
 // not have and these files do not hold.
 enum KeyObjectSelectionIndexing {
@@ -450,6 +633,9 @@ extension DicomDatabase {
 DRIVER = r'''
 import CoreData
 import Foundation
+import IsiXContracts
+import IsiXDatabase
+import IsiXDICOMFile
 
 let folder = CommandLine.arguments[1]
 // The application always has an AE title; registered, nothing is written.
@@ -560,8 +746,9 @@ run("batch 1", [
     dictionary(["filePath": "/in/mf2.dcm", "studyID": "9.9", "patientUID": "P9", "seriesID": "9.9.2", "SOPUID": "mf2",
                 "numberOfFrames": NSNumber(value: 2), "imageID": NSNumber(value: 10), "seriesComments": "of the series",
                 "studyComments": "of the study", "stateText": NSNumber(value: 2)]),
+    // With the name the study has: the import before took it from the app's own SR, over that of the images.
     dictionary(["filePath": "/in/report.dcm", "studyID": "1.1", "patientUID": "DOE^JOHN-1970", "seriesID": "1.1.99", "SOPUID": "rep1",
-                "SOPClassUID": sr, "modality": "SR", "seriesDescription": "OsiriX Report SR", "patientName": "DOE^JOHN",
+                "SOPClassUID": sr, "modality": "SR", "seriesDescription": "OsiriX Report SR", "patientName": "SEED^1.1",
                 "imageID": NSNumber(value: 1)]),
     dictionary(["filePath": "/in/bad-report.dcm", "studyID": "6.6", "patientUID": "P6", "seriesID": "6.6.99", "SOPUID": "rep2",
                 "SOPClassUID": sr, "modality": "SR", "seriesDescription": "OsiriX Report SR", "imageID": NSNumber(value: 1)]),
@@ -629,16 +816,963 @@ context.performAndWait {
     emit("unsaved \(context.hasChanges)")
 }
 for line in Record.lines { emit("event " + line) }
-emit("files " + ((try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []).sorted().joined(separator: ","))
+// Without the marks of the comments copied from the files, which the import before did not make.
+emit("files " + ((try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []).filter { !$0.hasSuffix(".marks") }.sorted().joined(separator: ","))
 emit("modified \(database.timeOfLastModification > 0)")
 '''
 
 
-def build_and_run(label, pasted, extra, work):
+# These cases intentionally differ from the older implementation. Exercise
+# the checkout only, after the rows of the common comparison have been emitted.
+IMPORT_SAFETY = r'''
+for slow in [false, true] {
+    database.hasPotentiallySlowDataAccess = slow
+    let uid = slow ? "13.13" : "14.14"
+    func item(_ patient: String, _ series: Int) -> NSMutableDictionary {
+        let key = "\(uid).\(series)"
+        return dictionary(["filePath": "/in/\(key).dcm", "studyID": uid, "patientUID": patient,
+                           "seriesID": key, "SOPUID": key + ".1", "imageID": NSNumber(value: 1)])
+    }
+    run("two patients", [item("P1", 1), item("P2", 2)])
+    run("more series", [item("P2", 4), item("P1", 3)])
+    context.performAndWait {
+        let studies = (database.objects(forEntity: database.studyEntity()) as! [DicomStudy]).filter { $0.studyInstanceUID == uid }
+        precondition(studies.count == 2, "a repeated UID joined two patients")
+        for (patient, series) in [("P1", [1, 3]), ("P2", [2, 4])] {
+            let actual = studies.first { $0.patientUID == patient }?.series?.allObjects as? [DicomSeries]
+            precondition(actual?.compactMap(\.seriesInstanceUID).sorted() == series.map { "\(uid).\($0)" },
+                         "a series went to the other patient")
+        }
+    }
+}
+database.hasPotentiallySlowDataAccess = false
+let backup = folder + "-backup"
+try FileManager.default.createDirectory(atPath: backup, withIntermediateDirectories: true)
+let original = backup + "/external.dcm"
+let duplicate = backup + "/copy.dcm"
+for path in [original, duplicate] {
+    try Data([7]).write(to: URL(fileURLWithPath: path))
+    run("sibling", [dictionary(["filePath": path, "studyID": "15.15", "patientUID": "P15",
+                                "seriesID": "15.15.1", "SOPUID": "15.15.1.1", "imageID": NSNumber(value: 1)])])
+}
+context.performAndWait {
+    let images = try! context.fetch(NSFetchRequest<DicomImage>(entityName: "Image")).filter { $0.sopInstanceUID() == "15.15.1.1" }
+    precondition(images.count == 1 && images[0].path() == original, "the absolute external path was lost")
+    precondition((images[0].value(forKey: "inDatabaseFolder") as? NSNumber)?.boolValue == false)
+}
+// The comments taken from the files are marked as such, in the series, in the
+// study and in the field filled automatically, and those written here are not,
+// also when a file brings them back or the index is built again.
+func isFromFiles(_ uid: String, _ series: String?, _ comments: [String: String]) -> Bool {
+    var stored: [String: String] = [:]
+    context.performAndWait {
+        let row = try! context.fetch(NSFetchRequest<NSManagedObject>(entityName: series == nil ? "Study" : "Series"))
+            .first { $0.value(forKey: series == nil ? "studyInstanceUID" : "seriesInstanceUID") as? String == series ?? uid }!
+        for field in comments.keys { stored[field] = row.value(forKey: field) as? String ?? "" }
+    }
+    precondition(stored == comments, "the comments of \(series ?? uid): \(stored)")
+    return CommentsFromFiles(in: folder).include(comments, study: uid, series: series)
+}
+func commented(_ uid: String, _ image: Int, _ comments: [String: Any]) -> [Any] {
+    [dictionary(["filePath": "/in/\(uid)-\(image).dcm", "studyID": uid, "patientUID": "P" + uid, "seriesID": uid + ".1",
+                 "SOPUID": "\(uid)-\(image)", "imageID": NSNumber(value: image)].merging(comments) { $1 })]
+}
+precondition(isFromFiles("9.9", "9.9.2", ["comment": "of the series"]) && isFromFiles("9.9", nil, ["comment": "of the study"]), "the first batch")
+UserDefaults.standard.register(defaults: ["COMMENTSAUTOFILL": true, "commentFieldForAutoFill": "comment", "COMMENTSAUTOFILLSeriesLevel": true, "COMMENTSAUTOFILLStudyLevel": true])
+run("filled", commented("31.31", 1, ["commentsAutoFill": "protocol 3"]))
+UserDefaults.standard.register(defaults: ["COMMENTSAUTOFILL": false])
+precondition(isFromFiles("31.31", "31.31.1", ["comment": "protocol 3"]) && isFromFiles("31.31", nil, ["comment": "protocol 3"]), "filled automatically")
+run("own", commented("32.32", 1, [:]))
+context.performAndWait {
+    for entity in ["Study", "Series"] {
+        let row = try! context.fetch(NSFetchRequest<NSManagedObject>(entityName: entity)).first { ($0.value(forKey: entity == "Study" ? "studyInstanceUID" : "seriesInstanceUID") as? String ?? "").hasPrefix("32.32") }!
+        row.setValue("written here", forKey: "comment")
+    }
+    try! context.save()
+}
+run("own again", commented("32.32", 2, ["seriesComments": "written here", "studyComments": "written here"]))
+precondition(!isFromFiles("32.32", "32.32.1", ["comment": "written here"]) && !isFromFiles("32.32", nil, ["comment": "written here"]), "written here")
+context.performAndWait {
+    var indexer = DicomFileIndexer(database: database, processGraph: .process)
+    indexer.rebuilding = true
+    _ = indexer.addDescribedFiles(commented("33.33", 1, ["seriesComments": "saved in the file"]), postNotifications: false, rereadExistingItems: false,
+                                  generatedByOsiriX: false, importedFiles: false, returnArray: false)
+}
+precondition(!isFromFiles("33.33", "33.33.1", ["comment": "saved in the file"]), "a rebuild marks the comment of a file")
+
+for path in [original, duplicate] {
+    let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
+    precondition(bytes == Data([7]), "a duplicate from a sibling folder was discarded")
+}
+
+// A study copied into the database and imported again as links, one image of
+// one frame and one of three: the rows keep the files of the database.
+func relink(_ frames: Int, uid: String) {
+    let copy = "\(uid)-copy.dcm", link = backup + "/\(uid).dcm", other = backup + "/\(uid)-new.dcm"
+    try! Data([8]).write(to: URL(fileURLWithPath: link))
+    try! Data([9]).write(to: URL(fileURLWithPath: other))
+    func item(_ path: String, _ sop: String, _ height: Int) -> NSMutableDictionary {
+        dictionary(["filePath": path, "studyID": uid, "patientUID": "P" + uid, "seriesID": uid + ".1", "SOPUID": sop,
+                    "imageID": NSNumber(value: 1), "numberOfFrames": NSNumber(value: frames), "height": NSNumber(value: height)])
+    }
+    func rows(_ sop: String) -> [DicomImage] {
+        try! context.fetch(NSFetchRequest<DicomImage>(entityName: "Image")).filter { $0.sopInstanceUID() == sop }
+    }
+    func check(_ sop: String, path: String, local: Bool, height: Int, _ what: String) {
+        context.performAndWait {
+            let images = rows(sop)
+            precondition(images.count == frames, "\(what): \(images.count) rows for \(frames) frames")
+            for image in images {
+                precondition(image.path() == path, "\(what): the row names \(image.path() ?? "nil")")
+                precondition((image.value(forKey: "inDatabaseFolder") as? NSNumber)?.boolValue == local, "\(what): inDatabaseFolder")
+                precondition((image.value(forKey: "height") as? NSNumber)?.intValue == height, "\(what): the row describes another file")
+            }
+        }
+    }
+    func imported(_ files: [Any], reread: Bool = true) -> (returned: Int, retired: [String]) {
+        let before = Record.lines.count
+        run("relink", files, reread: reread, imported: true)
+        let lines = Record.lines[before...]
+        return (Int(lines.last!.split(separator: " ").last!)!, lines.filter { $0.hasPrefix("retire ") })
+    }
+
+    _ = imported([item(file(copy), "old", 64)])
+    check("old", path: copy, local: true, height: 64, "copied")
+
+    // The links, with an image the database does not have yet.
+    var result = imported([item(link, "old", 128), item(other, "new", 128)])
+    precondition(result.retired.isEmpty, "a link retired the file of the database: \(result.retired)")
+    precondition(result.returned == 2 * frames, "the import answered \(result.returned) images")
+    check("old", path: copy, local: true, height: 64, "linked over the copy")
+    check("new", path: other, local: false, height: 128, "a new image linked")
+    precondition(FileManager.default.fileExists(atPath: folder + "/" + copy) && FileManager.default.fileExists(atPath: link))
+
+    // The preference that takes the file that arrives does not change it.
+    UserDefaults.standard.register(defaults: ["REPLACE_WITH_NEW_INCOMING_FILE": true])
+    result = imported([item(link, "old", 128)], reread: false)
+    UserDefaults.standard.register(defaults: ["REPLACE_WITH_NEW_INCOMING_FILE": false])
+    precondition(result.retired.isEmpty && result.returned == frames, "the preference let a link replace the copy")
+    check("old", path: copy, local: true, height: 64, "linked with the preference to replace")
+
+    // Copied again: the new copy takes the place of the old one.
+    let second = "\(uid)-second.dcm"
+    result = imported([item(file(second), "old", 256)])
+    precondition(result.retired == Array(repeating: "retire \(copy) for \(second)", count: frames), "copied again: \(result.retired)")
+    check("old", path: second, local: true, height: 256, "copied again")
+
+    // The file of the database is gone: the link is taken.
+    try! FileManager.default.removeItem(atPath: folder + "/" + second)
+    result = imported([item(link, "old", 128)])
+    precondition(result.retired.isEmpty)
+    check("old", path: link, local: false, height: 128, "linked with the copy gone")
+}
+relink(1, uid: "16.16")
+context.performAndWait {
+    for image in try! context.fetch(NSFetchRequest<DicomImage>(entityName: "Image")) where ["old", "new"].contains(image.sopInstanceUID()) {
+        context.delete(image)
+    }
+    try! context.save()
+}
+relink(3, uid: "17.17")
+
+// A study imported as links, then copied into the database by the user (read
+// again) or received from a node (not): its rows open the copies, and what was
+// made of the images here stays. The linked files are left alone. The same exam
+// brought once more leaves no second copy.
+for frames in [1, 3] {
+    for reread in [false, true] {
+        let uid = "71.\(frames)\(reread ? 1 : 0)", link = backup + "/\(uid).dcm"
+        try! Data([8]).write(to: URL(fileURLWithPath: link))
+        func item(_ path: String) -> NSMutableDictionary {
+            dictionary(["filePath": path, "studyID": uid, "patientUID": "P" + uid, "seriesID": uid + ".1", "SOPUID": uid + ".1.1",
+                        "imageID": NSNumber(value: 1), "numberOfFrames": NSNumber(value: frames), "seriesComments": "of the file",
+                        "imageCommentPerFrame": Array(repeating: "of the frame", count: frames)])
+        }
+        func rows() -> [DicomImage] {
+            try! context.fetch(NSFetchRequest<DicomImage>(entityName: "Image")).filter { $0.sopInstanceUID() == uid + ".1.1" }
+        }
+        run("linked", [item(link)], reread: true, imported: true)
+        context.performAndWait {
+            precondition(rows().count == frames && rows().allSatisfy { $0.path() == link })
+            for image in rows() {
+                image.setValue(NSNumber(value: true), forKey: "storedIsKeyImage")
+                image.setValue("written here", forKey: "comment")
+            }
+            let series = rows()[0].value(forKey: "series") as! DicomSeries
+            series.setValue("written here", forKey: "comment")
+            series.setValue(NSNumber(value: 350), forKey: "windowWidth")
+            series.setValue(NSNumber(value: 40), forKey: "windowLevel")
+            series.setValue(NSNumber(value: true), forKey: "mountedVolume")
+            try! context.save()
+        }
+        func check(_ copy: String, _ what: String) {
+            context.performAndWait {
+                precondition(rows().count == frames, "\(what): \(rows().count) rows for \(frames) frames")
+                for image in rows() {
+                    precondition(image.path() == copy && (image.value(forKey: "inDatabaseFolder") as? NSNumber)?.boolValue == true, "\(what): the row opens \(image.path() ?? "nil")")
+                }
+            }
+            precondition(FileManager.default.fileExists(atPath: folder + "/" + copy), "\(what): the only copy was deleted")
+            precondition((try? Data(contentsOf: URL(fileURLWithPath: link))) == Data([8]), "\(what): the linked file was touched")
+        }
+        let copy = "\(uid)-copy.dcm", before = Record.lines.count
+        run("copied", [item(file(copy))], reread: reread, imported: reread)
+        check(copy, "copied")
+        precondition(!Record.lines[before...].contains { $0.hasPrefix("retire") }, "the linked file was retired")
+        context.performAndWait {
+            let series = rows()[0].value(forKey: "series") as! DicomSeries
+            precondition(rows().allSatisfy { ($0.value(forKey: "storedIsKeyImage") as? NSNumber)?.boolValue == true && $0.value(forKey: "comment") as? String == "written here" })
+            precondition(series.value(forKey: "comment") as? String == "written here", "the comment of the series went")
+            precondition((series.value(forKey: "windowWidth") as? NSNumber)?.intValue == 350 && (series.value(forKey: "windowLevel") as? NSNumber)?.intValue == 40, "the window went")
+            precondition((series.value(forKey: "mountedVolume") as? NSNumber)?.boolValue == false)
+        }
+        let second = "\(uid)-second.dcm"
+        run("copied", [item(file(second))])
+        check(copy, "brought again")
+        precondition(!FileManager.default.fileExists(atPath: folder + "/" + second), "a second copy stayed")
+    }
+}
+
+// A photo, or a report of two pages, under the identifiers of another one: the
+// row keeps its file, and the one that came is kept aside and told. A second
+// copy of the same file is still discarded, or takes the place of the first.
+func named(_ name: String, _ content: String, frames: Int = 1, in place: String = folder) -> NSMutableDictionary {
+    let path = place + "/" + name
+    FileManager.default.createFile(atPath: path, contents: Data(content.utf8))
+    return dictionary(["filePath": path, "fileType": "IMAGE", "modality": "jpg", "studyID": "18.0", "patientUID": "1.jpg", "patientName": "1.jpg",
+                       "seriesID": "18.0", "SOPUID": "18.0.\(frames)", "imageID": NSNumber(value: 1), "numberOfFrames": NSNumber(value: frames)])
+}
+for frames in [1, 2] {
+    func stored() -> Set<String> {
+        var paths = Set<String>()
+        context.performAndWait {
+            let rows = try! context.fetch(NSFetchRequest<DicomImage>(entityName: "Image")).filter { $0.sopInstanceUID() == "18.0.\(frames)" }
+            precondition(rows.count == frames, "\(rows.count) rows for \(frames) frames")
+            paths = Set(rows.compactMap { $0.path() })
+        }
+        return paths
+    }
+    let first = "18-\(frames)-first.jpg"
+    run("photo", [named(first, "patient A", frames: frames)])
+    for reread in [false, true] {
+        for place in [folder, backup] {
+            let other = "18-\(frames)-\(reread)-other.jpg", before = Record.lines.count
+            run("photo", [named(other, "patient B", frames: frames, in: place)], reread: reread, imported: true)
+            let told = Record.lines[before...]
+            precondition(stored() == [first], "another photo took the row: \(stored())")
+            precondition(FileManager.default.fileExists(atPath: place + "/" + other) && FileManager.default.fileExists(atPath: folder + "/" + first), "a photo was deleted")
+            precondition(told.filter { $0 == "refused \(other)" }.count == 1 && !told.contains { $0.hasPrefix("retire") }, "\(told)")
+        }
+    }
+    let copy = "18-\(frames)-copy.jpg"
+    run("photo", [named(copy, "patient A", frames: frames)])
+    precondition(stored() == [first] && !FileManager.default.fileExists(atPath: folder + "/" + copy), "a second copy was not discarded")
+    run("photo", [named(copy, "patient A", frames: frames)], reread: true)
+    precondition(stored() == [copy], "a second copy did not take the place of the first: \(stored())")
+}
+
+// Files known by a short number alone have an empty study identifier. They are
+// not one study, whether they come together or not; one read again is itself.
+func numbered(_ number: Int, patient: String) -> NSMutableDictionary {
+    dictionary(["filePath": file("\(number).png"), "fileType": "IMAGE", "modality": "png", "studyID": "", "patientUID": patient, "patientName": patient,
+                "seriesID": "", "SOPUID": "\(number)", "imageID": NSNumber(value: number)])
+}
+func studiesOfNumbers() -> [Set<String>] {
+    var found: [Set<String>] = []
+    context.performAndWait {
+        for study in try! context.fetch(NSFetchRequest<DicomStudy>(entityName: "Study")) where study.studyInstanceUID == "" {
+            let images = (study.series?.allObjects as! [DicomSeries]).flatMap { ($0.images ?? []).compactMap { ($0 as? DicomImage)?.sopInstanceUID() } }
+            found.append(Set(images))
+        }
+    }
+    return found.sorted { $0.min() ?? "" < $1.min() ?? "" }
+}
+run("numbers", [numbered(2173, patient: "A"), numbered(2174, patient: "B"), numbered(2175, patient: "B")])
+precondition(studiesOfNumbers() == [["2173"], ["2174"], ["2175"]], "\(studiesOfNumbers())")
+run("numbers", [numbered(2176, patient: "C")])
+for reread in [false, true] { run("numbers", [numbered(2174, patient: "B"), numbered(2176, patient: "C"), numbered(2173, patient: "A")], reread: reread) }
+precondition(studiesOfNumbers() == [["2173"], ["2174"], ["2175"], ["2176"]], "\(studiesOfNumbers())")
+
+// A study copied into the database and edited here, its original folder linked
+// afterwards with an image the database does not have: what the list says stays
+// that of the copies, which are the files that open. `reread` is what the user's
+// import asks for; the others do not.
+let studyFields = ["studyName", "accessionNumber", "referringPhysician", "performingPhysician", "institutionName", "name", "id", "date"]
+let seriesFields = ["name", "seriesDescription", "id", "date"]
+func described(_ path: String, _ sop: String, _ uid: String, _ says: String, _ date: Date, series: String = "1", _ more: [String: Any] = [:]) -> NSMutableDictionary {
+    var values: [String: Any] = ["filePath": path, "studyID": uid, "patientUID": "P" + uid, "seriesID": uid + "." + series, "SOPUID": sop,
+        "imageID": NSNumber(value: 1), "studyDescription": says, "accessionNumber": says, "referringPhysiciansName": says,
+        "performingPhysiciansName": says, "institutionName": says, "patientName": says, "studyNumber": says, "seriesDescription": says,
+        "protocolName": says, "seriesNumber": NSNumber(value: says.count), "studyDate": date]
+    for (key, value) in more { values[key] = value }
+    return dictionary(values)
+}
+func fields(_ entity: String, _ uid: String, _ keys: [String]) -> [String] {
+    var found: [String] = []
+    context.performAndWait {
+        let rows = try! context.fetch(NSFetchRequest<NSManagedObject>(entityName: entity))
+            .filter { $0.value(forKey: entity == "Study" ? "studyInstanceUID" : "seriesInstanceUID") as? String == uid }
+        precondition(rows.count == 1, "\(rows.count) rows of \(uid)")
+        found = keys.map { text(rows[0].value(forKey: $0)) }
+    }
+    return found
+}
+func paths(_ uid: String) -> [String] {
+    var found: [String] = []
+    context.performAndWait {
+        found = try! context.fetch(NSFetchRequest<DicomImage>(entityName: "Image"))
+            .filter { (($0.value(forKey: "series") as? NSManagedObject)?.value(forKey: "study") as? DicomStudy)?.studyInstanceUID == uid }.compactMap { $0.path() }.sorted()
+    }
+    return found
+}
+for (uid, reread) in [("21.21", true), ("22.22", false)] {
+    let originals = ["a", "b", "c", "d"].map { backup + "/\(uid)-\($0).dcm" }
+    for path in originals { try! Data([8]).write(to: URL(fileURLWithPath: path)) }
+    let copies = ["a", "b"].map { "\(uid)-copy-\($0).dcm" }
+    run("copied", [described(file(copies[0]), "\(uid).a", uid, "edited", day("2024-02-02")),
+                   described(file(copies[1]), "\(uid).b", uid, "edited", day("2024-02-02"))], reread: true, imported: true)
+    let study = fields("Study", uid, studyFields), series = fields("Series", uid + ".1", seriesFields)
+    precondition(study == Array(repeating: "edited", count: 7) + ["2024-02-02T12:00:00Z"], "copied: \(study)")
+
+    // The original folder: the two images copied, a new one of the same series,
+    // a new series. The new one comes first in one order and last in the other.
+    let folder = [described(originals[0], "\(uid).a", uid, "original", day("2023-01-01")), described(originals[1], "\(uid).b", uid, "original", day("2023-01-01")),
+                  described(originals[2], "\(uid).c", uid, "original", day("2023-01-01")), described(originals[3], "\(uid).d", uid, "original", day("2023-01-01"), series: "2")]
+    for order in [folder, folder.reversed()] {
+        run("linked", order.map { $0.mutableCopy() }, reread: reread, imported: true)
+        precondition(fields("Study", uid, studyFields) == study, "linked over the edited copies, the study says \(fields("Study", uid, studyFields))")
+        precondition(fields("Series", uid + ".1", seriesFields) == series, "linked over the edited copies, the series says \(fields("Series", uid + ".1", seriesFields))")
+        precondition(fields("Series", uid + ".2", ["name"]) == ["original"], "the series only linked says what its file says")
+        precondition(paths(uid) == (copies + originals[2...]).sorted(), "the images linked over the copies: \(paths(uid))")
+    }
+
+    // The copies are gone: the links take their place, and the study what they say.
+    if reread {
+        for copy in copies { try! FileManager.default.removeItem(atPath: database.folder + "/" + copy) }
+        run("linked", folder.map { $0.mutableCopy() }, reread: true, imported: true)
+        precondition(paths(uid) == originals.sorted(), "the copies gone: \(paths(uid))")
+        precondition(fields("Study", uid, studyFields) == Array(repeating: "original", count: 7) + ["2023-01-01T12:00:00Z"], "the copies gone: \(fields("Study", uid, studyFields))")
+    }
+}
+
+// Secondary captures with a structured report, linked over their copies: the
+// study keeps the modality its series make, not that of the file read last.
+let captures: [(String, String, String)] = [("capture", "SC", ct), ("document", "SR", sr)]
+func captured(_ path: (String) -> String) -> [Any] {
+    captures.map { dictionary(["filePath": path($0.0), "studyID": "18.18", "patientUID": "P18", "seriesID": "18." + $0.0, "SOPUID": $0.0,
+                               "modality": $0.1, "SOPClassUID": $0.2, "seriesDescription": $0.0]) }
+}
+func capturedModality() -> String? {
+    var modality: String?
+    context.performAndWait {
+        modality = try! context.fetch(NSFetchRequest<DicomStudy>(entityName: "Study")).first { $0.studyInstanceUID == "18.18" }?.modality
+    }
+    return modality
+}
+run("captures", captured { file("18-\($0).dcm") }, imported: true)
+for (name, _, _) in captures { try! Data([8]).write(to: URL(fileURLWithPath: backup + "/18-\(name).dcm")) }
+run("captures", captured { file("18-\($0).dcm") }, reread: true, imported: true)
+let ofSeries = capturedModality()
+run("captures", captured { backup + "/18-\($0).dcm" }, reread: true, imported: true)
+precondition(capturedModality() == ofSeries, "linked over the copies: the study went from \(ofSeries ?? "nil") to \(capturedModality() ?? "nil")")
+
+// A ROI report counts its ROIs. One that could not be read has no number, and
+// still says which image its ROIs are of, also when it takes the place of one counted.
+func indexedReport(_ number: Int?) -> (scale: Float?, comment: String?) {
+    let item = dictionary(["filePath": "/in/roi-count.dcm", "studyID": "20.20", "patientUID": "P20", "seriesID": "20.20.1", "SOPUID": "roi-count",
+                           "SOPClassUID": sr, "modality": "SR", "seriesDescription": "OsiriX ROI SR", "referencedSOPInstanceUID": "20.20.2-0"])
+    if let number { item["numberOfROIs"] = NSNumber(value: number) }
+    run("roi count", [item], reread: true)
+    var row: (Float?, String?) = (nil, nil)
+    context.performAndWait {
+        let image = try! context.fetch(NSFetchRequest<DicomImage>(entityName: "Image")).first { $0.sopInstanceUID() == "roi-count" }
+        row = ((image?.value(forKey: "scale") as? NSNumber)?.floatValue, image?.value(forKey: "comment") as? String)
+    }
+    return row
+}
+for number in [nil, 3, nil, 0] as [Int?] {
+    let row = indexedReport(number)
+    precondition(row.scale == number.map(Float.init) && row.comment == "20.20.2-0", "a ROI report of \(String(describing: number)) ROIs: \(row)")
+}
+
+// A mask made here is marked, and the cleanup keeps its study for it. The mark
+// stays when the file is read or received again. A rebuild finds an empty index:
+// there the file says who wrote it, which an import does not ask.
+func indexedMask(_ sop: String, _ preset: IngestPreset, madeHere: Bool, frames: Int = 1) -> [Bool] {
+    let item = dictionary(["filePath": "/in/\(sop).dcm", "studyID": "24.24", "patientUID": "P24", "seriesID": "24.24." + sop, "SOPUID": sop,
+                           "SOPClassUID": "1.2.840.10008.5.1.4.1.1.66.4", "modality": "SEG", "seriesDescription": "Mask", "numberOfFrames": NSNumber(value: frames)])
+    if madeHere { item[DICOMImportRules.madeHereKey] = true }
+    var marks: [Bool] = []
+    context.performAndWait {
+        var indexer = DicomFileIndexer(database: database, processGraph: .process)
+        indexer.rebuilding = preset == .rebuild
+        _ = indexer.addDescribedFiles([item], postNotifications: false, rereadExistingItems: preset.options.rereadExistingItems,
+                                      generatedByOsiriX: preset.options.generatedByOsiriX, importedFiles: preset.options.importedFiles, returnArray: true)
+        marks = try! context.fetch(NSFetchRequest<DicomImage>(entityName: "Image")).filter { $0.sopInstanceUID() == sop }
+            .map { ($0.value(forKey: "generatedByOsiriX") as? Bool) ?? false }
+    }
+    return marks
+}
+precondition(indexedMask("saved", .generated, madeHere: true) == [true], "a mask saved here is not marked")
+for again in [IngestPreset.modify, .dragAndDropDICOM, .sharedDatabaseReceived, .generated] {
+    precondition(indexedMask("saved", again, madeHere: true) == [true], "a mask made here lost its mark by \(again.name)")
+}
+precondition(indexedMask("frames", .generated, madeHere: true, frames: 3) == [true, true, true]
+             && indexedMask("frames", .dragAndDropDICOM, madeHere: true, frames: 3) == [true, true, true], "the frames of a mask made here lost their marks")
+precondition(indexedMask("rebuilt", .rebuild, madeHere: true) == [true], "a rebuild took a mask made here for one that came with the exam")
+precondition(indexedMask("exam-rebuilt", .rebuild, madeHere: false) == [false], "a rebuild took a mask of the exam for one made here")
+for arrival in [IngestPreset.incoming, .dragAndDropDICOM, .modify] {
+    precondition(indexedMask("exam", arrival, madeHere: true) == [false], "a mask that came with the exam was marked by \(arrival.name)")
+}
+
+// The app's own SRs kept their SOP Instance UID when they were written again, and
+// the windows still do, so a study that comes back can bring a version older than
+// the stored one. A report and ROIs of another content are another instance.
+var ownStudies = 0
+/// Files the versions of one SR, one import each, in a study of its own beside a
+/// secondary capture. Each version is its file's fields and the way into the
+/// database it comes by. Answers the name of the file the row opens, that of the
+/// report, what was retired, and the images the last answered. The SR ends in
+/// `rows` rows, the first of them the one that was there first.
+func arrive(_ kind: String, _ versions: [(String, by: IngestPreset)], rebuilding: Bool = false, rows expected: Int = 1)
+    -> (opens: String?, report: String?, retired: [String], returned: Int) {
+    ownStudies += 1
+    let uid = "19.\(ownStudies)"
+    let before = Record.lines.count
+    var returned = -1
+    func studied() -> DicomStudy? { try! context.fetch(NSFetchRequest<DicomStudy>(entityName: "Study")).first { $0.studyInstanceUID == uid } }
+    run("own SR", [dictionary(["filePath": file("\(uid)-image.dcm"), "studyID": uid, "patientUID": "P19", "seriesID": uid + ".1",
+                               "SOPUID": uid + ".1.1", "modality": "SC", "seriesDescription": "CAPTURE"])])
+    var modality: String?
+    for (index, version) in versions.enumerated() {
+        let path = file("\(uid)-v\(index).dcm")
+        let contents = version.0.replacingOccurrences(of: "@", with: uid), said = contents.components(separatedBy: "|")
+        try! Data(contents.utf8).write(to: URL(fileURLWithPath: path))
+        let item = dictionary(["filePath": path, "studyID": uid, "patientUID": "P19", "seriesID": uid + ".2", "SOPUID": said.count == 7 ? said[5] : uid + ".2.1",
+                               "SOPClassUID": sr, "modality": "SR", "seriesDescription": kind, "referencedSOPInstanceUID": uid + ".1.1-0"])
+        context.performAndWait {
+            var indexer = DicomFileIndexer(database: database, processGraph: .process)
+            indexer.rebuilding = rebuilding
+            returned = indexer.addDescribedFiles([item], postNotifications: true, rereadExistingItems: index % 2 == 0,
+                                                 generatedByOsiriX: version.by.options.generatedByOsiriX,
+                                                 importedFiles: version.by.options.importedFiles, returnArray: true)?.count ?? -1
+            if index == 0 { modality = studied()?.modality }
+            precondition(studied()?.modality == modality, "\(kind): the study went from \(modality ?? "nil") to \(studied()?.modality ?? "nil")")
+        }
+    }
+    var answer: (String?, String?) = (nil, nil)
+    context.performAndWait {
+        let rows = try! context.fetch(NSFetchRequest<DicomImage>(entityName: "Image")).filter {
+            $0.value(forKeyPath: "series.study.studyInstanceUID") as? String == uid && $0.value(forKeyPath: "series.name") as? String == kind
+        }
+        precondition(rows.count == expected, "\(kind): \(rows.count) rows for one SR")
+        for row in rows {
+            let said = (try! String(contentsOfFile: folder + "/" + (row.path() ?? ""), encoding: .utf8)).components(separatedBy: "|")
+            precondition(said.count != 7 || row.sopInstanceUID() == said[5], "\(kind): the row of \(said) says it is \(row.sopInstanceUID() ?? "nothing")")
+        }
+        answer = (rows[0].path(), (studied()?.reportURL as NSString?)?.lastPathComponent)
+    }
+    func short(_ text: String?) -> String? { text?.replacingOccurrences(of: uid + "-", with: "").replacingOccurrences(of: ".dcm", with: "") }
+    return (short(answer.0), short(answer.1), Record.lines[before...].filter { $0.hasPrefix("retire ") }.map { short($0)! }, returned)
+}
+func received(_ version: String) -> (String, by: IngestPreset) { (version, .incoming) }
+for kind in ["OsiriX ROI SR", "OsiriX Report SR", "OsiriX WindowsState SR"] {
+    let isReport = kind == "OsiriX Report SR"
+    func report(_ name: String) -> String? { isReport ? name + ".extracted.rtf" : nil }
+    let older = "20260101|100000|20260101|100000|old", newer = "20260101|100000.5|20260101|100000.5|new"
+
+    var result = arrive(kind, [received(older), received(newer)])
+    precondition(result == ("v1", report("v1"), ["retire v0 for v1"], 1), "\(kind), the older first: \(result)")
+    result = arrive(kind, [received(newer), received(older)])
+    precondition(result == ("v0", report("v0"), ["retire v1 for v0"], 0), "\(kind), the newer first: \(result)")
+    result = arrive(kind, [received(older), received(newer), received(older)])
+    precondition(result == ("v1", report("v1"), ["retire v0 for v1", "retire v2 for v1"], 0), "\(kind), the older again: \(result)")
+
+    // The edit of a client of the shared database, or what the app wrote itself,
+    // is taken whatever its clock says.
+    for edit in [IngestPreset.sharedDatabaseGenerated, .generated, .generatedQuiet, .localStudyDocument] {
+        result = arrive(kind, [received(newer), (older, by: edit)])
+        precondition(result == ("v1", report("v1"), ["retire v0 for v1"], 1), "\(kind), \(edit.name): \(result)")
+    }
+    // What the web portal or a plugin brings is imported: an old copy of the
+    // exam leaves the current version, and a newer one takes its place.
+    for brought in [IngestPreset.upload, .plugin] {
+        result = arrive(kind, [received(newer), (older, by: brought)])
+        precondition(result == ("v0", report("v0"), ["retire v1 for v0"], 0), "\(kind), an older one by \(brought.name): \(result)")
+        result = arrive(kind, [received(older), (newer, by: brought)])
+        precondition(result == ("v1", report("v1"), ["retire v0 for v1"], 1), "\(kind), a newer one by \(brought.name): \(result)")
+    }
+    // A rebuild reads the files as they are.
+    result = arrive(kind, [received(newer), received(older)], rebuilding: true)
+    precondition(result == ("v1", report("v1"), [], result.returned), "\(kind), rebuilding: \(result)")
+
+    // Versions of earlier apps, which all have the creation date of the first:
+    // the content date orders ROIs and windows, and nothing orders reports.
+    result = arrive(kind, [received("20250101|090000|20250303|100000|new"), received("20250101|090000|20250202|100000|old")])
+    precondition(result == (isReport ? ("v1", report("v1"), ["retire v0 for v1"], 1) : ("v0", nil, ["retire v1 for v0"], 0)), "\(kind), of earlier apps: \(result)")
+    // The same version again, and a file that cannot be read in place of the stored one.
+    result = arrive(kind, [received("20250101|090000|20250202|100000|same"), received("20250101|090000|20250202|100000|same")])
+    precondition(result == ("v1", report("v1"), ["retire v0 for v1"], 1), "\(kind), the same version: \(result)")
+    result = arrive(kind, [received("damaged"), received(older)])
+    precondition(result == ("v1", report("v1"), ["retire v0 for v1"], 1), "\(kind), over a damaged file: \(result)")
+}
+// Each version of a report or of ROIs is an instance of its own, and says which
+// ones it takes the place of: the study has one row of them, of the last version,
+// in whatever order they come, as from a node that has them all.
+var keptOver: [String: String] = [:]
+let keptObserver = NotificationCenter.default.addObserver(forName: Notification.Name("HorosOwnReportVersionKept"), object: nil, queue: nil) { note in
+    keptOver[note.userInfo!["uid"] as! String] = (note.userInfo!["version"] as! String)
+}
+for kind in ["OsiriX ROI SR", "OsiriX Report SR"] {
+    func report(_ name: String) -> String? { kind == "OsiriX Report SR" ? name + ".extracted.rtf" : nil }
+    func version(_ hour: String, _ instance: String, _ replaced: String) -> String { "20260101|\(hour)0000|20260101|\(hour)0000|\(instance)|@.\(instance)|\(replaced)" }
+    let first = version("10", "v1", ""), second = version("11", "v2", "@.v1"), third = version("12", "v3", "@.v1,@.v2"), fourth = version("13", "v4", "@.v1,@.v3")
+    let expected: [(String, [String], String, [String], Int)] = [
+        ("the second over the first", [first, second], "v1", ["retire v0 for v1"], 1),
+        ("the first over the second", [second, first], "v0", ["retire v1 for v0"], 0),
+        ("the first over the third", [third, first], "v0", ["retire v1 for v0"], 0),
+        ("the fourth over the second, which it does not name", [second, fourth], "v1", ["retire v0 for v1"], 1),
+        ("the second over the fourth", [fourth, second], "v0", ["retire v1 for v0"], 0),
+        ("all of them, and the first again", [first, second, third, first], "v2", ["retire v0 for v1", "retire v1 for v2", "retire v3 for v2"], 0),
+        ("the second, of a clock behind", [first, version("09", "v2", "@.v1")], "v1", ["retire v0 for v1"], 1),
+        ("the first after it", [version("09", "v2", "@.v1"), first], "v0", ["retire v1 for v0"], 0),
+        ("another second version, later", [second, version("12", "w2", "@.v1")], "v1", ["retire v0 for v1"], 1),
+        ("another second version, earlier", [version("12", "w2", "@.v1"), second], "v0", ["retire v1 for v0"], 0),
+    ]
+    for (what, versions, opens, retired, returned) in expected {
+        keptOver = [:]
+        let result = arrive(kind, versions.map(received))
+        precondition(result == (opens, report(opens), retired, returned), "\(kind), \(what): \(result)")
+        // The retrieves are told of each version that did not stay, and of the one that took its place.
+        let instances = versions.map { $0.replacingOccurrences(of: "@", with: "19.\(ownStudies)").components(separatedBy: "|")[5] }
+        let stays = instances[Int(opens.dropFirst())!]
+        for instance in instances {
+            var now = instance, steps = 0
+            while now != stays, let next = keptOver[now], steps < versions.count { (now, steps) = (next, steps + 1) }
+            precondition(now == stays, "\(kind), \(what): nobody is told that \(instance) gave its place to \(stays): \(keptOver)")
+        }
+    }
+    // The edit of a client is taken whatever its versions say, and a rebuild retires nothing.
+    var result = arrive(kind, [received(second), (first, by: .sharedDatabaseGenerated)])
+    precondition(result == ("v1", report("v1"), ["retire v0 for v1"], 1), "\(kind), edited by a client: \(result)")
+    result = arrive(kind, [received(second), received(first)], rebuilding: true)
+    precondition(result == ("v0", report("v0"), [], result.returned), "\(kind), rebuilding: \(result)")
+    // One that has nothing to do with it stays beside it.
+    result = arrive(kind, [received(second), received(version("12", "z1", ""))], rows: 2)
+    precondition(result.retired == [] && result.returned == 1, "\(kind), another report: \(result)")
+}
+// An older version, which is not imported, says nothing of the study either: what
+// was corrected here since stays, whether the SR is read before or after an image
+// of the exam. The image is read again and fills the study as if the SR had not come.
+for (number, kind) in ["OsiriX ROI SR", "OsiriX Report SR", "OsiriX WindowsState SR"].enumerated() {
+    let uid = "23.\(number)"
+    func image(_ name: String, _ says: String, _ date: String) -> NSMutableDictionary {
+        described(file("\(uid)-\(name).dcm"), uid + ".a", uid, says, day(date), ["modality": "CT"])
+    }
+    func report(_ name: String, _ version: String, _ says: String, _ date: String) -> NSMutableDictionary {
+        let path = file("\(uid)-\(name).dcm")
+        try! Data(version.utf8).write(to: URL(fileURLWithPath: path))
+        return described(path, uid + ".sr", uid, says, day(date), series: "sr", ["SOPClassUID": sr, "modality": "SR", "seriesDescription": kind])
+    }
+    let newer = "20260102|100000|20260102|100000|new", older = "20260101|100000|20260101|100000|old"
+    run("kept", [image("image", "corrected", "2024-02-02"), report("newer", newer, "corrected", "2024-02-02")], reread: true)
+    func study() -> [String] { fields("Study", uid, studyFields + ["modality"]) }
+    let kept = study()
+    precondition(kept == Array(repeating: "corrected", count: 7) + ["2024-02-02T12:00:00Z", "CT"], "\(kind): \(kept)")
+
+    run("older", [report("older", older, "former", "2023-01-01")], reread: true)
+    precondition(study() == kept, "\(kind), older: the study says \(study())")
+    run("older", [image("again", "corrected", "2024-02-02"), report("older2", older, "former", "2023-01-01")], reread: true)
+    precondition(study() == kept, "\(kind), older after an image: the study says \(study())")
+    run("older", [report("older3", older, "former", "2023-01-01"), image("last", "read again", "2024-02-02")], reread: true)
+    precondition(study() == Array(repeating: "read again", count: 7) + kept.suffix(2), "\(kind), older before an image: the study says \(study())")
+}
+// The report replaced without knowing which is newer left the data folder, where
+// no row would name it, for that of the recovered reports: retired as any other,
+// deleting the study and rebuilding cannot bring the study back with it.
+let recovered = database.baseDirPath + "/" + RecoveredReport.folderName
+func recoveredReports() -> [String] {
+    ((try? FileManager.default.contentsOfDirectory(atPath: recovered)) ?? []).compactMap { try? String(contentsOfFile: recovered + "/" + $0, encoding: .utf8) }.sorted()
+}
+precondition(recoveredReports() == ["20250101|090000|20250303|100000|new"], "recovered: \(recoveredReports())")
+// An import that is not saved leaves no copy.
+for discard in (context as! N2ManagedObjectContext).discarding { discard() }
+precondition(recoveredReports().isEmpty, "a discarded import left \(recoveredReports())")
+// Where no copy can be made, the file stays in the data folder.
+try FileManager.default.removeItem(atPath: recovered)
+FileManager.default.createFile(atPath: recovered, contents: nil)
+let undated = [received("20250101|090000|20250303|100000|one"), received("20250101|090000|20250202|100000|other")]
+let unkept = arrive("OsiriX Report SR", undated)
+precondition(unkept == ("v1", "v1.extracted.rtf", [], 1), "a report that could not be set aside: \(unkept)")
+// A document last modified years ago, attached after the stored report was written.
+let attached = arrive("OsiriX Report SR", [received("20260101|100000|20260101|100000|stored"), received("20260102|100000|20100101|100000|attached")])
+precondition(attached == ("v1", "v1.extracted.rtf", ["retire v0 for v1"], 1), "an old document attached later: \(attached)")
+
+// Before each batch the import cleans for space, and never while the index is
+// being rebuilt: until its end no study is in its albums or locked again.
+func batches(_ count: Int, rebuilding: Bool) -> Int {
+    let before = database.cleanings
+    context.performAndWait {
+        var indexer = DicomFileIndexer(database: database, processGraph: .process)
+        indexer.rebuilding = rebuilding
+        for batch in 0..<count {
+            _ = indexer.addDescribedFiles(commented(rebuilding ? "41.41" : "42.42", batch, [:]), postNotifications: false, rereadExistingItems: false,
+                                          generatedByOsiriX: false, importedFiles: false, returnArray: false)
+        }
+    }
+    return database.cleanings - before
+}
+AnnotationsSRArrivals.isWatched = true
+let rebuildCleanings = batches(3, rebuilding: true), askedByRebuild = AnnotationsSRArrivals.asked, importCleanings = batches(3, rebuilding: false)
+AnnotationsSRArrivals.isWatched = false
+precondition(askedByRebuild == 0, "a rebuild takes the annotations of the earlier SRs of a study")
+precondition(AnnotationsSRArrivals.asked == 3 && AnnotationsSRArrivals.archived == ["42.42", "42.42", "42.42"],
+             "an import of three batches took annotations \(AnnotationsSRArrivals.asked) times, and archived \(AnnotationsSRArrivals.archived)")
+precondition(rebuildCleanings == 0, "a rebuild of three batches cleaned for space \(rebuildCleanings) times")
+precondition(importCleanings == 3, "an import of three batches cleaned for space \(importCleanings) times")
+
+// A file that joins a study the database has, read for its fields: the study
+// keeps what the file does not say and takes what it says. The import before
+// wrote all of them, also the ones the file did not have.
+let joinedFields = ["accessionNumber", "referringPhysician", "performingPhysician", "institutionName", "patientSex", "id", "studyName", "patientID", "dateOfBirth"]
+func whole(_ uid: String, _ sop: String, _ more: [String: Any] = [:]) -> NSMutableDictionary {
+    var values: [String: Any] = ["filePath": file("\(sop).dcm"), "studyID": uid, "patientUID": "P" + uid, "patientName": "DOE", "seriesID": uid + ".1", "SOPUID": sop,
+        "seriesDescription": "AXIAL", "imageID": NSNumber(value: 1), "accessionNumber": "ACC", "referringPhysiciansName": "REFERRING", "performingPhysiciansName": "PERFORMING",
+        "institutionName": "CLINIC", "patientSex": "F", "studyNumber": "7", "studyDescription": "HEAD", "patientID": "ID", "patientBirthDate": day("1970-01-01")]
+    for (key, value) in more { values[key] = value }
+    return dictionary(values)
+}
+/// A capture of another program, with the values the reader gives for what a file does not have.
+func capture(_ uid: String, _ sop: String, _ more: [String: Any] = [:]) -> NSMutableDictionary {
+    var values: [String: Any] = ["filePath": file("\(sop).dcm"), "studyID": uid, "patientUID": "P" + uid, "patientName": "DOE", "seriesID": uid + ".sc", "SOPUID": sop,
+        "modality": "SC", "SOPClassUID": "1.2.840.10008.5.1.4.1.1.7", "seriesDescription": "CAPTURE", "imageID": NSNumber(value: 1), "studyNumber": "0", "studyDescription": "unnamed"]
+    for (key, value) in more { values[key] = value }
+    return dictionary(values)
+}
+let said = ["ACC", "REFERRING", "PERFORMING", "CLINIC", "F", "7", "HEAD", "ID", "1970-01-01T12:00:00Z"]
+for (number, imported) in [true, false].enumerated() {
+    let uid = "43.\(number)"
+    run("whole", [whole(uid, uid + ".a")], imported: imported)
+    precondition(fields("Study", uid, joinedFields) == said, "a new study says \(fields("Study", uid, joinedFields))")
+    run("joined", [capture(uid, uid + ".sc")], reread: true, imported: imported)
+    precondition(fields("Study", uid, joinedFields) == said, "a capture without the fields, imported \(imported): \(fields("Study", uid, joinedFields))")
+    run("joined", [capture(uid, uid + ".sc2", ["accessionNumber": "OTHER", "studyDescription": "NECK"])], reread: true, imported: imported)
+    let taken = ["OTHER"] + said[1...5] + ["NECK"] + said[7...]
+    precondition(fields("Study", uid, joinedFields) == taken, "a capture that says two fields: \(fields("Study", uid, joinedFields))")
+}
+// Written again here without the accession number, as Modify DICOM does, the file
+// empties the field. The same file brought a second time does not.
+run("whole", [whole("44.1", "44.1.a")])
+let emptied = whole("44.1", "44.1.a", ["filePath": file("44.1.a.dcm")])
+emptied.removeObject(forKey: "accessionNumber")
+run("brought again", [emptied.mutableCopy()], reread: true, imported: true)
+precondition(fields("Study", "44.1", joinedFields) == said, "a file dropped again emptied \(fields("Study", "44.1", joinedFields))")
+run("modified", [emptied], reread: IngestPreset.modify.options.rereadExistingItems, generated: IngestPreset.modify.options.generatedByOsiriX,
+    imported: IngestPreset.modify.options.importedFiles)
+precondition(fields("Study", "44.1", joinedFields) == ["nil"] + said[1...], "Modify DICOM: \(fields("Study", "44.1", joinedFields))")
+// Also when a report of another device is the first file written again, which never
+// had them all, and in a study of documents alone.
+func modify(_ files: [NSMutableDictionary]) {
+    run("modified", files, reread: IngestPreset.modify.options.rereadExistingItems, generated: IngestPreset.modify.options.generatedByOsiriX,
+        imported: IngestPreset.modify.options.importedFiles)
+}
+func dose() -> NSMutableDictionary { capture("44.2", "44.2.sr", ["modality": "SR", "SOPClassUID": sr, "seriesDescription": "DOSE"]) }
+run("whole", [whole("44.2", "44.2.a"), dose()])
+modify([dose()])
+precondition(fields("Study", "44.2", joinedFields) == said, "Modify DICOM of a report alone: \(fields("Study", "44.2", joinedFields))")
+let emptiedImage = whole("44.2", "44.2.a")
+emptiedImage.removeObject(forKey: "accessionNumber")
+modify([dose(), emptiedImage])
+precondition(fields("Study", "44.2", joinedFields) == ["nil"] + said[1...], "Modify DICOM, a report first: \(fields("Study", "44.2", joinedFields))")
+let document: [String: Any] = ["modality": "OT", "SOPClassUID": "1.2.840.10008.5.1.4.1.1.104.1"]
+run("whole", [whole("44.3", "44.3.a", document)])
+let emptiedDocument = whole("44.3", "44.3.a", document)
+emptiedDocument.removeObject(forKey: "accessionNumber")
+modify([emptiedDocument])
+precondition(fields("Study", "44.3", joinedFields) == ["nil"] + said[1...], "Modify DICOM of a document: \(fields("Study", "44.3", joinedFields))")
+
+// The app's own SRs beside images that were corrected since, read after a file of
+// another study, as a rebuild reads the folder: the study goes on saying what its
+// images do, and takes from the SR only what it does not say.
+for (number, kind) in ["OsiriX ROI SR", "OsiriX Annotations SR", "OsiriX Report SR", "OsiriX WindowsState SR"].enumerated() {
+    let uid = "46.\(number)", date = "2024-02-02"
+    func image(_ name: String, _ more: [String: Any] = [:]) -> NSMutableDictionary {
+        described(file("\(uid)-\(name).dcm"), "\(uid).\(name)", uid, "corrected", day(date), ["modality": "CT"].merging(more) { $1 })
+    }
+    func own(_ name: String, _ more: [String: Any] = [:]) -> NSMutableDictionary {
+        let path = file("\(uid)-\(name).dcm")
+        try! Data("20260101|100000|20260101|100000|\(name)".utf8).write(to: URL(fileURLWithPath: path))
+        return described(path, "\(uid).\(name)", uid, "former", day(date), series: "sr",
+                         ["SOPClassUID": sr, "modality": "SR", "seriesDescription": kind, "patientSex": "F"].merging(more) { $1 })
+    }
+    func other(_ name: String) -> NSMutableDictionary { described(file("47-\(uid)-\(name).dcm"), "47.\(uid).\(name)", "47.\(uid)", "another", day(date)) }
+    func study(_ uid: String) -> [String] { fields("Study", uid, studyFields + ["patientSex"]) }
+    let corrected = Array(repeating: "corrected", count: 7) + ["2024-02-02T12:00:00Z"]
+
+    run("images", [image("a")])
+    for reread in [false, true] {
+        run("own SR", [other("a\(reread)"), own("sr\(reread)"), image("b\(reread)")], reread: reread)
+        precondition(study(uid) == corrected + ["F"], "\(kind) with the former values, reread \(reread): the study says \(study(uid))")
+    }
+
+    // The SR came first, in a batch of its own or in that of the images.
+    for together in [false, true] {
+        let alone = "48.\(number).\(together)"
+        func of(_ item: NSMutableDictionary) -> NSMutableDictionary { item["studyID"] = alone; item["patientUID"] = "P" + alone; return item }
+        let report = of(own("first\(together)", ["seriesNumber": NSNumber(value: 9)])), images = [of(image("c\(together)")), of(image("d\(together)"))]
+        images[0].removeObject(forKey: "accessionNumber")
+        if !together {
+            run("own SR", [report])
+            precondition(study(alone) == Array(repeating: "former", count: 7) + ["2024-02-02T12:00:00Z", "F"], "\(kind) alone: the study says \(study(alone))")
+        }
+        run("images", (together ? [report] : []) + images)
+        var says = corrected
+        says[1] = "former"
+        precondition(study(alone) == says + ["F"], "\(kind) before the images, together \(together): the study says \(study(alone))")
+    }
+}
+
+// The dates of a study corrected in its files, which are then read again.
+for (number, (former, corrected)) in [("2016-01-10", "2026-01-10"), ("2026-01-10", "2016-01-10")].enumerated() {
+    let uid = "49.\(number)"
+    // The own SR is from before either date.
+    let path = file("\(uid)-sr.dcm")
+    try! Data("20260101|100000|20260101|100000|sr".utf8).write(to: URL(fileURLWithPath: path))
+    func images(_ series: ClosedRange<Int>, _ date: Date) -> [NSMutableDictionary] {
+        series.flatMap { series in (1...2).map { described(file("\(uid)-\(series)-\($0).dcm"), "\(uid).\(series).\($0)", uid, "dated", date, series: "\(series)") } }
+    }
+    func study() -> String { fields("Study", uid, ["date"])[0] }
+    let modify = IngestPreset.modify.options
+    func modified(_ files: [NSMutableDictionary]) {
+        run("modified", files, reread: modify.rereadExistingItems, generated: modify.generatedByOsiriX, imported: modify.importedFiles)
+    }
+    run("dated", images(1...2, day(former)) + [described(path, uid + ".sr", uid, "dated", day("2015-01-01"), series: "sr",
+                                                        ["SOPClassUID": sr, "modality": "SR", "seriesDescription": "OsiriX ROI SR"])])
+    // One series alone: the other still has the former date.
+    modified(images(1...1, day(corrected)))
+    precondition(study() == "2016-01-10T12:00:00Z", "one series from \(former) to \(corrected): the study is of \(study())")
+    modified(images(2...2, day(corrected)))
+    precondition(study() == corrected + "T12:00:00Z", "from \(former) to \(corrected): the study is of \(study())")
+    // Nothing says when it was: the study keeps what it had.
+    modified(images(1...2, undefinedDate))
+    precondition(study() == corrected + "T12:00:00Z", "without a date any more: the study is of \(study())")
+}
+
+// While a rebuild has the index out of its place, an import through a context of
+// it adds nothing and does not say it did: its rows are other studies' in the new one.
+let formerIndex = context.persistentStoreCoordinator!
+func imageCount() -> Int { context.performAndWait { try! context.count(for: NSFetchRequest<NSManagedObject>(entityName: "Image")) } }
+let (countBefore, cleaningsBefore) = (imageCount(), database.cleanings)
+database.databaseWriterGate.retire(formerIndex)
+context.performAndWait {
+    let indexer = DicomFileIndexer(database: database, processGraph: .process)
+    let refused = indexer.addDescribedFiles([whole("45.1", "45.1.a")], postNotifications: false, rereadExistingItems: false, generatedByOsiriX: false,
+                                            importedFiles: false, returnArray: true)
+    precondition(refused == nil, "an import into a retired index answered \(refused!.count) images")
+}
+precondition(imageCount() == countBefore && database.cleanings == cleaningsBefore, "an import into a retired index wrote or cleaned")
+database.databaseWriterGate.reinstate(formerIndex)
+run("reinstated", [whole("45.1", "45.1.a")])
+precondition(imageCount() == countBefore + 1, "the index back in its place takes no import")
+
+// A copy between two databases is indexed in batches while it lasts, or at once
+// when it is short: the routing rules are offered the same images, each once and
+// all of them marked as imported. The images of a batch are not answered.
+UserDefaults.standard.register(defaults: ["AUTOROUTINGACTIVATED": true])
+func offered(_ uid: String, _ batches: [(ClosedRange<Int>, IngestPreset)]) -> [String] {
+    context.performAndWait {
+        database.offered = []
+        for (images, preset) in batches {
+            let options = preset.options
+            var indexer = DicomFileIndexer(database: database, processGraph: .process)
+            indexer.sourceCopyBatch = preset == .sourceCopyBatch
+            indexer.appliesRoutingRules = options.appliesRoutingRules
+            let returned = indexer.addDescribedFiles(images.flatMap { commented(uid, $0, [:]) }, postNotifications: options.postNotifications,
+                                                     rereadExistingItems: options.rereadExistingItems, generatedByOsiriX: options.generatedByOsiriX,
+                                                     importedFiles: options.importedFiles, returnArray: options.returnArray)
+            precondition((returned?.count ?? 0) == (options.returnArray ? images.count : 0), "\(preset.name) returned \(returned?.count ?? -1) images")
+        }
+        return database.offered.map {
+            "\($0.sopInstanceUID()?.replacingOccurrences(of: uid, with: "") ?? "nil") imported \($0.value(forKey: "importedFile") ?? "nil")"
+        }
+    }
+}
+let inBatches = offered("51.1", [(1...3, .sourceCopyBatch), (4...5, .sourceCopyBatch), (6...7, .sourceCopy)]), atOnce = offered("51.2", [(1...7, .sourceCopy)])
+precondition(atOnce == (1...7).map { "-\($0) imported 1" }, "a copy indexed at once offers \(atOnce)")
+precondition(inBatches == atOnce, "a copy indexed in batches offers \(inBatches)")
+precondition(offered("51.3", [(1...2, .upload)]).isEmpty, "an upload to the web portal is routed")
+// Reading a disc offers nothing, whatever is then done with it, and answers all
+// of its images; the copy into the database offers each once.
+precondition(offered("51.4", [(1...3, .mediaDicomdir), (4...7, .mediaScan)]).isEmpty, "a disc is routed before it is copied")
+precondition(offered("51.5", [(1...7, .mediaCopyAnything)]) == atOnce, "a copied disc is not routed once")
+
+// The commands that organize an exam in the index alone, and then a rebuild that
+// keeps the index. Each study has two series of two images, a file of three
+// frames and the ROIs of an image, in files known by their number.
+let numberedFolder = folder + "/100000"
+try! FileManager.default.createDirectory(atPath: numberedFolder, withIntermediateDirectories: true)
+var lastNumber = 90000
+func numberedFile(_ uid: String, series: String, _ sop: String, _ more: [String: Any] = [:]) -> NSMutableDictionary {
+    lastNumber += 1
+    let path = numberedFolder + "/\(lastNumber).dcm"
+    try! Data(sop.utf8).write(to: URL(fileURLWithPath: path))
+    return dictionary(["filePath": path, "studyID": uid, "patientUID": "WRONG", "seriesID": uid + series, "SOPUID": uid + sop,
+                       "imageID": NSNumber(value: lastNumber)].merging(more) { $1 })
+}
+func exam(_ uid: String) -> [NSMutableDictionary] {
+    [numberedFile(uid, series: ".1", ".1.1"), numberedFile(uid, series: ".1", ".1.2"), numberedFile(uid, series: ".2", ".2.1"), numberedFile(uid, series: ".2", ".2.2"),
+     numberedFile(uid, series: ".1", ".1.3", ["numberOfFrames": NSNumber(value: 3)]),
+     numberedFile(uid, series: ".9", ".9.1", ["SOPClassUID": sr, "modality": "SR", "seriesDescription": "OsiriX ROI SR", "referencedSOPInstanceUID": uid + ".1.1-0"])]
+}
+func listed(_ uids: [String]) -> [String] {
+    try! context.fetch(NSFetchRequest<DicomImage>(entityName: "Image")).filter { image in uids.contains { image.sopInstanceUID()?.hasPrefix($0 + ".") == true } }.map {
+        "\($0.series?.study?.studyInstanceUID ?? "-") \($0.series?.study?.patientUID ?? "-") \($0.series?.seriesInstanceUID ?? "-") \($0.sopInstanceUID() ?? "-") \($0.frameID?.intValue ?? 0)"
+    }.sorted()
+}
+func seriesRow(_ uid: String, _ key: String) -> DicomSeries {
+    try! context.fetch(NSFetchRequest<DicomSeries>(entityName: "Series")).first { $0.study?.studyInstanceUID == uid && $0.seriesInstanceUID == uid + key }!
+}
+func organized(_ what: String, _ uids: [String], _ change: () -> Void) {
+    let files = uids.flatMap(exam)
+    run(what, files.map { $0.mutableCopy() })
+    context.performAndWait {
+        change()
+        try! context.save()
+        let before = listed(uids), studies = try! context.count(for: NSFetchRequest<DicomStudy>(entityName: "Study")), series = try! context.count(for: NSFetchRequest<DicomSeries>(entityName: "Series"))
+        precondition(before.count == uids.count * 8, "\(what): \(before.count) rows")
+        func rebuild(_ files: [Any]) {
+            var indexer = DicomFileIndexer(database: database, processGraph: .process)
+            indexer.rebuilding = true
+            let options = IngestPreset.rebuild.options
+            _ = indexer.addDescribedFiles(files, postNotifications: options.postNotifications, rereadExistingItems: options.rereadExistingItems,
+                                          generatedByOsiriX: options.generatedByOsiriX, importedFiles: options.importedFiles, returnArray: options.returnArray)
+        }
+        for order in [files, files.reversed()] {
+            rebuild(order.map { $0.mutableCopy() })
+            precondition(listed(uids) == before, "\(what), after a rebuild: \(Set(listed(uids)).subtracting(before)) came")
+            precondition(try! context.count(for: NSFetchRequest<DicomStudy>(entityName: "Study")) == studies && context.count(for: NSFetchRequest<DicomSeries>(entityName: "Series")) == series, "\(what): a study or a series came")
+        }
+        // Copied into the data folder without a row, beside the files that have one.
+        rebuild((files + [numberedFile(uids[0], series: ".7", ".7.1")]).map { $0.mutableCopy() })
+        precondition(listed(uids).count == before.count + 1 && listed(uids).contains { $0.hasSuffix("\(uids[0]).7 \(uids[0]).7.1 0") }, "\(what): a file without a row was not indexed")
+    }
+}
+organized("as imported", ["81.0"]) {}
+organized("merged series", ["81.1"]) { SeriesMerge.merge([seriesRow("81.1", ".1"), seriesRow("81.1", ".2")], into: seriesRow("81.1", ".2"), in: context) }
+organized("split in 4D", ["81.2"]) {
+    let images = (seriesRow("81.2", ".1").images ?? []).compactMap { $0 as? DicomImage }.sorted { ($0.sopInstanceUID() ?? "", $0.frameID?.intValue ?? 0) < ($1.sopInstanceUID() ?? "", $1.frameID?.intValue ?? 0) }
+    precondition(images.count == 5)
+    SeriesReparse.write(groups: [[images[0], images[2], images[4]], [images[1], images[3]]], seriesOf: images[0], in: context)
+}
+organized("merged studies", ["81.3", "81.4"]) {
+    let kept = seriesRow("81.3", ".1").study!, former = seriesRow("81.4", ".1").study!
+    for case let series as DicomSeries in former.series?.allObjects ?? [] { series.study = kept }
+    context.delete(former)
+}
+organized("another patient", ["81.5"]) { seriesRow("81.5", ".1").study!.patientUID = "RIGHT" }
+
+// With "Replace existing files with the newly received files", an exam corrected
+// at its node and sent again under the same UIDs corrects the list too, and not
+// only the files. What the files do not say, and what was made here, stays.
+// Without it nothing changes: the file that came is a second copy.
+let correctable = ["studyName", "accessionNumber", "referringPhysician", "performingPhysician", "institutionName", "id", "patientSex"]
+let madeHere = ["name", "comment", "stateText", "reportURL", "lockedStudy", "date"]
+for replaces in [true, false] {
+    let uid = replaces ? "82.1" : "82.2"
+    UserDefaults.standard.register(defaults: ["REPLACE_WITH_NEW_INCOMING_FILE": replaces])
+    func sent(_ says: [String], _ on: Date, copy: Int, _ more: [String: Any] = [:]) -> [String] {
+        let names = says.indices.map { "\(uid)-\($0)-\(copy).dcm" }
+        run("sent", says.indices.map { described(file(names[$0]), "\(uid).\($0)", uid, says[$0], on, more) })
+        return names
+    }
+    let first = sent(["first", "first"], day("2024-02-02"), copy: 1, ["patientSex": "F"])
+    context.performAndWait {
+        let study = try! context.fetch(NSFetchRequest<DicomStudy>(entityName: "Study")).first { $0.studyInstanceUID == uid }!
+        study.setValue("written here", forKey: "comment")
+        study.setValue(NSNumber(value: 3), forKey: "stateText")
+        study.setValue(NSNumber(value: true), forKey: "lockedStudy")
+        study.reportURL = "/reports/82.doc"
+        seriesRow(uid, ".1").setValue("written here", forKey: "comment")
+        let teaching = try! context.fetch(NSFetchRequest<NSManagedObject>(entityName: "Album")).first { $0.value(forKey: "name") as? String == "Teaching" }!
+        teaching.mutableSetValue(forKey: "studies").add(study)
+        try! context.save()
+    }
+    let kept = fields("Study", uid, madeHere), study = fields("Study", uid, correctable), series = fields("Series", uid + ".1", seriesFields)
+    func isInAlbum() -> Bool {
+        context.performAndWait {
+            try! context.fetch(NSFetchRequest<NSManagedObject>(entityName: "Album")).first { $0.value(forKey: "name") as? String == "Teaching" }!
+                .mutableSetValue(forKey: "studies").contains { ($0 as? DicomStudy)?.studyInstanceUID == uid }
+        }
+    }
+
+    // The first file of the exam says nothing, the second has it all corrected.
+    let second = sent(["", "corrected"], day("2024-03-03"), copy: 2, ["patientSex": "M"])
+    precondition(paths(uid) == (replaces ? second : first), "replaces \(replaces): \(paths(uid))")
+    let corrected = Array(repeating: "corrected", count: 6) + ["M"], correctedSeries = ["corrected", "corrected", "9", "2024-03-03T12:00:00Z"]
+    precondition(fields("Study", uid, correctable) == (replaces ? corrected : study), "replaces \(replaces), the study says \(fields("Study", uid, correctable))")
+    precondition(fields("Series", uid + ".1", seriesFields) == (replaces ? correctedSeries : series), "replaces \(replaces), the series says \(fields("Series", uid + ".1", seriesFields))")
+
+    // As the reader describes a file that has none of it.
+    _ = sent(["", ""], day("2024-03-03"), copy: 3, ["studyDescription": "unnamed", "seriesDescription": "unnamed", "studyNumber": "0", "seriesNumber": NSNumber(value: 0), "modality": "OT"])
+    precondition(fields("Study", uid, correctable) == (replaces ? corrected : study), "replaces \(replaces), an empty value erased \(fields("Study", uid, correctable))")
+    precondition(fields("Series", uid + ".1", seriesFields + ["modality"]) == (replaces ? correctedSeries : series) + ["CT"], "replaces \(replaces), an empty value erased \(fields("Series", uid + ".1", seriesFields))")
+    precondition(fields("Study", uid, madeHere) == kept && fields("Series", uid + ".1", ["comment"]) == ["written here"] && isInAlbum(), "what was made here changed: \(fields("Study", uid, madeHere))")
+}
+UserDefaults.standard.register(defaults: ["REPLACE_WITH_NEW_INCOMING_FILE": false])
+
+// Some frames of a multiframe file were deleted from the list, and the file comes
+// again: each row opens a file that is there. A second copy that gives no row
+// anything is still deleted, and one outside the data folder never.
+for (index, deleted) in [[0], [2, 3], [5], [0, 3, 5], []].enumerated() {
+    let uid = "83.\(index)", link = backup + "/\(uid)-link.dcm"
+    try! Data([8]).write(to: URL(fileURLWithPath: link))
+    func clip(_ path: String) -> [Any] {
+        [dictionary(["filePath": path, "studyID": uid, "patientUID": "P83", "seriesID": uid + ".1", "SOPUID": uid + ".1.1", "numberOfFrames": NSNumber(value: 6)])]
+    }
+    func rows() -> [DicomImage] {
+        try! context.fetch(NSFetchRequest<DicomImage>(entityName: "Image")).filter { $0.sopInstanceUID() == uid + ".1.1" }.sorted { ($0.frameID?.intValue ?? 0) < ($1.frameID?.intValue ?? 0) }
+    }
+    func check(_ what: String, _ opens: [String]) {
+        context.performAndWait {
+            precondition(rows().map { $0.frameID?.intValue } == Array(0..<6), "\(what), without \(deleted): the frames \(rows().map { $0.frameID?.intValue ?? 0 })")
+            precondition(rows().map { $0.path() } == opens, "\(what), without \(deleted): \(rows().map { $0.path() ?? "" })")
+            for path in opens {
+                precondition(FileManager.default.fileExists(atPath: path.hasPrefix("/") ? path : folder + "/" + path), "\(what), without \(deleted): \(path) is gone")
+            }
+        }
+    }
+    func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: folder + "/" + name) }
+    let copies = (1...4).map { "\(uid)-\($0).dcm" }
+    run("clip", clip(file(copies[0])))
+    context.performAndWait {
+        for image in rows() where deleted.contains(image.frameID?.intValue ?? 0) { context.delete(image) }
+        try! context.save()
+    }
+    let mended = (0..<6).map { copies[deleted.contains($0) ? 1 : 0] }
+    run("clip", clip(file(copies[1])))
+    check("again", mended)
+    precondition(exists(copies[1]) == !deleted.isEmpty, "without \(deleted): the second copy")
+    run("clip", clip(file(copies[2])))
+    check("a third time", mended)
+    precondition(!exists(copies[2]), "without \(deleted): a copy no row needs stayed")
+    run("clip", clip(link))
+    check("linked", mended)
+    precondition(FileManager.default.fileExists(atPath: link), "a linked file was deleted")
+
+    // As earlier versions left it: the rows made again name a copy that was deleted.
+    guard !deleted.isEmpty else { continue }
+    try! FileManager.default.removeItem(atPath: folder + "/" + copies[1])
+    run("clip", clip(file(copies[3])))
+    check("over missing files", mended.map { $0 == copies[1] ? copies[3] : $0 })
+}
+'''
+
+
+def build_and_run(label, pasted, extra, work, checks=''):
     work.mkdir(parents=True)
     (work / 'standins.swift').write_text(STANDINS + extra)
     (work / 'import.swift').write_text('import AppKit\nimport CoreData\nimport IsiXDatabase\nimport IsiXDICOMFile\nimport IsiXPreferences\n' + pasted)
-    (work / 'main.swift').write_text(DRIVER)
+    (work / 'main.swift').write_text(DRIVER + checks)
     modules = work.parent / 'modules'
     flags = []
     for name in ('IsiXDatabase', 'IsiXDICOMFile'):
@@ -675,11 +1809,19 @@ former = head.stdout if revision == 'HEAD' else history_reference.show(revision,
 directory = Path(tempfile.mkdtemp(prefix='horos-indexer-equivalence-'))
 try:
     before = build_and_run('the import of %s' % revision[:9], former_paste(former), FORMER_STANDINS, directory / 'before')
-    after = build_and_run('the indexer of the checkout', indexer_paste_of(current), INDEXER_STANDINS, directory / 'after')
+    after = build_and_run('the indexer of the checkout', indexer_paste_of(current),
+                          INDEXER_STANDINS + ''.join((root / 'Horos/Sources' / name).read_text(encoding='utf-8')
+                                                     for name in ('ImportRefusals.swift', 'DicomImage+DatabaseFile.swift', 'DicomFileIndexer+OwnReports.swift', 'DicomFileIndexer+KnownRows.swift')), directory / 'after', IMPORT_SAFETY)
 finally:
     shutil.rmtree(directory, ignore_errors=True)
 
 if before is not None and after is not None:
+    # Meant: once its files are in, a batch looks again for the reports of the
+    # studies it filled, by the names that do not say the study.
+    again = [line.split()[-1] for line in after if line.startswith('event former report?')]
+    if not again or again != [line.split()[-1] for line in after if line.startswith('event existing report?')]:
+        failures.append('the former report names were not looked for once for each study filled: %r' % again)
+    after = [line for line in after if not line.startswith('event former report?')]
     print('%d lines from each' % len(after))
     if '--verbose' in sys.argv:
         print('\n'.join(after))

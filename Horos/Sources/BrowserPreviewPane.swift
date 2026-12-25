@@ -94,6 +94,17 @@ private func selectedCell(of sender: Any?) -> NSCell? {
     /// others. The study list keeps it open while it lists them.
     private weak var thumbnailsOrigin: DicomDatabase?
 
+    /// The patient of the study whose thumbnails are shown, as it was when
+    /// they were: the preview writes the patient of the file it read over the image.
+    private var thumbnailsPatient: StudyPatient?
+
+    /// Whether `study`, whose thumbnails are shown, has been given another
+    /// patient since: its files too, which are read again.
+    func showsFormerPatient(of study: Any?) -> Bool {
+        guard let thumbnailsPatient, let study = study as? DicomStudy else { return false }
+        return StudyPatient(of: study) != thumbnailsPatient
+    }
+
     /// Saves the database of the row shown when it is not the browser's and
     /// holds changes: the thumbnails stored with its series, or forgotten to
     /// be made anew. The window saves the database it shows, when it closes
@@ -334,6 +345,20 @@ private func selectedCell(of sender: Any?) -> NSCell? {
         }
     }
 
+    /// The frame a drag of the thumbnail of `image` exports: the one on screen,
+    /// as it is seen, when it is that image's, or else read from its file. The
+    /// place of the thumbnail in the preview list does not tell: scrolling the
+    /// preview puts each frame in the place of the thumbnail it leaves.
+    func frame(of image: DicomImage) -> DCMPix? {
+        let path = image.completePath(), frame = Int(intValue(image.frameID))
+        if let shown = browser.horos_imageView?.curDCM, shown.frameNo == frame, BrowserObjC.literallyEqual(shown.srcFile, path) {
+            return shown
+        }
+        let pix: DCMPix? = DCMPix(path: path, 0, 1, nil, frame, Int(intValue(image.series?.id)), isBonjour: isRemote, imageObj: image)
+        pix?.checkLoad()
+        return pix
+    }
+
     /// One step of the animation, every 0.15 s while the animation box is
     /// checked and the window is the key one.
     func performAnimation() {
@@ -394,6 +419,14 @@ private func selectedCell(of sender: Any?) -> NSCell? {
     }
 
     private func animate(_ slider: NSSlider?, tag: Int) {
+        let kept = keptPosition(tag: tag)
+        guard setRange(of: slider, tag: tag, position: kept ?? 0) else { return }
+        resetPreviewToSlider(slider, selecting: kept == nil)
+    }
+
+    /// Gives the slider the images of the thumbnail `tag` and, when it was
+    /// disabled, puts it at `position`; false when the list is refreshed instead.
+    private func setRange(of slider: NSSlider?, tag: Int, position: Int) -> Bool {
         let outline = browser.horos_databaseOutline
         let file = outline?.item(atRow: outline?.selectedRow ?? -1)
         let images = { rowImages(file) }
@@ -414,7 +447,7 @@ private func selectedCell(of sender: Any?) -> NSCell? {
         case .refresh:
             browser.outlineViewRefresh()
             browser.refreshMatrix(browser)
-            return
+            return false
         case .slider(let animate, let count):
             switch PreviewAnimation.sliderChange(animate: animate, sliderEnabled: slider?.isEnabled ?? false, images: count) {
             case .disable:
@@ -423,12 +456,12 @@ private func selectedCell(of sender: Any?) -> NSCell? {
                 slider?.isEnabled = true
                 slider?.maxValue = Double(images - 1)
                 slider?.numberOfTickMarks = images
-                slider?.intValue = 0
+                slider?.intValue = Int32(truncatingIfNeeded: position)
             case .keep:
                 break
             }
         }
-        resetPreviewToSlider(slider)
+        return true
     }
 
     func disableAnimation(_ slider: NSSlider?) {
@@ -438,11 +471,60 @@ private func selectedCell(of sender: Any?) -> NSCell? {
         slider?.intValue = 0
     }
 
-    /// The preview shows the slider's image, from its first frame.
-    private func resetPreviewToSlider(_ slider: NSSlider?) {
+    /// The preview shows the slider's image, whose thumbnail is selected among
+    /// those of a series unless `selecting` is false.
+    private func resetPreviewToSlider(_ slider: NSSlider?, selecting: Bool = true) {
         BrowserController.horos_withReset = true
-        browser.previewSliderAction(slider)
+        browser.previewSliderAction(selecting ? slider : nil)
         BrowserController.horos_withReset = false
+    }
+
+    // MARK: - The image kept while the thumbnails are made again
+
+    /// The image the preview showed when the thumbnails of the same row were
+    /// made again, as they are each time files of it arrive: it stays on
+    /// screen until the new frame of the selected thumbnail is made, and the
+    /// slider goes back on it. Nil otherwise.
+    private var keptImage: (id: NSManagedObjectID, frame: Int)?
+
+    /// The image on screen; nil without one.
+    private func shownImage() -> (id: NSManagedObjectID, frame: Int)? {
+        guard let pix = browser.horos_imageView?.curDCM else { return nil }
+        var id: NSManagedObjectID?
+        if HorosObjCException.caught({ id = pix.imageObj()?.objectID }) != nil { return nil }
+        return id.map { ($0, pix.frameNo) }
+    }
+
+    /// Where the slider finds the image kept, among those of the thumbnail
+    /// `tag` or of the selected series; nil when it is not one of them.
+    private func keptPosition(tag: Int) -> Int? {
+        guard let keptImage else { return nil }
+        let outline = browser.horos_databaseOutline
+        let item = outline?.item(atRow: outline?.selectedRow ?? -1), rows = browser.horos_matrixViewArray ?? []
+        let row = isRowType(item, "Study") ? (rows.indices.contains(tag) ? rows[tag] : nil) : item
+        guard let row, let images = browser.imagesArray(row) else { return nil }
+        return PreviewAnimation.position(of: keptImage.id, frame: keptImage.frame, among: images.map { ($0 as? NSManagedObject)?.objectID },
+                                         firstImageFrames: { rowValue(images.first, "numberOfFrames") })
+    }
+
+    /// Whether the frame of the selected thumbnail is still to be made, and
+    /// the preview keeps the former one until then.
+    private var awaitsKeptImage: Bool {
+        guard keptImage != nil, !browser.horos_setDCMDone, let tag = browser.horos_oMatrix?.selectedCell()?.tag else { return false }
+        return isIndex(tag, below: browser.horos_matrixViewArray?.count ?? 0) && !isIndex(tag, below: browser.horos_previewPix?.count ?? 0)
+    }
+
+    /// Shows the frames made so far, without waiting for the image kept.
+    private func stopAwaitingKeptImage() {
+        keptImage = nil
+        guard browser.horos_previewPix?.count ?? 0 > 0 else {
+            // None yet: the preview waits blank for the first, which shows the list.
+            browser.horos_imageView?.setPixels(nil, files: nil, rois: nil, firstImage: 0, level: 0, reset: true)
+            return
+        }
+        showPreviewList()
+        guard let tag = browser.horos_oMatrix?.selectedCell()?.tag else { return }
+        _ = setRange(of: browser.horos_animationSlider, tag: tag, position: 0)
     }
 
     // MARK: - The thumbnails
@@ -457,6 +539,8 @@ private func selectedCell(of sender: Any?) -> NSCell? {
 
         let outline = browser.horos_databaseOutline
         let selectedRow = { outline.flatMap { $0.item(atRow: $0.selectedRow) } }
+        // Pressed while the frame of the thumbnail selected before is made.
+        if keptImage != nil && !browser.horos_setDCMDone { stopAwaitingKeptImage() }
         if tag >= 0 {
             let row = selectedRow()
             if isRowType(row, "Series") && rowImages(row).count > 1 {
@@ -504,6 +588,7 @@ private func selectedCell(of sender: Any?) -> NSCell? {
             let font = NSFont.systemFont(ofSize: CGFloat(browser.fontSize("dbMatrixFont")))
             for i in 0..<max(rows * columns, 0) {
                 let cell = matrix?.cell(atRow: i / columns, column: i % columns) as? NSButtonCell
+                MRThumbnailLabels.clear(cell)
                 cell?.tag = i
                 cell?.isTransparent = i >= count
                 cell?.isEnabled = false
@@ -514,7 +599,9 @@ private func selectedCell(of sender: Any?) -> NSCell? {
                 cell?.bezelStyle = .shadowlessSquare
             }
 
-            browser.horos_imageView?.setPixels(nil, files: nil, rois: nil, firstImage: 0, level: 0, reset: true)
+            if keptImage == nil {
+                browser.horos_imageView?.setPixels(nil, files: nil, rois: nil, firstImage: 0, level: 0, reset: true)
+            }
             browser.horosLayOutExcludedSeriesCells()
         }
     }
@@ -631,6 +718,7 @@ private func selectedCell(of sender: Any?) -> NSCell? {
         }
 
         cell?.highlightsBy = [] // don't show highlight
+        MRThumbnailLabels.bind(cell, in: browser.horos_oMatrix, to: series)
         switch preferences[ViewerPreferences.databaseFontSize] {
         case -1: cell?.image = icon?.imageByScalingProportionallyUsingNSImage(0.6)
         case 0: cell?.image = icon
@@ -638,31 +726,34 @@ private func selectedCell(of sender: Any?) -> NSCell? {
         default: break
         }
 
-        if !browser.horos_setDCMDone {
-            let outline = browser.horos_databaseOutline
-            if let first = outline?.selectedRowIndexes.first {
-                let row = outline?.item(atRow: first)
+        if !awaitsKeptImage { showPreviewList() }
+    }
 
-                // Before the pixels: a view not yet named the preview compares
-                // the first and last images' slice locations, which decodes both -
-                // two whole radiographs of a study of single-image series, on
-                // the main thread.
-                browser.horos_imageView?.stringID = "previewDatabase"
+    /// Puts the preview list on the image view, once for the thumbnails shown.
+    private func showPreviewList() {
+        guard !browser.horos_setDCMDone else { return }
+        let outline = browser.horos_databaseOutline
+        guard let first = outline?.selectedRowIndexes.first else { return }
+        let row = outline?.item(atRow: first)
 
-                HorosObjCException.synchronized(browser.horos_previewPixThumbnails) {
-                    let files = browser.imagesArray(row, preferredObject: SelectionImages.any) as NSArray?
-                    browser.horos_imageView?.setPixels(browser.horos_previewPix, files: files, rois: nil,
-                                                       firstImage: browser.horos_oMatrix?.selectedCell()?.tag ?? 0,
-                                                       level: CChar(UInt8(ascii: "i")), reset: true)
-                }
+        // Before the pixels: a view not yet named the preview compares
+        // the first and last images' slice locations, which decodes both -
+        // two whole radiographs of a study of single-image series, on
+        // the main thread.
+        browser.horos_imageView?.stringID = "previewDatabase"
 
-                // The first frame of a new selection: choose its window here
-                // too, not only when the slider moves.
-                applyWindow(for: nil, pix: nil)
-
-                browser.horos_setDCMDone = true
-            }
+        HorosObjCException.synchronized(browser.horos_previewPixThumbnails) {
+            let files = browser.imagesArray(row, preferredObject: SelectionImages.any) as NSArray?
+            browser.horos_imageView?.setPixels(browser.horos_previewPix, files: files, rois: nil,
+                                               firstImage: browser.horos_oMatrix?.selectedCell()?.tag ?? 0,
+                                               level: CChar(UInt8(ascii: "i")), reset: true)
         }
+
+        // The first frame of a new selection: choose its window here
+        // too, not only when the slider moves.
+        applyWindow(for: nil, pix: nil)
+
+        browser.horos_setDCMDone = true
     }
 
     /// "1 Image", "3 Frames", "2 Pages", "4 Objects": what a series' thumbnail counts.
@@ -705,6 +796,7 @@ private func selectedCell(of sender: Any?) -> NSCell? {
         cell.isBordered = true
         browser.horos_oMatrix?.setToolTip(NSLocalizedString("File not readable", comment: ""), for: cell)
         cell.title = NSLocalizedString("File not readable", comment: "")
+        MRThumbnailLabels.clear(cell)
         cell.image = nil
         cell.tag = index
     }
@@ -740,8 +832,10 @@ private func selectedCell(of sender: Any?) -> NSCell? {
                 if self.browser.horos_oMatrix?.selectedCell() == nil && !(self.browser.horos_matrixViewArray ?? []).isEmpty {
                     self.browser.horos_oMatrix?.selectCell(withTag: 0)
                 }
-                if self.browser.horos_loadPreviewIndex == 0 {
+                if (self.browser.horos_loadPreviewIndex == 0 || self.keptImage != nil) && !self.awaitsKeptImage {
+                    if self.keptImage != nil { self.showPreviewList() }
                     self.initAnimationSlider()
+                    self.keptImage = nil
                 }
                 self.browser.horos_loadPreviewIndex = i
             }
@@ -774,6 +868,7 @@ private func selectedCell(of sender: Any?) -> NSCell? {
             var i = browser.horos_previewPix?.count ?? 0
             while i < columns * rows {
                 let cell = matrix.cell(atRow: i / columns, column: i % columns) as? NSButtonCell
+                MRThumbnailLabels.clear(cell)
                 cell?.isTransparent = true
                 cell?.isEnabled = false
                 i += 1
@@ -827,6 +922,46 @@ private func selectedCell(of sender: Any?) -> NSCell? {
 
     // MARK: - Showing a row's thumbnails
 
+    /// The thumbnails to select in the next row shown, named by
+    /// `selectedThumbnails`: those of the same row, whose objects were replaced.
+    var thumbnailsToSelect: [String] = []
+
+    /// The thumbnails selected, by what their series and images are.
+    func selectedThumbnails() -> [String] {
+        let shown = browser.horos_matrixViewArray ?? []
+        return (browser.horos_oMatrix?.selectedCells ?? []).compactMap { shown.indices.contains($0.tag) ? Self.identifier(of: shown[$0.tag]) : nil }
+    }
+
+    private static func identifier(of row: Any) -> String? {
+        guard let image = row as? DicomImage else { return OutlineSelectionRestore.identifier(for: row) }
+        return image.sopInstanceUID().map { "image:\($0) \(image.frameID?.intValue ?? 0)" }
+    }
+
+    /// Selects those of `thumbnailsToSelect` the matrix now has; the first
+    /// thumbnail stays selected without one.
+    private func selectThumbnails() {
+        guard !thumbnailsToSelect.isEmpty else { return }
+        select(thumbnails: (browser.horos_matrixViewArray ?? []).enumerated().compactMap { index, row in
+            Self.identifier(of: row).map(thumbnailsToSelect.contains) == true ? index : nil
+        })
+    }
+
+    /// Selects the thumbnails at `positions`, and no other, the first of them
+    /// as the one the preview shows; nothing changes without one.
+    private func select(thumbnails positions: [Int]) {
+        let cells = positions.compactMap { matrixCell($0) }
+        guard let first = cells.first, let matrix = browser.horos_oMatrix else { return }
+        for cell in matrix.cells {
+            cell.state = .off
+            cell.isHighlighted = false
+        }
+        matrix.selectCell(first)
+        for cell in cells.dropFirst() {
+            cell.state = .on
+            cell.isHighlighted = true
+        }
+    }
+
     /// No row is selected: no thumbnail, and no placeholder of a series left
     /// out. The rows and the placeholders are the last selected row's until
     /// then, and the matrix is laid out by their count: a study deleted, with
@@ -834,6 +969,8 @@ private func selectedCell(of sender: Any?) -> NSCell? {
     /// still retrieving its series at a click.
     func showNoThumbnails() {
         thumbnailsOrigin = nil
+        thumbnailsPatient = nil
+        keptImage = nil
         browser.horos_matrixViewArray = []
         browser.horosPrepareExcludedSeries(of: nil)
         matrixInit(0)
@@ -845,9 +982,13 @@ private func selectedCell(of sender: Any?) -> NSCell? {
     /// actor for the few thumbnails of a series, by the loader otherwise.
     func showThumbnails(of item: Any, sameRow: Bool) {
         var files: [Any] = []
-        var selectedCells: [(id: Any, row: Int, column: Int)] = []
+        var selectedCells: [(row: Int, column: Int)] = []
+        var positions: [Int] = []
         var imageLevel = false
         let matrix = browser.horos_oMatrix
+        // The rows of the thumbnails shown, which may take other places.
+        let formerRows = browser.horos_matrixViewArray ?? []
+        keptImage = sameRow ? shownImage() ?? keptImage : nil
 
         // A row a search brought from another local database is read in that
         // database, and its thumbnails are made there: the identifiers of its
@@ -856,6 +997,7 @@ private func selectedCell(of sender: Any?) -> NSCell? {
         // the preview empty.
         let origin = FederatedStudySearch.origin(of: item, besides: browser.horos_databaseIvar)
         thumbnailsOrigin = origin
+        thumbnailsPatient = (browser.studyOfRow(item) as? DicomStudy).map(StudyPatient.init(of:))
 
         N2ManagedObjectContextPerformAndWait((origin ?? browser.database)?.managedObjectContext) {
             if let raised = HorosObjCException.caught({
@@ -871,18 +1013,26 @@ private func selectedCell(of sender: Any?) -> NSCell? {
                 self.browser.horosPrepareExcludedSeries(of: item)
 
                 if sameRow {
+                    let main = matrix?.selectedCell()?.tag
+                    var tags: [Int] = []
                     for case let cell as NSButtonCell in matrix?.cells ?? [] {
                         var row = 0, column = 0
-                        if cell.state == .on && !cell.isTransparent && (matrix?.getRow(&row, column: &column, of: cell) ?? false),
-                           let represented = cell.representedObject {
-                            selectedCells.append((represented, row, column))
+                        if cell.state == .on && !cell.isTransparent && (matrix?.getRow(&row, column: &column, of: cell) ?? false) {
+                            selectedCells.append((row, column))
+                            // The one the preview shows comes first.
+                            tags.insert(cell.tag, at: cell.tag == main ? 0 : tags.count)
                         }
                     }
+                    let identifier = { (row: Any) in (row as? NSManagedObject)?.objectID }
+                    positions = OutlineSelection.positions(of: ThumbnailCellTag.rows(tags: tags, of: formerRows).compactMap(identifier),
+                                                           in: (self.browser.horos_matrixViewArray ?? []).map(identifier))
+                    if self.keptPosition(tag: positions.first ?? -1) == nil { self.keptImage = nil }
                 } else {
                     matrix?.selectCell(withTag: 0)
                 }
 
                 self.matrixInit(self.browser.horos_matrixViewArray?.count ?? 0)
+                if sameRow { self.select(thumbnails: positions) } else { self.selectThumbnails() }
 
                 files = self.browser.imagesArray(item, preferredObject: SelectionImages.firstForFirst) ?? []
                 imageLevel = item is DicomSeries
@@ -919,7 +1069,8 @@ private func selectedCell(of sender: Any?) -> NSCell? {
                     await loader.load(request) { batch, final in self.accept(batch, final: final) }
                 })
 
-                if sameRow {
+                // None of those selected is left: the places stay selected.
+                if sameRow && positions.isEmpty {
                     for cell in matrix?.cells ?? [] {
                         cell.state = .off
                         cell.isHighlighted = false
@@ -934,22 +1085,13 @@ private func selectedCell(of sender: Any?) -> NSCell? {
                 if let batch = ThumbnailLoader.make(request, database: request.database, isCancelled: { false }, progress: nil) {
                     publish(batch)
                 }
+                let kept = keptImage
                 displayIcons()
                 if sameRow {
-                    matrix?.deselectAllCells()
-                    var first = true
-                    for cell in matrix?.cells ?? [] {
-                        guard let represented = cell.representedObject as? NSObject,
-                              selectedCells.contains(where: { ($0.id as? NSObject)?.isEqual(represented) == true }) else { continue }
-                        if first {
-                            matrix?.selectCell(cell)
-                            first = false
-                        } else {
-                            cell.isHighlighted = true
-                            cell.state = .on
-                        }
-                    }
+                    if positions.isEmpty { matrix?.deselectAllCells() }
+                    keptImage = kept
                     browser.matrixPressed(matrix)
+                    keptImage = nil
                 }
             }
         }
@@ -962,7 +1104,8 @@ private func selectedCell(of sender: Any?) -> NSCell? {
             publish(batch)
         }
         displayIcons()
-        _ = final
+        // The load ended before the image kept.
+        if final && !batch.cancelled && batch.generation == browser.horos_previewPixGeneration && awaitsKeptImage { stopAwaitingKeptImage() }
     }
 
     /// Puts the thumbnails and frames of `batch` in the preview lists, when
@@ -1037,6 +1180,7 @@ private func selectedCell(of sender: Any?) -> NSCell? {
                         if let pixels = malloc(count * MemoryLayout<Float>.size)?.assumingMemoryBound(to: Float.self) {
                             if let source = dcmPix.fImage { pixels.update(from: source, count: count) }
                             copy.fImage = pixels
+                            copy.overlayLayer = dcmPix.overlayLayer
                             copy.freefImage(whenDone: true)
                             lent = copy
                         }

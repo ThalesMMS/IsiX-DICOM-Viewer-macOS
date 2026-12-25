@@ -255,6 +255,9 @@ public class VRController: Window3DController, NSToolbarDelegate, NSToolbarItemV
     // -prepareUndo is also called by a filter; only the other callers
     // (scissors and bone removal) are cuts.
     final var horosApplyingFilter = false
+    // This window is changing the volume, or telling of it: the updates told
+    // meanwhile are of no change made elsewhere (-horosChangingOwnVolume).
+    final var horosChangesVolume = false
     // The 2D viewer is closing: there is no series left to restore.
     final var horosViewerClosing = false
     // The slices were read from their files when the window opened (its 2D
@@ -262,6 +265,9 @@ public class VRController: Window3DController, NSToolbarDelegate, NSToolbarItemV
     // them while the 2D viewer shows others: Revert Series then reads them
     // from their files itself.
     final var horosSlicesFromFiles = false
+    // The folder of the 3D states of the database the window opened from. The
+    // browser may show another one, or none, when the window closes.
+    final var horosStatesFolder: String?
     // The geometry of the window's first slice as its file gave it, when the
     // window opened or since the slices were read again: the 2D viewer's flips
     // and rotations change it, with the pixels (-horosSlicesKeepGeometryAsRead).
@@ -277,6 +283,22 @@ public class VRController: Window3DController, NSToolbarDelegate, NSToolbarItemV
     final var horosChangedWithoutFilterCopyBeforeUndoCopy = false
     // Whether a cut after the first filter was noted when the undo copy was taken: -undo: puts the note back with the volume.
     final var horosCutAfterFilterBeforeUndoCopy = false
+    // The filters of the volume the undo copy is of: -undo: puts them back with it.
+    final var horosFiltersBeforeUndoCopy: [Any] = []
+    // A saved state replaces one phase only. Undo it byte for byte, leaving
+    // the other phases untouched even when their values are fractional.
+    final var scissorLoadUndo: (phase: Int, pixels: NSData)?
+    // Only an inside cut on an axial substack may have a shorter undo buffer.
+    final var scissorUndoSlices: Range<Int>?
+    // What the values of the undo copy are: its 16 bits or floats, and the unit of the slices.
+    final var undoScale: VRUndoScale?
+    // Another time of the series changed: the range is read again once all the changed times are told.
+    final var volumeRangeAwaited = false
+
+    // One rebuild per burst of brush changes, after the source lists settle.
+    final var volumeRefresh: Task<Void, Never>?
+    final var editedContours = Set<ObjectIdentifier>()
+    final var refreshAllContours = false
 
     /// The context of the shading presets' observer.
     nonisolated(unsafe) static let shadingObservation = UnsafeMutableRawPointer.allocate(byteCount: 1, alignment: 1)
@@ -389,6 +411,7 @@ public class VRController: Window3DController, NSToolbarDelegate, NSToolbarItemV
         volumeData[0] = vData
         viewer2DStorage = vC
         horosSlicesFromFiles = vC.map { !$0.postprocessed() } ?? false
+        horosStatesFolder = shownStatesFolder()
         horosRecordSliceGeometry()
         blendingControllerStorage = bC
         UnretainedViewers.note(self, keeps: bC) { $0.blendingControllerOfSDK = nil }
@@ -482,6 +505,12 @@ public class VRController: Window3DController, NSToolbarDelegate, NSToolbarItemV
         }
         computeROIVolumes()
         displayROIVolumes()
+        if styleName == "standard" {
+            for event: Notification.Name in [.OsirixROIChange, .OsirixRecomputeROI, .OsirixAddROI,
+                                               .OsirixRemoveROI, .OsirixROIRemovedFromArray] {
+                nc.addObserver(self, selector: #selector(sourceContourChanged(_:)), name: event, object: nil)
+            }
+        }
         nc.addObserver(self, selector: #selector(updateROIVolume(_:)), name: .OsirixROIVolumePropertiesChanged, object: nil)
 
         if renderingMode == "MIP" { setModeIndex(1) }
@@ -587,7 +616,6 @@ public class VRController: Window3DController, NSToolbarDelegate, NSToolbarItemV
             free(undodata[i])
             undodata[i] = nil
         }
-        save3DState()
         NotificationCenter.default.removeObserver(self)
         toolbar?.delegate = nil
         vrView?.prepareForRelease()
@@ -703,25 +731,9 @@ public class VRController: Window3DController, NSToolbarDelegate, NSToolbarItemV
         Self.computeMinMaxDepth += 1
         defer { Self.computeMinMaxDepth -= 1 }
 
-        guard let first = pixLists[0], first.count > 0, let firstPix = first.object(at: 0) as? DCMPix else { return }
-        maximumValueStorage = firstPix.maxValueOfSeries
-        minimumValueStorage = maximumValueStorage
+        guard readRange() else { return }
 
-        if let fused = blendingPixList, fused.count > 0, let fusedPix = fused.object(at: 0) as? DCMPix {
-            blendingMinimumValueStorage = fusedPix.minValueOfSeries
-            blendingMaximumValueStorage = fusedPix.maxValueOfSeries
-        }
-
-        for i in 0..<Int(maxMovieIndex) {
-            guard let list = pixLists[i], list.count > 0, let pix = list.object(at: 0) as? DCMPix else { continue }
-            if maximumValueStorage < pix.maxValueOfSeries { maximumValueStorage = pix.maxValueOfSeries }
-            if minimumValueStorage > pix.minValueOfSeries { minimumValueStorage = pix.minValueOfSeries }
-        }
-
-        if maximumValueStorage - minimumValueStorage < 1 { maximumValueStorage = minimumValueStorage + 1 }
-
-        clutOpacityView?.setHUmin(minimumValueStorage, HUmax: maximumValueStorage)
-        deleteValue = minimumValueStorage
+        readFusedRange()
 
         if viewer2DStorage?.modality() == "CT" && maximumValueStorage - minimumValueStorage > 8192 && Self.computeMinMaxDepth == 1
             && MPROpenGeometry.shouldPresentHighDynamicPrompt(duringHiddenInit: styleName == "noNib") {
@@ -746,6 +758,44 @@ public class VRController: Window3DController, NSToolbarDelegate, NSToolbarItemV
                 NSLog("-- new minValueOfSeries = %f", minimumValueStorage)
             }
         }
+    }
+
+    /// The smallest and largest values of every time of the fused series, as
+    /// its viewer has them now: the view keeps its voxels in 16 bits on a scale
+    /// made for them, where a time of larger values than the first's would not
+    /// fit. Times loaded since the window opened count too.
+    final func readFusedRange() {
+        let lists = blendingControllerStorage.map { fused in (0..<max(1, Int(fused.maxMovieIndex()))).map { fused.pixList($0) } } ?? [blendingPixList]
+        let slices = lists.compactMap { list in (list?.count ?? 0) > 0 ? list?.object(at: 0) as? DCMPix : nil }
+        guard let first = slices.first else { return }
+        var minimum = first.minValueOfSeries, maximum = first.maxValueOfSeries
+        for pix in slices.dropFirst() {
+            if minimum > pix.minValueOfSeries { minimum = pix.minValueOfSeries }
+            if maximum < pix.maxValueOfSeries { maximum = pix.maxValueOfSeries }
+        }
+        (blendingMinimumValueStorage, blendingMaximumValueStorage) = (minimum, maximum)
+    }
+
+    /// The smallest and largest values of every time of the series, as its
+    /// slices have them now: asks nothing and changes no voxel. False without
+    /// a volume.
+    @discardableResult
+    final func readRange() -> Bool {
+        guard let first = pixLists[0], first.count > 0, let firstPix = first.object(at: 0) as? DCMPix else { return false }
+        maximumValueStorage = firstPix.maxValueOfSeries
+        minimumValueStorage = maximumValueStorage
+
+        for i in 0..<Int(maxMovieIndex) {
+            guard let list = pixLists[i], list.count > 0, let pix = list.object(at: 0) as? DCMPix else { continue }
+            if maximumValueStorage < pix.maxValueOfSeries { maximumValueStorage = pix.maxValueOfSeries }
+            if minimumValueStorage > pix.minValueOfSeries { minimumValueStorage = pix.minValueOfSeries }
+        }
+
+        if maximumValueStorage - minimumValueStorage < 1 { maximumValueStorage = minimumValueStorage + 1 }
+
+        clutOpacityView?.setHUmin(minimumValueStorage, HUmax: maximumValueStorage)
+        deleteValue = minimumValueStorage
+        return true
     }
 
     /// The depth of computeMinMax's recursion (a clip computes the range again).
@@ -779,10 +829,13 @@ public class VRController: Window3DController, NSToolbarDelegate, NSToolbarItemV
 
     public override func windowWillClose(_ notification: Notification) {
         guard (notification.object as AnyObject?) === window else { return }
+        vrView?.horosLeaveScreensAsWindowCloses()
         horos_windowWillClose = true
+        volumeRefresh?.cancel()
         window?.acceptsMouseMovedEvents = false
 
         horosSettleFiltersOnClose()
+        saveStateAsWindowCloses()
 
         NotificationCenter.default.post(name: .OsirixWindow3dClose, object: self, userInfo: nil)
 
@@ -804,9 +857,15 @@ public class VRController: Window3DController, NSToolbarDelegate, NSToolbarItemV
         _ = Unmanaged.passUnretained(self).autorelease()
     }
 
+    /// Told once the window of a controller, its object, is on screen: also
+    /// behind another application, where the window becomes main only when
+    /// this one is active again.
+    static let windowShown = Notification.Name("IsiXVolumeRenderingWindowShown")
+
     public override func showWindow(_ sender: Any?) {
         super.showWindow(sender)
         if styleName != "panel" { vrView?.squareView(self) }
+        NotificationCenter.default.post(name: VRController.windowShown, object: self)
     }
 
     // The drawer's child panel fits the screen independently of the viewer.

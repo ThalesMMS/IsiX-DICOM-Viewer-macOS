@@ -41,8 +41,8 @@ final class DICOMBonjourDiscovery: NSObject, @MainActor HorosBonjourBrowserDeleg
 
     override func observeValue(forKeyPath keyPath: String?, of object: Any?,
                                change: [NSKeyValueChangeKey: Any]?, context: UnsafeMutableRawPointer?) {
-        // The defaults controller tells its observers on the main thread.
-        if keyPath == NetworkPreferences.controllerKeyPath(NetworkPreferences.searchDICOMBonjour) { MainActor.assumeIsolated { update() } }
+        // The defaults controller tells its observers on the thread that wrote the default.
+        if keyPath == NetworkPreferences.controllerKeyPath(NetworkPreferences.searchDICOMBonjour) { onMainActor { self.update() } }
     }
 
     func horosBonjourBrowserWillSearch(_ browser: HorosBonjourBrowser) {

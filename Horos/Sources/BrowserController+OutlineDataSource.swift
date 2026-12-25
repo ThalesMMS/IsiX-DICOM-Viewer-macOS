@@ -150,6 +150,10 @@ extension BrowserController {
 
         if isDistantRow(item) {
             var count = 0
+            let wait = horos_databaseOutline?.childrenWait
+            var asked = false
+            // Out of the block below, whose end an exception of the query skips.
+            defer { if asked { wait?.end() } }
             if let raised = HorosObjCException.caught({
                 if let node = item as? DCMTKStudyQueryNode {
                     let children = node.children()
@@ -159,7 +163,11 @@ extension BrowserController {
                     }) {
                         node.purgeChildren()
                     }
-                    if node.children() == nil {
+                    // One query at a time: the window that waits for it goes
+                    // on drawing the list.
+                    if node.children() == nil, wait?.isWaiting != true {
+                        wait?.begin()
+                        asked = true
                         node.query(withValues: nil)
                         if node.children() == nil { node.setChildren([]) }
                     }
@@ -211,30 +219,16 @@ extension BrowserController {
         // still in its editing session; catch up once it is not.
         perform(#selector(_refreshDatabaseDisplayIfDeferred), with: nil, afterDelay: 0)
 
-        let database = horos_databaseIvar
-        if let raised = HorosObjCException.caught({
-            // To the server of the database shown only what is its own: a
-            // row of another local database is written in that database.
-            FederatedStudySearch.server(of: item, shown: database)?.object(item as? NSManagedObject, setValue: object, forKey: key)
-
-            guard let key else {
-                NSException(name: .invalidArgumentException, reason: "no key").raise()
-                return
+        // Every row the edit is written in, before the first one changes.
+        let changes = (key == nil ? [] : databaseSelection() ?? []).compactMap { row -> StudyListRowWriter.Change? in
+            switch StudyListEdit.write(key: key, value: object, rowType: { rowValue(row, "type") }) {
+            case .skip: return nil
+            case .value: return .init(row: row, key: key, value: object)
+            case .locked(let locked): return .init(row: row, key: "lockedStudy", value: NSNumber(value: locked))
             }
-            for managedObject in databaseSelection() ?? [] {
-                switch StudyListEdit.write(key: key, value: object, rowType: { rowValue(managedObject, "type") }) {
-                case .skip: break
-                case .value: (managedObject as? NSObject)?.setValue(object, forKey: key)
-                case .locked(let locked): (managedObject as? NSObject)?.setValue(NSNumber(value: locked), forKey: "lockedStudy")
-                }
-            }
-
-            horos_refreshTimer?.fireDate = Date(timeIntervalSinceNow: 0.5)
-        }) {
-            BrowserObjC.log(raised, stack: true, "-[BrowserController setDatabaseValue:item:forKey:]")
         }
-
-        FederatedStudySearch.save(database, andOriginsOf: databaseSelection() ?? [])
+        StudyListRowWriter.write(changes, shown: horos_databaseIvar)
+        horos_refreshTimer?.fireDate = Date(timeIntervalSinceNow: 0.5)
 
         if let query = QueryController.current() {
             query.refresh(self)

@@ -9,6 +9,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import IsiXDICOMFile
 import IsiXDICOMNetwork
 
 /// A C-FIND identifier written from the keys IsiXDICOMNetwork makes
@@ -39,26 +40,36 @@ enum CFindKeysCoding {
         return identifier
     }
 
-    /// The non-empty values of `keys` in `match`, by keyword, decoded with
-    /// `encoding`; a key of the scheduled step is read from its first item.
-    static func values(of match: IsiXDCMTKDataset, keys: [PluginQueryKeys.Key], encoding: String.Encoding) -> [String: String] {
+    /// The non-empty values of `keys` in `match`, by keyword, read in the
+    /// character sets of its Specific Character Set, switching at each escape
+    /// sequence, as the import and the query window read text; a key of the
+    /// scheduled step is the first value of its first item.
+    static func values(of match: IsiXDCMTKDataset, keys: [PluginQueryKeys.Key]) -> [String: String] {
+        let sets = characterSets(of: match)
         let sequence = PluginQueryKeys.scheduledProcedureStepSequence.rawValue
         var values: [String: String] = [:]
         for key in keys {
-            let raw = key.inScheduledStep ? match.stringValues(forTag: key.tag.rawValue, inItemsOfSequence: sequence).first
+            let raw = key.inScheduledStep ? match.stringArrayValues(forTag: key.tag.rawValue, inItemsOfSequence: sequence).first
                 : match.stringArrayValue(forTag: key.tag.rawValue)
             guard let raw else { continue }
-            let text = String(data: raw, encoding: encoding) ?? String(decoding: raw, as: UTF8.self)
+            let declared = raw.contains(0x1B) ? sets.withEscapes : sets.withoutEscapes
+            let bytes = key.inScheduledStep ? DICOMTextDecoding.firstValue([UInt8](raw), declaring: declared) : [UInt8](raw)
+            let text = DICOMCharacterSet.decoded(bytes, declaring: declared)
             if !text.isEmpty { values[key.keyword] = text }
         }
         return values
     }
 
-    /// The first character set a match's Specific Character Set names, nil
-    /// when it names none: then the default repertoire applies.
-    static func characterSet(of match: IsiXDCMTKDataset) -> String? {
-        guard let raw = match.stringArrayValue(forTag: DICOMTag.specificCharacterSet.rawValue) else { return nil }
-        return String(decoding: raw, as: UTF8.self).components(separatedBy: "\\")
-            .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
+    /// What a match's Specific Character Set declares for a value with escape
+    /// sequences and for one without, Latin-1 when it names none. An empty first
+    /// term is the ASCII that text starts in before an escape sequence. Without
+    /// one it is passed over: some nodes that declare \ISO 2022 IR 149 or
+    /// \ISO 2022 IR 58 leave the escape sequences out.
+    private static func characterSets(of match: IsiXDCMTKDataset) -> (withEscapes: String, withoutEscapes: String) {
+        let value = match.stringArrayValue(forTag: DICOMTag.specificCharacterSet.rawValue).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        let terms = value.components(separatedBy: "\\").map { $0.trimmingCharacters(in: .whitespaces) }
+        let named = terms.filter { !$0.isEmpty }
+        if named.isEmpty { return ("ISO_IR 100", "ISO_IR 100") }
+        return (terms.joined(separator: "\\"), named.joined(separator: "\\"))
     }
 }

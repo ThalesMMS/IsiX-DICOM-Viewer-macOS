@@ -9,6 +9,10 @@ comparing reports and semantic datasets rather than reserialized file bytes.
 --empty-sequences runs only the sequence batch cases plus the per-file gates.
 --charsets runs the lightweight encoding matrix and established defaults/date
 batches, without parser failure injections or allocation probes.
+The copies of the originals are staged in the temporary folder, never in the
+destination, which can be the medium handed to someone else: `destination` looks
+into it at every step between the first copy and the end, and the failures and
+cancellations check that no file at all stays in it.
 The SQ insertion-failure executable substitutes a bad insertion result in its
 own copy of the helper; the app and DCMTK have no test hook.
 """
@@ -52,6 +56,8 @@ compare = '--compare' in sys.argv
 sequence_modes = ['sq-present', 'sq-absent', 'sq-empty', 'sq-private',
                   'sq-nonempty', 'sq-private-nonempty', 'sq-private-absent',
                   'sq-insert-failure']
+# The former implementation staged the copies in the destination and moved them.
+staging_modes = ['write-failure', 'read-only', 'destination', 'working-folder-stays', 'working-folder-cancelled', 'publish-full']
 sequence_success = {'sq-present', 'sq-absent', 'sq-empty', 'sq-private'}
 
 
@@ -339,13 +345,75 @@ static void report(NSString *format, ...) {
 static NSString *kind(id v) { return v==nil?@"nil":[v isKindOfClass:NSString.class]?@"string":[v isKindOfClass:NSNumber.class]?@"number":[v isKindOfClass:NSDate.class]?@"date":[v isKindOfClass:NSArray.class]?@"array":NSStringFromClass([v class]); }
 @interface NSFileManager (FixtureMove)
 - (BOOL)fixtureMove:(NSString *)a toPath:(NSString *)b error:(NSError **)e;
+- (BOOL)fixtureCopy:(NSString *)a toPath:(NSString *)b error:(NSError **)e;
+- (BOOL)fixtureRemove:(NSString *)path error:(NSError **)e;
+@end
+// The working folders of the batch: what the code under test made, for the
+// temporary folder can have those of an application in use.
+static NSMutableArray *foldersMade;
+char *mkdtemp(char *path) {
+ char *(*realMake)(char *)=dlsym(RTLD_NEXT,"mkdtemp");
+ char *made=realMake(path);
+ if(made) { if(!foldersMade) foldersMade=[NSMutableArray new]; [foldersMade addObject:[NSString stringWithUTF8String:made]]; }
+ return made;
+}
+static NSArray *workingFolders(void) {
+ NSMutableArray *found=[NSMutableArray array];
+ for(NSString *path in foldersMade) if([NSFileManager.defaultManager fileExistsAtPath:path]) [found addObject:path];
+ return found;
+}
+static NSArray *filesInOutput(void) {
+ NSMutableArray *found=[NSMutableArray array];
+ for(NSString *name in [NSFileManager.defaultManager subpathsAtPath:output]) {
+  NSString *path=[output stringByAppendingPathComponent:name]; BOOL folder=NO;
+  if([NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&folder]&&!folder) [found addObject:path];
+ }
+ return found;
+}
+// Nothing in the destination names the patient of the originals.
+static NSInteger looks, filesSeen;
+static void lookIntoDestination(void) {
+ if(![mode isEqual:@"destination"]) return;
+ looks++;
+ for(NSString *path in filesInOutput()) {
+  filesSeen++;
+  NSData *data=[NSData dataWithContentsOfFile:path];
+  for(NSString *identity in @[@"QA^AnonymizationOrder",@"LOCAL-ORDER-140"])
+   check([data rangeOfData:[identity dataUsingEncoding:NSASCIIStringEncoding] options:0 range:NSMakeRange(0,data.length)].location==NSNotFound,@"an original in the destination");
+ }
+}
+static NSMutableArray *alerts;
+@interface HorosAlertPanel (Fixture)
++ (NSInteger)fixtureCriticalWithTitle:(NSString *)title message:(NSString *)message defaultButton:(NSString *)d alternateButton:(NSString *)a otherButton:(NSString *)o;
+@end
+@implementation HorosAlertPanel (Fixture)
++ (NSInteger)fixtureCriticalWithTitle:(NSString *)title message:(NSString *)message defaultButton:(NSString *)d alternateButton:(NSString *)a otherButton:(NSString *)o {
+ [alerts addObject:message]; return 1;
+}
 @end
 @implementation NSFileManager (FixtureMove)
 - (BOOL)fixtureMove:(NSString *)a toPath:(NSString *)b error:(NSError **)e {
  if([b containsString:@"/Anonymized-"] && ++publications==2 && [mode isEqual:@"publish-failure"]) {
   if(e)*e=[NSError errorWithDomain:NSPOSIXErrorDomain code:EACCES userInfo:nil];return NO;
  }
- return [self fixtureMove:a toPath:b error:e];
+ BOOL moved=[self fixtureMove:a toPath:b error:e];
+ lookIntoDestination();
+ return moved;
+}
+- (BOOL)fixtureCopy:(NSString *)a toPath:(NSString *)b error:(NSError **)e {
+ BOOL copied=[self fixtureCopy:a toPath:b error:e];
+ lookIntoDestination();
+ // A volume that fills up leaves what was written of the file.
+ if([mode isEqual:@"publish-full"]&&[b containsString:@"/Anonymized-"]) {
+  if(e)*e=[NSError errorWithDomain:NSPOSIXErrorDomain code:ENOSPC userInfo:nil];return NO;
+ }
+ return copied;
+}
+- (BOOL)fixtureRemove:(NSString *)path error:(NSError **)e {
+ if([mode hasPrefix:@"working-folder-"]&&[workingFolders() containsObject:path]) {
+  if(e)*e=[NSError errorWithDomain:NSPOSIXErrorDomain code:EACCES userInfo:nil];return NO;
+ }
+ return [self fixtureRemove:path error:e];
 }
 @end
 @implementation Wait
@@ -354,10 +422,12 @@ static NSString *kind(id v) { return v==nil?@"nil":[v isKindOfClass:NSString.cla
 - (void)showWindow:(id)s {} - (void)setCancel:(BOOL)b {} - (void)incrementBy:(double)n {}
 - (BOOL)pollCancellation {
  polls++;
- if([mode isEqual:@"write-failure"] && (polls==3||polls==4))
-  for(NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:output error:NULL])
-   if([name hasPrefix:@".horos-anonymization-"]) chmod([[output stringByAppendingPathComponent:name] fileSystemRepresentation],polls==3?0500:0700);
- return ([mode isEqual:@"cancel-copy"]&&polls==2)||([mode isEqual:@"cancel-publish"]&&polls==6)||([mode isEqual:@"cancel-final"]&&polls==7);
+ lookIntoDestination();
+ if([mode isEqual:@"write-failure"] && (polls==3||polls==4)) {
+  check(workingFolders().count==1&&[workingFolders()[0] hasPrefix:NSTemporaryDirectory()],@"one working folder, in the temporary folder");
+  for(NSString *path in workingFolders()) chmod(path.fileSystemRepresentation,polls==3?0500:0700);
+ }
+ return (([mode isEqual:@"cancel-copy"]||[mode isEqual:@"working-folder-cancelled"])&&polls==2)||([mode isEqual:@"cancel-publish"]&&polls==6)||([mode isEqual:@"cancel-final"]&&polls==7);
 }
 - (void)close {}
 @end
@@ -431,6 +501,10 @@ int main(int argc,char **argv) { @autoreleasepool {
   method_exchangeImplementations(class_getClassMethod(HorosGDCMAnonymizer.class,@selector(anonymizeStagedFile:withTags:failure:)),class_getClassMethod(HorosGDCMAnonymizer.class,@selector(fixtureAnonymizeStagedFile:withTags:failure:)));
 #endif
  method_exchangeImplementations(class_getInstanceMethod(NSFileManager.class,@selector(moveItemAtPath:toPath:error:)),class_getInstanceMethod(NSFileManager.class,@selector(fixtureMove:toPath:error:)));
+ method_exchangeImplementations(class_getInstanceMethod(NSFileManager.class,@selector(copyItemAtPath:toPath:error:)),class_getInstanceMethod(NSFileManager.class,@selector(fixtureCopy:toPath:error:)));
+ method_exchangeImplementations(class_getInstanceMethod(NSFileManager.class,@selector(removeItemAtPath:error:)),class_getInstanceMethod(NSFileManager.class,@selector(fixtureRemove:error:)));
+ method_exchangeImplementations(class_getClassMethod(HorosAlertPanel.class,@selector(runCriticalWithTitle:message:defaultButton:alternateButton:otherButton:)),class_getClassMethod(HorosAlertPanel.class,@selector(fixtureCriticalWithTitle:message:defaultButton:alternateButton:otherButton:)));
+ alerts=[NSMutableArray new];
  NSInteger count=argc>4?atoi(argv[4]):2;
  NSMutableArray *files=[NSMutableArray array];
  for(NSInteger i=0;i<count;i++) [files addObject:[input stringByAppendingPathComponent:[mode isEqual:@"order"]?[NSString stringWithFormat:@"reverse-%02ld.dcm",(long)(99-i)]:count==2?(i==0?@"one.dcm":@"two.dcm"):[NSString stringWithFormat:@"image-%05ld.dcm",(long)i]]];
@@ -466,10 +540,26 @@ int main(int argc,char **argv) { @autoreleasepool {
    @[[DCMAttributeTag tagWithName:@"PatientsWeight"],@72.5],@[[DCMAttributeTag tagWithName:@"SeriesNumber"],@9],
    @[[DCMAttributeTag tagWithName:@"InstitutionName"],@7],@[[DCMAttributeTag tagWithName:@"PatientsAge"],@"042Y"]];
  }
+ if([mode isEqual:@"destination"]) tags=@[@[tag,value],@[[DCMAttributeTag tagWithName:@"PatientID"],@"ANON-1"]];
+ if([mode isEqual:@"blank-uid"]) tags=@[@[tag,value],@[[DCMAttributeTag tagWithGroup:0x20 element:0xd vr:@"UI" name:@"StudyInstanceUID"]],
+  @[[DCMAttributeTag tagWithGroup:0x20 element:0xe vr:@"UI" name:@"SeriesInstanceUID"],@""]];
+ if([mode isEqual:@"read-only"]) chmod(output.fileSystemRepresentation,0500);
  if([mode isEqual:@"order"]) tags=@[@[tag,@"QA^AnonymousOrder"],@[[DCMAttributeTag tagWithName:@"PatientID"],@"ANON-ORDER-140"]];
  NSError *error=nil;
  NSDictionary *result=[Anonymization anonymizeFiles:files dicomImages:images toPath:output withTags:tags error:&error];
- BOOL success=[mode isEqual:@"order"]||[mode isEqual:@"success"]||[mode isEqual:@"mixed-encoding"]||[mode isEqual:@"duplicate-uid"]||[mode isEqual:@"large"]||[mode isEqual:@"large-mixed"]||[mode isEqual:@"multi"]||[mode isEqual:@"sq-present"]||[mode isEqual:@"sq-absent"]||[mode isEqual:@"sq-empty"]||[mode isEqual:@"sq-private"];
+ if([mode isEqual:@"read-only"]) {
+  chmod(output.fileSystemRepresentation,0700);
+  check(polls==0&&error.code==2&&[error.localizedDescription containsString:@"destination permissions"],@"refused before the batch, with the reason");
+ }
+ if([mode isEqual:@"blank-uid"]) check(polls==0&&foldersMade.count==0&&error.code==4&&[error.localizedDescription containsString:@"(0020,000D)"]
+  &&[error.localizedDescription containsString:@"(0020,000E)"]&&![error.localizedDescription containsString:@"(0010,0010)"],@"refused before any copy, naming the fields");
+ if([mode isEqual:@"destination"]) check(looks>=11&&filesSeen>0,@"the destination was looked into along the batch");
+ NSArray *left=workingFolders();
+ if([mode hasPrefix:@"working-folder-"]) {
+  check(left.count==1&&alerts.count==1&&[alerts[0] containsString:[left[0] lastPathComponent]],@"the folder that stays is told, with its path");
+  [NSFileManager.defaultManager fixtureRemove:left[0] error:NULL];
+ } else check(left.count==0&&alerts.count==0,@"no working folder left, and nothing to tell");
+ BOOL success=[mode isEqual:@"order"]||[mode isEqual:@"destination"]||[mode isEqual:@"working-folder-stays"]||[mode isEqual:@"success"]||[mode isEqual:@"mammography"]||[mode isEqual:@"mixed-encoding"]||[mode isEqual:@"duplicate-uid"]||[mode isEqual:@"large"]||[mode isEqual:@"large-mixed"]||[mode isEqual:@"multi"]||[mode isEqual:@"sq-present"]||[mode isEqual:@"sq-absent"]||[mode isEqual:@"sq-empty"]||[mode isEqual:@"sq-private"];
  if([mode hasPrefix:@"charset-"]) success=[mode isEqual:@"charset-success"];
  report(@"polls %ld publications %ld",(long)polls,(long)publications);
  report(@"result %@ %ld",result?@"dictionary":@"nil",(long)result.count);
@@ -486,11 +576,11 @@ int main(int argc,char **argv) { @autoreleasepool {
   NSArray *rows=error.userInfo[@"HorosAnonymizationFileResults"];
   check(rows.count==files.count,@"every requested input has a result");
   for(NSUInteger i=0;i<files.count;i++) check([rows[i][@"source"] isEqual:files[i]],@"result source and order");
-  if([mode isEqual:@"invalid"]||[mode isEqual:@"missing"]||[mode isEqual:@"publish-failure"])
+  if([mode isEqual:@"own-report"]||[mode isEqual:@"invalid"]||[mode isEqual:@"missing"]||[mode isEqual:@"publish-failure"])
    check([rows[1][@"outcome"] isEqual:@"failed"]&&[rows[0][@"outcome"] isEqual:@"not-exported"],@"specific failed file distinguished from batch rollback");
   if([mode isEqual:@"large-invalid"])
    check([rows.lastObject[@"outcome"] isEqual:@"failed"]&&[[rows filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"outcome == 'failed'"]] count]==1,@"only the final invalid input is marked failed in a large batch");
-  if([mode hasPrefix:@"cancel-"]) check([error.domain isEqual:NSCocoaErrorDomain]&&error.code==NSUserCancelledError,@"cancellation distinguished");
+  if([mode hasPrefix:@"cancel-"]||[mode isEqual:@"working-folder-cancelled"]) check([error.domain isEqual:NSCocoaErrorDomain]&&error.code==NSUserCancelledError,@"cancellation distinguished");
   else check(error.localizedDescription.length>0,@"explicit failure");
   if([mode isEqual:@"unsupported-tag"])check([error.localizedDescription containsString:@"(0028,0010)"],@"failed tag identified");
   if([mode isEqual:@"encoding"])check([error.localizedDescription containsString:@"character set"],@"encoding failure identified");
@@ -499,8 +589,7 @@ int main(int argc,char **argv) { @autoreleasepool {
    check([error.localizedDescription containsString:([mode hasPrefix:@"sq-private"]?@"(0011,1010)":@"(0008,1110)")],@"failed sequence tag identified");
    for(NSDictionary *row in rows) check([row[@"outcome"] isEqual:@"failed"],@"each rejected sequence input is failed");
   }
-  for(NSString *p in [NSFileManager.defaultManager subpathsAtPath:output])
-   check(![p.pathExtension isEqual:@"dcm"],@"no partial export or staged DICOM left");
+  check(filesInOutput().count==0,@"no partial export or staged DICOM left");
  }
  NSLog(@"PASS %@: %@",mode,error.localizedDescription?:[NSString stringWithFormat:@"%ld complete outputs",(long)count]);
 } }
@@ -549,7 +638,7 @@ def build(path, former, fail_empty_sequence=False):
     # The helper reads the panels' fields through PreferencesSource: the app's
     # own, over the stand-in graph that hands out the standard preferences.
     swift = [root/'Horos/Sources/ExportFolderNaming.swift'] + (
-        [] if former else [anonymization, gdcm_helper, process_graph_stand_in.source(path)])
+        [] if former else [anonymization, gdcm_helper, root/'Horos/Sources/MainActorCallbacks.swift', process_graph_stand_in.source(path)])
     run('xcrun', 'swiftc', '-parse-as-library', '-wmo', '-module-name', 'Horos', '-import-objc-header', common/'fixture-stubs.h',
         '-I', modules, *[a for i in includes for a in ('-Xcc', i)], '-Xcc', '-DHARNESS_FORMER' if former else '-DHARNESS_SWIFT',
         '-emit-objc-header-path', path/'Horos-Swift.h', '-c', *swift, '-o', path/'swift.o')
@@ -753,7 +842,7 @@ with tempfile.TemporaryDirectory(prefix='horos-anonymization-dcmtk-') as tmp:
     assert helpers.returncode == 0, helpers.stdout
     if compare:
         same('helpers', helpers, execute(former, 'helpers'), None, None)
-    modes = ['success', 'mixed-encoding', 'multi'] if '--charsets' in sys.argv else sequence_modes if '--empty-sequences' in sys.argv else ['success','duplicate-uid','duplicate-path','invalid','missing','no-tags','unsupported-tag','encoding','mixed-encoding','multi','write-failure','publish-failure','cancel-copy','cancel-publish','cancel-final'] + sequence_modes + (['large'] if '--large' in sys.argv else []) + (['large-mixed','large-invalid'] if '--large-mixed' in sys.argv else [])
+    modes = ['success', 'mixed-encoding', 'multi'] if '--charsets' in sys.argv else sequence_modes if '--empty-sequences' in sys.argv else ['success','mammography','duplicate-uid','duplicate-path','invalid','own-report','missing','no-tags','blank-uid','unsupported-tag','encoding','mixed-encoding','multi','publish-failure','cancel-copy','cancel-publish','cancel-final'] + staging_modes + sequence_modes + (['large'] if '--large' in sys.argv else []) + (['large-mixed','large-invalid'] if '--large-mixed' in sys.argv else [])
     for mode in modes:
         # multi runs in folders whose names defaultCStringEncoding cannot hold:
         # GDCM got a NULL file name from them.
@@ -784,6 +873,14 @@ with tempfile.TemporaryDirectory(prefix='horos-anonymization-dcmtk-') as tmp:
                 if mode!='sq-private-absent':
                     ds.add_new((0x11,0x1010),'SQ',pydicom.sequence.Sequence([copy.deepcopy(item)]))
                 sequence_inputs[str(ds.SOPInstanceUID)]=copy.deepcopy(ds)
+            if mode=='mammography':
+                # A tomosynthesis and the 2D mammogram of the same study.
+                ds.SOPClassUID=ds.file_meta.MediaStorageSOPClassUID=pydicom.uid.BreastTomosynthesisImageStorage if index==0 else pydicom.uid.DigitalMammographyXRayImageStorageForPresentation
+                ds.Modality='MG'
+            if mode=='own-report' and index==1:
+                # One of the app's own structured reports in the batch: refused, with nothing of the batch left.
+                ds.SOPClassUID=ds.file_meta.MediaStorageSOPClassUID=pydicom.uid.BasicTextSRStorage
+                ds.SeriesDescription='OsiriX Annotations SR'
             expected[(str(ds.SOPInstanceUID),int(ds.InstanceNumber))]=hashlib.sha256(ds.PixelData).hexdigest()
             ds.save_as(input_dir/name,enforce_file_format=True)
         if mode in ['invalid','large-invalid']: (input_dir/('two.dcm' if count==2 else f'image-{count-1:05d}.dcm')).write_bytes(b'synthetic invalid DICOM\n')
@@ -796,12 +893,12 @@ with tempfile.TemporaryDirectory(prefix='horos-anonymization-dcmtk-') as tmp:
         assert all(hashlib.sha256(p.read_bytes()).hexdigest()==h for p,h in before.items())
         # multi's dates are DICOM strings; the former wrote DT as
         # the NSDate's description, so the two cannot match there.
-        if compare and mode!='multi' and mode not in sequence_modes:
+        if compare and mode not in ('multi','own-report','blank-uid','mammography') and mode not in staging_modes and mode not in sequence_modes:
             output_former=case/'output-former';output_former.mkdir()
             done_former=execute(former,mode,input_dir,output_former,count,timing=timing)
             assert all(hashlib.sha256(p.read_bytes()).hexdigest()==h for p,h in before.items())
             same(mode,done,done_former,output,output_former)
-        if mode in ['success','mixed-encoding','duplicate-uid','multi','large','large-mixed'] or mode in sequence_success:
+        if mode in ['success','mammography','mixed-encoding','duplicate-uid','multi','large','large-mixed'] or mode in sequence_success:
             files=list(output.rglob('*.dcm'));assert len(files)==count
             actual={}
             for p in files:
@@ -950,6 +1047,8 @@ with tempfile.TemporaryDirectory(prefix='horos-anonymization-dcmtk-') as tmp:
         ('public-sq-empty', [[0x8, 0x1140]], ((0x8, 0x1140),), lambda d: (0x8, 0x1140) in d and d[0x8, 0x1140].VR == 'SQ' and len(d.ReferencedImageSequence) == 0),
         ('public-sq-absent', [[0x8, 0x1110]], ((0x8, 0x1110),), lambda d: (0x8, 0x1110) in d and d[0x8, 0x1110].VR == 'SQ' and len(d.ReferencedStudySequence) == 0),
         ('sop-instance', [[0x8, 0x18, '1.2.826.0.1.3680043.10.543.999']], ((0x8, 0x18),), lambda d: str(d.SOPInstanceUID).endswith('.999')),
+        ('study-uid', [[0x20, 0xd, '1.2.826.0.1.3680043.10.543.998']], ((0x20, 0xd),), lambda d: str(d.StudyInstanceUID).endswith('.998')),
+        ('series-uid', [[0x20, 0xe, '1.2.826.0.1.3680043.10.543.997']], ((0x20, 0xe),), lambda d: str(d.SeriesInstanceUID).endswith('.997')),
         ('sop-class', [[0x8, 0x16, str(pydicom.uid.MRImageStorage)]], ((0x8, 0x16),), lambda d: d.SOPClassUID == pydicom.uid.MRImageStorage),
     ]:
         ds = fixture()
@@ -965,10 +1064,19 @@ with tempfile.TemporaryDirectory(prefix='horos-anonymization-dcmtk-') as tmp:
         ('meta-selected', [[0x2, 0x3, '1.2.3']]),
         ('directory-group', [[0x4, 0x1130, 'QA']]),
         ('unknown-public', [[0x8, 0x9999, 'QA']]),
+        ('blank-study-uid', [[0x20, 0xd]]),
+        ('blank-series-uid', [[0x20, 0xe, '']]),
     ]:
         ds = fixture()
         ds.add_new((0x8, 0x9999), 'LO', 'unknown retained')
         single(label, ds, selections, failures=1)
+    # A file that came without the identifiers of its exam and series is
+    # anonymized as before when they are not among the fields.
+    ds = fixture()
+    del ds.StudyInstanceUID
+    ds.SeriesInstanceUID = ''
+    actual = single('no-exam-identifiers', ds, [[0x10, 0x10, 'QA']], ignored=((0x10, 0x10),))
+    assert actual.PatientName == 'QA' and 'StudyInstanceUID' not in actual
     ds = fixture()
     ds[0x10, 0x10].VR = 'US'
     ds[0x10, 0x10].value = 42
@@ -994,6 +1102,44 @@ with tempfile.TemporaryDirectory(prefix='horos-anonymization-dcmtk-') as tmp:
             ds.SOPInstanceUID = ''
         selections = [[0x8, 0x18]] if label == 'empty-selected-sop-instance' else [[0x10, 0x10, 'QA']]
         single(label, ds, selections, failures=1, written=False)
+    # A tomosynthesis: enhanced multiframe, its geometry in functional groups.
+    ds = fixture()
+    ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = pydicom.uid.BreastTomosynthesisImageStorage
+    ds.Modality = 'MG'
+    ds.Rows = ds.Columns = 32
+    ds.NumberOfFrames = 3
+    ds.PixelData = b''.join(struct.pack('<H', i % 4096) for i in range(32*32*3))
+    measures = pydicom.Dataset()
+    measures.SliceThickness = '1'
+    measures.PixelSpacing = [0.1, 0.1]
+    shared = pydicom.Dataset()
+    shared.PixelMeasuresSequence = [measures]
+    ds.SharedFunctionalGroupsSequence = [shared]
+    frames = []
+    for index in range(3):
+        position = pydicom.Dataset()
+        position.ImagePositionPatient = [0, 0, index]
+        frame = pydicom.Dataset()
+        frame.PlanePositionSequence = [position]
+        frames.append(frame)
+    ds.PerFrameFunctionalGroupsSequence = frames
+    actual = single('tomosynthesis', ds, [[0x10, 0x10, 'QA'], [0x10, 0x20, 'ANON']], ignored=((0x10, 0x10), (0x10, 0x20)))
+    assert (actual.PatientName, actual.PatientID) == ('QA', 'ANON')
+    # The app's own structured reports identify the patient in their content:
+    # none is written, whatever fields are chosen. Other reports go as before.
+    for label, storage, description, document, written in [
+        ('own-annotations', pydicom.uid.BasicTextSRStorage, 'OsiriX Annotations SR', True, False),
+        ('own-report-link', pydicom.uid.BasicTextSRStorage, 'OsiriX Report SR', False, False),
+        ('own-renamed', pydicom.uid.ComprehensiveSRStorage, 'Renamed', True, False),
+        ('other-report', pydicom.uid.EnhancedSRStorage, 'Measurements', False, True),
+    ]:
+        ds = fixture()
+        ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = storage
+        ds.SeriesDescription = description
+        if document:
+            ds.EncapsulatedDocument = b'<plist>QA^Original</plist> '
+        actual = single(label, ds, [[0x10, 0x10, 'QA']], failures=0 if written else 1, written=written, ignored=((0x10, 0x10),))
+        assert not written or actual.PatientName == 'QA', label
     ds = fixture()
     del ds.SOPClassUID
     del ds.SOPInstanceUID

@@ -99,8 +99,19 @@ public final class CPRCurvedPath: NSObject, NSCopying, NSSecureCoding {
     /// Always an N3MutableBezierPath, as the header types it: -initWithCoder:
     /// keeps a mutable copy of the N3BezierPath that -encodeWithCoder: wrote,
     /// which the former class held as it was.
-    private var _bezierPath: N3MutableBezierPath?
-    private var _nodes = NSMutableArray()
+    private(set) var _bezierPath: N3MutableBezierPath?
+    // SDK clients can clear the array through its exported offset. Keep the
+    // API's nonoptional, mutable collection even after such a write.
+    private(set) var nodeStorage: NSMutableArray?
+    private var _nodes: NSMutableArray {
+        get {
+            if let nodeStorage { return nodeStorage }
+            let empty = NSMutableArray()
+            nodeStorage = empty
+            return empty
+        }
+        set { nodeStorage = newValue }
+    }
     private var _nodeRelativePositions: NSArray? // NSNumbers with a cache of the nodes' relative positions;
 
     private var _baseDirection = N3Vector()
@@ -139,7 +150,7 @@ public final class CPRCurvedPath: NSObject, NSCopying, NSSecureCoding {
 
     public override init() {
         _bezierPath = N3MutableBezierPath()
-        _nodes = NSMutableArray()
+        nodeStorage = NSMutableArray()
         _nodeRelativePositions = NSMutableArray()
         _transverseSectionPosition = 0.5
         _transverseSectionSpacing = 2
@@ -155,36 +166,36 @@ public final class CPRCurvedPath: NSObject, NSCopying, NSSecureCoding {
     /// The classes of the values archived under every key but "bezierPath".
     private static let archivedValueClasses: [AnyClass] = [NSArray.self, NSDictionary.self, NSNumber.self, NSString.self]
 
+    /// The vector archived as a dictionary of its components; zero without one.
+    private static func vector(archived value: Any?) -> N3Vector {
+        var vector = N3VectorZero
+        N3VectorMakeWithDictionaryRepresentation((value as? NSDictionary).map { $0 as CFDictionary }, &vector)
+        return vector
+    }
+
     @objc(initWithCoder:)
     public required init?(coder decoder: NSCoder) {
         super.init()
 
         let nodes = NSMutableArray()
-        var initialNormal = N3Vector()
         let nodesAsDictionaries = decoder.decodeObject(of: Self.archivedValueClasses, forKey: "nodesAsDictionaries") as? NSArray
         for nodeDictionary in nodesAsDictionaries ?? [] {
-            var node = N3VectorZero
-            N3VectorMakeWithDictionaryRepresentation((nodeDictionary as? NSDictionary).map { $0 as CFDictionary }, &node)
-            nodes.add(NSValue(n3Vector: node)!)
+            nodes.add(NSValue(n3Vector: Self.vector(archived: nodeDictionary))!)
         }
 
         _bezierPath = (decoder.decodeObject(of: [N3BezierPath.self, N3MutableBezierPath.self], forKey: "bezierPath") as? N3BezierPath)?.mutableCopy() as? N3MutableBezierPath
-        _nodes = nodes
+        nodeStorage = nodes
         _nodeRelativePositions = decoder.decodeObject(of: Self.archivedValueClasses, forKey: "nodeRelativePositions") as? NSArray
 
         if decoder.containsValue(forKey: "initialNormalDictionary") { // older versions saved this out
-            initialNormal = N3VectorZero
-            N3VectorMakeWithDictionaryRepresentation(decoder.decodeObject(of: Self.archivedValueClasses, forKey: "initialNormalDictionary").flatMap { $0 as? NSDictionary }.map { $0 as CFDictionary }, &initialNormal)
-            setInitialNormal(initialNormal)
+            setInitialNormal(Self.vector(archived: decoder.decodeObject(of: Self.archivedValueClasses, forKey: "initialNormalDictionary")))
         }
 
         if decoder.containsValue(forKey: "baseDirectionDictionary") {
             // Into the base direction itself: the former class read it into
             // initialNormal, and every decoded path had a zero base direction,
             // hence a zero initial normal.
-            var baseDirection = N3VectorZero
-            N3VectorMakeWithDictionaryRepresentation(decoder.decodeObject(of: Self.archivedValueClasses, forKey: "baseDirectionDictionary").flatMap { $0 as? NSDictionary }.map { $0 as CFDictionary }, &baseDirection)
-            _baseDirection = baseDirection
+            _baseDirection = Self.vector(archived: decoder.decodeObject(of: Self.archivedValueClasses, forKey: "baseDirectionDictionary"))
         }
 
         if decoder.containsValue(forKey: "angle") {
@@ -199,7 +210,7 @@ public final class CPRCurvedPath: NSObject, NSCopying, NSSecureCoding {
 
     private init(curvedPath: CPRCurvedPath) {
         _bezierPath = curvedPath._bezierPath?.mutableCopy() as? N3MutableBezierPath
-        _nodes = curvedPath._nodes.mutableCopy() as! NSMutableArray
+        nodeStorage = curvedPath._nodes.mutableCopy() as? NSMutableArray
         _nodeRelativePositions = curvedPath._nodeRelativePositions?.mutableCopy() as? NSArray
         _baseDirection = curvedPath._baseDirection
         _angle = curvedPath._angle
@@ -378,7 +389,23 @@ public final class CPRCurvedPath: NSObject, NSCopying, NSSecureCoding {
 
         _nodes.add(NSValue(n3Vector: node)!)
 
-        self.bezierPath = _pathFromNodes()
+        _nodesDidChange()
+    }
+
+    /// Adds the nodes one by one, and rebuilds the path once.
+    func addPatientNodes(_ nodes: some Sequence<N3Vector>) {
+        rebuildingPathOnce {
+            for node in nodes { addPatientNode(node) }
+        }
+    }
+
+    /// Runs `change`, which edits the nodes of the path, with
+    /// holdsPathRebuild set.
+    func rebuildingPathOnce(_ change: () -> Void) {
+        let held = holdsPathRebuild
+        holdsPathRebuild = true
+        change()
+        holdsPathRebuild = held
     }
 
     /// Returns the node index of the inserted node.
@@ -429,13 +456,15 @@ public final class CPRCurvedPath: NSObject, NSCopying, NSSecureCoding {
 
     private var _pathNeedsRebuild = false
 
-    /// While true, removeNode(at:) and insertPatientNode(_:at:) change the
-    /// nodes only, and the path is not rebuilt: only the nodes may be read.
+    /// While true, addPatientNode(_:), insertPatientNode(_:at:),
+    /// moveNode(at:to:) and removeNode(at:) change the nodes only, and the
+    /// path is not rebuilt: only the nodes may be read.
     /// Set back to false, it rebuilds the path from the nodes once if they
     /// changed, and the path and the nodes' relative positions are those the
-    /// last edit would have given. Each rebuild measures the path up to every
-    /// node, so the Path Assistant's simplification slider, which removes or
-    /// restores a node at a time, rebuilt a path of 200 nodes up to 200 times.
+    /// last edit would have given. Each rebuild measures the whole path, so the
+    /// Path Assistant's simplification slider, which removes or restores a
+    /// node at a time, rebuilt a path of 200 nodes up to 200 times, and the
+    /// import of a centerline of 1,000 points rebuilt it 1,000 times.
     var holdsPathRebuild = false {
         didSet {
             if holdsPathRebuild == false && _pathNeedsRebuild {
@@ -445,9 +474,8 @@ public final class CPRCurvedPath: NSObject, NSCopying, NSSecureCoding {
         }
     }
 
-    /// The path rebuilt from the nodes after removeNode(at:) or
-    /// insertPatientNode(_:at:), or, while holdsPathRebuild, once it is
-    /// released.
+    /// The path rebuilt from the nodes after an edit of them, or, while
+    /// holdsPathRebuild, once it is released.
     private func _nodesDidChange() {
         if holdsPathRebuild {
             _pathNeedsRebuild = true
@@ -486,7 +514,7 @@ public final class CPRCurvedPath: NSObject, NSCopying, NSSecureCoding {
 
             _nodes.replaceObject(at: Int(bitPattern: element), with: NSValue(n3Vector: node)!)
 
-            self.bezierPath = _pathFromNodes()
+            _nodesDidChange()
         } else if token == CPRCurvedPathControlTokenTransverseSection {
             _transverseSectionPosition = relativePosition(for: point, transform: transform)
         } else if token == CPRCurvedPathControlTokenTransverseSpacing {

@@ -224,15 +224,18 @@ processGraph.databaseIngest.requestImport()
 let idiomRatchetProbe = "addFiles(atPaths: incomingDirPath"
 '''}))
 
+# Measure each mutation against the actual size before the extension.
+# The checkout's own deviations were reported separately above.
+hub_control = dict(registry, hub_classes=summary['hub_classes'])
 refused('a hub class spread into a new Swift extension file', 'hub class ViewerController rose',
         check({'Horos/Sources/ViewerController+IdiomRatchetProbe.swift':
-               'extension ViewerController {\n    func idiomRatchetProbe() {}\n}\n'}))
+               'extension ViewerController {\n    func idiomRatchetProbe() {}\n}\n'}, with_registry=hub_control))
 refused('a hub class spread into a new Objective-C category', 'hub class DCMView rose',
         check({'Horos/Sources/DCMView+IdiomRatchetProbe.m':
-               '@implementation DCMView (IdiomRatchetProbe)\n- (void)idiomRatchetProbe {}\n@end\n'}))
+               '@implementation DCMView (IdiomRatchetProbe)\n- (void)idiomRatchetProbe {}\n@end\n'}, with_registry=hub_control))
 refused('a hub class spread through a typealias', 'hub class BrowserController rose',
         check({probe: 'typealias IdiomRatchetBrowser = BrowserController\n'
-                      'extension IdiomRatchetBrowser {\n    func idiomRatchetProbe() {}\n}\n'}))
+                      'extension IdiomRatchetBrowser {\n    func idiomRatchetProbe() {}\n}\n'}, with_registry=hub_control))
 refused('a new file above 2,000 lines', f'{probe} is a new file above {indicator.LARGE} lines',
         check({probe: '\n' * (indicator.LARGE + 1)}))
 
@@ -312,7 +315,11 @@ refused('a fall --lower cannot split without saying both numbers',
 refused('a fall --lower cannot split without saying what to edit', 'by hand, to 2 in all', found)
 if any('(--lower does)' in problem for problem in found if problem.startswith(probe + ':')):
     fail('the ratchet sends a fall --lower does not write to --lower')
-left = [entry for entry in indicator.undecided(split_summary(2), both) if entry[0] == probe]
+def undecided_probe(lines, entries):
+    return [entry for entry in indicator.undecided(split_summary(lines), entries) if entry[0] == probe]
+
+
+left = undecided_probe(2, both)
 if left != [(probe, 'force_cast', 2, 1, 2)]:
     fail(f'--lower does not report the fall it cannot split: {left}')
 counts, lower = split_lowered(2, 1, 2)
@@ -320,12 +327,29 @@ if counts != (2, 1):
     fail(f'--lower guessed which line went away: files and exception became {counts}, not (2, 1)')
 refused('the registry --lower left undecided', f'{probe}: force_cast fell from 3 to 2',
         check({probe: split_text(2)}, with_registry=lower))
-if {name: value for name, value in lower['files'].items() if name != probe} != registry['files'] \
-        or {name: value for name, value in lower['exceptions'].items() if name != split_key} != registry['exceptions']:
-    fail('--lower changed other entries while it left a fall undecided')
+# A checkout can have unrelated reductions of its own. Compare the same
+# checkout with and without the ambiguous reduction, including a second
+# file whose count should fall even when all tracked files already match.
+control_path = 'Horos/Sources/IdiomRatchetControl.swift'
+control = dict(files, **{control_path: indicator.measure_file(control_path, split_text(2))})
+
+
+def with_control(entries):
+    return dict(entries, files=dict(entries['files'], **{control_path: {'force_cast': 3}}))
+
+
+expected = indicator.lowered(indicator.summarize(control), with_control(registry))
+control[probe] = indicator.measure_file(probe, split_text(2))
+actual = indicator.lowered(indicator.summarize(control), with_control(both))
+if expected['files'].get(control_path) != {'force_cast': 2}:
+    fail('--lower left an unambiguous reduction pending')
+expected['files'][probe] = both['files'][probe]
+expected['exceptions'][split_key] = both['exceptions'][split_key]
+if actual != expected:
+    fail('--lower treated unrelated entries differently in the presence of an ambiguous reduction')
 for listed, excepted, edit in ((1, 1, 'the files entry'), (2, 0, 'the exception')):
     accepted(f'a fall split by hand, taken from {edit}', check({probe: split_text(2)}, with_registry=split_registry(listed, excepted)))
-if indicator.undecided(split_summary(3), both) or indicator.undecided(split_summary(4), both):
+if undecided_probe(3, both) or undecided_probe(4, both):
     fail('--lower holds back a pattern that did not fall')
 # What needs no guess is written as before.
 for listed, excepted, lines, expected, name in ((2, 1, 0, (0, 0), 'every line gone'), (0, 3, 2, (0, 2), 'an exception alone'),
@@ -333,7 +357,7 @@ for listed, excepted, lines, expected, name in ((2, 1, 0, (0, 0), 'every line go
     counts, lower = split_lowered(listed, excepted, lines)
     if counts != expected:
         fail(f'--lower with {name}: files and exception became {counts}, not {expected}')
-    if indicator.undecided(split_summary(lines), split_registry(listed, excepted)):
+    if undecided_probe(lines, split_registry(listed, excepted)):
         fail(f'--lower holds back {name}')
     accepted(f'the registry lowered by --lower with {name}', check({probe: split_text(lines)}, with_registry=lower))
 

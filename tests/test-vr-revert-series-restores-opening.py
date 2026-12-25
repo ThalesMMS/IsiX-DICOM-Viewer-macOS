@@ -262,7 +262,9 @@ for case in ['case .linear: return NSLocalizedString("Linear Table", comment: ""
         failures.append(f'the opacity tables by the presets\' names: {case}')
 apply = code(method(controller, '    public override func applyOpacityString(_ str: String!) {'))
 presets = read('Modules/IsiXPreferences/Sources/DefaultPreferences+ImagePresets.swift')
-if 'if AnyLanguage.says(str, "Linear Table")' not in apply or 'opacityTablePresets[str]' not in apply or \
+table = code(method(controller, '    final func opacityTable(named name: String?) -> (name: String, points: [String]) {'))
+if 'opacityTable(named: str)' not in apply or 'AnyLanguage.says(name, "Linear Table")' not in table or \
+        'opacityTablePresets[name]' not in table or \
         '"Logarithmic Inverse Table": OpacityTablePreset(' not in presets:
     failures.append('premise: the opacity presets are found by their English names, only "Linear Table" translated')
 

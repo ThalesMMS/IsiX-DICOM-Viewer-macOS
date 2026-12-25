@@ -61,14 +61,14 @@ public enum VolumeViewButtons {
     /// rotation, and the curved path in the curved MPR), the volume view's 3D
     /// rotation and the blended window level its hidden volume view answers,
     /// and the ROIs it draws. It has no patient crosshair, none of the ROIs only
-    /// the 2D viewer draws (axis, dynamic angle, TAGT), and none of the tools
+    /// the 2D viewer draws (axis, TAGT), and none of the tools
     /// that act on the volume itself (3D point, scissors, bone removal): the
     /// hidden volume view would run them on the volume the planes are cut from.
     public static func planeTool(_ tool: Int16, curved: Bool) -> Int16 {
         switch tool {
         case 0, 1, 2, 3, 4, // window level, move, zoom, rotate, next
              7, 18, 22, // 3D rotation, the camera's 3D rotation, blended window level
-             5, 6, 9, 10, 11, 12, 13, 14, 15, 19, 20, 23, 24, 25: // the ROIs a plane draws
+             5, 6, 9, 10, 11, 12, 13, 14, 15, 19, 20, 23, 24, 25, 27: // the ROIs a plane draws
             return tool
         case 28 where curved: // the curved path
             return tool

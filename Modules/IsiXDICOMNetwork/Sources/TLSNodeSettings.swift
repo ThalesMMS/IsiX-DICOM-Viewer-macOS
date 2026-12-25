@@ -34,12 +34,23 @@ public struct TLSNodeSettings: Equatable, Sendable {
         guard enabled else { return }
         authenticated = Self.bool(parameters["TLSAuthenticated"])
         storedCertificateVerification = Self.int(parameters["TLSCertificateVerification"])
-        for case let suite as [AnyHashable: Any] in parameters["TLSCipherSuites"] as? [Any] ?? [] where Self.bool(suite["Supported"]) {
-            if let cipher = suite["Cipher"] as? String { cipherSuites.append(cipher) }
-        }
+        cipherSuites = Self.markedCipherSuites(in: parameters["TLSCipherSuites"])
         if Self.bool(parameters["TLSUseDHParameterFileURL"]) {
             dhParameterFile = parameters["TLSDHParameterFileURL"] as? String
         }
+    }
+
+    /// The suites marked in a saved choice, {Cipher, Supported} for each suite, in its order.
+    public static func markedCipherSuites(in saved: Any?) -> [String] {
+        (saved as? [Any] ?? []).compactMap { entry in
+            guard let suite = entry as? [AnyHashable: Any], bool(suite["Supported"]) else { return nil }
+            return suite["Cipher"] as? String
+        }
+    }
+
+    /// Whether Select All marks the suite. One without encryption is chosen by hand only.
+    public static func selectAllMarks(_ cipherSuite: String) -> Bool {
+        !cipherSuite.contains("_WITH_NULL_")
     }
 
     /// -boolValue of an NSNumber or an NSString; NO for anything else.

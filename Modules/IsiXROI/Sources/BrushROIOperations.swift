@@ -69,6 +69,58 @@ public struct BrushROIOperations: Sendable {
         return (target, Array(brushes.dropLast()))
     }
 
+    /// The separate regions of a mask of `width` x `height` bytes, the
+    /// largest first: the indices of the pixels of each. Pixels that touch
+    /// only at a corner are of two regions, as the contour of a mask has them.
+    public static func regions(of mask: UnsafePointer<UInt8>?, width: Int, height: Int) -> [[Int]] {
+        guard let mask, width > 0, height > 0 else { return [] }
+        var seen = [Bool](repeating: false, count: width * height)
+        var regions: [[Int]] = []
+        for start in 0..<width * height where mask[start] != 0 && !seen[start] {
+            seen[start] = true
+            var region = [start], next = 0
+            func take(_ pixel: Int) {
+                if mask[pixel] != 0, !seen[pixel] { seen[pixel] = true; region.append(pixel) }
+            }
+            while next < region.count {
+                let pixel = region[next], x = pixel % width
+                next += 1
+                if x > 0 { take(pixel - 1) }
+                if x < width - 1 { take(pixel + 1) }
+                if pixel >= width { take(pixel - width) }
+                if pixel < width * (height - 1) { take(pixel + width) }
+            }
+            regions.append(region)
+        }
+        // Regions of one size stay in the order they are met.
+        return regions.enumerated().sorted { ($1.element.count, $0.offset) < ($0.element.count, $1.offset) }.map(\.element)
+    }
+
+    /// Whether a mask of `width` x `height` bytes surrounds empty pixels,
+    /// which no outline of its regions tells.
+    public static func hasHole(in mask: UnsafePointer<UInt8>?, width: Int, height: Int) -> Bool {
+        guard let mask, width > 0, height > 0 else { return false }
+        // The empty pixels reached from outside, over a border of one pixel;
+        // at a corner too, where two painted pixels do not close a hole.
+        let side = width + 2, count = side * (height + 2)
+        var reached = [Bool](repeating: false, count: count)
+        for y in 0..<height {
+            for x in 0..<width where mask[y * width + x] != 0 { reached[(y + 1) * side + x + 1] = true }
+        }
+        reached[0] = true
+        var pending = [0]
+        while let pixel = pending.popLast() {
+            let x = pixel % side, y = pixel / side
+            for v in max(y - 1, 0)...min(y + 1, height + 1) {
+                for u in max(x - 1, 0)...min(x + 1, side - 1) where !reached[v * side + u] {
+                    reached[v * side + u] = true
+                    pending.append(v * side + u)
+                }
+            }
+        }
+        return reached.contains(false)
+    }
+
     /// The `numPoints` points of the closed polygon along `contour`, the
     /// contour of a brush mask in mask coordinates, moved by the corner of
     /// the mask in the image: evenly spread along the contour as

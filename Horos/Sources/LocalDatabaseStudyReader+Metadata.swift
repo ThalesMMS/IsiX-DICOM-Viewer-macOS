@@ -131,9 +131,26 @@ extension LocalDatabaseStudyReader: LocalMetadataQuerying {
             for key in query.primitiveKeys {
                 if let found = object.primitiveValue(forKey: key) { primitive[key] = metadataValue(found) }
             }
-            let files = query.includesFiles ? members(of: object, "pathsForForkedProcess").compactMap { $0 as? String } : []
+            var files = Set<String>()
+            var fileUIDs: [String: String] = [:]
+            if query.includesFiles {
+                func addImage(_ image: NSObject) {
+                    for case let path as String in members(of: image, "pathsForForkedProcess") where files.insert(path).inserted {
+                        fileUIDs[path] = value(of: image, at: "sopInstanceUID") as? String
+                    }
+                }
+                func addSeries(_ series: NSObject) {
+                    for case let image as NSObject in members(of: series, "images") { addImage(image) }
+                }
+                switch query.level {
+                case .study:
+                    for case let series as NSObject in members(of: object, "series") { addSeries(series) }
+                case .series: addSeries(object)
+                case .image: addImage(object)
+                }
+            }
             return LocalMetadataRecord(identifier: LocalRecordIdentifier(uri: object.objectID.uriRepresentation()),
-                                       level: query.level, values: values, primitiveValues: primitive, files: files)
+                                       level: query.level, values: values, primitiveValues: primitive, files: Array(files), fileUIDs: fileUIDs)
         }
         return LocalMetadataResult(records: records, matchCount: matchCount, stopped: stopped)
     }

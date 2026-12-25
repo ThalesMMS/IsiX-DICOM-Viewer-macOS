@@ -51,12 +51,6 @@ extension VRController {
         sendMailImage(vrView?.nsimage(false))
     }
 
-    /// The picture's JPEG at 0.9, as the export panels write it.
-    private func jpegData(_ image: NSImage?) -> Data? {
-        NSBitmapImageRep.representationOfImageReps(in: image?.representations ?? [], using: .jpeg,
-                                                    properties: [.compressionFactor: NSDecimalNumber(value: 0.9)])
-    }
-
     @objc(exportJPEG:)
     public final func exportJPEG(_ sender: Any!) {
         let panel = NSSavePanel()
@@ -69,18 +63,14 @@ extension VRController {
         }
         panel.begin { [self] result in
             guard result == .OK, let url = panel.url else { return }
-            try? jpegData(image)?.write(to: url, options: .atomic)
-            if processGraph.preferences[ReconstructionPreferences.opensViewer] { NSWorkspace.shared.open(url) }
+            PictureFileExport.save(image, as: .jpeg, to: url, opensFile: processGraph.preferences[ReconstructionPreferences.opensViewer])
         }
     }
 
     @objc(export2iPhoto:)
     public final func export2iPhoto(_ sender: Any!) {
         let image = vrView?.nsimage(false)
-        let path = ((browserWindowGraph?.database?.tempDirPath() ?? "") as NSString)
-            .appendingPathComponent("IsiX DICOM Viewer.jpg")
-        try? jpegData(image)?.write(to: URL(fileURLWithPath: path), options: .atomic)
-        Photos().importShowingFailure([path])
+        Photos().importShowingFailure(jpeg: PictureFileExport.data(of: image, as: .jpeg), temporaryDirectory: browserWindowGraph?.database?.tempDirPath())
     }
 
     @objc(exportTIFF:)
@@ -96,13 +86,13 @@ extension VRController {
         let preferences = processGraph.preferences
         panel.begin { result in
             guard result == .OK, let url = panel.url else { return }
-            try? image?.tiffRepresentation?.write(to: url)
-            if preferences[ReconstructionPreferences.opensViewer] { NSWorkspace.shared.open(url) }
+            PictureFileExport.save(image, as: .tiff, to: url, opensFile: preferences[ReconstructionPreferences.opensViewer])
         }
     }
 
     @objc(exportDICOMFile:)
     public final func exportDICOMFile(_ sender: Any!) {
+        guard reconstructionSource?.allowsVolumeOperation() != false else { return }
         vrView?.exportDICOM()
     }
 

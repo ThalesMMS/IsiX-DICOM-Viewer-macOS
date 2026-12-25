@@ -140,6 +140,11 @@ import Synchronization
         release(lease.holds.withLock { $0.removeValue(forKey: key.name) })
     }
 
+    /// Whether `owner` keeps a hold on `key`.
+    public func isHeld<Value>(_ key: PreferenceKey<Value>, by owner: AnyObject) -> Bool {
+        Lease.existing(of: owner, in: self)?.holds.withLock { $0[key.name] != nil } ?? false
+    }
+
     /// The holds an object keeps, which go with it. Kept by the object
     /// itself, as an associated object: it is released when the object is,
     /// on whatever thread that happens, and hands its holds to the main one.

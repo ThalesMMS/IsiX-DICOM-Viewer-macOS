@@ -122,7 +122,7 @@ extension DCMView {
         let bottomLeft = view.horosPixel(at: NSPoint(x: bounds.minX, y: bounds.minY), drawnIn: host)
 
         // The colours: those the PET CLUT mode gives a fused series (the PET
-        // blending CLUT under B/W Inverse, the series' own otherwise), with
+        // blending CLUT under B/W Inverse, its own otherwise or in colour), with
         // its alpha table, which the fusion factor and mode set; the view's
         // own CLUT for its image, opaque.
         var r: UnsafeMutablePointer<UInt8>?, g: UnsafeMutablePointer<UInt8>?, b: UnsafeMutablePointer<UInt8>?
@@ -226,10 +226,10 @@ extension DCMView {
                                                     redFactor: redFactor, greenFactor: greenFactor, blueFactor: blueFactor) {
                 // The former OpenGL texture load tabled a colour image's bytes before they were
                 // interpolated; a fused colour series always, with the fusion's
-                // alpha table and the colours blendingColorTables gives.
-                snapshot["colourTable"] = Data(PlanarPresentation.colourTable(red: r, green: g, blue: b, alpha: fused ? alpha : nil,
-                                                                             redFactor: redFactor, greenFactor: greenFactor,
-                                                                             blueFactor: blueFactor))
+                // alpha table and the colours blendingColorTables gives, unless it has them.
+                snapshot["colourTable"] = Data(fused && pix.hasItsColours
+                    ? PlanarPresentation.colouredPictureTable(alpha: alpha, redFactor: redFactor, greenFactor: greenFactor, blueFactor: blueFactor)
+                    : PlanarPresentation.colourTable(red: r, green: g, blue: b, alpha: fused ? alpha : nil, redFactor: redFactor, greenFactor: greenFactor, blueFactor: blueFactor))
             }
         }
         if !source.volumeSlab && pix.horosPlanarHasPresentationFilter() {
@@ -248,6 +248,13 @@ extension DCMView {
             snapshot["transferFunction"] = pix.transferTable
             snapshot["transferLevel"] = noScale ? 127 : pix.wl
             snapshot["transferWidth"] = noScale ? 256 : pix.ww
+            snapshot["transferInverted"] = pix.displayInverted
+        } else if !source.volumeSlab && !noScale && pix.drawsSigmoidWindow {
+            // A window that is a sigmoid is drawn the same way, through the
+            // table compute8bitRepresentation reads, over more than its width.
+            snapshot["transferFunction"] = SigmoidWindow.table
+            snapshot["transferLevel"] = pix.wl
+            snapshot["transferWidth"] = pix.ww * SigmoidWindow.span
             snapshot["transferInverted"] = pix.displayInverted
         }
         // A colour slab is already in the host's bytes; only a scalar one is

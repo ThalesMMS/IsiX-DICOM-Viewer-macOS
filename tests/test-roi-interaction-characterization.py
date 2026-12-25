@@ -29,11 +29,35 @@ like any other ROI's (see LABEL_RULE_CASE below).
 Another did too: a length or an area inside a 2D region of an ultrasound image
 is measured with that region's physical deltas, not with the image's pixel
 spacing, which is that of one region only (see US_REGION_CASES below).
+A text is picked where its letters are shown, upright in a view turned or
+mirrored too; the reference turned the area with the image, and on a display of
+two pixels a point took half of the text's width and height (see textClicks).
+Point positions in M-mode and spectral panels use the signed deltas and
+physical reference values (see US_POINT_EXPECTED below).
+For the synthetic image with physical spacing and no origin, the old renderer
+is given the expected scale suffix before layout. Its wrapping, drawing and
+hit testing still have to match down to the pixel.
 And the two-line ROI of type 27, now the Cobb's Angle tool, tells as its second
 angle the other angle its lines make, 180° less the first; the reference told
-360° less it (see SECOND_ANGLE below). The angle a Length showed with the
-Length before it, under a preference, is gone with that preference: the probe
-runs the reference with it off, so that two lengths are compared as lengths.
+360° less it (see SECOND_ANGLE below). It also tells the length of each line,
+which the old renderer is given before layout as the scale is. Both runs turn off the optional angle
+with the first Length so the baseline compares the lengths alone.
+The area of a polygon is summed in double precision from its first vertex, and
+the reference is given that sum, which may change the last digit of a label (see
+EXACT_AREA in tests/roi_harness.py).
+Merging two brushes keeps the last column and the last row of the union, which
+the reference dropped (see mergeWithLastPixels below), and a brush is picked by
+its pixels there too (see brushClicks below).
+A vertex added or deleted, by a click on the outline too, and a merge leave the
+statistics to be computed again; the reference kept those of the former outline or
+mask in the label, and is told to compute them (see addPoint, deletePoint, up and
+mergeWithLastPixels).
+The picture of a layer is one whose colours are not multiplied by their alpha, as
+those of a PNG are: the reference took the samples of any picture for such ones,
+and drew darker the translucent ones of a picture whose colours are multiplied
+(test-roi-layer-pictures.py has those).
+A corner of a rectangle dragged past the opposite side turns the rectangle over
+that side; the reference lost the fixed corner there (see crossings).
 Whether a ROI shows its label is its own choice, and drawing an angle no
 longer writes it (see LABEL_CHOICE_CASE below).
 The image of a patient-space length is placed where its points are the same in
@@ -43,6 +67,15 @@ corner of its first pixel, and the reference counted them from its position.
 `<git revision>` compares with that revision instead. Needs a Debug build of
 this checkout (HOROS_TEST_CONFIGURATION=Release for a Release one) and a
 window server session, for the overlay's view; without either it is skipped.
+
+A contour marked as made by Generate Missing ROIs loses the mark with each edit
+the user makes, and keeps it when it is only moved, rotated or resized by the
+application, its label is moved, or it is locked (see handEdits; the drag of the
+view is run by test-roi-missing-components.py).
+
+`--scale` runs just the current renderer with rulers, shapes and points. It
+checks the visible scale and its export code as measurements move between
+two ultrasound regions, and calibrated positions on the drawn point labels.
 
 `--harnesses DIR [revision]` only builds the two harnesses into DIR/reference
 and DIR/current, for a timing campaign with tools/ab_protocol.py: `harness
@@ -63,12 +96,17 @@ import roi_harness  # noqa: E402
 
 root = roi_harness.ROOT
 arguments = sys.argv[1:]
+scale_only = arguments == ['--scale']
+if scale_only:
+    arguments = []
 keep = dump = None
 if arguments[:1] == ['--harnesses']:
     keep, arguments = Path(arguments[1]), arguments[2:]
 if arguments[:1] == ['--dump']:
     dump, arguments = Path(arguments[1]), arguments[2:]
-if arguments:
+if scale_only:
+    reference = None
+elif arguments:
     reference = arguments[0]
 else:
     # The revision before ROI.m was removed; while it is here, this checkout.
@@ -81,7 +119,68 @@ except LookupError as error:
     print(f'skipped: {error}', file=sys.stderr)
     sys.exit(roi_harness.SKIPPED)
 
-PROBE = roi_harness.PRELUDE + r'''
+PROBE = roi_harness.PRELUDE + roi_harness.EXACT_AREA + r'''
+
+// Give the old renderer the known text on the ordinary synthetic image.
+// Leave the current renderer intact, and keep the original comparison for
+// other tools, patient-space lengths and hidden measurements. With names only,
+// the angles and the perpendicular lines tell theirs alone, as the others did.
+static void expectScaleOnReference( BOOL namesOnly)
+{
+    if( [ROI instancesRespondToSelector: NSSelectorFromString( @"measurementScaleCode")]) return;
+    SEL lines = NSSelectorFromString( @"displayedTextualLines");
+    Method method = class_getInstanceMethod( [ROI class], lines);
+    if( !method) return;
+    NSArray *(*original)( ROI *, SEL) = (void *)method_getImplementation( method);
+    if( namesOnly)
+    {
+        // The three kinds whose label told its measures all the same.
+        method_setImplementation( method, imp_implementationWithBlock( ^NSArray *(ROI *roi) {
+            if( roi.type == tAngle || roi.type == tDynAngle || roi.type == tTAGT)
+                roi.textualBoxLine2 = roi.textualBoxLine3 = roi.textualBoxLine4 = roi.textualBoxLine5 = nil;
+            return original( roi, lines);
+        }));
+        return;
+    }
+    method_setImplementation( method, imp_implementationWithBlock( ^NSArray *(ROI *roi) {
+        NSArray *result = original( roi, lines);
+        if( [view.curDCM hasUSRegions] || roi.textNameOnly || roi.displayCalciumScoring ||
+            [roi isKindOfClass: [HorosVolumeLengthROI class]]) return result;
+        if( roi.type == tDynAngle)
+        {
+            // The length of each line, which the reference did not tell: in its
+            // text lines, and in what it shows unless that is the primary measure.
+            BOOL physical = roi.pixelSpacingX > 0 && roi.pixelSpacingY > 0;
+            BOOL primary = [[NSUserDefaults standardUserDefaults] boolForKey: @"ROIPRIMARYMEASUREMENTONLY"];
+            NSString *(*told)( Class, SEL, float) = (void *)[ROI methodForSelector: @selector(formattedLength:)];
+            NSMutableArray *label = [[result mutableCopy] autorelease];
+            for( NSUInteger i = 0; i < 2; i++)
+            {
+                NSString *text = nil;
+                if( result.count > 3 + i) label[ 3 + i] = @"";
+                if( roi.points.count > 2*i + 1)
+                {
+                    NSPoint a = [roi.points[ 2*i] point], b = [roi.points[ 2*i + 1] point];
+                    text = [NSString stringWithFormat: @"Length %d: %@", (int) i + 1, physical
+                        ? told( [ROI class], @selector(formattedLength:), hypot( (b.x - a.x) * roi.pixelSpacingX, (b.y - a.y) * roi.pixelSpacingY) / 10)
+                        : [NSString stringWithFormat: @"%0.3f px", hypot( b.x - a.x, b.y - a.y)]];
+                    if( result.count > 3 + i && !primary) label[ 3 + i] = physical ? [text stringByAppendingString: @" · Scale ?"] : text;
+                }
+                if( i) roi.textualBoxLine5 = text; else roi.textualBoxLine4 = text;
+            }
+            return label;
+        }
+        switch( roi.type) {
+            case tMesure: case tROI: case tOval: case tPlain: case tCPolygon: case tPencil: case tOPolygon: break;
+            default: return result;
+        }
+        NSUInteger index = result.count == 1 ? 0 : (roi.type == tOPolygon ? 4 : 1);
+        if( index >= result.count || ![result[index] length]) return result;
+        NSMutableArray *label = [[result mutableCopy] autorelease];
+        label[index] = [label[index] stringByAppendingString: @" · Scale ?"];
+        return label;
+    }));
+}
 
 static NSDictionary *stateOf( ROI *roi)
 {
@@ -120,6 +219,23 @@ static NSMutableDictionary *cases;
 static NSMutableArray *trace;
 static ROI *current;
 static NSString *caseName;
+
+/// Whether the ROI is the reference's.
+static BOOL isReference( void) { return ![ROI instancesRespondToSelector: NSSelectorFromString( @"measurementScaleCode")]; }
+
+/// The two edits of a vertex. The reference left the statistics of the former
+/// outline in the label until something else measured it again.
+static void addPoint( NSPoint p)
+{
+    [current addPointUnderMouse: p scale: gScale];
+    if( isReference()) [current recompute];
+}
+static BOOL deletePoint( void)
+{
+    BOOL valid = [current deleteSelectedPoint];
+    if( isReference()) [current recompute];
+    return valid;
+}
 
 /// Records a step: what the call answered, the ROI's state, the notifications
 /// it posted, and, unless `draw` is NO, the frame drawn highlighted.
@@ -185,7 +301,10 @@ static void drag( NSString *what, NSPoint p, unsigned int modifiers)
 
 static void up( NSPoint p)
 {
+    NSUInteger vertices = current.points.count;
     id r = ATTEMPT( @([current mouseRoiUp: p scaleValue: gScale]));
+    // The second click on an outline adds a vertex there (see addPoint).
+    if( isReference() && current.points.count > vertices) [current recompute];
     step( [NSString stringWithFormat: @"up at %@", P( p)], r, YES);
 }
 
@@ -294,7 +413,7 @@ static void twoPointTool( NSString *name, ToolMode type)
     common();
     transform();
     [current setROIMode: ROI_selectedModify];
-    step( @"delete a point", ATTEMPT( @([current deleteSelectedPoint])), YES);
+    step( @"delete a point", ATTEMPT( @( deletePoint())), YES);
 }
 
 /// Where the point the ROI did not have in `before` is now, with the place it is expected at and
@@ -336,12 +455,12 @@ static void polygonTool( NSString *name, ToolMode type, double *xy, int count, B
     click( @"vertex", NSMakePoint( xy[ 4], xy[ 5]), NO);
     drag( @"vertex", NSMakePoint( xy[ 4] + 3.25, xy[ 5] - 2.5), 0);
     up( NSMakePoint( xy[ 4] + 3.25, xy[ 5] - 2.5));
-    [current addPointUnderMouse: NSMakePoint( xy[ 0] + (xy[ 2] - xy[ 0]) / 8, xy[ 1] + (xy[ 3] - xy[ 1]) / 8) scale: gScale];
+    addPoint( NSMakePoint( xy[ 0] + (xy[ 2] - xy[ 0]) / 8, xy[ 1] + (xy[ 3] - xy[ 1]) / 8));
     step( @"add a point under the mouse", nil, YES);
     click( @"vertex", NSMakePoint( xy[ 2], xy[ 3]), NO);
-    step( @"delete a point", ATTEMPT( @([current deleteSelectedPoint])), YES);
+    step( @"delete a point", ATTEMPT( @( deletePoint())), YES);
     [current setROIMode: ROI_selected];
-    step( @"delete the last point", ATTEMPT( @([current deleteSelectedPoint])), YES);
+    step( @"delete the last point", ATTEMPT( @( deletePoint())), YES);
     common();
     transform();
     // The last steps of the case, which nothing follows: a point added on the fourth segment,
@@ -350,13 +469,13 @@ static void polygonTool( NSString *name, ToolMode type, double *xy, int count, B
     {
         NSArray *before = [[current.points copy] autorelease];
         NSPoint a = [before[ 3] point], b = [before[ 4 % before.count] point];
-        [current addPointUnderMouse: NSMakePoint( (a.x + b.x) / 2, (a.y + b.y) / 2) scale: gScale];
+        addPoint( NSMakePoint( (a.x + b.x) / 2, (a.y + b.y) / 2));
         step( @"add a point on a later segment", placed( before, 4), NO);
         if( type != tOPolygon)
         {
             before = [[current.points copy] autorelease];
             a = [before.lastObject point]; b = [before[ 0] point];
-            [current addPointUnderMouse: NSMakePoint( (a.x + b.x) / 2, (a.y + b.y) / 2) scale: gScale];
+            addPoint( NSMakePoint( (a.x + b.x) / 2, (a.y + b.y) / 2));
             step( @"add a point on the closing segment", placed( before, (int) before.count), NO);
         }
     }
@@ -389,12 +508,58 @@ static void rectangleTool( NSString *name, ToolMode type)
     click( @"centre", r.origin, NO);
     click( @"nothing", NSMakePoint( 2, 2), NO);
     common();
-    step( @"delete a point", ATTEMPT( @([current deleteSelectedPoint])), YES);
+    step( @"delete a point", ATTEMPT( @( deletePoint())), YES);
     begin( [name stringByAppendingString: @" transformed"], newROI( type));
     current.rect = NSMakeRect( 30.5, 28.25, 12.75, 9.5);
     [current setROIMode: ROI_selected];
     step( @"set", nil, YES);
     transform();
+}
+
+/// Merges `other` into `roi`. The reference took the lower right corners, which
+/// are the last pixels, for the end of the union, and dropped its last column
+/// and row; it is told one more, and the corner it leaves is then put back, so
+/// that what follows is compared on the same pixels, and measured on them.
+static void mergeWithLastPixels( ROI *roi, ROI *other)
+{
+    BOOL reference = isReference();
+    NSArray *corner = @[@"textureDownRightCornerX", @"textureDownRightCornerY"];
+    if( reference)
+        for( NSString *key in corner)
+        {
+            [roi setValue: @([[roi valueForKey: key] intValue] + 1) forKey: key];
+            [other setValue: @([[other valueForKey: key] intValue] + 1) forKey: key];
+        }
+    [roi mergeWithTexture: other];
+    if( reference) [roi recompute];
+    if( reference)
+    {
+        [roi setValue: @(roi.textureUpLeftCornerX + roi.textureWidth - 1) forKey: corner[ 0]];
+        [roi setValue: @(roi.textureUpLeftCornerY + roi.textureHeight - 1) forKey: corner[ 1]];
+    }
+}
+
+/// The pixels a click hits of a brush of w x h pixels at (20, 30), those `hole`
+/// numbers not painted: how many of the painted ones, and how many of the
+/// others, two pixels around the mask included.
+static NSString *brushClicks( int w, int h, int hole)
+{
+    unsigned char *mask = malloc( w * h);
+    memset( mask, 255, w * h);
+    if( hole >= 0) mask[ hole] = 0;
+    ROI *brush = [[[ROI alloc] initWithTexture: mask textWidth: w textHeight: h textName: @"tight" positionX: 20 positionY: 30
+                                       spacingX: 0.5 spacingY: 0.625 imageOrigin: NSMakePoint( -30.5, 12.25)] autorelease];
+    showAlone( brush);
+    int painted = 0, others = 0;
+    for( int y = -2; y < h + 2; y++) for( int x = -2; x < w + 2; x++)
+    {
+        [brush setROIMode: ROI_sleep];
+        long m = [brush clickInROI: NSMakePoint( 20.5 + x, 30.5 + y) : kSide / 2. : kSide / 2. : gScale : NO];
+        BOOL inside = x >= 0 && y >= 0 && x < w && y < h && mask[ y * w + x];
+        if( m == ROI_selected) { if( inside) painted++; else others++; }
+    }
+    free( mask);
+    return [NSString stringWithFormat: @"%dx%d: %d and %d", w, h, painted, others];
 }
 
 static void brushTool( void)
@@ -425,7 +590,7 @@ static void brushTool( void)
     ROI *other = [[[ROI alloc] initWithTexture: mask textWidth: w textHeight: h textName: @"other" positionX: 40 positionY: 35
                                        spacingX: 0.5 spacingY: 0.625 imageOrigin: NSMakePoint( -30.5, 12.25)] autorelease];
     free( mask);
-    [current mergeWithTexture: other];
+    mergeWithLastPixels( current, other);
     step( @"merge", nil, YES);
     [current addMarginToBuffer: 3];
     step( @"margin", nil, YES);
@@ -448,7 +613,8 @@ static void layerTool( void)
 {
     ROI *layer = [[[ROI alloc] initWithType: tLayerROI : 0.5 : 0.625 : NSZeroPoint] autorelease];
     NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes: NULL pixelsWide: 8 pixelsHigh: 6 bitsPerSample: 8 samplesPerPixel: 4
-                                                                       hasAlpha: YES isPlanar: NO colorSpaceName: NSDeviceRGBColorSpace bytesPerRow: 0 bitsPerPixel: 0] autorelease];
+                                                                       hasAlpha: YES isPlanar: NO colorSpaceName: NSDeviceRGBColorSpace
+                                                                   bitmapFormat: NSBitmapFormatAlphaNonpremultiplied bytesPerRow: 0 bitsPerPixel: 0] autorelease];
     for( int i = 0; i < rep.bytesPerRow * 6; i++) rep.bitmapData[ i] = (unsigned char)( i * 37 % 256) | ((i % 4 == 3) ? 0x80 : 0);
     NSImage *image = [[[NSImage alloc] initWithSize: NSMakeSize( 8, 6)] autorelease];
     [image addRepresentation: rep];
@@ -507,7 +673,7 @@ static void pointTool( void)
     nearMisses( NSMakePoint( 21.25, 33.5), NSMakePoint( 23.25, 33.5));
     click( @"nothing", NSMakePoint( 50, 5), NO);
     common();
-    step( @"delete", ATTEMPT( @([current deleteSelectedPoint])), YES);
+    step( @"delete", ATTEMPT( @( deletePoint())), YES);
 }
 
 static void fourPointTool( NSString *name, ToolMode type, double *xy)
@@ -531,7 +697,7 @@ static void fourPointTool( NSString *name, ToolMode type, double *xy)
     step( @"extra points", nil, YES);
     [current setROIMode: ROI_selectedModify];
     [current setValue: @5 forKey: @"selectedModifyPoint"];
-    step( @"delete", ATTEMPT( @([current deleteSelectedPoint])), YES);
+    step( @"delete", ATTEMPT( @( deletePoint())), YES);
 }
 
 static void tagtTool( void)
@@ -596,6 +762,127 @@ static void cobb( void)
     step( @"drawn", nil, YES);
 }
 
+/// Isolate the extra scale text from the legacy pixel-for-pixel fixture.
+/// It changes the label dimensions. Move the *same* ROI between regions.
+static NSArray *scaleLabels( void)
+{
+    NSMutableArray *labels = [NSMutableArray array];
+    ROI *ruler = newROI( tMesure);
+    double xy[] = {4, 10, 24, 10};
+    [ruler setPoints: myPoints( xy, 2)];
+    showAlone( ruler);
+    [ruler setROIMode: ROI_selected];
+    void (^record)(ROI*) = ^(ROI *roi) {
+        picture( @"scale", YES);
+        NSArray *lines = [roi valueForKey: @"measurementLabelLines"];
+        [labels addObject: @[[roi valueForKey: @"measurementScaleCode"], [lines componentsJoinedByString: @" "]]];
+    };
+    record( ruler);
+    // The Cobb's Angle on the same image, 0.5 mm a pixel: each length with the scale's source.
+    ROI *spine = newROI( tDynAngle);
+    double pair[] = {4, 10, 24, 10, 4, 30, 34, 30};
+    [spine setPoints: myPoints( pair, 4)];
+    showAlone( spine);
+    [spine setROIMode: ROI_selected];
+    record( spine);
+    showAlone( ruler);
+    [ruler setROIMode: ROI_selected];
+    ruler.pixelSpacingX = ruler.pixelSpacingY = 0;
+    record( ruler);
+    ProbeUSPix *us = (ProbeUSPix*) [ProbeUSPix pixWithSpacing: 1 originZ: 7];
+    ProbeUSRegion *left = [ProbeUSRegion format: 1 x0: 0 y0: 0 x1: 31 y1: 63 unitsX: 3 unitsY: 3];
+    ProbeUSRegion *right = [ProbeUSRegion format: 1 x0: 32 y0: 0 x1: 63 y1: 63 unitsX: 3 unitsY: 3];
+    left.physicalDeltaX = -0.05; right.physicalDeltaX = 0.1;
+    left.physicalDeltaY = right.physicalDeltaY = 0.1;
+    us.regions = @[left, right];
+    view.curDCM = us;
+    showAlone( ruler);
+    ruler.pixelSpacingX = ruler.pixelSpacingY = 1;
+    record( ruler);
+    xy[0] += 32; xy[2] += 32;
+    [ruler setPoints: myPoints( xy, 2)];
+    record( ruler);
+    xy[0] = 24; xy[2] = 44;
+    [ruler setPoints: myPoints( xy, 2)];
+    record( ruler);
+    ROI *box = newROI( tROI);
+    showAlone( box);
+    [box setROIMode: ROI_selected];
+    box.rect = NSMakeRect( 4, 10, 20, 10);
+    record( box);
+    box.rect = NSMakeRect( 36, 10, 20, 10);
+    record( box);
+    box.rect = NSMakeRect( 24, 10, 20, 10);
+    record( box);
+
+    showAlone( ruler);
+    ruler.displayCMOrPixels = YES;
+    record( ruler);
+    xy[0] = 4; xy[2] = 24;
+    [ruler setPoints: myPoints( xy, 2)];
+    record( ruler);
+
+    // A and B-C cross the boundary, while B and C each stay on one side.
+    ROI *tagt = newROI( tTAGT);
+    double segments[] = {26, 25, 26, 35, 38, 25, 38, 45, 24, 25, 44, 25};
+    [tagt setPoints: myPoints( segments, 6)];
+    showAlone( tagt);
+    [tagt setROIMode: ROI_selected];
+    record( tagt);
+
+    // The Cobb's Angle: a line in each panel, both in one, and one that crosses.
+    ROI *cobb = newROI( tDynAngle);
+    double lines[][ 8] = {{4, 10, 24, 10, 36, 20, 56, 20}, {36, 10, 56, 10, 36, 20, 56, 20}, {4, 10, 24, 10, 24, 20, 44, 20}};
+    showAlone( cobb);
+    [cobb setROIMode: ROI_selected];
+    for( int i = 0; i < 3; i++)
+    {
+        [cobb setPoints: myPoints( lines[ i], 4)];
+        record( cobb);
+    }
+
+    // The square fits when straight. The smoothed curve extends outside
+    // the calibrated panel despite all four control points being inside.
+    ProbeUSRegion *panel = [ProbeUSRegion format: 1 x0: 10 y0: 10 x1: 54 y1: 54 unitsX: 3 unitsY: 3];
+    panel.physicalDeltaX = panel.physicalDeltaY = 0.1;
+    us.regions = @[panel];
+    ROI *square = newROI( tCPolygon);
+    double vertices[] = {12, 12, 52, 12, 52, 52, 12, 52};
+    [square setPoints: myPoints( vertices, 4)];
+    showAlone( square);
+    [square setROIMode: ROI_selected];
+    square.isSpline = NO;
+    record( square);
+    square.isSpline = YES;
+    record( square);
+    return labels;
+}
+
+/// The two lines of a kind drawn click by click: what each press answers and
+/// the mode it leaves; then the fourth point dragged before the button is up.
+static NSArray *fourClicks( ToolMode type)
+{
+    ROI *roi = newROI( type);
+    showAlone( roi);
+    double at[] = {4, 10, 24, 10, 4, 30, 34, 30};
+    NSMutableArray *told = [NSMutableArray array];
+    for( int i = 0; i < 4; i++)
+    {
+        NSPoint p = NSMakePoint( at[ 2*i], at[ 2*i + 1]);
+        BOOL drawing = [roi mouseRoiDown: p : 0 : gScale];
+        long pressed = roi.ROImode;
+        if( i == 3)
+        {
+            p = NSMakePoint( 30, 40);
+            [roi mouseRoiDragged: p : 0 : gScale];
+        }
+        [roi mouseRoiUp: p scaleValue: gScale];
+        [told addObject: [NSString stringWithFormat: @"%d %ld %ld", drawing, pressed, (long) roi.ROImode]];
+    }
+    for( MyPoint *p in roi.points) [told addObject: [NSString stringWithFormat: @"%g,%g", p.point.x, p.point.y]];
+    return told;
+}
+
 static void ultrasound( void)
 {
     DCMPix *saved = [view.curDCM retain];
@@ -629,8 +916,15 @@ static void ultrasound( void)
         step( @"uncalibrated", nil, YES);
     }
     ProbeUSRegion *reference = us.regions[ 2];
+    reference.physicalDeltaY = 1.5;
+    begin( @"US point with positive delta", newROI( t2DPoint));
+    [current setROIMode: ROI_selected];
+    current.rect = NSMakeRect( 50, 50, 0, 0);
+    step( @"drawn", nil, YES);
+    reference.physicalDeltaY = -1.5;
     reference.isReferencePixelX0Present = NO;
     begin( @"US point without X reference", newROI( t2DPoint));
+    [current setROIMode: ROI_selected];
     current.rect = NSMakeRect( 50, 50, 0, 0);
     step( @"drawn", nil, YES);
     reference.isReferencePixelY0Present = NO;
@@ -702,7 +996,7 @@ static void volumeLength( void)
     click( @"label", a, YES);
     [current roiMove: NSMakePoint( 3, 3)];
     step( @"move", nil, YES);
-    step( @"delete", ATTEMPT( @([current deleteSelectedPoint])), YES);
+    step( @"delete", ATTEMPT( @( deletePoint())), YES);
     view.curDCM = [ProbePix pixWithSpacing: 0.5 originZ: 30];
     placeForPatientPoints( view.curDCM);
     step( @"another plane", nil, YES);
@@ -740,6 +1034,206 @@ static void creation( void)
     current = morph;
     [morph mouseRoiDown: NSMakePoint( 3, 3) : 0 : gScale];
     step( @"morphing comment cleared", morph.comments, NO);
+}
+
+/// The comment of a contour marked as generated after each thing done to it.
+static NSDictionary *handEdits( void)
+{
+    double square[] = { 10, 10, 30, 10, 30, 30, 10, 32};
+    NSDictionary *steps = @{
+        @"kept vertical flip": ^(ROI *r) { [r flipVertically: YES]; },
+        @"kept horizontal flip": ^(ROI *r) { [r flipVertically: NO]; },
+        @"kept new vertex": ^(ROI *r) { [r addPointUnderMouse: NSMakePoint( 20, 10) scale: gScale]; },
+        @"kept vertex removed": ^(ROI *r) { [r deleteSelectedPoint]; },
+        @"kept handle": ^(ROI *r) { [r clickInROI: NSMakePoint( 10, 10) : kSide / 2. : kSide / 2. : gScale : YES];
+            [r setROIMode: ROI_selectedModify]; [r mouseRoiDragged: NSMakePoint( 8, 8) : 0 : gScale]; },
+        @"generated move": ^(ROI *r) { [r roiMove: NSMakePoint( 3, 3)]; },
+        @"generated rotation": ^(ROI *r) { [r rotate: 10 : NSMakePoint( 20, 20)]; },
+        @"generated resize": ^(ROI *r) { [r resize: 1.5 : NSMakePoint( 20, 20)]; },
+        @"generated label": ^(ROI *r) { [r setTextBoxOffset: NSMakePoint( 5, 5)]; },
+        @"generated locked": ^(ROI *r) { r.locked = YES; [r flipVertically: YES]; }};
+    NSMutableDictionary *told = [NSMutableDictionary dictionary];
+    for( NSString *name in steps)
+    {
+        ROI *r = newROI( tCPolygon);
+        r.isSpline = NO;
+        [r setPoints: myPoints( square, 4)];
+        showAlone( r);
+        [r setROIMode: ROI_selected];
+        r.comments = @"morphing generated";
+        ((void (^)( ROI *)) steps[ name])( r);
+        told[ name] = r.comments ? r.comments : @"none";
+    }
+    return told;
+}
+
+/// A rectangle dragged by each corner to the mirror of that corner in the one
+/// opposite it, across first and then along, and back the same way: its frame
+/// at each turn of the way.
+static NSArray *crossings( void)
+{
+    NSMutableArray *told = [NSMutableArray array];
+    NSPoint corners[] = {{20, 20}, {20, 30}, {40, 30}, {40, 20}};
+    for( int i = 0; i < 4; i++)
+    {
+        ROI *r = newROI( tROI);
+        r.rect = NSMakeRect( 20, 20, 20, 10);
+        showAlone( r);
+        [r setROIMode: ROI_selected];
+        NSPoint a = corners[ i], o = corners[ (i + 2) % 4], past = NSMakePoint( 2 * o.x - a.x, 2 * o.y - a.y);
+        [r setROIMode: [r clickInROI: a : kSide / 2. : kSide / 2. : gScale : NO]];
+        NSPoint way[] = { a, NSMakePoint( past.x, a.y), past, NSMakePoint( past.x, a.y), a};
+        NSMutableArray *frames = [NSMutableArray array];
+        for( int leg = 1; leg < 5; leg++)
+        {
+            for( int k = 1; k <= 5; k++)
+                [r mouseRoiDragged: NSMakePoint( way[ leg-1].x + (way[ leg].x - way[ leg-1].x) * k / 5, way[ leg-1].y + (way[ leg].y - way[ leg-1].y) * k / 5) : 0 : gScale];
+            [frames addObject: [NSString stringWithFormat: @"%g,%g %gx%g", r.rect.origin.x, r.rect.origin.y, r.rect.size.width, r.rect.size.height]];
+        }
+        [told addObject: [frames componentsJoinedByString: @" | "]];
+    }
+    return told;
+}
+
+/// The points an outline has after each of three clicks at different places of
+/// it, locked or not: the first one selects it.
+static NSArray *outlineClicks( void)
+{
+    NSMutableArray *told = [NSMutableArray array];
+    double square[] = { 10, 10, 40, 10, 40, 40, 10, 40};
+    for( NSNumber *type in @[@(tCPolygon), @(tOPolygon), @(tPencil)]) for( int locked = 0; locked < 2; locked++)
+    {
+        ROI *r = newROI( (ToolMode) type.intValue);
+        r.isSpline = NO;
+        [r setPoints: myPoints( square, 4)];
+        r.locked = locked;
+        showAlone( r);
+        [r setROIMode: ROI_sleep];
+        NSMutableArray *counts = [NSMutableArray array];
+        for( int x = 16; x < 40; x += 8)
+        {
+            NSPoint p = NSMakePoint( x, 10);
+            long m = [r clickInROI: p : kSide / 2. : kSide / 2. : gScale : NO];
+            if( m != ROI_sleep) [r setROIMode: m];
+            [r mouseRoiUp: p scaleValue: gScale];
+            [counts addObject: [NSString stringWithFormat: @"%d%@", (int) r.points.count, r.ROImode == ROI_selected ? @"" : @" not selected"]];
+        }
+        [told addObject: [counts componentsJoinedByString: @" "]];
+    }
+    return told;
+}
+
+/// How a click far from every segment of a measure, one at the corner of the
+/// image, one on its line and one on a handle find it, in a large image shown
+/// at `scale`.
+static NSArray *clicksAtScale( float scale)
+{
+    double line[] = { 1000, 1000, 1000, 3000}, square[] = { 1000, 1000, 3000, 1000, 3000, 3000, 1000, 3000};
+    struct { NSString *name; ToolMode type; double *xy; int count; NSPoint on;} kinds[] = {
+        { @"length", tMesure, line, 2, {1000, 2000}}, { @"arrow", tArrow, line, 2, {1000, 2000}},
+        { @"rectangle", tROI, NULL, 0, {1000, 2000}}, { @"oval", tOval, NULL, 0, {3000, 2000}},
+        { @"closed polygon", tCPolygon, square, 4, {2000, 1000}}, { @"open polygon", tOPolygon, square, 4, {2000, 1000}},
+        { @"pencil", tPencil, square, 4, {2000, 1000}}};
+    NSMutableArray *told = [NSMutableArray array];
+    for( int i = 0; i < 7; i++)
+    {
+        ROI *r = newROI( kinds[ i].type);
+        r.isSpline = NO;
+        if( kinds[ i].xy) [r setPoints: myPoints( kinds[ i].xy, kinds[ i].count)];
+        else r.rect = kinds[ i].type == tOval ? NSMakeRect( 2000, 2000, 1000, 1000) : NSMakeRect( 1000, 1000, 2000, 2000);
+        showAlone( r);
+        NSPoint places[] = { NSMakePoint( 8000, 9000), NSMakePoint( 1, 1), kinds[ i].on, NSMakePoint( 1000, 1000)};
+        NSMutableArray *found = [NSMutableArray array];
+        for( int k = 0; k < 4; k++)
+        {
+            [r setROIMode: ROI_sleep];
+            long m = [r clickInROI: places[ k] : kSide / 2. : kSide / 2. : scale : NO];
+            [found addObject: m == ROI_sleep ? @"none" : m == ROI_selected ? @"line" : m == ROI_selectedModify ? @"handle" : @"other"];
+        }
+        [told addObject: [NSString stringWithFormat: @"%@: %@", kinds[ i].name, [found componentsJoinedByString: @" "]]];
+    }
+    return told;
+}
+
+/// A view turned and mirrored, whose conversions follow as DCMView's do.
+@interface TurnedView : ProbeView
+@end
+@implementation TurnedView
+- (NSPoint) ConvertFromGL2View:(NSPoint) a
+{
+    NSPoint p = [super ConvertFromGL2View: a];
+    double r = self.rotation * M_PI / 180;
+    NSPoint q = NSMakePoint( p.x * cos( r) - p.y * sin( r), p.x * sin( r) + p.y * cos( r));
+    return NSMakePoint( self.xFlipped ? -q.x : q.x, self.yFlipped ? -q.y : q.y);
+}
+- (NSPoint) ConvertFromView2GL:(NSPoint) a
+{
+    NSPoint q = NSMakePoint( self.xFlipped ? -a.x : a.x, self.yFlipped ? -a.y : a.y);
+    double r = self.rotation * M_PI / 180;
+    return [super ConvertFromView2GL: NSMakePoint( q.x * cos( r) + q.y * sin( r), q.y * cos( r) - q.x * sin( r))];
+}
+@end
+
+/// How many of the clicks on the letters of a text as the view shows them, from
+/// the first to the last, and of those around it, select it, in views turned
+/// and mirrored; then, on a display of one pixel a point and in a view not
+/// turned, the clicks that answer otherwise than by the ROI's rectangle.
+static NSArray *textClicks( void)
+{
+    NSMutableArray *told = [NSMutableArray array];
+    ProbeView *square = view;
+    TurnedView *turned = [[[TurnedView alloc] initWithFrame: square.frame] autorelease];
+    turned.curDCM = square.curDCM;
+    turned.currentTool = tWL;
+    [square addSubview: turned];
+    view = turned;
+    ROI *text = newROI( tText);
+    showAlone( text);
+    [text mouseRoiDown: NSMakePoint( 26, 30) : 0 : gScale];
+    [text mouseRoiUp: NSMakePoint( 26, 30) scaleValue: gScale];
+    text.name = @"A long text of a ROI";
+    // A click at a pixel of the picture, from its upper left corner.
+    BOOL (^hit)( double, double) = ^BOOL( double x, double y) {
+        [text setROIMode: ROI_sleep];
+        NSPoint p = [view ConvertFromView2GL: NSMakePoint( x + 0.5 - kFrame / 2., y + 0.5 - kFrame / 2.)];
+        return [text clickInROI: p : kSide / 2. : kSide / 2. : gScale : NO] == ROI_selected;
+    };
+    struct { float rotation; BOOL x, y; } views[] = { {0, NO, NO}, {90, NO, NO}, {45, NO, NO}, {180, NO, NO}, {0, YES, NO}, {0, NO, YES}, {30, YES, NO}, {90, NO, YES}};
+    for( int i = 0; i < 8; i++)
+    {
+        view.rotation = views[ i].rotation; view.xFlipped = views[ i].x; view.yFlipped = views[ i].y;
+        view.origin = NSMakePoint( 12, -8);
+        [text setROIMode: ROI_sleep];
+        NSDictionary *shown = picture( @"text clicks", NO);
+        long x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        sscanf( [shown[@"bounds"] UTF8String], "%ld,%ld,%ld,%ld", &x0, &y0, &x1, &y1);
+        int letters = 0, around = 0;
+        for( int c = 0; c < 5; c++) for( int l = 0; l < 3; l++)
+            letters += hit( x0 + 3 + (x1 - x0 - 6) * c / 4., y0 + 3 + (y1 - y0 - 6) * l / 2.);
+        // Past the margins of the text's picture, which are of 12 pixels at most.
+        for( int c = 0; c < 5; c++) around += hit( x0 + (x1 - x0) * c / 4., y0 - 16) + hit( x0 + (x1 - x0) * c / 4., y1 + 16);
+        for( int l = 0; l < 3; l++) around += hit( x0 - 16, y0 + (y1 - y0) * l / 2.) + hit( x1 + 16, y0 + (y1 - y0) * l / 2.);
+        [told addObject: [NSString stringWithFormat: @"%g%@%@: %@ %d and %d", views[ i].rotation, views[ i].x ? @" x" : @"", views[ i].y ? @" y" : @"",
+                          x1 - x0 > 150 ? @"wide" : @"not shown", letters, around]];
+    }
+    gBacking = 1;
+    view.rotation = 0; view.xFlipped = view.yFlipped = NO;
+    text.name = @"A long text of a ROI";
+    NSSize half = NSMakeSize( text.rect.size.width / (2 * gScale), text.rect.size.height / (2 * gScale));
+    int inside = 0, changed = 0;
+    for( double dx = -2 * half.width; dx < 2 * half.width; dx += 0.3717) for( double dy = -2 * half.height; dy < 2 * half.height; dy += 0.1719)
+    {
+        [text setROIMode: ROI_sleep];
+        BOOL selected = [text clickInROI: NSMakePoint( text.rect.origin.x + dx, text.rect.origin.y + dy) : kSide / 2. : kSide / 2. : gScale : NO] == ROI_selected;
+        BOOL expected = fabs( dx) < half.width && fabs( dy) < half.height;
+        inside += expected;
+        changed += selected != expected;
+    }
+    [told addObject: [NSString stringWithFormat: @"one pixel a point: %@, %d changed", inside > 100 ? @"scanned" : @"not scanned", changed]];
+    gBacking = 2;
+    [turned removeFromSuperview];
+    view = square;
+    return told;
 }
 
 /// A frame of fifteen ROIs drawn and labelled, and a drag of handles of four
@@ -835,8 +1329,8 @@ int main( int argc, const char **argv) { @autoreleasepool {
         @"ROIRegionThickness": @3, @"ROIRegionOpacity": @0.6, @"ROIRegionColorR": @0, @"ROIRegionColorG": @50000, @"ROIRegionColorB": @65535,
         @"ROIArrowThickness": @4, @"ROIColorRotation": @NO, @"ANNOTATIONS": @2,
         @"ROITEXTIFSELECTED": @(second), @"ROITextIfMouseIsOver": @NO, @"ROITEXTNAMEONLY": @NO,
-        // Off: the angle between two lengths is gone, the reference's included.
-        @"splineForROI": @(second), @"displayCobbAngle": @NO, @"ROIDrawPlainEdge": @(second),
+        @"displayCobbAngle": @NO, @"ROILengthAngles": @NO,
+        @"splineForROI": @(second), @"ROIDrawPlainEdge": @(second),
         @"drawROICircleCenter": @(second), @"NOINTERPOLATION": @(second), @"ROIPRIMARYMEASUREMENTONLY": @NO,
         @"ROILabelBackground": @(second), @"ROILabelBackgroundOpacity": @0.6,
         @"LabelFONTNAME": @"Helvetica", @"LabelFONTSIZE": @12, @"ROIComputeSkewnessAndKurtosis": @YES};
@@ -851,12 +1345,29 @@ int main( int argc, const char **argv) { @autoreleasepool {
         [chosen addEntriesFromDictionary: @{@"ROITEXTNAMEONLY": @YES, @"ROILabelShowMean": @NO, @"ROITEXTIFSELECTED": @NO}];
     ProbeWindow *window = setUp( chosen);
 
+    if( [profile isEqualToString: @"scale"])
+    {
+        cases = [NSMutableDictionary dictionary];
+        ultrasound();
+        NSDictionary *checks = @{@"ultrasound": cases, @"scale": scaleLabels(), @"clicks": @[fourClicks( tDynAngle), fourClicks( tAxis)],
+                                 @"edits": handEdits(), @"crossings": crossings(), @"outlines": outlineClicks(),
+                                 @"scaled clicks": @[clicksAtScale( 6), clicksAtScale( 0.04)],
+                                 @"brushes": @[brushClicks( 1, 4, -1), brushClicks( 4, 1, -1), brushClicks( 3, 3, -1), brushClicks( 3, 3, 4), brushClicks( 10, 10, 99)],
+                                 @"text clicks": textClicks(),
+                                 @"modes": @[@(ROI_drawing), @(ROI_selectedModify), @(ROI_selected)]};
+        NSData *json = [NSJSONSerialization dataWithJSONObject: checks options: 0 error: nil];
+        fwrite( json.bytes, 1, json.length, stdout);
+        return 0;
+    }
+
     if( argc > 2 && strcmp( argv[ 1], "bench") == 0)
     {
         NSData *json = [NSJSONSerialization dataWithJSONObject: bench( atoi( argv[ 2])) options: NSJSONWritingSortedKeys error: nil];
         fwrite( json.bytes, 1, json.length, stdout);
         return 0;
     }
+    expectExactAreaOnReference();
+    expectScaleOnReference( [chosen[@"ROITEXTNAMEONLY"] boolValue]);
     cases = [NSMutableDictionary dictionary];
     creation();
     twoPointTool( @"length", tMesure);
@@ -949,17 +1460,34 @@ def with_label_rule(cases):
 # - the oval, of radii 6 and 8 pixels, is 0.15 cm by 24 cm across, pi x 0.075 x 12 = 2.827 cm2.
 # The polygons and the brush follow the same scale. A label's text changes, and
 # with it its box and the picture that shows it.
-US_REGION_CASES = ('US length in 2D', 'US rectangle in 2D', 'US oval in 2D', 'US polygon in 2D', 'US open polygon in 2D', 'US brush in 2D')
+# Crossing a region uses the Euclidean pixel distance (55 by 30), never
+# the image aspect. Time and frequency deltas are local to their own panel
+# even when the image itself lacks spatial spacing.
 US_REGION_EXPECTED = {'US length in 2D': 'Length: 45.001 cm',
+                      'US length across': 'Length: 62.650 px',
+                      'US rectangle across': 'Area: 500.000 px² (W: 20.000 px H: 25.000 px)',
+                      'US length in M-mode': 'Length: X=0.312 sec, Y=1.125 m/sec',
+                      'US length in spectral': 'Length: X=0.312 unknown, Y=37.500 hertz',
                       'US rectangle in 2D': 'Area: 9.375 cm\u00b2 (W: 0.250 cm H: 37.500 cm)',
                       'US oval in 2D': 'Area: 2.827 cm\u00b2 (W: 0.150 cm H: 24.000 cm)'}
+# The physical reference is (0.25, -2) at (35, 5) and (35, 37). Removing
+# the image spacing leaves each panel's own time and vertical axis intact.
+US_POINT_EXPECTED = {
+    'US point in M-mode': ['2D Pos: X:0.312 sec Y:-69.500 cm/sec'] * 2,
+    'US point in spectral': ['2D Pos: X:0.438 unknown Y:-21.500 hertz'] * 2,
+    'US point with positive delta': ['2D Pos: X:0.438 unknown Y:17.500 hertz'],
+    'US point without X reference': ['2D Pos: X:n/a unknown Y:-21.500 hertz',
+                                     '2D Pos: X:n/a unknown Y:n/a hertz',
+                                     '2D Pos: X:0.438 unknown Y:n/a hertz'],
+}
+US_REGION_CASES = (*US_REGION_EXPECTED, *US_POINT_EXPECTED, 'US polygon in 2D', 'US open polygon in 2D', 'US brush in 2D')
 MEASURES = ('Area:', 'Length:')
 LABEL_PICTURE_FIELDS = ('labelRects', 'lit', 'hash', 'bounds', 'overlayItems')
 
 
 def with_region_scale(cases, current, seen):
-    """The reference's records with the lengths and areas of the ultrasound 2D
-    cases as the current run tells them, where both tell the same measure and
+    """The reference's records with ultrasound lengths, areas and positions
+    as the current run tells them, where both tell the same measure and
     only its value differs; the picture of a step whose label changed is the
     current one's where it shows the label. Nothing else is touched. `seen`
     collects the lines the current run told for the cases worked out by hand."""
@@ -977,8 +1505,13 @@ def with_region_scale(cases, current, seen):
                 for line, (old, new) in enumerate(zip(before, after)):
                     if isinstance(new, str):
                         seen.setdefault(name, set()).add(new)
-                    if (old != new and isinstance(old, str) and isinstance(new, str) and old.startswith(MEASURES)
-                            and old.split(':')[0] == new.split(':')[0]):
+                    if old == new or not isinstance(old, str) or not isinstance(new, str):
+                        continue
+                    if name in US_POINT_EXPECTED:
+                        changed = line == 3 and old.startswith('2D Pos:') and new in US_POINT_EXPECTED[name]
+                    else:
+                        changed = old.startswith(MEASURES) and old.split(':')[0] == new.split(':')[0]
+                    if changed:
                         before[line] = new
                         relabelled = True
             if relabelled and isinstance(record.get('picture'), dict):
@@ -1136,6 +1669,21 @@ def with_label_choice(cases, current, seen):
     return cases
 
 
+# Changed on purpose after the reference revision: hiding a ROI, or showing it
+# again, tells the observers of the ROIs once. The reference only drew again.
+# These steps are the first ones recorded after each switch.
+VISIBILITY_STEPS = ('hidden', 'locked move')
+
+
+def with_visibility_told(cases):
+    """The reference's records with the change a switch of visibility posts."""
+    for records in cases.values():
+        for record in records:
+            if record.get('step') in VISIBILITY_STEPS:
+                record['notifications'] = [f'OsirixROIChangeNotification {record["state"]["name"]}'] + record['notifications']
+    return cases
+
+
 # Changed on purpose after the reference revision: a point added on an outline
 # that is not smoothed goes after the segment clicked, and a closed outline is
 # tested on its closing segment too, where the point goes last. The reference
@@ -1183,6 +1731,8 @@ def main():
                    'current': keep / 'current' if keep else tmp / 'current'}
         harnesses = {}
         for label, revision in (('reference', reference), ('current', roi_harness.WORKTREE)):
+            if scale_only and label == 'reference':
+                continue
             try:
                 harnesses[label] = roi_harness.build(revision, folders[label], PROBE, log=log)
             except LookupError as error:
@@ -1193,6 +1743,74 @@ def main():
                           if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error))
                 print(f'FAIL: the {label} harness ({revision}) did not build: {detail}')
                 sys.exit(1)
+        if not keep:
+            result = subprocess.run([str(harnesses['current']), 'scale'], capture_output=True, text=True, timeout=90)
+            if result.returncode:
+                sys.exit(f'FAIL: the scale probe exited with {result.returncode}: {result.stderr[-3000:]}')
+            checks = json.loads(result.stdout)
+            for case, positions in US_POINT_EXPECTED.items():
+                actual = [s['stateAfterDrawing']['textualBoxLines'][3] for s in checks['ultrasound'][case]]
+                if actual != positions:
+                    sys.exit(f'FAIL: {case} expected {positions!r}, got {actual!r}')
+            print(f'PASS: {sum(map(len, US_POINT_EXPECTED.values()))} drawn ultrasound point positions')
+            # The fourth press completes the two lines and holds its point, which the
+            # drag moves alone; the reference waited there for one more click.
+            drawing, held, selected = checks['modes']
+            clicks = [f'1 {drawing} {drawing}'] * 3 + [f'0 {held} {selected}', '4,10', '24,10', '4,30', '30,40']
+            for name, told in zip(("Cobb's Angle", 'Axis'), checks['clicks']):
+                if told != clicks:
+                    sys.exit(f'FAIL: {name} drawn click by click: expected {clicks!r}, got {told!r}')
+            print("PASS: the fourth click ends a Cobb's Angle and an Axis, and its point goes with the mouse")
+            wrong = {name: told for name, told in checks['edits'].items()
+                     if told != ('morphing generated' if name.startswith('generated') else '')}
+            if wrong or len(checks['edits']) != 10:
+                sys.exit(f'FAIL: the mark of a generated contour after {wrong or checks["edits"]!r}')
+            print("PASS: a generated contour is the user's after 5 edits by hand, and stays generated after 5 other changes")
+            crossings = ['40,20 20x10 | 40,30 20x10 | 40,20 20x10 | 20,20 20x10', '40,20 20x10 | 40,10 20x10 | 40,20 20x10 | 20,20 20x10',
+                         '0,20 20x10 | 0,10 20x10 | 0,20 20x10 | 20,20 20x10', '0,20 20x10 | 0,30 20x10 | 0,20 20x10 | 20,20 20x10']
+            if checks['crossings'] != crossings:
+                sys.exit(f'FAIL: a rectangle whose corners are dragged past the opposite sides and back: expected {crossings!r}, got {checks["crossings"]!r}')
+            print('PASS: a rectangle turns over the side a corner is dragged past, for the four corners, and comes back')
+            outlines = ['4 5 6', '4 4 4'] * 3
+            if checks['outlines'] != outlines:
+                sys.exit(f'FAIL: the points of a closed polygon, an open one and a pencil, each not locked and locked, after three clicks '
+                         f'on the outline: expected {outlines!r}, got {checks["outlines"]!r}')
+            print('PASS: the second click on an outline adds a point there, and none when the ROI is locked')
+            found = [f'{kind}: none none line handle' for kind in ('length', 'arrow', 'rectangle', 'oval', 'closed polygon', 'open polygon', 'pencil')]
+            if checks['scaled clicks'] != [found] * 2:
+                sys.exit(f'FAIL: a click far from a measure, at the corner of the image, on its line and on a handle, at 6 and at 0.04 pixels of the screen '
+                         f'a pixel of the image: expected {found!r}, got {checks["scaled clicks"]!r}')
+            print('PASS: only a click on the line or a handle finds a measure, in a very reduced image too')
+            hits = ['1x4: 4 and 0', '4x1: 4 and 0', '3x3: 9 and 0', '3x3: 8 and 0', '10x10: 99 and 0']
+            if checks['brushes'] != hits:
+                sys.exit(f'FAIL: the painted pixels, and the others, that select a brush: expected {hits!r}, got {checks["brushes"]!r}')
+            print('PASS: every painted pixel of a brush selects it, on the last column and row too, and no other does')
+            views = ('0', '90', '45', '180', '0 x', '0 y', '30 x', '90 y')
+            texts = [f'{name}: wide 15 and 0' for name in views] + ['one pixel a point: scanned, 0 changed']
+            if checks['text clicks'] != texts:
+                sys.exit(f'FAIL: the clicks on the letters of a text, and those around it, that select it in a view turned and mirrored: '
+                         f'expected {texts!r}, got {checks["text clicks"]!r}')
+            print('PASS: a text is selected by a click on any of its letters and by none around it, however the view is turned or mirrored')
+            lines = checks['scale']
+            expected = [('Unknown', 'Scale ?'), ('Unknown', 'Length 1: 1.000 cm · Scale ? Length 2: 1.500 cm · Scale ?'), ('Pixels', '20.000 px'), ('US 1', '1.000 cm · US 1'),
+                        ('US 2', '2.000 cm · US 2'), ('Pixels', '20.000 px'),
+                        ('US 1', '1.000 cm²'), ('US 2', '2.000 cm²'), ('Pixels', '200.000 px²'),
+                        ('Pixels', '20.000 px'), ('US 1', '1.000 cm · US 1'),
+                        ('', 'A: 20.000 px B: 1.000 cm C: 2.000 cm B-C: 12.000 px'),
+                        ('Pixels', 'Length 1: 1.000 cm · US 1 Length 2: 2.000 cm · US 2'),
+                        ('US 2', 'Length 1: 2.000 cm · US 2 Length 2: 2.000 cm · US 2'),
+                        ('Pixels', 'Length 1: 1.000 cm · US 1 Length 2: 20.000 px'),
+                        ('US 1', 'Length: 16.000 cm'), ('Pixels', ' px²')]
+            if len(lines) != len(expected):
+                sys.exit(f'FAIL: expected {len(expected)} scale checks, got {lines!r}')
+            for (code, text), (source, value) in zip(lines, expected):
+                if code != source or value not in text or (source.startswith('US') and ' · ' + source not in text):
+                    sys.exit(f'FAIL: expected {source!r} and {value!r} in the scale check, got {code!r} and {text!r}')
+            if 'Length:' not in lines[-1][1] or ' px ' not in lines[-1][1] or ' cm' in lines[-1][1]:
+                sys.exit(f'FAIL: smoothed contour crossed the panel and still shows physical length: {lines[-1]!r}')
+            print(f'PASS: {len(expected)} scale checks covering missing spacing, two US panels, CPR, TAGT, the two-line angle and splines')
+            if scale_only:
+                return
         if keep:
             for harness in harnesses.values():
                 print(harness)
@@ -1221,7 +1839,7 @@ def main():
             b = outputs[('current', profile)]
             failures += later_segment_failures(profile, b, later_segments)
             a = without_later_segments(with_label_choice(with_supplementary_angle(with_length_through_slices(
-                with_region_scale(with_label_rule(outputs[('reference', profile)]), b, region_lines), b), b, second_angles),
+                with_region_scale(with_label_rule(with_visibility_told(outputs[('reference', profile)])), b, region_lines), b), b, second_angles),
                 b, label_choices))
             b = without_later_segments(b)
             steps += sum(len(v) for v in a.values())

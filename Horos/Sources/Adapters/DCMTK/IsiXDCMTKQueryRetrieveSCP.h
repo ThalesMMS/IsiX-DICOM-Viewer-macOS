@@ -21,6 +21,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+@class IsiXDCMTKPresentationContext;
+
 /// How a C-FIND, C-MOVE or C-GET starts in the database.
 typedef NS_ENUM(NSInteger, IsiXDCMTKSCPRequestStart) {
     /// Nothing matches: the request ends with Success.
@@ -80,6 +82,22 @@ typedef NS_ENUM(NSInteger, IsiXDCMTKSCPRequestStart) {
 - (void)associationEndedIncomplete;
 /// The association is over: nothing more is asked.
 - (void)close;
+@optional
+/// Part of an instance arrived and more is to come; told at most once a second
+/// for each C-STORE, and not at all for one that takes less.
+- (void)didReceivePartOfInstance:(NSString *)sopInstanceUID NS_SWIFT_NAME(didReceivePart(ofInstance:));
+/// The presentation contexts of the association the C-MOVE that just started
+/// sends its files on: the classes of those files, whatever they are, each in
+/// `transferSyntaxes`, the syntaxes their videos are held in, and as many of
+/// `sopClasses` as still fit.
+- (NSArray<IsiXDCMTKPresentationContext *> *)moveContextsWithTransferSyntaxes:(NSArray<NSString *> *)transferSyntaxes
+                                                                   sopClasses:(NSArray<NSString *> *)sopClasses
+    NS_SWIFT_NAME(moveContexts(transferSyntaxes:sopClasses:));
+/// The indexed UID survives a missing or unreadable file.
+- (nullable NSString *)retrieveUIDForPath:(NSString *)path NS_SWIFT_NAME(retrieveUID(forPath:));
+/// Called after the storage operation, including on a terminal response.
+- (void)retrieveCompleted:(NSUInteger)completed failed:(NSUInteger)failed status:(uint16_t)status
+    NS_SWIFT_NAME(retrieveCompleted(_:failed:status:));
 @end
 
 /// The DIMSE commands the listener receives.
@@ -101,8 +119,11 @@ typedef NS_ENUM(NSInteger, IsiXDCMTKListenerCommand) {
 /// nodes that share the title.
 - (nullable IsiXDCMTKMoveDestination *)moveDestinationForAETitle:(NSString *)aeTitle
                                                      peerAddress:(nullable NSString *)peerAddress;
-/// Whether `command` is answered; one that is not ends the association.
-- (BOOL)answersCommand:(IsiXDCMTKListenerCommand)command;
+/// Whether `command` is answered to the peer at `peerAddress`, its numeric
+/// address (nil when unknown). A C-FIND, C-MOVE or C-GET that is not is
+/// refused with the status 0124H, Refused: Not Authorized, and the association
+/// goes on.
+- (BOOL)answersCommand:(IsiXDCMTKListenerCommand)command fromAddress:(nullable NSString *)peerAddress;
 /// The associations served at once; past it one is rejected.
 @property (readonly) NSUInteger maximumConcurrentAssociations;
 /// Whether `calledAETitle` names this listener; another is accepted and logged.
@@ -127,8 +148,8 @@ typedef NS_ENUM(NSInteger, IsiXDCMTKListenerCommand) {
 @property int port;
 /// The listener's AE title, already checked and trimmed.
 @property (copy) NSString *aeTitle;
-/// The E_TransferSyntax incoming C-STOREs prefer.
-@property NSInteger preferredTransferSyntax;
+/// The UID of the transfer syntax incoming C-STOREs prefer.
+@property (copy) NSString *preferredTransferSyntax;
 /// The ACSE and DIMSE timeout, in seconds.
 @property int timeout;
 /// The time a peer has to connect (DCMTK's process-wide connection timeout).

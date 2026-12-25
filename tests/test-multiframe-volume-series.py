@@ -22,7 +22,8 @@ This checks the two places that apply the rule:
   series of its own, finds the rows of a file in the series of its former key,
   so that reading the files again, in any order, read again in place or after
   later files of the acquisition made the shared series, adds no row and no
-  series and renames none.
+  series and renames none; cancelled in the middle of a file, it stops there and
+  keeps no row of the batch, since part of the frames would pass for the exam.
 
 Exit 2 when the stand-ins cannot be read from test-indexer-equivalence.py.
 """
@@ -252,6 +253,20 @@ context.performAndWait {
             + "\((image.value(forKey: "numberOfFrames") as? NSNumber)?.intValue ?? -1) path \((image.path() as NSString?)?.lastPathComponent ?? "-")")
     }
 }
+
+// The person cancels when the seventh row of the second file is made. The main
+// thread cannot be cancelled.
+RowsMade.beforeCancelling = 5 + 7
+let ended = DispatchSemaphore(value: 0)
+Thread {
+    let cancelled = loop("5.5", "d2", 2, frames: 40)
+    run("cancelled", [loop("5.5", "d1", 1, frames: 5), cancelled])
+    emit("cancelled marked \(cancelled.object(forKey: DicomFileIndexer.interruptedKey) != nil) thread \(Thread.current.isCancelled)")
+    // Still cancelled: what a pass was given after that is written whole.
+    run("after", [loop("5.5", "d1", 1, frames: 5), loop("5.5", "d2", 2, frames: 40)])
+    ended.signal()
+}.start()
+ended.wait()
 '''
 
 
@@ -273,9 +288,26 @@ if parts is None:
     print('skipped: the stand-ins of test-indexer-equivalence.py are not where this reads them')
     sys.exit(2)
 
+# The rows are counted where the database makes them, to cancel the import at one.
+MAKING = 'func newObject(forEntity entity: NSEntityDescription!) -> NSManagedObject! {\n        '
+for name in ('STANDINS', 'INDEXER_STANDINS'):
+    if MAKING in parts[name]:
+        parts[name] = parts[name].replace(MAKING, MAKING + 'if entity.name == "Image" { RowsMade.count() }\n        return ') + '''
+enum RowsMade {
+    nonisolated(unsafe) static var beforeCancelling = 0
+    static func count() {
+        beforeCancelling -= 1
+        if beforeCancelling == 0 { Thread.current.cancel() }
+    }
+}
+'''
+
 directory = Path(tempfile.mkdtemp(prefix='horos-multiframe-volume-series-'))
 try:
-    lines = parts['build_and_run']('the indexer of the checkout', parts['indexer_paste_of'](indexer), parts['INDEXER_STANDINS'],
+    # As there, the refusals, the taking of a data file and the versions of a report are the application's own.
+    standins = parts['INDEXER_STANDINS'] + ''.join((root / 'Horos/Sources' / name).read_text(encoding='utf-8')
+                                                   for name in ('ImportRefusals.swift', 'DicomImage+DatabaseFile.swift', 'DicomFileIndexer+OwnReports.swift', 'DicomFileIndexer+KnownRows.swift'))
+    lines = parts['build_and_run']('the indexer of the checkout', parts['indexer_paste_of'](indexer), standins,
                                    directory / 'indexer')
 finally:
     shutil.rmtree(directory, ignore_errors=True)
@@ -336,8 +368,18 @@ if lines is not None:
         if total != (10, 155):
             failures.append('after "%s" the database has %s series and rows, expected 10 and 155' % (label, total))
     for line in lines:
-        if ' | ' in line and not re.search(r' \| uid (1\.1\.1|2\.2\.1|3\.3\.1|4\.4\.1)$', line):
+        if ' | ' in line and not re.search(r' \| uid (1\.1\.1|2\.2\.1|3\.3\.1|4\.4\.1|5\.5\.1)$', line):
             failures.append('a series lost the Series Instance UID of its files: %s' % line)
+
+    # Cancelled in the middle of a file, the import keeps nothing of its batch
+    # and says so; the same files are then written whole.
+    if series('cancelled') != series('fresh again'):
+        failures.append('an import cancelled in the middle of a multiframe file left %s' % (series('cancelled'),))
+    if 'cancelled marked true thread true' not in lines:
+        failures.append('the import does not say that it was cancelled in the middle of a multiframe file')
+    found, total = series('after')
+    if total != (12, 200) or sorted(value for (uid, key), value in found.items() if uid == '5.5') != [(5, 5, 1, 1), (40, 40, 1, 1)]:
+        failures.append('after "after" the database has %s series and rows, expected 12 and 200' % (total,))
 
     # The rows of a file in a shared series are what they were in its own:
     # one per frame, numbered and placed by the frame, of the file's path.

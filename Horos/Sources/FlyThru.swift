@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXVolumeRendering
 
 /// (long)v of the former C: truncation toward zero, saturated, NaN as 0.
 private func cLong(_ v: Float) -> Int {
@@ -45,13 +46,6 @@ private func cLong(_ v: Float) -> Int {
     if v >= 9223372036854775808.0 { return .max }
     if v < -9223372036854775808.0 { return .min }
     return Int(v)
-}
-
-/// (unsigned int)v of the former C: truncation toward zero, saturated, NaN as 0.
-private func cUInt32(_ v: Float) -> UInt32 {
-    if v.isNaN || v <= 0 { return 0 }
-    if v >= 4294967296.0 { return .max }
-    return UInt32(v)
 }
 
 /// [array addObject:object]: a nil object raises NSInvalidArgumentException,
@@ -287,6 +281,10 @@ public final class FlyThru: NSObject {
 
         pathCamerasStorage?.removeAllObjects()
 
+        // Steps without a crop make frames without one. With a crop in one of
+        // them, the box around the volume is where the others' crop starts from.
+        let withoutCrop = tempStepCameras.allSatisfy { ($0 as? Camera)?.holdsNoCrop ?? false }
+
         for pos in pathPosition {
             let vUp = ePathViewUp.nextObject() as? Point3D
             let foPt = ePathFocalPoint.nextObject() as? Point3D
@@ -317,6 +315,7 @@ public final class FlyThru: NSObject {
             }
             c.setWLWW(interpolatedLevel, interpolatedWidth)
             c.croppingPlanes = cropp
+            if withoutCrop { c.markWithoutCrop() }
             c.fusionPercentage = fusion
             c.movieIndexIn4D = cLong(index4D)
 
@@ -386,35 +385,23 @@ public final class FlyThru: NSObject {
         let function: Interpolation3D = interpolMeth == 1 ? Spline3D() : Piecewise3D()
 
         let nbStep = pts?.count ?? 0
-        var t: Float
-        var deltaT: Float
-        t = 0
-        deltaT = Float(1.0 / Double(Float(nbStep - 1)))
-
-        for stepPoint in pts ?? NSMutableArray() {
+        for (i, stepPoint) in (pts ?? NSMutableArray()).enumerated() {
             let p = Point3D(point3D: stepPoint as? Point3D)
-            function.addPoint(t, p)
-
-            t = t + deltaT
+            function.addPoint(FlyThruPath.parameter(i, of: nbStep), p)
         }
 
-        let path = NSMutableArray(capacity: nbStep)
-        deltaT = Float(1.0 / Double(Float(numberOfFrames - 1)))
+        let frames = max(Int(numberOfFrames), 0)
+        let path = NSMutableArray(capacity: frames)
 
         if computeStepsPositions {
-            let inc = Float(numberOfFrames) / Float(nbStep - 1)
-            t = 0
-            while t <= Float(numberOfFrames) {
-                stepsPositionInPathStorage?.add(NSNumber(value: cUInt32(t)))
-                t += inc
+            for position in FlyThruPath.stepPositions(steps: nbStep, frames: frames) {
+                stepsPositionInPathStorage?.add(NSNumber(value: UInt32(position)))
             }
         }
 
-        t = 0
-        while t <= 1 {
-            let tempPoint = function.evaluate(at: t)
+        for i in 0 ..< frames {
+            let tempPoint = function.evaluate(at: FlyThruPath.parameter(i, of: frames))
             addObject(tempPoint, to: path)
-            t += deltaT
         }
 
         return path

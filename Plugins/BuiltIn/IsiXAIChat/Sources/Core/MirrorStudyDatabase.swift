@@ -1,3 +1,13 @@
+//  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS)
+//
+//  This file is free software: you can redistribute it and/or modify it under the
+//  terms of the GNU Lesser General Public License as published by the Free
+//  Software Foundation, version 3 of the License.
+//
+//  It is distributed in the hope that it will be useful, but WITHOUT ANY
+//  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+//  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
+
 import CoreData
 import Foundation
 
@@ -63,7 +73,6 @@ protocol MirrorSource: AnyObject {
     /// A new regular album with no study.
     func createAlbum(named name: String) throws
     func addStudies(_ studyInstanceUIDs: [String], toAlbum name: String) throws
-    func removeStudies(_ studyInstanceUIDs: [String], fromAlbum name: String) throws
 }
 
 @MainActor
@@ -81,7 +90,7 @@ final class MirrorStudyDatabase: @MainActor StudyDatabase {
     private var studies: [String: NSManagedObject] = [:]
     /// What a study's series were read for: a study whose counts change has its series read again.
     private var seriesStamps: [String: String] = [:]
-    /// Album members as the host last reported them, by album name: what a save sends is the difference.
+    /// Album members the host has, by album name, of the studies mirrored here: a save sends the others.
     private var hostMembers: [String: Set<String>] = [:]
 
     var name: String { source.databaseName }
@@ -226,7 +235,8 @@ final class MirrorStudyDatabase: @MainActor StudyDatabase {
             setIfChanged(album, "smartAlbum", NSNumber(value: record.isSmart))
             setIfChanged(album, "predicateString", record.isSmart ? Self.membershipPredicate(album: record.name) : nil)
             setIfChanged(album, "index", NSNumber(value: index))
-            let members = Set(record.studyInstanceUIDs)
+            // The host can have put a study in the album after its list of studies was read.
+            let members = Set(record.studyInstanceUIDs).filter { studies[$0] != nil }
             let wanted = NSSet(array: members.compactMap { studies[$0] })
             if album.mutableSetValue(forKey: "studies") as NSSet != wanted {
                 album.setValue(wanted, forKey: "studies")
@@ -238,7 +248,8 @@ final class MirrorStudyDatabase: @MainActor StudyDatabase {
 
     // MARK: Writing to the host
 
-    /// Sends the album changes of the context to the host, then saves the context. When the host
+    /// Sends the albums and the album members added in the context to the host, then saves the context.
+    /// A member missing here is never taken out of the host's album: no tool removes one. When the host
     /// refuses one, the error is thrown before anything is saved here; the caller undoes its change.
     func save() throws {
         let albums = (context.insertedObjects.union(context.updatedObjects)).filter { $0.entity == albumEntity }
@@ -261,7 +272,6 @@ final class MirrorStudyDatabase: @MainActor StudyDatabase {
                 before = []
             }
             let added = members.subtracting(before).sorted()
-            let removed = before.subtracting(members).sorted()
             if !added.isEmpty {
                 do { try source.addStudies(added, toAlbum: name) } catch {
                     guard before.isEmpty && album.isInserted else {
@@ -272,8 +282,7 @@ final class MirrorStudyDatabase: @MainActor StudyDatabase {
                                     localized: L10n.format(key, HostApp.name, name, error.localizedDescription))
                 }
             }
-            if !removed.isEmpty { try source.removeStudies(removed, fromAlbum: name) }
-            hostMembers[name] = members
+            hostMembers[name] = before.union(members)
         }
         if context.hasChanges { try context.save() }
     }

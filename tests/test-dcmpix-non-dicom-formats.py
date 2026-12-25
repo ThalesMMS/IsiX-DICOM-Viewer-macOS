@@ -5,8 +5,9 @@
 (one page or a stack, grey or RGB, interleaved or planar), Olympus FluoView
 TIFF, Zeiss LSM, Bio-Rad PIC, NIfTI (`.nii` and `.hdr`/`.img` pairs, every
 datatype, the orientations the qform or sform states), the older Analyze,
-PNG/JPEG/GIF/PDF through NSImage, a `.zip` (its icon), a movie, and a file a
-plugin decodes; `-ConvertYbrToRgb:::::` turns YBR samples into RGB.
+PNG/JPEG/GIF/BMP/PDF through NSImage, a `.zip` (its icon), a movie, and a file a
+plugin decodes; `-ConvertYbrToRgb:::::` turns YBR samples into RGB. Every image
+extension the import takes has a reader here.
 
 This test writes such files, synthetic and small, then compiles DCMPix.m of a
 revision with the build's own command, links it with the app's objects
@@ -40,12 +41,27 @@ P3) from the records, made on an sRGB screen - the picture differed, not its
 conversion. In an sRGB bitmap the picture is that of the records on any screen,
 and is checked against the colours written as well.
 
-Where the Objective-C read a file wrongly, the case is not compared with the
-reference but checked against the values written (CORRECTED): a 16-bit TIFF
-whose SampleFormat is signed integer is read with its sign; a Bio-Rad PIC's
+Where the Objective-C read a file wrongly, the case is checked against the
+values written (CORRECTED): a 16-bit TIFF
+whose SampleFormat is signed integer is read with its sign; a floating point
+TIFF has the values of the file, not a scale of 0 to 16000; a Bio-Rad PIC's
 16-bit samples are unsigned, and its last note is read once; an Analyze float
-image in big endian has the values of its little-endian twin; a PDF page is
-drawn on white paper, where it was black wherever the page has no ink.
+image in big endian has the values of its little-endian twin, one of 32-bit
+integers or doubles those of the file, and one of a datatype that is not read
+is refused; a map that is NaN outside its mask, NIfTI or Analyze, shows the
+lowest value of the frame there; a PDF page is
+drawn on white paper, where it was black wherever the page has no ink; a grey
+PNG of 16 bits has the values of the file, not their high bytes as a colour.
+NIfTI geometry is checked against each affine, keeping the legacy pixel
+reference for all original cases. New calibrated frames have independent
+expectations for the complete pixel buffer. The planar TIFFs match their
+interleaved counterparts and a volume clips each row. Additional stacks
+check every pixel against the written samples, including transformed pages. An
+LSM in LZW has the pixels written, as the same one not compressed does; those of
+16 bits have no sign.
+A grey NIfTI, Analyze, Bio-Rad or LSM image made colour, reverted and read again
+is the grey image of the first reading; a colour NIfTI, a PNG and a PDF page made
+grey come back in colour.
 
 Usage: test-dcmpix-non-dicom-formats.py [REFERENCE_REVISION]
 """
@@ -115,13 +131,17 @@ def tiff(pages, path):
              (256, 3, 1, struct.pack('<H', page['width'])),
              (257, 3, 1, struct.pack('<H', page['height'])),
              (258, 3, spp, struct.pack('<%dH' % spp, *([bits] * spp))),
-             (259, 3, 1, struct.pack('<H', 1)),
+             (259, 3, 1, struct.pack('<H', page.get('compression', 1))),
              (262, 3, 1, struct.pack('<H', page['photometric'])),
              (273, 4, len(strip_offsets), struct.pack('<%dI' % len(strip_offsets), *strip_offsets)),
              (277, 3, 1, struct.pack('<H', spp)),
              (278, 3, 1, struct.pack('<H', page['height'])),
              (279, 4, len(page['strips']), struct.pack('<%dI' % len(page['strips']), *map(len, page['strips']))),
              (284, 3, 1, struct.pack('<H', page.get('planar', 1)))]
+        if 'tile' in page:
+            e = [(324 if tag == 273 else 325 if tag == 279 else tag, kind, count, data)
+                 for tag, kind, count, data in e if tag != 278]
+            e += [(tag, 4, 1, struct.pack('<I', page['tile'])) for tag in (322, 323)]
         if 'sampleformat' in page:
             e.append((339, 3, spp, struct.pack('<%dH' % spp, *([page['sampleformat']] * spp))))
         e += page.get('tags', [])
@@ -177,11 +197,12 @@ def grey_page(w, h, bits, values, **extra):
 
 def rgb_page(w, h, bits, triples, planar=1, **extra):
     form = {8: 'B', 16: 'H'}[bits]
+    spp = len(triples[0])
     if planar == 1:
-        strips = [struct.pack('<%d%s' % (3 * len(triples), form), *[c for t in triples for c in t])]
+        strips = [struct.pack('<%d%s' % (spp * len(triples), form), *[c for t in triples for c in t])]
     else:
-        strips = [struct.pack('<%d%s' % (len(triples), form), *[t[k] for t in triples]) for k in range(3)]
-    page = {'width': w, 'height': h, 'bits': bits, 'spp': 3, 'photometric': 2, 'planar': planar, 'strips': strips}
+        strips = [struct.pack('<%d%s' % (len(triples), form), *[t[k] for t in triples]) for k in range(spp)]
+    page = {'width': w, 'height': h, 'bits': bits, 'spp': spp, 'photometric': 2, 'planar': planar, 'strips': strips}
     page.update(extra)
     return page
 
@@ -196,6 +217,36 @@ def png(path, w, h, rows, colour=2, depth=8):
     raw = b''.join(b'\0' + row for row in rows)
     path.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, depth, colour, 0, 0, 0))
                      + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+
+
+def bmp(path, w, h, triples):
+    """A 24-bit bitmap: rows from the bottom up, blue first, each padded to four bytes."""
+    rows = [bytes(c for t in triples[y * w:(y + 1) * w] for c in reversed(t)) for y in reversed(range(h))]
+    data = b''.join(row + b'\0' * (-len(row) % 4) for row in rows)
+    path.write_bytes(struct.pack('<2sIHHI', b'BM', 54 + len(data), 0, 0, 54)
+                     + struct.pack('<IiiHHIIiiII', 40, w, h, 1, 24, 0, len(data), 2835, 2835, 0, 0) + data)
+
+
+def pict(path, w, h, triples):
+    """A QuickDraw picture: one DirectBitsRect of 32 bits, each row as its red, green and blue planes, packed."""
+    rect = struct.pack('>4h', 0, 0, h, w)
+    inch = 72 << 16
+    body = rect + struct.pack('>HH', 0x0011, 0x02FF) + struct.pack('>HhhII4hI', 0x0C00, -2, 0, inch, inch, 0, 0, h, w, 0)
+    body += struct.pack('>HIH', 0x009A, 0xFF, 0x8000 | w * 4) + rect
+    body += struct.pack('>HHIIIHHHHIII', 0, 4, 0, inch, inch, 16, 32, 3, 8, 0, 0, 0) + rect + rect + struct.pack('>H', 0)
+    for y in range(h):
+        planes = bytes(t[k] for k in range(3) for t in triples[y * w:(y + 1) * w])
+        body += bytes((len(planes) + 1, len(planes) - 1)) + planes
+    body += b'\0' * (len(body) & 1) + struct.pack('>H', 0x00FF)
+    path.write_bytes(b'\0' * 512 + struct.pack('>H', len(body) + 2) + body)
+
+
+def import_extensions():
+    """The extensions of the images the import takes (ImportFormats.imageExtensions)."""
+    source = (ROOT / 'Modules/IsiXDICOMFile/Sources/ImportFormats.swift').read_bytes().decode('latin1')
+    listed = sorted(re.findall(r'"(\w+)"', re.search(r'let imageExtensions: Set<String> = \[(.*?)\]', source, re.S).group(1)))
+    assert {'bmp', 'pdf', 'png', 'tif'} <= set(listed), listed
+    return listed
 
 
 def pdf(path, pages):
@@ -218,7 +269,7 @@ def pdf(path, pages):
 
 
 def nifti_header(datatype, bitpix, dims, pixdim, magic, endian='<', vox_offset=352.0, qform=0, sform=0,
-                 quatern=(0, 0, 0), qoffset=(0, 0, 0), srows=None):
+                 quatern=(0, 0, 0), qoffset=(0, 0, 0), srows=None, units=0, scale=(0, 0)):
     data = bytearray(348)
     put = lambda offset, form, *values: struct.pack_into(endian + form, data, offset, *values)  # noqa: E731
     put(0, 'i', 348)
@@ -227,6 +278,8 @@ def nifti_header(datatype, bitpix, dims, pixdim, magic, endian='<', vox_offset=3
     put(72, 'h', bitpix)
     put(76, '8f', *pixdim, *([0.0] * (8 - len(pixdim))))
     put(108, 'f', vox_offset)
+    put(112, '2f', *scale)
+    put(123, 'B', units)
     put(252, 'h', qform)
     put(254, 'h', sform)
     put(256, '3f', *quatern)
@@ -239,6 +292,10 @@ def nifti_header(datatype, bitpix, dims, pixdim, magic, endian='<', vox_offset=3
 
 NIFTI_TYPES = {2: ('B', 8), 256: ('b', 8), 4: ('h', 16), 512: ('H', 16), 8: ('i', 32), 768: ('I', 32),
                1024: ('q', 64), 1280: ('Q', 64), 16: ('f', 32), 64: ('d', 64), 128: (None, 24), 32: ('ff', 64)}
+
+
+# The voxels that are NaN in the second frame (20 to 39) of the masked NIfTI.
+NIFTI_MISSING = (20, 21, 27, 39)
 
 
 def nifti_volume(datatype, x, y, z):
@@ -266,9 +323,11 @@ def nifti_voxels(datatype, values, endian):
 
 
 def write_nifti(folder, name, datatype, dims=(5, 4, 3), pixdim=(1.0, 0.5, 0.75, 3.0), pair=False, endian='<',
-                truncate=0, **orientation):
+                truncate=0, missing=(), **orientation):
     _, bitpix = NIFTI_TYPES[datatype]
     values = nifti_volume(datatype, *dims)
+    for i in missing:
+        values[i] = math.nan
     voxels = nifti_voxels(datatype, values, endian)
     if pair:
         header = nifti_header(datatype, bitpix, dims, pixdim, b'ni1\0', endian, vox_offset=0.0, **orientation)
@@ -281,16 +340,21 @@ def write_nifti(folder, name, datatype, dims=(5, 4, 3), pixdim=(1.0, 0.5, 0.75, 
     return name + '.nii', values
 
 
+# Two frames of 6 x 4: 32-bit integers past those of 16, of both signs, and doubles.
+ANALYZE_32 = [70000 + i * 123457 if i % 3 else -70000 - i * 54321 for i in range(48)]
+ANALYZE_DOUBLE = [math.sin(i) * 1e5 for i in range(48)]
+
+
 def write_analyze(folder, name, datatype, values, w, h, endian='<', pixdim=(0, 0.8, 0.9, 2.5), truncate=0):
     data = bytearray(348)
     put = lambda offset, form, *v: struct.pack_into(endian + form, data, offset, *v)  # noqa: E731
     put(0, 'i', 348)
     put(40, '8h', 4, w, h, len(values) // (w * h), 1, 0, 0, 0)
     put(70, 'h', datatype)
-    put(72, 'h', {2: 8, 4: 16, 8: 32, 16: 32, 128: 24}[datatype])
+    put(72, 'h', {2: 8, 4: 16, 8: 32, 16: 32, 32: 64, 64: 64, 128: 24}[datatype])
     put(76, '4f', *pixdim)
     (folder / (name + '.hdr')).write_bytes(bytes(data))
-    form = {2: 'B', 4: 'h', 8: 'I', 16: 'f', 128: 'B'}[datatype]
+    form = {2: 'B', 4: 'h', 8: 'i', 16: 'f', 32: 'f', 64: 'd', 128: 'B'}[datatype]
     body = struct.pack(endian + '%d%s' % (len(values), form), *values)
     (folder / (name + '.img')).write_bytes(body[:len(body) - truncate])
     return name + '.hdr'
@@ -322,22 +386,79 @@ def lsm_info(datatype, channels, z, voxel=(0.3e-6, 0.4e-6, 1.5e-6), w=6, h=5):
     return bytes(info)
 
 
-def write_lsm(folder, name, datatype, channels=1, frames=2, thumbnails=True, compression=True, w=6, h=5):
-    """An LSM: for each frame a main IFD (one strip per channel) and, after it, a thumbnail."""
-    info = lsm_info(datatype, channels, frames, w=w, h=h)
+def lzw(data):
+    """`data` as a TIFF strip of LZW: every byte a code of its own, 9 bits wide, and
+    a Clear before the table would need codes of 10."""
+    codes = [code for i in range(0, len(data), 200) for code in (256, *data[i:i + 200])] + [257]
+    bits = ''.join(format(code, '09b') for code in codes)
+    bits += '0' * (-len(bits) % 8)
+    return bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+
+
+def lsm_values(datatype, frame, channel, n=30):
+    """The samples write_lsm writes."""
+    bits = {1: 8, 2: 16, 5: 32}[datatype]
+    values = ramp(n, 11 * frame + 50 * channel, 23 + channel, 1 << min(bits, 15))
+    return [v * 0.125 - 40 for v in values] if bits == 32 else values
+
+
+# Samples of 16 bits on both sides of the largest a signed one has.
+LSM_HIGH = [0, 32767, 32768, 65535]
+
+
+def compressed_lsm(folder, add):
+    """Each arrangement of an LSM in LZW and the same one not compressed: the expected
+    size and pixels, those written. What is not read is None, an unreadable frame."""
+    expected = {}
+    w, h = 6, 5
+    n = w * h
+    for name, datatype, channels, options in (
+            ('8', 1, 1, {}), ('8-rgb', 1, 3, {'photometric': 2}), ('8-rgb-pixels', 1, 3, {'photometric': 2, 'planar': 1}),
+            ('8-black', 1, 3, {'photometric': 2, 'black': True}), ('8-two', 1, 2, {}),
+            ('16', 2, 1, {}), ('16-high', 2, 1, {'samples': LSM_HIGH}), ('16-rgb', 2, 3, {'photometric': 2}), ('float', 5, 1, {})):
+        for packed in (True, False):
+            if not packed and options.get('planar') == 1:
+                continue
+            path = write_lsm(folder, 'lsm-%s-%s' % (name, 'lzw' if packed else 'plain'), datatype, channels, packed=packed, **options)
+            for channel in range(channels):
+                case = '%s-ch%d' % (path[:-4], channel)
+                add(case, path, 1, channel)
+                values = ([0] * n if options.get('black') else (options['samples'] * n)[:n] if 'samples' in options
+                          else lsm_values(datatype, 1, channel))
+                expected[case] = ([w, h], False, pixels(values))
+    # In a place of the volume smaller than the page, the start of each row.
+    add('lsm-16-lzw-in-volume', 'lsm-16-lzw.lsm', 1, external=True, savedWidth=4, savedHeight=5)
+    expected['lsm-16-lzw-in-volume'] = ([4, 5], False, pixels([v for i, v in enumerate(lsm_values(2, 1, 0)) if i % 6 < 4]))
+    # 8 bits a sample where the file says 16, and a strip cut short.
+    add('lsm-lzw-mismatch', write_lsm(folder, 'lsm-lzw-mismatch', 1, packed=True, declared=2), 1)
+    add('lsm-lzw-cut', write_lsm(folder, 'lsm-lzw-cut', 2, frames=1, thumbnails=False, packed=True), 0)
+    cut = folder / 'lsm-lzw-cut.lsm'
+    cut.write_bytes(cut.read_bytes()[:-20])
+    expected['lsm-lzw-mismatch'] = expected['lsm-lzw-cut'] = None
+    return expected
+
+
+def write_lsm(folder, name, datatype, channels=1, frames=2, thumbnails=True, compression=True, w=6, h=5,
+              packed=False, photometric=1, planar=2, black=False, declared=None, samples=None):
+    """An LSM: for each frame a main IFD (one strip per channel, or one of whole pixels
+    with `planar` 1) and, after it, a thumbnail. `packed` in LZW; `declared` is another
+    datatype for its CZ_LSMINFO; `samples` are repeated over every strip."""
+    info = lsm_info(declared or datatype, channels, frames, w=w, h=h)
     bits = {1: 8, 2: 16, 5: 32}[datatype]
     pages = []
     for frame in range(frames):
         strips = []
         for channel in range(channels):
-            n = w * h
-            values = ramp(n, 11 * frame + 50 * channel, 23 + channel, 1 << min(bits, 15))
-            if bits == 32:
-                strips.append(struct.pack('<%df' % n, *[v * 0.125 - 40 for v in values]))
-            else:
-                strips.append(struct.pack('<%d%s' % (n, 'B' if bits == 8 else 'H'), *values))
-        page = {'width': w, 'height': h, 'bits': bits, 'spp': channels, 'photometric': 1, 'planar': 2 if channels > 1 else 1,
-                'strips': strips, 'no_compression_tag': not compression}
+            values = ([0] * (w * h) if black else (samples * (w * h))[:w * h] if samples
+                      else lsm_values(datatype, frame, channel, w * h))
+            strips.append(struct.pack('<%d%s' % (w * h, {8: 'B', 16: 'H', 32: 'f'}[bits]), *values))
+        if planar == 1 and channels > 1:
+            size = bits // 8
+            strips = [b''.join(strip[i:i + size] for i in range(0, len(strips[0]), size) for strip in strips)]
+        page = {'width': w, 'height': h, 'bits': bits, 'spp': channels, 'photometric': photometric,
+                'planar': planar if channels > 1 else 1,
+                'strips': [lzw(strip) for strip in strips] if packed else strips, 'compression': 5 if packed else 1,
+                'no_compression_tag': not compression}
         if bits == 32:
             page['sampleformat'] = 3
         if frame == 0:
@@ -351,11 +472,11 @@ def write_lsm(folder, name, datatype, channels=1, frames=2, thumbnails=True, com
 
 
 def fv_header(dimensions):
-    """The FluoView MM header: the fields FV_Read_MM_HEAD reads, then ten dimensions of 104 bytes."""
+    """The FluoView MM header: the fields FV_Read_MM_HEAD reads, then ten packed dimensions of 100 bytes."""
     head = bytearray(2 + 1 + 1 + 256 + 4 * 6)
     struct.pack_into('<h', head, 0, len(head))
     for name, size, origin, resolution in dimensions + [('', 0, 0.0, 0.0)] * (10 - len(dimensions)):
-        record = bytearray(104)
+        record = bytearray(100)
         record[0:16] = name.encode().ljust(16, b'\0')
         struct.pack_into('<Idd', record, 16, size, origin, resolution)
         head += record
@@ -372,6 +493,89 @@ def write_fluoview(folder, name, w=4, h=3, z=2, channels=2):
             pages.append(page)
     tiff(pages, folder / (name + '.fv.tif'))
     return name + '.fv.tif'
+
+
+def tiff_stacks(folder, add):
+    """Expected displayed size, colour and complete pixels for each synthetic page."""
+    expected = {}
+    w, h = 16, 8
+    n = w * h
+
+    def stack(name, pages, results):
+        path = name + '.tif'
+        tiff(pages, folder / path)
+        for frame, result in enumerate(results):
+            case = f'tiff-{name}-{frame}'
+            add(case, path, frame)
+            expected[case] = result
+
+    for form, values in [('B', (128, 255, 0, 1)), ('b', (-128, -1, 0, 127)),
+                         ('H', (32768, 65535, 0, 1)), ('h', (-32768, -1, 0, 32767)),
+                         ('I', (1000000, 4000000, 16777216, 2**32 - 1)),
+                         ('i', (-1000000, -1, 1000000, -2**31)), ('f', (-1024, 0.0008, 3071, 0))]:
+        bits = 8 * struct.calcsize(form)
+        kind = 3 if form == 'f' else 2 if form.islower() else 1
+        pages, results = [], []
+        for frame in range(2):
+            samples = [values[(i + frame) % len(values)] for i in range(n)]
+            pages.append(dict(width=w, height=h, bits=bits, spp=1, photometric=1, sampleformat=kind,
+                              strips=[struct.pack(f'<{n}{form}', *samples)]))
+            results.append(([w, h], False, pixels(samples)))
+        stack(f'samples-{kind}-{bits}', pages, results)
+
+    for orientation in range(1, 9):
+        pages, results = [], []
+        for frame in range(2):
+            raw = [1 + i + 32 * frame for i in range(n)]
+            pages.append(grey_page(w, h, 8, raw, tags=[(274, 3, 1, struct.pack('<H', orientation))]))
+            rows = [raw[i:i + w] for i in range(0, n, w)]
+            if orientation in (3, 4, 6, 7):
+                rows.reverse()
+            if orientation in (2, 3, 7, 8):
+                rows = [row[::-1] for row in rows]
+            if orientation > 4:
+                rows = list(zip(*rows))
+            results.append(([len(rows[0]), len(rows)], False, pixels([v for row in rows for v in row])))
+        stack(f'orientation-{orientation}', pages, results)
+
+    for planar in (1, 2):
+        for bits in (8, 16):
+            for alpha in (False, True):
+                pages, results = [], []
+                tags = [(338, 3, 1, struct.pack('<H', 2))] if alpha else []
+                for frame in range(2):
+                    colours = [(1 + i + 32 * frame, 225 - i, 88 + i) for i in range(n)]
+                    stored = [tuple(v * (257 if bits == 16 else 1) for v in rgb + ((255,) if alpha else ()))
+                              for rgb in colours]
+                    pages.append(rgb_page(w, h, bits, stored, planar, tags=tags))
+                    argb = b''.join(bytes((sum(rgb) // 3, *rgb)) for rgb in colours)
+                    results.append(([w, h], True, hashed(argb)))
+                stack(f'colour-{planar}-{bits}-{int(alpha)}', pages, results)
+
+    # Four tiles, with padded columns and rows at both edges.
+    pages, results = [], []
+    for frame in range(2):
+        raw = ramp(19 * 17, frame, 131, 65536)
+        tiles = []
+        for y in (0, 16):
+            for x in (0, 16):
+                block = [raw[j * 19 + i] if i < 19 and j < 17 else 65535
+                         for j in range(y, y + 16) for i in range(x, x + 16)]
+                tiles.append(struct.pack('<256H', *block))
+        pages.append(dict(width=19, height=17, bits=16, spp=1, photometric=1, tile=16, strips=tiles))
+        results.append(([19, 17], False, pixels(raw)))
+    stack('tiles', pages, results)
+
+    add('tiff-absent', 'samples-1-8.tif', 2)
+    expected['tiff-absent'] = None
+    for name in ('samples-1-16', 'colour-2-8-1', 'tiles'):
+        truncated = name + '-truncated.tif'
+        (folder / truncated).write_bytes((folder / (name + '.tif')).read_bytes()[:-32])
+        for frame in range(2):
+            case = f'tiff-{name}-truncated-{frame}'
+            add(case, truncated, frame)
+            expected[case] = None if frame else expected[f'tiff-{name}-0']
+    return expected
 
 
 def fixtures(folder):
@@ -415,7 +619,7 @@ def fixtures(folder):
     add('tiff-stk', 'grey16.stk', 1)
     add('tiff-16-in-volume', 'grey16.tif', external=True, savedWidth=W - 2, savedHeight=H - 1)
     add('tiff-16-larger-than-database', 'grey16.tif', savedWidth=W + 3, savedHeight=H + 2)
-    # A single RGB page goes through NSImage.
+    # Retain the reference for a single RGB page formerly read through NSImage.
     tiff([rgb_page(W, H, 8, colour)], folder / 'rgb8-single.tif')
     add('tiff-rgb8-nsimage', 'rgb8-single.tif')
     (folder / 'broken.tif').write_bytes(b'II*\x00' + b'\xff' * 20)
@@ -450,10 +654,17 @@ def fixtures(folder):
 
     # NIfTI: every datatype, both layouts, both byte orders, the orientations.
     for datatype in sorted(NIFTI_TYPES):
-        add('nifti-type-%d' % datatype, write_nifti(folder, 'type%d' % datatype, datatype, qform=1)[0], 1)
-    add('nifti-pair-big-endian', write_nifti(folder, 'pairbe', 4, pair=True, endian='>', qform=1)[0], 2)
+        # RGB ignores calibration. A zero slope disables the intercept on scalar samples.
+        scale = (2, -1024) if datatype == 128 else (0, 100)
+        add('nifti-type-%d' % datatype, write_nifti(folder, 'type%d' % datatype, datatype, qform=1, scale=scale)[0], 1)
+    add('nifti-pair-big-endian', write_nifti(folder, 'pairbe', 4, pair=True, endian='>', qform=1,
+                                             pixdim=(1, 500, 750, 3000), units=11, qoffset=(8000, -6000, 10000))[0], 2)
     add('nifti-pair', write_nifti(folder, 'pair', 16, pair=True, qform=1)[0], 0)
-    add('nifti-no-transform', write_nifti(folder, 'plain', 4)[0], 1)
+    add('nifti-no-transform', write_nifti(folder, 'plain', 4, pixdim=(1, 500, 750, 3000), units=11)[0], 1)
+    add('nifti-negative-pair', write_nifti(folder, 'negative', 16, pair=True, endian='>', qform=1,
+                                          scale=(-0.5, 10), pixdim=(1, 0.0005, 0.00075, 0.003), units=9)[0], 1)
+    add('nifti-scaled-oblique', write_nifti(folder, 'oblique', 4, sform=1, units=10, scale=(2, -1024),
+                                           srows=((-0.5, 0, 0, 8), (0, -0.6, 1.8, -6), (0, 0.45, 2.4, 10)))[0], 2)
     add('nifti-qfac-negative', write_nifti(folder, 'qfac', 4, pixdim=(-1.0, 0.5, 0.75, 3.0), qform=1)[0], 2)
     add('nifti-sagittal', write_nifti(folder, 'sag', 4, sform=1, srows=((0, 0, 3, 0), (0.5, 0, 0, 0), (0, -0.75, 0, 0)))[0], 1)
     add('nifti-coronal', write_nifti(folder, 'cor', 4, sform=1, srows=((-0.5, 0, 0, 0), (0, 0, 3, 0), (0, 0.75, 0, 0)))[0], 1)
@@ -463,13 +674,21 @@ def fixtures(folder):
     add('nifti-truncated', write_nifti(folder, 'cut', 4, qform=1, truncate=7)[0], 0)
     add('nifti-pair-truncated', write_nifti(folder, 'cutpair', 4, pair=True, qform=1, truncate=5)[0], 0)
     add('nifti-in-volume', 'type4.nii', 2, external=True)
+    # The second frame of a map that is NaN outside its mask, and its last frame, all outside.
+    masked = write_nifti(folder, 'masked', 16, qform=1, missing=(*NIFTI_MISSING, *range(40, 60)))[0]
+    add('nifti-missing', masked, 1)
+    add('nifti-all-missing', masked, 2)
 
     # Analyze.
     add('analyze-8', write_analyze(folder, 'an8', 2, ramp(2 * n, 1, 19, 256), W, H), 1)
     add('analyze-16', write_analyze(folder, 'an16', 4, [v - 30000 for v in ramp(2 * n, 0, 2777, 60000)], W, H), 1)
     add('analyze-16-big-endian', write_analyze(folder, 'an16be', 4, [v - 30000 for v in ramp(2 * n, 0, 2777, 60000)], W, H, '>'), 0)
-    add('analyze-32', write_analyze(folder, 'an32', 8, ramp(2 * n, 70000, 123457, 1 << 32), W, H), 1)
-    add('analyze-32-big-endian', write_analyze(folder, 'an32be', 8, ramp(2 * n, 70000, 123457, 1 << 32), W, H, '>'), 0)
+    add('analyze-32', write_analyze(folder, 'an32', 8, ANALYZE_32, W, H), 1)
+    add('analyze-32-big-endian', write_analyze(folder, 'an32be', 8, ANALYZE_32, W, H, '>'), 0)
+    add('analyze-double', write_analyze(folder, 'and', 64, ANALYZE_DOUBLE, W, H), 1)
+    add('analyze-double-big-endian', write_analyze(folder, 'andbe', 64, ANALYZE_DOUBLE, W, H, '>'), 0)
+    add('analyze-missing', write_analyze(folder, 'annan', 16, [math.nan, math.inf, 2.5, -1.5] * (n // 4), W, H), 0)
+    add('analyze-complex', write_analyze(folder, 'ancplx', 32, [1.0] * (2 * n), W, H), 0)
     add('analyze-float', write_analyze(folder, 'anf', 16, [math.sin(i) * 300 for i in range(2 * n)], W, H), 1)
     add('analyze-float-big-endian', write_analyze(folder, 'anfbe', 16, [math.sin(i) * 300 for i in range(2 * n)], W, H, '>'), 0)
     add('analyze-rgb', write_analyze(folder, 'anrgb', 128, ramp(3 * n, 0, 7, 256), W, H), 0)
@@ -483,6 +702,15 @@ def fixtures(folder):
     add('png-rgb', 'rgb.png')
     png(folder / 'grey16.png', W, H, [struct.pack('>%dH' % W, *ramp(W, 3000 * y, 9001, 65536)) for y in range(H)], 0, 16)
     add('png-grey16', 'grey16.png')
+    # A radiograph: 0 to 4095 in 16 bits.
+    png(folder / 'grey12.png', 64, 64, [struct.pack('>64H', *range(64 * y, 64 * y + 64)) for y in range(64)], 0, 16)
+    add('png-grey12', 'grey12.png')
+    # 8 bits, and 16 with an opaque transparency channel, stay colour images.
+    png(folder / 'grey8.png', W, H, [bytes(ramp(W, 30 * y, 41, 256)) for y in range(H)], 0)
+    add('png-grey8', 'grey8.png')
+    png(folder / 'grey16-alpha.png', W, H,
+        [struct.pack('>%dH' % (2 * W), *[c for v in ramp(W, 3000 * y, 9001, 65536) for c in (v, 65535)]) for y in range(H)], 4, 16)
+    add('png-grey16-alpha', 'grey16-alpha.png')
     png(folder / 'rgba.png', W, H, [bytes(c for x in range(W) for c in (*colour[y * W + x], (x * 40) % 256)) for y in range(H)], 6)
     add('png-rgba', 'rgba.png')
     add('png-in-volume', 'rgb.png', external=True, savedWidth=W - 2, savedHeight=H - 1)
@@ -492,6 +720,21 @@ def fixtures(folder):
         add(extension, 'rgb.' + extension)
     shutil.copyfile(folder / 'rgb.jpg', folder / 'rgb.jpeg')
     add('jpeg', 'rgb.jpeg')
+    # Every image extension the import takes shows the picture written. A PNG
+    # stands for the compressed formats, told by its contents under any of their
+    # names; the PDF pages are cases below.
+    written = {'bmp': bmp, 'pct': pict}
+    shown = ([W, H], True, hashed(b''.join(bytes((sum(t) // 3, *t)) for t in colour)))
+    importable = {}
+    for extension in import_extensions():
+        if extension != 'pdf':
+            if extension in written:
+                written[extension](folder / ('import.' + extension), W, H, colour)
+            else:
+                shutil.copyfile(folder / ('rgb8-single.tif' if extension in ('tiff', 'tif', 'stk') else 'rgb.png'),
+                                folder / ('import.' + extension))
+            add('import-' + extension, 'import.' + extension)
+            importable['import-' + extension] = shown
     pdf(folder / 'pages.pdf', 2)
     add('pdf-page0', 'pages.pdf', 0)
     add('pdf-page1', 'pages.pdf', 1)
@@ -508,7 +751,8 @@ def fixtures(folder):
         subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=32x24:rate=4', '-frames:v', '3',
                         '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(folder / 'clip.mov')], check=True)
         add('movie-frame1', 'clip.mov', 1)
-    return cases
+    stack_expectations = tiff_stacks(folder, add) | compressed_lsm(folder, add) | importable
+    return cases, stack_expectations
 
 
 # --- probe ----------------------------------------------------------------------------------------------------
@@ -526,6 +770,9 @@ extern "C" void HorosTIFFInitialize(void);
 - (void) CheckLoad;
 - (unsigned char *) ConvertYbrToRgb: (unsigned char *) ybrImage :(int) w :(int) h :(long) theKind :(char) planarConfig;
 - (void) getDataFromNSImage:(NSImage*) otherImage;
+- (void) ConvertToRGB:(long) mode :(long) cwl :(long) cww;
+- (void) ConvertToBW:(long) mode;
+- (void) revert:(BOOL) reloadAnnotations;
 @end
 
 // What CheckLoadIn asks of the app around the reading itself.
@@ -707,6 +954,22 @@ int main( int argc, char **argv)
                 NSMutableDictionary *record = [[state( pix, external) mutableCopy] autorelease];
                 record[ @"name"] = c[ @"name"];
                 emit( record);
+                if( [c[ @"revert"] boolValue])
+                {
+                    // As the viewer's commands: grey to colour, or colour to grey, then Revert Series.
+                    // What the second reading logs is its own case's.
+                    fprintf( stderr, "\n@@CASE reverted-%s\n", [c[ @"name"] UTF8String]);
+                    BOOL colour = IV( BOOL, isRGB);
+                    if( colour) [pix ConvertToBW: 3];
+                    else [pix ConvertToRGB: 3 :127 :256];
+                    BOOL converted = IV( BOOL, isRGB) != colour;
+                    [pix revert: NO];
+                    [pix CheckLoad];
+                    record = [[state( pix, external) mutableCopy] autorelease];
+                    record[ @"name"] = [@"reverted-" stringByAppendingString: c[ @"name"]];
+                    record[ @"converted"] = @(converted);
+                    emit( record);
+                }
                 [pix release];
             }
         }
@@ -718,9 +981,6 @@ int main( int argc, char **argv)
     return 0;
 }
 '''
-
-
-UNWRITTEN = ('analyze-rgb',)
 
 
 def compile_pix(source_text, folder):
@@ -788,16 +1048,12 @@ def run_probe(obj, folder, cases_file, swift_class=False, backing_scale=2, displ
             records[name]['log'] = lines
     # Buffers the reading allocates and never writes: their bytes are whatever
     # malloc gave, so only their presence is compared. The YBR conversion of a
-    # kind it does not know, or of a planar configuration past 1; an Analyze
-    # image of RGB (datatype 128), whose 16-bit buffer is converted unwritten.
+    # kind it does not know, or of a planar configuration past 1.
     for name, record in records.items():
         if name.startswith('ybr-') and name != 'ybr-partial-wide':
             kind, planar = map(int, name.split('-')[1:])
             if record['rgb'] != 'null' and (planar > 1 or kind not in (7, 8, 9)):
                 record['rgb'] = 'unwritten'
-    for name in UNWRITTEN:
-        if name in records:
-            records[name]['pixels'] = records[name]['head'] = 'unwritten'
     return records
 
 
@@ -844,20 +1100,79 @@ def signed16(values):
     return [v - 65536 if v >= 32768 else v for v in values]
 
 
+# Read again after a conversion between grey and colour: whether each is colour.
+# The revision of the last Objective-C class has no such records.
+REVERTED = {'nifti-type-4': False, 'analyze-16': False, 'biorad-8-z1': False, 'lsm-16-z1': False, 'lsm-8-compressed-z1': False,
+            'nifti-type-128': True, 'png-rgb': True, 'pdf-page1': True}
+
+
+def check_reverted(records):
+    """Takes the records of the images read again out of `records` and checks them against the first readings."""
+    for name, colour in REVERTED.items():
+        first, again = records[name], records.pop('reverted-' + name)
+        if not again['converted']:
+            failures.append('%s was not converted, so reverting it says nothing' % name)
+        if bool(again['rgb']) != colour or any(again[field] != first[field] for field in ('size', 'rgb', 'head', 'pixels')):
+            failures.append('%s converted and reverted is %s, not the image first read, %s' % (
+                name, *({k: record[k] for k in ('size', 'rgb', 'head', 'pixels')} for record in (again, first))))
+        if again['log'] != first['log']:
+            failures.append('%s read again logs %s, and %s the first time' % (name, again['log'], first['log']))
+
+
 # The cases the Objective-C read wrongly, checked by check_expectations instead
 # of against its records: a 16-bit TIFF whose SampleFormat is signed integer
-# was read as unsigned; Bio-Rad 16-bit samples above 32767 came out negative and
+# was read as unsigned; a floating point TIFF was stretched to 0...16000, page
+# by page; Bio-Rad 16-bit samples above 32767 came out negative and
 # the last note was read twice; a big-endian Analyze float image was not swapped.
-CORRECTED = ('tiff-16-signed', 'tiff-16-signed-negative',
+CORRECTED = ('tiff-16-signed', 'tiff-16-signed-negative', 'tiff-32-float', 'nifti-negative-pair', 'nifti-scaled-oblique',
              # Bio-Rad: 16-bit samples were read signed, and the last note twice.
              'biorad-16-high',
              # Analyze floats in the other byte order were not swapped.
              'analyze-float-big-endian',
+             # 32-bit integers were cut to 16, and what is not read was an image of
+             # zeros, colour among it; the others have no record.
+             'analyze-32', 'analyze-32-big-endian', 'analyze-rgb',
+             'analyze-double', 'analyze-double-big-endian', 'analyze-missing', 'analyze-complex',
              # A PDF page had no paper: black wherever nothing was drawn.
-             'pdf-page0', 'pdf-page1')
+             'pdf-page0', 'pdf-page1',
+             # A NaN left the window without a value, and the image black; they have no record.
+             'nifti-missing', 'nifti-all-missing',
+             # A grey PNG of 16 bits was cut to its high bytes, as a colour; the others have no record.
+             'png-grey16', 'png-grey12', 'png-grey8', 'png-grey16-alpha')
 
 
-def check_expectations(records, cases_folder):
+# Expected LPS position, orientation including the normal, signed interval,
+# slice location and in-plane spacing. All distances are in millimetres.
+AXIAL = (-1, 0, 0, 0, -1, 0, 0, 0, 1)
+NIFTI_GEOMETRY = {
+    **{f'nifti-type-{t}': ((0, 0, 3), AXIAL, 3, 3) for t in NIFTI_TYPES},
+    'nifti-pair': ((0, 0, 0), AXIAL, 3, 0),
+    'nifti-pair-big-endian': ((-8, 6, 16), AXIAL, 3, 16),
+    'nifti-in-volume': ((0, 0, 6), AXIAL, 3, 6),
+    'nifti-qfac-negative': ((0, 0, -6), AXIAL, -3, -6),
+    'nifti-sagittal': ((-3, 0, 0), (0, -1, 0, 0, 0, -1, 1, 0, 0), -3, -3),
+    'nifti-coronal': ((0, -3, 0), (1, 0, 0, 0, 0, 1, 0, -1, 0), 3, -3),
+    'nifti-coronal-flipped': ((0, 6, 0), (-1, 0, 0, 0, 0, -1, 0, -1, 0), -3, 6),
+    'nifti-axial-turned': ((0, 0, 0), (0, -1, 0, 1, 0, 0, 0, 0, 1), 3, 0),
+    'nifti-i-superior': ((0, 0, 0), (0, 0, -1, -1, 0, 0, 0, 1, 0), -3, 0),
+    'nifti-negative-pair': ((0, 0, 3), AXIAL, 3, 3),
+    'nifti-scaled-oblique': ((-8, 2.4, 14.8), (1, 0, 0, 0, 0.8, 0.6, 0, -0.6, 0.8), 3, 15.475),
+}
+
+
+TIFF_PLANAR = ('tiff-rgb8-planar', 'tiff-rgb8-planar-grey', 'tiff-rgb16-planar')
+
+
+def reference_fields(name, record):
+    if record is not None and (name in TIFF_PLANAR or name == 'tiff-16-in-volume'):
+        # All fields except these two still have to match the historical records.
+        return {k: v for k, v in record.items() if k not in ('head', 'pixels')}
+    if name not in NIFTI_GEOMETRY or record is None:
+        return record
+    return {k: v for k, v in record.items() if k not in ('origin', 'orientation', 'slice', 'spacing')}
+
+
+def check_expectations(records, cases_folder, stack_expectations):
     def expect(condition, message):
         if not condition:
             failures.append(message)
@@ -879,11 +1194,29 @@ def check_expectations(records, cases_folder):
         s16 = records[name]
         expect([fl(v) for v in s16['head']] == expected[:6] and s16['pixels'] == pixels(expected),
                '%s is %r (%s), not read signed' % (name, s16['head'], s16['pixels']))
+    # A floating point TIFF keeps the values of the file.
+    written, f32tiff = [f32(math.cos(i * 0.4) * 75.5 - 3) for i in range(24)], records['tiff-32-float']
+    expect(f32tiff['size'] == [6, 4] and not f32tiff['rgb'] and [fl(v) for v in f32tiff['head']] == written[:6]
+           and f32tiff['pixels'] == pixels(written),
+           'tiff-32-float is %r (%s), not the floats written' % (f32tiff['head'], f32tiff['pixels']))
     expect([fl(v) for v in records['tiff-8']['head']] == ramp(6, 5, 41, 256), 'an 8-bit TIFF is %r' % records['tiff-8']['head'])
     expect(records['tiff-rgb8-contig']['rgb'] and not records['tiff-rgb8-contig-grey']['rgb'],
            'RGB pages are not told from grey ones')
+    for name in TIFF_PLANAR:
+        interleaved = records[name.replace('planar', 'contig')]
+        expect(all(records[name][field] == interleaved[field] for field in ('head', 'pixels', 'rgb', 'size')),
+               f'{name} differs from the interleaved raster')
+    for name, expected in stack_expectations.items():
+        record = records[name]
+        if expected is None:
+            expect(record['notAbleToLoad'], f'{name} returned a missing or incomplete page')
+        else:
+            actual = (record['size'], record['rgb'], record['pixels'])
+            expect(not record['notAbleToLoad'] and actual == expected, f'{name} is {actual}, expected {expected}')
     expect(records['tiff-16-in-volume']['size'] == [4, 3] and records['tiff-16-in-volume']['external'],
            'a TIFF in a volume is not clamped to the database size: %r' % records['tiff-16-in-volume']['size'])
+    cropped = [v for i, v in enumerate(ramp(18, 0, 2777, 65536)) if i % 6 < 4]
+    expect(records['tiff-16-in-volume']['pixels'] == pixels(cropped), 'the volume crop lost the TIFF row stride')
     expect(records['tiff-broken']['notAbleToLoad'], 'a broken TIFF was read')
     fv = records['fluoview-ch0-z1']
     expect([fl(v) for v in fv['origin'][:3]] == [1.5, -0.75, (3000 + 2000) / 1000] and [fl(v) for v in fv['spacing'][:2]] == [0.25, 0.5],
@@ -906,13 +1239,35 @@ def check_expectations(records, cases_folder):
            'Bio-Rad 16-bit samples above 32767 are %r (%s), not read unsigned' % (high['head'], high['pixels']))
     expect(high['log'] == ['Set zCorrection factor = 0.950000'], 'the last Bio-Rad note was not read once: %r' % high['log'])
     n4 = records['nifti-type-4']
-    expect(n4['size'] == [5, 4] and [fl(v) for v in n4['spacing'][:2]] == [0.5, 0.75] and fl(n4['slice'][1]) in (3.0, 0.0),
+    expect(n4['size'] == [5, 4] and [fl(v) for v in n4['spacing'][:2]] == [0.5, 0.75] and fl(n4['slice'][1]) == 3.0,
            'a NIfTI frame is %r %r %r' % (n4['size'], n4['spacing'], n4['slice']))
+    for name, (origin, orientation, interval, location) in NIFTI_GEOMETRY.items():
+        record = records[name]
+        spacing = (0.75, 0.5) if name == 'nifti-i-superior' else (0.5, 0.75)
+        expect(record['origin'][3], f'{name} has no origin')
+        for field, expected in [('origin', origin), ('orientation', orientation), ('slice', (3, interval, location)),
+                                ('spacing', (*spacing, 1))]:
+            actual = list(map(fl, record[field][:len(expected)]))
+            expect(len(actual) == len(expected) and all(abs(a - b) < 1e-5 for a, b in zip(actual, expected)),
+                   f'{name} {field} is {actual}, expected {expected}')
     expect(records['nifti-type-128']['rgb'], 'RGB24 NIfTI is not colour')
     expect(records['nifti-type-32']['notAbleToLoad'], 'a complex NIfTI was shown')
     expect(records['nifti-truncated']['notAbleToLoad'] and records['nifti-pair-truncated']['notAbleToLoad'],
            'a NIfTI cut short was shown')
-    expect(records['nifti-pair-big-endian']['pixels'] == records['nifti-type-4']['pixels'] or True, '')
+    raw = nifti_volume(4, 5, 4, 3)[40:]
+    expect(records['nifti-pair-big-endian']['pixels'] == pixels(raw), 'the big-endian NIfTI lost its frame')
+    expect(records['nifti-scaled-oblique']['pixels'] == pixels([v * 2 - 1024 for v in raw]),
+           'the oblique NIfTI lost the calibrated samples of its third frame')
+    floating = nifti_volume(16, 5, 4, 3)[20:40]
+    expect(records['nifti-negative-pair']['pixels'] == pixels([f32(v) * -0.5 + 10 for v in floating]),
+           'the big-endian float NIfTI lost the calibrated samples of its second frame')
+    # Where a map has no value it shows the lowest one of the frame.
+    present = [f32(v) for i, v in enumerate(floating, 20) if i not in NIFTI_MISSING]
+    shown = [min(present) if i in NIFTI_MISSING else f32(v) for i, v in enumerate(floating, 20)]
+    expect(records['nifti-missing']['pixels'] == pixels(shown) and not records['nifti-missing']['notAbleToLoad'],
+           'a NIfTI frame with NaN is %r, not its values over the lowest' % records['nifti-missing']['head'])
+    expect(records['nifti-all-missing']['pixels'] == pixels([0] * 20) and not records['nifti-all-missing']['notAbleToLoad'],
+           'a NIfTI frame of nothing but NaN is %r' % records['nifti-all-missing'])
     a16 = records['analyze-16-big-endian']
     expect([fl(v) for v in a16['head']] == [v - 30000 for v in ramp(6, 0, 2777, 60000)],
            'a big-endian Analyze image is %r' % a16['head'])
@@ -922,9 +1277,28 @@ def check_expectations(records, cases_folder):
         values = sines[frame * 24:(frame + 1) * 24]
         expect([fl(v) for v in records[name]['head']] == values[:6] and records[name]['pixels'] == pixels(values),
                '%s is %r (%s), not the floats written' % (name, records[name]['head'], records[name]['pixels']))
+    for name, frame, written in (('analyze-32', 1, ANALYZE_32), ('analyze-32-big-endian', 0, ANALYZE_32),
+                                 ('analyze-double', 1, ANALYZE_DOUBLE), ('analyze-double-big-endian', 0, ANALYZE_DOUBLE)):
+        values = [f32(v) for v in written[frame * 24:(frame + 1) * 24]]
+        expect(records[name]['pixels'] == pixels(values), '%s is %r, not the values written, %r' % (name, records[name]['head'], values[:6]))
+    expect(records['analyze-missing']['pixels'] == pixels([-1.5, -1.5, 2.5, -1.5] * 6),
+           'an Analyze frame with NaN is %r, not its values over the lowest' % records['analyze-missing']['head'])
+    for name, datatype in (('analyze-rgb', 128), ('analyze-complex', 32)):
+        expect(records[name]['notAbleToLoad'] and any('holds datatype %d, which is not shown' % datatype in line for line in records[name]['log']),
+               '%s is not refused as unreadable: %r' % (name, records[name]))
     expect(records['analyze-truncated']['notAbleToLoad'], 'an Analyze image cut short was read')
     expect(records['png-rgb']['rgb'] and records['png-rgb']['size'] == [6, 4], 'a PNG is %r' % records['png-rgb']['size'])
     expect(records['png-in-volume']['size'] == [4, 3], 'a PNG in a volume is %r' % records['png-in-volume']['size'])
+    rows = [v for y in range(4) for v in ramp(6, 3000 * y, 9001, 65536)]
+    bytes8 = [v for y in range(4) for v in ramp(6, 30 * y, 41, 256)]
+    for name, expected in (
+            ('png-grey16', ([6, 4], False, pixels(rows))),
+            ('png-grey12', ([64, 64], False, pixels(range(4096)))),
+            ('png-grey8', ([6, 4], True, hashed(b''.join(bytes((v, v, v, v)) for v in bytes8))))):
+        actual = tuple(records[name][field] for field in ('size', 'rgb', 'pixels'))
+        expect(actual == expected, '%s is %r, not the values written, %r' % (name, actual, expected))
+    expect(records['png-grey16-alpha']['rgb'] and records['png-grey16-alpha']['size'] == [6, 4],
+           'a grey PNG with transparency is no longer a colour image: %r' % records['png-grey16-alpha'])
     expect(records['pdf-page0']['pixels'] != records['pdf-page1']['pixels'], 'the two PDF pages are the same image')
     # The pages paint one rectangle away from the top: the first row is paper,
     # white and opaque, at 2 pixels a point.
@@ -959,12 +1333,14 @@ with tempfile.TemporaryDirectory(prefix='horos-non-dicom-') as directory:
     work = Path(directory)
     files = work / 'files'
     files.mkdir()
-    cases = fixtures(files)
+    cases, stack_expectations = fixtures(files)
     cases_file = work / 'cases.json'
     entries = []
     for name, path, frame, serie, options in cases:
         entry = {'name': name, 'path': str(files / path), 'frame': frame, 'serie': serie}
         entry.update(options)
+        if not roi_harness.objc_class() and name in REVERTED:
+            entry['revert'] = True
         entries.append(entry)
     cases_file.write_text(json.dumps(entries))
 
@@ -1012,7 +1388,9 @@ with tempfile.TemporaryDirectory(prefix='horos-non-dicom-') as directory:
     except RuntimeError as error:
         print('FAIL: %s' % error)
         sys.exit(1)
-    check_expectations(records, files)
+    if swift_class:
+        check_reverted(records)
+    check_expectations(records, files, stack_expectations)
     # This checkout converts an out-of-range YBR to a byte in every configuration as the
     # Objective-C's Release build did; its Debug build saturated at zero instead.
     wide = records.pop('ybr-partial-wide', {}).get('bytes')
@@ -1039,9 +1417,9 @@ with tempfile.TemporaryDirectory(prefix='horos-non-dicom-') as directory:
         records, golden = (json.loads(re.sub(r'/[^"]*?/horos-non-dicom-[^/"]+/', '<work>/', json.dumps(r)))
                            for r in (records, golden))
         for name in sorted(set(records) | set(golden)):
-            if name in CORRECTED:
+            if name in CORRECTED or name in stack_expectations:
                 continue
-            if records.get(name) != golden.get(name):
+            if reference_fields(name, records.get(name)) != reference_fields(name, golden.get(name)):
                 new, old = records.get(name) or {}, golden.get(name) or {}
                 keys = sorted(k for k in set(new) | set(old) if new.get(k) != old.get(k))
                 failures.append('%s differs from %s in %s: %s against %s' % (
@@ -1059,9 +1437,9 @@ with tempfile.TemporaryDirectory(prefix='horos-non-dicom-') as directory:
         if before.get('pixels') != 'none' or not any('CheckLoad Exception' in line for line in before.get('log', [])):
             failures.append('the reference no longer stops on a Bio-Rad note too short for its axis: %s' % str(before)[:400])
         for name in sorted(set(records) | set(previous)):
-            if name in CORRECTED:
+            if name in CORRECTED or name in stack_expectations:
                 continue
-            if records.get(name) != previous.get(name):
+            if reference_fields(name, records.get(name)) != reference_fields(name, previous.get(name)):
                 new, old = records.get(name) or {}, previous.get(name) or {}
                 keys = sorted(k for k in set(new) | set(old) if new.get(k) != old.get(k))
                 failures.append('%s differs from %s in %s: %s against %s' % (
@@ -1076,5 +1454,5 @@ if failures:
 if roi_harness.recording_golden():
     roi_harness.golden(GOLDEN, CONFIGURATION, records)
 print('PASS: %d non-DICOM cases (TIFF, FluoView, LSM, Bio-Rad, NIfTI, Analyze, NSImage formats, zip, plugin, movie, YBR)%s%s'
-      % (len(records), ', identical to %s' % (reference if swift_class else reference[:12]) if reference else '',
+      % (len(records), ', checked against %s and synthetic pixels' % (reference if swift_class else reference[:12]) if reference else '',
          ', the same on a screen of scale 2 and on one of scale 1 in Display P3' if swift_class else ''))

@@ -227,12 +227,7 @@ public class DCMView: NSView {
             (viewport.scaleAtDragStart, viewport.originAtDragStart, viewport.rotationAtDragStart) = (self.horos_startScaleValue, self.horos_originStart, self.horos_rotationStart)
             return viewport
         }
-        set {
-            (self.horos_scaleValue, self.horos_origin, self.horos_rotation) = (newValue.scale, newValue.origin, newValue.rotation)
-            (self.horos_xFlipped, self.horos_yFlipped) = (newValue.xFlipped, newValue.yFlipped)
-            (self.horos_startScaleValue, self.horos_originStart, self.horos_rotationStart) = (newValue.scaleAtDragStart, newValue.originAtDragStart, newValue.rotationAtDragStart)
-            self.publishedPresentation.publish(viewport: newValue)
-        }
+        set { newValue.apply(to: self) }
     }
     /// The viewport and the window as the main actor last wrote them, behind a
     /// lock: what the viewer's accessors answer plugins and other threads.
@@ -747,8 +742,8 @@ public class DCMView: NSView {
     /// the same name. A key with neither is undefined, as before.
     public override func value(forUndefinedKey key: String) -> Any? {
         switch key {
-        case "colorTransfer": return MainActor.assumeIsolated { NSNumber(value: self.colourTableState.colorTransfer) }
-        case "blendingFactorStart": return MainActor.assumeIsolated { NSNumber(value: self.fusionBlend.factorAtDragStart) }
+        case "colorTransfer": return NSNumber(value: MainActor.assumeIsolated { self.colourTableState.colorTransfer })
+        case "blendingFactorStart": return NSNumber(value: MainActor.assumeIsolated { self.fusionBlend.factorAtDragStart })
         // Tables and buffers held as pointers, which key-value coding cannot
         // carry: undefined, as they were.
         case "colorBuf", "alphaTable", "redTable", "greenTable", "blueTable": return super.value(forUndefinedKey: key)
@@ -846,6 +841,22 @@ public class DCMView: NSView {
     @objc(reshape)
     public dynamic func reshape() {
         self.horosReshape()
+    }
+}
+
+private extension ViewportState {
+    /// Mirror each write in the plugin fields, then publish it before telling
+    /// observers of a displayed image about the new position or scale.
+    @MainActor func apply(to view: DCMView) {
+        let originChanged = view.horos_origin != origin
+        let scaleChanged = view.horos_scaleValue != scale
+        (view.horos_scaleValue, view.horos_origin, view.horos_rotation) = (scale, origin, rotation)
+        (view.horos_xFlipped, view.horos_yFlipped) = (xFlipped, yFlipped)
+        (view.horos_startScaleValue, view.horos_originStart, view.horos_rotationStart) = (scaleAtDragStart, originAtDragStart, rotationAtDragStart)
+        view.publishedPresentation.publish(viewport: self)
+        guard originChanged || scaleChanged, view.window != nil, view.horos_curImage >= 0, view.curDCM != nil else { return }
+        if originChanged { NotificationCenter.default.post(name: Notification.Name(OsirixViewOriginChanged), object: view) }
+        if scaleChanged { NotificationCenter.default.post(name: Notification.Name(OsirixViewScaleChanged), object: view) }
     }
 }
 

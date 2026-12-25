@@ -139,6 +139,7 @@
 "Invalid endpoint URL: %@. Use https:// with a host, e.g. https://llm.example.org/v1, or http:// for a server on this Mac, e.g. http://localhost:8000/v1." = "Invalid endpoint URL: %@. Use https:// with a host, e.g. https://llm.example.org/v1, or http:// for a server on this Mac, e.g. http://localhost:8000/v1.";
 "The endpoint %@ uses http://, which would send your messages and the study data unencrypted. Use https://. Only a server on this Mac (localhost, 127.0.0.1 or ::1) may be reached with http://." = "The endpoint %@ uses http://, which would send your messages and the study data unencrypted. Use https://. Only a server on this Mac (localhost, 127.0.0.1 or ::1) may be reached with http://.";
 "The LLM endpoint answered HTTP %ld: %@" = "The LLM endpoint answered HTTP %ld: %@";
+"The server requested a redirect. No data was forwarded. Enter the direct endpoint URL in Settings." = "The server requested a redirect. No data was forwarded. Enter the direct endpoint URL in Settings.";
 "Unexpected response from the LLM endpoint: %@" = "Unexpected response from the LLM endpoint: %@";
 "The LLM endpoint did not answer in time (%@). Increase the timeout in Settings or try again." = "The LLM endpoint did not answer in time (%@). Increase the timeout in Settings or try again.";
 "Cannot reach the LLM endpoint: %@" = "Cannot reach the LLM endpoint: %@";

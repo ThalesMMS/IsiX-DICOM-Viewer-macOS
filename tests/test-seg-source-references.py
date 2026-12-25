@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Prove frame-level provenance refusal and multiframe round trips in the real SEG codec,
 and that the series a segmentation was made from is read and written as PS 3.3 C.12.2 names it.
+It also proves that an export is of the patient and the study of the open series, keeps what the object imported says
+its segments are, numbers them from 1, and has no attribute missing for dciodvfy, the validator the application ships.
 
 The second part needs a reader and a writer that are not this codec: objects written with
 pydicom are imported, exported again, and the exports read back with pydicom."""
@@ -43,6 +45,11 @@ expect(session.load(try DicomSEGCodec.encode(document)) != nil, "per-frame forei
 expect(session.snapshots[0].label == "Original", "refusal replaced current state")
 print("PASS: frame provenance is checked independently of the general reference list")
 '''
+# The setup above is also run against revisions that know no class of a source. The one here is refused for the image it
+# names, whose class is stated too, and not for want of it.
+stated = r'''sourceSOPInstanceUIDs:refs,sourceSeries:[DicomSEGSourceSeries(seriesInstanceUID:"",
+    instances:(refs+["9.8.7"]).map { DicomSEGSourceInstance(sopInstanceUID:$0,sopClassUID:"1.2.840.10008.5.1.4.1.1.2") })])
+let segment ='''
 multiframe = r'''
 let enhancedCT = "1.2.840.10008.5.1.4.1.1.2.1"
 func reference(_ uid: String, _ frames: [Int]) -> DicomSEGSourceReference {
@@ -120,6 +127,19 @@ let other = SEGViewerSession(volume:volume,sourceSOPInstanceUIDs:refs,preference
 let refusal = other.load(file("independent.dcm"))
 expect(refusal == nil, "a segmentation with Referenced Instance Sequence is refused: \(refusal ?? "")")
 try other.exportDerived().write(to: folder.appendingPathComponent("derived-independent.dcm"))
+// For the patient and the study of the open series, which the object imported does not state as they are.
+let image: [Int: String] = [0x0010_0010: "Yamada^Tarou=\u{5C71}\u{7530}^\u{592A}\u{90CE}", 0x0010_0020: "ID-3312 ", 0x0010_0030: "19700102", 0x0010_0040: "M", 0x0010_1010: "056Y",
+    0x0008_0020: "20261224", 0x0008_0030: "101112.5", 0x0008_0050: "ACC-7", 0x0008_0090: "Referring^Dr", 0x0008_1030: "T\u{F3}rax", 0x0008_0080: "",
+    0x0020_0010: "ST-9", 0x0020_1040: "XY", 0x0008_0070: "Scanner maker"]
+expect(other.store!.duplicate(segment: 1) == 2, "a second segment")
+try other.exportDerived(header: DicomSEGHeader(seriesNumber: 41) { image[$0] }).write(to: folder.appendingPathComponent("derived-header.dcm"))
+expect(other.load(try other.exportDerived(header: DicomSEGHeader { image[$0] })) == nil && other.store!.document.segments[0].propertyType == independent.segments[0].propertyType
+    && other.store!.document.segments.map(\.trackingID) == ["Liver lesion", "Independent copy"], "the export with a header reopened")
+// Without the first segment, the second is the first of the export.
+other.remove(1)
+try other.exportDerived(header: DicomSEGHeader { image[$0] }).write(to: folder.appendingPathComponent("derived-second.dcm"))
+let sourceUntouched = DicomSEGCodec.decode(file("independent.dcm"))
+expect(sourceUntouched == independent, "the object imported changed")
 
 // Sources of two series.
 let two = DicomSEGCodec.decode(file("two.dcm"))
@@ -149,7 +169,41 @@ let knowing = SEGViewerSession(volume:volume,sourceFrames:refs.map { SEGSourceFr
     preferences:preferences,origins:origins(ct))
 expect(knowing.load(file("legacy.dcm")) == nil, "a legacy SEG is refused by a viewer that knows its series")
 try knowing.exportDerived().write(to: folder.appendingPathComponent("derived-legacy.dcm"))
-print("PASS: source series read from Referenced Instance Sequence and from legacy objects, one or two, and written for another reader")
+
+// The class of the images is their own, whatever their modality: for ROIs, whose document states none, and for what this
+// application wrote before, which states CT Image Storage for all.
+let pet = "1.2.840.10008.5.1.4.1.1.128"
+let rois = ROIInterchangeSeries()
+rois.studyInstanceUID = "1.2.3"; rois.seriesInstanceUID = sourceSeriesUID; rois.frameOfReferenceUID = "1.2.3.4"
+rois.images = refs.enumerated().map { index, sop in
+    let image = ROIInterchangeImage(), roi = ROIInterchangeROI()
+    image.index = index; image.sopInstanceUID = sop; image.rows = 2; image.columns = 2
+    image.pixelSpacingX = 1; image.pixelSpacingY = 1; image.sliceThickness = 2
+    image.imagePosition = [0, 0, Double(index) * 2]; image.imageOrientation = [1, 0, 0, 0, 1, 0]
+    roi.name = "Lesion"; roi.typeCode = ROIInterchangeType.rectangle.rawValue
+    roi.hasRect = true; roi.rect = NSRect(x: 0, y: 0, width: 2, height: 2); image.rois = [roi]
+    return image
+}
+let roiDocument = try ROIInterchange.encode(rois, generator: nil)
+for (name, sopClass) in [("ct", ct), ("mr", mr), ("pet", pet)] {
+    let open = SEGViewerSession(volume:volume,sourceFrames:refs.map { SEGSourceFrame(sopInstanceUID:$0,frameNumber:1,frameCount:1)! },
+        preferences:preferences,origins:origins(sopClass))
+    for (what, data) in [("rois", roiDocument), ("legacy", file("legacy.dcm"))] {
+        let refusal = open.load(data)
+        expect(refusal == nil, "\(what) of \(name): \(refusal ?? "")")
+        let exported = try open.exportDerived()
+        try exported.write(to: folder.appendingPathComponent("class-\(what)-\(name).dcm"))
+        expect(open.load(exported) == nil, "the export of \(what) of \(name) cannot reopen")
+    }
+}
+// The class of another program's object stands where it is not the one written without looking.
+expect(DicomSEGSourceInstance.sopClass(stated: mr, known: pet) == mr && DicomSEGSourceInstance.sopClass(stated: ct, known: "") == ct
+    && DicomSEGSourceInstance.sopClass(stated: "", known: pet) == pet, "the class stated and the one known")
+// Of images whose class nothing states the surfaces open, and the export names none rather than give them a class.
+let unclassed = SEGViewerSession(volume:volume,sourceSOPInstanceUIDs:refs,preferences:preferences)
+expect(unclassed.load(roiDocument) == nil && unclassed.snapshots.count == 2, "ROIs on images of no known class are refused")
+try unclassed.exportDerived().write(to: folder.appendingPathComponent("class-rois-unknown.dcm"))
+print("PASS: source series read from Referenced Instance Sequence and from legacy objects, one or two, and written for another reader, with the class of the images")
 '''
 MAKE = r'''
 """Three binary segmentations of 2 x 2 x 2 written without this application's codec."""
@@ -165,18 +219,22 @@ def item(**values):
     ds = Dataset()
     for key, value in values.items(): setattr(ds, key, value)
     return ds
+def code(value, meaning, **more): return item(CodeValue=value, CodingSchemeDesignator='SCT', CodeMeaning=meaning, **more)
 def segmentation(name, instance, referenced):
     meta = FileMetaDataset(); meta.MediaStorageSOPClassUID = SEG; meta.MediaStorageSOPInstanceUID = instance
     meta.TransferSyntaxUID = ExplicitVRLittleEndian
     ds = FileDataset(name, {}, file_meta=meta, preamble=b'\0' * 128)
     ds.SOPClassUID = SEG; ds.SOPInstanceUID = instance; ds.Modality = 'SEG'
     ds.StudyInstanceUID = '1.2.3'; ds.SeriesInstanceUID = '1.2.3.60'; ds.FrameOfReferenceUID = '1.2.3.4'
-    ds.PatientName = 'SEG^SYNTHETIC'; ds.PatientID = 'SEG-2033'
+    ds.PatientName = 'SEG^SYNTHETIC'; ds.PatientID = 'SEG-2033'; ds.SpecificCharacterSet = 'ISO_IR 100'
     ds.Rows = 2; ds.Columns = 2; ds.NumberOfFrames = 2; ds.SamplesPerPixel = 1; ds.PhotometricInterpretation = 'MONOCHROME2'
     ds.BitsAllocated = 1; ds.BitsStored = 1; ds.HighBit = 0; ds.PixelRepresentation = 0
     ds.SegmentationType = 'BINARY'
     ds.SegmentSequence = Sequence([item(SegmentNumber=1, SegmentLabel='Independent', SegmentAlgorithmType='MANUAL',
-                                        TrackingUID='1.2.3.70')])
+                                        TrackingID='Liver lesion', TrackingUID='1.2.3.70',
+                                        SegmentedPropertyCategoryCodeSequence=Sequence([code('49755003', 'Alteraç\u00e3o morfol\u00f3gica')]),
+                                        SegmentedPropertyTypeCodeSequence=Sequence([code('52988006', 'Les\u00e3o',
+                                            SegmentedPropertyTypeModifierCodeSequence=Sequence([code('7771000', 'Esquerda')]))]))])
     ds.SharedFunctionalGroupsSequence = Sequence([item(
         PixelMeasuresSequence=Sequence([item(PixelSpacing=[1, 1], SliceThickness=2)]),
         PlaneOrientationSequence=Sequence([item(ImageOrientationPatient=[1, 0, 0, 0, 1, 0])]))])
@@ -206,7 +264,7 @@ ds.save_as(out / 'legacy.dcm', enforce_file_format=True)
 '''
 CHECK = r'''
 """What another reader finds in the segmentations this application exported."""
-import sys
+import subprocess, sys
 from pathlib import Path
 from pydicom import dcmread
 out = Path(sys.argv[1])
@@ -238,6 +296,48 @@ check('derived-two.dcm', [('1.2.3.8', [(CT, '1.2.3.10')]), ('1.2.3.9', [(MR, '1.
 check('derived-legacy.dcm', [('1.2.3.8', [(CT, '1.2.3.10'), (CT, '1.2.3.11')])], classic)
 check('derived-legacy-unstated.dcm', [], classic)
 check('derived-frames.dcm', [('1.2.3.8', [(ENHANCED, '1.2.3.20')])], [[(ENHANCED, '1.2.3.20', [1])], [(ENHANCED, '1.2.3.20', [2])]])
+
+for name, sop_class in dict(ct=CT, mr=MR, pet='1.2.840.10008.5.1.4.1.1.128').items():
+    source = [('1.2.3.8', [(sop_class, '1.2.3.10'), (sop_class, '1.2.3.11')])]
+    own = [[(sop_class, '1.2.3.10', [])], [(sop_class, '1.2.3.11', [])]]
+    check('class-legacy-%s.dcm' % name, source, own)
+    # Each ROI is a segment, which has a frame on both images.
+    check('class-rois-%s.dcm' % name, source, own * 2)
+unknown = dcmread(out / 'class-rois-unknown.dcm')
+assert 'ReferencedSeriesSequence' not in unknown and len(unknown.SegmentSequence) == 2
+assert all('DerivationImageSequence' not in f for f in unknown.PerFrameFunctionalGroupsSequence), 'a source is named without its class'
+
+ds = check('derived-header.dcm', [('1.2.3.8', [(CT, '1.2.3.10'), (CT, '1.2.3.11')])], classic * 2)
+for name, value in dict(PatientName='Yamada^Tarou=\u5c71\u7530^\u592a\u90ce', PatientID='ID-3312', PatientBirthDate='19700102', PatientSex='M', PatientAge='056Y',
+                        StudyDate='20261224', StudyTime='101112.5', AccessionNumber='ACC-7', ReferringPhysicianName='Referring^Dr', StudyDescription='T\u00f3rax',
+                        StudyID='ST-9', PositionReferenceIndicator='XY', StudyInstanceUID='1.2.3', SeriesNumber=41, InstanceNumber=1, Modality='SEG').items():
+    assert ds.get(name) == value, '%s is %r, not %r' % (name, ds.get(name), value)
+assert ds.Manufacturer and ds.Manufacturer != 'Scanner maker' and 'InstitutionName' not in ds
+assert ds.SOPInstanceUID not in ('1.2.3.61', dcmread(out / 'derived-independent.dcm').SOPInstanceUID) and ds.SeriesInstanceUID not in ('1.2.3.60', '1.2.3.8')
+def code(items): return [(c.CodeValue, c.CodingSchemeDesignator, c.CodeMeaning) for c in items]
+for segment, tracking in zip(ds.SegmentSequence, ['Liver lesion', 'Independent copy'], strict=True):
+    assert code(segment.SegmentedPropertyCategoryCodeSequence) == [('49755003', 'SCT', 'Alteraç\u00e3o morfol\u00f3gica')]
+    kind = segment.SegmentedPropertyTypeCodeSequence
+    assert code(kind) == [('52988006', 'SCT', 'Les\u00e3o')] and code(kind[0].SegmentedPropertyTypeModifierCodeSequence) == [('7771000', 'SCT', 'Esquerda')]
+    assert segment.TrackingID == tracking and segment.TrackingUID
+assert [list(f.FrameContentSequence[0].DimensionIndexValues) for f in ds.PerFrameFunctionalGroupsSequence] == [[1, 1], [1, 2], [2, 1], [2, 2]]
+second = check('derived-second.dcm', [('1.2.3.8', [(CT, '1.2.3.10'), (CT, '1.2.3.11')])], classic)
+assert [(s.SegmentNumber, s.TrackingID) for s in second.SegmentSequence] == [(1, 'Independent copy')]
+assert [f.SegmentIdentificationSequence[0].ReferencedSegmentNumber for f in second.PerFrameFunctionalGroupsSequence] == [1, 1]
+# A segment of which nothing is said, and a viewer that knows no header: every attribute is there all the same.
+plain = dcmread(out / 'derived-frames.dcm')
+assert code(plain.SegmentSequence[0].SegmentedPropertyCategoryCodeSequence) == code(plain.SegmentSequence[0].SegmentedPropertyTypeCodeSequence) == [('85756007', 'SCT', 'Tissue')]
+assert plain.PatientName == '' and plain.PatientID == ''
+validator = Path(sys.argv[2])
+if validator.is_file():
+    for name in ('derived-header.dcm', 'derived-second.dcm', 'derived-two.dcm', 'derived-frames.dcm', 'class-rois-mr.dcm', 'class-rois-unknown.dcm'):
+        report = subprocess.run([validator, out / name], capture_output=True, text=True, errors='replace')
+        errors = [line for line in (report.stdout + report.stderr).splitlines() if line.startswith('Error')]
+        assert 'Segmentation' in report.stdout + report.stderr, report.stdout + report.stderr
+        assert not errors, 'dciodvfy %s:\n%s' % (name, '\n'.join(errors))
+    print('PASS: dciodvfy finds no error in the exports')
+else:
+    print('dciodvfy not present; the independent validator did not run')
 print('PASS: another reader finds the source series, classes, instances and frames in every export')
 '''
 with tempfile.TemporaryDirectory(prefix='horos-seg-source-') as folder:
@@ -252,8 +352,8 @@ with tempfile.TemporaryDirectory(prefix='horos-seg-source-') as folder:
                          if args.baseline else source.read_bytes())
         files.append(str(path))
     python = None if args.baseline else interpreter_or_skip('import pydicom', need='the independent SEG reader and writer need')
-    (tmp/'main.swift').write_text(setup + ('' if args.baseline else multiframe + series))
-    subprocess.run(['xcrun','swiftc',*isix_modules.module_flags('IsiXROI',tmp/'modules'),*files,str(tmp/'main.swift'),'-o',str(tmp/'probe')],check=True)
+    (tmp/'main.swift').write_text(setup if args.baseline else setup.replace('sourceSOPInstanceUIDs:refs)\nlet segment =', stated) + multiframe + series)
+    subprocess.run(['xcrun','swiftc',*isix_modules.module_flags('IsiXROI',tmp/'modules'),*isix_modules.module_flags('IsiXDICOMFile',tmp/'modules'),*files,str(tmp/'main.swift'),'-o',str(tmp/'probe')],check=True)
     objects = tmp/'objects'
     objects.mkdir()
     if python:
@@ -262,4 +362,4 @@ with tempfile.TemporaryDirectory(prefix='horos-seg-source-') as folder:
     subprocess.run([str(tmp/'probe'),str(objects)],check=True)
     if python:
         (tmp/'check.py').write_text(CHECK)
-        subprocess.run([python,str(tmp/'check.py'),str(objects)],check=True)
+        subprocess.run([python,str(tmp/'check.py'),str(objects),str(root/'Binaries/dciodvfy')],check=True)

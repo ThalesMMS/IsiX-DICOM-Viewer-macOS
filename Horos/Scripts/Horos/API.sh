@@ -6,17 +6,16 @@
 # constants of the former plugin API; a plugin built with -undefined
 # dynamic_lookup finds them there. Its load commands also name the framework of
 # the SDK it was built with, and dyld refuses a plugin whose framework is
-# missing. Horos.framework was that SDK, and plugins were linked over the years
-# against the names it had: HorosAPI, OsiriXAPI, OsiriX Headers and HorosDCM.
-# Each of the five carries only version numbers (API/HorosAPI.c) and keeps the
-# install name of Horos.framework, as the copies the former SDK target made did.
+# missing. Each alias needs its own path even when the same plugin can find
+# every symbol in the executable. The historical aliases keep the install
+# name of Horos.framework. The two-level SDK also re-exports the executable.
 #
-# The App Store version loads no plugins and carries none of them.
+# The App Store version loads only embedded v1 plugins and needs no aliases.
 
 set -eu
 
 frameworks="$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH"
-names="Horos HorosAPI OsiriXAPI OsiriX_Headers HorosDCM"
+names="Horos HorosAPI OsiriXAPI OsiriX_Headers HorosDCM OsiriX"
 # "OsiriX Headers" has a space: it is written OsiriX_Headers in the list above.
 framework_name() { [ "$1" = OsiriX_Headers ] && echo "OsiriX Headers" || echo "$1"; }
 
@@ -39,18 +38,32 @@ rm -Rf "$work"
 mkdir -p "$work" "$frameworks"
 arch_flags=""
 for arch in $ARCHS; do arch_flags="$arch_flags -arch $arch"; done
-# shellcheck disable=SC2086
-xcrun clang -dynamiclib $arch_flags -isysroot "$SDKROOT" -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" \
-    -fvisibility=default -install_name "@executable_path/../Frameworks/Horos.framework/Versions/A/Horos" \
-    -compatibility_version 1.0.0 -current_version 1.0.0 \
+build_library() {
+    # shellcheck disable=SC2086
+    xcrun clang -dynamiclib $arch_flags -isysroot "$SDKROOT" -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" \
+        -fvisibility=default -compatibility_version 1.0.0 -current_version 1.0.0 "$@"
+}
+build_library -install_name "@executable_path/../Frameworks/Horos.framework/Versions/A/Horos" \
     "$SRCROOT/API/HorosAPI.c" -o "$work/binary"
+
+# A plugin linked with a two-level namespace requests its classes from this
+# particular framework. Re-export the already loaded executable so dyld finds
+# exactly the same classes, constants and functions as a flat lookup. The empty
+# link input only supplies the install name and stays in the derived directory.
+build_library -install_name "@executable_path/$EXECUTABLE_NAME" -x c /dev/null -o "$work/host.dylib"
 
 for name in $names; do
     framework="$(framework_name "$name")"
     path="$frameworks/$framework.framework"
     rm -Rf "$path"
     mkdir -p "$path/Versions/A/Resources"
-    cp "$work/binary" "$path/Versions/A/$framework"
+    if [ "$framework" = OsiriX ]; then
+        build_library -install_name "@executable_path/../Frameworks/$framework.framework/Versions/A/$framework" \
+            -Xlinker -reexport_library -Xlinker "$work/host.dylib" \
+            "$SRCROOT/API/HorosAPI.c" -o "$path/Versions/A/$framework"
+    else
+        cp "$work/binary" "$path/Versions/A/$framework"
+    fi
     # The identifiers the former SDK target gave them; the space is left out.
     if [ "$name" = Horos ]; then suffix=api; else suffix="$(echo "$name" | tr -d _)"; fi
     cat > "$path/Versions/A/Resources/Info.plist" <<PLIST

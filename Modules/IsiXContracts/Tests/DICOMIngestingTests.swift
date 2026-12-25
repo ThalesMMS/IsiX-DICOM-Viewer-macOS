@@ -26,6 +26,38 @@ import Testing
         }
     }
 
+    // Between two databases a copy is indexed in batches when it is long and at
+    // once when it is short: its images are stored and routed the same way.
+    @Test func everyBatchOfACopyBetweenSourcesIsMarkedAndRoutedAsTheLast() {
+        let batch = IngestPreset.sourceCopyBatch.options, last = IngestPreset.sourceCopy.options
+        #expect(batch.appliesRoutingRules && last.appliesRoutingRules)
+        #expect(batch.importedFiles && last.importedFiles)
+        #expect(!batch.returnArray && last.returnArray)
+        #expect(batch.postNotifications == last.postNotifications && batch.dicomOnly == last.dicomOnly
+                && batch.rereadExistingItems == last.rereadExistingItems && batch.generatedByOsiriX == last.generatedByOsiriX)
+    }
+
+    // The selectors of the database that the other imports go through say only
+    // whether the images are returned, and route those that are: a preset that
+    // differs from them there needs its own way to the indexer, as the batch has.
+    @Test func theOtherPresetsRouteWhatTheyReturn() {
+        for preset in IngestPreset.all where ![.sourceCopyBatch, .mediaScan, .mediaDicomdir].contains(preset) {
+            #expect(preset.options.appliesRoutingRules == preset.options.returnArray, "\(preset.name)")
+        }
+        #expect(IngestPreset.all.filter { !$0.options.appliesRoutingRules }.map(\.name) == ["mediaScan", "mediaDicomdir", "upload", "localStudyDocument", "rebuild"])
+    }
+
+    // Reading a disc sends nothing, whatever is then done with it; the scan has
+    // its images back all the same. A copy into the database is routed.
+    @Test func aMediumIsRoutedWhenItIsCopiedAndNotWhenItIsRead() {
+        for preset in [IngestPreset.mediaScan, .mediaDicomdir] {
+            #expect(preset.options.returnArray && !preset.options.appliesRoutingRules, "\(preset.name)")
+        }
+        for preset in [IngestPreset.mediaCopyDICOM, .mediaCopyAnything] {
+            #expect(preset.options.appliesRoutingRules, "\(preset.name)")
+        }
+    }
+
     @Test func dicomOnlyResolvesAgainstThePreference() {
         #expect(IngestDicomOnly.always.resolved(preference: false))
         #expect(!IngestDicomOnly.never.resolved(preference: true))

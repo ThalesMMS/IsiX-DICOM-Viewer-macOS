@@ -62,6 +62,16 @@ emit("private192", NetworkDiagnosis.isLocalNetworkAddress("192.168.0.9") ? "yes"
 emit("linkLocal", NetworkDiagnosis.isLocalNetworkAddress("169.254.1.1") ? "yes" : "no")
 emit("bonjour", NetworkDiagnosis.isLocalNetworkAddress("pacs.local") ? "yes" : "no")
 emit("public", NetworkDiagnosis.isLocalNetworkAddress("8.8.8.8") ? "yes" : "no")
+for address in ["fe80::1%%en0", "FE80::1", "febf::1", "fd12:3456::1", "fc00::1", "::ffff:192.168.0.5", "192.168.1.5",
+                "fec0::1", "2001:4860:4860::8888", "2606:4700::1111", "::ffff:8.8.8.8", "::1", "pacs.example.org"] {
+    emit("local " + address, NetworkDiagnosis.isLocalNetworkAddress(address) ? "yes" : "no")
+}
+// A name of the LAN stays one whatever address it resolves to; any other goes by its address.
+emit("bonjourIPv6", NetworkDiagnosis.isLocalNetwork(host: "pacs.local", resolvedAddress: "2001:db8::7") ? "yes" : "no")
+emit("nameToPrivate", NetworkDiagnosis.isLocalNetwork(host: "pacs.example.org", resolvedAddress: "fd12:3456::1") ? "yes" : "no")
+emit("nameToPublic", NetworkDiagnosis.isLocalNetwork(host: "pacs.example.org", resolvedAddress: "2001:db8::7") ? "yes" : "no")
+emit("nameToNothing", NetworkDiagnosis.isLocalNetwork(host: "pacs.example.org", resolvedAddress: nil) ? "yes" : "no")
+emit("bonjourName", NetworkDiagnosis.explainFailure(toHost: "no-such-node-of-this-test.local", port: 104, condition: nil))
 
 emit("openProbe", String(NetworkDiagnosis.probe(host: "127.0.0.1", port: %(open)d, timeout: 2)))
 emit("closedProbe", String(NetworkDiagnosis.probe(host: "127.0.0.1", port: %(closed)d, timeout: 2)))
@@ -163,6 +173,11 @@ if results:
     expected = {
         'unrelatedFSM': 'unknown', 'private10': 'yes', 'private172': 'yes', 'private172low': 'no', 'private192': 'yes',
         'linkLocal': 'yes', 'bonjour': 'yes', 'public': 'no',
+        'local fe80::1%en0': 'yes', 'local FE80::1': 'yes', 'local febf::1': 'yes', 'local fd12:3456::1': 'yes',
+        'local fc00::1': 'yes', 'local ::ffff:192.168.0.5': 'yes', 'local 192.168.1.5': 'yes', 'local fec0::1': 'no',
+        'local 2001:4860:4860::8888': 'no', 'local 2606:4700::1111': 'no', 'local ::ffff:8.8.8.8': 'no',
+        'local ::1': 'no', 'local pacs.example.org': 'no',
+        'bonjourIPv6': 'yes', 'nameToPrivate': 'yes', 'nameToPublic': 'no', 'nameToNothing': 'no',
         # A real socket: one listening, one not, one name that does not resolve.
         'openProbe': '0', 'closedProbe': '61', 'unresolvable': '-2',
         'closedCode': '61', 'closedSentence': 'same', 'protocolCode': 'nil',
@@ -178,6 +193,7 @@ if results:
         ('rejected', ('peer rejected', 'calling AE titles', '0006:0301')),
         ('closed', ('Nothing is listening', 'not a network permission')),
         ('name', ('could not be resolved',)),
+        ('bonjourName', ('could not be resolved', 'Local Network')),
         ('unreachableLocal', ('no route', 'Local Network', 'Sequoia')),
         ('timeoutLocal', ('No answer', 'Local Network')),
         ('retrieveAbort', ('peer aborted the DICOM association', 'its log')),
@@ -198,6 +214,8 @@ if results:
     # The advice is only given where it applies.
     if 'Local Network' in results.get('unreachablePublic', ''):
         failures.append('the local network advice is given for a public address')
+    if 'Local Network' in results.get('name', ''):
+        failures.append('the local network advice is given for a name that is not of the local network')
     if 'Local Network' in results.get('closed', ''):
         failures.append('a refused connection is blamed on the local network permission')
     # Read in another language: the notice in it, the log in English, and
@@ -285,9 +303,13 @@ struct StoreSendFailure: Error {
     let logReason: String
 }
 enum LogText { static func error(_ error: any Error) -> String { String(describing: error) } }
-struct SendReport { let sentCount: Int }
+struct SendReport {
+    let sentCount: Int
+    let lastFailureIsFileLevel = false
+}
 struct Store {
     let report: SendReport
+    let openedAssociation = false
     // The store's failed association, as the send raises it.
     func sendFiles() throws {
         let diagnosis = NetworkDiagnosis.diagnoseFailure(toHost: "127.0.0.1", port: @CLOSED@, condition: "Association Request Failed 0006:031b")

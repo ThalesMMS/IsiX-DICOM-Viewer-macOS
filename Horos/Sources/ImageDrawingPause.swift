@@ -29,7 +29,9 @@ import AppKit
         }
     }
 
-    private static func redisplayImageViews(in view: NSView?) {
+    /// Asks the image views under `view` to draw again. Each has its own layer:
+    /// a view that contains them draws again without them.
+    static func redisplayImageViews(in view: NSView?) {
         guard let view else { return }
         if view is DCMView { view.needsDisplay = true }
         for subview in view.subviews { redisplayImageViews(in: subview) }

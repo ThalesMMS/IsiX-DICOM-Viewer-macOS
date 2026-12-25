@@ -42,6 +42,7 @@ import IsiXContracts
 import IsiXDatabase
 import UniformTypeIdentifiers
 import IsiXDICOMFile
+import IsiXInstallation
 
 // The maintenance of the browser's database: rebuilding the database and its
 // SQL index through its DatabaseRebuilding port, the preview of the automatic
@@ -91,11 +92,12 @@ private func addRebuildNotice(_ text: String, to sheet: NSWindow, under choices:
 }
 
 /// Shows the rebuild sheet, which says what a complete rebuild undoes: a split of a
-/// series exists only in the index, and the rebuild reads the series from the files.
+/// series exists only in the index, and the rebuild reads the series from the files,
+/// so a linked file it cannot read leaves the list too.
 @MainActor
 private func beginRebuildSheet(_ sheet: NSWindow, choices: NSView?, on window: NSWindow?) {
     if let choices {
-        addRebuildNotice(NSLocalizedString("A complete rebuild undoes series splits made by hand: their images return to the series recorded in their files. No images are lost.", comment: ""),
+        addRebuildNotice(NSLocalizedString("A complete rebuild undoes series splits made by hand: their images return to the series recorded in their files. Linked files that cannot be read, such as those on a disk that is not connected, leave the list. No file is changed.", comment: ""),
                          to: sheet, under: choices)
     }
     window?.beginSheet(sheet, completionHandler: nil)
@@ -131,7 +133,9 @@ private struct DatabaseToShowAgain: @unchecked Sendable {
     /// What a rebuild thread does around `work`: the browser shows the database
     /// again, from the main run loop, once it has ended.
     private nonisolated static func rebuild(_ work: () -> Void, thenShow shown: DatabaseToShowAgain, in browser: BrowserController, _ function: String) {
-        autoreleasepool {
+        // Not in Activity: the rebuild keeps the Mac awake itself. The
+        // exceptions are caught inside, so that it always lets it go.
+        IdleSleepHold.process.during { autoreleasepool {
             if let exception = HorosObjCException.caught({
                 work()
                 browser.performSelector(onMainThread: #selector(setter: BrowserController.database), with: shown.database, waitUntilDone: false,
@@ -139,13 +143,20 @@ private struct DatabaseToShowAgain: @unchecked Sendable {
             }) {
                 BrowserObjC.log(exception, stack: true, function)
             }
-        }
+        } }
     }
 
     /// Rebuilds the database (all of it, or only the new files) on a thread,
     /// with the browser showing no database meanwhile.
+    ///
+    /// The files of the exams deleted before leave the disk first, while the
+    /// former index still says which of them another exam names: indexed again,
+    /// those exams would be back in the list. The rebuild counts as under way
+    /// from there, so that quitting waits for all of it.
     func startRebuild(complete: Bool) -> Thread {
         let shown = DatabaseToShowAgain(database: self.database)
+        // Read now: the browser does not know them without its database.
+        let folder = self.database?.baseDirPath, indexPath = self.database?.sqlFilePath
         let rebuilding = self.database?.rebuilding
         browser.database = nil
         let window = self.window
@@ -155,7 +166,12 @@ private struct DatabaseToShowAgain: @unchecked Sendable {
                 NSLog("****** WARNING we should not be here if self.database != nil")
             }
             guard let rebuilding else { return }
-            Self.rebuild({ rebuilding.rebuildIndex(complete: complete) }, thenShow: shown, in: browser, "-[BrowserController rebuildDatabaseThread:]")
+            if let indexPath { IndexRebuildsUnderWay.shared.begin(indexPath) }
+            defer { if let indexPath { IndexRebuildsUnderWay.shared.end(indexPath) } }
+            Self.rebuild({
+                StudyDeletionJob.finishDeletions(in: folder, for: browser)
+                rebuilding.rebuildIndex(complete: complete)
+            }, thenShow: shown, in: browser, "-[BrowserController rebuildDatabaseThread:]")
         }
     }
 
@@ -168,20 +184,11 @@ private struct DatabaseToShowAgain: @unchecked Sendable {
         }
         guard ((sender as? NSView)?.tag ?? (sender as? NSMenuItem)?.tag ?? 0) != 0 else { return }
 
-        func threads() -> [Thread] { (ThreadsManager.default()?.threads() as? [Any] ?? []).compactMap { $0 as? Thread } }
-
-        for thread in threads() {
+        for case let thread as Thread in ThreadsManager.default()?.threads() as? [Any] ?? [] {
             thread.cancel()
         }
         browser.waitForRunningProcesses()
-
-        let start = Date.timeIntervalSinceReferenceDate
-        while (ThreadsManager.default()?.threads()?.count ?? 0) > 0 && Date.timeIntervalSinceReferenceDate - start < 10 {
-            for thread in threads() where !thread.isCancelled {
-                thread.cancel()
-            }
-            Thread.sleep(forTimeInterval: 0.05)
-        }
+        ThreadsManager.default()?.cancelThreads(waitingAtMost: 10)
 
         switch browser.horos_rebuildType?.selectedTag() {
         case 0: _ = startRebuild(complete: true)
@@ -198,12 +205,7 @@ private struct DatabaseToShowAgain: @unchecked Sendable {
             NSException(name: .genericException, reason: "Current database rebuild not allowed, this shouldn't be executed.", userInfo: nil).raise()
         }
 
-        let folder = (database.dataDirPath() ?? "") as NSString
-        var totalFiles = 0
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder as String)) ?? [] {
-            let attributes = try? FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent(name))
-            totalFiles += Int((attributes?[.referenceCount] as? NSNumber)?.int32Value ?? 0)
-        }
+        let totalFiles = RebuildEstimate.fileCount(dataFolder: database.dataDirPath() ?? "")
 
         browser.horos_noOfFilesToRebuild?.intValue = Int32(truncatingIfNeeded: totalFiles)
         browser.horos_estimatedTime?.stringValue = NSString.timeString(TimeInterval(RebuildEstimate.seconds(forFileCount: totalFiles)), maxUnits: 2) as String
@@ -392,7 +394,8 @@ private struct DatabaseToShowAgain: @unchecked Sendable {
 
         var patients: [[AnyHashable: Any]] = []
         for case let study as DicomStudy in database.objects(forEntity: database.studyEntity(), predicate: nil) ?? [] {
-            var patient: [AnyHashable: Any] = ["name": study.name ?? "", "patientID": study.patientID ?? "",
+            // The name as it is stored: the accessor puts spaces between its components, and the report is written with it.
+            var patient: [AnyHashable: Any] = ["name": FiledStudy(study).patientName ?? "", "patientID": study.patientID ?? "",
                                                "patientUID": study.patientUID ?? "", "studyInstanceUID": study.studyInstanceUID ?? ""]
             if let birth = study.dateOfBirth { patient["dateOfBirth"] = birth }
             patients.append(patient)
@@ -400,22 +403,29 @@ private struct DatabaseToShowAgain: @unchecked Sendable {
 
         let session = SurgicalProcedureImportSession()
         do {
-            try session.prepareCSV(atPath: path, patients: patients, existingPaths: surgicalReportPaths(in: database))
+            let reports = surgicalReportPaths(in: database)
+            do {
+                try session.prepareCSV(atPath: path, patients: patients, existingPaths: reports)
+            } catch let error as SurgicalProcedureImportError {
+                guard case .ambiguousDates(let example) = error else { throw error }
+                guard let order = SurgicalProcedureTableWindow.dateOrder(for: error, example: example) else {
+                    surgicalLogAlert(NSLocalizedString("Preview cancelled. The database was not changed.", comment: ""))
+                    return
+                }
+                try session.prepareCSV(atPath: path, patients: patients, existingPaths: reports, dateOrder: order)
+            }
         } catch {
             surgicalLogAlert((error as NSError).localizedDescription, critical: true)
             return
         }
-        if session.changeCount == 0 {
-            surgicalLogAlert(NSLocalizedString("No matching surgical procedure records to import.", comment: "") + "\n" + session.summary)
+        guard !session.rows.isEmpty else {
+            surgicalLogAlert(NSLocalizedString("No matching surgical procedure records to import.", comment: ""))
             return
         }
-
-        let prompt = String(format: NSLocalizedString("Import %ld surgical procedure SR record(s)? Review and skipped rows will not be written.", comment: ""), session.changeCount)
-        guard HorosAlertPanel.runInformational(title: NSLocalizedString("Surgical Procedure Log", comment: ""), message: prompt + "\n" + session.summary,
-                                               defaultButton: NSLocalizedString("Import", comment: ""),
-                                               alternateButton: NSLocalizedString("Cancel", comment: ""),
-                                               otherButton: nil) == HorosAlertPanel.defaultResponse else {
-            surgicalLogAlert(NSLocalizedString("Preview cancelled. The database was not changed.", comment: ""))
+        guard SurgicalProcedureTableWindow.confirm(session) else {
+            if session.changeCount > 0 {
+                surgicalLogAlert(NSLocalizedString("Preview cancelled. The database was not changed.", comment: ""))
+            }
             return
         }
 
@@ -448,7 +458,7 @@ private struct DatabaseToShowAgain: @unchecked Sendable {
         return SurgicalProcedureImport.timelineEvents(fromSRPaths: surgicalReportPaths(in: database))
     }
 
-    /// The surgical procedure records of the database, one line each, in an alert.
+    /// The surgical procedure records of the database, one line each.
     func showSurgicalProcedureTimeline() {
         let events = surgicalProcedureTimelineEvents()
         let title = NSLocalizedString("Surgical Procedure Timeline", comment: "")
@@ -457,13 +467,7 @@ private struct DatabaseToShowAgain: @unchecked Sendable {
                                                  defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
             return
         }
-        var body = ""
-        for event in events {
-            body += String(format: "%@\t%@\t%@\n", (event["displayModality"] as? String) ?? "SURG",
-                           (event["operation"] as? String) ?? "", (event["diagnosis"] as? String) ?? "")
-        }
-        _ = HorosAlertPanel.runInformational(title: title, message: body, defaultButton: NSLocalizedString("OK", comment: ""),
-                                             alternateButton: nil, otherButton: nil)
+        SurgicalProcedureTableWindow.show(events)
     }
 }
 

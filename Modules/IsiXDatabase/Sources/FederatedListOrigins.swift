@@ -33,4 +33,23 @@ public enum FederatedListOrigins {
         }
         return kept
     }
+
+    /// The rows of a selection by the database each is of, for a command that
+    /// has to act in each: the databases in the order of their first row, the
+    /// rows of each in the order of the selection. A row of no database is
+    /// left out.
+    public static func grouped<Row, Database: AnyObject>(_ rows: [Row], database: (Row) -> Database?) -> [(database: Database, rows: [Row])] {
+        var places: [ObjectIdentifier: Int] = [:]
+        var groups: [(database: Database, rows: [Row])] = []
+        for row in rows {
+            guard let database = database(row) else { continue }
+            if let place = places[ObjectIdentifier(database)] {
+                groups[place].rows.append(row)
+            } else {
+                places[ObjectIdentifier(database)] = groups.count
+                groups.append((database, [row]))
+            }
+        }
+        return groups
+    }
 }

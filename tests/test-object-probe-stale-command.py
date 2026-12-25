@@ -16,6 +16,13 @@ and passes over a command that names a missing file, falling through to the
 next log, the activity logs or the cache. When nothing usable is left the error
 says to rebuild the configuration, and a stale command is never cached.
 
+The x86_64 package and a local App Store build log Release commands too, and
+either may be the last build made. The objects a probe links are arm64 ones of
+the GitHub build, so a command of those two is never returned nor cached, and
+one already in the cache is ignored; with an App Store build newer than the
+GitHub one, whose objects it overwrote, Release is refused and the message asks
+for script/build_release.sh.
+
 Everything here is synthetic, in a temporary directory: no build is needed.
 
     python3 tests/test-object-probe-stale-command.py            # the working tree
@@ -72,8 +79,8 @@ def chosen(argv):
     return next((item for item in argv if item.startswith(("-D", "LookupError"))), argv)
 
 
-def cache_of(root):
-    return root / "build/logs/compile-commands/Debug" / (SOURCE.replace("/", "__") + ".txt")
+def cache_of(root, configuration="Debug"):
+    return root / "build/logs/compile-commands" / configuration / (SOURCE.replace("/", "__") + ".txt")
 
 
 def fixture(work, name):
@@ -167,12 +174,99 @@ def run(probe, work):
           f"a header map missing from inside {resp.name} makes the command stale ({message})")
 
 
+def release_command(root, marker, *settings):
+    """A Release clang line; `settings` are what tells one build from another."""
+    objects = f"{root}/build/Intermediates.noindex/Horos.build/Release/Horos.build/Objects-normal/arm64"
+    return (f"    /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang "
+            f"-x objective-c++ {' '.join(settings)} -D{marker}=1 -c {root / SOURCE} -o {objects}/Probe.o")
+
+
+def release_root(work, name):
+    root = work / name
+    (root / "build/logs").mkdir(parents=True)
+    return root
+
+
+def release_answer(probe, root, **options):
+    """The command chosen and no message, or none and the message of the refusal."""
+    try:
+        return probe.compile_command(SOURCE, "Release", root=root, **options), None
+    except LookupError as error:
+        return [], str(error)
+
+
+def run_release(probe, work):
+    arm, intel = ("-target", "arm64-apple-macos15.0"), ("-target", "x86_64-apple-macos15.0")
+    logs = {"arm64": "build-release-arm64.log", "x86_64": "build-release-x86_64.log", "store": "build-appstore.log"}
+
+    # 6. Both packages built, in either order: the arm64 command.
+    for name, ages in (("intel-last", (300, 100)), ("intel-first", (100, 300))):
+        root = release_root(work, name)
+        write_log(root / "build/logs" / logs["arm64"], [release_command(root, "GITHUB", *arm)], age=ages[0])
+        write_log(root / "build/logs" / logs["x86_64"], [release_command(root, "INTEL", *intel)], age=ages[1])
+        argv, message = release_answer(probe, root)
+        check("-DGITHUB=1" in argv and "-DINTEL=1" not in argv, f"{name}: the arm64 command is chosen ({chosen(argv)}, {message})")
+
+    # 7. The arm64 log no longer has the file: the older log that does is used,
+    #    not the newer x86_64 or App Store one. The latter may say what it is in
+    #    a response file.
+    root = release_root(work, "other-logs")
+    response = root / "store.resp"
+    response.write_text("-arch arm64 -DMACAPPSTORE=1\n")
+    write_log(root / "build/logs/release-main.log", [release_command(root, "GITHUB", "-arch", "arm64")], age=400)
+    write_log(root / "build/logs" / logs["store"], [release_command(root, "STORE", f"@{response}")], age=300)
+    write_log(root / "build/logs" / logs["x86_64"], [release_command(root, "INTEL", "-arch", "x86_64")], age=200)
+    write_log(root / "build/logs" / logs["arm64"], ["    /usr/bin/true nothing compiled"], age=0)
+    argv, message = release_answer(probe, root)
+    check("-DGITHUB=1" in argv, f"the commands of the other builds are passed over ({chosen(argv)}, {message})")
+    check(cache_of(root, "Release").is_file() and "-DGITHUB=1" in cache_of(root, "Release").read_text(), "the arm64 command is cached")
+    argv, message = release_answer(probe, root, log=root / "build/logs" / logs["store"])
+    check("-DSTORE=1" in argv, f"the App Store log is read when the caller names it ({message})")
+
+    # 8. Only commands of the other builds, in the logs or already in the cache:
+    #    refused, with the build to make, and never cached.
+    for name, settings in (("only-intel", intel), ("only-store", (*arm, "-DMACAPPSTORE=1"))):
+        root = release_root(work, name)
+        write_log(root / "build/logs" / logs["arm64"], ["    /usr/bin/true nothing compiled"], age=0)
+        write_log(root / "build/logs/other.log", [release_command(root, "OTHER", *settings)], age=100)
+        argv, message = release_answer(probe, root)
+        check(message is not None and "script/build_release.sh" in message, f"{name}: refused, asking for the Release build ({message})")
+        check(not cache_of(root, "Release").exists(), f"{name}: the command is not cached")
+        (root / "build/logs/other.log").unlink()
+        cache_of(root, "Release").parent.mkdir(parents=True, exist_ok=True)
+        cache_of(root, "Release").write_text(release_command(root, "OTHER", *settings).strip())
+        argv, message = release_answer(probe, root)
+        check(message is not None and "script/build_release.sh" in message, f"{name}: the cached command is ignored ({message})")
+
+    # 9. The App Store build came last: the arm64 objects are its own, and
+    #    neither they nor the command of the GitHub build are given.
+    root = release_root(work, "store-last")
+    write_log(root / "build/logs" / logs["arm64"], [release_command(root, "GITHUB", *arm)], age=300)
+    write_log(root / "build/logs" / logs["store"], [release_command(root, "STORE", *arm, "-DMACAPPSTORE=1")], age=100)
+    built = root / "build/Intermediates.noindex/Horos.build/Release/Horos.build/Objects-normal/arm64/Probe.o"
+    built.parent.mkdir(parents=True)
+    built.write_bytes(b"object")
+    argv, message = release_answer(probe, root)
+    check(message is not None and "App Store" in message and "script/build_release.sh" in message,
+          f"with the App Store build last, Release is refused, asking for a new build ({message})")
+    try:
+        found = probe.app_object("Probe", "Release", root)
+    except LookupError as error:
+        found = "script/build_release.sh" in str(error)
+    check(found is True and probe.first_app_object("Probe", root) is None, f"its objects are refused too ({found})")
+    os.utime(root / "build/logs" / logs["arm64"])
+    argv, message = release_answer(probe, root)
+    check("-DGITHUB=1" in argv and probe.app_object("Probe", "Release", root) == built,
+          f"once the GitHub build is made again, both are given ({message})")
+
+
 def main():
     revision = sys.argv[1] if len(sys.argv) > 1 else None
     with tempfile.TemporaryDirectory(prefix="object-probe-stale-") as directory:
         work = Path(directory)
         probe = load_object_probe(revision, work)
         run(probe, work)
+        run_release(probe, work)
     if failures:
         print(f"{len(failures)} check(s) failed")
         return 1

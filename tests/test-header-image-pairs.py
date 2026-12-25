@@ -26,6 +26,7 @@ failures = []
 # extension, the copy MediaImportJob.swift.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sources  # noqa: E402
+import isix_modules  # noqa: E402
 database = sources.class_text('DicomDatabase')
 
 
@@ -42,8 +43,11 @@ elif skip > incoming.index('isDicomFile = DicomFile.isDICOMFile(srcPath'):
     failures.append('INCOMING decides about an .img of a pair only after reading it as a file of its own')
 if 'pairedImage != nil ||' not in incoming:
     failures.append('INCOMING does not accept a header with its image beside it (an Analyze header has no NIfTI magic)')
-if incoming.count('HeaderImagePair.imagePath(besideStoredHeader: dstPath)') != 2:
-    failures.append('INCOMING does not store the image beside the header, both when moving and when copying an alias')
+link = (root / 'Horos/Sources/IncomingLinkEntry.swift').read_text()
+if not 0 <= incoming.find('IncomingLinkEntry.takeIn(') < skip or 'bringPartner(' not in link:
+    failures.append('the partner of an alias is not brought in before admission')
+if 'try DatabaseFileCopy.movePair(header: srcPath, image: pairedImage, to: dstPath,' not in incoming:
+    failures.append('INCOMING does not require both files before indexing a header')
 
 copying = block((root / 'Horos/Sources/MediaImportJob.swift').read_text(encoding='utf-8'), 'private func importing() -> MediaImportOutcome', 'lane.deliver(')
 if 'if let imageHeader = HeaderImagePair.headerPath(forImage: srcPath), inputHeaders.contains((imageHeader as NSString).lowercased) {\n' not in copying:
@@ -55,12 +59,22 @@ unreadable = block(database, 'func disposeOfUnreadable(', '\n    }\n')
 if 'HeaderImagePair.imagePath(forHeader: unreadable)' not in unreadable:
     failures.append('an unreadable header leaves its image behind in the database folder')
 
+# A linked pair copied into the data folder, and one copied to another database.
+linked = block((root / 'Horos/Sources/BrowserController+DatabaseImport.swift').read_text(encoding='utf-8'),
+               'func copy(_ file: String, of image: DicomImage) throws', '\n    }\n')
+other = block((root / 'Horos/Sources/SourceCopyJob.swift').read_text(encoding='utf-8'), 'private func copyToLocalDatabase()', 'private func reportFailures(')
+for text, original, what in ((linked, 'file', 'Copy Linked Files to Database Folder'), (other, 'sourcePath', 'the copy to another local database')):
+    if f'try DatabaseFileCopy.copyPair(header: {original}, image: HeaderImagePair.imagePath(forHeader: {original}), to: ' not in text \
+            or 'HeaderImagePair.imagePath(besideStoredHeader:' not in text or 'HeaderImagePair.isHeader(' not in text:
+        failures.append(what + ' takes the header without its image')
+
 project = (root / 'Horos.xcodeproj/project.pbxproj').read_text()
 if project.count('/* HeaderImagePair.swift in Sources */') != 2 or 'path = "HeaderImagePair.swift";' not in project:
     failures.append('HeaderImagePair.swift is not built into the app')
 
 source = r'''
 import Foundation
+import IsiXDatabase
 
 let manager = FileManager.default
 let folder = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -101,6 +115,47 @@ precondition(HeaderImagePair.imagePath(forHeader: touch("folder.hdr")) == nil)
 // Where the image of a stored header goes: the header's name, with the extension the readers open.
 precondition(HeaderImagePair.imagePath(besideStoredHeader: "/db/10000/123.hdr") == "/db/10000/123.img")
 precondition(HeaderImagePair.imagePath(besideStoredHeader: "/db/10000/124.HDR") == "/db/10000/124.img")
+
+// What the index has as Analyze or NIfTI under a .hdr is a header, with its image there or not;
+// DICOM, and what a plugin reads in one file, is not.
+precondition(HeaderImagePair.isHeader(lonelyHeader, fileType: "ANALYZE") && HeaderImagePair.isHeader(upperHeader, fileType: "NIfTI"))
+precondition(!HeaderImagePair.isHeader(header, fileType: "DICOM") && !HeaderImagePair.isHeader(header, fileType: nil))
+precondition(!HeaderImagePair.isHeader(header, fileType: "IMAGE") && !HeaderImagePair.isHeader(nifti, fileType: "NIfTI"))
+
+// The two copies: the pair under one name, or nothing at all when the image is missing.
+let copy = folder.appendingPathComponent("7.hdr").path, copiedImage = HeaderImagePair.imagePath(besideStoredHeader: copy)
+precondition((try? DatabaseFileCopy.copyPair(header: lonelyHeader, image: HeaderImagePair.imagePath(forHeader: lonelyHeader),
+                                             to: copy, beside: copiedImage, readOnly: false)) == nil)
+precondition(!manager.fileExists(atPath: copy) && !manager.fileExists(atPath: copiedImage))
+try DatabaseFileCopy.copyPair(header: header, image: HeaderImagePair.imagePath(forHeader: header), to: copy, beside: copiedImage, readOnly: false)
+precondition(HeaderImagePair.imagePath(forHeader: copy) == copiedImage)
+precondition(manager.fileExists(atPath: header) && manager.fileExists(atPath: image))
+
+let target = folder.appendingPathComponent("42.hdr").path
+let targetImage = HeaderImagePair.imagePath(besideStoredHeader: target)
+func transfer() -> Bool {
+    do {
+        try DatabaseFileCopy.movePair(header: header, image: image, to: target, beside: targetImage)
+        return true
+    } catch {
+        return false
+    }
+}
+try Data([77]).write(to: URL(fileURLWithPath: targetImage))
+precondition(!transfer())
+precondition(!manager.fileExists(atPath: target))
+precondition(manager.contents(atPath: targetImage) == Data([77]))
+precondition(manager.fileExists(atPath: header) && manager.fileExists(atPath: image))
+try manager.removeItem(atPath: targetImage)
+_ = touch("42.hdr")
+precondition(!transfer())
+precondition(!manager.fileExists(atPath: targetImage))
+precondition(manager.fileExists(atPath: header) && manager.fileExists(atPath: image))
+try manager.removeItem(atPath: target)
+precondition(transfer())
+precondition(!manager.fileExists(atPath: header) && !manager.fileExists(atPath: image))
+precondition(manager.contents(atPath: targetImage) == Data([1]))
+precondition(manager.contents(atPath: target) == Data([1]))
 print("ok")
 '''
 
@@ -108,7 +163,8 @@ with tempfile.TemporaryDirectory() as temporary:
     work = Path(temporary)
     (work / 'main.swift').write_text(source)
     binary = work / 'pairs'
-    compiled = subprocess.run(['xcrun', 'swiftc', '-module-name', 'Pairs', str(root / 'Horos/Sources/HeaderImagePair.swift'),
+    compiled = subprocess.run(['xcrun', 'swiftc', *isix_modules.module_flags('IsiXDatabase', work / 'modules'),
+                               '-module-name', 'Pairs', str(root / 'Horos/Sources/HeaderImagePair.swift'),
                                str(work / 'main.swift'), '-o', str(binary)], capture_output=True, text=True)
     if compiled.returncode != 0:
         failures.append('HeaderImagePair.swift does not compile: ' + compiled.stderr[-800:])
@@ -122,4 +178,4 @@ with tempfile.TemporaryDirectory() as temporary:
 if failures:
     print('\n'.join(failures))
     sys.exit(1)
-print('header/image pairs: INCOMING, copy import and unreadable files keep them together')
+print('header/image pairs: INCOMING, the copies and unreadable files keep them together')

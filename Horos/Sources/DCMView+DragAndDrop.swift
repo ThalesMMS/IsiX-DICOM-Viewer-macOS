@@ -56,6 +56,17 @@ import Cocoa
 /// for when the promised file is written.
 private let O2PasteboardTypeEventModifierFlags = "com.opensource.osirix.eventmodifierflags"
 
+extension DraggedImageFile {
+    /// What names a picture of `series` dragged out of any of its views, by
+    /// what the annotations show now.
+    static func parts(of series: DicomSeries?) -> (study: String?, series: String?) {
+        var description = series?.name
+        if (description ?? "").isEmpty { description = series?.seriesDescription }
+        return parts(patient: series?.study?.name, studyDescription: series?.study?.studyName, series: description,
+                     showsPatientName: AnnotationLevel.currentLevelShowsPatientName)
+    }
+}
+
 extension DCMView: NSDraggingSource, NSPasteboardItemDataProvider {
 
     @objc(startDrag:)
@@ -73,13 +84,8 @@ extension DCMView: NSDraggingSource, NSPasteboardItemDataProvider {
                     return true
                 }
 
-                var description = self.dicomImage()?.series?.name
-                if (description as NSString?)?.length ?? 0 == 0 {
-                    description = self.dicomImage()?.series?.seriesDescription
-                }
-                let promise = DraggedImagePromise(tiffData: tiff,
-                                                  study: self.dicomImage()?.series?.study?.name,
-                                                  series: description)
+                let parts = DraggedImageFile.parts(of: self.dicomImage()?.series)
+                let promise = DraggedImagePromise(tiffData: tiff, study: parts.study, series: parts.series)
 
                 let pbi = NSPasteboardItem()
                 for case let pasteboardType as NSString in (DCMView.pasteboardTypes() as? [Any] ?? []) {
@@ -140,18 +146,9 @@ extension DCMView: NSDraggingSource, NSPasteboardItemDataProvider {
                 PasteboardCopyPasteLocation(pboardRef, &urlRef)
 
                 if let urlRef {
-                    var description = self.dicomImage()?.series?.name
-                    if (description as NSString?)?.length ?? 0 == 0 {
-                        description = self.dicomImage()?.series?.seriesDescription
-                    }
-
-                    // Study and series descriptions are free text from the DICOM data,
-                    // so they cannot become a path component unexamined.
-                    let name = DraggedImageFile.name(study: self.dicomImage()?.series?.study?.name,
-                                                     series: description)
-                    let url = DraggedImageFile.url(in: urlRef as URL,
-                                                   name: name,
-                                                   pathExtension: "jpg")
+                    let parts = DraggedImageFile.parts(of: self.dicomImage()?.series)
+                    let name = DraggedImageFile.name(study: parts.study, series: parts.series)
+                    let url = DraggedImageFile.url(in: urlRef as URL, name: name, pathExtension: "jpg")
 
                     var mf: UInt = 0
                     let flags = item.data(forType: NSPasteboard.PasteboardType(O2PasteboardTypeEventModifierFlags))
@@ -161,8 +158,7 @@ extension DCMView: NSDraggingSource, NSPasteboardItemDataProvider {
 
                     let image = self.nsimage(mf & NSEvent.ModifierFlags.shift.rawValue != 0)
                     let promise = DraggedImagePromise(tiffData: image?.tiffRepresentation ?? Data(),
-                                                      study: self.dicomImage()?.series?.study?.name,
-                                                      series: description)
+                                                      study: parts.study, series: parts.series)
 
                     // Advertise the file only once it exists. Naming it regardless left
                     // the destination holding a path to a file that was never written.

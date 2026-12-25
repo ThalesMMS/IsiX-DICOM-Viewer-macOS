@@ -16,7 +16,14 @@ import Foundation
 /// queries and retrieves check as they go. `configure` gives the thread what
 /// else Activity shows of it (its status, its progress, the ticket of its
 /// place in the retrieve queue) before it starts.
+///
+/// A thread that Activity lists keeps the Mac from sleeping for inactivity
+/// while it runs (ThreadsManager). `keepsAwake: false` is for one that does
+/// not: a long wait between two tries, or upkeep that no user waits for.
 enum ActivityThread {
+    /// A thread that lets the Mac sleep for inactivity.
+    final class LettingSleep: Thread, @unchecked Sendable {}
+
     private final class Handle: @unchecked Sendable {
         private let lock = NSLock()
         private var thread: Thread?
@@ -37,9 +44,9 @@ enum ActivityThread {
         }
     }
 
-    static func run<T: Sendable>(name: String, configure: @Sendable (Thread) -> Void = { _ in },
+    static func run<T: Sendable>(name: String, keepsAwake: Bool = true, configure: @Sendable (Thread) -> Void = { _ in },
                                  _ body: @escaping @Sendable () -> T) async -> T {
-        await waited(name: name, configure: { thread in
+        await waited(name: name, keepsAwake: keepsAwake, configure: { thread in
             configure(thread)
             thread.supportsCancel = true
         }, start: start, body)
@@ -58,15 +65,14 @@ enum ActivityThread {
         await waited(name: name, configure: { _ in }, start: { $0.start() }, body)
     }
 
-    private static func waited<T: Sendable>(name: String, configure: (Thread) -> Void, start: (Thread) -> Void,
+    private static func waited<T: Sendable>(name: String, keepsAwake: Bool = true, configure: (Thread) -> Void, start: (Thread) -> Void,
                                             _ body: @escaping @Sendable () -> T) async -> T {
         let handle = Handle()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let thread = Thread {
+                let thread = made(name: name, keepsAwake: keepsAwake) {
                     continuation.resume(returning: body())
                 }
-                thread.name = name
                 configure(thread)
                 handle.set(thread)
                 start(thread)
@@ -88,8 +94,9 @@ enum ActivityThread {
     /// Starts `body` on a thread of its own that nobody waits for, listed in
     /// Activity with a Cancel button, before this returns. `configure` gives
     /// the thread what else Activity shows of it before it starts.
-    static func startListed(name: String, configure: (Thread) -> Void = { _ in }, _ body: @escaping @Sendable () -> Void) {
-        let thread = made(name: name, body)
+    static func startListed(name: String, keepsAwake: Bool = true, configure: (Thread) -> Void = { _ in },
+                            _ body: @escaping @Sendable () -> Void) {
+        let thread = made(name: name, keepsAwake: keepsAwake, body)
         thread.supportsCancel = true
         configure(thread)
         start(thread)
@@ -100,9 +107,9 @@ enum ActivityThread {
     /// row there, so `body` calls `listInActivity` once it knows there is work.
     /// `configure` receives the thread before it starts, to show it elsewhere.
     @discardableResult
-    static func startUnlisted(name: String, configure: (Thread) -> Void = { _ in },
+    static func startUnlisted(name: String, keepsAwake: Bool = true, configure: (Thread) -> Void = { _ in },
                               _ body: @escaping @Sendable (_ listInActivity: @Sendable () -> Void) -> Void) -> Thread {
-        let thread = made(name: name) {
+        let thread = made(name: name, keepsAwake: keepsAwake) {
             body { ThreadsManager.default()?.addThreadAndStart(Thread.current) }
         }
         configure(thread)
@@ -110,8 +117,8 @@ enum ActivityThread {
         return thread
     }
 
-    private static func made(name: String, _ body: @escaping @Sendable () -> Void) -> Thread {
-        let thread = Thread(block: body)
+    private static func made(name: String, keepsAwake: Bool, _ body: @escaping @Sendable () -> Void) -> Thread {
+        let thread = keepsAwake ? Thread(block: body) : LettingSleep(block: body)
         thread.name = name
         return thread
     }

@@ -36,8 +36,9 @@ public enum HistoricalArchive {
         return result
     }
 
-    public nonisolated static func archiveRootObject(_ object: Any, toFile path: String) throws -> Bool {
-        let data = try archivedData(withRootObject: object)
-        return (data as NSData).write(toFile: path, atomically: true)
+    /// Writes the archive of `object`, whole or not at all: throws why when
+    /// it cannot be made or the file cannot be written.
+    public nonisolated static func archiveRootObject(_ object: Any, toFile path: String) throws {
+        try archivedData(withRootObject: object).write(to: URL(fileURLWithPath: path), options: .atomic)
     }
 }

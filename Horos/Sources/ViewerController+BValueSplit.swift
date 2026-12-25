@@ -39,7 +39,8 @@ extension ViewerController {
         let movie = Int(viewer.horos_curMovieIndex)
         let images = (viewer.horos_fileList(at: movie) as? [Any] ?? []).compactMap { $0 as? DicomImage }
 
-        let groups = BValueSplit.groups(images.map(Self.bValue(of:)))
+        let headers = DiffusionHeaders()
+        let groups = BValueSplit.groups(images.map { Self.bValue(of: $0, in: headers) })
         guard groups.count >= 2, let browser = processGraph.currentBrowser else {
             HorosAlertPanel.runCritical(title: NSLocalizedString("Split Series by b-value", comment: ""),
                                         message: NSLocalizedString("The images of this series do not carry two or more b-values.", comment: ""),
@@ -52,6 +53,7 @@ extension ViewerController {
             let subset = group.indices.map { images[$0] }
             guard let opened = browser.openViewer(fromImages: [subset], movie: false,
                                                   viewer: index == 0 ? viewer : nil, keyImagesOnly: false) else { continue }
+            ProgressiveRetrieveState.of(opened).keepsPartShown(in: opened)
             opened.window?.subtitle = group.bValue.map {
                 String(format: NSLocalizedString("b = %@ s/mm²", comment: "Diffusion b-value of a viewer"),
                        NumberFormatter.localizedString(from: NSNumber(value: $0), number: .decimal))
@@ -60,10 +62,10 @@ extension ViewerController {
         processGraph.appController?.tileWindows(nil)
     }
 
-    /// The b-value of one image, read from its file.
-    private static func bValue(of image: DicomImage) -> Double? {
+    /// The b-value of one image, read from its file: that of its frame when the file has several.
+    private static func bValue(of image: DicomImage, in headers: DiffusionHeaders) -> Double? {
         guard let path = image.completePath(),
-              let object = DCMObject.object(contentsOfFile: path, decodingPixelData: false, lastGroup: 0x2001) else { return nil }
-        return BValueSplit.bValue(BValueSplit.tags.map { object.attributeValue(forKey: $0) })
+              let header = headers.header(of: path, hasFrames: (image.numberOfFrames?.intValue ?? 1) > 1) else { return nil }
+        return DiffusionHeaders.bValue(of: header, frame: image.frameID?.intValue ?? 0)
     }
 }

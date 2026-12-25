@@ -119,8 +119,6 @@ struct WindowLevelState {
 }
 struct Viewport { var origin = NSPoint.zero; var scale: CGFloat = 1 }
 struct StackNavigation { var current = -1 }
-final class ViewerMessages { func viewerFactorPET2SUV() -> Float { 1 } }
-func viewerMessages(_ controller: Any?) -> ViewerMessages? { nil }
 enum ViewerThickSlab { @MainActor static func imageChanged(in view: DCMView) {} }
 // The ROI being drawn carried to the next image: test-drawn-roi-follows-image.py checks it.
 @MainActor enum ViewROIEditing {
@@ -152,6 +150,7 @@ class DCMView: NSView {
 
     func stopROIEditing() {}
     func is2DViewer() -> Bool { false }
+    func windowSUVFactor() -> Float { 1 }
     func windowController() -> Any? { nil }
     func updatePresentationStateFromSeries() {}
     func updatePresentationState(fromSeriesOnlyImageLevel: Bool) {}

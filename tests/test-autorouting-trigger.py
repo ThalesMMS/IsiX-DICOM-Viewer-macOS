@@ -55,7 +55,7 @@ let rules = RoutingRule.rules(fromPropertyList: [
     ["name": "delayed", "activated": true, "scheduleType": 1, "delayTime": 2],
     ["name": "window", "activated": true, "scheduleType": 2,
      "fromTime": "Monday, 01 January 2001 08:00:00 GMT", "toTime": "Monday, 01 January 2001 18:00:00 GMT"],
-    // A window with no times cannot be worked out; the routing runs it now.
+    // Missing times must go through the scheduled path, where the rule is skipped.
     ["name": "windowless", "activated": true, "scheduleType": 2],
     // Something newer than this code knows about: run it rather than drop it.
     ["name": "unknown", "activated": true, "scheduleType": 9],
@@ -94,8 +94,8 @@ else:
 
 if results:
     expected = {
-        'immediate': 'plain,on,windowless,unknown',
-        'scheduled': 'delayed,window',
+        'immediate': 'plain,on,unknown',
+        'scheduled': 'delayed,window,windowless',
         # Six activated rules, each in exactly one of the two lists.
         'counted': '6',
         'activatedByDefault': 'yes', 'activatedByString': 'yes', 'deactivatedByString': 'no',
@@ -130,8 +130,8 @@ if apply is None:
     failures.append('DatabaseRouting.apply(_:to:in:) is gone')
 else:
     applications = re.findall(r'applyNow\(\s*(\w+)', apply)
-    # A scheduled rule goes through schedule(_:for:after:), which applies
-    # that one rule, from its images' IDs, when its time comes.
+    # A scheduled rule goes through schedule(_:as:for:in:after:), which keeps
+    # its images' IDs until its time comes.
     scheduling = re.findall(r'schedule\(\s*(\w+)\s*,', apply)
     if 'rules' in applications or 'rules' in scheduling:
         failures.append('the whole rule list is applied again per rule')
@@ -141,9 +141,47 @@ else:
         failures.append('the unscheduled rules are not applied together, once: %r' % applications)
     if 'RoutingSchedule.immediateRules(in:' not in apply:
         failures.append('the immediate rules are not partitioned by the schedule')
+    if not re.search(r'if delay\.windowIsUnreadable\s*\{[^}]*\bcontinue\b', apply):
+        failures.append('an unreadable window must not trigger an immediate send')
 scheduled = body(routing, 'private func schedule(_ rule: RoutingRule')
-if scheduled is None or 'self.applyNow([rule]' not in scheduled:
+if scheduled is None or 'queue.schedule(request, database: key)' not in scheduled:
+    failures.append('the images of a scheduled rule are not kept until its time comes')
+elif 'applyNow(' in scheduled or 'picks(' in scheduled:
+    failures.append('a scheduled rule is applied where it is scheduled')
+due = body(routing, 'static func apply(_ rule: RoutingRule, toImages')
+if due is None or 'picks([rule]' not in due:
     failures.append('a scheduled rule is not applied by itself when its time comes')
+# Its images are read, and its destination asked, off the main thread.
+delivery = (root / 'Horos/Sources/DatabaseRoutingDelivery.swift').read_text()
+applied = body(delivery, 'func apply(_ rule: RoutingRule, toImages images: [String], database: String)')
+if applied is None or not re.search(r'await ActivityThread\.run\([^\n]*\{\s*\n\s*DatabaseRouting\.apply\(', applied):
+    failures.append('a scheduled rule is not applied on a thread of its own, listed in Activity')
+elif not re.search(r'guard !IncomingImportGate\.shared\.isStopped else \{ return \.interrupted \}', applied) \
+        or 'result == .cancelled && IncomingImportGate.shared.isStopped ? .interrupted' not in applied:
+    failures.append('quitting while a scheduled rule is applied takes its images for those of a rule someone stopped')
+if due is None or 'stopsWithThread: true' not in due or 'catalog.wasStopped ? .cancelled' not in due:
+    failures.append('a scheduled rule that was stopped still queues what it chose so far')
+catalog = (root / 'Horos/Sources/DatabaseRoutingCatalog.swift').read_text()
+asked = body(catalog, 'func remoteImageCounts(ofStudyInstanceUID') or ''
+if asked.count('try checkStop()') != 2 or asked.rfind('try checkStop()') < asked.find('queryStudyInstanceUID('):
+    failures.append('a destination whose query was stopped counts as one that has none of the studies')
+# Applied by hand: a rule that is off is applied when it is the one chosen, each
+# rule by itself when its time comes or together with the others now, and what
+# was not queued is said. The import and the plugins' selector say nothing.
+by_hand = body(routing, 'func applyByHand(_ chosen: RoutingRule?, to images: [DicomImage], in database: DicomDatabase)')
+if by_hand is None or 'applyNow(immediate,' not in by_hand or not re.search(r'for rule in rules \{', by_hand) \
+        or re.findall(r'schedule\(\s*(\w+)\s*,', by_hand) != ['rule']:
+    failures.append('a rule chosen by hand is not applied by itself, once')
+elif 'stored.filter(\\.isActivated)' not in by_hand or 'chosen[RoutingRule.Key.activated] = .boolean(true)' not in by_hand:
+    failures.append('by hand, a rule that is off is not applied when chosen, or is with all of them')
+route = body(browser, 'static func route(_ images: [Any], through representedRule: Any?, in database: DicomDatabase?)') or ''
+if 'applyByHand(rule,' not in route or 'notice(of: outcomes,' not in route or route.count('HorosAlertPanel.') != 1:
+    failures.append('the command of the database window does not say what was not queued, once')
+if 'HorosAlertPanel' in routing or 'NSAlert' in routing:
+    failures.append('the routing of an import shows an alert')
+
+if 'DispatchQueue.main' in routing:
+    failures.append('the routing works on the main queue')
 
 # --- the log identifies the trigger ------------------------------------------
 if 'Autorouting trigger:' not in database:

@@ -61,6 +61,7 @@ extension VRController {
     static let exportItem = "Export.icns"
     static let mailItem = "Mail.icns"
     static let shadingItem = "Shading"
+    static let shadowsItem = "VolumeShadows"
     static let perspectiveItem = "Perspective"
     static let resetItem = "Reset.pdf"
     static let revertItem = "Revert.tif"
@@ -174,6 +175,22 @@ extension VRController {
                    image: NSImage(named: Self.revertItem), target: self, action: #selector(revertSeries(_:)))
         case Self.shadingItem:
             viewItem(item, label: L("Shading"), palette: L("Shading"), tip: L("Shading Properties"), view: shadingView, fixedMaximum: false)
+        case Self.shadowsItem:
+            let title = L("Volume shadows")
+            let tip = L("Use shaded Metal VR with one grayscale volume. Turn off masks, stereo and cinematic lighting.")
+            let toggle = NSButton(checkboxWithTitle: "", target: self, action: #selector(changeVolumeShadows(_:)))
+            let slider = NSSlider(value: 0.6, minValue: 0, maxValue: 1, target: self, action: #selector(changeVolumeShadows(_:)))
+            toggle.setAccessibilityLabel(title)
+            slider.setAccessibilityLabel(title)
+            toggle.toolTip = tip
+            slider.toolTip = tip
+            slider.isContinuous = true
+            slider.widthAnchor.constraint(equalToConstant: 84).isActive = true
+            let stack = NSStackView(views: [toggle, slider])
+            stack.spacing = 5
+            stack.setFrameSize(stack.fittingSize)
+            if willBeInserted { vrView?.volumeShadows.connect(toggle: toggle, slider: slider) }
+            viewItem(item, label: title, palette: title, tip: tip, view: stack, fixedMaximum: true)
         case Self.perspectiveItem:
             // The projection modes, followed by the camera's view angle.
             let projection = perspectiveView.map { ViewAngleControl.wrapping($0, host: vrView ?? NSObject()) }
@@ -227,6 +244,11 @@ extension VRController {
             popup.addItems(withTitles: ["VR", "MIP", L("Cinematic")])
             popup.lastItem?.tag = 4
             popup.item(at: 1)?.tag = 1
+            popup.menu?.addItem(.separator())
+            popup.addItem(withTitle: L("Structures…"))
+            popup.lastItem?.tag = 5
+            popup.addItem(withTitle: L("Measure Volume…"))
+            popup.lastItem?.tag = 6
             popup.selectItem(withTag: vrView?.cinematic != nil ? 4 : (modeMatrix?.selectedCell()?.tag ?? 0))
             popup.target = self
             popup.action = #selector(setMode(_:))
@@ -274,7 +296,7 @@ extension VRController {
     public func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         let identifiers: [String]
         if styleName == "standard" {
-            identifiers = [Self.toolsItem, Self.modeItem, Self.wlwwItem, Self.clutEditorsViewItem, Self.presetsPanelItem, Self.lodItem, Self.captureItem,
+            identifiers = [Self.toolsItem, Self.modeItem, Self.shadowsItem, Self.wlwwItem, Self.clutEditorsViewItem, Self.presetsPanelItem, Self.lodItem, Self.captureItem,
                            Self.croppingItem, Self.orientationItem, Self.shadingItem, Self.perspectiveItem, Self.convolutionViewItem,
                            Self.clippingRangeViewItem, NSToolbarItem.Identifier.flexibleSpace.rawValue, Self.qtExportItem,
                            Self.orientationsViewItem, Self.resetItem, Self.revertItem, Self.exportItem, Self.flyThruItem]
@@ -291,7 +313,7 @@ extension VRController {
         if styleName == "standard" {
             identifiers = [NSToolbarItem.Identifier.flexibleSpace.rawValue, ToolbarPolicy.spaceItemIdentifier, Self.wlwwItem,
                            Self.clutEditorsViewItem, Self.presetsPanelItem, Self.lodItem, Self.captureItem, Self.croppingItem,
-                           Self.orientationItem, Self.shadingItem, Self.perspectiveItem, Self.orientationsViewItem, Self.toolsItem,
+                           Self.orientationItem, Self.shadingItem, Self.shadowsItem, Self.perspectiveItem, Self.orientationsViewItem, Self.toolsItem,
                            Self.modeItem, Self.blendingItem, Self.movieItem, Self.stereoItem, Self.qtExportItem, Self.photosItem,
                            Self.mailItem, Self.resetItem, Self.revertItem, Self.exportItem, Self.flyThruItem, Self.scissorStateItem,
                            Self.roiManagerItem, Self.convolutionViewItem, Self.backgroundColorViewItem, Self.clippingRangeViewItem]
@@ -308,6 +330,18 @@ extension VRController {
                            Self.revertItem, Self.exportItem, Self.blendingItem]
         }
         return identifiers.map { NSToolbarItem.Identifier($0) }
+    }
+
+    @objc(changeVolumeShadows:)
+    private func changeVolumeShadows(_ sender: NSControl) {
+        guard let view = vrView else { return }
+        let shadows = view.volumeShadows
+        if let toggle = sender as? NSButton {
+            shadows.settings.enabled = toggle.state == .on
+        } else {
+            shadows.settings = .init(enabled: true, intensity: sender.floatValue)
+        }
+        view.needsDisplay = true
     }
 
     public func toolbarWillAddItem(_ notification: Notification) {

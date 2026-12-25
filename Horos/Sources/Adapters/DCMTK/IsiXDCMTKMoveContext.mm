@@ -79,7 +79,11 @@
 #include "HorosDCMTKCompatibility.h"
 #include <dcmtk/config/osconfig.h>    /* make sure OS specific configuration is included first */
 #include "IsiXDCMTKMoveContext.hpp"
+#import "IsiXDCMTKQueryRetrieveSCU.h"
+#include "IsiXDCMTKClientTLS.hpp"
 #include <Block.h>
+#include <os/log.h>
+#include <string>
 #include <vector>
 
 #include <dcmtk/dcmqrdb/dcmqrcnf.h>
@@ -132,20 +136,50 @@ static void HorosDumpDIMSECondition(OFCondition condition)
     ofConsole.unlockCerr();
 }
 
+// A line the log shows whole, beside the others of the listener
+// (IsiXDCMTKQueryRetrieveSCP.mm): AE titles, addresses, conditions and
+// settings, never a value of a dataset.
+static void IsiXDCMTKListenerNotice(NSString *line)
+{
+    static os_log_t log = os_log_create("org.isix.DICOMListener", "Associations");
+    os_log(log, "%{public}@", line);
+}
+
 @implementation IsiXDCMTKMoveDestination
+{
+    void (^_removeFiles)(void);
+}
 
 - (instancetype)initWithHost:(NSString *)host port:(int)port transferSyntaxes:(NSArray<NSString *> *)transferSyntaxes
+{
+    return [self initWithHost:host port:port transferSyntaxes:transferSyntaxes secureTransport:nil removeFiles:nil];
+}
+
+- (instancetype)initWithHost:(NSString *)host port:(int)port transferSyntaxes:(NSArray<NSString *> *)transferSyntaxes
+             secureTransport:(IsiXDCMTKAssociationParameters *)secureTransport removeFiles:(void (^)(void))removeFiles
 {
     if ((self = [super init])) {
         _host = [host copy];
         _port = port;
         _transferSyntaxes = [transferSyntaxes copy];
+        _secureTransport = [secureTransport retain];
+        _removeFiles = [removeFiles copy];
     }
     return self;
 }
 
+- (void)removeSecureTransportFiles
+{
+    void (^removeFiles)(void) = _removeFiles;
+    _removeFiles = nil;
+    if (removeFiles) removeFiles();
+    [removeFiles release];
+}
+
 - (void)dealloc
 {
+    [_removeFiles release];
+    [_secureTransport release];
     [_host release];
     [_transferSyntaxes release];
     [super dealloc];
@@ -209,7 +243,19 @@ IsiXDCMTKMoveContext::IsiXDCMTKMoveContext(
 IsiXDCMTKMoveContext::~IsiXDCMTKMoveContext()
 {
     if (destinationLookup) Block_release(destinationLookup);
+    if (contextPlan) Block_release(contextPlan);
+    // A move whose own association broke ends without its last callback.
+    ASC_destroyAssociation(&subAssoc);
+    closeSecureNetwork();
+    discardSecureDestination();
     free(failedUIDs);
+}
+
+void IsiXDCMTKMoveContext::setContextPlan(IsiXDCMTKMoveContextPlan plan)
+{
+    void *copy = plan ? (void *)Block_copy(plan) : NULL;
+    if (contextPlan) Block_release(contextPlan);
+    contextPlan = copy;
 }
 
 OFBool IsiXDCMTKMoveContext::isVerbose() const 
@@ -328,10 +374,14 @@ void IsiXDCMTKMoveContext::handleCallback(
     /* set response status */
     response->DimseStatus = dbStatus.status();
     response->NumberOfRemainingSubOperations = nRemaining;
-    response->NumberOfCompletedSubOperations = nCompleted;
-    response->NumberOfFailedSubOperations = nFailed;
-    response->NumberOfWarningSubOperations = nWarning;
+    response->NumberOfCompletedSubOperations = MIN(nCompleted, UINT16_MAX);
+    response->NumberOfFailedSubOperations = MIN(nFailed, UINT16_MAX);
+    response->NumberOfWarningSubOperations = MIN(nWarning, UINT16_MAX);
     *stDetail = dbStatus.extractStatusDetail();
+    if (!*stDetail && !failureComment.empty() && dbStatus.status() != STATUS_Success && dbStatus.status() != STATUS_Pending) {
+	*stDetail = new DcmDataset;
+	(*stDetail)->putAndInsertString(DCM_ErrorComment, failureComment.c_str());
+    }
 
     if (DCM_dcmnetLogger.isEnabledFor(OFLogger::INFO_LOG_LEVEL)) {
         printf("Move SCP Response %d [status: %s]\n", responseCount,
@@ -354,7 +404,7 @@ void IsiXDCMTKMoveContext::handleCallback(
 
 void IsiXDCMTKMoveContext::addFailedUIDInstance(const char *sopInstance)
 {
-    int len;
+    if (!sopInstance || !sopInstance[0]) return;
 
     if (failedUIDs == NULL) {
 	if ((failedUIDs = (char*)malloc(DIC_UI_LEN+1)) == NULL) {
@@ -363,12 +413,12 @@ void IsiXDCMTKMoveContext::addFailedUIDInstance(const char *sopInstance)
 	}
 	strcpy(failedUIDs, sopInstance);
     } else {
-	len = strlen(failedUIDs);
-	if ((failedUIDs = (char*)realloc(failedUIDs, 
-	    (len+strlen(sopInstance)+2))) == NULL) {
+	char *grown = (char*)realloc(failedUIDs, strlen(failedUIDs) + strlen(sopInstance) + 2);
+	if (!grown) {
 	    HorosDIMSEError("realloc failure: addFailedUIDInstance");
 	    return;
 	}
+	failedUIDs = grown;
 	/* tag sopInstance onto end of old with '\' between */
 	strcat(failedUIDs, "\\");
 	strcat(failedUIDs, sopInstance);
@@ -390,7 +440,8 @@ OFCondition IsiXDCMTKMoveContext::performMoveSubOp(DIC_UI sopClass, DIC_UI sopIn
     {
         ++nFailed;
         addFailedUIDInstance(sopInstance);
-        return cond;
+        // No DIMSE exchange started. The association remains usable.
+        return EC_Normal;
     }
     msgId = subAssoc->nextMsgID++;
     presId = source.presentationID;
@@ -480,6 +531,15 @@ OFCondition IsiXDCMTKMoveContext::buildSubAssociation(T_DIMSE_C_MoveRQ *request)
 		return QR_EC_InvalidPeer;
     }
 
+    // Over TLS or not at all: a node of Locations with TLS is never sent
+    // images on a connection without it.
+    const bool secure = secureDestination != NULL;
+    if (secure)
+	{
+		cond = openSecureNetwork(dstHostName.c_str(), dstPortNumber);
+		if (cond.bad()) return cond;
+    }
+
     if (cond.good())
 	{
 		cond = ASC_createAssociationParameters(&params, ASC_DEFAULTMAXPDU, options_.acse_timeout_);
@@ -496,11 +556,14 @@ OFCondition IsiXDCMTKMoveContext::buildSubAssociation(T_DIMSE_C_MoveRQ *request)
 		cond = HorosDIMSESetPeerAddress(params, localHostName, dstHostName.c_str(), dstPortNumber);
         if (cond.bad()) { ASC_destroyAssociationParameters(&params); return cond; }
 		ASC_setAPTitles(params, ourAETitle.c_str(), dstAETitle,NULL);
+		ASC_setTransportLayerType(params, secure ? OFTrue : OFFalse);
 	
 		cond = addAllStoragePresentationContexts(params);
 		if (cond.bad())
 		{
 			HorosDumpDIMSECondition(cond);
+			ASC_destroyAssociationParameters(&params);
+			return cond;
 		}
 		if (DCM_dcmnetLogger.isEnabledFor(OFLogger::DEBUG_LOG_LEVEL))
 		{
@@ -514,9 +577,12 @@ OFCondition IsiXDCMTKMoveContext::buildSubAssociation(T_DIMSE_C_MoveRQ *request)
 	/* create association */
 	if (DCM_dcmnetLogger.isEnabledFor(OFLogger::INFO_LOG_LEVEL))
 	    printf("Requesting Sub-Association\n");
-	cond = HorosDIMSERequestAssociation(options_.net_, params,
+	cond = HorosDIMSERequestAssociation(secure ? secureNetwork : options_.net_, params,
 				      &subAssoc);
 	if (cond.bad()) {
+	    // A rejection comes over the TLS connection, which is then not at fault.
+	    if (secure) noteSecureFailure(dstHostName.c_str(), dstPortNumber, cond.text(), cond == DUL_ASSOCIATIONREJECTED
+	        ? "The move destination rejected the association" : "TLS connection to the move destination failed");
 	    if (cond == DUL_ASSOCIATIONREJECTED) {
 			T_ASC_RejectParameters rej;
 
@@ -568,8 +634,64 @@ OFCondition IsiXDCMTKMoveContext::closeSubAssociation()
     if (assocStarted) {
 	assocStarted = OFFalse;
     }
+    closeSecureNetwork();
 
     return cond;
+}
+
+OFCondition IsiXDCMTKMoveContext::openSecureNetwork(const char *host, int port)
+{
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    IsiXDCMTKAssociationParameters *settings = ((IsiXDCMTKMoveDestination *)secureDestination).secureTransport;
+    std::string reason;
+    OFCondition cond = ASC_initializeNetwork(NET_REQUESTOR, 0, options_.acse_timeout_, &secureNetwork);
+    if (cond.good())
+    {
+        secureLayer = new DcmTLSTransportLayer(NET_REQUESTOR, settings.seedFile.fileSystemRepresentation, OFTrue);
+        if (NSString *refused = IsiXDCMTKConfigureClientTLS(*secureLayer, settings))
+        {
+            reason = refused.UTF8String;
+            cond = makeDcmnetCondition(DULC_TLSERROR, OF_error, reason.c_str());
+        }
+        else cond = ASC_setTransportLayer(secureNetwork, secureLayer, 0);
+    }
+    // The layer holds what it read of the files: the key is on the disk no longer than that.
+    discardSecureDestination();
+    [pool release];
+    if (cond.bad())
+    {
+        if (reason.empty()) reason = cond.text();
+        noteSecureFailure(host, port, reason.c_str(), "TLS to the move destination could not be set up");
+        closeSecureNetwork();
+    }
+    return cond;
+}
+
+void IsiXDCMTKMoveContext::closeSecureNetwork()
+{
+    if (secureNetwork) ASC_dropNetwork(&secureNetwork);
+    delete secureLayer;
+    secureLayer = NULL;
+}
+
+void IsiXDCMTKMoveContext::discardSecureDestination()
+{
+    IsiXDCMTKMoveDestination *destination = (IsiXDCMTKMoveDestination *)secureDestination;
+    secureDestination = NULL;
+    [destination removeSecureTransportFiles];
+    [destination release];
+}
+
+// `reason` for whoever administers this Mac, `comment` (64 characters at most)
+// for the peer that asked.
+void IsiXDCMTKMoveContext::noteSecureFailure(const char *host, int port, const char *reason, const char *comment)
+{
+    HorosDIMSEError("moveSCP: destination %s (%s:%d) not reached over TLS: %s", dstAETitle, host, port, reason);
+    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+    IsiXDCMTKListenerNotice([NSString stringWithFormat:@"DICOM listener: C-MOVE destination %s (%s:%d) not reached over TLS, nothing sent: %s",
+        dstAETitle, host, port, reason]);
+    [pool release];
+    failureComment = comment;
 }
 
 void IsiXDCMTKMoveContext::moveNextImage(DcmQueryRetrieveDatabaseStatus* status)
@@ -584,6 +706,11 @@ void IsiXDCMTKMoveContext::moveNextImage(DcmQueryRetrieveDatabaseStatus* status)
         return;
     }
     if (status->status() != STATUS_Pending) return;
+    if (!path[0]) {
+        ++nFailed;
+        addFailedUIDInstance(sopInstance);
+        return;
+    }
     result = performMoveSubOp(sopClass, sopInstance, path);
     if (result.bad() && result != DIMSE_NOVALIDPRESENTATIONCONTEXTID && result != EC_CannotChangeRepresentation)
     {
@@ -613,6 +740,8 @@ void IsiXDCMTKMoveContext::failAllSubOperations(DcmQueryRetrieveDatabaseStatus *
         if (dbcond.bad()) {
 	    HorosDIMSEError("moveSCP: Database: nextMoveResponse Failed (%s):",
 	        DU_cmoveStatusString(dbStatus->status()));
+            dbStatus->setStatus(STATUS_MOVE_Failed_UnableToProcess);
+            return;
         }
 
 	if (dbStatus->status() == STATUS_Pending) {
@@ -652,6 +781,12 @@ OFBool IsiXDCMTKMoveContext::mapMoveDestination(
     NSString *peer = origPeer && origPeer[0] ? [NSString stringWithCString:origPeer encoding:NSISOLatin1StringEncoding] : nil;
     IsiXDCMTKMoveDestination *destination =
         moveDestination ? ((IsiXDCMTKMoveDestinationLookup)destinationLookup)(moveDestination, peer) : nil;
+    // Kept until its TLS settings are read, or the move ends without that.
+    if (destination.secureTransport)
+    {
+        discardSecureDestination();
+        secureDestination = (void *)[destination retain];
+    }
     const char *host = [destination.host cStringUsingEncoding:NSISOLatin1StringEncoding];
     OFBool found = destination != nil && host != NULL;
     if (found)
@@ -669,6 +804,31 @@ OFBool IsiXDCMTKMoveContext::mapMoveDestination(
 OFCondition IsiXDCMTKMoveContext::addAllStoragePresentationContexts(T_ASC_Parameters *params)
 {
     OFCondition cond = EC_Normal;
+
+    // The contexts the application chooses from the instances it is about to
+    // send: the long list below leaves out many storage classes, the private
+    // ones among them, and no syntax of an image fits a video.
+    if (contextPlan)
+    {
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        NSMutableArray<NSString *> *offered = [NSMutableArray array], *listed = [NSMutableArray array];
+        for (OFListIterator(OFString) syntax = transferSyntaxes.begin(); syntax != transferSyntaxes.end(); ++syntax)
+            [offered addObject:[NSString stringWithUTF8String:syntax->c_str()]];
+        for (int i=0; i<numberOfDcmLongSCUStorageSOPClassUIDs; i++)
+            if (dcmLongSCUStorageSOPClassUIDs[i]) [listed addObject:[NSString stringWithUTF8String:dcmLongSCUStorageSOPClassUIDs[i]]];
+        NSArray<IsiXDCMTKPresentationContext *> *planned = ((IsiXDCMTKMoveContextPlan)contextPlan)(offered, listed);
+        for (IsiXDCMTKPresentationContext *context in planned)
+        {
+            std::vector<const char *> syntaxes;
+            for (NSString *syntax in context.transferSyntaxes) syntaxes.push_back(syntax.UTF8String);
+            cond = ASC_addPresentationContext(params, context.identifier, context.abstractSyntax.UTF8String,
+                syntaxes.data(), (int)syntaxes.size());
+            if (cond.bad()) break;
+        }
+        const bool chosen = planned.count > 0;
+        [pool release];
+        if (chosen) return cond;
+    }
 
     int i;
     int pid = 1;

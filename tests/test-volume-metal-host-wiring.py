@@ -95,6 +95,18 @@ engine = (root / 'Horos/Sources/VRView+Engine.swift').read_text()
 assert 'case 0, 2: horos_vtk.attachVolumeMapper()' in engine
 # The hook itself is Swift (VRView+Render.swift), an extension of VRView.
 view_render = (root / 'Horos/Sources/VRView+Render.swift').read_text()
+presenter = (root / 'Horos/Sources/VRPresenter.swift').read_text()
+capture = (root / 'Horos/Sources/VRView+Capture.swift').read_text()
+assert 'drawable.addPresentedHandler' in presenter and 'frame.presentedTime > 0' in presenter
+transaction = presenter.split('if layer.presentsWithTransaction {', 1)[1].split('} else {', 1)[0]
+assert transaction.index('drawable.present()') < transaction.index('presented()')
+assert 'created.presentsWithTransaction = true' in view_render and 'presenter.presentationHandler' in view_render
+assert 'view.imageSampleDistance()' in view_render and 'display.present(frame)' in view_render
+assert 'snapshot?["sampleStep"]' in host and 'snapshot?["requestedStep"]' in host
+assert 'layer.sequence.count < CinematicSequence.still' in host
+indicator = view_render[view_render.index('final class VolumeQualityIndicator'):]
+assert 'CATextLayer' in indicator and 'volumeQuality' not in capture
+assert 'needsDisplay' not in indicator and '.display()' not in indicator
 assert 'horosRenderMetalImage(in: scene, fused: fused, mprPlane: mprPlane) {' in view_render and \
     'let scene = horos_vtk.renderingScene(),' in view_render and 'CPU fallback: ' in host
 assert 'imageRegion: region' in host and 'mprVoxelToWorldTransform()' in host

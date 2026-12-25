@@ -37,6 +37,12 @@ chooser = source[start:end]
 
 body_start = source.index('    func print(_ sender: Any!) {')
 body = source[body_start:source.index('\n    }\n', body_start)]
+write_page = body[body.index('let tmpFolder = '):body.index('let pV = printView(')]
+write_page = write_page.replace('NSSound.beep()', '').replace('return\n', 'return nil\n')
+context = body[body.index('let context ='):body.index('printOperation.runModal')]
+assert 'contextInfo: context)' in body
+finish = source[source.index('private nonisolated func printOperationDidRun('):]
+finish = finish[finish.index('guard let info'):finish.index('\n    }\n')]
 choice = body.find('Self.printedImage(of:')
 operation = body.find('NSPrintOperation(view:')
 if choice < 0 or operation < 0 or choice > operation:
@@ -57,8 +63,26 @@ final class RenderingView: NSView {
 final class RenderingDCMView: DCMView {
     @objc func nsimageQuicktime() -> NSImage! { picture(4) }
 }
+final class Page: NSView {
+    var colour = NSColor.red
+    @objc func nsimageQuicktime() -> NSImage! {
+        let fill = colour
+        return NSImage(size: NSSize(width: 32, height: 32), flipped: false) { rect in
+            fill.setFill()
+            rect.fill()
+            return true
+        }
+    }
+}
 enum Window3DController {
 ''' + chooser + r'''
+    static func spool(view: () -> NSView) -> (String, UnsafeMutableRawPointer)? {
+        ''' + write_page + context + r'''
+        return (page, context)
+    }
+    static func discard(_ info: UnsafeMutableRawPointer?) {
+        ''' + finish + r'''
+    }
 }
 MainActor.assumeIsolated {
     var failures: [String] = []
@@ -76,6 +100,28 @@ MainActor.assumeIsolated {
     if Window3DController.printedImage(of: NSView()) != nil || Window3DController.printedImage(of: nil) != nil {
         failures.append("a view that gives no image, or none, gives nil")
     }
+    for order in [[0, 1], [1, 0]] {
+        let jobs = [NSColor.red, NSColor.blue].map { colour in
+            let view = Page()
+            view.colour = colour
+            return Window3DController.spool { view }!
+        }
+        precondition(jobs[0].0 != jobs[1].0)
+        for i in order {
+            let (file, token) = jobs[i]
+            let view = NSImageView(frame: NSRect(x: 0, y: 0, width: 32, height: 32))
+            view.image = NSImage(contentsOfFile: file)!
+            let pdf = view.dataWithPDF(inside: view.bounds)
+            let page = CGPDFDocument(CGDataProvider(data: pdf as CFData)!)!.page(at: 1)!
+            let output = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 128,
+                                   space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            output.drawPDFPage(page)
+            let center = output.data!.assumingMemoryBound(to: UInt8.self) + 128 * 16 + 4 * 16
+            precondition(center[2 * i] > 200 && center[2 - 2 * i] < 50)
+            Window3DController.discard(token)
+            precondition(!FileManager.default.fileExists(atPath: (file as NSString).deletingLastPathComponent))
+        }
+    }
     for failure in failures { FileHandle.standardError.write(("FAIL: " + failure + "\n").data(using: .utf8)!) }
     exit(failures.isEmpty ? 0 : 1)
 }
@@ -83,7 +129,7 @@ MainActor.assumeIsolated {
 with tempfile.TemporaryDirectory(prefix='horos-print-3d-page-image-') as temporary:
     folder = Path(temporary)
     (folder/'main.swift').write_text(code, encoding='utf-8')
-    built = subprocess.run(['xcrun', 'swiftc', str(folder/'main.swift'), '-o', str(folder/'check')],
+    built = subprocess.run(['xcrun', 'swiftc', str(source_path('PrintSelection')), str(folder/'main.swift'), '-o', str(folder/'check')],
                            capture_output=True, text=True, timeout=180)
     if built.returncode != 0:
         print(built.stderr[-3000:], file=sys.stderr)

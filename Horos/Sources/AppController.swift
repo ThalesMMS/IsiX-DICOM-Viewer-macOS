@@ -833,7 +833,7 @@ public final class AppController: NSObject, NetServiceBrowserDelegate, NetServic
     }
 
     @IBAction @objc(closeAllViewers:) public func closeAllViewers(_ sender: Any!) {
-        windowArranger.closeAllViewers()
+        windowArranger.closeAllViewers(asking: !(sender is AppController || sender is BrowserController)) // A quit asked before; a change of database does not wait.
     }
 
     //———————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————

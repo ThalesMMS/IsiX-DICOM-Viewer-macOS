@@ -238,7 +238,7 @@ finally:
 session = (root / 'Horos/Sources/DCMTKQueryNode+DICOMweb.swift').read_text()
 retrieve = session[session.index('func retrieveDICOMweb() -> Bool'):]
 retrieve = retrieve[:retrieve.index('\n    }\n')]
-handler = session[session.index('let handler: (String) -> String? = {'):session.index('let requestFailure = queue.perform(')]
+handler = session[session.index('let handler: (String) -> String? = {'):session.index('requestFailure = queue.perform(')]
 dataset = (root / 'Horos/Sources/Adapters/DCMTK/IsiXDCMTKDataset.mm').read_text()
 check('stringValues(forTag: DICOMTag.referencedSOPInstanceUID.rawValue' in handler
       and 'inItemsOfSequence: DICOMTag.sourceImageSequence.rawValue' in handler

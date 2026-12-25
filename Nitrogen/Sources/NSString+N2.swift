@@ -273,9 +273,9 @@ public extension NSString {
         return r
     }
 
-    // from DHValidation
+    // from DHValidation; a label of a domain name has at most 63 characters.
     @objc func isEmail() -> Bool {
-        NSPredicate(format: "SELF MATCHES %@", "[A-Z0-9a-z._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,6}").evaluate(with: self)
+        NSPredicate(format: "SELF MATCHES %@", "[A-Z0-9a-z._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,63}").evaluate(with: self)
     }
 
     @objc(splitStringAtCharacterFromSet:intoChunks::separator:)

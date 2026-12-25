@@ -12,8 +12,12 @@ slice is asked whether its file is still the one it was decoded from
   the loading thread is not started again, no change of volume is told;
 * -executeRevert, which plugins and the 3D position panel call, reads nothing
   either, without an alert;
-* a series made by post processing is refused as before, with its own alert;
-* the 3D position panel's Reset says so and does not move the series again;
+* a series made by post processing is refused as before, with its own alert,
+  and -executeRevert reads nothing of it: its slices have the name of a source
+  file and other images than its;
+* the 3D position panel's Reset says so and does not move the series again. It
+  takes back the moves of a series made by post processing, exactly, without
+  reading a file, also when the plane was changed after a move;
 * a volume rendering window whose 2D viewer shows its slices says so before
   it chooses where the volume comes back from, and keeps its volume, its copy
   before the first filter and its undo copy.
@@ -21,8 +25,9 @@ slice is asked whether its file is still the one it was decoded from
 With every file as it was read, the revert does what it did.
 
 ViewerLoadingWait is compiled as it is in ViewerController+StudyNavigation.swift,
-with stand-ins of the viewer, its slices and what the wait shows. The 3D
-position panel's and the volume rendering window's parts are read from their
+with stand-ins of the viewer, its slices and what the wait shows, and so are
+the panel's Reset and moves. The volume rendering window's part, and what a
+slice does with its moves when it is copied or read again, are read from their
 sources.
 
     python3 tests/test-revert-keeps-series-when-files-changed.py [<git revision>]
@@ -98,12 +103,36 @@ enum GantryTiltPolicy {
     }
 }
 
+/// The ROIs that go with the content of the slices: test-dicom-tag-sorting.py.
+struct GantryTiltROIs {
+    init(of viewer: ViewerController) {}
+    func follow() {}
+}
+
+/// The positions typed for a stack, which its files do not have: test-voi-lut-asks-before-rereading.py.
+struct ViewerStackArrangement {
+    let viewer: ViewerController
+    func forgetManualPositions() {}
+}
+
 final class DCMPix: NSObject {
     /// Decoded, and whether its file is still the one it was decoded from.
     var decoded = true, fileAsRead = true
     func isLoaded() -> Bool { decoded }
     func loadedFileMatchesDisk() -> Bool { decoded ? fileAsRead : true }
-    func revert() { Harness.log.append("slice released"); decoded = false }
+    func revert() {
+        Harness.log.append("slice released"); decoded = false
+        (originX, originY, originZ) = fileOrigin
+        movedInPanel = .zero
+    }
+
+    var fileOrigin = (0.0, 0.0, 0.0)
+    var originX = 0.0, originY = 0.0, originZ = 0.0
+    var pixelSpacingX = 0.7, pixelSpacingY = 0.7, sliceInterval = 1.3
+    var movedInPanel = SIMD3<Double>()
+    func setOrigin(_ o: UnsafeMutablePointer<Float>!) { (originX, originY, originZ) = (Double(o[0]), Double(o[1]), Double(o[2])) }
+    func setOriginDouble(_ o: UnsafeMutablePointer<Double>!) { (originX, originY, originZ) = (o[0], o[1], o[2]) }
+    func computeSliceLocation() { sliceInterval = 1.3 }
 }
 
 /// The lock of the parsed files, which the wait hands back when the main
@@ -124,12 +153,15 @@ enum DCMPixParsedFileCache {
 
 final class ImageView {
     func updatePresentationStateFromSeries() { Harness.log.append("presentation state") }
+    func sendSyncMessage(_ increment: Int16) {}
 }
 
 final class ViewerController: NSObject {
     var frames: [[DCMPix]]
     var horos_postprocessed = false
     var horos_loadingThread: Thread?
+    struct LoadingState { var seriesDelivered = false }
+    var loadingState = LoadingState()
     var horos_checkEverythingLoadedFlag = false
     var horos_requestLoadingCancel = false
     var horos_windowWillClose = false
@@ -145,6 +177,7 @@ final class ViewerController: NSObject {
     func horos_pixList(at x: Int) -> NSMutableArray? { NSMutableArray(array: frames[x]) }
     func setWindowTitle(_ sender: Any?) {}
     @discardableResult func computeInterval() -> Double { Harness.log.append("interval"); return 0 }
+    func computeIntervalInOrderShown() { computeInterval() }
     static func correctGangtryTilt(_ viewer: ViewerController) {
         GantryTiltPolicy.corrected[ObjectIdentifier(viewer)] = 12
         Harness.log.append("tilt corrected")
@@ -153,6 +186,14 @@ final class ViewerController: NSObject {
         Harness.log.append("load started")
         for frame in frames { for pix in frame { pix.decoded = true } }
     }
+
+    func maxMovieIndex() -> Int16 { Int16(frames.count) }
+    func pixList(_ i: Int) -> NSMutableArray? { horos_pixList(at: i) }
+    func postprocessed() -> Bool { horos_postprocessed }
+    func propagateSettings() {}
+    func imageView() -> ImageView? { horos_imageView }
+    func refresh() {}
+    static func getDisplayed2DViewers() -> NSMutableArray? { [] }
 
     // The viewer's selectors, as ViewerController+StudyNavigation.swift makes them.
     @MainActor func checkEverythingLoaded() { ViewerLoadingWait(viewer: self).waitUntilLoaded() }
@@ -256,10 +297,74 @@ func count(_ log: [String], _ prefix: String) -> Int { log.filter { $0.hasPrefix
         // ...unless it is a change of plane of the files' slices, which reads
         // the files and changes the plane again: no alert, and nothing of the
         // revert of slices shown as their files give them.
+        let asked = ran { v.executeRevert() }
+        check(count(asked, "slice released") == 0 && count(asked, "load started") == 0 && count(asked, "alert") == 0,
+              "-executeRevert reads a post-processed series again from the files its slices are named after: \(asked)")
         ViewerPlaneChange.revertsToFiles = true
         let reverted = ran { v.revertSeries(v) }
         ViewerPlaneChange.revertsToFiles = false
         check(reverted == ["plane reverted"], "a change of plane of the files' slices is not reverted by reading the files again: \(reverted)")
+    }
+    // The 3D position panel's Reset.
+    do {
+        func place(_ v: ViewerController) {
+            for (t, frame) in v.frames.enumerated() {
+                for (i, pix) in frame.enumerated() {
+                    pix.fileOrigin = (-120.123456789 + Double(t), 33.3, -400.7 + 1.3 * Double(i))
+                    (pix.originX, pix.originY, pix.originZ) = pix.fileOrigin
+                }
+            }
+        }
+        func origins(_ v: ViewerController) -> [Double] { v.frames.flatMap { $0.flatMap { [$0.originX, $0.originY, $0.originZ] } } }
+        func farthest(_ a: [Double], _ b: [Double]) -> Double { zip(a, b).map { abs($0 - $1) }.max() ?? .infinity }
+        func move(_ panel: Panel) {
+            for step in [[0.5, 0, 0], [0, -0.5, 0.5], [13.5, 7, -2]] as [[Float]] {
+                var step = step
+                step.withUnsafeMutableBufferPointer { panel.movePositionPosition($0.baseAddress) }
+            }
+        }
+
+        let v = viewer(times: 2), panel = Panel()
+        panel.viewerController = v
+        place(v)
+        let before = origins(v)
+        v.horos_postprocessed = true
+        move(panel)
+        check(farthest(origins(v), before) > 5, "the panel does not move the series")
+        let log = ran { panel.reset(nil) }
+        check(count(log, "slice released") == 0 && count(log, "load started") == 0 && count(log, "alert") == 0,
+              "the panel's Reset reads a post-processed series again from its files: \(log)")
+        check(origins(v) == before, "the panel's Reset does not give a post-processed series the places it had before its first move")
+        check(log.contains("interval"), "the panel's Reset does not compute the interval again")
+        panel.reset(nil)
+        check(origins(v) == before, "a second Reset moves the series")
+
+        // Moved as read from its files, and post-processed after: the new
+        // slices are copies and have the moves of those they are made of.
+        let axial = viewer()
+        panel.viewerController = axial
+        place(axial)
+        let start = origins(axial)
+        move(panel)
+        let coronal = viewer()
+        for (new, old) in zip(coronal.frames[0], axial.frames[0]) {
+            (new.originX, new.originY, new.originZ, new.movedInPanel) = (old.originX, old.originY, old.originZ, old.movedInPanel)
+        }
+        coronal.horos_postprocessed = true
+        panel.viewerController = coronal
+        panel.reset(nil)
+        check(origins(coronal) == start, "moves made before a change of plane are not taken back after it")
+
+        // The series of the files: read again from them, as before.
+        panel.viewerController = axial
+        let read = ran { panel.reset(nil) }
+        check(count(read, "slice released") == 3 && count(read, "load started") == 1 && farthest(origins(axial), start) < 1e-9,
+              "the panel's Reset does not read a series of the files again: \(read)")
+        move(panel)
+        axial.frames[0][1].fileAsRead = false
+        let refused = ran { panel.reset(nil) }
+        check(count(refused, "slice released") == 0 && count(refused, "alert Revert: ") == 1 && farthest(origins(axial), start) > 5,
+              "the panel's Reset moves the series although its files cannot give it back, or does not say so: \(refused)")
     }
 }
 MainActor.assumeIsolated { run() }
@@ -275,14 +380,31 @@ if start < 0:
 wait = navigation[start:]
 wait = wait[:wait.index('\n}\n') + 3]
 
+position = read('Horos/Sources/ThreeDPositionController.swift')
+
+
+def panel(signature):
+    begin = position.index('    ' + signature)
+    return position[begin:position.index('\n    }\n', begin) + 7]
+
+
+PANEL = '''import AppKit
+
+final class Panel: NSObject {
+    var viewerController: ViewerController?
+
+    @MainActor ''' + '\n    @MainActor '.join(panel(signature).lstrip() for signature in (
+        'public func movePositionPosition(', '@IBAction public func reset(')) + '}\n'
+
 failures = []
 with tempfile.TemporaryDirectory(prefix='horos-revert-files-') as directory:
     p = Path(directory)
     (p / 'Stubs.swift').write_text(STUBS)
     (p / 'ViewerLoadingWait.swift').write_text('import AppKit\n\n' + wait)
+    (p / 'Panel.swift').write_text(PANEL)
     (p / 'main.swift').write_text(DRIVER)
     build = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-suppress-warnings', str(p / 'Stubs.swift'),
-                            str(p / 'ViewerLoadingWait.swift'), str(p / 'main.swift'), '-o', str(p / 'test')],
+                            str(p / 'ViewerLoadingWait.swift'), str(p / 'Panel.swift'), str(p / 'main.swift'), '-o', str(p / 'test')],
                            capture_output=True, text=True)
     if build.returncode != 0:
         print(build.stderr[-4000:])
@@ -292,14 +414,12 @@ with tempfile.TemporaryDirectory(prefix='horos-revert-files-') as directory:
     if ran.returncode != 0 and not failures:
         failures.append('the harness ended with ' + str(ran.returncode) + ': ' + ran.stderr.strip()[-400:])
 
-# The 3D position panel's Reset: nothing moves again when the files cannot give the series back.
-position = read('Horos/Sources/ThreeDPositionController.swift')
-reset = position[position.index('    @IBAction public func reset(_ sender: Any?) {'):]
-reset = reset[:reset.index('\n    }\n')]
-if not re.search(r'guard ViewerLoadingWait\(viewer: viewerController\)\.slicesMatchTheirFiles\(\) else \{\s*'
-                 r'HorosAlertPanel\.run\(.*?removed or changed since it was read.*?return\s*\}\s*'
-                 r'viewerController\.executeRevert\(\)\s*self\.movePositionPosition\(nil\)', reset, re.S):
-    failures.append('the 3D position panel\'s Reset moves the series again although its files cannot give it back')
+# A copy of a slice, which a change of plane or a resampling makes, keeps its
+# moves; a slice read again from its file has none.
+if 'copy.movedInPanel = movedInPanel' not in read('Horos/Sources/DCMPix.swift'):
+    failures.append('the copy of a slice moved by the 3D position panel does not say so')
+if 'self.movedInPanel = .zero' not in read('Horos/Sources/DCMPix+Loading.swift'):
+    failures.append('a slice read again from its file keeps the moves of the 3D position panel')
 
 # The volume rendering window: refused before it chooses a source, and so before it drops a copy.
 editing = read('Horos/Sources/VRController+Editing.swift')

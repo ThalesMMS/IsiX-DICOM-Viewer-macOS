@@ -299,7 +299,7 @@ import IsiXPluginKit
                 let urls = paths.map { URL(fileURLWithPath: $0) }
                 let result = try database().importFiles(at: urls)
                 for imported in result.importedFiles where temporaryFiles.contains(imported) {
-                    try? FileManager.default.removeItem(at: imported)
+                    Self.removeWritten(imported)
                     temporaryFiles.removeAll { $0 == imported }
                 }
                 if let failure = result.failures.first, result.importedFiles.isEmpty {
@@ -335,7 +335,7 @@ import IsiXPluginKit
     /// The file is moved to `path` when one is given; returns its path.
     @objc nonisolated func writeDerivedImage(study: String, source: String?, seriesUID: String, seriesNumber: NSNumber?,
                                              seriesDescription: String, instanceNumber: Int, samples: Data, width: Int, height: Int,
-                                             color: Bool, geometry: [String: Any]?, windowLevel: [NSNumber]?, path: String?) -> String? {
+                                             color: Bool, keepsModality: Bool, geometry: [String: Any]?, windowLevel: [NSNumber]?, path: String?) -> String? {
         IsiXLegacyOnMain {
             attempt {
                 let pixels: IsiXPixelData
@@ -347,6 +347,11 @@ import IsiXPluginKit
                 }
                 var request = IsiXDerivedSeriesRequest(studyInstanceUID: study, seriesDescription: seriesDescription, images: [pixels])
                 request.sourceSOPInstanceUID = source
+                // A colour image was a secondary capture all the same. A plugin whose Info.plist does not declare
+                // the capability writes its series as one.
+                if keepsModality, !color, IsiXLegacyState.shared.context?.info.capabilities.contains(.databaseModality) == true {
+                    request.keepsSourceModality = true
+                }
                 request.seriesInstanceUID = seriesUID
                 request.seriesNumber = seriesNumber?.intValue
                 request.firstInstanceNumber = instanceNumber
@@ -361,6 +366,8 @@ import IsiXPluginKit
                     temporaryFiles.append(written)
                     return written.path
                 }
+                // With the file moved, or with a destination it cannot be moved to.
+                defer { Self.removeWritten(written) }
                 let destination = URL(fileURLWithPath: path)
                 try? FileManager.default.removeItem(at: destination)
                 try FileManager.default.moveItem(at: written, to: destination)
@@ -399,7 +406,17 @@ import IsiXPluginKit
 
     /// Removes the files the kit wrote that were never imported.
     func removeTemporaryFiles() {
-        for file in temporaryFiles { try? FileManager.default.removeItem(at: file) }
+        temporaryFiles.forEach(Self.removeWritten)
         temporaryFiles.removeAll()
+    }
+
+    /// Removes a file written for the plugin and the folder the application
+    /// made for it, one for each -writeDCMFile:, which it leaves to the plugin.
+    /// rmdir(2) removes no folder that has something else in it.
+    private static func removeWritten(_ file: URL) {
+        try? FileManager.default.removeItem(at: file)
+        let folder = file.deletingLastPathComponent()
+        guard folder.deletingLastPathComponent().lastPathComponent == "IsiX Plugin Files" else { return }
+        rmdir(folder.path)
     }
 }

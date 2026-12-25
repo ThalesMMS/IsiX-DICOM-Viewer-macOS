@@ -39,6 +39,7 @@
 
 import Cocoa
 import IsiXGeometry
+import IsiXImaging
 
 /// The former `NSInteger width = bounds.size.width`: truncated toward zero,
 /// without trapping where the conversion to NSInteger did not (NaN gives 0,
@@ -68,6 +69,8 @@ public final class O2ScreensPrefsView: NSControl {
     private let _records = NSMutableArray()
     /// Unretained in the former class; the record is held by _records.
     private weak var _activeRecord: _O2ScreensPrefsViewScreenRecord?
+
+    private var keeper: DatabaseWindowKeeper { PreferencesSource.process.processGraph.databaseWindowKeeper }
 
     public override init(frame: NSRect) {
         super.init(frame: frame)
@@ -132,26 +135,22 @@ public final class O2ScreensPrefsView: NSControl {
 
         NSGraphicsContext.current?.shouldAntialias = true
 
-        let viewerScreens = (UserDefaults.standard.screensUsedForViewers() ?? []) as NSArray
+        let roles = keeper.screens
+        let viewerScreens = roles.viewerScreens()
+        let database = roles.databaseScreen()
         let screens = NSScreen.screens
+        let records = _records.compactMap { $0 as? _O2ScreensPrefsViewScreenRecord }
+        let titles = Self.titles(of: records.compactMap(\.screen))
         for phase in 0..<2 {
-            for case let record as _O2ScreensPrefsViewScreenRecord in _records {
-                if phase == 0 && viewerScreens.contains(record.screen as Any) {
-                    continue
-                }
-                if phase == 1 && !viewerScreens.contains(record.screen as Any) {
+            for (record, title) in zip(records, titles) {
+                let isUsed = viewerScreens.contains { $0 === record.screen }
+                if isUsed != (phase == 1) {
                     continue
                 }
 
                 NSColor.black.setStroke()
 
-                if viewerScreens.count == 0 {
-                    if self.isEnabled {
-                        NSColor(deviceRed: 113.0/255, green: 142.0/255, blue: 170.5/255, alpha: 1).setFill()
-                    } else {
-                        NSColor(deviceWhite: 141.83/255, alpha: 1).setFill()
-                    }
-                } else if viewerScreens.contains(record.screen as Any) {
+                if isUsed {
                     if self.isEnabled {
                         NSColor(deviceRed: 99.0/255, green: 157.0/255, blue: 214.0/255, alpha: 1).setFill()
                     } else {
@@ -174,6 +173,9 @@ public final class O2ScreensPrefsView: NSControl {
                     path.fill(); path.stroke()
                 }
 
+                draw(title, isMain: record.screen === screens[0], isDatabase: record.screen === database, isUsedForViewers: isUsed,
+                     in: frame.insetBy(dx: 4, dy: 2))
+
                 if record === _activeRecord {
                     frame.origin.x += 1.5; frame.origin.y += 1.5; frame.size.width -= 3; frame.size.height -= 3
                     path = NSBezierPath(rect: frame)
@@ -186,6 +188,36 @@ public final class O2ScreensPrefsView: NSControl {
         NSGraphicsContext.current?.restoreGraphicsState()
     }
 
+    /// The title of each of the screens, no two the same.
+    static func titles(of screens: [NSScreen]) -> [String] {
+        ScreenTitles.titles(names: screens.map { $0.displayName() }, frames: screens.map(\.frame),
+                            untitled: NSLocalizedString("Untitled Display", comment: ""))
+    }
+
+    /// The name of a screen and what it is for, one a line, as many as fit.
+    private func draw(_ title: String, isMain: Bool, isDatabase: Bool, isUsedForViewers: Bool, in frame: NSRect) {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        let text = NSMutableAttributedString(string: title, attributes: [.font: NSFont.systemFont(ofSize: 10, weight: .semibold)])
+        var lines: [String] = []
+        if isDatabase { lines.append(NSLocalizedString("Database", comment: "")) }
+        if isUsedForViewers {
+            lines.append(NSLocalizedString("2D Viewers", comment: "Windows & Screens pane: header of the screens the 2D viewers use"))
+        }
+        if isMain {
+            lines.append(NSLocalizedString("Main screen", comment: "Windows & Screens pane: in the picture of the screens, the one with the menu bar"))
+        }
+        for line in lines {
+            text.append(NSAttributedString(string: "\n" + line, attributes: [.font: NSFont.systemFont(ofSize: 9)]))
+        }
+        text.addAttributes([.paragraphStyle: style, .foregroundColor: NSColor.black], range: NSRange(location: 0, length: text.length))
+        // The number that tells two screens of one name apart is at the end of the title.
+        let middle = NSMutableParagraphStyle()
+        middle.lineBreakMode = .byTruncatingMiddle
+        text.addAttribute(.paragraphStyle, value: middle, range: NSRange(location: 0, length: (title as NSString).length))
+        text.draw(with: frame, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+
     private func recordAtPoint(_ p: NSPoint) -> _O2ScreensPrefsViewScreenRecord? {
         var t: [_O2ScreensPrefsViewScreenRecord] = []
         for case let record as _O2ScreensPrefsViewScreenRecord in _records {
@@ -195,7 +227,7 @@ public final class O2ScreensPrefsView: NSControl {
         }
 
         for s in t {
-            if UserDefaults.standard.screenIsUsed(forViewers: s.screen) {
+            if keeper.screens.viewerScreens().contains(where: { $0 === s.screen }) {
                 return s
             }
         }
@@ -231,19 +263,23 @@ public final class O2ScreensPrefsView: NSControl {
         _activeRecord = record
         self.display()
 
-        let viewerScreens = (UserDefaults.standard.screensUsedForViewers() ?? []) as NSArray
+        let viewerScreens = keeper.screens.viewerScreens()
 
         let menu = NSMenu(title: "")
         var mi: NSMenuItem
 
-        var name = record.screen?.displayName()
-        if name == nil { name = NSLocalizedString("Untitled Display", comment: "") }
-        menu.addItem(withTitle: name!, action: nil, keyEquivalent: "")
+        let connected = _records.compactMap { ($0 as? _O2ScreensPrefsViewScreenRecord)?.screen }
+        for (screen, title) in zip(connected, Self.titles(of: connected)) where screen === record.screen {
+            menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
+        }
 
         menu.addItem(NSMenuItem.separator())
 
-        mi = menu.addItem(withTitle: NSLocalizedString("Use this screen for viewers", comment: ""), action: #selector(_toggleViewersOnScreen(_:)), keyEquivalent: "")
-        mi.state = viewerScreens.contains(record.screen as Any) ? .on : .off
+        let isUsed = viewerScreens.contains { $0 === record.screen }
+        // The viewers keep their last screen: its item says so and does nothing.
+        mi = menu.addItem(withTitle: NSLocalizedString("Use this screen for viewers", comment: ""),
+                          action: isUsed && viewerScreens.count == 1 ? nil : #selector(_toggleViewersOnScreen(_:)), keyEquivalent: "")
+        mi.state = isUsed ? .on : .off
         mi.representedObject = record
         mi.target = self
 
@@ -256,7 +292,7 @@ public final class O2ScreensPrefsView: NSControl {
             mi.target = self
         }
 
-        if !(viewerScreens.count == 1 && (viewerScreens.object(at: 0) as AnyObject) === screens[0]) {
+        if !(viewerScreens.count == 1 && viewerScreens[0] === screens.first) {
             mi = menu.addItem(withTitle: NSLocalizedString("Only use the current main screen for viewers", comment: ""), action: #selector(_useMainScreenForViewers(_:)), keyEquivalent: "")
             mi.target = self
         }
@@ -273,21 +309,19 @@ public final class O2ScreensPrefsView: NSControl {
 
     @objc(_toggleViewersOnScreen:)
     func _toggleViewersOnScreen(_ mi: NSMenuItem) {
-        let record = mi.representedObject as? _O2ScreensPrefsViewScreenRecord
-        let ud = UserDefaults.standard
-        ud.screen(record?.screen, setIsUsedForViewers: !ud.screenIsUsed(forViewers: record?.screen))
+        guard let screen = (mi.representedObject as? _O2ScreensPrefsViewScreenRecord)?.screen else { return }
+        let isUsed = keeper.screens.viewerScreens().contains { $0 === screen }
+        keeper.setViewers(!isUsed, on: screen.displayIdentity)
     }
 
     @objc(_useAllScreensForViewers:)
     func _useAllScreensForViewers(_ mi: NSMenuItem) {
-        UserDefaults.standard.set(NSArray(), forKey: O2NonViewerScreensDefaultsKey)
+        for screen in NSScreen.screens { keeper.setViewers(true, on: screen.displayIdentity) }
     }
 
     @objc(_useMainScreenForViewers:)
     func _useMainScreenForViewers(_ mi: NSMenuItem) {
-        let screens = NSScreen.screens
-        for screen in screens {
-            UserDefaults.standard.screen(screen, setIsUsedForViewers: screen === screens[0])
-        }
+        // The main one first: the viewers are never left without a screen.
+        for (index, screen) in NSScreen.screens.enumerated() { keeper.setViewers(index == 0, on: screen.displayIdentity) }
     }
 }

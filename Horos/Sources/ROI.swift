@@ -121,6 +121,15 @@ public class ROI: NSObject, NSCoding {
     final var _textureBuffer: UnsafeMutablePointer<UInt8>?
     /// The mask's outline, drawn around a selected brush; derived from the mask.
     final var textureBufferSelected: UnsafeMutablePointer<UInt8>?
+    /// The mask as it was last edited, once its image moved or changed its pixels (ROI+Brush).
+    @nonobjc final var brushReference: ROIBrushReference?
+    /// On a slice corrected for a gantry tilt, where the correction or the
+    /// reading of the ROI put it, and where that is in the pixels of the file.
+    @nonobjc final var tiltedPlace: (shown: ROIPixelPlace, file: ROIPixelPlace)?
+    /// A mark of the DICOM presentation state applied to the images, part of
+    /// the view: it is not saved with the ROIs of the user, and another state
+    /// takes its place (ViewerPresentationState). A copy the user makes is a ROI.
+    @nonobjc final var isPresentationAnnotation = false
     /// A marker that the layer's pixels in `mask.buffer` are current.
     @objc final var ctxArray: NSMutableArray? = NSMutableArray()
     @objc final var textArray: NSMutableArray? = NSMutableArray()
@@ -164,6 +173,11 @@ public class ROI: NSObject, NSCoding {
     @objc final var originAnchor = NSPoint.zero
 
     final unowned(unsafe) var _curView: DCMView?
+    /// The address of the view whose links (ROIViewLinks) list this ROI: the
+    /// one the setter of curView stored last, until that view is released.
+    final var linkedView: UnsafeRawPointer?
+    /// What the ROI was drawn on last, which its label measured.
+    @nonobjc final var drawnImage: ROIDrawnImage?
     final var _pix: DCMPix?
 
     final var rmean: Float = 0, rmax: Float = 0, rmin: Float = 0, rdev: Float = 0, rtotal: Float = 0, rskewness: Float = 0, rkurtosis: Float = 0
@@ -271,6 +285,13 @@ public class ROI: NSObject, NSCoding {
     /// Supplied for the current planar draw only. Measurements are derived
     /// from the live masks, never restored from an earlier label.
     final var structureMeasurements: ROIGroupMeasurements?
+    final var quantitativeResult: QuantitativeStatistics?
+    final var fusedQuantitativeResult: QuantitativeStatistics?
+    final var mskLink: MSKROILink?
+    /// What ties the ROI to its copies in the series propagated with its own,
+    /// or a copy to its ROI (ROISeriesPropagation). Archived; an undo or a redo
+    /// keeps it, and a copy the user makes is another ROI, without it.
+    @nonobjc final var seriesTie: ROISeriesTie?
 
     // MARK: Notifications
 
@@ -281,11 +302,15 @@ public class ROI: NSObject, NSCoding {
     /// been told.
     final func postChange(_ userInfo: [AnyHashable: Any]? = nil) {
         if ROI.changesQuietly { return }
+        var details = userInfo ?? [:]
+        if details[OsirixROIChangeUserInfoChangeKey] == nil {
+            details[OsirixROIChangeUserInfoChangeKey] = "modified"
+        }
         if Thread.isMainThread {
-            NotificationCenter.default.post(name: .OsirixROIChange, object: self, userInfo: userInfo)
+            NotificationCenter.default.post(name: .OsirixROIChange, object: self, userInfo: details)
         } else {
             // The block keeps the ROI and its user info, as the Objective-C block did.
-            nonisolated(unsafe) let roi = self, info = userInfo
+            nonisolated(unsafe) let roi = self, info = details
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: .OsirixROIChange, object: roi, userInfo: info)
             }
@@ -296,8 +321,12 @@ public class ROI: NSObject, NSCoding {
     /// deallocated is in none any more: off the main thread no view can be
     /// showing it, so only the main thread tells the observers.
     final func postOnMainThreadOnly(_ name: Notification.Name) {
+        // Only creation and decoding use this path for changes. Ordinary edits
+        // leave out the added detail, and removal keeps its own notification.
+        let details = name == .OsirixROIChange ? [OsirixROIChangeUserInfoChangeKey: "modified",
+                                                 OsirixROIChangeUserInfoModifiedKey: OsirixROIChangeUserInfoModifiedAddedValue] : nil
         if Thread.isMainThread {
-            NotificationCenter.default.post(name: name, object: self, userInfo: nil)
+            NotificationCenter.default.post(name: name, object: self, userInfo: details)
         }
     }
 
@@ -357,6 +386,10 @@ public class ROI: NSObject, NSCoding {
     }
 
     private static var releasesAnnounced: Bool { Thread.current.threadDictionary[announcedReleaseKey] != nil }
+
+    /// Measurement scratch objects and queued undo copies have never been
+    /// in a slice. An undo copy becomes visible when its state is restored.
+    final var isUnlistedCopy = false
 
     // MARK: Class settings
 
@@ -613,6 +646,14 @@ public class ROI: NSObject, NSCoding {
         _calciumThreshold = record.calciumThreshold
         _displayCalciumScoring = record.displayCalciumScoring
         _groupID = record.groupID
+        if let tied = ROISeriesLink.read(record.link as String?) {
+            seriesTie = ROISeriesTie(tied.link)
+            record.link = tied.originalLink as NSString?
+        }
+        if let membership = MSKROILink.read(record.link as String?) {
+            mskLink = membership.link
+            record.link = membership.originalLink as NSString?
+        }
         ratioLink = ROIRatioLink(archived: record.link as String?)
         persistentID = ROIPersistentIdentifier.identifier(archived: record.link as String?)
 
@@ -719,6 +760,12 @@ public class ROI: NSObject, NSCoding {
         if _type == .tPlain, let structureLink {
             record.link = structureLink.archived(identifier: persistentID) as NSString
         }
+        if let mskLink {
+            record.link = mskLink.archived(originalLink: record.link as String?) as NSString
+        }
+        if let link = seriesTie?.link {
+            record.link = link.archived(originalLink: record.link as String?) as NSString
+        }
         if _type == .tLayerROI {
             if layerImageJPEG == nil { generateEncodedLayerImage() }
             record.layerImage = layerImageJPEG
@@ -756,12 +803,58 @@ public class ROI: NSObject, NSCoding {
         return writer.perform(selector, with: self)?.takeUnretainedValue() as? Data
     }
 
+    /// The archive without what showing the ROI, or asking about it, writes in
+    /// it: the lines of its label, measured again at each drawing in the
+    /// language of the application, the spacing of the image it is drawn on,
+    /// the frame of a text ROI, made of its text and the font of the moment,
+    /// its persistent identifier and its tie to other series. Two states with the same content hold
+    /// the same edits, whatever the windows that showed them.
+    func editedContent() -> Data? {
+        let lines = (_textualBoxLine1, _textualBoxLine2, _textualBoxLine3, _textualBoxLine4, _textualBoxLine5)
+        let identifier = persistentID, tie = seriesTie, spacing = (_pixelSpacingX, _pixelSpacingY), rect = _rect
+        defer {
+            (_textualBoxLine1, _textualBoxLine2, _textualBoxLine3, _textualBoxLine4, _textualBoxLine5) = lines
+            (_pixelSpacingX, _pixelSpacingY) = spacing
+            _rect = rect
+            persistentID = identifier
+            seriesTie = tie
+        }
+        (_textualBoxLine1, _textualBoxLine2, _textualBoxLine3, _textualBoxLine4, _textualBoxLine5) = (nil, nil, nil, nil, nil)
+        (_pixelSpacingX, _pixelSpacingY) = (0, 0)
+        if _type == .tText { _rect.size = .zero }
+        persistentID = nil
+        seriesTie = nil
+        return data
+    }
+
     /// A copy of the ROI, as a new ROI: its own identifier and no group, its
     /// points and texture copied, asleep. Answers nil when its brush texture
     /// or layer image cannot be copied, as it always did: callers check.
     @objc(copyWithZone:)
     @discardableResult
     public dynamic func copyROI(with zone: NSZone?) -> ROI? {
+        duplicate(reduceBrush: true)
+    }
+
+    /// A snapshot must preserve the exact mutable brush extent and bytes.
+    /// Skip the bounds scan and potential second allocation of a normal
+    /// brush copy. Subclasses keep their own copy implementation. Unlike a
+    /// normal copy it is in the group of the ROI, which it stands for, hidden
+    /// when the ROI is, and still a mark of a presentation state when the ROI
+    /// is. It has the ROI's tie to its copies in other series.
+    final func undoCopy() -> ROI? {
+        let exact = Swift.type(of: self) == ROI.self && _type == .tPlain
+        let snapshot = exact ? duplicate(reduceBrush: false) : copy() as? ROI
+        snapshot?._groupID = _groupID
+        snapshot?._hidden = _hidden
+        snapshot?.isPresentationAnnotation = isPresentationAnnotation
+        // One tie for both: it is the same ROI, propagated before or after.
+        if seriesTie == nil { seriesTie = ROISeriesTie() }
+        snapshot?.seriesTie = seriesTie
+        return snapshot
+    }
+
+    private func duplicate(reduceBrush: Bool) -> ROI? {
         // A layer whose image cannot be decoded has no copy. The Objective-C
         // ROI found it out on a copy it then leaked; this one finds it out
         // before making the copy, which would otherwise be announced removed
@@ -825,6 +918,7 @@ public class ROI: NSObject, NSCoding {
         c._displayCalciumScoring = _displayCalciumScoring
         c._groupID = _groupID
         c.ratioLink = ratioLink
+        c.mskLink = mskLink
         c.structureLink = structureLink
         if c._type == .tLayerROI {
             c.layerImageJPEG = layerJPEG
@@ -855,7 +949,7 @@ public class ROI: NSObject, NSCoding {
         c.ctxArray = NSMutableArray(capacity: 10)
         c.textArray = NSMutableArray(capacity: 10)
         c.stanStringAttrib = ROI.labelAttributes(size: 12.0 + Double(c._thickness) * 2)
-        _ = c.reduceTextureIfPossible()
+        if reduceBrush { _ = c.reduceTextureIfPossible() }
         c._hasIsSpline = _hasIsSpline
         c._isSpline = _isSpline
         c._textNameOnly = _textNameOnly
@@ -875,7 +969,7 @@ public class ROI: NSObject, NSCoding {
         // The notification center may keep the ROI in an autorelease pool: it
         // is drained before the ROI is gone. Nothing is said of a ROI whose
         // removal was told as it left its list (releasingAnnounced).
-        if !ROI.releasesAnnounced {
+        if !isUnlistedCopy && !ROI.releasesAnnounced {
             autoreleasepool {
                 postOnMainThreadOnly(.OsirixRemoveROI)
             }
@@ -919,12 +1013,16 @@ public class ROI: NSObject, NSCoding {
     }
 
     final func resetStatistics() {
+        quantitativeResult = nil
+        fusedQuantitativeResult = nil
         rmean = -1; rmax = -1; rmin = -1; rdev = -1; rtotal = -1
         Brmean = -1; Brmax = -1; Brmin = -1; Brdev = -1; Brtotal = -1
     }
 
     /// The statistics are computed again when next shown.
     final func forgetStatistics() {
+        quantitativeResult = nil
+        fusedQuantitativeResult = nil
         rtotal = -1
         Brtotal = -1
     }
@@ -956,15 +1054,27 @@ public class ROI: NSObject, NSCoding {
     @objc public dynamic var hidden: Bool {
         get { _hidden }
         set {
+            let changed = _hidden != newValue
             _hidden = newValue
             view?.setNeedsDisplay(true)
+            guard changed, !ROI.changesQuietly else { return }
+            // A visibility observer may write back to this ROI. Allow changes
+            // to other ROIs without recursively announcing this one.
+            let key = "HorosROIVisibility-\(ObjectIdentifier(self))"
+            guard Thread.current.threadDictionary[key] == nil else { return }
+            ROI.marking(key) { postChange([OsirixROIChangeUserInfoChangeKey: OsirixROIChangeUserInfoHiddenValue]) }
         }
     }
 
-    /// A hidden ROI is locked.
+    /// A hidden ROI is locked. The mark a reconstructed plane draws of a point
+    /// of the series is as locked as that point is now: the lock changes without
+    /// a notice, and a mark deleted takes the point with it.
     @objc public dynamic var locked: Bool {
-        get { _hidden ? true : _locked }
-        set { _locked = newValue }
+        get {
+            let point = _parentROI ?? self
+            return _hidden || point._hidden || point._locked
+        }
+        set { (_parentROI ?? self)._locked = newValue }
     }
 
     /// A hidden ROI cannot be selected.
@@ -1053,21 +1163,32 @@ public class ROI: NSObject, NSCoding {
         @objc(setROIRect:) set { _rect = newValue }
     }
 
-    /// The image of the ROI. Without one, the view's current image is taken, with a warning.
+    /// The image of the ROI. Without one, the view's current image is answered,
+    /// and it is kept, with a warning, when the ROI is in the list of that
+    /// image: a ROI of another slice, measured before its slice is shown, would
+    /// be tied for good to the image on screen, and give its values.
     @objc public dynamic var pix: DCMPix! {
         get {
             if let pix = _pix { return pix }
-            NSLog("----- warning pix == [curView curDCM]")
-            _pix = view?.curDCM
-            return _pix
+            guard let view, let image = view.curDCM else { return nil }
+            if let list = view.curRoiList, list.indexOfObjectIdentical(to: self) != NSNotFound {
+                NSLog("----- warning pix == [curView curDCM]")
+                _pix = image
+            }
+            return image
         }
         set { _pix = newValue }
     }
 
-    /// The view of the ROI. Not retained.
+    /// The view of the ROI. Not retained: nil once that view is released.
+    /// Every frame sets it for each ROI it draws, mostly to the same view.
     @objc public final var curView: DCMView! {
         get { _curView }
-        set { _curView = newValue }
+        set {
+            let address = newValue.map { UnsafeRawPointer(Unmanaged.passUnretained($0).toOpaque()) }
+            if address != linkedView { linkedView = newValue.map { ROIViewLinks.add(self, to: $0) } }
+            _curView = newValue
+        }
     }
 
     @objc public dynamic var mousePosMeasure: Float {
@@ -1297,7 +1418,7 @@ public class ROI: NSObject, NSCoding {
                 NSLog("---- change ROI mode during modification?")
             }
             mode = m
-            postChange()
+            postChange([OsirixROIChangeUserInfoChangeKey: OsirixROIChangeUserInfoROIModeValue])
         }
     }
 
@@ -1399,9 +1520,11 @@ public class ROI: NSObject, NSCoding {
     public override var description: String {
         var mean: Float = 0, min: Float = 0, max: Float = 0, total: Float = 0, dev: Float = 0
         _pix?.computeROI(self, &mean, &total, &dev, &min, &max)
-        let median = self.median.isFinite ? String(format: "%.3f", self.median) : NSLocalizedString("N/A", comment: "")
-        let unit = PixelValueUnit.name(rescaleType: _pix?.rescaleType, suvConverted: _pix?.suvConverted == true)
-        return String(format: "%@\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%@\t%@", (_name ?? "(null)") as NSString, Double(mean), Double(min), Double(max),
+        // One point says nothing of the scale of the image, which decides then.
+        let decimals = _type == .t2DPoint ? _pix?.valueDecimals : MeasuredValueFormat.decimals(minimum: Double(min), maximum: Double(max))
+        let median = self.median.isFinite ? String(format: MeasuredValueFormat.format("%.3f", decimals: decimals), self.median) : NSLocalizedString("N/A", comment: "")
+        let unit = _pix?.valueUnit() ?? ""
+        return String(format: MeasuredValueFormat.format("%@\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%@\t%@", decimals: decimals), (_name ?? "(null)") as NSString, Double(mean), Double(min), Double(max),
                       Double(total), Double(dev), median as NSString, unit as NSString)
     }
 }

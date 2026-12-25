@@ -246,15 +246,8 @@ public final class DicomSeries: NSManagedObject {
                     //[params addObjectsFromArray: [NSArray arrayWithObjects: @"-i", [NSString stringWithFormat: @"%@=%@", [dict objectForKey: @"field"], [dict objectForKey: @"value"]], nil]];
                 }
 
-                let files = NSMutableArray(array: (dict?.object(forKey: "files") as? [Any]) ?? [])
-
-                XMLController.modifyDicom(tagAndValues as? [Any], dicomFiles: files as? [Any])
-
-                for loopItem in files {
-                    if let loopItem = loopItem as? NSString {
-                        try? FileManager.default.removeItem(atPath: loopItem.appending(".bak"))
-                    }
-                }
+                let files = dict?.object(forKey: "files") as? [Any] ?? []
+                XMLController.annotateDicom(tagAndValues as? [Any], dicomFiles: files)
             }) {
                 _N2LogExceptionImpl(e, true, "-[DicomSeries dcmodifyThread:]")
             }
@@ -279,8 +272,9 @@ public final class DicomSeries: NSManagedObject {
                 }
 
                 if dicomSeriesLength(self.primitiveValue(forKey: "comment") as? String) != 0 || dicomSeriesLength(c) != 0 {
-                    if dicomSeriesIsEqual(c, self.primitiveValue(forKey: "comment") as? String) == false {
-                        let dict = dicomSeriesDictionary([((self.pathsSet() as NSSet?)?.allObjects, "files"), ("(0020,4000)", "field"), (c, "value")])
+                    if dicomSeriesIsEqual(c, self.primitiveValue(forKey: "comment") as? String) == false,
+                       case let files = DicomImage.databaseFiles(of: Array(self.images ?? [])), !files.isEmpty {
+                        let dict = dicomSeriesDictionary([(files, "files"), ("(0020,4000)", "field"), (c, "value")])
 
                         let t = Thread(target: self, selector: #selector(DicomSeries.dcmodifyThread(_:)), object: dict)
                         t.name = NSLocalizedString("Updating DICOM files...", comment: "")
@@ -423,12 +417,6 @@ public final class DicomSeries: NSManagedObject {
                                         frame = image!.frameID.int32Value
                                     }
 
-                                    let recoveryPath = (DicomDatabase(for: self.managedObjectContext)?.baseDirPath as NSString?)?.appendingPathComponent("ThumbnailPath")
-                                    if let recoveryPath = recoveryPath {
-                                        try? FileManager.default.removeItem(atPath: recoveryPath)
-                                        try? (self.study?.objectID.uriRepresentation().absoluteString as NSString?)?.write(toFile: recoveryPath, atomically: true, encoding: String.Encoding.ascii.rawValue)
-                                    }
-
                                     var thumbnail: NSImage? = nil
                                     let seriesSOPClassUID = self.seriesSOPClassUID
 
@@ -450,7 +438,7 @@ public final class DicomSeries: NSManagedObject {
                                         // -> loadDICOMDCMFramework). Ask before CheckLoad and
                                         // persist a placeholder so the next database open
                                         // does not retry the crash.
-                                        let ivus = IVUSImportTriage.assessPath(image?.completePath() ?? "")
+                                        let ivus = IVUSTriageCache.assessment(ofPath: image?.completePath() ?? "")
                                         if ivus.appliesToFile && ivus.thumbnailCompatible == false {
                                             NSLog("---- thumbnail: %@ not loaded (%@)",
                                                   dicomSeriesArg((image?.completePath() as NSString?)?.lastPathComponent),
@@ -485,9 +473,6 @@ public final class DicomSeries: NSManagedObject {
                                         thumbnailData = thumbnail?.tiffRepresentation as NSData?
                                     }
 
-                                    if let recoveryPath = recoveryPath {
-                                        try? FileManager.default.removeItem(atPath: recoveryPath)
-                                    }
                                 }
                             }
 
@@ -780,7 +765,15 @@ public final class DicomSeries: NSManagedObject {
             }
         }
 
-        return sortDescriptors
+        // Images still alike follow one order, the same every time the series
+        // is read: the set they come from has none. Their time, then their
+        // frame, then the SOP Instance UID, numbers in it compared as numbers,
+        // then the file.
+        let sortTies = [NSSortDescriptor(key: "date", ascending: true), NSSortDescriptor(key: "frameID", ascending: true),
+                        NSSortDescriptor(key: "sopInstanceUID", ascending: true, selector: #selector(NSString.numericCompare(_:))),
+                        NSSortDescriptor(key: "path", ascending: true, selector: #selector(NSString.numericCompare(_:)))]
+
+        return sortDescriptors + sortTies
     }
 
     @objc(sortedImages)

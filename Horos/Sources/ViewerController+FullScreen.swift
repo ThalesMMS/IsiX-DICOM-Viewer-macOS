@@ -39,7 +39,6 @@
 
 import AppKit
 
-// The full screen of a 2D viewer, which ends when the application is left.
 // The selectors are those of the former Objective-C methods, a façade over
 // FullScreenSession.
 
@@ -48,8 +47,16 @@ public extension ViewerController {
     @objc(applicationDidResignActive:)
     func applicationDidResignActive(_ notification: Notification!) {
         ViewerController.clearFrontMost2DViewerCache()
+    }
 
-        if horos_FullScreenOn { fullScreenMenu(self) }
+    @objc(windowDidResignKey:)
+    func windowDidResignKey(_ notification: Notification) {
+        FullScreenImageWindow.keyChanged(notification, isKey: false, image: horos_FullScreenWindow)
+    }
+
+    @objc(windowDidBecomeKey:)
+    func windowDidBecomeKey(_ notification: Notification) {
+        FullScreenImageWindow.keyChanged(notification, isKey: true, image: horos_FullScreenWindow)
     }
 
     /// Enters or leaves the full screen.

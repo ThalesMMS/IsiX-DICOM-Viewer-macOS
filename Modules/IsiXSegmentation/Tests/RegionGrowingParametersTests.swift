@@ -45,9 +45,39 @@ import Testing
         #expect(RegionGrowingRules.mergesExistingROIs(name: typed, previewName: preview, preference: true))
     }
 
+    @Test func previewOwnershipIsIndependentOfName() {
+        let title = "Segmentation Preview"
+        let preview = RegionGrowingPreview<NSMutableString>()
+        let other = RegionGrowingPreview<NSMutableString>()
+        let manual = NSMutableString(string: title)
+        let first = NSMutableString(string: title)
+        let second = NSMutableString(string: title)
+        let permanent = NSMutableString(string: title)
+        preview.record(first)
+        preview.record(second)
+        other.record(permanent)
+        func removes(_ object: NSMutableString, locked: Bool = false) -> Bool {
+            preview.canDiscard(object, locked: locked, name: object as String, previewName: title)
+        }
+        #expect(!removes(manual))
+        #expect(!removes(permanent))
+        #expect(removes(first))
+        #expect(removes(second))
+        #expect(!removes(first, locked: true))
+        second.setString("Retained")
+        #expect(!removes(second))
+
+        #expect(RegionGrowingRules.growsDirectly(fromViewerClick: true, growingModeTag: 0, directlyGenerate: true))
+        #expect(!RegionGrowingRules.growsDirectly(fromViewerClick: false, growingModeTag: 0, directlyGenerate: true))
+        #expect(!RegionGrowingRules.growsDirectly(fromViewerClick: true, growingModeTag: 1, directlyGenerate: true))
+        #expect(!RegionGrowingRules.growsDirectly(fromViewerClick: true, growingModeTag: 0, directlyGenerate: false))
+    }
+
     @Test func slicesAndResolution() {
-        #expect(RegionGrowingRules.previewSlice(preview3D: true, currentImage: 4) == -1)
-        #expect(RegionGrowingRules.previewSlice(preview3D: false, currentImage: 4) == 4)
+        #expect(RegionGrowingRules.previewSlice(preview3D: true, volumic: true, currentImage: 4) == -1)
+        #expect(RegionGrowingRules.previewSlice(preview3D: false, volumic: true, currentImage: 4) == 4)
+        // Images that are no volume have no 3D preview, though the preference is on.
+        #expect(RegionGrowingRules.previewSlice(preview3D: true, volumic: false, currentImage: 4) == 4)
         #expect(RegionGrowingRules.computeSlice(growingModeTag: 1, currentImage: 4) == -1)
         #expect(RegionGrowingRules.computeSlice(growingModeTag: 0, currentImage: 4) == 4)
         #expect(RegionGrowingRules.roiResolution(sliderMaxValue: 10, sliderValue: 10) == 1)

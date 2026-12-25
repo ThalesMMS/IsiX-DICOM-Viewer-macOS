@@ -23,10 +23,10 @@ public final class ExportArchive: NSObject {
     @objc(initWithDestinationPath:error:)
     public init(destinationPath: String) throws {
         let destination = URL(fileURLWithPath: destinationPath).standardizedFileURL
-        let staging = destination.deletingLastPathComponent()
-            .appendingPathComponent(".horos-zip-" + UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
+        // A save panel grants the selected file, not its parent directory.
+        // Ask for private scratch space on the same volume for atomic publication.
+        let staging = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                                  appropriateFor: destination, create: true)
         self.destination = destination
         self.stagingDirectory = staging
         self.archivePath = staging.appendingPathComponent("archive.zip").path

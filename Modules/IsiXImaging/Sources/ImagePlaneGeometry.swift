@@ -59,6 +59,7 @@ public struct ImagePlaneGeometry: Equatable, Sendable {
     public var pixelRatio = 0.0
     public var estimatedRadiographicMagnificationFactor = 0.0
     public var pixelSpacingFromUltrasoundRegions = false
+    public var scaleSource = ImageScaleSource.unknown
     public var sliceThickness = 0.0
     public var spacingBetweenSlices = 0.0
     public var sliceLocation = 0.0
@@ -108,14 +109,23 @@ public struct ImagePlaneGeometry: Equatable, Sendable {
                 Float(originZ))
     }
 
+    /// The patient axis (0 x, 1 y, 2 z) a plane's normal points along most, nil
+    /// for a normal without a direction. A plane halfway between axes, as one
+    /// tilted by exactly 45°, takes the last of them, so that every slice of
+    /// its series is placed along the same axis. The cosines of a file often
+    /// have six decimals: components that differ only in the last one are equal.
+    public static func dominantAxis(ofNormal x: Double, _ y: Double, _ z: Double) -> Int? {
+        let components = [abs(x), abs(y), abs(z)]
+        guard components.allSatisfy(\.isFinite), let largest = components.max(), largest > 0 else { return nil }
+        return components.lastIndex { $0 >= largest * (1 - 1e-5) }
+    }
+
     /// The slice location is the coordinate of the image's centre along the
-    /// axis the normal points to most; with no dominant axis it is left as it was.
+    /// axis the normal points to most; without a normal it is left as it was.
     public mutating func computeSliceLocation(width: Int, height: Int) {
+        guard let axis = Self.dominantAxis(ofNormal: orientation[6], orientation[7], orientation[8]) else { return }
         let center = singlePrecisionPatientPoint(x: Float(width / 2), y: Float(height / 2), pixelCenter: true)
-        let o = orientation
-        if abs(o[6]) > abs(o[7]) && abs(o[6]) > abs(o[8]) { sliceLocation = Double(center.0) }
-        if abs(o[7]) > abs(o[6]) && abs(o[7]) > abs(o[8]) { sliceLocation = Double(center.1) }
-        if abs(o[8]) > abs(o[6]) && abs(o[8]) > abs(o[7]) { sliceLocation = Double(center.2) }
+        sliceLocation = Double([center.0, center.1, center.2][axis])
     }
 
     /// Takes six direction cosines, scales each vector to unit length and
@@ -143,10 +153,9 @@ public struct ImagePlaneGeometry: Equatable, Sendable {
         (b * b).addingProduct(a, a).addingProduct(c, c)
     }
 
-    /// The spacing a loaded image keeps: an absurd aspect is replaced by square
-    /// pixels, a negative spacing loses its sign, a radiograph's spacing is
-    /// brought back to the patient by its magnification, and the aspect ratio
-    /// follows.
+    /// Replaces an absurd aspect with square pixels, normalizes the signs
+    /// and applies any pending magnification correction before computing
+    /// the aspect ratio. The reader clears the factor for calibrated spacing.
     public mutating func settlePixelSpacing() {
         if pixelSpacingY != 0 {
             let aspect = abs(pixelSpacingX) / abs(pixelSpacingY)
@@ -186,8 +195,8 @@ public final class ImagePlaneGeometryFunctions: NSObject {
         for i in 0..<9 { orientation[i] = normalized[i] }
     }
 
-    /// The slice location of an image with this geometry; `current` when no
-    /// axis dominates the normal (`ImagePlaneGeometry.computeSliceLocation`).
+    /// The slice location of an image with this geometry; `current` when it
+    /// has no normal (`ImagePlaneGeometry.computeSliceLocation`).
     @objc(sliceLocationWithOrientation:originX:originY:originZ:spacingX:spacingY:width:height:current:)
     public static func sliceLocation(orientation: UnsafePointer<Double>, originX: Double, originY: Double, originZ: Double,
                                      spacingX: Double, spacingY: Double, width: Int, height: Int, current: Double) -> Double {

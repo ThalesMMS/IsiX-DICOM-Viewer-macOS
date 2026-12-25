@@ -47,9 +47,12 @@
 #include <dcmtk/ofstd/ofstd.h>
 #include "HorosDicomDirIcons.h"
 #include <sys/stat.h>
+#include <unistd.h>
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <set>
+#include <string>
 #include <vector>
 
 @interface IsiXDCMTKDirectoryIcon ()
@@ -156,6 +159,97 @@ void Collect(DcmDirectoryRecord *record, std::vector<RecordElements> &context,
     context.pop_back();
 }
 
+// Splits the files so that no list has two people with one Patient ID. DCMTK
+// finds the PATIENT record of a file by that ID alone, and would put the
+// studies of the second under the name and birth date of the first; its own mode
+// for this invents an ID, and then finds the record by the name alone. Each list
+// is written as a directory of its own, whose records are true to their files.
+// A file with no Patient ID goes in the first, where DCMTK goes by its name.
+NSArray<NSArray<NSString *> *> *FilesByDirectory(NSArray<NSString *> *relativePaths, const char *root)
+{
+    NSMutableArray<NSMutableArray<NSString *> *> *directories = [NSMutableArray arrayWithObject:[NSMutableArray array]];
+    std::map<OFString, std::vector<OFString>> namesOfID;
+    for (NSString *relative in relativePaths) {
+        size_t index = 0;
+        DcmFileFormat file;
+        OFString patientID, name;
+        const OFString path = OFString(root) + "/" + relative.UTF8String;
+        // A file that cannot be read is for DCMTK to refuse when it is added.
+        if (file.loadFileUntilTag(path.c_str(), EXS_Unknown, EGL_noChange, DCM_MaxReadLength, ERM_autoDetect,
+                                  DCM_PatientBirthDate).good() &&
+            file.getDataset()->findAndGetOFStringArray(DCM_PatientID, patientID).good() && !patientID.empty()) {
+            file.getDataset()->findAndGetOFStringArray(DCM_PatientName, name);
+            std::vector<OFString> &names = namesOfID[patientID];
+            index = std::find(names.begin(), names.end(), name) - names.begin();
+            if (index == names.size()) names.push_back(name);
+        }
+        while (directories.count <= index) [directories addObject:[NSMutableArray array]];
+        [directories[index] addObject:relative];
+    }
+    return directories;
+}
+
+// Where the directories after the first are written until their records are in
+// it: beside it, and deleted however the writing ends.
+struct PartialDirectories {
+    std::vector<std::string> paths;
+    const char *add(const char *archive)
+    {
+        paths.push_back(std::string(archive) + "." + std::to_string(paths.size() + 2));
+        return paths.back().c_str();
+    }
+    ~PartialDirectories()
+    {
+        for (const std::string &path : paths) unlink(path.c_str());
+    }
+};
+
+// The files DCMTK did not take, each with its reason, and the error of the last.
+struct Refusals {
+    NSMutableDictionary<NSString *, NSString *> *reasons = [NSMutableDictionary dictionary];
+    NSError *last = nil;
+};
+
+// Writes at `archive` a DICOMDIR of the files at `relativePaths` under `root`,
+// without those DCMTK refuses. Writes nothing when it refuses them all.
+NSError *WriteDirectory(const char *archive, const char *root, NSArray<NSString *> *relativePaths, Refusals &refusals,
+                        BOOL &written)
+{
+    written = NO;
+    DicomDirInterface ddir;
+    ddir.disableConsistencyCheck(); // -W
+    ddir.disableTransferSyntaxCheck(); // -Nxc
+    ddir.enableInventMode(OFTrue); // +I
+    ddir.enableRetiredSOPClassSupport(OFTrue);
+    // One icon per series is added afterwards through public directory records.
+    ddir.setIconSize(128);
+    DicomDirImageImplementation imagePlugin;
+    ddir.addImageSupport(&imagePlugin);
+
+    OFCondition result = ddir.createNewDicomDir(DicomDirInterface::AP_USBandFlashJPEG, archive, DEFAULT_FILESETID); // -Pfl
+    if (result.bad())
+        return IsiXDCMTKErrorFromCondition(result, [NSString stringWithFormat:@"Couldn't create new DICOMDIR file: %s",
+                                                    result.text()]);
+    ddir.setFilesetDescriptor(NULL, DEFAULT_DESCRIPTOR_CHARSET);
+    NSUInteger refused = 0;
+    for (NSString *relative in relativePaths) {
+        const char *name = relative.UTF8String;
+        result = ddir.addDicomFile(name, root);
+        if (result.good()) continue;
+        refused++;
+        refusals.reasons[relative] = @(result.text());
+        refusals.last = IsiXDCMTKErrorFromCondition(result, [NSString stringWithFormat:@"Couldn't add %s to DICOMDIR: %s",
+                                                             name, result.text()]);
+    }
+    if (refused && refused == relativePaths.count) return nil;
+    result = ddir.writeDicomDir(EET_ExplicitLength, EGL_withoutGL);
+    if (result.bad())
+        return IsiXDCMTKErrorFromCondition(result, [NSString stringWithFormat:@"Couldn't write DICOMDIR file: %s",
+                                                    result.text()]);
+    written = YES;
+    return nil;
+}
+
 } // namespace
 
 @implementation IsiXDCMTKDicomDir
@@ -213,46 +307,31 @@ void Collect(DcmDirectoryRecord *record, std::vector<RecordElements> &context,
     return listed ? paths : nil;
 }
 
-+ (BOOL)writeDicomDirAtPath:(NSString *)path folder:(NSString *)folder
-              relativePaths:(NSArray<NSString *> *)relativePaths error:(NSError **)error
++ (NSDictionary<NSString *, NSString *> *)writeDicomDirAtPath:(NSString *)path folder:(NSString *)folder
+                                                relativePaths:(NSArray<NSString *> *)relativePaths error:(NSError **)error
 {
-    return IsiXDCMTKGuard(error, "DicomDirInterface", [&]() -> NSError * {
+    Refusals refusals;
+    BOOL done = IsiXDCMTKGuard(error, "DicomDirInterface", [&]() -> NSError * {
         const char *archive = IsiXDCMTKFileSystemPath(path);
         const char *root = IsiXDCMTKFileSystemPath(folder);
         if (!archive || !root) return IsiXDCMTKFailure(@"The DICOMDIR has no usable path");
-        DicomDirInterface ddir;
-        ddir.disableConsistencyCheck(); // -W
-        ddir.disableTransferSyntaxCheck(); // -Nxc
-        ddir.enableInventMode(OFTrue); // +I
-        // One icon per series is added below through public directory records.
-        ddir.setIconSize(128);
-        DicomDirImageImplementation imagePlugin;
-        ddir.addImageSupport(&imagePlugin);
-
-        OFCondition result = ddir.createNewDicomDir(DicomDirInterface::AP_USBandFlashJPEG, archive, DEFAULT_FILESETID); // -Pfl
-        if (result.bad())
-            return IsiXDCMTKErrorFromCondition(result, [NSString stringWithFormat:@"Couldn't create new DICOMDIR file: %s",
-                                                        result.text()]);
-        ddir.setFilesetDescriptor(NULL, DEFAULT_DESCRIPTOR_CHARSET);
-        for (NSString *relative in relativePaths) {
-            const char *name = relative.UTF8String;
-            result = ddir.addDicomFile(name, root);
-            if (result.bad())
-                return IsiXDCMTKErrorFromCondition(result, [NSString stringWithFormat:@"Couldn't add %s to DICOMDIR: %s",
-                                                            name, result.text()]);
+        PartialDirectories others;
+        BOOL first = YES, written = NO;
+        for (NSArray<NSString *> *files in FilesByDirectory(relativePaths, root)) {
+            NSError *failure = WriteDirectory(first ? archive : others.add(archive), root, files, refusals, written);
+            if (failure) return failure;
+            if (written) first = NO;
         }
-        result = ddir.writeDicomDir(EET_ExplicitLength, EGL_withoutGL);
-        if (result.bad())
-            return IsiXDCMTKErrorFromCondition(result, [NSString stringWithFormat:@"Couldn't write DICOMDIR file: %s",
-                                                        result.text()]);
+        if (first) return refusals.last;
         HorosDicomDirIcons icons;
-        result = icons.addSeriesIcons(archive, root);
+        OFCondition result = icons.addSeriesIcons(archive, root, others.paths);
         if (result.bad())
             return IsiXDCMTKErrorFromCondition(result, [NSString stringWithFormat:@"Could not write DICOMDIR series icons: %s",
                                                         result.text()]);
         chmod(archive, 0755);
         return nil;
     });
+    return done ? refusals.reasons : nil;
 }
 
 @end

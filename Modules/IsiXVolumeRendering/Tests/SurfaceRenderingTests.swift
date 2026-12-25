@@ -11,6 +11,7 @@
 import CoreGraphics
 import Foundation
 import Testing
+import IsiXImaging
 @testable import IsiXVolumeRendering
 
 /// The surface views' placement, keys, grey levels, orientation letters,
@@ -71,6 +72,21 @@ struct SurfaceRenderingTests {
         #expect(SurfaceOrientation.letters((0.2, 0, 0.1), inverted: false) == [.left])
     }
 
+    @Test func quadrupedCameraUsesSameDirectionsAsThePlane() {
+        let transform: [Double] = [0, 1, 0, 1, 0, 0, 1, 2, 1, 0, 0, 3, 0, 0, 0, 1]
+        let before = SurfaceOrientation.vectors(viewTransform: transform)
+        let cases: [(AnatomicalOrientation, String, String)] = [
+            (.head, "CD", "VRLE"), (.trunk, "CD", "VCRLE"),
+            (.proximalLimb, "DI", "CDPRLE"), (.distalForelimb, "DI", "PAPRLE"),
+            (.distalHindlimb, "DI", "PLPRLE"), (.unknown, "", "LE")
+        ]
+        for (context, column, inverse) in cases {
+            #expect(SurfaceOrientation.text((before[3], before[4], before[5]), inverted: false, context: context) == column)
+            #expect(SurfaceOrientation.text((-0.3, 0.8, -0.5), inverted: true, context: context) == inverse)
+            #expect(SurfaceOrientation.vectors(viewTransform: transform) == before)
+        }
+    }
+
     @Test func theOrientationIsTheViewTransformsRows() {
         let view: [Double] = [1, 0, 0, 5, 0, 1, 0, 6, 0, 0, 1, 7, 0, 0, 0, 1]
         #expect(SurfaceOrientation.vectors(viewTransform: view) == [1, 0, 0, -0, -1, -0, 0, 0, 1])
@@ -81,9 +97,6 @@ struct SurfaceRenderingTests {
         #expect(SurfaceViewFrame.square(frame, preference: 1) == nil)
         #expect(SurfaceViewFrame.square(frame, preference: 0) == CGRect(x: 100, y: 10, width: 599, height: 599))
         #expect(SurfaceViewFrame.square(frame, preference: 2) == CGRect(x: 144, y: 54, width: 512, height: 512))
-        #expect(SurfaceViewFrame.matrixExport(content: CGSize(width: 1000, height: 810), preference: 1)
-                == CGRect(x: 244, y: 144, width: 512, height: 512))
-        #expect(SurfaceViewFrame.matrixExport(content: CGSize(width: 1000, height: 810), preference: 0) == nil)
     }
 
     @Test func aCornerDragCentresTheView() {

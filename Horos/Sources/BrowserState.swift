@@ -86,7 +86,9 @@ final class BrowserAlbumState: NSObject, @unchecked Sendable {
 /// Deleting files: those removed from the database, waiting to be deleted
 /// from the disk.
 final class BrowserTransferState: NSObject, @unchecked Sendable {
-    let deleteQueue = DatabaseDeleteQueue()
+    let deleteQueue = DatabaseDeleteQueue(filesBeingSent: {
+        PreferencesSource.process.processGraph.dicomSendQueue.unfinishedSends.reduce(into: Set<String>()) { $0.formUnion($1.files) }
+    })
 }
 
 /// Opening viewers: why the last study asked for did not open; cleared when

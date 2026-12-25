@@ -22,9 +22,27 @@ final class AutoQueryAnswerNodes: @unchecked Sendable {
     private let lock = NSLock()
     private var nodes: [Int: DCMTKQueryNode] = [:]
     private var next = 0
+    /// Where this run sends what it chose, nil for this computer; no value
+    /// until it is asked for.
+    private var destination: DICOMNode??
 
     func forgetAll() {
-        lock.withLock { nodes.removeAll() }
+        lock.withLock {
+            nodes.removeAll()
+            destination = nil
+        }
+    }
+
+    /// Where this run sends what it chose: where the window's `menu` said when
+    /// it was first asked, though the menu changes before the retrieve starts.
+    /// A study claimed for one place and retrieved to another stayed in
+    /// transfer to the first.
+    func destination(ofMenu menu: DICOMNode?) -> DICOMNode? {
+        lock.withLock {
+            if case .some(let chosen) = destination { return chosen }
+            destination = .some(menu)
+            return menu
+        }
     }
 
     /// The node as a value the scheduler can decide on.
@@ -34,7 +52,7 @@ final class AutoQueryAnswerNodes: @unchecked Sendable {
             nodes[next] = node
             return next
         }
-        return AutoQueryStudy(handle: handle, studyInstanceUID: node.uid() ?? "", patientID: node.patientID(),
+        return AutoQueryStudy(handle: handle, studyInstanceUID: node.uid() ?? "", patientID: node.patientID(), patient: node.patientOfCopies,
                               accessionNumber: node.accessionNumber(), modality: node.modality(),
                               studyDescription: node.theDescription(),
                               numberOfImages: node.numberImages().map { Int($0.int32Value) },
@@ -49,7 +67,10 @@ final class AutoQueryAnswerNodes: @unchecked Sendable {
 /// Answers of a query, handed from the thread that ran it to the window.
 /// They are the nodes of `AutoQueryAnswerNodes`, shared the same way.
 struct QueryAnswers: @unchecked Sendable {
+    /// The studies of every node, merged and sorted.
     let items: [Any]
+    /// The same by node, with whether it answered.
+    var replies: [QueryNodeAnswers<AnyObject>.Reply] = []
 }
 
 /// The C-FIND of an instance of the automatic query, and of a patient, over
@@ -71,22 +92,27 @@ final class QueryWindowAutoQueryRunner: AutoQueryRunning {
         let controller = self.controller
         guard let prepared = await controller.prepareAutoQueryRun(of: instance) else { return [] }
 
-        let found = await ActivityThread.run(name: prepared.activityName) {
-            QueryAnswers(items: controller.queryAnswers(false, run: prepared.run, showing: !prepared.autoQuery))
+        let found = await ActivityThread.run(name: prepared.activityName, keepsAwake: false) {
+            controller.queryAnswers(false, run: prepared.run, showing: !prepared.autoQuery)
         }
         try Task.checkCancellation()
 
         guard prepared.autoQuery else { return [] }
-        await controller.keepAutoQueryAnswers(found, of: instance.id)
+        await controller.keepAutoQueryAnswers(found, to: prepared.run.filters, of: instance.id)
         answers.forgetAll()
+        // Only what this cycle found: what the window still lists of a node
+        // that did not answer is not decided on again.
         return found.items.compactMap { $0 as? DCMTKQueryNode }.map(answers.study(of:))
     }
 
-    func studies(ofPatientID patientID: String) async -> [AutoQueryStudy] {
-        // The nodes as the window lists them now, read on the main thread.
-        let sources = await controller.currentWindowState().sourcesForPatientQuery()
+    func studies(ofPatientID patientID: String, for instance: AutoQueryInstance) async -> [AutoQueryStudy] {
+        // The nodes saved in the instance, as its own query asks them: those
+        // checked in the window are of the instance shown, which was saved
+        // with them before it ran. Their entries are read on the main thread.
+        let nodes = QueryWindowFilters(propertyList: instance.propertyList).nodeReferences
+        let servers = await controller.currentWindowState().servers(for: nodes)
         let found = await ActivityThread.run(name: NSLocalizedString("Retrieving images...", comment: "")) {
-            QueryAnswers(items: QueryController.queryPatientID(patientID, sources: sources))
+            QueryAnswers(items: QueryController.queryPatientID(patientID, servers: servers))
         }
         return found.items.compactMap { $0 as? DCMTKQueryNode }.map(answers.study(of:))
     }
@@ -136,24 +162,26 @@ final class QueryWindowAutoRetrieveStarter: AutoRetrieveStarting {
         guard inventory.matchesReportedCount(reported) else { return nil }
         _ = node.refreshRetrieveInventory()
         return AutoQueryRetrieveInventory(expected: inventory.expectedCount, imported: inventory.importedCount,
-                                          isSatisfied: inventory.isSatisfied)
+                                          isSatisfied: node.leavesNothingToAsk(inventory))
     }
 
-    /// In transfer by -stringIDForStudy:, shared with the retrieves of the
-    /// window: a study is not asked for again while its number stays the same.
+    /// In transfer by -stringIDForStudy: and where it goes, shared with the
+    /// retrieves of the window: a study is not asked for again while its
+    /// number stays the same.
     func claimTransfer(of study: AutoQueryStudy, expectedFiles: Int) async -> Bool {
         guard let node = answers.node(of: study) else { return false }
-        let key = QueryController.stringID(forStudy: node)
+        let transfer = QueryController.transfer(of: node, to: answers.destination(ofMenu: controller.windowState.sendToNode))
         let files = Int32(truncatingIfNeeded: expectedFiles)
         return RetrieveInTransfer.withLock { inTransfer in
-            guard (inTransfer[key] ?? 0) != files else { return false }
-            inTransfer[key] = files
+            guard (inTransfer[transfer] ?? 0) != files else { return false }
+            inTransfer[transfer] = files
             return true
         }
     }
 
     func startRetrieve(of studies: [AutoQueryStudy], for instance: AutoQueryInstance) async {
-        let items = studies.compactMap(answers.node(of:))
+        let destination = answers.destination(ofMenu: controller.windowState.sendToNode)
+        let items = studies.compactMap(answers.node(of:)).map { $0.nodeToAsk(for: QueryController.transfer(of: $0, to: destination)) }
         guard !items.isEmpty else { return }
         for item in items {
             item.setShowErrorMessage(false)
@@ -171,7 +199,7 @@ final class QueryWindowAutoRetrieveStarter: AutoRetrieveStarting {
                     thread.status = status
                     if several { thread.progress = 0 }
                 }) {
-                    controller.performRetrieve(retrieving.items)
+                    controller.performRetrieve(retrieving.items, to: destination)
                 }
             }
         }

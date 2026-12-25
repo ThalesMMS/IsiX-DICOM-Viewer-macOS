@@ -71,8 +71,7 @@ extension BrowserController {
     /// Asks the nodes for the search field's string when it is long enough,
     /// or else for the time interval; the last question asked wins.
     func askDistantNodesForSearch() {
-        if StudySearchRules.queriesDistantNodes(searchLength: (horos_searchString as NSString?)?.length ?? 0,
-                                                searchType: Int(horos_searchType)) {
+        if StudySearchRules.queriesDistantNodes(searchText: horos_searchString, searchType: Int(horos_searchType)) {
             searchDistantNodes(forSearch: horos_searchString, type: horos_searchType,
                                selectedAlbumIndex: Int32(truncatingIfNeeded: horos_albumTable?.selectedRow ?? 0))
         } else if horos_timeIntervalStart != nil || horos_timeIntervalEnd != nil {
@@ -88,16 +87,23 @@ extension BrowserController {
         }
     }
 
-    /// An item of the search field's menu: what the field searches.
+    /// An item of the search field's menu: what the field searches, from now on and at the next launch.
     @objc(setSearchType:)
     func setSearchType(_ sender: Any!) {
         let item = sender as? NSMenuItem
+        let tag = item?.tag ?? 0
+        applySearchType(tag, item: item)
+        PreferencesSource.process.preferences.set(tag, forKey: "searchType")
+    }
+
+    /// The field searched from now on, which the menu and the label show; the
+    /// preference stays the user's, for a request from outside.
+    func applySearchType(_ tag: Int, item: NSMenuItem?) {
         applySearchFieldTextColour()
 
         for menuItem in item?.menu?.items ?? [] {
             menuItem.state = .off
         }
-        let tag = item?.tag ?? 0
         (horos_searchField?.cell as? NSSearchFieldCell)?.placeholderString = item?.menu?.item(withTag: tag)?.title
         item?.menu?.item(withTag: tag)?.state = .on
         horos_toolbarSearchItem?.label = String(format: NSLocalizedString("Search by %@", comment: ""), item?.title ?? "(null)")
@@ -110,8 +116,6 @@ extension BrowserController {
         }
 
         askDistantNodesForSearch()
-
-        PreferencesSource.process.preferences.set(tag, forKey: "searchType")
     }
 
     /// The time interval of `timeIntervalType`, from now; then the nodes are
@@ -140,8 +144,7 @@ extension BrowserController {
                                                    askedEnd: self.distantTimeIntervalEnd) {
                 askDistantNodesForTimeInterval()
             }
-        } else if StudySearchRules.queriesDistantNodes(searchLength: (horos_searchString as NSString?)?.length ?? 0,
-                                                       searchType: Int(horos_searchType)) {
+        } else if StudySearchRules.queriesDistantNodes(searchText: horos_searchString, searchType: Int(horos_searchType)) {
             self.searchString = horos_searchString
         }
     }

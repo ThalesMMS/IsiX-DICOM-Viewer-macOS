@@ -40,6 +40,8 @@ if listing is not None and 'func databaseList(onlySelected: Bool) -> String {' n
 RULES='Modules/IsiXDatabase/Sources/StudyListRowRules.swift'
 # The rules read the former titles of the columns from this file of the same module.
 TITLES='Modules/IsiXDatabase/Sources/StudyListColumnTitles.swift'
+# The identity of the rows reads the birth date with this one.
+BIRTH_DATE=str(root/'Modules/IsiXDatabase/Sources/StoredBirthDate.swift')
 SWITCH='        switch ( [[NSUserDefaults standardUserDefaults] integerForKey: @"yearOldDatabaseDisplay"])'
 if SWITCH in s:
  a=s.index(SWITCH);b=s.index('\n    if( [[tableColumn identifier] isEqualToString:@"noSeries"])',a);display=s[a:b].rsplit('    }',1)[0]
@@ -104,7 +106,7 @@ col.headerCell.stringValue = "Age"
 outline.addTableColumn(col)
 let browser = Browser()
 browser.horos_databaseOutline = outline
-let cases = [["36 y","30 y","36/30 y"],["6 d","2 d","6 d/2 d"],["5 m","2 m","5 m/2 m"],["1 y 3 m","7 m","1 y 3 m/7 m"],["","",""],["20 y","20 y","20 y"]]
+let cases = [["36 y","30 y","36/30 y"],["6 d","2 d","6 d/2 d"],["5 m","2 m","5 m/2 m"],["1 y 3 m","7 m","1 y 3 m/7 m"],["","",""],["","2 m","2 m"],["5 y","","5 y"],["20 y","20 y","20 y"]]
 for values in cases {
  for mode in 0..<3 {
   UserDefaults.standard.set(mode, forKey: "yearOldDatabaseDisplay")
@@ -131,7 +133,7 @@ print("PASS: actual export matches actual age display for all three preferences,
   include=['-I',str(p),'-I',str(root/'Horos/Sources')]
   subprocess.run(['xcrun','clang','-c','-fsanitize=address',*include,str(p/'Harness.m'),'-o',str(p/'Harness.o')],check=True)
   subprocess.run(['xcrun','clang','-c','-fobjc-arc','-fsanitize=address',*include,str(root/'Horos/Sources/HorosObjCException.m'),'-o',str(p/'HorosObjCException.o')],check=True)
-  subprocess.run(['xcrun','swiftc','-sanitize=address',*include,'-import-objc-header',str(p/'Harness.h'),str(p/'Export.swift'),str(p/'main.swift'),str(p/'Rules.swift'),str(p/'Titles.swift'),str(p/'List.swift'),str(p/'Harness.o'),str(p/'HorosObjCException.o'),'-o',str(p/'test')],check=True)
+  subprocess.run(['xcrun','swiftc','-sanitize=address',*include,'-import-objc-header',str(p/'Harness.h'),str(p/'Export.swift'),str(p/'main.swift'),str(p/'Rules.swift'),str(p/'Titles.swift'),BIRTH_DATE,str(p/'List.swift'),str(p/'Harness.o'),str(p/'HorosObjCException.o'),'-o',str(p/'test')],check=True)
   subprocess.run([str(p/'test')],check=True)
  sys.exit(0)
 
@@ -178,7 +180,7 @@ col.headerCell.stringValue = "Age"
 outline.addTableColumn(col)
 let browser = Browser()
 browser.horos_databaseOutline = outline
-let cases = [["36 y","30 y","36/30 y"],["6 d","2 d","6 d/2 d"],["5 m","2 m","5 m/2 m"],["1 y 3 m","7 m","1 y 3 m/7 m"],["","",""],["20 y","20 y","20 y"]]
+let cases = [["36 y","30 y","36/30 y"],["6 d","2 d","6 d/2 d"],["5 m","2 m","5 m/2 m"],["1 y 3 m","7 m","1 y 3 m/7 m"],["","",""],["","2 m","2 m"],["5 y","","5 y"],["20 y","20 y","20 y"]]
 for values in cases {
  for mode in 0..<3 {
   UserDefaults.standard.set(mode, forKey: "yearOldDatabaseDisplay")
@@ -203,7 +205,7 @@ print("PASS: actual export matches actual age display for all three preferences,
   rules_files=[]
   if not display:
    (p/'Rules.swift').write_text(rules);(p/'Titles.swift').write_text(read(TITLES))
-   rules_files=[str(p/'Rules.swift'),str(p/'Titles.swift')]
+   rules_files=[str(p/'Rules.swift'),str(p/'Titles.swift'),BIRTH_DATE]
   include=['-I',str(p),'-I',str(root/'Horos/Sources')]
   subprocess.run(['xcrun','clang','-c','-fsanitize=address',*include,str(p/'Harness.m'),'-o',str(p/'Harness.o')],check=True)
   subprocess.run(['xcrun','clang','-c','-fobjc-arc','-fsanitize=address',*include,str(root/'Horos/Sources/HorosObjCException.m'),'-o',str(p/'HorosObjCException.o')],check=True)

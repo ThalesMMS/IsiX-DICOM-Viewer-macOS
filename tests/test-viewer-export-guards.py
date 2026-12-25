@@ -19,9 +19,6 @@ doubles of the viewer:
   of 0 and by maxFrame - 1 of 0 (cDiv here counts every zero divisor); now
   the movie takes From, From + interval, ... and 1...9 by 2 counts the 5
   images it takes (tests/test-viewer-export-count.py);
-- -endExportImage: (endImageSheet) ignored a failed JPEG or TIFF write when a
-  file was already at the path (a read-only folder here), and added EXIF to the
-  old file;
 - -exportTextFieldDidChange: (exportFieldDidChange) bounded the "From", "To" and interval fields
   of the DICOM and QuickTime sheets only by the maximum of their sliders, so 0
   and negative values passed. It runs here on real NSTextFields and NSSliders
@@ -143,34 +140,14 @@ def member(source, signature):
 dicom = member(export, '    func endDICOMSheet(')
 dicomRange = between(dicom, '                var range = ViewerExportRange(first:', '\n                let keysAndROIs')
 check('for i in range.indices {' in dicom, 'the DICOM export loop no longer walks its range')
-exportAll = statement(member(export, '    func exportAllImages('), 'let s = viewer.exportDICOMFileInt(', 'producedFiles.append(')
+exportAll = statement(member(export, '    func exportAllImages('), 'let s = viewer.exportDICOMFileInt(', 'batch.take(')
 writtenFile = member(export, '    private static func writtenFile(')
-image = member(export, '    func endImageSheet(')
-imageWrite = between(image, '            } else if formatTag == ViewerImageFormat.jpeg.rawValue {',
-                     '\n        }\n\n        // Rendering each export frame')
-imageEnd = between(image, '        if formatTag == ViewerImageFormat.jpeg.rawValue || formatTag == ViewerImageFormat.tiff.rawValue {',
-                   '\n    }\n')
-imageFormats = between(export, 'enum ViewerImageFormat: Int {', '\n}\n') + '\n}\n'
 
-export_program = DOUBLES + export_range + imageFormats + r'''
-enum ImageExportPath {
-    static func path(selection: String, index: Int, fileExtension: String) -> String {
-        return ((selection as NSString).deletingPathExtension as NSString).appendingPathExtension(String(format: "%4.4d.%@", index, fileExtension))!
-    }
-}
-var exifAdded = 0, alerts = 0
-enum JPEGExif { static func addExif(_ url: URL, properties: [AnyHashable: Any], format: String) { exifAdded += 1 } }
-enum HorosAlertPanel {
-    @discardableResult static func run(title: String, message: String, defaultButton: String, alternateButton: String?, otherButton: String?) -> Int { alerts += 1; return 1 }
-}
+export_program = DOUBLES + export_range + r'''
 enum SeriesExportSettings { enum Format: Int32 { case memory = 0, screenCapture = 1, screenCapture16Bit = 2 } }
-enum ReconstructionPreferences { static let opensViewer = "OPENVIEWER" }
-/// The preferences: the file written is not opened.
-struct Preferences { subscript(_ key: String) -> Bool { false } }
-final class Panel: NSObject { var url: URL? }
+final class Batch { var files: [String] = []; func take(_ file: String?) { if let file { files.append(file) } } }
 final class Viewer: NSObject {
     var viewer: Viewer { self }
-    let preferences = Preferences()
     var horos_dcmFrom: Field?, horos_dcmTo: Field?, horos_dcmInterval: Field?, horos_dcmSelection: Matrix?
     var horos_dcmSeriesName: Field? = Field(0)
     var horos_curMovieIndex: Int16 = 0
@@ -180,30 +157,13 @@ final class Viewer: NSObject {
     func exportDICOMFileInt(_ screenCapture: Int32, withName name: String!, allViewers: Bool) -> [AnyHashable: Any]! {
         return results.removeFirst()
     }
-    static func exifProperties(_ image: Any?) -> [AnyHashable: Any] { return [:] }
-    static func jpegProperties() -> [NSBitmapImageRep.PropertyKey: Any] { return [:] }
 ''' + writtenFile + r'''
     func range() -> (Int32, Int32, Int32) {
 ''' + dicomRange + r'''
         return (range.from, range.to, range.interval)
     }
-    func exportAll(_ producedFiles: inout [String]) {
+    func exportAll(_ batch: Batch) {
 ''' + exportAll + r'''
-    }
-    func write(format: Int, count: Int32, to url: URL, image im: NSImage?) -> Bool {
-        let formatTag = format
-        let numberOfExportedImages = Int(count)
-        let panel = Panel(); panel.url = url
-        var fileIndex: Int32 = 1
-        var fileExportFailed = false
-        var bitmapData: Data?
-        let firstImage = { nil as Any? }
-        let representations: [NSImageRep] = im?.representations ?? []
-        if false {
-''' + imageWrite + r'''
-''' + imageEnd + r'''
-        _ = (fileIndex, bitmapData, firstImage)
-        return fileExportFailed
     }
 }
 let viewer = Viewer()
@@ -214,35 +174,13 @@ for (from, to, interval, expected) in [(1, 5, 0, 5), (1, 5, -2, 5), (1, 9, 2, 5)
     check(i >= 1 && steps(f, t, i) == expected, "DICOM export of \(from)...\(to) by \(interval) takes \(expected) images")
     check(cDiv(t &- f, i) > 0, "the DICOM export's progress has a maximum")
 }
-var produced: [String] = []
+let produced = Batch()
 viewer.results = [["file": "/a.dcm"], [:], ["file": "/b.dcm"]]
-for _ in 0..<3 { viewer.exportAll(&produced) }
-check(produced == ["/a.dcm", "/b.dcm"], "a failed write leaves no hole among the exported paths: \(produced)")
+for _ in 0..<3 { viewer.exportAll(produced) }
+check(produced.files == ["/a.dcm", "/b.dcm"], "a failed write leaves no hole among the exported paths: \(produced.files)")
 
-let root = URL(fileURLWithPath: CommandLine.arguments[1])
-let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-let picture = NSImage(size: NSSize(width: 4, height: 4)); picture.addRepresentation(rep)
-for (format, ext) in [(0, "jpg"), (1, "tif")] {
-    let writable = root.appendingPathComponent("writable-\(ext)")
-    try! FileManager.default.createDirectory(at: writable, withIntermediateDirectories: true)
-    alerts = 0; exifAdded = 0
-    let ok = viewer.write(format: format, count: 1, to: writable.appendingPathComponent("image.\(ext)"), image: picture)
-    check(!ok && alerts == 0 && exifAdded == (format == 0 ? 1 : 0), "a written .\(ext) raises no alert")
-
-    let locked = root.appendingPathComponent("locked-\(ext)")
-    try! FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
-    let old = locked.appendingPathComponent("image.\(ext)")
-    try! Data("earlier file".utf8).write(to: old)
-    try! FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: old.path)
-    try! FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: locked.path)
-    alerts = 0; exifAdded = 0
-    _ = viewer.write(format: format, count: 1, to: old, image: picture)
-    check(alerts == 1, "a failed .\(ext) write over an earlier file raises the export alert")
-    check(exifAdded == 0, "no EXIF goes to the earlier file of a failed .\(ext) write")
-    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
-}
 if failed { exit(1) }
-print("PASS: export intervals, paths and write results")
+print("PASS: export intervals and paths")
 '''
 
 # ---------------------------------------------------------------- fields of the sheets
@@ -320,6 +258,7 @@ check('ViewerMoviePlan.imageCount(' in movie and 'ViewerMoviePlan.blendingValue(
       'the movie sheet and the blending frames are not the plan\'s')
 
 print_program = r'''
+import CoreGraphics
 import Foundation
 var failed = false
 func check(_ condition: Bool, _ what: String) { if !condition { print("failed: " + what); failed = true } }

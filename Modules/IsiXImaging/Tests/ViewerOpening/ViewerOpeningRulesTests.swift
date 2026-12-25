@@ -12,6 +12,75 @@ import Foundation
 import Testing
 @testable import IsiXImaging
 
+@Suite struct StudyModalitiesTests {
+
+    @Test func whatWasAddedToAStudyDoesNotChangeItsModality() {
+        for other in ["CT\\SEG", "CT\\RT", "CT\\DOC", "SEG\\CT", "CT\\RTSTRUCT\\SR", "ct \\seg", "CT\\"] {
+            #expect(StudyModalities.same("CT", other), "CT and \(other)")
+            #expect(StudyModalities.same(other, "CT"), "\(other) and CT")
+        }
+        #expect(StudyModalities.same("CT\\SEG", "CT\\DOC"))
+    }
+
+    @Test func theAcquiredModalitiesAreTheSameInAnyOrder() {
+        #expect(StudyModalities.same("CT\\PT", "PT\\CT"))
+        #expect(StudyModalities.same("CT\\PT", "PT\\SEG\\CT"))
+        for (one, other) in [("CT", "MR"), ("CT", "CT\\PT"), ("MR\\SEG", "CT\\SEG"), ("CT", "SEG"), ("CT", "")] {
+            #expect(!StudyModalities.same(one, other), "\(one) and \(other)")
+            #expect(!StudyModalities.same(other, one), "\(other) and \(one)")
+        }
+    }
+
+    @Test func studiesWithoutAcquiredImagesCompareTheirText() {
+        #expect(StudyModalities.same("SR", "SR"))
+        #expect(!StudyModalities.same("SR", "DOC"))
+        #expect(!StudyModalities.same(nil, nil))
+        #expect(!StudyModalities.same("CT", nil))
+    }
+}
+
+@Suite struct OpeningFramingTests {
+
+    @Test func projectionImagesAndUltrasoundOpenWhole() {
+        for modality in ["MG", "CR", "DX", "DR", "RG", "XA", "RF", "IO", "PX", "US", "cr", "DX "] {
+            #expect(OpeningFraming.showsWholeImage(modality: modality), "\(modality)")
+        }
+    }
+
+    @Test func theOthersOpenOnTheirContent() {
+        for modality in ["CT", "MR", "PT", "NM", "OT", "SC", "", nil] {
+            #expect(!OpeningFraming.showsWholeImage(modality: modality), "\(modality ?? "none")")
+        }
+    }
+}
+
+@Suite struct PatientSeriesKeyTests {
+
+    @Test func theLocalizersOfTwoStudiesAreNotOneSeries() {
+        let first = PatientSeriesKey(seriesUID: "LOCALIZER", studyUID: "1.2.3", patientUID: "A-1-1960")
+        let other = PatientSeriesKey(seriesUID: "LOCALIZER", studyUID: "1.2.4", patientUID: "B-2-1970")
+        let prior = PatientSeriesKey(seriesUID: "LOCALIZER", studyUID: "1.2.5", patientUID: "A-1-1960")
+        #expect(!first.isSameSeries(as: other))
+        #expect(!first.isSameSeries(as: prior))
+        // The rows of an index read again are other objects with the same identifiers.
+        #expect(first.isSameSeries(as: PatientSeriesKey(seriesUID: "LOCALIZER", studyUID: "1.2.3", patientUID: "A-1-1960")))
+    }
+
+    @Test func aCopyUnderAnotherPatientIsAnotherSeries() {
+        let original = PatientSeriesKey(seriesUID: "2 1.2.3.4", studyUID: "1.2.3", patientUID: "A-1-1960")
+        let copy = PatientSeriesKey(seriesUID: "2 1.2.3.4", studyUID: "1.2.3", patientUID: "ANONYMOUS-0-")
+        #expect(!original.isSameSeries(as: copy))
+        #expect(original.isSameSeries(as: original))
+    }
+
+    @Test func aSeriesWithoutAKeyIsNoOther() {
+        for key in [nil, ""] as [String?] {
+            let series = PatientSeriesKey(seriesUID: key, studyUID: "1.2.3", patientUID: "A")
+            #expect(!series.isSameSeries(as: series))
+        }
+    }
+}
+
 @Suite struct ViewerMemoryTests {
 
     @Test func smallImagesCountAsTheMinimumSize() {
@@ -67,6 +136,43 @@ import Testing
         let multiFrame = ViewerMemory.enoughMemory(imageCounts: [1], image: { _, _ in MemoryImage(width: 10, height: 10, frames: 0, series: 2) },
                                                    allocate: { _ in true })
         #expect(!multiFrame.enough)
+    }
+
+    /// The volumes about to open and the ones already open share three quarters
+    /// of the memory of the Mac, although every allocation succeeds.
+    @Test func aSelectionPastTheMemoryOfTheMacDoesNotFit() throws {
+        let image = MemoryImage(width: 512, height: 512, frames: 1, series: 1) // 1 MB
+        let megabyte: UInt64 = 1024 * 1024
+        func budget(_ megabytes: UInt64, open: UInt64 = 0) -> ViewerMemoryBudget {
+            ViewerMemoryBudget(physicalMemory: megabytes * megabyte, occupied: open * megabyte)
+        }
+        func fits(_ counts: [Int], _ budget: ViewerMemoryBudget?) -> Bool {
+            ViewerMemory.enoughMemory(imageCounts: counts, within: budget, image: { _, _ in image }, allocate: { _ in true }).enough
+        }
+        func plan(_ counts: [Int], _ budget: ViewerMemoryBudget?, image: MemoryImage = image) -> Result<ViewerMemoryPlan, ViewerMemoryFailure> {
+            ViewerMemory.plan(imageCounts: counts, within: budget, image: { _, _ in image }, visit: { _ in }, allocate: { _ in true }, purge: {})
+        }
+        let whole = try plan([8, 4], nil).get()
+
+        // 12 MB in the 12 MB of a Mac of 16 MB: nothing changes.
+        #expect(fits([8, 4], budget(16)))
+        #expect(try plan([8, 4], budget(16)).get() == whole && whole.subSampling == 1)
+
+        // One more megabyte, or one open already, and they are thinned together.
+        #expect(!fits([8, 5], budget(16)))
+        for (counts, budget) in [([8, 4], budget(16, open: 1)), ([8, 5], budget(16))] {
+            #expect(!fits(counts, budget))
+            #expect(try plan(counts, budget).get().subSampling == 2)
+        }
+        #expect(try plan([8, 4], budget(16, open: 8)).get().imageIndices == [[0, 4], [0]])
+
+        // Viewers that hold more than the limit leave nothing; without a budget it opens whole.
+        #expect(budget(16, open: 40).remainingBytes == 0)
+        #expect(plan([8, 4], budget(16, open: 40)) == .failure(.notEnoughMemory))
+        #expect(fits([8, 4], nil))
+        let cine = MemoryImage(width: 512, height: 512, frames: 13, series: 1)
+        #expect(plan([1], budget(16), image: cine) == .failure(.notEnoughMemory))
+        #expect(try plan([1], nil, image: cine).get().subSampling == 1)
     }
 }
 
@@ -163,6 +269,29 @@ import Testing
         #expect(FourDSeriesSelection.check([[small], [FourDSeriesSelection.ImageSize(columns: 3, rows: 4)]], maximum: 8)
                 == .differentImageSize(series: 1))
         #expect(FourDSeriesSelection.check([[small, small], [small, small], [small, small]], maximum: 3) == .accepted)
+    }
+
+    @Test func allSeriesPreservesOrderWithoutPaddingOrTruncation() {
+        #expect(ViewerTiling.series(["A", "B"], comparatives: [], windowsTiling: 1000,
+                                    rows: 1000, columns: 1000, screens: 1, repeatSeries: true) == ["A", "B"])
+        #expect(ViewerTiling.series(["B", "A"], comparatives: ["C"], windowsTiling: 1000,
+                                    rows: 1000, columns: 1000, screens: 2, repeatSeries: true) == ["B", "A", "C"])
+        #expect(ViewerTiling.series(["B", "A"], comparatives: ["C"], windowsTiling: 1000,
+                                    rows: 1, columns: 1, screens: 1, repeatSeries: false) == ["B", "A", "C"])
+    }
+
+    @Test func fixedGridRepeatsOnlyCurrentSeriesAndReservesComparisons() {
+        func plan(_ current: [String], _ comparisons: [String], repeatSeries: Bool = true, screens: Int = 1) -> [String] {
+            ViewerTiling.series(current, comparatives: comparisons, windowsTiling: 5,
+                                rows: 2, columns: 2, screens: screens, repeatSeries: repeatSeries)
+        }
+        #expect(plan(["A", "B"], []) == ["A", "B", "A", "B"])
+        #expect(plan(["A", "B"], ["C"]) == ["A", "B", "A", "C"])
+        #expect(plan(["A", "B"], ["C"], repeatSeries: false) == ["A", "B", "C"])
+        #expect(plan(["A", "B"], ["C", "D", "E", "F"]) == ["A", "C", "D", "E"])
+        #expect(plan(["A", "B", "C", "D", "E"], []) == ["A", "B", "C", "D"])
+        #expect(plan([], ["C"]) == ["C"])
+        #expect(plan(["A", "B"], ["C"], screens: 2) == ["A", "B", "A", "B", "A", "B", "A", "C"])
     }
 
     @Test func subSeriesAndTiling() {

@@ -62,7 +62,7 @@ public struct DICOMBonjourTXTRecord: Sendable, Equatable {
     /// Whether the portal answers over HTTPS.
     public var wadoUsesHTTPS: Bool
     /// The transfer syntax the listener prefers for what it receives, as the
-    /// tag the Listener pane stores (`preferredSyntaxForIncoming`).
+    /// number the Listener pane stores (`ListenerPreferredSyntax`).
     public var preferredSyntax: Int
 
     public init(serverDescription: String?, aeTitle: String?, uid: String?, cget: Bool, wadoPort: Int32?,
@@ -89,18 +89,19 @@ public struct DICOMBonjourTXTRecord: Sendable, Equatable {
                   preferredSyntax: preferences[NetworkPreferences.preferredSyntaxForIncoming])
     }
 
-    /// The name a peer reads for the transfer syntax tag `tag`; Explicit
-    /// Little Endian for a tag it has no name for.
-    public static func syntaxName(_ tag: Int) -> String {
-        switch tag {
-        case 0: return "LittleEndianImplicit"
-        case 21: return "JPEGProcess14SV1TransferSyntax"
-        case 26: return "JPEG2000LosslessOnly"
-        case 27: return "JPEG2000"
-        case 22: return "RLELossless"
-        case 23: return "JPEGLSLossless"
-        case 24: return "JPEGLSLossy"
-        default: return "LittleEndianExplicit"
+    /// The name a peer reads for the stored transfer syntax `code`; Explicit
+    /// Little Endian for one it has no name for, as JPEG Baseline and Extended.
+    public static func syntaxName(_ code: Int) -> String {
+        typealias UID = TransferSyntaxUID
+        return switch ListenerPreferredSyntax.transferSyntax(code: code) {
+        case UID.implicitLittleEndian: "LittleEndianImplicit"
+        case UID.jpegLossless: "JPEGProcess14SV1TransferSyntax"
+        case UID.jpeg2000Lossless: "JPEG2000LosslessOnly"
+        case UID.jpeg2000: "JPEG2000"
+        case UID.rleLossless: "RLELossless"
+        case UID.jpegLSLossless: "JPEGLSLossless"
+        case UID.jpegLSLossy: "JPEGLSLossy"
+        default: "LittleEndianExplicit"
         }
     }
 

@@ -194,6 +194,25 @@ public struct PluginStudyQuery: Equatable, Sendable {
         if let limit { request.fetchLimit = limit }
         return request
     }
+
+    /// The studies of `request`, with their series read together when most of
+    /// them have not been read yet.
+    ///
+    /// Whoever asks for studies reads the series of each. In a database just
+    /// opened that is a trip to the file per study, seconds for tens of
+    /// thousands of them. Reading the series ahead every time is no answer:
+    /// those the context still holds would be read again, which costs more
+    /// than using them. So the studies say whether they have theirs.
+    public static func studies(_ request: NSFetchRequest<NSManagedObject>, in context: NSManagedObjectContext) throws -> [NSManagedObject] {
+        let studies = try context.fetch(request)
+        let unread = studies.count { $0.hasFault(forRelationshipNamed: "series") }
+        guard unread > fewStudies, unread * 2 > studies.count else { return studies }
+        request.relationshipKeyPathsForPrefetching = ["series"]
+        return try context.fetch(request)
+    }
+
+    /// Up to this many, the series are read study by study: a second fetch gains nothing.
+    static let fewStudies = 100
 }
 
 /// What a plugin may do with albums.

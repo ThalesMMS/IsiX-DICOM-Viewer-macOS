@@ -95,32 +95,73 @@ final class FrameScratch {
 /// The samples of a decoded frame, unpacked into what the conversion to
 /// floating point reads: 16-bit grey samples or 8-bit ARGB pixels.
 enum FrameSamples {
-    /// Sign-extends `count` samples whose value is the low `bitsStored` bits
-    /// of a 16-bit word: what Pixel Representation 1 with Bits Stored below
-    /// Bits Allocated means (PS 3.5 8.1.1). The bits above are ignored, as
-    /// `((short)(v << shift)) / (1 << shift)` ignored them.
+    /// How many bits lie below each sample in its word.
+    ///
+    /// High Bit (0028,0102) is one less than Bits Stored in the objects of
+    /// today, whose samples begin at bit 0. Older editions of the standard let
+    /// a sample lie higher in the word, as 12 bits with High Bit 15 do.
+    ///
+    /// Files also exist that state such a High Bit and keep their samples at
+    /// bit 0, so the frame has a say: when no word uses a bit above Bits
+    /// Stored, but for the sign, and one uses a bit below the field stated,
+    /// its samples begin at bit 0. A frame dark enough for its shifted samples
+    /// to fit in Bits Stored has nothing in those low bits, and is read as the
+    /// other frames of its series are. A High Bit that is absent, or that
+    /// leaves no room for the sample, says nothing.
+    static func lowestBit(of source: UnsafeRawPointer?, count: Int, bitsAllocated: Int, bitsStored: Int, highBit: Int?,
+                          signed: Bool) -> Int {
+        guard let source, let highBit, bitsStored > 0, highBit >= bitsStored, highBit < bitsAllocated else { return 0 }
+        let lowest = highBit + 1 - bitsStored
+        let beginAtZero: Bool
+        switch bitsAllocated {
+        case 8: beginAtZero = samplesBeginAtZero(source, as: UInt8.self, count: count, bitsStored: bitsStored, below: lowest, signed: signed)
+        case 16: beginAtZero = samplesBeginAtZero(source, as: UInt16.self, count: count, bitsStored: bitsStored, below: lowest, signed: signed)
+        case 32: beginAtZero = samplesBeginAtZero(source, as: UInt32.self, count: count, bitsStored: bitsStored, below: lowest, signed: signed)
+        default: return 0
+        }
+        return beginAtZero ? 0 : lowest
+    }
+
+    private static func samplesBeginAtZero<Word: FixedWidthInteger & UnsignedInteger>(
+        _ source: UnsafeRawPointer, as word: Word.Type, count: Int, bitsStored: Int, below lowest: Int, signed: Bool) -> Bool {
+        let above = ~((Word(1) << bitsStored) - 1), below = (Word(1) << lowest) - 1, signBit = Word(1) << (bitsStored - 1)
+        var usesBitsBelow = false
+        for index in 0..<count {
+            let value = source.loadUnaligned(fromByteOffset: index &* MemoryLayout<Word>.size, as: Word.self)
+            let high = value & above
+            if high != 0 && !(signed && high == above && value & signBit != 0) { return false }
+            if value & below != 0 { usesBitsBelow = true }
+        }
+        return usesBitsBelow
+    }
+
+    /// Keep the `bitsStored` bits of each 16-bit word that begin at
+    /// `lowestBit` and extend their sign only for signed pixels (PS 3.5
+    /// 8.1.1). Widened bytes can be normalized in place.
     ///
     /// Four samples go through at a time, each in a 16-bit lane of a 64-bit
-    /// word: the field is masked, and its sign bit, multiplied by the bits
+    /// word: the field is brought down and masked, which drops what came from
+    /// the next lane, and its sign bit, multiplied by the bits
     /// above the field, fills them. A lane's product never reaches the next
     /// lane, so nothing carries across. The unoptimized build runs this at
     /// about the speed of the Objective-C loop.
-    static func signExtend(_ source: UnsafeRawPointer, into destination: UnsafeMutableRawPointer, count: Int, bitsStored: Int) {
+    static func unpack(_ source: UnsafeRawPointer, into destination: UnsafeMutableRawPointer, count: Int, bitsStored: Int,
+                       lowestBit: Int = 0, signed: Bool) {
         let lanes: UInt64 = 0x0001_0001_0001_0001
         let field = lanes &* UInt64((1 << bitsStored) - 1)
-        let above = UInt64(0xFFFF ^ ((1 << bitsStored) - 1))
-        let signBit = UInt64(bitsStored - 1)
+        let above = signed ? UInt64(0xFFFF ^ ((1 << bitsStored) - 1)) : 0
+        let signBit = UInt64(bitsStored - 1), lowest = UInt64(lowestBit)
         let wordBytes = count / 4 * 8
         var offset = 0
         while offset < wordBytes {
-            let value = source.loadUnaligned(fromByteOffset: offset, as: UInt64.self) & field
+            let value = (source.loadUnaligned(fromByteOffset: offset, as: UInt64.self) &>> lowest) & field
             destination.storeBytes(of: value | (((value &>> signBit) & lanes) &* above), toByteOffset: offset, as: UInt64.self)
             offset &+= 8
         }
-        let shift = UInt16(16 - bitsStored)
         while offset < count * 2 {
-            let word = source.loadUnaligned(fromByteOffset: offset, as: UInt16.self)
-            destination.storeBytes(of: Int16(bitPattern: word &<< shift) &>> Int16(shift), toByteOffset: offset, as: Int16.self)
+            let value = (UInt64(source.loadUnaligned(fromByteOffset: offset, as: UInt16.self)) &>> lowest) & field
+            let extended = value | ((value &>> signBit) &* above)
+            destination.storeBytes(of: UInt16(extended), toByteOffset: offset, as: UInt16.self)
             offset &+= 2
         }
     }
@@ -138,6 +179,15 @@ enum FrameSamples {
         }
     }
 
+    /// `count` pixels of one bit, from the least significant bit of each byte
+    /// on (PS3.5 8.1.1), into 16-bit words of 0 and 1.
+    static func unpackBits(_ source: UnsafeRawPointer, into destination: UnsafeMutableRawPointer, count: Int) {
+        let words = destination.assumingMemoryBound(to: UInt16.self)
+        for i in 0..<count {
+            words[i] = UInt16(source.load(fromByteOffset: i / 8, as: UInt8.self) >> UInt8(i % 8)) & 1
+        }
+    }
+
     /// `count` interleaved 8-bit RGB pixels into ARGB, alpha opaque.
     static func argb(fromRGB source: UnsafeRawPointer, into destination: UnsafeMutableRawPointer, count: Int) {
         guard count > 0 else { return }
@@ -148,17 +198,20 @@ enum FrameSamples {
     }
 
     /// `count` interleaved 16-bit RGB pixels into ARGB, alpha opaque. Each
-    /// sample keeps its low byte, as it always did: the high byte is dropped,
-    /// not scaled.
-    static func argb(fromRGB16 source: UnsafeRawPointer, into destination: UnsafeMutableRawPointer, count: Int) {
+    /// sample gives its eight most significant bits, of the `bitsStored` that
+    /// begin at `lowestBit`: all of them when it has no more than eight. The
+    /// scale is the object's, not the frame's, so that the frames of a series
+    /// keep the same brightness.
+    static func argb(fromRGB16 source: UnsafeRawPointer, into destination: UnsafeMutableRawPointer, count: Int,
+                     bitsStored: Int, lowestBit: Int = 0) {
+        let shift = UInt16(lowestBit + max(min(bitsStored, 16) - 8, 0))
         var from = source, to = destination
         var left = count
         while left > 0 {
-            // Little-endian: a sample's low byte comes first.
             to.storeBytes(of: 255, as: UInt8.self)
-            (to + 1).storeBytes(of: from.load(as: UInt8.self), as: UInt8.self)
-            (to + 2).storeBytes(of: (from + 2).load(as: UInt8.self), as: UInt8.self)
-            (to + 3).storeBytes(of: (from + 4).load(as: UInt8.self), as: UInt8.self)
+            (to + 1).storeBytes(of: UInt8(truncatingIfNeeded: from.loadUnaligned(as: UInt16.self) >> shift), as: UInt8.self)
+            (to + 2).storeBytes(of: UInt8(truncatingIfNeeded: (from + 2).loadUnaligned(as: UInt16.self) >> shift), as: UInt8.self)
+            (to + 3).storeBytes(of: UInt8(truncatingIfNeeded: (from + 4).loadUnaligned(as: UInt16.self) >> shift), as: UInt8.self)
             from += 6
             to += 4
             left &-= 1

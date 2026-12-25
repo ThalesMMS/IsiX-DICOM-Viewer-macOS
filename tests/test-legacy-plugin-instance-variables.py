@@ -269,17 +269,47 @@ for name, header in HEADERS.items():
 host_header = ('#import <Cocoa/Cocoa.h>\n#import <CoreData/CoreData.h>\n@class ViewerController;\n'
                + '\n'.join(interfaces) + PROBE_STRUCTS)
 
+# Compile the actual storage and selector with the viewer's actor isolation.
+# Workers must get the same lock without waiting on the main queue.
+viewer_source = (STORAGE.parent / 'ViewerController.swift').read_text()
+roi_source = (STORAGE.parent / 'ViewerController+ROIState.swift').read_text()
+tools_source = (STORAGE.parent / 'ViewerController+ROITools.swift').read_text()
+roi_field = next(line for line in viewer_source.splitlines() if ' var _roiLock:' in line)
+roi_access = roi_source.split('extension ViewerController {', 1)[1].split('    var horos_ROINamesArray:', 1)[0]
+roi_selector = tools_source[tools_source.index('    @objc(roiLock)'):]
+roi_selector = roi_selector[:roi_selector.index('\n    }') + 6]
+state_fields = '\n'.join(line for line in viewer_source.splitlines()
+                         if any(' var ' + name + ':' in line for name in
+                                ('_processorsLock', '_curMovieIndex', '_undoQueue', '_subCtrlMinMaxComputed')))
+processing = (STORAGE.parent / 'ViewerController+ProcessingState.swift').read_text()
+processor_access = processing.split('extension ViewerController {', 1)[1].split('    var horos_thickSlab:', 1)[0]
+series = (STORAGE.parent / 'ViewerController+SeriesState.swift').read_text()
+index_access = series[series.index('    private nonisolated static let movieIndexAccess'):series.index('    var horos_isDataVolumicIn4DLevel:')]
+# Use the production dispatcher and a representative subset of the UI keys.
+# The remaining panels and holders are not part of this small host.
+kvc = (STORAGE.parent / 'ViewerController+KeyValueCoding.swift').read_text()
+kvc = '\n'.join(line for line in kvc.splitlines() if 'return { $0.' not in line
+                or any(f'case "{key}"' in line for key in ('undoQueue', 'redoQueue', 'subCtrlMinMaxComputed', 'subCtrlOffset')))
+callbacks = (STORAGE.parent / 'MainActorCallbacks.swift').read_text()
+
 # What the application gives PluginFilter.swift: the open viewers and a viewer's copy.
 stand_ins = r'''
 import Foundation
 
-@objc(ViewerController) public final class ViewerController: NSObject {
+@MainActor @objc(ViewerController) public final class ViewerController: NSObject {
     nonisolated(unsafe) public static var released = 0
     deinit { ViewerController.released += 1 }
-    @objc(getDisplayed2DViewers) public class func getDisplayed2DViewers() -> NSMutableArray! { NSMutableArray() }
+    @objc(getDisplayed2DViewers) public nonisolated class func getDisplayed2DViewers() -> NSMutableArray! { NSMutableArray() }
     @MainActor @objc(horosDuplicatedViewerWindow) public func horosDuplicatedViewerWindow() -> ViewerController? { nil }
+    struct LoadingState: Sendable {
+        var loadingThread: Thread? { nil }
+        let windowWillClose = false, requestLoadingCancel = false, postprocessed = false, checkEverythingLoaded = true
+    }
+    let loadingState = LoadingState()
+    nonisolated func maxMovieIndex() -> Int16 { 6 }
+''' + state_fields + '\n' + processor_access + index_access + roi_field + roi_access + roi_selector + '''
 }
-'''
+''' + callbacks + '\n' + kvc
 
 # Plain Swift classes, as the viewer's: public, named for the Objective-C
 # runtime, with internal stored fields of the types the SDK's declarations have
@@ -371,6 +401,43 @@ guard let filterClass = bundle.classNamed("LegacyIvarFilter") as? PluginFilter.T
     print("FAIL: no LegacyIvarFilter"); exit(1)
 }
 let viewer = ViewerController()
+let roiLock = NSRecursiveLock()
+viewer.horos_roiLock = roiLock
+check(viewer._roiLock === roiLock && viewer.value(forKey: "roiLock") as? NSRecursiveLock === roiLock, "ROI lock ivar and selector")
+let observed = DispatchSemaphore(value: 0)
+let processors = NSConditionLock(condition: 1)
+viewer.horos_processorsLock = processors
+viewer.horos_curMovieIndex = 3
+let undo = NSMutableArray()
+viewer._undoQueue = undo
+viewer._subCtrlMinMaxComputed = true
+viewer._subCtrlOffset = NSPoint(x: 11, y: -17)
+check(viewer.value(forUndefinedKey: "undoQueue") as? NSMutableArray === undo, "KVC keeps mutable queue identity")
+check(viewer.value(forUndefinedKey: "redoQueue") == nil, "nil queue remains a known key")
+check(viewer.value(forUndefinedKey: "subCtrlMinMaxComputed") as? Bool == true, "subtraction flag")
+check(viewer.value(forUndefinedKey: "subCtrlOffset") as? NSPoint == viewer._subCtrlOffset, "subtraction offset")
+processors.lock()
+roiLock.lock()
+DispatchQueue.global().async {
+    guard let lock = viewer.roiLock(), lock === roiLock else { return }
+    if lock.try() { lock.unlock(); return }
+    guard let processing = viewer.value(forUndefinedKey: "processorsLock") as? NSConditionLock,
+          processing === viewer.horos_processorsLock,
+          viewer.value(forUndefinedKey: "curMovieIndex") as? Int16 == 3,
+          viewer.value(forUndefinedKey: "maxMovieIndex") as? Int16 == 6,
+          viewer.value(forUndefinedKey: "roiLock") as? NSRecursiveLock === lock,
+          viewer.value(forUndefinedKey: "checkEverythingLoaded") as? Bool == true,
+          viewer.value(forUndefinedKey: "convThread") == nil else { return }
+    if processing.try() { processing.unlock(); return }
+    observed.signal()
+}
+check(observed.wait(timeout: .now() + 5) == .success, "worker must observe the same held lock without waiting on main")
+roiLock.unlock()
+processors.unlock()
+viewer.horos_processorsLock = nil
+check(viewer.value(forUndefinedKey: "processorsLock") == nil, "processing lock after teardown")
+viewer.horos_roiLock = nil
+check(viewer.roiLock() == nil, "ROI lock after teardown")
 check(sendLong(filter, "prepareFilter:", viewer) == 0, "-prepareFilter: answers 0")
 check(send(filter, "readViewer", nil) === viewer, "the subclass reads the viewer -prepareFilter: kept in its viewerController instance variable")
 let other = ViewerController()

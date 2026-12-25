@@ -16,16 +16,7 @@ import Foundation
 /// a time, a fraction of six digits.
 public enum DICOMDateTimeText {
 
-    private static func formatter(_ pattern: String, timeZone: TimeZone) -> DateFormatter {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
-        formatter.calendar = calendar
-        formatter.timeZone = timeZone
-        formatter.dateFormat = pattern
-        return formatter
-    }
+    private static let dayLayout = DICOMDateLayout("%Y%m%d")!, timeLayout = DICOMDateLayout("%H%M%S")!
 
     /// The default time zone, which the app may set apart from the system's.
     public static var defaultTimeZone: TimeZone { NSTimeZone.default }
@@ -33,7 +24,7 @@ public enum DICOMDateTimeText {
     /// YYYYMMDD.
     public static func date(_ date: Date, timeZone: TimeZone = defaultTimeZone) -> String {
         let second = Date(timeIntervalSinceReferenceDate: date.timeIntervalSinceReferenceDate.rounded(.down))
-        return formatter("yyyyMMdd", timeZone: timeZone).string(from: second)
+        return dayLayout.text(of: second, in: timeZone)
     }
 
     /// HHMMSS.FFFFFF. With `fraction` the microseconds of the instant;
@@ -44,18 +35,28 @@ public enum DICOMDateTimeText {
         // llround((interval - floor(interval)) * 1e6) % 1000000.
         let microseconds = fraction
             ? Int64(((interval - interval.rounded(.down)) * 1e6).rounded(.toNearestOrAwayFromZero)) % 1_000_000 : 0
-        return formatter("HHmmss", timeZone: timeZone).string(from: second) + String(format: ".%06lld", microseconds)
+        return timeLayout.text(of: second, in: timeZone) + String(format: ".%06lld", microseconds)
     }
 
     /// The date a DA value starts with (YYYYMMDD, anything after it left), at
-    /// midnight, as the reports have always read it: the formatter reads from
-    /// the start of the text, and a text it reads nothing of (empty, or not a
-    /// date) gives its default date, January 1 of the current year.
+    /// the start of its day (`DICOMDateLayout`). A text of another shape goes
+    /// to a formatter, as the reports have always read it: one it reads
+    /// nothing of is no date, but an empty one gives its default date, January
+    /// 1 of the current year.
     public static func parseDate(_ text: String, timeZone: TimeZone = defaultTimeZone) -> Date? {
-        let reader = formatter("yyyyMMdd", timeZone: timeZone)
-        reader.isLenient = false
+        switch dayLayout.read(text, in: timeZone) {
+        case .date(let day): return day
+        case .invalid: return nil
+        case .otherShape: break
+        }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
+        let reader = DateFormatter()
+        reader.locale = Locale(identifier: "en_US_POSIX")
+        reader.calendar = calendar
+        reader.timeZone = timeZone
+        reader.dateFormat = "yyyyMMdd"
+        reader.isLenient = false
         reader.defaultDate = calendar.date(from: DateComponents(year: calendar.component(.year, from: Date()),
                                                                 month: 1, day: 1))
         var value: AnyObject?
@@ -65,6 +66,6 @@ public enum DICOMDateTimeText {
         } catch {
             return nil
         }
-        return range.location == 0 ? value as? Date : nil
+        return range.location == 0 && (range.length > 0 || text.isEmpty) ? value as? Date : nil
     }
 }

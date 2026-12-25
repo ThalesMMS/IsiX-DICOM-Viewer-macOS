@@ -3,6 +3,7 @@
 #include <vtkAppendPolyData.h>
 #include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
+#include <vtkSTLWriter.h>
 #include <vtkSmartPointer.h>
 #include <vtkTransform.h>
 #include <vtkTransformFilter.h>
@@ -33,4 +34,15 @@ inline vtkSmartPointer<vtkPolyData> HorosSurfaceExportGeometry(vtkActor *const *
         result->DeepCopy(combined->GetOutput());
     }
     return result;
+}
+
+// The writer of an STL file of `geometry`. Binary: 50 bytes a triangle, a fifth
+// of the text VTK writes unless told, and the same single precision coordinates.
+inline vtkSmartPointer<vtkSTLWriter> HorosSurfaceSTLWriter(vtkPolyData *geometry, const char *path)
+{
+    auto writer = vtkSmartPointer<vtkSTLWriter>::New();
+    writer->SetFileTypeToBinary();
+    writer->SetInputData(geometry);
+    writer->SetFileName(path);
+    return writer;
 }

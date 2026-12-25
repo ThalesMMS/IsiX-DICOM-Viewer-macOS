@@ -62,6 +62,18 @@ private enum LocalizedAge {
     static let atAcquisition = NSLocalizedString("Patient's Age At Acquisition", comment: "")
 }
 
+private extension NSMutableArray {
+    static let placeFieldsKey: StaticString = "IsiXAnnotationPlaceFields"
+
+    /// Which texts of this line of annotationsDictionary say where its image
+    /// is. Kept with the line, which the copies of an image and of its
+    /// dictionary share; the texts stay as plugins read them.
+    var placeFields: AnnotationPlaceFields? {
+        get { objc_getAssociatedObject(self, Self.placeFieldsKey.utf8Start) as? AnnotationPlaceFields }
+        set { objc_setAssociatedObject(self, Self.placeFieldsKey.utf8Start, newValue, .OBJC_ASSOCIATION_RETAIN) }
+    }
+}
+
 /// The custom annotations of an image: the lines the preferences' templates
 /// (Preferences > Annotations) make of its DICOM fields, database fields,
 /// ages and typed text, by position, in annotationsDictionary; and the
@@ -154,17 +166,24 @@ extension DCMPix {
                         break
                     }
                     let contentOut = NSMutableArray()
-                    var contentForLine = false
+                    var places: [Int: ImagePlaceField] = [:], hasContent = false, hasOtherContent = false
                     for case let field in content {
                         guard let field = field as? NSDictionary else {
                             NSLog("CustomImageAnnotations: a field of %@ is not a field", key)
                             continue
                         }
-                        if let value = annotationText(of: field, dcmObject: dcmObject, content: &contentForLine) {
-                            contentOut.add(value)
+                        var hasValue = false
+                        let text = annotationText(of: field, dcmObject: dcmObject, content: &hasValue)
+                        hasContent = hasContent || hasValue
+                        if let place = placeField(of: field) {
+                            places[contentOut.count] = place
+                        } else {
+                            hasOtherContent = hasOtherContent || hasValue
                         }
+                        if let text { contentOut.add(text) }
                     }
-                    if contentForLine { linesOut.add(contentOut) }
+                    if !places.isEmpty { contentOut.placeFields = AnnotationPlaceFields(places, hasOtherContent: hasOtherContent) }
+                    if hasContent { linesOut.add(contentOut) }
                 }
             }
             if let dictionary = horos_annotationsDictionary {
@@ -173,6 +192,12 @@ extension DCMPix {
                 objc_sync_exit(dictionary)
             }
         }
+    }
+
+    /// Which place field one field of a line is; nil for any other.
+    private func placeField(of field: NSDictionary) -> ImagePlaceField? {
+        guard (field.object(forKey: TemplateKey.type) as? NSString) == TemplateKey.dicom else { return nil }
+        return ImagePlaceField(group: intValue(field.object(forKey: TemplateKey.group)), element: intValue(field.object(forKey: TemplateKey.element)))
     }
 
     /// The text of one field of a line; `content` becomes true for a field with a value.
@@ -270,6 +295,52 @@ extension DCMPix {
             if let old { objc_sync_enter(old); horos_annotationsDictionary = nil; objc_sync_exit(old) }
             horos_annotationsDictionary = newValue
         }
+    }
+
+    /// The annotations of `source`, the image this one is generated from. The
+    /// DICOM fields that say where the source is, and what its grid is, are not
+    /// this image's: they tell its own when it is `placed`, to be asked once it
+    /// has its geometry, and are left empty for one that has none, or whose
+    /// place changes under its annotations, as a plane's. `numbered` keeps the
+    /// number: this image is that slice, in another series.
+    final func takeAnnotations(from source: DCMPix?, placed: Bool, numbered: Bool = false) {
+        let place = placed ? imagePlace : nil
+        takeAnnotations(of: source) { $0.line($1, at: place, numbered: numbered) }
+    }
+
+    /// The annotations of this image once it was turned or mirrored in its own
+    /// plane: it is still the slice of its file, on another grid.
+    final func turnAnnotations() {
+        let place = imagePlace
+        takeAnnotations(of: self) { $0.line($1, turnedTo: place) }
+    }
+
+    /// Where this image is, and what its grid of pixels is.
+    private var imagePlace: ImagePlace {
+        var cosines = [Double](repeating: 0, count: 9)
+        orientationDouble(&cosines)
+        return ImagePlace(thickness: sliceThickness, position: [originX, originY, originZ], location: sliceLocation, orientation: cosines,
+                          spacingX: pixelSpacingX, spacingY: pixelSpacingY, interval: sliceInterval, width: pwidth, height: pheight)
+    }
+
+    /// Takes the annotations of `source`, with the lines that have such fields
+    /// as `rewritten` gives them and without those it gives nothing for. The
+    /// lines themselves are shared with other images and stay as they are.
+    private func takeAnnotations(of source: DCMPix?, rewritten: (AnnotationPlaceFields, [Any]) -> [Any]?) {
+        let annotations = source?.annotationsDictionary
+        for position in annotations?.allKeys ?? [] {
+            guard let lines = annotations?.object(forKey: position) as? NSArray, lines.contains(where: { ($0 as? NSMutableArray)?.placeFields != nil }) else { continue }
+            let own = NSMutableArray()
+            for line in lines {
+                guard let line = line as? NSMutableArray, let places = line.placeFields else { own.add(line); continue }
+                guard let texts = rewritten(places, Array(line)) else { continue }
+                let written = NSMutableArray(array: texts)
+                written.placeFields = places
+                own.add(written)
+            }
+            annotations?[position] = own
+        }
+        annotationsDictionary = annotations
     }
 
     /// The database fields the annotations show: a copy, made under the dictionary's lock.

@@ -27,12 +27,23 @@ captured, the sending reported as done) and runs:
 - the same calls made in process (methodCall:params:error:);
 - N2XMLRPC writing and reading every kind of value, and failing on those it
   cannot convert;
-- the deadline: a connection closes itself 10 seconds after it opens.
+- the deadline: a connection whose request has not arrived whole closes itself
+  10 seconds after it opens.
 
 Each case's written bytes, closes, request document, result and error must be
 the same in both, and so must the lines it logged, but for what a line carried
 of what the caller sent or was answered: the log is now told how long that
 text is, the method that failed and the code of an error (`same_log`).
+
+A method that takes 12 seconds is run by the Swift connection alone: the
+former one closed on its answer before it had left, its deadline having passed
+meanwhile. The answer must be written whole and the connection still open once
+the thread is back in its run loop; and when the client does not read it, the
+connection closes 10 seconds after the answer.
+
+Requests the former connection read, and an answer it wrote, at the cost of the
+process are also given to the Swift one alone (`--refused`): each is answered
+with a fault, and a request refused never has a document.
 
 Optional argument: the revision to compare with. Exit status: 0 the same,
 1 a difference, 2 the reference or a compiler is not available.
@@ -124,7 +135,7 @@ DRIVER = r'''#import <Foundation/Foundation.h>
     NSDictionary* published = @{@"echo": @"Echo:error:", @"fail": @"Fail:error:", @"other": @"Other:error:",
                                 @"raise": @"Raise:error:", @"nothing": @"Nothing:error:", @"url": @"Url:error:",
                                 @"two": @"Two:b:error:", @"noerror": @"NoError:", @"void": @"Void:error:",
-                                @"zero": @"Zero:error:", @"missing": @"Missing:error:"};
+                                @"zero": @"Zero:error:", @"missing": @"Missing:error:", @"slow": @"Slow:error:", @"deep": @"Deep:error:"};
     return published[[name lowercaseString]];
 }
 - (BOOL)isSelectorAvailableToXMLRPC:(NSString*)selector { return [selector isEqualToString:@"secret:error:"]; }
@@ -148,6 +159,12 @@ DRIVER = r'''#import <Foundation/Foundation.h>
 - (id)NoError:(NSDictionary*)p { return @"plain"; }
 - (void)Void:(NSDictionary*)p error:(NSError**)e { }
 - (id)Zero:(NSError**)e { return @"zero"; }
+- (id)Deep:(NSDictionary*)p error:(NSError**)e {
+    NSArray* value = @[@"innermost"];
+    for (int i = 0; i < 3000; i++) value = @[value];
+    return value;
+}
+- (id)Slow:(NSDictionary*)p error:(NSError**)e { [NSThread sleepForTimeInterval:12]; return @"took its time"; }
 - (id)secret:(NSDictionary*)p error:(NSError**)e { return @"secret"; }
 - (id)hidden:(NSDictionary*)p error:(NSError**)e { return @"hidden"; }
 @end
@@ -270,14 +287,51 @@ int main(int argc, char** argv) {
     @autoreleasepool {
         [NSTimeZone setDefaultTimeZone:[NSTimeZone timeZoneWithName:@"America/Sao_Paulo"]];
         if (argc > 1 && !strcmp(argv[1], "--deadline")) {
-            // The connection closes itself 10 seconds after it opens.
+            // The connection closes itself 10 seconds after it opens, when
+            // its request has not arrived whole.
             fprintf(stderr, "=== deadline\n");
             ProbeConnection* c = [[ProbeConnection new] autorelease];
-                    [c open];
+            [c open];
+            [c handleData:[NSMutableData dataWithData:[@"POST / HTTP/1.1\r\nContent-Length: 500\r\n\r\n<methodCall>" dataUsingEncoding:NSUTF8StringEncoding]]];
             [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:9.5]];
             NSInteger before = c.closes;
             [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1.5]];
             emit(@{@"case": @"deadline", @"closesAt9.5s": @(before), @"closesAt11s": @(c.closes)});
+            return 0;
+        }
+        if (argc > 1 && !strcmp(argv[1], "--slow-call")) {
+            // A method that ends after the 10 seconds the request had, and a
+            // client that never reads the answer: nothing reports it as sent.
+            fprintf(stderr, "=== slow call\n");
+            ProbeConnection* c = [[ProbeConnection new] autorelease];
+            c.delegate = [[ProbeDelegate new] autorelease];
+            [c open];
+            NSString* request = [post(methodCall(@"Slow", STRUCT), nil, YES) componentsJoinedByString:@""];
+            [c handleData:[NSMutableData dataWithData:[request dataUsingEncoding:NSUTF8StringEncoding]]];
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1]];
+            NSInteger answered = c.closes;
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:8]];
+            NSInteger unread = c.closes;
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:2]];
+            emit(@{@"case": @"slow call", @"written": printable(c.written), @"closes1sAfterAnswer": @(answered),
+                   @"closes9sAfterAnswer": @(unread), @"closes11sAfterAnswer": @(c.closes)});
+            return 0;
+        }
+
+        if (argc > 1 && !strcmp(argv[1], "--refused")) {
+            // What the former connection died of: a request, and an answer, of
+            // thousands of values one inside another.
+            NSString* deep = [NSString stringWithFormat:@"<param>%@%@</param>",
+                              [@"" stringByPaddingToLength:3000 * 20 withString:@"<value><array><data>" startingAtIndex:0],
+                              [@"" stringByPaddingToLength:3000 * 23 withString:@"</data></array></value>" startingAtIndex:0]];
+            exchange(@"deep request", post(methodCall(@"Echo", deep), nil, YES));
+            exchange(@"deep request without length", post(methodCall(@"Echo", deep), nil, NO));
+            NSString* entity = [NSString stringWithFormat:@"<!DOCTYPE m [<!ENTITY x SYSTEM \"file://%s\">]>"
+                                "<methodCall><methodName>&x;</methodName><params/></methodCall>", argv[2]];
+            exchange(@"external entity", post(entity, nil, YES));
+            exchange(@"external entity without length", post(entity, nil, NO));
+            exchange(@"internal entity", post(@"<!DOCTYPE m [<!ENTITY x \"Echo\">]><methodCall><methodName>&x;</methodName></methodCall>", nil, YES));
+            exchange(@"deep answer", post(methodCall(@"Deep", STRUCT), nil, YES));
             return 0;
         }
 
@@ -476,6 +530,10 @@ def build_after(work):
                 + isix_modules.link_flags('IsiXLogging', modules) + isix_modules.link_flags('IsiXDICOMFile', modules))
 
 
+# What the Swift connection alone is asked, and the fault it answers.
+REFUSED = {'deep request': -32700, 'deep request without length': -32700, 'external entity': -32700,
+           'external entity without length': -32700, 'internal entity': -32700,
+           'deep answer': -32500}
 HANDLE = 'Warning: [N2XMLRPCConnection handleRequest:] '
 DOCUMENT = '--- incomplete/corrupted XML document: '
 
@@ -552,6 +610,9 @@ def main():
         old, new = outcomes(before), outcomes(after)
         old.update(outcomes(before, '--deadline'))
         new.update(outcomes(after, '--deadline'))
+        slow = outcomes(after, '--slow-call').get('slow call', ({}, []))[0]
+        (work / 'secret').write_text('CONTENTS-OF-A-FILE')
+        refused = outcomes(after, '--refused', str(work / 'secret'))
 
     failures = []
     if set(old) != set(new):
@@ -567,6 +628,19 @@ def main():
     deadline = new.get('deadline', ({}, []))[0]
     if deadline.get('closesAt9.5s') != 0 or deadline.get('closesAt11s') != 1:
         failures.append(f'the deadline does not close the connection after 10 seconds: {deadline}')
+    for case, code in REFUSED.items():
+        record, log = refused.get(case, ({}, []))
+        if f'<int>{code}</int>' not in record.get('written', '') or record.get('document') != (code != -32700):
+            failures.append(f'{case} is not answered the fault {code}: {record}')
+        if 'CONTENTS-OF-A-FILE' in record.get('written', '') or any('CONTENTS-OF-A-FILE' in line for line in log):
+            failures.append(f'{case}: a file of this Mac is in the answer or in the log')
+    written = slow.get('written', '')
+    if 'took its time' not in written or not written.rstrip().endswith('</methodResponse>'):
+        failures.append(f'the answer of a method of 12 seconds is not written whole: {written!r}')
+    if slow.get('closes1sAfterAnswer') != 0:
+        failures.append('the connection closes on the answer of a method of 12 seconds before it has left')
+    if slow.get('closes9sAfterAnswer') != 0 or slow.get('closes11sAfterAnswer') != 1:
+        failures.append(f'the connection does not close 10 seconds after an answer nobody reads: {slow}')
     answered = sum(1 for record, _ in new.values() if record.get('written'))
     for failure in failures:
         print('FAIL:', failure)
@@ -574,7 +648,7 @@ def main():
         return 1
     print(f'PASS: {len(new)} cases against {revision}, {answered} with an answer on the wire: '
           'the same bytes, closes, results and errors, and the same log lines with what a caller sent or was '
-          'answered told by its length or its code')
+          'answered told by its length or its code; a method of 12 seconds is answered')
     return 0
 
 

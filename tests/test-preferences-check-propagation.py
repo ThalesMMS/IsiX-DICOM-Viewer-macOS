@@ -31,7 +31,7 @@ def code(text):
     return '\n'.join(line for line in text.splitlines() if not line.strip().startswith('//'))
 
 
-if not re.search(r'if change\.viewerRefresh \|\| change\.viewerReload \{[^}]*viewer\.needsDisplayUpdate\(\)', responder, re.S):
+if not re.search(r'if change\.viewerRefresh \{[^}]*viewer\.needsDisplayUpdate\(\)', responder, re.S):
     fail('the preferences check no longer refreshes the viewers at all')
 for text, name in ((marks, 'PreferenceChange'), (responder, 'PreferenceChangeResponder')):
     if re.search(r'COPYSETTINGS|\.copySettings\b', code(text)):

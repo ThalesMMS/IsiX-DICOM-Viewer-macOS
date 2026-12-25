@@ -55,7 +55,8 @@ extension DCMObject {
         set("InstanceNumber", "0001")
         set("ContentDate", DICOMCalendarDate.dicomDate(with: Date()))
         set("ContentTime", DICOMCalendarDate.dicomTime(with: Date()))
-        set("BurnedInAnnotation", "NO")
+        // Nobody read the document, and a report names its patient.
+        set("BurnedInAnnotation", "YES")
         set("AcquisitionDatetime", nil)
         set("DocumentTitle", nil)
         object.setCharacterSet(DICOMCharacterSet(code: "ISO_IR 192"))

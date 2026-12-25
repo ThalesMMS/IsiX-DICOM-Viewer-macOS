@@ -35,6 +35,14 @@ public struct FileConversionBatch: Hashable, Sendable {
     }
 }
 
+/// What a conversion compresses the files to.
+public enum ConversionCompression: Hashable, Sendable {
+    /// What the Compression preferences choose for each modality and size.
+    case preferences
+    /// Lossless JPEG, whatever the modality and the size.
+    case losslessJPEG
+}
+
 /// Compressing and decompressing the files of a database.
 public protocol DatabaseFileConverting: Sendable {
     /// Converts `paths` on the calling thread, one helper at a time. Whether every helper succeeded.
@@ -42,13 +50,22 @@ public protocol DatabaseFileConverting: Sendable {
 
     /// Converts `paths` on the calling thread, which waits for the chunks it
     /// shares out, under the lock of the database. Throws when a chunk failed.
-    func convertInChunks(_ paths: [String], mode: FileConversionMode, into destination: String?) throws
+    /// `compression` is this conversion's alone: others go on meanwhile with
+    /// what the preferences say.
+    func convertInChunks(_ paths: [String], mode: FileConversionMode, into destination: String?, compression: ConversionCompression) throws
 
     /// Queues `paths` for the worker of the database and returns at once.
     func convertLater(_ paths: [String], mode: FileConversionMode, into destination: String?)
 
     /// Whether a batch is waiting or being converted now. Never waits.
     var isConverting: Bool { get }
+}
+
+extension DatabaseFileConverting {
+    /// The same, compressing as the preferences choose.
+    public func convertInChunks(_ paths: [String], mode: FileConversionMode, into destination: String?) throws {
+        try convertInChunks(paths, mode: mode, into: destination, compression: .preferences)
+    }
 }
 
 /// The worker of one database, as `ConversionQueue` starts it.

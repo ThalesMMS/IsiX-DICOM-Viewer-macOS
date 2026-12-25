@@ -14,9 +14,9 @@ What must stay true:
 - the two places above take their deadline from the constants beside the one of
   the PDF stage, and the load for display waits no longer than that stage;
 - with a substitute helper that never ends in the place of dsr2html, each of the
-  two returns within its deadline, leaves no child alive and no partial XML, and
-  goes on to the PDF stage as when no XML is made; with no helper at all it goes
-  on the same way; with a helper that works the XML is kept.
+  two returns within its deadline, leaves no child alive and no partial XML.
+  Failed and incomplete conversions must never reach the PDF service. A new
+  attempt after a service failure must produce and cache a readable PDF.
 
 The bounded wait itself - the deadline, a child that ignores SIGTERM, a launch
 that raises - is driven by test-task-launch-guard.py.
@@ -66,17 +66,16 @@ for folder in FOLDERS:
             if own:
                 failures.append('%s launches or polls dsr2html on its own (%s)' % (name, own.group(0)))
 
-OURS = {'Horos/Sources/DCMPix+EncapsulatedDocuments.swift': 'EncapsulatedDocument.conversionTimeoutOnDisplay',
-        'Horos/Sources/SelectionMovieExport.swift': 'EncapsulatedDocument.conversionTimeout'}
-for file, deadline in OURS.items():
-    runs = [run for name, run in sites.items() if name.split(':')[0] == file]
-    if len(runs) != 1:
-        failures.append('%s runs dsr2html %d times, not once' % (file, len(runs)))
-        continue
-    if not re.search(r'HorosRunTaskUntilExit\(task, %s, &taskError\)' % re.escape(deadline), runs[0]):
-        failures.append('%s does not wait for dsr2html with %s' % (file, deadline))
-    if 'removeItem(atPath:' not in runs[0]:
-        failures.append('%s keeps what a stopped helper had written as the XML' % file)
+documents = sources.source_text('DCMPix+EncapsulatedDocuments')
+movie = sources.source_text('SelectionMovieExport')
+if 'convert(snapshot, to: xml, timeout: timeout)' not in documents or 'UntilExitCheckingCancellation(task, remaining, cancelled, nil)' not in documents:
+    failures.append('the shared renderer does not use the supplied deadline')
+if 'timeout: TimeInterval = EncapsulatedDocument.conversionTimeout)' not in documents:
+    failures.append('the renderer does not default to the command deadline')
+if 'StructuredReportRenderer.pdf(for: srcFile, timeout: EncapsulatedDocument.conversionTimeoutOnDisplay)' not in documents:
+    failures.append('the image load does not apply the display deadline')
+if 'StructuredReportRenderer.pdf(for: image.completePath())' not in movie:
+    failures.append('the movie export does not use the command deadline')
 
 # --- The deadlines ----------------------------------------------------------------
 
@@ -112,7 +111,21 @@ def member(text, start, end='\n    }\n'):
 
 
 HARNESS = r'''
+//  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS)
+//
+//  This file is free software: you can redistribute it and/or modify it under the
+//  terms of the GNU Lesser General Public License as published by the Free
+//  Software Foundation, version 3 of the License.
+//
+//  It is distributed in the hope that it will be useful, but WITHOUT ANY
+//  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+//  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
+
 import AppKit
+
+//DOCUMENT//
+//CONVERSION//
+//RENDERER//
 
 setvbuf(stdout, nil, _IONBF, 0)
 let scratch = CommandLine.arguments[1]
@@ -122,9 +135,6 @@ func check(_ ok: Bool, _ what: String) { if !ok { failures += 1; print("FAIL: \(
 // What the two members read of the application, under its names.
 extension FileManager {
     func tmpDirPath() -> String { (scratch as NSString).appendingPathComponent("tmp") }
-    @discardableResult func confirmDirectory(atPath path: String) -> String {
-        try? createDirectory(atPath: path, withIntermediateDirectories: true); return path
-    }
 }
 enum Bundle {
     struct Main { var resourcePath: String? }
@@ -134,21 +144,24 @@ enum HorosObjCException {
     static func caught(_ body: () -> Void) -> NSException? { body(); return nil }
 }
 func _N2LogExceptionImpl(_ exception: NSException, _ stack: Bool, _ function: String) {}
-enum EncapsulatedDocument {
-    static let renderingTimeout: TimeInterval = 0.1
-    static let conversionTimeout: TimeInterval = 0.6
-    static let conversionTimeoutOnDisplay: TimeInterval = 0.6
-    static func renderings(of file: String, in folder: String) -> (xml: String, pdf: String) {
-        let xml = (((folder as NSString).appendingPathComponent("dicomsr_osirix") as NSString)
-            .appendingPathComponent((file as NSString).lastPathComponent) as NSString).appendingPathExtension("xml") ?? ""
-        return (xml, (xml as NSString).appendingPathExtension("pdf") ?? "")
-    }
-}
 final class DecompressService {
     nonisolated(unsafe) static var shared: DecompressService? = DecompressService()
-    var asked: [String] = []
-    @discardableResult func updateReportPDF(atPath path: String, timeout: TimeInterval) -> Bool { asked.append(path); return false }
+    var asked = 0
+    var succeed = true
+    func updateReportPDF(atPath path: String, timeout: TimeInterval) -> Result<Bool, Error> {
+        asked += 1
+        check(timeout == 0.6, "PDF deadline changed")
+        let pdf = URL(fileURLWithPath: path + ".pdf")
+        guard let context = CGContext(pdf as CFURL, mediaBox: nil, nil) else { return .success(false) }
+        context.beginPDFPage(nil)
+        context.fill(CGRect(x: 5, y: 5, width: 10, height: 10))
+        context.endPDFPage()
+        context.closePDF()
+        // A failed service call must not publish even a readable file.
+        return .success(succeed)
+    }
 }
+enum DICOMCharacterSet { static func characterSetWhenAbsent() -> String? { nil } }
 final class DCMObject {}
 final class DicomImage {
     let path: String
@@ -157,8 +170,8 @@ final class DicomImage {
 }
 final class DCMPix {
     var srcFile: String?
-    var pages = 0, annotated = 0
-    func loadPDFPage(_ rep: NSPDFImageRep?) { pages += 1 }
+    var pages = 0, annotated = 0, rendered = false
+    func loadPDFPage(_ rep: NSPDFImageRep?) { pages += 1; rendered = rep != nil }
     func loadCustomImageAnnotationsPapyLink(_ index: Int, dcmLink: DCMObject?) { annotated += 1 }
 }
 extension DCMPix {
@@ -168,64 +181,53 @@ enum SelectionMovieExport {
 //EXPORT//
 }
 
-/// Whether the process the substitute helper recorded for `xml` is gone.
-func helperIsGone(_ xml: String) -> Bool {
-    guard let text = try? String(contentsOfFile: xml + ".pid", encoding: .utf8),
-          let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 else { return false }
-    return kill(pid, 0) != 0
-}
-
-func run(_ place: String, _ helper: String, _ report: String, _ body: () -> Void) -> (xml: String, elapsed: TimeInterval, asked: Bool) {
-    Bundle.main.resourcePath = (scratch as NSString).appendingPathComponent(helper)
-    DecompressService.shared?.asked = []
-    let xml = EncapsulatedDocument.renderings(of: report, in: FileManager.default.tmpDirPath()).xml
-    let before = ProcessInfo.processInfo.systemUptime
-    body()
-    let elapsed = ProcessInfo.processInfo.systemUptime - before
-    return (xml, elapsed, DecompressService.shared?.asked == [xml])
-}
-
+let files = FileManager.default
+let service = DecompressService.shared!
+let cache = URL(fileURLWithPath: files.tmpDirPath()).appendingPathComponent("dicomsr_osirix")
 for place in ["load", "export"] {
-    func render(_ report: String) -> () -> Void {
+    let report = scratch + "/" + place + "-confidential.dcm"
+    try Data("synthetic report".utf8).write(to: URL(fileURLWithPath: report))
+    let initial = try? files.contentsOfDirectory(atPath: cache.path)
+    func run(_ helper: String, expected: Bool = false, asked: Bool = false) -> TimeInterval {
+        Bundle.main.resourcePath = scratch + "/" + helper
+        service.asked = 0
+        let before = ProcessInfo.processInfo.systemUptime
         if place == "load" {
-            return {
-                let pix = DCMPix()
-                pix.srcFile = "/reports/" + report
-                check(pix.loadStructuredReport(DCMObject()), "\(place): the report is not loaded as when no XML is made")
-                check(pix.pages == 1 && pix.annotated == 1, "\(place): the page and the annotations are not asked for once")
-            }
+            let pix = DCMPix()
+            pix.srcFile = report
+            check(pix.loadStructuredReport(DCMObject()), "load did not return normally")
+            check(pix.pages == 1 && pix.annotated == 1, "the page and annotations were not requested once")
+            check(pix.rendered == expected, "load: unexpected PDF result with \(helper)")
+        } else {
+            let image = SelectionMovieExport.structuredReportImage(DicomImage(report))
+            check((image != nil) == expected, "export: unexpected image with \(helper)")
         }
-        return { check(SelectionMovieExport.structuredReportImage(DicomImage("/reports/" + report)) == nil, "\(place): an image without a PDF") }
+        let elapsed = ProcessInfo.processInfo.systemUptime - before
+        check(service.asked == (asked ? 1 : 0), "\(place): unexpected PDF stage with \(helper)")
+        let entries = (try? files.contentsOfDirectory(atPath: cache.path)) ?? []
+        check(entries.count == (initial?.count ?? 0) + (expected ? 1 : 0), "\(place): wrong number of cache entries with \(helper)")
+        check(entries.allSatisfy { $0.hasSuffix(".pdf") && !$0.contains("confidential") }, "exposed report name or intermediates")
+        return elapsed
     }
-
-    // A helper that never ends, and ignores the request to stop.
-    var report = place + "-endless.dcm"
-    var result = run(place, "endless", report, render(report))
-    check(result.elapsed >= 0.6, "\(place): returned before the deadline (\(result.elapsed) s)")
-    check(result.elapsed < 8, "\(place): the wait is not bounded (\(result.elapsed) s)")
-    check(FileManager.default.fileExists(atPath: result.xml + ".pid"), "\(place): the substitute helper was not the one run")
-    check(helperIsGone(result.xml), "\(place): the helper is still alive after the deadline")
-    check(!FileManager.default.fileExists(atPath: result.xml), "\(place): what the stopped helper had written is kept as the XML")
-    check(result.asked, "\(place): the PDF stage is not reached after the deadline")
-
-    // No helper at all: the launch fails, and nothing is raised.
-    report = place + "-absent.dcm"
-    result = run(place, "absent", report, render(report))
-    check(result.elapsed < 5, "\(place): a helper that cannot start is waited for (\(result.elapsed) s)")
-    check(!FileManager.default.fileExists(atPath: result.xml), "\(place): an XML without a helper")
-    check(result.asked, "\(place): the PDF stage is not reached when the helper cannot start")
-
-    // A helper that works: its XML is kept, and not made again.
-    report = place + "-working.dcm"
-    result = run(place, "working", report, render(report))
-    check((try? String(contentsOfFile: result.xml, encoding: .utf8)) == "<report/>", "\(place): the XML of a helper that ended is not kept")
-    check(result.asked, "\(place): the PDF stage is not reached after a conversion")
-    try? FileManager.default.removeItem(atPath: result.xml + ".pid")
-    result = run(place, "working", report, render(report))
-    check(!FileManager.default.fileExists(atPath: result.xml + ".pid"), "\(place): the XML that exists is made again")
+    let pidPath = scratch + "/endless/dsr2html.pid"
+    try? files.removeItem(atPath: pidPath)
+    let elapsed = run("endless")
+    check(elapsed >= 0.6 && elapsed < 8, "\(place): unexpected wait of \(elapsed) seconds")
+    if let text = try? String(contentsOfFile: pidPath, encoding: .utf8),
+       let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 {
+        check(kill(pid, 0) != 0, "\(place): helper is still alive")
+    } else { check(false, "\(place): substitute helper did not run") }
+    check(run("absent") < 5, "\(place): waited for a missing helper")
+    _ = run("nonzero")
+    _ = run("partial")
+    service.succeed = false
+    _ = run("working", asked: true)
+    service.succeed = true
+    _ = run("working", expected: true, asked: true)
+    _ = run("absent", expected: true)
 }
 
-if failures == 0 { print("PASS: with a helper that never ends in the place of dsr2html, the load and the export return at their deadline, leave no child and no partial XML, and go on to the PDF stage; a missing helper and a working one too") }
+if failures == 0 { print("PASS: display and export bound the wait, discard timeout, missing helper, nonzero exit, incomplete XHTML and failed PDF, retry and reuse only the completed PDF") }
 exit(failures == 0 ? 0 : 1)
 '''
 
@@ -233,15 +235,15 @@ exit(failures == 0 ? 0 : 1)
 # keeps the recorded process the one that sleeps, with SIGTERM still ignored.
 ENDLESS = '''#!/bin/sh
 for output; do :; done
-echo $$ > "$output.pid"
+echo $$ > "$0.pid"
 printf '<partial' > "$output"
 trap '' TERM
 exec sleep 120
 '''
 WORKING = '''#!/bin/sh
 for output; do :; done
-echo $$ > "$output.pid"
-printf '<report/>' > "$output"
+echo $$ > "$0.pid"
+printf '<html><body>report</body></html>' > "$output"
 '''
 
 if shutil.which('xcrun') is None:
@@ -252,14 +254,19 @@ if shutil.which('xcrun') is None:
     print('SKIPPED: the run with a substitute helper needs xcrun swiftc')
     sys.exit(2)
 
-load = member(sources.source_text('DCMPix+EncapsulatedDocuments'), '    private func loadStructuredReport(')
-export = member(sources.source_text('SelectionMovieExport'), '    private static func structuredReportImage(')
-program = (HARNESS.replace('//LOAD//', load.replace('private func', 'func', 1))
+load = member(documents, '    private func loadStructuredReport(')
+export = member(movie, '    private static func structuredReportImage(')
+renderer = member(documents, 'enum StructuredReportRenderer {', '\n}\n')
+scaled = re.sub(r'(static let (?:conversionTimeout|renderingTimeout): TimeInterval = )\d+', r'\g<1>0.6', constants)
+conversion = (root / 'Modules/IsiXDICOMFile/Sources/StructuredReportConversion.swift').read_text(encoding='utf-8')
+program = (HARNESS.replace('//DOCUMENT//', scaled).replace('//CONVERSION//', conversion).replace('//RENDERER//', renderer)
+           .replace('//LOAD//', load.replace('private func', 'func', 1))
            .replace('//EXPORT//', export.replace('private static func', 'static func', 1)))
 
 with tempfile.TemporaryDirectory(prefix='isix-sr-conversion-') as folder:
     scratch = Path(folder)
-    for name, script in (('endless', ENDLESS), ('working', WORKING)):
+    for name, script in (('endless', ENDLESS), ('working', WORKING),
+                         ('nonzero', WORKING + 'exit 2\n'), ('partial', WORKING.replace('</html>', ''))):
         (scratch / name).mkdir()
         (scratch / name / 'dsr2html').write_text(script)
         (scratch / name / 'dsr2html').chmod(0o755)

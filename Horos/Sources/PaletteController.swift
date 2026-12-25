@@ -41,8 +41,10 @@ import Cocoa
 import IsiXPreferences
 
 /// Window Controller for ROI palette: the brush tool panel (PaletteBrush.xib),
-/// which switches the viewer's brush between painting and erasing and sets its
-/// size.
+/// which switches the brush between painting and erasing and sets its size.
+/// There is one palette for all the 2D viewers, and its mode is that of the
+/// brush in each of their views. The views hold it (DCMView's eraserFlag, which
+/// plugins read and write); the palette gives it to them.
 ///
 /// Implemented in Swift: the Objective-C name, the selectors and
 /// <Horos/PaletteController.h> are those of the former class.
@@ -51,9 +53,10 @@ import IsiXPreferences
 /// the palette releases itself when its window closes (`-windowWillClose:`).
 @objc(PaletteController)
 public final class PaletteController: NSWindowController, NSWindowDelegate {
-    /// Not retained, as the former ivar. The palette closes when this viewer
-    /// posts OsirixCloseViewerNotification, from its own -windowWillClose:,
-    /// while it is still alive. Nil until -initWithViewer: sets it, after the
+    /// Not retained, as the former ivar. When this viewer posts
+    /// OsirixCloseViewerNotification, from its own -windowWillClose:, while it
+    /// is still alive, the palette goes on with another 2D viewer, or closes
+    /// when there is none. Nil until -initWithViewer: sets it, after the
     /// nib has loaded.
     private unowned(unsafe) var viewer: ViewerController?
     /// YES from -windowWillClose: on, as the flag of OSIWindowController: the
@@ -91,19 +94,32 @@ public final class PaletteController: NSWindowController, NSWindowDelegate {
 
             // init brush size
             sizeSlider?.intValue = Int32(truncatingIfNeeded: thickness)
+        }
+    }
 
-            // The nib loads from -initWithViewer: before the viewer is set: this
-            // reaches no viewer, as the former message to nil did.
-            viewer?.imageView()?.eraserFlag = (modeControl?.selectedSegment ?? 0) != 0
+    /// The brush of every view of `viewer` paints or erases, as the palette shows.
+    func applyMode(to viewer: ViewerController) {
+        Self.setErasing((modeControl?.selectedSegment ?? 0) != 0, in: [viewer])
+    }
+
+    /// Every 2D viewer open, on screen and off screen.
+    private static var viewers: [ViewerController] { ViewerController.viewerRegistry.viewers ?? [] }
+
+    private static func setErasing(_ erases: Bool, in viewers: [ViewerController]) {
+        for viewer in viewers {
+            for case let view as DCMView in viewer.imageViews() ?? [] { view.eraserFlag = erases }
         }
     }
 
     @IBAction @objc(changeMode:)
     public func changeMode(_ sender: Any!) {
-        viewer?.setROIToolTag(.tPlain)
-
+        // Choosing the tool asks the palette for its mode (-brushTool:): the
+        // palette shows the new one first, also when another control sends it.
         let selectedSegment = sender.map { unsafeBitCast($0 as AnyObject, to: NSSegmentedControl.self).selectedSegment } ?? 0
-        viewer?.imageView()?.eraserFlag = selectedSegment != 0
+        if modeControl?.selectedSegment != selectedSegment { modeControl?.selectedSegment = selectedSegment }
+
+        viewer?.setROIToolTag(.tPlain)
+        Self.setErasing(selectedSegment != 0, in: Self.viewers)
     }
 
     /// -initWithWindowNibName:@"PaletteBrush"; the window is loaded here.
@@ -130,6 +146,7 @@ public final class PaletteController: NSWindowController, NSWindowDelegate {
         showWindow(self)
 
         viewer?.setROIToolTag(.tPlain)
+        Self.setErasing((modeControl?.selectedSegment ?? 0) != 0, in: Self.viewers)
     }
 
     public required init?(coder: NSCoder) {
@@ -138,7 +155,10 @@ public final class PaletteController: NSWindowController, NSWindowDelegate {
 
     @objc(CloseViewerNotification:)
     func closeViewerNotification(_ note: Notification!) {
-        if (note.object as AnyObject?) === viewer {
+        guard !closing, (note.object as AnyObject?) === viewer else { return }
+        if let other = Self.viewers.first(where: { $0 !== viewer && !$0.windowWillClose() }) {
+            viewer = other
+        } else {
             window?.close()
         }
     }
@@ -152,6 +172,9 @@ public final class PaletteController: NSWindowController, NSWindowDelegate {
     @objc public func windowWillClose(_ notification: Notification) {
         closing = true
         window?.acceptsMouseMovedEvents = false
+
+        // No palette says "Erase" any more: the brush paints.
+        Self.setErasing(false, in: Self.viewers)
 
         // The former [self autorelease]: balances the reference the viewer's
         // alloc/init left, once the current autorelease pool drains.

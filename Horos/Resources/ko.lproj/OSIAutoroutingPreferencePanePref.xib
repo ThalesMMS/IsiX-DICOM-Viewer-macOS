@@ -445,7 +445,7 @@ Delete 키를 눌러 경로 삭제</string>
                                     <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" id="309">
                                         <font key="font" metaFont="miniSystem"/>
                                         <string key="title" base64-UTF8="YES">
-67mIIO2VhO2EsOuKlAPigKjrqqjrk6Ag7JiB7IOB7J2EIOyghOyGoe2VqeuLiOuLpAo
+67mIIO2VhO2EsOuKlOKAqOuqqOuToCDsmIHsg4HsnYQg7KCE7Iah7ZWp64uI64ukCg
 </string>
                                         <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
                                         <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>

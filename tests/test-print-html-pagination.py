@@ -141,8 +141,13 @@ for name in ('ViewerOpener.swift', 'PrintSelection+DatabaseSelection.swift',
              'SelectionMovieExport.swift', 'DCMPix+EncapsulatedDocuments.swift', 'DicomFile+Formats.swift',
              'WebPortalConnection+Data.swift'):
     text = (root / 'Horos/Sources' / name).read_text(encoding='utf-8')
-    if 'updateReportPDF(atPath:' not in text or 'pdfFromURL"' in text:
+    expected = 'updateReportPDF(' if name == 'PrintSelection+DatabaseSelection.swift' else 'StructuredReportRenderer.pdf('
+    if expected not in text or 'pdfFromURL"' in text:
         failures.append(f'{name} does not print its report through the Decompress service')
+    if name == 'DCMPix+EncapsulatedDocuments.swift' and 'DecompressService.shared?.updateReportPDF(' not in text:
+        failures.append('the shared renderer does not print through the Decompress service')
+    if name == 'PrintSelection+DatabaseSelection.swift' and ('StructuredReportRenderer.convert(' not in text or 'dsr2html' in text):
+        failures.append('the print of the selection converts a report another way than the viewer')
 
 for failure in failures:
     print('FAIL: ' + failure)

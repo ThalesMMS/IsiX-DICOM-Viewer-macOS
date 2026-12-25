@@ -46,6 +46,7 @@
 
 import Cocoa
 import IsiXGeometry
+import IsiXImaging
 
 // The file-level static and macro of the former CPRStretchedView.m.
 private let deg2rad: Float = Float(Double.pi / 180.0)
@@ -92,15 +93,6 @@ private func roiPopMatrix() { ROICanvas.current?.popMatrix() }
 private func roiScalef(_ x: Float, _ y: Float, _ z: Float) { ROICanvas.current?.scale(x: Double(x), y: Double(y), z: Double(z)) }
 private func roiTranslatef(_ x: Float, _ y: Float, _ z: Float) { ROICanvas.current?.translate(x: Double(x), y: Double(y), z: Double(z)) }
 private func roiMultMatrixd(_ m: UnsafePointer<Double>) { ROICanvas.current?.mult(m) }
-
-/// A float converted to int as the arm64 code of the former C did (fcvtzs):
-/// toward zero, saturated, NaN to 0; a Swift conversion traps instead.
-private func cInt32(_ x: Double) -> Int32 {
-    if x.isNaN { return 0 }
-    if x >= 2147483647.0 { return Int32.max }
-    if x <= -2147483648.0 { return Int32.min }
-    return Int32(x)
-}
 
 /// A double converted to NSUInteger as the arm64 code of the former C did
 /// (fcvtzu): toward zero, saturated, NaN and negatives to 0.
@@ -202,6 +194,10 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
 
     private var _transverseVerticalLines: NSMutableDictionary? = nil
     private var _transversePlaneRuns: NSMutableDictionary? = nil
+    /// The path, as it was, and the width of the sections those lines were
+    /// computed for; no path when there are none.
+    private var _transverseSectionsPath: CPRCurvedPath? = nil
+    private var _transverseSectionsWidth: CGFloat = 0
 
     /// The display info stores on what plane and where in 3D the mouse position
     /// dots are, but we want to cache where the dots should be drawn in this view.
@@ -299,6 +295,7 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
             if volumeData !== _volumeData {
                 _generator?.delegate = nil
                 _volumeData = volumeData
+                lastRequest = nil
                 _generator = CPRGenerator(volumeData: _volumeData)
                 _generator?.delegate = self
                 self._setNeedsNewRequest()
@@ -336,16 +333,15 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
     @objc public dynamic var clippingRangeMode: CPRViewClippingRangeMode {
         get { return _clippingRangeMode }
         set {
-            let mode = newValue
-            if mode != _clippingRangeMode {
-                _clippingRangeMode = mode
-
-                if self.curDCM != nil {
+            guard newValue != _clippingRangeMode else { return }
+            _clippingRangeMode = newValue
+            if self.curDCM != nil {
+                ReconstructionRedraw.keepingROIs(of: self) {
                     self.setFusion(Int16(truncatingIfNeeded: type(of: self)._fusionModeForCPRViewClippingRangeMode(_clippingRangeMode)),
                                    Int16(truncatingIfNeeded: self.curvedVolumeData?.pixelsDeep ?? 0))
                 }
-                self._setNeedsNewRequest()
             }
+            self._setNeedsNewRequest()
         }
     }
 
@@ -633,8 +629,6 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
         _transversePlaneRuns = NSMutableDictionary()
         _displayCrossLines = false
         _displayTransverseLines = true
-
-        NotificationCenter.default.addObserver(self, selector: #selector(_osirixUpdateVolumeDataNotification(_:)), name: .OsirixUpdateVolumeData, object: nil)
     }
 
     /// Not overridden by the former class: passes through, so that DCMView's
@@ -914,7 +908,7 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
             flattenedPath?.flatten(N3BezierDefaultFlatness)
 
             let curveLength = Float(flattenedPath?.length() ?? 0)
-            var noOfFrames = cInt32(Double(curveLength / exportTransverseSliceInterval))
+            var noOfFrames = mprInt32(Double(curveLength / exportTransverseSliceInterval))
             noOfFrames = noOfFrames &+ 1
 
             var startingDistance = curveLength - Float(noOfFrames &- 1) * exportTransverseSliceInterval
@@ -955,9 +949,7 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
                 i += 1
             }
         } else if _displayTransverseLines {
-            if (_transverseVerticalLines?.count ?? 0) == 0 {
-                self._buildTransverseVerticalLinesAndPlaneRuns()
-            }
+            self._buildTransverseVerticalLinesAndPlaneRuns()
 
             roiColor4d(1.0, 1.0, 0.0, 1.0)
 
@@ -1123,6 +1115,7 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
         if self.windowController() == nil {
             return
         }
+        if (_curvedPath?.bezierPath?.elementCount() ?? 0) < 3 { return self.lastRequest = nil } // The path was cut short once this was made.
 
         var i: UInt
         let pixArray: NSMutableArray
@@ -1136,7 +1129,7 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
         let previousRotation = self.rotation
         let previousHeight = Int32(truncatingIfNeeded: self.curDCM?.pheight ?? 0), previousWidth = Int32(truncatingIfNeeded: self.curDCM?.pwidth ?? 0)
         // An internal snapshot, independent of the list setPixels clears.
-        let previousROIs = self.curRoiList?.compactMap { ($0 as? ROI)?.copy() as? ROI }
+        let previousPix = self.curDCM, previousROIs = self.curRoiList?.compactMap { ($0 as? ROI)?.copy() as? ROI }
 
         if let curvedVolumeData = self.curvedVolumeData {
             // make sure this is around long enough so that it doesn't disapear under the old DCMPix
@@ -1168,7 +1161,9 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
             newPix?.imageObjectID = self.cprController?.originalPix?.imageObjectID
             newPix?.displayInverted = self.cprController?.originalPix?.displayInverted ?? false
             newPix?.srcFile = self.cprController?.originalPix?.srcFile
-            newPix?.annotationsDictionary = self.cprController?.originalPix?.annotationsDictionary
+            newPix?.transferFunction = self.cprController?.reformationOpacityTable
+            newPix?.takeAnnotations(from: self.cprController?.originalPix, placed: false)
+            newPix?.takeValueUnit(from: self.cprController?.originalPix)
 
             // -addObject: raised on nil.
             if let newPix = newPix {
@@ -1217,8 +1212,7 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
             let roiArray = previousROIs.map { NSArray(array: $0) }
             for element in roiArray ?? NSArray() {
                 let r = element as! ROI
-                r.pix = self.curDCM
-                r.setOriginAndSpacing(Float(self.curDCM?.pixelSpacingX ?? 0), Float(self.curDCM?.pixelSpacingY ?? 0), NSMakePoint(CGFloat(self.curDCM?.originX ?? 0), CGFloat(self.curDCM?.originY ?? 0)), false, false)
+                r.followPath(from: previousPix, to: self.curDCM)
                 r.curView = self
             }
 
@@ -1371,6 +1365,7 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
     }
 
     public override dynamic func mouseDown(with event: NSEvent) {
+        self.cprController?.pathSteps.end()
         // The Stenosis tool, when on, takes the drags of this view.
         if self.cprController?.stenosisTool?.handleMouseDown(event, in: self) == true {
             return
@@ -1427,17 +1422,22 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
             exportTransverseSliceInterval = Float(self.cprController?.exportTransverseSliceInterval ?? 0)
         }
 
-        if exportTransverseSliceInterval == 0 && _displayTransverseLines && cMIN(centerTransverseLineDistance, centerTransverseRunDistance) < 5.0 {
+        // Only the left button edits the path. The release of the right one
+        // does not reach mouseUp:, which ends an edit, and the other buttons
+        // have a tool of their own, over the lines and the nodes too.
+        let edits = event.type == .leftMouseDown
+
+        if edits && exportTransverseSliceInterval == 0 && _displayTransverseLines && cMIN(centerTransverseLineDistance, centerTransverseRunDistance) < 5.0 {
             self._sendWillEditCurvedPath()
             _draggingTransverse = true
             self.mouseMoved(with: event)
-        } else if exportTransverseSliceInterval == 0 && _displayTransverseLines && cMIN(outsideTransverseLineDistance, outsideTransverseRunDistance) < 10.0 {
+        } else if edits && exportTransverseSliceInterval == 0 && _displayTransverseLines && cMIN(outsideTransverseLineDistance, outsideTransverseRunDistance) < 10.0 {
             self._sendWillEditCurvedPath()
             _draggingTransverseSpacing = true
             self.mouseMoved(with: event)
         } else {
             i = 0
-            while i < (_curvedPath?.nodes.count ?? 0) {
+            while edits && i < (_curvedPath?.nodes.count ?? 0) {
                 relativePosition = _curvedPath?.relativePositionForNode(at: UInt(bitPattern: i)) ?? 0
                 if N3VectorDistance(pixVector, self._centerlinePixVector(forRelativePosition: relativePosition)) < 10 {
                     if i == 0 || i == (_curvedPath?.nodes.count ?? 0) - 1 {
@@ -1461,7 +1461,7 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
 
             // Without a centerline there is no closest point: the zero vector
             // made a click near the origin insert a node.
-            if _isDraggingNode == false, let closest = self._closestCenterlinePoint(toPixVector: pixVector), closest.distance < 5.0 {
+            if edits && _isDraggingNode == false, let closest = self._closestCenterlinePoint(toPixVector: pixVector), closest.distance < 5.0 {
                 _isDraggingNode = true
                 _isEditingDraggedNode = true
                 self._sendWillEditCurvedPath()
@@ -1479,46 +1479,19 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
                 var clickCount = 1
 
                 if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .leftMouseUp || event.type == .rightMouseUp {
-                    clickCount = event.clickCount
+                    clickCount = ViewROIEditing.clickCount(event.clickCount)
                 }
 
                 if clickCount == 2 {
                     var tempPt = self.convert(event.locationInWindow, from: nil)
                     tempPt = self.convert(fromNSView2GL: tempPt)
 
-                    let windowController = self.cprController
-
                     let tool = self.getTool(event)
 
                     if self.roiTool(tool) && self.click(inROI: tempPt) != nil {
                         self.cprController?.roiGetInfo(self)
-                    } else if frameZoomed.boolValue == false {
-                        splitPosition.0 = cInt32(Double((windowController?.mprView1?.frame.origin.x ?? 0) + (windowController?.mprView1?.frame.size.width ?? 0))) // vert
-                        splitPosition.1 = cInt32(Double((windowController?.mprView1?.frame.origin.y ?? 0) + (windowController?.mprView1?.frame.size.height ?? 0))) // hori12
-                        splitPosition.2 = cInt32(Double((windowController?.mprView3?.frame.origin.y ?? 0) + (windowController?.mprView3?.frame.size.height ?? 0))) // horiz2
-
-                        frameZoomed = ObjCBool(true)
-
-                        windowController?.verticalSplit?.setPosition(windowController?.verticalSplit?.minPossiblePositionOfDivider(at: 0) ?? 0, ofDividerAt: 0)
-                        windowController?.horizontalSplit1?.setPosition(windowController?.horizontalSplit1?.minPossiblePositionOfDivider(at: 0) ?? 0, ofDividerAt: 0)
-                        windowController?.horizontalSplit2?.setPosition(windowController?.horizontalSplit2?.minPossiblePositionOfDivider(at: 0) ?? 0, ofDividerAt: 0)
                     } else {
-                        frameZoomed = ObjCBool(false)
-                        windowController?.verticalSplit?.setPosition(CGFloat(splitPosition.0), ofDividerAt: 0)
-                        windowController?.horizontalSplit1?.setPosition(CGFloat(splitPosition.1), ofDividerAt: 0)
-                        windowController?.horizontalSplit2?.setPosition(CGFloat(splitPosition.2), ofDividerAt: 0)
-
-                        windowController?.mprView1?.restoreCamera()
-                        windowController?.mprView1?.camera?.forceUpdate = true
-                        windowController?.mprView1?.updateViewMPR()
-
-                        windowController?.mprView2?.restoreCamera()
-                        windowController?.mprView2?.camera?.forceUpdate = true
-                        windowController?.mprView2?.updateViewMPR()
-
-                        windowController?.mprView3?.restoreCamera()
-                        windowController?.mprView3?.camera?.forceUpdate = true
-                        windowController?.mprView3?.updateViewMPR()
+                        cprController?.togglePaneZoom(ofPlane: nil)
                     }
                 } else {
                     if self.roiTool(self.horos_currentTool) {
@@ -1628,9 +1601,8 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
     }
 
     public override dynamic func keyDown(with theEvent: NSEvent) {
-        if ((theEvent.characters as NSString?)?.length ?? 0) == 0 { return }
-
-        let c = (theEvent.characters! as NSString).character(at: 0)
+        // 0 for a dead key: the superclass finds the hot key it may be.
+        let c = theEvent.characters?.utf16.first ?? 0
 
         if (Int(c) == NSDeleteCharacter || Int(c) == NSDeleteFunctionKey) && _isDraggingNode && _draggedNode != -1 {
             // Delete node
@@ -1649,53 +1621,39 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
     }
 
     public override dynamic func scrollWheel(with theEvent: NSEvent) {
-        // Scroll/Move transverse lines
-        if theEvent.modifierFlags.contains(.option) {
-            let transverseSectionPosition = cMIN(cMAX((_curvedPath?.transverseSectionPosition ?? 0) + theEvent.deltaY * 0.002, 0.0), 1.0)
+        // A step that leaves the path as it is, as two fingers laid on the trackpad, is no edit.
+        guard let path = _curvedPath, theEvent.deltaY != 0 else { return }
 
-            self._sendWillEditCurvedPath()
-            _curvedPath?.transverseSectionPosition = transverseSectionPosition
-            self._sendDidEditCurvedPath()
-
-            self._setNeedsNewRequest()
-            self.needsDisplay = true
-        }
-
-        // Scroll/Move transverse lines
-        else if theEvent.modifierFlags.contains(.command) {
-            var factor: Float = 0.4
-
-            if (self.curDCM?.pixelSpacingX ?? 0) != 0 {
-                factor = Float(self.curDCM.pixelSpacingX)
-            }
-
-            let transverseSectionSpacing = cMIN(cMAX((_curvedPath?.transverseSectionSpacing ?? 0) + theEvent.deltaY * CGFloat(factor), 0.0), 300)
-
-            self._sendWillEditCurvedPath()
-            _curvedPath?.transverseSectionSpacing = transverseSectionSpacing
-            self._sendDidEditCurvedPath()
-
-            self._setNeedsNewRequest()
-            self.needsDisplay = true
-        }
-
-        // Scroll/push the curve in and out
-        else if theEvent.modifierFlags.contains(.control) {
-            self._pushBezierPath(theEvent.deltaY * 0.4)
+        if theEvent.modifierFlags.contains(.option) { // Scroll/Move transverse lines
+            let position = cMIN(cMAX(path.transverseSectionPosition + theEvent.deltaY * 0.002, 0.0), 1.0)
+            if position == path.transverseSectionPosition { return }
+            self._wheelStep(.sectionPosition, theEvent) { path.transverseSectionPosition = position }
+        } else if theEvent.modifierFlags.contains(.command) { // Scroll/Move transverse lines
+            let pixel = Float(self.curDCM?.pixelSpacingX ?? 0), factor: Float = pixel != 0 ? pixel : 0.4
+            let spacing = cMIN(cMAX(path.transverseSectionSpacing + theEvent.deltaY * CGFloat(factor), 0.0), 300)
+            if spacing == path.transverseSectionSpacing { return }
+            self._wheelStep(.sectionSpacing, theEvent) { path.transverseSectionSpacing = spacing }
+        } else if theEvent.modifierFlags.contains(.control) { // Scroll/push the curve in and out
+            if path.nodes.count == 0 { return }
+            self._wheelStep(.push, theEvent) { self._pushBezierPath(theEvent.deltaY * 0.4) }
         } else {
-            var initialNormal: N3Vector
-            let angle: CGFloat
-
-            angle = theEvent.deltaY * CGFloat(Double.pi / 180)
-
-            initialNormal = _curvedPath?.initialNormal ?? N3Vector()
-            initialNormal = N3VectorApplyTransform(initialNormal, N3AffineTransformMakeRotationAroundVector(angle, _curvedPath?.bezierPath?.tangentAtStart() ?? N3Vector()))
-
-            self._sendWillEditCurvedPath()
-            _curvedPath?.initialNormal = initialNormal
-            self._sendDidEditCurvedPath()
-            self._setNeedsNewRequest()
+            // Turn the curve about itself: a path without a direction does not turn.
+            let tangent = path.bezierPath?.tangentAtStart() ?? N3Vector()
+            if N3VectorIsZero(tangent) { return }
+            let turned = N3VectorApplyTransform(path.initialNormal, N3AffineTransformMakeRotationAroundVector(theEvent.deltaY * (CGFloat.pi / 180), tangent))
+            self._wheelStep(.turn, theEvent) { path.initialNormal = turned }
         }
+    }
+
+    /// A wheel step that changes the path. Those of one scroll are one edit to undo.
+    private func _wheelStep(_ adjustment: CurvedPathAdjustment, _ event: NSEvent, _ change: () -> Void) {
+        let controller = self.cprController
+        controller?.pathSteps.beginStep(from: self, adjustment, at: event.timestamp)
+        self._sendWillEditCurvedPath()
+        change()
+        self._sendDidEditCurvedPath()
+        controller?.pathSteps.endStep()
+        self._setNeedsNewRequest()
     }
 
     // MARK: - Private
@@ -1762,13 +1720,8 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
 
             request.interpolationMode = self.cprController?.selectedInterpolationMode ?? 0
 
-            if self.cprController?.viewsPosition == Int(VerticalPosition.rawValue) {
-                request.pixelsWide = cUInt(Double(self.bounds.size.height) * _extraWidthFactor)
-                request.pixelsHigh = cUInt(Double(self.bounds.size.width) * _extraWidthFactor)
-            } else {
-                request.pixelsWide = cUInt(Double(self.bounds.size.width) * _extraWidthFactor)
-                request.pixelsHigh = cUInt(Double(self.bounds.size.height) * _extraWidthFactor)
-            }
+            request.pixelsWide = cUInt(Double(pictureFrame.width) * _extraWidthFactor)
+            request.pixelsHigh = cUInt(Double(pictureFrame.height) * _extraWidthFactor)
 
             request.slabWidth = _curvedPath?.thickness ?? 0
 
@@ -1792,6 +1745,9 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
                 self.lastRequest = request
             }
         } else {
+            // The same path asks again when it comes back, and what is being made is not shown.
+            self.lastRequest = nil
+            _generator?.cancelOutstandingRequests()
             self.setPixels(nil, files: nil, rois: nil, firstImage: 0, level: CChar(UInt8(ascii: "i")), reset: true)
         }
 
@@ -1809,11 +1765,13 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
         }
     }
 
+    /// The view's frame along and across the path, which the Vertical arrangement shows upright.
+    private var pictureFrame: CurvedReformatFrame {
+        CurvedReformatFrame(view: self.bounds.size, upright: self.cprController?.viewsPosition == ViewsPosition(VerticalPosition.rawValue))
+    }
+
     private func _updateGeneratedHeight() {
-        let newGeneratedHeight: CGFloat
-
-        newGeneratedHeight = ((_curvedPath?.bezierPath?.length() ?? 0) / NSWidth(self.bounds)) * NSHeight(self.bounds)
-
+        let newGeneratedHeight = pictureFrame.heightCovered(pathLength: _curvedPath?.bezierPath?.length() ?? 0)
         if newGeneratedHeight != _generatedHeight {
             _generatedHeight = newGeneratedHeight
             if _delegate?.responds(to: #selector(CPRViewDelegate.cprViewDidChangeGeneratedHeight(_:))) ?? false {
@@ -2027,8 +1985,11 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
         topPlane = N3PlaneMake(N3VectorAdd(midHeightPoint, N3VectorScalarMultiply(projectionNormal, halfHeight * 1e2)), projectionNormal) // make the virtual top and bottom of the world be real far away
         bottomPlane = N3PlaneMake(N3VectorAdd(midHeightPoint, N3VectorScalarMultiply(projectionNormal, -halfHeight * 1e2)), projectionNormal)
 
+        // ARC does not release what a Create function hands over.
         flattenedBezierCore = N3BezierCoreCreateFlattenedCopy(_curvedPath?.bezierPath?.n3BezierCore(), N3BezierDefaultFlatness)
+        defer { N3BezierCoreRelease(flattenedBezierCore) }
         projectedBezierCore = N3BezierCoreCreateCopyProjectedToPlane(flattenedBezierCore, N3PlaneMake(N3VectorZero, projectionNormal))
+        defer { N3BezierCoreRelease(projectedBezierCore) }
         projectedBezierLength = N3BezierCoreLength(projectedBezierCore)
         sampleSpacing = projectedBezierLength / CGFloat(pixelsWide)
 
@@ -2238,8 +2199,11 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
         topPlane = N3PlaneMake(N3VectorAdd(midHeightPoint, N3VectorScalarMultiply(projectionNormal, halfHeight)), projectionNormal)
         bottomPlane = N3PlaneMake(N3VectorAdd(midHeightPoint, N3VectorScalarMultiply(projectionNormal, -halfHeight)), projectionNormal)
 
+        // ARC does not release what a Create function hands over.
         flattenedBezierCore = N3BezierCoreCreateFlattenedCopy(_curvedPath?.bezierPath?.n3BezierCore(), N3BezierDefaultFlatness)
+        defer { N3BezierCoreRelease(flattenedBezierCore) }
         projectedBezierCore = N3BezierCoreCreateCopyProjectedToPlane(flattenedBezierCore, N3PlaneMake(N3VectorZero, projectionNormal))
+        defer { N3BezierCoreRelease(projectedBezierCore) }
         projectedBezierLength = N3BezierCoreLength(projectedBezierCore)
         sampleSpacing = projectedBezierLength / CGFloat(pixelsWide)
 
@@ -2608,6 +2572,8 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
         return _planeColors?.value(forKey: planeName as String) as? NSColor
     }
 
+    /// Does nothing while the lines are those of the path and of the width of
+    /// the sections. An edit made in this view changes its path in place.
     private func _buildTransverseVerticalLinesAndPlaneRuns() {
         var verticalLine: UInt = 0
         var planeRun: _CPRStretchedViewPlaneRun?
@@ -2615,6 +2581,15 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
         let t = self.cprController?.middleTransverseView
         var transverseWidth = CGFloat(Float(t?.curDCM?.pwidth ?? 0) / (t?.pixelsPerMm() ?? 0))
         transverseWidth /= CGFloat(self.pixelSpacingY)
+
+        // The bits: without a transverse view the width is not a number.
+        if let path = _curvedPath, let built = _transverseSectionsPath, transverseWidth.bitPattern == _transverseSectionsWidth.bitPattern,
+           path.hasSameTransverseSections(as: built) {
+            return
+        }
+        self._clearTransversePlanes()
+        _transverseSectionsPath = _curvedPath?.copy() as? CPRCurvedPath
+        _transverseSectionsWidth = transverseWidth
 
         planeRun = self._limitedRun(forRelativePosition: _curvedPath?.transverseSectionPosition ?? 0, verticalLineIndex: &verticalLine, lengthFromCenterline: transverseWidth)
         if let planeRun = planeRun {
@@ -2641,6 +2616,7 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
     private func _clearTransversePlanes() {
         _transverseVerticalLines?.removeAllObjects()
         _transversePlaneRuns?.removeAllObjects()
+        _transverseSectionsPath = nil
     }
 
     private func _centerlinePixVector(forRelativePosition relativePosition: CGFloat) -> N3Vector {
@@ -2726,31 +2702,17 @@ public final class CPRStretchedView: DCMView, @MainActor CPRGeneratorDelegate {
     }
 
     private func _pushBezierPath(_ distance: CGFloat) {
-        var i: Int
-        var relativePosition: CGFloat
-        var tangent: N3Vector
-        var normal: N3Vector
-        var newNode: N3Vector
-
-        self._sendWillEditCurvedPath()
-        i = 0
-        while i < (_curvedPath?.nodes.count ?? 0) {
-            relativePosition = _curvedPath?.relativePositionForNode(at: UInt(bitPattern: i)) ?? 0
-
-            tangent = _curvedPath?.bezierPath?.tangent(atRelativePosition: relativePosition) ?? N3Vector()
-            normal = N3VectorNormalize(N3VectorCrossProduct(_projectionNormal, tangent))
-
-            newNode = N3VectorAdd((_curvedPath?.nodes.object(at: i) as? NSValue)?.n3VectorValue() ?? N3Vector(), N3VectorScalarMultiply(normal, distance))
-            _curvedPath?.moveNode(at: i, to: newNode)
-            i += 1
+        guard let path = _curvedPath else { return }
+        // Every node goes along the normal of the curve as it was: moved one
+        // by one, each took the normal of a curve bent by those before it.
+        let pushed = (0..<path.nodes.count).map { i -> N3Vector in
+            let tangent = path.bezierPath?.tangent(atRelativePosition: path.relativePositionForNode(at: UInt(i))) ?? N3Vector()
+            let normal = N3VectorNormalize(N3VectorCrossProduct(_projectionNormal, tangent))
+            return N3VectorAdd((path.nodes.object(at: i) as? NSValue)?.n3VectorValue() ?? N3Vector(), N3VectorScalarMultiply(normal, distance))
         }
-        self._sendDidEditCurvedPath()
-    }
-
-    @objc(_osirixUpdateVolumeDataNotification:)
-    private dynamic func _osirixUpdateVolumeDataNotification(_ notification: Notification) {
-        self.lastRequest = nil
-        self._setNeedsNewRequest()
+        path.rebuildingPathOnce {
+            for (i, node) in pushed.enumerated() { path.moveNode(at: i, to: node) }
+        }
     }
 }
 

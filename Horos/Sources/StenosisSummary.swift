@@ -23,7 +23,13 @@ import IsiXImaging
 /// numbers, and a line says how many. When the calcium exclusion took one
 /// outside the reference, the narrowest lumen may be among them: the minimum
 /// and the degrees carry a dagger, and the line says the stenosis is at
-/// least that severe. The rule says where the lumen stops, at the share of
+/// least that severe. Sections without contrast at the centerline are left
+/// out and counted too, on a line that says what they may be: an occlusion, a
+/// critical stenosis or a centerline outside the vessel. One of them outside
+/// the reference puts the same dagger on the numbers, which are then those of
+/// the lumen beside it. A vessel wider than the limit of the measure is cut
+/// there: every number such a section comes into carries a double dagger, and
+/// a line gives the limit and says those numbers are not reliable. The rule says where the lumen stops, at the share of
 /// each section's own centerline intensity, and what calcium is left out even
 /// where the lumen surrounds it: what is also brighter than the same share of
 /// the intensity in the middle of the reference's lumen. Under it, a line says
@@ -62,38 +68,49 @@ struct StenosisSummary {
 
     /// The numbers, a line each, and under them the meaning of the asterisk
     /// when a lumen corrected by hand comes into any of them, and of the
-    /// dagger when the narrowest lumen may be among the sections left out.
+    /// dagger when the narrowest lumen may be among the sections left out,
+    /// and of the double dagger when the limit of the measure cut a lumen.
     var numbers: [String] {
-        let bound = result.takenByCalciumOutsideReference
-        func marked(_ line: String, _ corrected: Bool, _ atLeast: Bool = false) -> String {
-            line + (corrected ? " *" : "") + (atLeast ? " †" : "")
+        let bound = result.takenByCalciumOutsideReference || result.withoutContrastOutsideReference
+        func marked(_ line: String, _ corrected: Bool, _ atLeast: Bool = false, cut: Bool) -> String {
+            line + (corrected ? " *" : "") + (atLeast ? " †" : "") + (cut ? " ‡" : "")
         }
         let byArea = result.minimumCorrected || result.referenceCorrected
         let byDiameter = result.minimumDiameterCorrected || result.referenceCorrected
+        let cutByArea = result.minimumAtLimit || result.referenceAtLimit
+        let cutByDiameter = result.minimumDiameterAtLimit || result.referenceAtLimit
         var lines = coronary.map { proximal, distal in [
-            marked(String(format: NSLocalizedString("Stenosis by diameter: %@ %%", comment: "Stenosis summary of a coronary artery: the degree, (1 − minimum diameter / reference diameter) × 100"), decimal(0, result.nascetByDiameter)), byDiameter, bound),
-            marked(String(format: NSLocalizedString("Minimum diameter: %@ mm (equivalent %@ mm)", comment: "Stenosis summary"), decimal(2, result.minimumDiameter), decimal(2, result.equivalentDiameter)), result.minimumDiameterCorrected, bound),
-            marked(String(format: NSLocalizedString("Reference diameter: %@ mm at the narrowest, between proximal %@ mm and distal %@ mm", comment: "Stenosis summary of a coronary artery: the reference diameter interpolated at the narrowest section, then the mean diameters of the proximal and of the distal reference"), decimal(2, result.referenceDiameter), decimal(2, proximal.diameter), decimal(2, distal.diameter)), result.referenceCorrected),
-            marked(String(format: NSLocalizedString("Stenosis by area: %@ %%", comment: "Stenosis summary of a coronary artery: (1 − minimum area / reference area) × 100"), decimal(0, result.nascetByArea)), byArea, bound),
-            marked(String(format: NSLocalizedString("Minimum area: %@ mm² at %@ mm", comment: "Stenosis summary"), decimal(1, result.minimumArea), decimal(1, result.minimumPosition)), result.minimumCorrected, bound),
-            marked(String(format: NSLocalizedString("Reference area: %@ mm² at the narrowest, between proximal %@ mm² (%@–%@ mm) and distal %@ mm² (%@–%@ mm)", comment: "Stenosis summary of a coronary artery: the reference area interpolated at the narrowest section, then the mean area of the proximal reference with where it lies along the stretch, and the same of the distal one"), decimal(1, result.referenceArea), decimal(1, proximal.area), decimal(1, proximal.range.lowerBound), decimal(1, proximal.range.upperBound), decimal(1, distal.area), decimal(1, distal.range.lowerBound), decimal(1, distal.range.upperBound)), result.referenceCorrected),
-            marked(String(format: NSLocalizedString("Mean area of the stretch: %@ mm²", comment: "Stenosis summary"), decimal(1, result.meanArea)), result.correctedCount > 0),
+            marked(String(format: NSLocalizedString("Stenosis by diameter: %@ %%", comment: "Stenosis summary of a coronary artery: the degree, (1 − minimum diameter / reference diameter) × 100"), decimal(0, result.nascetByDiameter)), byDiameter, bound, cut: cutByDiameter),
+            marked(String(format: NSLocalizedString("Minimum diameter: %@ mm (equivalent %@ mm)", comment: "Stenosis summary"), decimal(2, result.minimumDiameter), decimal(2, result.equivalentDiameter)), result.minimumDiameterCorrected, bound, cut: result.minimumDiameterAtLimit || result.minimumAtLimit),
+            marked(String(format: NSLocalizedString("Reference diameter: %@ mm at the narrowest, between proximal %@ mm and distal %@ mm", comment: "Stenosis summary of a coronary artery: the reference diameter interpolated at the narrowest section, then the mean diameters of the proximal and of the distal reference"), decimal(2, result.referenceDiameter), decimal(2, proximal.diameter), decimal(2, distal.diameter)), result.referenceCorrected, cut: result.referenceAtLimit),
+            marked(String(format: NSLocalizedString("Stenosis by area: %@ %%", comment: "Stenosis summary of a coronary artery: (1 − minimum area / reference area) × 100"), decimal(0, result.nascetByArea)), byArea, bound, cut: cutByArea),
+            marked(String(format: NSLocalizedString("Minimum area: %@ mm² at %@ mm", comment: "Stenosis summary"), decimal(1, result.minimumArea), decimal(1, result.minimumPosition)), result.minimumCorrected, bound, cut: result.minimumAtLimit),
+            marked(String(format: NSLocalizedString("Reference area: %@ mm² at the narrowest, between proximal %@ mm² (%@–%@ mm) and distal %@ mm² (%@–%@ mm)", comment: "Stenosis summary of a coronary artery: the reference area interpolated at the narrowest section, then the mean area of the proximal reference with where it lies along the stretch, and the same of the distal one"), decimal(1, result.referenceArea), decimal(1, proximal.area), decimal(1, proximal.range.lowerBound), decimal(1, proximal.range.upperBound), decimal(1, distal.area), decimal(1, distal.range.lowerBound), decimal(1, distal.range.upperBound)), result.referenceCorrected, cut: result.referenceAtLimit),
+            marked(String(format: NSLocalizedString("Mean area of the stretch: %@ mm²", comment: "Stenosis summary"), decimal(1, result.meanArea)), result.correctedCount > 0, cut: result.atLimitCount > 0),
         ] } ?? [
-            marked(String(format: NSLocalizedString("Minimum area: %@ mm² at %@ mm", comment: "Stenosis summary"), decimal(1, result.minimumArea), decimal(1, result.minimumPosition)), result.minimumCorrected, bound),
-            marked(String(format: NSLocalizedString("Reference area: %@ mm² (%@–%@ mm)", comment: "Stenosis summary"), decimal(1, result.referenceArea), decimal(1, reference.lowerBound), decimal(1, reference.upperBound)), result.referenceCorrected),
-            marked(String(format: NSLocalizedString("Mean area of the stretch: %@ mm²", comment: "Stenosis summary"), decimal(1, result.meanArea)), result.correctedCount > 0),
-            marked(String(format: NSLocalizedString("NASCET by area: %@ %%", comment: "Stenosis summary"), decimal(0, result.nascetByArea)), byArea, bound),
-            marked(String(format: NSLocalizedString("Minimum diameter: %@ mm (equivalent %@ mm)", comment: "Stenosis summary"), decimal(2, result.minimumDiameter), decimal(2, result.equivalentDiameter)), result.minimumDiameterCorrected || result.minimumCorrected, bound),
-            marked(String(format: NSLocalizedString("Reference diameter: %@ mm", comment: "Stenosis summary"), decimal(2, result.referenceDiameter)), result.referenceCorrected),
-            marked(String(format: NSLocalizedString("NASCET by diameter: %@ %%", comment: "Stenosis summary"), decimal(0, result.nascetByDiameter)), byDiameter, bound),
+            marked(String(format: NSLocalizedString("Minimum area: %@ mm² at %@ mm", comment: "Stenosis summary"), decimal(1, result.minimumArea), decimal(1, result.minimumPosition)), result.minimumCorrected, bound, cut: result.minimumAtLimit),
+            marked(String(format: NSLocalizedString("Reference area: %@ mm² (%@–%@ mm)", comment: "Stenosis summary"), decimal(1, result.referenceArea), decimal(1, reference.lowerBound), decimal(1, reference.upperBound)), result.referenceCorrected, cut: result.referenceAtLimit),
+            marked(String(format: NSLocalizedString("Mean area of the stretch: %@ mm²", comment: "Stenosis summary"), decimal(1, result.meanArea)), result.correctedCount > 0, cut: result.atLimitCount > 0),
+            marked(String(format: NSLocalizedString("NASCET by area: %@ %%", comment: "Stenosis summary"), decimal(0, result.nascetByArea)), byArea, bound, cut: cutByArea),
+            marked(String(format: NSLocalizedString("Minimum diameter: %@ mm (equivalent %@ mm)", comment: "Stenosis summary"), decimal(2, result.minimumDiameter), decimal(2, result.equivalentDiameter)), result.minimumDiameterCorrected || result.minimumCorrected, bound, cut: result.minimumDiameterAtLimit || result.minimumAtLimit),
+            marked(String(format: NSLocalizedString("Reference diameter: %@ mm", comment: "Stenosis summary"), decimal(2, result.referenceDiameter)), result.referenceCorrected, cut: result.referenceAtLimit),
+            marked(String(format: NSLocalizedString("NASCET by diameter: %@ %%", comment: "Stenosis summary"), decimal(0, result.nascetByDiameter)), byDiameter, bound, cut: cutByDiameter),
         ]
         if result.correctedCount > 0 {
             lines.append(String(format: NSLocalizedString("* With the lumen corrected by hand (sections corrected: %@)", comment: "Stenosis summary: what the asterisk after a number means; the argument is how many sections of the stretch were corrected"), String(result.correctedCount)))
         }
+        if result.atLimitCount > 0 {
+            lines.append(String(format: NSLocalizedString("‡ Lumen cut at %@ mm from the centerline, the limit of this measure (sections: %@): the vessel goes past it, and the areas, diameters and percentages marked are not reliable", comment: "Stenosis summary: what the double dagger after a number means; the first argument is how far from the centerline the measure looks for lumen, the second how many sections of the stretch have a lumen that goes on past it"), decimal(1, settings.maxRadius), String(result.atLimitCount)))
+        }
         if result.takenByCalciumCount > 0 {
-            lines.append(bound
+            lines.append(result.takenByCalciumOutsideReference
                 ? String(format: NSLocalizedString("† Sections left out, no lumen after the calcium exclusion: %@; the narrowest lumen may be among them, so the stenosis is at least this severe", comment: "Stenosis summary: what the dagger after the minimum and the degrees means; the argument is how many sections lost their whole lumen to the calcium limit and its margin, some of them outside the reference, and are not in the numbers above"), String(result.takenByCalciumCount))
                 : String(format: NSLocalizedString("Sections left out, no lumen after the calcium exclusion: %@", comment: "Stenosis summary: how many sections lost their whole lumen to the calcium limit and its margin, and are not in the numbers above"), String(result.takenByCalciumCount)))
+        }
+        if result.withoutContrastCount > 0 {
+            lines.append(result.withoutContrastOutsideReference
+                ? String(format: NSLocalizedString("† Sections left out, no contrast at the centerline: %@; it may be an occlusion, a critical stenosis or a centerline outside the vessel, so the stenosis may be more severe than this", comment: "Stenosis summary: what the dagger after the minimum and the degrees means; the argument is how many sections had no contrast at the centerline, some of them outside the reference, and are not in the numbers above"), String(result.withoutContrastCount))
+                : String(format: NSLocalizedString("Sections left out, no contrast at the centerline: %@; it may be an occlusion, a critical stenosis or a centerline outside the vessel", comment: "Stenosis summary: how many sections, all of them in the reference, had no contrast at the centerline, and are not in the numbers above"), String(result.withoutContrastCount)))
         }
         if result.takenByHandCount > 0 {
             lines.append(String(format: NSLocalizedString("Sections left out, erased whole by hand: %@", comment: "Stenosis summary: how many sections had their whole lumen erased by hand, and are not in the numbers above"), String(result.takenByHandCount)))
@@ -128,8 +145,9 @@ struct StenosisSummary {
 
     /// The plaque of a stretch measured with plaque limits: its volume and
     /// the share of the vessel it takes, then each band with the limits it
-    /// was read with, and how many sections had no fat around the vessel to
-    /// end its wall, which are left out. When none has, that it was not
+    /// was read with, how many sections without contrast are in it, and how
+    /// many sections are left out: with no lumen, or with no fat around the
+    /// vessel to end its wall. When none has a wall, that it was not
     /// measured. Nothing for a stretch measured without the limits.
     var plaqueLines: [String] {
         guard let limits = settings.plaque else { return [] }
@@ -146,8 +164,14 @@ struct StenosisSummary {
             String(format: NSLocalizedString("Fibrous (%@ to %@ HU): %@ mm³, %@ %%", comment: "Stenosis summary: a band of the plaque by its intensity, its volume and its share of the plaque"), hu(limits.bands[1]), hu(limits.bands[2]), band(2).0, band(2).1),
             String(format: NSLocalizedString("Calcium (above %@ HU): %@ mm³, %@ %%", comment: "Stenosis summary: a band of the plaque by its intensity, its volume and its share of the plaque"), hu(limits.bands[2]), band(3).0, band(3).1),
         ]
+        if plaque.occludedCount > 0 {
+            lines.append(String(format: NSLocalizedString("Sections without contrast at the centerline, counted as plaque out to the fat: %@", comment: "Stenosis summary of a coronary artery: how many sections of the volume of the plaque had no contrast at the centerline, as in an occlusion, where the whole vessel is taken for plaque"), String(plaque.occludedCount)))
+        }
+        if plaque.withoutLumenCount > 0 {
+            lines.append(String(format: NSLocalizedString("Sections without lumen left out of the plaque, their vessel could not be told apart: %@ of %@", comment: "Stenosis summary of a coronary artery: how many sections had no lumen and are not in the volume of the plaque, because the vessel could not be told from what is around it, or something in it is as bright as a lumen, of how many sections of the stretch"), String(plaque.withoutLumenCount), String(plaque.stretchCount)))
+        }
         if plaque.withoutWallCount > 0 {
-            lines.append(String(format: NSLocalizedString("Sections left out of the plaque, no fat around the vessel to end its wall: %@ of %@", comment: "Stenosis summary: how many sections with a lumen had no outer wall to find, of how many sections with a lumen"), String(plaque.withoutWallCount), String(plaque.withoutWallCount + plaque.sectionCount)))
+            lines.append(String(format: NSLocalizedString("Sections left out of the plaque, no fat around the vessel to end its wall: %@ of %@", comment: "Stenosis summary: how many sections with a lumen had no outer wall to find, of how many sections of the stretch"), String(plaque.withoutWallCount), String(plaque.stretchCount)))
         }
         return lines
     }

@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXImaging
 import PreferencePanes
 
 /// The Hot Keys preference pane: one key per viewer action, kept in the
@@ -61,6 +62,10 @@ public final class OSIHotKeysPref: NSPreferencePane {
     /// name under "action" and its key under "key". Dynamic, so that
     /// -setActions: from the pane itself notifies the binding as before.
     @objc public dynamic var actions: NSArray?
+
+    /// The key of each action as the pane showed it when it read them or
+    /// stored them last; the others were changed here.
+    private var keysAsShown: [String] = []
 
     @IBOutlet var keyTextFieldCell: NSTextFieldCell?
     @IBOutlet var arrayController: HotKeyArrayController?
@@ -147,12 +152,17 @@ public final class OSIHotKeysPref: NSPreferencePane {
     }
 
     /// Sent by HotKeyTableView: the pane is no responder. The key is the first
-    /// character typed, lowercased; an event without characters is ignored
-    /// (the former method raised on it).
+    /// character typed, lowercased, or the plain accent of a dead key, which
+    /// types nothing; an event with neither is ignored (the former method
+    /// raised on it).
     @objc(keyDown:)
     public func keyDown(_ theEvent: NSEvent) {
-        guard let characters = theEvent.charactersIgnoringModifiers?.lowercased() as NSString?, characters.length > 0 else { return }
-        setKey(String(format: "%c", Int32(characters.character(at: 0))))
+        var typed = theEvent.charactersIgnoringModifiers
+        if (theEvent.characters ?? "").isEmpty {
+            typed = KeyboardLayoutKeys.withoutDeadKeys(theEvent).map(HotKeyMap.plainForm)
+        }
+        guard let character = typed?.first else { return }
+        setKey(character.lowercased())
     }
 
     public override func willUnselect() {
@@ -170,7 +180,22 @@ public final class OSIHotKeysPref: NSPreferencePane {
 
     private func mainViewDidLoadOnMainActor() {
         OSIHotKeysPref.current = self
+        loadActions()
+        addMouseModifierList()
+    }
 
+    public override func willSelect() {
+        assumeMainActor(self) { $0.loadActions() }
+    }
+
+    /// The key an action shows, empty for none.
+    private var shownKeys: [String] {
+        (actions ?? NSArray()).map { ($0 as? NSDictionary)?.object(forKey: "key") as? String ?? "" }
+    }
+
+    /// Shows the actions with the keys the preferences give them. The pane is
+    /// made once for the whole run, so it reads them each time it is shown.
+    private func loadActions() {
         // create array of MutableDictionaries containing names of actions
         func action(_ name: String) -> NSMutableDictionary {
             NSMutableDictionary(object: name, forKey: "action" as NSString)
@@ -231,7 +256,8 @@ public final class OSIHotKeysPref: NSPreferencePane {
             action(NSLocalizedString("Set Key Image", comment: "")),
             action(NSLocalizedString("Reslice Axial", comment: "")),
             action(NSLocalizedString("Reslice Coronal", comment: "")),
-            action(NSLocalizedString("Reslice Sagittal", comment: ""))
+            action(NSLocalizedString("Reslice Sagittal", comment: "")),
+            action(NSLocalizedString("Cobb's Angle Tool", comment: "A hot key's action: chooses the Cobb's Angle ROI tool"))
         ])
 
         let keys = UserDefaults.standard.object(forKey: "HOTKEYS") as? NSDictionary
@@ -250,8 +276,7 @@ public final class OSIHotKeysPref: NSPreferencePane {
             }
         }
         self.actions = actions
-
-        addMouseModifierList()
+        keysAsShown = shownKeys
     }
 
     /// The pane grows downwards by the list's height: the nib's views keep
@@ -308,17 +333,25 @@ public final class OSIHotKeysPref: NSPreferencePane {
     }
 
     private func shouldUnselectOnMainActor() -> NSPreferencePaneUnselectReply {
-        let dict = NSMutableDictionary()
-
-        let actions = self.actions ?? NSArray()
-        for i in 0..<actions.count {
-            if let key = (actions.object(at: i) as? NSDictionary)?.object(forKey: "key") {
-                dict.setObject(NSNumber(value: Int32(i)), forKey: key as! NSCopying)
-            }
-        }
-        UserDefaults.standard.set(dict, forKey: "HOTKEYS")
-
+        storeChangedKeys()
         return super.shouldUnselect
+    }
+
+    /// Stores the keys changed since they were shown. The others stay as the
+    /// preferences have them now: they may have been loaded or synchronized
+    /// while the pane was open.
+    private func storeChangedKeys() {
+        let keys = shownKeys
+        let changed = keys.indices.filter { !keysAsShown.indices.contains($0) || keys[$0] != keysAsShown[$0] }
+        guard !changed.isEmpty else { return }
+
+        var stored = UserDefaults.standard.dictionary(forKey: "HOTKEYS") ?? [:]
+        stored = stored.filter { !changed.contains(Int(intValue($0.value))) }
+        for action in changed where !keys[action].isEmpty {
+            stored[keys[action]] = action
+        }
+        UserDefaults.standard.set(stored, forKey: "HOTKEYS")
+        keysAsShown = keys
     }
 
     public override func didUnselect() {

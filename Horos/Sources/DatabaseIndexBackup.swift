@@ -19,11 +19,27 @@ import SQLite3
 public final class DatabaseIndexBackup: NSObject {
     @objc(snapshotAtPath:metadataPath:error:)
     public static func snapshot(atPath path: String, metadataPath: String?) throws -> String {
-        let manager = FileManager.default
         let sourceURL = URL(fileURLWithPath: path)
         let folder = sourceURL.deletingLastPathComponent()
             .appendingPathComponent("Index Backups", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        return try snapshot(atPath: path, metadataPath: metadataPath, in: folder)
+    }
+
+    /// The mapping remains valid after unlinking the temporary copy. It has
+    /// no directory entry while a slow client is reading it.
+    static func sharedIndex(atPath path: String) throws -> Data {
+        let manager = FileManager.default
+        let folder = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        _ = try snapshot(atPath: path, metadataPath: nil, in: folder)
+        defer { try? manager.removeItem(at: folder) }
+        let output = folder.appendingPathComponent(URL(fileURLWithPath: path).lastPathComponent)
+        return try Data(contentsOf: output, options: .alwaysMapped)
+    }
+
+    private static func snapshot(atPath path: String, metadataPath: String?, in folder: URL) throws -> String {
+        let sourceURL = URL(fileURLWithPath: path)
+        let manager = FileManager.default
         try manager.createDirectory(at: folder, withIntermediateDirectories: true,
                                     attributes: [.posixPermissions: 0o700])
         var complete = false

@@ -176,6 +176,7 @@
 // how each projection mode has always ended up after its reset. An angle chosen
 // since then is kept; when the camera is fitted to the volume again, it is
 // moved to frame the volume as it would at 30 degrees.
+// All that is drawn is framed: a fused series can be wider than the volume.
 - (void)resetCameraKeepingViewAngle:(double)chosenViewAngle keep:(BOOL)keep fit:(BOOL)fit
 {
     vtkCamera *aCamera = _o->aCamera;

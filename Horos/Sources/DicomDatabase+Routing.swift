@@ -47,9 +47,11 @@ import AppKit
 
 public extension DicomDatabase {
 
-    /// Starts the drains of the routing queue, once for the process.
+    /// Starts the drains of the routing queue, once for the process, and goes
+    /// on with what the last run left to route from this database.
     @objc dynamic func initRouting() {
         DatabaseRouting.process.startDrains()
+        if isMainDatabase() { DatabaseRouting.process.resume(self) }
     }
 
     /// Nothing is the database's to let go: a drain reads the images it sends

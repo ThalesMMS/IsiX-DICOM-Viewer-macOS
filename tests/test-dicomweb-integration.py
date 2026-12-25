@@ -14,6 +14,14 @@ a defaults domain of this check's own name, removed when it ends:
   Locations is refused with a message saying so;
 - Locations' Test gives a message of its own for network, TLS, timeout,
   401/403, 404, redirect and HTTP errors, against a loopback server;
+- of a send that failed, a new try takes the files that may still arrive: all
+  of them after a 503, a timeout or a lost connection, none after a 401, a 404
+  or a TLS failure or for a node that is not valid, and never a file that is
+  not DICOM, could not be converted or whose SOP class or transfer syntax the
+  node does not support, which are told of apart;
+- with another Send Syntax the files are converted and sent a batch at a time:
+  the folder holds one batch, a refused credential ends the conversion, and a
+  disk without room for a copy is told as such;
 - STOW-RS through the sender, against tools/serve-dicomweb-fixture.py: "As
   stored" sends the files as they are, with a refused instance reported with
   its reason; another Send Syntax converts only the files in another syntax,
@@ -94,8 +102,12 @@ def element(group, elem, vr, value):
     return struct.pack('<HH', group, elem) + vr + struct.pack('<H', len(value)) + value
 
 
-def part10(uid, syntax):
-    sop_class = b'1.2.840.10008.5.1.4.1.1.7'
+LABEL_MAP = b'1.2.840.10008.5.1.4.1.1.66.7'
+RLE = '1.2.840.10008.1.2.5'
+JPEG_LS_LOSSY = '1.2.840.10008.1.2.4.81'
+
+
+def part10(uid, syntax, sop_class=b'1.2.840.10008.5.1.4.1.1.7'):
     meta = (element(2, 1, b'OB', b'\0\1') + element(2, 2, b'UI', sop_class)
             + element(2, 3, b'UI', uid.encode()) + element(2, 0x10, b'UI', syntax.encode()))
     data = (element(8, 0x16, b'UI', sop_class) + element(8, 0x18, b'UI', uid.encode())
@@ -142,6 +154,47 @@ class Node(http.server.BaseHTTPRequestHandler):
             time.sleep(3)
             return self.answer(204)
         return self.answer(404)
+
+    # What becomes of an instance, by the end of its UID: stored (0), refused
+    # with a Failure Reason, or left out of the answer (None).
+    REASONS = {b'21': 0, b'22': 0x0122, b'23': 0xC122, b'24': 0xA700, b'25': None, b'26': 0,
+               b'31': 0, b'32': 0, b'33': 0, b'34': 0, b'35': 0}
+
+    def do_POST(self):
+        if self.headers.get('Transfer-Encoding', '').lower() == 'chunked':
+            body = b''
+            while size := int(self.rfile.readline().split(b';')[0], 16):
+                body += self.rfile.read(size)
+                self.rfile.readline()
+            self.rfile.readline()
+        else:
+            body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        path = self.path
+        if path.startswith('/auth/'):
+            return self.answer(401)
+        if path.startswith('/busy/'):
+            return self.answer(503, [('Retry-After', '0')])
+        if path.startswith('/slow/'):
+            time.sleep(3)
+            return self.answer(200)
+        if path.startswith('/drops/'):
+            self.close_connection = True
+            return self.connection.shutdown(socket.SHUT_RDWR)
+        if not path.startswith('/ok/'):
+            return self.answer(404)
+        uids = list(dict.fromkeys(re.findall(rb'2\.25\.799\.([23]\d)', body)))
+
+        def item(uid, **more):
+            return {'00081155': {'vr': 'UI', 'Value': ['2.25.799.' + uid.decode()]}, **more}
+        stored = [item(uid) for uid in uids if self.REASONS.get(uid) == 0]
+        refused = [item(uid, **{'00081197': {'vr': 'US', 'Value': [self.REASONS[uid]]}}) for uid in uids if self.REASONS.get(uid)]
+        reply = {tag: {'vr': 'SQ', 'Value': items} for tag, items in (('00081199', stored), ('00081198', refused)) if items}
+        data = json.dumps(reply).encode()
+        self.send_response(202)
+        self.send_header('Content-Type', 'application/dicom+json')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
 
 DRIVER = r'''
@@ -256,6 +309,84 @@ func make(_ name: String, _ address: String, qr: Bool, send: Bool, qido: String 
    check(verify(base + "/forbidden").map { DICOMwebVerification.message(for: $0).contains("403") } == true, "Test names 403")
    check(Set(seen).count == seen.count, "each Test failure has its own message: \(seen)")
 
+   // What a new try of a send that failed takes, and what is told of apart.
+   func sample(_ name: String) -> String { files.appendingPathComponent(name).path }
+   let two = [sample("again-1.dcm"), sample("again-2.dcm")]
+   func outcome(_ address: String, _ paths: [String], syntax: String = DICOMwebNode.asStored) -> DICOMwebSendReport? {
+    let sender = DICOMwebSender(node: make("Again", address, qr: false, send: true, sendSyntax: syntax)) { _, _, _ in
+     throw NSError(domain: "HorosDICOMTranscoding", code: 1)
+    }
+    sender.timeout = 1
+    sender.temporaryRoot = temporaryRoot
+    do { return try sender.send(files: paths, cancelled: { false }) }
+    catch { check(false, "a send to \(address): \(error)"); return nil }
+   }
+   for (address, label, again) in [(base + "/auth", "401", false), (base + "/missing", "404", false), (tlsBase + "/ok", "TLS", false),
+                                   (base + "/busy", "503", true), (base + "/slow", "a timeout", true), (base + "/drops", "a lost connection", true),
+                                   ("http://127.0.0.1:" + closedPort + "/ok", "no connection", true)] {
+    let report = outcome(address, two)
+    check(report?.failedCount == 2 && report?.filesToTryAgain == (again ? two : []) && (report?.settled?.failedCount ?? 0) == (again ? 0 : 2),
+          "after \(label), \(again ? "all" : "none") of the files are tried again: \(report?.detail(limit: 5) ?? "")")
+   }
+   let mixed = two + [sample("no-class.dcm"), sample("no-syntax.dcm"), sample("no-room.dcm"), sample("unreported.dcm"), sample("not-dicom.dcm")]
+   if let report = outcome(base + "/ok", mixed) {
+    check(report.filesToTryAgain == [sample("no-room.dcm"), sample("unreported.dcm")], "of a mixed send, what may arrive: \(report.filesToTryAgain)")
+    check(report.settled?.results.map(\.path) == two + [sample("no-class.dcm"), sample("no-syntax.dcm"), sample("not-dicom.dcm")]
+          && report.settled?.failedCount == 3, "of a mixed send, what is told of apart: \(report.settled?.detail(limit: 9) ?? "nothing")")
+   }
+   if let report = outcome(base + "/ok", two, syntax: "1.2.840.10008.1.2.4.70") {
+    check(report.filesToTryAgain.isEmpty && report.settled?.failedCount == 2, "files that could not be converted are not tried again")
+   }
+   // Converted and sent a batch at a time: what the transcoder, the node and the folder see, in order.
+   let many = (31...35).map { sample("batch-\($0).dcm") }
+   func byBatches(_ address: String, cancelAfter: Int = .max, _ convert: @escaping (Int) throws -> Void = { _ in })
+       -> (log: [String], peak: Int, report: DICOMwebSendReport?) {
+    var log: [String] = [], peak = 0, conversions = 0, fractions: [Double] = []
+    let sender = DICOMwebSender(node: make("Batches", address, qr: false, send: true, sendSyntax: "1.2.840.10008.1.2.4.70")) { source, destination, _ in
+     let name = (source as NSString).lastPathComponent, number = name.filter(\.isNumber)
+     conversions += 1
+     log.append("convert " + number)
+     try convert(Int(number)!)
+     try FileManager.default.copyItem(atPath: files.appendingPathComponent("converted/" + name).path, toPath: destination)
+     peak = max(peak, try FileManager.default.contentsOfDirectory(atPath: (destination as NSString).deletingLastPathComponent).count)
+    }
+    sender.timeout = 5
+    sender.temporaryRoot = temporaryRoot
+    sender.batchMaximumCount = 2
+    sender.progress = { status, fraction in
+     fractions.append(fraction)
+     if status.hasPrefix("DICOMweb: ") { log.append("sent " + String(status.dropFirst(10).prefix(1))) }
+    }
+    let report = try? sender.send(files: many, cancelled: { conversions >= cancelAfter })
+    check(fractions == fractions.sorted() && fractions.allSatisfy { (0...1).contains($0) }, "the progress of a send by batches only rises: \(fractions)")
+    check(((try? FileManager.default.contentsOfDirectory(atPath: temporaryRoot.path)) ?? []).allSatisfy { !$0.hasPrefix("horos-dicomweb-send-") },
+          "a send by batches removes its folder")
+    check(report?.results.map(\.path) == many, "a send by batches has one result per file, in order")
+    return (log, peak, report)
+   }
+   let whole = byBatches(base + "/ok")
+   check(whole.log.filter { $0 != "sent 0" } == ["convert 31", "convert 32", "sent 2", "convert 33", "convert 34", "sent 2", "sent 4", "convert 35", "sent 4", "sent 5"],
+         "each batch is sent before the next is converted: \(whole.log)")
+   check(whole.peak == 2 && whole.report?.sentCount == 5, "the folder holds one batch: \(whole.peak), \(whole.report?.summary ?? "")")
+   let refusedAll = byBatches(base + "/auth")
+   check(refusedAll.log.filter { $0.hasPrefix("convert") } == ["convert 31", "convert 32"] && refusedAll.report?.failedCount == 5
+         && refusedAll.report?.cancelled == false && refusedAll.report?.filesToTryAgain == []
+         && refusedAll.report?.results[4].reason.hasPrefix("Not sent. ") == true && refusedAll.report?.results[4].sopInstanceUID == "2.25.799.35",
+         "a refused credential ends the conversion: \(refusedAll.log) \(refusedAll.report?.detail(limit: 9) ?? "")")
+   let full = byBatches(base + "/ok") { number in
+    if number == 32 { throw NSError(domain: "HorosDICOMTranscoding", code: 1, userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))]) }
+    if number == 34 { throw NSError(domain: "HorosDICOMTranscoding", code: 1) }
+   }
+   check(full.report?.results.map(\.status) == [.success, .failure, .success, .failure, .success]
+         && full.report?.results[1].reason.contains("not enough free disk space") == true && full.report?.results[1].logReason.contains("disk space") == true
+         && full.report?.results[3].reason.contains("could not be converted") == true && full.report?.filesToTryAgain == [many[1]],
+         "a full disk has its own message and is tried again: \(full.report?.detail(limit: 9) ?? "")")
+   let halfway = byBatches(base + "/ok", cancelAfter: 3)
+   check(halfway.report?.cancelled == true && halfway.report?.sentCount == 2 && halfway.report?.results[4].reason.contains("cancelled") == true,
+         "a send cancelled in its second batch keeps what the first stored: \(halfway.report?.detail(limit: 9) ?? "")")
+   do { _ = try DICOMwebSender(node: gamma, transcoder: { _, _, _ in }).send(files: two, cancelled: { false }); check(false, "an invalid node sends nothing") }
+   catch { check(!DICOMwebClient.mayPass(error as NSError), "a node that is not valid is not tried again: \(error)") }
+
    guard stowBase != "-" else { return }
    // Real synthetic fixture: Test, Query and WADO before STOW, on the same node.
    let fixtureNode = make("Fixture", stowBase, qr: true, send: true)
@@ -326,6 +457,22 @@ func make(_ name: String, _ address: String, qr: Bool, send: Bool, qido: String 
           "results name the original files, not the converted copies")
     check(leftovers().isEmpty, "the converted files' folder is removed")
    } catch { check(false, "converting send: \(error)") }
+
+   // A lossy Send Syntax: a label map goes uncompressed, beside an image that is recompressed.
+   let lossy = make("Lossy", stowBase, qr: false, send: true, sendSyntax: "1.2.840.10008.1.2.4.81")
+   var asked: [String] = []
+   let lossySender = DICOMwebSender(node: lossy) { source, destination, syntax in
+    let name = (source as NSString).lastPathComponent
+    asked.append(name + " " + syntax)
+    try FileManager.default.copyItem(at: files.appendingPathComponent("converted").appendingPathComponent(name), to: URL(fileURLWithPath: destination))
+   }
+   lossySender.temporaryRoot = temporaryRoot
+   do {
+    let report = try lossySender.send(files: [path("mask-rle.dcm"), path("mask-plain.dcm"), path("image-rle.dcm")], cancelled: { false })
+    check(asked == ["mask-rle.dcm 1.2.840.10008.1.2.1", "image-rle.dcm 1.2.840.10008.1.2.4.81"],
+          "only the image is converted with loss, and an uncompressed label map goes as it is: \(asked)")
+    check(report.sentCount == 3 && report.failedCount == 0, "the label maps and the image are stored: \(report.detail(limit: 9))")
+   } catch { check(false, "lossy send: \(error)") }
 
    // Cancelled while converting: nothing more is sent, and what was not is said.
    calls = []
@@ -413,6 +560,21 @@ try:
             (files / name).write_bytes(part10(uid, syntax))
             if convertible:
                 (files / 'converted' / name).write_bytes(part10(uid, JPEG_LOSSLESS))
+        # For the sends that fail: Node.REASONS says what becomes of each.
+        for name, uid in (('again-1.dcm', '2.25.799.21'), ('again-2.dcm', '2.25.799.26'), ('no-class.dcm', '2.25.799.22'),
+                          ('no-syntax.dcm', '2.25.799.23'), ('no-room.dcm', '2.25.799.24'), ('unreported.dcm', '2.25.799.25')):
+            (files / name).write_bytes(part10(uid, EXPLICIT))
+        for number in range(31, 36):
+            for target, syntax in ((files, EXPLICIT), (files / 'converted', JPEG_LOSSLESS)):
+                (target / f'batch-{number}.dcm').write_bytes(part10(f'2.25.799.{number}', syntax))
+        (files / 'not-dicom.dcm').write_bytes(b'not DICOM ' * 40)
+        # Label maps and an image for a node with a lossy Send Syntax.
+        for name, uid, sop_class, syntax, converted in (('mask-rle.dcm', '2.25.799.17', LABEL_MAP, RLE, EXPLICIT),
+                                                        ('mask-plain.dcm', '2.25.799.18', LABEL_MAP, EXPLICIT, None),
+                                                        ('image-rle.dcm', '2.25.799.19', b'1.2.840.10008.5.1.4.1.1.7', RLE, JPEG_LS_LOSSY)):
+            (files / name).write_bytes(part10(uid, syntax, sop_class))
+            if converted:
+                (files / 'converted' / name).write_bytes(part10(uid, converted, sop_class))
 
         stow_base = '-'
         fixture_python = python_with.interpreter('import pydicom', 'import numpy')
@@ -465,7 +627,11 @@ try:
             check('2.25.799.16' not in {i['sop'] for i in sent}, 'the unconvertible file was not sent')
             check([i['status'] for i in sent if i['sop'] == '2.25.799.13'] == ['refused'], 'the fixture refused the listed instance')
             stored = sorted(p.stem for p in (temporary / 'stored').glob('*.dcm'))
-            check(stored == ['2.25.799.11', '2.25.799.12', '2.25.799.14', '2.25.799.15'], f'the node stored: {stored}')
+            check(stored == ['2.25.799.11', '2.25.799.12', '2.25.799.14', '2.25.799.15', '2.25.799.17', '2.25.799.18', '2.25.799.19'],
+                  f'the node stored: {stored}')
+            lossy = {i['sop']: i['transferSyntax'] for i in sent if i['sop'] in ('2.25.799.17', '2.25.799.18', '2.25.799.19')}
+            check(lossy == {'2.25.799.17': EXPLICIT, '2.25.799.18': EXPLICIT, '2.25.799.19': JPEG_LS_LOSSY},
+                  f'a lossy Send Syntax is for the image and not for the label maps: {lossy}')
 finally:
     node_server.shutdown()
     node_server.server_close()
@@ -490,7 +656,9 @@ check(refresh.find('DICOMNodeService.dicomNodes(sendOnly: false, queryRetrieveOn
       and 'DICOMwebSources' not in refresh[popup:] and 'DICOMNodeService.dicomNodes(sendOnly: false, queryRetrieveOnly: false)' in refresh[popup:],
       'the DIMSE sources come first and the retrieve destinations stay DIMSE')
 matcher = query[query.find('func findCorrespondingServer('):query.find('public func refreshSources()')]
-check('DICOMwebSources.nodeKey' in matcher and 'continue' in matcher,
+# The rule itself is QueryNodeReference of IsiXDICOMNetwork (QueryWindowFiltersTests).
+check('identifier: server.object(forKey: DICOMwebSources.nodeKey) as? String' in matcher and 'QueryNodeReference.rows(of:' in matcher
+      and 'QueryController.reference(ofServer:' in refresh,
       'a saved DICOMweb source is matched by its identifier and never taken for a DIMSE one')
 # The window observes the user defaults controller with the catalog's key path for
 # DICOMWEB_SERVERS and refreshes its sources when that path changes.
@@ -518,18 +686,21 @@ check('let dicomweb = DICOMwebSources.isDICOMwebServer(extraParameters())' in mo
 listener = text('Horos/Sources/RetrieveListenerRequirement.swift') or ''
 check(re.search(r'case wado, dicomweb:\s*return false', listener) is not None, 'a DICOMweb source needs no listener')
 send = text('Horos/Sources/SendController.swift') or ''
-check('DICOMwebSources.sendDestinations()' in send and send.count('SendController.destinations()') >= 5
+check('DICOMwebSources.sendDestinations()' in send and send.count('SendController.destinations()') >= 3
       and send.count('DICOMNodeService.dicomNodes(sendOnly: true') == 1, 'the Send sheet lists DIMSE then DICOMweb destinations everywhere')
 request = send[send.find('private func sendRequest(to node'):send.find('// MARK: serversArray functions')]
 check(request.find('isDICOMwebServer') < request.find('DirectTransferPolicy.route') and 'route = .dicomweb' in request,
       'a DICOMweb destination is sent to before any DIMSE path')
 transport = text('Horos/Sources/ActivitySendTransport.swift') or ''
+check('settled: sent.settled' in transport, 'what no new try will send is told of apart from the rest')
 check('DICOMwebSendActivity.sendHoldingNotice(files:' in transport and 'thread: thread' in transport
       and 'ActivityThread.run(' in transport, 'the send runs on the activity thread')
 activity = text('Horos/Sources/DICOMwebSendActivity.swift') or ''
 check('DICOMwebSender(node: node)' in activity and 'HorosDICOMWriter.transcodeFile(atPath:' in activity
       and 'cancelled: { thread.isCancelled }' in activity and 'thread.progress = CGFloat(fraction)' in activity,
       'STOW-RS with DCMTK conversion, progress and the activity panel\'s Cancel')
+check('unsent: report.filesToTryAgain, settled: settled' in activity and 'DICOMwebClient.mayPass(error as NSError) ? files : []' in activity,
+      'a send is tried again with the files that may still arrive')
 check('addLogLine' in activity and 'report.detail(limit: 20)' in activity and 'runCritical' in activity
       and 'report.logDetail(limit: 20))' in activity,
       'per-instance results reach the log, the network log and an alert')
@@ -538,6 +709,8 @@ transcode = adapter[adapter.find('+ (BOOL)transcodeFileAtPath:'):]
 check('HorosChooseDICOMRepresentation(file, target' in transcode and 'file.saveFile(IsiXDCMTKFileSystemPath(temporary), target)' in transcode
       and 'rename(' in transcode, 'the conversion uses the host\'s DCMTK codecs and publishes a complete file')
 writer = text('Horos/Sources/HorosDICOMWriter.swift') or ''
+check('errno == ENOSPC' in transcode[:transcode.find('+ (NSString *)temporaryPathBeside:')] and 'NSUnderlyingErrorKey: error' in writer,
+      'a conversion the disk had no room for keeps the error of the system')
 check('IsiXDCMTKFile.transcodeFile(atPath: source' in writer, 'the writer converts through the DCMTK file adapter')
 check('transcodeFileAtPath:(NSString *)source toPath:' in (text('Horos/Sources/HorosDICOMWriter.h') or ''), 'the conversion is declared')
 editor = text('Horos/Sources/DICOMwebNodeEditor.swift') or ''

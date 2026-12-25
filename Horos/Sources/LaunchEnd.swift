@@ -8,7 +8,7 @@
 //  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
-import Foundation
+import AppKit
 
 /// The end of the launch, and what waits for it to be shown.
 ///
@@ -52,5 +52,41 @@ enum LaunchEnd {
         onMainRunLoop {
             for show in kept { show() }
         }
+    }
+}
+
+/// The window a launch leaves on the screen, when a modal session ran before the
+/// application did: that of the upgrade of an index, or an alert.
+///
+/// macOS keeps the windows of an application that is being launched off the screen
+/// until it has become active, or a modal session begins. A session during the launch
+/// uses that up: a window ordered in after it counts as visible and is on no screen,
+/// however it is ordered, until the user activates the application. The beginning of
+/// another session, of a panel nobody sees and with no event served, lets it through,
+/// behind the windows of the application in front and without activating this one.
+@MainActor
+enum LaunchedWindow {
+    /// Looks at `window` once what the launch drew has had the time to arrive.
+    static func checkSoon(_ window: NSWindow?) {
+        RunLoop.main.add(Timer(timeInterval: 0.5, repeats: false) { [weak window] _ in
+            MainActor.assumeIsolated { bringToScreen(window) }
+        }, forMode: .common)
+    }
+
+    private static func isOnScreen(_ window: NSWindow) -> Bool {
+        let found = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(window.windowNumber)) as? [[String: Any]]
+        return found?.first?[kCGWindowIsOnscreen as String] as? Bool ?? false
+    }
+
+    private static func bringToScreen(_ window: NSWindow?) {
+        // An alert open now has let the windows through already.
+        guard let window, window.isVisible, window.isOnActiveSpace, NSApp.modalWindow == nil, !isOnScreen(window) else { return }
+        NSLog("---- the window of the launch is not on the screen: it is shown now")
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.alphaValue = 0
+        NSApp.endModalSession(NSApp.beginModalSession(for: panel))
+        panel.orderOut(nil)
+        if NSApp.isActive { window.makeKey() }
     }
 }

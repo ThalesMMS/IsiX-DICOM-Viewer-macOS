@@ -20,8 +20,10 @@ function uncheckAll(form) {
 }
 
 function checkboxChanged(form) {
+	if (!form) return;
 	var allChecked = true;
-	var allUnchecked = true;
+	// A form without checkboxes has nothing to choose, and stays enabled.
+	var allUnchecked = !!form.selected;
 	
 	if( form.selected) {
 	for (var i = 0; i < form.selected.length; i++) {
@@ -53,6 +55,7 @@ function onSubmitForm(form) {
         form.method = "post";
         form.action = document.location;
     }
+    if (form.formToken) form.formToken.disabled = form.method == 'get';
     if (form.message) {
 		if (form.message.value == form.message.defaultValue)
 			form.message.value = '';
@@ -198,7 +201,7 @@ function shareDestinationChange(select) {
                         <a href="study?%Info.getParameters(xid=)%&xid=%ComparativeStudy.XID%">
                         %]IF:ComparativeStudy.studyInstanceUID==Study.studyInstanceUID%
                         
-						<span class="bigger compressed">%X:ZWS:ComparativeStudy.studyName%</span> <span class="gray details">, %X:ComparativeStudy.modality%%[IF:ComparativeStudy.imageSeries.count%, %X:ComparativeStudy.imageSeries.count% series%]IF:ComparativeStudy.imageSeries.count%%[IF:ComparativeStudy.patientID%, %X:ComparativeStudy.patientID%%]IF:ComparativeStudy.patientID%%[IF:ComparativeStudy.accessionNumber%, %X:ComparativeStudy.accessionNumber%%]IF:ComparativeStudy.accessionNumber%</span>
+						<span class="bigger compressed">%[IF:!ComparativeStudy.name==Study.name%%X:ComparativeStudy.name% - %]IF:!ComparativeStudy.name==Study.name%%X:ZWS:ComparativeStudy.studyName%</span> <span class="gray details">, %X:ComparativeStudy.modality%%[IF:ComparativeStudy.imageSeries.count%, %X:ComparativeStudy.imageSeries.count% series%]IF:ComparativeStudy.imageSeries.count%%[IF:ComparativeStudy.patientID%, %X:ComparativeStudy.patientID%%]IF:ComparativeStudy.patientID%%[IF:ComparativeStudy.accessionNumber%, %X:ComparativeStudy.accessionNumber%%]IF:ComparativeStudy.accessionNumber%</span>
 						<div class="gray indent compressed">
 									%[IF:ComparativeStudy.comment%<div class="italic indent">%X:ZWS:ComparativeStudy.comment%</div>%]IF:ComparativeStudy.comment%
 						</div>
@@ -261,8 +264,9 @@ function shareDestinationChange(select) {
 		%]IF:Study.hasKeyImagesOrROIImages%
 		
 		<div class="separated title">Series</div>
-        <form id="form" method="post" onsubmit="return onSubmitForm(this);">
-            <input type="hidden" name="sid" value="%Info.SID%" />
+        <form id="formSeries" method="post" onsubmit="return onSubmitForm(this);">
+            <input type="hidden" name="formToken" value="%X:Info.formToken%" />
+            %[IF:Study.imageSeries.count>1%<input type="hidden" name="choosesSeries" value="1" />%]IF:Study.imageSeries.count>1%
 		<div class="noleftmargin">
 			<table class="wide fat">
 				%[FOREACH:Series:Series%
@@ -350,10 +354,30 @@ function shareDestinationChange(select) {
 
 			</table>
 		</div>
+
+		%[IF:Info.proposeDicomSend%
+		<div class="title separated">DICOM Transfer</div>
+		<div>
+			<table class="form">
+				<tr>
+					<td>Destination:</td>
+					<td>
+						<select name="dicomDestination" id="dicomDestination">
+							%[FOREACH:DicomDestinations:Dest%
+							<option value="%U:Dest.address%:%U:Dest.port%:%U:Dest.aeTitle%:%U:Dest.syntax%">%X:Dest.description%</option>
+							%]FOREACH:DicomDestinations:Dest%
+						</select>
+						<button type="submit" name="dicomSend" value="dicomSend" onclick="document.submitting='Send'" class="if_selection">Send</button>
+					</td>
+				</tr>
+			</table>
+		</div>
+		%]IF:Info.proposeDicomSend%
         </form>
 	
 		%[IF:Info.proposeShare&&ShareDestinations.count%
-        <form id="form" method="post" onsubmit="return onSubmitForm(this);">
+        <form id="formShare" method="post" onsubmit="return onSubmitForm(this);">
+            <input type="hidden" name="formToken" value="%X:Info.formToken%" />
 		<div class="title separated">Share</div>
 		<div>
 			<table class="basic wide form">
@@ -414,32 +438,11 @@ function shareDestinationChange(select) {
 		</div>
         </form>
 		%]IF:Info.proposeShare&&ShareDestinations.count%
-	
-		%[IF:Info.proposeDicomSend%
-        <form id="form" method="post" onsubmit="return onSubmitForm(this);">
-		<div class="title separated">DICOM Transfer</div>
-		<div>
-			<table class="form">
-				<tr>
-					<td>Destination:</td>
-					<td>
-						<select name="dicomDestination" id="dicomDestination">
-							%[FOREACH:DicomDestinations:Dest%
-							<option value="%U:Dest.address%:%U:Dest.port%:%U:Dest.aeTitle%:%U:Dest.syntax%">%X:Dest.description%</option>
-							%]FOREACH:DicomDestinations:Dest%
-						</select>
-						<button type="submit" name="dicomSend" value="dicomSend" onclick="document.submitting='Send'" class="if_selection">Send</button>
-					</td>
-				</tr>
-			</table>
-		</div>
-        </form>
-		%]IF:Info.proposeDicomSend%
 	</div>
 	%]IF:Study%
 </div>
 <script type="text/javascript" language="javascript">
-	checkboxChanged(document.getElementById('form'));
+	checkboxChanged(document.getElementById('formSeries'));
 </script>
 
 %INCLUDE:footer.pvt.html%

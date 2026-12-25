@@ -35,6 +35,7 @@ extension DICOMwebClient {
         case .authentication, .notFound, .redirect, .http: reason = "HTTP \(error.code)"
         case .invalidResponse: reason = "Invalid response"
         case .cancelled: reason = "Cancelled"
+        case .diskFull: reason = "Disk full"
         }
         if let handedOver = error.userInfo["HorosDICOMwebObjectsHandedOver"] as? Int, handedOver > 0 {
             reason += " after \(handedOver) objects"

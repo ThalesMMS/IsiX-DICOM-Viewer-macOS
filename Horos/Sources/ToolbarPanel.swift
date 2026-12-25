@@ -114,8 +114,20 @@ public final class ToolbarPanelController: NSWindowController, NSToolbarDelegate
         return Int(NSStatusBar.system.thickness)
     }
 
+    private class func hiddenHeight(on screen: NSScreen) -> Int {
+        DetachedToolbarPanelPlacement.hiddenHeight(screenTop: screen.frame.maxY,
+                                                   visibleTop: screen.visibleFrame.maxY,
+                                                   panelHeight: panelHeight())
+    }
+
+    class func exposedHeight(on screen: NSScreen?) -> Int {
+        guard !ToolbarPolicy.viewerToolbarHidden else { return 0 }
+        guard let screen else { return exposedHeight() }
+        return panelHeight() - hiddenHeight(on: screen)
+    }
+
     @objc public func exposedHeight() -> Int {
-        return ToolbarPanelController.exposedHeight()
+        return ToolbarPanelController.exposedHeight(on: viewer?.window?.screen)
     }
 
     @objc public class func exposedHeight() -> Int {
@@ -179,7 +191,7 @@ public final class ToolbarPanelController: NSWindowController, NSToolbarDelegate
         dstframe.size.height = CGFloat(self.fixedHeight())
         dstframe.size.width = screenRect.size.width
         dstframe.origin.x = screenRect.origin.x
-        dstframe.origin.y = screenRect.origin.y + screenRect.size.height - dstframe.size.height + CGFloat(ToolbarPanelController.hiddenHeight())
+        dstframe.origin.y = screenRect.origin.y + screenRect.size.height - dstframe.size.height + CGFloat(ToolbarPanelController.hiddenHeight(on: thisScreen))
 
         if !NSEqualRects(dstframe, self.window?.frame ?? NSZeroRect) {
             self.window?.setFrame(dstframe, display: true)
@@ -199,6 +211,15 @@ public final class ToolbarPanelController: NSWindowController, NSToolbarDelegate
         self.applicationDidChangeScreenParameters(aNotification)
     }
 
+    /// Move the existing items and their customization to the panel only
+    /// after the viewer has relinquished its toolbar.
+    func installDetachedToolbar() {
+        guard let toolbar, let panel = window, panel.toolbar !== toolbar else { return }
+        panel.toolbar = toolbar
+        toolbar.isVisible = true
+        ToolbarPolicy.adopt(toolbar: toolbar, in: panel)
+    }
+
     @objc(initForViewer:withToolbar:)
     public init(forViewer v: ViewerController?, withToolbar t: NSToolbar?) {
         super.init(window: nil)
@@ -209,12 +230,13 @@ public final class ToolbarPanelController: NSWindowController, NSToolbarDelegate
         self.window?.toolbarStyle = .expanded
 
         self.window?.animationBehavior = .none
-        self.window?.toolbar = toolbar
         self.window?.level = .normal
-        self.window?.makeMain()
-
-        toolbar?.isVisible = true
-        ToolbarPolicy.adopt(toolbar: toolbar, in: self.window)
+        // AppKit moves the item views even if both windows report the
+        // same toolbar. Leave the single viewer's controls where they are.
+        if viewer?.window?.toolbar !== toolbar {
+            installDetachedToolbar()
+            self.window?.makeMain()
+        }
 
         self.applicationDidChangeScreenParameters(nil)
 

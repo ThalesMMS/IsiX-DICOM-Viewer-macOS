@@ -142,7 +142,10 @@ public extension ViewerController {
         // Prepare pixList for image thick slab
         if let slices = f {
             for i in 0..<slices.count {
-                if let pix = slices.object(at: i) as? DCMPix { viewerSetArrayPix(pix, slices, i) }
+                if let pix = slices.object(at: i) as? DCMPix {
+                    pix.borrowPixelsIfContained(in: v)
+                    viewerSetArrayPix(pix, slices, i)
+                }
             }
         }
 
@@ -204,7 +207,7 @@ public extension ViewerController {
 
         viewer.horos_seriesView?.setPixels(slices, files: viewer.horos_fileList(at: current), rois: viewer.horos_roiList(at: current),
                                            firstImage: 0, level: CChar(UInt8(ascii: "i")), reset: false)
-
+        if viewer.horos_enableSubtraction { viewer.maskSubtraction.prepareMovieFrame() }
         viewer.setWindowTitle(viewer)
 
         if wasDataFlipped { viewer.flipDataSeries(viewer) }
@@ -220,5 +223,6 @@ public extension ViewerController {
 
         viewer.adjustSlider()
         viewer.showCurrentThumbnail(viewer)
+        ViewerMaskLayers.existing(for: viewer)?.phaseHandler?()
     }
 }

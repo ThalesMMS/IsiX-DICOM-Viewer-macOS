@@ -22,6 +22,8 @@ private func savedByTheWindow(name: String, refresh: Int32, retrieving: Bool) ->
         "instanceName": name,
         "DICOMNodes": ["pacs.example:104", "other.example:11112"],
         "DICOMNodesAETitle": ["PACS", "OTHER"],
+        "DICOMNodesReference": [["address": "pacs.example:104", "aeTitle": "PACS", "name": "Main"],
+                                ["address": "other.example:11112", "aeTitle": "OTHER", "name": "Other"]],
         "searchFieldName": "DOE^J",
         "searchFieldRefPhysician": "",
         "searchInstitutionName": "",

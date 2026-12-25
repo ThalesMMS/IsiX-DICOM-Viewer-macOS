@@ -61,6 +61,18 @@ import IsiXPreferences
 // onMainRunLoopSync, outside the queues of its contexts: the opening holds nothing
 // the main thread waits for, and with the default database, whose opening holds
 // the lock of the class, it is the main thread that opens.
+//
+// The copy can take minutes, and it is never the main thread that makes it. The
+// thread of a source makes it itself, behind the sheet of the browser. The main
+// thread leaves it to a thread of its own and meanwhile serves the window that
+// shows its progress, and nothing else of the interface: the window of the upgrade,
+// or the one its caller has open already, such as the sheet of File > Open
+// Database. What comes before and after the copy, the alerts, the renaming of the
+// files and a rebuild, stays on the thread that opens the database.
+//
+// While it is served the main thread can be asked for the database that is not open
+// yet, by a link or a plugin: `underWay` is what keeps it from being opened, and
+// its index copied, a second time (DatabaseHold).
 
 /// `[NSEntityDescription entityForName:name inManagedObjectContext:context]`,
 /// which raised for a nil context. DatabaseStartupRepairs asks it too.
@@ -110,12 +122,14 @@ private struct UpgradeLoss {
 
 /// What the alert at the end of an upgrade says, nil for nothing to say: the
 /// studies that left the index, and the studies that stayed without something,
-/// which did not leave it. Their files stay where they are.
-private func upgradeProblemMessage(removed: [String], losses: [UpgradeLoss]) -> String? {
+/// which did not leave it. Their files stay where they are, and the rows of the
+/// studies that left are still in the former index, at `formerIndex`.
+private func upgradeProblemMessage(removed: [String], losses: [UpgradeLoss], formerIndex: String) -> String? {
     var paragraphs: [String] = []
     if !removed.isEmpty {
         paragraphs.append(String(format: NSLocalizedString("The upgrade encountered %d errors. These corrupted studies have been removed: %@", comment: ""),
                                  Int32(truncatingIfNeeded: removed.count), removed.joined(separator: ", ")))
+        paragraphs.append(String(format: NSLocalizedString("The previous index, which still has them, was kept as: %@", comment: "the path of the index a database upgrade replaced"), formerIndex))
     }
     if !losses.isEmpty {
         let studies = losses.sorted { $0.study < $1.study }.map {
@@ -135,6 +149,33 @@ private func upgradeFailure(_ error: Error) -> NSException {
     return NSException(name: NSExceptionName("DatabaseUpgradeFailure"), reason: error.localizedDescription, userInfo: [NSUnderlyingErrorKey: error])
 }
 
+/// What the alert says when the disk stopped the upgrade, and not the index.
+private func upgradeStorageMessage(_ failure: IndexStorageFailure, error: NSError, indexSize: Int64) -> String {
+    switch failure {
+    case .noSpace:
+        return String(format: NSLocalizedString("The database index could not be upgraded: the disk it is on does not have enough free space. The index was left as it was. The upgrade needs about %@ of free space, and will be tried again the next time the database is opened.", comment: "the size of the index, such as 1.2 GB"),
+                      ByteCountFormatter.string(fromByteCount: indexSize, countStyle: .file))
+    case .noAccess:
+        return String(format: NSLocalizedString("The database index could not be upgraded: the disk it is on could not be read or written (%@). The index was left as it was, and the upgrade will be tried again the next time the database is opened.", comment: "the error of the disk"),
+                      error.localizedDescription)
+    }
+}
+
+/// The size of the file at `path`, 0 for one that cannot be asked.
+private func fileSize(atPath path: String) -> Int64 {
+    let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+    return ((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize).map(Int64.init) ?? 0
+}
+
+/// Whether the disk of the database can be written and has no room for an
+/// index of `indexSize`; false for one that does not say how much it has free.
+private func lacksUpgradeSpace(_ baseDirPath: String, indexSize: Int64) -> Bool {
+    let folder = URL(fileURLWithPath: baseDirPath).resolvingSymlinksInPath()
+    guard let values = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey, .volumeIsReadOnlyKey]),
+          let available = values.volumeAvailableCapacity, values.volumeIsReadOnly != true else { return false }
+    return max(values.volumeAvailableCapacityForImportantUsage ?? 0, Int64(available)) < indexSize
+}
+
 /// Removes what an earlier upgrade that did not finish left of Database3.sql:
 /// the file, its rollback journal, and its write-ahead log and shared memory,
 /// which SQLite would otherwise replay into the new file.
@@ -151,13 +192,17 @@ private func removeLeftoverUpgradeIndex(_ baseDirPath: String?) {
 /// back and listed in `problems`, and the others are kept. `copy` copies a study
 /// into the context and returns false, having listed the study itself, when the
 /// copy raised.
+///
+/// A save that failed for the disk says nothing about the studies, and the ones
+/// after it would fail too: it is thrown, for the upgrade to stop.
 private func saveUpgradeBatch(_ context: NSManagedObjectContext, _ batch: [NSManagedObject], problems: NSMutableArray,
-                              copy: (NSManagedObject) -> Bool, name: (NSManagedObject) -> String) {
+                              copy: (NSManagedObject) -> Bool, name: (NSManagedObject) -> String) throws {
     do {
         try context.save()
         return
     } catch {
         DicomDatabaseObjC.logError((error as NSError).description, "-[DicomDatabase upgradeSqlFileFromModelVersion:]")
+        if IndexStorageFailure(error) != nil { throw error }
     }
 
     context.rollback()
@@ -170,6 +215,7 @@ private func saveUpgradeBatch(_ context: NSManagedObjectContext, _ batch: [NSMan
             try context.save()
         } catch {
             DicomDatabaseObjC.logError((error as NSError).description, "-[DicomDatabase upgradeSqlFileFromModelVersion:]")
+            if IndexStorageFailure(error) != nil { throw error }
             context.rollback()
             problems.add(name(study))
         }
@@ -207,13 +253,15 @@ private func forEachUpgradeStudy(_ identifiers: [NSManagedObjectID], in context:
 /// than the list of studies. No study depends on it, so what cannot be copied is
 /// logged and the upgrade goes on, with the rows in the former index it leaves
 /// beside the new one. Every attribute of an entry is optional, so a batch fails as
-/// a whole, for a reason a row by row retry would meet again.
-private func copyUpgradeLogEntries(from oldContext: NSManagedObjectContext, to newContext: NSManagedObjectContext, batchSize: Int = 500) {
+/// a whole, for a reason a row by row retry would meet again. Only a save that
+/// failed for the disk is thrown: with room, the next upgrade copies them.
+private func copyUpgradeLogEntries(from oldContext: NSManagedObjectContext, to newContext: NSManagedObjectContext, batchSize: Int = 500) throws {
     guard let formerEntity = oldContext.persistentStoreCoordinator?.managedObjectModel.entitiesByName["LogEntry"],
           let newEntity = newContext.persistentStoreCoordinator?.managedObjectModel.entitiesByName["LogEntry"] else { return }
     let attributes = attributeNames(formerEntity).filter { newEntity.attributesByName[$0] != nil }
 
     var lost = 0
+    var stopped: (any Error)?
     func logFailure(_ error: Error) {
         DicomDatabaseObjC.logError((error as NSError).description, "-[DicomDatabase upgradeSqlFileFromModelVersion:]")
     }
@@ -228,7 +276,7 @@ private func copyUpgradeLogEntries(from oldContext: NSManagedObjectContext, to n
             logFailure(error)
             return
         }
-        for start in stride(from: 0, to: identifiers.count, by: batchSize) {
+        for start in stride(from: 0, to: identifiers.count, by: batchSize) where stopped == nil {
             let batch = Array(identifiers[start..<min(start + batchSize, identifiers.count)])
             autoreleasepool {
                 do {
@@ -242,7 +290,12 @@ private func copyUpgradeLogEntries(from oldContext: NSManagedObjectContext, to n
                             new.setPrimitiveValue(old.primitiveValue(forKey: name), forKey: name)
                         }
                     }
-                    try newContext.save()
+                    do {
+                        try newContext.save()
+                    } catch {
+                        if IndexStorageFailure(error) != nil { stopped = error }
+                        throw error
+                    }
                 } catch {
                     logFailure(error)
                     newContext.rollback()
@@ -256,6 +309,7 @@ private func copyUpgradeLogEntries(from oldContext: NSManagedObjectContext, to n
         DicomDatabaseObjC.log(exception, stack: false, "-[DicomDatabase upgradeSqlFileFromModelVersion:]")
         newContext.rollback()
     }
+    if let stopped { throw stopped }
     if lost != 0 {
         DicomDatabaseObjC.logError(String(format: "The upgraded index lacks %d activity entries, which stay in the former index", Int32(truncatingIfNeeded: lost)),
                                    "-[DicomDatabase upgradeSqlFileFromModelVersion:]")
@@ -324,6 +378,13 @@ private func moveUpgradedIndex(_ indexPath: String, upgraded upgradedPath: Strin
 
 /// The upgrade of the index of a database from a former model.
 struct DatabaseModelUpgrade {
+    /// The indexes whose upgrade is not over in this process, by their path.
+    static let underWay = IndexRebuildsUnderWay()
+    /// Those whose copy is being made: quitting would stop it halfway, with the
+    /// thread that makes it still at work. Not while an alert of the upgrade offers
+    /// to quit.
+    static let copying = IndexRebuildsUnderWay()
+
     let database: DicomDatabase
     let processGraph: ProcessGraph
 
@@ -363,16 +424,37 @@ struct DatabaseModelUpgrade {
     func upgradeBeforeOpening(indexPath: String?) -> Bool {
         guard let version = ModelUpgradeRules.versionToUpgrade(file: versionInFile, preference: versionInPreference, current: CurrentDatabaseVersion,
                                                                indexExists: DicomDatabaseObjC.fileExists(indexPath)) else { return false }
+        if let indexPath { Self.underWay.begin(indexPath) }
+        defer { if let indexPath { Self.underWay.end(indexPath) } }
         let upgraded = database.upgradeSqlFile(fromModelVersion: version)
         // A remote database rebuilds nothing and has no next attempt: its index
         // comes from its server, always in the current model.
-        if upgraded || !database.rebuildAllowed(), let path = database.modelVersionFilePath() {
-            try? (CurrentDatabaseVersion as NSString).write(toFile: path, atomically: true, encoding: String.Encoding.utf8.rawValue)
-        }
+        if upgraded || !database.rebuildAllowed() { recordCurrentVersion() }
         return upgraded
     }
 
+    private func recordCurrentVersion() {
+        guard let path = database.modelVersionFilePath() else { return }
+        try? (CurrentDatabaseVersion as NSString).write(toFile: path, atomically: true, encoding: String.Encoding.utf8.rawValue)
+    }
+
     // MARK: The upgrade
+
+    /// Runs `copy` here, or behind `window` on a thread of its own, and returns once
+    /// it has ended. What it raises there is raised again here: an exception does
+    /// not leave its thread.
+    private func copyIndex(served window: ThreadModalForWindowController?, _ copy: @escaping () -> Void) {
+        var raised: NSException?
+        let copyCatching = { raised = HorosObjCException.caught(copy) }
+        Self.copying.begin(database.sqlFilePath)
+        if let window {
+            assumeMainActor((window, copyCatching)) { window, copy in window.serve(during: copy) }
+        } else {
+            copyCatching()
+        }
+        Self.copying.end(database.sqlFilePath)
+        raised?.raise()
+    }
 
     /// Copies Database.sql, of the model of `databaseModelVersion`, into a new
     /// index that takes its place. False when the index was rebuilt instead,
@@ -391,6 +473,21 @@ struct DatabaseModelUpgrade {
         var openedContexts: [NSManagedObjectContext] = []
         var openedCoordinators: [NSPersistentStoreCoordinator] = []
 
+        // Out here too, to be closed whatever unwinds the block below.
+        var progressWindow: ThreadModalForWindowController?
+        func closeProgressWindow() {
+            guard let closing = progressWindow else { return }
+            progressWindow = nil
+            closing.invalidate()
+            // -invalidate leaves this to the main run loop, which does not turn
+            // again before the alert or the rebuild that comes next, nor sends it to
+            // the screen before then.
+            MainActor.assumeIsolated {
+                closing.window?.orderOut(nil)
+                CATransaction.flush()
+            }
+        }
+
         thread.enterOperation()
         let exception = HorosObjCException.caught {
             thread.name = NSLocalizedString("Upgrading database...", comment: "")
@@ -408,7 +505,7 @@ struct DatabaseModelUpgrade {
                 } else {
                     r = onMainRunLoopSync {
                         HorosAlertPanel.run(title: NSLocalizedString("IsiX DICOM Viewer Database", comment: ""),
-                                            message: NSLocalizedString("IsiX DICOM Viewer cannot understand the model of current saved database... The database index will be deleted and reconstructed (no images are lost).", comment: ""),
+                                            message: NSLocalizedString("IsiX DICOM Viewer cannot understand the model of current saved database... The database index will be reconstructed from the image files, which are not changed. Linked files that cannot be read, such as those on a disk that is not connected, will leave the list.", comment: ""),
                                             defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: NSLocalizedString("Quit", comment: ""), otherButton: nil)
                     }
                 }
@@ -450,7 +547,26 @@ struct DatabaseModelUpgrade {
             /// identifier of the former study, which a second copy of it replaces.
             var upgradeLosses: [NSManagedObjectID: UpgradeLoss] = [:]
 
+            // The window the main thread serves during the copy; none on another
+            // thread, which copies here.
+            var servedWindow: ThreadModalForWindowController?
+            if Thread.isMainThread {
+                servedWindow = thread.modalForWindowController()
+                if servedWindow == nil {
+                    progressWindow = MainActor.assumeIsolated { ThreadModalForWindowController(thread: Thread.main, window: nil) }
+                    servedWindow = progressWindow
+                }
+            }
+
+            // `thread`, whose status and progress the window shows, is the one that
+            // opens the database, whichever thread copies.
+            copyIndex(served: servedWindow) {
             removeLeftoverUpgradeIndex(database.baseDirPath)
+
+            // Before anything is written: a second index of the size of the former one.
+            if lacksUpgradeSpace(database.baseDirPath, indexSize: fileSize(atPath: database.sqlFilePath)) {
+                upgradeFailure(CocoaError(.fileWriteOutOfSpace, userInfo: [NSFilePathErrorKey: database.baseDirPath ?? ""])).raise()
+            }
 
             // A former index that does not open would be copied as an empty one:
             // stop, and leave it as it is. It is opened without a write-ahead
@@ -703,11 +819,15 @@ struct DatabaseModelUpgrade {
             /// save of all of them fails.
             var batch: [NSManagedObject] = []
             func saveBatch() {
-                saveUpgradeBatch(newContext, batch, problems: upgradeProblems, copy: copyStudy, name: { study in
-                    // Listed as removed, whole: nothing of it stayed.
-                    upgradeLosses[study.objectID] = nil
-                    return upgradeProblemName(studyProperties.contains("name") ? study.primitiveValue(forKey: "name") : nil)
-                })
+                do {
+                    try saveUpgradeBatch(newContext, batch, problems: upgradeProblems, copy: copyStudy, name: { study in
+                        // Listed as removed, whole: nothing of it stayed.
+                        upgradeLosses[study.objectID] = nil
+                        return upgradeProblemName(studyProperties.contains("name") ? study.primitiveValue(forKey: "name") : nil)
+                    })
+                } catch {
+                    upgradeFailure(error).raise()
+                }
                 batch = []
             }
 
@@ -737,24 +857,37 @@ struct DatabaseModelUpgrade {
 
             saveBatch()
 
-            copyUpgradeLogEntries(from: oldContext, to: newContext)
+            do {
+                try copyUpgradeLogEntries(from: oldContext, to: newContext)
+            } catch {
+                upgradeFailure(error).raise()
+            }
 
             // Both files are renamed below: no coordinator may still have them open.
             closeUpgradeStores(openedContexts, openedCoordinators)
             }
             }
+            }
 
             // An index that cannot take the place of the former one stops the
             // upgrade, with Database.sql as it was.
+            let formerIndex = DicomDatabaseObjC.appending(database.baseDirPath, "Database-Old-PreviousVersion.sql")!
             do {
                 try moveUpgradedIndex(database.sqlFilePath, upgraded: DicomDatabaseObjC.appending(database.baseDirPath, "Database3.sql")!,
-                                      previous: DicomDatabaseObjC.appending(database.baseDirPath, "Database-Old-PreviousVersion.sql")!)
+                                      previous: formerIndex)
             } catch {
                 DicomDatabaseObjC.logError((error as NSError).description, "-[DicomDatabase upgradeSqlFileFromModelVersion:]")
                 upgradeFailure(error).raise()
             }
+            // With the files, and not after the alert below, which waits for
+            // someone: the application can end there, and the next opening would
+            // find the new index under the former version, take it for a damaged
+            // one and rebuild it.
+            recordCurrentVersion()
 
-            if let message = upgradeProblemMessage(removed: upgradeProblems.compactMap { $0 as? String }, losses: Array(upgradeLosses.values)) {
+            closeProgressWindow()
+
+            if let message = upgradeProblemMessage(removed: upgradeProblems.compactMap { $0 as? String }, losses: Array(upgradeLosses.values), formerIndex: formerIndex) {
                 _ = onMainRunLoopSync {
                     HorosAlertPanel.run(title: NSLocalizedString("Database Upgrade", comment: ""), message: message,
                                         defaultButton: nil, alternateButton: nil, otherButton: nil)
@@ -767,16 +900,36 @@ struct DatabaseModelUpgrade {
         closeUpgradeStores(openedContexts, openedCoordinators)
         openedContexts = []
         openedCoordinators = []
+        closeProgressWindow()
         if let e = exception {
             DicomDatabaseObjC.log(e, stack: true, "-[DicomDatabase upgradeSqlFileFromModelVersion:]")
 
-            _ = onMainRunLoopSync {
-                HorosAlertPanel.run(title: NSLocalizedString("Database Update", comment: ""),
-                                    message: NSLocalizedString("Database updating failed... The database SQL index file is probably corrupted... The database will be reconstructed.", comment: ""),
-                                    defaultButton: nil, alternateButton: nil, otherButton: nil)
-            }
+            // A disk that is full, or that cannot be read or written, is not an
+            // index to make again, which would need that disk too: the index, in
+            // its place, waits for the next opening.
+            let error = e.userInfo?[NSUnderlyingErrorKey] as? NSError
+            if let error, let failure = IndexStorageFailure(error), DicomDatabaseObjC.fileExists(database.sqlFilePath) {
+                let indexSize = fileSize(atPath: database.sqlFilePath)
+                // A disk without a byte left refuses the journal of a save, and
+                // SQLite then says only that a file could not be opened: asked with
+                // what was written still there, for what is left to write.
+                let written = fileSize(atPath: DicomDatabaseObjC.appending(database.baseDirPath, "Database3.sql")!)
+                let isFull = failure == .noSpace || lacksUpgradeSpace(database.baseDirPath, indexSize: max(indexSize - written, 1_000_000))
+                removeLeftoverUpgradeIndex(database.baseDirPath)
+                let message = upgradeStorageMessage(isFull ? .noSpace : .noAccess, error: error, indexSize: indexSize)
+                _ = onMainRunLoopSync {
+                    HorosAlertPanel.run(title: NSLocalizedString("Database Update", comment: ""), message: message,
+                                        defaultButton: nil, alternateButton: nil, otherButton: nil)
+                }
+            } else {
+                _ = onMainRunLoopSync {
+                    HorosAlertPanel.run(title: NSLocalizedString("Database Update", comment: ""),
+                                        message: NSLocalizedString("Database updating failed... The database SQL index file is probably corrupted... The database will be reconstructed.", comment: ""),
+                                        defaultButton: nil, alternateButton: nil, otherButton: nil)
+                }
 
-            database.rebuild(true)
+                database.rebuild(true)
+            }
 
             result = false
         }

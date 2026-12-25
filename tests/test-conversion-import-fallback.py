@@ -48,9 +48,12 @@ assert(readonly.contains("fallback copy failed"));assert(manager.fileExists(atPa
 put("a.dcm"); put("b.dcm"); put("c.dcm")
 var destinations = ["batch-c.dcm", "batch-b.dcm", "batch-a.dcm"].map(path)
 var calls = 0
+var copied: [String: String] = [:]
 let batch = ConversionImportFallback.recover(files: [path("a.dcm"), path("b.dcm"), path("c.dcm")],
-    allocateDestination: { destinations.popLast() }, importFiles: { paths in
+    allocateDestination: { destinations.popLast() }, copied: { copied[$0] = $1 }, importFiles: { paths in
     calls += 1
+    // Who follows a file knows its copy before the copy is indexed.
+    assert(copied == [path("a.dcm"): path("batch-a.dcm"), path("b.dcm"): path("batch-b.dcm"), path("c.dcm"): path("batch-c.dcm")])
     assert(paths == ["batch-a.dcm", "batch-b.dcm", "batch-c.dcm"].map(path))
     try! manager.removeItem(atPath: paths[1]) // b is unreadable
     // The importer reports the same file through another spelling of its path.

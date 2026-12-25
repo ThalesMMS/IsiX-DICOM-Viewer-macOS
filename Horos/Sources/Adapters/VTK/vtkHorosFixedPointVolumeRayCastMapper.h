@@ -47,6 +47,9 @@ public:
     
     static vtkHorosFixedPointVolumeRayCastMapper *New();
     void Render( vtkRenderer *, vtkVolume * );
+    // Offscreen reformations need fresh samples even while a window is
+    // redrawing only its annotations. Keep that choice local to this call.
+    void RenderForReformation(vtkRenderer *ren, vtkVolume *vol) { this->RenderFrame(ren, vol, true); }
     // Why PrepareMPRGeometry last said no, for the host's fallback reason.
     enum GeometryRefusal { GeometryAccepted = 0, GeometryNoInput, GeometryNoViewport, GeometryClippingPlane, GeometryNoRows };
     // Sets up the ray-cast image and matrices as a CPU render would, without
@@ -100,6 +103,7 @@ protected:
     void UpdateFullDepthOpacityTable();
     
 private:
+    void RenderFrame(vtkRenderer *, vtkVolume *, bool castRays);
     ImageRenderer RenderImage = nullptr;
     void *RenderImageContext = nullptr;
     bool ExternalImageValid = false;

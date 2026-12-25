@@ -74,6 +74,51 @@ private actor DroppingNode: DICOMSendTransport {
     }
 }
 
+/// A node that never takes a file named "refused", answers one named "warned"
+/// with a warning, and loses the connection at each file of `drops`, once: that
+/// file and those after it in the part do not arrive. Keeps what it did and what
+/// the user was told, in order.
+private actor RefusingNode: DICOMSendTransport {
+    var log: [String] = []
+    var drops: Set<String>
+    let cancelsWait: Bool
+    nonisolated let notices = Notices()
+
+    init(drops: Set<String>, cancelsWait: Bool = false) {
+        self.drops = drops
+        self.cancelsWait = cancelsWait
+    }
+
+    private func take(_ files: [String]) -> DICOMSendTry {
+        log.append("try " + files.joined(separator: " "))
+        let lost = files.firstIndex(where: drops.contains) ?? files.count
+        if lost < files.count { drops.remove(files[lost]) }
+        let refused = files[..<lost].filter { $0.contains("refused") }
+        let toTell = files[..<lost].filter { $0.contains("refused") || $0.contains("warned") }
+        let unsent = Array(files[lost...])
+        var single = DICOMSendTry(outcome: refused.isEmpty && unsent.isEmpty ? .sent : .failed, unsent: unsent)
+        if !toTell.isEmpty { single.settled = DICOMSettledFiles(failed: refused.count, detail: toTell.joined(separator: " ")) }
+        let notices = self.notices
+        if !(toTell.isEmpty && unsent.isEmpty) { single.report = { notices.tell() } }
+        return single
+    }
+
+    func store(_ part: DICOMStorePart) async -> DICOMSendOutcome { .failed }
+    func tryStore(_ part: DICOMStorePart) async -> DICOMSendTry { take(part.files) }
+    func sendByDICOMweb(_ request: DICOMSendRequest) async -> DICOMSendOutcome { .failed }
+    func trySendByDICOMweb(_ request: DICOMSendRequest) async -> DICOMSendTry { take(request.allFiles) }
+    func sendByDirectTransfer(_ request: DICOMSendRequest) async -> DICOMSendOutcome { .failed }
+
+    func tell(_ settled: [DICOMSettledFiles], of request: DICOMSendRequest) async {
+        log.append("tell " + settled.map(\.detail).joined(separator: " + "))
+    }
+
+    func waitBeforeTry(_ number: Int, of request: DICOMSendRequest, seconds: TimeInterval) async -> Bool {
+        log.append("wait")
+        return !cancelsWait
+    }
+}
+
 private let node = DICOMNode(entry: ["AETitle": .string("PACS"), "Address": .string("127.0.0.1"), "Port": .string("104"),
                                      "TLSEnabled": .boolean(false)])
 
@@ -136,6 +181,64 @@ private func request(_ batches: [DICOMSendRequest.Batch], retry: DICOMSendRetry,
         let sent = request([.init(patientName: "Alpha", files: ["/w1", "/w2", "/w3"])], retry: .forTwelveHours, route: .dicomweb)
         #expect(await DICOMSendQueue().send(sent, through: transport) == .sent)
         #expect(await transport.tries == [["/w1", "/w2", "/w3"], ["/w3"]])
+    }
+
+    @Test func aFileTheNodeRefusesIsToldOfWhenTheRestArrivesOnANewTry() async {
+        let transport = RefusingNode(drops: ["/ct2"])
+        let sent = request([.init(patientName: "Alpha", files: ["/ct1", "/refused", "/ct2", "/ct3"])], retry: .fiveTimes)
+        #expect(await DICOMSendQueue().send(sent, through: transport) == .failed)
+        #expect(await transport.log == ["try /ct1 /refused /ct2 /ct3", "tell /refused", "wait", "try /ct2 /ct3"])
+        // One notice in all: the last try has nothing to tell.
+        #expect(transport.notices.told == 0)
+    }
+
+    @Test func aBatchTheNodeRefusesIsToldOfWhenOnlyAnotherIsTriedAgain() async {
+        let transport = RefusingNode(drops: ["/b1"])
+        let sent = request([.init(patientName: "Alpha", files: ["/refused"]), .init(patientName: "Beta", files: ["/b1", "/b2"])],
+                           retry: .fiveTimes)
+        #expect(await DICOMSendQueue().send(sent, through: transport) == .failed)
+        #expect(await transport.log == ["try /refused", "try /b1 /b2", "tell /refused", "wait", "try /b1 /b2"])
+        #expect(transport.notices.told == 0)
+    }
+
+    @Test func aFileRefusedOnTheLastTryIsToldOfByItsReportAlone() async {
+        let transport = RefusingNode(drops: ["/ct1"])
+        let sent = request([.init(patientName: "Alpha", files: ["/ct1", "/refused"])], retry: .fiveTimes)
+        #expect(await DICOMSendQueue().send(sent, through: transport) == .failed)
+        #expect(await transport.log == ["try /ct1 /refused", "wait", "try /ct1 /refused"])
+        #expect(transport.notices.told == 1)
+    }
+
+    @Test func warningsOfTheTriesBeforeTheLastAreToldTogetherAtTheEnd() async {
+        let transport = RefusingNode(drops: ["/w2", "/warned-3"])
+        let sent = request([.init(patientName: "Alpha", files: ["/warned-1", "/w2", "/warned-2", "/warned-3"])], retry: .fiveTimes,
+                           route: .dicomweb)
+        #expect(await DICOMSendQueue().send(sent, through: transport) == .sent)
+        #expect(await transport.log == ["try /warned-1 /w2 /warned-2 /warned-3", "wait", "try /w2 /warned-2 /warned-3", "wait",
+                                        "try /warned-3", "tell /warned-1 + /warned-2"])
+
+        // Also when the user cancels the wait: those files are at the node.
+        let cancelled = RefusingNode(drops: ["/w2"], cancelsWait: true)
+        #expect(await DICOMSendQueue().send(request([.init(patientName: "Alpha", files: ["/warned", "/w2"])], retry: .fiveTimes,
+                                                    route: .dicomweb), through: cancelled) == .cancelled)
+        #expect(await cancelled.log == ["try /warned /w2", "wait", "tell /warned"])
+    }
+
+    @Test func aDICOMwebSendTellsOfAFileRefusedForGoodOnTheTryThatFoundIt() async {
+        // The node is lost twice: the notice does not wait for the last try,
+        // and the refused file goes to none after the first.
+        let transport = RefusingNode(drops: ["/w1", "/w2"])
+        let sent = request([.init(patientName: "Alpha", files: ["/refused", "/w1", "/w2"])], retry: .forTwelveHours, route: .dicomweb)
+        #expect(await DICOMSendQueue().send(sent, through: transport) == .failed)
+        #expect(await transport.log == ["try /refused /w1 /w2", "tell /refused", "wait", "try /w1 /w2", "wait", "try /w2"])
+        #expect(transport.notices.told == 0)
+
+        // Nothing to try again: told at once by its own report, with no wait.
+        let alone = RefusingNode(drops: [])
+        #expect(await DICOMSendQueue().send(request([.init(patientName: "Alpha", files: ["/refused"])], retry: .forTwelveHours,
+                                                    route: .dicomweb), through: alone) == .failed)
+        #expect(await alone.log == ["try /refused"])
+        #expect(alone.notices.told == 1)
     }
 
     @Test func aPeriodRetriesWhileTheNextTryStartsWithinIt() async {

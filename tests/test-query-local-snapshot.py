@@ -14,6 +14,9 @@ counted its files by loading every image. Now:
 - A study here with an unknown total gets its own mark; a known total keeps
   the pie.
 - The footer says how many of the studies found are in the database.
+- A study received before the node corrected its patient, with the same UIDs,
+  is not the local side of the corrected row: the row counts only the copy of
+  its patient, and says whose the other one is.
 """
 from pathlib import Path
 import re
@@ -62,7 +65,7 @@ for name, body in painting.items():
         failures.append('%s: method not found' % name)
         continue
     for forbidden in ('localStudy(', 'localSeries(', 'rawNoFiles', 'localCompleteness(forItem:', 'executeFetchRequest', '.fetch(',
-                      'localStudyObjectID(forItem:'):
+                      'localStudyObjectID(forItem:', 'localStudyObjectIDs(forItem:'):
         if forbidden in body and not (name == 'displayed' and forbidden == 'localCompleteness(forItem:'):
             failures.append('%s still reads %s while painting' % (name, forbidden))
     if re.search(r'\.retrieveInventory\b(?!ForDisplay)', body):
@@ -78,7 +81,7 @@ if 'NSImage.localPresenceImage()' not in cell or 'completeness.remoteCountIsKnow
     failures.append('the cell does not choose between the pie and the presence mark')
 if 'remoteCountIsKnown)' in cell or 'remoteCountIsKnown {' in cell:
     failures.append('the cell still draws nothing when the total is unknown')
-if 'countOfStudiesHere(among:' not in painting['footer'] or '%@, %ld in database' not in painting['footer']:
+if 'localStateForItem(' not in painting['footer'] or '%@, %ld in database' not in painting['footer']:
     failures.append('the footer does not say how many are in the database')
 sort = method(query, 'nonisolated func sortArray() -> [NSSortDescriptor]')
 frozen = method(query, 'nonisolated static func frozenCompleteness(of row: Any,')
@@ -88,7 +91,9 @@ read_snapshot = method(query, 'func readLocalSnapshot()')
 if 'snapshotQueue.async' not in read_snapshot or 'HorosLocalQueryReader.snapshot(ofStudyInstanceUIDs:' not in read_snapshot \
         or 'generation == self.localSnapshotGeneration' not in read_snapshot:
     failures.append('the snapshot is not read off the main thread, or an overtaken read is applied')
-refresh_list = method(query, 'public func refreshList(_ l: [Any]!)')
+refresh_list = method(query, 'private func replaceDisplayedStudies(_ list: [Any])')
+if 'replaceDisplayedStudies(' not in method(query, 'public func refreshList(_ l: [Any]!)'):
+    failures.append('the completed list does not update the displayed studies')
 if 'scheduleLocalSnapshot' not in refresh_list or 'updateStudyCountLabel' not in refresh_list:
     failures.append('a new result list does not read the snapshot nor update the footer')
 if 'readLocalSnapshot' not in method(query, 'public func executeRefresh(_ sender: Any?)'):
@@ -97,7 +102,12 @@ if 'NSDeletedObjectsKey' not in method(query, 'nonisolated func observeDatabaseS
     failures.append('deleting studies does not refresh the marks')
 if 'name: .OsirixActiveLocalDatabaseDidChange,' not in query:
     failures.append('switching the database does not refresh the marks')
-lookup = method(query, 'nonisolated func localStudyObjectID(forItem item: Any?) -> NSManagedObjectID?')
+if 'patientOfAnotherCopy(ofItem: item)' not in painting['tooltip'] \
+        or 'anotherPatient(ofStudy:' not in method(query, 'func patientOfAnotherCopy(ofItem item: Any?) -> String?'):
+    failures.append('the tooltip does not name the other patient a copy of the study is here under')
+if painting['state'].count('answeredPatient)') != 2:
+    failures.append('the mark of a row counts a copy under another patient')
+lookup = method(query, 'nonisolated func localStudyObjectIDs(forItem item: Any?) -> [NSManagedObjectID]')
 if 'firstIndex' in lookup or 'index(of' in lookup or 'index?[uid]' not in lookup:
     failures.append('the local study lookup still scans every local study')
 display_inventory = method(node, '@objc func retrieveInventoryForDisplay() -> RetrieveInventory?')
@@ -129,23 +139,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import n2_database_harness as harness  # noqa: E402
 
 DRIVER = r'''
+import IsiXContracts
 let path = CommandLine.arguments[1]
 let database = TestDatabase(path: path)!
 let main = database.managedObjectContext!
 func insert(_ entity: String) -> NSManagedObject { NSEntityDescription.insertNewObject(forEntityName: entity, into: main) }
-func study(_ uid: String, series: [(String, Int)], state: String? = nil, comment: String? = nil) {
-    let s = insert("Study"); s.setValue(uid, forKey: "studyInstanceUID"); s.setValue(state, forKey: "stateText"); s.setValue(comment, forKey: "comment")
+func study(_ uid: String, series: [(String, Int)], state: String? = nil, comment: String? = nil, patient: (id: String, name: String)? = nil) {
+    let s = insert("Study"); s.setValue(patient?.id, forKey: "patientID"); s.setValue(patient?.name, forKey: "name"); s.setValue(uid, forKey: "studyInstanceUID"); s.setValue(state, forKey: "stateText"); s.setValue(comment, forKey: "comment")
     for (seriesUID, images) in series {
+        let made = seriesUID.hasSuffix(".roi")
         let one = insert("Series"); one.setValue(seriesUID, forKey: "seriesDICOMUID"); one.setValue(s, forKey: "study")
         one.setValue("series " + seriesUID, forKey: "comment")
-        for i in 0..<images { let image = insert("Image"); image.setValue("\(seriesUID).\(i)", forKey: "sopInstanceUID"); image.setValue(one, forKey: "series") }
+        for i in 0..<images { let image = insert("Image"); image.setValue("\(seriesUID).\(i)", forKey: "sopInstanceUID"); image.setValue(one, forKey: "series"); image.setValue(NSNumber(value: i), forKey: "pathNumber"); image.setValue(made, forKey: "generatedByOsiriX") }
     }
 }
 study("1.1", series: [("1.1.1", 3), ("1.1.2", 2)], state: "2", comment: "read")
 study("2.2", series: [("2.2.1", 4)])
 study("2.2", series: [("2.2.1", 1), ("2.2.9", 2)])   // the same UID twice counts together
 study("3.3", series: [])                              // a study without files
+study("8.8", series: [("8.8.1", 2), ("8.8.roi", 1)])  // a ROI saved here is no image that came
 study("4.4", series: [("4.4.1", 7)])                  // here, not among the results
+// One study under the patient it was acquired for, and corrected.
+let wrong = StudyPatientIdentity(patientID: "ID1", name: "JOAO SILVA", databaseKey: "JOAO SILVA-ID1-")
+let right = StudyPatientIdentity(patientID: "ID2", name: "JOANA SILVA", databaseKey: "JOANA SILVA-ID2-")
+study("6.6", series: [("6.6.1", 3)], state: "4", patient: ("ID1", "Jo\u{E3}o Silva"))
+study("7.7", series: [("7.7.1", 3)], state: "4", patient: ("ID1", "JOAO SILVA"))
+study("7.7", series: [("7.7.1", 2)], state: "1", patient: ("ID2", "JOANA SILVA"))
 emit("saved", database.save() ? "yes" : "no")
 
 func run(_ label: String) {
@@ -163,6 +182,14 @@ func run(_ label: String) {
         emit(label + ".study.4", snapshot.state(ofStudy: "4.4") == nil ? "absent" : "present")
         emit(label + ".study.5", snapshot.state(ofStudy: "5.5") == nil ? "absent" : "present")
         emit(label + ".here", "\(snapshot.countOfStudiesHere(among: results))")
+        let copies = try HorosLocalQueryReader.snapshot(ofStudyInstanceUIDs: ["6.6", "7.7"], in: database)
+        emit(label + ".corrected", copies.state(ofStudy: "6.6", for: right) == nil && copies.state(ofStudy: "6.6", series: "6.6.1", for: right) == nil ? "absent" : "present")
+        emit(label + ".corrected.other", copies.anotherPatient(ofStudy: "6.6", than: right)?.name ?? "nil")
+        emit(label + ".former", "\(copies.state(ofStudy: "6.6", for: wrong)?.fileCount ?? -1) \(copies.anotherPatient(ofStudy: "6.6", than: wrong) == nil)")
+        emit(label + ".unnamed", "\(copies.state(ofStudy: "6.6", for: nil)?.fileCount ?? -1)")
+        emit(label + ".both", [right, wrong].map { "\(copies.state(ofStudy: "7.7", for: $0)?.fileCount ?? -1)/\(copies.state(ofStudy: "7.7", series: "7.7.1", for: $0)?.fileCount ?? -1)/\(copies.state(ofStudy: "7.7", for: $0)?.stateText ?? "nil")" }.joined(separator: " "))
+        let measured = try HorosLocalQueryReader.snapshot(ofStudyInstanceUIDs: ["8.8"], in: database)
+        emit(label + ".measured", "\(measured.state(ofStudy: "8.8")?.fileCount ?? -1) \(measured.state(ofStudy: "8.8", series: "8.8.roi")?.fileCount ?? -1)")
         let empty = try HorosLocalQueryReader.snapshot(ofStudyInstanceUIDs: [], in: database)
         emit(label + ".empty", "\(empty.countOfStudiesHere(among: ["1.1"]))")
     } catch {
@@ -184,6 +211,8 @@ for label in ('main', 'background'):
         label + '.study.2': '7', label + '.series.2.1': '5',
         label + '.study.3': '0', label + '.study.4': 'absent', label + '.study.5': 'absent',
         label + '.here': '2', label + '.empty': '0',
+        label + '.corrected': 'absent', label + '.corrected.other': 'Jo\u00e3o Silva', label + '.former': '3 true',
+        label + '.measured': '2 1', label + '.unnamed': '3', label + '.both': '2/2/1 3/3/4',
     })
 
 binary, work, error = harness.build(DRIVER, ['Horos/Sources/HorosLocalQueryReader.swift'])

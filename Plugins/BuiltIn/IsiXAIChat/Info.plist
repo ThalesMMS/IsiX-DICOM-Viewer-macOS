@@ -32,6 +32,7 @@
 	<array>
 		<string>database.read</string>
 		<string>database.write</string>
+		<string>database.series</string>
 	</array>
 </dict>
 </plist>

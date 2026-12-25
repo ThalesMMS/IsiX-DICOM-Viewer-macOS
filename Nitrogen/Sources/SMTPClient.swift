@@ -192,11 +192,13 @@ final class SMTPDelivery: Sendable {
     private let host: String
     private let ports: [Result<Int, SMTPError>]
     private let session: SMTPSession
+    private let timeouts: SMTPTimeouts
 
-    init(host: String, ports: [Result<Int, SMTPError>], session: SMTPSession) {
+    init(host: String, ports: [Result<Int, SMTPError>], session: SMTPSession, timeouts: SMTPTimeouts = SMTPTimeouts()) {
         self.host = host
         self.ports = ports
         self.session = session
+        self.timeouts = timeouts
     }
 
     func start(completion: Completion? = nil) {
@@ -216,7 +218,7 @@ final class SMTPDelivery: Sendable {
             NSLog("SMTP Exception: %@", error.reason)
             attempt(index + 1, lastFailure: error, streamError: streamError, completion: completion)
         case let .success(port):
-            SMTPConnection(host: host, port: port, session: session).start { outcome in
+            SMTPConnection(host: host, port: port, session: session, timeouts: timeouts).start { outcome in
                 switch outcome {
                 case .delivered:
                     completion?(.delivered)

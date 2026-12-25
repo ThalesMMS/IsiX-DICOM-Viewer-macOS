@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import numpy as np
 import pydicom
@@ -12,6 +13,8 @@ from pydicom.dataset import FileDataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 
 root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root/'tests'))
+import isix_modules  # noqa: E402  - DicomSEG.swift reads text with IsiXDICOMFile's DICOMCharacterSet
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('output', type=Path)
 parser.add_argument('--latency', type=int, metavar='SIZE', default=0,
@@ -89,15 +92,21 @@ for i in 0..<count {
         referencedSOPInstanceUIDs:refs,frames:(0..<frames).map { data.subdata(in:$0*plane..<($0+1)*plane) },maximumFractionalValue:1))
 }
 let identity = DicomSEGIdentity(sopInstanceUID:DicomSEGCodec.makeUID(),seriesInstanceUID:DicomSEGCodec.makeUID(),
-    studyInstanceUID:args[3],frameOfReferenceUID:args[4],sourceSOPInstanceUIDs:refs)
+    studyInstanceUID:args[3],frameOfReferenceUID:args[4],sourceSOPInstanceUIDs:refs,
+    // An image without a class is not referred to, and SEG Surfaces refuses an object that names no source.
+    sourceSeries:[DicomSEGSourceSeries(seriesInstanceUID:args[9],instances:refs.map {
+        DicomSEGSourceInstance(sopInstanceUID:$0,sopClassUID:args[10]) })])
 let document = DicomSEGDocument(identity:identity,geometry:geometry,kind:.binary,segments:segments,diagnoses:[],sourceBytes:nil)
 try DicomSEGCodec.encode(document).write(to:URL(fileURLWithPath:args[2]))
 '''
     (tmp/'main.swift').write_text(driver)
-    subprocess.run(['xcrun','swiftc',str(root/'Horos/Sources/DicomSEG.swift'),str(tmp/'main.swift'),'-o',str(tmp/'generate')],check=True)
-    subprocess.run([str(tmp/'generate'),str(tmp),str(out/'surfaces.dcm'),study,frame_uid,','.join(refs),str(rows),str(frames),str(len(masks))],check=True)
+    subprocess.run(['xcrun','swiftc',*isix_modules.module_flags('IsiXDICOMFile',tmp/'modules'),str(root/'Horos/Sources/DicomSEG.swift'),str(tmp/'main.swift'),'-o',str(tmp/'generate')],check=True)
+    subprocess.run([str(tmp/'generate'),str(tmp),str(out/'surfaces.dcm'),study,frame_uid,','.join(refs),str(rows),str(frames),str(len(masks)),series,CTImageStorage],check=True)
 seg = pydicom.dcmread(out/'surfaces.dcm')
 assert np.array_equal(seg.pixel_array, np.concatenate(masks,axis=0).astype('uint8'))
+named = {(i.ReferencedSOPClassUID, i.ReferencedSOPInstanceUID) for i in seg.ReferencedSeriesSequence[0].ReferencedInstanceSequence}
+assert named == {(CTImageStorage, uid) for uid in refs} and seg.ReferencedSeriesSequence[0].SeriesInstanceUID == series
+assert all('DerivationImageSequence' in item for item in seg.PerFrameFunctionalGroupsSequence)
 files = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in out.rglob('*.dcm')}
 (out/'manifest.json').write_text(json.dumps({'synthetic':True,'rows':rows,'columns':columns,'frames':frames,
     'volumeMm3':[int(m.sum())*2 for m in masks],'sha256':files},indent=2)+'\n')

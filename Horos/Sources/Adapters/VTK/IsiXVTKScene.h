@@ -208,6 +208,10 @@ typedef NS_ENUM(NSInteger, IsiXVTKSceneFormat) {
                                     error:(NSError **)error
     NS_SWIFT_NAME(surface(at:resolution:decimate:reduction:smooth:iterations:));
 
+/// The voxels were changed where they are: the next surface flips and
+/// resamples them again. VTK cannot tell by itself, the address being the same.
+- (void)voxelsChanged;
+
 /// The volume's outline box, green and half transparent, not pickable.
 - (nullable IsiXVTKActor *)outlineWithError:(NSError **)error NS_SWIFT_NAME(outline());
 @end
@@ -338,9 +342,10 @@ typedef NS_ENUM(NSInteger, IsiXVTKSceneFormat) {
 /// Writes the scene in `format` to `path`.
 - (BOOL)exportFormat:(IsiXVTKSceneFormat)format toPath:(NSString *)path error:(NSError **)error
     NS_SWIFT_NAME(export(_:to:));
-/// Writes the visible `actors`' surfaces to an STL file at `path`, in world
+/// Writes the visible `actors`' surfaces to a binary STL file at `path`, in world
 /// coordinates: STL has no actor transform, so each actor's matrix is applied
-/// to its mapper's input, as the OBJ exporter places them.
+/// to its mapper's input, as the OBJ exporter places them. Without a triangle to
+/// write there is no file, and the error is IsiXVTKErrorCodeUnavailable.
 + (BOOL)writeSTLOfActors:(NSArray<IsiXVTKActor *> *)actors toPath:(NSString *)path error:(NSError **)error
     NS_SWIFT_NAME(writeSTL(of:to:));
 @end

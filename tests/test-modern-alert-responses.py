@@ -157,6 +157,13 @@ final class DatabasePeer: NSObject {
 @MainActor enum ViewerController {
     static var closures = 0
     static func closeAllWindows() { closures += 1 }
+    struct Registry { let displayedViewers = [1, 2] }
+    static let viewerRegistry = Registry()
+}
+/// The ROIs drawn on images that no file has: whether they may go is the user's answer.
+@MainActor enum ViewerUnstoredROIs {
+    static var allows = true, asked = 0
+    static func allowsLeaving(_ viewers: [Int]) -> Bool { asked += viewers.count; return allows }
 }
 final class ThreadsManager: NSObject {
     nonisolated(unsafe) static let manager = ThreadsManager()
@@ -167,6 +174,8 @@ enum SendController { static func sendControllerObjects() -> Int { 0 } }
 // No rebuild of the index is under way here; test-sql-rebuild-direct-writer.py
 // covers the wait for one.
 enum DatabaseRebuildService { @MainActor static func waitForRebuildsBeforeQuitting() -> Bool { true } }
+// No report editor is open: test-quit-report-drafts.py covers their drafts.
+enum UnsavedDrafts { @MainActor static func allowQuit(asking: Bool) -> Bool { true } }
 // The databases of the rows of other local databases are saved with the one
 // shown: test-federated-row-edit-and-quit-saves.py reads which. Counted here.
 nonisolated(unsafe) var originSaves: [(rows: Int, shownSavedFirst: Bool)] = []
@@ -180,16 +189,30 @@ enum FederatedStudySearch {
         openSaves.append(originSaves.count)
     }
 }
+/// The annotations made on discs being browsed: whether the quit goes on is the user's answer.
+@MainActor final class SourceListPeer {
+    final class Annotations { var allows = true, asked = 0, goesOn = false; func allowsQuit(goesOn: Bool) -> Bool { asked += 1; self.goesOn = goesOn; return allows } }
+    let discAnnotations = Annotations()
+}
+/// The reports of the browser, which keep copies for the next launch while a quit lets the database go.
+@MainActor final class ReportsPeer { var isLeavingToQuit = false }
+/// The files being deleted from the disk: a move of the database waits for them, with the database still there.
+@MainActor final class TransferPeer { final class Queue { var waits = 0; func waitForBatch() { waits += 1 } }; let deleteQueue = Queue() }
 @MainActor final class BrowserPeer: NSObject {
+    let transferState = TransferPeer()
+    let reports = ReportsPeer()
+    let sourceList = SourceListPeer()
+    /// Whether each time the database went it was for a quit.
+    var leftToQuit = true
     var horos_databaseIvar: DatabasePeer?
     var horos_outlineViewArray: [Any]? = ["shown", "of another database"]
     var horos_originalOutlineViewArray: [Any]? = ["set aside by a filter"]
     var detached = 0
     var database: DatabasePeer? {
         get { horos_databaseIvar }
-        set { horos_databaseIvar = newValue; if newValue == nil { detached += 1 } }
+        set { horos_databaseIvar = newValue; if newValue == nil { detached += 1; leftToQuit = leftToQuit && reports.isLeavingToQuit } }
     }
-    @objc func shouldTerminateCallback(_ timer: Timer!) {}
+    CALLBACK
 }
 typealias BrowserController = BrowserPeer
 METHOD
@@ -205,18 +228,23 @@ MainActor.assumeIsolated {
     _ = NSApplication.shared
     let database = DatabasePeer()
     let browser = BrowserPeer()
-    for scenario in 0..<4 {
+    for scenario in 0..<6 {
         browser.database = database
         threadCount = scenario == 2 ? 0 : 2
-        drainDuringAlert = scenario == 3
-        answer = scenario == 1 ? .alertSecondButtonReturn : .alertFirstButtonReturn
+        drainDuringAlert = scenario == 3 || scenario == 4
+        // The timer requests Quit when the operations finish. Cancel remains
+        // a refusal even if the last operation ends as the button is clicked.
+        answer = scenario == 5 ? .abort : ([1, 3].contains(scenario) ? .alertSecondButtonReturn : .alertFirstButtonReturn)
+        let shouldQuit = [1, 2, 3].contains(scenario)
         let before = browser.detached, calls = modalCalls
         let result = BrowserQuitAgreement(browser: browser).given(asking: true)
-        check(result == (scenario != 0), "result")
-        check(browser.detached == before + (scenario != 0 ? 1 : 0), "detached")
+        check(result == shouldQuit, "result for response scenario \(scenario)")
+        check(browser.detached == before + (shouldQuit ? 1 : 0), "detached")
         check(ViewerController.closures == browser.detached, "cancel closed the viewers")
         check(database.saves == browser.detached, "cancel saved the database")
+        check(browser.transferState.deleteQueue.waits == browser.detached, "the database is let go for a move while its files are deleted, or a refusal waits for them")
         check(modalCalls == calls + (scenario != 2 ? 1 : 0), "asked")
+        check(browser.leftToQuit && !browser.reports.isLeavingToQuit, "the reports are not told, while the database goes only, that it is for a quit")
     }
     // The end of the session puts no question: the operations are given up,
     // as the Quit button answers, whatever the alert would have been told.
@@ -229,9 +257,21 @@ MainActor.assumeIsolated {
     check(browser.detached == before + 1, "detached without asking")
     check(modalCalls == calls, "asked at the end of the session")
     check(database.saves == 4 && ViewerController.closures == 4, "saved and closed")
+    check(browser.sourceList.discAnnotations.asked == 6, "the annotations made on discs are asked about at each quit, but the end of the session")
+    browser.sourceList.discAnnotations.allows = false
+    check(!BrowserQuitAgreement(browser: browser).given(asking: true) && modalCalls == calls && database.saves == 4, "a quit goes on while annotations of a disc are copied")
+    check(!browser.sourceList.discAnnotations.goesOn, "a move of the database, or an update, quits by itself once a disc was copied")
+    browser.sourceList.discAnnotations.allows = true
     // Each time, after the database shown: the rows listed and those a filter set aside.
     check(originSaves.count == 4 && originSaves.allSatisfy { $0.rows == 3 && $0.shownSavedFirst }, "databases of the rows saved")
     check(openSaves == [1, 2, 3, 4], "the other open databases saved, each time after those of the rows")
+    let closed = ViewerController.closures, askedOf = ViewerUnstoredROIs.asked
+    ViewerUnstoredROIs.allows = false
+    threadCount = 0
+    check(!BrowserQuitAgreement(browser: browser).given(asking: true) && ViewerController.closures == closed && ViewerUnstoredROIs.asked == askedOf + 2,
+          "a quit takes the ROIs the user keeps, or asks about them more than once")
+    check(BrowserQuitAgreement(browser: browser).allowsQuit(asking: false) && ViewerUnstoredROIs.asked == askedOf + 2, "the end of the session asks about ROIs")
+    ViewerUnstoredROIs.allows = true
     // Before the database window exists there is nothing to ask, close or save.
     let asked = modalCalls
     check(BrowserQuitAgreement(browser: nil).given(asking: true), "result with no database window")
@@ -245,6 +285,7 @@ MainActor.assumeIsolated {
     let lifecycle = LifecyclePeer(browser)
     autoreleasepool {
         check(lifecycle.agree(), "regular quit refused after agreement")
+        check(browser.sourceList.discAnnotations.goesOn, "a regular quit does not go on once a disc was copied")
         check(lastFrame == nil, "background alert frame still alive entering the termination loop")
     }
     check(browser.database === database && database.saves == 4 && ViewerController.closures == 4, "timed-out quit would lose the viewer or database")
@@ -252,9 +293,39 @@ MainActor.assumeIsolated {
     regular.closeViewersAndDetachDatabase()
     check(browser.database == nil && ViewerController.closures == 5 && database.saves == 5, "drained quit did not close and save once")
     check(originSaves.count == 5 && openSaves.last == 5, "drained quit did not save the other databases")
-    print("PASS: actual Browser termination Cancel/Quit/no-threads/drained-thread guards, and no question at the end of the session")
+    // Exercise the real callback without showing a window or stopping a
+    // modal session belonging to another alert.
+    let window = NSAlert().window
+    let nested = NSAlert().window
+    let timer = Timer(timeInterval: 1, target: browser, selector: #selector(BrowserPeer.shouldTerminateCallback(_:)),
+                      userInfo: ObjectIdentifier(window), repeats: true)
+    defer { timer.invalidate() }
+    var current: NSWindow? = nested
+    var responses: [Int] = []
+    let modal: @convention(block) (NSApplication) -> NSWindow? = { _ in current }
+    let stop: @convention(block) (NSApplication, Int) -> Void = { _, code in responses.append(code) }
+    let modalMethod = class_getInstanceMethod(NSApplication.self, #selector(getter: NSApplication.modalWindow))!
+    let stopMethod = class_getInstanceMethod(NSApplication.self, #selector(NSApplication.stopModal(withCode:)))!
+    let oldModal = method_setImplementation(modalMethod, imp_implementationWithBlock(modal))
+    let oldStop = method_setImplementation(stopMethod, imp_implementationWithBlock(stop))
+    defer {
+        method_setImplementation(modalMethod, oldModal)
+        method_setImplementation(stopMethod, oldStop)
+    }
+    browser.shouldTerminateCallback(timer)
+    current = nil
+    browser.shouldTerminateCallback(timer)
+    current = window
+    threadCount = 1
+    browser.shouldTerminateCallback(timer)
+    check(responses.isEmpty, "stopped an unrelated modal session or stopped while busy")
+    threadCount = 0
+    browser.shouldTerminateCallback(timer)
+    check(responses == [NSApplication.ModalResponse.alertSecondButtonReturn.rawValue], "did not end the quit panel")
+    print("PASS: Browser Cancel, Quit, abort, completed work, nested panel and end-of-session guards")
 }
-'''.replace('METHOD', window_method('BrowserQuitAgreement.swift', '@MainActor struct BrowserQuitAgreement')).replace(
+'''.replace('CALLBACK', window_method('BrowserController+Window.swift', '@objc(shouldTerminateCallback:)')).replace(
+    'METHOD', window_method('BrowserQuitAgreement.swift', '@MainActor struct BrowserQuitAgreement')).replace(
     'AGREEMENT', window_method('ApplicationLifecycle.swift', 'agrees: { [unowned self] asking in').removeprefix('agrees: '))
 
 # The rebuild runs in Swift against peers; an Objective-C trampoline catches

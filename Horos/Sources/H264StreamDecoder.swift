@@ -10,6 +10,7 @@
 //  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
+import AVFoundation
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -18,7 +19,7 @@ import VideoToolbox
 /// Frames out of the video an instance carries whole.
 ///
 /// Transfer syntaxes 1.2.840.10008.1.2.4.100 and up put the entire stream in the
-/// Pixel Data element - one fragment for the lot, not one fragment per frame -
+/// Pixel Data element, whether stored in one fragment or split across several,
 /// so the framework's "decode this fragment" path hands the same compressed
 /// bytes back for every frame index, and the colour conversion after it reads a
 /// compressed stream as though it were pixels. This takes the stream once, finds
@@ -80,6 +81,10 @@ public final class H264StreamDecoder: NSObject, @unchecked Sendable {
     private static func normalised(_ uid: String?) -> String? {
         guard let uid else { return nil }
         let trimmed = uid.trimmingCharacters(in: CharacterSet(charactersIn: " \0\r\n\t"))
+        if trimmed.hasSuffix(".1") {
+            let base = String(trimmed.dropLast(2))
+            if videoSyntaxes.contains(base), !base.hasSuffix(".107"), !base.hasSuffix(".108") { return base }
+        }
         return trimmed.isEmpty ? nil : trimmed
     }
 
@@ -111,7 +116,7 @@ public final class H264StreamDecoder: NSObject, @unchecked Sendable {
         cacheGate.unlock()
 
         guard let stream = streamProvider(),
-              let decoder = H264StreamDecoder(annexBStream: stream) else { return nil }
+              let decoder = H264StreamDecoder(encapsulatedStream: stream) else { return nil }
 
         cacheGate.lock()
         defer { cacheGate.unlock() }
@@ -122,8 +127,13 @@ public final class H264StreamDecoder: NSObject, @unchecked Sendable {
     }
 
     @objc public static func purgeCache() {
+        purgeCache { _ in true }
+    }
+
+    /// Lets go the decoders of the files whose key `leaves` accepts.
+    static func purgeCache(where leaves: (String) -> Bool) {
         cacheGate.lock()
-        cache.removeAll()
+        cache.removeAll { leaves($0.key) }
         cacheGate.unlock()
     }
 
@@ -140,6 +150,115 @@ public final class H264StreamDecoder: NSObject, @unchecked Sendable {
     /// false when the shown order had to be taken as the coded order because
     /// the stream did not say; see `H264PictureOrder.Order.fromTheStream`.
     @objc public var displayOrderIsFromTheStream: Bool { order?.fromTheStream ?? false }
+
+    /// The DICOM fragments form one stream. Let the system demultiplex a
+    /// container, and keep the elementary stream path for older files.
+    convenience init?(encapsulatedStream data: Data) {
+        if data.starts(with: [0, 0, 1]) || data.starts(with: [0, 0, 0, 1]) {
+            self.init(annexBStream: data)
+            return
+        }
+        let ext: String
+        if data.dropFirst(4).starts(with: "ftyp".utf8) {
+            ext = "mp4"
+        } else if data.first == 0x47, data.count.isMultiple(of: 188) {
+            ext = "ts"
+        } else { return nil }
+        guard let movie = Self.readContainer(data, extension: ext) else { return nil }
+        self.init(annexBStream: movie.bytes)
+        guard frameCount == movie.times.count else { return nil }
+        let display = movie.times.indices.sorted { movie.times[$0] < movie.times[$1] }
+        guard display == order.displayToDecode,
+              zip(display, display.dropFirst()).allSatisfy({ movie.times[$0] < movie.times[$1] }) else { return nil }
+    }
+
+    private struct Movie {
+        var bytes = Data()
+        var times: [CMTime] = []
+    }
+
+    /// The loader's completion owns the only write. The caller reads it
+    /// after the semaphore is signalled, or abandons it on timeout.
+    private final class LoadedVideo: @unchecked Sendable {
+        var track: AVAssetTrack?
+        let finished = DispatchSemaphore(value: 0)
+    }
+
+    private static func readContainer(_ data: Data, extension ext: String) -> Movie? {
+        let files = FileManager.default
+        let dir = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try files.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            defer { try? files.removeItem(at: dir) }
+            let url = dir.appendingPathComponent("video." + ext)
+            try data.write(to: url, options: .withoutOverwriting)
+            let asset = AVURLAsset(url: url, options: [
+                AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
+            ])
+            let load = LoadedVideo()
+            asset.loadTracks(withMediaType: .video) { tracks, error in
+                if error == nil, tracks?.count == 1 { load.track = tracks?.first }
+                load.finished.signal()
+            }
+            guard load.finished.wait(timeout: .now() + 10) == .success, let track = load.track else { return nil }
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+            guard reader.canAdd(output) else { return nil }
+            reader.add(output)
+            guard reader.startReading() else { return nil }
+            var result = Movie()
+            var previous: CMFormatDescription?
+            var lengthBytes: Int32 = 0
+            let start: [UInt8] = [0, 0, 0, 1]
+            while let sample = output.copyNextSampleBuffer() {
+                // Timing markers at edit boundaries contain no picture.
+                if sample.numSamples == 0, sample.dataBuffer == nil { continue }
+                guard let format = sample.formatDescription, format.mediaSubType == .h264,
+                      sample.numSamples == 1, sample.presentationTimeStamp.isNumeric,
+                      let block = sample.dataBuffer, block.dataLength > 0 else { return nil }
+                if let previous {
+                    guard CMFormatDescriptionEqual(previous, otherFormatDescription: format) else { return nil }
+                } else {
+                    previous = format
+                    var count = 1, index = 0
+                    while index < count {
+                        var bytes: UnsafePointer<UInt8>?
+                        var size = 0
+                        guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: index,
+                            parameterSetPointerOut: &bytes, parameterSetSizeOut: &size, parameterSetCountOut: &count,
+                            nalUnitHeaderLengthOut: &lengthBytes) == noErr, let bytes, size > 0,
+                            [1, 2, 4].contains(lengthBytes) else { return nil }
+                        result.bytes.append(contentsOf: start)
+                        result.bytes.append(bytes, count: size)
+                        index += 1
+                    }
+                }
+                // AVCC stores a big-endian length before each NAL. A sample
+                // that ends in a partial prefix or payload is unusable.
+                var offset = 0
+                while offset < block.dataLength {
+                    var encoded: UInt32 = 0
+                    let width = Int(lengthBytes)
+                    guard CMBlockBufferCopyDataBytes(block, atOffset: offset, dataLength: width,
+                                                      destination: &encoded) == noErr else { return nil }
+                    let length = Int(UInt32(bigEndian: encoded) >> (8 * (4 - width)))
+                    offset += width
+                    guard length > 0, length <= block.dataLength - offset else { return nil }
+                    result.bytes.append(contentsOf: start)
+                    let position = result.bytes.count
+                    result.bytes.count += length
+                    let status = result.bytes.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+                        CMBlockBufferCopyDataBytes(block, atOffset: offset, dataLength: length,
+                                                   destination: bytes.baseAddress!.advanced(by: position))
+                    }
+                    guard status == noErr else { return nil }
+                    offset += length
+                }
+                result.times.append(sample.presentationTimeStamp)
+            }
+            return reader.status == .completed ? result : nil
+        } catch { return nil }
+    }
 
     /// nil when the bytes are not an H.264 elementary stream this can start
     /// from: no parameter sets, none usable, or no coded picture in them.
@@ -256,6 +375,8 @@ public final class H264StreamDecoder: NSObject, @unchecked Sendable {
     private var group = -1                       // the group the live session is in
     private var submitted = 0                    // next access unit to hand over
     private var held: [Int: Data] = [:]          // decode position -> picture
+    private var lost: Set<Int> = []              // access units this session could not decode
+    private var asked = 0                        // the frame being looked for, as shown
     private var recent: [Int: Data] = [:]        // the frame last asked for
 
     /// A frame as 8-bit RGB, three bytes per pixel, rows top to bottom, counted
@@ -264,7 +385,10 @@ public final class H264StreamDecoder: NSObject, @unchecked Sendable {
     /// The decoder is entered at the group of pictures the frame belongs to and
     /// fed access units in coded order until the one wanted comes back, which is
     /// one decode per frame while a series is played through and a group's worth
-    /// when someone drags the slider.
+    /// when someone drags the slider. Of those, only the frame wanted and the ones
+    /// shown after it are converted and kept: a group can be the whole video. A
+    /// frame that does not decode is given up at its own access unit, or at the
+    /// end of its group, because no other group can bring it.
     @objc(rgbFrameAtIndex:)
     public func rgbFrame(at index: Int) -> Data? {
         gate.lock()
@@ -279,18 +403,21 @@ public final class H264StreamDecoder: NSObject, @unchecked Sendable {
         }
         guard session != nil else { return nil }
 
-        while held[wanted] == nil, submitted < units.count {
-            let unit = submitted
-            submitted += 1
-            if !hand(over: unit) { break }
-        }
-        if held[wanted] == nil, submitted >= units.count { drain() }
-
-        guard let frame = held[wanted] else { return nil }
+        asked = index
         // What is still held is what the decoder gave back out of order; a frame
         // already shown is not asked for again while playing, and going back
         // re-enters the group.
         for position in held.keys where order.decodeToDisplay[position] < index { held[position] = nil }
+
+        let end = order.groups[which].firstDecode + order.groups[which].count
+        while held[wanted] == nil, !lost.contains(wanted), submitted < end {
+            let unit = submitted
+            submitted += 1
+            if !hand(over: unit) { break }
+        }
+        if held[wanted] == nil, !lost.contains(wanted), submitted >= end { drain() }
+
+        guard let frame = held[wanted] else { return nil }
         recent = [index: frame]
         return frame
     }
@@ -301,6 +428,7 @@ public final class H264StreamDecoder: NSObject, @unchecked Sendable {
             self.session = nil
         }
         held = [:]
+        lost = []
         submitted = order.groups[which].firstDecode
         group = which
         session = makeSession()
@@ -362,9 +490,14 @@ public final class H264StreamDecoder: NSObject, @unchecked Sendable {
 
         status = VTDecompressionSessionDecodeFrame(
             session, sampleBuffer: buffer, flags: [], infoFlagsOut: nil) { [self] status, _, image, time, _ in
-                guard status == noErr, let image,
+                guard status == noErr, let image else {
+                    lost.insert(unit)
+                    return
+                }
+                let position = Int(time.value)
+                guard order.decodeToDisplay[position] >= asked,
                       let rgb = H264StreamDecoder.rgb(from: image) else { return }
-                held[Int(time.value)] = rgb
+                held[position] = rgb
             }
         return status == noErr
     }

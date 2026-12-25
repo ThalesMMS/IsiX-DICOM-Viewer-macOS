@@ -5,6 +5,151 @@
   "distribution_permission": "An unidentified origin or grant is unresolved, not authorization to distribute the affected component.",
   "components": [
     {
+      "id": "isix-plugins",
+      "origin": "Oleksandr Berezovskyi's isix-plugins project",
+      "revision": "84b89815c8a5a4e1632913d9dee4f88a24a9d800",
+      "copyright": "Copyright (c) 2026 Oleksandr Berezovskyi",
+      "license": "MIT",
+      "notice": "IsiXPlugins/LICENSE.txt",
+      "roles": ["source", "notice"],
+      "consumer": "Native features in IsiX DICOM Viewer. Thales Matheus M Santos (ThalesMMS) adapted the original work and integrated it with the viewer.",
+      "evaluation": {
+        "revision": "737ce365261cd9f08aa151a65bf25e535ab0effe",
+        "description": "Local evaluation copy with fixes applied by IsiX before native integration."
+      },
+      "adaptations": [
+        {
+          "component": "DicomFix",
+          "source": ["dicomfix/src/DFCore.h", "dicomfix/src/DFCore.m"],
+          "local_fix": "4f3c77b201bea92cdc9d028452653a40b53f6944",
+          "scope": "Recover a missing pixel data delimiter with structural parsing, use the viewer's codecs to validate the repaired copy and clean up incomplete output.",
+          "destinations": [
+            "Modules/IsiXDICOMFile/Sources/EncapsulatedPixelRepair.swift",
+            "Horos/Sources/DICOMImportRecovery.swift",
+            "Horos/Sources/DICOMTriageMetadata.swift",
+            "Horos/Sources/DicomFile+DICOMReading.swift",
+            "Horos/Sources/DicomFileIndexer.swift",
+            "Horos/Sources/DicomDatabase+CAPI.h",
+            "Horos/Sources/DicomDatabase+CAPI.m",
+            "Horos/Sources/HorosImportFileSafety.h",
+            "Horos/Sources/MediaImportJob.swift"
+          ]
+        },
+        {
+          "component": "MSK Measure",
+          "source": [
+            "mskmeasure/src/MMCore.h", "mskmeasure/src/MMCore.m", "mskmeasure/src/MMAuto.m",
+            "mskmeasure/src/MMPanel.m", "mskmeasure/src/MMFilter.m", "mskmeasure/ALGORITHM.md",
+            "mskmeasure/tools/mmtest.m", "mskmeasure/tools/mmautotest.m"
+          ],
+          "local_fix": "7c2ce402c26e35b6eaca7cb44c98bbbd9a5eb221",
+          "scope": "Guide landmark placement and recalculate measurements with native ROIs, preserving calibration and series identity. Spine suggestions use local masks. IsiX provides its own diagrams and instructions.",
+          "destinations": [
+            "Modules/IsiXROI/Sources/MSKMeasurement.swift",
+            "Modules/IsiXROI/Sources/MSKProtocols.swift",
+            "Modules/IsiXROI/Sources/MSKGeometry.swift",
+            "Modules/IsiXROI/Sources/MSKROILink.swift",
+            "Modules/IsiXROI/Sources/MSKSpineLandmarks.swift",
+            "Modules/IsiXROI/Tests/MSKMeasurementTests.swift",
+            "Modules/IsiXROI/Tests/MSKROILinkTests.swift",
+            "Modules/IsiXROI/Tests/MSKSpineLandmarksTests.swift",
+            "Modules/IsiXImaging/Sources/ViewerMenus/ViewerToolbarCatalog.swift",
+            "Horos/Sources/ApplicationLifecycle.swift",
+            "Horos/Sources/ViewerToolbarItemFactory.swift",
+            "Horos/Sources/ROI.swift",
+            "Horos/Sources/ROI+Label.swift",
+            "Horos/Sources/DCMView+Mouse.swift",
+            "Horos/Sources/DCMView+Tools.swift",
+            "Horos/Sources/ViewerMSKMeasurements.swift",
+            "Horos/Sources/ViewerMSKPanel.swift",
+            "Horos/Sources/ViewerMSKConstruction.swift",
+            "Horos/Sources/MSKSpineSuggestions.swift"
+          ]
+        },
+        {
+          "component": "CaseAnon",
+          "source": [
+            "caseanon/src/CACore.m", "caseanon/src/CAPanel.m", "caseanon/src/CARun.m",
+            "caseanon/src/CAHost.m"
+          ],
+          "local_fix": "737ce365261cd9f08aa151a65bf25e535ab0effe",
+          "scope": "Prepare numbered teaching cases with identity checks and recovery from incomplete imports. The native workflow uses the viewer's anonymizer and additional checks for teaching files.",
+          "destinations": [
+            "Modules/IsiXDatabase/Sources/TeachingCasePlan.swift",
+            "Modules/IsiXDatabase/Tests/TeachingCasePlanTests.swift",
+            "Modules/IsiXDICOMFile/Sources/TeachingCasePolicy.swift",
+            "Horos/Sources/TeachingCasePreview.swift",
+            "Horos/Sources/TeachingCaseImport.swift",
+            "Horos/Sources/TeachingFileProtection.swift",
+            "Horos/Sources/AnonymizedImport.swift",
+            "Horos/Sources/AnonymizationSavePanelController.swift",
+            "Horos/Sources/BrowserController+Anonymization.swift",
+            "Horos/Sources/Adapters/DCMTK/IsiXDCMTKAnonymizer.h",
+            "Horos/Sources/Adapters/DCMTK/IsiXDCMTKAnonymizer.mm"
+          ]
+        },
+        {
+          "component": "CineRender",
+          "source": [
+            "cinerender/README.md", "cinerender/ALGORITHM.md", "cinerender/src/Shaders.metal",
+            "cinerender/src/CRRenderer.m", "cinerender/src/CRWindowController.m"
+          ],
+          "local_fix": "3a7e918fc6c009fbeac3af4005469bfffa049f46",
+          "scope": "Adapt structure selection, presentation, refinement and volume measurement to the native mask panel and Metal renderer. The original shader served as a reference. No shader or external model was imported.",
+          "destinations": [
+            "Modules/IsiXVolumeRendering/Sources/VisibleVolume.swift",
+            "Modules/IsiXSegmentation/Sources/MaskLayerStore.swift",
+            "Modules/IsiXSegmentation/Tests/MaskLayerStoreTests.swift",
+            "Modules/IsiXVolumeRendering/Sources/VolumeStructureDisplay.swift",
+            "Modules/IsiXVolumeRendering/Tests/VisibleVolumeTests.swift",
+            "Modules/IsiXVolumeRendering/Tests/VolumeStructureDisplayTests.swift",
+            "Horos/Sources/Metal4ComputeSubmitter.swift",
+            "Horos/Sources/VRView.swift",
+            "Horos/Sources/VRView+VolumeMeasurement.swift",
+            "Horos/Sources/VRView+VolumeHost.swift",
+            "Horos/Sources/VRView+Mouse.swift",
+            "Horos/Sources/ViewerMasksPanel.swift",
+            "Horos/Sources/ViewerMaskLayers.swift",
+            "Horos/Sources/VRController+VolumeMetal.swift",
+            "Horos/Sources/VRController+ColourTables.swift",
+            "Horos/Sources/VRController+Toolbar.swift",
+            "Horos/Sources/VolumeMetalRenderer.swift",
+            "Horos/Sources/VRView+Structures.swift"
+          ]
+        },
+        {
+          "component": "PerfMap",
+          "source": [
+            "perfmap/src/PerfMapFilter.m", "perfmap/src/PMEngine.m", "perfmap/src/PMWindow.m",
+            "perfmap/ALGORITHM.md", "common/ViewerSync.m"
+          ],
+          "local_fix": "b437828f92475e5644e82fd355801d8eef9d8f18",
+          "scope": "Extend ROI enhancement with semiquantitative curves, maps and RGB export while checking timing, geometry and series identity.",
+          "destinations": [
+            "Modules/IsiXImaging/Sources/DCEAcquisition.swift",
+            "Modules/IsiXImaging/Sources/DCEMetrics.swift",
+            "Modules/IsiXImaging/Sources/DCEMaps.swift",
+            "Modules/IsiXImaging/Tests/DCEAcquisitionTests.swift",
+            "Modules/IsiXImaging/Tests/DCEMapsTests.swift",
+            "Modules/IsiXROI/Sources/ROIEnhancementChart.swift",
+            "Modules/IsiXROI/Tests/ROIEnhancementChartTests.swift",
+            "Horos/Sources/DCEContext.swift",
+            "Horos/Sources/DCEChartControls.swift",
+            "Horos/Sources/ROIEnhancementChartWindow.swift",
+            "Horos/Sources/ViewerController+ROIEnhancement.swift",
+            "Horos/Sources/DCEMapWindow.swift",
+            "Horos/Sources/DCEMapExport.swift"
+          ]
+        }
+      ],
+      "files": {
+        "Binaries/Splash/ThirdParty/IsiXPlugins/LICENSE.txt": {
+          "size": 1078,
+          "sha256": "89165dbf638d9eb0d69e56fe1c58c7f8e54f5f82987a4274c590e7d779d99269"
+        }
+      }
+    },
+    {
       "id": "cocoa-http-server",
       "origin": "CocoaHTTPServer https://github.com/robbiehanson/CocoaHTTPServer at fd15e39ee6e959dae37950874f13f10171821006 (2009-10-05), formerly selected at build time; its sources, AsyncSocket, DDKeychain and SSCrypto are no longer in the tree or the build",
       "license": "Deusty BSD",
@@ -152,16 +297,16 @@
           "sha256": "b8f1b1089f50f4dee22a1352ff24667d692656652513d5c7183563912eb16801"
         },
         "Modules/IsiXVolumeRendering/Sources/FlyPathAssistant+Centerline.swift": {
-          "size": 23317,
-          "sha256": "7da01d6db965f1a64c8db21262e097993cb55e81a2853728f00b6bcfd0e32c19"
+          "size": 23409,
+          "sha256": "1e5eff0a03741b9fcf2fec7bfe7e11d624a26926ef6a5b5762b9da01c6d9a2b9"
         },
         "Modules/IsiXVolumeRendering/Sources/FlyPathAssistant+Histogram.swift": {
           "size": 11844,
           "sha256": "3fcc3a7a927984ba27d6c14ac0c7d6072d9a376157ea819d494d4c65efbbaef6"
         },
         "Modules/IsiXVolumeRendering/Sources/FlyPathAssistant.swift": {
-          "size": 39190,
-          "sha256": "9ccac83f779f4b4801ee804fb8592fd61b7216ebf63b09264e5b94856104e654"
+          "size": 42216,
+          "sha256": "d7cd215a2dc7494851b0e08bead28067437134bd606e919dfe0f17b68d212bed"
         },
         "Nitrogen/Sources/KBPopUpToolbarItem.h": {
           "size": 2738,
@@ -176,7 +321,7 @@
     {
       "id": "portal-javascript",
       "origin": "jQuery 1.9.1, mousewheel 3.1.3, SHA-1 2.2, slider frequency decoder 1.4 from headers; exact snapshot revisions not established",
-      "license": "MIT (jQuery/mousewheel); BSD (SHA-1); CC BY-SA 2.5 (slider); functions/templates are host code",
+      "license": "MIT (jQuery/mousewheel), BSD (SHA-1), CC BY-SA 2.5 (slider). The portal functions, volume.js and templates are host code.",
       "roles": [
         "resource",
         "runtime"
@@ -184,24 +329,24 @@
       "consumer": "WebPortal templates / browser clients",
       "files": {
         "Horos/Resources/WebServicesHTML/English/account.html": {
-          "size": 2339,
-          "sha256": "0f9f35d29f44cf525451e99dd945bc22a9a1fcc26323e92fc0c1a745d9c2b615"
+          "size": 2708,
+          "sha256": "f8d5775bada84b82f48b695513f36ab3c6f10b11e5a172cf7767bc80b0a55074"
         },
         "Horos/Resources/WebServicesHTML/English/admin/index.html": {
-          "size": 504,
-          "sha256": "2323ca665443c196d30f41b3413e70fc6ef67ae042248872aba610426cd85891"
+          "size": 584,
+          "sha256": "420f2b48c0ae4197bf5ed10683e6e2355d745b7177f0398127d8a7830c269b8a"
         },
         "Horos/Resources/WebServicesHTML/English/admin/logs.html": {
           "size": 661,
           "sha256": "ee710570d5c0ba78f81955fb228e0ea60e668323ea65b83a75c0825fd8f2aebe"
         },
         "Horos/Resources/WebServicesHTML/English/admin/user.html": {
-          "size": 10958,
-          "sha256": "2acc5030fdd8aff4d3c2de2178e7074353dbdba0419606fe62636766d65dcaf3"
+          "size": 11944,
+          "sha256": "1d236da12a07c8e5454f74331d66510c9a84539bea4ba78c28e355f5c4151e09"
         },
         "Horos/Resources/WebServicesHTML/English/emailTemplate.html": {
-          "size": 1227,
-          "sha256": "735a6295400bb1cce5df5c555eac8436a4dab7e2ddd7f72faec44af2b843e961"
+          "size": 1229,
+          "sha256": "117afb09397d8259c90915b4337f9a396c2d92ac5ce1bafe412ca4d28ed0f124"
         },
         "Horos/Resources/WebServicesHTML/English/errors.pvt.html": {
           "size": 143,
@@ -212,16 +357,16 @@
           "sha256": "8536508171f15c2b5f974e582f0d414dc92bf369d6bbb6d9d9dbf82adf3ea7a8"
         },
         "Horos/Resources/WebServicesHTML/English/header.pvt.html": {
-          "size": 1162,
-          "sha256": "cb37c1fc4b9eef81cbc9b3a71657fe7bd8db279f6ab2a9e38da85c278eae5141"
+          "size": 1239,
+          "sha256": "2898f8ceafc421ba61ab94aaa82299421f12a7f224a67646c4e002deafd078f9"
         },
         "Horos/Resources/WebServicesHTML/English/index.html": {
           "size": 228,
           "sha256": "44acf6f9f6e6a15f42141faa25839f200d3547bdb4e6b8a3a767f07ad077275f"
         },
         "Horos/Resources/WebServicesHTML/English/keyroisimages.html": {
-          "size": 946,
-          "sha256": "497746088ebad7763d3568c4b26b774d5f15c597cd36156c63452dbd5cb39319"
+          "size": 964,
+          "sha256": "cad1d16e7cf988b9a69e699cb76835142109c874a87e677fc8fc38e00265c1e3"
         },
         "Horos/Resources/WebServicesHTML/English/login.html": {
           "size": 274,
@@ -232,28 +377,28 @@
           "sha256": "b62d8c4854fa406d1288aa7ca2e520ddac8b9466866417a59293949b6566b30f"
         },
         "Horos/Resources/WebServicesHTML/English/main.html": {
-          "size": 9159,
-          "sha256": "ae409acdeae7824a6e0df53184889e2e08062d952459d103d966d33e05da1358"
+          "size": 9560,
+          "sha256": "bccdb65331f9ba0f22a221e26455e169ea5d6f151d6d6f4855b163ddb191fabe"
         },
         "Horos/Resources/WebServicesHTML/English/messages.pvt.html": {
           "size": 159,
           "sha256": "65607e64cf133b4cd71b8ff5ebcc45b9e6034e912c773c8dd4d536feb7d2cff1"
         },
         "Horos/Resources/WebServicesHTML/English/password_forgotten.html": {
-          "size": 737,
-          "sha256": "d47f31944bb08da2353d88393573f84e7f3546dca5391f1cd102c4ae70800d8a"
+          "size": 809,
+          "sha256": "9884191e033b7cb2faf3a014a283e86142d8b5ea0d830f5770bb65690392b67f"
         },
         "Horos/Resources/WebServicesHTML/English/series.html": {
-          "size": 1982,
-          "sha256": "d0204ded55db656b427440ac4464c86bb8605246393959b03193fd6da25ef1e9"
+          "size": 3149,
+          "sha256": "441094da6aec1c8474be674ecacbad1d48cab1f2ac0469e277ba7f2f9db26607"
         },
         "Horos/Resources/WebServicesHTML/English/study.html": {
-          "size": 17563,
-          "sha256": "51f3cd7b6983a75bb9eb61a96935fa2d9c4db5ec41e598a564608782f5611f79"
+          "size": 17992,
+          "sha256": "1e5498aa86871763b39e74dc5225e1da07e415b03d740a1d526b5d51c576100c"
         },
         "Horos/Resources/WebServicesHTML/English/studyList.html": {
-          "size": 4999,
-          "sha256": "6113795bd3f4a53bcbaace4ccb28886e44bd59a59fc3b65c20f26a432c1b2d25"
+          "size": 5095,
+          "sha256": "73f239f49c8a387be03b5745b3585858857f76d5935ebc1e6638b9752eb15232"
         },
         "Horos/Resources/WebServicesHTML/English/tempUserEmail.html": {
           "size": 365,
@@ -368,8 +513,12 @@
           "sha256": "08b527592416c74c6d63a53a856d37caedaaf794e6d78b0fe8e6a93c042d30d9"
         },
         "Horos/Resources/WebServicesHTML/style.css": {
-          "size": 5313,
-          "sha256": "221d5d09b28d6b8dd41767d678d4bc18931d226149782a591f8c7a7f6bd27735"
+          "size": 6282,
+          "sha256": "786051a7db498f6ef890775beb20a6edaf1bcafdce88dc159c921e5141e64fb2"
+        },
+        "Horos/Resources/WebServicesHTML/volume.js": {
+          "size": 13618,
+          "sha256": "4ade4b968067dba69220d6ca6203a880c40c9bfad29b5c0666671ff5006cd720"
         },
         "Horos/Resources/WebServicesHTML/weasis.jnlp": {
           "size": 4876,
@@ -982,8 +1131,8 @@
           "sha256": "a86b021ef93a6bd3dd9d9bfffec2319bc78a80c18225d7ec1dfb26556fac4de6"
         },
         "Horos/Scripts/external-sources.json": {
-          "size": 5491,
-          "sha256": "20e69a3f2dff02c1c0724826861b2b75a88772d79063080767c507e81b46b545"
+          "size": 5496,
+          "sha256": "6a1defd94e9440fc34e03a39dcbd4f50b8f099bf027f680f26094851a2b9d792"
         }
       },
       "source_selection": {
@@ -1162,8 +1311,8 @@
       },
       "files": {
         "Horos/Scripts/external-sources.json": {
-          "size": 5491,
-          "sha256": "20e69a3f2dff02c1c0724826861b2b75a88772d79063080767c507e81b46b545"
+          "size": 5496,
+          "sha256": "6a1defd94e9440fc34e03a39dcbd4f50b8f099bf027f680f26094851a2b9d792"
         },
         "Horos/Scripts/VTK/freetype-source.json": {
           "size": 393,
@@ -1190,7 +1339,7 @@
     {
       "id": "dicom-swift",
       "origin": "https://github.com/ThalesMMS/DICOM-Swift.git",
-      "license": "Apache-2.0 package with pertinent MIT/BSD notices for generated dictionary data, and BSD-3-Clause with its PATENTS text (libjxl), MIT (Brotli) and MIT (JXLSwift) notices for the vendored JPEG XL core; full public package notices preserve separate original terms",
+      "license": "Apache-2.0 package with pertinent MIT/BSD notices for generated dictionary data, and BSD-3-Clause with its PATENTS text (libjxl), MIT (Brotli) and MIT (JXLSwift) notices for the vendored JPEG XL core, and MIT (DcmSwift) for ports in DicomData and DicomWebClient; full public package notices preserve separate original terms",
       "roles": [
         "source",
         "build",
@@ -1204,11 +1353,11 @@
         "kind": "remoteSourceControl",
         "location": "https://github.com/ThalesMMS/DICOM-Swift.git",
         "state": {
-          "revision": "e1eeac89d56b4f61183ff94ca7ac4a35d21bd96e",
-          "version": "4.2.0"
+          "revision": "a087f006f1c63f8a2444cb2627d3c16f521721d2",
+          "version": "5.0.0"
         }
       },
-      "public_tree": "603c3176fb2e1c3fed12b571fa4377db92043f90",
+      "public_tree": "db755e51e42a1fc1381588fc2b51af3d79d22bf7",
       "direct_products": [
         "DicomJPEGXLCodec",
         "DicomSEG",
@@ -1255,7 +1404,8 @@
         "Binaries/Splash/ThirdParty/DICOMSwift/libjxl/AUTHORS": "ThirdPartyLicenses/libjxl/AUTHORS",
         "Binaries/Splash/ThirdParty/DICOMSwift/brotli/LICENSE": "ThirdPartyLicenses/brotli/LICENSE",
         "Binaries/Splash/ThirdParty/DICOMSwift/brotli/SourceCopyright.txt": "ThirdPartyLicenses/brotli/SourceCopyright.txt",
-        "Binaries/Splash/ThirdParty/DICOMSwift/JXLSwift/LICENSE": "ThirdPartyLicenses/JXLSwift/LICENSE"
+        "Binaries/Splash/ThirdParty/DICOMSwift/JXLSwift/LICENSE": "ThirdPartyLicenses/JXLSwift/LICENSE",
+        "Binaries/Splash/ThirdParty/DICOMSwift/DcmSwift/LICENSE": "ThirdPartyLicenses/DcmSwift/LICENSE"
       },
       "package_provenance": "Binaries/Splash/ThirdParty/DICOMSwift/DistributionProvenance.json",
       "package_provenance_scope": "Original snapshot for the entire public package, including unselected products and its historical packagePins; does not replace the effective host lock or establish linkage",
@@ -1269,6 +1419,9 @@
         "brotli-port",
         "jxlswift-core"
       ],
+      "port_origin_ids": [
+        "dcmswift-ports"
+      ],
       "verification": "Existing release metadata checks Exact Version, approved lock, effective clean public checkout/tag and notice hashes; product binary/link/app acceptance belongs to the integrated build",
       "files": {
         "Binaries/Splash/DICOM-Swift-LICENSE.txt": {
@@ -1276,12 +1429,12 @@
           "sha256": "5e9e57df2f50a45c4163b196459b639bbaeefbf352f5552c1ae3746e670ed84c"
         },
         "Binaries/Splash/ThirdParty/DICOMSwift/ThirdPartyNotices.txt": {
-          "size": 149467,
-          "sha256": "dca199b7140b80afdaea8e07cf0a921d3a0519375bd0de2c3bc73a0de32a1861"
+          "size": 150698,
+          "sha256": "ca24d7678ee49b50b1671450aa531000778a9a46ad73417efc99cb1525046c9e"
         },
         "Binaries/Splash/ThirdParty/DICOMSwift/DistributionProvenance.json": {
-          "size": 74447,
-          "sha256": "7c4f9ad661eea94e4ab65fa3ef509aad7a88fdcfe69a54def828101a0d18d9e9"
+          "size": 79254,
+          "sha256": "e5d96ec3f570303e1f17aa0d62d4a65fe7319134ac0ce56e4bf82a18bc1cfe52"
         },
         "Binaries/Splash/ThirdParty/DICOMSwift/pydicom/LICENSE": {
           "size": 3140,
@@ -1323,9 +1476,13 @@
           "size": 1067,
           "sha256": "5a4885c460e4b7638ce71ecd97d2d98a399c68b8a3b4e190a5b24371d2253277"
         },
+        "Binaries/Splash/ThirdParty/DICOMSwift/DcmSwift/LICENSE": {
+          "size": 1089,
+          "sha256": "303e04699090b55f4ec4dc1bc02e8789d9f0b8a0d55a1a7a916fec7265083f59"
+        },
         "Horos.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved": {
           "size": 2337,
-          "sha256": "649cd7d35f2fec84a6dc4859cd5d3b2b7a880c256fa5b2f0e4598a8e39741bf8"
+          "sha256": "85a08e54d9ff88c2dd8050ca52c8916f287fdffea0a7418114d56b9290b71901"
         }
       }
     },

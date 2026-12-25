@@ -47,8 +47,18 @@ for old in ('Length: %0.3f cm', 'Length: %0.3f mm', 'Length: %0.1f %cm', 'Length
             '3D Length: %0.3f', 'Length 3D: %.3f mm', '%0.2f mm', '%0.2f cm'):
     if f'"{old}"' in roi:
         failures.append(f'the ROI still writes a length itself: {old}')
-for needle, count in (('NSLocalizedString("Length: %@", comment: ""), LengthPresentation.string(centimetres:', 5),
-                      ('NSLocalizedString("Length: %@", comment: ""), LengthPresentation.string(pixels:', 2),
+# Each text of a length takes it from the shared presentation, itself or through
+# one of the two functions that do: a length in pixels, a segment of several.
+lengths = re.findall(r'NSLocalizedString\("(Length(?: \d)?|3D Length|Length 3D): %@", comment: "[^"]*"\),\s*([\w.]+\((?:\w+:)?)', roi)
+for text, written in lengths:
+    unit = 'millimetres:' if '3D' in text else 'centimetres:'
+    if written not in ('LengthPresentation.string(' + unit, 'pixelLengthValue(', 'segmentLength('):
+        failures.append(f'ROI: «{text}» is written by {written}')
+texts = len(re.findall(r'"(?:Length(?: \d)?|3D Length|Length 3D): %@"', roi))
+if texts != len(lengths) or not {'Length', 'Length 1', 'Length 2', '3D Length', 'Length 3D'} <= {text for text, _ in lengths}:
+    failures.append(f'ROI: {texts} texts of a length, {len(lengths)} read: {sorted({text for text, _ in lengths})}')
+for needle, count in (('        LengthPresentation.string(pixels: pixels).replacingOccurrences(of: " pix", with: " px")\n', 1),
+                      ('return physical ? LengthPresentation.string(centimetres: value) : pixelLengthValue(value)', 1),
                       ('NSLocalizedString("3D Length: %@", comment: ""), LengthPresentation.string(millimetres: distance3d)', 1),
                       ('NSLocalizedString("Length 3D: %@", comment: ""), LengthPresentation.string(millimetres: self.distanceMM)', 1),
                       ('public class func formattedLength(_ lCm: Float) -> String! {\n        LengthPresentation.string(centimetres: Double(lCm))', 1)):

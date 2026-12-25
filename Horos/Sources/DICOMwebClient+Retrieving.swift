@@ -22,6 +22,7 @@ extension DICOMwebClient: DICOMwebRetrieving {
                                       code: error.code,
                                       retryAfter: error.userInfo[retryAfterKey] as? String,
                                       objectsHandedOver: (error.userInfo[objectsHandedOverKey] as? NSNumber)?.intValue ?? 0,
+                                      isOfSignIn: DICOMwebOIDC.isSignInFailure(error),
                                       underlying: error)
     }
 

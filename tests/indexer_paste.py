@@ -69,12 +69,38 @@ func associateCloudReports(_ files: NSArray, allStudies: () -> NSArray, _ contex
 
 # What the indexer reaches besides the database, for the shape of a type of its own.
 INDEXER_STANDINS = r'''
+// The writer-gate fixtures contain no reconstructed pixel streams.
+enum DICOMImportRecovery {
+    static let recordKey = "IsiXRecoveredPixelData"
+    final class Record {
+        let frames = 1
+        func indexAtomically(in database: ImportDatabase, _ index: () -> Bool) -> Bool {
+            fatalError("unexpected repair in a writer-gate fixture")
+        }
+    }
+}
+extension DicomDatabaseImportBatch {
+    func include(_ file: DicomDatabaseImportBatch) { fatalError("unexpected repair batch") }
+    // The studies read again for their fields: the double of indexFile reads none.
+    var rereadStudies: Set<NSManagedObject> { [] }
+}
+
 struct IndexerFeedbackStandIn {
     func alertRejectedReports(_ count: Int) { ImportDatabase.alertedReports(count) }
 }
 
 struct DicomFileIndexer {
     let database: ImportDatabase
+    var rebuilding = false
+    var sourceCopyBatch = false
+    var appliesRoutingRules: Bool?
+    // The cancellation of a multiframe file while its rows are written: these doubles have none.
+    struct NoInterruption {
+        let happened = false
+        func watch(_ thread: Thread) {}
+    }
+    let interruption = NoInterruption()
+    static let interruptedKey = "IsiXInterruptedImport"
     let preferences = UserDefaults.standard
     let feedback = IndexerFeedbackStandIn()
 
@@ -96,8 +122,18 @@ struct DicomFileIndexer {
                            generatedByOsiriX: generatedByOsiriX, importedFiles: importedFiles, preparedReportPath: &preparedReportPath)
     }
 
+    // Told of a file that got no row, for the archive that brought it: these have none.
+    // A former revision asked for the fields one by one.
+    func refuse(_ field: (String) -> Any?) {}
+    func refuse(_ fields: NSMutableDictionary?) {}
     // The key images of the key object selections, which these doubles do not have.
     func markKeyObjectSelections(of added: DicomDatabaseImportBatch) {}
+    // The report files whose name does not say the study, which their databases do not have.
+    func attachReportsOfFormerNames(to added: DicomDatabaseImportBatch) {}
+    // The rows a rebuild finds of its files: these index no file twice.
+    func readFiledRows(of files: [String], into cursor: DicomDatabaseImportCursor) {}
+    // The dates of the studies read again.
+    func takeDatesReadAgain(of studies: Set<NSManagedObject>, defaultDate: Date) {}
 }
 
 // The selector of the database, which forwards to the indexer.
@@ -151,6 +187,11 @@ def pasted(source):
     if not is_type(source):
         return UID_LIST + '\nextension ImportDatabase {\n' + add + '\n\n' + index + '\n}\n'
     standins, members = UID_LIST + INDEXER_STANDINS, [add, index]
+    if 'let report = PreparedImportReport()' in index:
+        standins = standins.replace('preparedReportPath: inout String?) {',
+                                    'report: PreparedImportReport) {').replace(
+                                        'preparedReportPath: &preparedReportPath)', 'preparedReportPath: &report.path)')
+        standins += '\nfinal class PreparedImportReport { var path: String? }\n'
     if has_uid_type(source):
         standins += '\n' + method(source, STUDY_UIDS) + '\n' + UID_TYPE_STANDINS
         members.append(method(source, STUDIES))

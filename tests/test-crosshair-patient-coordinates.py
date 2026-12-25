@@ -179,11 +179,19 @@ move = shared[shared.find('func moveToCentre('):]
 if '(horosPlaneOrigin(nearEnd) + horosPlaneOrigin(farEnd)) / 2 - horosPlaneOrigin(shown)' not in move \
         or 'guard let nearEnd, let farEnd, let shown' not in move:
     failures.append('SyncedSlab does not move an origin from the image shown to the plane midway between the ends of the slab')
-capture = (root / 'Horos/Sources/ViewSecondaryCapture.swift').read_text()
-written = capture[capture.find('view.getThickSlabThickness(&thickness, location: &location)'):]
-moved, set_position = written.find('SyncedSlab(shownIn: view).moveToCentre(&imOrigin, from: view.curDCM)'), written.find('exportDCM?.setPosition(&imOrigin)')
-if not 0 < written.find('exportDCM?.setSlicePosition(location)') < moved < set_position:
-    failures.append('the exported picture of a slab says the location of the slab and the position of the image shown')
+# The three exporters ask one rule, before they write the position.
+place = shared[shared.find('static func place('):]
+if 'view.getThickSlabThickness(&thickness, location: &location)' not in place \
+        or 'SyncedSlab(shownIn: view).moveToCentre(&origin, from: view.curDCM)' not in place:
+    failures.append('SyncedSlab does not give the location of the slab and the origin of a picture of it together')
+for name, view in (('ViewSecondaryCapture', 'view'), ('ViewerImageExporter', 'imageView'), ('OrthogonalMPRViewer', 'self.keyView()')):
+    text = (root / f'Horos/Sources/{name}.swift').read_text()
+    asked = f'let plane = SyncedSlab.place(&imOrigin, of: {view})'
+    written = text[text.find(asked):]
+    if asked not in text or not 0 < written.find('exportDCM?.setSliceThickness(plane.thickness)') \
+            < written.find('exportDCM?.setSlicePosition(plane.location)') < written.find('exportDCM?.setPosition(&imOrigin)') \
+            or any(text.count(call) != 1 for call in ('exportDCM?.setSliceThickness(', 'exportDCM?.setSlicePosition(', 'exportDCM?.setPosition(')):
+        failures.append(f'{name}: the exported picture of a slab does not say the thickness, the location and the position of the slab')
 slices = swift_method(windowLevel, '@objc(computeSlice::)')
 if slices is None or 'cut(oPix2 != nil ? SyncedSlab(of: oPix).nearEnd ?? oPix : oPix, self.horos_sliceFromTo)' not in slices \
         or 'cut(oPix2, self.horos_sliceFromTo2)' not in slices:

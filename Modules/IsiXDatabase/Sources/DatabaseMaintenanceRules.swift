@@ -46,6 +46,26 @@ public enum RebuildEstimate {
     public static func seconds(forFileCount files: Int) -> Int {
         return files * 9 / 1000
     }
+
+    /// How many files a rebuild has to read from `dataFolder`: the items of each
+    /// folder in it and the files beside them. A folder is asked how many it
+    /// has, not for their names, since a large database has thousands of folders
+    /// of thousands of files; one on a volume that does not answer is listed.
+    public static func fileCount(dataFolder: String) -> Int {
+        let files = FileManager.default
+        return ((try? files.contentsOfDirectory(atPath: dataFolder)) ?? []).filter(RebuildScan.includes).reduce(0) { count, name in
+            let path = (dataFolder as NSString).appendingPathComponent(name)
+            var isFolder: ObjCBool = false
+            guard files.fileExists(atPath: path, isDirectory: &isFolder) else { return count }
+            guard isFolder.boolValue else { return count + 1 }
+            let folder = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            guard let entries = try? folder.resourceValues(forKeys: [.directoryEntryCountKey]).directoryEntryCount else {
+                return count + ((try? files.contentsOfDirectory(atPath: path)) ?? []).filter(RebuildScan.includes).count
+            }
+            // The Finder leaves this one in a folder it showed.
+            return count + entries - (files.fileExists(atPath: (path as NSString).appendingPathComponent(".DS_Store")) ? 1 : 0)
+        }
+    }
 }
 
 /// What a rebuild of the index reads from the folders of the database.
@@ -57,7 +77,8 @@ public enum RebuildScan {
 
     /// The paths the rebuild adds, in order: the items in each folder of the
     /// data folder, then those of the ROIs folder. `contents` lists a folder,
-    /// nil for a folder that cannot be read.
+    /// nil for a folder that cannot be read. The ROIs of the images that are not
+    /// DICOM (ImageROIFile) are no file to import, and stay where they are.
     public static func files(dataFolder: String, roisFolder: String?, contents: (String) -> [String]?) -> [String] {
         func path(_ folder: String, _ name: String) -> String {
             return (folder as NSString).appendingPathComponent(name)
@@ -68,7 +89,8 @@ public enum RebuildScan {
             files += (contents(folder) ?? []).filter(includes).map { path(folder, $0) }
         }
         if let roisFolder {
-            files += (contents(roisFolder) ?? []).filter(includes).map { path(roisFolder, $0) }
+            files += (contents(roisFolder) ?? []).filter { includes($0) && ($0 as NSString).pathExtension != ImageROIFile.pathExtension }
+                .map { path(roisFolder, $0) }
         }
         return files
     }
@@ -338,8 +360,14 @@ public enum IndexRepairRules {
     /// written, a full disk or a busy database still stop a complete rebuild, and
     /// a damaged index, which no verified copy can be made of, does not.
     public static func snapshotFoundDamage(_ error: NSError) -> Bool {
-        let result = Int32(truncatingIfNeeded: error.code) & 0xff
-        return error.domain == "HorosDatabaseIndexBackup" && (result == SQLITE_CORRUPT || result == SQLITE_NOTADB)
+        return error.domain == "HorosDatabaseIndexBackup" && saysDamage(sqliteCode: error.code)
+    }
+
+    /// Whether a result of SQLite, extended or not, says that the file itself is
+    /// damaged or is no database, whatever reached it.
+    public static func saysDamage(sqliteCode: Int) -> Bool {
+        let result = Int32(truncatingIfNeeded: sqliteCode) & 0xff
+        return result == SQLITE_CORRUPT || result == SQLITE_NOTADB
     }
 
     /// The temporary files of a repair: the dump, the new index and what SQLite
@@ -499,7 +527,17 @@ public enum ModelUpgradeRules {
 public enum ReportAttachment {
     /// The extensions a report file of a study may have, in the order they are
     /// looked for.
-    public static let fileExtensions = ["pages", "odt", "doc", "docx", "rtf"]
+    public static let fileExtensions = ["pages", "odt", "doc", "docx", "rtf", "rtfd"]
+
+    /// The document a report is in now, `attached` being the path the index has.
+    /// An editor moves a rich text document when it takes its first picture, which
+    /// RTF does not hold: `X.rtf` goes and `X.rtfd` is there, and the other way
+    /// round once the last one is taken out. The file attached wins while it exists.
+    public static func document(of attached: String?, fileExists: (String) -> Bool) -> String? {
+        guard let attached, !fileExists(attached), let other = ["rtf": "rtfd", "rtfd": "rtf"][(attached as NSString).pathExtension.lowercased()],
+              let moved = ((attached as NSString).deletingPathExtension as NSString).appendingPathExtension(other), fileExists(moved) else { return attached }
+        return moved
+    }
 
     /// Whether the study's own report is reachable: on a web address, or in a
     /// file that exists. Then no file is looked for.
@@ -517,6 +555,40 @@ public enum ReportAttachment {
             return isReachable(stored, fileExists: fileExists) || isOnVolumeThatIsOut(stored, fileExists: fileExists)
         }
         return isReachable((baseFolder as NSString).appendingPathComponent(stored), fileExists: fileExists)
+    }
+
+    /// Whether a report SR took the study away from `former`, the full path or the
+    /// web address of the report it had: `current` is what it has now. A document of
+    /// `reportsFolder` that an SR replaces leaves that folder, and one the user
+    /// replaces stays in it; an SR that says the study has no report leaves the
+    /// document, and the user who deletes a report deletes it.
+    public static func wasTaken(from former: String, now current: String?, reportsFolder: String?, fileExists: (String) -> Bool) -> Bool {
+        let document = document(of: former, fileExists: fileExists) ?? former
+        if current == former || current == document { return false }
+        if former.hasPrefix("http://") || former.hasPrefix("https://") { return true }
+        guard let current, !current.isEmpty else { return fileExists(document) }
+        guard let reportsFolder,
+              ((former as NSString).deletingLastPathComponent as NSString).standardizingPath == (reportsFolder as NSString).standardizingPath else { return true }
+        return !fileExists(document)
+    }
+
+    /// Why the document of a report is not at the path the index has.
+    public enum Absence: Equatable, Sendable {
+        /// The study has no report: the user deleted it, which leaves no path, or
+        /// it is gone and nothing holds a copy.
+        case deleted
+        /// It is on a volume that is out, and is back with it.
+        case onVolumeThatIsOut
+        /// The file is lost, and the report SR of the study holds the document.
+        case archived
+    }
+
+    /// The absence of the document at `attached`, a full path without a file.
+    /// `isArchived` reads the report SR, and is asked only for a file that is lost.
+    public static func absence(of attached: String?, isArchived: () -> Bool, fileExists: (String) -> Bool) -> Absence {
+        guard let attached, !attached.isEmpty else { return .deleted }
+        if isOnVolumeThatIsOut(attached, fileExists: fileExists) { return .onVolumeThatIsOut }
+        return isArchived() ? .archived : .deleted
     }
 
     /// Whether `path` lives on a `/Volumes/<name>` that is not mounted.

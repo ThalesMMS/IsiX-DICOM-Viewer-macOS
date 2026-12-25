@@ -49,7 +49,7 @@ def method(name):
 
 program = helpers + '''
 struct rawData { var bytesWritten = 0, height = 0, width = 0 }
-enum HorosDIMSEPolicy { static let implementationClassUID = "1.2.276.0.7230010.3.0.3.7.0" }
+enum HorosDIMSEPolicy { static let implementationClassUID = "1.2.276.0.7230010.3.0.3.7.1" }
 final class Writer: NSObject {
     var m_ImageDataBytes: NSMutableData?
 ''' + ''.join(method(name) + '\n' for name in (

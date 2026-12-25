@@ -14,7 +14,10 @@ import sys
 
 root = Path(__file__).resolve().parents[1]
 viewer = (((root / 'Horos/Sources/ViewerController.m').read_bytes()) if (root / 'Horos/Sources/ViewerController.m').exists() else b'').decode('latin1')
-restore = (root / 'Horos/Sources/ViewerOpener.swift').read_text()
+# The restore looks for the series of an entry with ViewerWorkspaceArchiver.series.
+restore = (root / 'Horos/Sources/ViewerWorkspaceArchiver.swift').read_text()
+restore = restore[restore.index('    static func series('):]
+restore = restore[:restore.index('\n    }\n')]
 
 failures = []
 if '+ (void) saveWindowsStateWithDICOMSR: (BOOL) DICOMSR name: (NSString*) name' in viewer:
@@ -29,7 +32,7 @@ else:
     # ViewerWorkspaceEntry per viewer, whose optional members are keys a
     # dictionary may lack (PropertyListEncoder leaves a nil one out).
     swift = (root / 'Horos/Sources/ViewerWorkspaceArchiver.swift').read_text()
-    start = swift.index('    func save(asDICOMSR: Bool, name: String?) {')
+    start = swift.index('    func save(asDICOMSR: Bool, name: String?, for reason: ViewerWindowsState.SaveReason = .requested) {')
     body = swift[start:swift.index('\n    /// The former @catch', start)]
     entry = (root / 'Modules/IsiXImaging/Sources/ViewerWorkspace/ViewerWorkspaceEntry.swift').read_text()
     unguarded = [] if '    public var seriesDICOMUID: String?\n' in entry else ['seriesDICOMUID is not optional']
@@ -41,7 +44,7 @@ if not guarded:
     failures.append('the guarded seriesDICOMUID store is missing')
 if not all_windows:
     failures.append('the all-windows rule changed')
-if '((seriesDICOMUID as NSString?)?.length ?? 0) > 0' not in restore:
+if 'if found.isEmpty, let dicomUID = entry["seriesDICOMUID"] as? String, !dicomUID.isEmpty {' not in restore:
     failures.append('the restore no longer tolerates an absent seriesDICOMUID')
 if failures:
     print('FAIL: ' + '; '.join(failures))

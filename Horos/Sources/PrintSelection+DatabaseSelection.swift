@@ -10,7 +10,9 @@
 
 import AppKit
 import IsiXDICOMDataset
+import IsiXDICOMFile
 import IsiXDatabase
+import IsiXImaging
 
 /// File > Print in the database window: the selection's studies, series or
 /// images, spooled as pages without opening a viewer. BrowserController keeps
@@ -53,13 +55,20 @@ extension PrintSelection {
                 series = []
             }
             for candidate in series.sorted(by: { ($0.id?.intValue ?? 0) < ($1.id?.intValue ?? 0) }) {
+                let sopClassUID = candidate.seriesSOPClassUID
+                let isListed = DicomStudy.displaySeries(withSOPClassUID: sopClassUID, andSeriesDescription: candidate.name)
+                    || DICOMSOPClass.isKeyObjectDocument(sopClassUID)
                 let images: [DicomImage] = singleImage ? [item as? DicomImage].compactMap { $0 }
                                                        : (candidate.sortedImages() ?? []).compactMap { $0 as? DicomImage }
+                let hasPictures = isListed || images.contains { ($0.width()?.intValue ?? 0) > 0 && ($0.height()?.intValue ?? 0) > 0 }
                 for image in images {
                     let record = PrintRecord()
-                    let report = isReport(sopClassUID: candidate.seriesSOPClassUID ?? "", modality: candidate.modality ?? "")
+                    let report = isReport(sopClassUID: sopClassUID ?? "", modality: candidate.modality ?? "")
                     record.kind = !singleImage && (images.count == 1 || report) ? "series" : "image"
-                    record.seriesSOPClassUID = candidate.seriesSOPClassUID ?? ""
+                    record.seriesSOPClassUID = sopClassUID ?? ""
+                    record.seriesInstanceUID = candidate.seriesInstanceUID ?? ""
+                    record.isListed = isListed
+                    record.hasPictures = hasPictures
                     record.modality = candidate.modality ?? ""
                     record.seriesName = candidate.name ?? ""
                     record.parentIsStudy = parentIsStudy
@@ -92,22 +101,21 @@ extension PrintSelection {
                     let object = DCMObject.object(contentsOfFile: entry.path)
                     if let document = object?.attributeValue(withName: "EncapsulatedDocument") as? Data { raster.pdfBytes = document }
                 } else if isStructuredReport(entry.sopClassUID) {
-                    let html = (directory as NSString).appendingPathComponent(String(format: "report-%04ld.html", index))
-                    let task = Process()
-                    task.launchPath = Bundle.main.path(forResource: "dsr2html", ofType: nil)
-                    task.arguments = ["+X1", "--unknown-relationship", "--ignore-constraints", "--ignore-item-errors", "--skip-invalid-items", entry.path, html]
-                    task.standardOutput = FileHandle.nullDevice
-                    task.standardError = FileHandle.nullDevice
-                    if HorosRunTaskUntilExitCheckingCancellation(task, 60, cancelled, nil) && task.terminationStatus == 0,
-                       case .success(true)? = DecompressService.shared?.updateReportPDF(atPath: html, timeout: 30, cancelled: cancelled) {
-                        raster.pdfBytes = (html as NSString).appendingPathExtension("pdf").flatMap { FileManager.default.contents(atPath: $0) }
+                    let page = (directory as NSString).appendingPathComponent(String(format: "report-%04ld.xml", index))
+                    if StructuredReportRenderer.convert(entry.path, to: page, timeout: EncapsulatedDocument.conversionTimeout, cancelled: cancelled),
+                       case .success(true)? = DecompressService.shared?.updateReportPDF(atPath: page, timeout: 30, cancelled: cancelled) {
+                        raster.pdfBytes = (page as NSString).appendingPathExtension("pdf").flatMap { FileManager.default.contents(atPath: $0) }
+                    } else {
+                        raster.missingReason = MissingPixelsReason.reasonForUnreadableReport()
                     }
                 }
                 raster.missing = (raster.pdfBytes?.count ?? 0) == 0
             } else {
                 let pix = DCMPix(path: entry.path, 0, 1, nil, entry.frame, -1, isBonjour: false, imageObj: nil)
                 pix?.checkLoad()
-                if let pix, !pix.notAbleToLoadImage, pix.pwidth > 0, pix.pheight > 0 {
+                // A frame without its picture is loaded black, and says why.
+                raster.missingReason = pix?.missingPixelsReason ?? ""
+                if let pix, raster.missingReason.isEmpty, !pix.notAbleToLoadImage, pix.pwidth > 0, pix.pheight > 0 {
                     let width: Float = entry.windowWidth > 0 ? Float(entry.windowWidth) : pix.savedWW
                     let level: Float = entry.windowWidth > 0 ? pix.calibratedWindowLevel(forStoredLevel: Float(entry.windowLevel)) : pix.savedWL
                     pix.checkImageAvailble(width, level)
@@ -136,8 +144,11 @@ extension PrintSelection {
 
         let job = job(from: records(of: selectedItems(of: browser, sender: sender)), source: "effective")
         if !job.refusal.isEmpty {
-            HorosAlertPanel.runInformational(title: NSLocalizedString("Print", comment: ""), message: job.refusal, defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            HorosAlertPanel.runInformational(title: NSLocalizedString("Print", comment: ""), message: localized(refusal: job.refusal), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
             return
+        }
+        if let notice = leftOutNotice(for: job) {
+            guard HorosAlertPanel.runInformational(title: NSLocalizedString("Print", comment: ""), message: notice, defaultButton: NSLocalizedString("Continue", comment: ""), alternateButton: NSLocalizedString("Cancel", comment: ""), otherButton: nil) == HorosAlertDefaultResponse else { return }
         }
 
         let dir = newSpoolDirectory()
@@ -158,13 +169,13 @@ extension PrintSelection {
             if spool.cancelled { return }
             if !spool.refusal.isEmpty || !spool.success {
                 let reason = !spool.refusal.isEmpty ? spool.refusal : prepareFailureRefusal
-                HorosAlertPanel.runInformational(title: NSLocalizedString("Print", comment: ""), message: reason, defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+                HorosAlertPanel.runInformational(title: NSLocalizedString("Print", comment: ""), message: localized(refusal: reason), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
                 return
             }
             browser.printDatabaseSpool(spool)
         }) != nil {
             wait?.close()
-            HorosAlertPanel.runInformational(title: NSLocalizedString("Print", comment: ""), message: prepareFailureRefusal, defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            HorosAlertPanel.runInformational(title: NSLocalizedString("Print", comment: ""), message: localized(refusal: prepareFailureRefusal), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
         }
         // @finally
         wait?.close()
@@ -178,7 +189,7 @@ extension PrintSelection {
         guard let info = NSPrintInfo.shared.copy() as? NSPrintInfo else { return }
         info.jobDisposition = .spool
         guard let spool, let operation = printOperation(for: spool, printInfo: info) else {
-            HorosAlertPanel.runInformational(title: NSLocalizedString("Print", comment: ""), message: prepareFailureRefusal, defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            HorosAlertPanel.runInformational(title: NSLocalizedString("Print", comment: ""), message: localized(refusal: prepareFailureRefusal), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
             return
         }
         if !operation.run() {

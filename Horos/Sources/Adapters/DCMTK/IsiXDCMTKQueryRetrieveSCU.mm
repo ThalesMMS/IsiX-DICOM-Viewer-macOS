@@ -22,6 +22,7 @@
 #include "IsiXDCMTKRetrieveLoops.hpp"
 #include "HorosDICOMGlobalAbort.h"
 #include "HorosTLSConfiguration.h"
+#import "IsiXDCMTKClientTLS.hpp"
 
 #include <dcmtk/dcmnet/dimse.h>
 #include <dcmtk/dcmnet/diutil.h>
@@ -61,8 +62,8 @@ class DcmTLSTransportLayer;
 // The storage classes a C-GET offers to receive: DCMTK's long list, which
 // leaves out some recent classes to stay under the presentation context
 // limit, plus the label map segmentation this application writes and reads.
-// One context more still fits: the long list's 120 classes and the query take
-// the odd identifiers 1 to 243 of the 255 an association has.
+// These classes and the query take the odd identifiers 1 to 243 of the 255 an
+// association has, and the video contexts below 245 to 251.
 static const std::vector<const char *> &IsiXDCMTKGetStorageSOPClasses()
 {
     static const std::vector<const char *> classes = [] {
@@ -77,6 +78,24 @@ static const std::vector<const char *> &IsiXDCMTKGetStorageSOPClasses()
     }();
     return classes;
 }
+
+// A node cannot convert a video to the syntaxes of images, and it takes one
+// syntax of each context: with the video syntaxes among the others it would take
+// an uncompressed one. The classes videos are stored in have a context more, with
+// these alone, H.264 first for the nodes that take the first they know. A video
+// in another of them comes on an association that proposes each in a context of
+// its own (getsVideosAlone), for which this one has no identifiers left.
+static const char *const IsiXDCMTKVideoStorageSOPClasses[] = {
+    UID_UltrasoundMultiframeImageStorage, UID_VideoEndoscopicImageStorage,
+    UID_VideoMicroscopicImageStorage, UID_VideoPhotographicImageStorage,
+};
+static const char *IsiXDCMTKVideoTransferSyntaxes[] = {
+    UID_MPEG4HighProfileLevel4_1TransferSyntax, UID_MPEG4BDcompatibleHighProfileLevel4_1TransferSyntax,
+    UID_MPEG4HighProfileLevel4_2_For2DVideoTransferSyntax, UID_MPEG4HighProfileLevel4_2_For3DVideoTransferSyntax,
+    UID_MPEG4StereoHighProfileLevel4_2TransferSyntax, UID_HEVCMainProfileLevel5_1TransferSyntax,
+    UID_HEVCMain10ProfileLevel5_1TransferSyntax, UID_MPEG2MainProfileAtHighLevelTransferSyntax,
+    UID_MPEG2MainProfileAtMainLevelTransferSyntax,
+};
 
 static void errmsg(const char *message, ...)
 {
@@ -224,7 +243,7 @@ static void IsiXDCMTKRetire(IsiXDCMTKRetired retired)
     if ((self = [super init])) {
         _peerHost = @"";
         _abstractSyntax = @"";
-        _preferredTransferSyntax = EXS_LittleEndianExplicit;
+        _preferredTransferSyntax = @UID_LittleEndianExplicitTransferSyntax;
         _trustedCertificateFiles = @[];
         _cipherSuites = @[];
         _certificateVerification = 2;
@@ -299,16 +318,26 @@ static void IsiXDCMTKFillRetrieveResult(IsiXDCMTKRetrieveResult *result, Respons
 #pragma mark Callbacks
 
 struct IsiXDCMTKFindContext {
-    __unsafe_unretained void (^response)(IsiXDCMTKDataset *);
+    __unsafe_unretained BOOL (^response)(IsiXDCMTKDataset *);
+    T_ASC_Association *association;
+    T_ASC_PresentationContextID presentation;
+    BOOL cancelled;
 };
 
-static void IsiXDCMTKFindCallback(void *data, T_DIMSE_C_FindRQ *, int, T_DIMSE_C_FindRSP *, DcmDataset *identifiers)
+static void IsiXDCMTKFindCallback(void *data, T_DIMSE_C_FindRQ *request, int, T_DIMSE_C_FindRSP *, DcmDataset *identifiers)
 {
-    if (!identifiers) return;
     IsiXDCMTKFindContext *context = static_cast<IsiXDCMTKFindContext *>(data);
+    if (!identifiers || context->cancelled) return;
+    BOOL goesOn = YES;
     @autoreleasepool {
-        context->response(IsiXDCMTKDatasetTakingOwnership(new DcmDataset(*identifiers)));
+        goesOn = context->response(IsiXDCMTKDatasetTakingOwnership(new DcmDataset(*identifiers)));
     }
+    if (goesOn) return;
+    // Once: a peer sends the matches it has under way before it reads the
+    // C-CANCEL, and one that does not support it sends them all. A connection
+    // that cannot take it ends the C-FIND at its next response.
+    context->cancelled = YES;
+    DIMSE_sendCancelRequest(context->association, context->presentation, request->MessageID);
 }
 
 struct IsiXDCMTKProgressContext {
@@ -370,6 +399,7 @@ static void IsiXDCMTKIncoming(void *data)
     BOOL _get;
     int _dimseTimeout;
     NSInteger _getStorageRoles;
+    BOOL _getsVideosAlone;
     // The identifier of the last storage context a C-GET proposed; they are
     // the odd ones from 3 to it.
     int _lastGetStorageContext;
@@ -385,6 +415,7 @@ static void IsiXDCMTKIncoming(void *data)
     _dimseTimeout = parameters.dimseTimeout;
     _get = IsiXDCMTKIsGet(parameters.abstractSyntax.UTF8String ?: "");
     _getStorageRoles = parameters.getStorageRoles;
+    _getsVideosAlone = parameters.getsVideosAlone;
     if (!IsiXDCMTKGuard(error, "ASC_initializeNetwork", [&]() -> NSError * { return [self openWithParameters:parameters]; }))
         return nil;
     return self;
@@ -446,27 +477,7 @@ static void IsiXDCMTKIncoming(void *data)
 #ifdef WITH_OPENSSL
     if (parameters.secureConnection) {
         _layer = new DcmTLSTransportLayer(NET_REQUESTOR, parameters.seedFile.fileSystemRepresentation, OFTrue);
-        if (parameters.certificateVerification == 0 || parameters.certificateVerification == 1) {
-            for (NSString *file in parameters.trustedCertificateFiles)
-                if (_layer->addTrustedCertificateFile(file.fileSystemRepresentation, DCF_Filetype_PEM).bad())
-                    return IsiXDCMTKFailure([NSString stringWithFormat:@"Unable to load certificate file %@", file], YES);
-        }
-        if (parameters.dhParameterFile && !_layer->setTempDHParameters(parameters.dhParameterFile.UTF8String))
-            return IsiXDCMTKFailure([NSString stringWithFormat:@"Unable to load temporary DH parameter file %@", parameters.dhParameterFile], YES);
-        if (parameters.privateKeyFile && parameters.certificateFile) {
-            _layer->setPrivateKeyPasswd(parameters.privateKeyPassword.UTF8String);
-            if (_layer->setPrivateKeyFile(parameters.privateKeyFile.UTF8String, DCF_Filetype_PEM).bad())
-                return IsiXDCMTKFailure([NSString stringWithFormat:@"Unable to load private TLS key from %@", parameters.privateKeyFile], YES);
-            if (_layer->setCertificateFile(parameters.certificateFile.UTF8String, DCF_Filetype_PEM, TSP_Profile_BCP_195_RFC_8996).bad())
-                return IsiXDCMTKFailure([NSString stringWithFormat:@"Unable to load certificate from %@", parameters.certificateFile], YES);
-            if (!_layer->checkPrivateKeyMatchesCertificate())
-                return IsiXDCMTKFailure([NSString stringWithFormat:@"private key '%@' and certificate '%@' do not match",
-                                         parameters.privateKeyFile, parameters.certificateFile], YES);
-        }
-        if (HorosConfigureTLSCipherSuites(*_layer, parameters.cipherSuites).bad())
-            return IsiXDCMTKFailure(@"Unable to set selected cipher suites", YES);
-        _layer->setCertificateVerification(parameters.certificateVerification == 0 ? DCV_requireCertificate
-                                           : parameters.certificateVerification == 1 ? DCV_checkCertificate : DCV_ignoreCertificate);
+        if (NSString *refused = IsiXDCMTKConfigureClientTLS(*_layer, parameters)) return IsiXDCMTKFailure(refused, YES);
         condition = ASC_setTransportLayer(_network, _layer, 0);
         if (condition.bad()) {
             if (_verbose || _reportsFailures) IsiXDCMTKDumpCondition(condition);
@@ -508,7 +519,7 @@ static void IsiXDCMTKIncoming(void *data)
         condition = [self addPresentationContexts:parameters.presentationContexts];
     else
         condition = [self addPresentationContextsForAbstractSyntax:parameters.abstractSyntax.UTF8String
-                                           preferredTransferSyntax:(E_TransferSyntax)parameters.preferredTransferSyntax];
+                                           preferredTransferSyntax:DcmXfer(parameters.preferredTransferSyntax.UTF8String ?: "").getXfer()];
     if (condition.bad()) {
         if (_verbose || _reportsFailures) IsiXDCMTKDumpCondition(condition);
         return IsiXDCMTKStepError(@"addPresentationContext", condition);
@@ -647,9 +658,31 @@ static void IsiXDCMTKIncoming(void *data)
         const T_ASC_SC_ROLE role = _getStorageRoles == 1 ? ASC_SC_ROLE_SCUSCP
             : _getStorageRoles == 2 ? ASC_SC_ROLE_DEFAULT : ASC_SC_ROLE_SCP;
         int identifier = 3; // only odd presentation context IDs
+        if (_getsVideosAlone) {
+            for (const char *videoClass : IsiXDCMTKVideoStorageSOPClasses) {
+                T_ASC_SC_ROLE classRole = role; // one role selection item for the class
+                for (const char *&syntax : IsiXDCMTKVideoTransferSyntaxes) {
+                    if (!condition.good()) return condition;
+                    condition = ASC_addPresentationContext(_parameters, identifier, videoClass, &syntax, 1, classRole);
+                    if (condition.good()) _lastGetStorageContext = identifier;
+                    identifier += 2;
+                    classRole = ASC_SC_ROLE_DEFAULT;
+                }
+            }
+            return condition;
+        }
         for (const char *storageClass : IsiXDCMTKGetStorageSOPClasses()) {
             if (!condition.good()) break;
             condition = ASC_addPresentationContext(_parameters, identifier, storageClass, transferSyntaxes, count, role);
+            if (condition.good()) _lastGetStorageContext = identifier;
+            identifier += 2;
+        }
+        // A role selection item is of the class, not of the context: the one
+        // sent for the context above, if any, is this context's too.
+        for (const char *videoClass : IsiXDCMTKVideoStorageSOPClasses) {
+            if (!condition.good()) break;
+            condition = ASC_addPresentationContext(_parameters, identifier, videoClass, IsiXDCMTKVideoTransferSyntaxes,
+                                                   (int)(sizeof(IsiXDCMTKVideoTransferSyntaxes) / sizeof(*IsiXDCMTKVideoTransferSyntaxes)));
             if (condition.good()) _lastGetStorageContext = identifier;
             identifier += 2;
         }
@@ -754,6 +787,22 @@ static void IsiXDCMTKIncoming(void *data)
     return count;
 }
 
+- (BOOL)acceptsVideosOfGet
+{
+    BOOL accepts = NO;
+    IsiXDCMTKGuard(NULL, "ASC_findAcceptedPresentationContext", [&]() -> NSError * {
+        if (!_association) return nil;
+        for (int identifier = 3; identifier <= _lastGetStorageContext; identifier += 2) {
+            T_ASC_PresentationContext context;
+            if (ASC_findAcceptedPresentationContext(_association->params, (T_ASC_PresentationContextID)identifier, &context).bad()) continue;
+            for (const char *syntax : IsiXDCMTKVideoTransferSyntaxes)
+                if (strcmp(context.acceptedTransferSyntax, syntax) == 0) accepts = YES;
+        }
+        return nil;
+    });
+    return accepts;
+}
+
 - (uint8_t)acceptedPresentationContextForAbstractSyntax:(NSString *)abstractSyntax transferSyntax:(NSString *)transferSyntax
 {
     uint8_t identifier = 0;
@@ -805,14 +854,14 @@ static void IsiXDCMTKIncoming(void *data)
     return error;
 }
 
-- (IsiXDCMTKFindResult *)findWithIdentifier:(IsiXDCMTKDataset *)identifier response:(void (NS_NOESCAPE ^)(IsiXDCMTKDataset *))response
+- (IsiXDCMTKFindResult *)findWithIdentifier:(IsiXDCMTKDataset *)identifier response:(BOOL (NS_NOESCAPE ^)(IsiXDCMTKDataset *))response
 {
     return [self findWithIdentifier:identifier abstractSyntax:@UID_FINDStudyRootQueryRetrieveInformationModel response:response];
 }
 
 - (IsiXDCMTKFindResult *)findWithIdentifier:(IsiXDCMTKDataset *)identifier
                              abstractSyntax:(NSString *)abstractSyntax
-                                   response:(void (NS_NOESCAPE ^)(IsiXDCMTKDataset *))response
+                                   response:(BOOL (NS_NOESCAPE ^)(IsiXDCMTKDataset *))response
 {
     const std::string model = abstractSyntax.UTF8String ?: "";
     IsiXDCMTKFindResult *result = [[IsiXDCMTKFindResult alloc] init];
@@ -843,7 +892,7 @@ static void IsiXDCMTKIncoming(void *data)
             dataset->print(COUT);
             printf("--------\n");
         }
-        IsiXDCMTKFindContext context = {response};
+        IsiXDCMTKFindContext context = {response, _association, presentation, NO};
         DcmDataset *statusDetail = NULL;
         int responseCount = 0;
         OFCondition condition = DIMSE_findUser(_association, presentation, &request, dataset, responseCount,
@@ -883,6 +932,14 @@ static void IsiXDCMTKIncoming(void *data)
 - (IsiXDCMTKRetrieveResult *)moveWithIdentifier:(IsiXDCMTKDataset *)identifier destination:(NSString *)destination
                                        progress:(void (NS_NOESCAPE ^)(BOOL, NSUInteger, NSUInteger))progress
 {
+    return [self moveWithIdentifier:identifier destination:destination arrivals:nil unseenTimeout:0 progress:progress];
+}
+
+- (IsiXDCMTKRetrieveResult *)moveWithIdentifier:(IsiXDCMTKDataset *)identifier destination:(NSString *)destination
+                                       arrivals:(NSUInteger (NS_NOESCAPE ^)(void))arrivals
+                                  unseenTimeout:(int)unseenTimeout
+                                       progress:(void (NS_NOESCAPE ^)(BOOL, NSUInteger, NSUInteger))progress
+{
     IsiXDCMTKRetrieveResult *result = [[IsiXDCMTKRetrieveResult alloc] init];
     NSError *error = nil;
     IsiXDCMTKGuard(&error, "HorosDIMSEMoveUser", [&]() -> NSError * {
@@ -910,8 +967,9 @@ static void IsiXDCMTKIncoming(void *data)
             else ASC_getAPTitles(_association->params, request.MoveDestination, sizeof(request.MoveDestination), NULL, 0, NULL, 0);
             IsiXDCMTKProgressContext context = {progress};
             condition = HorosDIMSEMoveUser(_association, presentation, &request, dataset, IsiXDCMTKMoveCallback, &context,
-                                           DIMSE_BLOCKING, _dimseTimeout, _network, IsiXDCMTKSubOperationCallback, NULL,
-                                           &answer, &statusDetail, &identifiers, OFTrue);
+                                           DIMSE_NONBLOCKING, _dimseTimeout > 0 ? _dimseTimeout : 20,
+                                           _network, IsiXDCMTKSubOperationCallback, NULL,
+                                           &answer, &statusDetail, &identifiers, OFTrue, arrivals, unseenTimeout);
             result.conditionGood = condition.good() ? YES : NO;
             IsiXDCMTKFillRetrieveResult(result, answer, identifiers);
             if (condition == EC_Normal) {
@@ -1022,11 +1080,9 @@ static void IsiXDCMTKIncoming(void *data)
 {
     NSMutableArray<NSString *> *suites = [NSMutableArray array];
 #ifdef WITH_OPENSSL
-    IsiXDCMTKGuard(NULL, "DcmTLSCiphersuiteHandler::getTLSCipherSuiteName", [&]() -> NSError * {
-        for (size_t index = 0; index < DcmTLSCiphersuiteHandler::getNumberOfCipherSuites(); ++index) {
-            const char *name = DcmTLSCiphersuiteHandler::getTLSCipherSuiteName(index);
-            if (name) [suites addObject:[NSString stringWithUTF8String:name]];
-        }
+    IsiXDCMTKGuard(NULL, "DcmTLSCiphersuiteHandler::printSupportedCiphersuites", [&]() -> NSError * {
+        for (const OFString &name : HorosSupportedTLSCipherSuites())
+            [suites addObject:[NSString stringWithUTF8String:name.c_str()]];
         return nil;
     });
 #endif

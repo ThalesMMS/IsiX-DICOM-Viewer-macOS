@@ -14,7 +14,7 @@ import Testing
 struct CurvedSlabSamplingTests {
     @Test func thePlanesCoverTheWholeWidth() {
         // Planes 0.7 mm apart covered 2.8 mm of a slab of 3 mm.
-        for (width, spacing) in [(3.0, 0.7), (1.0, 0.7), (2.0, 0.625), (0.4, 0.7), (10.0, 0.33), (1.25, 1.25), (50.0, 0.5)] {
+        for (width, spacing) in [(3.0, 0.7), (1.0, 0.7), (2.0, 0.625), (0.71, 0.7), (10.0, 0.33), (1.3, 1.25), (50.0, 0.5)] {
             let planes = CurvedSlabSampling.planes(width: width, spacing: spacing, fixedDistance: 0)
             #expect(abs(Double(planes.count - 1) * planes.distance - width) < 1e-9, "\(width) mm at \(spacing) mm")
             #expect(planes.distance <= spacing + 1e-9, "\(width) mm at \(spacing) mm is sampled coarser than the volume")
@@ -40,11 +40,24 @@ struct CurvedSlabSamplingTests {
         #expect(CurvedSlabSampling.planes(width: 1e12, spacing: 1e-6, fixedDistance: 0).count == 1)
     }
 
+    @Test func aSlabNoThickerThanTheSpacingIsThePlaneOfTheCurve() {
+        // The thinnest slab of the window, with which it opens: two planes, one at each face, gave the larger of two values.
+        for (width, spacing) in [(0.7, 0.7), (Double(Float(0.7)), 0.7), (0.7, Double(Float(0.7))), (0.4, 0.7), (1.25, 1.25), (0.390625, 0.390625)] {
+            #expect(CurvedSlabSampling.planes(width: width, spacing: spacing, fixedDistance: 0) == (1, spacing), "\(width) mm at \(spacing) mm")
+        }
+        // Past the step the slab is sampled as before.
+        #expect(CurvedSlabSampling.planes(width: 0.702, spacing: 0.7, fixedDistance: 0).count == 3)
+        #expect(CurvedSlabSampling.planes(width: 1.4, spacing: 0.7, fixedDistance: 0).count == 3)
+        // An export in an interval of its own keeps both ends.
+        #expect(CurvedSlabSampling.planes(width: 0.7, spacing: 0.7, fixedDistance: 0.7) == (2, 0.7))
+    }
+
     @Test func aSlabIsSampledAtTheThicknessShown() {
         // Every thickness a window shows, at the spacings of the series checked in the app.
         for width in [0.625, 0.7, 1, 2, 2.1, 2.5, 3, 4, 10] {
             for step in [0.625, 0.7, 1] {
                 let planes = CurvedSlabSampling.planes(width: width, maximumStep: step)
+                if width <= step { #expect(planes == (1, step), "\(width) mm at \(step) mm"); continue }
                 #expect(abs(Double(planes.count - 1) * planes.step - width) < 1e-9, "\(width) mm at \(step) mm")
                 #expect(planes.step <= step + 1e-12, "\(width) mm at \(step) mm")
             }

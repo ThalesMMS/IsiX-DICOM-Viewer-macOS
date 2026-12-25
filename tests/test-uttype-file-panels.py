@@ -60,6 +60,9 @@ EXPECTED = json.loads(r'''{
       "txt",
       "csv",
       "text"
+    ],
+    [
+      "csv"
     ]
   ],
   "Preference Panes/OSILocationsPreferencePane/OSILocationsPreferencePanePref.swift": [
@@ -126,7 +129,7 @@ EXPECTED = json.loads(r'''{
       "stl"
     ]
   ],
-  "Horos/Sources/DCMView+ROIEditing.swift": [
+  "Horos/Sources/ViewROIEditing.swift": [
     [
       "roi"
     ]
@@ -177,7 +180,7 @@ EXPECTED = json.loads(r'''{
       "txt"
     ]
   ],
-  "Horos/Sources/OrthogonalMPRPETCTViewer.swift": [
+  "Horos/Sources/SeriesJPEGExport.swift": [
     [
       "jpg"
     ]
@@ -298,7 +301,7 @@ for filename, extension_lists in EXPECTED.items():
                 if ext == 'rtfd':
                     objc.append(f'NSCAssert([types{count}[{index}] conformsToType:UTTypePackage], @"RTFD package");')
             count += 1
-assert count == 53, count
+assert count == 54, count
 
 # The panel that adds a local database path takes its types from the choice of
 # IsiXStorage, which answers the index file of a database out of the sandbox and

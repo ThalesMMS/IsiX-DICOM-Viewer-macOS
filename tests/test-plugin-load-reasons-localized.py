@@ -34,12 +34,26 @@ host = (ROOT / 'Horos/Sources/IsiXPluginHost.swift').read_text(encoding='utf-8')
 start = host.index('    func loadPlugin(at url: URL) -> Outcome {')
 loader = host[start:host.index('\n    }\n', start)]
 
-# No reason is a literal of the code, whole or as the fallback of another.
-outcomes = re.findall(r'Outcome\(state: \.(?:incompatible|duplicate|failed),\s*reason: ([^\n]*)', loader)
+def refusal_reasons(source):
+    # A reason can span several lines. Keep the check inside the returns so
+    # unrelated constants such as the fallback toolbar symbol are out of scope.
+    return re.findall(r'return Outcome\(state: \.(?:incompatible|duplicate|failed),\s*reason:\s*(.+?)\)'
+                      r'(?=\n\s*(?:\}|case |default:))', source, re.DOTALL)
+
+
+def has_literal(reason):
+    return re.search(r'(^|\?\?|\+)\s*"', reason) is not None
+
+
+# Direct, fallback and appended user-facing literals must all be rejected.
+for sample in ('"Error"', 'description\n    ?? "Error"', 'description + "Error"'):
+    extracted = refusal_reasons('return Outcome(state: .failed, reason: ' + sample + ')\n}')
+    check(extracted == [sample] and has_literal(extracted[0]), f'undetected literal in refusal: {sample}')
+
+outcomes = refusal_reasons(loader)
 check(len(outcomes) == 7, f'loadPlugin(at:) no longer answers seven reasons for a plugin that did not load: {len(outcomes)}')
 for reason in outcomes:
-    check(not reason.startswith('"'), f'a reason of loadPlugin(at:) is a literal of the code: {reason[:60]}')
-check('?? "' not in loader and '+ "' not in loader, 'a reason of loadPlugin(at:) falls back to, or is joined with, a literal of the code')
+    check(not has_literal(reason), f'a reason of loadPlugin(at:) includes a literal outside the catalogs: {reason[:60]}')
 
 KEYS = {
     'Another plugin with the identifier %@ is already loaded. Remove the duplicate and restart IsiX DICOM Viewer.': 'manifest.identifier as NSString',
@@ -104,9 +118,12 @@ check('String(format: NSLocalizedString("The plugin raised %@.", comment: ' in a
 # The new sentences are in the twelve catalogs, each in its language.
 import json  # noqa: E402
 import subprocess  # noqa: E402
+inspector = (ROOT / 'Modules/IsiXPluginLoading/Sources/PluginInspector.swift').read_text(encoding='utf-8')
+architecture_reasons = re.findall(r'NSLocalizedString\("(The plugin is built for %@[^"]+)"', inspector)
+check(len(architecture_reasons) == 3, 'missing Intel, translated Intel or translated universal plugin refusal')
 for catalog in sorted((ROOT / 'Horos/Resources').glob('*.lproj/Localizable.strings')):
     strings = json.loads(subprocess.check_output(['plutil', '-convert', 'json', '-o', '-', str(catalog)]))
-    for key in (NEWER, COMMAND, 'The plugin raised %@.', 'Duplicate plugin'):
+    for key in (NEWER, COMMAND, 'The plugin raised %@.', 'Duplicate plugin', *architecture_reasons):
         value = strings.get(key)
         check(bool(value) and (catalog.parent.name == 'en.lproj' or value != key),
               f'{catalog.parent.name} has no sentence of its own for "{key[:50]}"')

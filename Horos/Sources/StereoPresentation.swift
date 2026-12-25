@@ -32,6 +32,9 @@ public final class StereoPresentation: NSObject {
     @objc public private(set) var eyePresenter: VRPresenter?
     /// Asked to switch stereo off: Escape on either screen of the two-screen mode.
     public var turnOff: (() -> Void)?
+    /// Set as the view's window closes: it does not come forward again when
+    /// the content returns to it.
+    var windowCloses = false
 
     private weak var view: NSView?
     private var eyeLayer: CAMetalLayer?
@@ -123,8 +126,11 @@ public final class StereoPresentation: NSObject {
     private func enterScreens() {
         guard let view, let root = view.window, let content = root.contentView else { return }
         let screens = NSScreen.screens
+        // A plain borderless window cannot be the key window: Escape and the
+        // other keys would go on to the 3D window behind, which has no view.
         func cover(_ screen: NSScreen) -> NSWindow {
-            let window = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false, screen: screen)
+            let window = NSFullScreenWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false, screen: screen)
+            window.coveredWindow = root
             window.isReleasedWhenClosed = false
             window.backgroundColor = .black
             window.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue - 1)
@@ -155,7 +161,7 @@ public final class StereoPresentation: NSObject {
         if let root = rootWindow, let content = rootContent {
             left.contentView = NSView()
             root.contentView = content
-            root.makeKeyAndOrderFront(nil)
+            if !windowCloses { root.makeKeyAndOrderFront(nil) }
             if let view { root.makeFirstResponder(view) }
         }
         left.orderOut(nil)

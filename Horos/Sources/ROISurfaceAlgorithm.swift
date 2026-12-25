@@ -166,6 +166,31 @@ public final class ROISurfaceAlgorithm: NSObject {
         return unpaired.isEmpty
     }
 
+    /// The volume within a surface that has no open edge, or nil for one that
+    /// has: every edge is passed as often in one direction as in the other,
+    /// however many faces meet at it. The faces of voxels in contact at an edge
+    /// alone are four at that edge, which encloses them as well as two would;
+    /// `isClosed` asks for two. Nil also for no face, a face that is not a
+    /// triangle and an index of no vertex.
+    public static func watertightVolumeCm3(_ mesh: ROISurfaceMesh) -> Double? {
+        guard !mesh.faces.isEmpty else { return nil }
+        // For each edge, by its lower vertex first, the passes one way less those the other way.
+        var balance: [DirectedEdge: Int] = [:]
+        var mm3TimesSix = 0.0
+        for (a, b, c) in mesh.faces {
+            guard a != b, b != c, c != a, mesh.vertices.indices.contains(a), mesh.vertices.indices.contains(b),
+                  mesh.vertices.indices.contains(c) else { return nil }
+            for (from, to) in [(a, b), (b, c), (c, a)] {
+                let edge = DirectedEdge(from: min(from, to), to: max(from, to))
+                let passes = balance[edge, default: 0] + (from < to ? 1 : -1)
+                balance[edge] = passes == 0 ? nil : passes
+            }
+            mm3TimesSix += simd_dot(mesh.vertices[a], simd_cross(mesh.vertices[b], mesh.vertices[c]))
+        }
+        guard balance.isEmpty, mm3TimesSix.isFinite else { return nil }
+        return abs(mm3TimesSix / 6) / 1000
+    }
+
     public static func volumeCm3(_ mesh: ROISurfaceMesh) -> Double? {
         guard isClosed(mesh) else { return nil }
         var mm3TimesSix = 0.0

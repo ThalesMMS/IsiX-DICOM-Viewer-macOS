@@ -128,6 +128,14 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
     /// thread and the nib observes it; a single BOOL store stays a single store.
     @objc public dynamic var testingNodes: Bool = false
 
+    /// Makes the nodes chosen for PACS On-Demand follow the rows edited here,
+    /// while the pane is shown.
+    nonisolated private let nodeFollower = PACSOnDemandNodeFollower(preferences: PreferencesSource.process.preferences)
+    nonisolated private static let nodesKeyPath = NetworkPreferences.controllerKeyPath(NetworkPreferences.dicomNodes)
+    private var followsNodes = false
+    /// The nodes when their credentials were last looked at.
+    private var nodesWithCredentials: [PropertyListValue] = []
+
     /// The nib's top-level objects, kept for the pane's lifetime.
     private var _tlos: NSArray?
 
@@ -145,13 +153,17 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
 
     private func finishInitOnMainActor() {
         var topLevelObjects: NSArray?
-        instantiatePaneNib(named: "OSILocationsPreferencePanePref", topLevelObjects: &topLevelObjects)
+        // The rows built in code are laid out from left to right beside those of
+        // the nib: the windows are mirrored once they are there.
+        instantiatePaneNib(named: "OSILocationsPreferencePanePref", mirrors: false, topLevelObjects: &topLevelObjects)
         _tlos = topLevelObjects
 
         if let view = mainWindow?.contentView {
             self.mainView = view
         }
         self.mainViewDidLoad()
+        if let sheet = WADOSettings { layOutWADOSheet(sheet) }
+        PaneMirror.mirrorWindows(of: topLevelObjects)
     }
 
     func checkUniqueAETitle() {
@@ -323,6 +335,7 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
     }
 
     private func willSelectOnMainActor() {
+        followNodes(true)
         checkUniqueAETitle()
         // The result of a verification used to be kept in the entry of its
         // node, and went to the preference with it: taken out of what is stored.
@@ -344,7 +357,49 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
     }
 
     private func willUnselectOnMainActor() {
+        // Ends the edit under way, which is still followed.
         mainView.window?.makeFirstResponder(nil)
+        followNodes(false)
+        pendingRefreshes.values.forEach { $0.cancel() }
+        pendingRefreshes.removeAll()
+    }
+
+    private func followNodes(_ follows: Bool) {
+        guard follows != followsNodes else { return }
+        followsNodes = follows
+        if follows {
+            nodeFollower.restart()
+            nodesWithCredentials = Self.storedNodes
+            NSUserDefaultsController.shared.addObserver(self, forKeyPath: Self.nodesKeyPath, options: [], context: nil)
+        } else {
+            NSUserDefaultsController.shared.removeObserver(self, forKeyPath: Self.nodesKeyPath)
+            removeUnusedCredentials()
+        }
+    }
+
+    private static var storedNodes: [PropertyListValue] {
+        PreferencesSource.process.preferences[NetworkPreferences.dicomNodes] ?? []
+    }
+
+    /// A node that left the list, deleted, replaced by another list or found
+    /// twice, takes its WADO password with it, unless another node uses it.
+    @objc private func removeUnusedCredentials() {
+        let nodes = Self.storedNodes
+        WADOCredentials.removeUnused(before: nodesWithCredentials, after: nodes)
+        nodesWithCredentials = nodes
+    }
+
+    /// The defaults controller reports the list on the thread that wrote it.
+    nonisolated public override func observeValue(forKeyPath keyPath: String?, of object: Any?,
+                                                  change: [NSKeyValueChangeKey: Any]?, context: UnsafeMutableRawPointer?) {
+        guard keyPath == Self.nodesKeyPath else {
+            super.observeValue(forKeyPath: keyPath, of: object, change: change, context: context)
+            return
+        }
+        nodeFollower.nodesChanged()
+        // Not at once: a list that takes the place of another is written empty
+        // first, and its nodes may use the same credentials.
+        performSelector(onMainThread: #selector(removeUnusedCredentials), with: nil, waitUntilDone: false)
     }
 
     deinit {
@@ -412,9 +467,14 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
 
         let aServer = arrangedObjects(dicomNodes).object(at: selectedRow(dicomNodes)) as AnyObject
 
+        // The path as a retrieve takes it: an empty one, nil in the property, is
+        // the root of the server, and a leading "/" is already in the URL.
+        var path = WADOUrl ?? ""
+        if path.hasPrefix("/") { path.removeFirst() }
+
         // The credential goes in the Authorization header, as a retrieve sends it,
         // never in the URL.
-        let baseURL = String(format: "%@://%@:%d/%@?requestType=WADO", `protocol`, objcFormatArgument(aServer.value(forKey: "Address")), WADOPort, objcFormatArgument(WADOUrl))
+        let baseURL = String(format: "%@://%@:%d/%@?requestType=WADO", `protocol`, objcFormatArgument(aServer.value(forKey: "Address")), WADOPort, path)
 
         guard let syntax = Self.wadoSyntaxQuery(WADOTransferSyntax) else {
             _ = HorosAlertPanel.runCritical(title: NSLocalizedString("URL download Error", comment: ""), message: NSLocalizedString("WADO transfer syntax verification is unavailable.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
@@ -439,6 +499,17 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
             _ = HorosAlertPanel.runCritical(title: NSLocalizedString("URL download Error", comment: ""), message: message, defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
         } else {
             _ = HorosAlertPanel.runInformational(title: NSLocalizedString("URL download Succeeded", comment: ""), message: NSLocalizedString("The endpoint responded to the selected transfer syntax with test UIDs. Retrieve a known instance to verify its encoding and pixels.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+        }
+    }
+
+    /// The WADO sheet with the rows made in code and its labels' column as
+    /// wide as the longest label in this language. Once, before the sheet is
+    /// mirrored: the column is fitted for labels on the left of the controls.
+    private func layOutWADOSheet(_ sheet: NSWindow) {
+        addWADORetrieveRows(to: sheet)
+        if let syntax = sheet.contentView?.subviews.compactMap({ $0 as? NSPopUpButton })
+            .first(where: { ($0.infoForBinding(.selectedTag)?[.observedKeyPath] as? String) == "WADOTransferSyntax" }) {
+            SheetLabelColumn.fit(sheet, controlColumn: syntax.frame.minX)
         }
     }
 
@@ -535,12 +606,6 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
         self.WADOExcludeSeries = RetrievePlan.text(forExclusionRules: RetrievePlan.exclusionRules(forStoredValue: aServer.value(forKey: RetrievePlan.wadoExclusionKey)))
 
         guard let sheet = WADOSettings else { return }
-        addWADORetrieveRows(to: sheet)
-        // The labels' column, as wide as the longest label in this language.
-        if let syntax = sheet.contentView?.subviews.compactMap({ $0 as? NSPopUpButton })
-            .first(where: { ($0.infoForBinding(.selectedTag)?[.observedKeyPath] as? String) == "WADOTransferSyntax" }) {
-            SheetLabelColumn.fit(sheet, controlColumn: syntax.frame.minX)
-        }
         if let window = mainView.window {
             window.beginSheet(sheet, completionHandler: nil)
         }
@@ -564,15 +629,21 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
             let rules = RetrievePlan.exclusionRules(forStoredValue: WADOExcludeSeries)
             if rules.isEmpty { aServer.removeObject(forKey: RetrievePlan.wadoExclusionKey) }
             else { aServer.setObject(rules, forKey: RetrievePlan.wadoExclusionKey as NSString) }
-            if let WADOUrl {
-                aServer.setObject(WADOUrl, forKey: "WADOUrl" as NSString)
-            }
-            if let WADOUsername {
-                aServer.setObject(WADOUsername, forKey: "WADOUsername" as NSString)
+            // A field the user emptied gives nil to its property. An empty path is
+            // stored as such: the server answers at its root.
+            aServer.setObject(WADOUrl ?? "", forKey: "WADOUrl" as NSString)
+            let username = WADOUsername ?? ""
+            if !username.isEmpty {
+                aServer.setObject(username, forKey: "WADOUsername" as NSString)
             }
             do {
-                try WADOCredentials.save(username: WADOUsername, password: WADOPassword, in: aServer,
-                                         keepStoredPassword: wadoPasswordUnavailable)
+                // Without a username there is no credential, even when the sheet
+                // could not read the password of the stored one.
+                try WADOCredentials.save(username: username, password: WADOPassword, in: aServer,
+                                         keepStoredPassword: wadoPasswordUnavailable && !username.isEmpty)
+                // The name goes with its credential: one the Keychain did not
+                // remove is still sent, and the sheet still shows whose it is.
+                if username.isEmpty { aServer.removeObject(forKey: "WADOUsername") }
             } catch {
                 _ = HorosAlertPanel.runCritical(title: NSLocalizedString("Error", comment: ""), message: error.localizedDescription, defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
             }
@@ -612,27 +683,38 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
             }
 
             if let url = sPanel.url {
-                self.arrangedObjects(self.osiriXServers).write(to: url, atomically: true)
+                self.save(self.osiriXServers, to: url)
             }
         }
     }
 
+    private var pendingRefreshes: [String: Task<Void, Never>] = [:]
+
     @IBAction public func refreshNodesOsiriXDB(_ sender: Any?) {
-        if UserDefaults.standard.bool(forKey: "syncOsiriXDB") {
-            let url = objcURL(UserDefaults.standard.value(forKey: "syncOsiriXDBURL"))
+        refreshLocations(osiriXServers, enabledKey: "syncOsiriXDB", addressKey: "syncOsiriXDBURL")
+    }
 
-            if let url {
-                let r = NSArray(contentsOf: url)
-
-                if let r {
-                    osiriXServers?.remove(contentsOf: arrangedObjects(osiriXServers) as! [Any])
-                    osiriXServers?.add(contentsOf: r as! [Any])
-                } else {
-                    _ = HorosAlertPanel.runInformational(title: NSLocalizedString("URL Invalid", comment: ""), message: NSLocalizedString("Cannot download data from this URL.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-                }
-            } else {
-                _ = HorosAlertPanel.runInformational(title: NSLocalizedString("URL Invalid", comment: ""), message: NSLocalizedString("This URL is invalid. Check syntax.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+    private func refreshLocations(_ controller: NSArrayController?, enabledKey: String, addressKey: String) {
+        pendingRefreshes.removeValue(forKey: addressKey)?.cancel()
+        guard UserDefaults.standard.bool(forKey: enabledKey), let controller else { return }
+        guard let url = objcURL(UserDefaults.standard.object(forKey: addressKey)), RemoteConfigurationURL.isAcceptable(url) else {
+            _ = HorosAlertPanel.runInformational(title: NSLocalizedString("URL Invalid", comment: ""), message: NSLocalizedString("Choose a local file or enter an HTTPS URL.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            return
+        }
+        pendingRefreshes[addressKey] = Task { [weak self, weak controller] in
+            let rows = try? await RemoteConfigurationURL.locations(from: url)
+            guard !Task.isCancelled, let self, let controller else { return }
+            self.pendingRefreshes[addressKey] = nil
+            guard UserDefaults.standard.bool(forKey: enabledKey),
+                  objcURL(UserDefaults.standard.object(forKey: addressKey)) == url else { return }
+            guard let rows else {
+                let message = url.isFileURL ? NSLocalizedString("Could not load the locations file.", comment: "")
+                                            : NSLocalizedString("Cannot download data from this URL.", comment: "")
+                _ = HorosAlertPanel.runInformational(title: NSLocalizedString("Load locations", comment: ""), message: message, defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+                return
             }
+            controller.remove(contentsOf: self.arrangedObjects(controller) as! [Any])
+            controller.add(contentsOf: rows.map { NSMutableDictionary(dictionary: $0.mapValues(\.object)) })
         }
     }
 
@@ -648,34 +730,48 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
                 return
             }
 
-            guard let url = sPanel.url, let r = NSArray(contentsOf: url) else { return }
-
-            if HorosAlertPanel.runInformational(title: NSLocalizedString("Load locations", comment: ""), message: NSLocalizedString("Should I add or replace this locations list? If you choose 'replace', the current list will be deleted.", comment: ""), defaultButton: NSLocalizedString("Add", comment: ""), alternateButton: NSLocalizedString("Replace", comment: ""), otherButton: nil) == HorosAlertPanel.defaultResponse {
-
-            } else {
-                self.osiriXServers?.remove(contentsOf: self.arrangedObjects(self.osiriXServers) as! [Any])
-            }
-
-            self.osiriXServers?.add(contentsOf: r as! [Any])
-
-            var i = 0
-            while i < self.arrangedObjects(self.osiriXServers).count {
-                let server = self.arrangedObjects(self.osiriXServers).object(at: i) as AnyObject
-
-                var x = 0
-                while x < self.arrangedObjects(self.osiriXServers).count {
-                    let c = self.arrangedObjects(self.osiriXServers).object(at: x) as AnyObject
-
-                    if c !== server {
-                        if objcStringEquals(server.value(forKey: "Address"), c.value(forKey: "Address")) &&
-                            objcStringEquals(server.value(forKey: "Description"), c.value(forKey: "Description")) {
-                            self.osiriXServers?.remove(atArrangedObjectIndex: i)
-                            i -= 1
-                            x = self.arrangedObjects(self.osiriXServers).count
-                        }
-                    }
-                    x += 1
+            if let url = sPanel.url {
+                self.load(self.osiriXServers, from: url, requiring: ["Address"]) { server, other in
+                    objcStringEquals(server.value(forKey: "Address"), other.value(forKey: "Address")) &&
+                        objcStringEquals(server.value(forKey: "Description"), other.value(forKey: "Description"))
                 }
+            }
+        }
+    }
+
+    // MARK: The files of the lists
+
+    /// Writes the rows of a table to the file chosen in Save As.
+    private func save(_ controller: NSArrayController?, to url: URL) {
+        if !arrangedObjects(controller).write(to: url, atomically: true) {
+            _ = HorosAlertPanel.runInformational(title: NSLocalizedString("Save locations", comment: "title of an alert of Settings > Locations"), message: NSLocalizedString("Could not save the locations file.", comment: "alert of Settings > Locations"), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+        }
+    }
+
+    /// Adds the rows of a file to a table, or puts them in place of its rows,
+    /// as the user answers. A file that is not a list of rows with the `keys`
+    /// changes nothing: it is read whole before anything is asked. A row that
+    /// `isSame` as a later one leaves the list.
+    private func load(_ controller: NSArrayController?, from url: URL, requiring keys: [String],
+                      isSame: (AnyObject, AnyObject) -> Bool) {
+        guard let rows = try? RemoteConfigurationURL.locations(fromFile: url, requiring: keys) else {
+            _ = HorosAlertPanel.runInformational(title: NSLocalizedString("Load locations", comment: ""), message: NSLocalizedString("Could not load the locations file.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            return
+        }
+
+        if HorosAlertPanel.runInformational(title: NSLocalizedString("Load locations", comment: ""), message: NSLocalizedString("Should I add or replace this locations list? If you choose 'replace', the current list will be deleted.", comment: ""), defaultButton: NSLocalizedString("Add", comment: ""), alternateButton: NSLocalizedString("Replace", comment: ""), otherButton: nil) != HorosAlertPanel.defaultResponse {
+            controller?.remove(contentsOf: arrangedObjects(controller) as! [Any])
+        }
+
+        controller?.add(contentsOf: rows.map { NSMutableDictionary(dictionary: $0.mapValues(\.object)) })
+
+        var i = 0
+        while i < arrangedObjects(controller).count {
+            let listed = arrangedObjects(controller)
+            let row = listed.object(at: i) as AnyObject
+            if (0..<listed.count).contains(where: { $0 != i && isSame(row, listed.object(at: $0) as AnyObject) }) {
+                controller?.remove(atArrangedObjectIndex: i)
+            } else {
                 i += 1
             }
         }
@@ -696,33 +792,13 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
             }
 
             if let url = sPanel.url {
-                self.arrangedObjects(self.dicomNodes).write(to: url, atomically: true)
+                self.save(self.dicomNodes, to: url)
             }
         }
     }
 
     @IBAction public func refreshNodesListURL(_ sender: Any?) {
-        if UserDefaults.standard.bool(forKey: "syncDICOMNodes") {
-            let url = objcURL(UserDefaults.standard.value(forKey: "syncDICOMNodesURL"))
-
-            if let url {
-                /*NSString* err = nil;
-                NSData* data = [NSData dataWithContentsOfURL:url];
-                NSArray* arr = [NSPropertyListSerialization propertyListFromData:data mutabilityOption:NSPropertyListImmutable format:0 errorDescription:&err];
-                NSLog(@"Error: %@ - %@", err, arr);*/
-
-                let r = NSArray(contentsOf: url)
-
-                if let r {
-                    dicomNodes?.remove(contentsOf: arrangedObjects(dicomNodes) as! [Any])
-                    dicomNodes?.add(contentsOf: r as! [Any])
-                } else {
-                    _ = HorosAlertPanel.runInformational(title: NSLocalizedString("URL Invalid", comment: ""), message: NSLocalizedString("Cannot download data from this URL.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-                }
-            } else {
-                _ = HorosAlertPanel.runInformational(title: NSLocalizedString("URL Invalid", comment: ""), message: NSLocalizedString("This URL is invalid. Check syntax.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-            }
-        }
+        refreshLocations(dicomNodes, enabledKey: "syncDICOMNodes", addressKey: "syncDICOMNodesURL")
     }
 
     @IBAction public func loadFrom(_ sender: Any?) {
@@ -738,37 +814,11 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
                 return
             }
 
-            let r = sPanel.url.flatMap { NSArray(contentsOf: $0) }
-
-            if let r {
-                if HorosAlertPanel.runInformational(title: NSLocalizedString("Load locations", comment: ""), message: NSLocalizedString("Should I add or replace this locations list? If you choose 'replace', the current list will be deleted.", comment: ""), defaultButton: NSLocalizedString("Add", comment: ""), alternateButton: NSLocalizedString("Replace", comment: ""), otherButton: nil) == HorosAlertPanel.defaultResponse {
-
-                } else {
-                    self.dicomNodes?.remove(contentsOf: self.arrangedObjects(self.dicomNodes) as! [Any])
-                }
-
-                self.dicomNodes?.add(contentsOf: r as! [Any])
-
-                var i = 0
-                while i < self.arrangedObjects(self.dicomNodes).count {
-                    let server = self.arrangedObjects(self.dicomNodes).object(at: i) as AnyObject
-
-                    var x = 0
-                    while x < self.arrangedObjects(self.dicomNodes).count {
-                        let c = self.arrangedObjects(self.dicomNodes).object(at: x) as AnyObject
-
-                        if c !== server {
-                            if objcStringEquals(server.value(forKey: "AETitle"), c.value(forKey: "AETitle")) &&
-                                objcStringEquals(server.value(forKey: "Address"), c.value(forKey: "Address")) &&
-                                objcIntValue(server.value(forKey: "Port")) == objcIntValue(c.value(forKey: "Port")) {
-                                self.dicomNodes?.remove(atArrangedObjectIndex: i)
-                                i -= 1
-                                x = self.arrangedObjects(self.dicomNodes).count
-                            }
-                        }
-                        x += 1
-                    }
-                    i += 1
+            if let url = sPanel.url {
+                self.load(self.dicomNodes, from: url, requiring: ["Address", "AETitle", "Port"]) { server, other in
+                    objcStringEquals(server.value(forKey: "AETitle"), other.value(forKey: "AETitle")) &&
+                        objcStringEquals(server.value(forKey: "Address"), other.value(forKey: "Address")) &&
+                        objcIntValue(server.value(forKey: "Port")) == objcIntValue(other.value(forKey: "Port"))
                 }
             }
 
@@ -917,13 +967,7 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
 
         getTLSCertificate()
 
-        let selectedCipherSuites = aServer.value(forKey: "TLSCipherSuites") as AnyObject?
-
-        if (selectedCipherSuites?.count ?? 0) > 0 {
-            self.TLSSupportedCipherSuite = selectedCipherSuites as? NSArray
-        } else {
-            self.TLSSupportedCipherSuite = DICOMTLS.defaultCipherSuites() as NSArray?
-        }
+        self.TLSSupportedCipherSuite = DICOMTLS.cipherSuiteRows(saved: aServer.value(forKey: "TLSCipherSuites")) as NSArray
 
         self.TLSUseDHParameterFileURL = objcBoolValue(aServer.value(forKey: "TLSUseDHParameterFileURL"))
         var dhParameterFileURL = aServer.value(forKey: "TLSDHParameterFileURL") as? String
@@ -1032,7 +1076,8 @@ public final class OSILocationsPreferencePanePref: NSPreferencePane {
 
     @IBAction public func selectAllSuites(_ sender: Any?) {
         for suite in self.TLSSupportedCipherSuite ?? [] {
-            objcMutableDictionary(suite).setObject(NSNumber(value: true), forKey: "Supported" as NSString)
+            let row = objcMutableDictionary(suite)
+            row.setObject(NSNumber(value: TLSNodeSettings.selectAllMarks(row["Cipher"] as? String ?? "")), forKey: "Supported" as NSString)
         }
     }
 

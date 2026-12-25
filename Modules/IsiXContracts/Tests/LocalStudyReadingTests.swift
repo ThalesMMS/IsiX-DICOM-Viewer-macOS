@@ -32,18 +32,18 @@ private func study(_ uid: String, files: Int, record: Int, state: Int? = nil, co
 /// files, State and Comment, as values a module may keep.
 struct LocalStudyReadingTests {
 
-    @Test func theFileCountsAddUpStudiesThatShareAUIDAndLeaveOutWhatIsNotHere() async throws {
+    @Test func theCopiesAreTheStudiesThatShareAUIDAndLeaveOutWhatIsNotHere() async throws {
         let reader = StandInStudies(here: [study("1.1", files: 12, record: 1), study("1.2", files: 0, record: 2),
                                            study("1.1", files: 3, record: 3), study("9.9", files: 7, record: 4)],
                                     failing: false)
-        let counts = try await reader.fileCounts(ofStudyInstanceUIDs: ["1.1", "1.2", "1.3", ""])
-        #expect(counts == ["1.1": 15, "1.2": 0])
-        #expect(try await reader.fileCounts(ofStudyInstanceUIDs: [""]).isEmpty)
+        let copies = try await reader.copies(ofStudyInstanceUIDs: ["1.1", "1.2", "1.3", ""])
+        #expect(copies.mapValues { $0.map(\.fileCount) } == ["1.1": [12, 3], "1.2": [0]])
+        #expect(try await reader.copies(ofStudyInstanceUIDs: [""]).isEmpty)
     }
 
     @Test func aReadThatFailsIsThrown() async {
         let reader = StandInStudies(here: [], failing: true)
-        await #expect(throws: CocoaError.self) { try await reader.fileCounts(ofStudyInstanceUIDs: ["1.1"]) }
+        await #expect(throws: CocoaError.self) { try await reader.copies(ofStudyInstanceUIDs: ["1.1"]) }
     }
 
     @Test func theSnapshotKeepsStateAndCommentAndItsIdentifierRoundTrips() throws {
@@ -52,6 +52,22 @@ struct LocalStudyReadingTests {
         #expect(one != study("1.1", files: 4, record: 8, state: 2, comment: "read"))
         let data = try JSONEncoder().encode(one.identifier)
         #expect(try JSONDecoder().decode(LocalRecordIdentifier.self, from: data) == one.identifier)
+    }
+
+    @Test func aROISavedHereDoesNotStandForAnImageThatDidNotCome() {
+        let unasked = { () -> Bool in Issue.record("the last retrieve is asked for without a doubt"); return true }
+        // An image is missing and a ROI was drawn: as many files as the node counts.
+        let short = LocalFileCount(files: 10, madeHere: 1)
+        #expect(short.received == 9 && short.here(reported: 10, nothingMissing: { false }) == 9)
+        // Whole, with ROIs: nothing is missing, sent to the node or not.
+        let whole = LocalFileCount(files: 12, madeHere: 2)
+        #expect(whole.here(reported: 10, nothingMissing: unasked) == 10)
+        #expect(whole.here(reported: 12, nothingMissing: { true }) == 12)
+        // Fewer files than the node counts, whatever they are.
+        #expect(whole.here(reported: 20, nothingMissing: unasked) == 10)
+        // Made here whole: what the node has went from here.
+        #expect(LocalFileCount(files: 5, madeHere: 5).received == 5)
+        #expect(LocalFileCount(files: 5) + short == LocalFileCount(files: 15, madeHere: 1))
     }
 
     @Test func snapshotsCrossToAnotherTask() async throws {

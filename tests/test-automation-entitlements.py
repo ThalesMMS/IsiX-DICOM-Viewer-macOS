@@ -38,6 +38,7 @@ sys.path.insert(0, str(root / 'tests'))
 from sources import FOLDERS, source_text  # noqa: E402
 
 SANDBOX = 'com.apple.security.app-sandbox'
+PRINT = 'com.apple.security.print'
 AUTOMATION = 'com.apple.security.automation.apple-events'
 TARGETS = 'com.apple.security.scripting-targets'
 EXCEPTION = 'com.apple.security.temporary-exception.apple-events'
@@ -74,8 +75,8 @@ APP_STORE_AUTOMATION = {AUTOMATION: ABSENT, TARGETS: APP_STORE_TARGETS, EXCEPTIO
 
 CHANNELS = {
     'GitHub': ('Horos/Horos.entitlements',
-               {SANDBOX: ABSENT, AUTOMATION: True, TARGETS: ABSENT, EXCEPTION: ABSENT, PHOTOS_LIBRARY: ABSENT}),
-    'AppStore': ('Horos/Configuration/AppStore.entitlements', {SANDBOX: True, **APP_STORE_AUTOMATION}),
+               {SANDBOX: ABSENT, PRINT: ABSENT, AUTOMATION: True, TARGETS: ABSENT, EXCEPTION: ABSENT, PHOTOS_LIBRARY: ABSENT}),
+    'AppStore': ('Horos/Configuration/AppStore.entitlements', {SANDBOX: True, PRINT: True, **APP_STORE_AUTOMATION}),
 }
 
 for bundle, source in ADDRESSED.items():
@@ -156,7 +157,7 @@ SCRIPTS = {
     'Horos/Sources/CSMailMailClient.swift': {'Mail': NOT_RUN},
     'Horos/Sources/Reports.swift': {'Microsoft Word': EXCEPTED},
     'Horos/Sources/ReportImagePlacement.swift': {'Microsoft Word': EXCEPTED, 'Pages': EXCEPTED},
-    'Horos/Resources/ReportsToPDF/word2pdf.applescript': {'Microsoft Word': EXCEPTED},
+    'Horos/Sources/WordReportPDFConversion.swift': {'Microsoft Word': EXCEPTED},
     'Horos/Sources/PagesApplication.swift': {'Pages': EXCEPTED},
     'Horos/Sources/PagesDocumentFill.swift': {'Pages': EXCEPTED},
     'Horos/Sources/PagesPDFConversion.swift': {'Pages': EXCEPTED},

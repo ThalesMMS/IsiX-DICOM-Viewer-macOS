@@ -234,6 +234,7 @@ with tempfile.TemporaryDirectory(prefix='horos-report-images-') as folder:
         [
             'xcrun', 'swiftc',
             '-O',
+            '-import-objc-header', str(root / 'Horos/Sources/HorosReportFileReplacement.h'),
             str(root / 'Horos/Sources/ReportImagePlacement.swift'),
             # Which Pages the script is addressed to, and how it is sent one.
             str(root / 'Horos/Sources/PagesApplication.swift'),

@@ -24,10 +24,13 @@ import simd
 /// colour, opacity, visibility, lock, group and comment.
 ///
 /// The new slices are generated, so these ROIs are never saved over the
-/// original images' ROIs. The brushes taken from the original slices stay
-/// the source of the next reslices while they are left as they were, so
-/// going back and forth does not resample a resample; a brush drawn, edited,
-/// renamed or deleted on the resliced slices makes the current ones the source.
+/// original images' ROIs. Back on the slices of the files, read again with the
+/// ROIs saved with them, only what was drawn or changed meanwhile is given: a
+/// changed mask takes the place of the one read, and is saved as any edit. The
+/// brushes taken from the original slices stay the source of the next reslices
+/// while they are left as they were, so going back and forth does not resample
+/// a resample; a brush drawn, edited, renamed or deleted on the resliced slices
+/// makes the current ones the source.
 /// The source belongs to the series on screen and goes with it.
 @MainActor
 @objc(HorosBrushReslice)
@@ -86,7 +89,12 @@ public final class BrushReslice: NSObject {
     struct Mask {
         var appearance: Appearance
         var planes: [BrushResample.Plane?]
+        /// The files have it: taken from their slices, or left on others as it was made of that.
+        var isStored = false
     }
+
+    /// A ROI made of a mask, with what it was when made.
+    typealias Made = (roi: ROI, signature: Int, movie: Int, appearance: Appearance, isStored: Bool)
 
     struct Phase {
         var stack: BrushResample.Stack
@@ -104,11 +112,11 @@ public final class BrushReslice: NSObject {
     /// from it, with what they were when made.
     private final class Record: NSObject {
         let source: BrushReslice
-        let made: [(roi: ROI, signature: Int)]
+        let made: [Made]
         /// Set while the brushes are being resampled for the slices on screen
         /// (`applyLater`): they are not on the viewer yet.
         let pending: Int?
-        init(source: BrushReslice, made: [(roi: ROI, signature: Int)], pending: Int? = nil) {
+        init(source: BrushReslice, made: [Made], pending: Int? = nil) {
             self.source = source
             self.made = made
             self.pending = pending
@@ -135,10 +143,10 @@ public final class BrushReslice: NSObject {
     @objc(captureFromViewer:)
     public static func capture(from viewer: ViewerController) -> BrushReslice? {
         let phaseCount = max(Int(viewer.horos_maxMovieIndex), 1)
-        var current: [(roi: ROI, signature: Int)] = []
+        var current: [(roi: ROI, signature: Int, movie: Int)] = []
         for movie in 0..<phaseCount {
             for case let slice as NSArray in viewer.horos_roiList(at: movie) ?? NSMutableArray() {
-                for case let roi as ROI in slice where isBrush(roi) { current.append((roi, signature(of: roi))) }
+                for case let roi as ROI in slice where isBrush(roi) { current.append((roi, signature(of: roi), movie)) }
             }
         }
         // Still being resampled for these slices: the source has them all.
@@ -146,16 +154,50 @@ public final class BrushReslice: NSObject {
         guard !current.isEmpty else { return nil }
 
         // Left as they were made: the source they came from is the better one.
-        if let record = record(of: viewer), record.made.count == current.count {
+        // Not of the slices of the files, which keep their brushes as they are now.
+        let isOfFiles = showsFiles(viewer)
+        if !isOfFiles, let record = record(of: viewer), record.made.count == current.count {
             let made = Dictionary(record.made.map { (ObjectIdentifier($0.roi), $0.signature) }, uniquingKeysWith: { a, _ in a })
             if current.allSatisfy({ made[ObjectIdentifier($0.roi)] == $0.signature }) { return record.source }
         }
 
+        let stored = signatures((record(of: viewer)?.made ?? []).filter(\.isStored).map { (MaskKey($0.appearance, movie: $0.movie), $0.roi, $0.signature) })
+        let present = signatures(current.map { (MaskKey(Appearance($0.roi), movie: $0.movie), $0.roi, $0.signature) })
         var phases: [Phase?] = []
         for movie in 0..<phaseCount {
-            phases.append(phase(pixList: viewer.horos_pixList(at: movie), roiList: viewer.horos_roiList(at: movie)))
+            var taken = phase(pixList: viewer.horos_pixList(at: movie), roiList: viewer.horos_roiList(at: movie))
+            for (index, mask) in (taken?.masks ?? []).enumerated() {
+                let key = MaskKey(mask.appearance, movie: movie)
+                // All the ROIs made of the mask, as they were, and no other.
+                taken?.masks[index].isStored = isOfFiles || (stored[key] != nil && stored[key] == present[key])
+            }
+            phases.append(taken)
         }
         return BrushReslice(phases: phases)
+    }
+
+    /// Whether the viewer shows the slices of files, whose ROIs are saved.
+    private static func showsFiles(_ viewer: ViewerController) -> Bool {
+        (viewer.horos_pixList(at: 0)?.firstObject as? DCMPix)?.generated == false
+    }
+
+    /// A mask of a time point: what `isSameMask` compares.
+    private struct MaskKey: Hashable {
+        let movie: Int, name: String, groupID: TimeInterval, red: UInt16, green: UInt16, blue: UInt16
+        init(_ mask: Appearance, movie: Int) {
+            self.movie = movie
+            (name, groupID) = (mask.name, mask.groupID)
+            (red, green, blue) = (mask.color.red, mask.color.green, mask.color.blue)
+        }
+    }
+
+    private static func signatures(_ rois: [(key: MaskKey, roi: ROI, signature: Int)]) -> [MaskKey: [ObjectIdentifier: Int]] {
+        rois.reduce(into: [:]) { $0[$1.key, default: [:]][ObjectIdentifier($1.roi)] = $1.signature }
+    }
+
+    /// The masks of `viewer` that no file has: drawn or changed on slices computed from them.
+    static func unstoredCount(in viewer: ViewerController) -> Int {
+        capture(from: viewer)?.phases.reduce(0) { $0 + ($1?.masks.filter { !$0.isStored }.count ?? 0) } ?? 0
     }
 
     private static func isBrush(_ roi: ROI) -> Bool {
@@ -245,7 +287,7 @@ public final class BrushReslice: NSObject {
     }
 
     /// What `apply` does on the viewer's new slices: a mask they already
-    /// have is left alone.
+    /// have is left alone, unless they are of the files and it was changed since.
     private func jobs(for viewer: ViewerController) -> [Job] {
         var jobs: [Job] = []
         let phaseCount = min(max(Int(viewer.horos_maxMovieIndex), 1), phases.count)
@@ -258,7 +300,8 @@ public final class BrushReslice: NSObject {
             for case let slice as NSArray in roiList {
                 for case let roi as ROI in slice where Self.isBrush(roi) { present.append(Appearance(roi)) }
             }
-            let masks = phase.masks.filter { mask in !present.contains { $0.isSameMask(as: mask.appearance) } }
+            let isOfFiles = Self.showsFiles(viewer)
+            let masks = phase.masks.filter { mask in (isOfFiles && !mask.isStored) || !present.contains { $0.isSameMask(as: mask.appearance) } }
             jobs.append(Job(movie: movie, pixList: pixList, masks: masks, stack: phase.stack,
                             planes: masks.map(\.planes), target: pixes.map(Self.slice(of:))))
         }
@@ -278,12 +321,14 @@ public final class BrushReslice: NSObject {
     /// The resampled masks as brush ROIs on the viewer's slices, while they
     /// are still the slices the masks were resampled for.
     private func place(_ jobs: [Job], _ results: [[[BrushResample.Plane?]]], on viewer: ViewerController) {
-        var made: [(roi: ROI, signature: Int)] = []
+        var made: [Made] = []
         for (job, planes) in zip(jobs, results) {
             guard viewer.horos_pixList(at: job.movie) === job.pixList, let roiList = viewer.horos_roiList(at: job.movie) else { continue }
             let pixes = job.pixList.compactMap { $0 as? DCMPix }
             guard pixes.count == roiList.count else { continue }
+            let isOfFiles = Self.showsFiles(viewer)
             for (m, mask) in job.masks.enumerated() {
+                if isOfFiles && !mask.isStored { Self.remove(mask.appearance, from: roiList) }
                 for (index, plane) in planes[m].enumerated() {
                     guard let plane, index < pixes.count, let slice = roiList[index] as? NSMutableArray else { continue }
                     let pix = pixes[index]
@@ -292,13 +337,15 @@ public final class BrushReslice: NSObject {
                         ROI(texture: buffer.baseAddress, textWidth: Int32(plane.width), textHeight: Int32(plane.height),
                             textName: mask.appearance.name, positionX: Int32(plane.x), positionY: Int32(plane.y),
                             spacingX: Float(pix.pixelSpacingX), spacingY: Float(pix.pixelSpacingY),
-                            imageOrigin: NSPoint(x: pix.originX, y: pix.originY))
+                            imageOrigin: DCMPix.originCorrected(accordingToOrientation: pix))
                     }
                     guard let roi = made1 else { continue }
                     mask.appearance.apply(to: roi)
+                    // Measured on its slice before that slice is shown.
+                    roi.pix = pix
                     slice.add(roi)
                     viewer.horos_imageView?.roiSet(roi)
-                    made.append((roi, Self.signature(of: roi)))
+                    made.append((roi, Self.signature(of: roi), job.movie, mask.appearance, mask.isStored))
                 }
             }
         }
@@ -309,6 +356,16 @@ public final class BrushReslice: NSObject {
         objc_setAssociatedObject(viewer, &Self.recordKey, Record(source: self, made: made), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         NotificationCenter.default.post(name: .OsirixROIChange, object: nil, userInfo: nil)
         viewer.horos_imageView?.needsDisplay = true
+    }
+
+    /// The mask read from the files, whose changed one comes next.
+    private static func remove(_ mask: Appearance, from roiList: NSMutableArray) {
+        for case let slice as NSMutableArray in roiList {
+            for roi in slice.compactMap({ $0 as? ROI }) where isBrush(roi) && Appearance(roi).isSameMask(as: mask) {
+                NotificationCenter.default.post(name: .OsirixRemoveROI, object: roi, userInfo: nil)
+                slice.removeObject(identicalTo: roi)
+            }
+        }
     }
 
     /// After the reslice, flips and rotations: the brushes on the viewer's new

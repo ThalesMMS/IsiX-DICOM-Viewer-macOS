@@ -296,8 +296,43 @@ private func same(_ a: (x: Float, y: Float), _ b: (Float, Float)) -> Bool {
     }
 }
 
+@Suite struct FittedViewTests {
+    /// A radiograph of 3000 × 4000 in a view 1000 pixels high is fitted at 0.25.
+    static let fit = ViewTransform.fitScale(viewSize: CGSize(width: 1400, height: 1000), width: 3000, height: 4000, pixelRatio: 1, rotation: 0, fallback: 1)
+
+    static func fitted(_ scale: Float, _ origin: CGPoint = .zero, fitOrigin: CGPoint = .zero) -> Bool {
+        ViewTransform.isFitted(scale: scale, origin: origin, fitScale: fit, fitOrigin: fitOrigin)
+    }
+
+    @Test func aZoomOfALargeImageIsNotTheFit() {
+        #expect(Self.fit == 0.25 && Self.fitted(0.25))
+        #expect(!Self.fitted(0.28) && !Self.fitted(0.34) && !Self.fitted(0.22))
+        // What is left of the rounding of a scale saved relative to the view and restored.
+        let size = CGSize(width: 1400, height: 1000)
+        let framing = SavedFraming(points: size, pixels: size)
+        let restored = framing.scale(framing.saved(Self.fit) ?? 0, displayStyle: SavedFraming.displayStyle)
+        #expect(Self.fitted(restored) && Self.fitted(Self.fit.nextUp) && Self.fitted(Self.fit.nextDown))
+    }
+
+    @Test func aPanOnOneAxisIsNotTheFit() {
+        #expect(!Self.fitted(0.25, CGPoint(x: 40, y: 0)) && !Self.fitted(0.25, CGPoint(x: 0, y: -40)) && !Self.fitted(0.25, CGPoint(x: 40, y: 40)))
+        #expect(Self.fitted(0.25, CGPoint(x: 0.4, y: -0.4)))
+    }
+
+    @Test func theFitOfAShutterOffTheCentreOnOneAxisIsTheFit() {
+        let shutter = CGRect(x: 1000, y: 200, width: 1000, height: 2000)
+        let scale = ViewTransform.fitScale(viewSize: CGSize(width: 1400, height: 1000), width: 1000, height: 2000, pixelRatio: 1, rotation: 0, fallback: 1)
+        let origin = ViewTransform.shutterOrigin(width: 3000, height: 4000, shutter: shutter, scale: scale, pixelRatio: 1)
+        #expect(origin.x == 0 && origin.y != 0)
+        #expect(ViewTransform.isFitted(scale: scale, origin: origin, fitScale: scale, fitOrigin: origin))
+        // The whole image centred is not how the shutter is fitted.
+        #expect(!ViewTransform.isFitted(scale: scale, origin: .zero, fitScale: scale, fitOrigin: origin))
+    }
+}
+
 /// -updatePresentationStateFromSeriesOnlyImageLevel:scale:offset: before
-/// ViewportRestoration, its viewport part, with the saved values as arguments
+/// ViewportRestoration, its viewport part, for the display styles there were
+/// (SavedFraming has a later one), with the saved values as arguments
 /// and what it did to the view recorded.
 private func formerRestoration(image: [String: NSNumber], series: [String: NSNumber], onlyImage: Bool, scale: Bool, offset: Bool,
                                isPreview: Bool, alwaysFit: Bool, copySettings: Bool, frame: CGSize) -> [String] {
@@ -313,7 +348,13 @@ private func formerRestoration(image: [String: NSNumber], series: [String: NSNum
                 if imageScale.floatValue != 0 { done.append("scale \(imageScale.floatValue.bitPattern)") } else { done.append("fit") }
             } else if !onlyImage {
                 if let seriesScale = value(series, "scale"), seriesScale.floatValue != 0 {
-                    done.append("scale \(ViewTransform.restoredScale(seriesScale.floatValue, displayStyle: Int(value(series, "displayStyle")?.int32Value ?? 0), frameSize: frame).bitPattern)")
+                    var restored = seriesScale.floatValue
+                    switch value(series, "displayStyle")?.int32Value ?? 0 {
+                    case 3: restored = Float(Double(restored) * (frame.height * frame.width).squareRoot())
+                    case 2: restored = Float(Double(restored) * frame.width)
+                    default: break
+                    }
+                    done.append("scale \(restored.bitPattern)")
                 } else { done.append("fit") }
             } else { done.append("fit") }
         } else { done.append("fit") }
@@ -333,16 +374,18 @@ private func formerRestoration(image: [String: NSNumber], series: [String: NSNum
 
 private func restoration(image: [String: NSNumber], series: [String: NSNumber], rule: ViewportRestoration, frame: CGSize) -> [String] {
     var done: [String] = []
+    let framing = SavedFraming(points: frame, pixels: CGSize(width: frame.width * 2, height: frame.height * 2))
     done.append("x \(rule.flip(image: image["xFlipped"]?.boolValue, series: series["xFlipped"]?.boolValue))")
     done.append("y \(rule.flip(image: image["yFlipped"]?.boolValue, series: series["yFlipped"]?.boolValue))")
     switch rule.scale(image: image["scale"]?.floatValue, series: series["scale"]?.floatValue, displayStyle: series["displayStyle"]?.int32Value,
-                      frameSize: frame) {
+                      framing: framing) {
     case .fit: done.append("fit")
     case .value(let s): done.append("scale \(s.bitPattern)")
     }
     done.append("rotation \(rule.rotation(image: image["rotationAngle"]?.floatValue, series: series["rotationAngle"]?.floatValue))")
     if let o = rule.origin(image: (image["xOffset"]?.floatValue, image["yOffset"]?.floatValue),
-                           series: (series["xOffset"]?.floatValue, series["yOffset"]?.floatValue)) {
+                           series: (series["xOffset"]?.floatValue, series["yOffset"]?.floatValue),
+                           displayStyle: series["displayStyle"]?.int32Value, framing: framing) {
         done.append("origin \(o.x) \(o.y)")
     }
     return done
@@ -357,7 +400,7 @@ private func restoration(image: [String: NSNumber], series: [String: NSNumber], 
             for key in keys where Bool.random(using: &g) {
                 switch key {
                 case "xFlipped", "yFlipped": values[key] = NSNumber(value: Bool.random(using: &g))
-                case "displayStyle": values[key] = NSNumber(value: Int32.random(in: 0...4, using: &g))
+                case "displayStyle": values[key] = NSNumber(value: Int32.random(in: 0...3, using: &g))
                 case "scale": values[key] = NSNumber(value: Bool.random(using: &g) ? 0 : Float.random(in: 0.001...8, using: &g))
                 default: values[key] = NSNumber(value: [Float.infinity, 0, -3.5, Float.random(in: -500...500, using: &g)].randomElement(using: &g)!)
                 }
@@ -405,8 +448,19 @@ private func restoration(image: [String: NSNumber], series: [String: NSNumber], 
             var b = (0..<3).map { _ in Double.random(in: -2...2, using: &g) }
             let cosTheta = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2])
                 / (sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]) * sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]))
-            #expect(ViewTransform.angle(&a, &b, deg2rad: deg2rad).bitPattern == acos(cosTheta).bitPattern)
+            #expect(ViewTransform.angle(&a, &b, deg2rad: deg2rad).bitPattern == acos(min(max(cosTheta, -1), 1)).bitPattern)
         }
+        // Parallel vectors of every direction: the cosine is rounded past 1 for some.
+        var pastOne = 0
+        for _ in 0..<2000 {
+            var a = (0..<3).map { _ in Double.random(in: -2...2, using: &g) }
+            var b = a.map { $0 * 3 }
+            let cosTheta = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2])
+                / (sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]) * sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]))
+            if cosTheta > 1 { pastOne += 1 }
+            #expect(ViewTransform.angle(&a, &b, deg2rad: deg2rad) < 1e-6)
+        }
+        #expect(pastOne > 0)
         var zero = [0.0, 0, 0], one = [1.0, 0, 0]
         #expect(ViewTransform.angle(&zero, &zero, deg2rad: deg2rad) == 0)
         #expect(ViewTransform.angle(&zero, &one, deg2rad: deg2rad) == deg2rad * 180 && ViewTransform.angle(&one, &zero, deg2rad: deg2rad) == deg2rad * 180)

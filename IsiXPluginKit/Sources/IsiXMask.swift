@@ -128,6 +128,12 @@ public struct IsiXMaskLayerDraft: Sendable {
     /// From 0 to 1, times each label's opacity.
     public var opacity: Double
     public var isVisible: Bool
+    /// Where the images the labels were computed from lay when they were
+    /// read, one for each slice of the volume: `IsiXVolume.geometries`, or the
+    /// geometry of each image. With it, `addMaskLayer(_:)` throws
+    /// `staleImage` when an image of the viewer lies elsewhere now. Needs the
+    /// `viewer.source` capability.
+    public var sourceGeometry: [IsiXImageGeometry]?
 
     public init(name: String, labels: [IsiXMaskLabel], volume: IsiXLabelVolume, phase: Int? = nil, opacity: Double = 0.5,
                 isVisible: Bool = true) {

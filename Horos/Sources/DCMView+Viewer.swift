@@ -53,7 +53,6 @@ import IsiXImaging
     @objc(isKeyImage:) func viewerIsKeyImage(_ index: Int32) -> Bool
     @objc(updateTilingViewsValue) func viewerUpdateTilingViewsValue() -> Bool
     @objc(setUpdateTilingViewsValue:) func viewerSetUpdateTilingViewsValue(_ v: Bool)
-    @objc(factorPET2SUV) func viewerFactorPET2SUV() -> Float
     @objc(maxMovieIndex) func viewerMaxMovieIndex() -> Int16
     @objc(pixList:) func viewerPixList(_ i: Int) -> NSMutableArray?
     @objc(imageViews) func viewerImageViews() -> NSArray?
@@ -111,9 +110,11 @@ extension DCMView {
     }
 
     /// The other tiles of the mosaic take the image change, once: the window's
-    /// controller holds the flag while the notification is delivered.
+    /// controller holds the flag while the notification is delivered. The view
+    /// that draws this series over its own is told whatever the flag says.
     @objc(updateTilingViews)
     public dynamic func updateTilingViews() {
+        if self.is2DViewer() { ViewerFusedPair.followChange(of: self) }
         if self.is2DViewer() && self.window?.isVisible == true {
             let controller = viewerMessages(self.windowController())
             if (controller?.viewerUpdateTilingViewsValue() ?? false) == false {
@@ -141,9 +142,7 @@ extension DCMView {
     public dynamic func reapplyWindowLevel() {
         let curDCM = self.curDCM
         var state = self.windowLevelState
-        state.reapply(imageSUVConverted: curDCM?.suvConverted ?? false) {
-            self.is2DViewer() ? (viewerMessages(self.windowController())?.viewerFactorPET2SUV() ?? 0) : 1
-        }
+        state.reapply(imageSUVConverted: curDCM?.suvConverted ?? false) { self.windowSUVFactor() }
         self.windowLevelState = state
         curDCM?.changeWLWW(self.windowLevelState.level, self.windowLevelState.width)
     }

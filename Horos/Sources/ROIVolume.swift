@@ -98,6 +98,18 @@ final class ROIVolume: NSObject {
 
     private var actor: IsiXVTKActor?
     private var textureImage: IsiXVTKTexture?
+    var sourceMovie: Int?
+
+    private var sourceImages: [DCMPix] {
+        guard let viewer else { return [] }
+        return viewer.pixList(sourceMovie ?? Int(viewer.curMovieIndex())) as? [DCMPix] ?? []
+    }
+
+    func matches(_ contours: [ROI], excluding edited: Set<ObjectIdentifier>) -> Bool {
+        roiList.count == contours.count && contours.enumerated().allSatisfy { index, roi in
+            (roiList[index] as? ROI) === roi && !edited.contains(ObjectIdentifier(roi))
+        }
+    }
     /// The process's dependencies, made with the volume: the surface's
     /// placement and texture come from their preferences.
     private let processGraph = PreferencesSource.process.processGraph
@@ -123,7 +135,7 @@ final class ROIVolume: NSObject {
         var volumeSlices: [ROIVolumeSlice] = []
         volumeValue = 0
 
-        let seriesOrigins = (viewer?.pixList() as? [DCMPix] ?? []).map {
+        let seriesOrigins = sourceImages.map {
             ROIPatientPoint(x: $0.originX, y: $0.originY, z: $0.originZ)
         }
 
@@ -170,19 +182,14 @@ final class ROIVolume: NSObject {
         defer { splash?.close() }
 
         let made = ROIVolumeView.generateActor(for: roiList.lastObject as? ROI, viewerController: viewer, processGraph: processGraph,
-                                               factor: factor, statistics: nil)
+                                               factor: factor, statistics: nil, movie: sourceMovie)
         // Without a surface the object stays empty, as before: the views add it all the same.
         actor = made ?? (try? IsiXVTKActor.empty())
         guard let made else { return }
         made.setCulling(front: true, back: true)
 
-        if processGraph.preferences[VolumeRenderingPreferences.useDelaunayFor3DRoi] == 0, let o = viewer?.pixList()?.firstObject as? DCMPix {
-            var cosines = [Float](repeating: 0, count: 9)
-            o.orientation(&cosines)
-            let matrix = SurfacePlacement.userMatrix(cosines: cosines)
-            let position = SurfacePlacement.position(origin: SIMD3(o.originX, o.originY, o.originZ), factor: factor, userMatrix: matrix)
-            made.position = IsiXVTKPoint(x: position.x, y: position.y, z: position.z)
-            matrix.withUnsafeBufferPointer { made.setUserMatrix($0.baseAddress) }
+        if processGraph.preferences[VolumeRenderingPreferences.useDelaunayFor3DRoi] == 0, let o = sourceImages.first {
+            made.place(onSlicesFrom: o, factor: factor)
         }
 
         // The texture.

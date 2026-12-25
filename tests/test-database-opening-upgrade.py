@@ -47,6 +47,16 @@ alert opens from the main run loop, and the thread waits for it. With the quit
 of the first alert refused, or with no way to end the process, no rebuild starts:
 the person did not agree to one, and the index waits for the next opening.
 
+The copy of a large index takes minutes, and at launch, or for a Database.sql the
+person chose, it runs on the main thread. It shows a progress window there, with
+the number of studies, closed before any alert and before the rebuild of an upgrade
+that failed. The thread of a source has the sheet of the browser and shows none.
+The main thread makes no copy: it serves the window, its own or the one its caller
+has open, while another thread copies, and the index is listed as being upgraded
+until the opening has done with it, so that nothing asked meanwhile opens it again.
+The version of the model is on record before the alert that lists what was not
+copied: an application that ends there leaves an index the next opening knows.
+
 `<git revision>` as an optional argument reads the sources of that revision, the
 negative control: before the change the driver stops on the recursion, and the
 alerts of a source open off the main thread, with a rebuild after the quit.
@@ -183,8 +193,40 @@ func insideMainQueue() -> Bool {
 /// An alert, with where it opened when an alert must not open there: inside a
 /// block of the main queue it stops that queue until someone answers, and off the
 /// main thread AppKit raises.
+nonisolated(unsafe) var versionFileAtAlert = ""
 func alertOpened(_ title: String?) {
-    alerts.append((insideMainQueue() ? "INSIDE THE MAIN QUEUE " : Thread.isMainThread ? "" : "OFF THE MAIN THREAD ") + (title ?? ""))
+    versionAtAlert = (try? String(contentsOfFile: versionFileAtAlert, encoding: .utf8)) ?? "none"
+    alerts.append((progressLog.shown ? "WITH THE PROGRESS WINDOW OPEN " : "") + (insideMainQueue() ? "INSIDE THE MAIN QUEUE " : Thread.isMainThread ? "" : "OFF THE MAIN THREAD ") + (title ?? ""))
+}
+
+/// The progress windows: what opened, what they showed, and what closed.
+nonisolated(unsafe) var progressLog = (shown: false, events: [String]())
+/// The window of a caller that shows the progress of the thread already.
+nonisolated(unsafe) var windowOfTheCaller: ThreadModalForWindowController? = nil
+
+@MainActor final class ThreadModalForWindowController {
+    final class Window {
+        func orderOut(_ sender: Any?) {
+            progressLog.shown = false
+            progressLog.events.append("closed")
+        }
+    }
+    let window: Window? = Window()
+    init(thread: Thread, window: AnyObject?) {
+        progressLog.shown = true
+        progressLog.events.append("opened")
+    }
+    /// As the real one: the window itself waits for the main run loop.
+    nonisolated func invalidate() { progressLog.events.append("invalidated") }
+    /// As the real one, without a window: the work on a thread of its own, and the
+    /// main run loop turning until it ends.
+    func serve(during work: @escaping () -> Void) {
+        progressLog.events.append("served")
+        nonisolated(unsafe) let work = work
+        let ended = DispatchSemaphore(value: 0)
+        Thread { work(); ended.signal() }.start()
+        while ended.wait(timeout: .now()) != .success { _ = CFRunLoopRunInMode(.defaultMode, 0.02, false) }
+    }
 }
 
 final class HarnessApplication {
@@ -244,7 +286,11 @@ final class IncomingImportGate {
 extension Thread {
     func enterOperation() {}
     func exitOperation() {}
-    var status: String? { get { nil } set {} }
+    var status: String? {
+        get { nil }
+        set { if progressLog.shown, let newValue { progressLog.events.append(newValue) } }
+    }
+    func modalForWindowController() -> ThreadModalForWindowController? { return windowOfTheCaller }
     var progress: CGFloat { get { 0 } set {} }
 }
 
@@ -307,7 +353,6 @@ enum DatabaseStartupRepairs {
 }
 
 let CurrentDatabaseVersion = "2.6"
-private let PATIENTUIDVERSION = "2.0"
 
 nonisolated(unsafe) var currentModel: NSManagedObjectModel! = nil
 /// What the reader of the albums of a copy gives, as for a model it does not know when nil.
@@ -315,6 +360,16 @@ nonisolated(unsafe) var albumsInCopy: NSArray? = nil
 
 func albumsFileEntries(ofIndexAtPath path: String, models: [NSManagedObjectModel]) -> NSArray? {
     return albumsInCopy
+}
+
+/// No index here has an album of its own to write.
+struct CoreDataAlbumStore {
+    let database: DicomDatabase
+    func exportAlbumsFile(toPath path: String) throws -> Int { 0 }
+    func importAlbumsFile(atPath path: String) throws -> AlbumsFileImport {
+        database.loadAlbums(fromPath: path)
+        return AlbumsFileImport(added: 1)
+    }
 }
 
 func fill(_ object: NSManagedObject, _ n: Int) {
@@ -333,10 +388,34 @@ func fill(_ object: NSManagedObject, _ n: Int) {
     }
 }
 
+/// Nor a note or a lock: tests/test-database-rebuild-marks.py has them.
+enum StudyMarksStore {
+    struct Reading {
+        var marks: [StudyMarks] = []
+        var isWhole = true
+    }
+    static func marks(in context: NSManagedObjectContext) -> Reading { Reading() }
+    static func marks(ofIndexAtPath path: String, models: [NSManagedObjectModel]) -> Reading { Reading() }
+    static func restore(_ marks: [StudyMarks], in database: DicomDatabase) -> [StudyMarks] { [] }
+}
+enum BrowserController {
+    static func defaultFolderSizeForDB() -> Int32 { 10000 }
+}
+
+/// These databases have no report file.
+struct DatabaseReportConsistency {
+    let database: DicomDatabase
+    func attachExistingReport(to study: NSManagedObject?, archives: Bool) {}
+    func attachReports(of marks: [StudyMarks]) {}
+    func retireLooseReports() {}
+}
+
 class DicomDatabase: N2ManagedDatabase {
     var importFilesFromIncomingDirLock: NSRecursiveLock? = nil
     /// What adds files directly waits here while the SQL file is replaced.
     let databaseWriterGate = DatabaseWriterGate()
+    /// Held by an automatic cleanup, which a rebuild waits for.
+    var cleanLock: NSRecursiveLock? = NSRecursiveLock()
     var defaultAlbumsCreated = false
     var restoredAlbums = "none"
     /// Asked for a record that names the file of another image, of which there is none here.
@@ -363,7 +442,6 @@ class DicomDatabase: N2ManagedDatabase {
         restoredAlbums = (NSArray(contentsOfFile: path) as? [String] ?? ["unreadable"]).joined(separator: ",")
     }
     func addDefaultAlbums() { defaultAlbumsCreated = true }
-    func checkForExistingReport(forStudy study: NSManagedObject!) {}
     func checkReportsConsistencyWithDICOMSR() {}
     func imageEntity() -> NSEntityDescription! { return currentModel.entitiesByName["Image"] }
     func seriesEntity() -> NSEntityDescription! { return currentModel.entitiesByName["Series"] }
@@ -420,9 +498,10 @@ let unmigratable: NSManagedObjectModel = {
 
 /// The path of a move that fails, as a full or read-only volume makes it.
 nonisolated(unsafe) var failingMove: String? = nil
+nonisolated(unsafe) var failingMoveCode = CocoaError.Code.fileWriteNoPermission
 extension FileManager {
     @objc func harnessMove(atPath source: String, toPath destination: String) throws {
-        if let failingMove, (source as NSString).lastPathComponent == failingMove { throw CocoaError(.fileWriteNoPermission) }
+        if let failingMove, (source as NSString).lastPathComponent == failingMove { throw CocoaError(failingMoveCode) }
         try harnessMove(atPath: source, toPath: destination)
     }
 }
@@ -431,10 +510,17 @@ method_exchangeImplementations(class_getInstanceMethod(FileManager.self, #select
 
 /// A value the copy of a study raises on, which the upgrade lists.
 nonisolated(unsafe) var refusedValue: String? = nil
+/// Which threads copied, and whether the index was listed as being upgraded.
+nonisolated(unsafe) var copying: Set<String> = []
+/// The version on record while an alert of the last opening was open.
+nonisolated(unsafe) var versionAtAlert = ""
 extension NSManagedObject {
     @objc func harnessSetValue(_ value: Any?, forKey key: String) {
         if let refusedValue, value as? String == refusedValue {
             NSException(name: .genericException, reason: "a value that cannot be copied", userInfo: nil).raise()
+        }
+        if progressLog.events.contains("opened") || !Thread.isMainThread {
+            copying.insert((Thread.isMainThread ? "main" : "another") + (DatabaseModelUpgrade.underWay.isEmpty ? " unlisted" : ""))
         }
         harnessSetValue(value, forKey: key)
     }
@@ -489,6 +575,9 @@ func open(_ base: String) -> DicomDatabase? {
     counters = [:]
     alerts = []
     presented = []
+    progressLog = (false, [])
+    copying = []
+    versionFileAtAlert = (base as NSString).appendingPathComponent("DB_VERSION")
     return DicomDatabase(path: (base as NSString).appendingPathComponent("Database.sql"))
 }
 
@@ -545,6 +634,8 @@ func report(_ label: String, _ base: String, _ database: DicomDatabase?) {
     emit("\(label).rebuilds", "\(counters["rebuilds"] ?? 0)")
     emit("\(label).uids", "\(counters["uids"] ?? 0)")
     emit("\(label).alerts", alerts.joined(separator: ";"))
+    emit("\(label).progress", progressLog.events.joined(separator: ";"))
+    emit("\(label).copying", copying.sorted().joined(separator: ";") + (DatabaseModelUpgrade.underWay.isEmpty ? "" : " and still listed"))
     emit("\(label).presented", presented.joined(separator: ";").replacingOccurrences(of: "\n", with: " | ").replacingOccurrences(of: base, with: "<base>")
         .replacingOccurrences(of: folders.first ?? "<none>", with: "<uuid>"))
     emit("\(label).version", (try? String(contentsOfFile: (base as NSString).appendingPathComponent("DB_VERSION"), encoding: .utf8)) ?? "none")
@@ -601,6 +692,25 @@ do {
     let base = makeBase("former", model: former, file: "2.4", preference: "2.4")
     let database = open(base)
     report("former", base, database)
+}
+
+// The same with the thread's progress already on screen: no second window.
+do {
+    let base = makeBase("former-shown", model: former, file: "2.4", preference: "2.4")
+    windowOfTheCaller = MainActor.assumeIsolated { ThreadModalForWindowController(thread: .main, window: nil) }
+    let database = open(base)
+    windowOfTheCaller = nil
+    report("former-shown", base, database)
+}
+
+// The alert at launch that lists a study the copy raised on.
+do {
+    let base = makeBase("former-listed", model: former, file: "2.4", preference: "2.4")
+    refusedValue = "1.2.826.0.1.1"
+    let database = open(base)
+    refusedValue = nil
+    report("former-listed", base, database)
+    emit("former-listed.version-at-alert", versionAtAlert)
 }
 
 // An index of the current model is not touched, and one that will not open with
@@ -699,9 +809,12 @@ do {
     let backups = (base as NSString).appendingPathComponent("Index Backups")
     write(backups, "a file where the folder goes")
     let before = bytes(index)
+    // Not the disk's doing, which would leave the index without a rebuild.
     failingMove = "Database3.sql"
+    failingMoveCode = .fileNoSuchFile
     var database = open(base)
     failingMove = nil
+    failingMoveCode = .fileWriteNoPermission
     emit("former-stopped.index", bytes(index) == before ? "as it was" : "changed")
     report("former-stopped", base, database)
     receive(base)
@@ -879,7 +992,8 @@ do {
     report("source", base, database)
 }
 
-// The other two alerts of a source: an upgrade that stops, and one that lists a study.
+// The other two alerts of a source: an upgrade that stops, here for the disk, which
+// starts no rebuild, and one that lists a study.
 do {
     let base = makeBase("source-stopped", model: former, file: "2.4", preference: "2.4")
     let backups = (base as NSString).appendingPathComponent("Index Backups")
@@ -938,6 +1052,7 @@ def run_driver(directory):
     return results
 
 
+PROGRESS = 'opened;served;Upgrading 3 studies...;invalidated;closed'
 STOPPED = 'Database reconstruction stopped before the index could be backed up: '
 ALBUMS = 'The albums of the former database index could not be read, and the default albums were created again. The former index is kept in: <base>/Index Backups/<uuid>'
 SQL_KEPT = 'The database index was rebuilt in its former model and stays closed. Its upgrade will be tried again the next time this database opens.'
@@ -964,6 +1079,14 @@ if results and not any('called each other' in failure for failure in failures):
         'no-index-file.upgrades': '0', 'no-index-file.rebuilds': '0', 'no-index-file.folders': '0', 'no-index-file.stores': '1', 'no-index-file.Study': '0',
         'former.upgrades': '1', 'former.rebuilds': '0', 'former.uids': '1', 'former.Study': '3', 'former.kept': '3', 'former.version': '2.6', 'former.stores': '1', 'former.alerts': '',
         'former.folders': '0', 'former.base': 'DATABASE.noindex,DB_VERSION,Database-Old-PreviousVersion.sql,Database.sql,INCOMING.noindex,ROIs',
+        # The progress of the copy on the main thread, gone before an alert or a
+        # rebuild; none where the thread has its own, or where nothing is copied.
+        'former.progress': PROGRESS, 'former-stopped.progress': PROGRESS, 'former-listed.progress': PROGRESS,
+        'former-listed.version-at-alert': '2.6', 'former-listed.upgrades': '1', 'former-listed.Study': '2', 'former-listed.alerts': 'Database Upgrade',
+        # The main thread copies nothing.
+        'former.copying': 'another', 'former-listed.copying': 'another', 'former-shown.copying': 'another', 'source-listed.copying': 'another',
+        'former-shown.progress': 'served', 'former-shown.Study': '3', 'unknown.progress': '', 'current.progress': '',
+        'source.progress': '', 'source-stopped.progress': '', 'source-listed.progress': '',
         'current.upgrades': '0', 'current.rebuilds': '0', 'current.Study': '3', 'current.kept': '3', 'current.stores': '1', 'current.alerts': '',
         'damaged.aside': 'kept beside the new index', 'damaged.upgrades': '0', 'damaged.stores': '1', 'damaged.Study': '0', 'damaged.alerts': 'driver.DicomDatabase Storage Error',
         # The stop: the index as it was, the record of its model, a store nobody
@@ -1021,7 +1144,7 @@ if results and not any('called each other' in failure for failure in failures):
         'quit-source.alerts': 'IsiX DICOM Viewer Database;terminated',
         'source.upgrades': '1', 'source.rebuilds': '1', 'source.folders': '1', 'source.Study': '4', 'source.version': '2.6', 'source.stores': '1',
         'source.alerts': 'IsiX DICOM Viewer Database', 'source.presented': ALBUMS,
-        'source-stopped.upgrades': '1', 'source-stopped.rebuilds': '1', 'source-stopped.stores': '0', 'source-stopped.version': '2.4', 'source-stopped.alerts': 'Database Update',
+        'source-stopped.upgrades': '1', 'source-stopped.rebuilds': '0', 'source-stopped.stores': '0', 'source-stopped.version': '2.4', 'source-stopped.alerts': 'Database Update',
         'source-listed.upgrades': '1', 'source-listed.rebuilds': '0', 'source-listed.Study': '2', 'source-listed.version': '2.6', 'source-listed.stores': '1',
         'source-listed.alerts': 'Database Upgrade',
         # A database that rebuilds nothing has no later attempt to wait for.

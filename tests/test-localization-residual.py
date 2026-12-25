@@ -6,7 +6,8 @@ view and the texts VTK holds for a 3D view are drawn on the view's overlay, in
 any script. A comment of the English catalog that asked for ASCII would ask
 for what nothing checks, and is refused.
 
-The list of what stays English is one for every language, and the tests of the
+SAME_SPELLING records translated words shared with English in one language.
+The list of what stays English is common to every language, and the tests of the
 eleven translations read it: a text on it may be the English one in any of
 them. An entry no language needs any more lets the translation it once
 excused come back in English unseen: the background of the summary of a 3D
@@ -50,8 +51,13 @@ unexpected = []
 for language, folder in (("es", "es"), ("it-IT", "it-IT")):
     catalog = load(root / f"Horos/Resources/{folder}.lproj/Localizable.strings")
     assert en.keys() <= catalog.keys(), language
+    shared = residual.SAME_SPELLING[language]
+    stale_spellings = {key for key in shared if en.get(key) != key or catalog.get(key) != key}
+    assert not stale_spellings, f"{language}: obsolete shared spellings: {sorted(stale_spellings)}"
     for key, value in catalog.items():
         english = en.get(key, key)
+        if value == english == key and key in shared:
+            continue
         if value in (key, english) and not residual.is_residual(key, english):
             unexpected.append(f"{language}: {key!r}")
 

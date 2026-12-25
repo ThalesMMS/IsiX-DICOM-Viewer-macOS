@@ -63,86 +63,56 @@ public struct ROIBrushMask {
     /// down only when more than this is empty on one side.
     static let cutoff: Int32 = 8
 
+    /// Whether the pixel of the image `point` is in is painted: any pixel of
+    /// the mask, its last column and row included. The size tells where the
+    /// mask ends, as in `merge(with:)`.
+    public func isPainted(at point: CGPoint) -> Bool {
+        guard let buffer else { return false }
+        let x = point.x.rounded(.down) - CGFloat(upLeftX), y = point.y.rounded(.down) - CGFloat(upLeftY)
+        guard x >= 0, y >= 0, x < CGFloat(width), y < CGFloat(height) else { return false }
+        return buffer[Int(x) + Int(width) * Int(y)] > 1
+    }
+
     // MARK: Painting
 
     /// What a stroke from `previous` to `point` with a round brush of
-    /// `thickness` pixels does: the mask grows to hold the brush, keeping
-    /// what it had, and the pixels the brush covers along the line are set to
-    /// `value`. The old bytes are freed and replaced; `released` is called
-    /// once they are, as the ROI forgets what it derived from them.
+    /// `thickness` pixels does: the mask grows to hold the brush at both ends,
+    /// keeping what it had where it was in the image, and the pixels the brush
+    /// covers along the line are set to `value`. The old bytes are freed and
+    /// replaced; `released` is called once they are, as the ROI forgets what
+    /// it derived from them. Without memory for the new ones, nothing changes.
     public mutating func paint(from previous: CGPoint, to point: CGPoint, thickness: Float, value: UInt8, released: () -> Void) {
         let t = Double(thickness)
-        var growDownX = true, growDownY = true
-        var oldUpLeftX: Float = 0, oldUpLeftY: Float = 0
+        // The start is held already in the course of a stroke, but not at the
+        // first drag of a new ROI, whose mask is the pixel clicked.
+        let near = CGPoint(x: min(previous.x, point.x) - t, y: min(previous.y, point.y) - t)
+        let far = CGPoint(x: max(previous.x, point.x) + t, y: max(previous.y, point.y) + t)
+        let left = Double(upLeftX) > near.x ? ROIBrushMask.int32(near.x - 4) : upLeftX
+        let top = Double(upLeftY) > near.y ? ROIBrushMask.int32(near.y - 4) : upLeftY
+        let right = Double(downRightX) < far.x ? ROIBrushMask.int32(far.x + 4) : downRightX
+        let bottom = Double(downRightY) < far.y ? ROIBrushMask.int32(far.y + 4) : downRightY
 
-        if Double(upLeftX) > point.x - t {
-            oldUpLeftX = Float(upLeftX)
-            upLeftX = ROIBrushMask.int32(point.x - t - 4)
-            growDownX = false
-        }
-        if Double(upLeftY) > point.y - t {
-            oldUpLeftY = Float(upLeftY)
-            upLeftY = ROIBrushMask.int32(point.y - t - 4)
-            growDownY = false
-        }
-        if Double(downRightX) < point.x + t {
-            downRightX = ROIBrushMask.int32(point.x + t + 4)
-            growDownX = true
-        }
-        if Double(downRightY) < point.y + t {
-            downRightY = ROIBrushMask.int32(point.y + t + 4)
-            growDownY = true
-        }
-
-        let oldHeight = height, oldWidth = width
-        var kept: UnsafeMutablePointer<UInt8>? = nil
+        // The old bytes go where the old corner is in the new mask, whichever
+        // sides grew. The mask holds them all, even when its lower right
+        // corner, which a file or a plugin sets by itself, left some out.
+        let dx = Int(upLeftX) - Int(left), dy = Int(upLeftY) - Int(top)
+        let oldWidth = Int(width), oldHeight = Int(height)
+        let w = max(Int(right) - Int(left) + 1, dx + oldWidth)
+        let h = max(Int(bottom) - Int(top) + 1, dy + oldHeight)
+        guard w <= Int(Int32.max), h <= Int(Int32.max),
+              let grown = calloc(w * h, 1)?.assumingMemoryBound(to: UInt8.self) else { return }
         if let old = buffer {
-            let count = Int(oldHeight) &* Int(oldWidth)
-            kept = malloc(count)?.assumingMemoryBound(to: UInt8.self)
-            if let kept { memcpy(kept, old, count) }
+            for j in 0..<oldHeight { memcpy(grown + (j + dy) * w + dx, old + j * oldWidth, oldWidth) }
             free(old)
-            buffer = nil
             released()
         }
-
-        width = (downRightX &- upLeftX) &+ 1
-        height = (downRightY &- upLeftY) &+ 1
-        downRightX = width &+ upLeftX &- 1
-        downRightY = height &+ upLeftY &- 1
-        // The mask cannot get smaller.
-        if width < oldWidth { width = oldWidth }
-        if height < oldHeight { height = oldHeight }
-
-        buffer = calloc(Int(width) &* Int(height), 1)?.assumingMemoryBound(to: UInt8.self)
-        if let buffer {
-            let w = Int(width), ow = Int(oldWidth)
-            let source = kept
-            if growDownX && growDownY {
-                for j in 0..<Int(oldHeight) { for i in 0..<ow { buffer[i + j * w] = source![i + j * ow] } }
-            }
-            if !growDownX && growDownY {
-                let offsetX = oldUpLeftX - Float(upLeftX)
-                for j in 0..<Int(oldHeight) {
-                    for i in 0..<ow { buffer[ROIBrushMask.int(Float(i) + offsetX + Float(j * w))] = source![i + j * ow] }
-                }
-            }
-            if growDownX && !growDownY {
-                let offsetY = oldUpLeftY - Float(upLeftY)
-                for j in 0..<Int(oldHeight) {
-                    for i in 0..<ow { buffer[ROIBrushMask.int(Float(i).addingProduct(Float(j) + offsetY, Float(w)))] = source![i + j * ow] }
-                }
-            }
-            if !growDownX && !growDownY {
-                let offsetY = oldUpLeftY - Float(upLeftY)
-                let offsetX = oldUpLeftX - Float(upLeftX)
-                for j in 0..<Int(oldHeight) {
-                    for i in 0..<ow {
-                        buffer[ROIBrushMask.int((Float(i) + offsetX).addingProduct(Float(j) + offsetY, Float(w)))] = source![i + j * ow]
-                    }
-                }
-            }
-        }
-        free(kept)
+        buffer = grown
+        upLeftX = left
+        upLeftY = top
+        width = Int32(w)
+        height = Int32(h)
+        downRightX = left &+ width &- 1
+        downRightY = top &+ height &- 1
 
         let radius = Int(ROIBrushMask.int32(Double(thickness)))
         let side = radius * 2
@@ -150,15 +120,13 @@ public struct ROIBrushMask {
         if side > 0 { brush.withUnsafeMutableBufferPointer { ROIBrushMask.fillCircle($0.baseAddress!, width: Int32(side), value: 0xFF) } }
         let line = ROIBrushMask.line(from: (ROIBrushMask.int32(previous.x), ROIBrushMask.int32(previous.y)),
                                      to: (ROIBrushMask.int32(point.x), ROIBrushMask.int32(point.y)))
-        guard let buffer else { return }
-        let w = Int(width), left = Int(upLeftX), top = Int(upLeftY), right = Int(downRightX), bottom = Int(downRightY)
         for (xx, yy) in line {
+            let column = xx - Int(left), row = yy - Int(top)
             for j in -radius..<radius {
                 for i in -radius..<radius {
-                    // The column is tested with j and written with i, as it always was.
-                    if xx + j > left && xx + j < right && yy + i > top && yy + i < bottom
+                    if column + i > 0 && column + i < w - 1 && row + j > 0 && row + j < h - 1
                         && brush[(j + radius) + (i + radius) * side] != 0 {
-                        buffer[i + (xx - left) + w * (j + (yy - top))] = value
+                        grown[column + i + w * (row + j)] = value
                     }
                 }
             }
@@ -328,10 +296,12 @@ public struct ROIBrushMask {
     /// The union of this mask and `other`, over the rectangle that holds both,
     /// then cut down as `reduceIfPossible()` does.
     public mutating func merge(with other: ROIBrushMask) {
-        let left = min(upLeftX, other.upLeftX), right = max(downRightX, other.downRightX)
-        let top = min(upLeftY, other.upLeftY), bottom = max(downRightY, other.downRightY)
-        // The width does not count the last column, as it never did.
-        let newWidth = Int(right) - Int(left), newHeight = Int(bottom) - Int(top)
+        // The last column and row come from the sizes: the lower right corner is
+        // the last painted pixel in most masks, but one past it in those placed
+        // by ROI.setOriginAndSpacing.
+        let left = min(upLeftX, other.upLeftX), right = max(upLeftX &+ width, other.upLeftX &+ other.width) &- 1
+        let top = min(upLeftY, other.upLeftY), bottom = max(upLeftY &+ height, other.upLeftY &+ other.height) &- 1
+        let newWidth = Int(right) - Int(left) + 1, newHeight = Int(bottom) - Int(top) + 1
         let merged = calloc(max(newWidth * newHeight, 0), 1)?.assumingMemoryBound(to: UInt8.self)
         func contains(_ mask: ROIBrushMask, _ x: Double, _ y: Double) -> Bool {
             x >= Double(mask.upLeftX) && y >= Double(mask.upLeftY)
@@ -391,61 +361,49 @@ public struct ROIBrushMask {
         if value <= -2147483648 { return .min }
         return Int32(value.rounded(.towardZero))
     }
-
-    /// `(long) value` of a float, as above.
-    static func int(_ value: Float) -> Int {
-        if value.isNaN { return 0 }
-        if value >= 9.2233720368547758e18 { return .max }
-        if value <= -9.2233720368547758e18 { return .min }
-        return Int(value.rounded(.towardZero))
-    }
 }
 
 /// The pixels a layer ROI draws: its image's samples as ARGB bytes, the alpha
 /// first, coloured when the layer is.
 public enum ROILayerPixels {
-    /// ARGB bytes, allocated with malloc, from `height` rows of `bytesPerRow`
-    /// bytes of 8-bit samples, `samplesPerPixel` of them a pixel: grey and RGB
-    /// are given an opaque alpha, RGBA has its alpha moved first. A layer
-    /// whose opacity is not constant gets the mean of its pixel's components,
-    /// times `opacity`, for alpha instead. Answers the bytes and their row
-    /// length.
-    public static func argb(from samples: UnsafePointer<UInt8>, height: Int, bytesPerRow: Int, samplesPerPixel: Int,
-                            opacity: Float, constantOpacity: Bool) -> (bytes: UnsafeMutablePointer<UInt8>?, bytesPerRow: Int) {
-        var rowBytes = Int(Int32(truncatingIfNeeded: bytesPerRow))
-        var bytes: UnsafeMutablePointer<UInt8>?
-        if samplesPerPixel == 1 || samplesPerPixel == 3 {
-            rowBytes = rowBytes / samplesPerPixel * 4
-            var remaining = Int32(truncatingIfNeeded: height * rowBytes / 4)
-            bytes = malloc(rowBytes * height)?.assumingMemoryBound(to: UInt8.self)
-            var target = bytes, source = samples
-            while remaining > 0, let t = target {
-                if samplesPerPixel == 1 {
-                    t[0] = source[0]; t[1] = source[0]; t[2] = source[0]; source += 1
+    /// ARGB bytes, `width` × 4 a row, allocated with malloc, from the samples
+    /// of a bitmap: `height` rows of `bytesPerRow` bytes, `bitsPerPixel` from
+    /// one pixel to the next, which may be more than its samples take (a bitmap
+    /// often keeps opaque RGB in four bytes). Grey and RGB get an opaque alpha;
+    /// grey with alpha and RGBA have theirs moved first. The samples are 8 bits
+    /// or 16, in the byte order of the Mac unless `bigEndian`, of which the
+    /// nearest 8 are kept; nil for any other depth. A layer whose opacity is not
+    /// constant gets the mean of its pixel's components, times `opacity`, for
+    /// alpha instead.
+    public static func argb(from samples: UnsafePointer<UInt8>, width: Int, height: Int, bytesPerRow: Int, bitsPerPixel: Int,
+                            samplesPerPixel: Int, bitsPerSample: Int, bigEndian: Bool = false,
+                            opacity: Float, constantOpacity: Bool) -> UnsafeMutablePointer<UInt8>? {
+        let step = bitsPerPixel / 8
+        guard width > 0, height > 0, bitsPerSample == 8 || bitsPerSample == 16, 1...4 ~= samplesPerPixel,
+              step >= samplesPerPixel * bitsPerSample / 8, bytesPerRow >= width * step,
+              let bytes = malloc(width * height * 4)?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let wide = bitsPerSample == 16, grey = samplesPerPixel < 3, hasAlpha = samplesPerPixel == 2 || samplesPerPixel == 4
+        var target = bytes
+        for y in 0..<height {
+            var pixel = samples + y * bytesPerRow
+            func sample(_ index: Int) -> UInt8 {
+                guard wide else { return pixel[index] }
+                let value = UnsafeRawPointer(pixel).loadUnaligned(fromByteOffset: index * 2, as: UInt16.self)
+                return UInt8((Int(bigEndian ? UInt16(bigEndian: value) : value) + 128) / 257)
+            }
+            for _ in 0..<width {
+                let r = sample(0), g = grey ? r : sample(1), b = grey ? r : sample(2)
+                if constantOpacity {
+                    target[0] = hasAlpha ? sample(samplesPerPixel - 1) : 255
                 } else {
-                    t[0] = source[0]; t[1] = source[1]; t[2] = source[2]; source += 3
+                    target[0] = byte(Float((Int32(r) + Int32(g) + Int32(b)) / 3) * opacity)
                 }
-                t[3] = 255
-                target = t + 4
-                remaining -= 1
+                target[1] = r; target[2] = g; target[3] = b
+                target += 4
+                pixel += step
             }
-        } else {
-            bytes = malloc(rowBytes * height)?.assumingMemoryBound(to: UInt8.self)
-            if let bytes { memcpy(bytes, samples, bytesPerRow * height) }
         }
-        guard let bytes else { return (nil, rowBytes) }
-        var p = bytes
-        for _ in 0..<(rowBytes / 4 * height) {
-            let r = p[0], g = p[1], b = p[2], a = p[3]
-            if constantOpacity {
-                p[0] = a
-            } else {
-                p[0] = byte(Float((Int32(r) + Int32(g) + Int32(b)) / 3) * opacity)
-            }
-            p[1] = r; p[2] = g; p[3] = b
-            p += 4
-        }
-        return (bytes, rowBytes)
+        return bytes
     }
 
     /// Multiplies the ARGB bytes by a colour, and their alpha by `opacity`.

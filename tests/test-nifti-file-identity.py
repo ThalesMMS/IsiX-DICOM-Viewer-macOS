@@ -10,6 +10,12 @@ dataset name, which files from one tool share.
 
 Each identifier now carries a key of the file's path, which a file keeps for as long
 as it stays where it is: imported again, or read again after a relaunch.
+
+The database copies a file in under a number, and both readers called the study and
+the patient by it: `ball.nii` was listed as `3.nii`. They take the name the file
+arrived with, and the identifiers stay made of the stored one
+(ImportFormats.VolumeNames, which the module's tests cover). The app's own reports of
+a volume listed by its number find its study by that key, whatever its names are now.
 """
 from pathlib import Path
 import subprocess
@@ -53,12 +59,21 @@ else:
     for label, name, signature in (('NIfTI', 'DicomFile+Formats.swift', '    func getNIfTI() -> Int16 {'),
                                    ('Analyze', 'DicomFile+NonDICOMReaders.swift', '    func readAnalyze() -> Bool {')):
         body = method(name, signature)
-        if 'let fileKey = FileIdentity.key(forPath: path)' not in body:
+        if 'ImportFormats.VolumeNames(storedName: (path as NSString).lastPathComponent, pathKey: FileIdentity.key(forPath: path),' not in body:
             failures.append('%s: the identifiers do not take a key of the file\'s path' % label)
-        for what in ('studyID: "\\(name)-\\(fileKey)"', 'serieID = "\\(stem)-\\(fileKey)"',
-                     'sopUID: "\\(name)-\\(fileKey)", imageID: "\\(name)-\\(fileKey)"'):
+        if 'arrivedAs: NamedFile(path).name' not in body:
+            failures.append('%s: the file is called by the number it is stored under' % label)
+        # The name is taken once from the import: a reader that refuses the file leaves it for the next one.
+        elif 'return -1' in body[body.index('NamedFile(path)'):] or 'return false' in body[body.index('NamedFile(path)'):]:
+            failures.append('%s: the name is taken before the file is known to be read' % label)
+        for what in ('studyID: names.studyID', 'study: names.title', 'serieID = names.seriesID', 'patientID: names.patientID',
+                     'name: names.patientName', 'seriesID: names.seriesID, description: names.title, sopUID: names.imageID, imageID: names.imageID'):
             if what not in body:
-                failures.append('%s: %s is still made from the name alone' % (label, what.split(':')[0].split(' =')[0]))
+                failures.append('%s: %s is not the one of the volume' % (label, what.split(':')[0].split(' =')[0]))
+
+    if 'ImportMatching.namesStudyByKey(curDict.object(forKey: "studyID") as? String) || ImportMatching.isSamePatient(' \
+            not in (root / 'Horos/Sources/DicomFileIndexer.swift').read_text():
+        failures.append('a report of a volume that has another name now makes a study of its own')
 
 project = (root / 'Horos.xcodeproj/project.pbxproj').read_text()
 if project.count('/* FileIdentity.swift in Sources */') != 2 or 'path = "FileIdentity.swift";' not in project:

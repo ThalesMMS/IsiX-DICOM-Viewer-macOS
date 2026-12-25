@@ -29,6 +29,8 @@
 	<key>IsiXPluginCapabilities</key>
 	<array>
 		<string>database.read</string>
+		<string>database.record</string>
+		<string>database.identity</string>
 	</array>
 </dict>
 </plist>

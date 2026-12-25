@@ -607,7 +607,7 @@
                                                         </popUpButtonCell>
                                                         <tableColumnResizingMask key="resizingMask" resizeWithTable="YES" userResizable="YES"/>
                                                     </tableColumn>
-                                                    <tableColumn identifier="Auth" width="95" minWidth="30" maxWidth="1000" id="W99-c7-col" headerToolTip="Click to set the authentication">
+                                                    <tableColumn identifier="Auth" width="95" minWidth="30" maxWidth="1000" id="W99-c7-col" headerToolTip="Нажмите, чтобы задать аутентификацию">
                                                         <tableHeaderCell key="headerCell" lineBreakMode="truncatingTail" borderStyle="border" alignment="left" title="Авторизация">
                                                             <font key="font" metaFont="smallSystem"/>
                                                             <color key="textColor" name="headerTextColor" catalog="System" colorSpace="catalog"/>
@@ -1242,18 +1242,18 @@ Gw
                             <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
                         </textFieldCell>
                     </textField>
-                    <textField verticalHuggingPriority="750" id="1108">
+                    <secureTextField verticalHuggingPriority="750" id="1108">
                         <rect key="frame" x="131" y="85" width="256" height="22"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
-                        <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" selectable="YES" editable="YES" sendsActionOnEndEditing="YES" state="on" borderStyle="bezel" alignment="left" drawsBackground="YES" id="1113">
+                        <secureTextFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" selectable="YES" editable="YES" sendsActionOnEndEditing="YES" state="on" borderStyle="bezel" alignment="left" drawsBackground="YES" id="1113">
                             <font key="font" metaFont="system"/>
                             <color key="textColor" name="textColor" catalog="System" colorSpace="catalog"/>
                             <color key="backgroundColor" name="textBackgroundColor" catalog="System" colorSpace="catalog"/>
-                        </textFieldCell>
+                        </secureTextFieldCell>
                         <connections>
                             <binding destination="-2" name="value" keyPath="WADOPassword" id="1119"/>
                         </connections>
-                    </textField>
+                    </secureTextField>
                     <textField verticalHuggingPriority="750" id="1109">
                         <rect key="frame" x="131" y="113" width="256" height="22"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>

@@ -10,6 +10,7 @@
 
 import Foundation
 import Testing
+import IsiXPreferences
 @testable import IsiXDICOMNetwork
 
 /// The listener's rules: its AE title, its limits, what it answers, where a
@@ -64,6 +65,89 @@ struct ListenerRulesTests {
         #expect(!ListenerAcceptance.answers(.get, findEnabled: true, getEnabled: false))
         #expect(ListenerAcceptance.answers(.get, findEnabled: false, getEnabled: true))
         #expect(ListenerCommand.get.name == "C-GET" && ListenerCommand.store.name == "C-STORE")
+    }
+
+    /// Whether each command that reads the database is answered to `peer`, all alike; nil when they differ.
+    private func answersQueries(_ peer: String?, _ scope: ListenerQueryScope, nodes: [String] = [], thisMac: [String] = [],
+                                resolve: (String) -> [String] = { _ in [] }) -> Bool? {
+        let answers = Set([ListenerCommand.find, .move, .get].map { command in
+            ListenerAcceptance.answers(command, peerAddress: peer, scope: scope, isThisMac: thisMac.contains,
+                                       isOnLocalNetwork: { $0.hasPrefix("192.168.") }, nodeAddresses: { nodes }, resolve: resolve)
+        })
+        return answers.count == 1 ? answers.first : nil
+    }
+
+    @Test func queriesAreAnsweredToTheNodesOfLocations() {
+        let nodes = ["192.0.2.10", "2001:db8::10", "pacs.example"]
+        let resolved = ["pacs.example": ["192.0.2.30", "2001:db8::30"]]
+        // By address, however either side writes it, and by host name.
+        for peer in ["192.0.2.10", "::ffff:192.0.2.10", "2001:db8:0::10", "192.0.2.30", "2001:db8::30"] {
+            #expect(answersQueries(peer, .registeredNodes, nodes: nodes, resolve: { resolved[$0] ?? [] }) == true, "\(peer)")
+        }
+        // Any other computer, of the local network too, and no node at all. A node only announced through
+        // Bonjour is one of these: it is not among the nodes the rule is given.
+        for peer in ["192.0.2.11", "192.168.1.20", "2001:db8::11", "fe80::1%en0"] {
+            #expect(answersQueries(peer, .registeredNodes, nodes: nodes, resolve: { resolved[$0] ?? [] }) == false, "\(peer)")
+            #expect(answersQueries(peer, .registeredNodes) == false, "\(peer)")
+        }
+    }
+
+    @Test func aPeerWithoutANumericAddressIsNotAnswered() {
+        // A name would be the peer's own word: it is neither compared nor resolved.
+        for peer in [nil, "", "unknown address", "pacs.example"] {
+            let asked = answersQueries(peer, .registeredNodes, nodes: ["pacs.example", ""], thisMac: ["pacs.example"]) { _ in ["192.0.2.30"] }
+            #expect(asked == false)
+            #expect(answersQueries(peer, .localNetwork) == false)
+            #expect(answersQueries(peer, .anyAddress) == true)
+        }
+    }
+
+    @Test func aNameIsResolvedOnlyWhenNoAddressIsThePeers() {
+        let nodes = ["pacs.example", "192.0.2.10"]
+        #expect(answersQueries("192.0.2.10", .registeredNodes, nodes: nodes) { name in
+            Issue.record("\(name) was resolved for a node listed by its address")
+            return []
+        } == true)
+    }
+
+    @Test func thisMacIsAnsweredWhateverTheScope() {
+        for scope in ListenerQueryScope.allCases {
+            #expect(answersQueries("198.51.100.7", scope, thisMac: ["198.51.100.7"]) == true)
+        }
+    }
+
+    @Test func aWiderScopeAnswersWithoutTheNodes() {
+        #expect(answersQueries("192.168.1.20", .localNetwork) == true)
+        #expect(answersQueries("198.51.100.7", .localNetwork, nodes: ["198.51.100.7"]) == false)
+        #expect(answersQueries("198.51.100.7", .anyAddress) == true)
+    }
+
+    @Test func whatIsSentHereIsTakenFromAnyAddress() {
+        for scope in ListenerQueryScope.allCases {
+            for command in [ListenerCommand.echo, .store] {
+                for peer in ["198.51.100.7", nil] {
+                    #expect(ListenerAcceptance.answers(command, peerAddress: peer, scope: scope, isThisMac: { _ in false },
+                                                       isOnLocalNetwork: { _ in false }, nodeAddresses: { [] }))
+                }
+            }
+        }
+    }
+
+    @Test func thisMacIsToldByTheAddressesOfItsInterfaces() {
+        let interfaces = ["127.0.0.1", "::1", "fe80::1%lo0", "192.168.1.20", "fe80::aa%en0", "2001:db8::20"]
+        for peer in ["127.0.0.1", "127.1.2.3", "::1", "::ffff:127.0.0.1", "192.168.1.20", "::ffff:192.168.1.20",
+                     "2001:db8:0::20", "fe80::aa%en0", "fe80::1%lo0"] {
+            #expect(HostAddresses.isThisMac(peer, interfaces: { interfaces }), "\(peer)")
+        }
+        // A link-local address of this Mac on another interface is another computer's: any may take fe80::1.
+        for peer in ["192.168.1.21", "fe80::1%en0", "fe80::1", "fe80::aa%en1", "2001:db8::21", "::", "localhost", ""] {
+            #expect(!HostAddresses.isThisMac(peer, interfaces: { interfaces }), "\(peer)")
+        }
+        // The interfaces of the Mac that runs this: the loopback ones are there, the link-local one with its zone.
+        let current = HostAddresses.interfaceAddresses()
+        #expect(current.contains("127.0.0.1") && current.contains("::1"))
+        #expect(current.allSatisfy { HostAddresses.numeric($0) != nil && ($0.hasPrefix("fe80:") ? $0.contains("%") : true) })
+        #expect(current.allSatisfy { HostAddresses.isThisMac($0) })
     }
 
     @Test func onlyAFailureTheUserCanActOnOpensANotice() {
@@ -137,6 +221,18 @@ struct ListenerRulesTests {
         #expect(choice(nil) == first)
         #expect(choice("") == first)
         #expect(first.isAmbiguous)
+    }
+
+    @Test func theLogSaysWhichMoveDestinationNoNodeHas() {
+        let line = MoveDestinationRule.unknownLogLine(title: "NOWHERE", peerAddress: "192.0.2.3")
+        #expect(line.contains("C-MOVE from 192.0.2.3 refused") && line.contains("\"NOWHERE\""), "\(line)")
+        for peer in [nil, ""] {
+            #expect(MoveDestinationRule.unknownLogLine(title: "X", peerAddress: peer).contains("from an unknown address refused"))
+        }
+        // The title is what the peer wrote: it adds no line to the log and does not fill it.
+        let hostile = MoveDestinationRule.unknownLogLine(title: "A\nB\r" + String(repeating: "C", count: 500), peerAddress: nil)
+        #expect(!hostile.contains("\n") && !hostile.contains("\r"))
+        #expect(hostile.contains("\"AB" + String(repeating: "C", count: 62) + "\""))
     }
 
     @Test func anAddressIsComparedByItsNumbers() {

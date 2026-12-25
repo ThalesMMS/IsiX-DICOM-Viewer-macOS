@@ -40,15 +40,9 @@ The Horos Project was based originally upon the OsiriX Project which at the time
 import Cocoa
 import IsiXImaging
 
-// The file-level statics of the former CPRMPRDCMView.m. arePlanesParallel() is
-// HorosMPRArePlanesParallel(), the same function.
-
-// Whether a CPR view fills the window, and the split positions it restores,
-// shared by the four CPR views, are the C globals frameZoomed and
-// splitPosition (CPRMPRDCMView.h): the former plugin SDK published them.
+// The file-level statics of the former CPRMPRDCMView.m.
 
 private let deg2rad: Float = Float(Double.pi / 180.0)
-private let VIEW_COLOR_LABEL_SIZE: Float = 25
 private let BS: Double = 10.0
 private let PRECISION: Double = 0.0001
 private let CPRMPRDCMViewCurveMouseTrackingDistance: CGFloat = 20.0
@@ -96,15 +90,6 @@ private func roiPushMatrix() { ROICanvas.current?.pushMatrix() }
 private func roiPopMatrix() { ROICanvas.current?.popMatrix() }
 private func roiMultMatrixd(_ m: UnsafePointer<Double>) { ROICanvas.current?.mult(m) }
 
-/// A float converted to int as the arm64 code of the former C did (fcvtzs):
-/// toward zero, saturated, NaN to 0; a Swift conversion traps instead.
-private func cInt32(_ x: Double) -> Int32 {
-    if x.isNaN { return 0 }
-    if x >= 2147483647.0 { return Int32.max }
-    if x <= -2147483648.0 { return Int32.min }
-    return Int32(x)
-}
-
 /// float[2][3]: the two ends of a cross reference line, as three coordinates.
 private typealias CrossLines = ((Float, Float, Float), (Float, Float, Float))
 
@@ -119,7 +104,7 @@ private typealias CrossLines = ((Float, Float, Float), (Float, Float, Float))
 /// stored properties. The messages to the
 /// VRView go through HorosMPRVRViewMessages, which VRView adopts in VRView+CAPI.m.
 @objc(CPRMPRDCMView)
-public final class CPRMPRDCMView: DCMView {
+public class CPRMPRDCMView: DCMView, PlaneColourSquareView {
     // MARK: - The former instance variables
     /// delegate: weak, the CPRController, gone when the window closes.
     private weak var _delegate: CPRViewDelegate?
@@ -134,7 +119,7 @@ public final class CPRMPRDCMView: DCMView {
     /// camera, retained.
     private var _camera: Camera? = nil
     /// windowController: weak, the CPRController of the view's window, gone when it closes.
-    private weak var windowControllerIvar: CPRController?
+    private(set) weak var windowControllerIvar: CPRController?
     /// The controller's draw lifecycle, retained: it goes on refusing draws once the closing view lets go of the controller.
     private var renderLifecycle: CPRRenderLifecycle?
     /// curvedPath, a retained copy.
@@ -143,6 +128,9 @@ public final class CPRMPRDCMView: DCMView {
     private var _displayInfo: CPRDisplayInfo? = nil
     private var editingCurvedPathCount: Int = 0
     private var draggedToken: CPRCurvedPathControlToken = 0
+    /// Whether the press on a node has an edit of the path open, which its
+    /// release closes: Delete and Return let go of the node before that.
+    private var pressEditsPath = false
     private var _angleMPR: Float = 0
     private var _CPRType: Int = 0
     /// _ROIManager: made once, released with the view.
@@ -157,10 +145,9 @@ public final class CPRMPRDCMView: DCMView {
     private var previousResolution: Float = 0
     private var previousPixelSpacing: Float = 0
     private var previousOrientation = [Float](repeating: 0, count: 9)
-    private var previousOrigin = [Float](repeating: 0, count: 3)
 
-    private var _rotateLines = false
-    private var _moveCenter = false
+    private(set) var _rotateLines = false
+    private(set) var _moveCenter = false
     private var moveCenterOffset = NSPoint.zero // From the pointer to the cross's centre, as the press on the centre found them.
     private var _displayCrossLines = false
     private var lastRenderingWasMoveCenter = false
@@ -170,6 +157,8 @@ public final class CPRMPRDCMView: DCMView {
     private var dontReenterCrossReferenceLines = false
 
     private var dontCheckRoiChange = false
+    /// The points of the series as the press found them: those dragged move in the series when it ends.
+    private var pressedPoints: [MPRSourcePoint.Pressed] = []
     /// The ROIs off the screen, each with the plane it was drawn on: they come back with it.
     let planeROIs = ReconstructionPlaneROIs()
     /// The volume and the 4D time the plane cuts, which those ROIs belong to.
@@ -184,6 +173,9 @@ public final class CPRMPRDCMView: DCMView {
     private var backingScaleFactor: CGFloat {
         return self.window?.backingScaleFactor ?? 0
     }
+
+    /// Whether a double click filled the window with one of its views.
+    private var paneZoomed: Bool { windowControllerIvar?.paneZoom.isZoomed ?? false }
 
     // MARK: - Properties
 
@@ -304,7 +296,7 @@ public final class CPRMPRDCMView: DCMView {
             if _vrView?.renderingMode == 1 || _vrView?.renderingMode == 3 || _vrView?.renderingMode == 2 { return true } // MIP
             else { return false } // VR
 
-        case .tNext, .tMesure, .tROI, .tOval, .tOPolygon, .tCPolygon, .tAngle, .tArrow, .tText, .tPencil, .tPlain,
+        case .tNext, .tMesure, .tROI, .tOval, .tOPolygon, .tCPolygon, .tAngle, .tDynAngle, .tArrow, .tText, .tPencil, .tPlain,
              .t2DPoint, .tRepulsor, .tLayerROI, .tROISelector, .tCurvedROI:
             return true
 
@@ -333,7 +325,6 @@ public final class CPRMPRDCMView: DCMView {
 
         self.horos_currentTool = .t3DRotate
 
-        frameZoomed = false
         _displayCrossLines = true
 
         windowControllerIvar = self.windowController() as? CPRController
@@ -352,7 +343,7 @@ public final class CPRMPRDCMView: DCMView {
 
     /// Sent by the CPRController as its window closes, before it lets itself and
     /// the hidden VRView go: the window can still have the view drawn after that.
-    func detachFromWindowController() {
+    final func detachFromWindowController() {
         planeROIs.removeAll()
         windowControllerIvar = nil
         _delegate = nil
@@ -422,6 +413,7 @@ public final class CPRMPRDCMView: DCMView {
     /// scale, or it keeps its pixels and changes size in the pane.
     public override dynamic func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
+        drawingFrameRect = convertToBacking(frame)
 
         guard _vrView != nil, _camera != nil, self.window != nil else { return }
 
@@ -502,7 +494,6 @@ public final class CPRMPRDCMView: DCMView {
         var h = 0, w = 0
         var previousWW: Float = 0, previousWL: Float = 0
         var isRGB: ObjCBool = false
-        var previousOriginInPlane = false
 
         self.getWLWW(&previousWL, &previousWW)
 
@@ -562,7 +553,7 @@ public final class CPRMPRDCMView: DCMView {
 
             if self.frame.size.width > 0 && self.frame.size.height > 0 {
                 let clippingRangeMode = windowControllerIvar?.clippingRangeMode ?? 0
-                if (windowControllerIvar?.maxMovieIndex ?? 0) > 1 && (clippingRangeMode == 1 || clippingRangeMode == 3 || clippingRangeMode == 2) { // To avoid the wrong pixel value bug...
+                if (windowControllerIvar?.maxMovieIndex ?? 0) > 0 && (clippingRangeMode == 1 || clippingRangeMode == 3 || clippingRangeMode == 2) { // To avoid the wrong pixel value bug...
                     _vrView?.prepareFullDepthCapture()
                 }
 
@@ -573,7 +564,9 @@ public final class CPRMPRDCMView: DCMView {
                     lastRenderingWasMoveCenter = false
                 }
 
-                if isLoading == false {
+                // The first plane can be requested before this hidden renderer
+                // has a viewport. A later layout pass can reuse its picture.
+                if isLoading == false || _vrView?.hasFullDepthPicture() != true {
                     _vrView?.render()
                 }
             }
@@ -596,36 +589,23 @@ public final class CPRMPRDCMView: DCMView {
             var orientation = [Float](repeating: 0, count: 9)
             _vrView?.getOrientation(&orientation)
 
-            var location: [Float] = [previousOrigin[0], previousOrigin[1], previousOrigin[2]]
-            var orig: [Float] = [currentCamera?.position?.x ?? 0, currentCamera?.position?.y ?? 0, currentCamera?.position?.z ?? 0]
-            var locationTemp = [Float](repeating: 0, count: 3)
-            let distance = orientation.withUnsafeMutableBufferPointer { o in
-                DCMView.pbase_Plane(&location, &orig, o.baseAddress! + 6, &locationTemp)
-            }
-            if Double(distance) < (_pix?.sliceThickness ?? 0) / 2.0 {
-                previousOriginInPlane = true
-            } else {
-                previousOriginInPlane = false
-            }
-
             self.saveCamera()
 
             if let image = imagePtr {
-                var cameraMoved = true
-
-                if (self.curRoiList?.count ?? 0) > 0 {
-                    let parallel = orientation.withUnsafeMutableBufferPointer { o in
-                        previousOrientation.withUnsafeMutableBufferPointer { p in
-                            HorosMPRArePlanesParallel(o.baseAddress! + 6, p.baseAddress! + 6)
-                        }
-                    }
-                    cameraMoved = previousOriginInPlane == false || parallel == false
-
-                    if cameraMoved == true {
-                        // The ROIs leave the screen with their plane, kept to come back with it; the mirrored points stay.
-                        planeROIs.keep(from: self, pix: _pix, cosines: previousOrientation, volume: planeVolume)
-                    }
+                let resolution = Float((_vrView?.getResolution() ?? 0) * Double(_vrView?.imageSampleDistance() ?? 0))
+                if !_moveCenter && !(0.00001...1000).contains(resolution) {
+                    free(image)
+                    _camera?.forceUpdate = true
+                    return
                 }
+                var porigin = [Float](repeating: 0, count: 3)
+                _vrView?.getOrigin(&porigin, windowCentered: true, sliceMiddle: true)
+                let sliceThickness = _vrView?.getClippingRangeThicknessInMm() ?? 0
+
+                // The ROIs drawn on a plane the new one does not show leave the screen, kept to come back with it; the mirrored points stay.
+                let previousPlane = ReconstructionPlaneROIs.plane(cosines: previousOrientation, pix: _pix)
+                let plane = PlaneInPatient(cosines: orientation.map(Double.init), imageOrigin: porigin.map(Double.init), slabThickness: sliceThickness)
+                planeROIs.keep(from: self, movedFrom: previousPlane, to: plane, volume: planeVolume)
 
                 if (_pix?.pwidth ?? 0) == w && (_pix?.pheight ?? 0) == h && isRGB.boolValue == (_pix?.isRGB ?? false) {
                     if image != _pix?.fImage {
@@ -645,13 +625,9 @@ public final class CPRMPRDCMView: DCMView {
 
                     self.curRoiList?.addObjects(from: (savedROIs as? [Any]) ?? [])
                 }
-                var porigin = [Float](repeating: 0, count: 3)
-                _vrView?.getOrigin(&porigin, windowCentered: true, sliceMiddle: true)
                 _pix?.setOrigin(&porigin)
 
-                var resolution: Float = 0
                 if !_moveCenter {
-                    resolution = Float((_vrView?.getResolution() ?? 0) * Double(_vrView?.imageSampleDistance() ?? 0))
                     _pix?.pixelSpacingX = Double(resolution)
                     _pix?.pixelSpacingY = Double(resolution)
                 }
@@ -659,42 +635,23 @@ public final class CPRMPRDCMView: DCMView {
                 self.willChangeValue(forKey: "plane")
                 _pix?.setOrientation(&orientation)
                 self.didChangeValue(forKey: "plane")
-                _pix?.sliceThickness = _vrView?.getClippingRangeThicknessInMm() ?? 0
+                _pix?.sliceThickness = sliceThickness
 
                 self.setWLWW(previousWL, previousWW)
 
                 if !_moveCenter {
                     self.scaleValue = _vrView?.imageSampleDistance() ?? 0
 
-                    var rotationPlane: Float = 0
-                    if cameraMoved == false && (self.curRoiList?.count ?? 0) > 0 {
-                        if previousOrientation[0] != 0 || previousOrientation[1] != 0 || previousOrientation[2] != 0 {
-                            rotationPlane = Float(-CPRController.angleBetweenVector(&orientation, andPlane: &previousOrientation))
-                        }
-                        if abs(Double(rotationPlane)) < 0.01 {
-                            rotationPlane = 0
-                        }
-                    }
+                    // Those that stay go with the image, moved, scaled or turned.
+                    planeROIs.follow(in: self, pix: _pix, from: previousPlane, to: plane)
 
-                    let rotationCenter = NSMakePoint(CGFloat(Double(_pix?.pwidth ?? 0) / 2.0), CGFloat(Double(_pix?.pheight ?? 0) / 2.0))
-
-                    for case let r as ROI in self.curRoiList ?? NSMutableArray() {
-                        if rotationPlane != 0 {
-                            r.setOriginAndSpacing(resolution, resolution, r.imageOrigin, false)
-
-                            r.rotate(rotationPlane, rotationCenter)
-                            r.imageOrigin = DCMPix.originCorrected(accordingToOrientation: _pix)
-                            r.pixelSpacingX = _pix?.pixelSpacingX ?? 0
-                            r.pixelSpacingY = _pix?.pixelSpacingY ?? 0
-                        } else {
-                            r.setOriginAndSpacing(resolution, resolution, DCMPix.originCorrected(accordingToOrientation: _pix), false, false)
+                    if ROITemporalStatistics.mustRefreshCachedValuesAfterReconstructedBufferChange() {
+                        for case let r as ROI in self.curRoiList ?? NSMutableArray() {
+                            r.recompute()
                         }
                     }
 
                     _pix?.orientation(&previousOrientation)
-                    previousOrigin[0] = currentCamera?.position?.x ?? 0
-                    previousOrigin[1] = currentCamera?.position?.y ?? 0
-                    previousOrigin[2] = currentCamera?.position?.z ?? 0
 
                     // The ROIs kept for this plane come back to it, whether it was scrolled to or turned to.
                     planeROIs.restore(to: self, pix: _pix, cosines: previousOrientation, volume: planeVolume)
@@ -723,38 +680,15 @@ public final class CPRMPRDCMView: DCMView {
                     blendedImagePtr = _vrView?.image(inFullDepthWidth: &w, height: &h, isRGB: &isRGB, blendingView: true)
                 }
 
-                if (bPix?.pwidth ?? 0) == w && (bPix?.pheight ?? 0) == h && isRGB.boolValue == (bPix?.isRGB ?? false) {
-                    if blendedImagePtr != bPix?.fImage {
-                        memcpy(bPix?.fImage, blendedImagePtr, w * h * MemoryLayout<Float>.size)
-                        free(blendedImagePtr)
-                    }
-                } else {
-                    bPix?.isRGB = isRGB.boolValue
-                    bPix?.fImage = blendedImagePtr
-                    bPix?.pwidth = w
-                    bPix?.pheight = h
-
-                    blendingView.setIndex(0)
-                }
-                var porigin = [Float](repeating: 0, count: 3)
-                _vrView?.getOrigin(&porigin, windowCentered: true, sliceMiddle: true, blendedView: true)
-                bPix?.setOrigin(&porigin)
-
-                if !_moveCenter {
-                    let resolution = Float((_vrView?.getResolution() ?? 0) * Double(_vrView?.blendingImageSampleDistance() ?? 0))
-                    bPix?.pixelSpacingX = Double(resolution)
-                    bPix?.pixelSpacingY = Double(resolution)
-                }
-
-                var orientation = [Float](repeating: 0, count: 9)
-                _vrView?.getOrientation(&orientation)
-                bPix?.setOrientation(&orientation)
-                bPix?.sliceThickness = _vrView?.getClippingRangeThicknessInMm() ?? 0
-
-                blendingView.setWLWW(previousWL, previousWW)
-
-                if !_moveCenter {
-                    blendingView.scaleValue = _vrView?.blendingImageSampleDistance() ?? 0
+                // Leave the base visible. A failed overlay belongs to the
+                // previous plane and must stay hidden until its replacement.
+                if !MPRBlendedPlane.install(blendedImagePtr, width: w, height: h, isRGB: isRGB.boolValue,
+                                            movingCentre: _moveCenter, in: blendingView, renderer: _vrView,
+                                            level: previousWL, windowWidth: previousWW) {
+                    horos_syncOnLocationImpossible = true
+                    _camera?.forceUpdate = true
+                } else if !_moveCenter {
+                    horos_syncOnLocationImpossible = false
                 }
             }
         }
@@ -789,6 +723,10 @@ public final class CPRMPRDCMView: DCMView {
     }
 
     public override dynamic func reshape() {
+        // A click can arrive before the next draw. Its patient coordinates
+        // and the plane observers must use the new backing size immediately.
+        drawingFrameRect = convertToBacking(frame)
+
         // To display or hide the resulting plane on the CPR view
         self.willChangeValue(forKey: "plane")
         self.didChangeValue(forKey: "plane")
@@ -883,7 +821,7 @@ public final class CPRMPRDCMView: DCMView {
         roiEnable(GL_LINE_SMOOTH)
         roiPointSize(Float(12 * backingScaleFactor))
 
-        if _displayCrossLines && frameZoomed.boolValue == false {
+        if _displayCrossLines && paneZoomed == false {
             // All pix have the same thickness
             let thickness = Float(_pix?.sliceThickness ?? 0)
 
@@ -931,7 +869,7 @@ public final class CPRMPRDCMView: DCMView {
         self.colorForView(viewID)
 
         // Red Square
-        if self.window?.firstResponder === self && self.stringID == nil && frameZoomed.boolValue == false {
+        if self.window?.firstResponder === self && self.stringID == nil && paneZoomed == false {
             roiLineWidth(Float(8.0 * backingScaleFactor))
             roiBegin(GL_LINE_LOOP)
             roiVertex2f(-widthhalf, -heighthalf)
@@ -943,15 +881,15 @@ public final class CPRMPRDCMView: DCMView {
 
         roiLineWidth(Float(2.0 * backingScaleFactor))
         roiBegin(GL_POLYGON)
-        roiVertex2f(widthhalf - VIEW_COLOR_LABEL_SIZE, -heighthalf + VIEW_COLOR_LABEL_SIZE)
-        roiVertex2f(widthhalf - VIEW_COLOR_LABEL_SIZE, -heighthalf)
+        roiVertex2f(widthhalf - Self.colourSquareSide, -heighthalf + Self.colourSquareSide)
+        roiVertex2f(widthhalf - Self.colourSquareSide, -heighthalf)
         roiVertex2f(widthhalf, -heighthalf)
-        roiVertex2f(widthhalf, -heighthalf + VIEW_COLOR_LABEL_SIZE)
+        roiVertex2f(widthhalf, -heighthalf + Self.colourSquareSide)
         roiEnd()
         roiLineWidth(Float(1.0 * backingScaleFactor))
 
         let controller = windowControllerIvar
-        if _displayCrossLines && frameZoomed.boolValue == false && (controller?.displayMousePosition ?? false)
+        if _displayCrossLines && paneZoomed == false && (controller?.displayMousePosition ?? false)
             && !(controller?.mprView1?.rotateLines ?? false) && !(controller?.mprView2?.rotateLines ?? false) && !(controller?.mprView3?.rotateLines ?? false)
             && !(controller?.mprView1?.moveCenter ?? false) && !(controller?.mprView2?.moveCenter ?? false) && !(controller?.mprView3?.moveCenter ?? false) {
             // Mouse Position
@@ -1136,9 +1074,8 @@ public final class CPRMPRDCMView: DCMView {
     }
 
     public override dynamic func keyDown(with theEvent: NSEvent) {
-        if ((theEvent.characters as NSString?)?.length ?? 0) == 0 { return }
-
-        var c = Int((theEvent.characters! as NSString).character(at: 0))
+        // 0 for a dead key: the superclass finds the hot key it may be.
+        var c = Int(theEvent.characters?.utf16.first ?? 0)
 
         let tool = self.getTool(theEvent)
 
@@ -1254,11 +1191,9 @@ public final class CPRMPRDCMView: DCMView {
         } else {
             let scale = self.scaleValue
 
-            super.keyDown(with: theEvent)
+            self.propagatingWindowChange { super.keyDown(with: theEvent) }
 
             self.scaleValue = scale
-
-            windowControllerIvar?.propagateWLWW(self)
         }
     }
 
@@ -1314,7 +1249,7 @@ public final class CPRMPRDCMView: DCMView {
                             DCMView.pbase_Plane(&location, &orig, v.baseAddress! + 6, &locationTemp)
                         }
 
-                        if Double(distance) < (_pix?.sliceThickness ?? 0) {
+                        if MPRSourcePoint.shows(_pix, pointOf: p, at: distance) {
                             var sc = [Float](repeating: 0, count: 3)
 
                             _pix?.convertDICOMCoords(&location, toSliceCoords: &sc, pixelCenter: MPRPlaneRules.originIsFirstPixelCentre)
@@ -1333,6 +1268,7 @@ public final class CPRMPRDCMView: DCMView {
                             new2DPointROI.rect = NSMakeRect(CGFloat(sc[0]), CGFloat(sc[1]), 0, 0)
 
                             new2DPointROI.parent = r
+                            MPRSourcePoint.style(new2DPointROI, as: r)
                             self.roiSet(new2DPointROI)
                             self.curRoiList?.add(new2DPointROI)
 
@@ -1358,9 +1294,7 @@ public final class CPRMPRDCMView: DCMView {
 
     public override dynamic func roiChange(_ note: Notification!) {
         if dontCheckRoiChange == false {
-            let r = note?.object as? ROI
-
-            if r?.curView != nil && r?.curView === windowControllerIvar?.viewer()?.imageView() {
+            if MPRSourcePoint.follows(note?.object as? ROI, in: self, of: windowControllerIvar?.viewer()) {
                 self.detect2DPointInThisSlice()
             }
         }
@@ -1372,15 +1306,16 @@ public final class CPRMPRDCMView: DCMView {
     public dynamic func removeROI(_ note: Notification!) {
         let r = note?.object as? ROI
 
-        if r?.type == .t2DPoint, let parent = r?.parent {
+        // Every MPR window hears of every ROI: the point is of the one whose plane showed it.
+        if r?.type == .t2DPoint, r?.curView === self, let parent = r?.parent {
             windowControllerIvar?.viewer().map { MPRSourcePoint.remove(parent, from: $0, phase: Int(windowControllerIvar?.curMovieIndex ?? 0)) }
             r?.parent = nil
+            // Told before the point left the series, the planes had made it again.
+            for plane in [windowControllerIvar?.mprView1, windowControllerIvar?.mprView2, windowControllerIvar?.mprView3] { plane?.detect2DPointInThisSlice() }
         }
 
         if dontCheckRoiChange == false {
-            if r?.curView != nil && r?.curView === windowControllerIvar?.viewer()?.imageView() {
-                self.detect2DPointInThisSlice()
-            }
+            MPRSourcePoint.removed(r, markedIn: self) { [weak self] in self?.detect2DPointInThisSlice() }
         }
     }
 
@@ -1443,7 +1378,7 @@ public final class CPRMPRDCMView: DCMView {
             return 0
         }
 
-        if _displayCrossLines == false || frameZoomed.boolValue {
+        if _displayCrossLines == false || paneZoomed {
             return 0
         }
 
@@ -1604,9 +1539,12 @@ public final class CPRMPRDCMView: DCMView {
         self.cursor?.set()
     }
 
-    /// The display info edits that start a node drag.
+    /// The edits of the path and of the display info that start a node drag.
     private func beginDraggingNode() {
-        self.sendWillEditCurvedPath()
+        if !pressEditsPath {
+            pressEditsPath = true
+            self.sendWillEditCurvedPath()
+        }
         self.sendWillEditDisplayInfo()
         _displayInfo?.draggedPositionHidden = false
         let draggedPosition = _curvedPath?.relativePosition(forControlToken: draggedToken) ?? 0
@@ -1646,7 +1584,7 @@ public final class CPRMPRDCMView: DCMView {
         var clickCount = 1
 
         if theEvent.type == .leftMouseDown || theEvent.type == .rightMouseDown || theEvent.type == .leftMouseUp || theEvent.type == .rightMouseUp {
-            clickCount = theEvent.clickCount
+            clickCount = ViewROIEditing.clickCount(theEvent.clickCount)
         }
 
         if clickCount == 2 && self.horos_drawingROI == false {
@@ -1669,57 +1607,19 @@ public final class CPRMPRDCMView: DCMView {
                     }
                 }
             } else {
-                let controller = windowControllerIvar
-                if frameZoomed.boolValue == false {
-                    let frame1 = controller?.mprView1?.frame ?? NSZeroRect
-                    let frame3 = controller?.mprView3?.frame ?? NSZeroRect
-                    splitPosition.0 = cInt32(Double(frame1.origin.x + frame1.size.width)) // vert
-                    splitPosition.1 = cInt32(Double(frame1.origin.y + frame1.size.height)) // hori12
-                    splitPosition.2 = cInt32(Double(frame3.origin.y + frame3.size.height)) // horiz2
-
-                    frameZoomed = true
-                    switch viewID {
-                    case 1:
-                        controller?.verticalSplit?.setPosition(controller?.verticalSplit?.maxPossiblePositionOfDivider(at: 0) ?? 0, ofDividerAt: 0)
-                        controller?.horizontalSplit1?.setPosition(controller?.horizontalSplit1?.maxPossiblePositionOfDivider(at: 0) ?? 0, ofDividerAt: 0)
-
-                    case 2:
-                        controller?.verticalSplit?.setPosition(controller?.verticalSplit?.maxPossiblePositionOfDivider(at: 0) ?? 0, ofDividerAt: 0)
-                        controller?.horizontalSplit1?.setPosition(controller?.horizontalSplit1?.minPossiblePositionOfDivider(at: 0) ?? 0, ofDividerAt: 0)
-
-                    case 3:
-                        controller?.verticalSplit?.setPosition(controller?.verticalSplit?.minPossiblePositionOfDivider(at: 0) ?? 0, ofDividerAt: 0)
-                        controller?.horizontalSplit2?.setPosition(controller?.horizontalSplit2?.maxPossiblePositionOfDivider(at: 0) ?? 0, ofDividerAt: 0)
-
-                    default:
-                        break
-                    }
-                } else {
-                    frameZoomed = false
-                    controller?.verticalSplit?.setPosition(CGFloat(splitPosition.0), ofDividerAt: 0)
-                    controller?.horizontalSplit1?.setPosition(CGFloat(splitPosition.1), ofDividerAt: 0)
-                    controller?.horizontalSplit2?.setPosition(CGFloat(splitPosition.2), ofDividerAt: 0)
-
-                    controller?.mprView1?.restoreCamera()
-                    controller?.mprView1?.camera?.forceUpdate = true
-                    controller?.mprView1?.updateViewMPR()
-
-                    controller?.mprView2?.restoreCamera()
-                    controller?.mprView2?.camera?.forceUpdate = true
-                    controller?.mprView2?.updateViewMPR()
-
-                    controller?.mprView3?.restoreCamera()
-                    controller?.mprView3?.camera?.forceUpdate = true
-                    controller?.mprView3?.updateViewMPR()
-
-                    controller?.cprView?.scaleValue = 0.8
-                }
+                windowControllerIvar?.togglePaneZoom(ofPlane: viewID)
 
                 self.restoreCamera()
                 windowControllerIvar?.lowLOD = false
                 self.updateViewMPR()
             }
         } else {
+            // Refreshing the camera can move the slice origin between the
+            // press and the edit, especially just after a split pane resizes.
+            // Keep the pointer and the patient mapping from the same image.
+            let curvePress = self.getTool(theEvent) == .tCurvedROI && _pix != nil
+                ? (location: self.convert(theEvent.locationInWindow, from: nil), transform: self.viewToDicomTransform())
+                : nil
             windowControllerIvar?.planeWheelSettle() // Before this plane takes the cross as the planes hold it.
             self.magicTrick()
 
@@ -1752,7 +1652,7 @@ public final class CPRMPRDCMView: DCMView {
 
                 _vrView?.keep3DRotateCentered = true
                 if tool == .tCamera3D {
-                    if _displayCrossLines == false || frameZoomed.boolValue == true {
+                    if _displayCrossLines == false || paneZoomed {
                         _vrView?.keep3DRotateCentered = false
                     } else {
                         if theEvent.modifierFlags.contains(.option) {
@@ -1767,17 +1667,7 @@ public final class CPRMPRDCMView: DCMView {
                     if tool != .tCurvedROI {
                         self.propagatingWindowChange { super.mouseDown(with: theEvent) }
 
-                        for case let r as ROI in self.curRoiList ?? NSMutableArray() {
-                            var mode: Int32
-
-                            if r.type == .t2DPoint, let parent = r.parent {
-                                mode = Int32(truncatingIfNeeded: r.roImode)
-                                if mode == ROI_selected || mode == ROI_selectedModify || mode == ROI_drawing {
-                                    windowControllerIvar?.viewer().map { MPRSourcePoint.remove(parent, from: $0, phase: Int(windowControllerIvar?.curMovieIndex ?? 0)) }
-                                    r.parent = nil
-                                }
-                            }
-                        }
+                        pressedPoints = MPRSourcePoint.pressed(in: self)
                     } else { // tool == tCurvedROI
                         super.mouseDown(with: theEvent)
                         self.deleteMouseDownTimer()
@@ -1789,7 +1679,8 @@ public final class CPRMPRDCMView: DCMView {
                         }
 
                         if windowControllerIvar?.curvedPathCreationMode ?? false {
-                            let transform = self.viewToDicomTransform()
+                            let mouseLocation = curvePress?.location ?? mouseLocation
+                            let transform = curvePress?.transform ?? self.viewToDicomTransform()
                             draggedToken = _curvedPath?.controlTokenNear(mouseLocation, transform: transform) ?? 0
 
                             if (_curvedPath?.nodes.count ?? 0) <= 1 {
@@ -1799,7 +1690,7 @@ public final class CPRMPRDCMView: DCMView {
                             if CPRCurvedPath.controlTokenIsNode(draggedToken) {
                                 self.beginDraggingNode()
                             } else {
-                                var viewToDicomTransform = self.viewToDicomTransform()
+                                var viewToDicomTransform = transform
                                 let newCrossCenter = N3VectorApplyTransform(N3VectorMakeFromNSPoint(mouseLocation), viewToDicomTransform)
 
                                 self.sendWillEditCurvedPath()
@@ -1918,6 +1809,8 @@ public final class CPRMPRDCMView: DCMView {
                     windowControllerIvar?.updateViewsAccordingToFrame(self)
                 }
 
+                MPRSourcePoint.released(pressedPoints, in: self, picture: _pix, viewer: windowControllerIvar?.viewer(), phase: Int(windowControllerIvar?.curMovieIndex ?? 0))
+                pressedPoints = []
                 for case let r as ROI in self.curRoiList ?? NSMutableArray() {
                     if r.type == .t2DPoint && r.parent == nil {
                         var location = [Float](repeating: 0, count: 3)
@@ -1956,6 +1849,9 @@ public final class CPRMPRDCMView: DCMView {
             }
 
             draggedToken = controlTokenNone
+        }
+        if pressEditsPath {
+            pressEditsPath = false
             self.sendDidEditCurvedPath()
         }
 
@@ -2734,7 +2630,7 @@ public final class CPRMPRDCMView: DCMView {
 extension DCMView {
     /// converts coordinates in the NSView's space to coordinates on a DCMPix object in "Slice Coordinates"
     /// (the former DCMView (CPRAdditions) category of CPRMPRDCMView.m)
-    @objc(viewToPixTransform) public func viewToPixTransform() -> N3AffineTransform {
+    @objc(viewToPixTransform) public dynamic func viewToPixTransform() -> N3AffineTransform {
         // since there is no way to get matrix values directly for this transformation, we will figure out how the basis vectors
         // get transformed (through the view's conversions, ViewTransform's), and contruct the matrix from these values
         let basis = ViewTransform.basisTransform(origin: self.convert(fromNSView2GL: NSMakePoint(0, 0)),

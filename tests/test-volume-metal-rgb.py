@@ -188,7 +188,7 @@ module = read('Modules/IsiXVolumeRendering/Sources/VolumeColourTable.swift')
 renderer = read('Horos/Sources/VolumeMetalRenderer.swift')
 snapshot = bridge[bridge.index('@objc func horosVolumeSnapshot() -> NSDictionary {'):]
 snapshot = snapshot[:snapshot.index('\n    }\n')]
-tables = bridge[bridge.index('private static func colourTables('):bridge.index('private static func cuttingPlanes(')]
+tables = bridge[bridge.index('private static func colourTables('):bridge.index('static func cuttingPlanes(')]
 if 'RGB volumes keep the original renderer.' in snapshot:
     failures.append('the snapshot still refuses an RGB volume')
 if 'try scene.componentColourTable(component, from: 0, to: 255, count: 256)' not in tables or \

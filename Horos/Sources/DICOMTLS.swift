@@ -39,11 +39,12 @@
 
 import CoreGraphics
 import Foundation
+import IsiXDICOMNetwork
 import IsiXKeychain
 
 /// The files of secure DICOM connections: the TLS identities of the Keychain
 /// exported for DCMTK, the random seed, and the folder they are written to.
-/// The cipher suites DCMTK knows come from the DCMTK adapter.
+/// The cipher suites a connection can use come from the DCMTK adapter.
 ///
 /// The files are in a folder of the user's own temporary folder (made with
 /// mode 0700 on first use). They were in /tmp under fixed names, where another
@@ -53,17 +54,31 @@ public final class DICOMTLS: NSObject {
 
     // MARK: Cipher suites
 
-    /// The TLS cipher suites DCMTK knows, by name.
+    /// The TLS cipher suites a connection can use, by name: those DCMTK knows
+    /// that the OpenSSL library of the app has.
     @objc public static func availableCipherSuites() -> [String] {
         IsiXDCMTKAssociation.availableCipherSuites
     }
 
-    /// Each suite DCMTK knows, as Locations and the listener's preferences
+    /// Each suite a connection can use, as Locations and the listener's preferences
     /// keep them: {Cipher, Supported = NO}.
     @objc public static func defaultCipherSuites() -> [NSMutableDictionary] {
         availableCipherSuites().map { suite in
             NSMutableDictionary(dictionary: ["Supported": NSNumber(value: false), "Cipher": suite])
         }
+    }
+
+    /// The rows of the sheet that chooses the suites, from the choice `saved`
+    /// before: every suite a connection can use, marked as it was. One suite
+    /// the library lacks has the whole configuration refused, so a choice made
+    /// where it had it loses that suite here, where the user sees what is left.
+    static func cipherSuiteRows(saved: Any?) -> [NSMutableDictionary] {
+        let marked = Set(TLSNodeSettings.markedCipherSuites(in: saved))
+        let rows = defaultCipherSuites()
+        for row in rows {
+            row["Supported"] = NSNumber(value: marked.contains(row["Cipher"] as? String ?? ""))
+        }
+        return rows
     }
 
     // MARK: Files

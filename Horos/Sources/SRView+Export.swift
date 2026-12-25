@@ -39,6 +39,8 @@
 
 import Cocoa
 import UniformTypeIdentifiers
+import IsiXDatabase
+import IsiXDICOMFile
 import IsiXPreferences
 
 /// The pasteboard type under which the modifier flags of a drag are looked
@@ -132,11 +134,35 @@ extension SRView: NSDraggingSource, NSPasteboardItemDataProvider {
 
     // MARK: 3D file formats
 
+    /// The surfaces of an STL file: those of the series, and the volumes of ROIs
+    /// the ROI Manager shows with them, which the picks (`surfaces`) leave out.
+    /// The outlines, the 3D points and the cube are no part of the anatomy.
+    var surfacesForExport: [IsiXVTKActor] {
+        let volumes = (controller?.roiVolumes() ?? []).compactMap { $0 as? ROIVolume }
+        // Asking a volume that was never shown for its object would build it.
+        let shown = volumes.filter { $0.visible() && $0.isRoiVolumeActorComputed() }.compactMap { $0.surfaceActor }
+        return surfaces + shown.filter { scene.contains($0) }
+    }
+
+    /// STL holds surfaces alone: with none shown there is no file to write.
+    private var noSurfaceToExport: String {
+        NSLocalizedString("No surface is shown, so there is nothing to export in STL. Turn on a surface in the settings, or show a structure in the 3D ROI Manager.", comment: "Alert of Export as STL in the surface rendering window, when no surface and no volume of ROIs is shown")
+    }
+
+    private func tellExportFailure(_ message: String) {
+        HorosAlertPanel.runCritical(title: NSLocalizedString("Error", comment: ""), message: message,
+                                    defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+    }
+
     /// The scene in a 3D file: RenderMan (1), VRML (2), Inventor (3), OBJ (4),
     /// or the surfaces in STL (5), without the orientation cube.
     @IBAction @objc(export3DFileFormat:)
     func export3DFileFormat(_ sender: Any?) {
         let tag = (sender as AnyObject?)?.tag ?? 0
+        if tag == 5 && surfacesForExport.isEmpty {
+            tellExportFailure(noSurfaceToExport)
+            return
+        }
         let panel = NSSavePanel()
         panel.canSelectHiddenExtension = true
         switch tag {
@@ -150,7 +176,7 @@ extension SRView: NSDraggingSource, NSPasteboardItemDataProvider {
         panel.nameFieldStringValue = "3DFile"
 
         panel.begin { [weak self] result in
-            guard let self, result == .OK, let path = panel.url?.path else { return }
+            guard let self, result == .OK, let url = panel.url else { return }
             var orientationSwitch = false
             if self.horosOrientationCubeShown {
                 orientationSwitch = true
@@ -159,21 +185,29 @@ extension SRView: NSDraggingSource, NSPasteboardItemDataProvider {
             let splashExport = WaitRendering(NSLocalizedString("Exporting...", comment: ""))
             splashExport?.showWindow(self)
 
+            var failure: String?
             do {
-                switch tag {
-                case 1: try self.scene.export(.RIB, to: path)
-                case 2: try self.scene.export(.VRML, to: path)
-                case 3: try self.scene.export(.inventor, to: path)
-                case 4: try self.scene.export(.OBJ, to: path)
-                case 5: try IsiXVTKScene.writeSTL(of: self.surfaces, to: path)
-                default: break
+                try SceneFileExport.write(to: url) { draft in
+                    switch tag {
+                    case 1: try self.scene.export(.RIB, to: draft.path)
+                    case 2: try self.scene.export(.VRML, to: draft.path)
+                    case 3: try self.scene.export(.inventor, to: draft.path)
+                    case 4: try self.scene.export(.OBJ, to: draft.path)
+                    default: try IsiXVTKScene.writeSTL(of: self.surfacesForExport, to: draft.path)
+                    }
                 }
+            } catch IsiXVTKError.unavailable where tag == 5 {
+                // The window stays in use behind the panel: the last surface went since.
+                failure = self.noSurfaceToExport
             } catch {
                 NSLog("---- SRView: the 3D export failed: %@", String(describing: error))
+                failure = String(format: NSLocalizedString("The 3D file could not be written: %@", comment: "Alert when the scene of the surface rendering window cannot be exported to a 3D file; the reason of the failure"),
+                                 error.localizedDescription)
             }
 
             splashExport?.close()
             if orientationSwitch { self.switchOrientationWidget(self) }
+            if let failure { onMainRunLoop { self.tellExportFailure(failure) } }
         }
     }
 
@@ -205,15 +239,17 @@ extension SRView: NSDraggingSource, NSPasteboardItemDataProvider {
         rotationOrientation = dcmorientation?.selectedCell()?.tag == 1 ? 1 : 0
         guard tag != 0 else { return }
 
-        var produced: [String] = []
+        let batch = SeriesExportBatch()
         setViewSizeToMatrix3DExport()
 
         if dcmExportMode?.selectedCell()?.tag == 0 {
             // CURRENT image only.
             if exportDCM == nil { exportDCM = DICOMExport() }
             var width = 0, height = 0, spp = 0, bpp = 0
+            var file: String?
             if let data = getRawPixels(&width, &height, &spp, &bpp, true, true), let exportDCM {
                 exportDCM.setSourceFile(firstObject?.srcFile)
+                exportDCM.anatomyFrame = firstObject?.frameNo
                 exportDCM.setSeriesDescription(dcmSeriesName?.stringValue)
                 // A new series at each export: the exporter is kept, and with
                 // the same number the image went into the previous export's series.
@@ -227,26 +263,23 @@ extension SRView: NSDraggingSource, NSPasteboardItemDataProvider {
                 exportDCM.clearGeometry()
                 if processGraph.preferences[VolumeRenderingPreferences.exportOrientationIn3DExport] { exportDCM.setOrientation(&o) }
                 exportDCM.writeNextAsPlaneOfItsOwn()
-                if let file = exportDCM.writeDCMFile(nil) {
-                    produced.append(file)
-                } else {
-                    HorosAlertPanel.runCritical(title: NSLocalizedString("Error", comment: ""),
-                                                message: NSLocalizedString("Error during the creation of the DICOM File!", comment: ""),
-                                                defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-                }
+                file = exportDCM.writeDCMFile(nil)
                 free(data)
             }
+            if let file { batch.take(file) } else { ViewSecondaryCapture.reportFailure() }
         } else {
             // A 3D sequence.
             let sequence = DICOMExport()
             let progress = Wait(string: NSLocalizedString("Creating a DICOM series", comment: ""))
             progress?.showWindow(self)
             progress?.progress()?.maxValue = Double(numberOfFramesValue)
+            batch.total = numberOfFramesValue
 
             let now = Calendar.current.dateComponents([.minute, .second], from: Date())
             sequence.setSeriesNumber(5500 + (now.minute ?? 0) + (now.second ?? 0))
             sequence.setSeriesDescription(dcmSeriesName?.stringValue)
             sequence.setSourceFile(firstObject?.srcFile)
+            sequence.anatomyFrame = firstObject?.frameNo
 
             var wasPresent = false
             if let outline, scene.contains(outline) {
@@ -254,19 +287,23 @@ extension SRView: NSDraggingSource, NSPasteboardItemDataProvider {
                 wasPresent = true
             }
             if let textX { scene.removeText(textX) }
+            let camera = scene.camera
+            let start = (position: camera.position, focalPoint: camera.focalPoint, viewUp: camera.viewUp)
             display()
             for _ in 0..<numberOfFramesValue {
-                autoreleasepool {
+                let written = autoreleasepool {
                     var width = 0, height = 0, spp = 0, bpp = 0
+                    var file: String?
                     if let data = getRawPixels(&width, &height, &spp, &bpp, true, true) {
                         var o = [Float](repeating: 0, count: 9)
                         getOrientation(&o)
                         if processGraph.preferences[VolumeRenderingPreferences.exportOrientationIn3DExport] { sequence.setOrientation(&o) }
                         sequence.setPixelData(data, samplesPerPixel: Int32(spp), bitsPerSample: Int32(bpp), width: width, height: height)
                         sequence.writeNextAsPlaneOfItsOwn()
-                        if let file = sequence.writeDCMFile(nil) { produced.append(file) }
+                        file = sequence.writeDCMFile(nil)
                         free(data)
                     }
+                    guard batch.take(file) else { return false }
                     switch rotationOrientation {
                     case 0: azimuth(rotationValue / Float(numberOfFramesValue))
                     case 1: vertical(rotationValue / Float(numberOfFramesValue))
@@ -274,19 +311,27 @@ extension SRView: NSDraggingSource, NSPasteboardItemDataProvider {
                     }
                     display()
                     progress?.increment(by: 1)
+                    return true
                 }
+                if !written { break }
+            }
+            if batch.failed {
+                // The turn stopped on its way: the view goes back to where it began.
+                (camera.position, camera.focalPoint, camera.viewUp) = (start.position, start.focalPoint, start.viewUp)
+                scene.resetCameraClippingRange()
             }
             if wasPresent, let outline { scene.addActor(outline) }
             if let textX { scene.addText(textX) }
             progress?.close()
         }
 
-        GeneratedSeriesImport.process.add(produced)
         restoreViewSizeAfterMatrix3DExport()
+        GeneratedSeriesImport.process.add(batch.filesToImport())
     }
 
     @IBAction @objc(exportDICOMFile:)
     func exportDICOMFile(_ sender: Any?) {
+        guard controller?.reconstructionSource?.allowsVolumeOperation() != false else { return }
         setCurrentdcmExport(dcmExportMode)
         if let exportDCMWindow { window?.beginSheet(exportDCMWindow, completionHandler: nil) }
     }
@@ -385,7 +430,7 @@ extension SRView: NSDraggingSource, NSPasteboardItemDataProvider {
     }
 
     /// Writes the dragged picture where the drop asks for it, a JPEG named by
-    /// the study and series, and gives its URL.
+    /// the patient or study and the series, and gives its URL.
     private func providePromisedFile(_ pasteboard: NSPasteboard?, _ item: NSPasteboardItem, _ type: NSPasteboard.PasteboardType) {
         guard type.rawValue == kPasteboardTypeFileURLPromise as String else { return }
         var reference: Pasteboard?
@@ -396,12 +441,8 @@ extension SRView: NSDraggingSource, NSPasteboardItemDataProvider {
         PasteboardCopyPasteLocation(reference, &location)
         guard let location else { return }
 
-        let series = firstObject?.imageObj()?.series
-        var description = series?.name
-        if (description ?? "").isEmpty { description = series?.seriesDescription }
-        // Study and series descriptions are free text from the DICOM data,
-        // so they cannot become a path component unexamined.
-        let name = DraggedImageFile.name(study: series?.study?.name, series: description)
+        let parts = DraggedImageFile.parts(of: firstObject?.imageObj()?.series)
+        let name = DraggedImageFile.name(study: parts.study, series: parts.series)
         let url = DraggedImageFile.url(in: location as URL, name: name, pathExtension: "jpg")
 
         var flags: UInt = 0

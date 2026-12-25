@@ -123,6 +123,9 @@ import IsiXPreferences
     /// initializer; the others reach it through the viewer they keep
     /// (`viewerGraph`, OSIWindowController.swift).
     final var keptViewerGraph: ViewerSessionGraph?
+    final var reconstructionSource: ReconstructionSourceMonitor?
+    /// The titles of a window on several times, given by whoever opened it.
+    final var titleOfTimes: ReconstructionWindowTitle?
 
     // MARK: - Life cycle
 
@@ -355,12 +358,16 @@ import IsiXPreferences
         settings["columns"] = NSNumber(value: Int32(1))
         settings["rows"] = NSNumber(value: Int32(1))
 
-        let tmpFolder = (FileManager.default.tmpDirPath() as NSString).appendingPathComponent("print")
-
+        guard let window else { return }
+        let tmpFolder = PrintSelection.newSpoolDirectory()
         let files = NSMutableArray()
-
-        try? FileManager.default.removeItem(atPath: tmpFolder)
-        try? FileManager.default.createDirectory(atPath: tmpFolder, withIntermediateDirectories: true, attributes: nil)
+        do {
+            try FileManager.default.createDirectory(atPath: tmpFolder, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            NSSound.beep()
+            return
+        }
 
         let page = (tmpFolder as NSString).appendingFormat("/%d", Int32(1)) as String
         guard let image = Self.printedImage(of: view() as AnyObject?),
@@ -368,7 +375,7 @@ import IsiXPreferences
                   .representation(using: .jpeg, properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))]),
               (bitmapData as NSData).write(toFile: page, atomically: true) else {
             // Without the page's image the print would be an empty page.
-            try? FileManager.default.removeItem(atPath: tmpFolder)
+            PrintSelection.discardSpoolDirectory(tmpFolder)
             NSSound.beep()
             return
         }
@@ -386,9 +393,11 @@ import IsiXPreferences
         // printer queue and into the proposed name of a saved PDF.
         printOperation.jobTitle = "IsiX DICOM Viewer"
 
-        guard let window else { return }
+        // The page is read lazily. Keep its directory with this operation
+        // until AppKit completes the job, including cancellation or failure.
+        let context = Unmanaged.passRetained(tmpFolder as NSString).toOpaque()
         printOperation.runModal(for: window, delegate: self,
-                                didRun: #selector(printOperationDidRun(_:success:contextInfo:)), contextInfo: nil)
+                                didRun: #selector(printOperationDidRun(_:success:contextInfo:)), contextInfo: context)
     }
 
     /// The image the print of the window puts on its page: the rendering of a
@@ -407,9 +416,9 @@ import IsiXPreferences
     /// the temporary folder, whatever thread AppKit ends the operation on.
     @objc(printOperationDidRun:success:contextInfo:)
     private nonisolated func printOperationDidRun(_ printOperation: NSPrintOperation, success: Bool, contextInfo info: UnsafeMutableRawPointer?) {
-        let tmpFolder = (FileManager.default.tmpDirPath() as NSString).appendingPathComponent("print")
-
-        try? FileManager.default.removeItem(atPath: tmpFolder)
+        guard let info else { return }
+        let tmpFolder = Unmanaged<NSString>.fromOpaque(info).takeRetainedValue() as String
+        PrintSelection.discardSpoolDirectory(tmpFolder)
     }
 
     func sendMailImage(_ im: NSImage!) {
@@ -432,6 +441,7 @@ import IsiXPreferences
 @objc(SwiftUndeclared) @implementation extension Window3DController {
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         guard let action = item.action else { return true }
+        if TextEditingMenuKeys.takeKey(of: item) { return false }
 
         switch action {
         case #selector(Window3DController.applyCLUT(_:)):
@@ -496,6 +506,12 @@ private final class Window3DControllerDefaults: NSObject {
 }
 
 extension Window3DController {
+    /// The window shows the time `time` of its series: its title says that one.
+    final func titleFollows(time: Int) {
+        guard let title = titleOfTimes?.text(at: time), let window, window.title != title else { return }
+        window.title = title
+    }
+
     /// The minute of the hour plus the second of the minute, now, on the
     /// Gregorian calendar in the default time zone: what the series numbers of
     /// a 3D export add to their base, so that two exports seldom share one.

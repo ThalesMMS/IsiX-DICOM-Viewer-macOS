@@ -171,6 +171,12 @@
   4,
   3
  ],
+ "copy-suv": [
+  false,
+  "0x1.7d784p+27",
+  "0x1.4p+0",
+  false
+ ],
  "count-reset": 0,
  "dcmPixWithImageObj-nil": {
   "angles": [

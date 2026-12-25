@@ -28,6 +28,9 @@ public final class RetrieveInventoryStore: Sendable {
     /// what is here only when this changed since its last refresh.
     let importRevision = Atomic<UInt>(0)
 
+    /// The studies its retrieves left incomplete.
+    public let incompleteStudies = IncompleteStudyStore()
+
     private struct Registry {
         /// Every inventory someone holds, by manifest path, without holding it.
         var cache: [String: Weak] = [:]
@@ -47,10 +50,14 @@ public final class RetrieveInventoryStore: Sendable {
 
     /// Has `center` tell the store when the listener completes a store, by the
     /// notification `storesCompleted` (with the instance's "uid", "status",
-    /// "study" and "series"), and when the local database changes, by
-    /// `databaseChanges`. Called once, by whoever makes the store, which then
+    /// "study" and "series"), while a long one is arriving, by
+    /// `storesProgressed` (with its "uid"), when an import keeps one version of a
+    /// report or ROIs of the app in the place of another, by `versionsKept`
+    /// (with the "uid" of that one and the one of the "version" kept), and when
+    /// the local database changes, by `databaseChanges`. Called once, by whoever makes the store, which then
     /// lives as long as the process: the observers are never removed.
-    public func observe(_ center: NotificationCenter, storesCompleted: Notification.Name, databaseChanges: [Notification.Name]) {
+    public func observe(_ center: NotificationCenter, storesCompleted: Notification.Name, storesProgressed: Notification.Name,
+                        versionsKept: Notification.Name? = nil, databaseChanges: [Notification.Name]) {
         for name in databaseChanges {
             _ = center.addObserver(forName: name, object: nil, queue: nil) { [self] _ in databaseChanged() }
         }
@@ -59,6 +66,15 @@ public final class RetrieveInventoryStore: Sendable {
                   let status = info["status"] as? NSNumber else { return }
             storeCompleted(uid: uid, status: status.intValue, study: info["study"] as? String ?? "",
                            series: info["series"] as? String ?? "")
+        }
+        _ = center.addObserver(forName: storesProgressed, object: nil, queue: nil) { [self] note in
+            guard let uid = note.userInfo?["uid"] as? String else { return }
+            storeProgressed(uid: uid)
+        }
+        guard let versionsKept else { return }
+        _ = center.addObserver(forName: versionsKept, object: nil, queue: nil) { [self] note in
+            guard let uid = note.userInfo?["uid"] as? String, let version = note.userInfo?["version"] as? String else { return }
+            superseded(uid: uid, by: version)
         }
     }
 
@@ -75,6 +91,22 @@ public final class RetrieveInventoryStore: Sendable {
         for inventory in receiving {
             inventory.storeCompleted(uid: uid, status: status, study: study, series: series)
         }
+    }
+
+    /// Part of `uid` reached the listener, which has not completed it: every
+    /// inventory that receives now and lists it, or has no confirmed listing,
+    /// counts it as activity.
+    public func storeProgressed(uid: String) {
+        let receiving = registry.withLock { Array($0.active.values) }
+        for inventory in receiving { inventory.storeProgressed(uid: uid) }
+    }
+
+    /// An import kept `version` in the place of the report or ROIs `uid`, which
+    /// a node goes on listing: every inventory someone holds that lists it, or
+    /// received it, no longer misses it while that version is here.
+    public func superseded(uid: String, by version: String) {
+        let held = registry.withLock { $0.cache.values.compactMap(\.inventory) }
+        for inventory in held { inventory.superseded(uid: uid, by: version) }
     }
 
     // MARK: Inventories
@@ -111,7 +143,7 @@ public final class RetrieveInventoryStore: Sendable {
         return registry.withLock { registry in
             let inventory = Self.find(path, in: &registry, store: self)
                 ?? RetrieveInventory(record: listing, path: path, store: self)
-            inventory.begin(listing)
+            inventory.begin(listing, endpoint: endpoint)
             registry.cache[path] = Weak(inventory: inventory)
             registry.active[path] = inventory
             return inventory

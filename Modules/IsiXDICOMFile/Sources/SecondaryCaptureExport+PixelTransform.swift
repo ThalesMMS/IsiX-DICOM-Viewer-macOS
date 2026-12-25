@@ -9,6 +9,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import IsiXImaging
 
 extension SecondaryCaptureExport {
 
@@ -36,6 +37,14 @@ extension SecondaryCaptureExport {
         /// the shutter and the overlay planes of the one slice that is the
         /// source are not theirs.
         public private(set) var isDerived: Bool
+        /// The Patient Orientation (0020,0020) of the image shown, before the
+        /// view mirrored or turned it: it follows a series mirrored or turned
+        /// in its pixels, which its file knows nothing of. Empty when it cannot
+        /// be said any more; nil for that of the source.
+        public var shownPatientOrientation: String?
+        /// How the image shown was itself mirrored and turned from the
+        /// source, in the pixels of its series, before the view did.
+        private var shownPlacement = Placement()
 
         /// The source's pixels, in place.
         public static let identity = PixelTransform(mirrored: false, quarterTurns: 0, isOblique: false)
@@ -52,6 +61,47 @@ extension SecondaryCaptureExport {
             self.quarterTurns = (quarterTurns % 4 + 4) % 4
             self.isOblique = isOblique
             self.isDerived = isDerived
+        }
+
+        /// A mirror left to right, or none, followed by quarter turns clockwise.
+        private struct Placement: Equatable {
+            var mirrored = false
+            var quarterTurns = 0
+
+            /// This, then `next`, whose mirror reverses the turns before it.
+            func followed(by next: Placement) -> Placement {
+                let turns = next.quarterTurns + (next.mirrored ? 4 - quarterTurns : quarterTurns)
+                return Placement(mirrored: mirrored != next.mirrored, quarterTurns: turns % 4)
+            }
+        }
+
+        /// Where the pixels stand from the source's, for all that moved them:
+        /// the series, then the view.
+        private var placement: Placement {
+            shownPlacement.followed(by: Placement(mirrored: mirrored, quarterTurns: quarterTurns))
+        }
+
+        /// Whether the rows run along the source's columns.
+        var swapsAxes: Bool { placement.quarterTurns % 2 != 0 }
+
+        /// Says that the image shown is the source's moved by `moves`, one
+        /// after the other, in the pixels of its series: its file knows
+        /// nothing of them, nor does the view.
+        public mutating func showsImage(movedBy moves: [SeriesTransforms.Operation]) {
+            shownPlacement = moves.map(PixelTransform.init(of:)).reduce(Placement()) {
+                $0.followed(by: Placement(mirrored: $1.mirrored, quarterTurns: $1.quarterTurns))
+            }
+        }
+
+        /// The pixels of a series that `operation` mirrored or turned.
+        public init(of operation: SeriesTransforms.Operation) {
+            let rotation: Float = switch operation {
+            case .flipHorizontally, .flipVertically: 0
+            case .rotate(.clockwise90): 90
+            case .rotate(.clockwise180): 180
+            case .rotate(.clockwise270): 270
+            }
+            self.init(xFlipped: operation == .flipHorizontally, yFlipped: operation == .flipVertically, rotation: rotation)
         }
 
         /// What a view shows of the image it is given as its source.
@@ -76,11 +126,13 @@ extension SecondaryCaptureExport {
 
         /// The same rows and columns, holding other values than the source image's.
         public func derived() -> PixelTransform {
-            PixelTransform(mirrored: mirrored, quarterTurns: quarterTurns, isOblique: isOblique, isDerived: true)
+            var transform = self
+            transform.isDerived = true
+            return transform
         }
 
-        /// Whether the rows and columns are the source's, neither mirrored
-        /// nor turned, whatever values they hold.
+        /// Whether the rows and columns are those of the image shown, neither
+        /// mirrored nor turned by the view, whatever values they hold.
         public var isUnmoved: Bool { !mirrored && quarterTurns == 0 && !isOblique }
 
         /// The pixels of a 2D view flipped and turned by `rotation` degrees, as
@@ -101,12 +153,16 @@ extension SecondaryCaptureExport {
             }
         }
 
-        public var isIdentity: Bool { self == .identity }
+        /// Whether these are the source's pixels in its place: moved by
+        /// neither the series nor the view, or put back by one after the other.
+        public var isIdentity: Bool { placement == Placement() && !isOblique && !isDerived }
 
         /// These pixels turned a further quarter turn clockwise, as
         /// turnPixels turns them.
         public func turnedClockwise() -> PixelTransform {
-            PixelTransform(mirrored: mirrored, quarterTurns: quarterTurns + 1, isOblique: isOblique, isDerived: isDerived)
+            var transform = self
+            transform.quarterTurns = (quarterTurns + 1) % 4
+            return transform
         }
 
         /// The Patient Orientation (0020,0020) of these pixels, from the
@@ -118,46 +174,71 @@ extension SecondaryCaptureExport {
         /// cannot be said exactly: after an oblique turn, or of a value that
         /// is not two such directions.
         public func patientOrientation(_ value: String) -> String? {
-            guard !isOblique else { return nil }
+            patientOrientation(value, anatomy: .biped)
+        }
+
+        /// The same in the letters of `anatomy`: a quadruped's are the terms of its region.
+        public func patientOrientation(_ value: String, anatomy: AnatomicalOrientation) -> String? {
+            guard let sides = directions(value, anatomy: anatomy) else { return nil }
+            let letters = anatomy.letters(biped: .bipedAttribute)
+            return Self.text(sides.rows, letters) + "\\" + Self.text(sides.columns, letters)
+        }
+
+        /// The letters at the four edges of these pixels, written in
+        /// `letters`, from the source's Patient Orientation `value`: the rows
+        /// run to the right edge and the columns to the bottom one. Nil where
+        /// `patientOrientation` is, and of rows and columns along one line.
+        public func edgeLetters(patientOrientation value: String, anatomy: AnatomicalOrientation,
+                                letters: OrientationLetters) -> (left: String, right: String, top: String, bottom: String)? {
+            guard let sides = directions(value, anatomy: anatomy) else { return nil }
+            let left = sides.rows.map(\.opposite), top = sides.columns.map(\.opposite)
+            guard Set(sides.columns) != Set(sides.rows), Set(sides.columns) != Set(left) else { return nil }
+            return (Self.text(left, letters), Self.text(sides.rows, letters), Self.text(top, letters), Self.text(sides.columns, letters))
+        }
+
+        private func directions(_ value: String, anatomy: AnatomicalOrientation)
+            -> (rows: [OrientationLetters.Direction], columns: [OrientationLetters.Direction])? {
+            guard !isOblique, !anatomy.incomplete else { return nil }
+            let letters = anatomy.letters(biped: .bipedAttribute)
             let parts = value.split(separator: "\\", omittingEmptySubsequences: false)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-            guard parts.count == 2, var rows = Self.direction(parts[0]), var columns = Self.direction(parts[1]) else {
-                return nil
-            }
-            if mirrored { rows = Self.opposite(rows) }
-            for _ in 0..<quarterTurns { (rows, columns) = (Self.opposite(columns), rows) }
-            return rows + "\\" + columns
+                .map { letters.directions(of: $0.trimmingCharacters(in: .whitespaces)) }
+            guard parts.count == 2, var rows = parts[0], var columns = parts[1] else { return nil }
+            if mirrored { rows = rows.map(\.opposite) }
+            for _ in 0..<quarterTurns { (rows, columns) = (columns.map(\.opposite), rows) }
+            return (rows, columns)
         }
 
-        private static let opposites: [Character: Character] = ["L": "R", "R": "L", "A": "P", "P": "A", "H": "F", "F": "H"]
-
-        /// A direction of a biped: one letter of each axis at most.
-        private static func direction(_ text: String) -> String? {
-            guard !text.isEmpty else { return nil }
-            var axes = Set<Character>()
-            for letter in text {
-                // An axis is named once, by either of its letters.
-                guard let other = opposites[letter], axes.insert(min(letter, other)).inserted else { return nil }
-            }
-            return text
-        }
-
-        private static func opposite(_ direction: String) -> String {
-            String(direction.map { opposites[$0] ?? $0 })
+        private static func text(_ directions: [OrientationLetters.Direction], _ letters: OrientationLetters) -> String {
+            directions.map { letters.text(for: $0) }.joined()
         }
     }
 
-    /// The Patient Orientation written over the source's when `image.transform`
-    /// moved its pixels; nil when nothing changes: the rows and columns are
-    /// the source's (whatever values they hold), or the source has none.
-    /// Empty when the letters cannot be said, rather than absent: the
-    /// attribute is required, empty if unknown, of an image that no
-    /// orientation and position place (a radiograph). The letters of a
-    /// quadruped (Anatomical Orientation Type QUADRUPED) name other axes,
-    /// which are not turned here.
+    /// The captured plane already contains the mirror, rotation or reformat.
+    /// Only a projection without direction cosines needs the transform applied
+    /// to its original Patient Orientation (0020,0020) instead: that of the
+    /// image shown, which a series mirrored or turned in its pixels does not
+    /// have from its file. Nil when the source's is still true.
     public static func movedPatientOrientation(of image: Image, source: Source) -> String? {
-        guard !image.transform.isUnmoved, let value = source.patientOrientation else { return nil }
-        if source.anatomicalOrientationType?.trimmingCharacters(in: .whitespaces).uppercased() == "QUADRUPED" { return "" }
-        return image.transform.patientOrientation(value) ?? ""
+        let context = source.anatomicalOrientation ?? AnatomicalOrientation(type: source.anatomicalOrientationType, bodyPart: nil)
+        if context != .biped {
+            let letters = context.letters()
+            let o = image.orientation
+            if o.count >= 6, o.prefix(6).allSatisfy(\.isFinite), o.prefix(6).contains(where: { $0 != 0 }) {
+                let row = letters.text((o[0], o[1], o[2]), inverted: false)
+                let column = letters.text((o[3], o[4], o[5]), inverted: false)
+                return row.isEmpty || column.isEmpty ? "" : row + "\\" + column
+            }
+        }
+        guard let value = image.transform.shownPatientOrientation ?? source.patientOrientation else { return nil }
+        if image.transform.isUnmoved { return sameSides(value, source.patientOrientation) ? nil : value }
+        return image.transform.patientOrientation(value, anatomy: context) ?? ""
+    }
+
+    /// Whether two Patient Orientations are one, whatever the spaces and the case each was written with.
+    private static func sameSides(_ a: String, _ b: String?) -> Bool {
+        func sides(_ value: String) -> [String] {
+            value.split(separator: "\\", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces).uppercased() }
+        }
+        return b.map { sides($0) == sides(a) } ?? false
     }
 }

@@ -45,7 +45,77 @@ import Foundation
 // the sub-series of a 3D/4D acquisition, what the 4D player accepts, which
 // images the sub-series sheet keeps, and the tiling a viewer keeps.
 
-/// Memory needed by the images of a viewer.
+/// What tells whether a series asked for is one a viewer shows, when their
+/// rows are not the same object: a shared database makes its rows anew each
+/// time its index is read again.
+///
+/// The key of a series alone is not enough: the localizers of every study are
+/// kept under one key, and a copy of a study made under another patient keeps
+/// the identifiers of its series and of its study.
+public struct PatientSeriesKey: Equatable, Sendable {
+    public let seriesUID: String?
+    public let studyUID: String?
+    public let patientUID: String?
+
+    public init(seriesUID: String?, studyUID: String?, patientUID: String?) {
+        self.seriesUID = seriesUID
+        self.studyUID = studyUID
+        self.patientUID = patientUID
+    }
+
+    /// Whether both are the same series of the same study of the same
+    /// patient; never for a series without a key.
+    public func isSameSeries(as other: PatientSeriesKey) -> Bool {
+        seriesUID?.isEmpty == false && self == other
+    }
+}
+
+/// The modalities of a study, as the database and the nodes give them: those
+/// of its series joined by a backslash, in the order of the series.
+public enum StudyModalities {
+
+    /// Those of objects made from acquired images or beside them: a mask, a
+    /// set of radiotherapy structures (listed as RT in a study), a report.
+    private static let notAcquired: Set<String> = ["SR", "SEG", "PR", "KO", "RTSTRUCT", "RTPLAN", "RT", "AU", "DOC"]
+
+    /// Whether two studies are of the same modality: the same acquired ones,
+    /// in any order, whatever was added to either. Studies without an acquired
+    /// one are when their texts are equal; a study without a modality never is.
+    public static func same(_ one: String?, _ other: String?) -> Bool {
+        guard let one, let other else { return false }
+        func acquired(_ text: String) -> Set<String> {
+            Set(text.components(separatedBy: "\\").map { $0.trimmingCharacters(in: .whitespaces).uppercased() }.filter { !$0.isEmpty })
+                .subtracting(notAcquired)
+        }
+        let first = acquired(one), second = acquired(other)
+        return first.isEmpty || second.isEmpty ? (one as NSString).isEqual(to: other) : first == second
+    }
+}
+
+/// What a series is fitted to when it opens with the zoom to its content.
+public enum OpeningFraming {
+
+    /// Those whose image says something outside the anatomy: the side marker
+    /// of a projection image, the text and tables drawn around the sector of an
+    /// ultrasound. Both are as small and as far from it as the marks and the
+    /// supports that the search for the content leaves out.
+    private static let wholeImage: Set<String> = ["MG", "CR", "DX", "DR", "RG", "XA", "RF", "IO", "PX", "US"]
+
+    /// Whether a series of `modality` opens with its whole image in the window
+    /// (or its shutter), and not closer on its content.
+    public static func showsWholeImage(modality: String?) -> Bool {
+        guard let modality else { return false }
+        return wholeImage.contains(modality.trimmingCharacters(in: .whitespaces).uppercased())
+    }
+}
+
+/// Memory needed by the images of a viewer: the pixels shown, four bytes each.
+///
+/// What an image keeps to be measured by the Real World Value Mapping of its
+/// file, or from floating point pixels (`QuantitativeFrame`), is not counted:
+/// the database does not know of it before the files are read. It is the
+/// stored samples in the bytes they came in, so half as much again for 16-bit
+/// images, the same again for 32-bit ones and twice it for 64-bit ones.
 public enum ViewerMemory {
 
     /// Adds `frames` images of width × height to `pixels`, and of
@@ -75,12 +145,6 @@ public enum ViewerMemory {
         padded = newPadded
         if paddedOverflow { return false }
         return true
-    }
-
-    /// One file that holds several frames or series: its frames are counted
-    /// from the file, not one image per file.
-    public static func isMultiFrame(imageCount: Int, frames: Int64, series: Int64) -> Bool {
-        imageCount == 1 && (frames > 1 || series > 1)
     }
 
     /// The allocation that tests whether a list of `pixels` float pixels
@@ -359,8 +423,32 @@ public enum SubSeriesSelection {
     }
 }
 
-/// The tiling a viewer keeps when it changes study.
+/// Window layouts for opening and changing studies.
 public enum ViewerTiling {
+
+    /// The all-series tag has no fixed capacity. Its SDK row and column
+    /// values are sentinels, even when the protocol requests repetition.
+    public static func series<Item>(_ current: [Item], comparatives: [Item], windowsTiling: Int32,
+                                    rows: Int32, columns: Int32, screens: Int, repeatSeries: Bool) -> [Item] {
+        if windowsTiling == 1000 { return current + comparatives }
+        guard rows > 0, columns > 0, screens > 0 else { return [] }
+        let perScreen = Int(rows) * Int(columns)
+        guard perScreen <= Int(Int32.max) / screens else { return [] }
+        let capacity = perScreen * screens
+
+        // Keep one current series when available, then reserve space for
+        // comparisons. Only the current series can fill unused windows.
+        let comparisonCount = min(comparatives.count, capacity - (current.isEmpty ? 0 : 1))
+        let currentSlots = capacity - comparisonCount
+        var result = Array(current.prefix(currentSlots))
+        if repeatSeries && !current.isEmpty {
+            while result.count < currentSlots {
+                result.append(current[result.count % current.count])
+            }
+        }
+        result += comparatives.prefix(comparisonCount)
+        return result
+    }
 
     /// Rows and columns of "LastWindowsTilingRowsColumns": two characters,
     /// each read as a number (non-digits read as 0); nil otherwise.
@@ -373,19 +461,28 @@ public enum ViewerTiling {
     }
 }
 
-/// What memory reads of an image: its size, and the frames and series of
-/// its file.
+/// A database row and the dimensions of its source file.
 public struct MemoryImage: Sendable, Equatable {
     public var width: Int64
     public var height: Int64
     public var frames: Int64
     public var series: Int64
+    /// A persisted index selects one frame, including index zero. Older
+    /// databases can represent an entire file with one unindexed row.
+    public var frameID: Int?
 
-    public init(width: Int64, height: Int64, frames: Int64, series: Int64) {
+    public init(width: Int64, height: Int64, frames: Int64, series: Int64, frameID: Int? = nil) {
         self.width = width
         self.height = height
         self.frames = frames
         self.series = series
+        self.frameID = frameID
+    }
+
+    /// A phase, a key image or the last row after thinning still selects
+    /// just its own frame. Only a whole file uses the file's frame count.
+    public func wholeFileFrames(inListOf count: Int) -> Int64? {
+        count == 1 && frameID == nil && (frames > 1 || series > 1) ? frames : nil
     }
 }
 
@@ -413,26 +510,51 @@ public enum ViewerMemoryFailure: Error, Equatable, Sendable {
     case notEnoughMemory
 }
 
+/// The memory the volumes of the viewers may take together. An allocation says
+/// nothing of it: the system grants addresses far past the memory of the Mac,
+/// and swaps once the images are read into them.
+///
+/// The limit is three quarters of the physical memory, less the volumes already
+/// open. The memory free at the moment is not asked: it is low on a Mac at work
+/// with no lack of it, and would refuse what fits.
+public struct ViewerMemoryBudget: Sendable, Equatable {
+    public private(set) var remainingBytes: UInt64
+
+    public init(physicalMemory: UInt64, occupied: UInt64) {
+        let limit = physicalMemory / 4 * 3
+        remainingBytes = limit > occupied ? limit - occupied : 0
+    }
+
+    /// Takes `bytes` for one more volume, unless they do not fit.
+    public mutating func reserve(_ bytes: UInt64) -> Bool {
+        if bytes > remainingBytes { return false }
+        remainingBytes -= bytes
+        return true
+    }
+}
+
 extension ViewerMemory {
 
     /// -computeEnoughMemory:: — whether a probe of each list's pixels, all
-    /// held together, can be allocated, and the megabytes the lists need.
+    /// held together, can be allocated, and the megabytes the lists need. With
+    /// a `budget`, the volumes of the lists must fit in it too.
     /// `image(list, index)` reads an image; `allocate` probes (the caller
     /// frees what it allocated once this returns); a list of several files is
     /// counted between `willCount(imageCount)` and `didCount()`, with
     /// `counted(index)` before each image.
-    public static func enoughMemory(imageCounts: [Int], image: (Int, Int) -> MemoryImage,
-                                    allocate: (UInt64) -> Bool,
+    public static func enoughMemory(imageCounts: [Int], within budget: ViewerMemoryBudget? = nil,
+                                    image: (Int, Int) -> MemoryImage, allocate: (UInt64) -> Bool,
                                     willCount: (Int) -> Void = { _ in }, counted: (Int) -> Void = { _ in },
                                     didCount: () -> Void = {}) -> (enough: Bool, requiredMegabytes: UInt) {
         var enough = true
+        var budget = budget
         var paddedPixels: UInt64 = 0
         for (list, count) in imageCounts.enumerated() where count > 0 {
             let first = image(list, 0)
             var pixels: UInt64 = 0
             var valid = true
-            if isMultiFrame(imageCount: count, frames: first.frames, series: first.series) {
-                valid = first.frames > 0 && accumulate(width: first.width, height: first.height, frames: UInt64(first.frames),
+            if let frames = first.wholeFileFrames(inListOf: count) {
+                valid = frames > 0 && accumulate(width: first.width, height: first.height, frames: UInt64(frames),
                                                        minimumImageSize: false, pixels: &pixels, padded: &paddedPixels)
             } else {
                 willCount(count)
@@ -452,7 +574,8 @@ extension ViewerMemory {
                 paddedPixels = .max
                 break
             }
-            if !allocate(probe) { enough = false }
+            // The probe is larger, so the bytes of the pixels do not overflow.
+            if budget?.reserve(pixels * UInt64(MemoryLayout<Float>.size)) == false || !allocate(probe) { enough = false }
         }
         return (enough, requiredMegabytes(paddedPixels: paddedPixels))
     }
@@ -468,7 +591,7 @@ extension ViewerMemory {
         var total = 0
         for image in images {
             let width = Swift.max(image.width, 0), height = Swift.max(image.height, 0)
-            let frames = images.count == 1 ? Swift.max(image.frames, 1) : 1
+            let frames = Swift.max(image.wholeFileFrames(inListOf: images.count) ?? 1, 1)
             let (area, areaOverflow) = width.multipliedReportingOverflow(by: height)
             let (pixels, framesOverflow) = area.multipliedReportingOverflow(by: frames)
             guard !areaOverflow, !framesOverflow, let count = Int(exactly: pixels) else { return nil }
@@ -481,10 +604,12 @@ extension ViewerMemory {
 
     /// The memory step of -openViewerFromImages:…: each pass sizes a block
     /// per list (`visit(list)` first) and tries to allocate it, `purge`-ing
-    /// caches and trying once more; when one still fails, every other image
-    /// of each list is dropped and the pass runs again. The caller frees what
+    /// caches and trying once more; when one still fails, or the blocks of the
+    /// pass do not fit together in the `budget`, every other image of each
+    /// list is dropped and the pass runs again. The caller frees what
     /// `allocate` allocated in a pass when the pass ends (`passEnded`).
-    public static func plan(imageCounts: [Int], image: (Int, Int) -> MemoryImage, visit: (Int) -> Void,
+    public static func plan(imageCounts: [Int], within budget: ViewerMemoryBudget? = nil,
+                            image: (Int, Int) -> MemoryImage, visit: (Int) -> Void,
                             allocate: (UInt) -> Bool, purge: () -> Void,
                             passEnded: () -> Void = {}) -> Result<ViewerMemoryPlan, ViewerMemoryFailure> {
         var listIndices = Array(imageCounts.indices)
@@ -495,6 +620,7 @@ extension ViewerMemory {
         while true {
             var total: UInt = 0
             var failed = false
+            var budget = budget
             defer { passEnded() }
             for (position, indices) in imageIndices.enumerated() where !indices.isEmpty {
                 let list = listIndices[position]
@@ -502,9 +628,9 @@ extension ViewerMemory {
                 let first = image(list, indices[0])
                 var pixels: UInt64 = 0, padded: UInt64 = 0
                 var valid = true
-                if isMultiFrame(imageCount: indices.count, frames: first.frames, series: first.series) {
+                if let frames = first.wholeFileFrames(inListOf: indices.count) {
                     multiFrame = true
-                    valid = first.frames > 0 && accumulate(width: first.width, height: first.height, frames: UInt64(first.frames),
+                    valid = frames > 0 && accumulate(width: first.width, height: first.height, frames: UInt64(frames),
                                                            minimumImageSize: false, pixels: &pixels, padded: &padded)
                 } else {
                     for index in indices {
@@ -520,7 +646,9 @@ extension ViewerMemory {
                     return .failure(.unsafeDimensions)
                 }
                 total = load.total
-                if !allocate(load.block) {
+                if budget?.reserve(UInt64(load.block) * UInt64(MemoryLayout<Float>.size)) == false {
+                    failed = true
+                } else if !allocate(load.block) {
                     purge()
                     if !allocate(load.block) { failed = true }
                 }

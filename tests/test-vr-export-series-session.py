@@ -41,16 +41,21 @@ final class DICOMExport {
     func setSeriesNumber(_ value: Int) { number = value }
 }
 func seriesNumberMinuteAndSecond() -> Int { 3 + 4 }
+final class Batch { var files: [String] = []; func take(_ file: String?) { if let file { files.append(file) } } }
 final class Peer {
     var exportDCM: DICOMExport!
+    var written: [[AnyHashable: Any]] = []
     func exportDCMCurrentImage(in16bit depth: Bool) -> [AnyHashable: Any] {
         defer { exportDCM.instance += 1 }
-        return ["session": exportDCM.serial, "instance": exportDCM.instance, "number": exportDCM.number, "depth": depth]
+        written.append(["session": exportDCM.serial, "instance": exportDCM.instance, "number": exportDCM.number, "depth": depth])
+        return ["file": "/written.dcm"]
     }
     func request(_ fullDepthCapture: Bool) -> [AnyHashable: Any] {
-        var producedFiles: [[AnyHashable: Any]] = []
+        let batch = Batch()
+        written = []
 BODY
-        return producedFiles.last!
+        precondition(written.count == 1 && batch.files == ["/written.dcm"])
+        return written[0]
     }
 }
 var view: Peer? = Peer()

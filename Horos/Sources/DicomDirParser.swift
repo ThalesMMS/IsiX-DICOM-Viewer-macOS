@@ -85,6 +85,49 @@ public final class DicomDirParser: NSObject {
 
     private static let timeout: TimeInterval = 20 // the former TIMEOUT
 
+    /// Why the DICOMDIR's folder, or one below it, could not be listed in the
+    /// last -parseArray:, which then found less than there is; nil when all
+    /// were. A hidden folder does not count: a volume has some of the system's
+    /// that no one may read.
+    private(set) var listingError: (any Error)?
+
+    /// The files the DICOMDIR names, and those there are in its folder, in the
+    /// last -parseArray:.
+    private var namedFiles: [String] = []
+    private var presentFiles: [String] = []
+
+    /// The files the DICOMDIR names that the last -parseArray:, which read its
+    /// folder, did not find there under any spelling.
+    func missingFiles() -> [String] {
+        MediaScanRules.missingFiles(named: namedFiles, listed: presentFiles)
+    }
+
+    /// Asked before each file of the DICOMDIR's folder; false ends -parseArray:
+    /// there, with the files found so far.
+    var continuing: () -> Bool = { true }
+
+    /// The names the DICOMDIR gives, for the question asked of every file of
+    /// its folder: whether it is one of them. As sets of NSString, which the
+    /// former search through the list compared too, literally.
+    private struct ReferencedFiles {
+        /// As given, uppercased, without the extension.
+        private let names: Set<NSString>
+        /// Those without an extension, and with only a dot in its place, as
+        /// 738495. (GE scanner), as the former search compared them.
+        private let bareNames: Set<NSString>
+
+        init(_ given: [NSString]) {
+            names = Set(given)
+            bareNames = Set(given.filter { ($0.pathExtension as NSString).length == 0 }.map { $0.deletingPathExtension as NSString })
+        }
+
+        func contains(_ cutFilePath: NSString, filePath: NSString) -> Bool {
+            if names.contains(cutFilePath) || names.contains(filePath) { return true }
+            let withoutExtension = cutFilePath.deletingPathExtension as NSString
+            return names.contains(withoutExtension) || bareNames.contains(withoutExtension)
+        }
+    }
+
     /// The former ivars: the dcmdump output and the DICOMDIR's folder, with a
     /// trailing slash.
     private let data: NSString
@@ -205,7 +248,7 @@ public final class DicomDirParser: NSObject {
 
     //————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 
-    private func testForValidFilePath(_ dicomdirFileList: NSMutableArray, path startDirectory: NSString?, files: NSMutableArray?,
+    private func testForValidFilePath(_ references: ReferencedFiles, path startDirectory: NSString?, files: NSMutableArray?,
                                       fileSet: MediaScanRules.FileSetDirectory) {
         guard let startDirectory = startDirectory, let files = files else { return }
         if startDirectory.isEqual(to: "") || startDirectory.isEqual(to: "/") { return }
@@ -213,10 +256,17 @@ public final class DicomDirParser: NSObject {
 
         // Paths and comparisons of NSString, and the file manager's answers:
         // nothing here raises, as the @try of the former code assumed it might.
-        for filePathComponent in (try? FileManager.default.contentsOfDirectory(atPath: startDirectory as String)) ?? [] {
+        var names: [String] = []
+        do {
+            names = try FileManager.default.contentsOfDirectory(atPath: startDirectory as String)
+        } catch {
+            if listingError == nil, validFilePathDepth == 1 || !startDirectory.lastPathComponent.hasPrefix(".") { listingError = error }
+        }
+        for filePathComponent in names {
+            guard continuing() else { break }
             autoreleasepool {
                 testItem(filePathComponent as NSString, in: startDirectory,
-                         dicomdirFileList: dicomdirFileList, files: files, fileSet: fileSet)
+                         references: references, files: files, fileSet: fileSet)
             }
         }
 
@@ -225,7 +275,7 @@ public final class DicomDirParser: NSObject {
 
     /// One entry of `startDirectory`: a file named by the DICOMDIR is added to
     /// `files`, a folder is searched in turn, down to 8 levels.
-    private func testItem(_ name: NSString, in startDirectory: NSString, dicomdirFileList: NSMutableArray, files: NSMutableArray,
+    private func testItem(_ name: NSString, in startDirectory: NSString, references: ReferencedFiles, files: NSMutableArray,
                           fileSet: MediaScanRules.FileSetDirectory) {
         let filePath = startDirectory.appendingPathComponent(name as String) as NSString
 
@@ -236,6 +286,7 @@ public final class DicomDirParser: NSObject {
               FileManager.default.fileExists(atPath: filePath as String, isDirectory: &isDirectory) else { return }
 
         if !isDirectory.boolValue {
+            presentFiles.append(filePath as String)
             let ext = uppercaseFilePath.pathExtension as NSString
 
             // only files with DCM or no extension, or a number like 82873.9982.9928.22
@@ -252,30 +303,10 @@ public final class DicomDirParser: NSObject {
 
             guard cutFilePath.length < 2000 else { return }
 
-            autoreleasepool {
-                if dicomdirFileList.contains(cutFilePath) || dicomdirFileList.contains(filePath) {
-                    files.add(filePath)
-                } else {
-                    let cutFilePathWithoutPathExtension = cutFilePath.deletingPathExtension as NSString
-
-                    for case let s as NSString in dicomdirFileList {
-                        if cutFilePathWithoutPathExtension.isEqual(to: s as String) {
-                            files.add(filePath)
-                            break
-                        }
-
-                        if (s.pathExtension as NSString).isEqual(to: "") { /// for this case: 738495.		// GE Scanner
-                            if (cutFilePath.deletingPathExtension as NSString).isEqual(to: s.deletingPathExtension) {
-                                files.add(filePath)
-                                break
-                            }
-                        }
-                    }
-                }
-            }
+            if references.contains(cutFilePath, filePath: filePath) { files.add(filePath) }
         } else if validFilePathDepth < 8 {
             autoreleasepool {
-                testForValidFilePath(dicomdirFileList, path: filePath, files: files, fileSet: fileSet)
+                testForValidFilePath(references, path: filePath, files: files, fileSet: fileSet)
             }
         }
     }
@@ -284,8 +315,11 @@ public final class DicomDirParser: NSObject {
 
     @objc(parseArray:)
     public func parseArray(_ files: NSMutableArray!) {
+        listingError = nil
+        namedFiles = []
+        presentFiles = []
         guard dirpath.length != 0, let fileSet = MediaScanRules.FileSetDirectory(dirpath as String) else { return }
-        let result = NSMutableArray()
+        var result: [NSString] = []
 
         // Each [...] value of the output, with '\' turned into '/'. The former
         // code walked the bytes of -UTF8String but stopped at -length, which
@@ -306,12 +340,13 @@ public final class DicomDirParser: NSObject {
                 if end - i - 1 > 0 {
                     let piece = text.substring(with: NSMakeRange(i + 1, end - i - 1))
                     if let path = MediaScanRules.referencedFilePath(piece, basePath: dirpath as String) {
+                        namedFiles.append(path)
                         let file = path as NSString
                         let ext = file.pathExtension as NSString
                         if ext.length <= 4 && ext.length >= 3 && !ext.holdsIntegerValue() {
-                            result.add((file.uppercased as NSString).deletingPathExtension)
+                            result.append((file.uppercased as NSString).deletingPathExtension as NSString)
                         } else {
-                            result.add(file.uppercased)
+                            result.append(file.uppercased as NSString)
                         }
                     }
                 }
@@ -322,7 +357,7 @@ public final class DicomDirParser: NSObject {
         }
 
         validFilePathDepth = 0
-        testForValidFilePath(result, path: dirpath, files: files, fileSet: fileSet)
+        testForValidFilePath(ReferencedFiles(result), path: dirpath, files: files, fileSet: fileSet)
     }
 }
 

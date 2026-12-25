@@ -77,4 +77,35 @@ import IsiXDatabase
         let documents = [document(Self.ofInterest, ["1.1"], new: true), document(Self.ofInterest, ["1.4", "1.2"], new: false)]
         #expect(Marking.instancesToMark(documents: documents, newInstances: ["1.2"], studyInstances: Self.study) == ["1.1", "1.2"])
     }
+
+    @Test func onlyTheListedFramesOfEachInstanceAreMarked() {
+        let selection = Marking.Selection(documents: [
+            .init(title: Self.ofInterest, references: [
+                .init(instance: "1.1", frameNumbers: [3, 1]),
+                .init(instance: "1.1", frameNumbers: [3, 4]),
+                .init(instance: "1.2", frameNumbers: [0, -1, 5]),
+                .init(instance: "1.3"),
+                .init(instance: "1.3", frameNumbers: [2])
+            ], isNew: true),
+            document(Self.forTeaching, ["1.1", "1.2", "1.4"], new: true)
+        ])
+        func selectedIndices(_ uid: String) -> [Int] {
+            (0..<4).filter { selection.contains(instance: uid, frameIndex: $0, isNew: false) }
+        }
+        #expect(selectedIndices("1.1") == [0, 2, 3])
+        #expect(selectedIndices("1.2").isEmpty)
+        #expect(selectedIndices("1.3") == [0, 1, 2, 3])
+        #expect(selectedIndices("1.4").isEmpty)
+    }
+
+    @Test func anEarlierDocumentOnlyMarksNewRowsEvenForTheSameUID() {
+        let selection = Marking.Selection(documents: [
+            .init(title: Self.ofInterest, references: [.init(instance: "1.1", frameNumbers: [1, 3])], isNew: false),
+            .init(title: Self.ofInterest, references: [.init(instance: "1.1", frameNumbers: [2])], isNew: true)
+        ])
+        let oldRows = (0..<4).filter { selection.contains(instance: "1.1", frameIndex: $0, isNew: false) }
+        let newRows = (0..<4).filter { selection.contains(instance: "1.1", frameIndex: $0, isNew: true) }
+        #expect(oldRows == [1])
+        #expect(newRows == [0, 1, 2])
+    }
 }

@@ -67,9 +67,9 @@ report(subprocess.run(['git', 'check-ignore', '-q', str(lock)], cwd=str(root)).r
        'git ignores external-inputs.lock, so a clone would not have it')
 entries = [line.split('#')[0].split() for line in lock.read_text().splitlines()]
 entries = [entry for entry in entries if entry]
-bottles = [entry for entry in entries if entry[0] == 'bottle']
+bottles = [entry for entry in entries if entry[0] in ('bottle', 'png-source')]
 for entry in entries:
-    report(entry[0] in ('bottle', 'tool', 'sdk'), 'unknown entry in the lock: %s' % entry)
+    report(entry[0] in ('bottle', 'png-source', 'tool', 'sdk'), 'unknown entry in the lock: %s' % entry)
 for entry in bottles:
     report(len(entry) == 6, 'malformed bottle entry: %s' % entry)
     if len(entry) != 6:
@@ -80,12 +80,17 @@ for entry in bottles:
     # macOS 15 is the deployment target; a newer tag would not load there. The
     # arm64 package takes the macOS 15 bottles; Homebrew's newest Intel bottles
     # of these libraries are for sonoma, older than the target and loadable.
-    report(tag in ('arm64_sequoia', 'sonoma'), '%s: bottle tag %s, neither arm64_sequoia nor the Intel sonoma' % (name, tag))
+    if entry[0] == 'png-source':
+        report((name, tag, use) == ('libpng', 'x86_64', 'link'), 'unexpected source input')
+    else:
+        report(tag in ('arm64_sequoia', 'sonoma'), '%s: unsupported bottle tag %s' % (name, tag))
 # Each slice declares the same libraries with the same uses.
 # libpng is linked since VTK 9: vtkOBJExporter writes its textures with vtkPNGWriter.
 for tag in ('arm64_sequoia', 'sonoma'):
-    names = {entry[1]: entry for entry in bottles if len(entry) == 6 and entry[3] == tag}
-    report(len(names) == len([entry for entry in bottles if len(entry) == 6 and entry[3] == tag]),
+    tags = {tag, 'x86_64'} if tag == 'sonoma' else {tag}
+    selected = [entry for entry in bottles if len(entry) == 6 and entry[3] in tags]
+    names = {entry[1]: entry for entry in selected}
+    report(len(names) == len(selected),
            'a library is declared twice for %s' % tag)
     for name, use in (('libtiff', 'link'), ('libpng', 'link'), ('jpeg-turbo', 'configure'),
                       ('webp', 'runtime'), ('zstd', 'runtime'), ('xz', 'runtime')):

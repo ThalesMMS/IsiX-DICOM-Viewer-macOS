@@ -9,6 +9,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import AppKit
+import IsiXContracts
 import IsiXDatabase
 import IsiXDICOMNetwork
 import IsiXDICOMFile
@@ -60,6 +61,11 @@ private struct LocalHistory: Sendable {
     /// last of its rows.
     private var historyOrigin: DicomDatabase?
 
+    /// The wait for the browser's study waited for, and the database shown
+    /// when it was asked for.
+    private var studyWait: RetrievedStudyWait?
+    private weak var waitedDatabase: DicomDatabase?
+
     /// The database a history is searched in: the browser's, or the one of
     /// the history shown when `subject` is a study of its store.
     private func historyDatabase(of subject: Any?) -> DicomDatabase? {
@@ -98,6 +104,31 @@ private struct LocalHistory: Sendable {
             table?.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
             table?.scrollRowToVisible(table?.selectedRow ?? 0)
         }
+    }
+
+    /// The same row is still selected. Its study may have been given another
+    /// patient meanwhile, in the metadata window or by an import: the history
+    /// is then that patient's. Another spelling of the name is the same
+    /// patient's, under the name as it is now.
+    func selectedStudyRefreshed(_ study: Any?) {
+        let origin = FederatedStudySearch.origin(of: study, besides: browser.horos_databaseIvar)
+        if ComparativeHistory.historyChanged(selected: rowValue(study, "patientUID"), shown: browser.comparativePatientUID,
+                                             sameDatabase: origin === historyOrigin) {
+            selectionChanged(to: study)
+        } else if browser.comparativeStudies != nil, let name = rowValue(study, "name") as? String {
+            setHeader(name)
+        }
+    }
+
+    /// The metadata window changed studies, which may have another patient
+    /// now: the history and the preview of the selected row show it at once,
+    /// and a study that is not the selected one joins the history or leaves it.
+    func studiesEdited() {
+        let patientShown = browser.comparativePatientUID
+        browser.announceListSelection()
+        // The history of another patient is being searched already.
+        guard browser.comparativePatientUID == patientShown else { return }
+        search(browser.comparativeSearchObject(browser.studyOfRow(browser.selectedOutlineItem())))
     }
 
     // MARK: The search
@@ -143,7 +174,7 @@ private struct LocalHistory: Sendable {
             guard let history = await pacsOnDemand.history(
                 of: patient, local: local.studies, activity: activity,
                 inRetrieveQueue: { Self.isBeingRetrieved($0, by: browser) },
-                rawFiles: { positions in await Self.rawFiles(of: positions, in: local.objectIDs, database: handed) },
+                rawFiles: { compared in await Self.filesHere(of: compared, in: local.objectIDs, database: handed) },
                 stillShown: { await self.isShown(patientUID, in: handed.value) }) else { return }
 
             let merged = members(of: history, local: local.objectIDs, in: database)
@@ -188,16 +219,24 @@ private struct LocalHistory: Sendable {
         }
     }
 
-    /// The numbers of images of the local studies at `positions`, read in
-    /// the main context.
-    private static func rawFiles(of positions: [Int], in objectIDs: [NSManagedObjectID],
-                                 database: Handed<DicomDatabase>) -> [Int: Int32] {
-        var counts: [Int: Int32] = [:]
-        for position in positions {
-            let study = database.value.object(withID: objectIDs[position]) as? DicomStudy
-            counts[position] = study?.rawNoFiles()?.int32Value ?? 0
+    /// How many files of the distant study compared with each of these local
+    /// studies are here, by its position: counted in the main context, and
+    /// held against the last retrieve on a thread of its own, which reads the
+    /// disk.
+    private static func filesHere(of compared: [Int: DistantStudySummary], in objectIDs: [NSManagedObjectID],
+                                  database: Handed<DicomDatabase>) async -> [Int: Int32] {
+        let counts = compared.keys.reduce(into: [Int: LocalFileCount]()) { counts, position in
+            counts[position] = (database.value.object(withID: objectIDs[position]) as? DicomStudy)?.localFileCount
         }
-        return counts
+        return await ActivityThread.runUnlisted(name: "Count Comparative Studies") {
+            counts.reduce(into: [Int: Int32]()) { $0[$1.key] = Self.filesHere($1.value, of: compared[$1.key]) }
+        }
+    }
+
+    /// How many files of a distant study are here, as the Query window counts them.
+    nonisolated private static func filesHere(_ count: LocalFileCount, of distant: DistantStudySummary?) -> Int32 {
+        let reported = Int(distant?.files ?? 0), node = (distant?.node as? DistantQueryNode)?.node
+        return Int32(clamping: count.here(reported: reported) { node?.lastRetrieveStands(reported: reported) ?? false })
     }
 
     /// Whether a distant study is in the queue of the studies being retrieved.
@@ -301,9 +340,11 @@ private struct LocalHistory: Sendable {
     /// a study of a node), searched on the calling thread inside the block of
     /// `idatabase`, while it is still the patient shown; the table shows it
     /// too. The nodes, when they are asked, are asked at once, whatever the
-    /// other histories asked.
+    /// other histories asked; `asksNodes` is false for a study of another
+    /// database than the browser's, whose history is that database's alone.
     nonisolated static func historyNow(of subject: Any?, in idatabase: DicomDatabase?, browser: BrowserController,
-                                       search: PACSOnDemandSearch<QueryControllerDistantStudies>, preferences: UserDefaults, updatesTable: Bool = true) -> [Any]? {
+                                       search: PACSOnDemandSearch<QueryControllerDistantStudies>, preferences: UserDefaults, updatesTable: Bool = true,
+                                       asksNodes: Bool = true) -> [Any]? {
         let study: AnyObject? = (subject as? NSManagedObjectID).map { idatabase?.object(withID: $0) as AnyObject? } ?? subject as AnyObject?
         guard let patientUID = patientUID(of: study), !patientUID.isEmpty else { return nil }
         func stillShown() -> Bool { DistantSearch.samePatient(browser.horos_comparativePatientUID, patientUID) }
@@ -316,12 +357,14 @@ private struct LocalHistory: Sendable {
         }
 
         let database = browser.database
-        guard preferences[NetworkPreferences.searchesComparativeStudiesOnDICOMNodes], database?.isReadOnly != true, database?.isLocal() == true,
-              let study else { return local }
+        guard asksNodes, preferences[NetworkPreferences.searchesComparativeStudiesOnDICOMNodes], database?.isReadOnly != true,
+              database?.isLocal() == true, let study else { return local }
         let distant = search.nodes.patientStudiesNow(of: study, database: idatabase)
         let history = search.mergedHistory(local: local.map { LocalHistoryStudy(studyInstanceUID: $0.studyInstanceUID, date: $0.date) },
                                            distant: distant, inRetrieveQueue: { isBeingRetrieved($0, by: browser) },
-                                           localRawFiles: { local[$0].rawNoFiles()?.int32Value ?? 0 })
+                                           localRawFiles: { i in
+                                               filesHere(local[i].localFileCount, of: distant.first { $0.studyInstanceUID == local[i].studyInstanceUID })
+                                           })
         let retrieved = QueryControllerDistantStudies.nodes(of: history.retrieved)
         if !retrieved.isEmpty {
             browser.comparativeState.retrieves.startAutoretrieve(retrieved, name: NSLocalizedString("Auto-Retrieving...", comment: ""))
@@ -386,11 +429,19 @@ private struct LocalHistory: Sendable {
             setHeader(name)
         }
 
+        // The study selected in the list may not be here: one of a node, until
+        // the nodes answer, or a local one beyond the related studies limit. No
+        // row is then selected, and never another study in its place. The table
+        // says its selection changed at once: the row selected here is not a
+        // click, and must not select its study in the list.
         let index = ComparativeHistory.row(of: rowValue(studySelected, "studyInstanceUID"), in: studyUIDs())
+        if let index {
+            table?.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        } else {
+            table?.deselectAll(nil)
+        }
 
         browser.horos_dontSelectStudyFromComparativeStudies = false
-
-        table?.selectRowIndexes(IndexSet(integer: index ?? 0), byExtendingSelection: false)
 
         if let viewers = ViewerController.getDisplayed2DViewers() {
             for case let viewer as ViewerController in viewers {
@@ -398,7 +449,36 @@ private struct LocalHistory: Sendable {
             }
         }
 
-        table?.scrollRowToVisible(table?.selectedRow ?? 0)
+        table?.scrollRowToVisible(index ?? 0)
+    }
+
+    /// Draws the table again with the study list. The studies deleted since
+    /// the history was shown, or merged into another, leave it: the objects of
+    /// such studies are of no context, and their rows had no name and no image.
+    func reload() {
+        let studies = browser.comparativeStudies ?? []
+        let current = studies.filter { study in
+            guard let study = study as? NSManagedObject else { return true }
+            return !study.isDeleted && study.managedObjectContext != nil
+        }
+        guard current.count < studies.count else {
+            table?.reloadData()
+            return
+        }
+
+        let row = table?.selectedRow ?? -1
+        let selected = studies.indices.contains(row) ? studies[row] as AnyObject : nil
+
+        // The rows move: the one selected must not select its study in the list.
+        browser.horos_dontSelectStudyFromComparativeStudies = true
+        browser.comparativeStudies = current
+        table?.reloadData()
+        if let selected, let index = current.firstIndex(where: { ($0 as AnyObject) === selected }) {
+            table?.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        } else {
+            table?.deselectAll(nil)
+        }
+        browser.horos_dontSelectStudyFromComparativeStudies = false
     }
 
     /// New local studies: those of the patient shown join the history, in
@@ -453,6 +533,8 @@ private struct LocalHistory: Sendable {
     /// waits for it to select it, or to open it in `viewer` or the browser,
     /// when asked: the one-second refresh does once it has arrived.
     func retrieve(_ study: DCMTKStudyQueryNode?, select: Bool, open: Bool, showGUI: Bool, viewer: ViewerController?) {
+        // Asked for again: what an earlier retrieve told of it is told again.
+        study?.forgetStudySentAsAnothersTold()
         browser.comparativeState.retrieves.startRetrieve(study, showGUI: showGUI)
 
         if open || select {
@@ -461,6 +543,11 @@ private struct LocalHistory: Sendable {
             browser.horos_comparativeStudyWaited = study
             browser.horos_comparativeStudyWaitedTime = Date.timeIntervalSinceReferenceDate
             browser.horos_comparativeStudyWaitedViewer = viewer
+            // Work in the viewers beside the one it is asked for in selects their studies in the list.
+            let open = viewer == nil ? [] : (ViewerController.viewerRegistry.viewers ?? []).map { $0.currentStudy()?.studyInstanceUID }
+            studyWait = RetrievedStudyWait(study: study?.studyInstanceUID(), selected: selectedStudyUID(), shown: viewer?.currentStudy()?.studyInstanceUID,
+                                           open: open)
+            waitedDatabase = browser.database
         }
     }
 
@@ -498,6 +585,9 @@ private struct LocalHistory: Sendable {
 
         let now = Date.timeIntervalSinceReferenceDate
         if ComparativeHistory.refreshDue(now: now, last: browser.horos_lastRefreshComparativeStudies) {
+            // Whether or not a history is searched: of a list without rows none
+            // is, and the search in its field would be made again every second.
+            browser.horos_lastRefreshComparativeStudies = now
             if let object = browser.comparativeSearchObject(browser.studyOfRow(browser.selectedOutlineItem())) {
                 search(object)
             }
@@ -516,13 +606,21 @@ private struct LocalHistory: Sendable {
     }
 
     /// The study retrieved from the history that is waited for: selected, and
-    /// opened when asked, once it has arrived; forgotten after ten seconds.
+    /// opened when asked, once its first images are here, however long its
+    /// retrieve takes. It is forgotten once another study is chosen or the
+    /// viewer to open it in is closed; once its retrieve has failed and brought
+    /// none of it; when it is here under another patient alone, once its
+    /// retrieve has ended and what came was told; and ten seconds after the
+    /// retrieve has ended, which says so when it brought nothing.
     private func selectWaitedStudy() {
         guard let waited = browser.horos_comparativeStudyWaited else { return }
-        guard ComparativeHistory.stillWaiting(now: Date.timeIntervalSinceReferenceDate, since: browser.horos_comparativeStudyWaitedTime) else {
+        guard !waitIsAbandoned() else {
             forgetWaitedStudy()
             return
         }
+        let retrieves = browser.comparativeState.retrieves, uid = waited.studyInstanceUID()
+        let retrieving = retrieves.isRetrieving(studyInstanceUID: uid)
+        let late = studyWait?.isOver(now: Date.timeIntervalSinceReferenceDate, retrieving: retrieving) ?? true
 
         DatabaseIngest.process.requestImport()
 
@@ -536,7 +634,23 @@ private struct LocalHistory: Sendable {
             BrowserObjC.log(raised, stack: true, "-[BrowserController refreshComparativeStudiesIfNeeded:]")
         }
 
-        guard let study = found?.first as? DicomStudy, (browser.childrenArray(study)?.count ?? 0) > 0 else { return }
+        // A copy received before the node corrected the patient has the same UID.
+        let copies = (found ?? []).compactMap { $0 as? DicomStudy }
+        guard let study = waited.ownCopy(among: copies) else {
+            let told = !retrieving && waited.tellStudySentAsAnothers(copies: copies.map { StudyPatientIdentity($0) })
+            let failed = !retrieving && copies.isEmpty && waited.lastRetrieveIncomplete
+            if told || failed || late { forgetWaitedStudy() }
+            // The database of another computer does not receive what is retrieved.
+            if late, !told, !failed, !retrieves.endWasExplained(studyInstanceUID: uid), browser.database?.isLocal() == true {
+                tellNothingArrived(of: waited)
+            }
+            return
+        }
+        guard !late else {
+            forgetWaitedStudy()
+            return
+        }
+        guard (browser.childrenArray(study)?.count ?? 0) > 0 else { return }
         guard browser.horos_comparativeStudyWaitedToSelect else {
             forgetWaitedStudy()
             return
@@ -546,7 +660,8 @@ private struct LocalHistory: Sendable {
         browser.horos_comparativeStudyWaited = nil
 
         if browser.horos_comparativeStudyWaitedToOpen, let viewer = browser.horos_comparativeStudyWaitedViewer {
-            if viewer.window?.isVisible ?? false {
+            // Also one in the Dock or of a hidden application, as it may be by now.
+            if !viewer.horos_windowWillClose {
                 viewer.loadSelectedSeries(study, rightClick: false)
             }
         } else if browser.horos_comparativeStudyWaitedToOpen {
@@ -566,11 +681,34 @@ private struct LocalHistory: Sendable {
         browser.horos_comparativeStudyWaitedViewer = nil
     }
 
+    /// Whether the study waited for would open over what the person went on to:
+    /// another study or database, or without the viewer it was asked for in.
+    private func waitIsAbandoned() -> Bool {
+        let viewer = browser.horos_comparativeStudyWaitedViewer
+        if viewer?.horos_windowWillClose == true || browser.database !== waitedDatabase { return true }
+        return studyWait?.choseAnother(selected: selectedStudyUID(), shown: viewer?.currentStudy()?.studyInstanceUID) ?? false
+    }
+
+    private func selectedStudyUID() -> String? {
+        rowValue(browser.studyOfRow(browser.selectedOutlineItem()), "studyInstanceUID") as? String
+    }
+
+    /// The retrieve ended without an error, and nothing of the study is here.
+    private func tellNothingArrived(of study: DCMTKStudyQueryNode) {
+        let name = [study.name()?.replacingOccurrences(of: "^", with: " "), study.theDescription()].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
+        DCMTKQueryNode.postNotice(NSLocalizedString("DICOM Query & Retrieve", comment: ""),
+                                  String(format: NSLocalizedString("The retrieve ended, but no images of this study arrived: %@",
+                                                                   comment: "notice of a retrieve from a PACS node; the patient's name and the study's description"), name))
+    }
+
     // MARK: Helpers
 
     /// The header of the history's column.
     private func setHeader(_ title: String) {
-        table?.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("Cell"))?.headerCell.stringValue = title
+        if let table { DatabaseSidebarHeaderView.install(in: table) }
+        guard let cell = table?.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("Cell"))?.headerCell, cell.stringValue != title else { return }
+        cell.stringValue = title
+        table?.headerView?.needsDisplay = true
     }
 
     /// The study instance UIDs of the history, nil without one.
@@ -602,9 +740,28 @@ private struct LocalHistory: Sendable {
 /// Cancel button. The browser keeps one, which any thread asks.
 final class DistantStudyRetrieves: Sendable {
 
+    /// What tells the study of a retrieve from the others: its UID, since each
+    /// search of the nodes makes other objects of the same studies; the object
+    /// when the node gave no UID.
+    private enum Asked: Hashable {
+        case uid(String)
+        case object(ObjectIdentifier)
+
+        init(_ study: DCMTKStudyQueryNode) {
+            if let uid = study.studyInstanceUID(), !uid.isEmpty { self = .uid(uid) } else { self = .object(ObjectIdentifier(study)) }
+        }
+    }
+
     private struct State {
-        /// The studies being retrieved from the history, by identity, with their UIDs.
-        var retrieving: [ObjectIdentifier: String?] = [:]
+        /// The studies asked for from the history, from the request until the
+        /// retrieve has ended: those that wait for a place too.
+        var retrieving: Set<Asked> = []
+        /// The studies whose retrieve nobody asked for by hand failed, and was
+        /// told: the searches ask for them again every few minutes, and that is
+        /// not told each time.
+        var toldIncomplete: Set<String> = []
+        /// The studies whose last retrieve was cancelled, or failed and was told.
+        var explained: Set<Asked> = []
         var autoretrieving = false
     }
 
@@ -616,24 +773,48 @@ final class DistantStudyRetrieves: Sendable {
     /// Whether the studies a smart album retrieves by itself are being retrieved.
     var isAutoretrieving: Bool { state.withLock { $0.autoretrieving } }
 
-    /// Whether `study` is being retrieved from the history.
-    func isRetrieving(_ study: DCMTKStudyQueryNode) -> Bool {
-        state.withLock { $0.retrieving[ObjectIdentifier(study)] != nil }
-    }
-
-    /// Whether a study of that UID is being retrieved from the history; a
-    /// nil UID is never found.
+    /// Whether a study of that UID is being retrieved from the history, or
+    /// waits for its place; a nil UID is never found.
     func isRetrieving(studyInstanceUID uid: String?) -> Bool {
         guard let uid else { return false }
-        return state.withLock { $0.retrieving.values.contains { $0 == uid } }
+        return state.withLock { $0.retrieving.contains(.uid(uid)) }
+    }
+
+    /// Whether the person knows why the last retrieve of the study of that UID
+    /// brought nothing: it was cancelled, or its failure was told. Of a study
+    /// without a UID nothing is known, and there is nothing to add.
+    func endWasExplained(studyInstanceUID uid: String?) -> Bool {
+        guard let uid, !uid.isEmpty else { return true }
+        return state.withLock { $0.explained.contains(.uid(uid)) }
+    }
+
+    /// Takes the retrieve of `study`, which `end` gives back; false when
+    /// another one has it.
+    private func begin(_ study: Asked) -> Bool {
+        state.withLock {
+            guard $0.retrieving.insert(study).inserted else { return false }
+            $0.explained.remove(study)
+            return true
+        }
+    }
+
+    /// The retrieve of `study`, which is `node`, has ended on the calling thread.
+    private func end(_ study: Asked, of node: DCMTKStudyQueryNode?) {
+        let explained = Thread.current.isCancelled || node?.lastRetrieveIncomplete == true
+        state.withLock {
+            $0.retrieving.remove(study)
+            if explained { $0.explained.insert(study) }
+        }
     }
 
     // MARK: A study of the history
 
-    /// Retrieves `study`, unless it is being retrieved already, on a thread
-    /// of its own; `showGUI` shows "Retrieving..." for half a second.
+    /// Retrieves `study`, which the user asked for, unless it is being
+    /// retrieved already, on a thread of its own: what fails is told as the
+    /// Query window tells it. `showGUI` shows "Retrieving..." for half a second.
     @MainActor func startRetrieve(_ study: DCMTKStudyQueryNode?, showGUI: Bool) {
-        if let study, isRetrieving(study) { return }
+        let asked = study.map(Asked.init)
+        if let asked, !begin(asked) { return }
 
         let wait = showGUI ? WaitRendering(NSLocalizedString("Retrieving...", comment: "")) : nil
         wait?.showWindow(nil)
@@ -642,7 +823,8 @@ final class DistantStudyRetrieves: Sendable {
         let status = BrowserObjC.singularPlural(1, NSLocalizedString("study", comment: ""), NSLocalizedString("studies", comment: ""))
         Task {
             await ActivityThread.run(name: NSLocalizedString("Retrieving images...", comment: ""), configure: { $0.status = status }) {
-                self.retrieveNow(handed?.node)
+                defer { if let asked { self.end(asked, of: handed?.node) } }
+                self.retrieveInPlace(handed?.node, askedByUser: true)
             }
         }
 
@@ -652,22 +834,42 @@ final class DistantStudyRetrieves: Sendable {
         wait?.close()
     }
 
-    /// The retrieve of a study of the history, on the calling thread: it
-    /// waits for one of the five places, and imports what arrived at once.
+    /// The retrieve of a study of the history, on the calling thread. When the
+    /// study is being retrieved already, that retrieve is waited for instead of
+    /// asking the node twice; the main thread, which it may need, does not wait.
+    /// The user did not ask for it by itself: a failure is told in a system
+    /// notification, not in the notices.
     func retrieveNow(_ study: DCMTKStudyQueryNode?, in database: DicomDatabase? = nil) {
+        guard let asked = study.map(Asked.init) else { return retrieveInPlace(nil, in: database, askedByUser: false) }
+        guard begin(asked) else {
+            while !Thread.isMainThread && !Thread.current.isCancelled && state.withLock({ $0.retrieving.contains(asked) }) {
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            return
+        }
+        defer { end(asked, of: study) }
+        retrieveInPlace(study, in: database, askedByUser: false)
+    }
+
+    /// Waits for one of the five places, retrieves, and imports what arrived at
+    /// once. A thread cancelled while it waits asks the node for nothing.
+    private func retrieveInPlace(_ study: DCMTKStudyQueryNode?, in database: DicomDatabase? = nil, askedByUser: Bool) {
         autoreleasepool {
-            slots.wait()
+            while slots.wait(timeout: .now() + .milliseconds(200)) == .timedOut {
+                if Thread.current.isCancelled { return }
+            }
             defer { slots.signal() }
             guard !Thread.current.isCancelled else { return }
-
-            if let study {
-                state.withLock { $0.retrieving[ObjectIdentifier(study)] = .some(study.studyInstanceUID()) }
-            }
 
             // No time for decompression: the files are imported as they arrive while the retrievals
             // running at once last, and until this one ends, also by raising.
             ListenerCompressionSuspension.shared.whileWorking {
-                QueryController.retrieveStudies(study.map { [$0] } ?? [], showErrors: false, checkForPreviousAutoRetrieve: false)
+                let studies = study.map { [$0] } ?? []
+                if askedByUser {
+                    QueryController.retrieveStudies(studies, showErrors: true, checkForPreviousAutoRetrieve: false)
+                } else {
+                    self.retrieveQuietly(studies, checkForPreviousAutoRetrieve: false)
+                }
 
                 // Imported on a private-queue context, on its queue.
                 let idb = (database ?? PreferencesSource.process.processGraph.activeLocalDatabase)?.privateQueueIndependentDatabase() as? DicomDatabase
@@ -678,10 +880,6 @@ final class DistantStudyRetrieves: Sendable {
                 if idb?.waitForCompressThread() == true {
                     idb?.performBlockAndWait { _ = DatabaseIngest.process.importQueueNow(in: idb) }
                 }
-            }
-
-            if let study {
-                _ = state.withLock { $0.retrieving.removeValue(forKey: ObjectIdentifier(study)) }
             }
         }
     }
@@ -704,8 +902,48 @@ final class DistantStudyRetrieves: Sendable {
             for case let node as DCMTKQueryNode in studies {
                 node.isAutoRetrieve = true
             }
-            QueryController.retrieveStudies(studies, showErrors: false, checkForPreviousAutoRetrieve: true)
+            retrieveQuietly(studies, checkForPreviousAutoRetrieve: true)
             state.withLock { $0.autoretrieving = false }
         }
+    }
+
+    /// Retrieves studies nobody asked for by hand, on the calling thread. No
+    /// notice is shown: once they have ended, one system notification says
+    /// which did not arrive whole, and why.
+    private func retrieveQuietly(_ studies: [Any], checkForPreviousAutoRetrieve: Bool) {
+        let nodes = studies.compactMap { $0 as? DCMTKStudyQueryNode }
+        for node in nodes {
+            // One not asked for now, as it is on its way already, failed nothing
+            // and brought nothing.
+            node.lastRetrieveIncomplete = false
+            node.lastRetrieveMissing = -1
+            node.quietFailure = QueryNodeShared(nil)
+        }
+        defer { for node in nodes { node.quietFailure = nil } }
+        QueryController.retrieveStudies(studies, showErrors: false, checkForPreviousAutoRetrieve: checkForPreviousAutoRetrieve)
+
+        let untold = nodes.filter { node in
+            guard let uid = node.studyInstanceUID(), !uid.isEmpty else { return node.lastRetrieveIncomplete }
+            let incomplete = node.lastRetrieveIncomplete, whole = node.lastRetrieveMissing == 0
+            return state.withLock {
+                guard incomplete else {
+                    // One not asked for, or cancelled, may still be incomplete.
+                    if whole { $0.toldIncomplete.remove(uid) }
+                    return false
+                }
+                return $0.toldIncomplete.insert(uid).inserted
+            }
+        }
+        guard let first = untold.first else { return }
+        let names = untold.map { node in
+            [node.name()?.replacingOccurrences(of: "^", with: " "), node.theDescription()].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
+        }
+        var text = names[0]
+        if untold.count > 1 {
+            text = String(format: NSLocalizedString("%lu of %lu did not arrive complete. Retrieve them again to complete them:", comment: "retrieve of several studies"),
+                          untold.count, nodes.count) + "\n" + names.map { "\u{2022} " + $0 }.joined(separator: "\n")
+        }
+        DCMTKQueryNode.applicationNotices.notify(title: NSLocalizedString("Retrieve Incomplete", comment: ""),
+                                                 description: text + "\n" + first.incompleteRetrieveReason, name: "autoretrieve")
     }
 }

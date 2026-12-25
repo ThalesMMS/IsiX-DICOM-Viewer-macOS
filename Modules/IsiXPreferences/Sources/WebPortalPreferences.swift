@@ -26,6 +26,10 @@ public enum WebPortalPreferences {
     /// The portal asks for an account (`OsirixWebPortalRequiresAuthenticationDefaultsKey`). Without it there
     /// are no users, so no notification emails either.
     public static let requiresAuthentication = PreferenceKey<Bool>("passwordWebServer")
+    /// Every interactive login, including a plugin login, must complete TOTP over HTTPS.
+    public static let requiresSecondFactor = PreferenceKey<Bool>("webPortalRequiresSecondFactor")
+    /// Optional Keychain label populated by the portal certificate provisioning service.
+    public static let managedCertificateLabel = PreferenceKey<String?>("webPortalManagedCertificateLabel")
     /// The title of the portal's pages; empty means the application's.
     public static let title = PreferenceKey<String?>("WebPortalTitle")
     /// Each study the portal shows or sends is written to the study's log.
@@ -72,7 +76,8 @@ public enum WebPortalPreferences {
 
     /// Every key of this file.
     static let catalog: [any CataloguedPreference] = [
-        address, usesSSL, prefersCustomWebPages, requiresAuthentication, title, logsActivity, adminCanDeleteStudies,
+        address, usesSSL, prefersCustomWebPages, requiresAuthentication, requiresSecondFactor, managedCertificateLabel,
+        title, logsActivity, adminCanDeleteStudies,
         notificationsEmailsSender, lastNotificationsDate, mailServerHost, mailServerPort, mailServerTLSMode,
         mailServerUsername, wadoOnlyServer, wadoOnlyServerPort, wadoOnlyServerURL,
         pacsOnDemandForSearch, pacsOnDemandForOtherStudies, pacsOnDemandForAlbums, prefersStudyWithMoreImages,

@@ -103,12 +103,14 @@ extension SCPDatabaseSession {
         return answered
     }
 
-    /// The conditions of a request; sets the response character set to the request's.
+    /// The conditions of a request, read in all its character sets; sets the
+    /// response character set to the first of them.
     func fetchPredicates(_ identifier: IsiXDCMTKDataset, elements: [SCPIdentifierElement], level: String?) -> SCPFetchPredicates {
         let declared = identifier.rawValue(forTag: DICOMTag.specificCharacterSet.rawValue).map { Array($0) }
         let characterSet = SCPQueryMatching.characterSet(ofSpecificCharacterSet: declared)
-        let encoding = declared == nil ? String.Encoding.isoLatin1.rawValue : NSString.encoding(forDICOMCharacterSet: characterSet)
-        responseCharacterSet = SCPResponseCharacterSet(name: characterSet, encoding: encoding)
+        let first = characterSet?.components(separatedBy: "\\").first
+        let encoding = declared == nil ? String.Encoding.isoLatin1.rawValue : NSString.encoding(forDICOMCharacterSet: first)
+        responseCharacterSet = SCPResponseCharacterSet(name: first, encoding: encoding)
         return SCPQueryMatching.predicates(level: level, elements: elements, characterSet: characterSet,
                                            environment: ListenerMatchingEnvironment())
     }
@@ -175,8 +177,7 @@ struct ListenerMatchingEnvironment: SCPMatchingEnvironment {
     typealias CalendarValue = DICOMCalendarDate
 
     func string(_ bytes: [UInt8], characterSet: String?) -> String? {
-        let characters = bytes.map { CChar(bitPattern: $0) } + [0]
-        return characters.withUnsafeBufferPointer { NSString.string(withUTF8String: $0.baseAddress, dicomEncoding: characterSet) as String? }
+        DICOMCharacterSet.decoded(bytes, declaring: characterSet)
     }
 
     func patientNamePredicate(_ name: String?) -> NSPredicate? {
@@ -190,37 +191,19 @@ struct ListenerMatchingEnvironment: SCPMatchingEnvironment {
     }
 
     func date(_ string: String?) -> DICOMCalendarDate? { DICOMCalendarDate.dicomDate(string) }
-    func time(_ string: String?) -> DICOMCalendarDate? { DICOMCalendarDate.dicomTime(string) }
     func isQuery(_ value: DICOMCalendarDate) -> Bool { value.isQuery() }
     func queryString(_ value: DICOMCalendarDate) -> String? { value.queryString() }
 
     func startOfDay(_ value: DICOMCalendarDate?) -> TimeInterval {
-        Self.midnight(value)?.timeIntervalSinceReferenceDate ?? 0
+        value?.startOfDay()?.timeIntervalSinceReferenceDate ?? 0
     }
 
     func endOfDay(_ value: DICOMCalendarDate?) -> TimeInterval {
-        let next = Self.midnight(value)?.date(byAddingYears: 0, months: 0, days: 1, hours: 0, minutes: 0, seconds: 0) as? NSDate
-        return next?.timeIntervalSinceReferenceDate ?? 0
-    }
-
-    func timeNumber(_ value: DICOMCalendarDate) -> NSNumber? { value.dateAsNumber() }
-
-    func instant(date: String, time: String) -> TimeInterval {
-        let day = DICOMCalendarDate.dicomDate(date)
-        let clock = DICOMCalendarDate.dicomTime(time)
-        let moment = day?.date(byAddingYears: 0, months: 0, days: 0, hours: clock?.hourOfDay() ?? 0,
-                                      minutes: clock?.minuteOfHour() ?? 0, seconds: clock?.secondOfMinute() ?? 0) as? NSDate
-        return moment?.timeIntervalSinceReferenceDate ?? 0
+        value?.startOfDay(after: 1)?.timeIntervalSinceReferenceDate ?? 0
     }
 
     func log(_ message: String) {
         print(message, terminator: "")
-    }
-
-    /// The start of the day `value` falls on, in the default time zone.
-    private static func midnight(_ value: DICOMCalendarDate?) -> DICOMCalendarDate? {
-        DICOMCalendarDate.date(withYear: value?.yearOfCommonEra() ?? 0, month: UInt(value?.monthOfYear() ?? 0),
-                             day: UInt(value?.dayOfMonth() ?? 0), hour: 0, minute: 0, second: 0, timeZone: nil)
     }
 }
 

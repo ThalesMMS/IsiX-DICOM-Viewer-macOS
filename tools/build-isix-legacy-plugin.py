@@ -4,13 +4,15 @@ with the porting kit IsiXLegacyBridge compiled in, without Xcode.
 
     tools/build-isix-legacy-plugin.py --sdk <folder with IsiXPluginKit.framework> \\
         --source <legacy plugin folder> --output <folder> [--name ModuleName] [--arch arm64|x86_64]
-        [--arc] [--framework Accelerate ...] [--exclude <file name> ...] [--keep-project <folder>]
+        [--arc] [--framework Accelerate ...] [--exclude <file name> ...] [--keep-project <folder> [--replace]]
         [--library <installed library> ...] [--define NAME=VALUE ...]
     tools/build-isix-legacy-plugin.py --sdk <SDK> --project <converted project> --output <folder> [--arch ...]
         [--library <installed library> ...] [--define NAME=VALUE ...]
 
 With --source the plugin is first converted by tools/port-legacy-plugin.py
-(into a temporary folder, or into --keep-project), which decides everything
+(into a temporary folder, or into --keep-project, where it writes as it does
+into its own --output: apart from the legacy folder, and over a project
+converted before only with --replace), which decides everything
 about the build: the Info.plist of API 1, the files the legacy target compiled
 and copied, each file's memory management, the prefix header, the frameworks
 and the source rewrites. With --project an already converted project is built.
@@ -304,15 +306,17 @@ def assemble(sdk, project, manifest, bundle, arch, warnings, libraries, defines)
 
 
 def build(sdk, source, output, name=None, arch='arm64', arc=None, frameworks=(), exclude=(), warnings=None,
-          libraries=(), defines=(), keep_project=None):
+          libraries=(), defines=(), keep_project=None, replace=False):
     """<output>/<name>.isixplugin from the legacy plugin at `source`, converted
     first by tools/port-legacy-plugin.py. `arc` (True or False) overrides the
     memory management of the files the legacy project does not set.
     `warnings`, a dict, receives the compiler's warnings: 'kit' for the kit's
     own files and 'plugin' for the plugin's, ibtool's under 'nib', and, with ITK, 'adapted': the
     files of the copy adapted to ITK 5. `libraries` are installed libraries
-    the plugin carries; `defines`, NAME=VALUE preprocessor definitions."""
-    source = Path(source).resolve()
+    the plugin carries; `defines`, NAME=VALUE preprocessor definitions.
+    `keep_project` is the folder the converted project is written into, over
+    one converted before only with `replace`."""
+    source = legacy_folder = Path(source).resolve()
     keep_project = Path(keep_project).resolve() if keep_project else None
     with tempfile.TemporaryDirectory(prefix='isix-legacy-port-') as temporary:
         if uses_itk(libraries):
@@ -322,7 +326,7 @@ def build(sdk, source, output, name=None, arch='arm64', arc=None, frameworks=(),
                 warnings['adapted'] = changes
             source, defines = copy, [*defines, *ITK_LEGACY_DEFINES]
         report = converter.convert(source, keep_project or Path(temporary) / 'projects', name, arc, frameworks,
-                                   exclude, sdk)
+                                   exclude, sdk, replace=replace, legacy_folder=legacy_folder)
         return build_project(sdk, report['project'], output, arch, warnings, libraries, defines)
 
 
@@ -340,6 +344,8 @@ def main():
     parser.add_argument('--framework', action='append', default=[])
     parser.add_argument('--exclude', action='append', default=[], help='a source file name to leave out')
     parser.add_argument('--keep-project', type=Path, help='write the converted project here instead of a temporary folder')
+    parser.add_argument('--replace', action='store_true',
+                        help='replace a project converted before into --keep-project, with the changes made in it by hand')
     parser.add_argument('--library', action='append', default=[], type=Path,
                         help='an installed library the plugin carries (include/, lib/lib<Name>.a)')
     parser.add_argument('--define', action='append', default=[], help='a preprocessor definition, NAME=VALUE')
@@ -354,9 +360,12 @@ def main():
         return
     if not arguments.source.is_dir():
         sys.exit(f'{arguments.source}: not a folder')
-    print(build(arguments.sdk, arguments.source, arguments.output, arguments.name, arguments.arch, arguments.arc,
-                arguments.framework, arguments.exclude, libraries=arguments.library, defines=arguments.define,
-                keep_project=arguments.keep_project))
+    try:
+        print(build(arguments.sdk, arguments.source, arguments.output, arguments.name, arguments.arch, arguments.arc,
+                    arguments.framework, arguments.exclude, libraries=arguments.library, defines=arguments.define,
+                    keep_project=arguments.keep_project, replace=arguments.replace))
+    except converter.DestinationError as error:
+        sys.exit(str(error))
 
 
 if __name__ == '__main__':

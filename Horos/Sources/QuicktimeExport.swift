@@ -41,6 +41,7 @@ import Cocoa
 import UniformTypeIdentifiers
 import CoreMedia
 import AVFoundation
+import IsiXDatabase
 import IsiXPreferences
 
 /// C's conversion of a CGFloat to an integer type, without Swift's trap: the
@@ -79,6 +80,14 @@ private enum MovieWriteFailure: Error, @unchecked Sendable {
     }
 }
 
+/// The frame rate of a movie, which the slider and the label of the save
+/// panel's accessory view follow. A binding retains what it observes: bound to
+/// the exporter, as the nib has them, the controls it keeps held it, and with
+/// it the window that draws the frames, until the application quit.
+private final class MovieFrameRate: NSObject {
+    @objc dynamic var framesPerSecond = 0
+}
+
 /// QuickTime export.
 ///
 /// Implemented in Swift: the Objective-C name, the selectors, the
@@ -111,8 +120,13 @@ public final class QuicktimeExport: NSObject {
     /// Where the movie's codec and rate are read and kept: the preferences of the process.
     private let preferences: any PreferenceStore = PreferencesSource.process.preferences
 
-    /// The accessory's slider and label are bound to it.
-    @objc dynamic var exportFrameRate: Int = 0
+    private let frameRate = MovieFrameRate()
+
+    /// The rate of the movie, which the accessory's slider and label show.
+    @objc dynamic var exportFrameRate: Int {
+        get { frameRate.framesPerSecond }
+        set { frameRate.framesPerSecond = newValue }
+    }
 
     /// -init as the former class inherited it: no nib.
     public override init() {
@@ -124,12 +138,25 @@ public final class QuicktimeExport: NSObject {
         super.init()
 
         Bundle(for: QuicktimeExport.self).loadNibNamed("QuicktimeExport", owner: self, topLevelObjects: &tlos)
+        bindRateControls()
         // The texts of the nib come from the catalog in a language that has no copy of it.
         WindowNibCatalog.read(tlos.map { Array($0) } ?? [], ofNibNamed: "QuicktimeExport", owner: self)
 
         object = o
         selector = s
         numberOfFrames = f
+    }
+
+    /// Binds to the rate itself what the nib bound to the exporter, with the
+    /// nib's options: the label's text around the number is one of them.
+    private func bindRateControls() {
+        let bound: [(control: NSControl?, name: NSBindingName)] = [(rateSlider, .value), (rateValue, NSBindingName("displayPatternValue1"))]
+        for case let (control?, name) in bound {
+            guard let binding = control.infoForBinding(name) else { continue }
+            let options = (binding[.options] as? [NSBindingOption: Any])?.filter { !($0.value is NSNull) }
+            control.unbind(name)
+            control.bind(name, to: frameRate, withKeyPath: #keyPath(MovieFrameRate.framesPerSecond), options: options)
+        }
     }
 
     @objc(availableComponents)
@@ -279,53 +306,54 @@ public final class QuicktimeExport: NSObject {
             return nil
         }
 
-        if let fileName {
-            try? FileManager.default.removeItem(atPath: fileName)
-
-            if FileManager.default.fileExists(atPath: fileName) {
-                FileManager.default.moveItemAtPath(toTrash: fileName)
-            }
-        }
-
         do {
-            return try HorosObjCException.throwing(MovieWriteFailure.raised) {
-                try self.writeMovie(result: result, openIt: openIt, produceFiles: produceFiles, fileName: fileName)
+            guard let fileName else { throw MovieWriteFailure.noDestination }
+            let destination = URL(fileURLWithPath: fileName)
+            let published = try ExportPublication.writeFile(at: destination) { draft in
+                try HorosObjCException.throwing(MovieWriteFailure.raised) {
+                    self.writeMovie(result: result, produceFiles: produceFiles, draft: draft)
+                }
             }
+            guard published else { return nil }
+            if openIt && !NSWorkspace.shared.open(destination) {
+                NSLog("%@", MovieExportDiagnostics.logLine(phase: .openingResult,
+                                                            errorDescription: fileName,
+                                                            stackSymbols: Thread.callStackSymbols))
+            }
+            return fileName
         } catch {
             if let e = MovieWriteFailure.exception(of: error) {
                 _N2LogExceptionImpl(e, true, "-[QuicktimeExport createMovieQTKit::::]")
+            } else {
+                NSLog("%@", MovieExportDiagnostics.logLine(phase: .finalization,
+                                                            errorDescription: error.localizedDescription,
+                                                            stackSymbols: Thread.callStackSymbols))
+                HorosAlertPanel.run(title: NSLocalizedString("Movie Export", comment: ""),
+                                    message: error.localizedDescription,
+                                    defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
             }
             return nil
         }
     }
 
-    /// The body of the former @try: writes the frames and finalizes the movie.
-    /// Its failure, and an NSException its callees raise, reach the caller,
-    /// which logs them as the @catch did.
-    private func writeMovie(result: Int, openIt: Bool, produceFiles: Bool, fileName: String?) throws -> String? {
+    /// Write only to the draft. The caller publishes it after finalization.
+    private func writeMovie(result: Int, produceFiles: Bool, draft: URL) -> Bool {
         if result == NSApplication.ModalResponse.OK.rawValue {
-            let fps = self.exportFrameRate
+            let timing = MovieTiming(framesPerSecond: exportFrameRate)
+            let fps = Int(timing.framesPerSecond)
             if !produceFiles {
                 preferences.set(fps, for: ApplicationPreferences.quicktimeExportRateValue)
             }
-
-            // C's integer division on arm64: x / 0 is 0.
-            let timeValue: CMTimeValue = fps != 0 ? CMTimeValue(600 / fps) : 0
-            let frameDuration = CMTimeMake(value: timeValue, timescale: 600)
 
             var error: NSError? = nil
             var aborted = false
             var completed = false
             var failed = false
 
-            // +[NSURL fileURLWithPath:] raised for a nil path.
-            guard let fileName else {
-                throw MovieWriteFailure.noDestination
-            }
-
             var writer: AVAssetWriter? = nil
             do {
-                writer = try AVAssetWriter(outputURL: URL(fileURLWithPath: fileName), fileType: .mov)
+                writer = try AVAssetWriter(outputURL: draft, fileType: MovieContainer.fileType(of: draft))
+                writer?.movieTimeScale = timing.framesPerSecond
             } catch let writerError as NSError {
                 error = writerError
             }
@@ -367,7 +395,9 @@ public final class QuicktimeExport: NSObject {
                                                         AVVideoAverageBitRateKey: NSNumber(value: bitsPerSecond),
                                                         AVVideoMaxKeyFrameIntervalKey: NSNumber(value: 1)]),
                                                     AVVideoWidthKey: NSNumber(value: quicktimeExportInteger(im.size.width) as Int32),
-                                                    AVVideoHeightKey: NSNumber(value: quicktimeExportInteger(im.size.height) as Int32)])
+                                                    AVVideoHeightKey: NSNumber(value: quicktimeExportInteger(im.size.height) as Int32),
+                                                    // A later frame of another size keeps its proportions.
+                                                    AVVideoScalingModeKey: AVVideoScalingModeResizeAspect])
                                             } else {
                                                 N2LogStackTraceMessage("********** bitsPerSecond == 0")
                                                 NSLog("%@", MovieExportDiagnostics.logLine(phase: .encoder,
@@ -379,7 +409,8 @@ public final class QuicktimeExport: NSObject {
                                                 AVVideoCodecKey: c,
                                                 AVVideoCompressionPropertiesKey: NSDictionary(dictionary: [AVVideoQualityKey: NSNumber(value: Float(0.9))]),
                                                 AVVideoWidthKey: NSNumber(value: quicktimeExportInteger(im.size.width) as Int32),
-                                                AVVideoHeightKey: NSNumber(value: quicktimeExportInteger(im.size.height) as Int32)])
+                                                AVVideoHeightKey: NSNumber(value: quicktimeExportInteger(im.size.height) as Int32),
+                                                AVVideoScalingModeKey: AVVideoScalingModeResizeAspect])
                                         }
 
                                         if let videoSettings {
@@ -396,6 +427,7 @@ public final class QuicktimeExport: NSObject {
 
                                             pixelBufferAdaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: writerInput!, sourcePixelBufferAttributes: nil)
 
+                                            writerInput?.mediaTimeScale = timing.framesPerSecond
                                             writer.add(writerInput!)
                                             writer.startWriting()
                                             writer.startSession(atSourceTime: nextPresentationTimeStamp)
@@ -403,6 +435,7 @@ public final class QuicktimeExport: NSObject {
                                     }
 
                                     buffer = QuicktimeExport.CVPixelBufferFromNSImage(im)?.takeRetainedValue()
+                                    if buffer == nil { failed = true }
                                 }
 
                                 if let pixelBuffer = buffer {
@@ -420,7 +453,7 @@ public final class QuicktimeExport: NSObject {
                                     CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
                                     buffer = nil
 
-                                    nextPresentationTimeStamp = CMTimeAdd(nextPresentationTimeStamp, frameDuration)
+                                    nextPresentationTimeStamp = CMTimeAdd(nextPresentationTimeStamp, timing.frameDuration)
                                 }
 
                                 wait.increment(by: 1)
@@ -444,10 +477,11 @@ public final class QuicktimeExport: NSObject {
                     curSample &+= 1
                 }
                 if writer.status == .writing {
+                    if !aborted && !failed { writer.endSession(atSourceTime: nextPresentationTimeStamp) }
                     writerInput?.markAsFinished()
                 }
                 // Do not expose the movie before AVFoundation has finalized its container.
-                if aborted || failed {
+                if (aborted || failed) && writer.status == .writing {
                     writer.cancelWriting()
                 } else if writer.status == .writing {
                     let finished = DispatchSemaphore(value: 0)
@@ -477,12 +511,6 @@ public final class QuicktimeExport: NSObject {
 
                 wait.close()
 
-                if openIt && completed &&
-                    !NSWorkspace.shared.open(URL(fileURLWithPath: fileName)) {
-                    NSLog("%@", MovieExportDiagnostics.logLine(phase: .openingResult,
-                                                                errorDescription: fileName,
-                                                                stackSymbols: Thread.callStackSymbols))
-                }
             } else if let error {
                 NSLog("%@", MovieExportDiagnostics.logLine(phase: .encoder,
                                                             errorDescription: error.localizedDescription,
@@ -490,7 +518,7 @@ public final class QuicktimeExport: NSObject {
             }
 
             if completed {
-                return fileName
+                return true
             }
             if !aborted {
                 HorosAlertPanel.run(title: NSLocalizedString("Movie Export", comment: ""),
@@ -499,6 +527,6 @@ public final class QuicktimeExport: NSObject {
             }
         }
 
-        return nil
+        return false
     }
 }

@@ -17,6 +17,9 @@ a driver that:
   not know, a folder that does not exist, a path with no file system
   representation; each is an NSError of IsiXDCMTKErrorDomain with what DCMTK
   said, and nothing is left beside the destination;
+- reads an element of every value representation, and of the types DCMTK has of
+  its own in Implicit VR (US or SS, OB or OW, an offset), and compares the VR
+  and the class and value of each object of the DCMObject;
 - provokes a C++ exception: operator new throws std::bad_alloc while DCMTK
   reads, transcodes, parses a date, writes a DCMObject and reads one; the
   process survives, each call fails as a DCMTK refusal would (NSError with
@@ -41,7 +44,7 @@ if reason:
 
 def element(tag, vr, value):
     header = struct.pack('<HH', *tag)
-    if vr in ('OB', 'OW', 'SQ', 'UN', 'UT'):
+    if vr in ('OB', 'OD', 'OF', 'OL', 'OV', 'OW', 'SQ', 'SV', 'UC', 'UN', 'UR', 'UT', 'UV'):
         return header + vr.encode() + b'\0\0' + struct.pack('<I', len(value)) + value
     return header + vr.encode() + struct.pack('<H', len(value)) + value
 
@@ -56,8 +59,8 @@ def uid(value):
     return value + b'\0' * (len(value) % 2)
 
 
-def image():
-    meta = element((2, 0x10), 'UI', uid('1.2.840.10008.1.2.1'))
+def image(syntax='1.2.840.10008.1.2.1', pixels=None):
+    meta = element((2, 0x10), 'UI', uid(syntax))
     data = b'\0' * 128 + b'DICM' + element((2, 0), 'UL', struct.pack('<I', len(meta))) + meta
     data += element((8, 0x16), 'UI', uid('1.2.840.10008.5.1.4.1.1.7'))
     data += element((8, 0x18), 'UI', uid('1.2.826.0.1.3680043.2.1125.7.1'))
@@ -69,8 +72,83 @@ def image():
     for tag, value in [(2, 1), (0x10, 8), (0x11, 8), (0x100, 16), (0x101, 12), (0x102, 11), (0x103, 0)]:
         data += element((0x28, tag), 'US', struct.pack('<H', value))
     data += element((0x28, 4), 'CS', text('MONOCHROME2'))
+    if pixels is not None:
+        return data + pixels
     data += element((0x7FE0, 0x10), 'OW', b''.join(struct.pack('<H', (i * 37) % 4096) for i in range(64)))
     return data
+
+
+def fragments(offsets, items):
+    """Encapsulated Pixel Data: the offset table, which may be empty, then each item."""
+    value = b''.join(struct.pack('<HHI', 0xFFFE, 0xE000, len(item)) + item for item in [offsets, *items])
+    return struct.pack('<HH', 0x7FE0, 0x10) + b'OB\0\0' + struct.pack('<I', 0xFFFFFFFF) + value + struct.pack('<HHI', 0xFFFE, 0xE0DD, 0)
+
+
+# UC and UR are bytes whose padding DCMTK has already ended, as in any string.
+# An element of each value representation, private so that none is refused for
+# its tag, and what the DCMObject has for it.
+VALUES = [
+    ('AE', b'STATION\\TWO ', ['text STATION', 'text TWO']),
+    ('AS', b'034Y', ['text 034Y']),
+    ('AT', struct.pack('<4H', 0x10, 0x20, 0x28, 0x11), ['q 2097168', 'q 1114152']),
+    ('CS', b'ORIGINAL\\PRIMARY', ['text ORIGINAL', 'text PRIMARY']),
+    ('DA', b'20260102\\20251231', ['date 2026-01-02', 'date 2025-12-31']),
+    ('DA', b'00000000', []),
+    ('DS', b'1.5\\-2 ', ['text 1.5', 'text -2']),
+    ('DT', b'20260102123456', ['date 2026-01-02 12:34:56']),
+    ('FD', struct.pack('<2d', 0.1, -3), ['d 0.1', 'd -3']),
+    ('FL', struct.pack('<2f', 0.5, -3), ['f 0.5', 'f -3']),
+    ('IS', b'12\\-7 ', ['text 12', 'text -7']),
+    ('LO', b'caf\xe9\\two', ['text caf\u00e9', 'text two']),
+    ('LT', b'one line', ['text one line']),
+    ('OB', b'\1\2\3\4', ['bytes 01020304']),
+    ('OD', struct.pack('<d', 1), ['bytes 000000000000f03f']),
+    ('OF', struct.pack('<f', 1), ['bytes 0000803f']),
+    ('OL', struct.pack('<I', 0x01020304), ['bytes 04030201']),
+    ('OV', struct.pack('<Q', 5), ['bytes 0500000000000000']),
+    ('OW', struct.pack('<2H', 0x0102, 0x0304), ['bytes 02010403']),
+    ('PN', b'DOE^JANE\\ROE^RICHARD ', ['text DOE^JANE', 'text ROE^RICHARD']),
+    ('SH', b'SHORT ', ['text SHORT']),
+    ('SL', struct.pack('<2i', -70000, 3), ['q -70000', 'q 3']),
+    ('SS', struct.pack('<2h', -7, 3), ['i -7', 'i 3']),
+    ('ST', b'text', ['text text']),
+    ('SV', struct.pack('<q', -1), ['bytes ffffffffffffffff']),
+    ('TM', b'123456', ['time 12:34:56']),
+    ('UC', b'long code ', ['bytes 6c6f6e6720636f646500']),
+    ('UI', b'1.2.840.10008.1.1\0', ['text 1.2.840.10008.1.1']),
+    ('UL', struct.pack('<2I', 4000000000, 3), ['q 4000000000', 'q 3']),
+    ('UN', b'\1\2', ['bytes 0102']),
+    ('UR', b'urn:a:b ', ['bytes 75726e3a613a6200']),
+    ('US', struct.pack('<2H', 65535, 3), ['i 65535', 'i 3']),
+    ('UT', b'unlimited ', ['text unlimited']),
+    ('UV', struct.pack('<Q', 6), ['bytes 0600000000000000']),
+    ('LO', b'', []),
+]
+# In Implicit VR the types come from the dictionary, which has some of DCMTK's
+# own; a private element nobody describes is UN.
+IMPLICIT = [
+    ((0x0004, 0x1200), 'UL', struct.pack('<I', 70000), ['q 70000']),
+    ((0x0009, 0x0010), 'LO', b'NOBODY', ['text NOBODY']),
+    ((0x0009, 0x1001), 'UN', b'\1\2', ['bytes 0102']),
+    ((0x0028, 0x0106), 'US', struct.pack('<H', 65535), ['i 65535']),
+    ((0x0028, 0x3006), 'OW', struct.pack('<2H', 1, 2), ['bytes 01000200']),
+    ((0x5400, 0x1010), 'OB', struct.pack('<2H', 1, 2), ['bytes 01000200']),
+    ((0x6000, 0x3000), 'OW', struct.pack('<2H', 1, 2), ['bytes 01000200']),
+]
+
+
+def representations():
+    """The two files, and the lines the driver has to write for each."""
+    explicit = b'\0' * 128 + b'DICM' + element((2, 0x10), 'UI', uid('1.2.840.10008.1.2.1'))
+    explicit += element((8, 5), 'CS', text('ISO_IR 100')) + element((9, 0x10), 'LO', text('PROBE'))
+    lines = []
+    for number, (vr, value, expected) in enumerate(VALUES):
+        explicit += element((9, 0x1000 + number), vr, value + b' ' * (len(value) % 2))
+        lines.append('0009,%04X %s: %s' % (0x1000 + number, vr, ' | '.join(expected)))
+    implicit = b'\0' * 128 + b'DICM' + element((2, 0x10), 'UI', uid('1.2.840.10008.1.2'))
+    for tag, vr, value, expected in IMPLICIT:
+        implicit += struct.pack('<HHI', *tag, len(value)) + value
+    return explicit, implicit, lines, ['%04X,%04X %s: %s' % (*tag, vr, ' | '.join(expected)) for tag, vr, _, expected in IMPLICIT]
 
 
 DRIVER = r'''
@@ -121,6 +199,44 @@ static NSArray *leftovers(NSString *folder, NSString *name)
     return [names filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF BEGINSWITH %@ AND SELF ENDSWITH '.tmp'", name]];
 }
 
+// One value of an attribute, with the kind of object it is: the type inside a
+// number, the date and time of a date.
+static NSString *described(id value, NSString *vr)
+{
+    if ([value isKindOfClass:[NSString class]])
+        return [@"text " stringByAppendingString:value];
+    if ([value isKindOfClass:[NSNumber class]])
+        return [NSString stringWithFormat:@"%s %@", [value objCType], value];
+    if ([value isKindOfClass:[DCMCalendarDate class]])
+        return [vr isEqualToString:@"TM"] ? [@"time " stringByAppendingString:[value descriptionWithCalendarFormat:@"%H:%M:%S"]] :
+            [@"date " stringByAppendingString:[value descriptionWithCalendarFormat:[vr isEqualToString:@"DA"] ? @"%Y-%m-%d" : @"%Y-%m-%d %H:%M:%S"]];
+    if ([value isKindOfClass:[NSData class]])
+    {
+        NSMutableString *hex = [NSMutableString stringWithString:@"bytes "];
+        for (NSUInteger i = 0; i < [value length]; i++) [hex appendFormat:@"%02x", ((const uint8_t *) [value bytes])[i]];
+        return hex;
+    }
+    return [NSString stringWithFormat:@"%@ %@", [value class], value];
+}
+
+// The attributes of `path` past the meta header, a line for each, in `path`.txt.
+static void describeAttributes(NSString *path)
+{
+    DCMObject *object = [HorosDCMTKObject objectWithContentsOfFile:path];
+    NSMutableArray *lines = [NSMutableArray array];
+    for (DCMAttribute *attribute in object.attributes.allValues)
+    {
+        if (attribute.group == 2) continue;
+        NSMutableArray *values = [NSMutableArray array];
+        for (id value in attribute.values) [values addObject:described(value, attribute.vr)];
+        [lines addObject:[NSString stringWithFormat:@"%04X,%04X %@: %@", attribute.group, attribute.element, attribute.vr,
+                          [values componentsJoinedByString:@" | "]]];
+    }
+    [lines sortUsingSelector:@selector(compare:)];
+    [[lines componentsJoinedByString:@"\n"] writeToFile:[path stringByAppendingString:@".txt"] atomically:NO
+                                               encoding:NSUTF8StringEncoding error:NULL];
+}
+
 int main(int argc, char **argv)
 {
     HorosTestRegisterDecoders();
@@ -148,6 +264,10 @@ int main(int argc, char **argv)
               "the pixels are there, native, without a copy");
         check([file.metaInfo stringForTag:0x00020010] != NULL, "the meta header reads");
 
+        // The values of a DCMObject, by value representation.
+        describeAttributes([folder stringByAppendingPathComponent:@"explicit.dcm"]);
+        describeAttributes([folder stringByAppendingPathComponent:@"implicit.dcm"]);
+
         // Writing and transcoding, JPEG 2000 included.
         NSString *copy = [folder stringByAppendingPathComponent:@"copy.dcm"];
         check([file writeToPath:copy transferSyntax:@"1.2.840.10008.1.2" removingPadding:YES error:&error],
@@ -157,6 +277,16 @@ int main(int argc, char **argv)
               "the file transcodes to JPEG 2000 lossless");
         IsiXDCMTKFile *encoded = [IsiXDCMTKFile fileAtPath:j2k error:NULL];
         check(encoded.originalTransferSyntaxIsEncapsulated, "and the copy is encapsulated");
+        unsigned long taken = 1;
+        check([file.dataset pixelFragmentCountWithLength:&taken] == 0 && taken == 0, "native pixels have no fragments");
+        check([encoded.dataset pixelFragmentCountWithLength:&taken] == 1 && taken > 0,
+              "the only frame of the copy is one fragment, the offset table apart");
+        for (NSString *several in @[@"table.dcm", @"no-table.dcm"])
+        {
+            IsiXDCMTKFile *frames = [IsiXDCMTKFile fileAtPath:[folder stringByAppendingPathComponent:several] error:NULL];
+            check([frames.dataset pixelFragmentCountWithLength:&taken] == 3 && taken >= 3 * 64,
+                  "the three frames of a compressed file are three fragments, with an offset table or an empty one");
+        }
         NSString *back = [folder stringByAppendingPathComponent:@"back.dcm"];
         check([IsiXDCMTKFile transcodeFileAtPath:j2k toPath:back transferSyntax:@"1.2.840.10008.1.2.1" quality:0 error:&error] &&
               [[[IsiXDCMTKFile fileAtPath:back error:NULL].dataset bytesForTag:0x7FE00010] isEqualToData:[file.dataset bytesForTag:0x7FE00010]],
@@ -246,6 +376,12 @@ with tempfile.TemporaryDirectory(prefix='isix-dcmtk-file-') as folder:
     files = work / 'files'
     files.mkdir()
     (files / 'image.dcm').write_bytes(image())
+    items = [bytes([number]) * 64 for number in range(3)]
+    for name, offsets in (('table.dcm', struct.pack('<3I', 0, 72, 144)), ('no-table.dcm', b'')):
+        (files / name).write_bytes(image('1.2.840.10008.1.2.5', fragments(offsets, items)))
+    explicit, implicit, *expected = representations()
+    (files / 'explicit.dcm').write_bytes(explicit)
+    (files / 'implicit.dcm').write_bytes(implicit)
     (files / 'text.dcm').write_text('arbitrary text, not DICOM')
     (work / 'driver.mm').write_text(DRIVER)
     binary = work / 'bin/driver'
@@ -259,4 +395,13 @@ with tempfile.TemporaryDirectory(prefix='isix-dcmtk-file-') as folder:
     if run.returncode:
         print('FAIL: the driver exited with %d\n%s' % (run.returncode, run.stderr[-3000:]))
         raise SystemExit(1)
+    for name, lines in zip(('explicit.dcm', 'implicit.dcm'), expected):
+        read = (files / (name + '.txt')).read_text(encoding='utf-8').splitlines()
+        # The character set and the private creator are read too, and are not the matter here.
+        wrong = [line for line in read if line not in lines and not line.startswith(('0008,0005 ', '0009,0010 LO: text PROBE'))]
+        missing = [line for line in lines if line not in read]
+        if wrong or missing:
+            print('FAIL: %s reads\n  %s\ninstead of\n  %s' % (name, '\n  '.join(wrong), '\n  '.join(missing)))
+            raise SystemExit(1)
+        print('PASS: %d value representations of %s read as the objects they have to be' % (len(lines), name))
 print('PASS: files read, written and transcoded through the DCMTK adapters; DCMTK refusals and C++ exceptions are NSErrors')

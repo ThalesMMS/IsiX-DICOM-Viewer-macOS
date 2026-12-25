@@ -34,11 +34,22 @@ import simd
 /// the bounds, A and B solved exactly for each; the flip angle fit starts from
 /// DESPOT1, or from the same grid when DESPOT1 gives no E1 in (0, 1).
 ///
+/// A sequence that reads several images after each inversion (Look-Locker,
+/// MOLLI) drives the magnetization while it recovers: the constant of the
+/// inversion recovery fit is then an apparent T1, T1*, shorter than the T1,
+/// which is T1*·(B/A − 1). That correction is the caller's choice, off unless
+/// asked for: an incomplete inversion read once has B/A below 2, and the
+/// correction would falsify a right value. B/A above 2 is what no series read
+/// once per inversion has, however incomplete its inversion or its recovery,
+/// so a map made without the correction says when most of its voxels are so
+/// (`SeriesMap.isApparent`).
+///
 /// A voxel the fit does not map gets 0 in the map and is counted by its
 /// failure (`Failure`): its largest sample below `signalThresholdFraction` of
 /// the largest sample of the slice, a fit that does not converge in
 /// `maximumIterations`, or a fitted T1 outside `t1BoundsMilliseconds` or with a
-/// signal amplitude that is not positive. Times are in milliseconds, angles in
+/// signal amplitude that is not positive; with the correction, also one with
+/// B/A not above 1 or a corrected T1 outside the bounds. Times are in milliseconds, angles in
 /// degrees, as DICOM gives them.
 public enum T1Fitting {
 
@@ -51,6 +62,10 @@ public enum T1Fitting {
     /// The Levenberg–Marquardt steps after which a voxel that has not
     /// converged is given up.
     public static let maximumIterations = 200
+    /// The B/A above which a voxel was read several times per inversion. It is
+    /// 2 at most in a series read once; the margin is for the noise, and what
+    /// it lets by unsaid is an apparent T1 less than 5% short.
+    static let apparentRatio = 2.05
     /// Two inversion times or flip angles closer than this are the same one.
     static let distinctTolerance = 1e-3
     /// Two repetition times closer than this fraction of the first are the same one.
@@ -72,7 +87,8 @@ public enum T1Fitting {
         /// Levenberg–Marquardt reached no minimum in `maximumIterations`.
         case notConverged = 2
         /// The fitted T1 is outside `t1BoundsMilliseconds`, or the fitted
-        /// signal amplitude (A and B, or M0) is not positive.
+        /// signal amplitude (A and B, or M0) is not positive, or the
+        /// Look-Locker correction has no T1 within them to give (B/A ≤ 1).
         case outOfBounds = 3
     }
 
@@ -82,12 +98,16 @@ public enum T1Fitting {
         public var belowThreshold = 0
         public var notConverged = 0
         public var outOfBounds = 0
+        /// Of the fitted ones, those whose T1 is an apparent one: B/A above
+        /// `apparentRatio`, and not corrected.
+        public var apparent = 0
 
-        public init(fitted: Int = 0, belowThreshold: Int = 0, notConverged: Int = 0, outOfBounds: Int = 0) {
+        public init(fitted: Int = 0, belowThreshold: Int = 0, notConverged: Int = 0, outOfBounds: Int = 0, apparent: Int = 0) {
             self.fitted = fitted
             self.belowThreshold = belowThreshold
             self.notConverged = notConverged
             self.outOfBounds = outOfBounds
+            self.apparent = apparent
         }
 
         public var failed: Int { belowThreshold + notConverged + outOfBounds }
@@ -104,7 +124,8 @@ public enum T1Fitting {
 
         public static func + (lhs: Counts, rhs: Counts) -> Counts {
             Counts(fitted: lhs.fitted + rhs.fitted, belowThreshold: lhs.belowThreshold + rhs.belowThreshold,
-                   notConverged: lhs.notConverged + rhs.notConverged, outOfBounds: lhs.outOfBounds + rhs.outOfBounds)
+                   notConverged: lhs.notConverged + rhs.notConverged, outOfBounds: lhs.outOfBounds + rhs.outOfBounds,
+                   apparent: lhs.apparent + rhs.apparent)
         }
     }
 
@@ -277,6 +298,13 @@ public enum T1Fitting {
         }
     }
 
+    /// The T1 of an inversion recovery fit whose images were read several per
+    /// inversion: T1*·(B/A − 1); refused with B/A ≤ 1 and outside the bounds.
+    public static func lookLockerCorrected(_ fit: (t1: Double, a: Double, b: Double)) -> Result<Double, Failure> {
+        let t1 = fit.t1 * (fit.b / fit.a - 1)
+        return fit.b > fit.a && t1BoundsMilliseconds.contains(t1) ? .success(t1) : .failure(.outOfBounds)
+    }
+
     // MARK: - Variable flip angle
 
     /// The variable flip angle fit of a slice's flip angles at one repetition
@@ -375,9 +403,11 @@ public enum T1Fitting {
 
     /// Fits every voxel of a slice whose images are `signals` (one array of
     /// `width` × `height` samples per image) with `acquisitions` in the same
-    /// order. Rows are fitted in parallel; the result does not depend on it.
-    public static func fitSlice(signals: [[Float]], acquisitions: [Acquisition],
-                                width: Int, height: Int) -> Result<SliceFit, Refusal> {
+    /// order, an inversion recovery corrected for several images read per
+    /// inversion when `lookLockerCorrection` is asked for. Rows are fitted in
+    /// parallel; the result does not depend on it.
+    public static func fitSlice(signals: [[Float]], acquisitions: [Acquisition], width: Int, height: Int,
+                                lookLockerCorrection: Bool = false) -> Result<SliceFit, Refusal> {
         let pixels = width * height
         guard width > 0, height > 0, !signals.isEmpty else { return .failure(.noSeries) }
         guard signals.count == acquisitions.count, signals.allSatisfy({ $0.count == pixels }) else {
@@ -390,15 +420,21 @@ public enum T1Fitting {
         }
         let threshold = largest * signalThresholdFraction
 
-        let fitVoxel: @Sendable ([Double]) -> Result<Double, Failure>
+        // Each voxel's T1, and whether it is an apparent one.
+        let fitVoxel: @Sendable ([Double]) -> Result<(t1: Double, apparent: Bool), Failure>
         switch method {
         case .inversionRecovery:
             let model = InversionRecovery(inversionTimes: acquisitions.map { $0.inversionTime ?? 0 })
-            fitVoxel = { model.fit($0).map { $0.t1 } }
+            fitVoxel = { samples in
+                model.fit(samples).flatMap { fit in
+                    if lookLockerCorrection { return lookLockerCorrected(fit).map { (t1: $0, apparent: false) } }
+                    return .success((t1: fit.t1, apparent: fit.b > apparentRatio * fit.a))
+                }
+            }
         case .variableFlipAngle:
             let model = VariableFlipAngle(flipAnglesDegrees: acquisitions.map { $0.flipAngle ?? 0 },
                                           repetitionTime: acquisitions[0].repetitionTime ?? 0)
-            fitVoxel = { model.fit($0).map { $0.t1 } }
+            fitVoxel = { model.fit($0).map { (t1: $0.t1, apparent: false) } }
         }
 
         var map = [Float](repeating: 0, count: pixels)
@@ -416,10 +452,13 @@ public enum T1Fitting {
                             samples[image] = Double(signals[image][pixel])
                             if samples[image].isFinite { peak = max(peak, abs(samples[image])) }
                         }
-                        let result: Result<Double, Failure> = largest > 0 && peak >= threshold
+                        let result: Result<(t1: Double, apparent: Bool), Failure> = largest > 0 && peak >= threshold
                             ? fitVoxel(samples) : .failure(.belowThreshold)
-                        tally.record(result)
-                        if case .success(let t1) = result { rows.t1[pixel] = Float(t1) }
+                        tally.record(result.map { $0.t1 })
+                        if case .success(let fit) = result {
+                            rows.t1[pixel] = Float(fit.t1)
+                            if fit.apparent { tally.apparent += 1 }
+                        }
                     }
                     rows.counts[row] = tally
                 }
@@ -469,14 +508,20 @@ public enum T1Fitting {
         public let templates: [Coordinate]
         public let methods: [Method]
         public let counts: Counts
+        /// The inversion recovery slices were given the Look-Locker correction.
+        public let lookLockerCorrected: Bool
+
+        /// The map's values are apparent T1: most of its voxels were read
+        /// several times per inversion, and not corrected.
+        public var isApparent: Bool { counts.apparent * 2 > counts.fitted }
     }
 
     /// Fits every slice of a series whose images are grouped by slice the way
     /// the T2 fit map groups its echoes (`T2FitMapping.groups`). `size` is the
     /// one of the series' first image (nil when it has none); every image must
     /// have it. The images are read one slice at a time, and only while every
-    /// slice before it fitted.
-    public static func map(groups: [[Coordinate]], size: (width: Int, height: Int)?,
+    /// slice before it fitted. `lookLockerCorrection` is `fitSlice`'s.
+    public static func map(groups: [[Coordinate]], size: (width: Int, height: Int)?, lookLockerCorrection: Bool = false,
                            image: (Coordinate) -> Image?) -> Result<SeriesMap, Refusal> {
         guard !groups.isEmpty, let size else { return .failure(.noSeries) }
         let (width, height) = size
@@ -498,7 +543,8 @@ public enum T1Fitting {
                 signals.append(samples)
                 acquisitions.append(read.acquisition)
             }
-            switch fitSlice(signals: signals, acquisitions: acquisitions, width: width, height: height) {
+            switch fitSlice(signals: signals, acquisitions: acquisitions, width: width, height: height,
+                            lookLockerCorrection: lookLockerCorrection) {
             case .failure(let refusal):
                 return .failure(refusal)
             case .success(let slice):
@@ -508,7 +554,8 @@ public enum T1Fitting {
             }
         }
         return .success(SeriesMap(volume: volume, width: width, height: height,
-                                  templates: groups.map { $0[0] }, methods: methods, counts: counts))
+                                  templates: groups.map { $0[0] }, methods: methods, counts: counts,
+                                  lookLockerCorrected: lookLockerCorrection && methods.contains(.inversionRecovery)))
     }
 }
 

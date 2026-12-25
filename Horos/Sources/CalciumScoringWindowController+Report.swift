@@ -100,12 +100,12 @@ extension CalciumScoringWindowController {
     // MARK: - The DICOM PDF
 
     /// Saves the report as a DICOM encapsulated PDF of the study, in the
-    /// database's incoming folder.
+    /// database's incoming folder, and says in the window how it went.
     @IBAction @objc(saveDocument:)
     func saveDocument(_ sender: Any!) {
         // save ROI as DICOM PDF
         NSLog("Save Calcium Score")
-        guard let printView = _printView else { return }
+        guard let printView = _printView else { return showNotSaved(nil) }
         let pdf = NSMutableData(data: printView.dataWithPDF(inside: printView.frame))
         // if we have an image  get the info we need from the imageRep.
         let study = viewer?.currentStudy()
@@ -129,8 +129,13 @@ extension CalciumScoringWindowController {
         // Add sex
         set([patientsSex ?? ""], "PatientsSex")
         // add DOB
-        if patientsDOB != nil {
-            set([DICOMCalendarDate.dicomDate(with: study?.value(forKey: "dateOfBirth") as? Date) as Any], "PatientsBirthDate")
+        // The day the study is filed under: the stored instant, read west of
+        // where the study was imported, is the day before, and the document
+        // would be filed as a study of its own.
+        if let birthDate = PatientUIDRule.documentBirthDate(inFile: nil, studyUID: study?.value(forKey: "patientUID") as? String, stored: {
+            patientsDOB.flatMap { DICOMCalendarDate.string(from: $0, calendarFormat: "%Y%m%d") }
+        }), let day = DICOMCalendarDate.dicomDate(birthDate) {
+            set([day], "PatientsBirthDate")
         }
 
         // set Title
@@ -165,10 +170,61 @@ extension CalciumScoringWindowController {
         let draft = IngestDraft(folder: ingest.admissionFolder(of: OSIWindowController.browserWindowGraph(serving: viewer)?.database),
                                 name: String(format: "CalciumScore%d%d.dcm", Int32(1), Int32(1)))
 
-        if dcmObject.write(toFile: draft.path, with: DCMTransferSyntax.explicitVRLittleEndianTransferSyntax() as DCMTransferSyntax?,
-                           quality: DCMCompressionQuality.lossless.rawValue, atomically: true),
-           ingest.publish(draft, preset: .incoming).succeeded {
-            NSLog("Wrote Calcium Score to %@", draft.folder.path(named: draft.name) as NSString)
+        let failure = Self.deliver(draft, of: pdf as Data, through: ingest) { path in
+            dcmObject.write(toFile: path, with: DCMTransferSyntax.explicitVRLittleEndianTransferSyntax() as DCMTransferSyntax?,
+                            quality: DCMCompressionQuality.lossless.rawValue, atomically: true)
+        }
+        if let failure { return showNotSaved(failure) }
+        NSLog("Wrote Calcium Score to %@", draft.folder.path(named: draft.name) as NSString)
+        showSent(from: sender)
+    }
+
+    /// Writes the report with `write` and gives it to the database to import.
+    /// Returns why it could not, with nothing left in the folder.
+    static func deliver(_ draft: IngestDraft, of pdf: Data, through ingest: DatabaseIngest, write: (String) -> Bool) -> NSError? {
+        guard write(draft.path) else {
+            defer { ingest.discard(draft) }
+            // The writer of DICOM files does not say what stopped it: the
+            // same bytes, written in the same place, do.
+            do {
+                try pdf.write(to: URL(fileURLWithPath: draft.path))
+            } catch {
+                return error as NSError
+            }
+            return NSError(domain: NSCocoaErrorDomain, code: CocoaError.fileWriteUnknown.rawValue)
+        }
+        let publication = ingest.publish(draft, preset: .incoming)
+        if publication.succeeded { return nil }
+        ingest.discard(draft)
+        return NSError(domain: NSPOSIXErrorDomain, code: Int(publication.errorNumber))
+    }
+
+    func showNotSaved(_ reason: NSError?) {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = NSLocalizedString("The report could not be saved.", comment: "")
+        alert.informativeText = reason?.localizedDescription ?? ""
+        alert.beginSheetModal(for: window)
+    }
+
+    /// A note by the button, which goes by itself: the report is in the study
+    /// once the database has imported it.
+    func showSent(from sender: Any?) {
+        guard let anchor = sender as? NSView ?? window?.contentView, anchor.window != nil else { return }
+        let label = NSTextField(labelWithString: NSLocalizedString("The report was sent to the database.", comment: "Calcium scoring: the PDF was given to the database, which imports it next"))
+        label.sizeToFit()
+        label.setFrameOrigin(NSPoint(x: 12, y: 10))
+        let controller = NSViewController()
+        controller.view = NSView(frame: NSRect(x: 0, y: 0, width: label.frame.width + 24, height: label.frame.height + 20))
+        controller.view.addSubview(label)
+        let note = NSPopover()
+        note.behavior = .transient
+        note.contentViewController = controller
+        note.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+        Task {
+            try? await Task.sleep(for: .seconds(4))
+            note.close()
         }
     }
 }

@@ -11,6 +11,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import AppKit
+import IsiXVolumeRendering
 import simd
 
 @objc(HorosSRSurfacePoint)
@@ -27,14 +28,27 @@ public final class SRSurfacePoint: NSObject {
     }
 
     var vector: SIMD3<Double> { SIMD3(x, y, z) }
+
+    /// The voxel in the coordinates of a ROI on its slice, where a pixel's
+    /// centre is half a pixel from its corner.
+    var roiPoint: CGPoint { CGPoint(x: x + 0.5, y: y + 0.5) }
+
+    /// The slice nearest to the voxel, which may be outside the series.
+    var slice: Int { Int((z + 0.5).rounded(.down)) }
+
+    /// The voxel as Display3DPoint tells it to the 2D viewers and the orthogonal
+    /// MPR: the column, the row and the slice, not millimetres.
+    var displayedPoint: [String: NSNumber] {
+        ["x": NSNumber(value: Int(x.rounded())), "y": NSNumber(value: Int(y.rounded())), "z": NSNumber(value: slice)]
+    }
 }
 
 /// Click, iso-surface hit and exported DICOM voxel for Surface Rendering 3D points.
 ///
 /// `vtkWorldPointPicker` without a z-buffer returns the camera focal plane.
 /// Iso actors are `PickableOff` so that picker never sees the surface. The
-/// voxel conversion matches `-[SRView convert3Dto2Dpoint::]`: invert the
-/// actor user matrix, subtract the actor position, divide by spacing.
+/// voxel conversion inverts the user matrix of the series' surfaces, subtracts
+/// their position and divides by the spacing.
 @objc(HorosSRSurfacePointGeometry)
 public final class SRSurfacePointGeometry: NSObject {
     /// VTK consumes view-local backing pixels; NSEvent locations are window points.
@@ -63,6 +77,22 @@ public final class SRSurfacePointGeometry: NSObject {
         if spacingZ != 0 { voxel.z /= spacingZ }
         guard voxel.x.isFinite, voxel.y.isFinite, voxel.z.isFinite else { return nil }
         return SRSurfacePoint(x: voxel.x, y: voxel.y, z: voxel.z)
+    }
+
+    /// The voxel of a series at a world point, from the series alone: the origin
+    /// of its first slice, the orientation of its slices (`userMatrix`, sixteen
+    /// doubles row by row) and its spacing. It is the same whichever surfaces are
+    /// shown, those of a fused series, which has its own geometry, included. An
+    /// interval of 0 is the slice thickness, as the surfaces take it; a negative
+    /// one has the slices behind the first.
+    static func voxel(atWorld world: SIMD3<Double>, firstSliceOrigin origin: SIMD3<Double>, userMatrix: [Double],
+                      pixelSpacingX: Double, pixelSpacingY: Double,
+                      sliceInterval: Double, sliceThickness: Double) -> SRSurfacePoint? {
+        let position = SurfacePlacement.position(origin: origin, userMatrix: userMatrix)
+        return voxel(fromWorldX: world.x, y: world.y, z: world.z, rowMajorMatrix: userMatrix.map { NSNumber(value: $0) },
+                     actorPositionX: position.x, actorPositionY: position.y, actorPositionZ: position.z,
+                     spacingX: pixelSpacingX, spacingY: pixelSpacingY,
+                     spacingZ: sliceInterval != 0 ? sliceInterval : sliceThickness)
     }
 
     public static func displayPoint(forWorld world: SIMD3<Double>,

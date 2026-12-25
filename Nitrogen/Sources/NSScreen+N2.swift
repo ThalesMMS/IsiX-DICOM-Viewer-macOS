@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import ColorSync
 import IOKit.graphics
 
 // NSScreen (N2) is implemented in Swift; the selectors and
@@ -58,7 +59,22 @@ public extension NSScreen {
         UInt((deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0)
     }
 
+    /// The lasting identity of the display, to keep a choice made for it: its
+    /// UUID, where screenNumber() is the system's for this session and may
+    /// belong to another display after a restart. A display the system gives
+    /// no UUID has only the number.
+    @objc(isix_displayIdentity) var displayIdentity: String {
+        let number = CGDirectDisplayID(truncatingIfNeeded: screenNumber())
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(number)?.takeRetainedValue() else { return "Display \(number)" }
+        return CFUUIDCreateString(nil, uuid) as String
+    }
+
+    /// The name the system shows for the display. The I/O Registry, asked when
+    /// there is none, has no name to give on Apple silicon.
     @objc func displayName() -> String? {
+        let name = localizedName
+        if !name.isEmpty { return name }
+
         guard let displayIOServicePort else { return nil }
         let framebuffer = displayIOServicePort(CGDirectDisplayID(truncatingIfNeeded: screenNumber()))
         guard let deviceInfo = IODisplayCreateInfoDictionary(framebuffer, IOOptionBits(kIODisplayOnlyPreferredName))?

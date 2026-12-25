@@ -116,7 +116,7 @@ check(inspect_at >= 0 and register_at > inspect_at and 'Bundle(' not in former[:
       'a former plugin for another architecture must be named before NSBundle opens it')
 check('Incompatible' in former, 'a former plugin without the running slice is Incompatible, not silently skipped')
 
-install = body(manager, 'class func installPlugin(fromPath path: String!)')
+install = body(manager, 'class func installPlugin(at path: String!)')
 check('HorosArchitectureAudit.pluginDiagnosis(at:' in install, 'install must refuse Intel-only plugins before touching the install')
 # -preflightAndReturnError: is sent by PluginManagerCAPIPreflightBundle (PluginManager+CAPI.m).
 preflight_at = install.find('PluginManagerCAPIPreflightBundle(')

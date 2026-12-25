@@ -132,12 +132,7 @@ extension DCMView {
             let cblendingPixelMouseValueG = Float(self.horos_blendingPixelMouseValueG)
             let cblendingPixelMouseValueB = Float(self.horos_blendingPixelMouseValueB)
 
-            self.horos_blendingMouseXPos = 0
-            self.horos_blendingMouseYPos = 0
-            self.horos_blendingPixelMouseValue = 0
-            self.horos_blendingPixelMouseValueR = 0
-            self.horos_blendingPixelMouseValueG = 0
-            self.horos_blendingPixelMouseValueB = 0
+            self.clearFusedPixelUnderMouse()
 
             var needUpdate = false
 
@@ -195,7 +190,7 @@ extension DCMView {
                 }
 
                 if curDCM.isRGB {
-                    let rgb = probe.rgb(x: pixel.x, y: pixel.y, in: UnsafeRawPointer(curDCM.fImage!).assumingMemoryBound(to: UInt8.self))
+                    let rgb = curDCM.colourAtPixel(x: pixel.x, y: pixel.y)
                     self.horos_pixelMouseValueR = rgb.red
                     self.horos_pixelMouseValueG = rgb.green
                     self.horos_pixelMouseValueB = rgb.blue
@@ -204,26 +199,7 @@ extension DCMView {
                 }
         }
 
-        // Blended view
-        if let blendingView = self.blending {
-            let blendedLocation = blendingView.convert(fromNSView2GL: eventLocationInView)
-            let blendedDCM: DCMPix! = blendingView.curDCM
-
-            let blendedProbe = PixelProbe(width: blendedDCM?.pwidth ?? 0, height: blendedDCM?.pheight ?? 0)
-            if let pixel = blendedProbe.pixel(at: blendedLocation) {
-                    self.horos_blendingMouseXPos = Float(blendedLocation.x)
-                    self.horos_blendingMouseYPos = Float(blendedLocation.y)
-
-                    if blendedDCM.isRGB {
-                        let rgb = blendedProbe.rgb(x: pixel.x, y: pixel.y, in: UnsafeRawPointer(blendedDCM.fImage!).assumingMemoryBound(to: UInt8.self))
-                        self.horos_blendingPixelMouseValueR = rgb.red
-                        self.horos_blendingPixelMouseValueG = rgb.green
-                        self.horos_blendingPixelMouseValueB = rgb.blue
-                    } else {
-                        self.horos_blendingPixelMouseValue = blendedDCM.getPixelValueX(pixel.x, y: pixel.y)
-                    }
-            }
-        }
+        self.readFusedPixel(at: eventLocationInView)
 
         let halfWidth = Float(Double(curDCM?.pwidth ?? 0) / 2.0), halfHeight = Float(Double(curDCM?.pheight ?? 0) / 2.0)
 
@@ -268,6 +244,46 @@ extension DCMView {
         _ = mouseOnImage
     }
 
+    /// The fused image's pixel at a point of the view, while its series is drawn
+    /// over the image: hidden, that series shows a slice of another place. It is
+    /// the pixel drawn there, in this view's frame: the fused series has a view
+    /// of its own in its window, of another size.
+    private func readFusedPixel(at eventLocationInView: NSPoint) {
+        guard let fusedView = self.fusedViewShown, let fusedDCM = fusedView.curDCM else { return }
+        let location = fusedView.horosPixel(at: eventLocationInView, drawnIn: self)
+        guard let pixel = PixelProbe(width: fusedDCM.pwidth, height: fusedDCM.pheight).pixel(at: location) else { return }
+        self.horos_blendingMouseXPos = Float(location.x)
+        self.horos_blendingMouseYPos = Float(location.y)
+        if fusedDCM.isRGB {
+            let rgb = fusedDCM.colourAtPixel(x: pixel.x, y: pixel.y)
+            self.horos_blendingPixelMouseValueR = rgb.red
+            self.horos_blendingPixelMouseValueG = rgb.green
+            self.horos_blendingPixelMouseValueB = rgb.blue
+        } else {
+            self.horos_blendingPixelMouseValue = fusedDCM.getPixelValueX(pixel.x, y: pixel.y)
+        }
+    }
+
+    private func clearFusedPixelUnderMouse() {
+        self.horos_blendingMouseXPos = 0
+        self.horos_blendingMouseYPos = 0
+        self.horos_blendingPixelMouseValue = 0
+        self.horos_blendingPixelMouseValueR = 0
+        self.horos_blendingPixelMouseValueG = 0
+        self.horos_blendingPixelMouseValueB = 0
+    }
+
+    /// The fused series shows another slice, or is drawn no more or again,
+    /// under a mouse that stays where it was over the image.
+    final func refreshFusedPixelUnderMouse() {
+        let overImage = self.horos_mouseXPos != 0 || self.horos_mouseYPos != 0
+        self.clearFusedPixelUnderMouse()
+        guard overImage, let window = self.window else { return }
+        DCMView.horos_static_drawLock?.lock()
+        self.readFusedPixel(at: self.convert(window.mouseLocationOutsideOfEventStream, from: nil))
+        DCMView.horos_static_drawLock?.unlock()
+    }
+
     /// Another view's pointer: this one clears the pixel it showed. Each value
     /// is compared with the 0 it has just been given, as the Objective-C
     /// compared it with the ivar it had just zeroed; this runs in every other
@@ -290,12 +306,7 @@ extension DCMView {
             let cblendingPixelMouseValue = self.horos_blendingPixelMouseValue
             let cblendingPixelMouseValueR = Float(self.horos_blendingPixelMouseValueR), cblendingPixelMouseValueG = Float(self.horos_blendingPixelMouseValueG), cblendingPixelMouseValueB = Float(self.horos_blendingPixelMouseValueB)
 
-            self.horos_blendingMouseXPos = 0
-            self.horos_blendingMouseYPos = 0
-            self.horos_blendingPixelMouseValue = 0
-            self.horos_blendingPixelMouseValueR = 0
-            self.horos_blendingPixelMouseValueG = 0
-            self.horos_blendingPixelMouseValueB = 0
+            self.clearFusedPixelUnderMouse()
 
             let needUpdate = cpixelMouseValueR != 0 || cpixelMouseValueG != 0 || cpixelMouseValueB != 0
                 || cmouseXPos != 0 || cmouseYPos != 0 || cpixelMouseValue != 0

@@ -104,7 +104,7 @@ def source_failures():
     # Every DCMPix a path of a viewer, a study or a series makes for an image.
     paths = {
         'ViewerController+SeriesPopup.swift': None,
-        'SelectionMovieExport.swift': 'func exportSeries(of images: [DicomImage]',
+        'SelectionMovieExport.swift': 'private static func picture(of image: DicomImage',
         'ViewerSeriesLoader.swift': None,
         'ViewerOpener.swift': 'func chooseSubSeries(',
     }
@@ -123,7 +123,9 @@ def source_failures():
                 failures.append('%s still asks the browser %s for an image of the viewer' % (name, asked))
 
     loading = indicator.swift_code(member(read('DCMPix+Loading.swift'), 'final func loadIfNeeded()'))
-    if 'localFileOfSharedImage()' not in loading:
+    fetching = read('DCMPix+Loading.swift')
+    loading += indicator.swift_code(fetching[fetching.index('final func fetchSharedFile('):fetching.index('final var lacksSharedFile')])
+    if 'fetchSharedFile()' not in loading or 'localFileOfSharedImage()' not in loading:
         failures.append("a DCMPix of a shared image does not fetch its file from the image's own database (localFileOfSharedImage)")
     for name in ('DCMPix+CAPI.m', 'DCMPix+CAPI.h', 'DCMPix+Loading.swift'):
         if 'HorosDCMPixLocalPathForBonjourImage' in read(name):
@@ -186,6 +188,8 @@ class DicomDatabase: NSObject {
 
 final class RemoteDicomDatabase: DicomDatabase {
     override func isLocal() -> Bool { false }
+    let imageRequests = SharedImageRequests()
+    func cachedFile(of image: DicomImage) -> String? { nil }
     func cacheData(for image: DicomImage?, maxFiles: Int) -> String? {
         told.append("\(name) cacheData \(image?.name ?? "nil") \(maxFiles)")
         return image.map { "/cache/\(name)/\($0.name)" }
@@ -396,7 +400,8 @@ def main():
         failures.append('RemoteDicomDatabase.database(of:) is missing')
     driver = DRIVER
     if resolver in pix and 'func localFile(ofRow image: NSManagedObject?)' in bonjour:
-        pieces += ('\nextension DCMPix {\n    ' + member(pix, resolver) + '\n}\n\n' + member(pix, 'func databaseOfRow(')
+        pieces += ('\nextension DCMPix {\n    ' + member(pix, resolver) + '\n\n    ' + member(pix, 'private func sharedFile(of row')
+                   + '\n}\n\n' + member(pix, 'func databaseOfRow(')
                    + '\n\n' + member(pix, 'private func openDatabase(holding') + '\n\n' + member(pix, 'func privateQueueDatabase(')
                    + '\n\n' + member(bonjour, 'enum DatabaseImageFiles {') + '\n')
     else:
@@ -410,7 +415,8 @@ def main():
         for name, text in files.items():
             (work / name).write_text(text, encoding='utf-8')
         built = subprocess.run(['xcrun', 'swiftc', '-suppress-warnings', '-swift-version', '5', '-module-cache-path', str(work / 'cache'),
-                                *(str(work / name) for name in files), '-o', str(work / 'check')],
+                                '-target', 'arm64-apple-macos15.0', *(str(work / name) for name in files),
+                                str(ROOT / 'Modules/IsiXImaging/Sources/ViewerSeriesList/SharedImageRequests.swift'), '-o', str(work / 'check')],
                                capture_output=True, text=True, timeout=300)
         if built.returncode:
             failures.append('the sources do not compile with their doubles\n' + built.stderr[-3000:])

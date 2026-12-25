@@ -281,18 +281,40 @@ extension ReportImageInsertion {
     /// own; a .docx by writing the figures into the file, with no Word; a .doc,
     /// which is not a format to write into, by Word, from a document the
     /// figures were written into.
+    ///
+    /// The file of the report is replaced, and an editor that has it open keeps
+    /// the document it read: saved from there, it would write over the figures,
+    /// and what had not been saved there would not be in the file with them. So
+    /// the editor is asked first, before the report is copied. A report open in
+    /// Pages is saved and closed, and opened again at the end, with the figures
+    /// or, if they could not be inserted, as it was. One open in Word is left
+    /// to the user to close.
     @objc(insertWithReportPath:sources:)
     public static func insert(reportPath: String, sources: [String]) -> Bool {
-        insert(reportPath: reportPath, sources: sources, perform: { kind, copy, images in
+        lastError = nil
+        var closedIn: PagesApplication.Target?
+        switch kind(ofReportPath: reportPath) {
+        case .pages:
+            // With no Pages there is no document open; the insertion says so.
+            if let pages = PagesApplication.target() {
+                switch closeReport(at: reportPath, in: pages, send: sendToPages) {
+                case .notOpen: break
+                case .closed: closedIn = pages
+                case .stillOpen: return false
+                }
+            }
+        case .word:
+            let running = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word").isEmpty
+            guard isClosedInWord(reportPath, wordIsRunning: running, send: { source, _ in execute(source, in: .word) }) else { return false }
+        case .unsupported:
+            return false
+        }
+        defer { if let closedIn { openInBackground(reportPath, with: closedIn.url) } }
+        return insert(reportPath: reportPath, sources: sources, perform: { kind, copy, images in
             switch kind {
-            case .pages:
-                return insertIntoPages(images, copy: copy)
-            case .word where (copy as NSString).pathExtension.lowercased() == "docx":
-                let running = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.microsoft.Word").isEmpty
-                return write(images, intoCopy: copy, ofReportAt: reportPath, wordIsRunning: running,
-                             send: { source, _ in execute(source, in: .word) })
-            default:
-                return insertIntoWord(images, copy: copy)
+            case .pages: insertIntoPages(images, copy: copy)
+            case .word where (copy as NSString).pathExtension.lowercased() == "docx": write(images, intoCopy: copy)
+            default: insertIntoWord(images, copy: copy)
             }
         })
     }
@@ -317,44 +339,12 @@ extension ReportImageInsertion {
             rememberError(code: 0, message: "The figures of the Word report could not be written", in: .word)
             return false
         }
-        return insertIntoWord(figures: figures, count: images.count, copy: path, open: { file in
-            // Waiting on NSWorkspace's completion handler from the main thread
-            // is a deadlock; Word is asked what it has open instead.
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = false
-            NSWorkspace.shared.open([URL(fileURLWithPath: file)], withApplicationAt: word,
-                                    configuration: configuration, completionHandler: nil)
-        }, send: { source, _ in execute(source, in: .word) })
+        return insertIntoWord(figures: figures, count: images.count, copy: path, open: { openInBackground($0, with: word) },
+                              send: { source, _ in execute(source, in: .word) })
     }
 
-    /// Writes the figures into the copy of a .docx report, unless Word has the
-    /// report itself open.
-    ///
-    /// The copy then takes the place of the report, and a Word that has the
-    /// report open keeps the document it read: saved from there, it would
-    /// write over the figures, and what had not been saved there would not be
-    /// in the file with them. So a Word that is running is asked for the files
-    /// of its documents - nothing is sent to one that is not, which has none -
-    /// and a report among them is not written under, changed or not; the user
-    /// closes it and inserts again. A Word that cannot be asked is not taken
-    /// for one that has nothing open: the insertion fails with what it
-    /// answered.
-    static func write(_ images: [ReportPreparedImage], intoCopy copy: String, ofReportAt report: String,
-                      wordIsRunning: Bool, send: PagesApplication.Target.Send) -> Bool {
-        if wordIsRunning {
-            // An answer that is no list of files is no answer either.
-            guard let files = send(wordDocumentsScript, []).flatMap(wordFiles(in:)) else {
-                if lastError == nil {
-                    rememberError(code: -1712, message: "Microsoft Word did not say which documents it has open", in: .word)
-                }
-                return false
-            }
-            let wanted = PagesApplication.Target.fileURL(report)?.path
-            if files.contains(where: { PagesApplication.Target.fileURL($0)?.path == wanted }) {
-                rememberError(code: reportOpenInEditor, message: "The report is open in Microsoft Word", in: .word)
-                return false
-            }
-        }
+    /// Writes the figures into the copy of a .docx report.
+    static func write(_ images: [ReportPreparedImage], intoCopy copy: String) -> Bool {
         do {
             try WordDocumentFigures.insert(images, intoDocumentAt: copy)
             return true

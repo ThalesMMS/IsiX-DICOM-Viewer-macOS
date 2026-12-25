@@ -47,52 +47,48 @@ import IsiXImaging
 // A time point is IsiXImaging's SliceNavigation; the next series is opened
 // through ViewerStudyOpening, over the viewer's graph.
 
+private extension ViewerKeyCommand {
+    /// Return false to leave the event to the window's responder chain.
+    @MainActor func perform(in viewer: ViewerController, characters: NSString) -> Bool {
+        switch self {
+        case .playStop:
+            viewer.playStop(viewer.findPlayStopButton())
+        case .shuttle(let speed, let direction):
+            if viewer.horos_timer == nil {
+                viewer.playStop(viewer.findPlayStopButton())
+            }
+            NSLog("%@", characters)
+            viewer.horos_direction = direction
+            viewer.horos_speedSlider?.floatValue = speed
+            viewer.speedSliderAction(viewer)
+        case .stop:
+            if viewer.horos_timer != nil {
+                viewer.playStop(viewer.findPlayStopButton())
+            }
+        case .previousTimePoint, .nextTimePoint:
+            var frames = SliceNavigation(movieIndex: Int(viewer.horos_curMovieIndex), movieCount: Int(viewer.horos_maxMovieIndex))
+            guard frames.stepTimePoint(self == .previousTimePoint ? -1 : 1) else { return false }
+            viewer.horos_curMovieIndex = Int16(truncatingIfNeeded: frames.movieIndex)
+            viewer.setMovieIndex(viewer.horos_curMovieIndex)
+        case .previousSeries, .nextSeries:
+            BrowserStudyOpening(processGraph: viewer.sessionGraph.processGraph)
+                .openNextSeries(after: viewer.horos_fileList(at: 0)?.object(at: 0) as? NSManagedObject,
+                                direction: self == .previousSeries ? -1 : 1,
+                                in: viewer, keyImagesOnly: viewer.horos_displayOnlyKeyImages)
+        case .other:
+            return false
+        }
+        return true
+    }
+}
+
 public extension ViewerController {
 
     @objc(keyDown:)
     override func keyDown(with event: NSEvent) {
         guard let characters = event.characters as NSString?, characters.length != 0 else { return }
-
-        let c = characters.character(at: 0)
-
-        let command = ViewerKeyCommand.of(character: c, command: event.modifierFlags.contains(.command))
-        switch command {
-        case .playStop:
-            playStop(findPlayStopButton())
-        case .shuttle(let speed, let direction):
-            // ShuttlePRO.
-            if horos_timer == nil {
-                // Play.
-                playStop(findPlayStopButton())
-            }
-
-            NSLog("%@", characters)
-
-            horos_direction = direction
-
-            horos_speedSlider?.floatValue = speed
-
-            speedSliderAction(self)
-        case .stop:
-            if horos_timer != nil {
-                // Stop.
-                playStop(findPlayStopButton())
-            }
-        case .previousTimePoint, .nextTimePoint:
-            // A 4D series goes round its time points; any other passes the key on.
-            var frames = SliceNavigation(movieIndex: Int(horos_curMovieIndex), movieCount: Int(horos_maxMovieIndex))
-            if frames.stepTimePoint(command == .previousTimePoint ? -1 : 1) {
-                horos_curMovieIndex = Int16(truncatingIfNeeded: frames.movieIndex)
-
-                setMovieIndex(horos_curMovieIndex)
-            } else {
-                super.keyDown(with: event)
-            }
-        case .previousSeries, .nextSeries:
-            BrowserStudyOpening(processGraph: sessionGraph.processGraph)
-                .openNextSeries(after: horos_fileList(at: 0)?.object(at: 0) as? NSManagedObject, direction: command == .previousSeries ? -1 : 1,
-                                in: self, keyImagesOnly: horos_displayOnlyKeyImages)
-        case .other:
+        let command = ViewerKeyCommand.of(character: characters.character(at: 0), command: event.modifierFlags.contains(.command))
+        if !command.perform(in: self, characters: characters) {
             super.keyDown(with: event)
         }
     }

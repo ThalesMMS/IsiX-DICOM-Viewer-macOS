@@ -17,7 +17,11 @@ request asks for, in small chunks:
 * a response cut inside a file and failed is sent again, the partial file is
   discarded and the files come out whole;
 * a response with more files than were asked is refused, and nothing of it is
-  left in the temporary folder.
+  left in the temporary folder;
+* a file the server cannot read, which it answers with no bytes, is the only
+  one missing: the others of the same answer arrive, and nothing is sent again;
+* what an independent database of the shared one asks, which has no address of
+  its own, goes to its main database's server, and the files come out whole.
 
 RemoteDicomDatabase is Swift: the same methods are then taken from
 RemoteDicomDatabase.swift and compiled with swiftc into a Swift stand-in of the
@@ -81,6 +85,7 @@ code = r'''
 #define N2LogExceptionWithStackTrace(e) ((void)0)
 static int mode, attempts;
 static BOOL retryable;
+static NSString *askedHost;
 @interface N2MutableUInteger:NSObject
 @property NSUInteger unsignedIntegerValue;
 + (id)mutableUIntegerWithUInteger:(NSUInteger)n;
@@ -142,7 +147,7 @@ static NSString *readString(NSData *request, NSUInteger *offset) {
 + (NSData*)sendRequest:(NSData*)request toHost:(NSString*)host port:(NSInteger)port
              receiving:(NSInteger (^)(NSData*, NSError**))receiving
              cancelled:(BOOL (^)(void))cancelled error:(NSError**)error {
-    attempts++;
+    attempts++;[askedHost release];askedHost=[[NSString stringWithFormat:@"%@:%ld",host,(long)port] copy];
     unsigned int big;[request getBytes:&big range:NSMakeRange(6,4)];unsigned int count=NSSwapBigIntToHost(big);
     NSUInteger offset=10;
     for (unsigned int i=0;i<count;i++) readString(request,&offset);
@@ -152,7 +157,7 @@ static NSString *readString(NSData *request, NSUInteger *offset) {
     NSMutableData *response=[NSMutableData data];
     appendInt(response,(unsigned int)destinations.count);
     for (NSUInteger i=0;i<destinations.count;i++) {
-        NSData *file=content(i);appendInt(response,(unsigned int)file.length);[response appendData:file];
+        NSData *file=(mode==3 && i==1)?[NSData data]:content(i);appendInt(response,(unsigned int)file.length);[response appendData:file];
         const char *name=[destinations[i] UTF8String];appendInt(response,(unsigned int)strlen(name)+1);[response appendBytes:name length:strlen(name)+1];
     }
     // Mode 1: the first answer stops inside the second file and the connection fails.
@@ -179,6 +184,7 @@ static NSString *readString(NSData *request, NSUInteger *offset) {
 @property BOOL authenticationKnown, requiresAuthenticatedRequests;
 @property(copy) NSString *password,*address,*tempDirPath;
 @property NSInteger port;
+@property(retain) id mainDatabase;
 - (BOOL)prepareAuthentication;
 - (BOOL)downloadRemotePaths:(NSArray *)remotePaths toLocalPaths:(NSArray *)localPaths;
 @end
@@ -220,8 +226,26 @@ int main(int argc,char**argv){@autoreleasepool{
     ok=[remote downloadRemotePaths:remotePaths toLocalPaths:localPaths];
     if(ok){printf("FAIL: a response with a file more than asked was accepted\n");failed++;}
     if(leftovers()){printf("FAIL: a refused response left %lu temporary files\n",(unsigned long)leftovers());failed++;}
+
+    // Three files, and the server lost the one in the middle.
+    NSArray *remoteThree=[remotePaths arrayByAddingObject:@"1/11.dcm"], *localThree=@[localPaths[0],[cache stringByAppendingPathComponent:@"lost.dcm"],[cache stringByAppendingPathComponent:@"11.dcm"]];
+    for (NSString *path in localPaths) [NSFileManager.defaultManager removeItemAtPath:path error:NULL];
+    mode=3;attempts=0;retryable=YES;
+    ok=[remote downloadRemotePaths:remoteThree toLocalPaths:localThree];
+    BOOL others=[[NSData dataWithContentsOfFile:localThree[0]] isEqualToData:content(0)] && [[NSData dataWithContentsOfFile:localThree[2]] isEqualToData:content(2)];
+    if(ok || attempts!=1 || !others || [NSFileManager.defaultManager fileExistsAtPath:localThree[1]]){
+        printf("FAIL: a file the server lost: returned %d after %d attempts, the others whole %d\n",ok,attempts,others);failed++;}
+    if(leftovers()){printf("FAIL: a file the server lost left %lu temporary files\n",(unsigned long)leftovers());failed++;}
+
+    // An independent database, as one a thread works with: no address, no port.
+    RemoteDicomDatabase *independent=[RemoteDicomDatabase new];
+    independent.tempDirPath=remote.tempDirPath;independent.mainDatabase=remote;
+    for (NSString *path in localPaths) [NSFileManager.defaultManager removeItemAtPath:path error:NULL];
+    mode=0;attempts=0;
+    ok=[independent downloadRemotePaths:remotePaths toLocalPaths:localPaths];
+    if(!ok || attempts!=1 || !whole() || ![askedHost isEqual:@"127.0.0.1:1"]){printf("FAIL: an independent database asked %s: returned %d, files whole %d\n",askedHost.UTF8String,ok,whole());failed++;}
     if(failed) return 1;
-    puts("ok: one attempt downloads every file, a cut response is sent again whole, an extra file is refused");
+    puts("ok: one attempt downloads every file, a cut response is sent again whole, an extra file is refused, a lost file is the only one missing, an independent database asks through the main one");
     return 0;
 }}
 '''
@@ -249,6 +273,8 @@ public final class DatabaseTransport {
     @objc var password: String? = nil
     @objc var address: String? = nil
     @objc var port: Int = 0
+    @objc var mainDatabase: Any? = nil
+    func isMainDatabase() -> Bool { mainDatabase == nil }
     private var _tempDirPath: String? = nil
     @objc(tempDirPath) func tempDirPath() -> String! { return _tempDirPath }
     @objc(setTempDirPath:) func setTempDirPath(_ path: String?) { _tempDirPath = path }
@@ -267,6 +293,7 @@ def swift_harness(objc):
 @property BOOL authenticationKnown, requiresAuthenticatedRequests;
 @property(copy) NSString *password,*address,*tempDirPath;
 @property NSInteger port;
+@property(retain) id mainDatabase;
 - (BOOL)prepareAuthentication;
 - (BOOL)downloadRemotePaths:(NSArray *)remotePaths toLocalPaths:(NSArray *)localPaths;
 @end

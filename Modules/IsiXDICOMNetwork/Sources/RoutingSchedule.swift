@@ -28,12 +28,10 @@ public enum RoutingSchedule {
         rules.filter { $0.isActivated && isScheduled($0) }
     }
 
-    /// Whether a rule's schedule can be worked out. A rule asking for a time
-    /// window without both times runs now.
+    /// A missing endpoint must not turn a time window into an immediate send.
     public static func isScheduled(_ rule: RoutingRule) -> Bool {
         switch rule.scheduleType {
-        case 1: return true
-        case 2: return rule.fromTime != nil && rule.toTime != nil
+        case 1, 2: return true
         default: return false
         }
     }
@@ -42,8 +40,7 @@ public enum RoutingSchedule {
     public struct Delay: Sendable, Hashable {
         /// Seconds from `date`; 0 or less is at once.
         public var seconds: Int64
-        /// A time window whose times cannot be read: applied at once, and
-        /// said so in the log.
+        /// Skip the rule if its time window cannot be read.
         public var windowIsUnreadable: Bool
     }
 
@@ -59,6 +56,16 @@ public enum RoutingSchedule {
         return Delay(seconds: 0, windowIsUnreadable: true)
     }
 
+    /// When a rule, as it is now, may be applied to images that arrived at
+    /// `arrival`: at `now` or before when it may already, later when its delay
+    /// is not over or its window is closed. Nil when the window cannot be read.
+    public static func date(for rule: RoutingRule, arrival: Date, now: Date, calendar: Calendar = .current) -> Date? {
+        guard isScheduled(rule) else { return now }
+        let start = rule.scheduleType == 1 ? arrival : now
+        let delay = self.delay(for: rule, at: start, calendar: calendar)
+        return delay.windowIsUnreadable ? nil : start.addingTimeInterval(TimeInterval(delay.seconds))
+    }
+
     // MARK: - Time windows (scheduleType 2)
     //
     // A rule with scheduleType 2 routes only between its fromTime and its
@@ -70,6 +77,23 @@ public enum RoutingSchedule {
     // new rule.
 
     static let secondsPerDay = 24 * 60 * 60
+
+    /// The editor and the scheduler must interpret old localized strings alike.
+    /// Use a fixed day so opening the editor on a clock-change day does not
+    /// change a time that falls in the missing hour.
+    public static func pickerDate(_ value: PropertyListValue?, calendar: Calendar = .current) -> Date? {
+        guard let seconds = secondsOfDay(value, calendar: calendar) else { return nil }
+        var anchor = Calendar(identifier: .gregorian)
+        anchor.timeZone = calendar.timeZone
+        return anchor.date(from: DateComponents(year: 2001, month: 1, day: 15,
+                                                hour: seconds / 3600, minute: seconds / 60 % 60, second: seconds % 60))
+    }
+
+    /// A local wall time, independent of the current regional settings.
+    public static func storedTime(_ date: Date, calendar: Calendar = .current) -> String {
+        let time = calendar.dateComponents([.hour, .minute, .second], from: date)
+        return String(format: "%02d:%02d:%02d", time.hour!, time.minute!, time.second!)
+    }
 
     /// The time of day `value` names, in seconds after midnight of
     /// `calendar`'s time zone; nil when it cannot be read.
@@ -100,6 +124,7 @@ public enum RoutingSchedule {
     private static func timeFormatters(_ calendar: Calendar) -> [DateFormatter] {
         func formatter(_ configure: (DateFormatter) -> Void) -> DateFormatter {
             let formatter = DateFormatter()
+            formatter.locale = calendar.locale ?? .current
             formatter.calendar = calendar
             formatter.timeZone = calendar.timeZone
             configure(formatter)

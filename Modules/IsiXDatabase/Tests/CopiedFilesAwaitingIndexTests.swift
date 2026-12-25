@@ -56,6 +56,71 @@ import Testing
         copied.settle(ran: true, cancelled: false)
     }
 
+    @Test func publishOnlyCompleteSourceCopies() throws {
+        let (folder, _, files) = try database(files: 1)
+        let fm = FileManager.default
+        defer { try? fm.removeItem(atPath: folder) }
+        let destination = folder + "/copied.dcm"
+        for readOnly in [true, false] {
+            #expect(throws: (any Error).self) {
+                try DatabaseFileCopy.copy(folder + "/missing", to: destination, readOnly: readOnly)
+            }
+            try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: files[0])
+            #expect(throws: (any Error).self) { try DatabaseFileCopy.copy(files[0], to: destination, readOnly: readOnly) }
+            #expect(!fm.fileExists(atPath: destination))
+            try fm.setAttributes([.posixPermissions: 0o400], ofItemAtPath: files[0])
+            try DatabaseFileCopy.copy(files[0], to: destination, readOnly: readOnly)
+            #expect(fm.contents(atPath: destination) == Data("copy 0".utf8))
+            #expect(throws: (any Error).self) { try DatabaseFileCopy.copy(files[0], to: destination, readOnly: readOnly) }
+            try fm.removeItem(atPath: destination)
+        }
+        #expect(throws: POSIXError.self) {
+            try DatabaseFileCopy.publish(destination) { temporary in
+                try Data([42]).write(to: URL(fileURLWithPath: temporary))
+                throw POSIXError(.ENOSPC)
+            }
+        }
+        #expect(!fm.fileExists(atPath: destination))
+        // On a volume without exclusive rename: the first is placed, the next refused.
+        for value in [1, 2] as [UInt8] {
+            let write = { try DatabaseFileCopy.publish(destination, rename: .stepped()) { try Data([value]).write(to: URL(fileURLWithPath: $0)) } }
+            if value == 1 { try write() } else { #expect(throws: POSIXError(.EEXIST)) { try write() } }
+            #expect(fm.contents(atPath: destination) == Data([1]))
+        }
+        #expect(try fm.contentsOfDirectory(atPath: folder).allSatisfy { !$0.hasPrefix(".copy-") })
+    }
+
+    @Test func copyAHeaderAndItsImageTogetherOrNotAtAll() throws {
+        let (folder, _, _) = try database(files: 0)
+        let fm = FileManager.default
+        defer { try? fm.removeItem(atPath: folder) }
+        let header = folder + "/volume.hdr", image = folder + "/volume.img"
+        try Data("header".utf8).write(to: URL(fileURLWithPath: header))
+        try Data("voxels".utf8).write(to: URL(fileURLWithPath: image))
+        let stored = folder + "/12.hdr", storedImage = folder + "/12.img"
+        func copy(_ image: String?) throws {
+            try DatabaseFileCopy.copyPair(header: header, image: image, to: stored, beside: storedImage, readOnly: false)
+        }
+        func left() throws -> [String] { try fm.contentsOfDirectory(atPath: folder).filter { $0.hasPrefix("12") || $0.hasPrefix(".copy-") } }
+
+        // No image, or one that cannot be read.
+        #expect(throws: (any Error).self) { try copy(nil) }
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: image)
+        #expect(throws: (any Error).self) { try copy(image) }
+        #expect(try left().isEmpty)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: image)
+        // The second file: the image copied before it goes.
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: header)
+        #expect(throws: (any Error).self) { try copy(image) }
+        #expect(try left().isEmpty)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: header)
+
+        try copy(image)
+        #expect(fm.contents(atPath: stored) == Data("header".utf8))
+        #expect(fm.contents(atPath: storedImage) == Data("voxels".utf8))
+        #expect(fm.fileExists(atPath: header) && fm.fileExists(atPath: image))
+    }
+
     @Test func writingDownCostsLittleBesideACopy() throws {
         let (folder, journal, _) = try database(files: 0)
         defer { try? FileManager.default.removeItem(atPath: folder) }

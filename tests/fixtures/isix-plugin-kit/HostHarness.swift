@@ -23,6 +23,7 @@ import AppKit
 import MachO
 @_spi(IsiXHost) import IsiXPluginKit
 import IsiXPluginLoading
+import Synchronization
 
 @MainActor
 final class FakeViewer: IsiXViewerBackend {
@@ -50,12 +51,29 @@ final class FakeViewer: IsiXViewerBackend {
         tokens = Array(repeating: 1, count: sliceCount)
     }
 
-    func geometry(_ slice: Int) -> IsiXImageGeometry {
+    /// The stack turned end for end, and the interval measured again, as the
+    /// application does when it opens a reconstruction.
+    var isReversed = false
+    var interval = 2.0
+    /// The derived series opened, and how many images each has.
+    var derived: [Int] = []
+    /// The unit each was declared in.
+    var derivedUnits: [IsiXValueUnit?] = []
+
+    func openDerivedSeries(_ series: IsiXDerivedSeries) throws -> any IsiXViewerBackend {
+        for image in series.images { _ = try slice(image.sourceSlice, image.sourcePhase) }
+        derived.append(series.images.count)
+        derivedUnits.append(series.valueUnit)
+        return FakeViewer(sliceCount: series.images.count, columns: columns, rows: rows)
+    }
+
+    func geometry(_ shown: Int) -> IsiXImageGeometry {
+        let slice = isReversed ? slices.count - 1 - shown : shown
         let normal = rowDirection.cross(columnDirection)
         return IsiXImageGeometry(columns: columns, rows: rows, columnSpacing: 0.75, rowSpacing: 0.5,
                                  imagePosition: IsiXVector3(x: -10, y: 20, z: 30) + normal * (2.0 * Double(slice)),
                                  rowDirection: rowDirection, columnDirection: columnDirection,
-                                 sliceThickness: 2, sliceInterval: 2, sliceLocation: 2 * Double(slice))
+                                 sliceThickness: 2, sliceInterval: isReversed ? -interval : interval, sliceLocation: 2 * Double(slice))
     }
 
     private func slice(_ slice: Int?, _ phase: Int?) throws -> Int {
@@ -581,6 +599,8 @@ class FakeHost: IsiXHostBackend {
 final class FakeDatabaseHost: FakeHost, IsiXDatabaseBackend {
     var known: Set<String> = []
     var opened4D: [[String]] = []
+    /// The derived series asked for.
+    var derived: [IsiXDerivedSeriesRequest] = []
 
     func databaseSelection() throws -> IsiXDatabaseSelection { throw IsiXPluginError.noDatabase }
     func studies(matching query: IsiXStudyQuery) throws -> [IsiXStudy] { throw IsiXPluginError.noDatabase }
@@ -597,7 +617,10 @@ final class FakeDatabaseHost: FakeHost, IsiXDatabaseBackend {
     func addStudies(_ studyInstanceUIDs: [String], toAlbum name: String) throws { throw IsiXPluginError.noDatabase }
     func removeStudies(_ studyInstanceUIDs: [String], fromAlbum name: String) throws { throw IsiXPluginError.noDatabase }
     func importFilesNow(at urls: [URL]) throws -> IsiXImportResult { throw IsiXPluginError.noDatabase }
-    func writeDerivedSeriesNow(_ request: IsiXDerivedSeriesRequest) throws -> [URL] { throw IsiXPluginError.noDatabase }
+    func writeDerivedSeriesNow(_ request: IsiXDerivedSeriesRequest) throws -> [URL] {
+        derived.append(request)
+        return request.images.indices.map { URL(fileURLWithPath: "/derived-\($0)") }
+    }
 
     func openViewer(forSeries seriesInstanceUID: String) throws -> (any IsiXViewerBackend)? {
         guard known.contains(seriesInstanceUID) else { throw IsiXPluginError.notFound("series \(seriesInstanceUID)") }
@@ -635,6 +658,59 @@ final class FormerDatabaseHost: FakeHost, IsiXDatabaseBackend {
     func importFilesNow(at urls: [URL]) throws -> IsiXImportResult { throw IsiXPluginError.noDatabase }
     func writeDerivedSeriesNow(_ request: IsiXDerivedSeriesRequest) throws -> [URL] { throw IsiXPluginError.noDatabase }
     func openViewer(forSeries seriesInstanceUID: String) throws -> (any IsiXViewerBackend)? { throw IsiXPluginError.noDatabase }
+}
+
+/// A host with the network: a send takes 5 ms a file and stops after the one
+/// its thread is cancelled in, as the application's does, and a query answers
+/// only when `answers` says so.
+@MainActor
+final class FakeNetworkHost: FakeHost, IsiXNetworkBackend {
+    /// The files sent, and the queries that ended, by node.
+    nonisolated let done = Mutex<[String: Int]>([:])
+    nonisolated let answers = DispatchSemaphore(value: 0)
+
+    nonisolated func networkNodes() throws -> [IsiXDICOMNode] { [] }
+    nonisolated func send(_ request: IsiXSendRequest, toNode id: String) throws -> IsiXSendResult {
+        var sent = 0
+        for _ in request.files {
+            Thread.sleep(forTimeInterval: 0.005)
+            sent += 1
+            done.withLock { $0[id] = sent }
+            if Thread.current.isCancelled { break }
+        }
+        return IsiXSendResult(sent: sent, failed: request.files.count - sent, failureReason: nil)
+    }
+    nonisolated func find(_ query: IsiXNetworkQuery, onNode id: String) throws -> [IsiXQueryMatch] {
+        done.withLock { $0[id] = 0 }
+        _ = answers.wait(timeout: .now() + 10)
+        done.withLock { $0[id] = 1 }
+        return []
+    }
+}
+
+/// The network calls of a plugin's tasks, cancelled and not.
+@MainActor
+func exerciseNetwork(_ url: URL) -> [String: Any] {
+    var network: [String: Any] = [:]
+    let host = FakeNetworkHost()
+    guard let runtime = load(url, entry: "ProbePlugins.NetworkPlugin", host: host,
+                             capabilities: [.networkSend, .networkQuery], output: &network) else { return network }
+    func done(_ node: String) -> Int? { host.done.withLock { $0[node] } }
+    func cancel(_ name: String) { host.listedTasks.first { $0.name == name }?.cancel() }
+    cancel("early")
+    spin { (done("half-way") ?? 0) >= 3 && done("query") != nil }
+    cancel("half-way")
+    let sent = done("half-way") ?? 0
+    cancel("query")
+    spin { runtime.runningTaskCount == 0 }
+    network["record"] = describe(runtime.instance)
+    network["early"] = done("early") ?? 0
+    // The file on its way when the send was cancelled, and none after it.
+    network["filesAfterCancel"] = (done("half-way") ?? 0) - sent
+    network["queryAnswered"] = done("query") ?? -1
+    host.answers.signal()
+    runtime.deactivate()
+    return network
 }
 
 /// Whether dyld has mapped the file at `path` into this process.
@@ -880,6 +956,21 @@ func run() -> [String: Any] {
     }
     probe["shortcutTask"] = shortcutTask
 
+    // The events of the database, each to a plugin that declared what it needs.
+    var databaseEvents: [String: Any] = [:]
+    for (name, capabilities) in [("declared", [IsiXCapability.databaseRead, .databaseArrival]), ("read", [.databaseRead]),
+                                 ("arrival", [.databaseArrival])] {
+        var output: [String: Any] = [:]
+        guard let runtime = load(arguments[1], entry: "ProbePlugins.DatabaseEventPlugin", host: FakeHost(), capabilities: Set(capabilities),
+                                 output: &output) else { continue }
+        runtime.deliver(.imagesAdded(IsiXImagesAdded(images: [], sopInstanceUIDsByCallingAETitle: [:], isComplete: true)))
+        runtime.deliver(.studyArrived(IsiXStudyArrival(study: IsiXStudy(studyInstanceUID: "1.2", patientID: nil, patientName: nil,
+                                                                        studyDescription: nil, studyDate: nil, modalities: [], seriesCount: 1))))
+        databaseEvents[name] = describe(runtime.instance)
+        runtime.deactivate()
+    }
+    probe["databaseEvents"] = databaseEvents
+
     // Several series in one viewer: what the kit refuses itself, what the
     // host answers, the order kept, and the capabilities the call needs.
     var fourD: [String: Any] = [:]
@@ -914,6 +1005,22 @@ func run() -> [String: Any] {
         runtime.deactivate()
     }
     probe["fourD"] = fourD
+
+    // A derived series: what the kit refuses before the host writes anything.
+    var derivedSeries: [String: Any] = [:]
+    for (name, capabilities) in [("", [.databaseModality]), ("Undeclared", [])] as [(String, Set<IsiXCapability>)] {
+        let derivedHost = FakeDatabaseHost()
+        if let runtime = load(arguments[1], entry: "ProbePlugins.DerivedSeriesPlugin", host: derivedHost,
+                              capabilities: capabilities.union([.databaseRead, .databaseImport]), output: &declared) {
+            derivedSeries["record" + name] = describe(runtime.instance)
+            runtime.deactivate()
+        }
+        derivedSeries["written" + name] = derivedHost.derived.map { request in
+            "window \(request.windowLevel.map { "\($0.center) \($0.width)" } ?? "none"), \(request.geometries?.count ?? 0) geometries"
+                + (request.keepsSourceModality ? ", modality of \(request.sourceSOPInstanceUID ?? "none")" : "")
+        }
+    }
+    probe["derivedSeries"] = derivedSeries
 
     // ROI colour and opacity: set on creation and by an update, the
     // application's default left alone when nil, refused out of 0...1 and
@@ -1069,6 +1176,55 @@ func run() -> [String: Any] {
     }
     probe["volume"] = volumeProbe
 
+    // Results given with the geometry they were computed from: the stack as
+    // it was read, its interval measured again, and turned end for end.
+    var sourceChecks: [String: Any] = [:]
+    for (key, capabilities): (String, Set<IsiXCapability>) in [
+        ("declared", [.viewerRead, .viewerWrite, .roi, .roiBatch, .viewerMask, .viewerSource, .viewerUnit]),
+        ("undeclared", [.viewerRead, .viewerWrite, .roi, .roiBatch, .viewerMask])] {
+        let sourceHost = FakeHost()
+        let sourceViewer = FakeViewer()
+        sourceHost.viewers = [sourceViewer]
+        var output: [String: Any] = [:]
+        if let runtime = load(arguments[1], entry: "ProbePlugins.SourceGeometryPlugin", host: sourceHost, capabilities: capabilities,
+                              output: &output) {
+            var lines: [String] = []
+            func deliver(_ command: String, _ state: String) {
+                sourceViewer.masks.removeAll()
+                sourceViewer.stored.removeAll()
+                sourceViewer.derived.removeAll()
+                do { try runtime.run(commandID: command) } catch { lines.append("\(command) threw \(message(error))") }
+                lines.append("\(state) \(command): \(describe(runtime.instance)) made \(sourceViewer.masks.count) "
+                             + "\(sourceViewer.stored.count) \(sourceViewer.derived.count)")
+            }
+            deliver("read", "as read")
+            deliver("checked", "as read")
+            deliver("short", "as read")
+            sourceViewer.interval = 2.5
+            deliver("checked", "interval")
+            sourceViewer.isReversed = true
+            deliver("checked", "reversed")
+            deliver("unchecked", "reversed")
+            sourceViewer.isReversed = false
+            sourceViewer.slices.removeLast()
+            deliver("checked", "fewer")
+            output["lines"] = lines
+            sourceViewer.derivedUnits.removeAll()
+            do { try runtime.run(commandID: "units") } catch { output["units"] = message(error) }
+            output["units"] = "\(describe(runtime.instance)) opened " + sourceViewer.derivedUnits.map {
+                switch $0 {
+                case nil: "none"
+                case .source: "the source's"
+                case .named(let unit): unit
+                @unknown default: "another"
+                }
+            }.joined(separator: "|")
+            runtime.deactivate()
+        }
+        sourceChecks[key] = output
+    }
+    probe["source"] = sourceChecks
+
     // Input and drawing: what the image view of a viewer gives the plugins.
     let interactionHost = FakeHost()
     let shown = FakeViewer()
@@ -1143,6 +1299,7 @@ func run() -> [String: Any] {
         openedViewer["record"] = describe(plugin)
     }
     probe["openedViewer"] = openedViewer
+    probe["network"] = exerciseNetwork(arguments[1])
     result["probe"] = probe
 
     // Bundles refused before loading: none of their code may be mapped.

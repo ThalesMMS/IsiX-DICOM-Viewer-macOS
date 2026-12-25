@@ -12,6 +12,22 @@ import Foundation
 import Testing
 @testable import IsiXDICOMNetwork
 
+@Suite struct AutoretrieveInTransferTests {
+
+    @Test func aStudyWithoutANumberOfImagesIsAskedForOnce() {
+        #expect(AutoretrieveInTransfer.asks(count: 0, inTransfer: nil))
+        #expect(!AutoretrieveInTransfer.asks(count: 0, inTransfer: 0))
+        #expect(!AutoretrieveInTransfer.asks(count: 0, inTransfer: 120))
+    }
+
+    @Test func aKnownNumberAsksAgainOnlyWhenItChanged() {
+        #expect(AutoretrieveInTransfer.asks(count: 120, inTransfer: nil))
+        #expect(!AutoretrieveInTransfer.asks(count: 120, inTransfer: 120))
+        #expect(AutoretrieveInTransfer.asks(count: 150, inTransfer: 120))
+        #expect(AutoretrieveInTransfer.asks(count: 120, inTransfer: 0))
+    }
+}
+
 @Suite struct AutoretrieveImportGraceTests {
 
     @Test func aStudyThatArrivedIsNotAskedForAgainWhileTheImportCatchesUp() {

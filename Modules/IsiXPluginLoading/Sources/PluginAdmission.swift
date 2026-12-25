@@ -76,6 +76,24 @@ public enum PluginAdmission {
         isManaged(url.path)
     }
 
+    /// A row identifies the directory entry itself, even if it is an alias to
+    /// a bundle elsewhere. Older callers have only the display name or the
+    /// filename. They may act only if that identifies a single installation.
+    public static func managementPaths(matching identifier: String, in folders: [String]) -> [String] {
+        guard !identifier.isEmpty else { return [] }
+        let isPath = (identifier as NSString).isAbsolutePath
+        let isFilename = isManaged(identifier)
+        var matches = [String]()
+        for folder in folders {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [] where isManaged(name) {
+                let path = (folder as NSString).appendingPathComponent(name)
+                let key = isPath ? path : (isFilename ? name : (name as NSString).deletingPathExtension)
+                if key == identifier { matches.append(path) }
+            }
+        }
+        return matches
+    }
+
     /// Whether a path the application is asked to open is a plugin bundle.
     /// Such a path goes to the plugin installation, which takes or refuses it,
     /// and never to the database import.

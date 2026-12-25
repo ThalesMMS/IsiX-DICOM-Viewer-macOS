@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXDICOMNetwork
 import IsiXPreferences
 
 /// C's conversion of a double to long, without Swift's trap: the value is
@@ -47,6 +48,14 @@ private func ayLong(_ value: Double) -> Int {
     if value >= 9223372036854775807.0 { return Int.max }
     if value <= -9223372036854775808.0 { return Int.min }
     return Int(value)
+}
+
+/// The pixels of an image. A capture of the viewer and what the preview renders
+/// have them in a bitmap already: a TIFF made of one, only to be read back,
+/// left a block as large as the image in memory after its pool was drained.
+private func ayBitmap(_ image: NSImage?) -> NSBitmapImageRep? {
+    if let bitmap = image?.representations.first as? NSBitmapImageRep { return bitmap }
+    return image?.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) }
 }
 
 /// `[NSString stringWithFormat: @"%@", object]`: "(null)" for nil.
@@ -150,6 +159,9 @@ public final class AYNSImageToDicom: NSObject {
     @objc public var prepareForDCMTK: Bool = false
     @objc public var previewImages: NSMutableArray!
     @objc public var annotatedPreviewImages: NSMutableArray!
+    /// Where a grayscale job keeps the pictures of its preview, in files. With
+    /// none set they go whole to the two arrays above, all of them in memory.
+    var captures: DICOMPrintCaptures?
 
     public override init() {
         super.init()
@@ -449,7 +461,7 @@ public final class AYNSImageToDicom: NSObject {
     @objc(_createDicomImageWithViewer:toDestinationPath:asColorPrint:withAnnotations:)
     func _createDicomImage(with viewer: ViewerController!, toDestinationPath destPath: String!, asColorPrint colorPrint: Bool, withAnnotations annotations: Bool) -> String! {
         let imageView = viewer?.imageView()
-        var currentImage: NSImage? = nil
+        var currentImage: NSImage? = nil, annotatedImage: NSImage? = nil
         if self.prepareForDCMTK {
             let originalAnnotations = Int(imageView?.annotationType ?? 0)
             var missing = false
@@ -459,15 +471,20 @@ public final class AYNSImageToDicom: NSObject {
                     imageView?.annotationType = Int32(annotNone)
                     imageView?.display()
                     currentImage = imageView?.nsimage()
-                    imageView?.annotationType = Int32(annotFull)
+                    // At the level the viewer shows, which may keep the patient's
+                    // name off; all of them when it shows none, for the images
+                    // the user asks them for in the preview.
+                    imageView?.annotationType = Int32(truncatingIfNeeded: originalAnnotations == annotNone ? annotFull : originalAnnotations)
                     imageView?.display()
-                    let annotated = imageView?.nsimage()
-                    guard let currentImage = currentImage, let annotated = annotated else {
+                    annotatedImage = imageView?.nsimage()
+                    guard let currentImage = currentImage, let annotatedImage = annotatedImage else {
                         missing = true
                         return
                     }
-                    self.previewImages?.add(currentImage)
-                    self.annotatedPreviewImages?.add(annotated)
+                    if self.captures == nil {
+                        self.previewImages?.add(currentImage)
+                        self.annotatedPreviewImages?.add(annotatedImage)
+                    }
                 }
             } catch {
                 raised = error as NSError
@@ -488,11 +505,19 @@ public final class AYNSImageToDicom: NSObject {
             //
             let exportDCM = DICOMExport()
             exportDCM.setSourceFile(imageView?.imageObj()?.value(forKey: "completePath") as? String)
+            // The file has the picture asked for; the other is only kept.
+            let filmImage = annotations ? annotatedImage : currentImage
+            let otherCapture = captures == nil ? nil : self.filmCapture(self._convertRGB(toGrayscale: annotations ? currentImage : annotatedImage))
             var rawImage: rawData
             if colorPrint {
-                rawImage = self._convertImage(toBitmap: currentImage)
+                rawImage = self._convertImage(toBitmap: filmImage)
             } else {
-                rawImage = self._convertRGB(toGrayscale: currentImage)
+                rawImage = self._convertRGB(toGrayscale: filmImage)
+            }
+            if captures != nil {
+                let filmCapture = self.filmCapture(rawImage)
+                if !self.keepCaptures(plain: annotations ? otherCapture : filmCapture, annotated: annotations ? filmCapture : otherCapture,
+                                      color: DICOMPrintPreview.hasColor(currentImage)) { return nil }
             }
             _ = exportDCM.setPixelData(m_ImageDataBytes.map { UnsafeMutablePointer(mutating: $0.bytes.assumingMemoryBound(to: UInt8.self)) },
                                    samplesPerPixel: colorPrint ? 3 : 1,
@@ -520,16 +545,67 @@ public final class AYNSImageToDicom: NSObject {
         if (images?.count ?? 0) != (files?.count ?? 0) { return nil }
         let written = NSMutableArray()
         for index in 0..<(images?.count ?? 0) {
-            let bitmap = self._convertRGB(toGrayscale: images.object(at: index) as? NSImage)
-            if bitmap.width <= 0 || bitmap.height <= 0 || (m_ImageDataBytes?.length ?? 0) == 0 { return nil }
-            let exporter = DICOMExport()
-            exporter.setSourceFile(files.object(at: index) as? String)
-            _ = exporter.setPixelData(UnsafeMutablePointer(mutating: m_ImageDataBytes!.bytes.assumingMemoryBound(to: UInt8.self)), samplesPerPixel: 1, bitsPerSample: 8, width: bitmap.width, height: bitmap.height)
-            let output = exporter.writeDCMFile(self.generateUniqueFileName(path))
-            if (output as NSString?)?.length ?? 0 == 0 { return nil }
-            written.add(output as Any)
+            guard let output = writeFilmImage(images.object(at: index) as? NSImage, sourceFile: files.object(at: index) as? String,
+                                              destinationPath: path) else { return nil }
+            written.add(output)
         }
         return written
+    }
+
+    /// The files of the film images of a job, as the user left them in the
+    /// preview; nil when one could not be written. `files` are those written
+    /// when the images were captured: an image that was not edited is printed
+    /// from its own.
+    func writeCaptures(_ edits: DICOMPrintEdits, sourceFiles files: [String], destinationPath path: String) -> [String]? {
+        guard let captures, captures.count == files.count, edits.count == files.count else { return nil }
+        let picture = DICOMPrintPreview.picture(from: captures)
+        var written: [String] = []
+        for (index, file) in files.enumerated() {
+            if edits.isUnedited(index) {
+                written.append(file)
+                continue
+            }
+            let output = autoreleasepool {
+                writeFilmImage(DICOMPrintPreview.image(at: index, edits: edits, picture: picture), sourceFile: file, destinationPath: path)
+            }
+            guard let output else { return nil }
+            written.append(output)
+        }
+        return written
+    }
+
+    /// The file of one film image, with the header of `file`. The conversion
+    /// leaves several copies of the picture, which go before the next image.
+    private func writeFilmImage(_ image: NSImage?, sourceFile file: String?, destinationPath path: String!) -> String? {
+        autoreleasepool {
+            let bitmap = self._convertRGB(toGrayscale: image)
+            guard bitmap.width > 0, bitmap.height > 0, let bytes = m_ImageDataBytes, bytes.length > 0 else { return nil }
+            let exporter = DICOMExport()
+            exporter.setSourceFile(file)
+            _ = exporter.setPixelData(UnsafeMutablePointer(mutating: bytes.bytes.assumingMemoryBound(to: UInt8.self)), samplesPerPixel: 1, bitsPerSample: 8, width: bitmap.width, height: bitmap.height)
+            guard let output = exporter.writeDCMFile(self.generateUniqueFileName(path)), !output.isEmpty else { return nil }
+            return output
+        }
+    }
+
+    /// Puts the two pictures of an image in the files of the job; false when
+    /// they could not be.
+    private func keepCaptures(plain: DICOMPrintCapture?, annotated: DICOMPrintCapture?, color: Bool) -> Bool {
+        guard let plain, let annotated else { return false }
+        do {
+            try captures?.append(plain: plain, annotated: annotated, color: color)
+            return true
+        } catch {
+            NSLog("DICOM print could not keep the pictures of the preview: %@", LogText.error(error))
+            return false
+        }
+    }
+
+    /// The picture the last conversion to grayscale left, whose size is `size`.
+    private func filmCapture(_ size: rawData) -> DICOMPrintCapture? {
+        // An odd number of pixels is padded with a byte.
+        guard size.width > 0, size.height > 0, let bytes = m_ImageDataBytes, bytes.length >= size.width * size.height else { return nil }
+        return DICOMPrintCapture(width: size.width, height: size.height, pixels: Data(bytes: bytes.bytes, count: size.width * size.height))
     }
 
     @objc(generateUniqueFileName:)
@@ -600,7 +676,7 @@ public final class AYNSImageToDicom: NSObject {
     //********************************************************************************************
     @objc(_convertRGBToGrayscale:)
     func _convertRGB(toGrayscale image: NSImage!) -> rawData {
-        let imageRepresentation = image?.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) }
+        let imageRepresentation = ayBitmap(image)
 
         var rawImage = rawData()
         rawImage.bytesWritten = 0

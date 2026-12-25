@@ -1,3 +1,13 @@
+//  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS)
+//
+//  This file is free software: you can redistribute it and/or modify it under the
+//  terms of the GNU Lesser General Public License as published by the Free
+//  Software Foundation, version 3 of the License.
+//
+//  It is distributed in the hope that it will be useful, but WITHOUT ANY
+//  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+//  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
+
 import CoreData
 import Foundation
 
@@ -465,8 +475,8 @@ final class StudyToolbox {
                 }
                 return text.isEmpty ? "(empty)" : text
             }
-            // Only values and object IDs are fetched, never the studies or series themselves:
-            // materialising those froze the Horos window on large databases.
+            // From a store on disk only values and object IDs are fetched, never the studies or series
+            // themselves: materialising those froze the Horos window on large databases.
             if let relationship = field.toManyRelationship, let attribute = field.toManyAttribute {
                 guard let link = database.studyEntity.relationshipsByName[relationship],
                       let entity = link.destinationEntity?.name, let inverse = link.inverseRelationship else {
@@ -481,6 +491,19 @@ final class StudyToolbox {
                         let member = NSPredicate(format: "ANY %K == %@", argumentArray: [relationship, related])
                         let studies = try studyIDs(NSCompoundPredicate(andPredicateWithSubpredicates: [predicate, member]))
                         if !studies.isEmpty { studiesByValue[key(related.value(forKey: attribute)), default: []].formUnion(studies) }
+                    }
+                } else if database.context.persistentStoreCoordinator?.persistentStores.allSatisfy({ $0.type == NSInMemoryStoreType }) ?? false {
+                    // Series of a copy in memory, which has no index: a fetch by study would compare
+                    // every series with every study. Each study already has its series at hand.
+                    let request = fetchRequest(predicate)
+                    request.fetchLimit = scanLimit
+                    let studies = try database.context.fetch(request)
+                    scanned = studies.count
+                    capped = scanned >= scanLimit
+                    for study in studies {
+                        for case let related as NSManagedObject in (study.value(forKey: relationship) as? NSSet) ?? [] {
+                            studiesByValue[key(related.value(forKey: attribute)), default: []].insert(study.objectID)
+                        }
                     }
                 } else {
                     // Series: their value and owning study, a slice of studies at a time.

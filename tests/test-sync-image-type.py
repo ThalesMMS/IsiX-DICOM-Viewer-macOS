@@ -196,6 +196,21 @@ if revision is None:
     # receiver's current image.
     window_level=(root/'Horos/Sources/DCMView+WindowLevel.swift').read_text(encoding='utf-8')
     assert 'SliceSynchronizer.nearestLocation(count: fileCount, current: Int(self.horos_curImage), target: message.location,' in window_level, 'the fallback sync ignores the current sub-stack'
+    # Two series locked by hand: told where the other stands, not that it was
+    # scrolled, a view stays; and a series that changes opens level with the other.
+    stays = window_level[window_level.index('if diff == 0, fusedPair == nil, let correction, let otherView'):][:900]
+    assert 'SliceSynchronizer.showsNearest(to: here - correction, shown: message.location' in stays and 'index = prevImage' in stays, \
+        'opening a series moves the exam locked with it'
+    load = (root / 'Horos/Sources/ViewerSeriesLoad.swift').read_text(encoding='utf-8')
+    assert load.index('settingsPropagator.followSeriesLockPlane()') < load.index('if !placed { goLevelWithLockedViewer() }') \
+        < load.index('horos_imageView?.becomeMainWindow()'), 'the others are told of the first slice before the series goes level with them'
+    # So does one that opens in a new viewer, before the viewers hear each other again.
+    loader = (root / 'Horos/Sources/ViewerSeriesLoader.swift').read_text(encoding='utf-8')
+    opens = loader[loader.index('DCMView.setDontListenToSyncMessage(true)'):loader.index('DCMView.setDontListenToSyncMessage(false)')]
+    for made in ('createdViewer = allocateViewer(', 'movieController = allocateViewer('):
+        assert 'horosSeriesLoad.goLevelWithLockedViewer()' in opens[opens.index(made):][:500], 'a new viewer moves the exam locked with it'
+    assert opens.index('createdViewer?.flipDataSeries(') < opens.index('createdViewer?.horosSeriesLoad.goLevelWithLockedViewer()'), \
+        'the slice of a new viewer is turned over after it goes level'
     synchronizer=(root/'Modules/IsiXImaging/Sources/ViewerNavigation/SliceSynchronizer.swift').read_text(encoding='utf-8')
     location=synchronizer[synchronizer.index('public static func nearestLocation('):]
     assert 'let expected = expectedIndex(current: current, count: count, target: target, position: corrected)' in location
@@ -207,7 +222,7 @@ with tempfile.TemporaryDirectory(prefix='horos-sync-type-') as d:
   # (ViewGeometry), compiled with the methods.
   (p/'main.swift').write_text(harness_defaults.SWIFT + code)
   geometry=sorted(str(f) for f in (root/'Modules/IsiXImaging/Sources/ViewGeometry').glob('*.swift'))
-  geometry.append(str(root/'Modules/IsiXImaging/Sources/ViewerNavigation/SliceSynchronizer.swift'))
+  geometry+=[str(root/'Modules/IsiXImaging/Sources'/f) for f in ('ViewerNavigation/SliceSynchronizer.swift','Geometry/ImagePlaneCoordinates.swift')]
   subprocess.run(['xcrun','swiftc','-Onone','-sanitize=undefined',str(p/'main.swift'),*geometry,'-o',str(p/'test')],check=True)
  else:
   (p/'test.m').write_text(code + harness_defaults.OBJC)

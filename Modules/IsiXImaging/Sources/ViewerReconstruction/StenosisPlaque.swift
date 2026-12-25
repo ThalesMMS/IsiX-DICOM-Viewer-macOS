@@ -26,6 +26,12 @@ import Foundation
 /// outer wall a threshold can find: it reaches the limit of the section, and
 /// the section is left out of the plaque, and counted.
 ///
+/// A section without contrast at the centerline has no lumen to start from.
+/// In an occlusion the vessel is all plaque, and its volume belongs to that
+/// of the stretch: the vessel is then found from the centerline (see
+/// `occludedWall(values:size:settings:limits:contrast:)`), unless something
+/// in it is as bright as a lumen, and the section is counted as one of these.
+///
 /// The bands read intensities, not tissue. The blur of a CT puts between the
 /// lumen and the plaque a rim of samples of every intensity between the two,
 /// which falls in the bands on the way; plaque at least as bright as the
@@ -50,7 +56,8 @@ extension Stenosis {
     }
 
     /// The vessel of one section: the area within its outer wall, lumen
-    /// included, and that of its plaque in each band, in mm².
+    /// included, and that of its plaque in each band, in mm². In a section
+    /// without contrast at the centerline all of it is plaque.
     public struct Wall: Equatable, Sendable {
         public var vesselArea: Double
         public var plaqueArea: Double
@@ -65,6 +72,38 @@ extension Stenosis {
     /// then joined to something else, and has no outer wall here.
     static func wall(values: [Float], size: Int, lumen: [Bool], settings: Settings, limits: PlaqueLimits) -> Wall? {
         guard lumen.contains(true) else { return nil }
+        return vessel(values: values, size: size, lumen: lumen, settings: settings, limits: limits) { core in
+            zip(lumen, core).map { $0 && $1 }
+        }?.wall
+    }
+
+    /// The vessel of a section without contrast at the centerline, all of it
+    /// plaque: what is brighter than the fat around the centerline, or around
+    /// the tissue nearest to it within a millimetre, as a lumen is looked for.
+    ///
+    /// The centerline may also run in the wall, beside the lumen, which the
+    /// bands would then read as calcium. So a vessel that holds a region as
+    /// bright as the edge of a lumen of `contrast`, the contrast of the
+    /// reference, has no wall here, nor has any without a `contrast` to tell
+    /// it by. Calcium is as bright: an occlusion with calcium is left out too.
+    static func occludedWall(values: [Float], size: Int, settings: Settings, limits: PlaqueLimits, contrast: Float?) -> Wall? {
+        guard let contrast else { return nil }
+        let center = (size / 2) * size + size / 2
+        guard let found = vessel(values: values, size: size, lumen: [Bool](repeating: false, count: values.count), settings: settings, limits: limits, seeds: { core in
+            let seed = nearest(in: core, size: size, to: center, within: Int(1 / settings.pixel))
+            return core.indices.map { $0 == seed }
+        }) else { return nil }
+        let edge = Float(settings.lowerFraction) * contrast
+        let bright = values.indices.map { found.mask[$0] && values[$0] >= edge }
+        let smallest = Int((settings.smallestCalcium / (settings.pixel * settings.pixel)).rounded())
+        return regions(of: bright, size: size, atLeast: smallest).contains(true) ? nil : found.wall
+    }
+
+    /// The vessel joined to the `seeds` among the tissue left once its necks
+    /// are cut, with `lumen` in it, and its areas; nil without a seed, and
+    /// where the vessel reaches the limit of the section.
+    private static func vessel(values: [Float], size: Int, lumen: [Bool], settings: Settings, limits: PlaqueLimits,
+                               seeds: ([Bool]) -> [Bool]) -> (mask: [Bool], wall: Wall)? {
         let c = size / 2
         let reach = settings.maxRadius / settings.pixel
         var tissue = [Bool](repeating: false, count: size * size)
@@ -79,7 +118,7 @@ extension Stenosis {
         let neck = settings.neck / settings.pixel
         let inside = distanceTransform(tissue, size: size)
         let core = inside.map { $0 > neck }
-        let seeds = zip(lumen, core).map { $0 && $1 }
+        let seeds = seeds(core)
         guard seeds.contains(true) else { return nil }
         let kept = Self.reach(of: seeds, through: core, size: size)
         // Back out by the neck: the pixels of the tissue within it of what was kept.
@@ -102,7 +141,7 @@ extension Stenosis {
         }
         let pixelArea = settings.pixel * settings.pixel
         bandAreas = bandAreas.map { $0 * pixelArea }
-        return Wall(vesselArea: Double(vesselCount) * pixelArea, plaqueArea: bandAreas.reduce(0, +), bandAreas: bandAreas)
+        return (vessel, Wall(vesselArea: Double(vesselCount) * pixelArea, plaqueArea: bandAreas.reduce(0, +), bandAreas: bandAreas))
     }
 
     /// The plaque of a stretch, in mm³: each section stands for the step
@@ -113,12 +152,19 @@ extension Stenosis {
         public var plaqueVolume: Double
         /// Lipid-rich or necrotic, fibro-fatty, fibrous, calcium.
         public var bandVolumes: [Double]
-        /// The sections the volumes come from, and those with a lumen whose
-        /// vessel had no outer wall to find, which are left out of them.
+        /// The sections the volumes come from, and how many of them had no
+        /// contrast at the centerline, whose vessel is all plaque.
         public var sectionCount: Int
+        public var occludedCount: Int
+        /// The sections left out of the volumes: those with a lumen whose
+        /// vessel had no outer wall to find, and those with no lumen whose
+        /// vessel could not be told either.
         public var withoutWallCount: Int
+        public var withoutLumenCount: Int
         public var limits: PlaqueLimits
 
+        /// All the sections of the stretch.
+        public var stretchCount: Int { sectionCount + withoutWallCount + withoutLumenCount }
         /// The share of the vessel the plaque takes, in percent.
         public var burden: Double { vesselVolume > 0 ? plaqueVolume / vesselVolume * 100 : 0 }
         /// The share of the plaque each band takes, in percent.
@@ -135,6 +181,8 @@ extension Stenosis {
         for (_, wall) in walls { for (i, area) in wall.bandAreas.enumerated() where i < bands.count { bands[i] += area * step } }
         return Plaque(vesselVolume: walls.map(\.1.vesselArea).reduce(0, +) * step, lumenVolume: walls.map(\.0).reduce(0, +) * step,
                       plaqueVolume: walls.map(\.1.plaqueArea).reduce(0, +) * step, bandVolumes: bands, sectionCount: walls.count,
-                      withoutWallCount: sections.filter { $0.isValid && $0.wall == nil }.count, limits: limits)
+                      occludedCount: sections.filter { !$0.isValid && $0.wall != nil }.count,
+                      withoutWallCount: sections.filter { $0.isValid && $0.wall == nil }.count,
+                      withoutLumenCount: sections.filter { !$0.isValid && $0.wall == nil }.count, limits: limits)
     }
 }

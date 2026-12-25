@@ -18,7 +18,7 @@ assert 'The selected image dimensions cannot be loaded safely.' in unsafe and un
 # a series reloaded as it arrives frees one volume with every reload, and a
 # block that size freed to the allocator stays charged to the application.
 volume = loader[loader.index('let length = block * MemoryLayout<Float>.size'):]
-volume = volume[:volume.index('multiFrame = self.load(')]
+volume = volume[:volume.index('self.load(')]
 assert 'vm_allocate(mach_task_self_, &address' in volume and 'deallocator: releaseVolumePages' in volume and 'malloc(' not in volume, \
     'the volume of a viewer is no longer on pages of its own'
 release = loader[loader.index('private func releaseVolumePages('):]

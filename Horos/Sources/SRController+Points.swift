@@ -55,21 +55,19 @@ extension SRController {
     @discardableResult
     func add2DPoint(_ x: Float, _ y: Float, _ z: Float) -> Bool {
         guard let viewer2D = viewer2DStorage, let pixList = viewer2D.pixList(), pixList.count > 1,
-              let firstDCMPix = pixList.object(at: 0) as? DCMPix else { return false }
-        // compute 2D Coordinates
-        var dc = [Double(x), Double(y), Double(z)]
-        var sc = [Double](repeating: 0, count: 3)
-        srView?.convert3Dto2Dpoint(&dc, &sc)
+              let firstDCMPix = pixList.object(at: 0) as? DCMPix,
+              // compute 2D Coordinates
+              let voxel = srView?.seriesVoxel(atWorld: SIMD3(Double(x), Double(y), Double(z))) else { return false }
 
         // find the slice where we want to introduce the point
-        let sliceNumber = Int(sc[2] + 0.5)
+        let sliceNumber = voxel.slice
 
         guard sliceNumber >= 0 && sliceNumber < pixList.count,
               let sliceROIs = viewer2D.roiList()?.object(at: sliceNumber) as? NSMutableArray else { return false }
         // Create the new 2D Point ROI
         let new2DPointROI: ROI = ROI(type: .t2DPoint, Float(firstDCMPix.pixelSpacingX), Float(firstDCMPix.pixelSpacingY),
                                 DCMPix.originCorrected(accordingToOrientation: firstDCMPix))
-        new2DPointROI.rect = NSRect(x: CGFloat(sc[0]), y: CGFloat(sc[1]), width: 0, height: 0)
+        new2DPointROI.rect = NSRect(origin: voxel.roiPoint, size: .zero)
         viewer2D.imageView()?.roiSet(new2DPointROI)
         // add the 2D Point ROI to the ROI list
         sliceROIs.add(new2DPointROI)
@@ -131,7 +129,9 @@ extension SRController {
         }
     }
 
-    /// A ROI selected in the 2D viewer: a point ROI shows as a 3D point.
+    /// A ROI selected in a 2D viewer: a point ROI shows as a 3D point when it
+    /// is one of the window's own viewer. The selection of every viewer comes
+    /// here, and a point of another exam has no place on the surfaces.
     @objc(add3DPoint:)
     func add3DPoint(_ note: Notification?) {
         refresh3DPoints()
@@ -141,7 +141,8 @@ extension SRController {
         if roi2DPointsArray.contains(addedROI) {
             remove3DPoint(note)
         }
-        if addedROI.type == .t2DPoint {
+        if addedROI.type == .t2DPoint,
+           (viewer2DStorage?.roiList() as? [NSArray])?.contains(where: { $0.indexOfObjectIdentical(to: addedROI) != NSNotFound }) == true {
             show2DPoint(addedROI)
         }
     }
@@ -201,16 +202,7 @@ extension SRController {
     }
 
     @IBAction func roiGetManager(_ sender: Any?) {
-        let found = NSApp.windows.contains { ($0.windowController?.windowNibName as String?) == "ROIVolumeManager" }
-        if found {
-            NSLog("FOUND!!")
-            return
-        }
-        let manager = ROIVolumeManagerController(viewer: self)
-        manager.showWindow(self)
-        manager.window?.makeKeyAndOrderFront(self)
-        // The manager keeps itself until its window closes, as before.
-        _ = Unmanaged.passRetained(manager)
+        ROIVolumeManagerController.show(for: self)
     }
 
     // MARK: Fly Thru
@@ -255,19 +247,8 @@ extension SRController {
 
     // MARK: Image exports
 
-    /// The view's image as JPEG, at 90 %.
-    private func jpegData() -> Data? {
-        guard let image = srView?.nsimage(false) else { return nil }
-        return NSBitmapImageRep.representationOfImageReps(in: image.representations, using: .jpeg,
-                                                          properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))])
-    }
-
     @IBAction func export2iPhoto(_ sender: Any?) {
-        let path = ((browserWindowGraph?.database?.tempDirPath() ?? "") as NSString)
-            .appendingPathComponent("IsiX DICOM Viewer.jpg")
-        (jpegData() as NSData?)?.write(toFile: path, atomically: true)
-
-        Photos().importShowingFailure([path])
+        Photos().importShowingFailure(jpeg: PictureFileExport.data(of: srView?.nsimage(false), as: .jpeg), temporaryDirectory: browserWindowGraph?.database?.tempDirPath())
     }
 
     @IBAction func exportJPEG(_ sender: Any?) {
@@ -280,10 +261,8 @@ extension SRController {
         }
         panel.begin { result in
             guard result == .OK, let url = panel.url else { return }
-            (self.jpegData() as NSData?)?.write(toFile: url.path, atomically: true)
-            if self.processGraph.preferences[ReconstructionPreferences.opensViewer] {
-                NSWorkspace.shared.open(url)
-            }
+            PictureFileExport.save(self.srView?.nsimage(false), as: .jpeg, to: url,
+                                   opensFile: self.processGraph.preferences[ReconstructionPreferences.opensViewer])
         }
     }
 
@@ -297,10 +276,8 @@ extension SRController {
         }
         panel.begin { result in
             guard result == .OK, let url = panel.url else { return }
-            (self.srView?.nsimage(false).tiffRepresentation as NSData?)?.write(toFile: url.path, atomically: false)
-            if self.processGraph.preferences[ReconstructionPreferences.opensViewer] {
-                NSWorkspace.shared.open(url)
-            }
+            PictureFileExport.save(self.srView?.nsimage(false), as: .tiff, to: url,
+                                   opensFile: self.processGraph.preferences[ReconstructionPreferences.opensViewer])
         }
     }
 }

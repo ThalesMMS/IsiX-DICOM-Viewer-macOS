@@ -132,6 +132,11 @@ protocol N2ManagedDatabaseSaveFollowUp: AnyObject {
     /// -writeUnlock, which the class has not had since: a write runs on the
     /// queue of its context. Nil.
     final var horos_writeLock: NSRecursiveLock?
+    /// Whether this independent database has a new index in the place of its
+    /// main database's, as the complete rebuild makes one. The main database has
+    /// the former index open until it opens the new one, and what is written
+    /// through it reaches the new file with the rows and the numbers of the former.
+    final var hasIndexOfItsOwn = false
 
     var associatedThread: Thread! {
         storedAssociatedThread
@@ -357,21 +362,25 @@ protocol N2ManagedDatabaseSaveFollowUp: AnyObject {
         // stored context, not the getter, which in an optimized build can leave
         // the UI's context in the asking thread's autorelease pool: a context the
         // browser replaced meanwhile would go when that pool drains, off the main
-        // thread.
+        // thread. A database with an index of its own gives its own coordinator, and
+        // its contexts are of it: the main database is not over the same index.
         guard let main = self.isMainDatabase() ? self : (self.mainDatabase as? N2ManagedDatabase),
-              let coordinator = main.storedManagedObjectContext?.persistentStoreCoordinator else {
+              case let owner = self.hasIndexOfItsOwn ? self : main,
+              let coordinator = owner.storedManagedObjectContext?.persistentStoreCoordinator else {
             return nil
         }
 
-        let context = N2ManagedDatabaseObjC.makeContext(main.nsManagedObjectContextClass(), database: main, queue: .privateQueue)
+        let context = N2ManagedDatabaseObjC.makeContext(main.nsManagedObjectContextClass(), database: owner, queue: .privateQueue)
         context.persistentStoreCoordinator = coordinator
         if let policy = main.contextMergePolicy {
             context.mergePolicy = policy
         }
 
         // The main database's context merges what this one saves.
-        NotificationCenter.default.addObserver(main, selector: #selector(N2ManagedDatabase.mergeChanges(fromContextDidSave:)),
-                                               name: .NSManagedObjectContextDidSave, object: context)
+        if owner === main {
+            NotificationCenter.default.addObserver(main, selector: #selector(N2ManagedDatabase.mergeChanges(fromContextDidSave:)),
+                                                   name: .NSManagedObjectContextDidSave, object: context)
+        }
         return context
     }
 
@@ -380,7 +389,9 @@ protocol N2ManagedDatabaseSaveFollowUp: AnyObject {
               let context = self.privateQueueIndependentContext() else {
             return nil
         }
-        return type(of: main).init(path: main.sqlFilePath, context: context, mainDatabase: main)
+        let database = type(of: main).init(path: main.sqlFilePath, context: context, mainDatabase: main)
+        database?.hasIndexOfItsOwn = self.hasIndexOfItsOwn
+        return database
     }
 
     func privateQueueContext() -> N2ManagedObjectContext! {

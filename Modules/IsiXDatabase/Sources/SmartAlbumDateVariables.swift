@@ -111,6 +111,13 @@ public struct SmartAlbumDateVariables: Sendable {
         return text as String
     }
 
+    /// The predicate of a smart album's stored format, with these dates and
+    /// its study states compared whole. A format that cannot be read raises.
+    public func predicate(ofFormat format: String) -> NSPredicate {
+        StudyListPredicate.comparingWholeStates(NSPredicate(format: expandedFormat(format), argumentArray: nil))
+            .withSubstitutionVariables(substitutionVariables)
+    }
+
     /// The substitution variables, `NSDATE_NAME`, bound to their dates.
     public var substitutionVariables: [String: Any] {
         var variables: [String: Any] = [:]

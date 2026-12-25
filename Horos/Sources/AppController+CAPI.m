@@ -110,32 +110,21 @@ void exitOsiriX(void)
 	[NSException raise: @"JPEG error exception raised" format: @"JPEG error exception raised - See Console.app for error message"];
 }
 
-static char *privateIPstring = nil;
-
 const char *GetPrivateIP(void)
 {
-	if( privateIPstring == nil)
-	{
-		struct			hostent *h;
-		static char		hostname[ 100];
-		
-		gethostname(hostname, 99);
-		
-		if ((h=gethostbyname(hostname)) == NULL)
-		{
-			NSLog( @"**** Cannot GetPrivateIP -> will use hostname");
-			
-			privateIPstring = (char*) malloc( 100);
-			strcpy( privateIPstring, hostname);
-		}
-		else
-		{
-			privateIPstring = (char*) malloc( 100);
-			strcpy( privateIPstring, (char*) inet_ntoa(*((struct in_addr *)h->h_addr)));
-		}
-	}
-	
-	return privateIPstring;
+    // The menu worker, portal and plugins can request this concurrently.
+    // Keep the same process-lifetime pointer, initialized before publication.
+    static char result[256];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        char hostname[sizeof(result)] = {};
+        gethostname(hostname, sizeof(hostname) - 1);
+        struct hostent *host = gethostbyname(hostname);
+        if (!host || !host->h_addr_list || !host->h_addr ||
+            !inet_ntop(AF_INET, host->h_addr, result, sizeof(result)))
+            strlcpy(result, hostname, sizeof(result));
+    });
+    return result;
 }
 
 /* A process may only be signalled when its executable lives inside our own

@@ -113,23 +113,70 @@ extension USRegion {
         x >= regionLocationMinX0 && x <= regionLocationMaxX1 && y >= regionLocationMinY0 && y <= regionLocationMaxY1
     }
 
-    /// A region to measure in: one with a spatial format or units.
-    public var measures: Bool {
-        !(regionSpatialFormat == 0 && physicalUnitsXDirection == 0 && physicalUnitsYDirection == 0)
+    /// The region the reader parsed.
+    public convenience init(_ values: UltrasoundRegion) {
+        self.init()
+        regionSpatialFormat = values.regionSpatialFormat
+        regionDataType = values.regionDataType
+        regionFlags = values.regionFlags
+        regionLocationMinX0 = values.regionLocationMinX0
+        regionLocationMinY0 = values.regionLocationMinY0
+        regionLocationMaxX1 = values.regionLocationMaxX1
+        regionLocationMaxY1 = values.regionLocationMaxY1
+        referencePixelX0 = values.referencePixelX0
+        isReferencePixelX0Present = values.isReferencePixelX0Present
+        referencePixelY0 = values.referencePixelY0
+        isReferencePixelY0Present = values.isReferencePixelY0Present
+        physicalUnitsXDirection = values.physicalUnitsXDirection
+        physicalUnitsYDirection = values.physicalUnitsYDirection
+        refPixelPhysicalValueX = values.refPixelPhysicalValueX
+        refPixelPhysicalValueY = values.refPixelPhysicalValueY
+        physicalDeltaX = values.physicalDeltaX
+        physicalDeltaY = values.physicalDeltaY
+        dopplerCorrectionAngle = values.dopplerCorrectionAngle
     }
 
-    /// A 2D region in centimetres both ways, where a length is one length.
-    public var isTwoDimensionalInCentimetres: Bool {
-        regionSpatialFormat == 1 && physicalUnitsXDirection == 3 && physicalUnitsYDirection == 3
+    /// The region as the reader parses it.
+    public var values: UltrasoundRegion {
+        var values = UltrasoundRegion()
+        values.regionSpatialFormat = regionSpatialFormat
+        values.regionDataType = regionDataType
+        values.regionFlags = regionFlags
+        values.regionLocationMinX0 = regionLocationMinX0
+        values.regionLocationMinY0 = regionLocationMinY0
+        values.regionLocationMaxX1 = regionLocationMaxX1
+        values.regionLocationMaxY1 = regionLocationMaxY1
+        values.referencePixelX0 = referencePixelX0
+        values.isReferencePixelX0Present = isReferencePixelX0Present
+        values.referencePixelY0 = referencePixelY0
+        values.isReferencePixelY0Present = isReferencePixelY0Present
+        values.physicalUnitsXDirection = physicalUnitsXDirection
+        values.physicalUnitsYDirection = physicalUnitsYDirection
+        values.refPixelPhysicalValueX = refPixelPhysicalValueX
+        values.refPixelPhysicalValueY = refPixelPhysicalValueY
+        values.physicalDeltaX = physicalDeltaX
+        values.physicalDeltaY = physicalDeltaY
+        values.dopplerCorrectionAngle = dopplerCorrectionAngle
+        return values
     }
 
-    /// The pixel spacing of the region, in mm: its own physical deltas, for a
-    /// 2D region in centimetres that gives both. An image may hold several
-    /// such regions, each with its scale, and the image's pixel spacing is
-    /// that of one of them only.
-    public var pixelSpacing: (x: Double, y: Double)? {
-        guard isTwoDimensionalInCentimetres, physicalDeltaX != 0, physicalDeltaY != 0 else { return nil }
-        return (abs(physicalDeltaX) * 10, abs(physicalDeltaY) * 10)
+    /// A region to measure in (`UltrasoundRegion.measures`).
+    public var measures: Bool { values.measures }
+
+    /// A 2D region in centimetres both ways (`UltrasoundRegion.isTwoDimensionalInCentimetres`).
+    public var isTwoDimensionalInCentimetres: Bool { values.isTwoDimensionalInCentimetres }
+
+    /// The pixel spacing of the region, in mm (`UltrasoundRegion.pixelSpacing`).
+    public var pixelSpacing: (x: Double, y: Double)? { values.pixelSpacing }
+
+    /// The reference pixel is relative to the region's origin. Its value is
+    /// already in physical units, so only the pixel offset takes the signed
+    /// delta. Either axis may lack its reference pixel.
+    public func physicalPosition(x: Double, y: Double) -> (x: Double?, y: Double?) {
+        let dx = x - Double(regionLocationMinX0) - Double(referencePixelX0)
+        let dy = y - Double(regionLocationMinY0) - Double(referencePixelY0)
+        return (isReferencePixelX0Present ? refPixelPhysicalValueX + dx * physicalDeltaX : nil,
+                isReferencePixelY0Present ? refPixelPhysicalValueY + dy * physicalDeltaY : nil)
     }
 
     /// The region a line from one pixel to another is measured in: the first

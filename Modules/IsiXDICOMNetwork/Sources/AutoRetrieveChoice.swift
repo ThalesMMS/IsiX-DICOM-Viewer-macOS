@@ -107,7 +107,7 @@ struct AutoRetrieveChoice {
     static let ignoredModalities: Set<String> = ["SR", "SC", "PR", "KO"]
 
     func choose(from found: [AutoQueryStudy], recent: inout RecentAutoRetrieves) async -> [AutoQueryStudy] {
-        let local = await fileCounts(of: found)
+        let local = await copies(of: found)
         var chosen: [AutoQueryStudy] = []
 
         for study in found {
@@ -124,7 +124,7 @@ struct AutoRetrieveChoice {
             }
 
             if add {
-                await addIfNotHere(study, localFiles: local[study.studyInstanceUID] ?? 0, to: &chosen)
+                await addIfNotHere(study, copies: local[study.studyInstanceUID] ?? [], to: &chosen)
                 if rules.skipsRecentRetrieves {
                     recent.remember(study, now: now)
                 }
@@ -140,13 +140,13 @@ struct AutoRetrieveChoice {
 
         var earlier: [AutoQueryStudy] = []
         for study in chosen {
-            let related = Self.newestFirst(await querying.studies(ofPatientID: study.patientID ?? ""))
-            let relatedLocal = await fileCounts(of: related)
+            let related = Self.newestFirst(await querying.studies(ofPatientID: study.patientID ?? "", for: instance))
+            let relatedLocal = await copies(of: related)
             var left = wanted
             for other in related {
                 guard other.studyInstanceUID != study.studyInstanceUID, left > 0 else { continue }
                 if counts(other, asEarlierStudyOf: study) {
-                    await addIfNotHere(other, localFiles: relatedLocal[other.studyInstanceUID] ?? 0, to: &earlier)
+                    await addIfNotHere(other, copies: relatedLocal[other.studyInstanceUID] ?? [], to: &earlier)
                     left -= 1
                 }
             }
@@ -156,8 +156,10 @@ struct AutoRetrieveChoice {
 
     /// Whether `other` is an earlier study of `study` worth retrieving with it:
     /// it shares a modality (other than SR, SC, PR and KO) or its description
-    /// holds this one's, as the instance asks.
+    /// holds this one's, as the instance asks. An instance that asks for
+    /// neither takes any study of the patient, as the routing rules do.
     func counts(_ other: AutoQueryStudy, asEarlierStudyOf study: AutoQueryStudy) -> Bool {
+        guard instance.retrieveSameModality || instance.retrieveSameDescription else { return true }
         var found = false
         if instance.retrieveSameModality {
             let modalities = (study.modality ?? "").components(separatedBy: "\\")
@@ -178,27 +180,33 @@ struct AutoRetrieveChoice {
     /// of images (or 0, when the rules say so) counts as one when nothing of
     /// the study is here; an earlier retrieve that still matches what the node
     /// reports decides instead, and absences the node announced count as here.
-    func addIfNotHere(_ study: AutoQueryStudy, localFiles: Int, to chosen: inout [AutoQueryStudy]) async {
-        var here = localFiles
+    ///
+    /// Of the local `copies`, one of another patient than the node answers does
+    /// not count: it was received before the study was corrected. With such a
+    /// copy alone, nothing is here, whatever that earlier retrieve holds: it was
+    /// of the study as it was, and the node says who the patient is now.
+    func addIfNotHere(_ study: AutoQueryStudy, copies: [LocalStudySnapshot], to chosen: inout [AutoQueryStudy]) async {
+        let own = copies.filter { study.patient?.isAnother(than: $0.patient) != true }
+        let anothersAlone = own.isEmpty && !copies.isEmpty
+        var here = own.reduce(0) { $0 + $1.fileCount }
         var total = study.numberOfImages ?? 0
         if study.numberOfImages == nil || (rules.countsZeroImagesAsUnknown && total == 0) {
             if here == 0 { total = 1 }
         }
         if let inventory = await retrieving.retrieveInventory(of: study) {
-            here = inventory.imported
             total = inventory.expected
-            if inventory.isSatisfied { here = total }
+            if !anothersAlone { here = inventory.isSatisfied ? total : inventory.imported }
         }
         if here < total, await retrieving.claimTransfer(of: study, expectedFiles: total) {
             chosen.append(study)
         }
     }
 
-    /// The files here of each study, by UID; nothing when the database cannot
+    /// The copies here of each study, by UID; nothing when the database cannot
     /// be read, so that the retrieve asks for everything, as it would for a
     /// study not yet here.
-    private func fileCounts(of studies: [AutoQueryStudy]) async -> [String: Int] {
-        (try? await localStudies.fileCounts(ofStudyInstanceUIDs: Set(studies.map(\.studyInstanceUID)))) ?? [:]
+    private func copies(of studies: [AutoQueryStudy]) async -> [String: [LocalStudySnapshot]] {
+        (try? await localStudies.copies(ofStudyInstanceUIDs: Set(studies.map(\.studyInstanceUID)))) ?? [:]
     }
 
     /// `studies` by date and then time, the newest first and those without

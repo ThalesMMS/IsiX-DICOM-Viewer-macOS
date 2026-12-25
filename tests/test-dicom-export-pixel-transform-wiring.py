@@ -16,8 +16,11 @@ Checked in the sources, with no build:
 - the exporter goes back to the source's own pixels after each write, and
   clears the geometry of an earlier image on request;
 - the 2D viewer's export and the capture of a view say what the view shows:
-  flipped and turned as it is, a slab or a fusion as other values, a view of a
-  3D window as a plane of its own, several viewers side by side as no plane;
+  flipped and turned as it is, a slab or a fusion as other values, a picture
+  of the screen that is zoomed or panned as out of the source's place, a view
+  of a 3D window as a plane of its own, several viewers side by side as no plane;
+  with the sides of the patient the image has once its series is mirrored or
+  turned in its pixels, which its file does not say;
 - the exports of the 3D windows (the volume rendering and the planes cut by
   it, the surface rendering, the fly-through, the volume of a ROI, the views
   of the endoscopy, the orthogonal planes, the sections across a curved path)
@@ -25,6 +28,8 @@ Checked in the sources, with no build:
 - the exporters that are kept (the volume rendering, the surface rendering,
   the orthogonal planes) clear what an earlier export left of orientation,
   position, thickness and spacing;
+- the exports that keep the modality of the source say the unit of the image
+  shown, for one write: a map of a CT is not always in Hounsfield units;
 - the writers of computed values on the grid of a source image (the synthetic
   diffusion image, the derived images a plugin gives) say, before each write,
   that the values are not that image's.
@@ -78,24 +83,34 @@ if 'transform: rotateRawDataBy90degrees ? pixelTransform.turnedClockwise() : pix
 
 # The 2D viewer and the capture of a view.
 capture = code('ViewSecondaryCapture.swift')
-said = block(capture, 'static func pixelTransform(of view: DCMView, screenCapture: Bool)')
+said = block(capture, 'static func pixelTransform(of view: DCMView, screenCapture: Bool, samplesPerPixel: Int)')
 for needed, what in [
         ('view.windowController() as? Window3DController != nil', 'a view of a 3D window as a plane of its own'),
         ('content = .ownPlane', 'a view of a 3D window as a plane of its own'),
         ('(view.curDCM?.stack ?? 1) > 1', 'a thick slab as other values'),
         ('screenCapture && view.blending != nil', 'a fusion in a picture of the screen as other values'),
+        ('screenCapture && samplesPerPixel == 3 && (view.scaleValue != 1 || view.origin != .zero)',
+         'a picture of the screen, zoomed or panned, as out of the place of the source'),
+        ('|| movedPicture', 'a picture of the screen, zoomed or panned, as out of the place of the source'),
         ('content = .derivedImage', 'a slab or a fusion as other values'),
         ('xFlipped: view.xFlipped, yFlipped: view.yFlipped', 'the flips of the view'),
-        ('rotation: view.rotation, showing: content', 'the turn of the view')]:
+        ('rotation: view.rotation, showing: content', 'the turn of the view'),
+        ('transform.shownPatientOrientation = view.curDCM?.patientOrientation',
+         'the sides of a series mirrored or turned in its pixels')]:
     if needed not in said:
         failures.append('the transform of a view does not say ' + what)
+# The letters the image keeps as its series is moved, and empty rather than none when they cannot be said.
+if 'dcm.patientOrientation = sides' not in code('ViewerController+SeriesTransforms.swift') \
+        or 'patientOrientation.map { transform.patientOrientation($0, anatomy: anatomicalOrientation) ?? "" }' \
+        not in block(code('DCMPix+ImageAttributes.swift'), 'final func patientOrientation(movedBy operation'):
+    failures.append('an image whose series is mirrored or turned does not keep the sides it has, for its export')
 written = block(capture, 'func write(through exportDCM: DICOMExport?')
 told = written.find('exportDCM?.pixelTransform = assembled ? .reformatted')
 if not 0 < written.find('exportDCM?.clearGeometry()') < written.find('exportDCM?.setPixelData(') < told \
         or not told < written.find('exportDCM?.writeDCMFile('):
     failures.append('the capture of a view does not clear the geometry of an earlier image, then say how its '
                     'pixels stand to the source, before it writes')
-if 'Self.pixelTransform(of: view, screenCapture: request.screenCapture)' not in written[told:]:
+if 'Self.pixelTransform(of: view, screenCapture: request.screenCapture, samplesPerPixel: spp)' not in written[told:]:
     failures.append('the capture of one view does not say what the view shows')
 
 viewer = block(code('ViewerImageExporter.swift'), 'func writeDICOM(format: Int32, name: String?, allViewers: Bool')
@@ -104,14 +119,35 @@ one_view = viewer.find('exportDCM?.pixelTransform = ViewSecondaryCapture.pixelTr
 writes = viewer.find('exportDCM?.writeDCMFile(destination')
 if not 0 < viewer.find('exportDCM?.clearGeometry()') < viewer.find('exportDCM?.setPixelData(') < all_viewers < one_view < writes:
     failures.append('the export of the 2D viewer does not clear the geometry of an earlier image, then say how '
-                    'its pixels stand to the source (no plane for all the viewers, what the view shows for one), '
+                    'its pixels stand to the source (no plane for several views, what the view shows for one), '
                     'before it writes')
-elif 'if allViewers' not in viewer[viewer.rfind('\n', 0, all_viewers - 40):all_viewers]:
-    failures.append('the export of the 2D viewer says "no plane" of more than the picture of all the viewers')
+elif 'if !inOnePlane' not in viewer[viewer.rfind('\n', 0, all_viewers - 40):all_viewers]:
+    failures.append('the export of the 2D viewer says "no plane" of more than the picture of several viewers or tiles')
+# The plane of the last tile was written on the picture of the whole grid.
+plane = viewer.find('if inOnePlane {')
+placed = [viewer.find('exportDCM?.%s(' % call) for call in ('setSliceThickness', 'setSlicePosition', 'setOrientation', 'setPosition')]
+if 'request.liesInOnePlane(allViewers: allViewers, twoDViewer: $0.is2DViewer(), rows: Int($0.rows), columns: Int($0.columns))' not in viewer \
+        or plane < 0 or not all(plane < at < viewer.find('}', plane) for at in placed):
+    failures.append('the export of the 2D viewer gives a plane to a picture of several viewers or tiles')
+
+# The unit of the values: that of the image shown, for the exports that keep the modality of the source.
+if any('defer { %s }' % reset not in write or needed not in image for reset, needed in (
+        ('valueUnit = nil', 'valueUnit: valueUnit'), ('valuesAreCalculated = false', 'valuesAreCalculated: valuesAreCalculated'))):
+    failures.append('a write does not carry the unit of its pixels, or leaves it to the next one')
+for name, needed, count in [('ViewerImageExporter.swift', 'exportDCM?.setUnit(of: shown.map { $0?.curDCM })', 1),
+                            ('OrthogonalMPRViewer.swift', 'exportDCM?.setUnit(of: [self.keyView()?.curDCM])', 1),
+                            ('OrthogonalMPRPETCTViewer.swift', 'exportDCM?.setUnit(of: [curView?.curDCM])', 1),
+                            ('CPRController.swift', 'dicomExport?.setUnit(of: [firstPix])', 2),
+                            ('EndoscopyMPRView.swift', 'exportDCM.setUnit(of: [self.curDCM])', 1),
+                            ('VRView+Export.swift', 'exportDCM.setUnit(of: [source])', 1)]:
+    if code(name).count(needed) != count:
+        failures.append('%s does not say the unit of the values it exports' % name)
+if 'calculated: first.calculatedUnit)' not in code('ViewerImageExporter.swift'):
+    failures.append('the raw export does not say the unit of a calculated series')
 
 # The 3D windows: each write is told, after its pixels and before it is made.
 EXPORTS = [
-    ('VRView+Export.swift', 'func exportDCMCurrentImage(in16bit fullDepth: Bool)', 'exportDCM', 1,
+    ('VRView+Export.swift', 'func writeDCMCurrentImage(in16bit fullDepth: Bool)', 'exportDCM', 1,
      'the volume rendering and the planes it cuts'),
     ('SRView+Export.swift', 'func endDCMExportSettings(_ sender: Any?)', 'exportDCM', 1, 'the surface rendering'),
     ('SRView+Export.swift', 'func endDCMExportSettings(_ sender: Any?)', 'sequence', 1,
@@ -139,7 +175,7 @@ for name, signature, variable, count, what in EXPORTS:
         failures.append('the export of %s does not say that its pixels are a plane of their own between its '
                         'pixels and its write' % what)
 
-rendering = block(code('VRView+Export.swift'), 'func exportDCMCurrentImage(in16bit fullDepth: Bool)')
+rendering = block(code('VRView+Export.swift'), 'func writeDCMCurrentImage(in16bit fullDepth: Bool)')
 cleared = rendering.find('exportDCM.clearGeometry()')
 if not 0 < rendering.find('exportDCM.setPixelData(') < cleared < rendering.find('exportDCM.setOrientation(&o)') \
         or not cleared < rendering.find('exportDCM.setPixelSpacing('):
@@ -175,12 +211,13 @@ if section < 0 or told < 0 or not told < curved.find('f = dicomExport?.writeDCMF
 DERIVED = [
     ('ViewerSyntheticDWI.swift', 'func export(_ source: Source, _ request: Request)', 'exporter.writeDCMFile(nil)', 1,
      'the synthetic diffusion image'),
-    ('IsiXDatabaseAdapter.swift', 'func writeDerivedSeriesNow(_ request: IsiXDerivedSeriesRequest)',
+    ('IsiXDatabaseAdapter.swift', 'func derivedImageWriter(for request: IsiXDerivedSeriesRequest)',
      'exporter.writeDCMFile(path)', 2, 'the derived images of a plugin'),
 ]
 for name, signature, write, count, what in DERIVED:
     body = block(code(name), signature)
-    loop = body.find('\n        for ')
+    # What is done for each image: in a loop, or in what the series' writer calls for each.
+    loop = max(body.find('\n        for '), body.find('\n        return { index, folder in'))
     told = body.count('exporter.writeNextAsDerivedValues()')
     if told != count or body.count(write) != count:
         failures.append('the export of %s says %d time(s) that its values are derived, for %d write(s), not %d each'

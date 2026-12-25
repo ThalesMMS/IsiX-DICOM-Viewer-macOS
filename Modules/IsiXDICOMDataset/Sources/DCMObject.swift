@@ -253,7 +253,9 @@ public class DCMObject: NSObject, NSCopying, DICOMAttributeSource {
 
     @objc(attributeWithName:)
     public func attribute(withName name: String?) -> DCMAttribute! {
-        attribute(for: DICOMAttributeTag.tag(withName: name))
+        // The dictionary has the key itself: no tag is made to ask for it.
+        guard let key = DICOMTagDictionary.key(forName: name) else { return nil }
+        return attributes?.object(forKey: key) as? DCMAttribute
     }
 
     /// The first value of the named attribute.
@@ -400,7 +402,7 @@ public class DCMObject: NSObject, NSCopying, DICOMAttributeSource {
         if let aet {
             _ = put("SourceApplicationEntityTitle", aet)
         }
-        if let key = IsiXDICOMTagDictionaryNames.key(for: "SourceApplicationEntityTitle"),
+        if let key = DICOMTagDictionary.key(forName: "SourceApplicationEntityTitle"),
            let source = attributes?.object(forKey: key) as? DCMAttribute {
             groupLength += 4 + 2 + 2 + source.paddedLength
         }
@@ -500,12 +502,5 @@ public class DCMObject: NSObject, NSCopying, DICOMAttributeSource {
             NSLog("xml Document erorr:\n%@", (error as NSError).description)
         }
         return document
-    }
-}
-
-/// The key the tag dictionary gives a name.
-enum IsiXDICOMTagDictionaryNames {
-    static func key(for name: String) -> String? {
-        DICOMTagDictionary.sharedTagForNameDictionary()?.object(forKey: name) as? String
     }
 }

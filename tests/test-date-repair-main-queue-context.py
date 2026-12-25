@@ -138,9 +138,14 @@ final class ProcessGraph: @unchecked Sendable {
     nonisolated(unsafe) var currentBrowser: BrowserController? = nil
 }
 
+enum ProtectedMode {
+    nonisolated(unsafe) static var isActive = false
+    static func skip(_ service: StaticString) { note("skipped") }
+}
+
 enum ActivityThread {
     @discardableResult
-    static func startUnlisted(name: String, configure: (Thread) -> Void = { _ in },
+    static func startUnlisted(name: String, keepsAwake: Bool, configure: (Thread) -> Void = { _ in },
                               _ body: @escaping @Sendable (_ listInActivity: @Sendable () -> Void) -> Void) -> Thread {
         note("thread started")
         let thread = Thread {
@@ -202,6 +207,14 @@ defaults.beforeSet = {
     worked.signal()
     _ = renewed.wait(timeout: .now() + 20)
 }
+// In protected mode it reads no file and is not recorded as done.
+ProtectedMode.isActive = true
+autoreleasepool {
+    DatabaseStartupRepairs(database: made!, processGraph: graph).repairDatesLostToFractionalTimesUnlessDone()
+}
+emit("protected mode", noted() == ["skipped"] ? "nothing read" : "\(noted())")
+events.removeAll()
+ProtectedMode.isActive = false
 autoreleasepool {
     DatabaseStartupRepairs(database: made!, processGraph: graph).repairDatesLostToFractionalTimesUnlessDone()
 }
@@ -271,6 +284,7 @@ emit("end", "yes")
 EXPECTED = {
     'queue': 'main',
     'seeded': 'yes',
+    'protected mode': 'nothing read',
     'repair worked': 'yes',
     'dated images seen by the database': '6',
     'thread ended': 'yes',

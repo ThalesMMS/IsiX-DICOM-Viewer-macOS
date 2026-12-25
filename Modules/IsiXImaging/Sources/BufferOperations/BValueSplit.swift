@@ -27,9 +27,9 @@ public enum BValueSplit {
             let found: Double?
             switch tags[index] {
             case "0018,0024": found = sequenceNameBValue(value)
-            case "0043,1039": found = number(value).map(geBValue)
-            case "2001,1003": found = number(value, floatData: true)
-            default: found = number(value)
+            case "0043,1039": found = ParsedValue.number(value).map(geBValue)
+            case "2001,1003": found = ParsedValue.number(value, floatData: true)
+            default: found = ParsedValue.number(value)
             }
             if let found, found.isFinite, found >= 0 { return found }
         }
@@ -39,34 +39,6 @@ public enum BValueSplit {
     /// GE adds 10^9 (or a multiple of it) to the b-value in its private tag.
     static func geBValue(_ value: Double) -> Double {
         value >= 1e9 ? value.truncatingRemainder(dividingBy: 1e9) : value
-    }
-
-    /// The first number of a value: a number, a string ("800", or the first
-    /// of "1000000800\8\0\0"), an array of either, or bytes read without a
-    /// dictionary - text, or a little-endian float for Philips' FL tag.
-    static func number(_ value: Any?, floatData: Bool = false) -> Double? {
-        switch value {
-        case let n as NSNumber:
-            return n.doubleValue
-        case let s as String:
-            let first = s.split(whereSeparator: { $0 == "\\" }).first.map(String.init) ?? s
-            return Double(first.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0"))))
-        case let a as [Any]:
-            // An array read from Objective-C bridges to [Any] as well.
-            return a.first.flatMap { number($0, floatData: floatData) }
-        case let d as Data:
-            if floatData && d.count == 4 {
-                let bits = d.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
-                return Double(Float(bitPattern: UInt32(littleEndian: bits)))
-            }
-            if floatData && d.count == 8 {
-                let bits = d.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
-                return Double(bitPattern: UInt64(littleEndian: bits))
-            }
-            return String(data: d, encoding: .ascii).flatMap { number($0) }
-        default:
-            return nil
-        }
     }
 
     /// Siemens names a diffusion sequence with its b-value: "*ep_b800t",

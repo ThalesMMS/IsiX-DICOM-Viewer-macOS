@@ -8,16 +8,36 @@
 #include <dcmtk/dcmdata/dcdatset.h>
 #include <dcmtk/dcmjpeg/ddpiimpl.h>
 #include <algorithm>
+#include <string>
+#include <vector>
 
 // Series thumbnails are Horos export policy. Build them through public DCMTK
 // records after writing the directory, rather than modifying the vendor class.
 class HorosDicomDirIcons : public DicomDirInterface
 {
 public:
-    OFCondition addSeriesIcons(const char* directoryPath, const char* sourceRoot)
+    // `others` are directories of the same files' root, whose records are moved
+    // to the end of this one.
+    OFCondition addSeriesIcons(const char* directoryPath, const char* sourceRoot, const std::vector<std::string>& others = {})
     {
         DcmDicomDir directory(directoryPath);
         if (directory.error().bad()) return directory.error();
+        for (const std::string& other : others)
+        {
+            DcmDicomDir part(other.c_str());
+            if (part.error().bad()) return part.error();
+            const unsigned long first = 0;
+            while (part.getRootRecord().cardSub())
+            {
+                DcmDirectoryRecord* record = part.getRootRecord().removeSub(first);
+                const OFCondition moved = record ? directory.getRootRecord().insertSub(record) : EC_CorruptedData;
+                if (moved.bad())
+                {
+                    delete record;
+                    return moved;
+                }
+            }
+        }
         DicomDirImageImplementation images;
         addImageSupport(&images);
         visit(directory.getRootRecord(), sourceRoot);

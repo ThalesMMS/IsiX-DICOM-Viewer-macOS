@@ -9,10 +9,12 @@ the hidden VR controller is still presenting a modal during init.
 from pathlib import Path
 import subprocess
 import tempfile
+from isix_modules import module_flags
 
 root = Path(__file__).resolve().parents[1]
 code = r'''
 import Foundation
+import IsiXImaging
 
 func expect(_ ok: Bool, _ message: String) {
     precondition(ok, message)
@@ -111,6 +113,19 @@ mixed[8] = oblique15
 expect(MPROpenGeometry.mismatchedOrientations(among: mixed) == 1,
        "one rotated slice is a single orientation mismatch")
 
+// A known order with a gap retains the spacing warning. Only a missing
+// geometric order should offer the separate review-in-2D choice.
+func spatial(_ z: [Double], _ orientations: [[Double]]) -> SliceStackOrder.Uncertainty? {
+    SliceStackOrder(origins: z.map { [0, 0, $0] }, orientations: orientations).uncertainty
+}
+let positions = (0..<16).map(Double.init)
+expect(spatial(positions.reversed(), stack(oblique30)) == nil, "valid descending oblique")
+expect(spatial([0, 2, 1, 3, 5], stack(axial, count: 5)) == nil, "sortable stack with a gap")
+expect(spatial([0, 2, 1, 3, 2], stack(axial, count: 5)) == .repeatedPosition, "nonadjacent duplicate")
+expect(spatial(positions, mixed) == .inconsistentOrientation, "incompatible orientation")
+expect(spatial(positions, stack(Array(repeating: 0, count: 9))) == .missingOrientation, "missing IOP")
+expect(spatial([0, .nan], stack(axial, count: 2)) == .insufficientGeometry, "invalid position")
+
 func openingIOP(orientations: [[Double]], interval: Double = 2.0,
                 minInterval: Double = 2.0, maxInterval: Double = 2.0) -> MPROpenDecision {
     MPROpenGeometry.opening(withSliceCount: orientations.count, spacingX: 0.5, spacingY: 0.5,
@@ -174,8 +189,9 @@ print("PASS: CTA opens with ROIs; coherent oblique IOP opens; mixed IOP is named
 with tempfile.TemporaryDirectory(prefix='horos-mpr-open-geometry-') as d:
     p = Path(d)
     (p / 'main.swift').write_text(code)
+    target = ['-target', 'arm64-apple-macos15.0']
     subprocess.run([
-        'xcrun', 'swiftc',
+        'xcrun', 'swiftc', *target, *module_flags('IsiXImaging', p / 'modules', target),
         str(root / 'Horos/Sources/MPROpenGeometry.swift'),
         str(p / 'main.swift'), '-o', str(p / 'test')
     ], check=True)

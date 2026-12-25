@@ -29,6 +29,9 @@ millimetre a pixel:
 - the image's volume in front hides a label, and behind it does not;
 - a layer of half the resolution, placed by its own affine, draws the same
   surface; 16-bit labels read the palette's second row;
+- the first visible label can be picked through neither an opaque surface
+  nor a crop. The deterministic preview survives refinement, an exclusion
+  hides the label and the image together, and restoration redraws both;
 - the bricks leap the rays as far as no label lies: the same bytes with
   empty-space skipping on and off;
 - a projection draws no label;
@@ -40,6 +43,7 @@ millimetre a pixel:
 the negative control.
 """
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -82,13 +86,14 @@ for needle, why in [
         ('encoder.setComputePipelineState(masks.pipeline ?? pipeline)', 'a render without layers does not run the kernel that knows none')]:
     if needle not in renderer:
         failures.append(why)
-if 'textureCapacity = 12' not in submitter:
-    failures.append('a Metal 4 slot cannot bind the twelve textures of a render with masks')
-for needle, why in [('renderer.maskLayers = masks', 'the render does not receive the view\'s layers'),
-                    ('defer { renderer.pictureTarget = nil; renderer.maskLayers = nil }', 'the layers of one render stay set for the next')]:
-    if needle not in metal:
-        failures.append(why)
-if 'masks: fused ? nil : horosVolumeMaskLayers()' not in hook:
+if 'textureCapacity = 14' not in submitter:
+    failures.append('a Metal 4 slot cannot bind the textures for clipping and picking structures')
+if 'renderer.maskLayers = masks' not in metal:
+    failures.append("the render does not receive the view's layers")
+if not any('renderer.pictureTarget = nil' in cleanup and 'renderer.maskLayers = nil' in cleanup
+           for cleanup in re.findall(r'defer\s*\{([^{}]*)\}', metal)):
+    failures.append('the layers of one render stay set for the next')
+if 'let masks = fused ? nil : horosVolumeMaskLayers()' not in hook or 'picture: direct, masks: masks' not in hook:
     failures.append('the render hook does not ask the view for its mask layers')
 for needle, why in [('controller.volumeView === self', 'a preset preview would draw the layers'),
                     ('controller.styleName != "noNib"', 'the hidden renderer of a reformatting window would draw the layers'),
@@ -97,7 +102,7 @@ for needle, why in [('controller.volumeView === self', 'a preset preview would d
     if needle not in hook:
         failures.append(why)
 for needle, why in [('func volumeLayers(phase: Int, frameOfReferenceUID: String?) -> [VolumeMaskLayer]', 'the viewer\'s layers are not given as volumes'),
-                    ('store.visibleLayers(on: series.at(phase: phase))', 'the volumes are not the visible layers of the phase'),
+                    ('store.visibleLayers(on: volume)', 'the volumes are not the visible layers of the phase'),
                     ('(controller as? VRController)?.volumeView?.needsDisplay = true', 'a change of the layers does not draw the 3D windows again')]:
     if needle not in layers:
         failures.append(why)
@@ -189,6 +194,8 @@ func layer(_ labels: Data, _ colours: Data, key: String, paletteKey: String? = n
             try engine.upload(empty)
             let opaque = try render(engine, [try layer(cube, palette([1: red]), key: "cube")])
             expect(near(rgb(opaque, 32, 32), litRed), "\(name): an opaque label is \(rgb(opaque, 32, 32)), not its lit colour")
+            expect(engine.structureHit(at: SIMD2(0.5, 0.5))?.label == 1 && engine.structureHit(at: .zero) == nil,
+                   "\(name): picking does not match the visible label")
             // Its edge: world 9.5 is pixel 19.5, world 21.5 pixel 43.5.
             for (x, y, inside) in [(19, 32, false), (20, 32, true), (43, 32, true), (44, 32, false), (32, 19, false), (32, 20, true),
                                    (32, 43, true), (32, 44, false), (5, 5, false)] {
@@ -208,8 +215,10 @@ func layer(_ labels: Data, _ colours: Data, key: String, paletteKey: String? = n
             }
             let veiled = try render(engine, [try layer(two, palette([1: [255, 0, 0, 128], 2: green]), key: "two")])
             expect(near(rgb(veiled, 32, 32), [179, 179, 51], 4), "\(name): a label behind one at half opacity is \(rgb(veiled, 32, 32))")
+            expect(engine.structureHit(at: SIMD2(0.5, 0.5))?.label == 1, "\(name): missed the first translucent surface")
             let unveiled = try render(engine, [try layer(two, palette([2: green]), key: "two", paletteKey: "front hidden")])
             expect(near(rgb(unveiled, 32, 32), litGreen), "\(name): a transparent label in front hides the one behind: \(rgb(unveiled, 32, 32))")
+            expect(engine.structureHit(at: SIMD2(0.5, 0.5))?.label == 2, "\(name): an invisible label blocked picking")
             // The same two labels as two layers.
             let front = labels8 { i, j, k in (10...21).contains(i) && (10...21).contains(j) && (4...6).contains(k) ? 1 : 0 }
             let layered = try render(engine, [try layer(front, palette([1: [255, 0, 0, 128]]), key: "front"),
@@ -220,6 +229,7 @@ func layer(_ labels: Data, _ colours: Data, key: String, paletteKey: String? = n
             try engine.upload(slabInFront)
             let behindBone = try render(engine, [try layer(cube, palette([1: red]), key: "cube")])
             expect(rgb(behindBone, 32, 32) == [255, 255, 255], "\(name): a label shows through the image in front of it: \(rgb(behindBone, 32, 32))")
+            expect(engine.structureHit(at: SIMD2(0.5, 0.5)) == nil, "\(name): picked behind bone")
             try engine.upload(slabBehind)
             let beforeBone = try render(engine, [try layer(cube, palette([1: red]), key: "cube")])
             expect(near(rgb(beforeBone, 32, 32), litRed), "\(name): the image behind a label covers it: \(rgb(beforeBone, 32, 32))")
@@ -269,6 +279,49 @@ func layer(_ labels: Data, _ colours: Data, key: String, paletteKey: String? = n
         expect(pictures[0] == pictures[1], "leaping the empty bricks of the labels changes the picture")
         expect(rgb(pictures[0], 12, 14) != [255, 255, 255], "the small label is not drawn")
 
+        func checkSelection(_ engine: VolumeMetalRenderer) throws {
+            try engine.upload(slabBehind)
+            let two = labels8 { i, j, k in inCube(i, j, k) ? UInt8(k < 15 ? 1 : 51) : 0 }
+            let masks = [try layer(two, palette([1: [255, 0, 0, 77], 51: green]), key: "structures")]
+            let point = SIMD2(0.5, 0.5)
+            let preview = try render(engine, masks)
+            expect(engine.structureHit(at: point)?.label == 1, "missed front structure at 30 percent opacity")
+            engine.visibility = VolumeVisibility(labels8 { _, _, k in k < 15 ? 0 : 1 })
+            let isolated = try render(engine, masks)
+            expect(isolated != preview && engine.structureHit(at: point)?.label == 51, "selection failed to uncover the second surface")
+            let cut = try VolumeRenderRequest(camera: camera, transfer: transfer, mode: .composite, shading: VolumeShading(enabled: false),
+                                              crop: nil, width: picture, height: picture, sampleStep: 0.25,
+                                              clippingPlanes: [SIMD4(0, 0, 1, -22)], masks: masks)
+            _ = try engine.render(cut)
+            expect(engine.structureHit(at: point) == nil, "picked a clipped surface")
+            engine.visibility = VolumeVisibility(Data(count: side * side * side))
+            expect(rgb(try render(engine, []), 32, 32) == [0, 0, 0], "body exclusion without labels kept the slab")
+            expect(rgb(try render(engine, masks), 32, 32) == [0, 0, 0], "body exclusion kept a label")
+            engine.visibility = nil
+            expect(try render(engine, masks) == preview, "restoring the selection lost the original")
+            engine.cinematicSample = 1
+            let first = try render(engine, masks)
+            expect(rgb(first, 32, 32)[1] > 100, "cinematic rendering erased the label")
+            engine.cinematicSample = 2
+            expect(try render(engine, masks) != first, "no stochastic refinement behind the label")
+            engine.cinematicSample = 1
+            expect(try render(engine, masks) == first, "a sample did not repeat")
+            expect(engine.structureHit(at: point)?.label == 1, "refinement corrupted the deterministic hit")
+            let onlyImage = try render(engine, nil)
+            let transparent = try layer(two, palette([:]), key: "structures", paletteKey: "transparent")
+            expect(try render(engine, [transparent]) == onlyImage, "a clear layer changed the unmasked sample")
+            let tinted = try layer(two, palette([1: [255, 0, 0, 77]]), key: "structures", paletteKey: "tinted")
+            let blended = try render(engine, [tinted])
+            let plain = rgb(onlyImage, 32, 32)
+            // The highlight can exceed white. It is clipped only once after
+            // the translucent label has been blended with the radiance.
+            let expected = zip([306, 51, 51], plain).map { min(255, (77 * $0 + 178 * $1) / 255) }
+            expect(near(rgb(blended, 32, 32), expected, 4), "foreground tint \(rgb(blended, 32, 32)), expected \(expected) over \(plain)")
+            engine.cinematicSample = 0
+            expect(try render(engine, masks) == preview, "the preview retained a stochastic sample")
+            print("Mask hit map bytes:", engine.interactionBytes)
+        }
+        try checkSelection(skipping)
         var backends = "Metal 3"
         if #available(macOS 26.0, *), Metal4ComputeSubmitter.isSupported(device) {
             let four = try VolumeMetalRenderer(device: device, emptySpaceSkipping: true, backend: .metal4)
@@ -276,6 +329,7 @@ func layer(_ labels: Data, _ colours: Data, key: String, paletteKey: String? = n
             let same = try render(four, [try layer(scattered, palette([1: [255, 0, 0, 96], 3: blue]), key: "scattered")])
             expect(same == pictures[0], "Metal 4 submission draws the layers differently")
             expect(try render(four, nil) == render(skipping, nil), "Metal 4 submission draws the image differently")
+            try checkSelection(four)
             backends = "Metal 3 and Metal 4"
         }
         print("PASS: labels are lit surfaces half a voxel past their centres, composed by depth and opacity with the image and with each other, placed by their own affine, 8 and 16 bits, kept on the GPU by their keys, the same leaping or not (\(backends))")

@@ -12,6 +12,10 @@ CurvedMPRPathAssistant is compiled with CurvedMPRPath.swift and run:
   those removed, where it was the centerline of the assistant's last
   segment; and the simplification stops when a step changes nothing, where
   it looped forever.
+CPRController.installTracedPath is run over stand-ins of the path and of the
+undo queue: the traced path is one undo away from every node the user marked,
+with the sections where they were, and a trace that found nothing leaves no
+entry. Nothing before the delivery of a trace puts one.
 CPRController is read for the rest:
 - -addMoviePixList:: stores a time after the last one, within MAX4D, where it
   wrote over the first;
@@ -20,6 +24,9 @@ CPRController is read for the rest:
   after the distance transform finished, not the centerline of the unfinished
   one;
 - removeNode and onSliderMove use the helpers above;
+- turning high resolution on or off, which a change of time point does too,
+  gives the four views a volume and leaves the angle, the path and the undo
+  queue alone;
 - the image exports all take the view the user selected, as JPEG did;
 - CPR.xib no longer connects shadingsPresetsController, which the controller
   does not have.
@@ -173,7 +180,70 @@ guard = movie.find('FourDSeriesGuard.canStoreTime(at: next, capacity: Int(MAX4D)
 check(0 <= guard < increment and 'return' in movie[guard:increment],
       '-addMoviePixList:: stores a time past MAX4D')
 
+INSTALL = r'''
+import Foundation
+
+struct N3Vector: Equatable { var x = 0.0 }
+final class CPRCurvedPath {
+    var nodes: [N3Vector] = [], transverseSectionPosition: CGFloat = 0.5, transverseSectionSpacing: CGFloat = 2
+    func addPatientNodes(_ added: [N3Vector]) { nodes += added }
+}
+final class CPRController {
+    var _curvedPath: CPRCurvedPath?, undone: [[N3Vector]?] = []
+    var curvedPath: CPRCurvedPath? { get { _curvedPath } set { _curvedPath = newValue } }
+    static func sameNodes(_ nodes: [N3Vector]?, _ otherNodes: [N3Vector]?) -> Bool { nodes == otherNodes }
+    func add(toUndoQueue string: String) { precondition(string == "curvedPath"); undone.append(_curvedPath?.nodes) }
+    func run(_ nodes: [N3Vector]) { installTracedPath(nodes) }
+    private func installTracedPath(_ nodes: [N3Vector]) BODY
+}
+let marked = (0..<5).map { N3Vector(x: Double($0) * 10) }, traced = (0..<41).map { N3Vector(x: Double($0)) }
+let window = CPRController(), path = CPRCurvedPath()
+(path.nodes, path.transverseSectionPosition, path.transverseSectionSpacing) = (marked, 0.3, 7)
+window._curvedPath = path
+window.run(marked)
+precondition(window.undone.isEmpty && window._curvedPath?.nodes == marked, "a trace that found nothing leaves an entry to undo")
+window.run(traced)
+precondition(window.undone == [marked], "undoing the traced path brings back \(window.undone)")
+precondition(window._curvedPath?.nodes == traced, "the traced path is not shown")
+precondition(window._curvedPath?.transverseSectionPosition == 0.3 && window._curvedPath?.transverseSectionSpacing == 7, "the sections moved")
+'''
 assisted = block(controller, 'func assistedCurvedPath(')
+install = block(controller, 'func installTracedPath(')
+completion = assisted[assisted.find('{ [weak self] outcome in'):]
+check(install and 'self.installTracedPath(CurvedMPRPathAssistant.assembledPath(' in completion and 'self.curvedPath = ' not in assisted
+      and 'UndoQueue' not in assisted, 'the path traced replaces the nodes marked with nothing to undo, or a trace not delivered leaves an entry')
+if install and shutil.which('xcrun'):
+    with tempfile.TemporaryDirectory(prefix='horos-cpr-traced-path-') as tmp:
+        (Path(tmp) / 'main.swift').write_text(INSTALL.replace('BODY', install))
+        ran = subprocess.run(['xcrun', 'swiftc', str(Path(tmp) / 'main.swift'), '-o', str(Path(tmp) / 'install')], capture_output=True, text=True)
+        if ran.returncode == 0:
+            ran = subprocess.run([str(Path(tmp) / 'install')], capture_output=True, text=True, timeout=60)
+        check(ran.returncode == 0, 'installing the traced path: ' + ran.stderr[-1200:])
+
+phase = block(controller, 'func setCurMovieIndexValue(')
+swap = block(controller, 'func selectReformationVolume(')
+shown = block(controller, 'func reformVolumeShown(')
+check(0 <= phase.find('_curMovieIndex = m') < phase.find('reformVolumeShown()')
+      and 'pixListStorage[Int(_curMovieIndex)].object' in shown and 'volumeDataStorage[Int(_curMovieIndex)].object' in shown
+      and 'selectReformationVolume(CPRVolumeData(' in shown
+      and '(HR_PixList, HR_FileList, HR_Data) = (nil, nil, nil)' in shown and 'highResolutionMode = false' in shown,
+      'switching time points keeps the initial or upsampled phase')
+check(all(name + '?.volumeData = volume' in swap for name in
+          ('cprView', 'topTransverseView', 'middleTransverseView', 'bottomTransverseView'))
+      and 'stenosisTool?.volumeDidChange()' in swap and 'vesselTrace.cancel()' in swap,
+      'a new source volume must replace the one used for the curve, sections, trace and measurement')
+for view in ('CPRStraightenedView', 'CPRStretchedView', 'CPRTransverseView'):
+    setter = block(code(read('Horos/Sources/' + view + '.swift')), 'var volumeData: CPRVolumeData!')
+    check('lastRequest = nil' in setter, view + ' reuses a plane of the previous phase')
+
+# Each switch between native and high resolution hands the four views a volume, which is all their new images need: 0.1° added
+# to the angle to force them turned the curve at every click, left an entry to undo and emptied the redo queue.
+resolution = block(controller, 'func setHighResolutionModeValue(')
+check(resolution.count('selectReformationVolume(CPRVolumeData(') == 2, 'high resolution turned on or off does not give the views its volume')
+check(re.search(r'straightenedCPRAngle|curvedPath\b|UndoQueue', resolution + swap + shown) is None,
+      'turning high resolution on or off changes the angle of the curve, its path or the undo queue')
+
+check('volumeDataStorage[Int(_curMovieIndex)].object' in assisted, 'the assistant traces a different time point')
 former = block(code(read('Modules/IsiXVolumeRendering/Sources/VesselPathAssistant.swift')), 'static func formerSegment(')
 retries = block(former, 'while code == FlyPathAssistant.distanceTransformNotFinished')
 kept = former.find('.formerAssistant(nodes:')

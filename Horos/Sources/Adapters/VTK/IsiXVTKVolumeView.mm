@@ -319,10 +319,23 @@ bool IsiXVTKVolumeViewRenderMetal(void *context, vtkHorosFixedPointVolumeRayCast
     if (!mapper) return;
     IsiXVTKVolumeRun("castVolumeImage", {mapper}, [&] {
         o->aRenderer->SetDraw(0);
-        dontRenderVolumeRenderingOsiriX = 0;
         mapper->SetIntermixIntersectingGeometry(0);
-        mapper->Render(o->aRenderer, volume);
-        dontRenderVolumeRenderingOsiriX = 1;
+        // A hidden reformation has no window frame budget. Timing the first
+        // cast against that budget can give VTK a NaN image sample distance
+        // and a 0 x 0 plane. Use the LOD requested by this view, as the
+        // geometry-only pass does, and keep interactive rendering independent.
+        struct RestoreSampling {
+            vtkHorosFixedPointVolumeRayCastMapper *mapper;
+            vtkTypeBool automatic;
+            float distance;
+            ~RestoreSampling() {
+                mapper->SetImageSampleDistance(distance);
+                mapper->SetAutoAdjustSampleDistances(automatic);
+            }
+        } restore{mapper, mapper->GetAutoAdjustSampleDistances(), mapper->GetImageSampleDistance()};
+        mapper->SetAutoAdjustSampleDistances(0);
+        mapper->SetImageSampleDistance(mapper->GetMinimumImageSampleDistance());
+        mapper->RenderForReformation(o->aRenderer, volume);
     });
 }
 

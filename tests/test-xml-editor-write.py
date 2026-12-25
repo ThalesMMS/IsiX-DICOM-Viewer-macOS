@@ -148,6 +148,7 @@ NSXMLDocument* HorosXMLFromFVTiff(NSString* srcFile);
 @end
 
 extern NSString* const OsirixCloseViewerNotification;
+extern NSString* const OsirixDicomDatabaseDidChangeContextNotification;
 extern NSString* const OsirixDCMViewIndexChangedNotification;
 
 #ifndef N2LogExceptionWithStackTrace
@@ -171,6 +172,7 @@ void N2ManagedObjectContextPerformAndWait(NSManagedObjectContext *context, void 
 }
 
 NSString* const OsirixCloseViewerNotification = @"OsirixCloseViewerNotification";
+NSString* const OsirixDicomDatabaseDidChangeContextNotification = @"OsirixDicomDatabaseDidChangeContextNotification";
 NSString* const OsirixDCMViewIndexChangedNotification = @"OsirixDCMViewIndexChangedNotification";
 
 void _N2LogExceptionImpl(NSException* e, BOOL logStack, const char* pf) { NSLog(@"%s: %@", pf, e); }
@@ -269,7 +271,9 @@ static NSManagedObjectModel *harnessModel;
 
 // The alerts answer their default button; the question is printed.
 static NSString *lastCritical;
+static NSInteger criticals;
 NSString *HarnessLastCritical(void) { return lastCritical; }
+NSInteger HarnessCriticals(void) { return criticals; }
 static NSInteger Answer(NSString *title, NSString *message)
 {
     printf("alert: %s: %s\n", title.UTF8String, message.UTF8String);
@@ -282,7 +286,7 @@ static NSInteger Answer(NSString *title, NSString *message)
 + (NSInteger)otherResponse { return HorosAlertOtherResponse; }
 + (NSInteger)runWithTitle:(NSString *)title message:(NSString *)message defaultButton:(NSString *)defaultButton alternateButton:(NSString *)alternateButton otherButton:(NSString *)otherButton { return Answer(title, message); }
 + (NSInteger)runInformationalWithTitle:(NSString *)title message:(NSString *)message defaultButton:(NSString *)defaultButton alternateButton:(NSString *)alternateButton otherButton:(NSString *)otherButton { return Answer(title, message); }
-+ (NSInteger)runCriticalWithTitle:(NSString *)title message:(NSString *)message defaultButton:(NSString *)defaultButton alternateButton:(NSString *)alternateButton otherButton:(NSString *)otherButton { lastCritical = [message copy]; return Answer(title, message); }
++ (NSInteger)runCriticalWithTitle:(NSString *)title message:(NSString *)message defaultButton:(NSString *)defaultButton alternateButton:(NSString *)alternateButton otherButton:(NSString *)otherButton { criticals++; lastCritical = [message copy]; return Answer(title, message); }
 @end
 
 // The former code called AppKit's panels; its build renames them to these.
@@ -391,9 +395,13 @@ public final class ToolbarPolicy: NSObject {
 
 # The database the edited files go back to and the removal of the rows an edit
 # replaced (XMLController+EditedFiles.swift, which reads the database rules):
-# the harness's rows are all rows of the browser's database.
+# the harness's rows are all rows of the browser's database. And the studies of
+# those files (MetadataEditedStudies.swift), none of which an edit here moves,
+# with the one patient there is: test-metadata-patient-correction.py has theirs.
 EDITED_FILES_SWIFT = r'''
 import AppKit
+import CoreData
+import IsiXDICOMFile
 
 struct BrowserDatabaseSource {
     let processGraph: ProcessGraph
@@ -403,11 +411,70 @@ extension XMLController {
     static func database(ofEdited rows: [Any]?, image: NSManagedObject?, source: BrowserDatabaseSource) -> DicomDatabase? {
         BrowserController.currentBrowser()?.database
     }
+    static func editedFiles(of rows: [Any]?, in database: DicomDatabase?) -> [String]? {
+        (rows ?? []).compactMap { ($0 as? DicomImage)?.completePath() }
+    }
+    static func filesTaking(_ tagAndValues: [Any]?, among files: [String]) -> [String]? { files }
     @MainActor static func removeReplacedRows(_ rows: [Any], from database: DicomDatabase, browser: BrowserController?) {
         browser?.proceedDelete(rows)
     }
 }
+@MainActor struct MetadataEditedStudies {
+    init(rows: [Any]?, files: [Any]?, database: DicomDatabase) {}
+    func confirms(_ edits: [Any]) -> Bool { true }
+    func keepUIDs(_ edits: [Any]) -> Bool { true }
+    mutating func correctAtServer(_ edits: [Any]) -> Bool { true }
+    func ownReports(reachedBy edits: [Any]) -> [DicomImage] { [] }
+    func write(_ edits: [Any], in reports: [DicomImage]) -> (toSend: [String], refused: Int) { ([], 0) }
+    static func tell(ofReportsNotEdited reports: Int) {}
+    let filesLeftAtServer = 0
+    func filesOfFormerPatient() -> [String] { [] }
+    func namePartedImages() {}
+    func takePatient() -> [String] { [] }
+    func rowsReplaced(by images: [Any]?) -> [DicomImage] { [] }
+    func identityChanges(readAgain images: [Any]?) -> [Never] { [] }
+    static func tell(ofFilesThatKeepTheirPatient files: Int) {}
+}
+enum PortalLinkFollowing {
+    static func follow(_ changes: [Never], savedIn context: NSManagedObjectContext?) {}
+}
+// The database of the harness keeps its index.
+@MainActor struct MetadataWindowImage {
+    let database: DicomDatabase?, image: DicomImage
+    init?(_ image: DicomImage?, in database: DicomDatabase?) {
+        guard let image else { return nil }
+        self.database = database; self.image = image
+    }
+    func find() -> DicomImage? { image }
+    static func tellGone() { print("the image is gone") }
+}
+@MainActor struct PatientHistoryStandIn { func studiesEdited() {} }
+extension BrowserController { @MainActor var patientHistory: PatientHistoryStandIn { PatientHistoryStandIn() } }
+@MainActor struct MetadataPatientStudies {
+    let edited: [DicomStudy]
+    init(of study: DicomStudy?) { edited = [study].compactMap { $0 } }
+    func confirms(rows: [Any]?, files: Int) -> Bool { true }
+}
+extension DicomStudy {
+    private static let editLock = NSRecursiveLock()
+    static func dbModifyLock() -> NSRecursiveLock? { editLock }
+}
 '''
+
+
+def tag_workers():
+    """Run the entity writers on the same in-memory rows as the editor."""
+    chunks = []
+    for entity in ('DicomImage', 'DicomSeries', 'DicomStudy'):
+        source = (SOURCES / (entity + '.swift')).read_text()
+        start = source.index('    @objc(dcmodifyThread:)')
+        end = source.index('\n    }', start) + len('\n    }')
+        chunks.append('extension ' + entity + ' {\n' + source[start:end] + '\n}')
+        if entity == 'DicomStudy':
+            start = source.index('fileprivate func dicomStudyLength(')
+            chunks.append(source[start:source.index('\n}', start) + 2])
+    return '\n'.join(chunks)
+
 
 FVTIFF_H = '''#import <Foundation/Foundation.h>
 NSXMLDocument* XML_from_FVTiff(NSString* srcFile);
@@ -455,6 +522,11 @@ extern "C" void HorosTestRegisterDecoders(void);
 extern "C" void HarnessMakeDatabase(void);
 extern "C" DicomImage *HarnessMakeImage(NSString *path);
 extern "C" NSString *HarnessLastCritical(void);
+extern "C" NSInteger HarnessCriticals(void);
+
+@protocol HarnessTagWorker
+- (void)dcmodifyThread:(NSDictionary *)parameters;
+@end
 
 static void fail(const char *what) { printf("FAIL: %s\n", what); fflush(stdout); exit(1); }
 
@@ -475,6 +547,7 @@ static void MakeFixture(NSString *path)
     [writer setValues: @[@"ORIGINAL", @"PRIMARY", @"AXIAL"] forName: @"ImageType"];
     [writer setValues: @[@"", @"B", @"C"] forName: @"OtherPatientIDs"];
     [writer setValues: @[@"OT"] forName: @"Modality"];
+    [writer setValues: @[@"0.625", @"0.625"] forName: @"PixelSpacing"];
     [writer setValues: @[@4] forName: @"Rows"];
     [writer setValues: @[@4] forName: @"Columns"];
     [writer setValues: @[@1] forName: @"SamplesperPixel"];
@@ -528,6 +601,42 @@ static void Edit(id controller, NSOutlineView *table, NSString *path, NSString *
     printf("edited %s\n", path.UTF8String);
 }
 
+// The person was told, with `expected` in the text, and nothing is to be applied.
+static void CheckRefused(id controller, NSInteger criticals, NSString *what, NSString *expected)
+{
+    if (HarnessCriticals() != criticals + 1 || ![HarnessLastCritical() containsString: expected] ||
+        [[controller valueForKey: @"modificationsToApply"] boolValue]) {
+        printf("FAIL: %s was not refused with %s\n", what.UTF8String, expected.UTF8String);
+        exit(1);
+    }
+}
+
+// As Edit, for a value of another format: the row keeps the one it has.
+static void Refuse(id controller, NSOutlineView *table, NSString *path, NSString *value, NSString *expected)
+{
+    NSTableColumn *column = [table tableColumnWithIdentifier: @"stringValue"];
+    NSXMLElement *row = Row(table, path, controller);
+    NSString *before = [[[controller outlineView: table objectValueForTableColumn: column byItem: row] copy] autorelease];
+    const NSInteger criticals = HarnessCriticals();
+    [controller outlineView: table setObjectValue: value forTableColumn: column byItem: row];
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow: 10];
+    do Spin();
+    while (HarnessCriticals() == criticals && limit.timeIntervalSinceNow > 0);
+    CheckRefused(controller, criticals, value, expected);
+    if (![[controller outlineView: table objectValueForTableColumn: column byItem: row] isEqual: before]) fail("a refused value is shown in its row");
+}
+
+// The Add sheet, as its OK button (tag 1) sends it.
+static void Add(id controller, NSString *group, NSString *element, NSString *value)
+{
+    [[controller valueForKey: @"addGroup"] setStringValue: group];
+    [[controller valueForKey: @"addElement"] setStringValue: element];
+    [[controller valueForKey: @"addValue"] setStringValue: value];
+    NSButton *ok = [[[NSButton alloc] init] autorelease];
+    ok.tag = 1;
+    [controller executeAdd: ok];
+}
+
 // As the Delete key does on the selected row.
 static void Delete(id controller, NSOutlineView *table, NSString *path)
 {
@@ -549,11 +658,16 @@ int main(int argc, char **argv) { @autoreleasepool {
     BOOL partial = argc > 3 && strcmp(argv[3], "partial") == 0;
     BOOL values = argc > 3 && strcmp(argv[3], "values") == 0;
     BOOL empty = argc > 3 && strcmp(argv[3], "empty") == 0;
+    BOOL formats = argc > 3 && strcmp(argv[3], "formats") == 0;
+    BOOL name = argc > 4 && strcmp(argv[3], "name") == 0;
     if (argc > 3 && strcmp(argv[3], "dump") == 0) {
         // What a reader finds in the written file.
         DCMObject *o = [DCMObject objectWithContentsOfFile: work decodingPixelData: NO];
         NSArray *items = [(DCMSequenceAttribute *) [o attributeWithName: @"ReferencedImageSequence"] sequence];
         printf("PatientsName=%s\n", [[o attributeValueWithName: @"PatientsName"] description].UTF8String);
+        for (NSString *key in @[@"PixelSpacing", @"PatientsWeight", @"PatientsBirthDate"])
+            printf("%s=%s\n", key.UTF8String, [[[o attributeWithName: key] values] componentsJoinedByString: @"\\"].UTF8String ?: "(null)");
+        printf("SpecificCharacterSet=%s\n", [[o attributeValueWithName: @"SpecificCharacterSet"] description].UTF8String);
         printf("ImageType=%s\n", [[[o attributeWithName: @"ImageType"] values] componentsJoinedByString: @"\\"].UTF8String);
         printf("OtherPatientIDs=%s\n", [[[o attributeWithName: @"OtherPatientIDs"] values] componentsJoinedByString: @"\\"].UTF8String);
         printf("ReferencedSOPInstanceUID=%s\n", [[items.firstObject attributeValueWithName: @"ReferencedSOPInstanceUID"] description].UTF8String);
@@ -566,6 +680,13 @@ int main(int argc, char **argv) { @autoreleasepool {
                                                      forName: NSArgumentDomain];
 
     DicomImage *image = HarnessMakeImage(work);
+    if (argc > 3 && [@(argv[3]) hasPrefix:@"worker-"]) {
+        id<HarnessTagWorker> worker = [@{@"worker-image":image, @"worker-series":image.series,
+                                         @"worker-study":image.series.study} objectForKey:@(argv[3])];
+        if (!worker) fail("unknown entity writer");
+        [worker dcmodifyThread:@{@"files":@[work], @"field":@"(0010,0010)", @"value":@"WORKER^EDIT"}];
+        return 0;
+    }
     id controller = [[XMLController alloc] initWithImage: image windowName: @"harness" viewer: nil];
     NSOutlineView *table = [controller valueForKey: @"table"];
     if (table == nil) fail("XMLViewer.nib did not connect the outline");
@@ -580,6 +701,21 @@ int main(int argc, char **argv) { @autoreleasepool {
         [[controller valueForKey: @"addValue"] setStringValue: @"absent private"];
         NSButton *ok = [[[NSButton alloc] init] autorelease]; ok.tag = 1;
         [controller executeAdd: ok];
+    } else if (formats) {
+        // Numbers and dates as a person writes them: an element, one of its
+        // values and a new element, each refused, and then as DICOM has them.
+        Refuse(controller, table, @"(0028,0030)", @"0,625\\0,625", @"0.625\\0.625");
+        Refuse(controller, table, @"(0028,0030)[1]", @"0,5", @"0.5");
+        NSInteger criticals = HarnessCriticals();
+        Add(controller, @"0x0010", @"0x1030", @"72,5");
+        CheckRefused(controller, criticals, @"72,5", @"72.5");
+        criticals = HarnessCriticals();
+        Add(controller, @"0x0010", @"0x0030", @"31/12/1985");
+        CheckRefused(controller, criticals, @"31/12/1985", @"YYYYMMDD");
+        Edit(controller, table, @"(0028,0030)[1]", @"0.5");
+        Add(controller, @"0x0010", @"0x1030", @"72.5");
+    } else if (name) {
+        Edit(controller, table, @"(0010,0010)", @(argv[4]));
     } else if (empty) {
         // The element's row lists its values, the empty first one included.
         printf("shown=%s\n", [[controller performSelector: @selector(stringsSeparatedForNode:) withObject: Row(table, @"(0010,1000)", controller)] UTF8String]);
@@ -679,7 +815,7 @@ with tempfile.TemporaryDirectory(prefix='horos-xml-editor-') as tmp:
         (work / 'stubs.m').write_text(STUBS_M)
         (work / 'FVTiff.h').write_text(FVTIFF_H)
         (work / 'ToolbarPolicy.swift').write_text(TOOLBAR_SWIFT)
-        (work / 'EditedFiles.swift').write_text(EDITED_FILES_SWIFT)
+        (work / 'EditedFiles.swift').write_text(EDITED_FILES_SWIFT + tag_workers())
         (work / 'main.mm').write_text(DRIVER)
         for name in STUB_NAMES:
             (work / name).write_text('#import "stubs.h"\n')
@@ -712,7 +848,8 @@ with tempfile.TemporaryDirectory(prefix='horos-xml-editor-') as tmp:
             (work / 'XMLControllerDCMTKCategory.h').write_text('#import "XMLController.h"\n')
             # The editor reads its preferences through the process graph.
             # The guards the editor puts around what may raise: HorosObjCException.caught.
-            swift = [SOURCES / 'XMLController.swift', SOURCES / 'XMLController+DICOMEditing.swift', SOURCES / 'XMLEditingToolbarItem.swift', *helpers,
+            swift = [SOURCES / 'XMLController.swift', SOURCES / 'XMLController+DICOMEditing.swift', SOURCES / 'ExportedTextFile.swift', SOURCES / 'FileRevision.swift',
+                     SOURCES / 'MainActorCallbacks.swift', SOURCES / 'XMLEditingToolbarItem.swift', *helpers,
                      SOURCES / 'HorosObjCException+Guards.swift', work / 'ToolbarPolicy.swift', process_graph_stand_in.source(work),
                      # The window loads its nib through these.
                      SOURCES / 'WindowNibCatalog.swift', SOURCES.parents[1] / 'Preference Panes/PaneCatalogTranslation.swift']
@@ -778,6 +915,61 @@ with tempfile.TemporaryDirectory(prefix='horos-xml-editor-') as tmp:
         return dict(line.split('=', 1) for line in run([str(binaries['swift']), str(fixture), str(path), 'dump'],
                                                        cwd=str(tmp / 'bin')).stdout.splitlines() if '=' in line)
 
+    def check_neighbors(label, payload, folder, mode):
+        target = tmp / (label + '.dcm')
+        target.write_bytes(payload)
+        neighbor = target.with_suffix('.dcm.bak')
+        if folder:
+            neighbor.mkdir()
+            neighbor /= 'keep'
+        neighbor.write_bytes(b'unrelated data')
+        result = run([str(binaries['swift']), str(fixture), str(target), *mode], cwd=str(tmp / 'bin'))
+        if not neighbor.is_file() or neighbor.read_bytes() != b'unrelated data':
+            sys.exit('FAIL: %s damaged its neighbor' % label)
+        return target, result
+
+    for worker in ('worker-image', 'worker-series', 'worker-study'):
+        for folder in (False, True):
+            label = worker + ('-folder' if folder else '-file')
+            target, _ = check_neighbors(label, original, folder, [worker])
+            if dump(target).get('PatientsName') != 'WORKER^EDIT':
+                sys.exit('FAIL: %s did not persist the requested name' % label)
+            target, _ = check_neighbors(label + '-invalid', b'invalid DICOM', folder, [worker])
+            if target.read_bytes() != b'invalid DICOM':
+                sys.exit('FAIL: %s changed the unreadable input' % label)
+    print('Entity writers preserved adjacent files and directories on successful and failed edits')
+
+    # A name typed in the Content column is written as typed, in the character
+    # set of the file, or refused with the reason: it never becomes question
+    # marks. A file without a character set, all of ASCII, declares UTF-8 for it.
+    declaration = b'\x08\x00\x05\x00CS\x0a\x00ISO_IR 100'
+    if original.count(declaration) != 1:
+        sys.exit('FAIL: the fixture does not declare ISO_IR 100 once')
+    undeclared = original.replace(declaration, b'')
+    typed, charset_failures = 'Иванов^Иван', []
+    for label, source, name, expected, encoded in (
+            ('refused', original, typed, ('HARNESS^828', 'ISO_IR 100'), b'HARNESS^828'),
+            ('latin', original, 'José', ('José', 'ISO_IR 100'), 'José'.encode('latin-1')),
+            ('declared', undeclared, typed, (typed, 'ISO_IR 192'), typed.encode('utf-8'))):
+        target = tmp / ('name-%s.dcm' % label)
+        target.write_bytes(source)
+        said = run([str(binaries['swift']), str(fixture), str(target), 'name', name], cwd=str(tmp / 'bin')).stdout
+        read = dump(target)
+        if (read.get('PatientsName'), read.get('SpecificCharacterSet')) != expected or encoded not in target.read_bytes():
+            charset_failures.append('%s: %r reads %r in %r, expected %r' % (label, name, read.get('PatientsName'), read.get('SpecificCharacterSet'), expected))
+        if ('not representable in effective character set ISO_IR 100' in said) != (label == 'refused'):
+            charset_failures.append('%s: the reason of a refusal is %s' % (label, 'missing' if label == 'refused' else 'given for an edit that fits'))
+        if label == 'refused' and target.read_bytes() != source:
+            charset_failures.append('refused: the file was written')
+    print('names in the character set of the file: %s' % (charset_failures or 'refused, Latin-1 and declared UTF-8'))
+
+    # Of the numbers and dates typed, only those in the DICOM format are written.
+    target = tmp / 'formats.dcm'
+    target.write_bytes(original)
+    run([str(binaries['swift']), str(fixture), str(target), 'formats'], cwd=str(tmp / 'bin'))
+    formats = {key: dump(target).get(key) for key in ('PixelSpacing', 'PatientsWeight', 'PatientsBirthDate')}
+    print('numbers and dates written: %s' % formats)
+
     written = {}
     runs = (('former', 'former', []), ('former again', 'former', []), ('swift', 'swift', []),
             ('former values', 'former', ['values']), ('swift values', 'swift', ['values']),
@@ -786,9 +978,12 @@ with tempfile.TemporaryDirectory(prefix='horos-xml-editor-') as tmp:
         runs = tuple(run for run in runs if run[1] == 'swift')
     shown = None
     for label, side, mode in runs:
-        copy = tmp / ('%s.dcm' % label.replace(' ', '-'))
-        shutil.copy(fixture, copy)
-        result = run([str(binaries[side]), str(fixture), str(copy), *mode], cwd=str(tmp / 'bin'))
+        if side == 'swift':
+            copy, result = check_neighbors(label.replace(' ', '-'), original, mode in (['values'], ['partial']), mode)
+        else:
+            copy = tmp / ('%s.dcm' % label.replace(' ', '-'))
+            shutil.copy(fixture, copy)
+            result = run([str(binaries[side]), str(fixture), str(copy), *mode], cwd=str(tmp / 'bin'))
         print('%s: %s' % (label, ', '.join(line for line in result.stdout.splitlines() if not line.startswith('alert'))))
         if label == 'swift empty':
             shown = next((line.split('=', 1)[1] for line in result.stdout.splitlines() if line.startswith('shown=')), None)
@@ -808,7 +1003,9 @@ with tempfile.TemporaryDirectory(prefix='horos-xml-editor-') as tmp:
         Path(args.keep).mkdir(parents=True, exist_ok=True)
         for name in ('fixture.dcm', *(label.replace(' ', '-') + '.dcm' for label in written)):
             shutil.copy(tmp / name, Path(args.keep) / name)
-    failures = []
+    failures = charset_failures
+    if formats != {'PixelSpacing': '0.625\\0.5', 'PatientsWeight': '72.5', 'PatientsBirthDate': '(null)'}:
+        failures.append('the numbers and dates typed are written as %r' % formats)
     if not args.current_only and written['former'] == original:
         failures.append('the former code did not change the file')
     if not args.current_only and written['former'] != written['former again']:

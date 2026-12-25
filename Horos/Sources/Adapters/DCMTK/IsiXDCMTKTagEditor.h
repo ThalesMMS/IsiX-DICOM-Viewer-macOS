@@ -32,6 +32,18 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)modifyFiles:(NSArray *)dicomFiles withEntries:(NSArray *)tagAndValues
             reasons:(NSArray * _Nullable * _Nullable)reasons;
 
+/// As above. With `declares`, a file that declares no character set and whose
+/// text is all ASCII declares ISO_IR 192 along with the edits, when it is what
+/// their texts need; one that refuses them all is not written.
++ (BOOL)modifyFiles:(NSArray *)dicomFiles withEntries:(NSArray *)tagAndValues declaresCharacterSet:(BOOL)declares
+            reasons:(NSArray * _Nullable * _Nullable)reasons;
+
+/// Why files take no edit at all, before anything is written: a reason, in the
+/// user's language, by the path of each that cannot be read or could not be
+/// written again without loss. Each is read whole, but for its large values, as
+/// it is for an edit.
++ (NSDictionary<NSString *, NSString *> *)refusalsOfFiles:(NSArray<NSString *> *)dicomFiles NS_SWIFT_NAME(refusals(ofFiles:));
+
 /// The Specific Character Set a file has to declare before these text values
 /// are written into it: nil when its own encodes them, ISO_IR 192 when it
 /// declares none and all its text is ASCII. *refused is YES, with nil, when
@@ -39,6 +51,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// read.
 + (nullable NSString *)characterSetToDeclareForValues:(NSArray *)values inFileAtPath:(NSString *)path
                                               refused:(nullable BOOL *)refused;
+
+/// As above, and says in the user's language which character set does not take
+/// them; nil when nothing was refused, or the file could not be read.
++ (nullable NSString *)characterSetToDeclareForValues:(NSArray *)values inFileAtPath:(NSString *)path
+                                              refused:(nullable BOOL *)refused
+                                               reason:(NSString * _Nullable * _Nullable)reason;
 
 /// Puts each string as the value of its top-level tag (group << 16 | element),
 /// inserting the element when absent, with every value of the file loaded into

@@ -234,8 +234,13 @@ with tempfile.TemporaryDirectory(prefix='horos-update-feed-') as directory:
     (p/'expected.json').write_text(json.dumps(expected))
     # Prepare exactly the public assets, preserving ZIP names, contents and feed compatibility.
     arm_info, intel_info = p/'arm-info.txt', p/'intel-info.txt'
-    arm_info.write_text('Synthetic final Apple Silicon build report\n')
-    intel_info.write_text('Synthetic final Intel build report\n')
+    def report(arch, version='4.0.0', build='2026100203', signing='Apple notarization accepted.'):
+        return ('Horos local release build\n\nArtifact\n'
+                '  bundle: IsiX DICOM Viewer.app, thalesmms.isis.workstation %s (build %s)\n'
+                '  configuration: Release\n  architectures: %s\n\nSigning\n  %s\n\nAudit\n'
+                '  Mach-O files: 22, architectures: %s\n' % (version, build, arch, signing, arch))
+    arm_info.write_text(report('arm64'))
+    intel_info.write_text(report('x86_64'))
     materials = p/'original-license-and-source-materials.zip'
     with zipfile.ZipFile(materials, 'w') as bundle:
         bundle.writestr('LICENSE.txt', 'Synthetic license fixture\n')
@@ -244,7 +249,7 @@ with tempfile.TemporaryDirectory(prefix='horos-update-feed-') as directory:
     assets = p/'release-assets'
     prepare = tool + ['v4.0.0-test', '--release-assets', str(assets),
                       '--source-materials', str(materials), '--arm64-info', str(arm_info),
-                      '--intel-info', str(intel_info), str(root), str(intel), str(arm)]
+                      '--intel-info', str(intel_info), '--skip-notarization-check', str(root), str(intel), str(arm)]
     subprocess.run(prepare, check=True, stdout=subprocess.DEVNULL)
     assert sorted(path.name for path in assets.iterdir()) == [
         'IsiX-DICOM-Viewer-4.0.0-test-arm64.zip', 'IsiX-DICOM-Viewer-4.0.0-test-x86_64.zip',
@@ -270,6 +275,41 @@ with tempfile.TemporaryDirectory(prefix='horos-update-feed-') as directory:
         invalid[invalid.index(option) + 1] = str(value)
         refused = subprocess.run(invalid, capture_output=True, text=True)
         assert refused.returncode != 0 and not (p/label).exists(), label
+    # A report of another version, build or slice, one that says nothing of them and
+    # the one of the local build are refused, whatever is said of the notarization.
+    local = ('NOT signed with Developer ID, NOT notarized, NOT stapled: Gatekeeper on another Mac does\n'
+             '  not approve this artifact.')
+    for label, contents, reason in (('report-version', report('x86_64', version='3.9.9'), '3.9.9 (build 2026100203)'),
+                                    ('report-build', report('x86_64', build='2026100101'), '(build 2026100101)'),
+                                    ('report-slice', report('arm64'), 'is of 4.0.0 (build 2026100203), arm64'),
+                                    ('report-silent', 'Synthetic final Intel build report\n', 'does not say'),
+                                    ('report-local', report('x86_64', signing=local), 'not notarized')):
+        other = p/(label + '.txt')
+        other.write_text(contents)
+        invalid = prepare.copy()
+        invalid[invalid.index('--release-assets') + 1] = str(p/label)
+        invalid[invalid.index('--intel-info') + 1] = str(other)
+        refused = subprocess.run(invalid, capture_output=True, text=True)
+        assert refused.returncode != 0 and not (p/label).exists(), label
+        assert reason in refused.stderr and str(other) in refused.stderr, (label, refused.stderr)
+    # Without the option of the tests, a ZIP that is not notarized is refused: these
+    # have no signature, and the one of a local build has an ad hoc one.
+    app = p/'adhoc'/'IsiX DICOM Viewer.app'
+    (app/'Contents/MacOS').mkdir(parents=True)
+    with zipfile.ZipFile(arm) as bundle:
+        (app/'Contents/Info.plist').write_bytes(bundle.read(app.name + '/Contents/Info.plist'))
+    program = app/'Contents/MacOS/IsiX DICOM Viewer'
+    subprocess.run(['lipo', '/usr/bin/true', '-thin', 'arm64e', '-output', str(program)], check=True)
+    program.chmod(0o755)
+    subprocess.run(['codesign', '--force', '--sign', '-', str(app)], check=True, capture_output=True)
+    adhoc = p/'adhoc'/arm.name
+    subprocess.run(['ditto', '-c', '-k', '--norsrc', '--noextattr', '--keepParent', str(app), str(adhoc)], check=True)
+    for label, archive, reason in (('unsigned-zip', arm, 'codesign'), ('adhoc-zip', adhoc, 'signed ad hoc')):
+        strict = [part for part in prepare[:-2] if part != '--skip-notarization-check'] + [str(archive)]
+        strict[strict.index('--release-assets') + 1] = str(p/label)
+        refused = subprocess.run(strict, capture_output=True, text=True)
+        assert refused.returncode != 0 and not (p/label).exists(), label
+        assert reason in refused.stderr and archive.name in refused.stderr, (label, refused.stderr)
     # The plugin SDK zip goes in under its own name and in Verification.txt;
     # one named for another tag, with AppleDouble entries or without the
     # porting kit is refused.
@@ -326,7 +366,8 @@ with tempfile.TemporaryDirectory(prefix='horos-update-feed-') as directory:
     default_report.write_bytes(arm_info.read_bytes())
     single_assets = p/'single-release-assets'
     subprocess.run(tool + ['v4.0.0-test', '--release-assets', str(single_assets),
-                           '--source-materials', str(materials), str(default_root), str(single/arm.name)],
+                           '--source-materials', str(materials), '--skip-notarization-check',
+                           str(default_root), str(single/arm.name)],
                    check=True, stdout=subprocess.DEVNULL)
     assert sorted(path.name for path in single_assets.iterdir()) == [
         'IsiX-DICOM-Viewer-4.0.0-test-arm64.zip', 'Licenses-and-source.zip',
@@ -338,6 +379,9 @@ with tempfile.TemporaryDirectory(prefix='horos-update-feed-') as directory:
     invalid = prepare.copy()
     invalid[invalid.index('--release-assets') + 1] = str(p/'mismatched-release')
     invalid[-2] = str(p/'Horos-other-x86_64.zip')
+    other_info = p/'other-intel-info.txt'
+    other_info.write_text(report('x86_64', build='2026100204'))
+    invalid[invalid.index('--intel-info') + 1] = str(other_info)
     refused = subprocess.run(invalid, capture_output=True, text=True)
     assert refused.returncode != 0 and 'CFBundleVersion' in refused.stderr
     assert not (p/'mismatched-release').exists()

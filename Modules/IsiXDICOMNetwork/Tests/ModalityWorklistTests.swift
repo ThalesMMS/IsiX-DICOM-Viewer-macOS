@@ -38,6 +38,57 @@ struct ModalityWorklistTests {
         #expect(nodes.map(\.aeTitle) == ["RIS", "TEXT"])
         #expect(nodes.map(ModalityWorklistQuery.name(of:)) == ["Scheduling", "TEXT"])
         #expect(DICOMNode(propertyList: entries[1])?.providesModalityWorklist == false)
+        let available = entries.compactMap { DICOMNode(propertyList: $0) } + nodes
+        let sources = ModalityWorklistQuery.sources(available)
+        #expect(sources.count == 2)
+        #expect(sources.filter { $0.isSelected(in: [sources[1].id]) }.map(\.name) == ["TEXT"])
+        #expect(sources.allSatisfy { !$0.isSelected(in: ["removed"]) })
+        #expect(sources.allSatisfy { $0.isSelected(in: []) })
+    }
+
+    @Test func explicitDaysAndShiftsAreInclusive() throws {
+        let now = DateComponents(calendar: calendar, year: 2026, month: 12, day: 31, hour: 9).date!
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: now)!
+        var filter = ModalityWorklistQuery.Filter(dateWindow: .tomorrow)
+        filter.period = .morning
+        func key(_ keyword: String) throws -> String? {
+            try ModalityWorklistQuery.keys(for: filter, now: now, calendar: calendar).first { $0.keyword == keyword }?.value
+        }
+        #expect(try key("ScheduledProcedureStepStartDate") == "20270101")
+        #expect(try key("ScheduledProcedureStepStartTime") == "000000-115959.999999")
+        filter.dateWindow = .specific(now)
+        #expect(try key("ScheduledProcedureStepStartDate") == "20261231")
+        filter.dateWindow = .range(tomorrow, now)
+        #expect(try key("ScheduledProcedureStepStartDate") == "20261231-20270101")
+        #expect(try key("ScheduledProcedureStepStartTime") == "")
+        filter.modalities = ["US", "MR"]
+        #expect(try key("Modality") == "")
+        func step(_ time: String, _ code: String = "US") -> ScheduledProcedure {
+            procedure(["ScheduledProcedureStepStartTime": time, "Modality": code])
+        }
+        #expect(filter.includes(step("00")))
+        #expect(filter.includes(step("115959.999999", "MR")))
+        #expect(!filter.includes(step("1200")))
+        #expect(!filter.includes(step("")))
+        #expect(!filter.includes(step("2500")))
+        filter.period = .afternoon
+        #expect(filter.includes(step("12")))
+        #expect(filter.includes(step("235959")))
+        #expect(!filter.includes(step("1400", "CT")))
+        #expect(!filter.includes(step("")))
+        filter.period = .all
+        #expect(filter.includes(step("")))
+    }
+
+    @Test func localArrivalMovesAStepBetweenViews() {
+        let step = procedure(["StudyInstanceUID": "2.25.1"])
+        let study = ReceivedStudy(studyInstanceUID: "2.25.1", accessionNumber: "", patientID: "", date: Date())
+        for studies in [[], [study]] {
+            let arrived = ModalityWorklistMatching.match(step, among: studies) != nil
+            #expect(ModalityWorklistQuery.Receipt.all.includes(received: arrived))
+            #expect(ModalityWorklistQuery.Receipt.outstanding.includes(received: arrived) == studies.isEmpty)
+            #expect(ModalityWorklistQuery.Receipt.received.includes(received: arrived) == !studies.isEmpty)
+        }
     }
 
     @Test func theIdentifierAsksForTheScheduledStepsOfTheDays() throws {
@@ -91,6 +142,27 @@ struct ModalityWorklistTests {
         #expect(DICOMDateTime.time("1405x") == nil)
     }
 
+    /// DICOM dates are Gregorian on a Mac that counts days otherwise.
+    @Test(arguments: [Calendar.Identifier.buddhist, .islamicUmmAlQura, .persian])
+    func theScheduledDayIsGregorianInEveryCalendar(_ identifier: Calendar.Identifier) throws {
+        var other = Calendar(identifier: identifier)
+        other.timeZone = calendar.timeZone
+        for (text, day) in [("20261223", 23), ("20261231", 31)] {
+            let step = procedure(["PatientID": "P1", "ScheduledProcedureStepStartDate": text, "ScheduledProcedureStepStartTime": "0930"])
+            let midnight = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: day)))
+            #expect(step.scheduledDay(calendar: other) == midnight)
+            #expect(step.scheduledStart(calendar: other) == midnight.addingTimeInterval(9.5 * 3600))
+
+            func received(_ date: Date) -> WorklistReceivedStudy? {
+                ModalityWorklistMatching.received(step, among: [ReceivedStudy(studyInstanceUID: "1.2", accessionNumber: nil, patientID: "P1", date: date)],
+                                                  calendar: other)
+            }
+            #expect(received(midnight.addingTimeInterval(11 * 3600)) == .init(match: .patientIDOnScheduledDay, studyInstanceUID: "1.2"))
+            #expect(received(midnight.addingTimeInterval(-3600)) == nil)
+        }
+        #expect(procedure(["ScheduledProcedureStepStartDate": "20260230"]).scheduledDay(calendar: other) == nil)
+    }
+
     @Test func theAnswersOfEveryNodeAreOneListInStartOrder() {
         let late = procedure(["PatientID": "P1", "ScheduledProcedureStepStartDate": "20261108", "ScheduledProcedureStepStartTime": "1500"])
         let early = procedure(["PatientID": "P2", "ScheduledProcedureStepStartDate": "20261108", "ScheduledProcedureStepStartTime": "0800"])
@@ -129,6 +201,30 @@ struct ModalityWorklistTests {
         #expect(ModalityWorklistMatching.match(undated, among: [sameDay], calendar: calendar) == nil)
         let noPatient = procedure(["AccessionNumber": "A100"])
         #expect(ModalityWorklistMatching.match(noPatient, among: [otherPatientsOrder], calendar: calendar) == .accessionNumber)
+    }
+
+    @Test func ordersOnTheSameDayStaySeparate() {
+        let day = DateComponents(calendar: calendar, year: 2026, month: 11, day: 8, hour: 10).date!
+        func order(_ number: String) -> ScheduledProcedure {
+            procedure(["PatientID": "P1", "AccessionNumber": "A" + number, "StudyInstanceUID": "1.2." + number,
+                       "ScheduledProcedureStepStartDate": "20261108", "ScheduledProcedureStepStartTime": "1000"])
+        }
+        let first = ReceivedStudy(studyInstanceUID: "1.2.100", accessionNumber: "A100", patientID: "P1", date: day)
+        let second = ReceivedStudy(studyInstanceUID: "1.2.101", accessionNumber: "A101", patientID: "P1", date: day)
+        let unnumbered = ReceivedStudy(studyInstanceUID: "1.2.102", accessionNumber: nil, patientID: "P1",
+                                       date: day.addingTimeInterval(600))
+        func received(_ step: ScheduledProcedure, _ studies: [ReceivedStudy]) -> String? {
+            ModalityWorklistMatching.received(step, among: studies, calendar: calendar)?.studyInstanceUID
+        }
+        #expect(received(order("101"), [first]) == nil)
+        #expect(received(order("100"), [second]) == nil)
+        for studies in [[first, second], [second, first]] {
+            #expect(received(order("100"), studies) == "1.2.100")
+            #expect(received(order("101"), studies) == "1.2.101")
+        }
+        #expect(received(order("101"), [first, unnumbered]) == "1.2.102")
+        let noAccession = procedure(["PatientID": "P1", "ScheduledProcedureStepStartDate": "20261108"])
+        #expect(received(noAccession, [first]) == "1.2.100")
     }
 
     @Test func aStepNamesTheStudyItArrivedAs() {

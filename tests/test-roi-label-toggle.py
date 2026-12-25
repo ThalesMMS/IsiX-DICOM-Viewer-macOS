@@ -19,7 +19,8 @@ What is checked:
   that have no copy of the nib have the title in their catalog;
 - -setLabelShown: of ROIWindow.swift, compiled with xcrun swiftc into a
   stand-in ROIWindow beside stand-in ROI and ViewerController: the ROI alone,
-  then the ROIs of its name, each with its change notification;
+  then the ROIs of its name, each with its change notification, and one undo
+  step for each click;
 - -setROI:: shows the ROI's state in the check box;
 - `isAngleIncomplete` and `isTextualDataDisplayed` of ROI+Label.swift,
   compiled into a stand-in ROI: an angle of two points has no label and keeps
@@ -208,8 +209,15 @@ struct ViewerROISlices {
     init?(_ viewer: ViewerController, movie: Int) { all = viewer.rois as! [[ROI]] }
 }
 
+/// The undo steps of the window, counted.
+final class ROIEditSteps {
+    var recorded = 0
+    func record(_ rois: [ROI], in viewer: ViewerController?) { recorded += 1 }
+}
+
 final class ROIWindow: NSObject {
     private var roi: ROI?
+    let undoSteps = ROIEditSteps()
     private var curController: ViewerController?
     var same = false
 
@@ -219,6 +227,8 @@ final class ROIWindow: NSObject {
     }
 
     func allWithSameName() -> Bool { same }
+    /// No name is being typed here.
+    func shareName() {}
 
     func showAxes(_ box: NSButton) { setAxesShown(box) }
 
@@ -304,6 +314,7 @@ check(all.filter { !$0.displayTextualData } == [opened, all[3]], "wrong automati
 check(opened.structureLink?.showsAxes == true, "hiding the label hid the axes")
 window.showAxes(box)
 check(!opened.displayTextualData && all[3].structureLink?.showsAxes == false, "axes toggle changed the label")
+check(window.undoSteps.recorded == 7, "7 clicks were \(window.undoSteps.recorded) undo steps")
 NotificationCenter.default.removeObserver(observer)
 print("the angle keeps its choice; the check box hides and shows the label of the ROI, and of the ROIs of its name")
 ''' % (incomplete, displayed, structure, set_axes, set_label)

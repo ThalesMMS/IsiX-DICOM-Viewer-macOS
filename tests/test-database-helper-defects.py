@@ -493,7 +493,7 @@ func permutations(_ items: [CleanupStudyRow]) -> [[CleanupStudyRow]] {
 // ones last, in the order they came.
 var wrong = 0, reordered = 0
 for permutation in permutations(entries) {
-    let sorted = try! AutoCleanupPolicy.spaceCandidates(in: permutation, preferences: AutoCleanupPreferences(), now: reference).rows.map { $0.id }
+    let sorted = try! AutoCleanupPolicy.spaceCandidates(in: permutation, preferences: AutoCleanupPreferences(), now: reference).map { $0.id }
     if Array(sorted.prefix(4)) != [2005, 2010, 2015, 2020] || !sorted.suffix(2).allSatisfy({ $0 < 0 }) { wrong += 1 }
     if Array(sorted.suffix(2)) != permutation.map({ $0.id }).filter({ $0 < 0 }) { reordered += 1 }
 }

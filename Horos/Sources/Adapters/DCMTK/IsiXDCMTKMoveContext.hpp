@@ -53,6 +53,7 @@
 #include <dcmtk/ofstd/oflist.h>
 
 class DcmQueryRetrieveDatabaseHandle;
+class DcmTLSTransportLayer;
 class DcmQueryRetrieveOptions;
 class DcmQueryRetrieveConfig;
 class DcmQueryRetrieveDatabaseStatus;
@@ -63,6 +64,8 @@ class DcmQueryRetrieveDatabaseStatus;
 class IsiXDCMTKMoveContext
 {
 public:
+    size_t completedCount() const { return nCompleted; }
+    size_t failedCount() const { return nFailed; }
     /** constructor
      *  @param handle reference to database handle
      *  @param options options for the Q/R service
@@ -127,6 +130,13 @@ public:
       dumpsDatasets = dumps;
     }
 
+    /** set what chooses the presentation contexts of the sub-association
+     *  from the instances the move sends. Without it, DCMTK's long list of
+     *  storage classes is offered, which leaves out many.
+     *  @param plan asked once the database found the instances (copied)
+     */
+    void setContextPlan(IsiXDCMTKMoveContextPlan plan);
+
 private:
     IsiXDCMTKMoveContext(const IsiXDCMTKMoveContext&) = delete;
     IsiXDCMTKMoveContext& operator=(const IsiXDCMTKMoveContext&) = delete;
@@ -140,6 +150,10 @@ private:
     OFCondition performMoveSubOp(DIC_UI sopClass, DIC_UI sopInstance, char *fname);
     OFCondition buildSubAssociation(T_DIMSE_C_MoveRQ *request);
     OFCondition closeSubAssociation();
+    OFCondition openSecureNetwork(const char *host, int port);
+    void closeSecureNetwork();
+    void discardSecureDestination();
+    void noteSecureFailure(const char *host, int port, const char *reason, const char *comment);
     void moveNextImage(DcmQueryRetrieveDatabaseStatus * dbStatus);
     void failAllSubOperations(DcmQueryRetrieveDatabaseStatus * dbStatus);
     void buildFailedInstanceList(DcmDataset ** rspIds);
@@ -194,16 +208,31 @@ private:
     DIC_US nRemaining;
 
     /// number of completed sub-operations
-    DIC_US nCompleted;
+    size_t nCompleted;
 
     /// number of failed sub-operations
-    DIC_US nFailed;
+    size_t nFailed;
 
     /// number of completed sub-operations that causes warnings
-    DIC_US nWarning;
+    size_t nWarning;
 
     /// finds the destination of an AE title (a copied block)
     void *destinationLookup;
+
+    /// the destination, retained, when it asks for TLS and its settings were
+    /// not read yet (an IsiXDCMTKMoveDestination); NULL otherwise
+    void *secureDestination = NULL;
+
+    /// the network of a sub-association over TLS, and its layer: the
+    /// listener's has the certificate and the verification of a server
+    T_ASC_Network *secureNetwork = NULL;
+    DcmTLSTransportLayer *secureLayer = NULL;
+
+    /// why the destination could not be reached over TLS, for the peer that asked
+    OFString failureComment;
+
+    /// chooses the presentation contexts (a copied block), or NULL
+    void *contextPlan = NULL;
 
     /// the transfer syntaxes offered to the destination, from the lookup
     OFList<OFString> transferSyntaxes;

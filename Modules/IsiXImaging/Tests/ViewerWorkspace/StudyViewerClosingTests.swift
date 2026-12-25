@@ -58,6 +58,25 @@ import IsiXImaging
         #expect(StudyViewerClosing.windowsToClose(windows, active: "A", study: "S") == [1, 0])
     }
 
+    typealias Role = StudyViewerClosing.Role<String>
+
+    @Test func aThreeDWindowStandsForTheViewerItWasOpenedFrom() {
+        #expect(StudyViewerClosing.activeOwner(of: [Role.window3D("A"), .window3D("A")], front: "B") == "A")
+        // A panel over the 3D window is key; the 3D window is the main one.
+        #expect(StudyViewerClosing.activeOwner(of: [Role.other, .window3D("A")], front: "B") == "A")
+        #expect(StudyViewerClosing.activeOwner(of: [Role.viewer2D("A"), .window3D("C")], front: "B") == "A")
+    }
+
+    @Test func aThreeDWindowWithoutAViewerIsNotTakenForTheFrontOne() {
+        #expect(StudyViewerClosing.activeOwner(of: [Role.window3D(nil), .window3D(nil)], front: "B") == nil)
+        #expect(StudyViewerClosing.activeOwner(of: [Role.other, .window3D(nil)], front: "B") == nil)
+    }
+
+    @Test func anyOtherWindowLeavesTheFrontViewer() {
+        #expect(StudyViewerClosing.activeOwner(of: [Role.other, .other], front: "B") == "B")
+        #expect(StudyViewerClosing.activeOwner(of: [Role.other, .other], front: nil) == nil)
+    }
+
     @Test func noWindowsNothingToClose() {
         #expect(StudyViewerClosing.windowsToClose([Window](), active: "A", study: "S").isEmpty)
     }

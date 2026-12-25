@@ -29,7 +29,14 @@ Objective-C read the next floats of the original as a pixel's bytes); the
 five-argument fill is the fill of the image itself (the Objective-C asked for
 stack -1, which is refused, and filled nothing); a point is in a brush when
 the texel that contains it is painted (the Objective-C took the texel from
-the fractional position, half a row off at y + 0.5).
+the fractional position, half a row off at y + 0.5). An outside polygon
+fill is checked against the complement of the inside mask. The recorded
+fill overwrote the bottom edge and ignored addition on whole rows. The mask
+of a smoothed polygon is that of the drawn curve (the Objective-C took the
+straight lines between the vertices, up to a third less area). A polygon's
+mask holds the pixels whose centre lies inside its outline (the Objective-C
+filled both ends of each row and then cleared the first row and column, one
+pixel off to the right and below).
 
 `<git revision>` compares with that revision instead. `--harnesses DIR
 [revision]` only builds the two harnesses into DIR/reference and DIR/current,
@@ -328,6 +335,46 @@ static NSDictionary *mapOf( DCMPix *pix, ROI *roi)
     return d;
 }
 
+/// The pixels of an outline, closed by a straight line.
+static double areaOf( NSArray *points)
+{
+    double sum = 0;
+    for( NSUInteger i = 0; i < points.count; i++)
+    {
+        NSPoint p = [(MyPoint*) points[ i] point], q = [(MyPoint*) points[ (i + 1) % points.count] point];
+        sum += p.x * q.y - q.x * p.y;
+    }
+    return fabs( sum) / 2;
+}
+
+/// A circle of radius 40 drawn with a few clicks. Smoothed, the mask covers
+/// the curve the viewer draws and measures; not smoothed, it is the mask of
+/// the straight lines between the clicks.
+static void checkSmoothedMask( DCMPix *pix, ToolMode type, int vertices)
+{
+    double xy[ 16];
+    for( int i = 0; i < vertices; i++)
+    {
+        xy[ i * 2] = 64 + 40 * cos( 2 * M_PI * i / vertices);
+        xy[ i * 2 + 1] = 64 + 40 * sin( 2 * M_PI * i / vertices);
+    }
+    ROI *roi = makeROI( type, xy, vertices);
+    roi.name = [NSString stringWithFormat: @"smoothed type %d of %d vertices", (int) type, vertices];
+    roi.isSpline = YES;
+    double area = areaOf( [roi splinePoints]);
+    long lit = [mapOf( pix, roi)[ @"lit"] longValue];
+    expect( fabs( lit - area) <= area * 0.02, [NSString stringWithFormat: @"%@: the mask has %ld pixels, the drawn contour %.0f", roi.name, lit, area]);
+    if( type == tCPolygon)
+    {
+        double label = [roi roiArea] * 100 / (0.5 * 0.625);
+        expect( fabs( lit - label) <= label * 0.02, [NSString stringWithFormat: @"%@: the mask has %ld pixels, the label's area %.0f", roi.name, lit, label]);
+    }
+    roi.isSpline = NO;
+    area = areaOf( roi.points);
+    lit = [mapOf( pix, roi)[ @"lit"] longValue];
+    expect( fabs( lit - area) <= area * 0.02, [NSString stringWithFormat: @"%@: without smoothing the mask has %ld pixels, the straight lines %.0f", roi.name, lit, area]);
+}
+
 static NSDictionary *contourOf( ROI *roi, int w, int h)
 {
     NSSize size = NSMakeSize( -1, -1);
@@ -395,6 +442,46 @@ static NSDictionary *fillVolume( BOOL rgb, BOOL withRestore, Fill fill)
 }
 
 static void addCase( NSString *name, NSDictionary *value) { cases[ name] = value; }
+
+// The inside fill still has to match the reference. Invert its mask on the
+// requested plane and apply each threshold and operation once per channel.
+static void checkOutside( NSString *key, NSMutableDictionary *fields, NSString *field, ROI *roi, BOOL rgb,
+                          long o, long stack, float low, float high, float value, BOOL addition, NSPoint clipMin, NSPoint clipMax)
+{
+    BOOL inVolume = [key hasPrefix: @"volume/"];
+    long n = inVolume ? kVW * kVH * kVS : gSide * gSide;
+    DCMPix *mask = inVolume ? volume( NO) : image( NO);
+    float *inside = mask.fImage;
+    memset( inside, 0, n * sizeof( float));
+    if( NSEqualPoints( clipMax, NSZeroPoint))
+        [mask fillROI: roi : 1 : -FLT_MAX : FLT_MAX : NO : o : stack];
+    else
+        [mask fillROI: roi newVal: 1 minValue: -FLT_MAX maxValue: FLT_MAX outside: NO orientationStack: o stackNo: stack
+              restore: NO addition: NO spline: NO clipMin: clipMin clipMax: clipMax];
+    Fill paint = ^(DCMPix *p) {
+        float *pixels = p.fImage;
+        for( long i = 0; i < n; i++)
+        {
+            // The axial receiver holds the first slice of this test volume.
+            if( inVolume && !(o == 0 ? i % kVW == stack : o == 1 ? i / kVW % kVH == stack : i < kVW * kVH)) continue;
+            if( inside[ i]) continue;
+            if( rgb)
+            {
+                unsigned char *bytes = (unsigned char*) &pixels[ i];
+                for( int c = 1; c <= 3; c++)
+                    if( bytes[ c] >= low && bytes[ c] <= high)
+                        bytes[ c] = (unsigned char)(int)(addition ? bytes[ c] + value : value);
+            }
+            else if( pixels[ i] >= low && pixels[ i] <= high)
+                pixels[ i] = addition ? pixels[ i] + value : value;
+        }
+    };
+    NSDictionary *expected = inVolume ? fillVolume( rgb, NO, paint) : fillImage( rgb, paint);
+    NSString *path = [NSString stringWithFormat: @"%@/%@", key, field];
+    expect( [fields[ field] isEqual: expected], [path stringByAppendingString: @" differs from the complement of the inside fill"]);
+    corrected[ path] = fields[ field];
+    [fields removeObjectForKey: field];
+}
 
 // The restore of a polygon on an RGB volume gives every pixel inside it its
 // three colour bytes back, and leaves the others as they were: the pixels
@@ -533,12 +620,21 @@ int main( int argc, char *argv[])
                 d[@"calcium"] = @[@([pix calciumCofactorForROI: roi threshold: 130]), @([pix calciumCofactorForROI: roi threshold: 1500])];
                 if( !rgb && roi.type != tMesure && ![name isEqualToString: @"empty-polygon"])
                 {
-                    d[@"map"] = mapOf( pix, roi);
+                    // Not the reference's: the pixels are those whose centre is inside.
+                    corrected[[key stringByAppendingString: @"/map"]] = mapOf( pix, roi);
                     d[@"contour"] = contourOf( roi, gSide, gSide);
                     d[@"contour-small"] = contourOf( roi, 16, 12);
                 }
                 addCase( key, d);
             }
+        }
+
+        DCMPix *plain = image( NO);
+        for( NSNumber *type in @[@(tCPolygon), @(tOPolygon), @(tPencil)])
+        {
+            checkSmoothedMask( plain, (ToolMode) type.intValue, 4);
+            checkSmoothedMask( plain, (ToolMode) type.intValue, 6);
+            checkSmoothedMask( plain, (ToolMode) type.intValue, 8);
         }
 
         // Fills on a slice: inside and outside, thresholds, addition, a clip, the shorter variants.
@@ -575,14 +671,26 @@ int main( int argc, char *argv[])
                     [p fillROI: roi newVal: set minValue: -FLT_MAX maxValue: FLT_MAX outside: YES orientationStack: 2 stackNo: 0 restore: NO addition: NO
                          spline: NO clipMin: NSMakePoint( 15, 12) clipMax: NSMakePoint( 45, 40)]; });
                 d[@"restore-without-cache"] = fillImage( rgb, ^(DCMPix *p) { [p fillROI: roi : set : -FLT_MAX : FLT_MAX : NO : 2 : 0 : YES]; });
-                addCase( [NSString stringWithFormat: @"fill/%@/%@", rgbName, name], d);
+                NSString *key = [NSString stringWithFormat: @"fill/%@/%@", rgbName, name];
+                if( roi.type != tPlain)
+                {
+                    checkOutside( key, d, @"outside", roi, rgb, 2, 0, -FLT_MAX, FLT_MAX, set, NO, NSZeroPoint, NSZeroPoint);
+                    checkOutside( key, d, @"outside-thresholds", roi, rgb, 2, 0, low, high, set, NO, NSZeroPoint, NSZeroPoint);
+                    checkOutside( key, d, @"outside-addition", roi, rgb, 2, 0, low, high, rgb ? 30 : 12.5f, YES, NSZeroPoint, NSZeroPoint);
+                    checkOutside( key, d, @"outside-clip", roi, rgb, 2, 0, -FLT_MAX, FLT_MAX, set, NO, NSMakePoint( 15, 12), NSMakePoint( 45, 40));
+                }
+                addCase( key, d);
                 if( rgb)
                 {
                     // Bytes past 255 and below zero: the conversion the Objective-C left to the compiler.
-                    uncompared[[NSString stringWithFormat: @"fill/rgb/%@/negative", name]] = @{
+                    NSString *negative = [key stringByAppendingString: @"/negative"];
+                    NSMutableDictionary *bytes = [NSMutableDictionary dictionaryWithDictionary: @{
                         @"set": fillImage( YES, ^(DCMPix *p) { [p fillROI: roi : -45.5f : -FLT_MAX : FLT_MAX : NO : 2 : 0]; }),
                         @"addition": fillImage( YES, ^(DCMPix *p) {
-                            [p fillROI: roi newVal: -260 minValue: -FLT_MAX maxValue: FLT_MAX outside: YES orientationStack: 2 stackNo: 0 restore: NO addition: YES]; })};
+                            [p fillROI: roi newVal: -260 minValue: -FLT_MAX maxValue: FLT_MAX outside: YES orientationStack: 2 stackNo: 0 restore: NO addition: YES]; })}];
+                    if( roi.type != tPlain)
+                        checkOutside( negative, bytes, @"addition", roi, YES, 2, 0, -FLT_MAX, FLT_MAX, -260, YES, NSZeroPoint, NSZeroPoint);
+                    uncompared[ negative] = bytes;
                     cases[[NSString stringWithFormat: @"fill/rgb/%@/over", name]] = @{
                         @"addition": fillImage( YES, ^(DCMPix *p) {
                             [p fillROI: roi newVal: 300.75f minValue: -FLT_MAX maxValue: FLT_MAX outside: NO orientationStack: 2 stackNo: 0 restore: NO addition: YES]; })};
@@ -621,7 +729,10 @@ int main( int argc, char *argv[])
                     // The Objective-C read the next floats of the original as a
                     // pixel's bytes: the records of that class are not the reference.
                     corrected[[NSString stringWithFormat: @"volume/rgb/%@/restore", orientation]] = restoreRGB( roi, o, stack);
-                addCase( [NSString stringWithFormat: @"volume/%@/%@", rgbName, orientation], d);
+                NSString *key = [NSString stringWithFormat: @"volume/%@/%@", rgbName, orientation];
+                checkOutside( key, d, @"outside", roi, rgb, o, stack, -FLT_MAX, FLT_MAX, set, NO, NSZeroPoint, NSZeroPoint);
+                checkOutside( key, d, @"clip", roi, rgb, o, stack, -FLT_MAX, FLT_MAX, set, NO, NSMakePoint( 3, 2), NSMakePoint( 14, 11));
+                addCase( key, d);
             }
         }
         for( NSNumber *slice in @[@0, @3])
@@ -648,6 +759,13 @@ int main( int argc, char *argv[])
         // Hand-worked expectations.
         expect( [cases[@"float/rectangle"][@"values"][@"count"] longValue] > 0, @"the rectangle has no pixels");
         expect( [cases[@"float/polygon-outside"][@"values"][@"count"] longValue] == 0, @"a polygon outside the image has pixels");
+        // An L of 35 x 15 and 20 x 15 pixels from (5, 5), in its border; a polygon off the image is not cut there.
+        NSDictionary *corner = corrected[@"float/polygon-horizontal/map"];
+        expect( [corner[@"lit"] longValue] == 825 && [corner[@"origin"] isEqual: NSStringFromPoint( NSMakePoint( 4, 4))] &&
+                [corner[@"size"] isEqual: NSStringFromSize( NSMakeSize( 37, 32))], [NSString stringWithFormat: @"the mask of an L is %@", corner]);
+        NSDictionary *off = corrected[@"float/polygon-outside/map"];
+        expect( [off[@"lit"] longValue] == 400 && [off[@"origin"] isEqual: NSStringFromPoint( NSMakePoint( -31, -31))],
+                [NSString stringWithFormat: @"the mask of a square off the image is %@", off]);
         expect( [cases[@"float/point"][@"values"][@"count"] longValue] == 1, @"a point is not one pixel");
         expect( [cases[@"float/point-outside"][@"values"][@"first"] isEqual: F( 0)], @"a point outside the image is not zero");
         expect( [cases[@"float/brush"][@"calcium"][ 0] intValue] >= 1, @"a brush has no calcium cofactor");
@@ -773,17 +891,17 @@ if not reference:
 # corrected entries) is checked by the probe's expectations instead.
 for key in outputs['current']['corrected']:
     case, _, field = key.rpartition('/')
-    outputs['reference']['cases'].pop(key, None)
-    if isinstance(outputs['reference']['cases'].get(case), dict):
-        outputs['reference']['cases'][case].pop(field, None)
+    for group in ('cases', 'uncompared'):
+        records = outputs['reference'][group]
+        records.pop(key, None)
+        if isinstance(records.get(case), dict):
+            records[case].pop(field, None)
 for problem in roi_harness.diff(outputs['reference']['cases'], outputs['current']['cases']):
     failures.append('differs from the reference: ' + problem)
 # This checkout converts an out-of-range float to a byte as the Release build of the
 # Objective-C did; a Release reference must agree on those too.
 if configuration == 'Release':
-    # What the Objective-C got wrong is checked by the probe's expectations instead.
-    kept = {key: value for key, value in outputs['reference']['uncompared'].items() if key not in outputs['current']['corrected']}
-    for problem in roi_harness.diff(kept, outputs['current']['uncompared']):
+    for problem in roi_harness.diff(outputs['reference']['uncompared'], outputs['current']['uncompared']):
         failures.append('differs from the Release reference: ' + problem)
 
 for failure in failures:
@@ -792,6 +910,7 @@ if failures:
     sys.exit(1)
 if roi_harness.recording_golden():
     roi_harness.golden(GOLDEN, configuration, {key: outputs['current'][key] for key in ('cases', 'uncompared')})
-print(f'PASS: {len(outputs["current"]["cases"])} ROI cases (values, locations, point tests, statistics, masks, '
-      f'line profiles, fills on slices and volumes) identical to {reference[:12] if reference else 'the records of the last Objective-C class'} in {configuration}'
+print(f'PASS: {len(outputs["current"]["cases"])} ROI cases in {configuration} checked against '
+      f'{reference[:12] if reference else "the recorded reference"} and '
+      f'{len(outputs["current"]["corrected"])} corrected results checked independently'
       + (', out-of-range bytes included' if configuration == 'Release' else ''))

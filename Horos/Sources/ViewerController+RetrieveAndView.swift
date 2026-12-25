@@ -39,6 +39,7 @@
 
 import AppKit
 import CoreData
+import IsiXDatabase
 import IsiXPreferences
 
 // The selectors of ViewerController's retrieve-and-view and series load, kept
@@ -66,6 +67,15 @@ fileprivate func cInt32(_ x: Double) -> Int32 {
     if x >= 2147483647.0 { return Int32.max }
     if x <= -2147483648.0 { return Int32.min }
     return Int32(x)
+}
+
+/// Why the series `viewer` shows cannot be cropped in its files; nil when it
+/// can. Its menu item is enabled by the same answer.
+@MainActor func cropRefusal(of viewer: ViewerController) -> CropSources.Refusal? {
+    let movie = Int(viewer.horos_curMovieIndex)
+    let images = (viewer.horos_fileList(at: movie) ?? []).compactMap { $0 as? DicomImage }
+    return CropSources.refusal(images: images.map { (ObjectIdentifier($0), $0.numberOfFrames?.intValue ?? 1) }, postprocessed: viewer.horos_postprocessed,
+                               gantryTiltCorrected: viewer.horos_pixArray(movie).contains { $0.gantryTiltDegrees != nil })
 }
 
 /// `(long) x` of a double on arm64: NaN is 0, out of range saturates.
@@ -210,6 +220,11 @@ public extension ViewerController {
     @IBAction
     @objc(exportCroppedSeries:)
     func exportCroppedSeries(_ sender: Any!) {
+        if let refusal = cropRefusal(of: self) {
+            _ = HorosAlertPanel.run(title: NSLocalizedString("Export Cropped Series", comment: ""), message: refusal.reason,
+                                    defaultButton: nil, alternateButton: nil, otherButton: nil)
+            return
+        }
         guard let rectangle = (self.selectedROIs() ?? []).lazy.compactMap({ $0 as? ROI }).first(where: { $0.type == .tROI }) else {
             _ = HorosAlertPanel.run(title: NSLocalizedString("Export Cropped Series", comment: ""),
                                     message: NSLocalizedString("Select a rectangular ROI first: it says what to keep.", comment: ""),
@@ -227,30 +242,26 @@ public extension ViewerController {
                                cInt32(Double(roundf(Float(area.size.width)))), cInt32(Double(roundf(Float(area.size.height)))))
         if panel.runModal() != .OK { return }
 
-        let destination = panel.url?.path
+        guard let destination = panel.url else { return }
         let images = (self.horos_fileList(at: Int(self.horos_curMovieIndex)) ?? []).compactMap { $0 as? DicomImage }
+        // The frames of a multiframe file are images of one path, and its crop has them all.
+        let sources = CropSources.files(images.map { $0.completePath() })
         let seriesUID = dicomFileNewSeriesUID()
-        var written = 0
-        var trouble: [String] = []
+        var result = CropExportResult(total: sources.count, destination: destination)
 
         let wait = Wait(string: NSLocalizedString("Export Cropped Series...", comment: ""), true)
         wait?.setCancel(true)
         wait?.showWindow(self)
-        wait?.progress()?.maxValue = Double(images.count)
+        wait?.progress()?.maxValue = Double(sources.count)
 
-        for image in images {
-            if wait?.aborted() ?? false { break }
+        for source in sources {
+            if wait?.pollCancellation() ?? false { break }
             autoreleasepool {
-                let source = image.completePath() as NSString?
-                let target = (destination as NSString?)?.appendingPathComponent(String(format: "cropped-%04ld.dcm", written)) as NSString?
-                do {
-                    try dicomFileWriteCrop(source, target,
+                result.write { draft in
+                    try dicomFileWriteCrop(source as NSString?, draft.path as NSString,
                                            column: cInt32(Double(roundf(Float(NSMinX(area))))), row: cInt32(Double(roundf(Float(NSMinY(area))))),
                                            width: cInt32(Double(roundf(Float(NSWidth(area))))), height: cInt32(Double(roundf(Float(NSHeight(area))))),
                                            seriesUID: seriesUID, seriesNumber: 9120)
-                    written += 1
-                } catch {
-                    if trouble.count < 4 { trouble.append(error.localizedDescription) }
                 }
             }
             wait?.progress()?.increment(by: 1)
@@ -258,16 +269,25 @@ public extension ViewerController {
 
         wait?.close()
 
-        NSLog("Export cropped series: %ld of %lu image(s) written to %@%@", written,
-              UInt(images.count), (destination ?? "(null)") as NSString,
-              (trouble.isEmpty ? "" : "; " + trouble.joined(separator: "; ")) as NSString)
-
-        if written == 0 || !trouble.isEmpty {
-            _ = HorosAlertPanel.run(title: NSLocalizedString("Export Cropped Series", comment: ""),
-                                    message: String(format: NSLocalizedString("%ld of %lu images were written. %@", comment: ""),
-                                                    written, UInt(images.count), trouble.joined(separator: "; ")),
-                                    defaultButton: nil, alternateButton: nil, otherButton: nil)
+        NSLog("Crop %@, written %ld of %ld, failed %ld, skipped %ld", result.state.rawValue as NSString,
+              result.outputs.count, result.total, result.failures, result.unattempted)
+        guard result.state != .complete else { return }
+        var lines = [String(format: NSLocalizedString("%ld of %lu files were written. %@", comment: "Export Cropped Series: how many files are in the folder, and that they stay there"),
+                            result.outputs.count, UInt(result.total),
+                            result.outputs.isEmpty ? "" : NSLocalizedString("Files already exported were kept.", comment: ""))]
+        if result.unattempted > 0 {
+            lines.append("\(NSLocalizedString("Cancelled", comment: "")) · \(NSLocalizedString("Skipped", comment: "")) \(result.unattempted)")
         }
+        if result.failures > 0 {
+            lines.append("\(NSLocalizedString("Failed", comment: "")) \(result.failures)")
+            lines.append(contentsOf: result.reasons)
+        }
+        lines.append("\(NSLocalizedString("Destination", comment: ""))\n\(destination.path)")
+        let response = HorosAlertPanel.run(title: NSLocalizedString("Export Cropped Series", comment: ""),
+                                           message: lines.joined(separator: "\n"),
+                                           defaultButton: NSLocalizedString("OK", comment: ""),
+                                           alternateButton: NSLocalizedString("Reveal In Finder", comment: ""), otherButton: nil)
+        if response == HorosAlertPanel.alternateResponse { _ = NSWorkspace.shared.open(destination) }
     }
 
     @objc(changeImageData::::)

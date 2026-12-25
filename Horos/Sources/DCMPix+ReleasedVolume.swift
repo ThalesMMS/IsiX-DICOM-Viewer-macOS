@@ -15,6 +15,50 @@ import ObjectiveC
 private let releasedVolumeKey = IdentityToken()
 
 extension DCMPix {
+    /// Legacy callers can assign fImage without declaring the storage
+    /// external. Establish ownership before a stack reversal changes it.
+    /// Inspect only decoded slices so opening a series stays lazy.
+    ///
+    /// The size of a decoded slice is that of its place in the volume, and it
+    /// is recorded as the most a file may write there. A slice made by post
+    /// processing keeps the name of a source file, whose image can be larger:
+    /// read again, it went past the place, and past the end of the volume.
+    final func borrowPixelsIfContained(in volume: NSData?) {
+        guard let volume else { return }
+        horos_checking?.lock()
+        defer { horos_checking?.unlock() }
+        if horos_fImage != nil, horos_width > 0, horos_height > 0 {
+            horos_savedWidthInDB = Int32(clamping: horos_width)
+            horos_savedHeightInDB = Int32(clamping: horos_height)
+        }
+        guard horos_fExternalOwnedImage == nil,
+              SharedPixelBuffer.borrowIfContained(horos_fImage, in: volume, shared: &horos_sharedPixels) else { return }
+        horos_fExternalOwnedImage = horos_fImage
+        horos_fVolImage = horos_fImage
+    }
+
+    /// Copying a slice shares its mutable samples. Create one owner only
+    /// when a second image starts using a slice's own allocation.
+    final func sharePixels(with copy: DCMPix) {
+        horos_checking?.lock()
+        defer { horos_checking?.unlock() }
+        if horos_fExternalOwnedImage == nil, horos_sharedPixels == nil, let pixels = horos_fImage {
+            horos_sharedPixels = SharedPixelBuffer(takingOwnershipOf: pixels)
+        }
+        copy.horos_sharedPixels = horos_sharedPixels
+        copy.horos_fImage = horos_fImage
+        copy.horos_fExternalOwnedImage = horos_fExternalOwnedImage
+        copy.horos_fVolImage = horos_fExternalOwnedImage
+    }
+
+    /// Reverting decodes into the same external storage on the next load.
+    /// Replacement and destruction release this slice's entire claim.
+    final func releasePixels(keepingVolume: Bool = false) {
+        if horos_fExternalOwnedImage == nil, horos_sharedPixels == nil { free(horos_fImage) }
+        if !keepingVolume || horos_fExternalOwnedImage == nil { horos_sharedPixels = nil }
+        horos_fImage = nil
+    }
+
     /// The viewer lets `volume` go, and this image points into it: the image
     /// keeps the note that tells, when a view still draws it, whether the
     /// volume was freed since. An image with pixels of its own keeps none.

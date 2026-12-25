@@ -18,6 +18,7 @@
                 <outlet property="TLSStoreSCPAETITLEIsDefaultAETButton" destination="1012" id="1017"/>
                 <outlet property="_window" destination="12" id="997"/>
                 <outlet property="ipField" destination="877" id="902"/>
+                <outlet property="listenerQueryStatusField" destination="LQS-st-lbl" id="LQS-ou-stf"/>
                 <outlet property="mainWindow" destination="12" id="1028"/>
                 <outlet property="nameField" destination="881" id="903"/>
                 <outlet property="preferredSyntaxPopUpButton" destination="379" id="1022"/>
@@ -31,15 +32,15 @@
         <customObject id="-3" userLabel="Application" customClass="NSObject"/>
         <window title="&lt;&lt; do not localize &gt;&gt;" allowsToolTipsWhenApplicationIsInactive="NO" autorecalculatesKeyViewLoop="NO" deferred="NO" oneShot="NO" releasedWhenClosed="NO" visibleAtLaunch="NO" animationBehavior="default" id="12" userLabel="PrefPane">
             <windowStyleMask key="styleMask" titled="YES" closable="YES" miniaturizable="YES"/>
-            <rect key="contentRect" x="0.0" y="0.0" width="632" height="947"/>
+            <rect key="contentRect" x="0.0" y="0.0" width="632" height="1001"/>
             <rect key="screenRect" x="0.0" y="0.0" width="2560" height="1417"/>
             <value key="minSize" type="size" width="224.66300000000001" height="10"/>
             <view key="contentView" horizontalCompressionResistancePriority="1000" misplaced="YES" id="6">
-                <rect key="frame" x="0.0" y="0.0" width="632" height="947"/>
+                <rect key="frame" x="0.0" y="0.0" width="632" height="1001"/>
                 <autoresizingMask key="autoresizingMask"/>
                 <subviews>
                     <button id="101">
-                        <rect key="frame" x="24" y="912" width="502" height="18"/>
+                        <rect key="frame" x="24" y="966" width="502" height="18"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <buttonCell key="cell" type="check" title="DICOM-Empfang bei laufendem IsiX DICOM Viewer aktivieren" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" state="on" inset="2" id="309">
                             <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
@@ -50,7 +51,7 @@
                         </connections>
                     </button>
                     <box autoresizesSubviews="NO" horizontalCompressionResistancePriority="1000" borderType="line" titlePosition="noTitle" id="867">
-                        <rect key="frame" x="17" y="709" width="589" height="202"/>
+                        <rect key="frame" x="17" y="763" width="589" height="202"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <view key="contentView" id="P2Y-0c-0gg">
                             <rect key="frame" x="1" y="1" width="587" height="200"/>
@@ -326,7 +327,7 @@
                         </view>
                     </box>
                     <box autoresizesSubviews="NO" horizontalCompressionResistancePriority="1000" misplaced="YES" borderType="line" title="Eingehende Dateien" id="908">
-                        <rect key="frame" x="17" y="497" width="589" height="183"/>
+                        <rect key="frame" x="17" y="551" width="589" height="183"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <view key="contentView" id="e7K-KN-xeX">
                             <rect key="frame" x="1" y="1" width="587" height="167"/>
@@ -421,7 +422,7 @@
                         </view>
                     </box>
                     <button id="782">
-                        <rect key="frame" x="24" y="686" width="194" height="18"/>
+                        <rect key="frame" x="24" y="740" width="194" height="18"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <buttonCell key="cell" type="check" title="DICOM-TLS-Empfang aktivieren" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" inset="2" id="783">
                             <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
@@ -432,7 +433,7 @@
                         </connections>
                     </button>
                     <button verticalHuggingPriority="750" id="724">
-                        <rect key="frame" x="222" y="686" width="100" height="17"/>
+                        <rect key="frame" x="222" y="740" width="100" height="17"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <buttonCell key="cell" type="roundRect" title="TLS-Einstellungen" bezelStyle="roundedRect" alignment="center" controlSize="mini" state="on" borderStyle="border" imageScaling="proportionallyDown" inset="2" id="725">
                             <behavior key="behavior" pushIn="YES" lightByBackground="YES" lightByGray="YES"/>
@@ -443,7 +444,7 @@
                         </connections>
                     </button>
                     <textField verticalHuggingPriority="750" id="810">
-                        <rect key="frame" x="326" y="694" width="46" height="11"/>
+                        <rect key="frame" x="326" y="748" width="46" height="11"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <textFieldCell key="cell" controlSize="mini" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="AE-Titel:" id="811">
                             <font key="font" metaFont="miniSystem"/>
@@ -459,7 +460,7 @@
                         </connections>
                     </textField>
                     <textField verticalHuggingPriority="750" id="812">
-                        <rect key="frame" x="326" y="684" width="46" height="11"/>
+                        <rect key="frame" x="326" y="738" width="46" height="11"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <textFieldCell key="cell" controlSize="mini" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="Port:" id="813">
                             <font key="font" metaFont="miniSystem"/>
@@ -475,7 +476,7 @@
                         </connections>
                     </textField>
                     <textField verticalHuggingPriority="750" id="814">
-                        <rect key="frame" x="374" y="694" width="58" height="11"/>
+                        <rect key="frame" x="374" y="748" width="58" height="11"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <textFieldCell key="cell" controlSize="mini" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" title="AETitleValue" id="815">
                             <font key="font" metaFont="miniSystem"/>
@@ -492,7 +493,7 @@
                         </connections>
                     </textField>
                     <textField verticalHuggingPriority="750" id="816">
-                        <rect key="frame" x="374" y="684" width="46" height="11"/>
+                        <rect key="frame" x="374" y="738" width="46" height="11"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <textFieldCell key="cell" controlSize="mini" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" title="PortValue" id="817">
                             <font key="font" metaFont="miniSystem"/>
@@ -509,14 +510,14 @@
                         </connections>
                     </textField>
                     <box autoresizesSubviews="NO" horizontalCompressionResistancePriority="1000" misplaced="YES" borderType="line" title="Weitere Optionen" id="956">
-                        <rect key="frame" x="17" y="320" width="589" height="173"/>
+                        <rect key="frame" x="17" y="320" width="589" height="227"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                         <view key="contentView" id="yuI-PZ-Lpe">
-                            <rect key="frame" x="1" y="1" width="587" height="157"/>
+                            <rect key="frame" x="1" y="1" width="587" height="211"/>
                             <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
                             <subviews>
                                 <button id="360">
-                                    <rect key="frame" x="15" y="74" width="568" height="18"/>
+                                    <rect key="frame" x="15" y="128" width="568" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <buttonCell key="cell" type="check" title="Eingehende und freigegebene Dateien landen immer in der Standarddatenbank (siehe Datenbank)" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" inset="2" id="361">
                                         <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
@@ -527,7 +528,7 @@
                                     </connections>
                                 </button>
                                 <button id="260">
-                                    <rect key="frame" x="15" y="55" width="240" height="18"/>
+                                    <rect key="frame" x="15" y="109" width="240" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <buttonCell key="cell" type="check" title="DICOM-Netzwerkereignisse protokollieren" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" inset="2" id="317">
                                         <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
@@ -538,7 +539,7 @@
                                     </connections>
                                 </button>
                                 <popUpButton verticalHuggingPriority="750" id="269">
-                                    <rect key="frame" x="376" y="52" width="100" height="22"/>
+                                    <rect key="frame" x="376" y="106" width="100" height="22"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <popUpButtonCell key="cell" type="push" bezelStyle="rounded" alignment="left" controlSize="small" lineBreakMode="truncatingTail" borderStyle="borderAndBezel" inset="2" arrowPosition="arrowAtCenter" preferredEdge="maxY" id="319">
                                         <behavior key="behavior" lightByBackground="YES" lightByGray="YES"/>
@@ -561,7 +562,7 @@
                                     </connections>
                                 </popUpButton>
                                 <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" id="425">
-                                    <rect key="frame" x="259" y="57" width="115" height="14"/>
+                                    <rect key="frame" x="259" y="111" width="115" height="14"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <textFieldCell key="cell" controlSize="small" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="Protokolle behalten:" id="426">
                                         <font key="font" metaFont="smallSystem"/>
@@ -570,7 +571,7 @@
                                     </textFieldCell>
                                 </textField>
                                 <button id="295">
-                                    <rect key="frame" x="15" y="93" width="404" height="18"/>
+                                    <rect key="frame" x="15" y="147" width="404" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <buttonCell key="cell" type="check" title="Meinen DICOM-Knoten über Bonjour im Netzwerk veröffentlichen" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" inset="2" id="325">
                                         <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
@@ -581,7 +582,7 @@
                                     </connections>
                                 </button>
                                 <button id="959">
-                                    <rect key="frame" x="15" y="36" width="568" height="18"/>
+                                    <rect key="frame" x="15" y="90" width="568" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <buttonCell key="cell" type="check" title="Servermodus (keine Fehlermeldungen, Datenbankfenster beim Start ausblenden)" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" inset="2" id="960">
                                         <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
@@ -591,14 +592,14 @@
                                         <binding destination="296" name="value" keyPath="values.hideListenerError" id="961"/>
                                     </connections>
                                 </button>
-                                <textField verticalHuggingPriority="750" id="971">
-                                    <rect key="frame" x="201" y="112" width="100" height="19"/>
+                                <secureTextField verticalHuggingPriority="750" id="971">
+                                    <rect key="frame" x="201" y="166" width="100" height="19"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
-                                    <textFieldCell key="cell" controlSize="small" scrollable="YES" lineBreakMode="clipping" selectable="YES" editable="YES" sendsActionOnEndEditing="YES" state="on" borderStyle="bezel" drawsBackground="YES" id="972">
+                                    <secureTextFieldCell key="cell" controlSize="small" scrollable="YES" lineBreakMode="clipping" selectable="YES" editable="YES" sendsActionOnEndEditing="YES" state="on" borderStyle="bezel" drawsBackground="YES" id="972">
                                         <font key="font" metaFont="smallSystem"/>
                                         <color key="textColor" name="textColor" catalog="System" colorSpace="catalog"/>
                                         <color key="backgroundColor" name="textBackgroundColor" catalog="System" colorSpace="catalog"/>
-                                    </textFieldCell>
+                                    </secureTextFieldCell>
                                     <connections>
                                         <binding destination="296" name="value" keyPath="values.bonjourPassword" id="984"/>
                                         <binding destination="296" name="enabled2" keyPath="values.bonjourPasswordProtected" previousBinding="989" id="991">
@@ -612,9 +613,20 @@
                                         <binding destination="296" name="enabled" keyPath="values.bonjourSharing" id="989"/>
                                         <outlet property="nextKeyView" destination="336" id="1003"/>
                                     </connections>
-                                </textField>
+                                </secureTextField>
+                                <button id="pwR-vl-btn" customClass="IsiXPasswordRevealButton">
+                                    <rect key="frame" x="305" y="166" width="24" height="19"/>
+                                    <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
+                                    <buttonCell key="cell" type="square" bezelStyle="shadowlessSquare" imagePosition="only" alignment="center" imageScaling="proportionallyDown" inset="2" id="pwR-vl-cel">
+                                        <behavior key="behavior" lightByContents="YES"/>
+                                        <font key="font" metaFont="system"/>
+                                    </buttonCell>
+                                    <connections>
+                                        <outlet property="field" destination="971" id="pwR-vl-out"/>
+                                    </connections>
+                                </button>
                                 <textField verticalHuggingPriority="750" id="974">
-                                    <rect key="frame" x="487" y="131" width="100" height="19"/>
+                                    <rect key="frame" x="487" y="185" width="100" height="19"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <textFieldCell key="cell" controlSize="small" scrollable="YES" lineBreakMode="clipping" selectable="YES" editable="YES" sendsActionOnEndEditing="YES" state="on" borderStyle="bezel" placeholderString="Rechnername" drawsBackground="YES" id="975">
                                         <font key="font" metaFont="smallSystem"/>
@@ -628,7 +640,7 @@
                                     </connections>
                                 </textField>
                                 <button id="356">
-                                    <rect key="frame" x="15" y="17" width="281" height="18"/>
+                                    <rect key="frame" x="15" y="71" width="281" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <buttonCell key="cell" type="check" title="C-GET-SCP-Unterstützung aktivieren" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" inset="2" id="357">
                                         <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
@@ -639,7 +651,7 @@
                                     </connections>
                                 </button>
                                 <button id="1067">
-                                    <rect key="frame" x="300" y="17" width="283" height="18"/>
+                                    <rect key="frame" x="300" y="71" width="283" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <buttonCell key="cell" type="check" title="C-FIND-SCP-Unterstützung aktivieren" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" inset="2" id="1068">
                                         <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
@@ -650,7 +662,7 @@
                                     </connections>
                                 </button>
                                 <button id="965">
-                                    <rect key="frame" x="15" y="131" width="468" height="18"/>
+                                    <rect key="frame" x="15" y="185" width="468" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <buttonCell key="cell" type="check" title="IsiX DICOM Viewer-Datenbank freigeben und veröffentlichen unter dem Namen:" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" inset="2" id="968">
                                         <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
@@ -661,7 +673,7 @@
                                     </connections>
                                 </button>
                                 <button id="966">
-                                    <rect key="frame" x="31" y="112" width="166" height="18"/>
+                                    <rect key="frame" x="31" y="166" width="166" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <buttonCell key="cell" type="check" title="Mit Passwort schützen:" bezelStyle="regularSquare" imagePosition="left" alignment="left" controlSize="small" inset="2" id="967">
                                         <behavior key="behavior" changeContents="YES" doesNotDimImage="YES" lightByContents="YES"/>
@@ -672,6 +684,42 @@
                                         <binding destination="296" name="enabled" keyPath="values.bonjourSharing" id="986"/>
                                     </connections>
                                 </button>
+                                <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" id="LQS-sc-lbl">
+                                    <rect key="frame" x="17" y="49" width="200" height="14"/>
+                                    <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
+                                    <textFieldCell key="cell" controlSize="small" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="Abfragen beantworten von:" id="LQS-sc-cel">
+                                        <font key="font" metaFont="smallSystem"/>
+                                        <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
+                                        <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
+                                    </textFieldCell>
+                                </textField>
+                                <popUpButton verticalHuggingPriority="750" id="LQS-sc-pop">
+                                    <rect key="frame" x="219" y="44" width="300" height="22"/>
+                                    <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
+                                    <popUpButtonCell key="cell" type="push" title="DICOM-Knoten aus „Standorte“" bezelStyle="rounded" alignment="left" controlSize="small" lineBreakMode="truncatingTail" state="on" borderStyle="borderAndBezel" inset="2" arrowPosition="arrowAtCenter" preferredEdge="maxY" selectedItem="LQS-sc-nod" id="LQS-sc-ce2">
+                                        <behavior key="behavior" lightByBackground="YES" lightByGray="YES"/>
+                                        <font key="font" metaFont="smallSystem"/>
+                                        <menu key="menu" title="Andere Ansichten" id="LQS-sc-men">
+                                            <items>
+                                                <menuItem title="DICOM-Knoten aus „Standorte“" state="on" id="LQS-sc-nod"/>
+                                                <menuItem title="Computer im lokalen Netzwerk" tag="1" id="LQS-sc-ln"/>
+                                                <menuItem title="Jede Adresse" tag="2" id="LQS-sc-any"/>
+                                            </items>
+                                        </menu>
+                                    </popUpButtonCell>
+                                    <connections>
+                                        <binding destination="296" name="selectedTag" keyPath="values.ListenerQueryScope" id="LQS-sc-bnd"/>
+                                    </connections>
+                                </popUpButton>
+                                <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" id="LQS-st-lbl">
+                                    <rect key="frame" x="17" y="10" width="553" height="30"/>
+                                    <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
+                                    <textFieldCell key="cell" controlSize="small" lineBreakMode="wordWrapping" sendsActionOnEndEditing="YES" alignment="left" id="LQS-st-cel">
+                                        <font key="font" metaFont="smallSystem"/>
+                                        <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
+                                        <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
+                                    </textFieldCell>
+                                </textField>
                             </subviews>
                         </view>
                     </box>

@@ -57,6 +57,17 @@ public final class JPEGExif: NSObject {
         if format == "tiff" { type = "public.tiff" }
         if format == "jpeg" { type = "public.jpeg" }
 
+        // A JPEG keeps its compressed picture: decoded and compressed again
+        // it would lose quality each time.
+        if format == "jpeg", let copy = jpegCopy(of: source, exif: exifDict) {
+            do {
+                try copy.write(to: url, options: .atomic)
+            } catch {
+                NSLog("Could not save image metadata: %@", error as NSError)
+            }
+            return
+        }
+
         // Finalize in memory before replacing the source file. An unfinished
         // ImageIO file destination leaves temporary files and drops the EXIF.
         let encoded = NSMutableData()
@@ -74,5 +85,23 @@ public final class JPEGExif: NSObject {
                 NSLog("Could not finalize image metadata for %@", url as NSURL)
             }
         }
+    }
+
+    /// The JPEG of `source` with `exif` added and its compressed picture as it
+    /// is; nil when it is no JPEG or a field has no place in the metadata
+    /// ImageIO copies, and the picture has to be encoded with it.
+    private class func jpegCopy(of source: CGImageSource, exif: [AnyHashable: Any]?) -> Data? {
+        guard CGImageSourceGetType(source) as String? == "public.jpeg", let exif, !exif.isEmpty else { return nil }
+        let metadata = CGImageMetadataCreateMutable()
+        for (key, value) in exif {
+            guard let key = key as? String,
+                  CGImageMetadataSetValueMatchingImageProperty(metadata, kCGImagePropertyExifDictionary, key as CFString, value as CFTypeRef)
+            else { return nil }
+        }
+        let copy = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(copy as CFMutableData, "public.jpeg" as CFString, 1, nil) else { return nil }
+        let options: [CFString: Any] = [kCGImageDestinationMetadata: metadata, kCGImageDestinationMergeMetadata: true]
+        guard CGImageDestinationCopyImageSource(destination, source, options as CFDictionary, nil) else { return nil }
+        return copy as Data
     }
 }

@@ -109,25 +109,24 @@ extension SRView {
         controller?.add2DPoint(Float(world.x), Float(world.y), Float(world.z))
     }
 
-    /// The voxel of the series at the world point `pt3D`.
+    /// The voxel of the series at a world point, whichever surfaces are shown;
+    /// nil without a series.
+    func seriesVoxel(atWorld world: SIMD3<Double>) -> SRSurfacePoint? {
+        guard let first = firstObject else { return nil }
+        return SRSurfacePointGeometry.voxel(atWorld: world,
+                                            firstSliceOrigin: SIMD3(first.originX, first.originY, first.originZ), userMatrix: matrix,
+                                            pixelSpacingX: first.pixelSpacingX, pixelSpacingY: first.pixelSpacingY,
+                                            sliceInterval: first.sliceInterval, sliceThickness: first.sliceThickness)
+    }
+
+    /// The voxel of the series at the world point `pt3D`, in `pt2D`, which is
+    /// left as it is without a series.
     @objc(convert3Dto2Dpoint::)
     func convert3Dto2Dpoint(_ pt3D: UnsafeMutablePointer<Double>?, _ pt2D: UnsafeMutablePointer<Double>?) {
-        guard let pt3D, let pt2D else { return }
-        var position = (0.0, 0.0, 0.0)
-        var spacing = (0.0, 0.0, 0.0)
-        if let surface = iso[0], let first = firstObject {
-            let p = surface.position
-            position = (p.x, p.y, p.z)
-            spacing = (first.pixelSpacingX, first.pixelSpacingY, first.sliceInterval)
-        }
-        if let voxel = SRSurfacePointGeometry.voxel(fromWorldX: pt3D[0], y: pt3D[1], z: pt3D[2],
-                                                         rowMajorMatrix: matrix.map { NSNumber(value: $0) },
-                                                         actorPositionX: position.0, actorPositionY: position.1, actorPositionZ: position.2,
-                                                         spacingX: spacing.0, spacingY: spacing.1, spacingZ: spacing.2) {
-            pt2D[0] = voxel.x
-            pt2D[1] = voxel.y
-            pt2D[2] = voxel.z
-        }
+        guard let pt3D, let pt2D, let voxel = seriesVoxel(atWorld: SIMD3(pt3D[0], pt3D[1], pt3D[2])) else { return }
+        pt2D[0] = voxel.x
+        pt2D[1] = voxel.y
+        pt2D[2] = voxel.z
     }
 
     // MARK: Display
@@ -201,6 +200,7 @@ extension SRView {
         point3DPositions.remove(at: i)
         point3DRadius.remove(at: i)
         point3DColors.remove(at: i)
+        point3DDisplayPosition.remove(at: i)
         if i < point3DTexts.count {
             scene.removeActor(point3DTexts[i])
             point3DTexts.remove(at: i)

@@ -1,3 +1,13 @@
+//  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS)
+//
+//  This file is free software: you can redistribute it and/or modify it under the
+//  terms of the GNU Lesser General Public License as published by the Free
+//  Software Foundation, version 3 of the License.
+//
+//  It is distributed in the hope that it will be useful, but WITHOUT ANY
+//  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+//  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
+
 import Foundation
 
 struct ToolCall: Equatable {
@@ -55,6 +65,7 @@ enum LLMError: LocalizedError {
     case notConfigured
     case invalidURL(String)
     case insecureURL(String)
+    case redirect
     case http(status: Int, body: String)
     case invalidResponse(String)
 
@@ -66,6 +77,8 @@ enum LLMError: LocalizedError {
             return L10n.format("Invalid endpoint URL: %@. Use https:// with a host, e.g. https://llm.example.org/v1, or http:// for a server on this Mac, e.g. http://localhost:8000/v1.", url)
         case .insecureURL(let url):
             return L10n.format("The endpoint %@ uses http://, which would send your messages and the study data unencrypted. Use https://. Only a server on this Mac (localhost, 127.0.0.1 or ::1) may be reached with http://.", url)
+        case .redirect:
+            return L10n.string("The server requested a redirect. No data was forwarded. Enter the direct endpoint URL in Settings.")
         case .http(let status, let body):
             return L10n.format("The LLM endpoint answered HTTP %ld: %@", status, body)
         case .invalidResponse(let detail):
@@ -78,6 +91,16 @@ struct ModelInfo: Equatable {
     var id: String
     /// Context length, for servers that report it (`max_model_len` in vLLM, `context_length` in OpenRouter).
     var contextWindow: Int?
+}
+
+/// Even a different path on the same server may route to a different provider.
+private final class DirectEndpointOnly: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
 }
 
 /// Minimal client for the OpenAI-compatible `/chat/completions` and `/models` endpoints.
@@ -145,8 +168,9 @@ final class OpenAIClient {
     }
 
     private func perform(_ request: URLRequest) async throws -> JSONValue {
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: DirectEndpointOnly())
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if (300..<400).contains(status) { throw LLMError.redirect }
         let text = String(decoding: data, as: UTF8.self)
         guard (200..<300).contains(status) else {
             throw LLMError.http(status: status, body: String(text.prefix(600)))

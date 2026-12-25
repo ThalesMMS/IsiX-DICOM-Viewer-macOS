@@ -51,7 +51,7 @@ def strip(text):
 # tests/test-dcmpix-frame-loading.py checks the empty frames' pixels.
 code = strip(pix)
 loader = strip((root / 'Modules/IsiXImaging/Sources/FrameLoader.swift').read_text())
-at = code.find('if (pixData?.length ?? 0) == 0 {')
+at = code.find('if (pixData?.length ?? 0) == 0 || shortIndices?.carried == 0 {')
 branch = code[at:at + 900] if at >= 0 else ''
 if not branch:
     failures.append('the branch for a frame that decoded to nothing is gone')
@@ -94,11 +94,13 @@ else:
         failures.append('an adopted buffer is still called 128 by 128, which reads past its end')
 
 # --- a frame shorter than the picture says so ---------------------------------
-# The module detects a short frame in its three readers - colour, 8-bit grey,
-# 16-bit grey - and DCMPix names the one it reports.
-if code.count('reportShortFrame(') != 2 or 'load.shortFrameNeeded' not in code:      # the method and its caller
+# The module detects a short frame in its four readers - colour, 1-bit, 8-bit and
+# 16-bit grey - and DCMPix names the one it reports. A palette frame is looked up
+# before it gets there, and the parser says that it had fewer indices.
+if code.count('reportShortFrame(') != 3 or 'load.shortFrameNeeded' not in code or (
+        'reportShortFrame(shortIndices.carried, of: shortIndices.needed)' not in code):      # the method and its callers
     failures.append('a frame shorter than the image is not named where the module reports it')
-if loader.count('report(frame.count, of:') != 3:
+if loader.count('report(frame.count, of:') != 4:
     failures.append('a frame shorter than the image is not reported everywhere it is detected')
 
 # --- and a shape that is not a shape is named ----------------------------------

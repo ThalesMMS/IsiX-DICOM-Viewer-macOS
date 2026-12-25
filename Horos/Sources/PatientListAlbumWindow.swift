@@ -61,7 +61,8 @@ public final class PatientListRecognizer: NSObject {
                 problem = error.localizedDescription
             }
             let recognized = (lines: lines, confidences: confidences, problem: problem)
-            DispatchQueue.main.async { completion(recognized.lines, recognized.confidences, recognized.problem) }
+            // From the run loop: an alert opened by `completion` leaves the main queue served.
+            onMainRunLoop { completion(recognized.lines, recognized.confidences, recognized.problem) }
         }
     }
 

@@ -36,7 +36,11 @@ now, and it says which of the two happened:
 """
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
+
+import isix_modules
 
 root = Path(__file__).resolve().parents[1]
 failures = []
@@ -64,9 +68,13 @@ else:
                             'a file that could not be opened at all, and one that opened and '
                             'produced no dictionary (%d of 2)'
                             % region.count(call))
+        if region.count('if !rebuilding, let newFile { disposal.disposeOfUnreadable(') != 2:
+            failures.append('rebuild can still dispose of a rejected or unreadable input')
+        if 'indexer.rebuilding = preset == .rebuild' not in (root / 'Horos/Sources/DatabaseIngest.swift').read_text():
+            failures.append('the rebuild preset no longer protects existing input')
         at = cleanup.find('func disposeOfUnreadable(')
         body = cleanup[at:cleanup.find('\n    }\n', at)]
-        if 'unreadable.hasPrefix(dataDirPath) else { return }' not in body:
+        if 'DatabaseCopyRule.isManagedFile(unreadable, in: dataDirPath) else { return }' not in body:
             failures.append('a file outside the database folder would be deleted too')
         # The preference is read once per import and handed to the disposal,
         # which deletes or keeps as it says.
@@ -91,4 +99,92 @@ for failure in failures:
     print('FAIL: %s' % failure)
 if failures:
     sys.exit(1)
-print('ok: whichever way indexing refuses a file, it leaves the database folder and says how')
+
+# Use the actual removal and quarantine operations with disposable originals.
+driver = r'''
+import Foundation
+
+nonisolated(unsafe) var refused: [String] = []
+struct DicomDatabase {
+    func incomingDirPath() -> String? { nil }
+    func errorsDirPath() -> String! { errors }
+    func addImportRefusalSummary(_ summary: String!) { refused.append(summary) }
+}
+final class FullVolume: FileManager, @unchecked Sendable {
+    var attempts = 0
+    override func moveItem(atPath source: String, toPath destination: String) throws {
+        attempts += 1
+        throw POSIXError(.ENOSPC)
+    }
+}
+enum ImportedFileNames { static func name(forPath path: String) -> String? { nil } }
+enum DicomDatabaseObjC {
+    static func arg(_ value: String?) -> String { value ?? "" }
+    static func appending(_ root: String?, _ name: String) -> String? { (root as NSString?)?.appendingPathComponent(name) }
+    static func fileExists(_ path: String?) -> Bool { FileManager.default.fileExists(atPath: path ?? "") }
+}
+
+let files = FileManager.default
+let root = CommandLine.arguments[1]
+let managed = root + "/DATABASE.noindex", backup = managed + "-backup", errors = root + "/errors"
+for path in [managed + "/1000", backup + "/1000", errors] {
+    try files.createDirectory(atPath: path, withIntermediateDirectories: true)
+}
+try files.createSymbolicLink(atPath: managed + "/link", withDestinationPath: backup)
+let disposal = ImportDisposal(database: DicomDatabase())
+// A photo that has the name of another one is not lost, also with the preference
+// that deletes what is refused; one that is not the database's stays where it is.
+for path in [managed + "/1000/other.jpg", backup + "/1000/other.jpg"] {
+    try Data([1]).write(to: URL(fileURLWithPath: path))
+    disposal.keepOtherContent(path, dataDirPath: managed, rebuilding: true)
+    precondition(files.fileExists(atPath: path))
+    disposal.keepOtherContent(path, dataDirPath: managed, rebuilding: false)
+}
+precondition(!files.fileExists(atPath: managed + "/1000/other.jpg") && files.fileExists(atPath: errors + "/other.jpg"))
+precondition(files.fileExists(atPath: backup + "/1000/other.jpg") && refused.count == 4 && refused[0].hasPrefix("other.jpg was not imported"))
+
+for name in ["study.nii", "scan.tiff", "report.pdf"] {
+    let path = managed + "/1000/" + name
+    try Data([7, 8, 9]).write(to: URL(fileURLWithPath: path))
+    precondition(ImportDisposal.readFailure(path) == nil)
+    // An unavailable errors directory must never turn a move into deletion.
+    disposal.disposeOfUnreadable(path, dataDirPath: managed, errorsDirPath: errors + "/missing", deleteFileListener: false)
+    precondition(files.fileExists(atPath: path))
+    let full = FullVolume()
+    disposal.disposeOfUnreadable(path, dataDirPath: managed, errorsDirPath: errors, deleteFileListener: false, manager: full)
+    precondition(full.attempts == 1 && files.fileExists(atPath: path))
+    try files.setAttributes([.posixPermissions: 0], ofItemAtPath: path)
+    precondition(ImportDisposal.readFailure(path) == CocoaError(.fileReadNoPermission).localizedDescription)
+    disposal.removeUnreadableDescribedFile(path, dataDirPath: managed, errorsDirPath: errors, deleteFileListener: true)
+    try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+    let data = try Data(contentsOf: URL(fileURLWithPath: path))
+    precondition(data == Data([7, 8, 9]))
+}
+let original = backup + "/1000/2.dcm"
+try Data([42]).write(to: URL(fileURLWithPath: original))
+for delete in [false, true] {
+    for described in [false, true] {
+        let name = "input-\(delete)-\(described).dcm"
+        let local = managed + "/1000/" + name
+        try Data([1]).write(to: URL(fileURLWithPath: local))
+        for path in [original, managed + "/link/1000/2.dcm", managed + "/../DATABASE.noindex-backup/1000/2.dcm", local] {
+            if described {
+                disposal.removeUnreadableDescribedFile(path, dataDirPath: managed, errorsDirPath: errors, deleteFileListener: delete)
+            } else {
+                disposal.disposeOfUnreadable(path, dataDirPath: managed, errorsDirPath: errors, deleteFileListener: delete)
+            }
+        }
+        let contents = try Data(contentsOf: URL(fileURLWithPath: original))
+        precondition(contents == Data([42]) && !files.fileExists(atPath: local))
+        precondition(files.fileExists(atPath: errors + "/" + name) == !delete)
+    }
+}
+'''
+with tempfile.TemporaryDirectory(prefix='isix-disposal-') as scratch:
+    work = Path(scratch)
+    (work / 'main.swift').write_text(driver)
+    subprocess.run(['xcrun', 'swiftc', *isix_modules.module_flags('IsiXDatabase', work / 'modules'),
+                    root / 'Horos/Sources/ImportDisposal.swift', root / 'Horos/Sources/HeaderImagePair.swift',
+                    work / 'main.swift', '-o', work / 'check'], check=True)
+    subprocess.run([work / 'check', work], check=True)
+print('ok: rejected input is preserved on rebuild, a read failure or a failed quarantine move')

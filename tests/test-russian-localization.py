@@ -12,7 +12,8 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 RESOURCES = ROOT / 'Horos/Resources'
 TARGET = RESOURCES / 'ru.lproj'
-VISIBLE = {'title', 'label', 'toolTip', 'placeholderString', 'alternateTitle', 'stringValue'}
+VISIBLE = {'title', 'label', 'toolTip', 'placeholderString', 'alternateTitle', 'stringValue',
+           'paletteLabel', 'headerToolTip'}
 TEXT_KEYS = VISIBLE | {'NSContents', 'NS.string', 'NSDisplayName', 'NSNullPlaceholder',
                       'NSNoSelectionPlaceholder', 'NSDisplayPattern'}
 
@@ -82,6 +83,7 @@ for key, translated in ru.items():
 # Extra interface-only technical tokens; shared residual-contract integration is pending.
 UI_TECHNICAL = {' (TLS)', 'DatabaseAlbums.albums', '3D MIP', '3D SR', 'AE Title:', 'DICOMCD', 'MainMenu', 'NONE', 'Power Crust', 'REPLICATE', 'Return', 'Soundex', 'WL: WW:', 'YES', 'asdasd', 'asdasdasdqq', 'option return', 'return', 'wado', 
     'RLE', 'JPEG Baseline', 'JPEG Extended', 'AETitle:',  # DICOM's own names
+    'PACS On-Demand',  # the name of the feature
     '10 im/s', '10 im/s\n', '60 im/s', '%{value1}@ im/s',  # the cine rate, as it is written in every language
     'ContentTime (0008,0033)', 'mm:\t\tx:0 y:0 z:0', 'px:\t\tx:0 y:0 z:0', 'dd/bb/cc',
     'Pages (.pages)', 'AETitle', 'AETitleValue', 'TextEdit (.rtf)', 'WL/WW', 'WL/WW:',

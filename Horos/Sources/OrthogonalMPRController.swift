@@ -241,7 +241,7 @@ public class OrthogonalMPRController: NSObject {
     }
 
     @objc(applyOrientation)
-    private dynamic func applyOrientation() {
+    dynamic func applyOrientation() {
         switch _orientationVector {
         case Int(eSagittalPos), Int(eSagittalNeg):
             _xReslicedView?.xFlipped = true
@@ -280,15 +280,106 @@ public class OrthogonalMPRController: NSObject {
 
         _originalDCMFilesList = NSMutableArray(array: files ?? [])
 
-        if vC?.blending() == nil {
-            _originalROIList = vC?.imageView()?.dcmRoiList
+        if vC?.blending() == nil && !hasOwnROIs {
+            _originalROIList = listsShown(of: vC?.imageView()?.dcmRoiList)
         } else {
+            hasOwnROIs = true
             // The former code set the ivar to nil without releasing it.
             if let originalROIList = _originalROIList { _ = Unmanaged.passRetained(originalROIList) }
             _originalROIList = nil
         }
 
         _reslicer = OrthogonalReslice(originalDCMPixList: _originalDCMPixList)
+    }
+
+    /// The first image of the stack the planes cut.
+    private var firstImageShown: DCMPix? { _originalView?.pixList()?.firstObject as? DCMPix }
+
+    /// The volume the planes cut, by its pixels, which the copies of an image share. Another time of a 4D series has
+    /// others; the same time shown again, as a scroll through the times of a series that has one does, has the same.
+    private var volumeShown: ReconstructionPlaneROIs.Volume { Self.volume(of: _originalView?.pixList()) }
+
+    static func volume(of stack: NSArray?) -> ReconstructionPlaneROIs.Volume {
+        .init(of: nil, time: Int(bitPattern: (stack?.firstObject as? DCMPix)?.fImage))
+    }
+
+    /// Whether what is drawn on the original view stays in this window: the window opened on a fused 2D viewer, whose lists
+    /// it does not take. It is so until the window closes, whatever the 2D viewer shows by then.
+    private(set) var hasOwnROIs = false
+
+    /// The undo steps of the ROIs of these views.
+    private(set) lazy var roiUndo = ReconstructionROIUndo(of: self)
+
+    /// The ROIs of the original view, by slice, of such a window, and the volume they were drawn on. Each row of the PET-CT
+    /// window has its own: what is drawn on one is not on the others or in the 2D viewers.
+    private var ownROIs: (volume: ReconstructionPlaneROIs.Volume, slices: NSMutableArray)?
+
+    /// The ROIs of these lists are deleted, on every slice, all but the locked ones, as in the 2D viewer.
+    func deleteOwnROIs() {
+        _originalView?.horos_curROI = nil
+        _originalView?.horos_drawingROI = false
+        for case let list as NSMutableArray in ownROILists(for: _originalView?.pixList()) {
+            for roi in list.compactMap({ $0 as? ROI }) where !roi.locked {
+                ViewerROIEdits.post(.OsirixRemoveROI, roi)
+                list.removeObject(identicalTo: roi)
+            }
+        }
+    }
+
+    /// The slices of the 2D viewer's series the window shows, where it shows some of them only.
+    var slicesOfSeries: NSRange?
+    /// The ROI lists of all the slices of the series, where the original view has those of some.
+    private(set) var roiListsOfSeries: NSMutableArray?
+
+    /// The lists of the 2D viewer for the slices the window shows, in their order: the lists themselves, so that what is
+    /// drawn here goes on its slice there. All of them are the viewer's own array.
+    private func listsShown(of lists: NSMutableArray?) -> NSMutableArray? {
+        roiListsOfSeries = nil
+        guard let lists, let slicesOfSeries else { return lists }
+        let all = NSMakeRange(0, lists.count), shown = NSIntersectionRange(slicesOfSeries, all)
+        if NSEqualRanges(shown, all) { return lists }
+        roiListsOfSeries = lists
+        return NSMutableArray(array: lists.subarray(with: shown))
+    }
+
+    /// The lists of this window for `images`, the stack the original view is about to show: the ones it has while the stack is
+    /// of the same volume, as long as its reformatted views keep theirs, and empty ones for another.
+    final func ownROILists(for images: NSArray?) -> NSMutableArray {
+        let volume = Self.volume(of: images), count = images?.count ?? 0
+        if let ownROIs, ownROIs.volume == volume, ownROIs.slices.count == count { return ownROIs.slices }
+        let slices = NSMutableArray(array: (0..<count).map { _ in NSMutableArray() })
+        ownROIs = (volume, slices)
+        return slices
+    }
+
+    /// Another time of a 4D series: the views and the reslicer go on with
+    /// copies of its images, as they opened with copies. The slab, the window
+    /// and the opacity table of this window are written in the images it
+    /// shows, and the 2D viewer draws its own images from the same fields.
+    /// The pixels are shared. `rois` is the viewer's own list, where what is
+    /// drawn on the original view goes unless this window keeps it. The image
+    /// shown is then the first. `rois` has every slice of the series, as the viewer keeps it. `files`, those of `pix`, are
+    /// from now on the files of the window: an exported image takes the attributes of its time from them.
+    func showTime(pixList pix: NSArray?, files: NSArray?, rois: NSMutableArray?) {
+        let copies = NSMutableArray(capacity: pix?.count ?? 0)
+        for case let image as NSObject in pix ?? [] { copies.add(image.copy()) }
+
+        // The reslicer does not retain its list: this controller does, the former one until it has the new one.
+        _reslicer?.setOriginalDCMPixList(copies)
+        _reslicer?.useYcache = false
+        _originalDCMPixList = copies
+        _originalDCMFilesList = NSMutableArray(array: files as? [Any] ?? [])
+        _originalView?.setPixList(copies, files, hasOwnROIs ? ownROILists(for: copies) : listsShown(of: rois))
+    }
+
+    /// The pixels of `list`, the images of the 2D viewer, were written in place: the copies made of them go, and the next
+    /// reslice reads the images again. The images of this window share those pixels, and what the file says they measure is
+    /// of the former ones here as it is there.
+    final func forgetFormerPixels(editedIn list: [DCMPix]) {
+        _reslicer?.freeYCache()
+        _originalView?.horosPlanarForgetSlab()
+        let edited = Set(list.filter { $0.hasEditedPixels }.map { Int(bitPattern: $0.fImage) })
+        for case let image as DCMPix in _originalDCMPixList ?? [] where edited.contains(Int(bitPattern: image.fImage)) { image.pixelsWereEdited() }
     }
 
     /// The former initializer, kept for the Objective-C that sends it: it
@@ -443,8 +534,6 @@ public class OrthogonalMPRController: NSObject {
                 _reslicer?.yReslice(x)
                 yReslicedDCMPixList = _reslicer?.yReslicedDCMPixList
 
-                yReslicedView?.setCurRoiList(self.pointsROI(atX: x))
-
                 yReslicedView?.setPixList(yReslicedDCMPixList, _originalDCMFilesList)
 
                 // WLWW; the former locals started without a value, which only
@@ -461,8 +550,6 @@ public class OrthogonalMPRController: NSObject {
                 // compute 3rd view
                 _reslicer?.xReslice(x)
                 xReslicedDCMPixList = _reslicer?.xReslicedDCMPixList
-
-                xReslicedView?.setCurRoiList(self.pointsROI(atY: y))
 
                 xReslicedView?.setPixList(xReslicedDCMPixList, _originalDCMFilesList)
 
@@ -510,7 +597,9 @@ public class OrthogonalMPRController: NSObject {
 
         self.loadROIonReslicedViews(cLong(originalView?.crossPositionX() ?? 0), cLong(originalView?.crossPositionY() ?? 0))
 
-        self.applyOrientation()
+        // The first images of the reformatted views: turned and flipped as the orientation of the series asks. From then on they
+        // are as the user leaves them, until a reset.
+        if !xOldValues && !yOldValues { self.applyOrientation() }
 
         var i = 0
 
@@ -532,9 +621,7 @@ public class OrthogonalMPRController: NSObject {
             i += 1
         }
 
-        originalView?.updateImage()
-        xReslicedView?.updateImage()
-        yReslicedView?.updateImage()
+        reapplyWindowLevel()
 
         // needs display
         originalView?.needsDisplay = true
@@ -598,22 +685,20 @@ public class OrthogonalMPRController: NSObject {
         xReslicedView?.rotation = sender?.rotation ?? 0
 
         let pan = sender?.origin ?? NSZeroPoint
-        var delta = DCMPix.originDeltaBetween(xReslicedView?.curDCM, and: sender?.curDCM)
-        delta.x *= CGFloat(sender?.scaleValue ?? 0)
-        delta.y *= CGFloat(sender?.scaleValue ?? 0)
-        delta.y = 0
-        xReslicedView?.origin = NSMakePoint(pan.x + delta.x, pan.y - delta.y)
+        // The stacks of the CT and of the PET are not cut at the same places: neither are their centres one, along the slices either.
+        let placed = SettingsPropagation.pan(pan, delta: DCMPix.originDeltaBetween(xReslicedView?.curDCM, and: sender?.curDCM), scale: sender?.scaleValue ?? 0)
+        xReslicedView?.origin = placed
 
         var pt = NSZeroPoint
 
         // X - Views
         pt.y = _originalView?.origin.y ?? 0
-        pt.x = (sender?.origin.x ?? 0) + delta.x
+        pt.x = placed.x
         _originalView?.origin = pt
 
         // Y - Views
         pt.x = _yReslicedView?.origin.x ?? 0
-        pt.y = (sender?.origin.y ?? 0) + delta.y
+        pt.y = placed.y
         _yReslicedView?.origin = pt
     }
 
@@ -625,22 +710,20 @@ public class OrthogonalMPRController: NSObject {
         yReslicedView?.rotation = sender?.rotation ?? 0
 
         let pan = sender?.origin ?? NSZeroPoint
-        var delta = DCMPix.originDeltaBetween(yReslicedView?.curDCM, and: sender?.curDCM)
-        delta.x *= CGFloat(sender?.scaleValue ?? 0)
-        delta.y *= CGFloat(sender?.scaleValue ?? 0)
-        delta.y = 0
-        yReslicedView?.origin = NSMakePoint(pan.x + delta.x, pan.y - delta.y)
+        // The stacks of the CT and of the PET are not cut at the same places: neither are their centres one, along the slices either.
+        let placed = SettingsPropagation.pan(pan, delta: DCMPix.originDeltaBetween(yReslicedView?.curDCM, and: sender?.curDCM), scale: sender?.scaleValue ?? 0)
+        yReslicedView?.origin = placed
 
         var pt = NSZeroPoint
 
         // X - Views
         pt.x = _originalView?.origin.x ?? 0
-        pt.y = -((sender?.origin.x ?? 0) + delta.x)
+        pt.y = -placed.x
         _originalView?.origin = pt
 
         // Y - Views
         pt.x = _xReslicedView?.origin.x ?? 0
-        pt.y = (sender?.origin.y ?? 0) + delta.y
+        pt.y = placed.y
         _xReslicedView?.origin = pt
     }
 
@@ -683,12 +766,10 @@ public class OrthogonalMPRController: NSObject {
                 _originalView?.setCLUT(&red, &green, &blue)
                 _xReslicedView?.setCLUT(&red, &green, &blue)
                 _yReslicedView?.setCLUT(&red, &green, &blue)
-
-                _originalView?.needsDisplay = true
-                _xReslicedView?.needsDisplay = true
-                _yReslicedView?.needsDisplay = true
             }
         }
+        // The views take the table when they are drawn, "No CLUT" too.
+        for view in [_originalView, _xReslicedView, _yReslicedView] { view?.needsDisplay = true }
     }
 
     @objc(changeWLWW:)
@@ -711,12 +792,31 @@ public class OrthogonalMPRController: NSObject {
     public dynamic func setWLWW(_ iwl: Float, _ iww: Float) {
         viewerController?.setWL(iwl, ww: iww)
 
-        _originalView?.adjustWLWW(iwl, iww)
-        _xReslicedView?.adjustWLWW(iwl, iww)
-        _yReslicedView?.adjustWLWW(iwl, iww)
+        self.adjustViews(iwl, iww)
         self.setCurWLWWMenu(NSLocalizedString("Other", comment: ""))
 
         NotificationCenter.default.post(name: NSNotification.Name.OsirixChangeWLWW, object: _originalView?.curDCM, userInfo: nil)
+    }
+
+    /// The window of the three views, and of nothing else: the 2D viewer
+    /// takes the one the user sets here (setWLWW), and keeps its own when only
+    /// the crossing moves.
+    final func adjustViews(_ iwl: Float, _ iww: Float) {
+        _originalView?.adjustWLWW(iwl, iww)
+        _xReslicedView?.adjustWLWW(iwl, iww)
+        _yReslicedView?.adjustWLWW(iwl, iww)
+    }
+
+    /// The window the original view shows, if it shows an image.
+    final var windowLevelShown: (level: Float, width: Float)? {
+        guard let pix = _originalView?.curDCM, pix.ww != 0 else { return nil }
+        return (pix.wl, pix.ww)
+    }
+
+    /// After a reslice: the images have other pixels, and maybe another
+    /// opacity table, under the window the views already had.
+    private func reapplyWindowLevel() {
+        if let shown = windowLevelShown { adjustViews(shown.level, shown.width) }
     }
 
     @objc(setCurWLWWMenu:)
@@ -741,31 +841,26 @@ public class OrthogonalMPRController: NSObject {
         }
     }
 
+    /// The three views as they are for a series with no display saved: each on
+    /// its own axes, turned and flipped only as the orientation of the series
+    /// asks (-applyOrientation), then fitted and centred, in the saved window.
+    /// The turn comes before the fit, which is measured along it.
     @objc(resetImage)
     public dynamic func resetImage() {
-        let originalView = _originalView
-        originalView?.origin = NSMakePoint(0, 0)
-        originalView?.scaleToFit()
-        originalView?.setWLWW(originalView?.curDCM?.savedWL ?? 0, originalView?.curDCM?.savedWW ?? 0)
-        originalView?.rotation = 0
-        originalView?.xFlipped = false
-        originalView?.yFlipped = false
-
-        _xReslicedView?.origin = NSMakePoint(0, 0)
-        _xReslicedView?.scaleToFit()
-        _xReslicedView?.setWLWW(originalView?.curDCM?.savedWL ?? 0, originalView?.curDCM?.savedWW ?? 0)
-//        [xReslicedView setRotation: 0];
-//        [xReslicedView setXFlipped:NO];
-//        [xReslicedView setYFlipped:NO];
-
-        _yReslicedView?.origin = NSMakePoint(0, 0)
-        _yReslicedView?.scaleToFit()
-        _yReslicedView?.setWLWW(originalView?.curDCM?.savedWL ?? 0, originalView?.curDCM?.savedWW ?? 0)
-//        [yReslicedView setRotation: 0];
-//        [yReslicedView setXFlipped:NO];
-//        [yReslicedView setYFlipped:NO];
-
+        let views = [_originalView, _xReslicedView, _yReslicedView]
+        for view in views {
+            view?.rotation = 0
+            view?.xFlipped = false
+            view?.yFlipped = false
+        }
         self.applyOrientation()
+
+        let shown = _originalView?.curDCM
+        for view in views {
+            view?.origin = NSMakePoint(0, 0)
+            view?.scaleToFit()
+            view?.setWLWW(shown?.savedWL ?? 0, shown?.savedWW ?? 0)
+        }
     }
 
     @objc(scrollTool:::)
@@ -1109,7 +1204,7 @@ public class OrthogonalMPRController: NSObject {
     @objc(showViews:)
     public dynamic func showViews(_ sender: Any!) {
         // Set the 1st view
-        _originalView?.setPixList(_originalDCMPixList, _originalDCMFilesList, _originalROIList)
+        _originalView?.setPixList(_originalDCMPixList, _originalDCMFilesList, hasOwnROIs ? ownROILists(for: _originalDCMPixList) : _originalROIList)
         _originalView?.setIndexWithReset((_originalDCMPixList?.count ?? 0) / 2, true)
 
         let pix = _originalView?.pixList()?.object(at: 0) as? DCMPix
@@ -1226,7 +1321,7 @@ public class OrthogonalMPRController: NSObject {
                         var irect = NSZeroRect
                         irect.origin.x = CGFloat((aROI.points.object(at: 0) as! MyPoint).y)
                         let sliceIndex: Int = (_sign > 0) ? (_originalView?.dcmPixList?.count ?? 0) &- 1 &- i : i // i is slice number
-                        irect.origin.y = CGFloat(sliceIndex) // i is slice number
+                        irect.origin.y = CGFloat(sliceIndex) + 0.5 // the middle of the row
                         irect.size.width = 0
                         irect.size.height = 0
                         new2DPointROI.rect = irect
@@ -1313,7 +1408,7 @@ public class OrthogonalMPRController: NSObject {
                         var irect = NSZeroRect
                         irect.origin.x = CGFloat((aROI.points.object(at: 0) as! MyPoint).x)
                         let sliceIndex: Int = (_sign > 0) ? (_originalView?.dcmPixList?.count ?? 0) &- 1 &- i : i // i is slice number
-                        irect.origin.y = CGFloat(sliceIndex)
+                        irect.origin.y = CGFloat(sliceIndex) + 0.5 // the middle of the row
                         irect.size.width = 0
                         irect.size.height = 0
                         new2DPointROI.rect = irect
@@ -1375,22 +1470,41 @@ public class OrthogonalMPRController: NSObject {
         return roisAtY
     }
 
+    /// The plane a reformatted view shows, through a pixel of the original
+    /// image: the crossing's row or column, wherever in its slab the view
+    /// keeps it, as thick as the rows or columns it fuses. The pixel is taken
+    /// on the first image, whichever is on screen: a row of a stack acquired
+    /// tilted is at another distance on each image, and the plane is one.
+    private func plane(of view: OrthogonalMPRView?, column: Int, row: Int) -> PlaneInPatient? {
+        guard let pix = view?.curDCM, let original = firstImageShown else { return nil }
+        var cosines = [Float](repeating: 0, count: 9), point = [Float](repeating: 0, count: 3)
+        pix.orientation(&cosines)
+        original.convertX(Float(column), pixY: Float(row), toDICOMCoords: &point, pixelCenter: false)
+        return PlaneInPatient(cosines: cosines.map(Double.init), imageOrigin: point.map(Double.init),
+                              slabThickness: pix.sliceThickness * Double(max(view?.pixList()?.count ?? 1, 1)))
+    }
+
     @objc(loadROIonXReslicedView:)
     public dynamic func loadROIonXReslicedView(_ y: Int) {
-        _xReslicedView?.setCurRoiList(self.pointsROI(atY: y))
-        _xReslicedView?.needsDisplay = true
+        _xReslicedView?.showROIs(mirrored: self.pointsROI(atY: y), on: self.plane(of: _xReslicedView, column: 0, row: y), volume: volumeShown)
     }
 
     @objc(loadROIonYReslicedView:)
     public dynamic func loadROIonYReslicedView(_ x: Int) {
-        _yReslicedView?.setCurRoiList(self.pointsROI(atX: x))
-        _yReslicedView?.needsDisplay = true
+        _yReslicedView?.showROIs(mirrored: self.pointsROI(atX: x), on: self.plane(of: _yReslicedView, column: x, row: 0), volume: volumeShown)
     }
 
     @objc(loadROIonReslicedViews::)
     public dynamic func loadROIonReslicedViews(_ x: Int, _ y: Int) {
         self.loadROIonXReslicedView(y)
         self.loadROIonYReslicedView(x)
+    }
+
+    /// The lists of the original view hold other ROIs, those an undo put back in the 2D viewer: the three views show them.
+    final func showListedROIs() {
+        _originalView?.setIndex(_originalView?.curImage ?? 0)
+        self.loadROIonReslicedViews(cLong(_originalView?.crossPositionX() ?? 0), cLong(_originalView?.crossPositionY() ?? 0))
+        for view in [_originalView, _xReslicedView, _yReslicedView] { view?.needsDisplay = true }
     }
 
     @objc(contextualMenu)

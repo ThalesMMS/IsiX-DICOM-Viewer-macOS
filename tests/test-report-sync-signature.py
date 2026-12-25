@@ -55,15 +55,23 @@ rules = read('Modules/IsiXDatabase/Sources/ReportSyncRules.swift') or ''
 project = read('Horos.xcodeproj/project.pbxproj') or ''
 
 # The browser takes the signature and hands the extraction to the rule.
-sync = body(reports, 'func synchronizeOpenReports()')
+sync = body(reports, 'private func synchronize(_ open: OpenReport, _ check: ReportCheck = .now)') or body(reports, 'func synchronizeOpenReports()')
 skip = sync.find('ReportFileSignature.signature(')
 check = sync.find('ReportSyncRules.check(')
 if skip < 0 or check < 0 or skip > check or 'extractReportSR(' in sync[:check]:
     failures.append('the activation extracts a report SR before the rule has seen its signature')
 if 'matchesArchive:' not in sync[check:] or 'openReports.record(' not in sync[check:]:
     failures.append('the activation does not let the rule compare the report and keep what it found')
-if 'extractReportSR(' not in body(reports, 'func report(_ file: String?, matchesTheSROf study: DicomStudy)'):
+if 'extractReportSR(' not in body(reports, 'func report(_ file: String?, matchesTheSROf study: DicomStudy, contents: inout String?)'):
     failures.append('the comparison does not read the archived SR')
+# What leaves the database takes the reports as they are now, whichever were opened in the session.
+for name, signature in (('SendController', 'private func itemsToSend('), ('DICOMFolderExport', '@MainActor init(of browser: BrowserController'),
+                        ('BurnerWindowController', 'private func burnJob('),
+                        ('DatabaseFilePromiseWriter', 'private static func archivingReports(of snapshot:')):
+    if 'reports.archivingReports(of:' not in body(read(f'Horos/Sources/{name}.swift') or '', signature):
+        failures.append(f'{name} sends the files of a selection without archiving its reports first')
+if 'reports.applicationBecameActive()' not in body(read('Horos/Sources/ApplicationLifecycle.swift') or '', 'func didBecomeActive()'):
+    failures.append('the activation does not check the open reports')
 # The rule compares only when the signature differs, and records it only when no archive was written.
 ruled = body(rules, 'public static func check(')
 needs = ruled.find('needsComparison(record, signature: signature)')

@@ -62,8 +62,7 @@ public enum ROISpline {
         var count = 1
         var k = 0
         while k < pieces.count {
-            let length = pieces[k].length
-            count += 1 + (length >= 1 && length < 1e6 ? Int(length) : 0)
+            count += 1 + Int(pieces[k].sampledLength)
             k += 1
         }
         var smoothed: [CGPoint] = []
@@ -73,10 +72,11 @@ public enum ROISpline {
         k = 0
         while k < pieces.count {
             let piece = pieces[k]
+            let length = piece.sampledLength
             smoothed.append(CGPoint(x: piece.x.a, y: piece.y.a))
             segments.append(piece.segment)
             var j: Int64 = 1
-            while Double(j) <= piece.length {
+            while Double(j) <= length {
                 let x = piece.x.a.addingProduct(piece.x.b, Double(j)).addingProduct(piece.x.c, Double(j &* j)).addingProduct(piece.x.d, Double(j &* j &* j))
                 let y = piece.y.a.addingProduct(piece.y.b, Double(j)).addingProduct(piece.y.c, Double(j &* j)).addingProduct(piece.y.d, Double(j &* j &* j))
                 smoothed.append(CGPoint(x: x, y: y))
@@ -92,6 +92,15 @@ public enum ROISpline {
         return (smoothed, segments)
     }
 
+    /// The outline a smoothed closed polygon or pencil through `points` has:
+    /// the curve its area is measured on, or the points themselves when there
+    /// are fewer than three or they cannot be smoothed.
+    public static func closedOutline(through points: [CGPoint], scale: Double = 5) -> [CGPoint] {
+        guard points.count >= 3 else { return points }
+        let smoothed = smooth(points + [points[0]], scale: scale).points
+        return smoothed.isEmpty ? points : smoothed
+    }
+
     /// A cubic of the spline: S(t) = a + b t + c t2 + d t3 for x and for y,
     /// t from 0 to `length` (the segment's length times the scale) along
     /// segment `segment` of the outline.
@@ -100,6 +109,14 @@ public enum ROISpline {
         public let y: (a: Double, b: Double, c: Double, d: Double)
         public let length: Double
         public let segment: Int
+
+        /// The length samples are taken along. A vertex a damaged file puts
+        /// far beyond any image makes a segment that never ends, or that has
+        /// no curve: 0 for it, which leaves a straight line to the next vertex.
+        var sampledLength: Double {
+            guard length < 1e6, x.b.isFinite, x.c.isFinite, x.d.isFinite, y.b.isFinite, y.c.isFinite, y.d.isFinite else { return 0 }
+            return length
+        }
     }
 
     /// The cubics of the outline through `points`, as smooth(_:scale:)

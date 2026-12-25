@@ -118,6 +118,23 @@ public struct LegacyPluginDeclaration: Sendable, Equatable {
     /// A `MenuTitles` entry that stands for a separator in the plugin's submenu.
     public static let menuSeparator = "(-"
 
+    private static func isSeparator(_ title: String) -> Bool {
+        title == menuSeparator || title == "-"
+    }
+
+    /// A command can be a string or a dictionary with a title and optional
+    /// presentation details. Keep its exact title for the call to the filter.
+    private static func readMenuTitles(_ value: Any?) -> [String]? {
+        guard let value else { return nil }
+        let entries = value as? [Any] ?? [value]
+        let titles = entries.compactMap { entry -> String? in
+            guard let title = (entry as? String) ?? ((entry as? [String: Any])?["title"] as? String),
+                  !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return isSeparator(title) ? menuSeparator : title
+        }
+        return titles.contains(where: { $0 != menuSeparator }) ? titles : nil
+    }
+
     public var roles: Roles
     /// `NSPrincipalClass`; nil leaves the class to the bundle.
     public var principalClass: String?
@@ -147,7 +164,7 @@ public struct LegacyPluginDeclaration: Sendable, Equatable {
         principalClass = text("NSPrincipalClass")
         executableName = text("CFBundleExecutable")
         bundleName = text("CFBundleName")
-        menuTitles = list("MenuTitles")
+        menuTitles = Self.readMenuTitles(info["MenuTitles"])
         toolbarNames = list("ToolbarNames")
         // The former loader enumerated the objects of FileFormats: a list's
         // elements, or a dictionary's values.
@@ -193,7 +210,10 @@ public struct LegacyPluginDeclaration: Sendable, Equatable {
         if roles.contains(.preProcess) { return .preProcess }
         if let fileFormats { return .fileFormats(fileFormats) }
         guard answersFilterImage else { return .none }
-        return .filter(titles: ((menuTitles ?? []) + (toolbarNames ?? [])).filter { $0 != Self.menuSeparator })
+        var seen = Set<String>()
+        return .filter(titles: ((menuTitles ?? []) + (toolbarNames ?? [])).filter {
+            !Self.isSeparator($0) && seen.insert($0).inserted
+        })
     }
 
     /// Whether the bundle is also a report plugin, kept under its executable's name.
@@ -213,27 +233,37 @@ public struct LegacyPluginDeclaration: Sendable, Equatable {
     }
 
     /// The order the plugins load in: each one after the plugins it requires,
-    /// otherwise as found. This is the former manager's pass from the last
-    /// plugin to the first, which moves a required plugin found later in front
-    /// of the one that requires it. `unmet` lists each requirement no plugin
-    /// answers, as (plugin, requirement); such a plugin is still loaded.
-    public static func loadOrder(_ plugins: [Pending]) -> (order: [Pending], unmet: [(plugin: String, requirement: String)]) {
-        var order = plugins
+    /// otherwise as found. `unmet` lists each requirement no plugin answers, as
+    /// (plugin, requirement). `cycles` lists the plugins that require each
+    /// other, each one followed by the one it requires, and the last requiring
+    /// the first: one of them has to load before a plugin it requires. All of
+    /// these plugins are still loaded.
+    public static func loadOrder(_ plugins: [Pending]) -> (order: [Pending], unmet: [(plugin: String, requirement: String)], cycles: [[Pending]]) {
+        var order: [Pending] = []
         var unmet: [(plugin: String, requirement: String)] = []
-        var i = order.count - 1
-        while i >= 0 {
-            let current = order[i]
-            for requirement in current.requirements {
-                let indexes = order.indices.filter { order[$0].name == requirement }
-                if indexes.isEmpty { unmet.append((current.name, requirement)) }
-                for index in indexes where index > i {
-                    let required = order.remove(at: index)
-                    order.insert(required, at: i)
-                    i += 1
+        var cycles: [[Pending]] = []
+        var seen = Set<Int>()
+        /// The plugins whose requirements are being placed, each required by the one before it.
+        var visiting: [Int] = []
+        func visit(_ index: Int) {
+            seen.insert(index)
+            visiting.append(index)
+            for requirement in plugins[index].requirements {
+                let required = plugins.indices.filter { plugins[$0].name == requirement }
+                if required.isEmpty { unmet.append((plugins[index].name, requirement)) }
+                // A plugin that requires its own name asks for nothing.
+                for other in required where other != index {
+                    if !seen.contains(other) {
+                        visit(other)
+                    } else if let start = visiting.firstIndex(of: other) {
+                        cycles.append(visiting[start...].map { plugins[$0] })
+                    }
                 }
             }
-            i -= 1
+            visiting.removeLast()
+            order.append(plugins[index])
         }
-        return (order, unmet)
+        for index in plugins.indices where !seen.contains(index) { visit(index) }
+        return (order, unmet, cycles)
     }
 }

@@ -42,8 +42,8 @@ outline = (root / 'Horos/Sources/BrowserController+OutlineDataSource.swift').rea
 cells = (root / 'Horos/Sources/StudyListCellStyler.swift').read_text()
 federated = (root / 'Horos/Sources/FederatedStudySearch.swift').read_text()
 rules = (root / 'Modules/IsiXDatabase/Sources/StudyListRowRules.swift').read_text()
-# The rules read the former titles of the columns from this file of the same module.
-titles = (root / 'Modules/IsiXDatabase/Sources/StudyListColumnTitles.swift').read_text()
+# The rules read the former titles of the columns, and the day a study was born, from these files of the same module.
+helpers = [str(root / 'Modules/IsiXDatabase/Sources' / name) for name in ('StudyListColumnTitles.swift', 'StoredBirthDate.swift')]
 
 
 def between(text, start, end):
@@ -228,8 +228,7 @@ print("report ok")
     with tempfile.TemporaryDirectory(prefix='horos-row-drawing-') as folder:
         (Path(folder) / 'main.swift').write_text(REPORT)
         (Path(folder) / 'Rules.swift').write_text(rules)
-        (Path(folder) / 'Titles.swift').write_text(titles)
-        built = subprocess.run(['xcrun', 'swiftc', str(Path(folder) / 'Rules.swift'), str(Path(folder) / 'Titles.swift'), str(Path(folder) / 'main.swift'),
+        built = subprocess.run(['xcrun', 'swiftc', str(Path(folder) / 'Rules.swift'), *helpers, str(Path(folder) / 'main.swift'),
                                 '-o', str(Path(folder) / 'report')], capture_output=True, text=True)
         if built.returncode != 0:
             failures.append('report does not compile:\n%s' % built.stderr[-2000:])
@@ -297,6 +296,9 @@ if assigning.count('originalOutlineViewArray = ') != 1 or assigning.count('origi
 count = between(study, 'func numberOfImageSeries() -> UInt', '\n    }\n')
 if count is None or 'DicomStudy.displaySeries(withSOPClassUID: series.seriesSOPClassUID, andSeriesDescription: series.name)' not in count:
     failures.append('numberOfImageSeries does not count what imageSeries lists')
+# The value the «# series» column sorts by is that count too.
+if 'NSNumber(value: Int32(truncatingIfNeeded: self.numberOfImageSeries()))' not in (between(study, 'func noSeries() -> NSNumber!', '\n    }\n') or ''):
+    failures.append('the «# series» column does not sort by what numberOfImageSeries counts')
 if 'return self.imageSeriesContainingPixels(false)' not in study or \
         'return self.displaySeries(withSOPClassUID: uid, andSeriesDescription: description, containingOnlyPixels: false)' not in study:
     failures.append('imageSeries no longer lists what numberOfImageSeries counts')

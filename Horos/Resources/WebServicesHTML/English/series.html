@@ -6,6 +6,26 @@
 <div id="content">
 	%INCLUDE:/errors.pvt.html%
 	%INCLUDE:/messages.pvt.html%
+	<div id="volume" hidden="hidden">
+		<button type="button" id="open-ct">Explore CT in 3D</button>
+		<button type="button" id="close-ct" hidden="hidden">Cancel</button>
+		<span id="ct-status" role="status"></span>
+		<div id="ct-panel" hidden="hidden">
+			<div class="ct-controls">
+				<label>Oblique <input type="range" min="-90" max="90" value="0" id="ct-angle" /></label>
+				<label>Tilt <input type="range" min="-90" max="90" value="0" id="ct-tilt" /></label>
+				<label>Volume <select id="ct-preset"><option>Bone</option><option>Soft tissue</option><option>Lung</option></select></label>
+				<label>Rotate <input type="range" min="-180" max="180" value="0" id="ct-orbit" /></label>
+				<label>Crop <input type="range" min="0" max="98" value="0" id="ct-cut" /></label>
+				<button type="button" id="ct-reset">Reset</button>
+			</div>
+			<div id="ct-view">
+				<span>Axial</span><span>Coronal</span><span>Sagittal</span><span>Volume</span>
+			</div>
+			<div>Select a point in any plane. Scroll over a plane to move through it. Coordinates are in patient space (LPS).</div>
+		</div>
+	</div>
+	<script type="text/javascript" src="/volume.js" defer="defer"></script>
 	
 	<div class="center">
 		<div class="noleftmargin smaller">
@@ -41,7 +61,7 @@
 						<img src="/image.jpg?xid=%Series.images.anyObject.XID%" class="maxwide" />
 					%ELSE:Series.images.count<2%
 						<a href="?%Info.getParameters(frames=yes)%">Show All Frames</a><br/><br/>
-						<video 	src="/movie.m4v?xid=%Series.XID%&username=%User.name%&token=%Info.newToken%"
+						<video 	src="/movie.m4v?xid=%Series.XID%&username=%U:User.name%&token=%Info.newToken%"
 								controls
 								autoplay
 								height="%X:Series.height%"

@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXDatabase
 
 /// Window Controller for creating smart albums: the File's Owner of
 /// SmartAlbum.xib.
@@ -158,7 +159,9 @@ public final class SmartWindowController: NSWindowController, NSTextFieldDelegat
             return predicate
         }
         set {
-            self.predicateFormat = newValue?.predicateFormat
+            // A former version wrote the last day of a month with an end
+            // before its start: saving the album again writes the right one.
+            self.predicateFormat = newValue.map { StudyListPredicate.rightingReversedDays($0).predicateFormat }
         }
     }
 
@@ -172,6 +175,8 @@ public final class SmartWindowController: NSWindowController, NSTextFieldDelegat
         }
         set {
             _predicateFormat = newValue
+            // The checkbox says what the text says, whoever wrote it.
+            showContentCriterion()
         }
     }
 
@@ -349,7 +354,6 @@ public final class SmartWindowController: NSWindowController, NSTextFieldDelegat
                            target: self, action: #selector(toggleContentCriterion(_:)))
         box.controlSize = .small
         box.font = NSFont.systemFont(ofSize: NSFont.systemFontSize(for: .small))
-        box.state = self.wantsROIOrSegmentation ? .on : .off
         box.translatesAutoresizingMaskIntoConstraints = false
         box.setAccessibilityLabel(box.title)
 
@@ -391,6 +395,11 @@ public final class SmartWindowController: NSWindowController, NSTextFieldDelegat
                                          box.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -4)])
         }
         _contentCriterionCheckbox = box
+        showContentCriterion()
+    }
+
+    private func showContentCriterion() {
+        _contentCriterionCheckbox?.state = self.wantsROIOrSegmentation ? .on : .off
     }
 
     /// Whether the predicate being edited carries the "studies with ROIs or

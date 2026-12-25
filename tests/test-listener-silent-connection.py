@@ -69,10 +69,16 @@ wait = receive[:receive.find('ASC_receiveAssociation(')]
 check('poll(&waiting, 1, 250)' in wait and 'listener.processes.stopping' in wait and 'options.acse_timeout_' in wait,
       'the wait for the first bytes is not bounded or does not see a stop')
 check('close(descriptor)' in wait and 'sent nothing' in wait, 'a silent peer is not closed and logged')
-adopt = receive[receive.find('IsiXDCMTKAdoptedSocketMutex()'):receive.find('HorosDIMSEValidateAssociationPDU')]
-check(adopt.find('dcmExternalSocketHandle.set(descriptor)') < adopt.find('ASC_receiveAssociation(')
-      < adopt.find('dcmExternalSocketHandle.set(DCMNET_INVALID_SOCKET)'),
-      'the socket is not handed to DCMTK and withdrawn under the lock')
+adopt = body(server, 'class AdoptedSocket')
+transport = body(server, 'class ListenerTransport')
+check(0 < receive.find('AdoptedSocket handoff(descriptor)') < receive.find('ASC_receiveAssociation(')
+      and 'IsiXDCMTKAdoptedSocketMutex()' in adopt and 'dcmExternalSocketHandle.set(descriptor)' in adopt
+      and 0 < adopt.find('dcmExternalSocketHandle.set(DCMNET_INVALID_SOCKET)') < adopt.find('lock.unlock()')
+      and 0 < transport.find('AdoptedSocket::release()') < transport.find('tls->createConnection('),
+      'the socket handoff must release the lock before TLS and the association request')
+check('AssociationDeadline bound(watched, deadline, listener.processes.stopping)' in receive
+      and 'shutdown(descriptor, SHUT_RDWR)' in body(server, 'class AssociationDeadline'),
+      'the first byte must not restart or remove the deadline')
 start = receive[receive.find('listener.processes.startMutex'):]
 check('listener.processes.active.load() >= maximum' in start and 'IsiXDCMTKStartAssociationTask(' in start,
       'the association limit and the start are not one step')

@@ -4,7 +4,8 @@ DICOMExport.swift and DICOMExport+Dataset.swift are compiled as they are
 written, with the IsiXDICOMFile module and the DCMTK adapter they call
 (IsiXDCMTKFile, against the DCMTK of the Debug build: exit 2 without it), and
 stand-ins for what the write only consults of the application. Every source a
-driver names is taken as DICOM, so the export is written over its attributes.
+driver names is taken as DICOM, so the export is written over its attributes,
+but those it says otherwise of, in DicomFile.others.
 
     check = build(folder, DRIVER)       # DRIVER: the Swift of main.swift
     output = driver(check, 'mode', path, ...)
@@ -61,17 +62,41 @@ PLUGIN = r'''
 @end
 '''
 
+SOURCE_IMAGE = r'''
+@objc(DicomImage) final class DicomImage: NSObject {
+    var path: String?
+    var frameID: NSNumber?
+    func completePath() -> String? { path }
+}
+'''
+
 # What the write consults of the application, standing in: every source here
-# is DICOM, there is no browser, nothing is decompressed.
+# is DICOM unless a driver says otherwise, there is no browser, nothing is decompressed.
 STUBS = r'''
 import Foundation
 import IsiXContracts
+import IsiXDatabase
 import IsiXDICOMFile
+''' + SOURCE_IMAGE + r'''
 
 final class DicomFile {
-    static func isDICOMFile(_ path: String) -> Bool { true }
-    init?(_ path: String) { return nil }
-    func element(forKey key: String) -> Any? { nil }
+    /// What is read of the sources that are not DICOM, by their paths.
+    nonisolated(unsafe) static var others: [String: [String: Any]] = [:]
+    static func isDICOMFile(_ path: String) -> Bool { others[path] == nil }
+    private let elements: [String: Any]
+    init?(_ path: String) {
+        guard let elements = Self.others[path] else { return nil }
+        self.elements = elements
+    }
+    func element(forKey key: String) -> Any? { elements[key] }
+    static func currentImportSettings() -> ImportSettings { ImportSettings() }
+}
+
+/// The index, standing in: the study it has the sources in; none unless a
+/// driver says it.
+enum IndexedFileStudy {
+    nonisolated(unsafe) static var filed: FiledStudy?
+    static func study(ofFileAt path: String, studyInstanceUID: String?, sopInstanceUID: String?, last: FiledStudy?) -> FiledStudy? { filed }
 }
 
 final class DicomDatabase {
@@ -80,7 +105,7 @@ final class DicomDatabase {
 
 struct NoConversion: DatabaseFileConverting {
     func convertNow(_ paths: [String], mode: FileConversionMode, into destination: String?) -> Bool { true }
-    func convertInChunks(_ paths: [String], mode: FileConversionMode, into destination: String?) throws {}
+    func convertInChunks(_ paths: [String], mode: FileConversionMode, into destination: String?, compression: ConversionCompression) throws {}
     func convertLater(_ paths: [String], mode: FileConversionMode, into destination: String?) {}
     var isConverting: Bool { false }
 }
@@ -124,7 +149,7 @@ def build(work, driver_source):
     (work / 'stubs.swift').write_text(STUBS + objc_exception_guards.source(log=False).replace('import Foundation\n', '', 1))
     (work / 'main.swift').write_text(harness_defaults.SWIFT + driver_source)
     modules = work / 'modules'
-    module_flags = isix_modules.module_flags('IsiXDICOMFile', modules) + isix_modules.module_flags('IsiXContracts', modules)
+    module_flags = [flag for name in ('IsiXDICOMFile', 'IsiXContracts', 'IsiXDatabase') for flag in isix_modules.module_flags(name, modules)]
     # The exporter reads its choice of writer through the process graph.
     module_flags += process_graph_stand_in.swift_flags(modules)
     includes = ['-I' + str(ROOT / 'Horos/Sources'), '-I' + str(ADAPTERS)]

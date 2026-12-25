@@ -85,6 +85,52 @@ import Testing
         #expect(VolumeEligibility.scanMatrices(two) == .init(consistent: false, droppableSlice: nil))
     }
 
+    @Test func dropsTheSameEndSliceOfEveryTimePoint() {
+        let same = matrices(Array(repeating: (512, 512), count: 6))
+        var first = same, last = same
+        first.widths[0] = 888
+        last.widths[5] = 888
+        #expect(VolumeEligibility.droppableSlice(ofTimePoints: [first]) == 0)
+        #expect(VolumeEligibility.droppableSlice(ofTimePoints: [last, last]) == 5)
+        // A volume loses no slice, nor does a series whose time points would no longer match.
+        #expect(VolumeEligibility.droppableSlice(ofTimePoints: [same]) == nil)
+        #expect(VolumeEligibility.droppableSlice(ofTimePoints: [first, same]) == nil)
+        #expect(VolumeEligibility.droppableSlice(ofTimePoints: [same, first]) == nil)
+        #expect(VolumeEligibility.droppableSlice(ofTimePoints: [first, last]) == nil)
+        #expect(VolumeEligibility.droppableSlice(ofTimePoints: [last, matrices(Array(repeating: (512, 512), count: 6) + [(888, 512)])]) == nil)
+        // Four slices are no volume: the fifth stays.
+        #expect(VolumeEligibility.droppableSlice(ofTimePoints: [matrices([(888, 733)] + Array(repeating: (512, 512), count: 4))]) == nil)
+        #expect(VolumeEligibility.droppableSlice(ofTimePoints: []) == nil)
+
+        // Without the slice, what is left is a volume at once.
+        let left = matrices(Array(repeating: (512, 512), count: 5))
+        #expect(VolumeEligibility.scanMatrices(left).consistent)
+        #expect(VolumeEligibility.scanOrientations(left, orientations: Array(repeating: axial, count: 5), volumic: true).volumic)
+    }
+
+    @Test func tellsWhatTheCorrectionsWouldMakeAVolume() {
+        func timePoint(_ count: Int = 6, odd: Int? = nil, scouts: [Int] = []) -> VolumeEligibility.TimePoint {
+            var sizes = Array(repeating: (Int32(512), Int32(512)), count: count)
+            if let odd { sizes[odd].0 = 888 }
+            return .init(matrices: matrices(sizes), orientations: (0..<count).map { scouts.contains($0) ? coronal : axial })
+        }
+        #expect(VolumeEligibility.canBeVolumic([timePoint(), timePoint()]))
+        #expect(!VolumeEligibility.canBeVolumic([]))
+        #expect(!VolumeEligibility.canBeVolumic([timePoint(), timePoint(4)]))
+        // An end slice of another matrix goes, from every time point or from none.
+        #expect(VolumeEligibility.canBeVolumic([timePoint(odd: 0), timePoint(odd: 0)]))
+        #expect(VolumeEligibility.canBeVolumic([timePoint(odd: 5, scouts: [5])]))
+        #expect(!VolumeEligibility.canBeVolumic([timePoint(odd: 5), timePoint()]))
+        #expect(!VolumeEligibility.canBeVolumic([timePoint(odd: 2)]))
+        #expect(!VolumeEligibility.canBeVolumic([timePoint(5, odd: 0)]))
+        // An end slice of another orientation is put in line, in the first time point alone.
+        #expect(VolumeEligibility.canBeVolumic([timePoint(scouts: [0]), timePoint()]))
+        #expect(VolumeEligibility.canBeVolumic([timePoint(scouts: [0, 5])]))
+        #expect(!VolumeEligibility.canBeVolumic([timePoint(), timePoint(scouts: [5])]))
+        #expect(!VolumeEligibility.canBeVolumic([timePoint(scouts: [2])]))
+        #expect(!VolumeEligibility.canBeVolumic([timePoint(scouts: [1])]))
+    }
+
     @Test func marksAnOffAxisEndSlice() {
         let sizes = matrices(Array(repeating: (512, 512), count: 6))
         let volume = Array(repeating: axial, count: 6)

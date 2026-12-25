@@ -25,13 +25,57 @@ public enum DICOMSendSelection {
         /// ROIs, report, annotations, window states or no-autodeletion mark),
         /// sent only when ROIs are.
         public var isAppSeries: Bool
+        /// Whether it is a key image, and a secondary capture: what the Send
+        /// sheet can restrict a send to.
+        public var isKeyImage: Bool
+        public var isSecondaryCapture: Bool
+        /// Its study, by a text that is the same for the images of one study
+        /// alone, and its SOP Instance UID.
+        public var study: String?
+        public var sopInstanceUID: String?
 
-        public init(patientUID: String?, patientName: String?, path: String?, isAppSeries: Bool = false) {
+        public init(patientUID: String?, patientName: String?, path: String?, isAppSeries: Bool = false,
+                    isKeyImage: Bool = false, isSecondaryCapture: Bool = false, study: String? = nil, sopInstanceUID: String? = nil) {
             self.patientUID = patientUID
             self.patientName = patientName
             self.path = path
             self.isAppSeries = isAppSeries
+            self.isKeyImage = isKeyImage
+            self.isSecondaryCapture = isSecondaryCapture
+            self.study = study
+            self.sopInstanceUID = sopInstanceUID
         }
+    }
+
+    /// A DICOM SR the app keeps for a study: the ROIs of one image, or the
+    /// annotations or the report of the whole study.
+    public struct Companion: Sendable, Hashable {
+        public var item: Item
+        /// The SOP Instance UID of the image whose ROIs it holds; nil for one
+        /// of the whole study.
+        public var annotates: String?
+
+        public init(item: Item, annotates: String?) {
+            self.item = item
+            self.annotates = annotates
+        }
+    }
+
+    /// The items and, after them, the companions of theirs: those of the whole
+    /// study of any of the items, and the ROIs of the images among them. An
+    /// image of several frames is one file, which goes with the ROIs of all.
+    public static func completing(_ items: [Item], with companions: [Companion]) -> [Item] {
+        let studies = Set(items.compactMap(\.study)), images = Set(items.compactMap(\.sopInstanceUID))
+        return items + companions.filter { companion in
+            companion.item.study.map(studies.contains) ?? false && (companion.annotates.map(images.contains) ?? true)
+        }.map(\.item)
+    }
+
+    /// The SOP Instance UID in the comment of an SR of ROIs, which names its
+    /// image as "<SOP Instance UID>-<frame>".
+    public static func annotatedImage(ofComment comment: String?) -> String? {
+        guard let comment, let dash = comment.lastIndex(of: "-"), dash > comment.startIndex else { return nil }
+        return String(comment[..<dash])
     }
 
     /// The batches of a send:
@@ -41,8 +85,9 @@ public enum DICOMSendSelection {
     /// - consecutive items of the same patient UID (compared without case,
     ///   diacritics or width) in one batch;
     /// - the app's own series left out unless `sendsAppSeries`;
-    /// - a batch left empty by that dropped; each other one under the name of
-    ///   its last item, with the files of its items that have one.
+    /// - each batch under the name of its last item, with the files of its
+    ///   items that have one; one without any dropped, since a send of no file
+    ///   would count as sent.
     public static func batches(of items: [Item], sendsAppSeries: Bool) -> [DICOMSendRequest.Batch] {
         let sorted = items.enumerated().sorted { left, right in
             switch comparePatientUIDs(left.element.patientUID, right.element.patientUID) {
@@ -62,8 +107,9 @@ public enum DICOMSendSelection {
         var batches: [DICOMSendRequest.Batch] = []
         func close(_ items: [Item]) {
             let kept = sendsAppSeries ? items : items.filter { !$0.isAppSeries }
-            guard let last = kept.last else { return }
-            batches.append(DICOMSendRequest.Batch(patientName: last.patientName, files: kept.compactMap(\.path)))
+            let files = kept.compactMap(\.path)
+            guard let last = kept.last, !files.isEmpty else { return }
+            batches.append(DICOMSendRequest.Batch(patientName: last.patientName, files: files))
         }
 
         var current: [Item] = []
@@ -84,6 +130,13 @@ public enum DICOMSendSelection {
         }
         close(current)
         return batches
+    }
+
+    /// How many of the items a send takes, and how many of those have no file
+    /// and stay behind.
+    public static func filesMissing(in items: [Item], sendsAppSeries: Bool) -> (missing: Int, asked: Int) {
+        let asked = sendsAppSeries ? items : items.filter { !$0.isAppSeries }
+        return (asked.count { $0.path == nil }, asked.count)
     }
 
     /// The paths in order, each once. Two paths are equal when their UTF-16

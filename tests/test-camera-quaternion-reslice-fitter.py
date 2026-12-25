@@ -31,6 +31,16 @@ drives them:
   frame change) freed the cache under the operations still filling it, which
   then wrote into freed memory. It must cancel the pending ones and wait for
   the running ones; AddressSanitizer reports the write otherwise.
+- reslice-slab-off: the cache is a second copy of the volume. It goes with the
+  slab, and the next slab makes it again.
+- reslice-memory: a volume whose copy would take more than a quarter of the
+  memory is resliced from its images, with the same pixels as through the
+  copy, in a stack of either order.
+- reslice-dealloc: a reslicer released while its cache fills cancels what has
+  not started, and waits for what runs only.
+- reslice-edited: a voxel written after the cache was made is read once the
+  cache is dropped, by the reslice from the images and by the next cache.
+- No case logs a line for each slice of the cache.
 - fitter-values: a straight line and a fourth-degree fit, repeated and
   alternated, find the known parameters of y = 2x + 1.
 - fitter-leak: -doFit: called -initialize, which allocated a new simplex and
@@ -42,6 +52,7 @@ drives them:
 revision, the negative control.
 """
 import private_tmpdir  # noqa: F401  - its own TMPDIR for the tools it runs
+import reslice_pixel_harness
 from pathlib import Path
 import os
 import argparse
@@ -228,24 +239,7 @@ int main(int argc, char **argv) { @autoreleasepool {
 
 # DCMPix as OrthogonalReslice reaches it, with the hooks that stage the cache
 # fill against the reslice threads.
-RESLICE_DCMPIX_H = r'''
-#import <Cocoa/Cocoa.h>
-@interface DCMPix:NSObject { float *_pixels; float _cosines[9]; }
-@property long pwidth,pheight;
-@property double pixelSpacingX,pixelSpacingY,pixelRatio,sliceInterval,sliceThickness,sliceLocation,originX,originY,originZ;
-@property BOOL isRGB,displayInverted;
-@property BOOL isSource;
-@property(retain) NSString *frameofReferenceUID,*modalityString;
-@property(setter=setID:) long ID;
-@property long frameNo;
-@property(getter=Tot, setter=setTot:) long Tot;
--(id)initWithData:(float*)data :(short)bits :(long)w :(long)h :(float)sx :(float)sy :(float)x :(float)y :(float)z :(BOOL)rgb;
-@property(readonly) float* fImage;
--(void)orientation:(float*)o; -(void)setOrientation:(float*)o; -(void)setOrigin:(float*)o;
--(void)copySUVfrom:(DCMPix*)p;
--(void)computeSliceLocation;
-@end
-extern void _N2LogExceptionImpl(NSException* e, BOOL logStack, const char* pf);
+RESLICE_DCMPIX_H = reslice_pixel_harness.HEADER + r'''
 
 // 0: the fill runs freely. 1: race -- the fill waits for the gate, and the
 // first detached thread to read the images opens it, waits for the fill to
@@ -256,6 +250,7 @@ void HarnessOpenGate(void);
 int HarnessWaitFill(void);
 int HarnessDirectReads(void);
 void HarnessResetDirectReads(void);
+int HarnessFills(void);
 int HarnessRaceRan(void);
 int HarnessMainTimedOut(void);
 void HarnessAfterDetach(void);
@@ -268,7 +263,7 @@ RESLICE_DCMPIX_M = r'''
 
 static int gMode;
 static dispatch_semaphore_t gGate, gWorkerDone;
-static atomic_int gGateOpened, gDirectReads, gRaceArmed, gRaceRan, gMainHeld, gMainTimedOut;
+static atomic_int gGateOpened, gFills, gDirectReads, gRaceArmed, gRaceRan, gMainHeld, gMainTimedOut;
 static NSOperationQueue *gFillQueue;
 static NSLock *gLock;
 
@@ -278,6 +273,7 @@ void HarnessSetMode(int mode) {
     gMode = mode;
     gGate = dispatch_semaphore_create(0);
     atomic_store(&gGateOpened, 0);
+    atomic_store(&gFills, 0);
     if (mode == 0) HarnessOpenGate();
     gWorkerDone = dispatch_semaphore_create(0);
     atomic_store(&gRaceArmed, mode == 1);
@@ -307,6 +303,7 @@ int HarnessWaitFill(void) {
 
 int HarnessDirectReads(void) { return atomic_load(&gDirectReads); }
 void HarnessResetDirectReads(void) { atomic_store(&gDirectReads, 0); }
+int HarnessFills(void) { return atomic_load(&gFills); }
 int HarnessRaceRan(void) { return atomic_load(&gRaceRan); }
 int HarnessMainTimedOut(void) { return atomic_load(&gMainTimedOut); }
 
@@ -317,24 +314,13 @@ void HarnessAfterDetach(void) {
     }
 }
 
-void _N2LogExceptionImpl(NSException* e, BOOL logStack, const char* pf) { NSLog(@"%@", e); }
-
-@implementation DCMPix
-@synthesize ID, frameNo, Tot;
--(id)initWithData:(float*)data :(short)bits :(long)w :(long)h :(float)sx :(float)sy :(float)x :(float)y :(float)z :(BOOL)rgb {
-    if ((self = [super init])) {
-        self.pwidth = w; self.pheight = h; self.pixelSpacingX = sx; self.pixelSpacingY = sy;
-        self.originX = x; self.originY = y; self.originZ = z; self.isRGB = rgb;
-        _pixels = calloc(w * h, sizeof(float));
-        _cosines[0] = _cosines[4] = _cosines[8] = 1;
-    }
-    return self;
-}
+''' + reslice_pixel_harness.IMPLEMENTATION + r'''
 -(float*)fImage {
     if (self.isSource) {
         NSOperationQueue *q = [NSOperationQueue currentQueue];
         if (q && q != [NSOperationQueue mainQueue]) {
             // A cache fill operation: remember its queue, wait for the gate.
+            atomic_fetch_add(&gFills, 1);
             [gLock lock];
             if (gFillQueue != q) { [gFillQueue release]; gFillQueue = [q retain]; }
             [gLock unlock];
@@ -352,15 +338,6 @@ void _N2LogExceptionImpl(NSException* e, BOOL logStack, const char* pf) { NSLog(
     }
     return _pixels;
 }
--(void)orientation:(float*)o { memcpy(o, _cosines, sizeof(_cosines)); }
--(void)setOrientation:(float*)o {
-    memcpy(_cosines, o, sizeof(_cosines));
-    _cosines[6] = o[1]*o[5]-o[2]*o[4]; _cosines[7] = o[2]*o[3]-o[0]*o[5]; _cosines[8] = o[0]*o[4]-o[1]*o[3];
-}
--(void)setOrigin:(float*)o { self.originX = o[0]; self.originY = o[1]; self.originZ = o[2]; }
--(void)copySUVfrom:(DCMPix*)p {}
--(void)computeSliceLocation { self.sliceLocation = self.originX*_cosines[6]+self.originY*_cosines[7]+self.originZ*_cosines[8]; }
--(void)dealloc { free(_pixels); [_frameofReferenceUID release]; [_modalityString release]; [super dealloc]; }
 @end
 '''
 
@@ -373,7 +350,8 @@ import Dispatch
 
 final class ProcessInfo {
     static let processInfo = ProcessInfo()
-    var processorCount: Int { 2 }
+    var processorCount = 2
+    var physicalMemory: UInt64 { 8 << 30 }
 }
 
 final class DispatchQueue {
@@ -413,11 +391,11 @@ func fail(_ message: String) -> Never {
 // = 1 + x + 10 y + 100 z, so no right value is 0.
 let width = 7, height = 5, slices = 4
 
-func makeVolume() -> NSMutableArray {
+func makeVolume(slices: Int = slices, interval: Double = 1) -> NSMutableArray {
     let list = NSMutableArray()
     for z in 0..<slices {
-        let p: DCMPix = DCMPix(data: nil, 32, width, height, 1, 1, 0, 0, Float(z), false)
-        p.sliceInterval = 1
+        let p: DCMPix = DCMPix(data: nil, 32, width, height, 1, 1, 0, 0, Float(Double(z) * interval), false)
+        p.sliceInterval = interval
         p.computeSliceLocation()
         let pixels: UnsafeMutablePointer<Float> = p.fImage
         for y in 0..<height { for x in 0..<width { pixels[y * width + x] = Float(1 + x + 10 * y + 100 * z) } }
@@ -447,6 +425,11 @@ func wrongRows(_ r: OrthogonalReslice, columns: [Int]) -> String? {
         if !bad.isEmpty { problems.append("image \(k) (column \(column)): " + bad.joined(separator: ", ")) }
     }
     return problems.isEmpty ? nil : problems.joined(separator: "; ")
+}
+
+/// The pixels of every image of the last Y reslice.
+func pixels(_ r: OrthogonalReslice) -> [[Float]] {
+    r.yReslicedDCMPixList.map { Array(UnsafeBufferPointer(start: ($0 as! DCMPix).fImage, count: height * slices)) }
 }
 
 switch CommandLine.arguments[1] {
@@ -502,6 +485,82 @@ case "reslice-free":
     if let wrong = wrongRows(r, columns: [2, 3]) { fail("the reslice from the new cache has wrong rows: \(wrong)") }
     print("releasing the cache while it filled waited for the fill; the cache came back and reads right")
 
+case "reslice-slab-off":
+    let list = makeVolume()
+    let r = OrthogonalReslice(originalDCMPixList: list)
+    let off: [(String, () -> Void)] = [("-setThickSlab: 0", { r.thickSlab = 0 }), ("one column", { r.setXThickSlab(2, yThickSlab: 1) })]
+    for (name, turnOff) in off {
+        HarnessSetMode(0)
+        r.thickSlab = 2
+        r.yReslice(3)
+        if HarnessWaitFill() == 0 { fail("\(name): the slab did not make the cache") }
+        HarnessResetDirectReads()
+        r.yReslice(3)
+        if HarnessDirectReads() != 0 { fail("\(name): the cache is not read") }
+        turnOff()
+        r.yReslice(3)
+        if HarnessDirectReads() == 0 { fail("\(name): the cache is kept without a slab") }
+        if let wrong = wrongRows(r, columns: [3]) { fail("\(name): the reslice without a slab has wrong rows: \(wrong)") }
+    }
+    print("the cache goes with the slab and comes back with the next one")
+
+case "reslice-edited":
+    let list = makeVolume()
+    let r = OrthogonalReslice(originalDCMPixList: list)
+    HarnessSetMode(0)
+    r.thickSlab = 2
+    r.yReslice(3)
+    if HarnessWaitFill() == 0 { fail("the cache was never filled") }
+    // Column 3, row 1 of slice 2: the second row from the top, its second pixel.
+    (list.object(at: 2) as! DCMPix).fImage[width + 3] = -7
+    r.freeYCache()
+    HarnessSetMode(0)
+    r.yReslice(3)
+    if pixels(r)[1][height + 1] != -7 { fail("the reslice after the edit reads \(pixels(r)[1][height + 1])") }
+    if HarnessWaitFill() == 0 { fail("the cache was not filled again") }
+    HarnessResetDirectReads()
+    r.yReslice(3)
+    if HarnessDirectReads() != 0 || pixels(r)[1][height + 1] != -7 { fail("the cache made after the edit gives \(pixels(r)[1][height + 1])") }
+    print("a voxel written after the first slab is read, from the images and from the new cache")
+
+case "reslice-memory":
+    let bytes = UInt64(width * height * slices * 4)
+    for interval in [1.0, -1.0] {
+        let list = makeVolume(interval: interval)
+        let direct = OrthogonalReslice(originalDCMPixList: list), cached = OrthogonalReslice(originalDCMPixList: list)
+        direct.physicalMemory = 4 * bytes - 1
+        cached.physicalMemory = 4 * bytes
+        HarnessSetMode(0)
+        for r in [direct, cached] { r.thickSlab = 3 }
+        for column in 0..<width { direct.yReslice(column) }
+        if HarnessFills() != 0 { fail("interval \(interval): a volume of a quarter of the memory and more is copied") }
+        cached.yReslice(3)
+        if HarnessWaitFill() == 0 { fail("interval \(interval): a volume of a quarter of the memory is not copied") }
+        for column in 0..<width {
+            HarnessResetDirectReads()
+            cached.yReslice(column)
+            if HarnessDirectReads() != 0 { fail("interval \(interval): the copy is not read") }
+            direct.yReslice(column)
+            if pixels(cached) != pixels(direct) { fail("interval \(interval), column \(column): the copy and the images give other pixels") }
+        }
+    }
+    print("a volume too large for a copy is read from its images, with the same pixels")
+
+case "reslice-dealloc":
+    let many = 1000, list = makeVolume(slices: many)
+    HarnessSetMode(2)
+    // The operations held at the gate take the threads of the pool: the reslice runs on this one alone.
+    ProcessInfo.processInfo.processorCount = 1
+    autoreleasepool {
+        let r = OrthogonalReslice(originalDCMPixList: list)
+        r.thickSlab = 2
+        r.yReslice(3)
+        // The operations under way are held at the gate until the release waits for them.
+        Foundation.Thread.detachNewThread { Foundation.Thread.sleep(forTimeInterval: 0.3); HarnessOpenGate() }
+    }
+    if HarnessFills() >= many { fail("the release of the reslicer waited for the whole copy, of \(HarnessFills()) slices") }
+    print("a reslicer released while its cache fills cancels the rest")
+
 case "reslice-last-column":
     // A slab at the last column takes it: the end of the range is past the last column.
     let list = makeVolume()
@@ -544,6 +603,10 @@ CASES = [
     ('reslice-race', 'a thick-slab Y reslice started while the cache fills takes one path on all threads'),
     ('reslice-cache', 'a thick-slab Y reslice reads the full cache'),
     ('reslice-free', 'releasing the Y cache waits for the operations filling it'),
+    ('reslice-slab-off', 'the Y cache goes with the slab'),
+    ('reslice-edited', 'an edited voxel is read once the Y cache is dropped'),
+    ('reslice-memory', 'the Y cache is not made for a volume above a quarter of the memory'),
+    ('reslice-dealloc', 'releasing the reslicer cancels the fill of its cache'),
     ('reslice-last-column', 'a slab at the last column of the image takes that column'),
     ('reslice-axis-counts', 'the X and the Y reformation fuse a count each'),
 ]
@@ -626,7 +689,9 @@ with tempfile.TemporaryDirectory(prefix='horos-geometry-775-') as tmp:
         except subprocess.TimeoutExpired:
             failures.append(f'{claim}: timed out')
             continue
-        if result.returncode == 0:
+        if re.search(r'\] \+$', result.stderr, re.M):
+            failures.append(f'{claim}: a line is logged for each slice of the cache')
+        elif result.returncode == 0:
             lines = result.stdout.strip().splitlines()
             print('ok:', claim, '-', lines[-1] if lines else 'exit 0')
         else:

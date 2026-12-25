@@ -31,3 +31,16 @@ extension NSImage {
         return pixels
     }
 }
+
+extension NSPDFImageRep {
+    /// The size in pixels that `displayedPixels()` gives each of the first
+    /// `count` pages, told by the size of the page without drawing it.
+    func displayedPageSizes(_ count: Int) -> [(width: Int, height: Int)] {
+        defer { currentPage = 0 }
+        return (0..<max(count, 0)).map { page in
+            currentPage = page
+            return (Int((size.width * NSImage.displayedPixelsAPoint).rounded(.up)),
+                    Int((size.height * NSImage.displayedPixelsAPoint).rounded(.up)))
+        }
+    }
+}

@@ -11,6 +11,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import IsiXDatabase
 
 /// A DICOM file whose bytes after the dataset's Pixel Data do not parse - a block of
 /// zeros, or part of another file written past the image - is intact up to the end of
@@ -23,14 +24,12 @@ public final class DICOMTrailingDataRepair: NSObject {
     /// complete - a truncated image is not repaired.
     @objc(intactLengthOfFileAtPath:)
     public static func intactLength(ofFileAt path: String) -> NSNumber? {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
-              let end = intactLength(of: data) else { return nil }
+        guard let end = intactLength(of: DICOMTriageFile(path: path)) else { return nil }
         return NSNumber(value: end)
     }
 
-    static func intactLength(of data: Data) -> Int? {
-        guard let metadata = DICOMTriageMetadata.parse(data),
-              let end = metadata.pixelDataEnd, end < data.count else { return nil }
+    private static func intactLength(of file: DICOMTriageFile) -> Int? {
+        guard let end = file.parsed?.pixelDataEnd, let reader = file.reader, end < reader.count else { return nil }
         return end
     }
 
@@ -39,13 +38,30 @@ public final class DICOMTrailingDataRepair: NSObject {
     /// copy could not be written. `path` itself is only read.
     @objc(writeIntactCopyOfFileAtPath:toPath:)
     public static func writeIntactCopy(ofFileAt path: String, to destination: String) -> Int64 {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
-              let end = intactLength(of: data) else { return -1 }
+        let file = DICOMTriageFile(path: path)
+        guard let end = intactLength(of: file), let reader = file.reader else { return -1 }
+        let temporary = URL(fileURLWithPath: destination).deletingLastPathComponent()
+            .appendingPathComponent(".\(UUID().uuidString).part").path
+        let descriptor = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { return -1 }
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         do {
-            try data.prefix(end).write(to: URL(fileURLWithPath: destination), options: .withoutOverwriting)
+            var offset = 0
+            while offset < end {
+                let bytes = try reader.bytes(at: offset, count: min(end - offset, 1024 * 1024))
+                try output.write(contentsOf: bytes)
+                offset += bytes.count
+            }
+            try output.close()
+            guard reader.sizeUnchanged, VolumeRename.system.withoutReplacing(temporary, destination) == 0 else {
+                try? FileManager.default.removeItem(atPath: temporary)
+                return -1
+            }
         } catch {
+            try? output.close()
+            try? FileManager.default.removeItem(atPath: temporary)
             return -1
         }
-        return Int64(data.count - end)
+        return Int64(reader.count - end)
     }
 }

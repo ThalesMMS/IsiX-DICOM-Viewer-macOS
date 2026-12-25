@@ -107,7 +107,6 @@ extension DCMPix {
         var restore = plan.restore
         var clipMin = NSPoint(x: plan.clipMinX, y: plan.clipMinY)
         var clipMax = NSPoint(x: plan.clipMaxX, y: plan.clipMaxY)
-        let planeWidth = plan.planeWidth, planeHeight = plan.planeHeight
 
         if stack < 0 && restore {
             NSLog("error !!!! stackNo < 0 && restore")
@@ -139,7 +138,7 @@ extension DCMPix {
         }
 
         guard let image = horos_fImage else { return }
-        var polygon: [ROIPixelPoint]?
+        var vertices: [ROIPixelPoint] = []
 
         if let roi = roiMessages(roi) {
             if roi.type == .tPlain {
@@ -148,7 +147,7 @@ extension DCMPix {
                 return
             }
             let points = (spline ? roi.splinePoints() : roi.points) ?? NSMutableArray()
-            var vertices = points.map { ROIPixelPoint(pointMessages($0).point) }
+            vertices = points.map { ROIPixelPoint(pointMessages($0).point) }
             // Need to clip?
             let clip = vertices.contains {
                 Double($0.x) < clipMin.x || Double($0.y) < clipMin.y || Double($0.x) >= clipMax.x || Double($0.y) >= clipMax.y
@@ -156,43 +155,31 @@ extension DCMPix {
             if clip {
                 vertices = ROIPolygonClip.clip(vertices, min: clipMin, max: clipMax)
             }
-            polygon = vertices
         }
 
         let plane = ROIPlane(pixels: image, width: width, height: height, sliceCount: sliceCount, orientation: orientation,
                              stackNo: stack, isRGB: isRGB)
-        let vertices = polygon ?? []
-
-        if outside {
-            // The rows above and below the polygon, at once.
-            var upLeftY = 0, downRightY = planeHeight
-            if let first = vertices.first {
-                upLeftY = first.y
-                downRightY = first.y
-                for vertex in vertices {
-                    upLeftY = min(upLeftY, vertex.y)
-                    downRightY = max(downRightY, vertex.y)
-                }
-            }
-            upLeftY = min(max(upLeftY, 0), planeHeight - 1)
-            downRightY = min(max(downRightY, 0), planeHeight - 1)
-            for y in 0..<max(upLeftY, 0) {
-                plane.paint(row: y, from: 0, count: planeWidth, minimum: minValue, maximum: maxValue, value: newVal, addition: false)
-            }
-            for y in stride(from: downRightY, to: planeHeight, by: 1) {
-                plane.paint(row: y, from: 0, count: planeWidth, minimum: minValue, maximum: maxValue, value: newVal, addition: false)
-            }
+        ROIPolygonFill.fill(vertices, on: plane, minimum: minValue, maximum: maxValue, outside: outside, value: newVal,
+                            addition: addition, restore: restore, restoreImage: DCMPix.restoreImage,
+                            outOfRange: DCMPix.logEdgeOutOfRange)
+        if orientation == 2 {
+            if outside || !vertices.isEmpty { pixelsWereEdited() }
+        } else {
+            // The rows of a cut of the volume are its slices.
+            let rows = vertices.map(\.y)
+            let first = outside ? 0 : max(rows.min() ?? sliceCount, 0)
+            let last = outside ? sliceCount - 1 : min(rows.max() ?? -1, sliceCount - 1)
+            if first <= last { slicesWereEdited(first..<last + 1, from: image) }
         }
+    }
 
-        if polygon != nil && vertices.count > 1 {
-            ROIPolygonFill.fill(vertices, on: plane, minimum: minValue, maximum: maxValue, outside: outside, value: newVal,
-                                addition: addition, restore: restore, restoreImage: DCMPix.restoreImage,
-                                outOfRange: DCMPix.logEdgeOutOfRange)
-        } else if outside {
-            // The image that contains no ROI.
-            for y in 0..<max(planeHeight, 0) {
-                plane.paint(row: y, from: 0, count: planeWidth, minimum: minValue, maximum: maxValue, value: newVal, addition: false)
-            }
+    /// The slices `rows` of the volume that starts at `volume` were written in,
+    /// whichever images of the series hold them.
+    private func slicesWereEdited(_ rows: Range<Int>, from volume: UnsafeMutablePointer<Float>) {
+        let slab = horos_width * horos_height
+        let written = (volume + rows.lowerBound * slab)..<(volume + rows.upperBound * slab)
+        for case let slice as DCMPix in horos_pixArray ?? [] {
+            if let pixels = slice.horos_fImage, written.contains(pixels) { slice.pixelsWereEdited() }
         }
     }
 
@@ -224,6 +211,7 @@ extension DCMPix {
         ROIBrushRaster.fill(texture, inside: (inside[0], inside[1], inside[2], inside[3]), image: image, imageWidth: width, isRGB: isRGB,
                             clipMin: clipMin, clipMax: clipMax, minimum: minValue, maximum: maxValue, value: newVal,
                             addition: addition, outside: outside, restore: original)
+        pixelsWereEdited()
     }
 
     @objc(fillROI::::::::)
@@ -294,11 +282,13 @@ extension DCMPix {
     }
 
     /// The mask of a closed or open polygon or of a pencil ROI (nil for
-    /// another kind), malloc'd, its size and its origin on the image.
+    /// another kind), malloc'd, its size and its origin on the image. It
+    /// covers the contour the viewer draws and measures: the curve of a
+    /// smoothed ROI, not the straight lines between its vertices.
     @objc(getMapFromPolygonROI:size:origin:)
     public static dynamic func mapFromPolygonROI(_ roi: ROI?, size: UnsafeMutablePointer<NSSize>?, origin: UnsafeMutablePointer<NSPoint>?) -> UnsafeMutablePointer<UInt8>! {
         guard let roi = roiMessages(roi), roi.type == .tCPolygon || roi.type == .tOPolygon || roi.type == .tPencil else { return nil }
-        let points = (roi.points ?? NSMutableArray()).map { pointMessages($0).point }
+        let points = ((roi.isSpline ? roi.splinePoints() : roi.points) ?? NSMutableArray()).map { pointMessages($0).point }
         if points.isEmpty {
             NSLog("******** ERROR no == 0 getMapFromPolygonROI")
             return nil

@@ -91,7 +91,7 @@ import AppKit
 final class Viewer: NSObject {}
 
 enum GantryTiltPolicy {
-    static func correctedDegrees(of viewer: Viewer?) -> NSNumber? { viewer == nil ? nil : NSNumber(value: 12.5) }
+    @MainActor static func correctedDegrees(in window: VRController?) -> NSNumber? { window?.viewer2D() == nil ? nil : NSNumber(value: 12.5) }
     static func overlayText(degrees: Float) -> String { "tilt \(degrees)" }
 }
 

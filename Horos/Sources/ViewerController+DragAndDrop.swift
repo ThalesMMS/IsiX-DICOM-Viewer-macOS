@@ -58,11 +58,12 @@ fileprivate func viewerPasteboardTypes(_ names: Any?) -> [NSPasteboard.Pasteboar
 /// The row a database identifier of a drag names (its URI without the
 /// x-coredata scheme), read in the open main database whose store holds it:
 /// `shown`, the browser's, first, else one of `open`. The rows dropped on a
-/// viewer may come from a database the browser does not show: the series list
-/// of a viewer of a shared study beside a browser on a local database, and the
-/// reverse. The URI names its store, and a database whose coordinator has no
+/// viewer or on the Sources list may come from a database the browser does not
+/// show: the series list of a viewer of a shared study beside a browser on a
+/// local database, and the reverse, or a study a search across the local
+/// databases found. The URI names its store, and a database whose coordinator has no
 /// such store finds nothing. Nil when no open database holds the row.
-func viewerDraggedRow(named xid: String, shown: DicomDatabase?, open: [Any]?) -> Any? {
+func draggedDatabaseRow(named xid: String, shown: DicomDatabase?, open: [Any]?) -> Any? {
     let uri = NSManagedObject.uid(forXid: xid)
     if let row = shown?.object(withID: uri) { return row }
     for case let database as DicomDatabase in open ?? [] where database !== shown && database.isMainDatabase() {
@@ -136,7 +137,7 @@ public extension ViewerController {
             let (shown, open) = (sessionGraph.processGraph.browserDatabase, DicomDatabase.allDatabases())
             var items: [Any] = []
             for xid in xids {
-                guard let item = viewerDraggedRow(named: xid, shown: shown, open: open) else {
+                guard let item = draggedDatabaseRow(named: xid, shown: shown, open: open) else {
                     viewerRaiseNilInsertion()
                     continue
                 }
@@ -162,8 +163,9 @@ public extension ViewerController {
                 // A list of file names.
                 let fileArray = paste.propertyList(forType: NSPasteboard.PasteboardType("NSFilenamesPboardType")) as? [Any]
 
-                // Find a 2D viewer containing this specific file.
-                let winList = NSApp.windows
+                // Find a 2D viewer containing this specific file. The files of
+                // another application come from none: they are imported.
+                let winList = sender.draggingSource == nil ? [] : NSApp.windows
                 var found = false
 
                 var i = 0
@@ -236,12 +238,17 @@ public extension ViewerController {
         return true
     }
 
+    /// The 2D viewer a drag starts from: nil for one of another application or
+    /// of another window of this one, which carries no image of a 2D viewer.
+    private func viewerDragged(by drag: NSDraggingInfo) -> ViewerController? {
+        (drag.draggingSource as? NSView)?.window?.windowController as? ViewerController
+    }
+
     @objc(draggingEntered:)
     func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         let sync = sessionGraph.processGraph.viewerSync
         if sync.draggedViewer == nil {
-            sync.draggedViewer = self
-            NSLog("catched")
+            sync.draggedViewer = viewerDragged(by: sender)
         }
 
         // Files that become a series are ViewerFileDropTarget's; else the generic operation, when the source offers it.
@@ -250,7 +257,9 @@ public extension ViewerController {
 
     @objc(draggingExited:)
     func draggingExited(_ sender: NSDraggingInfo?) {
-        NSLog("exited")
+        // What -draggingEntered: recorded, not what a plug-in set for a drag of its own.
+        let sync = sessionGraph.processGraph.viewerSync
+        if let sender, sync.draggedViewer === viewerDragged(by: sender) { sync.draggedViewer = nil }
     }
 
     @objc(draggingUpdated:)
@@ -260,7 +269,7 @@ public extension ViewerController {
 
     @objc(draggingEnded:)
     func draggingEnded(_ sender: NSDraggingInfo) {
-        NSLog("draggingEnded")
+        sessionGraph.processGraph.viewerSync.draggedViewer = nil
     }
 
     @objc(prepareForDragOperation:)

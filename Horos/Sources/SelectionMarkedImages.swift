@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXImaging
 import IsiXPreferences
 
 // The images of the database window's selection that carry ROIs or are key
@@ -110,6 +111,49 @@ import IsiXPreferences
 
     // MARK: - The images
 
+    /// Whether `image` has ROIs, as the index says, or is a key image.
+    private static func hasROIsOrIsKeyImage(_ image: DicomImage, _ reports: inout StudyROIReports) -> Bool {
+        let among = reports.reports(of: image)
+        var marked = false
+        if let exception = HorosObjCException.caught({
+            // The scale of an ROI image holds the number of its ROIs.
+            if let roiImage = image.series?.study?.roiReport(of: image, among: among, readsFile: false),
+               roiImage.scale == nil || roiImage.scale.int32Value > 0 {
+                marked = true
+            } else {
+                marked = image.isKeyImage()?.boolValue == true
+            }
+        }) {
+            BrowserObjC.log(exception, stack: true, "-[BrowserController ROIsAndKeyImages:sameSeries:]")
+        }
+        return marked
+    }
+
+    /// Whether `image` has ROIs, as its report, or the file of a former version, says.
+    private static func hasROIs(_ image: DicomImage, _ reports: inout StudyROIReports) -> Bool {
+        let path = image.series?.study?.roiPath(forImage: image, inArray: reports.reports(of: image) as NSArray?)
+        var hasROIs = false
+        if let exception = HorosObjCException.caught({
+            // An unreadable ROI SR has no data: NSUnarchiver dies on nil, and
+            // no @catch saves the app from that.
+            let data = path != nil ? SRAnnotation.roi(fromDICOM: path) : nil
+            hasROIs = (RestrictedUnarchiver.unarchiveROIs(with: data)?.count ?? 0) > 0
+        }) {
+            BrowserObjC.log(exception, "-[BrowserController ROIImages:sameSeries:]")
+        }
+        return hasROIs
+    }
+
+    /// The images of `selection` that are marked as `isMarked` says, or only the first.
+    private static func images(of selection: [NSObject], firstOnly: Bool = false, where isMarked: @MainActor (DicomImage, inout StudyROIReports) -> Bool) -> [DicomImage] {
+        var reports = StudyROIReports(), images: [DicomImage] = []
+        for case let image as DicomImage in selection where isMarked(image, &reports) {
+            images.append(image)
+            if firstOnly { break }
+        }
+        return images
+    }
+
     /// The images of the selection that have ROIs or are key images, and
     /// whether they are of one series.
     func roisAndKeyImages(_ sender: Any?) -> (images: [DicomImage], sameSeries: Bool) {
@@ -119,32 +163,11 @@ import IsiXPreferences
             return (images, browser.horos_ROIsAndKeyImagesCacheSameSeries)
         }
 
-        var images: [DicomImage] = []
-        if !selection.isEmpty {
-            var study: DicomStudy? = nil
-            var studyROIs: [Any]? = nil
+        return keepROIsAndKeyImages(Self.images(of: selection, where: Self.hasROIsOrIsKeyImage), of: selection)
+    }
 
-            for case let image as DicomImage in selection {
-                if study !== image.series?.study {
-                    study = image.series?.study
-                    studyROIs = (study?.roiSRSeries()?.images as NSSet?)?.allObjects
-                }
-
-                if let exception = HorosObjCException.caught({
-                    // The scale of an ROI image holds the number of its ROIs.
-                    if let roiImage = study?.roiForImage(image, inArray: studyROIs.map { $0 as NSArray }),
-                       roiImage.scale == nil || roiImage.scale.int32Value > 0 {
-                        images.append(image)
-                    } else if image.isKeyImage()?.boolValue == true {
-                        images.append(image)
-                    }
-                }) {
-                    BrowserObjC.log(exception, stack: true, "-[BrowserController ROIsAndKeyImages:sameSeries:]")
-                }
-            }
-            browser.horos_ROIsAndKeyImagesCacheSameSeries = Self.sameSeries(images)
-        }
-
+    private func keepROIsAndKeyImages(_ images: [DicomImage], of selection: [NSObject]) -> (images: [DicomImage], sameSeries: Bool) {
+        if !selection.isEmpty { browser.horos_ROIsAndKeyImagesCacheSameSeries = Self.sameSeries(images) }
         browser.horos_ROIsAndKeyImagesCache = images
         browser.horos_lastROIsAndKeyImagesSelectedFiles = selection
         return (images, browser.horos_ROIsAndKeyImagesCacheSameSeries)
@@ -159,25 +182,11 @@ import IsiXPreferences
             return (images, browser.horos_ROIsImagesCacheSameSeries)
         }
 
-        var images: [DicomImage] = []
-        if !selection.isEmpty {
-            for case let image as DicomImage in selection {
-                let path = image.series?.study?.roiPath(forImage: image)
+        return keepROIImages(Self.images(of: selection, where: Self.hasROIs), of: selection)
+    }
 
-                if let exception = HorosObjCException.caught({
-                    // An unreadable ROI SR has no data: NSUnarchiver dies on nil, and
-                    // no @catch saves the app from that.
-                    let data = path != nil ? SRAnnotation.roi(fromDICOM: path) : nil
-                    if (RestrictedUnarchiver.unarchiveROIs(with: data)?.count ?? 0) > 0 {
-                        images.append(image)
-                    }
-                }) {
-                    BrowserObjC.log(exception, "-[BrowserController ROIImages:sameSeries:]")
-                }
-            }
-            browser.horos_ROIsImagesCacheSameSeries = Self.sameSeries(images)
-        }
-
+    private func keepROIImages(_ images: [DicomImage], of selection: [NSObject]) -> (images: [DicomImage], sameSeries: Bool) {
+        if !selection.isEmpty { browser.horos_ROIsImagesCacheSameSeries = Self.sameSeries(images) }
         browser.horos_ROIsImagesCache = images
         browser.horos_lastROIsImagesSelectedFiles = selection
         return (images, browser.horos_ROIsImagesCacheSameSeries)
@@ -195,6 +204,37 @@ import IsiXPreferences
         browser.horos_KeyImagesCache = images
         browser.horos_lastKeyImagesSelectedFiles = selection
         return images
+    }
+
+    // MARK: - Whether there are any
+
+    // What enables the toolbar button and the menu commands, at each selection
+    // and each opening of the menu: it stops at the first image, and without
+    // any the list, empty, is kept as the command would keep it.
+
+    /// Whether an image of the selection has ROIs or is a key image.
+    func hasROIsOrKeyImages(_ sender: Any?) -> Bool {
+        let selection = selectedImages(for: sender)
+        if let images = browser.horos_ROIsAndKeyImagesCache, browser.horos_lastROIsAndKeyImagesSelectedFiles == selection { return !images.isEmpty }
+        if !Self.images(of: selection, firstOnly: true, where: Self.hasROIsOrIsKeyImage).isEmpty { return true }
+        _ = keepROIsAndKeyImages([], of: selection)
+        return false
+    }
+
+    /// Whether an image of the selection has ROIs: the reports are read up to the first that holds one.
+    func hasROIImages(_ sender: Any?) -> Bool {
+        let selection = selectedImages(for: sender)
+        if let images = browser.horos_ROIsImagesCache, browser.horos_lastROIsImagesSelectedFiles == selection { return !images.isEmpty }
+        if !Self.images(of: selection, firstOnly: true, where: Self.hasROIs).isEmpty { return true }
+        _ = keepROIImages([], of: selection)
+        return false
+    }
+
+    /// Whether an image of the selection is a key image.
+    func hasKeyImages(_ sender: Any?) -> Bool {
+        let selection = selectedImages(for: sender)
+        if let images = browser.horos_KeyImagesCache, browser.horos_lastKeyImagesSelectedFiles == selection { return !images.isEmpty }
+        return selection.contains { ($0 as? DicomImage)?.isKeyImage()?.boolValue == true }
     }
 
     // MARK: - Opening them
@@ -217,14 +257,19 @@ import IsiXPreferences
         let presentations = sameSeries ? [] : images.map(SeriesPresentation.init(of:))
 
         BrowserController.horos_dontShowOpenSubSeries = true
-        let viewer = browser.viewerOpener.openViewer([images], movie: false, viewer: nil, keyImagesOnly: false)
+        var viewer: ViewerController?
+        browser.viewerOpener.asOneCommand {
+            viewer = browser.viewerOpener.openViewer([images], movie: false, viewer: nil, keyImagesOnly: false)
+        }
         BrowserController.horos_dontShowOpenSubSeries = false
 
         if !sameSeries {
             viewer?.imageView()?.copysettingsinseries = false
+            let framing = viewer?.imageView()?.savedFraming ?? SavedFraming(points: .zero, pixels: .zero)
 
             for presentation in presentations {
                 let image = presentation.image
+                let displayStyle = presentation.displayStyle?.int32Value
 
                 // Each setting is copied when the source series has one to
                 // copy, not when the destination image already carries one:
@@ -235,18 +280,21 @@ import IsiXPreferences
                 if let value = presentation.rotationAngle { image.rotationAngle = value }
                 if let value = presentation.yFlipped { image.yFlipped = value }
                 if let value = presentation.xFlipped { image.xFlipped = value }
-                if let value = presentation.xOffset { image.xOffset = value }
-                if let value = presentation.yOffset { image.yOffset = value }
 
-                let displayStyle = presentation.displayStyle?.int32Value ?? 0
-                let seriesScale = image.series?.scale?.floatValue ?? 0
-                let imageViewFrame = viewer?.imageView()?.frame ?? .zero
-                if displayStyle == 3 {
-                    image.scale = NSNumber(value: Float(Double(seriesScale) * sqrt(Double(imageViewFrame.size.height * imageViewFrame.size.width))))
-                } else if displayStyle == 2 {
-                    image.scale = NSNumber(value: Float(Double(seriesScale) * Double(imageViewFrame.size.width)))
-                } else if let value = presentation.scale {
-                    image.scale = value
+                // What the series saved relative to a view, for the one of this
+                // viewer; as it was before the viewer opened, which may have
+                // saved the first image's series again.
+                if let value = presentation.xOffset {
+                    image.xOffset = NSNumber(value: framing.offset(value.floatValue, displayStyle: displayStyle))
+                }
+                if let value = presentation.yOffset {
+                    image.yOffset = NSNumber(value: framing.offset(value.floatValue, displayStyle: displayStyle))
+                }
+                if let value = presentation.scale {
+                    image.scale = NSNumber(value: framing.scale(value.floatValue, displayStyle: displayStyle))
+                } else if [2, 3, SavedFraming.displayStyle].contains(displayStyle ?? 0) {
+                    // Fitted.
+                    image.scale = NSNumber(value: Float(0))
                 }
             }
         }

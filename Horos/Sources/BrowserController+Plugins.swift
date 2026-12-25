@@ -85,13 +85,10 @@ fileprivate func objcStringProperty(_ object: Any?, _ selectorName: String) -> S
     return (object as AnyObject).perform(NSSelectorFromString(selectorName))?.takeUnretainedValue() as? String
 }
 
-public extension BrowserController {
-
-    // MARK: Plugins
-
-    @objc(executeFilterFromString:)
-    func executeFilter(from name: String!) {
-        let filter: Any? = name.flatMap { PluginManager.plugins()?.object(forKey: $0) }
+/// A database command prepares the filter without a viewer before processing.
+@MainActor private enum DatabasePluginCommand {
+    static func execute(in bundle: Bundle?, title name: String?) {
+        let filter = PluginManager.filter(in: bundle, title: name)
         guard let filter else {
             HorosAlertPanel.run(title: NSLocalizedString("Plugins Error", comment: ""),
                                 message: String(format: NSLocalizedString("The plugin %@ is not loaded. Open Plugins Manager and inspect Loading Details.", comment: ""), objcFormatArgument(name)),
@@ -127,10 +124,21 @@ public extension BrowserController {
         // @finally
         PluginManager.endProtectForCrash()
     }
+}
+
+public extension BrowserController {
+
+    // MARK: Plugins
+
+    @objc(executeFilterFromString:)
+    func executeFilter(from name: String!) {
+        DatabasePluginCommand.execute(in: nil, title: name)
+    }
 
     @objc(executeFilterDB:)
     func executeFilterDB(_ sender: Any!) {
-        executeFilter(from: objcStringProperty(sender, "title"))
+        DatabasePluginCommand.execute(in: (sender as? NSMenuItem)?.representedObject as? Bundle,
+                                      title: objcStringProperty(sender, "title"))
     }
 
     @objc(executeFilterFromToolbar:)
@@ -208,7 +216,7 @@ public extension BrowserController {
 
     @available(*, deprecated)
     @objc(documentsDirectory)
-    var documentsDirectory: String! {
+    nonisolated var documentsDirectory: String! {
         return documentsLocation.documentsDirectory
     }
 
@@ -357,14 +365,19 @@ public extension BrowserController {
 
 /// The description of the search of `searchString` in the field of
 /// `searchType`, with the other local databases a federated search asks
-/// besides the one at `databasePath`; nil without a search to describe.
+/// besides the one at `databasePath`, and those it leaves out; nil without a
+/// search to describe.
 private func searchDescription(of searchString: String?, searchType: Int, databasePath: String?) -> String? {
     guard let searchString, let field = StudySearchRules.field(searchType: searchType, searchString: searchString),
           let format = searchDescriptionFormat(field) else { return nil }
     let description = String(format: format, searchString as NSString)
-    let names = FederatedStudySearch(source: .process).includedSourceNames(besides: databasePath)
-    guard !names.isEmpty else { return description }
-    return description.appendingFormat(NSLocalizedString(" / Federated: %@", comment: ""), names.joined(separator: ", ") as NSString)
+    let search = FederatedStudySearch(source: .process)
+    let asked = search.includedSourceNames(besides: databasePath), leftOut = search.leftOutSourceNames(besides: databasePath)
+    return description
+        + (asked.isEmpty ? "" : String(format: NSLocalizedString(" / Federated: %@", comment: ""), asked.joined(separator: ", ")))
+        + (leftOut.isEmpty ? "" : String(format: NSLocalizedString(" / Not searched: %@ (Horos database: choose it in Sources to open it first)",
+                                                                   comment: "Description of a search; the names of the databases it left out"),
+                                         leftOut.joined(separator: ", ")))
 }
 
 /// The description of a search, by the field searched, with %@ for the string.

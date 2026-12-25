@@ -158,6 +158,28 @@ public final class O2DicomPredicateEditor: NSPredicateEditor {
         return (_dpert?.match(for: predicate) ?? 0) != 0
     }
 
+    /// The conditions of an "any of", with the comparisons one row wrote
+    /// joined again: the row on a modality is itself an OR, of four, and the
+    /// one on a blank text one of two, whose parentheses the parser drops
+    /// inside another OR.
+    private func joinedRows(_ parts: [NSPredicate]) -> [NSPredicate] {
+        var joined: [NSPredicate] = []
+        var next = 0
+        while next < parts.count {
+            var condition = parts[next], length = 1
+            for count in [4, 2] where next + count <= parts.count {
+                let row = NSCompoundPredicate(orPredicateWithSubpredicates: foundationArray(Array(parts[next..<next + count])))
+                if dpertMatches(row) {
+                    (condition, length) = (row, count)
+                    break
+                }
+            }
+            joined.append(condition)
+            next += length
+        }
+        return joined
+    }
+
     @objc(regroupedPredicate:)
     func regroupedPredicate(_ predicate: Any?) -> Any? {
         var p = predicate
@@ -170,20 +192,18 @@ public final class O2DicomPredicateEditor: NSPredicateEditor {
             p = NSCompoundPredicate(andPredicateWithSubpredicates: foundationArray([pp]))
         }
 
-        if let cp = p as? NSCompoundPredicate {
+        if let cp = p as? NSCompoundPredicate, cp.compoundPredicateType == .or {
+            p = NSCompoundPredicate(type: .or, subpredicates: foundationArray(joinedRows(cp.subpredicates.compactMap { $0 as? NSPredicate })))
+        } else if let cp = p as? NSCompoundPredicate {
             let d = NSMutableDictionary()
             let a = NSMutableArray()
 
             for sp in cp.subpredicates {
-                if let csp = sp as? NSComparisonPredicate {
-                    let keyPath = O2DicomPredicateEditor.keyPath(of: csp)
-                    var pka = keyPath.flatMap { d.object(forKey: $0) } as? NSMutableArray
+                // A comparison of no key, as the count of a SUBQUERY is, goes
+                // with no other: it stays where it is, and no row shows it.
+                if let csp = sp as? NSComparisonPredicate, let key = O2DicomPredicateEditor.keyPath(of: csp) as? NSCopying {
+                    var pka = d.object(forKey: key) as? NSMutableArray
                     if pka == nil {
-                        guard let key = keyPath as? NSCopying else {
-                            // What -[NSMutableDictionary setObject:forKey:] raised for a nil key.
-                            NSException(name: .invalidArgumentException, reason: "*** -[__NSDictionaryM setObject:forKey:]: key cannot be nil", userInfo: nil).raise()
-                            return nil
-                        }
                         let new = NSMutableArray()
                         d.setObject(new, forKey: key)
                         a.add(key)
@@ -231,12 +251,10 @@ public final class O2DicomPredicateEditor: NSPredicateEditor {
 
             initDicomPredicateEditor() // weird, this is needed: bindings are assigned before initWithFrame: or awakeFromNib...
 
-            // try grouping conditions on the same keys in separate compounds
-            let value = regroupedPredicate(newValue)
-
             _setting = true
             if let e = HorosObjCException.caught({
-                super.objectValue = value
+                // try grouping conditions on the same keys in separate compounds
+                super.objectValue = self.regroupedPredicate(newValue)
             }) {
                 _N2LogExceptionImpl(e, false, "-[O2DicomPredicateEditor setObjectValue:]")
             }

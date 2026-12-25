@@ -83,13 +83,15 @@ def load_commands(path):
         line = line.strip()
         if line.startswith('cmd '):
             command = line.split()[1]
-        elif line.startswith('name ') and command in ('LC_ID_DYLIB',):
-            identifier = line.split()[1]
-        elif line.startswith('name ') and command in ('LC_LOAD_DYLIB', 'LC_LOAD_WEAK_DYLIB',
-                                                        'LC_REEXPORT_DYLIB', 'LC_LOAD_UPWARD_DYLIB'):
-            loaded.append(line.split()[1])
+        elif line.startswith('name '):
+            # Keep spaces in install names, including a re-export of the app.
+            name = line[5:].rsplit(' (offset ', 1)[0]
+            if command == 'LC_ID_DYLIB':
+                identifier = name
+            elif command in ('LC_LOAD_DYLIB', 'LC_LOAD_WEAK_DYLIB', 'LC_REEXPORT_DYLIB', 'LC_LOAD_UPWARD_DYLIB'):
+                loaded.append(name)
         elif line.startswith('path ') and command == 'LC_RPATH':
-            rpaths.append(line.split()[1])
+            rpaths.append(line[5:].rsplit(' (offset ', 1)[0])
     return identifier, sorted(set(loaded)), rpaths
 
 
@@ -187,12 +189,22 @@ for line in declared:
         continue
     name, version, tag, digest, _ = fields[:5]
     safe_name(name)
-    archive = downloads / ('%s--%s.%s.bottle.tar.gz' % (name, version, tag))
-    if not archive.is_file():
-        fail('the verified bottle of %s is not at %s' % (name, archive))
-    with tarfile.open(archive) as bottle:
-        members = {Path(member).name for member in bottle.getnames()
-                   if re.fullmatch(r'[^/]+/[^/]+/lib/[^/]+\.dylib', member)}
+    if name == 'libpng' and tag == 'x86_64':
+        if not re.fullmatch(r'1\.6\.\d+', version):
+            fail('invalid libpng source version')
+        archive = downloads / f'libpng-{version}.tar.xz'
+        if not archive.is_file() or sha256(archive) != digest:
+            fail(f'missing or altered libpng source archive at {archive}')
+        # CMake installs a versioned library and aliases. Only embed the
+        # install name that the app links against.
+        members = {'libpng16.16.dylib'}
+    else:
+        archive = downloads / ('%s--%s.%s.bottle.tar.gz' % (name, version, tag))
+        if not archive.is_file():
+            fail('the verified bottle of %s is not at %s' % (name, archive))
+        with tarfile.open(archive) as bottle:
+            members = {Path(member).name for member in bottle.getnames()
+                       if re.fullmatch(r'[^/]+/[^/]+/lib/[^/]+\.dylib', member)}
     for member in members:
         provider = ' '.join(fields[:4])
         if member in providers and providers[member] != provider:
@@ -386,8 +398,8 @@ def prepare_and_embed(transaction):
             fail('refusing to replace unmanaged notices of %s' % name)
         shutil.copytree(source, prepared_licenses / name)
     (prepared_licenses / 'embedded-libraries.txt').write_text(
-        '# Libraries in Contents/Frameworks, from the bottles pinned in external-inputs.lock:\n'
-        '# bottle version tag sha256-of-bottle files\n' + '\n'.join(record) + '\n')
+        '# Libraries in Contents/Frameworks from external-inputs.lock\n'
+        '# name version tag sha256-of-archive files\n' + '\n'.join(record) + '\n')
     (prepared_licenses / manifest_name).write_text(
         json.dumps(dict(format=1, libraries=identities), sort_keys=True, indent=2) + '\n')
     if tree_identity(licenses) != tree_identity(prepared_licenses):

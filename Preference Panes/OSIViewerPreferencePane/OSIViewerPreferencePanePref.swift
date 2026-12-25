@@ -63,6 +63,8 @@ public class OSIViewerPreferencePanePref: NSPreferencePane {
     @IBOutlet var mouseWindow: NSWindow?
     @IBOutlet var screensWindow: NSWindow?
     @IBOutlet var exportWindow: NSWindow?
+    /// The screens of the database and of the 2D viewers, in the screens window.
+    @IBOutlet var screenRoles: ScreenRolesPaneView?
 
     /// The window this pane shows.
     var paneWindow: NSWindow? { mainWindow }
@@ -127,6 +129,7 @@ public class OSIViewerPreferencePanePref: NSPreferencePane {
         instantiatePaneNib(named: "OSIViewerPreferencePanePref", mirrors: false, topLevelObjects: &_tlos)
 
         if self is OSIViewerROIPreferencePanePref { addROIStatisticsChecks() }
+        if self is OSIViewerScreensPreferencePanePref { screenRoles?.loadContent() }
 
         if PaneMirror.isNeeded() {
             for case let window as NSWindow in _tlos ?? [] {
@@ -140,7 +143,6 @@ public class OSIViewerPreferencePanePref: NSPreferencePane {
         self.mainViewDidLoad()
 
         let controller = NSUserDefaultsController.shared
-        controller.addObserver(self, forKeyPath: "values.ReserveScreenForDB", options: [], context: UserDefaultsObservingContext.pointer)
         controller.addObserver(self, forKeyPath: "values.AUTOTILING", options: [], context: UserDefaultsObservingContext.pointer)
         controller.addObserver(self, forKeyPath: "values.UseFloatingThumbnailsList", options: [], context: UserDefaultsObservingContext.pointer)
         controller.addObserver(self, forKeyPath: "values.PreciseMouseForMeasuring", options: [], context: UserDefaultsObservingContext.pointer)
@@ -244,7 +246,6 @@ public class OSIViewerPreferencePanePref: NSPreferencePane {
         // Removing an observation that was never added raises.
         if observesDefaults {
             let controller = NSUserDefaultsController.shared
-            controller.removeObserver(self, forKeyPath: "values.ReserveScreenForDB")
             controller.removeObserver(self, forKeyPath: "values.AUTOTILING")
             controller.removeObserver(self, forKeyPath: "values.UseFloatingThumbnailsList")
             controller.removeObserver(self, forKeyPath: "values.PreciseMouseForMeasuring")
@@ -257,11 +258,6 @@ public class OSIViewerPreferencePanePref: NSPreferencePane {
     public override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey: Any]?, context: UnsafeMutableRawPointer?) {
         if context != UserDefaultsObservingContext.pointer {
             return super.observeValue(forKeyPath: keyPath, of: object, change: change, context: context)
-        }
-
-        if keyPath == "values.ReserveScreenForDB" {
-            self.willChangeValue(forKey: "screensThumbnail")
-            self.didChangeValue(forKey: "screensThumbnail")
         }
 
         if keyPath == "values.PreciseMouseForMeasuring" || keyPath == "values.PreciseMouseForZoom" {

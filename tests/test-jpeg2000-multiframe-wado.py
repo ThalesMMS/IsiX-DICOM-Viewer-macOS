@@ -32,13 +32,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import python_with
 
 # A python that can both encode and decode JPEG 2000; without one the fixture
-# cannot be made, which is a skip, not a failure.
+# cannot be made, which is a skip, not a failure, once the rest has been checked.
 python = python_with.interpreter('import pydicom, numpy', 'from openjpeg import encode, decode')
-if python is None and not failures:
-    print("skipped: needs a Python with pydicom, numpy and pylibjpeg-openjpeg; for example "
-          "local-validation/fixture-venv/bin/python -m pip install 'pydicom>=3,<4' numpy pylibjpeg "
-          "pylibjpeg-openjpeg", file=sys.stderr)
-    raise SystemExit(2)
 if python is not None:
     with tempfile.TemporaryDirectory(prefix='horos-tomo-') as directory:
         destination = Path(directory) / 'tomo'
@@ -108,8 +103,17 @@ else:
         failures.append('a reply that is not DICOM is still counted as received')
     if not re.search(r'recordFailure\(forURL:[^\n]*statusCode:\s*0', body):
         failures.append('a reply that is not DICOM is not treated as worth asking for again')
-    # And the file must not be left for the importer to find.
-    if 'ingest.discard(draft)' not in body:
+    # And the file must not be left for the importer to find: the refusal leaves
+    # before the draft is finished and published, and the body of the response,
+    # still its owner, deletes it.
+    refusal = re.search(r'guard [^\n]*WADORequestRules\.looksLikeDICOM\(head\) else \{(.*?)\n            \}\n', body, re.S)
+    finished, published = body.find('entry.body.finish()'), body.find('ingest.publish(')
+    if not refusal or 'recordFailure(forURL' not in refusal.group(1) or not refusal.group(1).rstrip().endswith('return'):
+        failures.append('a reply that is not DICOM does not end the download as a failure')
+    elif not refusal.end() < finished < published:
+        failures.append('a reply that is not DICOM is refused only after its file is finished or published')
+    response = (root / 'Modules/IsiXDICOMNetwork/Sources/WADOResponseFile.swift').read_text()
+    if not re.search(r'deinit \{[^}]*\}[^}]*if let draft \{ unlink\(draft\.path\) \}', response):
         failures.append('the file that is not DICOM is left in the incoming folder')
 
 # --- the fixture can produce the case ----------------------------------------
@@ -123,5 +127,10 @@ for failure in failures:
     print('FAIL: %s' % failure)
 if failures:
     sys.exit(1)
+if python is None:
+    print("skipped: needs a Python with pydicom, numpy and pylibjpeg-openjpeg; for example "
+          "local-validation/fixture-venv/bin/python -m pip install 'pydicom>=3,<4' numpy pylibjpeg "
+          "pylibjpeg-openjpeg", file=sys.stderr)
+    raise SystemExit(2)
 print('ok: the JPEG 2000 multiframe fixture is lossless and two copies of it match, and a WADO '
       'reply that is not a DICOM object is not counted as an instance received')

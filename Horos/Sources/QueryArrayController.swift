@@ -64,6 +64,9 @@ public final class QueryArrayController: NSObject {
     private var queriesValue: NSArray?
     private let distantServer: NSDictionary?
     private var queryLock: NSLock?
+    /// The most studies of a query that the list takes, once one of the queries
+    /// made with this controller had more: the list of its answers is cut.
+    private(set) var cutAt: Int?
 
     @objc(initWithCallingAET:distantServer:)
     public init(callingAET myAET: String!, distantServer ds: NSDictionary!) {
@@ -247,6 +250,7 @@ public final class QueryArrayController: NSObject {
         }
         root.setShowErrorMessage(showError)
         root.query(withValues: filterArray as? [Any])
+        cutAt = root.cutAt ?? cutAt
 
         if !Thread.current.isCancelled {
             queriesValue = nil

@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import CoreData
 import IsiXDatabase
 import IsiXPreferences
 
@@ -70,7 +71,7 @@ final class DatabaseAlbumCounter: AlbumStudyCounting, @unchecked Sendable {
     }
 
     func countStudies(progress: @escaping @Sendable ([Int?]) -> Void) async -> [Int?]? {
-        await ActivityThread.run(name: NSLocalizedString("Compute Albums...", comment: "")) {
+        await ActivityThread.run(name: NSLocalizedString("Compute Albums...", comment: ""), keepsAwake: false) {
             self.countNow(progress: progress)
         }
     }
@@ -153,8 +154,17 @@ final class DatabaseAlbumCounter: AlbumStudyCounting, @unchecked Sendable {
     /// goes, so that an exception leaves it where it got to.
     private func countSmartAlbum(_ ialbum: DicomAlbum, in idatabase: DicomDatabase, recomputeDistantStudies: Bool, count: inout Int) {
         let albumFilter = CoreDataAlbumStore.filterPredicate(of: ialbum)
+        if !preferences[NetworkPreferences.searchesSmartAlbumStudiesOnDICOMNodes],
+           let context = idatabase.managedObjectContext, !context.hasChanges {
+            let request = NSFetchRequest<NSFetchRequestResult>(entityName: "Study")
+            request.predicate = albumFilter
+            if let localCount = try? context.count(for: request), localCount != NSNotFound {
+                count = localCount
+                return
+            }
+        }
         let found = idatabase.objects(forEntity: idatabase.studyEntity(), predicate: albumFilter) ?? []
-        let localStudies = found.map { ($0 as? DicomStudy)?.studyInstanceUID }
+        let localStudies = Set(found.compactMap { ($0 as? DicomStudy)?.studyInstanceUID })
         count = 0
 
         if preferences[NetworkPreferences.searchesSmartAlbumStudiesOnDICOMNodes] {
@@ -192,7 +202,7 @@ final class DatabaseAlbumCounter: AlbumStudyCounting, @unchecked Sendable {
             }
         }
 
-        count += localStudies.count
+        count += found.count
     }
 
     /// The studies the nodes find for a smart album, with the filters of its

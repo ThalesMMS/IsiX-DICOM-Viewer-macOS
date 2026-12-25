@@ -18,8 +18,8 @@ ROI.m has it compiled with the command the application's build used for its
 Objective-C files, under AddressSanitizer. Archives are forged as ROI's -encodeWithCoder: writes
 them, with one value changed each, and every case runs in its own process:
 - refused, ASan clean: a texture shorter than width x height, width x height
-  past an int, negative or oversized sides, no texture data, a string as the
-  texture; a string as the points array or among the points, an array as the
+  past an int, negative or oversized sides, a corner too low for 64 bits, no
+  texture data, a string as the texture; a string as the points array or among the points, an array as the
   name, a number as the comments, a string as a number or the frame, strings in
   the z positions, a number as a text line, a string as the layer colour or
   the layer image, an unknown tool;
@@ -215,6 +215,9 @@ let rejections: [(String, Int16, [String: Any])] = [
     ("a texture wider than any image, 70000 x 1", 20, ["width": NSNumber(value: Int32(70000)), "height": NSNumber(value: Int32(1)),
                                                       "texture": Data(count: 70000)]),
     ("a texture corner far outside any image", 20, ["upLeftX": NSNumber(value: Int32.max - 2)]),
+    ("a texture corner at the lowest 64-bit integer", 20, ["upLeftX": NSNumber(value: Int64.min)]),
+    ("a texture corner at -1e30", 20, ["upLeftY": NSNumber(value: -1e30)]),
+    ("a texture corner at minus infinity", 20, ["upLeftX": NSNumber(value: -Double.infinity)]),
     ("no texture data", 20, ["texture": NSNull()]),
     ("a string as the texture", 20, ["texture": "not pixels"]),
     ("a string as the points", 11, ["points": "not points"]),

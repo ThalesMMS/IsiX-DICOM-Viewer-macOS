@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """A diffusion series that stacks its b-values splits into one viewer per b-value.
 
-Compiles BValueSplit.swift (IsiXImaging) with a driver for the b-value
-readers (standard, Siemens, GE, Philips, sequence name) and the grouping, and
-checks the wiring of 2D Viewer > Split Series by b-value.
+Compiles BValueSplit.swift and the ParsedValue.swift it reads numbers with
+(IsiXImaging) with a driver for the b-value readers (standard, Siemens, GE,
+Philips, sequence name) and the grouping, and checks the wiring of
+2D Viewer > Split Series by b-value.
+
+An enhanced file holds every image, with the b-values in the functional groups
+of its frames. DiffusionHeaders.swift (IsiXDICOMDataset), which finds them, is
+compiled over a double of DCMObject that counts the files it opens and leaves
+out what lies after the last group asked for, as the reader does.
 """
 from pathlib import Path
 import subprocess
@@ -11,7 +17,9 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 sources = root / 'Horos/Sources'
-split_source = root / 'Modules/IsiXImaging/Sources/BufferOperations/BValueSplit.swift'
+imaging = root / 'Modules/IsiXImaging/Sources'
+split_sources = [imaging / 'BufferOperations/BValueSplit.swift', imaging / 'ParsedValue.swift']
+headers_source = root / 'Modules/IsiXDICOMDataset/Sources/DiffusionHeaders.swift'
 
 
 def fail(message):
@@ -57,15 +65,73 @@ check(S.groups([0, nil, 800]) == [S.Group(bValue: 0, indices: [0]), S.Group(bVal
                                   S.Group(bValue: nil, indices: [1])], "images without a b-value last")
 check(S.groups([800, 800]).isEmpty, "one b-value is nothing to split")
 check(S.groups([nil, nil]).isEmpty, "no b-value is nothing to split")
+
+// An enhanced file: `perFrame` and `shared` are the b-values in the functional
+// groups, `root` the one of the file itself.
+func item(_ bValue: Double?) -> DCMObject {
+    DCMObject(sequences: ["MRDiffusionSequence": [DCMObject(values: bValue.map { ["0018,9087": NSNumber(value: $0)] } ?? [:])]])
+}
+func enhanced(perFrame: [Double?]? = nil, shared: Double? = nil, root: String? = nil, frames: Int) -> [Double?] {
+    var sequences: [String: [DCMObject]] = [:]
+    // The frames say other things too when the diffusion is not among them.
+    sequences["PerFrameFunctionalGroupsSequence"] = perFrame?.map(item) ?? (0..<frames).map { _ in DCMObject() }
+    if let shared { sequences["SharedFunctionalGroupsSequence"] = [item(shared)] }
+    DCMObject.files["/enhanced"] = DCMObject(values: root.map { ["0018,0024": $0] } ?? [:], sequences: sequences)
+    DCMObject.opened = []
+    let headers = DiffusionHeaders()
+    let read = (0..<frames).map { frame in headers.header(of: "/enhanced", hasFrames: true).flatMap { DiffusionHeaders.bValue(of: $0, frame: frame) } }
+    check(DCMObject.opened == ["/enhanced"], "the enhanced file is opened \(DCMObject.opened.count) times")
+    return read
+}
+check(S.groups(enhanced(perFrame: stacked, frames: 9)) == S.groups(stacked) && S.groups(stacked).count == 3,
+      "an enhanced series is not split by the b-values of its frames, in the series' order")
+check(S.groups(enhanced(perFrame: [500, 0, 500, 0], shared: 800, root: "*ep_b1000t", frames: 4))
+      == [S.Group(bValue: 0, indices: [1, 3]), S.Group(bValue: 500, indices: [0, 2])], "the b-value of a frame comes first")
+check(enhanced(shared: 800, root: "*ep_b1000t", frames: 2) == [800, 800], "the b-value the frames share")
+check(enhanced(root: "*ep_b1000t", frames: 2) == [1000, 1000], "the b-value of the file itself")
+
+// One file per image: each is read up to the Philips group, and opened once.
+DCMObject.opened = []
+let single = DiffusionHeaders()
+for (index, value) in [0.0, 500].enumerated() { DCMObject.files["/\(index)"] = DCMObject(values: ["0018,9087": NSNumber(value: value)]) }
+check((0..<2).map { single.header(of: "/\($0)", hasFrames: false).flatMap { DiffusionHeaders.bValue(of: $0, frame: 0) } } == [0, 500], "files of one image")
+check(DCMObject.opened == ["/0", "/1"] && DCMObject.lastGroups == [0x2001, 0x2001], "how files of one image are opened")
+// One that cannot be read is not tried again for each of its frames.
+DCMObject.opened = []
+check((0..<3).allSatisfy { _ in single.header(of: "/missing", hasFrames: true) == nil } && DCMObject.opened.count == 1, "an unreadable file is opened again")
 print("PASS: b-value readers and groups")
+'''
+
+# The reader stops after `lastGroup`: the functional groups are in 5200.
+dataset = r'''
+import Foundation
+
+public final class DCMObject {
+    static var files: [String: DCMObject] = [:]
+    static var opened: [String] = [] { didSet { if opened.isEmpty { lastGroups = [] } } }
+    static var lastGroups: [UInt16] = []
+    let values: [String: Any], sequences: [String: [DCMObject]]
+    init(values: [String: Any] = [:], sequences: [String: [DCMObject]] = [:]) { (self.values, self.sequences) = (values, sequences) }
+
+    static func object(contentsOfFile path: String?, decodingPixelData: Bool, lastGroup: UInt16) -> DCMObject? {
+        opened.append(path!)
+        lastGroups.append(lastGroup)
+        guard let file = files[path!] else { return nil }
+        return lastGroup < 0x5200 ? DCMObject(values: file.values) : file
+    }
+    func sequenceItems(withName name: String) -> Any? { sequences[name] }
+    func attributeValue(forKey key: String) -> Any? { values[key] }
+}
 '''
 
 with tempfile.TemporaryDirectory(prefix='horos-dwi-split-') as tmp:
     work = Path(tmp)
     (work / 'main.swift').write_text(driver)
-    if subprocess.run(['xcrun', 'swiftc', '-suppress-warnings', str(split_source),
+    (work / 'dataset.swift').write_text(dataset)
+    (work / 'headers.swift').write_text(headers_source.read_text(encoding='utf-8').replace('import IsiXImaging\n', ''))
+    if subprocess.run(['xcrun', 'swiftc', '-suppress-warnings', *map(str, split_sources), str(work / 'dataset.swift'), str(work / 'headers.swift'),
                        str(work / 'main.swift'), '-o', str(work / 'check')]).returncode:
-        fail('BValueSplit.swift does not build with the driver')
+        fail('BValueSplit.swift and DiffusionHeaders.swift do not build with the driver')
     if subprocess.run([str(work / 'check')]).returncode:
         raise SystemExit(1)
 
@@ -75,7 +141,9 @@ for needle, why in (
     ('BValueSplit.groups(', 'groups with the rule of IsiXImaging'),
     ('processGraph.currentBrowser', 'opens the viewers through the graph'),
     ('viewer: index == 0 ? viewer : nil', 'shows the first b-value in this viewer'),
-    ('lastGroup: 0x2001', 'reads the headers up to the Philips group'),
+    ('let headers = DiffusionHeaders()\n        let groups', 'keeps the header of a file for all its images'),
+    ('hasFrames: (image.numberOfFrames?.intValue ?? 1) > 1', 'reads the functional groups of a file with frames'),
+    ('DiffusionHeaders.bValue(of: header, frame: image.frameID?.intValue ?? 0)', 'reads the b-value of the frame shown'),
     ('tileWindows(nil)', 'tiles the viewers'),
     ('window?.subtitle', 'names the b-value of each viewer'),
 ):

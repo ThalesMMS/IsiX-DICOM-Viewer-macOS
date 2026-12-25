@@ -16,8 +16,9 @@ import Testing
 
     typealias Rules = StudyFileImport
 
-    @Test func takesJPEGPNGTIFFAndPDFByTheirExtensionOnly() {
-        for path in ["/a/photo.jpg", "/a/photo.JPEG", "/a/scan.jpe", "/a/shot.png", "/a/scan.tif", "/a/scan.TIFF"] {
+    @Test func takesJPEGPNGTIFFHEICAndPDFByTheirExtensionOnly() {
+        for path in ["/a/photo.jpg", "/a/photo.JPEG", "/a/scan.jpe", "/a/shot.png", "/a/scan.tif", "/a/scan.TIFF",
+                     "/a/IMG_0001.HEIC", "/a/photo.heic", "/a/photo.heif"] {
             #expect(Rules.kind(ofPath: path) == .image, "\(path)")
         }
         #expect(Rules.kind(ofPath: "/a/letter.pdf") == .pdf)
@@ -26,7 +27,7 @@ import Testing
                      "/a/Database.sql", "/a/image.jp2", "/a/image.gif", "/a/archive.zip"] {
             #expect(Rules.kind(ofPath: path) == nil, "\(path)")
         }
-        #expect(Rules.acceptedTypes.map(\.identifier) == ["public.jpeg", "public.png", "public.tiff", "com.adobe.pdf"])
+        #expect(Rules.acceptedTypes.map(\.identifier) == ["public.jpeg", "public.png", "public.tiff", "public.heic", "public.heif", "com.adobe.pdf"])
     }
 
     @Test func sortsTheSelectionAsTheFinderAndKeepsEachFileOnce() {
@@ -41,6 +42,9 @@ import Testing
 
     @Test func convertsOnlyADropOfAcceptedFiles() {
         #expect(Rules.convertsDrop(of: ["/a/photo.jpg", "/a/letter.pdf", "/a/scan.tiff"]))
+        #expect(Rules.convertsDrop(of: (1...5).map { "/a/photo\($0).jpg" } + ["/a/IMG_0001.HEIC"]))
+        #expect(!Rules.convertsDrop(of: ["/a/IMG_0001.HEIC", "/a/IM0001.dcm"]))
+        #expect(!Rules.convertsDrop(of: ["/a/IMG_0001.HEIC", "/a/folder"]))
         #expect(!Rules.convertsDrop(of: []))
         #expect(!Rules.convertsDrop(of: ["/a/photo.jpg", "/a/IM0001.dcm"]))
         #expect(!Rules.convertsDrop(of: ["/a/DATABASE.noindex"]))
@@ -72,7 +76,7 @@ import Testing
                                                   .accessionNumber: "", .studyDate: "20260102"]
         let record: [Rules.StudyField: String] = [.patientName: "DOE JANE", .patientID: "P-1", .studyInstanceUID: "1.2.3.4",
                                                   .accessionNumber: "ACC7", .studyDescription: "CT HEAD"]
-        let values = Rules.StudyValues.merged(source: source, record: record)
+        let values = Rules.StudyValues.merged(source: source, record: record, patientUID: "DOE JANE-P-1-", settings: ImportSettings())
         #expect(values[.patientName] == "DOE^JANE")
         #expect(values[.studyInstanceUID] == "1.2.3.4")
         #expect(values[.accessionNumber] == "ACC7")
@@ -80,8 +84,51 @@ import Testing
         #expect(values[.studyDate] == "20260102")
         #expect(values[.referringPhysicianName] == "")
         #expect(values.identifiesStudy)
-        #expect(Rules.StudyValues.merged(source: [.studyInstanceUID: "1.5"], record: [:])[.studyInstanceUID] == "1.5")
-        #expect(!Rules.StudyValues.merged(source: [.patientName: "A"], record: [.studyInstanceUID: ""]).identifiesStudy)
+        #expect(Rules.StudyValues.merged(source: [.studyInstanceUID: "1.5"], record: [:], patientUID: nil, settings: ImportSettings())[.studyInstanceUID] == "1.5")
+        #expect(!Rules.StudyValues.merged(source: [.patientName: "A"], record: [.studyInstanceUID: ""], patientUID: nil, settings: ImportSettings()).identifiesStudy)
+    }
+
+    /// After a unification in the database alone the files keep the former
+    /// patient, and what is imported into the study is of the present one.
+    @Test func theFilesOfAStudyUnifiedInTheDatabaseGiveNoFormerPatient() {
+        let former: [Rules.StudyField: String] = [.patientName: "SILVA^JOAO C", .patientID: "124", .patientBirthDate: "19500101",
+                                                  .studyInstanceUID: "1.2", .accessionNumber: "ACC7"]
+        func values(name: String = "SILVA^JOAO", id: String = "123", birth: String? = "19800101") -> [String] {
+            let record: [Rules.StudyField: String] = [.patientName: name, .patientID: id, .patientBirthDate: birth ?? "", .studyInstanceUID: "1.2"]
+            let uid = PatientUIDRule.uid(name: name as NSString, patientID: id, birthDate: birth, settings: ImportSettings())
+            let merged = Rules.StudyValues.merged(source: former, record: record, patientUID: uid, settings: ImportSettings())
+            #expect(merged[.accessionNumber] == "ACC7")
+            return [merged[.patientName], merged[.patientID], merged[.patientBirthDate]]
+        }
+        #expect(values() == ["SILVA^JOAO", "123", "19800101"])
+        // The Patient ID alone differs, as it is enough to file a document apart.
+        #expect(values(name: "SILVA JOAO C", birth: "19500101") == ["SILVA JOAO C", "123", "19500101"])
+        #expect(values(name: "SILVA JOAO C", id: "124", birth: nil) == ["SILVA JOAO C", "124", ""])
+        #expect(values(name: "SILVA JOAO C", id: "124", birth: "19500101") == ["SILVA^JOAO C", "124", "19500101"])
+    }
+
+    @Test func reviewedDocumentsRequireTheDisplayedPatientAndStudy() {
+        let record = Rules.StudyValues([.patientName: "Doe Jane", .patientID: "P-1", .patientBirthDate: "19840229",
+                                        .patientSex: "F", .studyInstanceUID: "1.2.3", .accessionNumber: "ACC7",
+                                        .studyDescription: "Hanging Mr Acceptance"])
+        var file = record.values
+        file[.patientName] = "DOE^JANE"
+        file[.studyDescription] = "Hanging MR Acceptance"
+        #expect(Rules.StudyValues(file).agreesWithPreview(record))
+        var lowerID = file
+        lowerID[.patientID] = "p-1"
+        #expect(!Rules.StudyValues(lowerID).agreesWithPreview(record))
+        for field in Rules.StudyField.allCases where field != .studyTime {
+            var other = file
+            other[field] = "OTHER"
+            // Another series of the study may come from another place and another physician.
+            #expect(Rules.StudyValues(other).agreesWithPreview(record) == field.describesAcquisition)
+        }
+        for field in [Rules.StudyField.studyInstanceUID, .patientID] {
+            var missing = file
+            missing.removeValue(forKey: field)
+            #expect(!Rules.StudyValues(missing).agreesWithPreview(record))
+        }
     }
 
     func values(_ attributes: [Rules.Attribute]) -> [UInt32: String] {
@@ -92,7 +139,8 @@ import Testing
                                    .patientSex: "O", .studyInstanceUID: "1.2.826.0.1.3680043.2.1125.1",
                                    .studyID: "42", .studyDate: "20260926", .studyTime: "123456",
                                    .accessionNumber: "ACC-1", .studyDescription: "Chest",
-                                   .referringPhysicianName: "House^Gregory"])
+                                   .referringPhysicianName: "House^Gregory", .institutionName: "Probe Hospital",
+                                   .performingPhysicianName: "Cuddy^Lisa"])
     let series = Rules.Series(uid: "1.2.826.0.1.3680043.2.1125.2", number: 4, description: "Imported images")
     // 2026-11-08 09:08:07 UTC.
     let created = Date(timeIntervalSince1970: 1_794_128_887)
@@ -118,6 +166,7 @@ import Testing
         #expect(v[0x0008_0050] == "ACC-1")
         #expect(v[0x0008_1030] == "Chest")
         #expect(v[0x0008_0090] == "House^Gregory")
+        #expect(v[0x0008_0080] == "Probe Hospital" && v[0x0008_1050] == "Cuddy^Lisa")
         #expect(v[0x0020_000e] == "1.2.826.0.1.3680043.2.1125.2")
         #expect(v[0x0020_0011] == "4")
         #expect(v[0x0008_103e] == "Imported images")
@@ -139,13 +188,14 @@ import Testing
         #expect(v[0x0008_0016] == "1.2.840.10008.5.1.4.1.1.104.1")
         #expect(v[0x0008_0060] == "DOC")
         #expect(v[0x0042_0010] == "Lab results")
-        #expect(v[0x0028_0301] == "NO")
+        #expect(v[0x0028_0301] == "YES", "nothing says that the document does not name the patient")
         #expect(v[0x0020_000d] == "1.2.3")
         #expect(v[0x0010_0020] == "X")
         // The type 2 values the study does not have are written, empty.
-        for field in Rules.StudyField.allCases where field != .studyInstanceUID && field != .patientID {
+        for field in Rules.StudyField.allCases where field != .studyInstanceUID && field != .patientID && !field.describesAcquisition {
             #expect(v[field.tag] == "", "\(field)")
         }
+        #expect(v[0x0008_0080] == nil && v[0x0008_1050] == nil)
         #expect(v[0x0008_0008] == nil && v[0x0018_1012] == nil)
     }
 
@@ -159,6 +209,30 @@ import Testing
         #expect(Rules.imageRefusal(width: 65535, height: 1) == nil)
         #expect(Rules.imageRefusal(width: 65536, height: 1) != nil)
         #expect(Rules.imageRefusal(width: 0, height: 10) != nil)
+    }
+
+    /// Exif: which side of the image shown the first stored row and the
+    /// first stored column are on.
+    @Test func thePixelsAreShownAsTheOrientationSays() {
+        // Stored rows ABC and DEF, two bytes a pixel, two more at the end of a row.
+        let stored = Array("AaBbCc..DdEeFf..".utf8)
+        func shown(_ orientation: Int?) -> [String] {
+            let pixels = Rules.ShownPixels(orientation: orientation, width: 3, height: 2, bytesPerPixel: 2, bytesPerRow: 8)
+            return (0..<pixels.height).map { row in
+                String(decoding: (0..<pixels.width).map { stored[pixels.first + row * pixels.nextRow + $0 * pixels.nextColumn] }, as: UTF8.self)
+            }
+        }
+        #expect(shown(1) == ["ABC", "DEF"])
+        #expect(shown(2) == ["CBA", "FED"], "first row at the top, first column at the right")
+        #expect(shown(3) == ["FED", "CBA"], "bottom, right")
+        #expect(shown(4) == ["DEF", "ABC"], "bottom, left")
+        #expect(shown(5) == ["AD", "BE", "CF"], "left, top")
+        #expect(shown(6) == ["DA", "EB", "FC"], "right, top")
+        #expect(shown(7) == ["FC", "EB", "DA"], "right, bottom")
+        #expect(shown(8) == ["CF", "BE", "AD"], "left, bottom")
+        for none in [nil, 0, 9] {
+            #expect(shown(none) == ["ABC", "DEF"], "no such orientation")
+        }
     }
 
     // MARK: - A new study
@@ -201,6 +275,24 @@ import Testing
         #expect(v[0x0020_000d] == "1.2.826.0.1.3680043.2.1125.9")
         #expect(v[0x0008_0020] == "20261108" && v[0x0008_1030] == "Film scans")
         #expect(v[0x0010_0030] == "" && v[0x0008_0050] == "")
+    }
+
+    /// The database files an exam by its Content Date before its Study Date.
+    @Test func theFilesOfANewStudyAreOfTheDateTypedNotOfTheirConversion() throws {
+        // 2019-05-10 14:30:15 UTC, converted in 2026.
+        let typed = Rules.NewStudy(patientName: "A", patientID: "1", studyDate: Date(timeIntervalSince1970: 1_557_498_615), studyDescription: "")
+        let study = try #require(typed.values(studyInstanceUID: "1.2", timeZone: utc))
+        for kind in [Rules.Kind.image, .pdf] {
+            let attributes = Rules.attributes(of: kind, study: study, series: series, instanceNumber: 1, documentTitle: "",
+                                              created: created, datedAsStudy: true, timeZone: utc)
+            #expect(attributes.count == Set(attributes.map(\.tag)).count, "each tag once")
+            let v = values(attributes)
+            for (date, time) in [(0x0008_0020, 0x0008_0030), (0x0008_0021, 0x0008_0031), (0x0008_0023, 0x0008_0033)] as [(UInt32, UInt32)] {
+                #expect(v[date] == "20190510" && v[time] == "143015", "\(kind) \(String(date, radix: 16))")
+            }
+            #expect(v[0x0008_0012] == "20261108" && v[0x0008_0013] == "090807", "the conversion")
+            #expect(v[0x0018_1012] == (kind == .image ? "20261108" : nil) && v[0x0018_1014] == (kind == .image ? "090807" : nil))
+        }
     }
 
     @Test func aNewStudyDayIsTheOneTypedInTheTimeZone() throws {

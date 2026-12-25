@@ -49,8 +49,11 @@ public enum ImageRendering {
     /// Copies `source` into `destination` with its first pixel at `offset`
     /// (truncated to whole pixels), clipped to the destination. Opaque, the
     /// destination is first filled with `background`; transparent, only the
-    /// source pixels more than 900 above the background are copied.
-    public static func draw(_ source: vImage_Buffer, into destination: vImage_Buffer, offset: CGPoint, background: Float, transparency: Bool) {
+    /// source pixels more than 900 above the background are copied, each by
+    /// `conversion` when there is one: what is background is told by the
+    /// source's own values.
+    public static func draw(_ source: vImage_Buffer, into destination: vImage_Buffer, offset: CGPoint, background: Float, transparency: Bool,
+                            conversion: WindowConversion? = nil) {
         let dstData = destination.data.assumingMemoryBound(to: Float.self)
         let srcData = source.data.assumingMemoryBound(to: Float.self)
         if !transparency {
@@ -87,7 +90,7 @@ public enum ImageRendering {
                 while x < x2 {
                     let s = srcData[(y - top) * srcWidth + (x - left)]
                     if ImagePlaneCoordinates.cInt(s - background) > 900 {
-                        dstData[y * dstWidth + x] = s
+                        dstData[y * dstWidth + x] = conversion?.converted(s) ?? s
                     }
                     x += 1
                 }
@@ -96,17 +99,19 @@ public enum ImageRendering {
         }
     }
 
-    /// Brings `count` values of one window to another: `wl` added, then
-    /// scaled by `ww`.
-    public static func adaptWindow(_ values: UnsafeMutablePointer<Float>, count: Int, levelShift wl: Float, widthScale ww: Float) {
-        var p = values
-        var i = count
-        while i > 0 {
-            i -= 1
-            p.pointee += wl
-            p.pointee *= ww
-            p += 1
+    /// What gives a value seen through one window the value that has its shade
+    /// in another.
+    public struct WindowConversion: Sendable, Equatable {
+        private let sourceLevel: Float, scale: Float, level: Float
+
+        /// From the window `sourceLevel`/`sourceWidth` to `level`/`width`; nil
+        /// when they are the same or one has no width: the values stay.
+        public init?(fromLevel sourceLevel: Float, width sourceWidth: Float, toLevel level: Float, width: Float) {
+            guard sourceWidth != 0, width != 0, sourceLevel != level || sourceWidth != width else { return nil }
+            (self.sourceLevel, scale, self.level) = (sourceLevel, width / sourceWidth, level)
         }
+
+        public func converted(_ value: Float) -> Float { (value - sourceLevel) * scale + level }
     }
 
     /// A shutter rectangle as the rendering uses it: each side rounded to a
@@ -183,6 +188,65 @@ public enum ImageRendering {
                                     xFlipped: Bool, yFlipped: Bool, scaledWidth: UInt, scaledHeight: UInt,
                                     rotation: Float, outputWidth: Int32, outputHeight: Int32,
                                     background: Float, backgroundOffset: Float) -> UnsafeMutableRawPointer? {
+        rotated(source, ownsSource: ownsSource, width: width, height: height, xFlipped: xFlipped, yFlipped: yFlipped,
+                scaledWidth: scaledWidth, scaledHeight: scaledHeight, rotation: rotation, outputWidth: outputWidth,
+                outputHeight: outputHeight, with: .values(background: background, backgroundOffset: backgroundOffset))
+    }
+
+    /// The same of a colour picture, ARGB bytes: opaque black where the turned
+    /// picture does not reach. The source stays the caller's.
+    public static func rotatedPicture(_ source: UnsafeMutableRawPointer, width: Int, height: Int, xFlipped: Bool, yFlipped: Bool,
+                                      scaledWidth: UInt, scaledHeight: UInt, rotation: Float,
+                                      outputWidth: Int32, outputHeight: Int32) -> UnsafeMutableRawPointer? {
+        rotated(source, ownsSource: false, width: width, height: height, xFlipped: xFlipped, yFlipped: yFlipped,
+                scaledWidth: scaledWidth, scaledHeight: scaledHeight, rotation: rotation, outputWidth: outputWidth,
+                outputHeight: outputHeight, with: .colours)
+    }
+
+    /// What moves and resamples the pixels of an image, four bytes each: grey
+    /// values or ARGB bytes.
+    private struct PixelOperations {
+        typealias Step = (UnsafePointer<vImage_Buffer>, UnsafePointer<vImage_Buffer>) -> Void
+        let mirror: Step, flip: Step, scale: Step
+        /// By a vImageRotate90 constant; whether it could.
+        let quarterTurn: (UnsafePointer<vImage_Buffer>, UnsafePointer<vImage_Buffer>, UInt8) -> Bool
+        /// By an angle in radians, a whole number of quarter turns or not.
+        let turn: (UnsafePointer<vImage_Buffer>, UnsafePointer<vImage_Buffer>, Float, Bool) -> Void
+
+        static func values(background: Float, backgroundOffset: Float) -> PixelOperations {
+            PixelOperations(
+                mirror: { vImageHorizontalReflect_PlanarF($0, $1, 0) },
+                flip: { vImageVerticalReflect_PlanarF($0, $1, 0) },
+                scale: { vImageScale_PlanarF($0, $1, nil, vImage_Flags(kvImageHighQualityResampling)) },
+                quarterTurn: { vImageRotate90_PlanarF($0, $1, $2, background, vImage_Flags(kvImageNoFlags)) == kvImageNoError },
+                turn: { source, destination, angle, wholeQuarters in
+                    if wholeQuarters {
+                        vImageRotate_PlanarF(source, destination, nil, angle, background, vImage_Flags(kvImageHighQualityResampling))
+                    } else {
+                        vImageRotate_PlanarF(source, destination, nil, angle, background + backgroundOffset,
+                                             vImage_Flags(kvImageHighQualityResampling + kvImageBackgroundColorFill))
+                    }
+                })
+        }
+
+        static var colours: PixelOperations {
+            let black: [UInt8] = [255, 0, 0, 0]
+            return PixelOperations(
+                mirror: { vImageHorizontalReflect_ARGB8888($0, $1, 0) },
+                flip: { vImageVerticalReflect_ARGB8888($0, $1, 0) },
+                scale: { vImageScale_ARGB8888($0, $1, nil, vImage_Flags(kvImageHighQualityResampling)) },
+                quarterTurn: { vImageRotate90_ARGB8888($0, $1, $2, black, vImage_Flags(kvImageNoFlags)) == kvImageNoError },
+                turn: { source, destination, angle, _ in
+                    vImageRotate_ARGB8888(source, destination, nil, angle, black,
+                                          vImage_Flags(kvImageHighQualityResampling + kvImageBackgroundColorFill))
+                })
+        }
+    }
+
+    private static func rotated(_ source: UnsafeMutableRawPointer?, ownsSource: Bool, width: Int, height: Int,
+                                xFlipped: Bool, yFlipped: Bool, scaledWidth: UInt, scaledHeight: UInt,
+                                rotation: Float, outputWidth: Int32, outputHeight: Int32,
+                                with pixels: PixelOperations) -> UnsafeMutableRawPointer? {
         var rot = rotation * ImagePlaneCoordinates.degreesToRadians
         // The turn after the flips, in degrees, as `rot` is reversed by each.
         var turn = rotation
@@ -196,9 +260,9 @@ public enum ImageRendering {
             dst.data = malloc(Int(dst.height) * dst.rowBytes)
             if dst.data != nil && src.data != nil {
                 if horizontal {
-                    vImageHorizontalReflect_PlanarF(&src, &dst, 0)
+                    pixels.mirror(&src, &dst)
                 } else {
-                    vImageVerticalReflect_PlanarF(&src, &dst, 0)
+                    pixels.flip(&src, &dst)
                 }
             }
             if owned { free(src.data) }
@@ -215,7 +279,13 @@ public enum ImageRendering {
         dst.rowBytes = Int(dst.width) * 4
         dst.data = malloc(Int(dst.height) * dst.rowBytes)
         if dst.data != nil && src.data != nil {
-            vImageScale_PlanarF(&src, &dst, nil, vImage_Flags(kvImageHighQualityResampling))
+            if src.width == dst.width && src.height == dst.height {
+                // Its own size: the pixels as they are. The resampling gives
+                // them back only for some alignments of the buffers.
+                vImageCopyBuffer(&src, &dst, 4, vImage_Flags(kvImageNoFlags))
+            } else {
+                pixels.scale(&src, &dst)
+            }
         }
 
         // Rotation
@@ -229,13 +299,10 @@ public enum ImageRendering {
         dst.data = malloc(Int(dst.height) * dst.rowBytes)
         if dst.data != nil && src.data != nil {
             if let quarter = exactQuarterTurn(turn, from: src, into: dst),
-               vImageRotate90_PlanarF(&src, &dst, quarter, background, vImage_Flags(kvImageNoFlags)) == kvImageNoError {
+               pixels.quarterTurn(&src, &dst, quarter) {
                 // The samples moved as they are.
-            } else if isWholeQuarterTurns(rotation) {
-                vImageRotate_PlanarF(&src, &dst, nil, -rot, background, vImage_Flags(kvImageHighQualityResampling))
             } else {
-                vImageRotate_PlanarF(&src, &dst, nil, -rot, background + backgroundOffset,
-                                     vImage_Flags(kvImageHighQualityResampling + kvImageBackgroundColorFill))
+                pixels.turn(&src, &dst, -rot, isWholeQuarterTurns(rotation))
             }
         }
         free(src.data)

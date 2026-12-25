@@ -10,6 +10,12 @@ progress. They now start through one helper that names the thread, gives it a
 count and a Stop button, and hands it to ThreadsManager, as the Query window
 does.
 
+A request whose filters have no value, a blank accession number included, is
+refused with 400 before any node is asked.
+
+With retrieveOnlyIfNeeded, the study is retrieved when fewer files of it are
+here than the node counts.
+
 The interface is Swift (XMLRPCInterface.swift and its extensions); PACS
 On-Demand's retrieve starts in one place, retrieveOnDemand, which DisplayStudy
 and FindObject both call.
@@ -67,6 +73,20 @@ for function in ('private func findStudies(', 'private func findObjects('):
 for function in ('public func retrieve(_ paramDict', 'public func cMove('):
     if 'retrieve(from: source, filters: filters' not in body(function):
         failures.append(f'{function} no longer goes through retrieve(from:filters:retrieveMode:)')
+
+# retrieveOnlyIfNeeded: the node counts files, which are not the images of the
+# database where a file has several frames, nor what was made here, such as a ROI.
+needed = body('private func isNeeded(')
+if 'local = local + study.localFileCount' not in needed or 'NoFiles()' in needed or 'noFiles()' in needed \
+        or 'local.here(reported: reported) { node.lastRetrieveStands(reported: reported) }' not in needed:
+    failures.append('a study is taken as whole by its frames or its ROIs: isNeeded does not add up the files that came here')
+
+# Both are refused there, before the node is asked, when their filters have no
+# value: a CMove for a blank accession number would bring every study.
+start = body('private func retrieve(from source')
+refused, queried = start.find('RISRequestRules.refusal(ofRetrieveFilters: filters)'), start.find('.query(withValues:')
+if not 0 <= refused < queried or 'try Self.fail(400)' not in start[refused:queried]:
+    failures.append('retrieve(from:filters:retrieveMode:) asks the node without refusing filters that have no value')
 
 helper = body('func startRetrieveThread(')
 if not helper:

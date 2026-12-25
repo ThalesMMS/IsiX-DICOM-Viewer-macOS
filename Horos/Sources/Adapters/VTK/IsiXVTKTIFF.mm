@@ -16,7 +16,9 @@
 #import "IsiXVTKTIFF.h"
 #include "IsiXVTKFluoView.hpp"
 #include "IsiXVTKInternal.hpp"
+#include <algorithm>
 #include <exception>
+#include <memory>
 #include <utility>
 
 @interface IsiXVTKTIFFPages ()
@@ -113,13 +115,15 @@ static NSError *IsiXVTKTIFFWithFile(NSString *path, const char *operation, Body 
     IsiXVTKTIFFPages *pages = [[IsiXVTKTIFFPages alloc] init];
     BOOL read = IsiXVTKTIFFGuard(path, error, "pagesOfFileAtPath", [&]() -> NSError * {
         return IsiXVTKTIFFWithFile(path, "pagesOfFileAtPath", [&](TIFF *tif) -> NSError * {
-            // The fields are read into ints, as the import always read them;
-            // a directory without one keeps the previous directory's.
-            int w = 0, h = 0;
             NSInteger count = 0, width = 0, height = 0;
             do {
+                uint32_t w = 0, h = 0;
+                uint16_t orientation = ORIENTATION_TOPLEFT;
                 TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
                 TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
+                TIFFGetField(tif, TIFFTAG_ORIENTATION, &orientation);
+                if (orientation >= ORIENTATION_LEFTTOP && orientation <= ORIENTATION_LEFTBOT)
+                    std::swap(w, h);
                 if (w > width) width = w;
                 if (h > height) height = h;
                 count++;
@@ -133,12 +137,14 @@ static NSError *IsiXVTKTIFFWithFile(NSString *path, const char *operation, Body 
     return read ? pages : nil;
 }
 
-/// The MM header of the open file's current directory into `head`, whether it has one.
+/// The MM header of the open file's current directory into `head`, whether it
+/// has one. A field too short for the dimensions is none: the file is then a
+/// plain TIFF, and nothing past the end of the field is read.
 static BOOL IsiXVTKReadFluoViewHeader(TIFF *tif, FV_MM_HEAD *head)
 {
-    short size = 0;
+    uint16_t size = 0;
     char *data = 0;
-    if (!TIFFGetField(tif, TIFFTAG_FV_MMHEADER, &size, &data))
+    if (!TIFFGetField(tif, TIFFTAG_FV_MMHEADER, &size, &data) || !data || size < FV_FILE_READ_SIZE)
         return NO;
     if (head)
         FV_Read_MM_HEAD(data, head);
@@ -207,7 +213,8 @@ extern "C" {
 const uint32_t HorosTIFFTagImageWidth = TIFFTAG_IMAGEWIDTH, HorosTIFFTagImageLength = TIFFTAG_IMAGELENGTH,
     HorosTIFFTagBitsPerSample = TIFFTAG_BITSPERSAMPLE, HorosTIFFTagSamplesPerPixel = TIFFTAG_SAMPLESPERPIXEL,
     HorosTIFFTagDataType = TIFFTAG_DATATYPE, HorosTIFFTagPlanarConfig = TIFFTAG_PLANARCONFIG,
-    HorosTIFFTagSampleFormat = TIFFTAG_SAMPLEFORMAT;
+    HorosTIFFTagSampleFormat = TIFFTAG_SAMPLEFORMAT, HorosTIFFTagOrientation = TIFFTAG_ORIENTATION,
+    HorosTIFFTagPhotometric = TIFFTAG_PHOTOMETRIC;
 const uint16_t HorosTIFFPlanarConfigSeparate = PLANARCONFIG_SEPARATE, HorosTIFFSampleFormatIEEEFloat = SAMPLEFORMAT_IEEEFP,
     HorosTIFFSampleFormatSignedInteger = SAMPLEFORMAT_INT,
     HorosTIFFDataTypeSignedShort = TIFF_SSHORT, HorosTIFFDataTypeSignedLong = TIFF_SLONG;
@@ -219,6 +226,45 @@ int HorosTIFFGetUInt16(void *tif, uint32_t tag, uint16_t *value) { return TIFFGe
 int HorosTIFFGetUInt32(void *tif, uint32_t tag, uint32_t *value) { return TIFFGetField((TIFF*) tif, tag, value); }
 long HorosTIFFScanlineSize(void *tif) { return TIFFScanlineSize((TIFF*) tif); }
 int HorosTIFFReadScanline(void *tif, void *buffer, uint32_t row) { return TIFFReadScanline((TIFF*) tif, buffer, row, 0); }
+BOOL HorosTIFFReadPlane(void *handle, uint16_t plane, void *buffer, long bytes)
+{
+    TIFF *tif = static_cast<TIFF *>(handle);
+    auto *out = static_cast<uint8_t *>(buffer);
+    return IsiXVTKTIFFGuard(nil, NULL, "readTIFFPlane", [&]() -> NSError * {
+        auto failed = [] { return IsiXVTKTIFFError(IsiXVTKErrorCodeCannotOpen, @"Incomplete TIFF plane", nil, "readTIFFPlane"); };
+        uint32_t w = 0, h = 0;
+        TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w);
+        TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h);
+        if (!w || !h || bytes <= 0 || bytes % h) return failed();
+        const long rowBytes = bytes / h;
+        if (rowBytes % w || rowBytes != TIFFScanlineSize(tif)) return failed();
+        if (!TIFFIsTiled(tif)) {
+            for (uint32_t y = 0; y < h; ++y)
+                if (TIFFReadScanline(tif, out + y * rowBytes, y, plane) != 1) return failed();
+            return nil;
+        }
+        uint32_t tw = 0, th = 0;
+        TIFFGetField(tif, TIFFTAG_TILEWIDTH, &tw);
+        TIFFGetField(tif, TIFFTAG_TILELENGTH, &th);
+        const long pixelBytes = rowBytes / w, tileBytes = TIFFTileSize(tif);
+        if (!tw || !th || tileBytes <= 0 || tileBytes % th) return failed();
+        const long tileRow = tileBytes / th;
+        if (tileRow % tw || tileRow / tw != pixelBytes) return failed();
+        std::unique_ptr<void, decltype(&_TIFFfree)> tile(_TIFFmalloc(tileBytes), &_TIFFfree);
+        if (!tile) return failed();
+        for (long y = 0; y < h; y += th) {
+            for (long x = 0; x < w; x += tw) {
+                if (TIFFReadTile(tif, tile.get(), static_cast<uint32_t>(x), static_cast<uint32_t>(y), 0, plane)
+                    != tileBytes) return failed();
+                const long rows = std::min<long>(th, h - y), columns = std::min<long>(tw, w - x);
+                for (long i = 0; i < rows; ++i)
+                    memcpy(out + (y + i) * rowBytes + x * pixelBytes,
+                           static_cast<uint8_t *>(tile.get()) + i * tileRow, columns * pixelBytes);
+            }
+        }
+        return nil;
+    });
+}
 int HorosTIFFReadRGBAImage(void *tif, uint32_t width, uint32_t height, uint32_t *raster)
 {
     return TIFFReadRGBAImage((TIFF*) tif, width, height, raster, 0);

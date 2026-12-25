@@ -17,7 +17,8 @@ Checked with the built service, through the tests' client
    different settings (JPEG-LS lossless and JPEG 2000 lossless), while the
    domains of the client and of the service say the other one;
 2. in the source, the application sends what its own defaults say, and the
-   service reads no defaults.
+   service reads no defaults; a burn set to JPEG says so to its own
+   conversion and writes none.
 
     python3 tests/test-decompress-defaults-domain.py [--helper PATH]
 
@@ -49,8 +50,13 @@ failures = []
 
 caller = (root / 'Horos/Sources/DatabaseFileConversion.swift').read_text(encoding='utf-8')
 ingest = (root / 'Horos/Sources/ProcessGraph.swift').read_text(encoding='utf-8')
-if 'DecompressConversion.settings(from: preferences)' not in caller or 'preferences: UserDefaults' not in caller or 'UserDefaults.standard' not in ingest:
+if 'DecompressConversion.settings(from: preferences,' not in caller or 'preferences: UserDefaults' not in caller or 'UserDefaults.standard' not in ingest:
     failures.append('the application no longer sends the settings of its own defaults')
+# The burn asks for JPEG in place of JPEG 2000 as a compression of that conversion:
+# it does not write the lists of the user, which a reception reads meanwhile.
+burner = (root / 'Horos/Sources/BurnerWindowController.swift').read_text(encoding='utf-8')
+if 'DatabasePreferences.compressionSettings' in burner or 'compression: options.jpegInsteadOfJPEG2000 ? .losslessJPEG : .preferences' not in burner:
+    failures.append("a burn changes the user's compression lists")
 for name in ('CodecService.swift', 'main.swift', 'FirstFrameTest.swift'):
     text = (root / 'Decompress' / name).read_text(encoding='utf-8')
     if 'UserDefaults' in text or 'persistentDomain' in text:

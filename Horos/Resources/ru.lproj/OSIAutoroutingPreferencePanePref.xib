@@ -445,7 +445,7 @@
                                     <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" id="309">
                                         <font key="font" metaFont="miniSystem"/>
                                         <string key="title" base64-UTF8="YES">
-0J/Rg9GB0YLQvtC5INGE0LjQu9GM0YLRgCDQvdCw0L/RgNCw0LLQuNGCA+KAqNCS0KHQlSDQuNC30L7QsdGA0LDQttC10L3QuNGPCg
+0J/Rg9GB0YLQvtC5INGE0LjQu9GM0YLRgCDQvdCw0L/RgNCw0LLQuNGC4oCo0JLQodCVINC40LfQvtCx0YDQsNC20LXQvdC40Y8K
 </string>
                                         <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
                                         <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>

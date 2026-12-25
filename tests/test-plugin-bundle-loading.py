@@ -23,8 +23,16 @@ exception escape, as a bundle's initializers can.
   does not) is Load failed, with nothing registered; one whose binary looks
   for a symbol the application lacks is Load failed, and its reason and the
   log line give dyld's reason, which names the symbol.
+- A mandatory deferred import must resolve before registration. A weak
+  import can be absent. A later bundle can call a previous one's exports.
 - Protected mode and a broken signature block a version 1 plugin before the
   host sees it; a duplicate name is blocked with an alert, across formats too.
+  The alert opens at once during the discovery, and otherwise from the main run
+  loop: an installation from the catalog runs in a task of the main actor, and a
+  modal inside it would hold the main queue.
+- A plugin deleted after it loaded and installed again is not a duplicate: it
+  is recorded as Not loaded, with the restart it waits for, and nothing opens
+  it beside the code still in memory. A second copy after that is a duplicate.
 - The host's outcome is recorded: Loaded, or Incompatible with the inspector's
   reason, as for a former plugin renamed to .isixplugin, which is never tried
   by the former loader.
@@ -89,13 +97,15 @@ load = swift_block(source, source.index('@objc(loadPluginAtPath:)'))
 load += '\n' + swift_block(source, source.index('    private class func reportDuplicate(atPath'))
 # Where a bundle that did not load is recorded and kept for the notice at the end of a discovery.
 load += '\n' + swift_block(source, source.index('    class func recordNotLoaded('))
+# What the deletion of a plugin leaves for the loading of the same one.
+load += '\n' + swift_block(source, source.index('    private class func noteDeletion(')).replace('private class', 'class')
 load_v1 = swift_block(v1, v1.index('@objc(loadIsiXPluginAtPath:)'))
 former = '\n'.join(swift_block(source, source.index(anchor)) for anchor in (
-    '@objc(loadPluginBundle:)', '    private class func registerFormerPlugin(',
+    '@objc(loadPluginBundle:)', '    private class func registerFormerPlugin(', '    class func filter(in bundle:',
     '@objc(loadHorosPluginAtPath:)', '@objc(loadOsiriXPluginAtPath:)'))
 signature_method = swift_block(source, source.index('@objc(isPluginBundleSignatureValid:)'))
 helpers = swift_block(source, source.index('fileprivate enum ObjC {'))
-registry = swift_block(source, source.index('fileprivate enum Registry {'))
+registry = '\n'.join(swift_block(source, source.index(anchor)) for anchor in ('fileprivate enum Registry {', 'fileprivate enum PluginSession {'))
 module = sorted((root / 'Modules/IsiXPluginLoading/Sources').glob('*.swift'))
 header = (root / 'Horos/Sources/PluginManager.h').read_bytes().decode('latin1')
 # What PluginManager.h declares to the Swift class, from PluginManager+CAPI.m.
@@ -115,6 +125,7 @@ extern "C" void TestHostRaise(const char *kind)
 
 program = r'''
 import AppKit
+import Synchronization
 
 REGISTRY
 
@@ -124,6 +135,14 @@ var protectedDepth = 0
 var protectedMode = false
 var hostCalls: [String] = []
 var alerts = 0
+/// What waits for the main run loop.
+var fromRunLoop: [@MainActor @Sendable () -> Void] = []
+func onMainRunLoop(_ body: @escaping @MainActor @Sendable () -> Void) { fromRunLoop.append(body) }
+func turnRunLoop() {
+    let waiting = fromRunLoop
+    fromRunLoop = []
+    MainActor.assumeIsolated { waiting.forEach { $0() } }
+}
 var hostRaises: String?
 
 extension NSString {
@@ -204,6 +223,8 @@ for (name, title) in [("QAUniversal.horosplugin", "QAUniversal"), ("QAOsiriX.osi
     check(filter.map { NSStringFromClass(type(of: $0)) } == title, "\(name): +filter is registered under its title")
     check((Registry.pluginsDict?[title] as? Bundle)?.bundlePath == path && Registry.pluginsBundleDictionnary?[path] != nil,
           "\(name): its bundle is kept under its title and path")
+    let owned = PluginManager.filter(in: Registry.pluginsDict?[title] as? Bundle, title: title) as AnyObject?
+    check(owned === filter, "\(name): its menu addresses the same filter by bundle and title")
     _ = filter?.perform(NSSelectorFromString("filterImage:"), with: title)
     check(FileManager.default.fileExists(atPath: markers.appendingPathComponent(title + ".executed")), "\(name): -filterImage: ran")
 }
@@ -235,9 +256,37 @@ PluginManager.loadPlugin(atPath: unbound)
 check(state(unbound) == "Load failed" && reason(unbound).contains("(dyld: symbol not found in flat namespace '_QAAbsentHostSymbol')")
       && !reason(unbound).contains("dlopen(") && Registry.pluginsBundleDictionnary?[unbound] == nil,
       "A former plugin that looks for a symbol the application lacks names it: \(state(unbound) ?? "nil") \(reason(unbound))")
+let deferred = root.appendingPathComponent("QADeferredRequired.horosplugin")
+PluginManager.loadPlugin(atPath: deferred)
+check(state(deferred) == "Load failed" && reason(deferred).contains("_QAAbsentFunction")
+      && !reason(deferred).contains("dlopen(") && protectedDepth == 0,
+      "A missing function used only by a command stops registration: \(state(deferred) ?? "nil") \(reason(deferred))")
+check(Registry.pluginsBundleDictionnary?[deferred] == nil && Registry.plugins?["QADeferredRequired"] == nil
+      && Registry.pluginsDict?["QADeferredRequired"] == nil && NSClassFromString("QADeferredRequired") == nil
+      && !FileManager.default.fileExists(atPath: markers.appendingPathComponent("QADeferredRequired.loaded"))
+      && !FileManager.default.fileExists(atPath: markers.appendingPathComponent("QADeferredRequired.created")),
+      "Neither an initializer nor a command runs for a required import the host lacks")
+let optional = root.appendingPathComponent("QADeferredOptional.horosplugin")
+PluginManager.loadPlugin(atPath: optional)
+let fallback = Registry.plugins?["QADeferredOptional"] as AnyObject?
+_ = fallback?.perform(NSSelectorFromString("filterImage:"), with: "QADeferredOptional")
+check(state(optional) == "Loaded" && FileManager.default.fileExists(atPath: markers.appendingPathComponent("QADeferredOptional.executed")),
+      "An optional import can be absent and the next plugin runs its fallback")
+let provider = root.appendingPathComponent("QADeferredProvider.horosplugin")
+let consumer = root.appendingPathComponent("QADeferredConsumer.horosplugin")
+PluginManager.loadPlugin(atPath: provider)
+PluginManager.loadPlugin(atPath: consumer)
+let dependent = Registry.plugins?["QADeferredConsumer"] as AnyObject?
+_ = dependent?.perform(NSSelectorFromString("filterImage:"), with: "QADeferredConsumer")
+check(state(provider) == "Loaded" && state(consumer) == "Loaded" &&
+      FileManager.default.fileExists(atPath: markers.appendingPathComponent("QADeferredConsumer.executed")),
+      "A plugin can still use the exports of an earlier plugin: \(reason(consumer))")
 let copy = root.appendingPathComponent("Copy/QAUniversal.isixplugin")
 PluginManager.loadPlugin(atPath: copy)
 check(state(copy) == "Blocked" && hostCalls.isEmpty, "A plugin of another format with a loaded plugin's name is blocked")
+check(alerts == 0 && fromRunLoop.count == 1, "The alert of a duplicate opens where the plugin is installed, which may be a task of the main actor")
+turnRunLoop()
+check(alerts == 1, "The duplicate is not said")
 
 // Version 1: protected mode and the signature come first.
 let version1 = root.appendingPathComponent("QAVersion1.isixplugin")
@@ -252,8 +301,35 @@ check(state(broken) == "Blocked" && hostCalls.isEmpty, "A broken signature block
 PluginManager.loadPlugin(atPath: version1)
 check(state(version1) == "Loaded" && hostCalls == ["QAVersion1.isixplugin"] && protectedDepth == 0, "A version 1 plugin reaches the host and is recorded as loaded")
 let duplicate = root.appendingPathComponent("Copy/QAVersion1.isixplugin")
+PluginSession.isDiscovering.withLock { $0 = true }
 PluginManager.loadPlugin(atPath: duplicate)
+PluginSession.isDiscovering.withLock { $0 = false }
 check(state(duplicate) == "Blocked" && alerts == 2 && hostCalls.count == 1, "A second plugin of the same name is blocked with an alert")
+
+// Deleted and installed again: the copy that was not loaded says nothing of the
+// one that was, and the reinstallation waits for the restart, without an alert.
+PluginManager.noteDeletion(ofPluginAt: duplicate, identifier: nil)
+PluginManager.loadPlugin(atPath: duplicate)
+turnRunLoop()
+check(state(duplicate) == "Blocked" && alerts == 3, "The deletion of a copy that did not load lets a second one load")
+PluginManager.noteDeletion(ofPluginAt: version1, identifier: DeletedPlugins.identifier(ofBundleAt: URL(fileURLWithPath: version1)))
+PluginManager.loadPlugin(atPath: version1)
+check(state(version1) == "Not loaded" && reason(version1).contains("Restart") && hostCalls.count == 1,
+      "A plugin deleted and installed again waits for the restart: \(state(version1) ?? "nil") \(reason(version1))")
+check(fromRunLoop.isEmpty && alerts == 3, "A plugin deleted and installed again is said to be a duplicate")
+PluginManager.loadPlugin(atPath: duplicate)
+turnRunLoop()
+check(state(duplicate) == "Blocked" && alerts == 4 && hostCalls.count == 1, "A second copy beside a reinstalled plugin is a duplicate")
+// Disabled first, which moves it to another folder, and deleted there: the same.
+let disabled = root.appendingPathComponent("Disabled/QAVersion1.isixplugin")
+try! FileManager.default.createDirectory(atPath: root.appendingPathComponent("Disabled"), withIntermediateDirectories: false)
+try! FileManager.default.moveItem(atPath: version1, toPath: disabled)
+PluginManager.noteDeletion(ofPluginAt: disabled, identifier: nil)
+try! FileManager.default.moveItem(atPath: disabled, toPath: version1)
+try! FileManager.default.removeItem(atPath: root.appendingPathComponent("Disabled"))
+PluginManager.loadPlugin(atPath: version1)
+check(state(version1) == "Not loaded" && fromRunLoop.isEmpty && alerts == 4 && hostCalls.count == 1,
+      "A plugin disabled, deleted and installed again is said to be a duplicate: \(state(version1) ?? "nil")")
 let renamed = root.appendingPathComponent("QARenamed.isixplugin")
 PluginManager.loadPlugin(atPath: renamed)
 check(state(renamed) == "Incompatible" && reason(renamed).contains("former plugin API"), "A renamed former plugin is refused by what it declares: \(reason(renamed))")
@@ -271,11 +347,11 @@ for (kind, expected) in [("cxx", "std::runtime_error: the host stand-in threw"),
 Registry.pluginsNames = NSMutableDictionary()
 PluginManager.loadPlugin(atPath: version1)
 check(state(version1) == "Loaded", "The loader goes on after a caught exception")
-print("PASS: former plugins loaded as they are, registered and run, refused before they open for protected mode, signature and architecture, a missing class, an exception, a missing framework and a missing symbol recorded; protected mode, signature, duplicates, the host's verdict for version 1 plugins and exceptions that escape the loading")
+print("PASS: former plugins loaded as they are, registered and run, refused before they open for protected mode, signature and architecture, a missing class, an exception, a missing framework and missing symbols recorded, mandatory deferred import rejected, weak fallback and dependent plugin executed; protected mode, signature, duplicates, the host's verdict for version 1 plugins and exceptions that escape the loading")
 '''.replace('REGISTRY', registry).replace('HELPERS', helpers).replace('SIGNATURE_METHOD', signature_method).replace('LOAD_V1', load_v1).replace('FORMER', former).replace('LOAD', load)
 with tempfile.TemporaryDirectory(prefix='horos-bundle-load-') as directory:
     p = Path(directory)
-    subprocess.run(['python3', str(root/'tools/generate-plugin-load-fixtures.py'), str(p/'fixtures')], check=True, capture_output=True)
+    subprocess.run(['python3', str(root/'tools/generate-plugin-load-fixtures.py'), '--deferred', str(p/'fixtures')], check=True)
     subprocess.run(['ditto', str(p/'fixtures/QAVersion1.isixplugin'), str(p/'fixtures/Copy/QAVersion1.isixplugin')], check=True)
     subprocess.run(['ditto', str(p/'fixtures/QAVersion1.isixplugin'), str(p/'fixtures/Copy/QAUniversal.isixplugin')], check=True)
     (p/'markers').mkdir()

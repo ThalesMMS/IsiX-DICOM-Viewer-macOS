@@ -54,7 +54,7 @@ PROOFS = ['Exec', 'XploreReports', 'SSH']
 ALLOWED_LIBRARY = re.compile(r'^(@rpath/IsiXPluginKit\.framework/Versions/A/IsiXPluginKit'
                              r'|/usr/lib/(libSystem\.B|libobjc\.A|libc\+\+\.1|swift/libswift\w+)\.dylib'
                              r'|/System/Library/Frameworks/\w+\.framework/Versions/\w+/\w+)$')
-BASE = ['viewer.read', 'viewer.write', 'roi']
+BASE = ['viewer.read', 'viewer.write', 'viewer.unit', 'roi']
 EXPECTED_CAPABILITIES = {
     'Exec': BASE + ['database.read'],
     'XploreReports': BASE + ['database.read', 'database.write'],

@@ -107,7 +107,8 @@ with tempfile.TemporaryDirectory(prefix='horos-workspace-patient-') as folder:
     if SWIFT:
         (p / 'main.swift').write_text(swift_code)
         workspace = root / 'Modules/IsiXImaging/Sources/ViewerWorkspace'
-        modules = [str(workspace / 'ViewerWindowsState.swift'), str(workspace / 'ViewerWorkspaceEntry.swift')]
+        modules = [str(workspace / 'ViewerWindowsState.swift'), str(workspace / 'ViewerWorkspaceEntry.swift'),
+                   *(str(workspace.parent / f'ViewGeometry/{name}.swift') for name in ('ViewTransform', 'PlaneGeometry'))]
         subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', *modules, str(p / 'main.swift'), '-o', str(p / 'test')], check=True)
     else:
         (p / 'test.m').write_text(code)
@@ -125,7 +126,7 @@ if not SWIFT:
 else:
     # The save is the viewer's ViewerWorkspaceArchiver.
     swift = (root / 'Horos/Sources/ViewerWorkspaceArchiver.swift').read_text()
-    save = swift[swift.index('    func save(asDICOMSR: Bool, name: String?) {'):]
+    save = swift[swift.index('    func save(asDICOMSR: Bool, name: String?, for reason: ViewerWindowsState.SaveReason = .requested) {'):]
     save = save[:save.index('\n    /// Why a viewer could not be described')]
     assert 'statePatients.append(series?.study?.patientUID ?? "")' in save
     studies = save[save.index('        for study in studies {'):]

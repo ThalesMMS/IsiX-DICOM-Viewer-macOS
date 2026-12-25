@@ -38,8 +38,10 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXDatabase
 import IsiXDICOMFile
 import IsiXImaging
+import IsiXPreferences
 
 /// The tags the DICOM reading and the field queries read, (group << 16) | element.
 enum DicomFileTag {
@@ -61,6 +63,7 @@ enum DicomFileTag {
     static let contentTime: UInt32 = 0x0008_0033
     static let accessionNumber: UInt32 = 0x0008_0050
     static let modality: UInt32 = 0x0008_0060
+    static let manufacturer: UInt32 = 0x0008_0070
     static let institutionName: UInt32 = 0x0008_0080
     static let referringPhysicianName: UInt32 = 0x0008_0090
     static let codeMeaning: UInt32 = 0x0008_0104
@@ -69,6 +72,7 @@ enum DicomFileTag {
     static let procedureCodeSequence: UInt32 = 0x0008_1032
     static let seriesDescription: UInt32 = 0x0008_103E
     static let performingPhysicianName: UInt32 = 0x0008_1050
+    static let manufacturerModelName: UInt32 = 0x0008_1090
     static let referencedSOPClassUID: UInt32 = 0x0008_1150
     static let referencedSOPInstanceUID: UInt32 = 0x0008_1155
     static let derivationDescription: UInt32 = 0x0008_2111
@@ -107,6 +111,7 @@ enum DicomFileTag {
     static let columns: UInt32 = 0x0028_0011
     static let pixelSpacing: UInt32 = 0x0028_0030
     static let bitsAllocated: UInt32 = 0x0028_0100
+    static let frameOfInterestDescription: UInt32 = 0x0028_6022
     static let studyComments: UInt32 = 0x0032_4000
     static let performedProcedureStepDescription: UInt32 = 0x0040_0254
     static let encapsulatedDocument: UInt32 = 0x0042_0011
@@ -134,6 +139,62 @@ func dicomFileString(_ value: UnsafePointer<CChar>?, _ encoding: String.Encoding
 /// IsiXDICOMFile module's (DICOMImportRules).
 private let structuredReportReading = NSLock()
 
+/// The number of ROIs in the ROI report at `path`, under the lock above; nil
+/// when it has no archive of them, or one that is refused or cannot be read.
+private func countROIs(ofReportAt path: String?) -> Int? {
+    // An SR without ROI data hands back nil, which the unarchiver does not survive.
+    let roiData = SRAnnotation.roi(fromDICOM: path)
+    // Counted only: these ROIs reach no viewer, so they tell no observer.
+    return ROI.decodingQuietly { RestrictedUnarchiver.unarchiveROIs(with: roiData)?.count }
+}
+
+extension DicomFile {
+    /// Whether the ROI report at `path` can be read and has no ROIs left.
+    static func isEmptiedROIReport(_ path: String) -> Bool {
+        structuredReportReading.withLock {
+            var count: Int?
+            if let exception = HorosObjCException.caught({ count = countROIs(ofReportAt: path) }) {
+                _N2LogExceptionImpl(exception, true, "DicomFile.isEmptiedROIReport(_:)")
+            }
+            return count == 0
+        }
+    }
+}
+
+/// An item of the file, answering what the viewer asks of the detector geometry
+/// of an NM object (NuclearMedicineFrames), and nothing else.
+private final class NuclearMedicineItem: NSObject, DICOMAttributeSource {
+    private static let tags: [String: UInt32] = [
+        "SliceThickness": 0x0018_0050, "SpacingBetweenSlices": 0x0018_0088, "ImagePositionPatient": 0x0020_0032,
+        "ImageOrientationPatient": 0x0020_0037, "0028,0008": DicomFileTag.numberOfFrames, "0054,0020": 0x0054_0020,
+        "0054,0080": 0x0054_0080, "0054,0081": 0x0054_0081,
+    ]
+    private let item: IsiXDCMTKItem
+    /// Every frame asks for the whole vectors.
+    private var values: [String: [String]] = [:]
+
+    init(_ item: IsiXDCMTKItem) { self.item = item }
+
+    func attributeArray(forKey key: String) -> [Any]? {
+        guard let tag = Self.tags[key] else { return nil }
+        if let known = values[key] { return known.isEmpty ? nil : known }
+        let text = dicomFileString(item.stringArray(forTag: tag), .ascii) as String? ?? ""
+        let read = text.isEmpty ? [] : text.components(separatedBy: "\\")
+        values[key] = read
+        return read.isEmpty ? nil : read
+    }
+    func attributeArray(withName name: String) -> [Any]? { attributeArray(forKey: name) }
+    func attributeValue(forKey key: String) -> Any? { attributeArray(forKey: key)?.first }
+    func attributeValue(withName name: String) -> Any? { attributeArray(forKey: name)?.first }
+
+    private lazy var detectors: NSArray? = {
+        let items = NSMutableArray()
+        while let detector = item.item(at: items.count, ofSequence: 0x0054_0022) { items.add(NuclearMedicineItem(detector)) }
+        return items.count > 0 ? items : nil
+    }()
+    func sequenceItems(withName name: String) -> Any? { name == "DetectorInformationSequence" ? detectors : nil }
+}
+
 @objc(DICOMReading) @implementation extension DicomFile {
 
     @objc(getDicomFileDCMTK) func getDCMTK() -> Int16 {
@@ -157,15 +218,11 @@ private let structuredReportReading = NSLock()
         let elements = horos_dicomElements
         let path = horos_filePath
 
-        // Both MPEG-2 syntaxes, Main Level and High Level: the viewer decodes
-        // neither, and only the first was being recognised.
-        let mpeg2: Set<String> = ["1.2.840.10008.1.2.4.100", "1.2.840.10008.1.2.4.101"]
-        if let syntax = dicomFileString(meta.string(forTag: DicomFileTag.transferSyntaxUID), .ascii),
-           mpeg2.contains(syntax as String) {
-            horos_fileType = "DICOMMPEG2"
-        } else {
-            horos_fileType = "DICOM"
+        let syntax = dicomFileString(meta.string(forTag: DicomFileTag.transferSyntaxUID), .ascii)
+        if EncapsulatedPixelRepair.supports(syntax as String?) {
+            elements.setObject(true, forKey: DICOMImportRecovery.jpegKey as NSString)
         }
+        horos_fileType = MediaScanRules.fileType(forTransferSyntax: syntax as String?) as NSString
         elements.setObject(horos_fileType as Any, forKey: "fileType" as NSString)
 
         if let creator = dicomFileString(meta.string(forTag: DicomFileTag.privateInformationCreatorUID), .isoLatin1) {
@@ -202,6 +259,9 @@ private let structuredReportReading = NSLock()
         func ascii(_ tag: UInt32) -> NSString? { dicomFileString(dataset.string(forTag: tag), .ascii) }
         func latin1(_ tag: UInt32) -> NSString? { dicomFileString(dataset.string(forTag: tag), .isoLatin1) }
         func value(_ tag: UInt32) -> UnsafePointer<CChar>? { dataset.string(forTag: tag) }
+        func freeText(_ tag: UInt32) -> NSString? {
+            value(tag).map { DICOMTextDecoding.freeText($0, encodings: encodings) as NSString }
+        }
 
         if autoFillComments() {
             readCommentsAutoFill(dataset: dataset, meta: meta, encodings: encodings)
@@ -238,6 +298,10 @@ private let structuredReportReading = NSLock()
 
         horos_modality = value(DicomFileTag.modality) != nil ? ascii(DicomFileTag.modality) : "OT"
         set(horos_modality, "modality")
+        if DICOMImportRules.isMaskMadeHere(modality: horos_modality as String?, manufacturer: latin1(DicomFileTag.manufacturer) as String?,
+                                           modelName: latin1(DicomFileTag.manufacturerModelName) as String?) {
+            set(true, DICOMImportRules.madeHereKey)
+        }
 
         readStudyDate(dataset: dataset, fileName: fileName)
 
@@ -312,9 +376,9 @@ private let structuredReportReading = NSLock()
         // The slice location, from the position and the orientation the file states.
         var origin = [Double](repeating: 0, count: 3)
         var orientation: [Double] = [1, 0, 0, 0, 1, 0]
-        _ = origin.withUnsafeMutableBufferPointer {
+        let hasPosition = origin.withUnsafeMutableBufferPointer {
             dataset.getFloat64Values($0.baseAddress!, count: 3, forTag: DicomFileTag.imagePositionPatient)
-        }
+        } > 0
         _ = orientation.withUnsafeMutableBufferPointer {
             dataset.getFloat64Values($0.baseAddress!, count: 6, forTag: DicomFileTag.imageOrientationPatient)
         }
@@ -323,10 +387,14 @@ private let structuredReportReading = NSLock()
         set(locationNumber, "sliceLocation")
         sliceLocation = locationNumber.stringValue as NSString
 
+        let readImageID = horos_imageID
         if DICOMImportRules.needsLocationIdentifier(horos_imageID) {
             horos_imageID = DICOMImportRules.imageIdentifier(sliceLocation: location)
         }
-        set(NSNumber(value: Int((horos_imageID as NSString?)?.intValue ?? 0)), "imageID")
+        let frames = value(DicomFileTag.numberOfFrames).map { Int(atoi($0)) } ?? 1
+        let instanceNumber = DICOMImportRules.storedInstanceNumber(read: readImageID, identifier: horos_imageID,
+                                                                   hasPosition: hasPosition, frames: frames)
+        set(NSNumber(value: Int(instanceNumber)), "imageID")
 
         horos_seriesNo = value(DicomFileTag.seriesNumber) != nil ? ascii(DicomFileTag.seriesNumber) : "0"
         if let seriesNo = horos_seriesNo {
@@ -365,16 +433,18 @@ private let structuredReportReading = NSLock()
             // same name, so files that grouped together still do, but a value
             // that UI can hold.
             horos_studyID = DerivedUID.studyUID(forKey: horos_name as String?)
+            // So that a correction of the name can keep it (StudyPatient).
+            set(NSNumber(value: true), "studyIDIsDerived")
             NSLog("---- %@ has no StudyInstanceUID; indexed under %@", fileName, horos_studyID ?? "(null)")
         }
         set(horos_studyID, "studyID")
 
-        horos_studyIDs = value(DicomFileTag.studyID) != nil ? ascii(DicomFileTag.studyID) : "0"
+        horos_studyIDs = freeText(DicomFileTag.studyID) ?? "0"
         set(horos_studyIDs, "studyNumber")
 
         if commentsFromDICOMFiles() {
-            if value(DicomFileTag.studyComments) != nil { set(ascii(DicomFileTag.studyComments), "studyComments") }
-            if value(DicomFileTag.imageComments) != nil { set(ascii(DicomFileTag.imageComments), "seriesComments") }
+            set(freeText(DicomFileTag.studyComments), "studyComments")
+            set(freeText(DicomFileTag.imageComments), "seriesComments")
             if value(DicomFileTag.interpretationStatusID) != nil {
                 set(NSNumber(value: ascii(DicomFileTag.interpretationStatusID)?.intValue ?? 0), "stateText")
             }
@@ -387,6 +457,7 @@ private let structuredReportReading = NSLock()
 
         readPixelDataProblem(of: file, dataset: dataset, rows: rows, columns: columns, sopClassUID: sopClassUID,
                              fileName: fileName)
+        limitFrames(of: file, dataset: dataset, rows: rows, columns: columns, fileName: fileName)
         let framePlanes = readFrames(of: dataset)
 
         // An encapsulated PDF takes its page count and size from the document.
@@ -423,10 +494,12 @@ private let structuredReportReading = NSLock()
             }
         }
 
-        if horos_numberOfFrames <= 1 && noLocalizer()
-            && (contains("LOCALIZER", in: imageTypeArray as? [Any]) || contains("REF", in: imageTypeArray as? [Any])
-                || containsLocalizer(in: horos_serie as String?))
-            && DICOMSOPClass.isImageStorage(sopClassUID) {
+        // Its own description alone: horos_serie can be that of the procedure,
+        // which names the exam.
+        if horos_numberOfFrames <= 1 && noLocalizer() && DICOMSOPClass.isImageStorage(sopClassUID)
+            && DICOMImportRules.isLocalizer(modality: horos_modality as String?, imageType: imageTypeArray as? [String] ?? [],
+                                            seriesDescription: value(DicomFileTag.seriesDescription).flatMap { text($0, encodings) as String? },
+                                            names: PreferencesSource.process.preferences[DatabasePreferences.localizerNames]) {
             serieID = "LOCALIZER"
             horos_serie = "Localizers"
             set(horos_serie, "seriesDescription")
@@ -471,6 +544,11 @@ private let structuredReportReading = NSLock()
                                               timeZone: nil) as NSDate?
             set(horos_date, "studyDate")
         }
+        // Only now are the frames known that the database gets of the file.
+        if commentsFromDICOMFiles() {
+            let keyFrames = DICOMImportRules.keyFrames(in: ascii(DicomFileTag.frameOfInterestDescription) as String?, frames: horos_numberOfFrames)
+            if !keyFrames.isEmpty { set(keyFrames as NSArray, "keyFrames") }
+        }
         set(NSNumber(value: true), "hasDICOM")
 
         return horos_name != nil && horos_studyID != nil && serieID != nil && horos_imageID != nil
@@ -505,6 +583,16 @@ private let structuredReportReading = NSLock()
         if let comments { elements.setObject(comments, forKey: "commentsAutoFill" as NSString) }
     }
 
+    /// The date of an SR of the app that says the time zone it was written in:
+    /// these SRs go between computers, and of two versions the later is the one
+    /// read. Nil for any other file, whose dates are read as local ones.
+    private final func ownReportDate(dataset: IsiXDCMTKItem) -> Date? {
+        func text(_ tag: UInt32) -> String? { dataset.string(forTag: tag).map { String(cString: $0) } }
+        guard let offset = text(DicomFileTag.timezoneOffsetFromUTC) else { return nil }
+        return OwnReportVersion.filedDate(seriesDescription: text(DicomFileTag.seriesDescription), contentDate: text(DicomFileTag.contentDate),
+                                          contentTime: text(DicomFileTag.contentTime), timezoneOffset: offset)
+    }
+
     /// The study's date and time: the acquisition's, else the content's, the
     /// series' or the study's, read as DICOM DA and TM.
     private final func readStudyDate(dataset: IsiXDCMTKItem, fileName: String) {
@@ -529,7 +617,8 @@ private let structuredReportReading = NSLock()
         // second (103015.123456), and some writes only HHMM or HH: the date and
         // the time are read as DICOM DA and TM, not as one fixed pattern.
         if let studyDate {
-            horos_date = DICOMCalendarDate.dicomDate(studyDate as String, time: studyTime as String?) as NSDate?
+            horos_date = ownReportDate(dataset: dataset) as NSDate?
+                ?? DICOMCalendarDate.dicomDate(studyDate as String, time: studyTime as String?) as NSDate?
         } else {
             horos_date = DICOMCalendarDate.date(withYear: 1901, month: 1, day: 1, hour: 0, minute: 0, second: 0,
                                               timeZone: nil) as NSDate?
@@ -572,10 +661,18 @@ private let structuredReportReading = NSLock()
             dataset.getUInt16(&samples, forTag: DicomFileTag.samplesPerPixel, index: 0)
             var length: UInt = 0
             let pixels: DICOMImportRules.PixelData
-            if !dataset.hasElement(forTag: DicomFileTag.pixelData, length: &length) {
-                // Float Pixel Data and Double Float Pixel Data are pixel data, and
-                // an object that carries them carries a picture; an icon is a
-                // preview of the image, not the image (PS 3.3 C.7.6.1.1.6).
+            let integer = dataset.hasElement(forTag: DicomFileTag.pixelData, length: &length)
+            var floatLength: UInt = 0, doubleLength: UInt = 0
+            let single = dataset.hasElement(forTag: DicomFileTag.floatPixelData, length: &floatLength)
+            let double = dataset.hasElement(forTag: DicomFileTag.doubleFloatPixelData, length: &doubleLength)
+            if single || double {
+                if !integer && single != double && file.originalTransferSyntaxIsNative {
+                    pixels = .floating(bits: single ? 32 : 64, length: single ? floatLength : doubleLength)
+                } else {
+                    pixels = .absent(floatPixels: single, doubleFloatPixels: double, icon: nil)
+                }
+            } else if !integer {
+                // A preview icon by itself does not supply the declared image.
                 var icon: (columns: UInt16, rows: UInt16)?
                 if let item = dataset.item(at: 0, ofSequence: DicomFileTag.iconImageSequence) {
                     var iconRows: UInt16 = 0, iconColumns: UInt16 = 0
@@ -583,9 +680,7 @@ private let structuredReportReading = NSLock()
                     item.getUInt16(&iconColumns, forTag: DicomFileTag.columns, index: 0)
                     icon = (iconColumns, iconRows)
                 }
-                pixels = .absent(floatPixels: dataset.hasElement(forTag: DicomFileTag.floatPixelData, length: nil),
-                                 doubleFloatPixels: dataset.hasElement(forTag: DicomFileTag.doubleFloatPixelData, length: nil),
-                                 icon: icon)
+                pixels = .absent(floatPixels: false, doubleFloatPixels: false, icon: icon)
             } else if file.originalTransferSyntaxIsNative {
                 pixels = .native(length: length)
             } else {
@@ -616,8 +711,44 @@ private let structuredReportReading = NSLock()
         }
     }
 
+    /// Takes no more frames than the file can have: the import makes a row of
+    /// each, and the number the file states can be damaged. The person who
+    /// imports the file is told.
+    private final func limitFrames(of file: IsiXDCMTKFile, dataset: IsiXDCMTKItem, rows: UInt16, columns: UInt16, fileName: String) {
+        // A number past 32 bits is read as a negative one.
+        let declared = horos_numberOfFrames < 0 ? Int(Int32.max) : horos_numberOfFrames
+        guard declared > 1 else { return }
+        var allocated: UInt16 = 0, samples: UInt16 = 1
+        dataset.getUInt16(&allocated, forTag: DicomFileTag.bitsAllocated, index: 0)
+        dataset.getUInt16(&samples, forTag: DicomFileTag.samplesPerPixel, index: 0)
+        let photometric = dataset.string(forTag: DicomFileTag.photometricInterpretation).map { String(cString: $0) }
+
+        var length: UInt = 0, fragmentsLength: UInt = 0
+        let fragments = Int(dataset.pixelFragmentCount(length: &fragmentsLength))
+        let hasPixels = [DicomFileTag.pixelData, DicomFileTag.floatPixelData, DicomFileTag.doubleFloatPixelData]
+            .contains { dataset.hasElement(forTag: $0, length: &length) }
+        let pixels: DICOMImportRules.FramePixels
+        if !hasPixels || rows == 0 || columns == 0 {
+            let size = try? FileManager.default.attributesOfItem(atPath: horos_filePath ?? "")[.size] as? NSNumber
+            pixels = .none(fileLength: size?.uintValue ?? 0)
+        } else if fragments > 0 || !file.originalTransferSyntaxIsNative {
+            pixels = .encapsulated(fragments: fragments, length: fragmentsLength, transferSyntax: file.originalTransferSyntax)
+        } else {
+            pixels = .native(length: length)
+        }
+        horos_numberOfFrames = DICOMImportRules.storedFrames(declared: declared, columns: columns, rows: rows, bitsAllocated: allocated,
+                                                             samplesPerPixel: samples, photometricInterpretation: photometric, pixels: pixels)
+        guard horos_numberOfFrames < declared else { return }
+        horos_dicomElements.setObject(String(format: NSLocalizedString("declares %d frames and has the pixels of %d: the others were left out",
+                                                                       comment: "Follows the name of an imported file"),
+                                             Int32(clamping: declared), Int32(clamping: horos_numberOfFrames)),
+                                      forKey: Self.importNoteKey as NSString)
+        NSLog("---- %@ declares %ld frames, and %ld are indexed", fileName, declared, horos_numberOfFrames)
+    }
+
     /// The slice location, the trigger delay and the place in its stack of each
-    /// frame of a multiframe object, from its functional groups. Returns the
+    /// frame of a multiframe object, from its functional groups or, for the
+    /// slice location, the vectors and detectors of an NM object. Returns the
     /// plane of each frame that states its position, which the series of the
     /// file is decided on.
     private final func readFrames(of dataset: IsiXDCMTKItem) -> [DICOMImportRules.FramePlane] {
@@ -715,6 +846,16 @@ private let structuredReportReading = NSLock()
             } while item != nil
         } while frame != nil
 
+        // The frames of an NM reconstruction lie where the viewer places them, by
+        // the slice each one shows: the phases of a gated one share their places,
+        // which the 4D player tells its times by.
+        if sliceLocations.count == 0 {
+            for plane in NuclearMedicineFrames.planes(of: NuclearMedicineItem(dataset)) ?? [] {
+                sliceLocations.add(NSNumber(value: Float(DICOMImportRules.sliceLocation(
+                    origin: [plane.originX, plane.originY, plane.originZ], orientation: plane.orientation))))
+            }
+        }
+
         let frames = horos_numberOfFrames
         if sliceLocations.count > 0 {
             if frames == sliceLocations.count {
@@ -761,11 +902,11 @@ private let structuredReportReading = NSLock()
             if let referenced = SRAnnotation.getImageRefSOPInstanceUID(path) {
                 elements.setObject(referenced, forKey: "referencedSOPInstanceUID" as NSString)
             }
-            // An SR without ROI data hands back nil, which the unarchiver does not survive.
-            let roiData = SRAnnotation.roi(fromDICOM: path)
-            // Counted only: these ROIs reach no viewer, so they tell no observer.
-            let count = ROI.decodingQuietly { RestrictedUnarchiver.unarchiveROIs(with: roiData)?.count ?? 0 }
-            elements.setObject(NSNumber(value: Int32(truncatingIfNeeded: count)), forKey: "numberOfROIs" as NSString)
+            // An archive that is refused or cannot be read has no number: it may
+            // hold ROIs, and 0 says that they were all deleted.
+            if let count = countROIs(ofReportAt: path) {
+                elements.setObject(NSNumber(value: Int32(truncatingIfNeeded: count)), forKey: "numberOfROIs" as NSString)
+            }
         }) {
             _N2LogExceptionImpl(exception, true, "-[DicomFile(DICOMReading) getDicomFileDCMTK]")
         }
@@ -789,7 +930,8 @@ private let structuredReportReading = NSLock()
                 } else {
                     elements.setObject(horos_studyID as Any, forKey: "seriesID" as NSString)
                 }
-                let series = ((serieID ?? "") as NSString).intValue, image = ((horos_imageID ?? "") as NSString).intValue
+                let series = ((serieID ?? "") as NSString).intValue
+                let image = (elements.object(forKey: "imageID") as? NSNumber)?.int32Value ?? 0
                 elements.setObject(NSNumber(value: Int(series &* 1000 &+ image)), forKey: "imageID" as NSString)
             } else { // Split all CR and DR Modality series in a study into one series
                 elements.setObject((serieID ?? "") + (horos_imageID ?? ""), forKey: "seriesID" as NSString)
@@ -830,6 +972,7 @@ private let structuredReportReading = NSLock()
             horos_numberOfFrames = pages
             horos_width = width
             horos_height = height
+            elements.addEntries(from: DocumentPageSizes.elements(rep?.displayedPageSizes(pages) ?? []))
             return
         }
         let problem = "its document could not be rendered, so it is kept but cannot be displayed"

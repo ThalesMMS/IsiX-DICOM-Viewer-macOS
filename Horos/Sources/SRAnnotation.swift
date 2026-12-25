@@ -39,6 +39,7 @@
 
 import Foundation
 import CoreData
+import IsiXDatabase
 import IsiXDICOMFile
 
 /// The structured reports a study keeps: its annotations, its ROIs, its
@@ -103,6 +104,12 @@ import IsiXDICOMFile
     // last archived or handed out, written there and not read.
     final var _rois: NSArray?
 
+    /// What the report read back held, and the concept of its root, which
+    /// names a web address: what is written over it is another version of it
+    /// when one of them is another.
+    final var horos_formerContents: NSData?
+    final var horos_formerConcept: NSString?
+
     // MARK: - Reading a report file
 
     @objc(roiFromDICOM:)
@@ -112,9 +119,16 @@ import IsiXDICOMFile
     }
 
     /// All the ROIs of an image are archived as one array. The report is made
-    /// with what it needs of them before the archive is added.
+    /// with what it needs of them before the archive is added. Answers `path`,
+    /// or nil when the report was not written.
     @objc(archiveROIsAsDICOM:toPath:forImage:)
     class func archiveROIs(asDICOM rois: [Any]!, toPath path: String!, forImage image: Any!) -> String! {
+        // A report that a merge of the database alone brought still says it is of the study that is gone,
+        // which indexing it would bring back.
+        guard path == nil || StudyMergeContents.archiveFile(path, ofStudyWithUID: (image as? DicomImage)?.series?.study?.studyInstanceUID) != nil else {
+            NSLog("***** ROI SR not written: the file could not be given the UID of its study")
+            return nil
+        }
         // The image is only kept by the initializer and read by key when the
         // report is written; it is set apart so that any object serves.
         let sr = SRAnnotation(rois: rois, path: path, forImage: nil)
@@ -124,8 +138,7 @@ import IsiXDICOMFile
         if let seriesInstanceUID = roiSRSeries?.value(forKey: "seriesDICOMUID") as? String {
             sr?.setSeriesInstanceUID(seriesInstanceUID)
         }
-        _ = sr?.writeToFile(atPath: path)
-        return nil
+        return sr?.writeToFile(atPath: path) == true ? path : nil
     }
 
     @objc(getImageRefSOPInstanceUID:)
@@ -194,7 +207,10 @@ import IsiXDICOMFile
         horos_seriesNumber = "5006"
         reuseOrCreateDocument(path)
         horos_document.addRootContainer(withCode: "1", scheme: "99HUG", meaning: "Windows State")
-        horos_document.addText(withCode: "CODE_01", scheme: offisCodingScheme, meaning: "Description", value: nil)
+        // The layout itself stays in the encapsulated document. A TEXT item
+        // requires a nonempty value, independent of the saved layout's name.
+        horos_document.addText(withCode: "CODE_01", scheme: offisCodingScheme, meaning: "Description",
+                               value: "Saved viewer layout")
         horos_image = im
         horos_dataEncapsulated = dict as NSData?
     }
@@ -258,14 +274,19 @@ import IsiXDICOMFile
         horos_image = im
     }
 
-    /// The report already at `path` keeps its UIDs with its tree emptied; a
+    /// The report already at `path` keeps its series with its tree emptied; a
     /// missing or unreadable one is replaced by a new Basic Text document.
     final func reuseOrCreateDocument(_ path: String?) {
         horos_newSR = false
         var read = true
         if let path, FileManager.default.fileExists(atPath: path) {
-            read = horos_document.readFile(atPath: path, loaded: nil, encapsulatedDocument: nil)
-            if read { horos_document.clearTree() }
+            var contents: NSData?
+            read = horos_document.readFile(atPath: path, loaded: nil, encapsulatedDocument: &contents)
+            if read {
+                horos_formerContents = contents
+                horos_formerConcept = horos_document.currentConceptMeaning as NSString?
+                horos_document.clearTree()
+            }
         }
         if !(path.map { FileManager.default.fileExists(atPath: $0) } ?? false) || !read {
             horos_newSR = true
@@ -323,8 +344,20 @@ import IsiXDICOMFile
         let document = horos_document
         let image = horos_image
         let study = image?.value(forKeyPath: "series.study") as? NSObject
+        func ofStudy(_ key: String) -> String? { study?.value(forKey: key) as? String }
 
-        // The UIDs of a report read back are kept.
+        // A report read back keeps its series, and its instance UID while it says the same. With
+        // another content it is another instance, as DICOM asks: a node that has the version
+        // sent before keeps that one, and answers that all is well, when it is sent the same UID.
+        if !horos_newSR, OwnReportKind(seriesDescription: horos_description)?.renewsInstance == true,
+           !OwnReportLineage.isSame(horos_dataEncapsulated as Data?, asStored: horos_formerContents as Data?) || document.currentConceptMeaning as NSString? != horos_formerConcept {
+            do {
+                try document.reviseInstance()
+            } catch {
+                NSLog("***** DICOM SR not written: no new instance of it could be made: %@", (error as NSError).userInfo[IsiXDCMTKConditionTextKey] as? String ?? error.localizedDescription)
+                return false
+            }
+        }
         if horos_newSR {
             // Without the study's own UID the report would be filed as a study of its own.
             let studyUID = study?.value(forKey: "studyInstanceUID") as? NSString
@@ -344,6 +377,15 @@ import IsiXDICOMFile
         let frameID = image?.value(forKey: "frameID")
         document.setValue(NSNumber(value: intValue(frameID)).stringValue, of: .instanceNumber)
 
+        /// Sets a text. DCMTK checks the identifiers that are plain ASCII, as it always has; it
+        /// would refuse other characters, as it does in the names.
+        func set(_ value: [UInt8], of field: IsiXDCMTKReportField) {
+            let identifiers: [IsiXDCMTKReportField] = [.patientID, .studyID, .accessionNumber]
+            let isChecked = identifiers.contains(field) && value.allSatisfy { $0 < 0x80 && $0 != 0x1B }
+            let text = value.map { CChar(bitPattern: $0) } + [0]
+            _ = isChecked ? document.setValue(text, of: field) : document.setUncheckedValue(text, of: field)
+        }
+
         // The original patient's name, from the file of the image referred
         // to. That file can be unreadable at this moment - being rewritten,
         // for one - and the report then took no patient and no series
@@ -356,69 +398,98 @@ import IsiXDICOMFile
            let file = try? IsiXDCMTKFile.file(atPath: completePath) {
             namedFromFile = true
             let dataset = file.dataset
-            var encodingArray: [String]?
-            if let characterSet = dataset.string(forTag: 0x0008_0005) {
-                document.setValue(characterSet, of: .specificCharacterSet)
-                encodingArray = NSString(cString: characterSet, encoding: String.Encoding.isoLatin1.rawValue)?
-                    .components(separatedBy: "\\")
-            }
-            let encoding = NSString.encoding(forDICOMCharacterSet: (encodingArray ?? ["ISO_IR 100"])[0])
-            if let name = dataset.string(forTag: 0x0010_0010) { document.setValue(name, of: .patientName) }
+            let characterSet = dataset.string(forTag: 0x0008_0005)
+                .flatMap { NSString(cString: $0, encoding: String.Encoding.isoLatin1.rawValue) } as String?
             birthDateInFile = dataset.string(forTag: 0x0010_0030).map { String(cString: $0) }
-            if let referring = dataset.string(forTag: 0x0008_0090) {
-                document.setValue(referring, of: .referringPhysicianName)
+            /// The bytes of the file: the report has them as they are, so that it is of the same patient.
+            func copied(forTag tag: UInt32) -> DICOMCharacterSet.DocumentText? {
+                dataset.string(forTag: tag).map { .ofFile([UInt8](Data(bytes: $0, count: strlen($0)))) }
             }
-            if let studyDescription = dataset.string(forTag: 0x0008_1030) {
-                document.setValue(studyDescription, of: .studyDescription)
+            func own(_ text: String?) -> DICOMCharacterSet.DocumentText? { text.flatMap { $0.isEmpty ? nil : .ofStudy($0) } }
+            /// What the study has, in the bytes of the file when `read` makes the same of them.
+            func filed(_ text: String?, tag: UInt32, read: ([UInt8]) -> String?) -> DICOMCharacterSet.DocumentText? {
+                if let text, case .ofFile(let bytes)? = copied(forTag: tag), read(bytes) == text { return .ofFile(bytes) }
+                return text.map { .ofStudy($0) }
             }
-            if let description = horos_description as NSString?, description.length > 0 {
-                var bytes = [UInt8](description.data(using: encoding, allowLossyConversion: true) ?? Data())
-                bytes.append(0)
-                bytes.withUnsafeBufferPointer { buffer in
-                    buffer.baseAddress!.withMemoryRebound(to: CChar.self, capacity: buffer.count) {
-                        document.setValue($0, of: .seriesDescription)
-                    }
-                }
+            func decoded(_ bytes: [UInt8]) -> String? { DICOMCharacterSet.decoded(bytes, declaring: characterSet) }
+            // The patient, as the file has it: the name with its components. After a
+            // unification or a merge of the index alone the file is of the patient the
+            // study was of, and the report would be filed apart from the study.
+            var patientName = copied(forTag: 0x0010_0010)
+            let nameInFile: String? = if case .ofFile(let bytes)? = patientName { decoded(bytes) } else { nil }
+            let patientUID = ofStudy("patientUID"), birthDate = PatientUIDRule.documentBirthDate(inFile: birthDateInFile, studyUID: patientUID) { nil }
+            let storedName = (study as? NSManagedObject).map(FiledStudy.init)?.patientName ?? ofStudy("name")
+            if let patient = PatientUIDRule.documentPatient(inFile: .init(name: nameInFile, patientID: ofStudy("patientID"), birthDate: birthDate),
+                                                            ofStudy: .init(name: storedName, patientID: ofStudy("patientID"), birthDate: nil),
+                                                            studyUID: patientUID, settings: DicomFile.currentImportSettings()) {
+                patientName = .ofStudy(patient.name ?? "")
+                birthDateInFile = nil
             }
+            // An image that a merge of the index alone brought says in its file what
+            // the study it came from was: the report would rename the one it is in.
+            let isOfStudy = StudyMerge.isFile(ofStudy: dataset.string(forTag: 0x0020_000D).map { String(cString: $0) },
+                                              inStudy: ofStudy("studyInstanceUID"))
+            let fields: [(IsiXDCMTKReportField, DICOMCharacterSet.DocumentText?)] = [
+                (.patientName, patientName),
+                (.referringPhysicianName, isOfStudy ? copied(forTag: 0x0008_0090) : own(ofStudy("referringPhysician"))),
+                (.studyDescription, isOfStudy ? copied(forTag: 0x0008_1030) : own(ofStudy("studyName"))),
+                (.seriesDescription, own(horos_description)),
+                (.patientID, filed(ofStudy("patientID") ?? "", tag: 0x0010_0020, read: decoded)),
+                // The import reads the Study ID as ASCII, whatever the file declares.
+                (.studyID, filed(ofStudy("id"), tag: 0x0020_0010) {
+                    NSString(cString: $0.map { CChar(bitPattern: $0) } + [0], encoding: String.Encoding.ascii.rawValue) as String?
+                }),
+                (.accessionNumber, filed(ofStudy("accessionNumber"), tag: 0x0008_0050, read: decoded)),
+            ]
+            let texts = DICOMCharacterSet.document(with: fields.map(\.1), ofFileDeclaring: characterSet)
+            // Before the texts: the values set after it are checked against it.
+            if let declared = texts.characterSet { document.setUncheckedValue((declared as NSString).utf8String, of: .specificCharacterSet) }
+            for case let (field, value?) in zip(fields.map(\.0), texts.values) { set(value, of: field) }
             withExtendedLifetime(file) {}
         }
         if !namedFromFile {
             document.setValue("ISO_IR 192", of: .specificCharacterSet) // UTF-8
-            if let name = study?.value(forKey: "name") as? NSString { document.setValue(name.utf8String, of: .patientName) }
-            if let referring = study?.value(forKey: "referringPhysician") as? NSString {
-                document.setValue(referring.utf8String, of: .referringPhysicianName)
+            if let name = study?.value(forKey: "name") as? NSString { document.setUncheckedValue(name.utf8String, of: .patientName) }
+            if let referring = ofStudy("referringPhysician") as NSString? {
+                document.setUncheckedValue(referring.utf8String, of: .referringPhysicianName)
             }
             if let description = horos_description { document.setValue(description, of: .seriesDescription) }
-            if let studyName = study?.value(forKey: "studyName") as? NSString {
-                document.setValue(studyName.utf8String, of: .studyDescription)
+            if let studyName = ofStudy("studyName") as NSString? {
+                document.setUncheckedValue(studyName.utf8String, of: .studyDescription)
+            }
+            for (field, key) in [(IsiXDCMTKReportField.patientID, "patientID"), (.studyID, "id"), (.accessionNumber, "accessionNumber")] {
+                if let text = ofStudy(key) { set(Array(text.utf8), of: field) }
             }
         }
 
-        // The day of birth the study is filed under: the one the file
-        // states, else the one the study's patient identifier keeps. The
+        // The day of birth the study is filed under: the one the file states,
+        // when it is of the study's patient, else the one the study's patient
+        // identifier keeps, or none, also over that of an earlier version. The
         // study's own date is an instant, midnight where the computer was
         // at the import; read further west it is the day before, and the
         // report, with another patient than its study, was filed as a study
         // of its own.
-        let birthDate = PatientUIDRule.documentBirthDate(inFile: birthDateInFile, studyUID: study?.value(forKey: "patientUID") as? String) { nil }
-        if let birthDate { document.setValue((birthDate as NSString).utf8String, of: .patientBirthDate) }
+        let birthDate = PatientUIDRule.documentBirthDate(inFile: birthDateInFile, studyUID: study?.value(forKey: "patientUID") as? String) { nil } ?? ""
+        document.setValue((birthDate as NSString).utf8String, of: .patientBirthDate)
         if let sex = study?.value(forKey: "patientSex") as? NSString { document.setValue(sex.utf8String, of: .patientSex) }
-        if let patientID = study?.value(forKey: "patientID") as? NSString {
-            document.setValue(patientID.utf8String, of: .patientID)
-        }
-        if let studyID = study?.value(forKey: "id") as? NSString { document.setValue(studyID.utf8String, of: .studyID) }
-        if let accession = study?.value(forKey: "accessionNumber") as? NSString {
-            document.setValue(accession.utf8String, of: .accessionNumber)
-        }
         document.setValue("IsiX DICOM Viewer", of: .manufacturer)
         if let seriesNumber = horos_seriesNumber { document.setValue(seriesNumber, of: .seriesNumber) }
 
+        // Of two versions neither of which takes the place of the other, as those
+        // two computers made of one, this tells the later. The content date of a
+        // report is that of its document, not of the version.
+        let now = Date()
+        document.setVersionDate(DICOMDateTimeText.date(now), time: DICOMDateTimeText.time(now, fraction: true),
+                                timezoneOffset: OwnReportVersion.timezoneOffset(at: now))
         if let contentDate = horos_contentDate as Date? {
-            document.setValue(DICOMDateTimeText.date(contentDate), of: .contentDate)
-            document.setValue(DICOMDateTimeText.time(contentDate, fraction: false), of: .contentTime)
+            // In the time zone the header states, that of now: a report's document
+            // of before the clocks changed was modified in another one.
+            let zone = TimeZone(secondsFromGMT: NSTimeZone.default.secondsFromGMT(for: now)) ?? NSTimeZone.default
+            document.setValue(DICOMDateTimeText.date(contentDate, timeZone: zone), of: .contentDate)
+            document.setValue(DICOMDateTimeText.time(contentDate, fraction: horos_description != "OsiriX Report SR", timeZone: zone), of: .contentTime)
         } else if horos_description != "OsiriX Report SR" {
-            document.setValue(DICOMDateTimeText.date(Date()), of: .contentDate)
-            document.setValue(DICOMDateTimeText.time(Date(), fraction: true), of: .contentTime)
+            document.setValue(DICOMDateTimeText.date(now), of: .contentDate)
+            document.setValue(DICOMDateTimeText.time(now, fraction: true), of: .contentTime)
         } else if (horos_dataEncapsulated?.length ?? 0) > 0 {
             NSLog("********** no date for Report SR ?")
         }
@@ -464,6 +535,48 @@ import IsiXDICOMFile
     func seriesDescription() -> String! { String(data: horos_document.value(of: .seriesDescription), encoding: .utf8) }
 
     func seriesNumber() -> String! { String(data: horos_document.value(of: .seriesNumber), encoding: .utf8) }
+}
+
+// MARK: - Versions
+
+extension SRAnnotation {
+    /// When the version of the report in the file at `path` was written, as
+    /// its header says; nil when the file cannot be read.
+    @nonobjc static func version(ofFileAtPath path: String) -> OwnReportVersion? {
+        guard let file = try? IsiXDCMTKFile.file(atPath: path) else { return nil }
+        let dataset = file.dataset
+        func text(_ tag: UInt32) -> String? { dataset.string(forTag: tag).map { String(cString: $0) } }
+        return withExtendedLifetime(file) {
+            OwnReportVersion(creationDate: text(0x0008_0012), creationTime: text(0x0008_0013),
+                             contentDate: text(0x0008_0023), contentTime: text(0x0008_0033), timezoneOffset: text(0x0008_0201))
+        }
+    }
+
+    /// Which instance of a report the file at `path` is, and which ones it takes
+    /// the place of; nil when the file cannot be read.
+    @nonobjc static func lineage(ofFileAtPath path: String) -> OwnReportLineage? {
+        guard let file = try? IsiXDCMTKFile.file(atPath: path) else { return nil }
+        return withExtendedLifetime(file) {
+            func text(_ item: IsiXDCMTKItem, _ tag: UInt32) -> String? { item.string(forTag: tag).map { String(cString: $0) } }
+            func items(_ item: IsiXDCMTKItem, _ sequence: UInt32) -> [IsiXDCMTKItem] {
+                var found: [IsiXDCMTKItem] = []
+                while let next = item.item(at: found.count, ofSequence: sequence) { found.append(next) }
+                return found
+            }
+            // Predecessor Documents, its series and their instances.
+            let replaced = items(file.dataset, 0x0040_A360).flatMap { items($0, 0x0008_1115) }.flatMap { items($0, 0x0008_1199) }
+                .compactMap { text($0, 0x0008_1155) }
+            return text(file.dataset, 0x0008_0018).map { OwnReportLineage(instance: $0, replaced: replaced) }
+        }
+    }
+
+    /// Whether two report files carry the same document. A report that is a
+    /// link carries none, and only an identical file is the same.
+    @nonobjc static func haveSameDocument(_ path: String, _ other: String) -> Bool {
+        if FileManager.default.contentsEqual(atPath: path, andPath: other) { return true }
+        guard let document = roi(fromDICOM: path) else { return false }
+        return document == roi(fromDICOM: other)
+    }
 }
 
 // MARK: - Helpers

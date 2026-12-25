@@ -283,6 +283,85 @@ import Testing
         #expect(throws: CTOrganModel.Failure.invalidModel) { try CTOrganModel(directory: directory) }
     }
 
+    private static func temporaryStore() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    @Test func aDamagedInstallationIsToldFromAMissingOne() async throws {
+        let root = try Self.temporaryStore()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = CTOrganModel.directory(in: root)
+        #expect(throws: CTOrganModel.Failure.missing) { try CTOrganModel.installed(at: directory) }
+        // A file that is gone, and one that was altered.
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        #expect(throws: CTOrganModel.Failure.damaged) { try CTOrganModel.installed(at: directory) }
+        try Data(repeating: 0, count: 11357).write(to: directory.appending(path: "LICENSE-TotalSegmentator.txt"))
+        #expect(throws: CTOrganModel.Failure.damaged) { try CTOrganModel.installed(at: directory) }
+        // Giving up says nothing of the files.
+        await #expect(throws: CancellationError.self) {
+            try await Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                _ = try CTOrganModel.installed(at: directory)
+            }.value
+        }
+    }
+
+    /// The contents stand for the model: "damaged" is what does not validate.
+    @Test func aDownloadReplacesOnlyADamagedInstallation() throws {
+        let root = try Self.temporaryStore()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let destination = root.appending(path: "model", directoryHint: .isDirectory)
+        func folder(_ url: URL, _ content: String) throws -> URL {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try Data(content.utf8).write(to: url.appending(path: "weights"))
+            return url
+        }
+        func validate(_ url: URL) throws -> String {
+            let content = String(decoding: try Data(contentsOf: url.appending(path: "weights")), as: UTF8.self)
+            guard content != "damaged" else { throw CTOrganModel.Failure.invalidModel }
+            return content
+        }
+        func install(_ content: String) throws -> String {
+            let staging = try folder(root.appending(path: ".install-" + UUID().uuidString, directoryHint: .isDirectory), content)
+            defer { try? FileManager.default.removeItem(at: staging) }
+            return try CTOrganModel.install(staging, at: destination, validate: validate)
+        }
+        #expect(try install("first") == "first")
+        #expect(try validate(destination) == "first")
+        // The installation another process made during the download stays.
+        #expect(try install("second") == "first")
+        #expect(try validate(destination) == "first")
+        // Altered, with a file that is not of the model, and then without a file.
+        _ = try folder(destination, "damaged")
+        try Data().write(to: destination.appending(path: "extra"))
+        #expect(try install("third") == "third")
+        #expect(try validate(destination) == "third")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: destination.path) == ["weights"])
+        try FileManager.default.removeItem(at: destination.appending(path: "weights"))
+        #expect(try install("fourth") == "fourth")
+        #expect(try validate(destination) == "fourth")
+        // A download that does not validate leaves the installation alone.
+        #expect(throws: CTOrganModel.Failure.invalidModel) { try install("damaged") }
+        #expect(try validate(destination) == "fourth")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path) == ["model"])
+    }
+
+    @Test func onlyOldAbandonedDownloadsAreRemoved() throws {
+        let root = try Self.temporaryStore()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date()
+        for (name, hours) in [(".install-old", 25.0), (".install-recent", 23), ("model", 1000)] {
+            let url = root.appending(path: name, directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-hours * 3600)], ofItemAtPath: url.path)
+        }
+        CTOrganModel.removeAbandonedDownloads(in: root, now: now)
+        #expect(try Set(FileManager.default.contentsOfDirectory(atPath: root.path)) == [".install-recent", "model"])
+        CTOrganModel.removeAbandonedDownloads(in: root.appending(path: "none"), now: now)
+    }
+
     // Optional local comparison on real CT stacks. The JSON array describes
     // raw Float32 HU and two full-volume runs on the original voxel grid.
     // These reference maps share weights with the two networks under test.

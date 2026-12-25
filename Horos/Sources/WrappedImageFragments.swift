@@ -33,8 +33,11 @@ public final class WrappedImageFragments: NSObject {
     /// Explicit VR Little Endian and has a Series Instance UID.
     @objc(isDICOMFileWithPrivateTransferSyntaxAtPath:)
     public static func isDICOMFileWithPrivateTransferSyntax(atPath path: String) -> Bool {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
-              let metadata = DICOMTriageMetadata.parse(data) else { return false }
+        isDICOMFileWithPrivateTransferSyntax(DICOMTriageFile(path: path))
+    }
+
+    static func isDICOMFileWithPrivateTransferSyntax(_ file: DICOMTriageFile) -> Bool {
+        guard let metadata = file.parsed else { return false }
         return isPrivateTransferSyntax(metadata.string(group: 0x0002, element: 0x0010))
             && metadata.string(group: 0x0020, element: 0x000E) != nil
     }
@@ -56,17 +59,18 @@ public final class WrappedImageFragments: NSObject {
 
     /// Whether a file's dataset, as the incoming triage parsed it, carries under a private
     /// transfer syntax one image file of `width` x `height` - read from its header, not decoded.
-    static func carriesImageFile(_ data: Data, _ metadata: DICOMTriageMetadata, width: Int, height: Int) -> Bool {
+    static func carriesImageFile(_ file: DICOMTriageFile, _ metadata: DICOMTriageMetadata, width: Int, height: Int) -> Bool {
         guard isPrivateTransferSyntax(metadata.string(group: 0x0002, element: 0x0010)), metadata.encapsulated,
-              var offset = metadata.pixelDataValueOffset, let end = metadata.pixelDataEnd else { return false }
+              var offset = metadata.pixelDataValueOffset, let end = metadata.pixelDataEnd,
+              let reader = file.reader else { return false }
         var fragments: [Data] = []
         while end - offset >= 8 {
-            let word = { (at: Int, count: Int) in (0..<count).reduce(0) { $0 | Int(data[at + $1]) << ($1 * 8) } }
-            let tag = word(offset, 2) << 16 | word(offset + 2, 2), length = word(offset + 4, 4)
+            guard let (tag, length) = try? DICOMTriageMetadata.itemHeader(reader, at: offset, littleEndian: true) else { return false }
             offset += 8
             if tag == 0xFFFEE0DD { break }
-            guard tag == 0xFFFEE000, length <= end - offset else { return false }
-            fragments.append(data.subdata(in: offset..<(offset + length)))
+            guard tag == 0xFFFEE000, length <= end - offset,
+                  let fragment = try? reader.bytes(at: offset, count: length) else { return false }
+            fragments.append(fragment)
             offset += length
         }
         return imageSource(fromFragments: fragments, width: width, height: height) != nil

@@ -121,6 +121,7 @@
 - (NSDictionary *)horosMPRColourTables;
 - (NSString *)horosMPRFusedGeometryRefusalWidth:(long *)width height:(long *)height;
 - (NSDictionary *)horosMPRFusedVolume;
+- (BOOL)horosMPRFusedPictureHasItsColours;
 
 @end
 
@@ -133,8 +134,8 @@ extern "C" {
 extern NS_SWIFT_UI_ACTOR unsigned int minimumStep;
 
 /// arePlanesParallel() of MPRDCMView+CAPI.m, which stays exported under its
-/// own name. The MPR and CPR views call it through this wrapper, declared when
-/// CPRMPRDCMView.m still had a static function of the same name.
+/// own name. The MPR and CPR views called it through this wrapper, which stays
+/// exported too: the headers of the former plugin SDK declared it.
 BOOL HorosMPRArePlanesParallel(float *Pn1, float *Pn2);
 
 #ifdef __cplusplus

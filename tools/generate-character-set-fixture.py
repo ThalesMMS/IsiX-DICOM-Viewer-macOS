@@ -34,6 +34,8 @@ ramp = numpy.tile(numpy.linspace(0, 4000, 32), (32, 1)).astype(numpy.uint16)
 
 NAME = 'Иванов^Иван'
 DESCRIPTION = 'Голова'
+STUDY_ID = 'Б90'
+COMMENT = 'Боль в груди, 10/12\\13.\r\nДавно'
 
 
 def build(name, series_number, character_set, encoding):
@@ -59,7 +61,6 @@ def build(name, series_number, character_set, encoding):
     dataset.ContentDate = '20260101'
     dataset.ContentTime = '120000'
     dataset.AccessionNumber = 'CHARSET90'
-    dataset.StudyID = '90'
     dataset.SeriesNumber = series_number
     dataset.InstanceNumber = 1
     dataset.Modality = 'CT'
@@ -83,6 +84,9 @@ def build(name, series_number, character_set, encoding):
     dataset.PatientName = NAME.encode(encoding)
     dataset.StudyDescription = DESCRIPTION.encode(encoding)
     dataset.SeriesDescription = ('%s %s' % (name, DESCRIPTION)).encode(encoding)
+    dataset.StudyID = STUDY_ID.encode(encoding)
+    dataset.StudyComments = COMMENT.encode(encoding)
+    dataset.ImageComments = COMMENT.encode(encoding)
     dataset.PixelData = ramp.tobytes()
     dataset['PixelData'].VR = 'OW'
 
@@ -93,7 +97,8 @@ def build(name, series_number, character_set, encoding):
              dataset.PatientName))
     return {'name': name, 'series': '%s %s' % (name, DESCRIPTION),
             'characterSet': character_set, 'encoding': encoding,
-            'patientName': NAME, 'studyDescription': DESCRIPTION}
+            'patientName': NAME, 'studyDescription': DESCRIPTION,
+            'studyID': STUDY_ID, 'comments': COMMENT}
 
 
 variants = [

@@ -12,7 +12,8 @@
 // closes the study of the active viewer. A window belongs to a 2D viewer, its
 // owner: a 2D viewer owns itself, a 3D or 4D window the 2D viewer it was opened
 // from. The study is that owner's. The app describes its windows with these
-// values and closes the ones given back, in the order given back.
+// values and closes the ones given back, in the order given back. Which 2D
+// viewer is the active one is said here too, for every command that acts on it.
 
 /// The windows "Close Viewers of This Study" closes.
 public enum StudyViewerClosing {
@@ -49,6 +50,41 @@ public enum StudyViewerClosing {
             return other == study
         }
         return closing.filter { !windows[$0].is2D } + closing.filter { windows[$0].is2D }
+    }
+
+    /// What a window is to the commands that act on the active viewer.
+    public enum Role<Owner> {
+        /// A 2D viewer.
+        case viewer2D(Owner)
+        /// A 3D or 4D window, with the 2D viewer it was opened from; nil when
+        /// it names none.
+        case window3D(Owner?)
+        /// Any other window (the database, a panel), or none.
+        case other
+
+        /// The 2D viewer the window belongs to.
+        public var owner: Owner? {
+            switch self {
+            case .viewer2D(let owner): owner
+            case .window3D(let owner): owner
+            case .other: nil
+            }
+        }
+    }
+
+    /// The 2D viewer the commands act on: that of the first of `windows` (the
+    /// key window, then the main one) that is a viewer window, or `front`, the
+    /// front 2D viewer, when none is. A 3D window that names no 2D viewer
+    /// gives none: the front one may be of another study, whose windows would
+    /// close in place of the ones the user is looking at.
+    public static func activeOwner<Owner>(of windows: [Role<Owner>], front: @autoclosure () -> Owner?) -> Owner? {
+        for window in windows {
+            switch window {
+            case .viewer2D, .window3D: return window.owner
+            case .other: continue
+            }
+        }
+        return front()
     }
 
     /// A Study Instance UID that names a study: nil for none or an empty one.

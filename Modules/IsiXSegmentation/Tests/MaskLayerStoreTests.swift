@@ -76,6 +76,74 @@ import Testing
         #expect(throws: MaskLayerError.dimensionMismatch) { try volume.replace(slices: 2..<2, with: .uint8(Data())) }
     }
 
+    @Test func onlyAnUnchangedCompleteMaskCanCertifyMeasurements() throws {
+        var layer = try MaskLayer(name: "A", key: Self.series, volume: Self.volume(), labels: Self.labels(100))
+        layer.markRead(from: "R", complete: false)
+        #expect(layer.currentSeriesInstanceUID == nil)
+        #expect(layer.segmentationSeriesInstanceUID == "R")
+        layer.markRead(from: "R", complete: true, tracking: [1:"1.2.345",2:"1.2.3",3:"1.2.3",4:"bad",5:"1.2.03"])
+        #expect(layer.trackingUIDs == [1:"1.2.345"])
+        #expect(layer.currentSeriesInstanceUID == "R")
+        let original = layer
+        var presentation = layer.labels[0]
+        presentation.isVisible = false
+        presentation.opacity = 0.8
+        try layer.update(opacity: 0.9, labels: [presentation])
+        #expect(layer.trackingUIDs == [1:"1.2.345"])
+        #expect(layer.currentSeriesInstanceUID == "R")
+        layer.markSaved(as: "S", labelMap: false, snapshot: original)
+        #expect(layer.trackingUIDs.isEmpty)
+        #expect(layer.currentSeriesInstanceUID == "S")
+        #expect(throws: MaskLayerError.dimensionMismatch) {
+            try layer.replace(slices: 0..<1, with: .uint8(Data(count: 11)))
+        }
+        #expect(layer.currentSeriesInstanceUID == "S")
+        var plane = Array(layer.volume.plane(0))
+        plane.swapAt(1, 2)
+        try layer.replace(slices: 0..<1, with: .uint8(Data(plane)))
+        layer.markSaved(as: "old", labelMap: true, snapshot: original)
+        #expect(layer.currentSeriesInstanceUID == nil)
+        #expect(MaskSegmentationListing.loadedSeries(of: [layer]) == ["R", "S"])
+        let edited = layer
+        layer.markSaved(as: "new", labelMap: true, snapshot: edited)
+        layer.markSaved(as: "old", labelMap: true, snapshot: original)
+        #expect(layer.currentSeriesInstanceUID == "new" && layer.savedSeriesInstanceUID == "new")
+        #expect(layer.segmentationSeriesInstanceUID == "new")
+        presentation.name = "Different target"
+        try layer.update(labels: [presentation])
+        layer.markSaved(as: "former", labelMap: false, snapshot: edited)
+        #expect(layer.currentSeriesInstanceUID == nil)
+        #expect(layer.savedSeriesInstanceUID == "new")
+    }
+
+    @Test func anEditKeepsTheAlgorithmAsTheOriginOfTheSegment() throws {
+        let automatic = MaskSegmentAlgorithm(name: "organs", version: "2.1", kind: .automatic)
+        let drawn = MaskSegmentAlgorithm(name: "brush", version: nil, kind: .manual)
+        let made = [1: automatic, 2: drawn, 3: AnatomyReviewRecord.algorithm]
+        let edited = [1: MaskSegmentAlgorithm(name: "organs", version: "2.1", kind: .semiautomatic), 2: drawn]
+        var read = try MaskLayer(name: "A", key: Self.series, volume: Self.volume(), labels: Self.labels(100))
+        read.markRead(from: "R", complete: true, algorithms: made)
+        #expect(read.segmentAlgorithms == made)
+
+        // Saving it says what the file says, and showing it otherwise changes nothing.
+        var layer = read
+        try layer.update(opacity: 0.4)
+        layer.markSaved(as: "S", labelMap: false, snapshot: read, algorithms: made)
+        #expect(layer.segmentAlgorithms == made)
+
+        try layer.replace(slices: 0..<1, with: .uint8(Data(count: 12)))
+        #expect(layer.segmentAlgorithms == edited)
+        var renamed = read, label = read.labels[0]
+        label.name = "another structure"
+        try renamed.update(labels: [label])
+        #expect(renamed.segmentAlgorithms == edited)
+
+        // One of the layers of a segmentation whose segments overlap.
+        var part = try MaskLayer(name: "A", key: Self.series, volume: Self.volume(), labels: Self.labels(100))
+        part.markRead(from: "R", complete: false, tracking: [1: "1.2.345"], algorithms: made)
+        #expect(part.segmentAlgorithms == made && part.trackingUIDs.isEmpty && part.currentSeriesInstanceUID == nil)
+    }
+
     @Test func paletteHoldsVisibleLabelsTimesTheLayerOpacity() throws {
         var labels = Self.labels(100)
         labels[6].isVisible = false
@@ -133,6 +201,65 @@ import Testing
         #expect(throws: MaskLayerError.layerNotFound) { try store.modify(second.id) { $0.name = "x" } }
     }
 
+    @Test func volumeIsolationRestoresOverlappingLayersAndRetainsPresentationEdits() throws {
+        var store = MaskLayerStore()
+        let front = try MaskLayer(name: "front", key: Self.series, volume: Self.volume(), labels: Self.labels(51))
+        var labels = Self.labels(51)
+        labels[0].isVisible = false
+        let back = try MaskLayer(name: "back", key: Self.series, volume: Self.volume(), labels: labels, isVisible: false)
+        let other = try MaskLayer(name: "phase", key: Self.series.at(phase: 1), volume: Self.volume(), labels: labels)
+        for layer in [front, back, other] { try store.add(layer) }
+        store.setHidden(true)
+
+        try store.isolateInVolume(layer: back.id, labels: [1, 51])
+        #expect(store.volumeIsolation == back.id && !store.isHidden)
+        #expect(store.visibleLayers(on: Self.series).map(\.id) == [back.id])
+        #expect(store.planes(on: Self.series, at: Self.place(0)).map(\.planeKey) == [back.plane(0).planeKey])
+        #expect(store.visibleLayers(on: other.key).map(\.id) == [other.id])
+        let selected = try #require(store.layer(back.id))
+        #expect(selected.labels.filter(\.isVisible).map(\.value) == [1, 51])
+        var updated = selected.labels[0]
+        updated.opacity = 0.3
+        updated.blue = 0.7
+        try store.modify(back.id) { try $0.update(labels: [updated]) }
+        #expect(throws: MaskLayerError.self) { try store.isolateInVolume(layer: front.id, labels: [52]) }
+        #expect(store.volumeIsolation == back.id && store.layer(front.id)?.isVisible == false)
+
+        try store.isolateInVolume(layer: front.id, labels: [51])
+        #expect(store.visibleLayers(on: Self.series).map(\.id) == [front.id])
+        try store.isolateInVolume(layer: front.id, labels: nil)
+        #expect(store.volumeIsolation == nil && store.isHidden)
+        #expect(store.layer(front.id)?.labels == front.labels)
+        let restored = try #require(store.layer(back.id))
+        #expect(!restored.isVisible && !restored.labels[0].isVisible)
+        #expect(restored.labels[0].opacity == 0.3 && restored.labels[0].blue == 0.7)
+        #expect(restored.labels[50] == labels[50] && restored.voxelKey == back.voxelKey)
+    }
+
+    @Test func volumeIsolationEndsWhenSelectionIsRemovedOrSeriesChanges() throws {
+        var store = MaskLayerStore()
+        let a = try MaskLayer(name: "a", key: Self.series, volume: Self.volume(), labels: Self.labels(51))
+        let b = try MaskLayer(name: "b", key: Self.series, volume: Self.volume(), labels: Self.labels(51))
+        let c = try MaskLayer(name: "c", key: Self.series, volume: Self.volume(), labels: Self.labels(51))
+        try store.add(a)
+        try store.add(b)
+        try store.isolateInVolume(layer: a.id, labels: [1])
+        try store.add(c)
+        #expect(store.visibleLayers(on: Self.series).map(\.id) == [a.id])
+        try store.remove(b.id)
+        try store.remove(a.id)
+        #expect(store.volumeIsolation == nil && store.layer(c.id)?.isVisible == true)
+        try store.isolateInVolume(layer: c.id, labels: [51])
+        let other = MaskVolumeKey(studyInstanceUID: "1.2", seriesInstanceUID: "1.2.4", frameOfReferenceUID: "1.2.9", phase: 0)
+        store.detach(keepingSeriesOf: [other])
+        #expect(store.volumeIsolation == nil && store.isEmpty)
+        let replacement = try MaskLayer(name: "d", key: other, volume: Self.volume(), labels: Self.labels(51), isVisible: false)
+        try store.add(replacement)
+        store.setHidden(true)
+        try store.isolateInVolume(layer: replacement.id, labels: nil)
+        #expect(!store.isHidden && store.visibleLayers(on: other).map(\.id) == [replacement.id])
+    }
+
     @Test func aChangeOfSeriesDetachesTheOtherSeries() throws {
         var store = MaskLayerStore()
         let other = MaskVolumeKey(studyInstanceUID: "1.2", seriesInstanceUID: "1.2.4", frameOfReferenceUID: "1.2.9", phase: 0)
@@ -140,12 +267,77 @@ import Testing
         try store.add(MaskLayer(name: "phase 1", key: Self.series.at(phase: 1), volume: Self.volume(), labels: []))
         try store.add(MaskLayer(name: "other", key: other, volume: Self.volume(), labels: []))
         // Another phase of the same series keeps both phases' layers.
-        #expect(store.detach(keepingSeriesOf: Self.series.at(phase: 1)).map(\.name) == ["other"])
+        #expect(store.detach(keepingSeriesOf: [Self.series.at(phase: 1)]).map(\.name) == ["other"])
         #expect(store.layers.map(\.name) == ["phase 0", "phase 1"])
-        #expect(store.detach(keepingSeriesOf: other).map(\.name) == ["phase 0", "phase 1"])
+        #expect(store.detach(keepingSeriesOf: [other]).map(\.name) == ["phase 0", "phase 1"])
         #expect(store.isEmpty)
         try store.add(MaskLayer(name: "again", key: other, volume: Self.volume(), labels: []))
-        #expect(store.detach(keepingSeriesOf: nil).map(\.name) == ["again"] && store.isEmpty)
+        #expect(store.detach(keepingSeriesOf: []).map(\.name) == ["again"] && store.isEmpty)
+    }
+
+    @Test func aViewerOfSeveralSeriesKeepsTheLayersOfEachPhase() throws {
+        // Two series opened together, a phase each.
+        let second = MaskVolumeKey(studyInstanceUID: "1.2", seriesInstanceUID: "1.2.4", frameOfReferenceUID: "1.2.9", phase: 1)
+        let shown = [Self.series, second]
+        var store = MaskLayerStore()
+        let first = try MaskLayer(name: "first", key: Self.series, volume: Self.volume(), labels: Self.labels(3), placement: Self.placement())
+        let later = try MaskLayer(name: "second", key: second, volume: Self.volume(), labels: Self.labels(3), placement: Self.placement())
+        for layer in [first, later] {
+            #expect(store.detach(keepingSeriesOf: shown).isEmpty)
+            try store.add(layer)
+        }
+        // A change of plane, in either order of the phases, keeps both; each
+        // is drawn on its own phase.
+        #expect(store.detach(keepingSeriesOf: shown.reversed()).isEmpty)
+        #expect(store.layers.map(\.name) == ["first", "second"])
+        #expect(store.planes(on: Self.series, at: Self.place(0)).map(\.planeKey) == ["\(first.id.uuidString)/0/0"])
+        #expect(store.planes(on: second, at: Self.place(0)).map(\.planeKey) == ["\(later.id.uuidString)/0/0"])
+        #expect(store.visibleLayers(on: Self.series.at(phase: 1)).isEmpty)
+        // One of the two alone lets the other's layers go; another series, all.
+        var alone = store
+        #expect(alone.detach(keepingSeriesOf: [Self.series]).map(\.name) == ["second"] && alone.layers.map(\.name) == ["first"])
+        let other = MaskVolumeKey(studyInstanceUID: "1.2", seriesInstanceUID: "1.2.5", frameOfReferenceUID: "1.2.9", phase: 0)
+        #expect(store.detach(keepingSeriesOf: [other]).map(\.name) == ["first", "second"] && store.isEmpty)
+    }
+
+    @Test func eachSliceFindsTheImageThatLiesWhereItWasLaid() throws {
+        let placement = try #require(Self.placement())
+        let axial = [1.0, 0, 0, 0, 1, 0]
+        func shown(_ order: [Int], axes: [Double] = axial, moved: Double = 0) -> [(origin: SIMD3<Double>, orientation: [Double])] {
+            order.map { (SIMD3(0, 0, Double($0) * 2.5 + moved), axes) }
+        }
+        let volume = try Self.volume()
+        // The values of the image at each position: one slice holds 40 times its number, and the pixel's.
+        let values = (0..<5).map { slice in (0..<12).map { Float(slice * 40 + $0) } }
+        func measure(_ order: [Int], _ images: [Int]) throws -> [Double] {
+            let buffers = order.map { slice in
+                let buffer = UnsafeMutablePointer<Float>.allocate(capacity: 12)
+                buffer.initialize(from: values[slice], count: 12)
+                return buffer
+            }
+            defer { buffers.forEach { $0.deallocate() } }
+            let found = try MaskLabelStatistics.measure(label: 17, in: volume, voxelVolumesMm3: [Double](repeating: 1, count: 5),
+                                                        values: { UnsafePointer(buffers[images[$0]]) })
+            return [Double(found.count), found.mean, found.minimum, found.maximum]
+        }
+        let before = try measure([0, 1, 2, 3, 4], [0, 1, 2, 3, 4])
+        #expect(before == [1, 45, 45, 45])
+        for order in [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0], [2, 0, 4, 1, 3]] {
+            let images = try #require(placement.images(among: shown(order)))
+            #expect(images.map { order[$0] } == [0, 1, 2, 3, 4])
+            #expect(try measure(order, images) == before)
+        }
+        // By its number alone, the slice is measured on the mirrored image.
+        #expect(try measure([4, 3, 2, 1, 0], [0, 1, 2, 3, 4]) != before)
+        // Without an image at a slice's place, or with two there.
+        #expect(placement.images(among: shown([0, 1, 2, 3])) == nil)
+        #expect(placement.images(among: shown([0, 1, 2, 3, 5])) == nil)
+        #expect(placement.images(among: shown([0, 1, 2, 3, 3])) == nil)
+        #expect(placement.images(among: shown([0, 1, 2, 3, 4], axes: [0, 1, 0, 0, 0, 1])) == nil)
+        #expect(placement.images(among: shown([0, 1, 2, 3, 4], moved: 0.5)) == nil)
+        // Images without a position of their own keep their order.
+        let flat = try #require(MaskPlacement(orientation: axial, origins: Array(repeating: .zero, count: 5)))
+        #expect(flat.images(among: Array(repeating: (.zero, axial), count: 5)) == [0, 1, 2, 3, 4])
     }
 
     @Test func updatesMergeLabelsAndAdvanceThePaletteOnly() throws {

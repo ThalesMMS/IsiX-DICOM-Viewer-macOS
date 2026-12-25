@@ -71,15 +71,16 @@ public final class ViewerController: OSIWindowController {
     // the offset the application exports for each, so each is a stored field
     // of this class with the C declaration's type and ownership, never
     // private, lazy, weak or observed; a plugin's write calls no setter.
-    // nonisolated(unsafe): key-value coding and nonisolated accessors read them.
+    // The outlets are main-actor state. Only worker-visible fields need
+    // nonisolated access, through their corresponding accessors.
     // Retained: the image views and the presets; not retained: the outlets;
     // retained when replaced and never released: the slots of _pixList (used
     // in place, ViewerController+SeriesState), _blendingController, _thickSlab.
     nonisolated(unsafe) var horos_imageView: DCMView?, horos_seriesView: SeriesView?
     var _pixList = IsiXViewerPixListStorage()
     nonisolated(unsafe) var horos_maxMovieIndex: Int16 = 0
-    nonisolated(unsafe) unowned(unsafe) var _wlwwPopup: NSPopUpButton?, _convPopup: NSPopUpButton?, _clutPopup: NSPopUpButton?, _OpacityPopup: NSPopUpButton?
-    nonisolated(unsafe) unowned(unsafe) var _blendingPopupMenu: NSPopUpButton?, _blendingPercentage: NSTextField?, _blendingSlider: NSSlider?
+    unowned(unsafe) var _wlwwPopup: NSPopUpButton?, _convPopup: NSPopUpButton?, _clutPopup: NSPopUpButton?, _OpacityPopup: NSPopUpButton?
+    unowned(unsafe) var _blendingPopupMenu: NSPopUpButton?, _blendingPercentage: NSTextField?, _blendingSlider: NSSlider?
     nonisolated(unsafe) var _curConvMenu: NSString?, _curWLWWMenu: NSString?, _curCLUTMenu: NSString?, _backCurCLUTMenu: NSString?, _curOpacityMenu: NSString?
     nonisolated(unsafe) var _blendingController = ManuallyRetained<ViewerController>(), _thickSlab = ManuallyRetained<ThickSlabController>()
 
@@ -88,52 +89,52 @@ public final class ViewerController: OSIWindowController {
     // second nib are nil until it is loaded, on demand, which reading one
     // through its horos_ accessor does. The scroll view of the series list is
     // retained: a floating panel takes it out of the window.
-    nonisolated(unsafe) unowned(unsafe) var _clutName: NSTextField?, _CommentsEditField: NSTextField?, _customInterval: NSTextField?, _customXSpacing: NSTextField?
-    nonisolated(unsafe) unowned(unsafe) var _customYSpacing: NSTextField?, _dcmFromText: NSTextField?, _dcmIntervalText: NSTextField?, _dcmNumber: NSTextField?, _dcmSeriesName: NSTextField?
-    nonisolated(unsafe) unowned(unsafe) var _dcmToText: NSTextField?, _fromset: NSTextField?, _matrixName: NSTextField?, _matrixNorm: NSTextField?, _maxValueText: NSTextField?
-    nonisolated(unsafe) unowned(unsafe) var _minValueText: NSTextField?, _movieTextSlide: NSTextField?, _newName: NSTextField?, _newValueText: NSTextField?, _OpacityName: NSTextField?
-    nonisolated(unsafe) unowned(unsafe) var _printFromText: NSTextField?, _printIntervalText: NSTextField?, _printPagesToPrint: NSTextField?, _printText: NSTextField?
-    nonisolated(unsafe) unowned(unsafe) var _printToText: NSTextField?, _quicktimeFromText: NSTextField?, _quicktimeIntervalText: NSTextField?, _quicktimeNumber: NSTextField?
-    nonisolated(unsafe) unowned(unsafe) var _quicktimeToText: NSTextField?, _roiPropaDest: NSTextField?, _roiRenameName: NSTextField?, _speedText: NSTextField?, _stacksFusion: NSTextField?
-    nonisolated(unsafe) unowned(unsafe) var _structuringElementRadiusTextField: NSTextField?, _subCtrlMaskText: NSTextField?, _toset: NSTextField?, _wl: NSTextField?, _wlset: NSTextField?
-    nonisolated(unsafe) unowned(unsafe) var _ww: NSTextField?, _wwset: NSTextField?
-    nonisolated(unsafe) unowned(unsafe) var _activatedFusion: NSButton?, _blendingResample: NSButton?, _blendingTypeMultiply: NSButton?, _blendingTypeSubtract: NSButton?
-    nonisolated(unsafe) unowned(unsafe) var _brushROIFilterOptionsAllWithSameName: NSButton?, _brushROIFilterOptionsOKButton: NSButton?, _checkMaxValue: NSButton?, _checkMinValue: NSButton?
-    nonisolated(unsafe) unowned(unsafe) var _CommentsField: NSButton?, _comparativesButton: NSButton?, _dcmAllViewers: NSButton?, _imageAllViewers: NSButton?, _keyImageCheck: NSButton?
-    nonisolated(unsafe) unowned(unsafe) var _loopButton: NSButton?, _moviePlayStop: NSButton?, _quicktimeAllViewers: NSButton?, _sc1: NSButton?, _sc2: NSButton?, _sc3: NSButton?
-    nonisolated(unsafe) unowned(unsafe) var _sc4: NSButton?, _sc5: NSButton?, _sc6: NSButton?, _sc7: NSButton?, _sc8: NSButton?, _sc9: NSButton?, _setROI4DSeries: NSButton?
-    nonisolated(unsafe) unowned(unsafe) var _shutterOnOff: NSButton?, _subCtrlOnOff: NSButton?, _subCtrlSharpenButton: NSButton?
-    nonisolated(unsafe) unowned(unsafe) var _AllROIsRadio: NSMatrix?, _buttonToolMatrix: NSMatrix?, _convMatrix: NSMatrix?, _customOrigin: NSMatrix?, _customVectors: NSMatrix?
-    nonisolated(unsafe) unowned(unsafe) var _dcmFormat: NSMatrix?, _dcmSelection: NSMatrix?, _display12bitToolbarItemMatrix: NSMatrix?, _imageFormat: NSMatrix?, _imageSelection: NSMatrix?
-    nonisolated(unsafe) unowned(unsafe) var _InOutROI: NSMatrix?, _newValueMatrix: NSMatrix?, _orientationMatrix: NSMatrix?, _previewMatrix: NSMatrix?, _printFormat: NSMatrix?
-    nonisolated(unsafe) unowned(unsafe) var _printSelection: NSMatrix?, _printSettings: NSMatrix?, _quicktimeMode: NSMatrix?, _roiApplyMatrix: NSMatrix?, _roiPropaCopy: NSMatrix?
-    nonisolated(unsafe) unowned(unsafe) var _roiPropaDim: NSMatrix?, _roiPropaMode: NSMatrix?, _roiRenameMatrix: NSMatrix?, _sizeMatrix: NSMatrix?, _suvConversion: NSMatrix?
-    nonisolated(unsafe) unowned(unsafe) var _toolsMatrix: NSMatrix?
-    nonisolated(unsafe) unowned(unsafe) var _annotations: NSView?, _BlendingView: NSView?, _ConvView: NSView?, _display12bitToolbarItemView: NSView?, _FusionView: NSView?
-    nonisolated(unsafe) unowned(unsafe) var _keyImages: NSView?, _movieView: NSView?, _orientationView: NSView?, _PagePad: NSView?, _patientView: NSView?, _previewRootView: NSView?
-    nonisolated(unsafe) unowned(unsafe) var _propagateSettingsView: NSView?, _ReconstructionView: NSView?, _reportTemplatesView: NSView?, _RGBFactorsView: NSView?, _seriesPopupView: NSView?
-    nonisolated(unsafe) unowned(unsafe) var _serieView: NSView?, _shutterView: NSView?, _speedView: NSView?, _StatusView: NSView?, _subCtrlView: NSView?, _toolsView: NSView?
-    nonisolated(unsafe) unowned(unsafe) var _viewerView: NSView?, _windowsTiling: NSView?, _WLWWView: NSView?
-    nonisolated(unsafe) unowned(unsafe) var _addCLUTWindow: NSWindow?, _addConvWindow: NSWindow?, _addOpacityWindow: NSWindow?, _addWLWWWindow: NSWindow?, _blendingTypeWindow: NSWindow?
-    nonisolated(unsafe) unowned(unsafe) var _brushROIFilterOptionsWindow: NSWindow?, _CommentsWindow: NSWindow?, _dcmExportWindow: NSWindow?, _displaySUVWindow: NSWindow?
-    nonisolated(unsafe) unowned(unsafe) var _imageExportWindow: NSWindow?, _injectionTimeWindow: NSWindow?, _printWindow: NSWindow?, _quicktimeWindow: NSWindow?, _roiApplyWindow: NSWindow?
-    nonisolated(unsafe) unowned(unsafe) var _roiPropaWindow: NSWindow?, _roiRenameWindow: NSWindow?, _roiSetPixWindow: NSWindow?, _saveWindowsStateWindow: NSWindow?
-    nonisolated(unsafe) unowned(unsafe) var _setWLWWWindow: NSWindow?, _ThickIntervalWindow: NSWindow?
-    nonisolated(unsafe) unowned(unsafe) var _dcmFrom: NSSlider?, _dcmInterval: NSSlider?, _dcmTo: NSSlider?, _moviePosSlider: NSSlider?, _movieRateSlider: NSSlider?, _printFrom: NSSlider?
-    nonisolated(unsafe) unowned(unsafe) var _printInterval: NSSlider?, _printTo: NSSlider?, _quicktimeFrom: NSSlider?, _quicktimeInterval: NSSlider?, _quicktimeTo: NSSlider?
-    nonisolated(unsafe) unowned(unsafe) var _slider: NSSlider?, _sliderFusion: NSSlider?, _speedSlider: NSSlider?, _structuringElementRadiusSlider: NSSlider?, _subCtrlPercent: NSSlider?
-    nonisolated(unsafe) unowned(unsafe) var _subCtrlSum: NSSlider?
-    nonisolated(unsafe) unowned(unsafe) var _blendingPlugins: NSPopUpButton?, _keyImagePopUpButton: NSPopUpButton?, _popFusion: NSPopUpButton?, _popupRoi: NSPopUpButton?
-    nonisolated(unsafe) unowned(unsafe) var _printLayout: NSPopUpButton?, _ReconstructionRoi: NSPopUpButton?, _reportTemplatesListPopUpButton: NSPopUpButton?
-    nonisolated(unsafe) unowned(unsafe) var _seriesPopupMenu: NSPopUpButton?, _StatusPopup: NSPopUpButton?, _windowsTilingMenu: NSPopUpButton?
-    nonisolated(unsafe) unowned(unsafe) var _dcmBox: NSBox?, _printBox: NSBox?, _quicktimeBox: NSBox?
-    nonisolated(unsafe) unowned(unsafe) var _clutView: ColorTransferView?
-    nonisolated(unsafe) unowned(unsafe) var _suvFormView: HorosFormView?
-    nonisolated(unsafe) unowned(unsafe) var _reportTemplatesImageView: NSImageView?
-    nonisolated(unsafe) unowned(unsafe) var _blendingTypeRGB: NSSegmentedControl?
-    nonisolated(unsafe) unowned(unsafe) var _splitView: NSSplitView?
-    nonisolated(unsafe) unowned(unsafe) var _OpacityView: OpacityTransferView?
-    nonisolated(unsafe) unowned(unsafe) var _studyView: StudyView?
+    unowned(unsafe) var _clutName: NSTextField?, _CommentsEditField: NSTextField?, _customInterval: NSTextField?, _customXSpacing: NSTextField?
+    unowned(unsafe) var _customYSpacing: NSTextField?, _dcmFromText: NSTextField?, _dcmIntervalText: NSTextField?, _dcmNumber: NSTextField?, _dcmSeriesName: NSTextField?
+    unowned(unsafe) var _dcmToText: NSTextField?, _fromset: NSTextField?, _matrixName: NSTextField?, _matrixNorm: NSTextField?, _maxValueText: NSTextField?
+    unowned(unsafe) var _minValueText: NSTextField?, _movieTextSlide: NSTextField?, _newName: NSTextField?, _newValueText: NSTextField?, _OpacityName: NSTextField?
+    unowned(unsafe) var _printFromText: NSTextField?, _printIntervalText: NSTextField?, _printPagesToPrint: NSTextField?, _printText: NSTextField?
+    unowned(unsafe) var _printToText: NSTextField?, _quicktimeFromText: NSTextField?, _quicktimeIntervalText: NSTextField?, _quicktimeNumber: NSTextField?
+    unowned(unsafe) var _quicktimeToText: NSTextField?, _roiPropaDest: NSTextField?, _roiRenameName: NSTextField?, _speedText: NSTextField?, _stacksFusion: NSTextField?
+    unowned(unsafe) var _structuringElementRadiusTextField: NSTextField?, _subCtrlMaskText: NSTextField?, _toset: NSTextField?, _wl: NSTextField?, _wlset: NSTextField?
+    unowned(unsafe) var _ww: NSTextField?, _wwset: NSTextField?
+    unowned(unsafe) var _activatedFusion: NSButton?, _blendingResample: NSButton?, _blendingTypeMultiply: NSButton?, _blendingTypeSubtract: NSButton?
+    unowned(unsafe) var _brushROIFilterOptionsAllWithSameName: NSButton?, _brushROIFilterOptionsOKButton: NSButton?, _checkMaxValue: NSButton?, _checkMinValue: NSButton?
+    unowned(unsafe) var _CommentsField: NSButton?, _comparativesButton: NSButton?, _dcmAllViewers: NSButton?, _imageAllViewers: NSButton?, _keyImageCheck: NSButton?
+    unowned(unsafe) var _loopButton: NSButton?, _moviePlayStop: NSButton?, _quicktimeAllViewers: NSButton?, _sc1: NSButton?, _sc2: NSButton?, _sc3: NSButton?
+    unowned(unsafe) var _sc4: NSButton?, _sc5: NSButton?, _sc6: NSButton?, _sc7: NSButton?, _sc8: NSButton?, _sc9: NSButton?, _setROI4DSeries: NSButton?
+    unowned(unsafe) var _shutterOnOff: NSButton?, _subCtrlOnOff: NSButton?, _subCtrlSharpenButton: NSButton?
+    unowned(unsafe) var _AllROIsRadio: NSMatrix?, _buttonToolMatrix: NSMatrix?, _convMatrix: NSMatrix?, _customOrigin: NSMatrix?, _customVectors: NSMatrix?
+    unowned(unsafe) var _dcmFormat: NSMatrix?, _dcmSelection: NSMatrix?, _display12bitToolbarItemMatrix: NSMatrix?, _imageFormat: NSMatrix?, _imageSelection: NSMatrix?
+    unowned(unsafe) var _InOutROI: NSMatrix?, _newValueMatrix: NSMatrix?, _orientationMatrix: NSMatrix?, _previewMatrix: NSMatrix?, _printFormat: NSMatrix?
+    unowned(unsafe) var _printSelection: NSMatrix?, _printSettings: NSMatrix?, _quicktimeMode: NSMatrix?, _roiApplyMatrix: NSMatrix?, _roiPropaCopy: NSMatrix?
+    unowned(unsafe) var _roiPropaDim: NSMatrix?, _roiPropaMode: NSMatrix?, _roiRenameMatrix: NSMatrix?, _sizeMatrix: NSMatrix?, _suvConversion: NSMatrix?
+    unowned(unsafe) var _toolsMatrix: NSMatrix?
+    unowned(unsafe) var _annotations: NSView?, _BlendingView: NSView?, _ConvView: NSView?, _display12bitToolbarItemView: NSView?, _FusionView: NSView?
+    unowned(unsafe) var _keyImages: NSView?, _movieView: NSView?, _orientationView: NSView?, _PagePad: NSView?, _patientView: NSView?, _previewRootView: NSView?
+    unowned(unsafe) var _propagateSettingsView: NSView?, _ReconstructionView: NSView?, _reportTemplatesView: NSView?, _RGBFactorsView: NSView?, _seriesPopupView: NSView?
+    unowned(unsafe) var _serieView: NSView?, _shutterView: NSView?, _speedView: NSView?, _StatusView: NSView?, _subCtrlView: NSView?, _toolsView: NSView?
+    unowned(unsafe) var _viewerView: NSView?, _windowsTiling: NSView?, _WLWWView: NSView?
+    unowned(unsafe) var _addCLUTWindow: NSWindow?, _addConvWindow: NSWindow?, _addOpacityWindow: NSWindow?, _addWLWWWindow: NSWindow?, _blendingTypeWindow: NSWindow?
+    unowned(unsafe) var _brushROIFilterOptionsWindow: NSWindow?, _CommentsWindow: NSWindow?, _dcmExportWindow: NSWindow?, _displaySUVWindow: NSWindow?
+    unowned(unsafe) var _imageExportWindow: NSWindow?, _injectionTimeWindow: NSWindow?, _printWindow: NSWindow?, _quicktimeWindow: NSWindow?, _roiApplyWindow: NSWindow?
+    unowned(unsafe) var _roiPropaWindow: NSWindow?, _roiRenameWindow: NSWindow?, _roiSetPixWindow: NSWindow?, _saveWindowsStateWindow: NSWindow?
+    unowned(unsafe) var _setWLWWWindow: NSWindow?, _ThickIntervalWindow: NSWindow?
+    unowned(unsafe) var _dcmFrom: NSSlider?, _dcmInterval: NSSlider?, _dcmTo: NSSlider?, _moviePosSlider: NSSlider?, _movieRateSlider: NSSlider?, _printFrom: NSSlider?
+    unowned(unsafe) var _printInterval: NSSlider?, _printTo: NSSlider?, _quicktimeFrom: NSSlider?, _quicktimeInterval: NSSlider?, _quicktimeTo: NSSlider?
+    unowned(unsafe) var _slider: NSSlider?, _sliderFusion: NSSlider?, _speedSlider: NSSlider?, _structuringElementRadiusSlider: NSSlider?, _subCtrlPercent: NSSlider?
+    unowned(unsafe) var _subCtrlSum: NSSlider?
+    unowned(unsafe) var _blendingPlugins: NSPopUpButton?, _keyImagePopUpButton: NSPopUpButton?, _popFusion: NSPopUpButton?, _popupRoi: NSPopUpButton?
+    unowned(unsafe) var _printLayout: NSPopUpButton?, _ReconstructionRoi: NSPopUpButton?, _reportTemplatesListPopUpButton: NSPopUpButton?
+    unowned(unsafe) var _seriesPopupMenu: NSPopUpButton?, _StatusPopup: NSPopUpButton?, _windowsTilingMenu: NSPopUpButton?
+    unowned(unsafe) var _dcmBox: NSBox?, _printBox: NSBox?, _quicktimeBox: NSBox?
+    unowned(unsafe) var _clutView: ColorTransferView?
+    unowned(unsafe) var _suvFormView: HorosFormView?
+    unowned(unsafe) var _reportTemplatesImageView: NSImageView?
+    unowned(unsafe) var _blendingTypeRGB: NSSegmentedControl?
+    unowned(unsafe) var _splitView: NSSplitView?
+    unowned(unsafe) var _OpacityView: OpacityTransferView?
+    unowned(unsafe) var _studyView: StudyView?
     nonisolated(unsafe) var _previewMatrixScrollView: NSScrollView?
 
     // What the holders of the viewer's state kept and the SDK declared: fields here, under the SDK's names.
@@ -149,14 +150,20 @@ public final class ViewerController: OSIWindowController {
     var _speedometer: Int = 0, _direction: Float = 0, _lastTime: TimeInterval = 0, _lastTimeFrame: TimeInterval = 0, _lastMovieTime: TimeInterval = 0
     var _timer = ManuallyRetained<Timer>(), _movieTimer = ManuallyRetained<Timer>()
     var _clutPopupSet: Bool = false, _convPopupSet: Bool = false, _wlwwPopupSet: Bool = false, _OpacityPopupSet: Bool = false
-    var _processorsLock: NSConditionLock?
-    var _roiLock: NSRecursiveLock?, _undoQueue: NSMutableArray?, _redoQueue: NSMutableArray?
+    // Published through processorsLockAccess in ProcessingState.
+    nonisolated(unsafe) var _processorsLock: NSConditionLock?
+    // The legacy ivar must remain a strong pointer at this offset. The
+    // viewer publishes and clears it under roiLockAccess in ROIState.
+    nonisolated(unsafe) var _roiLock: NSRecursiveLock?
+    var _undoQueue: NSMutableArray?, _redoQueue: NSMutableArray?
     var _morphoFunction = ManuallyRetained<NSString>()
     var _factorPET2SUV: Float = 0
     var _matrixPreviewBuilt: Bool = false, _needsToBuildSeriesPopupMenu: Bool = false, _needsToBuildSeriesMatrix: Bool = false, _splitViewAllocated: Bool = false
     var _flagListPODComparatives: NSNumber?, _seriesPopupContextualMenu: NSMenuItem?, _highLighted: Float = 0
     var _highLightedTimer = ManuallyRetained<Timer>()
-    var _curMovieIndex: Int16 = 0, _isDataVolumicIn4DLevel: Int32 = 0, _nonVolumicDataWarningDisplayed: Bool = false, _displayOnlyKeyImages: Bool = false
+    // The movie index selector can also be called by a background plugin.
+    nonisolated(unsafe) var _curMovieIndex: Int16 = 0
+    var _isDataVolumicIn4DLevel: Int32 = 0, _nonVolumicDataWarningDisplayed: Bool = false, _displayOnlyKeyImages: Bool = false
     var _statusValueToApply: Int32 = 0
     var _toolbar: NSToolbar?, _toolbarPanel: ToolbarPanelController?, _retainedToolbarItems: NSMutableArray?
     var _t12BitTimer = ManuallyRetained<Timer>()

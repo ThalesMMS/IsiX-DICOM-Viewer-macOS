@@ -80,31 +80,14 @@ import IsiXPreferences
         viewer.computeSubCtrlMinMax()
 
         let images = viewer.horos_imageView?.dcmPixList as? [DCMPix] ?? []
-        let minMax = viewer.horos_subCtrlMinMax
-        if viewer.horos_subCtrlOnOff?.state ?? .off != .off {
+        let index = viewer.horos_subCtrlMaskID
+        if viewer.horos_subCtrlOnOff?.state == .on, images.indices.contains(index), let mask = images[index].fImage {
             viewer.check(viewer.horos_subCtrlView, true)
-
-            viewer.horos_imageView?.setWLWW(128, 256)
-
-            let maskIndex = Int(viewer.horos_subCtrlMaskID)
-            guard images.indices.contains(maskIndex) else { return }
-            let mask = images[maskIndex]
-            for pix in images {
-                if pix.pwidth == mask.pwidth && pix.pheight == mask.pheight, let maskImage = mask.fImage {
-                    pix.setSubtractedfImage(maskImage, minMax)
-                } else {
-                    pix.setSubtractedfImage(nil, minMax)
-                }
-            }
+            apply(mask, at: index, to: images)
+            // After the mask, which says that the window is not one to record.
+            viewer.imageViewsState.subtractionWindow.begin(in: viewer)
         } else {
-            for pix in images {
-                pix.setSubtractedfImage(nil, minMax)
-            }
-
-            viewer.horos_imageView?.setWLWW(0, 0)
-
-            viewer.check(viewer.horos_subCtrlView, false)
-            viewer.horos_subCtrlOnOff?.isEnabled = true
+            switchOff()
         }
 
         viewer.subSumSlider(nil)
@@ -114,39 +97,104 @@ import IsiXPreferences
 
     /// Takes the image on screen as the mask and switches the subtraction on.
     func takeMaskOnScreen() {
-        guard viewer.horos_enableSubtraction else { return }
-
-        viewer.computeSubCtrlMinMax()
-
-        let curImage = Int(viewer.horos_imageView?.curImage ?? 0)
-        if viewer.horos_imageView?.flippedData ?? false {
-            let count = viewer.horos_pixList(at: Int(viewer.horos_curMovieIndex))?.count ?? 0
-            viewer.horos_subCtrlMaskID = count - curImage - 1
-        } else {
-            viewer.horos_subCtrlMaskID = curImage
-        }
-
-        viewer.horos_subCtrlMaskText?.stringValue = String(format: "%d", Int32(truncatingIfNeeded: viewer.horos_subCtrlMaskID + 1))
-
-        let images = viewer.horos_imageView?.dcmPixList as? [DCMPix] ?? []
-        let maskIndex = Int(viewer.horos_subCtrlMaskID)
-        guard images.indices.contains(maskIndex) else { return }
-        let mask = images[maskIndex]
-        let newMaskTime = mask.fImageTime()
-
-        // The range covers the images the mask is subtracted from: those of its size.
-        var ranges: [CGPoint] = []
-        for pix in images {
-            if pix.pwidth == mask.pwidth && pix.pheight == mask.pheight, let maskImage = mask.fImage {
-                ranges.append(pix.subMinMax(pix.fImage, maskImage))
-            }
-            pix.maskID(viewer.horos_subCtrlMaskID)
-            pix.maskTime(newMaskTime)
-        }
-        viewer.horos_subCtrlMinMax = MaskSubtraction.range(of: ranges)
-
+        guard viewer.horos_enableSubtraction, let view = viewer.horos_imageView,
+              let images = view.dcmPixList as? [DCMPix] else { return }
+        // curImage already indexes the physical list in both display orders.
+        let index = Int(view.curImage)
+        guard images.indices.contains(index), let mask = images[index].fImage else { return }
+        setIndex(index)
+        measure(mask, at: index, in: images)
         viewer.horos_subCtrlOnOff?.state = .on
         viewer.subCtrlOnOff(viewer.horos_subCtrlOnOff)
+    }
+
+    private func setIndex(_ index: Int) {
+        viewer.horos_subCtrlMaskID = index
+        viewer.horos_subCtrlMaskText?.stringValue = String(index + 1)
+    }
+
+    private func measure(_ mask: UnsafeMutablePointer<Float>, at index: Int, in images: [DCMPix]) {
+        let source = images[index]
+        let time = source.fImageTime()
+        var ranges: [CGPoint] = []
+        for pix in images {
+            if pix.pwidth == source.pwidth && pix.pheight == source.pheight {
+                ranges.append(pix.subMinMax(pix.fImage, mask))
+            }
+            pix.maskID(index)
+            pix.maskTime(time)
+        }
+        viewer.horos_subCtrlMinMax = MaskSubtraction.range(of: ranges)
+        viewer.horos_subCtrlMinMaxComputed = true
+    }
+
+    private func apply(_ mask: UnsafeMutablePointer<Float>, at index: Int, to images: [DCMPix]) {
+        let source = images[index]
+        let time = source.fImageTime()
+        for pix in images {
+            if pix.maskID() != index || pix.maskTime() != time {
+                pix.maskID(index)
+                pix.maskTime(time)
+            }
+            let matches = pix.pwidth == source.pwidth && pix.pheight == source.pheight
+            pix.setSubtractedfImage(matches ? mask : nil, viewer.horos_subCtrlMinMax)
+        }
+    }
+
+    private func switchOff() {
+        viewer.horos_subCtrlOnOff?.state = .off
+        endSubtraction()
+        viewer.check(viewer.horos_subCtrlView, false)
+        viewer.horos_subCtrlOnOff?.isEnabled = true
+    }
+
+    /// The images without their mask, and the views with the window they had.
+    private func endSubtraction() {
+        for movie in 0..<Int(viewer.horos_maxMovieIndex) {
+            for pix in viewer.horos_pixList(at: movie) as? [DCMPix] ?? [] where pix.subtractedfImage != nil {
+                pix.setSubtractedfImage(nil, pix.horos_subMinMax)
+            }
+        }
+        viewer.imageViewsState.subtractionWindow.end(in: viewer)
+    }
+
+    /// The viewer closes, or shows another series: the subtraction ends with
+    /// the series it was of. The tool is left to the caller.
+    func seriesLeaves() {
+        if viewer.horos_subCtrlOnOff?.state == .on { endSubtraction() }
+    }
+
+    /// After setPixels and before the first draw, resolve the shared selection
+    /// against the new phase. A missing mask ends subtraction instead of
+    /// silently choosing a different image in a shorter phase.
+    func prepareMovieFrame() {
+        viewer.horos_subCtrlMinMaxComputed = false
+        let images = viewer.horos_imageView?.dcmPixList as? [DCMPix] ?? []
+        let index = viewer.horos_subCtrlMaskID
+        guard images.indices.contains(index) else {
+            if images.count >= 2 { setIndex(1) }
+            if viewer.horos_subCtrlOnOff?.state == .on { switchOff() }
+            return
+        }
+        guard viewer.horos_subCtrlOnOff?.state == .on else { return }
+        let source = images[index]
+        guard let mask = source.fImage else { switchOff(); return }
+        if source.subtractedfImage == mask {
+            // Cine revisits the same phase many times. Its own mask still
+            // installed means the entire phase has already been measured.
+            viewer.horos_subCtrlMinMax = source.horos_subMinMax
+            viewer.horos_subCtrlMinMaxComputed = true
+        } else {
+            measure(mask, at: index, in: images)
+            apply(mask, at: index, to: images)
+        }
+        let offset = viewer.horos_subCtrlOffset
+        for pix in images {
+            if pix.subPixOffset != offset && MaskSubtraction.isApplicable(offset) { pix.subPixOffset = offset }
+            if let percent = viewer.horos_subCtrlPercent?.floatValue, pix.horos_subtractedfPercent != percent {
+                pix.setSubSlidersPercent(percent)
+            }
+        }
     }
 
     /// Shifts the mask by a pixel in the direction of the sender's tag (1 to 9
@@ -188,7 +236,7 @@ import IsiXPreferences
         }
     }
 
-    /// Steps the subtraction's window ("gamma" level, "zero" width) by the
+    /// Steps the subtraction's window (contrast width, brightness level) by the
     /// sender's tag and applies the percentage slider to every image.
     func stepSliders(_ sender: Any?) {
         guard viewer.horos_enableSubtraction, viewer.horos_subCtrlOnOff?.state == .on else { return }

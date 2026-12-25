@@ -75,35 +75,148 @@ public struct OverlayBitmap {
     }
 }
 
-/// Overlays drawn into the image's own pixels, when the preference to show
-/// DICOM overlays is on: the brightest value of a grey image, or white in a
-/// colour one.
-enum OverlayBurnIn {
-    static func burn(_ overlays: [OverlayBitmap], into image: UnsafeMutablePointer<Float>, width: Int, height: Int, value: Float) {
-        for overlay in overlays {
-            overlay.forEachSetPixel(width: width, height: height) { image[$0] = value }
-        }
+/// The DICOM overlays of an image, laid over its picture: one byte a pixel of
+/// the image, rows from the top, 1 where a plane is set.
+///
+/// The image's own samples never hold them. A stroke written there was measured
+/// as tissue by whatever read the image - a ROI, the value under the cursor,
+/// the range of the series, a volume rendering - and could only be taken off by
+/// reading the file again. Whoever shows the image lays them over what it
+/// shows: the renderer as a layer, a picture or an export of the image in its copy.
+public struct OverlayLayer: Sendable {
+    /// The one label of the layer; 0 is no overlay.
+    public static let label: UInt8 = 1
+
+    public let width: Int
+    public let height: Int
+    public let labels: Data
+    /// Names the bytes: another layer never has the same.
+    public let key: String
+
+    private init(width: Int, height: Int, labels: Data) {
+        (self.width, self.height, self.labels, key) = (width, height, labels, UUID().uuidString)
     }
 
-    static func burn(_ overlays: [OverlayBitmap], intoARGB image: UnsafeMutableRawPointer, width: Int, height: Int) {
-        let bytes = image.assumingMemoryBound(to: UInt8.self)
-        for overlay in overlays {
-            overlay.forEachSetPixel(width: width, height: height) { pixel in
-                bytes[pixel &* 4 &+ 1] = 0xFF
-                bytes[pixel &* 4 &+ 2] = 0xFF
-                bytes[pixel &* 4 &+ 3] = 0xFF
+    /// The layer of `overlays` on an image of this size; nil when they set
+    /// none of its pixels.
+    public init?(_ overlays: [OverlayBitmap], width: Int, height: Int) {
+        guard !overlays.isEmpty, width > 0, height > 0 else { return nil }
+        var labels = Data(count: width * height), isEmpty = true
+        labels.withUnsafeMutableBytes { bytes in
+            for overlay in overlays {
+                overlay.forEachSetPixel(width: width, height: height) { pixel in
+                    bytes[pixel] = Self.label
+                    isEmpty = false
+                }
             }
         }
+        if isEmpty { return nil }
+        self.init(width: width, height: height, labels: labels)
     }
 
-    /// The value an overlay takes in a grey image: the top of the stored
-    /// range after the modality LUT, or the offset when MONOCHROME1 shows
-    /// that as white. Each step is rounded to float, as it was.
-    static func greyValue(bitsStored: Int16, slope: Float, offset: Float, inverts: Bool) -> Float {
-        if inverts { return offset }
-        var value = Float(pow(2, Double(bitsStored)))
-        value *= slope
-        value += offset
-        return value
+    /// The layers of several images over one picture they are drawn in, each
+    /// placed by the transform from the pixels of its own image, corner to
+    /// corner, to those of the picture; nil when they set none of its pixels.
+    /// A layer drawn smaller loses no stroke, and one drawn larger or turned
+    /// has no gap: a pixel is set when its centre lies in one that is, or when
+    /// the centre of one that is lies in it.
+    public init?(placing layers: [(layer: OverlayLayer?, placement: CGAffineTransform)], width: Int, height: Int) {
+        guard width > 0, height > 0 else { return nil }
+        var labels = Data(count: width * height), isEmpty = true
+        labels.withUnsafeMutableBytes { bytes in
+            for (layer, placement) in layers {
+                let determinant = placement.a * placement.d - placement.b * placement.c
+                guard let layer, determinant.isFinite, determinant != 0, placement.tx.isFinite, placement.ty.isFinite else { continue }
+                var reached = CGRect.null
+                layer.forEachSetPixel { pixel in
+                    let own = CGRect(x: pixel % layer.width, y: pixel / layer.width, width: 1, height: 1)
+                    reached = reached.union(own.applying(placement))
+                    let centre = CGPoint(x: own.midX, y: own.midY).applying(placement)
+                    guard centre.x >= 0, centre.y >= 0, centre.x < CGFloat(width), centre.y < CGFloat(height) else { return }
+                    bytes[Int(centre.y) * width + Int(centre.x)] = Self.label
+                    isEmpty = false
+                }
+                reached = reached.intersection(CGRect(x: 0, y: 0, width: width, height: height)).integral
+                guard !reached.isEmpty else { continue }
+                let back = placement.inverted()
+                layer.labels.withUnsafeBytes { own in
+                    for y in Int(reached.minY)..<Int(reached.maxY) {
+                        for x in Int(reached.minX)..<Int(reached.maxX) {
+                            let from = CGPoint(x: CGFloat(x) + 0.5, y: CGFloat(y) + 0.5).applying(back)
+                            guard from.x >= 0, from.y >= 0, from.x < CGFloat(layer.width), from.y < CGFloat(layer.height),
+                                  own[Int(from.y) * layer.width + Int(from.x)] != 0 else { continue }
+                            bytes[y * width + x] = Self.label
+                            isEmpty = false
+                        }
+                    }
+                }
+            }
+        }
+        if isEmpty { return nil }
+        self.init(width: width, height: height, labels: labels)
+    }
+
+    private func forEachSetPixel(_ body: (Int) -> Void) {
+        labels.withUnsafeBytes { bytes in
+            for pixel in bytes.indices where bytes[pixel] != 0 { body(pixel) }
+        }
+    }
+
+    // MARK: The layer over what is shown
+
+    /// The colours of the labels, RGBA, 256 of them: an overlay takes the
+    /// colour the picture gives its brightest value.
+    public static func palette(red: UInt8, green: UInt8, blue: UInt8) -> Data {
+        var palette = Data(count: 1024)
+        palette.replaceSubrange(Int(label) * 4 ..< Int(label) * 4 + 4, with: [red, green, blue, 255])
+        return palette
+    }
+
+    /// Paints the layer white in a picture of the image, 8 bits a sample, rows
+    /// without padding.
+    public func paint(_ picture: UnsafeMutablePointer<UInt8>, samplesPerPixel: Int) {
+        forEachSetPixel { pixel in
+            for sample in 0..<samplesPerPixel { picture[pixel * samplesPerPixel + sample] = 0xFF }
+        }
+    }
+
+    /// Writes the layer in a copy of the image's samples that leaves the app as
+    /// grey values: at the value its window shows white and no sample passes,
+    /// the lowest one for an image shown inverted (MONOCHROME1). Whatever the
+    /// samples are - rescaled, the output of a VOI LUT, SUV - it is in their scale.
+    public func write(into samples: UnsafeMutablePointer<Float>, level: Float, window: Float, inverted: Bool) {
+        let half = abs(window) / 2
+        var white = inverted ? level - half : level + half
+        for pixel in 0..<width * height where samples[pixel].isFinite {
+            white = inverted ? min(white, samples[pixel]) : max(white, samples[pixel])
+        }
+        guard white.isFinite else { return }
+        forEachSetPixel { samples[$0] = white }
+    }
+
+    // MARK: The layer after the image's pixels were moved
+
+    /// The layer over the image flipped or turned by `operation`.
+    public func turned(by operation: SeriesTransforms.Operation) -> OverlayLayer {
+        let mapping = operation.mapping(width: width, height: height)
+        let outWidth = operation.swapsAxes ? height : width, outHeight = operation.swapsAxes ? width : height
+        var turned = Data(count: labels.count)
+        forEachSetPixel { pixel in
+            let centre = CGPoint(x: Double(pixel % width) + 0.5, y: Double(pixel / width) + 0.5).applying(mapping)
+            turned[Int(centre.y) * outWidth + Int(centre.x)] = Self.label
+        }
+        return OverlayLayer(width: outWidth, height: outHeight, labels: turned)
+    }
+
+    /// The layer over the image whose content was moved `x` columns and `y`
+    /// rows; what leaves the image is cut.
+    public func moved(x: Int, y: Int) -> OverlayLayer {
+        guard x != 0 || y != 0 else { return self }
+        var moved = Data(count: labels.count)
+        forEachSetPixel { pixel in
+            let column = pixel % width + x, row = pixel / width + y
+            if (0..<width).contains(column), (0..<height).contains(row) { moved[row * width + column] = Self.label }
+        }
+        return OverlayLayer(width: width, height: height, labels: moved)
     }
 }

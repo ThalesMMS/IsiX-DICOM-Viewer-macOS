@@ -220,6 +220,7 @@ extension ROI {
 
         case .tMesure, .tArrow:
             if _points.count > 2 { _type = .tOPolygon }
+            let reference = _type == .tMesure ? lengthAngleReference : nil
             setROIColor(_opacity)
             ROIGL.lineWidth(thick * bsf)
 
@@ -228,9 +229,19 @@ extension ROI {
                 if thick > 5 { thick = 5 }
                 drawArrow(scaleValue, offsetx, offsety, thick, bsf)
             } else {
-                ROIGL.begin(ROIGL.lineStrip)
-                for case let pt as MyPoint in _points { ROIGL.vertex2f((pt.x - offsetx) * scaleValue, (pt.y - offsety) * scaleValue) }
-                ROIGL.end()
+                func strokeLine() {
+                    ROIGL.begin(ROIGL.lineStrip)
+                    for case let pt as MyPoint in _points { ROIGL.vertex2f((pt.x - offsetx) * scaleValue, (pt.y - offsety) * scaleValue) }
+                    ROIGL.end()
+                }
+                if reference === self {
+                    ROIGL.color4f(1, 1, 0, 0.5)
+                    ROIGL.lineWidth(3 * thick * bsf)
+                    strokeLine()
+                    setROIColor(_opacity)
+                    ROIGL.lineWidth(thick * bsf)
+                }
+                strokeLine()
                 ROIGL.pointSize(thick * bsf)
                 ROIGL.begin(ROIGL.points)
                 for case let pt as MyPoint in _points { ROIGL.vertex2f((pt.x - offsetx) * scaleValue, (pt.y - offsety) * scaleValue) }
@@ -257,7 +268,7 @@ extension ROI {
 
             ROIGL.lineWidth(1.0 * bsf)
             ROIGL.color3f(1.0, 1.0, 1.0)
-            if labelled() { labelLength() }
+            if labelled() { labelLength(reference: reference) }
 
         case .tROI:
             setROIColor(_opacity)
@@ -784,12 +795,7 @@ extension ROI {
         ROIGL.end()
         dropPointsAfterFourth()
 
-        var angle: Float = 0
-        if _points.count > 3 {
-            angle = ROIPlanarGeometry.acuteAngle(betweenLine: myPoint(0).point, myPoint(1).point, andLine: myPoint(2).point, myPoint(3).point,
-                                                 spacingX: _pixelSpacingX, spacingY: _pixelSpacingY)
-        }
-        if labelled() { labelDynamicAngle(angle) }
+        if labelled() { labelDynamicAngle(measuredAngle ?? 0) }
         if isSelectedOrDrawing && highlightIfSelected {
             drawHandles(scaleValue, offsetx, offsety, thick, bsf, size: ROI.handleSize(thick, bsf))
         }

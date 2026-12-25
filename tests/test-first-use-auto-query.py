@@ -56,6 +56,10 @@ final class TestDefaults: PreferenceStore, @unchecked Sendable {
     func set(_ value: Any?, forKey key: String) { values[key] = value }
     func isGivenAsLaunchArgument(_ key: String) -> Bool { false }
 }
+enum ProtectedMode {
+    nonisolated(unsafe) static var isActive = false
+    static func skip(_ service: StaticString) {}
+}
 @MainActor
 enum DatabaseFirstUse { static var hasPendingChoice = true }
 @MainActor
@@ -72,7 +76,7 @@ final class WaitRendering {
 @MainActor
 final class QueryController {
     static var current: QueryController?
-    static var creations = 0
+    static var creations = 0, refreshes = 0
     let logs: QueryLogController
     static func currentAuto() -> QueryController? { current }
     init?(autoQuery: Bool) {
@@ -83,7 +87,7 @@ final class QueryController {
         logs.automaticallyPreparesContent = true
         logs.awakeFromNib()
     }
-    func switchAutoRetrieving(_ sender: Any) {}
+    func refreshAutoQR(_ sender: Any?) { QueryController.refreshes += 1 }
 }
 @MainActor
 enum ICloudDriveDetector { static func performStartupICloudDriveTasks(_ browser: Any) {} }
@@ -134,6 +138,8 @@ func ClearQuery() { QueryController.current = nil }
 @MainActor
 func QueryCreations() -> Int { QueryController.creations }
 @MainActor
+func QueryRefreshes() -> Int { QueryController.refreshes }
+@MainActor
 func CurrentQueryLog() -> NSArrayController? { QueryController.current?.logs }
 '''
 
@@ -183,6 +189,7 @@ SetPendingChoice(false)
 browser.completeFirstUseDatabaseSetup()
 drainEvents("database chosen")
 require(QueryCreations() == 1, "saved auto-query did not resume after setup")
+require(QueryRefreshes() == 1, "the instances were not all asked to query at the restart")
 require(CurrentQueryLog()?.managedObjectContext === context, "query log uses the wrong context")
 require((CurrentQueryLog()?.arrangedObjects as? NSArray)?.count == 1, "query log did not fetch the real store")
 browser.completeFirstUseDatabaseSetup()
@@ -192,6 +199,17 @@ browser.startWindow()
 drainEvents("existing installation")
 require(QueryCreations() == 2, "ordinary startup no longer restores auto-query")
 ClearQuery()
+// Protected mode retrieves nothing and leaves the preferences as they are.
+ProtectedMode.isActive = true
+ConfigureDefaults(true, true, true)
+browser.startWindow()
+drainEvents("protected mode")
+require(QueryCreations() == 2, "auto-query restarted in protected mode")
+ConfigureDefaults(false, true, true)
+browser.startWindow()
+require(RetrievalPreference(), "protected mode changed the retrieval preference")
+ProtectedMode.isActive = false
+ConfigureDefaults(true, true, true)
 browser.database = nil
 browser.startWindow()
 drainEvents("database failed to open")

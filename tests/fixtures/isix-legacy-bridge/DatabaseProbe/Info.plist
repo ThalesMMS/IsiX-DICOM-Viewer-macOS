@@ -18,6 +18,9 @@
 		<string>Database Probe Refused State</string>
 		<string>Database Probe Read-only Attribute</string>
 		<string>Database Probe Viewer Export</string>
+		<string>Database Probe Export To Files</string>
+		<string>Database Probe File List</string>
+		<string>Database Probe Compressed Object</string>
 	</array>
 	<key>NSPrincipalClass</key>
 	<string>DatabaseProbeFilter</string>

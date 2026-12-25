@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Surface Rendering 3D points pick the iso actor, not the camera focal plane."""
+"""Surface Rendering 3D points pick the iso actor, not the camera focal plane.
+
+Delete removes the selected point and, without one, leaves the camera as it is."""
 from pathlib import Path
 import re
 import sys
@@ -66,8 +68,24 @@ if 'SetPickable(wasPickable' not in picker:
     failures.append('iso actors are left pickable, so the 3D-point tool would select the surface instead of a sphere')
 
 convert = swift_method(view, 'func convert3Dto2Dpoint(')
-if 'SRSurfacePointGeometry.voxel(' not in convert:
+voxel = swift_method(view, 'func seriesVoxel(')
+if 'seriesVoxel(' not in convert or 'SRSurfacePointGeometry.voxel(' not in voxel:
     failures.append('convert3Dto2Dpoint no longer uses SRSurfacePointGeometry for the exported voxel')
+if re.search(r'\biso\b|\bBiso\b|\bsurfaces\b', convert + voxel):
+    failures.append('the voxel of a world point depends on the surfaces shown, and is wrong without the first one')
+
+add = swift_method(strip(sources.class_text('SRController')), 'func add2DPoint(')
+if 'seriesVoxel(' not in add or 'voxel.slice' not in add:
+    failures.append('the 2D point is not on the slice of the voxel under the 3D point')
+if 'voxel.roiPoint' not in add:
+    failures.append('the 2D point is not at the centre of its pixel, half a pixel off when it is read back')
+down = swift_method(view, 'override func mouseDown(')
+if 'seriesVoxel(' not in down:
+    failures.append('the double click does not take the voxel of the series')
+if 'userInfo: voxel.displayedPoint' not in down or 'pacing' in down:
+    failures.append('the double click tells the viewers millimetres, which they read as pixels')
+if '(0..<pixList.count).contains(voxel.slice)' not in down:
+    failures.append('a double click beyond the slices, on a fused surface, leaves the 2D viewer without an image')
 
 surface = actors[actors.find('- (IsiXVTKActor *)surfaceAtValue:'):]
 if 'actor->PickableOff();' not in surface[:surface.find('\n}\n')]:
@@ -81,6 +99,14 @@ else:
         failures.append('SRView throws a 3D point from view points, not VTK backing pixels')
 if 'WorldPointPicker' in swift_method(view, 'override func mouseDown('):
     failures.append('mouseDown still uses vtkWorldPointPicker for the surface click')
+
+keys = swift_method(view, 'override func keyDown(')
+branch = keys[keys.find('NSDeleteFunctionKey'):]
+branch = branch[branch.find('{') + 1:branch.find('} else {\n            super.keyDown')]
+if ' '.join(branch.split()) != 'if isAny3DPointSelected() { removeSelected3DPoint() }':
+    failures.append('Delete does something else than remove the selected 3D point: ' + ' '.join(branch.split()))
+if '@objc(yaw:)' not in view:
+    failures.append('SRView no longer answers to yaw:, which plugins of the former SDK may send')
 
 if failures:
     print('FAIL:', *failures, sep='\n', file=sys.stderr)

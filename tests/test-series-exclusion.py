@@ -77,6 +77,13 @@ let none = RetrievePlan(order: .asListed)
 none.exclude(matching: ["scout"])
 none.add(series: "2.1", number: 1, instances: 1, description: "Axial")
 check(none.wholeStudySuffices, "nothing left out, the node's order: the whole study")
+none.markSeriesListed(partial: true)
+check(!none.wholeStudySuffices && !none.allowsWholeStudy && none.orderedSeries == ["2.1"],
+      "an unlisted series could match the rule, even when none of the listed ones do")
+let unrestricted = RetrievePlan(order: .asListed)
+unrestricted.add(series: "2.1", number: 1, instances: 1, description: "Axial")
+unrestricted.markSeriesListed(partial: true)
+check(unrestricted.allowsWholeStudy && unrestricted.wholeStudySuffices, "without exclusion rules a whole study is safe")
 let all = RetrievePlan(order: .seriesNumber)
 all.exclude(matching: ["scout", "loc"])
 all.add(series: "3.1", number: 1, instances: 1, description: "SCOUT")
@@ -97,6 +104,10 @@ check(!m.needsAttention, "a left-out series is no failure")
 check(m.scopeExpectedCount == 4 && m.scopeImportedCount == 4 && m.expectedCount == 6, "the scope")
 check(!m.isComplete && m.summary.contains("the study is not complete") && m.summary.contains("\"Scout\" (rule \"scout\")"), m.summary)
 check(m.excludedSeries == ["1.2": ["Scout", "scout"]], "recorded")
+check(!m.isSatisfied && m.isSatisfied(leavingOut: P.stillExcluded(m.excludedSeries, rules: ["localizer", "SCOUT"])),
+      "nothing left to ask for while a rule still leaves the scout out")
+check(P.stillExcluded(m.excludedSeries, rules: []).isEmpty && !m.isSatisfied(leavingOut: P.stillExcluded(m.excludedSeries, rules: ["localizer"])),
+      "the rule has gone: the scout is asked for")
 m.exclude(series: [:])
 check(m.excludedSeries.isEmpty && m.needsAttention && m.scopeExpectedCount == 6, "an attempt without rules misses the scout")
 m.finish()
@@ -145,7 +156,7 @@ check('if plan.wholeStudySuffices || (ordered.isEmpty && !plan.excludesEverythin
 check('!(plan?.isExcluded(series: seriesUID) ?? false)' in retrieve, 'no instance of a left-out series')
 check(retrieve.index('inventory.exclude(series: excluded)') < retrieve.index('inventory.unreceivedSeries'),
       'the exclusion is recorded before the second pass')
-check('if !succeeded && !whole && excluded.isEmpty {\n                session.enqueue(base)' in retrieve,
+check('if !succeeded && !whole && plan?.allowsWholeStudy != false {\n                session.enqueue(base)' in retrieve,
       'a failed listing does not bring back what the rules leave out')
 check('noteExcludedSeries(excluded, everything: plan?.excludesEverything ?? false)' in retrieve and
       'noteExplicitRetrieveOfSeriesExcluded(byRule: rule)' in retrieve, 'the operator is told')
@@ -156,6 +167,16 @@ check('noSmartMode ? [] : RetrievePlan.exclusionRules(forStoredValue:' in wado a
       'if plan.excludesEverything {' in wado and wado.count('noteExcludedSeries(') == 3, 'WADO-URI rules, nothing to ask, told')
 query = (root / 'Horos/Sources/QueryController+Retrieve.swift').read_text(encoding='utf-8')
 check('expected = inventory.scopeExpectedCount\n' in query and 'localCount = inventory.scopeImportedCount' in query, 'the viewing state settles on the scope')
+# The automatic query and a retrieve of what is missing do not ask again for a
+# study that lacks only what the rules leave out; the Local column does not call it complete.
+ports = (root / 'Horos/Sources/QueryWindowAutoQueryPorts.swift').read_text(encoding='utf-8')
+column = (root / 'Horos/Sources/QueryController+Results.swift').read_text(encoding='utf-8')
+rules = block('private var seriesExclusionRules: [String]')
+check('isSatisfied: node.leavesNothingToAsk(inventory))' in ports and 'node?.leavesNothingToAsk(inventory) != true || listingShort' in query
+      and 'value.completeButExpectedAbsences = (current && inventory.isSatisfied) || judged' in column,
+      'a study that lacks only series its rules leave out is asked for on every cycle, or called complete')
+check('DICOMwebSources.node(forServer: parameters)?.excludedSeries' in rules and 'parameters[RetrievePlan.wadoExclusionKey]' in rules
+      and 'DICOMRetrieveMode.wado.rawValue' in rules, 'the rules are not those the retrieve would follow now')
 editor = (root / 'Horos/Sources/DICOMwebNodeEditor.swift').read_text()
 check('node.excludedSeries = RetrievePlan.exclusionRules(forStoredValue: text)' in editor, 'the DICOMweb table edits the rules')
 pane = (root / 'Preference Panes/OSILocationsPreferencePane/OSILocationsPreferencePanePref.swift').read_text()

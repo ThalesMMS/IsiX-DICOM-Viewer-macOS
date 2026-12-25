@@ -109,3 +109,115 @@ public enum ImageAnnotationText {
         return .other
     }
 }
+
+/// The DICOM fields that say where an image is in its series and in the
+/// patient, and what its grid of pixels is. An image generated from another
+/// has the other fields of its source, and not these.
+public enum ImagePlaceField: Sendable {
+    case sliceThickness, instanceNumber, imagePosition, sliceLocation
+    case imageOrientation, pixelSpacing, spacingBetweenSlices, rows, columns
+
+    public init?(group: Int32, element: Int32) {
+        switch (group, element) {
+        case (0x0018, 0x0050): self = .sliceThickness
+        case (0x0020, 0x0013): self = .instanceNumber
+        case (0x0020, 0x0032): self = .imagePosition
+        case (0x0020, 0x1041): self = .sliceLocation
+        case (0x0020, 0x0037): self = .imageOrientation
+        case (0x0028, 0x0030): self = .pixelSpacing
+        case (0x0018, 0x0088): self = .spacingBetweenSlices
+        case (0x0028, 0x0010): self = .rows
+        case (0x0028, 0x0011): self = .columns
+        default: return nil
+        }
+    }
+}
+
+/// The place of a generated image, in mm, and its grid of pixels.
+public struct ImagePlace: Sendable {
+    let thickness: Double, position: [Double], location: Double
+    let orientation: [Double], spacingX: Double, spacingY: Double, interval: Double, width: Int, height: Int
+
+    /// `orientation` starts with the cosines of the rows and those of the
+    /// columns; `interval` is zero while the distance to the next image is not known.
+    public init(thickness: Double, position: [Double], location: Double, orientation: [Double],
+                spacingX: Double, spacingY: Double, interval: Double, width: Int, height: Int) {
+        self.thickness = thickness
+        self.position = position
+        self.location = location
+        self.orientation = orientation
+        self.spacingX = spacingX
+        self.spacingY = spacingY
+        self.interval = interval
+        self.width = width
+        self.height = height
+    }
+
+    /// The field as the annotations show it when it comes from a file; nil
+    /// when the image has none: it is no file's, so it has no number.
+    func text(of field: ImagePlaceField) -> String? {
+        switch field {
+        case .sliceThickness: thickness > 0 ? ImageAnnotationText.decimal(Float(thickness)) : nil
+        // Computed coordinates and cosines: one that is zero but for the rounding is shown as zero.
+        case .imagePosition: ImageAnnotationText.joined(position.map(Self.computed))
+        case .sliceLocation: ImageAnnotationText.decimal(Float(location))
+        case .instanceNumber: nil
+        case .imageOrientation: ImageAnnotationText.joined(orientation.prefix(6).map(Self.computed))
+        // The distance between the rows comes first.
+        case .pixelSpacing: spacingX > 0 && spacingY > 0 ? ImageAnnotationText.joined([spacingY, spacingX].map { ImageAnnotationText.decimal(Float($0)) }) : nil
+        case .spacingBetweenSlices: interval != 0 ? ImageAnnotationText.decimal(Float(abs(interval))) : nil
+        case .rows: height > 0 ? String(height) : nil
+        case .columns: width > 0 ? String(width) : nil
+        }
+    }
+
+    private static func computed(_ value: Double) -> String {
+        ImageAnnotationText.decimal(abs(value) < 1e-6 ? 0 : Float(value))
+    }
+}
+
+/// Which texts of a line of the annotations are place fields, noted as the
+/// line is built from the template: afterwards it is only texts.
+public final class AnnotationPlaceFields: Sendable {
+    let fields: [Int: ImagePlaceField], hasOtherContent: Bool
+
+    /// `fields` by their place in the line; `hasOtherContent` says that another field of the line has a value.
+    public init(_ fields: [Int: ImagePlaceField], hasOtherContent: Bool) {
+        self.fields = fields
+        self.hasOtherContent = hasOtherContent
+    }
+
+    /// The line for an image at `place`, or with these fields empty for one
+    /// without; nil when nothing in it has a value any more, as such a line is not shown. `numbered` leaves the
+    /// number as it is, for an image that is the same slice in another series.
+    public func line(_ texts: [Any], at place: ImagePlace?, numbered: Bool = false) -> [Any]? {
+        var texts = texts, hasContent = hasOtherContent
+        for (index, field) in fields where texts.indices.contains(index) {
+            if numbered && field == .instanceNumber {
+                if texts[index] as? String != ImageAnnotationText.shown(nil).text { hasContent = true }
+                continue
+            }
+            let shown = ImageAnnotationText.shown(place?.text(of: field))
+            texts[index] = shown.text
+            if shown.isContent { hasContent = true }
+        }
+        return hasContent ? texts : nil
+    }
+
+    /// The line for the same image turned or mirrored in its own plane, now at
+    /// `place`: its corner, its axes and its grid are others. Its number, its
+    /// thickness and where the slice is in the series stay as the file says
+    /// them, and so does a field the file has no value for: a radiograph has
+    /// no position to tell, whatever its pixels are placed by.
+    public func line(_ texts: [Any], turnedTo place: ImagePlace) -> [Any] {
+        var texts = texts
+        for (index, field) in fields where texts.indices.contains(index) && texts[index] as? String != ImageAnnotationText.shown(nil).text {
+            switch field {
+            case .imagePosition, .imageOrientation, .pixelSpacing, .rows, .columns:
+                if let text = place.text(of: field) { texts[index] = text }
+            case .sliceThickness, .instanceNumber, .sliceLocation, .spacingBetweenSlices: break
+            }
+        }
+        return texts
+    }
+}

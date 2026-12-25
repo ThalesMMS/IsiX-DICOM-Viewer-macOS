@@ -355,6 +355,186 @@ public enum ImportShortfall {
     }
 }
 
+/// The SRs of the app that are written over their own file, by the series
+/// description that names them. The annotations SR is not one: each version of
+/// it has a file of its own.
+public enum OwnReportKind: Equatable, Sendable {
+    case report, rois, windowsState
+
+    /// Whether another content makes it another instance, which names those it
+    /// takes the place of (OwnReportLineage). The windows are not sent to be
+    /// read elsewhere, and earlier versions of the app gave no SR another UID.
+    public var renewsInstance: Bool { self != .windowsState }
+
+    public init?(seriesDescription: String?) {
+        switch seriesDescription {
+        case "OsiriX Report SR": self = .report
+        case "OsiriX ROI SR": self = .rois
+        case "OsiriX WindowsState SR": self = .windowsState
+        default: return nil
+        }
+    }
+}
+
+/// Which instance a report or the ROIs of an image are in one of their files,
+/// and which ones it takes the place of. A node can have all of them, and give
+/// them back in any order: they are one report, of which the database keeps one.
+public struct OwnReportLineage: Equatable, Sendable {
+    public let instance: String
+    /// Its predecessor documents. The app writes two, the first version, which
+    /// all of them name, and the one before; so two versions made of one on two
+    /// computers are known for versions of one report.
+    public let replaced: [String]
+
+    public init(instance: String, replaced: [String]) {
+        let padding = CharacterSet(charactersIn: "\0 ")
+        self.instance = instance.trimmingCharacters(in: padding)
+        self.replaced = replaced.map { $0.trimmingCharacters(in: padding) }.filter { !$0.isEmpty }
+    }
+
+    public func isSameReport(as other: OwnReportLineage) -> Bool {
+        !Set(replaced + [instance]).isDisjoint(with: other.replaced + [other.instance])
+    }
+
+    /// What an import does with this version when the database has `stored`:
+    /// nil when neither says it takes the place of the other.
+    public func arrival(over stored: OwnReportLineage) -> OwnReportArrival? {
+        if instance == stored.instance { return nil }
+        if replaced.contains(stored.instance) { return .replaces }
+        return stored.replaced.contains(instance) ? .keepsStored : nil
+    }
+
+    /// Those of `versions` whose place another one of them takes, by their index.
+    public static func replaced(among versions: [OwnReportLineage?]) -> IndexSet {
+        IndexSet(versions.indices.filter { index in
+            versions.contains { version in version.map { $0.instance != versions[index]?.instance && $0.replaced.contains(versions[index]?.instance ?? "") } ?? false }
+        })
+    }
+
+    /// Whether `contents` is what a file has as `stored`, where a value of an
+    /// odd length has one more byte.
+    public static func isSame(_ contents: Data?, asStored stored: Data?) -> Bool {
+        let contents = contents ?? Data(), stored = stored ?? Data()
+        return contents == stored || (contents.count % 2 == 1 && contents + [0] == stored)
+    }
+}
+
+/// When a version of one of those SRs was written, as its header says.
+public struct OwnReportVersion: Equatable, Sendable {
+    /// Its Instance Creation Date and Time. The app sets them each time it
+    /// writes the SR; earlier versions of it left those of the first writing.
+    public let created: Date?
+    /// Its Content Date and Time: of the ROIs and the windows, when they were
+    /// written, by every version of the app; of a report, when its document was
+    /// modified, which can be long before it was attached.
+    public let content: Date?
+
+    /// From the DA, TM and Timezone Offset From UTC values of the header. The
+    /// times of a file without an offset are taken in `timeZone`.
+    public init(creationDate: String?, creationTime: String?, contentDate: String?, contentTime: String?,
+                timezoneOffset: String?, timeZone: TimeZone = NSTimeZone.default) {
+        let zone = Self.timeZone(offset: timezoneOffset) ?? timeZone
+        created = Self.instant(date: creationDate, time: creationTime, timeZone: zone)
+        content = Self.instant(date: contentDate, time: contentTime, timeZone: zone)
+    }
+
+    /// Whether a document modified at `date` was edited after this version of
+    /// its report was written: after the SR was made, and after the document in
+    /// it, whose date has whole seconds. A version without dates says nothing.
+    public func isOlder(thanDocumentModifiedAt date: Date) -> Bool {
+        if created == nil && content == nil { return false }
+        let second = Date(timeIntervalSinceReferenceDate: date.timeIntervalSinceReferenceDate.rounded(.down))
+        return created.map { $0 < date } ?? true && content.map { $0 < second } ?? true
+    }
+
+    /// The date the database gives an SR of the app: the instant, to the
+    /// second, of a content date and time whose time zone the header says. Nil
+    /// for an SR of the app that does not say it, as earlier versions wrote
+    /// them, and for any other object: their dates are read as local ones.
+    public static func filedDate(seriesDescription: String?, contentDate: String?, contentTime: String?, timezoneOffset: String?) -> Date? {
+        guard OwnReportKind(seriesDescription: seriesDescription) != nil || seriesDescription == AnnotationsSRSuccession.seriesName,
+              let zone = timeZone(offset: timezoneOffset) else { return nil }
+        return instant(date: contentDate, time: contentTime, timeZone: zone).map {
+            Date(timeIntervalSinceReferenceDate: $0.timeIntervalSinceReferenceDate.rounded(.down))
+        }
+    }
+
+    /// The Timezone Offset From UTC of `timeZone` at `date`: +HHMM or -HHMM.
+    public static func timezoneOffset(at date: Date, timeZone: TimeZone = NSTimeZone.default) -> String {
+        let minutes = timeZone.secondsFromGMT(for: date) / 60
+        return String(format: "%@%02ld%02ld", minutes < 0 ? "-" : "+", abs(minutes) / 60, abs(minutes) % 60)
+    }
+
+    private static func timeZone(offset: String?) -> TimeZone? {
+        guard let offset = offset?.trimmingCharacters(in: .whitespaces), offset.utf8.count == 5,
+              let sign = offset.first, sign == "+" || sign == "-",
+              let value = digits(offset.dropFirst()), value % 100 < 60 else { return nil }
+        let seconds = (value / 100 * 60 + value % 100) * 60
+        return TimeZone(secondsFromGMT: sign == "-" ? -seconds : seconds)
+    }
+
+    /// The instant of a DA value and a TM value, HH, HHMM or HHMMSS with up to
+    /// six digits of fraction; nil when either is absent or is not one.
+    private static func instant(date: String?, time: String?, timeZone: TimeZone) -> Date? {
+        guard let date = date?.trimmingCharacters(in: .whitespaces), date.utf8.count == 8, let day = digits(date[...]),
+              let time = time?.trimmingCharacters(in: .whitespaces) else { return nil }
+        let parts = time.split(separator: ".", omittingEmptySubsequences: false)
+        guard let whole = parts.first, parts.count <= 2, [2, 4, 6].contains(whole.utf8.count),
+              let clock = digits(whole + String(repeating: "0", count: 6 - whole.utf8.count)) else { return nil }
+        var fraction = 0.0
+        if parts.count == 2 {
+            guard (1...6).contains(parts[1].utf8.count), let value = digits(parts[1]) else { return nil }
+            fraction = Double(value) / pow(10, Double(parts[1].utf8.count))
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let components = DateComponents(year: day / 10_000, month: day / 100 % 100, day: day % 100,
+                                        hour: clock / 10_000, minute: clock / 100 % 100, second: clock % 100)
+        guard (1...12).contains(components.month!), (1...31).contains(components.day!), components.hour! < 24,
+              components.minute! < 60, components.second! <= 60 else { return nil }
+        return calendar.date(from: components)?.addingTimeInterval(fraction)
+    }
+
+    private static func digits(_ text: Substring) -> Int? {
+        text.utf8.allSatisfy { (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) } ? Int(text) : nil
+    }
+}
+
+/// What an import does with a file of one of the app's own SRs that the
+/// database has in another file.
+public enum OwnReportArrival: Equatable, Sendable {
+    /// The stored version is newer: it stays, and the file that arrived goes.
+    case keepsStored
+    /// The file that arrived takes the row, and the stored one goes.
+    case replaces
+    /// The file that arrived takes the row, but nothing says which is newer:
+    /// the stored file, which may be the only copy of its document, stays on disk.
+    case replacesKeepingFile
+
+    /// A nil version is that of a file that cannot be read. ROIs and windows go
+    /// by the later of their two dates, since an earlier version of the app that
+    /// writes them again renews only the content date. A report goes by its
+    /// creation date alone: its content date says nothing of when it was
+    /// attached. Two reports of the same creation date are the same version, or
+    /// versions an earlier app wrote; `sameDocument`, which reads both files, is
+    /// asked only then.
+    public static func decide(_ kind: OwnReportKind, received: OwnReportVersion?, stored: OwnReportVersion?,
+                              sameDocument: () -> Bool) -> OwnReportArrival {
+        guard let received, let stored else { return .replaces }
+        switch kind {
+        case .rois, .windowsState:
+            guard let arriving = [received.created, received.content].compactMap({ $0 }).max(),
+                  let existing = [stored.created, stored.content].compactMap({ $0 }).max() else { return .replaces }
+            return arriving < existing ? .keepsStored : .replaces
+        case .report:
+            if let arriving = received.created, let existing = stored.created, arriving != existing {
+                return arriving < existing ? .keepsStored : .replaces
+            }
+            return sameDocument() ? .replaces : .replacesKeepingFile
+        }
+    }
+}
+
 /// How an import matches a described file to the studies already in the
 /// database, and what a study keeps of the files that join it, decided on
 /// values. The indexer reads the values from the file's dictionary and the
@@ -367,6 +547,13 @@ public enum ImportShortfall {
 /// A multiframe volume indexed when each such file was a series of its own is
 /// found in that series, by the key it had then (staysInFormerSeries).
 public enum ImportMatching {
+    /// Whether a file is not DICOM and nothing in its name identifies a study, as
+    /// one the database knows only by a short number. An empty identifier is no
+    /// identifier: such files have nothing to do with each other.
+    public static func namesNoStudy(fileType: String?, studyID: String?) -> Bool {
+        fileType?.hasPrefix("DICOM") != true && (studyID ?? "").isEmpty
+    }
+
     /// Whether a file belongs to the patient of a study: the patient UIDs
     /// compare equal ignoring case, diacritics and width. A file without a
     /// patient UID belongs to any study, and a study without one to no file
@@ -375,6 +562,17 @@ public enum ImportMatching {
         guard let file else { return true }
         guard let study else { return false }
         return (file as NSString).compare(study, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) == .orderedSame
+    }
+
+    /// Whether a study identifier ends in the key of a file or of a folder,
+    /// sixteen hexadecimal digits after a hyphen, as the app names the study of
+    /// a file that has none (a volume, an image). No other patient has a study of
+    /// it, and the names of its patient may be older than the study's: the app's
+    /// own reports of a volume have the number it was once listed by.
+    public static func namesStudyByKey(_ studyID: String?) -> Bool {
+        guard let studyID, let hyphen = studyID.lastIndex(of: "-") else { return false }
+        let key = studyID[studyID.index(after: hyphen)...].utf8
+        return key.count == 16 && key.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
     }
 
     /// Whether a study holds nothing but the "No Autodeletion" series, the
@@ -412,11 +610,32 @@ public enum ImportMatching {
         ((name as NSString?)?.length ?? 0) == 0 || same(name, "unnamed")
     }
 
-    /// Whether a report or a PDF read again writes a value of its file over
-    /// the study's: only a value that says something, which a report made
-    /// from the study's own fields may not repeat.
-    public static func rereadReportWrites(_ value: String?, isDescription: Bool = false) -> Bool {
-        ((value as NSString?)?.length ?? 0) != 0 && !(isDescription && same(value, "unnamed"))
+    /// A text of a file that its study has a field for, by what the reader
+    /// gives when the file does not have it: nothing, "unnamed" or "0".
+    public enum StudyText: Sendable {
+        case plain, description, studyID
+    }
+
+    /// Whether a file that joins a study the database has, and is read for
+    /// its fields, writes one of them over the study's: only a value that says
+    /// something. A series made by another program, a capture or a report may
+    /// not repeat what the exam says of itself, and the study keeps it.
+    public static func studyTakes(_ value: String?, _ kind: StudyText = .plain) -> Bool {
+        guard ((value as NSString?)?.length ?? 0) != 0 else { return false }
+        switch kind {
+        case .plain: return true
+        case .description: return !same(value, "unnamed")
+        case .studyID: return !same(value, "0")
+        }
+    }
+
+    /// Whether a file read again empties the fields of its study it does not
+    /// have. One the database already had (`hasInstance`), written again here,
+    /// as Modify DICOM does, or by a client of the shared database: a field it
+    /// lost was taken out. Not one the user brings a second time (`isImported`),
+    /// nor a report, which never had them all.
+    public static func rereadEmpties(hasInstance: Bool, isImported: Bool, isReport: Bool) -> Bool {
+        hasInstance && !isImported && !isReport
     }
 
     /// The series whose rows a file read into `series` may already have:

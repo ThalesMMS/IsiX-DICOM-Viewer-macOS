@@ -54,6 +54,35 @@ struct VesselPathAssistantTests {
         #expect(!path.needsChecking)
     }
 
+    @Test func anAirwayIsTracedFromTheFirstSliceToTheLast() async throws {
+        // Air (-1000 HU) within 7 mm of a curved axis that crosses the whole
+        // volume, 56 × 56 × 70 voxels of 1 mm, in soft tissue: a trachea on the
+        // first slice of a chest CT. From a point there the path was the
+        // straight line between the two points, through the wall.
+        let depth = 70
+        func axis(_ z: Float) -> SIMD3<Float> { SIMD3(20 + 16 * sin(z / Float(depth - 1) * .pi), 27.5, z) }
+        var voxels = [Float](repeating: 40, count: 56 * 56 * depth)
+        for z in 0..<depth {
+            let centre = axis(Float(z))
+            for y in 0..<56 { for x in 0..<56 {
+                let dx = Float(x) - centre.x, dy = Float(y) - centre.y
+                if dx * dx + dy * dy <= 49 { voxels[(z * 56 + y) * 56 + x] = -1000 }
+            } }
+        }
+        let airway = VesselVolume(copying: voxels, width: 56, height: 56, depth: depth, spacing: SIMD3(repeating: 1))
+        let line = (0...(4 * (depth - 1))).map { axis(Float($0) / 4) }
+        func offAxis(_ p: SIMD3<Float>) -> Float { line.map { (($0 - p) * ($0 - p)).sum().squareRoot() }.min()! }
+
+        let last = Float(depth - 1)
+        for (from, to) in [(Float(0), Float(40)), (0, last), (last, 0), (last, 30)] {
+            let path = try await VesselPathAssistant.trace(through: [axis(from), axis(to)], in: airway)
+            #expect(path.failures.isEmpty)
+            let nodes = try #require(path.segmentNodes.first ?? nil)
+            let worst = nodes.map(offAxis).max() ?? 0
+            #expect(nodes.count > 2 && worst < 1.5, "from the slice \(from) to \(to): \(nodes.count) nodes, up to \(worst) mm off the axis")
+        }
+    }
+
     @Test func theFormerAssistantIsResampledAsTheCurvedMPRResampledIt() {
         // No voxels are read: the sizes alone.
         func size(_ width: Int, _ height: Int, _ spacing: SIMD3<Float>) -> Float {

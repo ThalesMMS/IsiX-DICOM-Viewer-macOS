@@ -60,32 +60,29 @@ public enum SeriesRotation: Sendable, Equatable {
         }
     }
 
-    public var degrees: Double {
+    fileprivate var constant: UInt8 {
         switch self {
-        case .clockwise90: return 90
-        case .clockwise180: return 180
-        case .clockwise270: return 270
+        case .clockwise90: UInt8(kRotate90DegreesClockwise)
+        case .clockwise180: UInt8(kRotate180DegreesClockwise)
+        case .clockwise270: UInt8(kRotate270DegreesClockwise)
         }
     }
 
     /// The width and height trade places.
     public var swapsAxes: Bool { self != .clockwise180 }
 
-    /// The pixel (x, y) of the turned slice, of `width`×`height` (after the
-    /// turn), whose position is the slice's new origin.
+    /// Displacement from the old origin to the new one, measured along the
+    /// turned axes in pixels of the output matrix.
     public func originPixel(width: Int, height: Int) -> (x: Double, y: Double) {
         switch self {
         case .clockwise90: return (Double(-width + 1), 0)
-        case .clockwise180: return (Double(-width + 1), Double(height - 1))
-        case .clockwise270: return (Double(width - 1), 0)
+        case .clockwise180: return (Double(1 - width), Double(1 - height))
+        case .clockwise270: return (0, Double(1 - height))
         }
     }
 }
 
 public enum SeriesTransforms {
-
-    /// deg2rad of the viewer: a float.
-    static let deg2rad = Float(Double.pi / 180.0)
 
     // MARK: Orientation
 
@@ -107,20 +104,19 @@ public enum SeriesTransforms {
         return result
     }
 
-    /// The orientation turned by `degrees` clockwise around its normal, which
-    /// is recomputed from the rows and columns first (and returned in 6…8).
-    public static func rotated(_ o: [Double], degrees: Double) -> [Double] {
+    /// A quarter turn permutes and negates the actual axes, including
+    /// oblique axes. A trigonometric rotation would introduce drift on undo.
+    public static func rotated(_ o: [Double], by rotation: SeriesRotation) -> [Double] {
         var result = o
-        // a*b - c*d, which clang fused into fma(a, b, -(c*d)).
-        result[6] = (-(o[2] * o[4])).addingProduct(o[1], o[5])
-        result[7] = (-(o[0] * o[5])).addingProduct(o[2], o[3])
-        result[8] = (-(o[1] * o[3])).addingProduct(o[0], o[4])
-        let axis = SIMD3(result[6], result[7], result[8])
-        let theta = -degrees * Double(deg2rad)
-        let row = PlaneGeometry.arbitraryRotate(SIMD3(o[0], o[1], o[2]), theta: theta, axis: axis)
-        let column = PlaneGeometry.arbitraryRotate(SIMD3(o[3], o[4], o[5]), theta: theta, axis: axis)
-        result[0] = row.x; result[1] = row.y; result[2] = row.z
-        result[3] = column.x; result[4] = column.y; result[5] = column.z
+        for k in 0..<3 {
+            switch rotation {
+            case .clockwise90: (result[k], result[k + 3]) = (-o[k + 3], o[k])
+            case .clockwise180: (result[k], result[k + 3]) = (-o[k], -o[k + 3])
+            case .clockwise270: (result[k], result[k + 3]) = (o[k + 3], -o[k])
+            }
+            let a = (k + 1) % 3, b = (k + 2) % 3
+            result[k + 6] = (-(o[b] * o[a + 3])).addingProduct(o[a], o[b + 3])
+        }
         return result
     }
 
@@ -135,71 +131,112 @@ public enum SeriesTransforms {
         }
     }
 
-    /// The spacings of a slice turned a quarter: they trade places, through
-    /// the floats the viewer kept them in, with the new pixel ratio.
-    public static func swappedSpacing(x: Double, y: Double) -> (x: Double, y: Double, ratio: Double) {
-        let fx = Float(x), fy = Float(y)
-        return (Double(fy), Double(fx), Double(fx / fy))
-    }
+    public enum Operation: Sendable, Equatable {
+        case flipVertically, flipHorizontally, rotate(SeriesRotation)
 
-    /// The width and height of a slice turned a quarter, through the floats
-    /// the viewer kept them in.
-    public static func swappedSize(width: Int, height: Int) -> (width: Int, height: Int) {
-        return (cLong(Float(height)), cLong(Float(width)))
-    }
-
-    static func cLong(_ value: Float) -> Int {
-        return SeriesReslicePlan.cLong(Double(value))
-    }
-
-    // MARK: Pixels
-
-    /// Each of `count` slices of `width`×`height` floats, stored one after
-    /// the other from `base`, flipped upside down. False, with nothing
-    /// changed, when the temporary slice cannot be allocated.
-    @discardableResult
-    public static func flipSlicesVertically(_ base: UnsafeMutablePointer<Float>, width: Int, height: Int, count: Int) -> Bool {
-        let bytes = height * width * 4
-        guard let temporary = malloc(bytes) else { return false }
-        var slice = base
-        for _ in 0..<count {
-            var source = vImage_Buffer(data: slice, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width * 4)
-            var destination = vImage_Buffer(data: temporary, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width * 4)
-            vImageVerticalReflect_PlanarF(&source, &destination, 0)
-            memcpy(slice, temporary, bytes)
-            slice += height * width
+        public var swapsAxes: Bool {
+            if case .rotate(let rotation) = self { return rotation.swapsAxes }
+            return false
         }
-        free(temporary)
-        return true
-    }
 
-    /// The `rows` rows of `width` floats from `base` (every slice of a
-    /// volume) flipped left to right, in place.
-    public static func flipRowsHorizontally(_ base: UnsafeMutablePointer<Float>, width: Int, rows: Int) {
-        var buffer = vImage_Buffer(data: base, height: vImagePixelCount(rows), width: vImagePixelCount(width), rowBytes: width * 4)
-        var destination = buffer
-        vImageHorizontalReflect_PlanarF(&buffer, &destination, 0)
-    }
-
-    /// Each of `count` slices of `width`×`height` floats, stored one after the
-    /// other from `base`, turned by the vImage rotation constant (a quarter
-    /// turn trades the width and height of each slice in place). False, with
-    /// nothing changed, when the temporary slice cannot be allocated.
-    @discardableResult
-    public static func rotateSlices(_ base: UnsafeMutablePointer<Float>, width: Int, height: Int, count: Int, vImageConstant constant: UInt8) -> Bool {
-        let bytes = height * width * 4
-        guard let temporary = malloc(bytes) else { return false }
-        let quarter = constant == UInt8(kRotate90DegreesClockwise) || constant == UInt8(kRotate270DegreesClockwise)
-        var slice = base
-        for _ in 0..<count {
-            var source = vImage_Buffer(data: slice, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width * 4)
-            var destination = vImage_Buffer(data: temporary, height: vImagePixelCount(quarter ? width : height),
-                                            width: vImagePixelCount(quarter ? height : width), rowBytes: (quarter ? height : width) * 4)
-            vImageRotate90_PlanarF(&source, &destination, constant, 0, 0)
-            memcpy(slice, temporary, bytes)
-            slice += height * width
+        public func orientation(_ vectors: [Double]) -> [Double] {
+            switch self {
+            case .flipVertically: verticallyFlipped(vectors)
+            case .flipHorizontally: horizontallyFlipped(vectors)
+            case .rotate(let rotation): rotated(vectors, by: rotation)
+            }
         }
-        free(temporary)
-        return true
+
+        /// Uses output dimensions and pixel centres, as DICOM does.
+        public func originPixel(width: Int, height: Int) -> (x: Double, y: Double) {
+            switch self {
+            case .flipVertically: (0, Double(1 - height))
+            case .flipHorizontally: (Double(1 - width), 0)
+            case .rotate(let rotation): rotation.originPixel(width: width, height: height)
+            }
+        }
+
+        /// ROI coordinates start at the outer corner of the input matrix.
+        /// The first sample is at (0.5, 0.5), so reflected coordinates use
+        /// the full extent of the axis.
+        public func mapping(width: Int, height: Int) -> CGAffineTransform {
+            let w = CGFloat(width), h = CGFloat(height)
+            switch self {
+            case .flipVertically: return CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: h)
+            case .flipHorizontally: return CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: w, ty: 0)
+            case .rotate(.clockwise90): return CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: h, ty: 0)
+            case .rotate(.clockwise180): return CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: w, ty: h)
+            case .rotate(.clockwise270): return CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: w)
+            }
+        }
+
+        /// Validate every range and reserve one workspace before the first
+        /// write. The owner keeps the slices and brush masks alive throughout.
+        public func apply(to buffers: [Buffer]) -> Bool {
+            let ordered = buffers.sorted { $0.address < $1.address }
+            var end: UInt = 0, largest = 0
+            for buffer in ordered {
+                guard buffer.address >= end else { return false }
+                end = buffer.address + UInt(buffer.length)
+                largest = max(largest, buffer.length)
+            }
+            guard largest > 0, let temporary = malloc(largest) else { return false }
+            defer { free(temporary) }
+            for buffer in ordered {
+                let width = buffer.width, height = buffer.height, bytes = buffer.stride
+                let outWidth = swapsAxes ? height : width, outHeight = swapsAxes ? width : height
+                var src = vImage_Buffer(data: buffer.data, height: UInt(height), width: UInt(width), rowBytes: width * bytes)
+                var dst = vImage_Buffer(data: temporary, height: UInt(outHeight), width: UInt(outWidth), rowBytes: outWidth * bytes)
+                let status: vImage_Error
+                switch (self, bytes == 1) {
+                case (.flipVertically, true): status = vImageVerticalReflect_Planar8(&src, &dst, 0)
+                case (.flipVertically, false): status = vImageVerticalReflect_PlanarF(&src, &dst, 0)
+                case (.flipHorizontally, true): status = vImageHorizontalReflect_Planar8(&src, &dst, 0)
+                case (.flipHorizontally, false): status = vImageHorizontalReflect_PlanarF(&src, &dst, 0)
+                case (.rotate(let turn), true): status = vImageRotate90_Planar8(&src, &dst, turn.constant, 0, 0)
+                case (.rotate(let turn), false): status = vImageRotate90_PlanarF(&src, &dst, turn.constant, 0, 0)
+                }
+                if status != kvImageNoError {
+                    // Finish even if Accelerate cannot get internal workspace.
+                    // The input of this slice is still intact.
+                    let transform = mapping(width: width, height: height)
+                    for y in 0..<height {
+                        for x in 0..<width {
+                            let p = CGPoint(x: Double(x) + 0.5, y: Double(y) + 0.5).applying(transform)
+                            memcpy(temporary + (Int(p.y) * outWidth + Int(p.x)) * bytes, buffer.data + (y * width + x) * bytes, bytes)
+                        }
+                    }
+                }
+                memcpy(buffer.data, temporary, buffer.length)
+            }
+            return true
+        }
+    }
+
+    /// One borrowed matrix, with no assumption about the layout of its neighbours.
+    public struct Buffer {
+        fileprivate let data: UnsafeMutableRawPointer
+        fileprivate let width: Int, height: Int, stride: Int
+        fileprivate var address: UInt { UInt(bitPattern: data) }
+        public var length: Int { width * height * stride }
+
+        private init?(data: UnsafeMutableRawPointer, width: Int, height: Int, stride: Int) {
+            guard width > 0, height > 0, width <= Int.max / stride / height else { return nil }
+            self.data = data
+            self.width = width
+            self.height = height
+            self.stride = stride
+            guard address <= UInt.max - UInt(length) else { return nil }
+        }
+
+        public init?(pixels: UnsafeMutablePointer<Float>, width: Int, height: Int, volume: UnsafeRawBufferPointer) {
+            self.init(data: pixels, width: width, height: height, stride: MemoryLayout<Float>.stride)
+            let base = UInt(bitPattern: volume.baseAddress)
+            guard address >= base, volume.count >= length, address - base <= UInt(volume.count - length) else { return nil }
+        }
+
+        public init?(mask: UnsafeMutablePointer<UInt8>, width: Int, height: Int) {
+            self.init(data: mask, width: width, height: height, stride: 1)
+        }
     }
 }

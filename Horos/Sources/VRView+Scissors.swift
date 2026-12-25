@@ -50,21 +50,22 @@ import IsiXVolumeRendering
 // into a sum (a*b + c), the Swift says so with addingProduct.
 
 /// The cut of one plane by the scissors (-[VRController applyScissor:]), an
-/// operation of the cut's queue. The controller and the plane's description
-/// are retained until the operation goes.
+/// operation of the cut's queue: the parts of its outline, one after the other.
+/// The controller and the descriptions of the parts are retained until the
+/// operation goes.
 final class VRViewOperation: Operation, @unchecked Sendable {
     private let controller: VRController
-    private let objects: NSArray
+    private let parts: [NSArray]
 
-    init(controller: VRController, objects: [Any]) {
+    init(controller: VRController, parts: [[Any]]) {
         self.controller = controller
-        self.objects = objects as NSArray
+        self.parts = parts.map { $0 as NSArray }
         super.init()
     }
 
     override func main() {
         autoreleasepool {
-            controller.applyScissor(objects)
+            for part in parts { controller.applyScissor(part) }
         }
     }
 }
@@ -104,12 +105,31 @@ extension VRView {
 
     // MARK: - The cut
 
+    /// The crop the volume (or the fused series) is drawn with, as the scissors
+    /// cut within it: the planes on the mapper, a saved camera's included, and
+    /// not the editing box, which such a camera leaves where it was. Nil when
+    /// they cannot be read.
+    private func scissorCrop(images: NSArray, first: DCMPix, fused: Bool) -> ScissorCrop? {
+        let scene = horosVTKScene(fused: fused), size = [Int(first.pwidth), Int(first.pheight), images.count]
+        var sampling = IsiXVTKVolumeSampling()
+        guard (try? scene.readSampling(&sampling)) != nil,
+              let planes = try? Self.cuttingPlanes(scene, sampling: sampling, width: size[0], height: size[1], depth: size[2]).get() else { return nil }
+        return ScissorCrop(planes: planes, size: size, flipped: horos_needToFlip)
+    }
+
     /// The 3D cut of the volume (or the fused series') by the scissors' outline:
     /// `c` is the key (Return keeps the inside, Delete the outside, Tab restores).
     @objc(deleteRegion:::)
     func deleteRegion(_ c: Int32, _ pxList: NSArray, _ blendedSeries: Bool) {
         let vtk = horos_vtk
         let factor = horos_factor, blendingFactor = horos_blendingFactor
+        let fObject = unsafeBitCast(pxList.object(at: 0) as AnyObject, to: DCMPix.self)
+        // Without the crop, the cut would go through what it hides.
+        guard let crop = scissorCrop(images: pxList, first: fObject, fused: blendedSeries) else {
+            NSLog("Scissor: the crop of the volume cannot be read")
+            NSSound.beep()
+            return
+        }
         let stackMax: Int, stackOrientation: Int
         // The scissors' outline, in display pixels, two doubles a point.
         let roiCount = vtk.scissorsPointCount
@@ -118,10 +138,8 @@ extension VRView {
         let roiList = NSMutableArray()
         var xyz = [Double](repeating: 0, count: 3), cameraProj = [Double](repeating: 0, count: 3)
         var vector = [Float](repeating: 0, count: 9)
-        let fObject = unsafeBitCast(pxList.object(at: 0) as AnyObject, to: DCMPix.self)
 
         NSLog("Scissor Start")
-        horos_controller?.prepareUndo()
 
         let transform = vtk.userTransformFused(blendedSeries)
 
@@ -162,33 +180,14 @@ extension VRView {
                                DCMPix.originCorrected(accordingToOrientation: fObject))!)
         }
 
-        // Clip the polygons to the crop box?
+        // Only what the crop shows is cut. This is the box around it, in voxels
+        // and one voxel wider: the planes to cut, and the rectangle of each.
         var minClip = NSValue(point: NSPoint(x: 0, y: 0))
         var maxClip = NSValue(point: NSPoint(x: 0, y: 0))
-        var zClip = NSPoint(x: 0, y: CGFloat(stackMax))
-        var a = [Double](repeating: 0, count: 6)
+        var zClip = NSPoint(x: 0, y: 0)
 
-        if vtk.getCroppingBox(&a), let firstObject = horos_firstObject {
-            let width = Double(Int32(truncatingIfNeeded: firstObject.pwidth)), height = Double(Int32(truncatingIfNeeded: firstObject.pheight))
-            let depth = Double(Int32(truncatingIfNeeded: horos_pixList?.count ?? 0))
-
-            for x in 0..<6 {
-                a[x] /= Double(horos_superSampling)
-            }
-
-            var sliceThickness = Float(firstObject.sliceInterval)
-
-            if sliceThickness == 0 {
-                sliceThickness = Float(firstObject.sliceThickness)
-            }
-
-            a[4] *= firstObject.pixelSpacingX
-            a[4] /= Double(sliceThickness)
-            a[5] *= firstObject.pixelSpacingX
-            a[5] /= Double(sliceThickness)
-
-            a[2] *= firstObject.pixelSpacingX / firstObject.pixelSpacingY
-            a[3] *= firstObject.pixelSpacingX / firstObject.pixelSpacingY
+        if var a = crop.bounds {
+            let width = Double(fObject.pwidth), height = Double(fObject.pheight), depth = Double(pxList.count)
 
             a[0] -= 1; a[1] += 1
             a[2] -= 1; a[3] += 1
@@ -348,8 +347,36 @@ extension VRView {
             horos_gDataValuesChanged = true
         }
 
+        // Each outline ends where the crop does. Not with Return, which cuts what
+        // is outside the outline: a smaller one would cut more of what is hidden.
+        let keepsInside = key == NSCarriageReturnCharacter || key == NSEnterCharacter
+        let outlines: [[ROI]] = (0..<max(stackMax, 0)).map { i in
+            let outline = unsafeBitCast(roiList.object(at: i) as AnyObject, to: ROI.self)
+            if keepsInside { return [outline] }
+            let polygon = (outline.points as NSArray? ?? []).compactMap { ($0 as? MyPoint)?.point }
+            let parts = crop.parts(of: polygon, orientation: stackOrientation, index: i)
+            if parts == [polygon] { return [outline] }
+            return parts.compactMap { part in
+                let roi = ROI(type: .tCPolygon, Float(fObject.pixelSpacingX * Double(factor)), Float(fObject.pixelSpacingY * Double(factor)),
+                              DCMPix.originCorrected(accordingToOrientation: fObject))
+                for point in part { roi?.points.add(MyPoint.point(point)) }
+                return roi
+            }
+        }
+
         guard let controller = horos_controller else { return }
         let savedMovieFrame = Int(controller.curMovieIndex())
+
+        // Empty polygons are untouched by inside fills. The complement of an
+        // empty polygon, however, covers a whole plane. In the other axes
+        // even one polygon can reach every slice of the volume.
+        if stackOrientation == 2, !blendedSeries, !keepsInside,
+           let lower = Int(exactly: zClip.x), let upper = Int(exactly: zClip.y),
+           lower >= 0, lower < upper, upper <= stackMax, upper - lower < stackMax {
+            controller.prepareAxialScissorUndo(slices: lower..<upper)
+        } else {
+            controller.prepareUndo()
+        }
 
         display()
 
@@ -366,15 +393,14 @@ extension VRView {
 
             let queue = OperationQueue()
 
-            for i in 0..<max(stackMax, 0) {
-                let op = VRViewOperation(controller: controller,
-                                         objects: [NSNumber(value: Int32(truncatingIfNeeded: i)),
-                                                   NSNumber(value: Int32(truncatingIfNeeded: stackOrientation)),
-                                                   NSNumber(value: c), roiList.object(at: i),
-                                                   NSNumber(value: Int32(blendedSeries ? 1 : 0)),
-                                                   NSNumber(value: addition), NSNumber(value: newVal), minClip, maxClip])
-
-                queue.addOperation(op)
+            for (i, parts) in outlines.enumerated() where !parts.isEmpty {
+                queue.addOperation(VRViewOperation(controller: controller, parts: parts.map { roi in
+                    [NSNumber(value: Int32(truncatingIfNeeded: i)),
+                     NSNumber(value: Int32(truncatingIfNeeded: stackOrientation)),
+                     NSNumber(value: c), roi,
+                     NSNumber(value: Int32(blendedSeries ? 1 : 0)),
+                     NSNumber(value: addition), NSNumber(value: newVal), minClip, maxClip]
+                }))
             }
 
             queue.waitUntilAllOperationsAreFinished()
@@ -386,9 +412,14 @@ extension VRView {
         // Update everything..
         controller.horosVolumeMetalRelease()
         horos_ROIUPDATE = false
-        NotificationCenter.default.post(name: .OsirixUpdateVolumeData, object: horos_pixList, userInfo: ["sender": self])
+        invalidateOvalStatistics()
+        for phase in 0..<Int(controller.maxMovieIndex) {
+            NotificationCenter.default.post(name: .OsirixUpdateVolumeData, object: controller.pixLists[phase],
+                                            userInfo: ["sender": self])
+        }
 
-        vtk.executeCropCallback()
+        // The crop in place, a saved camera's included, stays.
+        _ = vtk.reapplyAppliedCrop()
 
         if horos_gDataValuesChanged {
             computeValueFactor()
@@ -430,24 +461,41 @@ extension VRView {
 
     /// Whether the series has a saved scissors state.
     private func hasScissorState() -> Bool {
-        let str = VRController.getUniqueFilenameScissorState(for: horos_firstObject?.imageObj())
-        return FileManager.default.fileExists(atPath: str ?? "")
+        guard let image = horos_firstObject?.imageObj(),
+              let path = VRController.getUniqueFilenameScissorState(for: image) else { return false }
+        return FileManager.default.fileExists(atPath: path)
+    }
+
+    /// Whether the window holds the volume the series' state is of.
+    private func holdsScissorStateVolume() -> Bool {
+        horos_controller?.horosScissorStateIsSeries() ?? true
     }
 
     @objc(updateScissorStateButtons)
     func updateScissorStateButtons() {
-        let exists = hasScissorState()
-        scissorStateMatrix?.cell(withTag: 1)?.isEnabled = exists
+        // What the window opened on, which does not change. A flip of its slices
+        // in the 2D viewer comes and goes without a word: the button then says
+        // why it refuses.
+        let exists = hasScissorState(), holdsSeries = horos_controller?.horosStateIsSeries() ?? true
+        scissorStateMatrix?.cell(withTag: 0)?.isEnabled = holdsSeries
+        scissorStateMatrix?.cell(withTag: 1)?.isEnabled = exists && holdsSeries
         scissorStateMatrix?.cell(withTag: 2)?.isEnabled = exists
     }
 
     @objc(validateMenuItem:)
     public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        // The menu asks the view, not its window. Command-Z is not refused: the
+        // key would come to the view next, as the hot key of a tool.
+        if menuItem.action == #selector(undo(_:)) {
+            return horos_controller?.horosHasUndo == true || NSApplication.shared.currentEvent?.type == .keyDown
+        }
         if menuItem.action == #selector(scissorStateButtons(_:)) {
             if menuItem.tag == 2 { // Delete
                 return hasScissorState()
             } else if menuItem.tag == 1 { // Load
-                return hasScissorState()
+                return hasScissorState() && holdsScissorStateVolume()
+            } else if menuItem.tag == 0 { // Save
+                return holdsScissorStateVolume()
             }
         }
 
@@ -456,9 +504,6 @@ extension VRView {
 
     @objc(scissorStateButtons:)
     func scissorStateButtons(_ sender: Any?) {
-        let str = VRController.getUniqueFilenameScissorState(for: horos_firstObject?.imageObj()) ?? ""
-        let firstObject = horos_firstObject
-        let volumeSize = Int(firstObject?.pheight ?? 0) * (horos_pixList?.count ?? 0) * Int(firstObject?.pwidth ?? 0) * MemoryLayout<Float>.size
         var waiting: WaitRendering? = nil
 
         let tag: Int
@@ -474,6 +519,29 @@ extension VRView {
                                     defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
         }
 
+        guard let controller = horos_controller, let image = horos_firstObject?.imageObj(),
+              let str = VRController.getUniqueFilenameScissorState(for: image), (str as NSString).isAbsolutePath,
+              let list = controller.curPixList(), let first = list.firstObject as? DCMPix else {
+            noData()
+            return
+        }
+        if tag != 2, !controller.horosScissorStateIsSeries() {
+            HorosAlertPanel.run(title: NSLocalizedString("3D Scissor State", comment: ""),
+                                message: NSLocalizedString("The series was resliced or post-processed in the 2D viewer. The 3D Scissor State is saved and loaded only with the original series.", comment: "Alert when the scissor state of a 3D window is saved or loaded on a volume that is not the series as read from its files"),
+                                defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            return
+        }
+        let phase = Int(controller.curMovieIndex())
+        guard let volume = controller.volumeData[phase],
+              let state = VolumeScissorState(phase: phase, phaseCount: Int(controller.maxMovieIndex),
+                                             instance: first.imageObj()?.sopInstanceUID(), frame: first.frameNo,
+                                             rgb: first.isRGB, width: Int(first.pwidth),
+                                             height: Int(first.pheight), depth: list.count) else {
+            noData()
+            return
+        }
+        let url = URL(fileURLWithPath: str)
+
         switch tag {
         case 2:
             if HorosAlertPanel.run(title: NSLocalizedString("3D Scissor State", comment: ""),
@@ -487,20 +555,17 @@ extension VRView {
             waiting = WaitRendering(NSLocalizedString("Loading 3D object...", comment: ""))
             waiting?.showWindow(self)
 
-            if FileManager.default.fileExists(atPath: str) {
-                if let volumeData = NSData(contentsOfFile: str) {
-                    if volumeData.length == volumeSize {
-                        if let data = horos_data { memcpy(data, volumeData.bytes, volumeSize) }
-                        NotificationCenter.default.post(name: .OsirixUpdateVolumeData, object: horos_pixList, userInfo: nil)
-
-                        horos_vtk.executeCropCallback()
-                    } else {
-                        noData()
-                    }
-                } else {
-                    noData()
+            do {
+                let target = UnsafeMutableRawBufferPointer(start: UnsafeMutableRawPointer(mutating: volume.bytes),
+                                                           count: volume.length)
+                try state.load(from: url, into: target) {
+                    controller.prepareScissorLoadUndo(phase: phase, volume: volume, count: state.byteCount)
                 }
-            } else {
+                controller.horosChangingOwnVolume {
+                    NotificationCenter.default.post(name: .OsirixUpdateVolumeData, object: list)
+                }
+                _ = horos_vtk.reapplyAppliedCrop()
+            } catch {
                 noData()
             }
 
@@ -512,8 +577,10 @@ extension VRView {
                                               otherButton: nil) == HorosAlertDefaultResponse) || !FileManager.default.fileExists(atPath: str) {
                 waiting = WaitRendering(NSLocalizedString("Saving 3D object...", comment: ""))
                 waiting?.showWindow(self)
-                if let data = horos_data {
-                    NSData(bytesNoCopy: data, length: volumeSize, freeWhenDone: false).write(toFile: str, atomically: false)
+                do {
+                    try state.save(volume, to: url)
+                } catch {
+                    NSAlert(error: error).runModal()
                 }
             }
 

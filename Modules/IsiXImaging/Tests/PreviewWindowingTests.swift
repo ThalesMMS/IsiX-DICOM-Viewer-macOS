@@ -13,6 +13,36 @@ import IsiXImaging
 
 /// The database preview's window and the moves of its slider.
 struct PreviewWindowingTests {
+    @Test func floatingPreviewIntegratesPreciseTravelAndResetsForNewGestures() {
+        var stack = PreviewStack(count: 100)
+        #expect(stack.position == 50)
+        #expect(stack.scroll(delta: 10, precise: true, began: true, reversed: false) == false)
+        #expect(stack.scroll(delta: 5, precise: true, began: true, reversed: false) == false)
+        #expect(stack.scroll(delta: 10, precise: true, began: false, reversed: false) == true)
+        #expect(stack.position == 51)
+        #expect(stack.scroll(delta: 45, precise: true, began: false, reversed: true) == true)
+        #expect(stack.position == 48)
+        #expect(stack.passes(50, from: 51))
+        #expect(!stack.passes(52, from: 51))
+        #expect(stack.scroll(delta: .nan, precise: true, began: false, reversed: false) == false)
+        #expect(stack.neighbors == [47, 49, 46, 50, 45, 51])
+    }
+
+    @Test func floatingPreviewWrapsWithoutReadingAnyNeighborTwice() {
+        var single = PreviewStack(count: 1)
+        #expect(single.scroll(delta: 1, precise: false, began: false, reversed: false) == false)
+        #expect(single.neighbors.isEmpty)
+        var stack = PreviewStack(count: 3)
+        #expect(stack.scroll(delta: 3, precise: false, began: false, reversed: false) == true)
+        #expect(stack.position == 2)
+        #expect(stack.neighbors == [0, 1])
+        #expect(stack.scroll(delta: 1, precise: false, began: false, reversed: false) == true)
+        #expect(stack.position == 0)
+        #expect(!stack.passes(1, from: 2))
+        #expect(stack.scroll(delta: 1, precise: false, began: false, reversed: true) == true)
+        #expect(stack.position == 2)
+    }
+
 
     @Test func aWindowIsOnScreenOnlyWhenThePixelsAndTheViewBothHaveIt() {
         let shown = PreviewWindowing(pixels: WindowLevelState(level: 40, width: 400),

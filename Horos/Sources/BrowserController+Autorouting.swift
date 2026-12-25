@@ -53,17 +53,17 @@ extension BrowserController {
         SourceCopyJob.checkRoutingFilters(of: database, preferences: sourceList.preferences) { smartAlbumPredicateString($0) }
     }
 
-    /// The study of the image last selected in the thumbnails, else in the list.
+    /// The study of the row last selected in the thumbnails, else in the list.
+    /// A menu asks for it as it opens: the files of a shared database are not
+    /// downloaded for it, nor is the person told of those that are missing.
     @objc(selectedStudy)
     func selectedStudy() -> DicomStudy! {
-        let objects = NSMutableArray()
-        _ = files(forDatabaseMatrixSelection: objects, onlyImages: false)
-        var image = objects.lastObject as? DicomImage
-        if image == nil {
-            _ = files(forDatabaseOutlineSelection: objects, onlyImages: false)
-            image = objects.lastObject as? DicomImage
+        func study(ofRow row: Any?) -> DicomStudy? {
+            (row as? DicomImage)?.series?.study ?? (row as? DicomSeries)?.study ?? row as? DicomStudy
         }
-        return image?.series?.study
+        let cells = horos_oMatrix?.selectedCells ?? [], outline = horos_databaseOutline
+        return cells.reversed().lazy.filter(\.isEnabled).compactMap { study(ofRow: ViewerOpener.thumbnailRow($0, of: self.horos_matrixViewArray)) }.first
+            ?? (outline?.selectedRowIndexes ?? IndexSet()).reversed().lazy.compactMap { study(ofRow: outline?.item(atRow: $0)) }.first
     }
 
     /// Sends the selection through the menu item's rule, or through every
@@ -73,13 +73,9 @@ extension BrowserController {
         let fromThumbnails = isThumbnailMenuItem(sender) || window?.firstResponder === horos_oMatrix
         if fromThumbnails { NSLog("applyRoutingRule from matrix") }
 
-        let objects = NSMutableArray()
-        if fromThumbnails {
-            _ = files(forDatabaseMatrixSelection: objects, onlyImages: false)
-        } else {
-            _ = files(forDatabaseOutlineSelection: objects, onlyImages: false)
-        }
-        SourceCopyJob.route(Array(objects), through: (sender as? NSMenuItem)?.representedObject ?? (sender as? NSCell)?.representedObject,
+        // With the ROIs of the open viewers and the reports as they are now.
+        let objects = SelectedFiles(of: self, thumbnails: fromThumbnails, onlyImages: false).objects
+        SourceCopyJob.route(objects, through: (sender as? NSMenuItem)?.representedObject ?? (sender as? NSCell)?.representedObject,
                             in: database)
     }
 }

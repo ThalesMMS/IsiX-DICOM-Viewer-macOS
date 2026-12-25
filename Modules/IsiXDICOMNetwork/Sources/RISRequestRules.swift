@@ -14,7 +14,10 @@ import Foundation
 /// horos:// link or AppleScript, and how it names them back to the user.
 ///
 /// A parameter is read as text only when it is text: a number or a struct
-/// where an identifier is expected is a request the method cannot read.
+/// where an identifier is expected is a request the method cannot read. It is
+/// refused whole, whatever else it gives: left out, the identifier would widen
+/// the search to other patients, and written as text it would have lost the
+/// zeros it began with ("0012" sent as 12), and could name another one.
 public enum RISRequestRules {
 
     /// `value` when it is a string, nil otherwise.
@@ -66,19 +69,23 @@ public enum RISRequestRules {
         public let studyInstanceUID: String?
         public let accessionNumber: String?
         public let studyID: String?
+        /// The identifiers given as something that is not text, by name: with
+        /// any, the request cannot be read.
+        public let unreadable: [String]
 
         /// `parameter` gives the request's value for a name, or nil.
         public init(_ parameter: (String) -> Any?) {
+            var unreadable: [String] = []
             func read(_ name: String, _ alias: String) -> String? {
                 // The alias is read only when the name is absent, not when it
                 // is empty.
-                let value = parameter(name) ?? parameter(alias)
-                return RISRequestRules.text(value)
+                RISRequestRules.identifier(parameter(name) ?? parameter(alias), name, &unreadable)
             }
             patientID = read("PatientID", "patientID")
             studyInstanceUID = read("StudyInstanceUID", "studyInstanceUID")
             accessionNumber = read("AccessionNumber", "accessionNumber")
             studyID = read("StudyID", "studyID")
+            self.unreadable = unreadable
         }
 
         /// The database attribute and the value of each identifier given, in
@@ -93,9 +100,9 @@ public enum RISRequestRules {
         }
 
         /// The studies of the database that match every identifier given; nil
-        /// when none is given, which is a bad request.
+        /// when none is given, or one is not text, which is a bad request.
         public var predicate: NSPredicate? {
-            RISRequestRules.predicate(equalities)
+            unreadable.isEmpty ? RISRequestRules.predicate(equalities) : nil
         }
 
         /// The same identifiers as query keys of a DICOM node, for PACS
@@ -116,10 +123,15 @@ public enum RISRequestRules {
     public struct SeriesIdentifiers {
         public let patientID: String?
         public let seriesInstanceUID: String?
+        /// The identifiers given as something that is not text, by name: with
+        /// any, the request cannot be read.
+        public let unreadable: [String]
 
         public init(_ parameter: (String) -> Any?) {
-            patientID = RISRequestRules.text(parameter("PatientID"))
-            seriesInstanceUID = RISRequestRules.text(parameter("SeriesInstanceUID"))
+            var unreadable: [String] = []
+            patientID = RISRequestRules.identifier(parameter("PatientID"), "PatientID", &unreadable)
+            seriesInstanceUID = RISRequestRules.identifier(parameter("SeriesInstanceUID"), "SeriesInstanceUID", &unreadable)
+            self.unreadable = unreadable
         }
 
         public var equalities: [(attribute: String, value: String)] {
@@ -129,10 +141,19 @@ public enum RISRequestRules {
             return list
         }
 
-        /// The series that match every identifier given; nil when none is.
+        /// The series that match every identifier given; nil when none is, or
+        /// one is not text.
         public var predicate: NSPredicate? {
-            RISRequestRules.predicate(equalities)
+            unreadable.isEmpty ? RISRequestRules.predicate(equalities) : nil
         }
+    }
+
+    /// The text of the identifier `name`; one given as anything else is added
+    /// to `unreadable`.
+    private static func identifier(_ value: Any?, _ name: String, _ unreadable: inout [String]) -> String? {
+        let identifier = text(value)
+        if value != nil && identifier == nil { unreadable.append(name) }
+        return identifier
     }
 
     /// `attribute == value` for each pair, all required; nil for none.

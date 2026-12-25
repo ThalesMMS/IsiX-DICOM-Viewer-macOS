@@ -51,10 +51,21 @@ public enum SelectedFieldAnonymization {
     /// meta rather than in its dataset.
     public static let directoryStorageClass = "1.2.840.10008.1.3.10"
 
-    /// The selected-field storage gate, retired and private classes included.
-    /// It is a compatibility list, not an IOD validator nor a confidentiality
-    /// profile.
-    public static let supportedStorageClasses: Set<String> = [
+    /// The selected-field storage gate: the classes the anonymizer always took,
+    /// and the pictures, structured reports, key objects, presentation states
+    /// and radiotherapy objects the app imports, since one file refused refuses
+    /// the whole batch. The classes a preference adds to the import are not
+    /// known here and stay out. It is not an IOD validator nor a
+    /// confidentiality profile: the rules of each field do not depend on it.
+    public static let supportedStorageClasses: Set<String> = formerStorageClasses
+        .union(DICOMSOPClass.defaultImageSyntaxes)
+        .union(DICOMSOPClass.structuredReportSyntaxes())
+        .union([DICOMSOPClass.keyObjectSelectionDocumentStorageUID])
+        .union(DICOMSOPClass.presentationStateSyntaxes())
+        .union(DICOMSOPClass.radiotherapySyntaxes())
+
+    /// The compatibility list, retired and private classes included.
+    static let formerStorageClasses: Set<String> = [
         "1.2.840.10008.1.3.10", // MediaStorageDirectoryStorage
         "1.2.840.10008.5.1.4.1.1.4", // MRImageStorage
         "1.2.840.10008.5.1.4.1.1.4.1", // EnhancedMRImageStorage
@@ -126,6 +137,69 @@ public enum SelectedFieldAnonymization {
     public static func isSupportedStorage(_ uid: String?) -> Bool {
         guard let uid else { return false }
         return supportedStorageClasses.contains(uid)
+    }
+
+    /// The Series Description, (0008,103E), and the Encapsulated Document,
+    /// (0042,0011), which tell the app's own reports.
+    public static let seriesDescriptionTag: UInt32 = 0x0008_103e, encapsulatedDocumentTag: UInt32 = 0x0042_0011
+
+    /// The series the app keeps in a study as structured reports for itself:
+    /// its ROIs, its report, its annotations and its window layouts.
+    private static let ownReportSeries = ["OsiriX ROI SR", "OsiriX Report SR", "OsiriX Annotations SR", "OsiriX WindowsState SR"]
+
+    /// Whether a file is one of the app's own structured reports, which no
+    /// selected field makes anonymous: the patient's name and identifiers, or
+    /// the report as it was written, are in its content. The document inside a
+    /// structured report tells one, the app's alone having it, whatever its
+    /// series was renamed to; so does the series, for a report that is a link.
+    public static func isOwnReport(storageClass: String?, hasEncapsulatedDocument: Bool, seriesDescription: String?) -> Bool {
+        guard DICOMSOPClass.isStructuredReport(storageClass) else { return false }
+        return hasEncapsulatedDocument || ownReportSeries.contains { seriesDescription?.hasPrefix($0) ?? false }
+    }
+
+    /// The code and the scheme of the content item in which a surgical
+    /// procedure report keeps its record for the app. In the reports of former
+    /// versions it has the patient's name, ID and birth date and the path of
+    /// the log, which no selected field reaches: the item leaves the file, and
+    /// the text of the procedure stays.
+    public static let surgicalRecordCode = "RECORDJSON", surgicalRecordScheme = "99HOROS"
+
+    /// The Patient's Name, (0010,0010), and the Patient ID, (0010,0020).
+    public static let patientNameTag: UInt32 = 0x0010_0010, patientIDTag: UInt32 = 0x0010_0020
+
+    /// The fields that can say who the patient is beside the name and the ID,
+    /// and that the application itself writes: a unified or merged study has
+    /// its former names and IDs in Other Patient Names and Other Patient IDs,
+    /// and a study or a series its comment in Study Comments or Image Comments.
+    /// Other Patient IDs has a form with items, which other systems write.
+    public static let identityTagsBesideThePatient: [UInt32] = [0x0010_1000, 0x0010_1001, 0x0010_1002, 0x0032_4000, 0x0020_4000]
+
+    /// Of those, the ones a file would keep: not among the selected fields, and
+    /// with something in the file, as `isFilled` tells. None when neither the
+    /// name nor the ID is selected, as the files are not made anonymous then.
+    /// The fields selected are the only ones anonymized: the user is asked.
+    public static func identityLeft(selected: Set<UInt32>, isFilled: (UInt32) -> Bool) -> [UInt32] {
+        guard selected.contains(patientNameTag) || selected.contains(patientIDTag) else { return [] }
+        return identityTagsBesideThePatient.filter { !selected.contains($0) && isFilled($0) }
+    }
+
+    /// The Study Instance UID, (0020,000D), and the Series Instance UID,
+    /// (0020,000E). In a file without them the patient's name stands for the
+    /// exam and the series, and the exams of one patient become one.
+    public static let studyInstanceUIDTag: UInt32 = 0x0020_000d, seriesInstanceUIDTag: UInt32 = 0x0020_000e
+
+    /// Whether a selected field cannot be left blank: what separates one exam
+    /// and one series from another. No identifier is made up for them here.
+    public static func needsValue(_ tag: UInt32) -> Bool {
+        tag == studyInstanceUIDTag || tag == seriesInstanceUIDTag
+    }
+
+    /// The selected fields that need a value and have none, spaces and NUL
+    /// (the padding of a UID) alone being none: the batch is refused for them
+    /// before a file is copied.
+    public static func fieldsMissingValue(_ selected: [(tag: UInt32, value: String)]) -> [UInt32] {
+        let padding = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0"))
+        return selected.filter { needsValue($0.tag) && $0.value.trimmingCharacters(in: padding).isEmpty }.map(\.tag)
     }
 
     /// The Specific Character Set, (0008,0005).
@@ -220,6 +294,7 @@ public enum SelectedFieldAnonymization {
     public static func replacement(for tag: UInt32, valueIsEmpty: Bool, facts: ElementFacts) -> Replacement {
         let group = UInt16(tag >> 16), element = UInt16(tag & 0xffff)
         if group < 8 { return .refuse }
+        if valueIsEmpty && needsValue(tag) { return .refuse }
         let creator = isPrivateCreator(group: group, element: element)
         if isPrivate(group: group) && !creator {
             return facts.exists && valueIsEmpty ? .clearExisting : .refuse

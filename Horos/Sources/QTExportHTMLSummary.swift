@@ -138,7 +138,23 @@ private func htmlAppendingPathComponent(_ path: Any?, _ component: String) -> St
 /// -replaceOccurrencesOfString:withString:options:NSLiteralSearch range:, which raises for a nil replacement.
 private func htmlReplace(_ string: NSMutableString, _ target: String, _ replacement: Any?) {
     if let replacement = replacement as? NSString {
-        string.replaceOccurrences(of: target, with: replacement as String, options: .literal, range: NSMakeRange(0, string.length))
+        let value: String
+        switch target {
+        case "%patient_i_page%", "%series_i_thumbnail%", "%series_i_file%", "%series_file_path%":
+            let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~/")
+            value = (replacement as String).addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+        default:
+            // Also quote template delimiters, so a value cannot introduce a
+            // placeholder consumed by a subsequent replacement.
+            value = (replacement as String)
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+                .replacingOccurrences(of: "\"", with: "&quot;")
+                .replacingOccurrences(of: "'", with: "&#39;")
+                .replacingOccurrences(of: "%", with: "&#37;")
+        }
+        string.replaceOccurrences(of: target, with: value, options: .literal, range: NSMakeRange(0, string.length))
     } else {
         // What the former call raised for a nil replacement.
         NSException(name: .invalidArgumentException,
@@ -147,20 +163,39 @@ private func htmlReplace(_ string: NSMutableString, _ target: String, _ replacem
     }
 }
 
-/// -createFileAtPath:contents:attributes: for a path that may be nil, which
-/// created nothing.
-private func htmlCreateFile(_ path: String?, _ content: Any?) {
-    guard let path else { return }
-    let data = (content as? NSString)?.data(using: String.Encoding.utf8.rawValue)
-    FileManager.default.createFile(atPath: path, contents: data, attributes: nil)
-}
-
 /// Used for html export for disk burning.
 ///
 /// Implemented in Swift: the Objective-C name, the selectors and
 /// <Horos/QTExportHTMLSummary.h> are those of the former class.
 @objc(QTExportHTMLSummary)
 public final class QTExportHTMLSummary: NSObject {
+    struct SeriesFiles {
+        let folder: String
+        let base: String
+        var frameCount: Int32 = 0
+        var documents: [String] = []
+        /// The size of the movie of the series, when it has one.
+        var movieSize: (width: Int32, height: Int32)?
+    }
+
+    var outputs: [ObjectIdentifier: SeriesFiles] = [:]
+    private(set) var writeError: Error?
+
+    private func output(for series: Any?) -> SeriesFiles? {
+        guard let series else { return nil }
+        return outputs[ObjectIdentifier(series as AnyObject)]
+    }
+
+    private func patientFolder(_ series: Any?) -> NSString? {
+        if let output = output(for: series) { return output.folder as NSString }
+        return htmlFilenameString(htmlValue(series, "study.name"))
+    }
+
+    private func htmlCreateFile(_ path: String?, _ content: String?) {
+        guard let path, let content else { writeError = CocoaError(.fileWriteUnknown); return }
+        do { try content.write(toFile: path, atomically: true, encoding: .utf8) }
+        catch { writeError = error }
+    }
     // whole template
     private var patientsListTemplate: NSString?
     private var examsListTemplate: NSString?
@@ -241,7 +276,7 @@ public final class QTExportHTMLSummary: NSObject {
             while let series = enumerator.nextObject() {
                 let tempListItemTemplate = htmlMutableString(listItemTemplate)
                 let first = htmlObject(series, 0)
-                let linkToPatientPage = NSString(format: "./%@/%@", htmlFormatArgument(htmlFilenameString(htmlValue(first, "study.name"))), "index.html")
+                let linkToPatientPage = NSString(format: "./%@/%@", htmlFormatArgument(patientFolder(first)), "index.html")
 
                 htmlReplace(tempListItemTemplate, "%patient_i_page%", QTExportHTMLSummary.nonNil(linkToPatientPage))
                 let patientName = htmlValue(first, "study.name")
@@ -338,7 +373,7 @@ public final class QTExportHTMLSummary: NSObject {
         while i < count {
             let current = htmlObject(series, i)
             imagesCount += 1
-            if i == count - 1 {
+            if output(for: current) != nil || i == count - 1 {
                 lastImageOfSeries = true
             } else if htmlIntValue(htmlValue(current, forKey: "id")) != htmlIntValue(htmlValue(htmlObject(series, i + 1), forKey: "id")) {
                 lastImageOfSeries = true
@@ -353,64 +388,84 @@ public final class QTExportHTMLSummary: NSObject {
             if lastImageOfSeries {
                 uniqueSeriesID += 1
 
-                let seriesName = htmlFilenameString(htmlMutableString(QTExportHTMLSummary.nonNil(htmlValue(current, forKey: "name"))))
-                let fileName = htmlFilenameString(NSMutableString(format: "%@ - %@", htmlFormatArgument(htmlValue(current, "study.studyName")), htmlFormatArgument(htmlValue(current, "study.id"))))!
-                let iId = htmlValue(current, forKey: "id")
-                fileName.appendFormat("/%@_%@", htmlFormatArgument(seriesName), htmlFormatArgument(iId))
-
-                fileName.appendFormat("_%d", uniqueSeriesID)
-
-                var thumbnailName: NSString
-                if let thumbnail = imagePathForSeriesId(htmlIntValue(iId), kind: "thumb") { // thumbnailName is in patient/study/series format, should be study/series
-                    thumbnailName = studyAndSeries(thumbnail) as NSString
+                if let output = output(for: current) {
+                    func add(_ link: String, count: Int32, suffix: String = "") {
+                        let item = htmlMutableString(listItemTemplate)
+                        htmlReplace(item, "%series_i_file%", link)
+                        htmlReplace(item, "%series_i_thumbnail%", output.base + "_thumb.jpg")
+                        htmlReplace(item, "%series_i_name%", (htmlValue(current, forKey: "name") as? String ?? "") + suffix)
+                        htmlReplace(item, "%series_i_id%", NSString(format: "%@", htmlFormatArgument(htmlValue(current, forKey: "id"))))
+                        htmlReplace(item, "%series_i_images_count%", String(count))
+                        tempSeriesList.append(item as String)
+                    }
+                    for (index, file) in output.documents.enumerated() {
+                        add(file, count: 1, suffix: output.documents.count > 1 ? " (\(index + 1))" : "")
+                    }
+                    if output.frameCount > 0 {
+                        let page = output.base + ".html"
+                        add(page, count: output.frameCount)
+                        createSeriesPage(current as AnyObject?, numberOfImages: output.frameCount, outPutFileName: page as NSString)
+                    }
                 } else {
-                    thumbnailName = NSMutableString(format: "%@_thumb.jpg", fileName)
-                }
+                    let seriesName = htmlFilenameString(htmlMutableString(QTExportHTMLSummary.nonNil(htmlValue(current, forKey: "name"))))
+                    let fileName = htmlFilenameString(NSMutableString(format: "%@ - %@", htmlFormatArgument(htmlValue(current, "study.studyName")), htmlFormatArgument(htmlValue(current, "study.id"))))!
+                    let iId = htmlValue(current, forKey: "id")
+                    fileName.appendFormat("/%@_%@", htmlFormatArgument(seriesName), htmlFormatArgument(iId))
 
-                let htmlName = NSMutableString(format: "%@.html", fileName)
+                    fileName.appendFormat("_%d", uniqueSeriesID)
 
-                let tempListItemTemplate = htmlMutableString(listItemTemplate)
-                var ext = (imagesCount > 1) ? "mp4" : "jpg"
-
-                let sopClassUID = htmlValue(current, forKey: "seriesSOPClassUID") as? String
-                if DICOMSOPClass.isPDF(sopClassUID) {
-                    ext = "pdf"
-                    let tempPdfPath = imagePathForSeriesId(htmlIntValue(iId), kind: ext)
-                    if let tempPdfPath { // tempPdfPath is in patient/study/series format, should be study/series
-                        fileName.setString(studyAndSeries(tempPdfPath))
+                    var thumbnailName: NSString
+                    if let thumbnail = imagePathForSeriesId(htmlIntValue(iId), kind: "thumb") { // thumbnailName is in patient/study/series format, should be study/series
+                        thumbnailName = studyAndSeries(thumbnail) as NSString
                     } else {
-                        fileName.appendFormat(".%@", ext as NSString)
+                        thumbnailName = NSMutableString(format: "%@_thumb.jpg", fileName)
                     }
-                    htmlReplace(tempListItemTemplate, "%series_i_file%", QTExportHTMLSummary.nonNil(fileName))
 
-                } else if DICOMSOPClass.isStructuredReport(sopClassUID) {
-                    ext = "pdf"
-                    let tempPdfPath = imagePathForSeriesId(htmlIntValue(iId), kind: ext)
-                    if let tempPdfPath { // tempPdfPath is in patient/study/series format, should be study/series
-                        fileName.setString(studyAndSeries(tempPdfPath))
+                    let htmlName = NSMutableString(format: "%@.html", fileName)
+
+                    let tempListItemTemplate = htmlMutableString(listItemTemplate)
+                    var ext = (imagesCount > 1) ? "mp4" : "jpg"
+
+                    let sopClassUID = htmlValue(current, forKey: "seriesSOPClassUID") as? String
+                    if DICOMSOPClass.isPDF(sopClassUID) {
+                        ext = "pdf"
+                        let tempPdfPath = imagePathForSeriesId(htmlIntValue(iId), kind: ext)
+                        if let tempPdfPath { // tempPdfPath is in patient/study/series format, should be study/series
+                            fileName.setString(studyAndSeries(tempPdfPath))
+                        } else {
+                            fileName.appendFormat(".%@", ext as NSString)
+                        }
+                        htmlReplace(tempListItemTemplate, "%series_i_file%", QTExportHTMLSummary.nonNil(fileName))
+
+                    } else if DICOMSOPClass.isStructuredReport(sopClassUID) {
+                        ext = "pdf"
+                        let tempPdfPath = imagePathForSeriesId(htmlIntValue(iId), kind: ext)
+                        if let tempPdfPath { // tempPdfPath is in patient/study/series format, should be study/series
+                            fileName.setString(studyAndSeries(tempPdfPath))
+                        } else {
+                            fileName.appendFormat(".%@", ext as NSString)
+                        }
+                        htmlReplace(tempListItemTemplate, "%series_i_file%", QTExportHTMLSummary.nonNil(fileName))
+
                     } else {
-                        fileName.appendFormat(".%@", ext as NSString)
+                        let tempXXXPath = imagePathForSeriesId(htmlIntValue(iId), kind: ext)
+                        if let tempXXXPath { // tempXXXPath is in patient/study/series format, should be study/series
+                            fileName.setString(studyAndSeries(tempXXXPath))
+                        } else {
+                            fileName.appendFormat(".%@", ext as NSString)
+                        }
+                        htmlReplace(tempListItemTemplate, "%series_i_file%", QTExportHTMLSummary.nonNil(htmlName))
                     }
-                    htmlReplace(tempListItemTemplate, "%series_i_file%", QTExportHTMLSummary.nonNil(fileName))
 
-                } else {
-                    let tempXXXPath = imagePathForSeriesId(htmlIntValue(iId), kind: ext)
-                    if let tempXXXPath { // tempXXXPath is in patient/study/series format, should be study/series
-                        fileName.setString(studyAndSeries(tempXXXPath))
-                    } else {
-                        fileName.appendFormat(".%@", ext as NSString)
+                    htmlReplace(tempListItemTemplate, "%series_i_thumbnail%", QTExportHTMLSummary.nonNil(thumbnailName))
+                    htmlReplace(tempListItemTemplate, "%series_i_name%", QTExportHTMLSummary.nonNil(htmlValue(current, forKey: "name")))
+                    htmlReplace(tempListItemTemplate, "%series_i_id%", QTExportHTMLSummary.nonNil(NSString(format: "%@", htmlFormatArgument(htmlValue(current, forKey: "id")))))
+                    htmlReplace(tempListItemTemplate, "%series_i_images_count%", QTExportHTMLSummary.nonNil(NSString(format: "%d", imagesCount)))
+                    tempSeriesList.append(tempListItemTemplate as String)
+
+                    if ext != "pdf" {
+                        createSeriesPage(current as AnyObject?, numberOfImages: imagesCount, outPutFileName: htmlName)
                     }
-                    htmlReplace(tempListItemTemplate, "%series_i_file%", QTExportHTMLSummary.nonNil(htmlName))
-                }
-
-                htmlReplace(tempListItemTemplate, "%series_i_thumbnail%", QTExportHTMLSummary.nonNil(thumbnailName))
-                htmlReplace(tempListItemTemplate, "%series_i_name%", QTExportHTMLSummary.nonNil(htmlValue(current, forKey: "name")))
-                htmlReplace(tempListItemTemplate, "%series_i_id%", QTExportHTMLSummary.nonNil(NSString(format: "%@", htmlFormatArgument(htmlValue(current, forKey: "id")))))
-                htmlReplace(tempListItemTemplate, "%series_i_images_count%", QTExportHTMLSummary.nonNil(NSString(format: "%d", imagesCount)))
-                tempSeriesList.append(tempListItemTemplate as String)
-
-                if ext != "pdf" {
-                    createSeriesPage(current as AnyObject?, numberOfImages: imagesCount, outPutFileName: htmlName)
                 }
 
                 imagesCount = 0
@@ -469,33 +524,41 @@ public final class QTExportHTMLSummary: NSObject {
             if htmlIntValue(im) > height.pointee { height.pointee = htmlIntValue(im) }
         }
 
+        (width.pointee, height.pointee) = movieSize(width: width.pointee, height: height.pointee)
+    }
+
+    /// The size of the movie of images of `width` × `height` pixels at most:
+    /// between 400 and 800 pixels a side, in their proportions; zero for none.
+    static func movieSize(width: Int32, height: Int32) -> (width: Int32, height: Int32) {
+        var width = width, height = height
         let maxWidth: Int32 = 800, maxHeight: Int32 = 800
         let minWidth: Int32 = 400, minHeight: Int32 = 400
 
-        if width.pointee == 0 || height.pointee == 0 {
-            return
+        if width == 0 || height == 0 {
+            return (width, height)
         }
 
         // int arithmetic as C did it: products wrap.
-        if width.pointee > maxWidth {
-            height.pointee = htmlDivide(height.pointee &* maxWidth, width.pointee)
-            width.pointee = maxWidth
+        if width > maxWidth {
+            height = htmlDivide(height &* maxWidth, width)
+            width = maxWidth
         }
 
-        if width.pointee < minWidth {
-            height.pointee = htmlDivide(height.pointee &* minWidth, width.pointee)
-            width.pointee = minWidth
+        if width < minWidth {
+            height = htmlDivide(height &* minWidth, width)
+            width = minWidth
         }
 
-        if height.pointee > maxHeight {
-            width.pointee = htmlDivide(width.pointee &* maxHeight, height.pointee)
-            height.pointee = maxHeight
+        if height > maxHeight {
+            width = htmlDivide(width &* maxHeight, height)
+            height = maxHeight
         }
 
-        if height.pointee < minHeight {
-            width.pointee = htmlDivide(width.pointee &* minHeight, height.pointee)
-            height.pointee = minHeight
+        if height < minHeight {
+            width = htmlDivide(width &* minHeight, height)
+            height = minHeight
         }
+        return (width, height)
     }
 
     @objc(fillSeriesTemplatesForSeries:numberOfImages:)
@@ -528,7 +591,7 @@ public final class QTExportHTMLSummary: NSObject {
 
         let ext = (imagesCount > 1) ? "mp4" : "jpg"
 
-        let tempXXXPath = imagePathForSeriesId(htmlIntValue(seriesId), kind: ext)
+        let tempXXXPath = output(for: series).map { $0.base + "." + ext } ?? imagePathForSeriesId(htmlIntValue(seriesId), kind: ext)
         if let tempXXXPath { // tempXXXPath is in patient/study/series format, should be series
             fileName.setString((tempXXXPath as NSString).lastPathComponent)
         } else {
@@ -548,6 +611,7 @@ public final class QTExportHTMLSummary: NSObject {
 
             let images = (htmlValue(series, forKey: "images") as AnyObject?)?.perform(NSSelectorFromString("allObjects"))?.takeUnretainedValue() as? NSArray
             QTExportHTMLSummary.getMovieWidth(&width, height: &height, imagesArray: images)
+            if let movie = output(for: series)?.movieSize { (width, height) = movie }
 
             htmlReplace(tempHTML, "%width%", NSString(format: "%d", width))
             htmlReplace(tempHTML, "%height%", NSString(format: "%d", height &+ 15)) // +15 is for the movie's controller
@@ -584,7 +648,7 @@ public final class QTExportHTMLSummary: NSObject {
         guard let enumerator = patientsDictionary?.objectEnumerator() else { return }
         while let study = enumerator.nextObject() as? NSArray {
             if study.count > 0 {
-                let patientName = htmlFilenameString(htmlValue(htmlObject(study, 0), "study.name"))
+                let patientName = patientFolder(htmlObject(study, 0))
                 let htmlContent = fillStudiesList(study)
                 htmlCreateFile(rootPath?.appendingFormat("/%@/index.html", htmlFormatArgument(patientName)) as String?, htmlContent)
             }
@@ -604,7 +668,8 @@ public final class QTExportHTMLSummary: NSObject {
             NSException(name: .invalidArgumentException, reason: "*** -[NSFileManager copyItemAtPath:toPath:options:error:]: destination path is nil", userInfo: nil).raise()
             return
         }
-        try? FileManager.default.copyItem(atPath: htmlExtraDirectory, toPath: destination)
+        do { try FileManager.default.copyItem(atPath: htmlExtraDirectory, toPath: destination) }
+        catch { writeError = error }
     }
 
     @objc(createHTMLSeriesPage:numberOfImages:outPutFileName:)
@@ -614,7 +679,7 @@ public final class QTExportHTMLSummary: NSObject {
 
     private func createSeriesPage(_ series: AnyObject?, numberOfImages imagesCount: Int32, outPutFileName fileName: NSString?) {
         let htmlContent = fillSeries(series, numberOfImages: imagesCount)
-        let patientName = htmlFilenameString(htmlValue(series, "study.name"))
+        let patientName = patientFolder(series)
         htmlCreateFile(rootPath?.appendingFormat("/%@/%@", htmlFormatArgument(patientName), htmlFormatArgument(fileName)) as String?, htmlContent)
     }
 

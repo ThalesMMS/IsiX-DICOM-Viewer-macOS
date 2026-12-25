@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import UniformTypeIdentifiers
 import IsiXImaging
 import IsiXPreferences
 import IsiXROI
@@ -57,13 +58,66 @@ enum ViewROIEditing {
         PreferencesSource.process.preferences[markROIImageAsKeyImage]
     }
 
+    // MARK: - Thickness
+
+    /// Makes the lines of the selected ROIs of the image thicker or thinner,
+    /// as one undo step unless each is at the end of the range already.
+    static func changeThickness(by change: Float, in view: DCMView) {
+        let selected = (view.horos_curRoiList ?? []).compactMap { $0 as? ROI }.filter { $0.roImode == Int(ROI_selected) }
+        if selected.contains(where: { (1...20).contains($0.thickness + change) }) {
+            (view.windowController() as? OSIWindowController)?.add(toUndoQueue: "roi")
+        }
+        for roi in selected { roi.thickness += change }
+        view.display()
+    }
+
+    // MARK: - Selection
+
+    /// The selected ROIs of the series `viewer` shows, when images other than
+    /// the one of `view` have some; nil when only that one does.
+    static func selectionPastTheImage(of view: DCMView, in viewer: ViewerController?) -> ROICommandReach<ROI>? {
+        guard let viewer, view.is2DViewer() else { return nil }
+        let reach = ViewerROISelection.reach(in: viewer, shown: Int(view.curImage)) { $0.roImode == Int(ROI_selected) }
+        return reach.goesPastTheImage ? reach : nil
+    }
+
+    /// Asks where to save the selected ROIs: those of the image of `view` as
+    /// a .roi file or, when other images of the series have some, all of them
+    /// with their images.
+    static func saveSelected(of view: DCMView, in viewer: ViewerController?) {
+        if let viewer, let reach = selectionPastTheImage(of: view, in: viewer) {
+            return ViewerROIFiles.chooseAndSaveSelected(reach, of: viewer)
+        }
+        let selected = rois(view.horos_curRoiList).filter { $0.roImode == Int(ROI_selected) }
+        guard let first = selected.first else {
+            HorosAlertPanel.runCritical(title: NSLocalizedString("ROIs Save Error", comment: ""),
+                                        message: NSLocalizedString("No ROI(s) selected to save!", comment: ""),
+                                        defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            return
+        }
+        let panel = NSSavePanel()
+        panel.canSelectHiddenExtension = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "roi")!]
+        panel.nameFieldStringValue = first.name ?? ""
+        panel.begin { result in
+            // Compatibility: .roi is a typedstream shared with released Horos/OsiriX.
+            guard result == .OK, let path = panel.url?.path else { return }
+            ViewerROIInterchange.saveArchive(NSMutableArray(array: selected), toFile: path)
+        }
+    }
+
     // MARK: - ROIs and points
+
+    /// All views receive removal notices. A temporary ROI released by a
+    /// drawing plugin must not schedule another frame in this or a peer view.
+    static var drawingDepth = 0
 
     /// A plugin can release the last reference inside removeObjects(at:).
     /// Even an address comparison would retain elements while iterating the
     /// changing list. Let the next draw read it, even when it is now empty.
     nonisolated static func invalidateAfterRemoval(_ view: DCMView) {
         @MainActor func invalidate(_ view: DCMView) {
+            guard drawingDepth == 0 else { return }
             if view.horos_curRoiList != nil && !view.needsDisplay { view.needsDisplay = true }
         }
 
@@ -104,6 +158,122 @@ enum ViewROIEditing {
     static func propertyList(atPath path: String) -> [AnyHashable: Any]? {
         guard let data = FileManager.default.contents(atPath: path) else { return nil }
         return (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [AnyHashable: Any]
+    }
+
+    /// The images the ROIs of an XML file can go on: every time point of a
+    /// 2D viewer, the images of the view elsewhere.
+    @MainActor struct XMLImages {
+        private let movies: [[ROIXMLPlacement.Image?]]
+        private let movie: Int
+        private let flipped: Bool
+
+        /// `viewer` is the 2D viewer of `view`. The images are read by name
+        /// only for `entries` that name theirs.
+        init(of view: DCMView, in viewer: ViewerController?, for entries: [[AnyHashable: Any]]) {
+            let lists = viewer.map { viewer in (0..<max(Int(viewer.maxMovieIndex()), 1)).map { viewer.pixList($0) as? [Any] } }
+                ?? [view.horos_dcmPixList as? [Any]]
+            let named = entries.contains { $0[ROIXMLPlacement.instanceKey] != nil }
+            movies = lists.map { list in (list ?? []).map { named ? Self.image(of: $0 as? DCMPix) : nil } }
+            movie = Int(viewer?.curMovieIndex() ?? 0)
+            flipped = view.horos_flippedData
+        }
+
+        static func image(of pix: DCMPix?) -> ROIXMLPlacement.Image? {
+            guard let pix, let uid = pix.imageObj()?.sopInstanceUID(), !uid.isEmpty else { return nil }
+            return ROIXMLPlacement.Image(sopInstanceUID: uid, frame: pix.frameNo)
+        }
+
+        func destination(of entry: [AnyHashable: Any]) -> ROIXMLPlacement.Destination {
+            let image = (entry[ROIXMLPlacement.instanceKey] as? String).map {
+                ROIXMLPlacement.Image(sopInstanceUID: $0, frame: ViewerROIInterchange.integerValue(entry[ROIXMLPlacement.frameKey]))
+            }
+            return ROIXMLPlacement.destination(number: entry[ROIXMLPlacement.sliceKey].map(ViewerROIInterchange.integerValue), image: image,
+                                               movies: movies, movie: movie, flipped: flipped)
+        }
+    }
+
+    /// Why none of the ROIs of an XML file is read.
+    enum XMLRefusal {
+        /// It cannot be read, or is not a property list.
+        case unreadable
+        /// No entry has points.
+        case noROIs
+        /// It has a ROI of an image that is not here: it is of another series.
+        case otherSeries
+
+        @MainActor var error: NSError {
+            switch self {
+            case .unreadable:
+                return ViewerROIInterchange.importError(ROIArchiveKind.unknown.rawValue, NSLocalizedString("The file could not be read as a ROI file in XML format.", comment: "A ROI file that was not imported"))
+            case .noROIs:
+                return ViewerROIInterchange.importError(ROIArchiveKind.empty.rawValue, NSLocalizedString("The file contains no ROIs.", comment: "A ROI file that was not imported"))
+            case .otherSeries:
+                return ViewerROIInterchange.importError(ROIAssociationStatus.missingReference.rawValue, NSLocalizedString("The file holds ROIs of images that are not in this series.", comment: "A ROI file that was not imported"))
+            }
+        }
+    }
+
+    /// The entries of the XML `files`, each with the image it goes on, and
+    /// the files refused, none of whose entries is read.
+    static func placedXML(ofFiles files: [Any], in view: DCMView, viewer: ViewerController?)
+        -> (ready: [(entry: [AnyHashable: Any], destination: ROIXMLPlacement.Destination)], refused: [(file: String, reason: XMLRefusal)]) {
+        var ready: [(entry: [AnyHashable: Any], destination: ROIXMLPlacement.Destination)] = [], refused: [(file: String, reason: XMLRefusal)] = []
+        for case let file as String in files {
+            guard let xml = propertyList(atPath: file) else {
+                refused.append((file, .unreadable))
+                continue
+            }
+            let entries = (xml["ROI array"] as? [Any])?.compactMap { $0 as? [AnyHashable: Any] } ?? [xml]
+            guard entries.contains(where: { ($0["ROIPoints"] as? [Any])?.isEmpty == false }) else {
+                refused.append((file, .noROIs))
+                continue
+            }
+            let images = XMLImages(of: view, in: viewer, for: entries)
+            let placed = entries.map { (entry: $0, destination: images.destination(of: $0)) }
+            if placed.contains(where: { $0.destination == .missing }) { refused.append((file, .otherSeries)) } else { ready += placed }
+        }
+        return (ready, refused)
+    }
+
+    static func presentRefusedXML(_ files: [(file: String, reason: XMLRefusal)]) {
+        for (file, reason) in files { ViewerROIInterchange.presentImportError(forPath: file, error: reason.error) }
+    }
+
+    /// The ROI an entry of an XML file describes, on `pix`, of the kind the
+    /// file gives or its points tell; nil without points.
+    static func roi(fromXML xml: [AnyHashable: Any], on pix: DCMPix?) -> ROI? {
+        let vertices = (xml["ROIPoints"] as? [Any] ?? []).map { NSPointFromString($0 as? String ?? "") }
+        guard let first = vertices.first else { return nil }
+        let shape = ROIEditing.xmlShape(type: xml[ROIEditing.xmlTypeKey] as? String, points: vertices)
+
+        let type: ToolMode
+        switch shape {
+        case .length: type = .tMesure
+        case .point: type = .t2DPoint
+        case .polygon: type = .tCPolygon
+        case .rectangle: type = .tROI
+        case .oval: type = .tOval
+        case .kind(let name):
+            let kind = ROIInterchangeType.from(name: name) ?? .closedPolygon
+            type = ToolMode(rawValue: .init(truncatingIfNeeded: kind.rawValue)) ?? .tCPolygon
+        }
+
+        guard let roi = ROI(type: type, Float(pix?.pixelSpacingX ?? 0), Float(pix?.pixelSpacingY ?? 0),
+                            DCMPix.originCorrected(accordingToOrientation: pix)) else { return nil }
+        roi.name = xml["Name"] as? String
+        roi.comments = xml["Comments"] as? String
+
+        // The contour of a mask, and a polygon of a file without the key, are
+        // smoothed as the preference says.
+        if shape != .polygon, let smoothed = xml[ROIEditing.xmlSmoothedKey] as? Bool { roi.isSpline = smoothed }
+
+        switch shape {
+        case .rectangle(let frame), .oval(let frame): roi.rect = frame
+        case .point: roi.rect = NSRect(origin: first, size: .zero)
+        default: break
+        }
+        roi.points = ViewerROIInterchange.myPoints(vertices)
+        return roi
     }
 
     // MARK: - ROI selector
@@ -168,9 +338,7 @@ enum ViewROIEditing {
                     roi.type = .tOPolygon
                 }
                 roi.recompute()
-                if roi.commentsString?.isEqual(to: "morphing generated") ?? false {
-                    roi.commentsString = ""
-                }
+                roi.editByHand()
                 ROIEventEmitter.changed(roi)
             }
         }
@@ -238,6 +406,63 @@ enum ViewROIEditing {
         let carried = drawnROILeavingImage(view, for: index)
         view.stopROIEditing()
         return carried
+    }
+
+    /// The names a ROI drawn in `view` cannot take: those of its series in a
+    /// 2D viewer. The planes of a 3D MPR or of a curved MPR are not in a
+    /// series' lists: there it is those of the three planes, and of the
+    /// sections across the path of a curved MPR, the ROIs that wait for their
+    /// plane to come back included. In an orthogonal MPR, and in
+    /// the endoscopy window, it is those of its three views, on any slice or
+    /// plane, and in the PET-CT window those of its three rows, on the
+    /// slices of the series it leaves out too.
+    static func namesInUse(around view: DCMView) -> [String] {
+        var held = (view.horos_dcmRoiList ?? []).flatMap { rois($0) } + rois(view.curRoiList)
+        switch view.window?.windowController {
+        case let controller as MPRController:
+            for plane in [controller.mprView1, controller.mprView2, controller.mprView3].compactMap({ $0 }) {
+                held += rois(plane.curRoiList) + plane.planeROIs.waiting
+            }
+        case let controller as CPRController:
+            for plane in [controller.mprView1, controller.mprView2, controller.mprView3].compactMap({ $0 }) {
+                held += rois(plane.curRoiList) + plane.planeROIs.waiting
+            }
+            for section in [controller.topTransverseView, controller.middleTransverseView, controller.bottomTransverseView].compactMap({ $0 }) {
+                held += rois(section.curRoiList) + section.planeROIs.waiting
+            }
+        case let window as OrthogonalMPRViewer:
+            held += roisHeld(by: [window.controller])
+        case let window as EndoscopyViewer:
+            held += roisHeld(by: [window.mprController])
+        case let window as OrthogonalMPRPETCTViewer:
+            held += roisHeld(by: [window.CTController, window.PETCTController, window.PETController])
+        default: break
+        }
+        return held.compactMap(\.name)
+    }
+
+    private static func roisHeld(by rows: [OrthogonalMPRController?]) -> [ROI] {
+        let views = rows.flatMap { [$0?.originalView(), $0?.xReslicedView(), $0?.yReslicedView()] }.compactMap { $0 }
+        let leftOut: [ROI] = rows.compactMap { $0?.roiListsOfSeries }.flatMap { lists in lists.flatMap { rois($0) } }
+        return leftOut + views.flatMap { view in (view.horos_dcmRoiList ?? []).flatMap { rois($0) } + rois(view.curRoiList) + view.planeROIs.waiting }
+    }
+
+    /// When the last drawing ended, in the clock of the events (seconds since
+    /// the system started), until the first click of another gesture.
+    static var drawingEnded: TimeInterval?
+
+    /// The number of the click among those of one gesture, as a ROI tool
+    /// counts it. A drawing that its first click completed takes the second
+    /// one too: a double-click on the last point ends an angle or an axis, as
+    /// it ends a polygon, and does not open the window of the new ROI.
+    ///
+    /// The time tells the gesture: the first click on a window that is not the
+    /// key one only activates it, and the view is given the second one alone.
+    static func clickCount(_ count: Int, at time: TimeInterval? = nil) -> Int {
+        if count <= 1 { drawingEnded = nil }
+        guard let drawingEnded else { return count }
+        let now = time ?? NSApp?.currentEvent?.timestamp ?? ProcessInfo.processInfo.systemUptime
+        return now - drawingEnded <= NSEvent.doubleClickInterval * Double(count - 1) ? 1 : count
     }
 
     /// Whether `view` is about to show again the image it shows, with a

@@ -62,10 +62,13 @@ for relative in ('script/build_release.sh', 'script/release-metadata.py', 'scrip
                  'Horos/Scripts/DCMTK/PREPARATION.json', 'Horos/Scripts/external-sources.json'):
     (checkout / relative).parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(root / relative, checkout / relative)
-# The strict notices audit reads the app's authoritative catalog as well as the
-# fixture bundle. Keep that prerequisite with the isolated checkout.
-(checkout / 'Horos/Sources').mkdir(parents=True)
-shutil.copy2(root / 'Horos/Sources/LicenseAttribution.swift', checkout / 'Horos/Sources/LicenseAttribution.swift')
+# The release auditor compares the packaged credits with these source copies.
+for relative in ('Horos/Sources/LicenseAttribution.swift', 'NOTICE', 'Binaries/Splash/about.html',
+                 'Binaries/Splash/licenses.html', 'Binaries/Splash/ThirdParty/licenses.html',
+                 'Binaries/Splash/ThirdParty/Provenance.json', 'Binaries/Splash/ThirdParty/IsiXPlugins/LICENSE.txt',
+                 'Binaries/Splash/ThirdParty/Rendered/IsiXPlugins/LICENSE.txt.html'):
+    (checkout / relative).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(root / relative, checkout / relative)
 source_pin = json.loads((root / 'Horos/Scripts/external-sources.json').read_text())['OpenJPEG']
 source_json = json.dumps(source_pin)
 installed = checkout / 'build/Intermediates.noindex/Horos.build/Release/OpenJPEG.build/Install'
@@ -155,10 +158,12 @@ def make_product(folder, outside=None, notices=True, marker='one', arch='arm64')
                     '@loader_path/../Frameworks/libfoo.1.dylib', str(app / 'Contents/MacOS/IsiX DICOM Viewer')],
                    check=True, capture_output=True)
     resources = app / 'Contents/Resources'
-    names = ['LICENSE', 'COPYING.LESSER', 'COPYING', 'NOTICE', 'Splash/about.html', 'Splash/licenses.html',
-             'Splash/OpenSSL-LICENSE.txt', 'Splash/DICOM-Swift-LICENSE.txt']
+    names = ['LICENSE', 'COPYING.LESSER', 'COPYING', 'Splash/OpenSSL-LICENSE.txt', 'Splash/DICOM-Swift-LICENSE.txt']
     for name in names[:-1] if not notices else names:
         (resources / name).write_text('%s %s\n' % (name, marker))
+    shutil.copyfile(root / 'NOTICE', resources / 'NOTICE')
+    for page in ('about.html', 'licenses.html'):
+        shutil.copyfile(root / 'Binaries/Splash' / page, resources / 'Splash' / page)
     shutil.copytree(root / 'Binaries/Splash/ThirdParty', resources / 'Splash/ThirdParty')
     (resources / 'CompiledSources/OpenJPEG').mkdir(parents=True)
     (resources / 'CompiledSources/OpenJPEG/source.json').write_text(source_json)
@@ -638,7 +643,7 @@ lock.write_text(approved_lock)
 # Verify the optional mapping to the public Horos source. A private checkout's
 # commit is never automatically emitted as public source provenance.
 subprocess.run(['/usr/bin/git', 'init', '-q', str(checkout)], check=True)
-for arguments in (['add', 'Horos.xcodeproj', 'script', 'tools', 'Horos', 'FinderPreview'],
+for arguments in (['add', 'Horos.xcodeproj', 'script', 'tools', 'Horos', 'FinderPreview', 'Binaries', 'NOTICE'],
                   ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
                    'commit', '-qm', 'Synthetic Horos source']):
     subprocess.run(['/usr/bin/git', '-C', str(checkout), *arguments], check=True, capture_output=True)

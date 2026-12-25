@@ -137,7 +137,7 @@ public final class VROverlay: NSObject {
             let line = CTLineCreateWithAttributedString(NSAttributedString(string: labels[face.label], attributes: attributes))
             let bounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
             guard bounds.height > 0 else { continue }
-            let letterScale = 0.67 / bounds.height
+            let letterScale = min(0.67 / bounds.height, 0.9 / bounds.width)
             context.saveGState()
             context.concatenate(transform)
             context.scaleBy(x: letterScale, y: letterScale)

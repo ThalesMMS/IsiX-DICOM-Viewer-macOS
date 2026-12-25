@@ -40,6 +40,7 @@
 import Cocoa
 import IsiXImaging
 import IsiXPreferences
+import IsiXSegmentation
 import IsiXVolumeRendering
 import UniformTypeIdentifiers
 
@@ -142,7 +143,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     @IBOutlet private var tbThickSlab: NSView?
     @IBOutlet var thickSlabSlider: HorosMPRThickSlabSlider?
     @IBOutlet private var tbWLWW: NSView?
-    @IBOutlet private var tbTools: NSView?
+    @IBOutlet private(set) var tbTools: NSView?
     @IBOutlet private var tbMovie: NSView?
     @IBOutlet private var tbBlending: NSView?
     @IBOutlet private var tbSyncZoomLevel: NSView?
@@ -152,8 +153,8 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     @IBOutlet private var tbPathAssistant: NSView?
     @IBOutlet private var testView: NSView?
 
-    @IBOutlet private var toolsMatrix: NSMatrix?
-    @IBOutlet private var popupRoi: NSPopUpButton?
+    @IBOutlet private(set) var toolsMatrix: NSMatrix?
+    @IBOutlet private(set) var popupRoi: NSPopUpButton?
 
     @objc public private(set) dynamic var mprView1: CPRMPRDCMView!
     @objc public private(set) dynamic var mprView2: CPRMPRDCMView!
@@ -196,27 +197,30 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     var shadingEditable = false
     var dcmmN: Int32 = 0
 
-    private var toolbar: NSToolbar?
+    private(set) var toolbar: NSToolbar?
 
     private var _straightenedCPRAngle: Double = 0 // this is in degrees, the CPRView uses radians
     private var _cprType: CPRType = 0
     private var _viewsPosition: ViewsPosition = 0
 
-    private var cprVolumeData: CPRVolumeData?
-    private var _curvedPath: CPRCurvedPath?
+    private(set) var cprVolumeData: CPRVolumeData?
+    private(set) var _curvedPath: CPRCurvedPath?
 
     /// The Stenosis tool of the toolbar (StenosisTool), made with the toolbar.
     @objc public private(set) var stenosisTool: StenosisTool?
     @objc public private(set) lazy var pathLibrary = CurvedPathLibrary(controller: self)
-    private var _displayInfo: CPRDisplayInfo?
+    private(set) var _displayInfo: CPRDisplayInfo?
     private var baseNormal = N3Vector() // this value will depend on which view gets clicked first, it will be used as the basis for deciding what normal to use for what angle
     private var _curvedPathColor: NSColor?
-    private var _curvedPathCreationMode = false
+    private(set) var _curvedPathCreationMode = false
 
     // Path Assistant and CurvedPath simplification
     private lazy var vesselTrace = CurvedMPRVesselTrace()
     /// Vessel Analysis: when the path assistant runs on its own; nil in the Curved MPR as it always opened.
     private var vesselAnalysis: VesselAnalysisTrigger?
+    /// The path file of the series, taken as the window opens. A change of database lets go of the
+    /// browser's before it closes the viewers: asked for at the close, there was no file to write to.
+    private var seriesPathFile: String?
     private var centerline: NSMutableArray?
     private var nodeRemovalCost: NSMutableArray?
     private var delHistory: NSMutableArray?
@@ -230,19 +234,33 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     private var _blendingMode: Int32 = 0
     private var _blendingModeAvailable = false
     private var startingOpacityMenu: String?
+    /// The window last given to the curved view and the sections: in volume rendering each image they make takes it from here.
+    private var reformationWindow: (level: Float, width: Float)?
+    /// The opacity table of the curved view and of the sections, nil for the linear one and in volume rendering.
+    /// Each image they make is another, which takes it from here; the planes keep theirs.
+    private(set) var reformationOpacityTable: Data? {
+        didSet {
+            cprView?.showOpacityTable(reformationOpacityTable)
+            for section in [topTransverseView, middleTransverseView, bottomTransverseView] { section?.curDCM?.transferFunction = reformationOpacityTable }
+        }
+    }
 
     private var undoQueue: NSMutableArray?
     private var redoQueue: NSMutableArray?
+    let roiDeletions = ReconstructionROIDeletions()
     private var pressInPlane: (cameras: Any?, pathEntry: AnyObject?)? // A press in a plane under way: see planePressBegan().
     private weak var queueTopAtPress: AnyObject? // The last undo entry as the press began: another one at its end is something new to undo.
     private var wheelRun: (plane: CPRMPRDCMView, entry: AnyObject?)? // The run of wheel steps under way and its undo entry: see planeWheelStep(in:).
+    var pathSteps = UndoStepRun<CurvedPathAdjustment>() // The scroll or the drag of the slider that is changing the path.
 
     /// viewer2D and fusedViewer2D: assigned, not retained; each viewer clears its field as it is released (UnretainedViewers).
     private unowned(unsafe) var viewer2D: ViewerController? = nil
     private unowned(unsafe) var fusedViewer2D: ViewerController? = nil
     /// hiddenVRController: made and retained by the initializer, a reference
     /// its own -windowWillClose: balances, released by -windowWillClose:.
-    private unowned(unsafe) var hiddenVRController: VRController? = nil
+    private(set) unowned(unsafe) var hiddenVRController: VRController? = nil
+    /// The planes are to be made again from changed voxels (volumeValuesChanged).
+    final var planesAwaited = false
     /// hiddenVRView: assigned, the view of hiddenVRController.
     private unowned(unsafe) var hiddenVRView: (NSView & HorosMPRVRViewMessages)? = nil
 
@@ -253,7 +271,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     /// filesList, pixList and volumeData: assigned, not retained; the viewer
     /// that opened the CPR owns them.
     var filesListStorage = [Unretained<NSMutableArray>](repeating: Unretained(object: nil), count: Int(MAX4D))
-    nonisolated(unsafe) var pixListStorage = [Unretained<NSMutableArray>](repeating: Unretained(object: nil), count: Int(MAX4D))
+    nonisolated(unsafe) var pixListStorage = IsiXViewerPixListStorage()
     unowned(unsafe) var _originalPix: DCMPix? = nil
     var volumeDataStorage = [Unretained<NSData>](repeating: Unretained(object: nil), count: Int(MAX4D))
     private var avoidReentry = false
@@ -273,8 +291,8 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
     /// curExportView: assigned, one of the three views.
     private unowned(unsafe) var curExportView: CPRMPRDCMView? = nil
-    private var quicktimeExportMode = false
-    private var qtFileArray: NSMutableArray?
+    private(set) var quicktimeExportMode = false
+    private(set) var qtFileArray: NSMutableArray?
 
     private var _exportSeriesName: String?
     private var _exportImageFormat: CPRExportImageFormat = 0
@@ -295,7 +313,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     private var _wlwwMenuItems: NSArray?
 
     private var _LOD: Float = 0
-    private var _lowLOD = false
+    private(set) var _lowLOD = false
 
     private var _colorAxis1: NSColor?, _colorAxis2: NSColor?, _colorAxis3: NSColor?
 
@@ -357,7 +375,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
     @objc public dynamic var curMovieIndex: Int32 {
         get { return _curMovieIndex }
-        set { self.setCurMovieIndexValue(newValue) }
+        set { self.setCurMovieIndexValue(newValue); titleFollows(time: Int(_curMovieIndex)) }
     }
 
     @objc public dynamic var maxMovieIndex: Int32 {
@@ -408,7 +426,11 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
     @objc public dynamic var movieRate: Float {
         get { return _movieRate }
-        set { _movieRate = newValue }
+        set {
+            _movieRate = newValue
+            movieTimer = CinePlayback.updateRate(newValue, timer: movieTimer, target: self,
+                                                 selector: #selector(performMovieAnimation(_:)))
+        }
     }
 
     @objc public dynamic var lowLOD: Bool {
@@ -430,16 +452,11 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     @objc public dynamic var colorAxis1: NSColor! {
         get { return _colorAxis1 }
         set {
-            _colorAxis1 = newValue
+            _colorAxis1 = ReconstructionAxisColour.chosen(newValue, over: _colorAxis1, axis: 1, in: self.preferenceStore)
             mprView1?.needsDisplay = true
             mprView2?.needsDisplay = true
             mprView3?.needsDisplay = true
             cprView?.orangePlaneColor = _colorAxis1
-
-            self.preferenceStore.set(Float(_colorAxis1?.redComponent ?? 0), for: ReconstructionPreferences.mprAxis1Red)
-            self.preferenceStore.set(Float(_colorAxis1?.greenComponent ?? 0), for: ReconstructionPreferences.mprAxis1Green)
-            self.preferenceStore.set(Float(_colorAxis1?.blueComponent ?? 0), for: ReconstructionPreferences.mprAxis1Blue)
-            self.preferenceStore.set(Float(_colorAxis1?.alphaComponent ?? 0), for: ReconstructionPreferences.mprAxis1Alpha)
         }
     }
 
@@ -447,16 +464,11 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     @objc public dynamic var colorAxis2: NSColor! {
         get { return _colorAxis2 }
         set {
-            _colorAxis2 = newValue
+            _colorAxis2 = ReconstructionAxisColour.chosen(newValue, over: _colorAxis2, axis: 2, in: self.preferenceStore)
             mprView1?.needsDisplay = true
             mprView2?.needsDisplay = true
             mprView3?.needsDisplay = true
             cprView?.purplePlaneColor = _colorAxis2
-
-            self.preferenceStore.set(Float(_colorAxis2?.redComponent ?? 0), for: ReconstructionPreferences.mprAxis2Red)
-            self.preferenceStore.set(Float(_colorAxis2?.greenComponent ?? 0), for: ReconstructionPreferences.mprAxis2Green)
-            self.preferenceStore.set(Float(_colorAxis2?.blueComponent ?? 0), for: ReconstructionPreferences.mprAxis2Blue)
-            self.preferenceStore.set(Float(_colorAxis2?.alphaComponent ?? 0), for: ReconstructionPreferences.mprAxis2Alpha)
         }
     }
 
@@ -464,16 +476,11 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     @objc public dynamic var colorAxis3: NSColor! {
         get { return _colorAxis3 }
         set {
-            _colorAxis3 = newValue
+            _colorAxis3 = ReconstructionAxisColour.chosen(newValue, over: _colorAxis3, axis: 3, in: self.preferenceStore)
             mprView1?.needsDisplay = true
             mprView2?.needsDisplay = true
             mprView3?.needsDisplay = true
             cprView?.bluePlaneColor = _colorAxis3
-
-            self.preferenceStore.set(Float(_colorAxis3?.redComponent ?? 0), for: ReconstructionPreferences.mprAxis3Red)
-            self.preferenceStore.set(Float(_colorAxis3?.greenComponent ?? 0), for: ReconstructionPreferences.mprAxis3Green)
-            self.preferenceStore.set(Float(_colorAxis3?.blueComponent ?? 0), for: ReconstructionPreferences.mprAxis3Blue)
-            self.preferenceStore.set(Float(_colorAxis3?.alphaComponent ?? 0), for: ReconstructionPreferences.mprAxis3Alpha)
         }
     }
 
@@ -641,14 +648,37 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         emptyPix?.imageObjectID = oP?.imageObjectID
         emptyPix?.displayInverted = oP?.displayInverted ?? false
         emptyPix?.srcFile = oP?.srcFile
-        emptyPix?.annotationsDictionary = oP?.annotationsDictionary
+        emptyPix?.takeAnnotations(from: oP, placed: false)
+        emptyPix?.takeValueUnit(from: oP)
+        ReconstructionWindowLevel.giveDefaultWindow(of: pixListStorage[Int(_curMovieIndex)].object?.firstObject as? DCMPix ?? oP, to: emptyPix)
 
         return emptyPix
     }
 
-    /// -setHighResolutionMode:
+    private func selectReformationVolume(_ volume: CPRVolumeData) {
+        vesselTrace.cancel()
+        cprVolumeData = volume
+        cprView?.volumeData = volume
+        topTransverseView?.volumeData = volume
+        middleTransverseView?.volumeData = volume
+        bottomTransverseView?.volumeData = volume
+        stenosisTool?.volumeDidChange()
+    }
+
+    /// The curved view, the three sections and the Stenosis tool on the volume of the time shown, with the voxels it has
+    /// now. A resampled volume is of one time point as it was: during playback, and after an edit, the window uses native
+    /// resolution instead of resampling on every tick.
+    final func reformVolumeShown() {
+        (HR_PixList, HR_FileList, HR_Data) = (nil, nil, nil)
+        for plane in [mprView1, mprView2, mprView3] { plane?.pix?.takeValueUnit(from: pixListStorage[Int(_curMovieIndex)].object?.firstObject as? DCMPix) }
+        if _highResolutionMode { return highResolutionMode = false }
+        selectReformationVolume(CPRVolumeData(withPixList: pixListStorage[Int(_curMovieIndex)].object, volume: volumeDataStorage[Int(_curMovieIndex)].object))
+    }
+
+    /// -setHighResolutionMode: gives the views another volume, for which each asks a new image: no edit of the path or of its angle.
     private func setHighResolutionModeValue(_ newValue: Bool) {
         _highResolutionMode = newValue
+        let phase = Int(_curMovieIndex)
 
         if _highResolutionMode {
             if HR_PixList == nil {
@@ -656,15 +686,16 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                 HR_FileList = NSMutableArray()
                 HR_Data = nil
 
-                let firstObject = pixListStorage[0].object?.object(at: 0) as? DCMPix
-                let originalSliceInterval = Float(firstObject?.sliceInterval ?? 0)
+                let firstObject = pixListStorage[phase].object?.firstObject as? DCMPix
+                let originalSliceInterval = firstObject?.sliceInterval ?? 0
 
                 let factor = Float(1.0 / 1.5)
 
                 let www = WaitRendering(NSLocalizedString("Computing High Resolution data...", comment: ""))
                 www?.start()
 
-                let succeed = ViewerController.resampleData(fromPixArray: pixListStorage[0].object as? [Any], fileArray: filesListStorage[0].object as? [Any], inPixArray: HR_PixList, fileArray: HR_FileList, data: &HR_Data, withXFactor: factor, yFactor: factor, zFactor: factor)
+                let files = phase == 0 ? filesListStorage[0].object : viewer2D?.horos_fileList(at: phase)
+                let succeed = ViewerController.resampleData(fromPixArray: pixListStorage[phase].object as? [Any], fileArray: files as? [Any], inPixArray: HR_PixList, fileArray: HR_FileList, data: &HR_Data, withXFactor: factor, yFactor: factor, zFactor: factor)
 
                 www?.end()
                 www?.close()
@@ -682,30 +713,21 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
                     self.perform(#selector(setter: highResolutionMode), with: nil, afterDelay: 0.1)
                 } else {
-                    for case let p as DCMPix in HR_PixList ?? NSMutableArray() {
-                        p.sliceInterval = Double(originalSliceInterval * factor)
-                    }
+                    // The step of the new positions: the count is rounded, and the new slices span all of the former ones.
+                    let slices = (HR_PixList as? [DCMPix]) ?? []
+                    let interval = originalSliceInterval * Double(pixListStorage[phase].object?.count ?? 0) / Double(max(slices.count, 1))
+                    for p in slices { p.sliceInterval = interval }
 
                     // [HR_Data retain]: the Swift property holds it.
                 }
             }
 
-            if HR_PixList != nil {
-                cprVolumeData = CPRVolumeData(withPixList: HR_PixList, volume: HR_Data)
-                cprView?.volumeData = cprVolumeData
-                topTransverseView?.volumeData = cprView?.volumeData
-                middleTransverseView?.volumeData = cprView?.volumeData
-                bottomTransverseView?.volumeData = cprView?.volumeData
+            if let HR_PixList, let HR_Data {
+                selectReformationVolume(CPRVolumeData(withPixList: HR_PixList, volume: HR_Data))
             }
         } else {
-            cprVolumeData = CPRVolumeData(withPixList: pixListStorage[0].object, volume: volumeDataStorage[0].object)
-            cprView?.volumeData = cprVolumeData
-            topTransverseView?.volumeData = cprView?.volumeData
-            middleTransverseView?.volumeData = cprView?.volumeData
-            bottomTransverseView?.volumeData = cprView?.volumeData
+            selectReformationVolume(CPRVolumeData(withPixList: pixListStorage[phase].object, volume: volumeDataStorage[phase].object))
         }
-
-        self.straightenedCPRAngle = self.straightenedCPRAngle + 0.1 // To force the update...
     }
 
     /// The window controller of CPR.xib. The initializer runs inside
@@ -839,6 +861,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         mprView2?.delegate = self
         mprView3?.delegate = self
         cprView?.delegate = self
+        initialCluster = middleTransverseView?.superview as? CPRClusterView
         mprView1?.curvedPath = _curvedPath
         mprView2?.curvedPath = _curvedPath
         mprView3?.curvedPath = _curvedPath
@@ -846,25 +869,16 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         mprView1?.displayInfo = _displayInfo
         mprView2?.displayInfo = _displayInfo
         mprView3?.displayInfo = _displayInfo
-        topTransverseView?.displayInfo = _displayInfo
-        middleTransverseView?.displayInfo = _displayInfo
-        bottomTransverseView?.displayInfo = _displayInfo
         cprView?.displayInfo = _displayInfo
-        topTransverseView?.delegate = self
-        topTransverseView?.curvedPath = _curvedPath
-        topTransverseView?.sectionType = Int(CPRTransverseViewLeftSectionType.rawValue)
-        middleTransverseView?.delegate = self
-        middleTransverseView?.curvedPath = _curvedPath
-        middleTransverseView?.sectionType = Int(CPRTransverseViewCenterSectionType.rawValue)
-        bottomTransverseView?.delegate = self
-        bottomTransverseView?.curvedPath = _curvedPath
-        bottomTransverseView?.sectionType = Int(CPRTransverseViewRightSectionType.rawValue)
-        topTransverseView?.sectionWidth = cprView?.generatedHeight ?? 0
-        middleTransverseView?.sectionWidth = cprView?.generatedHeight ?? 0
-        bottomTransverseView?.sectionWidth = cprView?.generatedHeight ?? 0
-        topTransverseView?.volumeData = cprView?.volumeData
-        middleTransverseView?.volumeData = cprView?.volumeData
-        bottomTransverseView?.volumeData = cprView?.volumeData
+        for (section, type) in [(topTransverseView, CPRTransverseViewLeftSectionType), (middleTransverseView, CPRTransverseViewCenterSectionType),
+                                (bottomTransverseView, CPRTransverseViewRightSectionType)] {
+            section?.displayInfo = _displayInfo
+            section?.delegate = self
+            section?.curvedPath = _curvedPath
+            section?.sectionType = Int(type.rawValue)
+            section?.sectionWidth = cprView?.generatedHeight ?? 0
+            section?.volumeData = cprView?.volumeData
+        }
 
         var emptyPix = self.emptyPix(_originalPix, width: 100, height: 100)
         mprView1?.setDCMPixList(mutableArrayWithObject(emptyPix), filesList: arrayWithObject(files?.lastObject), roiList: nil, firstImage: 0, type: CChar(UInt8(ascii: "i")), reset: true)
@@ -976,6 +990,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
         nc.addObserver(self, selector: #selector(CloseViewerNotification(_:)), name: NSNotification.Name.OsirixCloseViewer, object: nil)
         nc.addObserver(self, selector: #selector(changeWLWW(_:)), name: NSNotification.Name.OsirixChangeWLWW, object: nil)
+        nc.addObserver(self, selector: #selector(volumeValuesChanged(_:)), name: NSNotification.Name.OsirixUpdateVolumeData, object: nil)
 
         nc.addObserver(self, selector: #selector(updateCurvedPathCost), name: NSNotification.Name.OsirixUpdateCurvedPathCost, object: nil)
         nc.addObserver(self, selector: #selector(resetSlider), name: NSNotification.Name.OsirixDeletedCurvedPath, object: nil)
@@ -1043,12 +1058,12 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         wheelRun = nil // The run of wheel steps ends at a redraw in full detail.
         if self.horos_windowWillClose { return }
 
+        // Each interaction turns its coarser resolution on itself: what follows
+        // this one (a thicker slab, another projection) is reconstructed in full.
+        _lowLOD = false
+
         if (hiddenVRView?.lowResLODFactor ?? 0) > 1 || sender != nil {
-            _lowLOD = false
-
             self.updateViewsAccordingToFrame(sender)
-
-            _lowLOD = true
         }
     }
 
@@ -1144,7 +1159,8 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         self.viewsPosition = ViewsPosition(NormalPosition.rawValue)
 
         // While isInitializing still says that this is the opening.
-        self.restoreCurvedPath(savedIn: savedCurvedPathFile())
+        if isInitializing { seriesPathFile = savedCurvedPathFile() }
+        self.restoreCurvedPath(savedIn: seriesPathFile)
 
         // Enable VTK Render
 
@@ -1153,28 +1169,28 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         hiddenVRController?.window?.orderOut(self)
     }
 
-    /// The path the window opens with, and that Reset brings back: none, or the
-    /// one saved as the window last closed. The opening is no edit, and the
-    /// launcher shows a new window three times, each call bringing back the
-    /// path just shown: the undo queue keeps the path replaced only when a later
-    /// call (Reset) changed its nodes or its sections. The slab is the window's,
-    /// which an undo leaves as it is.
+    /// The path the window opens with, and that Reset brings back: none, or those saved as the window last closed.
+    /// The opening is no edit and leaves nothing to undo. Each later call (the launcher shows a new window three
+    /// times; Reset) puts the file's paths in place of the window's, one undo away, after a question when it lacks
+    /// one of their names (`CurvedPathLibrary`); without a file they stay. The slab is the window's, which an undo leaves.
     private func restoreCurvedPath(savedIn file: String?) {
-        let undoBefore = undoQueue?.copy() as? [Any] ?? [], shownBefore = _curvedPath?.copy() as? CPRCurvedPath
+        guard isInitializing else {
+            _ = pathLibrary.replacePaths(withFile: file)
+            return
+        }
+        let undoBefore = undoQueue?.copy() as? [Any] ?? []
         self.cprViewWillEditCurvedPath(mprView1)
-        while (mprView1?.curvedPath?.nodes.count ?? 0) > 0 {
-            mprView1?.curvedPath?.removeNode(at: 0)
+        if let path = mprView1?.curvedPath {
+            path.rebuildingPathOnce {
+                while path.nodes.count > 0 { path.removeNode(at: 0) }
+            }
         }
         self.cprViewDidUpdateCurvedPath(mprView1)
         self.cprViewDidEditCurvedPath(mprView1)
         if let file {
             self.loadBezierPathFromFile(file)
         }
-
-        let unchanged = shownBefore.map { CPRController.sameNodes($0.nodes, _curvedPath?.nodes) && _curvedPath?.hasSameTransverseSections(as: $0) == true }
-        if isInitializing || unchanged == true {
-            undoQueue?.setArray(undoBefore)
-        }
+        undoQueue?.setArray(undoBefore)
     }
 
     /// [[[viewer2D fileList: 0] objectAtIndex:0] valueForKey:@"uniqueFilename"],
@@ -1209,9 +1225,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
             if self.selectedInterpolationMode != value {
                 self.selectedInterpolationModeIvar = value
                 self.preferenceStore.set(self.selectedInterpolationMode, for: ReconstructionPreferences.cprInterpolationMode)
-                self.topTransverseView?._setNeedsNewRequest()
-                self.middleTransverseView?._setNeedsNewRequest()
-                self.bottomTransverseView?._setNeedsNewRequest()
+                for section in [self.topTransverseView, self.middleTransverseView, self.bottomTransverseView] { section?._setNeedsNewRequest() }
                 self.cprView?._setNeedsNewRequest()
             }
         }
@@ -1266,10 +1280,14 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
     /// Sync Zoom turned on brings the planes to one zoom.
     private(set) lazy var zoomSync = MPRZoomSynchronizer(window: self)
+    /// Whether one of the views fills the window.
+    let paneZoom = ReconstructionPaneZoom()
 
     /// Set once the initializer has added the "plane" observers that deinit
     /// removes: an initializer that fails before leaves none to remove.
     private var observesPlanes = false
+
+    private weak var initialCluster: CPRClusterView?
 
     isolated deinit {
 //    [shadingsPresetsController removeObserver:self forKeyPath:@"selectedObjects" context:CPRController.class];
@@ -1295,9 +1313,8 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         mprView2?.delegate = nil
         mprView3?.delegate = nil
         cprView?.delegate = nil
-        topTransverseView?.delegate = nil
-        middleTransverseView?.delegate = nil
-        bottomTransverseView?.delegate = nil
+        initialCluster?.detachAbandonedPanorama(cprView)
+        for section in [topTransverseView, middleTransverseView, bottomTransverseView] { section?.delegate = nil }
 
         _delegateCurveViewDebuggingStorage = nil
         _delegateDisplayInfoDebuggingStorage = nil
@@ -1331,9 +1348,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         mprView2?.currentTool = toolIndex
         mprView3?.currentTool = toolIndex
         cprView?.setCurrentTool(toolIndex)
-        topTransverseView?.currentTool = toolIndex
-        middleTransverseView?.currentTool = toolIndex
-        bottomTransverseView?.currentTool = toolIndex
+        for section in [topTransverseView, middleTransverseView, bottomTransverseView] { section?.currentTool = toolIndex }
 
         mprView1?.vrView?.setCurrentTool(toolIndex)
         mprView2?.vrView?.setCurrentTool(toolIndex)
@@ -1410,17 +1425,20 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         // window tool over one of them asked the three planes for a window of
         // zero width, which is a request for an automatic one.
         guard sender?.curDCM != nil else { return }
-        mprView1?.setWLWW(sender?.curWL ?? 0, sender?.curWW ?? 0)
-        mprView2?.setWLWW(sender?.curWL ?? 0, sender?.curWW ?? 0)
-        mprView3?.setWLWW(sender?.curWL ?? 0, sender?.curWW ?? 0)
-        cprView?.setWLWW(sender?.curWL ?? 0, sender?.curWW ?? 0)
-        topTransverseView?.setWLWW(sender?.curWL ?? 0, sender?.curWW ?? 0)
-        middleTransverseView?.setWLWW(sender?.curWL ?? 0, sender?.curWW ?? 0)
-        bottomTransverseView?.setWLWW(sender?.curWL ?? 0, sender?.curWW ?? 0)
+        // In volume rendering the planes are finished pictures, and their cameras hold the volume's window.
+        if _clippingRangeMode != 0 {
+            ReconstructionWindowLevel.show(level: sender?.curWL ?? 0, width: sender?.curWW ?? 0, in: [mprView1, mprView2, mprView3])
+        }
+        // There a curved view or a section made again, which asks for the first plane's window, keeps its own.
+        let kept = _clippingRangeMode == 0 && sender is CPRMPRDCMView ? reformationWindow : nil
+        windowReformations(level: kept?.level ?? sender?.curWL ?? 0, width: kept?.width ?? sender?.curWW ?? 0)
+    }
 
-        mprView1?.camera?.wl = sender?.curWL ?? 0; mprView1?.camera?.ww = sender?.curWW ?? 0
-        mprView2?.camera?.wl = sender?.curWL ?? 0; mprView2?.camera?.ww = sender?.curWW ?? 0
-        mprView3?.camera?.wl = sender?.curWL ?? 0; mprView3?.camera?.ww = sender?.curWW ?? 0
+    /// Shows the curved view and its sections at a level and a width; 0 and 0 ask each for an automatic window.
+    private func windowReformations(level: Float, width: Float) {
+        reformationWindow = (level, width)
+        cprView?.setWLWW(level, width)
+        for section in [topTransverseView, middleTransverseView, bottomTransverseView] { section?.setWLWW(level, width) }
     }
 
     @objc(computeCrossReferenceLines:)
@@ -1657,7 +1675,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
             tag = Int32(truncatingIfNeeded: (((note?.userInfo as NSDictionary?)?.value(forKey: "toolIndex")) as AnyObject?)?.intValue ?? 0)
         }
 
-        if tag >= 0 {
+        if tag >= 0 && !ToolModeCapability.needs2DViewer(toolMode: Int(tag)) {
             toolsMatrix?.selectCell(withTag: Int(tag))
             let tool = ToolMode(rawValue: Int16(truncatingIfNeeded: tag))!
             self.setToolIndex(tool)
@@ -1667,12 +1685,12 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
     /// The Path Assistant through the nodes of the path (2 to 5), off the main
     /// thread (CurvedMPRVesselTrace), in the curved views' volume: the high
-    /// resolution one in that mode, the first time point in 4D. Its path replaces
+    /// resolution one in that mode, the selected time point in 4D. Its path replaces
     /// the one traced once no edit of it is open, unless that one was edited
     /// meanwhile; a segment it could not trace keeps the user's node.
     private func assistedCurvedPath(_ note: Notification!) {
         let userNodes = (_curvedPath?.nodes as? [NSValue] ?? []).map { $0.n3VectorValue() }
-        let data = _highResolutionMode && HR_PixList != nil ? HR_Data : volumeDataStorage[0].object
+        let data = _highResolutionMode && HR_PixList != nil ? HR_Data : volumeDataStorage[Int(_curMovieIndex)].object
         guard userNodes.count > 1, let cprVolumeData, let data, let volume = CurvedMPRVesselTrace.volume(of: data, shapedAs: cprVolumeData) else {
             NSLog("Not enough points to launch assistant")
             return
@@ -1683,16 +1701,26 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                                                      givenUp: { [weak self] in self?.traceIfVesselAnalysisAsks() })
         vesselTrace.start(nodes: userNodes, in: volume, patientToVolume: cprVolumeData.volumeTransform, window: self.window, delivery: delivery) { [weak self] outcome in
             guard let self else { return }
-            let newCP = CPRCurvedPath()
-            CurvedMPRPathAssistant.assembledPath(segments: outcome.segments, userNodes: userNodes).forEach(newCP.addPatientNode)
             // The simplification slider is enabled by the last segment's centerline, as before.
             self.centerline?.setArray(outcome.lastSegment.map { OSIVoxel(x: $0.x, y: $0.y, z: $0.z, value: nil) })
-            self.curvedPath = newCP
+            self.installTracedPath(CurvedMPRPathAssistant.assembledPath(segments: outcome.segments, userNodes: userNodes))
             self.updateCurvedPathCost()
             self.pathSimplificationSlider?.doubleValue = self.pathSimplificationSlider?.maxValue ?? 0
             self.showCurvedPathInViews()
             self.stenosisTool?.curvedPathDidChange()
         }
+    }
+
+    /// The path the Path Assistant traced, one Cmd-Z away from the one it replaces, whose sections it keeps.
+    /// A trace that found no vessel gives the user's nodes back: nothing to undo.
+    private func installTracedPath(_ nodes: [N3Vector]) {
+        let path = CPRCurvedPath()
+        path.addPatientNodes(nodes)
+        if let replaced = _curvedPath {
+            (path.transverseSectionPosition, path.transverseSectionSpacing) = (replaced.transverseSectionPosition, replaced.transverseSectionSpacing)
+        }
+        if !CPRController.sameNodes(path.nodes, _curvedPath?.nodes) { self.add(toUndoQueue: "curvedPath") }
+        self.curvedPath = path
     }
 
     // MARK: - ROI
@@ -1794,44 +1822,44 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
     @IBAction @objc(roiDeleteAll:)
     private dynamic func roiDeleteAll(_ sender: Any!) {
-        self.add(toUndoQueue: "roi")
-
         var s = self.selectedViewOnlyMPRView(false) as AnyObject?
 
         if let cprView = s as? CPRView {
             s = cprView.reformationView() as AnyObject?
         }
 
-        let view = s as? DCMView
+        guard let view = s as? DCMView else { return }
 
-        view?.stopROIEditingForce(true)
+        view.stopROIEditingForce(true)
 
-        let roiListCopy = (view?.curRoiList?.copy() as? NSArray) ?? NSArray()
-
-        for case let r as ROI in roiListCopy {
-            viewer2D?.delete(r.parent)
+        roiDeletions.recording(on: view, in: self) {
+            // The points marked are those of the phase the planes show, which need not be the 2D viewer's.
+            ReconstructionPlaneROIs.deleteUnlocked(in: view) { point in viewer2D.map { MPRSourcePoint.remove(point, from: $0, phase: Int(_curMovieIndex)) } }
+            // Those of the view's other planes, or of the other sections of the path, do not come back either.
+            (view as? any ReconstructionROIPlane)?.planeROIs.removeUnlocked()
         }
-        (view as? CPRMPRDCMView)?.planeROIs.removeAll() // All of the view's ROIs: those of its other planes do not come back either.
-        view?.curRoiList?.removeAllObjects()
 
-        view?.setIndex(view?.curImage ?? 0)
+        self.showSeriesPoints()
+    }
 
-        mprView1?.detect2DPointInThisSlice()
-        mprView2?.detect2DPointInThisSlice()
-        mprView3?.detect2DPointInThisSlice()
+    func showSeriesPoints() {
+        for plane in [mprView1, mprView2, mprView3] { plane?.detect2DPointInThisSlice() }
     }
 
     // MARK: - Undo
 
     @objc(prepareObjectForUndo:)
     public dynamic func prepareObject(forUndo string: String!) -> Any! {
-        // The ROI undo stays disabled, as before.
+        // A deletion of ROIs makes its own entry (ReconstructionROIDeletion); no other edit of them has one.
         let planes = [mprView1, mprView2, mprView3].compactMap { $0 }
         if string == "mprCamera" && planes.count == 3 && planes.allSatisfy({ $0.camera != nil }) {
             let cameras = planes.compactMap { $0.camera?.copy() }, angleMPRs = planes.map { NSNumber(value: $0.angleMPR) }
-            return NSDictionary(objects: [string as Any, cameras, angleMPRs], forKeys: ["type" as NSString, "cameras" as NSString, "angleMPRs" as NSString])
+            // With the thickness of the slab, at the start of which the cameras are.
+            return NSDictionary(objects: [string as Any, cameras, angleMPRs, NSNumber(value: ReconstructionSlab.inCameraUnits(_clippingRangeThickness, self.preferenceStore))],
+                                forKeys: ["type" as NSString, "cameras" as NSString, "angleMPRs" as NSString, "slab" as NSString])
         } else if string == "curvedPath" {
-            return NSDictionary(objects: [string as Any, _curvedPath?.copy() ?? NSNull()], forKeys: ["type" as NSString, "curvedPath" as NSString])
+            // With the window's other paths and their names: undone after another path was chosen, it goes back under its own.
+            return NSDictionary(objects: [string as Any, _curvedPath?.copy() ?? NSNull(), pathLibrary.paths], forKeys: ["type" as NSString, "curvedPath" as NSString, "paths" as NSString])
         }
 
         return nil
@@ -1843,13 +1871,20 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
             let last = u.lastObject as? [String: Any]
             if (last?["type"] as? String) == "mprCamera" {
                 let cameras = last?["cameras"] as? [Camera], angleMPRs = last?["angleMPRs"] as? [NSNumber]
+                let slab = ReconstructionSlab.inCameraUnits(_clippingRangeThickness, self.preferenceStore), slabThen = (last?["slab"] as? NSNumber)?.doubleValue ?? slab
                 for (index, plane) in [mprView1, mprView2, mprView3].enumerated() {
                     plane?.camera = cameras?[index]
+                    // The thickness on screen stays too, about the middle of the slab of that time.
+                    ReconstructionSlab.keepMiddle(of: plane?.camera, from: slabThen, to: slab)
+                    plane?.camera?.movieIndexIn4D = Int(_curMovieIndex) // The phase on screen stays, whatever the entry's.
                     plane?.angleMPR = angleMPRs?[index].floatValue ?? 0
                 }
+                // The window stays too: the one the projections show, and so does their export, or the volume's.
+                ReconstructionWindowLevel.giveToCameras(of: [mprView1, mprView2, mprView3], inVolumeRendering: _clippingRangeMode == 0)
 
                 self.updateViewsAccordingToFrame(nil)
             } else if (last?["type"] as? String) == "curvedPath" {
+                if let paths = last?["paths"] as? CurvedPathSet { pathLibrary.bringBack(paths) }
                 self.curvedPath = (last?["curvedPath"] as? CPRCurvedPath)?.copy() as? CPRCurvedPath
                 self.showChangedCurvedPath()
             }
@@ -1870,6 +1905,10 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     /// state it replaces goes on `other`; an empty queue beeps.
     private func apply(lastEntryOf queue: NSMutableArray?, keepingWhatItReplacesIn other: NSMutableArray?) {
         self.planePressEnded() // A press whose release never came (an image drag) goes on the queue first.
+        while let deletion = queue?.lastObject as? ReconstructionROIDeletion {
+            queue?.removeLastObject()
+            if queue === undoQueue ? deletion.undo(in: self) : deletion.redo(in: self) { other?.add(deletion); return }
+        }
         guard (queue?.count ?? 0) > 0 else { return NSSound.beep() }
         if let replaced = self.prepareObject(forUndo: (queue?.lastObject as? [String: Any])?["type"] as? String) { other?.add(replaced) }
         self.executeUndo(queue)
@@ -1891,13 +1930,22 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     }
 
     /// An entry on the undo queue, which keeps the last UndoQueueSize (none at 0).
-    private func pushUndoEntry(_ entry: Any?) {
+    func pushUndoEntry(_ entry: Any?) {
         let size = self.preferenceStore[ReconstructionPreferences.undoQueueSize]
         if size <= 0 { return }
         if let entry { undoQueue?.add(entry) }
         // Something new to undo: what was undone before it is no longer what a redo would bring back. A press settles it at its end.
         if entry != nil && pressInPlane == nil { redoQueue?.removeAllObjects() }
         if (undoQueue?.count ?? 0) > size { undoQueue?.removeObject(at: 0) }
+    }
+
+    /// The path before an edit goes on the undo queue; the entry, or nil for a step of a scroll or of a drag that has one already.
+    private func keepPathForUndo() -> AnyObject? {
+        if pathSteps.goesOn(after: undoQueue?.lastObject as AnyObject?) { return nil }
+        let entry = self.prepareObject(forUndo: "curvedPath") as AnyObject?
+        self.pushUndoEntry(entry)
+        pathSteps.began(with: undoQueue?.lastObject as AnyObject?)
+        return entry
     }
 
     /// A plane's mouse down: the cameras as it began are the press's undo entry, which its mouse up puts
@@ -1910,6 +1958,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     func planePressBegan() {
         self.planePressEnded()
         self.planeWheelSettle()
+        pathSteps.end()
         pressInPlane = (self.prepareObject(forUndo: "mprCamera"), nil)
         queueTopAtPress = undoQueue?.lastObject as AnyObject?
     }
@@ -2070,39 +2119,10 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     @objc(applyWLWWForString:)
     public dynamic func applyWLWW(for menuString: String!) {
         if menuString == NSLocalizedString("Other", comment: "") {
-        } else if menuString == NSLocalizedString("Default WL & WW", comment: "") {
-            let first = { self.pixListStorage[0].object?.object(at: 0) as? DCMPix }
-            mprView1?.setWLWW(first()?.savedWL ?? 0, first()?.savedWW ?? 0)
-            mprView2?.setWLWW(first()?.savedWL ?? 0, first()?.savedWW ?? 0)
-            mprView3?.setWLWW(first()?.savedWL ?? 0, first()?.savedWW ?? 0)
-            cprView?.setWLWW(first()?.savedWL ?? 0, first()?.savedWW ?? 0)
-            topTransverseView?.setWLWW(first()?.savedWL ?? 0, first()?.savedWW ?? 0)
-            middleTransverseView?.setWLWW(first()?.savedWL ?? 0, first()?.savedWW ?? 0)
-            bottomTransverseView?.setWLWW(first()?.savedWL ?? 0, first()?.savedWW ?? 0)
-        } else if menuString == NSLocalizedString("Full dynamic", comment: "") {
-            mprView1?.setWLWW(0, 0)
-            mprView2?.setWLWW(0, 0)
-            mprView3?.setWLWW(0, 0)
-            cprView?.setWLWW(0, 0)
-            topTransverseView?.setWLWW(0, 0)
-            middleTransverseView?.setWLWW(0, 0)
-            bottomTransverseView?.setWLWW(0, 0)
+        } else if (NSApplication.shared.currentEvent?.modifierFlags ?? []).contains(.shift), ReconstructionWindowLevel.isPreset(menuString) {
+            self.beginDeleteWLWWSheet(forPreset: menuString ?? "")
         } else {
-            if (NSApplication.shared.currentEvent?.modifierFlags ?? []).contains(.shift) {
-                self.beginDeleteWLWWSheet(forPreset: menuString ?? "")
-            } else {
-                let value = ReconstructionPreferences.preset(menuString, of: ImagePresetPreferences.windowLevelPresets, in: self.preferenceStore)
-
-                let wl = { Float(value?.level ?? 0) }
-                let ww = { Float(value?.width ?? 0) }
-                mprView1?.setWLWW(wl(), ww())
-                mprView2?.setWLWW(wl(), ww())
-                mprView3?.setWLWW(wl(), ww())
-                cprView?.setWLWW(wl(), ww())
-                topTransverseView?.setWLWW(wl(), ww())
-                middleTransverseView?.setWLWW(wl(), ww())
-                bottomTransverseView?.setWLWW(wl(), ww())
-            }
+            self.applyWindow(named: menuString)
         }
 
         self.wlwwPopup()?.menu?.item(at: 0)?.title = menuString ?? ""
@@ -2110,6 +2130,15 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         if curWLWWMenu as NSString? !== menuString as NSString? {
             curWLWWMenu = menuString
         }
+    }
+
+    /// The window of a name of the WL/WW menu, chosen there or by its hot key in a plane. The curved view and the
+    /// sections show values in volume rendering too, and take it as their own.
+    func applyWindow(named name: String!) {
+        let first = pixListStorage[Int(_curMovieIndex)].object?.firstObject as? DCMPix
+        let window = ReconstructionWindowLevel.window(named: name, of: first, in: self.preferenceStore)
+        ReconstructionWindowLevel.apply(window, inVolumeRendering: _clippingRangeMode == 0, to: [mprView1, mprView2, mprView3])
+        windowReformations(level: window.level, width: window.width)
     }
 
     // MARK: - CLUTs
@@ -2158,20 +2187,11 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
             mprView1?.setCLUT(nil, nil, nil)
             mprView2?.setCLUT(nil, nil, nil)
             mprView3?.setCLUT(nil, nil, nil)
-
-            mprView1?.setIndex(mprView1?.curImage ?? 0)
-            mprView2?.setIndex(mprView2?.curImage ?? 0)
-            mprView3?.setIndex(mprView3?.curImage ?? 0)
-
             cprView?.setCLUT(nil, nil, nil)
             topTransverseView?.setCLUT(nil, nil, nil)
             middleTransverseView?.setCLUT(nil, nil, nil)
             bottomTransverseView?.setCLUT(nil, nil, nil)
-
-            cprView?.setIndex(cprView?.curImage ?? 0)
-            topTransverseView?.setIndex(topTransverseView?.curImage ?? 0)
-            middleTransverseView?.setIndex(middleTransverseView?.curImage ?? 0)
-            bottomTransverseView?.setIndex(bottomTransverseView?.curImage ?? 0)
+            redrawEveryView()
         }
 
         if str == NSLocalizedString("No CLUT", comment: "") {
@@ -2193,20 +2213,11 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                 mprView1?.setCLUT(nil, nil, nil)
                 mprView2?.setCLUT(nil, nil, nil)
                 mprView3?.setCLUT(nil, nil, nil)
-
-                mprView1?.setIndex(mprView1?.curImage ?? 0)
-                mprView2?.setIndex(mprView2?.curImage ?? 0)
-                mprView3?.setIndex(mprView3?.curImage ?? 0)
-
                 cprView?.setCLUT(nil, nil, nil)
                 topTransverseView?.setCLUT(nil, nil, nil)
                 middleTransverseView?.setCLUT(nil, nil, nil)
                 bottomTransverseView?.setCLUT(nil, nil, nil)
-
-                cprView?.setIndex(cprView?.curImage ?? 0)
-                topTransverseView?.setIndex(topTransverseView?.curImage ?? 0)
-                middleTransverseView?.setIndex(middleTransverseView?.curImage ?? 0)
-                bottomTransverseView?.setIndex(bottomTransverseView?.curImage ?? 0)
+                redrawEveryView()
 
                 if str as NSString !== curCLUTMenu as NSString? {
                     curCLUTMenu = str
@@ -2245,14 +2256,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                     middleTransverseView?.setCLUT(&red, &green, &blue)
                     bottomTransverseView?.setCLUT(&red, &green, &blue)
 
-                    mprView1?.setIndex(mprView1?.curImage ?? 0)
-                    mprView2?.setIndex(mprView2?.curImage ?? 0)
-                    mprView3?.setIndex(mprView3?.curImage ?? 0)
-
-                    cprView?.setIndex(cprView?.curImage ?? 0)
-                    topTransverseView?.setIndex(topTransverseView?.curImage ?? 0)
-                    middleTransverseView?.setIndex(middleTransverseView?.curImage ?? 0)
-                    bottomTransverseView?.setIndex(bottomTransverseView?.curImage ?? 0)
+                    redrawEveryView()
 
                     if str as NSString !== curCLUTMenu as NSString? {
                         curCLUTMenu = str
@@ -2264,6 +2268,13 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                 self.clutPopup()?.menu?.item(at: 0)?.title = curCLUTMenu ?? ""
             }
         }
+    }
+
+    /// The seven views with the colours or the table they were just given, over the image and the ROIs they have.
+    private func redrawEveryView() {
+        ReconstructionRedraw.redraw([mprView1, mprView2, mprView3])
+        cprView?.redraw()
+        ReconstructionRedraw.redraw([topTransverseView, middleTransverseView, bottomTransverseView])
     }
 
     // MARK: - Opacity
@@ -2313,6 +2324,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
     @objc(Apply3DOpacityString:)
     public dynamic func Apply3DOpacityString(_ str: String!) {
+        reformationOpacityTable = nil // The volume has it.
         guard let str = str else { return }
 
         if curOpacityMenu as NSString? !== str as NSString {
@@ -2364,19 +2376,8 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
             mprView2?.pix?.transferFunction = nil
             mprView3?.pix?.transferFunction = nil
 
-            mprView1?.setIndex(mprView1?.curImage ?? 0)
-            mprView2?.setIndex(mprView2?.curImage ?? 0)
-            mprView3?.setIndex(mprView3?.curImage ?? 0)
-
-            cprView?.curDCM?.transferFunction = nil
-            topTransverseView?.curDCM?.transferFunction = nil
-            middleTransverseView?.curDCM?.transferFunction = nil
-            bottomTransverseView?.curDCM?.transferFunction = nil
-
-            cprView?.setIndex(cprView?.curImage ?? 0)
-            topTransverseView?.setIndex(topTransverseView?.curImage ?? 0)
-            middleTransverseView?.setIndex(middleTransverseView?.curImage ?? 0)
-            bottomTransverseView?.setIndex(bottomTransverseView?.curImage ?? 0)
+            reformationOpacityTable = nil
+            redrawEveryView()
         } else {
             if let aOpacity = ReconstructionPreferences.preset(str, of: ImagePresetPreferences.opacityTables, in: self.preferenceStore) {
                 //[thickSlab setOpacity:array];
@@ -2395,20 +2396,10 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                 mprView2?.pix?.transferFunction = table as Data
                 mprView3?.pix?.transferFunction = table as Data
 
-                cprView?.curDCM?.transferFunction = table as Data
-                topTransverseView?.curDCM?.transferFunction = table as Data
-                middleTransverseView?.curDCM?.transferFunction = table as Data
-                bottomTransverseView?.curDCM?.transferFunction = table as Data
+                reformationOpacityTable = table as Data
             }
 
-            mprView1?.setIndex(mprView1?.curImage ?? 0)
-            mprView2?.setIndex(mprView2?.curImage ?? 0)
-            mprView3?.setIndex(mprView3?.curImage ?? 0)
-
-            cprView?.setIndex(cprView?.curImage ?? 0)
-            topTransverseView?.setIndex(topTransverseView?.curImage ?? 0)
-            middleTransverseView?.setIndex(middleTransverseView?.curImage ?? 0)
-            bottomTransverseView?.setIndex(bottomTransverseView?.curImage ?? 0)
+            redrawEveryView()
         }
     }
 
@@ -2449,20 +2440,9 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
             }
         }
 
-        // Correct slice position according to slice center (VR: position is the beginning of the slice)
-        let v = self.selectedView()
-        let position = v?.camera?.position
-        var cos = [Float](repeating: 0, count: 9)
-        v?.pix?.orientation(&cos)
-
-        let halfthicknessChange = Float((Double(previousThickness - _clippingRangeThickness) / 2.0) * Double(self.preferenceStore[VolumeRenderingPreferences.superSampling]))
-
-        v?.camera?.position = Point3D.point(withX: (position?.x ?? 0) + halfthicknessChange * cos[6],
-                                            y: (position?.y ?? 0) + halfthicknessChange * cos[7],
-                                            z: (position?.z ?? 0) + halfthicknessChange * cos[8])
-        v?.camera?.focalPoint = Point3D.point(withX: (v?.camera?.position?.x ?? 0) + cos[6],
-                                              y: (v?.camera?.position?.y ?? 0) + cos[7],
-                                              z: (v?.camera?.position?.z ?? 0) + cos[8])
+        // The three planes, each along its own normal, whichever view has the focus: with a text field in it none would centre the others.
+        let slab = ReconstructionSlab.inCameraUnits(f, self.preferenceStore), previousSlab = ReconstructionSlab.inCameraUnits(previousThickness, self.preferenceStore)
+        for plane in [mprView1, mprView2, mprView3] { ReconstructionSlab.keepMiddle(of: plane?.camera, from: previousSlab, to: slab) }
 
         // Update all views
         mprView1?.restoreCamera()
@@ -2523,10 +2503,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
             mprView1?.setWLWW(128, 256)
             mprView2?.setWLWW(128, 256)
             mprView3?.setWLWW(128, 256)
-            cprView?.setWLWW(128, 256)
-            topTransverseView?.setWLWW(128, 256)
-            middleTransverseView?.setWLWW(128, 256)
-            bottomTransverseView?.setWLWW(128, 256)
+            windowReformations(level: 128, width: 256)
 
             blendedMprView1?.setWLWW(128, 256)
             blendedMprView2?.setWLWW(128, 256)
@@ -2573,6 +2550,8 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         }
 
         mprView3?.updateViewMPR(onLoading: isInitializing)
+        // Every projection shows the first plane's window now: so do their cameras.
+        if _clippingRangeMode != 0 { ReconstructionWindowLevel.giveToCameras(of: [mprView1, mprView2, mprView3]) }
         cprView?.clippingRangeMode = CPRViewClippingRangeMode(_clippingRangeMode)
     }
 
@@ -2612,7 +2591,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                 flattenedPath?.flatten(N3BezierDefaultFlatness)
 
                 let curveLength = Float(flattenedPath?.length() ?? 0)
-                var requestCount = cInt32(Double(CGFloat(curveLength) / self.exportTransverseSliceInterval))
+                var requestCount = mprInt32(Double(CGFloat(curveLength) / self.exportTransverseSliceInterval))
                 requestCount &+= 1
 
                 return Int(requestCount)
@@ -2794,6 +2773,13 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         return false
     }
 
+    private func captureCPR(_ exporter: DICOMExport?, size: Int32, includeTransverse: Bool) -> String? {
+        CPRCapture(reformation: cprView?.reformationView() as? DCMView,
+                   sections: [topTransverseView, middleTransverseView, bottomTransverseView])
+            .write(through: exporter, size: size, includeTransverse: includeTransverse,
+                   exportsGeometry: !includeTransverse && isPlaneMeasurable())
+    }
+
     @IBAction @objc(endDCMExportSettings:)
     public dynamic func endDCMExportSettings(_ sender: Any!) {
         var exportWidth: UInt
@@ -2827,8 +2813,8 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         }
 
         cprView?.getWLWW(&windowLevel, &windowWidth)
-        var f: String? = nil
-
+        let firstPix = pixListStorage[Int(_curMovieIndex)].object?.firstObject as? DCMPix
+        let exportCT = firstPix?.modalityString == "CT" && firstPix?.calculatedUnit == nil // the ratios of a normalized CT have fractions
         /// [imageRep unsignedInt16Data], as the unsigned char pointer it was cast to.
         func bytes(_ imageRep: CPRUnsignedInt16ImageRep?) -> UnsafeMutablePointer<UInt8>? {
             return imageRep?.unsignedInt16Data().map { UnsafeMutableRawPointer($0).assumingMemoryBound(to: UInt8.self) }
@@ -2838,6 +2824,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         /// stands for it: without them the export was the curve's one plane at any thickness.
         func setShownSlab(straightened: CPRStraightenedGeneratorRequest? = nil, stretched: CPRStretchedGeneratorRequest? = nil) {
             for request in [straightened, stretched] as [CPRGeneratorRequest?] {
+                request?.interpolationMode = self.selectedInterpolationMode
                 request?.slabWidth = self._curvedPath?.thickness ?? 0
                 request?.slabSampleDistance = 0
             }
@@ -2856,7 +2843,42 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         }
 
         if tag != 0 {
-            let producedFiles = NSMutableArray()
+            var producedFiles: [String] = []
+
+            /// Hands the export a 16-bit slice of the volume generated last; false, once said, without one.
+            func readSlice(_ slice: UInt) -> Bool {
+                imageRep = curvedVolumeData?.unsignedInt16ImageRepForSlice(at: slice, exportCT: exportCT)
+                dataPtr = bytes(imageRep)
+                guard dataPtr != nil else {
+                    ViewSecondaryCapture.reportFailure()
+                    return false
+                }
+                dicomExport?.setPixelData(dataPtr, samplesPerPixel: 1, bitsPerSample: 16, width: Int(bitPattern: exportWidth), height: Int(bitPattern: exportHeight))
+                dicomExport?.setOffset(mprInt32(Double(imageRep?.offset ?? 0)))
+                dicomExport?.setSlope(Float(imageRep?.slope ?? 1))
+                dicomExport?.setSigned(false)
+                dicomExport?.valuesAreSUV = firstPix?.valuesAreSUV ?? false; dicomExport?.setUnit(of: [firstPix])
+                dicomExport?.setDefaultWindow(width: windowWidth, level: windowLevel)
+                return true
+            }
+
+            /// Writes the slice handed to the export; false, once said, when it was not written.
+            func writeSlice() -> Bool {
+                guard let f = dicomExport?.writeDCMFile(nil) else {
+                    ViewSecondaryCapture.reportFailure()
+                    return false
+                }
+                producedFiles.append(f)
+                return true
+            }
+
+            /// Writes a slice of the curved view, turned and spaced as the view is.
+            func writeCurvedSlice(_ slice: UInt) -> Bool {
+                guard readSlice(slice) else { return false }
+                if self.viewsPosition == ViewsPosition(VerticalPosition.rawValue) { dicomExport?.rotateRawDataBy90degrees = true }
+                if self.isPlaneMeasurable() { dicomExport?.setPixelSpacing(Float(imageRep?.pixelSpacingX ?? 0), Float(imageRep?.pixelSpacingY ?? 0)) }
+                return writeSlice()
+            }
 
             dicomExport = DICOMExport()
 
@@ -2869,7 +2891,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                 dicomExport?.setModalityAsSource(true)
             }
 
-            dicomExport?.setSourceFile((pixListStorage[0].object?.lastObject as? DCMPix)?.srcFile)
+            dicomExport?.setSourceFile((pixListStorage[Int(_curMovieIndex)].object?.lastObject as? DCMPix)?.srcFile)
 
             if self.viewsPosition == ViewsPosition(VerticalPosition.rawValue) {
                 exportWidth = cUInt(Double(NSHeight(cprView?.bounds ?? NSZeroRect)))
@@ -2887,13 +2909,15 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
             var resizeImage: Int32 = 0
 
             let copyDisplayCrossLines = cprView?.displayCrossLines ?? false
+            let copyDisplayTransverseLines = cprView?.displayTransverseLines ?? false
             let copyDisplayMousePosition = self.displayMousePosition
 
             cprView?.displayInfo = CPRDisplayInfo()
             cprView?.displayCrossLines = false
             self.displayMousePosition = false
 
-            if self.preferenceStore[ReconstructionPreferences.cprExportIncludesAllViews] == false {
+            let includeTransverse = self.preferenceStore[ReconstructionPreferences.cprExportIncludesAllViews]
+            if !includeTransverse {
                 cprView?.displayTransverseLines = false
             }
 
@@ -2909,41 +2933,6 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                     resizeImage = 768
                 default:
                     break
-                }
-            }
-
-            var views: NSMutableArray? = nil, viewsRect: NSMutableArray? = nil
-
-            if self.preferenceStore[ReconstructionPreferences.cprExportIncludesAllViews] {
-                views = NSMutableArray()
-                viewsRect = NSMutableArray()
-
-                addObject(views, cprView)
-                addObject(views, topTransverseView)
-                addObject(views, middleTransverseView)
-                addObject(views, bottomTransverseView)
-
-                var i = Int32(truncatingIfNeeded: (views?.count ?? 0) - 1)
-                while i >= 0 {
-                    if NSEqualRects((views?.object(at: Int(i)) as? NSView)?.visibleRect ?? NSZeroRect, NSZeroRect) {
-                        views?.removeObject(at: Int(i))
-                    }
-                    i -= 1
-                }
-
-                for case let v as NSView in views ?? NSMutableArray() {
-                    var bounds = v.bounds
-                    let or = v.convert(bounds.origin, to: nil)
-                    let r = NSRect(origin: or, size: NSZeroSize)
-                    bounds.origin = self.window?.convertToScreen(r).origin ?? NSZeroPoint
-
-                    bounds.origin.x *= v.window?.backingScaleFactor ?? 0
-                    bounds.origin.y *= v.window?.backingScaleFactor ?? 0
-
-                    bounds.size.width *= v.window?.backingScaleFactor ?? 0
-                    bounds.size.height *= v.window?.backingScaleFactor ?? 0
-
-                    viewsRect?.add(NSValue(rect: bounds))
                 }
             }
 
@@ -2974,41 +2963,18 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                     }
 
                     if curvedVolumeData != nil {
-                        imageRep = curvedVolumeData?.unsignedInt16ImageRepForSlice(at: 0)
-                        dataPtr = bytes(imageRep)
-                        dicomExport?.setPixelData(dataPtr, samplesPerPixel: 1, bitsPerSample: 16, width: Int(bitPattern: exportWidth), height: Int(bitPattern: exportHeight))
-
-                        if self.viewsPosition == ViewsPosition(VerticalPosition.rawValue) {
-                            dicomExport?.rotateRawDataBy90degrees = true
-                        }
-
-                        dicomExport?.setOffset(cInt32(Double(imageRep?.offset ?? 0)))
-                        dicomExport?.setSigned(false)
-
-                        dicomExport?.setDefaultWWWL(cInt(Double(windowWidth)), cInt(Double(windowLevel)))
-
-                        if self.isPlaneMeasurable() {
-                            dicomExport?.setPixelSpacing(Float(imageRep?.pixelSpacingX ?? 0), Float(imageRep?.pixelSpacingY ?? 0))
-                        }
-
-                        f = dicomExport?.writeDCMFile(nil)
-                        if f == nil {
-                            HorosAlertPanel.runCritical(title: NSLocalizedString("Error", comment: ""),
-                                                        message: NSLocalizedString("Error during the creation of the DICOM File!", comment: ""),
-                                                        defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-                        }
-                        producedFiles.add(fileDictionary(f))
+                        _ = writeCurvedSlice(0)
                     }
                 } else { // CPR8BitRGBExportImageFormat
-                    let exportSpacingAndOrigin = self.isPlaneMeasurable()
-
-                    addObject(producedFiles, (cprView?.reformationView() as? DCMView)?.exportDCMCurrentImage(dicomExport, size: resizeImage, views: views as? [Any], viewsRect: viewsRect as? [Any], exportSpacingAndOrigin: exportSpacingAndOrigin))
+                    if let path = captureCPR(dicomExport, size: resizeImage, includeTransverse: includeTransverse) {
+                        producedFiles.append(path)
+                    }
                 }
             } else if self.exportSequenceType == CPRExportSequenceType(CPRSeriesExportSequenceType.rawValue) { // A 3D rotation or batch sequence
                 dicomExport = DICOMExport()
                 dicomExport?.setSeriesDescription(self.exportSeriesName)
                 dicomExport?.setSeriesNumber(8930 + Window3DController.horos_calendarMinuteOfHourPlusSecondOfMinute())
-                dicomExport?.setSourceFile((pixListStorage[0].object?.lastObject as? DCMPix)?.srcFile)
+                dicomExport?.setSourceFile((pixListStorage[Int(_curMovieIndex)].object?.lastObject as? DCMPix)?.srcFile)
 
                 if self.exportImageFormat == CPRExportImageFormat(CPR8BitRGBExportImageFormat.rawValue) {
                     dicomExport?.setModalityAsSource(false)
@@ -3036,7 +3002,23 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                         setStretchedProjection(requestStretched, angle: _curvedPath?.angle ?? 0)
                     }
 
-                    let initialNormal = mprView1?.curvedPath?.initialNormal ?? N3Vector()
+                    let initialAngle = _curvedPath?.angle ?? 0
+                    // Only the capture views need to rotate. Neither the editable
+                    // path nor its undo queue participates in this presentation.
+                    let rotationPath = self.exportImageFormat == CPRExportImageFormat(CPR8BitRGBExportImageFormat.rawValue)
+                        ? _curvedPath?.copy() as? CPRCurvedPath : nil
+                    func present(_ path: CPRCurvedPath?) {
+                        cprView?.curvedPath = path
+                        for section in [topTransverseView, middleTransverseView, bottomTransverseView] {
+                            section?.curvedPath = path
+                        }
+                        cprView?.waitUntilPixUpdate()
+                    }
+                    let putROIsBack = rotationPath == nil ? [] : [topTransverseView, middleTransverseView, bottomTransverseView].compactMap { $0?.lendROICopies() }
+                    defer {
+                        if rotationPath != nil { present(_curvedPath) }
+                        for putBack in putROIsBack { putBack() }
+                    }
 
                     let progress = Wait(string: NSLocalizedString("Creating series", comment: ""))
                     progress?.showWindow(self)
@@ -3062,54 +3044,28 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
                                             curvedVolumeData = CPRGenerator.synchronousRequestVolume(requestStraightened, volumeData: self.cprView?.volumeData)
                                         } else {
-                                            setStretchedProjection(requestStretched, angle: angle)
+                                            setStretchedProjection(requestStretched, angle: initialAngle + angle)
 
                                             curvedVolumeData = CPRGenerator.synchronousRequestVolume(requestStretched, volumeData: self.cprView?.volumeData)
                                         }
 
                                         if curvedVolumeData != nil {
-                                            imageRep = curvedVolumeData?.unsignedInt16ImageRepForSlice(at: 0)
-                                            dataPtr = bytes(imageRep)
-
-                                            dicomExport?.setPixelData(dataPtr, samplesPerPixel: 1, bitsPerSample: 16, width: Int(bitPattern: exportWidth), height: Int(bitPattern: exportHeight))
-
-                                            if self.viewsPosition == ViewsPosition(VerticalPosition.rawValue) {
-                                                dicomExport?.rotateRawDataBy90degrees = true
-                                            }
-
-                                            dicomExport?.setOffset(cInt32(Double(imageRep?.offset ?? 0)))
-                                            dicomExport?.setSigned(false)
-
-                                            dicomExport?.setDefaultWWWL(cInt(Double(windowWidth)), cInt(Double(windowLevel)))
-
-                                            if self.isPlaneMeasurable() {
-                                                dicomExport?.setPixelSpacing(Float(imageRep?.pixelSpacingX ?? 0), Float(imageRep?.pixelSpacingY ?? 0))
-                                            }
-
-                                            f = dicomExport?.writeDCMFile(nil)
-                                            if f == nil {
-                                                HorosAlertPanel.runCritical(title: NSLocalizedString("Error", comment: ""),
-                                                                            message: NSLocalizedString("Error during the creation of the DICOM File!", comment: ""),
-                                                                            defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-                                                stop = true
-                                                return
-                                            }
-                                            producedFiles.add(fileDictionary(f))
+                                            if !writeCurvedSlice(0) { stop = true }
                                         }
                                     } else { // CPR8BitRGBExportImageFormat
-                                        self.cprViewWillEditCurvedPath(self.mprView1)
-                                        self.mprView1?.curvedPath?.initialNormal = N3VectorApplyTransform(initialNormal, N3AffineTransformMakeRotationAroundVector(angle, self._curvedPath?.bezierPath?.tangentAtStart() ?? N3Vector()))
-                                        self.cprViewDidEditCurvedPath(self.mprView1)
+                                        guard let rotationPath else {
+                                            ViewSecondaryCapture.reportFailure()
+                                            stop = true
+                                            return
+                                        }
+                                        rotationPath.angle = initialAngle + angle
+                                        present(rotationPath)
 
-                                        self.cprView?.waitUntilPixUpdate()
-                                        // transverse view use synchronous generators, so this is no longer needed
-                                        //						[topTransverseView runMainRunLoopUntilAllRequestsAreFinished];
-                                        //						[middleTransverseView runMainRunLoopUntilAllRequestsAreFinished];
-                                        //						[bottomTransverseView runMainRunLoopUntilAllRequestsAreFinished];
-
-                                        let exportSpacingAndOrigin = self.isPlaneMeasurable()
-
-                                        addObject(producedFiles, (self.cprView?.reformationView() as? DCMView)?.exportDCMCurrentImage(dicomExport, size: resizeImage, views: views as? [Any], viewsRect: viewsRect as? [Any], exportSpacingAndOrigin: exportSpacingAndOrigin))
+                                        guard let path = self.captureCPR(dicomExport, size: resizeImage, includeTransverse: includeTransverse) else {
+                                            stop = true
+                                            return
+                                        }
+                                        producedFiles.append(path)
                                     }
                                 }
                             } catch {
@@ -3139,6 +3095,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
                     if _cprType == CPRType(CPRStraightenedType.rawValue) {
                         requestStraightened = CPRStraightenedGeneratorRequest()
+                        requestStraightened?.interpolationMode = self.selectedInterpolationMode
                         requestStraightened?.pixelsWide = exportWidth
                         requestStraightened?.pixelsHigh = exportHeight
                         if self.exportSequenceNumberOfFrames > 1 {
@@ -3158,6 +3115,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                         curvedVolumeData = CPRGenerator.synchronousRequestVolume(requestStraightened, volumeData: cprView?.volumeData)
                     } else {
                         requestStretched = CPRStretchedGeneratorRequest()
+                        requestStretched?.interpolationMode = self.selectedInterpolationMode
                         requestStretched?.pixelsWide = exportWidth
                         requestStretched?.pixelsHigh = exportHeight
                         if self.exportSequenceNumberOfFrames > 1 {
@@ -3188,38 +3146,8 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                                 //						if (self.exportImageFormat == CPR16BitExportImageFormat)
                                 do {
                                     try HorosObjCException.perform {
-                                        if self.exportReverseSliceOrder == false {
-                                            imageRep = curvedVolumeData?.unsignedInt16ImageRepForSlice(at: UInt(bitPattern: Int(i)))
-                                        } else {
-                                            imageRep = curvedVolumeData?.unsignedInt16ImageRepForSlice(at: UInt(bitPattern: self.exportSequenceNumberOfFrames &- Int(i) &- 1))
-                                        }
-
-                                        dataPtr = bytes(imageRep)
-
-                                        dicomExport?.setPixelData(dataPtr, samplesPerPixel: 1, bitsPerSample: 16, width: Int(bitPattern: exportWidth), height: Int(bitPattern: exportHeight))
-
-                                        if self.viewsPosition == ViewsPosition(VerticalPosition.rawValue) {
-                                            dicomExport?.rotateRawDataBy90degrees = true
-                                        }
-
-                                        dicomExport?.setOffset(cInt32(Double(imageRep?.offset ?? 0)))
-                                        dicomExport?.setSigned(false)
-
-                                        dicomExport?.setDefaultWWWL(cInt(Double(windowWidth)), cInt(Double(windowLevel)))
-
-                                        if self.isPlaneMeasurable() {
-                                            dicomExport?.setPixelSpacing(Float(imageRep?.pixelSpacingX ?? 0), Float(imageRep?.pixelSpacingY ?? 0))
-                                        }
-
-                                        f = dicomExport?.writeDCMFile(nil)
-                                        if f == nil {
-                                            HorosAlertPanel.runCritical(title: NSLocalizedString("Error", comment: ""),
-                                                                        message: NSLocalizedString("Error during the creation of the DICOM File!", comment: ""),
-                                                                        defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-                                            stop = true
-                                            return
-                                        }
-                                        producedFiles.add(fileDictionary(f))
+                                        let z = self.exportReverseSliceOrder ? self.exportSequenceNumberOfFrames - Int(i) - 1 : Int(i)
+                                        if !writeCurvedSlice(UInt(z)) { stop = true }
                                     }
                                 } catch {
                                     NSLog("%@", exceptionArg(error))
@@ -3253,20 +3181,13 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                         autoreleasepool {
                             do {
                                 try HorosObjCException.perform {
+                                    r.interpolationMode = self.selectedInterpolationMode
                                     curvedVolumeData = CPRGenerator.synchronousRequestVolume(r, volumeData: self.cprView?.volumeData)
                                     if curvedVolumeData != nil {
-                                        imageRep = curvedVolumeData?.unsignedInt16ImageRepForSlice(at: 0)
-
-                                        dataPtr = bytes(imageRep)
-
-                                        dicomExport?.setPixelData(dataPtr, samplesPerPixel: 1, bitsPerSample: 16, width: Int(bitPattern: exportWidth), height: Int(bitPattern: exportHeight))
-
-                                        dicomExport?.setOffset(cInt32(Double(imageRep?.offset ?? 0)))
-                                        dicomExport?.setSlope(Float(imageRep?.slope ?? 0))
-                                        dicomExport?.setSigned(false)
-
-                                        dicomExport?.setDefaultWWWL(cInt(Double(windowWidth)), cInt(Double(windowLevel)))
-
+                                        guard readSlice(0) else {
+                                            stop = true
+                                            return
+                                        }
                                         dicomExport?.setPixelSpacing(Float(imageRep?.pixelSpacingX ?? 0), Float(imageRep?.pixelSpacingY ?? 0))
 
                                         imageRep?.getOrientation(&orientation)
@@ -3277,15 +3198,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                                         dicomExport?.setOrientation(&orientation)
                                         dicomExport?.setPosition(&origin)
                                         dicomExport?.writeNextAsPlaneOfItsOwn() // a section across the path, not the source slice
-                                        f = dicomExport?.writeDCMFile(nil)
-                                        if f == nil {
-                                            HorosAlertPanel.runCritical(title: NSLocalizedString("Error", comment: ""),
-                                                                        message: NSLocalizedString("Error during the creation of the DICOM File!", comment: ""),
-                                                                        defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-                                            stop = true
-                                            return
-                                        }
-                                        producedFiles.add(fileDictionary(f))
+                                        if !writeSlice() { stop = true }
                                     }
                                 }
                             } catch {
@@ -3306,16 +3219,14 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                 }
             }
 
-            if quicktimeExportMode == false {
-                if producedFiles.count > 0 {
-                    GeneratedSeriesImport.process.add(producedFiles.value(forKey: "file") as? [Any] ?? [])
-                }
+            if !quicktimeExportMode && !producedFiles.isEmpty {
+                GeneratedSeriesImport.process.add(producedFiles)
             }
 
             cprView?.displayCrossLines = copyDisplayCrossLines
             cprView?.displayInfo = _displayInfo
             self.displayMousePosition = copyDisplayMousePosition
-            cprView?.displayTransverseLines = true
+            cprView?.displayTransverseLines = copyDisplayTransverseLines
         }
 //		[self setLOD: savedLOD];
 
@@ -3340,6 +3251,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
     @objc(exportDICOMFile:)
     private dynamic func exportDICOMFile(_ sender: Any!) {
+        guard reconstructionSource?.allowsVolumeOperation() != false else { return }
         if quicktimeWindow?.isVisible ?? false {
             return
         }
@@ -3365,7 +3277,6 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         self.exportNumberOfRotationFrames = 50
 
         if _clippingRangeThickness <= 3 {
-//		self.exportSlabThinknessSameAsSlabThickness = NO;
             self.exportSliceIntervalSameAsVolumeSliceInterval = false
         } else {
 //		self.exportSlabThinknessSameAsSlabThickness = YES;
@@ -3438,46 +3349,17 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                 return
             }
 
-            let im = nsimageOf(self.selectedViewOnlyMPRView(false))
-
-            let representations: [NSImageRep]?
-            let bitmapData: Data?
-
-            representations = im?.representations
-
-            if (representations?.count ?? 0) > 0 {
-                bitmapData = NSBitmapImageRep.representationOfImageReps(in: representations ?? [], using: .jpeg, properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))])
-
-                if let url = panel.url {
-                    (bitmapData as NSData?)?.write(to: url, atomically: true)
-                }
-
-                if self.preferenceStore[ReconstructionPreferences.opensViewer] {
-                    if let url = panel.url {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-            }
+            guard let url = panel.url else { return }
+            PictureFileExport.save(nsimageOf(self.selectedViewOnlyMPRView(false)), as: .jpeg, to: url,
+                                   opensFile: self.preferenceStore[ReconstructionPreferences.opensViewer])
         }
     }
 
     @objc(export2iPhoto:)
     private dynamic func export2iPhoto(_ sender: Any!) {
-        let ifoto: Photos
-        let im = nsimageOf(self.selectedViewOnlyMPRView(false))
-
-        let representations: [NSImageRep]?
-        let bitmapData: Data?
-
-        representations = im?.representations
-
-        bitmapData = NSBitmapImageRep.representationOfImageReps(in: representations ?? [], using: .jpeg, properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))])
-
-        let path = ((browserWindowGraph?.database?.tempDirPath() ?? "") as NSString).appendingPathComponent("IsiX DICOM Viewer.jpg")
-        (bitmapData as NSData?)?.write(toFile: path, atomically: true)
-
-        ifoto = Photos()
-        ifoto.importShowingFailure([path])
+        let representations = nsimageOf(self.selectedViewOnlyMPRView(false))?.representations
+        let bitmapData = NSBitmapImageRep.representationOfImageReps(in: representations ?? [], using: .jpeg, properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))])
+        Photos().importShowingFailure(jpeg: bitmapData, temporaryDirectory: browserWindowGraph?.database?.tempDirPath())
     }
 
     @objc(exportTIFF:)
@@ -3496,17 +3378,9 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                 return
             }
 
-            let im = nsimageOf(self.selectedViewOnlyMPRView(false))
-
-            if let url = panel.url {
-                (im?.tiffRepresentation as NSData?)?.write(to: url, atomically: true)
-            }
-
-            if self.preferenceStore[ReconstructionPreferences.opensViewer] {
-                if let url = panel.url {
-                    NSWorkspace.shared.open(url)
-                }
-            }
+            guard let url = panel.url else { return }
+            PictureFileExport.save(nsimageOf(self.selectedViewOnlyMPRView(false)), as: .tiff, to: url,
+                                   opensFile: self.preferenceStore[ReconstructionPreferences.opensViewer])
         }
     }
 
@@ -3549,7 +3423,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
             for case let file as String in fileArray ?? NSArray() {
                 if (file as NSString).pathExtension == "curvedPath" {
-                    self.loadBezierPathFromFile(file)
+                    pathLibrary.open(file)
 
                     return true
                 }
@@ -3570,7 +3444,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                 return
             }
 
-            self.saveBezierPathToFile(sPanel.url?.path)
+            if let file = sPanel.url?.path { self.pathLibrary.savePaths(to: file) }
         }
     }
 
@@ -3584,7 +3458,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                 return
             }
 
-            self.loadBezierPathFromFile(oPanel.url?.path)
+            if let file = oPanel.url?.path { self.pathLibrary.open(file) }
         }
     }
 
@@ -3610,41 +3484,37 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         self.setClippingRangeThicknessInMm(slabWithinEnds(Double(newCurvedPath.thickness)))
     }
 
+    /// Whether the window shows `path`: its nodes, its curve and its sections.
+    func shows(_ path: CPRCurvedPath) -> Bool {
+        CPRController.sameNodes(path.nodes, _curvedPath?.nodes) && _curvedPath?.hasSameTransverseSections(as: path) == true
+    }
+
+    /// Keep an existing drawing, including the first node of a path in
+    /// progress. A reviewed centerline is a single undoable edit.
+    func installReviewedCurve(_ path: CPRCurvedPath, source: ViewerController, phase: Int32) -> Bool {
+        guard viewer2D === source, !isInVesselAnalysis, movieTimer == nil,
+              window?.isVisible == true, phase >= 0, phase <= maxMovieIndex,
+              delegateCurveViewDebugging().count == 0, curvedPath?.nodes.count == 0 else { return false }
+        if curMovieIndex != phase { curMovieIndex = phase }
+        guard curMovieIndex == phase, curvedPath?.nodes.count == 0 else { return false }
+        add(toUndoQueue: "curvedPath")
+        curvedPath = path
+        curvedPathCreationMode = false
+        showChangedCurvedPath()
+        return true
+    }
+
     @objc(importPatientSpaceCenterlineFromFile:)
     public dynamic func importPatientSpaceCenterline(fromFile path: String!) -> Bool {
-        var text = try? String(contentsOfFile: path, encoding: .utf8)
-        if text == nil {
-            text = try? String(contentsOfFile: path, encoding: .isoLatin1)
-        }
-        guard let text = text else {
-            return false
-        }
+        pathLibrary.importCenterline(fromFile: path) == nil
+    }
 
-        let result = CPRCenterlineImport.importPatientSpaceText(text)
-        if result.accepted == false {
-            NSLog("CPR centerline import refused: %@", result.diagnosis)
-            return false
-        }
-
-        let newCP = CPRCurvedPath()
-        let packed = result.packedNodes
-        let count = UInt(packed.count)
-        var i: UInt = 0
-        while i + 2 < count {
-            let node = N3VectorMake(CGFloat(packed[Int(i)].doubleValue),
-                                    CGFloat(packed[Int(i + 1)].doubleValue),
-                                    CGFloat(packed[Int(i + 2)].doubleValue))
-            newCP.addPatientNode(node)
-            i += 3
-        }
-        if newCP.nodes.count < 3 {
-            return false
-        }
-
-        self.curvedPath = newCP // With the window's slab, which stays.
+    /// The points of a text as the path shown, with the window's slab, which stays.
+    func showImportedCenterline(_ path: CPRCurvedPath) {
+        self.add(toUndoQueue: "curvedPath")
+        self.curvedPath = path
         self.curvedPathCreationMode = false
         self.showChangedCurvedPath()
-        return true
     }
 
     // MARK: - NSWindow Notifications action
@@ -3655,8 +3525,8 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
     public override dynamic func windowWillClose(_ notification: Notification) {
         if (notification.object as AnyObject?) === self.window {
-            // Save current path for next time; Vessel Analysis, which opens with none, keeps the saved one until one is marked.
-            if let path = savedCurvedPathFile(), vesselAnalysis == nil || (_curvedPath?.nodes.count ?? 0) > 0 {
+            // Save the paths for next time; one that Vessel Analysis took off the screen stays until another is marked.
+            if let path = seriesPathFile {
                 self.saveBezierPathToFile(path)
             }
 
@@ -3664,6 +3534,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
             stenosisTool?.setActive(false)
             vesselTrace.cancel()
+            CurvedMPRMaskChoice.giveUp(in: self.window)
             cprView?.rotation = 0
 
             self.window?.acceptsMouseMovedEvents = false
@@ -3684,6 +3555,9 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
             NotificationCenter.default.post(name: NSNotification.Name.OsirixWindow3dClose, object: self, userInfo: nil)
 
+            initialCluster?.disconnectMovedViews(panorama: cprView, top: topTransverseView,
+                                                 middle: middleTransverseView, bottom: bottomTransverseView)
+
             if let timer = movieTimer {
                 timer.invalidate()
                 movieTimer = nil
@@ -3697,6 +3571,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
             hiddenVRView = nil
             // The window can outlive this controller and still draw its planes: they let go of both now.
             for view in [mprView1, mprView2, mprView3] { view?.detachFromWindowController() }
+            for section in [topTransverseView, middleTransverseView, bottomTransverseView] { section?.planeROIs.removeAll() }
             // Once closed, the window no longer holds the viewer to its series, which it may free while this controller lives.
             forgetViewerSeries()
 
@@ -3763,124 +3638,63 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
             return spaceItem
         }
 
-        var toolbarItem: NSToolbarItem? = NSToolbarItem(itemIdentifier: itemIdent)
+        let item = NSToolbarItem(itemIdentifier: itemIdent)
+        var toolbarItem: NSToolbarItem? = item
 
         func viewItem(_ label: String, _ view: NSView?) {
-            toolbarItem?.label = NSLocalizedString(label, comment: "")
-            toolbarItem?.paletteLabel = NSLocalizedString(label, comment: "")
-
-            toolbarItem?.view = view
-            ToolbarPolicy.constrainView(of: toolbarItem, minimum: ToolbarPolicy.designedSize(of: view), maximum: .zero)
+            item.label = NSLocalizedString(label, comment: "")
+            item.paletteLabel = item.label
+            item.view = view
+            ToolbarPolicy.constrainView(of: item, minimum: ToolbarPolicy.designedSize(of: view), maximum: .zero)
         }
 
-        if itemIdent.rawValue == "tbLOD" {
-            viewItem("LOD", tbLOD)
-        } else if itemIdent.rawValue == "tbCPRType" {
-            viewItem("Reformation Type", tbCPRType)
-        } else if itemIdent.rawValue == "tbCPRPathMode" {
-            viewItem("Path Mode", tbCPRPathMode)
-        } else if itemIdent.rawValue == "tbViewsPosition" {
-            viewItem("Views", tbViewsPosition)
-        } else if itemIdent.rawValue == "tbStraightenedCPRAngle" {
-            viewItem("Curved MPR Angle", tbStraightenedCPRAngle)
-        } else if itemIdent.rawValue == "Reset.pdf" {
-            toolbarItem?.label = NSLocalizedString("Reset", comment: "")
-            toolbarItem?.paletteLabel = NSLocalizedString("Reset", comment: "")
-            toolbarItem?.image = NSImage(named: "Reset.pdf")
-            toolbarItem?.target = self
-            toolbarItem?.action = #selector(showWindow(_:))
-        } else if itemIdent.rawValue == "Export.icns" {
-            toolbarItem?.label = NSLocalizedString("DICOM", comment: "")
-            toolbarItem?.paletteLabel = NSLocalizedString("DICOM", comment: "")
-            toolbarItem?.toolTip = NSLocalizedString("Export this image in a DICOM file", comment: "")
-            toolbarItem?.image = NSImage(named: "Export.icns")
-            toolbarItem?.target = self
-            toolbarItem?.action = #selector(exportDICOMFile(_:))
-        } else if itemIdent.rawValue == "curvedPath.icns" {
-            toolbarItem?.label = NSLocalizedString("Curved Path", comment: "")
-            toolbarItem?.paletteLabel = NSLocalizedString("Curved Path", comment: "")
-            toolbarItem?.toolTip = NSLocalizedString("Export this curved path in a file", comment: "")
-            toolbarItem?.image = NSImage(named: "curvedPath.icns")
-            toolbarItem?.target = self
-            toolbarItem?.action = #selector(saveBezierPath(_:))
+        func actionItem(_ label: String, _ action: Selector) {
+            item.label = NSLocalizedString(label, comment: "")
+            item.paletteLabel = item.label
+            item.image = NSImage(named: itemIdent.rawValue)
+            item.target = self
+            item.action = action
         }
-//	else if ([itemIdent isEqualToString: @"BestRendering.pdf"]) ... @"tbBlending"
-//	    (disabled, as before)
-        else if itemIdent.rawValue == "tbThickSlab" {
+
+        switch itemIdent.rawValue {
+        case "tbLOD": viewItem("LOD", tbLOD)
+        case "tbCPRType": viewItem("Reformation Type", tbCPRType)
+        case "tbCPRPathMode": viewItem("Path Mode", tbCPRPathMode)
+        case "tbViewsPosition": viewItem("Views", tbViewsPosition)
+        case "tbStraightenedCPRAngle": viewItem("Curved MPR Angle", tbStraightenedCPRAngle)
+        case "Reset.pdf":
+            actionItem("Reset", #selector(showWindow(_:)))
+        case "Export.icns":
+            actionItem("DICOM", #selector(exportDICOMFile(_:)))
+            item.toolTip = NSLocalizedString("Export this image in a DICOM file", comment: "")
+        case "curvedPath.icns":
+            actionItem("Curved Path", #selector(saveBezierPath(_:)))
+            item.toolTip = NSLocalizedString("Export this curved path in a file", comment: "")
+        case "tbThickSlab":
             viewItem("Thick Slab", tbThickSlab)
             let size = ToolbarPolicy.designedSize(of: tbThickSlab)
-            ToolbarPolicy.constrainView(of: toolbarItem, minimum: size, maximum: NSSize(width: 2 * size.width, height: size.height))
-        } else if itemIdent.rawValue == "tbWLWW" {
-            viewItem("WL & WW", tbWLWW)
-        } else if itemIdent.rawValue == "tbTools" {
-            viewItem("Tools", tbTools)
-        } else if itemIdent.rawValue == "tbPathAssistant" {
-            toolbarItem?.label = NSLocalizedString("Path Assistant", comment: "")
-            toolbarItem?.paletteLabel = NSLocalizedString("Path Assistant", comment: "")
-            toolbarItem?.toolTip = NSLocalizedString("Automatically finds a path between two points", comment: "")
-
-            toolbarItem?.view = tbPathAssistant
-            ToolbarPolicy.constrainView(of: toolbarItem, minimum: ToolbarPolicy.designedSize(of: tbPathAssistant), maximum: .zero)
-        } else if itemIdent.rawValue == "tbStenosis" {
+            ToolbarPolicy.constrainView(of: item, minimum: size, maximum: NSSize(width: 2 * size.width, height: size.height))
+        case "tbWLWW": viewItem("WL & WW", tbWLWW)
+        case "tbTools": viewItem("Tools", tbTools)
+        case "tbMovie":
+            viewItem("4D Player", tbMovie)
+            let size = ToolbarPolicy.designedSize(of: tbMovie)
+            ToolbarPolicy.constrainView(of: item, minimum: size, maximum: size)
+        case "tbPathAssistant":
+            viewItem("Path Assistant", tbPathAssistant)
+            item.toolTip = Self.pathAssistantHelp
+        case "tbStenosis":
             if stenosisTool == nil { stenosisTool = StenosisTool(controller: self) }
-            toolbarItem?.label = NSLocalizedString("Stenosis", comment: "Curved MPR toolbar: the stenosis measuring tool")
-            toolbarItem?.paletteLabel = NSLocalizedString("Stenosis", comment: "Curved MPR toolbar: the stenosis measuring tool")
-            toolbarItem?.toolTip = stenosisTool?.toolbarButton.toolTip
-            toolbarItem?.view = stenosisTool?.toolbarButton
-            ToolbarPolicy.constrainView(of: toolbarItem, minimum: ToolbarPolicy.designedSize(of: stenosisTool?.toolbarButton), maximum: .zero)
-        } else if pathLibrary.configure(toolbarItem, as: itemIdent.rawValue) {
-        } else if itemIdent.rawValue == "tbHighRes" {
-            viewItem("Resolution", tbHighResolution)
-        } else if itemIdent.rawValue == "tbInterpolationMode" {
-            viewItem("Interpolation Mode", tbInterpolationMode)
-        }
-//	else if ([itemIdent isEqualToString: @"tbMovie"]) ... @"tbShading"
-//	    (disabled, as before)
-        else if itemIdent.rawValue == "AxisColors" {
-            toolbarItem?.label = NSLocalizedString("Axis Colors", comment: "")
-            toolbarItem?.paletteLabel = NSLocalizedString("Axis Colors", comment: "")
-            toolbarItem?.view = tbAxisColors
-            ToolbarPolicy.constrainView(of: toolbarItem, minimum: ToolbarPolicy.designedSize(of: tbAxisColors), maximum: .zero)
-        } else if itemIdent.rawValue == "AxisShowHide" {
-            toolbarItem?.paletteLabel = NSLocalizedString("Axis", comment: "")
-
-            toolbarItem?.label = NSLocalizedString("Axis", comment: "")
-            if !((self.selectedViewOnlyMPRView(true) as? CPRMPRDCMView)?.displayCrossLines ?? false) {
-                toolbarItem?.image = NSImage(named: "MPRAxisHide")
-            } else {
-                toolbarItem?.image = NSImage(named: "MPRAxisShow")
+            viewItem("Stenosis", stenosisTool?.toolbarButton)
+            item.toolTip = stenosisTool?.toolbarButton.toolTip
+        case "tbHighRes": viewItem("Resolution", tbHighResolution)
+        case "tbInterpolationMode": viewItem("Interpolation Mode", tbInterpolationMode)
+        case "AxisColors": viewItem("Axis Colors", tbAxisColors)
+        case "syncZoomLevel": viewItem("Sync Zoom", tbSyncZoomLevel)
+        default:
+            if !pathLibrary.configure(toolbarItem, as: itemIdent.rawValue) && !configureVisibilityButton(item) {
+                toolbarItem = nil
             }
-
-            toolbarItem?.target = self
-            toolbarItem?.action = #selector(toogleAxisVisibility(_:))
-        } else if itemIdent.rawValue == "CPRAxisShowHide" {
-            toolbarItem?.paletteLabel = NSLocalizedString("CPR Axis", comment: "")
-
-            toolbarItem?.label = NSLocalizedString("CPR Axis", comment: "")
-            if !(cprView?.displayCrossLines ?? false) {
-                toolbarItem?.image = NSImage(named: "MPRAxisHide")
-            } else {
-                toolbarItem?.image = NSImage(named: "MPRAxisShow")
-            }
-
-            toolbarItem?.target = self
-            toolbarItem?.action = #selector(toogleCPRAxisVisibility(_:))
-        } else if itemIdent.rawValue == "MousePositionShowHide" {
-            toolbarItem?.paletteLabel = NSLocalizedString("Mouse Position", comment: "")
-
-            toolbarItem?.label = NSLocalizedString("Mouse Position", comment: "")
-            if !self.displayMousePosition {
-                toolbarItem?.image = NSImage(named: "MPRMousePositionHide")
-            } else {
-                toolbarItem?.image = NSImage(named: "MPRMousePositionShow")
-            }
-
-            toolbarItem?.target = self
-            toolbarItem?.action = #selector(toogleMousePositionVisibility(_:))
-        } else if itemIdent.rawValue == "syncZoomLevel" {
-            viewItem("Sync Zoom", tbSyncZoomLevel)
-        } else {
-            toolbarItem = nil
         }
 
         for (_, plugin) in (PluginManager.plugins() as NSDictionary?) ?? NSDictionary() {
@@ -3908,7 +3722,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     public dynamic func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         let array = NSMutableArray(array: [NSToolbarItem.Identifier.flexibleSpace.rawValue,
                                            ToolbarPolicy.spaceItemIdentifier,
-                                           "tbTools", "tbWLWW", "tbLOD", "tbStraightenedCPRAngle", "tbCPRType", "tbHighRes", "tbPathAssistant", "tbStenosis", CurvedPathLibrary.pathsItem, CurvedPathLibrary.coronaryMIPItem, "tbCPRPathMode", "tbViewsPosition", "tbThickSlab", "Reset.pdf", "Export.icns", "curvedPath.icns", "BestRendering.pdf", "AxisColors", "AxisShowHide", "CPRAxisShowHide", "MousePositionShowHide", "syncZoomLevel", "tbInterpolationMode"])
+                                           "tbTools", "tbWLWW", "tbLOD", "tbStraightenedCPRAngle", "tbCPRType", "tbHighRes", "tbPathAssistant", "tbStenosis", CurvedPathLibrary.pathsItem, CurvedPathLibrary.coronaryMIPItem, "tbCPRPathMode", "tbViewsPosition", "tbThickSlab", "tbMovie", "Reset.pdf", "Export.icns", "curvedPath.icns", "BestRendering.pdf", "AxisColors", "AxisShowHide", "CPRAxisShowHide", "MousePositionShowHide", "syncZoomLevel", "tbInterpolationMode"])
 
         for (_, plugin) in (PluginManager.plugins() as NSDictionary?) ?? NSDictionary() {
             if (plugin as AnyObject).responds(to: #selector(HorosPluginFilterMessages.toolbarAllowedIdentifiers(forViewer:))) {
@@ -3922,119 +3736,24 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     // Window3DController (SwiftIvars) declares -validateMenuItem: too;
     // this is the same selector, overridden.
     public override dynamic func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if item.action == #selector(exportDICOMFile(_:)) {
-            if (_curvedPath?.nodes.count ?? 0) < 3 {
-                return false
-            }
-        }
-
-        if item.action == #selector(saveBezierPath(_:)) {
-            if (_curvedPath?.nodes.count ?? 0) < 3 {
-                return false
-            }
-        }
-
-        return true
+        if TextEditingMenuKeys.takeKey(of: item) { return false }
+        let requiresPath = item.action == #selector(exportDICOMFile(_:)) || item.action == #selector(saveBezierPath(_:))
+        return !requiresPath || (_curvedPath?.nodes.count ?? 0) >= 3
     }
 
     @objc(validateToolbarItem:)
     public dynamic func validateToolbarItem(_ toolbarItem: NSToolbarItem) -> Bool {
-        if toolbarItem.itemIdentifier.rawValue == "tbStraightenedCPRAngle" {
-            if (_curvedPath?.nodes.count ?? 0) < 3 {
-                return false
-            }
+        switch toolbarItem.itemIdentifier.rawValue {
+        case "tbStraightenedCPRAngle", "Export.icns", "curvedPath.icns":
+            return (_curvedPath?.nodes.count ?? 0) >= 3
+        default:
+            return true
         }
-
-        if toolbarItem.itemIdentifier.rawValue == "Export.icns" {
-            if (_curvedPath?.nodes.count ?? 0) < 3 {
-                return false
-            }
-        }
-
-        if toolbarItem.itemIdentifier.rawValue == "curvedPath.icns" {
-            if (_curvedPath?.nodes.count ?? 0) < 3 {
-                return false
-            }
-        }
-
-        return true
     }
 
     @objc(updateToolbarItems)
     public dynamic func updateToolbarItems() {
-        let toolbarItems = toolbar?.items ?? []
-        for item in toolbarItems {
-            if item.itemIdentifier.rawValue == "AxisShowHide" {
-                if !((self.selectedViewOnlyMPRView(true) as? CPRMPRDCMView)?.displayCrossLines ?? false) {
-                    item.image = NSImage(named: "MPRAxisHide")
-                } else {
-                    item.image = NSImage(named: "MPRAxisShow")
-                }
-            } else if item.itemIdentifier.rawValue == "CPRAxisShowHide" {
-                if !(cprView?.displayCrossLines ?? false) {
-                    item.image = NSImage(named: "MPRAxisHide")
-                } else {
-                    item.image = NSImage(named: "MPRAxisShow")
-                }
-            } else if item.itemIdentifier.rawValue == "MousePositionShowHide" {
-                if !self.displayMousePosition {
-                    item.image = NSImage(named: "MPRMousePositionHide")
-                } else {
-                    item.image = NSImage(named: "MPRMousePositionShow")
-                }
-            }
-        }
-    }
-
-    // MARK: - Axis / Mouse Position : Show / Hide
-
-    @objc(toogleCPRAxisVisibility:)
-    private dynamic func toogleCPRAxisVisibility(_ sender: Any!) {
-        cprView?.displayCrossLines = !(cprView?.displayCrossLines ?? false)
-
-        topTransverseView?.displayCrossLines = !(topTransverseView?.displayCrossLines ?? false)
-        middleTransverseView?.displayCrossLines = !(middleTransverseView?.displayCrossLines ?? false)
-        bottomTransverseView?.displayCrossLines = !(bottomTransverseView?.displayCrossLines ?? false)
-
-        cprView?.needsDisplay = true
-        topTransverseView?.needsDisplay = true
-        middleTransverseView?.needsDisplay = true
-        bottomTransverseView?.needsDisplay = true
-
-        self.updateToolbarItems()
-    }
-
-    @objc(toogleAxisVisibility:)
-    public dynamic func toogleAxisVisibility(_ sender: Any!) {
-        if (NSApplication.shared.currentEvent?.modifierFlags ?? []).contains(.shift) {
-            (self.selectedViewOnlyMPRView(true) as? CPRMPRDCMView)?.displayCrossLines = !((self.selectedViewOnlyMPRView(true) as? CPRMPRDCMView)?.displayCrossLines ?? false)
-        } else {
-            mprView1?.displayCrossLines = !(mprView1?.displayCrossLines ?? false)
-            mprView2?.displayCrossLines = !(mprView2?.displayCrossLines ?? false)
-            mprView3?.displayCrossLines = !(mprView3?.displayCrossLines ?? false)
-        }
-
-        mprView1?.needsDisplay = true
-        mprView2?.needsDisplay = true
-        mprView3?.needsDisplay = true
-
-        self.updateToolbarItems()
-    }
-
-    @objc(toogleMousePositionVisibility:)
-    private dynamic func toogleMousePositionVisibility(_ sender: Any!) {
-        self.displayMousePosition = !self.displayMousePosition
-
-        if self.displayMousePosition && !(self.selectedView()?.displayCrossLines ?? false) {
-            self.toogleAxisVisibility(sender)
-        }
-
-        mprView1?.needsDisplay = true
-        mprView2?.needsDisplay = true
-        mprView3?.needsDisplay = true
-        cprView?.needsDisplay = true
-
-        self.updateToolbarItems()
+        for item in toolbar?.items ?? [] { updateVisibilityImage(item) }
     }
 
     // MARK: - Blending
@@ -4138,7 +3857,15 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
     /// -setCurMovieIndex:
     private func setCurMovieIndexValue(_ m: Int32) {
-        _curMovieIndex = m
+        guard m >= 0, m <= _maxMovieIndex, Int(m) < pixListStorage.count else { return }
+        if _curMovieIndex != m {
+            guard let pixels = pixListStorage[Int(m)].object, pixels.count > 0, volumeDataStorage[Int(m)].object != nil else { return }
+            _curMovieIndex = m
+            for plane in [mprView1, mprView2, mprView3] {
+                ReconstructionWindowLevel.giveDefaultWindow(of: pixels.firstObject as? DCMPix, to: plane?.pix)
+            }
+            reformVolumeShown()
+        }
 
         mprView1?.camera?.movieIndexIn4D = Int(m)
         mprView2?.camera?.movieIndexIn4D = Int(m)
@@ -4154,6 +3881,10 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
             mprView1?.vrView?.restoreFullDepthCapture()
         }
 
+        // Before the window is shown there is no plane to draw again: its
+        // opening makes them, of this phase, which the 2D viewer shows.
+        if isInitializing { return }
+
         self.updateViewsAccordingToFrame(nil)
 
         self.setTool(toolsMatrix)
@@ -4167,19 +3898,15 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
     @objc(performMovieAnimation:)
     private dynamic func performMovieAnimation(_ sender: Any!) {
-        let thisTime = NSDate.timeIntervalSinceReferenceDate
-        var val: Int16
+        guard let timer = sender as? Timer, timer === movieTimer, timer.isValid else { return }
+        lastMovieTime = ProcessInfo.processInfo.systemUptime
+        var val = Int16(truncatingIfNeeded: self.curMovieIndex)
+        val &+= 1
 
-        if thisTime - lastMovieTime > 1.0 / Double(self.movieRate) {
-            val = Int16(truncatingIfNeeded: self.curMovieIndex)
-            val &+= 1
+        if val < 0 { val = 0 }
+        if Int32(val) > self.maxMovieIndex { val = 0 }
 
-            if val < 0 { val = 0 }
-            if Int32(val) > self.maxMovieIndex { val = 0 }
-
-            self.curMovieIndex = Int32(val)
-            lastMovieTime = thisTime
-        }
+        self.curMovieIndex = Int32(val)
     }
 
     @objc(playStopButtonString)
@@ -4197,11 +3924,9 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
             timer.invalidate()
             movieTimer = nil
         } else {
-            movieTimer = Timer.scheduledTimer(timeInterval: 0, target: self, selector: #selector(performMovieAnimation(_:)), userInfo: nil, repeats: true)
-            RunLoop.current.add(movieTimer!, forMode: .modalPanel)
-            RunLoop.current.add(movieTimer!, forMode: .eventTracking)
-
-            lastMovieTime = NSDate.timeIntervalSinceReferenceDate
+            movieTimer = CinePlayback.playbackTimer(rate: self.movieRate, target: self,
+                                                     selector: #selector(performMovieAnimation(_:)))
+            lastMovieTime = ProcessInfo.processInfo.systemUptime
         }
 
         self.willChangeValue(forKey: "playStopButtonString")
@@ -4240,6 +3965,12 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
             previousAngle = _curvedPath?.angle ?? 0
             let previousNodes = _curvedPath?.nodes
             _curvedPath = newCurvedPath?.copy() as? CPRCurvedPath
+            // Restoring a complete path in a new controller can go directly
+            // through this setter, with no editing callbacks from a view.
+            if curvedPathCreationMode, (previousNodes?.count ?? 0) == 0,
+               (_curvedPath?.nodes.count ?? 0) >= 3, delegateCurveViewDebugging().count == 0 {
+                curvedPathCreationMode = false
+            }
             // The window's slab, whatever the path brings (none, from the Path
             // Assistant; that of its time, undone); a loaded file's is reapplied.
             _curvedPath?.thickness = curvedPathSlabThickness()
@@ -4265,7 +3996,10 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     /// -setStraightenedCPRAngle:
     private func setStraightenedCPRAngleValue(_ newAngle: Double) {
         if _straightenedCPRAngle != newAngle {
-            self.add(toUndoQueue: "curvedPath")
+            pathSteps.beginStep(from: self, .angle)
+            // The slider tracks its drag in a mode of its own: the default one comes back as the drag ends.
+            if self.keepPathForUndo() != nil { RunLoop.main.perform(inModes: [.default]) { [weak self] in MainActor.assumeIsolated { self?.pathSteps.end() } } }
+            pathSteps.endStep()
             _straightenedCPRAngle = newAngle
 
             _curvedPath?.angle = CGFloat(_straightenedCPRAngle * (Double.pi / 180.0))
@@ -4296,6 +4030,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
     /// -setViewsPosition:
     private func setViewsPositionValue(_ newViewsPosition: ViewsPosition) {
         _viewsPosition = newViewsPosition
+        paneLayoutReplaced()
 
         switch _viewsPosition {
         case ViewsPosition(NormalPosition.rawValue):
@@ -4317,17 +4052,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
             break
         }
 
-        mprView1?.restoreCamera()
-        mprView1?.camera?.forceUpdate = true
-        mprView1?.updateViewMPR(onLoading: isInitializing)
-
-        mprView2?.restoreCamera()
-        mprView2?.camera?.forceUpdate = true
-        mprView2?.updateViewMPR(onLoading: isInitializing)
-
-        mprView3?.restoreCamera()
-        mprView3?.camera?.forceUpdate = true
-        mprView3?.updateViewMPR(onLoading: isInitializing)
+        renderPlanesAgain(onLoading: isInitializing)
 
     }
 
@@ -4351,41 +4076,34 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         }
 
         request = CPRStraightenedGeneratorRequest()
+        request.interpolationMode = selectedInterpolationMode
         request.pixelsWide = width
         request.pixelsHigh = height
         request.bezierPath = _curvedPath?.bezierPath
         request.initialNormal = _curvedPath?.initialNormal ?? N3Vector()
 
         curvedVolumeData = CPRGenerator.synchronousRequestVolume(request, volumeData: cprView?.volumeData)
-        imageRep = curvedVolumeData?.unsignedInt16ImageRepForSlice(at: 0)
+        let firstPix = pixListStorage[Int(_curMovieIndex)].object?.firstObject as? DCMPix
+        let exportCT = firstPix?.modalityString == "CT" && firstPix?.calculatedUnit == nil // the ratios of a normalized CT have fractions
+        imageRep = curvedVolumeData?.unsignedInt16ImageRepForSlice(at: 0, exportCT: exportCT)
         let dataPtr = imageRep?.unsignedInt16Data().map { UnsafeMutableRawPointer($0).assumingMemoryBound(to: UInt8.self) }
 
-//	NSMutableArray *producedFiles = [NSMutableArray array];
-
-        if curvedVolumeData != nil {
+        if dataPtr != nil {
             dicomExport?.setModalityAsSource(true)
 
-            dicomExport?.setSourceFile((pixListStorage[0].object?.lastObject as? DCMPix)?.srcFile)
+            dicomExport?.setSourceFile((pixListStorage[Int(_curMovieIndex)].object?.lastObject as? DCMPix)?.srcFile)
             dicomExport?.setSeriesDescription(self.exportSeriesName)
 
             dicomExport?.setPixelData(dataPtr, samplesPerPixel: 1, bitsPerSample: 16, width: Int(bitPattern: width), height: Int(bitPattern: height))
 
-            dicomExport?.setOffset(cInt32(Double(imageRep?.offset ?? 0)))
+            dicomExport?.setOffset(mprInt32(Double(imageRep?.offset ?? 0)))
+            dicomExport?.setSlope(Float(imageRep?.slope ?? 1))
             dicomExport?.setSigned(false)
-
-//		if( [[[self viewer2D] modality] isEqualToString:@"PT"])
-//		{
-//			float slope = firstObject.appliedFactorPET2SUV * firstObject.slope;
-//			[exportDCM setSlope: slope];
-//		}
+            dicomExport?.valuesAreSUV = firstPix?.valuesAreSUV ?? false; dicomExport?.setUnit(of: [firstPix])
             cprView?.getWLWW(&windowLevel, &windowWidth)
-            dicomExport?.setDefaultWWWL(cInt(Double(windowWidth)), cInt(Double(windowLevel)))
+            dicomExport?.setDefaultWindow(width: windowWidth, level: windowLevel)
 
-//		if( aCamera->GetParallelProjection())
-//		{
             dicomExport?.setPixelSpacing(Float(imageRep?.pixelSpacingX ?? 0), Float(imageRep?.pixelSpacingY ?? 0))
-//			(the full depth spacing, orientation and position stay disabled)
-//		}
 
             f = dicomExport?.writeDCMFile(nil)
             if f == nil {
@@ -4394,7 +4112,6 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
                                             defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
             }
 
-//		free( dataPtr);
         }
 
         return fileDictionary(f)
@@ -4656,9 +4373,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
         self.delegateCurveViewDebugging().add(valueWithPointer(CPRMPRDCMView))
 
-        let pathEntry = self.prepareObject(forUndo: "curvedPath") as AnyObject?
-        self.pushUndoEntry(pathEntry)
-        pressInPlane?.pathEntry = pathEntry // A press in a plane that edits the path is undone by this entry.
+        if let pathEntry = self.keepPathForUndo() { pressInPlane?.pathEntry = pathEntry } // A press in a plane that edits the path is undone by this entry.
         if (_curvedPath?.nodes.count ?? 0) == 0 {
             if mprView1 !== (CPRMPRDCMView as AnyObject?) {
                 baseNormal = N3VectorMake(-1, 0, 0)
@@ -4690,7 +4405,20 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
     @objc(CPRViewDidEditCurvedPath:)
     public dynamic func cprViewDidEditCurvedPath(_ CPRMPRDCMView: Any!) {
-        debugAssert(self.delegateCurveViewDebugging().contains(valueWithPointer(CPRMPRDCMView)) == true)
+        // A client may publish changes to the controller's path without a
+        // source view. There is no replacement path to read from a nil sender.
+        if CPRMPRDCMView == nil {
+            // A restored path arrives without a final mouse-up. Keep an
+            // unfinished drawing or another view's active edit in progress.
+            if curvedPathCreationMode, (_curvedPath?.nodes.count ?? 0) >= 3,
+               delegateCurveViewDebugging().count == 0 {
+                curvedPathCreationMode = false
+            }
+            showChangedCurvedPath()
+            return
+        }
+        // Layout and spacing changes can finish without a mouse edit.
+        // Removing just this sender also preserves edits in the other views.
         self.delegateCurveViewDebugging().remove(valueWithPointer(CPRMPRDCMView))
 
         // Some edits send no update before this one: the curve pushed in or
@@ -4749,9 +4477,7 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
     @objc(CPRViewDidChangeGeneratedHeight:)
     public dynamic func cprViewDidChangeGeneratedHeight(_ CPRMPRDCMView: Any!) {
-        topTransverseView?.sectionWidth = cprView?.generatedHeight ?? 0
-        middleTransverseView?.sectionWidth = cprView?.generatedHeight ?? 0
-        bottomTransverseView?.sectionWidth = cprView?.generatedHeight ?? 0
+        for section in [topTransverseView, middleTransverseView, bottomTransverseView] { section?.sectionWidth = cprView?.generatedHeight ?? 0 }
     }
 
     @objc(CPRTransverseViewDidChangeRenderingScale:)
@@ -4763,6 +4489,22 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 
     @objc(CPRView:setCrossCenter:)
     public dynamic func cprView(_ CPRMPRDCMView: CPRMPRDCMView!, setCrossCenter crossCenter: N3Vector) {
+        // Moving the cross leaves the plane at its lowest detail.
+        defer { self.delayedFullLODRendering(CPRMPRDCMView) }
+        // The key plane already synchronizes both other cameras when it pans.
+        // Reprojecting the same point through those newly sampled images can
+        // move this plane by half a pixel at every node. A point selected
+        // off this plane (for example in the panorama) still needs depth.
+        if let sender = CPRMPRDCMView, sender.isKeyView,
+           sender === mprView1 || sender === mprView2 || sender === mprView3 {
+            let transform = N3AffineTransformConcat(sender.viewToPixTransform(), sender.pixToDicomTransform())
+            let local = N3VectorApplyTransform(crossCenter, N3AffineTransformInvert(transform))
+            if local.x.isFinite, local.y.isFinite, abs(local.z) < 1e-6 {
+                sender.setCrossCenter(NSPointFromN3Vector(local))
+                return
+            }
+        }
+
         var viewCrossCenter: N3Vector
 
         viewCrossCenter = N3VectorApplyTransform(crossCenter, N3AffineTransformInvert(N3AffineTransformConcat(mprView1?.viewToPixTransform() ?? N3AffineTransform(), mprView1?.pixToDicomTransform() ?? N3AffineTransform())))
@@ -4779,17 +4521,18 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
 //		// Orient the planes to the last point
 //		... (disabled, as before)
 //	}
-
-        self.delayedFullLODRendering(CPRMPRDCMView)
     }
 
     @IBAction @objc(runFlyAssistant:)
     public dynamic func runFlyAssistant(_ sender: Any!) {
-        if (_curvedPath?.nodes.count ?? 0) > 1 && (_curvedPath?.nodes.count ?? 0) <= 5 {
+        let count = _curvedPath?.nodes.count ?? 0
+        if count == 1 || (count > 1 && NSEvent.modifierFlags.contains(.option)) {
+            self.chooseMaskPath()
+        } else if count > 1 && count <= 5 {
             self.assistedCurvedPath(nil)
         } else {
             HorosAlertPanel.run(title: NSLocalizedString("Path Assistant error", comment: ""),
-                                message: NSLocalizedString("Path Assistant requires at least 2 points, and no more than 5 points. Use the Curved Path tool to define at least two points.", comment: ""),
+                                message: Self.pathAssistantHelp,
                                 defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
         }
 
@@ -4797,14 +4540,132 @@ public final class CPRController: Window3DController, @MainActor CPRViewDelegate
         self.didChangeValue(forKey: "onSliderEnabled")
     }
 
+    private static var pathAssistantHelp: String {
+        NSLocalizedString("Trace between 2–5 points, or mark one point inside a visible vessel mask to choose a branch. Option-click to reuse the first point.", comment: "Curved MPR")
+    }
+
+    /// Recheck the source at the time of selection as well as when the
+    /// worker finishes. A retained label volume can outlive an edit, a
+    /// change in series, the selected phase or the displayed reconstruction.
+    private func maskGrid(_ layer: MaskLayer, in volume: CPRVolumeData) -> CurvedMPRVesselTrace.MaskGrid? {
+        let phase = Int(_curMovieIndex)
+        guard volume === cprVolumeData, !_highResolutionMode, let viewer2D,
+              let store = ViewerMaskLayers.existing(for: viewer2D), !store.masksHidden,
+              let current = store.hostLayer(layer.id), current.key == layer.key, current.key.phase == phase,
+              !current.key.studyInstanceUID.isEmpty, !current.key.frameOfReferenceUID.isEmpty,
+              current.voxelRevision == layer.voxelRevision, current.paletteRevision == layer.paletteRevision,
+              current.isVisible, current.opacity > 0, current.viewerOpacity > 0,
+              let affine = current.grid?.affine, let placement = current.placement,
+              current.volume.columns == volume.pixelsWide, current.volume.rows == volume.pixelsHigh,
+              current.volume.slices == volume.pixelsDeep, let pixels = pixListStorage[phase].object,
+              let laid = store.navigationImages(layer: current)?.images, laid.count == pixels.count else { return nil }
+        let turned = laid.first !== (pixels.firstObject as? DCMPix) // this window may have turned the stack since the mask was laid
+        for (z, image) in laid.enumerated() {
+            guard image === (pixels[turned ? laid.count - 1 - z : z] as? DCMPix), image.pixelSpacingX == placement.columnSpacing,
+                  image.pixelSpacingY == placement.rowSpacing else { return nil }
+        }
+        return CurvedMPRVesselTrace.MaskGrid(dimensions: SIMD3(current.volume.columns, current.volume.rows, current.volume.slices),
+                                            origins: placement.origins, column: affine.columnStep, row: affine.rowStep,
+                                            transform: volume.volumeTransform, turned: turned)
+    }
+
+    private func maskPathRefused() {
+        guard let window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = NSLocalizedString("Path Assistant error", comment: "")
+        alert.informativeText = NSLocalizedString("No continuous branch could be verified. Check the mask, first point, phase and original resolution. The path was kept.", comment: "Curved MPR")
+        alert.beginSheetModal(for: window)
+    }
+
+    private func chooseMaskPath() {
+        guard !vesselTrace.isRunning, let window, window.attachedSheet == nil, let viewer2D,
+              let store = ViewerMaskLayers.existing(for: viewer2D), let volume = cprVolumeData,
+              let before = _curvedPath?.copy() as? CPRCurvedPath, let root = before.nodes.firstObject as? NSValue,
+              delegateCurveViewDebugging().count == 0 else { return maskPathRefused() }
+        var options = [(MaskLayer, MaskLabel, CurvedMPRVesselTrace.MaskGrid)]()
+        for layer in store.hostLayers {
+            guard let grid = maskGrid(layer, in: volume) else { continue }
+            let seed = grid.voxel(root.n3VectorValue())
+            let shape = SIMD3(layer.volume.columns, layer.volume.rows, layer.volume.slices)
+            guard (0..<3).allSatisfy({ seed[$0] > -0.5 && seed[$0] < Double(shape[$0]) - 0.5 }) else { continue }
+            let p = SIMD3<Int>(seed.rounded(.toNearestOrAwayFromZero))
+            let i = p.x + shape.x * (p.y + shape.y * p.z)
+            let value: Int = layer.volume.storage.data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                layer.volume.bytesPerLabel == 1 ? Int(bytes[i]) : Int(bytes.loadUnaligned(fromByteOffset: i * 2, as: UInt16.self))
+            }
+            guard let label = layer.labels.first(where: { $0.value == value && $0.isVisible && ($0.opacity ?? 1) > 0 }) else { continue }
+            options.append((layer, label, grid))
+        }
+        guard !options.isEmpty else { return maskPathRefused() }
+        let names = options.map { "\($0.0.name) · \($0.1.name)" }
+        guard let choice = CurvedMPRMaskChoice(title: NSLocalizedString("Segment", comment: ""), items: names).runModal() else { return }
+        let (layer, label, grid) = options[choice]
+        let stillCurrent = { @MainActor [weak self] in
+            guard let self else { return false }
+            return self.maskGrid(layer, in: volume) != nil && Self.sameNodes(self._curvedPath?.nodes, before.nodes)
+                && self.delegateCurveViewDebugging().count == 0
+        }
+        guard stillCurrent() else { return }
+        let mask = layer.volume
+        vesselTrace.startMask(labels: mask.storage.data, bytesPerLabel: mask.bytesPerLabel, value: label.value,
+                              dimensions: SIMD3(mask.columns, mask.rows, mask.slices), spacing: grid.spacing,
+                              start: grid.voxel(root.n3VectorValue()), window: window) { [weak self] result in
+            guard let self, let window = self.window, stillCurrent() else { return }
+            guard case .success(let branches) = result else { return self.maskPathRefused() }
+            let items = branches.map { branch in
+                let end = grid.patient(branch.nodes[branch.nodes.count - 1])
+                return String.localizedStringWithFormat("%.1f mm   ·   LPS (%.1f, %.1f, %.1f) mm", branch.lengthMM,
+                                                        Double(end.x), Double(end.y), Double(end.z))
+            }
+            let title = NSLocalizedString("Choose a branch by length and endpoint. Check the path on the source images.", comment: "Curved MPR")
+            CurvedMPRMaskChoice(title: title, items: items).beginSheet(for: window) { [weak self] index in
+                guard let self, let index, stillCurrent() else { return }
+                self.showMaskBranch(branches[index].nodes, grid: grid)
+            }
+        }
+    }
+
+    /// The branch chosen as the path of the window, one Cmd-Z away from the one before.
+    private func showMaskBranch(_ nodes: [SIMD3<Double>], grid: CurvedMPRVesselTrace.MaskGrid) {
+        let path = CPRCurvedPath()
+        path.holdsPathRebuild = true
+        for (i, node) in nodes.enumerated() { path.insertPatientNode(grid.patient(node), at: UInt(i)) }
+        path.holdsPathRebuild = false
+        guard Self.followsMask(path, nodes: nodes, grid: grid) else { return self.maskPathRefused() }
+        self.add(toUndoQueue: "curvedPath")
+        self.forgetCenterlineIfNodesChange(to: path)
+        self.curvedPath = path
+        self.showChangedCurvedPath()
+    }
+
+    /// Each graph edge spans a filled box of adjacent voxels. Its cubic
+    /// stays in that box if both control points and endpoints do.
+    private static func followsMask(_ path: CPRCurvedPath, nodes: [SIMD3<Double>], grid: CurvedMPRVesselTrace.MaskGrid) -> Bool {
+        guard nodes.count >= 3, let curve = path.bezierPath, curve.elementCount() == nodes.count else { return false }
+        for i in 1..<nodes.count {
+            var a = N3VectorZero, b = N3VectorZero, end = N3VectorZero
+            let kind = curve.element(at: i, control1: &a, control2: &b, endpoint: &end)
+            guard kind == Int(N3CurveToBezierPathElement.rawValue) || kind == Int(N3LineToBezierPathElement.rawValue) else { return false }
+            for point in (kind == Int(N3CurveToBezierPathElement.rawValue) ? [a, b, end] : [end]) {
+                let p = grid.voxel(point)
+                for axis in 0..<3 {
+                    let first = nodes[i - 1][axis], last = nodes[i][axis]
+                    guard p[axis] > min(first, last) - 0.5 && p[axis] < max(first, last) + 0.5 else { return false }
+                }
+            }
+        }
+        return true
+    }
+
     /// Vessel Analysis, the 2D viewer's 8th reconstruction, in a window that shows
     /// the path saved for the series or the window's: the Curved Path tool from two
-    /// new points, the path shown one Cmd-Z away, and the Path Assistant on the second.
+    /// new points, the path shown kept and one Cmd-Z away, and the Path Assistant on the second.
     @objc(beginVesselAnalysis)
     public dynamic func beginVesselAnalysis() {
         vesselAnalysis = VesselAnalysisTrigger()
         if (_curvedPath?.nodes.count ?? 0) > 0, self.delegateCurveViewDebugging().count == 0, let plane = mprView1 {
             self.cprViewWillEditCurvedPath(plane)
+            pathLibrary.beginPath()
             plane.curvedPath?.clearPath()
             self.cprViewDidUpdateCurvedPath(plane)
             self.cprViewDidEditCurvedPath(plane)
@@ -4894,24 +4755,7 @@ private func exceptionArg(_ error: Error) -> NSObject {
     return ((error as NSError).userInfo[HorosObjCExceptionKey] as? NSException) ?? (error as NSError)
 }
 
-/// A float converted to int as the arm64 code of the former C did (fcvtzs):
-/// toward zero, saturated, NaN to 0; a Swift conversion traps instead.
-private func cInt32(_ x: Double) -> Int32 {
-    if x.isNaN { return 0 }
-    if x >= 2147483647.0 { return Int32.max }
-    if x <= -2147483648.0 { return Int32.min }
-    return Int32(x)
-}
-
-/// The same for long / NSInteger.
-private func cInt(_ x: Double) -> Int {
-    if x.isNaN { return 0 }
-    if x >= 9223372036854775807.0 { return Int.max }
-    if x <= -9223372036854775808.0 { return Int.min }
-    return Int(x)
-}
-
-/// The same for NSUInteger (fcvtzu): negative and NaN to 0, saturated.
+/// A double converted to NSUInteger (fcvtzu): negative and NaN to 0, saturated.
 private func cUInt(_ x: Double) -> UInt {
     if x.isNaN || x <= 0 { return 0 }
     if x >= 18446744073709551615.0 { return UInt.max }

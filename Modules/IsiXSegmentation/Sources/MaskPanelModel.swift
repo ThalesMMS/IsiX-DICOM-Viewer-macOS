@@ -53,6 +53,27 @@ public enum MaskLabelBrowsing {
     }
 }
 
+/// What the Masks panel runs while the user goes on, listed in Activity.
+public enum MaskPanelWork: Sendable {
+    /// A segmentation series read onto the images of the viewer.
+    case load
+    /// A layer written as a segmentation series of its study.
+    case save
+
+    /// Whether the work is stopped when the viewer's window closes. A load has
+    /// no images left to lie on. A save took a copy of all it writes when it
+    /// started, and the layer is nowhere else once the viewer is closed: the
+    /// user asked to keep it, so it ends.
+    public var stopsWithViewer: Bool { self == .load }
+}
+
+/// A segmentation was read for images the viewer no longer shows: another
+/// series, phase or plane. Nobody asked to stop, so unlike a
+/// `CancellationError` it is told to the user.
+public struct MaskTargetChanged: Error, Equatable {
+    public init() {}
+}
+
 /// What the user set of the labels of segmentation series, each label's
 /// visibility and opacity, kept by series and segment number: a series
 /// loaded again shows its labels as they were left. Only what differs from

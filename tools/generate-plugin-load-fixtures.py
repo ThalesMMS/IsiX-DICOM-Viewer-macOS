@@ -7,10 +7,9 @@ QAHostLinked.horosplugin is built as the plugins of the former SDK were: its
 principal class is an Objective-C subclass of the host's PluginFilter, whose
 +filter and -prepareFilter: it inherits, it messages the host's PluginManager
 class, both found at run time with -undefined dynamic_lookup, and its load
-commands name the SDK frameworks by their install names in the application
-(Horos, HorosAPI, OsiriXAPI, OsiriX Headers, HorosDCM), built here as
-stand-ins; it loads only in the application. QAMissingSymbol.horosplugin
-looks up a constant that no application defines, and never loads. With
+commands name the SDK frameworks by their install names in the application.
+This generator builds stand-ins for each framework. QAMissingSymbol.horosplugin
+looks up a constant that no application defines and never loads. With
 HOROS_PLUGIN_MARKER_DIR set,
 a former plugin's -filterImage: leaves <Class>.executed there instead of
 showing an alert, and QAHostLinked's -initPlugin, which the host's -init calls
@@ -99,6 +98,7 @@ import tempfile
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('destination', type=Path)
+parser.add_argument('--deferred', action='store_true', help='Also build mandatory and optional function imports')
 args = parser.parse_args()
 args.destination.mkdir(parents=True, exist_ok=True)
 if any(args.destination.iterdir()):
@@ -178,7 +178,7 @@ sdk = args.destination / 'FormerSDK'
 sdk_source = args.destination / 'FormerSDK.c'
 sdk_source.write_text(''.join(f'double {v}VersionNumber = 100;\nconst unsigned char {v}VersionString[] = "1.0.0";\n'
                               for v in ('HorosAPI', 'OsiriXAPI', 'OsiriX_Headers', 'HorosDCM')))
-sdk_frameworks = ['Horos', 'HorosAPI', 'OsiriXAPI', 'OsiriX Headers', 'HorosDCM']
+sdk_frameworks = ['Horos', 'HorosAPI', 'OsiriXAPI', 'OsiriX Headers', 'HorosDCM', 'OsiriX']
 for framework in sdk_frameworks:
     binary = sdk / f'{framework}.framework/Versions/A/{framework}'
     binary.parent.mkdir(parents=True)
@@ -257,6 +257,54 @@ with tempfile.TemporaryDirectory() as scratch:
     'CFBundleVersion': '1.0', 'CFBundlePackageType': 'BNDL', 'NSPrincipalClass': 'QAMissingSymbol', 'pluginType': 'imageFilter',
     'MenuTitles': ['QAMissingSymbol']}))
 subprocess.run(['codesign', '--force', '--sign', '-', str(missing_symbol)], check=True, capture_output=True)
+
+if args.deferred:
+    # A function referenced only by the menu action can survive a lazy load.
+    # The optional variant must keep its fallback when the host lacks it.
+    for name, declaration, action in [
+        ('QADeferredRequired', 'extern int QAAbsentFunction(double);', 'return QAAbsentFunction(45);'),
+        ('QADeferredOptional', 'extern int QAAbsentFunction(double) __attribute__((weak_import));',
+         'if (QAAbsentFunction) return QAAbsentFunction(45); mark(@"executed"); return 0;'),
+        ('QADeferredProvider', 'int QAPluginValue(double value) { return (int)value; }', 'return 0;'),
+        ('QADeferredConsumer', 'extern int QAPluginValue(double);',
+         'if (QAPluginValue(45) == 45) mark(@"executed"); return 0;'),
+    ]:
+        bundle = args.destination / (name + '.horosplugin')
+        executable = bundle / 'Contents/MacOS' / name
+        executable.parent.mkdir(parents=True)
+        source = args.destination / (name + '.m')
+        source.write_text('''#import <Foundation/Foundation.h>
+DECLARATION
+@interface CLASS : NSObject
+@end
+@implementation CLASS
+static void mark(NSString *event) {
+    NSString *directory = NSProcessInfo.processInfo.environment[@"HOROS_PLUGIN_MARKER_DIR"];
+    if (directory) [event writeToFile:[directory stringByAppendingPathComponent:[@"CLASS." stringByAppendingString:event]]
+                            atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
++ (void)load { mark(@"loaded"); }
++ (id)filter { mark(@"created"); return [self new]; }
+- (long)prepareFilter:(id)viewer { return 0; }
+- (long)filterImage:(NSString *)menu { ACTION }
+@end
+'''.replace('CLASS', name).replace('DECLARATION', declaration).replace('ACTION', action))
+        with tempfile.TemporaryDirectory() as scratch:
+            subprocess.run(['xcrun', 'clang', '-bundle', '-fobjc-arc', '-framework', 'Foundation',
+                            '-mmacosx-version-min=15.0', '-arch', 'arm64', '-arch', 'x86_64',
+                            '-undefined', 'dynamic_lookup', '-Wl,-no_fixup_chains', str(source), '-o', str(executable)],
+                           check=True, env=dict(os.environ, TMPDIR=scratch + '/'))
+        if name == 'QADeferredRequired':
+            for arch in ('arm64', 'x86_64'):
+                imports = subprocess.check_output(['xcrun', 'llvm-objdump', '--macho', '--arch=' + arch,
+                                                   '--lazy-bind', str(executable)], text=True)
+                if not any('__la_symbol_ptr' in line and line.endswith('_QAAbsentFunction') for line in imports.splitlines()):
+                    raise SystemExit(f'Expected a deferred function import on {arch}')
+        (bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+            'CFBundleExecutable': name, 'CFBundleIdentifier': 'org.isix.qa.' + name, 'CFBundleName': name,
+            'CFBundleVersion': '1.0', 'CFBundlePackageType': 'BNDL', 'NSPrincipalClass': name,
+            'pluginType': 'Database', 'MenuTitles': [name]}))
+        subprocess.run(['codesign', '--force', '--sign', '-', str(bundle)], check=True, capture_output=True)
 
 # A former plugin that reads and writes the host's instance variables directly:
 # see the module's description. The blocks are the instance variables of the

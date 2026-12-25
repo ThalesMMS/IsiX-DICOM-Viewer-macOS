@@ -17,13 +17,10 @@ import Testing
     #expect(SharedDatabaseAnnouncement.port == 8780)
     let unset = SharedDatabaseAnnouncement(aeTitle: nil, dicomPort: nil, uid: nil)
     #expect(unset.txtRecord == ["AETitle": "OSIRIX", "port": "11112"])
-    let full = SharedDatabaseAnnouncement(aeTitle: "HOROS", dicomPort: "104", uid: "1.2.3",
-                                          directTransferVersion: "1", directTransferPort: "8781")
-    #expect(full.txtRecord == ["AETitle": "HOROS", "port": "104", "UID": "1.2.3",
-                               "HorosDirectTransferVersion": "1", "HorosDirectTransferPort": "8781"])
-    let empty = SharedDatabaseAnnouncement(aeTitle: "", dicomPort: "", uid: "",
-                                           directTransferVersion: "", directTransferPort: "")
-    #expect(empty.txtRecord == ["AETitle": "", "port": "", "UID": ""], "only the direct transfer leaves out empty values")
+    let full = SharedDatabaseAnnouncement(aeTitle: "HOROS", dicomPort: "104", uid: "1.2.3")
+    #expect(full.txtRecord == ["AETitle": "HOROS", "port": "104", "UID": "1.2.3"])
+    let empty = SharedDatabaseAnnouncement(aeTitle: "", dicomPort: "", uid: "")
+    #expect(empty.txtRecord == ["AETitle": "", "port": "", "UID": ""], "empty values are announced")
 }
 
 @Test func anAdvertisementGoesWhenItsListenerOrNameChanged() {

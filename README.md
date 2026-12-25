@@ -1,7 +1,7 @@
 # IsiX DICOM Viewer
 
-[![Download for Apple Silicon Macs](https://img.shields.io/badge/Download_for_Apple_Silicon_Macs-007AFF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/download/v6.1.8/IsiX-DICOM-Viewer-6.1.8-Apple-Silicon-Macs.zip)
-[![Download for Intel Macs](https://img.shields.io/badge/Download_for_Intel_Macs-555555?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/download/v6.1.8/IsiX-DICOM-Viewer-6.1.8-Intel-Macs.zip)
+[![Download for Apple Silicon Macs](https://img.shields.io/badge/Download_for_Apple_Silicon_Macs-007AFF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/download/v6.1.9/IsiX-DICOM-Viewer-6.1.9-Apple-Silicon-Macs.zip)
+[![Download for Intel Macs](https://img.shields.io/badge/Download_for_Intel_Macs-555555?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/download/v6.1.9/IsiX-DICOM-Viewer-6.1.9-Intel-Macs.zip)
 [![Get it from App Store](https://img.shields.io/badge/Get_it_from_App_Store-000000?style=for-the-badge&logo=apple&logoColor=white)](https://apps.apple.com/app/isix-dicom-viewer/id6792369880)
 
 <p align="center"><b>macOS</b></p>
@@ -31,10 +31,10 @@
 </p>
 <p align="center"><b>Apple Vision Pro</b></p>
 <p align="center">
-  <img src="screenshots/VisionPro.jpg" alt="IsiX DICOM Viewer on Apple Vision Pro: the studies and the details and series of a study" width="80%">
+  <img src="screenshots/VisionPro.jpg" alt="IsiX DICOM Viewer on Apple Vision Pro showing the study list beside the selected study’s details and series, with floating tabs below" width="80%">
 </p>
 
-**6.1.8 stable release:** [release notes](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/tag/v6.1.8) · [IsiXPluginKit SDK](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/download/v6.1.8/IsiXPluginKit-SDK-6.1.8.zip).
+**6.1.9 stable release:** [release notes](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/tag/v6.1.9) · [IsiXPluginKit SDK](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/download/v6.1.9/IsiXPluginKit-SDK-6.1.9.zip).
 This release supports IsiXPluginKit v1 and compatible Horos and OsiriX plugins built for the running architecture.
 
 Browse the [latest release](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS/releases/latest)
@@ -128,9 +128,9 @@ IsiX DICOM Viewer loads three plugin formats. `.isixplugin` bundles are built
 for its plugin API version 1, written in Swift against `IsiXPluginKit.framework`,
 the public plugin interface for new plugins. Plugins made for Horos or OsiriX
 (`.horosplugin`, `.osirixplugin`) load as they are, without being rebuilt or
-changed; the application still provides `Horos.framework` and its aliases
-`HorosAPI`, `OsiriXAPI`, `OsiriX Headers` and `HorosDCM`, which they link. A
-plugin built for another architecture, or renamed to another format's
+changed. The application provides `Horos.framework` and the aliases linked
+by these plugins (`HorosAPI`, `OsiriXAPI`, `OsiriX Headers`, `HorosDCM` and
+`OsiriX`). A plugin built for another architecture, or renamed to another format's
 extension, is listed in **Plugins > Plugins Manager** with the reason and not
 loaded. Plugins in the folders of a Horos installation are listed and left as
 they are.
@@ -139,7 +139,8 @@ Plugins are installed in `~/Library/Application Support/IsiX/Plugins`, or in
 `/Library/Application Support/IsiX/Plugins` for every user of the Mac. The
 plugin template, the SDK and its documentation are published at
 [github.com/ThalesMMS/IsiXPluginTemplate](https://github.com/ThalesMMS/IsiXPluginTemplate).
-The App Store version loads no plugins.
+The App Store version loads only the plugins bundled with the app. It does
+not offer installation from the catalog.
 
 ## If the application closes while it opens
 
@@ -149,9 +150,11 @@ Terminal with
 `open -a "IsiX DICOM Viewer" --args -ProtectedMode YES`.
 
 In protected mode no plugin is loaded and no image is displayed. The DICOM
-listener (with and without TLS), auto-routing, automatic cleaning, the Web
-Portal, the XML-RPC server, Bonjour sharing, automatic update checks and window
-restoration stay off. The database opens as usual, so the study that makes the
+listener (with and without TLS), the automatic import of incoming files,
+Auto-Query, auto-routing, automatic cleaning, the Web Portal, the XML-RPC
+server, Bonjour sharing, automatic update checks and window restoration stay
+off. Files that wait in the incoming folder stay there and are imported by the
+next normal start. The database opens as usual, so the study that makes the
 application close can be deleted. Saved preferences are not changed: quit and
 open the application again without the keys to leave protected mode.
 
@@ -241,6 +244,12 @@ windows have been removed.
   C-GET/C-MOVE completion tracking. Smart retrieval accounts for pending
   imports and instances a peer cannot send, while a forced retrieve can retry
   them. Network notices no longer block viewer interaction.
+- The DICOM listener answers queries and retrieves (C-FIND, C-MOVE, C-GET) of
+  this Mac and of the active DICOM nodes listed in **Settings > Locations**
+  only, until **Answer queries from** in **Settings > Listener** says the
+  local network or any address. Installations from before this choice keep
+  answering any address until it is changed. Studies sent to the listener are
+  received from any address.
 - A Network.framework listener for shared databases, with bounded workers,
   connection limits, cancellation, and validated requests. Fixes also cover
   Bonjour discovery, routing, send scheduling, and remote database clients.
@@ -383,8 +392,8 @@ reading, writing, anonymization, and transfer-syntax conversion. The obsolete
 DCMTK snapshot, Jasper sources, unused parser and codec implementations, and
 unused build targets have been removed.
 
-Current dependency work includes a pinned DCMTK 3.7.0+ development revision,
-OpenSSL 3.5.9, OpenJPEG 2.5.4, and updated NIfTI-1 I/O 2.1.0 and znzlib 3.0.0
+Current dependency work includes a pinned DCMTK 3.7.1+ development revision,
+OpenSSL 3.5.10, OpenJPEG 2.5.4, and updated NIfTI-1 I/O 2.1.0 and znzlib 3.0.0
 components. The public DICOM-Swift package provides DICOMweb
 multipart and transfer support through its DicomWebClient and DicomData products,
 segmentation layers through DicomSEG and JPEG XL frames through DicomJPEGXLCodec. ITK and VTK remain part of the imaging
@@ -419,7 +428,8 @@ jpeg-turbo, and webp, zstd and xz, which libtiff links) are declared in
 `Horos/Scripts/external-inputs.lock` with their version and SHA-256. On the
 first build, `Horos/Scripts/external-inputs.sh` downloads those official
 Homebrew bottles from `ghcr.io`, checks each digest, and stages them in the
-build directory. It never uses the libraries of the Homebrew installed on the
+build directory. For Intel it builds libpng 1.6.59 from the verified upstream
+source archive using SDK zlib. It never uses the libraries of the Homebrew installed on the
 Mac, and it stops the build if a file differs from the declaration. After that
 first download the build works offline.
 
@@ -435,7 +445,7 @@ cached archive if a file was changed or removed. No source patch is applied.
 Swift packages are resolved by Xcode from `Package.resolved` (see below), and
 system libraries and frameworks come from the macOS SDK.
 
-OpenJPEG 2.5.4 is acquired from its official upstream commit archive, declared
+OpenJPEG is built from upstream revision `8314119b` after 2.5.4. The archive is declared
 with its commit, SHA-256, layout and license in
 `Horos/Scripts/external-sources.json`. It is extracted into the OpenJPEG target's
 temporary `Source/source` directory; the original source is verified on reuse
@@ -479,11 +489,11 @@ are those of the upstream release. The consumed source record, license and
 NOTICE accompany the app in `Contents/Resources/CompiledSources/ITK`.
 
 DCMTK is compiled from the archive of its pinned development commit
-`414cbd77b01d6f0138ea58a7eca34b2c19157c78` (version 3.7.0+), with no source
+`b36d245e372846f1540d6303914d1d7cad3c0b2a` (version 3.7.1+), with no source
 patch; the JPEG-LS symbol localization happens on the installed libraries. The
 consumed source record, the DCMTK copyright and the CharLS and IJG notices
-accompany the app in `Contents/Resources/CompiledSources/DCMTK`. OpenSSL 3.5.9 is
-compiled from the official signed release asset `openssl-3.5.9.tar.gz`, whose
+accompany the app in `Contents/Resources/CompiledSources/DCMTK`. OpenSSL 3.5.10 is
+compiled from the official signed release asset `openssl-3.5.10.tar.gz`, whose
 release commit the declaration records; its source record and license accompany
 the app in `Contents/Resources/CompiledSources/OpenSSL`. A new OpenSSL pin also
 reconfigures DCMTK, which links it.
@@ -565,7 +575,7 @@ xcodebuild -project Horos.xcodeproj -scheme Horos \
 
 `Horos.xcodeproj` requires the public
 [DICOM-Swift package](https://github.com/ThalesMMS/DICOM-Swift) at exact version
-`4.2.0` (revision `e1eeac89d56b4f61183ff94ca7ac4a35d21bd96e`). The app
+`5.0.0` (revision `a087f006f1c63f8a2444cb2627d3c16f521721d2`). The app
 links `DicomWebClient`, `DicomWebOIDC`, `DicomSEG` and their `DicomData` dependency; the app and its
 Decompress service link `DicomJPEGXLCodec`, which compiles the vendored JPEG XL core. The other codecs, server,
 UI and ZIP products are not linked. Resolver downloads of optional dependencies

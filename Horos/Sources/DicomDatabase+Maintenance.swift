@@ -62,7 +62,8 @@ public extension DicomDatabase {
         return DatabaseModelUpgrade(database: self).run(fromModelVersion: databaseModelVersion)
     }
 
-    // The database preferences run this over every database, through this selector.
+    // Over one database, whatever its identifiers were made of; what follows the preferences
+    // is DatabaseStartupRepairs.followPatientUIDFields().
     @objc(recomputePatientUIDsInContext:)
     dynamic class func recomputePatientUIDs(in context: NSManagedObjectContext!) {
         DatabaseStartupRepairs.recomputePatientUIDs(in: context)

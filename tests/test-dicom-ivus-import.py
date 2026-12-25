@@ -36,14 +36,14 @@ thumb_end = series.find('func modalities()', thumb_start) if thumb_start >= 0 el
 if thumb_end < 0 and thumb_start >= 0:
     thumb_end = thumb_start + 12000
 thumb = series[thumb_start:thumb_end] if thumb_start >= 0 else ''
-if 'IVUSImportTriage.assessPath' not in thumb:
+if 'IVUSTriageCache.assessment(ofPath:' not in thumb:
     failures.append('DicomSeries thumbnail still opens DCMPix before asking the IVUS gate')
-elif 'dcmPix?.checkLoad()' in thumb and thumb.find('IVUSImportTriage.assessPath') > thumb.find('dcmPix?.checkLoad()'):
+elif 'dcmPix?.checkLoad()' in thumb and thumb.find('IVUSTriageCache.assessment(ofPath:') > thumb.find('dcmPix?.checkLoad()'):
     failures.append('DicomSeries thumbnail still calls CheckLoad before the IVUS gate')
 
 pix = sources.class_text('DCMPix')
 load = pix[pix.find('final func loadDICOM() -> Bool {'):pix.find('final func loadDICOM() -> Bool {') + 2200]
-if 'IVUSImportTriage.assessPath' not in load:
+if 'IVUSTriageCache.assessment(ofPath:' not in load:
     failures.append('loadDICOMWithDCMTK still decodes an unloadable IVUS before the isolated gate')
 # The thumbnail is in DCMPix+Display.swift once it left DCMPix.m.
 display = root / 'Horos/Sources/DCMPix+Display.swift'
@@ -80,6 +80,7 @@ if not generator.is_file():
 
 main = r'''
 import Foundation
+import Synchronization
 
 let root = URL(fileURLWithPath: CommandLine.arguments[1])
 func path(_ name: String) -> String { root.appendingPathComponent(name).path }
@@ -127,6 +128,30 @@ check((zero.recordedError ?? "").contains("row") || (zero.recordedError ?? "").c
 check(!(zero.recordedError ?? "").localizedCaseInsensitiveContains("volcano"),
       "zero-row error named the manufacturer")
 
+// Replace US counts in a copy with UL values. Multiplying two maximum UL
+// dimensions would overflow Int even with one byte per pixel.
+let invalidCounts: [(String, [UInt8], UInt32, String)] = [
+    ("oversized-dimensions", [0x10, 0x11], .max, "size"),
+    ("oversized-samples", [0x02], .max, "SamplesPerPixel"),
+    ("zero-samples", [0x02], 0, "SamplesPerPixel"),
+]
+for (name, elements, value, reason) in invalidCounts {
+    var bytes = try Data(contentsOf: root.appendingPathComponent("compatible.dcm"))
+    for element in elements {
+        let tag = Data([0x28, 0, element, 0])
+        let original = tag + Data("US".utf8) + Data([2, 0, element == 2 ? 1 : 32, 0])
+        guard let range = bytes.range(of: original) else { fatalError("missing source tag for \(name)") }
+        let encoded = withUnsafeBytes(of: value.littleEndian) { Data($0) }
+        bytes.replaceSubrange(range, with: tag + Data("UL".utf8) + Data([4, 0]) + encoded)
+    }
+    let url = root.appendingPathComponent(name + ".dcm")
+    try bytes.write(to: url)
+    let result = IVUSImportTriage.assessPath(url.path)
+    check(result.appliesToFile && !result.thumbnailCompatible && !result.mayMergeIntoIncoming,
+          "\(name) was not refused by the IVUS gate")
+    check(result.recordedError?.contains(reason) == true, "unexpected reason for \(name)")
+}
+
 let empty = IVUSImportTriage.assessPath(path("empty-pixels.dcm"))
 check(empty.detectedDICOM && empty.appliesToFile, "empty-pixel IVUS was not read")
 check(!empty.mayMergeIntoIncoming, "an IVUS without Pixel Data was merged into incoming")
@@ -161,9 +186,62 @@ check(!IVUSImportTriage.detectDICOM(atPath: path("not-dicom.bin")), "a text file
 let noise = IVUSImportTriage.assessPath(path("not-dicom.bin"))
 check(!noise.detectedDICOM && !noise.appliesToFile && !noise.mayMergeIntoIncoming,
       "noise was allowed into incoming")
+let shortFile = DICOMTriageFile(path: path("not-dicom.bin"))
+check(shortFile.parsed == nil && !shortFile.readFailed, "ordinary short input was treated as an I/O failure")
+check(DICOMTriageFile(path: path("missing.dcm")).readFailed, "an open failure was treated as a format error")
+
+// The same file is checked for deflate before the thumbnail gate sees it.
+// Remove its backing bytes between the two reads, without a timing race.
+let changing = path("truncated-in-place.dcm")
+try FileManager.default.copyItem(atPath: path("compatible.dcm"), toPath: changing)
+let writer = try FileHandle(forWritingTo: URL(fileURLWithPath: changing))
+try writer.truncate(atOffset: 16 * 1024 * 1024)
+let shared = DICOMTriageFile(path: changing)
+let nextWindow = DICOMTriageFile(path: changing)
+check(shared.transferSyntax == compatible.transferSyntaxUID && shared.transferSyntax != nil,
+      "the transfer syntax was unavailable before truncation")
+check(nextWindow.transferSyntax == shared.transferSyntax, "the second reader missed the transfer syntax")
+try writer.truncate(atOffset: 0)
+try writer.close()
+let unavailable = try? nextWindow.reader?.bytes(at: 8192, count: 8)
+check(unavailable == nil && nextWindow.readFailed, "short read passed beyond the truncated file")
+check(!IVUSImportTriage.assess(shared).thumbnailCompatible && shared.readFailed,
+      "the first window hid a truncation and the file kept its thumbnail")
+check(!IVUSImportTriage.detectDICOM(atPath: changing), "a missing preamble was accepted")
+check(!IVUSImportTriage.assessPath(changing).mayMergeIntoIncoming, "an empty file passed on retry")
+
+// The frames of a file being loaded ask the gate one by one, and several at
+// once: the header is read once for all of them, and again for another file
+// under the same path.
+let frames = path("frames.dcm")
+try FileManager.default.copyItem(atPath: path("compatible.dcm"), toPath: frames)
+let reads = Atomic<Int>(0)
+func gate(_ path: String) -> IVUSImportAssessment {
+    IVUSTriageCache.assessment(ofPath: path) { path in
+        reads.wrappingAdd(1, ordering: .relaxed)
+        return DICOMTriageFile(path: path)
+    }
+}
+let differing = Atomic<Int>(0)
+DispatchQueue.concurrentPerform(iterations: 200) { _ in
+    if gate(frames).sopClassUID != compatible.sopClassUID { differing.wrappingAdd(1, ordering: .relaxed) }
+}
+check(reads.load(ordering: .relaxed) == 1 && differing.load(ordering: .relaxed) == 0,
+      "200 frames of one file read its header \(reads.load(ordering: .relaxed)) times")
+let replacement = path("replacement.dcm")
+try FileManager.default.copyItem(atPath: path("zero-rows.dcm"), toPath: replacement)
+check(rename(replacement, frames) == 0, "the file was not replaced")
+check(!gate(frames).thumbnailCompatible && !gate(frames).thumbnailCompatible,
+      "the file that replaced another passed on the assessment of the first")
+check(gate(frames).recordedError == zero.recordedError, "the refusal lost its reason")
+check(reads.load(ordering: .relaxed) == 2, "the replaced file was read \(reads.load(ordering: .relaxed) - 1) times")
+let absent = path("absent.dcm")
+check(!gate(absent).detectedDICOM, "a file that is not there was assessed as DICOM")
+try FileManager.default.copyItem(atPath: path("compatible.dcm"), toPath: absent)
+check(gate(absent).thumbnailCompatible, "a file that arrived later kept the refusal of its absence")
 
 if failures > 0 { exit(1) }
-print("PASS isolated IVUS detection, region read, thumbnail gate and incoming merge")
+print("PASS isolated IVUS detection, region read, thumbnail gate, one read per file loaded and incoming merge")
 '''
 
 with tempfile.TemporaryDirectory(prefix='horos-ivus-') as folder:
@@ -177,7 +255,8 @@ with tempfile.TemporaryDirectory(prefix='horos-ivus-') as folder:
             (work / 'main.swift').write_text(main)
             compile_cmd = subprocess.run(
                 ['xcrun', 'swiftc', *isix_modules.module_flags('IsiXDICOMFile', work / 'modules'),
-                 str(root / 'Horos/Sources/DICOMTriageMetadata.swift'), str(source), str(work / 'main.swift'), '-o', str(work / 'test')],
+                 str(root / 'Horos/Sources/DICOMTriageMetadata.swift'), str(source),
+                 str(root / 'Horos/Sources/IVUSTriageCache.swift'), str(root / 'Horos/Sources/FileRevision.swift'), str(work / 'main.swift'), '-o', str(work / 'test')],
                 capture_output=True, text=True)
             if compile_cmd.returncode:
                 failures.append('IVUSImportTriage.swift does not compile:\n%s'

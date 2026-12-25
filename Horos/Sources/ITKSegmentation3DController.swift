@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXSegmentation
 
 /// Segmentation WindowController: the region growing window of a 2D viewer
 /// (ITKSegmentation.xib). A click in the viewer is the seed; the window's
@@ -61,9 +62,15 @@ public final class ITKSegmentation3DController: NSWindowController, NSWindowDele
     /// and the results viewer is forgotten when it closes.
     unowned(unsafe) var viewerController: ViewerController?
     unowned(unsafe) var resultsViewer: ViewerController?
+    /// The time points of the results viewer that hold a result: the others
+    /// are still the images copied.
+    var resultMovies: Set<Int> = []
 
     /// The seed, in pixels of the current image; none at 0 on either axis.
     var seed = NSPoint.zero
+    /// The image the seed was clicked on, which `seed` and -startingPoint,
+    /// read by plug-ins, do not say.
+    var clickedImage: RegionGrowingClickedImage<DCMPix>?
 
     /// The process's dependencies, made with the controller: the region
     /// growing reads its preferences from their store.
@@ -99,6 +106,8 @@ public final class ITKSegmentation3DController: NSWindowController, NSWindowDele
     // longer has. The controller releases them when it goes.
     var algorithms: NSArray?, parameters: NSArray?, defaultsParameters: NSArray?, urlHelp: NSArray?
     var horos_params_sdk: AnyObject?
+
+    var currentPreview: RegionGrowingPreview<ROI>?
 
     @objc(setNewName:)
     func setNewName(_ field: NSTextField?) {
@@ -164,7 +173,7 @@ public final class ITKSegmentation3DController: NSWindowController, NSWindowDele
     @objc public func windowWillClose(_ notification: Notification) {
         window?.acceptsMouseMovedEvents = false
 
-        viewerController?.roiDelete(withName: Self.previewName)
+        discardPreview()
 
         NSLog("windowWillClose")
 
@@ -205,6 +214,10 @@ public final class ITKSegmentation3DController: NSWindowController, NSWindowDele
     @objc(drawStartingPoint:)
     func drawStartingPoint(_ note: Notification!) {
         guard let imageView = viewerController?.imageView(), (note.object as AnyObject?) === imageView else { return }
+        // Only where the region would grow from: in the whole volume, the image clicked.
+        if let clickedImage, clickedImage.point == seed {
+            guard isStillThere(clickedImage), !growsWholeVolume || clickedImage.slice == imageView.curImage else { return }
+        }
         SegmentationSeedPoint.drawCross(at: seed, userInfo: note.userInfo, backingScaleFactor: window?.backingScaleFactor ?? 1)
     }
 
@@ -213,6 +226,8 @@ public final class ITKSegmentation3DController: NSWindowController, NSWindowDele
     @objc(mouseViewerDown:)
     func mouseViewerDown(_ note: NSNotification) {
         guard let viewer = viewerController, (note.object as AnyObject?) === viewer else { return }
+        // Sorted since this window opened: the region goes on to the slices beside this one in the patient.
+        viewer.putSlicesInSpatialOrder()
 
         let xpx = SegmentationSeedPoint.intValue(note.userInfo?["X"])
         let ypx = SegmentationSeedPoint.intValue(note.userInfo?["Y"])
@@ -222,6 +237,9 @@ public final class ITKSegmentation3DController: NSWindowController, NSWindowDele
         startingPointWorldPosition?.stringValue = texts.world
         startingPointValue?.stringValue = texts.value
         seed = NSPoint(x: CGFloat(xpx), y: CGFloat(ypx))
+        let movie = Int(viewer.curMovieIndex())
+        clickedImage = RegionGrowingClickedImage(point: seed, slice: Int(viewer.imageView()?.curImage ?? 0), movie: movie,
+                                                 of: viewer.pixList(movie) as? [DCMPix] ?? [])
 
         preview(viewer)
 

@@ -77,7 +77,10 @@ static_assert(std::is_same<decltype(IsiXJPEGXLFunctions::release), decltype(IsiX
         // JPEG decoders: the colour model follows the Photometric
         // Interpretation, as in the Decompress helper.
         DJDecoderRegistration::registerCodecs(EDC_photometricInterpretation, EUC_never);
-        DJLSDecoderRegistration::registerCodecs();
+        // JPEG-LS as JPEG: an image keeps its SOP Instance UID, whichever way
+        // it is coded. The database, the PACS and the references of other
+        // objects name it by that UID.
+        DJLSDecoderRegistration::registerCodecs(EJLSUC_never);
 
         DJEncoderRegistration::registerCodecs(
             ECC_lossyRGB,
@@ -103,7 +106,9 @@ static_assert(std::is_same<decltype(IsiXJPEGXLFunctions::release), decltype(IsiX
             OFFalse,
             OFFalse,
             OFTrue);
-        DJLSEncoderRegistration::registerCodecs();
+        // The last argument: DCMTK's default gives a new UID to what it codes
+        // with loss. The others are DCMTK's defaults.
+        DJLSEncoderRegistration::registerCodecs(0, 0, 0, 0, OFTrue, 0, OFTrue, EJLSUC_never);
 
         DcmRLEEncoderRegistration::registerCodecs();
         DcmRLEDecoderRegistration::registerCodecs();

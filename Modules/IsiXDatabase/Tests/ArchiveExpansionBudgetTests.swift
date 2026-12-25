@@ -108,6 +108,17 @@ private func share(kilobytes: Int64 = 1024, files: Int = 100, nesting: Int = 2) 
         #expect(enough.account.used.bytes == 300 * 1024 && enough.account.used.files == 1)
     }
 
+    @Test func aNameThatReadsAsAPatternIsListedAndNotTheNeighbourItMatches() throws {
+        let scratch = try BudgetScratch()
+        try scratch.file("one.dcm", kilobytes: 1)
+        try scratch.file("two.dcm", kilobytes: 2)
+        try scratch.zip("exame1.zip", ["one.dcm"])
+        try scratch.zip("exame.zip", ["one.dcm", "two.dcm"])
+        try FileManager.default.moveItem(atPath: scratch.path("exame.zip"), toPath: scratch.path("exame[1].zip"))
+        #expect(ArchiveListing.read(scratch.path("exame[1].zip")) == ArchiveListing(files: 2, bytes: 3 * 1024))
+        #expect(ArchiveListing.read(scratch.path("exame1.zip")) == ArchiveListing(files: 1, bytes: 1024))
+    }
+
     @Test func anArchiveOfMoreFilesThanTheBudgetIsRefused() throws {
         let scratch = try BudgetScratch()
         for index in 0 ..< 6 { try scratch.file("image\(index).dcm", kilobytes: 1) }

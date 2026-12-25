@@ -19,7 +19,7 @@
 //   client unused testFiles FILE...      REFUSED<tab>FILE on the output for each refused
 //   client DICOMDIR testDICOMDIR
 //   client REPORT pdfFromURL             REPORT.pdf
-//   client DEST isolation GOOD CRASHING GOOD2
+//   client DEST isolation GOOD CRASHING GOOD2 NEXT TRUNCATED
 //
 // The conversions start from the factory preferences of the helper
 // (IsiXPreferences, not the viewer's), with the plist laid over them; the
@@ -111,17 +111,18 @@ case "pdfFromURL":
     }
 
 case "isolation":
-    guard files.count == 3 else { exit(2) }
-    let (good, crashing, other) = (files[0], files[1], files[2])
-    // 1. A list with the file that ends the service: the file before it is
-    //    converted, the list stops there and reports it.
+    guard files.count == 5 else { exit(2) }
+    let (good, crashing, other, next) = (files[0], files[1], files[2], files[3])
+    // 1. An interrupted request leaves the other files in the list eligible.
     let first = convert([good, crashing, other], .compress)
     print("list succeeded=\(first.succeeded) crashed=\(first.crashed)")
-    // 2. The validation before importing refuses that file alone.
-    let refused = ImportValidation.refusedFiles([other, crashing], tester: service, shouldStop: nil, whileWaiting: nil)
+    guard first.interruptedFiles == [crashing] else { exit(1) }
+    // 2. The first-frame reader has its own input path. A truncated Part 10
+    //    object exercises rejection without relying on a specific file API.
+    let refused = ImportValidation.refusedFiles([next, files[4]], tester: service, shouldStop: nil, whileWaiting: nil)
     print("refused=\(refused.map { ($0 as NSString).lastPathComponent }.joined(separator: ","))")
     // 3. The next call starts the service again and converts.
-    let second = convert([other], .compress)
+    let second = convert([next], .compress)
     print("after succeeded=\(second.succeeded) crashed=\(second.crashed)")
     exit(0)
 

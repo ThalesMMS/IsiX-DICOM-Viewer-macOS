@@ -16,6 +16,8 @@ The rules themselves are tested with their modules (`SameNamePluginsTests`,
   check's comparison answers, over a table of versions, and compares nothing
   that one calls invalid;
 - the loader sets bundles aside by those rules before it loads any;
+- the plugins list and the confirmation of an installation read the version
+  where the loader and the copy read it;
 - the plugin manager has the command, wired to the import, in the build that
   loads plugins only;
 - the three buttons of that row fit beside the Uninstall button in every
@@ -72,6 +74,15 @@ if 'PluginManagerCAPIRecordLoad((entry as NSString).resolvingAlias(), NSLocalize
 listing = manager[manager.index('@objc public class func pluginsList()'):]
 if '.resolvingAlias() as String' not in listing[:listing.index('pluginDescription.setObject(pluginPath, forKey: "path"')]:
     failures.append('the plugins list no longer keeps a row by its path with the alias resolved, which the record above relies on')
+
+# --- the version shown is the one compared ------------------------------------------
+requests = (root / 'Horos/Sources/ExternalRequestHandler.swift').read_text(encoding='utf-8')
+confirmation = requests[requests.index('func installPlugins(_ paths: [Any])'):]
+confirmation = confirmation[:confirmation.index('let areYouSure')]
+rows = listing[:listing.index('forKey: "version"')]
+for place, text in (('the confirmation of an installation', confirmation), ('the plugins list', rows)):
+    if 'PluginBundleVersion.declared(byBundleAt:' not in text or 'CFBundleVersion' in text or 'CFBundleShortVersionString' in text:
+        failures.append(f'{place} does not read the version of a plugin where the loader reads it')
 
 # --- the command ------------------------------------------------------------------
 store, direct = controller.split('#else', 1)

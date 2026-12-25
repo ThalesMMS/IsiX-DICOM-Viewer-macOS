@@ -88,6 +88,8 @@ public enum ReconstructionPreferences {
     public static let mpr2DViewsPosition = PreferenceKey<Int>("MPR2DViewsPosition", registered: "0")
     /// Whether the MPR and the CPR show the value under the mouse.
     public static let mprDisplaysMousePosition = PreferenceKey<Bool>("MPRDisplayMousePosition")
+    /// Set once the MPR toolbar was given its 4D Player item.
+    public static let mprToolbarMovieInserted = PreferenceKey<Bool>("MPRToolbarMovieInserted")
     public static let opensViewer = PreferenceKey<Bool>("OPENVIEWER", registered: "1")
     /// Whether the endoscopy's wheel moves along the path assistant's path.
     public static let pathAssistantUsesScrollWheel = PreferenceKey<Bool>("PATH_ASSISTANT_USES_SCROLLWHEEL")
@@ -111,7 +113,7 @@ public enum ReconstructionPreferences {
         exportIncludesAllViews, lastMPRExportMode, logarithmicThickSlabSlider, mprAxis1Alpha, mprAxis1Blue,
         mprAxis1Green, mprAxis1Red, mprAxis2Alpha, mprAxis2Blue, mprAxis2Green, mprAxis2Red, mprAxis3Alpha,
         mprAxis3Blue, mprAxis3Green, mprAxis3Red, mprCubicDisplay, mpr2DViewsPosition, mprDisplaysMousePosition,
-        opensViewer, pathAssistantUsesScrollWheel, petCTExportsThreeModalities,
+        mprToolbarMovieInserted, opensViewer, pathAssistantUsesScrollWheel, petCTExportsThreeModalities,
         rememberMPRPlaneAngles, savedCPRType, stackThicknessOrthogonalMPR, stenosisPlaqueFibroFattyLimit,
         stenosisPlaqueFibrousLimit, stenosisPlaqueLipidLimit, syncsZoomLevelMPR, undoQueueSize,
         doesNotUseUndoQueueForROIs,

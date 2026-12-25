@@ -45,7 +45,7 @@ import IsiXROI
         }
         guard (roi.points?.count ?? 0) >= 2 else { return nil }
         return ROILengthRatio.Length(value: Double(roi.mesureLength(nil)),
-                                     unit: roi.pixelSpacingX != 0 && roi.pixelSpacingY != 0 ? .centimetre : .pixel)
+                                     unit: roi.hasPhysicalScale ? .centimetre : .pixel)
     }
 
     /// A length as the label of its Length writes it.
@@ -329,6 +329,7 @@ public final class ROIRatioLabels: NSObject {
         center.addObserver(self, selector: #selector(roiWillBeRemoved(_:)), name: .OsirixRemoveROI, object: nil)
         center.addObserver(self, selector: #selector(lengthPresentationChanged(_:)),
                            name: Notification.Name(LengthPresentation.changedNotification), object: nil)
+        center.addObserver(self, selector: #selector(viewerWasMeasuredAgain(_:)), name: .OsirixRecomputeROI, object: nil)
     }
 
     /// When the selected Length `roi` was selected: smaller is earlier. nil
@@ -417,6 +418,15 @@ public final class ROIRatioLabels: NSObject {
                 orphan.viewer.horos_imageView?.needsDisplay = true
             }
         }
+    }
+
+    /// A calibration gives the Lengths of one viewer another scale, and
+    /// announces the viewer, not each Length: its labels are written again.
+    @objc private func viewerWasMeasuredAgain(_ note: Notification) {
+        guard !updating, let viewer = note.object as? ViewerController, viewers.contains(where: { $0 === viewer }) else { return }
+        updating = true
+        defer { updating = false }
+        ViewerLengthRatio.refresh(in: viewer)
     }
 
     /// The labels repeat the lengths as their Lengths write them: with

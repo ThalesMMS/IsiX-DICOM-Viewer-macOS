@@ -211,8 +211,9 @@ public enum SecondaryCaptureExport {
         public var isSigned: Bool
         public var offset: Int32
         public var slope: Float
-        public var windowWidth: Int
-        public var windowLevel: Int
+        /// The window, -1 wide for none.
+        public var windowWidth: Float
+        public var windowLevel: Float
         public var spacingX: Float
         public var spacingY: Float
         public var sliceThickness: Float
@@ -221,11 +222,31 @@ public enum SecondaryCaptureExport {
         public var slicePosition: Float?
         /// How the pixels were moved from the source's.
         public var transform: PixelTransform
+        /// The values are standardized uptake values by body weight, computed
+        /// from those of the source.
+        public var valuesAreSUV: Bool
+        /// The unit of the values, as the image shown has it (its rescale
+        /// type), empty when they have none; nil when the caller does not say.
+        public var valueUnit: String?
+        /// The values are computed from those of the source and are not in its
+        /// unit: a ratio, a normalized series, a map of a plugin.
+        public var valuesAreCalculated: Bool
+        /// The ultrasound image these pixels are a picture of, when the
+        /// caller knows it and gives their position, orientation and spacing.
+        public var shownUltrasound: UltrasoundPlane?
+        /// The place in the patient is the caller's own, and no value the
+        /// viewer gives an image whose file has none (`placed(_:by:)`).
+        public var isPlaceGiven: Bool
+        /// The source gives the patient and the study alone: the pixels are
+        /// not made from its own, and its polarity is not theirs.
+        public var isUnrelatedToSource: Bool
 
         public init(width: Int, height: Int, samplesPerPixel: Int, bitsPerSample: Int, isSigned: Bool, offset: Int32,
-                    slope: Float, windowWidth: Int, windowLevel: Int, spacingX: Float, spacingY: Float,
+                    slope: Float, windowWidth: Float, windowLevel: Float, spacingX: Float, spacingY: Float,
                     sliceThickness: Float, orientation: [Float], position: [Float]?, slicePosition: Float?,
-                    transform: PixelTransform = .identity) {
+                    transform: PixelTransform = .identity, valuesAreSUV: Bool = false, valueUnit: String? = nil,
+                    valuesAreCalculated: Bool = false, shownUltrasound: UltrasoundPlane? = nil, isPlaceGiven: Bool = false,
+                    isUnrelatedToSource: Bool = false) {
             self.width = width
             self.height = height
             self.samplesPerPixel = samplesPerPixel
@@ -242,6 +263,12 @@ public enum SecondaryCaptureExport {
             self.position = position
             self.slicePosition = slicePosition
             self.transform = transform
+            self.valuesAreSUV = valuesAreSUV
+            self.valueUnit = valueUnit
+            self.valuesAreCalculated = valuesAreCalculated
+            self.shownUltrasound = shownUltrasound
+            self.isPlaceGiven = isPlaceGiven
+            self.isUnrelatedToSource = isUnrelatedToSource
         }
     }
 
@@ -256,6 +283,7 @@ public enum SecondaryCaptureExport {
         /// Type (0010,2210) its letters are of.
         public var patientOrientation: String?
         public var anatomicalOrientationType: String?
+        public var anatomicalOrientation: AnatomicalOrientation?
         /// Whether the source places its image in the patient by a position,
         /// and by an orientation (`placement(has:)`); nil when there is no
         /// DICOM source, whose header the export writes itself.
@@ -269,11 +297,25 @@ public enum SecondaryCaptureExport {
         public var keptValues: [UInt32: String]
         /// Image Type (0008,0008), every value.
         public var imageType: String?
+        /// SOP Class UID (0008,0016).
+        public var sopClassUID: String?
+        /// The values the source has of `frameAttributes(of:)` in the
+        /// functional groups of the frame, by the tag they are written with.
+        public var frameValues: [UInt32: String]
+        /// Whether the source has a Dose Grid Scaling (3004,000E): its values
+        /// are a dose.
+        public var isDoseGrid: Bool
+        /// The scale of each of its ultrasound regions (`ultrasoundScale(_:)`).
+        public var ultrasoundRegions: [UltrasoundRegion] = []
+        /// The unit of its values once rescaled (`PixelValueUnit.settled`),
+        /// empty when they have none; nil when nothing was read.
+        public var valueUnit: String?
 
         public init(modality: String? = nil, photometricInterpretation: String? = nil, rows: Int? = nil, columns: Int? = nil,
                     patientOrientation: String? = nil, anatomicalOrientationType: String? = nil,
                     hasImagePosition: Bool? = nil, hasImageOrientation: Bool? = nil, imageOrientation: [Float]? = nil,
-                    keptValues: [UInt32: String] = [:], imageType: String? = nil) {
+                    keptValues: [UInt32: String] = [:], imageType: String? = nil, sopClassUID: String? = nil,
+                    frameValues: [UInt32: String] = [:], isDoseGrid: Bool = false) {
             self.modality = modality
             self.photometricInterpretation = photometricInterpretation
             self.rows = rows
@@ -285,6 +327,9 @@ public enum SecondaryCaptureExport {
             self.imageOrientation = imageOrientation
             self.keptValues = keptValues
             self.imageType = imageType
+            self.sopClassUID = sopClassUID
+            self.frameValues = frameValues
+            self.isDoseGrid = isDoseGrid
         }
     }
 
@@ -307,7 +352,9 @@ public enum SecondaryCaptureExport {
     /// written over it, they placed in the patient an image that nothing
     /// placed (a Slice Location of 0 included), and gave a reader an axial
     /// orientation that disagrees with the letters of Patient Orientation.
+    /// An image whose place its caller gave keeps it (`givesPlace`).
     static func placed(_ image: Image, by source: Source) -> Image {
+        guard !image.isPlaceGiven else { return image }
         var placed = image
         if source.hasImagePosition == false {
             placed.position = nil
@@ -315,6 +362,13 @@ public enum SecondaryCaptureExport {
         }
         if source.hasImageOrientation == false { placed.orientation = [0, 0, 0, 0, 0, 0] }
         return placed
+    }
+
+    /// Whether a position and an orientation say where an image lies, and are
+    /// not those the viewer gives an image whose file has none: axial, at the
+    /// patient's origin in its rows and columns, at a height counted by slice.
+    public static func givesPlace(position: [Float], orientation: [Float]) -> Bool {
+        orientation != [1, 0, 0, 0, 1, 0] || position.prefix(2).contains { $0 != 0 }
     }
 
     /// How far apart two direction cosines may be and still be the same
@@ -336,8 +390,15 @@ public enum SecondaryCaptureExport {
     /// (a curved reformation is turned a quarter turn). A view that mirrors
     /// or turns the slice changes the orientation too, and says so by its
     /// transform already. A source without an orientation (a radiograph)
-    /// tells nothing.
+    /// tells nothing, but of an image whose caller gave its place, or that is
+    /// not made from it: the letters of the source name the sides of its own
+    /// projection, and stood beside another orientation.
     static func related(_ image: Image, to source: Source) -> Image {
+        if (image.isPlaceGiven || image.isUnrelatedToSource) && source.hasImageOrientation == false {
+            var other = image
+            other.transform = .reformatted
+            return other
+        }
         let ours = image.orientation, theirs = source.imageOrientation ?? []
         guard theirs.count >= 6, theirs[0..<6].contains(where: { $0 != 0 }) else { return image }
         let givesNoPlane = ours.count < 6 || !ours[0..<6].contains(where: { $0 != 0 })
@@ -394,7 +455,7 @@ public enum SecondaryCaptureExport {
     /// does not look for a Presentation LUT Shape of INVERSE beside them.
     public static func photometricInterpretation(_ image: Image, source: Source) -> String {
         if image.samplesPerPixel == 3 { return "RGB" }
-        let inverted = source.photometricInterpretation?.trimmingCharacters(in: .whitespaces) == "MONOCHROME1"
+        let inverted = !image.isUnrelatedToSource && source.photometricInterpretation?.trimmingCharacters(in: .whitespaces) == "MONOCHROME1"
         return image.bitsPerSample != 8 && inverted ? "MONOCHROME1" : "MONOCHROME2"
     }
 
@@ -416,6 +477,22 @@ public enum SecondaryCaptureExport {
     public static func isInPlace(of source: Source, _ image: Image) -> Bool {
         hasMatrix(of: source, image) && image.transform.isIdentity
     }
+
+    /// The pixels of the source, which are another image's than the ones
+    /// written, or a whole volume's: a reader finds a map of floating point
+    /// values first, and it contradicts the image pixel module of an export.
+    public static let sourcePixelData: [UInt32] = [
+        0x7fe0_0001, 0x7fe0_0002, 0x7fe0_0003, // Extended Offset Table, its lengths, and the length of the pixels encapsulated
+        0x7fe0_0008, 0x7fe0_0009, // Float and Double Float Pixel Data
+        0x7fe0_0010, // Pixel Data
+        0x0009_1110, // GEIIS: a private, always JPEG, pixel data
+    ]
+
+    /// Real World Value Mapping Sequence, of the dataset: what the samples of
+    /// the source measure, before any rescale. An export has samples of its own,
+    /// which are the measures already: a reader prefers the mapping to the
+    /// rescale, and applied the factor of the source a second time.
+    public static let realWorldValueMapping: UInt32 = 0x0040_9096
 
     /// The Display Shutter module.
     public static let displayShutter: [UInt32] = [
@@ -446,9 +523,15 @@ public enum SecondaryCaptureExport {
         0x0018_7034, // Field of View Horizontal Flip
     ]
 
+    /// Sequence of Ultrasound Regions: the rectangles of the source that are
+    /// calibrated, in its rows and columns, and the size of its pixels in
+    /// each. A reader prefers that size to the Pixel Spacing of the image: a
+    /// picture enlarged 1.8 times measured 90 mm where there are 50.
+    public static let ultrasoundRegions: UInt32 = 0x0018_6011
+
     /// What the source places in its own rows and columns, outside the groups
     /// that go whole: it holds only over the source's pixels in place.
-    public static let placedInSourceMatrix = displayShutter + collimator + fieldOfViewPlacement
+    public static let placedInSourceMatrix = displayShutter + collimator + fieldOfViewPlacement + [ultrasoundRegions]
 
     /// The groups of the source that go whole before the image is written:
     /// the image pixel module, which is written anew; the functional groups
@@ -463,7 +546,8 @@ public enum SecondaryCaptureExport {
     }
 
     /// Whether the image is written as a secondary capture (modality SC)
-    /// rather than keeping the source's class and modality.
+    /// rather than keeping the source's modality, and its class or the
+    /// single-frame one of the same modality (`singleFrameStorage(of:)`).
     public static func writesSecondaryCapture(modalityAsSource: Bool, samplesPerPixel: Int) -> Bool {
         !modalityAsSource || samplesPerPixel == 3
     }
@@ -482,19 +566,22 @@ public enum SecondaryCaptureExport {
     /// Orientation and what it says of its stored values count too.
     public static func imageEdits(_ image: Image, instanceNumber: Int32, modalityAsSource: Bool,
                                   source: Source) -> [Edit] {
+        let oneScale = ultrasoundCalibration(image, source: source).pixelSpacing
         let image = written(image, over: source)
         let sourceModality = source.modality
         var edits: [Edit] = []
         let radiograph = modalityAsSource && image.samplesPerPixel == 1 && image.bitsPerSample == 16
             && RadiographSpacing.applies(to: sourceModality)
         let calibration = radiograph ? radiographEdits(image, source: source) : nil
-        let secondaryCapture = (radiograph && calibration == nil) || writesSecondaryCapture(modalityAsSource: modalityAsSource,
-                                                      samplesPerPixel: image.samplesPerPixel)
+        let doseGrid = keepsDoseGrid(image, modalityAsSource: modalityAsSource, source: source)
+        let secondaryCapture = (radiograph && calibration == nil) || source.isDoseGrid && !doseGrid || isParametricMap(source)
+            || writesSecondaryCapture(modalityAsSource: modalityAsSource, samplesPerPixel: image.samplesPerPixel)
         if secondaryCapture {
             edits += [.put(0x0008_0060, "SC"), .putMeta(0x0002_0002, secondaryCaptureStorage),
                       .put(0x0008_0016, secondaryCaptureStorage)]
         } else {
             edits.append(.remove(0x0002_0002))
+            edits += singleFrameEdits(over: source)
         }
         let layout = bitLayout(bitsPerSample: image.bitsPerSample) ?? (0, 0)
         edits += [
@@ -514,7 +601,7 @@ public enum SecondaryCaptureExport {
             edits += calibration
         } else {
             edits += [.remove(0x0018_1164), .remove(0x0018_1114)]
-            if image.spacingX != 0 && image.spacingY != 0 {
+            if oneScale && image.spacingX != 0 && image.spacingY != 0 {
                 edits.append(.put(0x0028_0030, String(format: "%f\\%f", image.spacingY, image.spacingX)))
             }
         }
@@ -539,7 +626,9 @@ public enum SecondaryCaptureExport {
         if image.samplesPerPixel == 3 {
             edits.append(.put(0x0028_0006, "0"))
         }
-        edits += [.remove(0x7fe0_0010), .remove(0x0009_1110)] // GEIIS: a private, always JPEG, pixel data
+        edits += sourcePixelData.map { .remove($0) }
+        edits.append(.remove(realWorldValueMapping))
+        edits += nuclearFrames.map { .remove($0) }
         if !isInPlace(of: source, image) {
             edits += placedInSourceMatrix.map { .remove($0) }
         }
@@ -552,17 +641,17 @@ public enum SecondaryCaptureExport {
         if let orientation = movedPatientOrientation(of: image, source: source) {
             edits.append(.put(0x0020_0020, orientation))
         }
-        let modality = secondaryCapture ? "SC" : sourceModality
-        let rescaleType = modality == "CT" ? "HU" : "US"
-        let window = image.windowWidth != -1
-            ? [Edit.put(0x0028_1050, String(format: "%d", Int32(truncatingIfNeeded: image.windowLevel))),
-               .put(0x0028_1051, String(format: "%d", Int32(truncatingIfNeeded: image.windowWidth)))] : []
+        let rescaleType = secondaryCapture ? PixelValueUnit.unspecified : rescaleType(of: image, source: source)
+        let window = windowEdits(image)
+        edits += doseEdits(image, keepsDoseGrid: doseGrid, source: source)
         switch image.bitsPerSample {
+        case 16 where doseGrid:
+            edits += window // the scaling of its samples is the dose grid's, not a rescale
         case 32:
             edits += [.put(0x0028_1052, "0"), .put(0x0028_1053, "1"), .put(0x0028_1054, rescaleType)] + window
         case 16:
             edits += [.put(0x0028_1052, image.isSigned ? "0" : String(format: "%d", image.offset)),
-                      .put(0x0028_1053, String(format: "%f", image.slope)), .put(0x0028_1054, rescaleType)] + window
+                      .put(0x0028_1053, slopeText(image.slope)), .put(0x0028_1054, rescaleType)] + window
         default:
             edits += [.remove(0x0028_1051), .remove(0x0028_1050)]
             edits += sourcePresentationLUT.map { .remove($0) }
@@ -572,9 +661,61 @@ public enum SecondaryCaptureExport {
                 edits += [.remove(0x0028_1052), .remove(0x0028_1053), .remove(0x0028_1055)]
             }
         }
+        if image.isUnrelatedToSource && image.bitsPerSample != 8 { edits += sourcePresentationLUT.map { .remove($0) } }
+        if image.valuesAreSUV && !secondaryCapture && image.bitsPerSample != 8 { edits += suvUnits }
+        if image.valuesAreCalculated && !secondaryCapture && image.bitsPerSample != 8 && source.modality == "PT" { edits += calculatedUnits }
         edits += keptAttributes(of: image).compactMap { tag in source.keptValues[tag].map { .put(tag, $0) } }
         return edits
     }
+
+    /// The Rescale Type of samples that are values of the source: the unit the
+    /// caller gives them, or else the one the source states. A CT is not always
+    /// in Hounsfield units: a map of iodine or of the effective atomic number
+    /// says its own, and read as HU it was measured as another tissue. Only a
+    /// CT of which nothing is known is taken for HU. SUV are told by Units.
+    static func rescaleType(of image: Image, source: Source) -> String {
+        guard !image.valuesAreSUV else { return PixelValueUnit.unspecified }
+        let unit = image.valueUnit ?? source.valueUnit ?? (source.modality == "CT" ? PixelValueUnit.hounsfield : "")
+        return unit.trimmingCharacters(in: .whitespaces).isEmpty ? PixelValueUnit.unspecified : unit
+    }
+
+    /// The window of the image, when it has one. A window less than 1 wide, of
+    /// a map of a narrow range, is not one of the LINEAR function a reader
+    /// takes for granted, whose width loses 1: it says that it is exact. One of
+    /// no width is no window: a reader discards it, or shows black and white.
+    static func windowEdits(_ image: Image) -> [Edit] {
+        guard image.windowWidth != -1, image.windowWidth != 0, image.windowWidth.isFinite else { return [] }
+        let edits: [Edit] = [.put(0x0028_1050, windowText(image.windowLevel)), .put(0x0028_1051, windowText(image.windowWidth))]
+        return image.windowWidth > 0 && image.windowWidth < 1 ? edits + [.put(0x0028_1056, "LINEAR_EXACT")] : edits
+    }
+
+    /// A number of a window as a DS, in the fewest digits that give it back.
+    static func windowText(_ value: Float) -> String {
+        guard value.isFinite else { return "0" }
+        return Int32(exactly: value).map { String(format: "%d", $0) } ?? "\(value)"
+    }
+
+    /// What says that the values of a PET image are SUV by body weight. Left
+    /// with the units of the source (Bq/ml, or counts), beside its dose and the
+    /// patient's weight, they are converted a second time by who reads them.
+    static let suvUnits: [Edit] = [
+        .put(0x0054_1001, "GML"), // Units
+        .put(0x0054_1006, "BW"), // SUV Type
+    ]
+
+    /// What says that the values calculated from a PET image are neither
+    /// activity nor SUV. A unit of their own is in the Rescale Type.
+    static let calculatedUnits: [Edit] = [
+        .put(0x0054_1001, "NONE"), // Units
+        .remove(0x0054_1006), // SUV Type
+    ]
+
+    /// The factor of the samples as a DS, which reads back as the same number:
+    /// nine significant digits tell any single precision value, in at most 15
+    /// of the 16 characters a DS has. The samples were made with the factor
+    /// itself; with six decimal places, that of a PET slice of low uptake was
+    /// written as another one, and as 0, which is read as 1, below 5e-7.
+    static func slopeText(_ slope: Float) -> String { String(format: "%.9g", slope) }
 
     /// How the source asks for its own stored values to be presented. The
     /// group of the image pixel module goes with every export, and the window,

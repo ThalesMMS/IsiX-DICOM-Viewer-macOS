@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The 4D series navigator: no missing outlet, no dead branch, no WL/WW from a non-image, no division by zero.
 
-Four defects kept by the translation of the navigator to Swift:
+Five defects kept by the translation of the navigator to Swift:
 
 1. Navigator.xib (en, which Japanese reads too) connected an outlet `scroller` that
    NavigatorWindowController does not have: loading the nib logged a failure
@@ -16,6 +16,10 @@ Four defects kept by the translation of the navigator to Swift:
 4. -computeThumbnailSize divided the image's size by a factor that is zero
    without a viewer (or with an image of no size), and the offsets and the
    rotation are divided by it too. Now a zero factor leaves them as they are.
+5. -rightMouseDown: did not prepare the gesture: a WL/WW drag started from
+   zero, or from the window of the last left click; a click after a
+   Command-click opened one more viewer; one after a left drag selected
+   nothing. Now both buttons start from the same state.
 
 Checked in the sources and the nibs, since the navigator needs a 4D viewer
 around it. `<git revision>` as an optional argument reads that revision, the
@@ -102,6 +106,40 @@ if size:
     if not assigned or not guard or guard.group(1) != assigned.group(1) or guard.start() > assigned.start() \
             or (divided >= 0 and divided < guard.start()):
         failures.append('-computeThumbnailSize sets or divides by a size factor it has not checked to be positive')
+
+# 5. Both buttons prepare the gesture before anything else reads it.
+def event(name):
+    at = view.find('func %s(with theEvent: NSEvent)' % name)
+    if at < 0:
+        failures.append('NavigatorView no longer has %s; this test needs a new look' % name)
+        return ''
+    return block(view, at)
+
+
+GESTURE = {'mouseDownPosition': r'self\.convertPointFromWindowToViewport\(', 'mouseDragged': r'false\b',
+           'mouseClickedWithCommandKey': r'false\b', 'startWW': r'ww\b', 'startWL': r'wl\b'}
+begin = event('beginGesture') if 'func beginGesture(' in view else ''
+for button in ('mouseDown', 'rightMouseDown'):
+    body = event(button)
+    if not body:
+        continue
+    prepared = begin if re.match(r'\{\s*self\.beginGesture\(with: theEvent\)', body) else body
+    missing = [name for name, value in GESTURE.items() if not re.search(r'\b%s = %s' % (name, value), prepared)]
+    if missing:
+        failures.append('-%s: starts a gesture with %s of the previous one' % (button, ', '.join(missing)))
+
+save = method(view, 'saveTransformForCurrentViewer')
+if 'guard let seriesInstanceUID' not in save or 'pixList(0)?.firstObject' not in view:
+    failures.append('saving a transform can access an empty list or a missing series identifier')
+close = method(controller, 'closeViewerNotification:')
+if 'closing === viewerController' not in close or 'closing.horos_windowWillClose' not in close or 'setViewer(' not in close:
+    failures.append('the navigator must hand off only when its own viewer is closing')
+
+overlays = view[view.index('if self.preferenceStore[ViewerPreferences.annotations] > annotNone'):]
+guard = overlays.find('guard NSIntersectsRect(thumbRect, viewFrame) else')
+if not 0 <= guard < overlays.find('let correctedZ') < overlays.find('let rois =') \
+        or not re.search(r'z \+= 1\s+continue', block(overlays, guard)):
+    failures.append('an offscreen overlay must advance to the next slice before reading its image or ROIs')
 
 for failure in failures:
     print('FAIL: %s' % failure)

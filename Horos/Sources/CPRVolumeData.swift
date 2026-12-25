@@ -39,6 +39,7 @@
 
 import Cocoa
 import Accelerate
+import IsiXImaging
 import Synchronization
 
 /// `assert` of the former Objective-C: active in Debug (no NDEBUG), compiled out
@@ -77,7 +78,10 @@ open class CPRVolumeData: NSObject {
     private let readerCount = Atomic<Int32>(0)
     private let valid: Atomic<Bool>
 
-    private var _floatBytes: UnsafePointer<Float>?
+    private(set) var _floatBytes: UnsafePointer<Float>?
+    // A queued reformation can outlive the phase or high-resolution cache
+    // that supplied its pixels. Hold the buffer without making a copy.
+    private var sourceBuffer: NSData?
     private let _outOfBoundsValue: Float
 
     private let _pixelsWide: UInt
@@ -161,7 +165,7 @@ open class CPRVolumeData: NSObject {
     // mm/pixel
     @objc public var pixelSpacingX: CGFloat {
         if self.rectilinear {
-            return 1.0 / _volumeTransform.m11
+            return 1.0 / abs(_volumeTransform.m11)
         } else {
             let inverseTransform = N3AffineTransformInvert(_volumeTransform)
             let zero = N3VectorApplyTransform(N3VectorZero, inverseTransform)
@@ -171,7 +175,7 @@ open class CPRVolumeData: NSObject {
 
     @objc public var pixelSpacingY: CGFloat {
         if self.rectilinear {
-            return 1.0 / _volumeTransform.m22
+            return 1.0 / abs(_volumeTransform.m22)
         } else {
             let inverseTransform = N3AffineTransformInvert(_volumeTransform)
             let zero = N3VectorApplyTransform(N3VectorZero, inverseTransform)
@@ -181,7 +185,7 @@ open class CPRVolumeData: NSObject {
 
     @objc public var pixelSpacingZ: CGFloat {
         if self.rectilinear {
-            return 1.0 / _volumeTransform.m33
+            return 1.0 / abs(_volumeTransform.m33)
         } else {
             let inverseTransform = N3AffineTransformInvert(_volumeTransform)
             let zero = N3VectorApplyTransform(N3VectorZero, inverseTransform)
@@ -267,13 +271,20 @@ open class CPRVolumeData: NSObject {
 
     @objc(unsignedInt16ImageRepForSliceAtIndex:)
     public func unsignedInt16ImageRepForSlice(at z: UInt) -> CPRUnsignedInt16ImageRep? {
-        if isDataValid() == false {
-            return nil
-        }
+        unsignedInt16ImageRepForSlice(at: z, exportCT: nil)
+    }
+
+    /// The historical display representation uses a fixed intercept. Exports
+    /// also carry a slope, so a quantitative plane need not lose its fractions.
+    func unsignedInt16ImageRepForSlice(at z: UInt, exportCT: Bool?) -> CPRUnsignedInt16ImageRep? {
+        guard z < _pixelsDeep, isDataValid(), _pixelsWide > 0, _pixelsHigh > 0,
+              _pixelsWide <= UInt(Int.max) / 4 / _pixelsHigh / _pixelsDeep else { return nil }
 
         beginReading()
+        defer { endReading() }
         if isDataValid() {
-            let imageRep = CPRUnsignedInt16ImageRep(data: nil, pixelsWide: _pixelsWide, pixelsHigh: _pixelsHigh)!
+            guard let source = _floatBytes,
+                  let imageRep = CPRUnsignedInt16ImageRep(data: nil, pixelsWide: _pixelsWide, pixelsHigh: _pixelsHigh) else { return nil }
             imageRep.pixelSpacingX = self.pixelSpacingX
             imageRep.pixelSpacingY = self.pixelSpacingY
             imageRep.sliceThickness = self.pixelSpacingZ
@@ -281,8 +292,9 @@ open class CPRVolumeData: NSObject {
 
             let unsignedInt16Data = imageRep.unsignedInt16Data()
 
-            let sliceByteOffset = _pixelsWide &* _pixelsHigh &* UInt(MemoryLayout<Float>.size) &* z
-            var floatBuffer = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: _floatBytes).map { $0 + Int(bitPattern: sliceByteOffset) },
+            let count = Int(_pixelsWide * _pixelsHigh)
+            let plane = source + count * Int(z)
+            var floatBuffer = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: plane),
                                             height: vImagePixelCount(_pixelsHigh),
                                             width: vImagePixelCount(_pixelsWide),
                                             rowBytes: MemoryLayout<Float>.size * Int(bitPattern: _pixelsWide))
@@ -292,14 +304,18 @@ open class CPRVolumeData: NSObject {
                                                     width: vImagePixelCount(_pixelsWide),
                                                     rowBytes: MemoryLayout<UInt16>.size * Int(bitPattern: _pixelsWide))
 
-            vImageConvert_FTo16U(&floatBuffer, &unsignedInt16Buffer, -1024, 1, 0)
-            imageRep.slope = 1
-            imageRep.offset = -1024
+            var scale: (offset: Int32, slope: Float) = (-1024, 1)
+            if let exportCT {
+                guard let result = CaptureRaster.unsignedProjectionScale(for: plane, count: count,
+                                                                          keepCTScale: exportCT) else { return nil }
+                scale = result
+            }
+            guard vImageConvert_FTo16U(&floatBuffer, &unsignedInt16Buffer, Float(scale.offset), scale.slope, 0) == 0 else { return nil }
+            imageRep.slope = CGFloat(scale.slope)
+            imageRep.offset = CGFloat(scale.offset)
 
-            endReading()
             return imageRep
         } else {
-            endReading()
             return nil
         }
     }
@@ -315,6 +331,7 @@ open class CPRVolumeData: NSObject {
                                         pixelsWide: _pixelsWide, pixelsHigh: _pixelsHigh, pixelsDeep: 1,
                                         volumeTransform: childVolumeTransform, outOfBoundsValue: _outOfBoundsValue, freeWhenDone: false)
 
+        childVolume.sourceBuffer = sourceBuffer
         beginReading()
         if self.isDataValid() == false {
             childVolume.invalidateData()
@@ -557,6 +574,7 @@ extension CPRVolumeData {
                   pixelsWide: UInt(bitPattern: firstPix?.pwidth ?? 0), pixelsHigh: UInt(bitPattern: firstPix?.pheight ?? 0),
                   pixelsDeep: UInt(bitPattern: pixList?.count ?? 0),
                   volumeTransform: N3AffineTransformInvert(pixToDicomTransform), outOfBoundsValue: -1000, freeWhenDone: false)
+        sourceBuffer = volume
     }
 
     @objc(getOrientation:)

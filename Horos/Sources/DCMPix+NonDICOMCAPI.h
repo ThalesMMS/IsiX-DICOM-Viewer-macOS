@@ -103,11 +103,22 @@ FOUNDATION_EXPORT BOOL HorosNIfTIReadHeader(NSString *path, HorosNIfTIHeader *he
 /// nifti_image_read without the data; NULL when it cannot.
 FOUNDATION_EXPORT void * _Nullable HorosNIfTIImageRead(NSString *path);
 FOUNDATION_EXPORT void HorosNIfTIImageFree(void *image);
+/// Conversion parameters in host byte order. Each transform contains the
+/// first three rows of its voxel-to-world matrix, four floats per row.
+typedef struct
+{
+    float slope, intercept;
+    int spatialUnits;
+    float qform[12], sform[12];
+} HorosNIfTIParameters;
+FOUNDATION_EXPORT HorosNIfTIParameters HorosNIfTIGetParameters(void *image);
 /// The data file of the image, where its voxels start, how many and their size.
 FOUNDATION_EXPORT NSString * _Nullable HorosNIfTIDataFile(void *image, unsigned long long *offset,
                                                           unsigned long long *voxels, int *bytesPerVoxel);
-/// nifti_read_collapsed_image of slice `frame` of the first volume: its bytes
-/// (malloc'd, freed by the caller), and the count nifti answered.
+/// nifti_read_collapsed_image of the slice `frame` shows, counted through the
+/// volumes of the file, one after the other: its bytes (malloc'd, freed by the
+/// caller), and the count nifti answered; -1 past the last volume. Floats that
+/// are not finite come as the file has them, not as the zeros of the library.
 FOUNDATION_EXPORT int HorosNIfTIReadSlice(void *image, int frame, void * _Nullable * _Nonnull voxels);
 /// nifti_image_to_ascii: the header as text, malloc'd and freed by the caller; NULL when it cannot.
 FOUNDATION_EXPORT char * _Nullable HorosNIfTIImageASCII(void *image);

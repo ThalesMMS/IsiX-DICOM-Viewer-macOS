@@ -45,7 +45,7 @@ public struct OverlayPlane: Equatable, Sendable {
     /// Sixteen planes, 6000 to 601E in steps of two.
     public static let maximumCount = 16
 
-    /// The object carries Overlay Data for this plane.
+    /// This plane applies to the current image frame.
     public var isOn = false
     public var rows: Int32 = 0
     public var columns: Int32 = 0
@@ -72,39 +72,46 @@ public struct OverlayPlane: Equatable, Sendable {
     private static let keys: [[String: String]] = (0..<maximumCount).map { index in
         let group = String(format: "%4X", 0x6000 + index * 2)
         var keys: [String: String] = [:]
-        for element in ["3000", "0010", "0011", "0040", "0050", "0100", "0102"] {
+        for element in ["3000", "0010", "0011", "0015", "0040", "0050", "0051", "0100", "0102"] {
             keys[element] = group + "," + element
         }
         return keys
     }
 
-    /// The bitmap of a plane of this size, all clear. The size was an int
-    /// product: one that wraps negative asked calloc for more memory than
-    /// there is, and got none.
-    static func clearBitmap(rows: Int32, columns: Int32) -> [UInt8]? {
-        let product = rows &* columns
-        guard product >= 0 else { return nil }
-        return [UInt8](repeating: 0, count: Int(product))
+    /// An overlay without either frame tag repeats on every image. Otherwise
+    /// its first frame corresponds to Image Frame Origin (one-based, default 1).
+    private static func frame(_ context: ImageAttributeReadingContext, count: Any?, origin: Any?) -> (index: Int, count: Int)? {
+        guard count != nil || origin != nil else { return (0, 1) }
+        func integer(_ value: Any?) -> Int? {
+            if let number = value as? NSNumber { return Int(exactly: number) }
+            if let string = value as? String { return Int(string.trimmingCharacters(in: .whitespaces)) }
+            return nil
+        }
+        guard let count = integer(count), count > 0, count <= Int32.max,
+              let first = origin == nil ? 1 : integer(origin), first > 0, first <= UInt16.max,
+              context.numberOfFrames == 0 || first - 1 + count <= context.numberOfFrames,
+              context.frame >= first - 1 else { return nil }
+        let index = context.frame - (first - 1)
+        return index < count ? (index, count) : nil
     }
 
-    /// Unpacks one-bit overlay data into a clear bitmap: each little-endian
-    /// 16-bit word holds sixteen pixels, lowest bit first. Words the data does
-    /// not have are read as zero; the Objective-C loop read past the end of
-    /// the data instead.
-    static func unpack(_ data: Data, into pixels: inout [UInt8], rows: Int32, columns: Int32) {
-        let words = Int((rows &* columns) / 16)
-        guard words > 0 else { return }
+    /// Frames share one continuous bit stream, lowest bit first (PS 3.3 C.9.3).
+    /// Validate the whole stream before allocating a bitmap. The renderer uses
+    /// signed 32-bit pixel indices, and only the last frame has trailing padding.
+    fileprivate func unpack(_ data: Data, context: ImageAttributeReadingContext, count: Any?, origin: Any?) -> [UInt8]? {
+        guard let frame = Self.frame(context, count: count, origin: origin),
+              rows > 0, columns > 0 else { return nil }
+        let size = Int(rows) * Int(columns)
+        guard size <= Int32.max, (size * frame.count + 7) / 8 <= data.count else { return nil }
+        let start = size * frame.index
+        var pixels = [UInt8](repeating: 0, count: size)
         data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
-            for word in 0..<words {
-                let low = 2 * word < bytes.count ? UInt16(bytes[2 * word]) : 0
-                let high = 2 * word + 1 < bytes.count ? UInt16(bytes[2 * word + 1]) : 0
-                var octet = low | high << 8
-                for bit in 0..<16 {
-                    if octet & 1 != 0 { pixels[word * 16 + bit] = 0xFF }
-                    octet >>= 1
-                }
+            for pixel in pixels.indices {
+                let bit = start + pixel
+                if bytes[bit >> 3] & (1 << (bit & 7)) != 0 { pixels[pixel] = 0xFF }
             }
         }
+        return pixels
     }
 }
 
@@ -120,6 +127,8 @@ extension ImageAttributeReader {
         for index in 0..<OverlayPlane.maximumCount {
             guard dataset.attributeArray(forKey: OverlayPlane.key(index, "3000")) != nil else { continue }
             attributes.overlays[index].isOn = true
+            // Never reuse a prior frame's bitmap when this plane is skipped.
+            attributes.overlays[index].unpackedReplacement = .some(nil)
             do {
                 try readOverlay(index, from: dataset)
             } catch let exception as AttributeReadException {
@@ -152,17 +161,15 @@ extension ImageAttributeReader {
         if let position = value("0102") as? NSNumber { attributes.overlays[index].bitPosition = position.int32Value }
 
         let plane = attributes.overlays[index]
-        if let data = value("3000"), plane.bitsAllocated == 1 && plane.bitPosition == 0 {
-            // The previous bitmap is dropped and a clear one made before the
-            // data is asked for its bytes, as it always was.
-            var bitmap = OverlayPlane.clearBitmap(rows: plane.rows, columns: plane.columns)
-            attributes.overlays[index].unpackedReplacement = .some(bitmap)
-            guard bitmap != nil else { return }
+        if plane.bitsAllocated == 1 && plane.bitPosition == 0 {
+            attributes.overlays[index].isOn = false
+            guard let data = value("3000") else { return }
             guard let bytes = ParsedValue.object(data) as? NSData else {
                 throw AttributeReadException.unrecognizedSelector("bytes", sentTo: data as AnyObject)
             }
-            OverlayPlane.unpack(bytes as Data, into: &bitmap!, rows: plane.rows, columns: plane.columns)
+            guard let bitmap = plane.unpack(bytes as Data, context: context, count: value("0015"), origin: value("0051")) else { return }
             attributes.overlays[index].unpackedReplacement = .some(bitmap)
+            attributes.overlays[index].isOn = true
         }
     }
 }

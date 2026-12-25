@@ -147,8 +147,32 @@ public enum QueryIdentifiers {
         return identifier
     }
 
+    /// The bytes a UID attribute holds in Explicit VR, whose length field has
+    /// 16 bits, the value being of even length.
+    static let longestUIDValue = 65_534
+
+    /// `sopInstanceUIDs` in the lists IMAGE-level retrieves name them in, in
+    /// their order: a single one unless its value would be longer than a UID
+    /// attribute holds. DCMTK writes a longer one with the VR UN, and a node
+    /// that does not read it back as UIDs refuses the request, or sends the
+    /// whole series. An empty list makes no request: it would ask for everything.
+    public static func requestLists(of sopInstanceUIDs: [String]) -> [[String]] {
+        var lists: [[String]] = [], length = 0
+        for uid in sopInstanceUIDs {
+            let added = uid.utf8.count
+            if lists.isEmpty || length + 1 + added > longestUIDValue {
+                lists.append([uid])
+                length = added
+            } else {
+                lists[lists.count - 1].append(uid)
+                length += 1 + added
+            }
+        }
+        return lists
+    }
+
     /// An IMAGE-level retrieve of the instances a study is missing, by series
-    /// when their series is known.
+    /// when their series is known: of one of the lists of `requestLists(of:)`.
     public static func retrieve(instances sopInstanceUIDs: [String], series seriesInstanceUID: String?,
                                 study studyInstanceUID: String?) -> DICOMQueryIdentifier {
         var identifier = DICOMQueryIdentifier()

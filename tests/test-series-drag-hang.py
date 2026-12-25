@@ -104,7 +104,7 @@ facades = body(retrieve_and_view, 'func changeImageData(_ f: NSMutableArray!, _ 
     body(retrieve_and_view, 'func finalizeSeriesViewing()')
 check('horosSeriesLoad.show(GivenSeries(' in facades and 'horosSeriesLoad.finalize(viewerStays: false)' in facades,
       '-changeImageData:::: and -finalizeSeriesViewing do not reach the viewer\'s series load')
-change = body(series_load_path, 'private func keepPosition(previous: Previous, sameSeries: Bool, orientation: (equal: Bool, newIsSet: Bool), previousLocation: Float)')
+change = body(series_load_path, 'private func keepPosition(previous: Previous, sameSeries: Bool, orientation: (equal: Bool, newIsSet: Bool), previousPlace: PlaceShown?) -> Bool')
 peer_at = change.find('Try to find another viewer')
 peer = change[peer_at:peer_at + 900] if peer_at >= 0 else ''
 finalize = body(series_load_path, 'func finalize(viewerStays: Bool)')

@@ -32,12 +32,11 @@ private struct Facts: BrowserMenuFacts {
     func isImageTileMenu() -> Bool { false }
     func mainWindowIsViewer() -> Bool { false }
     func commentsAutoFill() -> Bool { true }
-    func roiImageCount() -> Int { 0 }
-    func roisAndKeyImageCount() -> Int { 0 }
-    func keyImageCount() -> Int { 0 }
+    func hasROIImages() -> Bool { false }
+    func hasROIsOrKeyImages() -> Bool { false }
+    func hasKeyImages() -> Bool { false }
     func isThumbnailMenuItem() -> Bool { thumbnailItem }
     func selectionHasLinkedFiles(fromThumbnails: Bool) -> Bool { fromThumbnails }
-    func firstResponderIsThumbnails() -> Bool { false }
     func isListMenuItem() -> Bool { listItem }
     func firstResponderIsList() -> Bool { listResponder }
     func firstResponderIsHistory() -> Bool { false }
@@ -47,6 +46,15 @@ private struct Facts: BrowserMenuFacts {
 }
 
 struct BrowserWindowRulesTests {
+    /// Asked by the menus and by the toolbar, whose Anonymize stayed enabled in a shared database.
+    @Test func anonymizingNeedsALocalDatabase() {
+        let study: (type: Any?, locked: Any?) = ("Study", NSNumber(value: false))
+        #expect(BrowserMenuValidation.needsLocalDatabase("anonymizeDICOM:"))
+        #expect(!BrowserMenuValidation.needsLocalDatabase("exportDICOMFile:"))
+        #expect(!BrowserMenuValidation.validate(action: "anonymizeDICOM:", containsDistantStudy: false, facts: Facts(rows: [study], local: false)).enabled)
+        #expect(BrowserMenuValidation.validate(action: "anonymizeDICOM:", containsDistantStudy: false, facts: Facts(rows: [study])).enabled)
+    }
+
     @Test func menuCommandsFollowTheSelection() {
         let study: (type: Any?, locked: Any?) = ("Study", NSNumber(value: false))
         let series: (type: Any?, locked: Any?) = ("Series", nil)
@@ -65,6 +73,13 @@ struct BrowserWindowRulesTests {
 
         #expect(BrowserMenuValidation.validate(action: "delItem:", containsDistantStudy: false, facts: Facts(rows: [study])).title == .deleteSelectedSeriesThumbnails)
         #expect(BrowserMenuValidation.validate(action: "delItem:", containsDistantStudy: false, facts: Facts(rows: [study], listResponder: true)).title == .deleteSelectedLines)
+        #expect(BrowserMenuValidation.validate(action: "delItem:", containsDistantStudy: false, facts: Facts(rows: [study], listItem: true)).title == .deleteSelectedLines)
+        // A thumbnail's menu deletes the thumbnails, and says so, with the list focused too.
+        #expect(BrowserMenuValidation.validate(action: "delItem:", containsDistantStudy: false, facts: Facts(rows: [study], thumbnailItem: true, listResponder: true)).title == .deleteSelectedSeriesThumbnails)
+        #expect(StudyDeletion.deletesThumbnails(hasSender: true, thumbnailsAsked: { true }, listAsked: { true }))
+        #expect(!StudyDeletion.deletesThumbnails(hasSender: true, thumbnailsAsked: { false }, listAsked: { true }))
+        #expect(StudyDeletion.deletesThumbnails(hasSender: true, thumbnailsAsked: { false }, listAsked: { false }))
+        #expect(!StudyDeletion.deletesThumbnails(hasSender: false, thumbnailsAsked: { false }, listAsked: { false }))
 
         #expect(BrowserMenuValidation.validate(action: "lockStudies:", containsDistantStudy: false, facts: Facts(rows: [series, study])).enabled)
         #expect(!BrowserMenuValidation.validate(action: "unlockStudies:", containsDistantStudy: false, facts: Facts(rows: [series, study])).enabled)
@@ -94,6 +109,10 @@ struct BrowserWindowRulesTests {
     }
 
     @Test func frameTheSliderShows() {
+        #expect(PreviewAnimation.frameCount(images: 0, firstImageFrames: { nil }) == 0)
+        #expect(PreviewAnimation.frameCount(images: 1, firstImageFrames: { nil }) == 1)
+        #expect(PreviewAnimation.frameCount(images: 1, firstImageFrames: { NSNumber(value: 12) }) == 12)
+        #expect(PreviewAnimation.frameCount(images: 3, firstImageFrames: { NSNumber(value: 12) }) == 3)
         // Several images: the one the slider is on, and nothing past them.
         #expect(PreviewAnimation.sliderFrame(images: 3, firstImageFrames: { nil }, position: 2) == .image(2))
         #expect(PreviewAnimation.sliderFrame(images: 3, firstImageFrames: { NSNumber(value: 9) }, position: 3) == nil)

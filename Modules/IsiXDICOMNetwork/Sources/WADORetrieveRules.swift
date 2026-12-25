@@ -99,6 +99,11 @@ public enum WADORequestRules {
     /// HTTP - a file URL in a list of URLs - has no status and counts as 200.
     public static func refuses(status: Int) -> Bool { status >= 300 }
 
+    /// Whether an answer's status ends the retrieve: the node refused its
+    /// credential, which every other request carries. Not 403, which can be
+    /// the restriction of one object.
+    public static func endsRetrieve(status: Int) -> Bool { status == 401 }
+
     /// Whether the Locations test request refused the node's credential.
     public static func refusesCredential(status: Int) -> Bool { status == 401 || status == 403 }
 

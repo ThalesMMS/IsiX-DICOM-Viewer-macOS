@@ -96,11 +96,11 @@ public enum SCPLocalQuery {
     }
 
     /// What a C-FIND, C-MOVE and C-GET read alike: the conditions on the level,
-    /// on the series of an IMAGE request, and its SOP Instance UIDs, applied
-    /// after the read.
+    /// on the series of an IMAGE request, and the in-memory filter applied
+    /// before counting and limiting matches.
     private static func base(level: SCPQueryLevel, predicates: SCPFetchPredicates) -> LocalMetadataQuery {
         LocalMetadataQuery(level: level.metadataLevel, predicate: predicates.predicate, seriesPredicate: predicates.seriesLevel,
-                           filter: level == .image ? predicates.compressedSOPInstance : nil)
+                           filter: level == .image ? predicates.compressedSOPInstance : predicates.timeOfDay)
     }
 }
 

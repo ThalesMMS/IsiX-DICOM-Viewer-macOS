@@ -108,6 +108,12 @@ nonisolated final class ProcessGraph: Sendable {
         madeWindowArranger { ViewerWindowArranger(processGraph: self) }
     }
 
+    /// What keeps the database window on the screen chosen for it, made on
+    /// first use.
+    @MainActor var databaseWindowKeeper: DatabaseWindowKeeper {
+        madeDatabaseWindowKeeper { DatabaseWindowKeeper(processGraph: self) }
+    }
+
     /// The menus the application fills in, Recent Studies among them, made on
     /// first use. The Recent Studies menu is the application controller's
     /// outlet, read when needed: the nib sets it after the controller is made.
@@ -119,6 +125,7 @@ nonisolated final class ProcessGraph: Sendable {
 
     private let madeDICOMListener = MadeOnFirstUse<DICOMListenerController>()
     private let madeWindowArranger = MadeOnFirstUse<ViewerWindowArranger>()
+    private let madeDatabaseWindowKeeper = MadeOnFirstUse<DatabaseWindowKeeper>()
     private let madeApplicationMenus = MadeOnFirstUse<ApplicationMenus>()
 
     /// Whether a viewer is loading a series, which a viewer changes on the main actor.
@@ -140,9 +147,15 @@ nonisolated final class ProcessGraph: Sendable {
 
     /// Queues a file for deletion in the browser's delete queue, which any
     /// thread reaches; nothing for nil and before the browser exists. Any thread.
-    func queueForDeletion(_ file: String?) {
+    func queueForDeletion(_ file: String?, in folder: String? = nil) {
         guard let file else { return }
-        browser?.addFile(toDeleteQueue: file)
+        deleteQueue?.add(file, in: folder)
+    }
+
+    /// The browser's delete queue, which any thread reaches; nil before the
+    /// browser exists.
+    var deleteQueue: DatabaseDeleteQueue? {
+        browser?.transferState.deleteQueue
     }
 
     /// The one read of the application controller's singleton. A main-actor
@@ -173,8 +186,9 @@ nonisolated final class ProcessGraph: Sendable {
     let dicomSendQueue = DICOMSendQueue()
 
     /// The autorouting queue of the process: what the rules chose, waiting
-    /// for its destination. Any thread.
-    let routingQueue = RoutingQueue()
+    /// for its hour or its destination, and kept in the folder of its database.
+    /// Any thread.
+    let routingQueue = RoutingQueue(store: RoutingPendingFolder())
 
     /// When the queue of incoming files is imported. Any thread.
     let ingestScheduler = IngestScheduler()
@@ -220,6 +234,9 @@ nonisolated final class ProcessGraph: Sendable {
         case activeLocal
         /// The database the browser shows.
         case browser
+        /// The one a retrieve began in, which another may have replaced as the
+        /// active one; nil once it is closed.
+        case retrieve(@Sendable () -> DicomDatabase?)
     }
 
     /// The reader of the studies, series and metadata of a local database, the
@@ -233,6 +250,8 @@ nonisolated final class ProcessGraph: Sendable {
             return LocalDatabaseStudyReader { [self] in activeLocalDatabase }
         case .browser:
             return LocalDatabaseStudyReader { [self] in browserDatabase }
+        case .retrieve(let database):
+            return LocalDatabaseStudyReader { database() }
         }
     }
 

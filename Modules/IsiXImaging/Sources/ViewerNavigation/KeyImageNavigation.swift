@@ -103,6 +103,39 @@ public enum KeyImageNavigation {
         !isChecked
     }
 
+    /// How many of the images of `phases`, the lists of the time points the
+    /// viewer shows, are key images, when marking or unmarking all of them
+    /// would lose a choice made by hand: some are, not all. Nil otherwise, as
+    /// the opposite command brings back what there was.
+    public static func marksLost<Image>(markingAll phases: [[Image]], isKey: (Image) -> Bool) -> Int? {
+        let marked = phases.reduce(0) { $0 + $1.count(where: isKey) }
+        return marked > 0 && marked < phases.reduce(0) { $0 + $1.count } ? marked : nil
+    }
+
+    /// What the "all images" / "key images only" popup opens: the images of
+    /// each list, as the time points of a 4D series (`isMovie`) or as one
+    /// series; no list when there is no key image.
+    public struct Opening<Image> {
+        public var lists: [[Image]]
+        public var isMovie: Bool
+        /// The time points to keep while their key images alone are shown.
+        public var phasesToKeep: [[Image]]
+    }
+
+    /// What the popup opens in a viewer of `phases`: the lists of the time
+    /// points shown or, while only their key images are, those kept. The key
+    /// images are those of every time point, in order, as one series; all
+    /// images are the time points again. A viewer of a single one shows the
+    /// images of its series instead.
+    public static func opening<Image>(onlyKeyImages: Bool, phases: [[Image]], series: @autoclosure () -> [Image], isKey: (Image) -> Bool) -> Opening<Image> {
+        let isMovie = phases.count > 1
+        guard onlyKeyImages else {
+            return Opening(lists: isMovie ? phases : [series()], isMovie: isMovie, phasesToKeep: [])
+        }
+        let keyImages = (isMovie ? Array(phases.joined()) : series()).filter(isKey)
+        return Opening(lists: keyImages.isEmpty ? [] : [keyImages], isMovie: false, phasesToKeep: isMovie ? phases : [])
+    }
+
     /// The key image a button finds in the series shown, from image `current`
     /// of `count` towards the way the button looks; nil when there is none
     /// further.

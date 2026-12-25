@@ -154,10 +154,4 @@ extension XMLRPCInterface {
             performSelector(onMainThread: #selector(openObjects(withIDs:)), with: objectIDs, waitUntilDone: false)
         }
     }
-
-    /// Selects the album at `index` of the browser's album list.
-    @objc(_onMainThreadSelectAlbumAtIndex:)
-    @MainActor func selectAlbum(atIndex index: NSNumber) {
-        browser?.albumTable?.selectRowIndexes(IndexSet(integer: index.intValue), byExtendingSelection: false)
-    }
 }

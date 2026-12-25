@@ -3,8 +3,8 @@
 
 Technical names, product names, units, hanging-protocol anatomy codes, format
 tokens and the abbreviations written over the image are not translations.
-Everything else in the Italian and Spanish catalogs must differ from the
-English value.
+Some translated words also have the same spelling in a particular language.
+Keep those in SAME_SPELLING so they cannot excuse a fallback in another language.
 
 The texts written over the image follow the language of the interface:
 tests/test-image-overlay-translations.py lists them and requires each one in
@@ -16,6 +16,12 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# Literal catalog entries where the key, English text and translation coincide.
+SAME_SPELLING = {
+    "es": {"Aorta", "Colon", "Detector", "Manual", "Original", "Sector"},
+    "it-IT": {"Aorta", "Area", "Area: %0.3f px²", "Colon", "PACS On-Demand", "Pancreas", "Trachea", "Vertebra %@", "Volume"},
+}
 
 # Readouts over the image whose word a language shares with English: Zoom in
 # Spanish, Area, Min, Max and Pixel in Italian. The test of the texts over the

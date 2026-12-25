@@ -72,6 +72,7 @@ public final class LicenseAttribution: NSObject {
 
     /// Full texts that the third-party index must always accompany.
     @objc public static let requiredThirdPartyResourceNames = [
+        "IsiXPlugins/LICENSE.txt", "Rendered/IsiXPlugins/LICENSE.txt.html",
         "DICOMSwift/ThirdPartyNotices.txt",
         "Rendered/DICOMSwift/ThirdPartyNotices.txt.html",
         "DICOMSwift/DistributionProvenance.json",
@@ -90,6 +91,7 @@ public final class LicenseAttribution: NSObject {
         "DICOMSwift/brotli/LICENSE", "Rendered/DICOMSwift/brotli/LICENSE.html",
         "DICOMSwift/brotli/SourceCopyright.txt", "Rendered/DICOMSwift/brotli/SourceCopyright.txt.html",
         "DICOMSwift/JXLSwift/LICENSE", "Rendered/DICOMSwift/JXLSwift/LICENSE.html",
+        "DICOMSwift/DcmSwift/LICENSE", "Rendered/DICOMSwift/DcmSwift/LICENSE.html",
         "SwiftNIO/swift-nio/LICENSE.txt", "Rendered/SwiftNIO/swift-nio/LICENSE.txt.html",
         "SwiftNIO/swift-nio/NOTICE.txt", "Rendered/SwiftNIO/swift-nio/NOTICE.txt.html",
         "SwiftNIO/swift-nio-transport-services/LICENSE.txt",
@@ -145,6 +147,14 @@ public final class LicenseAttribution: NSObject {
                 origin: "adapted-source",
                 distributionNote: "The query/retrieve server uses adapted excerpts from the recorded revision. Preserve their headers and distinguish local changes."),
             LicensedComponent(
+                identifier: "isix-plugins",
+                name: "DicomFix, MSK Measure, CaseAnon, CineRender and PerfMap by Oleksandr Berezovskyi",
+                license: "MIT",
+                sourcePath: "Binaries/Splash/ThirdParty/IsiXPlugins/LICENSE.txt",
+                incorporated: true,
+                origin: "adapted-source",
+                distributionNote: "Native adaptations retain the complete MIT notice. NOTICE and the bundled provenance inventory identify the contributions."),
+            LicensedComponent(
                 identifier: "kfsplitview",
                 name: "KFSplitView compatibility",
                 license: "LGPLv3 (replacement); historical CC BY-NC 1.0 notice retained",
@@ -159,7 +169,7 @@ public final class LicenseAttribution: NSObject {
                 sourcePath: "Horos/Scripts/external-sources.json",
                 incorporated: true,
                 origin: "upstream archive",
-                distributionNote: "DCMTK 3.7.0+ original source record, copyright and the notices of the code it carries ship in Resources/CompiledSources/DCMTK; the copyright also ships in Splash/ThirdParty/Native/DCMTK/COPYRIGHT. Keep copyright, conditions and disclaimer in documentation."),
+                distributionNote: "DCMTK 3.7.1+ original source record, copyright and the notices of the code it carries ship in Resources/CompiledSources/DCMTK; the copyright also ships in Splash/ThirdParty/Native/DCMTK/COPYRIGHT. Keep copyright, conditions and disclaimer in documentation."),
             LicensedComponent(
                 identifier: "itk",
                 name: "ITK",
@@ -194,12 +204,12 @@ public final class LicenseAttribution: NSObject {
                 distributionNote: "OpenJPEG's original copyright and disclaimer ship in Splash/ThirdParty/Native/OpenJPEG/LICENSE. The compiled source pin and license ship in Resources/CompiledSources/OpenJPEG."),
             LicensedComponent(
                 identifier: "openssl",
-                name: "OpenSSL 3.5.9",
+                name: "OpenSSL 3.5.10",
                 license: "Apache-2.0",
                 sourcePath: "Horos/Scripts/external-sources.json",
                 incorporated: true,
                 origin: "upstream release archive",
-                distributionNote: "OpenSSL 3.5.9 original source record and license ship in Resources/CompiledSources/OpenSSL. The unmodified upstream Apache license also ships in Splash/OpenSSL-LICENSE.txt."),
+                distributionNote: "OpenSSL 3.5.10 original source record and license ship in Resources/CompiledSources/OpenSSL. The unmodified upstream Apache license also ships in Splash/OpenSSL-LICENSE.txt."),
             LicensedComponent(
                 identifier: "charls",
                 name: "CharLS",
@@ -215,7 +225,7 @@ public final class LicenseAttribution: NSObject {
                 sourcePath: "Binaries/Splash/DICOM-Swift-LICENSE.txt",
                 incorporated: true,
                 origin: "remote-package",
-                distributionNote: "Unmodified public DICOM-Swift 4.2.0, revision e1eeac89d56b4f61183ff94ca7ac4a35d21bd96e. Horos links DicomWebClient, DicomWebOIDC and DicomSEG, with DicomData, DicomCodecs and DicomObjects, and the app and its Decompress service link DicomJPEGXLCodec, which compiles the vendored DicomJPEGXL core (adapted from JXLSwift, with ports of libjxl and Brotli); the other image codecs, ZIP, UI and server products are not linked. The package license, the libjxl, Brotli and JXLSwift notices, the other pertinent third-party notices and distribution provenance ship in Splash."),
+                distributionNote: "Unmodified public DICOM-Swift 5.0.0, revision a087f006f1c63f8a2444cb2627d3c16f521721d2. Horos links DicomWebClient, DicomWebOIDC and DicomSEG, with DicomData, DicomCodecs and DicomObjects, and the app and its Decompress service link DicomJPEGXLCodec, which compiles the vendored DicomJPEGXL core (adapted from JXLSwift, with ports of libjxl and Brotli); the other image codecs, ZIP, UI and server products are not linked. DicomData and DicomWebClient contain ports from DcmSwift. The package license, the libjxl, Brotli, JXLSwift and DcmSwift notices, the other pertinent third-party notices and distribution provenance ship in Splash."),
             LicensedComponent(
                 identifier: "swift-nio",
                 name: "SwiftNIO and SwiftNIO Transport Services, The SwiftNIO Project; swift-collections and swift-atomics, Apple Inc. and the Swift project authors",
@@ -234,12 +244,12 @@ public final class LicenseAttribution: NSObject {
                 distributionNote: "Present in this fork, absent from the donor fork's LICENSE. Do not import that removal. The bundled plugin archive, built for Intel only, is no longer shipped; the notice stays."),
             LicensedComponent(
                 identifier: "external-libraries",
-                name: "libtiff, libjpeg-turbo, libwebp, Zstandard, XZ Utils (liblzma)",
-                license: "libtiff license, IJG/BSD-3-Clause/zlib, BSD-3-Clause, BSD-3-Clause or GPLv2, 0BSD",
+                name: "libpng, libtiff, libjpeg-turbo, libwebp, Zstandard, XZ Utils (liblzma)",
+                license: "PNG Reference Library License v2, libtiff license, IJG/BSD-3-Clause/zlib, BSD-3-Clause, BSD-3-Clause or GPLv2, 0BSD",
                 sourcePath: "Horos/Scripts/external-inputs.lock",
                 incorporated: true,
                 origin: "host",
-                distributionNote: "Dynamic libraries in Contents/Frameworks, from the pinned bottles of external-inputs.lock. Their license texts and versions ship in Resources/ExternalLibraries."),
+                distributionNote: "Dynamic libraries in Contents/Frameworks, from the pinned archives in external-inputs.lock. Their license texts and versions ship in Resources/ExternalLibraries."),
             LicensedComponent(
                 identifier: "cocoa-http-server",
                 name: "CocoaHTTPServer / Deusty Designs",

@@ -36,7 +36,8 @@ GONE_FILES = ('Horos/Sources/PlanarComparison.swift', 'Horos/Sources/VolumeCompa
 GONE_NAMES = ('HorosPlanarComparison', 'HorosVolumeComparison', 'HorosPlanarSource', 'HorosVolumeSource',
               'PlanarComparisonWindow', 'VolumeComparisonWindow', 'PlanarRenderWorker',
               'openPlanarMetalComparison', 'openVolumeMetalComparison')
-WORDING = re.compile(r'original viewer|compare in metal|compared in metal|metal comparison', re.IGNORECASE)
+# «A grayscale volume with its original viewer» is of the 2D viewer a volume was opened from, to measure it.
+WORDING = re.compile(r'(?<!volume with its )original viewer|compare in metal|compared in metal|metal comparison', re.IGNORECASE)
 LITERAL = re.compile(r'"(?:[^"\\\n]|\\.)*"')
 
 

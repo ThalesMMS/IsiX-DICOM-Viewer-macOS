@@ -12,8 +12,9 @@ import Darwin
 import Foundation
 import Synchronization
 
-/// The files an import copied into the data folder of a database and has not
-/// indexed yet, written down in the database folder.
+/// The files an import copied into the data folder of a database, or moved
+/// there from its incoming folder, and has not indexed yet, written down in the
+/// database folder.
 ///
 /// An import copies a batch of files and then indexes it. Between the two the
 /// files are in the data folder with no row, and whatever ends the process
@@ -22,7 +23,9 @@ import Synchronization
 /// for files the index does not have unless the user asks. Each batch is
 /// therefore written down once it is copied and struck out once it is indexed.
 /// What a launch finds written down was left by a run that ended in between,
-/// and is indexed then.
+/// and is indexed then, once: a file that ends the process that reads it would
+/// end each launch, so the attempt is marked, and a batch whose attempt never
+/// ended is left to the user.
 ///
 /// A batch is a file in a folder of the database folder, beside the data
 /// folder: each import writes and removes its own, so that imports running
@@ -39,6 +42,8 @@ public struct CopiedFilesJournal: Sendable {
     /// The extensions of a batch written at once and of one that grows.
     static let propertyListExtension = "plist"
     static let growingExtension = "copied"
+    /// Added to the name of a batch: the mark that indexing it again began.
+    static let attemptExtension = "tried"
 
     /// One batch written down.
     public struct Entry: Hashable, Sendable {
@@ -210,10 +215,30 @@ public struct CopiedFilesJournal: Sendable {
         Self.ofThisRun.withLock { _ = $0.insert(entry.path) }
     }
 
+    private func attemptMark(_ entry: Entry) -> String { entry.path + "." + Self.attemptExtension }
+
+    /// Marks that indexing a batch an earlier run left is about to begin. The
+    /// mark stays if the process ends meanwhile.
+    public func beginAttempt(_ entry: Entry) {
+        FileManager.default.createFile(atPath: attemptMark(entry), contents: nil)
+    }
+
+    /// The attempt came to an end, whatever it indexed: the process was not
+    /// ended by it.
+    public func endAttempt(_ entry: Entry) {
+        try? FileManager.default.removeItem(atPath: attemptMark(entry))
+    }
+
+    /// Whether an earlier run began to index the batch and ended before it had done.
+    public func wasInterruptedInAttempt(_ entry: Entry) -> Bool {
+        FileManager.default.fileExists(atPath: attemptMark(entry))
+    }
+
     /// Strikes a batch out: its files are indexed, or were disposed of. The
     /// folder goes with its last batch.
     public func clear(_ entry: Entry) {
         try? FileManager.default.removeItem(atPath: entry.path)
+        endAttempt(entry)
         Self.ofThisRun.withLock { _ = $0.remove(entry.path) }
         // Fails, as it should, while the folder holds another batch.
         rmdir(folder)

@@ -29,6 +29,64 @@ import Testing
         #expect(area([CGPoint(x: 1, y: 1)]) == 0)
     }
 
+    /// A smoothed outline of `radius` pixels around the origin, irregular and
+    /// sampled as a ROI samples it to be measured, moved to `centre`. The
+    /// points are moved after the smoothing: only the sum is under test.
+    func outline(radius: Double, at centre: CGPoint) -> [CGPoint] {
+        let factors = [1, 0.83, 1.12, 0.95, 1.07, 0.78, 1.15, 0.9, 1.02, 0.86, 1.1, 0.97]
+        var vertices = factors.enumerated().map { i, factor in
+            CGPoint(x: radius * factor * cos(Double(i) * .pi / 6), y: radius * factor * sin(Double(i) * .pi / 6))
+        }
+        vertices.append(vertices[0])
+        return ROISpline.smooth(vertices, scale: 5).points.map { CGPoint(x: $0.x + centre.x, y: $0.y + centre.y) }
+    }
+
+    /// The sum of earlier versions, in `Float` from the corner of the image.
+    func areaFromTheCorner(_ points: [CGPoint]) -> Float {
+        var area: Float = 0
+        for (i, p) in points.enumerated() {
+            let q = points[(i + 1) % points.count]
+            area = area.addingProduct(Float(p.x), Float(q.y))
+            area = area.addingProduct(-Float(p.y), Float(q.x))
+        }
+        return abs(area * 0.5)
+    }
+
+    @Test func theAreaOfAnOutlineIsTheSameAnywhereInALargeImage() {
+        let centres = [(250.0, 250.0), (1000.3, 700.9), (2500, 3300), (2800.37, 3500.61), (4000, 5000)].map { CGPoint(x: $0.0, y: $0.1) }
+        var worst: Float = 0
+        for radius in [5.0, 10, 20, 36, 70] {
+            let expected = area(outline(radius: radius, at: .zero))
+            #expect(expected > Float(2.5 * radius * radius) && expected < Float(3.5 * radius * radius))
+            for centre in centres {
+                let points = outline(radius: radius, at: centre)
+                #expect(points.count > 100)
+                #expect(abs(area(points) / expected - 1) < 1e-4, "\(radius) px at \(centre): \(area(points)), not \(expected)")
+                worst = max(worst, abs(areaFromTheCorner(points) / expected - 1))
+            }
+        }
+        // The outlines are ones the former sum got wrong by more than the tolerance.
+        #expect(worst > 1e-3)
+    }
+
+    @Test func areasInSmallImagesStayWhatTheyWere() {
+        for radius in [5.0, 10, 20, 36, 70] {
+            for centre in [CGPoint(x: 100, y: 100), CGPoint(x: 256.5, y: 256.25), CGPoint(x: 430, y: 430)] {
+                let points = outline(radius: radius, at: centre)
+                #expect(abs(area(points) / areaFromTheCorner(points) - 1) < 1e-3)
+            }
+        }
+    }
+
+    @Test func exactAndDegenerateAreasFarFromTheCorner() {
+        let square = [CGPoint(x: 4001, y: 5001), CGPoint(x: 4004, y: 5001), CGPoint(x: 4004, y: 5004), CGPoint(x: 4001, y: 5004)]
+        #expect(area(square) == 9)
+        #expect(area([CGPoint(x: 4001, y: 5001), CGPoint(x: 4004, y: 5001), CGPoint(x: 4001, y: 5006)]) == 7.5)
+        #expect(area([square[0], square[2]]) == 0)
+        #expect(area([square[0], square[0], square[0]]) == 0)
+        #expect(area([CGPoint(x: 4001, y: 5001), CGPoint(x: 4002, y: 5002), CGPoint(x: 4007, y: 5007)]) == 0)
+    }
+
     @Test func ellipseAndMaskAreas() {
         #expect(ROIPlanarGeometry.area(ofEllipseWithHalfSize: CGSize(width: 2, height: 3)) == Float(Double.pi * 6))
         let mask: [UInt8] = [0, 255, 1, 0, 0, 9]
@@ -70,6 +128,18 @@ import Testing
         #expect(length == 3 + 5)   // 3, then 4 by 3 across two slices of 1.5 mm
     }
 
+    @Test func lengthDirectionsAndCalibratedAngles() {
+        let o = CGPoint.zero, x = CGPoint(x: 4, y: 0), diagonal = CGPoint(x: 4, y: 4)
+        #expect(!ROIPlanarGeometry.definesDirection(from: o, to: o))
+        #expect(!ROIPlanarGeometry.definesDirection(from: CGPoint(x: CGFloat.nan, y: 0), to: x))
+        #expect(ROIPlanarGeometry.definesDirection(from: o, to: diagonal))
+        for (a, b) in [(diagonal, o), (o, diagonal)] {
+            let angle = ROIPlanarGeometry.acuteAngle(betweenLine: a, b, andLine: o, x, spacingX: 2, spacingY: 1)
+            #expect(abs(angle - 26.56505) < 0.0001)
+            #expect(ROIPlanarGeometry.acuteAngle(betweenLine: a, b, andLine: o, x, spacingX: 0, spacingY: 0) == 45)
+        }
+    }
+
     @Test func angles() {
         let vertex = CGPoint(x: 0, y: 0)
         #expect(abs(ROIPlanarGeometry.angle(at: vertex, from: CGPoint(x: 1, y: 0), to: CGPoint(x: 0, y: 1), spacingX: 0, spacingY: 0) - 90) < 1e-4)
@@ -83,6 +153,67 @@ import Testing
         let acute = ROIPlanarGeometry.acuteAngle(betweenLine: vertex, CGPoint(x: 10, y: 0), andLine: vertex, CGPoint(x: -10, y: 3),
                                                  spacingX: 0, spacingY: 0)
         #expect(abs(Double(acute) - atan(0.3) * 180 / .pi) < 1e-4)
+    }
+
+    /// The angle as it was computed before the cosine was limited.
+    func angleWithoutLimit(at vertex: CGPoint, from a: CGPoint, to b: CGPoint, spacing: Double) -> Float {
+        let s = spacing != 0 ? Double(Float(spacing)) : 1
+        let ax = Float((-(vertex.x * s)).addingProduct(a.x, s)), ay = Float((-(vertex.y * s)).addingProduct(a.y, s))
+        let bx = Float((-(vertex.x * s)).addingProduct(b.x, s)), by = Float((-(vertex.y * s)).addingProduct(b.y, s))
+        let dot = (ay * by).addingProduct(ax, bx)
+        let lengths = Double((ay * ay).addingProduct(ax, ax)).squareRoot() * Double((by * by).addingProduct(bx, bx)).squareRoot()
+        return Float(acos(Double(Float(Double(dot) / lengths))) / Double(Float(Double.pi / 180.0)))
+    }
+
+    @Test func alignedPointsMakeAStraightAngleOrNone() {
+        func angle(_ vertex: CGPoint, _ a: CGPoint, _ b: CGPoint, _ spacing: Double) -> Float {
+            ROIPlanarGeometry.angle(at: vertex, from: a, to: b, spacingX: spacing, spacingY: spacing)
+        }
+        let vertex = CGPoint(x: 100, y: 100)
+        #expect(angle(vertex, CGPoint(x: 91, y: 91), CGPoint(x: 163, y: 163), 0.7) == 180)
+        var limited = 0, wrong: [String] = []
+        for spacing in [0.7, 0.488, 0.35, 0] {
+            #expect(angle(vertex, vertex, CGPoint(x: 5, y: 7), spacing) == 0)
+            #expect(angle(vertex, CGPoint(x: 5, y: 7), vertex, spacing) == 0)
+            #expect(angle(vertex, vertex, vertex, spacing) == 0)
+            for (dx, dy) in [(1.0, 0.0), (0, 1), (1, 1), (3, -7), (-2.3, 0.9)] {
+                for i in 1...40 {
+                    for j in 1...40 {
+                        let from = Double(i) * 1.37, to = Double(j) * 0.83
+                        let a = CGPoint(x: vertex.x + dx * from, y: vertex.y + dy * from)
+                        for (side, expected) in [(1.0, Float(0)), (-1, 180)] {
+                            let b = CGPoint(x: vertex.x + side * dx * to, y: vertex.y + side * dy * to)
+                            let value = angle(vertex, a, b, spacing)
+                            let former = angleWithoutLimit(at: vertex, from: a, to: b, spacing: spacing)
+                            if former.isNaN { limited += 1 }
+                            // A cosine one step from 1 is an angle of 0.03 degrees.
+                            if !(abs(value - expected) < 0.05) || !(former.isNaN || value == former) {
+                                wrong.append("\(a) \(b) \(spacing): \(value), not \(expected); it was \(former)")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #expect(wrong.isEmpty, "\(wrong.count), the first \(wrong.first ?? "")")
+        #expect(limited > 100)   // the points are ones that were not a number
+    }
+
+    @Test func otherAnglesKeepEveryBit() {
+        let vertex = CGPoint(x: 212.25, y: 187.6)
+        var changed: [String] = []
+        for spacing in [0.7, 0.488, 0.35, 0] {
+            for i in 0..<60 {
+                for j in 0..<60 {
+                    let a = CGPoint(x: vertex.x + 31.7 * cos(Double(i) * 0.11), y: vertex.y + 31.7 * sin(Double(i) * 0.11))
+                    let b = CGPoint(x: vertex.x + 58.3 * cos(Double(j) * 0.13), y: vertex.y + 58.3 * sin(Double(j) * 0.13))
+                    let former = angleWithoutLimit(at: vertex, from: a, to: b, spacing: spacing)
+                    let value = ROIPlanarGeometry.angle(at: vertex, from: a, to: b, spacingX: spacing, spacingY: spacing)
+                    if !former.isNaN && value.bitPattern != former.bitPattern { changed.append("\(a) \(b) \(spacing): \(value), not \(former)") }
+                }
+            }
+        }
+        #expect(changed.isEmpty, "\(changed.count), the first \(changed.first ?? "")")
     }
 
     /// The Cobb's Angle ROI: two lines, the acute angle between them and the
@@ -127,6 +258,26 @@ import Testing
         #expect(ROIPlanarGeometry.projection(onSegment: start, end, of: CGPoint(x: 15, y: -2)) == CGPoint(x: 15, y: 0))
     }
 
+    @Test func aClickBeyondASegmentIsNotOnItHoweverSmallTheImageIsShown() {
+        let start = CGPoint(x: 1000, y: 1000), end = CGPoint(x: 1000, y: 3000)
+        for scale: Float in [6, 1, 0.05, 0.04, 0.01] {
+            func isOn(_ x: Double, _ y: Double) -> Bool {
+                ROIPlanarGeometry.isOnSegment(CGPoint(x: x, y: y), from: start, to: end, scale: scale, radius: 5)
+            }
+            #expect(isOn(1000, 1000) && isOn(1000, 2000) && isOn(1000, 3000))
+            #expect(isOn(1000 + 4.9 / Double(scale), 2000) && isOn(1000 - 4.9 / Double(scale), 2000))
+            #expect(!isOn(1000 + 5.1 / Double(scale), 2000))
+            // In line with it past either end, and far away beside no part of it.
+            #expect(!isOn(1000, 3100) && !isOn(1000, 900) && !isOn(8000, 9000) && !isOn(20, 40))
+        }
+        // The distance the plugins get there stays 100, which so small an image shows as 4 points.
+        var distance: Float = 0
+        #expect(ROIPlanarGeometry.distance(from: CGPoint(x: 8000, y: 9000), toSegmentFrom: start, to: end, distance: &distance) == 0)
+        #expect(distance == 100 && distance * 0.04 < 5)
+        // A segment of no length has no side to click on.
+        #expect(!ROIPlanarGeometry.isOnSegment(end, from: start, to: start, scale: 0.04, radius: 5))
+    }
+
     @Test func centroidAndOutlines() {
         let square = [CGPoint(x: 0, y: 0), CGPoint(x: 4, y: 0), CGPoint(x: 4, y: 2), CGPoint(x: 0, y: 2)]
         #expect(square.withUnsafeBufferPointer { ROIPlanarGeometry.centroid(of: $0.baseAddress, count: 4) } == CGPoint(x: 2, y: 1))
@@ -148,6 +299,47 @@ import Testing
         #expect(ROIPlanarGeometry.resample([], count: 3).isEmpty && ROIPlanarGeometry.resample(square, count: 0).isEmpty)
         #expect(ROIPlanarGeometry.length(between: CGPoint(x: 0, y: 0), and: CGPoint(x: 6, y: 8)) == 10)
         #expect(ROIPlanarGeometry.point(between: CGPoint(x: 0, y: 0), and: CGPoint(x: 10, y: 20), ratio: 0.25) == CGPoint(x: 2.5, y: 5))
+    }
+
+    @Test func contourInterpolationPreservesAreaAndTranslation() {
+        let square = [CGPoint(x: 10, y: 10), CGPoint(x: 30, y: 10), CGPoint(x: 30, y: 30), CGPoint(x: 10, y: 30)]
+        for step in [1, -1] {
+            for start in square.indices {
+                let shifted = square.indices.map { i in
+                    let p = square[(start + 4 + step * i) % 4]
+                    return CGPoint(x: p.x + 8, y: p.y - 4)
+                }
+                for ratio: Float in [0, 0.25, 0.5, 1] {
+                    let result = ROIPlanarGeometry.interpolatedContour(from: square, to: shifted, closed: true, ratio: ratio)
+                    let center = result.withUnsafeBufferPointer { ROIPlanarGeometry.centroid(of: $0.baseAddress, count: $0.count) }
+                    #expect(result.count == 4 && area(result) == 400)
+                    #expect(center == CGPoint(x: 20 + 8 * CGFloat(ratio), y: 20 - 4 * CGFloat(ratio)))
+                }
+            }
+        }
+    }
+
+    @Test func verticesArePairedOnlyWhenBothOutlinesHaveAsMany() {
+        let triangle = [CGPoint(x: 0, y: 0), CGPoint(x: 20, y: 0), CGPoint(x: 20, y: 6)]
+        #expect(ROIPlanarGeometry.pairsVertices(of: triangle, and: triangle.reversed(), closed: true))
+        #expect(!ROIPlanarGeometry.pairsVertices(of: triangle, and: triangle + [CGPoint(x: 0, y: 6)], closed: true))
+        // A double click ends an outline with its last vertex twice, and a
+        // closed one may repeat its first: neither is a vertex more.
+        #expect(ROIPlanarGeometry.pairsVertices(of: triangle, and: triangle + [triangle[2], triangle[0]], closed: true))
+        #expect(!ROIPlanarGeometry.pairsVertices(of: triangle, and: triangle + [triangle[2], triangle[0]], closed: false))
+    }
+
+    @Test func contourInterpolationRetainsCornersWithDifferentSampling() {
+        let corner = CGPoint(x: 0, y: 0)
+        let outline = [corner, CGPoint(x: 20, y: 0), CGPoint(x: 20, y: 6), CGPoint(x: 0, y: 6)]
+        var dense = outline
+        dense.insert(CGPoint(x: 15, y: 0), at: 1)
+        let closed = ROIPlanarGeometry.interpolatedContour(from: outline, to: (dense + [corner]).reversed(), closed: true, ratio: 0.5)
+        #expect(closed == dense && area(closed) == 120)
+        let open = ROIPlanarGeometry.interpolatedContour(from: outline, to: dense.reversed(), closed: false, ratio: 0.5)
+        #expect(open == dense)
+        #expect(ROIPlanarGeometry.interpolatedContour(from: [], to: dense, closed: false, ratio: 0.5).isEmpty)
+        #expect(ROIPlanarGeometry.interpolatedContour(from: outline, to: [corner, corner, corner], closed: true, ratio: 0.5).isEmpty)
     }
 }
 

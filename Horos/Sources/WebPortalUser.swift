@@ -40,6 +40,8 @@
 import Cocoa
 import CoreData
 import CryptoKit
+import IsiXDatabase
+import IsiXHTTPServer
 import IsiXPreferences
 import Synchronization
 
@@ -90,21 +92,38 @@ fileprivate func webPortalUserReplace(_ array: NSMutableArray, _ index: Int, _ o
     array.replaceObject(at: index, with: object)
 }
 
-/// -[NSMutableDictionary setObject:forKey:] of a dictionary that may be nil (a
-/// message to nil did nothing), with a key that may be nil (which raises).
-fileprivate func webPortalUserCacheSet(_ dictionary: NSMutableDictionary?, _ object: Any, _ key: String?) {
-    guard let dictionary = dictionary else { return }
-    guard let key = key else {
-        NSException(name: .invalidArgumentException, reason: "*** -[__NSDictionaryM setObject:forKey:]: key cannot be nil", userInfo: nil).raise()
-        return
-    }
-    dictionary.setObject(object, forKey: key as NSString)
+/// What the lists of an account are kept under: the account, and all that
+/// decides what it sees. A request that began before the administrator changed
+/// the account may keep its list after the cache was emptied; those that come
+/// after do not take it. An account made again with the name of a former one is
+/// another.
+fileprivate struct PortalListingAccount: Hashable {
+    let id: URL
+    let filter: String
+    let seesOtherStudies: Bool
+    /// The studies given to it, each with its patient: a link may follow its
+    /// study to another one.
+    let given: Set<[String]>
 }
 
-/// The cache entry of `key`, if it is younger than TIMEOUT (an entry without
+/// What a list of studies in the cache is a list of. The names of the accounts
+/// and of the albums hold any text, so none of them is joined to another.
+fileprivate enum PortalListing: Hashable {
+    case everyStudy
+    case permitted(PortalListingAccount)
+    case given(PortalListingAccount)
+    case album(PortalListingAccount, name: String?)
+}
+
+/// Keeps `object` as `list` in the cache, when there is one.
+fileprivate func webPortalUserCacheSet(_ dictionary: NSMutableDictionary?, _ object: Any, _ list: PortalListing) {
+    dictionary?[list] = object
+}
+
+/// The cache entry of `list`, if it is younger than TIMEOUT (an entry without
 /// a date counts as young, as a message to nil answered 0).
-fileprivate func webPortalUserFreshEntry(_ cache: NSMutableDictionary?, _ key: String?) -> NSDictionary? {
-    guard let key = key, let entry = cache?.object(forKey: key) as? NSDictionary else { return nil }
+fileprivate func webPortalUserFreshEntry(_ cache: NSMutableDictionary?, _ list: PortalListing) -> NSDictionary? {
+    guard let entry = cache?[list] as? NSDictionary else { return nil }
     return ((entry.object(forKey: "date") as? NSDate)?.timeIntervalSinceNow ?? 0) > -TIMEOUT ? entry : nil
 }
 
@@ -183,8 +202,10 @@ fileprivate func webPortalUserSendNil(_ object: Any, _ selector: Selector) -> An
 /// leave one half of a property to Core Data.
 ///
 /// The password is stored as before: -convertPasswordToHashIfNeeded replaces
-/// it by HASHPASSWORD and keeps in passwordHash the hexadecimal SHA-1
-/// (CryptoKit's SHA-1, -[NSData hex]) of the UTF-8 bytes of password + name.
+/// it by HASHPASSWORD. What passwordHash keeps is made by PortalPasswordDigest
+/// from the hexadecimal SHA-1 (CryptoKit's SHA-1, -[NSData hex]) of the UTF-8
+/// bytes of password + name, which the browser sends to sign in and which was
+/// itself kept there before.
 @objc(WebPortalUser)
 public final class WebPortalUser: NSManagedObject {
     /// The password generator, and the cache of the studies of each user:
@@ -228,7 +249,7 @@ public final class WebPortalUser: NSManagedObject {
         }
         set {
             if newValue?.boolValue ?? false {
-                self.setValue(Date(timeIntervalSinceReferenceDate: Date.timeIntervalSinceReferenceDate + Double(PreferencesSource.process.preferences[NetworkPreferences.temporaryUserDuration] * 60 * 60 * 24)), forKey: "deletionDate")
+                self.setValue(WebPortalUser.defaultDeletionDate(), forKey: "deletionDate")
             }
             self.willChangeValue(forKey: "autoDelete")
             self.setPrimitiveValue(newValue, forKey: "autoDelete")
@@ -240,6 +261,20 @@ public final class WebPortalUser: NSManagedObject {
     @NSManaged public var canSeeAlbums: NSNumber!
     @NSManaged public var creationDate: Date!
     @NSManaged public var deletionDate: Date!
+
+    /// When an account made temporary now ends, by the preferences.
+    static func defaultDeletionDate() -> Date {
+        Date(timeIntervalSinceNow: Double(PreferencesSource.process.preferences[NetworkPreferences.temporaryUserDuration] * 60 * 60 * 24))
+    }
+
+    /// The date the account's page offers: the one the account has or, when it
+    /// has none ahead, the one it would get. An account made in the settings
+    /// has no date until it is made temporary.
+    var proposedDeletionDate: Date {
+        if let deletionDate, deletionDate.timeIntervalSinceNow > 0 { return deletionDate }
+        return WebPortalUser.defaultDeletionDate()
+    }
+
     @NSManaged public var downloadZIP: NSNumber!
 
     @objc public var email: String! {
@@ -277,7 +312,12 @@ public final class WebPortalUser: NSManagedObject {
                     NSLog("------- WebPortalUser : name changed -> password reset")
                     self.generatePassword()
 
-                    NotificationCenter.default.post(name: NSNotification.Name("WebPortalUsernameChanged"), object: self)
+                    // The settings window observes it on the main thread, and
+                    // the pages rename an account on the thread of their
+                    // connection. At once when this is the main thread.
+                    NotificationCenter.default.performSelector(onMainThread: #selector(NotificationCenter.post(_:)),
+                                                               with: NSNotification(name: NSNotification.Name("WebPortalUsernameChanged"), object: self),
+                                                               waitUntilDone: Thread.isMainThread)
                 }
 
                 self.willChangeValue(forKey: "name")
@@ -378,6 +418,12 @@ public final class WebPortalUser: NSManagedObject {
     public override func awakeFromInsert() {
         super.awakeFromInsert()
 
+        // Core Data also inserts again an account whose deletion is rolled
+        // back. It is in the file and keeps what it has there: a name and a
+        // password made here would not count as changes, and the next save of
+        // the account would write them.
+        guard self.objectID.isTemporaryID else { return }
+
         if self.primitiveValue(forKey: "passwordCreationDate") == nil {
             self.setPrimitiveValue(Date(), forKey: "passwordCreationDate")
         }
@@ -414,13 +460,41 @@ public final class WebPortalUser: NSManagedObject {
                 // -stringByAppendingString: nil raises, as it did.
                 joined = webPortalUserSendNil(password!, #selector(NSString.appending(_:))) as! NSString
             }
-            self.passwordHash = (joined.data(using: String.Encoding.utf8.rawValue).map { Data(Insecure.SHA1.hash(data: $0)) } as NSData?)?.hex()
+            let digest = (joined.data(using: String.Encoding.utf8.rawValue).map { Data(Insecure.SHA1.hash(data: $0)) } as NSData?)?.hex()
+            self.passwordHash = digest.map { PortalPasswordDigest.stored(for: $0) }
 
             self.willChangeValue(forKey: "password")
             self.setPrimitiveValue(HASHPASSWORD, forKey: "password")
             self.didChangeValue(forKey: "password")
 
             NSLog("---- Convert password to hash string. Delete original password for user: %@", (self.name as NSString?) ?? "(null)")
+        } else if let former = self.passwordHash, PortalPasswordDigest.isFormer(former) {
+            self.passwordHash = PortalPasswordDigest.stored(for: former)
+        }
+    }
+
+    /// Whether `digest`, which a browser sent, is that of the account's password.
+    /// When it is, a password typed in the settings leaves the file at once: a
+    /// sign-in with a second factor goes on in another request, which starts
+    /// from the file, and the password would stay there for good.
+    func hasPassword(withDigest digest: String) -> Bool {
+        self.convertPasswordToHashIfNeeded()
+        guard PortalPasswordDigest.matches(digest, stored: self.passwordHash) else { return false }
+        if hasChanges, !objectID.isTemporaryID { try? managedObjectContext?.save() }
+        return true
+    }
+
+    /// Converts the accounts that still keep the digest the browser sends: a
+    /// copy of the file of the accounts signed in with it. The password stays
+    /// the same. An account that cannot be saved now is converted when it signs in.
+    class func convertFormerPasswords(in context: NSManagedObjectContext) {
+        context.performAndWait {
+            let request = NSFetchRequest<WebPortalUser>(entityName: WebPortalDatabaseUserEntityName)
+            request.predicate = NSPredicate(format: "passwordHash != nil")
+            for account in (try? context.fetch(request)) ?? [] {
+                guard let former = account.passwordHash, PortalPasswordDigest.isFormer(former) else { continue }
+                _ = context.savePortalChange(to: [account]) { account.convertPasswordToHashIfNeeded() }
+            }
         }
     }
 
@@ -450,8 +524,7 @@ public final class WebPortalUser: NSManagedObject {
                 throw NSError.osirixError(withCode: -31, localizedDescription: NSLocalizedString("Password cannot contain only the same character.", comment: ""))
             }
 
-            // -commonPrefixWithString:nil options: answers an empty prefix.
-            if password2validate.length - (password2validate.commonPrefix(with: self.name ?? "", options: .caseInsensitive) as NSString).length < 4 {
+            if WebPortalUser.isPassword(password2validate, tooCloseTo: self.name) {
                 throw NSError.osirixError(withCode: -31, localizedDescription: NSLocalizedString("Password needs to be different from the user name.", comment: ""))
             }
 
@@ -473,6 +546,11 @@ public final class WebPortalUser: NSManagedObject {
         }
     }
 
+    /// Whether too little of the password is left without the name it begins with.
+    private static func isPassword(_ password: NSString, tooCloseTo name: String?) -> Bool {
+        password.length - (password.commonPrefix(with: name ?? "", options: .caseInsensitive) as NSString).length < 4
+    }
+
     @objc(validateDownloadZIP:error:)
     public func validateDownloadZIP(_ value: AutoreleasingUnsafeMutablePointer<NSNumber?>!) throws {
         if (value.pointee?.boolValue ?? false) && !AppController.hasMacOSXSnowLeopard() {
@@ -482,8 +560,19 @@ public final class WebPortalUser: NSManagedObject {
 
     @objc(validateName:error:)
     public func validateName(_ value: AutoreleasingUnsafeMutablePointer<NSString?>!) throws {
+        try self.validateName(value, password: self.password)
+    }
+
+    /// Whether the account may have that name with `password`, which it keeps
+    /// when it is not a hash yet: the two are compared here as well, or the
+    /// account is refused only when all the accounts are saved.
+    func validateName(_ value: AutoreleasingUnsafeMutablePointer<NSString?>!, password: String?) throws {
         if (value.pointee?.length ?? 0) < 2 {
             throw NSError.osirixError(withCode: -31, localizedDescription: NSLocalizedString("Name needs to be at least 2 characters long.", comment: ""))
+        }
+
+        if let password, !password.isEmpty, password != HASHPASSWORD, WebPortalUser.isPassword(password as NSString, tooCloseTo: value.pointee as String?) {
+            throw NSError.osirixError(withCode: -31, localizedDescription: NSLocalizedString("Password needs to be different from the user name.", comment: ""))
         }
 
         var duplicate = false
@@ -580,10 +669,10 @@ public final class WebPortalUser: NSManagedObject {
                     return
                 }
 
-                let userID = (self.name as NSString?)?.appending(" specificStudies")
+                let list = PortalListing.given(self.listingAccount)
 
                 HorosObjCException.synchronized(WebPortalUser.studiesForUserCache) {
-                    if userID != nil, let entry = webPortalUserFreshEntry(WebPortalUser.studiesForUserCache, userID) { // one hour
+                    if let entry = webPortalUserFreshEntry(WebPortalUser.studiesForUserCache, list) { // one hour
                         let dicomDBContext = WebPortal.default()?.threadDicomDatabase()
 
                         specificArray = webPortalUserCachedObjects(entry, dicomDBContext)
@@ -594,7 +683,7 @@ public final class WebPortalUser: NSManagedObject {
                     var studiesArray: NSArray? = nil
 
                     HorosObjCException.synchronized(WebPortalUser.studiesForUserCache) {
-                        if let entry = webPortalUserFreshEntry(WebPortalUser.studiesForUserCache, "all DB studies") {
+                        if let entry = webPortalUserFreshEntry(WebPortalUser.studiesForUserCache, .everyStudy) {
                             let dicomDBContext = WebPortal.default()?.threadDicomDatabase()
 
                             studiesArray = webPortalUserCachedObjects(entry, dicomDBContext)
@@ -614,7 +703,7 @@ public final class WebPortalUser: NSManagedObject {
 
                         HorosObjCException.synchronized(WebPortalUser.studiesForUserCache) {
                             if let studiesArray = studiesArray {
-                                webPortalUserCacheSet(WebPortalUser.studiesForUserCache, NSDictionary(objects: [WebPortalUser.cachedArray(for: studiesArray) as Any, Date()], forKeys: ["array" as NSString, "date" as NSString]), "all DB studies")
+                                webPortalUserCacheSet(WebPortalUser.studiesForUserCache, NSDictionary(objects: [WebPortalUser.cachedArray(for: studiesArray) as Any, Date()], forKeys: ["array" as NSString, "date" as NSString]), .everyStudy)
                             }
                         }
 
@@ -640,18 +729,13 @@ public final class WebPortalUser: NSManagedObject {
                                     newSpecificArray.add(o)
                                 }
                             }
-                        } else if (obj?.count ?? 0) == 0 {
-                            // It means this study doesnt exist in the entire DB -> remove it from this user list
-                            NSLog("This study is not longer available in the DB -> delete it : %@", (study.value(forKey: "patientUID") as? NSObject) ?? ("(null)" as NSString))
-                            self.managedObjectContext?.delete(study)
-                            _ = try? self.managedObjectContext?.save()
                         }
+                        // An absent local result may be federated or temporarily
+                        // unavailable. Listing studies never revokes a share.
                     }
 
                     HorosObjCException.synchronized(WebPortalUser.studiesForUserCache) {
-                        if userID != nil {
-                            webPortalUserCacheSet(WebPortalUser.studiesForUserCache, NSDictionary(objects: [WebPortalUser.cachedArray(for: newSpecificArray) as Any, Date()], forKeys: ["array" as NSString, "date" as NSString]), userID as String?)
-                        }
+                        webPortalUserCacheSet(WebPortalUser.studiesForUserCache, NSDictionary(objects: [WebPortalUser.cachedArray(for: newSpecificArray) as Any, Date()], forKeys: ["array" as NSString, "date" as NSString]), list)
                     }
                 }
             }
@@ -672,6 +756,30 @@ public final class WebPortalUser: NSManagedObject {
         }
 
         return specificArray
+    }
+
+    private var listingAccount: PortalListingAccount {
+        PortalListingAccount(id: objectID.uriRepresentation(), filter: studyPredicate ?? "",
+                             seesOtherStudies: canAccessPatientsOtherStudies?.boolValue ?? false,
+                             given: Set((studies ?? []).compactMap { $0 as? WebPortalStudy }.map { [$0.objectID.uriRepresentation().absoluteString, $0.patientUID ?? ""] }))
+    }
+
+    /// Whether the row of this account is still in the database. The object of
+    /// a deleted account answers nil for every attribute, and an account
+    /// without a filter is one that sees every study. Reading the name comes
+    /// first: only then does Core Data find that the row is gone.
+    var isExistingAccount: Bool {
+        return name?.isEmpty == false && !isDeleted && managedObjectContext != nil
+    }
+
+    /// The account `id` in `context`, asked of the store: an object the context
+    /// already holds outlives a row deleted through another context. Nil for
+    /// an account that was deleted.
+    class func existing(_ id: NSManagedObjectID, in context: NSManagedObjectContext) -> WebPortalUser? {
+        let request = NSFetchRequest<WebPortalUser>(entityName: WebPortalDatabaseUserEntityName)
+        request.predicate = NSPredicate(format: "SELF == %@", id)
+        guard let account = (try? context.fetch(request))?.first, account.isExistingAccount else { return nil }
+        return account
     }
 
     @objc(studiesForPredicate:)
@@ -714,6 +822,12 @@ public final class WebPortalUser: NSManagedObject {
 
     @objc(studiesForUser:predicate:sortBy:fetchLimit:fetchOffset:numberOfStudies:)
     public class func studies(for user: WebPortalUser!, predicate: NSPredicate!, sortBy sortValue: String!, fetchLimit: Int32, fetchOffset: Int32, numberOfStudies: UnsafeMutablePointer<Int32>!) -> [Any]! {
+        // No user is a portal without sign-in, which shows every study.
+        if let user, !user.isExistingAccount {
+            numberOfStudies?.pointee = 0
+            return []
+        }
+
         var studiesArray: NSArray? = nil
         var predicate: NSPredicate? = predicate
 
@@ -736,10 +850,10 @@ public final class WebPortalUser: NSManagedObject {
                         observeObjectChangesOnce()
                     }
 
-                    let userID = user.name
+                    let list = PortalListing.permitted(user.listingAccount)
 
                     HorosObjCException.synchronized(studiesForUserCache) {
-                        if user != nil, let entry = webPortalUserFreshEntry(studiesForUserCache, userID) {
+                        if user != nil, let entry = webPortalUserFreshEntry(studiesForUserCache, list) {
                             studiesArray = webPortalUserCachedObjects(entry, dicomDBContext)
                         }
                     }
@@ -749,7 +863,7 @@ public final class WebPortalUser: NSManagedObject {
 
                         HorosObjCException.synchronized(studiesForUserCache) {
                             if user != nil, let studiesArray = studiesArray {
-                                webPortalUserCacheSet(studiesForUserCache, NSDictionary(objects: [WebPortalUser.cachedArray(for: studiesArray) as Any, Date()], forKeys: ["array" as NSString, "date" as NSString]), userID)
+                                webPortalUserCacheSet(studiesForUserCache, NSDictionary(objects: [WebPortalUser.cachedArray(for: studiesArray) as Any, Date()], forKeys: ["array" as NSString, "date" as NSString]), list)
                             }
                         }
                     }
@@ -837,6 +951,72 @@ public final class WebPortalUser: NSManagedObject {
         return WebPortalUser.studies(for: user, album: albumName, sortBy: sortValue, fetchLimit: 0, fetchOffset: 0, numberOfStudies: nil)
     }
 
+    /// Whether studiesForUser:predicate: has `study` for `user`, asked of the
+    /// store for this study alone. Every image of a page asks it: a list grows
+    /// with the studies the account sees, and its cache has one lock for all
+    /// the connections. Called in the queue of the study's context.
+    class func lists(_ study: DicomStudy, for user: WebPortalUser?) -> Bool {
+        // No user is a portal without sign-in, which shows every study.
+        if let user, !user.isExistingAccount { return false }
+        guard let context = study.managedObjectContext else { return false }
+
+        /// A study of the store that meets them all. A filter the store refuses
+        /// raises, or answers no study, as it does for the list.
+        func exists(_ conditions: NSPredicate...) -> Bool {
+            let request = NSFetchRequest<NSManagedObjectID>()
+            request.entity = study.entity
+            request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: conditions)
+            request.resultType = .managedObjectIDResultType
+            request.fetchLimit = 1
+            return ((try? context.fetch(request)) ?? []).isEmpty == false
+        }
+        // By its number: Core Data may write a fetch in the log.
+        let itself = NSPredicate(format: "SELF == %@", study.objectID)
+        var answer = false
+
+        do {
+            try HorosObjCException.perform {
+                guard let user, let filter = user.studyPredicate, !filter.isEmpty else {
+                    answer = exists(itself)
+                    return
+                }
+                if user.isGiven(study) {
+                    answer = exists(itself)
+                    return
+                }
+
+                let permitted = DicomDatabase.predicate(forSmartAlbumFilter: filter) ?? NSPredicate(value: true)
+                // The filter of a new account, which shows nothing whatever the
+                // study: Core Data logs each fetch it knows to be false.
+                if let constant = permitted as? NSComparisonPredicate, constant.leftExpression.expressionType == .constantValue,
+                   constant.rightExpression.expressionType == .constantValue, !constant.evaluate(with: nil) { return }
+                if exists(itself, permitted) {
+                    answer = true
+                    return
+                }
+
+                if user.canAccessPatientsOtherStudies?.boolValue ?? false, let patientUID = study.patientUID {
+                    answer = exists(NSPredicate(format: "patientUID == %@", patientUID), permitted) && exists(itself)
+                }
+            }
+        } catch {
+            NSLog("Error: [WebPortalUser lists:for:] %@", webPortalUserCaught(error))
+            return false
+        }
+        return answer
+    }
+
+    /// Whether `study` was given to this account or, when the account may see
+    /// the other studies of its patients, is of the patient of one that was.
+    func isGiven(_ study: DicomStudy) -> Bool {
+        let otherStudies = canAccessPatientsOtherStudies?.boolValue ?? false
+        return (studies ?? []).contains { link in
+            guard let link = link as? WebPortalStudy, let patientUID = link.patientUID, let studyUID = link.studyInstanceUID,
+                  otherStudies || studyUID == study.studyInstanceUID else { return false }
+            return NSPredicate(format: "patientUID BEGINSWITH[cd] %@", patientUID).evaluate(with: study)
+        }
+    }
+
     @objc(managedObjectChangedNotificationReceived:)
     public class func managedObjectChangedNotificationReceived(_ n: Notification) {
         HorosObjCException.synchronized(studiesForUserCache) {
@@ -889,6 +1069,11 @@ public final class WebPortalUser: NSManagedObject {
 
     @objc(studiesForUser:album:sortBy:fetchLimit:fetchOffset:numberOfStudies:)
     public class func studies(for user: WebPortalUser!, album albumName: String!, sortBy sortValue: String!, fetchLimit: Int32, fetchOffset: Int32, numberOfStudies: UnsafeMutablePointer<Int32>!) -> [Any]! {
+        if let user, !user.isExistingAccount {
+            numberOfStudies?.pointee = 0
+            return []
+        }
+
         var studiesArray: NSArray? = nil
         var albumArray: NSArray? = nil
 
@@ -896,11 +1081,10 @@ public final class WebPortalUser: NSManagedObject {
             observeObjectChangesOnce()
         }
 
-        // -stringByAppendingFormat: @" %@", as before: a nil album reads "(null)".
-        let userID = (user?.name as NSString?)?.appending(" " + (albumName ?? "(null)"))
+        let list = user.map { PortalListing.album($0.listingAccount, name: albumName) }
 
         HorosObjCException.synchronized(studiesForUserCache) {
-            if user != nil, let entry = webPortalUserFreshEntry(studiesForUserCache, userID) {
+            if let list, let entry = webPortalUserFreshEntry(studiesForUserCache, list) {
                 let dicomDBContext = WebPortal.default()?.threadDicomDatabase()
 
                 studiesArray = webPortalUserCachedObjects(entry, dicomDBContext)
@@ -970,7 +1154,7 @@ public final class WebPortalUser: NSManagedObject {
                                     } else if preferences[WebPortalPreferences.prefersStudyWithMoreImages] {
                                         let index = (mutableStudiesArray.value(forKey: "studyInstanceUID") as? NSArray)?.index(of: distantUID as Any) ?? NSNotFound
 
-                                        if index != NSNotFound && ((webPortalUserSend(mutableStudiesArray.object(at: index), NSSelectorFromString("rawNoFiles")) as? NSNumber)?.int32Value ?? 0) < ((webPortalUserSend(distantStudy, NSSelectorFromString("noFiles")) as? NSNumber)?.int32Value ?? 0) {
+                                        if index != NSNotFound && StudyListItem.hasMoreFiles(distantStudy, than: mutableStudiesArray.object(at: index)) {
                                             mutableStudiesArray.replaceObject(at: index, with: distantStudy)
                                         }
                                     }
@@ -1011,8 +1195,8 @@ public final class WebPortalUser: NSManagedObject {
             studiesArray = sortedAlbumStudies(studiesArray, sortValue)
 
             HorosObjCException.synchronized(studiesForUserCache) {
-                if user != nil, let studiesArray = studiesArray {
-                    webPortalUserCacheSet(studiesForUserCache, NSDictionary(objects: [WebPortalUser.cachedArray(for: studiesArray) as Any, Date()], forKeys: ["array" as NSString, "date" as NSString]), userID as String?)
+                if let list, let studiesArray = studiesArray {
+                    webPortalUserCacheSet(studiesForUserCache, NSDictionary(objects: [WebPortalUser.cachedArray(for: studiesArray) as Any, Date()], forKeys: ["array" as NSString, "date" as NSString]), list)
                 }
             }
         }
@@ -1076,4 +1260,55 @@ extension WebPortalUser {
 
     @objc(removeRecentStudies:)
     @NSManaged public func removeRecentStudies(_ value: Set<AnyHashable>!)
+}
+
+/// Why the accounts changed in the settings window are not in the file of the
+/// portal. Core Data saves them together: one it refuses keeps back the
+/// others, accounts deleted or restricted included, which the connections of
+/// the portal go on admitting.
+struct WebPortalAccountsRefusal {
+    /// The accounts that are refused, each with why. None when it is the file
+    /// that cannot be written.
+    let accounts: [(account: WebPortalUser, reason: String)]
+    let explanation: String
+
+    /// Saves the accounts of `database`. Nil when they are in the file.
+    init?(saving database: WebPortalDatabase) {
+        // Without a context the file was not opened, and nothing was changed.
+        guard let context = database.managedObjectContext else { return nil }
+        // An account may have signed in, or opened a study, on a connection
+        // since the window read it: what was changed in the window is saved
+        // over that, and the rest stays as the connection left it.
+        let policy = context.mergePolicy
+        context.mergePolicy = NSMergePolicy(merge: .mergeByPropertyObjectTrumpMergePolicyType)
+        defer { context.mergePolicy = policy }
+        var error: NSError?
+        if database.save(&error) { return nil }
+
+        accounts = context.insertedObjects.union(context.updatedObjects).compactMap { $0 as? WebPortalUser }
+            .sorted { ($0.name ?? "") < ($1.name ?? "") }
+            .compactMap { account in WebPortalAccountsRefusal.reason(against: account).map { (account, $0) } }
+        explanation = accounts.isEmpty ? error.map { WebPortalAccountsRefusal.reasons(in: $0).joined(separator: " ") } ?? ""
+            : accounts.map { "\($0.account.name ?? ""): \($0.reason)" }.joined(separator: "\n")
+    }
+
+    private static func reason(against account: WebPortalUser) -> String? {
+        do {
+            if account.isInserted { try account.validateForInsert() } else { try account.validateForUpdate() }
+            return nil
+        } catch {
+            return reasons(in: error as NSError).joined(separator: " ")
+        }
+    }
+
+    /// The reasons an error holds, each once: the name and the password refuse
+    /// each other with the same words. Several come in an error that only says
+    /// that they are several.
+    private static func reasons(in error: NSError) -> [String] {
+        let several = error.coreDataDetails
+        guard !several.isEmpty else { return [error.localizedDescription] }
+        return several.flatMap { reasons(in: $0) }.reduce(into: []) { found, reason in
+            if !found.contains(reason) { found.append(reason) }
+        }
+    }
 }

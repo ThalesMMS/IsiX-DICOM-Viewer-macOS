@@ -17,8 +17,8 @@ import UniformTypeIdentifiers
 // other top-level objects, for the life of the process; the list's contextual
 // menu targets `shared`, since a menu item does not keep its target.
 // File > Import > Import Images and PDFs into Selected Study… converts the
-// JPEG, PNG, TIFF and PDF files chosen in an open panel into new series of
-// the selected study (StudyFileImporter). It is enabled only when one row of
+// JPEG, PNG, TIFF, HEIC and PDF files chosen in an open panel into new series
+// of the selected study (StudyFileImporter). It is enabled only when one row of
 // the list is selected and its study can take files: a local database that
 // is not read-only, a study neither distant nor locked.
 // File > Import > Import Images and PDFs as New Study…, made in code right
@@ -42,7 +42,8 @@ final class DatabaseStudyCommands: NSObject, NSMenuItemValidation {
     private var browser: BrowserController? { BrowserDatabaseSource.process.processGraph.currentBrowser }
 
     /// File > Import > Import Images and PDFs into Selected Study…: an open
-    /// panel of JPEG, PNG, TIFF and PDF files, which go into the selected study.
+    /// panel of JPEG, PNG, TIFF, HEIC and PDF files, which go into the selected
+    /// study.
     @IBAction @objc(importImagesAndPDFsIntoSelectedStudy:)
     func importImagesAndPDFsIntoSelectedStudy(_ sender: Any?) {
         guard let browser, let study = StudyFileImporter.selectedStudy(in: browser) else {
@@ -53,7 +54,7 @@ final class DatabaseStudyCommands: NSObject, NSMenuItemValidation {
         StudyFileImporter.convert(paths, into: study, browser: browser)
     }
 
-    /// The open panel of the JPEG, PNG, TIFF and PDF files to import; nil
+    /// The open panel of the JPEG, PNG, TIFF, HEIC and PDF files to import; nil
     /// when none was chosen.
     private static func chooseFiles() -> [String]? {
         let panel = NSOpenPanel()

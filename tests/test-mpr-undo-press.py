@@ -12,6 +12,9 @@ move a redo brought an old state back over it.
 * An entry put on the queue empties the redo queue; a press settles it at its
   end, so that a click that changes nothing keeps what can be redone.
 * A press whose release never came ends at the next press or at Cmd-Z.
+* An entry has the thickness of the slab, at the start of which the cameras
+  are: undone or done again with another thickness, which stays, the planes
+  are about the middle they had, not half the difference away.
 
 The queue's functions are compiled as MPRController.swift has them, with
 ReconstructionUndoEntries as it is and stand-ins of the planes and cameras.
@@ -57,7 +60,7 @@ controller = read('Horos/Sources/MPRController.swift')
 helper = read('Horos/Sources/ReconstructionUndoEntries.swift')
 entries = re.search(r'\n(@MainActor\nenum ReconstructionUndoEntries \{.*?\n\})\n', helper, re.S)
 PIECES = {name: block(controller, signature) for name, signature in [
-    ('add', 'public override dynamic func add(toUndoQueue string: String!)'),
+    ('add', 'public override dynamic func add(toUndoQueue string: String!)'), ('push', 'func pushUndoEntry(_ entry: Any?)'),
     ('began', 'func planePressBegan()'), ('ended', 'func planePressEnded()'),
     ('prepare', 'public dynamic func prepareObject(forUndo string: String!) -> Any!'),
     ('execute', 'private dynamic func executeUndo(_ u: NSMutableArray!)'),
@@ -68,12 +71,15 @@ if missing:
     print(f'FAIL: the 3D MPR has no press to settle its undo entry: {", ".join(missing)} not found')
     sys.exit(1)
 
+slab = re.sub(r'(?m)^import \w+\n', '', (ROOT / 'Horos/Sources/ReconstructionSlab.swift').read_text(encoding='utf-8'))
+
 HARNESS = r'''
 import AppKit
 
 final class Point3D: NSObject {
     var x: Float, y: Float, z: Float
     init(_ x: Float, _ y: Float, _ z: Float) { self.x = x; self.y = y; self.z = z }
+    static func point(withX x: Float, y: Float, z: Float) -> Point3D { Point3D(x, y, z) }
 }
 final class Camera: NSObject, NSCopying {
     var position: Point3D! = Point3D(0, 0, 300), focalPoint: Point3D! = Point3D(0, 0, 0), viewUp: Point3D! = Point3D(0, 1, 0)
@@ -90,23 +96,38 @@ final class Camera: NSObject, NSCopying {
     }
 }
 final class Plane { var camera: Camera? = Camera(); var angleMPR: Float = 0 }
-struct Key { let value: Int }
+/// The windows of the planes and their cameras: tests/test-mpr-window-level-cameras.py runs them.
+enum ReconstructionWindowLevel { static func giveToCameras(of planes: [Any?]) {}; static func giveToCameras(of planes: [Any?], inVolumeRendering: Bool) {} }
+/// The deletions of ROIs, which tests/test-mpr-roi-deletion-undo.py runs.
+@MainActor final class ReconstructionROIDeletion {
+    func undo(in window: Any) -> Bool { false }
+    func redo(in window: Any) -> Bool { false }
+}
+struct Key<Value> { let value: Value }
 enum ReconstructionPreferences { static let undoQueueSize = Key(value: 20) }
-struct Store { subscript(key: Key) -> Int { key.value } }
+enum VolumeRenderingPreferences { static let superSampling = Key<Float>(value: 1.5) }
+protocol PreferenceStore { subscript<Value>(key: Key<Value>) -> Value { get } }
+struct Store: PreferenceStore { subscript<Value>(key: Key<Value>) -> Value { key.value } }
 func addObject(_ array: NSMutableArray, _ object: Any?) { if let object { array.add(object) } }
 
 %(entries)s
+
+%(slab)s
 
 @MainActor final class MPRController {
     var undoQueue: NSMutableArray? = NSMutableArray(), redoQueue: NSMutableArray? = NSMutableArray()
     var pressInPlane = false
     weak var pressEntry: AnyObject?
     let preferenceStore = Store()
+    var _curMovieIndex: Int32 = 0, _clippingRangeMode: Int32 = 1, _clippingRangeThickness: Float = 1
     var mprView1: Plane? = Plane(), mprView2: Plane? = Plane(), mprView3: Plane? = Plane()
     func updateViewsAccordingToFrame(_ sender: Any?) {}
 
     func add(toUndoQueue string: String!)
 %(add)s
+
+    func pushUndoEntry(_ entry: Any?)
+%(push)s
 
     func planePressBegan()
 %(began)s
@@ -170,6 +191,31 @@ func expect(_ condition: Bool, _ what: @autoclosure () -> String) { if !conditio
     move(window, by: 9)
     window.undo(nil)
     expect(depth(window) == before, "the Cmd-Z of a move whose release never came left the planes at \(depth(window)), not at \(before)")
+    // The slab made thicker after a move, and thinner before the redo; the setter of the thickness keeps the middles.
+    let slabs = MPRController()
+    func middles() -> [Float] {
+        [slabs.mprView1, slabs.mprView2, slabs.mprView3].map { plane in
+            guard let position = plane?.camera?.position, let aim = plane?.camera?.focalPoint else { return .nan }
+            return position.z + (aim.z > position.z ? 1 : -1) * slabs._clippingRangeThickness * 1.5 / 2
+        }
+    }
+    func thicken(_ thickness: Float) {
+        for plane in [slabs.mprView1, slabs.mprView2, slabs.mprView3] {
+            ReconstructionSlab.keepMiddle(of: plane?.camera, from: Double(slabs._clippingRangeThickness) * 1.5, to: Double(thickness) * 1.5)
+        }
+        slabs._clippingRangeThickness = thickness
+    }
+    func near(_ a: [Float], _ b: [Float]) -> Bool { zip(a, b).allSatisfy { abs($0 - $1) < 0.001 } }
+    let first = middles()
+    press(slabs) { move(slabs, by: 5) }
+    let moved = middles()
+    expect((slabs.undoQueue?.lastObject as? NSDictionary)?["slab"] as? Double == 1.5, "an entry has not the thickness of the slab of its time")
+    thicken(20)
+    slabs.undo(nil)
+    expect(near(middles(), first), "the Cmd-Z of a move after the slab went from 1 to 20 left the middles at \(middles()), not at \(first)")
+    thicken(3)
+    slabs.redo(nil)
+    expect(near(middles(), moved), "the redo with a slab of 3 left the middles at \(middles()), not at \(moved)")
 }
 MainActor.assumeIsolated { run() }
 for failure in failures { print("FAIL: " + failure) }
@@ -179,8 +225,9 @@ exit(failures.isEmpty ? 0 : 1)
 failures = []
 with tempfile.TemporaryDirectory(prefix='horos-mpr-undo-') as directory:
     p = Path(directory)
-    (p / 'main.swift').write_text(HARNESS % dict(PIECES, entries=entries.group(1)))
-    build = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-suppress-warnings', str(p / 'main.swift'), '-o', str(p / 'test')],
+    (p / 'main.swift').write_text(HARNESS % dict(PIECES, entries=entries.group(1), slab=slab))
+    build = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-suppress-warnings', str(p / 'main.swift'),
+                            str(ROOT / 'Modules/IsiXImaging/Sources/ViewerReconstruction/MPRPlaneRules.swift'), '-o', str(p / 'test')],
                            capture_output=True, text=True)
     if build.returncode != 0:
         print(build.stderr[-4000:])
@@ -203,4 +250,4 @@ if failures:
         print('FAIL:', failure)
     sys.exit(1)
 print('PASS: in the 3D MPR a click that changes nothing leaves nothing to undo and keeps the redo, a press that moves, turns, zooms or '
-      'windows leaves one entry, and a new move or wheel step after a Cmd-Z empties the redo')
+      'windows leaves one entry, a new move or wheel step after a Cmd-Z empties the redo, and a move undone with another slab is undone about its middle')

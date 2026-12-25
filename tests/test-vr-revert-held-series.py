@@ -103,8 +103,10 @@ if 'if viewer.horos_postprocessed {' not in refusal or 'You cannot revert it.' n
 # file included, which is why only slices of the files may be read again.
 pix_loading = read('Horos/Sources/DCMPix+Loading.swift')
 dropped = method(pix_loading, '    final func revertLoading(reloadingAnnotations reloadAnnotations: Bool) {')
-if 'if self.horos_fExternalOwnedImage == nil, let image = self.horos_fImage { free(image) }' not in dropped or \
-        'self.horos_fImage = nil' not in dropped or 'horos_fExternalOwnedImage = nil' in dropped:
+release = method(read('Horos/Sources/DCMPix+ReleasedVolume.swift'), '    final func releasePixels(keepingVolume: Bool = false) {')
+if ('self.releasePixels(keepingVolume: true)' not in dropped
+        or 'if horos_fExternalOwnedImage == nil, horos_sharedPixels == nil { free(horos_fImage) }' not in release
+        or 'horos_fImage = nil' not in release or 'horos_fExternalOwnedImage = nil' in dropped + release):
     failures.append('premise: a slice\'s revert drops its pixels and keeps the volume it is decoded into')
 if 'load.externalImage = horos_fExternalOwnedImage' not in read('Horos/Sources/DCMPix+FrameLoading.swift'):
     failures.append('premise: a slice is decoded into the volume it was given')
@@ -120,7 +122,10 @@ if 'horos_loadedFileRevision = FileRevision(path: path)' not in loaded:
     failures.append('premise: a slice records the file as it was when it was decoded')
 if 'return revision.matchesDisk()' not in method(read('Horos/Sources/DCMPix.swift'), '    func loadedFileMatchesDisk() -> Bool {'):
     failures.append('premise: a slice says whether its file is still the one it was decoded from')
-if 'horos_sliceInterval = Double(pixdim[3])' not in read('Horos/Sources/DCMPix+NonDICOM.swift'):
+nifti = read('Horos/Sources/DCMPix+NonDICOM.swift')
+if ('let geometry = header.geometry(' not in nifti
+        or 'pixdim: SIMD3(pixdim.1, pixdim.2, pixdim.3)' not in nifti
+        or 'horos_sliceInterval = geometry.interval' not in nifti):
     failures.append('premise: a slice of a format that is not DICOM sets its slice interval again from its header')
 if 'horos_savedWL = load.storedWindowLevel' not in read('Horos/Sources/DCMPix+ImageAttributes.swift'):
     failures.append('premise: a DICOM slice read again takes its stored window level from its file')
@@ -170,8 +175,9 @@ order = [reading.find(part) for part in [
     'for (pix, state) in zip(slices, kept) { state.restore(into: pix) }',
     'if !GantryTiltSlices(slices: time).correct(progress: {}) { tiltGone = true }',
     'for (pix, state) in zip(slices, kept) { pix.sliceInterval = state.sliceInterval }',
+    'if !tiltGone { for pix in slices { pix.gantryTiltDegrees = corrected.floatValue } }',
     'horosAnnounceVolumes(readFromFiles: tiltGone)']]
-if 'let corrected = horosTiltCorrection() != nil' not in reading or not re.search(r'if corrected \{\s*for i in 0\.\.<Int\(maxMovieIndex\)', reading):
+if 'let corrected = horosTiltCorrection()' not in reading or not re.search(r'if let corrected \{\s*for i in 0\.\.<Int\(maxMovieIndex\)', reading):
     failures.append('-horosReadSlicesFromFiles: a gantry tilt corrected before is corrected again, every time of the volume')
 if -1 in order or order != sorted(order):
     failures.append('-horosReadSlicesFromFiles: every slice of every time dropped, decoded again into the volume, '
@@ -194,11 +200,13 @@ if not re.search(r'pix\.suvConverted = true\s*pix\.factorPET2SUV = suv\.factor\s
     failures.append('VRSliceKeptState: a slice converted again says so, with its factor and its window level in SUV')
 
 announce = method(controller, '    final func horosAnnounceVolumes(readFromFiles tiltGone: Bool? = nil) {')
-if 'for i in 0..<Int(maxMovieIndex)' not in announce or '.OsirixUpdateVolumeData, object: pixLists[i], userInfo: info' not in announce:
+one = method(controller, '    private func horosAnnounceVolume(_ phase: Int, _ info: [String: Bool]? = nil) {')
+if not re.search(r'for i in 0\.\.<Int\(maxMovieIndex\) \{\s*horosAnnounceVolume\(i, info\)\s*\}', announce) or \
+        'post(name: .OsirixUpdateVolumeData, object: pixLists[phase], userInfo: info)' not in one:
     failures.append('-horosAnnounceVolumes: every time of the volume, to the windows on it')
 
 tilt = method(controller, '    final func horosTiltCorrection() -> NSNumber? {')
-if 'horosVolumeReadAgain ? nil : GantryTiltPolicy.correctedDegrees(of: viewer2DStorage)' not in tilt:
+if 'horosVolumeReadAgain ? nil : GantryTiltPolicy.correctedDegrees(in: self)' not in tilt:
     failures.append('-horosTiltCorrection: none once the window read its slices again')
 mark = method(read('Horos/Sources/VRView+Volume.swift'), '    func tiltMarkText() -> String? {')
 if 'if horos_controller?.horosVolumeReadAgain == true { return nil }' not in mark:

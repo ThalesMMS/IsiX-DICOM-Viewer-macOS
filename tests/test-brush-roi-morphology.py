@@ -14,7 +14,17 @@ each operation is compared with a direct computation of the same operation by
 the cross: erosion 32 pixels, dilation 136. Radius 2 stays the 3 x 3 square
 (28 and 140 per slice). The elements of radii 2 to 20 are compared byte by
 byte with the Objective-C++ implementation from before that change, taken from
-history, which is also run to show that radius 1 changed nothing.
+history, which is also run to show that radius 1 changed nothing. Each
+operation leaves the ROI's statistics to be computed again: the label showed
+the area of the new mask beside the mean and the extremes of the former one.
+
+A mask that fills its texture, as a plane change, an import or a plug-in
+hands it, comes out as the same mask with room around it: vImage repeats the
+edge of the texture past it, so a tight 30 x 20 rectangle was not eroded at
+all, and opening it made it larger (816 pixels from 600). The position of the
+region on the image is compared too, with the texture's origin moved as the
+app moves it.
+
 (tests/test-itk-segmentation-equivalence.py compares the filter with the last
 Objective-C++ one.)
 
@@ -88,10 +98,13 @@ ROI_HEADER = r'''
 @public
     unsigned char *buffer;
     int width, height;
+    int left, top;   // the texture's corner on the image
+    BOOL measured;
 }
 @property (readonly) unsigned char *textureBuffer;
 @property (readonly) int textureWidth, textureHeight;
 - (void)textureBufferHasChanged;
+- (void)recompute;
 - (BOOL)reduceTextureIfPossible;
 - (void)addMarginToBuffer:(int)margin;
 @end
@@ -126,6 +139,7 @@ extern "C" void draw_filled_circle(unsigned char *buf, int width, unsigned char 
 - (int)textureWidth { return width; }
 - (int)textureHeight { return height; }
 - (void)textureBufferHasChanged {}
+- (void)recompute { measured = NO; }
 - (BOOL)reduceTextureIfPossible { return NO; }
 - (void)addMarginToBuffer:(int)margin {
     int w = width + 2 * margin, h = height + 2 * margin;
@@ -133,6 +147,7 @@ extern "C" void draw_filled_circle(unsigned char *buf, int width, unsigned char 
     for (int y = 0; y < height; y++) memcpy(grown + (y + margin) * w + margin, buffer + y * width, width);
     free(buffer);
     buffer = grown; width = w; height = h;
+    left -= margin; top -= margin;
 }
 - (void)dealloc { free(buffer); [super dealloc]; }
 @end
@@ -192,6 +207,7 @@ static long expect(NSString *operation, int radius, int margin) {
 
 static ROI *apply(Class filterClass, NSString *operation, int radius, int margin) {
     ROI *roi = ring(margin);
+    roi->measured = YES;   // the label has shown its statistics
     id filter = [[filterClass alloc] init];
     SEL selector = NSSelectorFromString([operation stringByAppendingString:@":withStructuringElementRadius:"]);
     ((void (*)(id, SEL, ROI *, int))objc_msgSend)(filter, selector, roi, radius);
@@ -199,8 +215,69 @@ static ROI *apply(Class filterClass, NSString *operation, int radius, int margin
     return roi;
 }
 
+// A shape of 30 x 20 (0: a rectangle), 81 x 61 (1: an ellipse) or 21 x 33 (2: steps of 3 pixels and a
+// hole), its corner at (100, 100) of the image, with `margin` empty pixels around it in the texture.
+static ROI *shape(int kind, int margin) {
+    const int w = kind == 0 ? 30 : kind == 1 ? 81 : 21, h = kind == 0 ? 20 : kind == 1 ? 61 : 33;
+    ROI *roi = [[[ROI alloc] init] autorelease];
+    roi->width = w + 2 * margin; roi->height = h + 2 * margin;
+    roi->left = roi->top = 100 - margin;
+    roi->buffer = (unsigned char *)calloc(roi->width * roi->height, 1);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            double dx = (2.0 * x - (w - 1)) / w, dy = (2.0 * y - (h - 1)) / h;
+            bool in = kind == 0 || (kind == 1 && dx * dx + dy * dy <= 1)
+                || (kind == 2 && x / 3 <= y / 3 && !(x >= 2 && x <= 4 && y >= 20 && y <= 24));
+            if (in) roi->buffer[(y + margin) * roi->width + x + margin] = 0xFF;
+        }
+    return roi;
+}
+
+static ROI *run(NSString *operation, int radius, ROI *roi, Class filterClass = CURRENT_FILTER) {
+    id filter = [[filterClass alloc] init];
+    SEL selector = NSSelectorFromString([operation stringByAppendingString:@":withStructuringElementRadius:"]);
+    ((void (*)(id, SEL, ROI *, int))objc_msgSend)(filter, selector, roi, radius);
+    [filter release];
+    return roi;
+}
+
+// Whether two ROIs fill the same pixels of the image.
+static bool alike(ROI *a, ROI *b) {
+    for (int y = 0; y < 300; y++)
+        for (int x = 0; x < 300; x++) {
+            bool on[2]; int i = 0;
+            for (ROI *roi : {a, b}) {
+                int u = x - roi->left, v = y - roi->top;
+                on[i++] = u >= 0 && v >= 0 && u < roi->width && v < roi->height && roi->buffer[v * roi->width + u];
+            }
+            if (on[0] != on[1]) return false;
+        }
+    return true;
+}
+
 int main() {
     @autoreleasepool {
+        // A mask that fills its texture and the same one with room around it.
+        for (int kind = 0; kind < 3; kind++)
+            for (int radius : {1, 2, 3, 5, 10})
+                for (NSString *operation in @[@"erode", @"open", @"close", @"dilate"]) {
+                    ROI *tight = run(operation, radius, shape(kind, 0)), *roomy = run(operation, radius, shape(kind, 25));
+                    check(alike(tight, roomy), "shape %d, radius %d, %s: %ld pixels tight, %ld with room", kind, radius,
+                          operation.UTF8String, count(tight), count(roomy));
+                    if ([operation isEqualToString:@"open"])
+                        check(count(tight) <= count(shape(kind, 0)), "shape %d, radius %d: opening made it larger", kind, radius);
+                }
+        ROI *eroded = run(@"erode", 3, shape(0, 0));
+        check(count(eroded) == 416, "the tight rectangle eroded by 3 has %ld pixels", count(eroded));
+        check(eroded->width == 30 && eroded->height == 20 && eroded->left == 100 && eroded->top == 100, "the erosion moved the texture");
+        check(count(run(@"open", 3, shape(0, 0))) == 600, "the tight rectangle opened by 3 has %ld pixels", count(run(@"open", 3, shape(0, 0))));
+#if HAVE_BEFORE
+        long tightErosion = count(run(@"erode", 3, shape(0, 0), [ITKBrushROIFilterBefore class]));
+        long tightOpening = count(run(@"open", 3, shape(0, 0), [ITKBrushROIFilterBefore class]));
+        printf("former filter, tight rectangle of 600, radius 3: erode %ld, open %ld\n", tightErosion, tightOpening);
+        check(tightErosion == 600 && tightOpening == 816, "the former filter should keep the sides of a tight mask");
+#endif
+
         // Radius 1: the cross, 0xFF on it for the erosion and 0 on it for the dilation.
         unsigned char element[9] = {0};
         draw_filled_circle(element, 3, 0xFF);
@@ -233,7 +310,9 @@ int main() {
         };
         for (auto &e : expected)
             for (NSString *operation in @[@"erode", @"dilate", @"open", @"close"]) {
-                long got = count(apply(CURRENT_FILTER, operation, e.radius, margin));
+                ROI *filtered = apply(CURRENT_FILTER, operation, e.radius, margin);
+                check(!filtered->measured, "radius %d %s leaves the statistics of the former mask", e.radius, operation.UTF8String);
+                long got = count(filtered);
                 long want = expect(operation, e.radius, margin);
                 printf("radius %d %-6s %3ld pixels (direct %3ld)\n", e.radius, operation.UTF8String, got, want);
                 check(got == want, "radius %d %s: %ld, direct %ld", e.radius, operation.UTF8String, got, want);

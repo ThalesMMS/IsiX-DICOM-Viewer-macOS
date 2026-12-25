@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Foundation
+import IsiXContracts
 import IsiXDICOMNetwork
 import IsiXPreferences
 
@@ -111,13 +112,15 @@ extension XMLRPCInterface {
     private func downloadAndOpen(_ paramDict: NSDictionary?, in database: DicomDatabase) {
         // DownloadURL checked the URL before it started this thread.
         guard let address = Self.parameter(paramDict, "URL") as? String, let url = NSURL(string: address) else { return }
+        let destination = DicomDatabase.activeLocal()
         let downloader = WADODownload()
+        downloader.database = destination
         downloader.WADODownload([url])
 
         guard downloader.countOfSuccesses != 0, !Thread.current.isCancelled else { return }
         // Opened only when the images went to the database the browser shows.
         guard Self.boolValue(Self.parameter(paramDict, "Display")),
-              (DatabaseIngest.process.admissionFolder(of: self.database).path as NSString).isEqual(to: DatabaseIngest.process.admissionFolder().path) else {
+              (DatabaseIngest.process.admissionFolder(of: self.database).path as NSString).isEqual(to: DatabaseIngest.process.admissionFolder(of: destination).path) else {
             return
         }
 
@@ -221,23 +224,13 @@ extension XMLRPCInterface {
                 return Self.answer(-2)
             }
 
-            // A filter the query would leave out, or none with a value, asks
-            // the node for more than the request meant: every study it has.
             let filters = RISRequestRules.retrieveFilters(parameter)
-            let refusal = RISRequestRules.refusal(ofRetrieveFilters: filters) {
-                QueryFilterAttribute.named($0) != nil || DICOMKeyword.standardTag(for: $0) != nil
-            }
-            if let refusal {
-                NSLog("****** XMLRPC Retrieve not sent, its filters ask for too much: %@", QueryLog.describeRetrieveParameters(parameters) as NSString)
-                RISRequestAlert.report(RISRequestAlert.retrieveNotSent(server: serverName, refusal: refusal), code: 400)
-                try Self.fail(400)
-            }
             let nodeMode = Int(Self.intValue(source["retrieveMode"]))
             let retrieveMode = RISRequestRules.retrieveMode(node: nodeMode, requested: requestedMode)
 
-            let code = retrieve(from: source, filters: filters, retrieveMode: Int32(truncatingIfNeeded: retrieveMode),
-                                onlyIfNeeded: RISRequestRules.flag(parameter("retrieveOnlyIfNeeded")),
-                                followUp: RISRequestRules.RetrieveFollowUp(then: parameter("then")))
+            let code = try retrieve(from: source, filters: filters, retrieveMode: Int32(truncatingIfNeeded: retrieveMode),
+                                    onlyIfNeeded: RISRequestRules.flag(parameter("retrieveOnlyIfNeeded")),
+                                    followUp: RISRequestRules.RetrieveFollowUp(then: parameter("then")))
             if code == -3 {
                 NSLog("****** XMLRPC no images found corresponding to this filter: %@", QueryLog.describeRetrieveParameters(parameters) as NSString)
             }
@@ -251,10 +244,22 @@ extension XMLRPCInterface {
     /// here is not retrieved. `followUp` opens or selects the first study once
     /// images of it are here, on another thread. Returns 0, -3 when nothing
     /// was found or the node could not be asked, and -1 on an exception; the
-    /// user is told about the last two.
+    /// user is told about the last two. Filters that would ask the node for
+    /// more than the request meant are not sent: the request is refused.
     private func retrieve(from source: [String: Any], filters: [(name: Any, value: Any)], retrieveMode: Int32,
-                          onlyIfNeeded: Bool = false, followUp: RISRequestRules.RetrieveFollowUp = .none) -> Int {
+                          onlyIfNeeded: Bool = false, followUp: RISRequestRules.RetrieveFollowUp = .none) throws -> Int {
         let serverName = source["Description"] as? String ?? ""
+        // A filter the query would leave out, or none with a value, asks
+        // the node for more than the request meant: every study it has.
+        let refusal = RISRequestRules.refusal(ofRetrieveFilters: filters) {
+            QueryFilterAttribute.named($0) != nil || DICOMKeyword.standardTag(for: $0) != nil
+        }
+        if let refusal {
+            let asked = filters.map { QueryLog.term(key: $0.name as? String, value: $0.value) }.joined(separator: ", ")
+            NSLog("****** XMLRPC retrieve not sent, its filters ask for too much: %@", asked as NSString)
+            RISRequestAlert.report(RISRequestAlert.retrieveNotSent(server: serverName, refusal: refusal), code: 400)
+            try Self.fail(400)
+        }
         var requested: [String: Any] = [:]
         for filter in filters {
             requested["\(filter.name)"] = filter.value
@@ -296,7 +301,7 @@ extension XMLRPCInterface {
 
             let message = rootNode.lastQuerySucceeded
                 ? RISRequestAlert.nothingFound(server: serverName, filters: filtersText)
-                : RISRequestAlert.queryFailed(server: serverName, filters: filtersText)
+                : rootNode.lastQueryRefusal ?? RISRequestAlert.queryFailed(server: serverName, filters: filtersText)
             RISRequestAlert.report(message, code: -3)
             code = -3
         }) {
@@ -308,16 +313,18 @@ extension XMLRPCInterface {
     }
 
     /// Whether a study the node found is retrieved when the request says only
-    /// if needed: the instances here against those the node counts.
-    private func isNeeded(_ study: DCMTKQueryNode?) -> Bool {
-        guard let uid = study?.uid(), let database = privateQueueDatabase(self.database) else { return true }
-        var local = 0
+    /// if needed: the files that came here against those the node counts.
+    private func isNeeded(_ node: DCMTKQueryNode?) -> Bool {
+        guard let node, let uid = node.uid(), let database = privateQueueDatabase(self.database) else { return true }
+        var local = LocalFileCount()
         database.performBlockAndWait {
             let here = database.objects(forEntity: "Study", predicate: NSPredicate(format: "studyInstanceUID == %@", uid), error: nil,
                                         fetchLimit: 0, sortDescriptors: nil) ?? []
-            for case let study as DicomStudy in here { local += study.noFiles()?.intValue ?? 0 }
+            for case let study as DicomStudy in here { local = local + study.localFileCount }
         }
-        return RISRequestRules.retrieveIsNeeded(localInstances: local, reportedInstances: study?.numberImages()?.intValue ?? 0)
+        let reported = node.numberImages()?.intValue ?? 0
+        let here = local.here(reported: reported) { node.lastRetrieveStands(reported: reported) }
+        return RISRequestRules.retrieveIsNeeded(localInstances: here, reportedInstances: reported)
     }
 
     /// The `then` of a Retrieve: waits for a study of `studies` to have a
@@ -361,6 +368,8 @@ extension XMLRPCInterface {
             if let exception = HorosObjCException.caught({
                 let studies = order.value(forKey: "children") as? NSArray ?? []
                 let retrieveMode = Self.intValue(order.value(forKey: "retrieveMode"))
+                // A node that refuses its WADO-URI credential is asked for no other study.
+                let refusedCredentials = WADORefusedCredentials()
                 var index = 0
                 for case let study as DCMTKQueryNode in studies {
                     if Thread.current.isCancelled {
@@ -371,7 +380,9 @@ extension XMLRPCInterface {
                         index += 1
                     }
                     Thread.current.status = (study.name() as NSString?)?.length ?? 0 > 0 ? study.name() : Thread.current.status
+                    study.refusedCredentials = refusedCredentials
                     study.move(order as? [AnyHashable: Any], retrieveMode: retrieveMode)
+                    study.refusedCredentials = nil
                 }
             }) {
                 Self.log(exception, stack: true, "-[XMLRPCInterface _threadRetrieve:]")
@@ -409,7 +420,7 @@ extension XMLRPCInterface {
             // apart, in the node's own retrieve mode, as Retrieve does.
             let filters: [(name: Any, value: Any)] = [("AccessionNumber", RISRequestRules.accessionFilterValue(accessionNumber))]
             let nodeMode = Self.intValue(source["retrieveMode"])
-            return Self.answer(retrieve(from: source, filters: filters, retrieveMode: nodeMode))
+            return Self.answer(try retrieve(from: source, filters: filters, retrieveMode: nodeMode))
         }
     }
 }

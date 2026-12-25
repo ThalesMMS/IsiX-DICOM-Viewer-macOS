@@ -49,6 +49,7 @@ import Cocoa
 /// window shows the ROIVolumes of any 3D viewer.
 @objc(ROIVolumeManagerController)
 public final class ROIVolumeManagerController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
+    static let volumesChanged = Notification.Name("IsiXROIVolumesChanged")
     /// The 3D window controller, which was not retained: weak.
     private weak var viewer: Window3DController?
     @IBOutlet private var tableView: NSTableView?
@@ -62,6 +63,19 @@ public final class ROIVolumeManagerController: NSWindowController, NSTableViewDa
     private var roiVolumesStorage: NSMutableArray?//, *displayRoiVolumes;
     @IBOutlet private var roiVolumesController: NSArrayController?
     @IBOutlet private var controllerAlias: NSObjectController?
+    /// YES from -windowWillClose: on, as in the ROI Manager: such a window is
+    /// not shown again, since its -windowWillClose: autoreleased it.
+    @objc(windowWillClose) public private(set) var closing = false
+
+    /// Shows the volumes of `viewer`: brings the window open for it to the
+    /// front, or opens one. Another 3D window has its own.
+    static func show(for viewer: Window3DController) {
+        let open = NSApp.windows.lazy.compactMap { $0.windowController as? ROIVolumeManagerController }.first { !$0.closing && $0.viewer === viewer }
+        // A new one keeps itself until its window closes (-windowWillClose:).
+        let manager = open ?? Unmanaged.passRetained(ROIVolumeManagerController(viewer: viewer)).takeUnretainedValue()
+        manager.showWindow(viewer)
+        manager.window?.makeKeyAndOrderFront(viewer)
+    }
 
     /// The texts of the nib come from the catalog in a language that has no
     /// copy of it.
@@ -90,6 +104,7 @@ public final class ROIVolumeManagerController: NSWindowController, NSTableViewDa
                        selector: #selector(Window3DClose(_:)),
                        name: .OsirixWindow3dClose,
                        object: nil)
+        nc.addObserver(self, selector: #selector(reloadVolumes(_:)), name: Self.volumesChanged, object: v)
         tableView?.dataSource = self
         //[tableView setDelegate:self];
     }
@@ -97,11 +112,20 @@ public final class ROIVolumeManagerController: NSWindowController, NSTableViewDa
     public override func windowDidLoad() {
         super.windowDidLoad()
         tableView?.delegate = self
+        tableView?.dataSource = self
+        reloadVolumes(nil)
         tableView?.rowHeight = 26.0
         for column in tableView?.tableColumns ?? [] {
             let key = column.identifier.rawValue == "display" ? "visible" : column.identifier.rawValue
             column.sortDescriptorPrototype = NSSortDescriptor(key: "properties." + key, ascending: true)
         }
+    }
+
+    @objc private func reloadVolumes(_ note: Notification?) {
+        let volumes = viewer?.roiVolumes() ?? []
+        roiVolumesStorage?.setArray(volumes)
+        roiVolumesController?.content = volumes
+        tableView?.reloadData()
     }
 
     /// The ROIVolume of a row, or nil.
@@ -251,6 +275,7 @@ public final class ROIVolumeManagerController: NSWindowController, NSTableViewDa
 
     @objc(windowWillClose:)
     public func windowWillClose(_ notification: Notification?) {
+        closing = true
         self.window?.acceptsMouseMovedEvents = false
 
         NotificationCenter.default.removeObserver(self)

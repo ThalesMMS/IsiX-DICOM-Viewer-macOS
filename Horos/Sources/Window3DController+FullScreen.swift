@@ -41,9 +41,23 @@ import Cocoa
 
 // The full screen every 3D viewer has of its own: the window's content view
 // moves into a borderless window that covers the main screen, above the other
-// windows, and back. It is not the native full-screen Space, which these
-// windows decline (Window3DController.swift).
+// windows while it is the key one (FullScreenImageWindow), and back. It is not
+// the native full-screen Space, which these windows decline
+// (Window3DController.swift).
 @objc(FullScreen) @implementation extension Window3DController {
+
+    // The window's delegate. A subclass that has its own calls super. Private
+    // because the header has the two only as NSWindowDelegate's: AppKit and the
+    // subclasses find them by their selectors.
+    @objc(windowDidResignKey:)
+    private func windowDidResignKey(_ notification: Notification) {
+        FullScreenImageWindow.keyChanged(notification, isKey: false, image: fullScreenWindow)
+    }
+
+    @objc(windowDidBecomeKey:)
+    private func windowDidBecomeKey(_ notification: Notification) {
+        FullScreenImageWindow.keyChanged(notification, isKey: true, image: fullScreenWindow)
+    }
 
     func offFullScreen() {
         if fullScreenOn {
@@ -73,7 +87,7 @@ import Cocoa
             NSLog("Window was created")
             fullScreen.title = "myWindow"
             fullScreen.isReleasedWhenClosed = false
-            fullScreen.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue - 1)
+            FullScreenImageWindow.prepare(fullScreen)
             fullScreen.backgroundColor = .black
 
             savedContentView = window?.contentView

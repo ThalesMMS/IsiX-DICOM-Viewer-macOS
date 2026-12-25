@@ -41,6 +41,7 @@ import CoreData
 import Foundation
 import IsiXMail
 import IsiXPreferences
+import Synchronization
 
 /// The preferences of the portal's emails and log, from the one source of the objects the process graph does not reach.
 private var emailLogPreferences: UserDefaults { PreferencesSource.process.preferences }
@@ -85,6 +86,24 @@ private func emailLogMessage(_ object: NSManagedObject?, _ name: String) -> AnyO
     return object?.perform(NSSelectorFromString(name))?.takeUnretainedValue()
 }
 
+/// The names of a study in the portal's log, read where the study may be read
+/// and written later, when it is known how its email ended.
+private struct LoggedStudy: Sendable {
+    let patientName: String?
+    let studyName: String?
+
+    /// The study, or the one of a series of the list.
+    init(_ row: NSManagedObject) {
+        let study = (row as? DicomSeries)?.study ?? row
+        patientName = emailLogMessage(study, "name") as? String
+        studyName = emailLogMessage(study, "studyName") as? String
+    }
+}
+
+/// The notices that have not left yet, by the path of the accounts they are
+/// for: two portals open the same accounts.
+private let noticeOutboxes = Mutex<[String: PortalNoticeOutbox]>([:])
+
 /// The portal's notification e-mails, temporary users and log.
 ///
 /// Implemented in Swift: the category's Objective-C name, its
@@ -112,40 +131,87 @@ extension WebPortal {
 
     @objc(sendNotificationsEmailsTo:aboutStudies:predicate:customText:from:)
     public func sendNotificationsEmails(to users: [Any]!, aboutStudies filteredStudies: [Any]!, predicate: String!, customText: String!, from: WebPortalUser!) -> Bool {
-        let fromEmailAddress = emailLogSender
-
         for case let user as WebPortalUser in (users as NSArray?) ?? [] {
-            let tokens = NSMutableDictionary()
-
-            if let customText = customText { tokens.setObject(customText, forKey: "customText" as NSString) }
-            tokens.setObject(user, forKey: "Destination" as NSString)
-            if let from = from {
-                tokens.setObject(from, forKey: "FromUser" as NSString)
-            }
-            emailLogSetObject(self.url(), forKey: "WebServerURL", in: tokens)
-            emailLogSetObject(filteredStudies as NSArray?, forKey: "Studies", in: tokens)
-            if let predicate = predicate { tokens.setObject(predicate, forKey: "predicate" as NSString) }
-
-            let ts = (string(forPath: "emailTemplate.html") as NSString?)?.mutableCopy() as? NSMutableString
-            WebPortalResponse.mutableString(ts, evaluateTokensWith: tokens, context: nil)
-
-            let emailSubject = NSLocalizedString("A new radiology exam is available for you", comment: "")
-
-            let messageHeaders = NSMutableDictionary()
-            emailLogSetObject(user.email, forKey: "To", in: messageHeaders)
-            emailLogSetObject(fromEmailAddress, forKey: "Sender", in: messageHeaders)
-            messageHeaders.setObject(emailSubject, forKey: "Subject" as NSString)
-
-            // NSAttributedString initWithHTML is NOT thread-safe
-            performSelector(onMainThread: #selector(sendEmailOnMainThread(_:)),
-                            with: emailLogMessage(template: ts, headers: messageHeaders), waitUntilDone: false)
-
-            for case let s as NSManagedObject in (filteredStudies as NSArray?) ?? [] {
-                updateLogEntry(forStudy: s, withMessage: "notification email", forUser: user.name, ip: nil)
-            }
+            let studies = filteredStudies as NSArray?
+            let notice = PortalNotice(account: user.objectID.uriRepresentation().absoluteString,
+                                      studies: (studies ?? []).compactMap { ($0 as? DicomStudy ?? ($0 as? DicomSeries)?.study)?.studyInstanceUID },
+                                      firstAttempt: Date(), listing: predicate, text: customText,
+                                      sender: from?.objectID.uriRepresentation().absoluteString)
+            sendEmail(of: notice, to: user, about: studies, from: from)
         }
 
         return true // succeeded
+    }
+
+    /// Kept beside the accounts; the portal's own passes send them again.
+    private var pendingNotices: PortalNoticeOutbox {
+        let accounts = self.database?.sqlFilePath ?? ""
+        return noticeOutboxes.withLock { outboxes in
+            if let outbox = outboxes[accounts] { return outbox }
+            let file = accounts.isEmpty ? nil : URL(fileURLWithPath: accounts).deletingPathExtension().appendingPathExtension("notices.json")
+            let outbox = PortalNoticeOutbox(file: file)
+            outboxes[accounts] = outbox
+            return outbox
+        }
+    }
+
+    /// Writes the email of `notice` and hands it to the delivery. Each study
+    /// gets its line in the portal's log when it is known how the email ended.
+    private func sendEmail(of notice: PortalNotice, to user: WebPortalUser, about studies: NSArray?, from: WebPortalUser?) {
+        let tokens = NSMutableDictionary()
+
+        if let customText = notice.text { tokens.setObject(customText, forKey: "customText" as NSString) }
+        tokens.setObject(user, forKey: "Destination" as NSString)
+        if let from = from {
+            tokens.setObject(from, forKey: "FromUser" as NSString)
+        }
+        emailLogSetObject(self.url(), forKey: "WebServerURL", in: tokens)
+        emailLogSetObject(studies, forKey: "Studies", in: tokens)
+        if let predicate = notice.listing { tokens.setObject(predicate, forKey: "predicate" as NSString) }
+
+        let ts = (string(forPath: "emailTemplate.html") as NSString?)?.mutableCopy() as? NSMutableString
+        WebPortalResponse.mutableString(ts, evaluateTokensWith: tokens, context: nil)
+
+        let messageHeaders = NSMutableDictionary()
+        emailLogSetObject(user.email, forKey: "To", in: messageHeaders)
+        emailLogSetObject(emailLogSender, forKey: "Sender", in: messageHeaders)
+        messageHeaders.setObject(NSLocalizedString("A new radiology exam is available for you", comment: ""), forKey: "Subject" as NSString)
+
+        let logged = (studies ?? []).compactMap { ($0 as? NSManagedObject).map(LoggedStudy.init) }
+        let account: String? = user.name
+        let outbox = pendingNotices
+        outbox.begin(notice)
+        // The delivery takes the message on any thread, and goes to the main one for the Mail application.
+        WebPortalMailDelivery.process.send(PortalMail(body: ts as String?, headers: messageHeaders as? [String: Any])) { report in
+            let message = report.noticeLogMessage(isKept: outbox.end(notice, failure: report.failure))
+            // The portal's log is written with the database of the thread: the main one's here.
+            DispatchQueue.main.async {
+                for study in logged {
+                    WebPortal.default()?.updateLogEntry(for: study, withMessage: message, forUser: account, ip: nil)
+                }
+            }
+        }
+    }
+
+    /// Sends again the notices that did not leave, to who still has the
+    /// account, wants them and may see the studies. The others wait until they
+    /// are too old.
+    private func sendPendingNotices() {
+        for notice in pendingNotices.due(at: Date()) {
+            if let exception = HorosObjCException.caught({
+                guard let context = self.database?.managedObjectContext,
+                      let id = (self.database?.object(withID: notice.account) as? WebPortalUser)?.objectID,
+                      let user = WebPortalUser.existing(id, in: context), ((user.email as NSString?)?.length ?? 0) > 2,
+                      notice.listing == nil || user.emailNotification?.boolValue == true else { return }
+                let studies = (self.dicomDatabase?.objects(forEntity: "Study", predicate: NSPredicate(format: "studyInstanceUID IN %@", notice.studies)) ?? [])
+                    .compactMap { $0 as? DicomStudy }.filter { WebPortalUser.lists($0, for: user) } as NSArray
+                guard studies.count > 0 else { return }
+                self.sendEmail(of: notice, to: user, about: studies.sortedArray(using: [NSSortDescriptor(key: "date", ascending: false)]) as NSArray,
+                               from: notice.sender.flatMap { self.database?.object(withID: $0) as? WebPortalUser })
+            }) {
+                NSLog("***** emailNotifications exception: %@", exception)
+            }
+        }
     }
 
     // TEMPORARY USERS
@@ -215,40 +281,36 @@ extension WebPortal {
         // CHECK dateAdded
 
         if self.notificationsEnabled {
+            self.sendPendingNotices()
+
             do {
                 try HorosObjCException.perform {
-                    // Find all studies AFTER the lastCheckDate
-                    let studies = dicomDatabase?.objects(forEntity: "Study") as NSArray?
+                    // The studies added since, found by the store: without any,
+                    // none is read, however many the database has.
+                    let added = (dicomDatabase?.objects(forEntity: "Study", predicate: NSPredicate(format: "dateAdded > %@", lastCheckDate as NSDate)) ?? [])
+                        .compactMap { $0 as? DicomStudy }
+                    guard !added.isEmpty else { return }
 
-                    if (studies?.count ?? 0) > 0 {
-                        let users = database?.objects(forEntity: database?.userEntity())
+                    for case let user as WebPortalUser in database?.objects(forEntity: database?.userEntity()) ?? [] {
+                        guard user.emailNotification?.boolValue == true, ((user.email as NSString?)?.length ?? 0) > 2 else { continue }
+                        var told = NSArray()
 
-                        for case let user as WebPortalUser in (users as NSArray?) ?? [] {
-                            if user.emailNotification?.boolValue == true,
-                               ((user.email as NSString?)?.length ?? 0) > 2 {
-                                var filteredStudies = studies
-
-                                do {
-                                    try HorosObjCException.perform {
-                                        filteredStudies = studies?.filtered(using: DicomDatabase.predicate(forSmartAlbumFilter: user.studyPredicate)) as NSArray?
-
-                                        if ((user.studyPredicate as NSString?)?.length ?? 0) != 0 {
-                                            filteredStudies = user.arrayByAddingSpecificStudies(to: filteredStudies as? [Any]) as NSArray?
-                                        }
-
-                                        filteredStudies = filteredStudies?.filtered(using: NSPredicate(format: "dateAdded > CAST(%lf, \"NSDate\")", lastCheckDate.timeIntervalSinceReferenceDate)) as NSArray?
-                                        filteredStudies = filteredStudies?.sortedArray(using: [NSSortDescriptor(key: "date", ascending: false)]) as NSArray?
-                                    }
-                                } catch {
-                                    NSLog("******* studyPredicate exception : %@ %@", emailLogCaught(error), user)
-                                }
-
-                                if (filteredStudies?.count ?? 0) > 0 {
-                                    _ = self.sendNotificationsEmails(to: [user], aboutStudies: dicomDatabase?.objects(withIDs: filteredStudies as? [Any]),
-                                                                     predicate: String(format: "browse=newAddedStudies&browseParameter=%lf", lastCheckDate.timeIntervalSinceReferenceDate),
-                                                                     customText: nil)
-                                }
+                        do {
+                            try HorosObjCException.perform {
+                                let filter = DicomDatabase.predicate(forSmartAlbumFilter: user.studyPredicate)
+                                let isLimited = ((user.studyPredicate as NSString?)?.length ?? 0) != 0
+                                let studies = added.filter { filter?.evaluate(with: $0) == true || (isLimited && user.isGiven($0)) } as NSArray
+                                told = studies.sortedArray(using: [NSSortDescriptor(key: "date", ascending: false)]) as NSArray
                             }
+                        } catch {
+                            // Nobody is told of studies without knowing that they are theirs.
+                            NSLog("******* studyPredicate exception : %@ %@", emailLogCaught(error), user)
+                        }
+
+                        if told.count > 0 {
+                            _ = self.sendNotificationsEmails(to: [user], aboutStudies: told as? [Any],
+                                                             predicate: String(format: "browse=newAddedStudies&browseParameter=%lf", lastCheckDate.timeIntervalSinceReferenceDate),
+                                                             customText: nil)
                         }
                     }
                 }
@@ -265,6 +327,21 @@ extension WebPortal {
 
     @objc(updateLogEntryForStudy:withMessage:forUser:ip:)
     public func updateLogEntry(forStudy study: NSManagedObject!, withMessage message: String!, forUser user: String!, ip: String!) {
+        updateLogEntry(for: study.map(LoggedStudy.init), withMessage: message, forUser: user, ip: ip)
+    }
+
+    /// Writes in the log, when it is called and from any thread, what became of
+    /// `study`: its names are read now, where the study may be read.
+    static func logEntryForLater(forStudy study: NSManagedObject?, forUser user: String?, ip: String?) -> @Sendable (_ message: String) -> Void {
+        let named = study.map(LoggedStudy.init)
+        return { message in
+            // The portal's log is written with the database of the thread: the main one's here.
+            DispatchQueue.main.async { WebPortal.default()?.updateLogEntry(for: named, withMessage: message, forUser: user, ip: ip) }
+        }
+    }
+
+    /// `study` is read inside the queue of the database of this thread.
+    private func updateLogEntry(for study: @autoclosure () -> LoggedStudy?, withMessage message: String?, forUser user: String?, ip: String?) {
         if !emailLogPreferences[WebPortalPreferences.logsActivity] { return }
 
         // The database of this thread, used inside its queue.
@@ -284,11 +361,13 @@ extension WebPortal {
                     ip = String(utf8String: GetPrivateIP())
                 }
 
+                let named = study()
+
                 // Search for same log entry during last 5 min
                 var logs: NSArray?
 
                 let predicate = emailLogPredicate("(patientName==%@) AND (studyName==%@) AND (message==%@) AND (originName==%@) AND (endTime >= CAST(%lf, \"NSDate\"))",
-                                                  [emailLogMessage(study, "name"), emailLogMessage(study, "studyName"), message as NSString?, ip as NSString?],
+                                                  [named?.patientName as NSString?, named?.studyName as NSString?, message as NSString?, ip as NSString?],
                                                   Date(timeIntervalSinceNow: -5 * 60).timeIntervalSinceReferenceDate)
                 logs = independentDatabase?.objects(forEntity: independentDatabase?.logEntryEntity(), predicate: predicate) as NSArray?
 
@@ -300,9 +379,9 @@ extension WebPortal {
                     logEntry?.setValue(Date(), forKey: "endTime")
                     logEntry?.setValue("Web", forKey: "type")
 
-                    if let study = study {
-                        logEntry?.setValue(emailLogMessage(study, "name"), forKey: "patientName")
-                        logEntry?.setValue(emailLogMessage(study, "studyName"), forKey: "studyName")
+                    if let named {
+                        logEntry?.setValue(named.patientName, forKey: "patientName")
+                        logEntry?.setValue(named.studyName, forKey: "studyName")
                     }
 
                     logEntry?.setValue(message, forKey: "message")
@@ -323,6 +402,9 @@ extension WebPortal {
 
     @objc(newUserWithEmail:)
     public func newUser(withEmail email: String!) -> WebPortalUser! {
+        // A typed or pasted address may come with spaces around it.
+        let email: String! = email?.trimmingCharacters(in: .whitespacesAndNewlines)
+
         // create user
 
         //NSArray* users = [self usersWithPredicate:[NSPredicate predicateWithFormat:@"email ==[cd] %@", email]];
@@ -357,7 +439,7 @@ extension WebPortal {
 
             user?.autoDelete = NSNumber(value: true)
 
-            // send message
+            // The message is written while the account still has its password.
             let tokens = NSMutableDictionary()
 
             emailLogSetObject(user, forKey: "User", in: tokens)
@@ -366,6 +448,16 @@ extension WebPortal {
             let ts = (string(forPath: "tempUserEmail.html") as NSString?)?.mutableCopy() as? NSMutableString
             WebPortalResponse.mutableString(ts, evaluateTokensWith: tokens, context: nil)
 
+            user?.convertPasswordToHashIfNeeded()
+
+            // Whoever gets the message signs in at once, on another connection.
+            guard webDatabase?.save() == true else {
+                if let user { webDatabase?.managedObjectContext.delete(user) }
+                NSException(name: .genericException, reason: NSLocalizedString("The changes could not be saved. Try again.", comment: "web portal: a password, the information of an account, a shared study or the edition of an account was not saved; nothing changed"), userInfo: nil).raise()
+                return nil
+            }
+
+            // send message
             let emailSubject = String(format: NSLocalizedString("Temporary account on %@", comment: ""), self.url() ?? "(null)")
 
             let messageHeaders = NSMutableDictionary()

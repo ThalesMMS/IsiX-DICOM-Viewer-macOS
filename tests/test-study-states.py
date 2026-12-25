@@ -45,6 +45,8 @@ need('StudyStates.swift', [
     ('columns.removeAll { !$0.refresh() }', 'a change reaches the State columns that are open'),
     ('list.index(ofStored: value).map', 'a number the list does not have has no name'),
     ('item.keyEquivalentModifierMask = [.option]', 'the menu shows Option and the digit'),
+    ('StudyStateList.digit(typed: event.charactersIgnoringModifiers, keyCode: event.keyCode)',
+     'the digit is the key\'s where the layout types none, as the French one'),
     ('browser.setDatabaseValue(NSNumber(value: state), item: item, forKey: "stateText")', 'a state goes to the whole selection, as the column gives it'),
     ('let action = list.action(from: Int(previous), to: Int(state))', 'the action is the new state\'s, when the state changed'),
     ('ValidatedReportPDF.isDue(from: previous, to: state)', 'the DICOM PDF of a validated study is not made twice'),

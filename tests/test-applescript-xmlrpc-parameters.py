@@ -5,14 +5,19 @@ Builds a small application bundle with the real Horos.sdef, the real
 OsiriXScripts command (Scripting_Additions.swift) and the real record
 conversion (NSAppleEventDescriptor+N2.swift); only BrowserController,
 AppController and the XML-RPC interface are stubs, and the stub records what
-the method received. Each case is compiled by AppleScript against the bundle's
+the method received. As in the application with the links and the XML-RPC
+server off, nothing has made the interface when the command arrives: the
+command asks for it. In protected mode there is none, and the script gets an
+error, as it does for an unknown method and for one that fails; a method that
+answers nothing ends without one. Each case is compiled by AppleScript against the bundle's
 dictionary and sent to the running bundle, in its own process, so a case that
 kills the process shows as such.
 
 Optional argument: a git revision whose three sources are used instead of the
 working tree's (a negative control; in earlier revisions a list item that is
 not a record trapped a forced cast and killed the process, a key that is a
-term, as name, path or URL, was refused with -1708, and an
+term, as name, path or URL, was refused with -1708; a failure reached no
+script, and with no interface made nothing ran; and an
 'ObjC' descriptor was unarchived whatever classes it held, so the probe's
 marker class was instantiated). The expected names of the term keys always
 come from the working tree's conversion.
@@ -72,8 +77,19 @@ func jsonValue(_ value: Any) -> Any {
     }
 }
 
+enum XMLRPCRequestContract { static let methodNotFound = -32601 }
+
 final class XMLRPCInterface: NSObject {
+    static let noAnswerDomain = "Foundation._GenericObjCError"
+
+    /// An error as the interface throws it: the description is a document.
+    static func failure(_ code: Int) -> NSError {
+        NSError(domain: NSCocoaErrorDomain, code: code,
+                userInfo: [NSLocalizedDescriptionKey: "<?xml version=\"1.0\"?><methodResponse>\(code)</methodResponse>"])
+    }
+
     func methodCall(_ name: String?, parameters: [AnyHashable: Any]?) throws -> Any {
+        if name == "NoSuchMethod" { throw Self.failure(XMLRPCRequestContract.methodNotFound) }
         var call: [String: Any] = ["method": name ?? NSNull()]
         if let parameters {
             var received: [String: Any] = [:]
@@ -81,6 +97,8 @@ final class XMLRPCInterface: NSObject {
             call["parameters"] = received
         }
         calls.append(call)
+        if name == "Retrieve" { throw Self.failure(400) }
+        if name == "KillOsiriX" { throw NSError(domain: Self.noAnswerDomain, code: 0) }
         if name == "EchoDate" {
             // A value with no Apple Event type of its own: the reply carries
             // it as an 'ObjC' descriptor, which must still read back.
@@ -93,7 +111,20 @@ final class XMLRPCInterface: NSObject {
 
 final class AppController: NSObject {
     static let instance = AppController()
-    let xmlrpcServer: XMLRPCInterface? = XMLRPCInterface()
+    // Neither the links nor the server are on: the launch made no interface.
+    var xmlrpcServer: XMLRPCInterface? = nil
+    lazy var lifecycle = ApplicationLifecycle(controller: self)
+}
+
+final class ApplicationLifecycle {
+    unowned let controller: AppController
+    init(controller: AppController) { self.controller = controller }
+    func requestInterface() -> XMLRPCInterface? {
+        if controller.xmlrpcServer == nil && !CommandLine.arguments.contains("--protected") {
+            controller.xmlrpcServer = XMLRPCInterface()
+        }
+        return controller.xmlrpcServer
+    }
 }
 
 // The process graph, through which the commands reach the browser and the
@@ -138,7 +169,11 @@ final class Delegate: NSObject, NSApplicationDelegate {
         var error: NSDictionary?
         let result = NSAppleScript(source: source)!.executeAndReturnError(&error)
         var report: [String: Any] = ["calls": calls]
-        if let error { report["error"] = error[NSAppleScript.errorNumber] ?? 0 }
+        if let error {
+            report["error"] = error[NSAppleScript.errorNumber] ?? 0
+            // The command's own errors, with what the script reads.
+            if error[NSAppleScript.errorNumber] as? Int == -2700 { report["message"] = error[NSAppleScript.errorBriefMessage] ?? "" }
+        }
         else { report["reply"] = jsonValue(result.object() ?? NSNull()) }
         if markerInstantiated { report["instantiated"] = "HorosArchiveProbeMarker" }
         let data = try! JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
@@ -211,6 +246,16 @@ CASES = [
     ('the term and the user field of one name', 'invoke XMLRPC method "Echo" with parameters '
                                                 '{name:"term", |name|:"user"}',
      {'calls': [{'method': 'Echo', 'parameters': {'name': 'user'}}], 'reply': REPLY}),
+    ('an unknown method', 'invoke XMLRPC method "NoSuchMethod" with parameters {a:1}',
+     {'calls': [], 'error': -2700, 'message': 'There is no XML-RPC method named “NoSuchMethod”.'}),
+    ('a method that fails', 'invoke XMLRPC method "Retrieve"',
+     {'calls': [{'method': 'Retrieve'}], 'error': -2700,
+      'message': 'The XML-RPC method “Retrieve” failed with error 400.'}),
+    ('a method that answers nothing', 'invoke XMLRPC method "KillOsiriX"\nreturn "went on"',
+     {'calls': [{'method': 'KillOsiriX'}], 'reply': 'went on'}),
+    ('protected mode, without an interface', ['invoke XMLRPC method "Echo"', '--protected'],
+     {'calls': [], 'error': -2700,
+      'message': 'IsiX DICOM Viewer is in protected mode and carries out no XML-RPC method.'}),
     ('an unknown code', 'invoke XMLRPC method "Echo" with parameters {«class zzzz»:1}',
      {'calls': [{'method': 'Echo', 'parameters': {'zzzz': 1}}], 'reply': REPLY}),
 ]
@@ -308,7 +353,8 @@ def main() -> int:
             print('FAIL: no term table in the conversion')
             failures += 1
         for description, script, expected in CASES + [every_term_case()] + archive_cases(archives):
-            run = subprocess.run([str(binary), script], capture_output=True, text=True, timeout=60)
+            arguments = script if isinstance(script, list) else [script]
+            run = subprocess.run([str(binary), *arguments], capture_output=True, text=True, timeout=60)
             lines = [line for line in run.stdout.splitlines() if line.startswith('REPORT ')]
             if run.returncode or not lines:
                 print(f'FAIL: {description}: the process ended with status {run.returncode} '

@@ -54,8 +54,8 @@ import IsiXPreferences
 // ViewerController+RetrieveAndView.swift.
 
 /// The loading of the images and the life of the window as the loading and
-/// post-processing threads see it, read from any thread: the pending load, a
-/// cancel request, whether a wait for everything to load is running, whether
+/// post-processing threads see it, read from any thread: the pending load,
+/// whether the last one was delivered, a cancel request, whether a wait for everything to load is running, whether
 /// the window is closing, whether the series was post-processed; and, of each
 /// player of the viewer, whether it has got ahead of the load.
 final class ViewerLoadingState: Sendable {
@@ -68,6 +68,7 @@ final class ViewerLoadingState: Sendable {
 
     private struct Values {
         var load: PendingLoad?
+        var seriesDelivered = false
         var requestLoadingCancel = false
         var checkEverythingLoaded = false
         var windowWillClose = false
@@ -85,6 +86,14 @@ final class ViewerLoadingState: Sendable {
             let pending = newValue.map(PendingLoad.init)
             values.withLock { $0.load = pending }
         }
+    }
+
+    /// Whether the viewer received its series: the load has ended, even when an
+    /// image of it could not be read. ViewerSeriesLoad alone sets it, and the
+    /// next series begins without it.
+    var seriesDelivered: Bool {
+        get { values.withLock { $0.seriesDelivered } }
+        set { values.withLock { $0.seriesDelivered = newValue } }
     }
 
     /// The pending load as the readers of the former load thread see it.
@@ -184,8 +193,13 @@ public final class ViewerSeriesLoad: NSObject {
     /// While a change of plane gives the viewer its new slices: the other
     /// windows on the volume keep the series being released and stay open.
     private var otherWindowsKeepPreviousSeries = false
+    /// While a loader gives the viewer a list it reversed, and will have it
+    /// read backwards right after (-flipDataSeries:).
+    private var givenListIsReversed = false
     /// The series this window has shown, by their objects' ids.
     private var shownSeries: Set<NSManagedObjectID> = []
+    /// How the fit asked at opening framed each view, until other windows open.
+    private var openingFits: [ViewerOpeningFit] = []
 
     private init(viewer: ViewerController, preferences: any PreferenceStore) {
         self.viewer = viewer
@@ -212,7 +226,9 @@ public final class ViewerSeriesLoad: NSObject {
     @discardableResult
     public func start() -> Bool {
         guard state != .closed, !viewer.horos_windowWillClose else { return false }
+        viewer.loadingState.seriesDelivered = false
         retire(cancelling: true)
+        viewer.horos_requestLoadingCancel = false
         let handle = SeriesLoadHandle()
         let request = SeriesLoadRequest(viewer: viewer, computeOpeningContentBounds: preferences[ViewerPreferences.scaleToFitOnOpen],
                                         handle: handle)
@@ -246,6 +262,8 @@ public final class ViewerSeriesLoad: NSObject {
         for (index, list) in lists.enumerated() where list !== viewer.horos_pixList(at: index) {
             return false
         }
+        // First: without a pending load, whoever asks if the series is loaded reads this.
+        viewer.loadingState.seriesDelivered = true
         retire(cancelling: false)
         viewer._loadingPercentage = 1
         state = .completed
@@ -280,6 +298,9 @@ public final class ViewerSeriesLoad: NSObject {
         viewer.horos_subCtrlMinMaxComputed = false
         viewer.horos_enableSubtraction = viewer.subtractionUnavailableReason() == nil
         viewer.enableSubtraction()
+
+        // Images without a window, opened on one of a single value.
+        SeriesOpeningWindow.settle(viewer.horos_imageView)
 
         // PET
         let modality = firstPix?.modalityString
@@ -324,12 +345,13 @@ public final class ViewerSeriesLoad: NSObject {
     /// released.
     @objc public func cancel() {
         let wasLoading = pending != nil
+        viewer.loadingState.seriesDelivered = false
         retire(cancelling: true)
         if wasLoading && state != .closed { state = .cancelled }
     }
 
     /// Asks the pending load to stop and refuses its result, keeping the load
-    /// known until it ends: the viewer is closing, or a viewer it fuses over is.
+    /// known until it ends or is replaced.
     @objc public func requestCancel() {
         viewer.horos_requestLoadingCancel = true
         viewer.loadingState.load?.cancel()
@@ -370,6 +392,37 @@ extension ViewerController {
     /// This viewer's series load.
     @objc(horosSeriesLoad)
     public var horosSeriesLoad: ViewerSeriesLoad { ViewerSeriesLoad.load(of: self) }
+}
+
+/// How the fit asked at opening framed a view: the scale its content fits at
+/// and the pan that centres it, and what the view was left with, a smaller
+/// scale when other windows opened with it.
+@MainActor private struct ViewerOpeningFit {
+    private(set) weak var view: DCMView?
+    let scale: Float
+    private let origin: NSPoint
+    private var left: (scale: Float, origin: NSPoint)
+
+    init(of view: DCMView) {
+        self.view = view
+        (scale, origin) = (view.scaleValue, view.origin)
+        left = (scale, origin)
+    }
+
+    /// Whether nobody framed the view otherwise since.
+    var isAsLeft: Bool { view.map { $0.scaleValue == left.scale && $0.origin == left.origin } ?? false }
+
+    /// The view shows the same framing at `scale`: the pan is in pixels of the
+    /// view, and goes with it.
+    mutating func show(at scale: Float) {
+        guard let view, scale != left.scale else { return }
+        let part = scale / self.scale
+        view.scaleValue = scale
+        view.setOriginX(Float(origin.x) * part, y: Float(origin.y) * part)
+        ViewerSettingsPropagator.reframed(view)
+        view.needsDisplay = true
+        left = (view.scaleValue, view.origin)
+    }
 }
 
 // MARK: - The series shown
@@ -438,6 +491,29 @@ private func setPixels(of view: DCMView?, _ pixels: AnyObject?, files: AnyObject
     unsafeBitCast(view.method(for: selector), to: Send.self)(view, selector, pixels, files, rois, 0, CChar(UInt8(ascii: "i")), reset)
 }
 
+/// The origin of an image's plane, in patient coordinates (mm).
+private func planeOrigin(_ pix: DCMPix) -> SIMD3<Double> { SIMD3(pix.originX, pix.originY, pix.originZ) }
+
+/// Where in the patient (mm) the image a viewer shows is: its centre, and the
+/// stack it belongs to when the ends of the stack are loaded.
+private struct PlaceShown {
+    let centre: SIMD3<Double>
+    let stack: SeriesLoadRules.SliceStack?
+
+    @MainActor init?(in viewer: ViewerController) {
+        guard let shown = viewer.imageView()?.curDCM else { return nil }
+        var point = [Double](repeating: 0, count: 3)
+        shown.convertDoubleX(Double(shown.pwidth) / 2, pixY: Double(shown.pheight) / 2, toDICOMCoords: &point)
+        centre = SIMD3(point[0], point[1], point[2])
+        let pixels = viewer.horos_pixArray(Int(viewer.horos_curMovieIndex))
+        if let first = pixels.first, let last = pixels.last, first.isLoaded(), last.isLoaded() {
+            stack = SeriesLoadRules.SliceStack(first: planeOrigin(first), last: planeOrigin(last), normal: SIMD3<Double>(horosPlaneNormal(first)))
+        } else {
+            stack = nil
+        }
+    }
+}
+
 extension ViewerSeriesLoad {
 
     private var graph: ViewerSessionGraph { viewer.sessionGraph }
@@ -452,31 +528,100 @@ extension ViewerSeriesLoad {
         (viewer.horos_fileList(at: 0) ?? []).map { (($0 as? DicomImage)?.sliceLocation?.floatValue) ?? 0 }
     }
 
-    /// Shows `index` of the viewer's first list, read upside down when the
-    /// series was flipped, and moves the slider to it.
-    private func showSlice(_ index: Int, flipped: Bool) {
+    /// The slice of the viewer's first list, the one it was just given, on
+    /// the plane of `place`, when the series covers it. Of the new images,
+    /// only the first one is read, and it was already.
+    private func nearestSlice(to place: PlaceShown?) -> Int? {
+        guard let place, let first = viewer.horos_pixList(at: 0)?.firstObject as? DCMPix else { return nil }
+        return SeriesLoadRules.nearestSlice(to: place.centre, normal: SIMD3<Double>(horosPlaneNormal(first)),
+                                            firstOrigin: planeOrigin(first), sliceLocations: sliceLocations(), reference: place.stack)
+    }
+
+    /// Shows `index` of the viewer's first list, the one it was just given.
+    private func showSlice(_ index: Int) {
         let count = viewer.horos_fileList(at: 0)?.count ?? 0
-        viewer.horos_imageView?.setIndex(flipped ? SeriesLoadRules.flippedIndex(index, count: count) : index)
+        viewer.horos_imageView?.setIndex(SeriesLoadRules.openingIndex(index, count: count, reversedByLoader: givenListIsReversed))
     }
 
     // MARK: Changing the series
 
     /// Whether other post-processing windows (MPR, volume rendering…) use the
-    /// volume of the viewer's series. It cannot be released under them, so
-    /// the series is not replaced in this window while they are open, and
-    /// nothing that rewrites the volume in place may run either: they would
-    /// show the new pixels with the geometry of the old ones.
+    /// volume of the viewer's series. Nothing may rewrite it in place:
+    /// they would show the new pixels with the geometry of the old ones.
     var volumeIsUsedByOtherWindows: Bool {
         var minWindows = 1
         if viewer.fullScreenON() { minWindows += 1 }
         return (graph.processGraph.appController?.FindRelatedViewers(viewer.horos_pixList(at: 0))?.count ?? 0) > minWindows
+            || !sourceMPRs.isEmpty
+    }
+
+    /// An MPR playing another phase can answer a different pixel list.
+    private var sourceMPRs: [MPRController] {
+        NSApp.windows.compactMap { $0.windowController as? MPRController }
+            .filter { !$0.horos_windowWillClose && $0.viewer() === viewer }
     }
 
     /// The windows that show the viewer's series with it: the 3D windows
     /// opened on its volume.
     private var otherWindowsOnVolume: [AnyObject] {
         let related = graph.processGraph.appController?.FindRelatedViewers(viewer.horos_pixList(at: 0)) ?? []
-        return related.map { $0 as AnyObject }.filter { $0 !== viewer }
+        var windows = related.map { $0 as AnyObject }.filter { $0 !== viewer }
+        for mpr in sourceMPRs where !windows.contains(where: { $0 === mpr }) {
+            windows.append(mpr)
+        }
+        return windows
+    }
+
+    /// Whether every other window on the volume is an MPR of this viewer (or
+    /// the volume rendering inside one), which can take the series over.
+    private var onlySourceMPRsUseVolume: Bool {
+        let sources = sourceMPRs
+        return !sources.isEmpty && otherWindowsOnVolume.allSatisfy { window in
+            sources.contains { window === $0 || window === $0.horosMPRHiddenVRController() }
+        }
+    }
+
+    /// Whether the viewer can be given a series other than the one it shows:
+    /// what `show` decides once it has the new pixels, asked by who would
+    /// read them, before reading any.
+    var acceptsAnotherSeries: Bool {
+        !viewer.horos_windowWillClose && (!volumeIsUsedByOtherWindows || otherWindowsKeepPreviousSeries || onlySourceMPRsUseVolume)
+    }
+
+    /// The same for `series`, read into storage of its own. The series shown,
+    /// read again, only replaces a volume no other window uses.
+    func accepts(_ series: DicomSeries?) -> Bool {
+        if viewer.horos_windowWillClose { return false }
+        if !volumeIsUsedByOtherWindows || otherWindowsKeepPreviousSeries { return true }
+        guard let current = firstImage()?.series, let series, current.objectID != series.objectID else { return false }
+        return acceptsAnotherSeries
+    }
+
+    /// Tells the operator, who asked for another series, that this one stays
+    /// and which windows use it. A sheet: nothing waits for the answer.
+    func tellSeriesStays() {
+        guard !viewer.horos_windowWillClose, let window = viewer.window, window.attachedSheet == nil else { return }
+        let titles = otherWindowsOnVolume.compactMap { ($0 as? NSWindowController)?.window }.filter(\.isVisible).map(\.title).filter { !$0.isEmpty }
+        let alert = NSAlert()
+        alert.messageText = NSLocalizedString("The series of this window was not changed.", comment: "A 3D window still shows the volume of the series")
+        let advice = NSLocalizedString("Close the 3D window first, or ⌘-click the other series to open it in a window of its own.", comment: "")
+        alert.informativeText = titles.isEmpty ? advice
+            : String(format: NSLocalizedString("Its images are in use in: %@", comment: "The titles of the 3D windows"), titles.joined(separator: ", ")) + "\n\n" + advice
+        alert.beginSheetModal(for: window, completionHandler: nil)
+    }
+
+    /// Only a different series with independent storage can replace the
+    /// source of a live MPR. Other post-processing windows still veto it.
+    private func canDetachSourceMPRs(for given: GivenSeries) -> Bool {
+        guard let current = firstImage()?.series,
+              let incoming = (given.files?.firstObject as? DicomImage)?.series,
+              current.objectID != incoming.objectID,
+              let pixels = given.pixels, pixels.count > 0 else { return false }
+        for movie in 0..<max(Int(viewer.horos_maxMovieIndex), 0) {
+            if viewer.horos_pixList(at: movie) === pixels { return false }
+            if let volume = given.volume, viewer.horos_volumeData(at: movie) === volume { return false }
+        }
+        return onlySourceMPRsUseVolume
     }
 
     /// Runs `change`, which gives the viewer another series in place (a
@@ -489,6 +634,16 @@ extension ViewerSeriesLoad {
         change()
     }
 
+    /// Runs `change`, which gives the viewer a list (-changeImageData::::),
+    /// `reversed` when the loader turned it over and calls -flipDataSeries:
+    /// next: the image it opens on is chosen for what is shown after both.
+    func givingList(reversed: Bool, _ change: () -> Void) {
+        let before = givenListIsReversed
+        givenListIsReversed = reversed
+        defer { givenListIsReversed = before }
+        change()
+    }
+
     /// Gives the other windows on the volume a hold on every time point of
     /// the series, which the viewer is about to release: they do not retain
     /// what they show. Returns those windows.
@@ -496,14 +651,18 @@ extension ViewerSeriesLoad {
         let windows = otherWindowsOnVolume
         guard !windows.isEmpty else { return [] }
         var series: [AnyObject] = []
+        let open = ViewerOpenStudies.holds(of: viewer)
         for movie in 0..<max(Int(viewer.horos_maxMovieIndex), 0) {
             if let pixels = viewer.horos_pixList(at: movie) { series.append(pixels) }
             if let files = viewer.horos_fileList(at: movie) { series.append(files) }
             if let rois = viewer.horos_roiList(at: movie) { series.append(rois) }
             if let volume = viewer.horos_volumeData(at: movie) { series.append(volume) }
+            // Those windows show the study after the viewer leaves it.
+            if let studies = open[movie] { series.append(studies) }
         }
         for window in windows {
             PreviousSeriesHold.hold(series, releasedBy: viewer, for: window)
+            (window as? MPRController)?.detachSource(viewer)
         }
         return windows
     }
@@ -535,20 +694,21 @@ extension ViewerSeriesLoad {
         let previous = Previous(patientUID: firstImage()?.series?.study?.patientUID,
                                 studyInstanceUID: firstImage()?.series?.study?.studyInstanceUID,
                                 image: viewer.horos_imageView?.imageObj(),
-                                curImage: Int32(viewer.horos_imageView?.curImage ?? 0),
-                                wasFlipped: viewer.horos_imageView?.flippedData ?? false)
+                                curImage: Int32(viewer.horos_imageView?.curImage ?? 0))
 
         objc_sync_enter(viewer)
         viewer.horos_statusValueToApply = -1
 
         if let e = HorosObjCException.caught({
             var orientation = (equal: true, newIsSet: false)
-            var previousLocation: Float = 0
+            var previousPlace: PlaceShown?
 
             viewer.horos_nonVolumicDataWarningDisplayed = true
 
             if previousColumns != 1 || previousRows != 1 {
-                viewer.horos_imageView = viewer.horos_seriesView?.imageViews()?.firstObject as? DCMView
+                let first = viewer.horos_seriesView?.imageViews()?.firstObject as? DCMView
+                graph.processGraph.viewerSync.moveLock(from: viewer.horos_imageView, to: first)
+                viewer.horos_imageView = first
                 _ = viewer.horos_imageView?.becomeFirstResponder()
 
                 viewer.setImageRows(1, columns: 1)
@@ -572,17 +732,19 @@ extension ViewerSeriesLoad {
                     viewer.turnOffSyncSeriesBetweenStudies(viewer)
                 }
 
-                previousLocation = viewer.horos_imageView?.imageObj()?.sliceLocation?.floatValue ?? 0
+                previousPlace = PlaceShown(in: viewer)
             }
-            // Check if another post-processing viewer is open : we CANNOT release the fVolumePtr -> OsiriX WILL crash
-
-            if !newViewerWindow && volumeIsUsedByOtherWindows && !otherWindowsKeepPreviousSeries {
+            let shared = !newViewerWindow && volumeIsUsedByOtherWindows
+            let keep = otherWindowsKeepPreviousSeries || (shared && canDetachSourceMPRs(for: given))
+            if shared && !keep {
                 NSSound.beep()
                 NSLog("changeImageData not possible with other post-processing windows opened")
             } else {
-                replace(given, previous: previous, orientation: orientation, previousLocation: previousLocation,
+                replace(given, keepPreviousSeries: keep, newViewerWindow: newViewerWindow, previous: previous, orientation: orientation, previousPlace: previousPlace,
                         previousColumns: previousColumns, previousRows: previousRows,
                         previousFusion: previousFusion, previousFusionActivated: previousFusionActivated)
+                // The images held back while the series arrived may be in it now.
+                ProgressiveRetrieveState.of(viewer).holdsImagesBack(in: viewer)
                 // The frame of the window goes by the study it shows.
                 ViewerWindowBorder.studyShown(firstImage()?.series?.study, in: viewer)
             }
@@ -615,12 +777,11 @@ extension ViewerSeriesLoad {
         let studyInstanceUID: String?
         let image: DicomImage?
         let curImage: Int32
-        let wasFlipped: Bool
     }
 
     /// The viewer's series is released and the new one given to its views.
-    private func replace(_ given: GivenSeries, previous: Previous,
-                         orientation: (equal: Bool, newIsSet: Bool), previousLocation: Float,
+    private func replace(_ given: GivenSeries, keepPreviousSeries: Bool, newViewerWindow: Bool, previous: Previous,
+                         orientation: (equal: Bool, newIsSet: Bool), previousPlace: PlaceShown?,
                          previousColumns: Int, previousRows: Int, previousFusion: Int32, previousFusionActivated: Int32) {
         let viewer = self.viewer
         let f = given.pixels, v = given.volume
@@ -639,11 +800,8 @@ extension ViewerSeriesLoad {
 
         var closeInfo: [AnyHashable: Any] = [:]
         if let newStudyID = (d?.firstObject as? DicomImage)?.series?.study?.objectID { closeInfo["newStudyID"] = newStudyID }
-        // The 3D windows on the volume close on this announcement, unless a
-        // change of plane leaves them the series: then they hold it and stay.
-        // Those that already hold a former series of this viewer read the
-        // same entry, which is there for every change of plane.
-        if otherWindowsKeepPreviousSeries {
+        // Give surviving windows ownership before observers see the release.
+        if keepPreviousSeries {
             closeInfo[PreviousSeriesHold.keptWindowsKey] = holdSeriesForOtherWindows()
         }
         postViewerNotification(.OsirixCloseViewer, viewer, closeInfo)
@@ -652,7 +810,7 @@ extension ViewerSeriesLoad {
 
         viewer.setUpdateTilingViewsValue(true)
 
-        if (viewer.horos_subCtrlOnOff?.state.rawValue ?? 0) != 0 { viewer.horos_imageView?.setWLWW(0, 0) }
+        viewer.maskSubtraction.seriesLeaves()
         viewer.check(viewer.horos_subCtrlView, false)
 
         if viewer.horos_currentOrientationTool != viewer.horos_originalOrientation && viewer.horos_originalOrientation != -1 {
@@ -669,7 +827,11 @@ extension ViewerSeriesLoad {
             sameSeries = true
         }
 
-        // Release previous data
+        let previousFrame = viewer.horos_imageView?.curDCM?.frameofReferenceUID
+
+        // Release previous data. Its study stays open until the new series is in place.
+        let leaving = ViewerOpenStudies.holds(of: viewer)
+        defer { withExtendedLifetime(leaving) {} }
         finalize(viewerStays: true)
 
         N2ManagedObjectContextPerformAndWait(graph.processGraph.browserDatabase?.managedObjectContext) {
@@ -696,7 +858,10 @@ extension ViewerSeriesLoad {
                 // Prepare pixList for image thick slab
                 if let pixels = viewer.horos_pixList(at: 0) {
                     for index in 0..<pixels.count {
-                        if let pix = pixels.object(at: index) as? DCMPix { viewerSetArrayPix(pix, pixels, index) }
+                        if let pix = pixels.object(at: index) as? DCMPix {
+                            pix.borrowPixelsIfContained(in: v)
+                            viewerSetArrayPix(pix, pixels, index)
+                        }
                     }
                 }
 
@@ -721,6 +886,13 @@ extension ViewerSeriesLoad {
                     NSLog("Exception change image data: %@", e)
                 }
 
+                // Its first image is read by now, and with it its frame of reference.
+                ViewerFusion.seriesChanged(in: viewer, from: previousFrame, to: viewer.horos_imageView?.curDCM?.frameofReferenceUID,
+                                           sameSeries: sameSeries, among: graph.registry.aliveViewers)
+
+                // The ROIs of the series are the viewer's from here on.
+                ViewerROIAutosave.seriesShown(in: viewer)
+
                 showControls(sameSeries: sameSeries)
 
                 if objcCompare(previous.patientUID, firstImage()?.series?.study?.patientUID, patientComparison) != .orderedSame {
@@ -728,11 +900,9 @@ extension ViewerSeriesLoad {
                 }
                 viewer.showCurrentThumbnail(viewer)
 
-                if preferences[ViewerPreferences.onlyDisplayImagesOfSamePatient] {
-                    closeViewersOfOtherPatients()
-                }
+                closeViewersOfOtherPatients(newViewerWindow: newViewerWindow)
 
-                keepPosition(previous: previous, sameSeries: sameSeries, orientation: orientation, previousLocation: previousLocation)
+                let placed = keepPosition(previous: previous, sameSeries: sameSeries, orientation: orientation, previousPlace: previousPlace)
 
                 // Is it only key images?
                 let images = viewer.horos_fileList(at: 0) ?? []
@@ -747,6 +917,10 @@ extension ViewerSeriesLoad {
                 viewer.setPostprocessed(false)
 
                 viewer.setSyncButtonBehavior(viewer)
+                // The lock between studies holds in the planes it was made in:
+                // before the others are told of the slice this one shows.
+                viewer.settingsPropagator.followSeriesLockPlane()
+                if !placed { goLevelWithLockedViewer() }
 
                 if viewer.window?.isVisible ?? false {
                     viewer.horos_imageView?.becomeMainWindow()	// This will send the image sync order !
@@ -938,13 +1112,14 @@ extension ViewerSeriesLoad {
     }
 
     /// The viewers of another patient close, when only one patient's images
-    /// are displayed at a time.
-    private func closeViewersOfOtherPatients() {
-        let current = firstImage()?.series?.study
+    /// are displayed at a time. A viewer just made closes none: the command of
+    /// the database window that opens it does (ViewerOpener), which knows the
+    /// patients it opens together and what was on screen before.
+    private func closeViewersOfOtherPatients(newViewerWindow: Bool) {
+        guard !newViewerWindow, preferences[ViewerPreferences.onlyDisplayImagesOfSamePatient] else { return }
+        let current = SeriesLoadRules.Patient(firstImage()?.series?.study)
         for other in graph.registry.displayedViewers {
-            let otherStudy = (other.fileList()?.firstObject as? DicomImage)?.series?.study
-            if objcCompare(current?.patientUID, otherStudy?.patientUID, patientComparison) != .orderedSame
-                && !sameText(current?.patientID, otherStudy?.patientID) {
+            if SeriesLoadRules.Patient((other.fileList()?.firstObject as? DicomImage)?.series?.study).isAnother(than: current) {
                 other.window?.close()
             }
         }
@@ -955,19 +1130,20 @@ extension ViewerSeriesLoad {
     /// orientation, at the same position (mm) when it covers it, from the
     /// previous series or from a parallel viewer of the study, and keeps the
     /// fusion of a CT then. A series of another study cancels the fusion.
-    private func keepPosition(previous: Previous, sameSeries: Bool, orientation: (equal: Bool, newIsSet: Bool), previousLocation: Float) {
+    /// Whether such an image was found: otherwise the series is on its first.
+    private func keepPosition(previous: Previous, sameSeries: Bool, orientation: (equal: Bool, newIsSet: Bool), previousPlace: PlaceShown?) -> Bool {
         let viewer = self.viewer
         guard sameText(previous.studyInstanceUID, firstImage()?.series?.study?.studyInstanceUID) else {
             if viewer.horos_blending != nil { viewer.activateBlending(nil) }
-            return
+            return false
         }
         if sameSeries {
             // Can we find the same DicomImage?
             if let image = previous.image {
                 let index = viewer.horos_fileList(at: 0)?.index(of: image) ?? 0
-                if index != NSNotFound { showSlice(index, flipped: previous.wasFlipped) }
+                if index != NSNotFound { showSlice(index) }
             }
-            return
+            return true
         }
 
         var keepFusion = false
@@ -977,8 +1153,8 @@ extension ViewerSeriesLoad {
                 viewer.horos_imageView?.setIndex(Int(truncatingIfNeeded: previous.curImage))
                 viewer.adjustSlider()
                 keepFusion = true
-            } else if let index = SeriesLoadRules.nearestSlice(to: previousLocation, sliceLocations: locations) {
-                showSlice(index, flipped: previous.wasFlipped)
+            } else if let index = nearestSlice(to: previousPlace) {
+                showSlice(index)
                 viewer.adjustSlider()
                 keepFusion = true
             }
@@ -988,9 +1164,8 @@ extension ViewerSeriesLoad {
                                                                checkEverythingLoaded: SeriesReplaceLoadPolicy.peerVolumicProbeWaitsForLoad,
                                                                tryToCorrect: SeriesReplaceLoadPolicy.peerVolumicProbeCorrectsPeer)
                     && sameText(other.studyInstanceUID(), viewer.studyInstanceUID()) && viewer.parallel(toViewer: other) && (other.imageView()?.curImage ?? 0) != 0 {
-                    let location = other.currentImage()?.sliceLocation?.floatValue ?? 0
-                    if let index = SeriesLoadRules.nearestSlice(to: location, sliceLocations: sliceLocations()) {
-                        showSlice(index, flipped: previous.wasFlipped)
+                    if let index = nearestSlice(to: PlaceShown(in: other)) {
+                        showSlice(index)
                         viewer.adjustSlider()
                         keepFusion = true
                         break
@@ -999,11 +1174,29 @@ extension ViewerSeriesLoad {
             }
         }
 
+        let placed = keepFusion
         if keepFusion && !sameText(viewer.modality(), "CT") { keepFusion = false }
 
         if !keepFusion && viewer.horos_blending != nil {
             viewer.activateBlending(nil)
         }
+        return placed
+    }
+
+    /// While the series of different studies are locked in the plane of the
+    /// new series, it opens level with a viewer of another study, or on its
+    /// nearest end when that level is past it. On its first image, it took
+    /// the other viewer there with it. A new viewer is asked for it by its
+    /// loader, once it has the lock of its study and its slices in order.
+    func goLevelWithLockedViewer() {
+        let viewer = self.viewer, sync = graph.processGraph.viewerSync
+        guard sync.betweenStudies, sync.seriesLocked, let view = viewer.horos_imageView, view.syncSeriesIndex != -1 else { return }
+        let locked = graph.registry.displayedViewers.lazy.filter { other in
+            other !== viewer && other.registeredViewer() !== viewer && !sameText(other.studyInstanceUID(), viewer.studyInstanceUID())
+        }.compactMap { $0.imageView() }.first { sync.isLocked($0, inPlaneOf: view) }
+        guard let index = locked.flatMap({ view.slice(lockedWith: $0) }) else { return }
+        showSlice(index)
+        viewer.adjustSlider()
     }
 
     /// The tiling of the images: the hanging protocol of the study's modality
@@ -1055,11 +1248,23 @@ extension ViewerSeriesLoad {
         }
 
         let movieCount = Int(viewer.horos_maxMovieIndex)
-        for movieIndex in 0..<max(movieCount, 0) {
-            if let e = HorosObjCException.caught({ viewer.saveROI(movieIndex, later: viewerStays) }) {
-                NSLog("***** saveROI exception : %@", e)
+        // A viewer that stays leaves its ROIs to ROISaveJob; one that closes
+        // asks about those it cannot save while it still has them.
+        let registry = graph.registry
+        ViewerROIAutosave.seriesLeaves(viewer)
+        ROISeriesPropagation.seriesLeaves(viewer)
+        if let e = HorosObjCException.caught({
+            if viewerStays {
+                for movieIndex in 0..<max(movieCount, 0) { viewer.saveROI(movieIndex, later: true) }
+            } else {
+                ViewerUnsavedROIs.save(closing: viewer, before: registry.isClosingAllWindows ? registry.displayedViewers.filter { $0 !== viewer } : nil)
             }
+        }) {
+            NSLog("***** saveROI exception : %@", e)
+        }
+        ViewerROIAutosave.seriesLeft(viewer)
 
+        for movieIndex in 0..<max(movieCount, 0) {
             for case let rois as [Any] in viewer.horos_roiList(at: movieIndex) ?? [] {
                 for case let roi as ROI in rois {
                     postViewerNotification(.OsirixRemoveROI, roi)
@@ -1096,8 +1301,10 @@ extension ViewerSeriesLoad {
 
     // MARK: Opening
 
-    /// Stops the fit asked at opening: the operator acted on the images.
+    /// Stops the fit asked at opening: the operator acted on the images. The
+    /// framing they have is no more matched with the one of other windows.
     func cancelOpeningScaleToFit() {
+        if viewer.horos_openingScaleToFitRequested { openingFits = [] }
         viewer.horos_openingScaleToFitRequested = false
         viewer.imageViewsState.openingScaleToFit.cancelAll()
     }
@@ -1107,8 +1314,15 @@ extension ViewerSeriesLoad {
     func requestOpeningScaleToFit() {
         let viewer = self.viewer
         cancelOpeningScaleToFit()
+        openingFits = []
         if !preferences[ViewerPreferences.scaleToFitOnOpen] {
             return
+        }
+        // This window opens with those still being fitted, and shares its
+        // scale with them; those fitted before keep theirs.
+        let others = graph.registry.displayedViewers.filter { $0 !== viewer }
+        if !others.contains(where: { $0.horos_openingScaleToFitRequested }) {
+            for other in others { other.horosSeriesLoad.openingFits = [] }
         }
         viewer.horos_openingScaleToFitRequested = true
         // Open safely before the worker finishes the series envelope. Only this
@@ -1138,25 +1352,62 @@ extension ViewerSeriesLoad {
         let wasUpdating = viewer.updateTilingViewsValue()
         viewer.setUpdateTilingViewsValue(true)
         // @try … @finally: the setting is restored, then the exception goes on.
+        openingFits = []
         let e = HorosObjCException.caught {
             for case let view as DCMView in viewer.horos_seriesView?.imageViews() ?? [] {
                 if (view.curDCM?.isLoaded() ?? false) && !NSIsEmptyRect(view.bounds) {
                     let envelope = pendingContent ? nil : viewer.horos_openingContentBoundsByPixels?[NSValue(nonretainedObject: view.dcmPixList)] as? NSValue
                     view.applyOpeningScale(toFit: envelope?.rectValue ?? NSRect.zero)
+                    openingFits.append(ViewerOpeningFit(of: view))
                 }
             }
         }
         viewer.setUpdateTilingViewsValue(wasUpdating)
         if let e { e.raise() }
+        shareOpeningScale()
+        ViewerFusedPair.frame(with: viewer, fresh: true, baseLeads: true)
     }
 
-    /// -showWindowTransition. The window takes the useful frame of the screen
-    /// the MULTIPLESCREENS preference chooses, then the size WINDOWSIZEVIEWER
-    /// gives it; the other viewers are told their default tool.
+    /// The windows that open together show images of one study and modality at
+    /// one scale per millimetre, when the zoom goes on between them
+    /// (SettingsPropagation.sharesOpeningScale): the one the content of all of
+    /// them fits at. Each keeps the framing it was fitted with, centred on its
+    /// own content, as much smaller as it takes. Done again as each one is
+    /// fitted: one still loading is fitted to its frame, so no window goes
+    /// closer than all of them can. A window the user zoomed or panned since
+    /// is left as it is.
+    private func shareOpeningScale() {
+        let fitted = ([viewer] + graph.registry.displayedViewers.filter { $0 !== viewer }).map { $0.horosSeriesLoad }
+            .filter { load in !load.openingFits.isEmpty && load.openingFits.allSatisfy { $0.isAsLeft } }
+        guard fitted.first === self else { return }
+        let together = fitted.filter { $0 === self || viewer.settingsPropagator.sharesOpeningScale(with: $0.viewer) }
+        guard together.count > 1,
+              // Per millimetre in points: on a screen twice as dense, twice the pixels.
+              let scales = SettingsPropagation.openingScales(together.flatMap { load in
+                  let density = viewer.settingsPropagator.backingScale(of: load.viewer) ?? 1
+                  return load.openingFits.map { ($0.scale, ($0.view?.pixelSpacing ?? 0) * density) }
+              }) else { return }
+        var next = scales.makeIterator()
+        for load in together {
+            let wasUpdating = load.viewer.updateTilingViewsValue()
+            load.viewer.setUpdateTilingViewsValue(true)
+            let e = HorosObjCException.caught {
+                for index in load.openingFits.indices {
+                    if let scale = next.next() { load.openingFits[index].show(at: scale) }
+                }
+            }
+            load.viewer.setUpdateTilingViewsValue(wasUpdating)
+            if let e { e.raise() }
+            ViewerFusedPair.frame(with: load.viewer, fresh: true, baseLeads: true)
+        }
+    }
+
+    /// The window starts on a screen selected for viewers, then takes the
+    /// size specified by WINDOWSIZEVIEWER.
     func showWindowTransition() {
         let viewer = self.viewer
-        let screens = NSScreen.screens
-        let screen = screens.isEmpty ? nil : screens[SeriesLoadRules.openingScreen(multipleScreens: preferences[multipleScreens], screenCount: screens.count)]
+        let screen = SeriesLoadRules.openingScreen(multipleScreens: preferences[multipleScreens], screens: NSScreen.screens,
+                                                   viewerScreens: graph.processGraph.windowArranger.viewerScreens())
 
         let screenRect = AppController.usefullRect(for: screen)
 

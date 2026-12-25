@@ -88,7 +88,7 @@ for which in ('public func exposedHeight() -> Int', 'public class func exposedHe
     body = method(code, which)
     if not body:
         failures.append('%s is gone' % which)
-    elif 'panelHeight' not in body and 'ToolbarPanelController.exposedHeight()' not in body:
+    elif 'panelHeight' not in body and 'ToolbarPanelController.exposedHeight(on: viewer?.window?.screen)' not in body:
         failures.append('%s still computes from the constant, so the room left for the viewers '
                         'does not follow the panel' % which)
 
@@ -104,7 +104,7 @@ else:
     if re.search(r'screenFrame\.size\.height\s*-=\s*(CGFloat\(\s*)?\d', useful):
         failures.append('the tiling still subtracts a literal height for the toolbar panel, so '
                         'the two numbers drift apart and the windows cover the labels')
-    if 'ToolbarPanelController.exposedHeight()' not in useful:
+    if 'ToolbarPanelController.exposedHeight(on: screen)' not in useful:
         failures.append('the tiling does not ask the panel how much room it takes')
 
 for failure in failures:

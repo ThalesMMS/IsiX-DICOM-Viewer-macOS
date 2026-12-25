@@ -283,6 +283,8 @@ private final class DicomDatabaseDefaultActivation: NSObject, @unchecked Sendabl
     /// What the imports refused and whether the full volume was said; the
     /// main database shares it with its independent databases.
     final let importFeedbackLog: ImportFeedbackLog
+    /// Keeps another copy of the application out of a main database while it is open.
+    final let useLock: DatabaseUseLock?
     // DicomDatabase+Clean.swift: the main database shares it with its
     // independent databases.
     final var cleanLock: NSRecursiveLock?
@@ -291,6 +293,8 @@ private final class DicomDatabaseDefaultActivation: NSObject, @unchecked Sendabl
     final let databaseWriterGate: DatabaseWriterGate
     /// Set by the first deinit to run, once the database is out of the registry.
     final var leftRegistry = false
+    /// Set at the end of the initializer: a save that fails from then on is told.
+    final var hasFinishedOpening = false
 
     dynamic var timeOfLastModification: TimeInterval = 0   // dynamic: observed by what shows the database, written by an import from Swift
     var isReadOnly: Bool = false
@@ -331,27 +335,12 @@ private final class DicomDatabaseDefaultActivation: NSObject, @unchecked Sendabl
     }
 
     class func baseDirPath(forMode mode: Int32, path: String!) -> String! {
-        var path: String? = path
-        switch mode {
-        case 0:
-            path = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.path
-            #if MACAPPSTORE
-            path = FileManager.default.userApplicationSupportFolderForApp()
-            #endif
-        case 1:
-            break
-        default:
-            path = nil
-        }
-
-        path = self.baseDirPath(forPath: path)
-        guard let path else {
+        let folder = StorageLocations.databaseFolder(for: .running, mode: mode, chosenFolder: path)
+        guard let path = self.baseDirPath(forPath: folder) else {
             DicomDatabaseObjC.logError("nil path", "+[DicomDatabase baseDirPathForMode:path:]")
             return nil
         }
-        if path.hasPrefix("/Volumes/"), let volume = DatabaseVolume.volume(of: path), !FileManager.default.fileExists(atPath: volume) {
-            return nil // not mounted
-        }
+        guard DatabaseVolume.isMounted(for: path) else { return nil }
 
         // Before first use is answered this is only the location it offers: nothing is made there nor said of it.
         // The folder chosen is made as its database opens; choosing another one or quitting leaves none behind.
@@ -379,12 +368,13 @@ private final class DicomDatabaseDefaultActivation: NSObject, @unchecked Sendabl
         if let exception = HorosObjCException.caught({
             let defaults = PreferencesSource.process.preferences
             path = self.baseDirPath(forMode: Int32(truncatingIfNeeded: defaults[DatabasePreferences.location].mode), path: defaults[DatabasePreferences.location].folder)
-            // Not available: Documents, for this launch alone if given its location; not before first use is answered.
+            // Not available: Documents, for this launch alone; not before first use is answered.
             if !DatabaseFirstUse.hasPendingChoice && (path == nil || !FileManager.default.fileExists(atPath: path!)) {
                 ApplicationPreferencesSetup.fallBackToDocumentsDatabase()
                 path = self.baseDirPath(forMode: Int32(truncatingIfNeeded: defaults[DatabasePreferences.location].mode), path: defaults[DatabasePreferences.location].folder)
             }
         }) {
+            DatabaseNotice.keepsForLaunch(exception.reason ?? "(null)")
             DicomDatabaseObjC.log(exception, stack: true, "+[DicomDatabase defaultBaseDirPath]")
         }
         return path
@@ -404,8 +394,9 @@ private final class DicomDatabaseDefaultActivation: NSObject, @unchecked Sendabl
                 // Shown only on the main thread, where it was made.
                 var wait: WaitRendering? = nil
 
+                let defaultPath = self.defaultBaseDirPath() // Before asking whether to erase: Documents standing in suspends it.
                 if defaults[DatabasePreferences.erasesEntireDatabaseAtStartup] {
-                    let databaseDir = (DicomDatabaseObjC.appending(self.defaultBaseDirPath(), "DATABASE.noindex") as NSString?)?.resolvingSymlinksAndAliases()
+                    let databaseDir = (DicomDatabaseObjC.appending(defaultPath, "DATABASE.noindex") as NSString?)?.resolvingSymlinksAndAliases()
 
                     if Thread.isMainThread {
                         wait = MainActor.assumeIsolated { erasingDatabaseWindow() }
@@ -430,7 +421,7 @@ private final class DicomDatabaseDefaultActivation: NSObject, @unchecked Sendabl
                         .appending(NSLocalizedString(" DB", comment: "DB = DataBase"))
                 }
 
-                let opened: DicomDatabase? = DicomDatabase(atPath: self.defaultBaseDirPath(), name: dbName)
+                let opened: DicomDatabase? = (self.defaultBaseDirPath() as String?).flatMap { DicomDatabase(atPath: $0, name: dbName) }
                 defaultDatabaseInstance.replace(with: opened)
 
                 if defaults[DatabasePreferences.erasesEntireDatabaseAtStartup], let database = opened {
@@ -534,7 +525,7 @@ private final class DicomDatabaseDefaultActivation: NSObject, @unchecked Sendabl
 
     // The context may be nil: -[N2ManagedDatabase initWithPath:context:mainDatabase:]
     // then opens it at the path. An Objective-C exception raised while the
-    // database opens is logged, told on the main thread, and the database is
+    // database opens is logged, told (DatabaseNotice), and the database is
     // not made, as the former @try did; the superclass's own initializer is
     // outside it, as Swift cannot call it inside a block.
     override init?(path p: String!, context c: NSManagedObjectContext!, mainDatabase mainDbReference: N2ManagedDatabase!) {
@@ -544,6 +535,8 @@ private final class DicomDatabaseDefaultActivation: NSObject, @unchecked Sendabl
         var isNewFile = false
         var dataBasePath: String? = nil
         var isNewDb = false
+        var continuesRebuild = false
+        var hold = DatabaseHold()
 
         if let exception = HorosObjCException.caught({
             basePath = (DicomDatabase.baseDirPath(forPath: p) as NSString?)?.resolvingSymlinksAndAliases()
@@ -553,12 +546,17 @@ private final class DicomDatabaseDefaultActivation: NSObject, @unchecked Sendabl
             }
 
             FileManager.default.confirmDirectory(atPath: basePath)
+            // Before anything of the database is read or changed.
+            if main == nil { hold = DatabaseHold(onFolder: basePath) }
+            if hold.isRefused { return }
 
             sqlFilePath = DicomDatabase.sqlFilePath(forBasePath: basePath)
+            if main == nil && c == nil {
+                continuesRebuild = InterruptedRebuildOpening.continuesRebuild(ofIndexAt: sqlFilePath, versionFile: DicomDatabaseObjC.appending(basePath, "DB_VERSION"))
+            }
             isNewFile = !DicomDatabaseObjC.fileExists(sqlFilePath)
 
-            dataBasePath = DicomDatabaseObjC.appending(basePath, "DBFOLDER_LOCATION").flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }
-            if dataBasePath == nil { dataBasePath = basePath } // TODO: what if this path is not mounted?
+            dataBasePath = hold.dataFolder(ofDatabaseIn: basePath, mustBeThere: main == nil && !isNewFile) ?? basePath
 
             // -dataDirPath, which needs the object.
             isNewDb = !DicomDatabaseObjC.fileExists((DicomDatabaseObjC.appending(dataBasePath, "DATABASE.noindex") as NSString?)?.resolvingSymlinksAndAliases())
@@ -566,9 +564,11 @@ private final class DicomDatabaseDefaultActivation: NSObject, @unchecked Sendabl
             DicomDatabase.reportOpeningFailure(exception)
             return nil
         }
+        if hold.isRefused { return nil }
 
         // init and register
 
+        useLock = hold.lock
         storedBaseDirPath = basePath
         storedDataBaseDirPath = dataBasePath
         _baseDirPath = basePath as NSString?; _dataBaseDirPath = dataBasePath as NSString?
@@ -577,30 +577,26 @@ private final class DicomDatabaseDefaultActivation: NSObject, @unchecked Sendabl
         importFeedbackLog = (main as? DicomDatabase)?.importFeedbackLog ?? ImportFeedbackLog()
 
         super.init(path: sqlFilePath, context: c, mainDatabase: main)
+        let access = DatabaseNotice.noteWriteAccess(of: self)
 
         if let exception = HorosObjCException.caught({
-            self.finishOpening(basePath: basePath, isNewFile: isNewFile, isNewDb: isNewDb, mainDbReference: main)
+            self.finishOpening(basePath: basePath, isNewFile: isNewFile, isNewDb: isNewDb, continuesRebuild: continuesRebuild, mainDbReference: main)
         }) {
             DicomDatabase.reportOpeningFailure(exception)
             return nil
         }
+        hasFinishedOpening = true
+        if self.isMainDatabase() { DatabaseNotice.openedReadOnly(access, path: basePath ?? "") }
     }
 
     /// The @catch of the former initializer.
     private static func reportOpeningFailure(_ exception: NSException) {
         DicomDatabaseObjC.log(exception, stack: true, "-[DicomDatabase initWithPath:context:mainDatabase:]")
-
-        if Thread.isMainThread {
-            let reason = exception.reason ?? "(null)"
-            MainActor.assumeIsolated {
-                _ = HorosAlertPanel.run(title: NSLocalizedString("Database", comment: ""), message: reason,
-                                        defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-            }
-        }
+        DatabaseNotice.notOpened(title: NSLocalizedString("Database", comment: ""), message: exception.reason ?? "(null)")
     }
 
     /// What the initializer does once the superclass has opened the index.
-    private final func finishOpening(basePath p: String?, isNewFile: Bool, isNewDb: Bool, mainDbReference: N2ManagedDatabase?) {
+    private final func finishOpening(basePath p: String?, isNewFile: Bool, isNewDb: Bool, continuesRebuild: Bool, mainDbReference: N2ManagedDatabase?) {
         DicomDatabase.knowAbout(self)
 
         // post-init
@@ -664,6 +660,8 @@ private final class DicomDatabaseDefaultActivation: NSObject, @unchecked Sendabl
                 self.rebuild(true)
                 tmfwc.invalidate()
                 thread.exitOperation()
+            } else if continuesRebuild {
+                InterruptedRebuildOpening.goOn(in: self)
             }
 
             // On the queue of the database's context: the main queue for one

@@ -126,6 +126,8 @@ public final class DICOMSOPClass: NSObject {
     static let mammographyCADSRStorage = "1.2.840.10008.5.1.4.1.1.88.50"
     static let chestCADSR = "1.2.840.10008.5.1.4.1.1.88.65"
     static let xrayRadiationDoseSR = "1.2.840.10008.5.1.4.1.1.88.67"
+    /// Every structured report class, key objects included, starts with it.
+    static let structuredReportRoot = "1.2.840.10008.5.1.4.1.1.88."
     static let keyObjectSelectionDocumentStorageUID = "1.2.840.10008.5.1.4.1.1.88.59"
     static let grayscaleSoftcopyPresentationStateStorage = "1.2.840.10008.5.1.4.1.1.11.1"
     static let colorSoftcopyPresentationStateStorage = "1.2.840.10008.5.1.4.1.1.11.2"
@@ -174,6 +176,17 @@ public final class DICOMSOPClass: NSObject {
 
     // MARK: Lists
 
+    static let parametricMapStorage = "1.2.840.10008.5.1.4.1.1.30"
+    static let enhancedMRColorImageStorage = "1.2.840.10008.5.1.4.1.1.4.3"
+    /// The projection synthesized from a tomosynthesis, or acquired with it.
+    static let breastProjectionXRayImageStorageForPresentation = "1.2.840.10008.5.1.4.1.1.13.1.4"
+    static let breastProjectionXRayImageStorageForProcessing = "1.2.840.10008.5.1.4.1.1.13.1.5"
+    static let intravascularOCTImageStorageForPresentation = "1.2.840.10008.5.1.4.1.1.14.1"
+    static let intravascularOCTImageStorageForProcessing = "1.2.840.10008.5.1.4.1.1.14.2"
+    static let wideFieldOphthalmicStereographicProjectionImageStorage = "1.2.840.10008.5.1.4.1.1.77.1.5.5"
+    static let wideFieldOphthalmic3DCoordinatesImageStorage = "1.2.840.10008.5.1.4.1.1.77.1.5.6"
+    static let wholeSlideMicroscopyImageStorage = "1.2.840.10008.5.1.4.1.1.77.1.6"
+    static let dermoscopicPhotographyImageStorage = "1.2.840.10008.5.1.4.1.1.77.1.7"
     static let defaultImageSyntaxes = [
         computedRadiographyImageStorage, digitalXRayImageStorageForPresentation, digitalXRayImageStorageForProcessing,
         digitalMammographyXRayImageStorageForPresentation, digitalMammographyXRayImageStorageForProcessing,
@@ -194,7 +207,11 @@ public final class DICOMSOPClass: NSObject {
         enhancedXRFImageStorage, xray3DAngiographicImageStorage, xray3DCraniofacialImageStorage,
         philipsPrivateXRayMFStorage, philipsCTSyntheticImageStorage, philipsCXImageStorage, philipsCXSyntheticImageStorage,
         philipsMRColorImageStorage, philipsMRSyntheticImageStorage, philipsPerfusionImageStorage,
-        breastTomosynthesisImageStorage, hardcopyGrayscaleImageStorage, hardcopyColorImageStorage,
+        breastTomosynthesisImageStorage, hardcopyGrayscaleImageStorage, hardcopyColorImageStorage, parametricMapStorage,
+        enhancedMRColorImageStorage, breastProjectionXRayImageStorageForPresentation,
+        breastProjectionXRayImageStorageForProcessing, intravascularOCTImageStorageForPresentation,
+        intravascularOCTImageStorageForProcessing, wideFieldOphthalmicStereographicProjectionImageStorage,
+        wideFieldOphthalmic3DCoordinatesImageStorage, wholeSlideMicroscopyImageStorage, dermoscopicPhotographyImageStorage,
     ]
 
     /// The lists made from the preferences, the first time each is asked for,
@@ -238,7 +255,19 @@ public final class DICOMSOPClass: NSObject {
 
     @objc public static func structuredReportSyntaxes() -> [String] {
         [basicTextSRStorage, enhancedSRStorage, comprehensiveSRStorage, mammographyCADSRStorage, procedureLogStorage,
-         chestCADSR, xrayRadiationDoseSR]
+         chestCADSR, xrayRadiationDoseSR] + [
+            "34", // Comprehensive 3D SR
+            "35", // Extensible SR
+            "68", // Radiopharmaceutical Radiation Dose SR
+            "69", // Colon CAD SR
+            "70", // Implantation Plan SR
+            "71", // Acquisition Context SR
+            "72", // Simplified Adult Echo SR
+            "73", // Patient Radiation Dose SR
+            "74", // Planned Imaging Agent Administration SR
+            "75", // Performed Imaging Agent Administration SR
+            "76", // Enhanced X-Ray Radiation Dose SR
+         ].map { structuredReportRoot + $0 }
     }
 
     @objc public static func presentationStateSyntaxes() -> [String] {
@@ -278,6 +307,34 @@ public final class DICOMSOPClass: NSObject {
         }
     }
 
+    // MARK: Editing
+
+    /// Classes whose files take the app's tag edits although the app does not
+    /// keep them as it keeps `allSupportedSyntaxes`: a directory, objects of the
+    /// workflow, segmentations, registrations, ion plans.
+    private static let otherEditableSyntaxes: Set<String> = [
+        mediaStorageDirectoryStorage,
+        "1.2.840.10008.3.1.2.3.3", // Modality Performed Procedure Step
+        "1.2.840.10008.5.1.4.38.1", // Hanging Protocol
+        "1.2.840.10008.5.1.4.1.1.66.1", // Spatial Registration
+        "1.2.840.10008.5.1.4.1.1.66.2", // Spatial Fiducials
+        "1.2.840.10008.5.1.4.1.1.66.4", // Segmentation
+        "1.2.840.10008.5.1.4.1.1.66.7", // Label Map Segmentation
+        "1.2.840.10008.5.1.4.1.1.481.8", // RT Ion Plan
+        "1.2.840.10008.5.1.4.1.1.481.9", // RT Ion Beams Treatment Record
+        "1.2.392.200036.9125.1.1.4", // a private mammography CR class
+    ]
+
+    /// Whether tags may be edited in the files of a class for the class alone:
+    /// every class the app keeps, and a few others. The UID is matched exactly:
+    /// of the private classes under a vendor root, only those that are listed for
+    /// themselves. A file of any other class is read whole by the tag editor,
+    /// which takes it when it can be written again without loss.
+    @objc public static func isEditableStorage(_ uid: String?) -> Bool {
+        guard let uid, uid != philipsPrivatePrefixStorage else { return false }
+        return otherEditableSyntaxes.contains(uid) || allSupportedSyntaxes().contains(uid)
+    }
+
     // MARK: Predicates
 
     @objc public static func isVerification(_ uid: String?) -> Bool { uid == verification }
@@ -294,7 +351,10 @@ public final class DICOMSOPClass: NSObject {
                 multiframeTrueColorSecondaryCaptureImageStorage, enhancedXAImageStorage, xrayAngiographicImageStorage,
                 xrayRadioFluoroscopicImageStorage, enhancedXRFImageStorage, xrayAngiographicBiplaneImageStorage,
                 xray3DAngiographicImageStorage, xray3DCraniofacialImageStorage, enhancedPETImageStorage,
-                breastTomosynthesisImageStorage, ultrasoundMultiframeImageStorageRetired].contains(uid)
+                breastTomosynthesisImageStorage, ultrasoundMultiframeImageStorageRetired, parametricMapStorage,
+                enhancedMRColorImageStorage, breastProjectionXRayImageStorageForPresentation,
+                breastProjectionXRayImageStorageForProcessing, intravascularOCTImageStorageForPresentation,
+                intravascularOCTImageStorageForProcessing, wholeSlideMicroscopyImageStorage].contains(uid)
     }
 
     @objc public static func isImageStorage(_ uid: String?) -> Bool {
@@ -311,9 +371,11 @@ public final class DICOMSOPClass: NSObject {
 
     @objc public static func isKeyObjectDocument(_ uid: String?) -> Bool { uid == keyObjectSelectionDocumentStorageUID }
 
+    /// Any class under the root of the structured reports, those newer than the
+    /// list too, but the key object documents, which are told on their own.
     @objc public static func isStructuredReport(_ uid: String?) -> Bool {
         guard let uid else { return false }
-        return structuredReportSyntaxes().contains(uid)
+        return uid.hasPrefix(structuredReportRoot) && !isKeyObjectDocument(uid)
     }
 
     @objc public static func isPresentationState(_ uid: String?) -> Bool {
@@ -357,6 +419,20 @@ public final class DICOMSOPClass: NSObject {
         isDirectory(uid) || isStructuredReport(uid) || isPresentationState(uid) || isWaveform(uid)
             || isStandalone(uid) || isRadiotherapy(uid) || isSpectroscopy(uid) || isRawData(uid) || isPDF(uid)
             || isHiddenImageStorage(uid)
+    }
+
+    /// Segmentation and Label Map Segmentation: their frames are labels laid
+    /// over another series, not pictures.
+    private static let segmentationSyntaxes: Set<String> = ["1.2.840.10008.5.1.4.1.1.66.4", "1.2.840.10008.5.1.4.1.1.66.7"]
+
+    /// Whether the app neither shows a class nor leaves it out on purpose, as
+    /// it does the presentation states, the key objects, the segmentations, the
+    /// private objects and the classes the preferences hide: the pictures of
+    /// one are in the database and in no list, and nothing says so.
+    public static func isUnrecognized(_ uid: String?) -> Bool {
+        guard let uid, !uid.isEmpty else { return false }
+        return !allSupportedSyntaxes().contains(uid) && !isSupportedPrivateClasses(uid) && !isStandalone(uid)
+            && !isDirectory(uid) && !segmentationSyntaxes.contains(uid) && !isStructuredReport(uid)
     }
 
     @objc public static func isQuery(_ uid: String?) -> Bool { uid == studyRootFind || uid == studyRootMove }

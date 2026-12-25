@@ -50,6 +50,8 @@ MARK = '// MARK: - The series shown'
 assert MARK in series_load, 'ViewerSeriesLoad.swift no longer separates the load from the series shown'
 series_load = series_load[:series_load.index(MARK)]
 study = args.study_source.read_text(encoding='utf-8')
+closing = (ROOT/'Horos/Sources/ViewerSessionGraph+WindowLife.swift').read_text()
+assert 'blending.horosSeriesLoad.requestCancel()' not in closing and 'viewer.horosSeriesLoad.close()' in closing
 support = args.support_source.read_text(encoding='utf-8')
 
 # The loader is an actor on a queue of its own, and the load does not run on a thread of its own.
@@ -70,7 +72,7 @@ def study_method(pattern):
 # answers and waits with, is a type of its own over the viewer.
 waits = study_method(r'    @objc\(isEverythingLoaded\)') + study_method(r'    @objc\(checkEverythingLoaded\)')
 wait_start = study.index('@MainActor struct ViewerLoadingWait {')
-wait_type = (study[wait_start:study.index('\n', wait_start) + 1] + '    let viewer: ViewerController\n\n'
+wait_type = (study[wait_start:study.index('    /// Whether every image is loaded:', wait_start)]
              + study_method(r'    /// Whether every image is loaded:') + study_method(r'    /// Waits, with a progress window,')
              + study_method(r'    /// Whether the loading thread is still to finish') + '}\n')
 try_helper = (lambda found: found.group(0) if found else objc_exception_guards.source(log=False))(re.search(r'\n/// Runs `body` as an @try block.*?\nfunc viewerObjCTry.*?\n}\n', support, re.S))
@@ -111,6 +113,7 @@ final class DCMPix: NSObject, @unchecked Sendable {
     var isRGB = false
     var pixelRatio: Double = 1
     var rescaleType: String? = nil
+    var calculatedUnit: String? { nil }
     var modalityString: String? = "CT"
     var pwidth: Int { 32 }
     var pheight: Int { 32 }
@@ -118,8 +121,21 @@ final class DCMPix: NSObject, @unchecked Sendable {
     nonisolated(unsafe) private static let pixels = UnsafeMutablePointer<Float>.allocate(capacity: 32 * 32)
     var fImage: UnsafeMutablePointer<Float>! { contentProbe?.decode(from: nil); return DCMPix.pixels }
     init(probe: Probe) { self.probe = probe }
-    func isLoaded() -> Bool { true }
+    /// The slices given what their series has in common, and the decodes done by then.
+    nonisolated(unsafe) static var settled: [(slices: Int, decoded: Int)] = []
+    static func settleDecayReferences(of slices: [DCMPix]) {
+        settled.append((slices.count, slices.first?.probe.counts.decoded ?? 0))
+    }
+    /// The decodes done when each slice gave its parsed file back.
+    nonisolated(unsafe) static var givenBack: [Int] = []
+    func releaseParsedFile() { DCMPix.givenBack.append(probe.counts.decoded) }
+    /// An image of a shared database that could not be downloaded never is.
+    var couldBeRead = true
+    func isLoaded() -> Bool { couldBeRead }
     func checkLoad() { probe.decode(from: nil) }
+    /// Images of a local database.
+    var lacksSharedFile: Bool { false }
+    func loadSharedFileAgain() {}
 }
 
 enum DicomFile {
@@ -165,6 +181,17 @@ enum ViewerWindowLevel {
     static let automaticConversionWithheld = ForcedPreference(ViewerPreferences.convertPETtoSUVautomatically, to: false)
 }
 final class HarnessImageViews { let openingScaleToFit = DeferredCalls() }
+// The view a fit asked at opening framed, which no load here opens.
+@MainActor final class DCMView: NSObject {
+    var scaleValue: Float = 1, origin = NSPoint.zero, needsDisplay = false
+    func setOriginX(_ x: Float, y: Float) { origin = NSPoint(x: Double(x), y: Double(y)) }
+}
+@MainActor enum ViewerSettingsPropagator { static func reframed(_ view: DCMView) {} }
+// The window of a series opened on a flat image, settled once every image was read: counted here.
+@MainActor enum SeriesOpeningWindow {
+    static var settled = 0
+    static func settle(_ view: ViewStub?) { settled += 1 }
+}
 // The slab's scale, which the delivery of a load refreshes: counted here.
 @MainActor struct ViewerThickSlab {
     static var refreshes = 0
@@ -202,6 +229,7 @@ final class HarnessImageViews { let openingScaleToFit = DeferredCalls() }
     func setShutterOnOffButton(_ sender: NSNumber?) {}
     func computeIntervalAsync() {}
     func computeInterval() -> Bool { intervals += 1; return true }
+    func computeIntervalInOrderShown() { _ = computeInterval() }
     func finishOpeningScaleToFit() {}
     func computeOriginalOrientation() -> Double { check(Thread.isMainThread, "geometry off the main thread"); orientations += 1; return 0 }
 '''
@@ -306,18 +334,28 @@ extension SeriesLoadRequest {
     check(notices == 0 && v.orientations == 0, "cancelled load delivered UI/geometry effects")
     let counts = a.counts
     check(counts.decoded < 128, "cancelled load decoded the entire old volume")
+    check(DCMPix.givenBack.prefix(128).count == 128, "a cancelled load kept parsed files")
+    check(DCMPix.settled.isEmpty, "a cancelled load settled a series from some of its slices")
     if !compressed { check(counts.decoded == 1, "in-order cancellation crossed a slice/timepoint boundary") }
     replacement.cancel(); b.resume(); waitFinished(replacement)
 }
 
 @MainActor func validCase(compressed: Bool) {
     let v = ViewerController(); let p = Probe(); p.compressed = compressed; p.resume()
-    v.pixLists[0] = pixels(p, 8)
+    v.horos_maxMovieIndex = 2
+    v.pixLists[0] = pixels(p, 5); v.pixLists[1] = pixels(p, 3)
     v.horosSeriesLoad.start()
     let load = v.loadingState.load
-    waitFinished(load); drainMain()
+    waitFinished(load)
+    // Who waited for the load copies its slices or converts them to SUV before the delivery.
+    check(DCMPix.settled.map(\.slices) == [8] && DCMPix.settled.map(\.decoded) == [8],
+          "the slices of every phase were not settled together, once decoded and before the load read as finished")
+    check(DCMPix.givenBack == Array(repeating: 8, count: 8),
+          "the slices did not give their parsed files back, once every frame of them was decoded: \(DCMPix.givenBack)")
+    drainMain()
     check(p.counts.decoded == 8, "valid load did not decode all slices")
     check(notices == 1 && v.loadingState.load == nil, "valid load did not finish exactly once")
+    check(SeriesOpeningWindow.settled == 1, "the window of a series opened on a flat image was not settled once, with all of it read")
     check(v.orientations == 1, "the delivery did not compute the geometry once")
     check(v.horosSeriesLoad.state == .completed, "the delivered load is not completed")
 }
@@ -415,6 +453,30 @@ extension SeriesLoadRequest {
     check(notices == 0, "a cancelled load announced its volume")
 }
 
+/// The middle image of a series of a shared database could not be downloaded:
+/// the load ends without it, and the viewer is not one that is still loading,
+/// for which the import of what this Mac receives would wait.
+@MainActor func missingMiddleImageCase() {
+    let v = ViewerController(); let p = Probe()
+    let list = pixels(p, 5)
+    v.pixLists[0] = list
+    (list[2] as! DCMPix).couldBeRead = false
+    check(!v.isEverythingLoaded(), "a series whose middle image was not read yet reads as loaded before its load")
+    v.horosSeriesLoad.start()
+    let load = v.loadingState.load
+    check(!v.isEverythingLoaded(), "a load under way reads as loaded")
+    p.resume(); waitFinished(load); drainMain()
+    check(v.horosSeriesLoad.state == .completed && v.loadingState.load == nil, "the load without its middle image was not delivered")
+    check(v.isEverythingLoaded(), "a delivered load goes on loading for an image that could not be read")
+
+    // The next series is asked about anew, from before its load on.
+    v.horosSeriesLoad.cancel()
+    check(!v.isEverythingLoaded(), "a series finalized answers for the one after it")
+    v.horosSeriesLoad.start()
+    waitFinished(v.loadingState.load); drainMain()
+    check(v.isEverythingLoaded(), "the second load was not delivered")
+}
+
 /// A load asked about in the same pass that started it, before the loader has
 /// begun: it is pending, and waiting for it waits.
 @MainActor func queriedAtStartCase() {
@@ -431,6 +493,15 @@ extension SeriesLoadRequest {
     drainMain()
     check(v.loadingState.load == nil && v.isEverythingLoaded(), "a delivered load does not read as loaded")
 
+    // Reading the series for reorientation waits without recomputing its interval.
+    let source = ViewerController(); let input = Probe()
+    source.pixLists[0] = pixels(input, 4)
+    source.horosSeriesLoad.start()
+    resumeLater(input, after: 200)
+    ViewerLoadingWait(viewer: source, computesInterval: false).waitUntilLoaded()
+    check(input.counts.decoded == 4 && source.intervals == 0, "a read-only wait skipped the load or reordered the source")
+    drainMain()
+
     // A load being cancelled is not waited for, just started or not.
     let w = ViewerController(); let q = Probe()
     w.pixLists[0] = pixels(q, 4)
@@ -441,6 +512,13 @@ extension SeriesLoadRequest {
     w.checkEverythingLoaded()
     check(-asked.timeIntervalSinceNow < 1 && w.intervals == 0, "a load being cancelled was waited for")
     q.resume(); waitFinished(cancelled); drainMain()
+    let again = Probe()
+    w.pixLists[0] = pixels(again, 4)
+    check(w.horosSeriesLoad.start() && !w.horos_requestLoadingCancel, "a replacement inherited the cancellation")
+    again.resume()
+    waitFinished(w.loadingState.load)
+    drainMain()
+    check(w.horosSeriesLoad.state == .completed && w.orientations == 1, "the replacement lost its result")
 }
 
 @main struct Check {
@@ -460,6 +538,7 @@ extension SeriesLoadRequest {
         case "close-during-load": closeCase()
         case "cancelled-load": cancelledCase()
         case "queried-at-start": queriedAtStartCase()
+        case "missing-middle-image": missingMiddleImageCase()
         default: staleCase(name)
         }
         NotificationCenter.default.removeObserver(observer)
@@ -473,7 +552,8 @@ extension Notification.Name {
 '''
 
 cases = ['stale-series', 'restart-same-pixels', 'changed-timepoint', 'closed', 'cancelled', 'worker-plain', 'worker-compressed',
-         'valid-plain', 'valid-compressed', 'content-cancelled', 'reentrant', 'close-during-load', 'cancelled-load', 'queried-at-start']
+         'valid-plain', 'valid-compressed', 'content-cancelled', 'reentrant', 'close-during-load', 'cancelled-load', 'queried-at-start',
+         'missing-middle-image']
 if args.case:
     assert args.case in cases
     cases = [args.case]

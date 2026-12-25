@@ -9,6 +9,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import IsiXImaging
 
 /// What parses DA, TM and DT values into the canonical forms this type reads:
 /// "YYYYMMDD", "HHMMSS" and "YYYYMMDDHHMMSS". The app's DCMTK adapter answers
@@ -165,7 +166,8 @@ public final class DICOMCalendarDate: NSDate, @unchecked Sendable {
     /// The format is read from the start of the string, and what follows it is
     /// left, as NSCalendarDate did: callers hand in values such as a DICOM time
     /// with its fraction still attached. Every field of the format must be there
-    /// and valid. An explicit offset (`%z`) is read first, negative zero hours
+    /// and valid. The formats of DICOM's own values are read by `DICOMDateLayout`,
+    /// the others by a formatter. An explicit offset (`%z`) is read first, negative zero hours
     /// included.
     @objc(initWithString:calendarFormat:microseconds:)
     public convenience init?(string: String?, calendarFormat format: String, microseconds: UInt) {
@@ -179,10 +181,20 @@ public final class DICOMCalendarDate: NSDate, @unchecked Sendable {
             setTimeZone(TimeZone(secondsFromGMT: sign * (hours * 3600 + minutes * 60)))
         }
         guard let string else { return nil }
-        var parsed: AnyObject?
-        var range = NSRange(location: 0, length: text.length)
-        guard (try? formatter(for: format).getObjectValue(&parsed, for: string, range: &range)) != nil,
-              range.location == 0, let date = parsed as? NSDate else { return nil }
+        let date: Date
+        let layout = DICOMDateLayout(format)
+        switch layout?.read(string, in: dicomTimeZone as TimeZone) {
+        case .date(let read): date = read
+        case .invalid: return nil
+        case .otherShape, nil:
+            var parsed: AnyObject?
+            var range = NSRange(location: 0, length: text.length)
+            guard (try? formatter(for: format).getObjectValue(&parsed, for: string, range: &range)) != nil,
+                  range.location == 0, let read = parsed as? Date else { return nil }
+            // A formatter that reads nothing of a text answers its default date.
+            if layout != nil && range.length == 0 && text.length > 0 { return nil }
+            date = read
+        }
         referenceInterval = date.timeIntervalSinceReferenceDate + TimeInterval(microseconds) / 1e6
         fractionalMicroseconds = microseconds % 1_000_000
         microsecondsOfOlderSDK = Int32(truncatingIfNeeded: fractionalMicroseconds)
@@ -230,7 +242,7 @@ public final class DICOMCalendarDate: NSDate, @unchecked Sendable {
         !string.isEmpty && string.utf16.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
     }
 
-    /// A DA or TM value read whole by the formatter, or nil: "invalid" or
+    /// A DA or TM value read whole, or nil: "invalid" or
     /// "246000" would otherwise become a time of day the value does not state.
     private static func wholeValue(_ value: String, format: String, microseconds: UInt) -> DICOMCalendarDate? {
         guard let date = DICOMCalendarDate(string: value, calendarFormat: format, microseconds: microseconds) else { return nil }
@@ -360,8 +372,11 @@ public final class DICOMCalendarDate: NSDate, @unchecked Sendable {
         let components = string.components(separatedBy: ".")
         if components.count > 2 { NSLog("****** DICOM DateTime invalid format: %@", string) }
         var format: String
-        switch (components[0] as NSString).length {
-        case 19: format = "%Y%m%d%H%M%S%z"
+        // The offset is not part of the precision. Keep track of it even
+        // when it follows fractional seconds, so a data set's default zone
+        // cannot overwrite an explicitly stated one.
+        let whole = components[0].prefix { $0 != "+" && $0 != "-" }
+        switch whole.utf16.count {
         case 14: format = "%Y%m%d%H%M%S"
         case 12: format = "%Y%m%d%H%M"
         case 10: format = "%Y%m%d%H"
@@ -372,6 +387,7 @@ public final class DICOMCalendarDate: NSDate, @unchecked Sendable {
             format = "%Y%m%d%H%M%S"
             NSLog("****** DICOM DateTime invalid format ? %@", string)
         }
+        if whole.count < components[0].count { format += "%z" }
         var zone: NSTimeZone?
         var useconds = 0
         if components.count > 1 {
@@ -389,6 +405,7 @@ public final class DICOMCalendarDate: NSDate, @unchecked Sendable {
                 usecondsText = tail
             }
             if let zoneText, zoneText.length > 0 {
+                guard zoneText.length == 5 else { return nil }
                 let hours = Int((zoneText.substring(to: 3) as NSString).intValue)
                 var minutes = Int((zoneText.substring(from: 3) as NSString).intValue)
                 if zoneText.hasPrefix("-") { minutes = -minutes }
@@ -412,6 +429,7 @@ public final class DICOMCalendarDate: NSDate, @unchecked Sendable {
             } else {
                 date = DICOMCalendarDate(string: canonical, calendarFormat: "%Y%m%d%H%M%S", microseconds: microseconds)
             }
+            if stated.boolValue && !format.contains("%z") { format += "%z" }
             date?.setCalendarFormat(format)
         } else {
             var digits = components[0]
@@ -561,7 +579,7 @@ public final class DICOMCalendarDate: NSDate, @unchecked Sendable {
     @objc(descriptionWithCalendarFormat:)
     public func description(withCalendarFormat format: String) -> String {
         let value = format.contains("%F") ? self as Date : Date(timeIntervalSinceReferenceDate: floor(referenceInterval))
-        return formatter(for: format).string(from: value)
+        return DICOMDateLayout(format)?.text(of: value, in: dicomTimeZone as TimeZone) ?? formatter(for: format).string(from: value)
     }
 
     @objc(dateByAddingYears:months:days:hours:minutes:seconds:)
@@ -597,6 +615,16 @@ public final class DICOMCalendarDate: NSDate, @unchecked Sendable {
         hours?.pointee = delta.hour ?? 0
         minutes?.pointee = delta.minute ?? 0
         seconds?.pointee = delta.second ?? 0
+    }
+
+    /// The first instant, in the default time zone, of the day `days` after
+    /// the one this value shows. The days are counted on the calendar and not
+    /// from an instant: a day that begins at 01:00, because the clock skipped
+    /// its midnight, does not make the next one begin at 01:00 too.
+    public func startOfDay(after days: Int = 0) -> Date? {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = NSTimeZone.default
+        return calendar.date(from: DateComponents(year: yearOfCommonEra(), month: monthOfYear(), day: dayOfMonth() + days))
     }
 
     // MARK: Strings
@@ -659,4 +687,14 @@ public final class DICOMCalendarDate: NSDate, @unchecked Sendable {
     }
 
     public override func description(with locale: Any?) -> String { description }
+}
+
+extension DICOMCalendarDate: DICOMDateTimeValue {
+    public func dicomDateTimeString(defaultOffset: String) -> String? {
+        // Reject a date-only DT and a TM in the wrong field. The parser
+        // supplies midnight or a default day for those missing components.
+        guard !queryFlag, dicomCalendarFormat.contains("%d"), dicomCalendarFormat.contains("%H") else { return nil }
+        if dicomCalendarFormat.contains("%z") { return dateTimeString(true) }
+        return dateTimeString(false) + defaultOffset
+    }
 }

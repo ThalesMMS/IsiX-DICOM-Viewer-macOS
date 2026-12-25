@@ -6,7 +6,11 @@ SEG persistence reuses DicomSEG; this does not reimplement the codec.
 """
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import isix_modules  # noqa: E402  - DicomSEG.swift reads text with IsiXDICOMFile's DICOMCharacterSet
 
 root = Path(__file__).resolve().parents[1]
 source = root / 'Horos/Sources/HorosAtlasConversion.swift'
@@ -258,7 +262,7 @@ with tempfile.TemporaryDirectory(prefix='horos-atlas-') as directory:
     path = Path(directory)
     (path / 'main.swift').write_text(main)
     compiled = subprocess.run(
-        ['xcrun', 'swiftc', '-swift-version', '5',
+        ['xcrun', 'swiftc', '-swift-version', '5', *isix_modules.module_flags('IsiXDICOMFile', path / 'modules'),
          str(seg), str(source), str(path / 'main.swift'),
          '-o', str(path / 'test')],
         capture_output=True, text=True)

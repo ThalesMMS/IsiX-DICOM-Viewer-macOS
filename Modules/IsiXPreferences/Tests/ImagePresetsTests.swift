@@ -26,7 +26,7 @@ import Testing
     }
 
     @Test func factoryPresetsKeepTheirForm() throws {
-        let registered = DefaultPreferences.defaults(in: testEnvironment, store: MemoryPreferences())
+        let registered = DefaultPreferences.defaults(in: testEnvironment)
         let levels = try roundTrip(ImagePresetPreferences.windowLevelPresets, try #require(registered["WLWW3"]))
         #expect(levels?["CT - Bone"]?.level == 300 && levels?["CT - Bone"]?.width == 1500)
         let kernels = try roundTrip(ImagePresetPreferences.convolutionPresets, try #require(registered["Convolution"]))
@@ -68,7 +68,7 @@ import Testing
     }
 
     @Test func shadingsComeWithinTheSlidersRanges() throws {
-        let registered = DefaultPreferences.defaults(in: testEnvironment, store: MemoryPreferences())
+        let registered = DefaultPreferences.defaults(in: testEnvironment)
         let stored = try #require(registered["shadingsPresets"])
         let factory = try #require(MemoryPreferences(["shadingsPresets": stored])[ImagePresetPreferences.shadingPresets])
         #expect(factory.map(\.withinRanges) == factory)

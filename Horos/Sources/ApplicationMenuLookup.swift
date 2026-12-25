@@ -50,3 +50,78 @@ public final class ApplicationMenuLookup: NSObject {
         }
     }
 }
+
+/// The menu survives closing the database, so its actions have a target
+/// independent of the current browser and of the current study.
+@MainActor
+final class TaskHelpMenu: NSObject {
+    static let shared = TaskHelpMenu()
+    static let identifier = NSUserInterfaceItemIdentifier("org.isix.menu.help")
+
+    enum Article: String, CaseIterable {
+        case startup = "if-the-application-closes-while-it-opens"
+        case plugins = "plugins"
+        case package = "download-and-requirements"
+
+        var title: String {
+            switch self {
+            case .startup: return NSLocalizedString("Start in protected mode", comment: "Help topic")
+            case .plugins: return NSLocalizedString("Check a plugin that did not load", comment: "Help topic")
+            case .package: return NSLocalizedString("Choose a download for this Mac", comment: "Help topic")
+            }
+        }
+
+        var instructions: String {
+            switch self {
+            case .startup:
+                return NSLocalizedString("Hold Shift and Option while opening IsiX until the window appears. Plugins and network services stay off. Quit and reopen normally to leave protected mode.", comment: "Offline help")
+            case .plugins:
+                return NSLocalizedString("Open Plugins > Plugins Manager and select the plugin to see why it could not load. Check that its architecture matches the running app.", comment: "Offline help")
+            case .package:
+                return NSLocalizedString("Open About This Mac in the Apple menu. For an Apple chip, choose Apple Silicon. For an Intel processor, choose Intel Macs. Both require macOS 15 or later.", comment: "Offline help")
+            }
+        }
+
+        var url: URL {
+            URL(string: "https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS#" + rawValue)!
+        }
+    }
+
+    func install(in mainMenu: NSMenu) -> NSMenu {
+        if let menu = mainMenu.items.first(where: { $0.identifier == Self.identifier })?.submenu {
+            return menu
+        }
+        let title = NSLocalizedString("Help", comment: "")
+        let item = mainMenu.addItem(withTitle: title, action: nil, keyEquivalent: "")
+        item.identifier = Self.identifier
+        let menu = NSMenu(title: title)
+        item.submenu = menu
+        for article in Article.allCases {
+            let topic = menu.addItem(withTitle: article.title, action: #selector(showArticle(_:)), keyEquivalent: "")
+            topic.target = self
+            topic.representedObject = article.rawValue
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: NSLocalizedString("Professional support", comment: ""), action: NSSelectorFromString("openHorosSupport:"), keyEquivalent: "")
+        menu.addItem(withTitle: NSLocalizedString("Community support", comment: ""), action: NSSelectorFromString("openCommunityPage:"), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: NSLocalizedString("Report a bug", comment: ""), action: NSSelectorFromString("openBugReportPage:"), keyEquivalent: "")
+        return menu
+    }
+
+    @objc private func showArticle(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String, let article = Article(rawValue: key) else { return }
+        let alert = NSAlert()
+        alert.messageText = article.title
+        alert.informativeText = article.instructions
+        alert.addButton(withTitle: NSLocalizedString("OK", comment: ""))
+        alert.addButton(withTitle: NSLocalizedString("Read online in English", comment: "Public help article"))
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        if !NSWorkspace.shared.open(article.url) {
+            let fallback = NSAlert()
+            fallback.messageText = NSLocalizedString("Could not open the online article.", comment: "Help")
+            fallback.informativeText = article.instructions + "\n\n" + article.url.absoluteString
+            fallback.runModal()
+        }
+    }
+}

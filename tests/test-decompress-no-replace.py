@@ -165,7 +165,7 @@ with tempfile.TemporaryDirectory(prefix='horos-decompress-no-replace-') as folde
 placing = (root / 'Modules/IsiXDatabase/Sources/DecompressConversion.swift').read_text(encoding='utf-8')
 extraction = re.search(r'static func extractDICOMArchive\(.*?\n    \}\n', placing, re.S)
 if not extraction or 'renameWithoutReplacing(output, destination)' not in extraction.group(0) \
-        or extraction.group(0).count('RENAME_SWAP') != 1 or 'if !inPlace' not in extraction.group(0):
+        or extraction.group(0).count('.exchange(output, with: destination)') != 1 or 'if !inPlace' not in extraction.group(0):
     failures.append('an expanded archive is still swapped over an existing folder other than the archive itself')
 retry = re.search(r'static func returnArchiveForRetry\(.*?\n    \}\n', placing, re.S)
 if not retry or 'removeItem(atPath: destination' in retry.group(0):

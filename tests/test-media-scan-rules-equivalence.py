@@ -247,11 +247,11 @@ for line in all.components(separatedBy: "\n") where !line.isEmpty {
     var answer: String? = nil
     switch f[0] {
     case "skip":
-        answer = "\(MediaScanRules.skipsWhenScanning(f[1]) ? 1 : 0)\t\(MediaScanRules.isDicomdirName(f[1]) ? 1 : 0)"
+        answer = "\(MediaScanRules.skipRule(forFileAt: f[1]) != nil ? 1 : 0)\t\(MediaScanRules.isDicomdirName(f[1]) ? 1 : 0)"
     case "dicomdir":
         answer = show(MediaScanRules.dicomdir(in: Array(f[1...])))
     case "fixed":
-        answer = show(MediaScanRules.listedPath(matching: f[1], in: Array(f[2...])))
+        answer = show(MediaScanRules.listedPath(matching: f[1], in: MediaScanRules.ListedFiles(Array(f[2...]))))
     case "only":
         answer = "\(MediaScanRules.isOnlyEntryOfItsSeries(at: Int(f[1])!, seriesIDs: f[2...].map(nilIfDash)) ? 1 : 0)"
     case "path":
@@ -433,7 +433,7 @@ for mode in [-1, 0, 1, 2, 3] { for command in booleans {
 }}
 for volume in booleans { for preference in booleans { for stopped in booleans {
     same(referenceEjects(Preferences(preference ? ["CDDVDEjectAfterAutoCopy"] : []), volume, (isCancelled: stopped, isFinished: true)),
-         MediaScanRules.ejectsAfterCopy(isVolume: volume, ejectPreference: preference, copyStopped: stopped),
+         MediaScanRules.ejectsAfterCopy(isVolume: volume, ejectPreference: preference, copyStopped: stopped, lostFiles: 0),
          "ejects \(volume) \(preference) \(stopped)")
 }}}
 for asked in [nil, false, true] as [Bool?] { for copied in booleans { for failed in [0, 1, 3] { for preference in booleans {

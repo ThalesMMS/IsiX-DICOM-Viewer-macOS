@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXDICOMFile
 import IsiXImaging
 import IsiXVolumeRendering
 import IsiXPreferences
@@ -156,13 +157,18 @@ extension VRView {
 
     @objc(imageForFrame:maxFrame:)
     func imageForFrame(_ cur: NSNumber!, maxFrame max: NSNumber!) -> NSImage! {
-        switch horos_rotationOrientation {
-        case 0:
-            azimuth(rotation() / max.floatValue)
-        case 1:
-            vertical(rotation() / max.floatValue)
-        default:
-            break
+        // The first frame is the view as it is, and the movie asks for it once
+        // more at its end, one of no frame too: a turn divided by none leaves a
+        // camera that shows nothing.
+        if cur.int32Value > 0 && max.floatValue > 0 {
+            switch horos_rotationOrientation {
+            case 0:
+                azimuth(rotation() / max.floatValue)
+            case 1:
+                vertical(rotation() / max.floatValue)
+            default:
+                break
+            }
         }
 
         if let windowController = window?.windowController as? VRController, windowController.movieFrames() > 1 {
@@ -291,8 +297,25 @@ extension VRView {
         return exportDCMCurrentImage(in16bit: true)
     }
 
+    /// ["file": path], or an empty dictionary once the user was told that no
+    /// file was written.
     @objc(exportDCMCurrentImageIn16bit:)
     func exportDCMCurrentImage(in16bit fullDepth: Bool) -> [AnyHashable: Any]! {
+        if let file = writeDCMCurrentImage(in16bit: fullDepth) { return ["file": file] }
+        ViewSecondaryCapture.reportFailure()
+        return [:]
+    }
+
+    /// The first image of the volume shown: of a 4D series, that of its phase,
+    /// whose file has the times and the other attributes an export keeps.
+    /// `horos_firstObject` stays that of the phase the view was opened with.
+    final var firstImageOfPhaseShown: DCMPix? {
+        (horos_controller?.curPixList()?.firstObject as? DCMPix) ?? horos_firstObject
+    }
+
+    /// Writes the image the view shows as a DICOM file, whose path it answers;
+    /// nil when it could not, which an export of many images tells once.
+    func writeDCMCurrentImage(in16bit fullDepth: Bool) -> String? {
         resetAutorotate(self)
 
         var width = 0, height = 0, spp = 0, bpp = 0
@@ -306,16 +329,27 @@ extension VRView {
             exportDCM.setSeriesNumber(5500)
         }
 
+        // The hidden view of the 3D MPR casts its planes on the CPU, from a copy
+        // of the volume in 16 bits: Metal reads the values, fractions included.
+        let castsFractions = fullDepth && horosFullDepthMode && horos_controller?.style() == "noNib"
+            && horos_firstObject?.seriesValuesAreWhole == false
+        if castsFractions { horosSetMPRVolumeMetal(true) }
+        defer { if castsFractions { horosSetMPRVolumeMetal(false) } }
+
         renderImage(withBestQuality: bestRenderingMode, waitDialog: false, display: true)
 
-        let dataPtr = getRawPixels(&width, &height, &spp, &bpp, true, !fullDepth, offset: &offset, isSigned: &isSigned)
+        var sampleSlope: Float = 1
+        let dataPtr = capturePixels(&width, &height, &spp, &bpp, !fullDepth, offset: &offset, isSigned: &isSigned,
+                                    sampleSlope: &sampleSlope)
 
         endRenderImageWithBestQuality()
 
         if let dataPtr, let exportDCM {
             exportDCM.setModalityAsSource(true)
 
-            exportDCM.setSourceFile(horos_firstObject?.srcFile)
+            let source = firstImageOfPhaseShown
+            exportDCM.setSourceFile(source?.srcFile)
+            exportDCM.anatomyFrame = source?.frameNo
             exportDCM.setSeriesDescription(dcmSeriesString)
 
             exportDCM.setPixelData(dataPtr, samplesPerPixel: Int32(truncatingIfNeeded: spp),
@@ -332,11 +366,10 @@ extension VRView {
             exportDCM.setOffset(offset)
             exportDCM.setSigned(isSigned.boolValue)
 
-            if horos_controller?.viewer2D()?.modality() == "PT", let firstObject = horos_firstObject {
-                let slope = firstObject.appliedFactorPET2SUV() * firstObject.slope
-                exportDCM.setSlope(slope)
-            }
-            exportDCM.setDefaultWWWL(CConversion.long(horos_ww), CConversion.long(horos_wl))
+            exportDCM.setSlope(sampleSlope)
+            exportDCM.valuesAreSUV = source?.valuesAreSUV ?? false
+            exportDCM.setUnit(of: [source])
+            exportDCM.setDefaultWindow(width: horos_ww, level: horos_wl)
 
             getOrientation(&o)
             if processGraph.preferences[VolumeRenderingPreferences.exportOrientationIn3DExport] {
@@ -365,18 +398,11 @@ extension VRView {
             }
 
             f = exportDCM.writeDCMFile(nil)
-            if f == nil {
-                HorosAlertPanel.runCritical(title: NSLocalizedString("Error", comment: ""),
-                                            message: NSLocalizedString("Error during the creation of the DICOM File!", comment: ""),
-                                            defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-            }
 
             free(dataPtr)
         }
 
-        // +dictionaryWithObjectsAndKeys: with a nil file made an empty dictionary.
-        if let f { return ["file": f] }
-        return [:]
+        return f
     }
 
     @IBAction @objc(endDCMExportSettings:)
@@ -390,25 +416,46 @@ extension VRView {
         horos_rotationValue = selectedTag(dcmrotation) == 1 ? 360 : 180
         horos_rotationOrientation = selectedTag(dcmorientation) == 1 ? 1 : 0
 
-        var producedFiles: [[AnyHashable: Any]] = []
-
         horos_vtk.setRendererDraws(true)
 
         dcmSeriesString = dcmSeriesName?.stringValue
 
         guard tag != 0 else { return }
 
+        let putCameraBack = cameraReturn()
         let exception = HorosObjCException.caught {
-            self.exportDICOMFiles(into: &producedFiles)
+            self.exportDICOMFiles()
         }
         // @finally
+        // Raised before its end, the export left the capture on, and with it the opacities of the 16 bits.
+        if horosFullDepthMode || horos_fusedFullDepth { restoreFullDepthCapture() }
+        putCameraBack()
         restoreSizeAfterMatrix3DExport()
         if let exception { NSApp.reportException(exception) }
     }
 
+    /// What puts the camera back where it is now: a rotation exported turns it,
+    /// by half a turn or whole, and ends wherever it is cancelled or fails.
+    private func cameraReturn() -> () -> Void {
+        let vtk = horos_vtk
+        var position = [Double](repeating: 0, count: 3), focalPoint = position, viewUp = position, clippingRange = [0.0, 0.0]
+        vtk.getCameraPosition(&position)
+        vtk.getCameraFocalPoint(&focalPoint)
+        vtk.getCameraViewUp(&viewUp)
+        vtk.getCameraClippingRange(&clippingRange)
+        return { [self] in
+            vtk.setCameraPosition(position)
+            vtk.setCameraFocalPoint(focalPoint)
+            vtk.setCameraViewUp(viewUp)
+            vtk.setCameraClippingRangeNear(clippingRange[0], far: clippingRange[1])
+            needsDisplay = true
+        }
+    }
+
     /// The body of the @try of -endDCMExportSettings: (the frames exported and
     /// the files added to the database).
-    private func exportDICOMFiles(into producedFiles: inout [[AnyHashable: Any]]) {
+    private func exportDICOMFiles() {
+        let batch = SeriesExportBatch()
         var fullDepthCapture = false
 
         if dcmExportDepth?.selectedTag() == 1 && dcmExportDepth?.isEnabled == true
@@ -431,7 +478,7 @@ extension VRView {
             exportDCM = DICOMExport()
             exportDCM.setSeriesNumber(5220 + seriesNumberMinuteAndSecond())
 
-            producedFiles.append(exportDCMCurrentImage(in16bit: fullDepthCapture))
+            if let file = exportDCMCurrentImage(in16bit: fullDepthCapture)["file"] as? String { batch.take(file) }
         } else if selectedTag(dcmExportMode) == 2 {
             // 4th dimension
             let progress = Wait(string: NSLocalizedString("Creating a DICOM series", comment: ""))
@@ -441,11 +488,13 @@ extension VRView {
             exportDCM = DICOMExport()
             exportDCM.setSeriesNumber(5250 + seriesNumberMinuteAndSecond())
 
+            batch.total = movieFrames
+
             var i = 0
             while i < Int(windowController?.movieFrames() ?? 0) {
                 windowController?.setMovieFrame(i)
 
-                producedFiles.append(exportDCMCurrentImage(in16bit: fullDepthCapture))
+                if !batch.take(writeDCMCurrentImage(in16bit: fullDepthCapture)) { break }
 
                 progress?.increment(by: 1)
                 if progress?.aborted() ?? false { break }
@@ -459,11 +508,6 @@ extension VRView {
             exportDCM = nil
         } else {
             // A 3D sequence
-            if movieFrames > 1 {
-                horos_numberOfFrames /= movieFrames
-                horos_numberOfFrames *= movieFrames
-            }
-
             let progress = Wait(string: NSLocalizedString("Creating a DICOM series", comment: ""))
             progress?.showWindow(self)
             progress?.progress()?.maxValue = Double(horos_numberOfFrames)
@@ -477,6 +521,8 @@ extension VRView {
             vtk.removeOutline()
             vtk.showCornerText(false)
 
+            batch.total = horos_numberOfFrames
+
             var i = 0
             while i < horos_numberOfFrames {
                 let frames = Int(windowController?.movieFrames() ?? 0)
@@ -488,7 +534,7 @@ extension VRView {
                     windowController?.setMovieFrame(Int(movieIndex))
                 }
 
-                producedFiles.append(exportDCMCurrentImage(in16bit: fullDepthCapture))
+                if !batch.take(writeDCMCurrentImage(in16bit: fullDepthCapture)) { break }
 
                 progress?.increment(by: 1)
 
@@ -516,9 +562,7 @@ extension VRView {
             restoreFullDepthCapture()
         }
 
-        if !producedFiles.isEmpty {
-            GeneratedSeriesImport.process.add(producedFiles.compactMap { $0["file"] as? String })
-        }
+        GeneratedSeriesImport.process.add(batch.filesToImport())
     }
 
     @IBAction @objc(endQuicktimeSettings:)
@@ -534,14 +578,8 @@ extension VRView {
 
         guard tag != 0 else { return }
 
+        let putCameraBack = cameraReturn()
         let exception = HorosObjCException.caught {
-            let windowController = self.window?.windowController as? VRController
-            let movieFrames = Int(windowController?.movieFrames() ?? 0)
-            if movieFrames > 1 {
-                self.horos_numberOfFrames /= movieFrames
-                self.horos_numberOfFrames *= movieFrames
-            }
-
             self.setViewSizeToMatrix3DExport()
 
             let mov = QuicktimeExport(selector: self, #selector(VRView.imageForFrame(_:maxFrame:)), self.horos_numberOfFrames)
@@ -549,6 +587,7 @@ extension VRView {
             mov?.createMovieQTKit(true, false, name)
         }
         // @finally
+        putCameraBack()
         restoreSizeAfterMatrix3DExport()
         if let exception { NSApp.reportException(exception) }
     }

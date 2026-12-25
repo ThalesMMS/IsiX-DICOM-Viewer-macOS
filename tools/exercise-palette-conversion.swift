@@ -82,22 +82,42 @@ func extremePixels16(_ rows: Int, _ columns: Int) -> Data {
 
 nonisolated(unsafe) var failures = 0
 
+func pixelData(_ attributes: [String: Value], rows: Int, columns: Int, depth: Int) -> (DCMObject, DCMPixelDataAttribute) {
+    let object = DCMObject()
+    for (name, value) in attributes {
+        switch value {
+        case .scalar(let one): object.setAttributeValues(NSMutableArray(object: one), forName: name)
+        case .list(let several): object.setAttributeValues(NSMutableArray(array: several), forName: name)
+        }
+    }
+    let attribute = DCMPixelDataAttribute(attributeTag: nil, vr: "OW", values: NSMutableArray(), object: object,
+                                          transferSyntax: nil, frameSource: nil)
+    attribute.rows = Int32(rows)
+    attribute.columns = Int32(columns)
+    attribute.pixelDepth = Int32(depth)
+    // The attribute does not retain the object.
+    return (object, attribute)
+}
+
+/// The colours of one row of 16-bit pixels, each as red, green and blue.
+func colours(_ what: String, _ attributes: [String: Value], _ pixels: [UInt16], _ expected: [[UInt8]]) {
+    autoreleasepool {
+        let (object, attribute) = pixelData(attributes, rows: 1, columns: pixels.count, depth: 16)
+        let rgb = withExtendedLifetime(object) {
+            attribute.convertPaletteToRGB(pixels.withUnsafeBytes { Data($0) } as NSData)
+        }
+        let got = rgb.map { [UInt8]($0 as Data) } ?? []
+        let right = got == expected.flatMap { $0 }
+        if !right { failures += 1 }
+        print("colours of \(what):", right ? "ok" : "WRONG COLOURS \(got), expected \(expected)")
+    }
+}
+
 func run(_ what: String, _ rows: Int, _ columns: Int, _ depth: Int, _ attributes: [String: Value],
          _ pixels: Data, _ expected: Int) {
     autoreleasepool {
-        let object = DCMObject()
-        for (name, value) in attributes {
-            switch value {
-            case .scalar(let one): object.setAttributeValues(NSMutableArray(object: one), forName: name)
-            case .list(let several): object.setAttributeValues(NSMutableArray(array: several), forName: name)
-            }
-        }
-        let attribute = DCMPixelDataAttribute(attributeTag: nil, vr: "OW", values: NSMutableArray(), object: object,
-                                              transferSyntax: nil, frameSource: nil)
-        attribute.rows = Int32(rows)
-        attribute.columns = Int32(columns)
-        attribute.pixelDepth = Int32(depth)
-        let rgb = attribute.convertPaletteToRGB(pixels as NSData)
+        let (object, attribute) = pixelData(attributes, rows: rows, columns: columns, depth: depth)
+        let rgb = withExtendedLifetime(object) { attribute.convertPaletteToRGB(pixels as NSData) }
         let got = rgb.map { $0.length } ?? -1
         var verdict = "ok"
         if expected >= 0 && got != expected {
@@ -198,5 +218,39 @@ for colour in ["Red", "Green", "Blue"] {
 }
 run("linear segment with nothing before it", rows, columns, 16, linearFirst, extremePixels16(rows, columns), -1)
 
-print("\(failures) case(s) produced the wrong size")
+// A segmented table of every 16-bit value: red rising, green falling, blue
+// constant. Its descriptor says 65536 entries as 0.
+for entries in [0, 65536] {
+    var whole = common
+    for (colour, from, to) in [("Red", 0, 65535), ("Green", 65535, 0), ("Blue", 24576, 24576)] as [(String, UInt16, UInt16)] {
+        whole["\(colour)PaletteColorLookupTableDescriptor"] = descriptor(entries, 0, 16)
+        whole["Segmented\(colour)PaletteColorLookupTableData"] = words([0, 1, from, 1, 65535, to])
+    }
+    colours("a segmented table of \(entries) entries", whole, [0, 1000, 30000, 65535],
+            [[0, 255, 96], [3, 252, 96], [117, 138, 96], [255, 0, 96]])
+}
+
+// Eight entries, 1 to 8 once narrowed, and an indirect segment after them,
+// which begins at the byte 20 of the stream. One that names no segments of the
+// stream ends the table where it is.
+let eightEntries: [UInt16] = [0, 8] + (1...8).map { $0 << 8 }
+for (what, indirect, ninth, seventeenth) in [
+    ("an indirect segment", [2, 1, 0, 0, 0, 1, 0x4000], 1, 0x40),
+    ("an indirect segment past the stream", [2, 1, 0xffff, 0xffff, 0, 1, 0x4000], 0, 0),
+    ("an indirect segment just past the stream", [2, 1, 34, 0, 0, 1, 0x4000], 0, 0),
+    ("an indirect segment at the last word", [2, 1, 32, 0, 0, 1, 0x4000], 0, 0),
+    ("an indirect segment at an odd byte", [2, 1, 1, 0, 0, 1, 0x4000], 0, 0),
+    ("an indirect segment that names itself", [2, 1, 20, 0, 0, 1, 0x4000], 0, 0),
+    ("an indirect segment that reaches itself", [2, 2, 0, 0, 0, 1, 0x4000], 1, 0),
+    ("an indirect segment without its offset", [2, 1, 0], 0, 0),
+] as [(String, [UInt16], UInt8, UInt8)] {
+    var repeated = common
+    for colour in ["Red", "Green", "Blue"] {
+        repeated["\(colour)PaletteColorLookupTableDescriptor"] = descriptor(256, 0, 16)
+        repeated["Segmented\(colour)PaletteColorLookupTableData"] = words(eightEntries + indirect)
+    }
+    colours(what, repeated, [0, 7, 8, 16], [1, 8, ninth, seventeenth].map { [$0, $0, $0] })
+}
+
+print("\(failures) case(s) produced the wrong size or colours")
 exit(failures != 0 ? 1 : 0)

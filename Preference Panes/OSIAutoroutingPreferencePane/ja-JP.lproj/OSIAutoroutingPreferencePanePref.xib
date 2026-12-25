@@ -444,8 +444,9 @@ Delete キーでルートを削除します</string>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" id="309">
                                         <font key="font" metaFont="miniSystem"/>
-                                        <string key="title">空のフィルタは
-すべての画像を転送</string>
+                                        <string key="title" base64-UTF8="YES">
+56m644Gu44OV44Kj44Or44K/44Gv4oCo44GZ44G544Gm44Gu55S75YOP44KS6Lui6YCBCg
+</string>
                                         <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
                                         <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
                                     </textFieldCell>

@@ -185,6 +185,47 @@ public enum VolumeEligibility {
                           droppableSlice: SeriesConsistency.dropsOneSlice(mismatches: mismatches, sliceCount: matrices.count))
     }
 
+    /// The first or last slice to take from every time point of a series, so
+    /// that each is a volume: the one of another matrix, at the same end in all
+    /// of them. Nil, and none is taken, when a time point has another, or none:
+    /// the time points go together, slice by slice. Nor is one taken that would
+    /// leave too few slices for a volume.
+    public static func droppableSlice(ofTimePoints timePoints: [Matrices]) -> Int? {
+        guard let first = timePoints.first, hasVolumicSliceCount(first.count - 1), let wrong = scanMatrices(first).droppableSlice,
+              timePoints.allSatisfy({ $0.count == first.count && scanMatrices($0).droppableSlice == wrong }) else { return nil }
+        return wrong
+    }
+
+    /// The slices of a time point: their matrix and their orientation.
+    public struct TimePoint: Sendable, Equatable {
+        public var matrices: Matrices
+        public var orientations: [[Float]]
+
+        public init(matrices: Matrices, orientations: [[Float]]) {
+            self.matrices = matrices
+            self.orientations = orientations
+        }
+    }
+
+    /// Whether the volume check, asked about every time point and let correct
+    /// what it can, would find a volume, told without correcting anything: the
+    /// time points are volumes as they are, or are once the one end slice
+    /// `droppableSlice` gives is taken from each and the end slices of the first
+    /// time point, the only one whose slices are put in line, are put in line.
+    public static func canBeVolumic(_ timePoints: [TimePoint]) -> Bool {
+        guard !timePoints.isEmpty, timePoints.allSatisfy({ hasVolumicSliceCount($0.matrices.count) }) else { return false }
+        var timePoints = timePoints
+        if !timePoints.allSatisfy({ scanMatrices($0.matrices).consistent }) {
+            guard let wrong = droppableSlice(ofTimePoints: timePoints.map(\.matrices)) else { return false }
+            for x in timePoints.indices { timePoints[x].orientations.remove(at: wrong) }
+        }
+        return timePoints.indices.allSatisfy { x in
+            let orientations = timePoints[x].orientations
+            let compared = x == 0 ? orientations.dropFirst().dropLast() : orientations[...]
+            return !compared.contains { SeriesConsistency.orientationDiffers($0, from: orientations[1]) }
+        }
+    }
+
     /// What the orientations of a time point say, slice after slice while
     /// the series is still a volume: whether it still is one, and whether the
     /// first or the last slice was the one of another orientation (a scout).

@@ -19,11 +19,14 @@ public struct LocalSeriesSnapshot: Hashable, Sendable {
     /// The SOP Instance UIDs of its images here, each once; an image without
     /// one has none here.
     public let sopInstanceUIDs: Set<String>
+    /// The patient of its study; nil when not read.
+    public let patient: StudyPatientIdentity?
 
-    public init(studyInstanceUID: String, seriesInstanceUID: String?, sopInstanceUIDs: Set<String>) {
+    public init(studyInstanceUID: String, seriesInstanceUID: String?, sopInstanceUIDs: Set<String>, patient: StudyPatientIdentity? = nil) {
         self.studyInstanceUID = studyInstanceUID
         self.seriesInstanceUID = seriesInstanceUID
         self.sopInstanceUIDs = sopInstanceUIDs
+        self.patient = patient
     }
 }
 
@@ -41,8 +44,9 @@ public protocol LocalSeriesReading: Sendable {
     /// both. Nothing when it is not here. Throws when the database cannot be read.
     func series(ofStudyInstanceUID studyInstanceUID: String) throws -> [LocalSeriesSnapshot]
 
-    /// How many files of the local study `study` are here: the whole study's,
-    /// or, with `seriesInstanceUID`, those of its first series with that UID.
+    /// How many files of the local study `study` are here: of the whole study,
+    /// those that came here (LocalFileCount.received), or, with
+    /// `seriesInstanceUID`, those of its first series with that UID.
     /// 0 when the study, or that series, is no longer here. Throws when the
     /// database cannot be read.
     func fileCount(ofStudy study: LocalRecordIdentifier, seriesInstanceUID: String?) throws -> Int

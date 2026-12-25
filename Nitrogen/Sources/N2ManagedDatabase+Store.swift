@@ -120,8 +120,7 @@ import IsiXDatabase
 
     /// Gives `context` a new coordinator over the index at `sqlFilePath`, with
     /// the store added - opened, migrated, or set aside and made anew when it
-    /// is damaged - and says on the main thread what was done with an index
-    /// that would not open.
+    /// is damaged - and says what was done with an index that would not open.
     private final func openStore(atPath sqlFilePath: String, into context: N2ManagedObjectContext) {
         let fileManager = FileManager.default
         let localModelsPath = ManagedStoreRules.localModelsPath(forStoreAtPath: sqlFilePath)
@@ -151,8 +150,9 @@ import IsiXDatabase
 
         var pStore: NSPersistentStore? = nil
         var reportedDiagnosis: String? = nil
-        var reportedKeptIndex: String? = nil
-        var reportedRecoverableFiles = -1
+        var reportedOutcome = ""
+        // Where the damaged index was set aside. Once: on a disk that damages the new one too, this would never end.
+        var kept: String? = nil
         var i = 0
         repeat { // try 2 times
             i += 1
@@ -183,26 +183,25 @@ import IsiXDatabase
                     NSLog("---- index: %ld files are in the image folder beside it and can be indexed again", recoverable)
                 }
 
-                var kept: String? = nil
-                let setAside = self.deleteSQLFileIfOpeningFailed() && IndexRecovery.indexCanBeSetAside(forError: err)
+                let replaceable = self.deleteSQLFileIfOpeningFailed()
+                let setAside = replaceable && kept == nil && IndexRecovery.indexCanBeSetAside(forError: err)
 
                 if setAside {
-                    let preserved = IndexRecovery.preservedPath(forIndexAtPath: sqlFilePath)
                     do {
-                        try fileManager.moveItem(atPath: sqlFilePath, toPath: preserved)
+                        let preserved = try IndexRecovery.setAside(indexAtPath: sqlFilePath)
                         kept = preserved
                         NSLog("---- index: kept as %@; a new index will be created", (preserved as NSString).lastPathComponent as NSString)
                         i = 0 // try again, on the new index
                     } catch {
                         NSLog("---- index: could not be set aside (%@); it is left exactly as it is", error.localizedDescription as NSString)
                     }
-                } else if self.deleteSQLFileIfOpeningFailed() {
+                } else if replaceable && kept == nil {
                     NSLog("---- index: left exactly as it is - this is not a damaged file, and replacing it would destroy a database that is intact")
                 }
 
                 reportedDiagnosis = diagnosis
-                reportedKeptIndex = kept
-                reportedRecoverableFiles = recoverable
+                reportedOutcome = IndexRecovery.outcome(forError: err, keptAs: kept, replaceable: replaceable,
+                                                        recoverableFiles: recoverable)
             }
         } while pStore == nil && i < 2
         context.persistentStoreCoordinator = persistentStoreCoordinator
@@ -212,17 +211,11 @@ import IsiXDatabase
         // there is nothing to ask and nothing to hold up the launch
         // for. It is still worth saying, because a database that
         // opens empty otherwise looks like one that was erased.
-        if let reportedDiagnosis, Thread.isMainThread {
-            let outcome = reportedKeptIndex.map {
-                String(format: NSLocalizedString("It has been kept as %@, and a new index was created. The %ld files in the image folder can be indexed again with Rebuild Database.", comment: ""),
-                       ($0 as NSString).lastPathComponent as NSString, reportedRecoverableFiles)
-            } ?? NSLocalizedString("The file has not been touched. Once the cause is gone it will open as it is.", comment: "")
-            let title = String(format: NSLocalizedString("%@ Storage Error", comment: ""), self.className as NSString)
-            let message = String(format: "%@\r\r%@\r\r%@", reportedDiagnosis as NSString, sqlFilePath as NSString, outcome as NSString)
-            MainActor.assumeIsolated {
-                _ = HorosAlertPanel.runCritical(title: title, message: message, defaultButton: NSLocalizedString("Continue", comment: ""),
-                                                alternateButton: nil, otherButton: nil)
-            }
+        if let reportedDiagnosis {
+            DatabaseNotice.openingTrouble(title: String(format: NSLocalizedString("%@ Storage Error", comment: ""), self.className as NSString),
+                                          message: String(format: "%@\r\r%@\r\r%@", reportedDiagnosis as NSString, sqlFilePath as NSString,
+                                                          reportedOutcome as NSString),
+                                          critical: true)
         }
 
         // Save the models for forward compatibility with old OsiriX versions that don't know the current model

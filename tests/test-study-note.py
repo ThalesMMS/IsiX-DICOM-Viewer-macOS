@@ -22,7 +22,20 @@ Checked here:
    closed and opened again, is removed when only white space is left, and is
    found by the All Fields search of the browser;
 4. the «Note» item of the 2D viewer's toolbar, its menu item, the shared
-   database key and the version the database writes.
+   database key and the version the database writes;
+5. the editor, compiled as it is around a stand-in of the database, saves the
+   note in the study when the database changed contexts with the window open:
+   over the same index, over a rebuilt one, and over the new index of a shared
+   database, whose server gets the new row; of two studies with one UID, the
+   patient's. A note that cannot be saved, or whose study was deleted, leaves
+   the window open with the text, and one only read is not written. A note the
+   server of a shared database does not take, which is known after the window
+   closed, opens it again with the text and the reason, to be saved once the
+   server answers; of a window opened for the study meanwhile, what was typed in
+   it stays.
+
+`<git revision>` as an optional argument reads the editor from that revision,
+the negative control.
 """
 from pathlib import Path
 import re
@@ -86,6 +99,9 @@ for language in ('en', 'es', 'it-IT', 'ja-JP'):
     require('<action selector="showStudyNoteEditor:" target="-1"' in menu, f'the {language} 2D Viewer menu has no Note item')
     require(re.search(r'<tableColumn identifier="note" [^>]*hidden="YES"', menu), f'the {language} browser has no hidden Note column')
 editor = source_text('StudyNoteEditor')
+if len(sys.argv) > 1:
+    editor = subprocess.run(['git', '-C', str(root), 'show', f'{sys.argv[1]}:Horos/Sources/StudyNoteEditor.swift'],
+                            capture_output=True, text=True, check=True).stdout
 require('@objc(showStudyNoteEditor:)' in editor, 'the viewer has no -showStudyNoteEditor:')
 shared = source_text('SharedDatabaseRequests')
 require('"note": .text' in shared, 'a client of a shared database cannot set the note')
@@ -158,7 +174,21 @@ enum HorosAlertPanel {
     }
 }
 
+/// The window of the progress; tests/test-database-opening-upgrade.py is about it.
+final class ThreadModalForWindowController: Sendable {
+    let window: NSWindow? = nil
+    init(thread: Thread, window: NSWindow?) {}
+    func invalidate() {}
+    func serve(during work: @escaping () -> Void) {
+        nonisolated(unsafe) let work = work
+        let ended = DispatchSemaphore(value: 0)
+        Thread { work(); ended.signal() }.start()
+        ended.wait()
+    }
+}
+
 extension Thread {
+    func modalForWindowController() -> ThreadModalForWindowController? { return nil }
     func enterOperation() {}
     func exitOperation() {}
     var status: String? { get { nil } set {} }
@@ -411,6 +441,256 @@ if let (coordinator, store, context) = open(current) {
 emit("symbol", NSImage(systemSymbolName: "note.text", accessibilityDescription: nil) == nil ? "missing" : "present")
 '''
 
+# --- 5. the editor, over a database that changes contexts ----------------------
+EDITOR_DOUBLES = r'''
+import AppKit
+import CoreData
+import IsiXPreferences
+
+public typealias DicomStudy = NSManagedObject
+extension NSManagedObject {
+    var studyInstanceUID: String! { value(forKey: "studyInstanceUID") as? String }
+    var patientUID: String! { value(forKey: "patientUID") as? String }
+    var name: String! { value(forKey: "name") as? String }
+    var studyName: String! { value(forKey: "studyName") as? String }
+}
+
+class DicomDatabase: NSObject {
+    var managedObjectContext: NSManagedObjectContext?
+    var isReadOnly = false
+    var diskIsFull = false
+    func save(_ error: NSErrorPointer) -> Bool {
+        if diskIsFull {
+            error?.pointee = NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "The disk is full."])
+            return false
+        }
+        do { try managedObjectContext?.save() } catch let e as NSError { error?.pointee = e; return false }
+        return true
+    }
+}
+final class RemoteDicomDatabase: DicomDatabase {
+    var sent: [String] = []
+    func object(_ object: NSManagedObject?, setValue value: Any?, forKey key: String?) {
+        sent.append("\(object?.studyInstanceUID ?? "nil") \(key ?? "nil")=\(value ?? "nil")")
+    }
+    /// Whether the server is off: known later, once the value is what it was.
+    var isOff = false
+    func object(_ object: NSManagedObject?, setValue value: Any?, forKey key: String?, refused: @escaping @MainActor @Sendable (String) -> Void) {
+        guard isOff, let object, let key else { return self.object(object, setValue: value, forKey: key) }
+        nonisolated(unsafe) let row = object
+        let former = row.committedValues(forKeys: [key])[key] as? String
+        DispatchQueue.main.async {
+            row.setValue(former, forKey: key)
+            MainActor.assumeIsolated { refused("The server is off.") }
+        }
+    }
+}
+nonisolated(unsafe) var databases: [DicomDatabase] = []
+func databaseFor(_ context: NSManagedObjectContext) -> DicomDatabase? { databases.first { $0.managedObjectContext === context } }
+
+nonisolated(unsafe) var alerts: [String] = []
+enum HorosAlertPanel {
+    @discardableResult
+    static func run(title: String?, message: String, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int {
+        alerts.append(message)
+        return 1
+    }
+}
+enum HorosObjCException { static func perform(_ body: () -> Void) throws { body() } }
+final class ProcessGraph {
+    static let process = ProcessGraph()
+    let preferences = UserDefaults(suiteName: "study-note-editor-test")!
+}
+struct SessionGraph { let processGraph = ProcessGraph.process }
+struct BrowserStudyAnnotations { let processGraph: ProcessGraph; func reloadStudies() {} }
+public class ViewerController: NSObject {
+    let sessionGraph = SessionGraph()
+    func currentStudy() -> DicomStudy? { nil }
+}
+'''
+
+EDITOR_DRIVER = r'''
+import AppKit
+import CoreData
+
+let model = NSManagedObjectModel(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))!
+let folder = URL(fileURLWithPath: CommandLine.arguments[2])
+func emit(_ key: String, _ value: Any) { print("editor.\(key)\t\(value)") }
+
+func opened(_ name: String) -> NSManagedObjectContext {
+    let coordinator = NSPersistentStoreCoordinator(managedObjectModel: model)
+    _ = try! coordinator.addPersistentStore(ofType: NSSQLiteStoreType, configurationName: nil, at: folder.appendingPathComponent(name),
+                                            options: [NSSQLitePragmasOption: ["journal_mode": "delete"]])
+    return over(coordinator)
+}
+func over(_ coordinator: NSPersistentStoreCoordinator) -> NSManagedObjectContext {
+    let context = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+    context.persistentStoreCoordinator = coordinator
+    return context
+}
+/// An index with a study of each (UID, patient), in that order.
+func index(_ name: String, _ studies: [(String, String)]) -> NSManagedObjectContext {
+    let context = opened(name)
+    for (uid, patient) in studies {
+        let study = NSEntityDescription.insertNewObject(forEntityName: "Study", into: context)
+        study.setValue(uid, forKey: "studyInstanceUID")
+        study.setValue(patient, forKey: "patientUID")
+        try! context.save()
+    }
+    return context
+}
+func study(_ uid: String, _ patient: String, in database: DicomDatabase) -> NSManagedObject? {
+    let request = NSFetchRequest<NSManagedObject>(entityName: "Study")
+    request.predicate = NSPredicate(format: "studyInstanceUID == %@ AND patientUID == %@", uid, patient)
+    return try! database.managedObjectContext!.fetch(request).first
+}
+/// The notes of the saved index: a context of its own reads the file.
+func notes(_ database: DicomDatabase) -> String {
+    let request = NSFetchRequest<NSManagedObject>(entityName: "Study")
+    let found = try! over(database.managedObjectContext!.persistentStoreCoordinator!).fetch(request)
+    return found.compactMap { s in s.value(forKey: "note").map { "\(s.studyInstanceUID!)/\(s.patientUID!)=\($0)" } }.sorted().joined(separator: ",")
+}
+
+@MainActor final class Session {
+    let editor: StudyNoteEditor, window: NSWindow
+    var closed = false
+    init(_ uid: String, _ patient: String, in database: DicomDatabase) {
+        editor = StudyNoteEditor.showEditor(for: study(uid, patient, in: database)!)
+        window = editor.window!
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: nil) { [weak self] _ in
+            MainActor.assumeIsolated { self?.closed = true }
+        }
+    }
+    var text: NSTextView { window.contentView!.subviews.lazy.compactMap { ($0 as? NSScrollView)?.documentView as? NSTextView }.first! }
+    func type(_ string: String) { text.string = string }
+    func save() { editor.perform(NSSelectorFromString("saveNote:"), with: nil) }
+    /// What the close button does.
+    func close() { if window.delegate?.windowShouldClose?(window) ?? true { window.close() } }
+}
+
+@MainActor func drive() {
+    let local = DicomDatabase(), remote = RemoteDicomDatabase()
+    databases = [local, remote]
+    let two = [("1.1", "A"), ("1.1", "B"), ("1.2", "C")]
+
+    // The database left for another one and shown again: a new context over the same index.
+    var session: Session!
+    autoreleasepool {
+        local.managedObjectContext = index("local.sql", two)
+        session = Session("1.1", "B", in: local)
+        session.type("typed before")
+        local.managedObjectContext = over(local.managedObjectContext!.persistentStoreCoordinator!)
+    }
+    session.save()
+    emit("renewed", "\(notes(local)) closed=\(session.closed) alerts=\(alerts)")
+
+    // The index rebuilt: another file, where the rows have other numbers.
+    alerts = []
+    autoreleasepool {
+        session = Session("1.1", "A", in: local)
+        session.type("typed over the former index")
+        local.managedObjectContext = index("rebuilt.sql", [("9", "Z"), ("1.2", "C"), ("1.1", "B"), ("1.1", "A")])
+    }
+    let again = StudyNoteEditor.showEditor(for: study("1.1", "A", in: local)!)
+    emit("again", again === session.editor)
+    session.close()
+    emit("rebuilt", "\(notes(local)) closed=\(session.closed) alerts=\(alerts)")
+    if again !== session.editor { again.window?.close() }
+
+    // A shared database: the note goes to the server with the row of the new index.
+    alerts = []
+    autoreleasepool {
+        remote.managedObjectContext = index("shared.sql", two)
+        session = Session("1.2", "C", in: remote)
+        session.type("for the server")
+        remote.managedObjectContext = index("shared-2.sql", [("9", "Z")] + two)
+    }
+    session.save()
+    emit("shared", "\(remote.sent) closed=\(session.closed) alerts=\(alerts)")
+
+    // The server is off: the window closed, and opens again with the text, which the next Save sends.
+    alerts = []
+    remote.sent = []
+    remote.isOff = true
+    func answered() { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+    session = Session("1.1", "A", in: remote)
+    session.type("typed in full")
+    session.close()
+    let closedFirst = session.closed && !session.window.isVisible && alerts.isEmpty
+    answered()
+    emit("off", "closed first=\(closedFirst) open=\(session.window.isVisible) text=\(session.text.string) alerts=\(alerts) note=\(study("1.1", "A", in: remote)?.value(forKey: "note") ?? "nil")")
+    emit("off.same", StudyNoteEditor.showEditor(for: study("1.1", "A", in: remote)!) === session.editor)
+    remote.isOff = false
+    session.save()
+    answered()
+    emit("off.after", "\(remote.sent) open=\(session.window.isVisible) alerts=\(alerts.count)")
+
+    // Opened again before the server is known to be off: what was typed in it since stays, and can be saved.
+    remote.sent = []
+    remote.isOff = true
+    session = Session("1.1", "B", in: remote)
+    session.type("first")
+    session.save()
+    let next = Session("1.1", "B", in: remote)
+    next.type("first and more")
+    answered()
+    emit("off.meanwhile", "text=\(next.text.string) open=\(next.window.isVisible) former open=\(session.window.isVisible)")
+    remote.isOff = false
+    next.type("first")
+    next.save()
+    emit("off.meanwhile.after", "\(remote.sent) closed=\(next.closed)")
+
+    // The disk is full: the window stays with the text, and the next Save writes it.
+    alerts = []
+    session = Session("1.2", "C", in: local)
+    session.type("kept")
+    local.diskIsFull = true
+    session.save()
+    emit("full.save", "text=\(session.text.string) closed=\(session.closed) alerts=\(alerts)")
+    if !session.closed { session.close() }
+    emit("full.close", "closed=\(session.closed) alerts=\(alerts.count) in memory=\(study("1.2", "C", in: local)?.value(forKey: "note") ?? "nil")")
+    local.diskIsFull = false
+    session.save()
+    emit("full.after", "\(notes(local).contains("1.2/C=kept")) closed=\(session.closed)")
+
+    // The study deleted, with a study of its UID of another patient left.
+    alerts = []
+    session = Session("1.1", "A", in: local)
+    session.type("to be copied")
+    local.managedObjectContext!.delete(study("1.1", "A", in: local)!)
+    _ = local.save(nil)
+    session.close()
+    emit("deleted", "text=\(session.text.string) closed=\(session.closed) alerts=\(alerts) \(notes(local))")
+    session.editor.perform(NSSelectorFromString("cancelNote:"), with: nil)
+    emit("cancelled", "closed=\(session.closed) alerts=\(alerts.count)")
+
+    // A note only read does not undo what was written elsewhere meanwhile, nor ask anything.
+    alerts = []
+    session = Session("1.1", "B", in: local)
+    study("1.1", "B", in: local)!.setValue("from elsewhere", forKey: "note")
+    session.close()
+    emit("read", "\(study("1.1", "B", in: local)!.value(forKey: "note") ?? "nil") closed=\(session.closed) alerts=\(alerts)")
+
+    // The application quits: saved without a question.
+    session = Session("9", "Z", in: local)
+    session.type("at quit")
+    NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+    emit("quit", "\(notes(local).contains("9/Z=at quit")) closed=\(session.closed) alerts=\(alerts)")
+}
+_ = NSApplication.shared
+MainActor.assumeIsolated { drive() }
+'''
+
+def shown_out_of_sight(source):
+    '''The editor over the doubles, its windows transparent and without a saved frame.'''
+    for former, new in (('DicomDatabase(for: ', 'databaseFor('),
+                        ('        editor.showWindow(nil)', '        editor.window?.alphaValue = 0\n        editor.showWindow(nil)'),
+                        ('        window.setFrameAutosaveName("HorosStudyNoteEditor")\n', '')):
+        require(former in source, f'{former.strip()} is not in StudyNoteEditor.swift')
+        source = source.replace(former, new)
+    return source
+
+
 results = {}
 if not failures:
     with tempfile.TemporaryDirectory(prefix='horos-study-note-') as directory:
@@ -424,7 +704,7 @@ if not failures:
             failures.append('the models do not compile with momc:\n%s' % ''.join(c.stderr for c in compiled)[-1500:])
         else:
             helpers = upgrade_source[helpers_start:]
-            (directory / 'doubles.swift').write_text(DOUBLES.replace('VERSION', version.group(1))
+            (directory / 'doubles.swift').write_text(DOUBLES.replace('"VERSION"', '"%s"' % version.group(1))
                                                      .replace('FILTER', plugins[filter_start:filter_end]))
             (directory / 'upgrade.swift').write_text('import AppKit\nimport CoreData\nimport IsiXDatabase\nimport IsiXPreferences\n\n' + helpers)
             (directory / 'note.swift').write_text('import Foundation\nimport CoreData\n\n' + editor[note_start:note_end])
@@ -447,6 +727,24 @@ if not failures:
                 for line in run.stdout.splitlines():
                     key, _, value = line.partition('\t')
                     results[key] = value
+            (directory / 'editor').mkdir()
+            (directory / 'editor/doubles.swift').write_text(EDITOR_DOUBLES)
+            (directory / 'editor/editor.swift').write_text(shown_out_of_sight(editor))
+            (directory / 'editor/main.swift').write_text(EDITOR_DRIVER)
+            binary = directory / 'editor/study-note-editor'
+            built = subprocess.run(['xcrun', '--sdk', 'macosx', 'swiftc', '-suppress-warnings', '-o', str(binary),
+                                    *module_flags('IsiXPreferences', directory / 'preferences'),
+                                    *(str(directory / 'editor' / f) for f in ('doubles.swift', 'editor.swift', 'main.swift'))],
+                                   capture_output=True, text=True)
+            if built.returncode != 0:
+                failures.append('the editor does not compile:\n%s' % built.stderr[-2500:])
+            else:
+                run = subprocess.run([str(binary), str(momd), str(directory / 'editor')], capture_output=True, text=True, timeout=120)
+                if run.returncode != 0:
+                    failures.append('the driver of the editor failed: %s' % (run.stderr or run.stdout)[-1500:])
+                for line in run.stdout.splitlines():
+                    key, _, value = line.partition('\t')
+                    results[key] = value
 
 if results:
     expected = {
@@ -457,7 +755,7 @@ if results:
         'upgrade.rebuilt': 'false',
         'upgrade.alerts': '',
         'upgrade.logged': '',
-        'upgrade.files': 'Database-Old-PreviousVersion.sql,Database.sql',
+        'upgrade.files': 'DB_VERSION,Database-Old-PreviousVersion.sql,Database.sql',
         'open.former': 'refused',
         'upgraded.studies': '3',
         'upgraded.differences': '',
@@ -471,6 +769,22 @@ if results:
         'search.prior ct': '1.2.826.0.1.0',
         'search.Follow-up in': '1.2.826.0.1.0',
         'symbol': 'present',
+        'editor.renewed': '1.1/B=typed before closed=true alerts=[]',
+        'editor.again': 'true',
+        'editor.rebuilt': '1.1/A=typed over the former index closed=true alerts=[]',
+        'editor.shared': '["1.2 note=for the server"] closed=true alerts=[]',
+        'editor.off': 'closed first=true open=true text=typed in full alerts=["The note could not be saved: The server is off."] note=nil',
+        'editor.off.same': 'true',
+        'editor.off.after': '["1.1 note=typed in full"] open=false alerts=1',
+        'editor.off.meanwhile': 'text=first and more open=true former open=false',
+        'editor.off.meanwhile.after': '["1.1 note=first"] closed=true',
+        'editor.full.save': 'text=kept closed=false alerts=["The note could not be saved: The disk is full."]',
+        'editor.full.close': 'closed=false alerts=2 in memory=nil',
+        'editor.full.after': 'true closed=true',
+        'editor.deleted': 'text=to be copied closed=false alerts=["The note could not be saved: The study is no longer in the database."] 1.2/C=kept',
+        'editor.cancelled': 'closed=true alerts=1',
+        'editor.read': 'from elsewhere closed=true alerts=[]',
+        'editor.quit': 'true closed=true alerts=[]',
     }
     for key, want in expected.items():
         if results.get(key) != want:
@@ -481,4 +795,4 @@ if failures:
     sys.exit(1)
 print('PASS: model 2.6 is 2.5 plus Study.note; a real 2.5 index is upgraded with its studies, series, images and albums and '
       'no note; the note is saved, read back after reopening, cleared when blank and found by All Fields; toolbar, menu, '
-      'column, shared key and version in place')
+      'column, shared key and version in place; the editor saves in the study its database has now, and keeps the text it cannot save')

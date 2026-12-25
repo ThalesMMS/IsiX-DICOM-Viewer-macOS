@@ -12,6 +12,11 @@
 
 import Foundation
 
+/// Why a text is not taken as a centerline, for the window to say it in the user's language.
+enum CPRCenterlineRefusal {
+    case notPatientSpace, notMillimetres, malformedLine, notFinite, tooFewPoints
+}
+
 /// Result of reading an external CPR centerline in patient millimetres.
 @objc(HorosCPRCenterlineImportResult)
 public final class CPRCenterlineImportResult: NSObject {
@@ -22,6 +27,9 @@ public final class CPRCenterlineImportResult: NSObject {
     @objc public let nodeCount: Int
     @objc public let packedNodes: [NSNumber]
     @objc public let viewIdentity: String
+    /// Why it was refused, with the line of the file that says so, counted from 1, when one does.
+    fileprivate(set) var refusal: CPRCenterlineRefusal?
+    fileprivate(set) var refusedLine: (number: Int, text: String)?
 
     @objc public init(accepted: Bool, phase: String, diagnosis: String, space: String,
                       nodeCount: Int, packedNodes: [NSNumber], viewIdentity: String) {
@@ -41,7 +49,9 @@ public final class CPRCenterlineImportResult: NSObject {
 public final class CPRCenterlineImport: NSObject {
     private static let patientSpaces: Set<String> = ["patient", "lps", "dicom"]
     private static let rejectedSpaces: Set<String> = ["pixel", "voxel", "index", "volume", "image"]
-    private static let rejectedUnits: Set<String> = ["px", "pixel", "pixels", "voxel", "voxels"]
+    private static let millimetreUnits: Set<String> = [
+        "mm", "millimeter", "millimeters", "millimetre", "millimetres"
+    ]
     private static let defaultTransversePosition = 0.5
     private static let defaultTransverseSpacingMm = 2.0
 
@@ -49,7 +59,7 @@ public final class CPRCenterlineImport: NSObject {
     public static func importPatientSpaceText(_ text: String) -> CPRCenterlineImportResult {
         let parsed = parse(text)
         if let refusal = parsed.refusal {
-            return refused(refusal, space: parsed.space)
+            return refused(refusal.diagnosis, refusal.reason, at: refusal.line, space: parsed.space)
         }
         return apply(parsed.nodes, space: parsed.space)
     }
@@ -76,43 +86,68 @@ public final class CPRCenterlineImport: NSObject {
     private struct ParsedFile {
         var space = "patient"
         var nodes: [(Double, Double, Double)] = []
-        var refusal: String?
+        var refusal: (diagnosis: String, reason: CPRCenterlineRefusal, line: (number: Int, text: String))?
+        /// The line being read.
+        var line = (number: 0, text: "")
+
+        mutating func refuse(_ diagnosis: String, _ reason: CPRCenterlineRefusal) {
+            refusal = (diagnosis, reason, line)
+        }
     }
 
     private static func parse(_ raw: String) -> ParsedFile {
         var parsed = ParsedFile()
+        var hasHeader = false
         var text = raw
         if text.hasPrefix("\u{feff}") {
             text.removeFirst()
         }
-        for original in text.split(whereSeparator: \.isNewline) {
-            var line = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        let decimalComma = usesDecimalComma(text)
+        for original in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            parsed.line = (parsed.line.number + 1, original.trimmingCharacters(in: .whitespaces))
+            // An outer tab can be an empty coordinate in a tab-separated row.
+            var line = String(original)
             if let hash = line.firstIndex(of: "#") {
                 let comment = String(line[hash...].dropFirst()).trimmingCharacters(in: .whitespaces)
                 applyMetadata(comment, to: &parsed)
-                line = String(line[..<hash]).trimmingCharacters(in: .whitespaces)
+                line = String(line[..<hash])
             }
-            if line.hasPrefix("//") {
-                applyMetadata(String(line.dropFirst(2)), to: &parsed)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("//") {
+                applyMetadata(String(trimmed.dropFirst(2)), to: &parsed)
                 continue
             }
-            if line.isEmpty { continue }
+            if trimmed.isEmpty { continue }
             if applyMetadata(line, to: &parsed) { continue }
-            if isHeaderRow(line) { continue }
             if parsed.refusal != nil { return parsed }
-            let numbers = Doubles(in: line)
-            if numbers.count < 3 {
-                parsed.refusal = "malformed centerline line"
+            if isHeader(line) {
+                hasHeader = true
+                continue
+            }
+            var fields = fields(in: line, hasHeader: hasHeader, decimalComma: decimalComma)
+            // A decimal comma and a decimal point in one file: there is no telling what either means.
+            if decimalComma, fields.contains(where: { $0.contains(".") && Double($0) != nil }) {
+                parsed.refuse("malformed centerline line", .malformedLine)
                 return parsed
             }
-            if numbers.count >= 6 && numbers.count.isMultiple(of: 3) {
-                var index = 0
-                while index + 2 < numbers.count {
-                    parsed.nodes.append((numbers[index], numbers[index + 1], numbers[index + 2]))
-                    index += 3
+            guard fields.count >= 3 else {
+                parsed.refuse("malformed centerline line", .malformedLine)
+                return parsed
+            }
+            // Only headerless text can pack several XYZ triples into a row.
+            // A final separator after a complete triple may terminate the row.
+            if !hasHeader, fields.last?.isEmpty == true, (fields.count - 1).isMultiple(of: 3) {
+                fields.removeLast()
+            }
+            let count = !hasHeader && fields.count.isMultiple(of: 3) ? fields.count : 3
+            for index in stride(from: 0, to: count, by: 3) {
+                guard let x = coordinate(fields[index], decimalComma: decimalComma),
+                      let y = coordinate(fields[index + 1], decimalComma: decimalComma),
+                      let z = coordinate(fields[index + 2], decimalComma: decimalComma) else {
+                    parsed.refuse("malformed centerline line", .malformedLine)
+                    return parsed
                 }
-            } else {
-                parsed.nodes.append((numbers[0], numbers[1], numbers[2]))
+                parsed.nodes.append((x, y, z))
             }
         }
         return parsed
@@ -128,38 +163,80 @@ public final class CPRCenterlineImport: NSObject {
             .lowercased()
         if key == "space" || key == "frame" || key == "coords" {
             if rejectedSpaces.contains(value) {
-                parsed.refusal = "coordinates are not patient space"
+                parsed.refuse("coordinates are not patient space", .notPatientSpace)
                 return true
             }
             if patientSpaces.contains(value) {
                 parsed.space = "patient"
                 return true
             }
-            parsed.refusal = "unknown coordinate space"
+            parsed.refuse("unknown coordinate space", .notPatientSpace)
             return true
         }
         if key == "units" || key == "unit" {
-            if rejectedUnits.contains(value) {
-                parsed.refusal = "coordinates are not patient millimetres"
-                return true
+            if !millimetreUnits.contains(value) {
+                parsed.refuse("coordinates are not patient millimetres", .notMillimetres)
             }
             return true
         }
-        return key == "x" || key.hasPrefix("x,")
+        return false
     }
 
-    private static func isHeaderRow(_ line: String) -> Bool {
-        let tokens = line.lowercased()
-            .components(separatedBy: CharacterSet(charactersIn: ",; \t"))
-            .filter { !$0.isEmpty }
-        return tokens == ["x", "y", "z"] || tokens.starts(with: ["x", "y", "z"])
+    /// Whether the commas of the file are decimal marks, as a spreadsheet writes them in many languages:
+    /// some row has its cells apart by semicolons, tabs or spaces, and a number with one comma between
+    /// digits. Decided once for the file, so that a damaged row is refused and not read the other way.
+    private static func usesDecimalComma(_ text: String) -> Bool {
+        var hasHeader = false
+        for original in text.split(whereSeparator: \.isNewline) where original.contains(",") || isHeader(original) {
+            let line = original.prefix { $0 != "#" }
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("//") || line.contains("=") { continue }
+            if isHeader(line) {
+                hasHeader = true
+                continue
+            }
+            let cells = fields(in: line, hasHeader: hasHeader, decimalComma: true)
+            guard cells.count > 1, cells.contains(where: isDecimalCommaNumber),
+                  cells.prefix(3).allSatisfy({ !$0.contains(",") || isDecimalCommaNumber($0) }) else { continue }
+            // "0 0 0,10 0 0" is compact text too: whole triples with a comma between them.
+            let groups = line.split { $0 == "," || $0 == ";" }.map { $0.split(whereSeparator: \.isWhitespace) }
+                .filter { !$0.isEmpty }
+            if !hasHeader, groups.allSatisfy({ $0.count == 3 }) { continue }
+            return true
+        }
+        return false
     }
 
-    private static func Doubles(in line: String) -> [Double] {
-        line.replacingOccurrences(of: ",", with: " ")
-            .replacingOccurrences(of: ";", with: " ")
-            .split(whereSeparator: { $0.isWhitespace })
-            .compactMap { Double($0) }
+    /// A number such as "-10,5": one comma, with a digit on each side. "1.010,5" has the same shape, and no value.
+    private static func isDecimalCommaNumber(_ cell: Substring) -> Bool {
+        let parts = cell.split(separator: ",", omittingEmptySubsequences: false)
+        return parts.count == 2 && parts[0].last?.isNumber == true && parts[1].first?.isNumber == true
+            && parts.allSatisfy { Double($0) != nil }
+    }
+
+    private static func coordinate(_ cell: Substring, decimalComma: Bool) -> Double? {
+        decimalComma && isDecimalCommaNumber(cell) ? Double(cell.replacingOccurrences(of: ",", with: ".")) : Double(cell)
+    }
+
+    private static func isHeader(_ line: some StringProtocol) -> Bool {
+        fields(in: line, hasHeader: false, decimalComma: false).prefix(3).map { $0.lowercased() } == ["x", "y", "z"]
+    }
+
+    private static func fields(in line: some StringProtocol, hasHeader: Bool, decimalComma: Bool) -> [Substring] {
+        let line = String(line)
+        let commaSeparates = !decimalComma && line.contains(",")
+        let punctuation = commaSeparates || line.contains(";")
+        guard punctuation || line.contains("\t") else {
+            return line.split(whereSeparator: \.isWhitespace)
+        }
+        // Keep empty fields in place. In compact text a group may itself be
+        // a whitespace-separated triple, for example "0 0 0; 10 0 0".
+        return line.split(omittingEmptySubsequences: false) {
+            (commaSeparates && $0 == ",") || $0 == ";" || (!punctuation && $0 == "\t")
+        }.flatMap { field -> [Substring] in
+            let value = field.trimmingCharacters(in: .whitespaces)
+            if hasHeader || value.isEmpty { return [value[...]] }
+            return value.split(whereSeparator: \.isWhitespace)
+        }
     }
 
     private static func apply(_ points: [(Double, Double, Double)],
@@ -175,11 +252,11 @@ public final class CPRCenterlineImport: NSObject {
             if decision.diagnosis == "coincident with last node" {
                 continue
             }
-            return refused(decision.diagnosis, space: space)
+            return refused(decision.diagnosis, .notFinite, space: space)
         }
         let done = session.complete()
         if done.accepted == false {
-            return refused(done.diagnosis, space: space)
+            return refused(done.diagnosis, .tooFewPoints, space: space)
         }
         let packed = packedNodes(from: accepted)
         return CPRCenterlineImportResult(
@@ -193,9 +270,12 @@ public final class CPRCenterlineImport: NSObject {
         )
     }
 
-    private static func refused(_ diagnosis: String, space: String) -> CPRCenterlineImportResult {
-        CPRCenterlineImportResult(accepted: false, phase: "rejected", diagnosis: diagnosis,
-                                  space: space, nodeCount: 0, packedNodes: [], viewIdentity: "")
+    private static func refused(_ diagnosis: String, _ reason: CPRCenterlineRefusal, at line: (number: Int, text: String)? = nil,
+                                space: String) -> CPRCenterlineImportResult {
+        let result = CPRCenterlineImportResult(accepted: false, phase: "rejected", diagnosis: diagnosis,
+                                               space: space, nodeCount: 0, packedNodes: [], viewIdentity: "")
+        (result.refusal, result.refusedLine) = (reason, line)
+        return result
     }
 
     private static func packedNodes(from nodes: [(Double, Double, Double)]) -> [NSNumber] {

@@ -18,10 +18,15 @@ A viewer bound by a guard is kept after the guard: the scan accepts
 guard's single condition and `_ = Unmanaged.passRetained(name)` is the first
 statement after the else block, so that no path leaves with the viewer
 unkept. The snippets below hold the scan to that.
+
+An Objective-C caller also opens a derived viewer through createWindow:::.
+Its result must outlive the caller's pool and die at the window's close.
 """
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 
 root = Path(__file__).resolve().parents[1]
 call = re.compile(r'(?<![\w"])(?:ViewerController\.|self\.|\b)newWindow\(')
@@ -196,3 +201,79 @@ for failure in failures:
 if failures:
     sys.exit(1)
 print(f'ok ({calls} calls, {len(controls)} controls)')
+
+# Keep the complete path from the instance method through newWindow::: to
+# makeViewer. Only the viewer's initializer and window presentation are fake.
+layout = (root / 'Horos/Sources/ViewerController+WindowLayout.swift').read_text()
+methods = layout[layout.index('public extension ViewerController {'):layout.index('    @objc(tileWindows)')] + '}\n'
+factory = layout[layout.index('fileprivate func makeViewer('):]
+factory = factory[:closing(factory, factory.index('{'), '{', '}')]
+standins = r'''
+import Foundation
+import CoreGraphics
+
+@objc(ViewerController) public class ViewerController: NSObject {
+    static let processGraph = 0
+    @objc var slices: NSMutableArray?
+    @objc var files: NSMutableArray?
+    @objc var volume: NSData?
+    @objc var shown = false
+    override init() { super.init() }
+    @objc(initWithPix:withFiles:withVolume:)
+    init(_ slices: NSMutableArray?, _ files: NSMutableArray?, _ volume: NSData?) {
+        self.slices = slices
+        self.files = files
+        self.volume = volume
+        super.init()
+    }
+}
+
+enum ViewerWindowPlacement {
+    static func show(newViewer viewer: ViewerController, frame: NSRect, processGraph: Int) {
+        precondition(frame == .zero && !viewer.shown)
+        viewer.shown = true
+    }
+}
+'''
+caller = r'''
+#import <Foundation/Foundation.h>
+
+@interface ViewerController : NSObject
+@property(readonly) NSMutableArray *slices, *files;
+@property(readonly) NSData *volume;
+@property(readonly) BOOL shown;
+- (ViewerController *)createWindow:(NSMutableArray *)slices :(NSMutableArray *)files :(NSData *)volume;
+@end
+
+int main(void) {
+    __weak ViewerController *opened;
+    @autoreleasepool {
+        ViewerController *source = [[ViewerController new] autorelease];
+        NSMethodSignature *signature = [source methodSignatureForSelector:@selector(createWindow:::)];
+        assert(signature.numberOfArguments == 5 && !strcmp(signature.methodReturnType, @encode(id)));
+        for (NSUInteger i = 2; i < 5; ++i)
+            assert(!strcmp([signature getArgumentTypeAtIndex:i], @encode(id)));
+        NSMutableArray *slices = [NSMutableArray array], *files = [NSMutableArray array];
+        NSMutableData *volume = [NSMutableData dataWithLength:32];
+        ViewerController *derived = [source createWindow:slices :files :volume];
+        assert(derived && derived != source && derived.shown);
+        assert(derived.slices == slices && derived.files == files && derived.volume == volume);
+        opened = derived;
+    }
+    @autoreleasepool {
+        assert(opened != nil);
+        [opened release]; // The window balances its ownership when closed.
+    }
+    assert(opened == nil);
+}
+'''
+with tempfile.TemporaryDirectory(prefix='derived-viewer-') as temporary:
+    work = Path(temporary)
+    (work / 'Viewer.swift').write_text(layout[:layout.index('import AppKit')] + standins + methods + factory)
+    (work / 'caller.m').write_text(caller)
+    subprocess.run(['xcrun', 'clang', '-fno-objc-arc', '-fobjc-weak', '-c', 'caller.m', '-o', 'caller.o'],
+                   cwd=work, check=True)
+    subprocess.run(['xcrun', 'swiftc', '-parse-as-library', 'Viewer.swift', 'caller.o', '-o', 'probe'],
+                   cwd=work, check=True)
+    subprocess.run([str(work / 'probe')], cwd=work, check=True)
+print('PASS: createWindow::: signature, original arrays and volume, viewer ownership through close')

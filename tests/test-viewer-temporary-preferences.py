@@ -232,11 +232,12 @@ POINTS = {
         'TemporaryPreferenceHolds.standard.release(ViewerPreferences.copySettings, keptBy: viewer)'],
     'Horos/Sources/ITKTransform+Viewer.swift': ['TemporaryPreferenceWork.during(ViewerPreferences.autoTiling, at: false) {'],
     'Horos/Sources/ViewerOpener.swift': [
-        'TemporaryPreferenceWork.during(ViewerPreferences.automaticWorkspaceLoad, at: false, openEach)',
         'TemporaryPreferenceWork.during(ViewerPreferences.autoTiling, at: true) {',
         'TemporaryPreferenceHolds.standard.choose(plistBool(propagate), for: ViewerPreferences.copySettings)',
         'TemporaryPreferenceHolds.standard.choose(plistBool(propagateSettings), for: ViewerPreferences.copySettings)'],
-    'Horos/Sources/ViewerOpener+Navigation.swift': ['TemporaryPreferenceWork.during(ViewerPreferences.onlyDisplayImagesOfSamePatient, at: false) {'],
+    'Horos/Sources/ViewerOpener+Navigation.swift': [
+        'TemporaryPreferenceWork.during(ViewerPreferences.onlyDisplayImagesOfSamePatient, at: false) {',
+        'TemporaryPreferenceWork.during(ViewerPreferences.automaticWorkspaceLoad, at: false) { studies.goOn(after: work) }'],
     'Horos/Sources/ViewerSeriesLoader.swift': [
         'listStays = TemporaryPreferenceHolds.standard.hold(ViewerPreferences.autoHidesMatrix, at: false)',
         'TemporaryPreferenceHolds.standard.release(listStays)',

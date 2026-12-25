@@ -100,6 +100,8 @@ extension QueryController {
 
         let instance = autoQRInstances[Int(index)]
         window?.title = String(format: "%@ : %@", NSLocalizedString("DICOM Auto Query/Retrieve", comment: ""), instance.name ?? "")
+        // One saved with no node does not take those of the instance shown before.
+        if instance.dicomNodes.isEmpty { checkSources([]) }
         applyPresetDictionary(instance.propertyList as NSDictionary)
 
         refreshList(autoQRAnswers[instance.id])
@@ -193,6 +195,8 @@ extension QueryController {
             let newIndex = currentAutoQRValue - 1
             autoQRInstances.remove(at: Int(currentAutoQRValue))
             autoQRAnswers[shown.id] = nil
+            answersByNode[shown.id] = nil
+            autoQRInstancesWithoutNode.remove(shown.id)
             currentAutoQRValue = -1
             currentAutoQR = newIndex
 
@@ -220,7 +224,9 @@ extension QueryController {
 
         if result != .stop { // Cancel
             for (key, value) in zip(keys, before) {
-                if let value { defaults.set(value, forKey: key) }
+                // One never set goes back to that: left as chosen in the sheet,
+                // the next query saved it in the instance.
+                if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
             }
         } else {
             let index = Int(currentAutoQRValue)
@@ -237,37 +243,95 @@ extension QueryController {
         }
     }
 
+    /// The Auto-Retrieve box of the automatic query, whose binding has already
+    /// written the preference: the instance shown takes it and, when it now
+    /// retrieves, queries at once. The studies being retrieved stay in
+    /// transfer, each until its own retrieve ends.
     @IBAction @objc(switchAutoRetrieving:)
     public func switchAutoRetrieving(_ sender: Any?) {
         NSLog("auto-retrieving switched")
 
-        RetrieveInTransfer.withLock { $0.removeAll() }
         QueryController.autoretrieveImportGrace.forgetAll()
 
-        if autoQueryValue, shownAutoQRInstance?.autoRetrieving == true {
-            refreshAutoQR(self)
-        }
+        guard autoQueryValue else { return }
+        saveSettings()
+        guard let shown = shownAutoQRInstance, shown.autoRetrieving else { return }
+        queryButtonPressed = true
+        let id = shown.id
+        sendToAutoQueryScheduler { await $0.refreshNow(id) }
     }
 
-    /// Saves the filters: of the instance shown (automatic query), or of the
-    /// window.
+    /// Saves the filters of the instance shown (automatic query). Those of the
+    /// Query window are not kept: they hold the patient last searched for, and
+    /// only the presets the user saves bring filters back.
     @objc(saveSettings)
     public func saveSettings() {
-        if autoQueryValue {
-            let index = Int(currentAutoQRValue)
-            guard index >= 0 && index < autoQRInstances.count else { return }
-            autoQRInstances[index] = autoQRInstances[index].adding(windowPreset())
+        guard autoQueryValue else { return }
+        let index = Int(currentAutoQRValue)
+        guard index >= 0 && index < autoQRInstances.count else { return }
+        autoQRInstances[index] = autoQRInstances[index].adding(windowPreset())
 
-            // Every instance, without its answers: those stay in the window.
-            AutoQueryInstanceStore.save(autoQRInstances, to: NodePreferences(processGraph: processGraph))
-        } else {
-            if let settings = PropertyListValue.dictionary(windowFilters(withDICOMNodes: true).propertyList) {
-                processGraph.preferences.set(settings, for: NetworkPreferences.savedQuerySettings)
-            }
+        saveInstances()
+    }
+
+    private func saveInstances() {
+        // Every instance, without its answers: those stay in the window.
+        AutoQueryInstanceStore.save(autoQRInstances, to: NodePreferences(processGraph: processGraph))
+    }
+
+    /// Makes every instance go on asking its nodes after `change`, a node with
+    /// another address, port or AE title in Locations: the instances name them
+    /// by those.
+    func followNodes(_ change: QueryNodeChange) {
+        guard nodeChangesBeforeInstances == nil else {
+            nodeChangesBeforeInstances?.append(change)
+            return
         }
+        let followed = autoQRInstances.map { $0.following(change) }
+        guard followed != autoQRInstances else { return }
+        autoQRInstances = followed
+        saveInstances()
+    }
+
+    /// A node that left Locations for a while, as one does while its AE title
+    /// is typed again, comes back unchecked: with no box checked the instance
+    /// shown still asks its own nodes, and the boxes say so.
+    func checkNodesOfShownInstance() {
+        guard nodeChangesBeforeInstances == nil, let shown = shownAutoQRInstance, !currentSources().contains(where: \.activated) else { return }
+        let rows = currentWindowState().rows(for: QueryWindowFilters(propertyList: shown.propertyList).nodeReferences).compactMap { $0 }
+        if !rows.isEmpty { checkSources(rows) }
     }
 
     // MARK: The scheduler
+
+    func installBackgroundQueryPreference() {
+        guard let popup = refreshGroup?.subviews.compactMap({ $0 as? NSPopUpButton }).first,
+              let menu = popup.menu else { return }
+        let title = NSLocalizedString("Pause automatic queries in the background", comment: "Query refresh interval menu")
+        let button = NSButton(checkboxWithTitle: title, target: self, action: #selector(toggleBackgroundQueries(_:)))
+        button.bind(.value, to: NSUserDefaultsController.shared,
+                    withKeyPath: "values." + NetworkPreferences.pauseBackgroundQueries.name, options: nil)
+        button.sizeToFit()
+        button.frame.origin = NSPoint(x: 12, y: 5)
+        let row = NSView(frame: NSRect(x: 0, y: 0, width: button.frame.maxX + 12, height: button.frame.maxY + 5))
+        row.addSubview(button)
+        // The interval popup stores selectedTag. A checkbox inside a view
+        // leaves that selection untouched when the preference changes.
+        let item = NSMenuItem()
+        item.tag = Int.max
+        item.view = row
+        menu.addItem(.separator())
+        menu.addItem(item)
+    }
+
+    @objc private func toggleBackgroundQueries(_ sender: NSButton) {
+        preferences.set(sender.state == .on, for: NetworkPreferences.pauseBackgroundQueries)
+        sender.enclosingMenuItem?.menu?.cancelTracking()
+    }
+
+    public func permitsPeriodicRefresh() -> Bool {
+        !preferences[NetworkPreferences.pauseBackgroundQueries] || (NSApp.isActive && !refreshWindowClosed)
+    }
 
     /// Refreshes now: every instance of the automatic query, or the window's.
     @objc(refreshAutoQR:)
@@ -327,7 +391,7 @@ extension QueryController {
     }
 
     /// Runs `command` on the scheduler after the commands given before it.
-    private func sendToAutoQueryScheduler(_ command: @escaping @Sendable (AutoQueryScheduler) async -> Void) {
+    func sendToAutoQueryScheduler(_ command: @escaping @Sendable (AutoQueryScheduler) async -> Void) {
         guard let scheduler = autoQueryScheduler else { return }
         let previous = autoQuerySchedulerCommands
         autoQuerySchedulerCommands = Task {
@@ -342,24 +406,51 @@ extension QueryController {
     /// Activity, and whether it is the automatic query's: the instance shown
     /// takes the window's filters first, and the window's refresh queries with
     /// them; an instance not shown queries with its own saved dates. Nil when
-    /// the instance is gone. The run is made here, on the main thread, for the
-    /// thread that queries.
+    /// the instance is gone, or none of its nodes is in the window any more.
+    /// The run is made here, on the main thread, for the thread that queries.
     func prepareAutoQueryRun(of instance: AutoQueryInstance) -> (run: QueryWindowRun, activityName: String, autoQuery: Bool)? {
-        processGraph.appController?.notificationTitle(NSLocalizedString("Q&R Auto-Query", comment: ""),
-                                                      description: NSLocalizedString("Refreshing...", comment: ""), name: "autoquery")
         saveSettingsBeforeRun(of: instance)
 
         guard autoQueryValue else {
-            return (queryRun(windowFilters(withDICOMNodes: true)), NSLocalizedString("Auto-Querying images...", comment: ""), false)
+            notifyAutoQuery(NSLocalizedString("Refreshing...", comment: ""))
+            return (windowRun(), NSLocalizedString("Auto-Querying images...", comment: ""), false)
         }
         guard let current = autoQRInstances.first(where: { $0.id == instance.id }) else { return nil }
         let windowDates = (from: fromDate?.dateValue ?? Date(), to: toDate?.dateValue ?? Date())
         let run = queryRun(dated: current.queryFilters(windowDates: windowDates, shown: shownAutoQRInstance?.id == current.id))
         let name = current.name ?? ""
+        guard !run.servers.isEmpty else {
+            keepNoNode(of: current.id, named: name)
+            return nil
+        }
+        autoQRInstancesWithoutNode.remove(current.id)
+        notifyAutoQuery(NSLocalizedString("Refreshing...", comment: ""))
         if !name.isEmpty && autoQRInstances.count > 1 {
             return (run, String(format: NSLocalizedString("Auto-Querying images (%@)...", comment: ""), name), true)
         }
         return (run, NSLocalizedString("Auto-Querying images...", comment: ""), true)
+    }
+
+    private func notifyAutoQuery(_ description: String) {
+        processGraph.appController?.notificationTitle(NSLocalizedString("Q&R Auto-Query", comment: ""), description: description, name: "autoquery")
+    }
+
+    /// The instance `id` has no node to ask: its window says so, and not that
+    /// no study was found, and a notification does, the first time.
+    private func keepNoNode(of id: UUID, named name: String) {
+        let isNew = autoQRInstancesWithoutNode.insert(id).inserted
+        answersByNode[id] = nil
+        keepStudies([], of: id)
+        if isNew {
+            NSLog("Q&R: the automatic query has no node to ask: none of its nodes is in the window")
+            notifyAutoQuery(String(format: NSLocalizedString("“%@” has no DICOM node to query. Check one in the DICOM Auto Query/Retrieve window.",
+                                                             comment: "notification: an automatic query, %@ its name, whose node was removed from Locations"), name))
+        }
+    }
+
+    /// Whether the instance shown had no node to ask in its last run.
+    var shownInstanceHasNoNode: Bool {
+        autoQueryValue && shownAutoQRInstance.map { autoQRInstancesWithoutNode.contains($0.id) } == true
     }
 
     private func saveSettingsBeforeRun(of instance: AutoQueryInstance) {
@@ -368,14 +459,44 @@ extension QueryController {
         }
     }
 
-    /// Keeps the answers of the last query of the instance `id`, and shows
-    /// them when it is the one shown.
-    func keepAutoQueryAnswers(_ answers: QueryAnswers, of id: UUID) {
+    /// Keeps the answers of the last query of the instance `id`, asked with
+    /// `filters`, and shows them when it is the one shown.
+    func keepAutoQueryAnswers(_ answers: QueryAnswers, to filters: QueryWindowFilters, of id: UUID) {
         guard autoQRInstances.contains(where: { $0.id == id }) else { return }
+        keepStudies(studiesToList(of: answers, to: filters, for: id), of: id)
+    }
+
+    private func keepStudies(_ studies: [Any], of id: UUID) {
         if shownAutoQRInstance?.id == id {
-            refreshList(answers.items)
+            refreshList(studies)
         }
-        autoQRAnswers[id] = answers.items
+        autoQRAnswers[id] = studies
+    }
+
+    /// The studies to list after a query that is repeated: those of `answers`
+    /// and, of a node that did not answer, those it gave the last time
+    /// (QueryNodeAnswers). `startingOver` for a query the user asks for, which
+    /// lists only what was answered to it.
+    func studiesToList(of answers: QueryAnswers, to filters: QueryWindowFilters, for id: UUID, startingOver: Bool = false) -> [Any] {
+        var kept = (startingOver ? nil : answersByNode[id]) ?? QueryNodeAnswers()
+        let lists = kept.take(answers.replies, to: filters, at: Date())
+        answersByNode[id] = kept
+        guard !kept.silent.isEmpty else { return answers.items }
+        var studies: [AnyObject] = []
+        for list in lists { QueryController.mergeAnswers(list, into: &studies) }
+        return studies
+    }
+
+    /// The nodes that did not answer the last query of the list shown.
+    var silentNodes: [QueryNodeAnswers<AnyObject>.Silent] {
+        guard let id = autoQueryValue ? shownAutoQRInstance?.id : windowRefreshID else { return [] }
+        return answersByNode[id]?.silent ?? []
+    }
+
+    /// The nodes that had more studies than the list shown took of them.
+    var cutNodes: [QueryNodeAnswers<AnyObject>.Cut] {
+        guard let id = autoQueryValue ? shownAutoQRInstance?.id : windowRefreshID else { return [] }
+        return answersByNode[id]?.cut ?? []
     }
 }
 

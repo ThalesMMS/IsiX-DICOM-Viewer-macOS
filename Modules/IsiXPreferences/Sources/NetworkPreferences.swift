@@ -101,6 +101,10 @@ public enum NetworkPreferences {
     /// refresh; larger batches mean fewer.
     public static let listenerCheckInterval = PreferenceKey<Int>("LISTENERCHECKINTERVAL", registered: "15")
     public static let listenerCompressionSettings = PreferenceKey<Int>("ListenerCompressionSettings", registered: "0")
+    /// Whose queries and retrieves (C-FIND, C-MOVE, C-GET) the DICOM listener answers: a ListenerQueryScope,
+    /// by its number. The nodes of Locations until the Listener pane is told otherwise; an installation from
+    /// before the choice keeps answering any address (ListenerQueryScopeMigration).
+    public static let listenerQueryScope = PreferenceKey<Int>("ListenerQueryScope", registered: "0")
     public static let maxConcurrentPODRetrieves = PreferenceKey<Int>("MaxConcurrentPODRetrieves", registered: "2")
     public static let maximumNumberOfCFindObjects = PreferenceKey<Int>("maximumNumberOfCFindObjects", registered: "10000")
     public static let maximumNumberOfConcurrentDICOMAssociations = PreferenceKey<Int>("maximumNumberOfConcurrentDICOMAssociations", registered: "20")
@@ -212,7 +216,8 @@ public enum NetworkPreferences {
     public static let queryPresets = PreferenceKey<[String: PropertyListValue]?>("QRPresets")
     /// A preset saved from the window also keeps the checked nodes.
     public static let queryPresetsIncludeDICOMNodes = PreferenceKey<Bool>("includeDICOMNodes")
-    /// The filters of the window when it was last saved.
+    /// The filters of the window when it was last closed, the patient's name, ID and birth date among them,
+    /// as earlier versions stored them. Nothing reads or writes it: a launch removes it (LaunchPreferenceMigrations).
     public static let savedQuerySettings = PreferenceKey<[String: PropertyListValue]?>("savedDICOMQuerySettings")
     /// The retrieve setting of the window's filters, beside those of each automatic query.
     public static let autoRetrieving = PreferenceKey<Bool>("autoRetrieving")
@@ -226,6 +231,7 @@ public enum NetworkPreferences {
     /// The automatic refresh of the results, in the window and in the automatic query.
     public static let queryRefreshSetting = PreferenceKey<Int>("autoRefreshQueryResults")
     public static let autoQueryRefreshSetting = PreferenceKey<Int>("autoRefreshQueryResultsAutoQR")
+    public static let pauseBackgroundQueries = PreferenceKey<Bool>("PauseBackgroundQueries")
     public static let keepsQueryWindowOnTop = PreferenceKey<Bool>("KeepQRWindowOnTop")
     /// The custom date interval: two dates rather than one, and hours and minutes with them.
     public static let betweenDatesMode = PreferenceKey<Bool>("betweenDatesMode")
@@ -286,7 +292,7 @@ public enum NetworkPreferences {
         dicomSendAllowed, dicomTimeout, fetchLimitForWebPortal, progressiveRetrieveViewing, webServer, webServerPort,
         xmlrpcServer, xmlrpcServerAccessScope, xmlrpcServerAllowedAddresses, xmlrpcServerDoesNotRespond,
         xmlrpcServerHTTPS, xmlrpcServerPort, xmlrpcServerRequiresPassword, listenerCheckInterval,
-        listenerCompressionSettings, maxConcurrentPODRetrieves, maximumNumberOfCFindObjects,
+        listenerCompressionSettings, listenerQueryScope, maxConcurrentPODRetrieves, maximumNumberOfCFindObjects,
         maximumNumberOfConcurrentDICOMAssociations, maximumSendControllerConcurrentThreads,
         maximumSendGlobalControllerConcurrentThreads, maxNumberOfFramesForWebPortalMovies,
         maxNumberOfRetrieveForAutoQR, modalityWorklistRefreshMinutes, multipleAssociationsRetrieve, networkLogs, noOfMultipleAssociationsRetrieve,
@@ -310,7 +316,7 @@ public enum NetworkPreferences {
         dumpsDICOMDatasets, syncsOsiriXDB, federatedSearchIncludesDefaultDatabase, keepsDuplicateStudyInstanceUIDs, queryPresets,
         queryPresetsIncludeDICOMNodes, savedQuerySettings, autoRetrieving, restartsAutoQueryAndRetrieve, querySources,
         autoQuerySources, queryLastDateFilter, queryPatientModeIndex, autoQueryPatientModeIndex, queryRefreshSetting,
-        autoQueryRefreshSetting, keepsQueryWindowOnTop, betweenDatesMode, customIntervalWithHoursAndMinutes,
+        autoQueryRefreshSetting, pauseBackgroundQueries, keepsQueryWindowOnTop, betweenDatesMode, customIntervalWithHoursAndMinutes,
         searchesComparativeStudiesOnDICOMNodes, pacsOnDemandNodes, searchesSmartAlbumStudiesOnDICOMNodes, sendsROIs,
         sendTransferSyntax, lastSendServer, lastSendWhat, sendRetryOnFailure, xmlrpcWithPACSOnDemand, xmlrpcServerShowsFailureAlerts, xmlrpcServerWaitForStudy,
         xmlrpcRetrieveOpenWaitSeconds, linkSchemeSupport, linkSchemeStartupPolicy, linkSchemePreviousHandlers,

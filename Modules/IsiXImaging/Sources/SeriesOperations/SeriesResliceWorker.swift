@@ -64,23 +64,25 @@ public struct SeriesResliceJob: @unchecked Sendable {
     }
 
     let source: Source
+    /// The pixels are colours, four ARGB bytes in the place of each float.
+    let isRGB: Bool
     let plan: SeriesReslicePlan
     let sign: Double
     /// The pixels of each new slice, `plan.width`×`plan.height` floats.
     let destinations: [UnsafeMutablePointer<Float>]
 
     /// An X reslice: new slice i is row i of each of `slices`.
-    public static func rows(of slices: [UnsafePointer<Float>], sourceWidth: Int, plan: SeriesReslicePlan, sign: Double,
+    public static func rows(of slices: [UnsafePointer<Float>], sourceWidth: Int, isRGB: Bool, plan: SeriesReslicePlan, sign: Double,
                             into destinations: [UnsafeMutablePointer<Float>]) -> SeriesResliceJob {
-        SeriesResliceJob(source: .rows(slices, width: sourceWidth), plan: plan, sign: sign, destinations: destinations)
+        SeriesResliceJob(source: .rows(slices, width: sourceWidth), isRGB: isRGB, plan: plan, sign: sign, destinations: destinations)
     }
 
     /// A Y reslice: new slice i is column i of each of the `count` slices
     /// from `base`.
-    public static func columns(from base: UnsafePointer<Float>, count: Int, sliceFloatCount: Int, rowFloats: Int,
+    public static func columns(from base: UnsafePointer<Float>, count: Int, sliceFloatCount: Int, rowFloats: Int, isRGB: Bool,
                                plan: SeriesReslicePlan, sign: Double, into destinations: [UnsafeMutablePointer<Float>]) -> SeriesResliceJob {
         SeriesResliceJob(source: .columns(base: base, count: count, sliceFloatCount: sliceFloatCount, rowFloats: rowFloats),
-                         plan: plan, sign: sign, destinations: destinations)
+                         isRGB: isRGB, plan: plan, sign: sign, destinations: destinations)
     }
 
     /// Gathers new slice `index`. Squared, its rows are first gathered aside,
@@ -101,8 +103,8 @@ public struct SeriesResliceJob: @unchecked Sendable {
         let rows = UnsafeMutablePointer<Float>.allocate(capacity: count * plan.width)
         defer { rows.deallocate() }
         gather(index, into: rows)
-        SeriesReslice.resampleRows(rows, rows: count, into: destination, newRows: plan.height, width: plan.width,
-                                   first: sampling.first, step: sampling.step)
+        let resample = isRGB ? SeriesReslice.resampleColorRows : SeriesReslice.resampleRows
+        resample(rows, count, destination, plan.height, plan.width, sampling.first, sampling.step)
     }
 
     /// The rows of new slice `index`, one per slice gathered, into `rows`.

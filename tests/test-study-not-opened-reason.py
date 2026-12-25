@@ -88,6 +88,11 @@ else:
                    'reasonForErrorWhileSelecting'):
         if reason not in body:
             failures.append('selectThisStudy: never reports %s' % reason)
+    # A study of the database is looked for in all of it when a filter hides it,
+    # the modality included (BrowserStudySelection decides, in its module).
+    if not re.search(r'listsEntireDatabase\(requested: switchingDatabase,.*?modality: horos_modalityFilterForQueries != nil\) \{\s*showEntireDatabase\(\)',
+                     body, re.S):
+        failures.append('selectThisStudy: refuses a study that only the modality menu hides')
     # The study that was found has to clear the last reason, or the next caller
     # to ask would be handed a stale one and report a failure that did not happen.
     if 'lastStudyNotOpenedReason = nil' not in body:

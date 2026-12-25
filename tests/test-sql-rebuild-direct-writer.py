@@ -109,6 +109,8 @@ final class DicomDatabaseImportBatch {
     let addedImageObjects: NSMutableArray? = NSMutableArray()
     init(returnArray: Bool, capacity: Int) {}
 }
+/// What an annotations SR that arrives adds to its study is not this test's.
+enum AnnotationsSRArrivals { static func take(from added: DicomDatabaseImportBatch, in database: ImportDatabase) {} }
 enum DicomDatabaseObjC {
     static func attempt(_ body: () -> Void) -> NSException? {
         do { try HorosObjCException.perform(body) } catch {
@@ -380,7 +382,7 @@ check(sql.find('if let givenBack') < sql.find('checkReportsConsistencyWithDICOMS
       'the reports are checked inside the gate')
 for name, signature in (('the SQL rebuild', REBUILD_SQL), ('the rebuild', 'func rebuild(complete: Bool) {')):
     body = method(rebuild, signature)
-    check('IndexRebuildsUnderWay.shared.begin()' in body and 'IndexRebuildsUnderWay.shared.end()' in body,
+    check('IndexRebuildsUnderWay.shared.begin(' in body and 'IndexRebuildsUnderWay.shared.end(' in body,
           '%s is not listed for quitting' % name)
 agreement = (root / 'Horos/Sources/BrowserQuitAgreement.swift').read_text()
 terminate = method(agreement, 'func given(asking: Bool) -> Bool {')

@@ -3,7 +3,8 @@
 
 Shift and Option held while the application opens, or `-ProtectedMode YES`,
 used to be read when the browser window was created, after the plugins had
-been loaded, and only hid images: the listener, auto-routing, cleaning, the
+been loaded, and only hid images: the listener, the import of the incoming
+folder, Auto-Query, auto-routing, cleaning, the
 Web Portal, XML-RPC, Bonjour publishing and update checks still started. The
 "crashed during last startup" offer only appeared when listener errors were
 shown.
@@ -75,7 +76,7 @@ if mode == "requested" {
     assert(!defaults.bool(forKey: "ApplePersistenceIgnoreState"))
 }
 
-let services = ["plugins", "DICOM listener", "TLS", "auto-routing", "automatic cleaning", "Web Portal",
+let services = ["plugins", "DICOM listener", "TLS", "import of incoming files", "Auto-Query", "auto-routing", "automatic cleaning", "Web Portal",
                 "XML-RPC", "Bonjour", "update checks", "window restoration", "quit"]
 let message = ProtectedMode.alertMessage
 for word in services + ["Shift and Option"] {
@@ -188,9 +189,29 @@ timer = method(clean, 'private static func timerPass', 'initiateCleanUnlessAlrea
 if 'ProtectedMode.isActive' not in timer:
     failures.append('automatic cleaning runs in protected mode')
 
+# A file that ends the application while it is scanned stays in the incoming
+# folder: neither the timer nor what an earlier run copied may read one, and
+# quitting leaves the folder for the next normal start.
+ingest = source_text('DatabaseIngest')
+if 'ProtectedMode.isActive' not in method(ingest, 'func syncTimerWithPreferences()', '.syncTimer(seconds:'):
+    failures.append('the timer of the incoming folder starts in protected mode')
+if 'ProtectedMode.isActive ? 0 : indexCopiesLeftByEarlierRuns(' not in method(ingest, 'func runPass(over database: DicomDatabase)', 'database.hasFilesToImport()'):
+    failures.append('the copies an earlier run left are indexed in protected mode')
+queue = method((root / 'Horos/Sources/IncomingFolderOnQuit.swift').read_text(), 'struct IncomingQueueOnQuit {', 'keepsUnfinishedReceptions')
+if 'var importLeftOff = ProtectedMode.isActive' not in queue or not re.search(r'var staysInPlace: Bool \{[^}]*\|\| importLeftOff\b', queue) \
+        or 'IncomingQueueOnQuit(' not in source_text('ApplicationLifecycle'):
+    failures.append('quitting protected mode sends the incoming folder to the Trash')
+repairs = method(source_text('DatabaseStartupRepairs'), 'func repairDatesLostToFractionalTimesUnlessDone()', 'ActivityThread.startUnlisted(')
+if 'ProtectedMode.isActive' not in repairs:
+    failures.append('the files of the database are read again for their dates in protected mode')
+# Before the preferences are read, and before autoRetrieving is written.
+resume = method(source_text('AutoQueryRestoration'), 'static func resume(', 'NetworkPreferences.')
+if 'ProtectedMode.isActive' not in resume:
+    failures.append('Auto-Query restarts in protected mode')
+
 database = (root / 'Horos/Sources/DicomFileIndexer.swift').read_text()  # DicomDatabase is Swift
 # The indexer reaches the database as `database` and reads the preferences it is given.
-routing = re.search(r'if database\.isLocal\(\) && returnArray && '
+routing = re.search(r'if database\.isLocal\(\) && appliesRoutingRules \?\? returnArray && '
                     r'preferences\[NetworkPreferences\.autoroutingActivated\][^\n]*', database)
 if not routing or '!ProtectedMode.isActive' not in routing.group():
     failures.append('auto-routing runs in protected mode')
@@ -217,6 +238,13 @@ if 'shouldOfferDatabaseRebuild' not in offer or 'crashMarkerPath()' not in offer
 after = app[offer_at:offer_at + 2000]
 if 'ProtectedMode.activate()' not in after:
     failures.append('Protected Mode chosen after a failed start does not go through ProtectedMode')
+# Rebuild Database is carried out there and then, before anything opens the index:
+# the rule and what it moves are IndexWithdrawal's (IsiXDatabase).
+if not re.search(r'withdrawIndex\(for: result == HorosAlertPanel\.otherResponse \? \.rebuildDatabase\s*'
+                 r': result == HorosAlertPanel\.alternateResponse \? \.protectedMode : \.continueNormally\)', after):
+    failures.append('Rebuild Database chosen after a failed start does not set the index aside, or another answer does')
+if 'IndexWithdrawal.carryOut(choice, index: index,' not in method(app, 'private static func withdrawIndex(', '\n    }\n'):
+    failures.append('the index of a failed start is not set aside by IndexWithdrawal')
 
 # --- the alert in every catalog ----------------------------------------------
 # Two sentences: the mode asked for with the keys, and the one a plugin's note starts.

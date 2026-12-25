@@ -8,6 +8,7 @@
 //  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
+import Foundation
 import Testing
 @testable import IsiXImaging
 
@@ -25,8 +26,16 @@ import Testing
         }
     }
 
-    @Test func offsetCountsWhatIsNotANumberAsZero() {
-        #expect(FusionComparison.offset([1.5, .nan, -.infinity]) == [1.5, 0, 0])
+    @Test func offsetIsTheWholeNumberTyped() {
+        let brazil = Locale(identifier: "pt_BR"), america = Locale(identifier: "en_US")
+        #expect(FusionComparison.offset(["1,5", "0,8", "-2,25"], locale: brazil) == [1.5, 0.8, -2.25])
+        for locale in [brazil, america] {
+            #expect(FusionComparison.offset(["1.5", "0.8", "-2.25"], locale: locale) == [1.5, 0.8, -2.25])
+            #expect(FusionComparison.offset(["", " ", "3"], locale: locale) == [0, 0, 3])
+            for text in ["abc", "1.5 mm", "1.250,5", "nan", "inf", "--1"] {
+                #expect(FusionComparison.offset(["0", text, "0"], locale: locale) == nil, "\(text)")
+            }
+        }
     }
 
     @Test func boundsEncloseThePoints() {

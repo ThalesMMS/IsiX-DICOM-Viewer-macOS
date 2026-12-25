@@ -188,6 +188,20 @@ private func normalized(_ v: SIMD3<Float>) -> SIMD3<Float> {
         #expect(!SliceSynchronizer.accepts(distance: 2.5, sliceThickness: 1))
     }
 
+    /// Two oblique series of one plane whose cosines differ by rounding: the
+    /// cosine of their normals' angle is a little over 1.
+    @Test func seriesOfOnePlaneWrittenWithOtherDecimalsFollow() {
+        let (a, b) = ViewGeometryTests.samePlane
+        #expect(a != b)
+        for manual in [false, true] {
+            #expect(Self.synchronizer.followsByLocation(receiverNormal: a, sourceNormal: b, manual: manual))
+            #expect(Self.synchronizer.followsByLocation(receiverNormal: b, sourceNormal: a, manual: manual))
+        }
+        // The parallel plane is taken before the nearer, tilted one.
+        let planes = [Self.plane(0, normal: Self.axial), .init(normal: b, origin: b * 3, matchesType: false)]
+        #expect(Self.synchronizer.nearestPlane(to: .zero, among: planes, parallelTo: a, current: nil, currentNormal: nil).index == 1)
+    }
+
     @Test func theLocationSearchFollowsTheSameRules() {
         let locations: [Float] = [0, 1, 2, 0, 1, 2]
         let found = SliceSynchronizer.nearestLocation(count: 6, current: 4, target: 1.002, correction: nil,
@@ -206,6 +220,50 @@ private func normalized(_ v: SIMD3<Float>) -> SIMD3<Float> {
         #expect(SliceSynchronizer.clampedIndex(-1, count: 10) == 9)
         #expect(SliceSynchronizer.clampedIndex(-1, count: 0) == 0)
         #expect(SliceSynchronizer.clampedIndex(4, count: 10) == 4)
+    }
+
+    /// 24 slices every 4 mm along `normal`, each position `phases` times:
+    /// slice after slice, or one whole volume after the other.
+    private static func stack(along normal: SIMD3<Float>, phases: Int, interleaved: Bool, shift: Float = 0) -> [SliceSynchronizer.Plane] {
+        (0..<24 * phases).map { image in
+            let slice = interleaved ? image / phases : image % 24
+            // Written with the decimals of a file.
+            let origin = normal * (Float(slice) * 4 + shift)
+            let written = SIMD3((origin.x * 1000).rounded(), (origin.y * 1000).rounded(), (origin.z * 1000).rounded()) / 1000
+            return .init(normal: normal, origin: written, matchesType: false)
+        }
+    }
+
+    @Test func aSeriesThatRepeatsItsPositionsKeepsItsInterval() {
+        let oblique = SIMD3<Float>(0, sin(.pi / 12), cos(.pi / 12))
+        for (normal, shift, phases, interleaved) in [Self.axial, oblique].flatMap({ n in [Float(0), 0.5].flatMap { s in
+            [(n, s, 1, true), (n, s, 2, true), (n, s, 2, false), (n, s, 5, true)] } }) {
+            let planes = Self.stack(along: normal, phases: phases, interleaved: interleaved)
+            let positions = planes.map(\.origin.z)
+            let interval = SliceSynchronizer.sliceInterval(positions: positions, sliceThickness: 3)
+            #expect(abs(interval - 4 * normal.z) < 0.002)
+            func hidden(at point: SIMD3<Float>) -> Bool {
+                let found = Self.synchronizer.nearestPlane(to: point, among: planes, parallelTo: normal, current: 0, currentNormal: normal)
+                return SliceSynchronizer.locationIsImpossible(distance: found.distance, sliceInterval: interval)
+            }
+            // Another field of view, on the same planes or between them.
+            let base = Self.stack(along: normal, phases: 1, interleaved: true, shift: shift)
+            #expect(!base.contains { hidden(at: $0.origin + SIMD3(37, 0, 0)) })
+            // More than two intervals past either end.
+            #expect(hidden(at: normal * (23 * 4 + 8.5)) && hidden(at: normal * -8.5))
+            #expect(!hidden(at: normal * (23 * 4 + 7.5)))
+        }
+    }
+
+    @Test func theIntervalOfASeriesWithOnePosition() {
+        #expect(SliceSynchronizer.sliceInterval(positions: [12, 12.004, 12], sliceThickness: 5) == 5)
+        #expect(SliceSynchronizer.sliceInterval(positions: [12], sliceThickness: 5) == 5)
+        #expect(SliceSynchronizer.sliceInterval(positions: [], sliceThickness: 0) == 0)
+        // Descending, and with a position that is not a number.
+        #expect(SliceSynchronizer.sliceInterval(positions: [9, 6, .nan, 3, 0], sliceThickness: 5) == 3)
+        // The same plane is never far from itself, whatever the interval.
+        #expect(!SliceSynchronizer.locationIsImpossible(distance: 0.004, sliceInterval: 0))
+        #expect(SliceSynchronizer.locationIsImpossible(distance: 0.5, sliceInterval: 0))
     }
 
     @Test func theCrosshairIsOnTheSliceItCuts() {
@@ -243,5 +301,105 @@ private func normalized(_ v: SIMD3<Float>) -> SIMD3<Float> {
     @MainActor @Test func theSharedModeStartsByLocation() {
         #expect(SliceSyncSettings.mode == SliceSynchronizer.Mode.location)
         #expect(SliceSyncSettings.listensToMessages)
+    }
+}
+
+/// The series of two studies locked as the user aligned them, in the plane he
+/// aligned them in.
+@Suite struct SeriesLockTests {
+    private static let axial = SIMD3<Float>(0, 0, 1), coronal = SIMD3<Float>(0, 1, 0), sagittal = SIMD3<Float>(1, 0, 0)
+
+    /// The slice of 100, 2.4 mm apart, that the prior shows when the current
+    /// exam shows the coronal slice 50; nil when it does not move.
+    private static func priorSlice(current: SeriesLock, prior: SeriesLock, plane: SIMD3<Float>) -> Int? {
+        guard let from = current.place(inPlaneOf: plane), let to = prior.place(inPlaneOf: plane) else { return nil }
+        return SliceSynchronizer.nearestLocation(count: 100, current: 0, target: 50 * 2.4, correction: to.offset - from.offset,
+                                                 location: { Float($0) * 2.4 }, matchesType: { _ in false }).index
+    }
+
+    private static func lock(_ offsets: [(SIMD3<Float>, Float)]) -> SeriesLock {
+        var lock = SeriesLock()
+        for (normal, offset) in offsets { lock.keep(.init(normal: normal, offset: offset, pan: CGPoint(x: CGFloat(offset), y: 1))) }
+        return lock
+    }
+
+    @Test func anAxialOffsetHoldsBetweenAxialSeriesOnly() {
+        // The table heights of the two exams differ by this much.
+        for (difference, wrong) in [(Float(20), 58), (40, 67), (60, 75), (650, 99)] {
+            let current = Self.lock([(Self.axial, 0)]), prior = Self.lock([(Self.axial, difference)])
+            // Taken along y, as the lock was before: another level.
+            #expect(SliceSynchronizer.nearestLocation(count: 100, current: 0, target: 120, correction: prior.places[0].offset,
+                                                      location: { Float($0) * 2.4 }, matchesType: { _ in false }).index == wrong)
+            #expect(Self.priorSlice(current: current, prior: prior, plane: Self.axial) == wrong)
+            #expect(Self.priorSlice(current: current, prior: prior, plane: Self.coronal) == nil)
+            #expect(Self.priorSlice(current: current, prior: prior, plane: Self.sagittal) == nil)
+        }
+    }
+
+    @Test func eachPlaneKeepsItsOwnAlignment() {
+        var current = Self.lock([(Self.axial, 0)]), prior = Self.lock([(Self.axial, 60)])
+        // Aligned again on the coronal series.
+        current.keep(.init(normal: Self.coronal, offset: 0, pan: .zero))
+        prior.keep(.init(normal: Self.coronal, offset: 4.8, pan: .zero))
+        #expect(Self.priorSlice(current: current, prior: prior, plane: Self.coronal) == 52)
+        // Back on the axial ones, the first alignment, pan included.
+        #expect(prior.place(inPlaneOf: Self.axial) == .init(normal: Self.axial, offset: 60, pan: CGPoint(x: 60, y: 1)))
+        // Locked again in a plane, its former place goes; the others stay.
+        prior.keep(.init(normal: Self.coronal, offset: 9.6, pan: .zero))
+        #expect(prior.places.count == 2)
+        #expect(prior.place(inPlaneOf: Self.coronal)?.offset == 9.6)
+        prior.forget(planeOf: Self.coronal)
+        #expect(prior.place(inPlaneOf: Self.coronal) == nil && prior.place(inPlaneOf: Self.axial)?.offset == 60)
+    }
+
+    /// Two coronal series of 40 slices, 5 mm apart, locked with the prior exam
+    /// three slices further on. The current one opens on its first slice, goes
+    /// level with the prior, and both then hear where the other stands.
+    @Test func openingASeriesLeavesTheLockedOneWhereItIs() {
+        func location(_ index: Int) -> Float { Float(index) * 5 }
+        let current = Self.lock([(Self.coronal, 0)]), prior = Self.lock([(Self.coronal, 15)])
+        let correction = prior.places[0].offset - current.places[0].offset
+        func level(from shown: Int, correction: Float) -> Int {
+            SliceSynchronizer.nearestLocation(count: 40, current: 0, target: location(shown), correction: correction,
+                                              location: location, matchesType: { _ in false }).index
+        }
+        func follows(prior priorSlice: Int, current currentSlice: Int) -> Int {
+            SliceSynchronizer.showsNearest(to: location(priorSlice) - correction, shown: location(currentSlice), count: 40, location: location)
+                ? priorSlice : level(from: currentSlice, correction: correction)
+        }
+        for (shown, opens) in [(25, 22), (3, 0), (1, 0), (0, 0), (39, 36)] {
+            #expect(level(from: shown, correction: -correction) == opens)
+            #expect(follows(prior: shown, current: opens) == shown, "the prior exam stays")
+        }
+        // The first slice against the point of the lock past the end: followed as it was, the prior jumped.
+        #expect(level(from: 0, correction: correction) == 3)
+        // Another slice of the current exam takes the prior along.
+        #expect(follows(prior: 0, current: 4) == 7)
+        #expect(follows(prior: 25, current: 0) == 3)
+        // Slices of another thickness: the nearest one there is.
+        #expect(SliceSynchronizer.showsNearest(to: 52, shown: 50, count: 40, location: location))
+        #expect(!SliceSynchronizer.showsNearest(to: 53, shown: 50, count: 40, location: location))
+        #expect(!SliceSynchronizer.showsNearest(to: .nan, shown: 50, count: 40, location: location))
+    }
+
+    @Test func aPairInTwoPlanesHasNoOffset() {
+        let current = Self.lock([(Self.coronal, 0)]), prior = Self.lock([(Self.axial, 20)])
+        for plane in [Self.axial, Self.coronal] { #expect(Self.priorSlice(current: current, prior: prior, plane: plane) == nil) }
+        #expect(!SliceSynchronizer(parallelPlaneTolerance: 0.1, syncPlaneTolerance: 0.1)
+            .followsByLocation(receiverNormal: Self.axial, sourceNormal: Self.coronal, manual: true))
+    }
+
+    @Test func aTiltAndAFlipStayInThePlane() {
+        let lock = Self.lock([(Self.axial, 20)])
+        #expect(lock.place(inPlaneOf: SIMD3(0, sin(0.35), cos(0.35)))?.offset == 20)     // a gantry tilt of 20 degrees
+        #expect(lock.place(inPlaneOf: -Self.axial)?.offset == 20)
+        #expect(lock.place(inPlaneOf: SIMD3(0, sin(0.8), cos(0.8))) == nil)
+        // The nearer of two planes under the angle.
+        let oblique = SIMD3<Float>(0, sin(1.0), cos(1.0))
+        let two = Self.lock([(Self.axial, 20), (oblique, 30)])
+        #expect(two.place(inPlaneOf: SIMD3(0, sin(0.7), cos(0.7)))?.offset == 30)
+        // Radiographs state no plane: they are locked with each other.
+        let flat = Self.lock([(.zero, 0)])
+        #expect(flat.place(inPlaneOf: .zero) != nil && flat.place(inPlaneOf: Self.axial) == nil)
     }
 }

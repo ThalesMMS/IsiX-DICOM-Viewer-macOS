@@ -24,6 +24,9 @@ import IsiXImaging
 struct ImagePresentationStore {
     let series: DicomSeries?
     let image: DicomImage?
+    /// Where the window goes, and comes from, in a viewer whose images were made
+    /// from the series; nil in a viewer of the series.
+    var derivedWindows: DerivedSeriesWindows? = nil
 
     /// What the image's own state does when the series takes a window.
     enum ImageWindow {
@@ -36,39 +39,78 @@ struct ImagePresentationStore {
     }
 
     /// The window kept by the image, else by the series unless `imageOnly`: its
-    /// width and its level as stored, each nil when neither keeps it.
+    /// width and its level as stored, each nil when neither keeps it. Images made
+    /// from the series have the window given to their viewer, if any was.
     func storedWindow(imageOnly: Bool) -> (width: Float?, storedLevel: Float?) {
+        if let own = derivedWindows?.window(ofImage: image, in: series, imageOnly: imageOnly) {
+            return (own.width, own.storedLevel)
+        }
         let width = image?.windowWidth ?? (imageOnly ? nil : series?.windowWidth)
         let level = image?.windowLevel ?? (imageOnly ? nil : series?.windowLevel)
         return (width?.floatValue, level?.floatValue)
     }
 
     /// The window of the series: its width, and its level as stored (the level of
-    /// the pixel values, which an inverted image keeps negated).
+    /// the pixel values, which an inverted image keeps negated). What is already
+    /// kept is not written again: the write alone marks the object as changed,
+    /// and whoever observes the database is told. The window of images made from
+    /// the series stays with their viewer.
     func storeWindow(width: Float, storedLevel: Float, image imageWindow: ImageWindow) {
-        series?.windowWidth = NSNumber(value: width)
-        series?.windowLevel = NSNumber(value: storedLevel)
+        if let derivedWindows {
+            let window = DerivedSeriesWindows.Window(width: width, storedLevel: storedLevel)
+            derivedWindows.keep(window, of: series)
+            if imageWindow != .untouched { derivedWindows.keep(imageWindow == .same ? window : nil, ofImage: image, in: series) }
+            return
+        }
+        if let series, !Self.same(series.windowWidth, width) { series.windowWidth = NSNumber(value: width) }
+        if let series, !Self.same(series.windowLevel, storedLevel) { series.windowLevel = NSNumber(value: storedLevel) }
         switch imageWindow {
         case .same:
-            image?.windowWidth = NSNumber(value: width)
-            image?.windowLevel = NSNumber(value: storedLevel)
+            if let image, !Self.same(image.windowWidth, width) { image.windowWidth = NSNumber(value: width) }
+            if let image, !Self.same(image.windowLevel, storedLevel) { image.windowLevel = NSNumber(value: storedLevel) }
         case .cleared:
-            image?.windowWidth = nil
-            image?.windowLevel = nil
+            if let image, image.windowWidth != nil { image.windowWidth = nil }
+            if let image, image.windowLevel != nil { image.windowLevel = nil }
         case .untouched:
             break
         }
     }
 
+    private static func same(_ kept: NSNumber?, _ value: Float) -> Bool {
+        kept?.floatValue == value
+    }
+
     // MARK: - Viewport
 
-    /// The scale, relative to a view of `frameSize`, with the series, which
-    /// shows it with display style 3; the absolute scale with the image when it
-    /// keeps its own (`imageKeeps`). A fitted view saves no scale.
-    func storeScale(_ scale: Float, frameSize: CGSize, fitted: Bool, imageKeeps: Bool) {
-        series?.scale = fitted ? nil : NSNumber(value: ViewTransform.seriesScale(scale, frameSize: frameSize))
-        series?.displayStyle = NSNumber(value: Int32(3))
+    /// The scale, relative to the view of `framing`, with the series; the
+    /// absolute scale with the image when it keeps its own (`imageKeeps`). A
+    /// fitted view saves no scale.
+    func storeScale(_ scale: Float, framing: SavedFraming, fitted: Bool, imageKeeps: Bool) {
+        if let saved = framing.saved(scale) {
+            adoptDisplayStyle(of: framing)
+            series?.scale = fitted ? nil : NSNumber(value: saved)
+        }
         image?.scale = imageKeeps && !fitted ? NSNumber(value: scale) : nil
+    }
+
+    /// One display style says how the zoom and the pan of the series are both
+    /// read. Before one of them is written in the present style, what an
+    /// earlier version saved is written again in it, as the view of `framing`
+    /// shows it.
+    private func adoptDisplayStyle(of framing: SavedFraming) {
+        guard let series else { return }
+        let style = series.displayStyle?.int32Value
+        guard style != SavedFraming.displayStyle else { return }
+        if let kept = series.scale?.floatValue, let saved = framing.saved(framing.scale(kept, displayStyle: style)) {
+            series.scale = NSNumber(value: saved)
+        }
+        if let kept = series.xOffset?.floatValue, let saved = framing.saved(framing.offset(kept, displayStyle: style)) {
+            series.xOffset = NSNumber(value: saved)
+        }
+        if let kept = series.yOffset?.floatValue, let saved = framing.saved(framing.offset(kept, displayStyle: style)) {
+            series.yOffset = NSNumber(value: saved)
+        }
+        series.displayStyle = NSNumber(value: SavedFraming.displayStyle)
     }
 
     /// The rotation, with the series and, when it keeps its own, the image.
@@ -90,17 +132,20 @@ struct ImagePresentationStore {
         }
     }
 
-    /// The pan, with the series and, when it keeps its own, the image.
-    func storeOffset(x: Float, y: Float, imageKeeps: Bool) {
-        storeSeriesOffset(x: x, y: y)
+    /// The pan, relative to the view of `framing` with the series and, when it
+    /// keeps its own, absolute with the image.
+    func storeOffset(x: Float, y: Float, framing: SavedFraming, imageKeeps: Bool) {
+        storeSeriesOffset(x: x, y: y, framing: framing)
         image?.xOffset = imageKeeps ? NSNumber(value: x) : nil
         image?.yOffset = imageKeeps ? NSNumber(value: y) : nil
     }
 
     /// The pan, with the series only.
-    func storeSeriesOffset(x: Float, y: Float) {
-        series?.xOffset = NSNumber(value: x)
-        series?.yOffset = NSNumber(value: y)
+    func storeSeriesOffset(x: Float, y: Float, framing: SavedFraming) {
+        guard let savedX = framing.saved(x), let savedY = framing.saved(y) else { return }
+        adoptDisplayStyle(of: framing)
+        series?.xOffset = NSNumber(value: savedX)
+        series?.yOffset = NSNumber(value: savedY)
     }
 
     /// The image fitted again with the view: no scale of its own, and the pan
@@ -111,11 +156,13 @@ struct ImagePresentationStore {
         image?.yOffset = NSNumber(value: Float(offset.y))
     }
 
-    /// The image's own scale multiplied by `factor` when the view changes size;
-    /// none stays none.
+    /// The image's own scale and pan multiplied by `factor` when the view
+    /// changes size, as those of the image on screen are; none stays none.
     func storeResized(by factor: Float) {
         let scale = image?.scale?.floatValue ?? 0
         image?.scale = scale != 0 ? NSNumber(value: scale * factor) : nil
+        if let x = image?.xOffset?.floatValue { image?.xOffset = NSNumber(value: x * factor) }
+        if let y = image?.yOffset?.floatValue { image?.yOffset = NSNumber(value: y * factor) }
     }
 
     /// What the image (or the series) saved of the viewport, for ViewportRestoration.
@@ -146,6 +193,19 @@ struct ImagePresentationStore {
                            fitted: () -> Bool) {
         let key = SeriesSettingsPropagation.Key.self
         for write in writes {
+            if let derivedWindows {
+                switch write {
+                case .clear(key.windowWidth), .clear(key.windowLevel):
+                    derivedWindows.keep(nil, ofImage: image, in: series)
+                    continue
+                case .windowWidth:
+                    derivedWindows.keep(.init(width: width, storedLevel: storedLevel()), ofImage: image, in: series)
+                    continue
+                case .windowLevel:
+                    continue
+                default: break
+                }
+            }
             switch write {
             case .clear(key.windowWidth): image?.windowWidth = nil
             case .clear(key.windowLevel): image?.windowLevel = nil

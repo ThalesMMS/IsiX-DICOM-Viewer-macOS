@@ -6,6 +6,10 @@ ROI is this checkout's, linked as the application's build compiled it with the
 real rasterizer (tests/roi_harness.py); the viewer's font choice is that of
 -changeLabelGLFontNotification: in DCMView+Drawing.swift, whose choice
 the probe runs in Objective-C. Without a build the test is skipped.
+
+A change of screen or of label font tells every ROI a view lists, on the
+slices it does not show too. Several views share those lists, so a ROI may
+have been shown last by one that is gone: its link must be empty by then.
 """
 from pathlib import Path
 import sys
@@ -87,8 +91,25 @@ int main( int argc, const char **argv) { @autoreleasepool {
         check( t.pixelWidth == (NSInteger)( t.frameSize.width * scale.floatValue) && t.pixelHeight == (NSInteger)( t.frameSize.height * scale.floatValue));
         check( t == [r stringTextureForString: @"Length: 5.501 cm"]);
     }
+    // The tile that showed it last is removed; the ROI is still listed.
+    ROI *listed = newROI( tMesure), *elsewhere = newROI( tMesure);
+    @autoreleasepool {
+        ProbeView *tile = [[ProbeView alloc] initWithFrame: NSMakeRect( 0, 0, 10, 10)];
+        [listed setCurView: (DCMView*) tile]; [elsewhere setCurView: (DCMView*) tile];
+        check( (id) [listed curView] == tile);
+        [elsewhere setCurView: (DCMView*) view];
+        [tile release];
+    }
+    void *shown = NULL;
+    object_getInstanceVariable( listed, "_curView", &shown);
+    check( shown == NULL && [listed curView] == nil);
+    [listed updateLabelFont];
+    check( (id) [elsewhere curView] == view);
+    [elsewhere updateLabelFont];
+    [listed setCurView: (DCMView*) view];
+    check( (id) [listed curView] == view);
     [window release];
-    printf( "PASS: installed/missing ROI fonts, cache refresh, 12/13/12 sizes, reopen defaults, viewer agreement, annotation independence, pre-draw 1x/2x layout sizes\n");
+    printf( "PASS: installed/missing ROI fonts, cache refresh, 12/13/12 sizes, reopen defaults, viewer agreement, annotation independence, pre-draw 1x/2x layout sizes, released view forgotten\n");
     return 0;
 }}
 '''.replace('VIEW_FONT', VIEW_FONT)

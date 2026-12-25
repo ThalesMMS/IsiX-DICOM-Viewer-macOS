@@ -85,8 +85,9 @@ for source in sorted((root / 'Horos/Sources').glob('*.swift')):
         failures.append('%s makes a measure in the patient without its revision' % relative)
 
 document = code('Modules/IsiXROI/Sources/ROIInterchangeDocument.swift')
-if document.count('public var positionRevision: Int?') != 2:
-    failures.append('the interchange does not carry the revision of a Length and of a path')
+for record, what in (('public struct VolumeLength', 'a Length'), ('public struct VolumePath', 'a path')):
+    if 'public var positionRevision: Int?' not in block(document, record):
+        failures.append('the interchange does not carry the revision of %s' % what)
 path = document[document.find('public struct VolumePath'):]
 if 'payload[ROIPatientPositionRevision.key] = positionRevision' not in path or \
         'positionRevision: (payload[ROIPatientPositionRevision.key] as? NSNumber)?.intValue' not in path:

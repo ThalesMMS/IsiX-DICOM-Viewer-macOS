@@ -40,6 +40,11 @@ for folder in ('Horos/Sources', 'Nitrogen/Sources', 'Preference Panes', 'DICOMPr
             continue
         if b'NSURLConnection' in path.read_bytes():
             failures.append('%s still uses NSURLConnection' % path.relative_to(root))
+# What a server answers names no file of this Mac: its entities are never loaded.
+for name in ('N2XMLRPCWebServiceClient.swift', 'N2WSDL.swift'):
+    text = (root / 'Nitrogen/Sources' / name).read_text(encoding='utf-8')
+    if text.count('try XMLDocument(') != 1 or 'options: .nodeLoadExternalEntitiesNever)' not in text:
+        failures.append('%s reads a document that may load external entities' % name)
 # clickBanner: is BrowserController+Window.swift (BrowserController.m before);
 # the class is Swift.
 sys.path.insert(0, str(Path(__file__).resolve().parent))

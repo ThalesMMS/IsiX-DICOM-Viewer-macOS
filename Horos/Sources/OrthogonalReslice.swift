@@ -59,8 +59,6 @@ public final class ResliceOperation: Operation, @unchecked Sendable {
 
     public override func main() {
         autoreleasepool {
-            NSLog("+")
-
             let originalDCMPixList = dict?.object(forKey: "DCMPixArray") as! NSArray
             let fPix = originalDCMPixList.object(at: 0) as! DCMPix
             let Ycache = (dict?.object(forKey: "Ycache") as! NSValue).pointerValue!.assumingMemoryBound(to: Float.self)
@@ -131,6 +129,8 @@ public final class OrthogonalReslice: NSObject {
     var yCacheComputation: NSLock?
     private static let resliceQueue = DispatchQueue(label: "org.horos.reslice", attributes: .concurrent)
     private var workerCount = 1
+    /// The memory of this Mac, which the Y cache takes a part of.
+    var physicalMemory = ProcessInfo.processInfo.physicalMemory
 
     /// Only this synchronous batch crosses the queue boundary. Its owner stays
     /// alive, its parameters and input arrays stay fixed, and workers write
@@ -181,10 +181,7 @@ public final class OrthogonalReslice: NSObject {
     }
 
     deinit {
-        while (yCacheQueue?.operationCount ?? 0) > 0 {
-            Thread.sleep(forTimeInterval: 0.1)
-        }
-        if let Ycache = Ycache { free(Ycache) }
+        freeYCache()
     }
 
     @objc(xReslice:)
@@ -382,10 +379,10 @@ public final class OrthogonalReslice: NSObject {
             }
         }
 
-        // Y - CACHE activated only if thick slab and if enough memory is available
+        // Y - CACHE activated only for a thick slab, and for a volume that leaves memory enough
         if axe != 0 {
             if slab > 1 && Ycache == nil {
-                if _useYcache {
+                if _useYcache && ResliceCacheLayout.isWorthKeeping(width: newTotal, height: newX, slices: newY, memory: physicalMemory) {
                     Ycache = malloc(ResliceCacheLayout.elementCount(width: newTotal, height: newX, slices: newY) * MemoryLayout<Float>.size)?
                         .assumingMemoryBound(to: Float.self)
                 }
@@ -406,50 +403,21 @@ public final class OrthogonalReslice: NSObject {
             }
         }
 
-        if axe == 0 {       // X - RESLICE
-            if sign > 0 {
-                lastPix.orientation(&orientation)
-            } else {
-                firstPix.orientation(&orientation)
-            }
-
-            if sign > 0 {
-                // Y Vector = Normal Vector
-                orientation[3] = orientation[6] * -sign
-                orientation[4] = orientation[7] * -sign
-                orientation[5] = orientation[8] * -sign
-            } else {
-                // Y Vector = Normal Vector
-                orientation[3] = orientation[6] * sign
-                orientation[4] = orientation[7] * sign
-                orientation[5] = orientation[8] * sign
-            }
-        } else {
-            if sign > 0 {
-                lastPix.orientation(&orientation)
-            } else {
-                firstPix.orientation(&orientation)
-            }
-
-            // Y Vector = Normal Vector
-            orientation[0] = orientation[3]
-            orientation[1] = orientation[4]
-            orientation[2] = orientation[5]
-
-            if sign > 0 {
-                orientation[3] = orientation[6] * -sign
-                orientation[4] = orientation[7] * -sign
-                orientation[5] = orientation[8] * -sign
-            } else {
-                orientation[3] = orientation[6] * sign
-                orientation[4] = orientation[7] * sign
-                orientation[5] = orientation[8] * sign
-            }
+        // subReslice reads the stack backwards for a positive sign. The
+        // interval describes the source order and stays fixed across flips.
+        let backwards = sign > 0
+        let topSlice = backwards ? lastPix : firstPix
+        topSlice.orientation(&orientation)
+        let down: Float = (sliceInterval > 0) == backwards ? -1 : 1
+        for component in 0..<3 {
+            if axe != 0 { orientation[component] = orientation[3 + component] }
+            orientation[3 + component] = down * orientation[6 + component]
         }
 
         var bits: Int16 = 32
         if isRGB { bits = 8 }
 
+        let anatomy = DCMPix.orientationOfVolume(_originalDCMPixList, first: firstPix)
         var i = minI
         stack = 0
         while i < maxI {
@@ -459,6 +427,8 @@ public final class OrthogonalReslice: NSObject {
                 if stack >= newPixListX.count {
                     curPix = DCMPix(data: nil, bits, newX, newY, 1, 1, 0, 0, 0, false)
                     curPix.copySUVfrom(firstPix)
+                    // The image is written again for every plane: its annotations tell no place.
+                    curPix.takeAnnotations(from: firstPix, placed: false)
                     curPix.frameofReferenceUID = firstPix.frameofReferenceUID
                     curPix.modalityString = firstPix.modalityString
                     newPixListX.add(curPix)
@@ -469,6 +439,8 @@ public final class OrthogonalReslice: NSObject {
                 if stack >= newPixListY.count {
                     curPix = DCMPix(data: nil, bits, newX, newY, 1, 1, 0, 0, 0, false)
                     curPix.copySUVfrom(firstPix)
+                    // The image is written again for every plane: its annotations tell no place.
+                    curPix.takeAnnotations(from: firstPix, placed: false)
                     curPix.frameofReferenceUID = firstPix.frameofReferenceUID
                     curPix.modalityString = firstPix.modalityString
                     newPixListY.add(curPix)
@@ -479,62 +451,28 @@ public final class OrthogonalReslice: NSObject {
 
             _ = curPix.fImage   // <- Force CheckLoad
             curPix.displayInverted = firstPix.displayInverted
+            curPix.anatomicalOrientation = anatomy
 
             curPix.tot = 0
             curPix.frameNo = 0
             curPix.id = 0
 
-            // The origins are the Objective-C expression, whose last product
-            // and sum clang fuses: originX + ((i * spacing) * cosine) * sign.
-            if axe == 0 {       // X - RESLICE
-                curPix.setOrientation(&orientation)   // Normal vector is recomputed in this procedure
+            curPix.setOrientation(&orientation)
+            curPix.pixelSpacingX = Double(newXSpace)
+            curPix.pixelSpacingY = Double(newYSpace)
+            curPix.pixelRatio = Double(newYSpace / newXSpace)
 
-                curPix.pixelSpacingX = Double(newXSpace)
-                curPix.pixelSpacingY = Double(newYSpace)
+            // The first output pixel is the start of a source row or column.
+            // Its offset stays on the source axis even when the output normal flips.
+            topSlice.convertX(axe == 0 ? 0 : Float(i), pixY: axe == 0 ? Float(i) : 0,
+                              toDICOMCoords: &origin, pixelCenter: false)
+            curPix.setOrigin(&origin)
+            curPix.computeSliceLocation()
 
-                curPix.pixelRatio = Double(newYSpace / newXSpace)
-
-                curPix.orientation(&orientation)
-
-                let step = Double(i) * firstPix.pixelSpacingY
-                if sign > 0 {
-                    origin[0] = Float(lastPix.originX.addingProduct(step * Double(orientation[6]), Double(sign)))
-                    origin[1] = Float(lastPix.originY.addingProduct(step * Double(orientation[7]), Double(sign)))
-                    origin[2] = Float(lastPix.originZ.addingProduct(step * Double(orientation[8]), Double(sign)))
-                } else {
-                    origin[0] = Float(firstPix.originX.addingProduct(step * Double(orientation[6]), Double(-sign)))
-                    origin[1] = Float(firstPix.originY.addingProduct(step * Double(orientation[7]), Double(-sign)))
-                    origin[2] = Float(firstPix.originZ.addingProduct(step * Double(orientation[8]), Double(-sign)))
-                }
-
-                curPix.setOrigin(&origin)
-                curPix.computeSliceLocation()
-
+            if axe == 0 {
                 curPix.sliceThickness = firstPix.pixelSpacingY
                 curPix.sliceInterval = firstPix.pixelSpacingY
             } else {
-                curPix.setOrientation(&orientation)   // Normal vector is recomputed in this procedure
-
-                curPix.pixelSpacingX = Double(newXSpace)
-                curPix.pixelSpacingY = Double(newYSpace)
-
-                curPix.pixelRatio = Double(newYSpace / newXSpace)
-
-                curPix.orientation(&orientation)
-
-                let step = Double(i) * firstPix.pixelSpacingX
-                if sign > 0 {
-                    origin[0] = Float(lastPix.originX.addingProduct(step * Double(orientation[6]), Double(-sign)))
-                    origin[1] = Float(lastPix.originY.addingProduct(step * Double(orientation[7]), Double(-sign)))
-                    origin[2] = Float(lastPix.originZ.addingProduct(step * Double(orientation[8]), Double(-sign)))
-                } else {
-                    origin[0] = Float(firstPix.originX.addingProduct(step * Double(orientation[6]), Double(sign)))
-                    origin[1] = Float(firstPix.originY.addingProduct(step * Double(orientation[7]), Double(sign)))
-                    origin[2] = Float(firstPix.originZ.addingProduct(step * Double(orientation[8]), Double(sign)))
-                }
-                curPix.setOrigin(&origin)
-                curPix.computeSliceLocation()
-
                 curPix.sliceThickness = firstPix.pixelSpacingX
                 // These slices are columns: a column apart.
                 curPix.sliceInterval = firstPix.pixelSpacingX
@@ -597,6 +535,7 @@ public final class OrthogonalReslice: NSObject {
         @objc(setThickSlab:) set {
             _thickSlab = newValue
             _yThickSlab = newValue
+            forgetYCacheWithoutSlab()
         }
     }
 
@@ -608,6 +547,12 @@ public final class OrthogonalReslice: NSObject {
     public func setXThickSlab(_ rows: Int16, yThickSlab columns: Int16) {
         _thickSlab = rows
         _yThickSlab = columns
+        forgetYCacheWithoutSlab()
+    }
+
+    /// The Y cache, as large as the volume, is for a thick slab: it goes with it, and the next slab makes it again.
+    private func forgetYCacheWithoutSlab() {
+        if _yThickSlab <= 1 { freeYCache() }
     }
 
     @objc public func flipVolume() {

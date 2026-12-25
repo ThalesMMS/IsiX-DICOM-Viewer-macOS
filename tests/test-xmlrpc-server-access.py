@@ -3,10 +3,12 @@
 within the scope chosen (any address by default) and, when a password is required, with it."""
 import private_tmpdir  # noqa: F401  - its TMPDIR holds the harness preference domains
 import harness_defaults
+import isix_modules
 from pathlib import Path
 import subprocess, tempfile
 root = Path(__file__).resolve().parents[1]
 main = r'''import AppKit
+import IsiXDICOMNetwork
 if NonInteractiveKeychainRead.runHelperIfRequested() { exit(0) }
 
 // Loopback recognition covers the whole 127/8 block and the forms a dual-stack
@@ -26,23 +28,30 @@ assert(!XMLRPCServerAccess.isLoopbackAddress(nil))
 // This computer is loopback or any address its interfaces hold, however the
 // accept wrote it: a RIS on the same Mac often calls the machine's own network
 // address, and it must be answered.
-let interfaces: Set<[UInt8]> = Set(["192.168.1.20", "fe80::1", "2001:db8::20"].map { XMLRPCServerAccess.addressBytes($0)! })
-for address in ["127.0.0.1", "::1", "192.168.1.20", "::ffff:192.168.1.20", "fe80::1%en0",
+let interfaces = { ["127.0.0.1", "::1", "fe80::1%lo0", "192.168.1.20", "fe80::aa%en0", "2001:db8::20"] }
+for address in ["127.0.0.1", "::1", "192.168.1.20", "::ffff:192.168.1.20", "fe80::1%lo0", "fe80::aa%en0",
                 "2001:db8::20", "2001:0db8:0:0:0:0:0:20"] {
-    assert(XMLRPCServerAccess.isLocalAddress(address, interfaceAddresses: interfaces), "expected local: \(address)")
+    assert(XMLRPCServerAccess.isLocalAddress(address, interfaces: interfaces), "expected local: \(address)")
 }
-for address in ["192.168.1.21", "::ffff:192.168.1.21", "2001:db8::21", "fe80::2", "", "localhost"] {
-    assert(!XMLRPCServerAccess.isLocalAddress(address, interfaceAddresses: interfaces), "expected other: \(address)")
+// A link-local address this Mac holds on another interface is another
+// computer's: every Mac has fe80::1 on lo0, and any computer may take it.
+for address in ["fe80::1%en0", "fe80::1", "fe80::aa%en1", "192.168.1.21", "::ffff:192.168.1.21", "2001:db8::21",
+                "fe80::2", "", "localhost"] {
+    assert(!XMLRPCServerAccess.isLocalAddress(address, interfaces: interfaces), "expected other: \(address)")
 }
-assert(!XMLRPCServerAccess.isLocalAddress(nil, interfaceAddresses: interfaces))
-// The real interface list holds loopback, so it is being read at all.
-let current = XMLRPCServerAccess.currentInterfaceAddresses()
-assert(current.contains([127, 0, 0, 1]))
-// Every address this Mac holds right now counts as this computer.
-for bytes in current where bytes.count == 4 {
-    let text = bytes.map(String.init).joined(separator: ".")
-    assert(XMLRPCServerAccess.isLocalAddress(text), "expected this Mac: \(text)")
+assert(!XMLRPCServerAccess.isLocalAddress(nil, interfaces: interfaces))
+// Every address this Mac holds right now counts as this computer, and lo0's
+// link-local one through another interface does not.
+let current = HostAddresses.interfaceAddresses()
+assert(current.contains("127.0.0.1"))
+for address in current { assert(XMLRPCServerAccess.isLocalAddress(address), "expected this Mac: \(address)") }
+assert(!XMLRPCServerAccess.isLocalAddress("fe80::1%en0"))
+// The address a Host field names is this Mac's with or without its zone.
+for host in ["fe80::aa", "fe80::aa%25en0", "192.168.1.20", "127.0.0.1", "::1"] {
+    assert(XMLRPCServerAccess.holdsAddress(host, interfaces: interfaces), "expected own host: \(host)")
 }
+assert(!XMLRPCServerAccess.holdsAddress("fe80::ab", interfaces: interfaces))
+assert(!XMLRPCServerAccess.holdsAddress("rebound.example.com", interfaces: interfaces))
 
 // The local network is what cannot be routed from the internet (private and
 // link-local addresses), plus the block VPNs such as Tailscale hand out.
@@ -70,7 +79,7 @@ assert(XMLRPCServerAccess.basicHeader(username: "ris", password: "a\nb") == nil)
                        scope: XMLRPCAccessScope, requirePassword: Bool = true, listed: String = "") -> XMLRPCAccessDecision {
     let policy = XMLRPCAccessPolicy(scope: scope, requirePassword: requirePassword,
                                     allowedAddresses: XMLRPCAllowedAddresses(text: listed))
-    return policy.decision(isLocal: XMLRPCServerAccess.isLocalAddress(peer, interfaceAddresses: interfaces),
+    return policy.decision(isLocal: XMLRPCServerAccess.isLocalAddress(peer, interfaces: interfaces),
                            isListed: policy.allowedAddresses.contains(peer),
                            isPrivate: XMLRPCServerAccess.isPrivateNetworkAddress(peer),
                            authorization: authorization, credential: { credential })
@@ -86,6 +95,12 @@ for scope in [XMLRPCAccessScope.thisMac, .localNetwork, .anyAddress] {
 assert(decide("192.168.1.21", credential, credential, scope: .thisMac) == .refuse)
 assert(decide("192.168.1.21", nil, nil, scope: .thisMac, requirePassword: false) == .refuse)
 assert(decide(nil, nil, nil, scope: .thisMac) == .refuse)
+// Nor is one that took the address of this Mac's lo0: refused, and in the
+// other scopes asked for the password.
+assert(decide("fe80::1%en0", nil, nil, scope: .thisMac) == .refuse)
+assert(decide("fe80::1%en0", nil, credential, scope: .localNetwork) == .challenge)
+assert(decide("fe80::1%en0", nil, credential, scope: .anyAddress) == .challenge)
+assert(decide("fe80::1%lo0", nil, nil, scope: .thisMac) == .allow)
 // The local network, with the password (the default).
 assert(decide("192.168.1.21", nil, credential, scope: .localNetwork) == .challenge)
 assert(decide("192.168.1.21", "", credential, scope: .localNetwork) == .challenge)
@@ -192,7 +207,7 @@ print("PASS: this Mac through any of its addresses, listed addresses, scope, opt
 with tempfile.TemporaryDirectory(prefix="horos-xmlrpc-access-") as tmp:
     p = Path(tmp)
     (p / "main.swift").write_text(harness_defaults.DOMAINS + main)
-    subprocess.run(["swiftc", "-suppress-warnings",
+    subprocess.run(["swiftc", "-suppress-warnings", *isix_modules.module_flags("IsiXDICOMNetwork", p / "modules"),
                     str(root / "Horos/Sources/XMLRPCServerAccess.swift"),
                     str(root / "Horos/Sources/NonInteractiveKeychainRead.swift"),
                     str(root / "Horos/Sources/XMLRPCRemoteAccessPanel.swift"),

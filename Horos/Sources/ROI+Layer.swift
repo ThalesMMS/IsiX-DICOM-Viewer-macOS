@@ -37,6 +37,7 @@
 //
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
+import Accelerate
 import Cocoa
 import IsiXROI
 
@@ -74,9 +75,39 @@ extension ROI {
         computeLayerPixels()
     }
 
+    /// The bitmap of a layer's image, in samples ROILayerPixels reads: grey or
+    /// RGB, integers of 8 or 16 bits, not multiplied by their alpha. Any other
+    /// is converted to 8 bits. Integers of grey and RGB keep their colour space,
+    /// so that a TIFF multiplied by its alpha gives what the PNG of the same
+    /// picture gives; the others (CMYK, and floating point, which is often
+    /// linear) become the sRGB colours they stand for.
+    private static func layerBitmap(of image: NSImage?) -> NSBitmapImageRep? {
+        guard let tiff = image?.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff) else { return nil }
+        let format = bitmap.bitmapFormat, model = bitmap.colorSpace.colorSpaceModel
+        let coloursAreRead = (model == .rgb || model == .gray) && !format.contains(.floatingPointSamples)
+        if coloursAreRead, [8, 16].contains(bitmap.bitsPerSample), !bitmap.isPlanar, !format.contains(.alphaFirst),
+           !bitmap.hasAlpha || format.contains(.alphaNonpremultiplied) { return bitmap }
+
+        let colorSpace = coloursAreRead ? bitmap.colorSpace : NSColorSpace.sRGB
+        let samples = colorSpace.colorSpaceModel == .gray ? 2 : 4
+        guard let picture = bitmap.cgImage, let space = colorSpace.cgColorSpace,
+              let converted = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: bitmap.pixelsWide, pixelsHigh: bitmap.pixelsHigh,
+                                               bitsPerSample: 8, samplesPerPixel: samples, hasAlpha: true, isPlanar: false,
+                                               colorSpaceName: samples == 2 ? .deviceWhite : .deviceRGB, bitmapFormat: .alphaNonpremultiplied,
+                                               bytesPerRow: 0, bitsPerPixel: 8 * samples),
+              var layout = vImage_CGImageFormat(bitsPerComponent: 8, bitsPerPixel: 8 * samples, colorSpace: space,
+                                                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue)) else { return bitmap }
+        var buffer = vImage_Buffer(data: converted.bitmapData, height: vImagePixelCount(converted.pixelsHigh),
+                                   width: vImagePixelCount(converted.pixelsWide), rowBytes: converted.bytesPerRow)
+        guard vImageBuffer_InitWithCGImage(&buffer, &layout, nil, picture, vImage_Flags(kvImageNoAllocate)) == kvImageNoError else { return bitmap }
+        let result = converted.retagging(with: colorSpace) ?? converted
+        result.size = bitmap.size  // its resolution, which the PNG keeps
+        return result
+    }
+
     /// The layer's ARGB pixels, kept in the texture buffer, from its image.
     public func computeLayerPixels() {
-        guard let tiff = _layerImage?.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff) else {
+        guard let bitmap = Self.layerBitmap(of: _layerImage) else {
             // No image: no pixels, as an empty bitmap gave none.
             if let old = mask.buffer { free(old) }
             mask.buffer = nil
@@ -90,12 +121,12 @@ extension ROI {
         mask.buffer = nil
         textureBufferHasChanged()
 
-        var bytesPerRow = Int(Int32(truncatingIfNeeded: bitmap.bytesPerRow))
+        let bytesPerRow = width * 4
         if let samples = bitmap.bitmapData {
-            let pixels = ROILayerPixels.argb(from: samples, height: height, bytesPerRow: bitmap.bytesPerRow, samplesPerPixel: bitmap.samplesPerPixel,
-                                             opacity: _opacity, constantOpacity: _isLayerOpacityConstant)
-            mask.buffer = pixels.bytes
-            bytesPerRow = pixels.bytesPerRow
+            mask.buffer = ROILayerPixels.argb(from: samples, width: width, height: height, bytesPerRow: bitmap.bytesPerRow,
+                                              bitsPerPixel: bitmap.bitsPerPixel, samplesPerPixel: bitmap.samplesPerPixel, bitsPerSample: bitmap.bitsPerSample,
+                                              bigEndian: bitmap.bitmapFormat.contains(.sixteenBitBigEndian),
+                                              opacity: _opacity, constantOpacity: _isLayerOpacityConstant)
         }
 
         if _canColorizeLayer, let layerColor, let bytes = mask.buffer {
@@ -121,7 +152,7 @@ extension ROI {
 
     /// The layer's image as PNG, as it is archived: compressed when large.
     @objc public func generateEncodedLayerImage() {
-        guard let layerImage = _layerImage, let tiff = layerImage.tiffRepresentation, let imageRep = NSBitmapImageRep(data: tiff) else {
+        guard let layerImage = _layerImage, let imageRep = Self.layerBitmap(of: layerImage) else {
             layerImageJPEG = nil
             return
         }

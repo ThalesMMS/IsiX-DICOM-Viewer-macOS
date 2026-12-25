@@ -49,11 +49,15 @@ def swift_block(text, at):
     return ''
 
 
-# The recovery is the last statement of the launch, after -initTilingWindows.
+# The recovery runs once, with the database open (the one chosen at first use
+# included) and before the listener starts: a reception under way is a file of
+# the same temporary folder, and would be taken away from the listener.
 launch = swift_block(source, source.index('    func willFinishLaunching() {'))
-tail = launch[launch.rindex('controller.initTilingWindows()') + len('controller.initTilingWindows()'):]
-if [line.strip() for line in tail.splitlines() if line.strip()] != ['moveInterruptedFilesToIncoming()', '}']:
-    print('FAIL: the recovery is not the last statement after -initTilingWindows')
+opened, recovered, listens = (launch.find(call) for call in (
+    'browser?.completeFirstUseDatabaseSetup()', 'moveInterruptedFilesToIncoming()', 'controller.restartSTORESCP()'))
+if not 0 <= opened < recovered < listens or launch.count('moveInterruptedFilesToIncoming()') != 1 \
+        or launch.count('controller.restartSTORESCP()') != 1:
+    print('FAIL: the recovery does not run once, after the database is open and before the listener starts')
     raise SystemExit(1)
 at = source.index('    private func moveInterruptedFilesToIncoming() {')
 recovery = swift_block(source, at).replace('private func moveInterruptedFilesToIncoming()', 'func moveInterruptedFilesToIncoming()', 1)

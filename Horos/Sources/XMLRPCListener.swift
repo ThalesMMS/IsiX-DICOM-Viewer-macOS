@@ -31,7 +31,9 @@ protocol XMLRPCServerConnection: NSObjectProtocol {
 /// The network side of one XML-RPC connection, for its Objective-C connection.
 @objc(IsiXXMLRPCTransport)
 final class XMLRPCTransport: NSObject, @unchecked Sendable {
-    /// The peer's IP address, which the access rules judge.
+    /// The peer's IP address, which the access rules judge; a link-local one
+    /// with the interface it came through (`fe80::1%en0`), without which
+    /// another computer's `fe80::1` reads as this Mac's own.
     @objc let peerAddress: String
     private let channel: Channel
     private let worker: HTTPServerWorker
@@ -41,8 +43,15 @@ final class XMLRPCTransport: NSObject, @unchecked Sendable {
     fileprivate init(channel: Channel, worker: HTTPServerWorker) {
         self.channel = channel
         self.worker = worker
-        self.peerAddress = channel.remoteAddress?.ipAddress ?? ""
+        self.peerAddress = channel.remoteAddress.flatMap(Self.numericText) ?? ""
         super.init()
+    }
+
+    /// The numeric text of `address`. `ipAddress` is made from the bytes
+    /// alone; the zone is only in the host the address was made with.
+    static func numericText(of address: SocketAddress) -> String? {
+        guard case .v6(let version6) = address, let zone = version6.host.firstIndex(of: "%") else { return address.ipAddress }
+        return address.ipAddress.map { $0 + version6.host[zone...] }
     }
 
     /// Sends `data`; once it has left, the connection hears of it on its thread.
@@ -90,6 +99,8 @@ final class XMLRPCListener: NSObject, @unchecked Sendable {
     }
 
     private var listener: HTTPServerListener?
+    /// Hears of the certificate that takes the place of an expired one.
+    private var renewal: NSObjectProtocol?
     /// The port listened on: the one asked for, or the one given for 0.
     @objc private(set) var port: Int = 0
 
@@ -118,16 +129,27 @@ final class XMLRPCListener: NSObject, @unchecked Sendable {
             return nil
         }
         self.listener = listener
+        guard https else { return }
+        renewal = NotificationCenter.default.addObserver(forName: WebServerIdentity.didRenewNotification, object: nil, queue: nil) { _ in
+            guard let renewed = WebServerIdentity.identityAndChain(createIfMissing: false) else { return }
+            do {
+                try listener.replaceIdentity(HTTPServerTLSIdentity(identity: renewed.identity, chain: renewed.chain))
+            } catch {
+                NSLog("--- XML-RPC server: the new certificate could not be activated: %@", LogText.error(error))
+            }
+        }
     }
 
     /// Stops accepting connections.
     @objc func stop() {
+        if let renewal { NotificationCenter.default.removeObserver(renewal) }
+        renewal = nil
         listener?.stop()
         listener = nil
     }
 
     deinit {
-        listener?.stop()
+        stop()
     }
 }
 

@@ -176,6 +176,14 @@
       &quot;sourcePath&quot;: &quot;COPYRIGHT&quot;,
       &quot;path&quot;: &quot;ThirdPartyLicenses/DCMTK/COPYRIGHT&quot;,
       &quot;sha256&quot;: &quot;6c8ade56fa8742607397cf1652ce18d04a94c97b2d7d68fe69ebd407b1f214a0&quot;
+    },
+    {
+      &quot;id&quot;: &quot;DcmSwift/LICENSE&quot;,
+      &quot;repository&quot;: &quot;https://github.com/OPALE-dev/DcmSwift&quot;,
+      &quot;commit&quot;: &quot;486c13095ab90678634c88994b9f700253b5cfdb&quot;,
+      &quot;sourcePath&quot;: &quot;LICENSE&quot;,
+      &quot;path&quot;: &quot;ThirdPartyLicenses/DcmSwift/LICENSE&quot;,
+      &quot;sha256&quot;: &quot;303e04699090b55f4ec4dc1bc02e8789d9f0b8a0d55a1a7a916fec7265083f59&quot;
     }
   ],
   &quot;embeddedOrigins&quot;: [
@@ -969,6 +977,70 @@
         &quot;Source/MediaStorageAndFileFormat/gdcmSplitGridFilter.cxx&quot;: &quot;d4bdab89e1393553c57934c8ef8be2695bdfd1345340e1321868e5248fe2438c&quot;
       },
       &quot;license&quot;: &quot;BSD-3-Clause&quot;
+    },
+    {
+      &quot;id&quot;: &quot;dcmswift-ports&quot;,
+      &quot;mode&quot;: &quot;port&quot;,
+      &quot;repository&quot;: &quot;https://github.com/OPALE-dev/DcmSwift&quot;,
+      &quot;commit&quot;: &quot;486c13095ab90678634c88994b9f700253b5cfdb&quot;,
+      &quot;sourcePaths&quot;: [
+        &quot;Sources/DcmSwift/Data/DICOMBinaryComparison.swift&quot;,
+        &quot;Sources/DcmSwift/Imaging/Codecs/JPEG/JPEGArithmetic.swift&quot;,
+        &quot;Sources/DcmSwift/Imaging/Codecs/JPEG/JPEGIDCT.swift&quot;,
+        &quot;Sources/DcmSwift/Imaging/Codecs/JPEG2000/JPEG2000ComponentTransform.swift&quot;,
+        &quot;Sources/DcmSwift/Imaging/DICOMColorPalette.swift&quot;,
+        &quot;Sources/DcmSwift/Imaging/DICOMColorPaletteTables.swift&quot;,
+        &quot;Sources/DcmSwift/Imaging/DICOMOverlayPlane.swift&quot;,
+        &quot;Sources/DcmSwift/Network/Transport/DICOMPDUTrace.swift&quot;,
+        &quot;Sources/DcmSwift/Security/DICOMDigitalSignature.swift&quot;,
+        &quot;Sources/DcmSwift/Semantic/DICOMDicomizedImage+ImageIO.swift&quot;,
+        &quot;Sources/DcmSwift/Semantic/DICOMDicomizedImage.swift&quot;,
+        &quot;Sources/DcmSwift/Semantic/DICOMRadiationDoseReport.swift&quot;,
+        &quot;Sources/DcmSwift/Semantic/DICOMReportCDA.swift&quot;,
+        &quot;Sources/DcmSwift/Web/DICOMwebHTTPTrace.swift&quot;,
+        &quot;Sources/DcmSwiftArchiveConformance/DICOMArchiveConformance.swift&quot;
+      ],
+      &quot;destinationPatterns&quot;: [
+        &quot;Sources/DicomCore/DicomDicomizedImage+ImageIO.swift&quot;,
+        &quot;Sources/DicomCore/DicomDicomizedImage.swift&quot;,
+        &quot;Sources/DicomCore/DicomDigitalSignatureMAC.swift&quot;,
+        &quot;Sources/DicomCore/DicomDigitalSignatureVerifier.swift&quot;,
+        &quot;Sources/DicomCore/DicomJPEGFrameHeader.swift&quot;,
+        &quot;Sources/DicomCore/DicomOverlayPlane.swift&quot;,
+        &quot;Sources/DicomCore/DicomPDUTracingTransport.swift&quot;,
+        &quot;Sources/DicomCore/DicomProviderConformance.swift&quot;,
+        &quot;Sources/DicomCore/DicomWellKnownColorPalette+Tables.swift&quot;,
+        &quot;Sources/DicomCore/DicomWellKnownColorPalette.swift&quot;,
+        &quot;Sources/DicomCore/StructuredReporting/DicomRadiationDoseReport.swift&quot;,
+        &quot;Sources/DicomData/DicomBinaryComparison.swift&quot;,
+        &quot;Sources/DicomJPEG/DSP/JLIIntegerIDCT.swift&quot;,
+        &quot;Sources/DicomJPEG/Entropy/JLIArithmeticDecoder.swift&quot;,
+        &quot;Sources/DicomJPEG2000/Codec/J2KPart2ComponentWavelet.swift&quot;,
+        &quot;Sources/DicomWebClient/DicomWebHTTPTraceRecord.swift&quot;,
+        &quot;Sources/HL7v3CDA/Transform/CDAStructuredReportTransformer.swift&quot;
+      ],
+      &quot;materials&quot;: [
+        &quot;DcmSwift/LICENSE&quot;
+      ],
+      &quot;licenseStatus&quot;: &quot;materials-preserved&quot;,
+      &quot;sourceFiles&quot;: {
+        &quot;Sources/DcmSwift/Data/DICOMBinaryComparison.swift&quot;: &quot;c815609899d8dfcbdaa2712eef1a3915056ec350acbdd10e3db7846380c6fa94&quot;,
+        &quot;Sources/DcmSwift/Imaging/Codecs/JPEG/JPEGArithmetic.swift&quot;: &quot;7c73d452079dcb69613b6380a93cbef92f3b874887776fef451b735f4e2e9804&quot;,
+        &quot;Sources/DcmSwift/Imaging/Codecs/JPEG/JPEGIDCT.swift&quot;: &quot;27befdf67bc9c9ca0a13e28e0e8c5dd8b4cf3cd7ca9a0d7ee38603618acb89cf&quot;,
+        &quot;Sources/DcmSwift/Imaging/Codecs/JPEG2000/JPEG2000ComponentTransform.swift&quot;: &quot;6bac203d5ea20a0bf3963a31dbf51e7156bd13e2178fdbdd098f9ef1b5b7ab25&quot;,
+        &quot;Sources/DcmSwift/Imaging/DICOMColorPalette.swift&quot;: &quot;95068d9e3c5053b10312e8e819b09373a9afff0235783c951fd35f9d10f28210&quot;,
+        &quot;Sources/DcmSwift/Imaging/DICOMColorPaletteTables.swift&quot;: &quot;a435876bd7244226f807a38ae5ef4821ee470545cb4b30ae723bcf2152029c45&quot;,
+        &quot;Sources/DcmSwift/Imaging/DICOMOverlayPlane.swift&quot;: &quot;590881318345bf51795378ffc804248c650f9577e58d383a0580b0a885526271&quot;,
+        &quot;Sources/DcmSwift/Network/Transport/DICOMPDUTrace.swift&quot;: &quot;2f48054655252c7ba51ceb144392ee68172dbe815662e3e18dd7d498bfcbb9cb&quot;,
+        &quot;Sources/DcmSwift/Security/DICOMDigitalSignature.swift&quot;: &quot;fcaca63fef84aa93116749f51b0fbeac3a15598c6abab26895055ceb2022662d&quot;,
+        &quot;Sources/DcmSwift/Semantic/DICOMDicomizedImage+ImageIO.swift&quot;: &quot;394bcf029311b8f83bae0c4ede0e1f70bcdeb7526004edcaec738bbb858a9de6&quot;,
+        &quot;Sources/DcmSwift/Semantic/DICOMDicomizedImage.swift&quot;: &quot;ca6707fa897261cdbe9798b66edb11f81122b9e00c07f4cf345fd23a41f879ae&quot;,
+        &quot;Sources/DcmSwift/Semantic/DICOMRadiationDoseReport.swift&quot;: &quot;f213398532606ab7197c137f0cb4ef13b8d85c2581a7803278b2bcd78e2b54f0&quot;,
+        &quot;Sources/DcmSwift/Semantic/DICOMReportCDA.swift&quot;: &quot;c8bd2ad68cb58fa6ffbc8c2256866d64b69c1f7b49cae530b173963d2b9acb17&quot;,
+        &quot;Sources/DcmSwift/Web/DICOMwebHTTPTrace.swift&quot;: &quot;ab1d4c9592606b03c908466d88aa24c90c7f99ad866373a2871da05a350817f2&quot;,
+        &quot;Sources/DcmSwiftArchiveConformance/DICOMArchiveConformance.swift&quot;: &quot;2db72588f2685800451dbf65f23d8e6f33e766348f265d560423c690683e98d8&quot;
+      },
+      &quot;license&quot;: &quot;MIT&quot;
     }
   ],
   &quot;localIncorporations&quot;: [

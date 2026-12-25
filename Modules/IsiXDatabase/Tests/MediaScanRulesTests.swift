@@ -15,14 +15,30 @@ import Testing
 @Suite struct MediaScanRulesTests {
 
     @Test func skipsPicturesMoviesDocumentsHiddenFilesAndApplications() {
-        for path in ["/Volumes/CD/A.JPG", "/Volumes/CD/b.tiff", "/Volumes/CD/c.Mov", "/Volumes/CD/readme.txt",
-                     "/Volumes/CD/setup.exe", "/Volumes/CD/Weasis/viewer.jar", "/Volumes/CD/.hidden/IM1",
-                     "/Volumes/CD/Viewer.app/Contents/x"] {
-            #expect(MediaScanRules.skipsWhenScanning(path), "\(path)")
+        let expected: [(MediaScanRules.SkipRule?, [String])] = [
+            (.fileType, ["A.JPG", "sub/b.tiff", "c.Mov", "readme.txt", "setup.exe"]),
+            (.weasis, ["Weasis/viewer.jar", "sub/WEASIS/IM1"]),
+            (.hidden, [".hidden/IM1", "sub/.IM1"]),
+            (.application, ["Viewer.app/Contents/x", "Viewer.APP/Contents/x", "sub/tools/Viewer.app/Contents/MacOS/x"]),
+            (nil, ["IMAGES/IM000001", "DICOM/1.dcm", "a.jpg2", "weasis", "Weasis.old/IM1"]),
+        ]
+        for (rule, paths) in expected {
+            for path in paths { #expect(MediaScanRules.skipRule(forFileAt: path) == rule, "\(path)") }
         }
-        for path in ["/Volumes/CD/IMAGES/IM000001", "/Volumes/CD/DICOM/1.dcm", "/Volumes/CD/a.jpg2"] {
-            #expect(!MediaScanRules.skipsWhenScanning(path), "\(path)")
-        }
+    }
+
+    /// Names that have ".app" inside, as a patient's may.
+    @Test(arguments: ["Dr.Appleton/CT/IM0001", "exames.app.2026/IM1", "My.Application Data/IM1", "DR.APPEL/IM1",
+                      "Silva.Ana.Appendice/IM1", "CT.APPENDIX.20240102/IM1"])
+    func readsAFolderWithTheExtensionOfAnApplicationInsideItsName(_ path: String) {
+        #expect(MediaScanRules.skipRule(forFileAt: path) == nil)
+        #expect(MediaScanRules.skipRule(forFileAt: "Viewer.app/" + path) == .application)
+    }
+
+    @Test func countsTheFilesNotOpenedByRule() {
+        var skipped = MediaScanRules.SkippedFiles()
+        for rule in [.application, .hidden, .application, .fileType] as [MediaScanRules.SkipRule] { skipped.add(rule) }
+        #expect(skipped.summary == "not opened: 2 in applications, 1 hidden, 0 of Weasis, 1 of other file types")
     }
 
     @Test func readsTheMediumAsThePreferencesSay() {
@@ -37,6 +53,13 @@ import Testing
         #expect(reads(uses: true, named: 5, empty: false, beyond: true))
     }
 
+    @Test func aMediumThatMayNotBeReadIsNotOneWithoutImages() {
+        #expect(MediaScanRules.content(isKept: true, images: 0) == .notPermitted)
+        #expect(MediaScanRules.content(isKept: false, images: 0) == .withoutImages)
+        #expect(MediaScanRules.content(isKept: false, images: 3) == .withImages)
+        #expect(MediaScanRules.content(isKept: true, images: 3) == .withImages)
+    }
+
     @Test func asksWhatToDoWhenTheModeSaysSoOrCommandIsDown() {
         #expect(MediaScanRules.asksWhatToDo(mountMode: MediaScanRules.askMode, commandDown: false))
         #expect(MediaScanRules.asksWhatToDo(mountMode: MediaScanRules.copyMode, commandDown: true))
@@ -45,10 +68,11 @@ import Testing
     }
 
     @Test func ejectsOnlyAVolumeWhoseCopyFinished() {
-        #expect(MediaScanRules.ejectsAfterCopy(isVolume: true, ejectPreference: true, copyStopped: false))
-        #expect(!MediaScanRules.ejectsAfterCopy(isVolume: true, ejectPreference: true, copyStopped: true))
-        #expect(!MediaScanRules.ejectsAfterCopy(isVolume: false, ejectPreference: true, copyStopped: false))
-        #expect(!MediaScanRules.ejectsAfterCopy(isVolume: true, ejectPreference: false, copyStopped: false))
+        #expect(MediaScanRules.ejectsAfterCopy(isVolume: true, ejectPreference: true, copyStopped: false, lostFiles: 0))
+        #expect(!MediaScanRules.ejectsAfterCopy(isVolume: true, ejectPreference: true, copyStopped: false, lostFiles: 1))
+        #expect(!MediaScanRules.ejectsAfterCopy(isVolume: true, ejectPreference: true, copyStopped: true, lostFiles: 0))
+        #expect(!MediaScanRules.ejectsAfterCopy(isVolume: false, ejectPreference: true, copyStopped: false, lostFiles: 0))
+        #expect(!MediaScanRules.ejectsAfterCopy(isVolume: true, ejectPreference: false, copyStopped: false, lostFiles: 0))
         #expect(MediaScanRules.ejectsAfterImport(asked: true, copied: true, failedCopies: 0, ejectPreference: true))
         #expect(!MediaScanRules.ejectsAfterImport(asked: true, copied: true, failedCopies: 1, ejectPreference: true))
         #expect(!MediaScanRules.ejectsAfterImport(asked: false, copied: true, failedCopies: 0, ejectPreference: true))
@@ -77,16 +101,60 @@ import Testing
     }
 
     @Test func findsAListedFileIgnoringCaseAndExtension() {
-        let listed = ["/V/IMAGES/IM0001.DCM", "/V/IMAGES/IM0002"]
+        let listed = MediaScanRules.ListedFiles(["/V/IMAGES/IM0001.DCM", "/V/IMAGES/IM0002"])
         #expect(MediaScanRules.listedPath(matching: "/V/images/im0001", in: listed) == "/V/IMAGES/IM0001.DCM")
         #expect(MediaScanRules.listedPath(matching: "/V/IMAGES/IM0002.dcm", in: listed) == "/V/IMAGES/IM0002")
         #expect(MediaScanRules.listedPath(matching: "/V/IMAGES/IM0003", in: listed) == nil)
+    }
+
+    @Test func takesTheFirstListedOfTwoEquivalentFiles() {
+        let paths = ["/V/images/im1.ima", "/V/IMAGES/IM1.DCM", "/V/IMAGES/IM1"]
+        for listed in [paths, paths.reversed()] {
+            #expect(MediaScanRules.listedPath(matching: "/V/IMAGES/IM1.X", in: MediaScanRules.ListedFiles(listed)) == listed[0])
+        }
+    }
+
+    /// Going through the list for each of these compares four hundred million
+    /// pairs of paths, which takes minutes.
+    @Test(.timeLimit(.minutes(1))) func findsTheFilesOfALargeMediumWithoutGoingThroughTheListForEach() {
+        let names = (0..<20_000).map { "/V/IMAGES/IM\($0)" }
+        let listed = MediaScanRules.ListedFiles(names.map { $0 + ".DCM" })
+        #expect(names.allSatisfy { MediaScanRules.listedPath(matching: $0.lowercased(), in: listed) == $0 + ".DCM" })
+    }
+
+    @Test func tellsTheNamedFilesThatAreNotOnTheMedium() {
+        func missing(_ named: [String], _ listed: [String]) -> [String] {
+            MediaScanRules.missingFiles(named: named.map { "/V/IMAGES/" + $0 }, listed: listed.map { "/V/" + $0 }).map { ($0 as NSString).lastPathComponent }
+        }
+        // A copy cut short, its index whole; a file named by two records is one.
+        #expect(missing(["IM1", "IM2", "IM3", "IM3"], ["DICOMDIR", "IMAGES/IM1", "OTHER/IM2"]) == ["IM2", "IM3"])
+        #expect(missing(["IM1", "IM2"], ["DICOMDIR", "IMAGES/IM1", "IMAGES/IM2"]) == [])
+        // The same files, written another way.
+        #expect(missing(["IM1", "IM2.DCM", "IM3.DCM", "IM4.", "IM5.001"], ["images/im1.dcm", "images/im2", "images/im3.ima", "images/im4", "images/im5"]) == [])
+        // Names made of a UID differ in what follows the last dot.
+        #expect(missing(["1.2.3.4", "1.2.3.5", "1.2.3.6"], ["IMAGES/1.2.3.4", "IMAGES/1.2.3.6.dcm"]) == ["1.2.3.5"])
     }
 
     @Test func anEntryWithoutSeriesIsAlone() {
         #expect(MediaScanRules.isOnlyEntryOfItsSeries(at: 0, seriesIDs: ["a", "b", nil]))
         #expect(!MediaScanRules.isOnlyEntryOfItsSeries(at: 0, seriesIDs: ["a", "b", "a"]))
         #expect(MediaScanRules.isOnlyEntryOfItsSeries(at: 2, seriesIDs: [nil, nil, nil]))
+    }
+
+    /// The entries' keys come from their records: files of one series share the
+    /// key when the records do not tell their frames.
+    @Test func readsTheClipsWhoseRecordsDoNotTellTheirFrames() {
+        func reads(_ frames: [Int]) -> [Bool] {
+            let keys = frames.enumerated().map { index, frames in
+                MediaScanRules.seriesID(seriesNumber: "1", seriesInstanceUID: "1.2.3", sopInstanceUID: "1.2.3.\(index)", numberOfFrames: frames)
+            }
+            return frames.indices.map { MediaScanRules.readsFile(ofMultiframeEntryAt: $0, numberOfFrames: frames[$0], seriesIDs: keys) }
+        }
+        #expect(reads([0, 0]) == [true, true])
+        #expect(reads([0]) == [true])
+        #expect(reads([1, 1]) == [false, false])
+        // Read before too: a file with frames has a key of its own.
+        #expect(reads([30, 45]) == [true, true])
     }
 
     @Test func buildsTheFileOfARecord() {
@@ -155,6 +223,6 @@ import Testing
         #expect(!fileSet.contains(link.path))
         #expect(!fileSet.contains(external.path))
         #expect(fileSet.contains(local.path))
-        #expect(MediaScanRules.listedPath(matching: link.path, in: [link.path, local.path], fileSet: fileSet) == local.path)
+        #expect(MediaScanRules.listedPath(matching: link.path, in: MediaScanRules.ListedFiles([link.path, local.path]), fileSet: fileSet) == local.path)
     }
 }

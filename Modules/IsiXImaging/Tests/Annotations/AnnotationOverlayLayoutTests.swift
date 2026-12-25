@@ -57,6 +57,7 @@ private struct View: AnnotationValueSource {
     var pwidth = 512, pheight = 400
     var named = false, previewDatabase = false
     var mouseX: Float = 120.7, mouseY: Float = -3.2
+    var decimals: Int?, unit = ""
     var rgb = false, value: Float = 41.256, r = 10, g = 200, b = 33
     var suvConverted = false, displaySUV = false, hasSUV = false, suv: Float = 3.456
     var fused: FusedState?
@@ -72,8 +73,8 @@ private struct View: AnnotationValueSource {
     var patient: String? = "DOE^JANE"
 
     struct FusedState {
-        var x: Float = 11.4, y: Float = 12.6, rgb = false, value: Float = 5.5, r = 1, g = 2, b = 3
-        var suvConverted = false, displaySUV = false, hasSUV = false, suv: Float = 1.25
+        var x: Float = 11.4, y: Float = 12.6, rgb = false, value: Float = 5.5, r = 1, g = 2, b = 3, decimals: Int?
+        var suvConverted = false, displaySUV = false, hasSUV = false, suv: Float = 1.25, unit = ""
     }
 
     func shows(_ token: String) -> Bool { IsiXImagingTests_shows(token, self) }
@@ -82,10 +83,10 @@ private struct View: AnnotationValueSource {
     func pixelProbe() -> AnnotationPixelProbe? {
         guard !named || previewDatabase else { return nil }
         let image = AnnotationPixelProbe.Reading(x: mouseX, y: mouseY, value: rgb ? .colour(red: r, green: g, blue: b) : .grey(value),
-                                                 suvConverted: suvConverted, suv: displaySUV && hasSUV && !suvConverted ? suv : nil)
+                                                 suvConverted: suvConverted, suv: displaySUV && hasSUV && !suvConverted ? suv : nil, decimals: decimals, unit: unit)
         let fusedReading = fused.map {
             AnnotationPixelProbe.Reading(x: $0.x, y: $0.y, value: $0.rgb ? .colour(red: $0.r, green: $0.g, blue: $0.b) : .grey($0.value),
-                                         suvConverted: $0.suvConverted, suv: $0.displaySUV && $0.hasSUV && !$0.suvConverted ? $0.suv : nil)
+                                         suvConverted: $0.suvConverted, suv: $0.displaySUV && $0.hasSUV && !$0.suvConverted ? $0.suv : nil, decimals: $0.decimals, unit: $0.unit)
         }
         return AnnotationPixelProbe(image: image, fused: fusedReading)
     }
@@ -514,6 +515,43 @@ struct AnnotationOverlayLayoutTests {
         #expect(line(stack: 4, hasLocation: true, raw: (2.5, -33.25), slab: (7.5, -30)) == "Thickness: 7.50 mm Location: -30.00 mm")
     }
 
+    /// An image of small values asks for more decimals, whatever the order of the translation's values.
+    @Test func theValueUnderTheMouseHasTheDecimalsOfItsImage() {
+        func lines(_ value: Float, decimals: Int?, _ phrases: AnnotationPhrases) -> [String] {
+            var view = View()
+            (view.value, view.decimals) = (value, decimals)
+            view.fused = View.FusedState(value: value, decimals: decimals)
+            let layout = AnnotationOverlayLayout(originX: 0, originY: 0, width: 1024, height: 768, scale: 2, characterWidth: 9, lineHeight: 16)
+            return layout.commands(for: "TopLeft", lines: [["Mouse Position (px)"]], fullText: true, patientNamePrefix: "",
+                                   phrases: phrases, values: view).commands.compactMap { if case let .text(text, _, _, _) = $0 { text } else { nil } }
+        }
+        var german = AnnotationPhrases.english
+        german.mouseGrey = "X: %1$d px Y: %2$d px Wert: %3$.2f %4$@"
+        german.fusedGrey = "Fusionsbild: X: %1$d px Y: %2$d px Wert: %3$.2f %4$@"
+        for (phrases, word) in [(AnnotationPhrases.english, "Value"), (german, "Wert")] {
+            for (value, text) in [(Float(0.00062), "0.000620"), (0.00149, "0.001490")] {
+                let written = lines(value, decimals: 6, phrases)
+                #expect(written.count == 2 && written.allSatisfy { $0.trimmingCharacters(in: .whitespaces).hasSuffix("\(word): \(text)") }, "\(written)")
+            }
+            let usual = lines(0.02, decimals: nil, phrases)
+            #expect(usual.count == 2 && usual.allSatisfy { $0.trimmingCharacters(in: .whitespaces).hasSuffix("\(word): 0.02") }, "\(usual)")
+        }
+    }
+
+    @Test func theValueUnderTheMouseHasTheUnitOfItsOwnImage() {
+        func lines(_ image: (suv: Bool, unit: String), _ fused: (suv: Bool, unit: String)) -> [String] {
+            var view = View()
+            (view.value, view.suvConverted, view.unit) = (1.42, image.suv, image.unit)
+            view.fused = View.FusedState(value: 1.42, suvConverted: fused.suv, unit: fused.unit)
+            let layout = AnnotationOverlayLayout(originX: 0, originY: 0, width: 1024, height: 768, scale: 2, characterWidth: 9, lineHeight: 16)
+            return layout.commands(for: "TopLeft", lines: [["Mouse Position (px)"]], fullText: true, patientNamePrefix: "",
+                                   phrases: .english, values: view).commands.compactMap { if case let .text(text, _, _, _) = $0 { text.components(separatedBy: "Value: ").last } else { nil } }
+        }
+        #expect(lines((true, ""), (false, "")) == ["1.42 SUV", "1.42"])
+        #expect(lines((false, ""), (true, "")) == ["1.42", "1.42 SUV"])
+        #expect(lines((false, "ml/100 ml/min"), (false, "")) == ["1.42 ml/100 ml/min", "1.42"])
+    }
+
     @Test func theSlabOfAReconstructionIsWrittenAsItsSliderWritesIt() {
         var view = View()
         view.reconstructionSlab = true
@@ -559,6 +597,35 @@ struct AnnotationOverlayLayoutTests {
             view.hidden = hidden
             compare(view, "custom without \(hidden)")
         }
+    }
+
+    /// The square of a plane's colour is 25 pixels wide on any display: beside it stand the first two lines on
+    /// a common display, and the first on a Retina one, whose lines are twice as tall.
+    @Test(arguments: [(Float(1), 2), (2, 1)])
+    func theRightLinesBesideTheMarkOfTheCornerEndBeforeIt(scale: Float, beside: Int) {
+        let mark = CGRect(x: 600 - 25, y: 0, width: 25, height: 25), lineHeight = Double(17 * scale)
+        func rasters(_ position: String, _ mark: CGRect, originX: Double = 0, originY: Double = 0) -> [(x: Int, y: Int)] {
+            let layout = AnnotationOverlayLayout(originX: originX, originY: originY, width: 600 - originX, height: 400 - originY, scale: scale,
+                                                 characterWidth: Double(8 * scale), lineHeight: lineHeight, topRightMark: mark)
+            let lines = [["Institution"], ["Plugin"], ["Study"], ["Series"]]
+            return layout.commands(for: position, lines: lines, fullText: true, patientNamePrefix: prefix, phrases: .english, values: View()).commands.compactMap {
+                switch $0 {
+                case let .text(_, x, y, _), let .plugin(x, y, _): (x, y)
+                case .orientation: nil
+                }
+            }
+        }
+        let marked = rasters("TopRight", mark), plain = rasters("TopRight", .null)
+        #expect(marked.count == 4 && marked.map(\.y) == plain.map(\.y))
+        for (index, line) in marked.enumerated() {
+            #expect(line.x == (index < beside ? 600 - 25 - Int(2 * scale) : 600 - Int(2 * scale)))
+            #expect(!CGRect(x: Double(line.x) - 80, y: Double(line.y) - lineHeight, width: 80, height: lineHeight).intersects(mark))
+        }
+        // The other positions, and a capture cropped clear of the mark, stay where they were.
+        for position in ["TopLeft", "TopMiddle", "MiddleLeft", "MiddleRight", "LowerLeft", "LowerMiddle", "LowerRight"] {
+            #expect(rasters(position, mark).elementsEqual(rasters(position, .null), by: { $0 == $1 }))
+        }
+        #expect(rasters("TopRight", mark, originY: 40).elementsEqual(rasters("TopRight", .null, originY: 40), by: { $0 == $1 }))
     }
 
     @Test func theLinesReadTheValuesOfTheImage() {
@@ -650,6 +717,34 @@ struct AnnotationOverlayLayoutTests {
                 }
             }
         }
+    }
+
+    /// The terms of a quadruped's region, whole: two of them may begin with the same letter.
+    @Test func theImagePositionOfAQuadrupedHasTheTermsOfItsRegion() {
+        func line(_ anatomy: AnatomicalOrientation, _ step: (x: Double, y: Double, z: Double), current: Int = 0, flipped: Bool = false) -> String {
+            var phrases = AnnotationPhrases.english, view = View()
+            phrases.letters = anatomy.letters()
+            (view.step, view.current, view.flipped) = (step, current, flipped)
+            let layout = AnnotationOverlayLayout(originX: 0, originY: 0, width: 800, height: 600, scale: 1, characterWidth: 8, lineHeight: 14)
+            let commands = layout.commands(for: "TopLeft", lines: [["Image Position"]], fullText: true, patientNamePrefix: "PatientName:",
+                                           phrases: phrases, values: view).commands
+            guard case let .text(text, _, _, _)? = commands.first else { return "" }
+            return text
+        }
+        // A trunk, from its tail to its head; then from its belly to its back.
+        #expect(line(.trunk, (0, 0, 2.5)) == "Im: 1/10  CD (CD -> CR)")
+        #expect(line(.trunk, (0, 0, 2.5), current: 5) == "Im: 6/10  (CD -> CR)")
+        #expect(line(.trunk, (0, 0, 2.5), current: 9) == "Im: 10/10  CR (CD -> CR)")
+        #expect(line(.trunk, (0, 0, 2.5), current: 9, flipped: true) == "Im: 1/10  CR (CR -> CD)")
+        #expect(line(.trunk, (0, 2.5, 0)) == "Im: 1/10  V (V -> D)")
+        #expect(line(.distalForelimb, (0, 2.5, 0)) == "Im: 1/10  PA (PA -> D)")
+        // An oblique stack: only the term it goes along the most.
+        #expect(line(.trunk, (0.5, 1, -2)) == "Im: 1/10  CR (CR -> CD)")
+        // A region that is not known, or a side it has no term for, says no way.
+        for (anatomy, step) in [(AnatomicalOrientation.unknown, (x: 0.0, y: 0.0, z: 2.5)), (.distalLimb, (x: 0.0, y: 2.5, z: 0.5))] {
+            #expect(line(anatomy, step) == "Im: 1/10")
+        }
+        #expect(line(.biped, (0.5, 1, -2)) == "Im: 1/10  S (S -> I)")
     }
 
     @Test func theRastersFollowTheFrameTheScaleAndTheBox() {

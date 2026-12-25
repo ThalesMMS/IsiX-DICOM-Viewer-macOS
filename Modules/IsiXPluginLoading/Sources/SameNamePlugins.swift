@@ -45,14 +45,23 @@ public struct PluginBundleVersion: Equatable, Sendable {
     }
 
     /// The version the bundle at `url` declares in its Info.plist, read as a
-    /// file: the bundle is not opened, and nothing of it is cached. The build
-    /// version first, as the plugins list shows it.
+    /// file: the bundle is not opened, and nothing of it is cached.
+    ///
+    /// The format says which key is the version. A version 1 plugin is known
+    /// by CFBundleShortVersionString, as its manifest and the store's switches
+    /// name it: its CFBundleVersion is a build number, 1 in most of them. A
+    /// plugin of the former API is known by CFBundleVersion, as its loader and
+    /// its catalog took it. Each has the other key as a fallback. The plugins
+    /// list, the confirmation of an installation, the choice between bundles
+    /// of one name and the import all read the version here.
     public static func declared(byBundleAt url: URL) -> String? {
+        let keys = PluginAdmission.kind(of: url.path) == .version1
+            ? ["CFBundleShortVersionString", "CFBundleVersion"] : ["CFBundleVersion", "CFBundleShortVersionString"]
         let candidates = [url.appendingPathComponent("Contents/Info.plist"), url.appendingPathComponent("Info.plist")]
         for file in candidates {
             guard let data = try? Data(contentsOf: file),
                   let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { continue }
-            for key in ["CFBundleVersion", "CFBundleShortVersionString"] {
+            for key in keys {
                 if let text = info[key] as? String, !text.isEmpty { return text }
             }
             return nil
@@ -75,13 +84,15 @@ public struct PluginBundleVersion: Equatable, Sendable {
 /// build of a plugin left beside its universal successor, a newer system, a
 /// missing executable, a signature that no longer validates) would be refused
 /// after the one that loads had been set aside, and the plugin would load from
-/// neither. Then the higher declared version stands for the plugin.
-/// Between versions that are equal, or that cannot be compared, the choice is a
-/// stated one, never the order a folder happens to list its entries in nor the
-/// alphabet of the extensions: first the folder with the lower rank, which the
-/// caller gives (the user's before the computer's, for one), then the format, a
-/// plugin of the current API before one made for Horos and that before one for
-/// OsiriX.
+/// neither. Then one of the current API, the port of the plugin, comes before
+/// one made for Horos or OsiriX whatever they declare: a port has a numbering of
+/// its own, usually started again from 1. Between two bundles of one API the
+/// higher declared version stands for the plugin. Between versions that are
+/// equal, or that cannot be compared, the choice is a stated one, never the
+/// order a folder happens to list its entries in nor the alphabet of the
+/// extensions: first the folder with the lower rank, which the caller gives (the
+/// user's before the computer's, for one), then the format, a plugin made for
+/// Horos before one for OsiriX.
 public enum SameNamePlugins {
     /// A bundle with the name of others.
     public struct Candidate: Equatable, Sendable {
@@ -104,6 +115,17 @@ public enum SameNamePlugins {
     public static func nameKey(_ path: String) -> String {
         ((path as NSString).lastPathComponent as NSString).deletingPathExtension
             .precomposedStringWithCanonicalMapping.lowercased()
+    }
+
+    /// The entries of the plugins folders with the name of the bundle at
+    /// `path`, of any format.
+    public static func installed(namedAs path: String, in folders: [String]) -> [String] {
+        let key = nameKey(path)
+        return folders.flatMap { folder in
+            ((try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [])
+                .filter { PluginAdmission.isManaged($0) && nameKey($0) == key }.sorted()
+                .map { (folder as NSString).appendingPathComponent($0) }
+        }
     }
 
     /// The order of the formats between bundles of equal version in one folder.
@@ -132,6 +154,8 @@ public enum SameNamePlugins {
                                    canLoad: (String) -> Bool = SameNamePlugins.canLoad(bundleAt:)) -> Bool {
         let firstLoads = canLoad(first.path), secondLoads = canLoad(second.path)
         if firstLoads != secondLoads { return firstLoads }
+        let firstIsCurrent = PluginAdmission.kind(of: first.path) == .version1
+        if firstIsCurrent != (PluginAdmission.kind(of: second.path) == .version1) { return firstIsCurrent }
         if let order = PluginBundleVersion.compare(first.version, second.version), order != .orderedSame {
             return order == .orderedDescending
         }

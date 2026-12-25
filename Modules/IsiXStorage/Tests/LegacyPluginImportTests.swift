@@ -57,6 +57,7 @@ import Testing
                 (try? String(contentsOf: url.appendingPathComponent("Contents/Info.plist"), encoding: .utf8))?
                     .split(separator: "\n").first { $0.hasPrefix("version=") }.map { String($0.dropFirst("version=".count)) }
             },
+            sameFormat: { ($0.pathExtension.lowercased() == "isixplugin") == ($1.pathExtension.lowercased() == "isixplugin") },
             compare: compare,
             isPreferred: { first, second in
                 let firstLoads = inspecting(first.target ?? first.url), secondLoads = inspecting(second.target ?? second.url)
@@ -237,6 +238,7 @@ import Testing
             case .leadsNowhere: reason = "leads nowhere"
             case .sameName(let preferred): reason = "same name as \(preferred.name) \(preferred.version ?? "-")"
             case .installedKept(let installed): reason = "IsiX keeps \(installed.name) \(installed.version ?? "-")"
+            case .otherFormat(let installed): reason = "IsiX has \(installed.name) \(installed.version ?? "-"), of another format"
             case .copyFailed(let why): reason = "failed: \(why)"
             }
             return "skip \(skipped.name) \(skipped.version ?? "-"): \(reason)"
@@ -603,6 +605,37 @@ import Testing
 
     private func answerTheSingleOffer(_ folders: Folders) throws {
         try write("[]", to: folders.isix.appendingPathComponent(".ImportLegacyPlugins.json"))
+    }
+
+    /// A plugin made for Horos or OsiriX and its port to the current API have
+    /// one name and versions that do not compare: the port's is a build number,
+    /// usually 1. The former plugin came in under the port's name, whose loader
+    /// refuses it, and neither loaded. Between the two former formats the
+    /// higher version still comes in.
+    @Test func aPluginOfAnotherFormatNeverTakesThePlaceOfTheOneOfIsiX() throws {
+        for build in ["code", "foreign"] {
+            for failed in [false, true] {
+                let folders = Folders()
+                let isix = folders.isix.appendingPathComponent("Plugins"), horos = folders.user.appendingPathComponent("Horos/Plugins")
+                try makePlugin(isix.appendingPathComponent("Port.isixplugin"), version: "1", build: build)
+                try makePlugin(isix.appendingPathComponent("Former.horosplugin"), version: "1")
+                try makePlugin(horos.appendingPathComponent("port.horosplugin"), version: "300")
+                try makePlugin(horos.appendingPathComponent("Former.osirixplugin"), version: "2")
+                let rules = Self.rules(inspecting: Self.loads, canLoad: Self.loads,
+                                       failedToLoad: { failed && $0.name == "Port.isixplugin" })
+                #expect(describe(folders.importer.survey(rules: rules)) == [
+                    "add Former.osirixplugin 2 replacing Former.horosplugin 1",
+                    "skip port.horosplugin 300: IsiX has Port.isixplugin 1, of another format"
+                ], "\(build), failed \(failed)")
+                try answerTheSingleOffer(folders)
+                #expect(try offer(folders, rules: rules) == ["add Former.osirixplugin 2 replacing Former.horosplugin 1"], "\(build), failed \(failed)")
+            }
+        }
+        // The other way round too.
+        let folders = Folders()
+        try makePlugin(folders.isix.appendingPathComponent("Plugins/Port.horosplugin"), version: "1")
+        try makePlugin(folders.user.appendingPathComponent("Horos/Plugins/Port.isixplugin"), version: "2")
+        #expect(describe(folders.importer.survey(rules: rules)) == ["skip Port.isixplugin 2: IsiX has Port.horosplugin 1, of another format"])
     }
 
     /// The single offer records what it showed, copied or not, so that the

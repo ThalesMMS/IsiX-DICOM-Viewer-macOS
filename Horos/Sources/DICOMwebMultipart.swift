@@ -12,6 +12,7 @@
 
 import Foundation
 import DicomWebClient
+import IsiXDICOMNetwork
 
 extension Dictionary where Key == String, Value == String {
     /// HTTP field names are case insensitive; host response policy uses this
@@ -99,10 +100,8 @@ final class DICOMwebStagingSink: DicomWebRetrieveSink, @unchecked Sendable {
                     throw Failure.unexpectedTransferSyntax
                 }
                 let file = directory.appendingPathComponent("\(files.count + handedOver).dcm")
-                guard FileManager.default.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600])
-                else { throw Failure.incomplete }
+                output = try DiskSpaceShortage.createFile(at: file)
                 files.append(file)
-                output = try FileHandle(forWritingTo: file)
             case .payload(let data):
                 guard let output = output else { throw Failure.incomplete }
                 try output.write(contentsOf: data)

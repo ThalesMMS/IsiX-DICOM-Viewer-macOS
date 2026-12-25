@@ -245,7 +245,7 @@ assert is_swift('SendController'), 'SendController is expected in Swift'
 # The Send sheet asks the policy for the route of its request; the send queue
 # (IsiXDICOMNetwork) tries the direct transfer first on that route and sends by
 # C-STORE when it failed; the activity transport runs the direct transfer.
-request = objc_body(send, 'private func sendRequest(to node: [AnyHashable: Any]?, objects: [Any]) -> DICOMSendRequest?')
+request = objc_body(send, 'private func sendRequest(to node: [AnyHashable: Any]?, batches: [DICOMSendRequest.Batch]) -> DICOMSendRequest')
 assert 'DirectTransferPolicy.route(' in request and '.directTransferFirst' in request, (
     'the send request must ask the Swift policy before C-STORE')
 queue = (root / 'Modules/IsiXDICOMNetwork/Sources/DICOMSendQueue.swift').read_text(encoding='utf-8')
@@ -258,14 +258,14 @@ assert 'Using DICOM transfer' in transport and 'falling back to DICOM C-STORE' i
 assert 'DirectTransferService.shared' in transport, (
     'an authorized direct peer must use the Horos-Horos sender')
 
-assert 'NSClassFromString("HorosDirectTransfer' in bonjour, (
-    'BonjourPublisher must not hard-fail isolated sharing tests if Swift is absent')
-assert 'HorosDirectTransferVersion' in bonjour, 'sharing TXT advertises the protocol version'
-assert 'HorosDirectTransferToken' not in bonjour.split('setObject')[0] or 'HorosDirectTransferToken' not in bonjour, (
-    'sharing TXT must not publish the token')
-# Token string may appear in comments; the TXT dictionary builder must not set it.
-update = objc_body(bonjour, 'func updateBonjour()')
-assert 'HorosDirectTransferToken' not in update, 'updateBonjour must not put the token in TXT'
+# Sharing the database neither starts the listener nor announces it: no peer can be given its token, and
+# nothing imports what it takes. test-sharing-advertisement.py runs the announcement and sees the same.
+announcement = (root / 'Modules/IsiXDICOMNetwork/Sources/SharedDatabaseBonjour.swift').read_text(encoding='utf-8')
+assert 'txtRecord' in bonjour and 'DirectTransfer' not in bonjour, 'sharing must not touch the direct transfer'
+assert 'txtRecord' in announcement and 'DirectTransfer' not in announcement, 'the TXT record must not offer the direct transfer'
+starts = [path.name for path in (root / 'Horos/Sources').rglob('*.swift')
+          if path.name != 'HorosDirectTransfer.swift' and 'startIfSharingActive' in path.read_text(encoding='utf-8')]
+assert not starts, f'the listener of the direct transfer is started by {starts}'
 
 assert 'HorosDirectTransferVersion' in delegate, 'Bonjour DICOM list must read the advertised version'
 assert 'HorosDirectTransferPort' in delegate, 'Bonjour DICOM list must read the advertised port'
@@ -278,4 +278,4 @@ assert 'QIDO' not in swift or 'does not replace' in swift.lower() or 'DICOMweb' 
     'the Swift helper must leave the local DICOMweb client alone')
 assert 'retrieveMode' in swift and '3' in swift, 'DICOMweb retrieve mode 3 stays on DIMSE/HTTP'
 
-print('PASS: SendController, Bonjour TXT and DCMNetServiceDelegate stay wired without publishing the token')
+print('PASS: SendController and DCMNetServiceDelegate stay wired; sharing neither starts nor announces the listener')

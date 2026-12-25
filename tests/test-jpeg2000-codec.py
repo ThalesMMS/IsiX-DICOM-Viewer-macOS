@@ -11,6 +11,8 @@ archives of a current build, then, through DcmDataset::chooseRepresentation:
   threads, to the same samples (16-bit grey of 1100 x 1000, RGB of 1024 x
   1024);
 - encodes .91 with a lossy quality and records the compression attributes;
+- gives back the indices of a PALETTE COLOR image as they were, not said to be
+  lossy, and refuses to encode them with a lossy quality;
 - decodes a codestream in a JP2 wrapper, which the DCM Framework wrote;
 - leaves the dataset as it was when a codestream is invalid;
 - decodes High-Throughput JPEG 2000 (.201, .202 multiframe, .203 lossy, and
@@ -36,15 +38,18 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dcmtk_build import BUILD, ROOT, dcmtk_flags
+import dcmtk_build
+from dcmtk_build import ROOT, dcmtk_flags
 
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--arch', choices=['arm64', 'x86_64'])
 parser.add_argument('--python', type=Path, help='interpreter with pydicom and pylibjpeg-openjpeg')
 parser.add_argument('--openjpeg-install', type=Path, help='isolated OpenJPEG archive and headers for focused source validation')
 parser.add_argument('--openjpeg-config', type=Path, help='generated OpenJPEG configuration headers for an isolated source build')
 args = parser.parse_args()
 
-openjpeg = args.openjpeg_install or BUILD / 'OpenJPEG.build/Install'
+target = dcmtk_build.codec_slice(args.arch)
+openjpeg = args.openjpeg_install or dcmtk_build.BUILD / 'OpenJPEG.build/Install'
 if not (openjpeg / 'lib/libopenjp2.a').is_file():
     print('skipped: needs OpenJPEG from a current build of script/build_and_run.sh --verify')
     raise SystemExit(2)
@@ -207,6 +212,41 @@ static void lossy(const std::string& directory)
     std::printf("ok lossy ratio %s\n", ratio.c_str());
 }
 
+// Every pixel is the number of a colour of the table: none may change.
+static void palette()
+{
+    std::string name = "palette";
+    const Case c = {8, false, 1, 0, 2};
+    const int rows = 576, columns = 768;
+    std::vector<long> stored, interleaved;
+    pixels(c, rows, columns, stored, interleaved);
+    for (int quality : {1, 2, 3}) {
+        DcmDataset d;
+        describe(&d, c, rows, columns);
+        d.putAndInsertString(DCM_PhotometricInterpretation, "PALETTE COLOR");
+        putPixels(&d, c, stored);
+        HorosJPEG2000RepresentationParameter lossy(quality);
+        CHECK(d.chooseRepresentation(EXS_JPEG2000, &lossy).bad(), "a lossy quality is refused");
+        CHECK(!d.canWriteXfer(EXS_JPEG2000) && samePixels(&d, c, stored), "and the indices stay");
+        CHECK(!d.tagExists(DCM_LossyImageCompression), "not said to be lossy");
+    }
+    for (E_TransferSyntax syntax : {EXS_JPEG2000LosslessOnly, EXS_JPEG2000}) {
+        DcmDataset d;
+        describe(&d, c, rows, columns);
+        d.putAndInsertString(DCM_PhotometricInterpretation, "PALETTE COLOR");
+        putPixels(&d, c, stored);
+        HorosJPEG2000RepresentationParameter lossless(0);
+        CHECK(d.chooseRepresentation(syntax, &lossless).good(), "encode without loss");
+        CHECK(!d.tagExists(DCM_LossyImageCompression), "not said to be lossy");
+        d.removeAllButCurrentRepresentations();
+        CHECK(d.chooseRepresentation(EXS_LittleEndianExplicit, NULL).good() && samePixels(&d, c, interleaved), "identical indices");
+        OFString photometric;
+        d.findAndGetOFString(DCM_PhotometricInterpretation, photometric);
+        CHECK(photometric == "PALETTE COLOR", "photometric interpretation");
+    }
+    std::printf("ok palette\n");
+}
+
 static void encapsulate(DcmDataset* d, const std::vector<Uint8>& stream, E_TransferSyntax syntax)
 {
     DcmPixelSequence* sequence = new DcmPixelSequence(DCM_PixelSequenceTag);
@@ -273,8 +313,19 @@ static void encapsulateFrames(DcmDataset* d, const std::vector<std::vector<Uint8
     DcmPixelItem* table = new DcmPixelItem(DCM_PixelItemTag);
     sequence->insert(table);
     DcmOffsetList offsets;
-    for (const std::vector<Uint8>& stream : streams)
-        sequence->storeCompressedFrame(offsets, const_cast<Uint8*>(stream.data()), Uint32(stream.size()), 0);
+    for (const std::vector<Uint8>& stream : streams) {
+        if (streams.size() == 1) {
+            sequence->storeCompressedFrame(offsets, const_cast<Uint8*>(stream.data()), Uint32(stream.size()), 0);
+            continue;
+        }
+        const Uint32 size = Uint32(stream.size()), cut = (size / 2) & ~1U;
+        DcmPixelItem *first = new DcmPixelItem(DCM_PixelItemTag), *last = new DcmPixelItem(DCM_PixelItemTag);
+        first->putUint8Array(stream.data(), cut);
+        last->putUint8Array(stream.data() + cut, size - cut);
+        sequence->insert(first);
+        sequence->insert(last);
+        offsets.push_back(size + 16);
+    }
     table->createOffsetTable(offsets);
     DcmPixelData* pixel = new DcmPixelData(DCM_PixelData);
     pixel->putOriginalRepresentation(syntax, NULL, sequence);
@@ -377,6 +428,7 @@ int main(int argc, char** argv)
     roundTrip(Case{16, false, 1, 0, 1}, directory, 1000, 1100);
     roundTrip(Case{8, false, 3, 0, 1}, directory, 1024, 1024);
     lossy(directory);
+    palette();
     jp2Wrapper(directory);
     const std::string streams = argv[2];
     htj2k("htj2k-201-16s", streams, {"ht-s16.j2c"}, Case{16, true, 1, 0, 1},
@@ -511,7 +563,7 @@ print('ok independent decoder')
 with tempfile.TemporaryDirectory() as work:
     work = Path(work)
     (work / 'driver.cpp').write_text(driver)
-    subprocess.run(['xcrun', 'clang++', '-std=c++17', '-g', '-fsanitize=address,undefined',
+    subprocess.run(['xcrun', 'clang++', *target, '-std=c++17', '-g', '-fsanitize=address,undefined',
                     '-I' + str(openjpeg / 'include'),
                     *(['-I' + str(args.openjpeg_config)] if args.openjpeg_config else []), *flags[:2],
                     '-I' + str(ROOT / 'Horos/Sources/Adapters/DCMTK'),

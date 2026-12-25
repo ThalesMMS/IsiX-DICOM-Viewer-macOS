@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """WADO renderings of an object the portal already holds, against first renderings.
 
-The portal keeps each object's DCMPix (wadoCache, per object and frame) and
+The portal keeps the DCMPix of each frame (WADOImageCache) and
 renders every later request for that object from it. This launches the isolated
 development bundle with the web portal and WADO on (loopback, no password), imports
 synthetic objects through INCOMING and compares, request by request:
@@ -14,7 +14,7 @@ synthetic objects through INCOMING and compares, request by request:
 
 Objects: grey CT with a window in the file, grey CT without one, RGB US, and a
 three-frame grey object without a window. Combinations: PNG and JPEG; natural size
-and 160 x 120; no window and an explicit window; frames 0 and 2 of the multiframe.
+and 160 x 120; no window and an explicit window; the first and the last frame, 1 and 3, of the multiframe.
 Each shared response must decode to the reference's size and pixels (PNG exactly,
 JPEG within 2 levels). The client-side latency of each request is recorded
 (first_ms: an object's first rendering; repeat_valid_ms and repeat_corrected_ms:
@@ -132,7 +132,7 @@ def generate(folder: Path, copies: int):
 
 
 def combinations(kind):
-    frames = (0, 2) if kind == "multiframe" else (0,)
+    frames = (1, 3) if kind == "multiframe" else (1,)
     return list(itertools.product(FORMATS, SIZES, WINDOWS, frames))
 
 

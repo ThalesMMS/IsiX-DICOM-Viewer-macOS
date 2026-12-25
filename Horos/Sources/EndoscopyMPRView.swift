@@ -122,6 +122,8 @@ public final class EndoscopyMPRView: OrthogonalMPRView {
     private var _cameraAngle: Float = 0
     private var _focalPointX: Int = 0
     private var _focalPointY: Int = 0
+    /// From the cross to the focal point, in pixels of the image, whichever
+    /// way the view is mirrored: only the canvas it is drawn on is.
     private var _focalShiftX: Int = 0
     private var _focalShiftY: Int = 0
     private var near: Int = 0
@@ -208,16 +210,8 @@ public final class EndoscopyMPRView: OrthogonalMPRView {
         roiBegin(GL_LINES)
         roiVertex2f(xCrossCenter, yCrossCenter)
 
-        var cfocalShiftX = handle.x * scaleValue
-        var cfocalShiftY = handle.y * scaleValue
-
-        if self.xFlipped {
-            cfocalShiftX = Float(Double(cfocalShiftX) * -1.0)
-        }
-
-        if self.yFlipped {
-            cfocalShiftY = Float(Double(cfocalShiftY) * -1.0)
-        }
+        let cfocalShiftX = handle.x * scaleValue
+        let cfocalShiftY = handle.y * scaleValue
 
         roiVertex2f(xCrossCenter + cfocalShiftX,
                     yCrossCenter + cfocalShiftY)	//*[self pixelSpacingY]/[self pixelSpacingX]
@@ -291,16 +285,8 @@ public final class EndoscopyMPRView: OrthogonalMPRView {
         let scaleFactor = self.horos_scaleValue
         let handle = EndoscopyNavigation.focalHandle(shift: (Float(_focalShiftX), Float(_focalShiftY)), scale: scaleFactor,
                                                      pixelAspect: Float(self.pixelSpacingY / self.pixelSpacingX), maximumLength: Float(maxFocalLength))
-        var sX = handle.x
-        var sY = handle.y
-
-        if self.xFlipped {
-            sX = Float(Double(sX) * -1.0)
-        }
-
-        if self.yFlipped {
-            sY = Float(Double(sY) * -1.0)
-        }
+        let sX = handle.x
+        let sY = handle.y
 
         let crossPositionX = self.crossPositionX(), crossPositionY = self.crossPositionY()
         let nearScaled = Float(near) / scaleFactor
@@ -320,15 +306,13 @@ public final class EndoscopyMPRView: OrthogonalMPRView {
 
     //navigator
     public override dynamic func keyDown(with event: NSEvent) {
-        let characters = event.characters as NSString?
-        if (characters?.length ?? 0) == 0 { return }
-
-        let c = Int(characters!.character(at: 0))
+        // 0 for a dead key: the superclass finds the hot key it may be.
+        let c = Int(event.characters?.utf16.first ?? 0)
 
         if c == NSUpArrowFunctionKey {
-            NotificationCenter.default.post(name: NSNotification.Name("PathAssistantGoForwardNotification"), object: nil, userInfo: nil)
+            NotificationCenter.default.post(name: NSNotification.Name("PathAssistantGoForwardNotification"), object: self, userInfo: nil)
         } else if c == NSDownArrowFunctionKey {
-            NotificationCenter.default.post(name: NSNotification.Name("PathAssistantGoBackwardNotification"), object: nil, userInfo: nil)
+            NotificationCenter.default.post(name: NSNotification.Name("PathAssistantGoBackwardNotification"), object: self, userInfo: nil)
         } else {
             super.keyDown(with: event)
         }
@@ -478,21 +462,13 @@ public final class EndoscopyMPRView: OrthogonalMPRView {
     @objc(setFocalPointX:)
     public dynamic func setFocalPointX(_ x: Int) {
         _focalPointX = x
-        _focalShiftX = cLong(Double(Float(_focalPointX) - self.crossPositionX()))
-
-        if self.xFlipped {
-            _focalShiftX = cLong(Double(_focalShiftX) * -1.0)
-        }
+        _focalShiftX = EndoscopyNavigation.focalShift(cross: self.crossPositionX(), focalPoint: x)
     }
 
     @objc(setFocalPointY:)
     public dynamic func setFocalPointY(_ y: Int) {
         _focalPointY = y
-        _focalShiftY = cLong(Double(Float(_focalPointY) - self.crossPositionY()))
-
-        if self.yFlipped {
-            _focalShiftY = cLong(Double(_focalShiftY) * -1.0)
-        }
+        _focalShiftY = EndoscopyNavigation.focalShift(cross: self.crossPositionY(), focalPoint: y)
     }
 
     @objc(focalPointX)
@@ -507,42 +483,24 @@ public final class EndoscopyMPRView: OrthogonalMPRView {
 
     @objc(setFocalShiftX:)
     public dynamic func setFocalShiftX(_ x: Int) {
-        var x = x
-        if self.xFlipped {
-            x = cLong(Double(x) * -1.0)
-        }
-
         _focalShiftX = x
-        _focalPointX = cLong(Double(self.crossPositionX() + Float(_focalShiftX)))
+        _focalPointX = EndoscopyNavigation.focalPoint(cross: self.crossPositionX(), shift: x)
     }
 
     @objc(setFocalShiftY:)
     public dynamic func setFocalShiftY(_ y: Int) {
-        var y = y
-        if self.yFlipped {
-            y = cLong(Double(y) * -1.0)
-        }
-
         _focalShiftY = y
-        _focalPointY = cLong(Double(self.crossPositionY() + Float(_focalShiftY)))
+        _focalPointY = EndoscopyNavigation.focalPoint(cross: self.crossPositionY(), shift: y)
     }
 
     @objc(focalShiftX)
     public dynamic func focalShiftX() -> Int {
-        if self.xFlipped {
-            return -_focalShiftX
-        } else {
-            return _focalShiftX
-        }
+        return _focalShiftX
     }
 
     @objc(focalShiftY)
     public dynamic func focalShiftY() -> Int {
-        if self.yFlipped {
-            return -_focalShiftY
-        } else {
-            return _focalShiftY
-        }
+        return _focalShiftY
     }
 
     @objc(setViewUpX:)
@@ -606,24 +564,9 @@ public final class EndoscopyMPRView: OrthogonalMPRView {
                 return
             }
 
-            let im = self.nsimage(false)
-
-            let representations: [NSImageRep]?
-            let bitmapData: Data?
-
-            representations = im?.representations
-
-            bitmapData = NSBitmapImageRep.representationOfImageReps(in: representations ?? [], using: .jpeg, properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))])
-
-            if let path = panel.url?.path {
-                (bitmapData as NSData?)?.write(toFile: path, atomically: true)
-            }
-
-            if self.preferenceStore[ReconstructionPreferences.opensViewer] {
-                if let url = panel.url {
-                    NSWorkspace.shared.open(url)
-                }
-            }
+            guard let url = panel.url else { return }
+            PictureFileExport.save(self.nsimage(false), as: .jpeg, to: url,
+                                   opensFile: self.preferenceStore[ReconstructionPreferences.opensViewer])
         }
     }
 
@@ -647,10 +590,12 @@ public final class EndoscopyMPRView: OrthogonalMPRView {
                 var spacing = [Float](repeating: 0, count: 2)
                 var offset: Int32 = 0
                 var signed: ObjCBool = false
+                let sampleScale = CaptureSampleScale(source: self.controller()?.firtsDCMPixInOriginalDCMPixList())
                 let data = super.getRawPixelsWidth(&width, height: &height, spp: &spp, bpp: &bpp,
                                                    screenCapture: true, force8bits: false, removeGraphical: false,
                                                    squarePixels: true, allTiles: false, allowSmartCropping: false,
-                                                   origin: &position, spacing: &spacing, offset: &offset, isSigned: &signed)
+                                                   origin: &position, spacing: &spacing, offset: &offset, isSigned: &signed,
+                                                   sampleScale: sampleScale)
 
                 if let data = data {
                     let exportDCM = DICOMExport()
@@ -659,7 +604,11 @@ public final class EndoscopyMPRView: OrthogonalMPRView {
                     exportDCM.setSeriesDescription("Endoscopy")
 
                     self.getWLWW(&cwl, &cww)
-                    exportDCM.setDefaultWWWL(cLong(Double(cww)), cLong(Double(cwl)))
+                    exportDCM.setDefaultWindow(width: cww, level: cwl)
+
+                    exportDCM.setSlope(sampleScale.slope)
+                    exportDCM.valuesAreSUV = sampleScale.valuesAreSUV
+                    exportDCM.setUnit(of: [self.curDCM])
 
                     exportDCM.setPixelSpacing(spacing[0], spacing[1])
 

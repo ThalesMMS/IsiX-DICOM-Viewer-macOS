@@ -252,7 +252,9 @@ def _swift_declarations(revision):
             raise SystemExit(f'FAIL: neither {swift} nor {header} has {declaration}; this harness needs a new look')
         methods.append(declaration)
     return ('#import <Cocoa/Cocoa.h>\n' + COMMON
-            + '@interface ViewerController : NSWindowController\n' + IVAR_BLOCK + '\n'.join(methods) + '\n@end\n'
+            + '@interface ViewerController : NSWindowController\n' + IVAR_BLOCK
+            # Where the presenter keeps the pane it placed the list in: the viewer's state.
+            + '@property(weak) NSView *horos_seriesListDock;\n' + '\n'.join(methods) + '\n@end\n'
             + '@interface ViewerController (SwiftIvars)\n' + '\n'.join(accessors) + '\n@end\n')
 
 

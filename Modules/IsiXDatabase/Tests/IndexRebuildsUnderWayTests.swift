@@ -15,21 +15,32 @@ import Testing
     @Test func quittingWaitsUntilTheLastRebuildEnds() {
         let rebuilds = IndexRebuildsUnderWay()
         #expect(rebuilds.isEmpty)
-        rebuilds.begin()
-        rebuilds.begin()
+        rebuilds.begin("/a/Database.sql")
+        rebuilds.begin("/a/Database.sql")
         #expect(!rebuilds.isEmpty)
-        rebuilds.end()
+        rebuilds.end("/a/Database.sql")
         #expect(!rebuilds.isEmpty)
-        rebuilds.end()
+        rebuilds.end("/a/Database.sql")
         #expect(rebuilds.isEmpty)
     }
 
     @Test func anEndWithoutABeginLeavesNothingUnderWay() {
         let rebuilds = IndexRebuildsUnderWay()
-        rebuilds.end()
-        rebuilds.begin()
+        rebuilds.end("/a/Database.sql")
+        rebuilds.begin("/a/Database.sql")
         #expect(!rebuilds.isEmpty)
-        rebuilds.end()
+        rebuilds.end("/a/Database.sql")
         #expect(rebuilds.isEmpty)
+    }
+
+    @Test func aRebuildIsOfItsIndexAlone() {
+        let rebuilds = IndexRebuildsUnderWay()
+        rebuilds.begin("/a/Database.sql")
+        #expect(rebuilds.contains("/a/Database.sql"))
+        #expect(!rebuilds.contains("/b/Database.sql"))
+        rebuilds.end("/b/Database.sql")
+        #expect(rebuilds.contains("/a/Database.sql"))
+        rebuilds.end("/a/Database.sql")
+        #expect(!rebuilds.contains("/a/Database.sql"))
     }
 }

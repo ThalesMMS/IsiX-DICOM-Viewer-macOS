@@ -10,6 +10,30 @@
 
 import Foundation
 import IsiXROI
+import simd
+
+extension MaskLayer {
+    /// Voxel support between adjacent midplanes, in the original array order.
+    /// The first and last slices extend by half their nearest gap.
+    public var physicalVoxelVolumes: [Double]? {
+        guard let grid, abs(simd_dot(grid.rowDirection, grid.columnDirection)) < 1e-4 else { return nil }
+        let area = grid.rowSpacing * grid.columnSpacing
+        if grid.slices == 1 {
+            guard let thickness = placement?.sliceThickness, thickness > 0, thickness.isFinite else { return nil }
+            return [area * thickness]
+        }
+        let depths = grid.origins.map { simd_dot($0, grid.normal) }
+        let order = depths.indices.sorted { depths[$0] < depths[$1] }
+        var volumes = [Double](repeating: 0, count: grid.slices)
+        for i in order.indices {
+            let before = max(0, i - 1), after = min(order.count - 1, i + 1)
+            let width = (depths[order[after]] - depths[order[before]]) / Double(after - before)
+            guard width > 0, width.isFinite else { return nil }
+            volumes[order[i]] = area * width
+        }
+        return volumes
+    }
+}
 
 /// The values of a series under one label of a mask layer, over every slice
 /// of the layer's volume: the region a label marks, measured as a whole.

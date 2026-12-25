@@ -247,7 +247,7 @@ extension ROI {
         self.init(type: kind, Float(image?.pixelSpacingX ?? 0), Float(image?.pixelSpacingY ?? 0),
                   DCMPix.originCorrected(accordingToOrientation: image))
         _pix = image
-        _curView = view
+        curView = view
     }
     @objc(roiWithType:inView:) static func laterSDKROI(type: Int, inView view: DCMView?) -> ROI? { ROI(laterSDKType: type, inView: view) }
 
@@ -257,7 +257,7 @@ extension ROI {
         guard let kind = ToolMode(rawValue: Int16(truncatingIfNeeded: type)) else { return nil }
         self.init(type: kind, pixelSpacingX, pixelSpacingY, origin)
         _pix = image
-        _curView = view
+        curView = view
     }
 
     /// The archive of the ROI alone, as the files of ROIs hold each of theirs.

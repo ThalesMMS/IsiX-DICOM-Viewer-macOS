@@ -43,4 +43,19 @@ public final class WebPortalUserLookup: NSObject {
         }
         return named.count == 1 ? named.first : nil
     }
+
+    /// The one account a forgotten password is about, named by its name, by its
+    /// email, or by both, which then have to be of the same account. Accounts
+    /// that share an email resolve to none by it. `fetch` answers the users a
+    /// predicate finds.
+    static func account(forName name: String, email: String, fetch: (NSPredicate) -> [NSManagedObject]) -> NSManagedObject? {
+        let sameEmail = NSPredicate(format: "email ==[cd] %@", email)
+        if name.isEmpty {
+            let matches = email.isEmpty ? [] : fetch(sameEmail)
+            return matches.count == 1 ? matches.first : nil
+        }
+        guard let match = user(among: fetch(predicate(forName: name)), forName: name),
+              email.isEmpty || sameEmail.evaluate(with: match) else { return nil }
+        return match
+    }
 }

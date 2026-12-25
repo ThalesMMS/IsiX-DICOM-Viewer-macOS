@@ -27,8 +27,12 @@ if 'makeImageTask.terminationStatus != 0' not in source:
 # The former header declared -(BOOL)saveOnVolume: the Swift class exports it with that selector.
 if not re.search(r'@objc\(saveOnVolume\)\s+public func saveOnVolume\(\) -> Bool', source):
     failures.append('saveOnVolume no longer reports whether it worked')
-if 'byReplacingExisting: true, error: &copyError' not in source:
+if 'try ExportPublication.writeMedium(' not in source or 'VolumeWriteProbe.empty(' in source:
     failures.append('the copy to the volume discards its error again')
+
+disk = source[source.index('private static func makeDiskImage('):source.index('@objc(initWithFiles:)')]
+if 'try staged.commit()' not in disk or '/bin/sh' in disk or 'removeItem(atPath: writeDMGPath)' in source:
+    failures.append('the disk image should replace the old file only after successful creation')
 
 # The success sound and the close must be behind the failure check.
 start = re.search(r'self\.buttonsDisabled = false\n\s*self\.runBurnAnimation = false\n\s*self\.burning = false\n\n\s*if self\.failed',

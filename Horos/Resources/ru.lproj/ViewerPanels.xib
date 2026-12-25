@@ -2439,7 +2439,7 @@ Gw
                             <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
                         </textFieldCell>
                     </textField>
-                    <button toolTip="return" verticalHuggingPriority="750" tag="1" translatesAutoresizingMaskIntoConstraints="NO" id="1075">
+                    <button verticalHuggingPriority="750" tag="1" translatesAutoresizingMaskIntoConstraints="NO" id="1075">
                         <rect key="frame" x="97" y="12" width="97" height="32"/>
                         <constraints>
                             <constraint firstAttribute="width" relation="greaterThanOrEqual" constant="85" id="eYa-gu-jhj"/>
@@ -2468,7 +2468,7 @@ Gw
                             <action selector="endSetComments:" target="-2" id="1079"/>
                         </connections>
                     </button>
-                    <button toolTip="option return" verticalHuggingPriority="750" tag="2" translatesAutoresizingMaskIntoConstraints="NO" id="1957">
+                    <button toolTip="return" verticalHuggingPriority="750" tag="2" translatesAutoresizingMaskIntoConstraints="NO" id="1957">
                         <rect key="frame" x="194" y="12" width="97" height="32"/>
                         <constraints>
                             <constraint firstAttribute="width" relation="greaterThanOrEqual" constant="85" id="pVr-Zr-hX3"/>
@@ -3566,7 +3566,7 @@ Gw
                                     <menuItem title="2x3 (6 на странице)" tag="6" id="2068"/>
                                     <menuItem title="2x4 (8 на странице)" tag="8" id="2476"/>
                                     <menuItem title="3x2 (6 на странице)" tag="6" id="2069"/>
-                                    <menuItem title="3х3 (9 на странице)" tag="9" id="2070"/>
+                                    <menuItem title="3x3 (9 на странице)" tag="9" id="2070"/>
                                     <menuItem title="3x4 (12 на странице)" tag="12" id="1852">
                                         <connections>
                                             <action selector="setPagesToPrint:" target="-2" id="1929"/>
@@ -3588,11 +3588,6 @@ Gw
                                     <menuItem title="4x7 (28 на странице)" tag="28" id="2479">
                                         <connections>
                                             <action selector="setPagesToPrint:" target="-2" id="2480"/>
-                                        </connections>
-                                    </menuItem>
-                                    <menuItem title="4x6 (30 на странице)" tag="30" id="2481">
-                                        <connections>
-                                            <action selector="setPagesToPrint:" target="-2" id="2482"/>
                                         </connections>
                                     </menuItem>
                                     <menuItem title="5x5 (25 на странице)" tag="25" id="1854">
@@ -4253,7 +4248,7 @@ Gw
                             <action selector="endSaveWindowsStateAsDICOMSR:" target="-2" id="gqE-4X-4FA"/>
                         </connections>
                     </button>
-                    <button toolTip="option return" verticalHuggingPriority="750" tag="1" translatesAutoresizingMaskIntoConstraints="NO" id="jAv-BO-Ihr">
+                    <button toolTip="return" verticalHuggingPriority="750" tag="1" translatesAutoresizingMaskIntoConstraints="NO" id="jAv-BO-Ihr">
                         <rect key="frame" x="194" y="12" width="97" height="32"/>
                         <constraints>
                             <constraint firstAttribute="width" relation="greaterThanOrEqual" constant="85" id="59L-Uq-dgI"/>

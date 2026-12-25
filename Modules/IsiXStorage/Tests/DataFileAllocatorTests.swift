@@ -13,6 +13,17 @@ import Synchronization
 import Testing
 @testable import IsiXStorage
 
+/// Keeps the names of the folders whose content was listed.
+private final class ListingRecorder: FileManager, @unchecked Sendable {
+    private let names = Mutex<[String]>([])
+    var listed: [String] { names.withLock { $0 } }
+
+    override func contentsOfDirectory(atPath path: String) throws -> [String] {
+        names.withLock { $0.append((path as NSString).lastPathComponent) }
+        return try super.contentsOfDirectory(atPath: path)
+    }
+}
+
 @Suite struct DataFileAllocatorTests {
 
     /// A data folder of its own, removed after the test.
@@ -75,12 +86,44 @@ import Testing
             touch(data + "/400/notes.txt")
             let allocator = DataFileAllocator()
             #expect(allocator.resume(fromDataFolder: data, folderSize: 100) == 151)
-            // Folders without a numbered file go.
+            // The allocator owns empty folders only.
             #expect(!FileManager.default.fileExists(atPath: data + "/300"))
-            #expect(!FileManager.default.fileExists(atPath: data + "/400"))
+            #expect(FileManager.default.fileExists(atPath: data + "/400/notes.txt"))
             #expect(FileManager.default.fileExists(atPath: data + "/200/151.dcm"))
             #expect(allocator.uniquePath(inDataFolder: data, extension: "dcm", folderSize: 100, prepareFolder: makeFolder)
                     == data + "/200/152.dcm")
+        }
+    }
+
+    @Test func onlyTheLastFolderWithFilesIsListed() throws {
+        try withDataFolder { data in
+            for folder in 1...5 { touch(data + "/\(folder * 100)/\(folder * 100 - 1).dcm") }
+            // Above the last file: a folder without a numbered file, and an empty one.
+            touch(data + "/600/notes.txt")
+            makeFolder(data + "/700")
+            makeFolder(data + "/50")
+            let recorder = ListingRecorder()
+            #expect(DataFileAllocator().resume(fromDataFolder: data, folderSize: 100, fileManager: recorder) == 499)
+            #expect(recorder.listed == [(data as NSString).lastPathComponent, "600", "500"])
+            #expect(!FileManager.default.fileExists(atPath: data + "/700"))
+            #expect(!FileManager.default.fileExists(atPath: data + "/50"))
+            #expect(FileManager.default.fileExists(atPath: data + "/100/99.dcm"))
+        }
+    }
+
+    @Test func allocationLeavesUnlistedAndNonemptyFoldersIntact() throws {
+        try withDataFolder { data in
+            let fm = FileManager.default
+            touch(data + "/other/file.dcm")
+            touch(data + "/100/.hidden")
+            makeFolder(data + "/200")
+            try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: data + "/200")
+            defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: data + "/200") }
+            #expect(throws: (any Error).self) { _ = try fm.contentsOfDirectory(atPath: data + "/200") }
+            DataFileAllocator().resume(fromDataFolder: data, folderSize: 100)
+            for name in ["other/file.dcm", "100/.hidden", "200"] {
+                #expect(fm.fileExists(atPath: data + "/" + name))
+            }
         }
     }
 

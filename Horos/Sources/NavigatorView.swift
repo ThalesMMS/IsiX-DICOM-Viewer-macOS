@@ -146,12 +146,6 @@ private func addMovieSerie(_ viewer: ViewerController?, _ f: NSMutableArray?, _ 
     unsafeBitCast(viewer.method(for: selector), to: Imp.self)(viewer, selector, f, d, v)
 }
 
-/// -[NSMutableDictionary setObject:forKey:], which raises for a nil key as the
-/// former code did.
-private func setObject(_ dictionary: NSMutableDictionary?, _ object: Any?, _ key: Any?) {
-    _ = dictionary?.perform(#selector(NSMutableDictionary.setObject(_:forKey:)), with: object, with: key)
-}
-
 /// The view of the Navigator: the thumbnails of every slice (columns) and every
 /// movie frame (rows) of the viewer's series.
 ///
@@ -541,11 +535,16 @@ public final class NavigatorView: NSView, NSWindowDelegate {
 
                 var z: Int32 = 0
                 while Int(z) < (pixList?.count ?? 0) {
+                    upperLeft = NSMakePoint(CGFloat(Float(z) * scaledThumbnailWidth) - viewBounds.origin.x, CGFloat(Float(t) * scaledThumbnailHeight) + viewBounds.origin.y + viewSize.height - viewFrame.size.height)
+                    thumbRect = NSMakeRect(upperLeft.x, upperLeft.y, CGFloat(scaledThumbnailWidth), CGFloat(scaledThumbnailHeight))
+                    guard NSIntersectsRect(thumbRect, viewFrame) else {
+                        z += 1
+                        continue
+                    }
+
                     let correctedZ = flippedData ? Int32(truncatingIfNeeded: countMinus(pixList?.count ?? 0, z)) : z
                     let pix = pixList?.object(at: Int(correctedZ)) as? DCMPix
-                    upperLeft = NSMakePoint(CGFloat(Float(z) * scaledThumbnailWidth) - viewBounds.origin.x, CGFloat(Float(t) * scaledThumbnailHeight) + viewBounds.origin.y + viewSize.height - viewFrame.size.height)
-
-                    roiCanvas?.clip(to: NSMakeRect(upperLeft.x, upperLeft.y, CGFloat(scaledThumbnailWidth), CGFloat(scaledThumbnailHeight)))
+                    roiCanvas?.clip(to: thumbRect)
 
                     let rois = roiList?.object(at: Int(correctedZ)) as? NSArray
 
@@ -719,15 +718,21 @@ public final class NavigatorView: NSView, NSWindowDelegate {
         return pointInView
     }
 
-    public override func mouseDown(with theEvent: NSEvent) {
-        let event_location = theEvent.locationInWindow
-        mouseDownPosition = self.convertPointFromWindowToViewport(event_location)
+    /// The state every gesture starts from, with either button: a click until
+    /// it is dragged, from the current WL and WW.
+    private func startGesture(with theEvent: NSEvent) {
+        mouseDownPosition = self.convertPointFromWindowToViewport(theEvent.locationInWindow)
         mouseDragged = false
+        mouseClickedWithCommandKey = false
+        startWW = ww
+        startWL = wl
+    }
+
+    public override func mouseDown(with theEvent: NSEvent) {
+        self.startGesture(with: theEvent)
 
         let scrollLeft = self.isMouseOnLeftLateralScrollBar(self.convertFromBacking(mouseDownPosition)) && self.cansScrollLeft()
         let scrollRight = self.isMouseOnRightLateralScrollBar(self.convertFromBacking(mouseDownPosition)) && self.cansScrollRight()
-
-        mouseClickedWithCommandKey = false
 
         if theEvent.modifierFlags.contains(.shift) {
             userAction = mouseZoom
@@ -743,6 +748,7 @@ public final class NavigatorView: NSView, NSWindowDelegate {
             userAction = MouseEventType(rawValue: Int32(self.viewer()?.imageView()?.currentTool.rawValue ?? 0))
         }
 
+        // Selecting the clicked image may have brought its own WL and WW.
         startWW = ww
         startWL = wl
 
@@ -758,8 +764,7 @@ public final class NavigatorView: NSView, NSWindowDelegate {
     }
 
     public override func rightMouseDown(with theEvent: NSEvent) {
-        let event_location = theEvent.locationInWindow
-        mouseDownPosition = self.convertPointFromWindowToViewport(event_location)
+        self.startGesture(with: theEvent)
 
         userAction = MouseEventType(rawValue: Int32(self.viewer()?.imageView()?.currentToolRight.rawValue ?? 0))
     }
@@ -1271,20 +1276,21 @@ public final class NavigatorView: NSView, NSWindowDelegate {
     // MARK: - Saving Transformation Values
 
     /// The series' seriesInstanceUID, the key of the saved transforms.
-    private func seriesInstanceUID() -> Any? {
-        let pix = self.viewer()?.pixList(0)?.object(at: 0) as? DCMPix
-        return pix?.seriesObj()?.value(forKey: "seriesInstanceUID")
+    private func seriesInstanceUID() -> String? {
+        guard let viewer = self.viewer(), !viewer.horos_windowWillClose, viewer.horos_maxMovieIndex > 0,
+              let pix = viewer.pixList(0)?.firstObject as? DCMPix,
+              let uid = pix.seriesObj()?.value(forKey: "seriesInstanceUID") as? String, !uid.isEmpty else { return nil }
+        return uid
     }
 
     @objc(saveTransformForCurrentViewer)
     public dynamic func saveTransformForCurrentViewer() {
-        if self.viewer() == nil { return }
-        let seriesInstanceUID = self.seriesInstanceUID()
+        guard let seriesInstanceUID = self.seriesInstanceUID() else { return }
         let currentTransform = NSMutableDictionary()
         currentTransform.setObject(NSNumber(value: zoomFactor), forKey: "zoomFactor" as NSString)
         currentTransform.setObject(NSNumber(value: rotationAngle), forKey: "rotationAngle" as NSString)
         currentTransform.setObject(NSValue(point: offset), forKey: "offset" as NSString)
-        setObject(savedTransformDict, currentTransform, seriesInstanceUID)
+        savedTransformDict?[seriesInstanceUID] = currentTransform
     }
 
     @objc(loadTransformForCurrentViewer)

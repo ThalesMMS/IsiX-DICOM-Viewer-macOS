@@ -25,13 +25,20 @@ import IsiXPreferences
 struct LinkSchemeStartupCheck {
     let preferences: any PreferenceStore
 
+    /// Looks on a thread of its own, and acts once it knows: the launch does
+    /// not wait for the volume the other application is on.
     func run() {
-        let urlSupportOn = preferences[NetworkPreferences.linkSchemeSupport]
         // The system is asked only when the answer can matter.
-        let handlers = urlSupportOn ? LinkSchemeRegistry.handlers() : []
+        guard preferences[NetworkPreferences.linkSchemeSupport] else { return }
+        Task { @MainActor in
+            act(on: await ActivityThread.runUnlisted(name: "Applications that open the links") { LinkSchemeRegistry.handlers() })
+        }
+    }
+
+    private func act(on handlers: [(scheme: String, handler: LinkSchemeHandlers.Application?)]) {
         let policy = LinkSchemeHandlers.StartupPolicy(stored: preferences[NetworkPreferences.linkSchemeStartupPolicy])
         let decisions = LinkSchemeHandlers.decisions(handlers: handlers, running: LinkSchemeRegistry.running,
-                                                     urlSupportOn: urlSupportOn, policy: policy)
+                                                     urlSupportOn: preferences[NetworkPreferences.linkSchemeSupport], policy: policy)
         let registry = LinkSchemeRegistry(preferences: preferences)
 
         let taken = decisions.filter { $0.action == .takeBack }.map(\.scheme)
@@ -63,6 +70,8 @@ final class LinkSchemeNotice: NSObject, NSWindowDelegate {
     private var schemes: [String] = []
     private var alwaysBox: NSButton?
     private var neverBox: NSButton?
+    /// The names of the applications the notice tells of, by path, as they are read.
+    private var displayNames: [String: String] = [:]
 
     /// Takes each of `schemes`, one after the other, and answers what to tell
     /// the user of the ones the system did not hand over.
@@ -75,11 +84,12 @@ final class LinkSchemeNotice: NSObject, NSWindowDelegate {
     }
 
     /// What the panel says of `decisions`: one line for each scheme, with the
-    /// application as the system names it, then what follows from it.
-    static func text(for decisions: [LinkSchemeHandlers.Decision]) -> String {
+    /// application by its name of `displayNames`, else by its file name, then
+    /// what follows from it.
+    static func text(for decisions: [LinkSchemeHandlers.Decision], displayNames: [String: String] = [:]) -> String {
         let lines = decisions.map { decision in
             String(format: NSLocalizedString("%@:// links are opened by %@", comment: "Link schemes: %1$@ is a scheme, %2$@ an application's name and path, or the text for no application"),
-                   decision.scheme, LinkSchemeRegistry.describe(decision.handler))
+                   decision.scheme, LinkSchemeRegistry.describe(decision.handler, displayName: decision.handler?.path.flatMap { displayNames[$0] }))
         }
         return lines.joined(separator: "\n") + "\n\n"
             + NSLocalizedString("A RIS, a web page or a document that uses these links opens that application, not IsiX DICOM Viewer.\n\nAn application that also declares a scheme can take it again later. isix:// links are declared by IsiX DICOM Viewer alone.", comment: "Link schemes: the notice at launch")
@@ -103,8 +113,19 @@ final class LinkSchemeNotice: NSObject, NSWindowDelegate {
                              target: self, action: #selector(notNow(_:)))
         later.keyEquivalent = "\u{1b}"
 
-        show(title: NSLocalizedString("Another application opens the links of IsiX DICOM Viewer", comment: "Link schemes: title of the notice at launch"),
-             text: Self.text(for: decisions), options: [always, never], buttons: [later, make])
+        displayNames = [:]
+        let body = show(title: NSLocalizedString("Another application opens the links of IsiX DICOM Viewer", comment: "Link schemes: title of the notice at launch"),
+                        text: Self.text(for: decisions), options: [always, never], buttons: [later, make])
+        for path in Set(decisions.compactMap { $0.handler?.path }) {
+            Task { @MainActor in
+                self.displayNames[path] = await LinkSchemeRegistry.displayName(ofApplicationAt: path)
+                // Closed meanwhile, or another notice took its place.
+                guard let panel = self.panel, body.window === panel, let content = panel.contentView else { return }
+                body.stringValue = Self.text(for: decisions, displayNames: self.displayNames)
+                content.layoutSubtreeIfNeeded()
+                panel.setContentSize(content.fittingSize)
+            }
+        }
     }
 
     /// Tells the user of changes the system did not make.
@@ -117,7 +138,9 @@ final class LinkSchemeNotice: NSObject, NSWindowDelegate {
              text: failures.joined(separator: "\n\n"), options: [], buttons: [done])
     }
 
-    private func show(title: String, text: String, options: [NSButton], buttons: [NSButton]) {
+    /// Shows a notice, and answers the label of its text.
+    @discardableResult
+    private func show(title: String, text: String, options: [NSButton], buttons: [NSButton]) -> NSTextField {
         panel?.orderOut(nil)
 
         let heading = NSTextField(wrappingLabelWithString: title)
@@ -171,6 +194,7 @@ final class LinkSchemeNotice: NSObject, NSWindowDelegate {
         // In front without taking the keyboard from what a link opened.
         panel.orderFront(nil)
         self.panel = panel
+        return body
     }
 
     /// The two options exclude each other.

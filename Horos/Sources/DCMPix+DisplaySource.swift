@@ -49,6 +49,7 @@ import ObjectiveC
 extension DCMPix {
     /// The key of the MPR's display plane, kept beside the image.
     nonisolated(unsafe) private static var mprDisplayPixelsKey: UInt8 = 0
+    private static let hasItsColoursKey = IdentityToken()
 
     // MARK: - What is drawn
 
@@ -61,7 +62,7 @@ extension DCMPix {
         horos_thickSlabVRActivated = false
         // = STACK IMAGES thickslab
         if stackMode > 0 && horos_stack >= 1 && (horos_pixArray?.count ?? 0) > 1 {
-            return computeThickSlab()
+            return horos_isRGB ? computeThickSlabRGB() : computeThickSlab()
         }
         return horos_fImage
     }
@@ -70,7 +71,7 @@ extension DCMPix {
     @objc(computefImage)
     public dynamic func computefImage() -> UnsafeMutablePointer<Float>! {
         var result = computefImageForMeasurement()
-        if horos_convolution { result = applyConvolution(onImage: result, rgb: false) }
+        if horos_convolution { result = applyConvolution(onImage: result, rgb: horos_isRGB) }
         return result
     }
 
@@ -82,6 +83,14 @@ extension DCMPix {
             needToCompute8bitRepresentation = true
             horos_updateToBeApplied = true
         }
+    }
+
+    /// Whether this is a colour picture the ray caster made of a grey series,
+    /// with that series' colour table: fused over a plane, it is not looked up
+    /// in the table again. A series that is in colour itself is not one.
+    @nonobjc final var hasItsColours: Bool {
+        get { objc_getAssociatedObject(self, Self.hasItsColoursKey.key) != nil }
+        set { objc_setAssociatedObject(self, Self.hasItsColoursKey.key, newValue ? true : nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC) }
     }
 
     /// What is drawn: computefImage, with the MPR's display plane in place of
@@ -97,8 +106,48 @@ extension DCMPix {
             memcpy(copy, display.bytes, display.length)
             result = copy.assumingMemoryBound(to: Float.self)
         }
-        if horos_convolution { result = applyConvolution(onImage: result, rgb: false) }
+        if horos_convolution { result = applyConvolution(onImage: result, rgb: horos_isRGB) }
         return result
+    }
+
+    // MARK: - DICOM overlays
+
+    /// The overlays to lay over a picture of this image: those of its file,
+    /// when the preference shows them.
+    final var shownOverlay: OverlayLayer? {
+        guard DCMPixSettings.displayDICOMOverlays, let overlayLayer,
+              overlayLayer.width == horos_width, overlayLayer.height == horos_height else { return nil }
+        return overlayLayer
+    }
+
+    /// The 8-bit picture, RGB or grey, with the overlays shown over it, for a
+    /// copy that leaves the app; the picture kept does not hold them.
+    final func writePicture(into buffer: UnsafeMutableRawPointer, colour: Bool) {
+        guard let picture = baseAddr else { return }
+        let count = horos_width * horos_height, bytes = buffer.assumingMemoryBound(to: UInt8.self)
+        if colour {
+            CaptureRaster.rgbFromARGB(UnsafeRawPointer(picture).assumingMemoryBound(to: UInt8.self), pixelCount: count, into: bytes)
+        } else {
+            memcpy(bytes, picture, count)
+        }
+        shownOverlay?.paint(bytes, samplesPerPixel: colour ? 3 : 1)
+    }
+
+    /// computefImage with the overlays shown drawn in, for a grey copy that
+    /// leaves the app: a buffer to free unless it is `fImage`, which never
+    /// holds them.
+    final func imageWithOverlays() -> UnsafeMutablePointer<Float>? {
+        guard let source = computefImage() else { return nil }
+        guard !horos_isRGB, let overlay = shownOverlay else { return source }
+        var drawn = source
+        if source == horos_fImage {
+            let size = horos_width * horos_height * MemoryLayout<Float>.size
+            guard let copy = malloc(size) else { return source }
+            memcpy(copy, source, size)
+            drawn = copy.assumingMemoryBound(to: Float.self)
+        }
+        overlay.write(into: drawn, level: horos_wl, window: horos_ww, inverted: displayInverted)
+        return drawn
     }
 
     // MARK: - Thick slab
@@ -119,6 +168,14 @@ extension DCMPix {
     /// Whether a convolution filters the picture.
     @objc(horosPlanarHasPresentationFilter)
     public dynamic func horosPlanarHasPresentationFilter() -> Bool { horos_convolution }
+
+    /// Whether the window is the centre and the width of a sigmoid
+    /// (SigmoidWindow) and not of a straight line: the file says so of these
+    /// values, and no opacity table was given to the image, which is the
+    /// user's own curve in place of it.
+    @nonobjc final var drawsSigmoidWindow: Bool {
+        windowIsSigmoid && horos_transferFunctionPtr == nil && !horos_isRGB && !horos_fixed8bitsWLWW && !hasOtherValues
+    }
 
     /// Whether the picture is drawn through the fixed 8-bit window.
     @objc(horosPlanarUsesFixedWindow)
@@ -196,30 +253,30 @@ extension DCMPix {
         }
     }
 
-    /// The thick slab of a colour image: a new buffer, each byte the maximum or
-    /// minimum of the slab's; the image itself for the other modes.
+    /// Borrow the planes only for the duration of a read or a render.
+    func slabSamples() -> ThickSlabReduction.Samples? {
+        let mode = Int(stackMode)
+        if (1...3).contains(mode), horos_stack > 1 {
+            let slices = slabSlices(stack: Int(horos_stack))
+            guard let first = slices.first else { return nil }
+            return .init(first: first, rest: slices.dropFirst(), mode: mode)
+        }
+        guard let pixels = horos_fImage else { return nil }
+        return .init(first: UnsafePointer(pixels), rest: [], mode: mode)
+    }
+
+    /// The ARGB image through the slab, before the window or display filters.
     @objc(computeThickSlabRGB)
     public dynamic func computeThickSlabRGB() -> UnsafeMutablePointer<Float>! {
         let count = horos_height * horos_width
-        guard let result = malloc(count * MemoryLayout<Float>.size)?.assumingMemoryBound(to: Float.self) else { return nil }
-        guard let pixels = horos_fImage else { return result }
-        if stackMode == Int16(ThickSlabReduction.maximum) || stackMode == Int16(ThickSlabReduction.minimum) {
-            // Every channel byte of the slab is reduced into the result. The
-            // first two slices that have pixels are compared with each other;
-            // each later slice is compared with what has been reduced so far.
-            let slices = slabSlices(stack: Int(horos_stack))
-            var reduced = UnsafeRawPointer(slices.first ?? UnsafePointer(pixels))
-            for slice in slices.dropFirst() {
-                ThickSlabReduction.foldBytes(reduced, UnsafeRawPointer(slice), into: UnsafeMutableRawPointer(result), pixels: count,
-                                             keepLarger: stackMode == Int16(ThickSlabReduction.maximum))
-                reduced = UnsafeRawPointer(result)
-            }
-            // One slice alone had pixels: the slab is that slice.
-            if reduced != UnsafeRawPointer(result) { memcpy(result, reduced, count * MemoryLayout<Float>.size) }
-        } else {
-            memcpy(result, pixels, count * MemoryLayout<Float>.size)
-        }
-        return result
+        guard let samples = slabSamples(), let result = malloc(count * MemoryLayout<Float>.size) else { return nil }
+        samples.renderColour(into: result, pixels: count)
+        return result.assumingMemoryBound(to: Float.self)
+    }
+
+    func colourAtPixel(x: Int, y: Int) -> (red: Int, green: Int, blue: Int) {
+        guard x >= 0, x < horos_width, y >= 0, y < horos_height else { return (0, 0, 0) }
+        return slabSamples()?.rgb(at: x + y * horos_width) ?? (0, 0, 0)
     }
 
     /// The value at a pixel, through the slab (the mean of a colour pixel's
@@ -228,12 +285,7 @@ extension DCMPix {
     public dynamic func getPixelValueX(_ x: Int, y: Int) -> Float {
         let width = horos_width
         if x < 0 || x >= width || y < 0 || y >= horos_height { return 0 }
-        guard let pixels = horos_fImage else { return 0 }
-        let slab = (stackMode == 1 || stackMode == 2 || stackMode == 3) && horos_stack >= 1
-        // The images of the slab in the order they are reduced in, as the picture is.
-        let slices = slab ? slabSlices(stack: Int(horos_stack)) : []
-        return ThickSlabReduction.value(at: x + y * width, current: slices.first ?? UnsafePointer(pixels),
-                                        neighbours: slab ? Array(slices.dropFirst()) : nil, mode: Int(stackMode), isRGB: horos_isRGB)
+        return slabSamples()?.value(at: x + y * width, isRGB: horos_isRGB) ?? 0
     }
 
     // MARK: - Convolution
@@ -289,6 +341,7 @@ extension DCMPix {
         if result != horos_fImage, let result, let pixels = horos_fImage {
             memcpy(pixels, result, horos_height * horos_width * MemoryLayout<Float>.size)
             free(result)
+            pixelsWereEdited()
         }
     }
 }

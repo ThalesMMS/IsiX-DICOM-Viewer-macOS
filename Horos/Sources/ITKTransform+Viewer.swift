@@ -38,12 +38,13 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXImaging
 import IsiXPreferences
 
 // The viewer of a resampled series: the reference's slices, copied, over the
-// resampled voxels, with the moving series' display, SUV and annotation
-// settings. It replaces the moving series' viewer, in its frame, unless the
-// Option key is down; it is registered on the reference.
+// resampled voxels, with the moving series' modality, unit, display, SUV and
+// annotation settings. It replaces the moving series' viewer, in its frame,
+// unless the Option key is down; it is registered on the reference.
 extension ITKTransform {
 
     @objc(createNewViewerWithBuffer:length:resampleOnViewer:)
@@ -58,6 +59,15 @@ extension ITKTransform {
     @objc(createNewViewerWithBuffer:length:resampleOnViewer:rescale:)
     public func createNewViewer(withBuffer fVolumePtr: UnsafeMutablePointer<Float>?, length: Int,
                                 resampleOnViewer referenceViewer: ViewerController!, rescale: Bool) -> ViewerController! {
+        let moving = rescale ? nil : originalViewer?.pixList()?.firstObject as? DCMPix
+        return createNewViewer(withBuffer: fVolumePtr, length: length, resampleOnViewer: referenceViewer,
+                               movingMatrix: moving.map { (width: $0.pwidth, height: $0.pheight) })
+    }
+
+    /// As above, the slices of `movingMatrix` pixels at the moving series'
+    /// pixel spacing; nil for the reference's own matrix and spacing.
+    func createNewViewer(withBuffer fVolumePtr: UnsafeMutablePointer<Float>?, length: Int, resampleOnViewer referenceViewer: ViewerController!,
+                         movingMatrix: (width: Int, height: Int)?) -> ViewerController! {
         guard let fVolumePtr, let originalViewer,
               let originalPix = originalViewer.pixList()?.firstObject as? DCMPix else {
             if let fVolumePtr { free(fVolumePtr) }
@@ -79,36 +89,45 @@ extension ITKTransform {
         for i in 0 ..< pixList.count {
             guard let curPix = (pixList[i] as? DCMPix)?.copy() as? DCMPix else { continue }
 
-            if rescale {
-                curPix.fImage = fVolumePtr + curPix.pheight * curPix.pwidth * i
-            } else {
-                curPix.fImage = fVolumePtr + originalPix.pheight * originalPix.pwidth * i
-                curPix.pwidth = originalPix.pwidth
-                curPix.pheight = originalPix.pheight
+            if let movingMatrix {
+                curPix.fImage = fVolumePtr + movingMatrix.height * movingMatrix.width * i
+                curPix.pwidth = movingMatrix.width
+                curPix.pheight = movingMatrix.height
                 curPix.pixelSpacingX = originalPix.pixelSpacingX
                 curPix.pixelSpacingY = originalPix.pixelSpacingY
                 curPix.kill8bitsImage()
+            } else {
+                curPix.fImage = fVolumePtr + curPix.pheight * curPix.pwidth * i
             }
 
-            // to keep settings propagated for MRI we need the old values for echotime & repetitiontime
+            // The signal is the moving series' too: which MR series share a
+            // window is decided on these (SettingsPropagation).
+            curPix.repetitiontime = originalPix.repetitiontime
+            curPix.echotime = originalPix.echotime
+            curPix.imageType = originalPix.imageType
+
             curPix.savedWL = originalPix.savedWL
             curPix.savedWW = originalPix.savedWW
             curPix.changeWLWW(wl, ww)
 
-            curPix.acquisitionDate = originalPix.acquisitionDate
-            curPix.acquisitionTime = originalPix.acquisitionTime
-
-            // SUV
-            curPix.displaySUVValue = originalPix.displaySUVValue
-            curPix.suvConverted = originalPix.suvConverted
-            curPix.factorPET2SUV = originalPix.factorPET2SUV
-            curPix.radiopharmaceuticalStartTime = originalPix.radiopharmaceuticalStartTime
-            curPix.patientsWeight = originalPix.patientsWeight
-            curPix.radionuclideTotalDose = originalPix.radionuclideTotalDose
-            curPix.radionuclideTotalDoseCorrected = originalPix.radionuclideTotalDoseCorrected
-            curPix.decayCorrection = originalPix.decayCorrection
-            curPix.decayFactor = originalPix.decayFactor
-            curPix.units = originalPix.units
+            // The values are the moving series': so are their modality, unit and
+            // rescale, and what gives a PET its SUV. The range of the series is
+            // measured again, on the resampled values.
+            curPix.copySUV(from: originalPix)
+            curPix.offset = originalPix.offset
+            curPix.modalityString = originalPix.modalityString
+            curPix.minValueOfSeries = 0
+            curPix.maxValueOfSeries = 0
+            // The volume is the moving one, corrected for a gantry tilt or not,
+            // whatever was done to the series that gives the grid.
+            curPix.gantryTiltDegrees = originalPix.gantryTiltDegrees
+            // The reference's shutter hides nothing of the moving series.
+            curPix.removeShutter()
+            // Nor do its calibrated ultrasound regions measure it. A length is
+            // taken with the spacing of the grid, the one the series was
+            // resampled with, which is then no longer that of a region.
+            curPix.horos_usRegions = nil
+            if curPix.measurementScaleSource == .ultrasound { curPix.measurementScaleSource = .unknown }
 
             curPix.imageObjectID = originalPix.imageObjectID
             curPix.srcFile = originalPix.srcFile
@@ -116,15 +135,19 @@ extension ITKTransform {
             curPix.yearOld = originalPix.yearOld
             curPix.yearOldAcquisition = originalPix.yearOldAcquisition
 
-            curPix.annotationsDictionary = originalPix.annotationsDictionary
+            // The lines of the corners as the moving series has them. They are
+            // not emptied to be built again: that happens when an image is read
+            // from its file, and this one has its pixels already. What they say
+            // of the place (position, thickness, orientation, number) is read
+            // from the slice as it is drawn, so it is the reference's; the
+            // DICOM fields of the place are written again with the slice's.
+            curPix.takeAnnotations(from: originalPix, placed: true)
             curPix.annotationsDBFields = originalPix.annotationsDBFields
 
             newPixList.add(curPix)
             if let dicomObject = originalViewer.fileList()?.firstObject {
                 newFileList.add(dicomObject)
             }
-
-            curPix.reloadAnnotations()
         }
 
         let new2DViewer: ViewerController?
@@ -146,6 +169,11 @@ extension ITKTransform {
         // viewer releases itself when its window closes: keep it, as the
         // former code did.
         if let new2DViewer { _ = Unmanaged.passRetained(new2DViewer) }
+
+        // Its pixels are no file's: they are not read again from the files its
+        // slices name, no key image is marked in them, and its zoom, pan and
+        // flips are not saved as those of the moving series.
+        new2DViewer?.setPostprocessed(true)
 
         new2DViewer?.window?.makeKeyAndOrderFront(self)
         new2DViewer?.setWL(wl, ww: ww)

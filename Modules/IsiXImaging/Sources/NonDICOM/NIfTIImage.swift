@@ -39,6 +39,7 @@
 
 import Accelerate
 import Foundation
+import simd
 
 /// What DCMPix decides about a NIfTI-1 image once nifti1_io has read it.
 public enum NIfTIImage {
@@ -93,6 +94,35 @@ public enum NIfTIImage {
         return true
     }
 
+    /// Convert scalar samples for display. A zero slope disables both fields.
+    /// The raw voxel reader and RGB24 conversion never apply this transform.
+    public static func scaledFloats(_ voxels: UnsafeRawPointer, datatype: Int16, count: Int,
+                                    slope: Float, intercept: Float, into values: UnsafeMutablePointer<Float>) -> Bool {
+        guard count > 0, slope.isFinite, slope != 0, intercept.isFinite, slope != 1 || intercept != 0 else {
+            return floats(voxels, datatype: datatype, count: count, into: values)
+        }
+
+        // Preserve low bits when a large offset is removed from wide samples.
+        func scale<T>(_ type: T.Type, asDouble: (T) -> Double) {
+            let source = voxels.assumingMemoryBound(to: type)
+            for i in 0..<count {
+                values[i] = Float(Double(intercept).addingProduct(Double(slope), asDouble(source[i])))
+            }
+        }
+        switch datatype {
+        case 8: scale(Int32.self, asDouble: Double.init)
+        case 768: scale(UInt32.self, asDouble: Double.init)
+        case 1024: scale(Int64.self, asDouble: Double.init)
+        case 1280: scale(UInt64.self, asDouble: Double.init)
+        case 64: scale(Double.self) { $0 }
+        default:
+            guard floats(voxels, datatype: datatype, count: count, into: values) else { return false }
+            var multiplier = slope, offset = intercept
+            vDSP_vsmsa(values, 1, &multiplier, &offset, values, 1, vDSP_Length(count))
+        }
+        return true
+    }
+
     /// RGB24 voxels as four bytes a pixel, alpha (zero) first.
     public static func argb(_ rgb: UnsafePointer<UInt8>, count: Int, into argb: UnsafeMutablePointer<UInt8>) {
         for i in 0..<Swift.max(count, 0) {
@@ -101,6 +131,45 @@ public enum NIfTIImage {
             argb[4 * i + 2] = rgb[3 * i + 1]
             argb[4 * i + 3] = rgb[3 * i + 2]
         }
+    }
+
+    public struct Geometry {
+        public let spacing: SIMD3<Double>
+        public let interval: Double
+        public let origin: SIMD3<Double>?
+        public let orientation: [Double]?
+    }
+
+    /// NIfTI maps voxel centres to RAS coordinates. The viewer uses LPS in
+    /// millimetres. Keep the voxel order and transform the axes and origin.
+    public static func geometry(pixdim: SIMD3<Float>, units: Int32, frame: Int,
+                                qform: [Float]?, sform: [Float]?) -> Geometry {
+        let millimetres: Double
+        switch units & 7 {
+        case 1: millimetres = 1000
+        case 3: millimetres = 0.001
+        default: millimetres = 1 // Millimetres or unspecified spatial units.
+        }
+        // Prefer scanner coordinates as before. A singular or nonfinite
+        // transform cannot place a stack, so try the other one if available.
+        for matrix in [qform, sform].compactMap({ $0 }) {
+            guard matrix.count == 12, matrix.allSatisfy(\.isFinite) else { continue }
+            func column(_ n: Int) -> SIMD3<Double> {
+                SIMD3(-Double(matrix[n]), -Double(matrix[n + 4]), Double(matrix[n + 8])) * millimetres
+            }
+            let i = column(0), j = column(1), k = column(2)
+            let spacing = SIMD3(simd_length(i), simd_length(j), simd_length(k))
+            let normal = simd_cross(i, j)
+            guard simd_length(normal) > 0 else { continue }
+            let interval = simd_dot(simd_normalize(normal), k)
+            guard abs(interval) > 0 else { continue }
+            let row = i / spacing.x, columnAxis = j / spacing.y
+            return Geometry(spacing: spacing, interval: interval, origin: column(3) + Double(frame) * k,
+                            orientation: [row.x, row.y, row.z, columnAxis.x, columnAxis.y, columnAxis.z])
+        }
+        // Without a transform there is spacing but no patient-space origin.
+        let spacing = SIMD3<Double>(pixdim) * millimetres
+        return Geometry(spacing: spacing, interval: spacing.z, origin: nil, orientation: nil)
     }
 
     /// How a NIfTI frame is placed, from the codes of its i and j axes.

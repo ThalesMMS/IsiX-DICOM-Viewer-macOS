@@ -42,8 +42,7 @@ import IsiXROI
 
 // The region growing of the calcium scoring window: a click grows a ROI between
 // the lower and upper thresholds from the seed, on the current image, through
-// ITKSegmentation3D; an older plain ROI it overlaps is deleted; the vessel's
-// ROIs are coloured and summed in the table.
+// ITKSegmentation3D. Only a confirmed result can replace a scored lesion.
 extension CalciumScoringWindowController {
 
     /// The name of the ROI a preview grows.
@@ -59,24 +58,53 @@ extension CalciumScoringWindowController {
         computeROIs(withName: roiName, addROIs: true)
     }
 
-    /// Grows the ROI `name` from the seed; with `addROIs`, adds the ROIs of
-    /// that name to the vessel's, colours them and updates the totals.
+    /// Takes the previews off every image and time point, by their name and
+    /// the mark this window gives its masks: an undo or a redo puts a copy in
+    /// place of the one it grew.
+    func discardPreview() {
+        guard let viewer else { return }
+        let name = Self.previewName, lesions: NSMutableSet = rois
+        let isPreview: (ROI) -> Bool = {
+            $0.type == .tPlain && $0.displayCalciumScoring && !$0.locked && $0.name == name && !lesions.contains($0)
+        }
+        let timePoints = (0..<Int(viewer.horos_maxMovieIndex)).filter { timePoint in
+            ViewerROISlices(viewer, movie: timePoint)?.all.contains { $0.contains(where: isPreview) } ?? false
+        }
+        guard !timePoints.isEmpty else { return }
+        viewer.imageView()?.stopROIEditingForce(true)
+        for timePoint in timePoints {
+            ViewerROIEdits.remove(from: viewer, movie: timePoint, matching: isPreview)
+        }
+        viewer.imageView()?.needsDisplay = true
+    }
+
+    /// Grows one mask from the seed and either previews or scores that mask.
     @objc(computeROIsWithName:addROIs:)
     func computeROIs(withName name: String!, addROIs: Bool) {
         guard let viewer else { return }
-        viewer.roiDelete(withName: Self.previewName)
+        discardPreview()
 
         if startingPoint.x == 0 && startingPoint.y == 0 {
             return
         }
 
+        if addROIs {
+            // A lesion that came in without this window hearing of it, saved
+            // on the time point shown among them, is replaced as one of its own.
+            readROIs(adding: Int32(viewer.curMovieIndex()))
+        }
+        defer { if addROIs { updateTotals() } }
+
         let slice = Int(viewer.imageView()?.curImage ?? 0)
 
         if let itk = ITKSegmentation3D(viewer.pixList(), viewer.volumePtr(), slice) {
+            // A click that marks nothing leaves no undo step, and pushes no other out.
+            if addROIs { ViewerUndoQueue.gestureBegan(in: viewer, drawing: nil) }
+            defer { if addROIs { ViewerUndoQueue.gestureEnded(in: viewer, drawing: nil) } }
             NSLog("Lower Threshold: %d", lowerThreshold)
             let parametersArray = [NSNumber(value: lowerThreshold), NSNumber(value: upperThreshold)]
 
-            let temporaryName = String(format: "%ld", Int(UInt(Date.timeIntervalSinceReferenceDate)))
+            let temporaryName = UUID().uuidString
 
             itk.regionGrowing3D(viewer,
                                 nil,
@@ -93,36 +121,25 @@ extension CalciumScoringWindowController {
                                 temporaryName,
                                 false)
 
-            // Check that there are no overlaping ROIs
-            let newROI = deleteROIsOverlapping(roiNamed: temporaryName, in: viewer)
-
-            newROI?.name = name
-        }
-
-        let roiList = viewer.rois(withName: name) as? [ROI] ?? []
-        let vesselNames = Self.defaultVesselNames
-        for roi in roiList {
+            guard let roi = grownROI(named: temporaryName, in: viewer, committing: addROIs) else { return }
+            roi.name = name
             roi.displayCalciumScoring = true
             if addROIs {
                 rois.add(roi)
-                let colour = CalciumScoringColor.color(roiName: roi.name ?? "", leftCoronary: vesselNames[0],
+                let vesselNames = Self.defaultVesselNames
+                let colour = CalciumScoringColor.color(roiName: Self.vessel(of: roi), leftCoronary: vesselNames[0],
                                                        leftAnteriorDescending: vesselNames[1], leftCircumflex: vesselNames[2],
                                                        rightCoronary: vesselNames[3])
                 roi.rgbcolor = RGBColor(red: colour.red, green: colour.green, blue: colour.blue)
             }
         }
-
-        if addROIs {
-            updateTotals()
-        }
     }
 
-    /// The ROI the region growing has just made, named `temporaryName` (the
-    /// last of that name), after deleting each other plain ROI of the image
-    /// that shares a pixel with it.
-    private func deleteROIsOverlapping(roiNamed temporaryName: String, in viewer: ViewerController) -> ROI? {
+    /// The mask just grown, after the lesions it replaces are deleted; nil, and
+    /// no mask left, when nothing grew or a locked lesion is in its place.
+    private func grownROI(named temporaryName: String, in viewer: ViewerController, committing: Bool) -> ROI? {
         let roiList = viewer.imageView()?.curRoiList as? [ROI] ?? []
-        guard let newROI = roiList.last(where: { ($0.name as NSString?)?.isEqual(to: temporaryName) ?? false }),
+        guard let newROI = roiList.last(where: { $0.name == temporaryName }),
               let pix = viewer.imageView()?.curDCM else { return nil }
 
         let newRoiRect = NSRect(x: CGFloat(newROI.textureUpLeftCornerX), y: CGFloat(newROI.textureUpLeftCornerY),
@@ -136,13 +153,21 @@ extension CalciumScoringWindowController {
             free(newRoiValues)
         }
 
-        var roisToDelete: [ROI] = []
+        // From a point under the threshold the mask grown has no pixel.
+        guard numberOfValues > 0 else {
+            viewer.delete(newROI)
+            return nil
+        }
 
-        for r in roiList where r.type == .tPlain && r !== newROI {
+        let replacements = CalciumScoringOverlap.replacements(
+            among: roiList, committing: committing,
+            belongsToScore: { $0 !== newROI && $0.type == .tPlain && rois.contains($0) },
+            isLocked: { $0.locked }
+        ) { r in
             let roiRect = NSRect(x: CGFloat(r.textureUpLeftCornerX), y: CGFloat(r.textureUpLeftCornerY),
                                  width: CGFloat(r.textureWidth), height: CGFloat(r.textureHeight))
 
-            guard NSIntersectsRect(roiRect, newRoiRect) else { continue }
+            guard NSIntersectsRect(roiRect, newRoiRect) else { return false }
 
             var l: UnsafeMutablePointer<Float>?
             var n = 0
@@ -157,32 +182,46 @@ extension CalciumScoringWindowController {
             free(l)
             free(nRV)
 
-            if intersect {
-                // Delete this ROI
-                roisToDelete.append(r)
-            }
+            return intersect
         }
 
-        for r in roisToDelete {
+        guard let replacements else {
+            viewer.delete(newROI)
+            return nil
+        }
+        for r in replacements {
             viewer.delete(r)
         }
 
         return newROI
     }
 
+    /// Has the columns of the tables in `view` show a dash for a value that is
+    /// not known, on screen and in the report.
+    static func showDashes(in view: NSView?) {
+        guard let view else { return }
+        for column in (view as? NSTableView)?.tableColumns ?? [] {
+            ((column.dataCell as? NSCell)?.formatter as? NumberFormatter)?.attributedStringForNotANumber = NSAttributedString(string: "—")
+        }
+        view.subviews.forEach { showDashes(in: $0) }
+    }
+
     /// Sums the score, mass and volume of each vessel's ROIs, at the lower
-    /// threshold, into the table and the totals.
+    /// threshold, into the table and the totals. A vessel of a lesion that has
+    /// no row gets one, so that no lesion is left out of the total. The sums of
+    /// a vessel with a lesion on a slice without thickness are not known.
     @objc(updateTotals)
     func updateTotals() {
+        let lesions = Dictionary(grouping: rois.allObjects.compactMap { $0 as? ROI }) { Self.vessel(of: $0) }
+        lesions.keys.sorted().forEach { addVessel($0) }
         let rows = (vessels as? [NSMutableDictionary]) ?? []
         let rowNames = rows.map { $0.object(forKey: "vesselName") as? String ?? "" }
-        let allROIs = rois.allObjects as NSArray
         let threshold = lowerThreshold
 
         let result = CalciumScoreTotals.compute(rowNames: rowNames, totalName: NSLocalizedString("Total", comment: "")) { vesselName in
-            let filteredROIs = allROIs.filtered(using: NSPredicate(format: "name like %@", vesselName))
-            return filteredROIs.compactMap { $0 as? ROI }.map { roi in
+            (lesions[vesselName] ?? []).map { roi in
                 roi.calciumThreshold = threshold
+                guard roi.calciumSliceThickness != nil else { return .unknown }
                 return CalciumScoreSums(score: roi.calciumScore(), mass: roi.calciumMass(), volume: roi.calciumVolume())
             }
         }
@@ -193,7 +232,8 @@ extension CalciumScoringWindowController {
             row.setValue(NSNumber(value: sums.mass), forKey: "mass")
             row.setValue(NSNumber(value: sums.volume), forKey: "volume")
         }
-        if let total = result.total {
+        if let sums = result.total {
+            let total = sums.isKnown ? sums : .zero
             totalCalciumScore = total.score
             totalCalciumMass = total.mass
             totalCalciumVolume = total.volume

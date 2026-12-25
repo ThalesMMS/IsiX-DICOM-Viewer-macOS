@@ -251,6 +251,49 @@ struct DICOMNodeStoreTests {
         #expect(samePropertyList(try #require(preferences.object(forKey: "SERVERS")), [StoredDICOMNodes.locations]))
     }
 
+    /// Hand-made lists, and those of earlier versions, name neither Activated
+    /// nor retrieveMode: they are written as a listing would leave them, so
+    /// that the listing each write brings about writes nothing.
+    @Test func aSyncedListIsWrittenNormalizedAndOnce() throws {
+        let preferences = MemoryPreferences(["SERVERS": [StoredDICOMNodes.locations]])
+        let store = DICOMNodeStore(preferences: preferences)
+        let list: [Any] = [["AETitle": "A", "Address": "a.example", "Port": "104", "CMOVE": true] as [String: Any], StoredDICOMNodes.legacy,
+                           StoredDICOMNodes.unusual]
+        store.replaceDICOMNodes(withSyncedList: list)
+        let written = try #require(preferences.object(forKey: "SERVERS") as? [Any])
+        #expect(written.count == 3)
+        #expect(samePropertyList(written[0], ["AETitle": "A", "Address": "a.example", "Port": "104", "Activated": true,
+                                              "retrieveMode": 0] as [String: Any]))
+        #expect(preferences.writes == ["SERVERS"])
+        #expect(store.normalizedDICOMNodes().map(\.retrieveModeValue) == [0, 1, 0])
+        store.replaceDICOMNodes(withSyncedList: list)
+        _ = store.normalizedDICOMNodes()
+        #expect(preferences.writes == ["SERVERS"])
+        // Another list, a shorter one, and an empty one are written.
+        store.replaceDICOMNodes(withSyncedList: Array(list.dropLast()))
+        store.replaceDICOMNodes(withSyncedList: [])
+        #expect(preferences.writes.count == 3 && store.dicomNodes().isEmpty)
+        // What is not a node in the stored list is not a match for the synced one.
+        let odd = MemoryPreferences(["SERVERS": [StoredDICOMNodes.locations, "not a node"]])
+        DICOMNodeStore(preferences: odd).replaceDICOMNodes(withSyncedList: [StoredDICOMNodes.locations])
+        #expect(odd.writes == ["SERVERS"])
+    }
+
+    @Test func listingsSyncOnceInTheInterval() throws {
+        var schedule = DICOMNodeSyncSchedule()
+        let (one, other) = (URL(string: "https://example/nodes.plist"), URL(string: "https://example/others.plist"))
+        let start = ContinuousClock.now
+        let first = (0..<20).map { schedule.isDue(syncs: true, url: one, now: start + .seconds($0)) }
+        #expect(first == [true] + Array(repeating: false, count: 19))
+        // Another address, or the option turned off and on, does not wait.
+        let changed = [other, other, one].map { schedule.isDue(syncs: true, url: $0, now: start + .seconds(20)) }
+        #expect(changed == [true, false, true])
+        let turned = [false, true, true].map { schedule.isDue(syncs: $0, url: one, now: start + .seconds(21)) }
+        #expect(turned == [false, true, false])
+        let later = [320, 321, 322].map { schedule.isDue(syncs: true, url: one, now: start + .seconds($0)) }
+        #expect(later == [false, true, false])
+    }
+
     @Test func listSettings() {
         let store = DICOMNodeStore(preferences: MemoryPreferences(["syncDICOMNodes": true, "searchDICOMBonjour": false,
                                                                    "syncDICOMNodesURL": "https://example/nodes.plist"]))

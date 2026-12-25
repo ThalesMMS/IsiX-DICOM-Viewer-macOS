@@ -103,6 +103,10 @@ import Testing
         var unbalanced = mail
         unbalanced.recipients = "Name <a@example.test"
         #expect(failure(unbalanced) == .smtp(.invalidAddress))
+        // An address stored before the portal refused it.
+        var injected = mail
+        injected.recipients = "a@example.test>\r\nRCPT TO:<b@example.test"
+        #expect(failure(injected) == .smtp(.invalidAddress))
         #expect(failure(mail) == nil)
     }
 

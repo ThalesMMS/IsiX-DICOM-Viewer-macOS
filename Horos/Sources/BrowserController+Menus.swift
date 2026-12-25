@@ -62,32 +62,27 @@ extension BrowserController {
 
     @objc(validateMenuItem:)
     public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        browserToolbar.validateMenuItem(menuItem)
+        reports.appliesToFrontImageWindow(menuItem) ?? browserToolbar.validateMenuItem(menuItem)
     }
 
     // MARK: - Locking studies
 
     @objc(unlockStudies:)
     @IBAction func unlockStudies(_ sender: Any!) {
-        let outline = horos_databaseOutline
-        for row in outline?.selectedRowIndexes ?? IndexSet() {
-            let object = outline?.item(atRow: row) as? NSObject
-            if StudyLocking.unlocks(type: object?.value(forKey: "type"), locked: { object?.value(forKey: "lockedStudy") }) {
-                object?.setValue(NSNumber(value: false), forKey: "lockedStudy")
-            }
-        }
-        refreshDatabase(self)
+        writeLock(false, where: StudyLocking.unlocks)
     }
 
     @objc(lockStudies:)
     @IBAction func lockStudies(_ sender: Any!) {
+        writeLock(true, where: StudyLocking.locks)
+    }
+
+    /// Writes the lock of the selected studies that `changes` accepts.
+    private func writeLock(_ locked: Bool, where changes: (_ type: Any?, _ locked: () -> Any?) -> Bool) {
         let outline = horos_databaseOutline
-        for row in outline?.selectedRowIndexes ?? IndexSet() {
-            let object = outline?.item(atRow: row) as? NSObject
-            if StudyLocking.locks(type: object?.value(forKey: "type"), locked: { object?.value(forKey: "lockedStudy") }) {
-                object?.setValue(NSNumber(value: true), forKey: "lockedStudy")
-            }
-        }
+        let studies = (outline?.selectedRowIndexes ?? IndexSet()).compactMap { outline?.item(atRow: $0) as? NSObject }
+            .filter { study in changes(study.value(forKey: "type"), { study.value(forKey: "lockedStudy") }) }
+        StudyListRowWriter.write(studies.map { .init(row: $0, key: "lockedStudy", value: NSNumber(value: locked)) }, shown: database)
         refreshDatabase(self)
     }
 }

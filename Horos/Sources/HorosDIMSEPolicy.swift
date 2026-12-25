@@ -19,11 +19,11 @@ import Foundation
 @objc(HorosDIMSEPolicy)
 public final class HorosDIMSEPolicy: NSObject {
     @objc public static let compiledLibraryPath = "DCMTK"
-    @objc public static let compiledLibraryVersion = "3.7.0+"
+    @objc public static let compiledLibraryVersion = "3.7.1+"
     @objc public static let bundledToolsPath = "DCMTK"
-    @objc public static let bundledToolsVersion = "3.7.0+"
+    @objc public static let bundledToolsVersion = "3.7.1+"
     @objc public static let donorDCMTKVersion = "3.7.0"
-    @objc public static let implementationClassUID = "1.2.276.0.7230010.3.0.3.7.0"
+    @objc public static let implementationClassUID = "1.2.276.0.7230010.3.0.3.7.1"
     @objc public static let licenseIdentifier = "dcmtk"
     @objc public static let cmakeToolsTree = bundledToolsPath
     @objc public static let compiledAppTree = compiledLibraryPath

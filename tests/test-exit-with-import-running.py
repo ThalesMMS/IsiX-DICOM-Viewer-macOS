@@ -139,7 +139,7 @@ check(-1 < leaves < way_out.find('if quit.phase == .idle { gate.reopen() }'),
 reopening = body(lifecycle, 'func finishTerminationToReopen(_ sender: Any?)')
 check(-1 < reopening.find('reopensAtOnce = true') < reopening.find('finishTermination(sender)') < reopening.find('reopensAtOnce = false'),
       'a quit that reopens at once does not leave the incoming folder to the copy that opens')
-check('preferences[DatabasePreferences.keepsIncomingFolderFiles] || reopensAtOnce' in body(lifecycle, 'func willTerminate()'),
+check('reopensAtOnce: reopensAtOnce,' in body(lifecycle, 'private func clearReceptionFolders(of database:'),
       'what waits in the incoming folder goes to the Trash when the application is about to open again on it')
 check('quit: { self.finishTerminationToReopen(sender) }' in body(lifecycle, 'private func restart(_ sender: Any?, agree:'),
       'a restart for a setting puts what waits in the incoming folder in the Trash')

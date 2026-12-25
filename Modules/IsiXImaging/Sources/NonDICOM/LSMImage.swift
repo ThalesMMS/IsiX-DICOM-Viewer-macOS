@@ -40,8 +40,8 @@
 import Foundation
 
 /// A Zeiss LSM file: a little-endian TIFF whose directories alternate images
-/// and thumbnails, read directly as DCMPix did (not through libtiff, which it
-/// uses only for a compressed 8-bit image).
+/// and thumbnails, read directly as DCMPix did. The strips of a compressed one
+/// are decoded by libtiff (`CompressedPage`).
 public enum LSMImage {
     /// One 12-byte entry of a directory: its tag and the 32-bit count and value.
     struct Entry {
@@ -70,6 +70,8 @@ public enum LSMImage {
         public var compression: Int32 = 0
         /// Whether the first directory has a compression tag (its value was logged).
         public var compressionTagged = false
+        /// Whether the strips have to be decoded: neither untagged nor 1, "none".
+        public var isCompressed: Bool { compression != 0 && compression != 1 }
         public var lsmInfo: Int32 = 0
         /// Why the file is not read further, if it is not.
         public var refusal: String?
@@ -79,24 +81,37 @@ public enum LSMImage {
     public static func layout(_ file: NonDICOMFileBytes, frame: Int, channel: Int) -> Layout {
         var layout = Layout()
         var entry = [UInt8](repeating: 0, count: 12)
-        func readEntry(at offset: Int) -> Entry {
-            entry.withUnsafeMutableBytes { _ = file.read($0.baseAddress!, at: offset, count: 12) }
+        /// Entry `k` of `directory`, the bytes of a directory after its count.
+        func readEntry(_ k: Int, of directory: NonDICOMFileBytes) -> Entry {
+            entry.withUnsafeMutableBytes { _ = directory.read($0.baseAddress!, at: 12 * k, count: 12) }
             return Entry(entry)
         }
 
         // The directories, until the frame's: thumbnails (subfile type not 0) are not counted.
+        // A file cut short still tells the frames of the whole one, and its last
+        // directory may point past the end: a frame that is not there is refused.
         var position: Int32 = 8
-        var count16: UInt16 = 0
-        var nextOffset: UInt32 = 0
+        var directories: Set<Int32> = []
         var channels: Int32 = 0, stripOffsets: Int32 = 0
         var goodFrames = 0
         var visited = 0
-        repeat {
-            count16 = file.uint16(at: Int(position), fallback: count16)
-            let entries = Int(count16)
+        var found = false
+        var lastByte: UInt8 = 0
+        while position != 0 {
+            guard directories.insert(position).inserted else {
+                layout.refusal = "LoadLSM: the directories of the file go round in a circle before frame \(frame)"
+                return layout
+            }
+            // The whole table of entries has to be there. Past the end the count reads as none.
+            let entries = Int(file.uint16(at: Int(position)))
+            let directory = file.section(at: Int(position) + 2, count: 12 * entries + 4)
+            guard entries > 0, directory.read(&lastByte, at: 12 * entries - 1, count: 1) == 1 else {
+                layout.refusal = "LoadLSM: the file ends before the directory of frame \(frame)"
+                return layout
+            }
             var subfileType: Int32 = -1
             for k in 0..<entries {
-                let e = readEntry(at: Int(position) + 2 + 12 * k)
+                let e = readEntry(k, of: directory)
                 switch e.tag {
                 case 254: subfileType = e.value
                 case 273:
@@ -122,20 +137,24 @@ public enum LSMImage {
                         layout.imageOffset = Int(Int32(bitPattern: offset))
                     }
                     layout.directory = visited
+                    found = true
                     break
                 }
                 goodFrames += 1
             }
-            nextOffset = file.uint32(at: Int(position) + 2 + 12 * entries, fallback: nextOffset)
-            position = Int32(bitPattern: nextOffset)
+            position = Int32(bitPattern: directory.uint32(at: 12 * entries))
             visited += 1
-        } while position != 0
-        layout.directory = visited
+        }
+        guard found else {
+            layout.refusal = "LoadLSM: the file has \(goodFrames) images, and no frame \(frame)"
+            return layout
+        }
 
         // The first directory in detail.
-        let firstEntries = Int(file.uint16(at: 8, fallback: count16))
+        let firstEntries = Int(file.uint16(at: 8))
+        let firstDirectory = file.section(at: 10, count: 12 * firstEntries)
         for k in 0..<firstEntries {
-            let e = readEntry(at: 10 + 12 * k)
+            let e = readEntry(k, of: firstDirectory)
             switch e.tag {
             case 254:
                 if e.value != 0 {
@@ -167,9 +186,59 @@ public enum LSMImage {
              voxelX: file.double(at: offset + 40), voxelY: file.double(at: offset + 48), voxelZ: file.double(at: offset + 56))
     }
 
-    /// `count` pixels from `offset`: bytes or little-endian shorts as 16-bit samples, or little-endian floats.
+    /// Where a channel lies in a page of a compressed LSM once libtiff has decoded
+    /// it: in a plane of its own, or in one sample of each pixel.
+    public struct CompressedPage {
+        /// The plane to decode, whole, and its size.
+        public let plane: UInt16
+        public let planeBytes: Int
+        private let columns: Int, rows: Int
+        private let sampleBytes: Int, pixelBytes: Int, first: Int
+
+        /// Nil for an arrangement that is not read: samples of another width
+        /// than `datatype` says, or a channel the page does not have.
+        public init?(columns: UInt32, rows: UInt32, bits: UInt16, samples: UInt16, planar: UInt16, channel: Int, datatype: Int32) {
+            let width: UInt16 = datatype == 2 ? 16 : datatype == 5 ? 32 : 8
+            guard columns > 0, rows > 0, columns <= Int32.max, rows <= Int32.max, bits == width,
+                  channel >= 0, channel < Int(samples), planar == 1 || planar == 2 else { return nil }
+            self.columns = Int(columns)
+            self.rows = Int(rows)
+            sampleBytes = Int(bits / 8)
+            pixelBytes = planar == 2 ? sampleBytes : sampleBytes * Int(samples)
+            plane = planar == 2 ? UInt16(channel) : 0
+            first = planar == 2 ? 0 : channel * sampleBytes
+            let (bytes, overflow) = (self.columns * self.rows).multipliedReportingOverflow(by: pixelBytes)
+            guard !overflow else { return nil }
+            planeBytes = bytes
+        }
+
+        /// The channel's samples in the first `height` rows of `width` pixels of
+        /// the decoded `plane`, one after the other as an LSM that is not
+        /// compressed holds them. Nil when the page is smaller.
+        public func samples(_ plane: UnsafeRawPointer, width: Int, height: Int) -> Data? {
+            guard width > 0, height > 0, width <= columns, height <= rows else { return nil }
+            var samples = Data(count: width * height * sampleBytes)
+            samples.withUnsafeMutableBytes { out in
+                for y in 0..<height {
+                    let row = plane + y * columns * pixelBytes + first
+                    let place = out.baseAddress! + y * width * sampleBytes
+                    if pixelBytes == sampleBytes {
+                        place.copyMemory(from: row, byteCount: width * sampleBytes)
+                    } else {
+                        for x in 0..<width {
+                            (place + x * sampleBytes).copyMemory(from: row + x * pixelBytes, byteCount: sampleBytes)
+                        }
+                    }
+                }
+            }
+            return samples
+        }
+    }
+
+    /// `count` pixels from `offset`: bytes or little-endian shorts, both unsigned
+    /// in the format, as 16-bit samples, or little-endian floats.
     public enum Pixels {
-        case samples([Int16])
+        case samples([UInt16])
         case floats([Float])
     }
 
@@ -177,9 +246,9 @@ public enum LSMImage {
         let count = Swift.max(count, 0)
         switch datatype {
         case 2:
-            var shorts = [Int16](repeating: 0, count: count)
+            var shorts = [UInt16](repeating: 0, count: count)
             shorts.withUnsafeMutableBytes { _ = file.read($0.baseAddress!, at: offset, count: count * 2) }
-            return .samples(shorts.map { Int16(littleEndian: $0) })
+            return .samples(shorts.map { UInt16(littleEndian: $0) })
         case 5:
             var floats = [UInt32](repeating: 0, count: count)
             floats.withUnsafeMutableBytes { _ = file.read($0.baseAddress!, at: offset, count: count * 4) }
@@ -187,7 +256,7 @@ public enum LSMImage {
         default:
             var bytes = [UInt8](repeating: 0, count: count)
             bytes.withUnsafeMutableBytes { _ = file.read($0.baseAddress!, at: offset, count: count) }
-            return .samples(bytes.map { Int16($0) })
+            return .samples(bytes.map { UInt16($0) })
         }
     }
 }

@@ -159,6 +159,20 @@ public enum GantryTiltCorrection {
         [0, 0, (offset[1] * m[7]).addingProduct(offset[0], m[6]).addingProduct(offset[2], m[8])]
     }
 
+    /// How far, in pixels, a slice's content moves along its rows and columns
+    /// when it is brought onto the model's plane: the part of its `offset` to
+    /// the model's origin that lies within the plane, which its origin loses.
+    /// What is placed by its pixels (overlays, ROIs) goes with it.
+    public static func pixelShift(offset: [Double], model m: [Double], spacingX: Double, spacingY: Double) -> CGVector {
+        func shift(along axis: Int, spacing: Double) -> Double {
+            guard spacing > 0 else { return 0 }
+            let pixels = (0..<3).reduce(0.0) { $0 + offset[$1] * m[axis + $1] } / spacing
+            // The rounding of the origins is no shift.
+            return abs(pixels) < 1e-6 ? 0 : pixels
+        }
+        return CGVector(dx: shift(along: 0, spacing: spacingX), dy: shift(along: 3, spacing: spacingY))
+    }
+
     /// The slice a stack was corrected onto the plane of, told from where its
     /// slices are now (`origins`) and where their files put them
     /// (`fileOrigins`): the one slice that did not move, when every other one

@@ -206,8 +206,7 @@ public final class AnonymizationTagsView: NSView {
         checkBox.font = font
         checkBox.cell?.lineBreakMode = .byTruncatingMiddle
         checkBox.setButtonType(.switch)
-        // -setTitle: took the nil name of a tag missing from the dictionary as "".
-        checkBox.title = tag?.name ?? ""
+        checkBox.title = tag.map(Anonymization.fieldKey(for:)) ?? ""
         addSubview(checkBox)
 
         let textField = N2TextField(frame: .zero)

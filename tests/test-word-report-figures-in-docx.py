@@ -196,7 +196,7 @@ case "guard":
     // guard <copy> <report> <image> <running|quit> then what Word answers: "deaf", "nolist", or the files it has open.
     let image = ReportPreparedImage(path: arguments[4], widthPoints: 340, heightPoints: 255)
     var asked = 0
-    let done = ReportImageInsertion.write([image], intoCopy: arguments[2], ofReportAt: arguments[3], wordIsRunning: arguments[5] == "running", send: { source, _ in
+    let closed = ReportImageInsertion.isClosedInWord(arguments[3], wordIsRunning: arguments[5] == "running", send: { source, _ in
         asked += 1
         guard source == ReportImageInsertion.wordDocumentsScript else { print("FAIL: another script was sent"); exit(1) }
         if arguments.dropFirst(6).first == "deaf" { return nil }
@@ -206,6 +206,7 @@ case "guard":
         for (index, file) in arguments.dropFirst(6).enumerated() { list.insert(NSAppleEventDescriptor(string: file), at: index + 1) }
         return list
     })
+    let done = closed && ReportImageInsertion.write([image], intoCopy: arguments[2])
     print("\(done ? "inserted" : "failed") asked=\(asked) \(done ? "" : ReportImageInsertion.lastErrorMessage())")
 default:
     exit(2)
@@ -215,7 +216,7 @@ default:
 with tempfile.TemporaryDirectory(prefix='horos-word-figures-') as directory:
     work = Path(directory)
     (work / 'main.swift').write_text(program)
-    (work / 'bridge.h').write_text('#include "%s"\n#include "%s"\n' % (
+    (work / 'bridge.h').write_text('#import "%s"\n#include "%s"\n#include "%s"\n' % (root / 'Horos/Sources/HorosReportFileReplacement.h',
         root / 'Horos/Sources/ThirdParty/Libarchive/archive.h', root / 'Horos/Sources/ThirdParty/Libarchive/archive_entry.h'))
     built = subprocess.run(['xcrun', 'swiftc', '-import-objc-header', str(work / 'bridge.h'),
                             *(str(root / 'Horos/Sources' / name) for name in (

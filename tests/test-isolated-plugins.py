@@ -143,6 +143,12 @@ methods = [swift_block(source, source.index(anchor)) for anchor in (
     '    private class func folderRank(of folder',
     '@objc public class func discoverPlugins()',
     '    class func replaceInstalledPlugin(at installed',
+    '    private class func folderChange()',
+    '@objc(installPluginFromPath:)',
+    '    struct Installation {',
+    '    class func installPlugin(at path',
+    '    private static func askForRestart(title',
+    '    class func askForRestartAfterPluginChanges()',
     '@objc(movePluginFromPath:toPath:)',
     '@objc public class func pluginsList()',
     '@objc public class func availabilities()',
@@ -150,9 +156,14 @@ methods = [swift_block(source, source.index(anchor)) for anchor in (
 ) if anchor in source]
 v1 = read('Horos/Sources/PluginManager+IsiXPlugins.swift')
 methods += [swift_block(v1, v1.index(anchor)) for anchor in (
-    '@objc(loadIsiXPluginAtPath:)', '    class func isIsiXPluginCompatible(atPath')]
+    '@objc(loadIsiXPluginAtPath:)', '    class func isIsiXPluginCompatible(atPath', '    class func pluginInstallRefusal(atPath')]
+# The Trash of the user who runs this is not the probe's: its own stands in.
+methods = [method.replace('try FileManager.default.trashItem(at: $0, resultingItemURL: nil)', 'try probeTrash($0)') for method in methods]
+# What the application does with plugins opened from the Finder or chosen with Install Plugin…
+requests = read('Horos/Sources/ExternalRequestHandler.swift')
+opening = swift_block(requests, requests.index('    func installPlugins(_ paths: [Any])'))
 helpers = swift_block(source, source.index('fileprivate enum ObjC {'))
-registry = swift_block(source, source.index('fileprivate enum Registry {'))
+registry = '\n'.join(swift_block(source, source.index(anchor)) for anchor in ('fileprivate enum Registry {', 'fileprivate enum PluginSession {') if anchor in source)
 header = read('Horos/Sources/PluginManager.h')
 declarations = header[header.index('@class PluginManager;') + len('@class PluginManager;'):header.index('#elif __has_include("Horos-Swift.h")')]
 
@@ -229,12 +240,20 @@ import AppKit
 import IsiXPluginLoading
 import IsiXPreferences
 import IsiXStorage
+import Synchronization
 
 REGISTRY
 
 HELPERS
 
 var alerts: [String] = []
+var alertMessages: [String] = []
+let probeTrashFolder = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Trash")
+func probeTrash(_ item: URL) throws {
+    if ProcessInfo.processInfo.arguments.contains("--ProbeTrashRefuses") { throw CocoaError(.fileWriteNoPermission) }
+    try FileManager.default.createDirectory(at: probeTrashFolder, withIntermediateDirectories: true)
+    try FileManager.default.moveItem(at: item, to: probeTrashFolder.appendingPathComponent(item.lastPathComponent))
+}
 var alertButtons: [[String]] = []
 
 ALIASES
@@ -249,6 +268,14 @@ func onMainActorSync<Result>(_ body: @MainActor @Sendable () throws -> Result) r
 }
 // The import command shows its second sheet from the main run loop; the probe opens no window.
 func onMainRunLoop(_ body: @escaping @MainActor @Sendable () -> Void) {}
+func onMainRunLoopSync(_ body: @MainActor () -> Void) { MainActor.assumeIsolated { body() } }
+// The plugin manager's window and the application's menus, rebuilt after an installation.
+final class PluginManagerController: NSWindowController { @objc func refreshPluginList() {} }
+@MainActor final class ProbeRequests {
+    final class Controller { var menusBuiltAfter: [[String]] = []; @MainActor func installPluginMenus() { menusBuiltAfter.append(IsiXPluginHost.requested) } }
+    let controller = Controller()
+OPENING
+}
 // The end of a discovery hands what did not load to PluginsNotLoadedNotice,
 // compiled as it is: it writes its record beside the plugins folders and keeps
 // its alert for the end of the launch, which the probe records and never shows.
@@ -278,6 +305,7 @@ extension ProcessGraph {
         var reason: String
     }
     func loadPlugin(at url: URL) -> Outcome {
+        if url.lastPathComponent == "QAFails.isixplugin" { return Outcome(state: .failed, reason: "It cannot start here.") }
         Self.requested.append(url.lastPathComponent)
         Self.markerDuring.append((try? String(contentsOfFile: PluginManager.crashMarkerPath(), encoding: .utf8)) ?? "")
         return Outcome(state: .loaded, reason: "")
@@ -301,10 +329,13 @@ enum HorosAlertPanel {
     static let alternateResponse = 0
     static let otherResponse = -1
     @discardableResult static func run(title: String?, message: String, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int {
-        alerts.append(title ?? ""); return NSAlertAlternateReturn
+        alertMessages.append(message)
+        // The question before an installation is answered OK.
+        alerts.append(title ?? ""); return title == "Plugins Installation" ? defaultResponse : NSAlertAlternateReturn
     }
     @discardableResult static func runInformational(title: String?, message: String, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int {
         alerts.append(title ?? "")
+        alertMessages.append(message)
         alertButtons.append([defaultButton, alternateButton, otherButton].compactMap { $0 })
         // The default button also for the note of a plugin that was running a
         // command: there it keeps the plugin, and the alternate one disables it.
@@ -313,6 +344,7 @@ enum HorosAlertPanel {
             || title == "Import Plugins from Horos or OsiriX" ? defaultResponse : alternateResponse
     }
     @discardableResult static func runCritical(title: String?, message: String, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int {
+        alertMessages.append(message)
         alerts.append(title ?? ""); return NSAlertAlternateReturn
     }
 }
@@ -349,6 +381,17 @@ if ProcessInfo.processInfo.arguments.contains("--ProbeImportAgain") {
         try PluginManager.replaceInstalledPlugin(at: installed, with: source)
     }
     importLines["failed"] = LegacySupportImportPrompt.lines(of: LegacyPluginImport.Survey(skipped: failed)).leftOut
+    // The installer refuses a bundle of the other format too, whoever hands it one.
+    if let port = (try? FileManager.default.contentsOfDirectory(atPath: PluginManager.userActivePluginsDirectoryPath()))?.first(where: { $0 == "QAPort.isixplugin" }) {
+        let installed = URL(fileURLWithPath: PluginManager.userActivePluginsDirectoryPath()).appendingPathComponent(port)
+        let former = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/Horos/Plugins/QAPort.horosplugin")
+        do {
+            try PluginManager.replaceInstalledPlugin(at: installed, with: former)
+            importLines["refused"] = ["replaced"]
+        } catch {
+            importLines["refused"] = [error.localizedDescription]
+        }
+    }
     let afterwards = again.survey(rules: LegacySupportImportPrompt.pluginRules)
     importLines["additionsAfterwards"] = LegacySupportImportPrompt.lines(of: afterwards).additions
 }
@@ -358,7 +401,31 @@ if ProcessInfo.processInfo.arguments.contains("--ProbeCopyLegacyPlugins") {
         LegacySupportImportPrompt.offerPluginsIfNeeded()
     }
 }
+// A plugin installed from a file in an earlier run: what follows is the next launch.
+if let at = ProcessInfo.processInfo.arguments.firstIndex(of: "--ProbeInstall") {
+    PluginManager.installPlugin(fromPath: ProcessInfo.processInfo.arguments[at + 1])
+}
+let installMessages = alertMessages
+alertMessages = []
+alerts.removeAll { _ in ProcessInfo.processInfo.arguments.contains("--ProbeInstall") }
 PluginManager.discoverPlugins()
+// Plugins opened in this session, after the launch loaded its own.
+var opened: [String: Any] = [:]
+if ProcessInfo.processInfo.arguments.contains("--ProbeOpen") {
+    let arguments = ProcessInfo.processInfo.arguments
+    if let at = arguments.firstIndex(of: "--ProbeDeleteFirst") {
+        try! FileManager.default.removeItem(atPath: (PluginManager.userActivePluginsDirectoryPath() as NSString).appendingPathComponent(arguments[at + 1]))
+    }
+    let before = (alerts.count, alertMessages.count, IsiXPluginHost.requested.count)
+    MainActor.assumeIsolated {
+        _ = NSApplication.shared
+        let requests = ProbeRequests()
+        requests.installPlugins(arguments.indices.filter { arguments[$0] == "--ProbeOpen" }.map { arguments[$0 + 1] })
+        opened["menus"] = requests.controller.menusBuiltAfter.map { Array($0.dropFirst(before.2)) }
+    }
+    opened["alerts"] = Array(alerts.dropFirst(before.0))
+    opened["messages"] = Array(alertMessages.dropFirst(before.1))
+}
 let rows = (PluginManager.pluginsList() ?? []).compactMap { $0 as? NSDictionary }
 let listedPlugins = rows.compactMap { $0["name"] as? String }
 let listedFolders = ProbeListed(), checkedPaths = ProbeChecked()
@@ -383,6 +450,8 @@ let report: [String: Any] = [
     "bundle": Bundle.main.bundleIdentifier ?? "",
     "alerts": alerts,
     "alertButtons": alertButtons,
+    "installMessages": installMessages,
+    "opened": opened,
     "keptForLaunchEnd": keptForLaunchEnd,
     // The bundles the launch did not load, as the record beside the plugins folders keeps them.
     "notLoadedRecord": PluginsNotLoadedNotice.notice.recorded().map { "\(($0.key as NSString).lastPathComponent) \($0.value)" }.sorted(),
@@ -415,7 +484,7 @@ let report: [String: Any] = [
 ]
 let data = try! JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
 print("PROBE-REPORT " + String(data: data, encoding: .utf8)!)
-'''.replace('REGISTRY', registry).replace('ALIASES', aliases).replace('HELPERS', helpers).replace('SECTION', section).replace('METHODS', '\n'.join(methods))
+'''.replace('REGISTRY', registry).replace('ALIASES', aliases).replace('HELPERS', helpers).replace('SECTION', section).replace('OPENING', opening).replace('METHODS', '\n'.join(methods))
 
 
 def snapshot(folder):
@@ -452,7 +521,7 @@ with tempfile.TemporaryDirectory(prefix='horos-isolated-plugins-') as directory:
     notice = root / 'Horos/Sources/PluginsNotLoadedNotice.swift'
     (work / 'PluginsNotLoadedNotice.swift').write_text(notice.read_text(encoding='utf-8') if notice.exists() else '')
     prompt = read('Horos/Sources/LegacySupportImportPrompt.swift')
-    if revision and '.leadsNowhere' not in prompt:
+    if revision and '.otherFormat' not in prompt:
         # Its switch over the module's reasons would not compile with the module as it is now.
         prompt = (root / 'Horos/Sources/LegacySupportImportPrompt.swift').read_text(encoding='utf-8')
     (work / 'LegacySupportImportPrompt.swift').write_text(prompt)
@@ -753,6 +822,14 @@ with tempfile.TemporaryDirectory(prefix='horos-isolated-plugins-') as directory:
     # made is a failure of its own, and the scenario that needed it is not judged.
     probe_architectures = subprocess.run(['lipo', '-archs', str(executable)], capture_output=True, text=True).stdout.split()
     foreign = {'arm64': 'x86_64', 'x86_64': 'arm64'}.get(probe_architectures[0]) if len(probe_architectures) == 1 else None
+    # The Intel-only probe runs under Rosetta on Apple silicon, where the
+    # remedy is the native package. An Intel Mac needs another plugin build.
+    def explains_architecture(reason):
+        if foreign == 'x86_64':
+            return 'The plugin is built for x86_64;' in reason
+        return ('The plugin is built for arm64' in reason
+                and ('Install and open the arm64 version' in reason or 'Intel Mac requires an x86_64 version' in reason))
+
     if foreign is None:
         failures.append(f'the probe is built for {probe_architectures}, not for one known architecture: '
                         'no build this Mac cannot run could be made')
@@ -792,7 +869,7 @@ with tempfile.TemporaryDirectory(prefix='horos-isolated-plugins-') as directory:
         loaded, refused = unrunnable['loadOf'].get('QA.osirixplugin', ''), unrunnable['loadOf'].get('QA.horosplugin', '')
         if not loaded.startswith('2.0 Loaded'):
             failures.append(f'beside a {foreign} build: QA.osirixplugin 2.0 is {loaded!r}')
-        if not refused.startswith('300 Incompatible') or f'The plugin is built for {foreign};' not in refused \
+        if not refused.startswith('300 Incompatible') or not explains_architecture(refused) \
                 or 'QA.osirixplugin (2.0)' not in refused or '(300)' not in refused:
             failures.append(f'beside a {foreign} build: QA.horosplugin 300 is {refused!r}, not incompatible '
                             'with its reason, the one that loads instead and both versions')
@@ -811,7 +888,7 @@ with tempfile.TemporaryDirectory(prefix='horos-isolated-plugins-') as directory:
         prepare=lambda support: foreign_build(support / 'IsiX/Plugins/QA.horosplugin')))
     if alone:
         refused = alone['loadOf'].get('QA.horosplugin', '')
-        if not refused.startswith('300 Incompatible') or f'The plugin is built for {foreign};' not in refused:
+        if not refused.startswith('300 Incompatible') or not explains_architecture(refused):
             failures.append(f'a {foreign} build alone: QA.horosplugin is {refused!r}, not incompatible with its reason')
         if 'QA.horosplugin 300' not in alone.get('notLoadedRecord', []) \
                 or alone.get('keptForLaunchEnd') != ['PluginsNotLoadedNotice']:
@@ -967,6 +1044,156 @@ with tempfile.TemporaryDirectory(prefix='horos-isolated-plugins-') as directory:
             failures.append('import again: the source folder changed')
         if again['alerts']:
             failures.append(f'import again: alerts {again["alerts"]}')
+
+    # A port to the current API in IsiX, at 1.0, and the plugin it was made
+    # from in the Horos folder, at 300: the higher number took the port's place
+    # under the port's name, where the version 1 loader refused it, and neither
+    # loaded. It is left out, with its own reason, the installer refuses the
+    # same exchange, and the port loads.
+    def ported(support):
+        (support / 'IsiX/.ImportLegacyPlugins.json').write_text('[]')
+        shutil.copytree(fixtures / 'QAVersion1.isixplugin', support / 'IsiX/Plugins/QAPort.isixplugin', symlinks=True)
+        shutil.copytree(fixtures / 'QA.osirixplugin', support / 'Horos/Plugins/QAPort.horosplugin')
+    port = scenario('release-import-beside-a-port', RELEASE, False, recovery=False, prepare=ported, extra=['--ProbeImportAgain'])
+    if port:
+        lines = port['importLines']
+        info = plistlib.loads((fixtures / 'QAVersion1.isixplugin/Contents/Info.plist').read_bytes())
+        left = f'QAPort.horosplugin (2.0): IsiX already has QAPort.isixplugin ({info["CFBundleShortVersionString"]}), the same plugin in another format, and keeps it.'
+        if lines.get('additions') != ['QALegacy.horosplugin (1.0)', 'QAStore.osirixplugin (1.0)'] or lines.get('leftOut') != [left]:
+            failures.append(f'beside a port: would copy {lines.get("additions")}, left out {lines.get("leftOut")}')
+        if lines.get('refused') != ['QAPort.horosplugin is a plugin of another format than QAPort.isixplugin and cannot take its place.']:
+            failures.append(f'beside a port: the installer answered {lines.get("refused")}')
+        if snapshot(port['support'] / 'IsiX/Plugins/QAPort.isixplugin') != snapshot(fixtures / 'QAVersion1.isixplugin') \
+                or 'Loaded' not in port['loadOf'].get('QAPort.isixplugin', '') or (port['support'] / 'IsiX/Plugins/QAPort.horosplugin').exists():
+            failures.append(f'beside a port: the port changed or is {port["loadOf"].get("QAPort.isixplugin")!r}')
+        if port['alerts']:
+            failures.append(f'beside a port: alerts {port["alerts"]}')
+
+    # A port to the current API installed over the plugin it was made from, whose
+    # version (2.0) is above the port's (1.0): the confirmation says
+    # it is replaced. Both stayed, with an alert at every launch, and the former
+    # one loaded. Now only the port is left, active or disabled as the plugin
+    # was, the former one is in the Trash and the next launch says nothing.
+    port_bundle, former_bundle = fixtures / 'ports/QAPort.isixplugin', fixtures / 'formers/QAPort.horosplugin'
+    shutil.copytree(fixtures / 'QAVersion1.isixplugin', port_bundle, symlinks=True)
+    shutil.copytree(fixtures / 'QA.osirixplugin', former_bundle)
+
+    def installing(label, bundle, installed, extra=(), locked=False):
+        """Install `bundle` where `installed` maps folders of IsiX to the bundle they hold, then launch."""
+        folder = work / label / 'home/Library/Application Support/IsiX/Plugins'
+
+        def prepare(support):
+            for place, original in installed.items():
+                shutil.copytree(original, support / 'IsiX' / place / original.name, symlinks=True)
+            if locked:
+                folder.chmod(0o555)
+        report = scenario(label, RELEASE, False, recovery=False, prepare=prepare, extra=['--ProbeInstall', str(bundle), *extra])
+        if locked:
+            folder.chmod(0o755)
+        if report:
+            isix = report['support'] / 'IsiX'
+            report['places'] = sorted(str(path.relative_to(isix)) for path in isix.glob('Plugins*/QAPort.*'))
+            trash = report['case'] / 'home/Trash'
+            report['trash'] = sorted(path.name for path in trash.iterdir()) if trash.is_dir() else []
+        return report
+
+    for place in ('Plugins', 'Plugins Disabled'):
+        over = installing('release-port-over-' + place.lower().replace(' ', '-'), port_bundle, {place: former_bundle})
+        if not over:
+            continue
+        if over['places'] != [place + '/QAPort.isixplugin'] or over['trash'] != ['QAPort.horosplugin']:
+            failures.append(f'a port over a plugin of {place}: installed {over["places"]}, in the Trash {over["trash"]}')
+        elif snapshot(over['case'] / 'home/Trash/QAPort.horosplugin') != snapshot(former_bundle):
+            failures.append(f'a port over a plugin of {place}: the former plugin changed on its way to the Trash')
+        if over['installMessages'] or over['alerts']:
+            failures.append(f'a port over a plugin of {place}: said {over["installMessages"]}, and at the next launch {over["alerts"]}')
+        if ('QAPort' in over['loadedPlugins']) != (place == 'Plugins'):
+            failures.append(f'a port over a plugin of {place}: loaded {over["loadedPlugins"]}')
+    # The Trash refuses the former one: it is said, with where it is, and the port is the one that loads.
+    both_left = installing('release-port-over-a-plugin-that-stays', port_bundle, {'Plugins': former_bundle}, extra=['--ProbeTrashRefuses'])
+    if both_left:
+        if both_left['places'] != ['Plugins/QAPort.horosplugin', 'Plugins/QAPort.isixplugin'] or len(both_left['installMessages']) != 1 \
+                or 'both are now installed' not in both_left['installMessages'][0] or '/IsiX/Plugins/QAPort.horosplugin' not in both_left['installMessages'][0]:
+            failures.append(f'a port over a plugin that stays: {both_left["places"]}, said {both_left["installMessages"]}')
+        if ' Loaded' not in both_left['loadOf'].get('QAPort.isixplugin', '') or ' Blocked' not in both_left['loadOf'].get('QAPort.horosplugin', ''):
+            failures.append(f'a port over a plugin that stays: {both_left["loadOf"]}')
+    # The port cannot be published, in a folder that asks for a password not given: the former one stays, whole.
+    refused = installing('release-port-not-published', port_bundle, {'Plugins': former_bundle}, locked=True)
+    if refused and (refused['places'] != ['Plugins/QAPort.horosplugin'] or refused['trash'] or len(refused['installMessages']) != 1
+                    or snapshot(refused['support'] / 'IsiX/Plugins/QAPort.horosplugin') != snapshot(former_bundle)
+                    or 'QAPort' not in refused['loadedPlugins']):
+        failures.append(f'a port not published: {refused["places"]}, Trash {refused["trash"]}, said {refused["installMessages"]}, loaded {refused["loadedPlugins"]}')
+    # The other way round the installation is refused: a former plugin never comes in beside its port, or under its name.
+    back = installing('release-former-over-its-port', former_bundle, {'Plugins Disabled': port_bundle})
+    if back and (back['places'] != ['Plugins Disabled/QAPort.isixplugin'] or back['trash'] or len(back['installMessages']) != 1
+                 or 'QAPort.isixplugin, the version of this plugin for the current plugin API' not in back['installMessages'][0]
+                 or snapshot(back['support'] / 'IsiX/Plugins Disabled/QAPort.isixplugin') != snapshot(port_bundle)):
+        failures.append(f'a former plugin over its port: {back["places"]}, Trash {back["trash"]}, said {back["installMessages"]}')
+
+    # Plugins opened from a file while the application runs. New ones load at
+    # once, before the menus are built again, one time for all of them; one that
+    # fails says why. Before, nothing loaded and nothing was said.
+    RESTART = 'Restart IsiX DICOM Viewer to apply the changes to the plugins.'
+
+    def opening_files(label, bundles, prepare=None, extra=()):
+        return scenario(label, RELEASE, False, recovery=False, prepare=prepare,
+                        extra=[argument for bundle in bundles for argument in ('--ProbeOpen', str(bundle))] + list(extra))
+    fails = fixtures / 'ports/QAFails.isixplugin'
+    shutil.copytree(fixtures / 'QAVersion1.isixplugin', fails, symlinks=True)
+    new = opening_files('release-open-new-plugins', [port_bundle, fixtures / 'QA.osirixplugin', fails])
+    if new:
+        rows = {name: new['loadOf'].get(name, '') for name in ('QAPort.isixplugin', 'QA.osirixplugin', 'QAFails.isixplugin')}
+        if ' Loaded' not in rows['QAPort.isixplugin'] or ' Loaded' not in rows['QA.osirixplugin'] or ' Load failed' not in rows['QAFails.isixplugin']:
+            failures.append(f'new plugins opened: {rows}')
+        if new['opened']['menus'] != [['QAPort.isixplugin']]:
+            failures.append(f'new plugins opened: the menus were built after {new["opened"]["menus"]}')
+        if new['opened']['alerts'] != ['Plugins Installation', 'Plugins Not Loaded'] \
+                or not new['opened']['messages'][-1].endswith('\n\nQAFails.isixplugin\nIt cannot start here.'):
+            failures.append(f'new plugins opened: said {new["opened"]["alerts"]}, {new["opened"]["messages"][-1:]}')
+
+    # Over plugins this session loaded: nothing is loaded over them, their rows
+    # do not say the new version is loaded, and the restart is asked for once.
+    newer = fixtures / 'newer'
+    for name in ('QAVersion1.isixplugin', 'QAOsiriX.osirixplugin'):
+        shutil.copytree(fixtures / name, newer / name, symlinks=True)
+    over_loaded = opening_files('release-open-over-loaded-plugins', sorted(newer.iterdir()))
+    if over_loaded:
+        rows = {name: over_loaded['loadOf'].get(name, '') for name in ('QAVersion1.isixplugin', 'QAOsiriX.osirixplugin')}
+        if not all(' Not loaded: ' in row and 'Restart IsiX DICOM Viewer to load it' in row for row in rows.values()):
+            failures.append(f'over loaded plugins: {rows}')
+        if over_loaded['opened']['alerts'] != ['Plugins Installation', 'Plugins'] or over_loaded['opened']['messages'][-1] != RESTART \
+                or over_loaded['opened']['menus'] != [[]]:
+            failures.append(f'over loaded plugins: {over_loaded["opened"]}')
+
+    # Over a disabled one: it stays disabled, in its folder, and nothing loads.
+    # Both are build 1 of the plugin: the question names their releases, as the
+    # plugins list does.
+    def release_of_port(version):
+        numbered = fixtures / version / 'QAPort.isixplugin'
+        shutil.copytree(port_bundle, numbered, symlinks=True)
+        info = plistlib.loads((numbered / 'Contents/Info.plist').read_bytes())
+        info.update(CFBundleVersion='1', CFBundleShortVersionString=version)
+        (numbered / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+        subprocess.run(['codesign', '--force', '--sign', '-', str(numbered)], check=True, capture_output=True)
+        return numbered
+    installed_port, newer_port = release_of_port('1.0.4'), release_of_port('1.2.0')
+    off = opening_files('release-open-over-a-disabled-plugin', [newer_port],
+                        prepare=lambda support: shutil.copytree(installed_port, support / 'IsiX/Plugins Disabled/QAPort.isixplugin', symlinks=True))
+    if off and (off['opened']['alerts'] != ['Plugins Installation'] or off['opened']['menus'] != [[]] or ' Installed' not in off['loadOf'].get('QAPort.isixplugin', '')
+                or [str(path.relative_to(off['support'] / 'IsiX')) for path in (off['support'] / 'IsiX').glob('Plugins*/QAPort.*')] != ['Plugins Disabled/QAPort.isixplugin']):
+        failures.append(f'over a disabled plugin: {off["opened"]}, {off["loadOf"].get("QAPort.isixplugin")!r}')
+
+    if off and (not off['opened']['messages'][0].endswith('QAPort version 1.0.4 will be replaced by QAPort version 1.2.0.')
+                or not off['loadOf'].get('QAPort.isixplugin', '').startswith('1.2.0 ')):
+        failures.append(f'over a disabled plugin: asked {off["opened"]["messages"][:1]}, listed as {off["loadOf"].get("QAPort.isixplugin")!r}')
+
+    # Deleted in this session and installed again: the deleted one is still
+    # loaded, so this asks for the restart too, and is not taken for a duplicate.
+    again_installed = opening_files('release-open-a-plugin-deleted-in-the-session', [fixtures / 'QAVersion1.isixplugin'],
+                                    extra=['--ProbeDeleteFirst', 'QAVersion1.isixplugin'])
+    if again_installed and (again_installed['opened']['alerts'] != ['Plugins Installation', 'Plugins'] or again_installed['opened']['messages'][-1] != RESTART
+                            or ' Not loaded' not in again_installed['loadOf'].get('QAVersion1.isixplugin', '')):
+        failures.append(f'a plugin deleted in the session: {again_installed["opened"]}, {again_installed["loadOf"].get("QAVersion1.isixplugin")!r}')
 
     # --- symbolic links in the plugins folders of IsiX -------------------------------
     EXCEPTION = '+[PluginManager discoverPlugins]'

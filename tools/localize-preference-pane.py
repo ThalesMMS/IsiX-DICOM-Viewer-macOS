@@ -15,6 +15,7 @@ nothing and fails when a copy is not what this would write.
 """
 from pathlib import Path
 import argparse
+import base64
 import plistlib
 import re
 import subprocess
@@ -24,6 +25,22 @@ ROOT = Path(__file__).resolve().parents[1]
 ATTRIBUTES = ('title', 'label', 'toolTip', 'placeholderString', 'alternateTitle', 'stringValue', 'paletteLabel', 'headerToolTip')
 TEXT = re.compile(r' (%s)="([^"]*)"' % '|'.join(ATTRIBUTES))
 IDENTIFIER = re.compile(r' id="([^"]+)"')
+TITLE = re.compile(r'<string key="title"(?: base64-UTF8="YES")?>.*?</string>', re.S)
+
+
+def logical_lines(text):
+    """Keep one logical line for a title even if translations wrap differently."""
+    lines = ['']
+    offset = 0
+    for match in TITLE.finditer(text):
+        first, *rest = text[offset:match.start()].split('\n')
+        lines[-1] += first
+        lines.extend(rest)
+        lines[-1] += match.group()
+        offset = match.end()
+    first, *rest = text[offset:].split('\n')
+    lines[-1] += first
+    return lines + rest
 
 
 def copies(name):
@@ -42,7 +59,7 @@ def copies(name):
 def committed(path):
     """The lines of a file as the last commit has it, or None when it is new."""
     result = subprocess.run(['git', 'show', f'HEAD:{path.relative_to(ROOT).as_posix()}'], cwd=ROOT, capture_output=True)
-    return result.stdout.decode('utf-8').split('\n') if result.returncode == 0 else None
+    return logical_lines(result.stdout.decode('utf-8')) if result.returncode == 0 else None
 
 
 def catalog(language):
@@ -65,31 +82,49 @@ def kept(old_base, old_copy):
     translations = {}
     if old_base is None or old_copy is None or len(old_base) != len(old_copy):
         return translations
-    for english_line, translated_line in zip(old_base, old_copy):
+    for index, (english_line, translated_line) in enumerate(zip(old_base, old_copy)):
         identifier = IDENTIFIER.search(english_line)
+        title, translation = TITLE.search(english_line), TITLE.search(translated_line)
+        if title and translation:
+            translations[(index, 'title', title.group())] = translation.group()
         english = dict(TEXT.findall(english_line))
         for attribute, value in TEXT.findall(translated_line):
-            if identifier and attribute in english:
-                translations[(identifier.group(1), attribute, english[attribute])] = value
+            if attribute in english:
+                translations[(identifier.group(1) if identifier else index, attribute, english[attribute])] = value
     return translations
 
 
 def localized(base_lines, translations, strings):
     lines = []
-    for line in base_lines:
+    for index, line in enumerate(base_lines):
         identifier = IDENTIFIER.search(line)
 
         def translate(match):
             attribute, english = match.group(1), match.group(2)
             if not english:
                 return match.group(0)
-            key = (identifier.group(1) if identifier else None, attribute, english)
+            key = (identifier.group(1) if identifier else index, attribute, english)
             if key in translations:
                 return f' {attribute}="{translations[key]}"'
             value = strings.get(unescaped(english))
             return f' {attribute}="{escaped(value)}"' if value else match.group(0)
 
-        lines.append(TEXT.sub(translate, line))
+        def translate_title(match):
+            original = match.group()
+            previous = translations.get((index, 'title', original))
+            if previous:
+                return previous
+            tag, raw = original[:-len('</string>')].split('>', 1)
+            if 'base64-UTF8' in tag:
+                english = base64.b64decode(raw.strip() + '===').decode('utf-8')
+                if english not in strings:
+                    return original
+                encoded = base64.b64encode(strings[english].encode('utf-8')).decode('ascii').rstrip('=')
+                return original.replace(raw.strip(), encoded)
+            english = unescaped(raw)
+            return tag + '>' + escaped(strings[english]).replace('&#10;', '\n') + '</string>' if english in strings else original
+
+        lines.append(TITLE.sub(translate_title, TEXT.sub(translate, line)))
     return lines
 
 
@@ -100,7 +135,7 @@ def main():
     arguments = parser.parse_args()
 
     base, found = copies(arguments.pane)
-    base_lines = base.read_text(encoding='utf-8').split('\n')
+    base_lines = logical_lines(base.read_text(encoding='utf-8'))
     old_base = committed(base)
     stale = []
     for language, path in found.items():

@@ -11,7 +11,9 @@ and compares. Tolerances are fixed here, before any comparison:
 - any other plane: 1e-4 relative to the value range, i.e. the interpolation
   weights agree to better than a ten-thousandth of the contrast.
 
-Also fixed: the pixel-centre convention, the clamp-to-edge rim, a reversed
+Also fixed: a slab as thick as the sample step, which a window opens with, is
+the plane of no thickness in every projection, and one past the step is
+sampled at both ends as thicker ones are; the pixel-centre convention, the clamp-to-edge rim, a reversed
 stack reproducing the forward one for the same world plane, a sheared (gantry
 tilt) affine, refusal of gaps and in-plane displacement, refusal of a texture
 the GPU cannot hold with the dimensions named, an upload after release, and
@@ -26,6 +28,13 @@ memory equals the one returned as Data and a destination too small is refused;
 two engines alternating on two volumes never see each other's pixels; release
 drops the buffer and a new upload makes one again; and reconstructions running
 at once on one engine each get their own buffer and the right pixels.
+
+The times of a 4D series, volumes of one size, are written into one texture:
+three laps over four of them make no other, and every plane of each, along the
+three axes, oblique and through a slab, equals to the bit the one an engine of
+its own gives; voxels changed in a time show when it is uploaded again; a
+volume of other dimensions, of the same count of voxels too, gets a texture of
+its own, and an engine released makes one again.
 """
 import json
 import math
@@ -93,7 +102,8 @@ def oracle(volume, dims, world_to_voxel, plane):
     n = [rs[1] * cs[2] - rs[2] * cs[1], rs[2] * cs[0] - rs[0] * cs[2], rs[0] * cs[1] - rs[1] * cs[0]]
     length = math.sqrt(sum(c * c for c in n)); n = [c / length for c in n]
     thickness, step = plane['thickness'], plane['sampleStep']
-    count = max(2, math.ceil(thickness / step - 1e-9) + 1) if thickness > 0 else 1
+    # A slab no thicker than the step, a thousandth over included, is the plane at its middle.
+    count = max(2, math.ceil(thickness / step - 1e-9) + 1) if thickness > step * 1.001 else 1
     slab = [n[a] * (thickness / (count - 1)) for a in range(3)] if count > 1 else [0, 0, 0]
     result = []
     for y in range(plane['height']):
@@ -176,6 +186,14 @@ func vec(_ v: SIMD3<Float>) -> [Double] { [Double(v.x), Double(v.y), Double(v.z)
         try run("mean", "phantom", iso, origin: SIMD3(0, 0, 4), row: SIMD3(1, 0, 0), column: SIMD3(0, 1, 0), width: W, height: H, thickness: 4, step: 1, projection: .mean)
         try run("mean-fine", "phantom", iso, origin: SIMD3(0.3, 0.2, 4.1), row: SIMD3(1, 0, 0), column: SIMD3(0, 1, 0), width: W, height: H, thickness: 3, step: 0.4, projection: .mean)
         try run("edge-mean", "phantom", iso, origin: SIMD3(0, 0, 0), row: SIMD3(1, 0, 0), column: SIMD3(0, 1, 0), width: W, height: H, thickness: 6, step: 1, projection: .mean)
+        // The slab a window opens with, as thick as the step: the plane at its middle, whatever the projection.
+        for (suffix, step) in [("", Float(1)), ("-0.7", Float(0.7))] {
+            for (name, projection) in [("thin-mip", ResliceProjection.maximum), ("thin-minip", .minimum), ("thin-mean", .mean)] {
+                try run(name + suffix, "phantom", iso, origin: SIMD3(0.3, 0.2, 4.3), row: SIMD3(1, 0, 0), column: SIMD3(0, 1, 0), width: W, height: H, thickness: step, step: step, projection: projection)
+            }
+        }
+        try run("single", "phantom", iso, origin: SIMD3(0.3, 0.2, 4.3), row: SIMD3(1, 0, 0), column: SIMD3(0, 1, 0), width: W, height: H)
+        try run("past-step", "phantom", iso, origin: SIMD3(0.3, 0.2, 4.3), row: SIMD3(1, 0, 0), column: SIMD3(0, 1, 0), width: W, height: H, thickness: 1.01, step: 1, projection: .maximum)
         try run("outside", "phantom", iso, origin: SIMD3(0, 0, 40), row: SIMD3(1, 0, 0), column: SIMD3(0, 1, 0), width: 4, height: 3, background: -1024)
         try run("oblique-slab", "phantom", iso, origin: SIMD3(3, 2, 2), row: SIMD3(c, 0, -c), column: SIMD3(0, 1, 0), width: 9, height: H, thickness: 2.5, step: 0.5, projection: .maximum)
 
@@ -329,6 +347,46 @@ func vec(_ v: SIMD3<Float>) -> [Double] { [Double(v.x), Double(v.y), Double(v.z)
         messages["reuseCycles"] = cycles ? "yes" : "no"
         messages["reuseCycleAllocations"] = "\(reuse.outputAllocations - beforeCycles)"
 
+        // The times of a 4D series, one texture for all of them.
+        let cine = try MPRMetalReslicer(device: device, backend: backend)
+        let planes = [
+            small,
+            try ReslicePlane(origin: SIMD3(0, 5.5, 0), rowStep: SIMD3(1, 0, 0), columnStep: SIMD3(0, 0, 1), width: W, height: D, thickness: 0, sampleStep: 1, projection: .maximum, background: -1),
+            try ReslicePlane(origin: SIMD3(7.25, 0, 0), rowStep: SIMD3(0, 0, 1), columnStep: SIMD3(0, 1, 0), width: D, height: H, thickness: 0, sampleStep: 1, projection: .maximum, background: -1),
+            try ReslicePlane(origin: SIMD3(1, 1, 1), rowStep: SIMD3(c, 0, c), columnStep: SIMD3(0, 1, 0), width: 10, height: H, thickness: 4, sampleStep: 0.5, projection: .mean, background: -1),
+        ]
+        func time(_ index: Int, w: Int = W, h: Int = H, d: Int = D) throws -> ResliceVolume {
+            try ResliceVolume(width: w, height: h, depth: d, voxels: voxels(w, h, d) { phantom($0, $1, $2) * Float(index + 1) }, voxelToWorld: matrix_identity_float4x4)
+        }
+        func alone(_ volume: ResliceVolume) throws -> [Data] {
+            let engine = try MPRMetalReslicer(device: device, backend: backend)
+            try engine.upload(volume)
+            return try planes.map { try engine.reslice($0) }
+        }
+        let times = try (0..<4).map { try time($0) }, expectedPlanes = try times.map { try alone($0) }
+        var cineSame = Set(expectedPlanes.map { $0[0] }).count == 4
+        for _ in 0..<3 {
+            for (volume, expected) in zip(times, expectedPlanes) {
+                try cine.upload(volume)
+                if try planes.map({ try cine.reslice($0) }) != expected { cineSame = false }
+            }
+        }
+        messages["cineSame"] = cineSame ? "yes" : "no"
+        messages["cineTextures"] = "\(cine.volumeTextures)"
+        let edited = try time(7)
+        try cine.upload(edited)
+        messages["cineEdited"] = try planes.map({ try cine.reslice($0) }) == alone(edited) ? "yes" : "no"
+        var resized = true
+        for volume in [try time(1, w: H, h: W), try time(2, d: D - 1), try time(3)] {
+            try cine.upload(volume)
+            if try planes.map({ try cine.reslice($0) }) != alone(volume) || cine.volumeBytes != volume.voxels.count { resized = false }
+        }
+        messages["cineResized"] = resized ? "yes" : "no"
+        messages["cineResizedTextures"] = "\(cine.volumeTextures)"
+        cine.release()
+        try cine.upload(times[0])
+        messages["cineReleased"] = try planes.map({ try cine.reslice($0) }) == expectedPlanes[0] && cine.volumeTextures == 5 ? "yes" : "no"
+
         // Reconstructions at once on one engine.
         let concurrent = try MPRMetalReslicer(device: device, backend: backend)
         try concurrent.upload(rampVolume)
@@ -464,6 +522,11 @@ def verify(payload):
     # The reversed stack and the forward one describe the same world; the
     # same world plane must give the same pixels.
     by_name = {case['name']: case['values'] for case in payload['cases']}
+    for name in ('thin-mip', 'thin-minip', 'thin-mean', 'thin-mip-0.7', 'thin-minip-0.7', 'thin-mean-0.7'):
+        if by_name[name] != by_name['single']:
+            failures.append(f'{name}: a slab as thick as the sample step is not the plane of no thickness')
+    if by_name['past-step'] == by_name['single']:
+        failures.append('a slab thicker than the sample step lost its projection')
     if max(abs(a - b) for a, b in zip(by_name['reversed-axial'], by_name['aniso-axial'])) > 1e-3:
         failures.append('a reversed acquisition changed the pixels of the same world plane')
 
@@ -506,6 +569,15 @@ def verify(payload):
                          ('reuseTwoEngines', 'two engines saw each other\'s pixels'),
                          ('reuseCycles', 'release kept the output buffer or a new upload gave other pixels'),
                          ('reuseConcurrent', 'reconstructions at once on one engine got the wrong pixels')):
+        if m[key] != 'yes':
+            failures.append(message)
+    if m['cineTextures'] != '1' or m['cineResizedTextures'] != '4':
+        failures.append('three laps over four times made %s textures, not one; three volumes of other dimensions then made %d'
+                        % (m['cineTextures'], int(m['cineResizedTextures']) - int(m['cineTextures'])))
+    for key, message in (('cineSame', 'a plane of a time differs from the one an engine of its own gives'),
+                         ('cineEdited', 'voxels changed in a time do not show when it is uploaded again'),
+                         ('cineResized', 'a volume of other dimensions is resliced wrong after a 4D series'),
+                         ('cineReleased', 'an engine released does not show a time again')):
         if m[key] != 'yes':
             failures.append(message)
     if 'destination holds' not in m['reuseShortDestination']:

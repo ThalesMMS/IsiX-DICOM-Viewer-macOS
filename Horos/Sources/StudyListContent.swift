@@ -38,6 +38,8 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import CoreData
+import IsiXContracts
 import IsiXDICOMNetwork
 import IsiXDatabase
 import IsiXPreferences
@@ -62,6 +64,12 @@ enum StudyListItem {
         return (item as? DCMTKStudyQueryNode)?.patientUID()
     }
 
+    /// The patient of a row: of the study, for a series.
+    static func patientUID(ofRow item: Any) -> String? {
+        if let series = item as? DicomSeries { return series.study?.patientUID }
+        return patientUID(item)
+    }
+
     static func patientID(_ item: Any) -> String? {
         if let study = item as? DicomStudy { return study.patientID }
         return (item as? DCMTKQueryNode)?.patientID()
@@ -75,6 +83,24 @@ enum StudyListItem {
     static func files(_ item: Any) -> Int32 {
         if let study = item as? DicomStudy { return study.noFiles()?.int32Value ?? 0 }
         return (item as? DCMTKStudyQueryNode)?.noFiles()?.int32Value ?? 0
+    }
+
+    /// How many of the files `distant`, a study as a node lists it, has are here
+    /// in `item`, a row of the same study. A ROI, a report or an image made on
+    /// this computer does not stand for one that did not come. On the queue of
+    /// the study's context; `count` when it was read before.
+    static func filesHere(_ item: Any, of distant: Any?, count: LocalFileCount? = nil) -> Int32 {
+        guard let study = item as? DicomStudy else { return rawFiles(item) }
+        let node = distant as? DCMTKStudyQueryNode, reported = Int(node?.noFiles()?.int32Value ?? 0)
+        return Int32(clamping: (count ?? study.localFileCount).here(reported: reported) { node?.lastRetrieveStands(reported: reported) ?? false })
+    }
+
+    /// Whether `distant`, a study as a node lists it, has files that `item`, a
+    /// row of the same study, has not: what the list and the web portal prefer
+    /// or retrieve it for.
+    static func hasMoreFiles(_ distant: Any?, than item: Any) -> Bool {
+        guard let distant else { return false }
+        return filesHere(item, of: distant) < files(distant)
     }
 
     static func isExpanded(_ item: Any) -> Bool {
@@ -145,15 +171,16 @@ final class AlbumCountsAccess: Sendable {
     /// What the status line under the list says of the list, as its last
     /// refresh found it.
     private var listDescription = ""
-    /// The colour the nib gave the status line, which it has again once the
-    /// notice of an opening is gone.
-    private var listDescriptionColor: NSColor?
 
-    /// The album, and its database, of the list the last refresh built
-    /// (compared only), and the second try of a refresh whose fetch failed.
-    private var listedAlbum: AlbumLayoutKey?
-    private var listedDatabase: ObjectIdentifier?
+    /// What the list the last refresh built was asked for, and the second try
+    /// of a refresh whose fetch failed.
+    private var listed: ListRequest?
+    private var entireDatabaseCount: Task<Void, Never>?
     private var failedRefreshRetry = FailedRefreshRetry()
+
+    /// What the list showed when the index of a shared database was replaced,
+    /// until the refresh that shows the new one.
+    private var heldList: HeldOutlineList?
 
     /// The other databases the rows of the list come from, those a search
     /// across the databases added (FederatedListOrigins). Nothing else keeps
@@ -201,30 +228,56 @@ final class AlbumCountsAccess: Sendable {
         return CoreDataAlbumStore(database: database).albumID(named: albumName)
     }
 
-    /// Selects the album's row, when the table has it.
-    func selectAlbumRow(_ album: DicomAlbum) {
-        if let index = albumRows().firstIndex(where: { ($0 as AnyObject) === album }) {
-            albumTable?.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+    /// Selects the album's row, when the table has it, and answers whether it has.
+    @discardableResult
+    func selectAlbumRow(_ album: DicomAlbum) -> Bool {
+        guard let albumTable, let index = albumRows().firstIndex(where: { ($0 as AnyObject) === album }) else { return false }
+        albumTable.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        return true
+    }
+
+    private var selectedAlbum: DicomAlbum? { album(atRow: albumTable?.selectedRow ?? -1) }
+
+    /// Shows the albums as the database has them now, some added, renamed or
+    /// deleted, with `album` selected. The albums are sorted by name and the table
+    /// keeps the row selected, which another album may have by now. `sameList`: it
+    /// was selected already, and the search and the time interval stay, whatever
+    /// the settings say of an album selected.
+    private func reloadAlbums(selecting album: DicomAlbum?, sameList: Bool = true) {
+        catalog.forgetAlbums()
+        albumTable?.reloadData()
+        guard let album else { return }
+        if sameList {
+            BrowserController.searchKeptForDatabase.whileWorking { selectAlbumRow(album) }
+        } else {
+            let row = albumTable?.selectedRow
+            // In the row of the album selected before, sorted after it now, the
+            // table has no change to tell of, and the list is of another album.
+            if selectAlbumRow(album), albumTable?.selectedRow == row {
+                browser.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification, object: albumTable))
+            }
         }
+        // The table tells of another row, not of another name in the same one, and
+        // the imports and the nodes ask for the album selected by its name.
+        if selectedAlbum === album { browser.selectedAlbumName = album.name }
     }
 
     /// Selects the albums of that name.
-    /// Answers whether an album has that name.
+    /// Answers whether a row has an album of that name.
     @discardableResult
     func selectAlbum(named name: String?) -> Bool {
         var found = false
         for album in database.map({ CoreDataAlbumStore(database: $0).fetchAlbums() }) ?? [] where BrowserObjC.literallyEqual(album.name, name) {
-            selectAlbumRow(album)
-            found = true
+            if selectAlbumRow(album) { found = true }
         }
         return found
     }
 
     /// Adds the default albums the database lacks.
     func addDefaultAlbums() {
+        let selected = selectedAlbum
         database?.addDefaultAlbums()
-        catalog.forgetAlbums()
-        _ = albums()
+        reloadAlbums(selecting: selected)
         refreshAlbums()
     }
 
@@ -244,7 +297,9 @@ final class AlbumCountsAccess: Sendable {
     /// Asks for a name and adds an album under it.
     func addAlbum() {
         guard runAlbumNameSheet(), let database else { return }
+        let selected = selectedAlbum
         CoreDataAlbumStore(database: database).addAlbum(named: browser.horos_newAlbumName?.stringValue ?? "")
+        reloadAlbums(selecting: selected)
         refreshAlbums()
         browser.outlineViewRefresh()
     }
@@ -265,6 +320,7 @@ final class AlbumCountsAccess: Sendable {
         guard returnCode == NSApplication.ModalResponse.stop.rawValue, let database else { return }
 
         let controller = sheet.windowController as? SmartWindowController
+        let selected = selectedAlbum
         // What the album edited was, read before the editor's name is stored.
         let formerName = existing?.name
         let wasSmart = existing?.smartAlbum?.boolValue ?? false
@@ -276,26 +332,25 @@ final class AlbumCountsAccess: Sendable {
         if existing != nil, database.isLocal() {
             PACSOnDemandAlbumFilters(preferences: preferences).albumRenamed(from: formerName, isSmart: wasSmart, to: album?.name)
         }
-        albumTable?.reloadData()
-        if let album { selectAlbumRow(album) }
-        catalog.forgetAlbums()
-        if let album { selectAlbumRow(album) }
+        reloadAlbums(selecting: album, sameList: album === selected)
 
         browser.outlineViewRefresh()
         refreshAlbums()
     }
 
-    /// Edits the selected album: the smart album sheet for a smart album, the
-    /// name sheet for the others.
-    func editSelectedAlbum() {
-        guard let row = albumTable?.selectedRow, row > 0, let database, database.isLocal(), let album = album(atRow: row) else { return }
+    /// Edits the album of a row, not the database's: the smart album sheet for
+    /// a smart album, the name sheet for the others.
+    func editAlbum(atRow row: Int?) {
+        guard let row, row > 0, let database, database.isLocal(), let album = album(atRow: row) else { return }
 
         if album.smartAlbum?.boolValue == true {
             let controller = SmartWindowController(database: database, browserWindow: processGraph.browserWindow)
-            guard let sheet = controller.window else { return }
+            // Before its window: the sheet chooses between the rows and the
+            // text of the filter as its nib loads.
             controller.name = album.name
             controller.predicate = NSPredicate(format: album.predicateString ?? "")
             controller.album = album
+            guard let sheet = controller.window else { return }
             browser.window?.beginSheet(sheet) { returnCode in
                 self.smartAlbumSheetEnded(sheet, returnCode: returnCode.rawValue, album: album)
                 _ = controller
@@ -305,12 +360,11 @@ final class AlbumCountsAccess: Sendable {
 
         browser.horos_newAlbumName?.stringValue = album.name ?? ""
         guard runAlbumNameSheet() else { return }
+        let selected = selectedAlbum
         guard CoreDataAlbumStore(database: database).rename(album, to: browser.horos_newAlbumName?.stringValue ?? "") else { return }
-        // An album that is not listed is not selected.
-        if let index = albumRows().firstIndex(where: { ($0 as AnyObject) === album }) {
-            albumTable?.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
-            albumTable?.reloadData()
-        }
+        reloadAlbums(selecting: album, sameList: album === selected)
+        refreshAlbums()
+        browser.outlineViewRefresh()
     }
 
     /// Deletes the album; asks first unless it is an empty album.
@@ -324,7 +378,7 @@ final class AlbumCountsAccess: Sendable {
                                                    otherButton: nil) == HorosAlertPanel.defaultResponse else { return }
         }
         guard let database else { return }
-        let name = album.name
+        let name = album.name, selected = selectedAlbum
         CoreDataAlbumStore(database: database).delete(album) {
             catalog.forgetAlbums()
             catalog.forgetCounts()
@@ -337,8 +391,55 @@ final class AlbumCountsAccess: Sendable {
         if database.isLocal(), album.isDeleted || album.managedObjectContext == nil {
             PACSOnDemandAlbumFilters(preferences: preferences).albumDeleted(named: name, isSmart: isSmart)
         }
+        // In the place of the album selected, deleted, the table selects the next one.
+        reloadAlbums(selecting: selected === album ? selectedAlbum : selected)
         refreshAlbums()
         browser.outlineViewRefresh()
+    }
+
+    // MARK: The albums file
+
+    /// Writes the albums to the file the person chose, and says why when it was
+    /// not written.
+    func saveAlbumsFile(toPath path: String) {
+        guard let database else { return }
+        do {
+            guard try CoreDataAlbumStore(database: database).exportAlbumsFile(toPath: path) == 0 else { return }
+            tell(NSLocalizedString("There are no albums to save.", comment: "Save Albums, in a database without albums"))
+        } catch {
+            tell(NSLocalizedString("The albums were not saved.", comment: "Save Albums, followed by the reason"), because: error)
+        }
+    }
+
+    /// Adds the albums of the file the person chose or dropped, and says how many
+    /// came in, or why none did.
+    func importAlbumsFile(atPath path: String) {
+        guard let database else { return }
+        do {
+            let selected = selectedAlbum
+            let imported = try CoreDataAlbumStore(database: database).importAlbumsFile(atPath: path)
+            reloadAlbums(selecting: selected)
+            refreshAlbums()
+            browser.outlineViewRefresh()
+            tell(String(format: NSLocalizedString("Albums added: %1$ld\nAlbums already in the database: %2$ld", comment: "Import Albums, once the file was read; followed by the numbers of albums"),
+                        imported.added, imported.found), style: .informational)
+        } catch {
+            tell(NSLocalizedString("The albums were not imported.", comment: "Import Albums, followed by the reason"), because: error)
+        }
+    }
+
+    /// An alert on the window of the browser, which does not hold the work of
+    /// the application while it is open.
+    private func tell(_ message: String, because error: (any Error)? = nil, style: NSAlert.Style = .warning) {
+        let alert = NSAlert()
+        alert.alertStyle = style
+        alert.messageText = message
+        alert.informativeText = error?.localizedDescription ?? ""
+        if let window = browser.window {
+            alert.beginSheetModal(for: window)
+        } else {
+            alert.runModal()
+        }
     }
 
     // MARK: The albums table
@@ -456,6 +557,21 @@ final class AlbumCountsAccess: Sendable {
     private enum AlbumLayoutKey: Equatable {
         case database
         case album(NSManagedObjectID)
+    }
+
+    /// What the user asks the list for (compared only). A refresh for the same
+    /// is not the user's: the database changed, or the time passed.
+    private struct ListRequest: Equatable {
+        let album: AlbumLayoutKey
+        /// The filter of a smart album as it is written, without its dates.
+        let albumFilter: String?
+        let database: ObjectIdentifier?
+        /// The time interval chosen: its item of the menu, whose dates follow
+        /// the time, with the dates when the user gives them.
+        let interval: Int32
+        let intervalStart: Date?, intervalEnd: Date?
+        let modality: String?
+        let search: String?, test: String?
     }
 
     private func layoutKey(of item: Any?) -> AlbumLayoutKey {
@@ -619,6 +735,35 @@ final class AlbumCountsAccess: Sendable {
         }
     }
 
+    private static func heldRow(_ item: Any, besides database: DicomDatabase) -> HeldOutlineRow? {
+        OutlineSelectionRestore.identifier(for: item).map {
+            HeldOutlineRow(identifier: $0, origin: FederatedStudySearch.origin(of: item, besides: database)?.baseDirPath,
+                           patientUID: StudyListItem.patientUID(ofRow: item))
+        }
+    }
+
+    /// Keeps the selection, the open rows and the position of the list, whose
+    /// objects are about to go with the index of the shared database shown:
+    /// the refresh that lists the new index puts them back.
+    func holdList() {
+        guard let outline = browser.horos_databaseOutline, let database, heldList?.database !== database else { return }
+        if let raised = HorosObjCException.caught({
+            self.heldList = HeldOutlineList(outline, of: database, thumbnails: self.browser.previewPane.selectedThumbnails(),
+                                            describe: { Self.heldRow($0, besides: database) })
+        }) {
+            BrowserObjC.log(raised, stack: true, "-[BrowserController willChangeContext]")
+        }
+    }
+
+    /// Whether the list waits for the series of a study of a node, asked in
+    /// the middle of the expansion of its row: the whole refresh is then done
+    /// after it, since it also expands rows and selects them again.
+    private func waitsForChildren(whileHidden: Bool) -> Bool {
+        guard let wait = browser.horos_databaseOutline?.childrenWait, wait.isWaiting else { return false }
+        wait.hold(once: "refresh \(whileHidden)") { [weak self] in _ = self?.refresh(whileHidden: whileHidden) }
+        return true
+    }
+
     /// Builds the 'root' array of the outline: the studies of the album, the
     /// time interval, the modality and the search, with the distant studies
     /// found for them, sorted, a patient's other studies with each when
@@ -639,18 +784,24 @@ final class AlbumCountsAccess: Sendable {
 
         guard let databaseOutline = browser.horos_databaseOutline else { return nil }
         if !BrowserController.horos_loadingIsOver { return nil }
+        if waitsForChildren(whileHidden: whileHidden) { return nil }
         if !whileHidden && preferences[NetworkPreferences.hidesListenerErrors] {
             if browser.window?.isVisible != true { return nil }
         }
 
+        entireDatabaseCount?.cancel()
+        entireDatabaseCount = nil
         let database = self.database
         var description = ""
         var exception: String?
         // The step that failed, for the log; nil when none did.
         var failure: String?
 
-        var previousObjects: [Any] = []
-        for index in databaseOutline.selectedRowIndexes {
+        if heldList?.database !== database { heldList = nil }
+        let held = heldList
+
+        var previousObjects: [Any] = held?.rows ?? []
+        for index in held == nil ? databaseOutline.selectedRowIndexes : [] {
             if let item = databaseOutline.item(atRow: index) {
                 previousObjects.append(item)
             }
@@ -667,13 +818,14 @@ final class AlbumCountsAccess: Sendable {
         var smartAlbumName: String?
         var smartAlbumFilter: NSPredicate?
         var albumContent: [Any]?
-        var listAlbum = AlbumLayoutKey.database
+        var listAlbum = AlbumLayoutKey.database, listAlbumFilter: String?
         let selectedAlbumRow = albumTable?.selectedRow ?? 0
         if selectedAlbumRow > 0 {
             if let album = album(atRow: selectedAlbumRow) {
                 listAlbum = layoutKey(of: album)
                 if album.smartAlbum?.boolValue ?? false {
                     smartAlbumName = album.name
+                    listAlbumFilter = album.predicateString
                     smartAlbumFilter = CoreDataAlbumStore.filterPredicate(of: album)
                     let content = database?.objects(forEntity: database?.studyEntity(), predicate: smartAlbumFilter)
                     if content == nil, database != nil { failure = "the fetch of the smart album's studies" }
@@ -751,13 +903,17 @@ final class AlbumCountsAccess: Sendable {
             failure = failure ?? "the building of the list (exception)"
         }
 
-        let listDatabase = database.map(ObjectIdentifier.init)
+        let customInterval = Int(browser.timeIntervalType) == StudyDateInterval.custom
+        let request = ListRequest(album: listAlbum, albumFilter: listAlbumFilter, database: database.map(ObjectIdentifier.init),
+                                  interval: browser.timeIntervalType, intervalStart: customInterval ? timeIntervalStart : nil,
+                                  intervalEnd: customInterval ? timeIntervalEnd : nil, modality: modality,
+                                  search: filterPredicate?.predicateFormat, test: browser.testPredicate?.predicateFormat)
         if let failure {
             // The list that was shown is put back while the second try is
             // awaited, when it is this album's: the second try shows what it
             // finds, even nothing.
             triesAgain(afterFailure: failure)
-            if failedRefreshRetry.isAwaited, previousCount > 0, listedAlbum == listAlbum, listedDatabase == listDatabase {
+            if failedRefreshRetry.isAwaited, previousCount > 0, listed?.album == request.album, listed?.database == request.database {
                 browser.horos_storeOutlineViewArray(previousList)
                 return exception
             }
@@ -766,15 +922,25 @@ final class AlbumCountsAccess: Sendable {
         if (albumTable?.selectedRow ?? 0) > 0 { filtered = true }
 
         let sortDescriptors = StudyListOrder.descriptors(databaseOutline.sortDescriptors)
+        func sortedStudies(_ rows: [Any]) -> [Any] {
+            if let context = database?.managedObjectContext { StudyListOrder.readSeries(of: rows, sortedBy: sortDescriptors, in: context) }
+            return StudyListOrder.sorted(rows, by: sortDescriptors)
+        }
 
         let count = list?.count ?? 0
         var regroupFailure: String?
         if filtered && preferences[DatabasePreferences.keepStudiesOfSamePatientTogether] && count > 0 && count < 500 {
             if let raised = HorosObjCException.caught({
                 if preferences[DatabasePreferences.keepStudiesOfSamePatientTogetherAndGrouped] {
-                    let sorted = StudyListItem.sorted(list ?? [], by: sortDescriptors)
-                    list = groupedByPatient(sorted, in: database)
+                    let sorted = sortedStudies(list ?? [])
+                    list = sorted
                     browser.horos_setOriginalOutlineViewArray(sorted)
+                    do {
+                        list = try groupedByPatient(sorted, in: database)
+                    } catch {
+                        NSLog("**** executeFetchRequest: %@", error as NSError)
+                        regroupFailure = "the fetch of the patients' other studies"
+                    }
                 } else {
                     // A row without a patient UID asks for no other study, a
                     // study of a node merged above is not in the database
@@ -783,16 +949,20 @@ final class AlbumCountsAccess: Sendable {
                     // the fetch fails.
                     let listed = list ?? []
                     browser.horos_setOriginalOutlineViewArray(listed)
-                    var fetched: [Any]? = []
-                    if let patientPredicate = SamePatientStudies.predicate(patientUIDs: listed.map(StudyListItem.patientUID)) {
-                        fetched = database?.objects(forEntity: database?.studyEntity(), predicate: patientPredicate)
-                        if fetched == nil, database != nil { regroupFailure = "the fetch of the patients' other studies" }
+                    var fetched: [Any]?
+                    if let context = database?.managedObjectContext {
+                        do {
+                            fetched = try SamePatientStudies.studies(ofPatients: listed.map { StudyListItem.patientUID($0) }, in: context)
+                        } catch {
+                            NSLog("**** executeFetchRequest: %@", error as NSError)
+                            regroupFailure = "the fetch of the patients' other studies"
+                        }
                     }
-                    let rows = SamePatientStudies.rows(listed: listed, fetched: fetched, patientUID: StudyListItem.patientUID,
+                    let rows = SamePatientStudies.rows(listed: listed, fetched: fetched, patientUID: { StudyListItem.patientUID($0) },
                                                        distant: { $0 is DCMTKStudyQueryNode },
                                                        federated: { FederatedStudySearch.origin(of: $0, besides: database) != nil },
                                                        studyUID: StudyListItem.studyInstanceUID)
-                    list = StudyListItem.sorted(rows, by: sortDescriptors)
+                    list = sortedStudies(rows)
                 }
             }) {
                 BrowserObjC.log(raised, stack: true, "-[BrowserController outlineViewRefresh]")
@@ -800,7 +970,7 @@ final class AlbumCountsAccess: Sendable {
             }
         } else {
             browser.horos_setOriginalOutlineViewArray(nil)
-            list = list.map { StudyListItem.sorted($0, by: sortDescriptors) }
+            list = list.map(sortedStudies)
         }
 
         let timelineEvents = browser.surgicalProcedureTimelineEvents() as? [[String: Any]] ?? []
@@ -831,8 +1001,9 @@ final class AlbumCountsAccess: Sendable {
             let held: [Any] = (list ?? []) + (browser.horos_originalOutlineViewArray ?? [])
             federatedOrigins = FederatedListOrigins.kept(rows: held, origin: { FederatedStudySearch.origin(of: $0, besides: database) })
         }
-        listedAlbum = listAlbum
-        listedDatabase = listDatabase
+        // The update of a shared database is nobody's either.
+        let automatic = held != nil || listed == request
+        listed = request
         // A refresh counts once: one whose first fetch failed is counted above.
         if failure == nil {
             if let regroupFailure {
@@ -843,10 +1014,16 @@ final class AlbumCountsAccess: Sendable {
         }
         let shown = list ?? []
 
+        OutlineSelectionRestore.willReload(databaseOutline, automatic: automatic)
         databaseOutline.reloadData()
-        browser.horos_comparativeTable?.reloadData()
+        browser.patientHistory.reload()
 
         if let raised = HorosObjCException.caught({
+            // The index of a shared database brings the rows open on the computer
+            // that shares it: those open here stay as they are.
+            for case let study as DicomStudy in shown {
+                if let expanded = held?.isExpanded(study), expanded != StudyListItem.isExpanded(study) { study.expanded = NSNumber(value: expanded) }
+            }
             for obj in shown where StudyListItem.isExpanded(obj) {
                 databaseOutline.expandItem(obj)
             }
@@ -859,12 +1036,16 @@ final class AlbumCountsAccess: Sendable {
             // identity: refreshing a remote index replaces the objects, and
             // -rowForItem: then answers -1, which as an index is NSUIntegerMax. The
             // selection was lost on every refresh and the first patient took its
-            // place. A row that really is gone is simply not selected.
+            // place. A row that really is gone is simply not selected, nor is
+            // another in its place unless the user asked for another list.
             var currentItems: [Any] = []
             for row in 0..<max(databaseOutline.numberOfRows, 0) {
                 currentItems.append(databaseOutline.item(atRow: row) ?? NSNull())
             }
             var rows = OutlineSelectionRestore.rows(matching: OutlineSelectionRestore.identifiers(for: previousObjects), in: currentItems)
+            // An exam and a copy of it have one identifier: only the one that
+            // was selected is.
+            rows = OutlineSelectionRestore.rows(among: rows, listed: currentItems, selected: previousObjects, patient: { StudyListItem.patientUID(ofRow: $0) })
             // A study two databases have is listed once for each, under one
             // identifier: of those rows, the one of the selected row's
             // database. Only a list with rows of other databases, now or
@@ -872,16 +1053,34 @@ final class AlbumCountsAccess: Sendable {
             if !rows.isEmpty, !(federatedOrigins.isEmpty && previousOrigins.isEmpty) {
                 rows = FederatedSelectionRestore.rows(among: rows, listed: currentItems, selected: previousObjects,
                                                       identifier: { OutlineSelectionRestore.identifier(for: $0) },
-                                                      origin: { FederatedStudySearch.origin(of: $0, besides: database)?.baseDirPath })
+                                                      origin: { ($0 as? HeldOutlineRow)?.origin ?? FederatedStudySearch.origin(of: $0, besides: database)?.baseDirPath })
+            }
+            if let held, let database {
+                rows = rows.filteredIndexSet { !held.leftUnselected(Self.heldRow(currentItems[$0], besides: database)) }
+            }
+            if held != nil {
+                // The thumbnails shown are of the objects that went.
+                browser.horos_previousItem = nil
+                browser.previewPane.thumbnailsToSelect = held?.thumbnails ?? []
             }
             if !rows.isEmpty {
                 databaseOutline.selectRowIndexes(rows, byExtendingSelection: false)
+            } else if automatic {
+                OutlineSelectionRestore.selectNone(in: databaseOutline)
             }
         }
 
-        if !shown.isEmpty {
+        // A refresh that failed leaves them for the one that lists the index.
+        if let held, failure == nil {
+            held.scrollBack(databaseOutline)
+            heldList = nil
+        }
+
+        // Also of an empty list, when the exams selected were the last it had.
+        if !shown.isEmpty || (automatic && !previousObjects.isEmpty) {
             browser.announceListSelection()
         }
+        browser.previewPane.thumbnailsToSelect = []
 
         if database?.incomingImportWaitingForSpace == true {
             description = NSLocalizedString("IMPORT PAUSED: free space or reconnect storage; incoming files are preserved. / ", comment: "") + description
@@ -919,19 +1118,46 @@ final class AlbumCountsAccess: Sendable {
     }
 
     /// Writes the status line under the list: the notice of a study that is
-    /// opening and waits for a node, then what the last refresh said of the
-    /// list. The opening calls this when its notice comes or goes, so that it
-    /// shows at once and does not wait for a refresh, nor is lost to one.
-    /// The line is dim; with a notice it takes the colour of the labels, so
-    /// that the answer to a double click is not missed.
+    /// opening and waits for a node, that of a shared database whose server
+    /// does not answer, then what the last refresh said of the list. The
+    /// opening and the updates of a shared database call this when their notice
+    /// comes or goes, so that it shows at once and does not wait for a refresh,
+    /// nor is lost to one. The line is dim; with a notice it takes the colour of
+    /// the labels, so that the answer to a double click is not missed.
     func showDescription() {
         let notice = browser.viewerOpener.openingNotice
-        let description = (notice ?? "") + listDescription
+        let contact = (database as? RemoteDicomDatabase)?.contactNotice
+        let description = (notice ?? "") + (contact?.text ?? "") + listDescription
         guard let line = browser.horos_databaseDescription else { return }
-        line.toolTip = description
+        line.toolTip = [description, contact?.reason ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
         line.stringValue = description
-        if listDescriptionColor == nil { listDescriptionColor = line.textColor }
-        line.textColor = notice == nil ? listDescriptionColor : .labelColor
+        // The nib's own colour is a dark grey, unreadable on a dark window.
+        line.textColor = notice == nil && contact == nil ? .secondaryLabelColor : .labelColor
+    }
+
+    private func countInEntireDatabase(_ filter: NSPredicate, displayed: Int) {
+        browser.horos_distantEntireDBResultCount = 0
+        browser.horos_localEntireDBResultCount = 0
+        guard let database else { return }
+        guard database.isLocal(), let context = database.managedObjectContext,
+              let request = StudyListCount(predicate: filter, context: context) else {
+            let all = database.objects(forEntity: database.studyEntity(), predicate: nil) ?? []
+            let count = all.reduce(into: 0) { if filter.evaluate(with: $1) { $0 += 1 } }
+            browser.horos_localEntireDBResultCount = Int32(truncatingIfNeeded: count)
+            showEntireDatabaseResult(displayed: displayed)
+            return
+        }
+        entireDatabaseCount = Task { @MainActor [weak self, weak browser, weak database] in
+            guard !Task.isCancelled else { return }
+            do {
+                let count = try await request.count()
+                guard !Task.isCancelled, let self, let browser, let database, database === self.database else { return }
+                browser.horos_localEntireDBResultCount = Int32(truncatingIfNeeded: count)
+                self.showEntireDatabaseResult(displayed: displayed)
+            } catch {
+                NSLog("Study list count failed: %@", error as NSError)
+            }
+        }
     }
 
     /// The studies of the album, or of the whole database, the list's
@@ -949,30 +1175,24 @@ final class AlbumCountsAccess: Sendable {
             list = albumContent.filter { predicate.evaluate(with: $0) }
 
             if let filterPredicate {
-                // Entire DB Result
-                browser.horos_distantEntireDBResultCount = 0
-                var all: [Any]?
-                do {
-                    all = try database?.objects(forEntity: database?.studyEntity(), predicate: nil, error: ())
-                } catch {
-                    NSLog("**** executeFetchRequest: %@", error as NSError)
-                }
-                browser.horos_localEntireDBResultCount = Int32(truncatingIfNeeded: all.map { $0.filter { filterPredicate.evaluate(with: $0) }.count } ?? 0)
-                showEntireDatabaseResult(displayed: list?.count ?? 0)
+                countInEntireDatabase(filterPredicate, displayed: list?.count ?? 0)
             }
         } else {
             do {
-                let all = try database?.objects(forEntity: database?.studyEntity(), predicate: nil, error: ())
-                list = all.map { $0.filter { predicate.evaluate(with: $0) } }
+                let useStore = database?.isLocal() == true && StudyListPredicate.evaluation(of: predicate) == .store
+                let all = try database?.objects(forEntity: database?.studyEntity(), predicate: useStore ? predicate : nil, error: ())
+                list = useStore ? all : all.map { $0.filter { predicate.evaluate(with: $0) } }
             } catch {
                 NSLog("**** executeFetchRequest: %@", error as NSError)
                 list = nil
             }
         }
 
-        guard let filterPredicate, let local = list else { return list }
-        let found = FederatedStudySearch(source: .process).found(matching: filterPredicate, excludingDatabasePath: database?.baseDirPath,
-                                                                 user: nil)
+        // The search field triggers federation. Every source must also
+        // honor the list's modality and time interval.
+        guard filterPredicate != nil, let local = list else { return list }
+        let found = FederatedStudySearch(source: .process).found(matching: predicate, excludingDatabasePath: database?.baseDirPath,
+                                                                user: nil)
         let federated: [Any] = found.studies
         guard !federated.isEmpty else { return list }
         origins = found.origins
@@ -1016,13 +1236,21 @@ final class AlbumCountsAccess: Sendable {
             autoretrieve = DatabaseAlbumCatalog.retrievesAutomatically(preferences[WebPortalPreferences.smartAlbumStudiesDICOMNodes], album: smartAlbumName)
         }
 
+        // Counted together, and only if one is compared.
+        let distantUIDs = distant.map(StudyListItem.studyInstanceUID)
+        lazy var counts = HorosLocalQueryReader.localFileCounts(of: local.compactMap { $0 as? DicomStudy }
+            .filter { distantUIDs.contains($0.studyInstanceUID) })
+
         let merge = DistantStudyMerge.list(
-            localUIDs: local.map(StudyListItem.studyInstanceUID), distantUIDs: distant.map(StudyListItem.studyInstanceUID),
+            localUIDs: local.map(StudyListItem.studyInstanceUID), distantUIDs: distantUIDs,
             preferMoreImages: preferences[WebPortalPreferences.prefersStudyWithMoreImages],
             autoretrieve: autoretrieve,
             retrievePartial: preferences[NetworkPreferences.automaticallyRetrievePartialStudies],
             inRetrieveQueue: { retrieves.isRetrieving(studyInstanceUID: StudyListItem.studyInstanceUID(distant[$0])) },
-            localRawFiles: { StudyListItem.rawFiles(local[$0]) },
+            localRawFiles: { row in
+                let study = distantUIDs.firstIndex(of: StudyListItem.studyInstanceUID(local[row])).map { distant[$0] }
+                return StudyListItem.filesHere(local[row], of: study, count: (local[row] as? DicomStudy).flatMap { counts[$0.objectID] })
+            },
             distantRawFiles: { StudyListItem.rawFiles(distant[$0]) },
             distantFiles: { StudyListItem.files(distant[$0]) })
 
@@ -1046,30 +1274,24 @@ final class AlbumCountsAccess: Sendable {
 
     /// Each study of `sorted` followed by the other studies of its patient
     /// the list does not have, the latest first, within the related studies
-    /// limit.
-    private func groupedByPatient(_ sorted: [Any], in database: DicomDatabase?) -> [Any] {
+    /// limit. The studies of all the patients are fetched at once.
+    private func groupedByPatient(_ sorted: [Any], in database: DicomDatabase?) throws -> [Any] {
         let limit = (preferences as? UserDefaults).map(AssociationContract.relatedStudiesLimit(in:)) ?? AssociationContract.defaultRelatedStudiesLimit
-        var relatedStudies: [Int: [Any]] = [:]
-        let rows = StudyListOrder.groupedByPatient(uids: sorted.map(StudyListItem.studyInstanceUID), limit: limit) { index in
-            var found: [Any]?
-            if HorosObjCException.caught({
-                let obj = sorted[index]
-                let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
-                    comparison("patientID", .equalTo, StudyListItem.patientID(obj)),
-                    comparison("studyInstanceUID", .notEqualTo, StudyListItem.studyInstanceUID(obj))])
-                let all = database?.objects(forEntity: database?.studyEntity(), predicate: predicate) ?? []
-                found = StudyListItem.sorted(all, by: [NSSortDescriptor(key: "date", ascending: false)])
-            }) != nil {
-                // object has become unavailable, who cares, we just won't be showing it anymore
-                return nil
-            }
-            relatedStudies[index] = found
-            return found?.map(StudyListItem.studyInstanceUID)
+        let patients = sorted.map { SamePatientStudies.groupedPatientUID(StudyListItem.patientUID($0), patientID: StudyListItem.patientID($0)) }
+        let fetched: [Any] = try database?.managedObjectContext.map { try SamePatientStudies.studies(ofPatients: patients, in: $0) } ?? []
+        let others = StudyListItem.sorted(fetched, by: [NSSortDescriptor(key: "date", ascending: false)])
+        let otherUIDs = others.map(StudyListItem.studyInstanceUID)
+        let uids = sorted.map(StudyListItem.studyInstanceUID)
+        // A study without a study UID is not another one than itself.
+        let relatedStudies = zip(uids, SamePatientStudies.related(to: patients, among: others.map { StudyListItem.patientUID($0) }))
+            .map { uid, related in uid == nil ? related.filter { otherUIDs[$0] != nil } : related }
+        let rows = StudyListOrder.groupedByPatient(uids: uids, limit: limit) { index in
+            relatedStudies[index].map { otherUIDs[$0] }
         }
         return rows.compactMap { row in
             switch row {
             case .study(let index): return sorted[index]
-            case .related(let index, let other): return relatedStudies[index]?[other]
+            case .related(let index, let other): return others[relatedStudies[index][other]]
             }
         }
     }
@@ -1101,7 +1323,7 @@ final class AlbumCountsAccess: Sendable {
             //For filters depending on time....
             refreshAlbums()
             browser.horos_databaseOutline?.reloadData()
-            browser.horos_comparativeTable?.reloadData()
+            browser.patientHistory.reload()
         }
 
         if let query = QueryController.current() {

@@ -10,7 +10,8 @@ stand-in.
 
 The three formats are installed: a version 1 bundle and a plugin made for
 Horos or OsiriX (.horosplugin, .osirixplugin), the latter updated in place
-under the extension it was installed with. A former plugin renamed to
+under the extension it was installed with, and a version 1 bundle beside the
+former plugin of its name, which then goes to the Trash. A former plugin renamed to
 .isixplugin, a bundle of either API for another architecture or with a broken
 signature, and a missing one are refused with an alert, before anything is
 deleted or moved and without any of their code running.
@@ -60,9 +61,12 @@ def swift_block(text, at):
 source = args.source.read_text()
 v1 = (root / 'Horos/Sources/PluginManager+IsiXPlugins.swift').read_text()
 # The atomic installer is replaced by a stand-in that records the destination.
-method = swift_block(source, source.index('@objc(installPluginFromPath:)')).replace('PluginManagerCAPIInstallPlugin(', 'FixtureInstall(')
+method = '\n'.join(swift_block(source, source.index(marker)) for marker in (
+    '@objc(installPluginFromPath:)', '    struct Installation {', '    class func installPlugin(at path'))
+method += '\n' + swift_block(source, source.index('    private class func folderChange()')).replace('PluginManagerCAPIInstallPlugin(', 'FixtureInstall(').replace(
+    'try FileManager.default.trashItem(at: $0, resultingItemURL: nil)', 'trashed.append($0.path)')
 refusal = swift_block(v1, v1.index('    class func pluginInstallRefusal('))
-helpers = swift_block(source, source.index('fileprivate enum ObjC {'))
+helpers = swift_block(source, source.index('fileprivate enum ObjC {')) + '\n' + swift_block(source, source.index('fileprivate enum Registry {'))
 module = sorted((root / 'Modules/IsiXPluginLoading/Sources').glob('*.swift'))
 header = (root / 'Horos/Sources/PluginManager.h').read_bytes().decode('latin1')
 declarations = header[header.index('@class PluginManager;') + len('@class PluginManager;'):header.index('#elif __has_include("Horos-Swift.h")')]
@@ -72,6 +76,9 @@ import AppKit
 
 HELPERS
 
+// No fixture of this test is an alias.
+extension NSString { func resolvingAlias() -> String! { return self as String } }
+var trashed: [String] = []
 var deletions = 0, moves = 0, alerts = 0
 var duplicateInstallations = false, inactiveInstallation = false, insideApplication = false
 var installRoot: NSString = ""
@@ -84,20 +91,30 @@ func FixtureInstall(_ source: String?, _ destination: String?, _ error: NSErrorP
 @objc(HorosArchitectureAudit) final class HorosArchitectureAudit: NSObject {
     @objc(pluginDiagnosisAtPath:) static func pluginDiagnosis(at path: String) -> String? { return nil }
 }
+final class Authentication {
+    func authenticate(_ commands: [Any]!) -> Bool { return false }
+    func executeCommand(_ command: String!, withArgs arguments: [Any]!) -> Bool { return false }
+}
 @objc(PluginManager) final class PluginManager: NSObject {
     @objc class func isPluginBundleSignatureValid(_ path: String!) -> Bool { return PluginManagerCAPISignatureAllowsLoading(path, nil) }
 REFUSAL
     @objc class func pluginsList() -> [Any]! {
+        let name = "QAVersion1.isixplugin"
+        let user = (userActivePluginsDirectoryPath() as NSString).appendingPathComponent(name), app = (appActivePluginsDirectoryPath() as NSString).appendingPathComponent(name)
         if duplicateInstallations {
-            return [["name": "QAVersion1", "availability": "User", "active": true], ["name": "QAVersion1", "availability": "App", "active": true]]
+            return [["entryPath": user, "availability": "User", "active": true], ["entryPath": app, "availability": "App", "active": true]]
         }
         if insideApplication {
-            return [["name": "QAVersion1", "availability": "App", "active": true]]
+            return [["entryPath": app, "availability": "App", "active": true]]
         }
-        return inactiveInstallation ? [["name": "QAVersion1", "availability": "User", "active": false]] : []
+        return inactiveInstallation ? [["entryPath": (userInactivePluginsDirectoryPath() as NSString).appendingPathComponent("QAVersion1.horosplugin"), "availability": "User", "active": false]] : []
     }
     @objc class func availabilities() -> [Any]! { return ["User", "System", "App"] }
+    @objc class func activeDirectories() -> [Any]! { return [userActivePluginsDirectoryPath()!, systemActivePluginsDirectoryPath()!] }
+    @objc class func inactiveDirectories() -> [Any]! { return [userInactivePluginsDirectoryPath()!, systemInactivePluginsDirectoryPath()!] }
     @objc class func deletePlugin(withName name: String!) -> String! { deletions += 1; return nil }
+    // The folders of this test are the user's: no password.
+    class func authentication() -> Authentication? { return nil }
     @objc class func movePlugin(fromPath source: String!, toPath destination: String!) { moves += 1 }
 DIRECTORY_METHODS
 METHOD
@@ -159,7 +176,7 @@ try? FileManager.default.createDirectory(atPath: former, withIntermediateDirecto
 PluginManager.installPlugin(fromPath: root.appendingPathComponent("QAVersion1.isixplugin"))
 check(moves == 2 && lastDestination == (PluginManager.userInactivePluginsDirectoryPath() as NSString).appendingPathComponent("QAVersion1.isixplugin"),
       "An update keeps the inactive location and never takes a former plugin's place: \(lastDestination ?? "nil")")
-check(FileManager.default.fileExists(atPath: former), "The former plugin beside it is left alone")
+check(trashed == [former], "Once the port is in, the plugin it was made from goes to the Trash, and only it: \(trashed)")
 duplicateInstallations = true
 PluginManager.installPlugin(fromPath: root.appendingPathComponent("QAVersion1.isixplugin"))
 check(deletions == 0 && moves == 2 && alerts == rejected.count + 1, "Ambiguous duplicates must be preserved without installing")

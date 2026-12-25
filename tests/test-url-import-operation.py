@@ -102,6 +102,7 @@ HEADER = r'''
 @end
 @interface DicomImage : NSObject
 @property(retain) NSData *compressedSopInstanceUID;
+@property(retain) NSDictionary *series;
 @property(retain) NSString *path;
 + (NSData *)sopInstanceUIDEncode:(NSString *)uid;
 - (NSString *)sopInstanceUID;
@@ -161,6 +162,7 @@ STUB = r'''
         [files moveItemAtPath: path toPath: stored error: NULL];
         DicomImage *image = [DicomImage new];
         image.path = stored;
+        image.series = @{@"seriesDICOMUID": @"1.2.3.4", @"study": @{@"studyInstanceUID": @"1.2.3"}};
         image.compressedSopInstanceUID = [DicomImage sopInstanceUIDEncode: rest];
         if (!root.indexed) { root.indexed = [NSMutableArray array]; root.images = [NSMutableArray array]; }
         [root.indexed addObject: stored];
@@ -195,16 +197,35 @@ final class DicomFile {
         instance = text[magic.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: "\0"))
         if instance!.hasPrefix("repair:") { return nil }
     }
-    func element(forKey key: String) -> Any? { key == "SOPUID" ? instance : nil }
+    func element(forKey key: String) -> Any? {
+        switch key {
+        case "SOPUID": return instance
+        case "studyID": return "1.2.3"
+        case "seriesDICOMUID": return "1.2.3.4"
+        default: return nil
+        }
+    }
 }
 
+struct DICOMTriageFile {
+    let path: String
+    var parsed: DICOMTriageMetadata? {
+        guard let data = FileManager.default.contents(atPath: path),
+              let text = String(data: data, encoding: .isoLatin1), let magic = text.range(of: "DICM") else { return nil }
+        return DICOMTriageMetadata(instance: text[magic.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: "\0")))
+    }
+}
 struct DICOMTriageMetadata {
     let instance: String
-    static func parse(_ data: Data) -> Self? {
-        guard let text = String(data: data, encoding: .isoLatin1), let magic = text.range(of: "DICM") else { return nil }
-        return Self(instance: text[magic.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: "\0")))
+    func string(group: UInt16, element: UInt16) -> String? {
+        switch (group, element) {
+        case (0x0008, 0x0018): return instance
+        case (0x0020, 0x000D): return "1.2.3"
+        // A regrouped series must still be found by instance UID alone.
+        case (0x0020, 0x000E): return "1.2.3.9"
+        default: return nil
+        }
     }
-    func string(group: UInt16, element: UInt16) -> String? { group == 0x0008 && element == 0x0018 ? instance : nil }
 }
 
 struct DatabaseIngest {
@@ -339,8 +360,8 @@ def main():
                 'func publish(_ draft: IngestDraft, preset: IngestPreset) -> IngestPublication {',
                 'func discard(_ draft: IngestDraft) {',
                 'func publishAndImport(_ draft: IngestDraft, preset: IngestPreset, in database: DicomDatabase) -> Verdict {',
-                'private func instanceUID(ofFileAt path: String) -> String? {',
-                'private func storedPath(ofInstance uid: String, in database: DicomDatabase) -> String? {',
+                'private func instanceUID(ofFileAt path: String)',
+                'private func storedPath(ofInstance uid: String,',
                 'func requestImport(of database: DicomDatabase?) {',
                 'func importQueueNow(in database: DicomDatabase?) -> Int {')]
             (work / 'ingest.swift').write_text(INGEST.replace('@MEMBERS@', '\n\n'.join(members)))
@@ -353,6 +374,8 @@ def main():
                             # LogText: what the report tells the log of each URL that brought nothing.
                             str(root / 'Modules/IsiXLogging/Sources/LogText.swift'),
                             str(root / 'Modules/IsiXLogging/Sources/UnifiedLog.swift'),
+                            # What publishing tells the scan of the incoming folder.
+                            str(root / 'Modules/IsiXDatabase/Sources/IncomingArrivals.swift'),
                             str(work / 'ingest.swift'), str(work / 'main.swift'), str(work / 'Database.o'), '-o', str(work / 'check')], check=True)
             run = subprocess.run([str(work / 'check'), 'http://127.0.0.1:%d' % server.server_port, str(work / 'db')],
                                  capture_output=True, text=True, timeout=60)

@@ -174,6 +174,17 @@ extension DCMTKQueryNode {
     /// See `AssociationFailure.toldByGet`.
     static let toldByGetKey = "IsiXGetFailureTold"
 
+    /// Keeps `failure` for the retrieve nobody asked for by hand that is under
+    /// way, which tells it once it has ended; false outside one. What the C-MOVE
+    /// or C-GET answered (`ofTransfer`) says more than a listing or an
+    /// association that failed, and takes its place.
+    @discardableResult
+    private func keepQuietly(_ failure: String, ofTransfer: Bool = false) -> Bool {
+        guard let quietFailure else { return false }
+        quietFailure.modify { if ofTransfer || $0 == nil { $0 = failure } }
+        return true
+    }
+
     /// `failure`, marked as told by the C-GET: the association that carried
     /// the request logs it and does not tell it again as a failed query.
     private static func toldByGet(_ failure: NSError) -> NSError {
@@ -332,6 +343,8 @@ extension DCMTKQueryNode {
         let host = _hostname ?? "", called = calledAETitle ?? ""
         var succeed = true
         var association: IsiXDCMTKAssociation?
+        // A C-GET that asks for its videos again releases this association first.
+        var released = false
         do {
             let parameters = IsiXDCMTKAssociationParameters()
             parameters.callingAETitle = callingAETitle
@@ -339,7 +352,9 @@ extension DCMTKQueryNode {
             parameters.peerHost = host
             parameters.peerPort = _port
             parameters.abstractSyntax = service.rawValue
-            if service.isGet { parameters.preferredTransferSyntax = preferences[NetworkPreferences.preferredSyntaxForIncoming] }
+            if service.isGet {
+                parameters.preferredTransferSyntax = ListenerPreferredSyntax.transferSyntax(code: preferences[NetworkPreferences.preferredSyntaxForIncoming])
+            }
             if let storageRoles { parameters.getStorageRoles = storageRoles.current.rawValue }
             if verifying {
                 // A C-ECHO exchanges no dataset: its context names the
@@ -445,13 +460,19 @@ extension DCMTKQueryNode {
                 condition = dataset.map { cMove(on: association, identifier: $0, destination: destination, quietly: quietly) }
                     ?? IsiXDCMTKError.error(for: .illegalParameter)
             case .getStudyRoot, .getPatientStudyOnly:
-                condition = dataset.map { cGet(on: association, identifier: $0, quietly: quietly) } ?? IsiXDCMTKError.error(for: .illegalParameter)
+                condition = dataset.map { cGet(on: association, parameters: parameters, identifier: $0, quietly: quietly, released: &released) } ?? IsiXDCMTKError.error(for: .illegalParameter)
             case .getPatientRoot:
                 NSLog("Q/R SCU bad Abstract Sytnax: %@", service.rawValue)
             }
 
             // Tear down the association.
-            if condition == nil {
+            if released {
+                // Nothing is left to tear down. What the C-GET told is not told again.
+                if let failure = condition {
+                    throw AssociationFailure(category: .query, reason: "SCU Failed " + failure.conditionDescription,
+                                             toldByGet: (failure as NSError).userInfo[Self.toldByGetKey] != nil)
+                }
+            } else if condition == nil {
                 if _abortAssociation {
                     if verbose { print("Aborting Association") }
                     if let failure = association.closeTransportConnection() {
@@ -479,6 +500,20 @@ extension DCMTKQueryNode {
                 // notice itself, and its retrieve must not take it as delivered
                 // and ask the same node again at once.
                 if service == .moveStudyRoot || service.isGet { succeed = false }
+                // A C-FIND it aborted, or whose connection it closed, has part of
+                // its answers, which stay in the list: a list that says nothing
+                // of it reads as all the node has.
+                if service == .findStudyRoot {
+                    let reason = "The peer aborted the association of a C-FIND: " + failure.conditionDescription
+                    if let abort = association.closeTransportConnection(), verbose { Self.errmsg("Association Abort Failed:\n\(abort.conditionDescription)") }
+                    guard listsForRetrieve else {
+                        throw AssociationFailure(category: .query, reason: reason, translatedReason: "\(NetworkDiagnosis.retrieveExplanation(failure.conditionText, in: .main)) "
+                            + NSLocalizedString("The list of what was found may be incomplete.", comment: "notice of a query the DICOM node aborted, after why it failed"))
+                    }
+                    // The retrieve tells how it ended, whatever its listing gave.
+                    NSLog("---- retrieve listing: the peer aborted the association of a C-FIND: %@", failure.conditionDescription)
+                    succeed = false
+                }
             } else if let failure = condition {
                 if verbose {
                     Self.errmsg("SCU Failed:\n\(failure.conditionDescription)")
@@ -512,7 +547,7 @@ extension DCMTKQueryNode {
                     // form is the batch's to tell, once it has ended, in one
                     // notice with how many of them the node did not send.
                     if failure.refusedInEveryForm { getRetrieveRefusal?.markTold() }
-                } else {
+                } else if !keepQuietly(response) {
                     Self.applicationNotices.notify(title: NSLocalizedString("Query Failed (1)", comment: ""), description: response, name: "autoquery")
                 }
             } else if failure.refusedInEveryForm && !verifying,
@@ -543,16 +578,13 @@ extension DCMTKQueryNode {
     /// Asks for the association on a thread, and waits for it while the
     /// window runs, until it answers or is given up: then DUL_NETWORKCLOSED.
     private func waitFor(association: IsiXDCMTKAssociation, wait: QueryProgressWindow?) -> (any Error)? {
-        let lock = NSRecursiveLock()
-        let started = DispatchSemaphore(value: 0)
+        let worker = WorkerWait()
         let outcome = QueryNodeShared<(any Error)?>(nil)
         let requested = AssociationHandOff(association: association, request: ())
         // DCMTK blocks the thread that asks for the association until the
         // peer answers or the connection times out: a thread of its own.
         ActivityThread.startUnlisted(name: "DCMTKQueryNode ASC_requestAssociation") { [self] _ in
             autoreleasepool {
-                lock.lock()
-                started.signal()
                 if !_abortAssociation {
                     let condition = requested.association.request()
                     outcome.modify { $0 = condition }
@@ -563,24 +595,23 @@ extension DCMTKQueryNode {
                 if _abortAssociation && requested.association.hasAssociation {
                     _ = requested.association.closeTransportConnection()
                 }
-                lock.unlock()
             }
+            worker.ended()
         }
-        started.wait()
-        Thread.sleep(forTimeInterval: 0.05)
-        while !(wait?.aborted ?? false) && !_abortAssociation && !Thread.current.isCancelled && HorosDICOMGlobalAbortRequested() == 0 {
-            wait?.run()
-            Thread.sleep(forTimeInterval: 0.05)
-            if lock.try() {
-                lock.unlock()
-                break
-            }
+        return waitFor(worker, wait: wait) ? outcome.current : IsiXDCMTKError.error(for: .networkClosed)
+    }
+
+    /// Waits for the thread of a request while the window runs, until the
+    /// thread ends or the request is given up: false then, and nothing else is
+    /// asked on this association.
+    private func waitFor(_ worker: WorkerWait, wait: QueryProgressWindow?) -> Bool {
+        func givenUp() -> Bool {
+            (wait?.aborted ?? false) || _abortAssociation || Thread.current.isCancelled || HorosDICOMGlobalAbortRequested() != 0
         }
-        if (wait?.aborted ?? false) || _abortAssociation || Thread.current.isCancelled || HorosDICOMGlobalAbortRequested() != 0 {
-            _abortAssociation = true
-            return IsiXDCMTKError.error(for: .networkClosed)
-        }
-        return outcome.current
+        worker.wait(turn: { wait?.run() }, givenUp: givenUp)
+        guard givenUp() else { return true }
+        _abortAssociation = true
+        return false
     }
 
     /// Writes what DCMTK's TLS layer reads, under a name of this association.
@@ -596,42 +627,31 @@ extension DCMTKQueryNode {
 
     /// The C-FIND on a thread of its own, waited for as the association is.
     private func find(on association: IsiXDCMTKAssociation, identifier: IsiXDCMTKDataset, wait: QueryProgressWindow?) -> (any Error)? {
-        let lock = NSRecursiveLock()
-        let started = DispatchSemaphore(value: 0)
+        let worker = WorkerWait()
         let outcome = QueryNodeShared<(any Error)?>(nil)
         let found = AssociationHandOff(association: association, request: identifier)
         ActivityThread.startUnlisted(name: "CFind Thread") { [self] _ in
             autoreleasepool {
-                lock.lock()
-                started.signal()
-                endedNormally(HorosObjCException.caught {
+                _ = endedNormally(HorosObjCException.caught {
                     outcome.modify { $0 = findSCU(on: found.association, identifier: found.request) }
                 })
-                lock.unlock()
             }
+            worker.ended()
         }
-        started.wait()
-        Thread.sleep(forTimeInterval: 0.05)
-        while !(wait?.aborted ?? false) && !_abortAssociation && !Thread.current.isCancelled && HorosDICOMGlobalAbortRequested() == 0 {
-            wait?.run()
-            Thread.sleep(forTimeInterval: 0.05)
-            if lock.try() {
-                lock.unlock()
-                break
-            }
-        }
-        if (wait?.aborted ?? false) || _abortAssociation || Thread.current.isCancelled || HorosDICOMGlobalAbortRequested() != 0 {
-            _abortAssociation = true
-            return IsiXDCMTKError.error(for: .networkClosed)
-        }
-        return outcome.current
+        return waitFor(worker, wait: wait) ? outcome.current : IsiXDCMTKError.error(for: .networkClosed)
     }
 
-    /// Sends the C-FIND; each match becomes a child. A failure status is said.
+    /// Sends the C-FIND; each match becomes a child, until the list is cut at
+    /// its limit: the node is then asked to stop, and its search went through
+    /// for what the list has. A failure status is said.
     private func findSCU(on association: IsiXDCMTKAssociation, identifier: IsiXDCMTKDataset) -> (any Error)? {
-        let result = association.find(withIdentifier: identifier) { [self] match in addChild(match) }
-        lastQuerySucceededValue = result.conditionGood && result.status == 0x0000
-        if result.condition == nil && result.status != 0x0000 && result.status != 0xff00 {
+        let result = association.find(withIdentifier: identifier) { [self] match in
+            addChild(match)
+            return cutAt == nil
+        }
+        let stoppedAtLimit = cutAt != nil && result.status == 0xfe00
+        lastQuerySucceededValue = result.conditionGood && (result.status == 0x0000 || stoppedAtLimit)
+        if result.condition == nil && result.status != 0x0000 && result.status != 0xff00 && !stoppedAtLimit {
             // A status that refuses the request, as a peer that does not answer
             // this level gives, is not a failure of the moment: a retrieve can
             // go on without that listing, and is then judged by the peer's counters.
@@ -646,7 +666,7 @@ extension DCMTKQueryNode {
                       result.statusText)
             } else if showErrorMessageValue && !_abortAssociation {
                 Self.postNotice(NSLocalizedString("Query Failed (2)", comment: ""), response)
-            } else {
+            } else if !keepQuietly(response) {
                 Self.applicationNotices.notify(title: NSLocalizedString("Query Failed (2)", comment: ""), description: response, name: "autoquery")
             }
         }
@@ -742,7 +762,12 @@ extension DCMTKQueryNode {
         }
         let requested = Self.requestedInstances(identifier)
         var progress = RetrieveProgress()
-        let result = association.move(withIdentifier: identifier, destination: destination) { counted, accounted, finished in
+        // What goes to another node does not pass through this listener, whatever
+        // else it is receiving.
+        let arriving = destination == nil || destination == UserDefaults.defaultAETitle() ? currentRetrieveInventory() : nil
+        let result = association.move(withIdentifier: identifier, destination: destination,
+                                      arrivals: arriving.map { inventory in { UInt(inventory.receptionActivity) } },
+                                      unseenTimeout: MoveInactivity.unseenLimit) { counted, accounted, finished in
             reportRetrieveProgress(&progress, requested: requested, counted: counted, accounted: UInt(accounted), finished: UInt(finished))
         }
         // The wait looks at the listing once a second: what arrived since its last look.
@@ -769,6 +794,7 @@ extension DCMTKQueryNode {
                 Self.postNotice(NSLocalizedString("Move Failed", comment: ""), "\(reason)\r\r\(nodeConfigurationDescription)")
                 retrieveFailureTold = true
             }
+            keepQuietly(NetworkDiagnosis.retrieveExplanation(condition.conditionText, in: .main), ofTransfer: true)
         } else {
             let completion = RetrieveCompletion(operation: "C-MOVE", status: status, statusText: result.moveStatusText,
                                                 completed: completed, failed: failed, warnings: warnings, remaining: remaining)
@@ -786,6 +812,7 @@ extension DCMTKQueryNode {
                     Self.postNotice(NSLocalizedString("Move Failed", comment: ""), "\(completion.localizedSummary)\r\r\(nodeConfigurationDescription)")
                     retrieveFailureTold = true
                 }
+                keepQuietly(completion.localizedSummary, ofTransfer: true)
             }
         }
         return result.condition
@@ -793,11 +820,48 @@ extension DCMTKQueryNode {
 
     /// One C-GET, unless this node is already being moved; listed among the
     /// moves while it runs.
-    private func cGet(on association: IsiXDCMTKAssociation, identifier: IsiXDCMTKDataset, quietly: Bool) -> (any Error)? {
-        Self.retrieveOperations.run(for: self) { getSCU(on: association, identifier: identifier, quietly: quietly) } ?? nil
+    private func cGet(on association: IsiXDCMTKAssociation, parameters: IsiXDCMTKAssociationParameters, identifier: IsiXDCMTKDataset,
+                      quietly: Bool, released: inout Bool) -> (any Error)? {
+        Self.retrieveOperations.run(for: self) {
+            getSCU(on: association, parameters: parameters, identifier: identifier, quietly: quietly, released: &released)
+        } ?? nil
     }
 
-    private func getSCU(on association: IsiXDCMTKAssociation, identifier: IsiXDCMTKDataset, quietly: Bool) -> (any Error)? {
+    /// The rest of a C-GET whose node named instances it did not send: the videos
+    /// among them, which had no context in their transfer syntax, come on an
+    /// association that proposes one for each (GetVideoPass). `association` is
+    /// released before, as the node would close it for idling. What the node
+    /// answered to both, as one answer.
+    private func askForVideos(after first: GetVideoPass.Answer, on association: IsiXDCMTKAssociation, parameters: IsiXDCMTKAssociationParameters,
+                              identifier: IsiXDCMTKDataset, into database: DicomDatabase?, released: inout Bool) -> GetVideoPass.Answer {
+        let listed = currentRetrieveInventory()?.expectedInstances ?? [:], asked = Self.requestedInstances(identifier).series
+        let requests = GetVideoPass.requests(after: first, nodeTakesVideos: association.acceptsVideosOfGet) {
+            listed[$0] ?? (asked.isEmpty ? nil : asked)
+        }
+        guard !requests.isEmpty, !_abortAssociation, !Thread.current.isCancelled, HorosDICOMGlobalAbortRequested() == 0,
+              let study = identifier.utf8Value(.studyInstanceUID), association.releaseAssociation() == nil else { return first }
+        released = true
+        parameters.getsVideosAlone = true
+        guard let videos = try? IsiXDCMTKAssociation(parameters: parameters), waitFor(association: videos, wait: nil) == nil,
+              videos.hasAssociation else { return first }
+        var whole = first
+        if videos.acceptsAbstractSyntax(QueryRetrieveService.getStudyRoot.rawValue), videos.acceptsVideosOfGet {
+            for request in requests where !Thread.current.isCancelled {
+                let result = videos.get(withIdentifier: QueryIdentifiers.retrieve(instances: request.instances, series: request.series, study: study).dataset(),
+                                        storage: { SCPDatabaseSession(callingAETitle: $0, receiver: database) }, progress: { _, _, _ in },
+                                        incoming: { DatabaseIngest.process.requestImport(of: database) })
+                guard result.condition == nil else { break }
+                whole = GetVideoPass.merged(whole, with: GetVideoPass.Answer(result), to: request)
+            }
+        }
+        NSLog("---- C-GET: %lu instance(s) the node did not send were asked for again, with a context for each video syntax; %lu came",
+              UInt(requests.reduce(0) { $0 + $1.instances.count }), first.failed - whole.failed)
+        if videos.releaseAssociation() != nil { _ = videos.closeTransportConnection() }
+        return whole
+    }
+
+    private func getSCU(on association: IsiXDCMTKAssociation, parameters: IsiXDCMTKAssociationParameters, identifier: IsiXDCMTKDataset,
+                        quietly: Bool, released: inout Bool) -> (any Error)? {
         let showErrorMessageValue = showErrorMessageValue && !quietly
         countOfSuboperations = 0
         countOfSuccessfulSuboperations = 0
@@ -806,15 +870,20 @@ extension DCMTKQueryNode {
         }
         let requested = Self.requestedInstances(identifier)
         var progress = RetrieveProgress()
-        let result = association.get(withIdentifier: identifier, storage: { SCPDatabaseSession(callingAETitle: $0) },
+        let database = retrieveDatabase
+        let result = association.get(withIdentifier: identifier, storage: { SCPDatabaseSession(callingAETitle: $0, receiver: database) },
                                      progress: { counted, accounted, finished in
             reportRetrieveProgress(&progress, requested: requested, counted: counted, accounted: UInt(accounted), finished: UInt(finished))
         }, incoming: {
             // The stores land in the incoming folder, as the listener's do.
-            DatabaseIngest.process.requestImport()
+            DatabaseIngest.process.requestImport(of: database)
         })
-        let status = UInt(result.status), completed = UInt(result.completed), failed = UInt(result.failed)
-        let warnings = UInt(result.warnings), remaining = UInt(result.remaining)
+        var answer = GetVideoPass.Answer(result)
+        if result.condition == nil {
+            answer = askForVideos(after: answer, on: association, parameters: parameters, identifier: identifier, into: database, released: &released)
+        }
+        let status = answer.status, completed = answer.completed, failed = answer.failed
+        let warnings = answer.warnings, remaining = answer.remaining
         countOfSuboperations = completed + failed + warnings + remaining
         countOfSuccessfulSuboperations = completed
         let inventory = currentRetrieveInventory()
@@ -824,16 +893,15 @@ extension DCMTKQueryNode {
         if result.condition == nil {
             inventory?.record(operation: "C-GET", status: status, completed: completed, failed: failed, warnings: warnings, remaining: remaining)
         }
-        recordFailedIdentifiers(result.failedSOPInstanceUIDs, status: status)
+        recordFailedIdentifiers(answer.failedUIDs.joined(separator: "\\"), status: status)
         // Only C-GET: its stores arrive on this association, so what did not
         // arrive is known here. What the node named is what it said failed.
         var onlyUnoffered = false
         if result.conditionGood && !Thread.current.isCancelled, let inventory, let instances = requested.instances {
-            let named = (result.failedSOPInstanceUIDs ?? "").components(separatedBy: "\\")
             onlyUnoffered = inventory.recordUnsent(requested: instances, series: requested.series, status: status,
-                                                   failed: failed, remaining: remaining, named: named)
+                                                   failed: failed, remaining: remaining, named: answer.failedUIDs)
         }
-        if Thread.current.isCancelled { reportRetrieveCancellation("C-GET", confirmed: result.conditionGood && result.status == 0xfe00) }
+        if Thread.current.isCancelled { reportRetrieveCancellation("C-GET", confirmed: result.conditionGood && status == 0xfe00) }
         var condition = result.condition
         if let failure = result.condition {
             NSLog("---- C-GET failed: %@", failure.conditionText)
@@ -848,6 +916,7 @@ extension DCMTKQueryNode {
                 // that carried the request does not tell it again.
                 condition = Self.toldByGet(failure as NSError)
             }
+            keepQuietly(NetworkDiagnosis.retrieveExplanation(failure.conditionText, in: .main), ofTransfer: true)
         } else {
             let statusText = HorosDIMSEPolicy.cGetStatusDescription(status)
             let completion = RetrieveCompletion(operation: "C-GET", status: status, statusText: statusText,
@@ -865,7 +934,7 @@ extension DCMTKQueryNode {
                 // sub-operations failed (0xB000) as a failure does: the series
                 // with something left are asked at the SERIES level, and what
                 // the node named is not asked again.
-                let recoverablePartial = inventory?.inventoryConfirmed == true && result.status == 0xa702
+                let recoverablePartial = inventory?.inventoryConfirmed == true && status == 0xa702
                 // What did not arrive is told once. With a confirmed listing,
                 // once the retrieve has ended, in its summary, after the level
                 // and the rounds that ask for it again; without one, now, in
@@ -882,6 +951,7 @@ extension DCMTKQueryNode {
                     Self.postNotice(NSLocalizedString("Get Failed", comment: ""), "\(completion.localizedSummary)\r\r\(nodeConfigurationDescription)")
                     retrieveFailureTold = true
                 }
+                keepQuietly(completion.localizedSummary, ofTransfer: true)
             }
         }
         return condition
@@ -889,4 +959,11 @@ extension DCMTKQueryNode {
 
     /// The storage SOP classes a C-GET offers to receive, in the Storage SCP role.
     static var storageClassesOfferedByCGET: Set<String> { Set(IsiXDCMTKAssociation.storageSOPClassesOfferedByGet) }
+}
+
+extension GetVideoPass.Answer {
+    init(_ result: IsiXDCMTKRetrieveResult) {
+        self.init(status: UInt(result.status), completed: UInt(result.completed), failed: UInt(result.failed), warnings: UInt(result.warnings),
+                  remaining: UInt(result.remaining), failedList: result.failedSOPInstanceUIDs)
+    }
 }

@@ -71,14 +71,17 @@ extension ViewerController: @MainActor T2FitMapViewerProcessing {
     /// The echo groups of the series on screen: per slice when it has several
     /// movie frames, otherwise by position.
     func groups() -> [[T2FitMapping.Coordinate]] {
-        if viewer.maxMovieIndex() > 1 {
-            return T2FitMapping.groups(movieCount: Int(viewer.maxMovieIndex()), sliceCount: list(viewer.pixList(0)).count)
+        func origins(_ items: Any?) -> [SIMD3<Double>] {
+            list(items).map { item in
+                guard let pix = item as? DCMPix else { return SIMD3(.nan, .nan, .nan) }
+                return SIMD3(pix.originX, pix.originY, pix.originZ)
+            }
         }
-        let origins = list(viewer.pixList()).map { item -> SIMD3<Double> in
-            guard let pix = item as? DCMPix else { return SIMD3(.nan, .nan, .nan) }
-            return SIMD3(pix.originX, pix.originY, pix.originZ)
+        let movieCount = Int(viewer.maxMovieIndex())
+        if movieCount > 1 {
+            return T2FitMapping.groups(movieOrigins: (0..<movieCount).map { origins(viewer.pixList($0)) })
         }
-        return T2FitMapping.groups(origins: origins)
+        return T2FitMapping.groups(origins: origins(viewer.pixList()))
     }
 
     /// The image of a movie frame (the one on screen for a single stack).
@@ -98,8 +101,12 @@ extension ViewerController: @MainActor T2FitMapViewerProcessing {
     /// T2FitMapFilter reads them.
     func processCurrentSeries() -> (code: Int, reason: String, t2Milliseconds: [Float]) {
         let probe = pix(at: T2FitMapping.Coordinate(movie: 0, slice: 0))
+        let groups = groups()
+        if probe != nil, viewer.maxMovieIndex() > 1, groups.isEmpty {
+            return (T2FitMap.ErrorCode.sizeMismatch.rawValue, T2FitMapping.sizeMismatchReason, [])
+        }
         let outcome = T2FitMapping.map(
-            groups: groups(),
+            groups: groups,
             size: probe.map { (width: $0.pwidth, height: $0.pheight) },
             echo: { coordinate in
                 // The samples are copied only from an image of the first
@@ -132,6 +139,7 @@ extension ViewerController: @MainActor T2FitMapViewerProcessing {
                 guard let copy = pix(at: coordinate)?.copy() as? DCMPix else { return nil }
                 copy.echotime = nil
                 copy.fImage = first + index * pixels
+                copy.valuesWereReplaced = true
                 return copy
             }
             openViewer(maps, files, data)
@@ -171,6 +179,8 @@ extension ViewerController: @MainActor T2FitMapViewerProcessing {
         let send = unsafeBitCast(viewer.method(for: newWindow), to: NewWindow.self)
         let lists: (maps: AnyObject, files: AnyObject) = ((maps as NSArray).mutableCopy() as AnyObject, (files as NSArray).mutableCopy() as AnyObject)
         let created = send(viewer, newWindow, lists.maps, lists.files, volume).takeUnretainedValue()
+        // Times in ms, which reading the echoes' files again would replace.
+        created.setPostprocessed(true)
         created.needsDisplayUpdate()
         created.imageView().setWLWW(0, 0)
     }

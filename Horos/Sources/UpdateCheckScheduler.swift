@@ -155,7 +155,10 @@ struct UpdateCheck {
             switch UpdateOffer(summary: summary, installs: UpdateInstaller.canInstall(release)).run() {
             case .install:
                 UpdateInstaller.install(release,
-                    confirmQuit: { graph.currentBrowser?.shouldTerminate(graph.appController) ?? true },
+                    // Only the questions: the replacement may still be cancelled
+                    // or fail, and leaves the viewers and the database as they are.
+                    // The quit closes them, once the new copy is in place.
+                    confirmQuit: { BrowserQuitAgreement(browser: graph.currentBrowser).allowsQuit(asking: true) },
                     // The updated copy opens as soon as this one has ended.
                     quit: { graph.appController?.lifecycle.finishTerminationToReopen(graph.appController) })
             case .releasesPage:

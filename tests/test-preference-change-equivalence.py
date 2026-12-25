@@ -33,6 +33,21 @@ an integer (3 before, 0 after). Both made every check see a change where there
 was none. The alert about the web server on systems older than Mac OS X 10.6 is
 never shown: every supported system is later.
 
+The DICOM overlays are a layer over the picture now. The reference read every
+series again when they were shown or hidden - with an alert for each series
+that was changed since, and without its calibration, its corrected SUV and its
+edited pixels - so that key is checked apart: the views of the viewers shown
+are drawn again, and no viewer is asked for anything else.
+
+The image views of the other windows, the planes of the MPR windows, are drawn
+again when the viewers are refreshed. The reference left them as they were, one
+change behind until something else drew them, so this is checked apart.
+
+The web server takes its settings at once now. The reference asked for a
+restart of the application when they changed, and asked only once a session, so
+those keys are left out and checked apart: a change of the web server asks for
+nothing, and every change of the XML-RPC server asks for the restart.
+
     python3 tests/test-preference-change-equivalence.py [--reference REV] [--dump DIR]
 """
 import argparse
@@ -75,6 +90,7 @@ objc = reference[objc_start:reference.index('\n}\n', objc_start) + 3]
 
 # What both texts name and the harness stands in for.
 SHARED = ((r'NotificationCenter\.default\.post\(', 'FakeCenter.post('), (r'NSApp\.keyWindow', 'FakeApp.keyWindow'),
+          (r'NSApp\.windows', 'FakeApp.windows'),
           (r'NSScreen\.screens', 'FakeScreen.screens'), (r'\bHorosAlertPanel\b', 'FakeAlert'), (r'\bNSLog\(', 'recordLog('))
 for before, after in SHARED + ((r'UserDefaults\.standard', 'FakeDefaults.standard'), (r'\bNSWindow\b', 'FakeWindow'),
                                (r'BrowserController\.currentBrowser\(\)', 'FakeBrowser.current'),
@@ -135,7 +151,17 @@ final class FakeWindow {
     init(_ name: String, visible: Bool, main: Bool) { self.name = name; isVisible = visible; isMainWindow = main }
     func makeKeyAndOrderFront(_ sender: Any?) { record("\(name) makeKeyAndOrderFront") }
 }
-enum FakeApp { static var keyWindow: FakeWindow? = nil }
+enum FakeApp {
+    static var keyWindow: FakeWindow? = nil
+    static var windows: [PlaneWindow] = []
+}
+
+/// A window with image views that is not a 2D viewer's.
+struct PlaneWindow {
+    let isVisible: Bool
+    let windowController: AnyObject?
+    let contentView: NSView?
+}
 
 final class FakeScreen {
     static var screens: [FakeScreen] = []
@@ -188,6 +214,7 @@ final class FakeBrowser {
     func outlineViewRefresh() -> String! { record("browser outlineViewRefresh"); return "" }
     func refreshColumns() { record("browser refreshColumns") }
     func setNetworkLogs() { record("browser setNetworkLogs") }
+    func refreshDatabase(_ sender: Any?) { record("browser refreshDatabase") }
     // The database's preview, which the responder redraws with the viewers and
     // the reference did not: none here, so the records stay comparable.
     var horos_imageView: NSView? { nil }
@@ -222,12 +249,19 @@ enum FakeAlert {
     }
 }
 
-enum DCMView {
+class DCMView: NSView {
+    var drawnAgain = 0
+    override var needsDisplay: Bool { didSet { drawnAgain += 1 } }
     static func computePETBlendingCLUT() { record("DCMView computePETBlendingCLUT") }
     static func setDefaults() { record("DCMView setDefaults") }
 }
 enum DCMPix { static func checkUserDefaults(_ update: Bool) { record("DCMPix checkUserDefaults") } }
 enum DicomFile { static func resetDefaults() { record("DicomFile resetDefaults") } }
+// The fields of the patient's identifier, which the reference did not look at:
+// no scenario changes them, and they are checked apart.
+enum DatabaseStartupRepairs {
+    static func followPatientUIDFields() -> Bool { record("follow patient UID fields"); return true }
+}
 enum ROI { static func loadDefaultSettings() { record("ROI loadDefaultSettings") } }
 
 enum LengthPresentation {
@@ -274,9 +308,8 @@ struct Generator {
 
 let switches = ["UseFloatingThumbnailsList", "ROIPRIMARYMEASUREMENTONLY", "ShowPreviousExamLabel", "ROILabelBackground"]
     + ["Area", "WH", "Mean", "SDev", "Sum", "Median", "Min", "Max"].map { "ROILabelShow" + $0 }
-let integers = ["SeriesListVisible", "DisplayDICOMOverlays", "ROITEXTNAMEONLY", "ROITEXTIFSELECTED", "httpXMLRPCServer",
-                "httpXMLRPCServerPort", "httpXMLRPCServerHTTPS", "httpWebServer", "httpWebServerPort", "encryptedWebServer",
-                "LISTENERCHECKINTERVAL", "addNewIncomingFilesToDefaultDBOnly", "HIDEPATIENTNAME", "SERIESORDER",
+let integers = ["SeriesListVisible", "ROITEXTNAMEONLY", "ROITEXTIFSELECTED", "httpXMLRPCServer",
+                "httpXMLRPCServerPort", "httpXMLRPCServerHTTPS", "LISTENERCHECKINTERVAL", "addNewIncomingFilesToDefaultDBOnly", "HIDEPATIENTNAME", "SERIESORDER",
                 "KeepStudiesOfSamePatientTogether", "NOINTERPOLATION", "SOFTWAREINTERPOLATION"]
 let numbers = ["ROILabelBackgroundOpacity", "ROILengthUnit", "ROILengthDecimals", "LabelFONTSIZE"]
 let texts = ["PET Blending CLUT", "DBDateFormat2", "DBDateOfBirthFormat2"]
@@ -312,7 +345,7 @@ func compressionList(_ variant: Int, quality: String) -> [Any]? {
 
 func makeScenarios() -> [Scenario] {
     let environment = PreferenceEnvironment(viewer: true, appStore: false, hostName: "reading-room.example.org", graphicsMemory: 1 << 30)
-    let factory = DefaultPreferences.defaults(in: environment, store: MemoryPreferences()) as? [String: Any] ?? [:]
+    let factory = DefaultPreferences.defaults(in: environment) as? [String: Any] ?? [:]
     var scenarios: [Scenario] = []
     func with(_ base: [String: Any], _ key: String, _ value: Any?) -> [String: Any] {
         var values = base
@@ -419,8 +452,90 @@ MainActor.assumeIsolated {
         printed += records
         records.removeAll()
     }
+    checkPlanes()
+    checkOverlays()
+    checkServers()
+    checkPatientFields()
 }
 print(printed.joined(separator: "\n"))
+
+/// Show or hide the DICOM overlays: the viewers shown draw, whatever their
+/// series are, and are not asked to read them again or to take a window.
+@MainActor func checkOverlays() {
+    for (before, after) in [("1", "0"), ("0", "1")] {
+        prepare(makeScenarios()[0])
+        let responder = PreferenceChangeResponder(listener: DICOMListenerController(), windowArranger: ViewerWindowArranger())
+        FakeDefaults.standard.values = ["DisplayDICOMOverlays": before]
+        responder.start()
+        records.removeAll()
+        FakeDefaults.standard.values = ["DisplayDICOMOverlays": after]
+        responder.check()
+        let asked = records.filter { $0.hasPrefix("v") || $0.contains("alert") }
+        guard asked == ["v0.0", "v0.1", "v1.0", "v1.1"].map({ $0 + " needsDisplay" }) else { fatalError("the overlays: \(asked)") }
+        records.removeAll()
+    }
+}
+
+/// The identifiers of the patients are made again when one of their fields
+/// changes, once, and for no other change.
+@MainActor func checkPatientFields() {
+    prepare(makeScenarios()[0])
+    FakeBrowser.current = FakeBrowser()
+    let responder = PreferenceChangeResponder(listener: DICOMListenerController(), windowArranger: ViewerWindowArranger())
+    FakeDefaults.standard.values = ["UsePatientIDForUID": "1", "UsePatientNameForUID": "1", "UsePatientBirthDateForUID": "1"]
+    responder.start()
+    for (key, value, times) in [("UsePatientNameForUID", 0, 1), ("SERIESORDER", 1, 0), ("UsePatientBirthDateForUID", 0, 1), ("UsePatientIDForUID", 1, 0)] {
+        records.removeAll()
+        FakeDefaults.standard.values[key] = NSNumber(value: value)
+        responder.check()
+        responder.check()
+        let followed = records.filter { $0 == "follow patient UID fields" || $0 == "browser refreshDatabase" }.count
+        guard followed == 2 * times else { fatalError("\(key) = \(value): \(records)") }
+    }
+    records.removeAll()
+}
+
+/// What the servers' settings ask of the user in one session, change after change.
+@MainActor func checkServers() {
+    prepare(makeScenarios()[0])
+    let responder = PreferenceChangeResponder(listener: DICOMListenerController(), windowArranger: ViewerWindowArranger())
+    FakeDefaults.standard.values = [:]
+    responder.start()
+    for (key, value, asks) in [("httpWebServer", 1, 0), ("httpXMLRPCServer", 1, 1), ("httpWebServer", 0, 0), ("httpWebServerPort", 8443, 0),
+                               ("encryptedWebServer", 1, 0), ("httpXMLRPCServerPort", 8081, 1), ("httpXMLRPCServer", 0, 1)] {
+        records.removeAll()
+        FakeDefaults.standard.values[key] = NSNumber(value: value)
+        responder.check()
+        let asked = records.filter { $0.contains("alert") }.count
+        guard asked == asks else { fatalError("\(key) = \(value) asked for a restart \(asked) times") }
+    }
+    records.removeAll()
+}
+
+/// How many of the views of three windows are drawn again once `key` changes:
+/// a plane inside a split view, one of a window off screen, one of a viewer.
+@MainActor func checkPlanes() {
+    for (key, value, drawn) in [("ROITEXTNAMEONLY", "1", true), ("ROIPRIMARYMEASUREMENTONLY", "1", true), ("DisplayDICOMOverlays", "1", true),
+                                ("COPYSETTINGS", "7", false)] {
+        prepare(makeScenarios()[0])
+        let planes = (0..<3).map { _ in DCMView(frame: .zero) }
+        let split = NSView(frame: .zero)
+        split.addSubview(planes[0])
+        FakeApp.windows = [PlaneWindow(isVisible: true, windowController: NSObject(), contentView: split),
+                           PlaneWindow(isVisible: false, windowController: NSObject(), contentView: planes[1]),
+                           PlaneWindow(isVisible: true, windowController: ViewerController("own", displayed: false, main: false), contentView: planes[2])]
+        let responder = PreferenceChangeResponder(listener: DICOMListenerController(), windowArranger: ViewerWindowArranger())
+        FakeDefaults.standard.values = [key: "0"]
+        responder.start()
+        planes.forEach { $0.drawnAgain = 0 }
+        FakeDefaults.standard.values = [key: value]
+        responder.check()
+        let answer = planes.map(\.drawnAgain)
+        guard answer == [drawn ? 1 : 0, 0, 0] else { fatalError("\(key): the planes were drawn again \(answer) times") }
+        records.removeAll()
+    }
+    FakeApp.windows = []
+}
 '''
 
 failures = []
@@ -461,7 +576,7 @@ if expected != got:
         print('  ' + line)
     sys.exit(1)
 marks = {name: sum(1 for line in expected if line.endswith(name)) for name in (
-    'needsDisplayUpdate', 'displayDICOMOverlays', 'needsDisplay', 'updateSeriesListMode', 'setMatrixVisible false',
+    'needsDisplayUpdate', 'needsDisplay', 'updateSeriesListMode', 'setMatrixVisible false',
     'browser setDBDate', 'browser refreshColumns', 'computePETBlendingCLUT', 'alert DICOM Listener', 'setAETitleToHostname',
     'post HorosLengthPresentationDidChange', 'post OsirixLabelGLFontChange', 'log *** isKindOfClass NSString',
     'arranger tileWindows')}

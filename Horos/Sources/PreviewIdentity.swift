@@ -71,6 +71,12 @@ public final class PreviewIdentity: NSObject {
         refusalForPreviewing(frame) == nil
     }
 
+    /// A study sample represents acquired pixels. Pages of a document
+    /// may be shown in the document viewer but can contain report text.
+    public static func isStudySample(_ frame: PreviewFrame) -> Bool {
+        frame.sopClassUID != renderedDocumentSOPClass && !frame.path.isEmpty && isPreviewable(frame)
+    }
+
     /// Encapsulated PDF Storage. Its pages are its frames: the database
     /// indexes one per page, with the page's size, and DCMPix draws each as a
     /// colour image. Its modality is DOC, or whatever the writer chose.

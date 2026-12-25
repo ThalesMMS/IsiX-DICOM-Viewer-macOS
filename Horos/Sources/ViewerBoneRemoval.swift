@@ -56,8 +56,10 @@ import IsiXSegmentation
               let viewer = view.windowController() as? ViewerController else { return false }
         view.horos_currentMouseEventTool = .tBonesRemoval
         view.window?.makeFirstResponder(view)
-        guard event.clickCount == 1, let content = view.window?.contentView,
-              available(in: viewer), let image = view.curDCM, let images = viewer.pixList() as? [DCMPix],
+        guard event.clickCount == 1, let content = view.window?.contentView, available(in: viewer) else { return true }
+        // The bone goes on from a slice to those beside it in the patient.
+        viewer.putSlicesInSpatialOrder()
+        guard let image = view.curDCM, let images = viewer.pixList() as? [DCMPix],
               images.indices.contains(view.curImage), images[view.curImage] === image else { return true }
         let point = view.convert(fromNSView2GL: view.convert(event.locationInWindow, from: nil))
         guard point.x >= 0, point.x < CGFloat(image.pwidth), point.y >= 0, point.y < CGFloat(image.pheight) else { return true }
@@ -151,11 +153,7 @@ import IsiXSegmentation
     }
 
     private func start(seed: SIMD3<Int>) {
-        let image = images[0]
-        let geometry = VolumeImportGeometry.of(width: image.pwidth, height: image.pheight, sliceCount: images.count,
-            originX: image.originX, originY: image.originY, originZ: image.originZ,
-            pixelSpacingX: image.pixelSpacingX, pixelSpacingY: image.pixelSpacingY,
-            sliceInterval: abs(image.sliceInterval), slice: -1, halve: false)
+        let geometry = Self.geometry(of: images[0], count: images.count)
         task = Task { [weak self] in
             guard let self else { return }
             do {
@@ -163,7 +161,7 @@ import IsiXSegmentation
                 try Task.checkCancellation()
                 self.task = Task.detached(priority: .userInitiated) { [weak self] in
                     do {
-                        let slices = try Self.grow(snapshot, geometry: geometry, seed: seed)
+                        let slices = try snapshot.withUnsafeBufferPointer { try Self.grow($0, geometry: geometry, seed: seed) }
                         try Task.checkCancellation()
                         await self?.finish(slices, geometry: geometry)
                     } catch {
@@ -202,28 +200,36 @@ import IsiXSegmentation
         return snapshot
     }
 
-    /// Use the same connected-threshold filter as volume rendering, without
-    /// staging anything in the viewer's user-editable ROI lists.
-    private nonisolated static func grow(_ snapshot: [Float], geometry g: VolumeImportGeometry,
-                                         seed: SIMD3<Int>) throws -> [CTBoneRemoval.Slice] {
-        try snapshot.withUnsafeBufferPointer { values in
-            guard let base = values.baseAddress else { throw CTBoneRemoval.Failure.invalidPlane }
-            let volume = try IsiXITKVolume(voxels: UnsafeMutablePointer(mutating: base), width: g.width, height: g.height,
-                                          depth: g.depth, origin: g.origin, spacing: g.spacing, owner: nil)
-            var parameters = IsiXITKRegionGrowingParameters()
-            parameters.filter = .connectedThreshold
-            parameters.lower = CTBoneRemoval.threshold.lowerBound
-            parameters.upper = CTBoneRemoval.threshold.upperBound
-            let mask = try IsiXITKRegionGrowing.grow(volume, seedX: seed.x, y: seed.y, z: seed.z, parameters: parameters)
-            defer { withExtendedLifetime(mask) {} }
-            guard mask.width == g.width, mask.height == g.height, mask.depth == g.depth else { throw CTBoneRemoval.Failure.filter }
-            let size = g.width * g.height
-            return try (0..<g.depth).compactMap { z in
-                try Task.checkCancellation()
-                return try CTBoneRemoval.slice(index: z, width: g.width, height: g.height,
-                    pixels: UnsafeBufferPointer(start: base + z * size, count: size),
-                    connected: UnsafeBufferPointer(start: mask.bytes + z * size, count: size))
-            }
+    /// The volume of `count` images of the size and place of `image`, the first one.
+    static func geometry(of image: DCMPix, count: Int) -> VolumeImportGeometry {
+        VolumeImportGeometry.of(width: image.pwidth, height: image.pheight, sliceCount: count,
+            originX: image.originX, originY: image.originY, originZ: image.originZ,
+            pixelSpacingX: image.pixelSpacingX, pixelSpacingY: image.pixelSpacingY,
+            sliceInterval: abs(image.sliceInterval), slice: -1, halve: false)
+    }
+
+    /// The pixels to remove from each slice of `voxels`: those connected to
+    /// the seed by values of `threshold`, with their margins. The volume
+    /// rendering window uses it too, with the range its user chose. Nothing is
+    /// staged in the user-editable ROI lists of a viewer.
+    nonisolated static func grow(_ voxels: UnsafeBufferPointer<Float>, geometry g: VolumeImportGeometry, seed: SIMD3<Int>,
+                                 threshold: ClosedRange<Float> = CTBoneRemoval.threshold) throws -> [CTBoneRemoval.Slice] {
+        let size = g.width * g.height
+        guard let base = voxels.baseAddress, voxels.count == size * g.depth else { throw CTBoneRemoval.Failure.invalidPlane }
+        let volume = try IsiXITKVolume(voxels: UnsafeMutablePointer(mutating: base), width: g.width, height: g.height,
+                                      depth: g.depth, origin: g.origin, spacing: g.spacing, owner: nil)
+        var parameters = IsiXITKRegionGrowingParameters()
+        parameters.filter = .connectedThreshold
+        parameters.lower = threshold.lowerBound
+        parameters.upper = threshold.upperBound
+        let mask = try IsiXITKRegionGrowing.grow(volume, seedX: seed.x, y: seed.y, z: seed.z, parameters: parameters)
+        defer { withExtendedLifetime(mask) {} }
+        guard mask.width == g.width, mask.height == g.height, mask.depth == g.depth else { throw CTBoneRemoval.Failure.filter }
+        return try (0..<g.depth).compactMap { z in
+            try Task.checkCancellation()
+            return try CTBoneRemoval.slice(index: z, width: g.width, height: g.height,
+                pixels: UnsafeBufferPointer(start: base + z * size, count: size),
+                connected: UnsafeBufferPointer(start: mask.bytes + z * size, count: size))
         }
     }
 
@@ -265,6 +271,7 @@ import IsiXSegmentation
         guard write(images, viewer: viewer, undo: undo) else { return false }
         for slice in slices {
             let image = images[slice.index]
+            image.pixelsWereEdited()
             image.computePixMinPixMax()
             image.kill8bitsImage()
         }

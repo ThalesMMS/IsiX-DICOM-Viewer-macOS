@@ -39,6 +39,17 @@
 
 import Accelerate
 import AppKit
+import IsiXImaging
+
+private extension IsiXVTKRayCastImageGeometry {
+    /// An allocated ray buffer can still have an empty viewport during
+    /// layout. Its sampling distance cannot calibrate a reconstructed plane.
+    var hasReadablePlane: Bool {
+        sampleDistance.isFinite && sampleDistance > 0 &&
+        inUseSize.0 > 0 && inUseSize.1 > 0 &&
+        inUseSize.0 <= memorySize.0 && inUseSize.1 <= memorySize.1
+    }
+}
 
 // The pictures VRView hands out: the full-depth capture of the ray caster's
 // image (values in the volume's units, for the DICOM exports), the raw pixels
@@ -61,18 +72,36 @@ extension VRView {
             engine = 0 // Switch to CPU !
         }
 
-        if horos_firstObject?.isRGB ?? false {
-            return
-        }
+        captureFullDepthInMappers()
+    }
 
+    /// The ray casters of the volume and of the fused series write the 16 bits
+    /// of each voxel, on the present scale, instead of its opacity. It is a
+    /// state of the ray caster: one made while the capture is on, for a volume
+    /// that changed, takes it here too. Its picture would hold opacities, 32767
+    /// for the largest value, read back as 16 bits of the volume.
+    /// A volume in colour has colours and no value: its ray caster stays as it
+    /// is. The series fused over it is captured as over any other. A fused
+    /// series in colour gives its own colours, each channel projected by itself.
+    @nonobjc func captureFullDepthInMappers() {
         let controller = horos_controller
         let range = IsiXVTKScalarRange(start: horos_valueFactor * (horos_OFFSET16 + (controller?.minimumValue() ?? 0)),
                                        end: horos_valueFactor * (horos_OFFSET16 + (controller?.maximumValue() ?? 0)))
         let blendingRange = IsiXVTKScalarRange(start: horosBlendingValueFactor * (horosBlendingOffset + (controller?.blendingMinimumValue() ?? 0)),
                                                end: horosBlendingValueFactor * (horosBlendingOffset + (controller?.blendingMaximumValue() ?? 0)))
 
+        if horos_firstObject?.isRGB ?? false {
+            guard horos_blendingController != nil else { return }
+            horos_vtk.prepareFusedFullDepth(with: blendingRange, preparingVolume: !horosIsHiddenRenderer)
+            horos_fusedFullDepth = true
+            return
+        }
+
+        // The render that reads the capture prepares the volume, from the
+        // 16 bits of the time shown. Prepared here, a hidden view's would be of
+        // the former time, thrown away by that render.
         var volumeDone: ObjCBool = false
-        horos_vtk.prepareFullDepth(with: range, blendingRange: blendingRange, volume: &volumeDone)
+        horos_vtk.prepareFullDepth(with: range, blendingRange: blendingRange, preparingVolume: !horosIsHiddenRenderer, volume: &volumeDone)
 
         if volumeDone.boolValue {
             horos_fullDepthMode = 1
@@ -81,11 +110,13 @@ extension VRView {
 
     @objc(restoreFullDepthCapture)
     func restoreFullDepthCapture() {
+        horosProjectedValues = nil
         var volumeDone: ObjCBool = false
-        horos_vtk.restoreFullDepth(&volumeDone)
+        horos_vtk.restoreFullDepth(preparingVolume: !horosIsHiddenRenderer, volume: &volumeDone)
 
         if volumeDone.boolValue {
             horos_fullDepthMode = 0
+            horos_fusedFullDepth = false
         }
 
         if engine != horos_fullDepthEngineCopy {
@@ -117,7 +148,8 @@ extension VRView {
     /// or it would open on nothing.
     @objc(hasFullDepthPicture) func hasFullDepthPicture() -> Bool {
         let vtk = horos_vtk
-        return vtk.hasVolumeMapper && vtk.rayCastImageFused(false) != nil
+        return !horos_volumeAwaitsCast && vtk.hasVolumeMapper && vtk.rayCastImageFused(false) != nil &&
+            vtk.rayCastImageInfoFused(false).hasReadablePlane
     }
 
     /// The picture of -imageInFullDepthWidth:height:isRGB:blendingView:, read
@@ -131,7 +163,15 @@ extension VRView {
         let vtk = horos_vtk
         guard blendingView ? vtk.hasBlendingMapper : vtk.hasVolumeMapper else { return nil }
 
+        // Of a volume replaced since, a hidden view has no picture: it is cast
+        // now, of the time shown.
+        if blendingView ? horos_fusedAwaitsCast : horos_volumeAwaitsCast {
+            if blendingView { renderBlendedVolume() } else { render() }
+            guard !(blendingView ? horos_fusedAwaitsCast : horos_volumeAwaitsCast) else { return nil }
+        }
+
         let rayCastImage = vtk.rayCastImageInfoFused(blendingView)
+        guard rayCastImage.hasReadablePlane else { return nil }
 
         if !blendingView { horosWriteDirectPictureIntoImage() }
         guard let im = vtk.rayCastImageFused(blendingView) else { return nil }
@@ -142,7 +182,17 @@ extension VRView {
         h.pointee = Int(rayCastImage.inUseSize.1)
 
         let renderingMode = self.renderingMode
-        if !(horos_firstObject?.isRGB ?? false) && (renderingMode == 1 || renderingMode == 3 || renderingMode == 2) { // MIP
+        // The layer read decides what its picture is, never the one under it: a
+        // projection of a series of values is of values, all the rest of colours.
+        let inColour = blendingView ? horos_isBlendingRGB : horos_firstObject?.isRGB ?? false
+        if !inColour && (renderingMode == 1 || renderingMode == 3 || renderingMode == 2) { // MIP
+            // Fractions do not go through the 16 bits of the image, whose step
+            // is 1 for most ranges.
+            if !blendingView, let projected = horosProjectedValues, projected.width == w.pointee, projected.height == h.pointee,
+               horos_firstObject?.seriesValuesAreWhole == false {
+                rgb.pointee = false
+                return VRFullDepthReadback.projection(projected.values, width: w.pointee, height: h.pointee, missing: -horos_OFFSET16)
+            }
             let picture = blendingView
                 ? VRFullDepthReadback.projection(im, memoryWidth: fullSize0, width: w.pointee, height: h.pointee,
                                                  valueFactor: horosBlendingValueFactor, offset: horosBlendingOffset)
@@ -152,7 +202,12 @@ extension VRView {
             rgb.pointee = false
             return picture
         } else {
-            guard let picture = VRFullDepthReadback.colour(im, memoryWidth: fullSize0, width: w.pointee, height: h.pointee) else {
+            // The fused series is drawn over the image by the plane's own view:
+            // with the opacity its rays met, or it would cover the image, black
+            // included where they met nothing.
+            guard let picture = VRFullDepthReadback.colour(im, memoryWidth: fullSize0, width: w.pointee, height: h.pointee,
+                                                           ownOpacity: blendingView,
+                                                           ofColours: blendingView && inColour) else {
                 return nil
             }
             rgb.pointee = true
@@ -172,10 +227,23 @@ extension VRView {
     dynamic func getRawPixels(_ width: UnsafeMutablePointer<Int>!, _ height: UnsafeMutablePointer<Int>!, _ spp: UnsafeMutablePointer<Int>!,
                               _ bpp: UnsafeMutablePointer<Int>!, _ screenCapture: Bool, _ force8bits: Bool,
                               offset: UnsafeMutablePointer<Int32>!, isSigned: UnsafeMutablePointer<ObjCBool>!) -> UnsafeMutablePointer<UInt8>! {
+        // The planes Metal makes leave the ray caster's picture behind.
+        if !force8bits, horosIsHiddenRenderer, horosCanDrawFrame { render() }
+        return capturePixels(width, height, spp, bpp, force8bits, offset: offset, isSigned: isSigned, sampleSlope: nil)
+    }
+
+    @nonobjc func capturePixels(_ width: UnsafeMutablePointer<Int>, _ height: UnsafeMutablePointer<Int>,
+                                _ spp: UnsafeMutablePointer<Int>, _ bpp: UnsafeMutablePointer<Int>, _ force8bits: Bool,
+                                offset: UnsafeMutablePointer<Int32>?, isSigned: UnsafeMutablePointer<ObjCBool>?,
+                                sampleSlope: UnsafeMutablePointer<Float>?) -> UnsafeMutablePointer<UInt8>? {
+        sampleSlope?.pointee = 1
+        if force8bits, horosIsHiddenRenderer { drawHiddenFrame() }
         if force8bits, let cinematic {
             cinematic.capturing = true
             defer { cinematic.capturing = false }
             guard horosRenderFrame() else { return nil }
+        } else if force8bits, !volumeShadows.prepareCapture(in: self) {
+            return nil
         }
         var buf: UnsafeMutablePointer<UInt8>? = nil
 
@@ -183,7 +251,7 @@ extension VRView {
         drawLock?.lock()
 
         if let e = HorosObjCException.caught({
-            buf = self.rawPixels(width, height, spp, bpp, force8bits, offset, isSigned)
+            buf = self.rawPixels(width, height, spp, bpp, force8bits, offset, isSigned, sampleSlope)
         }) {
             _N2LogExceptionImpl(e, true, "-[VRView getRawPixels::::::offset:isSigned:]")
         }
@@ -196,7 +264,8 @@ extension VRView {
     /// The body of the @try of -getRawPixels::::::offset:isSigned:.
     private func rawPixels(_ width: UnsafeMutablePointer<Int>, _ height: UnsafeMutablePointer<Int>, _ spp: UnsafeMutablePointer<Int>,
                            _ bpp: UnsafeMutablePointer<Int>, _ force8bits: Bool,
-                           _ offset: UnsafeMutablePointer<Int32>?, _ isSigned: UnsafeMutablePointer<ObjCBool>?) -> UnsafeMutablePointer<UInt8>? {
+                           _ offset: UnsafeMutablePointer<Int32>?, _ isSigned: UnsafeMutablePointer<ObjCBool>?,
+                           _ sampleSlope: UnsafeMutablePointer<Float>?) -> UnsafeMutablePointer<UInt8>? {
         var buf: UnsafeMutablePointer<UInt8>? = nil
         let fullDepthCapture = !force8bits
 
@@ -212,58 +281,36 @@ extension VRView {
                 let bytes = UnsafeMutableRawPointer(sfData).assumingMemoryBound(to: UInt8.self)
                 buf = bytes
 
-                // Each ARGB pixel's four bytes from the R on, over the RGB
-                // pixels packed in place (the fourth byte is the next one's).
-                var i = width.pointee * height.pointee
-                var t_argb = UnsafeMutableRawPointer(bytes + 1)
-                var t_rgb = UnsafeMutableRawPointer(bytes)
-                while i > 0 {
-                    i -= 1
-                    t_rgb.storeBytes(of: t_argb.loadUnaligned(as: Int32.self), as: Int32.self)
-                    t_argb += 4
-                    t_rgb += 3
-                }
+                CaptureRaster.rgbFromARGB(bytes, pixelCount: width.pointee * height.pointee, into: bytes)
             } else {
                 spp.pointee = 1
                 bpp.pointee = 16
 
-                var sf = vImage_Buffer(data: sfData, height: vImagePixelCount(height.pointee), width: vImagePixelCount(width.pointee),
-                                       rowBytes: width.pointee * MemoryLayout<Float>.size)
-
-                var d8 = vImage_Buffer()
-                d8.height = vImagePixelCount(height.pointee)
-                d8.width = vImagePixelCount(width.pointee)
-                d8.rowBytes = width.pointee * MemoryLayout<Int16>.size
-
-                var slope: Float = 1
-
                 let controller = horos_controller
-                if controller?.viewer2D()?.modality() == "PT" {
-                    let firstObject = horos_firstObject
-                    slope = (firstObject?.appliedFactorPET2SUV() ?? 0) * (firstObject?.slope ?? 0)
+                let firstObject = (controller?.curPixList()?.firstObject as? DCMPix) ?? horos_firstObject
+                let modality = firstObject?.modalityString ?? controller?.viewer2D()?.modality()
+                let minimum = controller?.minimumValue() ?? 0
+                let slope = ViewCaptureRequest.sampleSlope(modality: modality, suvFactor: firstObject?.appliedFactorPET2SUV() ?? 0,
+                                                           slope: firstObject?.slope ?? 0)
+                var scale = CaptureRaster.SampleScale(encoding: .init(minimumOfSeries: minimum), slope: slope)
+                if let sampleSlope {
+                    let count = width.pointee * height.pointee
+                    if ViewCaptureRequest.sampleScaleRule(modality: modality, calculated: firstObject?.calculatedUnit != nil) == .source {
+                        scale = .pet(sfData, count: count, minimumOfSeries: minimum, preferred: slope)
+                    } else if let firstObject {
+                        // The extremes of the window are at least 1 apart, too far for a map in mm2/s.
+                        let isWhole = firstObject.seriesValuesAreWhole
+                        scale = .values(sfData, count: count, series: isWhole ? CaptureRaster.span(minimum, controller?.maximumValue() ?? 0)
+                                            : firstObject.seriesValueRange, seriesIsWhole: isWhole)
+                    }
+                    sampleSlope.pointee = scale.slope
                 }
 
                 buf = malloc(width.pointee * height.pointee * spp.pointee * bpp.pointee / 8)?.assumingMemoryBound(to: UInt8.self)
                 if let buf {
-                    d8.data = UnsafeMutableRawPointer(buf)
-
-                    let minimum = controller?.minimumValue() ?? 0
-                    if minimum < -1024 {
-                        isSigned?.pointee = true
-                        offset?.pointee = 0
-
-                        vImageConvert_FTo16S(&sf, &d8, 0, slope, 0)
-                    } else {
-                        isSigned?.pointee = false
-
-                        if minimum >= 0 {
-                            offset?.pointee = 0
-                            vImageConvert_FTo16U(&sf, &d8, 0, slope, 0)
-                        } else {
-                            offset?.pointee = -1024
-                            vImageConvert_FTo16U(&sf, &d8, -1024, slope, 0)
-                        }
-                    }
+                    isSigned?.pointee = ObjCBool(scale.encoding.isSigned)
+                    offset?.pointee = scale.encoding.offset
+                    CaptureRaster.convertFloatSamples(sfData, width: width.pointee, height: height.pointee, scale: scale, into: buf)
                 }
 
                 free(sfData)
@@ -404,8 +451,27 @@ enum VRFullDepthReadback {
         return .some(dst.data?.assumingMemoryBound(to: Float.self))
     }
 
-    /// A colour picture: each sample's own R, G and B, as ARGB bytes.
-    static func colour(_ im: UnsafeMutablePointer<UInt16>, memoryWidth fullSize0: Int, width w: Int, height h: Int) -> UnsafeMutablePointer<UInt8>? {
+    /// The same from the values Metal projected, a float a pixel, rows top
+    /// first: those of the volume, `missing` where there is none.
+    static func projection(_ values: Data, width w: Int, height h: Int, missing: Float) -> UnsafeMutablePointer<Float>? {
+        guard values.count == w * h * MemoryLayout<Float>.size,
+              let picture = malloc((w + 1) * (h + 1) * MemoryLayout<Float>.size)?.assumingMemoryBound(to: Float.self) else { return nil }
+        _ = values.copyBytes(to: UnsafeMutableBufferPointer(start: picture, count: w * h))
+        for i in 0..<w * h where !picture[i].isFinite { picture[i] = missing }
+        return picture
+    }
+
+    /// A colour picture: each sample's own R, G and B, as ARGB bytes, opaque or,
+    /// with `ownOpacity`, of the opacity of the sample. The ray caster's colours
+    /// are already times that opacity; the view that blends the bytes over an
+    /// image multiplies them by it, so they are divided by it here. The fusion's
+    /// slider acts on that opacity, which for a series in colour (`ofColours`) is
+    /// also times the mean of its red, green and blue, the alpha a colour image
+    /// is loaded with (ColourChannels.fillAlpha): it mixes as in a 2D viewer.
+    static func colour(_ im: UnsafeMutablePointer<UInt16>, memoryWidth fullSize0: Int, width w: Int, height h: Int,
+                       ownOpacity: Bool = false, ofColours: Bool = false) -> UnsafeMutablePointer<UInt8>? {
+        /// 32767 is 1.
+        func byte(_ colour: UInt16, over opacity: Int) -> UInt8 { UInt8(min(255, (Int(colour) * 255 + opacity / 2) / opacity)) }
         guard let destFixedPtr = malloc((w + 1) * (h + 1) * 4)?.assumingMemoryBound(to: UInt8.self) else { return nil }
         var destPtr = destFixedPtr
 
@@ -422,10 +488,17 @@ enum VRFullDepthReadback {
             var i = w
             while i > 0 {
                 i -= 1
-                destPtr[0] = 255
-                destPtr[1] = UInt8(truncatingIfNeeded: iptrTemp[0] >> 7)
-                destPtr[2] = UInt8(truncatingIfNeeded: iptrTemp[1] >> 7)
-                destPtr[3] = UInt8(truncatingIfNeeded: iptrTemp[2] >> 7)
+                if ownOpacity {
+                    let opacity = Int(iptrTemp[3])
+                    destPtr[0] = byte(iptrTemp[3], over: 32767)
+                    for c in 0..<3 { destPtr[c + 1] = opacity > 0 ? byte(iptrTemp[c], over: opacity) : 0 }
+                    if ofColours { destPtr[0] = UInt8(Int(destPtr[0]) * ((Int(destPtr[1]) + Int(destPtr[2]) + Int(destPtr[3])) / 3) / 255) }
+                } else {
+                    destPtr[0] = 255
+                    destPtr[1] = UInt8(truncatingIfNeeded: iptrTemp[0] >> 7)
+                    destPtr[2] = UInt8(truncatingIfNeeded: iptrTemp[1] >> 7)
+                    destPtr[3] = UInt8(truncatingIfNeeded: iptrTemp[2] >> 7)
+                }
                 destPtr += 4
                 iptrTemp += 4
             }

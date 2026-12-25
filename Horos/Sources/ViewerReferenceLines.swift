@@ -92,6 +92,15 @@ public final class ViewerReferenceLines: NSObject {
         return dest == src
     }
 
+    /// Whether what was registered on a viewer still is once the viewer shows
+    /// another series: only a series of the same frame of reference keeps the
+    /// positions the registration was made with. Without the two frames there
+    /// is no telling, but for the same series read again.
+    static func keepsRegistration(previousFrame: String?, newFrame: String?, sameSeries: Bool) -> Bool {
+        let previous = trimmed(previousFrame), new = trimmed(newFrame)
+        return previous.isEmpty || new.isEmpty ? sameSeries : previous == new
+    }
+
     @objc(absenceReasonDestinationFrame:sourceFrame:destinationStudy:sourceStudy:useFrameOfReference:sameStudyOnly:registered:)
     public static func absenceReason(destinationFrame: String?, sourceFrame: String?,
                                      destinationStudy: String?, sourceStudy: String?,

@@ -463,6 +463,7 @@ extern BOOL harnessNoBrowser;
     NSNumber *flagListPODComparatives;
 }
 @property(retain) NSNumber *flagListPODComparatives;
+@property(assign, nullable) NSView *horos_seriesListDock;
 @property(retain) DicomDatabase *database;
 @property(retain) DicomSeries *harnessCurrentSeries;
 @property(retain) DicomStudy *harnessCurrentStudy;
@@ -904,9 +905,15 @@ DicomImage *NewImage(NSString *name, DicomSeries *series) {
 - (NSArray*) objectsForEntity:(NSEntityDescription*)entity predicate:(NSPredicate*)predicate {
     // The studies of the patient the history is completed with, which the
     // Objective-C did not ask for: not recorded, and none unless a scenario gives them.
-    if ([[predicate predicateFormat] hasPrefix: @"patientUID ==[cd]"]) return self.harnessPatientStudies ?: @[];
-    Record([NSString stringWithFormat: @"%@ objectsForEntity %@", Name(self), Name(predicate)]);
     NSString *format = [predicate predicateFormat];
+    BOOL hasHistory = harnessBrowser.comparativeStudies && harnessBrowser.database == self
+        && (!harnessBrowser.comparativePatientUID || [format rangeOfString: harnessBrowser.comparativePatientUID options: NSCaseInsensitiveSearch].location != NSNotFound);
+    if (hasHistory && [format hasPrefix: @"patientUID ==[cd]"]) return self.harnessPatientStudies ?: @[];
+    // Without a history the studies are looked for by the patient's identifier:
+    // the Objective-C took every identifier that began with it, those of other
+    // patients too, and the whole one is compared since. The same request here.
+    if ([format hasPrefix: @"patientUID BEGINSWITH[cd]"]) predicate = [NSPredicate predicateWithFormat: [format stringByReplacingOccurrencesOfString: @"BEGINSWITH[cd]" withString: @"==[cd]"]];
+    Record([NSString stringWithFormat: @"%@ objectsForEntity %@", Name(self), Name(predicate)]);
     if ([format hasPrefix: @"studyInstanceUID"]) {
         for (NSString *uid in self.harnessLocalCopies) if ([format rangeOfString: uid].location != NSNotFound) return [self.harnessLocalCopies objectForKey: uid];
         return @[];
@@ -2212,23 +2219,25 @@ static void DragAndDrop(void) {
         Record([NSString stringWithFormat: @"drop study %d", [v performDragOperation: Drag(Pasteboard(@"harness.xids", xids), nil, NSDragOperationGeneric)]]);
         // Nothing known.
         Record([NSString stringWithFormat: @"drop text %d", [v performDragOperation: Drag(Pasteboard(NSPasteboardTypeString, @"text"), nil, NSDragOperationGeneric)]]);
-        // Files: the viewer the drag came from fuses; this one cancels a fusion.
+        // Files of a plug-in's drag: the viewer the drag came from fuses; this one cancels a fusion.
+        // Those of another application, which the Objective-C took for a drag of the viewer
+        // under the pointer, are only imported (test-viewer-file-drop.py).
         NSString *picture = [harnessTemporary stringByAppendingPathComponent: @"picture.png"];
         [PNG(5) writeToFile: picture atomically: YES];
         NSArray *files = @[@"/tmp/a.roi", @"/tmp/b.ROIS_SERIES", @"/tmp/c.json", picture, @"/tmp/not a picture.txt", @"/tmp/d.roi"];
         [ViewerController setDraggedController: other];
-        Record([NSString stringWithFormat: @"drop files from other %d", [v performDragOperation: Drag(Pasteboard(@"NSFilenamesPboardType", files), nil, NSDragOperationGeneric)]]);
+        Record([NSString stringWithFormat: @"drop files from other %d", [v performDragOperation: Drag(Pasteboard(@"NSFilenamesPboardType", files), plugin, NSDragOperationGeneric)]]);
         Record([NSString stringWithFormat: @"dragged %@", Name([ViewerController draggedController])]);
         [ViewerController setDraggedController: v];
-        Record([NSString stringWithFormat: @"drop files from self %d", [v performDragOperation: Drag(Pasteboard(@"NSFilenamesPboardType", files), nil, NSDragOperationGeneric)]]);
+        Record([NSString stringWithFormat: @"drop files from self %d", [v performDragOperation: Drag(Pasteboard(@"NSFilenamesPboardType", files), plugin, NSDragOperationGeneric)]]);
         v.harnessImportFails = YES;
         Record([NSString stringWithFormat: @"drop files %d", [v performDragOperation: Drag(Pasteboard(@"NSFilenamesPboardType", @[@"/tmp/e.roi", @"/tmp/f.Roi"]), nil, NSDragOperationGeneric)]]);
         Record([NSString stringWithFormat: @"drop no files %d", [v performDragOperation: Drag(Pasteboard(@"NSFilenamesPboardType", @[]), nil, NSDragOperationGeneric)]]);
         [[NSNotificationCenter defaultCenter] removeObserver: observer];
-        // Entered, updated, exited, ended.
+        // Entered by an image of this viewer, updated, exited, ended.
         [ViewerController setDraggedController: nil];
-        Record([NSString stringWithFormat: @"entered %lu dragged %@", (unsigned long)[v draggingEntered: Drag(nil, nil, NSDragOperationCopy | NSDragOperationGeneric)], Name([ViewerController draggedController])]);
-        Record([NSString stringWithFormat: @"entered %lu dragged %@", (unsigned long)[other draggingEntered: Drag(nil, nil, NSDragOperationCopy)], Name([ViewerController draggedController])]);
+        Record([NSString stringWithFormat: @"entered %lu dragged %@", (unsigned long)[v draggingEntered: Drag(nil, v->imageView, NSDragOperationCopy | NSDragOperationGeneric)], Name([ViewerController draggedController])]);
+        Record([NSString stringWithFormat: @"entered %lu dragged %@", (unsigned long)[other draggingEntered: Drag(nil, v->imageView, NSDragOperationCopy)], Name([ViewerController draggedController])]);
         Record([NSString stringWithFormat: @"updated %lu %lu", (unsigned long)[v draggingUpdated: Drag(nil, nil, NSDragOperationEvery)], (unsigned long)[v draggingUpdated: Drag(nil, nil, NSDragOperationMove)]]);
         [v draggingExited: nil];
         [v draggingEnded: nil];
@@ -2601,7 +2610,15 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-series-list-') as tmp:
                   '    init(browser: BrowserController) { self.browser = browser }\n}\n'
                   '@MainActor final class ViewerSessionGraph {\n    let processGraph = ProcessGraph.harness\n' + window_study[0] + '}\n' + window_study[1] +
                   'extension ViewerController {\n    var sessionGraph: ViewerSessionGraph! { ViewerSessionGraph() }\n'
-                  '    static var processGraph: ProcessGraph { ProcessGraph.harness }\n}\n')
+                  '    static var processGraph: ProcessGraph { ProcessGraph.harness }\n}\n'
+                  # The menu selects no study in the list while another waits to open: none does here
+                  # (test-federated-study-hanging-protocol.py).
+                  '@MainActor final class ViewerOpener {\n    var isWaitingToOpen: Bool { false }\n}\n'
+                  'extension BrowserController {\n    var viewerOpener: ViewerOpener { ViewerOpener() }\n}\n'
+                  # No image arrives here while a series is shown (test-viewer-controller-equivalence.py).
+                  '@MainActor final class ProgressiveRetrieveState {\n'
+                  '    static func of(_ viewer: ViewerController) -> ProgressiveRetrieveState { ProgressiveRetrieveState() }\n'
+                  '    func holdsImagesBack(in viewer: ViewerController) -> Bool { false }\n}\n')
         # The fusion sheet a drop opens is ViewerFusion's, once the tree has
         # it: its -completeDragOperation: over the viewer the drag came from,
         # which the process's ViewerSyncState keeps; the fusion it cancels is
@@ -2616,8 +2633,18 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-series-list-') as tmp:
                       '    weak var draggedViewer: ViewerController?\n}\n'
                       '@MainActor final class ViewerFusion {\n    static let divisionBlendingType: Int32 = 13\n    let viewer: ViewerController\n    let sync = ViewerSyncState.harness\n'
                       '    init(viewer: ViewerController) { self.viewer = viewer }\n'
+                      # The commands of the plug-ins' menu, numbered as they were: test-plugin-roles-and-catalog.py
+                      # has the numbers they are given now.
+                      '    static func prepareFusionCommands(in menu: NSMenu?, target: AnyObject, action: Selector) {\n'
+                      '        for (tag, item) in (menu?.items ?? []).enumerated() {\n'
+                      '            item.tag = -tag\n'
+                      '            for command in item.submenu?.items ?? [item] { (command.tag, command.target, command.action) = (-tag, target, action) }\n'
+                      '        }\n    }\n'
                       '    func activateBlending(_ bC: ViewerController!) { viewer.activateBlending(bC) }\n' + complete + '}\n'
                       'extension ViewerController {\n    var fusion: ViewerFusion { ViewerFusion(viewer: self) }\n}\n'
+                      # The buttons a series in colour greys are found by tags the sheet here has not
+                      # (test-viewer-fusion-blocks.py).
+                      '@MainActor enum ViewerRegistrationSession {\n    static func isColour(_ viewer: ViewerController?) -> Bool { false }\n}\n'
                       # The pictures of the list, as the checkout's SeriesListThumbnails serves
                       # them without a decoding queue: a series without one gets the menu's.
                       '@MainActor final class SeriesListThumbnails {\n    static let shared = SeriesListThumbnails()\n'
@@ -2665,6 +2692,12 @@ with tempfile.TemporaryDirectory(prefix='horos-viewer-series-list-') as tmp:
         # too (test-thumbnail-list-outlives-panels.py). The code compared here reached the
         # panels of the screens: the stand-in keeps that reach, so that the rest compares.
         panels = 'enum ViewerWindowArranger { static var maximumScreens: Int { NSScreen.screens.count } }\n'
+        # The historical fixture models series titles and list actions. Its
+        # objects have no Core Data stores or files to inspect for MR hints.
+        if b'MRThumbnailLabels.' in list_presenter:
+            panels += ('@MainActor enum MRThumbnailLabels {\n'
+                       '    static func clear(_ cell: NSButtonCell?) {}\n'
+                       '    static func bind(_ cell: NSButtonCell?, in matrix: NSMatrix?, to series: DicomSeries?) {}\n}\n')
         (swift / 'Helpers.swift').write_text('import AppKit\n' + ('import IsiXPreferences\n' if temporary else '')
                                              + ('import IsiXImaging\n' if window_study[0] else '')
                                              + panels + sender + attempt + add + main_actor + truncate + identifiers + graphs + fusion + rows + dropped + temporary)

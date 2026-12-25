@@ -166,51 +166,94 @@ public struct SliceIntervalCorrection: Sendable, Equatable {
 
     // MARK: The slice interval sheet
 
-    /// The geometry the slice interval sheet gives every slice of every time
-    /// point: the spacing, the orientation typed (its normal recomputed), and
-    /// origins `interval` apart along the normal's dominant axis (z when none
-    /// dominates), from the origin typed, accumulated in float across the time
-    /// points as the viewer always did.
+    /// The sheet describes one stack in patient space, shared by all time points.
     public struct Sheet: Sendable, Equatable {
         public let interval: Float
         public let spacingX: Float
         public let spacingY: Float
         /// The nine cosines given to every slice.
         public let orientation: [Float]
-        /// The axis the origins move along.
+        /// The closest orthogonal plane for the viewer's orientation tool.
         public let axis: Int
-        /// The origin of the first slice of the first time point.
+        /// The origin of the first slice at each time point.
         public let origin: [Float]
+        private let step: SIMD3<Double>
+
+        /// Use the same unit vectors as the image plane. Scaled axes are fine,
+        /// but a zero vector or skewed axes cannot describe a rectangular image.
+        public static func unitOrientation(_ vectors: [Float]) -> [Double]? {
+            guard vectors.count == 6, vectors.allSatisfy(\.isFinite) else { return nil }
+            let v = ImagePlaneGeometry.normalizedOrientation(vectors.map(Double.init))
+            let dot = v[0] * v[3] + v[1] * v[4] + v[2] * v[5]
+            guard abs(dot) <= sliceOrientationTolerance, v[6...8].contains(where: { $0 != 0 }) else { return nil }
+            return v
+        }
 
         /// nil when a value is missing or not a finite number, a spacing is not
         /// positive, or the interval is 0 for a series of more than one slice.
         /// `vectors` are the six cosines typed, `origin` the three coordinates.
         public init?(interval: Float?, spacingX: Float?, spacingY: Float?, vectors: [Float?], origin: [Float?], sliceCount: Int) {
-            guard let interval, let spacingX, let spacingY, spacingX > 0, spacingY > 0,
-                  interval != 0 || sliceCount <= 1, vectors.count == 6, origin.count == 3 else { return nil }
+            guard let interval, interval.isFinite, let spacingX, spacingX.isFinite, spacingX > 0,
+                  let spacingY, spacingY.isFinite, spacingY > 0, sliceCount > 0,
+                  interval != 0 || sliceCount == 1, vectors.count == 6, origin.count == 3 else { return nil }
             let typed = vectors.compactMap { $0 }, position = origin.compactMap { $0 }
-            guard typed.count == 6, position.count == 3 else { return nil }
-            var v = typed + [0, 0, 0]
-            let normal = SliceStack.normal(v)
-            v[6] = normal[0]; v[7] = normal[1]; v[8] = normal[2]
+            guard let v = Self.unitOrientation(typed), position.count == 3, position.allSatisfy(\.isFinite) else { return nil }
+            let step = SIMD3(v[6], v[7], v[8]) * Double(interval)
+            let axis = (0..<3).max { abs(v[6 + $0]) < abs(v[6 + $1]) }!
+            // Image geometry is also used in single precision. Validate the
+            // far end of the longest frame before changing any slice.
+            for i in 0..<3 {
+                let end = Double(position[i]) + step[i] * Double(sliceCount - 1)
+                guard Float(end).isFinite else { return nil }
+                if i == axis && sliceCount > 1 && (end - step[i] == end || Double(position[i]) + step[i] == Double(position[i])) {
+                    return nil
+                }
+            }
             self.interval = interval
             self.spacingX = spacingX
             self.spacingY = spacingY
-            orientation = v
-            axis = SliceStack.dominantAxis(v[6], v[7], v[8]) ?? 2
+            orientation = v.map(Float.init)
+            self.axis = axis
+            self.step = step
             self.origin = position
         }
 
         /// The pixel ratio of the spacings.
-        public var pixelRatio: Double { Double(spacingY / spacingX) }
+        public var pixelRatio: Double { Double(spacingY) / Double(spacingX) }
+
+        /// Whether an image of spacing `x`, `y` gets another one. The sheet
+        /// shows seven digits of it, so one left as it was comes back rounded.
+        public func changesSpacing(fromX x: Double, y: Double) -> Bool {
+            abs(Double(spacingX) - x) > 1e-6 * abs(x) || abs(Double(spacingY) - y) > 1e-6 * abs(y)
+        }
+
+        /// Whether a stack gets another place in the patient, or its slices
+        /// another distance: a stack at `origins`, whose first slice has the
+        /// cosines `orientation` and the interval `interval`. A sheet closed as
+        /// it opened, with the first slice's values in seven digits, changes
+        /// nothing, unless the slices were not at even distances and one goes
+        /// further than half a pixel to be so.
+        public func movesSlices(at origins: [[Double]], orientation current: [Float], interval currentInterval: Double) -> Bool {
+            guard let first = origins.first else { return false }
+            func differs(_ typed: Float, _ value: Double) -> Bool { abs(Double(typed) - value) > 1e-6 * abs(value) }
+            // Without an orientation the sheet shows the axial one.
+            let cosines = Self.unitOrientation(Array(current.prefix(6))) ?? [1, 0, 0, 0, 1, 0, 0, 0, 1]
+            if differs(interval, currentInterval) || zip(origin, first).contains(where: { differs($0, $1) })
+                || zip(orientation, cosines).contains(where: { abs(Double($0) - $1) > 1e-5 }) { return true }
+            let halfPixel = Double(min(spacingX, spacingY)) / 2
+            return zip(origins, self.origins(sliceCounts: [origins.count])[0]).contains { old, new in
+                let step = SIMD3(new[0] - old[0], new[1] - old[1], new[2] - old[2])
+                return (step * step).sum().squareRoot() > halfPixel
+            }
+        }
 
         /// The origins of `counts[t]` slices of each time point t, in order.
-        public func origins(sliceCounts counts: [Int]) -> [[[Float]]] {
-            var o = origin
+        public func origins(sliceCounts counts: [Int]) -> [[[Double]]] {
+            let start = SIMD3(Double(origin[0]), Double(origin[1]), Double(origin[2]))
             return counts.map { count in
-                (0..<count).map { _ in
-                    defer { o[axis] += interval }
-                    return o
+                (0..<count).map { index in
+                    let point = start + Double(index) * step
+                    return [point.x, point.y, point.z]
                 }
             }
         }

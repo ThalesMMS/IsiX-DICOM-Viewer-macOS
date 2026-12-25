@@ -57,6 +57,10 @@ extension BrowserController {
     /// the originals or in their place.
     @objc(anonymizationSavePanelDidEnd:)
     func anonymizationSavePanelDidEnd(_ aspc: AnonymizationSavePanelController!) {
+        if aspc.creatingTeachingCases, let selection = aspc.representedObject as? AnonymizationSelection {
+            TeachingCaseImport.run(selection.teachingScope, in: self)
+            return
+        }
         AnonymizedImport(database: database).finish(aspc) {
             outlineViewRefresh()
             refreshAlbums()

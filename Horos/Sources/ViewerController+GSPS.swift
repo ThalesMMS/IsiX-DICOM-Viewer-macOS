@@ -25,7 +25,7 @@ extension ViewerController {
 
     @objc(horos_presentation:sop:frames:)
     func horos_presentation(_ result: GSPSApplicationResult, sop: String, frames: [NSNumber]) -> GSPSImagePresentation? {
-        ViewerPresentationState.presentation(result, sop: sop, frames: frames.map { Int($0.int32Value) })
+        ViewerPresentationState.presentation(result, sop: sop, frames: frames.map(\.intValue))
     }
 
     @objc(horos_roiFromAnnotation:pix:)

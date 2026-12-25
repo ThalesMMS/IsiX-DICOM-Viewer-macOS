@@ -8,8 +8,8 @@ one node address.
 Kept from the pilot: QIDO paging, 204, repeated pages,
 401/403/500, redirects not followed, timeout, cancellation, sanitized errors,
 refused unsafe addresses, credential reads that time out or are cancelled, no
-temporary file left in TMPDIR nor, among the names the client or CFNetwork use,
-in NSTemporaryDirectory(); and a 256 MiB study, generated as it is sent,
+temporary file left in the folder the client is given, which only the check
+uses; and a 256 MiB study, generated as it is sent,
 retrieved from a background thread whose autorelease pool nobody drains, with
 the peak RSS below 128 MiB.
 
@@ -180,6 +180,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send_large()
         if mode == 'redirect-target':
             redirect_hits.append(True)
+        if mode == 'challenge':
+            return self.reply(401, REFUSAL, extra=[('WWW-Authenticate', 'Basic realm="pacs"')])
         if mode in ('auth-basic', 'auth-key', 'auth-bearer') and rest.startswith('studies/'):
             body = (b'--b1064\r\nContent-Type: application/dicom\r\n\r\n' + part10('2.25.1064')
                     + b'\r\n--b1064--\r\n')
@@ -315,6 +317,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             stow_requests.append(stow)
         if mode.startswith('budget-'):
             return self.send_budget(mode)
+        if mode == 'challenge':
+            return self.reply(401, REFUSAL, extra=[('WWW-Authenticate', 'Basic realm="pacs"')])
         if mode == 'stow-401':
             return self.reply(401, REFUSAL)
         if mode == 'stow-too-large':
@@ -372,22 +376,25 @@ closed.close()  # nothing listens here: a refused connection
 source = r'''
 import Foundation
 import Security
-// The TMPDIR given to this check, which only it uses, and NSTemporaryDirectory(),
-// which does not read TMPDIR and which every process of the user shares: there,
-// only spool files the client or CFNetwork names count, so another test's
-// outer fixture folder and another process's
-// file (a concurrent swiftc's TemporaryDirectory.*) is not blamed on the client.
-let folders=[ProcessInfo.processInfo.environment["TMPDIR"]!,NSTemporaryDirectory()]
-let shared=(folders[0] as NSString).standardizingPath != (folders[1] as NSString).standardizingPath
+// The TMPDIR given to this check, which only it uses. The client takes its folder
+// from FileManager.temporaryDirectory, which does not read TMPDIR: it answers that
+// folder here. The one of the user, which every process shares, had the files of
+// the application and of other tests that ran meanwhile, by the same names, and
+// they were taken for the client's.
+let folders=[ProcessInfo.processInfo.environment["TMPDIR"]!]
+extension FileManager {
+ @objc var folderOfTheCheck:URL { URL(fileURLWithPath:folders[0],isDirectory:true) }
+ static func answerTheFolderOfTheCheck() {
+  method_exchangeImplementations(class_getInstanceMethod(FileManager.self,#selector(getter:FileManager.temporaryDirectory))!,
+                                 class_getInstanceMethod(FileManager.self,#selector(getter:FileManager.folderOfTheCheck))!)
+  precondition(FileManager.default.temporaryDirectory.path == URL(fileURLWithPath:folders[0]).path)
+ }
+}
 // The listing drains its own pool: it runs on the thread whose pool is never
-// drained, and NSTemporaryDirectory() may hold tens of thousands of other
-// processes' files, whose autoreleased names would otherwise stay in memory
+// drained, and its autoreleased names would otherwise stay in memory
 // until the end and count against the client's RSS bounds.
 func entries()->[Set<String>] {
- autoreleasepool{folders.enumerated().map{index,folder in
-  Set(((try? FileManager.default.contentsOfDirectory(atPath:folder)) ?? []).filter{
-   index==0 || !shared || $0.hasPrefix("CFNetworkDownload") ||
-   ($0.hasPrefix("horos-dicomweb-") && UUID(uuidString:String($0.dropFirst("horos-dicomweb-".count))) != nil)})}}
+ autoreleasepool{folders.map{Set((try? FileManager.default.contentsOfDirectory(atPath:$0)) ?? [])}}
 }
 var leaked=false
 func requireNothingLeft(_ name:String,since before:[Set<String>]) {
@@ -404,6 +411,7 @@ final class Memory { var items:[String:(Data,Data?)]=[:] }
 let memory=Memory()
 @main struct Check {
  static func main() {
+  FileManager.answerTheFolderOfTheCheck()
   DICOMwebCredentials.backend=DICOMwebCredentials.Backend(
    read:{id,wantData in memory.items[id].map{(wantData ? $0.0 : nil,$0.1)}},
    add:{id,data,generic in memory.items[id]=(data,generic)},
@@ -699,6 +707,20 @@ let memory=Memory()
     }
     do {_ = try node("unauthorized",credential:key).query(path:"studies",parameters:[:]);check(false,"401 accepted")}
     catch {check(clean(error),"a 401 with a credential names no secret")}
+    // A password refused with a Basic challenge: the refusal, not a
+    // cancellation, and a single request for each operation (counted below).
+    let challenged=try node("challenge",credential:basic)
+    func refusedOnce(_ what:String,_ operation:() throws->Void) {
+     do {try operation();check(false,"\(what): a refused password accepted")}
+     catch {let e=error as NSError
+      check(e.code==401 && DICOMwebClient.errorKind(for:e) == .authentication && clean(e),"\(what): a Basic challenge is a refused credential: \(e)")}
+    }
+    let beforeChallenge=entries()
+    refusedOnce("query") {_ = try challenged.query(path:"studies",parameters:[:])}
+    refusedOnce("retrieve") {_ = try challenged.retrieve(path:"studies/2.25.1",stagingDirectory:CommandLine.arguments[2]+"-challenge")}
+    let unsent=try challenged.store(files:[CommandLine.arguments[7]+"/small-1.dcm"])
+    check(unsent.count==1 && unsent[0].status == .failure && unsent[0].httpStatus==401,"store: a Basic challenge is a refused credential: \(unsent.map(\.reason))")
+    requireNothingLeft("a refused credential",since:beforeChallenge)
     let missing=UUID().uuidString
     do {_ = try node("ok",credential:missing).query(path:"studies",parameters:[:]);check(false,"a missing credential was ignored")}
     catch {check(DICOMwebClient.errorKind(for:error as NSError) == .credentials,"a missing credential is a credentials error")}
@@ -856,6 +878,10 @@ def sources_at(revision, folder):
     return [str(root / n) for n in names]
 
 
+# The check gives the client a folder of its own by the one property it asks for one.
+for name in ('DICOMwebClient.swift', 'DICOMwebClient+LogText.swift', 'DICOMwebMultipart.swift', 'DICOMwebNode.swift'):
+    text = (root / 'Horos/Sources' / name).read_text()
+    assert 'NSTemporaryDirectory' not in text and 'downloadTask' not in text, f'{name} writes in a folder this check does not see'
 tls_server = None
 try:
     with tempfile.TemporaryDirectory(prefix='horos-dicomweb-http-') as tmp:
@@ -865,7 +891,7 @@ try:
             start = check_source.index('    // Receive limits:')
             end = check_source.index('    // HTTP failures,', start)
             check_source = check_source[:start] + check_source[end:]
-        (p / 'check.swift').write_text(check_source if revision else check_source.replace("import Foundation\n", "import Foundation\nimport DicomWebClient\nimport DicomData\n").replace(" static func main() {", " static func main() {\n  if NonInteractiveKeychainRead.runHelperIfRequested() { exit(0) }"))
+        (p / 'check.swift').write_text(check_source if revision else check_source.replace("import Foundation\n", "import Foundation\nimport DicomWebClient\nimport DicomData\nimport IsiXDICOMNetwork\n").replace(" static func main() {", " static func main() {\n  if NonInteractiveKeychainRead.runHelperIfRequested() { exit(0) }"))
         (p / 'src').mkdir()
         subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-suppress-warnings', *sources_at(revision, p / 'src'),
                         str(p / 'check.swift'), *(swift_flags(p) if not revision else []), '-o', str(p / 'check')], check=True)
@@ -962,8 +988,11 @@ try:
         assert any(r['method'] == 'POST' for r in seen(mode)), 'authenticated STOW'
         assert any(r['query'].get('limit') == ['1'] for r in seen(mode)), 'authenticated Test'
     for r in requests:
-        if r['path'].split('/')[1] not in ('auth-basic', 'auth-key', 'auth-bearer', 'unauthorized', 'stow-401', 'stow-too-large'):
+        if r['path'].split('/')[1] not in ('auth-basic', 'auth-key', 'auth-bearer', 'unauthorized', 'challenge', 'stow-401', 'stow-too-large'):
             assert not any(s in json.dumps(r['headers']) for s in SECRETS), 'a secret went to ' + r['path']
+    # The system's answer to a Basic challenge would send each of these twice,
+    # the whole body of the store included.
+    assert [r['method'] for r in seen('challenge')] == ['GET', 'GET', 'POST'], [(r['method'], r['path']) for r in seen('challenge')]
     # Paths: QIDO and WADO under their own paths, the Test query with limit=1.
     node = seen('node')
     assert any(r['path'] == '/node/qido-rs/studies' and r['query'].get('limit') == ['1'] for r in node), 'Test used the QIDO path with limit=1'

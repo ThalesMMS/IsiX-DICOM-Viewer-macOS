@@ -152,6 +152,7 @@ extension ViewerSessionGraph {
         if registry.isClosingAllWindows { return }
 
         viewer.refreshToolbar()
+        ViewerWindowCommands.shared.refreshTitles()
         viewer.updateNavigator()
         viewer.horos_imageView?.needsDisplay = true
         SeriesListIdentification.activeWindowChanged(among: registry.displayedViewers)
@@ -168,55 +169,24 @@ extension ViewerSessionGraph {
 
         var loading = ""
 
+        let refreshTitle = #selector(ViewerController.setWindowTitle(_:))
+        NSObject.cancelPreviousPerformRequests(withTarget: viewer, selector: refreshTitle, object: nil)
         let loadingThread = viewer.horos_loadingThread
         synchronized(loadingThread) {
             if let loadingThread, !loadingThread.isFinished {
                 let percentage = (loadingThread.threadDictionary.object(forKey: "loadingPercentage") as? NSNumber)?.floatValue ?? 0
                 if percentage != 1 {
                     loading = String(format: NSLocalizedString(" - %2.f%%", comment: ""), Double(percentage) * 100.0)
-                    NSObject.cancelPreviousPerformRequests(withTarget: viewer, selector: #selector(ViewerController.setWindowTitle(_:)), object: nil)
-                    _ = Timer.scheduledTimer(timeInterval: 0.3, target: viewer, selector: #selector(ViewerController.setWindowTitle(_:)), userInfo: nil, repeats: false)
+                    viewer.perform(refreshTitle, with: nil, afterDelay: 0.3)
                 }
             }
         }
 
         if let files = viewer.horos_fileList(at: Int(viewer.horos_curMovieIndex)), files.count > 0 {
-            let curImage = files.object(at: 0) as? DicomImage
-
-            if (curImage?.completePath() as NSString?)?.lastPathComponent == "Empty.tif" {
+            if Self.isPlaceholder(files.object(at: 0) as? DicomImage) {
                 window?.title = NSLocalizedString("No images", comment: "")
             } else {
-                let study = curImage?.series?.study
-                let seriesName = curImage?.series?.name ?? ""
-                var windowTitle: String
-
-                if AnnotationLevel.currentLevelShowsPatientName {
-                    let patient = describedObject(study?.name)
-                    if let bod = study?.dateOfBirth {
-                        windowTitle = "\(patient) - \(describedObject(UserDefaults.dateFormatter()?.string(from: bod))) (\(describedObject(study?.yearOld()))) - \(seriesName)"
-                    } else {
-                        windowTitle = "\(patient) - \(seriesName)"
-                    }
-                } else {
-                    windowTitle = seriesName
-                }
-
-                if let number = curImage?.series?.id?.stringValue, !number.isEmpty {
-                    windowTitle += " (\(number))"
-                }
-
-                let pix = viewer.horos_pixList(at: Int(viewer.horos_curMovieIndex))?.object(at: 0) as? DCMPix
-                if let pix, pix.generated, let generatedName = pix.generatedName, !generatedName.isEmpty {
-                    windowTitle += " - \(generatedName)"
-                }
-
-                if viewer.horos_imageView?.curDCM?.suvConverted == true {
-                    windowTitle += NSLocalizedString(" (SUV Converted)", comment: "")
-                }
-
-                windowTitle += loading
-
-                window?.title = windowTitle
+                window?.title = (windowTitle(ofTime: Int(viewer.horos_curMovieIndex)) ?? "") + loading
 
                 let thread = viewer.horos_loadingThread
                 synchronized(thread) {
@@ -233,6 +203,49 @@ extension ViewerSessionGraph {
         viewer.horos_imageView?.checkCursor() // <- To avoid a stupid bug between setTitle and NSTrackingArea.....
     }
 
+    /// The title of the series of the time `time`, without the loading
+    /// percentage; nil when it has no images.
+    func windowTitle(ofTime time: Int) -> String? {
+        guard let viewer, let files = viewer.horos_fileList(at: time), files.count > 0 else { return nil }
+        let image = files.object(at: 0) as? DicomImage
+        guard !Self.isPlaceholder(image) else { return nil }
+        let study = image?.series?.study
+        let seriesName = image?.series?.name ?? ""
+        var title: String
+
+        if AnnotationLevel.currentLevelShowsPatientName {
+            let patient = describedObject(study?.name)
+            if let bod = study?.dateOfBirth {
+                title = "\(patient) - \(describedObject(UserDefaults.dateFormatter()?.string(from: bod))) (\(describedObject(study?.yearOld()))) - \(seriesName)"
+            } else {
+                title = "\(patient) - \(seriesName)"
+            }
+        } else {
+            title = seriesName
+        }
+
+        if let number = image?.series?.id?.stringValue, !number.isEmpty {
+            title += " (\(number))"
+        }
+
+        let pix = viewer.horos_pixList(at: time)?.object(at: 0) as? DCMPix
+        if let pix, pix.generated, let generatedName = pix.generatedName, !generatedName.isEmpty {
+            title += " - \(generatedName)"
+        }
+
+        // Of the time shown, the image shown says it.
+        let sample = time == Int(viewer.horos_curMovieIndex) ? viewer.horos_imageView?.curDCM : pix
+        if sample?.valuesAreSUV == true {
+            title += NSLocalizedString(" (SUV Converted)", comment: "")
+        }
+        return title
+    }
+
+    /// The image of a viewer opened with none.
+    private static func isPlaceholder(_ image: DicomImage?) -> Bool {
+        (image?.completePath() as NSString?)?.lastPathComponent == "Empty.tif"
+    }
+
     // MARK: - Closing
 
     /// The viewer closes: it stops editing, loading and drawing, leaves full
@@ -243,6 +256,7 @@ extension ViewerSessionGraph {
     /// delegate schedules next, comes before `finishClosingWindow()`.
     func closeWindow() {
         guard let viewer else { return }
+        NSObject.cancelPreviousPerformRequests(withTarget: viewer, selector: #selector(ViewerController.setWindowTitle(_:)), object: nil)
         viewer.cancelOpeningScaleToFit()
         ViewerController.clearFrontMost2DViewerCache()
 
@@ -253,14 +267,8 @@ extension ViewerSessionGraph {
         viewer.horos_previewMatrixScrollView?.postsBoundsChangedNotifications = false
         viewer.horos_splitView?.subviews.first?.postsFrameChangedNotifications = false
 
-        // The series load: this viewer's and the fused one's are asked to
-        // stop, and this one refuses any later start or delivery. Its worker
-        // is not waited for: the request it decodes keeps the buffers the
-        // viewer releases below until it has left them.
-        viewer.horosSeriesLoad.requestCancel()
-        if let blending = viewer.horos_blending {
-            blending.horosSeriesLoad.requestCancel()
-        }
+        // Each viewer owns its own load. The other viewer in a fusion
+        // still needs its pending result when this window closes.
         viewer.horosSeriesLoad.close()
 
         viewer.window?.acceptsMouseMovedEvents = false
@@ -269,7 +277,7 @@ extension ViewerSessionGraph {
 
         if viewer.horos_FullScreenOn { viewer.fullScreenMenu(viewer) }
 
-        if viewer.horos_subCtrlOnOff?.state.rawValue ?? 0 != 0 { viewer.horos_imageView?.setWLWW(0, 0) }
+        viewer.maskSubtraction.seriesLeaves()
 
         // Every view of the tiling stops drawing here, not only the first: each
         // shows pixels of the volume that -finalizeSeriesViewing releases below,

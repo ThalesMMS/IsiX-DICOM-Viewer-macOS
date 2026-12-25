@@ -60,11 +60,13 @@ extension DCMTKQueryNode {
     /// A downloader with this node's limit, shared with its other retrieves.
     private func wadoDownloader(authorization: String?) -> WADODownload {
         let downloader = WADODownload()
+        downloader.database = retrieveDatabase
         downloader.maximumConcurrentDownloads = NodeRequestLimiter.wadoLimit(forServer: extraParameters(), defaults: .standard)
         downloader.limiterNode = NodeRequestLimiter.wadoKey(forServer: extraParameters())
         downloader.authorization = authorization
         downloader.adaptiveRequests = NodeRequestLimiter.adaptive(forStoredValue: extraParameters()?[NodeRequestLimiter.wadoAdaptiveKey])
         downloader.showErrorMessage = showErrorMessageValue
+        if let refusedCredentials { downloader.refusedCredentials = refusedCredentials }
         return downloader
     }
 
@@ -95,6 +97,14 @@ extension DCMTKQueryNode {
             return
         }
         if authorization?.isEmpty == true { authorization = nil }
+        // The node refused it to an earlier study of this operation, whose
+        // notice said so: it is not sent it again for this one.
+        if refusedCredentials?.contains(node: NodeRequestLimiter.wadoKey(forServer: parameters), authorization: authorization) == true {
+            NSLog("------ WADO retrieve: not asked, the node refused the credential earlier in this retrieve")
+            countOfSuboperations = 0
+            countOfSuccessfulSuboperations = 0
+            return
+        }
 
         // An https server is trusted the way the system trusts it: a private
         // CA is added to the Keychain, not waived here.
@@ -236,7 +246,11 @@ extension DCMTKQueryNode {
             var childrenArray: [Any] = []
             synchronized {
                 // Its images are searched for when they were not.
-                if children() == nil { query(withValues: nil) }
+                if children() == nil {
+                    listsForRetrieve = true
+                    defer { listsForRetrieve = false }
+                    query(withValues: nil)
+                }
                 childrenArray = children() ?? []
             }
             var urlToDownload: [URL] = []

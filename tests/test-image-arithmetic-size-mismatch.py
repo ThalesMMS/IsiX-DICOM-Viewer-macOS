@@ -285,12 +285,23 @@ else:
 actions = swift_method('subCtrlOnOff:', mask_source) + swift_method('subCtrlNewMask:', mask_source)
 session = ''
 if session_source:
-    # The session's two methods as they stand, in a session of the stand-in
-    # viewer alone: the actions reach it as the viewer's maskSubtraction.
+    # The actions and their mask helpers, up to the movie navigation hook.
     actions += '    var maskSubtraction: MaskSubtractionSession { MaskSubtractionSession(viewer: self) }\n'
-    session = ('struct MaskSubtractionSession {\n    unowned let viewer: ViewerController\n'
-               + '\n'.join(braced(session_source, session_source.index('    func %s(' % name))
-                           for name in ('switchOnOff', 'takeMaskOnScreen')) + '\n}\n')
+    end = '    func prepareMovieFrame(' if '    func prepareMovieFrame(' in session_source else '    func shiftMask('
+    body = session_source[session_source.index('    func switchOnOff('):session_source.index(end)]
+    session = 'struct MaskSubtractionSession {\n    unowned let viewer: ViewerController\n' + body + '\n}\n'
+    if 'imageViewsState.subtractionWindow' in body:
+        # The window of the views while the subtraction is on is not checked
+        # here: tests/test-subtraction-window.py runs the real one.
+        session += '''struct SubtractionWindow {
+    func begin(in viewer: ViewerController) { viewer.horos_imageView?.setWLWW(128, 256) }
+    func end(in viewer: ViewerController) { viewer.horos_imageView?.setWLWW(0, 0) }
+}
+struct HarnessImageViews { let subtractionWindow = SubtractionWindow() }
+extension ViewerController {
+    var imageViewsState: HarnessImageViews { HarnessImageViews() }
+}
+'''
 # The sender's tag, as the actions send it.
 sender = support[support.index('enum ViewerSender {'):support.index('/// `[target selector: argument]` of a method returning')]
 c_long = re.search(r'fileprivate func cLong\(_ x: Double\) -> Int \{.*?\n\}\n', swift, re.S).group(0)
@@ -335,9 +346,12 @@ header = r'''
 }
 @property (nonatomic) long pwidth, pheight;
 @property(setter=setfImage:) float* fImage;
+@property(readonly) float *subtractedfImage;
 @property(retain) NSString* modalityString;
 SUBTRACTION_DECLARATIONS
 - (float) fImageTime;
+- (long) maskID;
+- (float) maskTime;
 - (void) maskID:(long)newID;
 - (void) maskTime:(float)newMaskTime;
 @end
@@ -423,6 +437,9 @@ static NSModalResponse recordAlert(NSAlert *alert, SEL selector)
 - (long) pheight { return height; }
 - (void) setPheight:(long) value { height = value; }
 - (float) fImageTime { return fImageTime; }
+- (float *) subtractedfImage { return subtractedfImage; }
+- (long) maskID { return maskID; }
+- (float) maskTime { return maskTime; }
 - (void) maskID:(long) newID { maskID = newID; }
 - (void) maskTime:(float) newMaskTime { maskTime = newMaskTime; }
 SUBTRACTION

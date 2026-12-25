@@ -24,8 +24,9 @@ import simd
 /// Revert, and the same series chosen again keep them: the viewer still
 /// shows the series they lie on.
 ///
-/// A layer lies on one phase of the series, so a 4D series keeps the layers
-/// of each phase while another is shown. Each layer records where every
+/// A layer lies on one phase, so a 4D viewer keeps the layers of each phase
+/// while another is shown, whether the phases are one series or a series
+/// each. Each layer records where every
 /// slice lay when it was laid, and the pixel spacing: an image shown later at
 /// another place - the series resliced in another orientation or turned end
 /// for end - and the planes of the reformatting windows opened from the
@@ -36,8 +37,14 @@ final class ViewerMaskLayers: NSObject {
 
     private weak var viewer: ViewerController?
     private var store = MaskLayerStore()
-    /// The series the layers lie on, at phase 0; nil without a layer.
-    private var series: MaskVolumeKey?
+    /// The volume of each phase the viewer shows, as they are asked for,
+    /// until it shows another series.
+    private var volumes: [Int: MaskVolumeKey] = [:]
+    /// The saves going on, and the layers that left the viewer meanwhile, as
+    /// they were then: what is known of a layer goes to the segmentation it is
+    /// saved as, the viewer closed or not.
+    private var saves = 0 { didSet { if saves == 0 { leaving.removeAll() } } }
+    private var leaving: [UUID: MaskLayer] = [:]
     /// The planes sampled lately for the views that draw these layers.
     private var sampled = MaskSampledPlanes()
 
@@ -64,31 +71,126 @@ final class ViewerMaskLayers: NSObject {
     /// announces the series it then shows (`viewerChanged`), which decides.
     @objc private func viewerClosed(_ notification: Notification) {
         if let viewer, !viewer.windowWillClose() { return }
-        store.detach(keepingSeriesOf: nil)
-        series = nil
+        detach(keepingSeriesOf: [])
+        volumes.removeAll()
         sampled.removeAll()
+        SpineLevelsWindow.invalidateIfNeeded()
+        RegionReviewWindow.sourceChanged()
+        AortaProfileWindow.invalidateIfNeeded()
+        closeHandler?()
         changeHandler?(true)
     }
 
     /// The layers of a series the viewer no longer shows go; those of the
     /// series it shows, resliced or read again, stay with their phase.
+    ///
+    /// A viewer whose series is replaced has its first phase only when it
+    /// says so, and is given the others before the event ends. Which series
+    /// the later phases are is then known in the next turn of the run loop,
+    /// in its default mode: an alert about a phase does not count as one.
     @objc private func viewerChanged(_ notification: Notification) {
-        guard let viewer else { return }
-        let shown = Self.seriesKey(of: viewer)
-        store.detach(keepingSeriesOf: shown)
-        if store.isEmpty || shown == nil {
-            series = nil
-            sampled.removeAll()
+        volumes.removeAll()
+        guard store.layers.contains(where: { $0.key.phase > 0 }) else { return keepLayersShown() }
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            MainActor.assumeIsolated { self?.keepLayersShown() }
         }
-        changeHandler?(false)
     }
 
-    /// The series the viewer shows, at phase 0, by the identifiers the
-    /// database stores; nil while it shows none.
+    private func keepLayersShown() {
+        guard let viewer, !viewer.windowWillClose() else { return }
+        volumes.removeAll()
+        detachOthers()
+        if store.isEmpty { sampled.removeAll() }
+        SpineLevelsWindow.invalidateIfNeeded()
+        RegionReviewWindow.sourceChanged()
+        AortaProfileWindow.invalidateIfNeeded()
+        changeHandler?(false)
+        ViewerLesionFollowUp.masksChanged()
+    }
+
+    /// The layers of the series the viewer no longer shows on any phase go.
+    private func detachOthers() {
+        guard let viewer, !store.isEmpty else { return }
+        detach(keepingSeriesOf: (0..<max(Int(viewer.maxMovieIndex()), 1)).compactMap(shownVolume(at:)))
+    }
+
+    private func detach(keepingSeriesOf shown: [MaskVolumeKey]) {
+        let gone = store.detach(keepingSeriesOf: shown)
+        if saves > 0 { for layer in gone { leaving[layer.id] = layer } }
+    }
+
+    /// The volume the viewer shows at `phase`; nil while it shows none there.
+    private func shownVolume(at phase: Int) -> MaskVolumeKey? {
+        if let known = volumes[phase] { return known }
+        volumes[phase] = viewer.flatMap { Self.seriesKey(of: $0, phase: phase) }
+        return volumes[phase]
+    }
+
+    /// The index in `images`, those the viewer shows at the layer's phase, of
+    /// the image that lies where each slice was laid; nil when a slice has
+    /// none of its own. A layer without positions keeps the order.
+    static func images(of layer: MaskLayer, among images: [DCMPix]) -> [Int]? {
+        guard let placement = layer.placement else { return Array(0..<layer.volume.slices) }
+        return placement.images(among: images.map { (origin: origin(of: $0), orientation: orientation(of: $0)) })
+    }
+
+    /// The images the slices of a layer were laid on, in the order of the
+    /// slices, and the index of each in the viewer's stack.
+    struct LaidImages {
+        let images: [DCMPix]
+        let indices: [Int]
+
+        /// The slice that lies on the image at `index` of the stack.
+        func slice(at index: Int) -> Int? { indices.firstIndex(of: index) }
+    }
+
+    /// The images of the viewer's stack that lie where the slices of `layer`
+    /// were laid; nil unless each slice has its own. The stack may have been
+    /// turned end for end since, as a 3D window opened from it does.
+    private func laidImages(of layer: MaskLayer) -> LaidImages? {
+        guard let viewer, shownVolume(at: layer.key.phase) == layer.key,
+              let images = viewer.pixList(layer.key.phase) as? [DCMPix], images.count == layer.volume.slices,
+              let places = Self.images(of: layer, among: images) else { return nil }
+        return LaidImages(images: places.map { images[$0] }, indices: places)
+    }
+
+    /// The image of the viewer's stack that lies where a slice of `layer` was
+    /// laid, with its index; nil while the viewer shows none there.
+    private func image(ofSlice slice: Int, of layer: MaskLayer) -> (pix: DCMPix, index: Int, count: Int)? {
+        guard let laid = laidImages(of: layer), laid.images.indices.contains(slice) else { return nil }
+        return (laid.images[slice], laid.indices[slice], laid.images.count)
+    }
+
+    /// The number the viewer writes on the image a slice of `layer` lies on.
+    func shownNumber(ofSlice slice: Int, of layer: MaskLayer) -> Int? {
+        image(ofSlice: slice, of: layer).map { ShownSliceNumber.of($0.index, among: $0.count, in: viewer) }
+    }
+
+    /// The Instance Number of the image a slice of `layer` was laid on. After
+    /// a change of plane every image shown has the record of the first of the
+    /// series, whose number is no other's.
+    func instanceNumber(ofSlice slice: Int, of layer: MaskLayer) -> Int? {
+        guard let pix = image(ofSlice: slice, of: layer)?.pix else { return nil }
+        if let sources = layer.sliceImages {
+            guard sources.indices.contains(slice), sources[slice].sopInstanceUID == pix.imageObj()?.sopInstanceUID() else { return nil }
+        }
+        return ShownSliceNumber.instance(of: pix)
+    }
+
+    /// The volume the viewer shows at the phase on screen.
     private static func seriesKey(of viewer: ViewerController) -> MaskVolumeKey? {
-        guard let image = viewer.currentImage(), let uid = image.series?.seriesDICOMUID, !uid.isEmpty else { return nil }
-        return MaskVolumeKey(studyInstanceUID: image.series?.study?.studyInstanceUID ?? "", seriesInstanceUID: uid,
-                             frameOfReferenceUID: viewer.imageView()?.curDCM?.frameofReferenceUID ?? "", phase: 0)
+        seriesKey(of: viewer, phase: Int(viewer.curMovieIndex()))
+    }
+
+    /// The volume of `phase`, by the identifiers the database stores, from its
+    /// first image: a 4D viewer may show a series for each phase. Nil without
+    /// that phase, whose list the viewer would answer with another's.
+    private static func seriesKey(of viewer: ViewerController, phase: Int) -> MaskVolumeKey? {
+        guard (0..<max(Int(viewer.maxMovieIndex()), 1)).contains(phase), let pix = viewer.pixList(phase)?.firstObject as? DCMPix,
+              let series = pix.imageObj()?.series, let uid = series.seriesDICOMUID, !uid.isEmpty else { return nil }
+        pix.checkLoad() // The frame of reference is known once the file is read.
+        return MaskVolumeKey(studyInstanceUID: series.study?.studyInstanceUID ?? "", seriesInstanceUID: uid,
+                             frameOfReferenceUID: pix.frameofReferenceUID ?? "", phase: phase)
     }
 
     private static func orientation(of pix: DCMPix) -> [Double] {
@@ -99,11 +201,24 @@ final class ViewerMaskLayers: NSObject {
 
     private static func origin(of pix: DCMPix) -> SIMD3<Double> { SIMD3(pix.originX, pix.originY, pix.originZ) }
 
+    /// The image of a file `pix` shows; nil for a generated image, and for a
+    /// multi-frame one whose record does not say the frame.
+    private static func sliceImage(of pix: DCMPix) -> MaskSliceImage? {
+        guard !pix.generated, let record = pix.imageObj() else { return nil }
+        let frames = record.numberOfFrames?.intValue ?? 1
+        guard frames > 1 else { return MaskSliceImage(sopInstanceUID: record.sopInstanceUID(), frameNumber: nil) }
+        guard let index = record.frameID?.intValue, (0..<frames).contains(index) else { return nil }
+        return MaskSliceImage(sopInstanceUID: record.sopInstanceUID(), frameNumber: index + 1)
+    }
+
     /// Draws the viewer's images again, and the planes and the volumes of
     /// the 3D windows opened from it: their masks changed, not they. The
     /// Masks panel hears of it.
     private func redraw() {
         guard let viewer else { return }
+        SpineLevelsWindow.invalidateIfNeeded()
+        RegionReviewWindow.sourceChanged()
+        AortaProfileWindow.invalidateIfNeeded()
         for case let view as DCMView in viewer.imageViews() ?? [] { view.needsDisplay = true }
         for window in NSApp.windows {
             guard let controller = window.windowController as? Window3DController, controller.viewer() === viewer,
@@ -112,6 +227,7 @@ final class ViewerMaskLayers: NSObject {
             (controller as? VRController)?.volumeView?.needsDisplay = true
         }
         changeHandler?(false)
+        ViewerLesionFollowUp.masksChanged()
     }
 
     private static func redrawImageViews(in view: NSView) {
@@ -123,38 +239,49 @@ final class ViewerMaskLayers: NSObject {
 
     func layers() -> [IsiXMaskLayer] { store.layers.map(Self.pluginLayer) }
 
-    func add(_ draft: IsiXMaskLayerDraft) throws -> IsiXMaskLayer {
+    /// Adds a layer over the images shown at its phase. A `review` is of the
+    /// layer `source`, which lies on those images: the new one keeps the
+    /// images and the positions `source` was laid with, which the stack no
+    /// longer has after a change of plane and back.
+    func add(_ draft: IsiXMaskLayerDraft, review: AnatomyReviewRecord? = nil, of source: MaskLayer? = nil) throws -> IsiXMaskLayer {
         guard let viewer else { throw IsiXPluginError.viewerClosed }
         let phase = draft.phase ?? Int(viewer.curMovieIndex())
         guard (0..<max(Int(viewer.maxMovieIndex()), 1)).contains(phase) else { throw IsiXPluginError.phaseOutOfRange(phase) }
-        guard let shown = Self.seriesKey(of: viewer) else { throw IsiXPluginError.hostFailure("The viewer shows no series.") }
-        let images = (viewer.pixList(phase) ?? []).compactMap { $0 as? DCMPix }
+        guard let key = shownVolume(at: phase) else { throw IsiXPluginError.hostFailure("The viewer shows no series.") }
+        var images = (viewer.pixList(phase) ?? []).compactMap { $0 as? DCMPix }
         let volume = draft.volume
         guard !images.isEmpty, volume.slices == images.count,
               images.allSatisfy({ $0.pwidth == volume.columns && $0.pheight == volume.rows }) else {
             throw IsiXPluginError.dimensionMismatch
+        }
+        // A source that names no image lies on those shown at its positions.
+        if let source, source.volume.slices == images.count, let places = Self.images(of: source, among: images) {
+            images = places.map { images[$0] }
         }
         // A volume larger than a texture cannot be drawn by the 2D pass.
         guard volume.columns <= PlanarMetalRenderer.maximumTextureSide, volume.rows <= PlanarMetalRenderer.maximumTextureSide else {
             throw IsiXPluginError.invalidValue("A mask wider or taller than 16384 pixels cannot be shown.")
         }
         // With the pixel spacing, the labels can be sampled on any plane.
-        let placement = MaskPlacement(orientation: Self.orientation(of: images[0]), origins: images.map(Self.origin),
-                                      columnSpacing: images[0].pixelSpacingX, rowSpacing: images[0].pixelSpacingY,
-                                      sliceThickness: images[0].sliceThickness)
+        let placement = source?.placement
+            ?? MaskPlacement(orientation: Self.orientation(of: images[0]), origins: images.map(Self.origin),
+                             columnSpacing: images[0].pixelSpacingX, rowSpacing: images[0].pixelSpacingY,
+                             sliceThickness: images[0].sliceThickness)
+        let sliceImages: [MaskSliceImage?] = source?.sliceImages ?? images.map(Self.sliceImage)
         do {
             let storage = try Self.hostStorage(volume.storage)
-            let layer = try MaskLayer(name: draft.name, key: shown.at(phase: phase),
+            let layer = try MaskLayer(name: draft.name, key: key,
                                       volume: try MaskLabelVolume(columns: volume.columns, rows: volume.rows, slices: volume.slices,
                                                                   storage: storage),
                                       labels: draft.labels.map(Self.hostLabel), opacity: draft.opacity, isVisible: draft.isVisible,
-                                      placement: placement)
+                                      placement: placement, sliceImages: sliceImages, anatomyReview: review)
             // Layers of a series the viewer no longer shows go first.
-            store.detach(keepingSeriesOf: shown)
+            detachOthers()
             try store.add(layer)
-            series = shown
+            // A newly added layer on the isolated phase starts hidden.
+            let added = store.layer(layer.id) ?? layer
             redraw()
-            return Self.pluginLayer(layer)
+            return Self.pluginLayer(added)
         } catch {
             throw Self.pluginError(error)
         }
@@ -194,10 +321,7 @@ final class ViewerMaskLayers: NSObject {
     func remove(_ id: IsiXMaskLayerID) throws {
         do {
             try store.remove(id.rawValue)
-            if store.isEmpty {
-                series = nil
-                sampled.removeAll()
-            }
+            if store.isEmpty { sampled.removeAll() }
             redraw()
         } catch {
             throw Self.pluginError(error)
@@ -210,6 +334,14 @@ final class ViewerMaskLayers: NSObject {
     /// the viewer shows another series; `closing` when its window closes.
     var changeHandler: ((_ closing: Bool) -> Void)?
 
+    /// Told when the viewer's window closes, the panel open or not: what the
+    /// panel started and has no use without the viewer ends then.
+    var closeHandler: (() -> Void)?
+
+    /// Told when the viewer shows a phase (`setMovieIndex:`); the layers of
+    /// every phase stay as they are.
+    var phaseHandler: (() -> Void)?
+
     /// The viewer's layers, kept if any: nil makes none.
     static func existing(for viewer: ViewerController) -> ViewerMaskLayers? {
         objc_getAssociatedObject(viewer, key.key) as? ViewerMaskLayers
@@ -219,6 +351,45 @@ final class ViewerMaskLayers: NSObject {
     var hostLayers: [MaskLayer] { store.layers }
 
     func hostLayer(_ id: UUID) -> MaskLayer? { store.layer(id) }
+
+    /// The images shown under every slice of `layer`, found by their
+    /// positions: the stack may count them from the other end since the layer
+    /// was laid. Nil when the viewer shows another phase, series or plane.
+    func navigationImages(layer: MaskLayer) -> LaidImages? {
+        guard let viewer, Int(viewer.curMovieIndex()) == layer.key.phase, let laid = laidImages(of: layer),
+              laid.images.allSatisfy({ $0.pwidth == layer.volume.columns && $0.pheight == layer.volume.rows }) else { return nil }
+        return laid
+    }
+
+    /// A missing frame can still be navigated and can even have a display
+    /// buffer filled with zeros. Check the final decode before using its
+    /// pixels for a measurement or an overlay on the source image.
+    func maskSamples(layer: MaskLayer, slice: Int, calibrated: Bool = false)
+        -> (image: DCMPix, pixels: UnsafeBufferPointer<Float>)? {
+        guard let images = navigationImages(layer: layer)?.images, images.indices.contains(slice) else { return nil }
+        return Self.samples(of: images[slice], layer: layer, calibrated: calibrated)
+    }
+
+    /// The slice of `layer` on the screen; nil while it lies on none of the images shown.
+    func shownSlice(of layer: MaskLayer) -> Int? {
+        guard let index = viewer?.imageView()?.curImage else { return nil }
+        return navigationImages(layer: layer)?.slice(at: Int(index))
+    }
+
+    /// The pixels of `image`, one the layer lies on.
+    static func samples(of image: DCMPix, layer: MaskLayer, calibrated: Bool = false)
+        -> (image: DCMPix, pixels: UnsafeBufferPointer<Float>)? {
+        guard let data = image.fImage,
+              !image.notAbleToLoadImage, image.missingPixelsReason == nil, !image.isRGB,
+              image.pwidth == layer.volume.columns, image.pheight == layer.volume.rows else { return nil }
+        if calibrated {
+            guard PixelValueUnit.isHounsfieldCT(rescaleType: image.rescaleType, calculated: image.calculatedUnit, modality: image.modalityString),
+                  image.slope.isFinite, image.slope != 0, image.offset.isFinite,
+                  image.pixelSpacingX == layer.placement?.columnSpacing,
+                  image.pixelSpacingY == layer.placement?.rowSpacing else { return nil }
+        }
+        return (image, UnsafeBufferPointer(start: data, count: image.pwidth * image.pheight))
+    }
 
     /// The series the viewer shows, nil while it shows none.
     var shownSeriesInstanceUID: String? { viewer.flatMap { Self.seriesKey(of: $0)?.seriesInstanceUID } }
@@ -250,9 +421,13 @@ final class ViewerMaskLayers: NSObject {
 
     /// The layer `id` was read from the segmentation series `uid`: its
     /// label values are that series' segment numbers.
-    func markRead(_ id: UUID, from uid: String) {
-        _ = try? store.modify(id) { $0.segmentationSeriesInstanceUID = uid }
+    func markRead(_ id: UUID, from uid: String, complete: Bool, metadata: MaskSegmentationLayer) {
+        _ = try? store.modify(id) {
+            $0.markRead(from: uid, complete: complete, instance: metadata.instanceUID, tracking: metadata.trackingUIDs,
+                        algorithms: metadata.algorithms, review: metadata.review)
+        }
         changeHandler?(false)
+        ViewerLesionFollowUp.masksChanged()
     }
 
     // MARK: the 2D picture
@@ -262,8 +437,25 @@ final class ViewerMaskLayers: NSObject {
     /// picture is drawn as before, with no further pass. A series fused over
     /// the image gets none: the snapshot builder asks for the image's only.
     static func laid(over snapshot: NSMutableDictionary, of view: DCMView, image pix: DCMPix) -> NSMutableDictionary {
-        if let masks = planes(for: view, image: pix) { snapshot["masks"] = masks }
+        let masks = [overlay(of: pix, in: view, table: snapshot["clut"] as? Data)].compactMap { $0 }
+            + (planes(for: view, image: pix)?.planes ?? [])
+        if !masks.isEmpty { snapshot["masks"] = PlanarMaskPlanes(masks) }
         return snapshot
+    }
+
+    /// The DICOM overlays of the image, when they are shown: a layer under the
+    /// masks, in the colour `table` (RGBA, 256 entries) gives the brightest
+    /// value, black in an inverse one. The pass lays its colours after the
+    /// inversion of the view, which this colour therefore has in it.
+    private static func overlay(of pix: DCMPix, in view: DCMView, table: Data?) -> PlanarMaskPlane? {
+        guard let overlay = pix.shownOverlay, let table, table.count == 1024,
+              max(overlay.width, overlay.height) <= PlanarMetalRenderer.maximumTextureSide else { return nil }
+        let inverted = ViewCaptureRequest.readsInverted(invertColors: DCMView.horos_static_gInvertColors,
+                                                        stringID: view.horos_stringID as String?)
+        let white = table.suffix(4).prefix(3).map { inverted ? 255 - $0 : $0 }
+        return PlanarMaskPlane(labels: overlay.labels, bytesPerLabel: 1, width: overlay.width, height: overlay.height,
+                               palette: OverlayLayer.palette(red: white[0], green: white[1], blue: white[2]), paletteRows: 1,
+                               planeKey: "overlay/\(overlay.key)", paletteKey: "overlay/\(white)", isStrokes: true)
     }
 
     /// Whether the picture of `view` shows mask labels now. They are part of
@@ -290,9 +482,9 @@ final class ViewerMaskLayers: NSObject {
     static func planes(for view: DCMView, image pix: DCMPix) -> PlanarMaskPlanes? {
         guard let source = source(of: view),
               let layers = objc_getAssociatedObject(source.viewer, key.key) as? ViewerMaskLayers, !layers.store.isEmpty,
-              let series = layers.series, let shown = middleImage(of: view, showing: pix) else { return nil }
-        if !source.ownImages, let frame = pix.frameofReferenceUID, !frame.isEmpty, !series.frameOfReferenceUID.isEmpty,
-           frame != series.frameOfReferenceUID {
+              let volume = layers.shownVolume(at: source.phase), let shown = middleImage(of: view, showing: pix) else { return nil }
+        if !source.ownImages, let frame = pix.frameofReferenceUID, !frame.isEmpty, !volume.frameOfReferenceUID.isEmpty,
+           frame != volume.frameOfReferenceUID {
             return nil
         }
         let image = shown.pix
@@ -301,7 +493,7 @@ final class ViewerMaskLayers: NSObject {
                              origin: origin(of: image), orientation: orientation(of: image))
             : nil
         let plane = samplingPlane(image, cornerPlaced: source.cornerPlaced, extent: source.extent)
-        let planes = layers.store.planes(on: series.at(phase: source.phase), at: place, sampling: plane, sampled: &layers.sampled)
+        let planes = layers.store.planes(on: volume, at: place, sampling: plane, sampled: &layers.sampled)
         guard !planes.isEmpty else { return nil }
         return PlanarMaskPlanes(planes.map {
             PlanarMaskPlane(labels: $0.labels, bytesPerLabel: $0.bytesPerLabel, width: $0.columns, height: $0.rows,
@@ -316,6 +508,17 @@ final class ViewerMaskLayers: NSObject {
               let image = middleImage(of: view, showing: pix)?.pix,
               let plane = samplingPlane(image, cornerPlaced: source.cornerPlaced, extent: source.extent) else { return nil }
         return (image, plane)
+    }
+
+    /// The same patient-space plane and phase used for mask sampling,
+    /// including related viewers without a mask layer of their own.
+    static func annotationPlane(for view: DCMView) -> (MaskVolumeKey, MaskSamplingPlane)? {
+        guard let source = source(of: view), let pix = view.curDCM,
+              let volume = seriesKey(of: source.viewer, phase: source.phase),
+              let image = middleImage(of: view, showing: pix)?.pix,
+              let plane = samplingPlane(image, cornerPlaced: source.cornerPlaced, extent: source.extent) else { return nil }
+        if let frame = image.frameofReferenceUID, !frame.isEmpty, frame != volume.frameOfReferenceUID { return nil }
+        return (volume, plane)
     }
 
     private static func samplingPlane(_ image: DCMPix, cornerPlaced: Bool, extent: MaskVolumeExtent) -> MaskSamplingPlane? {
@@ -381,20 +584,37 @@ final class ViewerMaskLayers: NSObject {
 
     // MARK: the 3D picture
 
+    var volumeIsolation: UUID? { store.volumeIsolation }
+
+    func isolateInVolume(layer id: UUID, labels: Set<Int>?) throws {
+        do {
+            try store.isolateInVolume(layer: id, labels: labels)
+            redraw()
+        } catch {
+            throw Self.pluginError(error)
+        }
+    }
+
+    /// The layers shown over the viewer's series at `phase`; none while every layer is hidden.
+    func visibleLayers(phase: Int) -> [MaskLayer] {
+        guard let volume = shownVolume(at: phase) else { return [] }
+        return store.visibleLayers(on: volume)
+    }
+
     /// What a volume rendering of the viewer's series draws at `phase`: each
     /// visible layer of that phase, its labels as they are, placed in the
     /// patient's millimetres, with its palette. None while every layer is
     /// hidden, none over a volume of another frame of reference, and not a
     /// layer whose slices are not evenly stacked, which one affine cannot place.
     func volumeLayers(phase: Int, frameOfReferenceUID: String?) -> [VolumeMaskLayer] {
-        guard let series else { return [] }
-        if let frame = frameOfReferenceUID, !frame.isEmpty, !series.frameOfReferenceUID.isEmpty, frame != series.frameOfReferenceUID {
+        guard !store.isEmpty, let volume = shownVolume(at: phase) else { return [] }
+        if let frame = frameOfReferenceUID, !frame.isEmpty, !volume.frameOfReferenceUID.isEmpty, frame != volume.frameOfReferenceUID {
             return []
         }
         func column(_ vector: SIMD3<Double>, _ last: Float) -> SIMD4<Float> {
             SIMD4(Float(vector.x), Float(vector.y), Float(vector.z), last)
         }
-        return store.visibleLayers(on: series.at(phase: phase)).compactMap { layer in
+        return store.visibleLayers(on: volume).compactMap { layer in
             guard let affine = layer.grid?.affine else { return nil }
             let placed = simd_float4x4(columns: (column(affine.columnStep, 0), column(affine.rowStep, 0), column(affine.sliceStep, 0),
                                                  column(affine.origin, 1)))
@@ -451,7 +671,7 @@ final class ViewerMaskLayers: NSObject {
         IsiXMaskLayer(id: IsiXMaskLayerID(rawValue: layer.id), name: layer.name, labels: layer.labels.map(pluginLabel),
                       phase: layer.key.phase, columns: layer.volume.columns, rows: layer.volume.rows, slices: layer.volume.slices,
                       bytesPerLabel: layer.volume.bytesPerLabel, opacity: layer.opacity, isVisible: layer.isVisible,
-                      savedSeriesInstanceUID: layer.savedSeriesInstanceUID)
+                      savedSeriesInstanceUID: layer.currentSeriesInstanceUID)
     }
 }
 
@@ -477,7 +697,7 @@ extension ViewerMaskLayers {
     func save(_ id: IsiXMaskLayerID, as options: IsiXSegmentationOptions, job: MaskJobProgress) async throws -> String {
         guard let viewer else { throw IsiXPluginError.viewerClosed }
         guard let layer = store.layer(id.rawValue) else { throw IsiXPluginError.maskLayerNotFound }
-        guard let placement = layer.placement else {
+        guard let placement = layer.placement, let slices = layer.sourceSlices else {
             throw IsiXPluginError.invalidValue("The layer has no image positions to write.")
         }
         let images = (viewer.pixList(layer.key.phase) ?? []).compactMap { $0 as? DCMPix }
@@ -486,24 +706,16 @@ extension ViewerMaskLayers {
               let database = DicomDatabase(for: context) else {
             throw IsiXPluginError.hostFailure("The images of the layer are not in a database.")
         }
-        // The images name the slices while they lie where the layer was laid.
-        let named = images.count == layer.volume.slices && images.enumerated().allSatisfy { index, pix in
-            layer.lies(on: MaskImagePlace(slice: index, sliceCount: images.count, columns: Int(pix.pwidth),
-                                          rows: Int(pix.pheight), origin: Self.origin(of: pix),
-                                          orientation: Self.orientation(of: pix)))
-        }
-        let slices = placement.origins.enumerated().map { index, origin in
-            let record = named ? records[index] : nil
-            let frames = record?.numberOfFrames?.intValue ?? 1
-            return MaskSourceSlice(sopInstanceUID: record?.sopInstanceUID(),
-                                   frameNumber: frames > 1 ? (record?.frameID?.intValue ?? 0) + 1 : nil,
-                                   origin: origin, orientation: placement.orientation)
-        }
         let first = records.lazy.compactMap { $0 }.first
         let source = MaskSegmentationSource(
             studyInstanceUID: layer.key.studyInstanceUID, seriesInstanceUID: layer.key.seriesInstanceUID,
             frameOfReferenceUID: layer.key.frameOfReferenceUID.isEmpty ? nil : layer.key.frameOfReferenceUID,
-            slices: slices, sopClassUID: first?.series?.seriesSOPClassUID, columnSpacing: placement.columnSpacing,
+            // The layer names its own images: the stack shown now may be
+            // another plane, or in another order.
+            slices: slices,
+            seriesInstances: layer.sliceImages == nil
+                ? Self.seriesInstances(of: records.compactMap { $0 }, phase: layer.key.phase, in: viewer) : [],
+            sopClassUID: first?.series?.seriesSOPClassUID, columnSpacing: placement.columnSpacing,
             rowSpacing: placement.rowSpacing, sliceThickness: placement.sliceThickness,
             headerFile: first?.completePath().map { URL(fileURLWithPath: $0) })
         var write = MaskSegmentationWriteOptions()
@@ -511,16 +723,44 @@ extension ViewerMaskLayers {
         write.seriesDescription = options.seriesDescription ?? layer.name
         write.algorithmName = options.algorithmName
         write.algorithmVersion = options.algorithmVersion
+        write.origins = layer.segmentAlgorithms
+        write.review = layer.anatomyReview
+        write.trackingUIDs = layer.trackingUIDs
+        if layer.anatomyReview != nil && layer.sliceImages == nil { throw IsiXPluginError.dimensionMismatch }
         write.seriesNumber = KeyObjectDocumentContent.seriesNumber(
             after: (study.series ?? []).compactMap { ($0 as? DicomSeries)?.id?.intValue })
         write.manufacturer = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? ""
         write.softwareVersions = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
 
-        let volume = layer.volume, labels = layer.labels, name = layer.name, settings = write
-        let file = try await Self.offMain(job: job) { isCancelled, report in
-            try MaskSegmentationStorage.encode(volume: volume, labels: labels, name: name, source: source,
-                                               options: settings, isCancelled: isCancelled, report: report)
+        saves += 1
+        defer { saves -= 1 }
+        // The last thing read from the viewer, which may close while the file is written.
+        let reviewed = namedFrames(of: layer) ?? slices
+        let settings = write, labelMap = options.encoding == .labelMap
+        let (file, saved, layerKeys) = try await Self.offMain(job: job) { isCancelled, report in
+            let file = try MaskSegmentationStorage.encode(volume: layer.volume, labels: layer.labels, name: layer.name, source: source,
+                                                          options: settings, isCancelled: isCancelled, report: report)
+            var saved = layer
+            saved.markSaved(as: file.seriesInstanceUID, labelMap: labelMap, snapshot: layer, title: settings.seriesDescription,
+                            tracking: file.trackingUIDs, algorithms: file.algorithms)
+            return (file, saved, MaskLesionKeys.moved(from: layer, to: saved))
         }
+        // The review of a nodule mask may go on while the file is written: the
+        // one carried over is the last, with nothing between it and the save.
+        func review() async -> PulmonaryReviewTransfer? {
+            guard PulmonaryCandidates.accepts(layer) else { return nil }
+            do {
+                return try await Self.offMain(job: job) { _, _ in
+                    try PulmonaryReviewTransfer(from: layer, to: saved, frames: reviewed)
+                }
+            } catch {
+                os_log("The review of a nodule mask could not be read to go with its segmentation: %{public}@", log: Self.log,
+                       type: .error, LogText.error(error))
+                return nil
+            }
+        }
+        var transfer = await review()
+        while let read = transfer, !read.isCurrent { transfer = await review() }
         try Self.checkCancellation(job: job)
         var written: String?
         let indexed = GeneratedSeriesImport.process.add(into: database) { destination in
@@ -531,35 +771,120 @@ extension ViewerMaskLayers {
         guard written != nil, !indexed.isEmpty else {
             throw IsiXPluginError.hostFailure("The segmentation could not be added to the database.")
         }
-        let labelMap = options.encoding == .labelMap
-        _ = try? store.modify(id.rawValue) {
-            $0.savedSeriesInstanceUID = file.seriesInstanceUID
-            if labelMap { $0.segmentationSeriesInstanceUID = file.seriesInstanceUID }
+        func mark(_ kept: inout MaskLayer) {
+            kept.markSaved(as: file.seriesInstanceUID, labelMap: labelMap, snapshot: layer, title: settings.seriesDescription,
+                           tracking: file.trackingUIDs, algorithms: file.algorithms)
+        }
+        let shown = try? store.modify(id.rawValue, mark)
+        var last = shown ?? leaving[id.rawValue]
+        if shown == nil, last != nil { mark(&last!) }
+        // Not for a layer edited meanwhile: the file is not what it holds now.
+        if let live = last, live.currentSeriesInstanceUID == file.seriesInstanceUID {
+            var keys = layerKeys
+            do {
+                // A layer that already was a segmentation keeps its links, as in `keys(of:as:)`.
+                if let transfer, try transfer.finish(on: live), layer.currentSeriesInstanceUID == nil {
+                    keys.merge(transfer.followUpKeys) { first, _ in first }
+                }
+            } catch {
+                os_log("The review of a saved nodule mask could not be written: %{public}@", log: Self.log, type: .error,
+                       LogText.error(error))
+            }
+            FollowUpJournal.move(keys)
+            if shown != nil { ViewerPulmonarySource.layerSaved(live) }
         }
         changeHandler?(false)
+        ViewerLesionFollowUp.masksChanged()
         job.report(1)
         return file.seriesInstanceUID
     }
 
-    /// The images a displayed 2D viewer shows of `seriesInstanceUID` at
-    /// `phase`, as segmentation frames are matched against them.
-    static func segmentationTarget(series seriesInstanceUID: String,
-                                   phase: Int) throws -> (columns: Int, rows: Int, slices: [MaskSourceSlice]) {
-        let viewers = ViewerController.getDisplayed2DViewers()?.compactMap { $0 as? ViewerController } ?? []
-        guard let viewer = viewers.first(where: { seriesKey(of: $0)?.seriesInstanceUID == seriesInstanceUID }) else {
+    /// The images `layer` names, as a review of it takes them from the stack
+    /// (`ViewerPulmonarySource.frames`), whichever phase and end it shows.
+    private func namedFrames(of layer: MaskLayer) -> [MaskSourceSlice]? {
+        guard let names = layer.sliceImages, let laid = laidImages(of: layer) else { return nil }
+        return zip(names, laid.images).map { name, pix in
+            MaskSourceSlice(sopInstanceUID: name.sopInstanceUID, frameNumber: name.frameNumber,
+                            origin: Self.origin(of: pix), orientation: Self.orientation(of: pix))
+        }
+    }
+
+    /// The images a layer that names none is of: every image of its series, or
+    /// in a time series held by one DICOM series, whose other images are of
+    /// other phases, only those the phase shown still names, `shown`.
+    private static func seriesInstances(of shown: [DicomImage], phase: Int, in viewer: ViewerController) -> [String] {
+        guard let series = shown.first?.series else { return [] }
+        let isShared = (0..<max(Int(viewer.maxMovieIndex()), 1)).contains { other in
+            other != phase && (viewer.pixList(other)?.firstObject as? DCMPix)?.imageObj()?.series === series
+        }
+        let images = isShared ? shown : ((series.images as NSSet?)?.allObjects ?? []).compactMap { $0 as? DicomImage }
+        return Set(images.compactMap { $0.sopInstanceUID() }.filter { !$0.isEmpty }).sorted()
+    }
+
+    /// A panel knows its viewer. A plugin that supplies only a UID cannot
+    /// choose between two windows, which may show different reformats.
+    static func segmentationViewer(series seriesInstanceUID: String, preferred: ViewerController?) throws -> ViewerController {
+        if let preferred {
+            guard !preferred.windowWillClose() else { throw CancellationError() }
+            guard seriesKey(of: preferred)?.seriesInstanceUID == seriesInstanceUID else { throw MaskTargetChanged() }
+            return preferred
+        }
+        let viewers = (ViewerController.getDisplayed2DViewers() ?? []).compactMap { $0 as? ViewerController }.filter {
+            !$0.windowWillClose() && seriesKey(of: $0)?.seriesInstanceUID == seriesInstanceUID
+        }
+        guard let viewer = viewers.first else {
             throw IsiXPluginError.notFound("a viewer showing series \(seriesInstanceUID)")
         }
-        guard (0..<max(Int(viewer.maxMovieIndex()), 1)).contains(phase) else { throw IsiXPluginError.phaseOutOfRange(phase) }
-        let images = (viewer.pixList(phase) ?? []).compactMap { $0 as? DCMPix }
-        guard let first = images.first else { throw IsiXPluginError.hostFailure("The viewer shows no image.") }
-        let slices = images.map { pix in
+        guard viewers.count == 1 else { throw IsiXPluginError.dimensionMismatch }
+        return viewer
+    }
+
+    /// Identities catch replacement of the stack, geometry catches in-place
+    /// changes while the segmentation is being decoded.
+    struct SegmentationTarget: Equatable, Sendable {
+        let columns: Int
+        let rows: Int
+        let slices: [MaskSourceSlice]
+        let images: [ObjectIdentifier]
+        let phaseCount: Int
+    }
+
+    static func segmentationTarget(viewer: ViewerController, phase: Int) throws -> SegmentationTarget {
+        let phaseCount = max(Int(viewer.maxMovieIndex()), 1)
+        guard (0..<phaseCount).contains(phase) else { throw IsiXPluginError.phaseOutOfRange(phase) }
+        guard let images = viewer.pixList(phase) as? [DCMPix], let first = images.first else {
+            throw IsiXPluginError.hostFailure("The viewer shows no image.")
+        }
+        let slices = try images.map { pix in
+            guard pix.pwidth == first.pwidth, pix.pheight == first.pheight else {
+                throw IsiXPluginError.dimensionMismatch
+            }
             let record = pix.imageObj()
             let frames = record?.numberOfFrames?.intValue ?? 1
-            return MaskSourceSlice(sopInstanceUID: record?.sopInstanceUID(),
-                                   frameNumber: frames > 1 ? (record?.frameID?.intValue ?? 0) + 1 : nil,
-                                   origin: origin(of: pix), orientation: orientation(of: pix))
+            var number: Int?
+            if frames > 1 {
+                guard let index = record?.frameID?.intValue, (0..<frames).contains(index) else {
+                    throw IsiXPluginError.dimensionMismatch
+                }
+                number = index + 1
+            }
+            let uid = pix.frameofReferenceUID ?? ""
+            return MaskSourceSlice(sopInstanceUID: record?.sopInstanceUID(), frameNumber: number,
+                                   origin: origin(of: pix), orientation: orientation(of: pix),
+                                   pixelSpacing: SIMD2(pix.pixelSpacingY, pix.pixelSpacingX),
+                                   frameOfReferenceUID: uid.isEmpty ? nil : uid)
         }
-        return (Int(first.pwidth), Int(first.pheight), slices)
+        return SegmentationTarget(columns: Int(first.pwidth), rows: Int(first.pheight), slices: slices,
+                                  images: images.map(ObjectIdentifier.init), phaseCount: phaseCount)
+    }
+
+    /// Throws `MaskTargetChanged` when `viewer`, which showed `target` when a
+    /// segmentation began to be read, shows something else by now, and
+    /// `CancellationError` when the panel's own, `preferred`, was closed.
+    static func check(_ target: SegmentationTarget, series seriesInstanceUID: String, phase: Int,
+                      in viewer: ViewerController, preferred: ViewerController?) throws {
+        guard try segmentationViewer(series: seriesInstanceUID, preferred: preferred) === viewer,
+              (try? segmentationTarget(viewer: viewer, phase: phase)) == target else { throw MaskTargetChanged() }
     }
 
     /// Layers read back, as drafts for `phase`.
@@ -616,7 +941,7 @@ extension ViewerMaskLayers {
         case .dimensionMismatch(let reason):
             os_log("%{public}@", log: log, type: .error, reason)
             return IsiXPluginError.dimensionMismatch
-        case .nothingToWrite(let reason), .notSegmentation(let reason), .unsupported(let reason):
+        case .nothingToWrite(let reason), .notSegmentation(let reason), .unsupported(let reason), .damaged(let reason):
             return IsiXPluginError.invalidValue(reason)
         }
     }

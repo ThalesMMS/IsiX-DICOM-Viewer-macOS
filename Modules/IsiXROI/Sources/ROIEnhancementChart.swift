@@ -66,6 +66,15 @@ public enum ROIEnhancementChart {
             self.name = name
             self.samples = samples
         }
+
+        /// A missing phase breaks both the mean line and its range band.
+        /// The table and CSV retain the original phase slots.
+        public var segments: [Series] {
+            guard !samples.allSatisfy(\.isFinite) else { return samples.isEmpty ? [] : [self] }
+            return samples.split(whereSeparator: { !$0.isFinite }).map {
+                Series(name: name, samples: Array($0))
+            }
+        }
     }
 
     // MARK: - Window
@@ -191,7 +200,9 @@ public enum ROIEnhancementChart {
     /// between them, whole phases when the times are phase indices. nil when
     /// no sample is finite.
     public static func timeAxis(of series: [Series], kind: TimeAxis, intervals: Int = 6) -> Axis? {
-        let times = series.flatMap(\.samples).filter(\.isFinite).map(\.time)
+        let samples = series.flatMap(\.samples)
+        guard samples.contains(where: \.isFinite) else { return nil }
+        let times = samples.map(\.time).filter(\.isFinite)
         guard let first = times.min(), var last = times.max() else { return nil }
         if last <= first { last = first + 1 }
         var (step, exponent) = step(over: last - first, intervals: intervals)

@@ -33,6 +33,8 @@ public enum SharedDatabaseCommand: String, Sendable, CaseIterable {
     case upload = "SENDD"
     /// Files to add to the index, made by a viewer (reports, key images, ROIs).
     case generatedUpload = "SENDG"
+    /// Files that are not DICOM to add to the index, each with its name.
+    case namedUpload = "SENDN"
     /// A message, read and dropped.
     case message = "NEWMS"
     /// Studies to add to an album.
@@ -41,6 +43,11 @@ public enum SharedDatabaseCommand: String, Sendable, CaseIterable {
     case removeFromAlbum = "REMAL"
     /// One attribute of one object of the index.
     case setAttribute = "SETVA"
+    /// Another patient for one study, whose images follow in an upload.
+    case patientCorrection = "PATNT"
+    /// Images to take out of a study, which an upload brought in another or with
+    /// other identifiers.
+    case replacedImages = "RMIMG"
     /// When a file of the database last changed.
     case fileDate = "MFILE"
     /// Images to send to a DICOM node.
@@ -48,12 +55,13 @@ public enum SharedDatabaseCommand: String, Sendable, CaseIterable {
     /// Images to fetch, each with the path the client keeps it at.
     case fetch = "DICOM"
 
-    /// Whether the request reads or changes the index: it runs inside the
-    /// queue of the index's context.
+    /// Whether the request reads or changes the index and nothing else: it runs
+    /// inside the queue of the index's context. The replaced images are not one:
+    /// between reading and changing the index it waits for the main thread.
     public var usesIndex: Bool {
         switch self {
-        case .database, .databaseSize, .modificationTime, .upload, .generatedUpload,
-             .addToAlbum, .removeFromAlbum, .setAttribute:
+        case .database, .databaseSize, .modificationTime, .upload, .generatedUpload, .namedUpload,
+             .addToAlbum, .removeFromAlbum, .setAttribute, .patientCorrection:
             return true
         default:
             return false
@@ -64,7 +72,7 @@ public enum SharedDatabaseCommand: String, Sendable, CaseIterable {
     /// parsed.
     public var maximumBufferedBytes: Int {
         switch self {
-        case .upload, .generatedUpload: return SharedDatabaseWire.maximumBufferedBytesForUpload
+        case .upload, .generatedUpload, .namedUpload: return SharedDatabaseWire.maximumBufferedBytesForUpload
         default: return SharedDatabaseWire.maximumBufferedBytesForOtherRequests
         }
     }
@@ -136,13 +144,15 @@ public enum SharedDatabaseRequest: Sendable, Equatable {
     case isPasswordProtected
     /// The password offered; nil when it is not UTF-8.
     case password(String?)
-    /// The files came as `uploadedFile` events.
+    /// The files came as `uploadedFile` or `namedFile` events.
     case upload(generatedByViewer: Bool, fileCount: Int)
     case message
     /// The album's property list, as the client sent it.
     case album(adding: Bool, parameters: String)
     /// nil `value` clears the attribute.
     case setAttribute(objectID: String, value: String?, key: String)
+    case patientCorrection(SharedDatabasePatientCorrection)
+    case replacedImages(SharedDatabaseReplacedImages)
     case fileDate(path: String)
     /// The files came as `requestedPaths` events; `order.files` is empty.
     case dicomSend(SharedDatabaseSendOrder)
@@ -179,6 +189,8 @@ public struct SharedDatabaseRequestParser: Sendable {
         /// One uploaded file, complete: where its bytes are in the bytes this
         /// step was given. They stay the caller's to read until it consumes them.
         case uploadedFile(Range<Int>)
+        /// The same, of a file that is not DICOM, with its name.
+        case namedFile(Range<Int>, SharedDatabaseFileName)
         /// The paths a fetch or a send names, complete, in their order: those
         /// that the bytes of this step hold, never none.
         case requestedPaths([String])
@@ -190,6 +202,7 @@ public struct SharedDatabaseRequestParser: Sendable {
         case header
         case strings(needed: Int, optional: Set<Int>)
         case count
+        case fileName
         case fileLength
         case fileBody(Int)
         case messageLength
@@ -204,6 +217,8 @@ public struct SharedDatabaseRequestParser: Sendable {
     public private(set) var isAuthorized = false
     private var field = Field.header
     private var strings: [String?] = []
+    /// The name of the file being read.
+    private var fileName: SharedDatabaseFileName?
     private var count = 0
     private var done = 0
     private var destinations: [String] = []
@@ -268,7 +283,7 @@ public struct SharedDatabaseRequestParser: Sendable {
             return (.complete(Self.request(without: known)), offset)
         case .password:
             field = .password
-        case .upload, .generatedUpload, .fetch:
+        case .upload, .generatedUpload, .namedUpload, .fetch:
             field = .count
         case .message:
             field = .messageLength
@@ -277,6 +292,12 @@ public struct SharedDatabaseRequestParser: Sendable {
         case .setAttribute:
             // The value may be nil: it clears the attribute.
             field = .strings(needed: 3, optional: [1])
+        case .patientCorrection:
+            // A study may have no identifier, and a patient no name, ID or birth date.
+            field = .strings(needed: 5, optional: [1, 2, 3, 4])
+        case .replacedImages:
+            // No images: the client asks whether it can.
+            field = .strings(needed: 3, optional: [1, 2])
         case .dicomSend:
             field = .strings(needed: 4, optional: [])
         }
@@ -303,6 +324,8 @@ public struct SharedDatabaseRequestParser: Sendable {
         switch command {
         case .addToAlbum, .removeFromAlbum: return ["album parameters"]
         case .setAttribute: return ["object identifier", "value", "key"]
+        case .patientCorrection: return ["study", "former patient", "name", "patient ID", "birth date"]
+        case .replacedImages: return ["study", "patient", "images"]
         case .fileDate: return ["path"]
         case .dicomSend: return ["AE title", "address", "port", "transfer syntax"]
         default: return []
@@ -348,11 +371,26 @@ public struct SharedDatabaseRequestParser: Sendable {
                     count = value
                     switch command {
                     case .upload, .generatedUpload: field = .fileLength
+                    case .namedUpload: field = .fileName
                     default: field = .paths
                     }
                 }
 
-            case .fileLength:
+            case .fileName where done < count:
+                switch Self.readString(rest) {
+                case .needsMore: return (.needsMoreData, offset)
+                case .rejected(let reason): return (.rejected(reason), offset)
+                case .string(let value, let length):
+                    offset += length
+                    strings.append(value)
+                    guard strings.count == SharedDatabaseFileName.stringCount else { continue }
+                    fileName = SharedDatabaseFileName(strings: strings)
+                    guard fileName != nil else { return (.rejected("a file name with a path, or none, or no date"), offset) }
+                    strings = []
+                    field = .fileLength
+                }
+
+            case .fileName, .fileLength:
                 if done == count {
                     field = .finished
                     return (.complete(.upload(generatedByViewer: command == .generatedUpload, fileCount: count)), offset)
@@ -371,6 +409,11 @@ public struct SharedDatabaseRequestParser: Sendable {
                 let file = offset..<offset + length
                 offset += length
                 done += 1
+                if let name = fileName {
+                    fileName = nil
+                    field = .fileName
+                    return (.namedFile(file, name), offset)
+                }
                 field = .fileLength
                 return (.uploadedFile(file), offset)
 
@@ -459,6 +502,11 @@ public struct SharedDatabaseRequestParser: Sendable {
         case .addToAlbum: return .album(adding: true, parameters: strings[0]!)
         case .removeFromAlbum: return .album(adding: false, parameters: strings[0]!)
         case .setAttribute: return .setAttribute(objectID: strings[0]!, value: strings[1], key: strings[2]!)
+        case .patientCorrection:
+            return .patientCorrection(.init(studyInstanceUID: strings[0]!, formerPatientUID: strings[1], name: strings[2],
+                                            patientID: strings[3], birthDate: strings[4]))
+        case .replacedImages:
+            return .replacedImages(.init(studyInstanceUID: strings[0]!, patientUID: strings[1], list: strings[2]))
         default: return .fileDate(path: strings[0]!)
         }
     }

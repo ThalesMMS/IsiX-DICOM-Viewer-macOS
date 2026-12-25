@@ -117,9 +117,10 @@ final class UserNotificationDelivery {
         let request = UNNotificationRequest(identifier: "org.horosproject.notification." + kind, content: notification, trigger: nil)
         UNUserNotificationCenter.current().add(request) { error in
             if let error {
-                NSLog("User Notification failed for title=[%@] description=[%@] error=[%@]", (title ?? "(null)") as NSString,
-                      ((body ?? "(null)") as NSString).replacingOccurrences(of: "\r", with: "\n") as NSString,
-                      error.localizedDescription as NSString)
+                // Not the text: it can name patients, and the system log is
+                // read by others. Refused notifications come here each time.
+                let error = error as NSError
+                NSLog("User Notification of the kind %@ failed: %@ %ld", kind as NSString, error.domain as NSString, error.code)
             }
         }
     }

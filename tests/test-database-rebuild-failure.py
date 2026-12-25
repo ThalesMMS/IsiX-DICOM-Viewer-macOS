@@ -18,7 +18,28 @@ compiled from the checkout and from the revision before it left DicomDatabase,
 and both run the same scenarios: they leave the same studies, series and images,
 keep or set aside the same files, and say the same. While a rebuild runs the
 import of the INCOMING folder waits, in the two ways it asks for the lock; a
-rebuild that stops leaves the index as it was, and the lock free.
+rebuild that stops leaves the index as it was, and the lock free. A complete
+rebuild names the coordinator of the former index retired as it moves the index
+away, and no longer when the new one does not open and the former goes back.
+The notes and the locks of the studies are read before that, from the open index
+or from its copy, and given back at the end; their file goes once the new index is
+saved, and stays, which the person is told, when a study of it is not there
+(complete-marks; tests/test-database-rebuild-marks.py reads real stores).
+The albums are written before that too: when their file cannot be, the rebuild stops
+with the index in its place (complete-albums-refused), and when they do not come back
+their file stays, which the person is told (complete-albums-not-back).
+
+The files of the studies imported as links are named by the former index alone. The
+complete rebuild reads them from the copy in the recovery folder, indexes those that
+are there again and says how many are not (complete-linked), and one that goes on
+after its process ended does too (interrupted). When that index cannot be read,
+the person is told that linked studies may have to be imported again.
+
+A process of the test is killed in the middle of a complete rebuild, and others
+open the database after it (interrupted): the real InterruptedRebuildOpening asks,
+on the main thread only, and goes on with the rebuild, puts the former index back
+or leaves both for the next opening. The file it finds is there after no rebuild
+that ended or that left the former index in its place.
 
 A rebuild that keeps the index changed on purpose after that revision, so what it
 leaves is not compared with it (kept.Study, kept.Series, kept.studies): the study
@@ -43,7 +64,9 @@ from the source, so kept-cleanup-dates compares dateAdded before and after a reb
 with a new image and a study sent again beside it. kept-cleanup-reports runs the real
 DatabaseReportConsistency on a stand-in whose reportURL answers nil for a report
 inside the database, as the real one does with no browser database, and whose archive
-drops the link it cannot read. kept-cleanup-shared is an index in which records of
+drops the link it cannot read. complete-reports has report files whose name does not
+say the study: a complete rebuild gives one to the only study that could have had it,
+once every study is back, archives it once, and leaves one that two could have had. kept-cleanup-shared is an index in which records of
 other images name the files of others, as an import that was given the number of a
 file that was gone left them: each such record gets a number of its own before it
 leaves, so that the file it named stays; the frames of a multiframe file and the
@@ -129,7 +152,8 @@ def reaped(directory):
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     return directory
 
-revision = sys.argv[1] if len(sys.argv) > 1 else None
+index_save_only = sys.argv[1:] == ['--index-save']
+revision = sys.argv[1] if len(sys.argv) > 1 and not index_save_only else None
 failures = []
 SKIPPED = 2
 SOURCE = 'Horos/Sources/DatabaseRebuildService.swift'
@@ -304,10 +328,40 @@ enum DicomDatabaseObjC {
     static func array(_ items: Any?...) -> NSArray { return items.compactMap { $0 } as NSArray }
 }
 
-/// The report of a study has its name.
+/// The report of a study has its name. A name that ends in a digit had none
+/// before, and studies whose names differ only there had one report name.
 enum Reports {
     static func getUniqueFilename(_ study: Any!) -> String! { return (study as? DicomStudy)?.studyInstanceUID }
-    static func getOldUniqueFilename(_ study: NSManagedObject!) -> String! { return nil }
+    static func formerFilenames(_ study: NSManagedObject) -> [String] {
+        guard let name = getUniqueFilename(study), name.last?.isNumber == true else { return [] }
+        return [String(name.dropLast())]
+    }
+}
+/// Asked by the import of a report SR, which this harness does not have.
+func DicomDatabaseReportsHaveSameContents(_ existing: String?, _ incoming: String?) -> Bool { false }
+
+// No structured report has a document here: what a rebuild does with the documents
+// SRs replaced is test-report-attachment-discovery.py's.
+extension DicomDatabase {
+    class func extractReportSR(_ archive: String!, contentDate: Date!, error: NSErrorPointer) -> String! { nil }
+}
+extension DicomStudy {
+    func reportImage() -> DicomImage! { nil }
+    var hasArchivedReport: Bool { false }
+}
+func DicomDatabasePrepareImportedReport(_ context: NSManagedObjectContext?, _ extracted: String?, _ folder: String?, _ filename: String,
+                                        _ error: NSErrorPointer) -> String? { nil }
+extension DicomImage {
+    var date: Date! { nil }
+    func completePathResolved() -> String! { completePath() }
+    class func completePath(forLocalPath path: String!, directory: String!) -> String! { path }
+    func path() -> String! { completePath() }
+}
+func DicomDatabaseCleanReportExtractionParent(_ report: String?) {}
+enum SRAnnotation { static func version(ofFileAtPath path: String) -> OwnReportVersion? { nil } }
+class N2ManagedObjectContext: NSManagedObjectContext, @unchecked Sendable {
+    func perform(afterNextSuccessfulSave action: (() -> Void)!) {}
+    func perform(afterDiscardingChanges action: (() -> Void)!) {}
 }
 
 // Nitrogen's: an exception raised on the queue goes on outside it.
@@ -323,6 +377,32 @@ extension Thread {
 }
 
 let CurrentDatabaseVersion = "current"
+
+enum BrowserController {
+    static func defaultFolderSizeForDB() -> Int32 { 10000 }
+}
+extension Thread {
+    func enterOperation() {}
+    func exitOperation() {}
+}
+@MainActor final class ThreadModalForWindowController {
+    init(thread: Thread, window: AnyObject?) {}
+    nonisolated func invalidate() {}
+}
+/// The alerts of an opening: what they say, and the button pressed.
+enum HorosAlertPanel {
+    static let defaultResponse = 1, alternateResponse = 0, otherResponse = -1
+    static func run(title: String?, message: String, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int {
+        asked.append([defaultButton, alternateButton, otherButton].compactMap { $0 }.joined(separator: "/"))
+        return answer
+    }
+    static func runCritical(title: String?, message: String, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int {
+        asked.append(message)
+        return defaultResponse
+    }
+    nonisolated(unsafe) static var answer = defaultResponse
+    nonisolated(unsafe) static var asked: [String] = []
+}
 
 extension Notification.Name {
     static let OsirixDatabaseObjectsMayBecomeUnavailable = Notification.Name("OsirixDatabaseObjectsMayBecomeUnavailable")
@@ -353,9 +433,9 @@ final class ProcessGraph {
 
 /// As the real one: the files go to the database with the options of the preset.
 struct DatabaseIngest {
-    func index(_ paths: [Any]?, preset: IngestPreset, in database: DicomDatabase) {
+    func index(_ paths: [Any]?, preset: IngestPreset, in database: DicomDatabase) -> [Any]? {
         let options = preset.options
-        _ = database.addFiles(atPaths: paths, postNotifications: options.postNotifications, dicomOnly: options.dicomOnly.resolved(preference: false),
+        return database.addFiles(atPaths: paths, postNotifications: options.postNotifications, dicomOnly: options.dicomOnly.resolved(preference: false),
                               rereadExistingItems: options.rereadExistingItems, generatedByOsiriX: options.generatedByOsiriX, returnArray: options.returnArray)
     }
     func admissionFolder(of database: DicomDatabase?) -> IngestFolder { return IngestFolder(path: database?.incomingDirPath() ?? "") }
@@ -444,16 +524,30 @@ final class DicomFile {
         return NSNumber(value: images)
     }
 }
+/// The folder of the database the browser shows, nil while it has none.
+nonisolated(unsafe) var folderOfTheBrowsersDatabase: NSString?
+/// The studies whose report was archived, once for each time.
+nonisolated(unsafe) var archivesOfReports: [String] = []
 @objc(DicomStudy) final class DicomStudy: NSManagedObject {
     /// As the real one: without the series deleted in the context.
     var series: NSSet? { return withoutTheDeleted(value(forKey: "series")) }
     var studyInstanceUID: String? { return value(forKey: "name") as? String }
+    /// Every study here is of one patient.
+    var patientUID: String? { return value(forKey: "patientUID") as? String }
+    override func awakeFromInsert() {
+        super.awakeFromInsert()
+        setPrimitiveValue("the patient", forKey: "patientUID")
+    }
     var lockedStudy: NSNumber? { return NSNumber(value: value(forKey: "lockedStudy") != nil) }
     /// As the real one during a rebuild, when the browser has no database: the
     /// path of a report inside the database reads as nil.
-    var reportURL: String? { return (value(forKey: "reportURL") as? String).flatMap { $0.hasPrefix("/") ? $0 : nil } }
+    /// With one, it is a path inside that database.
+    var reportURL: String? {
+        return (value(forKey: "reportURL") as? String).flatMap { $0.hasPrefix("/") ? $0 : folderOfTheBrowsersDatabase?.appendingPathComponent($0) }
+    }
     /// As the real one: a report it cannot read is one that was deleted.
     func archiveReportAsDICOMSR() {
+        archivesOfReports.append(value(forKey: "name") as? String ?? "?")
         if reportURL.map({ !FileManager.default.fileExists(atPath: $0) }) ?? true { setValue(nil, forKey: "reportURL") }
     }
     /// As the real one: the report goes with its study.
@@ -485,7 +579,7 @@ final class DicomFile {
 
 /// `albums`: with the entity of albums. The other scenarios have no such tables:
 /// the repair ones make them by hand, in the store, to damage them.
-func harnessModel(albums: Bool = false, numbered: Bool = false) -> NSManagedObjectModel {
+func harnessModel(albums: Bool = false, numbered: Bool = false, paths: Bool = false) -> NSManagedObjectModel {
     func attribute(_ name: String) -> NSAttributeDescription {
         let attribute = NSAttributeDescription()
         attribute.name = name
@@ -516,9 +610,10 @@ func harnessModel(albums: Bool = false, numbered: Bool = false) -> NSManagedObje
     seriesStudy.inverseRelationship = studySeries
     seriesImages.inverseRelationship = imageSeries
     imageSeries.inverseRelationship = seriesImages
-    study.properties = [attribute("name"), attribute("reportURL"), attribute("lockedStudy"), attribute("numberOfImages"), attribute("modality"), attribute("dateAdded"), studySeries]
+    study.properties = [attribute("name"), attribute("patientUID"), attribute("reportURL"), attribute("lockedStudy"), attribute("numberOfImages"), attribute("modality"), attribute("dateAdded"), studySeries]
     series.properties = [attribute("name"), attribute("id"), attribute("numberOfImages"), attribute("modality"), attribute("dateAdded"), attribute("thumbnail"), seriesStudy, seriesImages]
-    image.properties = [attribute("path"), imageSeries]
+    // Where the index says the file of a linked image is.
+    image.properties = [attribute("path"), attribute("pathString"), imageSeries]
     if numbered {
         // As the index names the files of the data folder, and the images in them.
         let number = attribute("pathNumber"), identifier = attribute("compressedSopInstanceUID")
@@ -526,6 +621,8 @@ func harnessModel(albums: Bool = false, numbered: Bool = false) -> NSManagedObje
         identifier.attributeType = .binaryDataAttributeType
         image.properties += [number, identifier]
     }
+    // What the search of the files an index does not have reads of the images.
+    if paths { image.properties += ["pathNumber", "storedInDatabaseFolder"].map(attribute) }
     var entities = [study, series, image]
     if albums {
         let album = entity("Album", "NSManagedObject")
@@ -549,12 +646,58 @@ let numberedModel = harnessModel(numbered: true)
 
 func albumsFileEntries(ofIndexAtPath path: String, models: [NSManagedObjectModel]) -> NSArray? {
     harnessAlbumsReadFrom = path
+    onAlbumsReadFromCopy?((path as NSString).deletingLastPathComponent)
     return harnessAlbumsInCopy
 }
 nonisolated(unsafe) var harnessAlbumsReadFrom = ""
+nonisolated(unsafe) var onAlbumsReadFromCopy: ((String) -> Void)? = nil
+
+/// The albums file as the rebuild asks for it: what is written is written, so that a
+/// folder that takes no file refuses this one.
+struct CoreDataAlbumStore {
+    let database: DicomDatabase
+    func exportAlbumsFile(toPath path: String) throws -> Int {
+        database.onSaveAlbums?()
+        if database.albumsUnreadable { throw AlbumsFileError.albumsNotRead }
+        try AlbumsFileEntry.write(["saved before"], toFile: path)
+        return 1
+    }
+    func importAlbumsFile(atPath path: String) throws -> AlbumsFileImport {
+        if database.albumsNotTakenBack { throw AlbumsFileError.notAnAlbumsFile }
+        database.loadAlbums(fromPath: path)
+        return AlbumsFileImport(added: 1)
+    }
+}
 nonisolated(unsafe) var harnessAlbumsInCopy: NSArray? = ["read from the copy"]
 
+/// What tests/test-database-rebuild-marks.py runs for real: here, what the index
+/// holds is `harnessMarks`, and the studies named in `studiesWithoutMarks` are gone.
+enum StudyMarksStore {
+    struct Reading {
+        var marks: [StudyMarks] = []
+        var isWhole = true
+    }
+    static func marks(in context: NSManagedObjectContext) -> Reading {
+        marksReadFrom = "open"
+        return harnessMarks
+    }
+    static func marks(ofIndexAtPath path: String, models: [NSManagedObjectModel]) -> Reading {
+        marksReadFrom = (path as NSString).lastPathComponent
+        return harnessMarks
+    }
+    static func restore(_ marks: [StudyMarks], in database: DicomDatabase) -> [StudyMarks] {
+        marksRestored += marks.map(\.studyInstanceUID)
+        return marks.filter { studiesWithoutMarks.contains($0.studyInstanceUID) }
+    }
+}
+nonisolated(unsafe) var harnessMarks = StudyMarksStore.Reading()
+nonisolated(unsafe) var studiesWithoutMarks: Set<String> = []
+nonisolated(unsafe) var marksReadFrom = "none"
+nonisolated(unsafe) var marksRestored: [String] = []
+
 class DicomDatabase: NSObject {
+    /// Set by a complete rebuild; what it does is tests/test-rebuild-index-coordinator.py's.
+    var hasIndexOfItsOwn = false
     var baseDirPath: String
     var sqlFilePath: String!
     var managedObjectContext: NSManagedObjectContext!
@@ -567,14 +710,19 @@ class DicomDatabase: NSObject {
     var importFilesFromIncomingDirLock: NSRecursiveLock? = NSRecursiveLock()
     /// What adds files directly waits here while the SQL file is replaced.
     let databaseWriterGate = DatabaseWriterGate()
+    /// Held by an automatic cleanup, which a rebuild waits for.
+    var cleanLock: NSRecursiveLock? = NSRecursiveLock()
     func isMainDatabase() -> Bool { true }
+    func isLocal() -> Bool { true }
     func privateQueueIndependentContext() -> NSManagedObjectContext! { nil }
 
     var saveFails = false
     var albumsUnreadable = false
+    var albumsNotTakenBack = false
     var openFails = false
     var openRaises = false
     var onAddFiles: (() -> Void)? = nil
+    var onAddedFiles: (([String]) -> Void)? = nil
     var onSaveAlbums: (() -> Void)? = nil
     var onLastStep: (() -> Void)? = nil
     var restoredAlbums = "none"
@@ -656,6 +804,7 @@ class DicomDatabase: NSObject {
     /// ROIs folder holds structured reports, which write no date.
     func addFiles(atPaths paths: [Any]!, postNotifications: Bool, dicomOnly: Bool, rereadExistingItems: Bool, generatedByOsiriX: Bool, returnArray: Bool) -> [Any]! {
         onAddFiles?()
+        onAddedFiles?(paths.compactMap { $0 as? String })
         let context = managedObjectContext!
         func one(_ entity: String, _ key: String, _ value: String, _ owner: (String, NSManagedObject)?) -> NSManagedObject {
             let request = NSFetchRequest<NSManagedObject>(entityName: entity)
@@ -674,6 +823,7 @@ class DicomDatabase: NSObject {
             let study = one("Study", "name", parts[0], nil)
             let series = one("Series", "name", parts[0] + "-" + parts[1], ("study", study))
             let image = one("Image", "path", indexed, ("series", series))
+            image.setValue(indexed, forKey: "pathString")
             if !path.hasPrefix(roisDirPath()),
                ImportArrival.isArrival(storedPath: image.isInserted ? nil : (indexed as NSString).lastPathComponent, file: path,
                                        insideDataFolder: path.hasPrefix(dataDirPath()), rereading: rereadExistingItems) {
@@ -687,8 +837,13 @@ class DicomDatabase: NSObject {
                 study.setValue(nil, forKey: "numberOfImages")
             }
         }
-        try! context.save()
-        return []
+        do {
+            try context.save()
+            return []
+        } catch {
+            context.rollback()
+            return nil
+        }
     }
 }
 """
@@ -696,6 +851,7 @@ class DicomDatabase: NSObject {
 REBUILD_DRIVER = r"""
 import CoreData
 import Foundation
+import IsiXDatabase
 import ObjectiveC
 
 func emit(_ key: String, _ value: String) { print("\(key)\t\(value)") }
@@ -843,10 +999,34 @@ func probeImport(_ database: DicomDatabase, _ label: String) {
 // A complete rebuild.
 do {
     let database = makeDatabase("complete")
-    database.onAddFiles = { probeImport(database, "complete") }
+    let former = database.managedObjectContext.persistentStoreCoordinator
+    database.onAddFiles = {
+        emit("complete-former.while", database.databaseWriterGate.isRetired(former) ? "refused" : "served")
+        probeImport(database, "complete")
+    }
     database.rebuild(true)
+    emit("complete-former.new", database.databaseWriterGate.isRetired(database.managedObjectContext.persistentStoreCoordinator) ? "refused" : "served")
     database.onAfterRebuild?()
     report("complete", database)
+}
+
+// A complete rebuild of an index with links: LINKED is of a file that is there, with
+// a second image out of reach, and OUT of one on a volume that is out.
+do {
+    let database = makeDatabase("complete-linked")
+    let there = (folder as NSString).appendingPathComponent("another-disk/LINKED-1-1.dcm")
+    write(there)
+    let links = [there, (folder as NSString).appendingPathComponent("another-disk/LINKED-1-2.dcm"), "/Volumes/isix-test-volume-that-is-out-\(getpid())/OUT-1-1.dcm"]
+    database.managedObjectContext.performAndWait {
+        _ = database.addFiles(atPaths: links, postNotifications: false, dicomOnly: false, rereadExistingItems: false, generatedByOsiriX: false, returnArray: false)
+    }
+    database.rebuild(true)
+    emit("complete-linked.there", database.managedObjectContext.performAndWait {
+        let request = NSFetchRequest<NSManagedObject>(entityName: "Image")
+        request.predicate = NSPredicate(format: "path == %@", there)
+        return (try! database.managedObjectContext.fetch(request)).count == 1 && fileManager.fileExists(atPath: there) ? "linked" : "gone"
+    })
+    report("complete-linked", database)
 }
 
 // A rebuild that keeps the index: the image whose file is gone leaves it.
@@ -1083,6 +1263,31 @@ do {
     links("kept-cleanup-reports-again.links")
 }
 
+// A complete rebuild with report files from before the name said the study: SHARED could
+// be of SHARED1 or SHARED2, and nobody knows; ALONE is of ALONE1. OWN1 has a file of its own
+// name beside one of the former name, which it leaves. The browser shows this database, so
+// each report is archived, and only once: a second time would not find the first SR.
+do {
+    let database = makeDatabase("complete-reports")
+    folderOfTheBrowsersDatabase = database.baseDirPath as NSString
+    archivesOfReports = []
+    defer { folderOfTheBrowsersDatabase = nil }
+    let data = database.dataDirPath() as NSString, reports = database.reportsDirPath() as NSString
+    ["SHARED1", "SHARED2", "ALONE1", "OWN1"].forEach { write(data.appendingPathComponent("1000/\($0)-1-1.dcm")) }
+    ["SHARED.pages", "ALONE.pages", "OWN.pages", "OWN1.rtf"].forEach { write(reports.appendingPathComponent($0)) }
+    database.rebuild(true)
+    let context = database.managedObjectContext!
+    context.performAndWait {
+        context.reset()
+        let studies = try! context.fetch(NSFetchRequest<NSManagedObject>(entityName: "Study"))
+        emit("complete-reports.links", studies.compactMap { study in
+            (study.value(forKey: "reportURL") as? String).map { "\(study.value(forKey: "name") as! String)=\($0)" }
+        }.sorted().joined(separator: ","))
+    }
+    emit("complete-reports.files", listing(reports as String))
+    emit("complete-reports.archives", archivesOfReports.sorted().joined(separator: ","))
+}
+
 // Records that name the file of another image. OLD lost the files of two images,
 // and an import was given their numbers: its records name the file of NEW and the
 // multiframe file of MFB. ALONE, WITHREPORT and LOCKEDONE have nothing but such a
@@ -1206,17 +1411,77 @@ do {
     chmod(database.baseDirPath, 0o755)
     emit("no-move.index", bytes(database.sqlFilePath) == before ? "as it was" : "changed")
     emit("no-move.context", database.managedObjectContext === context ? "the same" : "another")
+    emit("no-move.former", database.databaseWriterGate.isRetired(context?.persistentStoreCoordinator) ? "refused" : "served")
     report("no-move", database)
 }
 
-// The new index does not open: the former one is in the recovery folder.
+// The copy exists and the albums cannot be written beside it: the rebuild stops with
+// the index in its place, open or, while the database opens, closed.
+do {
+    let database = makeDatabase("complete-albums-refused")
+    let before = bytes(database.sqlFilePath)
+    let context = database.managedObjectContext
+    database.onSaveAlbums = { chmod(recoveryFolder(database)!, 0o555) }
+    database.rebuild(true)
+    chmod(recoveryFolder(database)!, 0o755)
+    emit("complete-albums-refused.index", bytes(database.sqlFilePath) == before ? "as it was" : "changed")
+    emit("complete-albums-refused.context", database.managedObjectContext === context ? "the same" : "another")
+    emit("complete-albums-refused.former", database.databaseWriterGate.isRetired(context?.persistentStoreCoordinator) ? "refused" : "served")
+    report("complete-albums-refused", database)
+}
+do {
+    let database = makeDatabase("complete-albums-refused-closed")
+    let coordinator = database.managedObjectContext!.persistentStoreCoordinator!
+    for store in coordinator.persistentStores { try! coordinator.remove(store) }
+    database.managedObjectContext = nil
+    let before = bytes(database.sqlFilePath)
+    onAlbumsReadFromCopy = { chmod($0, 0o555) }
+    database.rebuild(true)
+    onAlbumsReadFromCopy = nil
+    chmod(recoveryFolder(database)!, 0o755)
+    emit("complete-albums-refused-closed.index", bytes(database.sqlFilePath) == before ? "as it was" : "changed")
+    report("complete-albums-refused-closed", database)
+}
+
+// The albums do not come back into the new index: their file stays.
+do {
+    let database = makeDatabase("complete-albums-not-back")
+    database.albumsNotTakenBack = true
+    database.rebuild(true)
+    report("complete-albums-not-back", database)
+}
+
+// An automatic cleanup under way when the rebuild starts ends before the index is
+// touched, and can find by then that it is being rebuilt.
+do {
+    let database = makeDatabase("complete-cleaning")
+    let cleaning = DispatchSemaphore(value: 0)
+    nonisolated(unsafe) var cleaned = false, listed = false
+    let path = database.sqlFilePath!, lock = database.cleanLock!
+    Thread {
+        lock.lock()
+        cleaning.signal()
+        Thread.sleep(forTimeInterval: 0.5)
+        cleaned = fileManager.fileExists(atPath: path) && !fileManager.fileExists(atPath: ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(InterruptedRebuild.fileName))
+        listed = IndexRebuildsUnderWay.shared.contains(path)
+        lock.unlock()
+    }.start()
+    cleaning.wait()
+    database.onAddFiles = { emit("complete-cleaning.while", "\(cleaned) \(listed)") }
+    database.rebuild(true)
+}
+
+// The new index does not open: the former one goes back to its place, and is served.
 do {
     let database = makeDatabase("no-open")
     let before = bytes(database.sqlFilePath)
+    let context = database.managedObjectContext!
     database.openFails = true
     database.rebuild(true)
     database.openFails = false
-    emit("no-open.kept", bytes((recoveryFolder(database)! as NSString).appendingPathComponent("RetiredDatabase.sql")) == before ? "as it was" : "changed")
+    emit("no-open.kept", bytes(database.sqlFilePath) == before ? "as it was" : "changed")
+    emit("no-open.context", database.managedObjectContext === context ? "the same" : "another")
+    emit("no-open.former", database.databaseWriterGate.isRetired(context.persistentStoreCoordinator) ? "refused" : "served")
     report("no-open", database)
 }
 
@@ -1246,6 +1511,40 @@ do {
     database.rebuild(true)
     harnessAlbumsInCopy = ["read from the copy"]
     report("opening-no-albums", database)
+}
+
+// The notes and the locks: read before the index goes, given back, and their file
+// kept while some of it is not in a saved index.
+for (label, prepare) in [("whole", { (_: DicomDatabase) in }),
+                         ("no-save", { database in database.onAddFiles = { database.saveFails = true } }),
+                         ("study-gone", { _ in studiesWithoutMarks = ["B"] }),
+                         ("part", { _ in harnessMarks.isWhole = false }),
+                         // An earlier rebuild did not end either: what the person wrote since is given back first, and stays.
+                         ("earlier", { database in
+                             let earlier = InterruptedRebuild(recoveries: [.init(folder: "earlier", hasIndex: true)], started: Date())
+                             let folder = earlier.folders(besideIndexAt: database.sqlFilePath)[0]
+                             try! fileManager.createDirectory(atPath: folder, withIntermediateDirectories: true)
+                             try! StudyMarks.write([StudyMarks(studyInstanceUID: "EARLIER", patientUID: "the patient", note: "an older note", isLocked: false)!],
+                                                   toFile: (folder as NSString).appendingPathComponent(StudyMarks.fileName))
+                             try! earlier.write(besideIndexAt: database.sqlFilePath)
+                         }),
+                         ("closed", { database in
+                             for store in database.managedObjectContext.persistentStoreCoordinator!.persistentStores {
+                                 try! database.managedObjectContext.persistentStoreCoordinator!.remove(store)
+                             }
+                             database.managedObjectContext = nil
+                         })] as [(String, (DicomDatabase) -> Void)] {
+    harnessMarks = .init(marks: ["A", "B"].map { StudyMarks(studyInstanceUID: $0, patientUID: "the patient", note: "a note", isLocked: true)! })
+    marksRestored = []
+    let database = makeDatabase("complete-marks-\(label)")
+    prepare(database)
+    database.rebuild(true)
+    database.saveFails = false
+    emit("complete-marks-\(label).from", marksReadFrom)
+    emit("complete-marks-\(label).restored", marksRestored.joined(separator: ","))
+    report("complete-marks-\(label)", database)
+    harnessMarks = .init()
+    studiesWithoutMarks = []
 }
 
 // The SQL file rebuilt by the real sqlite3.
@@ -1462,6 +1761,18 @@ func repairScenarios(_ makeDatabase: (String) -> DicomDatabase) {
     method_exchangeImplementations(class_getInstanceMethod(FileManager.self, #selector(FileManager.createDirectory(atPath:withIntermediateDirectories:attributes:)))!,
                                    class_getInstanceMethod(FileManager.self, #selector(FileManager.harnessMakeFolder(atPath:withIntermediateDirectories:attributes:)))!)
     let tool = CommandLine.arguments[2]
+
+    // A complete rebuild whose index cannot leave its place.
+    do {
+        let database = makeDatabase("repair-no-retire")
+        let before = bytes(database.sqlFilePath), former = database.managedObjectContext.persistentStoreCoordinator
+        failingFirstStepOf = database.sqlFilePath
+        database.rebuild(true)
+        failingFirstStepOf = nil
+        emit("repair-no-retire.index", bytes(database.sqlFilePath) == before ? "as it was" : "changed")
+        emit("repair-no-retire.former", database.databaseWriterGate.isRetired(former) ? "refused" : "served")
+        report("repair-no-retire", database)
+    }
 
     /// Long enough for the table to have an interior page and hundreds of leaves.
     func addStudies(_ count: Int, _ database: DicomDatabase) {
@@ -1802,12 +2113,96 @@ def rebuild_sources(source):
     return 'import AppKit\nimport CoreData\n\n' + helpers + '\nextension DicomDatabase {\n' + body + '\n}\n'
 
 
+# A process killed in the middle of a complete rebuild, and the openings after it,
+# each in a process of its own: REBUILD_DRIVER.split's place, before the scenarios.
+INTERRUPTED = r"""
+func interrupted(_ step: String) {
+    let model = harnessModel(paths: true)
+    let marks = [StudyMarks(studyInstanceUID: "A", patientUID: "the patient", note: "a note", isLocked: true)!]
+    func path(_ database: DicomDatabase, _ file: String) -> String { (database.dataDirPath() as NSString).appendingPathComponent(file) }
+    if step == "kill" {
+        let database = makeDatabase("interrupted", model: model)
+        let link = (folder as NSString).appendingPathComponent("elsewhere/LINKED-1-1.dcm")
+        write(link)
+        database.managedObjectContext.performAndWait {
+            _ = database.addFiles(atPaths: [link], postNotifications: false, dicomOnly: false, rereadExistingItems: false, generatedByOsiriX: false, returnArray: false)
+        }
+        harnessMarks = .init(marks: marks)
+        // The first batch is in the index when the process ends.
+        database.onAddFiles = {
+            database.onAddFiles = nil
+            _ = database.addFiles(atPaths: [path(database, "1000/A-1-1.dcm")], postNotifications: false, dicomOnly: false, rereadExistingItems: false, generatedByOsiriX: false, returnArray: false)
+            kill(getpid(), SIGKILL)
+        }
+        database.rebuild(true)
+        return
+    }
+    let database = DicomDatabase(base: (folder as NSString).appendingPathComponent("interrupted"))
+    database.model = model
+    HorosAlertPanel.answer = ["continue": 1, "restore": 0, "later": -1][step] ?? 1
+    // Off the main thread nobody is asked.
+    let done = DispatchSemaphore(value: 0)
+    let sqlFilePath = database.sqlFilePath!, versionFile = database.modelVersionFilePath()!
+    nonisolated(unsafe) var goesOn = false
+    if step == "elsewhere" {
+        Thread { goesOn = InterruptedRebuildOpening.continuesRebuild(ofIndexAt: sqlFilePath, versionFile: versionFile); done.signal() }.start()
+        done.wait()
+    } else {
+        goesOn = InterruptedRebuildOpening.continuesRebuild(ofIndexAt: sqlFilePath, versionFile: versionFile)
+    }
+    emit("\(step).asked", HorosAlertPanel.asked.joined(separator: ";"))
+    emit("\(step).goesOn", "\(goesOn)")
+    database.managedObjectContext = database.context(atPath: database.sqlFilePath)
+    if goesOn {
+        database.onAddedFiles = { emit("\(step).files", $0.map { ($0 as NSString).lastPathComponent }.sorted().joined(separator: ",")) }
+        InterruptedRebuildOpening.goOn(in: database)
+    }
+    emit("\(step).marks", marksRestored.joined(separator: ","))
+    emit("\(step).marker", fileManager.fileExists(atPath: (database.baseDirPath as NSString).appendingPathComponent(InterruptedRebuild.fileName)) ? "there" : "none")
+    let context = database.managedObjectContext!
+    let studies = context.performAndWait { ((try? context.fetch(NSFetchRequest<NSManagedObject>(entityName: "Study"))) ?? []).compactMap { $0.value(forKey: "name") as? String }.sorted() }
+    emit("\(step).studies", studies.joined(separator: ","))
+    emit("\(step).images", "\(context.performAndWait { (try? context.count(for: NSFetchRequest<NSFetchRequestResult>(entityName: "Image"))) ?? -1 })")
+    emit("\(step).albums", "\(database.restoredAlbums) defaults=\(database.defaultAlbumsCreated)")
+    emit("\(step).version", (try? String(contentsOfFile: versionFile, encoding: .utf8)) ?? "none")
+    emit("\(step).recovery", recoveryFolder(database).map(listing) ?? "none")
+    emit("\(step).presented", presented.joined(separator: ";"))
+}
+if CommandLine.arguments.count > 3 {
+    interrupted(CommandLine.arguments[3])
+    exit(0)
+}
+
+"""
+
+INDEX_SAVE = r"""
+let database = makeDatabase("index-save")
+var finished = 0
+database.onLastStep = { finished += 1 }
+let parent = (database.sqlFilePath as NSString).deletingLastPathComponent
+// The DELETE journal must be created alongside the SQLite store.
+database.onAddFiles = { try! fileManager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: parent) }
+database.rebuild(false)
+try! fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: parent)
+emit("blocked.finished", String(finished))
+report("blocked", database)
+database.onAddFiles = nil
+database.rebuild(false)
+emit("retry.finished", String(finished))
+report("retry", database)
+"""
+
+
 def run_rebuild(source, label, directory):
     """What the rebuild of `source` does in the scenarios, as {key: value}."""
     folder = directory / label
     folder.mkdir()
     now = 'final class DatabaseRebuildService' in source
     driver = REBUILD_DRIVER + ('\nportScenarios(makeDatabase)\nrepairScenarios(makeDatabase)\n' if now else '')
+    if index_save_only:
+        driver = REBUILD_DRIVER.split('// A complete rebuild.')[0] + INDEX_SAVE
+    elif now:
+        driver = driver.replace('// A complete rebuild.\ndo {', INTERRUPTED + '// A complete rebuild.\ndo {', 1)
     # The waiters of a scenario run after the rebuild, in order.
     doubles = REBUILD_DOUBLES.replace('    var restoredAlbums = "none"', '    var onAfterRebuild: (() -> Void)? = nil\n    var restoredAlbums = "none"')
     (folder / 'doubles.swift').write_text(doubles)
@@ -1818,11 +2213,11 @@ def run_rebuild(source, label, directory):
     files = ['doubles.swift', 'rebuild.swift', 'main.swift']
     if now:
         (folder / 'port.swift').write_text(REBUILD_DRIVER_NOW)
-        files.append('port.swift')
+        files += ['port.swift', str(root / 'Horos/Sources/InterruptedRebuildOpening.swift')]
     subprocess.run(['xcrun', 'clang', '-c', '-fobjc-arc', '-o', str(folder / 'try.o'), str(folder / 'try.m')], check=True, capture_output=True)
     binary = folder / 'rebuild'
     built = subprocess.run(['xcrun', '--sdk', 'macosx', 'swiftc', '-suppress-warnings', '-o', str(binary), '-import-objc-header', str(folder / 'try.h'),
-                            *module_flags('IsiXDatabase', directory / 'modules'), *(str(folder / name) for name in files), str(folder / 'try.o'),
+                            *module_flags('IsiXDatabase', directory / 'modules'), *(name if name.startswith('/') else str(folder / name) for name in files), str(folder / 'try.o'),
                             str(root / 'Horos/Sources/MainActorCallbacks.swift'), str(root / 'Horos/Sources/DatabaseIndexBackup.swift'),
                             str(root / 'Horos/Sources/MissingFileReason.swift'), str(root / 'Horos/Sources/DatabaseReportConsistency.swift')],
                            capture_output=True, text=True)
@@ -1837,12 +2232,28 @@ def run_rebuild(source, label, directory):
     if run.returncode != 0:
         failures.append('the rebuild of %s failed (%d): %s' % (label, run.returncode, (run.stderr or run.stdout)[-1500:]))
     results = dict(line.split('\t', 1) for line in run.stdout.splitlines() if '\t' in line)
+    if now and not index_save_only:
+        # Later, elsewhere: the question stays for the next opening. Continue, on a copy, and restore.
+        for order in (['kill', 'elsewhere', 'later', 'continue'], ['kill', 'restore']):
+            killed = folder / '-'.join(order)
+            killed.mkdir()
+            for step in order:
+                ended = subprocess.run([str(binary), str(killed), str(tool), step], capture_output=True, text=True, timeout=120)
+                if (ended.returncode == -9) != (step == 'kill') or step != 'kill' and ended.returncode != 0:
+                    failures.append('the process of an interrupted rebuild, %s, ended with %d: %s' % (step, ended.returncode, ended.stderr[-1500:]))
+                results.update(('interrupted-%s' % line).split('\t', 1) for line in ended.stdout.splitlines() if '\t' in line)
     results['kept-cleanup-model.warnings'] = str(run.stderr.count('appears to be from a different NSManagedObjectModel'))
     return results
 
 
 REFUSED = 'The database index was not rebuilt and has not changed: %s | A complete rebuild (Rebuild Entire Database...) can index the image files again.'
 DAMAGED = 'the table %s has a page that cannot be read, and its rows after that page would be lost.'
+WAITING = 'Albums.plist,DB_VERSION,Database.sql,RetiredDatabase.sql,StudyMarks.plist'
+LINKS_UNREAD = ('The former index could not be read whole to find the linked files, which were not copied into the database. '
+                'Those of studies missing from the list have to be imported again. The former index is kept in: <base>/Index Backups/<uuid>')
+LINK_OUT = ('%d linked file(s) could not be read and are not in the rebuilt index: their disk may not be connected, or they may have been moved. '
+            'Import them again once they are within reach. The former index, which says where they were, is kept in: <base>/Index Backups/<uuid>')
+MARKS_LOST = 'The notes and locks of some studies could not be brought back. The former index, which has them, is kept in: <base>/Index Backups/<uuid>'
 NOT_AN_INDEX = 'the file cannot be read as a database index.'
 NOT_LOADED = 'sqlite3 could not load the contents of the index into a new file.'
 
@@ -1928,7 +2339,8 @@ def check_repair(now):
             expect(label + '.refused', 'points to the rebuild')
     for label in ('complete-leaf', 'complete-last-leaf', 'complete-interior', 'complete-album', 'complete-truncated', 'complete-text'):
         expect(label + '.retired', 'byte for byte')
-        expect(label + '.presented', kept)
+        # Of an index with no page left to read, nothing says which files were linked.
+        expect(label + '.presented', kept + (' |  | ' + LINKS_UNREAD if label in ('complete-truncated', 'complete-text') else ''))
         expect(label + '.recovery', 'DB_VERSION,RetiredDatabase.sql')
         expect(label + '.albums', 'saved before defaults=false')
     if 'RetiredDatabase.sql-wal' not in now.get('complete-log.recovery', ''):
@@ -1960,6 +2372,20 @@ def check_crafted_control(directory):
         failures.append('the crafted file does not run its command with no options: it no longer tests what it should')
 
 
+if index_save_only:
+    with tempfile.TemporaryDirectory(prefix='horos-index-save-') as directory:
+        observed = run_rebuild(text, 'index-save', Path(directory))
+        for key, wanted in {'blocked.finished': '0', 'blocked.Image': '3', 'blocked.lock': 'free',
+                            'retry.finished': '1', 'retry.Image': '7', 'retry.lock': 'free', 'retry.presented': ''}.items():
+            if observed.get(key) != wanted:
+                failures.append(f'{key}: {observed.get(key)!r}, expected {wanted!r}')
+        if 'index could not be saved' not in observed.get('blocked.presented', ''):
+            failures.append(f'no save failure warning: {observed.get("blocked.presented")!r}')
+        if failures:
+            raise SystemExit('\n'.join(failures))
+        print('PASS: a refused index save interrupts the rebuild with a warning, unlocks and allows a retry')
+        raise SystemExit(0)
+
 if not revision:
     with tempfile.TemporaryDirectory(prefix='horos-rebuild-equivalence-') as directory:
         directory = reaped(Path(directory))
@@ -1969,14 +2395,16 @@ if not revision:
         compared = shown is not None and shown.returncode == 0
         if compared:
             then = run_rebuild(shown.stdout.decode('utf-8'), 'before', directory)
-            only_now = ('port.', 'raising.', 'repair', 'complete-', 'kept-cleanup')
+            only_now = ('port.', 'raising.', 'repair', 'complete-', 'kept-cleanup', 'no-open.', 'interrupted-')
             # The former index of the SQL rebuild left the Trash for Index Backups,
             # and a complete rebuild writes the version file instead of deleting
             # it, which the files it leaves show; the versions are expected below.
+            # The folder that takes no write already refuses the file that says a rebuild is under way.
+            # One whose new index does not open puts the former one back (no-open).
             # The rebuild that keeps the index takes out the study with no files,
             # which it left, and keeps the one of an album, which it deleted.
-            changed_on_purpose = {'sql.base', 'sql.recovery', 'complete.base', 'no-open.base', 'opening.base', 'opening-no-albums.base',
-                                  'kept.Study', 'kept.Series', 'kept.studies'}
+            changed_on_purpose = {'sql.base', 'sql.recovery', 'complete.base', 'opening.base', 'opening-no-albums.base',
+                                  'kept.Study', 'kept.Series', 'kept.studies', 'no-move.presented'}
             for key in sorted((set(now) | set(then)) - changed_on_purpose):
                 if not key.startswith(only_now) and not key.endswith('.version') and now.get(key) != then.get(key):
                     failures.append('the rebuild changed, %s: %r, was %r' % (key, now.get(key), then.get(key)))
@@ -2039,6 +2467,9 @@ if not revision:
             # A report inside the database stays relative, an archive that cannot read
             # it leaves it, and one on a volume that is out keeps its link and its study.
             'kept-cleanup-reports.links': 'ATTACHED=REPORTS/ATTACHED.pages,OTHER=REPORTS/notes-of-other.pages,OUT=<out>/OUT.pages,OUTALONE=<out>/alone.pages',
+            'complete-reports.links': 'ALONE1=REPORTS/ALONE.pages,OWN1=REPORTS/OWN1.rtf',
+            'complete-reports.files': 'ALONE.pages,OWN.pages,OWN1.rtf,SHARED.pages',
+            'complete-reports.archives': 'ALONE1,OWN1',
             'kept-cleanup-reports-again.links': 'ATTACHED=REPORTS/ATTACHED.pages,OTHER=REPORTS/notes-of-other.pages,OUT=<out>/OUT.pages,OUTALONE=<out>/alone.pages',
             'kept-cleanup-no-save.forgotten': '', 'kept-cleanup-no-save.lock': 'free',
             # The records that named the file of another image left as images whose
@@ -2060,8 +2491,59 @@ if not revision:
             'kept-cleanup-no-data.thumbnails': 'A-1,B-1,GONE-1',
             'no-copy.index': 'as it was', 'no-copy.context': 'the same', 'no-copy.lock': 'free', 'no-copy.recovery': 'none',
             'no-save.index': 'as it was', 'no-save.lock': 'free', 'no-save.presented': 'Database reconstruction stopped before the index could be backed up: unknown error',
-            'no-move.index': 'as it was', 'no-move.context': 'the same', 'no-move.lock': 'free',
-            'no-open.kept': 'as it was', 'no-open.lock': 'free',
+            'no-move.index': 'as it was', 'no-move.context': 'the same', 'no-move.lock': 'free', 'no-move.former': 'served',
+            'complete-albums-refused.index': 'as it was', 'complete-albums-refused.context': 'the same', 'complete-albums-refused.former': 'served',
+            'complete-albums-refused.lock': 'free', 'complete-albums-refused.version': '2.6', 'complete-albums-refused.albums': 'none defaults=false',
+            'complete-albums-refused.recovery': 'DB_VERSION,Database.sql',
+            'complete-albums-refused.base': 'DATABASE.noindex,DB_VERSION,Database.sql,INCOMING.noindex,Index Backups,ROIs',
+            'complete-albums-refused-closed.index': 'as it was', 'complete-albums-refused-closed.lock': 'free',
+            'complete-albums-refused-closed.albums': 'none defaults=false', 'complete-albums-refused-closed.recovery': 'DB_VERSION,Database.sql',
+            'complete-albums-not-back.Study': '4', 'complete-albums-not-back.albums': 'none defaults=true',
+            'complete-albums-not-back.recovery': 'Albums.plist,DB_VERSION,Database.sql,RetiredDatabase.sql',
+            'no-open.kept': 'as it was', 'no-open.context': 'the same', 'no-open.former': 'served', 'no-open.lock': 'free',
+            'no-open.recovery': 'Albums.plist,DB_VERSION,Database.sql', 'no-open.Study': '3',
+            # A process killed in the middle: the next opening asks on the main thread,
+            # and while it is not answered the index has what was indexed. Going on
+            # indexes the files that are missing alone and brings back what waits;
+            # restoring gives the index, the model and what they were before.
+            'interrupted-elsewhere.asked': '', 'interrupted-elsewhere.goesOn': 'false', 'interrupted-elsewhere.studies': 'A', 'interrupted-elsewhere.marker': 'there',
+            'interrupted-later.asked': 'Continue Rebuild/Restore Previous Index/Decide Later', 'interrupted-later.goesOn': 'false',
+            'interrupted-later.studies': 'A', 'interrupted-later.marker': 'there', 'interrupted-later.recovery': WAITING,
+            'interrupted-continue.asked': 'Continue Rebuild/Restore Previous Index/Decide Later', 'interrupted-continue.goesOn': 'true',
+            'interrupted-continue.files': 'A-1-2.dcm,A-2-1.dcm,B-1-1.dcm,B-1-2.dcm,C-1-1.dcm,LINKED-1-1.dcm,R-1-1.dcm,notes.txt',
+            'interrupted-continue.studies': 'A,B,C,LINKED,R', 'interrupted-continue.images': '8', 'interrupted-continue.albums': 'saved before defaults=false',
+            'interrupted-continue.marks': 'A', 'interrupted-continue.marker': 'none', 'interrupted-continue.presented': '',
+            'interrupted-continue.recovery': 'DB_VERSION,Database.sql,RetiredDatabase.sql',
+            'interrupted-restore.goesOn': 'false', 'interrupted-restore.studies': 'A,B,GONE,LINKED', 'interrupted-restore.images': '4',
+            'interrupted-restore.version': '2.6', 'interrupted-restore.marker': 'none', 'interrupted-restore.presented': '',
+            # A rebuild that ends, or stops with the former index in place, leaves nothing to ask.
+            'complete.base': 'DATABASE.noindex,DB_VERSION,Database.sql,INCOMING.noindex,Index Backups,ROIs',
+            'no-open.base': 'DATABASE.noindex,DB_VERSION,Database.sql,INCOMING.noindex,Index Backups,ROIs',
+            'no-save.base': 'DATABASE.noindex,DB_VERSION,Database.sql,INCOMING.noindex,ROIs',
+            'repair-no-retire.base': 'DATABASE.noindex,DB_VERSION,Database.sql,INCOMING.noindex,Index Backups,ROIs',
+            'repair-no-retire.index': 'as it was', 'repair-no-retire.former': 'served',
+            # One that stops with part of the new index in place does.
+            'complete-marks-no-save.base': 'DATABASE.noindex,DB_VERSION,Database.sql,INCOMING.noindex,Index Backups,ROIs,RebuildUnderWay.plist',
+            # The cleanup under way ended first, with the index in its place, and found it listed.
+            'complete-cleaning.while': 'true true',
+            # The notes and locks: from the open index, or from its copy when it is
+            # closed. Their file goes with the save of the new index, and stays when
+            # that fails or when a study of it is not there, which is said.
+            'complete-marks-whole.from': 'open', 'complete-marks-whole.restored': 'A,B', 'complete-marks-whole.presented': '',
+            'complete-marks-whole.recovery': 'DB_VERSION,Database.sql,RetiredDatabase.sql',
+            'complete-marks-closed.from': 'Database.sql', 'complete-marks-closed.restored': 'A,B', 'complete-marks-closed.presented': '',
+            'complete-marks-no-save.restored': 'A,B',
+            # Of two rebuilds that did not end, the notes of the last one first: a study keeps the note it has.
+            'complete-marks-earlier.restored': 'A,B,EARLIER', 'complete-marks-earlier.presented': '',
+            'complete-marks-earlier.base': 'DATABASE.noindex,DB_VERSION,Database.sql,INCOMING.noindex,Index Backups,ROIs',
+            'complete-marks-study-gone.recovery': 'DB_VERSION,Database.sql,RetiredDatabase.sql,StudyMarks.plist',
+            'complete-marks-study-gone.presented': MARKS_LOST, 'complete-marks-part.presented': MARKS_LOST,
+            'complete-marks-part.restored': 'A,B', 'complete-marks-part.recovery': 'DB_VERSION,Database.sql,RetiredDatabase.sql',
+            # The linked file that is there is back, as a link, and the two out of reach are counted.
+            'complete-linked.studies': 'A,B,C,LINKED,R', 'complete-linked.Image': '8', 'complete-linked.there': 'linked', 'complete-linked.lock': 'free',
+            'complete-linked.presented': LINK_OUT % 2, 'complete-linked.recovery': 'DB_VERSION,Database.sql,RetiredDatabase.sql',
+            # What comes in with a context of the former index is refused until the new one is there.
+            'complete-former.while': 'refused', 'complete-former.new': 'served',
             'no-open.presented': 'Database reconstruction stopped: The reconstructed database index could not be opened. | Recovery files: <base>/Index Backups/<uuid>',
             'opening.Study': '4', 'opening.Image': '7', 'opening.albums': 'read from the copy defaults=false', 'opening.presented': '',
             'opening-no-albums.Study': '4', 'opening-no-albums.albums': 'none defaults=true',
@@ -2071,7 +2553,7 @@ if not revision:
             'sql.base': 'DATABASE.noindex,DB_VERSION,Database.sql,INCOMING.noindex,Index Backups,ROIs',
             # Once the former index is retired the new one is of the current model,
             # and a rebuild that stops before that leaves the file as it was.
-            'complete.version': 'current', 'no-open.version': 'current', 'opening.version': 'current', 'opening-no-albums.version': 'current',
+            'complete.version': 'current', 'no-open.version': '2.6', 'opening.version': 'current', 'opening-no-albums.version': 'current',
             # Not no-move: its folder is read-only by then and takes no write of any
             # kind. test-database-opening-upgrade.py stops at the same place.
             'kept.version': '2.6', 'no-copy.version': '2.6', 'no-save.version': '2.6', 'sql.version': '2.6',
@@ -2082,12 +2564,19 @@ if not revision:
         for key, want in expected.items():
             if now.get(key) != want:
                 failures.append('%s: %r, expected %r' % (key, now.get(key), want))
+        if 'StudyMarks.plist' not in now.get('complete-marks-no-save.recovery', '') or 'reconstruction stopped' not in now.get('complete-marks-no-save.presented', ''):
+            failures.append('a new index that is not saved leaves %r and says %r' % (now.get('complete-marks-no-save.recovery'), now.get('complete-marks-no-save.presented')))
         if 'stopped before the index could be backed up' not in now.get('no-copy.presented', ''):
             failures.append('a copy that cannot be made says %r' % now.get('no-copy.presented'))
         if 'Recovery files: <base>/Index Backups/<uuid>' not in now.get('no-move.presented', ''):
             failures.append('an index that cannot be retired says %r' % now.get('no-move.presented'))
-        if 'albums of the former database index' not in now.get('opening-no-albums.presented', ''):
-            failures.append('albums that are lost say %r' % now.get('opening-no-albums.presented'))
+        for label in ('opening-no-albums', 'complete-albums-not-back'):
+            if 'albums of the former database index' not in now.get(label + '.presented', ''):
+                failures.append('albums that are lost say %r (%s)' % (now.get(label + '.presented'), label))
+        for label in ('complete-albums-refused', 'complete-albums-refused-closed'):
+            said = now.get(label + '.presented', '')
+            if not said.startswith('Database reconstruction stopped: ') or 'Albums.plist' not in said or 'Recovery files: <base>/Index Backups/<uuid>' not in said:
+                failures.append('albums that cannot be written say %r (%s)' % (said, label))
 
         check_repair(now)
         check_crafted_control(directory)
@@ -2096,7 +2585,7 @@ if not revision:
         indexing = sources.source_text('DicomFileIndexer')
         indexing = indexing[indexing.index('private func indexImages('):indexing.index('/// The comments, the state and the key frames')]
         guarded = r'(?:if arrived|\} else if arrived) \{\n\s*seriesTable\?\.setValue\(today, forKey: "dateAdded"\)\n\s*study\?\.dateAdded = today\n'
-        if ('let arrived = DICOMSR == false && ImportArrival.isArrival(storedPath: image?.path(), file: newFile, insideDataFolder: local, rereading: inParseExistingObject)' not in indexing
+        if ('let arrived = adopted || DICOMSR == false && ImportArrival.isArrival(storedPath: image?.path(), file: newFile, insideDataFolder: local, rereading: inParseExistingObject)' not in indexing
                 or len(re.findall(guarded, indexing)) != 2 or indexing.count('dateAdded') != 4):
             failures.append('the indexing of an image no longer writes dateAdded through ImportArrival, and only so')
 

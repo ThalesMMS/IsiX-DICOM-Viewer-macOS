@@ -36,6 +36,7 @@ program = r'''
 import Foundation
 
 @MainActor enum ViewROIEditing {
+    static var drawingDepth = 0
 ''' + invalidation + r'''
 }
 
@@ -105,6 +106,13 @@ for indices in [IndexSet(1...4), IndexSet([0, 2, 4, 5])] {
 }
 
 view.needsDisplay = false
+ViewROIEditing.drawingDepth = 1
+autoreleasepool { _ = Item() }
+ViewROIEditing.drawingDepth = 0
+if view.needsDisplay {
+    print("FAIL: releasing a temporary ROI during a frame requested another frame")
+    exit(1)
+}
 DispatchQueue.global().async {
     NotificationCenter.default.post(name: removal, object: NSObject())
     DispatchQueue.main.async {

@@ -401,6 +401,7 @@ final class SRController: Window3DController, NSToolbarDelegate, NSToolbarItemVa
     }
 
     override func windowWillClose(_ notification: Notification) {
+        srView?.horosLeaveScreensAsWindowCloses()
         horos_windowWillClose = true
         window?.acceptsMouseMovedEvents = false
         // The Point Info panel leaves the screen with its window: left open,

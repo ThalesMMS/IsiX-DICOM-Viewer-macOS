@@ -93,10 +93,14 @@ NSString* _Nullable DicomDatabaseQuarantineUnindexedImport(NSManagedObjectContex
 /// the save that records the new one has succeeded.
 void DicomDatabaseRetireImportedFileAfterSave(NSManagedObjectContext* _Nullable context, NSString* _Nullable oldPath, NSString* _Nullable newPath);
 
+/// Call synchronously on the context's queue. A false result undoes only
+/// the edits performed by the block, without saving or resetting the batch.
+BOOL DicomDatabaseWithImportUndoGroup(NSManagedObjectContext *context, BOOL (NS_NOESCAPE ^indexFile)(void));
+
 /// HorosPrepareImportedReport: moves an extracted report into the reports
-/// folder under a name of its own; the study's report URL, or nil.
+/// folder as `filename` (ReportFileName.imported); the study's report URL, or nil.
 NSString* _Nullable DicomDatabasePrepareImportedReport(NSManagedObjectContext* _Nullable context, NSString* _Nullable extractedPath,
-                                                       NSString* _Nullable reportsDirectory, NSError** error);
+                                                       NSString* _Nullable reportsDirectory, NSString* filename, NSError** error);
 
 /// HorosReportsHaveSameContents.
 BOOL DicomDatabaseReportsHaveSameContents(NSString* _Nullable existing, NSString* _Nullable incoming);

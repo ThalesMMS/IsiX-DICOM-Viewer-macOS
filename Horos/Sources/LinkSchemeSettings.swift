@@ -67,11 +67,15 @@ public final class LinkSchemeSettings: NSObject {
         button.font = NSFont.systemFont(ofSize: NSFont.systemFontSize(for: .mini))
         button.sizeToFit()
 
-        // The title line of the box: its text at the leading edge, the button
-        // at the other one, with the room the text leaves.
+        // The title line of the box: its text at one edge, the button at the
+        // other, with the room the text leaves. The place of the text says
+        // which: the pane is mirrored by the language it is shown in, and the
+        // direction the application has can be another, as when the language
+        // is asked for only by a launch argument.
         let title = host.convert(box.titleRect, from: box)
-        let rightToLeft = host.userInterfaceLayoutDirection == .rightToLeft
-        let room = rightToLeft ? title.minX - 12 - (box.frame.minX + 8) : box.frame.maxX - 8 - (title.maxX + 12)
+        let (left, right) = (title.minX - 12 - (box.frame.minX + 8), box.frame.maxX - 8 - (title.maxX + 12))
+        let rightToLeft = left > right
+        let room = max(left, right)
         let width = min(button.frame.width, room)
         guard width >= 60 else { return nil }
         let height = min(button.frame.height, 16)

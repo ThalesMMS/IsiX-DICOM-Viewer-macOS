@@ -3,9 +3,14 @@
 
 -blendWindows: is ViewerFusion's (ViewerFusion.swift; ViewerController keeps
 the selector): the method is copied out of that file, with the file's own
-objcIsEqualToString and normalsAngle helpers, into a Swift extension of a
+objcIsEqualToString and fusionPlanes helpers, into a Swift extension of a
 stand-in fusion of a stand-in viewer and compiled with xcrun swiftc, with the
-same cases. With a git revision as argument, the source is taken from that
+same cases, over IsiXImaging's FusionPlanes, which says how two orientations
+lie to each other: series turned within the plane are fused by the command,
+whose fusion warns, and never by themselves; no more are two series of one
+study in two frames of reference, unless they are registered, nor a series in
+colour, as the picture that a flattened fusion is: the PET would be drawn on it a
+second time. With a git revision as argument, the source is taken from that
 revision: one before ViewerFusion has the method in
 ViewerController+Blending.swift, as an extension of the viewer, and one older
 than the Swift translation has it in ViewerController.m and is compiled with
@@ -24,14 +29,15 @@ def read(path):
  return p.read_bytes().decode('utf-8' if path.endswith('.swift') else 'latin1') if p.is_file() else None
 swift=read(SWIFT)
 fusion=read('Horos/Sources/ViewerFusion.swift')
+MODULE=[read('Modules/IsiXImaging/Sources/'+name) for name in ('ViewGeometry/PlaneGeometry.swift','ViewerFusion/FusionPlanes.swift')]
 
 if fusion is not None:
  a=fusion.index('    func blendWindows(_ sender: Any!) {');b=fusion.index('    func activateBlending(_ bC: ViewerController!) {',a);command=fusion[a:b]
- helpers=''.join(re.search(r'\n(?:@MainActor )?fileprivate func %s\(.*?\n}\n'%name,fusion,re.S).group(0).replace('@MainActor ','') for name in ('objcIsEqualToString','normalsAngle'))
+ helpers=''.join(re.search(r'\n(?:@MainActor )?fileprivate func %s\(.*?\n}\n'%name,fusion,re.S).group(0).replace('@MainActor ','') for name in ('objcIsEqualToString','fusionPlanes' if MODULE[1] else 'normalsAngle'))
  code=r'''
 import Foundation
 var viewers: [ViewerController] = []
-var alerts = 0
+var alerts = 0, warned = 0, requested = 0
 func check(_ c: @autoclosure () -> Bool, line: Int = #line) {
     if !c() { fputs("failed: check at line \(line)\n", stderr); exit(1) }
 }
@@ -40,12 +46,19 @@ enum HorosAlertPanel {
 }
 // Stand in for the typed preference and the register of the viewers.
 struct PreferenceKey<Value> { let name: String }
-enum ViewerPreferences { static let parallelPlaneTolerance = PreferenceKey<Float>(name: "PARALLELPLANETOLERANCE") }
-final class Preferences { subscript(key: PreferenceKey<Float>) -> Float { return 0.01 } }
+enum ViewerPreferences {
+    static let parallelPlaneTolerance = PreferenceKey<Float>(name: "PARALLELPLANETOLERANCE"), useFrameofReferenceUID = PreferenceKey<Bool>(name: "UseFrameofReferenceUID")
+}
+final class Preferences { subscript(key: PreferenceKey<Float>) -> Float { return 0.01 }; subscript(key: PreferenceKey<Bool>) -> Bool { return true } }
 final class ViewerRegistry { var displayedViewers: [ViewerController] { return viewers } }
 final class Geometry: NSObject {
-    var tilted = false
-    func orientation(_ out: UnsafeMutablePointer<Float>) { for i in 0..<9 { out[i] = 0 }; out[tilted ? 6 : 8] = 1 }
+    var tilted = false, turn = 0.0, isRGB = false
+    var frameofReferenceUID: String! = "1.2.3"
+    func orientation(_ out: UnsafeMutablePointer<Float>) {
+        let c = Float(cos(turn * .pi / 180)), s = Float(sin(turn * .pi / 180))
+        let axial = [c, s, 0, -s, c, 0, 0, 0, 1], sagittal: [Float] = [0, 1, 0, 0, 0, -1, -1, 0, 0]
+        for i in 0..<9 { out[i] = tilted ? sagittal[i] : axial[i] }
+    }
 }
 final class Image: NSObject {
     var geometry = Geometry()
@@ -58,6 +71,8 @@ final class DCMView: NSObject {
 final class ViewerController: NSObject {
     var horos_blending: ViewerController?
     var kind: String = "", study: String = "", image = Image(), gantry = false
+    var registered: ViewerController?
+    func registeredViewer() -> ViewerController? { return registered }
     var fusion: ViewerFusion { return ViewerFusion(viewer: self) }
     func blending() -> ViewerController? { return horos_blending }
     func modality() -> String! { return kind }
@@ -70,7 +85,11 @@ final class ViewerFusion {
     let registry = ViewerRegistry()
     let preferences = Preferences()
     init(viewer: ViewerController) { self.viewer = viewer }
-    func activateBlending(_ other: ViewerController!) { viewer.horos_blending = other }
+    func activateBlending(_ other: ViewerController!) {
+        if let turn = other?.image.geometry.turn, turn != viewer.image.geometry.turn { warned += 1 }   // seriesToFuse asks
+        viewer.horos_blending = other
+    }
+    func requestBlending(_ other: ViewerController!) { requested += 1; activateBlending(other) }
 }
 HELPERS
 extension ViewerFusion {
@@ -94,11 +113,36 @@ ct.fusion.blendWindows(nil); check(ct.horos_blending === pt && ct2.horos_blendin
 let mr = make("MR", "C"); mr.fusion.blendWindows(true); check(alerts == 1 && ct.horos_blending === pt && ct2.horos_blending === pt2)
 ct.horos_blending = nil; pt.image.geometry.tilted = true; ct.fusion.blendWindows(true); check(alerts == 2 && ct.horos_blending == nil && ct2.horos_blending === pt2)
 pt.image.geometry.tilted = false; pt.gantry = true; ct.fusion.blendWindows(true); check(alerts == 3 && ct.horos_blending == nil)
-print("PASS: CT/PT symmetric toggle, selected-pair isolation, automatic pairing and incompatible geometry diagnostics")
+// The PET turned within the plane of the CT: the command goes to the fusion, which warns; the automatic fusion leaves it.
+pt.gantry = false; pt.image.geometry.turn = 8; warned = 0
+ct.fusion.blendWindows(nil); check(ct.horos_blending == nil && warned == 0)
+ct.fusion.blendWindows(true); check(ct.horos_blending === pt && warned == 1 && alerts == 3)
+// Another frame of reference within the study: never by itself, by the command or once registered. The other pair is not concerned.
+ct.fusion.blendWindows(true); pt.image.geometry.turn = 0; pt.image.geometry.frameofReferenceUID = "9.8.7"; ct2.horos_blending = nil
+ct.fusion.blendWindows(nil); check(ct.horos_blending == nil && ct2.horos_blending === pt2)
+requested = 0; ct.fusion.blendWindows(true); check(ct.horos_blending === pt && requested == 1 && alerts == 3)
+ct.fusion.blendWindows(true); pt.registered = ct
+requested = 0; ct.fusion.blendWindows(nil); check(ct.horos_blending === pt && requested == 0)
+// The fused pair flattened: a CT in colour opens with the PET still there, and the CT closes. Whichever viewer opens or
+// changes series next, the picture is left as it is, and the command still fuses it. So is a PET in colour.
+let flat = make("CT", "A"); flat.image.geometry.isRGB = true
+flat.fusion.blendWindows(nil); check(flat.horos_blending == nil && ct.horos_blending === pt)
+viewers.removeAll { $0 === ct }
+for opened in [flat, pt, ct2] { opened.fusion.blendWindows(nil); check(flat.horos_blending == nil) }
+pt.registered = nil; pt.image.geometry.frameofReferenceUID = "1.2.3"
+pt.fusion.blendWindows(nil); check(flat.horos_blending == nil)
+flat.fusion.blendWindows(true); check(flat.horos_blending === pt && alerts == 3)
+flat.fusion.blendWindows(true); (flat.image.geometry.isRGB, pt.image.geometry.isRGB) = (false, true)
+pt.fusion.blendWindows(nil); check(flat.horos_blending == nil)
+pt.image.geometry.isRGB = false; pt.fusion.blendWindows(nil); check(flat.horos_blending === pt)
+print("PASS: CT/PT symmetric toggle, selected-pair isolation, automatic pairing, colour pictures left alone and incompatible geometry diagnostics")
 '''.replace('HELPERS',helpers).replace('COMMAND',command)
  with tempfile.TemporaryDirectory(prefix='horos-fusion-command-') as d:
-  p=Path(d);(p/'main.swift').write_text(code)
-  subprocess.run(['xcrun','swiftc',str(p/'main.swift'),'-o',str(p/'test')],check=True)
+  p=Path(d);(p/'main.swift').write_text(code);sources=[str(p/'main.swift')]
+  if MODULE[1]:
+   for i,text in enumerate(MODULE):(p/('Module%d.swift'%i)).write_text(text);sources.append(str(p/('Module%d.swift'%i)))
+  if 'ViewerReferenceLines.' in command:sources.append(str(root/'Horos/Sources/ViewerReferenceLines.swift'))
+  subprocess.run(['xcrun','swiftc',*sources,'-o',str(p/'test')],check=True)
   subprocess.run([str(p/'test')],check=True)
  sys.exit(0)
 

@@ -39,13 +39,20 @@ struct FrameLoaderTests {
                 var result = [Int16](repeating: 0x5555, count: count)
                 source.withUnsafeBytes { from in
                     result.withUnsafeMutableBytes { to in
-                        FrameSamples.signExtend(from.baseAddress ?? UnsafeRawPointer(bitPattern: 1)!, into: to.baseAddress ?? UnsafeMutableRawPointer(bitPattern: 1)!,
-                                                count: count, bitsStored: bits)
+                        FrameSamples.unpack(from.baseAddress ?? UnsafeRawPointer(bitPattern: 1)!, into: to.baseAddress ?? UnsafeMutableRawPointer(bitPattern: 1)!,
+                                            count: count, bitsStored: bits, signed: true)
                     }
                 }
                 let shift = 16 - bits
                 let expected = source.map { Int16(truncatingIfNeeded: Int32(Int16(bitPattern: $0 << UInt16(shift))) / Int32(1 << shift)) }
                 #expect(result == expected, "\(bits) bits, \(count) samples")
+                source.withUnsafeBytes { from in
+                    result.withUnsafeMutableBytes { to in
+                        guard let start = from.baseAddress, let destination = to.baseAddress else { return }
+                        FrameSamples.unpack(start, into: destination, count: count, bitsStored: bits, signed: false)
+                    }
+                }
+                #expect(result == source.map { Int16($0 & ((1 << bits) - 1)) })
             }
         }
     }
@@ -104,6 +111,143 @@ struct FrameLoaderTests {
         #expect(Array(UnsafeBufferPointer(start: image, count: 4)) == [-1024, -1022, 3072, 7166])
     }
 
+    @Test func unusedBitsAreRemovedBeforeTheVOIAndModalityLUTs() throws {
+        let layout = FrameLayout(width: 2, height: 2, bitsAllocated: 16, bitsStored: 12, isSigned: false, slope: 1, offset: -1024)
+        let input = words([0x0400, 0x8400, 0xF400, 0xF401])
+        var seen: [UInt16] = []
+        let (_, image) = try load(input, layout: layout, dataset: FakeDataset(["PhotometricInterpretation": "MONOCHROME2"])) {
+            $0.voiLUT = { samples in
+                seen = Array(UnsafeBufferPointer(start: samples, count: 4))
+                return false
+            }
+        }
+        defer { free(image) }
+        #expect(seen == [1024, 1024, 1024, 1025])
+        #expect(Array(UnsafeBufferPointer(start: image, count: 4)) == [0, 0, 0, 1])
+        #expect(input == words([0x0400, 0x8400, 0xF400, 0xF401]))
+    }
+
+    /// The image and the measurements of a frame, both through `FrameLoad`.
+    private func shownAndMeasured<Word: FixedWidthInteger>(_ frame: [Word], stored: Int16, highBit: Int?, signed: Bool,
+                                                           syntax: String = "1.2.840.10008.1.2.1") throws -> [Float] {
+        let map = FakeDataset(["DoubleFloatRealWorldValueFirstValueMapped": -1e12, "DoubleFloatRealWorldValueLastValueMapped": 1e12,
+                               "RealWorldValueSlope": 1.0, "RealWorldValueIntercept": 0.0],
+                              sequences: ["MeasurementUnitsCodeSequence": [FakeDataset(["CodingSchemeDesignator": "UCUM", "CodeValue": "1"])]])
+        let object = FakeDataset(["PhotometricInterpretation": "MONOCHROME2", "SamplesperPixel": 1, "SamplesPerPixel": 1,
+                                  "PixelRepresentation": signed ? 1 : 0], sequences: ["RealWorldValueMappingSequence": [map]])
+        if let highBit { object.values["HighBit"] = [highBit] }
+        let load = FrameLoad()
+        load.setSamples(width: frame.count, height: 1, bitsAllocated: Int16(Word.bitWidth), bitsStored: stored, signed: signed)
+        load.readHighBit(from: object, transferSyntax: syntax, isEncapsulated: syntax != "1.2.840.10008.1.2.1")
+        let bytes = frame.withUnsafeBytes { NSData(bytes: $0.baseAddress, length: $0.count) }
+        #expect(load.load(bytes, of: object, applyingVOILUT: nil))
+        defer { free(load.image) }
+        let shown = Array(UnsafeBufferPointer(start: load.image, count: frame.count))
+        let measured = try #require(load.measurements(of: bytes, dataset: object, frame: 0))
+        for (x, value) in shown.enumerated() {
+            guard case let .measured(number, _) = measured.reading(x: x, y: 0) else {
+                Issue.record("pixel \(x) has no value")
+                continue
+            }
+            #expect(Float(number) == value, "pixel \(x)")
+        }
+        return shown
+    }
+
+    @Test func samplesStoredHighInTheirWordsAreBroughtDown() throws {
+        let ramp: [UInt16] = [0, 100, 255, 256, 1000, 2047, 2048, 4095]
+        let values = ramp.map(Float.init)
+        #expect(try shownAndMeasured(ramp.map { $0 << 4 }, stored: 12, highBit: 15, signed: false) == values)
+        // Bits below the field belong to no sample.
+        #expect(try shownAndMeasured(ramp.map { $0 << 4 | 5 }, stored: 12, highBit: 15, signed: false) == values)
+        #expect(try shownAndMeasured(ramp.map { $0 << 2 }, stored: 12, highBit: 13, signed: false) == values)
+        #expect(try shownAndMeasured(ramp.map { $0 << 4 }, stored: 12, highBit: 15, signed: false, syntax: "1.2.840.10008.1.2.5") == values)
+        let hounsfield: [Int16] = [-2048, -1024, -129, -1, 0, 100, 128, 2047]
+        #expect(try shownAndMeasured(hounsfield.map { $0 << 4 }, stored: 12, highBit: 15, signed: true) == hounsfield.map(Float.init))
+        #expect(try shownAndMeasured([0, 1, 31, 63].map { UInt8($0 << 2) }, stored: 6, highBit: 7, signed: false) == [0, 1, 31, 63])
+        #expect(try shownAndMeasured([-524_288, -1, 0, 524_287].map { Int32($0 << 12) }, stored: 20, highBit: 31, signed: true)
+                == [-524_288, -1, 0, 524_287])
+        // A dark frame of the same series, whose words all fit in Bits Stored.
+        #expect(try shownAndMeasured([0, 16, 32, 4080] as [UInt16], stored: 12, highBit: 15, signed: false) == [0, 1, 2, 255])
+        #expect(try shownAndMeasured([-2, -1, 0, 3].map { Int16($0 << 4) }, stored: 12, highBit: 15, signed: true) == [-2, -1, 0, 3])
+    }
+
+    @Test func samplesThatBeginAtBitZeroStayWhereTheyAre() throws {
+        let ramp: [UInt16] = [0, 100, 255, 256, 1000, 2047, 2048, 4095]
+        let values = ramp.map(Float.init)
+        // Declared high, stored low; signs extended over the word, or not.
+        #expect(try shownAndMeasured(ramp, stored: 12, highBit: 15, signed: false) == values)
+        let hounsfield: [Int16] = [-2048, -1024, -129, -1, 0, 100, 128, 2047]
+        #expect(try shownAndMeasured(hounsfield, stored: 12, highBit: 15, signed: true) == hounsfield.map(Float.init))
+        #expect(try shownAndMeasured(hounsfield.map { $0 & 0x0FFF }, stored: 12, highBit: 15, signed: true) == hounsfield.map(Float.init))
+        // High Bit of today, absent, and out of what the word allows: the bits above are cut.
+        for highBit in [11, nil, 10, 16, -1] {
+            #expect(try shownAndMeasured([0x0400, 0x8400, 0xF400, 0xF401] as [UInt16], stored: 12, highBit: highBit, signed: false)
+                    == [1024, 1024, 1024, 1025], "High Bit \(String(describing: highBit))")
+        }
+        // What a codec made begins at bit 0, whatever the object says.
+        #expect(try shownAndMeasured([0x0400, 0x8400, 0xF400, 0xF401] as [UInt16], stored: 12, highBit: 15, signed: false,
+                                     syntax: "1.2.840.10008.1.2.4.70") == [1024, 1024, 1024, 1025])
+    }
+
+    @Test func bytePixelsUseStoredWidthAndSignBeforeRescaling() throws {
+        let dataset = FakeDataset(["PhotometricInterpretation": "MONOCHROME2"])
+        var layout = FrameLayout(width: 2, height: 2, bitsAllocated: 8, bitsStored: 8, isSigned: true, slope: 2, offset: 1)
+        var seen: [UInt16] = []
+        let (_, signed) = try load([128, 255, 0, 127], layout: layout, dataset: dataset) {
+            $0.voiLUT = { samples in
+                seen = Array(UnsafeBufferPointer(start: samples, count: 4))
+                return false
+            }
+        }
+        defer { free(signed) }
+        #expect(seen == [0xFF80, 0xFFFF, 0, 127])
+        #expect(Array(UnsafeBufferPointer(start: signed, count: 4)) == [-255, -1, 1, 255])
+        layout.bitsStored = 6
+        let (short, partial) = try load([0xA0, 0x3F, 0xDF], layout: layout, dataset: dataset) {
+            $0.voiLUT = { _ in Issue.record("A short frame reached the VOI LUT"); return false }
+        }
+        defer { free(partial) }
+        #expect(short.shortFrame == ShortFrame(carried: 3, needed: 4))
+        #expect(Array(UnsafeBufferPointer(start: partial, count: 4)) == [-63, -1, 63, 1])
+        layout.isSigned = false
+        let (_, unsigned) = try load([0xA0, 0x3F, 0xDF, 0xC0], layout: layout, dataset: dataset)
+        defer { free(unsigned) }
+        #expect(Array(UnsafeBufferPointer(start: unsigned, count: 4)) == [65, 127, 63, 1])
+    }
+
+    @Test func thirtyTwoBitPixelsRespectStoredIntegerFieldsAndPreserveLegacyFloats() throws {
+        let dataset = FakeDataset(["PhotometricInterpretation": "MONOCHROME2"])
+        var layout = FrameLayout(width: 2, height: 2, bitsAllocated: 32, bitsStored: 20, isSigned: true, slope: 1, offset: 0)
+        let bytes = [UInt32(0xFFFFF), 0x80000, 0xFFF00000, 0xFFF7FFFF].withUnsafeBytes { Array($0) }
+        let (_, signed) = try load(bytes, layout: layout, dataset: dataset) { $0.thirtyTwoBitWordsAreIntegers = true }
+        defer { free(signed) }
+        #expect(Array(UnsafeBufferPointer(start: signed, count: 4)) == [-1, -524288, 0, 524287])
+        layout.isSigned = false
+        let (_, unsigned) = try load(bytes, layout: layout, dataset: dataset) { $0.thirtyTwoBitWordsAreIntegers = true }
+        defer { free(unsigned) }
+        #expect(Array(UnsafeBufferPointer(start: unsigned, count: 4)) == [1048575, 524288, 0, 524287])
+        let legacy: [Float] = [-7.5, 0, 4.5, 99]
+        let (_, floats) = try load(legacy.withUnsafeBytes { Array($0) }, layout: layout, dataset: dataset)
+        defer { free(floats) }
+        #expect(Array(UnsafeBufferPointer(start: floats, count: 4)) == legacy)
+    }
+
+    @Test(arguments: ["MONOCHROME1", "MONOCHROME2"]) func onePixelForEachBitFromTheLeastSignificant(photometric: String) throws {
+        // 5 x 3: the last bit of the second byte is padding, and set.
+        let layout = FrameLayout(width: 5, height: 3, bitsAllocated: 1, bitsStored: 1, isSigned: false, slope: 1, offset: 0)
+        let dataset = FakeDataset(["PhotometricInterpretation": photometric, "SamplesperPixel": 1])
+        let (loader, image) = try load([0b0100_1101, 0b1000_0110], layout: layout, dataset: dataset)
+        defer { free(image) }
+        #expect(Array(UnsafeBufferPointer(start: image, count: 15)) == [1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0])
+        #expect(loader.shortFrame == nil && loader.photometry.inverts == (photometric == "MONOCHROME1"))
+
+        let (cut, black) = try load([0b0100_1101], layout: layout, dataset: dataset)
+        defer { free(black) }
+        #expect(Array(UnsafeBufferPointer(start: black, count: 15)) == [1, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+        #expect(cut.shortFrame == ShortFrame(carried: 1, needed: 2))
+    }
+
     @Test func twelveBitSignedSamplesAreSignExtendedBeforeTheLUT() throws {
         let layout = FrameLayout(width: 2, height: 2, bitsAllocated: 16, bitsStored: 12, isSigned: true, slope: 1, offset: 0)
         let (_, image) = try load(words([0x0FFF, 0x0800, 0xF7FF, 0x0001]), layout: layout,
@@ -141,6 +285,58 @@ struct FrameLoaderTests {
         #expect(Array(UnsafeBufferPointer(start: image, count: 2)) == [40000, 7])
     }
 
+    /// A modality LUT that is a table comes first, on the stored values, and
+    /// the VOI LUT is entered by its output, which is not rescaled.
+    @Test func theOutputOfAModalityTableEntersTheVOILUT() throws {
+        let layout = FrameLayout(width: 2, height: 2, bitsAllocated: 16, bitsStored: 12, isSigned: false, slope: 1, offset: 0)
+        let stored = words([0, 1, 2048, 4095]), dataset = FakeDataset(["PhotometricInterpretation": "MONOCHROME2"])
+        let modality = ModalityLUT(firstMapped: 0, entries: (0..<4096).map { $0 * 65535 / 4095 }, unit: "")
+        let step = { (samples: UnsafeMutablePointer<UInt16>) in modality.apply(to: samples, count: 4, signed: false) }
+        let (_, image) = try load(stored, layout: layout, dataset: dataset) { $0.modalityLUT = step }
+        defer { free(image) }
+        #expect(Array(UnsafeBufferPointer(start: image, count: 4)) == [0, 16, 32775, 65535])
+
+        var entered: [UInt16] = []
+        let (_, both) = try load(stored, layout: layout, dataset: dataset) {
+            $0.modalityLUT = step
+            $0.voiLUT = { samples in
+                entered = Array(UnsafeBufferPointer(start: samples, count: 4))
+                for i in 0..<4 { samples[i] /= 5 }
+                return true
+            }
+        }
+        defer { free(both) }
+        #expect(entered == [0, 16, 32775, 65535])
+        #expect(Array(UnsafeBufferPointer(start: both, count: 4)) == [0, 3, 6555, 13107])
+
+        // A table that cannot be used leaves the frame as it is, rescale included.
+        var rescaled = layout
+        rescaled.slope = 2
+        let (_, plain) = try load(stored, layout: rescaled, dataset: dataset) { $0.modalityLUT = { _ in false } }
+        defer { free(plain) }
+        #expect(Array(UnsafeBufferPointer(start: plain, count: 4)) == [0, 2, 4096, 8190])
+    }
+
+    /// A ramp of red over the range of 8, 12 and 16 stored bits, in words of 16.
+    @Test(arguments: [Int16(8), 12, 16]) func colourOfSixteenBitWordsShowsItsMostSignificantByte(stored: Int16) throws {
+        let expected: [UInt8] = stored == 8 ? [0, 36, 72, 109, 145, 182, 218, 255] : [0, 36, 73, 109, 146, 182, 219, 255]
+        let top = (1 << Int(stored)) - 1
+        let samples: [UInt16] = (0..<8).flatMap { [UInt16($0 * top / 7), UInt16(top), 0] }
+        func red(_ frame: [UInt16], highBit: Int16?) throws -> [UInt8] {
+            var layout = FrameLayout(width: 8, height: 1, bitsAllocated: 16, bitsStored: stored, isSigned: false, slope: 1, offset: 0)
+            layout.highBit = highBit
+            let (_, image) = try load(words(frame), layout: layout, dataset: FakeDataset(["PhotometricInterpretation": "RGB", "SamplesperPixel": 3]))
+            defer { free(image) }
+            let bytes = Array(UnsafeRawBufferPointer(start: image, count: 32))
+            #expect((0..<8).allSatisfy { bytes[4 * $0] == 255 && bytes[4 * $0 + 2] == 255 && bytes[4 * $0 + 3] == 0 })
+            return (0..<8).map { bytes[4 * $0 + 1] }
+        }
+        #expect(try red(samples, highBit: stored - 1) == expected)
+        #expect(try red(samples, highBit: nil) == expected)
+        // The samples in the high part of their words.
+        #expect(try red(samples.map { $0 << UInt16(16 - stored) }, highBit: 15) == expected)
+    }
+
     @Test func aShortColourFrameIsBlackPastItsEndInTheSeriesBuffer() throws {
         let layout = FrameLayout(width: 2, height: 2, bitsAllocated: 8, bitsStored: 8, isSigned: false, slope: 1, offset: 0)
         let external = UnsafeMutablePointer<Float>.allocate(capacity: 4)
@@ -173,16 +369,29 @@ struct FrameLoaderTests {
         #expect(image?.pointee == Float(Double(Float(0.3)).addingProduct(Double(value), Double(Float(0.1)))))
     }
 
-    @Test func overlaysTakeTheTopOfTheStoredRange() throws {
-        let layout = FrameLayout(width: 3, height: 2, bitsAllocated: 16, bitsStored: 12, isSigned: false, slope: 2, offset: -7)
-        let bitmap: [UInt8] = [0xFF, 0, 0, 0xFF]
-        let image = try bitmap.withUnsafeBufferPointer { pixels in
-            try load(words([1, 1, 1, 1, 1, 1]), layout: layout, dataset: FakeDataset(["PhotometricInterpretation": "MONOCHROME2"])) {
-                $0.overlays = [OverlayBitmap(pixels: pixels.baseAddress!, rows: 2, columns: 2, originX: 2, originY: 0)]
-            }.1
-        }
+    /// The image of a frame of 12 and of 16 bits with an overlay plane (group
+    /// 6000) holds the values of the file under the stroke too, where the top
+    /// of the stored range was once written: a ROI measured it as tissue.
+    @Test(arguments: [Int16(12), 16]) func anImageUnderAnOverlayHoldsTheValuesOfTheFile(bitsStored: Int16) throws {
+        let layout = FrameLayout(width: 3, height: 2, bitsAllocated: 16, bitsStored: bitsStored, isSigned: false, slope: 1, offset: -1024)
+        let object = FakeDataset(["PhotometricInterpretation": "MONOCHROME2", "6000,3000": Data([0b0000_1001, 0]) as NSData,
+                                  "6000,0010": 2, "6000,0011": 2, "6000,0040": "G", "6000,0050": [1, 2], "6000,0100": 1, "6000,0102": 0])
+        let image = try load(words([1064, 1064, 1064, 1064, 1064, 1064]), layout: layout, dataset: object).1
         defer { free(image) }
-        #expect(Array(UnsafeBufferPointer(start: image, count: 6)) == [-5, -5, 8185, -5, -5, -5])
+        #expect(Array(UnsafeBufferPointer(start: image, count: 6)) == [40, 40, 40, 40, 40, 40])
+
+        var reader = ImageAttributeReader(attributes: ImageAttributes(), context: ImageAttributeReadingContext())
+        reader.readOverlays(from: object)
+        let plane = reader.attributes.overlays[0]
+        guard case .some(.some(let bitmap)) = plane.unpackedReplacement else {
+            Issue.record("the plane has no bitmap")
+            return
+        }
+        let layer = bitmap.withUnsafeBufferPointer { pixels in
+            OverlayLayer([OverlayBitmap(pixels: pixels.baseAddress!, rows: plane.rows, columns: plane.columns,
+                                        originX: plane.origin[0], originY: plane.origin[1])], width: 3, height: 2)
+        }
+        #expect(layer.map { Array($0.labels) } == [0, 1, 0, 0, 0, 1])
     }
 
     @Test func anObjectWithoutPixelDataIsAnEmptyPictureOfItsSize() {

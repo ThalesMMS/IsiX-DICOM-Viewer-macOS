@@ -79,6 +79,22 @@ out["unsure"] = decide("João Silva", "12345", confidence: 0.6, db)
 out["nothing"] = decide("Ninguém Daqui", nil, db)
 out["particles"] = decide("João da Silva", "12345", db)
 
+// One patient ID in two institutions, in both orders of the candidates.
+let born1972 = ISO8601DateFormatter().date(from: "1972-03-01T00:00:00Z")!
+let maria: [String: Any] = ["patientUID": "SILVA MARIA-1234-19720301", "patientID": "1234", "name": "SILVA^MARIA", "dateOfBirth": born1972, "sex": "F"]
+let joao: [String: Any] = ["patientUID": "SOUZA JOAO-1234-19800301", "patientID": "1234", "name": "SOUZA^JOAO", "dateOfBirth": born1980, "sex": "M"]
+let corrected = maria.merging(["patientUID": "SILVA MARIA-1234-19800301", "dateOfBirth": born1980]) { $1 }
+let otherSex = maria.merging(["sex": "M"]) { $1 }
+let undated = maria.filter { $0.key != "dateOfBirth" }
+func both(_ name: String, _ first: [String: Any], _ second: [String: Any]) -> [[String: Any]] {
+    [decide(name, "1234", age: 54, sex: "F", [first, second]), decide(name, "1234", age: 54, sex: "F", [second, first])]
+}
+out["sharedID"] = both("Maria Silva", maria, joao)
+out["sharedIDOtherName"] = both("Ana Rocha", maria, joao)
+out["sharedIDSameName"] = both("Maria Silva", maria, corrected)
+out["oneOfOtherSex"] = both("Maria Silva", maria, otherSex)
+out["oneUndated"] = both("Maria Silva", maria, undated)
+
 let data = try! JSONSerialization.data(withJSONObject: out, options: [.sortedKeys])
 FileHandle.standardOutput.write(data)
 '''
@@ -149,6 +165,23 @@ if results:
         failures.append('a low recognition confidence is not reported')
     expect('a patient not in the database', (d['nothing']['studies'], d['nothing']['include']), ([], False))
     expect('a particle does not make a name differ', d['particles']['warnings'], [])
+    expect('an age that differs is not included by itself', d['ageMismatch']['include'], False)
+    expect('a sex that differs is not included by itself', d['sexMismatch']['include'], False)
+    expect('a missing birth date does not leave the patient out', d['noBirthDate']['include'], True)
+
+    several = 'Several patients have this identifier.'
+    age = 'The age differs from the stored birth date.'
+    sex = 'The sex differs from the stored one.'
+    for label, key, wanted, warnings, include in (
+            ('of two patients with one identifier, the listed one is chosen', 'sharedID', ([0], [1]), [several], False),
+            ('no patient with the identifier has the listed name', 'sharedIDOtherName', ([], []),
+             ['The name differs from the one stored for this identifier.', several], False),
+            ('one name stored as two patients is kept and flagged', 'sharedIDSameName', ([0, 1], [0, 1]), [several, age], False),
+            ('the sex is checked in every study', 'oneOfOtherSex', ([0, 1], [0, 1]), [sex], False),
+            ('a study without a birth date changes nothing', 'oneUndated', ([0, 1], [0, 1]), [], True)):
+        for order, studies in enumerate(wanted):
+            got = d[key][order]
+            expect('%s (order %d)' % (label, order), (got['studies'], got['warnings'], got['include']), (studies, warnings, include))
 
 # --- the rest, in source -------------------------------------------------------
 window = (root / 'Horos/Sources/PatientListAlbumWindow.swift')

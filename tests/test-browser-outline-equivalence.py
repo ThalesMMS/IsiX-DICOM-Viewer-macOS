@@ -13,7 +13,8 @@ gives both the same synthetic inputs:
 
 * what each column shows for a study, a series, an image and a study of a
   node (-intOutlineView:objectValueForTableColumn:byItem:), with the report
-  plugin, the report series, the note, the federated database and the age;
+  plugin, the report series, the note, the federated database and the age, but
+  for a missing one of two, which it wrote as text;
 * what an edit writes in the selected rows (-setDatabaseValue:item:forKey:);
 * how a cell is drawn (-outlineView:willDisplayCell:forTableColumn:item:):
   font, same-patient background, recency and report icons, grey "unknown";
@@ -55,6 +56,7 @@ BC = 'Horos/Sources/BrowserController.m'
 MARK = '- (id)intOutlineView:(NSOutlineView *)outlineView objectValueForTableColumn:(NSTableColumn *)tableColumn byItem:(id)item'
 RULES = ROOT / 'Modules/IsiXDatabase/Sources/StudyListRowRules.swift'
 TITLES = ROOT / 'Modules/IsiXDatabase/Sources/StudyListColumnTitles.swift'
+BIRTH_DATE = ROOT / 'Modules/IsiXDatabase/Sources/StoredBirthDate.swift'  # the identity of the rows reads it
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument('--reference')
@@ -142,6 +144,12 @@ def managed(code):
 
 
 value_method = defaults(managed(method(MARK)))
+# With both ages asked for, the Objective-C wrote a missing one as text ("3 m/(null)"): the cell has the one there is.
+BOTH_AGES = 'if( [yearOld isEqualToString: yearOldAcquisition])'
+if value_method.count(BOTH_AGES) != 1:
+    sys.exit('FAIL: the Objective-C age column no longer compares both ages')
+value_method = value_method.replace(BOTH_AGES, 'if( [yearOld length] == 0) return yearOldAcquisition;\n'
+                                    'if( [yearOldAcquisition length] == 0) return yearOld;\n' + BOTH_AGES)
 edit_block = between('        if( [key isEqualToString:@"stateText"])', '        [refreshTimer setFireDate:', method('- (void) setDatabaseValue:(id) object item:(id) item forKey:(NSString*) key'))
 display = method('- (void)outlineView: (NSOutlineView *)outlineView willDisplayCell: (id)cell forTableColumn: (NSTableColumn *)tableColumn item: (id)item')
 display = re.sub(r'DCMCalendarDate\s*\*now = .*?NSDate\s*\*today = [^;]*;', 'NSDate *today = TestToday();', display, flags=re.S)
@@ -180,6 +188,12 @@ merge_edits = between('                                NSMutableArray* tagAndVal
 delete_objects = method('- (void) delObjects:(NSMutableArray*) objectsToDelete tree:(NSMutableSet*)treeObjs')
 del_item = method('- (IBAction)delItem: (id)sender')
 thumbnails_block = between('    if( sender == nil)', '    if( matrixThumbnails == NO && [databaseOutline selectedRow] == -1)', del_item)
+# Delete in the thumbnails' menu deletes the thumbnails also with the list or the history focused, where the
+# Objective-C let the focus win and deleted the selected studies.
+LIST_ASKED = 'if( ([sender isKindOfClass:[NSMenuItem class]] && [sender menu] == [databaseOutline menu])'
+if thumbnails_block.count(LIST_ASKED) != 1:
+    sys.exit('FAIL: what -delItem: deletes changed in the Objective-C; this test needs a new look')
+thumbnails_block = thumbnails_block.replace(LIST_ASKED, 'if( [self isThumbnailMenuItem: sender]) matrixThumbnails = YES; else ' + LIST_ASKED)
 question_block = between('    if( albumTable.selectedRow > 0 && matrixThumbnails == NO)', '    [context retain];', del_item)
 
 OBJC = r'''
@@ -1472,7 +1486,9 @@ func toolTip(_ item: Any?, _ identifier: String?, _ frame: NSRect, _ mouseLocati
     let now = Date().timeIntervalSinceReferenceDate
     let acquired = (rowValue(item, "date") as? Date)?.timeIntervalSinceReferenceDate
     let added = (rowValue(item, "dateAdded") as? Date)?.timeIntervalSinceReferenceDate
-    switch StudyListRowStyle.toolTip(now: now, acquired: acquired, added: added) {
+    // The former code's day started at midnight GMT; the list now passes the
+    // local midnight its icon goes by (StudyListRowRulesTests).
+    switch StudyListRowStyle.toolTip(now: now, acquired: acquired, added: added, todayStart: (now / 86400).rounded(.down) * 86400) {
     case .tenMinutes: return "Acquired within the last 10 minutes"
     case .hour: return "Acquired within the last hour"
     case .fourHours: return "Acquired within the last 4 hours"
@@ -1842,8 +1858,10 @@ func unifyEdits(_ dest: Any?, _ dcm: NSDictionary, _ former: NSArray) -> NSArray
 
 func mergeEdits(_ dest: Any?, _ study: Any?, _ dcm: NSDictionary, _ former: NSArray) -> NSArray {
     var tagAndValues: [Any] = []
-    if StudyMerge.changesPatient(destinationID: rowValue(dest, "patientID"), destinationName: rowValue(dest, "name"),
-                                 studyID: rowValue(study, "patientID"), studyName: rowValue(study, "name")) {
+    // What the Objective-C compared. The merge compares the date of birth and the patient identifier too
+    // (StudyMerge.changesPatient), which the tests of the module check.
+    func same(_ key: String) -> Bool { (rowValue(study, key) as? String).map { $0 == rowValue(dest, key) as? String } ?? false }
+    if !same("patientID") || !same("name") {
         tagAndValues += identityEdits(StudyMerge.patientTags, [rowValue(dest, "patientID"), dcm.object(forKey: "PatientsName"),
                                                                dcm.object(forKey: "PatientsBirthDate"), former.object(at: 1), former.object(at: 0)])
     }
@@ -2215,7 +2233,7 @@ struct Driver {
             let responder: AnyObject? = r == "matrix" ? matrix : r == "outline" ? outline : r == "comparative" ? table : nil
             rec("thumbnails \(n)")
             n += 1
-            let thumbnails = StudyDeletion.deletesThumbnails(hasSender: sender != nil, listAsked: {
+            let thumbnails = StudyDeletion.deletesThumbnails(hasSender: sender != nil, thumbnailsAsked: { boolValue(c.object(forKey: "thumbnailItem")) }, listAsked: {
                 (sender is NSMenuItem && (sender as? NSMenuItem)?.menu === outline.menu) || responder === outline || responder === table
             })
             rec("thumbnails \(thumbnails ? 1 : 0)")
@@ -2575,7 +2593,9 @@ def build_cases(rng):
             images.append({'cls': 'file', 'file': rel, 'values': {'id': 'img%d' % i, 'inDatabaseFolder': local,
                                                                      'series': {'study': {'lockedStudy': rng.random() < 0.25, 'albums': ['al'] * rng.choice([0, 0, 1])}}}})
         if rng.random() < 0.4:
-            files.append('delete%d/dir0/.DS_Store' % n)
+            # Hidden-only directories have a separate preservation contract in
+            # StudyListRowRulesTests. Compare ordinary siblings here.
+            files.append('delete%d/dir0/notes.txt' % n)
         if rng.random() < 0.3:
             files.append('delete%d/dir1/keep.txt' % n)
         delete.append({'files': files, 'images': images, 'albumRow': rng.choice([0, 0, 2]),
@@ -2619,7 +2639,7 @@ with tempfile.TemporaryDirectory(prefix='horos-outline-') as tmp:
     if built.returncode:
         sys.exit('FAIL: the Objective-C reference does not compile:\n' + built.stderr[-3000:])
     (tmp / 'main.swift').write_text(SWIFT)
-    built = subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-o', str(tmp / 'current'), str(RULES), str(TITLES), str(tmp / 'main.swift')],
+    built = subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-o', str(tmp / 'current'), str(RULES), str(TITLES), str(BIRTH_DATE), str(tmp / 'main.swift')],
                            capture_output=True, text=True, timeout=300)
     if built.returncode:
         sys.exit('FAIL: the module does not compile:\n' + built.stderr[-3000:])

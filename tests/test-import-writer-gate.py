@@ -118,6 +118,8 @@ final class DicomDatabaseImportBatch {
     let addedImageObjects: NSMutableArray? = NSMutableArray()
     init(returnArray: Bool, capacity: Int) {}
 }
+/// What an annotations SR that arrives adds to its study is not this test's.
+enum AnnotationsSRArrivals { static func take(from added: DicomDatabaseImportBatch, in database: ImportDatabase) {} }
 enum DicomDatabaseObjC {
     static func attempt(_ body: () -> Void) -> NSException? {
         do { try HorosObjCException.perform(body) } catch {
@@ -205,7 +207,9 @@ class ImportDatabase: N2ManagedDatabase {
     func cleanForFreeSpace() {}
     func alertRejectedReports(_ count: Int) {}
     func checkForCorrectContextThreadIfDeclared() {}
-    func publish(_ added: DicomDatabaseImportBatch, postNotifications: Bool, rereadExistingItems: Bool, generatedByOsiriX: Bool, returnArray: Bool) {}
+    func publish(_ added: DicomDatabaseImportBatch, postNotifications: Bool, rereadExistingItems: Bool, generatedByOsiriX: Bool, returnArray: Bool) {
+        Script.count("published")
+    }
 
     /// What findStudy and indexImages do with the study list.
     func indexFile(_ curDict: NSMutableDictionary?, cursor: DicomDatabaseImportCursor, added: DicomDatabaseImportBatch,
@@ -294,6 +298,7 @@ func finish() {
 }
 
 switch scenario {
+//@REBUILD@
 case "overlap":
     Script.overlap = true
     NotificationCenter.default.addObserver(forName: .NSManagedObjectContextWillSave, object: nil, queue: nil) { _ in Script.inSave() }
@@ -330,9 +335,11 @@ case "fails", "raises", "before-save":
     let good = main.privateQueueIndependentDatabase() as! ImportDatabase
     importOnThread(bad, files("1.2.3", ["a1"]), done: done)
     done.wait()
+    emit("published_before_retry", String(Script.value("published")))
     // Another thread, which the gate of a recursive lock would keep out.
-    importOnThread(good, files("4.5.6", ["b1"]), done: done)
+    importOnThread(good, files("1.2.3", ["a1"]), done: done)
     done.wait()
+    emit("published_after_retry", String(Script.value("published")))
     finish()
 case "main-waits":
     // A worker holds the gate, and a second worker calls the main-queue context
@@ -359,6 +366,28 @@ default:
 '''
 
 
+REBUILD_SCENARIO = r'''
+case "rebuild":
+    let database = main.privateQueueIndependentDatabase() as! ImportDatabase
+    N2ManagedObjectContextPerformAndWait(database.managedObjectContext) {
+        var indexer = DicomFileIndexer(database: database)
+        indexer.rebuilding = true
+        func indexChunk() -> [Any]? {
+            indexer.addDescribedFiles(files("1.2.3", ["a1"]), postNotifications: false,
+                                      rereadExistingItems: false, generatedByOsiriX: false,
+                                      importedFiles: false, returnArray: false)
+        }
+        Script.saveFault = "fails"
+        emit("failure_reported", indexChunk() == nil ? "1" : "0")
+        emit("published_before_retry", String(Script.value("published")))
+        emit("discarded_changes", database.managedObjectContext.hasChanges ? "0" : "1")
+        emit("success_reported", indexChunk()?.count == 0 ? "1" : "0")
+        emit("published_after_retry", String(Script.value("published")))
+    }
+    finish()
+'''
+
+
 def run_revision(label, source):
     pasted = indexer_paste.pasted(source)
     rebuild = (root / REBUILD).read_text()
@@ -369,12 +398,16 @@ def run_revision(label, source):
         pasted = 'nonisolated(unsafe) private var %s = false\n' % FLAG + pasted
     work = Path(tempfile.mkdtemp(prefix='horos-writer-gate-'))
     try:
-        binary, _, error = harness.build(DRIVER.replace('//@PASTE@', pasted), work=work / 'build')
+        driver = DRIVER.replace('//@REBUILD@', REBUILD_SCENARIO if label == 'checkout' else '')
+        binary, _, error = harness.build(driver.replace('//@PASTE@', pasted), work=work / 'build')
         if error:
             failures.append('%s: %s' % (label, error))
             return {}
         results = {}
-        for scenario in ('overlap', 'nested', 'fails', 'raises', 'before-save', 'main-waits'):
+        scenarios = ['overlap', 'nested', 'fails', 'raises', 'before-save', 'main-waits']
+        if label == 'checkout':
+            scenarios.append('rebuild')
+        for scenario in scenarios:
             store = work / scenario
             store.mkdir()
             try:
@@ -423,6 +456,10 @@ check(overlap.get('studies') == '2' and overlap.get('uids') == '1',
 
 # --- the checkout does not ---------------------------------------------------
 new = run_revision('checkout', current)
+rebuild = new.get('rebuild', {})
+check(rebuild.get('published_before_retry') == '0' and all(rebuild.get(field) == '1' for field in (
+    'failure_reported', 'discarded_changes', 'success_reported', 'published_after_retry', 'images', 'studies')),
+    'failed rebuild must reject the batch and commit it only on retry: %s' % rebuild)
 overlap = new.get('overlap', {})
 check(overlap.get('status') == 0, 'the overlap did not finish: %s' % overlap.get('status'))
 check(not overlap.get('skipped'), 'an import still skips its save')
@@ -438,6 +475,8 @@ for scenario, wanted, raised in (('fails', '1', '0'), ('raises', '1', '1'), ('be
     check(values.get('status') == 0, '%s: the next import did not end: %s' % (scenario, values.get('status')))
     check(values.get('images') == wanted, '%s: the next import wrote %s images, wanted %s' % (scenario, values.get('images'), wanted))
     check(values.get('raised') == raised, '%s: %s exceptions reached the log of the import, wanted %s' % (scenario, values.get('raised'), raised))
+    check(values.get('published_before_retry') == '0' and values.get('published_after_retry') == '1',
+          '%s: failed import published or successful retry not published: %s' % (scenario, values))
 waits = new.get('main-waits', {})
 check(waits.get('status') == 0 and waits.get('workers_ended') == '30' and waits.get('images') == '75',
       'a worker off the queue of the main-queue context while the main thread waited for the gate: %s' % waits)

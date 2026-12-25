@@ -15,10 +15,23 @@ import Testing
 /// The steps of a launch over preferences in memory: the user's own values
 /// over the factory settings the application registers.
 @Suite struct LaunchPreferenceMigrationsTests {
-    private let factory = DefaultPreferences.defaults(in: testEnvironment, store: MemoryPreferences()) as? [String: Any] ?? [:]
+    private let factory = DefaultPreferences.defaults(in: testEnvironment) as? [String: Any] ?? [:]
 
     private func store(_ values: [String: Any] = [:], registered: [String: Any]? = nil, arguments: Set<String> = []) -> MemoryPreferences {
         MemoryPreferences(values, registered: registered ?? factory, arguments: arguments)
+    }
+
+    @Test func theLastQueryOfAnEarlierVersionIsForgotten() {
+        let filters = ["searchFieldName": "TEST^PATIENT", "searchFieldID": "ID1"]
+        let kept: [String: Any] = ["QRPresets": ["Preset": filters], "savedAutoDICOMQuerySettingsArray": [filters]]
+        let preferences = store(kept.merging(["savedDICOMQuerySettings": filters]) { _, new in new })
+        LaunchPreferenceMigrations.forgetLastQuery(in: preferences)
+        #expect(preferences.object(forKey: "savedDICOMQuerySettings") == nil)
+        #expect(kept.allSatisfy { ($0.value as AnyObject).isEqual(preferences.object(forKey: $0.key)) })
+        // Once gone, nothing is written.
+        let writes = preferences.writes.count
+        LaunchPreferenceMigrations.forgetLastQuery(in: preferences)
+        #expect(writes == 1 && preferences.writes.count == writes)
     }
 
     @Test func fixedValuesAreWrittenWhateverWasStored() {
@@ -102,33 +115,13 @@ import Testing
         #expect(openedOnly.object(forKey: "DATABASELOCATIONURL") as? String == "/Volumes/Data")
     }
 
-    /// A location that cannot be reached gives way to Documents: kept from now
-    /// on for a launch without arguments, as it always was, and for this launch
-    /// only when the location was given at the launch.
-    @Test func documentsReplaceALocationOutOfReachOnlyForALaunchGivenIt() {
-        let stored = store(["DEFAULT_DATABASELOCATION": 1, "DEFAULT_DATABASELOCATIONURL": "/Volumes/Gone",
-                            "DATABASELOCATION": 1, "DATABASELOCATIONURL": "/Volumes/Gone"])
-        #expect(LaunchPreferenceMigrations.fallBackToDocumentsDatabase(in: stored).isEmpty)
-        #expect(stored.writes == ["DATABASELOCATION", "DEFAULT_DATABASELOCATION"])
-        #expect(stored[DatabasePreferences.location].mode == 0 && stored[DatabasePreferences.defaultLocation].mode == 0)
-        // The folders stay, as they always did: mode 0 is Documents whatever they say.
-        #expect(stored.object(forKey: "DEFAULT_DATABASELOCATIONURL") as? String == "/Volumes/Gone")
-
-        // Given at the launch, the location opened, the default one or both:
-        // nothing is stored, and Documents is answered for this launch.
-        for given: Set<String> in [["DATABASELOCATION", "DATABASELOCATIONURL"], ["DATABASELOCATIONURL"],
-                                   ["DEFAULT_DATABASELOCATION", "DEFAULT_DATABASELOCATIONURL"],
-                                   ["DEFAULT_DATABASELOCATION", "DEFAULT_DATABASELOCATIONURL", "DATABASELOCATION", "DATABASELOCATIONURL"]] {
-            let launch = store(["DEFAULT_DATABASELOCATION": "1", "DEFAULT_DATABASELOCATIONURL": "/Volumes/Gone",
-                                "DATABASELOCATION": "1", "DATABASELOCATIONURL": "/Volumes/Gone"], arguments: given)
-            let forThisLaunch = LaunchPreferenceMigrations.fallBackToDocumentsDatabase(in: launch)
-            #expect(launch.writes.isEmpty, "given \(given.sorted())")
-            #expect(forThisLaunch.count == 2 && forThisLaunch["DATABASELOCATION"] as? Int == 0
-                    && forThisLaunch["DEFAULT_DATABASELOCATION"] as? Int == 0, "given \(given.sorted())")
-            // Read as the argument domain would answer it once merged.
-            let merged = store(forThisLaunch)
-            #expect(merged[DatabasePreferences.location].mode == 0 && merged[DatabasePreferences.defaultLocation].mode == 0)
-        }
+    /// A location that cannot be reached gives way to Documents for this launch
+    /// alone: the values are answered, whatever was stored or given, and nothing
+    /// is stored (LaunchOnlyValuesTests lends them to a launch).
+    @Test func documentsReplaceALocationOutOfReachOnlyForThisLaunch() {
+        let merged = store(LaunchPreferenceMigrations.fallBackToDocumentsDatabase())
+        #expect(merged[DatabasePreferences.location].mode == 0 && merged[DatabasePreferences.defaultLocation].mode == 0)
+        #expect(LaunchPreferenceMigrations.fallBackToDocumentsDatabase()["eraseEntireDBAtStartup"] as? Bool == false)
     }
 
     @Test func sessionValues() {

@@ -55,28 +55,12 @@ public extension ViewerController {
     /// The orientation matrix's choice, for 3D series only.
     @objc(setOrientationTool:)
     @IBAction func setOrientationTool(_ sender: Any!) {
-        let newOrientationTool = Int16(truncatingIfNeeded: ViewerSender.selectedCellTag(sender))
-
-        let volumicData = isDataVolumicIn4D(false)
-        if !volumicData {
-            HorosAlertPanel.run(title: NSLocalizedString("Data Error", comment: ""),
-                                message: NSLocalizedString("This tool works only with 3D data series.", comment: ""),
-                                defaultButton: nil, alternateButton: nil, otherButton: nil)
-            return
-        }
-
-        let executed = setOrientation(Int32(newOrientationTool))
-        if !executed {
-            // The alert has one button, so the alternate branch never ran; it
-            // only pointed at a page about a 64-bit build this already is.
-            HorosAlertPanel.runCritical(title: "Error", message: "Cannot execute this reslicing.\r\rPlease report this issue in the issue tracker.",
-                                        defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
-        }
+        ViewerPlaneChange(viewer: self).choose(Int16(truncatingIfNeeded: ViewerSender.selectedCellTag(sender)))
     }
 
     /// Reslices the series into the orientation of this tag (0 axial,
-    /// 1 coronal, 2 sagittal), keeping the zoom, the fusion and the brushes;
-    /// NO, with the viewer as it was, when it could not.
+    /// 1 coronal, 2 sagittal), or reads its files again when they are in it,
+    /// keeping the zoom, the fusion and the brushes; NO, with the viewer as it was, when it could not.
     @objc(setOrientation:)
     func setOrientation(_ newOrientationTool: Int32) -> Bool {
         ViewerPlaneChange(viewer: self).change(to: newOrientationTool)
@@ -128,16 +112,47 @@ public extension ViewerController {
 }
 
 /// A change of plane of a 2D viewer's series (-setOrientation:), made for
-/// each call: it holds the viewer for that call only. The reslice, flips and
-/// turns are the viewer's; around them this keeps the zoom, the thick slab
-/// and the brushes, and when the reslice cannot be made it leaves the viewer
-/// as it was.
+/// each call: it holds the viewer for that call only. Back to the plane of
+/// the files, the series is read again (ViewerFilesPlane) unless its slices
+/// were edited since; to any other plane, the reslice, flips and turns are
+/// the viewer's; around them this keeps the zoom, the thick slab and the
+/// brushes, and when the reslice cannot be made it leaves the viewer as it
+/// was.
 @MainActor struct ViewerPlaneChange {
 
     let viewer: ViewerController
 
-    /// Reslices the series into the orientation of this tag; false when it
-    /// could not.
+    /// The plane the user chose in the orientation matrix, for 3D series only.
+    func choose(_ newOrientationTool: Int16) {
+        // The plane on screen: nothing to do, whatever the series is.
+        if newOrientationTool == viewer.horos_currentOrientationTool { return }
+
+        if !viewer.isDataVolumicIn4D(false) {
+            HorosAlertPanel.run(title: NSLocalizedString("Data Error", comment: ""),
+                                message: NSLocalizedString("This tool works only with 3D data series.", comment: ""),
+                                defaultButton: nil, alternateButton: nil, otherButton: nil)
+            // The click selected the cell of the plane refused.
+            viewer.horos_orientationMatrix?.selectCell(withTag: Int(viewer.horos_currentOrientationTool))
+            return
+        }
+
+        // Only the brushes go to the new slices; another ROI drawn on slices that no file has is lost.
+        if !ViewerUnstoredROIs.allowsLeaving([viewer], changingPlane: true) {
+            viewer.horos_orientationMatrix?.selectCell(withTag: Int(viewer.horos_currentOrientationTool))
+            return
+        }
+
+        let executed = viewer.setOrientation(Int32(newOrientationTool))
+        if !executed {
+            // The alert has one button, so the alternate branch never ran; it
+            // only pointed at a page about a 64-bit build this already is.
+            HorosAlertPanel.runCritical(title: "Error", message: "Cannot execute this reslicing.\r\rPlease report this issue in the issue tracker.",
+                                        defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+        }
+    }
+
+    /// Shows the series in the orientation of this tag; false when it could
+    /// not.
     func change(to newOrientationTool: Int32) -> Bool {
         let viewer = self.viewer
         var succeed = true
@@ -164,6 +179,7 @@ public extension ViewerController {
         }
 
         viewer.checkEverythingLoaded()
+        viewer.putSlicesInSpatialOrder()
         viewer.displayWarningIfGantryTitled()
         viewer.displayAWarningIfNonTrueVolumicData()
 
@@ -179,6 +195,7 @@ public extension ViewerController {
                                 message: NSLocalizedString("This tool works only with 3D data series.", comment: ""),
                                 defaultButton: nil, alternateButton: nil, otherButton: nil)
             showKeyImagesAgain()
+            viewer.horos_orientationMatrix?.selectCell(withTag: Int(viewer.horos_currentOrientationTool))
             succeed = false
             return succeed
         }
@@ -188,6 +205,14 @@ public extension ViewerController {
         let wasPostprocessed = viewer.horos_postprocessed
         // The slices are the files', or a change of plane of them: so will the new ones be.
         let ofFiles = !wasPostprocessed || viewer.geometryState.planeChangedSeries === viewer.horos_pixList(at: 0)
+        let originals = viewer.geometryState.planeChangeOriginals.images(of: viewer.horos_pixList(at: 0))
+            ?? (0..<viewer.horos_movieCount).map { viewer.horos_fileList(at: $0) as? [NSObject] ?? [] }
+        // What was done to these slices is in the new ones too, and reading the files would undo it.
+        let isEdited = ViewerRereadLoss.isPossible(in: viewer)
+        let filesView = !ofFiles ? nil : wasPostprocessed ? viewer.geometryState.planeChangeOriginals.filesView(of: viewer.horos_pixList(at: 0))
+            : ViewerFilesPlane(viewer: viewer).view(inPlane: current)
+        let way = PlaneChangeWay(from: Int(current), to: Int(newOrientationTool), filesPlane: filesView.map { Int($0.plane) },
+                                 isEdited: isEdited, timePoints: viewer.horos_movieCount)
         viewer.horos_postprocessed = true
 
         let newViewer = false
@@ -210,8 +235,10 @@ public extension ViewerController {
         // resampled on them once they are flipped and rotated.
         let brushes = BrushReslice.capture(from: viewer)
 
-        // From the current orientation to the new one.
-        if let change = SeriesReorientation(from: Int(current), to: Int(newOrientationTool)) {
+        // From the current orientation to the new one. Files that cannot be
+        // read again leave the slices shown, which are then resliced.
+        let isRead = way == .readFiles && ViewerFilesPlane(viewer: viewer).read(originals[0])
+        if !isRead, let change = SeriesReorientation(from: Int(current), to: Int(newOrientationTool)) {
             succeed = viewer.reorient(change, newViewer: newViewer)
         }
 
@@ -238,8 +265,13 @@ public extension ViewerController {
         viewer.horos_currentOrientationTool = Int16(truncatingIfNeeded: newOrientationTool)
         brushes?.applyLater(to: viewer)
 
-        viewer.setPostprocessed(true)
-        viewer.geometryState.planeChangedSeries = ofFiles ? viewer.horos_pixList(at: 0) : nil
+        // The series read again is as when it was opened.
+        if !isRead {
+            viewer.setPostprocessed(true)
+            viewer.geometryState.planeChangedSeries = ofFiles ? viewer.horos_pixList(at: 0) : nil
+            viewer.geometryState.planeChangeOriginals.keep(originals, of: viewer.horos_pixList(at: 0), filesView: filesView)
+            if ofFiles { ViewerRereadLoss.note(isEdited, in: viewer) }
+        }
 
         if !newViewer {
             viewer.horos_orientationMatrix?.selectCell(withTag: Int(viewer.horos_currentOrientationTool))
@@ -261,8 +293,12 @@ public extension ViewerController {
             viewer.horos_popFusion?.selectItem(withTag: Int(previousFusion))
         }
 
-        viewer.horos_imageView?.scaleValue = Float(Double(previousZooming) * firstPixSpacing())
-        viewer.horos_imageView?.scaleToFit()
+        if isRead, let filesView {
+            ViewerFilesPlane(viewer: viewer).show(filesView)
+        } else {
+            viewer.horos_imageView?.scaleValue = Float(Double(previousZooming) * firstPixSpacing())
+            viewer.horos_imageView?.scaleToFit()
+        }
         viewer.horos_imageView?.drawing = true
 
         viewer.propagateSettings()
@@ -278,29 +314,37 @@ public extension ViewerController {
     /// Revert Series of a series whose only post-processing is a change of
     /// plane of the slices read from its files: the series is read from its
     /// files again, as when it is chosen in the thumbnails, and brought to
-    /// the plane it was in, with its window level. The new slices are made of
+    /// the plane it was in, with its window level, or with the one its series
+    /// keeps when that was set on other values than those read: pixels that
+    /// were inverted, normalized or made colour, or an SUV conversion that the
+    /// reading does not make again. The new slices are made of
     /// the volume as it is, so a cut or a filter of a 3D window made before
     /// the change is in them, and nothing else takes it back. The other
     /// windows on the resliced volume keep it. False, with nothing done, for
-    /// any other post-processed series, and for a 4D one.
+    /// any other post-processed series, and for a 4D one; true, with nothing
+    /// done, when the user keeps the ROIs drawn on the slices shown.
     func revertToFiles() -> Bool {
         let viewer = self.viewer
         guard viewer.horos_movieCount == 1, let shown = viewer.horos_pixList(at: 0),
               viewer.geometryState.planeChangedSeries === shown,
               let series = (viewer.horos_fileList(at: 0)?.firstObject as? DicomImage)?.series, !series.isDeleted else { return false }
+        guard ViewerUnstoredROIs.allowsLeaving([viewer]) else { return true }
         let plane = Int32(viewer.horos_currentOrientationTool)
         var level: Float = 0, width: Float = 0
         viewer.horos_imageView?.getWLWW(&level, &width)
+        let hadOtherValues = ViewerImageViews.hasOtherValues(viewer), wasSUV = viewer.horos_imageView?.curDCM?.suvConverted
 
         viewer.horosSeriesLoad.keepingPreviousSeriesForOtherWindows {
-            BrowserKeyImages(processGraph: viewer.sessionGraph.processGraph).load(series, into: viewer, keyImagesOnly: false)
+            ViewerUnstoredROIs.leavingAsAccepted {
+                BrowserKeyImages(processGraph: viewer.sessionGraph.processGraph).load(series, into: viewer, keyImagesOnly: false)
+            }
         }
         viewer.checkEverythingLoaded()
         // The series could not be shown again: the viewer still has the resliced one.
         if viewer.horos_pixList(at: 0) === shown { return false }
 
         _ = change(to: plane)
-        viewer.horos_imageView?.setWLWW(level, width)
+        if !hadOtherValues && viewer.horos_imageView?.curDCM?.suvConverted == wasSUV { viewer.horos_imageView?.setWLWW(level, width) }
         return true
     }
 }

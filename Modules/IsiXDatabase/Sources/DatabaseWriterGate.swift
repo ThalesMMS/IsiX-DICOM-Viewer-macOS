@@ -24,6 +24,12 @@ import Foundation
 /// file that went to the backups; seeing it retired, it takes a context over
 /// the new index instead of writing where nobody will read.
 ///
+/// The complete rebuild takes hours, and holds the gate only while it moves the
+/// index away and names its coordinator retired: until the main database opens
+/// the new index there is no other to take, and whoever asks for one is refused.
+/// A context over the former coordinator would open the new file by its path
+/// and give the rows of the former index the ones that have their numbers there.
+///
 /// `@unchecked Sendable`: the table of retired coordinators is read and changed
 /// only under `retiredLock`.
 public final class DatabaseWriterGate: @unchecked Sendable {
@@ -40,6 +46,11 @@ public final class DatabaseWriterGate: @unchecked Sendable {
     /// place: what a context over it writes is no longer read.
     public func retire(_ coordinator: AnyObject) {
         retiredLock.withLock { retired.add(coordinator) }
+    }
+
+    /// Says that the index `coordinator` is over is back in its place.
+    public func reinstate(_ coordinator: AnyObject) {
+        retiredLock.withLock { retired.remove(coordinator) }
     }
 
     /// Whether `coordinator` is over an index that is no longer in its place.

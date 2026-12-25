@@ -138,6 +138,16 @@ public enum ViewTransform {
         return Float(a < b ? a : b)
     }
 
+    /// Whether a view at `scale` and `origin` shows its image as the fit
+    /// leaves it, at `fitScale` and `fitOrigin` (zero, or the pan that centres
+    /// the shutter): within 1 % of the scale and a pixel of the pan on each
+    /// axis. Fixed, a tolerance of the scale that is nothing to an image
+    /// enlarged by the fit is a large zoom of a radiograph reduced to a tenth.
+    public static func isFitted(scale: Float, origin: CGPoint, fitScale: Float, fitOrigin: CGPoint) -> Bool {
+        return abs(scale - fitScale) <= 0.01 * abs(fitScale)
+            && abs(origin.x - fitOrigin.x) <= 1 && abs(origin.y - fitOrigin.y) <= 1
+    }
+
     /// The scale that frames `content` (the part of the image with
     /// something in it) when a series opens, or nil when the whole image is
     /// fitted instead: an empty content, a framing no larger than 5 % over
@@ -184,6 +194,18 @@ public enum ViewTransform {
         return (newX, newY)
     }
 
+    /// The scale at which an image of `pixelSpacing` millimetres is shown at
+    /// its physical size on a screen of `screenMillimetres` and `screenPoints`.
+    /// Scales count backing pixels and the screen's size is in points:
+    /// `backingScale` pixels make one, 1 when unknown (0). It is the density
+    /// the window is drawn at, which a scaled resolution keeps, and not the
+    /// panel's own pixels.
+    public static func physicalScale(pixelSpacing: Double, screenMillimetres: CGSize, screenPoints: CGSize,
+                                     backingScale: CGFloat) -> Double {
+        let density = backingScale > 0 ? Double(backingScale) : 1
+        return pixelSpacing / (Double(screenMillimetres.width / screenPoints.width) / density)
+    }
+
     /// How much a view's scale changes when it goes from `previous` to
     /// `size`: the square root of the area ratio, 0.01 when out of reach.
     public static func resizeFactor(from previous: CGSize, to size: CGSize) -> Float {
@@ -222,9 +244,10 @@ public enum ViewTransform {
     }
 
     /// The window frame that shows an image `width` × `height` at `scale` in
-    /// each of its `rows` × `columns` views of `viewSize`, kept centred and
-    /// within the screen it is on (`screens`: each screen's frame and its
-    /// usable part).
+    /// each of its `rows` × `columns` views of `viewSize`, kept centred where
+    /// it is, or moved no more than it takes to stay within the usable part
+    /// of the screen its centre is on (`screens`: each screen's frame and its
+    /// usable part, both in the coordinates of the window).
     public static func windowFrame(_ window: CGRect, viewSize: CGSize, width: Int, height: Int, scale: Float,
                                    rows: Int, columns: Int, screens: [(frame: CGRect, usable: CGRect)]) -> CGRect {
         let imageWidth = Float(width) * scale
@@ -239,9 +262,9 @@ public enum ViewTransform {
             let usable = screen.usable
             if Double(newHeight) > usable.size.height { newHeight = Float(usable.size.height) }
             if Double(newWidth) > usable.size.width { newWidth = Float(usable.size.width) }
-            if center.y + Double(newHeight) / 2.0 > usable.size.height {
-                center.y = usable.size.height / 2.0
-            }
+            let halfWidth = Double(newWidth) / 2.0, halfHeight = Double(newHeight) / 2.0
+            center.x = min(max(center.x, usable.minX + halfWidth), usable.maxX - halfWidth)
+            center.y = min(max(center.y, usable.minY + halfHeight), usable.maxY - halfHeight)
         }
 
         var frame = window
@@ -304,22 +327,6 @@ public enum ViewTransform {
     }
 
     // MARK: - Presentation state
-
-    /// The scale saved with a series, for a view of `frameSize`: relative to
-    /// the view's size, so that another window size shows the same framing.
-    public static func seriesScale(_ scale: Float, frameSize: CGSize) -> Float {
-        return Float(Double(scale) / (frameSize.height * frameSize.width).squareRoot())
-    }
-
-    /// The scale restored from a series' saved `scale` and its display style:
-    /// 3 relative to the view's area, 2 to its width, otherwise absolute.
-    public static func restoredScale(_ scale: Float, displayStyle: Int, frameSize: CGSize) -> Float {
-        switch displayStyle {
-        case 3: return Float(Double(scale) * (frameSize.height * frameSize.width).squareRoot())
-        case 2: return Float(Double(scale) * frameSize.width)
-        default: return scale
-        }
-    }
 
     /// The window of a PET series that shows `from` to `to`: width and level.
     public static func window(from: Float, to: Float) -> (width: Float, level: Float) {

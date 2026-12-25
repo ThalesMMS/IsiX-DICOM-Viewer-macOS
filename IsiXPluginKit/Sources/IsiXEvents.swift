@@ -14,14 +14,20 @@ public enum IsiXROIChange: Hashable, Sendable {
     case added, modified, removed, selected
 }
 
-/// What one import added to the database. The application tells of an
-/// import as it goes, one batch of images at a time, and once more when it
-/// ends, with every image it added (`isComplete`).
+/// What one batch of an import added to the database. The application
+/// indexes in batches, and tells of each twice in a row: with the images it
+/// added, and once more with every image of the batch (`isComplete`), those the
+/// database already had included, as when an exam is sent again.
+///
+/// `isComplete` ends a batch, not an exam: one received from the network comes
+/// in as many batches as there were scans of the incoming folder while it
+/// arrived. `IsiXEvent.studyArrived(_:)` tells when an exam stopped arriving.
 public struct IsiXImagesAdded: Hashable, Sendable {
     public var images: [IsiXDatabaseImage]
     /// The SOP Instance UIDs of the images received from the network, by the
     /// AE title that sent them; empty for files imported from the disk.
     public var sopInstanceUIDsByCallingAETitle: [String: [String]]
+    /// Whether these are all the images of the batch, new or not.
     public var isComplete: Bool
 
     @_spi(IsiXHost)
@@ -32,10 +38,23 @@ public struct IsiXImagesAdded: Hashable, Sendable {
     }
 }
 
+/// A study of the database whose images stopped arriving: none came for a
+/// while, at least 30 seconds and longer when the user has the incoming folder
+/// looked at less often, and no import is under way.
+public struct IsiXStudyArrival: Hashable, Sendable {
+    /// The study as the database has it now.
+    public var study: IsiXStudy
+
+    @_spi(IsiXHost)
+    public init(study: IsiXStudy) {
+        self.study = study
+    }
+}
+
 /// Something that happened in the application, delivered on the main actor
 /// to the observations of plugins that declared what it concerns: viewer
 /// events need `viewer.read`, ROI events need `roi` too, and database events
-/// need `database.read`.
+/// need `database.read`, and `studyArrived` needs `database.arrival` too.
 public enum IsiXEvent: Hashable, Sendable {
     /// A viewer finished loading its series: when it opened, or when it
     /// replaced its series in the same window. Images read from it before a
@@ -46,8 +65,13 @@ public enum IsiXEvent: Hashable, Sendable {
     case sliceChanged(IsiXViewerID, IsiXSlicePosition)
     case roiChanged(IsiXViewerID, IsiXROIID, IsiXROIChange)
     /// Images entered the local database: imported, received from the
-    /// network, retrieved or written by the application.
+    /// network, retrieved or written by the application or a plugin.
     case imagesAdded(IsiXImagesAdded)
+    /// A study that images entered stopped receiving them, once for each
+    /// time it did: images that come later give another event when they stop.
+    /// Images a plugin adds to a study count as any other. An exam still
+    /// arriving when the application quits gives none.
+    case studyArrived(IsiXStudyArrival)
 
     public var kind: IsiXEventKinds {
         switch self {
@@ -56,6 +80,7 @@ public enum IsiXEvent: Hashable, Sendable {
         case .sliceChanged: return .sliceChanged
         case .roiChanged: return .roiChanged
         case .imagesAdded: return .imagesAdded
+        case .studyArrived: return .studyArrived
         }
     }
 }
@@ -72,7 +97,8 @@ public struct IsiXEventKinds: OptionSet, Hashable, Sendable {
     public static let sliceChanged = IsiXEventKinds(rawValue: 1 << 2)
     public static let roiChanged = IsiXEventKinds(rawValue: 1 << 3)
     public static let imagesAdded = IsiXEventKinds(rawValue: 1 << 4)
-    public static let all: IsiXEventKinds = [.viewerOpened, .viewerWillClose, .sliceChanged, .roiChanged, .imagesAdded]
+    public static let studyArrived = IsiXEventKinds(rawValue: 1 << 5)
+    public static let all: IsiXEventKinds = [.viewerOpened, .viewerWillClose, .sliceChanged, .roiChanged, .imagesAdded, .studyArrived]
 }
 
 /// An observation registered with `IsiXPluginContext.observe(_:_:)`, an input

@@ -12,9 +12,10 @@ import Foundation
 import IsiXDICOMNetwork
 import IsiXPreferences
 
-/// Where the listener sends what a C-MOVE asks for: the node of Locations (or
-/// of Bonjour) whose AE title, or failing that whose name, is the move
-/// destination. Asked by the move context of the DCMTK adapter, on the
+/// Where the listener sends what a C-MOVE asks for: the node of Locations
+/// whose AE title, or failing that whose name, is the move destination. A node
+/// only found through Bonjour is never one: any computer of the network can
+/// announce itself with any AE title. Asked by the move context of the DCMTK adapter, on the
 /// association's thread, when the C-MOVE starts.
 @objc(HorosMoveDestinations)
 final class MoveDestinations: NSObject {
@@ -23,17 +24,31 @@ final class MoveDestinations: NSObject {
     /// the log says when the title is shared and which node was used.
     @objc(destinationForAETitle:peerAddress:)
     static func destination(forAETitle title: String, peerAddress: String?) -> IsiXDCMTKMoveDestination? {
-        let nodes = DICOMNodeService.dicomNodes(sendOnly: false, queryRetrieveOnly: false)
+        let nodes = DICOMNodeService.dicomNodes(sendOnly: false, queryRetrieveOnly: false, includesBonjour: false)
         guard let choice = MoveDestinationRule.choice(of: title, aeTitles: nodes.map(\.aeTitle),
                                                       names: nodes.map { $0["name"]?.stringValue },
                                                       addresses: nodes.map(\.address), peerAddress: peerAddress),
-              let host = nodes[choice.index].address else { return nil }
+              let host = nodes[choice.index].address else {
+            ListenerLog.notice(MoveDestinationRule.unknownLogLine(title: title, peerAddress: peerAddress))
+            return nil
+        }
         let node = nodes[choice.index]
         if let line = MoveDestinationRule.ambiguityLogLine(title: title, choice: choice, peerAddress: peerAddress,
                                                            nodeName: node.nodeDescription, host: host, port: node.port) {
-            NSLog("%@", line)
+            ListenerLog.notice(line)
         }
         let syntaxes = MoveSubOperationSyntaxes.proposed(withoutJPEG: PreferencesSource.process.preferences[NetworkPreferences.moveWithoutJPEG])
-        return IsiXDCMTKMoveDestination(host: host, port: Int32(truncatingIfNeeded: node.port), transferSyntaxes: syntaxes)
+        let port = Int32(truncatingIfNeeded: node.port), settings = node.propertyList
+        guard TLSNodeSettings(extraParameters: settings).enabled else {
+            return IsiXDCMTKMoveDestination(host: host, port: port, transferSyntaxes: syntaxes)
+        }
+        // The node's own TLS settings, as its queries use them; the listener's
+        // are those of a server.
+        let secure = IsiXDCMTKAssociationParameters(), aeTitle = node.aeTitle, uniqueStringID = UUID().uuidString
+        DICOMAssociationSettings(extraParameters: settings)
+            .prepareSecureTransport(secure, host: host, port: port, aeTitle: aeTitle, uniqueStringID: uniqueStringID)
+        return IsiXDCMTKMoveDestination(host: host, port: port, transferSyntaxes: syntaxes, secureTransport: secure) {
+            DICOMAssociationSettings.removeSecureTransportFiles(host: host, port: port, aeTitle: aeTitle, uniqueStringID: uniqueStringID)
+        }
     }
 }

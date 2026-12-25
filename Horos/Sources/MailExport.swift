@@ -88,9 +88,17 @@ import IsiXPreferences
                     retry = true
                     return
                 case .accepted(let newUserEmail):
-                    // First, a temporary user for the typed address.
-                    if let newUserEmail, let user = WebPortal.default()?.newUser(withEmail: newUserEmail) {
-                        destinationUsers.append(user)
+                    // First, a temporary user for the typed address. When it is
+                    // refused nobody is told of the studies yet: the sheet stays,
+                    // with the selection and the text, for another try.
+                    if let newUserEmail {
+                        var newUser: WebPortalUser?
+                        if let refusal = HorosObjCException.caught({ newUser = WebPortal.default()?.newUser(withEmail: newUserEmail) }) {
+                            notificationError(refusal.reason ?? refusal.name.rawValue)
+                            retry = true
+                            return
+                        }
+                        if let newUser { destinationUsers.append(newUser) }
                     }
                 }
                 if let exception = HorosObjCException.caught({ notify(destinationUsers) }) {
@@ -125,8 +133,8 @@ import IsiXPreferences
     // MARK: Send by e-mail
 
     /// "Send by e-mail": the selection exported as an encrypted ZIP (the
-    /// password typed in the sheet, 8 characters at least), wrapped as a
-    /// protected attachment in a Mail draft with no recipient.
+    /// password typed in the sheet, 8 characters at least) that lists no name,
+    /// attached under a generic one to a Mail draft with no recipient.
     func sendSelection() {
         guard AppController.hasMacOSXSnowLeopard() else {
             _ = HorosAlertPanel.runCritical(title: NSLocalizedString("Unsupported", comment: ""),
@@ -137,6 +145,7 @@ import IsiXPreferences
         // A password an earlier version left in the preferences goes now.
         preferences.remove(ApplicationPreferences.emailZIPPassword)
         guard let sheet = browser.horos_ZIPpasswordWindow else { return }
+        ZIPEncryptionChoice.show(in: sheet)
         let field = Self.passwordField(in: sheet)
         field?.stringValue = ""
 
@@ -182,18 +191,17 @@ import IsiXPreferences
         }
 
         var mailFilePaths: [String] = []
-        let archiver = ProtectedZipArchiver()
         for name in (try? FileManager.default.contentsOfDirectory(atPath: emailDirectory)) ?? [] where BrowserObjC.literallyEqual((name as NSString).pathExtension, "zip") {
             let sourceArchive = (emailDirectory as NSString).appendingPathComponent(name)
             let attachment = (emailDirectory as NSString).appendingPathComponent("Images-\(UUID().uuidString).zip")
             do {
-                try archiver.protectedAttachment(from: sourceArchive, to: attachment, password: password)
+                // The export's own name is that of the patient.
+                try FileManager.default.moveItem(atPath: sourceArchive, toPath: attachment)
             } catch let attachmentError {
                 try? FileManager.default.removeItem(at: folder)
                 DICOMFolderExport.presentError(attachmentError as NSError)
                 return
             }
-            try? FileManager.default.removeItem(atPath: sourceArchive)
             mailFilePaths.append(attachment)
         }
 

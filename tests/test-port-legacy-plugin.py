@@ -23,10 +23,15 @@ Without arguments, on synthetic input only:
   to one copy of the kit: no copy of the kit in either project, the manifest,
   header search, Xcode group and report pointing at the shared one, and both
   built, each with the kit's classes under its own runtime names;
+- the legacy folder left as it was, and the conversion refused, when the
+  output is the folder that contains it, the folder itself or its collection
+  (through tools/build-isix-legacy-plugin.py --keep-project too); a project
+  converted before kept without --replace and when a replacement fails halfway;
 - the kit's replacements themselves (tests/fixtures/port-legacy-plugin/
   PortSupportProbe.m): the legacy return codes of the alerts, a sheet ended by
   -[NSApplication endSheet:returnCode:], the delegate callbacks, the nib's
-  top-level objects, NSCalendarDate's components, formats and arithmetic.
+  top-level objects, NSCalendarDate's components, formats and arithmetic, and
+  text files read in Unicode or as the legacy call did.
 
 With HOROSPLUGINS_DIR (a checkout of horosproject/horosplugins, external input
 not part of this repository), the converter runs over every plugin of the
@@ -162,6 +167,7 @@ REWRITES = [
      'NSArray *n = [fm directoryContentsAtPath:dir];\n'
      'NSDictionary *x = [fm fileAttributesAtPath:p traverseLink:YES], *y = [fm fileAttributesAtPath:p traverseLink:NO];\n'
      'NSString *s = [NSString stringWithContentsOfFile:p];\n'
+     'NSMutableString *m = [[NSMutableString stringWithContentsOfFile: [d stringByAppendingPathComponent: @"a"]] retain];\n'
      '[fm removeFileAtPath:path handler:self];\n'
      'NSDictionary *z = [fm fileAttributesAtPath:p traverseLink:follow];\n',
      '[[NSFileManager defaultManager] removeItemAtPath:path error:NULL];\n'
@@ -170,10 +176,11 @@ REWRITES = [
      '[fm createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:nil error:NULL];\n'
      'NSArray *n = [fm contentsOfDirectoryAtPath:dir error:NULL];\n'
      'NSDictionary *x = [fm attributesOfItemAtPath:[p stringByResolvingSymlinksInPath] error:NULL], *y = [fm attributesOfItemAtPath:p error:NULL];\n'
-     'NSString *s = [NSString stringWithContentsOfFile:p usedEncoding:NULL error:NULL];\n'
+     'NSString *s = IsiXLegacyStringWithContentsOfFile([NSString class], p);\n'
+     'NSMutableString *m = [((NSMutableString *)IsiXLegacyStringWithContentsOfFile([NSMutableString class], [d stringByAppendingPathComponent: @"a"])) retain];\n'
      '[fm removeFileAtPath:path handler:self];\n'
      'NSDictionary *z = [fm fileAttributesAtPath:p traverseLink:follow];\n',
-     ['file-path'] * 8),
+     ['file-path'] * 9),
     ('NSCalendarDate', False,
      'NSCalendarDate *d = [NSCalendarDate dateWithYear:2026 month:10 day:29 hour:0 minute:0 second:0 timeZone:nil];\n'
      'NSString *t = [[NSDate date] descriptionWithCalendarFormat:@"%Y" timeZone:nil locale:nil];\n'
@@ -202,7 +209,7 @@ REWRITES = [
 LEFTOVERS = {
     'application sheets': [('legacy-alert/sheet', 3)],
     'nib loading': [('deprecated-nib-loading', 3)],
-    'file paths': [('deprecated-file-api', 8), ('deprecated-file-api', 9)],
+    'file paths': [('deprecated-file-api', 9), ('deprecated-file-api', 10)],
     'garbage collection, manual reference counting': [('garbage-collection', 5)],
     'garbage collection, ARC': [('garbage-collection', 1)],
 }
@@ -275,7 +282,7 @@ with tempfile.TemporaryDirectory(prefix='port-legacy-plugin-') as temporary:
     expected_info = {
         'NSPrincipalClass': 'LegacySample.IsiXLegacyPluginEntry', 'IsiXLegacyFilterClass': 'SampleFilter',
         'IsiXLegacyPluginType': 'imageFilter', 'IsiXLegacyMenuTitles': ['Sample One', 'Sample Two'],
-        'IsiXPluginAPIVersion': 1, 'IsiXPluginCapabilities': ['viewer.read', 'viewer.write', 'roi'],
+        'IsiXPluginAPIVersion': 1, 'IsiXPluginCapabilities': ['viewer.read', 'viewer.write', 'viewer.unit', 'roi'],
         'CFBundleExecutable': 'LegacySample', 'CFBundleIdentifier': 'com.example.osirixplugin.LegacySample',
         'CFBundleName': 'LegacySample', 'CFBundleShortVersionString': '2.1', 'CFBundleVersion': '2.1',
         'LSMinimumSystemVersion': '15.0', 'CFBundlePackageType': 'BNDL'}
@@ -360,11 +367,11 @@ with tempfile.TemporaryDirectory(prefix='port-legacy-plugin-') as temporary:
                                              '@implementation BareFilter\n- (long) filterImage: (NSString*) t { '
                                              '[[BrowserController currentBrowser] addFilesToDatabase: nil]; return 0; }\n@end\n')
     (bare / 'Sources' / 'Skip.m').write_text('#error left out\n')
-    bare_report = converter.convert(bare, work / 'bare', name='BarePlugin', arc=True, exclude=['Skip.m'])
+    bare_report = converter.convert(bare, work / 'bare-project', name='BarePlugin', arc=True, exclude=['Skip.m'])
     bare_manifest = json.loads((Path(bare_report['project']) / 'Config' / 'port.json').read_text())
     check([(s['path'], s['arc']) for s in bare_manifest['sources'] if s['path'].startswith('Sources/')]
           == [('Sources/Sources/Bare.m', True)] and bare_report['module'] == 'BarePlugin', f'bare {bare_manifest}')
-    check(bare_report['capabilities'] == ['viewer.read', 'viewer.write', 'roi', 'database.read', 'database.import'],
+    check(bare_report['capabilities'] == ['viewer.read', 'viewer.write', 'viewer.unit', 'roi', 'database.read', 'database.import'],
           f'capabilities from the database use: {bare_report["capabilities"]}')
     # A viewer's image exported as DICOM writes into its study.
     exporting = work / 'Exporting'
@@ -373,10 +380,100 @@ with tempfile.TemporaryDirectory(prefix='port-legacy-plugin-') as temporary:
     (exporting / 'Sources' / 'Export.m').write_text('#import "PluginFilter.h"\n@interface ExportFilter : PluginFilter\n@end\n'
                                                     '@implementation ExportFilter\n- (long) filterImage: (NSString*) t { '
                                                     '[viewerController exportDICOMFileInt: 0 withName: t allViewers: NO]; '
+                                                    '[[[DICOMExport alloc] init] setModalityAsSource: YES]; '
                                                     'return 0; }\n@end\n')
     export_report = converter.convert(exporting, None, name='ExportPlugin', arc=True)
-    check(export_report['capabilities'] == ['viewer.read', 'viewer.write', 'roi', 'database.read', 'database.import'],
+    check(export_report['capabilities'] == ['viewer.read', 'viewer.write', 'viewer.unit', 'roi', 'database.read', 'database.import',
+                                            'database.modality'],
           f'capabilities from a viewer export: {export_report["capabilities"]}')
+
+    # The legacy folder is only read: an output on it, in it or around it is refused.
+    def tree(folder):
+        return {str(p.relative_to(folder)): p.read_bytes() if p.is_file() else None for p in folder.rglob('*')}
+
+    def refused(call, *arguments, **options):
+        try:
+            call(*arguments, **options)
+        except (converter.DestinationError, builder.converter.DestinationError) as error:
+            return str(error)
+        return None
+
+    plugins = work / 'Plugins'
+    for folder, executable in (('MyFilter', 'MyFilter'), ('Nested/Nested', 'Nested')):
+        (plugins / folder).mkdir(parents=True)
+        (plugins / folder / 'Info.plist').write_bytes(plistlib.dumps(
+            {'CFBundleExecutable': executable, 'NSPrincipalClass': 'OwnFilter', 'pluginType': 'imageFilter',
+             'MenuTitles': ['Own']}))
+        (plugins / folder / f'{executable}.m').write_text(
+            '#import "PluginFilter.h"\n@interface OwnFilter : PluginFilter\n@end\n@implementation OwnFilter\n'
+            '- (long) filterImage: (NSString*) t { NSRunAlertPanel(t, t, nil, nil, nil); return 0; }\n@end\n')
+        (plugins / folder / 'NOTES.txt').write_text('only copy\n')
+    (plugins / 'Nested' / 'Nested.xcodeproj').mkdir()  # a folder the collection counts as a plugin
+    before = tree(plugins)
+    for tag, *options in (
+            ('the folder that contains the source', '--source', 'MyFilter', '--output', '.'),
+            ('the same, to be replaced', '--source', 'MyFilter', '--output', '.', '--replace'),
+            ('the source itself', '--source', 'MyFilter', '--output', 'MyFilter'),
+            ('a nested source', '--source', 'Nested', '--output', 'Nested'),
+            ('the source inside the project', '--source', 'Nested/Nested', '--output', '.', '--replace'),
+            ('the collection', '--collection', '.', '--output', '.'),
+            ('a folder of the collection', '--collection', '.', '--output', 'Converted')):
+        run = subprocess.run([sys.executable, str(ROOT / 'tools' / 'port-legacy-plugin.py'), *options], cwd=plugins,
+                             capture_output=True, text=True, timeout=60)
+        check(run.returncode == 1 and 'that folder is only read' in run.stderr and 'Traceback' not in run.stderr,
+              f'output on {tag}: {run.returncode} {run.stderr[-500:]}')
+        check(tree(plugins) == before, f'output on {tag}: the legacy files changed')
+    if (plugins / 'MYFILTER').exists():
+        check(refused(converter.convert, plugins / 'myfilter', plugins), 'the source by a name in another case')
+    # The build tool's own folder for the project, also when it converts a copy adapted to ITK.
+    itk = work / 'itk'
+    (itk / 'include').mkdir(parents=True)
+    (itk / 'include' / 'itkConfigure.h').write_text('')
+    for libraries in ((), (itk,)):
+        message = refused(builder.build, work / 'no-sdk', plugins / 'MyFilter', work / 'no-bundles', keep_project=plugins,
+                          libraries=libraries, replace=True)
+        check(message and 'that folder is only read' in message, f'--keep-project on the source, {libraries}: {message}')
+        check(tree(plugins) == before, f'--keep-project on the source, {libraries}: the legacy files changed')
+
+    # A project already there: kept, unless --replace, and then until the new one is complete.
+    kept = work / 'kept'
+    own = Path(converter.convert(plugins / 'MyFilter', kept)['project'])
+    source_file = own / 'Sources' / 'MyFilter.m'
+    source_file.write_text(source_file.read_text() + '// fixed by hand\n')
+    by_hand = tree(kept)
+    for message in (refused(converter.convert, plugins / 'MyFilter', kept),
+                    refused(builder.build, work / 'no-sdk', plugins / 'MyFilter', work / 'no-bundles', keep_project=kept)):
+        check(message and 'already exists' in message and '--replace' in message, f'a project already there: {message}')
+        check(tree(kept) == by_hand, 'a project already there was changed')
+
+    def fail(*_):
+        raise OSError('disk full')
+
+    def move(source, destination, rename=os.rename):
+        return fail() if Path(source).name == 'MyFilter' and Path(source).parent != kept else rename(source, destination)
+
+    for tag, holder, function, replacement in (('while writing', converter, 'pbxproj', fail),
+                                               ('while moving into place', os, 'rename', move)):
+        real = getattr(holder, function)
+        setattr(holder, function, replacement)
+        try:
+            converter.convert(plugins / 'MyFilter', kept, replace=True)
+            failures.append(f'a failure {tag} was not raised')
+        except OSError as error:
+            check(str(error) == 'disk full', f'a failure {tag}: {error}')
+        finally:
+            setattr(holder, function, real)
+        check(tree(kept) == by_hand, f'a failure {tag} did not leave the former project as it was: {sorted(tree(kept))[:5]}')
+    converter.convert(plugins / 'MyFilter', kept, replace=True)
+    check('fixed by hand' not in source_file.read_text() and sorted(tree(kept)) == sorted(by_hand),
+          f'--replace: {sorted(set(tree(kept)) ^ set(by_hand))}')
+    other = work / 'other'
+    (other / 'MyFilter').mkdir(parents=True)
+    (other / 'MyFilter' / 'thesis.txt').write_text('not a project\n')
+    message = refused(converter.convert, plugins / 'MyFilter', other, replace=True)
+    check(message and 'not a converted project' in message and (other / 'MyFilter' / 'thesis.txt').is_file(),
+          f'--replace on another folder: {message}')
+    check(tree(plugins) == before, 'the legacy files changed')
 
     # Built without Xcode: no warning in the kit or the plugin, where the original had deprecations.
     host = work / 'host'
@@ -505,6 +602,8 @@ with tempfile.TemporaryDirectory(prefix='port-legacy-plugin-') as temporary:
               f'format {calendar["text"]}')
         check(calendar['description'] == '2026-10-29 13:05:09 +0000' and calendar['readEqual'] is True
               and calendar['unreadable'] == 1, f'description and reading {calendar}')
+        check(calendar['dates'] == ['1965-03-02 00:00:00', '2026-12-23 10:11:12', '2026-12-23 10:11:12', '1965-03-02 00:00:00']
+              + ['2026-12-23 00:00:00'] * 3 + ['1965-03-02 00:00:00', 'nil'], f'dates read {calendar["dates"]}')
         check(calendar['later'] == '2026-12-02' and calendar['difference'] == [1, 3], f'arithmetic {calendar}')
         check(calendar['ofDate'] == '1970/01/01 00' and calendar['withDate'] == '29.10.2026', f'NSDate forms {calendar}')
         check(calendar['class'] == 'IsiXLegacyPortProbe_CalendarDate', f'runtime name {calendar["class"]}')
@@ -518,6 +617,13 @@ with tempfile.TemporaryDirectory(prefix='port-legacy-plugin-') as temporary:
               f'alert sheet without a window {result["alertSheetWithoutWindow"]}')
         check(result['appSheet'] == {'attached': True, 'calls': [['NSPanel', 7, 42]]}, f'sheet {result["appSheet"]}')
         check(result['alertSheet'] == {'attached': True, 'calls': [['NSAlert', 1001, 5]]}, f'alert sheet {result["alertSheet"]}')
+        # The text of the legacy call; only UTF-8, which it read in the C encoding, is read better.
+        files = result['textFiles']
+        check(files['latin'] == [files['latinLegacy'], True] and files['latinLegacy'].startswith('a')
+              and files['latinLegacy'].endswith(';1'), f'a text file that is not Unicode {files}')
+        check(files['ascii'] == ['a;1', True] and files['utf8'] == ['a\u00e9;1', True] and files['utf16'] == ['a\u00e9;1', True],
+              f'ASCII and Unicode text files {files}')
+        check(files['missing'] == [None, None] and files['noPath'] == [None, None], f'a missing text file {files}')
         check(result['nib'] == {'loaded': True, 'window': 'Port probe', 'missing': False}, f'nib {result["nib"]}')
         check(result['panel'] == {'requiredType': ['public.plain-text'], 'anyType': [], 'filenames': ['/tmp/a', '/tmp/b'],
                                   'notAPanel': 1}, f'panels {result["panel"]}')

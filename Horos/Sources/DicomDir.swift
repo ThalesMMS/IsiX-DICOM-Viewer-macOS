@@ -53,11 +53,18 @@ import IsiXDICOMFile
 
     @objc(createDicomDirAtDir:error:)
     class func createDicomDirReportingError(atDir path: String!) throws {
+        _ = try index(folder: path)
+    }
+
+    @objc(indexFolder:error:)
+    class func index(folder path: String!) throws -> [String: String] {
         let folder = path ?? ""
         // What the former @try handled: an Objective-C exception the adapter
         // raised on the way is logged and the export fails with its reason.
         do {
-            try writeDicomDir(in: folder)
+            let refused = try writeDicomDir(in: folder)
+            for (file, reason) in refused { NSLog("DICOMDIR: %@ is not listed: %@", file, reason) }
+            return refused
         } catch let raised as RaisedObjCException {
             _N2LogExceptionImpl(raised.exception, false, "+[DicomDir createDicomDirAtDir:error:]")
             throw dicomDirExportError(reason: raised.exception.reason ?? "", folder: folder)
@@ -65,8 +72,9 @@ import IsiXDICOMFile
     }
 }
 
-/// Lists the folder, writes the DICOMDIR into a staging archive and commits it.
-private func writeDicomDir(in folder: String) throws {
+/// Lists the folder, writes the DICOMDIR into a staging archive and commits it;
+/// the files it does not list, with the reasons.
+private func writeDicomDir(in folder: String) throws -> [String: String] {
     var relativePaths: [String] = []
     do {
         try HorosObjCException.throwing(RaisedObjCException.init) { relativePaths = try IsiXDCMTKDicomDir.relativePathsOfFiles(inFolder: folder) }
@@ -80,8 +88,9 @@ private func writeDicomDir(in folder: String) throws {
     // the export: an Objective-C exception is caught before it can unwind
     // past this frame, which holds it.
     let replacement = try ExportArchive(destinationPath: dicomDirPath)
+    let refused: [String: String]
     do {
-        try HorosObjCException.throwing(RaisedObjCException.init) {
+        refused = try HorosObjCException.throwing(RaisedObjCException.init) {
             try IsiXDCMTKDicomDir.writeDicomDir(atPath: replacement.archivePath, folder: folder,
                                                 relativePaths: relativePaths.filter(DicomDirExportRules.indexes))
         }
@@ -91,6 +100,7 @@ private func writeDicomDir(in folder: String) throws {
         throw dicomDirFailure(error as NSError, folder: folder)
     }
     try replacement.commit()
+    return refused
 }
 
 /// An Objective-C exception raised in `body`, which Swift cannot unwind

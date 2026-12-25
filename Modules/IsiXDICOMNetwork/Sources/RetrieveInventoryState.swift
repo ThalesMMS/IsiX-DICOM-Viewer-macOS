@@ -23,7 +23,12 @@ struct RetrieveInventoryState: Sendable {
     var lastImportRevision: UInt?
     /// The retrieves that receive into this inventory now.
     var receivers = 0
+    /// The node they receive from; nil until one begins.
+    var endpoint: String?
     var attemptReceived: Set<String> = []
+    /// Grows with every sign that what was asked for is arriving: a store in
+    /// progress, and each one completed, repeated and refused ones included.
+    var receptionActivity = 0
     var attemptRefused: Set<String> = []
     var baselineImported: Set<String>?
     /// Instances the peer had already declared it cannot send when this attempt began:
@@ -52,6 +57,18 @@ struct RetrieveInventoryState: Sendable {
 
     init(record: RetrieveInventoryRecord) {
         self.record = record
+        setRefusalsApart()
+    }
+
+    /// Takes out of what the peer cannot send the instances that were refused
+    /// here, as a full disk refuses them, and never arrived: a manifest of an
+    /// earlier version has them there, and the study passed for complete.
+    private mutating func setRefusalsApart() {
+        guard record.refusalsSetApart != true else { return }
+        record.refusalsSetApart = true
+        let refused = (record.peerFailed ?? []).filter { record.rejected[$0] != nil && record.received[$0] == nil }
+        record.peerFailed?.subtract(refused)
+        recordDeferred(refused)
     }
 
     var receiving: Bool { receivers > 0 }
@@ -90,6 +107,9 @@ struct RetrieveInventoryState: Sendable {
         return record
     }
 
+    /// How many answers of earlier attempts the manifest keeps.
+    static let keptResponses = 50
+
     /// A new listing for this inventory: what earlier attempts received,
     /// were refused or learned of the peer is kept; a retrieve that is not
     /// already receiving into it starts a new attempt.
@@ -101,12 +121,18 @@ struct RetrieveInventoryState: Sendable {
         next.httpRejected = record.httpRejected
         next.tlsUntrusted = record.tlsUntrusted
         next.peerResponses = record.peerResponses
+        next.earlierResponses = record.earlierResponses
         next.peerFailed = record.peerFailed
         next.peerDeferred = record.peerDeferred
+        next.refusalsSetApart = record.refusalsSetApart
         next.derived = record.derived
         next.unreferenced = record.unreferenced
+        next.superseded = record.superseded
         record = next
         if !receiving {
+            // The history of a study retrieved on every cycle does not grow for ever.
+            record.peerResponses = record.peerResponses.map { Array($0.suffix(Self.keptResponses)) }
+            record.earlierResponses = record.peerResponses?.count ?? 0
             attemptReceived = []
             attemptRefused = []
             baselineImported = nil
@@ -166,9 +192,19 @@ struct RetrieveInventoryState: Sendable {
     /// still has to ask for.
     var unreceivedSeries: [String: [String]] {
         guard record.inventoryConfirmed else { return [:] }
-        let left = Set(record.expected.keys).subtracting(listed(record.imported))
+        let left = Set(record.expected.keys).subtracting(here)
             .subtracting(listed(attemptReceived)).subtracting(expectedAbsent).subtracting(excludedUIDs)
         return Dictionary(grouping: left.sorted(), by: { record.expected[$0] ?? "" })
+    }
+
+    /// What the IMAGE level asks for: the listed instances but `uids`, by
+    /// series, in the order of their UIDs. Nil without a confirmed listing.
+    func imageLevelRequests(leavingOut uids: Set<String>) -> [(series: String, instances: [String])]? {
+        guard record.inventoryConfirmed else { return nil }
+        let asked = Dictionary(grouping: Set(record.expected.keys).subtracting(uids), by: { record.expected[$0] ?? "" })
+        return asked.sorted { $0.key < $1.key }.map { series, instances in
+            (series, instances.sorted { $0.compare($1, options: .numeric) == .orderedAscending })
+        }
     }
 
     /// Listed instances of the series left out.
@@ -179,7 +215,7 @@ struct RetrieveInventoryState: Sendable {
 
     var scopeExpectedCount: Int { record.expected.count - excludedUIDs.count }
     var scopeImportedCount: Int {
-        Set(record.expected.keys).subtracting(excludedUIDs).intersection(listed(record.imported)).count
+        Set(record.expected.keys).subtracting(excludedUIDs).intersection(here).count
     }
 
     // MARK: What arrives
@@ -207,6 +243,13 @@ struct RetrieveInventoryState: Sendable {
     func concerns(uid: String, status: Int, study: String, series: String) -> Bool {
         ((study.isEmpty || status != 0) && record.expected[uid] != nil)
             || (study == record.study && (record.series.isEmpty || record.series == series))
+    }
+
+    /// Whether a store still in progress, whose data set has not been read,
+    /// may be one this inventory waits for: an instance it lists, or any when
+    /// the peer confirmed no listing.
+    func awaits(uid: String) -> Bool {
+        !record.inventoryConfirmed || record.expected[uid] != nil
     }
 
     mutating func record(uid: String, status: Int, sources: [String]) {
@@ -261,6 +304,35 @@ struct RetrieveInventoryState: Sendable {
         })
     }
 
+    /// The report or ROIs `uid` arrived, or were here, and the import kept
+    /// `version` in their place. `uid` may be one made here, which the node does
+    /// not have: it is noted when it took the place of one that is.
+    mutating func recordSuperseded(_ uid: String, by version: String) {
+        guard !uid.isEmpty, !version.isEmpty, uid != version,
+              record.expected[uid] != nil || attemptReceived.contains(uid) || receiving && !record.inventoryConfirmed
+                || record.superseded?.values.contains(uid) == true else { return }
+        if record.superseded == nil { record.superseded = [:] }
+        record.superseded?[uid] = version
+    }
+
+    /// The instances whose place a version that is in the index took, itself or
+    /// through others: nothing of them is missing here. Once that version leaves
+    /// the index they are missing again.
+    var supersededHere: Set<String> {
+        guard let superseded = record.superseded, !superseded.isEmpty else { return [] }
+        return Set(superseded.keys.filter { uid in
+            var version = uid, seen: Set<String> = []
+            while seen.insert(version).inserted, let next = superseded[version] {
+                if record.imported.contains(next) { return true }
+                version = next
+            }
+            return false
+        })
+    }
+
+    /// What the listing names that is here: in the index, or in a later version.
+    var here: Set<String> { listed(record.imported).union(supersededHere) }
+
     func sourceUIDs(ofDerived uids: [String]) -> [String] {
         guard let derived = record.derived, !derived.isEmpty else { return [] }
         return Array(Set(uids.flatMap { derived[$0] ?? [] })).sorted()
@@ -289,7 +361,14 @@ struct RetrieveInventoryState: Sendable {
 
     /// See `RetrieveInventory.recordPeerFailedUID`.
     mutating func recordPeerFailedUID(_ uid: String, requestStatus: UInt? = nil) {
-        if let requestStatus, Self.deferringStatuses.contains(requestStatus) {
+        // One this computer refused is a failed sub-operation of the peer too,
+        // under any status: the peer sent it, and can send it again.
+        let refusedHere = attemptRefused.contains(uid) && !attemptReceived.contains(uid)
+        if let requestStatus, refusedHere || Self.deferringStatuses.contains(requestStatus) {
+            if refusedHere {
+                record.peerFailed?.remove(uid)
+                knownUnsendable.remove(uid)
+            }
             recordDeferred([uid])
             return
         }
@@ -384,9 +463,15 @@ struct RetrieveInventoryState: Sendable {
     /// index does not hold; when the listing named none and leaves the
     /// peer's counters to judge, everything this attempt received that it
     /// does not hold.
-    var receivedAwaitingImportCount: Int {
-        if listingNamedNothing { return attemptReceived.subtracting(record.imported).count }
-        return listed(attemptReceived).intersection(record.expected.keys).subtracting(listed(record.imported)).count
+    var receivedAwaitingImportCount: Int { receivedAwaitingImport.count }
+
+    private var receivedAwaitingImport: Set<String> {
+        if listingNamedNothing { return attemptReceived.subtracting(record.imported).subtracting(supersededHere) }
+        return listed(attemptReceived).intersection(record.expected.keys).subtracting(here)
+    }
+
+    func awaitsImport(ofAnyOf uids: Set<String>) -> Bool {
+        !receivedAwaitingImport.isDisjoint(with: listingNamedNothing ? uids : listed(uids))
     }
 
     // MARK: How the retrieve is judged
@@ -394,6 +479,7 @@ struct RetrieveInventoryState: Sendable {
     var inventoryConfirmed: Bool { record.inventoryConfirmed }
     var expectedCount: Int { record.expected.count }
     var localUniqueCount: Int { record.imported.count }
+    var localCountWithVersions: Int { record.imported.union(supersededHere.intersection(record.expected.keys)).count }
 
     // MARK: Judged by the peer's counters
 
@@ -415,7 +501,7 @@ struct RetrieveInventoryState: Sendable {
         guard listingNamedNothing, !attemptOperations.isEmpty, attemptOperations.allSatisfy(\.endedClean) else { return nil }
         let completed = attemptOperations.reduce(0) { $0 + Int($1.completed) }
         guard completed > 0, attemptRefused.isEmpty, attemptStores >= completed,
-              attemptReceived.isSubset(of: record.imported) else { return nil }
+              attemptReceived.isSubset(of: record.imported.union(supersededHere)) else { return nil }
         return RetrieveCountersVerdict(operations: attemptOperations.count, completed: completed, received: attemptStores,
                                        indexed: record.imported.count, reported: reportedCount)
     }
@@ -472,7 +558,7 @@ struct RetrieveInventoryState: Sendable {
         if left.isEmpty { return .nothing }
         // The inventory of one series: the node's own request is that series.
         if !record.series.isEmpty { return .whole }
-        let here = listed(record.imported).union(listed(attemptReceived)).intersection(record.expected.keys)
+        let here = here.union(listed(attemptReceived)).intersection(record.expected.keys)
         if here.isEmpty { return .whole }
         return .series(left.keys.sorted())
     }
@@ -482,8 +568,8 @@ struct RetrieveInventoryState: Sendable {
             Set(missingUIDs).subtracting(listed(attemptReceived)).subtracting(expectedAbsent).isEmpty
     }
 
-    var importedCount: Int { Set(record.expected.keys).intersection(listed(record.imported)).count }
-    var missingUIDs: [String] { Set(record.expected.keys).subtracting(listed(record.imported)).sorted() }
+    var importedCount: Int { Set(record.expected.keys).intersection(here).count }
+    var missingUIDs: [String] { Set(record.expected.keys).subtracting(here).sorted() }
 
     var duplicateUIDs: [String] {
         let counts = (record.derived ?? [:]).isEmpty ? record.received
@@ -516,6 +602,21 @@ struct RetrieveInventoryState: Sendable {
         inventoryConfirmed && expectedCount > 0 && Set(missingUIDs).subtracting(expectedAbsent).isEmpty
     }
 
+    /// `isSatisfied`, with the missing instances of `series` left aside too.
+    func isSatisfied(leavingOut series: Set<String>) -> Bool {
+        inventoryConfirmed && expectedCount > 0
+            && Set(missingUIDs).subtracting(expectedAbsent).allSatisfy { series.contains(record.expected[$0] ?? "") }
+    }
+
+    /// What the retrieve left out, leaving aside what `isSatisfied` does and
+    /// the series the node's rules leave out; nil without a confirmed listing.
+    var shortfall: RetrieveShortfall? {
+        guard inventoryConfirmed, expectedCount > 0 else { return nil }
+        let aside = excludedUIDs.union(unsendableUIDs)
+        return RetrieveShortfall(study: record.study, series: record.series, expected: expectedCount - aside.count,
+                                 missing: Dictionary(grouping: Set(missingUIDs).subtracting(aside), by: { record.expected[$0] ?? "" }))
+    }
+
     var expectedAbsenceCount: Int { unlistedCount + unsendableUIDs.count }
     var queriedAt: Date { record.queried ?? record.updated }
     var isComplete: Bool { inventoryConfirmed && expectedCount > 0 && missingUIDs.isEmpty }
@@ -539,7 +640,9 @@ struct RetrieveInventoryState: Sendable {
     /// brought none of the instances it lists, when that answer says where
     /// to look. The counters cannot tell it: whether the server does not know
     /// this computer, or sent to another listener it knows by this computer's
-    /// AE title, nothing arrives and nothing is named as failed.
+    /// AE title, nothing arrives and nothing is named as failed. The answer
+    /// is one of the current attempt: what an earlier C-MOVE was answered says
+    /// nothing of why a WADO retrieve, or a C-MOVE no association carried, failed.
     enum NothingArrivedAnswer: Equatable {
         /// 0xA801: the server has no node with the move destination's AE title.
         case unknownDestination
@@ -556,7 +659,7 @@ struct RetrieveInventoryState: Sendable {
         guard inventoryConfirmed, expectedCount > 0, importedCount == 0,
               !Set(missingUIDs).subtracting(excludedUIDs).subtracting(expectedAbsent).isEmpty,
               Set(record.received.keys).isDisjoint(with: record.expected.keys),
-              let last = record.peerResponses?.last, last["operation"] == "C-MOVE",
+              let last = record.peerResponses?.dropFirst(record.earlierResponses ?? 0).last, last["operation"] == "C-MOVE",
               let status = last["status"].flatMap({ UInt($0) }) else { return nil }
         if status == 0xA801 { return .unknownDestination }
         let completed = last["completed"].flatMap { UInt($0) } ?? 0

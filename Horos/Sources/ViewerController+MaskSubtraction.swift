@@ -49,7 +49,7 @@ import IsiXImaging
 public extension ViewerController {
 
     /// The subtraction of this viewer, with the preferences of its graph.
-    private var maskSubtraction: MaskSubtractionSession {
+    internal var maskSubtraction: MaskSubtractionSession {
         MaskSubtractionSession(viewer: self, preferences: sessionGraph.preferences)
     }
 

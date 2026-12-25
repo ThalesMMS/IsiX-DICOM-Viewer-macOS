@@ -27,6 +27,11 @@ public struct QueryWindowSource: Equatable, Sendable {
         self.activated = activated
         self.server = server
     }
+
+    /// The node, as a preset remembers it.
+    public var reference: QueryNodeReference {
+        QueryNodeReference(address: addressAndPort, aeTitle: aeTitle, server: server)
+    }
 }
 
 /// What work off the main thread reads of the Query window, copied on the main
@@ -53,9 +58,9 @@ public struct QueryWindowState: Equatable, Sendable {
     public var sortKeys: [SortKey] = []
     /// Whether the window is on screen.
     public var visible = false
-    /// The destination of a retrieve: 0 for this computer, then after a
-    /// separator the nodes of Locations, as the "retrieve to" menu lists them.
-    public var sendToIndex = 0
+    /// The node the "retrieve to" menu shows, nil for this computer: the node
+    /// itself, as its place in the menu moves with the nodes of Locations.
+    public var sendToNode: DICOMNode?
     /// The row selected in the sources, -1 for none.
     public var selectedSourceRow = -1
     /// The two date pickers, which every query of the window reads.
@@ -66,22 +71,16 @@ public struct QueryWindowState: Equatable, Sendable {
 
     public init() {}
 
-    /// The entry of each node a preset names, in its order: the last source
-    /// with that "address:port" and, when the preset gives one, that AE title.
-    /// A node no source lists is left out.
-    public func servers(forNodes nodes: [String], aeTitles: [String]) -> [DICOMNode] {
-        var servers: [DICOMNode] = []
-        for (index, node) in nodes.enumerated() {
-            let aeTitle: String? = index < aeTitles.count ? aeTitles[index] : nil
-            var found: DICOMNode??
-            for source in sources where source.addressAndPort == node && (aeTitle == nil || source.aeTitle == aeTitle) {
-                found = .some(source.server)
-            }
-            if case .some(.some(let server)) = found {
-                servers.append(server)
-            }
-        }
-        return servers
+    /// The row of each node a preset names, in its order, nil for a node no
+    /// source lists (`QueryNodeReference.rows(of:among:)`).
+    public func rows(for nodes: [QueryNodeReference]) -> [Int?] {
+        QueryNodeReference.rows(of: nodes, among: sources.map(\.reference))
+    }
+
+    /// The entry of each node a preset names, in its order. A node no source
+    /// lists is left out.
+    public func servers(for nodes: [QueryNodeReference]) -> [DICOMNode] {
+        rows(for: nodes).compactMap { $0.flatMap { sources[$0].server } }
     }
 
     /// The sources a query of one patient asks, by their row: the checked
@@ -92,14 +91,15 @@ public struct QueryWindowState: Equatable, Sendable {
             .map(\.element)
     }
 
-    /// The nodes the window lists, as "address:port" and AE title, that a
-    /// preset saves: the checked ones, or the selected row when none is checked.
-    public func checkedNodes() -> (nodes: [String], aeTitles: [String]) {
-        var chosen = sources.filter(\.activated)
-        if chosen.isEmpty && selectedSourceRow >= 0 && selectedSourceRow < sources.count {
-            chosen = [sources[selectedSourceRow]]
-        }
-        return (chosen.map { $0.addressAndPort ?? "" }, chosen.map { $0.aeTitle ?? "" })
+    /// The nodes a preset saves: the checked ones, or the selected row when
+    /// none is checked.
+    ///
+    /// Not so for an instance of the automatic query, which saves itself before
+    /// every run (`selectedCounts` false): the table always has a row
+    /// selected, and the instance would go over to a node nobody chose when
+    /// its own leaves the list.
+    public func chosenNodes(selectedCounts: Bool) -> [QueryNodeReference] {
+        (selectedCounts ? sourcesForPatientQuery() : sources.filter(\.activated)).map(\.reference)
     }
 }
 
@@ -110,6 +110,10 @@ public struct QueryWindowRun: Equatable, Sendable {
     public var filters: QueryWindowFilters
     public var customFieldKeyword: String?
     public var sources: QueryWindowState
+    /// The sources to ask when the query is the window's own: those checked in
+    /// it, which need not be found again by what the filters say of them. Nil
+    /// for a query of a preset or of an instance.
+    public var checkedSources: [QueryWindowSource]?
 
     public init(filters: QueryWindowFilters, customFieldKeyword: String?, sources: QueryWindowState) {
         self.filters = filters
@@ -117,8 +121,13 @@ public struct QueryWindowRun: Equatable, Sendable {
         self.sources = sources
     }
 
-    /// The entries of the nodes to ask, in the order the filters name them.
-    public var servers: [DICOMNode] {
-        sources.servers(forNodes: filters.nodes ?? [], aeTitles: filters.nodeAETitles ?? [])
+    /// The sources to ask, each with an entry, in the order the filters name them.
+    public var asked: [QueryWindowSource] {
+        let listed = sources.sources
+        return (checkedSources ?? sources.rows(for: filters.nodeReferences).compactMap { row in row.map { listed[$0] } })
+            .filter { $0.server != nil }
     }
+
+    /// The entries of the nodes to ask, in the same order.
+    public var servers: [DICOMNode] { asked.compactMap(\.server) }
 }

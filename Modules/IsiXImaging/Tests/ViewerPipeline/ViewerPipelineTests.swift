@@ -51,6 +51,86 @@ import IsiXPreferences
         #expect(mixed.axis == nil && mixed.interval == 0)
     }
 
+    @Test func patientSpaceOrigins() {
+        // Doubling all three spacings moves the first sample by half
+        // an original voxel in each image direction.
+        let c = Float(cos(20.0 * .pi / 180)), s = Float(sin(20.0 * .pi / 180))
+        let diagonal = Float(0.5).squareRoot()
+        let cases: [(String, [Float], [Double], [Float])] = [
+            ("descending", [1,0,0, 0,1,0, 0,0,1], [0,0,-2.5], [0.25,0.4,-1.25]),
+            ("sagittal", [0,1,0, 0,0,-1, -1,0,0], [-2.5,0,0], [-1.25,0.25,-0.4]),
+            ("coronal", [1,0,0, 0,0,1, 0,-1,0], [0,2.5,0], [0.25,1.25,0.4]),
+            ("oblique", [1,0,0, 0,c,s, 0,-s,c], [0,-2.5*Double(s),2.5*Double(c)],
+             [0.25,0.4*c-1.25*s,0.4*s+1.25*c]),
+            ("equal components", [1,0,0, 0,diagonal,diagonal, 0,-diagonal,diagonal],
+             [0,2.5*Double(diagonal),-2.5*Double(diagonal)], [0.25,1.65*diagonal,-0.85*diagonal]),
+            // The slices drift along the rows, and half a step of it is in the first new slice too.
+            ("tilted", [1,0,0, 0,1,0, 0,0,1], [0.25,0,2.5], [0.375,0.4,1.25])
+        ]
+        for (name, directions, delta, shift) in cases {
+            let a = SliceGeometry(origin: [10, 20, 30], orientation: directions, pixelSpacingX: 0.5,
+                                  pixelSpacingY: 0.8, sliceThickness: 2.5, pixelRatio: 1.6)
+            var b = a
+            b.origin = zip(a.origin, delta).map(+)
+            let stack = ResampledStackOrigin(first: a, second: b, zFactor: 2)
+            for index in [0, 24] {
+                let actual = stack.origin(ofSlice: index, pixelSpacingX: 1, pixelSpacingY: 1.6, sliceThickness: 5)
+                for i in 0..<3 {
+                    let expected = Float(a.origin[i] + Double(2*index) * delta[i]) + shift[i]
+                    #expect(abs(actual[i] - expected) < 0.0001, "\(name) slice \(index), component \(i)")
+                }
+            }
+        }
+
+        // Overlapping slices, and slices with a gap: the first new one is half a
+        // new step past the face of the first voxel, which the step makes, not
+        // the thickness. A series of one slice has only its thickness.
+        let axial: [Float] = [1, 0, 0, 0, 1, 0, 0, 0, 1]
+        for thickness in [5, 2, 2.5] {
+            let a = SliceGeometry(origin: [10, 20, 30], orientation: axial, pixelSpacingX: 1, pixelSpacingY: 1, sliceThickness: thickness, pixelRatio: 1)
+            var b = a
+            b.origin[2] = 32.5
+            for factor in [Float(1 / 1.5), 2] {
+                let stack = ResampledStackOrigin(first: a, second: b, zFactor: factor)
+                let first = stack.origin(ofSlice: 0, pixelSpacingX: 1, pixelSpacingY: 1, sliceThickness: thickness * Double(factor))
+                #expect(abs(first[2] - (30 + 1.25 * (factor - 1))) < 0.0001, "\(thickness) mm thick, factor \(factor)")
+                #expect(first[0] == 10 && first[1] == 20 && stack.interval == 2.5 * factor)
+            }
+            let alone = ResampledStackOrigin(first: a, second: nil, zFactor: 2)
+            #expect(alone.origin(ofSlice: 0, pixelSpacingX: 1, pixelSpacingY: 1, sliceThickness: 2 * thickness)[2] == Float(30 + thickness / 2))
+        }
+    }
+
+    /// Every voxel holds its own position: a new slice says it is where its
+    /// values come from, whatever the thickness, and when the factor does not
+    /// divide the slices exactly too.
+    @Test(arguments: [(2.5, 2.5, 120, Float(1 / 1.5)), (5, 2.5, 120, Float(1 / 1.5)), (3, 1.5, 121, Float(1 / 1.5)),
+                      (5, 2.5, 120, 2), (4, 5, 100, Float(1 / 1.5)), (1.5, 1.5, 121, 2)] as [(Double, Double, Int, Float)])
+    func positionsAreThoseOfTheContent(thickness: Double, interval: Double, count: Int, factor: Float) throws {
+        let first = SliceGeometry(origin: [0, 0, -40], orientation: [1, 0, 0, 0, 1, 0, 0, 0, 1], pixelSpacingX: 1, pixelSpacingY: 1,
+                                  sliceThickness: thickness, pixelRatio: 1)
+        var second = first
+        second.origin[2] += interval
+        let plan = try #require(VolumeResamplingPlan(width: 4, height: 4, count: count, sliceInterval: Float(interval), xFactor: 1, yFactor: 1, zFactor: factor))
+        var source = (0..<16 * count).map { Float(-40 + interval * Double($0 / 16)) }
+        let buffer = try #require(plan.allocateBuffer())
+        defer { free(buffer) }
+        source.withUnsafeMutableBufferPointer { values in
+            VolumeResampler.scaleSlices(plan, slices: (0..<count).map { values.baseAddress! + 16 * $0 }, isRGB: Array(repeating: false, count: count), into: buffer)
+        }
+        VolumeResampler.scaleAlongZ(plan, buffer: buffer, isRGB: false)
+        let stack = ResampledStackOrigin(first: first, second: second, zFactor: plan.sliceStep)
+        let geometry = first.resampled(by: plan)
+        #expect(geometry.sliceThickness == thickness * Double(factor))
+        // The interval the CPR gives the slices of its high resolution.
+        #expect(abs(Double(stack.interval) - interval * Double(count) / Double(plan.count)) < 1e-6)
+        // Past the ends the scaling repeats the last slice.
+        for z in 6..<plan.count - 6 {
+            let origin = stack.origin(ofSlice: z, pixelSpacingX: 1, pixelSpacingY: 1, sliceThickness: geometry.sliceThickness)
+            #expect(abs(Double(origin[2] - buffer[16 * z])) < 0.05 * interval, "slice \(z)")
+        }
+    }
+
     @Test func passes() throws {
         let plan = try #require(VolumeResamplingPlan(width: 4, height: 4, count: 4, sliceInterval: 1, xFactor: 1, yFactor: 1, zFactor: 2))
         let source = UnsafeMutablePointer<Float>.allocate(capacity: 64)
@@ -196,10 +276,12 @@ import IsiXPreferences
     @Test func repeatedPositionsLeaveTheFormerRule() {
         let phases = (0..<10).map { Double($0) } + (0..<10).map { Double($0) }
         #expect(order(phases).arrangement == .undetermined)
+        #expect(order(phases).uncertainty == .repeatedPosition)
         #expect(order(phases).isDescending(stepInterval: -1))
         #expect(!order(phases).isDescending(stepInterval: 1))
         #expect(order([0, 1, 1, 2]).arrangement == .undetermined)
         #expect(order([0, 1, 1.0005, 2]).arrangement == .undetermined)
+        #expect(order([0, 1, 1.0005, 2]).uncertainty == .repeatedPosition)
     }
 
     /// A scout of another orientation, slices without one, or one slice.
@@ -207,8 +289,89 @@ import IsiXPreferences
         let coronal: [Double] = [1, 0, 0, 0, 0, -1, 0, 1, 0]
         let mixed = SliceStackOrder(origins: [[0, 0, 0], [0, 0, 1], [0, 0, 2]], orientations: [coronal, axial, axial])
         #expect(mixed.arrangement == .undetermined && mixed.meanInterval3D == 0)
+        #expect(mixed.uncertainty == .inconsistentOrientation)
         #expect(order([0, 1, 2], orientation: [Double](repeating: 0, count: 9)).arrangement == .undetermined)
         #expect(order([4]).arrangement == .undetermined)
+    }
+
+    @Test func reconstructionDistinguishesMissingAndInvalidGeometry() {
+        let positions = [[0.0, 0, 0], [0, 0, 1]]
+        let zero = [Double](repeating: 0, count: 9)
+        #expect(SliceStackOrder(origins: positions, orientations: [axial, zero]).uncertainty == .missingOrientation)
+        #expect(SliceStackOrder(origins: positions, orientations: []).uncertainty == .missingOrientation)
+        #expect(order([4]).uncertainty == .insufficientGeometry)
+        #expect(order([1, .nan, 3]).uncertainty == .insufficientGeometry)
+        #expect(order([1, 2], orientation: [1,0,0,0,1,0,0,0,0]).uncertainty == .insufficientGeometry)
+        #expect(order([1, 2], orientation: [1,0,0,0,1,0,0,0,.infinity]).uncertainty == .insufficientGeometry)
+        #expect(order([5, 4, 2, 1]).uncertainty == nil)
+        #expect(order([0, 3, 1, 2]).uncertainty == nil)
+        var rounded = axial
+        rounded[7] = 0.0008
+        #expect(SliceStackOrder(origins: positions, orientations: [axial, rounded]).uncertainty == nil)
+    }
+
+    /// The positions of `count` slices `step` apart from `first`, written with
+    /// `decimals`, and the interval the viewer reads between slices 1 and 2.
+    func written(_ first: [Double], step: Double, count: Int, decimals: Int, orientation: [Double],
+                 descending: Bool) -> (stack: SliceStackOrder, measured: Double, regular: Bool) {
+        let scale: Double = [1, 10, 100, 1000][decimals], normal = Array(orientation[6...8])
+        var origins: [[Double]] = (0..<count).map { i in
+            let along = step * Double(i)
+            return (0..<3).map { axis -> Double in
+                let place = first[axis] + normal[axis] * along
+                return (place * scale).rounded() / scale
+            }
+        }
+        if descending { origins.reverse() }
+        let spacing = SliceStackSpacing(orientation1: orientation, orientation2: orientation, origin1: origins[1], origin2: origins[2])!
+        let regularity = SliceSpacingRegularity(origins: Array(origins.joined()), normal: normal, pixelSpacing: 0.7)
+        return (SliceStackOrder(origins: origins, orientations: origins.map { _ in orientation }),
+                SliceStackSpacing.sliceInterval(interval: spacing.interval, interval3D: spacing.interval3D), !regularity.isIrregular)
+    }
+
+    /// An acquisition turned about two axes.
+    var oblique: [Double] {
+        let (a, b) = (0.2, -0.15)
+        return [cos(a), sin(a), 0, -sin(a) * cos(b), cos(a) * cos(b), sin(b), sin(a) * sin(b), -cos(a) * sin(b), cos(b)]
+    }
+
+    /// Positions with too few decimals for the interval: a volume built at the
+    /// step from slice 1 to 2 ends up to 20 mm away from its last slice.
+    @Test func roundedPositionsGiveTheMeanInterval() {
+        for (first, step, count, decimals, orientation) in [
+            ([-120, -98.3, -812.3], 0.75, 400, 1, axial), ([-120, -98.3, -812.25], 0.75, 400, 1, axial),
+            ([0, 0, -512.37], 0.625, 500, 2, axial), ([-83.417, -101.293, -62.854], 1, 176, 2, oblique)
+        ] as [([Double], Double, Int, Int, [Double])] {
+            for descending in [false, true] {
+                let (stack, measured, regular) = written(first, step: step, count: count, decimals: decimals, orientation: orientation, descending: descending)
+                let interval = stack.volumeInterval(measured: measured), sign = descending ? -1.0 : 1
+                #expect(regular && stack.isMonotonic)
+                #expect(abs(interval - sign * step) * Double(count - 1) < 0.15, "\(step) mm with \(decimals) decimals: \(interval)")
+                #expect(interval == sign * stack.meanInterval3D && interval != measured)
+                #expect(stack.volumeInterval(measured: interval) == interval)
+            }
+        }
+    }
+
+    /// Positions that hold the interval keep the number read from them.
+    @Test func exactPositionsKeepTheirInterval() {
+        for (step, decimals) in [(0.625, 3), (1.25, 2), (1, 1)] {
+            for descending in [false, true] {
+                let (stack, measured, _) = written([-120, -98.3, -812.3], step: step, count: 500, decimals: decimals, orientation: axial, descending: descending)
+                #expect(abs(abs(measured) - step) < 1e-9 && (measured < 0) == descending)
+                #expect(stack.volumeInterval(measured: measured) == measured)
+            }
+        }
+    }
+
+    /// A stack with no order of its own keeps what slices 1 and 2 gave; one
+    /// with a gap has the mean interval, as it had.
+    @Test func otherStacksKeepTheirInterval() {
+        #expect(order([0, 1, 1, 2]).volumeInterval(measured: 1) == 1)
+        #expect(order([0, 2, 1, 3]).volumeInterval(measured: -1) == -1)
+        #expect(order([0, 1, 2], orientation: [Double](repeating: 0, count: 9)).volumeInterval(measured: 1) == 1)
+        #expect(order([0, 1, 2, 6]).volumeInterval(measured: 1) == 2)
+        #expect(order([6, 2, 1, 0]).volumeInterval(measured: -1) == -2)
     }
 
     /// The direction is the slice normal's: a sagittal stack whose normal

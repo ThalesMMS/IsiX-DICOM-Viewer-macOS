@@ -39,7 +39,7 @@ extension ITKSegmentation3D {
                       let roi = ROI(texture: base + slice * w * h, textWidth: Int32(w), textHeight: Int32(h),
                                     textName: "BoneRemovalAlgorithmROIUniqueName", positionX: 0, positionY: 0,
                                     spacingX: Float(pix.pixelSpacingX), spacingY: Float(pix.pixelSpacingY),
-                                    imageOrigin: NSPoint(x: pix.originX, y: pix.originY)) else { continue }
+                                    imageOrigin: DCMPix.originCorrected(accordingToOrientation: pix)) else { continue }
                 // False says the texture was not empty.
                 if !roi.reduceTextureIfPossible() {
                     found.append(["roi": roi, "curPix": pix])

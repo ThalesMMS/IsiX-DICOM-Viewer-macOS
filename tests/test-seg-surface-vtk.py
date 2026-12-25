@@ -3,7 +3,11 @@
 from pathlib import Path
 import argparse
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import isix_modules  # noqa: E402  - DicomSEG.swift reads text with IsiXDICOMFile's DICOMCharacterSet
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
@@ -87,6 +91,7 @@ print("PASS: shared Swift mesh preserves patient boundaries, mask volume and pin
 # No mesh reconstruction in this driver: exactly the header used by ROIVolumeView.
 cpp = r'''
 #import "Adapters/VTK/IsiXVTKSEGSurface.hpp"
+#include "seg_surface_nets.hpp"
 #include <vtkFeatureEdges.h>
 #include <vtkCutter.h>
 #include <vtkPlane.h>
@@ -96,7 +101,65 @@ cpp = r'''
 #include <fstream>
 #include <string>
 #include <cassert>
+using namespace SEGComparison;
+
+// The original mask supplies the reference volume. Each label must remain
+// watertight on its own, including after hiding the other side of a boundary.
+void compareNets(bool edgeOnly, int iterations) {
+    Grid g = {16,16,8,1.5,2,{100,-20,8},{1,0,0},{0,0.8,0.6},{0,-0.6,0.8},{0,3,6,9,12,15,18,21}};
+    std::map<uint16_t, Mask> masks = {{7,Mask(2048)}, {650,Mask(2048)}};
+    for (int z=0; z<8; ++z) for (int y=0; y<16; ++y) for (int x=0; x<16; ++x) {
+        const int i=(z*16+y)*16+x;
+        const bool cavity = x>=2 && x<5 && y>=2 && y<5 && z>=2 && z<5;
+        masks[7][i] = x<8 && (!edgeOnly || y<8) && !cavity;
+        masks[650][i] = x>=8 && (!edgeOnly || y>=8);
+    }
+    auto meshes = extract(g, masks, iterations);
+    assert(meshes.size()==2 && meshes.count(7) && meshes.count(650));
+    auto& a=meshes.at(7);
+    auto& b=meshes.at(650);
+    assert(a.shared.size()==b.shared.size());
+    assert(a.shared.size()==(edgeOnly ? 0 : 2*16*8));
+    for (size_t i=0; i<a.shared.size(); ++i) for (int j=0; j<3; ++j) {
+        SEGComparison::Point p=a.points[a.shared[i][j]];
+        assert(p==b.points[b.shared[i][2-j]]);
+        assert(std::abs(p[0]-111.25)<1e-4);
+    }
+    for (auto& [label, mesh] : meshes) {
+        NSData* xyz=[NSData dataWithBytes:mesh.points.data() length:mesh.points.size()*sizeof(SEGComparison::Point)];
+        NSData* triangles=[NSData dataWithBytes:mesh.faces.data() length:mesh.faces.size()*sizeof(Face)];
+        auto poly=HorosSEGSurfacePolyData(xyz,triangles);
+        vtkNew<vtkFeatureEdges> edges;
+        edges->SetInputData(poly); edges->BoundaryEdgesOn(); edges->NonManifoldEdgesOn();
+        edges->ManifoldEdgesOff(); edges->FeatureEdgesOff(); edges->Update();
+        assert(edges->GetOutput()->GetNumberOfCells()==0);
+        vtkNew<vtkPolyDataConnectivityFilter> components;
+        components->SetInputData(poly); components->SetExtractionModeToAllRegions(); components->Update();
+        assert(components->GetNumberOfExtractedRegions()==(label==7 ? 2 : 1));
+        const int count=std::count(masks.at(label).begin(),masks.at(label).end(),1);
+        assert(count==(edgeOnly?512:1024)-(label==7?27:0));
+        double minZ=1000, maxZ=-1000;
+        for (auto& p : mesh.points) {
+            const double z=-0.6*(p[1]+20)+0.8*(p[2]-8);
+            minZ=std::min(minZ,z); maxZ=std::max(maxZ,z);
+        }
+        const double inset=std::max(std::abs(minZ+1.5),std::abs(maxZ-22.5));
+        // The smoothed boundary may move inwards, but must still contain
+        // the outermost row of voxel centres on the oblique axis.
+        assert(inset < (iterations ? 1.5 : 1e-4));
+        vtkNew<vtkMassProperties> mass;
+        mass->SetInputData(poly); mass->Update();
+        if (!iterations) assert(std::abs(mass->GetVolume()-count*9.0)<1e-3);
+        printf("Surface Nets %s iterations=%d label=%d faces=%zu shared=%zu mask=%.3f mesh=%.3f mm3 inset=%.6f mm\n",
+               edgeOnly?"edge":"face",iterations,label,mesh.faces.size(),mesh.shared.size(),count*9.0,mass->GetVolume(),inset);
+    }
+    Grid irregular=g; irregular.offsets[7]+=0.5;
+    assert(extract(irregular,masks,iterations).empty());
+    masks[650][0]=1;
+    assert(extract(g,masks,iterations).empty());
+}
 int main(int argc, char **argv) { @autoreleasepool {
+    for (int n : {0,8}) for (bool edgeOnly : {false,true}) compareNets(edgeOnly,n);
     std::string directory=argv[1], name; double volume; int components, euler, size;
     std::ifstream expected(directory+"/expected.txt");
     while(expected >> name >> volume >> components >> euler >> size) {
@@ -160,14 +223,14 @@ with tempfile.TemporaryDirectory(prefix='horos-seg-vtk-') as folder:
     tmp = Path(folder)
     (tmp/'main.swift').write_text(swift)
     (tmp/'test.mm').write_text(cpp)
-    subprocess.run(['xcrun', 'swiftc', *[str(root/'Horos/Sources'/name) for name in
+    subprocess.run(['xcrun', 'swiftc', *isix_modules.module_flags('IsiXDICOMFile', tmp/'modules'), *[str(root/'Horos/Sources'/name) for name in
         ('HorosSEGSurface.swift', 'DicomSEG.swift', 'ROISurfaceAlgorithm.swift')],
         str(tmp/'main.swift'), '-o', str(tmp/'extract')], check=True)
     subprocess.run([str(tmp/'extract'), str(tmp)], check=True)
     # VTK as the app links it: the one archive Horos/Scripts/VTK/Make.sh wraps.
     libs = [install / 'wlib' / 'libVTK.a']
     subprocess.run(['xcrun', 'clang++', '-std=c++17', '-fsanitize=address,undefined',
-        '-I'+str(install/'include'), '-I'+str(root/'Horos/Sources'), str(tmp/'test.mm'),
+        '-I'+str(install/'include'), '-I'+str(root/'Horos/Sources'), '-I'+str(root/'tests'), str(tmp/'test.mm'),
         *map(str,libs), '-framework', 'Foundation', '-o', str(tmp/'test')], check=True)
     subprocess.run([str(tmp/'test'), str(tmp)], check=True)
 

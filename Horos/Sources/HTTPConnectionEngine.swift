@@ -204,6 +204,14 @@ final class HTTPConnectionEngine: @unchecked Sendable {
         sendErrorResponse(status: 400, headers: [("Content-Length", "0"), ("Connection", "close")], body: nil, closeAfter: true)
     }
 
+    /// The announced body is not read: `status` says why, and the connection
+    /// closes after the answer. For `prepareForBody(withSize:)`.
+    func refuseBody(status: Int) {
+        rejected = true
+        NSLog("HTTP Server: Error %ld - the request body is refused", status)
+        sendErrorResponse(status: status, headers: [("Content-Length", "0"), ("Connection", "close")], body: nil, closeAfter: true)
+    }
+
     /// 405: the method is not served; the connection closes after the answer.
     func answerUnknownMethod(_ method: String) {
         NSLog("HTTP Server: Error 405 - Method Not Allowed: %@", method)
@@ -434,6 +442,11 @@ final class HTTPConnectionEngine: @unchecked Sendable {
         }
     }
 
+    /// Closes the connection now, with what it was sending.
+    func dropConnection() {
+        channel.close(promise: nil)
+    }
+
     /// The bytes of a piece were handed over; the handler may read the next.
     func pieceConsumed() {
         let handler = self.handler
@@ -489,10 +502,14 @@ final class HTTPConnectionChannelHandler: ChannelInboundHandler, RemovableChanne
     private var pendingWrites = 0
     private var reading = false
     private let headerDeadline: TimeAmount
+    private let idleReadDeadline: TimeAmount
+    private var idleRead: Scheduled<Void>?
 
     init(headerDeadline: TimeInterval = HTTPServerLimits.portalHeaderWriteDeadline,
+         idleReadDeadline: TimeInterval = HTTPServerLimits.portalIdleReadDeadline,
          makeEngine: @escaping (Channel, HTTPConnectionChannelHandler) -> HTTPConnectionEngine?) {
         self.headerDeadline = .milliseconds(Int64(headerDeadline * 1000))
+        self.idleReadDeadline = .milliseconds(Int64(idleReadDeadline * 1000))
         self.makeEngine = makeEngine
     }
 
@@ -517,6 +534,8 @@ final class HTTPConnectionChannelHandler: ChannelInboundHandler, RemovableChanne
     }
 
     func channelInactive(context: ChannelHandlerContext) {
+        idleRead?.cancel()
+        idleRead = nil
         phase = .closing
         if let engine {
             engine.worker.perform { engine.die() }
@@ -535,6 +554,8 @@ final class HTTPConnectionChannelHandler: ChannelInboundHandler, RemovableChanne
     }
 
     func channelReadComplete(context: ChannelHandlerContext) {
+        idleRead?.cancel()
+        idleRead = nil
         reading = false
         readIfWanted()
         context.fireChannelReadComplete()
@@ -649,6 +670,10 @@ final class HTTPConnectionChannelHandler: ChannelInboundHandler, RemovableChanne
         }
         if wanted {
             reading = true
+            let channel = context.channel
+            idleRead = context.eventLoop.scheduleTask(in: idleReadDeadline) {
+                channel.close(promise: nil)
+            }
             context.read()
         }
     }

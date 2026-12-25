@@ -229,19 +229,24 @@ public final class HorosDatabaseServer: NSObject, @unchecked Sendable {
 /// The handler blocks in `receiveData`, `writeData` and `finish` while the network callbacks, on a queue of
 /// their own, fill in the result. Each wait ends by `idleTimeout` of monotonic time without progress, by
 /// the connection failing, or by `cancel()`. Receives take at most `chunkSize` bytes. `writeData` sends in
-/// pieces of `sendPieceSize`, without copying, and waits for each to be processed before the next, so a
-/// slow reader holds back the writer instead of a growing buffer, and a long answer times out only when
-/// a piece makes no progress. Waiting on every 128 KiB piece instead cost the shared-database fetch
-/// about half again its time per MiB in the listener's measurement campaign.
+/// pieces of `sendPieceSize`, without copying, with at most `maximumPendingBytes` of them given to the
+/// connection and not processed yet, so a slow reader holds back the writer instead of a growing buffer.
+/// Every piece processed is progress and starts the idle limit again: a slow but steady reader gets the
+/// whole answer however long it takes, and one that stops is dropped. The pieces are small so that a slow
+/// link finishes one within the limit, and several are on their way at once because waiting on each
+/// 128 KiB piece cost the shared-database fetch about half again its time per MiB in the listener's
+/// measurement campaign.
 ///
 /// @unchecked Sendable: the network callbacks reach the peer on `networkQueue` and the server cancels it
-/// from its own queue. `failure`, `ready`, `sent` and `received` are read and written only with `condition`
-/// locked; `remoteFinished` belongs to the one handler thread that owns the peer; the rest is constant.
+/// from its own queue. `failure`, `ready`, `pendingBytes`, `startedSends`, `processedSends` and
+/// `received` are read and written only with `condition` locked; `remoteFinished` belongs to the one
+/// handler thread that owns the peer; the rest is constant.
 @objc(HorosDatabasePeer)
 public final class HorosDatabasePeer: NSObject, @unchecked Sendable {
     @objc public let address: String
     private static let networkQueue = DispatchQueue(label: "org.horosproject.database-server-io")
-    @objc public static let sendPieceSize = 8 << 20
+    @objc public static let sendPieceSize = 256 << 10
+    @objc public static let maximumPendingBytes = 8 << 20
     private let chunkSize: Int
     private let idleTimeout: TimeInterval
     private let connection: NWConnection
@@ -249,7 +254,12 @@ public final class HorosDatabasePeer: NSObject, @unchecked Sendable {
     // Guarded by condition.
     private var failure: Error?
     private var ready = false
-    private var sent = false
+    /// The bytes given to the connection that it has not processed yet.
+    private var pendingBytes = 0
+    /// The sends given to the connection, and those it has processed: each of these starts the idle
+    /// limit again.
+    private var startedSends = 0
+    private var processedSends = 0
     private var received: (Data?, Bool)?
     // Only the handler reads and writes this.
     private var remoteFinished = false
@@ -331,31 +341,42 @@ public final class HorosDatabasePeer: NSObject, @unchecked Sendable {
         var offset = data.startIndex
         while offset < data.endIndex {
             let end = min(offset + Self.sendPieceSize, data.endIndex)
-            try autoreleasepool { try send(data[offset..<end], final: false) }
+            let size = end - offset
+            try wait { pendingBytes + size <= Self.maximumPendingBytes ? () : nil }
+            autoreleasepool { send(data[offset..<end], final: false) }
             offset = end
         }
+        try waitUntilProcessed()
     }
 
     /// Ends the response: the client reads end of stream once everything written has gone.
     @objc(finishWithError:)
     public func finish() throws {
-        try send(nil, final: true)
+        send(nil, final: true)
+        try waitUntilProcessed()
     }
 
-    private func send(_ data: Data?, final: Bool) throws {
+    private func waitUntilProcessed() throws {
+        try wait { processedSends == startedSends ? () : nil }
+    }
+
+    /// Hands the connection one piece, and does not wait for it.
+    private func send(_ data: Data?, final: Bool) {
+        let size = data?.count ?? 0
         condition.lock()
-        sent = false
+        pendingBytes += size
+        startedSends += 1
         condition.unlock()
         connection.send(content: data, contentContext: final ? .finalMessage : .defaultMessage, isComplete: true,
                         completion: .contentProcessed { [weak self] error in
             guard let self else { return }
             self.condition.lock()
             if let error { self.failure = error }
-            self.sent = true
+            self.pendingBytes -= size
+            self.processedSends += 1
             self.condition.broadcast()
             self.condition.unlock()
         })
-        _ = try wait { sent ? true : nil }
     }
 
     /// Wakes a waiting handler with a cancellation and closes the connection.
@@ -368,12 +389,17 @@ public final class HorosDatabasePeer: NSObject, @unchecked Sendable {
     }
 
     private func wait<Value>(_ result: () -> Value?) throws -> Value {
-        let deadline = ProcessInfo.processInfo.systemUptime + idleTimeout
+        var deadline = ProcessInfo.processInfo.systemUptime + idleTimeout
         condition.lock()
         defer { condition.unlock() }
+        var processed = processedSends
         while true {
             if let failure { throw failure }
             if let value = result() { return value }
+            if processed != processedSends {
+                processed = processedSends
+                deadline = ProcessInfo.processInfo.systemUptime + idleTimeout
+            }
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { throw POSIXError(.ETIMEDOUT) }
             _ = condition.wait(until: Date(timeIntervalSinceNow: min(remaining, 1)))

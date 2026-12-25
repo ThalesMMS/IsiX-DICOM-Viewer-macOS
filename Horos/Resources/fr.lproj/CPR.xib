@@ -1232,6 +1232,12 @@ Gw
                                             <action selector="setTool:" target="-2" id="1622"/>
                                         </connections>
                                     </menuItem>
+                                    <menuItem title="Angle de Cobb" tag="27" id="CbA-ng-Itm">
+                                        <modifierMask key="keyEquivalentModifierMask"/>
+                                        <connections>
+                                            <action selector="setTool:" target="-2" id="CbA-ng-Act"/>
+                                        </connections>
+                                    </menuItem>
                                     <menuItem title="Rectangle" tag="6" keyEquivalent="" id="1619">
                                         <modifierMask key="keyEquivalentModifierMask"/>
                                         <connections>
@@ -1348,11 +1354,12 @@ Gw
             </constraints>
         </customView>
         <customView id="843" userLabel="tbMovie">
-            <rect key="frame" x="0.0" y="0.0" width="173" height="35"/>
+            <rect key="frame" x="0.0" y="0.0" width="200" height="36"/>
             <autoresizingMask key="autoresizingMask"/>
             <subviews>
-                <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="844">
-                    <rect key="frame" x="133" y="22" width="39" height="11"/>
+                <textField horizontalHuggingPriority="1000" verticalHuggingPriority="750" horizontalCompressionResistancePriority="250" setsMaxLayoutWidthAtFirstLayout="YES" id="844">
+                    <rect key="frame" x="134" y="23" width="64" height="11"/>
+                    <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                     <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="left" title="10 im/s" id="855">
                         <numberFormatter key="formatter" formatterBehavior="custom10_4" positiveFormat="# im/s" negativeFormat="# im/s" usesGroupingSeparator="NO" paddingCharacter="*" groupingSize="0" minimumIntegerDigits="0" maximumIntegerDigits="309" decimalSeparator="." groupingSeparator="," currencyDecimalSeparator="." plusSign="+" minusSign="-" notANumberSymbol="NaN" perMillSymbol="‰" percentSymbol="%" exponentSymbol="E" positivePrefix="" positiveSuffix=" im/s" negativePrefix="-" negativeSuffix=" im/s" id="885">
                             <nil key="negativeInfinitySymbol"/>
@@ -1366,20 +1373,18 @@ Gw
                         <binding destination="342" name="value" keyPath="selection.movieRate" id="876"/>
                     </connections>
                 </textField>
-                <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="845">
-                    <rect key="frame" x="16" y="8" width="22" height="11"/>
+                <textField horizontalHuggingPriority="1000" verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" setsMaxLayoutWidthAtFirstLayout="YES" id="845">
+                    <rect key="frame" x="2" y="9" width="44" height="11"/>
+                    <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                     <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="Pos:" id="854">
                         <font key="font" metaFont="miniSystem"/>
                         <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
                         <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
                     </textFieldCell>
                 </textField>
-                <slider customClass="HorosCellSlider" verticalHuggingPriority="750" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="846">
-                    <rect key="frame" x="38" y="21" width="95" height="12"/>
-                    <constraints>
-                        <constraint firstAttribute="width" priority="740" constant="95" id="WrX-2Z-Gdq"/>
-                        <constraint firstAttribute="width" relation="greaterThanOrEqual" constant="50" id="WrY-2Z-Gdr"/>
-                    </constraints>
+                <slider customClass="HorosCellSlider" verticalHuggingPriority="750" id="846">
+                    <rect key="frame" x="46" y="22" width="86" height="12"/>
+                    <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                     <sliderCell key="cell" customClass="HorosCellSliderCell" controlSize="mini" continuous="YES" alignment="left" minValue="1" maxValue="60" doubleValue="10" tickMarkPosition="above" allowsTickMarkValuesOnly="YES" sliderType="linear" id="853">
                         <font key="font" size="12" name="Helvetica"/>
                     </sliderCell>
@@ -1388,11 +1393,9 @@ Gw
                         <binding destination="342" name="value" keyPath="selection.movieRate" id="872"/>
                     </connections>
                 </slider>
-                <slider customClass="HorosCellSlider" verticalHuggingPriority="750" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="847">
-                    <rect key="frame" x="38" y="5" width="95" height="17"/>
-                    <constraints>
-                        <constraint firstAttribute="width" priority="740" constant="95" id="gYq-B5-vYK"/>
-                    </constraints>
+                <slider customClass="HorosCellSlider" verticalHuggingPriority="750" id="847">
+                    <rect key="frame" x="46" y="6" width="86" height="17"/>
+                    <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                     <sliderCell key="cell" customClass="HorosCellSliderCell" controlSize="mini" continuous="YES" alignment="left" tickMarkPosition="above" numberOfTickMarks="1" allowsTickMarkValuesOnly="YES" sliderType="linear" id="852">
                         <font key="font" size="12" name="Helvetica"/>
                     </sliderCell>
@@ -1402,19 +1405,18 @@ Gw
                         <binding destination="342" name="enabled" keyPath="selection.movieDataAvailable" id="883"/>
                     </connections>
                 </slider>
-                <textField verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="848">
-                    <rect key="frame" x="12" y="23" width="26" height="11"/>
+                <textField horizontalHuggingPriority="1000" verticalHuggingPriority="750" horizontalCompressionResistancePriority="1000" setsMaxLayoutWidthAtFirstLayout="YES" id="848">
+                    <rect key="frame" x="2" y="24" width="44" height="11"/>
+                    <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                     <textFieldCell key="cell" scrollable="YES" lineBreakMode="clipping" sendsActionOnEndEditing="YES" alignment="right" title="Taux" id="851">
                         <font key="font" metaFont="miniSystem"/>
                         <color key="textColor" name="controlTextColor" catalog="System" colorSpace="catalog"/>
                         <color key="backgroundColor" name="controlColor" catalog="System" colorSpace="catalog"/>
                     </textFieldCell>
                 </textField>
-                <button verticalHuggingPriority="750" misplaced="YES" translatesAutoresizingMaskIntoConstraints="NO" id="849">
-                    <rect key="frame" x="139" y="1" width="30" height="19"/>
-                    <constraints>
-                        <constraint firstAttribute="width" relation="greaterThanOrEqual" constant="30" id="CFd-gJ-MvM"/>
-                    </constraints>
+                <button verticalHuggingPriority="750" id="849">
+                    <rect key="frame" x="134" y="2" width="64" height="19"/>
+                    <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                     <buttonCell key="cell" type="squareTextured" title="Lecture" bezelStyle="texturedSquare" alignment="center" controlSize="small" borderStyle="border" inset="2" id="850">
                         <behavior key="behavior" pushIn="YES" lightByBackground="YES" lightByGray="YES"/>
                         <font key="font" metaFont="miniSystem"/>
@@ -1426,27 +1428,6 @@ Gw
                     </connections>
                 </button>
             </subviews>
-            <constraints>
-                <constraint firstItem="846" firstAttribute="baseline" secondItem="848" secondAttribute="baseline" id="17z-Q6-tAl"/>
-                <constraint firstItem="847" firstAttribute="top" secondItem="846" secondAttribute="bottom" id="2OM-NZ-Wxx"/>
-                <constraint firstItem="844" firstAttribute="top" secondItem="846" secondAttribute="top" id="4Bq-Eh-Bx7"/>
-                <constraint firstItem="846" firstAttribute="top" secondItem="843" secondAttribute="top" constant="2" id="Bt1-cu-dAB"/>
-                <constraint firstItem="847" firstAttribute="leading" secondItem="846" secondAttribute="leading" id="Cf6-KN-kq7"/>
-                <constraint firstItem="847" firstAttribute="baseline" secondItem="849" secondAttribute="baseline" id="I9S-59-IIM"/>
-                <constraint firstItem="844" firstAttribute="bottom" secondItem="846" secondAttribute="bottom" id="Lpv-qn-WnP"/>
-                <constraint firstItem="846" firstAttribute="leading" secondItem="848" secondAttribute="trailing" constant="2" id="M5G-d0-Mh4"/>
-                <constraint firstAttribute="bottom" secondItem="849" secondAttribute="bottom" constant="3" id="QKw-MW-RLV"/>
-                <constraint firstItem="848" firstAttribute="leading" relation="greaterThanOrEqual" secondItem="843" secondAttribute="leading" constant="3" id="R6x-vy-wUU"/>
-                <constraint firstItem="845" firstAttribute="leading" relation="greaterThanOrEqual" secondItem="843" secondAttribute="leading" constant="3" id="RMf-cg-hDd"/>
-                <constraint firstItem="845" firstAttribute="trailing" secondItem="848" secondAttribute="trailing" id="UYr-mq-Xxa"/>
-                <constraint firstItem="849" firstAttribute="leading" secondItem="847" secondAttribute="trailing" constant="6" id="VgA-qI-UEZ"/>
-                <constraint firstAttribute="trailing" secondItem="844" secondAttribute="trailing" constant="3" id="W23-Ck-gmE"/>
-                <constraint firstItem="845" firstAttribute="top" secondItem="848" secondAttribute="bottom" constant="4" id="YNd-9x-aH7"/>
-                <constraint firstItem="849" firstAttribute="top" secondItem="844" secondAttribute="bottom" constant="2" id="fH6-Sb-nk5"/>
-                <constraint firstItem="846" firstAttribute="trailing" secondItem="847" secondAttribute="trailing" id="qXq-Xf-gDa"/>
-                <constraint firstItem="844" firstAttribute="leading" secondItem="846" secondAttribute="trailing" constant="2" id="rwr-p5-Lgw"/>
-                <constraint firstAttribute="trailing" relation="greaterThanOrEqual" secondItem="849" secondAttribute="trailing" constant="3" id="rws-p5-Lgx"/>
-            </constraints>
         </customView>
         <customView id="856" userLabel="tbBlending">
             <rect key="frame" x="0.0" y="0.0" width="182" height="45"/>

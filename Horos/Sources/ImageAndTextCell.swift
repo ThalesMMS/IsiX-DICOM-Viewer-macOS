@@ -192,7 +192,8 @@ public final class ImageAndTextCell: NSTextFieldCell {
 
                     imageFrame.origin.y += ceil((cellFrame.size.height - imageFrame.size.height) / 2)
 
-                    image.draw(at: imageFrame.origin, from: NSZeroRect, operation: .sourceOver, fraction: 1.0)
+                    // The lists are flipped views, where an image drawn at a point is upside down.
+                    image.draw(in: imageFrame, from: NSZeroRect, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
                 }
 
                 if let lastImage = self.lastImage {
@@ -213,7 +214,7 @@ public final class ImageAndTextCell: NSTextFieldCell {
 
                     imageFrame.origin.y += ceil((cellFrame.size.height - imageFrame.size.height) / 2)
 
-                    lastImage.draw(at: imageFrame.origin, from: NSZeroRect, operation: .sourceOver, fraction: 1.0)
+                    lastImage.draw(in: imageFrame, from: NSZeroRect, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
                 }
             }
         } catch {

@@ -124,13 +124,13 @@ print('PASS: selected SEG first, no duplicates, optional classes fit, 65/128 cla
 send = (ROOT / 'Horos/Sources/DCMTKStoreSCU.swift').read_text()
 files = send[send.index('private func sendFiles('):]
 files = files[:files.index('let sender = StoreFileSender(')]
-assert 'filesToSend.compactMap { IsiXDCMTKStoreFile.storageSOPClassOfFile(atPath: $0) }' in files
-assert files.index('storageSOPClassOfFile') < files.index('try link.open(classes: classes')
+assert 'for path in filesToSend {' in files and 'IsiXDCMTKStoreFile.storageSOPClassOfFile(atPath: path, transferSyntax: &syntax)' in files
+assert files.index('storageSOPClassOfFile') < files.index('try link.open(classes: classes, videos: videos')
 association = (ROOT / 'Horos/Sources/DCMTKStoreSCU+Association.swift').read_text()
 assert 'optional: IsiXDCMTKUIDs.shortStorageSOPClasses' in association
 assert 'proposeOnlyRequired' not in association
 adapter = (ROOT / 'Horos/Sources/Adapters/DCMTK/IsiXDCMTKStoreSCU.mm').read_text()
-check = adapter[adapter.index('+ (NSString *)storageSOPClassOfFileAtPath:'):]
+check = adapter[adapter.index('+ (NSString *)storageSOPClassOfFileAtPath:(NSString *)path transferSyntax:'):]
 assert 'HorosFindSOPClassAndInstanceInFile(' in check and 'dcmIsaStorageSOPClassUID(' in check
 print('PASS: all input paths reach individual reporting; all valid selected storage classes enter negotiation')
 

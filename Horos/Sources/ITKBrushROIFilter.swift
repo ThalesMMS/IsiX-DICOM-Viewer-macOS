@@ -80,7 +80,14 @@ public final class ITKBrushROIFilter: NSObject, @unchecked Sendable {
     }
 
     /// Runs vImage's erosion or dilation by the element of `side` over the
-    /// ROI's texture, in place.
+    /// ROI's texture, in place: its size and its place on the image stay.
+    ///
+    /// What is outside the texture is empty, for both. vImage repeats the
+    /// pixels of the edge past it: harmless to a dilation, whose texture has a
+    /// margin, but an erosion kept the straight sides of a mask that fills its
+    /// texture. It reads a copy with an empty border, which is what is then
+    /// repeated: one pixel does for every radius. A region that reaches the
+    /// edge of the image recedes from it too, as from its other sides.
     private func filter(_ roi: ROI, side: Int, erosion: Bool) {
         let width = Int(roi.textureWidth), height = Int(roi.textureHeight)
         guard side > 0, width > 0, height > 0, let buffer = roi.textureBuffer else { return }
@@ -88,13 +95,28 @@ public final class ITKBrushROIFilter: NSObject, @unchecked Sendable {
         guard let filtered = malloc(height * width) else { return }
         defer { free(filtered) }
 
-        var source = vImage_Buffer(data: buffer, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width)
+        let border = 1, rowBytes = width + 2 * border
+        var bordered: [UInt8] = []
+        if erosion {
+            bordered = [UInt8](repeating: 0, count: rowBytes * (height + 2 * border))
+            bordered.withUnsafeMutableBytes { rows in
+                for y in 0..<height {
+                    memcpy(rows.baseAddress! + (y + border) * rowBytes + border, buffer + y * width, width)
+                }
+            }
+        }
         var destination = vImage_Buffer(data: filtered, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width)
         let error = kernel.withUnsafeBufferPointer { element -> vImage_Error in
             if erosion {
-                return vImageErode_Planar8(&source, &destination, 0, 0, element.baseAddress!, vImagePixelCount(side), vImagePixelCount(side),
-                                           vImage_Flags(kvImageDoNotTile))
+                return bordered.withUnsafeMutableBytes { rows in
+                    var source = vImage_Buffer(data: rows.baseAddress, height: vImagePixelCount(height + 2 * border),
+                                               width: vImagePixelCount(rowBytes), rowBytes: rowBytes)
+                    return vImageErode_Planar8(&source, &destination, vImagePixelCount(border), vImagePixelCount(border),
+                                               element.baseAddress!, vImagePixelCount(side), vImagePixelCount(side),
+                                               vImage_Flags(kvImageDoNotTile))
+                }
             }
+            var source = vImage_Buffer(data: buffer, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width)
             return vImageDilate_Planar8(&source, &destination, 0, 0, element.baseAddress!, vImagePixelCount(side), vImagePixelCount(side),
                                         vImage_Flags(kvImageDoNotTile))
         }
@@ -109,6 +131,8 @@ public final class ITKBrushROIFilter: NSObject, @unchecked Sendable {
         filter(aROI, side: Int(MorphologyKernel.side(radius: structuringElementRadius)), erosion: true)
         aROI.textureBufferHasChanged()
         _ = aROI.reduceTextureIfPossible()
+        // The label measures the new mask, not only its area.
+        aROI.recompute()
     }
 
     @objc(dilate:withStructuringElementRadius:)
@@ -118,6 +142,7 @@ public final class ITKBrushROIFilter: NSObject, @unchecked Sendable {
         aROI.addMargin(toBuffer: structuringElementRadius &* 2)
         filter(aROI, side: Int(MorphologyKernel.side(radius: structuringElementRadius)), erosion: false)
         _ = aROI.reduceTextureIfPossible()
+        aROI.recompute()
     }
 
     @objc(close:withStructuringElementRadius:)

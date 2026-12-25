@@ -189,6 +189,21 @@ assert '!UserDefaults.standard.bool(forKey: "magnifyingLens")' in body('computeM
 assert 'measurementDefaultsKey' not in body('computeMagnifyLens:'), 'the Shift lens follows the measurement switch'
 assert 'segments: (self.horosROISegments(forMagnifierSide:' in drawing, 'the magnifier no longer draws the ROI lines'
 assert 'self.horosDrawSquareMagnifier(inCorner:' in body('drawMagnifyingLens'), 'the Shift lens is not the square magnifier'
+
+# Its renderer, and with it the texture of the image, is kept from move to move, and let go when the magnifier
+# goes, when the view takes another series and with the view's own.
+host = (root / 'Horos/Sources/DCMView+PlanarHost.swift').read_text(encoding='utf-8')
+images = (root / 'Horos/Sources/DCMView+ImageList.swift').read_text(encoding='utf-8')
+def function(source, signature):
+    start = source.index(signature)
+    return source[start:source.index('\n    }\n', start)]
+lens = function(host, 'func horosPlanarPixelsSide(')
+assert 'planarHostState.keptLensRenderer().render(' in lens and 'PlanarHostRenderer()' not in lens \
+    and 'lensRenderer ?? PlanarHostRenderer()\n        lensRenderer = renderer' in host, 'each move of the magnifier uploads the image to a new renderer'
+assert '(state.renderer, state.lensRenderer) = (nil, nil)' in function(host, 'func horosInvalidatePlanar()'), 'the invalidated view keeps the magnifier\'s copy'
+assert 'self.planarHostState.lensRenderer = nil' in function(images, 'public dynamic func setPixels('), 'another series leaves the magnifier\'s copy of the last'
+assert 'if !shown { self.planarHostState.lensRenderer = nil }' in body('horosDrawMeasurementMagnifier'), 'a frame without a magnifier keeps its copy'
+assert '{ self.planarHostState.lensRenderer = nil }' in body('drawMagnifyingLens'), 'a lens with no place in the view keeps its copy'
 print(f'PASS: {KEY} and {MEASURING} registered off and bound in {len(panes)} localizations; DCMView draws the magnifier, each lens behind its own switch')
 
 # The factors come from the defaults when a view opens, when the lens shows and

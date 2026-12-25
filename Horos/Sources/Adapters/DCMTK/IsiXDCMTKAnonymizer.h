@@ -45,6 +45,18 @@ typedef NS_ENUM(NSInteger, IsiXDCMTKSelectedReplacement) {
     IsiXDCMTKSelectedReplacementInsertText,
 };
 
+/// Teaching copies use a separate, recursive policy. The callback receives
+/// only short ASCII values without transcoding or logging descriptive text.
+typedef NS_ENUM(NSInteger, IsiXDCMTKTeachingAction) {
+    IsiXDCMTKTeachingActionRemove,
+    IsiXDCMTKTeachingActionKeep,
+    IsiXDCMTKTeachingActionReplace,
+    IsiXDCMTKTeachingActionRefuse,
+};
+typedef IsiXDCMTKTeachingAction (^IsiXDCMTKTeachingRule)(
+    uint32_t tag, NSString *vr, NSString * _Nullable ascii, BOOL root,
+    NSString * _Nullable __autoreleasing * _Nonnull replacement);
+
 @interface IsiXDCMTKAnonymizationFile : NSObject
 
 - (instancetype)init NS_UNAVAILABLE;
@@ -53,6 +65,25 @@ typedef NS_ENUM(NSInteger, IsiXDCMTKSelectedReplacement) {
 /// copy in its folder (nesting limited to 16 levels); nil when it is not one
 /// or DCMTK cannot read it.
 + (nullable instancetype)stagedFileAtPath:(NSString *)path NS_SWIFT_NAME(init(stagedPath:));
+
+/// Read-only source. Deflated input uses a private temporary backing file.
++ (nullable instancetype)teachingFileAtPath:(NSString *)path NS_SWIFT_NAME(init(teachingPath:));
+@property (readonly) BOOL supportsTeachingImage;
+- (nullable NSString *)teachingValueForTag:(uint32_t)tag NS_SWIFT_NAME(teachingValue(forTag:));
+/// The value of `tag` in each item of a sequence at the root, empty where the
+/// item has none; no values without the sequence.
+- (NSArray<NSString *> *)teachingValuesForTag:(uint32_t)tag inItemsOfSequence:(uint32_t)sequence
+    NS_SWIFT_NAME(teachingValues(forTag:inItemsOf:));
+
+/// Consumes the loaded dataset in memory, without publishing a file.
+- (BOOL)applyTeachingRule:(NS_NOESCAPE IsiXDCMTKTeachingRule)rule;
+
+/// Consumes the loaded image. Writes only to a new path and checks the
+/// complete result against the filtered dataset with a fresh parse.
+- (BOOL)writeTeachingCopyToPath:(NSString *)destination
+                     rootValues:(NSDictionary<NSNumber *, NSString *> *)values
+                           rule:(NS_NOESCAPE IsiXDCMTKTeachingRule)rule
+    NS_SWIFT_NAME(writeTeachingCopy(to:rootValues:rule:));
 
 /// A UID at the root of the dataset or of the file meta: present, UI, 1 to
 /// 64 bytes, not empty once read. Nil otherwise.
@@ -85,6 +116,11 @@ typedef NS_ENUM(NSInteger, IsiXDCMTKSelectedReplacement) {
 /// Applies `replacement` to `tag` with `value` (the encoded text, empty for
 /// none). Whether DCMTK did it.
 - (BOOL)applyReplacement:(IsiXDCMTKSelectedReplacement)replacement toTag:(uint32_t)tag value:(NSData *)value;
+
+/// Removes the items of the Content Sequence, (0040,A730), of the root whose
+/// concept name has `code` in `scheme`. Whether none is left; so it is for a
+/// file without that sequence.
+- (BOOL)removeContentItemsWithCode:(NSString *)code scheme:(NSString *)scheme NS_SWIFT_NAME(removeContentItems(code:scheme:));
 
 /// Writes the file in its transfer syntax to a temporary file in its folder
 /// (`temporaryTemplate`, mkstemp), reads it back and checks its syntax, its

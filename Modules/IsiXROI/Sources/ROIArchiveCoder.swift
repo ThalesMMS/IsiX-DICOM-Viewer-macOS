@@ -156,10 +156,11 @@ public enum ROIArchiveRefusal: Int {
 @objc(IsiXROIArchiveCoder)
 public final class ROIArchiveCoder: NSObject {
     /// DICOM Rows and Columns are 16 bits, and a brush texture lies on its image.
-    static let maximumTextureSide: Int64 = 65535
+    /// A brush of the JSON interchange has the same limits.
+    public static let maximumTextureSide: Int64 = 65535
     /// Texture corners are image pixel coordinates; far beyond any image, and
     /// small enough that a corner plus a side stays an int.
-    static let maximumTextureCorner: Int64 = 1 << 24
+    public static let maximumTextureCorner: Int64 = 1 << 24
 
     static let brushTool: Int16 = 20         // tPlain
     static let layerTool: Int16 = 24         // tLayerROI
@@ -317,8 +318,10 @@ public final class ROIArchiveCoder: NSObject {
         let downRightY = reader.number()?.int64Value ?? 0
         let texture = reader.object(of: NSData.self) as? NSData
 
+        // A range, not a magnitude: a number too low for Int64 reads as Int64.min, whose abs traps.
+        let corners = -maximumTextureCorner...maximumTextureCorner
         guard width >= 0, width <= maximumTextureSide, height >= 0, height <= maximumTextureSide,
-              abs(upLeftX) <= maximumTextureCorner, abs(upLeftY) <= maximumTextureCorner,
+              corners.contains(upLeftX), corners.contains(upLeftY),
               UInt64(texture?.length ?? 0) >= UInt64(width * height) else {
             reader.valid = false
             return

@@ -19,10 +19,12 @@ CHALLENGE = '<1896.697170952@test.localhost>'
 
 
 class LineSocket:
-    """CRLF lines over a socket, plain or TLS."""
+    """CRLF lines over a socket, plain or TLS. `long_replies`: two more lines
+    go before the last one of every reply."""
 
-    def __init__(self, sock):
+    def __init__(self, sock, long_replies=False):
         self.sock = sock
+        self.long_replies = long_replies
         self.buffer = b''
 
     def readline(self):
@@ -35,19 +37,23 @@ class LineSocket:
         return line.decode('utf-8', 'replace')
 
     def send(self, line):
+        if self.long_replies and line[3] == ' ':
+            line = f'{line[:3]}-We do not authorize\r\n{line[:3]}-and/or bulk\r\n{line}'
         self.sock.sendall(line.encode() + b'\r\n')
 
 
 class TestSMTPServer:
     """One session on 127.0.0.1, recorded; nothing is relayed.
 
-    mode: 'plain' (no STARTTLS), 'starttls' (offers it) or 'implicit' (TLS
-    from the first byte). auth: offer AUTH PLAIN LOGIN on EHLO, or, 'cram',
+    mode: 'plain' (no STARTTLS), 'starttls' (offers it), 'implicit' (TLS
+    from the first byte) or 'silent' (it never says a word). auth: offer AUTH PLAIN LOGIN on EHLO, or, 'cram',
     AUTH CRAM-MD5 PLAIN LOGIN, with a CRAM-MD5 answer compared as a string
     with the RFC 2195 digest in lower-case hexadecimal, as a strict server
-    does. The lines of the message are kept in `data`."""
+    does. long_replies: every reply has several lines. The lines of the
+    message are kept in `data`."""
 
-    def __init__(self, mode, context, auth=False):
+    def __init__(self, mode, context, auth=False, long_replies=False):
+        self.long_replies = long_replies
         self.mode = mode
         self.context = context
         self.auth = auth
@@ -71,10 +77,12 @@ class TestSMTPServer:
         connection.settimeout(SESSION_TIMEOUT)
         layer = 'plain'
         try:
+            while self.mode == 'silent' and connection.recv(4096):
+                pass
             if self.mode == 'implicit':
                 connection = self.context.wrap_socket(connection, server_side=True)
                 layer = 'tls'
-            io = LineSocket(connection)
+            io = LineSocket(connection, self.long_replies)
             io.send('220 test.localhost ESMTP')
             in_data = False
             cram = False
@@ -113,7 +121,7 @@ class TestSMTPServer:
                 elif verb == 'STARTTLS' and self.mode == 'starttls' and layer == 'plain':
                     io.send('220 2.0.0 ready to start TLS')
                     connection = self.context.wrap_socket(connection, server_side=True)
-                    io = LineSocket(connection)
+                    io = LineSocket(connection, self.long_replies)
                     layer = 'tls'
                 elif verb == 'AUTH' and line == 'AUTH CRAM-MD5':
                     cram = True

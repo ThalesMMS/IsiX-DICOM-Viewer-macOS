@@ -79,19 +79,24 @@ enum FrameConversion {
     /// The value is `value * slope + offset` in double precision with one
     /// rounding, which is what the Objective-C compiler made of that
     /// expression, then rounded to float.
-    static func integersToFloats(_ buffer: UnsafeMutablePointer<Float>, count: Int, signed: Bool, slope: Float, offset: Float) {
+    static func integersToFloats(_ buffer: UnsafeMutablePointer<Float>, count: Int, bitsStored: Int, lowestBit: Int = 0,
+                                 signed: Bool, slope: Float, offset: Float) {
         let words = UnsafeMutableRawPointer(buffer)
+        let shift = (1..<32).contains(bitsStored) ? 32 - bitsStored : 0
+        let above = shift - lowestBit
         let dSlope = Double(slope), dOffset = Double(offset)
         var index = 0
         if signed {
             while index < count {
-                let value = Double(words.load(fromByteOffset: index &* 4, as: Int32.self))
+                let word = words.load(fromByteOffset: index &* 4, as: Int32.self)
+                let value = Double((word &<< above) &>> shift)
                 buffer[index] = Float(dOffset.addingProduct(value, dSlope))
                 index &+= 1
             }
         } else {
             while index < count {
-                let value = Double(words.load(fromByteOffset: index &* 4, as: UInt32.self))
+                let word = words.load(fromByteOffset: index &* 4, as: UInt32.self)
+                let value = Double((word &<< above) &>> shift)
                 buffer[index] = Float(dOffset.addingProduct(value, dSlope))
                 index &+= 1
             }

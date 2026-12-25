@@ -47,6 +47,13 @@ public enum SharedDatabaseReply {
         withUnsafeBytes(of: time.bitPattern.bigEndian) { Data($0) }
     }
 
+    /// The time in such an answer; nil in one of another length, as an empty
+    /// one is, by which a server refuses.
+    public static func modificationTime(in answer: Data) -> TimeInterval? {
+        guard answer.count == 8 else { return nil }
+        return TimeInterval(bitPattern: answer.reduce(UInt64(0)) { $0 << 8 | UInt64($1) })
+    }
+
     /// `DBVER`: the model's version in ASCII; nil when there is none or it is
     /// not ASCII, and then nothing is sent.
     public static func databaseVersion(_ version: String?) -> Data? {
@@ -73,6 +80,21 @@ public enum SharedDatabaseReply {
             data.append(integer(UInt32(bitPattern: number)))
         }
         return data
+    }
+
+    /// `PATNT`: 1 once the study has its new patient, 0 for a study that keeps
+    /// the one it had. After a 1, the server writes the patient into the files
+    /// of the study and answers how many did not take it, the last integer.
+    public static func patientCorrection(accepted: Bool) -> Data {
+        answer(accepted)
+    }
+
+    /// `PATNT`: sent now and then while the files are written, since the client
+    /// gives up a server it does not hear from.
+    public static let patientCorrectionUnderWay = UInt32.max
+
+    public static func patientCorrection(filesLeft: Int) -> Data {
+        integer(UInt32(clamping: min(filesLeft, Int(UInt32.max) - 1)))
     }
 
     /// `DICOM`: how many files follow.

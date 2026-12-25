@@ -8,6 +8,8 @@
 //  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
+import Foundation
+
 // The toolbar of a 2D viewer lives in a panel of its own, a strip along the
 // top of the screen its viewer is on. The panel goes with its viewer: on
 // screen only while the viewer is, on the viewer's screen and on the viewer's
@@ -20,6 +22,28 @@
 
 /// Where the detached toolbar panel of a 2D viewer goes, and when it shows.
 public enum DetachedToolbarPanelPlacement {
+    /// An attached toolbar still needs the title area. A separate toolbar
+    /// does not occupy any space inside the viewer's own frame.
+    public static func canExtendImage(compact: Bool, attachedToolbarVisible: Bool, fullscreen: Bool) -> Bool {
+        compact && !attachedToolbarVisible && !fullscreen
+    }
+
+    /// Only the tiles against the upper edge meet the detached panel.
+    /// Keep independent floating windows and interior seams in place.
+    public static func adjusting(_ frame: CGRect, from old: CGRect, to new: CGRect) -> CGRect {
+        guard !frame.isEmpty, !old.isEmpty, !new.isEmpty,
+              abs(frame.maxY - old.maxY) <= 1 || (frame.maxY > new.maxY && frame.maxY <= old.maxY + 1),
+              new.maxY > frame.minY else { return frame }
+        return CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: new.maxY - frame.minY)
+    }
+
+    /// Only the top strip outside this display's usable area can hide the panel.
+    public static func hiddenHeight(screenTop: Double, visibleTop: Double, panelHeight: Int) -> Int {
+        let strip = screenTop - visibleTop
+        guard strip.isFinite, strip > 0, strip < Double(panelHeight) else { return 0 }
+        return Int(strip)
+    }
+
 
     /// What asking a viewer's panel on screen does.
     public enum Step: Equatable, Sendable {

@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""A fractional window survives the fields that show and read it."""
+"""A fractional window survives the fields that show and read it, and so do the
+digits of other scripts; a field without a number changes and saves nothing.
+
+The sheets' own methods (ViewerWindowLevel.swift, Window3DController+WindowLevel.swift)
+are compiled with stand-ins of their windows."""
 from pathlib import Path
 import re
 import subprocess
@@ -42,6 +46,17 @@ assert(WindowLevelText.value(from: "1.5,5", fallback: -1) == -1)     // not a nu
 assert(WindowLevelText.value(from: "", fallback: 7) == 7)
 assert(WindowLevelText.value(from: "abc", fallback: 7) == 7)
 assert(WindowLevelText.value(from: "-1024", fallback: 0) == -1024)
+
+// The digits of the Arabic, Hindi and Japanese keyboards, and their signs.
+for (text, value) in [("\u{664}\u{660}", 40), ("\u{96A}\u{966}", 40), ("\u{FF14}\u{FF10}", 40), ("\u{6F4}\u{6F0}", 40),
+                      ("\u{FF0D}\u{FF16}\u{FF10}\u{FF10}", -600), ("\u{61C}-\u{666}\u{660}\u{660}", -600), ("\u{2212}40", -40),
+                      ("\u{662}\u{66B}\u{665}", 2.5), ("\u{FF12}\u{FF0E}\u{FF15}", 2.5), ("\u{FF12}\u{FF0C}\u{FF15}", 2.5),
+                      ("40", 40), ("2,5", 2.5), ("0.5", 0.5), ("200.5", 200.5), ("-1024", -1024)] {
+    assert(WindowLevelText.value(from: text, fallback: -1) == value, text)
+}
+for text in ["", " ", "-", "40 HU", "\u{664}\u{660} HU", "\u{56DB}\u{5341}", "\u{BD}"] {
+    assert(WindowLevelText.value(from: text, fallback: .nan).isNaN && WindowLevelText.width(from: text, fallback: .nan).isNaN, text)
+}
 
 // A width may be fractional but never zero. This is where the old
 // intValue-then-guard path turned 0.5 into 1.
@@ -127,9 +142,112 @@ item = menu.index('NSLocalizedString("Set WL/WW manually"')
 assert 'action: NSSelectorFromString("SetWLWW:")' in menu[item:item + 160], (
     'Set WL/WW manually must open the manual sheet, not the preset sheet')
 
+
+
+def method(swift, declaration):
+    start = swift.index('    ' + declaration)
+    return swift[start:swift.index('\n    }\n', start) + 7]
+
+
+window3d = window3d_swift.read_text()
+sheets = r'''import AppKit
+
+struct Range { var from: Float, to: Float }
+enum WindowLevel {
+    static func range(level: Float, width: Float) -> Range { Range(from: level - width / 2, to: level + width / 2) }
+    static func window(from: Float, to: Float) -> (level: Float, width: Float) { ((from + to) / 2, to - from) }
+}
+enum ThreeDWindowLevelSheet {
+    static func range(level: Float, width: Float) -> Range { WindowLevel.range(level: level, width: width) }
+    static func levelAndWidth(from: Float, to: Float) -> (level: Float, width: Float) { WindowLevel.window(from: from, to: to) }
+}
+enum IsiXPreferences { struct WindowLevelPreset { var level: Float, width: Float } }
+enum ViewerSender { static func tag(_ sender: Any?) -> Int { sender as? Int ?? 0 } }
+@MainActor final class Sheet {
+    var closed = 0
+    func orderOutAndEndSheet(returnCode: NSApplication.ModalResponse) { closed += 1 }
+}
+@MainActor final class Presets {
+    var entries: [String]? = []
+    func set(_ preset: IsiXPreferences.WindowLevelPreset, named name: String) { entries?.append("\(name) \(preset.level) \(preset.width)") }
+    func write(to store: Int) {}
+}
+@MainActor final class ImageView {
+    var window: [Float] = []
+    func setWLWW(_ level: Float, _ width: Float) { window = [level, width] }
+}
+extension Notification.Name { static let OsirixUpdateWLWWMenu = Notification.Name("menu") }
+@MainActor final class Menus { func announce(_ name: Notification.Name, current: String?, presetsChanged: Bool) {} }
+@MainActor final class Viewer {
+    let horos_wl: NSTextField? = NSTextField(), horos_ww: NSTextField? = NSTextField(), horos_newName: NSTextField? = NSTextField()
+    let horos_wlset: NSTextField? = NSTextField(), horos_wwset: NSTextField? = NSTextField()
+    let horos_fromset: NSTextField? = NSTextField(), horos_toset: NSTextField? = NSTextField()
+    let horos_addWLWWWindow: Sheet? = Sheet(), horos_imageView: ImageView? = ImageView()
+    var horos_curWLWWMenu: String?
+}
+
+@MainActor final class Sheets2D {
+    let viewer = Viewer(), storedPresets = Presets(), menus = Menus(), preferences = 0
+''' + method(viewer_window_level, 'func updateSetWindowSheet(') + method(viewer_window_level, 'func endPresetNamingSheet(') + r'''}
+
+@MainActor final class Sheets3D {
+    struct Graph { let preferences = 0 }
+    let windowLevelPresets = Presets(), processGraph = Graph(), view = ImageView()
+    let wlOutlet: NSTextField? = NSTextField(), wwOutlet: NSTextField? = NSTextField(), newNameOutlet: NSTextField? = NSTextField()
+    let wlsetOutlet: NSTextField? = NSTextField(), wwsetOutlet: NSTextField? = NSTextField()
+    let fromsetOutlet: NSTextField? = NSTextField(), tosetOutlet: NSTextField? = NSTextField()
+    let addWLWWWindowOutlet: Sheet? = Sheet()
+    var currentWLWWMenu: String?
+    func setWLWW(_ level: Float, _ width: Float) { view.setWLWW(level, width) }
+    func announceWindowLevelName() {}
+''' + method(window3d, 'func updateSetWLWW(') + method(window3d, 'func endNameWLWW(') + r'''}
+
+@MainActor func check(_ sheet: String, set: [NSTextField?], name: [NSTextField?], view: ImageView, presets: Presets, naming: Sheet,
+                      update: (Int) -> Void, end: (Int) -> Void) {
+    func type(_ fields: [NSTextField?], _ texts: [String]) { for (field, text) in zip(fields, texts) { field!.stringValue = text } }
+    func expect(_ condition: Bool, _ message: String) {
+        if !condition { print("FAIL: \(sheet): \(message)"); exit(1) }
+    }
+    type(set, ["\u{664}\u{660}", "\u{664}\u{660}\u{660}", "", ""]); update(0)
+    expect(view.window == [40, 400] && set[2]!.stringValue == "-160" && set[3]!.stringValue == "240", "Arabic digits set \(view.window)")
+    for texts in [["", "400"], ["40", "400 HU"], ["abc", ""]] {
+        type(set, texts); update(0)
+        expect(view.window == [40, 400], "\(texts) changed the window to \(view.window)")
+    }
+    type(set, ["40", "400", "", "300"]); update(1)
+    expect(view.window == [40, 400] && set[0]!.stringValue == "40", "a range without a number changed the window to \(view.window)")
+    set[2]!.stringValue = "\u{FF0D}\u{FF11}\u{FF10}\u{FF10}"; update(1)
+    expect(view.window == [100, 400], "a full-width range set \(view.window)")
+
+    type(name, ["40", "", "Mine"]); end(1)
+    expect(presets.entries == [] && naming.closed == 0 && view.window == [100, 400], "a preset without a width was saved: \(presets.entries!)")
+    end(0)
+    expect(presets.entries == [] && naming.closed == 1, "Cancel did not close the sheet")
+    type(name, ["\u{96A}\u{966}", "\u{96A}\u{966}\u{966}"]); end(1)
+    expect(presets.entries == ["Mine 40.0 400.0"] && naming.closed == 2, "Hindi digits saved \(presets.entries!)")
+}
+
+@main struct Check {
+    @MainActor static func main() {
+        let flat = Sheets2D(), viewer = flat.viewer, volume = Sheets3D()
+        check("2D viewer", set: [viewer.horos_wlset, viewer.horos_wwset, viewer.horos_fromset, viewer.horos_toset],
+              name: [viewer.horos_wl, viewer.horos_ww, viewer.horos_newName], view: viewer.horos_imageView!, presets: flat.storedPresets,
+              naming: viewer.horos_addWLWWWindow!, update: flat.updateSetWindowSheet, end: flat.endPresetNamingSheet)
+        check("3D windows", set: [volume.wlsetOutlet, volume.wwsetOutlet, volume.fromsetOutlet, volume.tosetOutlet],
+              name: [volume.wlOutlet, volume.wwOutlet, volume.newNameOutlet], view: volume.view, presets: volume.windowLevelPresets,
+              naming: volume.addWLWWWindowOutlet!, update: volume.updateSetWLWW, end: volume.endNameWLWW)
+        print("PASS: the sheets read the digits of other scripts, and a field without a number changes no window and saves no preset")
+    }
+}
+'''
+
 with tempfile.TemporaryDirectory(prefix='horos-window-level-text-') as tmp:
     p = Path(tmp)
     (p / 'main.swift').write_text(main)
     subprocess.run(['swiftc', str(root / 'Horos/Sources/WindowLevelText.swift'),
                     str(p / 'main.swift'), '-o', str(p / 'test')], check=True)
     subprocess.run([str(p / 'test')], check=True)
+    (p / 'Sheets.swift').write_text(sheets)
+    subprocess.run(['swiftc', '-parse-as-library', str(root / 'Horos/Sources/WindowLevelText.swift'),
+                    str(p / 'Sheets.swift'), '-o', str(p / 'sheets')], check=True)
+    subprocess.run([str(p / 'sheets')], check=True)

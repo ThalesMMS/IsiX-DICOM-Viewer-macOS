@@ -69,6 +69,16 @@ import Foundation
         if allocated != 8 && allocated != 16 {
             throw cropFailure("\(allocated) bits per sample is not handled here")
         }
+        // Two or four pixels share their color samples in native 4:2:2 and
+        // 4:2:0 data, which has fewer bytes than samples per pixel says.
+        let photometric = dataset.firstString(forTag: DicomFileTag.photometricInterpretation).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        if photometric.contains("_422") || photometric.contains("_420") {
+            throw cropFailure(String(format: NSLocalizedString("The colors of this image are shared between neighboring pixels (%@), and a crop cannot be cut out of it.",
+                                                               comment: "Export Cropped Series: why an image is refused; the photometric interpretation"),
+                                     photometric.trimmingCharacters(in: .whitespaces)))
+        }
+        var planar: UInt16 = 0
+        dataset.getUInt16(&planar, forTag: CropTag.planarConfiguration, index: 0)
 
         let inside = CroppedImageGeometry.rectangleInside(columns: Int(columns), rows: Int(rows), column: Int(column),
                                                           row: Int(row), width: Int(width), height: Int(height))
@@ -81,39 +91,25 @@ import Foundation
         guard let pixels = dataset.bytes(forTag: DicomFileTag.pixelData) else {
             throw cropFailure("that file has no pixel data")
         }
-        let bytesPerPixel = Int(allocated / 8) * Int(samples)
-        let frames = pixels.count / (Int(rows) * Int(columns) * bytesPerPixel)
-        if frames == 0 { throw cropFailure("the pixel data is shorter than one frame") }
-
-        var cropped = Data(count: frames * cropWidth * cropHeight * bytesPerPixel)
-        let rowLength = cropWidth * bytesPerPixel
-        pixels.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
-            cropped.withUnsafeMutableBytes { (output: UnsafeMutableRawBufferPointer) in
-                guard let from = input.baseAddress, let to = output.baseAddress else { return }
-                for frame in 0..<frames {
-                    let frameStart = from + frame * Int(rows) * Int(columns) * bytesPerPixel
-                    for y in 0..<cropHeight {
-                        memcpy(to + (frame * cropHeight + y) * rowLength,
-                               frameStart + ((top + y) * Int(columns) + left) * bytesPerPixel, rowLength)
-                    }
-                }
-            }
-        }
+        let rectangle = CropRectangle(column: left, row: top, width: cropWidth, height: cropHeight)
+        guard let cropped = pixels.withUnsafeBytes({
+            CroppedImageGeometry.samples($0, columns: Int(columns), rows: Int(rows), bytesPerSample: Int(allocated / 8),
+                                         samples: Int(samples), planar: samples > 1 && planar == 1, rectangle: rectangle)
+        }) else { throw cropFailure("the pixel data is shorter than one frame") }
 
         // The new first pixel is somewhere else, and everything measured against this
         // image depends on saying so.
-        func numbers(_ tag: UInt32) -> [NSNumber]? {
-            guard let text = dicomFileString(dataset.stringArray(forTag: tag), .utf8) else { return nil }
-            return text.components(separatedBy: "\\").map { NSNumber(value: ($0 as NSString).doubleValue) }
+        if let position = numbers(DicomFileTag.imagePositionPatient, in: dataset),
+           let moved = croppedPosition(position, orientation: numbers(DicomFileTag.imageOrientationPatient, in: dataset),
+                                       spacing: numbers(DicomFileTag.pixelSpacing, in: dataset), to: rectangle) {
+            put(moved, DicomFileTag.imagePositionPatient, in: dataset)
         }
-        if let position = numbers(DicomFileTag.imagePositionPatient),
-           let orientation = numbers(DicomFileTag.imageOrientationPatient),
-           let spacing = numbers(DicomFileTag.pixelSpacing),
-           let moved = CroppedImageGeometry.position(position: position, orientation: orientation, spacing: spacing,
-                                                     column: left, row: top), moved.count == 3 {
-            put(String(format: "%.6f\\%.6f\\%.6f", moved[0].doubleValue, moved[1].doubleValue, moved[2].doubleValue),
-                DicomFileTag.imagePositionPatient, in: dataset)
-        }
+        try movePositionsOfFrames(in: dataset, to: rectangle)
+        cropUltrasoundRegions(in: dataset, to: rectangle)
+        moveShutter(in: dataset, to: rectangle)
+        // The overlays have the size of the whole image, and what they draw
+        // outside the rectangle would still be in the file.
+        for group in stride(from: UInt16(0x6000), through: 0x601E, by: 2) { dataset.removeAllElements(ofGroup: group) }
 
         _ = try? dataset.putUInt16(UInt16(truncatingIfNeeded: cropHeight), forTag: DicomFileTag.rows)
         _ = try? dataset.putUInt16(UInt16(truncatingIfNeeded: cropWidth), forTag: DicomFileTag.columns)
@@ -150,6 +146,123 @@ import Foundation
         }
     }
 
+    /// The numbers of `tag`, or nil when it is absent or empty.
+    private static func numbers(_ tag: UInt32, in item: IsiXDCMTKItem) -> [NSNumber]? {
+        guard let text = dicomFileString(item.stringArray(forTag: tag), .utf8), text.length > 0 else { return nil }
+        return text.components(separatedBy: "\\").map { NSNumber(value: ($0 as NSString).doubleValue) }
+    }
+
+    /// The position of the rectangle's first pixel, as the file states it.
+    private static func croppedPosition(_ position: [NSNumber], orientation: [NSNumber]?, spacing: [NSNumber]?,
+                                        to rectangle: CropRectangle) -> String? {
+        guard let orientation, let spacing,
+              let moved = CroppedImageGeometry.position(position: position, orientation: orientation, spacing: spacing,
+                                                        column: rectangle.column, row: rectangle.row), moved.count == 3 else { return nil }
+        return String(format: "%.6f\\%.6f\\%.6f", moved[0].doubleValue, moved[1].doubleValue, moved[2].doubleValue)
+    }
+
+    /// Moves the position each frame has in the functional groups of an
+    /// enhanced object, by the orientation and the spacing of that frame, and
+    /// that of each detector of a nuclear medicine object. Fails when a frame
+    /// has a position that cannot be moved: it would place the crop where the
+    /// whole image was.
+    private static func movePositionsOfFrames(in dataset: IsiXDCMTKItem, to rectangle: CropRectangle) throws {
+        let shared = dataset.item(at: 0, ofSequence: DicomFileTag.sharedFunctionalGroupsSequence)
+        let frames = items(of: DicomFileTag.perFrameFunctionalGroupsSequence, in: dataset)
+        let unplaced = NSLocalizedString("The position of a frame of this file cannot be worked out for the crop: its orientation or its pixel spacing is missing.",
+                                         comment: "Export Cropped Series: why a multiframe file is refused")
+
+        for (positions, position, orientations, orientation) in [
+            (DicomFileTag.planePositionSequence, DicomFileTag.imagePositionPatient,
+             DicomFileTag.planeOrientationSequence, DicomFileTag.imageOrientationPatient),
+            (DicomFileTag.planePositionVolumeSequence, DicomFileTag.imagePositionVolume,
+             DicomFileTag.planeOrientationVolumeSequence, DicomFileTag.imageOrientationVolume)] {
+
+            /// The position of `item` for `frame`, whose own groups come before the shared ones.
+            func movedPosition(of item: IsiXDCMTKItem, for frame: IsiXDCMTKItem?) throws -> String? {
+                guard let place = numbers(position, in: item) else { return nil }
+                func value(_ tag: UInt32, _ sequence: UInt32) -> [NSNumber]? {
+                    for group in [frame, shared] {
+                        if let item = group?.item(at: 0, ofSequence: sequence), let found = numbers(tag, in: item) { return found }
+                    }
+                    return numbers(tag, in: dataset)
+                }
+                guard let text = croppedPosition(place, orientation: value(orientation, orientations),
+                                                 spacing: value(DicomFileTag.pixelSpacing, CropTag.pixelMeasuresSequence), to: rectangle) else {
+                    throw cropFailure(unplaced)
+                }
+                return text
+            }
+
+            var inheriting: [IsiXDCMTKItem?] = []
+            for frame in frames {
+                if let own = frame.item(at: 0, ofSequence: positions), let text = try movedPosition(of: own, for: frame) {
+                    put(text, position, in: own)
+                } else {
+                    inheriting.append(frame)
+                }
+            }
+            if let common = shared?.item(at: 0, ofSequence: positions) {
+                // One position for every frame, which stays one only if it moves alike for all of them.
+                let places = Set(try (inheriting.isEmpty ? [nil] : inheriting).map { try movedPosition(of: common, for: $0) })
+                guard places.count == 1, let place = places.first else { throw cropFailure(unplaced) }
+                if let place { put(place, position, in: common) }
+            }
+        }
+
+        for detector in items(of: CropTag.detectorInformationSequence, in: dataset) {
+            if let position = numbers(DicomFileTag.imagePositionPatient, in: detector),
+               let text = croppedPosition(position, orientation: numbers(DicomFileTag.imageOrientationPatient, in: detector),
+                                          spacing: numbers(DicomFileTag.pixelSpacing, in: dataset), to: rectangle) {
+                put(text, DicomFileTag.imagePositionPatient, in: detector)
+            }
+        }
+    }
+
+    /// The calibrated regions of an ultrasound image, in pixels of the crop.
+    /// Those outside the rectangle go, or a measure would take their scale.
+    private static func cropUltrasoundRegions(in dataset: IsiXDCMTKItem, to rectangle: CropRectangle) {
+        let sequence = CropTag.ultrasoundRegions
+        var left = 0
+        for (index, item) in items(of: sequence, in: dataset).enumerated().reversed() {
+            func value(_ tag: UInt32) -> Int? { numbers(tag, in: item)?.first?.intValue }
+            guard let minX = value(CropTag.regionMinX), let minY = value(CropTag.regionMinY),
+                  let maxX = value(CropTag.regionMaxX), let maxY = value(CropTag.regionMaxY),
+                  let region = CroppedUltrasoundRegion(minX: minX, minY: minY, maxX: maxX, maxY: maxY,
+                                                       referenceX: value(CropTag.regionReferenceX),
+                                                       referenceY: value(CropTag.regionReferenceY)).cropped(to: rectangle) else {
+                dataset.removeItem(at: index, ofSequence: sequence)
+                continue
+            }
+            left += 1
+            for (tag, value) in [(CropTag.regionMinX, region.minX), (CropTag.regionMinY, region.minY),
+                                 (CropTag.regionMaxX, region.maxX), (CropTag.regionMaxY, region.maxY),
+                                 (CropTag.regionReferenceX, region.referenceX), (CropTag.regionReferenceY, region.referenceY)] {
+                if let value { put(String(value), tag, in: item) }
+            }
+        }
+        if left == 0 { dataset.removeElement(forTag: sequence) }
+    }
+
+    /// The display shutter hides what is outside a shape given in pixels of
+    /// the image: the edges of a rectangle, the centre of a circle and the
+    /// vertices of a polygon, these two as row and column.
+    private static func moveShutter(in dataset: IsiXDCMTKItem, to rectangle: CropRectangle) {
+        for (tag, offsets) in [(0x0018_1602, [rectangle.column]), (0x0018_1604, [rectangle.column]),
+                               (0x0018_1606, [rectangle.row]), (0x0018_1608, [rectangle.row]),
+                               (0x0018_1610, [rectangle.row, rectangle.column]),
+                               (0x0018_1620, [rectangle.row, rectangle.column])] as [(UInt32, [Int])] {
+            guard let values = numbers(tag, in: dataset) else { continue }
+            put(values.enumerated().map { String($1.intValue - offsets[$0 % offsets.count]) }.joined(separator: "\\"), tag, in: dataset)
+        }
+    }
+
+    private static func items(of sequence: UInt32, in item: IsiXDCMTKItem) -> [IsiXDCMTKItem] {
+        var items: [IsiXDCMTKItem] = []
+        while let next = item.item(at: items.count, ofSequence: sequence) { items.append(next) }
+        return items
+    }
+
     private static func cropFailure(_ reason: String) -> NSError {
         NSError(domain: "HorosCrop", code: 1, userInfo: [NSLocalizedDescriptionKey: reason])
     }
@@ -167,4 +280,18 @@ import Foundation
             _ = try? item.putString(raw.bindMemory(to: CChar.self).baseAddress!, forTag: tag)
         }
     }
+}
+
+/// The attributes only the crop reads.
+private enum CropTag {
+    static let planarConfiguration: UInt32 = 0x0028_0006
+    static let pixelMeasuresSequence: UInt32 = 0x0028_9110
+    static let detectorInformationSequence: UInt32 = 0x0054_0022
+    static let ultrasoundRegions: UInt32 = 0x0018_6011
+    static let regionMinX: UInt32 = 0x0018_6018
+    static let regionMinY: UInt32 = 0x0018_601A
+    static let regionMaxX: UInt32 = 0x0018_601C
+    static let regionMaxY: UInt32 = 0x0018_601E
+    static let regionReferenceX: UInt32 = 0x0018_6020
+    static let regionReferenceY: UInt32 = 0x0018_6022
 }

@@ -103,7 +103,7 @@ facade = body(retrieve_and_view, 'func changeImageData(_ f: NSMutableArray!, _ d
 check('horosSeriesLoad.show(GivenSeries(pixels: f, files: d, volume: v), newViewerWindow: newViewerWindow)' in facade,
       '-changeImageData:::: does not hand the series to the viewer\'s series load')
 series_load = root / 'Horos/Sources/ViewerSeriesLoad.swift'
-change = body(series_load, 'private func keepPosition(previous: Previous, sameSeries: Bool, orientation: (equal: Bool, newIsSet: Bool), previousLocation: Float)')
+change = body(series_load, 'private func keepPosition(previous: Previous, sameSeries: Bool, orientation: (equal: Bool, newIsSet: Bool), previousPlace: PlaceShown?) -> Bool')
 peer_at = change.find('Try to find another viewer')
 peer = change[peer_at:peer_at + 900] if peer_at >= 0 else ''
 

@@ -105,7 +105,7 @@ for view in ('axView', 'saView', 'saViewOpposite', 'coView'):
     if 'standardView(position:' not in swift_body(f'    func {view}(_ sender: Any?) {{'):
         failures.append(f'-{view}: does not keep the chosen angle')
 restore = swift_body('    func set3DStateDictionary(_ dict: [AnyHashable: Any]?) {', state)
-if restore.find('viewAngle = (angle as? NSNumber)?.doubleValue ?? 0') < restore.find('projectionMode = (projection as? NSNumber)?.int32Value ?? 0'):
+if not 0 < restore.find('projectionMode = savedNumber(projection)?.int32Value ?? 0') < restore.find('viewAngle = savedNumber(angle)?.doubleValue ?? 0'):
     failures.append('a saved angle must be restored after its projection mode')
 if 'forKey: "ViewAngle" as NSString' not in swift_body('    func get3DStateDictionary() -> NSMutableDictionary? {', state):
     failures.append('the angle is not saved with the 3D state')
@@ -133,7 +133,7 @@ endoscopy = source('Horos/Sources/EndoscopyViewer.swift')
 for needle in ('private let ViewAngleToolbarItemIdentifier = "ViewAngle"',
                'ViewAngleControl.reveal(item: ViewAngleToolbarItemIdentifier, in: toolbar, after: ShadingToolbarItemIdentifier,',
                'NSToolbarItem.Identifier(ViewAngleToolbarItemIdentifier),', 'ViewAngleToolbarItemIdentifier,\n',
-               'if let savedAngle { vrView?.setViewAngle(savedAngle) }'):
+               'if vrView?.projectionMode() != 2 {\n            vrView?.setProjectionMode(2) // endoscopy mode\n        }'):
     if needle not in endoscopy:
         failures.append(f'the Endoscopy lost: {needle.strip()}')
 

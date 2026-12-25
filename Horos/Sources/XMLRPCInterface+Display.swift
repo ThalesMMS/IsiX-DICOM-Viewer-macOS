@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXDatabase
 import IsiXDICOMNetwork
 import IsiXPreferences
 
@@ -205,6 +206,14 @@ extension XMLRPCInterface {
         }
     }
 
+    /// Names in the log the identifiers a request is refused for: sent as a
+    /// number, say, instead of text. Their values are the patient's, and stay
+    /// out of it.
+    private static func logUnreadable(_ names: [String], _ method: String) {
+        if names.isEmpty { return }
+        NSLog("--- XML-RPC %@ refused: %@ must be sent as text", method as NSString, names.joined(separator: ", ") as NSString)
+    }
+
     // MARK: DisplayStudy
 
     /// Method: DisplayStudy
@@ -247,6 +256,7 @@ extension XMLRPCInterface {
     private func findStudies(_ paramDict: NSDictionary?, in database: DicomDatabase) throws -> NSDictionary? {
         let identifiers = RISRequestRules.StudyIdentifiers { Self.parameter(paramDict, $0) }
         guard let predicate = identifiers.predicate else {
+            Self.logUnreadable(identifiers.unreadable, "DisplayStudy")
             throw Self.error(withCode: 400) // Bad Request
         }
 
@@ -319,6 +329,7 @@ extension XMLRPCInterface {
     private func displaySeries(_ paramDict: NSDictionary?, in database: DicomDatabase) throws -> NSDictionary? {
         let identifiers = RISRequestRules.SeriesIdentifiers { Self.parameter(paramDict, $0) }
         guard let predicate = identifiers.predicate else {
+            Self.logUnreadable(identifiers.unreadable, "DisplaySeries")
             throw Self.error(withCode: 400) // Bad Request
         }
 
@@ -447,34 +458,49 @@ extension XMLRPCInterface {
         let answer = elements(found)
 
         if command?.isEqual(to: "Delete") ?? false {
-            // The whole study of each object found goes, and nothing brings it
-            // back: whoever sits at this Mac agrees first, whichever way the
-            // request came (the server, a link, a script).
-            var studies: [DicomStudy] = []
-            for object in found {
-                if let study = self.study(for: object as? NSManagedObject), !studies.contains(where: { $0 === study }) {
-                    studies.append(study)
-                }
-            }
-            let count = studies.count
-            let agreed = count == 0 || onMainRunLoopSync {
-                let message = String(format: NSLocalizedString("An XML-RPC request (FindObject with execute = Delete) asks to delete %ld studies from the database. This cannot be undone.", comment: "XML-RPC FindObject: confirmation of a deletion"), count)
-                NSApp.activate()
-                return HorosAlertPanel.runCritical(title: NSLocalizedString("Delete", comment: ""), message: message,
-                                                   defaultButton: NSLocalizedString("Cancel", comment: ""),
-                                                   alternateButton: NSLocalizedString("Delete", comment: ""), otherButton: nil) == HorosAlertPanel.alternateResponse
-            }
-            guard agreed else {
-                NSLog("XML-RPC FindObject: the deletion of %ld studies was declined at this Mac", count)
-                return Self.answer(-1)
-            }
-            for study in studies {
-                database.managedObjectContext.delete(study)
-            }
-            _ = database.save()
+            guard delete(found, in: database) else { return Self.answer(-1) }
         }
 
         return Self.answer(0, answer, forKey: "elements")
+    }
+
+    /// Deletes the whole study of each object found, except the locked ones, as
+    /// the database window does; false when none may go. Nothing brings them
+    /// back: whoever sits at this Mac agrees first, whichever way the request
+    /// came (the server, a link, a script).
+    private func delete(_ found: [Any], in database: DicomDatabase) -> Bool {
+        var studies: [DicomStudy] = []
+        for object in found {
+            if let study = self.study(for: object as? NSManagedObject), !studies.contains(where: { $0 === study }) {
+                studies.append(study)
+            }
+        }
+        let foundCount = studies.count
+        studies.removeAll { $0.lockedStudy?.boolValue ?? false }
+        let count = studies.count, locked = foundCount - count
+        if StudyDeletion.locked(locked, of: foundCount) == .all {
+            NSLog("XML-RPC FindObject: the %ld studies to delete are locked, and stay", locked)
+            return false
+        }
+        let agreed = count == 0 || onMainRunLoopSync {
+            var message = String(format: NSLocalizedString("An XML-RPC request (FindObject with execute = Delete) asks to delete %ld studies from the database. This cannot be undone.", comment: "XML-RPC FindObject: confirmation of a deletion"), count)
+            if locked > 0 {
+                message += "\n\n" + String(format: NSLocalizedString("Locked studies also found, which will not be deleted: %ld.", comment: "XML-RPC FindObject: added to the confirmation of a deletion"), locked)
+            }
+            NSApp.activate()
+            return HorosAlertPanel.runCritical(title: NSLocalizedString("Delete", comment: ""), message: message,
+                                               defaultButton: NSLocalizedString("Cancel", comment: ""),
+                                               alternateButton: NSLocalizedString("Delete", comment: ""), otherButton: nil) == HorosAlertPanel.alternateResponse
+        }
+        guard agreed else {
+            NSLog("XML-RPC FindObject: the deletion of %ld studies was declined at this Mac", count)
+            return false
+        }
+        for study in studies {
+            database.managedObjectContext.delete(study)
+        }
+        _ = database.save()
+        return true
     }
 
     // MARK: Telling why nothing opened
@@ -501,24 +527,19 @@ extension XMLRPCInterface {
     /// Example: {name: "Today"}
     ///
     /// Response: {error: "0"}
+    ///
+    /// The album is looked for among the rows of the browser's list, which has
+    /// a row of its own before the albums; {error: "-1"} when none has the name.
     @objc(SelectAlbum:error:)
     public func selectAlbum(_ paramDict: NSDictionary?, error: NSErrorPointer) -> NSDictionary? {
-        onRequestDatabase(error) { database in
-            try self.selectAlbum(paramDict, in: database)
-        }
-    }
-
-    private func selectAlbum(_ paramDict: NSDictionary?, in database: DicomDatabase) throws -> NSDictionary? {
-        guard let name = RISRequestRules.nonEmptyText(Self.parameter(paramDict, "name")) else {
-            throw Self.error(withCode: 400) // Bad Request
-        }
-        let albums = (database.albums() ?? []) as NSArray
-        for index in 0..<albums.count {
-            if ((albums.object(at: index) as AnyObject).value(forKey: "name") as? NSString)?.isEqual(to: name) ?? false {
-                performSelector(onMainThread: #selector(selectAlbum(atIndex:)), with: NSNumber(value: index), waitUntilDone: false)
-                return Self.answer(0)
+        Self.answering(error) {
+            guard let name = RISRequestRules.nonEmptyText(Self.parameter(paramDict, "name")) else {
+                throw Self.error(withCode: 400) // Bad Request
             }
+            let selected = onMainRunLoopSync { [processGraph] in
+                processGraph.browserWindow?.browser.selectAlbum(withName: name) ?? false
+            }
+            return Self.answer(selected ? 0 : -1)
         }
-        return Self.answer(-1)
     }
 }

@@ -69,7 +69,7 @@ if '!completion.everythingArrived && onlyUnoffered' not in get:
     failures.append('a C-GET whose only failures are classes it does not offer still says «Get Failed»')
 adapter = read('Horos/Sources/Adapters/DCMTK/IsiXDCMTKQueryRetrieveSCU.mm').decode('utf-8', 'replace')
 contexts = block(adapter, '- (OFCondition)addPresentationContextsForAbstractSyntax:')
-if not contexts or '1.3.12.2.1107.5.99.3.10' in contexts or contexts.count('ASC_addPresentationContext(') != 2:
+if not contexts or '1.3.12.2.1107.5.99.3.10' in contexts or contexts.count('ASC_addPresentationContext(') != 4:
     failures.append('the C-GET presentation contexts changed')
 
 driver = r'''

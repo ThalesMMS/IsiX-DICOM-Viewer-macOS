@@ -40,7 +40,10 @@ reconstructs exactly, and checks with the preference on and off:
 6. the application and the helper both take the policy from UseJPEGColorSpace,
    and the viewer and the change of representation both apply it.
 
-    python3 tests/test-decompress-jpeg-colour.py [--products DIR] [--helper PATH] [--also DIR]
+    python3 tests/test-decompress-jpeg-colour.py [--products DIR] [--helper PATH] [--also DIR] [--fragments DIR]
+
+--fragments writes synthetic multiframe instances in a new folder for navigation
+in the app, and checks the same reader in random and sequential order. Needs FFmpeg.
 
 --helper runs another helper (the negative controls: one that does not decode by
 the Photometric Interpretation fails 1 and 2, one that ignores the JFIF and
@@ -136,8 +139,10 @@ if ('forKey: DatabasePreferences.useJPEGColorSpace.name' not in app_swift
         or 'useJPEGColorSpace = PreferenceKey<Bool>("UseJPEGColorSpace"' not in catalog or 'IsiXDCMTKCodecs.markersDecideColour = ' not in app_swift
         or 'HorosJPEGMarkersDecideColour().store(' not in app_text):
     failures.append('the application does not take the JPEG marker policy from UseJPEGColorSpace')
-for path in ('Horos/Sources/Adapters/DCMTK/HorosDCMTKObject.mm', 'Horos/Sources/HorosDICOMRepresentation.h'):
-    if 'HorosJPEGDecodingColour colour(' not in (root / path).read_bytes().decode('latin1'):
+# The reader applies it to the frame's own copy of the pixel module, the transcoding to the dataset.
+for path, policy in (('Horos/Sources/Adapters/DCMTK/HorosDCMTKObject.mm', 'new HorosJPEGDecodingColour(&header, syntax, sequence)'),
+                     ('Horos/Sources/HorosDICOMRepresentation.h', 'HorosJPEGDecodingColour colour(')):
+    if policy not in (root / path).read_bytes().decode('latin1'):
         failures.append(f'{path} does not apply the JPEG marker policy')
 
 # ---- Lossless JPEG (process 14, selection value 1), written here -----------------------
@@ -257,32 +262,100 @@ def element(group, number, vr, value):
 
 
 def jpeg_dicom(path, sop, stream, width, height, components, allocated, stored, photometric,
-               syntax=b'1.2.840.10008.1.2.4.70'):
+               syntax=b'1.2.840.10008.1.2.4.70', fragments=None):
     sop_class = b'1.2.840.10008.5.1.4.1.1.7'  # secondary capture
+    if fragments:
+        sop_class += b'.2'  # multiframe grayscale byte
     body = element(0x0002, 0x0001, b'OB', b'\0\1') + element(0x0002, 0x0002, b'UI', sop_class) \
         + element(0x0002, 0x0003, b'UI', sop) + element(0x0002, 0x0010, b'UI', syntax) \
         + element(0x0002, 0x0012, b'UI', b'1.2.826.0.1.3680043.10.1028')
     meta = element(0x0002, 0x0000, b'UL', struct.pack('<I', len(body))) + body
-    data = element(0x0008, 0x0016, b'UI', sop_class) + element(0x0008, 0x0018, b'UI', sop) \
+    description = b''
+    if fragments:
+        description = element(0x0008, 0x0020, b'DA', b'20261217') \
+            + element(0x0008, 0x0030, b'TM', b'120000')
+    data = element(0x0008, 0x0016, b'UI', sop_class) + element(0x0008, 0x0018, b'UI', sop) + description \
         + element(0x0008, 0x0060, b'CS', b'OT') + element(0x0010, 0x0010, b'PN', b'SYNTHETIC^JPEGCOLOUR') \
         + element(0x0010, 0x0020, b'LO', b'SYN-1028') \
         + element(0x0020, 0x000D, b'UI', b'1.2.826.0.1.3680043.10.1028.1') \
-        + element(0x0020, 0x000E, b'UI', b'1.2.826.0.1.3680043.10.1028.2') \
+        + element(0x0020, 0x000E, b'UI', sop + b'.1' if fragments else b'1.2.826.0.1.3680043.10.1028.2') \
         + element(0x0028, 0x0002, b'US', struct.pack('<H', components)) \
         + element(0x0028, 0x0004, b'CS', photometric)
     if components > 1:
         data += element(0x0028, 0x0006, b'US', struct.pack('<H', 0))
+    if fragments:
+        data += element(0x0028, 0x0008, b'IS', b'3')
     data += element(0x0028, 0x0010, b'US', struct.pack('<H', height)) \
         + element(0x0028, 0x0011, b'US', struct.pack('<H', width)) \
         + element(0x0028, 0x0100, b'US', struct.pack('<H', allocated)) \
         + element(0x0028, 0x0101, b'US', struct.pack('<H', stored)) \
         + element(0x0028, 0x0102, b'US', struct.pack('<H', stored - 1)) \
         + element(0x0028, 0x0103, b'US', struct.pack('<H', 0))
-    fragment = stream + (b'\0' if len(stream) % 2 else b'')
-    data += struct.pack('<HH2sHI', 0x7FE0, 0x0010, b'OB', 0, 0xFFFFFFFF) \
-        + struct.pack('<HHI', 0xFFFE, 0xE000, 0) + struct.pack('<HHI', 0xFFFE, 0xE000, len(fragment)) + fragment \
-        + struct.pack('<HHI', 0xFFFE, 0xE0DD, 0)
+    data += struct.pack('<HH2sHI', 0x7FE0, 0x0010, b'OB', 0, 0xFFFFFFFF)
+    for fragment in fragments or [b'', stream]:
+        fragment += b'\0' * (len(fragment) % 2)
+        data += struct.pack('<HHI', 0xFFFE, 0xE000, len(fragment)) + fragment
+    data += struct.pack('<HHI', 0xFFFE, 0xE0DD, 0)
     path.write_bytes(b'\0' * 128 + b'DICM' + meta + data)
+
+
+def fragmented_frames(reader, directory):
+    directory.mkdir()
+    width, height = 64, 48
+    originals = [bytes((x * 7 + y * 13 + n * 71) % 256 for y in range(height) for x in range(width))
+                 for n in range(3)]
+
+    def ffmpeg(data, *options):
+        return subprocess.run(['ffmpeg', '-v', 'error', *options, 'pipe:1'], input=data,
+                              capture_output=True, check=True, timeout=30).stdout
+
+    for codec, uid in [('jpeg', 70), ('jpegls', 80), ('jpeg2000', 90)]:
+        streams = []
+        for frame in originals:
+            if codec == 'jpeg':
+                encoded = lossless_jpeg(frame, width, height, 1, 8, [1])
+            else:
+                options = ['-format', 'j2k', '-pred', '1'] if codec == 'jpeg2000' else []
+                encoded = ffmpeg(frame, '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', f'{width}x{height}',
+                                 '-i', 'pipe:0', '-c:v', codec, *options, '-f', 'image2pipe')
+            decoded = ffmpeg(encoded, '-f', 'image2pipe', '-c:v', 'mjpeg' if codec == 'jpeg' else codec,
+                             '-i', 'pipe:0', '-pix_fmt', 'gray', '-f', 'rawvideo')
+            assert decoded == frame, f'{codec}: independent decode'
+            streams.append(encoded)
+        paths = []
+        for case, mode in enumerate(('duplicate', 'truncated', 'empty', 'offsets')):
+            offsets, items = [], []
+            for i, stream in enumerate(streams):
+                offsets.append(sum(8 + len(item) + len(item) % 2 for item in items))
+                if mode == 'truncated' and i == 1:
+                    stream = stream[:len(stream)//2]
+                count = 2 + i
+                cuts = [len(stream) * step // count & ~1 for step in range(count)] + [len(stream)]
+                if i == 1 and mode == 'empty' and len(stream) % 2:
+                    cuts[-2] = len(stream) - 1  # EOI/EOC split before the final padded byte
+                items.extend(stream[a:b] for a, b in zip(cuts, cuts[1:]))
+            if mode == 'duplicate':
+                offsets[1] = offsets[2]
+            table = b'' if mode == 'empty' else struct.pack('<III', *offsets)
+            path = directory / f'{codec}-{mode}.dcm'
+            jpeg_dicom(path, f'1.2.826.0.1.3680043.10.1028.4.{uid}.{case}'.encode(), None, width, height,
+                       1, 8, 8, b'MONOCHROME2', f'1.2.840.10008.1.2.4.{uid}'.encode(), [table, *items])
+            paths.append(path)
+        result = subprocess.run([reader, *paths], env=dict(os.environ, HOROS_TEST_FRAME_ORDER='1'),
+                                check=True, timeout=90, capture_output=True)
+        lines = result.stdout.decode().splitlines()
+        assert len(lines) == 4 * 6, result.stderr.decode()
+        for i, path in enumerate(paths):
+            for j, frame in enumerate([2, 0, 1, 0, 1, 2]):
+                line = lines[6*i+j]
+                if i < 2 and frame == 1:
+                    if line != 'unreadable':
+                        failures.append(f'{path.name}: invalid frame returned pixels')
+                elif i >= 2 and line != f'{height} {width} 1 {originals[frame].hex()}':
+                    failures.append(f'{path.name}: incorrect frame {frame} at step {j}')
+        if result.stderr.count(b'cannot decode frame 1') < 4:
+            failures.append(f'{codec}: no diagnostic for invalid frame')
+        print(codec, 'stream lengths', list(map(len, streams)))
 
 
 WIDTH = HEIGHT = 16
@@ -350,6 +423,17 @@ int main(int argc, char **argv) { @autoreleasepool {
         NSString *path = [NSString stringWithUTF8String: argv[i]];
         DCMObject *object = [HorosDCMTKObject objectWithContentsOfFile: path];
         DCMPixelDataAttribute *attribute = (DCMPixelDataAttribute*) [object attributeWithName:@"PixelData"];
+        if (getenv("HOROS_TEST_FRAME_ORDER")) {
+            for (int index : {2, 0, 1, 0, 1, 2}) {
+                NSData *pixels = [attribute decodeFrameAtIndex:index];
+                if (!pixels) { puts("unreadable"); continue; }
+                printf("%d %d %d ", attribute.rows, attribute.columns, attribute.samplesPerPixel);
+                const unsigned char *bytes = (const unsigned char *)pixels.bytes;
+                for (NSUInteger n = 0; n < pixels.length; ++n) printf("%02x", bytes[n]);
+                puts("");
+            }
+            continue;
+        }
         NSData *frame = [attribute decodeFrameAtIndex: 0];
         if (object == nil || frame == nil) { printf("%s\tunreadable\n", argv[i]); continue; }
         [frame writeToFile: [path stringByAppendingString: @".frame"] atomically: NO];
@@ -394,6 +478,8 @@ with tempfile.TemporaryDirectory(prefix='horos-decompress-jpeg-colour-') as fold
         assert hashlib.sha256(helper.read_bytes()).digest() == hashlib.sha256(selected_helper.read_bytes()).digest()
     (work / 'read.m').write_text(program)
     compile_reader(products, work / 'read.m', work / 'bin/read', work)
+    if '--fragments' in args:
+        fragmented_frames(work / 'bin/read', Path(args[args.index('--fragments') + 1]))
 
     def read(paths, preference=True):
         environment = dict(os.environ)

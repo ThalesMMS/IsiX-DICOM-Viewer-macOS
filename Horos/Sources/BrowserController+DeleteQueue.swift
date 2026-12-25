@@ -41,7 +41,7 @@ import AppKit
 
 // The selectors of the delete queue of the browser, which plugins and the
 // timer of the browser call. The queue is DatabaseDeleteQueue, in the folder of
-// the database the browser shows, which the browser keeps so that any thread
+// each originating database, which the browser keeps so that any thread
 // reaches it; what is done with it, and the Q&R listener's error file read on
 // the same timer, is StudyDeletionJob's.
 
@@ -82,6 +82,6 @@ extension BrowserController {
     /// Queues a file for deletion; from any thread.
     @objc(addFileToDeleteQueue:)
     nonisolated func addFile(toDeleteQueue file: String!) {
-        if let file { transferState.deleteQueue.add(file) }
+        if let file { transferState.deleteQueue.add(file, in: horos_databaseBaseDirPath) }
     }
 }

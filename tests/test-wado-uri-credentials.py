@@ -11,8 +11,16 @@
   from a server that demands `Authorization: Basic` (UTF-8) with a password
   holding '@', ':', '/' and a non-ASCII letter. Without the credential the
   same server refuses every request.
+- refused: a password the server refuses with 401 and a Basic challenge goes
+  once per instance, and once from the Locations test: the system's default
+  answer to the challenge sends the same request again, which counts twice
+  against an account's lockout. The instances are missing for HTTP 401, and
+  not for a cancelled request.
 - redirect: a redirect to another origin (host and port) arrives without
   Authorization; one to the same origin keeps it.
+- unused: a node removed from the list, or a list put in place of another, takes
+  the Keychain items no node names any more; one another node still names stays.
+  A Keychain that refuses keeps its item, and the log does not name it.
 - cookie: the session is ephemeral: a cookie set during one pass is not sent
   by the retry pass.
 """
@@ -70,6 +78,23 @@ if 'downloader.authorization = authorization' not in retrieve or retrieve.count(
         or retrieve.count('wadoDownloader(authorization: authorization)') != 3:
     failures.append('a WADO downloader of WADORetrieve does not carry the credential')
 
+# A retrieve of several studies: a credential the node refused to one of them is
+# remembered for the others, and forgotten with the retrieve. What the downloader
+# does with it is in test-wado-network-log.py.
+if 'if let refusedCredentials { downloader.refusedCredentials = refusedCredentials }' not in retrieve \
+        or 'if refusedCredentials?.contains(node: NodeRequestLimiter.wadoKey(forServer: parameters), authorization: authorization) == true {' not in retrieve:
+    failures.append('a study asks a node that refused its credential to an earlier study of the same retrieve')
+for name, given in (('QueryController+Retrieve', 'object.refusedCredentials = getRefusals?.credentials\n'),
+                    ('QueryController+Network', 'object.refusedCredentials = refusedCredentials\n'),
+                    ('XMLRPCInterface+Retrieve', 'study.refusedCredentials = refusedCredentials\n')):
+    loop = (ROOT / f'Horos/Sources/{name}.swift').read_text()
+    subject = given.split('.')[0]
+    at = loop.find(given)
+    if at < 0 or not at < loop.find(f'{subject}.move(', at) < loop.find(f'{subject}.refusedCredentials = nil\n', at):
+        failures.append(f'{name}: the studies of one retrieve do not share the credentials their node refused')
+    elif 'let refusedCredentials' in loop and loop.rfind('let refusedCredentials = WADORefusedCredentials()', 0, at) > loop.rfind(f'for case let {subject} as DCMTKQueryNode in studies', 0, at):
+        failures.append(f'{name}: the refused credentials are forgotten with each study')
+
 # --- harness ----------------------------------------------------------------
 values = {}
 for node in ast.parse((ROOT / 'tests/test-activity-progress-window.py').read_text()).body:
@@ -91,6 +116,7 @@ EXPECTED = 'Basic ' + base64.b64encode(f'{USERNAME}:{PASSWORD}'.encode('utf-8'))
 DRIVER = r'''
 import Cocoa
 import IsiXDICOMNetwork
+import Security
 // The process graph the downloader reads its preferences from.
 final class ProcessGraph: Sendable {
     static let process = ProcessGraph()
@@ -125,6 +151,34 @@ let memory = Memory()
             print(moved == 0 && memory.items.isEmpty ? "argument-ok" : "argument-written")
             return
         }
+        if mode == "unused" {
+            func node(_ name: String, _ credential: String?) -> PropertyListValue {
+                .dictionary(["Description": .string(name)].merging(credential.map { ["WADOCredential": .string($0)] } ?? [:]) { $1 })
+            }
+            let made = try (0..<3).map { try DICOMwebCredentials.store(kind: .basic, username: "u\($0)", secret: "SYNTHETIC", headerName: "") }
+            func left() -> [Int] { made.indices.filter { memory.items[made[$0]] != nil } }
+            let (first, second, shared, twin, plain) = (node("first", made[0]), node("second", made[1]), node("shared", made[2]),
+                                                        node("twin", made[2]), node("plain", nil))
+            var steps: [[Int]] = []
+            // Nothing leaves with the order of the nodes, one without a credential, or one of two that share it.
+            WADOCredentials.removeUnused(before: [first, second, shared, twin, plain], after: [twin, shared, second, first])
+            WADOCredentials.removeUnused(before: [first, second, shared, twin], after: [first, second, twin])
+            steps.append(left())
+            // A node is deleted.
+            WADOCredentials.removeUnused(before: [first, second, twin], after: [second, twin])
+            steps.append(left())
+            // Another list takes the place of this one, with one of its nodes.
+            DICOMwebCredentials.backend.delete = { _ in throw DICOMwebCredentials.failure(errSecInteractionNotAllowed) }
+            WADOCredentials.removeUnused(before: [second, twin], after: [node("renamed", made[1]), plain])
+            steps.append(left())
+            DICOMwebCredentials.backend.delete = { id in memory.items[id] = nil }
+            WADOCredentials.removeUnused(before: [second, twin], after: [node("renamed", made[1]), plain])
+            steps.append(left())
+            WADOCredentials.removeUnused(before: [second, node("typed", "not an identifier")], after: [])
+            steps.append(left())
+            print(String(data: try JSONSerialization.data(withJSONObject: ["made": made, "steps": steps]), encoding: .utf8)!)
+            return
+        }
         let suite = "wado-credentials-test-" + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -153,13 +207,20 @@ let memory = Memory()
         try FileManager.default.createDirectory(atPath: args[2] + "/incoming", withIntermediateDirectories: true)
         UserDefaults.standard.set(1, forKey: "WADORetryAttempts")
         UserDefaults.standard.set(1, forKey: "WADOMaximumConcurrentDownloads")
+        let refused = WADOCredentials.basicAuthorization(username: "USERNAME", password: "refused")
+        if mode == "probe" {
+            let error = WADODownload.probe(URL(string: args[1] + "/probe?requestType=WADO")!, authorization: refused, timeout: 10)
+            print(String(data: try JSONSerialization.data(withJSONObject: ["error": error?.localizedDescription ?? ""]), encoding: .utf8)!)
+            return
+        }
         let downloader = WADODownload()
         downloader.showErrorMessage = false
-        downloader.authorization = mode == "none" ? nil : authorization
+        downloader.authorization = mode == "none" ? nil : mode == "refused" ? refused : authorization
         let urls = ["1", "2"].map { URL(string: args[1] + "/" + mode + "?requestType=WADO&objectUID=" + $0)! }
         downloader.WADODownload(urls)
         print(String(data: try JSONSerialization.data(withJSONObject: [
             "received": downloader.countOfSuccesses,
+            "detail": downloader.manifest?.logDetail(limit: 20) ?? "",
             "userinfo": urls.contains { $0.user != nil || $0.password != nil }]), encoding: .utf8)!)
     }
 }
@@ -261,6 +322,13 @@ with tempfile.TemporaryDirectory(prefix='wado-uri-credentials-') as directory:
         if migrated['noneAuthorization'] != '':
             failures.append('a node without credentials has an Authorization')
 
+        unused = run([str(executable), base, str(work / 'unused'), 'unused'])
+        told = json.loads(unused.stdout.splitlines()[-1])
+        if told['steps'] != [[0, 1, 2], [1, 2], [1, 2], [1], []]:
+            failures.append(f"the Keychain items left as the nodes change are {told['steps']}")
+        if unused.stderr.count('could not be removed from the Keychain') != 1 or any(i in unused.stderr for i in told['made']):
+            failures.append('an item the Keychain keeps is not told, or is named in the log')
+
         argument = subprocess.run([str(executable), base, str(work / 'argument'), 'argument',
                                    '-SERVERS', '({WADOUsername="u";WADOPassword="SYNTHETIC";})'],
                                   capture_output=True, text=True, timeout=60)
@@ -276,6 +344,15 @@ with tempfile.TemporaryDirectory(prefix='wado-uri-credentials-') as directory:
         result, seen = drive('none')
         if result['received'] != 0 or not seen or any(r['authorization'] for r in seen):
             failures.append('the fixture let a request without credentials through; the Basic check proves nothing')
+
+        result, seen = drive('refused')
+        if result['received'] != 0 or len(seen) != 2:
+            failures.append(f'two instances refused with 401 took {len(seen)} requests, not one each')
+        if 'HTTP 401' not in result['detail']:
+            failures.append(f"a refused password is not told as HTTP 401: {result['detail']}")
+        result, seen = drive('probe')
+        if len(seen) != 1 or 'HTTP 401' not in result['error']:
+            failures.append(f"the Locations test sent {len(seen)} requests with a refused password: {result['error']}")
 
         result, seen = drive('redirect-cross')
         landing = [r for r in seen if r['mode'] == 'landing']
@@ -308,5 +385,5 @@ for failure in failures:
     print('FAIL:', failure)
 if not failures:
     print('PASS: no credentials in WADO URLs; Keychain migration; Basic in UTF-8 with @ : /; '
-          'no Authorization across origins; ephemeral session')
+          'a refused password sent once; no Authorization across origins; ephemeral session')
 sys.exit(1 if failures else 0)

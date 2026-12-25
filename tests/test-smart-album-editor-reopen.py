@@ -6,9 +6,17 @@
    `modality CONTAINS "XYZ"` came back as `modality CONTAINS nil`. It is now
    kept as stored; a CS tag without a list opens on its user-defined item,
    where it had no item and hid the value.
+   The row on a modality looks for a whole code of the study's list, as the
+   default albums do: `modality CONTAINS "CT"` also kept OCT and IVOCT. It
+   reopens as one row, alone, beside others and inside an "any of", and so do
+   the default albums. `modality CONTAINS "CT"` still opens, and is written
+   again as the whole code. What each filter keeps is asked of an SQLite store.
 2. The "is <date>" row writes `date BETWEEN {CAST(…), CAST(…)}`, which the row
    template refused: the album opened in the SQL mode. It now matches and
-   reopens as "is" with the day it names.
+   reopens as "is" with the day it names. The last day of a month ended on
+   the first of the same month, and the row matched nothing: the day now ends
+   before the next midnight, whose studies are the next day's, and an album
+   with the reversed pair is written again with the right end.
 3. integersFormatter and decimalsFormatter took each other's mono formatter.
    Each takes its own. Both accept "1.5", so no field changes behaviour.
 4. O2DicomPredicateEditor made by -initWithFrame: raised when released, removing
@@ -16,10 +24,26 @@
    guards it; the check stays so it does not come back.
 5. O21Year, a "within" tag, was 12 where the others are negative. It is -12.
 6. The row on a study state takes its codes from the list of states the user
-   edits. It stores the state's number and shows its name, so a row on any
+   edits. It compares the state's number, `stateText == n`, and shows its
+   name, so a row on any
    state of the list reopens on that state: the three after "validated", a
    state the user renamed, a state the user added. A number the list does
-   not have, or no longer has, stays the user-defined item's value.
+   not have, or no longer has, stays the user-defined item's value. An album
+   on `stateText CONTAINS n`, which among twelve states also found those with
+   n among their digits, opens on the same row and, unedited, keeps the
+   studies in state n alone.
+7. The row on a text left blank: "is" keeps the studies whose text is empty or
+   absent, and reopens as one row; "is not" the others; "contains", "begins
+   with" and "ends with" leave the studies as they are. All five wrote
+   `== "" AND == nil` with their operator, which no study met for "is" and
+   the store refused for the last three. Such an album reopens as the row.
+8. A filter the rows cannot show whole - the count of the ROI and segmentation
+   criterion, NOT, ANY - opens in the text mode with all of it. The first beside
+   another criterion raised in the grouping of the conditions, a comparison of
+   no key being asked its key, and the sheet did not open; the others opened in
+   the rows, which rewrote the filter without what they do not show. The sheet
+   itself is opened here, SmartWindowController and its nib, set before its
+   window is asked for as the study list does (test-smart-album-sheet.py).
 
 The editor's sources are compiled as they are, with a double for N2Debug and
 for the tag dictionaries (the DCMTK adapter's HorosDICOMDictionaries, which the
@@ -80,6 +104,10 @@ if b'unifiedLogv' in read('Horos/Sources/O2DicomPredicateEditorView.swift'):
 uses_states = b'StudyStates.' in read('Horos/Sources/O2DicomPredicateEditorCodeStrings.swift')
 if uses_states:
     SWIFT += ['StudyStates', 'StudyStatesEditor', 'PreferencesSource']
+# The sheet, where the revision gives it the database window it is opened from.
+uses_sheet = uses_states and b'browserWindow: BrowserWindowGraph?)' in read('Horos/Sources/SmartWindowController.swift')
+if uses_sheet:
+    SWIFT += ['SmartWindowController', 'StudyContentPredicates']
 # The value representations (DCM_AE...): the IsiXDICOMDataset module's, or
 # DCMAttribute.h's, the dataset model of the DCMTK adapter or of the DCM
 # framework with its tag headers, in a revision that still had it.
@@ -249,7 +277,7 @@ struct BrowserDatabaseSource: Sendable {
     static let process = BrowserDatabaseSource(processGraph: ProcessGraph.process)
 }
 
-final class DicomDatabase: NSObject {
+public final class DicomDatabase: NSObject {
     var isReadOnly: Bool { false }
     var managedObjectContext: NSManagedObjectContext? { nil }
     var dataBaseDirPath: String! { nil }
@@ -261,7 +289,7 @@ final class DicomStudy: NSManagedObject {
     var studyInstanceUID: String! { nil }
     var reportURL: String! { nil }
     func archiveValidatedReportAsDICOMPDF() {}
-    func writeReportPDF(atPath path: String?) throws {}
+    func writeReportPDF(atPath path: String?, fromItsSR: Bool) throws {}
 }
 
 enum StudyDocumentError {
@@ -270,13 +298,128 @@ enum StudyDocumentError {
     }
 }
 
+@MainActor final class StudyReports {
+    func convertsItsSR(of study: DicomStudy?) -> Bool { false }
+}
+
 final class BrowserController: NSWindowController {
+    let reports = StudyReports()
     var database: DicomDatabase? { nil }
     var horos_databaseOutline: NSOutlineView? { nil }
     func databaseSelection() -> [Any]! { nil }
     func setDatabaseValue(_ object: Any!, item: Any!, forKey key: String!) {}
     func databaseOpenStudy(_ item: NSManagedObject!) {}
 }
+'''
+
+# What SmartWindowController.swift names of the application beyond them.
+sheet_doubles = r'''
+public final class DicomAlbum: NSObject {}
+
+extension DicomDatabase {
+    func albumEntity() -> Any! { nil }
+    func studyEntity() -> Any! { nil }
+    func objects(forEntity entity: Any!) -> [Any]! { [] }
+    func objects(forEntity entity: Any!, predicate: NSPredicate!, error: Void) throws -> [Any] { [] }
+}
+
+@MainActor final class BrowserWindowGraph {
+    let browser: BrowserController
+    init(browser: BrowserController) { self.browser = browser }
+}
+
+extension ProcessGraph {
+    @MainActor var browserWindow: BrowserWindowGraph? { nil }
+}
+
+extension BrowserController {
+    var testPredicate: NSPredicate? { get { nil } set {} }
+    func smartAlbumPredicateString(_ format: String!) -> NSPredicate! { nil }
+    func outlineViewRefresh() -> String! { nil }
+}
+
+enum BrowserOlderInstanceVariables {
+    @MainActor static func smartAlbumSheetLoaded(_ window: NSWindow?, name: NSTextField?, editor: NSPredicateEditor?, in browser: BrowserController?) {}
+}
+
+enum HorosAlertPanel {
+    @discardableResult static func runInformational(title: String?, message: String?, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int { 1 }
+    @discardableResult static func runCritical(title: String?, message: String?, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int { 1 }
+}
+
+extension NSWindowController {
+    func loadWindowReadingCatalog() -> Bool { false }
+}
+'''
+
+# 8. The sheet on a filter, where the harness can open it.
+sheet_main = r'''
+let content = StudyContentPredicates.roiOrSegmentationFormat
+let common = "modality CONTAINS \"MR\""
+
+/// The sheet as the study list opens it: `format` is the album's filter, nil
+/// for a new album.
+func sheet(_ format: String?) -> SmartWindowController {
+    let controller = SmartWindowController(database: DicomDatabase(), browserWindow: nil)
+    controller.name = "Album"
+    if let format { controller.predicate = NSPredicate(format: format) }
+    if controller.window == nil { fail("the sheet has no window") }
+    settle()
+    return controller
+}
+/// What the sheet does by itself after an event.
+func settle() { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
+
+func contentBox(_ controller: SmartWindowController) -> NSButton? {
+    controller.window?.contentView?.subviews.compactMap { $0 as? NSButton }.first { $0.action == #selector(SmartWindowController.toggleContentCriterion(_:)) }
+}
+func check(_ controller: SmartWindowController, mode: Int, box: Bool, filter: String, _ what: String) {
+    if controller.mode != mode { fail("\(what): the sheet is in mode \(controller.mode), not \(mode)") }
+    if contentBox(controller)?.state != (box ? .on : .off) { fail("\(what): the ROI box is \(contentBox(controller)?.state == .on ? "on" : "off")") }
+    let expected = NSPredicate(format: filter).predicateFormat
+    if controller.predicate?.predicateFormat != expected { fail("\(what): the filter is `\(controller.predicate?.predicateFormat ?? "none")`, not `\(expected)`") }
+}
+
+for format in ["(\(common)) AND \(content)", "\(common) AND name CONTAINS[c] \"A\" AND \(content)"] {
+    let stored = NSPredicate(format: format)
+    if let raised = HorosObjCException.caught({
+        _ = albums.match(for: stored)
+        if albums.reallyMatch(for: stored) { fail("the rows say they show `\(format)`") }
+        albums.objectValue = stored
+    }) { fail("`\(format)` raises in the editor: \(raised)") }
+}
+
+// An album is opened, and saved as it is.
+for (format, mode, box) in [("(\(common)) AND \(content)", 1, true), (content, 1, true),
+                            ("\(common) AND NOT (modality CONTAINS \"CT\")", 1, false), ("NOT (\(common))", 1, false),
+                            ("ANY series.modality == \"MR\"", 1, false), ("\(common) AND ANY series.modality == \"MR\"", 1, false),
+                            (common, 0, false), ("\(common) AND name CONTAINS[c] \"A\" AND date >= $NSDATE_WEEK", 0, false)] {
+    check(sheet(format), mode: mode, box: box, filter: format, "an album on `\(format)`")
+}
+
+// An album with the last day of a month reversed, opened and saved as it is.
+check(sheet("\(common) AND " + reversed("date", lastDays[0])), mode: 0, box: false,
+      filter: "\(common) AND " + written("date") { $0.operatorTag = equalTo; $0.dateValue = lastDays[0] as NSDate }, "an album on a reversed day")
+
+// The box taken off gives the other criterion back.
+let opened = sheet("(\(common)) AND \(content)")
+contentBox(opened)?.state = .off
+opened.toggleContentCriterion(contentBox(opened))
+settle()
+check(opened, mode: 1, box: false, filter: common, "the box taken off")
+
+// A new album: a row, then the box; and the text written by hand.
+let new = sheet(nil)
+if new.mode != 0 || contentBox(new)?.state != .off { fail("a new album does not open on its rows with the box off") }
+new.predicate = NSPredicate(format: common)
+settle()
+check(new, mode: 0, box: false, filter: common, "a row of a new album")
+contentBox(new)?.state = .on
+new.toggleContentCriterion(contentBox(new))
+settle()
+check(new, mode: 1, box: true, filter: "\(common) AND \(content)", "the box after a row")
+new.predicateFormat = common
+check(new, mode: 1, box: false, filter: common, "the criterion deleted from the text")
 '''
 
 # 6. The rows on a study state, where the revision has the list.
@@ -290,24 +433,32 @@ func codePopUp(_ row: O2DicomPredicateEditorView) -> NSPopUpButton? {
 /// reopens on the state, shown by `name`.
 func stateRow(_ number: Int, named name: String, _ what: String) {
     let format = written("stateText") { $0.codeStringTag = number + 1 }
-    if format != "stateText CONTAINS \(number)" {
+    if format != "stateText == \(number)" {
         fail("\(what): the row on state \(number) writes `\(format)`")
         return
     }
-    guard let row = reopen(format, what).first else { return }
-    if row.codeStringTag != number + 1 { fail("\(what): `\(format)` reopens on item \(row.codeStringTag), not \(number + 1)") }
-    if valueField(row) != nil { fail("\(what): `\(format)` reopens with a user-defined value field") }
-    let shown = codePopUp(row)?.selectedItem?.title
-    if shown != name { fail("\(what): `\(format)` reopens showing \(shown ?? "no state"), not \(name)") }
+    // As it is written, and as an earlier version wrote it from the list and
+    // from digits typed before the list had the state.
+    for stored in [format, "stateText CONTAINS \(number)", "stateText CONTAINS \"\(number)\""] {
+        guard let row = reopen(stored, as: format, what).first else { continue }
+        if row.codeStringTag != number + 1 { fail("\(what): `\(stored)` reopens on item \(row.codeStringTag), not \(number + 1)") }
+        if valueField(row) != nil { fail("\(what): `\(stored)` reopens with a user-defined value field") }
+        let shown = codePopUp(row)?.selectedItem?.title
+        if shown != name { fail("\(what): `\(stored)` reopens showing \(shown ?? "no state"), not \(name)") }
+    }
 }
 
 /// A number the list does not have: the user-defined item, with the number.
 func numberOutsideTheStates(_ number: Int, _ what: String) {
-    let format = "stateText CONTAINS \(number)"
-    guard let row = reopen(format, what).first else { return }
+    let whole = "stateText == \(number)"
     let count = StudyStates.names.count
-    if row.codeStringTag != count + 1 { fail("\(what): `\(format)` reopens on item \(row.codeStringTag), not user-defined (\(count + 1))") }
-    if valueField(row)?.stringValue != "\(number)" { fail("\(what): `\(format)` reopens with the value field showing \(valueField(row)?.stringValue ?? "nothing")") }
+    let typed = written("stateText") { $0.codeStringTag = count + 1; $0.stringValue = "\(number)" as NSString }
+    if typed != whole { fail("\(what): the number typed writes `\(typed)`") }
+    for format in [whole, "stateText CONTAINS \(number)"] {
+        guard let row = reopen(format, as: whole, what).first else { continue }
+        if row.codeStringTag != count + 1 { fail("\(what): `\(format)` reopens on item \(row.codeStringTag), not user-defined (\(count + 1))") }
+        if valueField(row)?.stringValue != "\(number)" { fail("\(what): `\(format)` reopens with the value field showing \(valueField(row)?.stringValue ?? "nothing")") }
+    }
 }
 
 // The list of a new installation: the five states every version has had and
@@ -346,6 +497,20 @@ StudyStates.save(edited)
 numberOutsideTheStates(9, "a state the user removed")
 stateRow(8, named: "State 8", "the last state left")
 
+// Twelve states: the album on a state keeps its studies alone, as the row
+// writes it and as an earlier version did.
+while StudyStates.names.count < 12 {
+    edited.append()
+    StudyStates.save(edited)
+}
+for number in 0..<12 {
+    stateRow(number, named: StudyStates.names[number], "one of twelve states")
+    for format in [written("stateText") { $0.codeStringTag = number + 1 }, "stateText CONTAINS \(number)"] {
+        let states = kept(format).compactMap(\.state)
+        if states != [number] { fail("`\(format)` keeps the studies in the states \(states), not \(number)") }
+    }
+}
+
 StudyStates.save(.standard)
 if StudyStates.list != .standard { fail("the list is not put back as it was") }
 stateRow(6, named: "distributed", "a state whose name was put back")
@@ -353,6 +518,7 @@ stateRow(6, named: "distributed", "a state whose name was put back")
 
 main = r'''
 import AppKit
+import CoreData
 
 final class N2PopUpMenu: NSObject {
     static func popUpContextMenu(_ menu: NSMenu, with event: NSEvent, for view: NSPopUpButton, with font: NSFont?) -> NSWindow? { nil }
@@ -402,9 +568,10 @@ func comparisons(_ p: NSPredicate?) -> [String] {
     return p.map { [$0.predicateFormat] } ?? []
 }
 
-/// The album's path: the stored text parsed, matched, shown and read back.
+/// The album's path: the stored text parsed, matched, shown and read back, as
+/// `expected` when the rows write it in another form.
 @discardableResult
-func reopen(_ format: String, in editor: O2DicomPredicateEditor = albums, _ what: String) -> [O2DicomPredicateEditorView] {
+func reopen(_ format: String, as expected: String? = nil, in editor: O2DicomPredicateEditor = albums, _ what: String) -> [O2DicomPredicateEditorView] {
     let stored = NSPredicate(format: format)
     if !editor.reallyMatch(for: stored) {
         fail("\(what): the editor refuses `\(format)`, and the album opens in the SQL mode")
@@ -413,7 +580,7 @@ func reopen(_ format: String, in editor: O2DicomPredicateEditor = albums, _ what
     editor.objectValue = stored
     editor.reloadPredicate()
     let back = comparisons(editor.objectValue as? NSPredicate)
-    let expected = comparisons(stored)
+    let expected = comparisons(expected.map { NSPredicate(format: $0) } ?? stored)
     if back != expected {
         fail("\(what): `\(format)` reopens as `\(back.joined(separator: " AND "))`")
     }
@@ -435,20 +602,137 @@ func written(_ keyPath: String, _ set: (O2DicomPredicateEditorView) -> Void) -> 
 // 1. Codes outside the list.
 let modalityCount = O2DicomPredicateEditorCodeStrings.codeStrings(for: O2DicomPredicateEditorView(frame: .zero).tag(withKeyPath: "modality")).count
 let userDefined = written("modality") { $0.codeStringTag = modalityCount + 1; $0.stringValue = "XYZ" }
-if userDefined != "modality CONTAINS \"XYZ\"" { fail("the user-defined modality row writes `\(userDefined)`") }
+/// The row on a modality, a whole code of the study's list in any case.
+func wholeCode(_ code: String) -> String { StudyListPredicate.modality(code, insensitive: true).predicateFormat }
+if userDefined != wholeCode("XYZ") { fail("the user-defined modality row writes `\(userDefined)`") }
+if written("modality", { $0.codeStringTag = modalityCount + 1 }) != "TRUEPREDICATE" { fail("the user-defined modality row left blank is a condition") }
 // The states are numbered from 0, so their count is the first number the list
 // does not have: 7 was one while the states were five.
 let stateCount = O2DicomPredicateEditorCodeStrings.codeStrings(for: O2DicomPredicateEditorView(frame: .zero).tag(withKeyPath: "stateText")).count
-for (format, shown) in [(userDefined, "XYZ"), ("modality CONTAINS 5", "5"), ("stateText CONTAINS \(stateCount)", "\(stateCount)")] {
+for (format, again, shown) in [(userDefined, userDefined, "XYZ"), ("modality CONTAINS \"XYZ\"", userDefined, "XYZ"),
+                               ("modality CONTAINS 5", wholeCode("5"), "5"),
+                               ("stateText CONTAINS \(stateCount)", "stateText == \(stateCount)", "\(stateCount)")] {
     let tag = format.hasPrefix("modality") ? "modality" : "stateText"
     let count = O2DicomPredicateEditorCodeStrings.codeStrings(for: O2DicomPredicateEditorView(frame: .zero).tag(withKeyPath: tag)).count
-    guard let row = reopen(format, "a code outside the list").first else { continue }
+    guard let row = reopen(format, as: again, "a code outside the list").first else { continue }
     if row.codeStringTag != count + 1 { fail("`\(format)` reopens on item \(row.codeStringTag), not user-defined (\(count + 1))") }
     if valueField(row)?.stringValue != shown { fail("`\(format)` reopens with the value field showing \(valueField(row)?.stringValue ?? "nothing")") }
 }
-for format in ["modality CONTAINS \"CT\"", "stateText CONTAINS 2"] {
-    if let row = reopen(format, "a listed code").first, valueField(row) != nil { fail("`\(format)` reopens with a user-defined value field") }
+for (format, again) in [("modality CONTAINS \"CT\"", wholeCode("CT")), ("stateText CONTAINS 2", "stateText == 2")] {
+    if let row = reopen(format, as: again, "a listed code").first, valueField(row) != nil { fail("`\(format)` reopens with a user-defined value field") }
 }
+
+// The studies a filter keeps, in a store as the database's.
+let model = NSManagedObjectModel()
+let entity = NSEntityDescription()
+entity.name = "Study"
+entity.properties = [("number", NSAttributeType.integer32AttributeType), ("modality", .stringAttributeType),
+                     ("stateText", .integer32AttributeType), ("comment", .stringAttributeType)].map { (name, type) in
+    let attribute = NSAttributeDescription()
+    (attribute.name, attribute.attributeType, attribute.isOptional) = (name, type, true)
+    return attribute
+}
+model.entities = [entity]
+let coordinator = NSPersistentStoreCoordinator(managedObjectModel: model)
+_ = try! coordinator.addPersistentStore(ofType: NSSQLiteStoreType, configurationName: nil,
+                                        at: URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("studies.sqlite"))
+let context = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+context.persistentStoreCoordinator = coordinator
+struct Kept { let modality: String?, state: Int?, comment: String? }
+func addStudies(_ values: [[String: Any]]) {
+    for value in values {
+        let study = NSManagedObject(entity: entity, insertInto: context)
+        study.setValuesForKeys(value)
+        study.setValue(context.insertedObjects.count, forKey: "number")
+    }
+    try! context.save()
+}
+/// What an album on `format` lists, which is also its count, in both forms
+/// the application reads its filter.
+func kept(_ format: String) -> [Kept] {
+    var found: [[Kept]] = []
+    let now = Date()
+    for form in 0..<2 {
+        let request = NSFetchRequest<NSManagedObject>(entityName: "Study")
+        request.sortDescriptors = [NSSortDescriptor(key: "number", ascending: true)]
+        if let raised = HorosObjCException.caught({
+            request.predicate = form == 0 ? SmartAlbumDateVariables(now: now, timeZone: .current).predicate(ofFormat: format)
+                : AlbumCatalog<Int>.predicate(forSmartAlbumFilter: format, now: now as NSDate, start: now as NSDate, timeZone: .current)
+            let studies = (try? context.fetch(request)) ?? []
+            if (try? context.count(for: request)) != studies.count { fail("`\(format)` lists and counts different studies") }
+            found.append(studies.map {
+                Kept(modality: $0.value(forKey: "modality") as? String, state: $0.value(forKey: "stateText") as? Int, comment: $0.value(forKey: "comment") as? String)
+            })
+        }) {
+            fail("the search of `\(format)` raises: \(raised)")
+            return []
+        }
+    }
+    if found[0].map({ "\($0)" }) != found[1].map({ "\($0)" }) { fail("`\(format)` keeps other studies in the list than in the portal") }
+    return found[0]
+}
+addStudies(["CT", "OCT", "IVOCT", "CT\\SR", "US", "IVUS", "PT\\CT", "OPT"].map { ["modality": $0] as [String: Any] })
+addStudies((0..<24).map { ["stateText": $0] as [String: Any] })
+
+// 7. The row on a text left blank, by operator.
+addStudies([["comment": ""], ["comment": "abc"], ["comment": "abc"]])
+let everyStudy = kept("TRUEPREDICATE").count
+let withoutComment = everyStudy - 2
+for (name, tag, format, count) in [("contains", NSComparisonPredicate.Operator.contains, "TRUEPREDICATE", everyStudy),
+                                   ("begins with", .beginsWith, "TRUEPREDICATE", everyStudy), ("ends with", .endsWith, "TRUEPREDICATE", everyStudy),
+                                   ("is", .equalTo, "comment == \"\" OR comment == nil", withoutComment),
+                                   ("is not", .notEqualTo, "comment !=[c] \"\" AND comment !=[c] nil", 2)] {
+    let blank = written("comment") { $0.operatorTag = Int(tag.rawValue); $0.stringValue = "" }
+    if blank != format { fail("\"\(name)\" left blank writes `\(blank)`, not `\(format)`") }
+    if kept(blank).count != count { fail("\"\(name)\" left blank keeps \(kept(blank).count) studies of \(everyStudy), not \(count)") }
+    // As it is written, and as an earlier version wrote it.
+    let former = NSCompoundPredicate(andPredicateWithSubpredicates: ["", nil].map { (text: String?) in
+        NSComparisonPredicate(leftExpression: NSExpression(forKeyPath: "comment"), rightExpression: NSExpression(forConstantValue: text),
+                              modifier: .direct, type: tag, options: .caseInsensitive)
+    }).predicateFormat
+    for stored in format == "TRUEPREDICATE" ? [former] : [format, former] {
+        let shown = reopen(stored, as: format, "a blank text")
+        if shown.count != 1 || shown.first?.operatorTag != Int(tag.rawValue) || shown.first?.stringValue != "" {
+            fail("`\(stored)` reopens as \(shown.count) rows, not as \"\(name)\" left blank")
+        }
+    }
+}
+let blankBeside = "(comment == \"\" OR comment == nil) AND name CONTAINS[c] \"A\""
+if reopen(blankBeside, "a blank text beside another row").count != 2 { fail("`\(blankBeside)` does not reopen as two rows") }
+
+// The row on a modality.
+func modalityRow(_ code: String) -> String {
+    written("modality") { row in row.codeStringTag = row.tag(forCodeString: code) }
+}
+for (code, expected) in [("CT", ["CT", "CT\\SR", "PT\\CT"]), ("US", ["US"]), ("PT", ["PT\\CT"]), ("OCT", ["OCT"])] {
+    let format = modalityRow(code)
+    if kept(format).map(\.modality) != expected { fail("`\(format)` keeps \(kept(format).map { $0.modality ?? "nil" }), not \(expected)") }
+    // As written, in the exact case the list's own filter has, and as an earlier version wrote it.
+    for stored in [format, StudyListPredicate.modality(code).predicateFormat, "modality CONTAINS \"\(code)\""] {
+        let shown = reopen(stored, as: format, "a modality")
+        if shown.count != 1 || shown.first?.codeString(forTag: shown[0].codeStringTag) as? String != code {
+            fail("`\(stored)` reopens as \(shown.count) rows, not as \(code)")
+        }
+    }
+}
+if kept("modality CONTAINS \"CT\"").count != 5 { fail("an album on `modality CONTAINS \"CT\"` changed without being edited") }
+let threeRows = "(\(modalityRow("CT"))) AND date >= $NSDATE_TODAY AND name CONTAINS[c] \"A\""
+if reopen(threeRows, "a modality beside other rows").count != 3 { fail("`\(threeRows)` does not reopen as three rows") }
+let any = NSCompoundPredicate(orPredicateWithSubpredicates: [modalityRow("CT"), "comment == \"\" OR comment == nil", modalityRow("MR")].map { NSPredicate(format: $0) })
+albums.objectValue = NSPredicate(format: any.predicateFormat)
+albums.reloadPredicate()
+if !albums.reallyMatch(for: NSPredicate(format: any.predicateFormat)) || rows(albums).count != 3
+    || (albums.objectValue as? NSPredicate)?.predicateFormat != any.predicateFormat {
+    fail("any of three rows, `\(any.predicateFormat)`, reopens as `\((albums.objectValue as? NSPredicate)?.predicateFormat ?? "nothing")`")
+}
+for (name, filter) in AlbumCatalog<Int>.defaultAlbums {
+    guard let filter else { continue }
+    let again = filter.replacingOccurrences(of: "date >= $NSDATE_YESTERDAY AND date <= $NSDATE_TODAY", with: "date BETWEEN {$NSDATE_YESTERDAY, $NSDATE_TODAY}")
+        .replacingOccurrences(of: "comment != ", with: "comment !=[c] ")
+    let shown = reopen(filter, as: again, "the default album \(name)")
+    if shown.count != (name.contains("day ") ? 2 : 1) { fail("the default album \(name) reopens as \(shown.count) rows") }
+}
+
 if let row = reopen("HarnessCodeWithoutList CONTAINS \"ABC\"", in: dicom, "a CS tag without a list").first,
    valueField(row)?.stringValue != "ABC" {
     fail("a CS tag without a list reopens with the value field showing \(valueField(row)?.stringValue ?? "nothing")")
@@ -467,6 +751,36 @@ for keyPath in ["date", "dateAdded"] {
         if !row.subviews.contains(where: { $0 is NSDatePicker }) { fail("`\(isDay)` reopens without its date picker") }
     }
 }
+// The last day of a month, of a leap February and of a year, beside a day that
+// is none: the filter keeps the studies of the day, its first and last second
+// included, and neither the day before nor the next midnight.
+let lastDays = [(2026, 1, 31), (2026, 2, 28), (2028, 2, 29), (2026, 4, 30), (2025, 12, 31), (2026, 1, 30)].map { (year, month, day) in
+    NSCalendar.current.date(from: DateComponents(year: year, month: month, day: day, hour: 9))!
+}
+/// "KeyPath BETWEEN {start, first of the month}", as a former version wrote it.
+func reversed(_ keyPath: String, _ day: Date) -> String {
+    let start = NSCalendar.current.startOfDay(for: day)
+    let first = NSCalendar.current.dateInterval(of: .month, for: day)!.start
+    return NSPredicate(format: "%K BETWEEN {%@, %@}", keyPath, start as NSDate, first as NSDate).predicateFormat
+}
+for keyPath in ["date", "dateAdded", "dateOpened"] {
+    for day in lastDays {
+        let start = NSCalendar.current.startOfDay(for: day)
+        let next = NSCalendar.current.date(byAdding: .day, value: 1, to: start)!
+        let isDay = written(keyPath) { $0.operatorTag = equalTo; $0.dateValue = day as NSDate }
+        let filter = NSPredicate(format: isDay)
+        for (moment, kept) in [(start, true), (day, true), (next.addingTimeInterval(-1), true), (next, false), (start.addingTimeInterval(-1), false)]
+        where filter.evaluate(with: [keyPath: moment]) != kept {
+            fail("`\(isDay)`, written for \(day), \(kept ? "leaves out" : "keeps") a study of \(moment)")
+        }
+        if reopen(isDay, "the last day of a month").first?.dateValue as Date? != start { fail("`\(isDay)` reopens on another day than \(start)") }
+
+        albums.objectValue = NSPredicate(format: reversed(keyPath, day))
+        albums.reloadPredicate()
+        let corrected = comparisons(albums.objectValue as? NSPredicate)
+        if corrected != [isDay] { fail("the reversed `\(reversed(keyPath, day))` is written again as `\(corrected.joined(separator: " AND "))`") }
+    }
+}
 for format in ["date >= $NSDATE_TODAY", "date BETWEEN {$NSDATE_YESTERDAY, $NSDATE_TODAY}",
                "date BETWEEN {$NSDATE_2DAYS, $NSDATE_YESTERDAY}", "date >= $NSDATE_WEEK",
                written("date") { $0.operatorTag = 1; $0.dateValue = day as NSDate },
@@ -474,7 +788,7 @@ for format in ["date >= $NSDATE_TODAY", "date BETWEEN {$NSDATE_YESTERDAY, $NSDAT
                "name CONTAINS[c] \"SMITH\"", "patientID ==[c] \"42\""] {
     reopen(format, "a row that reopened before")
 }
-reopen(userDefined + " AND " + written("date") { $0.operatorTag = equalTo; $0.dateValue = day as NSDate } + " AND name BEGINSWITH[c] \"A\"",
+reopen("(\(userDefined)) AND " + written("date") { $0.operatorTag = equalTo; $0.dateValue = day as NSDate } + " AND name BEGINSWITH[c] \"A\"",
        "an album of three rows")
 
 // 5. The "within" tags are negative, "the last year" included, and it reopens.
@@ -523,8 +837,9 @@ with tempfile.TemporaryDirectory(prefix='horos-smart-album-reopen-') as tmp:
                  else 'dcmAttributeTag')
     if uses_states:
         # The list the harness edits stays in its own process.
-        main = (harness_defaults.SWIFT + 'import IsiXDatabase\n' + main).replace('print("done")\n', states_main + 'print("done")\n')
-        (p / 'StateDoubles.swift').write_text(process_graph_stand_in.SOURCE + state_doubles)
+        main = (harness_defaults.SWIFT + 'import IsiXDatabase\n' + main).replace(
+            'print("done")\n', states_main + (sheet_main if uses_sheet else '') + 'print("done")\n')
+        (p / 'StateDoubles.swift').write_text(process_graph_stand_in.SOURCE + state_doubles + (sheet_doubles if uses_sheet else ''))
         sources.append(str(p / 'StateDoubles.swift'))
     (p / 'main.swift').write_text(main.replace('row.dcmAttributeTag', 'row.' + swift_tag))
 
@@ -569,8 +884,11 @@ with tempfile.TemporaryDirectory(prefix='horos-smart-album-reopen-') as tmp:
         if build.returncode:
             print(build.stderr[-3000:])
             failures.append('the editor does not compile')
+    if uses_sheet and not failures:
+        (p / 'SmartAlbum.xib').write_bytes(read('Horos/Resources/en.lproj/SmartAlbum.xib'))
+        subprocess.run(['xcrun', 'ibtool', '--compile', str(p / 'SmartAlbum.nib'), str(p / 'SmartAlbum.xib')], check=True, capture_output=True)
     if not failures:
-        done = subprocess.run([str(p / 'test')], capture_output=True, text=True, timeout=120)
+        done = subprocess.run([str(p / 'test'), str(p)], capture_output=True, text=True, timeout=120)
         failures += [line[6:] for line in done.stdout.splitlines() if line.startswith('FAIL: ')]
         if done.returncode or 'done' not in done.stdout.splitlines():
             failures.append(f'the harness stopped with status {done.returncode}: {done.stderr[-500:]}')
@@ -585,4 +903,5 @@ if failures:
     sys.exit(1)
 print('PASS: codes outside the list, "is <date>" and "within the last year" rows reopen as written; '
       + ('rows on a study state reopen on the state, renamed, added or removed; ' if uses_states else '')
+      + ('a filter the rows cannot show whole opens in the text mode, with the ROI box as the filter says; ' if uses_sheet else '')
       + 'each multiplicity formatter takes its own mono formatter; a code-made editor is released cleanly')

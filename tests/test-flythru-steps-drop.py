@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""A drop on the FlyThru steps table moves steps only when it is one.
+"""A drop on the FlyThru steps table moves steps only when it is one, and a
+file replaces the steps only when it has others.
 
 FlyThruStepsArrayController, the steps table's data source, reorders the
 steps by drag and drop. It accepted any drop whose destination was its table:
@@ -28,6 +29,12 @@ class (an array, a string, a marker class whose -initWithCoder: counts its
 runs), an empty set, rows past the steps (7, 2^32 + 1 - which the Int32
 truncation made row 1 - and Int.max - 1), and a destination row outside
 0...count.
+
+The steps are saved nowhere but in the file the user writes. An import used
+to remove them before it read the file, so another property list, a damaged
+one or an empty one left the table empty without a word; and a save that the
+disk refused was not reported. An import now keeps the steps and says so
+unless the file has a list of at least one step, and the writer throws.
 
 `<git revision>` as an optional argument reads the source from that
 revision: the negative control, where the refusals fail.
@@ -90,7 +97,15 @@ final class Camera: NSObject {
     @objc dynamic var previewImage: NSImage?
     let name: String
     init(_ name: String) { self.name = name }
-    init?(dictionary: [AnyHashable: Any]?) { name = "imported" }
+    init?(dictionary: [AnyHashable: Any]?) { name = dictionary?["name"] as? String ?? "imported" }
+}
+
+@MainActor enum HorosAlertPanel {
+    static var messages: [String] = []
+    @discardableResult static func run(title: String?, message: String, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int {
+        messages.append(message)
+        return 1
+    }
 }
 
 class FlyThruAdapter: NSObject {
@@ -229,6 +244,53 @@ refused("destination row -1", valid, row: -1)
 refused("destination row 6 of 5 steps", valid, row: 6)
 refused("destination row 2^32 + 1", valid, row: 4_294_967_297)
 
+// The files. Whatever is not a saved fly-through leaves the steps, and is said.
+let folder = URL(fileURLWithPath: CommandLine.arguments[1])
+@MainActor func imported(_ label: String, _ contents: Data?, _ expected: [String], says: Bool) {
+    reset()
+    HorosAlertPanel.messages = []
+    let url = folder.appendingPathComponent("\(label).xml")
+    if let contents { try! contents.write(to: url) }
+    controller.importFile(url)
+    if steps() != expected { fail("import of \(label): the steps are \(steps()), not \(expected)") }
+    if indexes() != Array(1...Int32(expected.count)) { fail("import of \(label): the camera indexes are \(indexes())") }
+    if HorosAlertPanel.messages.count != (says ? 1 : 0) || says && !HorosAlertPanel.messages[0].contains(url.lastPathComponent) {
+        fail("import of \(label): the user is told \(HorosAlertPanel.messages)")
+    }
+}
+func plist(_ object: Any) -> Data { try! PropertyListSerialization.data(fromPropertyList: object, format: .xml, options: 0) }
+let saved = plist(["Step Cameras": [["name": "a"], ["name": "b"], ["wl": "40"]]])
+imported("another property list", plist(["Presets": [["name": "a"]]]), names, says: true)
+imported("a property list that is an array", plist([["name": "a"]]), names, says: true)
+imported("steps that are no list", plist(["Step Cameras": "a"]), names, says: true)
+imported("steps that are no dictionaries", plist(["Step Cameras": [["name": "a"], "b"]]), names, says: true)
+imported("no steps", plist(["Step Cameras": [String]()]), names, says: true)
+imported("a damaged file", saved.dropLast(40), names, says: true)
+imported("an empty file", Data(), names, says: true)
+imported("a file that is gone", nil, names, says: true)
+imported("a saved fly-through", saved, ["a", "b", "imported"], says: false)
+
+// The writer: the file reads back, and a refusal is thrown and leaves the former file.
+let steps3 = ["Step Cameras": [["name": "x"], ["name": "y"]]] as NSDictionary
+let target = folder.appendingPathComponent("target.xml")
+do {
+    try FlyThruStepsArrayController.write(steps3, to: target)
+    if NSDictionary(contentsOf: target) != steps3 { fail("the file written does not read back") }
+} catch { fail("a file in a folder that can be written: \(error)") }
+let locked = folder.appendingPathComponent("locked")
+try! FileManager.default.createDirectory(at: locked, withIntermediateDirectories: false)
+let kept = locked.appendingPathComponent("kept.xml")
+try! saved.write(to: kept)
+try! FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: locked.path)
+do {
+    try FlyThruStepsArrayController.write(steps3, to: kept)
+    fail("a refused save says nothing")
+} catch {
+    if error.localizedDescription.isEmpty { fail("a refused save gives no reason") }
+}
+try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
+if (try? Data(contentsOf: kept)) != saved { fail("a refused save harms the former file") }
+
 for failure in failures { print("FAIL: \(failure)") }
 print("done")
 exit(failures.isEmpty ? 0 : 1)
@@ -259,7 +321,8 @@ with tempfile.TemporaryDirectory(prefix='horos-flythru-drop-') as tmp:
             print(build.stderr[-3000:])
             failures.append('the steps controller does not compile')
     if not failures:
-        done = subprocess.run([str(p / 'test')], capture_output=True, text=True, timeout=120)
+        (p / 'files').mkdir()
+        done = subprocess.run([str(p / 'test'), str(p / 'files')], capture_output=True, text=True, timeout=120)
         failures += [line[6:] for line in done.stdout.splitlines() if line.startswith('FAIL: ')]
         if 'done' not in done.stdout.splitlines():
             failures.append(f'the harness stopped with status {done.returncode}: {done.stderr[-800:]}')
@@ -269,4 +332,5 @@ for failure in failures:
 if failures:
     sys.exit(1)
 print('PASS: FlyThru steps move only on a drop from their own table with valid rows; external drags, '
-      'bad payloads, empty sets and rows or destinations outside the steps change nothing')
+      'bad payloads, empty sets and rows or destinations outside the steps change nothing; a file replaces '
+      'them only when it has steps, and a refused save is an error')

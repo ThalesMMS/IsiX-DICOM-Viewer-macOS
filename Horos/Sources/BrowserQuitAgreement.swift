@@ -45,16 +45,23 @@ import AppKit
 ///
 /// With `asking` false, when the system ends the session and nobody has to be
 /// there, the two questions are not put and their operations are cancelled, as
-/// the Quit button answers. A full screen window still refuses, and a rebuild
-/// of the index is still waited for: quitting then would leave the index half
-/// written.
+/// the Quit button answers; the drafts of reports are saved, or copied, without
+/// a question. A full screen window still refuses, and so does the copy of an
+/// index to the current model, whose thread goes on working; a rebuild of the
+/// index is still waited for: quitting then would leave the index half written.
 @MainActor struct BrowserQuitAgreement {
     /// Nil before the application has its database window.
     let browser: BrowserController?
+    /// Whether what is refused for a copy made first is a quit that goes on by
+    /// itself after it. The installation of an update, or a move of the database,
+    /// is not: the user asks for it again, or had given it up meanwhile.
+    var goesOnQuitting = false
 
     /// A database move needs the database detached as soon as the user agrees.
     func given(asking: Bool) -> Bool {
         guard allowsQuit(asking: asking) else { return false }
+        // The files being deleted have their paths in the folder about to move.
+        browser?.transferState.deleteQueue.waitForBatch()
         closeViewersAndDetachDatabase()
         return true
     }
@@ -62,7 +69,12 @@ import AppKit
     /// The regular quit can still be refused by AppKit or a busy reader.
     /// Leave the viewers and their databases intact until the gate drains.
     func allowsQuit(asking: Bool) -> Bool {
-        // No database window yet: nothing is under way that a question would
+        // At the launch too, where AppKit asks although a modal session runs.
+        if !DatabaseModelUpgrade.copying.isEmpty {
+            NSSound.beep()
+            return false
+        }
+        // No database window yet: nothing else is under way that a question would
         // protect, and nothing to close or save.
         guard let browser else { return true }
         // Is there a full screen window displayed?
@@ -71,6 +83,8 @@ import AppKit
             return false
         }
         if !DatabaseRebuildService.waitForRebuildsBeforeQuitting() { return false }
+        // ROIs and key images made on a disc: copied, the quit starts over.
+        if asking && !browser.sourceList.discAnnotations.allowsQuit(goesOn: goesOnQuitting) { return false }
         if asking && (ThreadsManager.default()?.threadsCount() ?? 0) > 0 {
             let alert = NSAlert()
             alert.messageText = NSLocalizedString("Background Operations", comment: "")
@@ -78,18 +92,17 @@ import AppKit
             alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
             alert.addButton(withTitle: NSLocalizedString("Quit", comment: ""))
 
-            // The alert closes by itself once the operations have ended.
-            let timer = Timer(timeInterval: 0.3, target: browser, selector: #selector(BrowserController.shouldTerminateCallback(_:)), userInfo: nil, repeats: true)
+            // The modal loop can nest another panel. Identify this window
+            // without retaining its frame past the end of the question.
+            let timer = Timer(timeInterval: 0.3, target: browser,
+                              selector: #selector(BrowserController.shouldTerminateCallback(_:)),
+                              userInfo: ObjectIdentifier(alert.window), repeats: true)
             RunLoop.current.add(timer, forMode: .modalPanel)
             defer { timer.invalidate() }
 
-            let response = alert.runModal()
-
-            if (ThreadsManager.default()?.threadsCount() ?? 0) > 0 && response == .alertFirstButtonReturn {
-                return false
-            }
-
-            // Quitting cancels these threads and gives them time to end.
+            // A Cancel click remains a refusal even when an operation ends
+            // before runModal returns. The timer sends the same code as Quit.
+            guard alert.runModal() == .alertSecondButtonReturn else { return false }
         }
 
         if asking && SendController.sendControllerObjects() > 0 {
@@ -102,7 +115,11 @@ import AppKit
             }
         }
 
-        return true
+        if asking && !ViewerUnstoredROIs.allowsLeaving(ViewerController.viewerRegistry.displayedViewers) { return false }
+
+        // Last, with the viewers and the database still there: a draft is
+        // saved through them.
+        return UnsavedDrafts.allowQuit(asking: asking)
     }
 
     func closeViewersAndDetachDatabase() {
@@ -115,6 +132,8 @@ import AppKit
         FederatedStudySearch.saveOrigins(of: (browser.horos_outlineViewArray ?? []) + (browser.horos_originalOutlineViewArray ?? []),
                                          besides: shown)
         FederatedStudySearch.saveOpenDatabases(besides: shown)
+        browser.reports.isLeavingToQuit = true
+        defer { browser.reports.isLeavingToQuit = false }
         browser.database = nil
     }
 }

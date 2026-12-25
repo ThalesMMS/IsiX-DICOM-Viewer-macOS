@@ -5,8 +5,8 @@
 
 Needs an IsiXPluginKit: the one given, ISIX_PLUGIN_KIT, the framework Xcode
 built in build/Build/Products/<configuration>, or the copy inside the
-development application in build/Development, which is only read. Without one
-it exits with 2, skipped.
+development application in build/Development, which is only read; of these the
+last one built. Without one it exits with 2, skipped.
 
 Transfer Syntax Finder is built against that kit (exported by the tool, or
 given the interface of this checkout's kit sources when the kit is a copy an
@@ -57,7 +57,7 @@ tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 
 ALLOWED_LIBRARY = re.compile(r'^(@rpath/IsiXPluginKit\.framework/Versions/A/IsiXPluginKit'
-                             r'|/usr/lib/(libSystem\.B|libobjc\.A|swift/libswift\w+)\.dylib'
+                             r'|/usr/lib/(libSystem\.B|libobjc\.A|libz\.1|swift/libswift\w+)\.dylib'
                              r'|/System/Library/Frameworks/\w+\.framework/Versions/\w+/\w+)$')
 
 
@@ -77,11 +77,14 @@ def find_kit():
         ROOT / 'build/Build/Products/Release' / f'{KIT}.framework',
         ROOT / 'build/Build/Products/Debug' / f'{KIT}.framework',
         ROOT / 'build/Development/HorosDevelopment.app/Contents/Frameworks' / f'{KIT}.framework']
+    found = []
     for candidate in candidates:
         framework = candidate / f'{KIT}.framework' if (candidate / f'{KIT}.framework').is_dir() else candidate
         if (framework / 'Versions/A' / KIT).is_file():
-            return candidate, framework
-    return None, None
+            found.append((candidate, framework))
+    # The last one built: a configuration that was not built again since the kit gained a symbol does not have it, and
+    # the plugins, which use the kit of the same sources, do not link against it.
+    return max(found, key=lambda kit: (kit[1] / 'Versions/A' / KIT).stat().st_mtime, default=(None, None))
 
 
 kit, framework = find_kit()

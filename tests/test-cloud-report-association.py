@@ -46,7 +46,7 @@ if 'HorosPagesPDFConversion' not in report_mm and 'PagesPDFConversion.' not in r
     failures.append('DicomStudy+Report no longer uses HorosPagesPDFConversion')
 if 'associateCloudReports(dicomFilesArray, allStudies: {' not in database:
     failures.append('addFilesDescribedInDictionaries does not associate the Cloud reports')
-if 'CloudReportAssociation.associateReports(inFiles: dicomFilesArray, existingStudies: known' not in database:
+if 'CloudReportAssociation.associateReports(inFiles: dicomFilesArray, mayBeReport: incomingLooksLikeCloudReport, existingStudies: {' not in database:
     failures.append('the import path does not ask Swift to associate Cloud reports')
 # The importer is Swift: it calls CloudReportAssociation directly, as a
 # class the Objective-C++ could only look up by name.
@@ -63,6 +63,7 @@ if 'cloudReportOriginalStudyUID' not in database:
 
 DRIVER = r'''
 import Foundation
+import IsiXDatabase
 
 func fail(_ message: String) -> Never {
     fputs("FAIL: \(message)\n", stderr)
@@ -221,6 +222,59 @@ emit("lookup-calls", "\(lookups.count)")
 emit("lookup-uids", lookups.first?.joined(separator: ",") ?? "")
 emit("lookup-grouped", lookupRef["studyID"] as? String == study ? "yes" : "no")
 emit("lookup-same-kept", lookupSame["studyID"] as? String == study ? "yes" : "no")
+
+let secondStudy = "2.25.160.3"
+let secondImage = "2.25.160.4"
+let second: [String: Any] = [
+    "studyID": secondStudy, "patientID": "CLOUD-161", "patientUID": "patient2", "SOPUIDs": [secondImage]
+]
+
+func checkGrouping(_ label: String, _ studies: [[String: Any]], references: [String] = [],
+                   instances: [String] = [], patientID: String = "CLOUD-160", owners: [String: String] = [:],
+                   joins: Bool = false) {
+    let report = NSMutableDictionary(dictionary: [
+        "studyID": cloudStudy, "patientID": patientID, "patientUID": "source", "SOPClassUID": pdf,
+        "manufacturer": lookupRef["manufacturer"]!, "referencedStudyUIDs": references,
+        "referencedSOPInstanceUIDs": instances,
+    ])
+    var requested: [String] = []
+    CloudReportAssociation.associateReports(inFiles: [report], existingStudies: studies,
+        studyUIDsForSOPInstanceUIDs: { requested = $0; return owners })
+    guard requested == Set(instances).sorted(),
+          report["studyID"] as? String == (joins ? study : cloudStudy),
+          report["patientUID"] as? String == (joins ? patientUID : "source"),
+          report["patientID"] as? String == patientID,
+          report[CloudReportAssociation.originalStudyUIDKey] as? String == (joins ? cloudStudy : nil),
+          (report["comment"] != nil) == joins else { fail(label) }
+}
+
+for catalog in [[target, second], [second, target]] {
+    checkGrouping("two referenced studies", catalog, references: [study, secondStudy])
+    checkGrouping("two referenced instances", catalog, instances: [image, secondImage])
+    checkGrouping("incompatible patient", catalog, references: [secondStudy])
+    checkGrouping("incompatible SOP patient", catalog, instances: [secondImage])
+    checkGrouping("study and database image disagree", catalog, references: [study],
+                  instances: [secondImage], owners: [secondImage: secondStudy])
+    checkGrouping("database and local image disagree", catalog, instances: [image], owners: [image: secondStudy])
+    checkGrouping("unresolved image", catalog, references: [study], instances: ["2.25.160.404"])
+    checkGrouping("unique compatible study", catalog, references: [study], instances: [image], joins: true)
+}
+var samePatient = second
+samePatient["patientID"] = "CLOUD-160"
+samePatient["patientUID"] = patientUID
+checkGrouping("two studies of one patient", [target, samePatient], references: [study, secondStudy])
+var collision = second
+collision["studyID"] = study
+checkGrouping("reused study UID", [target, collision], instances: [image])
+checkGrouping("reused study UID reversed", [collision, target], references: [study])
+checkGrouping("duplicate compatible rows", [studyOnly, target], references: [study, study],
+              instances: [image, image], owners: [image: study], joins: true)
+checkGrouping("same study only via images", [studyOnly], instances: [image, secondImage],
+              owners: [image: study, secondImage: study], joins: true)
+var ambiguous: [String: String] = [:]
+for uid in [study, secondStudy, study] { CloudReportCatalog.record(studyUID: uid, for: image, in: &ambiguous) }
+checkGrouping("multiple database owners", [target], references: [study], instances: [image], owners: ambiguous)
+
 emit("cloud-mfr", CloudReportAssociation.isCloudManufacturer("Horos Cloud") ? "yes" : "no")
 emit("not-cloud-mfr", CloudReportAssociation.isCloudManufacturer("ACME") ? "yes" : "no")
 
@@ -253,6 +307,34 @@ CloudReportAssociation.associateReports(
 emit("scanner-kept", scannerSRs.allSatisfy { $0["studyID"] as? String == "2.25.835.1" } ? "yes" : "no")
 emit("scanner-no-provenance", scannerSRs.allSatisfy { $0[CloudReportAssociation.originalStudyUIDKey] == nil && $0["comment"] == nil } ? "yes" : "no")
 emit("scanner-lookups", "\(scannerLookups)")
+
+// The batch of an exam: the images are not opened again for the report beside
+// them, and the database is asked for its studies only for a cloud report.
+func batch(_ report: [String: Any]) -> (reads: [String], studyReads: Int, report: NSMutableDictionary) {
+    let images = (0..<50).map { number -> NSMutableDictionary in
+        let dict = NSMutableDictionary(dictionary: imageDict)
+        dict["SOPUID"] = number == 0 ? image : "2.25.160.5\(number)"
+        dict["filePath"] = "/exam/\(number).dcm"
+        return dict
+    }
+    let last: NSMutableDictionary = ["filePath": "/exam/report.dcm", "studyID": cloudStudy, "patientUID": "cloud-other",
+                                     "patientID": "CLOUD-160", "SOPClassUID": "1.2.840.10008.5.1.4.1.1.88.67"]
+    var reads: [String] = [], studyReads = 0
+    CloudReportAssociation.associateReports(
+        inFiles: (images + [last]) as NSArray,
+        mayBeReport: { CloudReportAssociation.isReportSOPClass($0["SOPClassUID"] as? String) },
+        existingStudies: { studyReads += 1; return [] }, studyUIDsForSOPInstanceUIDs: nil,
+        identity: { path in reads.append(path); return path == "/exam/report.dcm" ? report : ["manufacturer": "Horos Cloud"] })
+    return (reads, studyReads, last)
+}
+let doseBatch = batch(["manufacturer": "SIEMENS", "referencedSOPInstanceUIDs": [image]])
+emit("dose-batch-reads", doseBatch.reads.joined(separator: ","))
+emit("dose-batch-study-reads", "\(doseBatch.studyReads)")
+emit("dose-batch-kept", doseBatch.report["studyID"] as? String == cloudStudy ? "yes" : "no")
+let cloudBatch = batch(["manufacturer": "Horos Cloud", "referencedSOPInstanceUIDs": [image]])
+emit("cloud-batch-reads", cloudBatch.reads.joined(separator: ","))
+emit("cloud-batch-study-reads", "\(cloudBatch.studyReads)")
+emit("cloud-batch-grouped", cloudBatch.report["studyID"] as? String == study ? "yes" : "no")
 
 let fixture = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : ""
 if !fixture.isEmpty {
@@ -348,7 +430,7 @@ for report in reports {
     (Path(directory) / 'main.swift').write_text(DRIVER)
     binary = Path(directory) / 'associate'
     built = subprocess.run(
-        ['xcrun', '--sdk', 'macosx', 'swiftc', '-o', str(binary),
+        ['xcrun', '--sdk', 'macosx', 'swiftc', *isix_modules.module_flags('IsiXDatabase', modules), '-o', str(binary),
          str(swift), str(Path(directory) / 'main.swift')],
         capture_output=True, text=True)
     if built.returncode != 0:
@@ -408,6 +490,12 @@ expected = {
     'scanner-kept': 'yes',
     'scanner-no-provenance': 'yes',
     'scanner-lookups': '0',
+    'dose-batch-reads': '/exam/report.dcm',
+    'dose-batch-study-reads': '0',
+    'dose-batch-kept': 'yes',
+    'cloud-batch-reads': '/exam/report.dcm',
+    'cloud-batch-study-reads': '1',
+    'cloud-batch-grouped': 'yes',
 }
 for key, value in expected.items():
     if results.get(key) != value:
@@ -437,4 +525,4 @@ elif not any('generate-cloud-report-fixture.py failed' in item for item in failu
 if failures:
     print('FAIL: ' + '; '.join(failures))
     sys.exit(1)
-print('PASS: Cloud reports join by StudyInstanceUID or references, never by name')
+print('PASS: Cloud reports require one compatible study across batch and database references')

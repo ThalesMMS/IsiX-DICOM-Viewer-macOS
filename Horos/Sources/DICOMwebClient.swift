@@ -171,6 +171,8 @@ public enum DICOMwebErrorKind: Int {
     /// The response was not what the service must return.
     case invalidResponse
     case cancelled
+    /// This Mac had no room left for what the node sent.
+    case diskFull
 }
 
 // MARK: - Store results
@@ -205,13 +207,15 @@ public final class DICOMwebStoreResult: NSObject {
     @objc public let reasonCode: Int
     /// The HTTP status of the request that carried the file, or 0 if none was sent.
     @objc public let httpStatus: Int
+    /// What failed the request of the file or kept it from being made; nil when the node answered for it, or the file itself cannot go.
+    let requestError: NSError?
 
     /// A result given no `logReason` is logged by its codes alone, never by
     /// its `reason`.
     init(path: String, sopInstanceUID: String, status: DICOMwebStoreStatus, reason: String, logReason: String? = nil,
-         reasonCode: Int = 0, httpStatus: Int = 0) {
+         reasonCode: Int = 0, httpStatus: Int = 0, requestError: NSError? = nil) {
         self.path = path; self.sopInstanceUID = sopInstanceUID; self.status = status
-        self.reason = reason; self.reasonCode = reasonCode; self.httpStatus = httpStatus
+        self.reason = reason; self.reasonCode = reasonCode; self.httpStatus = httpStatus; self.requestError = requestError
         self.logReason = logReason ?? Self.logReason(status: status, reasonCode: reasonCode, httpStatus: httpStatus)
         super.init()
     }
@@ -232,31 +236,6 @@ public final class DICOMwebStoreResult: NSObject {
 }
 
 // MARK: - Transport
-
-/// Host policy for response spooling, independent of the shared client's parser.
-/// Metadata is buffered later; studies stay file-backed and may be much larger.
-struct DICOMwebResponseBudgets: Sendable {
-    var metadataBytes = 32 * 1024 * 1024
-    var retrieveBytes = 64 * 1024 * 1024 * 1024
-    var errorBytes = 1024 * 1024
-    /// A retrieve parsed while it arrives is spooled in files of about this
-    /// size, each removed once it has been read, so that the temporary folder
-    /// holds what is still to be read, not the whole study.
-    var retrieveSegmentBytes = 8 * 1024 * 1024
-    /// And at most about this much is spooled ahead of the reader: beyond
-    /// it, delivery is held until the reader has caught up halfway, and TCP
-    /// flow control holds the node back meanwhile.
-    var retrieveAheadBytes = 64 * 1024 * 1024
-
-    enum Operation: Sendable { case query, retrieve, store }
-
-    func limit(operation: Operation, status: Int) -> Int {
-        if (200..<300).contains(status) || (operation == .store && status == 409) {
-            return operation == .retrieve ? retrieveBytes : metadataBytes
-        }
-        return errorBytes
-    }
-}
 
 /// A local refusal, kept separate from HTTP errors (in particular HTTP 413).
 private enum DICOMwebReceiveFailure: Error { case responseTooLarge }
@@ -420,6 +399,8 @@ private final class DICOMwebResponse: NSObject, URLSessionDataDelegate, @uncheck
     /// The server asked for a client certificate and none was presented.
     /// URLSession then reports a refused handshake as a lost connection.
     private var clientCertificateWithheld = false
+    /// The node's 401, once its challenge was cancelled: the task's answer.
+    private var refusal: HTTPURLResponse?
 
     init(directory: URL, budgets: DICOMwebResponseBudgets, operation: DICOMwebResponseBudgets.Operation,
          follows: Bool = false, trustedCertificateSHA256: String = "",
@@ -598,10 +579,8 @@ private final class DICOMwebResponse: NSObject, URLSessionDataDelegate, @uncheck
     private func openSegment() throws {
         closeOutput()
         let url = directory.appendingPathComponent("horos-dicomweb-" + UUID().uuidString)
-        guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        else { throw CocoaError(.fileWriteUnknown) }
+        output = try DiskSpaceShortage.createFile(at: url)
         segments.append(Segment(url: url, start: receivedBytes, end: nil))
-        output = try FileHandle(forWritingTo: url)
     }
 
     // Called with the lock held: an empty body, before anything arrives.
@@ -613,6 +592,13 @@ private final class DICOMwebResponse: NSObject, URLSessionDataDelegate, @uncheck
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        // A credential the node refused is not sent to it again, nor the
+        // request's body with it.
+        if let answer = HTTPCredentialRefusal.answer(to: challenge, of: task) {
+            lock.withLock { refusal = answer }
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
         // The node's client certificate goes to the node alone. Without one,
         // or elsewhere, the challenge is handled as before.
         if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodClientCertificate,
@@ -726,13 +712,15 @@ private final class DICOMwebResponse: NSObject, URLSessionDataDelegate, @uncheck
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
         closeOutput()
-        if self.error == nil { self.error = error }
+        // Cancelling a challenge ends the task as cancelled, without its answer.
+        let refused = (error as? URLError)?.code == .cancelled ? refusal : nil
+        if self.error == nil, refused == nil { self.error = error }
         // A connection that failed before any answer, after the server asked
         // for a client certificate it was not given, failed for want of one.
         if let failure = self.error as? URLError, failure.code != .cancelled, clientCertificateWithheld, task.response == nil {
             self.error = URLError(.clientCertificateRequired)
         }
-        response = (task.response as? HTTPURLResponse) ?? response
+        response = refused ?? (task.response as? HTTPURLResponse) ?? response
         statusCode = response?.statusCode ?? 0
         if self.error != nil { removeBody() }
         if !abandoned, self.error == nil, !spooling {
@@ -964,9 +952,10 @@ public final class DICOMwebSessionPool: NSObject, @unchecked Sendable {
         configuration.timeoutIntervalForRequest = key.timeout
         // Each request ends itself at its own deadline; the session outlives them.
         configuration.timeoutIntervalForResource = 7 * 24 * 3600
-        // A node's own limit (at most 16 requests at once) governs; HTTP/1.1's
-        // default of six connections per host would cap it.
-        configuration.httpMaximumConnectionsPerHost = 16
+        // A node's own limit governs its transfers; HTTP/1.1's default of six
+        // connections per host would cap it, and no more than that limit
+        // would leave the searches beside the transfers waiting for one.
+        configuration.httpMaximumConnectionsPerHost = DICOMwebNodeRecord.connectionsPerHost
         let entry = Entry(session: URLSession(configuration: configuration, delegate: nil, delegateQueue: nil))
         entry.active = 1
         entries[key] = entry
@@ -1066,7 +1055,12 @@ final class DICOMwebTransport: DicomWebHTTPTransport {
         }
     }
 
+    /// The time to the first byte of the last answer, when it was measured.
+    private let firstByte = Mutex<TimeInterval?>(nil)
+    var timeToFirstByte: TimeInterval? { firstByte.withLock { $0 } }
+
     private func record(_ metrics: URLSessionTaskMetrics) {
+        firstByte.withLock { $0 = metrics.timeToFirstByte }
         let network = metrics.transactionMetrics.filter { $0.resourceFetchType == .networkLoad }
         transactions.withLock { list in
             for transaction in network {
@@ -1285,7 +1279,6 @@ public final class DICOMwebClient: NSObject {
     /// The Retry-After header of a busy answer (HTTP 429 or 503).
     @objc public static let retryAfterKey = "HorosDICOMwebRetryAfter"
 
-
     static func failure(_ code: Int, _ message: String, kind: DICOMwebErrorKind = .invalidResponse) -> NSError {
         NSError(domain: "HorosDICOMweb", code: code,
                 userInfo: [NSLocalizedDescriptionKey: message, kindKey: kind.rawValue])
@@ -1409,6 +1402,13 @@ public final class DICOMwebClient: NSObject {
         failure(NSURLErrorTimedOut, "DICOMweb request timed out. Retry or check the node connection.", kind: .timeout)
     }
 
+    static let diskFullCode = 7
+    /// The temporary folder, the staging area or the database had no room for
+    /// what arrived: not the node's doing.
+    static var diskFullError: NSError {
+        failure(diskFullCode, NSLocalizedString("The disk is full.", comment: "why a DICOMweb request ended"), kind: .diskFull)
+    }
+
     private func requireBackground() throws {
         guard !Thread.isMainThread else {
             throw Self.failure(2, "DICOMweb operations must run in the background.", kind: .configuration)
@@ -1509,6 +1509,7 @@ public final class DICOMwebClient: NSObject {
         if error is DICOMwebReceiveFailure || transport.exceededReceiveLimit() {
             return Self.failure(4, "DICOMweb response exceeds the local size limit. \(what)", kind: .invalidResponse)
         }
+        if DiskSpaceShortage.explains(error) { return Self.diskFullError }
         let nsError = error as NSError
         if nsError.domain == "HorosDICOMweb" || nsError.domain == "HorosDICOMwebCredentials" { return nsError }
         let reportedStatus: Int?
@@ -1630,7 +1631,16 @@ public final class DICOMwebClient: NSObject {
     @objc public var lastConnectionReport: String { connectionReport.withLock { $0 } }
     private let connectionReport = Mutex("")
 
+    /// How long the node took to begin its answer to the last retrieve this
+    /// thread asked for, 0 when not measured, for the automatic request limit:
+    /// several threads run operations of one client at once.
+    static var timeToFirstByteOfLastRetrieve: TimeInterval {
+        Thread.current.threadDictionary[firstByteKey] as? TimeInterval ?? 0
+    }
+    private static let firstByteKey = "HorosDICOMwebTimeToFirstByte"
+
     private func report(_ transport: DICOMwebTransport, operation: DICOMwebResponseBudgets.Operation) {
+        if operation == .retrieve { Thread.current.threadDictionary[Self.firstByteKey] = transport.timeToFirstByte }
         let summary = transport.connectionSummary
         guard summary.requests > 0 else { return }
         let text = "\(summary.requests) request(s), \(summary.reused) on a reused connection, protocol \(summary.protocols.joined(separator: ", "))"
@@ -1892,7 +1902,10 @@ public final class DICOMwebClient: NSObject {
         // A part may come in any syntax that was asked for.
         let sink = DICOMwebStagingSink(directory: URL(fileURLWithPath: stagingDirectory),
                                        transferSyntaxes: syntaxes, objectHandler: objectHandler)
-        do { try sink.begin() } catch { throw Self.failure(5, "The DICOMweb staging folder could not be created. Check the database folder.", kind: .configuration) }
+        do { try sink.begin() } catch {
+            if DiskSpaceShortage.explains(error) { throw Self.diskFullError }
+            throw Self.failure(5, "The DICOMweb staging folder could not be created. Check the database folder.", kind: .configuration)
+        }
         // A failure once objects were handed over says so: they stay imported,
         // and the retrieve is incomplete, never a success.
         func incomplete(_ error: NSError) -> NSError {
@@ -1939,7 +1952,10 @@ public final class DICOMwebClient: NSObject {
 
     /// A picture of a series, for the placeholder of a series left out of a
     /// retrieve: the series' /thumbnail, else the /rendered middle instance.
-    /// Throws when the node has neither; the caller then draws its own.
+    /// Throws when the node has neither; the caller then draws its own. When
+    /// the node was busy (HTTP 429 or 503) the error is that answer, with its
+    /// Retry-After, and a caller that paces the requests itself
+    /// (`repeatsBusyRequests` off) has it at once, without the second request.
     @objc(previewImageOfStudy:series:instance:error:)
     public func previewImage(study: String, series: String, instance: String?) throws -> Data {
         try requireBackground()
@@ -1950,20 +1966,28 @@ public final class DICOMwebClient: NSObject {
                   let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0 else { return nil }
             return data
         }
-        if let object = try? perform(base: node.wadoURL, cancelled: cancelled, failed: "No thumbnail.",
-                                     responseOperation: .retrieve, repeats: false, {
+        var busy: NSError?
+        func picture(failed what: String, _ operation: @escaping @Sendable (DicomWebClient) async throws -> DicomWebRetrievedObject) -> Data? {
+            do {
+                return image(try perform(base: node.wadoURL, cancelled: cancelled, failed: what, responseOperation: .retrieve, repeats: false, operation))
+            } catch let error as NSError {
+                if Self.errorKind(for: error) == .http, error.code == 429 || error.code == 503 { busy = error }
+                return nil
+            }
+        }
+        if let data = picture(failed: "No thumbnail.", {
             try await $0.retrieveThumbnail(studyInstanceUID: study, seriesInstanceUID: series)
-        }), let data = image(object) {
+        }) {
             return data
         }
         if cancelled() { throw Self.cancelledError }
-        if let instance, !instance.isEmpty,
-           let object = try? perform(base: node.wadoURL, cancelled: cancelled, failed: "No rendered image.",
-                                     responseOperation: .retrieve, repeats: false, {
-               try await $0.retrieveRenderedInstance(studyInstanceUID: study, seriesInstanceUID: series, sopInstanceUID: instance)
-           }), let data = image(object) {
+        if let busy, !repeatsBusyRequests { throw busy }
+        if let instance, !instance.isEmpty, let data = picture(failed: "No rendered image.", {
+            try await $0.retrieveRenderedInstance(studyInstanceUID: study, seriesInstanceUID: series, sopInstanceUID: instance)
+        }) {
             return data
         }
+        if let busy { throw busy }
         throw Self.failure(4, "The node has no picture of this series.")
     }
 
@@ -2042,11 +2066,10 @@ public final class DICOMwebClient: NSObject {
             for file in valid where results[file.index] == nil {
                 results[file.index] = DICOMwebStoreResult(path: files[file.index], sopInstanceUID: file.uid, status: .failure,
                                                           reason: "Not sent. " + error.localizedDescription,
-                                                          logReason: "Not sent. " + Self.logSentence(for: error))
+                                                          logReason: "Not sent. " + Self.logSentence(for: error), requestError: error)
             }
         }
-        let options = DicomWebStoreBatchOptions(maximumFilesPerBatch: storeBatchMaximumCount,
-                                                maximumBytesPerBatch: storeBatchMaximumBytes)
+        let options = DicomWebStoreBatchOptions(maximumFilesPerBatch: storeBatchMaximumCount, maximumBytesPerBatch: storeBatchMaximumBytes)
         // The body of each request is written to disk by DICOM-Swift and
         // streamed from there, so its limit is the largest batch the options
         // allow, or the largest file, plus the MIME framing.
@@ -2119,12 +2142,12 @@ public final class DICOMwebClient: NSObject {
                 stop = error
                 results[file.index] = DICOMwebStoreResult(path: path, sopInstanceUID: file.uid, status: .failure,
                     reason: error.localizedDescription, logReason: Self.logSentence(for: error),
-                    httpStatus: (100..<600).contains(error.code) ? error.code : 0)
+                    httpStatus: (100..<600).contains(error.code) ? error.code : 0, requestError: error)
             case .notSent:
                 let error = result.error.map { classify($0, transport: transport, cancelled: cancelled, failed: what) }
                     ?? stop ?? (cancelled() ? Self.cancelledError : failure(of: result))
                 results[file.index] = DICOMwebStoreResult(path: path, sopInstanceUID: file.uid, status: .failure,
-                    reason: "Not sent. " + error.localizedDescription, logReason: "Not sent. " + Self.logSentence(for: error))
+                    reason: "Not sent. " + error.localizedDescription, logReason: "Not sent. " + Self.logSentence(for: error), requestError: error)
             }
         }
         return results.map { $0! }

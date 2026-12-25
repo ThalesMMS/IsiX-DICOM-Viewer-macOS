@@ -27,6 +27,7 @@ failures = []
 
 DRIVER = r'''
 import Foundation
+import IsiXImaging
 func run(_ name: String, _ origins: [Double], _ normal: [Double], _ spacing: Double) {
     let r = SliceIntervalRegularity.regularity(origins: origins, normal: normal, pixelSpacing: spacing)
     print("\(name)\t\(r.isIrregular ? "warn" : "ok") \(String(format: "%.4f %.4f %.4f", r.minimumInterval, r.maximumInterval, r.largestGridDeviation))")
@@ -51,6 +52,12 @@ var z = 0.0
 for i in 0..<60 { mixed += [0, 0, z]; z += i < 30 ? 1.25 : 2.5 }
 run("mixed", mixed, [0, 0, 1], 0.7)
 run("single", [0, 0, 0], [0, 0, 1], 0.7)
+for flat in [tilted, regular, rounded, missing, mixed] {
+    let points = stride(from: 0, to: flat.count, by: 3).map { Array(flat[$0 ..< $0 + 3]) }
+    let vectors = [1.0, 0, 0, 0, 1, 0, 0, 0, 1]
+    let stack = SliceStackOrder(origins: points, orientations: Array(repeating: vectors, count: points.count))
+    precondition(stack.isMonotonic && stack.uncertainty == nil)
+}
 '''
 
 with tempfile.TemporaryDirectory(prefix='horos-interval-') as directory:

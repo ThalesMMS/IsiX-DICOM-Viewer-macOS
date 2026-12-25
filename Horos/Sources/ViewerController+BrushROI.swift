@@ -124,7 +124,7 @@ public extension ViewerController {
     }
 
     /// A brush ROI of the area of a closed or open polygon, a pencil or an
-    /// oval ROI (which becomes a closed polygon), nil when it is empty.
+    /// oval ROI (as a closed polygon), nil when it is empty.
     @objc(convertPolygonROItoBrush:)
     func convertPolygonROItoBrush(_ selectedROI: ROI!) -> ROI! {
         selectedROI.flatMap { ViewerBrushROIs.brush(from: $0, in: self) }
@@ -150,11 +150,10 @@ public extension ViewerController {
         ViewerBrushROIs.merge(s ?? []) { roiListContained?.remove($0) }
     }
 
-    /// Merges the selected brush ROIs of the current image.
+    /// Merges the selected brush ROIs of the current image, as one undo step.
     @objc(mergeBrushROI:)
     @IBAction func mergeBrushROI(_ sender: Any!) {
-        let slices = ViewerROISlices(self, movie: Int(horos_curMovieIndex))
-        mergeBrushROI(sender, rois: selectedROIs() as? [Any], roiList: slices?.list(at: Int(horos_imageView?.curImage ?? 0)))
+        ViewerBrushROIs.mergeSelected(in: self)
     }
 
     /// Turns the ROIs the "apply to" window chooses into brushes, or the

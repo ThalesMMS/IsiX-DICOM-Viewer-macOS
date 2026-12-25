@@ -74,14 +74,14 @@ if '.numberOfSeriesRelatedInstances' not in listing or 'seriesInstanceCountsStor
 query = b'\n'.join(read('Horos/Sources/%s.swift' % name) for name in (
     'QueryController', 'QueryController+Retrieve', 'QueryController+AutoQuery', 'QueryController+Results')).decode('utf-8')
 retrieve = block(query, 'func retrieve(_ sender: Any?, onlyIfNotAvailable: Bool, forViewing: Bool, items: [Any]!, showGUI: Bool)')
-if '!inventory.isSatisfied' not in retrieve:
+if 'node?.leavesNothingToAsk(inventory) != true' not in retrieve:
     failures.append('the auto-query still retrieves a study whose only gaps are expected absences')
 # The automatic query chooses in IsiXDICOMNetwork, from what the app reports
 # of the inventory.
 choice = read('Modules/IsiXDICOMNetwork/Sources/AutoRetrieveChoice.swift').decode('utf-8', 'replace')
 ports = read('Horos/Sources/QueryWindowAutoQueryPorts.swift').decode('utf-8', 'replace')
-if 'if inventory.isSatisfied { here = total }' not in block(choice, 'func addIfNotHere(') or \
-        'isSatisfied: inventory.isSatisfied' not in block(ports, 'func retrieveInventory(of study: AutoQueryStudy)'):
+if 'here = inventory.isSatisfied ? total : inventory.imported' not in block(choice, 'func addIfNotHere(') or \
+        'isSatisfied: node.leavesNothingToAsk(inventory)' not in block(ports, 'func retrieveInventory(of study: AutoQueryStudy)'):
     failures.append('the automatic retrieve of new studies still fetches a satisfied one again')
 column = block(query, 'nonisolated func inventoryCompleteness(forItem item: Any?, inventory: RetrieveInventory)')
 if 'inventory.reportedCount' not in column or 'completeButExpectedAbsences' not in column:

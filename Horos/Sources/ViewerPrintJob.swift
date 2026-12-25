@@ -124,21 +124,12 @@ struct ViewerPrintPlan: Sendable, Equatable {
         return tag
     }
 
-    /// The grid of a layout title, "CxR ...", as the print always read it:
-    /// the values of its first and third characters (0 for none).
-    static func grid(layoutTitle title: String?) -> (columns: Int32, rows: Int32) {
-        let text = (title ?? "") as NSString
-        func digit(_ at: Int) -> Int32 { at < text.length ? (text.substring(with: NSMakeRange(at, 1)) as NSString).intValue : 0 }
-        return (digit(0), digit(2))
-    }
-
     /// The grid a layout title names before its localized description, "2x3 ...";
-    /// nil for a title that names none.
+    /// nil for a title that names none. The titles are translated: spaces, the
+    /// multiplication sign and the Cyrillic letter read as the Latin "x" does.
     static func dimensions(ofLayoutTitle title: String) -> (columns: Int, rows: Int)? {
-        let prefix = title.prefix { $0.isASCII && ($0.isNumber || $0 == "x") }
-        let dimensions = prefix.split(separator: "x", omittingEmptySubsequences: false)
-        guard dimensions.count == 2,
-              let columns = Int(dimensions[0]), let rows = Int(dimensions[1]),
+        guard let grid = title.prefixMatch(of: #/\s*([0-9]+)\s*[x\u{D7}\u{445}]\s*([0-9]+)/#),
+              let columns = Int(grid.1), let rows = Int(grid.2),
               columns > 0, rows > 0 else { return nil }
         return (columns, rows)
     }
@@ -428,11 +419,13 @@ struct ViewerPrintSettings: Sendable, Equatable {
         updatePageCount(viewer)
     }
 
-    /// Closes the sheet; OK (a sender whose tag is not 0) prints its choice.
+    /// Closes the sheet; OK (a sender whose tag is not 0) prints its choice,
+    /// with the value still being typed in a field.
     func endSheet(_ sender: Any?) {
         viewer.checkEverythingLoaded()
 
         let tag = viewerActionTag(sender)
+        if tag != 0, viewer.horos_printWindow?.endFieldEditing() == false { return }
         viewer.horos_printWindow?.orderOutAndEndSheet(returnCode: NSApplication.ModalResponse(rawValue: tag))
 
         guard tag != 0 else {
@@ -441,9 +434,9 @@ struct ViewerPrintSettings: Sendable, Equatable {
         }
 
         let layoutTitle = viewer.horos_printLayout?.selectedItem?.title
-        let grid = ViewerPrintPlan.grid(layoutTitle: layoutTitle)
+        let grid = ViewerPrintPlan.dimensions(ofLayoutTitle: layoutTitle ?? "") ?? (columns: 0, rows: 0)
         let headerCell = { (tag: Int) in (self.viewer.horos_printSettings?.cell(withTag: tag)?.state ?? .off) != .off }
-        let settings = ViewerPrintSettings(layout: layoutTitle, columns: grid.columns, rows: grid.rows,
+        let settings = ViewerPrintSettings(layout: layoutTitle, columns: Int32(truncatingIfNeeded: grid.columns), rows: Int32(truncatingIfNeeded: grid.rows),
                                            comments: headerCell(2) ? viewer.horos_printText?.stringValue : nil,
                                            patientInfo: headerCell(0), studyInfo: headerCell(1),
                                            whiteBackground: headerCell(3),

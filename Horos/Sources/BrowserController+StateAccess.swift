@@ -554,11 +554,10 @@ extension BrowserController {
         if !HorosBrowserProcessFiles(paths, database, mode, &error) { throw error ?? BrowserController.unexplainedFailure }
     }
 
-    /// A DICOMDIR of the folder (BrowserController+CAPI.m): Swift sees the
-    /// method under the name of its variant without an error.
-    nonisolated static func horos_createDicomDir(atDir path: String?) throws {
-        var error: NSError?
-        if !HorosBrowserCreateDicomDir(path, &error) { throw error ?? BrowserController.unexplainedFailure }
+    /// A DICOMDIR of the folder; the files it does not list, relative to the
+    /// folder, each with the reason.
+    nonisolated static func horos_createDicomDir(atDir path: String) throws -> [String: String] {
+        try DicomDir.index(folder: path)
     }
 
     /// What Swift throws for a method that fails without saying why.

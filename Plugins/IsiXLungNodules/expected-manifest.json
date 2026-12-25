@@ -1,0 +1,7 @@
+{
+  "architecture": "dynamic_network_architectures.architectures.unet.ResidualEncoderUNet",
+  "dataset": 913,
+  "source": "8ff2651b4c0b48914b890f115cac94e7dad29c164b4eaa475ef68c11fd2680d4",
+  "sha256": "2fe2d6b28ed3d754d5969b16f1e9b6677b0ccaeaf45ba92d1353269fffe1a27f",
+  "count": 256
+}

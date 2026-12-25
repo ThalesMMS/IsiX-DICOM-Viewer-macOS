@@ -232,11 +232,20 @@ app = class_text('AppController')
 # getUrl hands the link to ExternalRequestHandler.open(link:), whose requests
 # are LinkRequests (ExternalRequestHandler.swift); the launch state is
 # ApplicationLifecycle's.
-geturl = block(app, '    func open(link: String?) {', 'if let methodName')
+geturl = block(app, '    func open(link: String?) {', '    private func carryOut(_ invocation: HorosSchemeURL) {')
 check(re.search(r'RISRequestAlert\.waitsForActivation\(request\)', geturl), 'URL support off: the request is named')
 # Left off, the link is dropped; turned on there, its request goes on.
-check(re.search(r'guard result == HorosAlertPanel\.alternateResponse else \{[^{}]*return\s*\}\s*preferences\.set\(true, for: NetworkPreferences\.linkSchemeSupport\)', geturl),
+check(re.search(r'guard accepted else \{[^{}]*return\s*\}\s*preferences\.set\(true, for: NetworkPreferences\.linkSchemeSupport\)'
+                r'.*?links\.forEach \{ carryOut\(\$0\) \}\s*return\s*\}\s*carryOut\(invocation\)', geturl, re.S),
       'URL support off: the link is not dropped when the user declines, or not carried out once the links are on')
+# A link that arrives while the alert is on screen joins it: one alert names
+# every request that waits, and its answer decides them (LinksAwaitingActivation).
+check(re.search(r'guard linksAwaitingActivation\.hold\(invocation\) else \{[^{}]*activationAlert\?\.informativeText = activationMessage'
+                r'\s*activationAlert\?\.layout\(\)\s*return\s*\}\s*let accepted = askToActivate\(\)'
+                r'\s*let links = linksAwaitingActivation\.decide\(accepted: accepted\)', geturl),
+      'URL support off: a link that arrives while the alert is on screen asks a second time')
+check('for link in linksAwaitingActivation.links {' in geturl and geturl.count('.runModal()') == 1,
+      'URL support off: the alert does not name each request that waits')
 request = block(app, 'struct LinkRequest: Sendable {', '@MainActor final class ExternalRequestHandler')
 check('_ = try? server?.methodCall' not in request and 'answered error' in request, 'the code is logged')
 facade = block(app, '@objc(getUrl:withReplyEvent:) func getUrl', 'externalRequests.open(link:')
@@ -256,8 +265,9 @@ refresh = block(pane, 'func refreshSources() {', 'private func sourceRow(')
 check('PACSOnDemandNodeTable.rows(saved: saved, servers: servers)' in refresh,
       'PACS On-Demand preferences build their table from the saved choice and the listed nodes')
 check('UserDefaults' not in refresh, 'showing the PACS On-Demand preferences writes nothing')
-check(re.search(r'case \.unlisted\(let entry\):.*?sourcesArray\?\.add\(NSMutableDictionary\(dictionary: saved\[entry\]\)\)',
-                refresh, re.S), 'a chosen node that is not listed now keeps its row as it was saved')
+check(re.search(r'case \.unlisted\(let entry\):.*?sourcesArray\?\.add\(NSMutableDictionary\(dictionary: '
+                r'PACSOnDemandNodeTable\.unlistedRow\(saved\[entry\]\) \{ name in\s*String\(format: NSLocalizedString\("Not in Locations: %@"',
+                refresh, re.S), 'a chosen node that is not listed now keeps its row, which says that it is not in Locations')
 # The smart album filters are one list for every local database, and an entry
 # names its album alone. Showing the pane lays them over the albums of the
 # open database, removes none and writes nothing; leaving it saves the rows
@@ -277,6 +287,17 @@ check(re.search(r'\} catch \{\s+self\.albumDBArray = nil\s+albumNames = \[\]', s
 unselect = block(pane, 'private func willUnselectOnMainActor() {', 'isolated deinit')
 check('UserDefaults.standard.set(smartAlbumsToSave(), forKey: "smartAlbumStudiesDICOMNodes")' in unselect,
       'leaving the PACS On-Demand preferences saves the kept smart album filters with the rows')
+check('srcArray.add(PACSOnDemandNodeTable.saving(row))' in unselect,
+      'a chosen node that is not listed now is saved as it was')
+# An edit of a DIMSE node in Locations: the saved choice follows it, while the
+# pane is shown and with the edit that leaving it ends.
+locations = (root / 'Preference Panes/OSILocationsPreferencePane/OSILocationsPreferencePanePref.swift').read_text()
+leaving = block(locations, 'private func willUnselectOnMainActor() {', 'private func followNodes(')
+check(0 < leaving.find('makeFirstResponder(nil)') < leaving.find('followNodes(false)')
+      and 'followNodes(true)' in block(locations, 'private func willSelectOnMainActor() {', 'checkUniqueAETitle()'),
+      'the Locations preferences follow the edits of their nodes while they are shown')
+check('NetworkPreferences.controllerKeyPath(NetworkPreferences.dicomNodes)' in locations and 'nodeFollower.restart()' in locations
+      and re.search(r'\n        nodeFollower\.nodesChanged\(\)\n', locations), 'an edit of Locations reaches the nodes chosen for PACS On-Demand')
 to_save = block(pane, 'private func smartAlbumsToSave() -> [Any]? {', 'public override func mainViewDidLoad()')
 check('PACSOnDemandAlbumTable.saving(shown: Array(shown),' in to_save and 'kept: keptSmartAlbums.map' in to_save,
       'the kept smart album filters go back to their places when they are saved')
@@ -293,7 +314,7 @@ check(re.search(r'CoreDataAlbumStore\(database: database\)\.delete\(album\).*?'
                 removal, re.S), 'deleting a smart album removes its PACS On-Demand filter, once the album is deleted')
 check(removal.index('let name = album.name') < removal.index('.delete(album)'),
       'the name of the album is read before the album is deleted')
-edited = block(study_list, '    func smartAlbumSheetEnded(', '    /// Edits the selected album')
+edited = block(study_list, '    func smartAlbumSheetEnded(', '    /// Edits the album of a row')
 check(re.search(r'let formerName = existing\?\.name\s+let wasSmart = existing\?\.smartAlbum\?\.boolValue \?\? false\s+'
                 r'let album = CoreDataAlbumStore\(database: database\)\.saveSmartAlbum\(existing,', edited),
       'the name a smart album had is read before the edited one is stored')
@@ -313,6 +334,12 @@ check(re.search(r'func smartAlbumFiltersDidFollowAlbum\(_ notification: Notifica
 check('followsSmartAlbums(true)' in block(pane, 'private func willSelectOnMainActor() {', '        // History\n')
       and 'followsSmartAlbums(false)' in unselect, 'the pane hears the album changes while it is shown and no longer')
 nodes = (root / 'Horos/Sources/QueryControllerDistantStudies.swift').read_text()
+servers = block(nodes, 'func comparativeServers()', '// MARK: DistantStudyQuerying')
+check('identifierKey: DICOMwebSources.nodeKey' in servers and '($0[DICOMwebSources.nodeKey], $0["Description"], $0["Address"])' in servers,
+      'the searches find a chosen DICOMweb node by its identifier')
+check('sayWhenNoneIsListed(of: chosen ?? [], found: found.servers.count)' in servers and 'NetworkNotices.post(' in servers
+      and 'preferences[NetworkPreferences.searchesComparativeStudiesOnDICOMNodes]' in servers,
+      'a search without any of the chosen nodes says so')
 check('RISRequestServers.candidates()' in block(nodes, 'func comparativeServers()', '// MARK: DistantStudyQuerying'),
       'comparative studies use the same nodes')
 

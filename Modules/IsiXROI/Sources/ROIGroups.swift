@@ -53,6 +53,22 @@ public enum ROIGroups: Sendable {
         grouping ? now : ungrouped
     }
 
+    /// The groups that ROIs of `groups` join as a copy: a new one for each group, the same for all its members, and
+    /// none for the ROIs of no group. The copy stays grouped as it was and apart from the originals, which a number in
+    /// common would select, move and delete with it. The new groups are named after `now`, a microsecond apart: several
+    /// are copied at once.
+    public static func renewed(_ groups: [Double], now: Double) -> [Double] {
+        var renewed = [ungrouped: ungrouped]
+        var next = now
+        return groups.map { group in
+            if let group = renewed[group] { return group }
+            while groups.contains(next) { next += 1e-6 }
+            defer { next += 1e-6 }
+            renewed[group] = next
+            return next
+        }
+    }
+
     /// The indexes of the members of `group` among the groups of a list; none
     /// for the ROIs of no group.
     public static func members(of group: Double, in groups: [Double]) -> [Int] {

@@ -15,6 +15,9 @@ The adapter's files are compiled here against the VTK the Debug build installed
 - builds a sphere, a voxel cube mesh (and refuses a mesh whose triangles name
   missing points), an iso-surface and its outline from a small volume, and cuts
   the cube by a plane on its face into its section;
+- empties one of the two blocks of a volume where it is, with and without a
+  flip and resampled or not: once told that the voxels changed, the source's
+  next surface at the same resolution is of the block left alone;
 - makes the textures of the app's TIFF texture, connected and not, and a
   follower's 3D text: the TIFF reader and the vector text have run before
   anything renders them (a mapper or texture given an output object alone
@@ -204,6 +207,28 @@ int main(int argc, char **argv)
         check([source surfaceAtValue:50 resolution:0.5 decimate:NO reduction:0 smooth:NO iterations:0 error:&error] != nil && !error,
               "and the source still builds a resampled surface afterwards");
 
+        // Two blocks along x, the second one emptied in place, as the viewer
+        // edits its volume: the same source, asked again, builds the first alone.
+        for (BOOL flip : {NO, YES}) for (double resolution : {0.5, 1.0}) {
+            const int side = 24;
+            std::vector<float> blocks(side * side * side, 0);
+            auto fill = [&](int from, int to, float value) {
+                for (int z = 6; z < 18; z++) for (int y = 6; y < 18; y++) for (int x = from; x < to; x++) blocks[(z * side + y) * side + x] = value;
+            };
+            fill(3, 9, 100);
+            fill(14, 20, 100);
+            error = nil;
+            IsiXVTKIsoSurfaceSource *edited = [[IsiXVTKIsoSurfaceSource alloc] initWithVoxels:blocks.data() width:side height:side depth:side
+                                                                                     spacingX:1 spacingY:1 spacingZ:1 flip:flip error:&error];
+            IsiXVTKBounds before = [edited surfaceAtValue:50 resolution:resolution decimate:NO reduction:0 smooth:NO iterations:0 error:&error].bounds;
+            fill(14, 20, 0);
+            [edited voxelsChanged];
+            IsiXVTKBounds after = [edited surfaceAtValue:50 resolution:resolution decimate:NO reduction:0 smooth:NO iterations:0 error:&error].bounds;
+            printf("  flip %d, resolution %.1f: x to %.2f, then to %.2f\n", flip, resolution, before.xmax, after.xmax);
+            check(!error && before.xmax > 18 && after.xmax > 7 && after.xmax < 11 && after.xmin < 4,
+                  "after voxels are changed in place the next surface at the same resolution is of the new ones");
+        }
+
         // The inputs that readers build: the texture's image and the text's
         // polygons are there as soon as the texture and the follower are made,
         // before anything renders them.
@@ -251,7 +276,16 @@ int main(int argc, char **argv)
         reader->SetFileName(stl.UTF8String);
         reader->Update();
         check(reader->GetOutput()->GetNumberOfPolys() == 12, "the STL holds the cube's twelve triangles, not the hidden sphere");
+        check([NSData dataWithContentsOfFile:stl].length == 84 + 50 * 12, "in binary: 50 bytes a triangle after the header and the count");
 
+        NSString *none = [folder stringByAppendingPathComponent:@"none.stl"];
+        for (NSArray *hidden in @[@[], @[sphere]]) {
+            error = nil;
+            check(![IsiXVTKScene writeSTLOfActors:hidden toPath:none error:&error] && isError(error, IsiXVTKErrorCodeUnavailable) &&
+                  ![NSFileManager.defaultManager fileExistsAtPath:none], "without a visible surface there is no STL: IsiXVTKErrorCodeUnavailable");
+        }
+
+        error = nil;
         IsiXVTKScene *scene = [[IsiXVTKScene alloc] initWithError:&error];
         check(scene != nil, "a scene is made");
         [scene addActor:mesh];

@@ -89,6 +89,11 @@ public final class LogManager: NSObject, @unchecked Sendable {
 
     private let _currentLogs = NSMutableDictionary()
 
+    /// Where the entries that ended leave `_currentLogs` from. The network
+    /// threads run no run loop and end soon after their last line, so a delayed
+    /// perform asked for there never came.
+    private static let endedLogsQueue = DispatchQueue(label: "LogManager.endedLogs", qos: .utility)
+
     /// _timer of an older header of the former Horos and OsiriX plugin SDK,
     /// exported at this field's offset for the plugins built with it: the
     /// timer that looked at the logs from time to time. Each message is
@@ -126,6 +131,8 @@ public final class LogManager: NSObject, @unchecked Sendable {
             defer { objc_sync_exit(self) }
             for case let (uid, _) in _currentLogs {
                 let entry = _currentLogs.object(forKey: uid) as? NSDictionary
+                // Its final line is saved already.
+                if entry?.object(forKey: "ended") != nil { continue }
                 self.updateLogDatabase(entry?.object(forKey: "dict") as? NSDictionary, objectID: entry?.object(forKey: "objectID") as? NSManagedObjectID)
             }
 
@@ -208,6 +215,19 @@ public final class LogManager: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Forgets the entry `uid` five seconds after its final line, so that one
+    /// sent again meanwhile updates the same row. `ended` is the mark that line
+    /// left in the entry: a later line of the entry, or a reset, replaced it.
+    private func forgetLog(_ uid: String, ended: UUID) {
+        Self.endedLogsQueue.asyncAfter(deadline: .now() + 5) {
+            objc_sync_enter(self)
+            defer { objc_sync_exit(self) }
+            if (self._currentLogs.object(forKey: uid) as? [String: Any])?["ended"] as? UUID == ended {
+                self.removeFromCurrentLog(uid)
+            }
+        }
+    }
+
     /// The dictionary itself is kept, not a copy: the callers go on filling
     /// their NSMutableDictionary, and -resetLogs saves what it holds then.
     @objc(addLogLine:)
@@ -255,14 +275,17 @@ public final class LogManager: NSObject, @unchecked Sendable {
                             let previousDict = current.mutableCopy() as! NSMutableDictionary
 
                             previousDict.setObject(dict!, forKey: "dict" as NSString)
+                            // Set again below by a final line; any other line goes on with the entry.
+                            previousDict.removeObject(forKey: "ended")
 
                             let lastSave = (previousDict.object(forKey: "lastSave") as? NSNumber)?.doubleValue ?? 0
                             if Date.timeIntervalSinceReferenceDate - lastSave > 5 || isString(message, "Complete") || isString(message, "Cancelled") || isString(message, "Incomplete") {
                                 // This line, not the entry's previous "dict": a caller that passes a
                                 // new dictionary per line had the Complete line never saved.
                                 if self.updateLogDatabase(dict, objectID: current.object(forKey: "objectID") as? NSManagedObjectID) {
-                                    NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(self.removeFromCurrentLog(_:)), object: uid)
-                                    self.perform(#selector(self.removeFromCurrentLog(_:)), with: uid, afterDelay: 5)
+                                    let ended = UUID()
+                                    previousDict.setObject(ended, forKey: "ended" as NSString)
+                                    if let uid = uid as? String { self.forgetLog(uid, ended: ended) }
                                 }
 
                                 previousDict.setObject(NSNumber(value: Date.timeIntervalSinceReferenceDate), forKey: "lastSave" as NSString)

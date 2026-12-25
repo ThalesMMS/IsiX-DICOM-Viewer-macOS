@@ -76,6 +76,17 @@ public final class PatientNameMatching: NSObject {
         return terms
     }
 
+    /// The name typed with an ordinary space for every other white space, that
+    /// of Japanese keyboards (U+3000) among them, and for the commas of Chinese,
+    /// Japanese and Arabic text: they separate its words as a space does.
+    public static func spaced(_ name: String) -> String {
+        var spaced = String.UnicodeScalarView()
+        spaced.append(contentsOf: name.unicodeScalars.map {
+            $0.properties.isWhitespace || $0 == "\u{3001}" || $0 == "\u{FF0C}" || $0 == "\u{060C}" ? " " : $0
+        })
+        return String(spaced)
+    }
+
     /// The database's condition for the patient name `name`, which the
     /// browser's search and the listener's C-FIND use.
     ///
@@ -86,12 +97,14 @@ public final class PatientNameMatching: NSObject {
     /// `*` or `?` inside is matched as a wildcard pattern (C.2.2.2.4).
     /// `soundex`: the Soundex code of a component, to match the names that
     /// sound alike too; nil: the letters only. `anyOrder`: the first component
-    /// matches from the start of any word of the name, after a space or «^»,
-    /// so that «Jan Kowalski» finds KOWALSKI^JAN (the browser's search); false
-    /// for the listener's C-FIND and the web portal, which keep the order. It
+    /// matches from the start of any word of the name, after a space, «^» or
+    /// «=», so that «Jan Kowalski» finds KOWALSKI^JAN (the browser's search);
+    /// false for the listener's C-FIND and the web portal, which keep the order
+    /// within each group of the name: a name in ideograms follows the one in
+    /// Latin letters and an «=» (YAMADA^TAROU=山田^太郎), and starts there. It
     /// reads no state, so any thread may call it.
     public static func namePredicate(_ name: String?, soundex: ((String) -> String?)?, anyOrder: Bool = false) -> NSPredicate {
-        var s = name as NSString?
+        var s = name.map(spaced) as NSString?
         s = s?.replacingOccurrences(of: "^", with: " ") as NSString?
         s = s?.replacingOccurrences(of: ", ", with: " ") as NSString?
         s = s?.replacingOccurrences(of: ",", with: " ") as NSString?
@@ -122,9 +135,12 @@ public final class PatientNameMatching: NSObject {
             if component.contains("*") || component.contains("?") {
                 let pattern = (component as String) + "*"
                 if atAnyWord {
-                    p = objcPredicate("(name LIKE[cd] %@) OR (name LIKE[cd] %@) OR (name LIKE[cd] %@)", pattern, "* " + pattern, "*^" + pattern)
+                    p = objcPredicate("(name LIKE[cd] %@) OR (name LIKE[cd] %@) OR (name LIKE[cd] %@) OR (name LIKE[cd] %@)",
+                                      pattern, "* " + pattern, "*^" + pattern, "*=" + pattern)
+                } else if firstComponent {
+                    p = objcPredicate("(name LIKE[cd] %@) OR (name LIKE[cd] %@)", pattern, "*=" + pattern)
                 } else {
-                    p = objcPredicate("name LIKE[cd] %@", (firstComponent ? "" : "*") + pattern)
+                    p = objcPredicate("name LIKE[cd] %@", "*" + pattern)
                 }
             } else if atAnyWord {
                 // The Soundex codes of the words are each after a space, as
@@ -132,10 +148,11 @@ public final class PatientNameMatching: NSObject {
                 // start of any word.
                 let word = component as String
                 if let soundex, component.length >= 2 {
-                    p = objcPredicate("(soundex CONTAINS[cd] %@) OR (name BEGINSWITH[cd] %@) OR (name CONTAINS[cd] %@) OR (name CONTAINS[cd] %@)",
-                                      soundex(word), word, " " + word, "^" + word)
+                    p = objcPredicate("(soundex CONTAINS[cd] %@) OR (name BEGINSWITH[cd] %@) OR (name CONTAINS[cd] %@) OR (name CONTAINS[cd] %@) OR (name CONTAINS[cd] %@)",
+                                      soundex(word), word, " " + word, "^" + word, "=" + word)
                 } else {
-                    p = objcPredicate("(name BEGINSWITH[cd] %@) OR (name CONTAINS[cd] %@) OR (name CONTAINS[cd] %@)", word, " " + word, "^" + word)
+                    p = objcPredicate("(name BEGINSWITH[cd] %@) OR (name CONTAINS[cd] %@) OR (name CONTAINS[cd] %@) OR (name CONTAINS[cd] %@)",
+                                      word, " " + word, "^" + word, "=" + word)
                 }
             } else if firstComponent == false {
                 if let soundex, component.length >= 2 {
@@ -145,17 +162,18 @@ public final class PatientNameMatching: NSObject {
                 }
             } else {
                 if let soundex, component.length >= 2 {
-                    p = objcPredicate("(soundex BEGINSWITH[cd] %@) OR (name BEGINSWITH[cd] %@)", soundex(component as String), component)
+                    p = objcPredicate("(soundex BEGINSWITH[cd] %@) OR (name BEGINSWITH[cd] %@) OR (name CONTAINS[cd] %@)",
+                                      soundex(component as String), component, "=" + (component as String))
                 } else {
-                    p = objcPredicate("name BEGINSWITH[cd] %@", component)
+                    p = objcPredicate("(name BEGINSWITH[cd] %@) OR (name CONTAINS[cd] %@)", component, "=" + (component as String))
                 }
             }
 
             // [cd] does not fold Ł, Ø, Đ or ı: "zolw" also finds "Żółw".
             if let plain = p, !component.contains("*"), !component.contains("?"),
                let pattern = undecomposedPattern(component: component as String, anchored: firstComponent) {
-                let anywhere = atAnyWord ? "(?:.*[ \\^])?" + pattern : pattern
-                p = NSCompoundPredicate(orPredicateWithSubpredicates: [plain, objcPredicate("name MATCHES[cd] %@", anywhere)])
+                let start = atAnyWord ? "(?:.*[ \\^=])?" : firstComponent ? "(?:.*=)?" : ""
+                p = NSCompoundPredicate(orPredicateWithSubpredicates: [plain, objcPredicate("name MATCHES[cd] %@", start + pattern)])
             }
 
             if let p {

@@ -11,6 +11,10 @@ so they post on the main thread:
   import thread of the incoming folder (observed by the browser and viewers).
 - DCMNetServicesDidChange of DICOMNodeService, posted from NetService
   callbacks (observed by the send window).
+- WebPortalUsernameChanged of WebPortalUser, posted when the page of an account
+  renames it, on the thread of its connection (observed by the Web Server
+  settings). On the main thread it is still told at once: the settings show the
+  new password as the name is typed.
 
 Checked in the sources. `<git revision>` as an optional argument reads them
 from that revision, the negative control.
@@ -66,6 +70,12 @@ if re.search(r'NotificationCenter\.default\.post\(name: Notification\.Name\("DCM
     failures.append('DICOMNodeService posts DCMNetServicesDidChange on the calling thread')
 if not posts_on_main(body(node, 'static func postServicesDidChange(')):
     failures.append('DICOMNodeService does not post DCMNetServicesDidChange on the main thread')
+
+renaming = body(read('Horos/Sources/WebPortalUser.swift'), '@objc public var name: String!')
+if not re.search(r'performSelector\(onMainThread: #selector\(NotificationCenter\.post\(_:\)\),\s*'
+                 r'with: NSNotification\(name: NSNotification\.Name\("WebPortalUsernameChanged"\), object: self\),\s*'
+                 r'waitUntilDone: Thread\.isMainThread\)', renaming):
+    failures.append('WebPortalUser posts WebPortalUsernameChanged on the calling thread')
 
 for failure in failures:
     print(f'FAIL: {failure}')

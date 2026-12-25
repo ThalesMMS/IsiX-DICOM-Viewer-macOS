@@ -240,26 +240,26 @@ final class ViewerStudyCommands: NSObject, NSMenuItemValidation {
 
     /// The 2D viewer the user is working in: that of the key window, or of the
     /// main window when a panel is key, a 3D or 4D window standing for the 2D
-    /// viewer it was opened from; else the front 2D viewer. Nil without one.
+    /// viewer it was opened from; else, when neither is a viewer window, the
+    /// front 2D viewer. Nil without one, and for a 3D window that knows no 2D
+    /// viewer, as one a plugin opens may be: the front one can be of another
+    /// study.
     static func activeViewer() -> ViewerController? {
-        for window in [NSApp.keyWindow, NSApp.mainWindow] {
-            if let viewer = owner(of: window?.windowController) { return viewer }
-        }
-        return ViewerController.frontMostDisplayed2DViewer()
+        StudyViewerClosing.activeOwner(of: [NSApp.keyWindow, NSApp.mainWindow].map { role(of: $0?.windowController) },
+                                       front: ViewerController.frontMostDisplayed2DViewer())
     }
 
-    /// The 2D viewer a window controller belongs to, unless either is closing.
-    private static func owner(of controller: NSWindowController?) -> ViewerController? {
-        let viewer: ViewerController?
-        if let controller = controller as? ViewerController {
-            viewer = controller
-        } else if let controller = controller as? Window3DController, !controller.windowWillClose() {
-            viewer = controller.viewer()
-        } else {
-            viewer = nil
+    /// What the window of `controller` is to the commands of a study; one that
+    /// is closing is no viewer window any more.
+    private static func role(of controller: NSWindowController?) -> StudyViewerClosing.Role<ViewerController> {
+        if let viewer = controller as? ViewerController {
+            return viewer.windowWillClose() ? .other : .viewer2D(viewer)
         }
-        guard let viewer, !viewer.windowWillClose() else { return nil }
-        return viewer
+        if let controller = controller as? Window3DController, !controller.windowWillClose() {
+            let viewer: ViewerController? = controller.viewer()
+            return .window3D(viewer.flatMap { $0.windowWillClose() ? nil : $0 })
+        }
+        return .other
     }
 
     /// Closes the windows of `viewer`'s study, the 3D and 4D ones first, each
@@ -270,13 +270,14 @@ final class ViewerStudyCommands: NSObject, NSMenuItemValidation {
         for window in NSApp.windows {
             guard let controller = window.windowController,
                   !controllers.contains(where: { $0 === controller }) else { continue }
-            let is2D = controller is ViewerController
-            guard is2D || controller is Window3DController, let owner = owner(of: controller) else { continue }
+            let role = role(of: controller)
+            guard let owner = role.owner else { continue }
             controllers.append(controller)
-            windows.append(.init(owner: ObjectIdentifier(owner), study: owner.studyInstanceUID(), is2D: is2D))
+            windows.append(.init(owner: ObjectIdentifier(owner), study: owner.studyInstanceUID(), is2D: controller is ViewerController))
         }
 
         let closing = StudyViewerClosing.windowsToClose(windows, active: ObjectIdentifier(viewer), study: viewer.studyInstanceUID())
+        guard ViewerUnstoredROIs.allowsLeaving(closing.compactMap { controllers[$0] as? ViewerController }) else { return }
         for index in closing {
             let controller = controllers[index]
             // A 3D window closes itself when its 2D viewer closes: one already

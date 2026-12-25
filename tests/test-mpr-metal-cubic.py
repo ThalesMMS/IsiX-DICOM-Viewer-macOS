@@ -99,7 +99,8 @@ def oracle(case):
     n = [rs[1] * cs[2] - rs[2] * cs[1], rs[2] * cs[0] - rs[0] * cs[2], rs[0] * cs[1] - rs[1] * cs[0]]
     length = math.sqrt(sum(c * c for c in n)); n = [c / length for c in n]
     thickness, step = case['thickness'], case['sampleStep']
-    count = max(2, math.ceil(thickness / step - 1e-9) + 1) if thickness > 0 else 1
+    # A slab no thicker than the step, a thousandth over included, is the plane at its middle.
+    count = max(2, math.ceil(thickness / step - 1e-9) + 1) if thickness > step * 1.001 else 1
     slab = [n[a] * (thickness / (count - 1)) for a in range(3)] if count > 1 else [0, 0, 0]
     result = []
     for y in range(case['height']):
@@ -179,6 +180,9 @@ struct Case: Encodable {
                 width: 14, height: 11, thickness: 1, step: 0.5, projection: .maximum)
         try run("thin-mean", "phantom", iso, origin: SIMD3(0.3, 0.2, 4.4), row: SIMD3(1, 0, 0), column: SIMD3(0, 1, 0),
                 width: W, height: H, thickness: 1, step: 0.5, projection: .mean)
+        // The slab a window opens with, as thick as the step: one sample, at the plane.
+        try run("one-step-mip", "phantom", iso, origin: SIMD3(0.3, 0.2, 4.4), row: SIMD3(1, 0, 0), column: SIMD3(0, 1, 0),
+                width: W, height: H, thickness: 1, step: 1, projection: .maximum)
         try run("rim", "phantom", iso, origin: SIMD3(-0.5, -0.5, 0.25), row: SIMD3(1, 0, 0), column: SIMD3(0, 1, 0), width: W + 1, height: H + 1)
         // Anisotropic and sheared, as a gantry tilt leaves a stack.
         let sheared = simd_float4x4(columns: (SIMD4(0.7, 0, 0, 0), SIMD4(0, 0.7, 0, 0), SIMD4(0, 0.4, 2.5, 0), SIMD4(-3, 2, 5, 1)))
@@ -332,7 +336,7 @@ measure = root / 'Horos/Sources/DCMPix+ROIMeasure.swift'
 measure = measure.read_text(encoding='utf-8') if measure.is_file() else ''
 if ('computedfImage = [self computefImageForMeasurement];' not in dcmpix and
         'computed = self.computefImageForMeasurement()' not in measure) or \
-        'let samples = dcm.computefImage()' not in capture or 'computefImageForDisplay' in capture:
+        'let samples = dcm.imageWithOverlays()' not in capture or 'computefImageForDisplay' in capture:
     failures.append('measurement or raw export no longer reads the linear pixels')
 if 'computefImageForDisplay' in source_files.class_text('ROI') or 'computefImageForDisplay' in source_files.class_text('DicomDatabase'):
     failures.append('a measurement or storage path reads the display plane')

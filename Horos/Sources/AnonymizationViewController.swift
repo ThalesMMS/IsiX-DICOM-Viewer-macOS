@@ -268,6 +268,16 @@ public final class AnonymizationViewController: NSViewController {
             return
         }
 
+        takeOut(tag)
+        // Nothing observes the field any more: what it said of the formats and
+        // of the matching template goes with it.
+        updateFormatsAreOk()
+        showMatchingTemplate()
+    }
+
+    /// Takes the field of `tag` out of the panel, without looking again at
+    /// what is left: for the caller that takes out every field.
+    private func takeOut(_ tag: DICOMAttributeTag) {
         tagsView.checkBox(forObject: tag)?.cell?.removeObserver(self, forKeyPath: "state")
         tagsView.textField(forObject: tag)?.removeObserver(self, forKeyPath: "value")
         tagsView.textField(forObject: tag)?.removeObserver(self, forKeyPath: "formatIsOk")
@@ -297,9 +307,11 @@ public final class AnonymizationViewController: NSViewController {
         return matchName
     }
 
+    /// Whether every value that will be used is in its field's format. A field
+    /// that is not checked is not used, and the tags view does not mark it.
     @objc func updateFormatsAreOk() {
         var ok = true
-        for tag in tagList {
+        for tag in tagList where tagsView.checkBox(forObject: tag)?.state != .off {
             let textField = tagsView.textField(forObject: tag)
             if !(textField?.formatIsOk ?? false) {
                 ok = false
@@ -312,22 +324,30 @@ public final class AnonymizationViewController: NSViewController {
                                       change: [NSKeyValueChangeKey: Any]?, context: UnsafeMutableRawPointer?) {
         assumeMainActor((keyPath, context)) { (keyPath, context) in
             if context == tagsViewContext {
-                let matchName = nameOfCurrentMatchingTemplate()
-
-                if let matchName = matchName {
-                    templatesPopup.selectItem(withTitle: matchName)
-                } else {
-                    templatesPopup.selectedItem?.state = .off
+                showMatchingTemplate()
+                if keyPath == "state" {
+                    updateFormatsAreOk()
                 }
-
-                (templatesPopup.cell as? N2CustomTitledPopUpButtonCell)?.displayedTitle = matchName ?? NSLocalizedString("Custom", comment: "")
-                templatesPopup.needsDisplay = true
-
-                deleteTemplateButton.isEnabled = matchName != nil
             } else if keyPath == "formatIsOk" {
                 updateFormatsAreOk()
             }
         }
+    }
+
+    /// The pop-up shows the template the fields match, or that none does.
+    private func showMatchingTemplate() {
+        let matchName = nameOfCurrentMatchingTemplate()
+
+        if let matchName = matchName {
+            templatesPopup.selectItem(withTitle: matchName)
+        } else {
+            templatesPopup.selectedItem?.state = .off
+        }
+
+        (templatesPopup.cell as? N2CustomTitledPopUpButtonCell)?.displayedTitle = matchName ?? NSLocalizedString("Custom", comment: "")
+        templatesPopup.needsDisplay = true
+
+        deleteTemplateButton.isEnabled = matchName != nil
     }
 
     @objc(observeTextDidChangeNotification:)
@@ -336,8 +356,9 @@ public final class AnonymizationViewController: NSViewController {
     }
 
     isolated deinit {
-        while let tags = tags, tags.count > 0 {
-            removeTag(tags.object(at: tags.count - 1) as? DICOMAttributeTag)
+        // Not removeTag: nothing is told of the state of a panel that ends.
+        for case let tag as DICOMAttributeTag in tagList.reversed() {
+            takeOut(tag)
         }
 
         tags = nil
@@ -374,8 +395,8 @@ public final class AnonymizationViewController: NSViewController {
 
         // this removes all previous tags
         if (tagsValues?.count ?? 0) > 0 {
-            while let tags = tags, tags.count > 0 {
-                removeTag(tags.object(at: 0) as? DICOMAttributeTag)
+            for case let tag as DICOMAttributeTag in tagList {
+                takeOut(tag)
             }
         }
 
@@ -410,7 +431,8 @@ public final class AnonymizationViewController: NSViewController {
             tagsView.textField(forObject: tag)?.stringValue = ""
         }
 
-        observeValue(forKeyPath: nil, of: nil, change: nil, context: tagsViewContext)
+        updateFormatsAreOk()
+        showMatchingTemplate()
 
 
         /* UGLY HOTFIX / WORKAROUND UNTIL REVIEWING N2AdaptiveBox

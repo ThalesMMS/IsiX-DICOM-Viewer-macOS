@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory(prefix='horos-thin-slab-') as folder:
     subprocess.run([str(folder / 'test')], check=True)
 
 assert '#include "VRRaySlabSampling.h"' in mapper, 'the ray caster does not know the rule'
-render = mapper[mapper.index('void vtkHorosFixedPointVolumeRayCastMapper::Render('):]
+render = mapper[mapper.index('void vtkHorosFixedPointVolumeRayCastMapper::RenderFrame('):]
 render = render[:render.index('\nvoid vtkHoros', 10)]
 external, fitted, initialised = (render.index('if (this->ExternalImageValid)'),
                                  render.index('HorosRaySampleDistanceForDepth(this->SampleDistance'),

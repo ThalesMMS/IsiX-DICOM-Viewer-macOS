@@ -54,6 +54,22 @@ import Testing
         #expect(found(.name(nil)) == [5])
     }
 
+    /// The identifiers without a date of birth end in a hyphen, so that of the
+    /// ID "12345" begins that of the ID "12345-1".
+    @Test func anIdentifierThatBeginsAnotherOneFindsItsOwnStudies() {
+        for name in ["", "SILVA ANA", "SÃO JOSÉ"] {
+            let mother = "\(name)-12345-", child = "\(name)-12345-1-"
+            let studies = [mother, child, mother.lowercased(), "\(name)-12345-01-"].map { ["patientUID": $0, "name": name] }
+            func found(_ identifier: String) -> [Int] {
+                let patient = Patient(identifier: identifier, name: name)
+                return studies.indices.filter { patient.studiesPredicate.evaluate(with: studies[$0]) }
+            }
+            #expect(found(mother) == [0, 2])
+            #expect(found(mother.folding(options: .diacriticInsensitive, locale: nil)) == [0, 2])
+            #expect(found(child) == [1])
+        }
+    }
+
     // MARK: The order
 
     @Test func theStudiesGoFromTheNewestToTheOldest() {

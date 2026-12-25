@@ -13,6 +13,19 @@ BUILD = next((base / 'Intermediates.noindex/Horos.build' / CONFIGURATION
 INSTALL = Path(os.environ.get('HOROS_TEST_DCMTK_INSTALL', str(BUILD / 'DCMTK.build/Install')))
 
 
+def codec_slice(arch):
+    """Select the matching package's headers and archives for a codec or TLS probe."""
+    global BUILD, INSTALL
+    if not arch:
+        return []
+    base = ROOT / 'build'
+    if arch == 'x86_64':
+        base /= arch
+    BUILD = base / 'Intermediates.noindex/Horos.build' / CONFIGURATION
+    INSTALL = BUILD / 'DCMTK.build/Install'
+    return ['-target', f'{arch}-apple-macosx15.0']
+
+
 def dcmtk_flags(*modules):
     modules = list(dict.fromkeys([*modules, 'dcmdata', 'oflog', 'ofstd', 'oficonv']))
     archives = [INSTALL / 'lib' / ('lib' + name + '.a') for name in modules]

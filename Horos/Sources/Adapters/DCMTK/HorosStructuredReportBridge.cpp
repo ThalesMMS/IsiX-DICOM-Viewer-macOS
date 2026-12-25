@@ -6,6 +6,7 @@
 #include <map>
 #include <sstream>
 #include <algorithm>
+#include <vector>
 
 struct HorosSRDocument::Impl {
     explicit Impl(DSRTypes::E_DocumentType type) : document(type) {}
@@ -55,6 +56,36 @@ OFCondition HorosSRDocument::createNewSeriesInStudy(const OFString& value) {
     return status;
 }
 OFCondition HorosSRDocument::createRevisedVersion(OFBool value) { return impl_->document.createRevisedVersion(value); }
+OFCondition HorosSRDocument::reviseInstance() {
+    struct Reference { OFString study, series, sopClass, instance; };
+    DSRSOPInstanceReferenceList& predecessors = impl_->document.getPredecessorDocuments();
+    std::vector<Reference> versions;
+    if (predecessors.gotoFirstItem().good()) {
+        Reference first;
+        predecessors.getStudyInstanceUID(first.study);
+        predecessors.getSeriesInstanceUID(first.series);
+        predecessors.getSOPClassUID(first.sopClass);
+        predecessors.getSOPInstanceUID(first.instance);
+        versions.push_back(first);
+    }
+    Reference current;
+    impl_->document.getStudyInstanceUID(current.study);
+    impl_->document.getSeriesInstanceUID(current.series);
+    impl_->document.getSOPClassUID(current.sopClass);
+    impl_->document.getSOPInstanceUID(current.instance);
+    if (current.instance.empty()) return EC_IllegalCall;
+    if (versions.empty() || versions.front().instance != current.instance) versions.push_back(current);
+    predecessors.clear();
+    for (const Reference& version : versions) {
+        // Unchecked when refused: a study UID may have a component with a leading zero.
+        OFCondition status = predecessors.addItem(version.study, version.series, version.sopClass, version.instance);
+        if (status.bad())
+            status = predecessors.addItem(version.study, version.series, version.sopClass, version.instance, OFFalse);
+        if (status.bad()) return status;
+    }
+    impl_->document.createNewSOPInstance();
+    return EC_Normal;
+}
 OFCondition HorosSRDocument::completeDocument(const OFString& value) { return impl_->document.completeDocument(value); }
 OFCondition HorosSRDocument::verifyDocument(const OFString& name, const OFString& organization) { return impl_->document.verifyDocument(name, organization); }
 OFCondition HorosSRDocument::setSpecificCharacterSetType(DSRTypes::E_CharacterSet value) { return impl_->document.setSpecificCharacterSetType(value); }
@@ -76,21 +107,21 @@ const char* HorosSRDocument::getSeriesInstanceUID() { auto& value = impl_->strin
 const char* HorosSRDocument::getSeriesNumber() { auto& value = impl_->strings["getSeriesNumber"]; impl_->document.getSeriesNumber(value); return value.c_str(); }
 const char* HorosSRDocument::getSpecificCharacterSet() { auto& value = impl_->strings["getSpecificCharacterSet"]; impl_->document.getSpecificCharacterSet(value); return value.c_str(); }
 const char* HorosSRDocument::getStudyInstanceUID() { auto& value = impl_->strings["getStudyInstanceUID"]; impl_->document.getStudyInstanceUID(value); return value.c_str(); }
-OFCondition HorosSRDocument::setAccessionNumber(const OFString& value) { return impl_->document.setAccessionNumber(value); }
+OFCondition HorosSRDocument::setAccessionNumber(const OFString& value, OFBool check) { return impl_->document.setAccessionNumber(value, check); }
 OFCondition HorosSRDocument::setContentDate(const OFString& value) { return impl_->document.setContentDate(value); }
 OFCondition HorosSRDocument::setContentTime(const OFString& value) { return impl_->document.setContentTime(value); }
 OFCondition HorosSRDocument::setInstanceNumber(const OFString& value) { return impl_->document.setInstanceNumber(value); }
 OFCondition HorosSRDocument::setManufacturer(const OFString& value) { return impl_->document.setManufacturer(value); }
-OFCondition HorosSRDocument::setPatientID(const OFString& value) { return impl_->document.setPatientID(value); }
+OFCondition HorosSRDocument::setPatientID(const OFString& value, OFBool check) { return impl_->document.setPatientID(value, check); }
 OFCondition HorosSRDocument::setPatientsBirthDate(const OFString& value) { return impl_->document.setPatientBirthDate(value); }
-OFCondition HorosSRDocument::setPatientsName(const OFString& value) { return impl_->document.setPatientName(value); }
+OFCondition HorosSRDocument::setPatientsName(const OFString& value, OFBool check) { return impl_->document.setPatientName(value, check); }
 OFCondition HorosSRDocument::setPatientsSex(const OFString& value) { return impl_->document.setPatientSex(value); }
-OFCondition HorosSRDocument::setReferringPhysiciansName(const OFString& value) { return impl_->document.setReferringPhysicianName(value); }
+OFCondition HorosSRDocument::setReferringPhysiciansName(const OFString& value, OFBool check) { return impl_->document.setReferringPhysicianName(value, check); }
 OFCondition HorosSRDocument::setSeriesDescription(const OFString& value) { return impl_->document.setSeriesDescription(value); }
 OFCondition HorosSRDocument::setSeriesNumber(const OFString& value) { return impl_->document.setSeriesNumber(value); }
-OFCondition HorosSRDocument::setSpecificCharacterSet(const OFString& value) { return impl_->document.setSpecificCharacterSet(value); }
-OFCondition HorosSRDocument::setStudyDescription(const OFString& value) { return impl_->document.setStudyDescription(value); }
-OFCondition HorosSRDocument::setStudyID(const OFString& value) { return impl_->document.setStudyID(value); }
+OFCondition HorosSRDocument::setSpecificCharacterSet(const OFString& value, OFBool check) { return impl_->document.setSpecificCharacterSet(value, check); }
+OFCondition HorosSRDocument::setStudyDescription(const OFString& value, OFBool check) { return impl_->document.setStudyDescription(value, check); }
+OFCondition HorosSRDocument::setStudyID(const OFString& value, OFBool check) { return impl_->document.setStudyID(value, check); }
 
 DSRCodedEntryValue HorosSRItem::getConceptName() const { return static_cast<DSRContentItem*>(item_)->getConceptName(); }
 OFString HorosSRItem::getStringValue() const { return static_cast<DSRContentItem*>(item_)->getStringValue(); }

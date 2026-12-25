@@ -13,14 +13,12 @@ import Testing
 @testable import IsiXPreferences
 
 // The factory settings of the application and of the Decompress helper, built
-// from the catalog. Each is built over preferences in memory, so a
-// super-sampling below the default is raised there and not in this process's
-// own preferences.
+// from the catalog.
 @Suite struct DefaultPreferencesTests {
     private func defaults(viewer: Bool = true, appStore: Bool = false, hostName: String? = "reading-room.example.org",
-                          graphicsMemory: Int = 1 << 30, store: MemoryPreferences = MemoryPreferences()) -> [String: Any] {
+                          graphicsMemory: Int = 1 << 30) -> [String: Any] {
         let environment = PreferenceEnvironment(viewer: viewer, appStore: appStore, hostName: hostName, graphicsMemory: graphicsMemory)
-        return DefaultPreferences.defaults(in: environment, store: store) as? [String: Any] ?? [:]
+        return DefaultPreferences.defaults(in: environment) as? [String: Any] ?? [:]
     }
 
     @Test func helperLeavesOutWhatOnlyTheApplicationUses() {
@@ -57,9 +55,9 @@ import Testing
 
     @Test func eachCallGivesItsOwnDictionary() {
         let environment = PreferenceEnvironment(viewer: false, appStore: false, hostName: nil, graphicsMemory: 0)
-        let first = DefaultPreferences.defaults(in: environment, store: MemoryPreferences())
+        let first = DefaultPreferences.defaults(in: environment)
         first["AEPORT"] = "1"
-        #expect(DefaultPreferences.defaults(in: environment, store: MemoryPreferences())["AEPORT"] as? String == "11112")
+        #expect(DefaultPreferences.defaults(in: environment)["AEPORT"] as? String == "11112")
     }
 
     @Test func everyRegisteredValueComesFromTheCatalog() {
@@ -69,14 +67,17 @@ import Testing
         #expect(values.count == registered.count)
     }
 
-    @Test func superSamplingBelowTheDefaultIsRaised() {
+    /// The preferences of this process, which has no render quality of its own,
+    /// have none afterwards either; one below the factory's is read as it is.
+    @Test func theFactorySettingsAreBuiltWithoutWritingAPreference() {
         let key = VolumeRenderingPreferences.superSampling
-        let low = MemoryPreferences([key.name: 2])
-        _ = defaults(store: low)
-        #expect(low[key] == 3.5 && low.writes == [key.name])
-        let high = MemoryPreferences([key.name: 9])
-        _ = defaults(store: high)
-        #expect(high[key] == 9 && high.writes.isEmpty)
+        let own = UserDefaults()
+        own.removeObject(forKey: key.name)
+        let factory = DefaultPreferences.defaults(forViewer: true, appStore: false) as? [String: Any] ?? [:]
+        #expect(own.object(forKey: key.name) == nil)
+        own.removeObject(forKey: key.name)
+        #expect(MemoryPreferences(registered: factory)[key] == 3.5)
+        #expect(MemoryPreferences([key.name: 2], registered: factory)[key] == 2)
     }
 
     @Test func convolutionNormalisationIsTheKernelSum() throws {

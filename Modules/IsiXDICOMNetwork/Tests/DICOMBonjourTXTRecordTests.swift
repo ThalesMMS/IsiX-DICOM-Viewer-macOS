@@ -13,10 +13,34 @@ import Testing
 import IsiXPreferences
 @testable import IsiXDICOMNetwork
 
+/// Every item of the pop-up of the Listener pane, by the number it stores.
+@Test func eachStoredNumberIsTheSyntaxOfItsTitle() {
+    let syntaxes = [
+        0: "1.2.840.10008.1.2",          // Implicit Little Endian - Only
+        2: "1.2.840.10008.1.2.1",        // Explicit Little Endian
+        4: "1.2.840.10008.1.2.4.50",     // JPEG Baseline
+        5: "1.2.840.10008.1.2.4.51",     // JPEG Extended
+        21: "1.2.840.10008.1.2.4.70",    // JPEG Lossless
+        22: "1.2.840.10008.1.2.5",       // RLE
+        23: "1.2.840.10008.1.2.4.80",    // JPEG LS Lossless - Only
+        24: "1.2.840.10008.1.2.4.81",    // JPEG LS Lossless & Lossy
+        26: "1.2.840.10008.1.2.4.90",    // JPEG 2000 Lossless - Only
+        27: "1.2.840.10008.1.2.4.91",    // JPEG 2000 Lossless & Lossy
+    ]
+    for code in -1...40 {
+        #expect(ListenerPreferredSyntax.transferSyntax(code: code) == syntaxes[code] ?? "1.2.840.10008.1.2.1", "\(code)")
+    }
+    // The send setting another installation reads for each of them.
+    let settings = [0: 9, 2: 0, 4: 5, 5: 5, 21: 5, 22: 10, 23: 13, 24: 13, 26: 1, 27: 1]
+    for (code, setting) in settings {
+        #expect(StoreSendSyntax.setting(forListenerTransferSyntax: ListenerPreferredSyntax.transferSyntax(code: code)) == setting, "\(code)")
+    }
+}
+
 @Test func eachTransferSyntaxTagHasTheNamePeersRead() {
     let names = [0: "LittleEndianImplicit", 21: "JPEGProcess14SV1TransferSyntax", 26: "JPEG2000LosslessOnly",
                  27: "JPEG2000", 22: "RLELossless", 23: "JPEGLSLossless", 24: "JPEGLSLossy",
-                 1: "LittleEndianExplicit", 2: "LittleEndianExplicit", 25: "LittleEndianExplicit", -1: "LittleEndianExplicit"]
+                 1: "LittleEndianExplicit", 2: "LittleEndianExplicit", 4: "LittleEndianExplicit", 5: "LittleEndianExplicit", 25: "LittleEndianExplicit", -1: "LittleEndianExplicit"]
     for (tag, name) in names {
         #expect(DICOMBonjourTXTRecord.syntaxName(tag) == name, "\(tag)")
         let record = DICOMBonjourTXTRecord(serverDescription: nil, aeTitle: "ISIX", uid: nil, cget: true, wadoPort: nil,

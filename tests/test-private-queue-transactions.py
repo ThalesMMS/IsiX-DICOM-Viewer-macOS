@@ -24,7 +24,9 @@ loop, with Core Data's multithreading assertions on:
 - a save that fails (the store has been removed): an error, no save action,
   and the prepared changes stay for a later rollback;
 - an importer's shape: a save inside -performBlockAndWait: publishing through
-  -performAfterNextSuccessfulSave: only after the commit.
+  -performAfterNextSuccessfulSave: only after the commit;
+- a refused save whose caller asked for no error: one line in the log, with
+  the entity and the attribute and without the values of the object.
 
 The source check confirms that the application's writers use the private-queue
 database.
@@ -86,6 +88,8 @@ for relative, needle in (('Horos/Sources/DatabaseCleanupService.swift', 'private
 
 DRIVER = r'''
 let path = CommandLine.arguments[1]
+sharedModel.entitiesByName["Study"]!.attributesByName["comment"]!
+    .setValidationPredicates([NSPredicate(format: "SELF != 'a private value'")], withValidationWarnings: ["refused"])
 let database = TestDatabase(path: path)!
 _ = database.save()
 
@@ -214,6 +218,15 @@ Thread {
         }
         emit("import.readBack", found.value)
 
+        // A save that is refused, by a caller that asks for the error and by one that does not.
+        worker.performBlockAndWait {
+            NSEntityDescription.insertNewObject(forEntityName: "Study", into: context).setValue("a private value", forKey: "comment")
+            var refusal: NSError?
+            emit("refused", worker.save(&refusal) || refusal == nil ? "no" : "yes")
+            emit("refused.unasked", worker.save() ? "no" : "yes")
+            context.rollback()
+        }
+
         // A save that fails: an error, no save action, the changes kept.
         let failing = TestDatabase(path: path + "-failing.sql")!
         _ = failing.save()
@@ -272,6 +285,8 @@ EXPECTED = {
     'import.beforeSave': 'no',
     'import.published': 'after commit, stored 3',
     'import.readBack': 'E',
+    'refused': 'yes',
+    'refused.unasked': 'yes',
     'failed.error': 'yes',
     'failed.saveAction': 'no',
     'failed.kept': 'yes',
@@ -292,6 +307,9 @@ try:
         for key, value in EXPECTED.items():
             if results.get(key) != value:
                 failures.append('%s: expected %r, got %r' % (key, value, results.get(key)))
+        told = [line for line in stderr.splitlines() if 'the changes were not saved: ' in line]
+        if len(told) != 1 or '(Study.comment)' not in told[0] or 'a private value' in stderr:
+            failures.append('the refused save nobody asked the error of is logged as %r' % told)
 finally:
     shutil.rmtree(work, ignore_errors=True)
 

@@ -72,11 +72,6 @@ printf '%s\n' "$$" > "$BUILD_LOCK/pid"
 STAGING_DIR=""
 cleanup() {
     [[ -z "$STAGING_DIR" ]] || rm -rf "$STAGING_DIR"
-    # The Unzip Binaries phase staged the validator of this slice in Binaries/.
-    # Put back the default one, which the development build and the tests run.
-    if [[ "$ARCH" != arm64 ]] && ! python3 "$ROOT_DIR/Horos/Scripts/Horos/stage-dciodvfy.py" --arch arm64 > /dev/null; then
-        echo "Aviso: Binaries/dciodvfy não voltou ao arm64; o próximo build arm64 o prepara." >&2
-    fi
     rm -rf "$BUILD_LOCK"
 }
 trap cleanup EXIT

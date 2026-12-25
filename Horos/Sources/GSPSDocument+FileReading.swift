@@ -42,6 +42,10 @@ extension GSPSDocument {
         if let sequence = attribute as? DCMSequenceAttribute {
             return (sequence.sequence ?? []).compactMap { $0 as? DCMObject }.map { dictionary(of: $0) }
         }
+        // Dates and times as text, as the dictionary of a JSON object has them.
+        if let dates = attribute.values as? [DICOMCalendarDate], !dates.isEmpty {
+            return dates.map { (attribute.vr == "TM" ? $0.timeString() : $0.dateString()) ?? "" }
+        }
         return attribute.values ?? NSMutableArray()
     }
 }

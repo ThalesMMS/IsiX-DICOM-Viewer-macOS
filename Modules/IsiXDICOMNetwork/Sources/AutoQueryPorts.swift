@@ -9,6 +9,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import IsiXContracts
 
 /// A study a remote node answered with, as the automatic query decides on it.
 public struct AutoQueryStudy: Hashable, Sendable {
@@ -17,6 +18,10 @@ public struct AutoQueryStudy: Hashable, Sendable {
     public let handle: Int
     public let studyInstanceUID: String
     public let patientID: String?
+    /// The patient the node answers for the study, which a copy here has to be
+    /// of to count; nil when any copy counts: a node that does not say, or one
+    /// known to send the study under another patient than it answers.
+    public let patient: StudyPatientIdentity?
     public let accessionNumber: String?
     /// The modalities, separated by a backslash as DICOM lists them.
     public let modality: String?
@@ -27,12 +32,14 @@ public struct AutoQueryStudy: Hashable, Sendable {
     public let date: Date?
     public let time: Date?
 
-    public init(handle: Int, studyInstanceUID: String, patientID: String? = nil, accessionNumber: String? = nil,
+    public init(handle: Int, studyInstanceUID: String, patientID: String? = nil, patient: StudyPatientIdentity? = nil,
+                accessionNumber: String? = nil,
                 modality: String? = nil, studyDescription: String? = nil, numberOfImages: Int? = nil,
                 date: Date? = nil, time: Date? = nil) {
         self.handle = handle
         self.studyInstanceUID = studyInstanceUID
         self.patientID = patientID
+        self.patient = patient
         self.accessionNumber = accessionNumber
         self.modality = modality
         self.studyDescription = studyDescription
@@ -43,8 +50,8 @@ public struct AutoQueryStudy: Hashable, Sendable {
 }
 
 /// What an earlier retrieve of a study found: the instances the node listed,
-/// those already here, and whether the rest are absences the node said it
-/// would not send.
+/// those already here, and whether nothing is left to ask for: the rest are
+/// absences the node said it would not send, or of series its rules leave out.
 public struct AutoQueryRetrieveInventory: Hashable, Sendable {
     public let expected: Int
     public let imported: Int
@@ -80,9 +87,11 @@ public protocol AutoQueryRunning: Sendable {
     /// it saves them first. Cancelling the task stops the query.
     func runQuery(of instance: AutoQueryInstance) async throws -> [AutoQueryStudy]
 
-    /// The studies of the patient `patientID` on the nodes the window queries,
-    /// for the earlier studies retrieved with a study.
-    func studies(ofPatientID patientID: String) async -> [AutoQueryStudy]
+    /// The studies of the patient `patientID` on the nodes of `instance`, for
+    /// the earlier studies retrieved with a study it found. Those of another
+    /// instance do not do, whichever the window shows: the earlier studies may
+    /// not be there, or the same Patient ID may be another person's.
+    func studies(ofPatientID patientID: String, for instance: AutoQueryInstance) async -> [AutoQueryStudy]
 }
 
 /// Starts the retrieve of what the scheduler chose, over the app's retrieve.

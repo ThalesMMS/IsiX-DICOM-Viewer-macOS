@@ -59,6 +59,37 @@ public struct LegacyDatabase: Sendable, Equatable {
 
     // MARK: - What the database lists
 
+    /// The report of a study: a document of the earlier application's reports
+    /// folder, a file elsewhere or a web address.
+    public struct Report: Sendable, Equatable {
+        /// The full path of the document, or the web address.
+        public let location: String
+
+        public init(location: String) {
+            self.location = location
+        }
+
+        /// The report as the database in `folder` records it: a path that does
+        /// not start at the root starts at that folder. Nil for an empty one.
+        init?(recorded: String?, in folder: URL) {
+            guard let recorded, !recorded.isEmpty else { return nil }
+            location = recorded.hasPrefix("/") || Self.isWebAddress(recorded) ? recorded : folder.appendingPathComponent(recorded).path
+        }
+
+        public var isWebAddress: Bool { Self.isWebAddress(location) }
+
+        private static func isWebAddress(_ location: String) -> Bool {
+            location.hasPrefix("http://") || location.hasPrefix("https://")
+        }
+
+        /// Where to look for `reports`: the folders of the documents, one per
+        /// disk, then the web sites.
+        public static func places(of reports: [Report]) -> [String] {
+            let sites = reports.filter(\.isWebAddress).compactMap { URL(string: $0.location)?.host }
+            return LegacyDatabase.foldersHolding(reports.filter { !$0.isWebAddress }.map(\.location)) + Set(sites).sorted()
+        }
+    }
+
     /// What the earlier application recorded about a study, apart from what
     /// its files say.
     public struct Study: Sendable, Equatable {
@@ -69,25 +100,34 @@ public struct LegacyDatabase: Sendable, Equatable {
         public let state: Int
         /// The names of the albums the study was put in.
         public let albums: [String]
+        /// Whether the study was locked, which keeps the automatic cleanup from
+        /// deleting it. The study's files do not say so.
+        public let isLocked: Bool
+        /// The report attached to the study. It is not one of the notes: it is
+        /// brought once the study's files are in.
+        public let report: Report?
 
-        public init(uid: String, comments: [String] = ["", "", "", ""], state: Int = 0, albums: [String] = []) {
+        public init(uid: String, comments: [String] = ["", "", "", ""], state: Int = 0, albums: [String] = [], isLocked: Bool = false, report: Report? = nil) {
             self.uid = uid
             self.comments = comments
             self.state = state
             self.albums = albums
+            self.isLocked = isLocked
+            self.report = report
         }
 
         /// Whether there is anything to carry over.
-        public var hasNotes: Bool { state != 0 || !albums.isEmpty || comments.contains { !$0.isEmpty } }
+        public var hasNotes: Bool { isLocked || state != 0 || !albums.isEmpty || comments.contains { !$0.isEmpty } }
 
-        /// The notes a study with these comments, this state and these albums lacks.
-        public func notesMissing(comments current: [String], state currentState: Int, albums currentAlbums: Set<String>) -> MissingNotes {
+        /// The notes a study with these comments, this state, these albums and
+        /// this lock lacks.
+        public func notesMissing(comments current: [String], state currentState: Int, albums currentAlbums: Set<String>, isLocked currentLock: Bool) -> MissingNotes {
             var fill: [Int: String] = [:]
             for (place, comment) in comments.enumerated() where !comment.isEmpty && (place >= current.count || current[place].isEmpty) {
                 fill[place] = comment
             }
             return MissingNotes(comments: fill, state: state != 0 && currentState == 0 ? state : nil,
-                                albums: albums.filter { !currentAlbums.contains($0) })
+                                albums: albums.filter { !currentAlbums.contains($0) }, locks: isLocked && !currentLock)
         }
     }
 
@@ -132,14 +172,16 @@ public struct LegacyDatabase: Sendable, Equatable {
 
     /// What of a study's earlier notes the study in this database still
     /// lacks. A comment or a state already written here is kept: the notes
-    /// only fill what is empty.
+    /// only fill what is empty. They lock a study and never unlock one.
     public struct MissingNotes: Sendable, Equatable {
         /// The comment fields to fill, by their place (0 to 3).
         public let comments: [Int: String]
         public let state: Int?
         public let albums: [String]
+        /// Whether the study is to be locked.
+        public let locks: Bool
 
-        public var isEmpty: Bool { comments.isEmpty && state == nil && albums.isEmpty }
+        public var isEmpty: Bool { comments.isEmpty && state == nil && albums.isEmpty && !locks }
     }
 
     /// Reads the studies, the albums and the files listed outside the folder.
@@ -183,11 +225,18 @@ public struct LegacyDatabase: Sendable, Equatable {
 
         let comments = ["ZCOMMENT", "ZCOMMENT2", "ZCOMMENT3", "ZCOMMENT4"].map { studyColumns.contains($0) ? $0 : "NULL" }
         let state = studyColumns.contains("ZSTATETEXT") ? "ZSTATETEXT" : "0"
+        // A study listed twice, under two patients, is one study here: a lock on
+        // either row protects it, and the report of the second comes when the
+        // first has none.
+        let lock = studyColumns.contains("ZLOCKEDSTUDY") ? "MAX(ZLOCKEDSTUDY) OVER (PARTITION BY ZSTUDYINSTANCEUID)" : "0"
+        let report = studyColumns.contains("ZREPORTURL")
+            ? "COALESCE(NULLIF(ZREPORTURL, ''), MAX(ZREPORTURL) OVER (PARTITION BY ZSTUDYINSTANCEUID))" : "NULL"
         var studies: [Study] = [], seen = Set<String>()
-        for row in try Self.rows(handle, "SELECT Z_PK, ZSTUDYINSTANCEUID, \(state), \(comments.joined(separator: ", ")) FROM ZSTUDY ORDER BY Z_PK") {
+        for row in try Self.rows(handle, "SELECT Z_PK, ZSTUDYINSTANCEUID, \(state), \(comments.joined(separator: ", ")), \(lock), \(report) FROM ZSTUDY ORDER BY Z_PK") {
             guard let key = row[0].integer, let uid = row[1].text, !uid.isEmpty, seen.insert(uid).inserted else { continue }
             studies.append(Study(uid: uid, comments: (3...6).map { row[$0].text ?? "" }, state: Int(row[2].integer ?? 0),
-                                 albums: membership[key] ?? []))
+                                 albums: membership[key] ?? [], isLocked: (row[7].integer ?? 0) != 0,
+                                 report: Report(recorded: row[8].text, in: folder)))
         }
 
         var imageCount = 0, linked: [String] = [], listed: LegacyFileIndex?
@@ -323,12 +372,18 @@ public struct LegacyDatabase: Sendable, Equatable {
         public let contents: Contents
         public let files: Files
         public let listing: Listing
+        /// The reports whose document is not where the database says.
+        public let missingReports: [Report]
 
-        public init(contents: Contents, files: Files, listing: Listing) {
+        public init(contents: Contents, files: Files, listing: Listing, missingReports: [Report] = []) {
             self.contents = contents
             self.files = files
             self.listing = listing
+            self.missingReports = missingReports
         }
+
+        /// How many studies have a report.
+        public var reportCount: Int { contents.studies.count { $0.report != nil } }
     }
 
     /// Reads the database and the image folder. A database that cannot be
@@ -347,7 +402,8 @@ public struct LegacyDatabase: Sendable, Equatable {
             listing = .unreadable(Failure(description: error.localizedDescription))
         }
         guard let files = files(linked: contents.linkedFiles, listed: contents.listedFiles, fileManager: fileManager, isCancelled: isCancelled) else { return nil }
-        return Survey(contents: contents, files: files, listing: listing)
+        let missing = contents.studies.compactMap(\.report).filter { !$0.isWebAddress && !fileManager.fileExists(atPath: $0.location) }
+        return Survey(contents: contents, files: files, listing: listing, missingReports: missing)
     }
 
     /// The bytes free for the user's files on the volume of `folder`.

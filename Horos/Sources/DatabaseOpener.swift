@@ -40,13 +40,16 @@
 import AppKit
 import IsiXDatabase
 import IsiXPreferences
+import IsiXStorage
 import UniformTypeIdentifiers
 
 /// A database opened on another thread, handed to the main thread once.
 /// `@unchecked Sendable`: the opening thread does not use it after handing it
-/// over, and the main thread only shows it.
+/// over, and the main thread only shows it, and asks the thread whether the
+/// Cancel button of its sheet was clicked.
 private struct OpenedDatabase: @unchecked Sendable {
     let database: DicomDatabase?
+    let thread: Thread
 }
 
 /// What the database window opens on a thread of its own.
@@ -75,13 +78,29 @@ final class DatabaseOpener {
     init(browser: BrowserController, preferences: any PreferenceStore) {
         self.browser = browser
         self.preferences = preferences
+        NotificationCenter.default.addObserver(self, selector: #selector(contextDidSave(_:)),
+                                               name: .NSManagedObjectContextDidSave, object: nil)
+    }
+
+    /// Tell plugins about commits to the displayed database, including imports
+    /// on independent contexts. Leave the changed objects on the writer's queue.
+    @objc nonisolated private func contextDidSave(_ notification: Notification) {
+        guard let context = notification.object as? NSManagedObjectContext,
+              let info = notification.userInfo,
+              [NSInsertedObjectsKey, NSUpdatedObjectsKey, NSDeletedObjectsKey].contains(where: { (info[$0] as? NSSet)?.count ?? 0 > 0 }),
+              let saved = context.persistentStoreCoordinator else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let database = self?.browser.horos_databaseIvar,
+                  database.managedObjectContext?.persistentStoreCoordinator === saved else { return }
+            NotificationCenter.default.post(name: .OsirixDBHasBeenModified, object: database)
+        }
     }
 
     // MARK: Switching
 
     /// What the browser's `database` setter does, on the main thread: saves
     /// the database it leaves, forgets what the browser held of it, closes the
-    /// viewers, and shows `db` (which may be nil) in every list of the browser,
+    /// viewers, saves what they recorded, and shows `db` (which may be nil) in every list of the browser,
     /// following its notifications.
     func switchTo(_ db: DicomDatabase?, closingViewers: () -> Void) {
         if !Thread.isMainThread {
@@ -96,20 +115,31 @@ final class DatabaseOpener {
 
             browser.saveLoadAlbumsSortDescriptors()
             browser.waitForRunningProcesses()
+            // Before the database is let go: its temporary folder may go with it.
+            browser.reports.leaveDatabase(toShow: db)
 
-            _ = browser.horos_databaseIvar?.save(nil)
+            var left = browser.horos_databaseIvar
+            _ = left?.save(nil)
+            unfollow(left)
             browser.horos_databaseIvar = nil
 
             browser.willChangeContext()
-            browser.horos_reportFilesToCheck?.removeAllObjects()
 
             browser.window?.display()
 
-            DCMPix.purgeCachedDictionaries()
-            DCMView.purgeStringTextureCache()
-
             browser.resetLogWindowController()
             closingViewers()
+            // Closing wrote the arrangement of the windows in their studies,
+            // of this database or of another one still open; coming back to it
+            // renews its context, which would drop what is not saved.
+            if left?.managedObjectContext?.hasChanges == true { _ = left?.save(nil) }
+            FederatedStudySearch.saveOpenDatabases(besides: left)
+            left = nil
+
+            // After the viewers, which cancel their loads as they close: the
+            // purge waits for the loads in progress.
+            DCMPix.purgeCachedDictionaries()
+            DCMView.purgeStringTextureCache()
 
             _ = HorosObjCException.caught {
                 if preferences[DatabasePreferences.clearsSearchWhenSelectingAlbum] {
@@ -125,19 +155,12 @@ final class DatabaseOpener {
                 DicomDatabase.setActiveLocal(db)
             }
             Monochrome1Thumbnails.rebuildOnce(in: db)
+            browser.reports.archiveReportsLeftOut(in: db)
             if db != nil {
                 browser.sourceList.selectShownDatabase()
             }
 
-            let center = NotificationCenter.default
-            center.addObserver(browser, selector: #selector(BrowserController._observeDatabaseAddNotification(_:)),
-                               name: ._O2AddToDBAnyway, object: db)
-            center.addObserver(browser, selector: #selector(BrowserController._observeDatabaseDidChangeContextNotification(_:)),
-                               name: .OsirixDicomDatabaseDidChangeContext, object: db)
-            center.addObserver(browser, selector: #selector(BrowserController._observeDatabaseInvalidateAlbumsCacheNotification(_:)),
-                               name: .O2DatabaseInvalidateAlbumsCache, object: db)
-            center.addObserver(browser, selector: #selector(BrowserController._newStudiesRefreshComparativeStudies(_:)),
-                               name: .OsirixAddNewStudiesDB, object: db)
+            follow(db)
 
             browser.horos_albumTable?.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
             browser.saveLoadAlbumsSortDescriptors()
@@ -157,6 +180,34 @@ final class DatabaseOpener {
         }
         browser.didChangeValue(forKey: "database")
         raised?.raise()
+    }
+
+    /// The notices the browser follows of the database it shows: one list, so
+    /// that each one followed is also let go.
+    private static var followedNotices: [(name: Notification.Name, action: Selector)] {
+        [(._O2AddToDBAnyway, #selector(BrowserController._observeDatabaseAddNotification(_:))),
+         (.OsirixDicomDatabaseDidChangeContext, #selector(BrowserController._observeDatabaseDidChangeContextNotification(_:))),
+         (.O2DatabaseInvalidateAlbumsCache, #selector(BrowserController._observeDatabaseInvalidateAlbumsCacheNotification(_:))),
+         (.OsirixAddNewStudiesDB, #selector(BrowserController._newStudiesRefreshComparativeStudies(_:)))]
+    }
+
+    /// Follows the notices of `database`, and nothing without one: a
+    /// registration for no object hears every database, the independent ones
+    /// of the imports too, whose objects belong to the queue of the import.
+    private func follow(_ database: DicomDatabase?) {
+        guard let database else { return }
+        for notice in Self.followedNotices {
+            NotificationCenter.default.addObserver(browser, selector: notice.action, name: notice.name, object: database)
+        }
+    }
+
+    /// Lets go what `follow` registered. The center keeps a registration for
+    /// each time it is made, and answers a notice once for each.
+    private func unfollow(_ database: DicomDatabase?) {
+        guard let database else { return }
+        for notice in Self.followedNotices {
+            NotificationCenter.default.removeObserver(browser, name: notice.name, object: database)
+        }
     }
 
     /// Forgets everything the browser holds of the database it is leaving.
@@ -223,6 +274,18 @@ final class DatabaseOpener {
         deferred.perform("show", after: 0.01) { [browser] in browser.database = database }
     }
 
+    /// Shows what a thread opened behind its progress sheet, unless the user
+    /// cancelled it before the switch, which closes the viewers.
+    private func showLater(_ opened: OpenedDatabase) {
+        deferred.perform("show", after: 0.01) { [self] in
+            if opened.thread.isCancelled {
+                failed(reason: "Cancelled.", cancelled: true)
+            } else {
+                browser.database = opened.database
+            }
+        }
+    }
+
     // MARK: A source of the Sources list
 
     /// Shows the database of a source: at once when the source has it open,
@@ -232,11 +295,17 @@ final class DatabaseOpener {
         if source?.isEqual(to: browser.sourceList.source(for: browser.database)) == true {
             return
         }
+        if let volume = source as? MountedDatabaseNodeIdentifier, volume.awaitsAccess {
+            browser.sourceList.selectShownDatabase()
+            // Once the click is over: the question is modal.
+            deferred.perform("access", after: 0.01) { [weak self] in self?.browser.sourceList.askForAccess(to: volume) }
+            return
+        }
         let raised = HorosObjCException.caught {
             if let database = source?.database() {
                 deferred.perform("show", after: 0.01) { [weak self] in self?.showWithProgress(database) }
             } else if let source = source as? LocalDatabaseNodeIdentifier {
-                openLocal(path: source.location, name: source.description)
+                openListed(path: source.location, name: source.description)
             } else if let source = source as? RemoteDatabaseNodeIdentifier {
                 var host: NSString?
                 var port = -1
@@ -258,6 +327,25 @@ final class DatabaseOpener {
             }
             browser.horos_beginSourcesAlertSheet(withTitle: NSLocalizedString("Sources", comment: ""), message: raised.reason)
             browser.sourceList.selectShownDatabase()
+        }
+    }
+
+    /// Opens a local source. One that leads to a Horos database not adopted, as
+    /// a link under another name does, is opened only after the user has read
+    /// what that does to it: asked once the click is over, and an answer that
+    /// does not open it goes back to the database shown.
+    private func openListed(path: String?, name: String?) {
+        guard DatabaseLocation.horosDataDirectory(openedAtPath: path) != nil else {
+            openLocal(path: path, name: name)
+            return
+        }
+        deferred.perform("ask", after: 0.01) { [weak self] in
+            guard let self else { return }
+            if ForeignDatabaseChoice.confirmOpening(path: path) {
+                openLocal(path: path, name: name)
+            } else {
+                browser.sourceList.selectShownDatabase()
+            }
         }
     }
 
@@ -305,13 +393,18 @@ final class DatabaseOpener {
     /// Opens the database on the current thread and hands it to the main
     /// thread, keeping the sheet up a second longer while the browser shows
     /// it. A failure selects the row of the database shown again and is said
-    /// in a sheet, unless the user cancelled.
+    /// in a sheet, unless the user cancelled; a database that is nil has said
+    /// why itself (DatabaseNotice). An opening is not stopped halfway, as it
+    /// may be updating the index: one cancelled ends, and is not shown.
     private nonisolated static func open(_ request: OpenRequest, for opener: DatabaseOpener) {
         autoreleasepool {
-            let raised = HorosObjCException.caught {
+            // The exceptions are caught inside, so that the value is always put back.
+            let raised = DatabaseNotice.$isAskedOnScreen.withValue(true) { HorosObjCException.caught {
                 let database: DicomDatabase?
                 switch request {
                 case .local(let path, let name):
+                    // Its disk may have been connected after the launch.
+                    if let volume = DatabaseVolume.dataVolume(dataFolderLocation: path) { SandboxFileAccess.restore(onVolume: volume) }
                     if !FileManager.default.fileExists(atPath: path ?? "") {
                         var message = NSLocalizedString("The selected database's data was not found on your computer.", comment: "")
                         if SourceListRules.missingDatabaseMayBeOnDrive(path) {
@@ -323,10 +416,24 @@ final class DatabaseOpener {
                 case .remote(let address, let port, let name):
                     database = RemoteDicomDatabase.database(forLocation: address, port: UInt(bitPattern: port), name: name, update: true)
                 }
-                let opened = OpenedDatabase(database: database)
-                onMainRunLoop { opener.showLater(opened.database) }
+                guard database != nil else {
+                    onMainRunLoop { opener.browser.sourceList.selectShownDatabase() }
+                    return
+                }
+                guard !Thread.current.isCancelled else {
+                    onMainRunLoop { opener.failed(reason: "Cancelled.", cancelled: true) }
+                    return
+                }
+                let opened = OpenedDatabase(database: database, thread: Thread.current)
+                // The database is known by its address: the row of the name it
+                // was entered by learns it, to be the one selected.
+                if case .remote(let location, _, _) = request {
+                    let addresses = RemoteDatabaseNodeIdentifier.addresses(of: (database as? RemoteDicomDatabase)?.host, at: location)
+                    onMainRunLoop { opener.browser.sourceList.sharedDatabase(enteredAs: location, answersAt: addresses) }
+                }
+                onMainRunLoop { opener.showLater(opened) }
                 Thread.sleep(forTimeInterval: 1)
-            }
+            } }
             guard let raised else { return }
             let reason = raised.description
             let cancelled = reason.utf16.elementsEqual("Cancelled.".utf16)
@@ -348,7 +455,8 @@ final class DatabaseOpener {
     // MARK: Folders and files chosen by the user
 
     /// Shows the database of a folder, refusing a folder whose Database.sql is
-    /// not a database index; on failure, the local database again.
+    /// not a database index; on failure, the local database again. A database
+    /// that is nil has said why itself (DatabaseNotice).
     func openFolder(_ path: String?) {
         let thread = Thread.current
         thread.name = NSLocalizedString("Opening database...", comment: "")
@@ -360,7 +468,7 @@ final class DatabaseOpener {
                 NSException(name: .genericException, reason: "The selected folder contains an unrecognized database index.", userInfo: nil).raise()
             }
             guard let database = DicomDatabase(atPath: path) else {
-                NSException(name: .genericException, reason: "DicomDatabase == nil", userInfo: nil).raise()
+                browser.resetToLocalDatabase()
                 return
             }
             browser.database = database
@@ -438,8 +546,7 @@ final class DatabaseOpener {
 
     /// Back to the local default database, unless it is the one shown.
     func resetToDefaultIfNeeded() {
-        let defaultPath = DicomDatabase.baseDirPath(forMode: Int32(truncatingIfNeeded: preferences[DatabasePreferences.defaultDatabaseLocation]),
-                                                    path: preferences[DatabasePreferences.defaultDatabaseLocationURL])
+        let defaultPath = DatabaseLocation.defaultPath(in: preferences)
         if DefaultDatabase.needsReset(shown: browser.database?.baseDirPath, defaultPath: defaultPath) {
             browser.resetToLocalDatabase()
         }

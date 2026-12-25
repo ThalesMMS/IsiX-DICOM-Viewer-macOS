@@ -39,12 +39,114 @@ public enum SyntheticDiffusion {
         case unpairedPositions
         /// An image has no b-value.
         case missingBValue
+        /// The images cannot be sampled on the same patient grid.
+        case incompatibleGeometry
+        /// The files of a movie frame disagree about its b-value.
+        case inconsistentBValues
+        /// A fitted signal or its display window cannot be represented.
+        case outOfRange
     }
 
     /// The b-value asked for when none was before, in s/mm².
     public static let defaultBValue = 1600.0
 
     // MARK: - The images of each slice
+
+    /// One source frame. Its file and frame number travel with its geometry
+    /// and b-value even when the viewer reverses a stack.
+    public struct Plane: Hashable, Sendable {
+        public let file: String
+        public let frame: Int
+        public let bValue: Double?
+        let reference: String
+        let origin: SIMD3<Double>
+        let row: SIMD3<Double>
+        let column: SIMD3<Double>
+        let spacing: SIMD2<Double>
+        let width: Int
+        let height: Int
+
+        public init(file: String, frame: Int, bValue: Double?, reference: String, origin: SIMD3<Double>,
+                    row: SIMD3<Double>, column: SIMD3<Double>, spacing: SIMD2<Double>, width: Int, height: Int) {
+            self.file = file
+            self.frame = frame
+            self.bValue = bValue
+            self.reference = reference
+            self.origin = origin
+            self.row = row
+            self.column = column
+            self.spacing = spacing
+            self.width = width
+            self.height = height
+        }
+
+        fileprivate func sharesGrid(with first: Plane) -> Bool {
+            !reference.isEmpty && reference == first.reference
+                && origin.x.isFinite && origin.y.isFinite && origin.z.isFinite
+                && abs(simd_length(row) - 1) < 1e-4 && abs(simd_length(column) - 1) < 1e-4
+                && abs(simd_dot(row, column)) < 1e-4
+                && simd_distance(row, first.row) < 1e-4 && simd_distance(column, first.column) < 1e-4
+                && spacing.x > 0 && spacing.y > 0 && simd_distance(spacing, first.spacing) < 1e-4
+        }
+    }
+
+    public struct Series: Sendable {
+        public let movies: [[Plane]]
+        public let slices: [[T2FitMapping.Coordinate]]
+        /// Only 4D movies allow manual entry for a frame with no known b-value.
+        public let frameBValues: [Double?]?
+
+        public subscript(_ coordinate: T2FitMapping.Coordinate) -> Plane {
+            movies[coordinate.movie][coordinate.slice]
+        }
+
+        /// Order within a movie can change while the dialog is open. Movie
+        /// order matters because the user can enter one b-value per movie.
+        public func matches(_ other: Series) -> Bool {
+            movies.count == other.movies.count && zip(movies, other.movies).allSatisfy { left, right in
+                left.count == right.count && Set(left) == Set(right)
+            }
+        }
+    }
+
+    /// Match by patient position, independently of the viewer's sort order.
+    /// Every position in 4D must occur exactly once in every movie.
+    public static func series(_ movies: [[Plane]]) -> Result<Series, Refusal> {
+        guard let baseline = movies.first, let first = baseline.first else { return .failure(.noImages) }
+        for movie in movies {
+            guard movie.count == baseline.count else { return .failure(.unpairedPositions) }
+            for plane in movie {
+                guard plane.width == first.width, plane.height == first.height,
+                      (1...65535).contains(plane.width), (1...65535).contains(plane.height) else { return .failure(.sizeMismatch) }
+                guard plane.sharesGrid(with: first) else { return .failure(.incompatibleGeometry) }
+                if let value = plane.bValue, !value.isFinite || value < 0 { return .failure(.missingBValue) }
+            }
+        }
+        if movies.count == 1 {
+            guard baseline.allSatisfy({ $0.bValue != nil }) else { return .failure(.missingBValue) }
+            return slices(origins: baseline.map(\.origin)).flatMap { slices in
+                for slice in slices where Set(slice.compactMap { baseline[$0.slice].bValue }).count < 2 {
+                    return .failure(.tooFewBValues)
+                }
+                return .success(Series(movies: movies, slices: slices, frameBValues: nil))
+            }
+        }
+        var groups = [[T2FitMapping.Coordinate]](repeating: [], count: baseline.count)
+        var bValues: [Double?] = []
+        for (movie, planes) in movies.enumerated() {
+            let value = planes[0].bValue
+            guard planes.allSatisfy({ $0.bValue == value }) else { return .failure(.inconsistentBValues) }
+            bValues.append(value)
+            for (slice, plane) in planes.enumerated() {
+                let matches = baseline.indices.filter { sameOrigin(baseline[$0].origin, plane.origin) }
+                guard matches.count == 1, let index = matches.first, groups[index].count == movie else {
+                    return .failure(.unpairedPositions)
+                }
+                groups[index].append(T2FitMapping.Coordinate(movie: movie, slice: slice))
+            }
+        }
+        return .success(Series(movies: movies, slices: groups, frameBValues: bValues))
+    }
 
     /// The images of each slice in a viewer of several movie frames, one
     /// b-value per frame: for each slice of the first frame, its image in
@@ -99,6 +201,9 @@ public enum SyntheticDiffusion {
     public static func image(of acquisitions: [Acquisition], pixels: Int, at target: Double) -> Result<[Float], Refusal> {
         guard pixels > 0, !acquisitions.isEmpty else { return .failure(.noImages) }
         guard acquisitions.allSatisfy({ $0.samples.count == pixels }) else { return .failure(.sizeMismatch) }
+        guard target.isFinite, target >= 0, acquisitions.allSatisfy({ $0.bValue.isFinite && $0.bValue >= 0 }) else {
+            return .failure(.outOfRange)
+        }
         guard Set(acquisitions.map(\.bValue)).count >= 2 else { return .failure(.tooFewBValues) }
 
         let bValues = acquisitions.map(\.bValue)
@@ -125,9 +230,11 @@ public enum SyntheticDiffusion {
                 covariance += distance * (log(Double(signal)) - meanLog)
                 variance += distance * distance
             }
+            guard variance.isFinite, variance > 0, covariance.isFinite else { return .failure(.outOfRange) }
             let coefficient = max(0, -covariance / variance)
-            let value = exp(meanLog - coefficient * (target - meanB))
-            image[pixel] = value.isFinite ? Float(value) : 0
+            let value = Float(exp(meanLog - coefficient * (target - meanB)))
+            guard value.isFinite else { return .failure(.outOfRange) }
+            image[pixel] = value
         }
         return .success(image)
     }
@@ -195,6 +302,13 @@ public enum SyntheticDiffusion {
     }
 
     // MARK: - Storage
+
+    /// The writer formats the window width and center as signed 32-bit
+    /// integers. They refer to rescaled signals, even for 16-bit pixels.
+    public static func storage(maximum: Float) -> (window: Int, slope: Float)? {
+        guard maximum >= 0, let width = Int32(exactly: maximum.rounded()) else { return nil }
+        return (max(1, Int(width)), storedSlope(maximum: maximum))
+    }
 
     /// The rescale slope the image is stored with, as 16-bit unsigned pixels,
     /// from the highest value of the series: 1 for the signals of a usual

@@ -177,14 +177,23 @@ public final class BrowserActivityHelper: NSObject, NSTableViewDataSource, NSTab
 
     // MARK: - The line of waiting retrieves
 
-    /// What a dragged row carries: its own row number, read back only by this
-    /// list.
-    static let queuedRowType = NSPasteboard.PasteboardType("org.isix.activity.queued-retrieve-row")
+    /// What a dragged row carries: the number of its retrieve's ticket, read
+    /// back only by this list. Not the row's own number: the rows above may
+    /// end while the row is being dragged, and every row below moves up.
+    static let queuedRowType = NSPasteboard.PasteboardType("org.isix.activity.queued-retrieve")
 
-    /// A row's place in the line of waiting retrieves, from 1; nil for a
+    /// The ticket of a row that waits in the line of retrieves; nil for a
     /// retrieve under way and for any other task.
+    private func waitingTicket(_ cell: ThreadCell) -> RetrieveQueue.Ticket? {
+        guard let thread = cell.thread, !thread.isFinished, let ticket = RetrieveQueue.ticket(of: thread),
+              RetrieveQueue.shared.position(of: ticket) > 0 else { return nil }
+        return ticket
+    }
+
+    /// A row's place in the line of waiting retrieves, from 1; nil for a row
+    /// that does not wait.
     private func queuePosition(_ cell: ThreadCell) -> Int? {
-        guard let thread = cell.thread, !thread.isFinished, let ticket = RetrieveQueue.ticket(of: thread) else { return nil }
+        guard let ticket = waitingTicket(cell) else { return nil }
         let position = RetrieveQueue.shared.position(of: ticket)
         return position > 0 ? position : nil
     }
@@ -220,21 +229,23 @@ public final class BrowserActivityHelper: NSObject, NSTableViewDataSource, NSTab
 
     /// Whether the row is a retrieve waiting in line with at least another.
     func canDragRow(_ row: Int) -> Bool {
-        guard let cell = rowCell(row), queuePosition(cell) != nil else { return false }
+        guard let cell = rowCell(row), waitingTicket(cell) != nil else { return false }
         return RetrieveQueue.shared.waitingCount > 1
     }
 
     public func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
-        guard canDragRow(row) else { return nil }
+        guard canDragRow(row), let ticket = rowCell(row).flatMap(waitingTicket) else { return nil }
         let item = NSPasteboardItem()
-        item.setString(String(row), forType: Self.queuedRowType)
+        item.setString(String(ticket.id), forType: Self.queuedRowType)
         return item
     }
 
-    /// The row a drag from this list carries, while it still waits in line.
+    /// Where the retrieve a drag from this list carries is now, while it
+    /// still waits in line with others.
     private func draggedRow(_ info: NSDraggingInfo, in tableView: NSTableView) -> Int? {
         guard (info.draggingSource as AnyObject?) === tableView,
-              let row = info.draggingPasteboard.string(forType: Self.queuedRowType).flatMap({ Int($0) }),
+              let id = info.draggingPasteboard.string(forType: Self.queuedRowType).flatMap({ Int($0) }),
+              let row = RetrieveQueue.row(ofTicket: id, waiting: _cells.map { ($0 as? ThreadCell).flatMap(waitingTicket)?.id }),
               canDragRow(row) else { return nil }
         return row
     }
@@ -250,9 +261,8 @@ public final class BrowserActivityHelper: NSObject, NSTableViewDataSource, NSTab
 
     public func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int,
                           dropOperation: NSTableView.DropOperation) -> Bool {
-        guard let dragged = draggedRow(info, in: tableView), let thread = rowCell(dragged)?.thread,
-              let ticket = RetrieveQueue.ticket(of: thread) else { return false }
-        let waits = (0..<_cells.count).map { rowCell($0).flatMap(queuePosition) != nil }
+        guard let dragged = draggedRow(info, in: tableView), let ticket = rowCell(dragged).flatMap(waitingTicket) else { return false }
+        let waits = (0..<_cells.count).map { rowCell($0).flatMap(waitingTicket) != nil }
         RetrieveQueue.shared.move(ticket, toIndex: RetrieveQueue.index(ofRow: dragged, droppedAbove: row, waits: waits))
         arrangeQueue()
         return true

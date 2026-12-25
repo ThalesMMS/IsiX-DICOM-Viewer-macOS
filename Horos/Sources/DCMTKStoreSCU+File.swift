@@ -51,14 +51,11 @@ struct StoreFileSender {
 
     /// The error the file ended on, nil when the node took it: the condition
     /// of a file that could not be read or offered, DIMSE_BADMESSAGE for one
-    /// the node refused or that did not go through. Throws when the send
-    /// cannot go on (the path of a copy would be too long).
-    func send(_ path: String) throws -> (any Error)? {
+    /// the node refused or that did not go through, what the file system said
+    /// for one whose copy had no folder to go to.
+    func send(_ path: String) -> (any Error)? {
         // A message ID for each file, sent or not, as before.
         let messageID = association.nextMessageID()
-        guard let copyPath = temporaryFiles.nextPath() else {
-            throw StoreSendFailure(category: .generic, reason: "DICOM send temporary path is too long.", recorded: false)
-        }
 
         // What this writes to the log and to the standard error tells the file
         // by the shape of its name: a file sent from where its owner keeps it
@@ -87,30 +84,61 @@ struct StoreFileSender {
             syntax = IsiXDCMTKTransferSyntax(uid: TransferSyntaxUID.deflatedExplicitLittleEndian)
         }
 
-        // Converted on the fly when the node accepted the send's syntax and the
+        // The send's syntax, but for a file whose values it would change: a
+        // segmentation goes uncompressed when the send is set to a lossy one.
+        let network = self.network.forFile(ofSOPClass: sopClass, in: syntax.uid)
+        // Converted on the fly when the node accepted that syntax and the
         // file is not in it.
         let preferred = association.acceptedPresentationContext(forAbstractSyntax: sopClass, transferSyntax: network.transferSyntax)
         let accepted = preferred == 0 ? nil
             : IsiXDCMTKTransferSyntax(uid: association.acceptedTransferSyntax(ofPresentationContext: preferred) ?? "")
-        var converted = false
-        switch StoreConversion.of(fileSyntax: syntax.uid, file: syntax.traits, accepted: accepted?.traits,
-                                  networkSyntax: network.transferSyntax) {
+        // DCMTK answers with any context of the class when it finds none in an
+        // uncompressed syntax: here, only the lossy one the send proposed.
+        if network != self.network, let accepted, !accepted.usesNativeFormat {
+            let modality = IsiXDCMTKUIDs.modality(ofSOPClass: sopClass) ?? IsiXDCMTKUIDs.name(ofUID: sopClass) ?? "unknown SOP class"
+            storeSCUDiagnostic("Only a lossy presentation context for: (\(modality)) \(sopClass)")
+            report.recordOnlyLossyContext(path: path, sopClassUID: "\(sopClass) (\(modality))",
+                                          transferSyntax: IsiXDCMTKUIDs.name(ofUID: accepted.uid) ?? accepted.uid)
+            return IsiXDCMTKError.error(for: .noPresentationContext)
+        }
+        // The syntax and the quality of the copy to send instead of the file, nil
+        // to send the file as it is. Only a copy touches the temporary folder.
+        let conversion: StoreNetworkSyntax?
+        // A video the node takes as it is needs no conversion, and has none.
+        let goesAsItIs = TransferSyntaxUID.isVideo(syntax.uid) && association.acceptedTransferSyntax(
+            ofPresentationContext: association.acceptedPresentationContext(forAbstractSyntax: sopClass, transferSyntax: syntax.uid)) == syntax.uid
+        switch goesAsItIs ? StoreConversion.none : StoreConversion.of(fileSyntax: syntax.uid, file: syntax.traits, accepted: accepted?.traits,
+                                                       networkSyntax: network.transferSyntax) {
         case .none:
-            break
+            conversion = nil
         case .decompress:
             NSLog("SEND - decompress: %@", loggedName)
-            converted = file.writeCopy(toPath: copyPath, transferSyntax: TransferSyntaxUID.explicitLittleEndian, quality: 0)
+            conversion = StoreNetworkSyntax(transferSyntax: TransferSyntaxUID.explicitLittleEndian, quality: 0)
         case .compress(let warns):
             if warns {
                 print("------ Warning! Recompression: presentation for syntax:\n\(IsiXDCMTKUIDs.name(ofUID: syntax.uid) ?? "(null)") -> "
                       + "\(IsiXDCMTKUIDs.name(ofUID: network.transferSyntax) ?? "(null)")")
             }
-            converted = file.writeCopy(toPath: copyPath, transferSyntax: network.transferSyntax, quality: Int32(network.quality))
+            conversion = network
         }
-        defer { if converted { unlink(copyPath) } }
+        var copyPath: String?
+        // Why a copy that could be converted was not written: the disk was full or went.
+        var notSaved: NSString?
+        if let conversion {
+            do {
+                let path = try temporaryFiles.nextPath()
+                if file.writeCopy(toPath: path, transferSyntax: conversion.transferSyntax, quality: Int32(conversion.quality),
+                                  notSaved: &notSaved) { copyPath = path }
+            } catch {
+                storeSCUDiagnostic("No folder for the converted copy of file: \(loggedName)")
+                report.recordWithoutCopy(path: path, reason: StoreTemporaryFiles.reason(of: error))
+                return error
+            }
+        }
+        defer { if let copyPath { unlink(copyPath) } }
 
         var sent = file
-        if converted {
+        if let copyPath {
             guard let copy = try? IsiXDCMTKStoreFile(path: copyPath), let copiedClass = copy.sopClassUID, copy.sopInstanceUID != nil else {
                 storeSCUDiagnostic("No SOP Class & Instance UIDs in the converted copy of file: \(loggedName)")
                 report.recordWithoutIdentity(path: path)
@@ -131,6 +159,23 @@ struct StoreFileSender {
             // transfer syntax. A C-ECHO says nothing about that.
             report.recordNoPresentationContext(path: path, sopClassUID: "\(sopClass) (\(modality))",
                                                transferSyntax: IsiXDCMTKUIDs.name(ofUID: syntax.uid) ?? "an unknown transfer syntax")
+            return IsiXDCMTKError.error(for: .noPresentationContext)
+        }
+
+        // The context may be one the file cannot go out on: it is compressed and
+        // could not be decoded (a video, a damaged stream) or its copy not
+        // written, or the other way round. Offering it anyway would end the send
+        // as a lost connection.
+        let contextSyntax = IsiXDCMTKTransferSyntax(uid: association.acceptedTransferSyntax(ofPresentationContext: context) ?? "")
+        guard syntax.traits.canGoOut(heldIn: syntax.uid, onContextIn: contextSyntax.uid, traits: contextSyntax.traits) else {
+            if let notSaved {
+                storeSCUDiagnostic("The converted copy could not be written: \(loggedName)")
+                report.recordWithoutCopy(path: path, reason: notSaved as String)
+                return IsiXDCMTKError.error(for: .noPresentationContext)
+            }
+            let held = IsiXDCMTKUIDs.name(ofUID: syntax.uid) ?? "an unknown transfer syntax"
+            storeSCUDiagnostic("Not converted from \(held) to a transfer syntax the node accepted: \(loggedName)")
+            report.recordUnconvertible(path: path, transferSyntax: held)
             return IsiXDCMTKError.error(for: .noPresentationContext)
         }
 

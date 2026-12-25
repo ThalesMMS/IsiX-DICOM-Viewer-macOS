@@ -2,7 +2,7 @@
 """Unify Patient Identity: the alert's menu of identities, and its wiring.
 
 Compiles PatientIdentityChoice.swift and checks the list it makes of the
-selected studies' identities: one entry per name + ID + birth date, in row
+selected studies' identities: one entry per name + ID + day of birth, in row
 order, counted, with the name between guillemets so "ANON" and "ANON " differ,
 starting on the last selected row's identity and keeping that study as its
 representative; and the list, under the menu, of the studies the chosen
@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 
+from isix_modules import module_flags
 from sources import source_text
 
 root = Path(__file__).resolve().parents[1]
@@ -81,8 +82,9 @@ final class Study: NSObject {
     @objc dynamic var patientID: String?
     @objc dynamic var patientUID: String?
     @objc dynamic var studyName: String?
-    init(_ name: String?, _ id: String?, _ uid: String?, _ description: String? = nil) {
-        self.name = name; patientID = id; patientUID = uid; studyName = description
+    @objc dynamic var dateOfBirth: Date?
+    init(_ name: String?, _ id: String?, _ uid: String?, _ description: String? = nil, born: Date? = nil) {
+        self.name = name; patientID = id; patientUID = uid; studyName = description; dateOfBirth = born
     }
 }
 let kept = Study("ANON", "123", "ANON-123")
@@ -91,6 +93,27 @@ check(!C.study(Study("ANON ", "123", "ANON-123"), hasIdentityOf: kept), "trailin
 check(!C.study(Study("ANON", "124", "ANON-123"), hasIdentityOf: kept), "other ID")
 check(!C.study(Study("ANON", "123", "OTHER"), hasIdentityOf: kept), "other patient UID")
 check(C.study(Study(nil, nil, nil), hasIdentityOf: Study("", "", "")), "nil and empty fields are equal")
+
+// The date of birth, by its day: an earlier unification copied the other three
+// fields and left the date, and is done again for it.
+NSTimeZone.default = TimeZone(identifier: "America/Sao_Paulo")!
+func midnight(_ year: Int, _ month: Int, _ day: Int, in zone: String = "America/Sao_Paulo") -> Date {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: zone)!
+    return calendar.date(from: DateComponents(year: year, month: month, day: day))!
+}
+func born(_ date: Date?, uid: String = "ANON-123-19800101") -> Study { Study("ANON", "123", uid, "CT", born: date) }
+let chosen = born(midnight(1980, 1, 1))
+for (date, what) in [(midnight(1950, 1, 1), "another date of birth"), (midnight(1980, 1, 2), "the next day"), (nil, "no date of birth")] as [(Date?, String)] {
+    check(!C.study(born(date), hasIdentityOf: chosen) && !C.study(chosen, hasIdentityOf: born(date)), what)
+    check(C.changes(of: [born(date), chosen], to: chosen) == ["«ANON»  ·  123  ·  CT"], "a study with \(what) is listed as changed")
+}
+check(!C.study(born(midnight(1950, 1, 1), uid: "ANON-123-"), hasIdentityOf: born(midnight(1980, 1, 1), uid: "ANON-123-")), "a date that is not in the identifier")
+for zone in ["Europe/Paris", "America/Los_Angeles", "Pacific/Auckland"] {
+    let abroad = born(midnight(1980, 1, 1, in: zone))
+    check(C.study(abroad, hasIdentityOf: chosen), "the day of birth stored in \(zone)")
+    check(C.identity(of: abroad) == C.identity(of: chosen), "one day stored in \(zone) is listed once")
+}
 
 // The list under the menu: every study but the kept one and those that have its identity.
 let studies = [Study("Anon.", "1", "U1", "CT 1"), Study("Anon", "1", "U2", "CT 2"), Study("Anon", "1", "U2", ""), Study("Anon A", "", "U3", "MR")]
@@ -108,7 +131,8 @@ with tempfile.TemporaryDirectory(prefix='horos-identity-choice-') as directory:
     (work / 'PatientIdentityChoice.swift').write_text(choice)
     (work / 'stubs.swift').write_text(stubs)
     (work / 'main.swift').write_text(driver)
-    build = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-module-cache-path', str(work / 'cache'),
+    flags = [*module_flags('IsiXDatabase', work / 'modules'), *module_flags('IsiXDICOMFile', work / 'modules')]
+    build = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-module-cache-path', str(work / 'cache'), *flags,
                             str(work / 'stubs.swift'), str(work / 'PatientIdentityChoice.swift'), str(work / 'main.swift'),
                             '-o', str(work / 'test')], capture_output=True, text=True, timeout=300)
     if build.returncode:
@@ -126,12 +150,17 @@ if 'PatientIdentityChoice.runUnifyAlert(for: selectedStudies, preferred: preferr
     failures.append('unifyStudies: does not ask HorosPatientIdentityChoice for the identity')
 if 'to the last selected study' in unify or 'Unify Patient Identity to: %@' in unify:
     failures.append('unifyStudies: still runs the alert that kept the last selected study')
-if '$0 !== dest' not in unify or unify.count('for study in others where !PatientIdentityChoice.study(study, hasIdentityOf: dest)') != 2:
-    failures.append('unifyStudies: does not skip, in both passes, the studies that already have the kept identity')
+if ('let others = selectedStudies.filter' not in unify or '$0 !== dest' not in unify
+        or '!PatientIdentityChoice.study($0, hasIdentityOf: dest)' not in unify
+        or 'changeIdentity(of: others, to: dest, merging: false' not in unify
+        or 'for study in others {' not in unify):
+    failures.append('unifyStudies: does not skip studies that already have the kept identity in files and database')
 if 'Do you confirm' in unify or unify.count('runInformational(') != 0:
     failures.append('unifyStudies: still asks a confirmation per study')
-if unify.index('destStudy = chosenStudy') > unify.index('let selectedRows = outline?.selectedRowIndexes'):
+if unify.index('destStudy = chosenStudy') > unify.index('let others = selectedStudies.filter'):
     failures.append('unifyStudies: changes the kept study after the passes start')
+if 'selectedRowIndexes' in unify[unify.index('destStudy = chosenStudy'):]:
+    failures.append('unifyStudies: changed the selection after showing the studies to the user')
 
 for failure in failures:
     print('FAIL:', failure)

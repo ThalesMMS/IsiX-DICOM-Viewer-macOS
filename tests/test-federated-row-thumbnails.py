@@ -62,7 +62,7 @@ narrowed = refresh.find('rows = FederatedSelectionRestore.rows(among: rows, list
 selected = refresh.find('databaseOutline.selectRowIndexes(rows, byExtendingSelection: false)')
 check(0 <= found < narrowed < selected,
       'a rebuilt list selects every row with the identifier of a selected one, whatever its database')
-check('origin: { FederatedStudySearch.origin(of: $0, besides: database)?.baseDirPath }' in refresh,
+check('origin: { ($0 as? HeldOutlineRow)?.origin ?? FederatedStudySearch.origin(of: $0, besides: database)?.baseDirPath }' in refresh,
       'the rows of a rebuilt list are no longer told apart by their database')
 
 rule = (ROOT / 'Modules/IsiXDatabase/Sources/FederatedSelectionRestore.swift').read_text(encoding='utf-8')

@@ -124,7 +124,29 @@ let fromPatient = ROIIntersliceGeometry.measure(
 close(fromPatient.distance3D, 13)
 close(fromPatient.projectedDistance, 5)
 
-print("PASS: projection vs 3D on axial/coronal/sagittal phantoms; mm and orientation explicit")
+// Which points are measured at all: the geometry above would subtract any two.
+final class Token {}
+let shown = Token(), fused = Token(), rois = [Token(), Token()]
+func plane(spacing: Double) -> ROIImagePlane {
+    [1, 0, 0, 0, 1, 0, 0, 0, 1].withUnsafeBufferPointer {
+        ROIImagePlane(originX: 0, y: 0, z: 0, orientation: $0.baseAddress, spacingX: spacing, spacingY: spacing, hasFrameOfReference: true)
+    }
+}
+func measured(_ first: String?, _ second: String?, spacing: Double = 0.5) -> Bool {
+    let points = zip([first, second], [shown, fused]).enumerated().map { index, point in
+        ROIIntersliceCandidate(roi: ObjectIdentifier(rois[index]), viewer: ObjectIdentifier(point.1), slice: 0, isSelected: false,
+                               frameOfReference: ROIIntersliceSelection.frameOfReference(point.0, on: plane(spacing: spacing), hasPosition: true))
+    }
+    return ROIIntersliceSelection.pair(of: points, preferred: nil) != nil
+}
+precondition(measured("1.2", "1.2"))
+precondition(!measured("1.2", "1.3") && !measured("1.2", nil) && !measured(nil, nil))
+precondition(!measured("1.2", "1.2", spacing: 0))
+precondition(!ROIIntersliceSelection.sharesPositions(study: "1", withStudy: "2", isRegistered: false))
+precondition(ROIIntersliceSelection.sharesPositions(study: "1", withStudy: "1", isRegistered: false))
+precondition(ROIIntersliceSelection.sharesPositions(study: "1", withStudy: "2", isRegistered: true))
+
+print("PASS: projection vs 3D on axial/coronal/sagittal phantoms; mm and orientation explicit; only within one frame of reference")
 '''
 with tempfile.TemporaryDirectory(prefix='horos-roi-interslice-') as d:
     p = Path(d)
@@ -134,6 +156,8 @@ with tempfile.TemporaryDirectory(prefix='horos-roi-interslice-') as d:
         str(root / 'Horos/Sources/VRMeasurementGeometry.swift'),
         str(root / 'Horos/Sources/ROILineGeometry.swift'),
         str(root / 'Horos/Sources/ROIIntersliceGeometry.swift'),
+        str(root / 'Modules/IsiXROI/Sources/ROIPatientSpaceLength.swift'),
+        str(root / 'Modules/IsiXROI/Sources/ROIIntersliceSelection.swift'),
         str(p / 'main.swift'), '-o', str(p / 'test')
     ], check=True)
     subprocess.run([str(p / 'test')], check=True)

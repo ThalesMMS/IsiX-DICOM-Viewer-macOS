@@ -47,6 +47,18 @@ public final class RegistrationTransform: NSObject, Sendable {
                                                              algorithm: "Identity (shared Frame of Reference)",
                                                              version: RegistrationTransform.algorithmVersion)
 
+    /// The algorithm for a person to read, in the language of the application.
+    /// `algorithm` stays in English: it is written in the ROIs that are copied.
+    var algorithmDescription: String {
+        switch algorithm {
+        case Self.algorithmName:
+            return NSLocalizedString("Horn 1987 closed-form quaternion, rigid (rotation + translation), Swift", comment: "The algorithm a registration was computed with; Horn is its author")
+        case Self.identity.algorithm:
+            return NSLocalizedString("Identity (shared Frame of Reference)", comment: "The registration of two series that are in the same patient coordinates; Frame of Reference is a DICOM term")
+        default: return algorithm
+        }
+    }
+
     @objc public var isIdentity: Bool {
         var maximum = 0.0
         for c in 0..<4 { for r in 0..<4 { maximum = max(maximum, abs(matrix[c][r] - matrix_identity_double4x4[c][r])) } }
@@ -110,43 +122,74 @@ public final class RegistrationQuality: NSObject {
     @objc public static let warningRMSMM = 5.0
     @objc public static let acceptedOverlap = 0.5
     @objc public static let minimumOverlap = 0.25
+    @objc public static let acceptedTargetErrorMM = 5.0
+    @objc public static let warningTargetErrorMM = 15.0
 
     @objc public let landmarkCount: Int
     @objc public let rmsMM: Double
     @objc public let maxMM: Double
+    /// The part of the smaller volume that lies in the other one.
     @objc public let overlapFraction: Double
+    /// The largest error expected at the positions the transform is for, the
+    /// ROIs to copy or the lesions to pair; nil when none was given.
+    public let targetErrorMM: Double?
+    /// The landmark that fits worst, off by `maxMM`.
+    public let worstLandmark: String?
     @objc public let verdict: RegistrationVerdict
     @objc public let reasons: [String]
 
-    public init(landmarkCount: Int, rmsMM: Double, maxMM: Double, overlapFraction: Double) {
+    public init(landmarkCount: Int, rmsMM: Double, maxMM: Double, overlapFraction: Double, targetErrorMM: Double? = nil,
+                worstLandmark: String? = nil) {
         self.landmarkCount = landmarkCount; self.rmsMM = rmsMM; self.maxMM = maxMM; self.overlapFraction = overlapFraction
+        self.targetErrorMM = targetErrorMM; self.worstLandmark = worstLandmark
         var reasons: [String] = []
         var verdict = RegistrationVerdict.accepted
         if !rmsMM.isFinite || !maxMM.isFinite || !overlapFraction.isFinite {
-            verdict = .rejected; reasons.append("Registration produced non-finite numbers.")
+            verdict = .rejected; reasons.append(NSLocalizedString("Registration produced non-finite numbers.", comment: "The quality of a registration by points"))
         }
         if rmsMM > RegistrationQuality.warningRMSMM {
             verdict = .rejected
-            reasons.append(String(format: "Landmark RMS error %.2f mm exceeds %.1f mm.", rmsMM, RegistrationQuality.warningRMSMM))
+            reasons.append(String(format: NSLocalizedString("Landmark RMS error %.2f mm exceeds %.1f mm.", comment: "The quality of a registration by points"), rmsMM, RegistrationQuality.warningRMSMM))
         } else if rmsMM > RegistrationQuality.acceptedRMSMM {
             verdict = worse(verdict, .warning)
-            reasons.append(String(format: "Landmark RMS error %.2f mm exceeds %.1f mm.", rmsMM, RegistrationQuality.acceptedRMSMM))
+            reasons.append(String(format: NSLocalizedString("Landmark RMS error %.2f mm exceeds %.1f mm.", comment: "The quality of a registration by points"), rmsMM, RegistrationQuality.acceptedRMSMM))
         }
         if overlapFraction < RegistrationQuality.minimumOverlap {
             verdict = .rejected
-            reasons.append(String(format: "Only %.0f %% of the moving volume overlaps the fixed volume after registration.", overlapFraction * 100))
+            reasons.append(String(format: NSLocalizedString("The two volumes share only %.0f %% of the smaller one after registration, too little overlap.", comment: "The quality of a registration by points"), overlapFraction * 100))
         } else if overlapFraction < RegistrationQuality.acceptedOverlap {
             verdict = worse(verdict, .warning)
-            reasons.append(String(format: "Only %.0f %% of the moving volume overlaps the fixed volume.", overlapFraction * 100))
+            reasons.append(String(format: NSLocalizedString("The two volumes share only %.0f %% of the smaller one, a partial overlap.", comment: "The quality of a registration by points"), overlapFraction * 100))
+        }
+        if let targetErrorMM, !(targetErrorMM <= RegistrationQuality.acceptedTargetErrorMM) {
+            let refused = !(targetErrorMM <= RegistrationQuality.warningTargetErrorMM)
+            verdict = refused ? .rejected : worse(verdict, .warning)
+            reasons.append(String(format: NSLocalizedString("The landmarks are nearly in line or too close together for the position of the ROIs: the error expected there, %.1f mm, exceeds %.1f mm. Add a landmark away from the line of the others.", comment: "The quality of a registration by points"),
+                                  targetErrorMM, refused ? RegistrationQuality.warningTargetErrorMM : RegistrationQuality.acceptedTargetErrorMM))
         }
         self.verdict = verdict
         self.reasons = reasons
     }
 
+    /// The verdict, then the numbers.
     @objc public var summary: String {
-        let label = ["accepted", "warning", "rejected"][verdict.rawValue]
-        var text = String(format: "%@: %ld landmark(s), RMS %.2f mm, max %.2f mm, overlap %.0f %%",
-                          label, landmarkCount, rmsMM, maxMM, overlapFraction * 100)
+        verdictName + ": " + numbers
+    }
+
+    private var verdictName: String {
+        switch verdict {
+        case .accepted: return NSLocalizedString("accepted", comment: "The verdict on a registration by points, before a colon and its numbers")
+        case .warning: return NSLocalizedString("warning", comment: "The verdict on a registration by points, before a colon and its numbers")
+        case .rejected: return NSLocalizedString("rejected", comment: "The verdict on a registration by points, before a colon and its numbers")
+        }
+    }
+
+    /// The numbers and the reasons of the verdict, for a sentence that already
+    /// says the verdict.
+    var numbers: String {
+        var text = String(format: NSLocalizedString("%ld landmark(s), RMS %.2f mm, max %.2f mm, overlap %.0f %%", comment: "The quality of a registration by points"),
+                          landmarkCount, rmsMM, maxMM, overlapFraction * 100)
+        if let targetErrorMM { text += String(format: NSLocalizedString(", error expected at the ROIs up to %.1f mm", comment: "The quality of a registration by points"), targetErrorMM) }
         if !reasons.isEmpty { text += ". " + reasons.joined(separator: " ") }
         return text
     }
@@ -176,22 +219,34 @@ public final class VolumeBounds: NSObject {
     var volume: Double { (maximum[0] - minimum[0]) * (maximum[1] - minimum[1]) * (maximum[2] - minimum[2]) }
 
     /// Fraction of `moving`'s box that lies inside `fixed` after `transform`,
-    /// measured on the transformed box's axis-aligned envelope. A box is a
-    /// coarse proxy; it exists to refuse a registration that carried one
-    /// volume away from the other, not to grade a good one.
+    /// measured on the transformed box's axis-aligned envelope.
     public static func overlap(moving: VolumeBounds, fixed: VolumeBounds, transform: RegistrationTransform) -> Double {
+        let (shared, movedVolume) = intersection(moving: moving, fixed: fixed, transform: transform)
+        return movedVolume > 0 ? shared / movedVolume : 0
+    }
+
+    /// Fraction of the smaller of the two boxes that lies inside the other
+    /// after `transform`: 1 for a focused exam inside a whole-body one,
+    /// whichever of the two moves. A box is a coarse proxy; it exists to
+    /// refuse a registration that carried one volume away from the other,
+    /// not to grade a good one.
+    static func sharedFraction(moving: VolumeBounds, fixed: VolumeBounds, transform: RegistrationTransform) -> Double {
+        let (shared, movedVolume) = intersection(moving: moving, fixed: fixed, transform: transform)
+        let smaller = min(movedVolume, fixed.volume)
+        return smaller > 0 ? shared / smaller : 0
+    }
+
+    /// The volume the two boxes share after `transform`, and that of the
+    /// axis-aligned envelope of the transformed one.
+    private static func intersection(moving: VolumeBounds, fixed: VolumeBounds, transform: RegistrationTransform) -> (shared: Double, moved: Double) {
         let moved = moving.corners.map { transform.apply($0) }
         let lo = SIMD3(moved.map(\.x).min()!, moved.map(\.y).min()!, moved.map(\.z).min()!)
         let hi = SIMD3(moved.map(\.x).max()!, moved.map(\.y).max()!, moved.map(\.z).max()!)
-        let movedVolume = (hi.x - lo.x) * (hi.y - lo.y) * (hi.z - lo.z)
-        guard movedVolume > 0 else { return 0 }
-        var inter = 1.0
+        var shared = 1.0
         for axis in 0..<3 {
-            let a = max(lo[axis], fixed.minimum[axis]), b = min(hi[axis], fixed.maximum[axis])
-            if b <= a { return 0 }
-            inter *= b - a
+            shared *= max(0, min(hi[axis], fixed.maximum[axis]) - max(lo[axis], fixed.minimum[axis]))
         }
-        return inter / movedVolume
+        return (shared, (hi.x - lo.x) * (hi.y - lo.y) * (hi.z - lo.z))
     }
 }
 
@@ -206,6 +261,8 @@ public final class LandmarkRegistrationResult: NSObject {
         self.transform = transform; self.quality = quality; self.refusal = refusal
     }
     @objc public var isUsable: Bool { transform != nil && quality != nil && quality!.verdict != .rejected }
+    /// Why the result is not usable, to follow "was rejected:": the refusal, or the numbers of the fit.
+    var rejectionReason: String { refusal ?? quality?.numbers ?? "" }
 }
 
 /// Named landmark pairs → rigid transform. Names pair the points, as the
@@ -215,66 +272,190 @@ public final class LandmarkRegistrationResult: NSObject {
 @objc(HorosLandmarkRegistration)
 public final class LandmarkRegistration: NSObject {
     @objc public static let minimumLandmarks = 3
-    @objc public static let collinearityToleranceMM = 0.1
+    /// How far from the line that fits them best the landmarks may be and
+    /// still count as one line: what a point marked by hand is off by.
+    @objc public static let collinearityToleranceMM = 1.0
+    /// Two anatomical landmarks closer than this are one point.
+    static let coincidenceToleranceMM = 0.1
+    /// The least error one pair of landmarks is taken to have: 1 mm in the
+    /// plane, along each axis, and 1.5 mm across the slices, on each series.
+    /// With three or four pairs the residual alone can be small by chance.
+    static let minimumMarkingErrorMM = (2 * (1.0 + 1.0 + 1.5 * 1.5)).squareRoot()
+
+    /// Only independently coded, single anatomical structures can be
+    /// landmarks. A target being followed cannot support its own match.
+    struct Anchor: Sendable {
+        var code: String
+        var centroid: SIMD3<Double>
+        var volume: Double
+    }
+
+    /// A candidate for review only. In addition to residuals on the fit,
+    /// each organ must be predicted from all the *other* organs. Reject a
+    /// poorly supported rotation, partial coverage or duplicate anatomy.
+    static func anatomical(moving: [Anchor], fixed: [Anchor],
+                           movingBounds: VolumeBounds?, fixedBounds: VolumeBounds?) -> LandmarkRegistrationResult? {
+        guard let movingBounds, let fixedBounds else { return nil }
+        func usable(_ anchor: Anchor, in field: VolumeBounds, apartFrom previous: [SIMD3<Double>]) -> Bool {
+            // A small fit residual only checks correspondence. A stale map
+            // can still be outside both scans or repeat one physical point.
+            anchor.volume.isFinite && anchor.volume > 0 &&
+            (0..<3).allSatisfy { (field.minimum[$0]...field.maximum[$0]).contains(anchor.centroid[$0]) } &&
+            previous.allSatisfy { simd_distance(anchor.centroid, $0) >= coincidenceToleranceMM }
+        }
+        let left = Dictionary(grouping: moving, by: \.code)
+        let right = Dictionary(grouping: fixed, by: \.code)
+        let keys = Set(left.keys).intersection(right.keys).sorted()
+        guard (4...32).contains(keys.count) else { return nil }
+        var source = [SIMD3<Double>](), target = source
+        for key in keys {
+            guard !key.isEmpty, let a = left[key], let b = right[key], a.count == 1, b.count == 1,
+                  usable(a[0], in: movingBounds, apartFrom: source),
+                  usable(b[0], in: fixedBounds, apartFrom: target),
+                  (0.75...1.33).contains(a[0].volume / b[0].volume) else { return nil }
+            source.append(a[0].centroid)
+            target.append(b[0].centroid)
+        }
+        // Organs along a line, as vertebrae are, predict each other however loose the rotation about it is.
+        guard !isNearlyStraight(source), !isNearlyStraight(target) else { return nil }
+        func coordinates(_ p: SIMD3<Double>) -> [Double] { [p.x, p.y, p.z] }
+        let result = solve(fixedNames: keys, fixedPoints: target.map(coordinates),
+                           movingNames: keys, movingPoints: source.map(coordinates),
+                           movingBounds: movingBounds, fixedBounds: fixedBounds)
+        guard let transform = result.transform, let quality = result.quality,
+              quality.verdict == .accepted, quality.maxMM < 5,
+              // Each volume has to be covered by the other: a partial one can lack the organs that would disagree.
+              VolumeBounds.overlap(moving: movingBounds, fixed: fixedBounds, transform: transform) >= 0.6,
+              VolumeBounds.overlap(moving: fixedBounds, fixed: movingBounds, transform: transform.inverse) >= 0.6 else { return nil }
+        let m = transform.matrix
+        guard m[0][0] + m[1][1] + m[2][2] >= 1 + 2 * cos(15 * Double.pi / 180) else { return nil }
+        for omitted in keys.indices {
+            var a = source, b = target
+            let point = a.remove(at: omitted), expected = b.remove(at: omitted)
+            guard !isNearlyStraight(a), !isNearlyStraight(b),
+                  let fit = horn(moving: a, fixed: b),
+                  simd_distance(fit.apply(point), expected) < 5 else { return nil }
+        }
+        return result
+    }
 
     @objc public static func solve(fixedNames: [String], fixedPoints: [[Double]],
                                    movingNames: [String], movingPoints: [[Double]],
                                    movingBounds: VolumeBounds?, fixedBounds: VolumeBounds?) -> LandmarkRegistrationResult {
+        solve(fixedNames: fixedNames, fixedPoints: fixedPoints, movingNames: movingNames, movingPoints: movingPoints,
+              movingBounds: movingBounds, fixedBounds: fixedBounds, movingTargets: [], fixedTargets: [])
+    }
+
+    /// The solution judged for a use: `movingTargets` and `fixedTargets` are
+    /// the positions it is for, in the patient frame of each series. The
+    /// residuals say how well the landmarks fit each other, not how far off
+    /// the transform is away from them, which the quality then tells too.
+    static func solve(fixedNames: [String], fixedPoints: [[Double]],
+                      movingNames: [String], movingPoints: [[Double]],
+                      movingBounds: VolumeBounds?, fixedBounds: VolumeBounds?,
+                      movingTargets: [SIMD3<Double>], fixedTargets: [SIMD3<Double>]) -> LandmarkRegistrationResult {
         func refuse(_ why: String) -> LandmarkRegistrationResult { LandmarkRegistrationResult(transform: nil, quality: nil, refusal: why) }
         guard fixedNames.count == fixedPoints.count, movingNames.count == movingPoints.count else {
-            return refuse("Landmark names and points do not match in count.")
+            return refuse(NSLocalizedString("Landmark names and points do not match in count.", comment: "Why a registration by points was refused"))
         }
         guard fixedPoints.count == movingPoints.count else {
-            return refuse("Needs the same number of landmarks on both series (\(fixedPoints.count) fixed, \(movingPoints.count) moving).")
+            return refuse(String(format: NSLocalizedString("Needs the same number of landmarks on both series (%ld fixed, %ld moving).", comment: "Why a registration by points was refused"), fixedPoints.count, movingPoints.count))
         }
         guard fixedPoints.count >= minimumLandmarks else {
-            return refuse("Needs at least \(minimumLandmarks) named landmarks on each series; found \(fixedPoints.count).")
+            return refuse(String(format: NSLocalizedString("Needs at least %ld named landmarks on each series; found %ld.", comment: "Why a registration by points was refused"), minimumLandmarks, fixedPoints.count))
         }
         if Set(fixedNames).count != fixedNames.count || Set(movingNames).count != movingNames.count {
-            return refuse("A landmark name is repeated; each name must appear once per series.")
+            return refuse(NSLocalizedString("A landmark name is repeated; each name must appear once per series.", comment: "Why a registration by points was refused"))
         }
         guard Set(fixedNames) == Set(movingNames) else {
             let missing = Set(fixedNames).symmetricDifference(Set(movingNames)).sorted()
-            return refuse("Landmark names do not pair two by two: \(missing.joined(separator: ", ")).")
+            return refuse(String(format: NSLocalizedString("Landmark names do not pair two by two: %@.", comment: "Why a registration by points was refused"), missing.joined(separator: ", ")))
         }
         guard fixedPoints.allSatisfy({ $0.count == 3 && $0.allSatisfy(\.isFinite) }),
               movingPoints.allSatisfy({ $0.count == 3 && $0.allSatisfy(\.isFinite) }) else {
-            return refuse("A landmark has no finite patient coordinates.")
+            return refuse(NSLocalizedString("A landmark has no finite patient coordinates.", comment: "Why a registration by points was refused"))
         }
         let order = fixedNames.indices.sorted { fixedNames[$0] < fixedNames[$1] }
         let movingIndex = Dictionary(uniqueKeysWithValues: movingNames.enumerated().map { ($1, $0) })
         let fixed = order.map { SIMD3(fixedPoints[$0][0], fixedPoints[$0][1], fixedPoints[$0][2]) }
         let moving = order.map { i -> SIMD3<Double> in let p = movingPoints[movingIndex[fixedNames[i]]!]; return SIMD3(p[0], p[1], p[2]) }
         if isCollinear(fixed) || isCollinear(moving) {
-            return refuse("The landmarks are collinear; a rigid transform is not determined.")
+            return refuse(NSLocalizedString("The landmarks are collinear; a rigid transform is not determined.", comment: "Why a registration by points was refused"))
         }
         guard let transform = horn(moving: moving, fixed: fixed) else {
-            return refuse("The landmark configuration is degenerate; no rotation could be solved.")
+            return refuse(NSLocalizedString("The landmark configuration is degenerate; no rotation could be solved.", comment: "Why a registration by points was refused"))
         }
-        var sum = 0.0, worst = 0.0
-        for (m, f) in zip(moving, fixed) {
+        var sum = 0.0, worst = 0.0, worstName: String?
+        for (i, (m, f)) in zip(order, zip(moving, fixed)) {
             let e = simd_length(transform.apply(m) - f)
-            sum += e * e; worst = max(worst, e)
+            sum += e * e
+            if worstName == nil || e > worst { worst = e; worstName = fixedNames[i] }
         }
         let rms = (sum / Double(fixed.count)).squareRoot()
         var overlap = 1.0
-        if let mb = movingBounds, let fb = fixedBounds { overlap = VolumeBounds.overlap(moving: mb, fixed: fb, transform: transform) }
-        let quality = RegistrationQuality(landmarkCount: fixed.count, rmsMM: rms, maxMM: worst, overlapFraction: overlap)
+        if let mb = movingBounds, let fb = fixedBounds { overlap = VolumeBounds.sharedFraction(moving: mb, fixed: fb, transform: transform) }
+        let targetError = expectedError(landmarks: fixed, rmsMM: rms, at: movingTargets.map { transform.apply($0) } + fixedTargets)
+        let quality = RegistrationQuality(landmarkCount: fixed.count, rmsMM: rms, maxMM: worst, overlapFraction: overlap, targetErrorMM: targetError,
+                                          worstLandmark: worstName)
         return LandmarkRegistrationResult(transform: transform, quality: quality, refusal: nil)
     }
 
-    static func isCollinear(_ points: [SIMD3<Double>]) -> Bool {
-        guard points.count >= 3 else { return true }
-        let a = points[0]
-        var direction: SIMD3<Double>? = nil
-        for p in points.dropFirst() {
-            let d = p - a
-            if simd_length(d) < collinearityToleranceMM { continue }
-            if let u = direction {
-                if simd_length(simd_cross(u, d)) / simd_length(d) > collinearityToleranceMM { return false }
-            } else { direction = d / simd_length(d) }
+    /// The centre of the points and their principal axes, the longest first,
+    /// each with the sum of the squares of the points along it.
+    private static func principalAxes(_ points: [SIMD3<Double>]) -> (centre: SIMD3<Double>, axes: [(direction: SIMD3<Double>, sum: Double)])? {
+        guard !points.isEmpty else { return nil }
+        let centre = points.reduce(SIMD3<Double>(repeating: 0), +) / Double(points.count)
+        var spread = [[Double]](repeating: [Double](repeating: 0, count: 3), count: 3)
+        for p in points {
+            let d = p - centre
+            for i in 0..<3 { for j in 0..<3 { spread[i][j] += d[i] * d[j] } }
         }
-        return true
+        guard let (values, vectors) = jacobiEigen(spread) else { return nil }
+        return (centre, (0..<3).sorted { values[$0] > values[$1] }.map { k in
+            (SIMD3(vectors[0][k], vectors[1][k], vectors[2][k]), max(values[k], 0))
+        })
+    }
+
+    /// Whether every point is within the tolerance, in millimetres, of the
+    /// line that fits them best; the order of the points changes nothing.
+    static func isCollinear(_ points: [SIMD3<Double>]) -> Bool {
+        guard points.count >= 3, let (centre, axes) = principalAxes(points) else { return true }
+        return points.allSatisfy { simd_length(simd_cross($0 - centre, axes[0].direction)) <= collinearityToleranceMM }
+    }
+
+    /// Whether every point lies, seen from the first, within 6 degrees (a sine
+    /// of 0.1) of the direction of the next one: what the automatic alignment
+    /// asks, however long the line is, as no one looks at its landmarks.
+    private static func isNearlyStraight(_ points: [SIMD3<Double>]) -> Bool {
+        let steps = points.dropFirst().map { $0 - points[0] }.filter { simd_length($0) >= coincidenceToleranceMM }
+        guard let first = steps.first else { return true }
+        return steps.allSatisfy { simd_length(simd_cross(simd_normalize(first), simd_normalize($0))) <= 0.1 }
+    }
+
+    /// The largest error expected of the transform at `targets`, in the fixed
+    /// frame, from how the landmarks are laid out (J. M. Fitzpatrick, J. B.
+    /// West and C. R. Maurer, "Predicting error in rigid-body point-based
+    /// registration", IEEE Trans. Med. Imaging 17:694-702, 1998): for N
+    /// landmarks each off by FLE, the error at a target is
+    /// FLE x sqrt((1 + (d1²/f1² + d2²/f2² + d3²/f3²) / 3) / N), where dk is
+    /// the target's distance from the principal axis k of the landmarks and
+    /// fk the landmarks' root mean square distance from it. Landmarks along a
+    /// line have a small f about it, and the error grows with the distance
+    /// from that line. FLE is estimated from the residual, which is
+    /// sqrt((N - 2) / N) of it, and is never less than a careful hand's.
+    static func expectedError(landmarks: [SIMD3<Double>], rmsMM: Double, at targets: [SIMD3<Double>]) -> Double? {
+        guard !targets.isEmpty, landmarks.count >= minimumLandmarks, let (centre, axes) = principalAxes(landmarks) else { return nil }
+        let count = Double(landmarks.count)
+        let marking = max(rmsMM * (count / (count - 2)).squareRoot(), minimumMarkingErrorMM)
+        let total = axes.reduce(0) { $0 + $1.sum }
+        return targets.map { target -> Double in
+            let d = target - centre
+            let turned = axes.reduce(0.0) { sum, axis in
+                let off = simd_length_squared(simd_cross(d, axis.direction))
+                return off == 0 ? sum : sum + off * count / (total - axis.sum)
+            }
+            return marking * ((1 + turned / 3) / count).squareRoot()
+        }.max()
     }
 
     /// Horn's closed form: the rotation is the eigenvector of the largest
@@ -309,36 +490,37 @@ public final class LandmarkRegistration: NSObject {
         return RegistrationTransform(matrix: m)
     }
 
-    /// Cyclic Jacobi for a symmetric 4×4; returns eigenvalues and the matrix
+    /// Cyclic Jacobi for a symmetric matrix; returns eigenvalues and the matrix
     /// whose columns are the eigenvectors.
     static func jacobiEigen(_ input: [[Double]]) -> (values: [Double], vectors: [[Double]])? {
+        let n = input.count
         var a = input
-        var v = [[Double]](repeating: [Double](repeating: 0, count: 4), count: 4)
-        for i in 0..<4 { v[i][i] = 1 }
+        var v = [[Double]](repeating: [Double](repeating: 0, count: n), count: n)
+        for i in 0..<n { v[i][i] = 1 }
         for _ in 0..<100 {
             var off = 0.0
-            for i in 0..<4 { for j in 0..<4 where i != j { off += a[i][j] * a[i][j] } }
+            for i in 0..<n { for j in 0..<n where i != j { off += a[i][j] * a[i][j] } }
             if off < 1e-24 { break }
-            for p in 0..<3 { for q in (p + 1)..<4 {
+            for p in 0..<(n - 1) { for q in (p + 1)..<n {
                 if abs(a[p][q]) < 1e-300 { continue }
                 let theta = (a[q][q] - a[p][p]) / (2 * a[p][q])
                 let t = (theta >= 0 ? 1.0 : -1.0) / (abs(theta) + (theta * theta + 1).squareRoot())
                 let c = 1 / (t * t + 1).squareRoot(), s = t * c
-                for k in 0..<4 {
+                for k in 0..<n {
                     let akp = a[k][p], akq = a[k][q]
                     a[k][p] = c * akp - s * akq; a[k][q] = s * akp + c * akq
                 }
-                for k in 0..<4 {
+                for k in 0..<n {
                     let apk = a[p][k], aqk = a[q][k]
                     a[p][k] = c * apk - s * aqk; a[q][k] = s * apk + c * aqk
                 }
-                for k in 0..<4 {
+                for k in 0..<n {
                     let vkp = v[k][p], vkq = v[k][q]
                     v[k][p] = c * vkp - s * vkq; v[k][q] = s * vkp + c * vkq
                 }
             } }
         }
-        let values = (0..<4).map { a[$0][$0] }
+        let values = (0..<n).map { a[$0][$0] }
         guard values.allSatisfy(\.isFinite) else { return nil }
         return (values, v)
     }
@@ -361,7 +543,8 @@ public final class CompanionOverlay: NSObject {
         self.seriesInstanceUID = seriesInstanceUID; self.frameOfReferenceUID = frameOfReferenceUID
         self.transform = transform; self.quality = quality; self.blend = min(max(blend, 0), 1)
     }
-    /// Whether panes may draw the companion as aligned.
+    /// Whether the companion's registration was accepted. The fusion draws no
+    /// transform: RegistrationSession.isDrawnAligned says whether it shows it.
     @objc public var isAligned: Bool { !rejected && (quality?.verdict ?? .accepted) != .rejected }
     func set(transform: RegistrationTransform, quality: RegistrationQuality?) {
         self.transform = transform; self.quality = quality; rejected = quality?.verdict == .rejected; generation += 1
@@ -388,16 +571,46 @@ public final class RegistrationSession: NSObject {
         self.baseSeriesInstanceUID = baseSeriesInstanceUID; self.baseFrameOfReferenceUID = baseFrameOfReferenceUID
     }
 
+    /// Whether this is still the state of a viewer that shows the given series:
+    /// a window shows another one without being closed.
+    func isFor(seriesInstanceUID: String, frameOfReferenceUID: String) -> Bool {
+        seriesInstanceUID == baseSeriesInstanceUID && frameOfReferenceUID == baseFrameOfReferenceUID
+    }
+
+    /// Whether the fused image shows `overlay` where it lies on the base: the
+    /// fusion places both series by their own positions, in one Frame of
+    /// Reference, and applies no transform. A series resampled onto the base
+    /// is in the base's frame.
+    func isDrawnAligned(_ overlay: CompanionOverlay) -> Bool {
+        overlay.isAligned && overlay.transform.isIdentity
+            && !baseFrameOfReferenceUID.isEmpty && overlay.frameOfReferenceUID == baseFrameOfReferenceUID
+    }
+
     @objc public func companion(_ seriesInstanceUID: String) -> CompanionOverlay? {
         companions.first { $0.seriesInstanceUID == seriesInstanceUID }
     }
 
+    /// What was decided about the registration of a series: its companion, when
+    /// it was refused, solved or moved, and nil while nothing was. A decision
+    /// holds for the Frame of Reference it was taken in: a series resampled
+    /// onto the base keeps its UID and lies in the base's frame, where the
+    /// transform of its former one, or its refusal, says nothing.
+    func decision(for seriesInstanceUID: String, frameOfReferenceUID: String) -> CompanionOverlay? {
+        guard let overlay = companion(seriesInstanceUID), overlay.frameOfReferenceUID == frameOfReferenceUID,
+              overlay.rejected || overlay.quality != nil || !overlay.transform.isIdentity else { return nil }
+        return overlay
+    }
+
     /// Adds a companion. A shared Frame of Reference starts aligned with the
     /// identity; a different one starts *unaligned* until a registration is
-    /// accepted — never assumed aligned.
+    /// accepted — never assumed aligned. A series that comes back in another
+    /// frame, as one resampled onto the base does, starts again.
     @objc @discardableResult
     public func addCompanion(seriesInstanceUID: String, frameOfReferenceUID: String, blend: Double) -> CompanionOverlay {
-        if let existing = companion(seriesInstanceUID) { return existing }
+        if let existing = companion(seriesInstanceUID) {
+            if existing.frameOfReferenceUID == frameOfReferenceUID { return existing }
+            removeCompanion(seriesInstanceUID)
+        }
         let shared = !baseFrameOfReferenceUID.isEmpty && frameOfReferenceUID == baseFrameOfReferenceUID
         let overlay = CompanionOverlay(seriesInstanceUID: seriesInstanceUID, frameOfReferenceUID: frameOfReferenceUID,
                                        transform: .identity, quality: nil, blend: blend)
@@ -411,6 +624,16 @@ public final class RegistrationSession: NSObject {
         guard let overlay = companion(seriesInstanceUID), let transform = result.transform, let quality = result.quality else { return false }
         overlay.set(transform: transform, quality: quality); generation += 1
         return quality.verdict != .rejected
+    }
+
+    /// The transform `result` allows for placing something of the series, nil
+    /// for a refused or rejected fit. The fit alone decides: a series that is
+    /// not a companion, as one dropped on the viewer without being fused with
+    /// it, has no state to keep here and is placed by it all the same. A
+    /// companion records the outcome.
+    func transform(for seriesInstanceUID: String, result: LandmarkRegistrationResult) -> RegistrationTransform? {
+        if result.refusal != nil { reject(seriesInstanceUID) } else { setRegistration(seriesInstanceUID, result: result) }
+        return result.isUsable ? result.transform : nil
     }
 
     @objc public func setBlend(_ seriesInstanceUID: String, blend: Double) {
@@ -520,9 +743,16 @@ public final class GuidedCopyPlacement: NSObject {
     @objc public var sourceImageIndex: Int = -1
     @objc public var sourceTemporalIndex: Int = 0
     @objc public var sourceROIIndex: Int = -1
+    /// The numbers the two viewers write on the images, which the indexes are
+    /// not, less one, in a flipped series.
+    @objc public var sourceImageNumber: Int = 0
+    @objc public var targetImageNumber: Int = 0
     @objc public var name: String = ""
     @objc public var typeCode: Int = 0
     @objc public var patientPoints: [[Double]] = []
+    /// The image of the target in its time point, `targetTemporalIndex`, as
+    /// `ROIInterchangeImage.index` counts it, not its place in a series that
+    /// lists the images of every time point.
     @objc public var targetImageIndex: Int = -1
     @objc public var targetTemporalIndex: Int = 0
     @objc public var points: [[Double]] = []
@@ -533,7 +763,18 @@ public final class GuidedCopyPlacement: NSObject {
     @objc public var mask: Data?
     @objc public var status: GuidedCopyStatus = .invalidSource
     @objc public var reason: String = ""
+    /// The reason without the name of the ROI, which some of them begin with:
+    /// that of the ROIs refused alike, which are told together.
+    var sharedReason: String?
     @objc public var provenance: String = ""
+
+    /// Gives the reason `format` makes, which begins with the name of the ROI.
+    func setNamedReason(_ format: String, _ arguments: any CVarArg...) {
+        reason = String(format: format, arguments: [name] + arguments)
+        // After the name there is a space or, in some languages, a colon.
+        sharedReason = String(format: format, arguments: [""] + arguments)
+            .trimmingCharacters(in: CharacterSet(charactersIn: " :\u{FF1A}\u{2068}\u{2069}\u{A0}"))
+    }
 }
 
 @objc(HorosGuidedCopyPlan)
@@ -546,6 +787,11 @@ public final class GuidedCopyPlan: NSObject {
     }
     @objc public var placed: [GuidedCopyPlacement] { placements.filter { $0.status == .placed } }
     @objc public var refused: [GuidedCopyPlacement] { placements.filter { $0.status != .placed } }
+    /// The number of an image in a summary, with its time point when the plan
+    /// has ROIs of several: the same slice of two of them is two images.
+    private func image(_ number: Int, timePoint: Int) -> String {
+        Set(placements.map(\.sourceTemporalIndex)).count > 1 ? String(format: NSLocalizedString("%ld of time point %ld", comment: "Preview of the copy of ROIs between two series"), number, timePoint + 1) : "\(number)"
+    }
     /// What the plan does, in a few lines whatever the number of ROIs: how
     /// many are placed and on how many images, the first placements, and each
     /// reason for a refusal once, with how many ROIs it refuses.
@@ -553,17 +799,17 @@ public final class GuidedCopyPlan: NSObject {
         var lines: [String] = []
         let placed = self.placed
         if !placed.isEmpty {
-            lines.append(String(format: "%ld ROI(s) placed on %ld target image(s) by patient position.", placed.count, Set(placed.map(\.targetImageIndex)).count))
+            lines.append(String(format: NSLocalizedString("%ld ROI(s) placed on %ld target image(s) by patient position.", comment: "Preview of the copy of ROIs between two series"), placed.count, Set(placed.map { [$0.targetTemporalIndex, $0.targetImageIndex] }).count))
             for p in placed.prefix(Self.summaryExamples) {
-                lines.append(String(format: "%@ (source slice %ld) → target slice %ld, %.2f mm through-plane",
-                                    p.name, p.sourceImageIndex + 1, p.targetImageIndex + 1, p.throughPlaneMM))
+                lines.append(String(format: NSLocalizedString("%@ (source slice %@) → target slice %@, %.2f mm through-plane", comment: "Preview of the copy of ROIs between two series"),
+                                    p.name, image(p.sourceImageNumber, timePoint: p.sourceTemporalIndex),
+                                    image(p.targetImageNumber, timePoint: p.targetTemporalIndex), p.throughPlaneMM))
             }
-            if placed.count > Self.summaryExamples { lines.append(String(format: "… and %ld more.", placed.count - Self.summaryExamples)) }
+            if placed.count > Self.summaryExamples { lines.append(String(format: NSLocalizedString("… and %ld more.", comment: "Preview of the copy of ROIs between two series"), placed.count - Self.summaryExamples)) }
         }
         var reasons: [(reason: String, count: Int, first: GuidedCopyPlacement)] = []
         for p in refused {
-            // The reason without the ROI's own name, so that alike refusals are counted together.
-            let reason = p.name.isEmpty ? p.reason : p.reason.replacingOccurrences(of: p.name + " ", with: "")
+            let reason = p.sharedReason ?? p.reason
             if let index = reasons.firstIndex(where: { $0.reason == reason }) {
                 reasons[index].count += 1
             } else {
@@ -571,8 +817,10 @@ public final class GuidedCopyPlan: NSObject {
             }
         }
         for entry in reasons {
-            lines.append(entry.count == 1 ? "\(entry.first.name) (source slice \(entry.first.sourceImageIndex + 1)): \(entry.first.reason)"
-                                          : String(format: "%ld ROI(s) not copied: %@", entry.count, entry.reason))
+            let slice = image(entry.first.sourceImageNumber, timePoint: entry.first.sourceTemporalIndex)
+            lines.append(entry.count == 1
+                ? String(format: NSLocalizedString("%@ (source slice %@): %@", comment: "Preview of the copy of ROIs between two series"), entry.first.name, slice, entry.first.reason)
+                : String(format: NSLocalizedString("%ld ROI(s) not copied: %@", comment: "Preview of the copy of ROIs between two series"), entry.count, entry.reason))
         }
         return lines.joined(separator: "\n")
     }
@@ -591,9 +839,9 @@ public final class GuidedCopyPlan: NSObject {
 /// pixel spacing; polygons, pencils, lines and points are reprojected.
 ///
 /// A brush is a mask of pixels, and a stack of them a volume: it is placed the
-/// other way round. Each target image takes the brushes of the source image
-/// nearest to it, so a target series with thinner slices is filled slice by
-/// slice; onto the same grid the mask is carried as it is, and onto a parallel
+/// other way round. Each target image takes a brush whose image is the source
+/// image nearest to it where the brush is, so a target series with thinner
+/// slices is filled slice by slice; onto the same grid the mask is carried as it is, and onto a parallel
 /// grid of another pixel spacing or origin it is resampled, each target pixel
 /// reading the source pixel at its position in the patient. A brush is not
 /// resampled onto another orientation, where a slice is a line.
@@ -614,18 +862,31 @@ public final class GuidedROICopy: NSObject {
         return max(0.5, spacing / 2)
     }
 
+    /// The number the viewer writes on `image`; without a viewer, its place in the series.
+    private static func number(of image: ROIInterchangeImage) -> Int {
+        image.shownNumber > 0 ? image.shownNumber : image.index + 1
+    }
+
     @objc public static func plan(source: ROIInterchangeSeries, target: ROIInterchangeSeries,
                                   transform: RegistrationTransform, offsetMM: [Double]) -> GuidedCopyPlan {
         let offset = offsetMM.count == 3 && offsetMM.allSatisfy(\.isFinite) ? SIMD3(offsetMM[0], offsetMM[1], offsetMM[2]) : SIMD3<Double>(repeating: 0)
         let tolerance = planeTolerance(for: target)
         var placements: [GuidedCopyPlacement] = []
-        let targetSlices = target.images.map { slicePoint(for: $0) }
-        let targetsOfSource = nearestSources(source: source, target: target, targetSlices: targetSlices, transform: transform, offset: offset)
+        let targetSlices = target.images.map { slicePoint(for: $0, counting: .vertices) }
+        let targetGrids = target.images.map { slicePoint(for: $0, counting: .maskPixels) }
+        let sourcePlanes = source.images.map(plane(of:))
+        let reach = max(planeTolerance(for: source), tolerance)
+        func byPlace(_ images: [ROIInterchangeImage]) -> [[Int]: ROIInterchangeImage] {
+            Dictionary(images.map { ([$0.index, $0.temporalIndex], $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        let sources = byPlace(source.images), targets = byPlace(target.images)
         for (sourcePosition, image) in source.images.enumerated() {
             for (roiIndex, roi) in image.rois.enumerated() {
                 if roi.typeCode == ROIInterchangeType.brush.rawValue {
-                    placements.append(contentsOf: brushPlacements(of: roi, at: roiIndex, in: image, targets: targetsOfSource[sourcePosition] ?? [],
-                                                                  source: source, target: target, targetSlices: targetSlices, transform: transform, offset: offset))
+                    let nearest = nearestTargets(of: roi, at: sourcePosition, source: source, sourcePlanes: sourcePlanes, target: target,
+                                                 targetSlices: targetGrids, reach: reach, transform: transform, offset: offset)
+                    placements.append(contentsOf: brushPlacements(of: roi, at: roiIndex, in: image, targets: nearest, reach: reach,
+                                                                  source: source, target: target, targetSlices: targetGrids, transform: transform, offset: offset))
                     continue
                 }
                 let placement = GuidedCopyPlacement()
@@ -639,23 +900,19 @@ public final class GuidedROICopy: NSObject {
                                    transform: transform, offset: offset)
                     continue
                 }
-                guard let sourceSlice = slicePoint(for: image) else {
-                    placement.status = .invalidSource; placement.reason = "The source image has no position or orientation."; continue
+                guard let sourceSlice = slicePoint(for: image, counting: .vertices) else {
+                    placement.status = .invalidSource; placement.reason = NSLocalizedString("The source image has no position or orientation.", comment: "Copy of ROIs between two series: why one is not copied"); continue
                 }
                 let pixels: [SIMD2<Double>]
                 if rectBased(roi.typeCode) {
-                    guard roi.hasRect else { placement.status = .invalidSource; placement.reason = "The ROI has no rectangle."; continue }
+                    guard roi.hasRect else { placement.status = .invalidSource; placement.reason = NSLocalizedString("The ROI has no rectangle.", comment: "Copy of ROIs between two series: why one is not copied"); continue }
                     pixels = [SIMD2(Double(roi.rect.origin.x) + Double(roi.rect.size.width) / 2, Double(roi.rect.origin.y) + Double(roi.rect.size.height) / 2)]
                 } else {
-                    guard !roi.points.isEmpty else { placement.status = .invalidSource; placement.reason = "The ROI has no points."; continue }
+                    guard !roi.points.isEmpty else { placement.status = .invalidSource; placement.reason = NSLocalizedString("The ROI has no points.", comment: "Copy of ROIs between two series: why one is not copied"); continue }
                     pixels = roi.points.map { SIMD2(Double($0.pointValue.x), Double($0.pointValue.y)) }
                 }
                 let patient = pixels.map { pixel -> SIMD3<Double> in
-                    let p = ROIIntersliceGeometry.patientPoint(from: ROISlicePoint(
-                        pixelX: pixel.x, pixelY: pixel.y, originX: sourceSlice.originX, originY: sourceSlice.originY, originZ: sourceSlice.originZ,
-                        rowX: sourceSlice.rowX, rowY: sourceSlice.rowY, rowZ: sourceSlice.rowZ, colX: sourceSlice.colX, colY: sourceSlice.colY, colZ: sourceSlice.colZ,
-                        normalX: sourceSlice.normalX, normalY: sourceSlice.normalY, normalZ: sourceSlice.normalZ,
-                        spacingX: sourceSlice.spacingX, spacingY: sourceSlice.spacingY, pixelCenter: false))
+                    let p = ROIIntersliceGeometry.patientPoint(from: point(sourceSlice, pixel.x, pixel.y))
                     return transform.apply(SIMD3(p.x, p.y, p.z)) + offset
                 }
                 placement.patientPoints = patient.map { [$0.x, $0.y, $0.z] }
@@ -670,10 +927,10 @@ public final class GuidedROICopy: NSObject {
                 candidates.sort { $0.through < $1.through }
                 guard let best = candidates.first else {
                     placement.status = .noSlice
-                    placement.reason = String(format: "No target image within %.2f mm of the ROI's plane after registration.", tolerance); continue
+                    placement.reason = String(format: NSLocalizedString("No target image within %.2f mm of the ROI's plane after registration.", comment: "Copy of ROIs between two series: why one is not copied"), tolerance); continue
                 }
                 if candidates.count > 1, candidates[1].through - best.through < 1e-6 {
-                    placement.status = .ambiguous; placement.reason = "Two target images are equally near the ROI's plane; not applied by order."; continue
+                    placement.status = .ambiguous; placement.reason = NSLocalizedString("Two target images are equally near the ROI's plane; not applied by order.", comment: "Copy of ROIs between two series: why one is not copied"); continue
                 }
                 let targetImage = target.images[best.index]
                 let targetSlice = targetSlices[best.index]!
@@ -683,7 +940,7 @@ public final class GuidedROICopy: NSObject {
                 let rigidPixelGeometry = rectBased(roi.typeCode)
                 if rigidPixelGeometry && !(aligned && sameSpacing && transform.isRigidInPlane(sourceSlice: sourceSlice, targetSlice: targetSlice)) {
                     placement.status = .unsupportedGeometry
-                    placement.reason = "\(roi.name) keeps pixel geometry (rectangle/oval/point); the target image is not aligned with the same pixel spacing, so it is not resampled."
+                    placement.setNamedReason(NSLocalizedString("%@ keeps pixel geometry (rectangle/oval/point); the target image is not aligned with the same pixel spacing, so it is not resampled.", comment: "Copy of ROIs between two series: why one is not copied"))
                     continue
                 }
                 var projected: [[Double]] = []
@@ -692,12 +949,12 @@ public final class GuidedROICopy: NSObject {
                     guard let projection = ROIIntersliceGeometry.projection(of: ROIPatientPoint(x: p.x, y: p.y, z: p.z), onto: targetSlice) else { break }
                     projected.append([projection.pixelX, projection.pixelY]); worst = max(worst, abs(projection.throughPlane))
                 }
-                guard projected.count == patient.count else { placement.status = .invalidSource; placement.reason = "Could not project the ROI onto the target image."; continue }
+                guard projected.count == patient.count else { placement.status = .invalidSource; placement.reason = NSLocalizedString("Could not project the ROI onto the target image.", comment: "Copy of ROIs between two series: why one is not copied"); continue }
                 if worst > tolerance {
                     placement.status = .noSlice
-                    placement.reason = String(format: "The ROI spans %.2f mm through the target plane; it does not lie on one target image.", worst); continue
+                    placement.reason = String(format: NSLocalizedString("The ROI spans %.2f mm through the target plane; it does not lie on one target image.", comment: "Copy of ROIs between two series: why one is not copied"), worst); continue
                 }
-                placement.targetImageIndex = best.index; placement.targetTemporalIndex = targetImage.temporalIndex
+                placement.targetImageIndex = targetImage.index; placement.targetTemporalIndex = targetImage.temporalIndex
                 placement.throughPlaneMM = worst
                 if rigidPixelGeometry {
                     let shift = SIMD2(projected[0][0] - pixels[0].x, projected[0][1] - pixels[0].y)
@@ -711,7 +968,37 @@ public final class GuidedROICopy: NSObject {
                 placement.reason = "Placed by patient position."
             }
         }
+        for placement in placements {
+            if let image = sources[[placement.sourceImageIndex, placement.sourceTemporalIndex]] { placement.sourceImageNumber = number(of: image) }
+            if let image = targets[[placement.targetImageIndex, placement.targetTemporalIndex]] { placement.targetImageNumber = number(of: image) }
+        }
         return GuidedCopyPlan(placements: placements, transform: transform, offsetMM: [offset.x, offset.y, offset.z])
+    }
+
+    /// Where the ROIs of `source` are, one point each, in its patient frame:
+    /// the positions a registration to copy them has to be good at.
+    static func positions(of source: ROIInterchangeSeries) -> [SIMD3<Double>] {
+        source.images.flatMap { image -> [SIMD3<Double>] in
+            return image.rois.compactMap { roi in
+                if let points = patientPoints(of: roi) {
+                    return points.isEmpty ? nil : points.reduce(SIMD3<Double>(repeating: 0), +) / Double(points.count)
+                }
+                let isBrush = roi.typeCode == ROIInterchangeType.brush.rawValue
+                guard let slice = slicePoint(for: image, counting: isBrush ? .maskPixels : .vertices) else { return nil }
+                let middle: SIMD2<Double>
+                if isBrush {
+                    middle = SIMD2(Double(roi.brushOriginX) + Double(roi.brushWidth - 1) / 2, Double(roi.brushOriginY) + Double(roi.brushHeight - 1) / 2)
+                } else if rectBased(roi.typeCode) {
+                    middle = SIMD2(Double(roi.rect.midX), Double(roi.rect.midY))
+                } else if roi.points.isEmpty {
+                    return nil
+                } else {
+                    middle = roi.points.reduce(SIMD2<Double>(repeating: 0)) { $0 + SIMD2(Double($1.pointValue.x), Double($1.pointValue.y)) } / Double(roi.points.count)
+                }
+                let p = ROIIntersliceGeometry.patientPoint(from: point(slice, middle.x, middle.y))
+                return SIMD3(p.x, p.y, p.z)
+            }
+        }
     }
 
     // MARK: - Measurements in the patient
@@ -742,11 +1029,11 @@ public final class GuidedROICopy: NSObject {
                                target: ROIInterchangeSeries, targetSlices: [ROISlicePoint?],
                                transform: RegistrationTransform, offset: SIMD3<Double>) {
         guard points.count >= 2 else {
-            placement.status = .invalidSource; placement.reason = "The measurement has no valid points in the patient."; return
+            placement.status = .invalidSource; placement.reason = NSLocalizedString("The measurement has no valid points in the patient.", comment: "Copy of ROIs between two series: why one is not copied"); return
         }
         guard !(target.seriesInstanceUID ?? "").isEmpty, !(target.frameOfReferenceUID ?? "").isEmpty else {
             placement.status = .unsupportedGeometry
-            placement.reason = "\(placement.name) is measured in patient coordinates; the target series has no Frame of Reference to keep it in."
+            placement.setNamedReason(NSLocalizedString("%@ is measured in patient coordinates; the target series has no Frame of Reference to keep it in.", comment: "Copy of ROIs between two series: why one is not copied"))
             return
         }
         let moved = points.map { transform.apply($0) + offset }
@@ -759,16 +1046,17 @@ public final class GuidedROICopy: NSObject {
             if abs(projection.throughPlane) < (best?.through ?? .infinity) - 1e-9 { best = (index, abs(projection.throughPlane)) }
         }
         guard let best, let slice = targetSlices[best.index] else {
-            placement.status = .noSlice; placement.reason = "No target image of the same time point has a position and orientation."; return
+            placement.status = .noSlice; placement.reason = NSLocalizedString("No target image of the same time point has a position and orientation.", comment: "Copy of ROIs between two series: why one is not copied"); return
         }
         var preview: [[Double]] = []
         for point in moved {
             guard let projection = ROIIntersliceGeometry.projection(of: ROIPatientPoint(x: point.x, y: point.y, z: point.z), onto: slice) else {
-                placement.status = .invalidSource; placement.reason = "Could not project the measurement onto the target image."; return
+                placement.status = .invalidSource; placement.reason = NSLocalizedString("Could not project the measurement onto the target image.", comment: "Copy of ROIs between two series: why one is not copied"); return
             }
             preview.append([projection.pixelX, projection.pixelY])
         }
-        placement.targetImageIndex = best.index; placement.targetTemporalIndex = target.images[best.index].temporalIndex
+        let anchor = target.images[best.index]
+        placement.targetImageIndex = anchor.index; placement.targetTemporalIndex = anchor.temporalIndex
         placement.points = preview; placement.throughPlaneMM = best.through
         placement.status = .placed
         placement.reason = "Placed by patient position, in patient coordinates."
@@ -802,42 +1090,63 @@ public final class GuidedROICopy: NSObject {
 
     // MARK: - Brushes
 
-    /// For each source image (by its place in `source.images`), the target
-    /// images it is the nearest source image of: the target image's first
-    /// pixel is taken back to the source's frame and measured against each
-    /// source plane of the same time frame. A target image farther from every
-    /// source plane than half the source's slice spacing takes none.
-    static func nearestSources(source: ROIInterchangeSeries, target: ROIInterchangeSeries, targetSlices: [ROISlicePoint?],
-                               transform: RegistrationTransform, offset: SIMD3<Double>) -> [Int: [Int]] {
-        guard source.images.contains(where: { $0.rois.contains { $0.typeCode == ROIInterchangeType.brush.rawValue } }) else { return [:] }
-        let reach = max(planeTolerance(for: source), planeTolerance(for: target))
+    /// A slice's plane in the patient: its origin and its unit normal.
+    typealias SlicePlane = (origin: SIMD3<Double>, normal: SIMD3<Double>)
+
+    static func plane(of image: ROIInterchangeImage) -> SlicePlane? {
+        guard image.imagePosition.count == 3, let n = normal(of: image) else { return nil }
+        return (SIMD3(image.imagePosition[0], image.imagePosition[1], image.imagePosition[2]), n)
+    }
+
+    /// The target images (by their place in `target.images`) that the brush of
+    /// the source image at `sourcePosition` goes to: those its image is the
+    /// nearest source image of, among the ones of the same time frame, each
+    /// with its distance. The distance is measured on the target image at the
+    /// point under the brush's centre, taken back to the source's frame: a
+    /// registration that tilts the planes a little puts the corner of the
+    /// field millimetres away from where the brush is. A target image farther
+    /// than `reach`, half a slice spacing, from the brush's image takes none.
+    static func nearestTargets(of roi: ROIInterchangeROI, at sourcePosition: Int, source: ROIInterchangeSeries, sourcePlanes: [SlicePlane?],
+                               target: ROIInterchangeSeries, targetSlices: [ROISlicePoint?], reach: Double,
+                               transform: RegistrationTransform, offset: SIMD3<Double>) -> [(position: Int, distance: Double)] {
+        let image = source.images[sourcePosition]
+        guard let own = sourcePlanes[sourcePosition], let sourceSlice = slicePoint(for: image, counting: .maskPixels) else { return [] }
+        let middle = ROIIntersliceGeometry.patientPoint(from: point(sourceSlice, Double(roi.brushOriginX) + Double(roi.brushWidth - 1) / 2,
+                                                                    Double(roi.brushOriginY) + Double(roi.brushHeight - 1) / 2))
+        let centre = transform.apply(SIMD3(middle.x, middle.y, middle.z)) + offset
         let back = transform.inverse
-        let sourcePlanes = source.images.map { image -> (origin: SIMD3<Double>, normal: SIMD3<Double>)? in
-            guard image.imagePosition.count == 3, let n = normal(of: image) else { return nil }
-            return (SIMD3(image.imagePosition[0], image.imagePosition[1], image.imagePosition[2]), n)
-        }
-        var targets: [Int: [Int]] = [:]
+        var targets: [(position: Int, distance: Double)] = []
         for (targetPosition, slice) in targetSlices.enumerated() {
-            guard let slice else { continue }
-            let point = back.apply(SIMD3(slice.originX, slice.originY, slice.originZ) - offset)
-            var best: (position: Int, distance: Double)?
-            for (sourcePosition, plane) in sourcePlanes.enumerated() {
-                guard let plane, source.images[sourcePosition].temporalIndex == target.images[targetPosition].temporalIndex else { continue }
-                let distance = abs(simd_dot(point - plane.origin, plane.normal))
-                // Of two planes as near, the first: a slice half way between two takes the one before it.
-                if distance <= reach, distance < (best?.distance ?? .infinity) - 1e-9 { best = (sourcePosition, distance) }
+            guard let slice, target.images[targetPosition].temporalIndex == image.temporalIndex else { continue }
+            let normal = SIMD3(slice.normalX, slice.normalY, slice.normalZ)
+            let through = simd_dot(centre - SIMD3(slice.originX, slice.originY, slice.originZ), normal)
+            let point = back.apply(centre - through * normal - offset)
+            let distance = abs(simd_dot(point - own.origin, own.normal))
+            guard distance <= reach + distanceRounding else { continue }
+            // Of two planes as near, the first: a slice half way between two takes the one before it.
+            let nearest = sourcePlanes.enumerated().allSatisfy { position, plane in
+                guard let plane, position != sourcePosition, source.images[position].temporalIndex == image.temporalIndex else { return true }
+                let other = abs(simd_dot(point - plane.origin, plane.normal))
+                return position < sourcePosition ? distance < other - 1e-9 : distance <= other + 1e-9
             }
-            if let best { targets[best.position, default: []].append(targetPosition) }
+            if nearest { targets.append((targetPosition, distance)) }
         }
         return targets
     }
+
+    /// What the arithmetic may add to a distance that is exactly at a limit, in mm.
+    static let distanceRounding = 1e-6
 
     /// The largest mask a resampled brush may have, in pixels a side.
     static let brushSideLimit = 8192
 
     /// The placements of one brush: one per target image the brush's image is
-    /// the nearest source of, or one refusal.
-    static func brushPlacements(of roi: ROIInterchangeROI, at roiIndex: Int, in image: ROIInterchangeImage, targets: [Int],
+    /// the nearest source of, or one refusal. A brush whose corners stray more
+    /// than `reach` from the nearest of those images does not lie on it and is
+    /// refused, as a polygon is; the images around that one, in a target
+    /// series with thinner slices, are filled with the same slab.
+    static func brushPlacements(of roi: ROIInterchangeROI, at roiIndex: Int, in image: ROIInterchangeImage,
+                                targets: [(position: Int, distance: Double)], reach: Double,
                                 source: ROIInterchangeSeries, target: ROIInterchangeSeries, targetSlices: [ROISlicePoint?],
                                 transform: RegistrationTransform, offset: SIMD3<Double>) -> [GuidedCopyPlacement] {
         func placement() -> GuidedCopyPlacement {
@@ -852,20 +1161,26 @@ public final class GuidedROICopy: NSObject {
             refused.status = status; refused.reason = reason
             return [refused]
         }
-        guard let sourceSlice = slicePoint(for: image) else { return refusal(.invalidSource, "The source image has no position or orientation.") }
-        guard roi.brushWidth > 0, roi.brushHeight > 0, let mask = roi.brushMask, mask.count == roi.brushWidth * roi.brushHeight else {
-            return refusal(.invalidSource, "The brush has no mask.")
+        func otherOrientation() -> [GuidedCopyPlacement] {
+            let refused = placement()
+            refused.status = .unsupportedGeometry
+            refused.setNamedReason(NSLocalizedString("%@ is a brush mask; the target image has another orientation, so it is not resampled.", comment: "Copy of ROIs between two series: why one is not copied"))
+            return [refused]
         }
-        let otherOrientation = "\(roi.name) is a brush mask; the target image has another orientation, so it is not resampled."
+        guard let sourceSlice = slicePoint(for: image, counting: .maskPixels) else { return refusal(.invalidSource, NSLocalizedString("The source image has no position or orientation.", comment: "Copy of ROIs between two series: why one is not copied")) }
+        guard roi.brushWidth > 0, roi.brushHeight > 0, let mask = roi.brushMask, mask.count == roi.brushWidth * roi.brushHeight else {
+            return refusal(.invalidSource, NSLocalizedString("The brush has no mask.", comment: "Copy of ROIs between two series: why one is not copied"))
+        }
         guard !targets.isEmpty else {
             return target.images.contains { orientationsAlign(image, $0) }
-                ? refusal(.noSlice, "No target image has the ROI's image as its nearest source image after registration.")
-                : refusal(.unsupportedGeometry, otherOrientation)
+                ? refusal(.noSlice, NSLocalizedString("No target image has the ROI's image as its nearest source image after registration.", comment: "Copy of ROIs between two series: why one is not copied"))
+                : otherOrientation()
         }
         let back = transform.inverse
         var placements: [GuidedCopyPlacement] = []
         var unaligned = false
-        for targetPosition in targets {
+        let nearestTarget = targets.min { $0.distance < $1.distance }?.position
+        for (targetPosition, _) in targets {
             guard let targetSlice = targetSlices[targetPosition] else { continue }
             let targetImage = target.images[targetPosition]
             // A slice of another orientation crosses the mask along a line: that is not a mask of the target image.
@@ -884,6 +1199,12 @@ public final class GuidedROICopy: NSObject {
                 through = max(through, abs(projection.throughPlane))
             }
             guard low.x.isFinite, low.y.isFinite, high.x.isFinite, high.y.isFinite else { continue }
+            if targetPosition == nearestTarget, through > reach + distanceRounding {
+                let refused = placement()
+                refused.status = .noSlice
+                refused.setNamedReason(NSLocalizedString("%@ is a brush mask that spans %.2f mm through the target plane; it does not lie on one target image.", comment: "Copy of ROIs between two series: why one is not copied"), through)
+                return [refused]
+            }
             var minX = Int((low.x + 0.5).rounded(.down)), maxX = Int((high.x - 0.5).rounded(.up))
             var minY = Int((low.y + 0.5).rounded(.down)), maxY = Int((high.y - 0.5).rounded(.up))
             if targetImage.columns > 0 { minX = max(minX, 0); maxX = min(maxX, targetImage.columns - 1) }
@@ -917,7 +1238,7 @@ public final class GuidedROICopy: NSObject {
                 }
             }
             let placed = placement()
-            placed.targetImageIndex = targetPosition; placed.targetTemporalIndex = targetImage.temporalIndex
+            placed.targetImageIndex = targetImage.index; placed.targetTemporalIndex = targetImage.temporalIndex
             placed.throughPlaneMM = through
             placed.rect = NSRect(x: Double(minX + filled.minX), y: Double(minY + filled.minY), width: Double(cutWidth), height: Double(cutHeight))
             placed.mask = cut
@@ -926,17 +1247,17 @@ public final class GuidedROICopy: NSObject {
             placements.append(placed)
         }
         if placements.isEmpty {
-            return unaligned ? refusal(.unsupportedGeometry, otherOrientation) : refusal(.noSlice, "The brush falls outside the target images nearest to it.")
+            return unaligned ? otherOrientation() : refusal(.noSlice, NSLocalizedString("The brush falls outside the target images nearest to it.", comment: "Copy of ROIs between two series: why one is not copied"))
         }
         return placements
     }
 
-    /// The pixel (x, y) of a slice, a pixel's centre at whole numbers.
+    /// The point (x, y) of a slice, counted as the slice says.
     private static func point(_ slice: ROISlicePoint, _ x: Double, _ y: Double) -> ROISlicePoint {
         ROISlicePoint(pixelX: x, pixelY: y, originX: slice.originX, originY: slice.originY, originZ: slice.originZ,
                       rowX: slice.rowX, rowY: slice.rowY, rowZ: slice.rowZ, colX: slice.colX, colY: slice.colY, colZ: slice.colZ,
                       normalX: slice.normalX, normalY: slice.normalY, normalZ: slice.normalZ,
-                      spacingX: slice.spacingX, spacingY: slice.spacingY, pixelCenter: false)
+                      spacingX: slice.spacingX, spacingY: slice.spacingY, pixelCenter: slice.pixelCenter)
     }
 
     static func rectBased(_ typeCode: Int) -> Bool {
@@ -966,13 +1287,23 @@ public final class GuidedROICopy: NSObject {
         return simd_dot(ra, rb) > orientationDotTolerance && simd_dot(ca, cb) > orientationDotTolerance
     }
 
-    static func slicePoint(for image: ROIInterchangeImage) -> ROISlicePoint? {
+    /// How the pixels of an image are counted. The image's position is the
+    /// centre of its first pixel in both.
+    enum PixelCount {
+        /// The points and the rectangles of a ROI, from the corner of the
+        /// first pixel: the centre of pixel i is at i + 0.5.
+        case vertices
+        /// The pixels of a brush's mask, by their centres, at whole numbers.
+        case maskPixels
+    }
+
+    static func slicePoint(for image: ROIInterchangeImage, counting count: PixelCount) -> ROISlicePoint? {
         guard image.imagePosition.count == 3, image.imageOrientation.count == 6, image.pixelSpacingX > 0, image.pixelSpacingY > 0,
               let n = normal(of: image) else { return nil }
         let iop = image.imageOrientation
         return ROISlicePoint(pixelX: 0, pixelY: 0, originX: image.imagePosition[0], originY: image.imagePosition[1], originZ: image.imagePosition[2],
                              rowX: iop[0], rowY: iop[1], rowZ: iop[2], colX: iop[3], colY: iop[4], colZ: iop[5],
-                             normalX: n.x, normalY: n.y, normalZ: n.z, spacingX: image.pixelSpacingX, spacingY: image.pixelSpacingY, pixelCenter: false)
+                             normalX: n.x, normalY: n.y, normalZ: n.z, spacingX: image.pixelSpacingX, spacingY: image.pixelSpacingY, pixelCenter: count == .vertices)
     }
 }
 

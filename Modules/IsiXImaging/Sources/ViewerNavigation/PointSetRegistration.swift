@@ -40,8 +40,8 @@
 import Foundation
 
 /// The point-set registration of two viewers: the similarity (rotation,
-/// uniform scale and translation) that best carries the model points onto
-/// the sensor points, by Horn's closed-form solution with unit quaternions
+/// uniform scale and translation), or the rotation and translation alone,
+/// that best carries the model points onto the sensor points, by Horn's closed-form solution with unit quaternions
 /// (B. K. P. Horn, "Closed-form solution of absolute orientation using unit
 /// quaternions", J. Opt. Soc. Am. A 4:629-642, 1987).
 ///
@@ -57,10 +57,22 @@ import Foundation
 // license accompany the app (NOTICE).
 public enum PointSetRegistration {
     /// The registration of `model` onto `sensor`, sixteen doubles row by row:
-    /// nil when the two sets have different numbers of points; the identity
-    /// for none; a translation for one point, or when a set has all its
-    /// points at its centroid.
+    /// Returns nil for mismatched counts or invalid coordinates. Empty sets
+    /// give the identity. One point or a set concentrated at its centroid
+    /// gives a translation.
     public static func similarity(model: [SIMD3<Double>], sensor: [SIMD3<Double>]) -> [Double]? {
+        solve(model: model, sensor: sensor, scaled: true)
+    }
+
+    /// The registration of `model` onto `sensor` without a scale, in the form
+    /// of `similarity(model:sensor:)`. Two series of a patient are both in
+    /// millimetres: a scale between their points is what the points were
+    /// marked off by, and would enlarge or reduce the exam by it.
+    public static func rigid(model: [SIMD3<Double>], sensor: [SIMD3<Double>]) -> [Double]? {
+        solve(model: model, sensor: sensor, scaled: false)
+    }
+
+    private static func solve(model: [SIMD3<Double>], sensor: [SIMD3<Double>], scaled: Bool) -> [Double]? {
         guard model.count == sensor.count else { return nil }
         let count = model.count
         var m = [[Double]](repeating: [1, 0, 0, 0], count: 4)
@@ -73,6 +85,8 @@ public enum PointSetRegistration {
         // vtkPoints of floats.
         let source = model.map { SIMD3<Double>(Double(Float($0.x)), Double(Float($0.y)), Double(Float($0.z))) }
         let target = sensor.map { SIMD3<Double>(Double(Float($0.x)), Double(Float($0.y)), Double(Float($0.z))) }
+        func finite(_ p: SIMD3<Double>) -> Bool { p.x.isFinite && p.y.isFinite && p.z.isFinite }
+        guard source.allSatisfy(finite), target.allSatisfy(finite) else { return nil }
 
         var sc = [0.0, 0.0, 0.0], tc = [0.0, 0.0, 0.0]
         for i in 0..<count {
@@ -113,7 +127,7 @@ public enum PointSetRegistration {
         }
         if sa == 0.0 || sb == 0.0 { return translationOnly() }
 
-        let scale = (sb / sa).squareRoot()
+        let scale = scaled ? (sb / sa).squareRoot() : 1
 
         // The 4 × 4 symmetric matrix N.
         var N = [[Double]](repeating: [0, 0, 0, 0], count: 4)
@@ -133,8 +147,9 @@ public enum PointSetRegistration {
         var w: Double, x: Double, y: Double, z: Double
         if eigenvalues[0] == eigenvalues[1] || count == 2 {
             // Collinear points: the quaternion of the smallest rotation.
-            var ds = [source[1].x - source[0].x, source[1].y - source[0].y, source[1].z - source[0].z]
-            var dt = [target[1].x - target[0].x, target[1].y - target[0].y, target[1].z - target[0].z]
+            guard let (i, j) = correspondingSegment(source, target) else { return nil }
+            var ds = [source[j].x - source[i].x, source[j].y - source[i].y, source[j].z - source[i].z]
+            var dt = [target[j].x - target[i].x, target[j].y - target[i].y, target[j].z - target[i].z]
             var rs = 0.0, rt = 0.0
             for i in 0..<3 {
                 rs += ds[i] * ds[i]
@@ -200,7 +215,20 @@ public enum PointSetRegistration {
         m[1][3] = tc[1] - sy
         m[2][3] = tc[2] - sz
         m[3] = [0, 0, 0, 1]
-        return m.flatMap { $0 }
+        let matrix = m.flatMap { $0 }
+        return matrix.allSatisfy(\.isFinite) ? matrix : nil
+    }
+
+    /// Keep the first segment when it has a direction in both sets. If
+    /// every point coincides with the first in at least one set, the two
+    /// points that differ from it in opposite sets form a usable segment.
+    private static func correspondingSegment(_ source: [SIMD3<Double>], _ target: [SIMD3<Double>]) -> (Int, Int)? {
+        for j in 1..<source.count where source[j] != source[0] && target[j] != target[0] {
+            return (0, j)
+        }
+        guard let i = source.firstIndex(where: { $0 != source[0] }),
+              let j = target.firstIndex(where: { $0 != target[0] }) else { return nil }
+        return (i, j)
     }
 
     /// The rotation and translation of a registration matrix as the viewer

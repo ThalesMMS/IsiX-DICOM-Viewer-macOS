@@ -41,7 +41,8 @@ import AppKit
 
 // The report actions of the browser. Its nib's menu items, its report toolbar
 // item, the notifications it observes and the application's activation send
-// these selectors, which forward to StudyReports.
+// these selectors, which forward to StudyReports: it tells by the sender an
+// item of the main menu, which acts on the image window in front.
 
 public extension BrowserController {
 
@@ -53,17 +54,17 @@ public extension BrowserController {
 
     @objc(convertReportToDICOMSR:)
     func convertReportToDICOMSR(_ sender: Any!) {
-        reports.convertSelectionToDICOMPDF()
+        reports.convertToDICOMPDF(sender: sender)
     }
 
     @objc(convertReportToPDF:)
     func convertReportToPDF(_ sender: Any!) {
-        reports.exportSelectedReportAsPDF()
+        reports.exportReportAsPDF(sender: sender)
     }
 
     @objc(deleteReport:)
     func deleteReport(_ sender: Any!) {
-        reports.deleteSelectedReport()
+        reports.deleteReport(sender: sender)
     }
 
     @objc(generateReport:)
@@ -102,11 +103,11 @@ public extension BrowserController {
 
     @objc(attachExistingReport:)
     func attachExistingReport(_ sender: Any!) {
-        reports.attachExistingReport()
+        reports.attachExistingReport(sender: sender)
     }
 
     @objc(insertSelectedImagesIntoReport:)
     func insertSelectedImagesIntoReport(_ sender: Any!) {
-        reports.insertSelectedImages()
+        reports.insertSelectedImages(sender: sender)
     }
 }

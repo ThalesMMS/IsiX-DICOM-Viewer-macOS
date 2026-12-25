@@ -233,10 +233,31 @@ public struct SliceSynchronizer: Sendable {
         return found
     }
 
+    /// Whether a series that shows a slice at `shown` has none nearer to
+    /// `target`: it is level with it, or `target` is past its end and it shows
+    /// its last slice there. Told again where such a series stands, the other
+    /// one of a pair locked by hand has nowhere to follow it; it is only when
+    /// the series is scrolled that the two go on together.
+    public static func showsNearest(to target: Float, shown: Float, count: Int, location: (Int) -> Float) -> Bool {
+        let distance = abs(shown - target)
+        guard distance.isFinite else { return false }
+        return !(0..<max(count, 0)).contains { abs(location($0) - target) < distance - samePositionTolerance }
+    }
+
+    /// The interval between the slices of a series at `positions`: the least
+    /// distance between two of them that are not the same position, since a
+    /// series can repeat each one, slice after slice (the b-values of a
+    /// diffusion, the phases of a dynamic series). `sliceThickness` when the
+    /// series has one position only.
+    public static func sliceInterval(positions: [Float], sliceThickness: Float) -> Float {
+        let sorted = positions.filter(\.isFinite).sorted()
+        return zip(sorted.dropFirst(), sorted).lazy.map { $0 - $1 }.filter { $0 >= samePositionTolerance }.min() ?? abs(sliceThickness)
+    }
+
     /// Whether the slice found is too far from the source's to be the same
-    /// location: more than two slice intervals.
+    /// location: more than two slice intervals, and not the same position.
     public static func locationIsImpossible(distance: Float, sliceInterval: Float) -> Bool {
-        abs(distance) > sliceInterval * 2
+        abs(distance) > max(sliceInterval * 2, samePositionTolerance)
     }
 
     /// `index` kept inside a series of `count` images: an index past the end

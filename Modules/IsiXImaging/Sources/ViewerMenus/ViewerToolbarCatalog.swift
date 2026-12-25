@@ -59,6 +59,7 @@ public struct ViewerToolbarCatalog: Sendable {
     public static let tileWindows = "windows.tif"
     public static let suv = "SUV.tif"
     public static let roiManager = "ROIManager.pdf"
+    public static let mskMeasurements = "MSKMeasurements"
     public static let report = "Report.icns"
     public static let flipVertical = "FlipVertical.pdf"
     public static let flipHorizontal = "FlipHorizontal.pdf"
@@ -154,7 +155,7 @@ public struct ViewerToolbarCatalog: Sendable {
         var identifiers = [flexibleSpace, space, mail, send, print, export, photos, movieExport, metaData, reconstruction]
         identifiers += threeDShortcuts.map(\.identifier)
         identifiers += [
-            blending, syncSeries, propagateSettings, reset, revert, suv, roiManager, masks, flipData, databaseWindow,
+            blending, syncSeries, propagateSettings, reset, revert, suv, roiManager, masks, mskMeasurements, flipData, databaseWindow,
             tileWindows, windowsTiling, seriesPopup, annotations, play, speed, movie, series, patient, windowLevel,
             thickSlab, subtraction, shutter, orientation, rgbFactors, filters, tools, status, keyImages, report,
             flipVertical, flipHorizontal, vrPanel, navigator, threeDPosition, growingRegion,
@@ -222,6 +223,8 @@ public struct ViewerToolbarCatalog: Sendable {
         case suvValues
         /// Enabled on a display that shows 12 bits.
         case twelveBitDisplay
+        /// Disabled over a colour image (the region growing, which goes by values).
+        case valuesToGrow
     }
 
     /// What `identifier` needs to be enabled.
@@ -234,6 +237,7 @@ public struct ViewerToolbarCatalog: Sendable {
         case movieExport: return .movieToExport
         case suv: return .suvValues
         case lut12Bit: return .twelveBitDisplay
+        case growingRegion: return .valuesToGrow
         default: return threeDShortcut(identifier) != nil ? .severalImages : .always
         }
     }
@@ -250,6 +254,8 @@ public struct ViewerToolbarCatalog: Sendable {
         public var hasFusion = false
         public var hasSUV = false
         public var canDisplay12Bit = false
+        /// The image shown is in colour.
+        public var isColour = false
 
         public init() {}
     }
@@ -265,6 +271,7 @@ public struct ViewerToolbarCatalog: Sendable {
         case .movieToExport: return !(facts.singleImageOfOneFrame && facts.phaseCount == 1 && !facts.hasFusion)
         case .suvValues: return facts.hasSUV
         case .twelveBitDisplay: return facts.canDisplay12Bit
+        case .valuesToGrow: return !facts.isColour
         }
     }
 }

@@ -101,26 +101,21 @@ extension ROI {
                     if clickHitsLayerPixel(pt, p1, p2, p4, neighborhood: neighborhoodRad) { imode = ROI_selected }
                 }
             case .tPlain:
-                if pt.x > CGFloat(mask.upLeftX) && pt.x < CGFloat(mask.downRightX) && pt.y > CGFloat(mask.upLeftY) && pt.y < CGFloat(mask.downRightY) {
-                    let index = (ROIBrushMask.int32(Double(pt.x)) &- mask.upLeftX) &+ mask.width &* (ROIBrushMask.int32(Double(pt.y)) &- mask.upLeftY)
-                    if mask.buffer![Int(index)] > 1 {
-                        if mode == ROI_selected || mode == ROI_selectedModify || mode == ROI_drawing {
-                            imode = mode
-                            // A brush is modified only by the brush tool.
-                            if view?.currentTool == .tPlain { imode = ROI_selectedModify }
-                        } else {
-                            imode = ROI_selected
-                        }
+                if mask.isPainted(at: pt) {
+                    if mode == ROI_selected || mode == ROI_selectedModify || mode == ROI_drawing {
+                        imode = mode
+                        // A brush is modified only by the brush tool.
+                        if view?.currentTool == .tPlain { imode = ROI_selectedModify }
+                    } else {
+                        imode = ROI_selected
                     }
                 }
             case .tROI:
                 let pts = self.points!
-                var distance: Float = 0
                 for i in 0..<pts.count {
                     let a = (pts.object(at: i) as! MyPoint).point
                     let b = (pts.object(at: i == pts.count - 1 ? 0 : i + 1) as! MyPoint).point
-                    _ = distancePointLine(pt, a, b, &distance)
-                    if distance * scale < neighborhoodRad / 2 {
+                    if ROIPlanarGeometry.isOnSegment(pt, from: a, to: b, scale: scale, radius: neighborhoodRad / 2) {
                         imode = ROI_selected
                         break
                     }
@@ -131,46 +126,50 @@ extension ROI {
                                    width: CGFloat(neighborhoodRad * 2 / scale), height: CGFloat(neighborhoodRad * 2 / scale))
                 if ROI.pointInRect(pt, arect) { imode = ROI_selected }
             case .tText:
-                let s = Double(2 * scale)
-                let arect = NSRect(x: _rect.origin.x - CGFloat(Double(_rect.size.width) / s), y: _rect.origin.y - CGFloat(Double(_rect.size.height) / s),
-                                   width: CGFloat(Double(_rect.size.width) / Double(scale)), height: CGFloat(Double(_rect.size.height) / Double(scale)))
-                if ROI.pointInRect(pt, arect) { imode = ROI_selected }
+                if let view {
+                    if clickHitsText(pt, in: view) { imode = ROI_selected }
+                } else {
+                    let s = Double(2 * scale)
+                    let arect = NSRect(x: _rect.origin.x - CGFloat(Double(_rect.size.width) / s), y: _rect.origin.y - CGFloat(Double(_rect.size.height) / s),
+                                       width: CGFloat(Double(_rect.size.width) / Double(scale)), height: CGFloat(Double(_rect.size.height) / Double(scale)))
+                    if ROI.pointInRect(pt, arect) { imode = ROI_selected }
+                }
             case .tArrow, .tMesure:
-                var distance: Float = 0
-                _ = distancePointLine(pt, myPoint(0).point, myPoint(1).point, &distance)
-                if distance * scale < neighborhoodRad / 2 { imode = ROI_selected }
+                if ROIPlanarGeometry.isOnSegment(pt, from: myPoint(0).point, to: myPoint(1).point, scale: scale, radius: neighborhoodRad / 2) {
+                    imode = ROI_selected
+                }
             case .tOval, .tOPolygon, .tAngle:
                 let splinePoints = self.splinePoints(scale)!
                 if splinePoints.count > 0 {
                     for i in 0..<(splinePoints.count - 1) {
-                        var distance: Float = 0
-                        _ = distancePointLine(pt, ROI.point(splinePoints, i).point, ROI.point(splinePoints, i + 1).point, &distance)
-                        if distance * scale < neighborhoodRad / 2 {
+                        if ROIPlanarGeometry.isOnSegment(pt, from: ROI.point(splinePoints, i).point, to: ROI.point(splinePoints, i + 1).point,
+                                                         scale: scale, radius: neighborhoodRad / 2) {
                             imode = ROI_selected
                             break
                         }
                     }
-                    // The centre.
-                    if imode != ROI_selected {
+                    // The centre of an oval: the other two have no frame, whose origin is the corner of the image.
+                    if _type == .tOval && imode != ROI_selected {
                         let distance = magnitude(pt, _rect.origin)
                         if distance * scale < neighborhoodRad / 2 { imode = ROI_selected }
                     }
                 }
             case .tDynAngle, .tAxis, .tCPolygon, .tPencil, .tTAGT:
-                var distance: Float = 0
                 let splinePoints = self.splinePoints(scale)!
                 if splinePoints.count > 0 {
                     var i = 0
                     while i < splinePoints.count - 1 {
-                        _ = distancePointLine(pt, ROI.point(splinePoints, i).point, ROI.point(splinePoints, i + 1).point, &distance)
-                        if distance * scale < neighborhoodRad / 2 {
+                        if ROIPlanarGeometry.isOnSegment(pt, from: ROI.point(splinePoints, i).point, to: ROI.point(splinePoints, i + 1).point,
+                                                         scale: scale, radius: neighborhoodRad / 2) {
                             imode = ROI_selected
                             break
                         }
                         i += 1
                     }
-                    _ = distancePointLine(pt, ROI.point(splinePoints, i).point, ROI.point(splinePoints, 0).point, &distance)
-                    if distance * scale < neighborhoodRad / 2 { imode = ROI_selected }
+                    if ROIPlanarGeometry.isOnSegment(pt, from: ROI.point(splinePoints, i).point, to: ROI.point(splinePoints, 0).point,
+                                                     scale: scale, radius: neighborhoodRad / 2) {
+                        imode = ROI_selected
+                    }
                 }
             default:
                 break
@@ -209,6 +208,24 @@ extension ROI {
         }
         _clickPoint = pt
         return imode
+    }
+
+    /// Whether the click is on a text ROI's string where `view` shows it. The
+    /// string stays upright whatever the view's rotation and flips, so the two
+    /// are compared in the view's pixels, in which -drawText places it: from
+    /// half of the ROI's size up and left of its point, along the string's
+    /// lines, for as many pixels as its picture has.
+    private func clickHitsText(_ pt: NSPoint, in view: ROIDrawingView) -> Bool {
+        let ratio = _pixelSpacingX != 0 && _pixelSpacingY != 0 ? CGFloat(_pixelSpacingX / _pixelSpacingY) : 1
+        var size = NSSize(width: _rect.size.width, height: _rect.size.height / ratio)
+        let click = view.convertFromGL2View(pt), centre = view.convertFromGL2View(_rect.origin)
+        let place = NSPoint(x: (click.x - centre.x) * (view.xFlipped ? -1 : 1) + size.width / 2,
+                            y: (click.y - centre.y) * (view.yFlipped ? -1 : 1) + size.height / 2)
+        if let textString, let font = stanStringAttrib?[NSAttributedString.Key.font] as? NSFont {
+            let picture = textPicture(textString as String, font: font)
+            size = NSSize(width: picture.pixelWidth, height: picture.pixelHeight)
+        }
+        return ROI.pointInRect(place, NSRect(origin: .zero, size: size))
     }
 
     /// Whether a pixel of the layer's image that is not transparent is within
@@ -296,9 +313,10 @@ extension ROI {
     }
 
     /// Adds a point to a polygon or a pencil where its outline passes under
-    /// the click, unless a point is already there.
+    /// the click, unless a point is already there or the ROI is locked.
     @objc(addPointUnderMouse:scale:)
     public func addPointUnderMouse(_ pt: NSPoint, scale: Float) {
+        if _locked { return }
         let backingScaleFactor = self.backingScaleFactor
         switch _type {
         case .tOPolygon, .tCPolygon, .tPencil:
@@ -307,7 +325,6 @@ extension ROI {
                 nearPoint = true
             }
             if !nearPoint {
-                var distance: Float = 0
                 var correspondingSegments: NSMutableArray?
                 let splinePoints = self.splinePoints(scale, correspondingSegmentArray: &correspondingSegments)!
                 if splinePoints.count > 0 {
@@ -315,8 +332,7 @@ extension ROI {
                     let segments = (correspondingSegments as? [NSNumber])?.map(\.intValue), count = splinePoints.count
                     for i in 0..<ROIOutlineInsertion.segmentsTested(outline: count, smoothed: segments != nil, closed: _type != .tOPolygon) {
                         let end = ROI.point(splinePoints, ROIOutlineInsertion.end(ofSegment: i, outline: count)).point
-                        _ = distancePointLine(pt, ROI.point(splinePoints, i).point, end, &distance)
-                        if distance * scale < 5.0 {
+                        if ROIPlanarGeometry.isOnSegment(pt, from: ROI.point(splinePoints, i).point, to: end, scale: scale, radius: 5) {
                             let at = ROIOutlineInsertion.index(tested: i, segments: segments, vertices: _points.count)
                             // The point is of the slice on screen: the slices stay one per point, or the
                             // length through the slices would pair each point after this one with the wrong slice.
@@ -324,6 +340,8 @@ extension ROI {
                                 _zPositions.insert(NSNumber(value: Int32(view?.curImage ?? 0)), at: at)
                             }
                             _points.insert(MyPoint(point: pt), at: at)
+                            forgetStatistics()
+                            editByHand()
                             break
                         }
                     }
@@ -369,7 +387,7 @@ extension ROI {
         }
         if mode == ROI_sleep { mode = ROI_drawing }
         if _locked { return false }
-        if _comments?.isEqual(to: "morphing generated") == true { self.comments = ROI.empty as String }
+        editByHand()
         postChange()
 
         if _type == .tPlain {
@@ -447,6 +465,12 @@ extension ROI {
                 mode = ROI_selected
             }
             if _type == .tAngle && _points.count > 2 { mode = ROI_selected }
+            if (_type == .tDynAngle || _type == .tAxis) && _points.count == 4 {
+                // The two lines are complete. The point just placed is the one
+                // held, so that it goes with the mouse until the button is up.
+                mode = ROI_selectedModify
+                selectedModifyPoint = 3
+            }
         }
 
         if _type == .tPencil { return false }
@@ -527,19 +551,8 @@ extension ROI {
             case ROI_selectedModify:
                 forgetStatistics()
                 if _type == .tROI {
-                    var leftUp = _rect.origin
-                    var rightUp = NSPoint(x: _rect.origin.x + _rect.size.width, y: _rect.origin.y)
-                    var leftDown = NSPoint(x: _rect.origin.x, y: _rect.origin.y + _rect.size.height)
-                    var rightDown = NSPoint(x: _rect.origin.x + _rect.size.width, y: _rect.origin.y + _rect.size.height)
-                    switch selectedModifyPoint {
-                    case 1: leftUp = pt; rightUp.y = pt.y; leftDown.x = pt.x
-                    case 4: rightUp = pt; leftUp.y = pt.y; rightDown.x = pt.x
-                    case 3: rightDown = pt; rightUp.x = pt.x; leftDown.y = pt.y
-                    case 2: leftDown = pt; leftUp.x = pt.x; rightDown.y = pt.y
-                    default: break
-                    }
-                    _ = (rightUp, leftDown)
-                    _rect = NSRect(x: leftUp.x, y: leftUp.y, width: rightDown.x - leftUp.x, height: rightDown.y - leftUp.y)
+                    // Past the opposite side, the handle held is the corner on the other side of it.
+                    (_rect, selectedModifyPoint) = ROIDragConstraint.resized(_rect, corner: selectedModifyPoint, to: pt)
                     action = true
                 } else {
                     _rect.size.height = pt.y - _rect.origin.y
@@ -598,7 +611,7 @@ extension ROI {
 
         _ = valid()
         if action {
-            if _comments?.isEqual(to: "morphing generated") == true { self.comments = ROI.empty as String }
+            editByHand()
             postChange()
         }
         return action
@@ -639,6 +652,19 @@ extension ROI {
 
     // MARK: Moving and transforming
 
+    /// An edit the user makes to the ROI: one that Generate Missing ROIs made
+    /// is no longer marked as generated, or the next generation would delete
+    /// the correction and put the interpolated contour back. The user's edits
+    /// call it, not the transformations themselves: pasting, resampling and
+    /// following the plane of an image also move and rotate a ROI, which
+    /// stays generated. The transformations leave a locked ROI as it is, and
+    /// the pixels of a brush, which only painting and the filters change.
+    final func editByHand(_ transformation: ((ROI) -> Void)? = nil) {
+        let changes = !_locked && (transformation == nil || _type != .tPlain)
+        if changes, _comments?.isEqual(to: "morphing generated") == true { self.comments = ROI.empty as String }
+        transformation?(self)
+    }
+
     @objc(roiMove::)
     public func roiMove(_ offset: NSPoint, _ sendNotification: Bool) {
         if _locked { return }
@@ -677,7 +703,8 @@ extension ROI {
         }
     }
 
-    /// Flips the ROI about its centroid, vertically or horizontally.
+    /// Flips the ROI about its centroid, vertically or horizontally, as the
+    /// user asks for it.
     @objc(flipVertically:)
     public func flipVertically(_ vertically: Bool) {
         if _locked { return }
@@ -697,6 +724,8 @@ extension ROI {
             }
             pt.point = NSPoint(x: CGFloat(newX), y: CGFloat(newY))
         }
+        // The points of a brush are a copy: its mask is not flipped.
+        if _type != .tPlain { editByHand() }
         forgetStatistics()
         postChange()
     }
@@ -844,14 +873,18 @@ extension ROI {
         default:
             break
         }
+        forgetStatistics()
+        editByHand()
         postChange()
         return !deletedAllPoints && valid()
     }
 
     /// Moves the label by `o`. Its first move starts from where it is shown,
     /// so that a label pushed from its anchor by the edge does not jump back.
+    /// A click on the label, which moves it by nothing, only selects the ROI.
     @objc(setTextBoxOffset:)
     public func setTextBoxOffset(_ o: NSPoint) {
+        if o == .zero { return }
         if offsetTextBox_x == 0 && offsetTextBox_y == 0, let view, !ROI.isEmptyRect(drawRect) {
             let displayed = view.convertFromView2GL(NSPoint(x: drawRect.origin.x - 8, y: drawRect.origin.y - 8))
             let anchor = view.convertFromView2GL(originAnchor)

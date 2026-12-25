@@ -80,6 +80,10 @@ public:
     OFCondition createNewDocument(DSRTypes::E_DocumentType);
     OFCondition createNewSeriesInStudy(const OFString&);
     OFCondition createRevisedVersion(OFBool);
+    // Makes the document read another SOP instance of its series, which names
+    // the ones it takes the place of: the first version and the one read.
+    // createRevisedVersion() takes only a document flagged as complete.
+    OFCondition reviseInstance();
     OFCondition completeDocument(const OFString&);
     OFCondition verifyDocument(const OFString&, const OFString&);
     OFCondition setSpecificCharacterSetType(DSRTypes::E_CharacterSet);
@@ -101,21 +105,23 @@ public:
     const char* getSeriesNumber();
     const char* getSpecificCharacterSet();
     const char* getStudyInstanceUID();
-    OFCondition setAccessionNumber(const OFString&);
+    OFCondition setAccessionNumber(const OFString&, OFBool check = OFTrue);
     OFCondition setContentDate(const OFString&);
     OFCondition setContentTime(const OFString&);
     OFCondition setInstanceNumber(const OFString&);
     OFCondition setManufacturer(const OFString&);
-    OFCondition setPatientID(const OFString&);
+    OFCondition setPatientID(const OFString&, OFBool check = OFTrue);
     OFCondition setPatientsBirthDate(const OFString&);
-    OFCondition setPatientsName(const OFString&);
+    // `check` off takes the value as it is: DCMTK's check knows ASCII and Latin-1
+    // alone, and refuses the bytes of names files do have.
+    OFCondition setPatientsName(const OFString&, OFBool check = OFTrue);
     OFCondition setPatientsSex(const OFString&);
-    OFCondition setReferringPhysiciansName(const OFString&);
+    OFCondition setReferringPhysiciansName(const OFString&, OFBool check = OFTrue);
     OFCondition setSeriesDescription(const OFString&);
     OFCondition setSeriesNumber(const OFString&);
-    OFCondition setSpecificCharacterSet(const OFString&);
-    OFCondition setStudyDescription(const OFString&);
-    OFCondition setStudyID(const OFString&);
+    OFCondition setSpecificCharacterSet(const OFString&, OFBool check = OFTrue);
+    OFCondition setStudyDescription(const OFString&, OFBool check = OFTrue);
+    OFCondition setStudyID(const OFString&, OFBool check = OFTrue);
 
 private:
     struct Impl;

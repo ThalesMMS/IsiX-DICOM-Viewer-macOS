@@ -33,6 +33,7 @@ import process_graph_stand_in  # noqa: E402
 import harness_defaults  # noqa: E402  the harness's preferences stay in its own process
 import objc_exception_guards  # noqa: E402
 from dcmtk_build import BUILD, ROOT, dcmtk_flags  # noqa: E402
+from dicom_export_harness import SOURCE_IMAGE  # noqa: E402
 
 revision = sys.argv[1] if len(sys.argv) > 1 else None
 EXPORT = ['Horos/Sources/DICOMExport.swift', 'Horos/Sources/DICOMExport+Dataset.swift']
@@ -77,12 +78,22 @@ PLUGIN = r'''
 STUBS = r'''
 import Foundation
 import IsiXContracts
+import IsiXDatabase
 import IsiXDICOMFile
+''' + SOURCE_IMAGE + r'''
 
 final class DicomFile {
     static func isDICOMFile(_ path: String) -> Bool { false }
     init?(_ path: String) { return nil }
     func element(forKey key: String) -> Any? { nil }
+    static func currentImportSettings() -> ImportSettings { ImportSettings() }
+}
+
+/// The index, standing in: the study it has the sources in; none unless a
+/// driver says it.
+enum IndexedFileStudy {
+    nonisolated(unsafe) static var filed: FiledStudy?
+    static func study(ofFileAt path: String, studyInstanceUID: String?, sopInstanceUID: String?, last: FiledStudy?) -> FiledStudy? { filed }
 }
 
 final class DicomDatabase {
@@ -91,7 +102,7 @@ final class DicomDatabase {
 
 struct NoConversion: DatabaseFileConverting {
     func convertNow(_ paths: [String], mode: FileConversionMode, into destination: String?) -> Bool { true }
-    func convertInChunks(_ paths: [String], mode: FileConversionMode, into destination: String?) throws {}
+    func convertInChunks(_ paths: [String], mode: FileConversionMode, into destination: String?, compression: ConversionCompression) throws {}
     func convertLater(_ paths: [String], mode: FileConversionMode, into destination: String?) {}
     var isConverting: Bool { false }
 }
@@ -196,7 +207,7 @@ with tempfile.TemporaryDirectory(prefix='isix-export-second-write-') as director
     (work / 'main.swift').write_text(harness_defaults.SWIFT + DRIVER)
     (work / 'files').mkdir()
     modules = work / 'modules'
-    module_flags = isix_modules.module_flags('IsiXDICOMFile', modules) + isix_modules.module_flags('IsiXContracts', modules)
+    module_flags = [flag for name in ('IsiXDICOMFile', 'IsiXContracts', 'IsiXDatabase') for flag in isix_modules.module_flags(name, modules)]
     # The exporter reads its choice of writer through the process graph.
     module_flags += process_graph_stand_in.swift_flags(modules)
     includes = ['-I' + str(ROOT / 'Horos/Sources'), '-I' + str(ADAPTERS)]

@@ -38,7 +38,6 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
-import Accelerate
 import IsiXImaging
 
 // The transforms of the 2D viewer's data set are implemented in Swift: a
@@ -52,86 +51,171 @@ import IsiXImaging
 // ViewerController.m keeps: a copy-family method written in Swift would return
 // its result retained) is made here too.
 
-/// The slices of every time point of a viewer, turned or flipped: their
-/// pixels, one volume per time point, then the geometry of each slice.
-struct DataSetTransform {
+/// A transform of the actual matrices, including the brushes attached to
+/// them. Nothing changes until every slice of every time point is accounted for.
+@MainActor private struct DataSetTransform {
+    private let operation: SeriesTransforms.Operation
+    private var buffers: [SeriesTransforms.Buffer] = []
+    private var slices: [DCMPix] = []
+    private var contours: [ObjectIdentifier: Contour] = [:]
+    private var canReverseStacks = true
 
-    /// The slices of each time point, in order.
-    let stacks: [[DCMPix]]
+    static func perform(on viewer: ViewerController, _ operation: SeriesTransforms.Operation) {
+        // A normal load check may reverse the series before validation.
+        ViewerLoadingWait(viewer: viewer, computesInterval: false).waitUntilLoaded()
+        guard !viewer.horos_windowWillClose, !viewer.horos_requestLoadingCancel else { return }
+        guard let transform = DataSetTransform(viewer: viewer, operation: operation), transform.apply() else {
+            NSLog("Cannot transform series with missing or incompatible image buffers")
+            NSSound.beep()
+            return
+        }
+        viewer.setPostprocessed(true)
+        if transform.canReverseStacks { viewer.computeInterval() }
+        else { viewer.computeIntervalFlipNow(NSNumber(value: false)) }
+        viewer.updateImage(viewer)
+        for contour in transform.contours.values { contour.roi.postChange() }
+    }
 
-    /// Every slice upside down, or left to right.
-    func flip(_ step: SeriesReorientation.Step) {
-        for stack in stacks {
-            guard let first = stack.first else { continue }
-            if step == .flipVertically {
-                if !SeriesTransforms.flipSlicesVertically(first.fImage, width: first.pwidth, height: first.pheight, count: stack.count) {
-                    NSLog("***** not enough memory : vertFlipDataSet")
+    init?(viewer: ViewerController, operation: SeriesTransforms.Operation) {
+        self.operation = operation
+        guard viewer.horos_movieCount > 0 else { return nil }
+        for movie in 0..<viewer.horos_movieCount {
+            let stack = viewer.horos_pixArray(movie)
+            guard let first = stack.first, let data = viewer.volumeData(movie) else { return nil }
+            let volume = UnsafeRawBufferPointer(start: data.bytes, count: data.length)
+            let lists = ViewerROISlices(viewer, movie: movie)
+            var next = first.fImage
+            for (index, pix) in stack.enumerated() {
+                let width = pix.pwidth, height = pix.pheight
+                guard let image = pix.fImage,
+                      let buffer = SeriesTransforms.Buffer(pixels: image, width: width, height: height, volume: volume) else { return nil }
+                // The interval calculation may reverse each stack with a
+                // constant stride. Only a packed, uniform stack permits this.
+                if next != image || width != first.pwidth || height != first.pheight { canReverseStacks = false }
+                next = image + width * height
+                buffers.append(buffer)
+                slices.append(pix)
+
+                for roi in lists?.rois(at: index) ?? [] {
+                    let key = ObjectIdentifier(roi)
+                    if let previous = contours[key] {
+                        // Show on All Images shares a single ROI object.
+                        guard previous.mapping == operation.mapping(width: width, height: height),
+                              previous.pix.pixelSpacingX == pix.pixelSpacingX,
+                              previous.pix.pixelSpacingY == pix.pixelSpacingY else { return nil }
+                        if roi._pix === pix { contours[key]?.pix = pix }
+                    } else {
+                        guard let contour = Contour(roi: roi, pix: pix, operation: operation, buffers: &buffers) else { return nil }
+                        contours[key] = contour
+                    }
                 }
-            } else {
-                SeriesTransforms.flipRowsHorizontally(first.fImage, width: first.pwidth, rows: first.pheight * stack.count)
             }
         }
+    }
 
-        for dcm in stacks.joined() {
-            var o = sliceOrientation(of: dcm)
-            o = SeriesReorientation.orientation(o, after: step) ?? o
-            dcm.setOrientationDouble(&o)
+    func apply() -> Bool {
+        guard operation.apply(to: buffers) else { return false }
+        var regions = UltrasoundRegionTurn(operation)
+        for dcm in slices {
+            // Before the width and the height change. Each image gets a list of
+            // its own: the one it has can be that of a copy in another window.
+            if let calibrated = dcm.horos_usRegions {
+                dcm.horos_usRegions = NSMutableArray(array: regions.moved(calibrated.compactMap { $0 as? USRegion },
+                                                                          width: dcm.pwidth, height: dcm.pheight))
+            }
+            if operation.swapsAxes {
+                let sx = dcm.pixelSpacingX, sy = dcm.pixelSpacingY
+                dcm.pixelSpacingX = sy
+                dcm.pixelSpacingY = sx
+                dcm.pixelRatio = sy > 0 ? sx / sy : 1
+                let width = dcm.pwidth
+                dcm.pwidth = dcm.pheight
+                dcm.pheight = width
+            }
+            var vectors = [Double](repeating: 0, count: 9)
+            dcm.orientationDouble(&vectors)
+            vectors = operation.orientation(vectors)
+            let sides = dcm.patientOrientation(movedBy: operation)
+            dcm.setOrientationDouble(&vectors)
+            dcm.patientOrientation = sides
+            dcm.seriesMoves.append(operation)
             dcm.sliceInterval = 0
-
-            let pixel = SeriesReorientation.originPixel(after: step, width: dcm.pwidth, height: dcm.pheight) ?? (0, 0)
+            let offset = operation.originPixel(width: dcm.pwidth, height: dcm.pheight)
             var origin = [Double](repeating: 0, count: 3)
-            dcm.convertDoubleX(pixel.x, pixY: pixel.y, toDICOMCoords: &origin, pixelCenter: false)
+            dcm.convertDoubleX(offset.x, pixY: offset.y, toDICOMCoords: &origin, pixelCenter: false)
             dcm.setOriginDouble(&origin)
             dcm.computeSliceLocation()
+            dcm.turnAnnotations()
+            // The samples the file's values are read from are not turned.
+            dcm.pixelsWereEdited()
+            dcm.overlayLayer = dcm.overlayLayer?.turned(by: operation)
+            dcm.needToCompute8bitRepresentation = true
         }
+        for contour in contours.values { contour.apply(swapsAxes: operation.swapsAxes) }
+        return true
     }
 
-    /// Every slice turned clockwise by the vImage rotation constant
-    /// (kRotate90DegreesClockwise, kRotate180DegreesClockwise or
-    /// kRotate270DegreesClockwise).
-    func rotate(_ constant: Int32) {
-        let rotation = SeriesRotation(vImageConstant: Int(constant))
-        let degrees = rotation?.degrees ?? 0
+    private struct Contour {
+        let roi: ROI
+        var pix: DCMPix
+        let mapping: CGAffineTransform
+        private var brushFrame: CGRect?
 
-        for stack in stacks {
-            guard let first = stack.first else { continue }
-            if !SeriesTransforms.rotateSlices(first.fImage, width: first.pwidth, height: first.pheight,
-                                              count: stack.count, vImageConstant: UInt8(truncatingIfNeeded: constant)) {
-                NSLog("***** not enough memory : rotateDataSet")
-            }
+        init?(roi: ROI, pix: DCMPix, operation: SeriesTransforms.Operation, buffers: inout [SeriesTransforms.Buffer]) {
+            self.roi = roi
+            self.pix = pix
+            mapping = operation.mapping(width: pix.pwidth, height: pix.pheight)
+            guard roi.type == .tPlain else { return }
+            let mask = roi.mask
+            if mask.width == 0 && mask.height == 0 { return }
+            let width = Int(mask.width), height = Int(mask.height)
+            guard let bytes = mask.buffer,
+                  let buffer = SeriesTransforms.Buffer(mask: bytes, width: width, height: height) else { return nil }
+            let frame = CGRect(x: Int(mask.upLeftX), y: Int(mask.upLeftY), width: width, height: height).applying(mapping)
+            guard [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy({ Int32(exactly: $0) != nil }) else { return nil }
+            brushFrame = frame
+            buffers.append(buffer)
         }
 
-        for dcm in stacks.joined() {
-            if rotation?.swapsAxes == true {
-                let spacing = SeriesTransforms.swappedSpacing(x: dcm.pixelSpacingX, y: dcm.pixelSpacingY)
-                dcm.pixelSpacingX = spacing.x
-                dcm.pixelSpacingY = spacing.y
-                dcm.pixelRatio = spacing.ratio
-
-                let size = SeriesTransforms.swappedSize(width: dcm.pwidth, height: dcm.pheight)
-                dcm.pheight = size.height
-                dcm.pwidth = size.width
+        /// Moving the image also moves locked and hidden contours. Preserve
+        /// each ROI's native representation, editing state and point order.
+        func apply(swapsAxes: Bool) {
+            switch roi.type {
+            case .tPlain:
+                if let frame = brushFrame {
+                    var mask = roi.mask
+                    // Some brushes store the last sample, others the far edge.
+                    let dx: Int32 = mask.downRightX == mask.upLeftX &+ mask.width ? 0 : 1
+                    let dy: Int32 = mask.downRightY == mask.upLeftY &+ mask.height ? 0 : 1
+                    mask.upLeftX = Int32(frame.minX)
+                    mask.upLeftY = Int32(frame.minY)
+                    mask.downRightX = Int32(frame.maxX) - (swapsAxes ? dy : dx)
+                    mask.downRightY = Int32(frame.maxY) - (swapsAxes ? dx : dy)
+                    mask.width = Int32(frame.width)
+                    mask.height = Int32(frame.height)
+                    roi.mask = mask
+                    roi.textureBufferHasChanged()
+                }
+            case .tROI:
+                roi.rect = roi.rect.applying(mapping)
+            case .tOval, .t2DPoint, .tText:
+                var rect = roi.rect
+                rect.origin = rect.origin.applying(mapping)
+                if roi.type == .tOval && swapsAxes {
+                    rect.size = CGSize(width: rect.height, height: rect.width)
+                }
+                roi.rect = rect
+            default:
+                for case let point as MyPoint in roi.points ?? [] {
+                    point.point = point.point.applying(mapping)
+                }
             }
-
-            var o = SeriesTransforms.rotated(sliceOrientation(of: dcm), degrees: degrees)
-            dcm.setOrientationDouble(&o)
-            dcm.sliceInterval = 0
-
-            // Origin
-            let pixel = rotation?.originPixel(width: dcm.pwidth, height: dcm.pheight) ?? (0, 0)
-            let origin = [dcm.originX, dcm.originY, dcm.originZ]
-            var d = SeriesTransforms.origin(origin, orientation: sliceOrientation(of: dcm), spacingX: dcm.pixelSpacingX,
-                                            spacingY: dcm.pixelSpacingY, pixel: pixel)
-            dcm.setOriginDouble(&d)
-            dcm.computeSliceLocation()
+            roi.pix = pix
+            roi.pixelSpacingX = pix.pixelSpacingX
+            roi.pixelSpacingY = pix.pixelSpacingY
+            roi.imageOrigin = DCMPix.originCorrected(accordingToOrientation: pix)
+            roi.recompute()
         }
-    }
-
-    /// The nine orientation values of a slice.
-    private func sliceOrientation(of pix: DCMPix) -> [Double] {
-        var o = [Double](repeating: 0, count: 9)
-        pix.orientationDouble(&o)
-        return o
     }
 }
 
@@ -144,23 +228,16 @@ public extension ViewerController {
         return Int32(SliceStack.dominantAxis(vectors[6], vectors[7], vectors[8]) ?? 0)
     }
 
-    /// The slices of every time point.
-    private var dataSet: DataSetTransform {
-        DataSetTransform(stacks: (0..<max(Int(horos_maxMovieIndex), 0)).map { horos_pixArray($0) })
-    }
-
     /// Turns every slice upside down.
     @objc(vertFlipDataSet:)
     @IBAction func vertFlipDataSet(_ sender: Any!) {
-        dataSet.flip(.flipVertically)
-        transformed()
+        DataSetTransform.perform(on: self, .flipVertically)
     }
 
     /// Turns every slice left to right.
     @objc(horzFlipDataSet:)
     @IBAction func horzFlipDataSet(_ sender: Any!) {
-        dataSet.flip(.flipHorizontally)
-        transformed()
+        DataSetTransform.perform(on: self, .flipHorizontally)
     }
 
     /// Turns every slice clockwise by the vImage rotation constant
@@ -168,14 +245,8 @@ public extension ViewerController {
     /// kRotate270DegreesClockwise).
     @objc(rotateDataSet:)
     func rotateDataSet(_ constant: Int32) {
-        dataSet.rotate(constant)
-        transformed()
-    }
-
-    private func transformed() {
-        setPostprocessed(true)
-        computeInterval()
-        updateImage(self)
+        guard let rotation = SeriesRotation(vImageConstant: Int(constant)) else { return }
+        DataSetTransform.perform(on: self, .rotate(rotation))
     }
 
     /// Resamples the time points whose pixels are not square, shrinking the
@@ -210,8 +281,8 @@ public extension ViewerController {
     }
 
     /// A new viewer of a copy of every time point of the series (the files
-    /// are the same), without ROIs; nil when none could be copied. The body
-    /// of -copyViewerWindow.
+    /// are the same), without ROIs, marked as post-processed when this one
+    /// is; nil when none could be copied. The body of -copyViewerWindow.
     @objc(horosDuplicatedViewerWindow)
     func horosDuplicatedViewerWindow() -> ViewerController? {
         var new2DViewer: ViewerController?
@@ -231,10 +302,17 @@ public extension ViewerController {
                 // -newWindow::: hands over the +1 of the viewer's alloc, which the
                 // former code kept: the viewer releases itself when it closes.
                 if let new2DViewer { _ = Unmanaged.passRetained(new2DViewer) }
-                new2DViewer?.roiDeleteAll(self)
+                if let new2DViewer { ViewerROIEdits.startWithoutROIs(new2DViewer, sender: self) }
             }
         }
 
+        // The slices of a post-processed series are not those of the files
+        // they are named after, in the copy either: a revert or a key image
+        // would go to other images. Once every time point is in it, since a
+        // viewer given a series takes it for one of its files.
+        new2DViewer?.setPostprocessed(horos_postprocessed)
+        new2DViewer?.geometryState.planeChangeOriginals.keep(geometryState.planeChangeOriginals.images(of: horos_pixList(at: 0)),
+                                                             of: new2DViewer?.horos_pixList(at: 0))
         return new2DViewer
     }
 }

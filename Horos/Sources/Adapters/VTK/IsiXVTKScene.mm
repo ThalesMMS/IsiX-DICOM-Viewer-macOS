@@ -35,7 +35,6 @@
 #include <vtkRIBExporter.h>
 #include <vtkRenderWindow.h>
 #include <vtkRenderer.h>
-#include <vtkSTLWriter.h>
 #include <vtkTextActor.h>
 #include <vtkTransform.h>
 #include <vtkTransformFilter.h>
@@ -577,9 +576,10 @@ static unsigned long IsiXVTKEventId(IsiXVTKMouseEvent event)
         std::vector<vtkActor *> surfaces;
         for (IsiXVTKActor *item in actors) surfaces.push_back([item actor]);
         vtkSmartPointer<vtkPolyData> result = HorosSurfaceExportGeometry(surfaces.data(), (int)surfaces.size());
-        auto writer = vtkSmartPointer<vtkSTLWriter>::New();
-        writer->SetInputData(result);
-        writer->SetFileName(path.UTF8String);
+        if (result->GetNumberOfPolys() + result->GetNumberOfStrips() == 0) {
+            return IsiXVTKFailure(IsiXVTKErrorCodeUnavailable, @"no surface to write", "writeSTL");
+        }
+        auto writer = HorosSurfaceSTLWriter(result, path.UTF8String);
         IsiXVTKErrorCapture capture({writer.Get()}, "writeSTL");
         writer->Write();
         if (NSError *failure = capture.Error()) return failure;

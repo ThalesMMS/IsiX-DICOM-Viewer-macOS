@@ -374,6 +374,40 @@ defaults.set(listURL.absoluteString, forKey: "syncDICOMNodesURL")
 DICOMNodeService.syncDICOMNodes()
 let synced = (defaults.array(forKey: "SERVERS") as? [[String: Any]] ?? []).compactMap { $0["Description"] as? String }
 expect(synced == ["Main"], "a synced list keeps only DIMSE nodes: \(synced)")
+// The address changes while the list of the former one is still on its way, from
+// a server that is this protocol: the new list is the one that stays.
+final class SlowServer: URLProtocol {
+    static let asked = DispatchSemaphore(value: 0), answers = DispatchSemaphore(value: 0)
+    static let list = try! PropertyListSerialization.data(fromPropertyList: [
+        ["AETitle": "PACS", "Address": "10.0.0.4", "Port": "11112", "Description": "First", "retrieveMode": 0, "Activated": true] as [String: Any],
+    ], format: .xml, options: 0)
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "slow.example" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.asked.signal()
+        Self.answers.wait()
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                            cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Self.list)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+URLProtocol.registerClass(SlowServer.self)
+var second = dimse
+second["Description"] = "Second"
+([second] as NSArray).write(to: listURL, atomically: true)
+defaults.set(true, forKey: "syncDICOMNodes")
+defaults.set("https://slow.example/nodes.plist", forKey: "syncDICOMNodesURL")
+_ = DICOMNodeService.serversList(sendOnly: false, queryRetrieveOnly: false)
+expect(SlowServer.asked.wait(timeout: .now() + 20) == .success, "a listing does not sync from the server")
+defaults.set(listURL.absoluteString, forKey: "syncDICOMNodesURL")
+_ = DICOMNodeService.serversList(sendOnly: false, queryRetrieveOnly: false)
+Thread.sleep(forTimeInterval: 0.3)
+SlowServer.answers.signal()
+Thread.sleep(forTimeInterval: 1)
+let last = (defaults.array(forKey: "SERVERS") as? [[String: Any]] ?? []).compactMap { $0["Description"] as? String }
+expect(last == ["Second"], "the list of the address given last is not the one that stays: \(last)")
 cleanUp()
 print("PASS: node service")
 '''
@@ -418,7 +452,8 @@ with tempfile.TemporaryDirectory(prefix='horos-dicomweb-nodes-') as folder:
               'DICOMNodeService.swift': 'Horos/Sources/DICOMNodeService.swift',
               # The node service's Bonjour discovery, which it starts.
               'DICOMBonjourDiscovery.swift': 'Horos/Sources/DICOMBonjourDiscovery.swift',
-              'BonjourDiscovery.swift': 'Horos/Sources/BonjourDiscovery.swift'}
+              'BonjourDiscovery.swift': 'Horos/Sources/BonjourDiscovery.swift',
+              'MainActorCallbacks.swift': 'Horos/Sources/MainActorCallbacks.swift'}
     for name, path in wanted.items():
         content = text(path)
         check(content is not None, f'{path} exists')
@@ -438,7 +473,7 @@ with tempfile.TemporaryDirectory(prefix='horos-dicomweb-nodes-') as folder:
             for marker in (b'secret-marker', b'Authorization', b'Basic ', b'Bearer ', b'password'):
                 check(marker not in written, f'no {marker!r} in the preferences')
         run_swift(temporary, 'service', [sources / 'DICOMNodeService.swift', sources / 'DICOMBonjourDiscovery.swift',
-                                         sources / 'BonjourDiscovery.swift', *isix_modules.log_text_sources(), graph], SERVICE_DRIVER,
+                                         sources / 'BonjourDiscovery.swift', sources / 'MainActorCallbacks.swift', *isix_modules.log_text_sources(), graph], SERVICE_DRIVER,
                   [str(temporary / 'synced-nodes.plist')])
 
 # Source level.
@@ -563,6 +598,9 @@ check('case Column.trustedCertificate: node.trustedCertificateSHA256 = try DICOM
       'the table edits the trusted certificate through its normalization, with its help')
 check(editor is not None and 'trustedCertificateSHA256: node.trustedCertificateSHA256' in (text('Horos/Sources/DICOMwebIntegration.swift') or ''),
       'the node\'s trusted certificate reaches its client configuration')
+check('ClientCertificateMenu.choices(identities, inUse:' in editor and 'certificate.menu?.addItem(' in editor
+      and 'certificateChoices[chosen].name' in editor,
+      'the certificates of one name are all in the menu, and a node keeps the name without what tells them apart')
 check('DICOMwebAuthentication.apply' in editor and 'credentialStore.remove(identifier: node.credentialIdentifier)' in editor,
       'removing a node removes its credential')
 check('try DICOMwebOIDC.signOut(nodeIdentifier: node.identifier)' in editor,

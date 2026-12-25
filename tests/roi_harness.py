@@ -99,6 +99,34 @@ static void *ProbePixArray( id object, const char *name)
 '''
 
 
+# Changed on purpose after the reference revisions of the characterization tests:
+# the area of a polygon was summed in float from the corner of the image, which
+# lost some per cent of a small outline far from it. It is now summed in double
+# from the first vertex. A probe tells a reference ROI to do that sum, written
+# here apart from the module's, before it measures: what the areas are used for
+# is still compared to the bit, and the module's sum with this one.
+EXACT_AREA = r'''
+#import <objc/runtime.h>
+static void expectExactAreaOnReference( void)
+{
+    // A ROI of this checkout has this selector: its area is what is under test.
+    if( [ROI instancesRespondToSelector: NSSelectorFromString( @"measurementScaleCode")]) return;
+    Method method = class_getInstanceMethod( [ROI class], NSSelectorFromString( @"Area:"));
+    if( !method) return;
+    method_setImplementation( method, imp_implementationWithBlock( ^float( ROI *roi, NSArray *points) {
+        #pragma clang fp contract(off)
+        double twice = 0;
+        NSUInteger count = points.count;
+        for( NSUInteger i = 0; i < count; i++)
+        {
+            NSPoint o = [points[ 0] point], a = [points[ i] point], b = [points[ (i + 1) % count] point];
+            twice += (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+        }
+        return (float) (fabs( twice) / 2);
+    }));
+}
+'''
+
 # The Objective-C a probe of the ROI starts with: a view that answers what a
 # ROI asks DCMView, its window and image (an ultrasound one too), the frame the
 # view would show, and setUp(), which puts the preferences in the argument
@@ -227,6 +255,7 @@ PIX_IVARS
 @implementation ProbeView
 - (NSRect) drawingFrameRect { return NSMakeRect( 0, 0, kFrame, kFrame); }
 - (DCMView*) blendingView { return nil; }
+- (DCMView*) fusedViewShown { return [self blendingView]; } // the fused series is drawn over the image
 - (float) scaleValue { return gScale; }
 // As DCMView converts with no rotation: image pixels to the view's backing
 // pixels from its centre, y down, and back.
@@ -530,16 +559,17 @@ def graph_stand_in():
     return _graph_stand_in['object']
 
 
-def is_boundary(stem):
+def is_boundary(stem, boundary=BOUNDARY):
     """An object of a class the probes stand in for: Name.o, its Name+Part.o extensions, NameSettings.o."""
-    return any(stem in (name, name + 'Settings') or stem.startswith(name + '+') for name in BOUNDARY)
+    return any(stem in (name, name + 'Settings') or stem.startswith(name + '+') for name in boundary)
 
 
-def swift_closure(folder, names):
+def swift_closure(folder, names, *, standing_in=()):
     """`names` and every Swift object of the app they need, by the symbols they
-    define, without crossing into the BOUNDARY classes' objects."""
+    define, excluding both the shared boundary and the probe's own replacements."""
+    boundary = set(BOUNDARY).union(standing_in)
     swift = {p.stem for p in folder.glob('*.swiftdeps')} | set(names)
-    swift = {stem for stem in swift if stem in names or not (is_boundary(stem) or stem == GRAPH_STAND_IN)}
+    swift = {stem for stem in swift if stem in names or not (is_boundary(stem, boundary) or stem == GRAPH_STAND_IN)}
     # A file of another name can extend a BOUNDARY class as well as define what
     # the probes need: its object carries a category on a class the harness
     # zeroes, which ends the load. Such an object stays out like the class's own.
@@ -550,21 +580,19 @@ def swift_closure(folder, names):
     # image when it loads. Only a subclass names the superclass's metaclass
     # with it: an extension names the metadata alone, a user of the class asks
     # for it through the accessor.
-    names_boundary = '|'.join(map(re.escape, BOUNDARY))
-    extends_boundary = re.compile(r' __CATEGORY_(?:%s)_\$_' % names_boundary)
-    subclasses_boundary = re.compile(r' U _\$s5Horos\d+(%s)CN$' % names_boundary, re.M)
+    def class_dependencies(obj):
+        listing = subprocess.run(['nm', '-a', str(obj)], capture_output=True, text=True, check=True).stdout
+        categories = set(re.findall(r' __CATEGORY_(\w+)_\$_', listing))
+        metadata = set(re.findall(r' U _\$s5Horos\d+(\w+)CN$', listing, re.M))
+        metaclasses = set(re.findall(r' U _OBJC_METACLASS_\$_(\w+)$', listing, re.M))
+        return sorted(categories | (metadata & metaclasses))
 
-    def leaves_boundary(obj):
-        listing = subprocess.run(['nm', '-a', str(obj)], capture_output=True, text=True).stdout
-        return bool(extends_boundary.search(listing) or any(
-            ' U _OBJC_METACLASS_$_%s\n' % name in listing for name in subclasses_boundary.findall(listing)))
-    # What is read from an object of the build is the same for every test of
-    # that build and is kept with the object, for as long as the build leaves
-    # it as it is (harness_cache): the answer above under this file's
-    # contents, which a change to the classes or to the question makes anew.
-    leaving = 'leaves the boundary ' + harness_cache.source_digest(__file__)
+    # Cache the classes the object extends or subclasses. Two probes of the
+    # same build can disagree about which of those classes they replace.
+    dependencies = 'class dependencies ' + harness_cache.source_digest(__file__)
     candidates = [obj for obj in folder.glob('*.o') if obj.stem in swift]
-    left = {obj for obj in candidates if obj.stem not in names and harness_cache.fact(obj, leaving, lambda obj=obj: leaves_boundary(obj))}
+    left = {obj for obj in candidates if obj.stem not in names and not boundary.isdisjoint(
+        harness_cache.fact(obj, dependencies, lambda obj=obj: class_dependencies(obj)))}
 
     # A class that stays out takes its own subclasses with it, at any depth
     # (the endoscopy's view is an orthogonal MPR view, which is a DCMView): the
@@ -685,9 +713,16 @@ def stubs(objects, defined, former=()):
         '{ return (ProbeImportedMetadataResponse%s){ swift_getObjCClassMetadata((const void *)objc_getClass("%s")), 0 }; }\n'
         % (n, n, n, s, n, n, n, n) for n, s in sorted(imported.items()))
     methods = {'ITKSegmentation3D': '+ (NSMutableArray*)extractContour:(unsigned char*)b width:(long)w height:(long)h { return [NSMutableArray array]; }'}
+    # ROI creation puts both change and modified in one dictionary. Empty
+    # link placeholders for those strings would give it two identical keys.
     return ('#import <Cocoa/Cocoa.h>\n#import <objc/runtime.h>\n'
             'NSString * const OsirixROIChangeNotification = @"OsirixROIChangeNotification";\n'
             'NSString * const OsirixRemoveROINotification = @"OsirixRemoveROINotification";\n'
+            'NSString * const OsirixROIChangeUserInfoChangeKey = @"change";\n'
+            'NSString * const OsirixROIChangeUserInfoHiddenValue = @"hidden";\n'
+            'NSString * const OsirixROIChangeUserInfoModifiedAddedValue = @"added";\n'
+            'NSString * const OsirixROIChangeUserInfoModifiedKey = @"modified";\n'
+            'NSString * const OsirixROIChangeUserInfoROIModeValue = @"ROIMode";\n'
             '// Zero in every return register, integer and floating point alike.\n'
             '__attribute__((naked)) static void StubZero(void) {\n'
             '    __asm__("mov x0, #0\\n mov x1, #0\\n movi d0, #0\\n movi d1, #0\\n movi d2, #0\\n movi d3, #0\\n ret");\n}\n'

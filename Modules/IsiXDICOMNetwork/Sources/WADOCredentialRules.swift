@@ -9,6 +9,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import IsiXPreferences
 
 /// The rules of the username and password of a node's WADO-URI retrieve. The
 /// password lives in the Keychain, which the application reads and writes;
@@ -50,6 +51,19 @@ public enum WADOCredentialRules {
     public static func redirectAuthorization(to target: URL?, from original: URL?, carrying authorization: String?) -> String? {
         guard let target, sameOrigin(target, original) else { return nil }
         return authorization
+    }
+
+    /// The Keychain items of the nodes `before` that none of the nodes `after`
+    /// names: the ones a change of the list left without a node.
+    public static func unusedIdentifiers(before: [PropertyListValue], after: [PropertyListValue]) -> Set<String> {
+        func identifiers(_ nodes: [PropertyListValue]) -> Set<String> {
+            Set(nodes.compactMap { node in
+                guard case .dictionary(let entry) = node, let identifier = entry[identifierKey]?.stringValue,
+                      UUID(uuidString: identifier) != nil else { return nil }
+                return identifier
+            })
+        }
+        return identifiers(before).subtracting(identifiers(after))
     }
 
     /// What becomes of a node entry's password still in plain text.

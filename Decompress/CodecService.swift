@@ -143,6 +143,7 @@ final class CodecService: NSObject, DecompressServiceInterface {
             choosing: { facts, originalSyntax, quality in
                 guard let plan = DecompressConversion.targetSyntax(
                     compress: compress, settings: settings, modality: facts.modality,
+                    photometricInterpretation: facts.photometricInterpretation,
                     rows: facts.rows?.intValue, columns: facts.columns?.intValue,
                     originalSyntax: originalSyntax, pixelDataCompressed: facts.pixelDataCompressed) else { return nil }
                 quality.pointee = plan.quality

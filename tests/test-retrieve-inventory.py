@@ -6,6 +6,12 @@ received files are indexed by the importer's timer after the transfer returns,
 and judged at once a retrieve that brought every instance was recorded as
 incomplete. Modelled here with an index that catches up in steps; the move waits
 before its final refresh, and warns about received instances the index never took.
+
+The main thread paints a row while the retrieve of that row holds the node's
+lock for a search on the network: asking for a refresh does not wait for it.
+
+A study corrected to another patient on the node keeps its UIDs: the copy here
+under the former patient is not what the retrieve of the corrected one received.
 """
 import subprocess,sys,tempfile
 from pathlib import Path
@@ -22,10 +28,23 @@ assert 'waitForReceivedImports(refreshing:' in final, 'the move judges its inven
 assert final.index('waitForReceivedImports(refreshing:') < final.index('inventory.finish()'), 'the wait comes after the inventory is finished'
 assert 'if !Thread.isMainThread {' in final, 'the wait may block the main thread'
 assert '|| !receivedIndexed' in final, 'received instances the index never took do not raise the warning'
-assert 'importInProgress: { DatabaseIngest.process.isImporting }' in final
+assert 'importInProgress: { DatabaseIngest.process.isImporting(in: database) }' in final
+inventory=(root/'Horos/Sources/DCMTKQueryNode+RetrieveInventory.swift').read_text()
+assert 'guard let folder = retrieveDatabaseFolder.current else { return DicomDatabase.activeLocal() }' in inventory
+assert '        defer {\n            retrieveDatabaseFolder.modify { $0 = nil }\n' in node, 'a row goes on answering for the database of a retrieve that ended'
+assert 'inventory.refreshImported(from: localSeriesOfPatient)' in inventory, 'the inventory counts what is here under another patient'
+assert 'localSeriesOfPatient.sopInstanceUIDs(ofStudyInstanceUID:' in inventory, 'a retrieve leaves out what is here under another patient'
 driver=r'''
 import Foundation
 import CoreData
+import IsiXContracts
+struct Local: LocalSeriesReading {
+ let copies: [(patient: StudyPatientIdentity, uids: [String])]
+ func series(ofStudyInstanceUID uid: String) throws -> [LocalSeriesSnapshot] {
+  copies.map { LocalSeriesSnapshot(studyInstanceUID: uid, seriesInstanceUID: "1.3", sopInstanceUIDs: Set($0.uids), patient: $0.patient) }
+ }
+ func fileCount(ofStudy study: LocalRecordIdentifier, seriesInstanceUID: String?) throws -> Int { 0 }
+}
 let directory=CommandLine.arguments[1]
 let rows=(1...10).map { ["uid":"1.2.\($0)","series":"1.3"] }
 let m=RetrieveInventory.begin(study:"1.1",series:"",endpoint:"PACS@localhost:104",database:directory,instances:rows,confirmed:true)
@@ -140,7 +159,28 @@ assert(!rejected.waitForReceivedImports(refreshing:{},importInProgress:{ true },
                                       cancelled:{ Date().timeIntervalSince(started)>=0.3 }))
 assert(Date().timeIntervalSince(started)<0.8)
 rejected.finish()
-print("ok: exact UID reconciliation, duplicate/rejection history, pending import, unknown inventory, concurrent store events and the wait for received instances to be indexed")
+// The whole study is here as JOAO/ID1, received before the node corrected it to JOANA/ID2.
+let all=rows.map { $0["uid"]! }
+let joao=StudyPatientIdentity(patientID:"ID1",name:"JOAO SILVA",databaseKey:"JOAO SILVA-ID1-19700102")
+let joana=StudyPatientIdentity(patientID:"ID2",name:"JOANA SILVA",databaseKey:"JOANA SILVA-ID2-19700102")
+let former=Local(copies:[(joao,all)])
+let corrected=RetrieveInventory.begin(study:"11.1",series:"",endpoint:"PACS",database:directory,instances:rows,confirmed:true)
+try corrected.refreshImported(from:former)
+assert(corrected.isComplete) // on the UIDs alone, nothing was asked for
+try corrected.refreshImported(from:PatientSeriesReader(reader:former,patient:joana))
+assert(!corrected.isComplete && corrected.missingUIDs.count==10 && corrected.fallback == .whole)
+// The same patient written another way has nothing to retrieve.
+let written=StudyPatientIdentity(patientID:" id1",name:"Silva^João",databaseKey:"SILVA JOAO-ID1-")
+try corrected.refreshImported(from:PatientSeriesReader(reader:former,patient:written))
+assert(corrected.isComplete)
+// What arrives makes a study of the corrected patient beside the other one.
+for uid in all { corrected.record(uid:uid,status:0) }
+try corrected.refreshImported(from:PatientSeriesReader(reader:former,patient:joana))
+assert(corrected.receivedAwaitingImportCount==10)
+try corrected.refreshImported(from:PatientSeriesReader(reader:Local(copies:[(joao,all),(joana,all)]),patient:joana))
+assert(corrected.isComplete && corrected.receivedAwaitingImportCount==0)
+corrected.finish()
+print("ok: exact UID reconciliation, duplicate/rejection history, pending import, unknown inventory, a study corrected to another patient, concurrent store events and the wait for received instances to be indexed")
 '''
 ACTIVITY=r'''
 import Foundation
@@ -217,6 +257,44 @@ worker.finish.signal()
 check(queue.waitUntilIdle("db") || !db.isInProgress, "the queue did not end")
 check(!db.isInProgress, "a finished conversion stayed busy")
 '''
+# The query node's own refresh, over stand-ins for its reads.
+REFRESH=r'''
+import Foundation
+class QueryNode: NSObject, @unchecked Sendable {
+ static let refreshQueue = DispatchQueue(label: "refresh")
+ static let retrieveInventoryDidRefreshNotification = "refreshed"
+ let retrieveInventory: NSObject? = NSObject()
+ let refreshed = DispatchSemaphore(value: 0)
+ // Read once the refresh queue has nothing left.
+ var refreshes = 0
+ func refreshRetrieveInventory() -> Bool { refreshes += 1; refreshed.signal(); return false }
+ func tellCountHere() {}
+ func synchronized<T>(_ body: () throws -> T) rethrows -> T { objc_sync_enter(self); defer { objc_sync_exit(self) }; return try body() }
+__STATE__
+__REFRESH__
+}
+func check(_ ok: Bool, _ what: String) { if !ok { print("FAIL: \(what)"); exit(1) } }
+let node = QueryNode()
+let held = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+// The C-FIND of the series being retrieved. It ends by itself, so that a wait for it is seen as one.
+Thread.detachNewThread { node.synchronized { held.signal(); _ = release.wait(timeout: .now() + 2) } }
+held.wait()
+QueryNode.refreshQueue.suspend()
+let began = ProcessInfo.processInfo.systemUptime
+for _ in 0..<5 { node.refreshRetrieveInventoryWithoutWaiting() }
+let took = ProcessInfo.processInfo.systemUptime - began
+check(took < 0.05, "painting a row waited \(took) s for the node's search")
+check(node.refreshes == 0, "the main thread read what is here")
+QueryNode.refreshQueue.resume()
+check(node.refreshed.wait(timeout: .now() + 1) == .success, "the refresh did not follow while the node searched")
+QueryNode.refreshQueue.sync {}
+check(node.refreshes == 1, "five repaints made \(node.refreshes) refreshes")
+release.signal()
+// The next repaint asks for another.
+node.refreshRetrieveInventoryWithoutWaiting()
+QueryNode.refreshQueue.sync {}
+check(node.refreshes == 2, "a repaint after the refresh asked for none")
+'''
 with tempfile.TemporaryDirectory(prefix='horos-inventory-') as d:
  p=Path(d);(p/'main.swift').write_text(driver)
  subprocess.run(['xcrun','swiftc',*retrieve_inventory_harness.swiftc_arguments(p/'harness'),str(p/'main.swift'),'-o',str(p/'test')],check=True)
@@ -234,3 +312,9 @@ with tempfile.TemporaryDirectory(prefix='horos-inventory-') as d:
  modules=isix_modules.module_flags('IsiXDatabase',p/'modules')
  subprocess.run(['xcrun','swiftc','-swift-version','5',*modules,str(p/'activity.swift'),'-o',str(p/'activity')],check=True)
  subprocess.run([str(p/'activity')],check=True,timeout=10)
+ refresh=member('Horos/Sources/DCMTKQueryNode+RetrieveInventory.swift','@objc func refreshRetrieveInventoryWithoutWaiting() {')
+ state='\n'.join(line for line in (root/'Horos/Sources/DCMTKQueryNode.swift').read_text().splitlines()
+                 if ' retrieveInventoryRefresh' in line and not line.strip().startswith('//'))
+ (p/'refresh.swift').write_text(REFRESH.replace('__STATE__',state).replace('__REFRESH__',refresh))
+ subprocess.run(['xcrun','swiftc','-swift-version','5','-suppress-warnings',str(p/'refresh.swift'),'-o',str(p/'refresh')],check=True)
+ subprocess.run([str(p/'refresh')],check=True,timeout=20)

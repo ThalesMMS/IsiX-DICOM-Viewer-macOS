@@ -73,15 +73,39 @@ private struct VRSliceKeptState {
     }
 }
 
+/// What the values of an undo copy are: `value = word - offset` in its 16
+/// bits, floats for the times whose values those do not hold exactly
+/// (decimals, a range they do not reach), and the unit the slices had. The
+/// view's own offset follows the range of the volume and can be another when
+/// the copy goes back.
+struct VRUndoScale {
+    let offset: Float
+    var floatTimes = Set<Int>()
+    private let suvConverted: Bool?, unit: String?
+
+    init(offset: Float, slice: DCMPix?) {
+        self.offset = offset
+        (suvConverted, unit) = (slice?.suvConverted, slice?.calculatedUnit)
+    }
+
+    /// Whether the values of `slice` are still in the unit of the copy: not
+    /// after a conversion to SUV or a normalization.
+    func describesValues(of slice: DCMPix) -> Bool {
+        suvConverted == slice.suvConverted && unit == slice.calculatedUnit
+    }
+}
+
 /// What the VR window does to the volume: the mouse tools, the scissors and
 /// the bone removal (cuts of the 2D series' volume, which the undo buffer
-/// keeps a 16-bit copy of), and the convolution filters, whose first one
+/// keeps an exact copy of), and the convolution filters, whose first one
 /// keeps a copy of the volume to put back when the window closes.
 extension VRController {
 
     // MARK: - Tools
 
     public override func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if TextEditingMenuKeys.takeKey(of: item) { return false }
+        if item.action == #selector(undo(_:)) { return horosHasUndo }
         if item.action == #selector(setDefaultTool(_:)) {
             item.state = item.tag == Int(vrView?.currentTool().rawValue ?? -1) ? .on : .off
         }
@@ -138,6 +162,14 @@ extension VRController {
     @IBAction @objc(endEditGrowingRegion:)
     public final func endEditGrowingRegion(_ sender: Any!) {
         let tag = (sender as AnyObject?)?.tag ?? 0
+        // The values still being typed are the ones to grow with. Cancel drops
+        // them before it puts the CT's values back: an edit left in progress
+        // would write over those later.
+        if tag == 0 {
+            growingRegionWindow?.discardFieldEditing()
+        } else if growingRegionWindow?.endFieldEditing() == false {
+            return
+        }
         growingRegionWindow?.orderOutAndEndSheet(returnCode: NSApplication.ModalResponse(rawValue: tag))
         if tag == 0 {
             processGraph.preferences.set(CTBoneRemoval.center, for: VolumeRenderingPreferences.vrGrowingRegionValue)
@@ -204,7 +236,8 @@ extension VRController {
                                                         addition: addition, spline: false, clipMin: minClip, clipMax: maxClip)
     }
 
-    /// A 16-bit copy of every time's volume, for -undo:. A cut that follows a
+    /// A copy of every time's volume: ARGB, 16-bit when that holds its values
+    /// exactly, or float. A cut that follows a
     /// filter is noted: closing the window then asks before it undoes the
     /// filters. A cut with no copy before a filter is one that copy cannot take back.
     @objc(prepareUndo)
@@ -215,55 +248,125 @@ extension VRController {
             horosFilterRestore?.noteCut()
             if horosFilterRestore == nil { horosChangedWithoutFilterCopy = true }
         }
-
-        for i in 0..<Int(maxMovieIndex) {
-            guard let list = pixLists[i], let firstObject = list.object(at: 0) as? DCMPix else { continue }
-            let data = volumeData[i].map { UnsafeMutableRawPointer(mutating: $0.bytes) }
-            let memSize = VRScissorBounds.undoByteCount(width: Int(firstObject.pwidth), height: Int(firstObject.pheight),
-                                                        sliceCount: list.count)
-            if memSize <= 0 {
-                NSLog("Undo failed... not enough memory")
-                continue
-            }
-            if undodata[i] == nil {
-                undodata[i] = malloc(memSize)?.assumingMemoryBound(to: Float.self)
-            }
-            if let undo = undodata[i] {
-                var srcf = vImage_Buffer(data: data, height: vImagePixelCount(Int(firstObject.pheight) * list.count),
-                                         width: vImagePixelCount(firstObject.pwidth),
-                                         rowBytes: Int(firstObject.pwidth) * MemoryLayout<Float>.size)
-                var dst16 = vImage_Buffer(data: UnsafeMutableRawPointer(undo), height: vImagePixelCount(Int(firstObject.pheight) * list.count),
-                                          width: vImagePixelCount(firstObject.pwidth),
-                                          rowBytes: Int(firstObject.pwidth) * MemoryLayout<Int16>.size)
-                BrowserController.multiThreadedImageConvert("FTo16U", &srcf, &dst16, -(vrView?.offset() ?? 0),
-                                                            1.0 / (vrView?.valueFactor() ?? 1))
-            } else {
-                NSLog("Undo failed... not enough memory")
-            }
-        }
+        copyUndoVolumes(slices: nil)
     }
+
+    final func prepareAxialScissorUndo(slices: Range<Int>) {
+        noteScissorEdit()
+        copyUndoVolumes(slices: slices)
+    }
+
+    private func noteScissorEdit() {
+        horosChangedWithoutFilterCopyBeforeUndoCopy = horosChangedWithoutFilterCopy
+        horosCutAfterFilterBeforeUndoCopy = horosFilterRestore?.cutAfterFilter ?? false
+        horosFilterRestore?.noteCut()
+        if horosFilterRestore == nil { horosChangedWithoutFilterCopy = true }
+    }
+
+    private func copyUndoVolumes(slices: Range<Int>?) {
+        scissorLoadUndo = nil
+        scissorUndoSlices = slices
+        horosFiltersBeforeUndoCopy = (appliedConvolutionFilters as? [Any]) ?? []
+        var scale = VRUndoScale(offset: vrView?.offset() ?? 0, slice: pixLists[0]?.firstObject as? DCMPix)
+        for i in 0..<Int(maxMovieIndex) {
+            guard let list = pixLists[i], let firstObject = list.firstObject as? DCMPix,
+                  let volume = volumeData[i] else {
+                horosForgetUndo()
+                return
+            }
+            let scalarSize = VRScissorBounds.undoByteCount(width: Int(firstObject.pwidth), height: Int(firstObject.pheight),
+                                                           sliceCount: list.count)
+            let range = slices ?? 0..<list.count
+            guard scalarSize > 0, scalarSize <= volume.length / 2, !range.isEmpty,
+                  range.lowerBound >= 0, range.upperBound <= list.count else {
+                horosForgetUndo()
+                return
+            }
+            let sliceSize = scalarSize / list.count
+            let data = UnsafeMutableRawPointer(mutating: volume.bytes) + range.lowerBound * sliceSize * 2
+            let wordsSize = range.count * sliceSize
+            func buffer(_ size: Int) -> UnsafeMutableRawPointer? {
+                guard let buffer = realloc(undodata[i], size) else {
+                    NSLog("Undo failed... not enough memory")
+                    horosForgetUndo()
+                    return nil
+                }
+                undodata[i] = buffer.assumingMemoryBound(to: Float.self)
+                return buffer
+            }
+            if !firstObject.isRGB {
+                guard let words = buffer(wordsSize) else { return }
+                if ParallelImageConversion.writeExactWords(data.assumingMemoryBound(to: Float.self), to: words.assumingMemoryBound(to: UInt16.self),
+                                                           count: wordsSize / 2, offset: scale.offset) { continue }
+                scale.floatTimes.insert(i)
+            }
+            guard let copy = buffer(wordsSize * 2) else { return }
+            memcpy(copy, data, wordsSize * 2)
+        }
+        undoScale = scale
+    }
+
+    final func prepareScissorLoadUndo(phase: Int, volume: NSData, count: Int) -> Bool {
+        guard count > 0, volume.length >= count, let snapshot = malloc(count) else { return false }
+        memcpy(snapshot, volume.bytes, count)
+        horosForgetUndo()
+        scissorLoadUndo = (phase, NSData(bytesNoCopy: snapshot, length: count, freeWhenDone: true))
+        undoScale = VRUndoScale(offset: 0, slice: pixLists[0]?.firstObject as? DCMPix)
+        horosFiltersBeforeUndoCopy = (appliedConvolutionFilters as? [Any]) ?? []
+        noteScissorEdit()
+        return true
+    }
+
+    /// Whether there is a cut, a filter or a loaded state to undo.
+    final var horosHasUndo: Bool { scissorLoadUndo != nil || undodata.contains { $0 != nil } }
 
     /// The volume as the undo copy has it: before the last cut or filter. What
     /// the window noted of changes no copy takes back is as it was then too.
+    /// Without a copy nothing changes, and nothing is told: the other windows
+    /// on the volume would take it for a change, and forget their own copies.
     @IBAction
     public override final func undo(_ sender: Any!) {
         NSLog("undo")
+        if let (phase, pixels) = scissorLoadUndo {
+            guard let volume = volumeData[phase], volume.length >= pixels.length else { return }
+            memcpy(UnsafeMutableRawPointer(mutating: volume.bytes), pixels.bytes, pixels.length)
+            scissorLoadUndo = nil
+            horosChangedWithoutFilterCopy = horosChangedWithoutFilterCopyBeforeUndoCopy
+            horosFilterRestore?.restoreCutNote(horosCutAfterFilterBeforeUndoCopy)
+            appliedConvolutionFilters?.setArray(horosFiltersBeforeUndoCopy)
+            horosAnnounceVolume(phase)
+            return
+        }
+        guard undodata.contains(where: { $0 != nil }) else { return }
+        // The copy goes back on the scale it was made on: the view's can be another since.
+        let scale = undoScale ?? VRUndoScale(offset: vrView?.offset() ?? 0, slice: nil)
         for i in 0..<Int(maxMovieIndex) {
             if let undo = undodata[i], let list = pixLists[i], let firstObject = list.object(at: 0) as? DCMPix {
                 horosChangedWithoutFilterCopy = horosChangedWithoutFilterCopyBeforeUndoCopy
-                let data = volumeData[i].map { UnsafeMutableRawPointer(mutating: $0.bytes) }
-                var src16 = vImage_Buffer(data: UnsafeMutableRawPointer(undo), height: vImagePixelCount(Int(firstObject.pheight) * list.count),
+                guard let volume = volumeData[i] else { continue }
+                let range = scissorUndoSlices ?? 0..<list.count
+                let size = VRScissorBounds.undoByteCount(width: Int(firstObject.pwidth), height: Int(firstObject.pheight),
+                                                         sliceCount: list.count)
+                guard size > 0, size <= volume.length / 2, range.upperBound <= list.count else { continue }
+                let stride = size / list.count * 2
+                let data = UnsafeMutableRawPointer(mutating: volume.bytes) + range.lowerBound * stride
+                if firstObject.isRGB || scale.floatTimes.contains(i) {
+                    memcpy(data, undo, range.count * stride)
+                    continue
+                }
+                var src16 = vImage_Buffer(data: UnsafeMutableRawPointer(undo), height: vImagePixelCount(Int(firstObject.pheight) * range.count),
                                           width: vImagePixelCount(firstObject.pwidth),
                                           rowBytes: Int(firstObject.pwidth) * MemoryLayout<Int16>.size)
-                var dstf = vImage_Buffer(data: data, height: vImagePixelCount(Int(firstObject.pheight) * list.count),
+                var dstf = vImage_Buffer(data: data, height: vImagePixelCount(Int(firstObject.pheight) * range.count),
                                          width: vImagePixelCount(firstObject.pwidth),
                                          rowBytes: Int(firstObject.pwidth) * MemoryLayout<Float>.size)
-                BrowserController.multiThreadedImageConvert("16UToF", &src16, &dstf, -(vrView?.offset() ?? 0),
-                                                            1.0 / (vrView?.valueFactor() ?? 1))
+                BrowserController.multiThreadedImageConvert("16UToF", &src16, &dstf, -scale.offset, 1)
             }
         }
-        // The cut the copy took back is no longer one the window asks about when it closes.
-        if undodata.contains(where: { $0 != nil }) { horosFilterRestore?.restoreCutNote(horosCutAfterFilterBeforeUndoCopy) }
+        // The cut the copy took back is no longer one the window asks about when it closes, nor the filter one
+        // that a saved preset has or that keeps the filters of the next preset out.
+        horosFilterRestore?.restoreCutNote(horosCutAfterFilterBeforeUndoCopy)
+        appliedConvolutionFilters?.setArray(horosFiltersBeforeUndoCopy)
         horosAnnounceVolumes()
     }
 
@@ -275,7 +378,48 @@ extension VRController {
     final func horosAnnounceVolumes(readFromFiles tiltGone: Bool? = nil) {
         let info = tiltGone.map { [VRController.horosReadFromFilesKey: $0] }
         for i in 0..<Int(maxMovieIndex) {
-            NotificationCenter.default.post(name: .OsirixUpdateVolumeData, object: pixLists[i], userInfo: info)
+            horosAnnounceVolume(i, info)
+        }
+    }
+
+    /// One time of the volume changed.
+    private func horosAnnounceVolume(_ phase: Int, _ info: [String: Bool]? = nil) {
+        horosChangingOwnVolume {
+            NotificationCenter.default.post(name: .OsirixUpdateVolumeData, object: pixLists[phase], userInfo: info)
+        }
+    }
+
+    /// Runs `change`, in which this window changes its volume or tells of it:
+    /// the updates told meanwhile, by the 2D viewer that filters the volume
+    /// for this window too, are not of a change made elsewhere.
+    final func horosChangingOwnVolume(_ change: () -> Void) {
+        let outer = horosChangesVolume
+        horosChangesVolume = true
+        defer { horosChangesVolume = outer }
+        change()
+    }
+
+    /// An update of this window's volume was told. Unless this window is the
+    /// one changing it, its pixels were edited in the 2D viewer or in another
+    /// 3D window. The undo copy is of the volume before that edit too, and
+    /// putting it back would take the edit away without a word: it goes, and
+    /// the last cut stays. An edit after the first filter, if there is a copy
+    /// from before it, makes closing the window ask, as after a cut, since
+    /// that copy would drop it.
+    /// Slices converted to SUV are converted in that copy too, and lose nothing.
+    final func horosVolumeMayHaveChangedElsewhere() {
+        guard !horosChangesVolume else { return }
+        horosForgetUndo()
+        guard let restore = horosFilterRestore, !restore.follow(horosVolumeUnits()) else { return }
+        restore.noteCut()
+    }
+
+    /// The unit of the values of every time's slices, now.
+    private func horosVolumeUnits() -> [VRVolumeUnits] {
+        (0..<Int(maxMovieIndex)).map { phase in
+            let slices = (pixLists[phase] as? [DCMPix]) ?? []
+            return VRVolumeUnits(valuesPerSlice: slices.first.map { Int($0.pwidth) * Int($0.pheight) } ?? 0,
+                                 suvFactors: slices.map { $0.suvConverted ? $0.factorPET2SUV : nil })
         }
     }
 
@@ -318,8 +462,10 @@ extension VRController {
     /// itself, as the 2D viewer would, and the 2D viewer's series is left alone.
     final func horosApplyFilter(named name: String) {
         if horosViewerShowsSeries() {
-            viewer2DStorage?.applyConvString(name)
-            viewer2DStorage?.applyConvolutionOnSource(self)
+            horosChangingOwnVolume {
+                viewer2DStorage?.applyConvString(name)
+                viewer2DStorage?.applyConvolutionOnSource(self)
+            }
         } else if !horosFilterVolume(named: name) {
             return
         }
@@ -373,7 +519,7 @@ extension VRController {
     /// and the 2D series does not change.
     final func horosKeepVolumeBeforeFilter() -> Bool {
         if horosFilterRestore != nil { return true }
-        horosFilterRestore = VRFilterRestore(volumes: horosFilterVolumes())
+        horosFilterRestore = VRFilterRestore(volumes: horosFilterVolumes(), units: horosVolumeUnits())
         if horosFilterRestore != nil { return true }
         let message = horosViewerShowsSeries()
             ? NSLocalizedString("There is not enough memory to keep a copy of the volume. The filter will stay in the 2D series after this window closes.", comment: "")
@@ -387,6 +533,7 @@ extension VRController {
 
     final func horosRestoreVolumeBeforeFilter() {
         guard let restore = horosFilterRestore else { return }
+        restore.follow(horosVolumeUnits())
         _ = restore.restore(into: horosFilterVolumes())
         horosFilterRestore = nil
         appliedConvolutionFilters?.removeAllObjects()
@@ -394,7 +541,8 @@ extension VRController {
     }
 
     // The 2D series gets back the volume it had before the first filter, unless
-    // a cut followed that filter: the user then chooses, since the cut goes too.
+    // a cut or an edit made elsewhere followed that filter: the user then
+    // chooses, since that goes too.
     // A 2D viewer that no longer shows the window's slices (a change of plane)
     // has no 2D series to give it back to, and the question would name one:
     // the volume the window kept, which the 3D windows opened before the
@@ -408,7 +556,7 @@ extension VRController {
             horosRestoreVolumeBeforeFilter()
         } else if action == .ask && horosViewerShowsSeries() {
             let response = HorosAlertPanel.run(title: NSLocalizedString("Convolution Filters", comment: ""),
-                                               message: NSLocalizedString("Convolution filters applied in the 3D window changed the 2D series. Restoring it removes the filters, and also the cuts made after the first filter.", comment: ""),
+                                               message: NSLocalizedString("Convolution filters applied in the 3D window changed the 2D series. Restoring it removes the filters, and also the cuts and pixel changes made after the first filter, in the 3D window or in the 2D viewer.", comment: ""),
                                                defaultButton: NSLocalizedString("Restore 2D Series", comment: ""),
                                                alternateButton: NSLocalizedString("Keep in 2D Series", comment: ""), otherButton: nil)
             if response == HorosAlertPanel.defaultResponse { horosRestoreVolumeBeforeFilter() }
@@ -425,16 +573,20 @@ extension VRController {
         return (0..<max(viewer.horos_movieCount, 0)).contains { viewer.horos_pixList(at: $0) === shown }
     }
 
-    /// The gantry tilt correction the window's volume has: its 2D viewer's,
-    /// which the 3D views say they show, unless the slices were read from
-    /// their files again since and could not be corrected again.
+    /// The gantry tilt correction the window's volume has, which the 3D views
+    /// say they show, unless the slices were read from their files again since
+    /// and could not be corrected again.
     final func horosTiltCorrection() -> NSNumber? {
-        horosVolumeReadAgain ? nil : GantryTiltPolicy.correctedDegrees(of: viewer2DStorage)
+        horosVolumeReadAgain ? nil : GantryTiltPolicy.correctedDegrees(in: self)
     }
 
-    /// The volume was read again: the undo copy, made before the last cut,
-    /// would put back what Revert Series took away.
+    /// The volume was read again or edited elsewhere: the undo copy, made
+    /// before the last cut, would put back what Revert Series took away, or
+    /// take the edit away.
     final func horosForgetUndo() {
+        scissorLoadUndo = nil
+        scissorUndoSlices = nil
+        undoScale = nil
         for i in 0..<Int(maxMovieIndex) {
             free(undodata[i])
             undodata[i] = nil
@@ -543,7 +695,7 @@ extension VRController {
     final func horosReadSlicesFromFiles() {
         let slices = (0..<Int(maxMovieIndex)).flatMap { (pixLists[$0] as? [DCMPix]) ?? [] }
         let kept = slices.map(VRSliceKeptState.init)
-        let corrected = horosTiltCorrection() != nil
+        let corrected = horosTiltCorrection()
         let wait = WaitRendering(NSLocalizedString("Data loading...", comment: ""))
         wait?.start()
 
@@ -551,13 +703,14 @@ extension VRController {
         SeriesDecoding.decode(slices)
         for (pix, state) in zip(slices, kept) { state.restore(into: pix) }
         var tiltGone = false
-        if corrected {
+        if let corrected {
             for i in 0..<Int(maxMovieIndex) {
                 let time = (pixLists[i] as? [DCMPix]) ?? []
                 if !GantryTiltSlices(slices: time).correct(progress: {}) { tiltGone = true }
             }
             // The correction clears the intervals, which the 2D viewer computes again; these slices it no longer shows.
             for (pix, state) in zip(slices, kept) { pix.sliceInterval = state.sliceInterval }
+            if !tiltGone { for pix in slices { pix.gantryTiltDegrees = corrected.floatValue } }
         }
 
         wait?.end()

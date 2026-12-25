@@ -132,7 +132,8 @@ with tempfile.TemporaryDirectory(prefix='horos-bonjour-') as folder:
                     '-emit-library', '-emit-objc-header', '-emit-objc-header-path',
                     str(p / 'NodeService-Swift.h'), '-module-name', 'NodeService',
                     str(root / 'Horos/Sources/DICOMNodeService.swift'),
-                    # Its Bonjour discovery, which the service starts.
+                    # Its Bonjour discovery, which the service starts, and the hop to the main actor it takes.
+                    str(root / 'Horos/Sources/MainActorCallbacks.swift'),
                     str(root / 'Horos/Sources/DICOMBonjourDiscovery.swift'),
                     str(root / 'Horos/Sources/BonjourDiscovery.swift'), *isix_modules.log_text_sources(), str(graph),
                     '-o', str(p / 'libNodeService.dylib')], check=True)

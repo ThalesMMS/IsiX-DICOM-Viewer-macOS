@@ -119,14 +119,20 @@ public struct ImageAttributeReader {
     public mutating func readImage(from dataset: DICOMAttributeSource) throws {
         attributes.geometry.pixelSpacingX = 0
         attributes.geometry.pixelSpacingY = 0
+        attributes.geometry.pixelSpacingFromUltrasoundRegions = false
+        attributes.geometry.scaleSource = .pixels
         attributes.geometry.estimatedRadiographicMagnificationFactor = 0
         attributes.rescale.intercept = 0
         attributes.rescale.slope = 1
+        attributes.storedWindow.isSigmoid = false
         attributes.geometry.originX = 0
         attributes.geometry.originY = 0
         attributes.geometry.originZ = 0
         for j in 0..<6 { attributes.geometry.orientation[j] = 0 }
 
+        attributes.acquisition.frameOffsetSeconds = Self.cineOffset(dataset, context: context)
+        attributes.acquisition.radiographicField = RadiographicField.read(dataset)
+        attributes.acquisition.patientOrientation = nil
         try readAcquisition(from: dataset)
         // The object's own Frame of Reference UID, or none; the nested items
         // read below replace it only where they state one.
@@ -145,30 +151,64 @@ public struct ImageAttributeReader {
 
         try readSUVParameters(from: dataset)
         try readDetectorGeometry(from: dataset)
-        if attributes.geometry.estimatedRadiographicMagnificationFactor != 0,
-           !attributes.geometry.isOriginDefined,
-           RadiographSpacing.applies(to: dataset.attributeValue(withName: "Modality") as? String),
-           let spacing = dataset.attributeArray(withName: "PixelSpacing"), !spacing.isEmpty {
-            let imager = dataset.attributeArray(withName: "ImagerPixelSpacing") ?? []
-            let detector = imager.count < 2 ? nil : SIMD2(
-                AttributeValueCoercion.number(in: imager, at: 1, name: "ImagerPixelSpacing", file: file),
-                AttributeValueCoercion.number(in: imager, at: 0, name: "ImagerPixelSpacing", file: file))
-            let pixel = SIMD2(attributes.geometry.pixelSpacingX, attributes.geometry.pixelSpacingY)
-            let calibration = dataset.attributeValue(forKey: "0028,0A02") as? String
-                ?? dataset.attributeValue(withName: "PixelSpacingCalibrationType") as? String
-            if !RadiographSpacing.isDetectorSpacing(pixel: pixel, detector: detector, calibration: calibration) {
-                // Only a pending correction is passed to settlePixelSpacing.
-                attributes.geometry.estimatedRadiographicMagnificationFactor = 0
-            }
+        let hasPixel = !(dataset.attributeArray(withName: "PixelSpacing") ?? []).isEmpty
+        let imager = dataset.attributeArray(withName: "ImagerPixelSpacing") ?? []
+        let detector = imager.count < 2 ? nil : SIMD2(
+            AttributeValueCoercion.number(in: imager, at: 1, name: "ImagerPixelSpacing", file: file),
+            AttributeValueCoercion.number(in: imager, at: 0, name: "ImagerPixelSpacing", file: file))
+        let pixel = SIMD2(attributes.geometry.pixelSpacingX, attributes.geometry.pixelSpacingY)
+        let calibration = dataset.attributeValue(forKey: "0028,0A02") as? String
+            ?? dataset.attributeValue(withName: "PixelSpacingCalibrationType") as? String
+        if attributes.geometry.estimatedRadiographicMagnificationFactor != 0, hasPixel,
+           RadiographSpacing.usesCalibrationForMeasurement(
+               modality: dataset.attributeValue(withName: "Modality") as? String,
+               isOriginDefined: attributes.geometry.isOriginDefined),
+           !RadiographSpacing.isDetectorSpacing(pixel: pixel, detector: detector, calibration: calibration) {
+            // Only a pending correction is passed to settlePixelSpacing.
+            attributes.geometry.estimatedRadiographicMagnificationFactor = 0
         }
+        attributes.geometry.scaleSource = .resolve(spacing: pixel, hasPixelSpacing: hasPixel,
+            detector: detector, calibration: calibration,
+            magnification: attributes.geometry.estimatedRadiographicMagnificationFactor,
+            ultrasound: attributes.geometry.pixelSpacingFromUltrasoundRegions)
         readPhilipsFactor(from: dataset)
         settleRescaleType(of: dataset)
+
+        // Only now is it known whether the image has direction cosines.
+        let sides = RadiographicField.patientOrientation(dataset)
+        attributes.acquisition.patientOrientation = sides.isEmpty || attributes.geometry.orientation.prefix(6).contains { $0 != 0 }
+            ? nil : sides.joined(separator: "\\")
 
         attributes.geometry.computeNormal()
         attributes.geometry.computeSliceLocation(width: attributes.pixels.width, height: attributes.pixels.height)
     }
 
     // MARK: - group 0018: acquisition
+
+    /// Relative to the first frame. A playback preference or trigger delay
+    /// does not define a sampling interval. Reject the whole vector on error.
+    static func cineOffset(_ item: DICOMAttributeSource, context: ImageAttributeReadingContext) -> Double? {
+        let count = context.numberOfFrames, frame = context.frame
+        guard count > 1, (0..<count).contains(frame),
+              item.attributeValue(withName: "Modality") as? String == "US" else { return nil }
+        func decimal(_ value: Any) -> Double? {
+            if let n = value as? NSNumber { return n.doubleValue }
+            if let s = value as? String { return Double(s.trimmingCharacters(in: .whitespaces)) }
+            return nil
+        }
+        let interval = item.attributeValue(withName: "FrameTime")
+        if let times = item.attributeArray(withName: "FrameTimeVector") {
+            guard interval == nil, times.count == count, decimal(times[0]) == 0 else { return nil }
+            var ms = 0.0
+            for i in 1..<count {
+                guard let increment = decimal(times[i]), increment.isFinite, increment > 0 else { return nil }
+                if i <= frame { ms += increment }
+            }
+            return ms < 86_400_000 ? ms / 1000 : nil
+        }
+        guard let interval, let ms = decimal(interval), ms > 0, ms * Double(count-1) < 86_400_000 else { return nil }
+        return ms * Double(frame) / 1000
+    }
 
     public mutating func readAcquisition(from item: DICOMAttributeSource) throws {
         typealias Values = AttributeValueCoercion
@@ -195,19 +235,32 @@ public struct ImageAttributeReader {
         }
         if present("PatientPosition") { attributes.acquisition.patientPosition = text("PatientPosition") }
 
-        // The frame rate: the recommended one, then the cine rate, then one
-        // frame per frame delay, frame time or first frame time vector entry.
+        // The frame rate: the recommended one, then the cine rate, then what
+        // the times between frames give. The frame delay is the time before the
+        // first frame, and says nothing of the rate.
         if present("RecommendedDisplayFrameRate") { attributes.acquisition.cineRate = Values.float(number("RecommendedDisplayFrameRate")) }
         if attributes.acquisition.cineRate == 0 && present("CineRate") { attributes.acquisition.cineRate = Values.float(number("CineRate")) }
-        for name in ["FrameDelay", "FrameTime", "FrameTimeVector"] where attributes.acquisition.cineRate == 0 && present(name) {
-            if Values.float(number(name)) > 0 {
-                attributes.acquisition.cineRate = Float(1000.0 / Double(Values.float(number(name))))
-            }
+        if attributes.acquisition.cineRate == 0 && present("FrameTime") && Values.float(number("FrameTime")) > 0 {
+            attributes.acquisition.cineRate = Float(1000.0 / Double(Values.float(number("FrameTime"))))
+        }
+        if attributes.acquisition.cineRate == 0, let interval = meanFrameTime(of: item) {
+            attributes.acquisition.cineRate = Float(1000.0 / interval)
         }
 
         if context.useShutter && present("ShutterShape") {
             try readShutter(from: item)
         }
+    }
+
+    /// The mean time between frames, in ms, by the Frame Time Vector: its first
+    /// value belongs to the first frame, which follows none, and is 0. Nil
+    /// without a positive time.
+    private func meanFrameTime(of item: DICOMAttributeSource) -> Double? {
+        let name = "FrameTimeVector"
+        guard let times = item.attributeArray(withName: name), times.count > 1 else { return nil }
+        let intervals = (1..<times.count).map { AttributeValueCoercion.number(in: times, at: $0, name: name, file: file) }
+            .filter { $0 > 0 && $0.isFinite }
+        return intervals.isEmpty ? nil : intervals.reduce(0, +) / Double(intervals.count)
     }
 
     private mutating func readShutter(from item: DICOMAttributeSource) throws {
@@ -217,37 +270,56 @@ public struct ImageAttributeReader {
         for shutter in item.attributeArray(withName: "ShutterShape") ?? [] {
             if try ParsedValue.isEqual(shutter, toString: "RECTANGULAR") {
                 attributes.shutter.enabled = true
-                var rect = attributes.shutter.rect
-                rect.origin.x = CGFloat(Values.float(number("ShutterLeftVerticalEdge")))
-                rect.size.width = CGFloat(Double(Values.float(number("ShutterRightVerticalEdge"))) - Double(rect.origin.x))
-                rect.origin.y = CGFloat(Values.float(number("ShutterUpperHorizontalEdge")))
-                rect.size.height = CGFloat(Double(Values.float(number("ShutterLowerHorizontalEdge"))) - Double(rect.origin.y))
-                attributes.shutter.rect = rect
+                let columns = Self.shutterSide(from: number("ShutterLeftVerticalEdge"), to: number("ShutterRightVerticalEdge"))
+                let rows = Self.shutterSide(from: number("ShutterUpperHorizontalEdge"), to: number("ShutterLowerHorizontalEdge"))
+                attributes.shutter.rect = CGRect(x: columns.origin, y: rows.origin, width: columns.length, height: rows.length)
             } else if try ParsedValue.isEqual(shutter, toString: "CIRCULAR") {
                 attributes.shutter.enabled = true
-                // Stated as row, then column: y, then x.
-                let center = item.attributeArray(withName: "CenterofCircularShutter")
-                if center?.count == 2 {
-                    attributes.shutter.circularCenter.y = CGFloat(try ParsedValue.int(center?[0]))
-                    attributes.shutter.circularCenter.x = CGFloat(try ParsedValue.int(center?[1]))
+                // The DICOM centre is a one-based row and column. Both screen
+                // and stored-pixel rendering use the same zero-based point.
+                if let center = item.attributeArray(withName: "CenterofCircularShutter"), center.count == 2 {
+                    let row = try ParsedValue.int(center[0])
+                    let column = try ParsedValue.int(center[1])
+                    attributes.shutter.circularCenter = CGPoint(x: CGFloat(column) - 1, y: CGFloat(row) - 1)
                 }
                 attributes.shutter.circularRadius = ParsedValue.cLong(Values.float(number("RadiusofCircularShutter")))
             } else if try ParsedValue.isEqual(shutter, toString: "POLYGONAL") {
                 attributes.shutter.enabled = true
                 let vertices = item.attributeArray(withName: "VerticesofthePolygonalShutter")
                 attributes.shutter.polygon = []
-                // Each vertex is stated as its row, then its column.
+                // DICOM vertices are one-based (row, column). The mask uses zero-based (x, y).
                 var i = 0
                 while i < (vertices?.count ?? 0) {
                     let row = try ParsedValue.int(vertices?[i])
                     let column = try ParsedValue.int(try ParsedValue.element(i + 1, of: vertices.map { $0 as NSArray }))
-                    attributes.shutter.polygon?.append(CGPoint(x: CGFloat(column), y: CGFloat(row)))
+                    attributes.shutter.polygon?.append(CGPoint(x: CGFloat(column) - 1, y: CGFloat(row) - 1))
                     i += 2
                 }
             } else {
                 NSLog("Shutter not supported: %@", String(describing: shutter))
             }
         }
+    }
+
+    /// The columns, or the rows, a rectangular shutter leaves visible, as a
+    /// zero-based origin and a length.
+    ///
+    /// DICOM PS3.3 C.7.6.11 (Display Shutter) states each edge as a column or
+    /// a row of the image, whose first pixel is row 1, column 1, and does not
+    /// say on which side of the edge its own pixels are. They are taken as
+    /// visible, both edges included: a shutter from 1 to Columns and from 1 to
+    /// Rows, the first and the last pixel there are, hides nothing. DCMTK
+    /// keeps the four numbers and draws no rectangle from them.
+    ///
+    /// An edge that is not stated hides nothing on its side: the first is 1,
+    /// and without the last the length is zero, which `readPixelDescription`
+    /// replaces by the side of the image. No column or row is number 0: a pair
+    /// of zeros is a pair of edges nobody filled in, not a hidden image.
+    private static func shutterSide(from first: AnyObject?, to last: AnyObject?) -> (origin: CGFloat, length: CGFloat) {
+        let start = first == nil ? 1 : CGFloat(AttributeValueCoercion.float(first))
+        let end = CGFloat(AttributeValueCoercion.float(last))
+        if start == 0 && end == 0 { return (0, 0) }
+        return (start - 1, last == nil ? 0 : end - start + 1)
     }
 
     // MARK: - group 0020: position and orientation
@@ -315,7 +387,13 @@ public struct ImageAttributeReader {
         // their own, and -intValue on a nil attribute is 0. Assigning that
         // wiped the value the enclosing object had established. Only take one
         // that is actually there.
-        if present("BitsStored") { attributes.pixels.bitsStored = Int16(truncatingIfNeeded: Values.int(number("BitsStored"))) }
+        if present("BitsStored") {
+            attributes.pixels.bitsStored = Int16(truncatingIfNeeded: Values.int(number("BitsStored")))
+        } else if (attributes.pixels.bitsAllocated == 32 && item.attributeValue(forKey: "7FE0,0008") != nil)
+               || (attributes.pixels.bitsAllocated == 64 && item.attributeValue(forKey: "7FE0,0009") != nil) {
+            // OF/OD store a complete IEEE sample and omit Bits Stored.
+            attributes.pixels.bitsStored = attributes.pixels.bitsAllocated
+        }
 
         // DICOM requires 1 <= BitsStored <= BitsAllocated, and files exist that
         // omit it or put it outside that range. The sign extension computes
@@ -353,9 +431,17 @@ public struct ImageAttributeReader {
         if attributes.shutter.rect.size.width == 0 { attributes.shutter.rect.size.width = CGFloat(attributes.pixels.width) }
         if attributes.shutter.rect.size.height == 0 { attributes.shutter.rect.size.height = CGFloat(attributes.pixels.height) }
 
-        // Window level and width.
-        if present("WindowCenter") && !attributes.pixels.isRGB { attributes.storedWindow.level = Values.float(number("WindowCenter")) }
-        if present("WindowWidth") && !attributes.pixels.isRGB { attributes.storedWindow.width = Values.float(number("WindowWidth")) }
+        // Window level and width, as the object states them. Whether the frame
+        // is colour, which has no window, is known once it is decoded: the
+        // image drops them then.
+        if present("WindowCenter") { attributes.storedWindow.level = Values.float(number("WindowCenter")) }
+        if present("WindowWidth") { attributes.storedWindow.width = Values.float(number("WindowWidth")) }
+        // The function is that of the window beside it: the window of a frame
+        // that states none is a straight one, whatever the object's own says.
+        if present("WindowCenter") || present("WindowWidth") {
+            let function = Values.stringValue(item, "VOILUTFunction", file: file)?.trimmingCharacters(in: .whitespaces)
+            attributes.storedWindow.isSigmoid = function == "SIGMOID"
+        }
         if attributes.storedWindow.width < 0 { attributes.storedWindow.width = -attributes.storedWindow.width }
 
         try readRescaleType(from: item)
@@ -393,10 +479,7 @@ public struct ImageAttributeReader {
         // though it said PALETTE. This is also called for the nested items of an
         // enhanced object - pixel measures, the plane position, the frame's VOI
         // LUT - and none of those carries one, so the first nested item turned
-        // isRGB on for good. Window Center and Width are read above under
-        // "isRGB == NO", so an enhanced object, whose window lives in
-        // FrameVOILUTSequence and nowhere else, ended up with no window at all
-        // and one computed from its own pixels instead.
+        // isRGB on for good.
         let photometricInterpretation = Values.stringValue(item, "PhotometricInterpretation", file: file)
         if let photometricInterpretation, !photometricInterpretation.isEmpty,
            (photometricInterpretation as NSString).range(of: "PALETTE").location != NSNotFound {

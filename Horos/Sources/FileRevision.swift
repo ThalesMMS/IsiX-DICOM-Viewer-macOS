@@ -29,7 +29,7 @@ import Foundation
 /// the file system, so two rewrites inside the same second are only told
 /// apart by their inode or size — that limit is recorded, not hidden.
 @objc(HorosFileRevision)
-public final class FileRevision: NSObject {
+public final class FileRevision: NSObject, Sendable {
     @objc public let path: String
     @objc public let device: Int
     @objc public let inode: UInt64
@@ -68,10 +68,12 @@ public final class FileRevision: NSObject {
         FileRevision(path: path)?.cacheKey
     }
 
-    /// Whether the file on disk is still the one this revision describes.
+    /// Whether the file on disk still holds what this revision describes: it
+    /// is the same file, or one that only annotations written by this process
+    /// (`OwnFileRewrites`) separate from it.
     @objc public func matchesDisk() -> Bool {
         guard let current = FileRevision(path: path) else { return false }
-        return isEqual(current)
+        return isEqual(current) || OwnFileRewrites.shared.connects(self, to: current)
     }
 
     /// Why pixels or geometry loaded from `loaded` must not stand for the file
@@ -108,4 +110,98 @@ public final class FileRevision: NSObject {
     public override var hash: Int { cacheKey.hashValue }
 
     public override var description: String { cacheKey }
+}
+
+/// The files of a mounted volume, told by their `FileRevision.cacheKey`: by the
+/// path, and by the device for a file reached through a link that leads to the
+/// volume.
+struct VolumeFiles {
+    private let folder: String
+    private let device: String?
+
+    init(ofVolumeAt path: String) {
+        folder = path.hasSuffix("/") ? path : path + "/"
+        // The folder of a volume that is out is one of the disk it is on.
+        var volume = stat(), parent = stat()
+        let isMounted = stat(path, &volume) == 0 && stat((path as NSString).deletingLastPathComponent, &parent) == 0
+            && volume.st_dev != parent.st_dev
+        device = isMounted ? "|dev=\(Int(volume.st_dev)):" : nil
+    }
+
+    func contains(_ key: String) -> Bool {
+        key.hasPrefix(folder) || device.map { key.contains($0) } == true
+    }
+}
+
+/// The rewrites this process made of files it may have open, to put into them
+/// what the database says of them: a key image's mark, a comment, a study's
+/// state. Each publishes a new file over the path, with the pixels and the
+/// geometry of the one before, so what was loaded from that one still stands
+/// for it.
+///
+/// Every recorded revision answers the revision its series of rewrites began
+/// from: two with the same origin hold the same image. A file somebody else
+/// wrote, before, between or after them, is an origin of its own and connects
+/// to nothing that was loaded earlier. The record lasts as long as the
+/// process, as a viewer may still show the first of them.
+final class OwnFileRewrites: @unchecked Sendable { // `condition` guards both collections
+    static let shared = OwnFileRewrites()
+
+    /// What `stat` says of a file, without its path.
+    private struct Identity: Hashable {
+        let device: Int, inode: UInt64, size: Int64
+        let modificationSeconds, modificationNanoseconds, changeSeconds, changeNanoseconds: Int64
+
+        init(_ revision: FileRevision) {
+            device = revision.device
+            inode = revision.inode
+            size = revision.size
+            modificationSeconds = revision.modificationSeconds
+            modificationNanoseconds = revision.modificationNanoseconds
+            changeSeconds = revision.changeSeconds
+            changeNanoseconds = revision.changeNanoseconds
+        }
+    }
+
+    private let condition = NSCondition()
+    private var origins: [Identity: Identity] = [:]
+    private var pathsBeingWritten: Set<String> = []
+
+    /// Runs `write`, which rewrites the file at `path` and answers whether it
+    /// succeeded, and records the file it published. The caller lets one write
+    /// of a path run at a time.
+    @discardableResult
+    func record(path: String, _ write: () -> Bool) -> Bool {
+        condition.lock()
+        pathsBeingWritten.insert(path)
+        condition.unlock()
+
+        let before = FileRevision(path: path)
+        let written = write()
+        let after = written ? FileRevision(path: path) : nil
+
+        condition.lock()
+        if let before, let after, before != after {
+            let previous = Identity(before)
+            origins[Identity(after)] = origins[previous] ?? previous
+        }
+        pathsBeingWritten.remove(path)
+        condition.broadcast()
+        condition.unlock()
+        return written
+    }
+
+    /// Whether only recorded rewrites separate the two revisions of a file.
+    /// Between the publication of a file and its record the answer is not
+    /// known yet: a revision found there waits for the end of that write.
+    func connects(_ loaded: FileRevision, to current: FileRevision) -> Bool {
+        let from = Identity(loaded), to = Identity(current)
+        let limit = Date(timeIntervalSinceNow: 10)
+        condition.lock()
+        defer { condition.unlock() }
+        while true {
+            if (origins[from] ?? from) == (origins[to] ?? to) { return true }
+            guard pathsBeingWritten.contains(current.path), condition.wait(until: limit) else { return false }
+        }
+    }
 }

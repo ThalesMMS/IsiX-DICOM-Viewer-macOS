@@ -23,6 +23,8 @@ checks what the portal's former CocoaHTTPServer core did:
 - uploads handed over in pieces of 2 MiB (2 MiB + 1 byte: 2097152 then 1), in
   order, before the answer, all on the connection's worker thread; an empty POST
   is answered;
+- a body the page code refuses when it is announced: the status, Connection:
+  close, and none of the body handed over, whether the client sends it or not;
 - the header deadline: a chunk line still unsent after it (the client reads
   nothing) closes the connection, while a plain body under the same stall does
   not;
@@ -48,6 +50,8 @@ They are compiled unchanged too, and checked the same way:
   HEAD of a file, a range, a folder's index.html, a link inside the root; 404
   for what is missing or leaves the root (.., an encoded .., a link out of
   it); 405 for POST;
+- a server stopped as the portal is when it is switched off: a connection kept
+  alive is closed, and another server opens the same port at once;
 - a connection class made as a plugin's Objective-C subclass is, which
   overrides only -httpResponseForMethod:URI:, answers its own response and
   falls back to the files;
@@ -120,6 +124,9 @@ final class Body: HTTPServerResponse {
     func connectionDidClose() {}
 }
 
+/// The page code takes no body above this size.
+let refusedAbove: UInt64 = 6 * 1024 * 1024
+
 final class Page: HTTPConnectionEngineDelegate {
     weak var engine: HTTPConnectionEngine?
     var pieces: [Int] = []
@@ -150,7 +157,10 @@ final class Page: HTTPConnectionEngineDelegate {
     func handleResourceNotFound() {
         engine?.sendErrorResponse(status: 404, headers: [("Content-Length", "9")], body: Data("not found".utf8), closeAfter: false)
     }
-    func prepareForBody(withSize contentLength: UInt64) { onWorker() }
+    func prepareForBody(withSize contentLength: UInt64) {
+        onWorker()
+        if contentLength > refusedAbove { engine?.refuseBody(status: 413) }
+    }
     func handleInvalidRequest(_ data: Data!) { engine?.answerInvalidRequest() }
     func handleUnknownMethod(_ method: String!) { engine?.answerUnknownMethod(method) }
     func handleVersionNotSupported(_ version: String!) { engine?.answerVersionNotSupported(version) }
@@ -201,6 +211,10 @@ final class SDKPage: HTTPConnection {
     var pieces: [Int] = []
     override func supportsMethod(_ method: String!, atPath path: String!) -> Bool { onSDKThread(); return ["GET", "HEAD", "POST"].contains(method) }
     override func processDataChunk(_ postDataChunk: Data!) { onSDKThread(); pieces.append(postDataChunk.count) }
+    override func prepareForBody(withSize contentLength: UInt64) {
+        onSDKThread()
+        if contentLength > refusedAbove { engine?.refuseBody(status: 413) }
+    }
     override func isPasswordProtected(_ path: String!) -> Bool { path.hasPrefix("/protected") }
     override func isAuthenticated() -> Bool { false }
     override func handleAuthenticationFailed() {
@@ -239,6 +253,31 @@ func sdkServer(tls: HTTPServerTLSIdentity?, connections: AnyClass? = nil, docume
     try! server.start()
     sdkServers.append(server)
     return Int(server.port())
+}
+
+/// Stops the server of `port` as the portal does, and opens another there.
+func stopAndReopen(_ port: Int) -> Bool {
+    guard let server = sdkServers.first(where: { Int($0.port()) == port }) else { return false }
+    server.stop()
+    server.dropConnections()
+    let deadline = Date(timeIntervalSinceNow: 5)
+    while server.numberOfHTTPConnections() > 0 {
+        guard Date() < deadline else { return false }
+        usleep(20_000)
+    }
+    let next: HTTPServer = HTTPServer()
+    next.setConnectionClass(SDKPage.self)
+    next.setPort(UInt16(port))
+    while true {
+        do {
+            try next.start()
+            sdkServers.append(next)
+            return true
+        } catch {
+            guard Date() < deadline else { return false }
+            usleep(50_000)
+        }
+    }
 }
 
 /// A connection class made as a plugin's is: an Objective-C subclass of
@@ -344,6 +383,7 @@ func rpc(https: Bool) -> Int {
 ports["rpc"] = rpc(https: false)
 ports["sdk"] = sdkServer(tls: nil, connections: SDKPage.self)
 let documentRoot = makeDocumentRoot()
+ports["closing"] = sdkServer(tls: nil, connections: SDKPage.self)
 ports["files"] = sdkServer(tls: nil, documentRoot: documentRoot)
 ports["plugin"] = sdkServer(tls: nil, connections: pluginConnectionClass(), documentRoot: documentRoot)
 ports["loneSocket"] = loneSocketIsInert() ? 1 : 0
@@ -372,7 +412,23 @@ if arguments.count >= 4 {
 }
 print(String(decoding: try! JSONSerialization.data(withJSONObject: ports), as: UTF8.self))
 fflush(stdout)
-_ = readLine()
+var command = readLine()
+if command == "stop" {
+    print(stopAndReopen(ports["closing"]!) ? "reopened" : "still held")
+    fflush(stdout)
+    command = readLine()
+}
+if command == "rotate" {
+    typealias Open = @convention(c) (UnsafePointer<CChar>, UnsafeMutablePointer<SecKeychain?>) -> OSStatus
+    let open = unsafeBitCast(dlsym(UnsafeMutableRawPointer(bitPattern: -2), "SecKeychainOpen"), to: Open.self)
+    var kc: SecKeychain?
+    precondition(open(arguments[1], &kc) == errSecSuccess && kc != nil)
+    let updated = WebServerIdentity.makeSelfSignedIdentity(importOptions: [kSecImportExportKeychain as String: kc!])!
+    try! listeners.last!.replaceIdentity(HTTPServerTLSIdentity(identity: updated, chain: []))
+    print("rotated")
+    fflush(stdout)
+    _ = readLine()
+}
 try? FileManager.default.removeItem(at: documentRoot.deletingLastPathComponent())
 '''
 
@@ -523,6 +579,13 @@ def protocol_matrix(port, tls=None, label='http'):
         answers = responses(data)
         check(answers and answers[0][0] == 200 and answers[0][2] == f'pieces={pieces}'.encode(),
               f'{label}: an upload of {size} bytes was handed over as {answers[0][2] if answers else data[:80]!r}')
+    # A body refused when it is announced: answered at once, though none of it
+    # was sent, and what does arrive is not handed over to the page code.
+    for sent in (b'', b'x' * 1000):
+        data, closed = exchange(port, b'POST /upload HTTP/1.1\r\nHost: t\r\nContent-Length: 9000000000\r\n\r\n' + sent, tls)
+        answers = responses(data)
+        check(len(answers) == 1 and answers[0][0] == 413 and answers[0][1].get('connection') == 'close' and closed,
+              f'{label}: a refused body answered {data[:120]!r} closed={closed}')
     (status, fields, body), _ = get(port, '/threads', tls=tls)
     check(body == b'wrong=0', f'{label}: page code ran off its worker thread: {body!r}')
 
@@ -634,8 +697,55 @@ def rpc_checks(port, tls=None, label='XML-RPC'):
     sock.close()
     check(data.endswith(b'peer=127.0.0.1;body=%d' % len(body)) and closed,
           f'{label}: answered {data!r} closed={closed}')
+    if not tls:
+        # A link-local peer is named with the interface it came through: every
+        # Mac holds fe80::1 on lo0, and another computer may take it.
+        with socket.create_connection(('fe80::1%lo0', port), timeout=10) as local:
+            local.sendall(request + body)
+            data = b''
+            while chunk := local.recv(65536):
+                data += chunk
+        check(data.endswith(b'peer=fe80::1%%lo0;body=%d' % len(body)), f'{label}: a link-local peer lost its zone: {data!r}')
     data, closed = exchange(port, b'POST / HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n\r\nshort', tls, read_timeout=8)
     check(data == b'' and closed, f'{label}: an incomplete request was not closed by its deadline: {data!r} {closed}')
+
+
+def stop_checks(server, port):
+    with socket.create_connection(('127.0.0.1', port), timeout=8) as kept:
+        kept.sendall(b'GET /data HTTP/1.1\r\nHost: test\r\n\r\n')
+        check(kept.recv(4096).startswith(b'HTTP/1.1 200'), 'the server to stop does not answer')
+        server.stdin.write('stop\n')
+        server.stdin.flush()
+        ready, _, _ = select.select([server.stdout], [], [], 15)
+        answer = server.stdout.readline().strip() if ready else 'nothing'
+        check(answer == 'reopened', f'a stopped server left its connection or its port: {answer}')
+        try:
+            while kept.recv(4096):
+                pass
+        except ConnectionResetError:
+            pass
+        except TimeoutError:
+            failures.append('a stop left a kept-alive connection open')
+    (status, _, body), _ = get(port, '/data')
+    check(status == 200 and body == PAYLOAD, f'the server opened on the same port answered {status}')
+
+
+def rotate(server, ports):
+    def connect(port):
+        return ssl._create_unverified_context().wrap_socket(
+            socket.create_connection(('127.0.0.1', port), timeout=8), server_hostname='127.0.0.1')
+    with connect(ports['tls']) as active:
+        original = active.getpeercert(binary_form=True)
+        server.stdin.write('rotate\n')
+        server.stdin.flush()
+        ready, _, _ = select.select([server.stdout], [], [], 30)
+        assert ready and server.stdout.readline().strip() == 'rotated', 'TLS listener failed to reopen'
+        with connect(ports['tls']) as new, connect(ports['sdktls']) as other:
+            assert new.getpeercert(binary_form=True) != original
+            assert other.getpeercert(binary_form=True) == original
+        active.sendall(b'GET /data HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n')
+        assert active.recv(4096).startswith(b'HTTP/1.1 200'), 'rotation interrupted an active connection'
+    print('PASS: new TLS identity, original session and separate listener on loopback')
 
 
 def main():
@@ -668,6 +778,9 @@ def main():
         if not ready:
             raise RuntimeError('the test server did not start: ' + server.stderr.read() if server.poll() is not None else '')
         ports = json.loads(server.stdout.readline())
+        if '--rotation-only' in sys.argv:
+            rotate(server, ports)
+            return int(bool(failures))
         protocol_matrix(ports['plain'])
         deadline_checks(ports['deadline'])
         rpc_checks(ports['rpc'])
@@ -692,6 +805,8 @@ def main():
         sdk_file_checks(ports['plugin'], 'a subclass of one method', plugin=True)
         check(ports.get('loneSocket') == 1, 'an AsyncSocket made by itself is connected, or connects')
         check(ports.get('keychainNames') == 1, 'DDKeychain does not name the formats of the Security framework')
+        stop_checks(server, ports['closing'])
+        rotate(server, ports)
     finally:
         if server and server.poll() is None:
             server.stdin.close()

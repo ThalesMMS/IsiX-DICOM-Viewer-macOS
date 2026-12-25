@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXImaging
 import IsiXVolumeRendering
 import IsiXPreferences
 
@@ -59,6 +60,8 @@ extension SRView {
         camera.orthogonalizeViewUp()
         if dolly { camera.dolly(1.5) }
         scene.resetCamera()
+        // The reset puts the angle back to 30 degrees, which is not that of every projection.
+        applyProjection()
 
         // The same zoom.
         let centre = camera.focalPoint, normal = camera.viewPlaneNormal
@@ -188,24 +191,19 @@ extension SRView {
         var vectors = [Float](repeating: 0, count: 9)
         getOrientation(&vectors)
         let row = (vectors[0], vectors[1], vectors[2]), column = (vectors[3], vectors[4], vectors[5])
-        oText[0].setText(SRView.orientationText(row, inverted: true))
-        oText[1].setText(SRView.orientationText(row, inverted: false))
-        oText[2].setText(SRView.orientationText(column, inverted: false))
-        oText[3].setText(SRView.orientationText(column, inverted: true))
+        let context = volumeOrientation
+        let biped = AnatomicalOrientation.biped.displayLetters
+        func text(_ direction: (Float, Float, Float), inverted: Bool) -> String {
+            SurfaceOrientation.text(direction, inverted: inverted, context: context, biped: biped)
+        }
+        oText[0].setText(text(row, inverted: true))
+        oText[1].setText(text(row, inverted: false))
+        oText[2].setText(text(column, inverted: false))
+        oText[3].setText(text(column, inverted: true))
     }
 
-    /// The letters of the patient directions a vector points to, the strongest first.
-    static func orientationText(_ vector: (Float, Float, Float), inverted: Bool) -> String {
-        SurfaceOrientation.letters(vector, inverted: inverted).map { letter -> String in
-            switch letter {
-            case .right: return NSLocalizedString("R", comment: "R: Right")
-            case .left: return NSLocalizedString("L", comment: "L: Left")
-            case .anterior: return NSLocalizedString("A", comment: "A: Anterior")
-            case .posterior: return NSLocalizedString("P", comment: "P: Posterior")
-            case .inferior: return NSLocalizedString("I", comment: "I: Inferior")
-            case .superior: return NSLocalizedString("S", comment: "S: Superior")
-            }
-        }.joined()
+    var volumeOrientation: AnatomicalOrientation {
+        DCMPix.orientationOfVolume(pixList, first: firstObject)
     }
 
     /// Shows or hides the orientation cube and letters; the cube does not
@@ -235,16 +233,17 @@ extension SRView {
     func switchProjection(_ sender: Any?) {
         NSLog("switchProjection")
         projectionMode = ((sender as? NSMatrix)?.selectedCell()?.tag) ?? 0
-        let camera = scene.camera
-        switch projectionMode {
-        case 0: camera.viewAngle = 30
-        case 2: camera.viewAngle = 60
-        case 1:
-            camera.parallelProjection = true
-            camera.viewAngle = 30
-        default: break
-        }
+        applyProjection()
+        scene.resetCameraClippingRange()
         needsDisplay = true
+    }
+
+    /// Gives the camera the projection chosen in the toolbar, whole: the
+    /// projection as well as its angle, which has no effect in parallel.
+    private func applyProjection() {
+        let camera = scene.camera
+        camera.parallelProjection = projectionMode == 1
+        camera.viewAngle = projectionMode == 2 ? 60 : 30
     }
 
     /// The background colour, from the colour panel when the background well is active.
@@ -267,17 +266,20 @@ extension SRView {
         window?.display()
     }
 
+    /// Gives the view the size of the pictures of an export, in pixels, or
+    /// holds its own. The constraints of SR.xib are put aside until the export
+    /// ends: the layout before each frame gave the view the window's size back.
     @objc func setViewSizeToMatrix3DExport() {
+        restoreViewSizeAfterMatrix3DExport()
         savedViewSizeFrame = frame
-        let content = window?.contentView?.frame.size ?? .zero
-        if let exportFrame = SurfaceViewFrame.matrixExport(content: content,
-                                                           preference: processGraph.preferences[ReconstructionPreferences.exportMatrixFor3D]) {
-            frame = exportFrame
-        }
+        let option = processGraph.preferences[ReconstructionPreferences.exportMatrixFor3D]
+        matrixExportLayout = VRExportLayout(view: self, pixelSize: option == 1 ? 512 : (option == 2 ? 768 : 0))
         display()
     }
 
     @objc func restoreViewSizeAfterMatrix3DExport() {
-        frame = savedViewSizeFrame
+        matrixExportLayout?.restore()
+        matrixExportLayout = nil
+        needsDisplay = true
     }
 }

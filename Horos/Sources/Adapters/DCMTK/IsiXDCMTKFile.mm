@@ -15,11 +15,13 @@
 
 #include <dcmtk/dcmdata/dcfilefo.h>
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <dcmtk/dcmdata/dcdatset.h>
 #include <dcmtk/dcmdata/dcmetinf.h>
 #include <dcmtk/dcmdata/dcdeftag.h>
 #include <dcmtk/dcmdata/dcpixel.h>
+#include <dcmtk/dcmdata/dcpixseq.h>
 #include <dcmtk/dcmdata/dcvrobow.h>
 #include <dcmtk/dcmdata/dcsequen.h>
 #include <dcmtk/dcmdata/dcuid.h>
@@ -211,14 +213,22 @@ static inline void IsiXDCMTKRead(const char *operation, Body &&body)
         if (result.good() && !dataset->canWriteXfer(target))
             result = EC_CannotChangeRepresentation;
         NSString *temporary = [self temporaryPathBeside:destination];
+        // DCMTK tells a write cut short by a full disk as a stream that has to
+        // be drained: the system's error is given instead.
+        int noRoom = 0;
         if (result.good()) {
             file.loadAllDataIntoMemory();
+            errno = 0;
             result = file.saveFile(IsiXDCMTKFileSystemPath(temporary), target);
+            if (result.bad() && (errno == ENOSPC || errno == EDQUOT)) noRoom = errno;
         }
         if (result.good() && rename(temporary.fileSystemRepresentation, to) != 0)
             result = EC_InvalidStream;
         if (result.bad())
             [[NSFileManager defaultManager] removeItemAtPath:temporary error:NULL];
+        if (noRoom)
+            return [NSError errorWithDomain:NSPOSIXErrorDomain code:noRoom
+                                   userInfo:@{IsiXDCMTKConditionTextKey: @(strerror(noRoom))}];
         return IsiXDCMTKErrorFromCondition(result);
     });
 }
@@ -254,6 +264,19 @@ static inline void IsiXDCMTKRead(const char *operation, Body &&body)
 {
     IsiXDCMTKRead("DcmFileFormat::loadAllDataIntoMemory", [&]() {
         if (_storage) _storage->loadAllDataIntoMemory();
+    });
+}
+
+- (BOOL)convertTextFromCharacterSet:(NSString *)source to:(NSString *)destination error:(NSError **)error
+{
+    return IsiXDCMTKGuard(error, "DcmFileFormat::convertCharacterSet", [&]() -> NSError * {
+        // DCMTK converts in place and stops at the first text it cannot convert,
+        // with the ones before it in the new set: a copy goes first. What a copy
+        // has on disk stays there.
+        DcmDataset trial(*_storage->getDataset());
+        OFCondition result = trial.convertCharacterSet(source.UTF8String, destination.UTF8String);
+        if (result.good()) result = _storage->convertCharacterSet(source.UTF8String, destination.UTF8String);
+        return IsiXDCMTKErrorFromCondition(result);
     });
 }
 
@@ -422,6 +445,28 @@ IsiXDCMTKFile *IsiXDCMTKFileSharing(std::shared_ptr<DcmFileFormat> storage)
     return found;
 }
 
+- (NSUInteger)pixelFragmentCountWithLength:(unsigned long *)length
+{
+    NSUInteger count = 0;
+    if (length) *length = 0;
+    IsiXDCMTKRead("DcmPixelData::getEncapsulatedRepresentation", [&]() {
+        DcmElement *element = NULL;
+        if (_item == NULL || _item->findAndGetElement(DCM_PixelData, element, OFFalse).bad() || element == NULL ||
+            element->ident() != EVR_PixelData) return;
+        DcmPixelData *pixels = static_cast<DcmPixelData *>(element);
+        E_TransferSyntax syntax = EXS_Unknown;
+        const DcmRepresentationParameter *parameter = NULL;
+        pixels->getOriginalRepresentationKey(syntax, parameter);
+        DcmPixelSequence *sequence = NULL;
+        if (!DcmXfer(syntax).usesEncapsulatedFormat() ||
+            pixels->getEncapsulatedRepresentation(syntax, parameter, sequence).bad() || sequence == NULL) return;
+        // The first item is the offset table, which may be empty.
+        count = sequence->card() > 0 ? sequence->card() - 1 : 0;
+        if (length) *length = sequence->getLength(syntax, EET_ExplicitLength);
+    });
+    return count;
+}
+
 - (NSData *)bytesForTag:(uint32_t)tag
 {
     NSData *bytes = nil;
@@ -456,6 +501,13 @@ IsiXDCMTKFile *IsiXDCMTKFileSharing(std::shared_ptr<DcmFileFormat> storage)
         return nil;
     });
     return found ? [[IsiXDCMTKItem alloc] initWithItem:found file:_file] : nil;
+}
+
+- (void)removeItemAtIndex:(NSInteger)index ofSequence:(uint32_t)tag
+{
+    IsiXDCMTKRead("DcmItem::findAndDeleteSequenceItem", [&]() {
+        if (_item) _item->findAndDeleteSequenceItem(IsiXDCMTKKey(tag), (signed long)index);
+    });
 }
 
 - (BOOL)putString:(const char *)value forTag:(uint32_t)tag error:(NSError **)error

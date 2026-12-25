@@ -10,6 +10,7 @@
 
 import CoreGraphics
 import Foundation
+import IsiXImaging
 
 /// Where the surfaces of a series go in VTK's world: VTK applies an actor's
 /// user matrix about its origin, then moves the result to its position.
@@ -91,9 +92,7 @@ public enum SurfaceVoxels {
 /// The orientation of a 3D view's camera, in patient directions.
 public enum SurfaceOrientation {
     /// A patient direction, as the letters at the view's edges name it.
-    public enum Letter: Sendable, Equatable {
-        case right, left, anterior, posterior, inferior, superior
-    }
+    public typealias Letter = OrientationLetters.Direction
 
     /// The view's rows and columns in patient coordinates, nine floats: the
     /// view transform's first three rows, the second one turned around.
@@ -111,27 +110,14 @@ public enum SurfaceOrientation {
     /// The directions `vector` points to, the strongest first, each above a
     /// fifth; `inverted` reads the vector the other way.
     public static func letters(_ vector: (Float, Float, Float), inverted: Bool) -> [Letter] {
-        let (vx, vy, vz) = inverted ? (-vector.0, -vector.1, -vector.2) : vector
-        let x: Letter = vx < 0 ? .right : .left
-        let y: Letter = vy < 0 ? .anterior : .posterior
-        let z: Letter = vz < 0 ? .inferior : .superior
-        var absX = abs(vector.0), absY = abs(vector.1), absZ = abs(vector.2)
-        var letters: [Letter] = []
-        for _ in 0..<3 {
-            if Double(absX) > 0.2 && absX >= absY && absX >= absZ {
-                letters.append(x)
-                absX = 0
-            } else if Double(absY) > 0.2 && absY >= absX && absY >= absZ {
-                letters.append(y)
-                absY = 0
-            } else if Double(absZ) > 0.2 && absZ >= absX && absZ >= absY {
-                letters.append(z)
-                absZ = 0
-            } else {
-                break
-            }
-        }
-        return letters
+        var result: [Letter] = []
+        OrientationLetters.forEachDirection(vector, inverted: inverted) { result.append($0) }
+        return result
+    }
+
+    public static func text(_ vector: (Float, Float, Float), inverted: Bool,
+                            context: AnatomicalOrientation, biped: OrientationLetters = .english) -> String {
+        context.letters(biped: biped).text(vector, inverted: inverted)
     }
 }
 
@@ -172,20 +158,6 @@ public enum SurfaceViewFrame {
         resized.size.width = content.width - corner.x * 2
         resized.size.height = content.height - corner.y * 2
         return resized
-    }
-
-    /// The frame of a matrix export for the EXPORTMATRIXFOR3D preference in a
-    /// window content of `content`: 512 (1) or 768 (2) pixels centred in it, ten
-    /// points shorter; nil keeps the view's frame.
-    public static func matrixExport(content: CGSize, preference: Int) -> CGRect? {
-        let side: CGFloat
-        switch preference {
-        case 1: side = 512
-        case 2: side = 768
-        default: return nil
-        }
-        let width = content.width, height = content.height - 10
-        return CGRect(x: (width - side) / 2, y: (height - side) / 2, width: side, height: side)
     }
 }
 

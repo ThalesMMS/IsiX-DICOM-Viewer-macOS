@@ -82,8 +82,8 @@ public enum T2FitMap {
                                 background: Double = 0,
                                 factor: Double = 1000,
                                 cap: Double = 2000) -> PixelFit? {
-        let usable = echoes.filter { $0.teMilliseconds > 0 && $0.signal.isFinite }
-        guard usable.count >= 2 else { return nil }
+        let usable = echoes.filter { $0.teMilliseconds.isFinite && $0.teMilliseconds > 0 && $0.signal.isFinite }
+        guard let first = usable.first, usable.contains(where: { $0.teMilliseconds != first.teMilliseconds }) else { return nil }
         let xs = usable.map { $0.teMilliseconds / 1000.0 }
         let ys = usable.map { log(max($0.signal - background, 1)) }
         guard let fit = linearRegression(x: xs, y: ys) else { return nil }
@@ -124,7 +124,7 @@ public enum T2FitMap {
                                 t2Milliseconds: [],
                                 validCount: 0)
         }
-        guard echoTimesMilliseconds.filter({ $0 > 0 }).count >= 2 else {
+        guard Set(echoTimesMilliseconds.filter { $0.isFinite && $0 > 0 }).count >= 2 else {
             return SeriesResult(code: ErrorCode.missingEchoTimes.rawValue,
                                 reason: "T2 Fit Map needs at least two positive echo times (TE).",
                                 t2Milliseconds: [],
@@ -170,9 +170,6 @@ public enum T2FitMap {
                 order.append(origin)
                 buckets.append([index])
             }
-        }
-        if buckets.allSatisfy({ $0.count < 2 }) {
-            return [Array(origins.indices)]
         }
         return buckets
     }

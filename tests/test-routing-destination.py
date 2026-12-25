@@ -133,6 +133,9 @@ if results:
 # looks its node up by name, as it always did, and is not the queue.
 at = queue_source.find('public func drain(through delivery: some RoutingDelivery)')
 drain = queue_source[at:queue_source.find('\n    }\n', at)] if at >= 0 else ''
+# Each destination's part of it is a drain of its own.
+at = queue_source.find('private func drain(_ destination: String?')
+drain += queue_source[at:queue_source.find('\n    }\n', at)] if at >= 0 else ''
 if not drain:
     failures.append('the queue (RoutingQueue.drain) is gone')
 for expected, missing in (

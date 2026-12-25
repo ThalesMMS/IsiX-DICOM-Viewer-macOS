@@ -9,7 +9,7 @@ in BrowserController+DatabaseDragExport+Selection.swift, and hand their work
 to PrintSelection (PrintSelection+DatabaseSelection.swift). The selectors are
 taken from there as they stand and compiled with swiftc as an extension of an
 Objective-C double of BrowserController, beside the real PrintSelection.swift,
-PrintSelection+DatabaseSelection.swift (without its module imports, whose two
+PrintSelection+DatabaseSelection.swift (without its module imports, whose
 types the harness declares) and HorosObjCException. The Objective-C doubles keep
 the declarations of the application's headers (DicomSeries, DicomImage,
 DCMPix, HorosDCMTKObject, HorosAlertPanel), so the Swift code is checked
@@ -29,7 +29,8 @@ end = browser.index('    @objc(databaseDoublePressed:)', start)
 methods = browser[start:end]
 helpers = ''
 selection = (root / 'Horos/Sources/PrintSelection+DatabaseSelection.swift').read_text(encoding='utf-8')
-selection = selection.replace('import IsiXDICOMDataset\n', '').replace('import IsiXDatabase\n', '')
+for module in ('IsiXDICOMDataset', 'IsiXDICOMFile', 'IsiXDatabase', 'IsiXImaging'):
+    selection = selection.replace(f'import {module}\n', '')
 attempt = objc_exception_guards.between('BrowserObjC')
 header = r'''
 // Only the annotations Swift reads from the application's headers are written.
@@ -39,6 +40,9 @@ header = r'''
 #import "HorosObjCException.h"
 #import "HorosBoundedTask.h"
 extern int alerts;
+extern NSInteger answer;
+extern NSString *lastMessage;
+enum { HorosAlertDefaultResponse = 1, HorosAlertAlternateResponse = 0 };
 @interface HorosAlertPanel : NSObject
 + (NSInteger)runInformationalWithTitle:(nullable NSString *)title
                                message:(nonnull NSString *)message
@@ -50,12 +54,14 @@ extern int alerts;
 @class DicomSeries;
 @interface DicomStudy : NSObject
 @property(nonatomic, retain) NSSet* series;
++ (BOOL) displaySeriesWithSOPClassUID:(NSString*) uid andSeriesDescription:(NSString*) description;
 @end
 @interface DicomSeries : NSObject
 @property(retain) NSNumber *id;
 @property(nonatomic, retain) NSNumber* windowWidth;
 @property(nonatomic, retain) NSNumber* windowLevel;
 @property(nonatomic, retain) NSString* seriesSOPClassUID;
+@property(nonatomic, retain) NSString* seriesInstanceUID;
 @property(nonatomic, retain) NSString* modality;
 @property(nonatomic, retain) NSString* name;
 @property(retain) NSArray *images;
@@ -67,6 +73,8 @@ extern int alerts;
 @property(retain) NSNumber* numberOfFrames;
 @property(nonatomic, retain) NSNumber* frameID;
 - (NSString*) completePathResolved;
+- (NSNumber*) width;
+- (NSNumber*) height;
 @end
 @interface DCMObject : NSObject
 @property(retain) NSData *payload;
@@ -80,6 +88,7 @@ extern int alerts;
 extern NSMutableArray *loaded;
 @interface DCMPix : NSObject
 @property(readonly) BOOL notAbleToLoadImage;
+@property(copy) NSString *missingPixelsReason;
 @property (nonatomic) long pwidth, pheight;
 @property(nonatomic) float savedWW, savedWL;
 @property(nonatomic) double pixelRatio;
@@ -100,16 +109,23 @@ extern NSMutableArray *loaded;
 stubs = r'''
 #import "Harness.h"
 int alerts = 0;
+NSInteger answer = HorosAlertDefaultResponse;
+NSString *lastMessage = nil;
 NSMutableArray *loaded;
 @implementation HorosAlertPanel
-+ (NSInteger)runInformationalWithTitle:(NSString *)title message:(NSString *)message defaultButton:(NSString *)defaultButton alternateButton:(NSString *)alternateButton otherButton:(NSString *)otherButton { alerts++; return NSAlertFirstButtonReturn; }
++ (NSInteger)runInformationalWithTitle:(NSString *)title message:(NSString *)message defaultButton:(NSString *)defaultButton alternateButton:(NSString *)alternateButton otherButton:(NSString *)otherButton { alerts++; [lastMessage release]; lastMessage = [message copy]; return answer; }
 @end
-@implementation DicomStudy @end
+@implementation DicomStudy
+// A private object is the one the list of series does not show here.
++ (BOOL) displaySeriesWithSOPClassUID:(NSString*) uid andSeriesDescription:(NSString*) description { return ![uid hasPrefix:@"1.3.46.670589"]; }
+@end
 @implementation DicomSeries
 - (NSArray*) sortedImages { return self.images; }
 @end
 @implementation DicomImage
 - (NSString*) completePathResolved { return self.path; }
+- (NSNumber*) width { return [self.path hasPrefix:@"private"] ? @0 : @8; }
+- (NSNumber*) height { return self.width; }
 @end
 @implementation DCMObject
 - (id)attributeValueWithName:(NSString *)name { return [name isEqual:@"EncapsulatedDocument"] ? self.payload : nil; }
@@ -130,6 +146,8 @@ NSMutableArray *loaded;
     if ((self=[super init])) {
         [loaded addObject:@[path.lastPathComponent, @(frame)]];
         _notAble = [path.lastPathComponent isEqual:@"missing"];
+        // As the frame loading does: a black picture, and why it is one.
+        if ([path.lastPathComponent isEqual:@"empty"]) self.missingPixelsReason = @"Frame 1 carries no pixels";
         self.pwidth=8; self.pheight=12; self.pixelRatio=2; self.savedWW=100; self.savedWL=50;
         unsigned char rgba[8*12*4];
         for (int i=0; i<8*12; i++) { rgba[4*i]=240; rgba[4*i+1]=frame*30; rgba[4*i+2]=17; rgba[4*i+3]=255; }
@@ -141,7 +159,7 @@ NSMutableArray *loaded;
         CGImageRelease(image); CGColorSpaceRelease(space); CGDataProviderRelease(provider);
     } return self;
 }
-- (void)dealloc { [_image release]; [super dealloc]; }
+- (void)dealloc { [_image release]; [_missingPixelsReason release]; [super dealloc]; }
 - (BOOL)notAbleToLoadImage { return _notAble; }
 - (NSImage*) image { return _image; }
 - (void) CheckLoad {}
@@ -177,8 +195,19 @@ var calls = 0
 enum BrowserObjC {
 ATTEMPT}
 
-// DecompressService is in IsiXDatabase; the member the print uses. No selection
-// here is a structured report, so this path only has to compile.
+// The module's and the application's; the members the print uses.
+enum DICOMSOPClass { static func isKeyObjectDocument(_ uid: String?) -> Bool { uid == "1.2.840.10008.5.1.4.1.1.88.59" } }
+enum EncapsulatedDocument { static let conversionTimeout: TimeInterval = 60 }
+enum MissingPixelsReason { static func reasonForUnreadableReport() -> String { "This structured report could not be shown" } }
+var converted: [String] = []
+enum StructuredReportRenderer {
+    static func convert(_ source: String, to xml: String, timeout: TimeInterval, cancelled: (() -> Bool)? = nil) -> Bool {
+        converted.append(URL(fileURLWithPath: source).lastPathComponent); return false
+    }
+}
+
+// DecompressService is in IsiXDatabase; the member the print uses. No report
+// here is converted, so this path only has to compile.
 final class DecompressService {
     static let shared: DecompressService? = nil
     func updateReportPDF(atPath path: String, timeout: TimeInterval, cancelled: (() -> Bool)? = nil) -> Result<Bool, Error> {
@@ -288,6 +317,35 @@ browser.printDatabaseSelection(matrix)
 check(calls == 4 && alerts == 1 && browser.printed.count == 1)
 check((try? Data(contentsOf: URL(fileURLWithPath: path))) == bytes)
 check(spools() == before)
+
+// A frame that was loaded black for want of its pixels refuses the print, with the series and the reason.
+let empty = series(11); empty.name = "T2"; empty.images = [image(empty, "first", 0, 1), image(empty, "empty", 0, 1)]
+browser.selection = [empty]
+browser.printDatabaseSelection(nil)
+check(calls == 4 && alerts == 2 && spools() == before)
+check(lastMessage == "\"T2\" cannot be printed: Frame 1 carries no pixels. Nothing was printed.")
+let unread = series(12); unread.name = "Dose report"; unread.seriesSOPClassUID = PrintSelection.basicTextSR; unread.images = [image(unread, "sr", 0, 1)]
+browser.selection = [unread]
+browser.printDatabaseSelection(nil)
+check(calls == 4 && alerts == 3 && converted == ["sr"])
+check(lastMessage == "\"Dose report\" cannot be printed: This structured report could not be shown. Nothing was printed.")
+
+// An electrocardiogram is left out and said; an object the list of series does
+// not show is neither loaded nor named, and stops nothing.
+let ecg = series(13); ecg.seriesInstanceUID = "13"; ecg.seriesSOPClassUID = "1.2.840.10008.5.1.4.1.1.9.1.1"; ecg.images = [image(ecg, "ecg", 0, 1)]
+let hidden = series(14); hidden.seriesInstanceUID = "14"; hidden.seriesSOPClassUID = "1.3.46.670589.11.0.0.12.2"; hidden.images = [image(hidden, "private", 0, 1)]
+let mixed = DicomStudy(); mixed.series = Set([first, hidden]); browser.selection = [mixed]
+loaded.removeAllObjects()
+browser.printDatabaseSelection(nil)
+check(calls == 5 && alerts == 3 && browser.printed.count == 3 && loaded.count == 3)
+mixed.series = Set([first, hidden, ecg])
+loaded.removeAllObjects()
+browser.printDatabaseSelection(nil)
+check(calls == 6 && alerts == 4 && browser.printed.count == 3 && loaded.count == 3 && lastMessage.hasSuffix(": 1."))
+answer = NSInteger(HorosAlertAlternateResponse) // Cancel.
+browser.printDatabaseSelection(nil)
+check(calls == 6 && alerts == 5 && loaded.count == 3 && spools() == before)
+
 print("PASS: actual browser methods select full ordered series/frames and focused matrix subset; dedup, WL/WW, pixel aspect, cancellation, failure, encapsulated PDF extraction, temp cleanup")
 '''
 with tempfile.TemporaryDirectory(prefix='horos-print-384-browser-') as temporary:

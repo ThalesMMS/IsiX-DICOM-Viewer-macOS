@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Patient directions and marker positions of the production scroll preview."""
 import private_tmpdir  # noqa: F401  - its own TMPDIR for the tools it runs
+import reslice_pixel_harness
 from pathlib import Path
 import subprocess
 import argparse
@@ -86,49 +87,75 @@ with tempfile.TemporaryDirectory(prefix='horos-scroll-preview-') as folder:
 # Swift: it is compiled with ResliceCacheLayout against this
 # DCMPix interface, which declares the members it reaches as DCMPix.h does.
 assert is_swift('OrthogonalReslice'), 'OrthogonalReslice is expected in Swift'
-interface = r'''
-#import <Cocoa/Cocoa.h>
-@interface DCMPix:NSObject { float *_pixels; float _cosines[9]; }
-@property long pwidth,pheight;
-@property double pixelSpacingX,pixelSpacingY,pixelRatio,sliceInterval,sliceThickness,sliceLocation,originX,originY,originZ;
-@property BOOL isRGB,displayInverted;
-@property(retain) NSString *frameofReferenceUID,*modalityString;
-@property(setter=setID:) long ID;
-@property long frameNo;
-@property(getter=Tot, setter=setTot:) long Tot;
--(id)initWithData:(float*)data :(short)bits :(long)w :(long)h :(float)sx :(float)sy :(float)x :(float)y :(float)z :(BOOL)rgb;
-@property(readonly) float* fImage;
--(void)orientation:(float*)o; -(void)setOrientation:(float*)o; -(void)setOrigin:(float*)o;
--(void)copySUVfrom:(DCMPix*)p;
--(void)computeSliceLocation;
-@end
-extern void _N2LogExceptionImpl(NSException* e, BOOL logStack, const char* pf);
-'''
+interface = reslice_pixel_harness.HEADER
 pixel = r'''
-#import <Cocoa/Cocoa.h>
 #import "DCMPix.h"
 #import "Horos-Swift.h"
 #include <assert.h>
-void _N2LogExceptionImpl(NSException* e, BOOL logStack, const char* pf) { NSLog(@"%@", e); }
-@implementation DCMPix
-@synthesize ID, frameNo, Tot;
--(id)initWithData:(float*)data :(short)bits :(long)w :(long)h :(float)sx :(float)sy :(float)x :(float)y :(float)z :(BOOL)rgb {
- if((self=[super init])) {self.pwidth=w;self.pheight=h;self.pixelSpacingX=sx;self.pixelSpacingY=sy;
-  self.originX=x;self.originY=y;self.originZ=z;self.isRGB=rgb;_pixels=calloc(w*h,sizeof(float));
-  _cosines[0]=_cosines[4]=_cosines[8]=1;}
- return self;
-}
+''' + reslice_pixel_harness.IMPLEMENTATION + r'''
 -(float*)fImage{return _pixels;}
--(void)orientation:(float*)o{memcpy(o,_cosines,sizeof(_cosines));}
--(void)setOrientation:(float*)o{memcpy(_cosines,o,sizeof(_cosines));
- _cosines[6]=o[1]*o[5]-o[2]*o[4];_cosines[7]=o[2]*o[3]-o[0]*o[5];_cosines[8]=o[0]*o[4]-o[1]*o[3];}
--(void)setOrigin:(float*)o{self.originX=o[0];self.originY=o[1];self.originZ=o[2];}
--(void)copySUVfrom:(DCMPix*)p{}
--(void)computeSliceLocation{self.sliceLocation=self.originX*_cosines[6]+self.originY*_cosines[7]+self.originZ*_cosines[8];}
--(void)dealloc{free(_pixels);[_frameofReferenceUID release];[_modalityString release];[super dealloc];}
 @end
 '''
 driver = r'''
+static void verifyPatientCoordinates(void) {
+    enum { width = 7, height = 5, depth = 4, column = 4, line = 3 };
+    int checked[3] = {0}, wrong[3] = {0};
+    double maxError[3] = {0};
+    for (int oblique = 0; oblique < 2; oblique++) for (int descending = 0; descending < 2; descending++) {
+        float c = oblique ? 0.8f : 1, s = oblique ? 0.6f : 0;
+        float axes[] = {1,0,0, 0,c,s, 0,-s,c};
+        NSMutableArray *slices = [NSMutableArray array];
+        for (int k = 0; k < depth; k++) {
+            int z = descending ? depth-1-k : k;
+            DCMPix *p = [[[DCMPix alloc] initWithData:NULL :32 :width :height :0.5 :1.25
+                                               :20 :(-4-5*z*s) :(10+5*z*c) :NO] autorelease];
+            [p setOrientation:axes];
+            p.sliceInterval = descending ? -5 : 5;
+            p.anatomicalOrientation = TestAnatomyHead;
+            [p computeSliceLocation];
+            for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
+                p.fImage[y*width+x] = 100*z+10*y+x;
+            [slices addObject:p];
+        }
+        OrthogonalReslice *r = [[[OrthogonalReslice alloc] initWithOriginalDCMPixList:slices] autorelease];
+        for (int phase = 0; phase < 3; phase++) {
+            if (phase) [r flipVolume];
+            [r reslice:column :line];
+            for (int axis = 0; axis < 2; axis++) {
+                DCMPix *plane = (axis ? r.yReslicedDCMPixList : r.xReslicedDCMPixList).firstObject;
+                assert(plane.pwidth == (axis ? height : width) && plane.pheight == depth);
+                assert(plane.anatomicalOrientation == TestAnatomyHead);
+                float o[9];
+                [plane orientation:o];
+                double origin[] = {plane.originX, plane.originY, plane.originZ};
+                for (int row = 0; row < depth; row++) for (int u = 0; u < plane.pwidth; u++) {
+                    int x = axis ? column : u, y = axis ? u : line, z = phase == 1 ? row : depth-1-row;
+                    assert(plane.fImage[row*plane.pwidth+u] == 100*z+10*y+x);
+                    double expected[] = {20+0.5*x, -4+1.25*y*c-5*z*s, 10+1.25*y*s+5*z*c};
+                    double distance = 0;
+                    for (int j = 0; j < 3; j++) {
+                        double actual = origin[j] + u*plane.pixelSpacingX*o[j] + row*plane.pixelSpacingY*o[j+3];
+                        distance = hypot(distance, actual-expected[j]);
+                    }
+                    if (!(distance < 1e-4)) wrong[phase]++;
+                    maxError[phase] = fmax(maxError[phase], distance);
+                    checked[phase]++;
+                }
+            }
+        }
+        ((DCMPix *)slices.lastObject).anatomicalOrientation = TestAnatomyUnknown;
+        [r reslice:column :line];
+        assert(((DCMPix *)r.xReslicedDCMPixList.firstObject).anatomicalOrientation == TestAnatomyUnknown);
+        assert(((DCMPix *)r.yReslicedDCMPixList.firstObject).anatomicalOrientation == TestAnatomyUnknown);
+    }
+    for (int phase = 0; phase < 3; phase++) {
+        assert(checked[phase] == 192);
+        printf("%s: %s, %d/%d incorrect patient coordinates, max %.6g mm, all samples match\n",
+               wrong[phase] ? "FAIL" : "PASS", (const char*[]){"initial","flipped","restored"}[phase],
+               wrong[phase], checked[phase], maxError[phase]);
+    }
+    if (wrong[0] || wrong[1] || wrong[2]) exit(1);
+}
 int main(void){@autoreleasepool{
  NSUserDefaults *defaults=[[[NSUserDefaults alloc]initWithSuiteName:@"org.horosproject.scroll-preview-test"]autorelease];
  [defaults setVolatileDomain:@{} forName:NSArgumentDomain];
@@ -164,6 +191,7 @@ int main(void){@autoreleasepool{
   }
  }
  puts("PASS: production orthogonal reslicer, all rows/columns, both stack orders and endpoint clamps");
+ verifyPatientCoordinates();
 }}
 '''
 

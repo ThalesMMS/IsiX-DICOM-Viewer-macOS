@@ -80,13 +80,13 @@ else:
 if not rebuild:
     failures.append('-rebuild: is not in %s' % SERVICE)
 else:
-    save = rebuild.find('.saveAlbums(toPath: savedAlbumsPath)')
+    save = max(rebuild.find('.exportAlbumsFile(toPath: savedAlbumsPath)'), rebuild.find('.saveAlbums(toPath: savedAlbumsPath)'))
     reader = rebuild.find('albumsFileEntries(ofIndexAtPath:', save)
     if save < 0 or reader < 0:
         failures.append('-rebuild: does not read the albums from the verified copy when it saves them')
     else:
         window = rebuild[save:reader]
-        if '.managedObjectContext == nil' not in window and '!indexIsOpen' not in window:
+        if '.managedObjectContext == nil' not in window and '!indexIsOpen' not in window and 'indexIsOpen ? nil' not in window:
             failures.append('-rebuild: does not read the copy when there is no store to save the albums from')
         if 'lastPathComponent' not in window or 'recoveryFolder' not in window:
             failures.append('-rebuild: does not read the albums from the copy in its recovery folder')
@@ -112,6 +112,7 @@ elif 'removeItem(atPath: path)' in re.sub(r'if let path = \w+\.loadingFilePath\(
 # --- the reader, against real stores ------------------------------------------
 entry = block(albums, albums.find('func albumsFileEntry('))
 reader = block(albums, albums.find('func albumsFileEntries(ofIndexAtPath'))
+opener = block(albums, albums.find('func readIndex<Value>('))
 if not reader:
     failures.append('there is nothing that reads the albums of an index the database has not opened')
 if not entry:
@@ -245,7 +246,7 @@ if reader and entry:
             # File-private in the app; the driver is another file.
             # The entry is IsiXDatabase's AlbumsFileEntry, built from the album.
             (directory / 'reader.swift').write_text('import CoreData\nimport Foundation\nimport IsiXDatabase\n\n' + entry
-                                                    + '\n\n' + reader + '\n')
+                                                    + '\n\n' + reader + '\n\n' + opener + '\n')
             (directory / 'main.swift').write_text(DRIVER)
             binary = directory / 'rebuild-albums'
             built = subprocess.run(['xcrun', '--sdk', 'macosx', 'swiftc', '-target', 'arm64-apple-macos15.0',

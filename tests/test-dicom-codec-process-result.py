@@ -151,8 +151,8 @@ if current[:-1] != former:
     for want, got in zip(former, current):
         if want != got:
             failures.append('former %s, now %s' % (want, got))
-if current[-1:] != ['crashes=2']:
-    failures.append('a crashed compressing helper is not handed its files once per crash (decompressing ones never): %r'
+if current[-1:] != ['crashes=0']:
+    failures.append('a failed in-place conversion offered files for quarantine: %r'
                     % current[-1:])
 for failure in failures:
     print('FAIL: ' + failure)

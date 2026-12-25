@@ -18,7 +18,9 @@ Objective-C DataNodeIdentifier and checks, without DNS:
 3. the "AET@host" form reads each node with its own port;
 4. -isEqualToDictionary: matches a server of the preferences the same way;
 5. the comparison is symmetric and never equal across node classes;
-6. the comparator asks no Host (DNS) for either node.
+6. the comparator asks no Host (DNS) for either node, nor does that of two
+   shared databases, which compares the addresses their names are known to lead
+   to: with a resolver that takes 2 s it answers at once.
 
 And, in SourceList.swift, that the entered servers are matched
 to the listed nodes with that comparison, not by location against the
@@ -76,10 +78,11 @@ public class PrettyCell: NSObject { public var image: NSImage? }
 
 public func DataNodeIdentifierLogStackTrace(_ message: String) {}
 
-var hostLookups = 0
+var hostLookups = 0, hostDelay = 0.0
 extension Host {
     class func host(withAddressOrName name: NSString) -> Host {
         hostLookups += 1
+        Thread.sleep(forTimeInterval: hostDelay)
         return Host(address: name as String)
     }
 }
@@ -189,6 +192,24 @@ expect(!entered.isEqual(to: database) && !database.isEqual(to: entered), "a DICO
 hostLookups = 0
 for a in all { for b in all { _ = a.isEqual(to: b) } }
 expect(hostLookups == 0, "the DICOM node comparison asked Host for \(hostLookups) lookups")
+
+func shared(_ location: String?, _ port: UInt = 8780, _ addresses: [String] = []) -> RemoteDatabaseNodeIdentifier {
+    let node = RemoteDatabaseNodeIdentifier.remoteDatabaseNodeIdentifier(withLocation: location, port: port, description: "db", dictionary: nil) as! RemoteDatabaseNodeIdentifier
+    node.addresses = addresses
+    return node
+}
+hostDelay = 2
+let started = Date()
+let away = shared("away.example.org"), ward = shared("Ward.local", 0, ["fe80::9", "10.0.0.9"])
+same(away, away, "a shared database and itself")
+differ(away, shared("10.0.0.9"), "a name that does not resolve and an address")
+same(ward, shared("ward.local."), "a shared database and its name in another case")
+same(ward, shared("10.0.0.9"), "a shared database entered by name and its address")
+differ(ward, shared("10.0.0.8"), "a shared database entered by name and another address")
+differ(ward, shared("10.0.0.9", 8781), "shared databases on two ports")
+differ(shared(nil), shared(nil), "two unresolved shared databases")
+expect(hostLookups == 0, "the comparison of shared databases asked Host for \(hostLookups) lookups")
+expect(Date().timeIntervalSince(started) < 0.05, "the comparison of shared databases waits for the resolver")
 
 print(failed ? "failed" : "ok")
 '''

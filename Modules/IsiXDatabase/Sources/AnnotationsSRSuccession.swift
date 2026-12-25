@@ -9,6 +9,23 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import Synchronization
+
+/// One gate per operation. A persistent row has the same URI on each context
+/// that can re-enter while indexing its new archive. No lock spans a write.
+public final class StudyArchiveGate: Sendable {
+    private let active = Mutex<Set<URL>>([])
+
+    public init() {}
+
+    public func enter(_ study: URL) -> Bool {
+        active.withLock { $0.insert(study).inserted }
+    }
+
+    public func leave(_ study: URL) {
+        active.withLock { _ = $0.remove(study) }
+    }
+}
 
 /// Which of a study's annotations SRs give way to the one just written.
 ///
@@ -65,6 +82,16 @@ public enum AnnotationsSRSuccession {
         }
     }
 
+    /// The content date of an annotations SR written at `now` over the study's
+    /// latest one, dated `latest`: later than it by a second at least, the
+    /// precision of the dates in the database. What is written here was made
+    /// from that latest SR, whatever the clocks say; one received from a computer
+    /// ahead of this one - its clock, or its time zone when the SR does not say
+    /// it - would otherwise be read back over each edit made here.
+    public static func contentDate(writtenAt now: Date, over latest: Date?) -> Date {
+        latest.map { max(now, $0.addingTimeInterval(1)) } ?? now
+    }
+
     /// Whether a series is the app's annotations SR series.
     public static func isAnnotationsSeries(id: Int32?, name: String?, isStructuredReport: Bool) -> Bool {
         id == seriesID && name == seriesName && isStructuredReport
@@ -99,6 +126,20 @@ public enum AnnotationsSRSuccession {
         let latest = rows.filter { isAnnotations($0) && normalized($0.path) != nil }
             .reduce(new) { latest, row in isOlder(latest, than: row) ? row : latest }
         return superseded(by: latest.id, among: rows)
+    }
+
+    /// The annotations SR, of those an import has just put in the study, that
+    /// can say what the study does not have although a later one is read back:
+    /// the most recent of `received`, when the study had that later one before.
+    /// Nil when the one read back came too. Of SRs that come together, as with a
+    /// study imported whole or an index made again, the last speaks for all: the
+    /// others can be its own earlier versions, and would bring back what was
+    /// taken out since.
+    public static func earlierArrival<ID: Hashable>(of received: Set<ID>, among rows: [Row<ID>]) -> ID? {
+        let rows = rows.filter { isAnnotations($0) && normalized($0.path) != nil }
+        func latest(_ rows: [Row<ID>]) -> Row<ID>? { rows.dropFirst().reduce(rows.first) { latest, row in latest.map { isOlder($0, than: row) ? row : $0 } } }
+        guard let read = latest(rows), !received.contains(read.id) else { return nil }
+        return latest(rows.filter { received.contains($0.id) })?.id
     }
 
     private static func isAnnotations<ID>(_ row: Row<ID>) -> Bool {

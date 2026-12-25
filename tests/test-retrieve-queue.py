@@ -9,7 +9,8 @@ threads wait their turn and one cancelled while waiting leaves the line.
 Activity moves a waiting retrieve to the top, up or down without touching
 those under way, a moved retrieve keeps its place as the others end, a waiting
 thread hears its place each time it changes, and a name given to a retrieve
-lasts until it ends. Move to Top starts a waiting retrieve ahead of those
+lasts until it ends. A dragged row is found by its retrieve when it is dropped,
+whatever ended above it, and refused once it no longer waits. Move to Top starts a waiting retrieve ahead of those
 under way: the one started last yields and resumes right after it, in
 Sequential and in Parallel with a limit, nothing yields in Parallel without
 one, and a request to yield that is no longer needed is withdrawn; a real
@@ -201,6 +202,35 @@ check(RetrieveQueue.index(ofRow: 1, droppedAbove: 2, waits: waits) == 0, "droppe
 var d = RetrieveQueue.State()
 _ = (1...4).map { d.submit($0, explicitlyQueued: false, policy: sequential) }
 check(d.move(4, to: RetrieveQueue.index(ofRow: 3, droppedAbove: 1, waits: [false, true, true, true])) && d.waiting.map { $0.id } == [4, 2, 3], "a row dragged to the top goes first")
+// The dragged retrieve is found by its ticket: a row above that ends during the
+// drag moves the others up, and the row it was picked up from is another's.
+var g = RetrieveQueue.State()
+_ = (1...4).map { g.submit($0, explicitlyQueued: false, policy: limit2) }
+_ = g.submit(5, explicitlyQueued: false, policy: limit2)
+var list = [1, 2, 3, 4, 5]
+func waitingRows() -> [Int?] { list.map { g.position($0) == nil ? nil : $0 } }
+check(RetrieveQueue.row(ofTicket: 4, waiting: waitingRows()) == 3, "without a change, the row it was picked up from")
+let pickedUp = 3
+_ = g.remove(1, policy: limit2)
+list.removeFirst()
+let now = RetrieveQueue.row(ofTicket: 4, waiting: waitingRows())
+check(now == 2 && list[pickedUp] == 5, "a row above ended: the dragged retrieve is found one row up, where it was is another")
+check(g.move(4, to: RetrieveQueue.index(ofRow: now ?? -1, droppedAbove: 4, waits: waitingRows().map { $0 != nil })) && g.waiting.map { $0.id } == [5, 4], "and it is the one that moves")
+check(RetrieveQueue.row(ofTicket: 3, waiting: waitingRows()) == nil, "one that started during the drag has no row to drop")
+_ = g.remove(4, policy: limit2)
+list.removeAll { $0 == 4 }
+check(RetrieveQueue.row(ofTicket: 4, waiting: waitingRows()) == nil && g.waiting.map { $0.id } == [5], "nor has one that ended")
+
+// Retrieve & View starts the waiting retrieve that brings the study ahead of
+// the one under way; it finds none under way, unknown or ended.
+UserDefaults.standard.setVolatileDomain([RetrieveQueue.modeKey: 1], forName: UserDefaults.argumentDomain)
+let brings = ["a", "b", "c"].map { shared.ticket(explicitlyQueued: false, contents: [$0, $0 + "2"]) }
+check(!shared.startAhead(whatBrings: "a") && !shared.startAhead(whatBrings: "d"), "nothing waits with that study")
+check(shared.startAhead(whatBrings: "c2") && shared.position(of: brings[2]) == 1 && shared.mustYield(brings[0]), "the study to be seen goes ahead")
+shared.finish(brings[2])
+check(!shared.startAhead(whatBrings: "c") && !shared.mustYield(brings[0]), "ended, it is forgotten")
+shared.finish(brings[0])
+shared.finish(brings[1])
 
 // The shared queue in Sequential: Move to Top on the third, names, and the
 // place a waiting thread hears.
@@ -347,15 +377,16 @@ with tempfile.TemporaryDirectory(prefix='horos-retrieve-queue-') as directory:
 controller = class_text('QueryController')
 for needle, what in [
     ('if showGUI && !forViewing && !onlyIfNotAvailable {', 'only the retrieves asked for in the window are queued'),
-    ('RetrieveQueue.shared.ticket(explicitlyQueued: explicitlyQueued)', 'a ticket per retrieve'),
-    ('self.performQueuedRetrieve(items.items, ticket: ticket, status: status)', 'the thread waits for its turn'),
+    ('RetrieveQueue.shared.ticket(explicitlyQueued: explicitlyQueued,', 'a ticket per retrieve'),
+    ('self.performQueuedRetrieve(items.items, to: destination, ticket: ticket, status: status)', 'the thread waits for its turn'),
+    ('let destination = windowState.sendToNode', 'the destination is the one the menu shows at the click'),
     ('queue.waitForTurn(ticket, whileWaiting:', 'performQueuedRetrieve: waits'),
     ('queue.finish(ticket)', 'performQueuedRetrieve: makes room'),
     ('let back = queue.runTurn(ticket, start: { configure, transfer in', 'performQueuedRetrieve: the transfer has a thread of its own each turn'),
     ('ActivityThread.startUnlisted(name: retrieve.name ?? "", configure: { thread in', 'the thread of a transfer is not a second line in Activity'),
     ('thread.status = retrieve.status', 'the thread of a transfer begins with what the line shows'),
     ('}, resumes: { !turns.remaining.isEmpty }) {', 'a retrieve with nothing left to ask for does not go back in line'),
-    ('self.performRetrieve(handed.items, turns: turns, getRefusals: getRefusals)', 'each turn knows what the ones before it ended'),
+    ('self.performRetrieve(handed.items, to: destination, turns: turns, getRefusals: getRefusals)', 'each turn knows what the ones before it ended'),
     ('guard back else { break }', 'a retrieve that yielded waits for its turn again'),
     ('RetrieveQueueActivity.resumingStatus(status, position: position)', 'a line that yielded says it waits to resume'),
     ('node?.setShowErrorMessage(false)', 'a transfer cancelled to yield raises no cancellation notice'),
@@ -369,8 +400,20 @@ for needle, what in [
     if needle not in controller:
         failures.append(f'QueryController: {what}')
 queued = controller[controller.index('nonisolated func performQueuedRetrieve('):controller.index('public nonisolated func performRetrieve(_ array: [Any]!)')]
-if queued.index('queue.finish(ticket)') < queued.index('self.performRetrieve(handed.items, turns: turns, getRefusals: getRefusals)'):
+if queued.index('queue.finish(ticket)') < queued.index('self.performRetrieve(handed.items, to: destination, turns: turns, getRefusals: getRefusals)'):
     failures.append('performQueuedRetrieve: makes room before its retrieve ends')
+
+# The menu may change, and the list of nodes with it, between the request and
+# the turn: what asks the nodes takes the destination it is given, and reads
+# neither.
+asks = controller[controller.index('private nonisolated func askNodes('):]
+asks = asks[:asks.index('nonisolated func studyOfSeries(')]
+if 'if let destination {\n                        dictionary["moveDestination"] = destination[DICOMNode.Key.aeTitle]?.object' not in asks \
+        or 'sendTo' in asks or 'DICOMNodeService' in asks or 'for given: [Any], to destination: DICOMNode?' not in asks:
+    failures.append('QueryController: a retrieve that waited goes where the menu says at its turn, not at the click')
+if 'sendToPopup.lastItem?.representedObject = node' not in controller \
+        or 'state.sendToNode = sendToPopup?.selectedItem?.representedObject as? DICOMNode' not in controller:
+    failures.append('QueryController: the menu keeps the place of a destination, not the node')
 
 for needle, what in [
     ('thread.threadDictionary[RetrieveQueue.threadKey] = ticket', 'Activity finds the ticket of a queued line'),
@@ -386,6 +429,8 @@ if 'RetrieveQueueActivity.menu(for: thread)' not in activity or 'NSMenu.popUpCon
 for needle, what in [
     ('RetrieveQueue.arranged(rows, position: queuePosition)', 'the rows follow the line'),
     ('pasteboardWriterForRow row: Int', 'a waiting row can be dragged'),
+    ('item.setString(String(ticket.id), forType: Self.queuedRowType)', 'a drag carries the retrieve, not the number of its row'),
+    ('RetrieveQueue.row(ofTicket: id, waiting: _cells.map { ($0 as? ThreadCell).flatMap(waitingTicket)?.id })', 'a drop finds the row the dragged retrieve has now'),
     ('validateDrop info: NSDraggingInfo', 'a drop is checked'),
     ('RetrieveQueue.shared.move(ticket, toIndex: RetrieveQueue.index(ofRow: dragged, droppedAbove: row, waits: waits))', 'a drop moves the retrieve in the line'),
     ('registerForDraggedTypes([Self.queuedRowType])', 'the list takes its own rows'),

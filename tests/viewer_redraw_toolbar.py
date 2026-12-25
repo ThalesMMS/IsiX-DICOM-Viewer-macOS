@@ -107,7 +107,7 @@ def program(folder, revision, class_methods, main):
     source = (read('Horos/Sources/ViewerController.m') or b'').decode('latin1')  # empty once the class is Swift
     policy = (ROOT / 'Horos/Sources/ToolbarPolicy.swift').read_text()
     policy_method = re.search(r'    @objc\(shouldKeepDetachedToolbarVisibleWhenFullScreen:\)\n    public static func shouldKeepDetachedToolbarVisible[^}]+}', policy).group(0)
-    swift = ['import Foundation\n@objc(HorosToolbarPolicy) final class ToolbarPolicy: NSObject {\n' + policy_method + '\n}\n']
+    swift = ['import Foundation\n@objc(HorosToolbarPolicy) final class ToolbarPolicy: NSObject {\n    nonisolated(unsafe) static var viewerToolbarHidden = false\n' + policy_method + '\n}\n']
     viewer = '@implementation ViewerController\n' + class_methods + '\n'
     if '- (void) redrawToolbar\n' in source:
         start = source.index('- (void) redrawToolbar\n')

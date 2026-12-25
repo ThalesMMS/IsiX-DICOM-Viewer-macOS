@@ -176,6 +176,14 @@
       "sourcePath": "COPYRIGHT",
       "path": "ThirdPartyLicenses/DCMTK/COPYRIGHT",
       "sha256": "6c8ade56fa8742607397cf1652ce18d04a94c97b2d7d68fe69ebd407b1f214a0"
+    },
+    {
+      "id": "DcmSwift/LICENSE",
+      "repository": "https://github.com/OPALE-dev/DcmSwift",
+      "commit": "486c13095ab90678634c88994b9f700253b5cfdb",
+      "sourcePath": "LICENSE",
+      "path": "ThirdPartyLicenses/DcmSwift/LICENSE",
+      "sha256": "303e04699090b55f4ec4dc1bc02e8789d9f0b8a0d55a1a7a916fec7265083f59"
     }
   ],
   "embeddedOrigins": [
@@ -969,6 +977,70 @@
         "Source/MediaStorageAndFileFormat/gdcmSplitGridFilter.cxx": "d4bdab89e1393553c57934c8ef8be2695bdfd1345340e1321868e5248fe2438c"
       },
       "license": "BSD-3-Clause"
+    },
+    {
+      "id": "dcmswift-ports",
+      "mode": "port",
+      "repository": "https://github.com/OPALE-dev/DcmSwift",
+      "commit": "486c13095ab90678634c88994b9f700253b5cfdb",
+      "sourcePaths": [
+        "Sources/DcmSwift/Data/DICOMBinaryComparison.swift",
+        "Sources/DcmSwift/Imaging/Codecs/JPEG/JPEGArithmetic.swift",
+        "Sources/DcmSwift/Imaging/Codecs/JPEG/JPEGIDCT.swift",
+        "Sources/DcmSwift/Imaging/Codecs/JPEG2000/JPEG2000ComponentTransform.swift",
+        "Sources/DcmSwift/Imaging/DICOMColorPalette.swift",
+        "Sources/DcmSwift/Imaging/DICOMColorPaletteTables.swift",
+        "Sources/DcmSwift/Imaging/DICOMOverlayPlane.swift",
+        "Sources/DcmSwift/Network/Transport/DICOMPDUTrace.swift",
+        "Sources/DcmSwift/Security/DICOMDigitalSignature.swift",
+        "Sources/DcmSwift/Semantic/DICOMDicomizedImage+ImageIO.swift",
+        "Sources/DcmSwift/Semantic/DICOMDicomizedImage.swift",
+        "Sources/DcmSwift/Semantic/DICOMRadiationDoseReport.swift",
+        "Sources/DcmSwift/Semantic/DICOMReportCDA.swift",
+        "Sources/DcmSwift/Web/DICOMwebHTTPTrace.swift",
+        "Sources/DcmSwiftArchiveConformance/DICOMArchiveConformance.swift"
+      ],
+      "destinationPatterns": [
+        "Sources/DicomCore/DicomDicomizedImage+ImageIO.swift",
+        "Sources/DicomCore/DicomDicomizedImage.swift",
+        "Sources/DicomCore/DicomDigitalSignatureMAC.swift",
+        "Sources/DicomCore/DicomDigitalSignatureVerifier.swift",
+        "Sources/DicomCore/DicomJPEGFrameHeader.swift",
+        "Sources/DicomCore/DicomOverlayPlane.swift",
+        "Sources/DicomCore/DicomPDUTracingTransport.swift",
+        "Sources/DicomCore/DicomProviderConformance.swift",
+        "Sources/DicomCore/DicomWellKnownColorPalette+Tables.swift",
+        "Sources/DicomCore/DicomWellKnownColorPalette.swift",
+        "Sources/DicomCore/StructuredReporting/DicomRadiationDoseReport.swift",
+        "Sources/DicomData/DicomBinaryComparison.swift",
+        "Sources/DicomJPEG/DSP/JLIIntegerIDCT.swift",
+        "Sources/DicomJPEG/Entropy/JLIArithmeticDecoder.swift",
+        "Sources/DicomJPEG2000/Codec/J2KPart2ComponentWavelet.swift",
+        "Sources/DicomWebClient/DicomWebHTTPTraceRecord.swift",
+        "Sources/HL7v3CDA/Transform/CDAStructuredReportTransformer.swift"
+      ],
+      "materials": [
+        "DcmSwift/LICENSE"
+      ],
+      "licenseStatus": "materials-preserved",
+      "sourceFiles": {
+        "Sources/DcmSwift/Data/DICOMBinaryComparison.swift": "c815609899d8dfcbdaa2712eef1a3915056ec350acbdd10e3db7846380c6fa94",
+        "Sources/DcmSwift/Imaging/Codecs/JPEG/JPEGArithmetic.swift": "7c73d452079dcb69613b6380a93cbef92f3b874887776fef451b735f4e2e9804",
+        "Sources/DcmSwift/Imaging/Codecs/JPEG/JPEGIDCT.swift": "27befdf67bc9c9ca0a13e28e0e8c5dd8b4cf3cd7ca9a0d7ee38603618acb89cf",
+        "Sources/DcmSwift/Imaging/Codecs/JPEG2000/JPEG2000ComponentTransform.swift": "6bac203d5ea20a0bf3963a31dbf51e7156bd13e2178fdbdd098f9ef1b5b7ab25",
+        "Sources/DcmSwift/Imaging/DICOMColorPalette.swift": "95068d9e3c5053b10312e8e819b09373a9afff0235783c951fd35f9d10f28210",
+        "Sources/DcmSwift/Imaging/DICOMColorPaletteTables.swift": "a435876bd7244226f807a38ae5ef4821ee470545cb4b30ae723bcf2152029c45",
+        "Sources/DcmSwift/Imaging/DICOMOverlayPlane.swift": "590881318345bf51795378ffc804248c650f9577e58d383a0580b0a885526271",
+        "Sources/DcmSwift/Network/Transport/DICOMPDUTrace.swift": "2f48054655252c7ba51ceb144392ee68172dbe815662e3e18dd7d498bfcbb9cb",
+        "Sources/DcmSwift/Security/DICOMDigitalSignature.swift": "fcaca63fef84aa93116749f51b0fbeac3a15598c6abab26895055ceb2022662d",
+        "Sources/DcmSwift/Semantic/DICOMDicomizedImage+ImageIO.swift": "394bcf029311b8f83bae0c4ede0e1f70bcdeb7526004edcaec738bbb858a9de6",
+        "Sources/DcmSwift/Semantic/DICOMDicomizedImage.swift": "ca6707fa897261cdbe9798b66edb11f81122b9e00c07f4cf345fd23a41f879ae",
+        "Sources/DcmSwift/Semantic/DICOMRadiationDoseReport.swift": "f213398532606ab7197c137f0cb4ef13b8d85c2581a7803278b2bcd78e2b54f0",
+        "Sources/DcmSwift/Semantic/DICOMReportCDA.swift": "c8bd2ad68cb58fa6ffbc8c2256866d64b69c1f7b49cae530b173963d2b9acb17",
+        "Sources/DcmSwift/Web/DICOMwebHTTPTrace.swift": "ab1d4c9592606b03c908466d88aa24c90c7f99ad866373a2871da05a350817f2",
+        "Sources/DcmSwiftArchiveConformance/DICOMArchiveConformance.swift": "2db72588f2685800451dbf65f23d8e6f33e766348f265d560423c690683e98d8"
+      },
+      "license": "MIT"
     }
   ],
   "localIncorporations": [

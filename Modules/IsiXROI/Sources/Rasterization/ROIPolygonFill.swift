@@ -180,41 +180,41 @@ func clamped(_ value: Int, _ low: Int, _ high: Int) -> Int {
 /// The scanline fill of a polygon on a plane: inside or outside it, with a
 /// threshold, a value set or added, or the pixels a restore copy holds.
 public enum ROIPolygonFill {
-    /// Fills `polygon` on `plane`, as -[DCMPix fillROI:...] did through
-    /// ras_FillPolygon. With `restore`, the pixels inside come back from the
-    /// copy `restoreImage` gives for a slice (a slice for an axial plane, the
-    /// plane's row otherwise); a row without one is left as it is.
+    /// Fills `polygon` or its complement on the entire `plane`. An empty
+    /// polygon leaves the whole plane outside. With `restore`, inside pixels
+    /// come from the copy `restoreImage` gives for a slice (the stack index
+    /// for an axial plane, the row otherwise). A missing copy leaves that row unchanged.
     public static func fill(_ polygon: [ROIPixelPoint], on plane: ROIPlane,
                             minimum: Float, maximum: Float, outside: Bool, value: Float, addition: Bool,
                             restore: Bool, restoreImage: (Int) -> UnsafeMutablePointer<Float>?,
                             outOfRange: (Int, Int) -> Void = { _, _ in }) {
         guard plane.isValid else { return }
         let limit = plane.rowLength
+        // The scanline includes the bottom edge. Only rows it skips are
+        // entirely outside, including when the polygon has no active edges.
+        var nextRow = 0
+        func paintRows(before end: Int) {
+            while nextRow < end {
+                plane.paint(row: nextRow, from: 0, count: limit, minimum: minimum, maximum: maximum, value: value, addition: addition)
+                nextRow += 1
+            }
+        }
         ROIScanline.forEachRow(of: polygon, rows: plane.rowCount, outOfRange: outOfRange) { y, row in
             let columns = row.baseAddress!, n = row.count
             if outside {
-                var i = 0
-                while i < n {
-                    var start: Int, end: Int
-                    if i == 0 {
-                        start = 0
-                        end = clamped(columns[0], 0, limit)
-                        i = -1
-                    } else {
-                        start = clamped(columns[i] &+ 1, 0, limit)
-                        end = i == n - 1 ? limit : columns[i + 1]
-                        end = clamped(end, 0, limit)
-                    }
-                    plane.paint(row: y, from: start, count: end - start, minimum: minimum, maximum: maximum, value: value, addition: addition)
-                    i += 2
-                }
-                return
+                paintRows(before: y)
+                nextRow = y + 1
             }
-            var i = 0
+            var i = 0, nextColumn = 0
             while i < n {
                 defer { i += 2 }
                 let start = clamped(columns[i], 0, limit)
                 let end = clamped(columns[i + 1], 0, limit - 1)  // inclusive: never into the next row
+                if outside {
+                    plane.paint(row: y, from: nextColumn, count: start - nextColumn, minimum: minimum, maximum: maximum, value: value, addition: addition)
+                    nextColumn = end + 1
+                    continue
+                }
                 var source: UnsafeMutablePointer<Float>?
                 if restore {
                     let slice = plane.orientation == 2 ? plane.stackNo : y
@@ -254,7 +254,11 @@ public enum ROIPolygonFill {
                     }
                 }
             }
+            if outside {
+                plane.paint(row: y, from: nextColumn, count: limit - nextColumn, minimum: minimum, maximum: maximum, value: value, addition: addition)
+            }
         }
+        if outside { paintRows(before: plane.rowCount) }
     }
 
     /// The values and locations of the pixels inside `polygon` on an image

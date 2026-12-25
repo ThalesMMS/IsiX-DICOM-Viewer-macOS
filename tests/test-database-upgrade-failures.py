@@ -38,6 +38,12 @@ Database.sql.
 8. The activity history is copied in batches, and a batch that does not save stops
    neither the others nor the upgrade: the failure is logged, with how many entries
    stayed behind in the former index, and the new index has nothing pending.
+9. A disk that filled during the copy made every study after that point one of the
+   "corrupted" ones, and the incomplete index took the place of the good one. A
+   save that fails for the disk, of the studies or of the history, now stops the
+   upgrade, and its error path says so and rebuilds nothing. Disposable images of
+   HFS+ and APFS, which give different errors, are filled for real;
+   tests/test-database-upgrade-stores.py runs the whole upgrade on them.
 
 The helpers run compiled from the source with xcrun swiftc, against a real
 SQLite store; the upgrade method itself needs the application around it, so
@@ -50,12 +56,17 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from disk_images import small_volume  # noqa: E402
+
 root = Path(__file__).resolve().parents[1]
 revision = sys.argv[1] if len(sys.argv) > 1 else None
 failures = []
 SOURCE = 'Horos/Sources/DatabaseModelUpgrade.swift'
 # Where the upgrade was until it became a type of its own.
 FORMER_SOURCE = 'Horos/Sources/DicomDatabase+Other.swift'
+# What of the module the helpers ask, compiled beside them.
+STORAGE_FAILURE = root / 'Modules/IsiXDatabase/Sources/IndexStorageFailure.swift'
 
 
 def read():
@@ -117,6 +128,10 @@ if upgrade:
     tail = upgrade[handler:]
     if handler < 0 or 'HorosAlertPanel.run(' not in tail or '.rebuild(true)' not in tail:
         failures.append('the error path of the upgrade no longer warns and rebuilds; this test needs a new look')
+    for call in ('try saveUpgradeBatch(', 'try copyUpgradeLogEntries('):
+        stopped = catch_after(upgrade, call)
+        if stopped is None or '.raise()' not in stopped:
+            failures.append('a disk that fills during the copy does not stop the upgrade: %s' % call)
 
 failure = private_function(text, 'upgradeFailure')
 if failure is None or 'raise' in failure:
@@ -294,7 +309,7 @@ func run(_ label: String, _ studies: [NSManagedObject], raisingOnRetry: Set<Stri
     }
     for study in studies { _ = copy(study) }
     pass = 1
-    saveUpgradeBatch(context, studies, problems: problems, copy: copy,
+    try! saveUpgradeBatch(context, studies, problems: problems, copy: copy,
                      name: { upgradeProblemName($0.value(forKey: "name")) })
     emit("\\(label).problems", (problems as! [String]).joined(separator: ","))
     emit("\\(label).pending", "\\(context.insertedObjects.count)")
@@ -334,7 +349,7 @@ if batch is not None and name is not None and leftovers is not None:
         binary = directory / 'upgrade-failures'
         built = subprocess.run(['xcrun', '--sdk', 'macosx', 'swiftc', '-o', str(binary),
                                 str(directory / 'doubles.swift'), str(directory / 'helpers.swift'),
-                                str(directory / 'main.swift')], capture_output=True, text=True)
+                                str(directory / 'main.swift'), str(STORAGE_FAILURE)], capture_output=True, text=True)
         if built.returncode != 0:
             failures.append('the upgrade helpers do not compile:\n%s' % built.stderr[-1500:])
         else:
@@ -714,7 +729,7 @@ try! old.save()
 old.reset()
 
 let new = context(logEntryModel(messageRequired: true), folder.appendingPathComponent("upgraded.sql"))
-copyUpgradeLogEntries(from: old, to: new, batchSize: 2)
+try! copyUpgradeLogEntries(from: old, to: new, batchSize: 2)
 emit("pending", "\\(new.hasChanges)")
 
 let check = NSManagedObjectContext()
@@ -727,7 +742,7 @@ let none = NSManagedObjectModel()
 let bare = NSPersistentStoreCoordinator(managedObjectModel: none)
 let bareContext = NSManagedObjectContext()
 bareContext.persistentStoreCoordinator = bare
-copyUpgradeLogEntries(from: bareContext, to: new)
+try! copyUpgradeLogEntries(from: bareContext, to: new)
 emit("end", "reached")
 '''
 
@@ -754,7 +769,7 @@ else:
         binary = directory / 'upgrade-history'
         built = subprocess.run(['xcrun', '--sdk', 'macosx', 'swiftc', '-o', str(binary),
                                 str(directory / 'doubles.swift'), str(directory / 'helpers.swift'),
-                                str(directory / 'main.swift')], capture_output=True, text=True)
+                                str(directory / 'main.swift'), str(STORAGE_FAILURE)], capture_output=True, text=True)
         if built.returncode != 0:
             failures.append('the history helper does not compile:\n%s' % built.stderr[-1500:])
         else:
@@ -777,6 +792,120 @@ else:
         if not any('lacks 2 activity entries' in line for line in history_logged):
             failures.append('the entries that stayed behind were not logged: %r' % history_logged[-3:])
 
+# --- 9. a disk that fills during the copy --------------------------------------
+STORAGE_DRIVER = '''
+import CoreData
+import Foundation
+
+func emit(_ key: String, _ value: String) { print("\\(key)\\t\\(value)") }
+
+func entity(_ name: String, _ text: String, _ data: String) -> NSEntityDescription {
+    let entity = NSEntityDescription()
+    entity.name = name
+    entity.properties = [(text, NSAttributeType.stringAttributeType), (data, .binaryDataAttributeType)].map { name, type in
+        let attribute = NSAttributeDescription()
+        attribute.name = name
+        attribute.attributeType = type
+        attribute.isOptional = true
+        return attribute
+    }
+    return entity
+}
+let model = NSManagedObjectModel()
+model.entities = [entity("Study", "name", "windowsState"), entity("LogEntry", "message", "detail")]
+
+func context(_ url: URL?) -> NSManagedObjectContext {
+    let coordinator = NSPersistentStoreCoordinator(managedObjectModel: model)
+    try! coordinator.addPersistentStore(ofType: url == nil ? NSInMemoryStoreType : NSSQLiteStoreType, configurationName: nil, at: url,
+                                        options: url == nil ? nil : [NSSQLitePragmasOption: ["journal_mode": "delete"]])
+    let context = NSManagedObjectContext()
+    context.persistentStoreCoordinator = coordinator
+    context.undoManager = nil
+    return context
+}
+
+let volume = URL(fileURLWithPath: CommandLine.arguments[1])
+
+// Ten batches of 6 MB for a volume of 32 MB.
+let old = context(nil)
+for n in 0..<600 {
+    let study = NSEntityDescription.insertNewObject(forEntityName: "Study", into: old)
+    study.setValue("study \\(n)", forKey: "name")
+}
+for n in 0..<20 {
+    let entry = NSEntityDescription.insertNewObject(forEntityName: "LogEntry", into: old)
+    entry.setValue("entry \\(n)", forKey: "message")
+    entry.setValue(Data(repeating: 7, count: 100_000), forKey: "detail")
+}
+try! old.save()
+let studies = try! old.fetch(NSFetchRequest<NSManagedObject>(entityName: "Study"))
+
+let history = context(volume.appendingPathComponent("history.sql"))
+let new = context(volume.appendingPathComponent("Database3.sql"))
+let problems = NSMutableArray()
+func copy(_ study: NSManagedObject) -> Bool {
+    let row = NSEntityDescription.insertNewObject(forEntityName: "Study", into: new)
+    row.setValue(study.value(forKey: "name"), forKey: "name")
+    row.setValue(Data(repeating: 7, count: 60_000), forKey: "windowsState")
+    return true
+}
+
+func cause(_ error: Error) -> String { return IndexStorageFailure(error).map { "\\($0)" } ?? "\\(error)" }
+var stopped = "no"
+for start in stride(from: 0, to: studies.count, by: 100) where stopped == "no" {
+    let batch = Array(studies[start..<start + 100])
+    for study in batch { _ = copy(study) }
+    do {
+        try saveUpgradeBatch(new, batch, problems: problems, copy: copy, name: { $0.value(forKey: "name") as! String })
+    } catch {
+        stopped = cause(error)
+    }
+}
+emit("studies.stopped", stopped)
+emit("studies.listed", "\\(problems.count)")
+
+// What is left of the disk goes, and the history finds it full.
+let filler = open(volume.appendingPathComponent("filler").path, O_WRONLY | O_CREAT, 0o600)
+for size in [65536, 4096, 512] {
+    let block = [UInt8](repeating: 7, count: size)
+    while write(filler, block, size) == size {}
+}
+close(filler)
+stopped = "no"
+do {
+    try copyUpgradeLogEntries(from: old, to: history, batchSize: 5)
+} catch {
+    stopped = cause(error)
+}
+emit("history.stopped", stopped)
+'''
+
+if batch is not None and history_helper is not None and attribute_names is not None:
+    with tempfile.TemporaryDirectory(prefix='horos-upgrade-storage-') as directory:
+        directory = Path(directory)
+        (directory / 'doubles.swift').write_text(DOUBLES)
+        helpers = '\n'.join((attribute_names, batch, history_helper)).replace('private func ', 'func ')
+        (directory / 'helpers.swift').write_text('import CoreData\nimport Foundation\n\n' + helpers)
+        (directory / 'main.swift').write_text(STORAGE_DRIVER)
+        binary = directory / 'upgrade-storage'
+        built = subprocess.run(['xcrun', '--sdk', 'macosx', 'swiftc', '-suppress-warnings', '-o', str(binary),
+                                str(directory / 'doubles.swift'), str(directory / 'helpers.swift'),
+                                str(directory / 'main.swift'), str(STORAGE_FAILURE)], capture_output=True, text=True)
+        if built.returncode != 0:
+            failures.append('the storage driver does not compile:\n%s' % built.stderr[-1500:])
+        else:
+            for format in ('HFS+', 'APFS'):
+                with small_volume(directory, format) as volume:
+                    run = subprocess.run([str(binary), str(volume)], capture_output=True, text=True, timeout=120)
+                found = dict(line.split('\t', 1) for line in run.stdout.splitlines() if '\t' in line)
+                if run.returncode != 0:
+                    failures.append('%s, the storage driver failed: %s' % (format, run.stderr[-800:]))
+                # No study is listed as corrupted, and the disk is the cause given. With not a
+                # byte left, SQLite cannot open its journal, and says only that.
+                for key, want in {'studies.stopped': ('noSpace',), 'studies.listed': ('0',), 'history.stopped': ('noSpace', 'noAccess')}.items():
+                    if found.get(key) not in want:
+                        failures.append('full disk, %s, %s: %r, expected %r' % (format, key, found.get(key), want))
+
 for failure in failures:
     print('FAIL: %s' % failure)
 if failures:
@@ -785,4 +914,5 @@ print('ok: an index that cannot be read or written stops the upgrade before the 
       'does not save is saved study by study with the others kept, the leftovers of Database3.sql go, '
       'each study is copied once a hundred at a time, a rename that fails puts Database.sql back, '
       'a study keeps the copies of its own albums, found by identity even when two share a name, '
-      'while an album not found is logged, and a batch of the activity history that does not save is logged and stops nothing')
+      'while an album not found is logged, and a batch of the activity history that does not save is logged and stops nothing, '
+      'and a disk that fills, of HFS+ or APFS, stops the upgrade with no study listed as corrupted')

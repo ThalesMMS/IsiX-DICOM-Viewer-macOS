@@ -331,10 +331,12 @@ extension TemporaryPreferenceTests {
 
                 // A viewer enters full screen and leaves it.
                 var viewer: NSObject? = NSObject()
+                #expect(!holds.isHeld(propagation, by: viewer!))
                 holds.hold(propagation, at: false, keptBy: viewer!)
                 #expect(!defaults[propagation])
+                #expect(holds.isHeld(propagation, by: viewer!) && !holds.isHeld(propagation, by: defaults))
                 holds.release(propagation, keptBy: viewer!)
-                #expect(defaults[propagation])
+                #expect(defaults[propagation] && !holds.isHeld(propagation, by: viewer!))
                 holds.release(propagation, keptBy: viewer!)
                 #expect(defaults[propagation], "asked twice, it gives back once")
 

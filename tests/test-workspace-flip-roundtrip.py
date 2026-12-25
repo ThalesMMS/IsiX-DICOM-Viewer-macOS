@@ -31,7 +31,7 @@ else:
     # The producer is Swift: the viewer's ViewerWorkspaceArchiver writes one
     # ViewerWorkspaceEntry per viewer, whose keys are the dictionary's.
     swift = (root / 'Horos/Sources/ViewerWorkspaceArchiver.swift').read_text()
-    start = swift.index('    func save(asDICOMSR: Bool, name: String?) {')
+    start = swift.index('    func save(asDICOMSR: Bool, name: String?, for reason: ViewerWindowsState.SaveReason = .requested) {')
     producer = swift[start:swift.index('\n    /// The former @catch', start)]
     writes = dict(re.findall(r'\b([xy]Flipped): view\.([xy]Flipped)\b', producer))
     stored = 'study.windowsState = ' in producer

@@ -40,6 +40,7 @@
 import AppKit
 import Accelerate
 import IsiXContracts
+import IsiXDatabase
 import IsiXDICOMFile
 import IsiXPreferences
 
@@ -132,8 +133,46 @@ import IsiXPreferences
     /// goes back to the source's own pixels, so that an exporter shared by
     /// several views does not lend one view's flip to another's pixels.
     final var pixelTransform = SecondaryCaptureExport.PixelTransform.identity
+    /// The pixels of the next write are SUV by body weight, as the image was
+    /// converted to, and not in the units of the source. For that write alone.
+    @nonobjc final var valuesAreSUV = false
+    /// The unit of the pixels of the next write, the rescale type of the image
+    /// shown; nil for that of the source file. For that write alone.
+    @nonobjc final var valueUnit: String?
+    /// The pixels of the next write are no longer the values the source and
+    /// the SUV conversion gave: normalized, divided, computed by a plugin. The
+    /// Units of the source are not theirs. For that write alone.
+    @nonobjc final var valuesAreCalculated = false
+    /// The ultrasound image the next write is a picture of, for one write:
+    /// its regions are placed in the picture when they have several scales.
+    @nonobjc final var shownUltrasound: SecondaryCaptureExport.UltrasoundPlane?
+    /// The window as `setDefaultWindow(width:level:)` was given it.
+    @nonobjc private final var window: (width: Float, level: Float)?
+    @nonobjc final var anatomyFrame: Int?
+    /// Whether 16-bit pixels keep their rows and columns when these are not
+    /// spaced alike, which Pixel Spacing says: for values that are to be read
+    /// back as they were given. Otherwise they are resampled to square pixels.
+    @nonobjc final var keepsPixelMatrix = false
+    /// Whether the position and the orientation set are written also over a
+    /// source that has none (`SecondaryCaptureExport.Image.isPlaceGiven`).
+    @nonobjc final var isPlaceGiven = false
+    /// Whether the source gives the patient and the study alone, and the
+    /// pixels are not made from its own.
+    @nonobjc final var isUnrelatedToSource = false
     /// Where the choice of the DCMTK writer is read: the preferences of the process.
     private final let preferences: any PreferenceStore = PreferencesSource.process.preferences
+    /// An explicit database image must supply the study, also when it has no
+    /// path at all.
+    private final var requiresSourceImage = false
+    /// The study of the index the source is in, which is not always the one
+    /// its file says; nil for a file of no open database.
+    @nonobjc private final var filedStudy: FiledStudy?
+    /// The UID made for the study of the images written without one, and what
+    /// told that study: the images of one study share it.
+    @nonobjc private final var madeStudy: (key: [String], uid: String)?
+    /// The study of the database image the source was taken from, for a source
+    /// that is not DICOM and says nothing of it; nil when it was named by its path.
+    @nonobjc final var indexedStudy: FiledStudy?
 
     // MARK: - Life
 
@@ -180,7 +219,21 @@ import IsiXPreferences
     // MARK: - Source and parameters
 
     @objc(setSourceFile:)
-    func setSourceFile(_ isource: String!) { horos_sourcePath = isource }
+    func setSourceFile(_ isource: String!) {
+        horos_sourcePath = isource
+        indexedStudy = nil
+        anatomyFrame = nil
+        requiresSourceImage = false
+    }
+
+    @objc(setSourceDicomImage:)
+    func setSourceDicomImage(_ image: DicomImage!) {
+        // Resolve the managed object on the caller's queue. A later write
+        // needs only its path and the frame within a multiframe instance.
+        setSourceFile(image?.completePath())
+        anatomyFrame = image?.frameID?.intValue
+        requiresSourceImage = image != nil
+    }
 
     @objc(setSigned:)
     func setSigned(_ s: Bool) { horos_isSigned = s }
@@ -195,6 +248,14 @@ import IsiXPreferences
     func setDefaultWWWL(_ iww: Int, _ iwl: Int) {
         horos_windowLevel = iwl
         horos_windowWidth = iww
+        window = nil
+    }
+
+    /// The window of the image with its fractions, which whole numbers do not
+    /// have: that of a map of a narrow range was written as 0 or 1.
+    final func setDefaultWindow(width: Float, level: Float) {
+        setDefaultWWWL(Int(exactly: width.rounded(.towardZero)) ?? 0, Int(exactly: level.rounded(.towardZero)) ?? 0)
+        window = (width, level)
     }
 
     @objc(setPixelSpacing::)
@@ -361,6 +422,10 @@ import IsiXPreferences
     @objc(writeDCMFile:withExportDCM:)
     func writeDCMFile(_ dstPath: String!, withExportDCM dcmExport: DCMExportPlugin!) -> String! {
         defer { pixelTransform = .identity }
+        defer { valuesAreSUV = false }
+        defer { valueUnit = nil }
+        defer { valuesAreCalculated = false }
+        defer { shownUltrasound = nil }
         if let refusal = SecondaryCaptureExport.refusal(samplesPerPixel: horos_samplesPerPixel,
                                                         bitsPerSample: horos_bitsPerSample) {
             NSLog("%@", refusal)
@@ -386,7 +451,7 @@ import IsiXPreferences
     /// the same, are written again over a decompressed copy of the source.
     final func writeSecondaryCapture(_ requestedPath: String?) throws -> String? {
         guard preferences[ApplicationPreferences.useDCMTKForDicomExport] else { return nil }
-        if horos_spacingX != 0 && horos_spacingY != 0 && horos_spacingX != horos_spacingY && horos_bitsPerSample == 16 {
+        if !keepsPixelMatrix && horos_spacingX != 0 && horos_spacingY != 0 && horos_spacingX != horos_spacingY && horos_bitsPerSample == 16 {
             squarePixels()
         }
         if rotateRawDataBy90degrees { turnQuarter() }
@@ -427,34 +492,70 @@ import IsiXPreferences
 
     /// The dataset of a write numbered `instanceNumber`: the source file read
     /// whole, or the header of an image without a DICOM source, with the
-    /// image written over it. Nil when no header could be made.
+    /// image written over it. Nil when the source named cannot be read, or no
+    /// header could be made.
     final func assembledFile(instanceNumber: Int32) throws -> IsiXDCMTKFile? {
         horos_file = nil
         let file = IsiXDCMTKFile()
         horos_file = file
 
         var succeed = false, readSource = false
-        if let source = horos_sourcePath {
-            if DicomFile.isDICOMFile(source) {
-                succeed = (try? file.read(fileAtPath: source)) != nil
-                readSource = succeed
-            } else if let dicomFile = DicomFile(source) {
-                succeed = try SecondaryCaptureDataset.writeHeader(into: file.dataset,
-                                                                  values: SecondaryCaptureDataset.headerValues(of: dicomFile))
-                _ = try? file.metaInfo.putString(SecondaryCaptureExport.secondaryCaptureStorage, forTag: 0x0002_0002)
-            }
+        let source = horos_sourcePath ?? ""
+        if source.isEmpty {
+            guard !requiresSourceImage else { return nil }
+            let given = metaDataDict ?? NSMutableDictionary()
+            // As far as the day: a caller can give each image its own time.
+            let day = (given["studyDate"] as? Date).map { DICOMDateTimeText.date($0) } ?? ""
+            let key = ["patientsName", "patientID", "patientsBirthdate", "studyDescription"].map { "\(given[$0] ?? "")" } + [day]
+            succeed = try SecondaryCaptureDataset.writeHeader(into: file.dataset, values: withStudyUID(given, ofStudy: key))
+        } else if requiresSourceImage || DicomFile.isDICOMFile(source) {
+            readSource = (try? file.read(fileAtPath: source)) != nil
+            succeed = readSource
+        } else if FileManager.default.fileExists(atPath: source), let dicomFile = DicomFile(source) {
+            // Some of the readers name the patient after a file that is not there.
+            filedStudy = indexedStudy ?? IndexedFileStudy.study(ofFileAt: source, studyInstanceUID: dicomFile.element(forKey: "studyID") as? String,
+                                                                sopInstanceUID: nil, last: filedStudy)
+            let values = SecondaryCaptureDataset.headerValues(of: dicomFile, in: filedStudy)
+            // Outside the databases, two files of one name in two folders are of two studies.
+            let key = filedStudy.map { [$0.objectID.uriRepresentation().absoluteString] }
+                ?? [(source as NSString).deletingLastPathComponent, "\(dicomFile.element(forKey: "studyID") ?? "")", "\(values["patientID"] ?? "")"]
+            succeed = try SecondaryCaptureDataset.writeHeader(into: file.dataset, values: withStudyUID(values, ofStudy: key))
         }
-        if !succeed {
-            succeed = try SecondaryCaptureDataset.writeHeader(into: file.dataset, values: metaDataDict ?? NSMutableDictionary())
+        // A source that was named and cannot be read says whose the image is no
+        // more: under the header of an export without one, it was filed as that
+        // of an unknown patient.
+        guard succeed else { return nil }
+        if !readSource {
             _ = try? file.metaInfo.putString(SecondaryCaptureExport.secondaryCaptureStorage, forTag: 0x0002_0002)
         }
-        guard succeed else { return nil }
+
+        if readSource {
+            // The decompressed copy is in no study: the source's was found before.
+            if !horos_triedToDecompress {
+                func text(_ tag: UInt32) -> String? { file.dataset.string(forTag: tag).map { String(cString: $0) } }
+                filedStudy = IndexedFileStudy.study(ofFileAt: source, studyInstanceUID: text(0x0020_000d),
+                                                    sopInstanceUID: text(0x0008_0018), last: filedStudy)
+            }
+            if let filedStudy { SecondaryCaptureDataset.putStudy(filedStudy, into: file, settings: DicomFile.currentImportSettings()) }
+        }
 
         SecondaryCaptureDataset.writeImage(into: file, image: currentImage(), pixels: horos_data!,
                                            seriesUID: horos_seriesUID, seriesDescription: horos_seriesDescription,
                                            seriesNumber: horos_seriesNumber, instanceNumber: instanceNumber,
-                                           modalityAsSource: horos_modalityAsSource, overDICOMSource: readSource)
+                                           modalityAsSource: horos_modalityAsSource, overDICOMSource: readSource, anatomyFrame: anatomyFrame)
         return file
+    }
+
+    /// The values of a header with a Study Instance UID: theirs, or the one made
+    /// for the study `key` tells, the same for all its images.
+    private final func withStudyUID(_ values: NSDictionary, ofStudy key: [String]) -> NSDictionary {
+        guard values["studyUID"] == nil else { return values }
+        let uid = madeStudy?.key == key ? madeStudy?.uid : nil
+        let study = (key: key, uid: uid ?? IsiXDCMTKFile.generateUID(root: .study))
+        madeStudy = study
+        let complete = NSMutableDictionary(dictionary: values)
+        complete["studyUID"] = study.uid
+        return complete
     }
 
     /// `file` written in explicit little endian at `path`, or as a new file
@@ -478,12 +579,16 @@ import IsiXPreferences
     final func currentImage() -> SecondaryCaptureExport.Image {
         SecondaryCaptureExport.Image(width: horos_width, height: horos_height, samplesPerPixel: horos_samplesPerPixel,
                                      bitsPerSample: horos_bitsPerSample, isSigned: horos_isSigned, offset: horos_offset,
-                                     slope: horos_slope, windowWidth: horos_windowWidth, windowLevel: horos_windowLevel,
+                                     slope: horos_slope, windowWidth: window?.width ?? Float(horos_windowWidth),
+                                     windowLevel: window?.level ?? Float(horos_windowLevel),
                                      spacingX: horos_spacingX, spacingY: horos_spacingY,
                                      sliceThickness: horos_sliceThickness, orientation: horos_orientation,
                                      position: horos_positionSet ? horos_position : nil,
                                      slicePosition: horos_slicePositionSet ? horos_slicePosition : nil,
-                                     transform: rotateRawDataBy90degrees ? pixelTransform.turnedClockwise() : pixelTransform)
+                                     transform: rotateRawDataBy90degrees ? pixelTransform.turnedClockwise() : pixelTransform,
+                                     valuesAreSUV: valuesAreSUV, valueUnit: valueUnit, valuesAreCalculated: valuesAreCalculated,
+                                     shownUltrasound: shownUltrasound, isPlaceGiven: isPlaceGiven,
+                                     isUnrelatedToSource: isUnrelatedToSource)
     }
 
     /// 16-bit pixels resampled to square pixels, the height in the X

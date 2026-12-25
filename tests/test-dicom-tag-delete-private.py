@@ -153,6 +153,7 @@ code = r'''
 #include <string>
 #include <vector>
 #include <dcmtk/dcmdata/dctk.h>
+#include <dcmtk/dcmdata/dcspchrs.h>
 #include <dcmtk/oflog/oflog.h>
 #include "HorosDCMTKSeekableInput.h"
 BACKEND_INCLUDES
@@ -378,9 +379,31 @@ static void charsetCases(NSString *root) {
 
     NSString *extensions = copyCase(root, @"extensions", @"extensions-work.dcm");
     NSData *original = [NSData dataWithContentsOfFile:extensions];
-    check(!applyEdits(extensions, @[@[TAG(0010,0010), @"ASCII^TEST"]], &reasons, NULL));
-    check([reasons.lastObject containsString:@"no safe text encoder"]);
-    check([[NSData dataWithContentsOfFile:extensions] isEqual:original]);
+    // Without an encoder for code extensions, only what is ASCII is written.
+    for (NSString *refused in @[@"猫^TEST", @"José", @"A\x1b$BG-"]) {
+        check(!applyEdits(extensions, @[@[TAG(0010,0010), refused]], &reasons, NULL));
+        check([reasons.lastObject containsString:@"only plain ASCII"] && [reasons.lastObject containsString:@"ISO 2022 IR 100"]);
+        check([[NSData dataWithContentsOfFile:extensions] isEqual:original]);
+    }
+    check(applyEdits(extensions, @[@[TAG(0010,0010), @"ASCII^TEST"]], &reasons, NULL));
+    check(valueOf(extensions, 0x0010, 0x0010) == "ASCII^TEST");
+    for (NSString *charset in @[@"japanese", @"korean", @"katakana"]) {
+        NSString *file = copyCase(root, charset, [NSString stringWithFormat:@"ascii-%@.dcm", charset]);
+        NSData *before = [NSData dataWithContentsOfFile:file];
+        for (NSString *refused in @[@"猫", @"é", @"A\x1b$BG-"]) {
+            check(!applyEdits(file, @[@[TAG(0010,0020), refused], @[TAG(0032,4000), refused]], &reasons, NULL));
+            check(reasons.count == 3);
+            check([[NSData dataWithContentsOfFile:file] isEqual:before]);
+        }
+        check(applyEdits(file, @[@[TAG(0010,0020), @"12345"], @[TAG(0032,4000), @"follow-up"]], &reasons, NULL));
+        check(valueOf(file, 0x0010, 0x0020) == "12345" && valueOf(file, 0x0032, 0x4000) == "follow-up");
+    }
+    NSString *gbk = copyCase(root, @"gbk", @"chinese-gbk.dcm");
+    check(applyEdits(gbk, @[@[TAG(0010,0010), @"陈^强"]], &reasons, NULL));
+    check(valueOf(gbk, 0x0010, 0x0010) == "\xB3\xC2^\xC7\xBF");
+    NSData *chinese = [NSData dataWithContentsOfFile:gbk];
+    check(!applyEdits(gbk, @[@[TAG(0010,0010), @"ł"]], &reasons, NULL)); // GB18030 has it, GBK does not
+    check([[NSData dataWithContentsOfFile:gbk] isEqual:chinese]);
     TagPath *dose = nameInItem(0, false); dose.group = 0x0018; dose.element = 0x1074;
     check(applyEdits(extensions, @[@[dose, @"123456789"]], &reasons, NULL));
     check(applyEdits(extensions, @[@[TAG(0010,0010), @""]], &reasons, NULL));
@@ -708,7 +731,12 @@ if dcmtk_backend:
     method = method.replace('file.saveFile(', 'TestSaveFile(file, ')
 else:
     method = method.replace('std::ofstream stream(', 'FaultStream stream(')
-code = code.replace('BACKEND_INCLUDES', '#include "HorosDCMTKTagEditing.h"\n#include "HorosDICOMEditingStorage.h"' if dcmtk_backend else '')
+storage_policy = ''
+if 'HorosDICOMEditingSupportsStorage(' in source:
+    # A --revision baseline from when the editor had a list of classes of its own.
+    storage_policy = subprocess.check_output(['git', '-C', str(root), 'show', args.revision + ':Horos/Sources/HorosDICOMEditingStorage.h']).decode()
+    storage_policy = '\n' + storage_policy.replace('#pragma once', '')
+code = code.replace('BACKEND_INCLUDES', ('#include "HorosDCMTKTagEditing.h"' if dcmtk_backend else '') + storage_policy)
 code = '#define DCMTK_BACKEND %d\n' % dcmtk_backend + code
 code = code.replace('EXTRACTION', extraction).replace('METHOD', method)
 
@@ -763,8 +791,20 @@ assert str(ds.PatientName) == ''
 assert ds.RadiopharmaceuticalInformationSequence[0].RadionuclideTotalDose == 123456789
 assert list(ds.SpecificCharacterSet) == ['', 'ISO 2022 IR 100']
 assert ds.PixelData == read('charset-extensions-edição.dcm').PixelData
+for charset in ['japanese', 'korean', 'katakana']:
+    ds, before = read(f'ascii-{charset}.dcm'), read(f'charset-{charset}-edição.dcm')
+    assert ds.PatientID == '12345' and ds.StudyComments == 'follow-up', charset
+    assert ds.SpecificCharacterSet == before.SpecificCharacterSet, charset
+    if charset == 'japanese': assert ds.StudyDescription == '検査 CT'
+    ds.PatientID = before.PatientID
+    del ds.StudyComments
+    assert ds == before, charset
+ds, before = read('chinese-gbk.dcm'), read('charset-gbk-edição.dcm')
+assert str(ds.PatientName) == '陈^强' and ds.SpecificCharacterSet == 'GBK'
+ds.PatientName = before.PatientName
+assert ds == before
 assert (root / 'limits.dcm').read_bytes() == (root / 'charset-latin1-edição.dcm').read_bytes()
-print('PASS: independent reopen of batches in both orders, partial refusals, two-level inheritance/overrides, VM/PN, absent defaults, ISO 2022 refusal, bounds and preserved non-target tree/pixels')
+print('PASS: independent reopen of batches in both orders, partial refusals, two-level inheritance/overrides, VM/PN, absent defaults, ASCII only in ISO 2022 and JIS X 0201, Chinese in GBK, bounds and preserved non-target tree/pixels')
 """
 
 
@@ -843,8 +883,9 @@ for name, syntax in [('explicit-le',ExplicitVRLittleEndian),('implicit-le',Impli
 raw = deepcopy(base); raw.file_meta = FileMetaDataset()
 pydicom.dcmwrite(folder/'dataset-only.dcm', raw, implicit_vr=True, little_endian=True, enforce_file_format=False)
 cases.append('dataset-only')
-# Benign unsupported/invalid storage, not large or adversarial inputs.
-unsupported = deepcopy(base); unsupported.SOPClassUID = '1.2.840.10008.5.1.4.1.1.130'
+# Benign unsupported/invalid storage, not large or adversarial inputs: a class the
+# app does not keep (ophthalmic OCT en face), so the editor does not take it.
+unsupported = deepcopy(base); unsupported.SOPClassUID = '1.2.840.10008.5.1.4.1.1.77.1.5.7'
 unsupported.file_meta.MediaStorageSOPClassUID = unsupported.SOPClassUID
 unsupported.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
 unsupported.save_as(folder/'unsupported.dcm', enforce_file_format=True)

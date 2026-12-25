@@ -329,6 +329,47 @@ openImage.pixelSpacingX = 0.124
 openImage.pixelSpacingY = 0.124
 precondition(ROIAssociation.plan(document: document, against: openSeries).canApply, "the same spacing is the same image")
 
+// A document written and read back: on its own series the points in pixels are the same; on a coronal series the
+// centre of a pixel stays the centre of a pixel, also in a document written before, whose patient points lie half a
+// pixel past the ROI.
+func written(_ iop: [Double], uid: String, rois: Bool) -> ROIInterchangeSeries {
+    let series = ROIInterchangeSeries()
+    series.seriesInstanceUID = "1.2." + uid
+    series.frameOfReferenceUID = "1.2.for"
+    series.images = (0..<8).map { i in
+        let image = ROIInterchangeImage()
+        image.index = i; image.sopInstanceUID = uid + "-\(i)"; image.rows = 8; image.columns = 8
+        image.pixelSpacingX = 0.977; image.pixelSpacingY = 0.977
+        image.imageOrientation = iop
+        image.imagePosition = iop[4] == 1 ? [0, 0, Double(i) * 0.977] : [0, Double(i) * 0.977, 0]
+        return image
+    }
+    if rois {
+        let line = ROIInterchangeROI()
+        line.name = "row"; line.typeCode = ROIInterchangeType.length.rawValue
+        line.points = [NSValue(point: NSPoint(x: 1.5, y: 5.5)), NSValue(point: NSPoint(x: 6.5, y: 5.5))]
+        line.patientPoints = [[0.977, 5 * 0.977, 2 * 0.977], [6 * 0.977, 5 * 0.977, 2 * 0.977]]
+        series.images[2].rois = [line]
+    }
+    return series
+}
+let rowSeries = written([1, 0, 0, 0, 1, 0], uid: "rows", rois: true), coronalSeries = written([1, 0, 0, 0, 0, 1], uid: "cor", rois: false)
+let rowData = try ROIInterchange.encode(rowSeries, generator: nil)
+var earlier = try JSONSerialization.jsonObject(with: rowData) as! [String: Any]
+precondition(earlier.removeValue(forKey: "positionRevision") as? Int == 2, "the document says how its millimetres were worked out")
+var earlierImages = earlier["images"] as! [[String: Any]]
+var earlierROIs = earlierImages[0]["rois"] as! [[String: Any]]
+earlierROIs[0]["pointsPatient"] = (earlierROIs[0]["pointsPatient"] as! [[Double]]).map { [$0[0] + 0.977 / 2, $0[1] + 0.977 / 2, $0[2]] }
+earlierImages[0]["rois"] = earlierROIs
+earlier["images"] = earlierImages
+for data in [rowData, try JSONSerialization.data(withJSONObject: earlier)] {
+    let read = try ROIInterchange.decode(data)
+    let own = ROIAssociation.plan(document: read, against: rowSeries), across = ROIAssociation.plan(document: read, against: coronalSeries)
+    precondition(own.canApply && own.bindings[0].targetIndex == 2 && own.bindings[0].points == [[1.5, 5.5], [6.5, 5.5]], own.summary)
+    precondition(across.canApply && across.bindings[0].targetIndex == 5, across.summary)
+    for (point, expected) in zip(across.bindings[0].points, [[1.5, 2.5], [6.5, 2.5]]) { close(point[0], expected[0]); close(point[1], expected[1]) }
+}
+
 // The warning: one line per file, pair of spacings and way of placing.
 let posix = Locale(identifier: "en_US_POSIX")
 let qc = ROISpacingChange(fileName: "QC.rois_series", savedPixelSpacingX: 0.124, savedPixelSpacingY: 0.124,
@@ -374,7 +415,7 @@ precondition(!mixed.canApply)
 precondition(mixed.bindings[0].status == .mapped)
 precondition(mixed.bindings[1].status == .missingReference)
 
-print("PASS: SOP/frame/time identity, reversed files, homonyms, missing and ambiguous refs, origin fallback, archive placement, reimport, archive spacing changes placed and noted, JSON spacing refused")
+print("PASS: SOP/frame/time identity, reversed files, homonyms, missing and ambiguous refs, origin fallback, archive placement, reimport, archive spacing changes placed and noted, JSON spacing refused, JSON of now and of before placed by its pixels")
 '''
 with tempfile.TemporaryDirectory(prefix='horos-roi-assoc-') as d:
     p = Path(d)

@@ -36,17 +36,28 @@ public final class SurgicalProcedureImport: NSObject {
         "Date", "Name", "ID", "Operation", "Diagnosis", "Results", "Optics", "Assistants",
     ]
 
-    @objc public static func date(from text: String) -> Date? { parseDate(text) }
+    @objc public static func date(from text: String) -> Date? { parseDate(text, order: .monthFirst) }
 
-    public static func parseCSV(_ text: String, sourcePath: String = "") throws -> SurgicalProcedureTable {
+    /// The first rows of these, for a message.
+    static func list(ofRows rows: [Int]) -> String {
+        rows.prefix(10).map(String.init).joined(separator: ", ") + (rows.count > 10 ? "…" : "")
+    }
+
+    static func date(from text: String, order: SurgicalDateOrder) -> Date? { parseDate(text, order: order) }
+
+    /// The rows of a log. `dateOrder` is what the person answered for a log
+    /// whose dates with slashes can all be read in two ways; without it, such a
+    /// log throws `ambiguousDates`.
+    public static func parseCSV(_ text: String, sourcePath: String = "", dateOrder: SurgicalDateOrder? = nil) throws -> SurgicalProcedureTable {
         var body = text
         if body.hasPrefix("\u{FEFF}") { body.removeFirst() }
-        let records = try csvRecords(body)
-        guard let header = records.first, header.isEmpty == false else {
+        let records = try csvRecords(body, separator: csvSeparator(of: body))
+        func hasText(_ record: [String]) -> Bool { record.contains { $0.isEmpty == false } }
+        guard let headerIndex = records.firstIndex(where: hasText) else {
             throw SurgicalProcedureImportError.invalidFile(NSLocalizedString("The surgical log could not be read.", comment: ""))
         }
         var columns: [String: Int] = [:]
-        for (index, name) in header.enumerated() {
+        for (index, name) in records[headerIndex].enumerated() {
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
             let key = requiredColumns.first { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
             guard let key else { continue }
@@ -58,19 +69,29 @@ public final class SurgicalProcedureImport: NSObject {
         let missing = requiredColumns.filter { columns[$0] == nil }
         if missing.isEmpty == false { throw SurgicalProcedureImportError.missingColumns(missing) }
         var rows: [SurgicalProcedureLogRow] = []
-        for (offset, record) in records.dropFirst().enumerated() {
+        for (index, record) in records.enumerated().dropFirst(headerIndex + 1) {
             func value(_ name: String) -> String {
                 guard let index = columns[name], index < record.count else { return "" }
-                return clean(record[index])
+                // A line ending inside quotes belongs to the field.
+                return record[index].trimmingCharacters(in: .whitespaces)
             }
             if requiredColumns.map(value).allSatisfy(\.isEmpty) { continue }
             rows.append(SurgicalProcedureLogRow(
-                sourceRow: offset + 2, sourcePath: sourcePath, procedureDate: parseDate(value("Date")),
+                sourceRow: index + 1, sourcePath: sourcePath, procedureDate: nil,
                 dateText: value("Date"), name: value("Name"), patientID: value("ID"),
                 operation: value("Operation"), diagnosis: value("Diagnosis"), results: value("Results"),
                 optics: value("Optics"), assistants: value("Assistants")))
         }
-        return SurgicalProcedureTable(sourcePath: sourcePath, rows: rows)
+        return try SurgicalProcedureTable(sourcePath: sourcePath, rows: rows, dateOrder: dateOrder)
+    }
+
+    /// The text of a log: UTF-8, or the code page of the spreadsheets that
+    /// write no Unicode when it is not valid UTF-8.
+    static func logText(of data: Data) throws -> String {
+        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .windowsCP1252) else {
+            throw SurgicalProcedureImportError.invalidFile(NSLocalizedString("The surgical log could not be read.", comment: ""))
+        }
+        return text
     }
 
     /// Whether a file chosen as a surgical log is delimited text, the one form
@@ -117,43 +138,73 @@ public final class SurgicalProcedureImport: NSObject {
 
     public static func preview(table: SurgicalProcedureTable, patients: [SurgicalProcedurePatient], existing: [SurgicalProcedureRecord]) -> SurgicalProcedurePreview {
         let existing = latestRecordOfEachEvent(existing)
-        let matcher = PatientMatcher(patients: patients, reportStudies: Set(existing.map(\.studyInstanceUID)))
-        var eventOccurrences: [String: Int] = [:]
-        var rows: [SurgicalProcedurePreviewRow] = []
-        let filed = FiledProcedures(existing)
-        for row in table.rows {
-            if row.procedureDate == nil {
-                rows.append(SurgicalProcedurePreviewRow(row: row.sourceRow, action: .skipped, patient: row.name, details: NSLocalizedString("Missing or invalid surgery date.", comment: ""), record: nil))
-                continue
-            }
-            if row.operation.isEmpty || row.name.isEmpty {
-                rows.append(SurgicalProcedurePreviewRow(row: row.sourceRow, action: .skipped, patient: row.name, details: NSLocalizedString("Missing Name or Operation.", comment: ""), record: nil))
-                continue
-            }
-            switch matcher.match(name: row.name, patientID: row.patientID) {
-            case .none(let reason):
-                rows.append(SurgicalProcedurePreviewRow(row: row.sourceRow, action: .skipped, patient: row.name, details: reason, record: nil))
-            case .review(let details):
-                rows.append(SurgicalProcedurePreviewRow(row: row.sourceRow, action: .review, patient: row.name, details: details, record: nil, pendingRow: row))
-            case .matched(let patient):
-                let prepared = prepare(row: row, patient: patient, occurrences: &eventOccurrences)
-                let identity = eventIdentity(patientKey: prepared.patientKey, date: prepared.procedureDate, operation: prepared.operation)
-                if let current = filed.record(of: prepared, occurrence: eventOccurrences[identity, default: 1] - 1) {
-                    let action: SurgicalProcedurePreviewAction = materialFields(prepared) == materialFields(current) ? .unchanged : .update
-                    var record = prepared
-                    record.eventID = current.eventID
-                    record.patientKey = current.patientKey
-                    record.sopInstanceUID = current.sopInstanceUID
-                    record.seriesInstanceUID = current.seriesInstanceUID
-                    record.studyInstanceUID = current.studyInstanceUID
-                    record.importedAt = current.importedAt
-                    rows.append(SurgicalProcedurePreviewRow(row: row.sourceRow, action: action, patient: patient.name, details: action == .update ? "Update" : "Unchanged", record: record))
-                } else {
-                    rows.append(SurgicalProcedurePreviewRow(row: row.sourceRow, action: .add, patient: patient.name, details: "Add", record: prepared))
-                }
-            }
+        let matcher = PatientMatcher(patients: patients, reportStudies: Set(existing.map(\.reportStudyInstanceUID)))
+        var matches: [Int: PatientMatch] = [:]
+        for row in table.rows where skipReason(row) == nil {
+            matches[row.sourceRow] = matcher.match(name: row.name, patientID: row.patientID)
         }
-        return SurgicalProcedurePreview(rows: rows, patients: patients, existing: existing, table: table)
+        return SurgicalProcedurePreview(table: table, existing: existing, matches: matches, choices: [:])
+    }
+
+    /// Why a line has nothing to import, whoever its patient is.
+    private static func skipReason(_ row: SurgicalProcedureLogRow) -> String? {
+        if row.procedureDate == nil { return NSLocalizedString("Missing or invalid surgery date.", comment: "") }
+        if row.operation.isEmpty || row.name.isEmpty { return NSLocalizedString("Missing Name or Operation.", comment: "") }
+        return nil
+    }
+
+    /// What is done with each line. The lines are taken together, in order: which
+    /// record a line finds depends on how many procedures alike come before it.
+    fileprivate static func rows(table: SurgicalProcedureTable, existing: [SurgicalProcedureRecord], matches: [Int: PatientMatch],
+                                 choices: [Int: SurgicalProcedurePatient]) -> [SurgicalProcedurePreviewRow] {
+        var eventOccurrences: [String: Int] = [:]
+        let filed = FiledProcedures(existing)
+        return table.rows.map { row in
+            var item = SurgicalProcedurePreviewRow(row: row.sourceRow, action: .skipped, patient: row.name, source: row)
+            if let reason = skipReason(row) {
+                item.details = reason
+                return item
+            }
+            let patient: SurgicalProcedurePatient
+            switch matches[row.sourceRow] {
+            case .matched(let match):
+                patient = match
+            case .review(let reason, let candidates):
+                item.candidates = candidates
+                guard let choice = choices[row.sourceRow] else {
+                    item.action = .review
+                    item.details = reason
+                    return item
+                }
+                patient = choice
+            case .unmatched(let reason):
+                item.details = reason
+                return item
+            case nil:
+                return item
+            }
+            item.patient = patient.name
+            if Set(nameTokens(row.name)) != Set(nameTokens(readable(patient.name))) {
+                item.details = String(format: NSLocalizedString("The log gives another name: %@.", comment: "Surgical log preview: the name of the row differs from that of the patient its ID belongs to"), row.name)
+            }
+            let prepared = prepare(row: row, patient: patient, occurrences: &eventOccurrences)
+            let identity = eventIdentity(patientKey: prepared.patientKey, date: prepared.procedureDate, operation: prepared.operation)
+            guard let current = filed.record(of: prepared, occurrence: eventOccurrences[identity, default: 1] - 1) else {
+                item.action = .add
+                item.record = prepared
+                return item
+            }
+            item.action = materialFields(prepared) == materialFields(current) ? .unchanged : .update
+            var record = prepared
+            record.eventID = current.eventID
+            record.patientKey = current.patientKey
+            record.sopInstanceUID = current.sopInstanceUID
+            record.seriesInstanceUID = current.seriesInstanceUID
+            record.studyInstanceUID = current.studyInstanceUID
+            record.importedAt = current.importedAt
+            item.record = record
+            return item
+        }
     }
 
     public static func commit(_ preview: SurgicalProcedurePreview, into store: inout [SurgicalProcedureRecord], now: Date) throws -> SurgicalProcedureCommitResult {
@@ -203,23 +254,31 @@ public final class SurgicalProcedureImport: NSObject {
         return try writeStructuredReport(sopClassUID: basicTextSRSOPClassUID, seriesDescription: surgicalSeriesDescription, record: working, json: try encodeJSON(working), extraText: nil)
     }
 
-    public static func decodeBasicTextSR(_ data: Data) throws -> SurgicalProcedureRecord {
-        let parsed = try DicomParser.parse(data)
-        guard let json = parsed.recordJSON, let record = decodeJSON(json) else {
+    /// The record in a report. Who the patient is comes from the header, as the
+    /// UIDs do: a correction of the patient, or a merge with another, is there.
+    static func decodeBasicTextSR(_ content: SurgicalReportContent) throws -> SurgicalProcedureRecord {
+        guard let json = content.recordJSON, let record = decodeJSON(json) else {
             throw SurgicalProcedureImportError.invalidFile(NSLocalizedString("The surgical log could not be read.", comment: ""))
         }
         var decoded = record
-        decoded.sopClassUID = parsed.sopClassUID.isEmpty ? basicTextSRSOPClassUID : parsed.sopClassUID
-        decoded.modality = parsed.modality.isEmpty ? "SR" : parsed.modality
-        decoded.sopInstanceUID = parsed.sopInstanceUID
-        decoded.seriesInstanceUID = parsed.seriesInstanceUID
-        decoded.studyInstanceUID = parsed.studyInstanceUID
+        decoded.sopClassUID = content.sopClassUID.isEmpty ? basicTextSRSOPClassUID : content.sopClassUID
+        decoded.modality = content.modality.isEmpty ? "SR" : content.modality
+        decoded.sopInstanceUID = content.sopInstanceUID
+        decoded.seriesInstanceUID = content.seriesInstanceUID
+        decoded.studyInstanceUID = content.studyInstanceUID
+        decoded.matchedPatientName = content.patientName
+        decoded.matchedPatientID = content.patientID
+        decoded.matchedBirthDate = date(fromCompact: content.patientBirthDate)
         return decoded
     }
 
-    public static func isSurgicalProcedureSR(_ data: Data) -> Bool {
-        guard let parsed = try? DicomParser.parse(data) else { return false }
-        return isSurgicalProcedureSR(sopClassUID: parsed.sopClassUID, seriesDescription: parsed.seriesDescription)
+    private static func date(fromCompact text: String) -> Date? {
+        guard text.count == 8 else { return nil }
+        return date(from: "\(text.prefix(4))-\(text.dropFirst(4).prefix(2))-\(text.suffix(2))")
+    }
+
+    static func isSurgicalProcedureSR(_ content: SurgicalReportContent) -> Bool {
+        isSurgicalProcedureSR(sopClassUID: content.sopClassUID, seriesDescription: content.seriesDescription)
     }
 
     public static func isSurgicalProcedureSR(sopClassUID: String, seriesDescription: String) -> Bool {
@@ -266,7 +325,7 @@ public final class SurgicalProcedureImport: NSObject {
             anchorStudyInstanceUID: patient.studyInstanceUID, operation: row.operation,
             diagnosis: row.diagnosis, results: row.results, optics: row.optics, assistants: row.assistants,
             sourceFile: row.sourcePath, sourceRow: row.sourceRow, sourceFingerprint: fingerprint,
-            importedAt: Date.distantPast, updatedAt: Date.distantPast)
+            importedAt: Date.distantPast, updatedAt: Date.distantPast, sourceIDKey: patientIDKey(row.patientID))
     }
 
     @objc(diagnoseSourceAtPath:numbersAvailable:appleEventsAuthorized:)
@@ -299,10 +358,7 @@ public final class SurgicalProcedureImport: NSObject {
 
     public static let numbersReaderScript = SurgicalNumbersReader.script
 
-    public static func timeline(surgical: [SurgicalProcedureRecord], otherSR: [Data] = []) -> [SurgicalProcedureTimelineEvent] {
-        for data in otherSR {
-            if isSurgicalProcedureSR(data) == false { continue }
-        }
+    public static func timeline(surgical: [SurgicalProcedureRecord]) -> [SurgicalProcedureTimelineEvent] {
         return surgical
             .map { record in
                 SurgicalProcedureTimelineEvent(
@@ -314,7 +370,7 @@ public final class SurgicalProcedureImport: NSObject {
                     patientID: record.matchedPatientID,
                     displayModality: "SURG",
                     dicomModality: record.modality.isEmpty ? "SR" : record.modality,
-                    reportStudyInstanceUID: record.studyInstanceUID
+                    reportStudyInstanceUID: record.reportStudyInstanceUID
                 )
             }
             .sorted {
@@ -357,15 +413,18 @@ public final class SurgicalProcedureImport: NSObject {
                 current[path] = report
                 continue
             }
-            let data = try? Data(contentsOf: URL(fileURLWithPath: path))
-            let record = data.flatMap { isSurgicalProcedureSR($0) ? try? decodeBasicTextSR($0) : nil }
+            let content = SurgicalReportReader.content(ofFile: path)
+            let record = content.flatMap { isSurgicalProcedureSR($0) ? try? decodeBasicTextSR($0) : nil }
+            if record == nil {
+                NSLog("A report filed as a surgical procedure has no record that can be read, and is left out of the timeline")
+            }
             current[path] = ReadReport(modified: modified, record: record)
         }
         readReports.withLock { $0 = current }
         return paths.compactMap { path in current[path]?.record.map { (path, $0) } }
     }
 
-    public static func table(fromNumbersJSON json: String, sourcePath: String) throws -> SurgicalProcedureTable {
+    public static func table(fromNumbersJSON json: String, sourcePath: String, dateOrder: SurgicalDateOrder? = nil) throws -> SurgicalProcedureTable {
         guard let data = json.data(using: .utf8) else {
             throw SurgicalProcedureImportError.invalidFile(NSLocalizedString("The surgical log could not be read.", comment: ""))
         }
@@ -397,12 +456,12 @@ public final class SurgicalProcedureImport: NSObject {
             }
             if requiredColumns.map(value).allSatisfy(\.isEmpty) { continue }
             rows.append(SurgicalProcedureLogRow(
-                sourceRow: decoded.headerRow + offset + 1, sourcePath: sourcePath, procedureDate: parseDate(value("Date")),
+                sourceRow: decoded.headerRow + offset + 1, sourcePath: sourcePath, procedureDate: nil,
                 dateText: value("Date"), name: value("Name"), patientID: value("ID"),
                 operation: value("Operation"), diagnosis: value("Diagnosis"), results: value("Results"),
                 optics: value("Optics"), assistants: value("Assistants")))
         }
-        return SurgicalProcedureTable(sourcePath: sourcePath, rows: rows)
+        return try SurgicalProcedureTable(sourcePath: sourcePath, rows: rows, dateOrder: dateOrder)
     }
 
     static func patients(from dictionaries: [[AnyHashable: Any]]) -> [SurgicalProcedurePatient] {
@@ -423,12 +482,20 @@ public enum SurgicalProcedureImportError: Error, Equatable, LocalizedError {
     case missingColumns([String])
     case invalidFile(String)
     case writeFailed(String)
+    /// Every date with slashes can be read in two ways, as this one can.
+    case ambiguousDates(example: String)
+    /// Some rows can only be day/month, and others only month/day.
+    case mixedDates(dayFirst: [Int], monthFirst: [Int])
     public var errorDescription: String? {
         switch self {
         case .missingColumns(let columns):
             return String(format: NSLocalizedString("The table is missing required columns: %@", comment: ""), columns.joined(separator: ", "))
         case .invalidFile(let message), .writeFailed(let message):
             return message
+        case .ambiguousDates(let example):
+            return String(format: NSLocalizedString("The dates of this log can be read in two ways. Which date is %@?", comment: "Question before importing a surgical log; %@ is a date of the file, such as 05/04/2024"), example)
+        case .mixedDates(let dayFirst, let monthFirst):
+            return String(format: NSLocalizedString("The log has dates written as day/month (rows: %1$@) and as month/day (rows: %2$@). Nothing was imported. Write all the dates the same way and import the log again.", comment: "Refusal of a surgical log"), SurgicalProcedureImport.list(ofRows: dayFirst), SurgicalProcedureImport.list(ofRows: monthFirst))
         }
     }
 }
@@ -456,6 +523,7 @@ public struct SurgicalProcedurePatient: Equatable {
         self.name = name; self.patientID = patientID; self.patientUID = patientUID
         self.birthDate = birthDate; self.studyInstanceUID = studyInstanceUID
     }
+    var nameAndID: String { personText(name: name, patientID: patientID) }
 }
 
 public struct SurgicalProcedureLogRow: Equatable {
@@ -472,7 +540,61 @@ public struct SurgicalProcedureLogRow: Equatable {
     public var assistants: String
 }
 
-public struct SurgicalProcedureTable: Equatable { public var sourcePath: String; public var rows: [SurgicalProcedureLogRow] }
+/// How the dates with slashes of a log are written.
+public enum SurgicalDateOrder: Sendable {
+    case dayFirst, monthFirst
+
+    /// The order in which people of `locale` write a date.
+    static func usual(in locale: Locale) -> SurgicalDateOrder {
+        let format = DateFormatter.dateFormat(fromTemplate: "dMyyyy", options: 0, locale: locale) ?? ""
+        guard let day = format.firstIndex(of: "d"), let month = format.firstIndex(of: "M") else { return .monthFirst }
+        return day < month ? .dayFirst : .monthFirst
+    }
+
+    /// The order of the whole column, as one date alone may not say it: the rows
+    /// that can only be read one way decide. Nil when none does, with the first
+    /// date that would be another day in the other order, if there is one.
+    static func of(_ column: [(row: Int, text: String)]) throws -> (order: SurgicalDateOrder?, example: String?) {
+        var dayFirst: [Int] = [], monthFirst: [Int] = []
+        var example: String?
+        for (row, text) in column where isSlashDate(text) {
+            switch (parseDate(text, order: .dayFirst), parseDate(text, order: .monthFirst)) {
+            case (.some, nil): dayFirst.append(row)
+            case (nil, .some): monthFirst.append(row)
+            case (let day?, let month?) where day != month: example = example ?? text
+            default: break
+            }
+        }
+        guard dayFirst.isEmpty || monthFirst.isEmpty else {
+            throw SurgicalProcedureImportError.mixedDates(dayFirst: dayFirst, monthFirst: monthFirst)
+        }
+        return (dayFirst.isEmpty ? (monthFirst.isEmpty ? nil : .monthFirst) : .dayFirst, example)
+    }
+}
+
+public struct SurgicalProcedureTable: Equatable {
+    public var sourcePath: String
+    public var rows: [SurgicalProcedureLogRow]
+    /// A row whose date shows the order they are read in, when any has slashes.
+    public private(set) var dateExample: SurgicalProcedureLogRow?
+
+    /// Reads the dates of the rows, in the order the column says, or in
+    /// `dateOrder` when it says none.
+    init(sourcePath: String, rows: [SurgicalProcedureLogRow], dateOrder: SurgicalDateOrder?) throws {
+        let found = try SurgicalDateOrder.of(rows.map { ($0.sourceRow, $0.dateText) })
+        if let example = found.example, found.order == nil, dateOrder == nil {
+            throw SurgicalProcedureImportError.ambiguousDates(example: example)
+        }
+        let order = found.order ?? dateOrder ?? .monthFirst
+        self.sourcePath = sourcePath
+        self.rows = rows.map { row in
+            var row = row
+            row.procedureDate = parseDate(row.dateText, order: order)
+            return row
+        }
+        dateExample = self.rows.first { $0.dateText == found.example } ?? self.rows.first { isSlashDate($0.dateText) && $0.procedureDate != nil }
+    }
+}
 
 public struct SurgicalProcedureRecord: Equatable, Codable, Sendable {
     public var eventID: String
@@ -500,33 +622,79 @@ public struct SurgicalProcedureRecord: Equatable, Codable, Sendable {
     public var sopInstanceUID: String = ""
     public var seriesInstanceUID: String = ""
     public var studyInstanceUID: String = ""
+    /// `patientIDKey` of `sourcePatientID`, which a report has in its place.
+    public var sourceIDKey: String? = nil
+
+    /// The study made to hold this report alone. Empty when the report is in
+    /// another one: a merge of studies writes the UID of the study that stays in
+    /// the file, and that study has its images to show.
+    var reportStudyInstanceUID: String {
+        // The first reports have UIDs with the leading zero that is dropped now.
+        let made = studyInstanceUID.hasPrefix("2.25.") ? "2.25." + studyInstanceUID.dropFirst(5).drop { $0 == "0" } : ""
+        return made == dicomUID(for: eventID, component: "study") ? studyInstanceUID : ""
+    }
 }
 
 public struct SurgicalProcedurePreviewRow: Equatable {
+    /// The row of the log, as a spreadsheet numbers it.
     public var row: Int
     public var action: SurgicalProcedurePreviewAction
     public var patient: String
-    public var details: String
-    public var record: SurgicalProcedureRecord?
-    public var pendingRow: SurgicalProcedureLogRow? = nil
+    /// Why the line is left out, asks for its patient, or is to be checked: the
+    /// log names the patient in part, or otherwise.
+    public var details = ""
+    public var record: SurgicalProcedureRecord? = nil
+    /// The people a line in review can be about.
+    public var candidates: [SurgicalProcedurePatient] = []
+    public var source: SurgicalProcedureLogRow
+
+    /// The patient the record is made for, or what the log says.
+    public var patientText: String {
+        guard let record else { return personText(name: patient, patientID: source.patientID) }
+        return personText(name: record.matchedPatientName, patientID: record.matchedPatientID)
+    }
 }
 
 public struct SurgicalProcedurePreview: Equatable {
-    public var rows: [SurgicalProcedurePreviewRow]
-    public var patients: [SurgicalProcedurePatient]
-    public var existing: [SurgicalProcedureRecord]
-    public var table: SurgicalProcedureTable
+    public let table: SurgicalProcedureTable
+    public let existing: [SurgicalProcedureRecord]
+    /// The patients chosen for the lines in review.
+    public private(set) var choices: [Int: SurgicalProcedurePatient]
+    public private(set) var rows: [SurgicalProcedurePreviewRow]
+    private let matches: [Int: PatientMatch]
+
+    fileprivate init(table: SurgicalProcedureTable, existing: [SurgicalProcedureRecord], matches: [Int: PatientMatch],
+                     choices: [Int: SurgicalProcedurePatient]) {
+        self.table = table
+        self.existing = existing
+        self.matches = matches
+        self.choices = choices
+        rows = SurgicalProcedureImport.rows(table: table, existing: existing, matches: matches, choices: choices)
+    }
+
     public var changes: [SurgicalProcedurePreviewRow] { rows.filter { $0.action == .add || $0.action == .update } }
-    public func confirming(row: Int, patientUID: String) -> SurgicalProcedurePreview {
-        guard let patient = patients.first(where: { $0.patientUID == patientUID }) else { return self }
-        var copy = self
-        var occurrences: [String: Int] = [:]
-        copy.rows = rows.map { item in
-            guard item.row == row, item.action == .review, let pending = item.pendingRow else { return item }
-            let prepared = SurgicalProcedureImport.prepare(row: pending, patient: patient, occurrences: &occurrences)
-            return SurgicalProcedurePreviewRow(row: item.row, action: .add, patient: patient.name, details: "Add", record: prepared)
-        }
-        return copy
+
+    /// The rows to look at before importing: those in review, and those whose
+    /// name is not the patient's.
+    public var rowsToCheck: [Int] {
+        rows.filter { $0.action == .review || $0.record != nil && $0.details.isEmpty == false }.map(\.row)
+    }
+
+    /// The totals, in one line.
+    public var summary: String {
+        func count(_ action: SurgicalProcedurePreviewAction) -> Int { rows.filter { $0.action == action }.count }
+        return String(format: NSLocalizedString("Add %1$ld, update %2$ld, unchanged %3$ld, skipped %4$ld, review %5$ld.", comment: "Totals of the preview of a surgical log"),
+                      count(.add), count(.update), count(.unchanged), count(.skipped), count(.review))
+    }
+
+    /// The preview with the patient of a line in review chosen among its
+    /// candidates, or left to choose. Every line is compared again with the
+    /// records there are, so a line confirmed in a former import is unchanged.
+    public func confirming(row: Int, as patient: SurgicalProcedurePatient?) -> SurgicalProcedurePreview {
+        guard let item = rows.first(where: { $0.row == row }), patient.map({ item.candidates.contains($0) }) ?? true else { return self }
+        var choices = choices
+        choices[row] = patient
+        return SurgicalProcedurePreview(table: table, existing: existing, matches: matches, choices: choices)
     }
 }
 
@@ -545,7 +713,8 @@ public struct SurgicalProcedureTimelineEvent: Equatable {
     public var patientID: String
     public var displayModality: String
     public var dicomModality: String
-    /// The study the report was filed in, which holds nothing else.
+    /// The study made for the report, which holds nothing else; empty for a
+    /// report that was merged into another study.
     public var reportStudyInstanceUID: String
     public var displayTitle: String { operation.isEmpty ? "Surgery" : "Surgery: \(operation)" }
 
@@ -580,7 +749,9 @@ public struct SurgicalProcedureTimelineEvent: Equatable {
 public final class SurgicalProcedureImportSession: NSObject {
     private var preview: SurgicalProcedurePreview?
     private var filed: [(path: String, record: SurgicalProcedureRecord)] = []
-    @objc public private(set) var summary = ""
+    var rows: [SurgicalProcedurePreviewRow] { preview?.rows ?? [] }
+    var rowsToCheck: [Int] { preview?.rowsToCheck ?? [] }
+    @objc public var summary: String { preview?.summary ?? "" }
     @objc public var changeCount: Int { preview?.changes.count ?? 0 }
     /// The files of the reports the last commit updated, which the new files
     /// replace once they are in the database.
@@ -588,19 +759,27 @@ public final class SurgicalProcedureImportSession: NSObject {
 
     @objc(prepareCSVAtPath:patients:existingPaths:error:)
     public func prepareCSV(atPath path: String, patients: [[AnyHashable: Any]], existingPaths: [String]) throws {
-        let text = try String(contentsOf: URL(fileURLWithPath: path), encoding: .utf8)
-        let table = try SurgicalProcedureImport.parseCSV(text, sourcePath: path)
+        try prepareCSV(atPath: path, patients: patients, existingPaths: existingPaths, dateOrder: nil)
+    }
+
+    func prepareCSV(atPath path: String, patients: [[AnyHashable: Any]], existingPaths: [String], dateOrder: SurgicalDateOrder?) throws {
+        let text = try SurgicalProcedureImport.logText(of: Data(contentsOf: URL(fileURLWithPath: path)))
+        let table = try SurgicalProcedureImport.parseCSV(text, sourcePath: path, dateOrder: dateOrder)
         let people = SurgicalProcedureImport.patients(from: patients)
         filed = SurgicalProcedureImport.reports(atPaths: existingPaths)
-        let preview = SurgicalProcedureImport.preview(table: table, patients: people, existing: filed.map(\.record))
-        self.preview = preview
-        let added = preview.rows.filter { $0.action == .add }.count
-        let updated = preview.rows.filter { $0.action == .update }.count
-        let skipped = preview.rows.filter { $0.action == .skipped }.count
-        let review = preview.rows.filter { $0.action == .review }.count
-        let unchanged = preview.rows.filter { $0.action == .unchanged }.count
-        summary = "Add \(added), update \(updated), unchanged \(unchanged), skipped \(skipped), review \(review)."
+        preview = SurgicalProcedureImport.preview(table: table, patients: people, existing: filed.map(\.record))
     }
+
+    /// A row of the log whose date shows the order they are read in.
+    var dateExample: SurgicalProcedureLogRow? { preview?.table.dateExample }
+
+    /// Chooses the patient of a line in review, or leaves it in review.
+    func choose(_ patient: SurgicalProcedurePatient?, forRow row: Int) {
+        preview = preview?.confirming(row: row, as: patient)
+    }
+
+    /// The patient chosen for a line in review.
+    func choice(forRow row: Int) -> SurgicalProcedurePatient? { preview?.choices[row] }
 
     @objc(commitToDirectory:error:)
     public func commit(toDirectory directory: String) throws -> [String] {
@@ -623,6 +802,23 @@ public final class SurgicalProcedureImportSession: NSObject {
         formerReportPaths = filed.filter { updated.contains($0.record.eventID) }.map(\.path)
         return paths
     }
+}
+
+/// What a report says, as SurgicalReportReader reads it.
+struct SurgicalReportContent: Sendable {
+    /// The code of the item that holds the record.
+    static let recordCode = "RECORDJSON"
+
+    var sopClassUID = ""
+    var sopInstanceUID = ""
+    var seriesInstanceUID = ""
+    var studyInstanceUID = ""
+    var seriesDescription = ""
+    var modality = ""
+    var patientName = ""
+    var patientID = ""
+    var patientBirthDate = ""
+    var recordJSON: String?
 }
 
 private struct ReadReport: Sendable {
@@ -663,7 +859,7 @@ private struct FiledProcedures {
     private static func procedureKeys(of record: SurgicalProcedureRecord) -> [String] {
         let day = calendarDateString(record.procedureDate)
         let operation = normalizedOperation(record.operation)
-        return Set([record.sourcePatientID, record.matchedPatientID].map(normalizeID)).filter { $0.isEmpty == false }
+        return Set([record.sourceIDKey ?? patientIDKey(record.sourcePatientID), patientIDKey(record.matchedPatientID)]).filter { $0.isEmpty == false }
             .map { "\($0)|\(day)|\(operation)" }
     }
 
@@ -701,45 +897,100 @@ private struct PatientMatcher {
     /// was when it was written, in the spelling of that file, so they neither
     /// compete with a study of the patient nor make a match ambiguous.
     let reportStudies: Set<String>
-    func match(name: String, patientID: String) -> Match {
+    /// The places in `patients` of the studies of an ID, the current one or a
+    /// historical one, and of an exact name: a log is matched line by line, and
+    /// making the keys of every study for each line took seconds.
+    private let byID: [String: [Int]]
+    private let byName: [String: [Int]]
+
+    init(patients: [SurgicalProcedurePatient], reportStudies: Set<String>) {
+        self.patients = patients
+        self.reportStudies = reportStudies
+        var byID: [String: [Int]] = [:], byName: [String: [Int]] = [:]
+        for (index, patient) in patients.enumerated() {
+            for id in Set([normalizeID(patient.patientID)] + historicalIDs(patient)) where id.isEmpty == false {
+                byID[id, default: []].append(index)
+            }
+            let name = exactNameKey(patient.name)
+            if name.isEmpty == false { byName[name, default: []].append(index) }
+        }
+        self.byID = byID
+        self.byName = byName
+    }
+
+    func match(name: String, patientID: String) -> PatientMatch {
         let id = normalizeID(patientID)
         if id.isEmpty == false {
-            let candidates = patients.filter { normalizeID($0.patientID) == id || historicalIDs($0).contains(id) }
+            let candidates = (byID[id] ?? []).map { patients[$0] }
             if candidates.isEmpty {
-                return .none(NSLocalizedString("No patient identifier matched this row.", comment: ""))
+                return .unmatched(NSLocalizedString("No patient identifier matched this row.", comment: ""))
             }
             let compatible = candidates.filter { namesAreCompatible(name, $0.name) }
-            return choose(compatible.isEmpty ? candidates : compatible)
+            if compatible.isEmpty == false { return choose(compatible) }
+            // Another order of the names, or a married one, leaves a word in
+            // common. Without one the ID may be mistyped, and be somebody else's.
+            guard candidates.contains(where: { namesShareAWord(name, $0.name) }) else {
+                return .review(NSLocalizedString("This ID belongs to a patient with another name.", comment: "Reason a row of a surgical log is in review"), people(ofImages(candidates)))
+            }
+            return choose(candidates)
         }
-        let exact = patients.filter { exactNameKey($0.name) == exactNameKey(name) && exactNameKey(name).isEmpty == false }
+        let exact = (byName[exactNameKey(name)] ?? []).map { patients[$0] }
+        // A name alone does not tell two people apart: another ID under another
+        // patient UID is another person.
+        let found = ofImages(exact)
+        if Set(found.map { normalizeID($0.patientID) }).count > 1, Set(found.map(\.patientUID)).count > 1 {
+            return .review(NSLocalizedString("The patient match is ambiguous and needs confirmation.", comment: ""), people(found))
+        }
         if exact.isEmpty == false { return choose(exact) }
-        return .none(NSLocalizedString("No patient identifier matched this row.", comment: ""))
+        return .unmatched(NSLocalizedString("No patient identifier matched this row.", comment: ""))
     }
-    private func choose(_ found: [SurgicalProcedurePatient]) -> Match {
+    private func choose(_ found: [SurgicalProcedurePatient]) -> PatientMatch {
         guard found.isEmpty == false else {
-            return .none(NSLocalizedString("No patient identifier matched this row.", comment: ""))
+            return .unmatched(NSLocalizedString("No patient identifier matched this row.", comment: ""))
         }
-        let ofImages = found.filter { reportStudies.contains($0.studyInstanceUID) == false }
-        let candidates = ofImages.isEmpty ? found : ofImages
+        let candidates = ofImages(found)
         let births = Set(candidates.compactMap(\.birthDate).map(calendarDateString))
         let names = Set(candidates.map { primaryNameKey($0.name) }.filter { $0.isEmpty == false })
         if births.count > 1 || names.count > 1 {
-            return .review(NSLocalizedString("The patient match is ambiguous and needs confirmation.", comment: ""))
+            return .review(NSLocalizedString("The patient match is ambiguous and needs confirmation.", comment: ""), people(candidates))
         }
         // The studies come in no order, and the identity of the event and its
         // UIDs are made from the patient chosen here: an import that chose another
         // of the same person's studies would add the same procedures again.
         return .matched(candidates.min { identityOrder($0) < identityOrder($1) } ?? candidates[0])
     }
+    /// These studies less the ones that only hold a report, unless there are no others.
+    private func ofImages(_ found: [SurgicalProcedurePatient]) -> [SurgicalProcedurePatient] {
+        let ofImages = found.filter { reportStudies.contains($0.studyInstanceUID) == false }
+        return ofImages.isEmpty ? found : ofImages
+    }
+    /// One of the studies of each person among these, by name.
+    private func people(_ found: [SurgicalProcedurePatient]) -> [SurgicalProcedurePatient] {
+        let byPerson = Dictionary(grouping: found) {
+            "\(exactNameKey($0.name))|\(normalizeID($0.patientID))|\($0.birthDate.map(calendarDateString) ?? "")"
+        }
+        return byPerson.sorted { $0.key < $1.key }.compactMap { $0.value.min { identityOrder($0) < identityOrder($1) } }
+    }
     private func identityOrder(_ patient: SurgicalProcedurePatient) -> (Int, String, String) {
         (patient.birthDate == nil ? 1 : 0, patient.patientUID, patient.studyInstanceUID)
     }
 }
 
-private enum Match {
+private enum PatientMatch: Equatable {
     case matched(SurgicalProcedurePatient)
-    case none(String)
-    case review(String)
+    case unmatched(String)
+    case review(String, [SurgicalProcedurePatient])
+}
+
+/// A person as the preview names one.
+private func personText(name: String, patientID: String) -> String {
+    let name = shownPatientName(name)
+    return patientID.isEmpty ? name : "\(name) (\(patientID))"
+}
+
+/// A patient's name as the study list shows it: its components apart by spaces.
+func shownPatientName(_ name: String) -> String {
+    name.replacingOccurrences(of: "^", with: " ").trimmingCharacters(in: .whitespaces)
 }
 
 private func historicalIDs(_ patient: SurgicalProcedurePatient) -> [String] {
@@ -774,7 +1025,28 @@ private func dicomUID(for eventID: String, component: String) -> String {
     return "2.25." + digest.prefix(12).map { String(format: "%03d", $0) }.joined().drop { $0 == "0" }
 }
 
-private func encodeJSON(_ record: SurgicalProcedureRecord) throws -> String {
+/// What the record of a report has for a patient ID: it says that two are the
+/// same without being one.
+private func patientIDKey(_ patientID: String) -> String {
+    let id = normalizeID(patientID)
+    return id.isEmpty ? "" : sha256("horos-surgical|patient-id|\(id)")
+}
+
+/// The record as a report holds it. Who the patient is is in the header alone,
+/// where an anonymization or a correction reaches it, and the log's path is
+/// nowhere. The fields stay, empty: former versions do not read a record
+/// without them.
+private func encodeJSON(_ filed: SurgicalProcedureRecord) throws -> String {
+    var record = filed
+    record.sourceIDKey = filed.sourceIDKey ?? patientIDKey(filed.sourcePatientID)
+    record.sourcePatientName = ""
+    record.sourcePatientID = ""
+    record.matchedPatientName = ""
+    record.matchedPatientID = ""
+    record.matchedPatientUID = ""
+    record.matchedBirthDate = nil
+    record.sourceFile = ""
+    record.sourceFingerprint = ""
     let encoder = JSONEncoder()
     encoder.dateEncodingStrategy = .secondsSince1970
     encoder.outputFormatting = [.sortedKeys]
@@ -831,7 +1103,7 @@ private func writeStructuredReport(sopClassUID: String, seriesDescription: Strin
         items.append(textItem("RESULTS", "99HOROS", "Results", working.results))
         items.append(textItem("OPTICS", "99HOROS", "Optics", working.optics))
         items.append(textItem("ASSISTANTS", "99HOROS", "Assistants", working.assistants))
-        if let json { items.append(textItem("RECORDJSON", "99HOROS", "Horos Surgical Procedure Record", json)) }
+        if let json { items.append(textItem(SurgicalReportContent.recordCode, "99HOROS", "Horos Surgical Procedure Record", json)) }
     }
     dataset.sq(0x0040, 0xA730, items)
     var meta = DicomBuffer()
@@ -916,85 +1188,6 @@ private func tagBytes(_ g: UInt16, _ e: UInt16) -> Data {
     return data
 }
 
-private struct DicomParsed {
-    var sopClassUID = ""
-    var sopInstanceUID = ""
-    var seriesInstanceUID = ""
-    var studyInstanceUID = ""
-    var seriesDescription = ""
-    var modality = ""
-    var recordJSON: String?
-}
-
-private enum DicomParser {
-    static func parse(_ data: Data) throws -> DicomParsed {
-        guard data.count >= 132, data[128..<132].elementsEqual([0x44, 0x49, 0x43, 0x4D]) else {
-            throw SurgicalProcedureImportError.invalidFile(NSLocalizedString("The surgical log could not be read.", comment: ""))
-        }
-        return try parseDataset(data, 132, data.count)
-    }
-
-    static func parseDataset(_ data: Data, _ start: Int, _ end: Int) throws -> DicomParsed {
-        var parsed = DicomParsed()
-        var offset = start
-        let long = ["OB", "OD", "OF", "OL", "OW", "SQ", "UC", "UN", "UR", "UT"]
-        while offset + 8 <= end {
-            let group = u16(data, offset)
-            let element = u16(data, offset + 2)
-            offset += 4
-            if group == 0xFFFE {
-                let length = Int(u32(data, offset))
-                offset += 4
-                if element == 0xE000, length != 0xFFFFFFFF, offset + length <= end {
-                    let nested = try parseDataset(data, offset, offset + length)
-                    if parsed.recordJSON == nil { parsed.recordJSON = nested.recordJSON }
-                    offset += length
-                }
-                continue
-            }
-            let vr = String(data: data[offset..<offset + 2], encoding: .ascii) ?? ""
-            offset += 2
-            let length: Int
-            if long.contains(vr) {
-                offset += 2
-                length = Int(u32(data, offset))
-                offset += 4
-            } else {
-                length = Int(u16(data, offset))
-                offset += 2
-            }
-            guard offset + length <= end else { break }
-            let value = data.subdata(in: offset..<offset + length)
-            offset += length
-            apply(group, element, vr: vr, value: value, into: &parsed)
-            if vr == "SQ" {
-                let nested = try parseDataset(value, 0, value.count)
-                if parsed.recordJSON == nil { parsed.recordJSON = nested.recordJSON }
-            }
-        }
-        return parsed
-    }
-
-    static func apply(_ group: UInt16, _ element: UInt16, vr: String, value: Data, into parsed: inout DicomParsed) {
-        let text = string(value)
-        switch (group, element) {
-        case (0x0008, 0x0016), (0x0002, 0x0002): parsed.sopClassUID = text
-        case (0x0008, 0x0018), (0x0002, 0x0003): parsed.sopInstanceUID = text
-        case (0x0008, 0x0060): parsed.modality = text
-        case (0x0008, 0x103E): parsed.seriesDescription = text
-        case (0x0020, 0x000D): parsed.studyInstanceUID = text
-        case (0x0020, 0x000E): parsed.seriesInstanceUID = text
-        case (0x0040, 0xA160):
-            if parsed.recordJSON == nil, text.contains("\"eventID\"") { parsed.recordJSON = text }
-        default: break
-        }
-    }
-
-    static func string(_ data: Data) -> String {
-        String(data: data, encoding: .utf8)?.trimmingCharacters(in: CharacterSet(charactersIn: " \0")) ?? ""
-    }
-}
-
 private struct NumbersLogJSON: Decodable {
     var headerRow: Int
     var rows: [[String]]
@@ -1070,21 +1263,39 @@ private enum SurgicalNumbersReader {
     """#
 }
 
-private func u16(_ data: Data, _ offset: Int) -> UInt16 {
-    guard offset + 2 <= data.count else { return 0 }
-    return UInt16(data[offset]) | UInt16(data[offset + 1]) << 8
+/// The separator of the columns: the one the line of titles has most of, out of
+/// quotes. Spreadsheets write a semicolon where the comma is the decimal mark.
+private func csvSeparator(of text: String) -> Character {
+    let separators: [Character] = [",", ";", "\t"]
+    var counts: [Character: Int] = [:]
+    var quoted = false
+    var hasText = false
+    for ch in text {
+        if ch == "\"" {
+            quoted.toggle()
+        } else if quoted {
+            hasText = true
+        } else if ch == "\n" || ch == "\r" || ch == "\r\n" {
+            if hasText { break }
+            counts = [:]
+        } else if separators.contains(ch) {
+            counts[ch, default: 0] += 1
+        } else {
+            hasText = true
+        }
+    }
+    return separators.reduce(separators[0]) { counts[$1, default: 0] > counts[$0, default: 0] ? $1 : $0 }
 }
 
-private func u32(_ data: Data, _ offset: Int) -> UInt32 {
-    guard offset + 4 <= data.count else { return 0 }
-    return UInt32(data[offset]) | UInt32(data[offset + 1]) << 8 | UInt32(data[offset + 2]) << 16 | UInt32(data[offset + 3]) << 24
-}
-
-private func csvRecords(_ text: String) throws -> [[String]] {
+/// The records of the text, the blank ones included, so that the place of one
+/// is its row in a spreadsheet.
+private func csvRecords(_ text: String, separator: Character) throws -> [[String]] {
+    let invalid = SurgicalProcedureImportError.invalidFile(NSLocalizedString("The surgical log could not be read.", comment: ""))
     var rows: [[String]] = []
     var row: [String] = []
     var field = ""
     var quoted = false
+    var closedQuote = false
     var i = text.startIndex
     while i < text.endIndex {
         let ch = text[i]
@@ -1096,34 +1307,34 @@ private func csvRecords(_ text: String) throws -> [[String]] {
                     i = next
                 } else {
                     quoted = false
+                    closedQuote = true
                 }
             } else {
                 field.append(ch)
             }
         } else if ch == "\"" {
+            guard !closedQuote, field.trimmingCharacters(in: .whitespaces).isEmpty else { throw invalid }
             quoted = true
-        } else if ch == "," {
+        } else if ch == separator {
             row.append(field)
             field = ""
-        } else if ch == "\n" || ch == "\r" {
-            if ch == "\r" {
-                let next = text.index(after: i)
-                if next < text.endIndex, text[next] == "\n" { i = next }
-            }
+            closedQuote = false
+        } else if ch == "\n" || ch == "\r" || ch == "\r\n" {
+            // Swift represents the two scalars of CRLF as a single Character.
             row.append(field)
-            if row.contains(where: { $0.isEmpty == false }) { rows.append(row) }
+            rows.append(row)
             row = []
             field = ""
+            closedQuote = false
         } else {
+            guard !closedQuote || ch.isWhitespace else { throw invalid }
             field.append(ch)
         }
         i = text.index(after: i)
     }
-    if quoted {
-        throw SurgicalProcedureImportError.invalidFile(NSLocalizedString("The surgical log could not be read.", comment: ""))
-    }
+    if quoted { throw invalid }
     row.append(field)
-    if row.contains(where: { $0.isEmpty == false }) { rows.append(row) }
+    rows.append(row)
     return rows
 }
 
@@ -1154,30 +1365,53 @@ private func namesAreCompatible(_ lhs: String, _ rhs: String) -> Bool {
     return primary.isEmpty == false && primary == primaryNameKey(rhs)
 }
 
+/// The words that join two names, which many people have, and single letters.
+private let nameParticles: Set<String> = ["DA", "DAS", "DE", "DEL", "DELLA", "DEN", "DER", "DI", "DO", "DOS", "DU", "LA", "VAN", "VON"]
+
+/// A name of UTF-8 bytes read as Latin-1, as it is in the database for a report
+/// that did not say its character set, the way it was written; any other as it is.
+private func readable(_ name: String) -> String {
+    name.data(using: .isoLatin1).flatMap { String(data: $0, encoding: .utf8) } ?? name
+}
+
+private func namesShareAWord(_ lhs: String, _ rhs: String) -> Bool {
+    func words(_ name: String) -> Set<String> {
+        Set(nameTokens(readable(name)).filter { nameParticles.contains($0) == false && ($0.utf8.count > 1) })
+    }
+    return words(lhs).isDisjoint(with: words(rhs)) == false
+}
+
 private func sha256(_ value: String) -> String {
     SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
 }
 
+/// The day as yyyy-MM-dd. It is asked several times for each line of a log and
+/// each report, too often to set up a formatter for it.
 private func calendarDateString(_ date: Date) -> String {
-    let formatter = DateFormatter()
-    formatter.locale = Locale(identifier: "en_US_POSIX")
-    formatter.calendar = Calendar(identifier: .gregorian)
-    formatter.timeZone = .current
-    formatter.dateFormat = "yyyy-MM-dd"
-    return formatter.string(from: date)
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = .current
+    let day = calendar.dateComponents([.year, .month, .day], from: date)
+    return String(format: "%04ld-%02ld-%02ld", day.year ?? 0, day.month ?? 0, day.day ?? 0)
 }
 
 private func calendarDateCompact(_ date: Date) -> String {
     calendarDateString(date).replacingOccurrences(of: "-", with: "")
 }
 
-private func parseDate(_ value: String) -> Date? {
+private let slashDate = #"^\d{1,2}/\d{1,2}/\d{4}$"#
+
+private func isSlashDate(_ value: String) -> Bool {
+    clean(value).range(of: slashDate, options: .regularExpression) != nil
+}
+
+private func parseDate(_ value: String, order: SurgicalDateOrder) -> Date? {
     let input = clean(value)
     let choices: [(pattern: String, format: String)] = [
         (#"^[A-Za-z]{3,9}\s+\d{1,2},\s+\d{4}$"#, "MMM d, yyyy"),
         (#"^\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}$"#, "d MMM yyyy"),
         (#"^\d{4}-\d{1,2}-\d{1,2}$"#, "yyyy-MM-dd"),
-        (#"^\d{1,2}/\d{1,2}/\d{4}$"#, "M/d/yyyy"),
+        (slashDate, order == .dayFirst ? "d/M/yyyy" : "M/d/yyyy"),
+        (#"^\d{1,2}\.\d{1,2}\.\d{4}$"#, "d.M.yyyy"),
         (#"^\d{1,2}-[A-Za-z]{3,9}-\d{4}$"#, "d-MMM-yyyy"),
     ]
     guard let choice = choices.first(where: { input.range(of: $0.pattern, options: .regularExpression) != nil }) else { return nil }

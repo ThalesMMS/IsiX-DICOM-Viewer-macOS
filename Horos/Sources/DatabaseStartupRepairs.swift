@@ -43,6 +43,7 @@ import Foundation
 import IsiXDatabase
 import IsiXDICOMFile
 import IsiXImaging
+import IsiXPreferences
 
 /// What a local database puts right when it opens, in what earlier builds
 /// stored: the three repairs of its rows, on the queue of its context, and the
@@ -89,7 +90,8 @@ struct DatabaseStartupRepairs: @unchecked Sendable {
         return Calendar(identifier: .gregorian).date(from: components) ?? .distantPast
     }
 
-    /// Starts the repair in the background, unless this database had it.
+    /// Starts the repair in the background, unless this database had it or the
+    /// application is in protected mode.
     /// Activity lists the thread only if there are images to read again.
     ///
     /// The database's own context is the UI's, on the main queue, when it opened
@@ -104,9 +106,15 @@ struct DatabaseStartupRepairs: @unchecked Sendable {
         guard database.isLocal(), let path = database.sqlFilePath else { return }
         let done = processGraph.preferences.stringArray(forKey: Self.fractionalTimeDatesRepairedKey) ?? []
         guard !done.contains(path) else { return }
+        // It reads files, and one of them may be what closes the application:
+        // the next normal start does it.
+        guard !ProtectedMode.isActive else {
+            ProtectedMode.skip("reading of undated study headers")
+            return
+        }
         let handOff = DateRepairHandOff(database: database, context: database.privateQueueIndependentContext())
         let processGraph = self.processGraph
-        ActivityThread.startUnlisted(name: NSLocalizedString("Reading undated study headers again", comment: "")) { listInActivity in
+        ActivityThread.startUnlisted(name: NSLocalizedString("Reading undated study headers again", comment: ""), keepsAwake: false) { listInActivity in
             autoreleasepool {
                 let repairs = DatabaseStartupRepairs(database: handOff.database.takeUnretainedValue(), processGraph: processGraph)
                 if let exception = HorosObjCException.caught({ repairs.repairDatesLostToFractionalTimes(in: handOff.context, whenFound: listInActivity) }) {
@@ -265,10 +273,12 @@ struct DatabaseStartupRepairs: @unchecked Sendable {
             if let exception = HorosObjCException.caught({
                 let studies = ((try? context.fetch(request)) ?? []).compactMap { $0 as? DicomStudy }
                 var repaired: Int32 = 0
+                var changes: [StudyIdentityChange] = []
 
                 for study in studies {
                     if let exception = HorosObjCException.caught({
                         let stored: String? = study.patientUID
+                        let former = StudyIdentity(of: study)
                         if PatientIdentity.uidCarriesABirthDate(stored ?? "") == false {
                             return
                         }
@@ -281,6 +291,7 @@ struct DatabaseStartupRepairs: @unchecked Sendable {
                         NSLog("---- patient identity: %@ has no date of birth; %@ becomes %@", DicomDatabaseObjC.arg(study.name as String?), DicomDatabaseObjC.arg(stored), corrected)
                         study.patientUID = corrected
                         repaired &+= 1
+                        if let change = StudyIdentityChange(from: former, to: StudyIdentity(of: study)) { changes.append(change) }
                     }) {
                         DicomDatabaseObjC.log(exception, stack: true, "+[DicomDatabase repairFabricatedPatientIdentifiersInContext:]")
                     }
@@ -289,6 +300,7 @@ struct DatabaseStartupRepairs: @unchecked Sendable {
                 if repaired != 0 {
                     do {
                         try context.save()
+                        PortalLinkFollowing.follow(changes, savedIn: context)
                     } catch {
                         NSLog("**** could not save the repaired patient identifiers: %@", (error as NSError).localizedDescription)
                     }
@@ -367,10 +379,70 @@ struct DatabaseStartupRepairs: @unchecked Sendable {
         return done
     }
 
+    /// The dates of birth of the index of a shared database, downloaded to
+    /// `path`, stored again as their own day where this computer is, before
+    /// the database opens it: opening it may make the patient identifiers
+    /// again from the dates, and the day each one keeps would be lost. On the
+    /// thread that downloaded it, through a coordinator of its own that no
+    /// database knows: a large index takes its time, and nothing is sent to the
+    /// server. The server does not say where its dates were written, so the day
+    /// is the one the patient identifier keeps. False when they could not be
+    /// read or saved; the index stays as it came then.
+    @discardableResult
+    static func repairBirthDates(ofDownloadedIndex path: String, model: NSManagedObjectModel?, current: TimeZone) -> Bool {
+        guard let model else { return false }
+        var done = false
+        // Core Data raises for some damaged indexes.
+        _ = HorosObjCException.logged("DatabaseStartupRepairs.repairBirthDates(ofDownloadedIndex:)", stack: false) {
+            do {
+                let coordinator = NSPersistentStoreCoordinator(managedObjectModel: model)
+                let store = try coordinator.addPersistentStore(ofType: NSSQLiteStoreType, configurationName: nil, at: URL(fileURLWithPath: path),
+                                                               options: [NSSQLitePragmasOption: ["journal_mode": "delete"]])
+                let context = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+                context.persistentStoreCoordinator = coordinator
+                context.undoManager = nil
+                done = repairBirthDates(in: context, writtenIn: nil, current: current)
+                context.performAndWait { context.reset() }
+                try coordinator.remove(store)
+            } catch {
+                NSLog("**** could not look at the dates of birth of the shared index: %@", (error as NSError).localizedDescription)
+            }
+        }
+        return done
+    }
+
+    /// The studies of the open databases follow the fields the preferences now
+    /// make the patient's identifier of, changed in the Database pane, loaded,
+    /// reset or synchronized: the files imported from now on are read with
+    /// them, and a database whose identifiers were made of others makes them
+    /// again. A database keeps which fields its own were made of, so asking
+    /// again, or opening it again, does nothing. Whether any was made again.
+    @MainActor @discardableResult
+    static func followPatientUIDFields() -> Bool {
+        // The settings of the import are kept from the last file read.
+        DicomFile.resetDefaults()
+        DicomFile.setDefaults()
+        let version = DatabasePreferences.patientUIDVersion(in: PreferencesSource.process.preferences)
+        var recomputed = false
+        for case let database as DicomDatabase in DicomDatabase.allDatabases() ?? [] {
+            guard let context = database.managedObjectContext, let coordinator = context.persistentStoreCoordinator,
+                  coordinator.persistentStores.count == 1, let store = coordinator.persistentStores.first,
+                  coordinator.metadata(for: store)["patientUIDVersion"] as? String != version else { continue }
+            recomputePatientUIDs(in: context) {
+                // Kept by the save of the last studies: stopped before it, the next opening makes them again.
+                var metadata = coordinator.metadata(for: store)
+                metadata["patientUIDVersion"] = version
+                coordinator.setMetadata(metadata, for: store)
+            }
+            recomputed = true
+        }
+        return recomputed
+    }
+
     /// The identifier of every study made again from its patient. Reached when
-    /// a database opens and from the database preferences, through
-    /// +[DicomDatabase recomputePatientUIDsInContext:], over every database.
-    static func recomputePatientUIDs(in context: NSManagedObjectContext!) {
+    /// a database opens and through +[DicomDatabase recomputePatientUIDsInContext:].
+    /// `finishing` runs before the last save.
+    static func recomputePatientUIDs(in context: NSManagedObjectContext!, finishing: () -> Void = {}) {
 
         // Find all studies
         N2ManagedObjectContextPerformAndWait(context) {
@@ -396,6 +468,14 @@ struct DatabaseStartupRepairs: @unchecked Sendable {
                     }
 
                     var i: Int32 = 0
+                    // The studies not saved yet, and all those saved, whose
+                    // identity the accounts of the web portal have a copy of.
+                    var pending: [StudyIdentityChange] = [], saved: [StudyIdentityChange] = []
+                    func save() {
+                        guard (try? context.save()) != nil else { return }
+                        saved += pending
+                        pending.removeAll()
+                    }
 
                     for study in studies {
                         autoreleasepool {
@@ -408,7 +488,9 @@ struct DatabaseStartupRepairs: @unchecked Sendable {
                                                                                                (study.dateOfBirth as NSDate?, "patientBirthDate")]))
 
                                 if let uid {
+                                    let former = StudyIdentity(of: study)
                                     study.patientUID = uid
+                                    if let change = StudyIdentityChange(from: former, to: StudyIdentity(of: study)) { pending.append(change) }
                                 }
 
                             }) {
@@ -418,16 +500,18 @@ struct DatabaseStartupRepairs: @unchecked Sendable {
 
                         i &+= 1
 
-                        if i % 1000 == 0 {
-                            try? context.save()
-                        }
+                        if i % 1000 == 0 { save() }
                     }
 
-                    try? context.save()
+                    finishing()
+                    save()
+                    PortalLinkFollowing.follow(saved, savedIn: context)
 
                     if let wait { MainActor.assumeIsolated { wait.close() } }
 
                     NSLog("-------------- Recompute Patient UIDs -- END")
+                } else {
+                    finishing()
                 }
             }) {
                 DicomDatabaseObjC.log(exception, stack: true, "+[DicomDatabase recomputePatientUIDsInContext:]")

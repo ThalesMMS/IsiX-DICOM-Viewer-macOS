@@ -71,7 +71,7 @@ WINDOWS = {
         'refit': ('content.addSubview(view)', 'table.sizeLastColumnToFit()'),
         # The margins of a bordered list, its border, and the 14 points the window leaves on each side.
         'around': 9 + 2 + 28,
-        'default': re.compile(r'NSWindow\(contentRect: NSRect\(x: 0, y: 0, width: (\d+), height: 460\)'),
+        'default': re.compile(r'NSWindow\(contentRect: NSRect\(x: 0, y: 0, width: (\d+), height: 680\)'),
     },
 }
 

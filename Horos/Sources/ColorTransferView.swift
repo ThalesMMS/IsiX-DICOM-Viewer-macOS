@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXImaging
 
 /// (unsigned char)v of the former C: truncation toward zero, NaN as 0. The
 /// editor's colours keep v within 0...255.
@@ -136,6 +137,20 @@ public final class ColorTransferView: NSView {
         self.needsDisplay = true
     }
 
+    /// Moves the current point with its colour, past other points too: the two
+    /// lists go together by index.
+    private func moveCurrent(to position: NSNumber) {
+        guard let points, let colors, curIndex < points.count, curIndex < colors.count else { return }
+        let color = colors.object(at: curIndex)
+        let index = ColourTablePoints.index(moving: curIndex, to: position.intValue,
+                                            among: points.map { ($0 as? NSNumber)?.intValue ?? 0 })
+        points.removeObject(at: curIndex)
+        colors.removeObject(at: curIndex)
+        points.insert(position, at: index)
+        colors.insert(color, at: index)
+        curIndex = index
+    }
+
     public override func mouseDragged(with event: NSEvent) {
         let eventLocation = event.locationInWindow
 
@@ -152,9 +167,7 @@ public final class ColorTransferView: NSView {
             if center.y < 0 || center.y > self.bounds.size.height {
                 self.deleteCurrent()
             } else {
-                points?.replaceObject(at: curIndex, with: curPt)
-                points?.sort(using: #selector(NSNumber.compare(_:)))
-                curIndex = points?.index(of: curPt) ?? 0
+                self.moveCurrent(to: curPt)
 
                 position?.intValue = cInt32(center.x / 2)
             }

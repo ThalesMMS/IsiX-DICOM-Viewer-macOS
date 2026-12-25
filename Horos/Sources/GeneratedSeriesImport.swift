@@ -121,9 +121,7 @@ struct GeneratedSeriesImport: Sendable {
     @MainActor
     func markAsKeyImages(_ images: [Any]?, in database: DicomDatabase?) {
         let marked = (images ?? []).compactMap { $0 as? DicomImage }
-        for image in marked {
-            image.setIsKey(NSNumber(value: true))
-        }
+        DicomImage.setIsKey(NSNumber(value: true), of: marked)
         if !marked.isEmpty, let remote = database as? RemoteDicomDatabase {
             remote.markAddedImagesAsKeyImages(marked)
         }

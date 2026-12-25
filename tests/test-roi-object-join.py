@@ -17,11 +17,12 @@ IsiXROI's ROIEditing, ROIEditingSession and ROIContourJoin, the ROIs read as Vie
 reads them, and ROIEventEmitter) run here against stand-ins for DCMPix, ROI and
 MyPoint, with the real HorosROIObjectJoin and HorosROIName. The
 production creation block of a click (DCMView+Mouse.swift) also runs, including
-naming and join eligibility. The defaults, the hooks in -mouseDown:/-mouseUp:,
+naming (across the planes of an MPR too) and join eligibility. The defaults, the hooks in -mouseDown:/-mouseUp:,
 the ROI Manager's rename and the check box bound in every localization of the
 Viewer pane are checked in the sources.
 """
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import sys
@@ -49,8 +50,12 @@ methods = swift_method('planePointsOfROI:onImage:') + swift_method('joinFinished
 # The ROIs as ViewROIEditing reads them, and ROIEventEmitter, without the main
 # actor of the view they serve.
 view_editing = (root / 'Horos/Sources/ViewROIEditing.swift').read_text()
-rois_reader = view_editing[view_editing.index('    static func rois('):]
-rois_reader = 'enum ViewROIEditing {\n' + rois_reader[:rois_reader.index('\n    }\n') + 7] + '}\n'
+def view_editing_method(name):
+    text = view_editing[re.search(rf'^    (private )?static func {name}\(', view_editing, re.M).start():]
+    return text[:text.index('\n    }\n') + 7]
+
+
+rois_reader = 'enum ViewROIEditing {\n' + view_editing_method('rois') + view_editing_method('namesInUse') + view_editing_method('roisHeld') + '}\n'
 emitter = (root / 'Horos/Sources/ROIEventEmitter.swift').read_text().replace('@MainActor\n', '')
 
 creation = mouse[mouse.index('                    var roiName: String? = ROI.defaultName()'):]
@@ -80,7 +85,13 @@ enum { ROI_sleep = 0, ROI_drawing = 1, ROI_selected = 2 };
 - (void)orientationDouble:(double*)c;
 - (void)convertPixDoubleX:(double)x pixY:(double)y toDICOMCoords:(double*)d;
 @end
+// The window of a view, for the controller it belongs to.
+@interface HarnessWindow : NSObject
+@property(assign) id windowController;
+@end
 @interface DCMView : NSObject { @public NSMutableArray *curRoiList, *dcmRoiList, *dcmPixList; NSInteger curImage; }
+@property(retain) HarnessWindow *window;
+@property(readonly) NSMutableArray *curRoiList;
 @property(retain) ROI *horos_contourAwaitingJoin;
 @property(readonly) NSMutableArray *horos_curRoiList, *horos_dcmRoiList, *horos_dcmPixList;
 @property(readonly) NSInteger horos_curImage;
@@ -100,6 +111,31 @@ extension NSNotification.Name {
     static let OsirixAddROI = NSNotification.Name("OsirixAddROINotification")
 }
 READER
+/// The ROIs a plane keeps while another plane is on screen.
+final class PlaneROIs { var waiting: [ROI] = [] }
+@objc(PlaneView) public class PlaneView: DCMView {
+    let planeROIs = PlaneROIs()
+    @objc(wait:) public func wait(_ roi: ROI) { planeROIs.waiting.append(roi) }
+}
+@objc(MPRController) public class MPRController: NSObject {
+    @objc public var mprView1: PlaneView!, mprView2: PlaneView!, mprView3: PlaneView!
+}
+@objc(CPRController) public class CPRController: NSObject {
+    @objc public var mprView1: PlaneView!, mprView2: PlaneView!, mprView3: PlaneView!
+    @objc public var topTransverseView: PlaneView!, middleTransverseView: PlaneView!, bottomTransverseView: PlaneView!
+}
+/// The orthogonal windows, whose names test-orthogonal-mpr-plane-rois.py checks with the real views.
+final class OrthogonalMPRController {
+    func originalView() -> PlaneView? { nil }
+    func xReslicedView() -> PlaneView? { nil }
+    func yReslicedView() -> PlaneView? { nil }
+    var roiListsOfSeries: NSMutableArray? { nil }
+}
+final class OrthogonalMPRViewer: NSObject { let controller: OrthogonalMPRController? = nil }
+final class EndoscopyViewer: NSObject { let mprController: OrthogonalMPRController? = nil }
+final class OrthogonalMPRPETCTViewer: NSObject {
+    let CTController: OrthogonalMPRController? = nil, PETCTController: OrthogonalMPRController? = nil, PETController: OrthogonalMPRController? = nil
+}
 extension DCMView {
 METHODS
     /// The naming and the join eligibility of a ROI a click creates, as -mouseDown: does.
@@ -131,7 +167,10 @@ static NSString *defaultROIName;
     d[2] = self.originZ + spacing * (x * o[2] + y * o[5]);
 }
 @end
+@implementation HarnessWindow
+@end
 @implementation DCMView
+- (NSMutableArray*)curRoiList { return curRoiList; }
 - (NSMutableArray*)horos_curRoiList { return curRoiList; }
 - (NSMutableArray*)horos_dcmRoiList { return dcmRoiList; }
 - (NSMutableArray*)horos_dcmPixList { return dcmPixList; }
@@ -312,6 +351,58 @@ int main() { @autoreleasepool {
     [named nameAndPrepareROI:separate tool:tText];
     check([separate.name isEqualToString:@"Double-Click to edit"]);
 
+    // The planes of a 3D MPR and of a curved MPR are in no series' lists: the
+    // number follows the ROIs of the three planes, those that wait for their
+    // plane to come back included, and starts again in another window.
+    for (Class kind in @[MPRController.class, CPRController.class]) {
+        MPRController *controller = [[kind new] autorelease];
+        HarnessWindow *window = [[HarnessWindow new] autorelease];
+        window.windowController = controller;
+        NSMutableArray *planes = [NSMutableArray array];
+        for (int i = 0; i < 3; i++) {
+            PlaneView *plane = [[PlaneView new] autorelease];
+            plane->curRoiList = [NSMutableArray new];
+            plane.window = window;
+            [planes addObject:plane];
+        }
+        controller.mprView1 = planes[0]; controller.mprView2 = planes[1]; controller.mprView3 = planes[2];
+        PlaneView *first = planes[0], *second = planes[1];
+        ROI *drawn = [[ROI new] autorelease];
+        [first nameAndPrepareROI:drawn tool:tDynAngle];
+        check([drawn.name isEqualToString:@"Cobb's Angle 1"]);
+        [first->curRoiList addObject:drawn];
+        ROI *next = [[ROI new] autorelease];
+        [first nameAndPrepareROI:next tool:tDynAngle];
+        check([next.name isEqualToString:@"Cobb's Angle 2"]);
+        [first wait:next];
+        ROI *other = [[ROI new] autorelease];
+        [second nameAndPrepareROI:other tool:tDynAngle];
+        check([other.name isEqualToString:@"Cobb's Angle 3"]);
+        controller.mprView3 = nil;
+        [second nameAndPrepareROI:other tool:tMesure];
+        check([other.name isEqualToString:@"Measurement 1"]);
+        second.window = nil;
+        [second nameAndPrepareROI:other tool:tDynAngle];
+        check([other.name isEqualToString:@"Cobb's Angle 1"]);
+    }
+    {
+        // So do the sections across the path of a curved MPR, on screen or waiting.
+        CPRController *controller = [[CPRController new] autorelease];
+        HarnessWindow *window = [[HarnessWindow new] autorelease];
+        window.windowController = controller;
+        PlaneView *top = [[PlaneView new] autorelease], *middle = [[PlaneView new] autorelease];
+        top->curRoiList = [NSMutableArray new]; middle->curRoiList = [NSMutableArray new];
+        top.window = window; middle.window = window;
+        controller.topTransverseView = top; controller.middleTransverseView = middle;
+        ROI *drawn = [[ROI new] autorelease], *waiting = [[ROI new] autorelease], *other = [[ROI new] autorelease];
+        [top nameAndPrepareROI:drawn tool:tDynAngle];
+        [top->curRoiList addObject:drawn];
+        [middle nameAndPrepareROI:waiting tool:tDynAngle];
+        [middle wait:waiting];
+        [top nameAndPrepareROI:other tool:tDynAngle];
+        check([other.name isEqualToString:@"Cobb's Angle 3"]);
+    }
+
     // Suffix continuation, holes, no double suffix, whitespace and overflow.
     check([[HorosROIName availableNameFrom:@"Lesão" existingNames:@[@"Lesão 1", @"Lesão 3"]] isEqualToString:@"Lesão 2"]);
     check([[HorosROIName availableNameFrom:@"Lesão 7" existingNames:@[]] isEqualToString:@"Lesão 7"]);
@@ -338,7 +429,8 @@ with tempfile.TemporaryDirectory(prefix='horos-roi-object-join-') as folder:
     subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-parse-as-library', '-wmo', '-emit-object',
                     '-module-cache-path', str(p / 'modules'), '-module-name', 'Join', '-import-objc-header', str(p / 'Harness.h'),
                     str(p / 'join.swift'), str(p / 'emitter.swift'), str(root / 'Horos/Sources/ROIObjectJoin.swift'), str(root / 'Horos/Sources/ROIName.swift'),
-                    str(root / 'Modules/IsiXROI/Sources/ROIEditing.swift'), str(root / 'Modules/IsiXROI/Sources/ROIEditingSession.swift'),
+                    str(root / 'Modules/IsiXROI/Sources/ROIEditing.swift'), str(root / 'Modules/IsiXROI/Sources/ROIPlanarGeometry.swift'),
+                    str(root / 'Modules/IsiXROI/Sources/ROIEditingSession.swift'),
                     str(root / 'Modules/IsiXROI/Sources/ROIContourJoin.swift'),
                     str(root / 'Modules/IsiXROI/Sources/ROISelection.swift'), *process_graph_stand_in.swift_flags(p / 'isix'),
                     '-emit-objc-header-path', str(p / 'Join-Swift.h'), '-o', str(p / 'join.o')], check=True)

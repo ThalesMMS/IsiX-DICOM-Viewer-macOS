@@ -46,19 +46,12 @@ public final class ListenBindFailure: NSObject {
         return "Cannot start \(service) on port \(port): \(reason) (errno \(code))"
     }
 
-    /// The historical web-portal sentence, with the port it tried inserted
-    /// after the word "port" so translations of that sentence stay intact.
+    /// The historical web-portal sentence, with the port it tried.
     @objc(webPortalUserMessageForPort:)
     public static func webPortalUserMessage(port: Int) -> String {
-        let base = NSLocalizedString(
-            "Cannot start Web Server. TCP/IP port is probably already used by another process.",
-            comment: "web portal bind failure")
-        if let range = base.range(of: "port") {
-            var result = base
-            result.replaceSubrange(range, with: "port \(port)")
-            return result
-        }
-        return base + " (\(port))"
+        String(format: NSLocalizedString(
+            "Cannot start Web Server. TCP/IP port %d is probably already used by another process.",
+            comment: "web portal bind failure"), port)
     }
 
     @objc(userMessageForService:port:errnoCode:)

@@ -7,7 +7,8 @@
 // values in a pandas table, to_csv) wrote them, so that a table made now reads
 // the same as one made before: "Not found" for an attribute the file lacks,
 // multiple values as a bracketed list, and a numeric column typed by all of
-// its rows, as the table did.
+// its rows, as the table did. One thing differs: a text that a spreadsheet
+// would take for a formula has an apostrophe before it.
 //
 // Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS)
 //
@@ -151,9 +152,9 @@ enum TagTable {
         case "SH", "LO", "UC":
             return textStrings(raw.bytes, encodings: encodings)
         case "ST", "LT", "UT":
-            return .text(decode(raw.bytes, encodings).trimmingSuffix(nulAndSpace))
+            return .text(decode(raw.bytes, encodings, delimiters: lineDelimiters).trimmingSuffix(nulAndSpace))
         case "PN":
-            let name = decode(Array(raw.bytes.reversed().drop { $0 == 0 || $0 == 0x20 }.reversed()), encodings)
+            let name = decode(Array(raw.bytes.reversed().drop { $0 == 0 || $0 == 0x20 }.reversed()), encodings, delimiters: nameDelimiters)
             return split(name, item: { .name($0) }, single: { .text($0) })
         default: // AS, CS, DA, DT, TM
             return split(latin1(raw.bytes).trimmingSuffix(nulAndSpace), item: { .text($0) }, single: { .text($0) })
@@ -172,7 +173,7 @@ enum TagTable {
 
     /// SH, LO, UC: decoded with the character set, split, trailing spaces and NULs removed from each value.
     private static func textStrings(_ bytes: [UInt8], encodings: [String.Encoding]) -> Cell {
-        let parts = decode(bytes, encodings).split(separator: "\\", omittingEmptySubsequences: false)
+        let parts = decode(bytes, encodings, delimiters: valueDelimiters).split(separator: "\\", omittingEmptySubsequences: false)
             .map { String($0).trimmingSuffix(nulAndSpace) }
         return parts.count == 1 ? .text(parts[0]) : .list(parts.map(Item.text))
     }
@@ -267,11 +268,103 @@ enum TagTable {
         }
     }
 
-    /// Text decoded with the first character set, or, when the value switches
-    /// sets with escape sequences, as ISO 2022 Japanese if that is one of them.
-    private static func decode(_ bytes: [UInt8], _ encodings: [String.Encoding]) -> String {
-        var encoding = encodings.first ?? .isoLatin1
-        if bytes.contains(0x1B), encodings.contains(.iso2022JP) { encoding = .iso2022JP }
+    /// What an escape sequence of PS3.3 C.12.1.1.2 designates: a character set
+    /// for the bytes below 0x80 (G0) or for those above (G1).
+    private enum Designation {
+        /// ISO 646 or JIS X 0201 romaji, one byte per character.
+        case single
+        /// A set of two bytes per character in G0.
+        case double(TwoByteSet)
+        case high(String.Encoding)
+    }
+
+    /// A set of two bytes per character, read by `encoding` between its escape
+    /// sequence and the one that goes back to ASCII.
+    private struct TwoByteSet {
+        let escape: String
+        let encoding: String.Encoding
+
+        func decode(_ bytes: [UInt8]) -> String {
+            String(bytes: Array(escape.utf8) + bytes + Array("\u{1B}(B".utf8), encoding: encoding) ?? latin1(bytes)
+        }
+    }
+
+    /// The sequences without their ESC byte.
+    private static let designations: [(sequence: String, meaning: Designation)] = [
+        ("(B", .single), ("(J", .single),
+        ("$B", .double(TwoByteSet(escape: "\u{1B}$B", encoding: .iso2022JP))),
+        ("$@", .double(TwoByteSet(escape: "\u{1B}$@", encoding: .iso2022JP))),
+        ("$(D", .double(TwoByteSet(escape: "\u{1B}$(D", encoding: iso2022JP2))),
+        (")I", .high(encoding(forTerm: "ISO_IR 13"))),
+        ("$)C", .high(encoding(forTerm: "ISO_IR 149"))), ("$)A", .high(encoding(forTerm: "ISO_IR 58"))),
+        ("-A", .high(encoding(forTerm: "ISO_IR 100"))), ("-B", .high(encoding(forTerm: "ISO_IR 101"))),
+        ("-C", .high(encoding(forTerm: "ISO_IR 109"))), ("-D", .high(encoding(forTerm: "ISO_IR 110"))),
+        ("-L", .high(encoding(forTerm: "ISO_IR 144"))), ("-G", .high(encoding(forTerm: "ISO_IR 127"))),
+        ("-F", .high(encoding(forTerm: "ISO_IR 126"))), ("-H", .high(encoding(forTerm: "ISO_IR 138"))),
+        ("-M", .high(encoding(forTerm: "ISO_IR 148"))), ("-T", .high(encoding(forTerm: "ISO_IR 166"))),
+    ]
+
+    /// The bytes after which a value is back in its first character set
+    /// (PS3.5 6.1.2.5.3): the line breaks and tabs of any text, the separator of
+    /// values, and those of the components and groups of a person name.
+    private static let lineDelimiters: Set<UInt8> = [0x09, 0x0A, 0x0C, 0x0D]
+    private static let valueDelimiters = lineDelimiters.union("\\".utf8)
+    private static let nameDelimiters = valueDelimiters.union("^=".utf8)
+
+    /// Text decoded with the first character set. Escape sequences, which are
+    /// left out of the text, change the set from there on, up to one of
+    /// `delimiters`; an unknown one stays as it is.
+    private static func decode(_ bytes: [UInt8], _ encodings: [String.Encoding], delimiters: Set<UInt8>) -> String {
+        let first = encodings.first ?? .isoLatin1
+        guard bytes.contains(0x1B) else { return decode(bytes, first) }
+
+        var text = "", high = first, double: TwoByteSet?
+        // The bytes read since the character set last changed, and whether they are pairs of `double`.
+        var run: [UInt8] = [], runIsPairs = false
+        func flush() {
+            if !run.isEmpty { text += runIsPairs ? double?.decode(run) ?? "" : decode(run, high) }
+            run = []
+        }
+        let pairBytes: ClosedRange<UInt8> = 0x21...0x7E
+        var index = 0
+        while index < bytes.count {
+            let byte = bytes[index]
+            if byte == 0x1B, let known = designations.first(where: { bytes[(index + 1)...].starts(with: $0.sequence.utf8) }) {
+                flush()
+                switch known.meaning {
+                case .single: double = nil
+                case let .double(set): double = set
+                case let .high(encoding): high = encoding
+                }
+                index += 1 + known.sequence.utf8.count
+                continue
+            }
+            let isPair = double != nil && pairBytes.contains(byte) && index + 1 < bytes.count && pairBytes.contains(bytes[index + 1])
+            if isPair != runIsPairs {
+                flush()
+                runIsPairs = isPair
+            }
+            if isPair {
+                // Both bytes at once: either may be the code of a delimiter.
+                run += bytes[index...index + 1]
+                index += 2
+                continue
+            }
+            if delimiters.contains(byte), double != nil || high != first {
+                flush()
+                double = nil
+                high = first
+            }
+            run.append(byte)
+            index += 1
+        }
+        flush()
+        return text
+    }
+
+    private static let iso2022JP2 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.ISO_2022_JP_2.rawValue)))
+
+    private static func decode(_ bytes: [UInt8], _ encoding: String.Encoding) -> String {
         if encoding == .utf8 { return String(decoding: bytes, as: UTF8.self) }
         return String(bytes: bytes, encoding: encoding) ?? latin1(bytes)
     }
@@ -320,7 +413,7 @@ enum TagTable {
 
     private static func text(_ cell: Cell) -> String {
         switch cell {
-        case let .text(value): value
+        case let .text(value): plain(value)
         case let .integer(_, text): text
         case let .real(value): pythonRepr(value)
         case .none: ""
@@ -334,6 +427,14 @@ enum TagTable {
                 }
             }.joined(separator: ", ") + "]"
         }
+    }
+
+    /// A text as a spreadsheet shows it rather than runs it: the headers come
+    /// from outside, and quotes do not keep a field that starts with one of these
+    /// from being a formula. Numbers, negative ones too, are not texts here.
+    private static func plain(_ value: String) -> String {
+        guard let first = value.unicodeScalars.first, "=+-@\t\r".unicodeScalars.contains(first) else { return value }
+        return "'" + value
     }
 
     private static func field(_ value: String) -> String {

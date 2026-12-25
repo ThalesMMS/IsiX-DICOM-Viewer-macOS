@@ -10,6 +10,7 @@
 
 import Foundation
 import Testing
+import IsiXContracts
 import IsiXDatabase
 
 @Suite struct BrowserStudySelectionTests {
@@ -76,6 +77,63 @@ import IsiXDatabase
                              studyDatabase: Database(), shownDatabase: Database()) == .refuseOutsideAnyDatabase)
             #expect(decision(requested: requested, studyStore: Store(), shownStore: Store(),
                              studyDatabase: nil, shownDatabase: Database()) == .refuseUnknownDatabase)
+        }
+    }
+
+    @Test func theModalityHidesAStudySomebodyAskedFor() {
+        func lists(requested: Bool, album: Bool = false, search: Bool = false, timeInterval: Bool = false, modality: Bool = false) -> Bool {
+            BrowserStudySelection.listsEntireDatabase(requested: requested, album: album, search: search, timeInterval: timeInterval, modality: modality)
+        }
+        // A link, XML-RPC or the worklist, with CT chosen and an MR asked for.
+        #expect(lists(requested: true, modality: true))
+        // The series list of an MR viewer leaves the CT chosen.
+        #expect(!lists(requested: false, modality: true))
+        for requested in [true, false] {
+            #expect(!lists(requested: requested))
+            #expect(lists(requested: requested, album: true))
+            #expect(lists(requested: requested, search: true))
+            #expect(lists(requested: requested, timeInterval: true))
+        }
+    }
+
+    /// A node corrected the patient of a study received before: two studies of
+    /// one UID, or the former copy alone.
+    @Test func theStudyOfAnotherPatientIsNotTheOneAskedForThoughItsUIDIs() {
+        struct Listed { let uid: String?, patient: StudyPatientIdentity }
+        func patient(_ id: String?, _ name: String?, key: String? = nil) -> StudyPatientIdentity {
+            StudyPatientIdentity(patientID: id, name: name, databaseKey: key)
+        }
+        func row(_ uid: String?, _ patient: StudyPatientIdentity, in rows: [Listed]) -> Int? {
+            BrowserStudySelection.row(ofStudy: uid, patient: patient, in: rows, studyUID: \.uid, patientOf: \.patient)
+        }
+        let joao = patient("ID1", "SILVA^JOAO", key: "JOAO-ID1"), joana = patient("ID2", "SILVA^JOANA", key: "JOANA-ID2")
+        let other = Listed(uid: "1.9", patient: joana), former = Listed(uid: "1.2", patient: joao), corrected = Listed(uid: "1.2", patient: joana)
+
+        #expect(row("1.2", joana, in: [other, former]) == nil)
+        #expect(row("1.2", joao, in: [other, former]) == 1)
+        for rows in [[former, corrected, other], [corrected, former, other]] {
+            #expect(row("1.2", joana, in: rows).map { rows[$0].patient } == joana)
+            #expect(row("1.2", joao, in: rows).map { rows[$0].patient } == joao)
+        }
+        // Written in another way by the node, or not said: the study of the UID.
+        #expect(row("1.2", patient("ID2", "Silva^Joana"), in: [former, corrected]) == 1)
+        #expect(row("1.2", patient(nil, nil), in: [other, former]) == 1)
+        #expect(row("1.3", joana, in: [other, former]) == nil)
+        #expect(row(nil, joana, in: [Listed(uid: nil, patient: joana)]) == nil)
+    }
+
+    /// Two local studies of one UID that differ in the Patient ID, or in the
+    /// birth date, alone: the database tells them apart.
+    @Test func ofTwoLocalStudiesOfOneUIDTheOneAskedForIsSelected() {
+        func local(_ id: String, _ key: String) -> StudyPatientIdentity { StudyPatientIdentity(patientID: id, name: "SILVA^JOAO", databaseKey: key) }
+        func row(_ asked: StudyPatientIdentity, in rows: [StudyPatientIdentity]) -> Int? {
+            BrowserStudySelection.row(ofStudy: "1.2", patient: asked, in: rows, isStudy: { asked.hasDatabaseKey(of: $0) }, studyUID: { _ in "1.2" }, patientOf: { $0 })
+        }
+        let former = local("ID1", "JOAO-ID1-1950"), otherID = local("ID2", "JOAO-ID2-1950"), otherBirth = local("ID1", "JOAO-ID1-1960")
+        for corrected in [otherID, otherBirth] {
+            #expect(row(corrected, in: [former]) == nil)
+            #expect(row(corrected, in: [former, corrected]) == 1)
+            #expect(row(former, in: [corrected, former]) == 1)
         }
     }
 }

@@ -144,6 +144,9 @@ public final class DICOMwebVerification: NSObject {
     @objc(messageForError:)
     public static func message(for error: NSError?) -> String {
         guard let error else { return "" }
+        // The node was not asked, or its answer is not what failed: what
+        // failed is the sign-in at its identity provider.
+        if DICOMwebOIDC.isSignInFailure(error) { return error.localizedDescription }
         switch DICOMwebClient.errorKind(for: error) {
         case .none:
             return ""
@@ -166,7 +169,7 @@ public final class DICOMwebVerification: NSObject {
             return String(format: NSLocalizedString("The DICOMweb node answered HTTP %ld to the test query.", comment: ""), error.code)
         case .invalidResponse:
             return NSLocalizedString("The DICOMweb node did not answer as a QIDO-RS service. Check the address and the QIDO path.", comment: "")
-        case .configuration:
+        case .configuration, .diskFull:
             return error.localizedDescription
         case .cancelled:
             return NSLocalizedString("The test was cancelled.", comment: "")
@@ -175,6 +178,52 @@ public final class DICOMwebVerification: NSObject {
 }
 
 // MARK: - Send
+
+extension DICOMwebClient {
+    /// Whether what failed a request may have passed when it is made again:
+    /// the network, a node that did not answer in time, was busy or failed
+    /// (HTTP 408, 425, 429 and 5xx), or an answer that made no sense. The
+    /// settings of the node, its credential, its certificate and its address
+    /// stay as they are until the user changes them.
+    static func mayPass(_ error: NSError) -> Bool {
+        switch errorKind(for: error) {
+        case .none, .configuration, .credentials, .tls, .authentication, .notFound, .redirect:
+            return false
+        case .http:
+            return [408, 425, 429].contains(error.code) || (500..<600).contains(error.code)
+        default:
+            return true
+        }
+    }
+
+    /// Whether what failed a request of a store stops the files after it, as
+    /// within one call of `store(files:)`: they would meet it as well.
+    static func stopsStore(_ error: NSError) -> Bool {
+        switch errorKind(for: error) {
+        case .network, .timeout, .tls, .authentication, .notFound, .credentials, .configuration, .cancelled:
+            return true
+        case .http:
+            return error.code == 429 || error.code == 503
+        default:
+            return false
+        }
+    }
+}
+
+extension DICOMwebStoreResult {
+    /// Whether the file was not stored and a new try may store it, as
+    /// `StoreReport` has it for a C-STORE: its request failed for a reason
+    /// that may pass, or the node refused or did not report the instance,
+    /// which one short of room or busy does. A node that does not support the
+    /// SOP class (0x0122) or the transfer syntax (0xC122) of the instance will
+    /// not on a new try, as with a presentation context it does not accept; and
+    /// a file that no request was made for is not DICOM or was not converted.
+    var mayBeStoredOnANewTry: Bool {
+        guard status == .failure else { return false }
+        if let requestError { return DICOMwebClient.mayPass(requestError) }
+        return httpStatus != 0 && reasonCode != 0x0122 && reasonCode != 0xC122
+    }
+}
 
 /// What a STOW-RS send did, per instance.
 @objc(HorosDICOMwebSendReport)
@@ -194,6 +243,16 @@ public final class DICOMwebSendReport: NSObject {
     @objc public var warningCount: Int { results.filter { $0.status == .warning }.count }
     @objc public var failedCount: Int { results.filter { $0.status == .failure }.count }
     @objc public var isComplete: Bool { !cancelled && failedCount == 0 }
+
+    /// The files a new try of the send may store, in their order.
+    var filesToTryAgain: [String] { results.filter(\.mayBeStoredOnANewTry).map(\.path) }
+
+    /// The report of the files a new try leaves out; nil when there is
+    /// nothing to tell of them.
+    var settled: DICOMwebSendReport? {
+        let settled = DICOMwebSendReport(results: results.filter { !$0.mayBeStoredOnANewTry }, cancelled: false)
+        return settled.isComplete && settled.warningCount == 0 ? nil : settled
+    }
 
     /// One line: how many were stored, with warnings, and not stored.
     @objc public var summary: String {
@@ -285,9 +344,13 @@ public final class DICOMwebSendReport: NSObject {
 /// With a Send Syntax other than "As stored", each file whose transfer syntax
 /// differs is first written in that syntax by `transcoder` (DCMTK in the
 /// application) into a temporary folder of this send's own, removed when it
-/// ends whatever happened. A file that cannot be converted is not sent and is
-/// reported as not stored; the others go on. The client sends in batches
-/// streamed from disk, and reports each instance.
+/// ends whatever happened. A segmentation is written uncompressed instead when
+/// the Send Syntax would change its values. A file that cannot be converted is
+/// not sent and is reported as not stored; the others go on. The client sends in batches
+/// streamed from disk, and reports each instance. The files to convert are
+/// taken a batch at a time: converted, sent and their copies removed before the
+/// next, so that the node receives the first at once and the disk never holds
+/// a copy of the whole send.
 @objc(HorosDICOMwebSender)
 public final class DICOMwebSender: NSObject {
     /// Writes `source` in `transferSyntax` at `destination`, or throws.
@@ -301,6 +364,8 @@ public final class DICOMwebSender: NSObject {
     public var timeout: TimeInterval = 60
     /// Where the temporary folders go; the system's temporary folder by default.
     var temporaryRoot = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+    /// The most files of a batch; the client's own limit by default.
+    var batchMaximumCount: Int?
 
     public init(node: DICOMwebNode, transcoder: @escaping Transcoder) {
         self.node = node
@@ -319,20 +384,17 @@ public final class DICOMwebSender: NSObject {
         return original != wanted
     }
 
-    /// The transfer syntax a Part 10 file declares, or nil.
-    static func transferSyntax(ofFile path: String) -> String? {
-        DICOMwebClient.fileMeta(URL(fileURLWithPath: path))?.meta.transferSyntaxUID
-    }
-
     /// Sends `files` and reports every one of them. Throws only when nothing
     /// could be tried: an invalid node, or no files.
     public func send(files: [String], cancelled: () -> Bool) throws -> DICOMwebSendReport {
-        let client = DICOMwebClient(node: try DICOMwebSources.configuration(for: node), timeout: timeout)
+        let configuration = try DICOMwebSources.configuration(for: node)
+        let signIn = configuration.authorization as? DICOMwebOIDCRequestAuthorization
+        let client = DICOMwebClient(node: configuration, timeout: timeout)
         guard !files.isEmpty else { throw DICOMwebClient.failure(1, "No files to send.", kind: .configuration) }
         let syntax = node.sendSyntax
         let converting = syntax != DICOMwebNode.asStored
         var results = [DICOMwebStoreResult?](repeating: nil, count: files.count)
-        var sent: [(index: Int, path: String)] = []
+        if let batchMaximumCount { client.storeBatchMaximumCount = batchMaximumCount }
 
         var folder: URL?
         defer { if let folder { try? FileManager.default.removeItem(at: folder) } }
@@ -347,54 +409,116 @@ public final class DICOMwebSender: NSObject {
             }
             folder = made
         }
-        let target = DICOMwebNode.title(forTransferSyntax: syntax)
-        for (index, path) in files.enumerated() {
-            if cancelled() { break }
-            guard let folder, DICOMwebSender.needsTranscoding(from: DICOMwebSender.transferSyntax(ofFile: path), to: syntax) else {
-                sent.append((index, path)); continue
+
+        // The files that go together next, and the bytes they take.
+        var batch: [(index: Int, path: String)] = []
+        var batchBytes = 0
+        // Converted, or found to need no conversion: half of a file's progress.
+        var prepared = 0
+        // What stopped the send: the files after it are neither converted nor sent.
+        var stop: NSError?
+        func sendBatch() throws {
+            guard !batch.isEmpty, !cancelled() else { return }
+            let total = files.count, before = results.count { $0 != nil }, ready = prepared
+            let tell = { [weak self] (done: Int) in
+                let fraction = converting ? Double(ready + done) / Double(2 * total) : Double(done) / Double(total)
+                self?.progress?(String(format: NSLocalizedString("DICOMweb: %ld of %ld instances sent", comment: ""), done, total), fraction)
             }
-            progress?(String(format: NSLocalizedString("Converting to %@: %ld of %ld", comment: "DICOMweb send"), target, index + 1, files.count),
-                      Double(index) / Double(files.count) * 0.5)
-            let converted = folder.appendingPathComponent("\(index).dcm").path
-            do {
-                try autoreleasepool { try transcoder(path, converted, syntax) }
-                guard DICOMwebSender.transferSyntax(ofFile: converted) == syntax else {
-                    throw DICOMwebClient.failure(4, "The converted file does not declare the Send Syntax.")
-                }
-                sent.append((index, converted))
-            } catch {
-                try? FileManager.default.removeItem(atPath: converted)
-                let uid = DICOMwebClient.fileMeta(URL(fileURLWithPath: path))?.meta.mediaStorageSOPInstanceUID ?? ""
-                results[index] = DICOMwebStoreResult(path: path, sopInstanceUID: uid, status: .failure,
-                    reason: String(format: NSLocalizedString("Not sent: it could not be converted to %@.", comment: "DICOMweb send"), target),
-                    logReason: "Not sent: it could not be converted to the Send Syntax \(syntax).")
-            }
-        }
-        var stopped = cancelled()
-        if !sent.isEmpty && !stopped {
-            let total = files.count
-            let before = files.count - sent.count
-            let share = converting ? 0.5 : 0.0
-            client.storeProgress = { [weak self] done, count in
-                let fraction = share + (1 - share) * Double(done) / Double(max(count, 1))
-                self?.progress?(String(format: NSLocalizedString("DICOMweb: %ld of %ld instances sent", comment: ""), before + done, total), fraction)
-            }
-            progress?(String(format: NSLocalizedString("DICOMweb: %ld of %ld instances sent", comment: ""), before, total), share)
-            let stored = try client.store(files: sent.map(\.path), cancelled: cancelled)
-            for (position, item) in sent.enumerated() {
-                let result = stored[position]
+            client.storeProgress = { done, _ in tell(before + done) }
+            tell(before)
+            let answered = try client.store(files: batch.map(\.path), cancelled: cancelled), refusal = signIn?.failure
+            let stored = answered.map { DICOMwebSender.naming(refusal, in: $0) }
+            for (item, result) in zip(batch, stored) {
                 results[item.index] = DICOMwebStoreResult(path: files[item.index], sopInstanceUID: result.sopInstanceUID,
                     status: result.status, reason: result.reason, logReason: result.logReason,
-                    reasonCode: result.reasonCode, httpStatus: result.httpStatus)
+                    reasonCode: result.reasonCode, httpStatus: result.httpStatus, requestError: result.requestError)
+                if item.path != files[item.index] { try? FileManager.default.removeItem(atPath: item.path) }
             }
-            stopped = cancelled()
+            stop = stored.lazy.compactMap(\.requestError).first(where: DICOMwebClient.stopsStore)
+            batch = []
+            batchBytes = 0
         }
-        // Whatever was not tried because the send was cancelled.
+        /// Sends the batch if it is full, or `bytes` more do not fit in it.
+        func makeRoom(for bytes: Int) throws {
+            if batch.count >= client.storeBatchMaximumCount || bytes > client.storeBatchMaximumBytes - batchBytes { try sendBatch() }
+        }
+
+        let chosen = StoreNetworkSyntax(transferSyntax: syntax, quality: 0)
+        for (index, path) in files.enumerated() {
+            if cancelled() || stop != nil { break }
+            guard let folder else { batch.append((index, path)); continue }
+            let found = DICOMwebClient.fileMeta(URL(fileURLWithPath: path)), meta = found?.meta
+            var size = found?.size ?? 0
+            // Before the conversion as well: the copy of a large file is then
+            // made when no other takes room on the disk.
+            try makeRoom(for: size)
+            if cancelled() || stop != nil { break }
+            // As a C-STORE: a lossy Send Syntax is not for segment numbers.
+            let syntax = chosen.forFile(ofSOPClass: meta?.mediaStorageSOPClassUID ?? "", in: meta?.transferSyntaxUID ?? "").transferSyntax
+            var outgoing = path
+            if DICOMwebSender.needsTranscoding(from: meta?.transferSyntaxUID, to: syntax) {
+                progress?(String(format: NSLocalizedString("Converting to %@: %ld of %ld", comment: "DICOMweb send"),
+                                 DICOMwebNode.title(forTransferSyntax: syntax), index + 1, files.count),
+                          Double(prepared + results.count { $0 != nil }) / Double(2 * files.count))
+                outgoing = folder.appendingPathComponent("\(index).dcm").path
+                do {
+                    try autoreleasepool { try transcoder(path, outgoing, syntax) }
+                    guard let copy = DICOMwebClient.fileMeta(URL(fileURLWithPath: outgoing)), copy.meta.transferSyntaxUID == syntax else {
+                        throw DICOMwebClient.failure(4, "The converted file does not declare the Send Syntax.")
+                    }
+                    size = copy.size
+                } catch {
+                    try? FileManager.default.removeItem(atPath: outgoing)
+                    results[index] = DICOMwebSender.notConverted(path, uid: meta?.mediaStorageSOPInstanceUID ?? "", to: syntax, error: error as NSError)
+                    prepared += 1
+                    continue
+                }
+            }
+            prepared += 1
+            try makeRoom(for: size)
+            if cancelled() || stop != nil { break }
+            batch.append((index, outgoing))
+            batchBytes += size
+        }
+        if stop == nil { try sendBatch() }
+        let stopped = cancelled()
+        // Whatever was not tried, because of what stopped the send or because it was cancelled.
         for index in files.indices where results[index] == nil {
-            results[index] = DICOMwebStoreResult(path: files[index], sopInstanceUID: "", status: .failure,
-                                                 reason: NSLocalizedString("Not sent: the send was cancelled.", comment: ""),
-                                                 logReason: "Not sent: the send was cancelled.")
+            if let error = stop {
+                let uid = DICOMwebClient.inspect(URL(fileURLWithPath: files[index]))?.uid ?? ""
+                results[index] = DICOMwebStoreResult(path: files[index], sopInstanceUID: uid, status: .failure,
+                                                     reason: "Not sent. " + error.localizedDescription,
+                                                     logReason: "Not sent. " + DICOMwebClient.logSentence(for: error), requestError: error)
+            } else {
+                results[index] = DICOMwebStoreResult(path: files[index], sopInstanceUID: "", status: .failure,
+                                                     reason: NSLocalizedString("Not sent: the send was cancelled.", comment: ""),
+                                                     logReason: "Not sent: the send was cancelled.")
+            }
         }
         return DICOMwebSendReport(results: results.map { $0! }, cancelled: stopped)
+    }
+
+    /// `result`, with the failure of the node's sign-in when that kept its
+    /// request from being made, which the client tells as an answer that made
+    /// no sense. One that only the user can mend is then not tried again.
+    private static func naming(_ refusal: NSError?, in result: DICOMwebStoreResult) -> DICOMwebStoreResult {
+        guard let error = refusal, let told = result.requestError, DICOMwebClient.errorKind(for: told) == .invalidResponse else { return result }
+        return DICOMwebStoreResult(path: result.path, sopInstanceUID: result.sopInstanceUID, status: .failure,
+            reason: error.localizedDescription, logReason: DICOMwebClient.logSentence(for: error), requestError: error)
+    }
+
+    /// The result of a file whose copy in `syntax` was not made. A disk
+    /// without room for it is told as such, and may have some on a new try;
+    /// anything else is the file's own.
+    private static func notConverted(_ path: String, uid: String, to syntax: String, error: NSError) -> DICOMwebStoreResult {
+        let target = DICOMwebNode.title(forTransferSyntax: syntax)
+        if DiskSpaceShortage.explains(error) {
+            return DICOMwebStoreResult(path: path, sopInstanceUID: uid, status: .failure,
+                reason: String(format: NSLocalizedString("Not sent: there is not enough free disk space to convert it to %@.", comment: "DICOMweb send"), target),
+                logReason: "Not sent: there is not enough free disk space to convert it to the Send Syntax \(syntax).", requestError: error)
+        }
+        return DICOMwebStoreResult(path: path, sopInstanceUID: uid, status: .failure,
+            reason: String(format: NSLocalizedString("Not sent: it could not be converted to %@.", comment: "DICOMweb send"), target),
+            logReason: "Not sent: it could not be converted to the Send Syntax \(syntax).")
     }
 }

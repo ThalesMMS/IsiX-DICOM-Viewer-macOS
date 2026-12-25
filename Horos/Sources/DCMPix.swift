@@ -40,6 +40,7 @@
 import Accelerate
 import Cocoa
 import IsiXImaging
+import Synchronization
 
 // DCMPix, the image of a series: its pixels, the attributes they were read with
 // and what is derived from them, is implemented in Swift under the interface
@@ -129,6 +130,8 @@ struct DCMPixArrays {
     final var horos_srcFile: NSString?
     final var horos_URIRepresentationAbsoluteString: NSString?
     final var horos_isBonjour = false
+    /// The last request for the file of an image of a shared database.
+    final var horos_sharedFileRetry = SharedFileRetry()
     final var horos_fileTypeHasPrefixDICOM = false
     final var horos_numberOfFrames: Int32 = 0
     /// The SOP Instance UID the image's row keeps: what the file is to state
@@ -164,6 +167,12 @@ struct DCMPixArrays {
     final var horos_checking: NSRecursiveLock?
     final var horos_notAbleToLoadImage = false
     final var horos_missingPixelsReason: NSString?
+    /// The frame has pixels, but fewer than its size needs: the rest is black.
+    /// `missingPixelsReason` says it too, as it says why a frame has none.
+    @nonobjc final var frameIsShort = false
+    /// The file gives the values as the output of a modality LUT that cannot be
+    /// read: the ones here are the stored ones, and the view says so.
+    @nonobjc final var modalityLUTIsUnreadable = false
 
     // MARK: - Geometry
 
@@ -205,6 +214,13 @@ struct DCMPixArrays {
     final var horos_fullwl: Float = 0
     final var horos_savedWL: Float = 0
     final var horos_savedWW: Float = 0
+    /// The file says its window is the centre and the width of a sigmoid (VOI
+    /// LUT Function), and so is any other given to the image (drawsSigmoidWindow).
+    @nonobjc final var windowIsSigmoid = false
+    /// The window the file states, when it is not one for the values here: the
+    /// image is colour, or these are the output of its VOI LUT. The database
+    /// may keep it from a reading that showed the image through it.
+    @nonobjc final var replacedFileWindow: (level: Float, width: Float)?
     final var horos_fixed8bitsWLWW = false
     final var horos_maxValueOfSeries: Float = 0
     final var horos_minValueOfSeries: Float = 0
@@ -370,6 +386,83 @@ struct DCMPixArrays {
     /// File images start at a pixel centre. A plane placed by the camera
     /// starts at a corner, even when a caller has the image without its view.
     @nonobjc final var originIsFirstPixelCentre = true
+    @nonobjc final var cineFrameOffsetSeconds: Double?
+    @nonobjc final var radiographicField: RadiographicField?
+    @nonobjc final var measurementScaleSource = ImageScaleSource.unknown
+    @nonobjc final var quantitativeFrame: QuantitativeFrame?
+    /// Whether the pixels were written since the image was read from its file,
+    /// or those it is a copy of: reading the file again would undo that.
+    @nonobjc final var hasEditedPixels = false { didSet { renewPixelsVersion() } }
+    /// Another number each time the pixels are written in place, which sets the
+    /// flag above, or dropped to read the file again, which clears it, and
+    /// never the number of another image: with it a plugin's commit knows the
+    /// pixels it read from what the user made of them since.
+    @nonobjc private(set) final var pixelsVersion = DCMPix.nextPixelsVersion()
+    private static let pixelsVersions = Atomic<UInt64>(0)
+    private static func nextPixelsVersion() -> UInt64 { pixelsVersions.wrappingAdd(1, ordering: .relaxed).newValue }
+    @nonobjc final func renewPixelsVersion() { pixelsVersion = DCMPix.nextPixelsVersion() }
+    /// The DICOM overlays of the file, over these pixels and not in them. It
+    /// goes with the pixels: other ones have none.
+    @nonobjc final var overlayLayer: OverlayLayer?
+    /// The gantry tilt the series was corrected by, in degrees; nil when it was
+    /// not. The slices made of these (a change of plane, a resampling) are
+    /// made of the corrected volume and have it too; read again from its file,
+    /// a slice is tilted as it was.
+    @nonobjc final var gantryTiltDegrees: Float?
+    /// How far that correction moved the content of the image in its plane, in
+    /// pixels, from where the file has it: the ROIs are stored in the pixels
+    /// of the file (GantryTiltROIs).
+    @nonobjc final var gantryTiltShift = CGVector.zero
+    @nonobjc final var anatomicalOrientation = AnatomicalOrientation.biped
+    /// Patient Orientation of an image its file gives no direction cosines, as
+    /// its pixels lie here: a projection. Only the letters at the edges read
+    /// it. Nil once the image is given a plane.
+    @nonobjc final var patientOrientation: String?
+    /// The flips and turns of the series done to these pixels since they were
+    /// read, in order: what the file places in its rows and columns (the
+    /// shutter, the overlay planes) does not lie there in an export of them.
+    @nonobjc final var seriesMoves: [SeriesTransforms.Operation] = []
+    @nonobjc final var horos_sharedPixels: SharedPixelBuffer?
+    @nonobjc final var suvSource = SUVParameters()
+    /// The unit of values that are no longer those the file and the SUV
+    /// conversion gave: a ratio, a normalized series, a plug-in's map. Empty
+    /// when they have none, nil for any other image, and nil again once the
+    /// file is read. The rescale type and the SUV conversion stay as they
+    /// were: the export and the reversion need them.
+    @nonobjc final var calculatedUnit: String?
+    /// Whether the pixels were given other values than those of their file,
+    /// in the unit these had: inverted, made colour or grey, a mask, a map. A
+    /// filter or a fill leaves the scale of the file, and is hasEditedPixels
+    /// alone. False again once the file is read.
+    @nonobjc final var valuesWereReplaced = false
+    /// The same, or values of a calculation: a window set on them is not one
+    /// for the images of the file.
+    @nonobjc final var hasOtherValues: Bool { valuesWereReplaced || calculatedUnit != nil }
+    @nonobjc final var suvEdited = false
+    /// How far (mm) the 3D position panel moved the image from the place its
+    /// file, or the processing that made it, gives it: what the panel's Reset
+    /// takes back. A slice made of this one is as far.
+    @nonobjc final var movedInPanel = SIMD3<Double>()
+    /// The instant the whole START series was corrected to, once every slice
+    /// of it was loaded. It belongs to the series: reading this slice from its
+    /// file again keeps it.
+    @nonobjc final var suvDecayReference: SUVDecayReference?
+    /// Whether acquisitionTime was set in place of the file's.
+    @nonobjc final var acquisitionTimeIsGiven = false
+    /// The same of radiopharmaceuticalStartTime.
+    @nonobjc final var injectionTimeIsGiven = false
+    // Older callers invalidate each extremum independently by assigning zero.
+    // A measured zero remains valid until that explicit assignment.
+    @nonobjc private var seriesMinimumKnown = false
+    @nonobjc private var seriesMaximumKnown = false
+
+    /// A slab combines several frames. Its reduced intensity does not have
+    /// the stored sample or necessarily the mapping of the current slice. Under
+    /// a volume rendered one, which is a picture, the slice itself is measured.
+    @nonobjc final var quantitativePlane: QuantitativeFrame? {
+        guard let quantitativeFrame, !horos_isRGB, !(horos_stack >= 1 && (1...3).contains(stackMode)) else { return nil }
+        return quantitativeFrame
+    }
 
     /// The copies of the samples, the row, the width and the origin follow
     /// them: after a decode, a reading of the attributes, a copy or an
@@ -502,16 +595,15 @@ struct DCMPixArrays {
         copy.horos_yearOldAcquisition = horos_yearOldAcquisition
         copy.horos_imID = horos_imID
         copy.horos_imTot = horos_imTot
-        copy.horos_fExternalOwnedImage = horos_fExternalOwnedImage
-        copy.horos_fVolImage = horos_fExternalOwnedImage
         copy.horos_frameNo = horos_frameNo
         copy.horos_serieNo = horos_serieNo
         copy.horos_isBonjour = horos_isBonjour
+        copy.horos_sharedFileRetry = horos_sharedFileRetry
         copy.horos_numberOfFrames = horos_numberOfFrames
 
         copy.initParameters()
 
-        copy.horos_fImage = horos_fImage    // Not the pixels: the copy reads the same buffer.
+        sharePixels(with: copy)
         copy.horos_height = horos_height
         copy.horos_width = horos_width
         copy.horos_wl = horos_wl
@@ -528,14 +620,32 @@ struct DCMPixArrays {
         copy.horos_originZ = horos_originZ
         copy.horos_arrays.orientation.update(from: horos_arrays.orientation, count: 9)
         copy.frameofReferenceUID = frameofReferenceUID
+        copy.anatomicalOrientation = anatomicalOrientation
+        copy.patientOrientation = patientOrientation
+        copy.seriesMoves = seriesMoves
 
         copy.horos_isRGB = horos_isRGB
         copy.horos_isDocumentPage = horos_isDocumentPage
+        copy.horos_notAbleToLoadImage = horos_notAbleToLoadImage
+        copy.missingPixelsReason = missingPixelsReason
+        copy.frameIsShort = frameIsShort
+        copy.modalityLUTIsUnreadable = modalityLUTIsUnreadable
         copy.horos_inverseVal = horos_inverseVal
         copy.horos_cineRate = horos_cineRate
+        copy.cineFrameOffsetSeconds = cineFrameOffsetSeconds
+        copy.radiographicField = radiographicField
+        copy.measurementScaleSource = measurementScaleSource
+        copy.quantitativeFrame = quantitativeFrame
+        copy.hasEditedPixels = hasEditedPixels
+        copy.overlayLayer = overlayLayer
+        copy.gantryTiltDegrees = gantryTiltDegrees
+        copy.gantryTiltShift = gantryTiltShift
         copy.horos_savedWL = horos_savedWL
         copy.horos_savedWW = horos_savedWW
+        copy.windowIsSigmoid = windowIsSigmoid
+        copy.replacedFileWindow = replacedFileWindow
 
+        copy.horos_imageType = horos_imageType
         copy.horos_echotime = horos_echotime
         copy.horos_flipAngle = horos_flipAngle
         copy.horos_laterality = horos_laterality
@@ -548,7 +658,18 @@ struct DCMPixArrays {
         copy.horos_waveform = horos_waveform
 
         copy.horos_patientsWeight = horos_patientsWeight
+        copy.suvSource = suvSource
+        copy.suvEdited = suvEdited
+        copy.movedInPanel = movedInPanel
+        copy.suvDecayReference = suvDecayReference
+        copy.acquisitionTimeIsGiven = acquisitionTimeIsGiven
+        copy.injectionTimeIsGiven = injectionTimeIsGiven
+        // As it is, not checked again: that corrects the dose anew, and a dose
+        // given in place of the file's would be lost.
+        copy.horos_hasSUV = horos_hasSUV
         copy.horos_SUVConverted = horos_SUVConverted
+        copy.calculatedUnit = calculatedUnit
+        copy.valuesWereReplaced = valuesWereReplaced
         copy.horos_factorPET2SUV = horos_factorPET2SUV
         copy.horos_slope = horos_slope
         copy.horos_offset = horos_offset
@@ -566,15 +687,15 @@ struct DCMPixArrays {
         copy.horos_halflife = horos_halflife
         copy.horos_philipsFactor = horos_philipsFactor
 
-        copy.horos_shutterRect = horos_shutterRect
-        copy.horos_shutterEnabled = horos_shutterEnabled
-        copy.horos_olderShutterFieldsFollow()
+        copyShutter(to: copy)
         copy.horos_olderImageFieldsFollow()
 
         copy.horos_generated = true
 
         copy.horos_maxValueOfSeries = horos_maxValueOfSeries
         copy.horos_minValueOfSeries = horos_minValueOfSeries
+        copy.seriesMaximumKnown = seriesMaximumKnown
+        copy.seriesMinimumKnown = seriesMinimumKnown
         copy.horos_isOriginDefined = horos_isOriginDefined
         copy.originIsFirstPixelCentre = originIsFirstPixelCentre
         // A generated plane can have pixels and geometry without a modality.
@@ -590,8 +711,7 @@ struct DCMPixArrays {
 
         if let polygon = horos_shutterPolygonal { free(polygon) }
         horos_waveform = nil
-        if horos_fExternalOwnedImage == nil, let image = horos_fImage { free(image) }
-        horos_fImage = nil
+        releasePixels()
         if let picture = horos_baseAddr { free(picture) }
         horos_baseAddr = nil
         if let table = horos_VOILUT_table { free(table) }
@@ -755,19 +875,43 @@ struct DCMPixArrays {
         get { checkLoad(); return horos_fImage }
         @objc(setfImage:) set {
             horos_checking?.lock()
-            if horos_fExternalOwnedImage == nil, let old = horos_fImage {
-                free(old)
-                horos_fImage = nil
-            }
+            if horos_fImage != newValue { releasePixels() }
             kill8bitsImage()
+            quantitativeFrame = nil
+            overlayLayer = nil
             horos_fImage = newValue
             if horos_fExternalOwnedImage != nil { (horos_fExternalOwnedImage, horos_fVolImage) = (horos_fImage, horos_fImage) }
             horos_checking?.unlock()
         }
     }
 
+    /// The image's own pixels are at `address` now: its volume was reordered or
+    /// copied. What they measure and their overlays stay with them, unlike those
+    /// of the pixels `fImage` replaces.
+    @nonobjc final func relocatePixels(to address: UnsafeMutablePointer<Float>) {
+        horos_checking?.lock()
+        defer { horos_checking?.unlock() }
+        let measured = quantitativeFrame, overlays = overlayLayer
+        fImage = address
+        quantitativeFrame = measured
+        overlayLayer = overlays
+    }
+
+    /// Every write in the image's own buffer says so here. What the file says
+    /// its samples measure is of the pixels it gave, not of these: a ROI and
+    /// the value under the cursor read `fImage` from now on, which is what the
+    /// screen shows, until the image is read again. The lock is for the cuts of
+    /// a volume, which write in the same slices from several threads.
+    @nonobjc final func pixelsWereEdited() {
+        horos_checking?.lock()
+        quantitativeFrame = nil
+        hasEditedPixels = true
+        horos_checking?.unlock()
+    }
+
     func freefImage(whenDone b: Bool) {
         horos_checking?.lock()
+        if !b { SharedPixelBuffer.relinquishIfUnique(&horos_sharedPixels) }
         horos_fExternalOwnedImage = b ? nil : horos_fImage
         horos_fVolImage = horos_fExternalOwnedImage
         horos_checking?.unlock()
@@ -776,6 +920,7 @@ struct DCMPixArrays {
     @objc(setPixelX:Y:value:) func setPixelX(_ x: Int32, y: Int32, value v: Float) {
         checkLoad()
         horos_fImage![Int(x) + Int(y) * horos_width] = v
+        pixelsWereEdited()
     }
 
     var slope: Float {
@@ -828,30 +973,42 @@ struct DCMPixArrays {
 
     var minValueOfSeries: Float {
         get {
-            if horos_minValueOfSeries == 0 {
+            if !seriesMinimumKnown && horos_minValueOfSeries == 0 {
                 var minimum: Float = 100000
                 for case let pix as DCMPix in horos_pixArray ?? [] where minimum > pix.fullwl - pix.fullww / 2 {
                     minimum = pix.fullwl - pix.fullww / 2
                 }
-                for case let pix as DCMPix in horos_pixArray ?? [] { pix.minValueOfSeries = minimum }
+                for case let pix as DCMPix in horos_pixArray ?? [] {
+                    pix.horos_minValueOfSeries = minimum
+                    pix.seriesMinimumKnown = true
+                }
             }
             return horos_minValueOfSeries
         }
-        set { horos_minValueOfSeries = newValue }
+        set {
+            horos_minValueOfSeries = newValue
+            seriesMinimumKnown = newValue != 0
+        }
     }
 
     var maxValueOfSeries: Float {
         get {
-            if horos_maxValueOfSeries == 0 {
+            if !seriesMaximumKnown && horos_maxValueOfSeries == 0 {
                 var maximum: Float = -100000
                 for case let pix as DCMPix in horos_pixArray ?? [] where maximum < pix.fullwl + pix.fullww / 2 {
                     maximum = pix.fullwl + pix.fullww / 2
                 }
-                for case let pix as DCMPix in horos_pixArray ?? [] { pix.maxValueOfSeries = maximum }
+                for case let pix as DCMPix in horos_pixArray ?? [] {
+                    pix.horos_maxValueOfSeries = maximum
+                    pix.seriesMaximumKnown = true
+                }
             }
             return horos_maxValueOfSeries
         }
-        set { horos_maxValueOfSeries = newValue }
+        set {
+            horos_maxValueOfSeries = newValue
+            seriesMaximumKnown = newValue != 0
+        }
     }
 
     var needToCompute8bitRepresentation: Bool {
@@ -1099,20 +1256,31 @@ struct DCMPixArrays {
 
     var acquisitionTime: Date! {
         get { horos_acquisitionTime as Date? }
-        set { horos_acquisitionTime = newValue as NSDate? }
+        set {
+            horos_acquisitionTime = newValue as NSDate?
+            acquisitionTimeIsGiven = true
+        }
     }
 
     var radiopharmaceuticalStartTime: Date! {
         get { horos_radiopharmaceuticalStartTime as Date? }
-        set { horos_radiopharmaceuticalStartTime = newValue as NSDate? }
+        set {
+            horos_radiopharmaceuticalStartTime = newValue as NSDate?
+            injectionTimeIsGiven = true
+        }
     }
 
     @objc(SUVConverted) var suvConverted: Bool {
         get { horos_SUVConverted }
-        set { horos_SUVConverted = newValue }
+        set {
+            // Converted, the samples were scaled in place.
+            if newValue != horos_SUVConverted { renewPixelsVersion() }
+            horos_SUVConverted = newValue
+        }
     }
 
-    var hasSUV: Bool { horos_hasSUV }
+    /// A calculated image has nothing left to convert.
+    var hasSUV: Bool { horos_hasSUV && calculatedUnit == nil }
 
     var decayFactor: Float {
         get { horos_decayFactor }
@@ -1203,7 +1371,22 @@ struct DCMPixArrays {
     func revert() { revert(true) }
     func revert(_ reloadAnnotations: Bool) { revertLoading(reloadingAnnotations: reloadAnnotations) }
     func releaseParsedFile() { DCMPixParsedFileCache.release(self) }
-    class func purgeCachedDictionaries() { DCMPixParsedFileCache.purge() }
+    class func purgeCachedDictionaries() {
+        // Each holds its movie open, and the disk with it.
+        MovieFrames.shared.purge()
+        DCMPixParsedFileCache.purge()
+    }
+    /// The same for a volume that is to be unmounted, on any thread: only its
+    /// files are let go, and no load of another file is waited for. Every
+    /// file, when the volume is not known.
+    @nonobjc static func purgeCachedFiles(ofVolumeAt path: String?) {
+        guard let path else {
+            purgeCachedDictionaries()
+            return
+        }
+        MovieFrames.shared.purge()
+        DCMPixParsedFileCache.purge(filesOfVolumeAt: path)
+    }
 }
 
 extension DCMPix {

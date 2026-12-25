@@ -17,6 +17,12 @@ which replaces only the text. Checked here, for Italian, Spanish and Japanese:
 * the file is exactly what the generator writes today, so a hand edit cannot drift again.
 
 A title with no catalog entry stays English: that is a fallback, not a missing item.
+
+In the twelve languages, checked too:
+
+* the pixel size and the slice thickness of the raw data import have no formatter. The
+  one they had dropped a decimal comma, so that 0,5 was 5 mm; RawDataImport reads their
+  text itself, by the tags of VoxelSizeEntry.
 """
 from pathlib import Path
 import json
@@ -83,6 +89,20 @@ for language in LANGUAGES:
                            capture_output=True, text=True)
     if check.returncode != 0:
         failures.append(f'{language}: ' + (check.stdout + check.stderr).strip())
+
+menus = {path.parent.stem: ET.parse(path).getroot() for path in sorted(root.glob('Horos/Resources/*.lproj/MainMenu.xib'))}
+if len(menus) != 12:
+    failures.append(f'{len(menus)} languages have a main menu, not 12')
+
+# Pixel Height, Pixel Width and Slice Thickness, by the tag of the field.
+for language, menu in menus.items():
+    fields = {field.get('id'): field for field in menu.iter('textField')}
+    for tag, cell in enumerate(('11391', '11393', '11392')):
+        field = fields.get(cell + '-field')
+        if field is None or field.get('tag') != str(tag):
+            failures.append(f'{language}: the voxel field {cell} of the raw data import does not have tag {tag}')
+        elif any(node.get('key') == 'formatter' for node in field.iter()):
+            failures.append(f'{language}: the voxel field {cell} of the raw data import has a formatter')
 
 if failures:
     print('\n'.join('FAIL: ' + failure for failure in failures))

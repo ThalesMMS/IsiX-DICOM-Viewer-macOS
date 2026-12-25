@@ -110,23 +110,26 @@ extension ViewerSessionGraph {
 
         viewer.setSyncButtonBehavior(viewer)
         // A new viewer of a study already shown keeps the series lock of the
-        // other viewers when they are synchronized.
+        // other viewers when they are synchronized. The offset is that of a
+        // viewer of the study in the same plane; in a plane none of them is
+        // locked in, the new one is not locked and the others stay so.
         var keptTheSeriesLock = false
         if ViewerController.horos_SYNCSERIES() {
             let studyInstanceUID = viewer.studyInstanceUID()
-            let sameStudyViewer = registry.displayedViewers.first { other in
+            let sameStudyViewers = registry.displayedViewers.filter { other in
                 other !== viewer && studyInstanceUID != nil && other.studyInstanceUID() == studyInstanceUID
             }
-            if let sameStudyViewer {
-                viewer.horos_imageView?.syncRelativeDiff = sameStudyViewer.imageView()?.syncRelativeDiff ?? 0
-                if let view = viewer.horos_imageView, let sameStudyView = sameStudyViewer.imageView() {
-                    let sync = processGraph.viewerSync
-                    sync.setLockPan(sync.lockPan(of: sameStudyView), of: view)
-                }
+            let sync = processGraph.viewerSync
+            if let view = viewer.horos_imageView,
+               let sameStudyView = sameStudyViewers.lazy.compactMap({ $0.imageView() }).first(where: { sync.isLocked($0, inPlaneOf: view) }) {
+                view.syncRelativeDiff = sameStudyView.syncRelativeDiff
+                sync.keepLockPlace(of: view, offset: sameStudyView.syncRelativeDiff, pan: sync.lockPlace(of: sameStudyView)?.pan ?? .zero)
                 (viewer.findSyncSeriesButton() as? NSToolbarItem)?.image = NSImage.toolbarImageNamed("SyncLock.pdf")
-                viewer.horos_imageView?.syncSeriesIndex = 0
-                keptTheSeriesLock = true
+                view.syncSeriesIndex = 0
+            } else if !sameStudyViewers.isEmpty {
+                (viewer.findSyncSeriesButton() as? NSToolbarItem)?.image = NSImage.toolbarImageNamed("Sync.pdf")
             }
+            keptTheSeriesLock = !sameStudyViewers.isEmpty
         }
         if !keptTheSeriesLock {
             viewer.turnOffSyncSeriesBetweenStudies(viewer)
@@ -150,6 +153,7 @@ extension ViewerSessionGraph {
         OSIEnvironment.shared()?.addViewerController(viewer)
 
         viewer.horos_toolbarPanel = ToolbarPanelController(forViewer: viewer, withToolbar: viewer.horos_toolbar)
+        ViewerWindowCommands.shared.refreshTitles()
     }
 
     // MARK: - The window's set-up
@@ -172,10 +176,12 @@ extension ViewerSessionGraph {
             if !AppController.usetoolbarpanel() {
                 AppController.setUSETOOLBARPANEL(true)
 
-                for win in NSApp.windows where win.windowController is ViewerController {
-                    if win.toolbar != nil {
-                        win.toolbar = nil
-                    }
+                for win in NSApp.windows {
+                    guard let owner = win.windowController as? ViewerController, win.toolbar != nil else { continue }
+                    // Existing viewers have a panel ready. The new viewer
+                    // creates its panel in completeViewerInitialization().
+                    win.toolbar = nil
+                    owner.horos_toolbarPanel?.installDetachedToolbar()
                 }
             }
         }
@@ -410,16 +416,31 @@ extension ViewerSessionGraph {
     }
 
     /// The current image view changed: the view of this window becomes the
-    /// viewer's, and a tiled view updates its tiles.
+    /// viewer's, which the viewers this one is fused over then draw, and a
+    /// tiled view updates its tiles.
     func currentImageViewDidChange(to view: DCMView?) {
         guard let viewer, let window = viewer.window, window.isEqual(view?.window) else { return }
 
+        processGraph.viewerSync.moveLock(from: viewer.horos_imageView, to: view)
         viewer.horos_imageView = view
+        viewer.fusion.imageViewDidChange()
         ViewerBoneRemoval.updateButton(in: viewer)
 
         if (view?.columns ?? 0) != 1 || (view?.rows ?? 0) != 1 {
             view?.updateTilingViews()
         }
+    }
+
+    /// The images of this window were tiled again. Nothing is told while the
+    /// image views come and go, and the viewer's may be among those taken
+    /// away: the first one left takes its place. It shows another slice than
+    /// the one taken away, which the series fused with this one showed too:
+    /// the two are put on one place again.
+    func imageTilingDidChange() {
+        guard let viewer, let views = viewer.horos_seriesView?.imageViews(), let first = views.firstObject as? DCMView,
+              let current = viewer.horos_imageView, !views.contains(current) else { return }
+        currentImageViewDidChange(to: first)
+        ViewerFusedPair.place(with: viewer)
     }
 
     /// OsirixViewerControllerWillFreeVolumeDataNotification or

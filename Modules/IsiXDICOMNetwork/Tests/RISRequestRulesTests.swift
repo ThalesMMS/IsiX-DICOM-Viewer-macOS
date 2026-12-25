@@ -46,6 +46,32 @@ struct RISRequestRulesTests {
         #expect(RISRequestRules.SeriesIdentifiers(lookup(["seriesInstanceUID": "1.2"])).predicate == nil)
     }
 
+    /// A number beside a text used to be left out, and the search went on with
+    /// what remained: a study ID of 1, which every patient has.
+    @Test func anIdentifierThatIsNotTextRefusesTheWholeRequest() {
+        let study = RISRequestRules.StudyIdentifiers(lookup(["PatientID": 1100697, "StudyID": "1"]))
+        #expect(study.unreadable == ["PatientID"])
+        #expect(study.predicate == nil)
+        // Under its alias too, and whatever it is instead of text.
+        let several = RISRequestRules.StudyIdentifiers(lookup([
+            "patientID": "P1", "studyInstanceUID": ["1.2.3"], "AccessionNumber": 7.5, "studyID": true]))
+        #expect(several.unreadable == ["StudyInstanceUID", "AccessionNumber", "StudyID"])
+        #expect(several.predicate == nil)
+
+        let series = RISRequestRules.SeriesIdentifiers(lookup(["PatientID": 1100697, "SeriesInstanceUID": "1.2.3.4"]))
+        #expect(series.unreadable == ["PatientID"])
+        #expect(series.predicate == nil)
+        #expect(RISRequestRules.SeriesIdentifiers(lookup(["PatientID": "P1", "SeriesInstanceUID": 12])).predicate == nil)
+
+        // Absent, empty and other parameters refuse nothing.
+        let text = RISRequestRules.StudyIdentifiers(lookup(["PatientID": "0012", "StudyID": "", "timeout": 20]))
+        #expect(text.unreadable.isEmpty)
+        #expect(text.predicate?.predicateFormat == "patientID == \"0012\"")
+        let seriesText = RISRequestRules.SeriesIdentifiers(lookup(["PatientID": "", "SeriesInstanceUID": "1.2"]))
+        #expect(seriesText.unreadable.isEmpty)
+        #expect(seriesText.predicate?.predicateFormat == "seriesDICOMUID == \"1.2\"")
+    }
+
     @Test func findObjectAsksANodeForTheEqualitiesOfItsRequest() {
         let and = NSPredicate(format: "patientID == 'P1' AND 'A1' == accessionNumber AND date > %@ AND name LIKE 'X*'",
                               Date(timeIntervalSinceReferenceDate: 0) as NSDate)
@@ -134,6 +160,10 @@ struct RISRequestRulesTests {
         #expect(!RISRequestRules.retrieveIsNeeded(localInstances: 121, reportedInstances: 120))
         #expect(RISRequestRules.retrieveIsNeeded(localInstances: 119, reportedInstances: 120))
         #expect(RISRequestRules.retrieveIsNeeded(localInstances: 0, reportedInstances: 120))
+        // One multi-frame file of 60 frames here, of two and 20 images there:
+        // the files are counted, not the frames, which would be enough for 22.
+        #expect(RISRequestRules.retrieveIsNeeded(localInstances: 1, reportedInstances: 22))
+        #expect(!RISRequestRules.retrieveIsNeeded(localInstances: 22, reportedInstances: 22))
         // A node that counts nothing says nothing of what it has: the study
         // goes the usual way, even when instances of it are here.
         #expect(RISRequestRules.retrieveIsNeeded(localInstances: 120, reportedInstances: 0))
@@ -144,6 +174,15 @@ struct RISRequestRulesTests {
         #expect(RISRequestRules.accessionNumber(NSNumber(value: 876410)) == "876410")
         #expect(RISRequestRules.accessionNumber(nil) == "(null)")
         #expect(RISRequestRules.accessionFilterValue(" A1\n") == "A1")
+    }
+
+    @Test func aCMoveWhoseAccessionNumberIsBlankIsNotSent() {
+        func refusal(_ value: Any) -> RISRequestRules.RetrieveFilterRefusal? {
+            let number = RISRequestRules.accessionFilterValue(RISRequestRules.accessionNumber(value))
+            return RISRequestRules.refusal(ofRetrieveFilters: [("AccessionNumber", number)]) { $0 == "AccessionNumber" }
+        }
+        for everything in ["                ", " \n", "*", "?", " * ", "**"] { #expect(refusal(everything) == .noValue, "\(everything)") }
+        #expect(refusal("A1") == nil && refusal("  A1  ") == nil && refusal(NSNumber(value: 876410)) == nil)
     }
 
     @Test func aRetrieveUsesTheNodesModeUnlessAskedForCGetOrWADO() {

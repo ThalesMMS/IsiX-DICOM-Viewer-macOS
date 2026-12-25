@@ -116,3 +116,39 @@ public struct ROISelection: Sendable, Equatable {
         case sameNameAsSelected = 3
     }
 }
+
+/// The ROIs of a time point a command applies to, those of the image shown
+/// apart from those of the others: a ROI stays selected when another image is
+/// shown, and Select All ROIs in this Series selects on every one, so that a
+/// command can only tell which of them it is meant for by asking.
+///
+/// A ROI shown on every image of the series is one ROI: it counts once, on
+/// the image shown when that has it.
+public struct ROICommandReach<ROI: AnyObject> {
+    /// The ROIs of the image shown, in the order of its list.
+    public let shown: [ROI]
+    /// The ROIs only the other images have, in the order of the images.
+    public let others: [ROI]
+    /// How many images the ROIs of the series are counted on.
+    public let imageCount: Int
+
+    /// `images` has the ROIs the command applies to on each image of the time
+    /// point, and `index` is the image shown.
+    public init(_ images: [[ROI]], shown index: Int) {
+        shown = images.indices.contains(index) ? images[index] : []
+        var seen = Set(shown.map(ObjectIdentifier.init)), others: [ROI] = [], count = shown.isEmpty ? 0 : 1
+        for (image, rois) in images.enumerated() where image != index {
+            let more = rois.filter { seen.insert(ObjectIdentifier($0)).inserted }
+            others += more
+            if !more.isEmpty { count += 1 }
+        }
+        self.others = others
+        imageCount = count
+    }
+
+    /// Whether some are on images not shown, which the user cannot see.
+    public var goesPastTheImage: Bool { !others.isEmpty }
+
+    /// The ROIs of the whole time point.
+    public var series: [ROI] { shown + others }
+}

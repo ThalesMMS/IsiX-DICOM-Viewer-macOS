@@ -69,17 +69,20 @@ for source in sources:
             assert translated.get(name) == (zh[text] if text else ''), f'UI/catalog mismatch: {source.name} {text!r}'
         if original.tag == 'string' and original.get('key') in STRING_KEYS and original.text:
             if original.get('base64-UTF8') == 'YES':
+                source_value = original.text.strip()
+                key = base64.b64decode(source_value + '=' * (-len(source_value) % 4)).decode('utf-8')
                 encoded = (translated.text or '').strip()
                 decoded = base64.b64decode(encoded + '=' * (-len(encoded) % 4)).decode('utf-8')
-                assert decoded == '空筛选器将路由\x03\u2028所有图像\n', 'Corrupt base64 title'
-            assert translated.text == zh[original.text], f'String/catalog mismatch: {source.name}'
+                assert decoded == zh[key] == '空筛选器将路由\u2028所有图像\n', 'Corrupt base64 title'
+            else:
+                assert translated.text == zh[original.text], f'String/catalog mismatch: {source.name}'
 assert zh['Study'] == '检查'
 assert zh['Series'] == '序列'
 assert zh['Patient'] == '患者'
 assert zh['Volume Rendering'] == '容积渲染'
 assert zh['Cancel'] == '取消'
 assert zh['Database'] == '数据库'
-assert zh['Empty filter will route\x03\u2028ALL images\n'] == '空筛选器将路由\x03\u2028所有图像\n'
+assert zh['Empty filter will route\u2028ALL images\n'] == '空筛选器将路由\u2028所有图像\n'
 # Reuse the existing Foundation language-resolution probe approach.
 subprocess.run(['xcrun', 'swift', '-e', r'''
 import Foundation

@@ -59,9 +59,13 @@ precondition(refusedDecode{editPath(&$0){$0["typeCode"]=11;$0["type"]="closedPol
 precondition(refusedDecode{editPath(&$0){var v=$0["volumePath"] as! [String:Any];v["temporalIndex"]=0;$0["volumePath"]=v}})
 precondition(refusedDecode{editPath(&$0){var v=$0["volumePath"] as! [String:Any];v["series"]="other";$0["volumePath"]=v}})
 precondition(refusedDecode{editPath(&$0){var v=$0["volumePath"] as! [String:Any];v["points"]=[[0,0,0]];$0["volumePath"]=v}})
+// A point no image reaches is refused, with the reason: smoothing the outline through it never ended.
+func refusal(ofPoint point:[Double])->String{var root=old;var images=root["images"] as! [[String:Any]];var rois=images[0]["rois"] as! [[String:Any]];rois[0]["points"]=[[0,0],point];rois[0].removeValue(forKey:"pointsPatient");images[0]["rois"]=rois;root["images"]=images;do{_=try ROIInterchange.decode(JSONSerialization.data(withJSONObject:root))}catch{return error.localizedDescription};return "read"}
+for far in [[1e200,3],[3,-1e200],[1e8,3],[16_777_217,0]] {precondition(refusal(ofPoint:far)=="ROI \"Length\" on image 1: point 2 is too far from the image.",refusal(ofPoint:far))}
+for near in [[16_777_216,-16_777_216],[-40.5,65535]] {precondition(refusal(ofPoint:near)=="read",refusal(ofPoint:near))}
 path.typeCode=11;refused=false;do{_=try ROIInterchange.encode(pathSeries,generator:nil)}catch{refused=true};precondition(refused);path.typeCode=10
 path.volumePath!["points"]=[[1,1,1],[1,1,1]];refused=false;do{_=try ROIInterchange.encode(pathSeries,generator:nil)}catch{refused=true};precondition(refused)
-print("PASS: archive BOOL normalization, version 2, endpoints, identity/phase, noncoplanar import, invalid and legacy payloads; path version 3, vertices, smoothing, identity/phase, kind and older version refused")
+print("PASS: archive BOOL normalization, version 2, endpoints, identity/phase, noncoplanar import, invalid and legacy payloads; path version 3, vertices, smoothing, identity/phase, kind and older version refused; points beyond any image refused")
 '''.replace('precondition(try ROIInterchange.decode(legacy).images[0].rois[0].volumeLength==nil)','let oldDecoded=try ROIInterchange.decode(legacy);precondition(oldDecoded.images[0].rois[0].volumeLength==nil)')
 with tempfile.TemporaryDirectory(prefix='horos-length-json-') as d:
  p=Path(d);(p/'main.swift').write_text(code)

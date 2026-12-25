@@ -155,6 +155,22 @@ public final class Photos: NSObject {
         HorosAlertPanel.run(title: NSLocalizedString("Photos Export Failed", comment: ""), message: failure.message, defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
     }
 
+    /// Imports a picture through a file of its own in `temporaryDirectory`,
+    /// which goes once Photos has read it: the pictures of two exports never
+    /// share a file, and none stays behind.
+    @MainActor func importShowingFailure(jpeg: Data?, temporaryDirectory: String?) {
+        guard let jpeg, let temporaryDirectory, !temporaryDirectory.isEmpty else { return }
+        let photo = URL(fileURLWithPath: temporaryDirectory, isDirectory: true).appendingPathComponent(UUID().uuidString + ".jpg")
+        do {
+            try jpeg.write(to: photo, options: .withoutOverwriting)
+            defer { try? FileManager.default.removeItem(at: photo) }
+            importShowingFailure([photo.path])
+        } catch {
+            _ = HorosAlertPanel.run(title: NSLocalizedString("Photos Export Failed", comment: ""), message: error.localizedDescription,
+                                    defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+        }
+    }
+
     public static var isInstalled: Bool {
         NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Photos") != nil
     }

@@ -29,8 +29,22 @@ final class DatabaseRoutingCatalog: RoutingCatalog {
     private let generatedByApp = NSPredicate(format: "generatedByOsiriX == YES")
     private let importedFile = NSPredicate(format: "importedFile == YES")
 
-    init(database: DicomDatabase) {
+    /// Whether the rule stops when the thread that applies it is cancelled.
+    private let stopsWithThread: Bool
+    /// Whether it did: what the rule chose is not whole.
+    private(set) var wasStopped = false
+
+    init(database: DicomDatabase, stopsWithThread: Bool = false) {
         self.database = database
+        self.stopsWithThread = stopsWithThread
+    }
+
+    /// A query stopped halfway answers no study, which would read as a
+    /// destination that has none.
+    private func checkStop() throws {
+        guard stopsWithThread, wasStopped || Thread.current.isCancelled else { return }
+        wasStopped = true
+        throw RoutingSelectionError("it was stopped")
     }
 
     /// The values of `images`, in their order.
@@ -63,20 +77,88 @@ final class DatabaseRoutingCatalog: RoutingCatalog {
     /// the former @catch logged.
     private static func routingFailure(_ exception: NSException) -> RoutingSelectionError {
         LogText.log(exception, stack: true, in: "-[DicomDatabase(Routing) __applyRoutingRules:toImages:]")
-        return RoutingSelectionError(exception.reason ?? exception.name.rawValue)
+        return RoutingSelectionError(raised: exception.reason ?? exception.name.rawValue)
+    }
+
+    /// Why `filter` cannot be the filter of a rule, nil when it can: it cannot
+    /// be read or, tried in memory on an image of `database` as the routing
+    /// applies it, asks for a field that no image has. Each comparison is
+    /// tried by itself too, as one may be decided before the next is reached.
+    static func problem(ofFilter filter: String, in database: DicomDatabase?) -> String? {
+        var problem: NSException?
+        var predicate: NSPredicate?
+        problem = HorosObjCException.caught { predicate = DicomDatabase.predicate(forSmartAlbumFilter: filter) }
+        if problem == nil, let predicate, let database {
+            database.performBlockAndWait {
+                let request = NSFetchRequest<NSManagedObject>()
+                request.entity = database.imageEntity()
+                request.fetchLimit = 1
+                guard let image = (try? database.managedObjectContext?.fetch(request))?.first else { return }
+                let parts = comparisons(of: predicate).lazy.compactMap { failure(of: $0, on: image) }
+                    .filter { $0.name == .undefinedKeyException }
+                problem = failure(of: predicate, on: image) ?? parts.first
+            }
+        }
+        return problem.map { RoutingSelectionError(raised: $0.reason ?? $0.name.rawValue).reason }
+    }
+
+    private static func comparisons(of predicate: NSPredicate) -> [NSPredicate] {
+        guard let compound = predicate as? NSCompoundPredicate else { return [predicate] }
+        return compound.subpredicates.flatMap { ($0 as? NSPredicate).map(comparisons(of:)) ?? [] }
+    }
+
+    /// What evaluating `predicate` on `image` raises, but for a DICOM
+    /// attribute that this image does not have and another may.
+    private static func failure(of predicate: NSPredicate, on image: NSManagedObject) -> NSException? {
+        guard let raised = HorosObjCException.caught({ _ = predicate.evaluate(with: image) }) else { return nil }
+        return isMissingAttribute(raised) ? nil : raised
+    }
+
+    /// Whether `raised` says that the image read has no value of a DICOM
+    /// attribute, and not that the name is no attribute.
+    private static func isMissingAttribute(_ raised: NSException) -> Bool {
+        raised.name == .undefinedKeyException && DICOMKeyword.standardTag(for: raised.userInfo?["NSUnknownUserInfoKey"] as? String) != nil
+    }
+
+    /// Whether `predicate` is true of `image`: nil when that hangs on a DICOM
+    /// attribute the image does not have, whose comparison raises. AND and OR
+    /// are still decided by their other conditions when those can; NOT of what
+    /// is not known is not known.
+    private static func matches(_ predicate: NSPredicate, _ image: DicomImage) throws -> Bool? {
+        guard let compound = predicate as? NSCompoundPredicate else {
+            var result = false
+            guard let raised = HorosObjCException.caught({ result = predicate.evaluate(with: image) }) else { return result }
+            guard isMissingAttribute(raised) else { throw routingFailure(raised) }
+            return nil
+        }
+        let parts = compound.subpredicates.compactMap { $0 as? NSPredicate }
+        if compound.compoundPredicateType == .not {
+            guard let part = parts.first, let result = try matches(part, image) else { return nil }
+            return !result
+        }
+        let deciding = compound.compoundPredicateType == .or
+        var known = true
+        for part in parts {
+            let result = try matches(part, image)
+            if result == deciding { return deciding }
+            if result == nil { known = false }
+        }
+        return known ? !deciding : nil
     }
 
     // MARK: RoutingCatalog
 
     func files(_ files: [RoutedFile], matchingFilter filter: String) throws -> [RoutedFile] {
-        try HorosObjCException.throwing(Self.routingFailure) {
-            guard let predicate = DicomDatabase.predicate(forSmartAlbumFilter: filter) else { return files }
-            return files.filter { file in predicate.evaluate(with: images[file.id]) }
-        }
+        guard let predicate = try HorosObjCException.throwing(Self.routingFailure, { DicomDatabase.predicate(forSmartAlbumFilter: filter) })
+        else { return files }
+        // Each image by itself: one without the attribute the filter asks for
+        // does not match, and the others are sent.
+        return try files.filter { file in try images[file.id].flatMap { try Self.matches(predicate, $0) } ?? false }
     }
 
     func studies(ofPatientUID patientUID: String) throws -> [RoutedStudy] {
-        try HorosObjCException.throwing(Self.routingFailure) {
+        try checkStop()
+        return try HorosObjCException.throwing(Self.routingFailure) {
             let found = database.objects(forEntity: database.studyEntity(),
                                          predicate: NSPredicate(format: "patientUID == %@", patientUID)) ?? []
             return found.compactMap { $0 as? DicomStudy }.map(snapshot)
@@ -84,7 +166,8 @@ final class DatabaseRoutingCatalog: RoutingCatalog {
     }
 
     func files(of study: RoutedStudy) throws -> [RoutedFile] {
-        try HorosObjCException.throwing(Self.routingFailure) {
+        try checkStop()
+        return try HorosObjCException.throwing(Self.routingFailure) {
             var files: [RoutedFile] = []
             for case let series as DicomSeries in studies[study.id]?.series?.allObjects ?? [] {
                 for case let image as DicomImage in series.images ?? [] {
@@ -100,9 +183,12 @@ final class DatabaseRoutingCatalog: RoutingCatalog {
     }
 
     func remoteImageCounts(ofStudyInstanceUID studyInstanceUID: String, on node: DICOMNode) throws -> [Int32] {
-        try HorosObjCException.throwing(Self.routingFailure) {
+        try checkStop()
+        let counts: [Int32] = try HorosObjCException.throwing(Self.routingFailure) {
             let answers = QueryController.queryStudyInstanceUID(studyInstanceUID, server: node.propertyList, showErrors: false) ?? []
             return answers.map { ($0 as? DCMTKQueryNode)?.numberImages()?.int32Value ?? 0 }
         }
+        try checkStop()
+        return counts
     }
 }

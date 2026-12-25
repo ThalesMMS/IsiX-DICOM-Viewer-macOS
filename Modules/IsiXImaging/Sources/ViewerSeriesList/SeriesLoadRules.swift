@@ -46,15 +46,13 @@ public enum SeriesLoadRules {
         return (equal, set)
     }
 
-    /// The slice a new series of the same study opens on, to stay where the
-    /// operator was (`location`, in mm): the slice nearest to it, the first of
-    /// equally near ones, when it lies between the locations of the first and
-    /// the last slices. Nil when it does not, or when the nearest is the first
-    /// slice, which the viewer shows anyway.
-    public static func nearestSlice(to location: Float, sliceLocations: [Float]) -> Int? {
+    /// The slice nearest to `location` (mm), the first of equally near ones,
+    /// when it lies between the locations of the first and the last slices,
+    /// give or take `tolerance`. Nil when it does not.
+    public static func nearestSlice(to location: Float, sliceLocations: [Float], tolerance: Float = 0) -> Int? {
         guard var start = sliceLocations.first, var end = sliceLocations.last else { return nil }
         if start > end { swap(&start, &end) }
-        guard location >= start && location <= end else { return nil }
+        guard location >= start - tolerance && location <= end + tolerance else { return nil }
         var index = 0
         var smallest: Float = -1
         for (candidate, slice) in sliceLocations.enumerated() {
@@ -64,12 +62,82 @@ public enum SeriesLoadRules {
                 index = candidate
             }
         }
-        return index != 0 ? index : nil
+        return index
+    }
+
+    /// A stack of slices as its first and last image place it in the patient
+    /// (mm): their origins and the normal of their planes.
+    public struct SliceStack: Sendable {
+        let first, last, normal: SIMD3<Double>
+
+        public init(first: SIMD3<Double>, last: SIMD3<Double>, normal: SIMD3<Double>) {
+            (self.first, self.last, self.normal) = (first, last, normal)
+        }
+
+        /// The step from the first to the last slice when it leaves the
+        /// normal, as in a computed tomography with a tilted gantry; nil for a
+        /// stack along its normal.
+        var shear: SIMD3<Double>? {
+            let step = last - first
+            let length = (step * step).sum().squareRoot(), along = abs((step * normal).sum())
+            // Within 1.8 degrees the two readings differ by a thousandth.
+            return length > 0.001 && along > 0.001 && along < 0.9995 * length ? step : nil
+        }
+    }
+
+    /// The slice a new series of the same study opens on, to stay on the plane
+    /// where the operator was: the one nearest to `point` (a point of that
+    /// plane, in patient coordinates) along the normal of the new series, when
+    /// the series covers it. Nil when it does not.
+    ///
+    /// `sliceLocations` are the ones the database recorded: the coordinate of
+    /// each image's corner along the axis its normal is nearest to. In an
+    /// oblique series the corner of one same plane moves along that axis with
+    /// the field of view, so they are not compared with those of another
+    /// series: they only say how far each slice is from the first one, whose
+    /// corner is `firstOrigin`. That way no other slice has to be read. They do
+    /// not say whether the slices follow the normal: `reference`, the stack
+    /// `point` was taken from, does.
+    public static func nearestSlice(to point: SIMD3<Double>, normal: SIMD3<Double>, firstOrigin: SIMD3<Double>,
+                                    sliceLocations: [Float], reference: SliceStack? = nil) -> Int? {
+        guard let first = sliceLocations.first, let axis = dominantAxis(of: normal) else { return nil }
+        var normalPerLocation = 1 / normal[axis]
+        if let step = reference?.shear, abs(step[axis]) > 0.001 {
+            normalPerLocation = (step * normal).sum() / step[axis]
+        }
+        // To the micrometre: two equally near slices stay equally near.
+        func rounded(_ position: Double) -> Float { Float((position * 1000).rounded() / 1000) }
+        return nearestSlice(to: rounded(((point - firstOrigin) * normal).sum()),
+                            sliceLocations: sliceLocations.map { rounded(Double($0 - first) * normalPerLocation) },
+                            tolerance: 0.05)
+    }
+
+    /// What the location of an image's centre is ahead of the one of its
+    /// corner, `origin`, which the database recorded: 0 for a plane that is
+    /// not oblique.
+    public static func centreOffset(centreLocation: Double, origin: SIMD3<Double>, normal: SIMD3<Double>) -> Double {
+        dominantAxis(of: normal).map { centreLocation - origin[$0] } ?? 0
+    }
+
+    /// The patient axis a normal is nearest to; nil when two are equally near.
+    private static func dominantAxis(of normal: SIMD3<Double>) -> Int? {
+        let size = (0..<3).map { abs(normal[$0]) }
+        return (0..<3).first { axis in (0..<3).allSatisfy { $0 == axis || size[axis] > size[$0] } }
     }
 
     /// `index` in a list of `count` images shown upside down (a flipped series).
     public static func flippedIndex(_ index: Int, count: Int) -> Int {
         count &- 1 &- index
+    }
+
+    /// The index a viewer is put on to open on image `index` of the list of
+    /// `count` it was just given. A loader that reversed the list (a series
+    /// recorded from the other end) has the viewer read it backwards right
+    /// after, which turns the index over without moving the list: it is turned
+    /// over here too, so that the image is still the one shown then. Nothing
+    /// else counts, least of all how the former series was read.
+    public static func openingIndex(_ index: Int, count: Int, reversedByLoader: Bool) -> Int {
+        reversedByLoader ? flippedIndex(index, count: count) : index
     }
 
     /// Whether a list of images shows only the key images of its series: it
@@ -78,6 +146,37 @@ public enum SeriesLoadRules {
     public static func showsOnlyKeyImages(listed: [Bool], seriesCount: Int, postprocessed: Bool) -> Bool {
         guard listed.count != seriesCount && !postprocessed else { return false }
         return listed.allSatisfy { $0 }
+    }
+
+    // MARK: - One patient at a time
+
+    /// A patient as the database identifies one: the key it makes (patientUID)
+    /// and the Patient ID.
+    public struct Patient: Sendable {
+        let uid, id: String?
+
+        public init(uid: String?, id: String?) {
+            (self.uid, self.id) = (uid, id)
+        }
+
+        /// Whether `other` is known to be another patient: neither the key
+        /// (case, diacritics and width ignored) nor the Patient ID, when there
+        /// is one, is the same. A patient without a key is not told from any.
+        public func isAnother(than other: Patient) -> Bool {
+            guard let shown = other.uid as NSString? else { return false }
+            if let uid, shown.compare(uid, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) == .orderedSame { return false }
+            guard let id, !id.isEmpty, let otherID = other.id else { return true }
+            return !(id as NSString).isEqual(to: otherID)
+        }
+    }
+
+    /// The viewers to close, by their index in `earlier` (the patients of the
+    /// ones on screen before a command), once the command has opened images of
+    /// `opened`: those of another patient than all of them and than the ones
+    /// `chosen` together in the command. None when nothing opened.
+    public static func viewersOfOtherPatients(_ earlier: [Patient], opened: [Patient], chosen: [Patient] = []) -> [Int] {
+        guard !opened.isEmpty else { return [] }
+        return earlier.indices.filter { index in (opened + chosen).allSatisfy { earlier[index].isAnother(than: $0) } }
     }
 
     // MARK: - Tables a series opens with
@@ -134,6 +233,16 @@ public enum SeriesLoadRules {
     /// there is one), the first otherwise.
     public static func openingScreen(multipleScreens: Int, screenCount: Int) -> Int {
         multipleScreens == 1 && screenCount > 1 ? 1 : 0
+    }
+
+    /// The legacy preference names a screen in system order. When that
+    /// screen is excluded, start on the first eligible tiling screen even
+    /// if automatic tiling is off.
+    public static func openingScreen<Screen: Equatable>(multipleScreens: Int, screens: [Screen],
+                                                       viewerScreens: [Screen]) -> Screen? {
+        guard !screens.isEmpty else { return nil }
+        let preferred = screens[openingScreen(multipleScreens: multipleScreens, screenCount: screens.count)]
+        return viewerScreens.contains(preferred) ? preferred : viewerScreens.first
     }
 
     /// The factor a series of `width` × `height` pixels is resampled by when

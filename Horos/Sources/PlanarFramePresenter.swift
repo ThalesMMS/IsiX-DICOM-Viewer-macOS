@@ -402,19 +402,17 @@ private func longTruncated(_ value: Double) -> Int { value.isFinite ? Int(value.
 /// the render's outcome and its completion, with nothing kept between frames.
 ///
 /// The first frame of a view prepares the 3D data, under a progress panel
-/// that closes when the frame is done; that frame's completion also tells the
-/// view to restore what the preparation borrowed (a 4D volume's two marker
-/// pixels). A render that failed - VTK threw, which only the Objective-C++ can
-/// catch - is reported once, by the view's error, after the frame.
+/// that closes when the frame is done. A render that failed - VTK threw, which
+/// only the Objective-C++ can catch - is reported once, by the view's error,
+/// after the frame.
 @MainActor
 @objc(HorosVRFrameCycle)
 public final class VRFrameCycle: NSObject {
-    /// What the view does once the frame is over.
+    /// Which frame is over.
     @objc(HorosVRFrameCompletion)
     public enum Completion: Int {
-        /// Nothing more.
+        /// One after the first.
         case done = 0
-        /// The first frame is over: restore what its preparation borrowed.
         case firstFrameDone = 1
     }
 
@@ -449,6 +447,7 @@ public final class VRFrameCycle: NSObject {
     }
 
     /// Ends the frame: closes the first frame's progress.
+    @discardableResult
     @objc public func finish() -> Completion {
         guard let progress else { return .done }
         progress.end()

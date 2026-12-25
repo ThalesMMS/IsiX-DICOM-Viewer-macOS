@@ -180,6 +180,51 @@ public final class DatabaseFilePromise: NSFilePromiseProvider, NSFilePromiseProv
     }
 }
 
+/// What the promises of the rows dragged together share: one answer about the
+/// password of a protected export, asked by the first that needs it while the
+/// others wait, and one alert for each reason some of them failed.
+public final class DatabaseDragDecisions: Sendable {
+    /// What the user chose for a protected export without a password.
+    public enum Protection: Sendable, Equatable {
+        case password(String)
+        case unprotected
+        case cancelled
+    }
+
+    /// The mouse event the drag began with, which tells its rows from those of another.
+    public let event: TimeInterval?
+    private let answer = Mutex<Protection?>(nil)
+    private let told = Mutex<Set<String>>([])
+
+    public init(event: TimeInterval?) { self.event = event }
+
+    /// The password of a DICOM export, nil for one in clear: the one given, or
+    /// what the user answers `asking` when the export is to be protected and
+    /// has none. Never clear without that choice; throws when it is to cancel.
+    public func password(encrypt: Bool, given: String, asking: () -> Protection) throws -> String? {
+        guard encrypt else { return nil }
+        if !given.isEmpty { return given }
+        let chosen = answer.withLock { answer in
+            let chosen = answer ?? asking()
+            answer = chosen
+            return chosen
+        }
+        switch chosen {
+        case .unprotected: return nil
+        case .password(let typed) where !typed.isEmpty: return typed
+        case .password, .cancelled: throw CocoaError(.userCancelled)
+        }
+    }
+
+    /// Whether `error` is to be shown: not a cancellation, nor a reason
+    /// another row of the drag has given.
+    public func shows(_ error: NSError) -> Bool {
+        if error.domain == NSCocoaErrorDomain && error.code == NSUserCancelledError { return false }
+        let reason = [error.localizedDescription, error.localizedFailureReason ?? ""].joined(separator: "\n")
+        return told.withLock { $0.insert(reason).inserted }
+    }
+}
+
 /// Staging: an export is written next to its destination and moved into place
 /// only when complete; a failure or cancellation leaves the destination alone.
 @objc(HorosExportStaging)

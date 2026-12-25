@@ -93,6 +93,18 @@ BOOL HorosNIfTIReadHeader(NSString *path, HorosNIfTIHeader *header)
 void *HorosNIfTIImageRead(NSString *path) { return nifti_image_read(path.UTF8String, 0); }
 void HorosNIfTIImageFree(void *image) { nifti_image_free((nifti_image*) image); }
 
+HorosNIfTIParameters HorosNIfTIGetParameters(void *image)
+{
+    const nifti_image *nim = image;
+    HorosNIfTIParameters parameters = { .slope = nim->scl_slope, .intercept = nim->scl_inter,
+                                       .spatialUnits = nim->xyz_units };
+    if (nim->qform_code > 0)
+        memcpy(parameters.qform, nim->qto_xyz.m, sizeof(parameters.qform));
+    if (nim->sform_code > 0)
+        memcpy(parameters.sform, nim->sto_xyz.m, sizeof(parameters.sform));
+    return parameters;
+}
+
 NSString *HorosNIfTIDataFile(void *image, unsigned long long *offset, unsigned long long *voxels, int *bytesPerVoxel)
 {
     nifti_image *nim = (nifti_image*) image;
@@ -104,9 +116,22 @@ NSString *HorosNIfTIDataFile(void *image, unsigned long long *offset, unsigned l
 
 int HorosNIfTIReadSlice(void *image, int frame, void **voxels)
 {
-    int slice[8] = { 0, -1, -1, frame, 0, 0, 0, 0 };
+    nifti_image *nim = (nifti_image*) image;
+    int slices = nim->nz > 0 ? nim->nz : 1, volumes = nim->nt > 0 ? nim->nt : 1;
     *voxels = NULL;
-    return nifti_read_collapsed_image((nifti_image*) image, slice, voxels);
+    // The library does not check an index along a dimension the file does not have.
+    if (frame < 0 || frame / slices >= volumes)
+        return -1;
+    int slice[8] = { 0, -1, -1, frame % slices, frame / slices, 0, 0, 0 };
+    // The library sets the floats that are not finite to zero, which is a value of a map that is NaN
+    // outside its mask. It does so by the datatype alone: read as integers of the same size, the bytes
+    // come as they are in the file, in host order.
+    int datatype = nim->datatype;
+    if (datatype == NIFTI_TYPE_FLOAT32) nim->datatype = NIFTI_TYPE_INT32;
+    if (datatype == NIFTI_TYPE_FLOAT64) nim->datatype = NIFTI_TYPE_INT64;
+    int read = nifti_read_collapsed_image(nim, slice, voxels);
+    nim->datatype = datatype;
+    return read;
 }
 
 char *HorosNIfTIImageASCII(void *image) { return nifti_image_to_ascii((nifti_image*) image); }

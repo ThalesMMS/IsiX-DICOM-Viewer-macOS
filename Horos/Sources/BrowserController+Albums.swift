@@ -163,6 +163,6 @@ extension BrowserController {
     /// name sheet for the others.
     @objc(albumTableDoublePressed:)
     func albumTableDoublePressed(_ sender: Any!) {
-        studyList.editSelectedAlbum()
+        studyList.editAlbum(atRow: horos_albumTable?.selectedRow)
     }
 }

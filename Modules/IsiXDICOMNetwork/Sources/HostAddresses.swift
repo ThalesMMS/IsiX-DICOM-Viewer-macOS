@@ -46,6 +46,44 @@ public enum HostAddresses {
         return Set(resolve(name).compactMap(numeric))
     }
 
+    /// Whether the peer at the numeric address `peer` is this Mac: a loopback
+    /// address, or one of `interfaces`, the numeric addresses its interfaces
+    /// hold. A connection cannot come from elsewhere with one of them: the
+    /// answer to it would never leave this Mac. That holds for an IPv6
+    /// link-local address only on its own interface: fe80::1 is the loopback
+    /// interface's on every Mac, and any computer of the network may have it
+    /// on its own, so its zone ("%en0") must be the same too.
+    public static func isThisMac(_ peer: String, interfaces: () -> [String] = interfaceAddresses) -> Bool {
+        guard let address = numeric(peer) else { return false }
+        if address.count == 4 ? address[0] == 127 : address == Array(repeating: 0, count: 15) + [1] { return true }
+        let isLinkLocal = address.count == 16 && address[0] == 0xfe && address[1] & 0xc0 == 0x80
+        return interfaces().contains { numeric($0) == address && (!isLinkLocal || zone(of: $0) == zone(of: peer)) }
+    }
+
+    private static func zone(of address: String) -> Substring? {
+        address.firstIndex(of: "%").map { address[$0...] }
+    }
+
+    /// The numeric addresses, as text, the interfaces of this Mac hold now: a
+    /// new one, from DHCP or a VPN, counts as soon as it is there.
+    public static func interfaceAddresses() -> [String] {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return [] }
+        defer { freeifaddrs(first) }
+        return sequence(first: first, next: { $0.pointee.ifa_next }).compactMap { entry in
+            guard let address = entry.pointee.ifa_addr,
+                  [AF_INET, AF_INET6].contains(Int32(address.pointee.sa_family)) else { return nil }
+            return numericText(address, length: socklen_t(address.pointee.sa_len))
+        }
+    }
+
+    /// The numeric text of a socket address, an IPv6 link-local one with its zone.
+    private static func numericText(_ address: UnsafePointer<sockaddr>, length: socklen_t) -> String? {
+        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        guard getnameinfo(address, length, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { return nil }
+        return String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
     /// The numeric addresses, as text, the system resolves the host name
     /// `name` to; none when it does not resolve. It waits for the name
     /// service, so it is asked only when an address must be compared.
@@ -59,10 +97,8 @@ public enum HostAddresses {
         var addresses: [String] = []
         var entry: UnsafeMutablePointer<addrinfo>? = first
         while let current = entry {
-            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            if let address = current.pointee.ai_addr,
-               getnameinfo(address, current.pointee.ai_addrlen, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
-                addresses.append(String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))
+            if let address = current.pointee.ai_addr, let text = numericText(address, length: current.pointee.ai_addrlen) {
+                addresses.append(text)
             }
             entry = current.pointee.ai_next
         }

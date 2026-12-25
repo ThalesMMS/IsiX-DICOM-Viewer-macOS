@@ -7,7 +7,8 @@ database's name search, PatientNameMatching.namePredicate, which the browser's
 component and then asked for `name CONTAINS[cd] ""`, which never matches in the
 SQLite store: `*`, which PS3.4 C.2.2.2.3 makes universal matching, returned no
 study, and so did `SMITH^*`. A `*` or `?` inside a component was compared
-literally.
+literally. A name in ideograms follows the one in Latin letters and an "=":
+its family name, not at the start of the whole text, was not found either.
 
 PatientNameMatching.swift is compiled as it is, with xcrun swiftc, and its predicates fetched
 from a temporary SQLite Core Data store, next to the SCP's own conjunction with
@@ -48,7 +49,8 @@ let psc = NSPersistentStoreCoordinator(managedObjectModel: model)
 check((try? psc.addPersistentStore(ofType: NSSQLiteStoreType, configurationName: nil,
                                    at: URL(fileURLWithPath: CommandLine.arguments[1]), options: nil)) != nil, "store")
 let ctx = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType); ctx.persistentStoreCoordinator = psc
-let names = ["QA^Isolation01", "QA^Isolation02", "QA^Isolation03", "SMITH^JOHN", "O'BRIEN^ANNA", "NOT^DICOM"]
+let names = ["QA^Isolation01", "QA^Isolation02", "QA^Isolation03", "SMITH^JOHN", "O'BRIEN^ANNA", "NOT^DICOM",
+             "YAMADA^TAROU=山田^太郎=やまだ^たろう", "WANG^XIAODONG=王^小东"]
 ctx.performAndWait {
     for n in names {
         let s = NSEntityDescription.insertNewObject(forEntityName: "Study", into: ctx)
@@ -75,6 +77,10 @@ let cases: [(String, [String])] = [
     ("QA^Isolation0?", ["QA^Isolation01", "QA^Isolation02", "QA^Isolation03"]),
     ("*solation*", ["QA^Isolation01", "QA^Isolation02", "QA^Isolation03"]),
     ("O'BRIEN", ["O'BRIEN^ANNA"]),
+    // The name in ideograms or in the phonetic script, from the start of its group.
+    ("山田*", ["YAMADA^TAROU=山田^太郎=やまだ^たろう"]), ("山田^太郎", ["YAMADA^TAROU=山田^太郎=やまだ^たろう"]), ("山?*", ["YAMADA^TAROU=山田^太郎=やまだ^たろう"]),
+    ("やまだ*", ["YAMADA^TAROU=山田^太郎=やまだ^たろう"]), ("王*", ["WANG^XIAODONG=王^小东"]), ("wang*", ["WANG^XIAODONG=王^小东"]),
+    ("太郎", []), ("太郎*", []), ("太?*", []), ("tarou", []), ("*太郎*", ["YAMADA^TAROU=山田^太郎=やまだ^たろう"]),
     // Negative controls: a real value must still narrow the set.
     ("Nobody", []), ("Nobody*", []), ("*Nobody*", []), ("QA^Isolation04", []), ("?MITHX", []), ("JOHN^SMITH", []),
 ]
@@ -116,7 +122,7 @@ if not re.search(r'environment\.patientNamePredicate\(.*?subpredicates\.isEmpty 
 environment = source_text('SCPDatabaseSession+Find')
 if 'PatientNameMatching.namePredicate(name, soundex: nil)' not in environment:
     failures.append('the listener does not match PatientName with the database\'s name search')
-dicom = matching[matching.index('let hasDICOM: NSPredicate?'):matching.index('var start: TimeInterval')]
+dicom = matching[matching.index('let hasDICOM: NSPredicate?'):matching.index('result.predicate = compound')]
 if not re.search(r'compound = compound\.map \{ NSCompoundPredicate\(andPredicateWithSubpredicates: \[\$0, hasDICOM\]\) \} \?\? hasDICOM',
                  dicom):
     failures.append('hasDICOM is still dropped when compoundPredicate is nil')

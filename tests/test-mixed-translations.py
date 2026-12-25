@@ -63,13 +63,21 @@ REPORTED = [
     ('es', 'Set the three views to the same height', 'Definir el three views a el mismo height', 'an article that does not contract'),
     ('es', 'The remote database index is empty.', 'The remote database index está empty.', 'english words left'),
     ('it-IT', 'Add Current WL/WW', 'Aggiungi actual WL/WW', 'english words left'),
+    ('es', 'Trace the contour', 'Trazar el contorno trace', 'words of the English original'),
+    ('es', 'Current ROI', 'Actual ROI', 'the English order'),
+    ('es', 'Lateral view of the knee', 'Lateral view de la rodilla', 'words of the English original'),
     ('it-IT', 'DICOM Network Error', 'Errore DICOM Network', 'words of the English original'),
     ('it-IT', 'Merge Series', 'Serie Merge', 'words of the English original'),
+    ('it-IT', 'Date range', 'Range date', 'words of the English original'),
+    ('it-IT', 'Candidate masks', 'Candidate maschere', 'words of the English original'),
+    ('it-IT', 'Open the windows', 'Apri le windows', 'english words left'),
 ]
 # Right translations: a verb or an adjective first, a participle last, a name, a word both languages have,
 # the labels of a readout of several fields.
 ACCEPTED = [
     ('es', 'Add Current WL/WW', 'Añadir WL/WW actual'),
+    ('es', 'Distance AB.', 'Distancia AB.'),
+    ('es', 'VR Up', 'VR arriba'),
     ('es', 'Open Image', 'Abrir imagen'),
     ('es', 'New group', 'Nuevo grupo'),
     ('es', 'Plugin Installed', 'Plugin instalado'),

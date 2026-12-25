@@ -46,17 +46,19 @@ import IsiXImaging
 public struct AnalyzeImportHeader {
     /// The image's base header, as the viewer reads it.
     public let header: AnalyzeHeader
-    /// `dim[1]`, `dim[2]` and `dim[3]`, as the import keeps them: the import
-    /// takes `dim[1]` for the height and `dim[2]` for the width.
+    /// `dim[1]` and `dim[2]`, as the import keeps them: it takes `dim[1]` for
+    /// the height and `dim[2]` for the width.
     public let height: Int
     public let width: Int
-    public let frames: Int
+    /// `dim[3]` slices of `dim[4]` volumes, and the frames they are.
+    public let stack: VolumeStack
+    public var frames: Int { stack.frames }
     /// The bytes of `db_name` and `exp_date`, read as C strings: up to the
     /// first NUL, which may lie past the field.
     public let databaseName: [UInt8]
     public let experimentDate: [UInt8]
-    /// The bytes of image data the header asks of its `.img`: `dim[3]` frames
-    /// (at least one) of `dim[1]` x `dim[2]` voxels at the width of the
+    /// The bytes of image data the header asks of its `.img`: `frames` frames
+    /// of `dim[1]` x `dim[2]` voxels at the width of the
     /// datatype; -1 when there are no columns or no rows, 0 for a datatype the
     /// viewer does not read. The header was all the import looked at, so an
     /// `.img` cut short - an interrupted copy - became a series whose frames
@@ -73,11 +75,12 @@ public struct AnalyzeImportHeader {
         let dimension = { (offset: Int) in swaps ? Int(UInt16(bitPattern: short(offset)).byteSwapped) : Int(short(offset)) }
         height = dimension(42)
         width = dimension(44)
-        frames = dimension(46)
 
         // The size check kept each field in a short, swapped or not.
         let signed = { (offset: Int) in swaps ? Int16(bitPattern: UInt16(bitPattern: short(offset)).byteSwapped) : short(offset) }
-        let columns = signed(42), rows = signed(44), depth = signed(46), datatype = signed(70)
+        let columns = signed(42), rows = signed(44), datatype = signed(70)
+        // The slices count whatever the number of dimensions says.
+        stack = VolumeStack(dimensions: [max(signed(40), 3)] + stride(from: 42, to: 56, by: 2).map(signed))
         if columns <= 0 || rows <= 0 {
             imageBytes = -1
         } else {
@@ -89,7 +92,7 @@ public struct AnalyzeImportHeader {
             case 64: bytesPerVoxel = 8
             default: bytesPerVoxel = 0
             }
-            imageBytes = Int64(columns) * Int64(rows) * Int64(depth > 0 ? depth : 1) * bytesPerVoxel
+            imageBytes = Int64(columns) * Int64(rows) * Int64(stack.frames) * bytesPerVoxel
         }
 
         func cString(at offset: Int) -> [UInt8] {
@@ -174,14 +177,28 @@ public enum NIfTIImportRules {
     /// counts them before reading: every dimension up to `dim[0]`, one that is
     /// not positive past `dim[1]` taken as 1. 0 when the header describes no
     /// readable data, which nifti_image_read refuses too (`dim[0]` outside
-    /// 1...7, `dim[1]` not positive, a datatype without a size).
+    /// 1...7, `dim[1]` not positive, a datatype without a size), or more than
+    /// 64 bits count.
     public static func voxelBytes(dimensions dim: [Int16], bytesPerVoxel: Int32) -> UInt64 {
         guard dim.count >= 8, bytesPerVoxel > 0, dim[0] >= 1, dim[0] <= 7, dim[1] > 0 else { return 0 }
         var voxels: UInt64 = 1
         for axis in 1...Int(dim[0]) {
-            voxels = voxels &* UInt64(dim[axis] > 0 ? Int(dim[axis]) : 1)
+            let (product, overflow) = voxels.multipliedReportingOverflow(by: UInt64(dim[axis] > 0 ? Int(dim[axis]) : 1))
+            if overflow { return 0 }
+            voxels = product
         }
-        return voxels &* UInt64(bytesPerVoxel)
+        let (bytes, overflow) = voxels.multipliedReportingOverflow(by: UInt64(bytesPerVoxel))
+        return overflow ? 0 : bytes
+    }
+
+    /// The slice location of each frame of `stack`, as the viewer places it:
+    /// `geometry` is that of a slice of a volume.
+    public static func sliceLocations(of stack: VolumeStack, _ geometry: (Int) -> NIfTIImage.Geometry) -> [Float] {
+        stack.sliceLocations(interval: geometry(0).interval) { slice in
+            let place = geometry(slice)
+            guard let origin = place.origin, let orientation = place.orientation else { return nil }
+            return DICOMImportRules.sliceLocation(origin: [origin.x, origin.y, origin.z], orientation: orientation)
+        }
     }
 
     /// Where nifti1_io reads the voxels from: `vox_offset`, but not before the
@@ -227,15 +244,20 @@ public enum FluoViewSeries {
     }
 
     /// The frames (the steps of the Z dimension, 1 without one) and the series
-    /// (the product of the steps of the dimensions other than X, Y and Z).
-    public static func counts(_ dimensions: [Dimension]) -> (frames: Int, series: Int) {
-        var frames = 1, series = 1
-        for dimension in dimensions {
-            if dimension.letter == UInt8(ascii: "Z") {
-                frames = dimension.steps
-            } else if !dimension.isPlanar {
-                series = series &* dimension.steps
-            }
+    /// (the product of the steps of the dimensions other than X, Y and Z), as
+    /// far as the file's `pages` go: a header can declare more images than
+    /// the file holds, by damage or because the acquisition was stopped. Only
+    /// a series whose first frame has a page counts; the last one may be short.
+    public static func counts(_ dimensions: [Dimension], pages: Int) -> (frames: Int, series: Int) {
+        let pages = max(pages, 1)
+        var frames = 1
+        for dimension in dimensions where dimension.letter == UInt8(ascii: "Z") {
+            frames = min(dimension.steps, pages)
+        }
+        let limit = (pages - 1) / frames + 1
+        var series = 1
+        for dimension in dimensions where !dimension.isSpatial {
+            series = min(series * min(dimension.steps, limit), limit)
         }
         return (frames, series)
     }
@@ -252,8 +274,9 @@ public enum FluoViewSeries {
         }
         for dimension in dimensions.reversed() where dimension.size > 1 && !dimension.isSpatial {
             if description != "FV " { description += ", " }
-            largest /= Int32(truncatingIfNeeded: dimension.size)
-            // A product that overflowed to 0 divides as arm64 divides: to 0.
+            // Sizes of a damaged header overflow the product: the division
+            // must not trap, and one by a product of 0 gives 0, as on arm64.
+            largest = largest.dividedReportingOverflow(by: Int32(truncatingIfNeeded: dimension.size)).partialValue
             description += "\(dimension.name) \(largest == 0 ? 0 : position / largest)"
             if largest != 0 { position %= largest }
         }

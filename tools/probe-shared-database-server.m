@@ -150,13 +150,15 @@ NSString * const OsirixBonjourSharingPasswordDefaultsKey = @"bonjourPassword";
 
 // A database is its folder: the default one is the scratch folder; the one the
 // browser shows is the same, or another folder (HOROS_PROBE_SHOWN_DATABASE).
-@interface DicomDatabase : NSObject { NSString *_folder; } @end
+// A request works on an independent database made for it, which has its main one
+// and has seen no import: the time of the last one is the main database's.
+@interface DicomDatabase : NSObject { NSString *_folder; DicomDatabase *_main; } @end
 @implementation DicomDatabase
 - (instancetype)initWithFolder:(NSString *)folder {
     if ((self = [super init])) _folder = [folder copy];
     return self;
 }
-- (void)dealloc { [_folder release]; [super dealloc]; }
+- (void)dealloc { [_folder release]; [_main release]; [super dealloc]; }
 + (instancetype)defaultDatabase {
     static DicomDatabase *database;
     static dispatch_once_t once;
@@ -172,7 +174,13 @@ NSString * const OsirixBonjourSharingPasswordDefaultsKey = @"bonjourPassword";
     return database;
 }
 + (instancetype)activeLocalDatabase { return [self defaultDatabase]; }
-- (instancetype)independentDatabase { return self; }
+- (instancetype)independentDatabase {
+    DicomDatabase *database = [[[DicomDatabase alloc] initWithFolder:_folder] autorelease];
+    database->_main = [(_main ?: self) retain];
+    return database;
+}
+- (BOOL)isMainDatabase { return _main == nil; }
+- (id)mainDatabase { return _main; }
 - (id)managedObjectContext { static ProbeContext *context; if (!context) context = [ProbeContext new]; return context; }
 - (BOOL)save { emit(@{@"event": @"save"}); return YES; }
 - (BOOL)save:(NSError **)error { emit(@{@"event": @"save"}); return YES; }
@@ -180,9 +188,11 @@ NSString * const OsirixBonjourSharingPasswordDefaultsKey = @"bonjourPassword";
 - (NSString *)baseDirPath { return _folder; }
 - (NSString *)reportsDirPath { return [_folder stringByAppendingPathComponent:@"REPORTS"]; }
 - (NSString *)dataDirPath { return [_folder stringByAppendingPathComponent:@"DATABASE.noindex"]; }
-- (NSTimeInterval)timeOfLastModification { return 1234.5; }
+- (NSTimeInterval)timeOfLastModification { return _main ? 0 : 1234.5; }
 - (id)objectWithID:(NSString *)identifier {
     emit(@{@"event": @"objectWithID", @"id": orNull(identifier)});
+    // An object the index does not have, as one of another index: the request names it "gone".
+    if ([identifier.lastPathComponent isEqualToString:@"gone"]) return nil;
     return identifier ? [[[ProbeObject alloc] initWithIdentifier:identifier] autorelease] : nil;
 }
 - (NSString *)uniquePathForNewDataFileWithExtension:(NSString *)extension {
@@ -277,13 +287,19 @@ static int threadCount(void) {
     return (int)count;
 }
 
+#import <sqlite3.h>
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc < 3) { fprintf(stderr, "usage: %s <port> <scratch folder>\n", argv[0]); return 64; }
         scratchFolder = [@(argv[2]) retain];
         NSString *database = [DicomDatabase.defaultDatabase sqlFilePath];
-        if (![[NSFileManager defaultManager] fileExistsAtPath:database])
-            [[@"SQLite format 3" dataUsingEncoding:NSASCIIStringEncoding] writeToFile:database atomically:YES];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:database]) {
+            sqlite3 *index = NULL;
+            if (sqlite3_open(database.fileSystemRepresentation, &index) != SQLITE_OK ||
+                sqlite3_exec(index, "CREATE TABLE images(uid TEXT)", NULL, NULL, NULL) != SQLITE_OK) return 5;
+            sqlite3_close(index);
+        }
         Class connectionClass = NSClassFromString(@"O2DatabaseConnection");
         Class n2Connection = NSClassFromString(@"N2Connection");
         BOOL networkServer = !(n2Connection && [connectionClass isSubclassOfClass:n2Connection]);

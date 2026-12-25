@@ -50,9 +50,19 @@ extension VRController {
         if maxMovieIndex < 1 { return }
         curMovieIndexStorage = Int16(truncatingIfNeeded: FourDSeriesGuard.wrappedIndex(l, count: Int(maxMovieIndex)))
         moviePosSlider?.intValue = Int32(curMovieIndexStorage)
+        titleFollows(time: Int(curMovieIndexStorage))
         guard let volume = volumeData[Int(curMovieIndexStorage)] else { return }
-        vrView?.movieChangeSource(UnsafeMutablePointer(mutating: volume.bytes.assumingMemoryBound(to: Float.self)), showWait: false)
+        vrView?.showMovieFrame(UnsafeMutablePointer(mutating: volume.bytes.assumingMemoryBound(to: Float.self)))
         displayROIVolumes()
+        notifyVolumeManager()
+    }
+
+    /// The images of this window's volume as the 2D viewer shows them: those of
+    /// its time, whose slices are in the same places at every time, or, when it
+    /// shows none of this window's, those of the window's own time.
+    final func imagesShownIn2D() -> AnyObject? {
+        let shown = viewer2DStorage?.pixList()
+        return (0..<Int(maxMovieIndex)).contains { shown != nil && pixLists[$0] === shown } ? shown : curPixList()
     }
 
     /// A volume of this window changed elsewhere: the view reads the current
@@ -60,21 +70,51 @@ extension VRController {
     /// current time's volume is the one the view shows: a change of all the
     /// times (a Revert, a filter, an undo) tells of each, and the view read
     /// the current one again once for every time of the series. Another
-    /// time's volume is read when its time is shown.
+    /// time's volume is read when its time is shown, but its values count in
+    /// the range of the window, which can be told of that time alone.
     @objc(updateVolumeData:)
     public final func updateVolumeData(_ note: Notification!) {
+        horosVolumeMetalVoxelsChanged(in: note?.object as AnyObject?)
         if let tiltGone = note?.userInfo?[VRController.horosReadFromFilesKey] as? Bool,
            (0..<Int(maxMovieIndex)).contains(where: { pixLists[$0] === (note?.object as AnyObject?) }) {
             horosVolumeWasReadFromFiles(tiltGone: tiltGone)
         }
         if (note?.userInfo?["sender"] as AnyObject?) === vrView { return }
-        let current = Int(curMovieIndexStorage)
-        guard current < Int(maxMovieIndex), (note?.object as AnyObject?) === pixLists[current], let volume = volumeData[current] else { return }
+        let current = Int(curMovieIndexStorage), changed = note?.object as AnyObject?
+        guard current < Int(maxMovieIndex), (0..<Int(maxMovieIndex)).contains(where: { pixLists[$0] === changed }) else { return }
+        horosVolumeMayHaveChangedElsewhere()
+        if changed === pixLists[current] {
+            volumeValuesChanged(readsVolume: true)
+        } else if !volumeRangeAwaited {
+            // After every time that changed is told: the current one can be among them, and is read once.
+            volumeRangeAwaited = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.volumeRangeAwaited = false
+                if !self.horos_windowWillClose { self.volumeValuesChanged(readsVolume: false) }
+            }
+        }
+    }
+
+    /// The values of the volumes are others, on another scale perhaps (a
+    /// conversion to SUV): the range is read again, and with it what turns a
+    /// value into the 16 bits the view keeps. The former pair would round SUV
+    /// to the steps of Bq/ml. The view reads the current volume when the pair
+    /// changes and, with `readsVolume`, when it does not.
+    final func volumeValuesChanged(readsVolume: Bool) {
+        let first = pixLists[0]?.firstObject as? DCMPix
+        // The undo copy would put values of the former unit back among those of the new one.
+        if let first, undoScale?.describesValues(of: first) == false { horosForgetUndo() }
+        if first?.isRGB == false { readRange() }
+        if vrView?.recomputeValueFactorAfterRangeChange() == true || !readsVolume { return }
+        guard let volume = volumeData[Int(curMovieIndexStorage)] else { return }
         vrView?.movieChangeSource(UnsafeMutablePointer(mutating: volume.bytes.assumingMemoryBound(to: Float.self)))
     }
 
     @IBAction @objc(movieRateSliderAction:)
     public final func movieRateSliderAction(_ sender: Any!) {
+        movieTimer = CinePlayback.updateRate(movieRateSlider?.floatValue ?? 0, timer: movieTimer,
+                                             target: self, selector: #selector(performMovieAnimation(_:)))
         movieTextSlide?.stringValue = String(format: NSLocalizedString("%0.0f im/s", comment: "im/s = images per second"),
                                              movieRateSlider?.floatValue ?? 0)
     }
@@ -86,12 +126,10 @@ extension VRController {
 
     @objc(performMovieAnimation:)
     public final func performMovieAnimation(_ sender: Any!) {
-        let thisTime = Date.timeIntervalSinceReferenceDate
-        if thisTime - lastMovieTime > 1.0 / Double(movieRateSlider?.floatValue ?? 0) {
-            let next = FourDSeriesGuard.nextIndex(Int(curMovieIndexStorage), count: Int(maxMovieIndex))
-            setMovieFrame(Int(Int16(truncatingIfNeeded: next)))
-            lastMovieTime = thisTime
-        }
+        guard let timer = sender as? Timer, timer === movieTimer, timer.isValid else { return }
+        lastMovieTime = ProcessInfo.processInfo.systemUptime
+        let next = FourDSeriesGuard.nextIndex(Int(curMovieIndexStorage), count: Int(maxMovieIndex))
+        setMovieFrame(Int(Int16(truncatingIfNeeded: next)))
     }
 
     @IBAction @objc(MoviePlayStop:)
@@ -103,12 +141,9 @@ extension VRController {
             movieTextSlide?.stringValue = String(format: NSLocalizedString("%0.0f im/s", comment: "im/s = images per second"),
                                                  movieRateSlider?.floatValue ?? 0)
         } else {
-            let timer = Timer.scheduledTimer(timeInterval: 0, target: self, selector: #selector(performMovieAnimation(_:)),
-                                             userInfo: nil, repeats: true)
-            RunLoop.current.add(timer, forMode: .modalPanel)
-            RunLoop.current.add(timer, forMode: .eventTracking)
-            movieTimer = timer
-            lastMovieTime = Date.timeIntervalSinceReferenceDate
+            movieTimer = CinePlayback.playbackTimer(rate: movieRateSlider?.floatValue ?? 0, target: self,
+                                                     selector: #selector(performMovieAnimation(_:)))
+            lastMovieTime = ProcessInfo.processInfo.systemUptime
             moviePlayStop?.title = NSLocalizedString("Stop", comment: "")
         }
     }

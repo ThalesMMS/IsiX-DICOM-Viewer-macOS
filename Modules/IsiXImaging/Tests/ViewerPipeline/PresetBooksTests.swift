@@ -101,28 +101,52 @@ private func formerKernel(_ aConv: NSDictionary) -> (size: Int, normalization: F
     #expect(ConvolutionKernelBook.Kernel(stored: kernel.storedForm) == kernel)
 }
 
-/// The former loops of the editor: -getMatrix: read the cells (row y, column
-/// x), x outer; the Option click wrote weight `inc` to the cell (row x, column y).
-private func formerCells(size: Int, reading: Bool) -> [ConvolutionKernelBook.Cell] {
-    var cells: [ConvolutionKernelBook.Cell] = []
-    for x in 0..<5 {
-        for y in 0..<5 {
-            if size == 3 && (x < 1 || x > 3 || y < 1 || y > 3) { continue }
-            if size != 3 && size != 5 { continue }
-            cells.append(reading ? .init(row: y, column: x) : .init(row: x, column: y))
+@Test func editorCellsRoundTripInRowOrder() {
+    for size in [3, 5] {
+        let offset = (5 - size) / 2
+        let expected = (0..<(size * size)).map {
+            ConvolutionKernelBook.Cell(row: offset + $0 / size, column: offset + $0 % size)
         }
+        #expect(ConvolutionKernelBook.readingOrder(size: size) == expected)
+        #expect(ConvolutionKernelBook.writingOrder(size: size) == expected)
     }
-    return cells
-}
-
-@Test func editorCellsAreTheFormerOrders() {
-    for size in [3, 5, 4, 0] {
-        #expect(ConvolutionKernelBook.readingOrder(size: size) == formerCells(size: size, reading: true))
-        #expect(ConvolutionKernelBook.writingOrder(size: size) == formerCells(size: size, reading: false))
+    for size in [4, 0] {
+        #expect(ConvolutionKernelBook.readingOrder(size: size).isEmpty)
+        #expect(ConvolutionKernelBook.writingOrder(size: size).isEmpty)
     }
     #expect(ConvolutionKernelBook.uses(row: 0, column: 2, size: 3) == false)
     #expect(ConvolutionKernelBook.uses(row: 2, column: 2, size: 3) == true)
     #expect(ConvolutionKernelBook.uses(row: 0, column: 0, size: 5) == true)
     #expect(ConvolutionKernelBook.uses(row: 0, column: 0, size: 4) == nil)
-    #expect(ConvolutionKernelBook.sum(of: ["1", "2.5", "", "x", "-0.5"]) == 3)
+    #expect(ConvolutionKernelBook.sum(of: [1, 2.5, 0, 0.5, -1]) == 3)
+}
+
+@Test func editorConvolutionSamplesTheSelectedPixel() throws {
+    let width = 9, height = 8
+    let source = (0..<(width * height)).map { Float(100 + 5 * ($0 / width) + 3 * ($0 % width)) }
+    for size in [3, 5] {
+        let cells = ConvolutionKernelBook.readingOrder(size: size)
+        for selected in cells {
+            let weights: [Float] = cells.map { $0 == selected ? 1 : 0 }
+            let preview = ConvolutionKernelBook.Kernel(size: size, normalization: 1, weights: weights)
+            let saved = try #require(ConvolutionKernelBook.Kernel(stored: preview.storedForm))
+            let slot = try #require(saved.weights.firstIndex(of: 1))
+            #expect(ConvolutionKernelBook.writingOrder(size: size)[slot] == selected)
+            var expected = [Float]()
+            for y in 0..<height {
+                for x in 0..<width {
+                    let sx = min(max(x + selected.column - 2, 0), width - 1)
+                    let sy = min(max(y + selected.row - 2, 0), height - 1)
+                    // Scalar display always covers the first row with the first source value.
+                    expected.append(y == 0 ? source[0] : source[sy * width + sx])
+                }
+            }
+            for kernel in [preview, saved] {
+                let filter = ImageConvolution(weights: kernel.weights, size: size, normalization: kernel.normalization)
+                let output = try #require(filter.filtered(source, width: width, height: height))
+                defer { free(output) }
+                #expect(Array(UnsafeBufferPointer(start: output, count: source.count)) == expected)
+            }
+        }
+    }
 }

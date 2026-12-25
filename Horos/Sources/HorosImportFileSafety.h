@@ -41,11 +41,11 @@ static inline NSString *HorosQuarantineUnindexedImport(N2ManagedObjectContext *c
 // Never overwrite a report referenced by the durable database during import.
 // Keep the extracted report separate until its new URL is saved; rollback owns
 // only this newly created file. Older reports may still have other references.
+// `filename` is a name no other import gives (ReportFileName.imported).
 static inline NSString *HorosPrepareImportedReport(N2ManagedObjectContext *context,
                                                    NSString *extractedPath, NSString *reportsDirectory,
-                                                   NSError **error)
+                                                   NSString *filename, NSError **error)
 {
-    NSString *filename = [NSString stringWithFormat:@"%@-%@", NSUUID.UUID.UUIDString, extractedPath.lastPathComponent];
     NSString *destination = [reportsDirectory stringByAppendingPathComponent:filename];
     NSFileManager *manager = NSFileManager.defaultManager;
     if (![manager moveItemAtPath:extractedPath toPath:destination error:error]) return nil;
@@ -60,6 +60,17 @@ static inline NSString *HorosPrepareImportedReport(N2ManagedObjectContext *conte
     return [@"REPORTS/" stringByAppendingPathComponent:filename];
 }
 
+// A path can be reused between the index pass and a deferred save. Verify
+// both versions again before retiring any bytes from the managed directory.
+static inline BOOL HorosSameImportedFileVersion(NSDictionary *before, NSDictionary *after)
+{
+    return [after.fileType isEqualToString:NSFileTypeRegular] &&
+        [after[NSFileSystemNumber] isEqual:before[NSFileSystemNumber]] &&
+        [after[NSFileSystemFileNumber] isEqual:before[NSFileSystemFileNumber]] &&
+        after.fileSize == before.fileSize &&
+        [after.fileModificationDate isEqual:before.fileModificationDate];
+}
+
 // Keep the previous bytes until both the replacement and its index are durable.
 // A multiframe file may still be referenced by frames outside this import batch.
 static inline void HorosRetireImportedFileAfterSave(N2ManagedObjectContext *context,
@@ -69,13 +80,12 @@ static inline void HorosRetireImportedFileAfterSave(N2ManagedObjectContext *cont
         !oldPath.length || !newPath.length || [oldPath isEqualToString:newPath])
         return;
     NSDictionary *originalAttributes = [[NSFileManager defaultManager] attributesOfItemAtPath:oldPath error:NULL];
-    if (!originalAttributes) return;
+    NSDictionary *newAttributes = [[NSFileManager defaultManager] attributesOfItemAtPath:newPath error:NULL];
+    if (![originalAttributes.fileType isEqualToString:NSFileTypeRegular] ||
+        ![newAttributes.fileType isEqualToString:NSFileTypeRegular] || !newAttributes.fileSize) return;
     // The context owns the callback; avoid a retain cycle back to its owner.
     __unsafe_unretained N2ManagedObjectContext *owner = context;
     [context performAfterNextSuccessfulSave:^{
-        NSDictionary *replacement = [[NSFileManager defaultManager] attributesOfItemAtPath:newPath error:NULL];
-        if (![replacement.fileType isEqualToString:NSFileTypeRegular] || !replacement.fileSize)
-            return;
         NSFetchRequest *request = [NSFetchRequest fetchRequestWithEntityName:@"Image"];
         // `path` is a computed accessor, not a persisted Core Data attribute.
         NSString *filename = oldPath.lastPathComponent;
@@ -90,8 +100,9 @@ static inline void HorosRetireImportedFileAfterSave(N2ManagedObjectContext *cont
         if (error || references != 0)
             return;
         NSDictionary *current = [[NSFileManager defaultManager] attributesOfItemAtPath:oldPath error:NULL];
-        if (![[current objectForKey:NSFileSystemFileNumber] isEqual:[originalAttributes objectForKey:NSFileSystemFileNumber]] ||
-            ![[current objectForKey:NSFileSystemNumber] isEqual:[originalAttributes objectForKey:NSFileSystemNumber]])
+        NSDictionary *replacement = [[NSFileManager defaultManager] attributesOfItemAtPath:newPath error:NULL];
+        if (!HorosSameImportedFileVersion(originalAttributes, current) ||
+            !HorosSameImportedFileVersion(newAttributes, replacement))
             return;
         [[NSFileManager defaultManager] removeItemAtPath:oldPath error:NULL];
     }];

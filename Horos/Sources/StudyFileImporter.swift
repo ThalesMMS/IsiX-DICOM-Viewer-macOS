@@ -9,10 +9,11 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import AppKit
+import IsiXDatabase
 import IsiXDICOMDataset
 import IsiXDICOMFile
 
-/// Image files (JPEG, PNG, TIFF) converted into DICOM Secondary Capture
+/// Image files (JPEG, PNG, TIFF, HEIC) converted into DICOM Secondary Capture
 /// images and PDF files into DICOM Encapsulated PDF documents, in new series
 /// of a study of the database window, with that study's patient and study
 /// values, and indexed into it through the single ingest entry. Without a
@@ -23,8 +24,9 @@ import IsiXDICOMFile
 /// StudyFileImport. A PDF is encapsulated by the conversion the reports use
 /// (+[DicomStudy transformPdfAtPath:toDicomAtPath:usingSourceDicomAtPath:]),
 /// and the attributes of its series and study are set over it; an image is
-/// written by StudyFileDICOMWriter. Images go to one new series and PDFs to
-/// another, numbered in the order the Finder sorts the files.
+/// written by StudyFileDICOMWriter, one per page of a TIFF. Images go to one
+/// new series and PDFs to another, numbered in the order the Finder sorts the
+/// files.
 ///
 /// Reached from File > Import > Import Images and PDFs into Selected Study…,
 /// File > Import > Import Images and PDFs as New Study… and the same items of
@@ -42,11 +44,28 @@ import IsiXDICOMFile
     var newStudy: StudyFileImport.StudyValues? = nil
 
     /// What a conversion did: the images it indexed, the first of them, and
-    /// the files it could not convert, with the reason.
+    /// the files it could not convert, or not whole, with the reason.
     struct Outcome {
         var indexedCount = 0
         var firstIndexed: NSManagedObjectID?
-        var failures: [(path: String, reason: String)] = []
+        var failures: [Failure] = []
+    }
+
+    struct Failure {
+        let path: String
+        let reason: String
+        /// The pages of the file that were converted, of those it has.
+        var converted = 0
+        var pages = 1
+
+        /// The file as the alert names it.
+        var name: String {
+            let file = (path as NSString).lastPathComponent
+            guard converted > 0 else { return file }
+            return String(format: NSLocalizedString("%@ (%d of %d pages converted)",
+                                                    comment: "Import Images and PDFs: a file of several pages in the list of those not converted"),
+                          file, converted, pages)
+        }
     }
 
     // MARK: - The study the files go into
@@ -127,7 +146,7 @@ import IsiXDICOMFile
     /// The alert that names the files a conversion could not convert.
     private static func tellFailures(of outcome: Outcome) -> Outcome {
         if !outcome.failures.isEmpty {
-            let names = outcome.failures.map { ($0.path as NSString).lastPathComponent }.joined(separator: "\n")
+            let names = outcome.failures.map(\.name).joined(separator: "\n")
             HorosAlertPanel.run(title: NSLocalizedString("Import Images and PDFs", comment: ""),
                                 message: NSLocalizedString("These files could not be converted to DICOM:", comment: "") + "\n\n" + names,
                                 defaultButton: nil, alternateButton: nil, otherButton: nil)
@@ -141,12 +160,12 @@ import IsiXDICOMFile
         var outcome = Outcome()
         let selection = StudyFileImport.selection(of: paths)
         for path in selection.refused {
-            outcome.failures.append((path, "not a JPEG, PNG, TIFF or PDF file"))
+            outcome.failures.append(Failure(path: path, reason: "not a JPEG, PNG, TIFF, HEIC or PDF file"))
         }
         let values = studyValues()
         guard values.identifiesStudy, !selection.isEmpty else {
             for path in selection.images + selection.pdfs {
-                outcome.failures.append((path, "the study has no Study Instance UID"))
+                outcome.failures.append(Failure(path: path, reason: "the study has no Study Instance UID"))
             }
             return outcome
         }
@@ -161,28 +180,41 @@ import IsiXDICOMFile
                                                 description: StudyFileImport.seriesDescription(of: kind))
             var instanceNumber = 1
             for source in kind == .image ? selection.images : selection.pdfs {
-                let attributes = StudyFileImport.attributes(of: kind, study: values, series: series,
-                                                            instanceNumber: instanceNumber,
-                                                            documentTitle: StudyFileImport.documentTitle(ofPath: source),
-                                                            created: created)
-                guard let destination: String = database.uniquePathForNewDataFile(withExtension: "dcm") else {
-                    outcome.failures.append((source, "the database has no data folder"))
-                    continue
+                func attributes(_ instance: Int) -> [StudyFileImport.Attribute] {
+                    StudyFileImport.attributes(of: kind, study: values, series: series, instanceNumber: instance,
+                                               documentTitle: StudyFileImport.documentTitle(ofPath: source),
+                                               created: created, datedAsStudy: study == nil)
                 }
-                do {
-                    switch kind {
-                    case .image:
-                        let pixels = try StudyFileDICOMWriter.pixels(ofImageAt: URL(fileURLWithPath: source))
-                        try StudyFileDICOMWriter.writeSecondaryCapture(pixels, attributes: attributes, to: destination)
-                    case .pdf:
-                        try encapsulatePDF(at: source, to: destination, attributes: attributes)
+                func destination() -> String? { database.uniquePathForNewDataFile(withExtension: "dcm") }
+                var failure: Failure?
+                switch kind {
+                case .image:
+                    let first = instanceNumber
+                    let image = StudyFileDICOMWriter.writeSecondaryCaptures(ofImageAt: URL(fileURLWithPath: source),
+                                                                            attributes: { attributes(first + $0) },
+                                                                            to: { destination() })
+                    written += image.written
+                    instanceNumber += image.written.count
+                    failure = image.failure.map {
+                        Failure(path: source, reason: $0, converted: image.written.count, pages: image.pages)
                     }
-                    written.append(destination)
-                    instanceNumber += 1
-                } catch {
-                    try? FileManager.default.removeItem(atPath: destination)
-                    NSLog("Import Images and PDFs: %@ not converted: %@", (source as NSString).lastPathComponent, "\(error)")
-                    outcome.failures.append((source, "\(error)"))
+                case .pdf:
+                    guard let path = destination() else {
+                        failure = Failure(path: source, reason: "the database has no data folder")
+                        break
+                    }
+                    do {
+                        try encapsulatePDF(at: source, to: path, attributes: attributes(instanceNumber))
+                        written.append(path)
+                        instanceNumber += 1
+                    } catch {
+                        try? FileManager.default.removeItem(atPath: path)
+                        failure = Failure(path: source, reason: "\(error)")
+                    }
+                }
+                if let failure {
+                    NSLog("Import Images and PDFs: %@ not converted: %@", (source as NSString).lastPathComponent, failure.reason)
+                    outcome.failures.append(failure)
                 }
             }
         }
@@ -218,7 +250,30 @@ import IsiXDICOMFile
     /// values typed for it.
     func studyValues() -> StudyFileImport.StudyValues {
         guard let study else { return newStudy ?? StudyFileImport.StudyValues([:]) }
-        return StudyFileImport.StudyValues.merged(source: sourceValues(of: study), record: recordValues(of: study))
+        return values(of: study, over: sourceValues(of: study), record: recordValues(of: study))
+    }
+
+    /// The values the objects made for `study` carry, of the patient it is filed under.
+    private func values(of study: DicomStudy, over source: [StudyFileImport.StudyField: String],
+                        record: [StudyFileImport.StudyField: String]) -> StudyFileImport.StudyValues {
+        var record = record
+        // The name as it is stored: the browser shows it without its components, and capitalized when the preferences ask.
+        record[.patientName] = FiledStudy(study).patientName
+        return .merged(source: source, record: record, patientUID: study.patientUID, settings: DicomFile.currentImportSettings())
+    }
+
+    /// Check the file supplying the study attributes and every referenced
+    /// image against the confirmed record, before merging any missing values.
+    func reviewedValues(referencing paths: Set<String>) -> StudyFileImport.StudyValues? {
+        guard let study, let first = study.sourceFile(at: { $0.completePath() }) else { return nil }
+        let record = recordValues(of: study)
+        let expected = StudyFileImport.StudyValues(record)
+        let source = sourceValues(at: first)
+        guard StudyFileImport.StudyValues(source).agreesWithPreview(expected) else { return nil }
+        for path in paths where path != first {
+            guard StudyFileImport.StudyValues(sourceValues(at: path)).agreesWithPreview(expected) else { return nil }
+        }
+        return values(of: study, over: source, record: record)
     }
 
     private func recordValues(of study: DicomStudy) -> [StudyFileImport.StudyField: String] {
@@ -227,6 +282,7 @@ import IsiXDICOMFile
             .studyInstanceUID: study.studyInstanceUID ?? "", .studyID: study.id ?? "",
             .accessionNumber: study.accessionNumber ?? "", .studyDescription: study.studyName ?? "",
             .referringPhysicianName: study.referringPhysician ?? "",
+            .institutionName: study.institutionName ?? "", .performingPhysicianName: study.performingPhysician ?? "",
         ]
         if let birth = study.dateOfBirth { values[.patientBirthDate] = DICOMDateTimeText.date(birth) }
         if let date = study.date {
@@ -245,12 +301,18 @@ import IsiXDICOMFile
         (.studyDate, "StudyDate", "DA"), (.studyTime, "StudyTime", "TM"),
         (.accessionNumber, "AccessionNumber", "SH"), (.studyDescription, "StudyDescription", "LO"),
         (.referringPhysicianName, "ReferringPhysiciansName", "PN"),
+        (.institutionName, "InstitutionName", "LO"), (.performingPhysicianName, "PerformingPhysiciansName", "PN"),
     ]
 
     /// The values of the first image file of the study found on disk, read
     /// through the patient and study groups only.
     private func sourceValues(of study: DicomStudy) -> [StudyFileImport.StudyField: String] {
-        guard let path = firstFile(of: study), let object = DCMObject.object(contentsOfFile: path, decodingPixelData: false,
+        guard let path = study.sourceFile(at: { $0.completePath() }) else { return [:] }
+        return sourceValues(at: path)
+    }
+
+    private func sourceValues(at path: String) -> [StudyFileImport.StudyField: String] {
+        guard let object = DCMObject.object(contentsOfFile: path, decodingPixelData: false,
                                                                      lastGroup: 0x0020) else { return [:] }
         var values: [StudyFileImport.StudyField: String] = [:]
         for attribute in Self.sourceAttributes {
@@ -259,20 +321,5 @@ import IsiXDICOMFile
             }
         }
         return values
-    }
-
-    /// The file of the first image of the study's image series that exists,
-    /// else of any of its series.
-    private func firstFile(of study: DicomStudy) -> String? {
-        let imageSeries = (study.imageSeries() ?? []).compactMap { $0 as? DicomSeries }
-        let otherSeries = (study.series?.allObjects ?? []).compactMap { $0 as? DicomSeries }
-        for series in imageSeries + otherSeries {
-            for case let image as DicomImage in series.sortedImages() ?? [] {
-                if let path = image.completePath(), FileManager.default.fileExists(atPath: path) {
-                    return path
-                }
-            }
-        }
-        return nil
     }
 }

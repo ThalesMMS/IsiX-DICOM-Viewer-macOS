@@ -40,6 +40,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('destination', type=Path, help='an empty directory for the files')
 parser.add_argument('--rows', type=int, default=64)
 parser.add_argument('--columns', type=int, default=61, help='odd, so a stride mistake shows')
+parser.add_argument('--fragments', action='store_true', help='include RGB multiframe objects with three fragments per frame')
 arguments = parser.parse_args()
 
 arguments.destination.mkdir(parents=True, exist_ok=True)
@@ -150,6 +151,21 @@ build('rgb-none', 5, 'JPEG-LS lossless RGB, interleave none', rgb,
       JPEGLSLossless, interleave=0)
 build('mono-nearlossless', 6, 'JPEG-LS near-lossless, error 3', mono,
       JPEGLSNearLossless, error=3)
+
+if arguments.fragments:
+    from pydicom import dcmread
+    ds = dcmread(arguments.destination / 'rgb-sample.dcm')
+    ds.NumberOfFrames = 3
+    streams = [bytes(jpeg_ls.encode_buffer(numpy.roll(rgb, n, axis=2).tobytes(), rows=rows, columns=columns,
+                                            samples_per_pixel=3, bits_stored=8, interleave_mode=2))
+               for n in range(3)]
+    for series, offsets in [(7, False), (8, True)]:
+        ds.SeriesNumber = series
+        ds.SeriesInstanceUID = generate_uid()
+        ds.SOPInstanceUID = generate_uid()
+        ds.SeriesDescription = 'RGB fragments ' + ('with offsets' if offsets else 'without offsets')
+        ds.PixelData = encapsulate(streams, fragments_per_frame=3, has_bot=offsets)
+        ds.save_as(arguments.destination / f'rgb-fragments-{series}.dcm', enforce_file_format=True)
 
 reference = arguments.destination / 'reference.json'
 reference.write_text(json.dumps({

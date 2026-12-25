@@ -41,6 +41,7 @@ import Cocoa
 import UniformTypeIdentifiers
 import IsiXROI
 import IsiXPreferences
+import IsiXVolumeRendering
 
 /// The 3D object of an ROI volume, presented by Metal (HorosSceneView): the
 /// surface built from the ROIs of one name, textured, with the orientation
@@ -176,11 +177,8 @@ final class ROIVolumeView: HorosSceneView {
         }
         panel.begin { [weak self] result in
             guard result == .OK, let self, let url = panel.url else { return }
-            let image = self.nsimage(false)
-            let data = NSBitmapImageRep.representationOfImageReps(in: image.representations, using: .jpeg,
-                                                                   properties: [.compressionFactor: NSDecimalNumber(value: 0.9)])
-            try? data?.write(to: URL(fileURLWithPath: url.path), options: .atomic)
-            if self.processGraph.preferences[ReconstructionPreferences.opensViewer] { NSWorkspace.shared.open(url) }
+            PictureFileExport.save(self.nsimage(false), as: .jpeg, to: url,
+                                   opensFile: self.processGraph.preferences[ReconstructionPreferences.opensViewer])
         }
     }
 
@@ -233,10 +231,10 @@ final class ROIVolumeView: HorosSceneView {
     /// patient millimetres times `factor`. Nil, after an alert, when no
     /// volume can be computed. `statistics` receives the volume's.
     static func generateActor(for roi: ROI?, viewerController vc: ViewerController?, processGraph: ProcessGraph, factor: Float,
-                              statistics: NSMutableDictionary?) -> IsiXVTKActor? {
+                              statistics: NSMutableDictionary?, movie: Int? = nil) -> IsiXVTKActor? {
         guard let vc else { return nil }
         let generatedROIs = NSMutableArray()
-        var points: NSMutableArray?
+        var points = [[NSNumber]]()
         var error: NSString?
 
         let choice = ROISurfaceAlgorithm.resolvePreference(processGraph.preferences[VolumeRenderingPreferences.useDelaunayFor3DRoi])
@@ -248,9 +246,21 @@ final class ROIVolumeView: HorosSceneView {
         let algorithm = choice.preference
 
         let volume: Float
-        if algorithm == 1 {
-            volume = vc.computeVolume(roi, points: &points, generateMissingROIs: true, generatedROIs: generatedROIs,
+        if let movie, roi?.type == .tPlain || movie != Int(vc.curMovieIndex()) {
+            // A VR window can show a different phase from its 2D viewer.
+            // Measure the stored contours there without editing either list.
+            guard movie >= 0, movie < vc.horos_movieCount else { return nil }
+            let measured = ViewerROIVolume.measure(roi, in: vc, phase: movie, surface: algorithm == 1,
+                                                    values: false, generateMissingROIs: false, keepsGenerated: true,
+                                                    generated: { _ in })
+            guard measured.failure == nil, measured.volume > 0 else { return nil }
+            volume = measured.volume
+            if algorithm == 1 { points = measured.surface }
+        } else if algorithm == 1 {
+            var surface: NSMutableArray?
+            volume = vc.computeVolume(roi, points: &surface, generateMissingROIs: true, generatedROIs: generatedROIs,
                                       computeData: statistics, error: &error)
+            points = surface as? [[NSNumber]] ?? []
         } else {
             volume = vc.computeVolume(roi, points: nil, generateMissingROIs: true, generatedROIs: generatedROIs,
                                       computeData: statistics, error: &error)
@@ -268,15 +278,15 @@ final class ROIVolumeView: HorosSceneView {
         case 0:
             // Iso Contour: every rasterized voxel, the image border included.
             // The shared SEG extractor caps the mask at half-voxel boundaries.
-            actor = isoContourActor(for: roi, viewerController: vc, factor: factor, statistics: statistics)
+            actor = isoContourActor(for: roi, viewerController: vc, factor: factor, statistics: statistics,
+                                    movie: movie ?? Int(vc.curMovieIndex()))
         case 1:
             // Delaunay: the hull of the contour points, in single precision
             // as the points were inserted.
             var xyz: [Double] = []
-            for case let point as NSArray in points ?? [] {
-                for axis in 0..<3 {
-                    xyz.append(Double(((point.object(at: axis) as AnyObject).floatValue ?? 0) * factor))
-                }
+            xyz.reserveCapacity(points.count * 3)
+            for point in points where point.count >= 3 {
+                for coordinate in point.prefix(3) { xyz.append(Double(coordinate.floatValue * factor)) }
             }
             actor = try? IsiXVTKActor.delaunayHull(points: xyz.withUnsafeBufferPointer { Data(buffer: $0) })
         default:
@@ -296,17 +306,17 @@ final class ROIVolumeView: HorosSceneView {
 
     /// The voxel-face surface of the mask the ROIs named like `roi` fill.
     private static func isoContourActor(for roi: ROI?, viewerController vc: ViewerController, factor: Float,
-                                        statistics: NSMutableDictionary?) -> IsiXVTKActor? {
+                                        statistics: NSMutableDictionary?, movie: Int) -> IsiXVTKActor? {
         var volumeData: NSData?
         var copied: NSMutableArray?
-        vc.copyVolumeData(&volumeData, andDCMPix: &copied, forMovieIndex: Int32(vc.curMovieIndex()))
+        vc.copyVolumeData(&volumeData, andDCMPix: &copied, forMovieIndex: Int32(movie))
         guard let copyPixList = copied as? [DCMPix], let first = copyPixList.first else { return nil }
 
         var orientation = [Float](repeating: 0, count: 9)
         first.orientation(&orientation)
         var frames: [Data] = []
         var offsets: [NSNumber] = []
-        let roiList = vc.roiList()
+        let roiList = vc.roiList(movie)
         for (z, p) in copyPixList.enumerated() {
             let count = p.pheight * p.pwidth
             memset(p.fImage, 0, count * MemoryLayout<Float>.size)
@@ -375,8 +385,7 @@ final class ROIVolumeView: HorosSceneView {
         actor.setCulling(front: true, back: true)
 
         if processGraph.preferences[VolumeRenderingPreferences.useDelaunayFor3DRoi] == 0, let o = controller?.viewer()?.pixList()?.firstObject as? DCMPix {
-            actor.setOrigin(IsiXVTKPoint(x: o.originX, y: o.originY, z: o.originZ))
-            actor.position = IsiXVTKPoint(x: o.originX, y: o.originY, z: o.originZ)
+            actor.place(onSlicesFrom: o, factor: 1)
         }
 
         // The texture.
@@ -446,4 +455,19 @@ final class ROIVolumeView: HorosSceneView {
 
     /// The scene, for the SEG surfaces panel that shows its meshes here.
     var surfaceScene: IsiXVTKScene { scene }
+}
+
+extension IsiXVTKActor {
+    /// Places a mesh made in the frame of a stack of slices (along its rows,
+    /// its columns and its normal, in mm times `factor`, from the first voxel
+    /// of `first`) where the stack is in the patient, whose axes the
+    /// orientation cube and the volume rendering views have.
+    func place(onSlicesFrom first: DCMPix, factor: Float) {
+        var cosines = [Float](repeating: 0, count: 9)
+        first.orientation(&cosines)
+        let matrix = SurfacePlacement.userMatrix(cosines: cosines)
+        let origin = SurfacePlacement.position(origin: SIMD3(first.originX, first.originY, first.originZ), factor: factor, userMatrix: matrix)
+        position = IsiXVTKPoint(x: origin.x, y: origin.y, z: origin.z)
+        matrix.withUnsafeBufferPointer { setUserMatrix($0.baseAddress) }
+    }
 }

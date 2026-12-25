@@ -189,9 +189,10 @@ import IsiXPreferences
         menu?.item(at: 0)?.title = currentCLUTMenu ?? ""
     }
 
-    /// The CLUT editor changed its table: the view shows it at once.
+    /// The CLUT editor of this window changed its table: the view shows it at once.
     @objc(CLUTChanged:)
     func clutChanged(_ note: Notification!) {
+        guard TransferEditorSheet.shows(note?.object, in: window) else { return }
         var r = [UInt8](repeating: 0, count: 256), g = r, b = r
 
         (note?.object as? ColorTransferView)?.convertCLUT(&r, &g, &b)

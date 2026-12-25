@@ -74,7 +74,7 @@ for name, text, pattern, guarded in conversions:
 if swift_methods:
     # One conversion, made when VTK's CPU mapper is about to read the copy
     # (-horosEnsureData8). What changes the float volume marks the copy stale
-    # instead of converting it: the first frame of a 4D series, the scissors,
+    # instead of converting it: a volume loaded, another time of a series, the scissors,
     # the bone removal and a change of the volume's values.
     stale = sum(text.count('horos_data8IsCurrent = false') for text in extensions.values())
     if found != 1 or stale < 4:

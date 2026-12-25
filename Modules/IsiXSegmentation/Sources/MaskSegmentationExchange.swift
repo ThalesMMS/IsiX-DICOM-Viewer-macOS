@@ -148,6 +148,31 @@ public struct MaskSegmentPlan: Sendable, Equatable {
             }
         }
     }
+
+    /// The bytes of `slice` as a layer read from the label map of `volume`
+    /// holds them: a voxel without a label empty, and two bytes a voxel only
+    /// when a label needs them. A layer saved and the same layer read back
+    /// are known by these.
+    public static func readBack(slice: Int, of volume: MaskLabelVolume, labels: [MaskLabel]) -> Data {
+        let values = Set(labels.map(\.value)).filter { $0 > 0 && $0 <= volume.storage.maximumLabel }
+        let count = volume.columns * volume.rows, wide = (labels.map(\.value).max() ?? 0) > Int(UInt8.max)
+        var kept = [UInt16](repeating: 0, count: volume.storage.maximumLabel + 1)
+        for value in values { kept[value] = UInt16(value) }
+        return volume.plane(slice).withUnsafeBytes { raw in
+            func value(_ index: Int) -> UInt16 {
+                volume.bytesPerLabel == 1 ? kept[Int(raw[index])]
+                    : kept[Int(raw.loadUnaligned(fromByteOffset: index * 2, as: UInt16.self))]
+            }
+            return wide ? (0..<count).map(value).withUnsafeBytes { Data($0) } : Data((0..<count).map { UInt8(value($0)) })
+        }
+    }
+
+    /// The name `label` has in a layer read back: a file holds 64 characters
+    /// of it without the spaces around them, and a segment is never unnamed.
+    public static func readBackName(of label: MaskLabel) -> String {
+        let name = String(label.name.prefix(64)).trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? "Segment \(label.value)" : name
+    }
 }
 
 /// One segment of a segmentation object read back: the label it becomes.
@@ -202,12 +227,18 @@ public struct MaskSourceSlice: Sendable, Equatable {
     public let origin: SIMD3<Double>
     /// The row and the column directions, six values.
     public let orientation: [Double]
+    /// Millimetres between rows and between columns, in DICOM order.
+    public let pixelSpacing: SIMD2<Double>?
+    public let frameOfReferenceUID: String?
 
-    public init(sopInstanceUID: String?, frameNumber: Int?, origin: SIMD3<Double>, orientation: [Double]) {
+    public init(sopInstanceUID: String?, frameNumber: Int?, origin: SIMD3<Double>, orientation: [Double],
+                pixelSpacing: SIMD2<Double>? = nil, frameOfReferenceUID: String? = nil) {
         self.sopInstanceUID = sopInstanceUID
         self.frameNumber = frameNumber
         self.origin = origin
         self.orientation = orientation
+        self.pixelSpacing = pixelSpacing
+        self.frameOfReferenceUID = frameOfReferenceUID
     }
 }
 
@@ -228,11 +259,16 @@ public struct MaskFramePlace: Sendable, Equatable {
     public let references: [Reference]
     public let origin: SIMD3<Double>?
     public let orientation: [Double]?
+    public let pixelSpacing: SIMD2<Double>?
+    public let frameOfReferenceUID: String?
 
-    public init(references: [Reference], origin: SIMD3<Double>?, orientation: [Double]?) {
+    public init(references: [Reference], origin: SIMD3<Double>?, orientation: [Double]?,
+                pixelSpacing: SIMD2<Double>? = nil, frameOfReferenceUID: String? = nil) {
         self.references = references
         self.origin = origin
         self.orientation = orientation
+        self.pixelSpacing = pixelSpacing
+        self.frameOfReferenceUID = frameOfReferenceUID
     }
 }
 
@@ -245,41 +281,101 @@ public struct MaskSliceMatcher: Sendable {
 
     public let slices: [MaskSourceSlice]
     private let byInstance: [String: [Int]]
+    private let allowsUnknownInstances: Bool
+    /// Whether two slices are of one image: the series resliced in another
+    /// plane, whose slices all keep the record of the first image.
+    private let repeatsAnImage: Bool
 
-    public init(slices: [MaskSourceSlice]) {
+    public init(slices: [MaskSourceSlice], allowsUnknownInstances: Bool = true) {
         self.slices = slices
+        self.allowsUnknownInstances = allowsUnknownInstances
         var byInstance: [String: [Int]] = [:]
         for (index, slice) in slices.enumerated() {
             if let uid = slice.sopInstanceUID { byInstance[uid, default: []].append(index) }
         }
         self.byInstance = byInstance
+        let images = slices.compactMap { MaskSliceImage(sopInstanceUID: $0.sopInstanceUID, frameNumber: $0.frameNumber) }
+        repeatsAnImage = Set(images).count < images.count
     }
 
-    /// The slice `frame` lies on, or nil when none.
-    public func slice(of frame: MaskFramePlace) -> Int? {
-        var named: [Int] = []
-        for reference in frame.references {
-            for index in byInstance[reference.sopInstanceUID] ?? [] {
-                let number = slices[index].frameNumber ?? 1
-                if reference.frameNumbers.isEmpty || reference.frameNumbers.contains(number) { named.append(index) }
-            }
+    /// The slice each frame of one object lies on. The positions decide alone,
+    /// whatever images the frames name, when either side names one image for
+    /// many places: an object written from a stack that had been resliced and
+    /// brought back, or a stack resliced now. An object that names no image of
+    /// the slices still finds none where unknown instances are not allowed:
+    /// it may be of another phase.
+    public func slices(of frames: [MaskFramePlace]) -> [Int?] {
+        let positioned = repeatsAnImage
+            ? allowsUnknownInstances || frames.contains { $0.references.contains { !indices(named: $0).isEmpty } }
+            : placesOneImageApart(frames)
+        guard positioned else { return frames.map(slice(of:)) }
+        return frames.map { frame in
+            slice(of: MaskFramePlace(references: [], origin: frame.origin, orientation: frame.orientation,
+                                     pixelSpacing: frame.pixelSpacing, frameOfReferenceUID: frame.frameOfReferenceUID))
         }
-        if named.count == 1 { return named[0] }
-        guard let origin = frame.origin else { return nil }
-        let candidates = named.isEmpty ? Array(slices.indices) : named
-        var best: (index: Int, distance: Double)?
-        for index in candidates {
+    }
+
+    /// Whether every frame names the same one image of the slices, in its
+    /// frame of reference, though the frames lie at different positions. One
+    /// image lies at one position, so the names cannot be right.
+    private func placesOneImageApart(_ frames: [MaskFramePlace]) -> Bool {
+        guard let first = frames.first, let origin = first.origin, let reference = first.references.first,
+              indices(named: reference).count == 1, let image = indices(named: reference).first else { return false }
+        let one = frames.allSatisfy { frame in
+            frame.origin != nil && frame.frameOfReferenceUID == slices[image].frameOfReferenceUID
+                && !frame.references.isEmpty && frame.references.allSatisfy { indices(named: $0) == [image] }
+        }
+        return one && frames.contains { frame in
+            let delta = (frame.origin ?? origin) - origin
+            return (delta * delta).sum().squareRoot() > Self.positionTolerance
+        }
+    }
+
+    /// The slices that are the image, or the frames of it, a reference names.
+    private func indices(named reference: MaskFramePlace.Reference) -> [Int] {
+        (byInstance[reference.sopInstanceUID] ?? []).filter {
+            reference.frameNumbers.isEmpty || reference.frameNumbers.contains(slices[$0].frameNumber ?? 1)
+        }
+    }
+
+    /// References constrain the search. A known instance with a missing
+    /// frame cannot be replaced by another phase at the same position.
+    /// Repeated references from derivation and geometry count only once.
+    public func slice(of frame: MaskFramePlace) -> Int? {
+        var named: [Int]?
+        for reference in frame.references {
+            guard byInstance[reference.sopInstanceUID] != nil else {
+                guard allowsUnknownInstances, reference.frameNumbers.isEmpty else { return nil }
+                continue
+            }
+            let matching = indices(named: reference)
+            let common = named?.filter(matching.contains) ?? matching
+            guard !common.isEmpty else { return nil }
+            named = common
+        }
+        guard frame.origin != nil || named?.count == 1 else { return nil }
+        var found: Int?
+        for index in named ?? Array(slices.indices) {
             let slice = slices[index]
+            if let frameUID = frame.frameOfReferenceUID, let sourceUID = slice.frameOfReferenceUID,
+               frameUID != sourceUID { continue }
+            if let spacing = frame.pixelSpacing, let source = slice.pixelSpacing {
+                guard spacing.x > 0, spacing.y > 0, source.x > 0, source.y > 0,
+                      abs(spacing.x - source.x) <= 0.001, abs(spacing.y - source.y) <= 0.001 else { continue }
+            }
             if let orientation = frame.orientation {
                 guard orientation.count == 6, slice.orientation.count >= 6,
                       zip(orientation, slice.orientation).allSatisfy({ abs($0 - $1) <= Self.directionTolerance })
                 else { continue }
             }
-            let delta = slice.origin - origin
-            let distance = (delta * delta).sum().squareRoot()
-            if distance <= Self.positionTolerance, distance < (best?.distance ?? .infinity) { best = (index, distance) }
+            if let origin = frame.origin {
+                let delta = slice.origin - origin
+                guard (delta * delta).sum().squareRoot() <= Self.positionTolerance else { continue }
+            }
+            guard found == nil else { return nil }
+            found = index
         }
-        return best?.index
+        return found
     }
 }
 
@@ -315,9 +411,13 @@ public struct MaskSegmentLayering: Sendable {
 
     /// Lays segment `number`, given as its frames: the slice of each and its
     /// pixels, inside where at least `threshold`. Returns the layer it went to.
+    /// Throws for a number the labels are too narrow for, as one above the
+    /// largest number promised: it would be taken for another segment.
     @discardableResult
     public mutating func place(segment number: Int, frames: [(slice: Int, pixels: [UInt8])],
-                               threshold: UInt8 = 1) -> Int {
+                               threshold: UInt8 = 1) throws -> Int {
+        let narrow = UInt8(exactly: number)
+        guard let value = UInt16(exactly: number), isWide || narrow != nil else { throw MaskLayerError.invalidValue(number) }
         let plane = columns * rows
         let frames = frames.filter { (0..<slices).contains($0.slice) && $0.pixels.count == plane }
         var target = layers.firstIndex { layer in !overlaps(layer.data, number: number, frames: frames, threshold: threshold) }
@@ -339,9 +439,9 @@ public struct MaskSegmentLayering: Sendable {
                 let start = frame.slice * plane
                 for pixel in 0..<plane where frame.pixels[pixel] >= threshold {
                     if isWide {
-                        raw.storeBytes(of: UInt16(number), toByteOffset: (start + pixel) * 2, as: UInt16.self)
-                    } else {
-                        raw[start + pixel] = UInt8(number)
+                        raw.storeBytes(of: value, toByteOffset: (start + pixel) * 2, as: UInt16.self)
+                    } else if let narrow {
+                        raw[start + pixel] = narrow
                     }
                 }
             }
@@ -393,20 +493,22 @@ public struct MaskLabelMapAssembly: Sendable {
     }
 
     /// Lays `plane` on `slice`; voxels of value `background` stay empty.
-    /// False when the plane does not have the slice's size.
+    /// False when the plane does not have the slice's size. Throws for a value
+    /// the labels are too narrow for, as `MaskSegmentLayering.place` does.
     @discardableResult
-    public mutating func place(_ plane: MaskStoredPlane, slice: Int, background: Int?) -> Bool {
+    public mutating func place(_ plane: MaskStoredPlane, slice: Int, background: Int?) throws -> Bool {
         let count = columns * rows
         guard plane.count == count, (0..<slices).contains(slice) else { return false }
         let wide = isWide, start = slice * count
-        data.withUnsafeMutableBytes { raw in
+        try data.withUnsafeMutableBytes { raw in
             for pixel in 0..<count {
                 let value = plane.value(at: pixel)
                 guard value != 0, value != background else { continue }
                 if wide {
                     raw.storeBytes(of: UInt16(value), toByteOffset: (start + pixel) * 2, as: UInt16.self)
                 } else {
-                    raw[start + pixel] = UInt8(truncatingIfNeeded: value)
+                    guard let narrow = UInt8(exactly: value) else { throw MaskLayerError.invalidValue(value) }
+                    raw[start + pixel] = narrow
                 }
             }
         }
@@ -415,5 +517,11 @@ public struct MaskLabelMapAssembly: Sendable {
 
     public func volume() throws -> MaskLabelVolume {
         try MaskLabelVolume(columns: columns, rows: rows, slices: slices, storage: isWide ? .uint16(data) : .uint8(data))
+    }
+}
+
+private extension MaskLayerError {
+    static func invalidValue(_ number: Int) -> MaskLayerError {
+        .invalidValue("Segment \(number) does not fit the labels of the layer.")
     }
 }

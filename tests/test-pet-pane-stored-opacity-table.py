@@ -114,9 +114,12 @@ MainActor.assumeIsolated { run() }
 with tempfile.TemporaryDirectory(prefix='horos-pet-pane-') as directory:
     path = Path(directory)
     (path / 'main.swift').write_text(MAIN)
+    flags = []
+    for module in ('IsiXImaging', 'IsiXPreferences'):
+        flags += [flag for flag in isix_modules.module_flags(module, path / 'modules') if flag not in flags]
     built = subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', str(any_language), str(root / 'Horos/Sources/MainActorCallbacks.swift'),
                             str(pane), str(path / 'main.swift'), '-framework', 'PreferencePanes',
-                            *isix_modules.module_flags('IsiXPreferences', path / 'modules'), '-o', str(path / 'test')],
+                            *flags, '-o', str(path / 'test')],
                            capture_output=True, text=True)
     if built.returncode:
         sys.exit('FAIL: the pane does not compile beside AnyLanguage:\n' + built.stderr[-3000:])

@@ -40,9 +40,9 @@
 import AppKit
 
 // The two sheets of opening a series in parts, as the nib and the bindings
-// reach them: the 3D/4D sheet's buttons end its modal session with their
-// choice, and the sub-series sheet's fields set the range through their
-// setters. The sheets themselves are the browser's ViewerOpener's.
+// reach them: the 3D/4D sheet's buttons end its modal session with their choice
+// (the 4D ones only for a 4D cut), and the sub-series sheet's fields set the
+// range through setters. The sheets themselves are the browser's ViewerOpener's.
 
 extension BrowserController {
 
@@ -65,14 +65,14 @@ extension BrowserController {
 
     @objc(reparseIn4D:)
     func reparseIn4D(_ sender: Any!) {
+        guard horos_subOpenMatrix4D?.isEnabled ?? false else { return }
         NSApp.stopModal(withCode: NSApplication.ModalResponse(rawValue: 11))
     }
 
     @objc(selectAll4DSeries:)
     func selectAll4DSeries(_ sender: Any!) {
-        if horos_subOpenMatrix4D?.isEnabled ?? false {
-            NSApp.stopModal(withCode: NSApplication.ModalResponse(rawValue: 7))
-        }
+        guard horos_subOpenMatrix4D?.isEnabled ?? false else { return }
+        NSApp.stopModal(withCode: NSApplication.ModalResponse(rawValue: 7))
     }
 
     // MARK: Sub-series sheet

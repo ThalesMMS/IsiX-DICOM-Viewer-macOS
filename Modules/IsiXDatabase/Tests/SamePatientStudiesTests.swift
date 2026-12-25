@@ -13,15 +13,6 @@ import Foundation
 import Testing
 @testable import IsiXDatabase
 
-/// A study as the predicate reads it: by its patient UID.
-private final class ListedStudy: NSObject {
-    @objc let patientUID: String?
-
-    init(_ patientUID: String?) {
-        self.patientUID = patientUID
-    }
-}
-
 /// A study of the SQLite store of these tests.
 @objc(SamePatientStudiesTestStudy)
 private final class StoredStudy: NSManagedObject {
@@ -32,10 +23,6 @@ private final class StoredStudy: NSManagedObject {
 /// The other studies of the patients an album lists, and the second try of a
 /// refresh of the list that failed.
 @Suite struct SamePatientStudiesTests {
-
-    private func study(_ patientUID: String?) -> ListedStudy {
-        ListedStudy(patientUID)
-    }
 
     /// The rows of a list of named studies: their patient UIDs, which of
     /// them a node found, which a search found in another database, and
@@ -49,28 +36,6 @@ private final class StoredStudy: NSManagedObject {
                                     guard let studyUIDs else { return name }
                                     return studyUIDs[name] ?? nil
                                 })
-    }
-
-    @Test func thePredicateFindsTheStudiesOfEachPatientListed() throws {
-        let predicate = try #require(SamePatientStudies.predicate(patientUIDs: ["DOE-1-19700101", "ROE-2-19800202"]))
-        #expect(predicate.evaluate(with: study("DOE-1-19700101")))
-        // The beginning is enough, whatever the case and the diacritics.
-        #expect(predicate.evaluate(with: study("dóe-1-19700101-b")))
-        #expect(predicate.evaluate(with: study("ROE-2-19800202")))
-        #expect(!predicate.evaluate(with: study("POE-3-19900303")))
-    }
-
-    @Test func aRowWithoutAPatientUIDAsksForNothing() throws {
-        let predicate = try #require(SamePatientStudies.predicate(patientUIDs: [nil, "DOE-1-19700101", ""]))
-        // One comparison, of the row that has a patient UID: none with nil,
-        // which the store refuses, nor with an empty beginning.
-        #expect(predicate.predicateFormat == #"patientUID BEGINSWITH[cd] "DOE-1-19700101""#)
-        #expect((predicate as? NSCompoundPredicate)?.subpredicates.count == 1)
-        #expect(!predicate.evaluate(with: study("")))
-        #expect(!predicate.evaluate(with: study(nil)))
-
-        #expect(SamePatientStudies.predicate(patientUIDs: [nil, ""]) == nil)
-        #expect(SamePatientStudies.predicate(patientUIDs: []) == nil)
     }
 
     @Test func aFetchThatFailedLeavesTheAlbumItsContent() {
@@ -167,10 +132,9 @@ private final class StoredStudy: NSManagedObject {
         #expect(withNode == ["a2", "node a", "archive a"])
     }
 
-    /// The fetch as the list makes it, on an SQLite store, which is where a
-    /// comparison with nil is refused: the album lists a study of a patient
-    /// with two studies and a study without a patient UID.
-    @Test @MainActor func theStoreAnswersTheListOfAnAlbumWithAStudyWithoutPatientUID() throws {
+    /// Studies in an SQLite store, which `body` gets the context of and a way
+    /// to add to.
+    @MainActor private func withStore(_ body: (NSManagedObjectContext, (String, String?) -> StoredStudy) throws -> Void) throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("SamePatientStudiesTests-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -185,7 +149,9 @@ private final class StoredStudy: NSManagedObject {
         let entity = NSEntityDescription()
         entity.name = "Study"
         entity.managedObjectClassName = NSStringFromClass(StoredStudy.self)
-        entity.properties = [attribute("name"), attribute("patientUID")]
+        let patientUID = attribute("patientUID")
+        entity.properties = [attribute("name"), patientUID]
+        entity.indexes = [NSFetchIndexDescription(name: "patientUID", elements: [NSFetchIndexElementDescription(property: patientUID, collationType: .binary)])]
         let model = NSManagedObjectModel()
         model.entities = [entity]
         let coordinator = NSPersistentStoreCoordinator(managedObjectModel: model)
@@ -195,24 +161,157 @@ private final class StoredStudy: NSManagedObject {
         defer {
             for store in coordinator.persistentStores { try? coordinator.remove(store) }
         }
-
-        func add(_ name: String, _ patientUID: String?) -> StoredStudy {
+        try body(context) { name, patientUID in
             let made = StoredStudy(entity: entity, insertInto: context)
             made.name = name
             made.patientUID = patientUID
             return made
         }
-        let first = add("first", "DOE-1-19700101"), unidentified = add("unidentified", nil)
-        _ = add("second", "Doe-1-19700101")
-        _ = add("other patient", "ROE-2-19800202")
-        try context.save()
+    }
 
-        let listed = [first, unidentified]
+    private func names(_ studies: [NSManagedObject]) -> [String] {
+        studies.compactMap { ($0 as? StoredStudy)?.name }.sorted()
+    }
+
+    /// What the store finds when it compares each study with each beginning.
+    @MainActor private func comparedByTheStore(_ patientUIDs: [String?], in context: NSManagedObjectContext) throws -> Set<NSManagedObjectID> {
         let request = NSFetchRequest<StoredStudy>(entityName: "Study")
-        request.predicate = try #require(SamePatientStudies.predicate(patientUIDs: listed.map(\.patientUID)))
-        let rows = SamePatientStudies.rows(listed: listed, fetched: try context.fetch(request), patientUID: \.patientUID,
-                                           distant: { _ in false }, federated: { _ in false }, studyUID: \.name)
-        #expect(rows.compactMap(\.name).sorted() == ["first", "second", "unidentified"])
+        request.predicate = NSCompoundPredicate(orPredicateWithSubpredicates: patientUIDs.compactMap { uid in
+            guard let uid, !uid.isEmpty else { return nil }
+            return NSPredicate(format: "patientUID BEGINSWITH[cd] %@", uid)
+        })
+        return Set(try context.fetch(request).map(\.objectID))
+    }
+
+    @Test @MainActor func theStudiesOfAPatientAreThoseWhosePatientUIDBeginsAsTheOneListed() throws {
+        try withStore { context, add in
+            let uids: [String?] = ["DOE JOHN-1-19700101", "dóe john-1-19700101-B", "Do\u{301}e John-1-19700101", "DOE JOHN-1-1970010", "DOE JOHN-1-",
+                                   "DOE JOHNNY-1-19700101", "ÁGUA-2-", "agua-2-19800202", "海-3-19900303", "海-3", "STRASSE-4-", "ROE-5-20000101", "", nil]
+            for (index, uid) in uids.enumerated() { _ = add("\(index)", uid) }
+            try context.save()
+
+            func found(_ listed: [String?]) throws -> Set<NSManagedObjectID> {
+                Set(try SamePatientStudies.studies(ofPatients: listed, in: context).map(\.objectID))
+            }
+            // Each alone, then lists where one begins as another does.
+            for uid in uids.compactMap({ $0 }) where !uid.isEmpty {
+                let compared = try comparedByTheStore([uid], in: context)
+                #expect(try found([uid]) == compared && !compared.isEmpty, "\(uid)")
+            }
+            for listed in [["DOE JOHN-1-", "DOE JOHN-1-19700101", "DOE", nil, "", "ROE-5-20000101"], ["agua", "AGUA-2-1", "DOE JOHNNY", "Z", "0"], uids] {
+                let compared = try comparedByTheStore(listed, in: context)
+                #expect(try found(listed) == compared && !compared.isEmpty, "\(listed)")
+            }
+            // A row without a patient UID asks for nothing.
+            #expect(try found([nil, ""]).isEmpty)
+            #expect(try found([]).isEmpty)
+        }
+    }
+
+    @Test @MainActor func theStudiesNotYetSavedAreOfThePatientTheyHaveNow() throws {
+        try withStore { context, add in
+            let corrected = add("corrected", "DOE-1-"), came = add("came", "ROE-2-"), gone = add("gone", "DOE-1-")
+            _ = add("saved", "DOE-1-")
+            try context.save()
+            corrected.patientUID = "ROE-2-"
+            came.patientUID = "DOE-1-"
+            context.delete(gone)
+            _ = add("new", "Doe-1-")
+            let found = try SamePatientStudies.studies(ofPatients: ["DOE-1-"], in: context)
+            #expect(names(found) == ["came", "new", "saved"])
+        }
+    }
+
+    /// The fetch as the list makes it: the album lists a study of a patient
+    /// with two studies and a study without a patient UID.
+    @Test @MainActor func theListOfAnAlbumWithAStudyWithoutPatientUID() throws {
+        try withStore { context, add in
+            let first = add("first", "DOE-1-19700101"), unidentified = add("unidentified", nil)
+            _ = add("second", "Doe-1-19700101")
+            _ = add("other patient", "ROE-2-19800202")
+            try context.save()
+
+            let listed: [NSManagedObject] = [first, unidentified]
+            func study(_ row: NSManagedObject) -> StoredStudy? { row as? StoredStudy }
+            let fetched = try SamePatientStudies.studies(ofPatients: listed.map { study($0)?.patientUID }, in: context)
+            let rows = SamePatientStudies.rows(listed: listed, fetched: fetched, patientUID: { study($0)?.patientUID },
+                                               distant: { _ in false }, federated: { _ in false }, studyUID: { study($0)?.name })
+            #expect(names(rows) == ["first", "second", "unidentified"])
+        }
+    }
+
+    /// The rows of a list grouped by patient, as the list makes them, on an
+    /// SQLite store: the studies are given by name, patient ID and patient UID,
+    /// and the list has those named.
+    @MainActor private func grouped(_ studies: [(name: String, patientID: String?, patientUID: String?)], listed: [String], limit: Int = 200) throws -> [String] {
+        var shown: [String] = []
+        try withStore { context, add in
+            for study in studies { _ = add(study.name, study.patientUID) }
+            try context.save()
+            let patients = listed.map { name in
+                studies.first { $0.name == name }.flatMap { SamePatientStudies.groupedPatientUID($0.patientUID, patientID: $0.patientID) }
+            }
+            // The names are in the order of the dates, the latest first.
+            let others = try SamePatientStudies.studies(ofPatients: patients, in: context).compactMap { $0 as? StoredStudy }
+                .sorted { ($0.name ?? "") > ($1.name ?? "") }
+            let related = SamePatientStudies.related(to: patients, among: others.map(\.patientUID))
+            shown = StudyListOrder.groupedByPatient(uids: listed, limit: limit) { row in related[row].map { others[$0].name } }.compactMap { row in
+                switch row {
+                case .study(let index): listed[index]
+                case .related(let index, let other): others[related[index][other]].name
+                }
+            }
+        }
+        return shown
+    }
+
+    @Test @MainActor func aStudyWithoutAPatientIDBringsNoOtherIntoTheGroupedList() throws {
+        for missing in [nil, "", " \t "] as [String?] {
+            #expect(try grouped([("a", missing, "ALVES--19700101"), ("b", missing, "BRAGA--19800202"), ("c", missing, "ALVES--19700101")],
+                                listed: ["a"]) == ["a"])
+        }
+        // Nor does one without a patient UID.
+        #expect(try grouped([("a", "1", nil), ("b", "1", nil), ("c", "1", "")], listed: ["a", "c"]) == ["a", "c"])
+    }
+
+    @Test @MainActor func twoPatientsOfOneIDAreNotGrouped() throws {
+        let studies: [(name: String, patientID: String?, patientUID: String?)] = [
+            ("a1", "1", "ALVES-1-19700101"), ("a2", "1", "Alves-1-19700101"), ("b1", "1", "BRAGA-1-19700101"), ("c1", "1", "ALVES-1-19800202"),
+        ]
+        #expect(try grouped(studies, listed: ["a1"]) == ["a1", "a2"])
+        #expect(try grouped(studies, listed: ["b1"]) == ["b1"])
+        #expect(try grouped(studies, listed: ["c1", "a1"]) == ["c1", "a1", "a2"])
+    }
+
+    @Test @MainActor func theOtherStudiesOfThePatientFollowTheLatestFirstWithinTheLimit() throws {
+        let studies = [1, 2, 3, 4].map { (name: "a\($0)", patientID: "1" as String?, patientUID: "ALVES-1-19700101" as String?) }
+            + [(name: "b1", patientID: "2", patientUID: "BRAGA-2-")]
+        #expect(try grouped(studies, listed: ["b1", "a2"]) == ["b1", "a2", "a4", "a3", "a1"])
+        #expect(try grouped(studies, listed: ["a3", "a2"]) == ["a3", "a4", "a1", "a2"])
+        #expect(try grouped(studies, listed: ["b1", "a2"], limit: 2) == ["b1", "a2", "a4", "a3"])
+    }
+
+    @Test func eachRowHasTheStudiesItsOwnPatientUIDBegins() {
+        // One patient UID begins as another does.
+        let related = SamePatientStudies.related(to: ["DOE-1-", "doe-1-1970", nil, "", "ROE"], among: ["DOE-1-1970", "Döe-1-", nil, "POE", "roe-2"])
+        #expect(related == [[0, 1], [0], [], [], [4]])
+    }
+
+    @Test @MainActor func aListOfFourHundredPatientsIsQuickInALargeDatabase() throws {
+        try withStore { context, add in
+            func uid(_ study: Int) -> String { "PATIENT NAME \(study / 2)-\(study / 2)-19700101" }
+            for study in 0..<50_000 { _ = add("\(study)", uid(study)) }
+            try context.save()
+            context.reset()
+
+            let listed = (0..<400).map { uid($0 * 120) }
+            var found: [NSManagedObject] = []
+            let taken = try ContinuousClock().measure { found = try SamePatientStudies.studies(ofPatients: listed, in: context) }
+            #expect(found.count == 800)
+            // About a tenth of a second, on a Mac that may be busy. The store,
+            // asked to compare them, takes several.
+            #expect(taken < .seconds(1))
+        }
     }
 
     @Test func aRefreshThatFailedIsTriedAgainOnce() {

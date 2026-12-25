@@ -30,6 +30,8 @@ public struct HorosSEGSurfaceOverlay: Equatable {
     public var opacity: Double
     public var visible: Bool
     public var mesh: ROISurfaceMesh
+    /// The mesh as the views take it, made once with it.
+    public var transfer: HorosSEGSurfaceMesh
     public var inspection: ROISurfaceInspection
     public var maskVolumeCm3: Double
     public var pinnedLandmarks: [SIMD3<Double>]
@@ -74,21 +76,67 @@ public final class HorosSEGSurface: NSObject {
         let k: Int
     }
 
+    /// Where a segment has voxels, of one reading of its masks.
+    private struct Occupancy {
+        /// The voxels of each frame.
+        var counts: [Int] = []
+        /// The rows, the columns and the frames that hold them all.
+        var rows = 0..<0, columns = 0..<0, frames = 0..<0
+
+        init(_ segment: DicomSEGSegment, _ geometry: DicomSEGGeometry) {
+            let columns = geometry.columns
+            for (frame, mask) in segment.frames.prefix(max(0, geometry.frames)).enumerated() {
+                var voxels = 0
+                mask.withUnsafeBytes { bytes in
+                    for row in 0..<geometry.rows {
+                        let start = row * columns, end = min(start + columns, bytes.count)
+                        var index = start
+                        while index < end {
+                            if index + 8 <= end, bytes.loadUnaligned(fromByteOffset: index, as: UInt64.self) == 0 {
+                                index += 8
+                                continue
+                            }
+                            if bytes[index] > 0 {
+                                voxels += 1
+                                Self.extend(&self.rows, to: row)
+                                Self.extend(&self.columns, to: index - start)
+                            }
+                            index += 1
+                        }
+                    }
+                }
+                counts.append(voxels)
+                if voxels > 0 { Self.extend(&frames, to: frame) }
+            }
+        }
+
+        private static func extend(_ range: inout Range<Int>, to value: Int) {
+            range = range.isEmpty ? value..<value + 1 : min(range.lowerBound, value)..<max(range.upperBound, value + 1)
+        }
+    }
+
     public static func maskVolumeCm3(segment: DicomSEGSegment, geometry: DicomSEGGeometry) -> Double {
+        maskVolumeCm3(Occupancy(segment, geometry), geometry: geometry)
+    }
+
+    private static func maskVolumeCm3(_ occupancy: Occupancy, geometry: DicomSEGGeometry) -> Double {
         guard geometry.frames > 0 else { return 0 }
         let areaMm2 = abs(geometry.spacingCol * geometry.spacingRow)
         let col = SIMD3(geometry.orientation[0], geometry.orientation[1], geometry.orientation[2])
         let row = SIMD3(geometry.orientation[3], geometry.orientation[4], geometry.orientation[5])
         let normal = simd_normalize(simd_cross(col, row))
-        return segment.frames.prefix(geometry.frames).enumerated().reduce(0) { total, item in
+        return occupancy.counts.enumerated().reduce(0) { total, item in
             let depth = abs(simd_dot(normal, frameBoundary(geometry, item.offset + 1)
                                      - frameBoundary(geometry, item.offset)))
-            return total + Double(item.element.prefix(geometry.rows * geometry.columns)
-                .filter { $0 > 0 }.count) * areaMm2 * depth / 1000
+            return total + Double(item.element) * areaMm2 * depth / 1000
         }
     }
 
     public static func extract(segment: DicomSEGSegment, geometry: DicomSEGGeometry) -> ROISurfaceMesh {
+        extract(segment: segment, geometry: geometry, within: Occupancy(segment, geometry))
+    }
+
+    private static func extract(segment: DicomSEGSegment, geometry: DicomSEGGeometry, within occupancy: Occupancy) -> ROISurfaceMesh {
         var indexOf: [Corner: Int] = [:]
         var vertices: [SIMD3<Double>] = []
         var faces: [(Int, Int, Int)] = []
@@ -107,41 +155,53 @@ public final class HorosSEGSurface: NSObject {
             faces.append((ia, ic, id))
         }
 
-        for k in 0..<geometry.frames {
-            for j in 0..<geometry.rows {
-                for i in 0..<geometry.columns {
-                    guard occupied(segment, geometry: geometry, column: i, row: j, frame: k) else { continue }
-                    if !occupied(segment, geometry: geometry, column: i + 1, row: j, frame: k) {
+        /// Of a frame there is none before the first nor after the last.
+        func mask<Result>(_ frame: Int, _ body: (UnsafeRawBufferPointer) -> Result) -> Result {
+            guard frame >= 0, frame < geometry.frames, frame < segment.frames.count else { return body(UnsafeRawBufferPointer(start: nil, count: 0)) }
+            return segment.frames[frame].withUnsafeBytes(body)
+        }
+
+        func occupied(_ mask: UnsafeRawBufferPointer, column: Int, row: Int) -> Bool {
+            guard row >= 0, row < geometry.rows, column >= 0, column < geometry.columns else { return false }
+            let offset = row * geometry.columns + column
+            return offset < mask.count && mask[offset] > 0
+        }
+
+        func cover(_ k: Int, _ here: UnsafeRawBufferPointer, before: UnsafeRawBufferPointer, after: UnsafeRawBufferPointer) {
+            for j in occupancy.rows {
+                for i in occupancy.columns {
+                    guard occupied(here, column: i, row: j) else { continue }
+                    if !occupied(here, column: i + 1, row: j) {
                         quad(Corner(i: i + 1, j: j, k: k),
                              Corner(i: i + 1, j: j + 1, k: k),
                              Corner(i: i + 1, j: j + 1, k: k + 1),
                              Corner(i: i + 1, j: j, k: k + 1))
                     }
-                    if !occupied(segment, geometry: geometry, column: i - 1, row: j, frame: k) {
+                    if !occupied(here, column: i - 1, row: j) {
                         quad(Corner(i: i, j: j, k: k),
                              Corner(i: i, j: j, k: k + 1),
                              Corner(i: i, j: j + 1, k: k + 1),
                              Corner(i: i, j: j + 1, k: k))
                     }
-                    if !occupied(segment, geometry: geometry, column: i, row: j + 1, frame: k) {
+                    if !occupied(here, column: i, row: j + 1) {
                         quad(Corner(i: i, j: j + 1, k: k),
                              Corner(i: i, j: j + 1, k: k + 1),
                              Corner(i: i + 1, j: j + 1, k: k + 1),
                              Corner(i: i + 1, j: j + 1, k: k))
                     }
-                    if !occupied(segment, geometry: geometry, column: i, row: j - 1, frame: k) {
+                    if !occupied(here, column: i, row: j - 1) {
                         quad(Corner(i: i, j: j, k: k),
                              Corner(i: i + 1, j: j, k: k),
                              Corner(i: i + 1, j: j, k: k + 1),
                              Corner(i: i, j: j, k: k + 1))
                     }
-                    if !occupied(segment, geometry: geometry, column: i, row: j, frame: k + 1) {
+                    if !occupied(after, column: i, row: j) {
                         quad(Corner(i: i, j: j, k: k + 1),
                              Corner(i: i + 1, j: j, k: k + 1),
                              Corner(i: i + 1, j: j + 1, k: k + 1),
                              Corner(i: i, j: j + 1, k: k + 1))
                     }
-                    if !occupied(segment, geometry: geometry, column: i, row: j, frame: k - 1) {
+                    if !occupied(before, column: i, row: j) {
                         quad(Corner(i: i, j: j, k: k),
                              Corner(i: i, j: j + 1, k: k),
                              Corner(i: i + 1, j: j + 1, k: k),
@@ -149,6 +209,10 @@ public final class HorosSEGSurface: NSObject {
                     }
                 }
             }
+        }
+
+        for k in occupancy.frames {
+            mask(k - 1) { before in mask(k) { here in mask(k + 1) { after in cover(k, here, before: before, after: after) } } }
         }
         return ROISurfaceMesh(vertices: vertices, faces: faces)
     }
@@ -212,8 +276,10 @@ public final class HorosSEGSurface: NSObject {
     public static func overlay(segment: DicomSEGSegment, geometry: DicomSEGGeometry,
                               opacity: Double = 1.0,
                               pinnedLandmarks: [SIMD3<Double>] = []) -> HorosSEGSurfaceOverlay {
-        let extracted = extract(segment: segment, geometry: geometry)
-        let refined = refine(extracted, keeping: pinnedLandmarks)
+        // Its vertices are the corners of the voxels, each made once: there is none to weld.
+        let occupancy = Occupancy(segment, geometry)
+        let mesh = extract(segment: segment, geometry: geometry, within: occupancy)
+        let maskVolume = maskVolumeCm3(occupancy, geometry: geometry)
         return HorosSEGSurfaceOverlay(
             segmentNumber: segment.number,
             trackingUID: segment.trackingUID,
@@ -221,20 +287,11 @@ public final class HorosSEGSurface: NSObject {
             color: segment.color,
             opacity: opacity,
             visible: segment.visible,
-            mesh: refined,
-            inspection: inspect(refined),
-            maskVolumeCm3: maskVolumeCm3(segment: segment, geometry: geometry),
+            mesh: mesh,
+            transfer: HorosSEGSurfaceMesh(mesh: mesh, maskVolumeCm3: maskVolume),
+            inspection: inspect(mesh),
+            maskVolumeCm3: maskVolume,
             pinnedLandmarks: pinnedLandmarks)
-    }
-
-    private static func occupied(_ segment: DicomSEGSegment, geometry: DicomSEGGeometry,
-                               column: Int, row: Int, frame: Int) -> Bool {
-        guard frame >= 0, frame < geometry.frames, frame < segment.frames.count else { return false }
-        guard row >= 0, row < geometry.rows, column >= 0, column < geometry.columns else { return false }
-        let bytes = segment.frames[frame]
-        let offset = row * geometry.columns + column
-        guard offset < bytes.count else { return false }
-        return bytes[offset] > 0
     }
 
     /// DICOM positions locate sample centres. Mesh boundaries are halfway
@@ -294,10 +351,115 @@ public final class HorosSEGSurface: NSObject {
             number: 1, label: "", trackingUID: "", color: (1, 1, 1), visible: true,
             kind: .binary, algorithm: "MANUAL", provenance: "legacy-roi-raster",
             referencedSOPInstanceUIDs: [], frames: binaryFrames, maximumFractionalValue: 1)
-        return HorosSEGSurfaceMesh(mesh: extract(segment: segment, geometry: geometry),
-                                  maskVolumeCm3: maskVolumeCm3(segment: segment, geometry: geometry))
+        let occupancy = Occupancy(segment, geometry)
+        return HorosSEGSurfaceMesh(mesh: extract(segment: segment, geometry: geometry, within: occupancy),
+                                  maskVolumeCm3: maskVolumeCm3(occupancy, geometry: geometry))
     }
 
+}
+
+/// The planes the surfaces and volumes of a segmentation are computed on: its
+/// own and, where it leaves slices out between two of them or has a single
+/// one, empty ones.
+///
+/// An object may omit the frames in which it has no segment (PS 3.3 C.8.20.2).
+/// `HorosSEGSurface` puts the boundary of two planes halfway between them, as
+/// between neighbouring slices whatever their spacing, so a plane next to an
+/// omitted slice would grow to the middle of the gap. An empty plane beside
+/// each edge of a gap gives it its own boundary; the slices further in the gap
+/// would change nothing, and are not made. For the same reason a single plane
+/// goes between two empty ones, on the slices next to its own: it is as deep
+/// as the slices are apart, which their thickness is not where they overlap.
+struct HorosSEGSurfacePlanes {
+    /// The geometry with the empty planes.
+    let geometry: DicomSEGGeometry
+    /// For each plane of `geometry`, the segmentation's own; nil for an empty one.
+    private let own: [Int?]
+
+    /// `sliceOrigins` are the positions of the slices of the series the
+    /// segmentation is shown on. The slices omitted are read from them when
+    /// every plane of the segmentation is on one, and otherwise deduced from
+    /// the distance between its slices. A single plane that is on none has
+    /// nothing to deduce it from, and keeps the Slice Thickness.
+    init(_ geometry: DicomSEGGeometry, sliceOrigins: [[Double]] = []) {
+        let axes = geometry.orientation
+        guard geometry.frames > 0, geometry.frameOrigins.count == geometry.frames, axes.count == 6,
+              geometry.frameOrigins.allSatisfy({ $0.count == 3 }) else {
+            self.geometry = geometry
+            own = Array(0..<max(0, geometry.frames))
+            return
+        }
+        let normal = simd_normalize(simd_cross(SIMD3(axes[0], axes[1], axes[2]), SIMD3(axes[3], axes[4], axes[5])))
+        func position(_ origin: [Double]) -> Double { simd_dot(SIMD3(origin[0], origin[1], origin[2]), normal) }
+        let positions = geometry.frameOrigins.map(position)
+        let shown = sliceOrigins.filter { $0.count == 3 && $0.allSatisfy(\.isFinite) }
+        let slices = shown.map(position)
+        let onSlices = positions.allSatisfy { plane in slices.contains { abs($0 - plane) <= Self.tolerance } }
+        let step = Self.step(of: positions, in: geometry)
+
+        var origins = [geometry.frameOrigins[0]], own: [Int?] = [0]
+        if geometry.frames == 1, let slice = shown.first(where: { abs(position($0) - positions[0]) <= Self.tolerance }) {
+            // Slices across the plane, and not along it, are not its neighbours.
+            let steps = shown.map { SIMD3($0[0] - slice[0], $0[1] - slice[1], $0[2] - slice[2]) }
+                .filter { abs(simd_dot($0, normal)) > max(Self.tolerance, simd_length($0) / 2) }.map { simd_dot($0, normal) }
+            func empty(_ step: Double) -> [Double] { (0..<3).map { origins[0][$0] + normal[$0] * step } }
+            let before = steps.filter { $0 < 0 }.max().map(empty), after = steps.filter { $0 > 0 }.min().map(empty)
+            if let before { origins.insert(before, at: 0); own.insert(nil, at: 0) }
+            if let after { origins.append(after); own.append(nil) }
+        }
+        for next in 1..<geometry.frames {
+            let start = positions[next - 1], gap = positions[next] - start
+            // Where the omitted slices next to each plane are, as parts of the gap.
+            var omitted: [Double] = []
+            if onSlices {
+                let within = slices.map { ($0 - start) / gap }.filter {
+                    $0 * abs(gap) > Self.tolerance && (1 - $0) * abs(gap) > Self.tolerance
+                }
+                if let first = within.min(), let last = within.max() { omitted = [first, last] }
+            } else if let step, abs(gap) > 1.5 * step {
+                let intervals = max(2, (abs(gap) / step).rounded())
+                omitted = [1 / intervals, 1 - 1 / intervals]
+            }
+            if omitted.count == 2, (omitted[1] - omitted[0]) * abs(gap) <= Self.tolerance { omitted.removeLast() }
+            for part in omitted {
+                origins.append(zip(geometry.frameOrigins[next - 1], geometry.frameOrigins[next]).map { $0 + ($1 - $0) * part })
+                own.append(nil)
+            }
+            origins.append(geometry.frameOrigins[next])
+            own.append(next)
+        }
+        var filled = geometry
+        filled.frameOrigins = origins
+        filled.frames = origins.count
+        self.geometry = filled
+        self.own = own
+    }
+
+    /// `segment` on these planes.
+    func fill(_ segment: DicomSEGSegment) -> DicomSEGSegment {
+        guard own.contains(nil) else { return segment }
+        let empty = Data(repeating: 0, count: geometry.rows * geometry.columns)
+        var filled = segment
+        filled.frames = own.map { plane in
+            guard let plane, plane < segment.frames.count else { return empty }
+            return segment.frames[plane]
+        }
+        return filled
+    }
+
+    /// Two positions this close, in mm, are one: that of the codec's frames.
+    private static let tolerance = 0.05
+
+    /// The distance between consecutive slices: the one stated or else the
+    /// Slice Thickness, unless the closest planes are less than twice as far
+    /// apart. No slice was left out between those, so theirs is the distance:
+    /// slices overlap or are spaced out.
+    private static func step(of positions: [Double], in geometry: DicomSEGGeometry) -> Double? {
+        let stated = geometry.spacingBetweenSlices.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? geometry.sliceThickness
+        guard stated.isFinite, stated > 0 else { return nil }
+        let closest = zip(positions, positions.dropFirst()).map { abs($1 - $0) }.min() ?? stated
+        return closest > 0 && closest < 2 * stated ? closest : stated
+    }
 }
 
 /// Surfaces for every segment in a store. Presentation (opacity, pinned
@@ -310,11 +472,24 @@ public final class HorosSEGSurfaceSet: NSObject {
     private var landmarks: [String: [SIMD3<Double>]] = [:]
     private var sourceMasks: [String: [Data]] = [:]
     private var geometry: DicomSEGGeometry?
+    private let sliceOrigins: [[Double]]
 
-    public init(store: DicomSEGStore) {
+    /// `sliceOrigins`: see `HorosSEGSurfacePlanes`. `made` are the surfaces of
+    /// the store's segments when they were made already, for these origins.
+    public init(store: DicomSEGStore, sliceOrigins: [[Double]] = [], made: [HorosSEGSurfaceOverlay] = []) {
         self.store = store
+        self.sliceOrigins = sliceOrigins
         super.init()
+        if !made.isEmpty { keep(made, of: store) }
         reload(from: store)
+    }
+
+    /// The surfaces shown and the masks they were made of.
+    private func keep(_ surfaces: [HorosSEGSurfaceOverlay], of store: DicomSEGStore) {
+        overlays = surfaces
+        geometry = store.document.geometry
+        sourceMasks = Dictionary(store.document.segments.map { ($0.trackingUID, $0.frames) },
+                                 uniquingKeysWith: { first, _ in first })
     }
 
     public func overlay(segment number: UInt16) -> HorosSEGSurfaceOverlay? {
@@ -335,9 +510,19 @@ public final class HorosSEGSurfaceSet: NSObject {
     public func reload(from store: DicomSEGStore) {
         self.store = store
         let previous = Dictionary(overlays.map { ($0.trackingUID, $0) }, uniquingKeysWith: { first, _ in first })
-        overlays = store.document.segments.map { segment in
-            if geometry == store.document.geometry, sourceMasks[segment.trackingUID] == segment.frames,
-               var overlay = previous[segment.trackingUID] {
+        let sameGeometry = geometry == store.document.geometry
+        /// The surface already made of the masks of `segment`: its own, or, for
+        /// a duplicate, that of the segment whose masks it still shares.
+        func made(_ segment: DicomSEGSegment) -> HorosSEGSurfaceOverlay? {
+            guard sameGeometry else { return nil }
+            if let own = previous[segment.trackingUID] { return sourceMasks[segment.trackingUID] == segment.frames ? own : nil }
+            let masks = segment.frames.withUnsafeBufferPointer(\.baseAddress)
+            return sourceMasks.first { $0.value.withUnsafeBufferPointer(\.baseAddress) == masks }.flatMap { previous[$0.key] }
+        }
+        lazy var planes = HorosSEGSurfacePlanes(store.document.geometry, sliceOrigins: sliceOrigins)
+        keep(store.document.segments.map { segment in
+            if var overlay = made(segment) {
+                overlay.trackingUID = segment.trackingUID
                 overlay.segmentNumber = segment.number; overlay.name = segment.label
                 overlay.color = segment.color; overlay.visible = segment.visible
                 overlay.opacity = store.opacity(segment: segment.number)
@@ -345,13 +530,10 @@ public final class HorosSEGSurfaceSet: NSObject {
                 return overlay
             }
             return HorosSEGSurface.overlay(
-                segment: segment, geometry: store.document.geometry,
+                segment: planes.fill(segment), geometry: planes.geometry,
                 opacity: store.opacity(segment: segment.number),
                 pinnedLandmarks: landmarks[segment.trackingUID] ?? [])
-        }
-        geometry = store.document.geometry
-        sourceMasks = Dictionary(store.document.segments.map { ($0.trackingUID, $0.frames) },
-                                 uniquingKeysWith: { first, _ in first })
+        }, of: store)
     }
 }
 

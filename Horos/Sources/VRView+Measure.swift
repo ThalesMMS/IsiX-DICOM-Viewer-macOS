@@ -62,6 +62,14 @@ extension VRView {
 
     // MARK: - Oval
 
+    /// The projection and its statistics belong to the previous source.
+    /// Leave the outline available for a fresh measurement after the change.
+    func invalidateOvalStatistics() {
+        guard horos_Oval2DPix != nil || horos_Oval2DRadius > 0 else { return }
+        horos_Oval2DPix = nil
+        horos_vtkIfAny?.removeOvalText()
+    }
+
     /// The oval's statistics hold for the camera they were taken with: a moved
     /// camera takes the oval away.
     @objc(checkForMovedVolume:)
@@ -103,6 +111,19 @@ extension VRView {
         horos_vtk.captureLineProjection()
     }
 
+    private func viewSizeText(_ size: NSSize) -> String {
+        String(format: NSLocalizedString("View Size: %d x %d", comment: ""),
+               CConversion.int(Double(size.width)), CConversion.int(Double(size.height)))
+    }
+
+    /// The hover field says the view's new size at once, when it was saying the
+    /// size before. What follows it there is of the place under the mouse, which
+    /// is another one now: it comes back as the mouse moves.
+    func updateViewSizeText(from previous: NSSize) {
+        guard let field = pixelInformation, field.stringValue.hasPrefix(viewSizeText(previous)) else { return }
+        field.stringValue = viewSizeText(frame.size)
+    }
+
     func updateLineMeasurementProjections() {
         var wasVisible: ObjCBool = false, visible: ObjCBool = false
         var length: Double = 0
@@ -110,9 +131,7 @@ extension VRView {
         if wasVisible.boolValue != visible.boolValue && Thread.isMainThread {
             // The hover field otherwise retains the last visible measurement until
             // the mouse moves again, including after a menu-driven camera change.
-            pixelInformation?.stringValue = String(format: NSLocalizedString("View Size: %d x %d", comment: ""),
-                                                         CConversion.int(Double(frame.size.width)),
-                                                         CConversion.int(Double(frame.size.height)))
+            pixelInformation?.stringValue = viewSizeText(frame.size)
         }
         if visible.boolValue {
             horos_measureLength = Float(length / (10.0 * Double(horos_factor)))

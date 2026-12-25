@@ -90,11 +90,11 @@ import simd
         #expect(shelf.entries[0].plane.inPlane(SIMD3(1, 2, 3)) == near.inPlane(SIMD3(1, 2, 3)))
         #expect(axial(z: 39.6).shows(shelf.entries[0].plane))
         #expect(!axial(z: 39.6).shows(near))
-        // Carried further than half a slab by a thick slab since, it belongs to the plane it leaves.
+        // Shown last by a thick slab 3 mm away, now thin: still where it was drawn.
         shelf.removeAll()
         let far = axial(z: 43)
         shelf.keep("length", on: far, firstOn: drawn)
-        #expect(shelf.entries[0].plane == far)
+        #expect(shelf.entries[0].plane.distance == 40 && shelf.entries[0].plane.depth == 43)
         shelf.keep("oval", on: far)
         #expect(shelf.entries[1].plane == far)
     }
@@ -289,5 +289,154 @@ import simd
         #expect(long?.normal == SIMD3(0, 0, 1) && long?.distance == 7 && long?.depth == 7)
         #expect(PlanePixelGrid(origin: SIMD2(0, 0), spacing: SIMD2(0, 1)) == nil)
         #expect(PlanePixelGrid(origin: SIMD2(.nan, 0), spacing: SIMD2(1, 1)) == nil)
+    }
+
+    private final class Measurement {}
+
+    /// A slab scrolled by less than half its thickness at a time: the sum of
+    /// the steps takes the measurement off the screen, not one of them.
+    @Test func smallStepsTakeAMeasurementOffTheScreen() {
+        var anchors = MeasurementAnchors<Measurement>(), shelf = PlaneMeasurementShelf<Measurement, Int>()
+        shelf.show(1)
+        let oval = Measurement(), drawn = axial(z: 40, slab: 5)
+        var previous = drawn
+        for step in 1...5 {
+            let next = axial(z: 40 + 0.5 * Float(step), slab: 5)
+            let leaving = anchors.leaving([oval], from: previous, to: next)
+            // Half the slab, 2.5 mm, is reached by the fifth step.
+            #expect(leaving.isEmpty == (step < 5))
+            if !leaving.isEmpty {
+                shelf.keep(oval, on: previous, firstOn: anchors.plane(of: oval))
+                anchors.forget(leaving)
+            }
+            previous = next
+        }
+        #expect(anchors.plane(of: oval) == nil)
+        // It is kept with the plane it was drawn on, and comes back there.
+        #expect(shelf.entries.count == 1 && shelf.entries[0].plane.distance == 40)
+        #expect(shelf.take(shownOn: axial(z: 44, slab: 5)).isEmpty)
+        let back = shelf.take(shownOn: axial(z: 40.1, slab: 5))
+        #expect(back.count == 1)
+
+        // Back on the screen it keeps that plane, and leaves on the other side at half a slab of it.
+        anchors.set(back[0].plane, for: oval)
+        previous = axial(z: 40.1, slab: 5)
+        #expect(anchors.leaving([oval], from: previous, to: axial(z: 37.6, slab: 5)).isEmpty)
+        #expect(anchors.leaving([oval], from: axial(z: 37.6, slab: 5), to: axial(z: 37.4, slab: 5)).count == 1)
+    }
+
+    /// Two measurements drawn on different planes inside one slab: each
+    /// leaves at its own limit.
+    @Test func eachMeasurementLeavesAtItsOwnLimit() {
+        var anchors = MeasurementAnchors<Measurement>()
+        let first = Measurement(), second = Measurement()
+        #expect(anchors.leaving([first], from: axial(z: 40, slab: 10), to: axial(z: 43, slab: 10)).isEmpty)
+        // The second is drawn 3 mm further.
+        #expect(anchors.leaving([first, second], from: axial(z: 43, slab: 10), to: axial(z: 44.9, slab: 10)).isEmpty)
+        let gone = anchors.leaving([first, second], from: axial(z: 44.9, slab: 10), to: axial(z: 45.1, slab: 10))
+        #expect(gone.count == 1 && gone.first === first)
+        anchors.forget(gone)
+        #expect(anchors.leaving([second], from: axial(z: 45.1, slab: 10), to: axial(z: 47.9, slab: 10)).isEmpty)
+        #expect(anchors.leaving([second], from: axial(z: 47.9, slab: 10), to: axial(z: 48.1, slab: 10)).count == 1)
+        // A thinner slab, a tilted plane and one that is nowhere show it no more.
+        #expect(anchors.leaving([second], from: axial(z: 45, slab: 10), to: axial(z: 45, slab: 1)).count == 1)
+        let tilted = plane(row: SIMD3(1, 0, 0), column: turned(SIMD3(0, 1, 0), about: SIMD3(1, 0, 0), degrees: 1), at: SIMD3(0, 0, 43), slab: 10)
+        #expect(anchors.leaving([second], from: axial(z: 43, slab: 10), to: tilted).count == 1)
+        #expect(anchors.leaving([second], from: axial(z: 43, slab: 10), to: nil).count == 1)
+        #expect(anchors.leaving([first], from: nil, to: axial(z: 43, slab: 10)).count == 1)
+    }
+
+    /// A plane turned inside itself: a mask, which has the rows and columns of
+    /// the image it was painted on, leaves until they are the image's again.
+    @Test func whatCannotBeTurnedLeavesAPlaneTurnedInsideItself() {
+        var anchors = MeasurementAnchors<Measurement>()
+        let brush = Measurement(), length = Measurement()
+        let drawn = axial(z: 40)
+        let rolled = plane(row: SIMD3(1, 0.01, 0), column: SIMD3(-0.01, 1, 0), at: SIMD3(0, 0, 40))
+        let gone = anchors.leaving([brush, length], from: drawn, to: rolled) { $0 === brush }
+        #expect(gone.count == 1 && gone.first === brush)
+        // The axes that count are those it was drawn with, not the last ones.
+        #expect(anchors.leaving([brush], from: rolled, to: rolled) { $0 === brush }.count == 1)
+        #expect(anchors.leaving([brush], from: rolled, to: axial(z: 40.3)) { $0 === brush }.isEmpty)
+    }
+
+    // MARK: Sections of a curve
+
+    /// The section `along` mm on a curve of radius 20 mm far from the
+    /// patient's origin, turned about the curve by `degrees`, and the pixels
+    /// of its image, counted from the middle. It has no thickness of its own.
+    private func section(_ along: Double, radius: Double = 20, degrees: Double = 0, spacing: Double = 0.1,
+                         size: Double = 400) -> (plane: PlaneInPatient, grid: PlanePixelGrid) {
+        let a = along / radius, turn = degrees * .pi / 180
+        let middle = SIMD3(140 + radius * cos(a), -90 + radius * sin(a), 610)
+        let out = SIMD3(cos(a), sin(a), 0), up = SIMD3(0.0, 0, 1)
+        let row = cos(turn) * out + sin(turn) * up, column = cos(turn) * up - sin(turn) * out, normal = simd_cross(row, column)
+        let corner = middle - size / 2 * spacing * (row + column)
+        let plane = PlaneInPatient(cosines: [row.x, row.y, row.z, column.x, column.y, column.z, normal.x, normal.y, normal.z],
+                                   imageOrigin: [corner.x, corner.y, corner.z],
+                                   slabThickness: PlaneInPatient.sectionThickness(smallestSpacing: 0.4))!.section(about: middle)
+        return (plane, PlanePixelGrid(origin: plane.inPlane(corner), spacing: SIMD2(spacing, spacing))!)
+    }
+
+    /// Where a pixel of one section goes on another, as the view moves it.
+    private func pixel(_ p: SIMD2<Double>, from kept: (plane: PlaneInPatient, grid: PlanePixelGrid),
+                       to shown: (plane: PlaneInPatient, grid: PlanePixelGrid)) -> SIMD2<Double> {
+        let laid = kept.plane.laid(on: shown.plane)
+        return PlaneReprojection(from: laid.plane, grid: PlanePixelGrid(origin: kept.grid.origin + laid.shift, spacing: kept.grid.spacing)!,
+                                 to: shown.plane, grid: shown.grid).pixel(p)
+    }
+
+    @Test func aSectionWithoutThicknessShowsWhatWasDrawnNearIt() {
+        #expect(PlaneInPatient.sectionThickness(smallestSpacing: 0.4) == 1 && PlaneInPatient.sectionThickness(smallestSpacing: 2.5) == 2.5)
+        #expect(PlaneInPatient.sectionThickness(smallestSpacing: .nan) == 1)
+        let drawn = section(30).plane
+        for away in [-0.49, -0.2, 0, 0.3, 0.49] { #expect(section(30 + away).plane.shows(drawn), "\(away) mm") }
+        for away in [-3, -0.52, 0.52, 3] { #expect(!section(30 + away).plane.shows(drawn), "\(away) mm") }
+        // The turn about the curve is the same section; a path bent across it is not.
+        #expect(section(30, degrees: 120).plane.shows(drawn))
+        let across = section(0, radius: 1e9).plane, bent = plane(row: SIMD3(0, 0, 1), column: SIMD3(0.3, 1, 0), at: SIMD3(0, 0, 0))
+        let straight = plane(row: SIMD3(0, 0, 1), column: SIMD3(0, 1, 0), at: SIMD3(0, 0, 0))
+        #expect(across.shows(across) && !bent.section(about: .zero).shows(straight.section(about: .zero)))
+        // The plane of a section whose middle is far away on it leans off what was drawn.
+        #expect(!section(30.3).plane.shows(drawn.section(about: drawn.middle! + 40 * drawn.row)))
+    }
+
+    @Test func aMeasurementOfASectionKeepsItsSizeAndItsPlace() {
+        let drawn = section(30), ends = [SIMD2<Double>(170, 190), SIMD2(230, 215)]
+        // Scrolled 0.4 mm, at another zoom: the same axes, the same millimeters from the middle.
+        let near = section(30.4, spacing: 0.05, size: 800)
+        #expect(near.plane.keepsAxes(of: drawn.plane))
+        let moved = ends.map { pixel($0, from: drawn, to: near) }
+        #expect(abs(simd_distance(moved[0], moved[1]) * 0.05 - simd_distance(ends[0], ends[1]) * 0.1) < 1e-9)
+        #expect(simd_distance(moved[0], SIMD2(340, 380)) < 1e-6)
+        // Turned about the curve: over the same points of the patient.
+        for degrees in [0.05, 1, 40, 200] {
+            let turned = section(30, degrees: degrees)
+            #expect(!turned.plane.keepsAxes(of: drawn.plane))
+            for end in ends {
+                let there = turned.plane.patient(turned.grid.inPlane(pixel(end, from: drawn, to: turned)))
+                #expect(simd_distance(there, drawn.plane.patient(drawn.grid.inPlane(end))) < 1e-6)
+            }
+        }
+    }
+
+    @Test func aSectionScrolledAwayAndBackShowsItsMeasurementsAgain() {
+        var anchors = MeasurementAnchors<Measurement>(), shelf = PlaneMeasurementShelf<Measurement, Int>()
+        shelf.show(1)
+        let ruler = Measurement()
+        var previous = section(30).plane, left: Double?
+        for step in 1...10 where left == nil {
+            let next = section(30 + 0.15 * Double(step)).plane
+            if !anchors.leaving([ruler], from: previous, to: next).isEmpty {
+                left = 0.15 * Double(step)
+                shelf.keep(ruler, on: previous, firstOn: anchors.plane(of: ruler))
+                anchors.forget([ruler])
+            }
+            previous = next
+        }
+        #expect(abs((left ?? 0) - 0.6) < 1e-9)
+        // It stays where it was drawn, not 0.45 mm further where it was last shown.
+        #expect(shelf.take(shownOn: section(30.8).plane).isEmpty && shelf.entries.count == 1)
+        #expect(shelf.take(shownOn: section(29.6).plane).count == 1)
     }
 }

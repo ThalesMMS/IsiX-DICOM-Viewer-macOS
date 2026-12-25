@@ -15,7 +15,17 @@ this script runs on 127.0.0.1; nothing leaves the machine and nothing reads
 the user's Mail accounts or Keychain (the driver runs with CFFIXED_USER_HOME
 in a temporary folder). Each session must reach QUIT:
 - IMMEDIATE_RUNS sessions whose server greets the moment it accepts;
-- DELAYED_RUNS sessions whose server waits 0.3 s first (control).
+- DELAYED_RUNS sessions whose server waits 0.3 s first (control);
+- one whose server waits LATE_GREETING seconds, with the waits of the
+  application, without TLS and, on a port where the server speaks first (as on
+  25 and 587), with TLS if possible.
+
+A server that goes silent, before it greets, in the middle of the conversation
+or once it has the whole message, ends the attempt in the time given to it,
+here a short one: alone the delivery fails and says that it timed out; before
+a port that works, the message goes to that one, with the same Message-ID.
+
+A message the server took stays delivered when the QUIT after it is refused.
 
 The comparison with the stream-based client of an earlier revision is
 tests/test-smtp-network-framework.py.
@@ -43,6 +53,7 @@ import time
 SKIPPED = 2
 IMMEDIATE_RUNS = 20
 DELAYED_RUNS = 3
+LATE_GREETING = 3.0
 SESSION_TIMEOUT = 4.0
 
 root = Path(__file__).resolve().parents[1]
@@ -78,8 +89,37 @@ BRIDGING = '''#define HOROS_BRIDGING_HEADER 1
 
 DRIVER = r'''
 import Foundation
+import IsiXMail
 
 let arguments = CommandLine.arguments
+// "delivery", home, ports, TLS mode, "usual" or "short" waits: how it ended is printed.
+if arguments[1] == "delivery" {
+    guard NSHomeDirectory() == arguments[2] else {
+        print("FAIL: the home folder is \(NSHomeDirectory()), not the temporary \(arguments[2])")
+        exit(3)
+    }
+    let ports = arguments[3].split(separator: ",").map { Int($0)! }
+    var timeouts = SMTPTimeouts()
+    timeouts.plainTextPorts = Set(ports)
+    if arguments[5] == "short" {
+        timeouts.greeting = 0.5
+        timeouts.reply = 0.5
+        timeouts.acceptance = 2
+    }
+    let message = SMTPMessage(sender: SMTPAddress(email: "sender@example.test"), recipients: [SMTPAddress(email: "user@example.test")],
+                              subject: "IsiX SMTP test", body: "<p>Synthetic message</p>")
+    let session = SMTPSession(tlsMode: SMTPTLSMode(clientValue: Int(arguments[4])!), credentials: nil, hostname: "client.test", message: message)
+    let start = Date()
+    SMTPDelivery(host: "127.0.0.1", ports: ports.map { .success($0) }, session: session, timeouts: timeouts).start { result in
+        switch result {
+        case .delivered: print("delivered")
+        case let .failed(error, streamError): print("failed:", error?.reason ?? streamError ?? "-")
+        }
+        print("seconds:", Date().timeIntervalSince(start))
+        exit(0)
+    }
+    dispatchMain()
+}
 if arguments[1] == "digests" {
     let vectors = [
         ("", "D41D8CD98F00B204E9800998ECF8427E", "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"),
@@ -120,7 +160,11 @@ _ = readLine()
 class FakeSMTPServer:
     """One SMTP session on 127.0.0.1, recorded. Nothing is relayed."""
 
-    def __init__(self, greeting_delay, secret=None, auth_on_final_line=False):
+    def __init__(self, greeting_delay, secret=None, auth_on_final_line=False, silent_at=None, quit_reply='221 bye'):
+        # The command, 'greeting' or '.' from which on nothing is answered.
+        self.silent_at = silent_at
+        self.quit_reply = quit_reply
+        self.message = []
         self.secret = secret
         self.auth_on_final_line = auth_on_final_line
         self.early_command = False
@@ -146,8 +190,11 @@ class FakeSMTPServer:
         connection.settimeout(SESSION_TIMEOUT)
         reader = connection.makefile('rb')
 
+        silent = self.silent_at == 'greeting'
+
         def reply(line):
-            connection.sendall(line.encode() + b'\r\n')
+            if not silent:
+                connection.sendall(line.encode() + b'\r\n')
 
         try:
             if self.greeting_delay:
@@ -161,7 +208,10 @@ class FakeSMTPServer:
                     if line == '.':
                         in_data = False
                         self.delivered = True
+                        silent = silent or self.silent_at == '.'
                         reply('250 queued nowhere')
+                    else:
+                        self.message.append(line)
                     continue
                 self.commands.append(line)
                 if awaiting_auth:
@@ -173,6 +223,7 @@ class FakeSMTPServer:
                     awaiting_auth = False
                     continue
                 verb = line.split(' ', 1)[0].upper()
+                silent = silent or verb == self.silent_at
                 if verb == 'EHLO' and self.secret is not None:
                     reply('250-fake.localhost')
                     if not self.auth_on_final_line:
@@ -191,7 +242,7 @@ class FakeSMTPServer:
                     reply('354 go on')
                 elif verb == 'QUIT':
                     self.quit = True
-                    reply('221 bye')
+                    reply(self.quit_reply)
                     break
                 else:
                     reply('502 not here')
@@ -283,7 +334,8 @@ with tempfile.TemporaryDirectory(prefix='horos-smtp-809-') as tmp:
             else:
                 print(f'ok: CRAM-MD5 compatibility, {len(secret)}-byte secret, AUTH on {position} EHLO line, no early command')
     for claim, delay, runs in (('greeting at once', 0.0, IMMEDIATE_RUNS),
-                               ('greeting after 0.3 s (control)', 0.3, DELAYED_RUNS)):
+                               ('greeting after 0.3 s (control)', 0.3, DELAYED_RUNS),
+                               (f'greeting after {LATE_GREETING:g} s', LATE_GREETING, 1)):
         problems = [p for p in (session(delay) for _ in range(runs)) if p is not None]
         if problems:
             first = max(set(problems), key=problems.count)
@@ -291,8 +343,53 @@ with tempfile.TemporaryDirectory(prefix='horos-smtp-809-') as tmp:
         else:
             print(f'ok: {claim} - {runs} of {runs} sessions sent HELO, MAIL, RCPT, DATA and QUIT')
 
+    def deliver(servers, tls_mode, waits):
+        """What the driver printed first, and the seconds the delivery took."""
+        ports = ','.join(str(server.port) for server in servers)
+        driver = subprocess.run([str(harness), 'delivery', str(home), ports, str(tls_mode), waits],
+                                capture_output=True, text=True, env=env, timeout=30)
+        for server in servers:
+            server.done.wait(timeout=SESSION_TIMEOUT * 2)
+        printed = driver.stdout.splitlines()
+        if len(printed) != 2:
+            return f'exit {driver.returncode}: {driver.stdout}{driver.stderr[-1000:]}', 0
+        return printed[0], float(printed[1].split()[1])
+
+    def message_ids(server):
+        return [line for line in server.message if line.startswith('Message-ID: ')]
+
+    late = FakeSMTPServer(LATE_GREETING)
+    outcome, _ = deliver([late], 1, 'usual')
+    if outcome == 'delivered' and late.delivered:
+        print(f'ok: greeting after {LATE_GREETING:g} s, TLS if possible, on a port where the server speaks first: delivered')
+    else:
+        failures.append(f'greeting after {LATE_GREETING:g} s, TLS if possible: {outcome}, commands {late.commands}')
+
+    refusing = FakeSMTPServer(0, quit_reply='502 not here')
+    outcome, _ = deliver([refusing], 0, 'short')
+    if outcome == 'delivered' and refusing.delivered and refusing.quit:
+        print('ok: message taken, QUIT refused: delivered')
+    else:
+        failures.append(f'message taken, QUIT refused: {outcome}, commands {refusing.commands}')
+
+    for silent_at, wait in (('greeting', 0.5), ('MAIL', 0.5), ('.', 2.0)):
+        claim = f'server silent from {silent_at!r} on'
+        for tls_mode in (0, 1):
+            outcome, seconds = deliver([FakeSMTPServer(0, silent_at=silent_at)], tls_mode, 'short')
+            if outcome.startswith('failed: ') and outcome.endswith('Operation timed out') and wait <= seconds < wait + 1.4:
+                print(f'ok: {claim}, TLS mode {tls_mode}: {outcome} ({seconds:.1f} s)')
+            else:
+                failures.append(f'{claim}, TLS mode {tls_mode}: {outcome} after {seconds} s')
+        first, second = FakeSMTPServer(0, silent_at=silent_at), FakeSMTPServer(0)
+        outcome, _ = deliver([first, second], 0, 'short')
+        same = silent_at != '.' or message_ids(first) == message_ids(second)
+        if outcome == 'delivered' and second.delivered and len(message_ids(second)) == 1 and same:
+            print(f'ok: {claim}, then a port that works: delivered there')
+        else:
+            failures.append(f'{claim}, then a port that works: {outcome}, {message_ids(first)}, {message_ids(second)}')
+
 for failure in failures:
     print('FAIL:', failure)
 if failures:
     sys.exit(1)
-print('PASS: SMTPClient answers a server that greets at once, and one that waits')
+print('PASS: SMTPClient answers a server that greets at once and one that waits, and gives up one that goes silent')

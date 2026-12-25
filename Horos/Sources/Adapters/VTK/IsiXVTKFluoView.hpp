@@ -58,6 +58,14 @@
 #define FV_DIMNAME_LENGTH		16
 #define FV_UNITS_LENGTH			64
 
+// The header in the file is packed. In memory the compiler aligns the doubles
+// of a dimension, whose sizeof is 104 on 64 bits, and the structures keep that
+// layout for the plugins built with them: a reader advances by these sizes.
+#define FV_FILE_FIELDS_SIZE		(2 + 1 + 1 + FV_IMAGE_NAME_LENGTH + 6 * 4)			// before the dimensions: 284
+#define FV_FILE_DIM_INFO_SIZE	(FV_DIMNAME_LENGTH + 4 + 8 + 8 + FV_UNITS_LENGTH)	// one dimension: 100
+/// The bytes of the field that FV_Read_MM_HEAD reads: 1284.
+#define FV_FILE_READ_SIZE		(FV_FILE_FIELDS_SIZE + FV_SPATIAL_DIMENSION * FV_FILE_DIM_INFO_SIZE)
+
 typedef unsigned int	FV_MM_HANDLE;						// Size (bytes): 	   4
 
 typedef struct
@@ -103,7 +111,8 @@ typedef struct // this is from the FV docs, but I think the docs are not quite r
 void IsiXVTKRegisterFluoViewTags(void);
 
 /// The MM header at `data` (a TIFFTAG_FV_MMHEADER field), as far as it is
-/// understood: its first fields and the dimensions.
+/// understood: its first fields and the dimensions. `data` must hold
+/// FV_FILE_READ_SIZE bytes.
 // With C names, as the Horos and OsiriX plugin SDK declared them: plugins built
 // for it look them up in the application.
 extern "C" {

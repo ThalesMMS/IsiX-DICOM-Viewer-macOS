@@ -71,7 +71,8 @@ import Foundation
              "reason": mode.reason,
              "draws": ToolModeCapability.drawsROIs(toolMode: mode.value),
              "acts": ToolModeCapability.actsOnROIs(toolMode: mode.value),
-             "selects": ToolModeCapability.mayLeaveAROISelected(toolMode: mode.value)]
+             "selects": ToolModeCapability.mayLeaveAROISelected(toolMode: mode.value),
+             "needs2D": ToolModeCapability.needs2DViewer(toolMode: mode.value)]
         }
         let data = try! JSONSerialization.data(withJSONObject: rows)
         print(String(data: data, encoding: .utf8)!)
@@ -110,6 +111,24 @@ for row in table:
     if row['selects'] != (row['draws'] or row['acts']):
         failures.append('%s: selecting must follow from drawing or acting' % row['name'])
 
+# The planes of the 3D MPR and of the curved MPR answer to each tool that works
+# on the image, or their window leaves it to the 2D viewers.
+for name in ('MPRDCMView', 'CPRMPRDCMView'):
+    body = (root / f'Horos/Sources/{name}.swift').read_text()
+    body = body[body.index('func is2DTool('):]
+    planes = set(re.findall(r'\.(t\w+)', body[:body.index('return false\n    }')]))
+    for row in table:
+        if row['role'] in ('drawsROIs', 'actsOnROIs', 'segmentation') and row['needs2D'] == (row['name'] in planes):
+            failures.append(f"{row['name']}: {name} and needs2DViewer must decide it once: needs2D={row['needs2D']}")
+for name in ('MPRController', 'CPRController'):
+    body = (root / f'Horos/Sources/{name}.swift').read_text()
+    body = body[body.index('func defaultToolModified('):]
+    if 'needs2DViewer' not in body[:body.index('setToolIndex(tool)')]:
+        failures.append(f'{name} takes a tool its planes do not have')
+hot_keys = (root / 'Horos/Sources/DCMView+HotKeys.swift').read_text()
+if 'is2DViewer() || !ToolModeCapability.needs2DViewer(toolMode: Int(tool)) else { return false }' not in hot_keys:
+    failures.append('a hot key chooses a 2D tool from a window that does not have it')
+
 # The two that act without drawing are the ones every caller has to name.
 acting = sorted(row['name'] for row in table if row['acts'])
 if acting != ['tROISelector', 'tRepulsor']:
@@ -142,6 +161,10 @@ if 'if self.roiTool(self.horos_currentTool) || self.horos_currentTool == .tRepul
     failures.append('the mouseDown gate no longer names tROISelector; ROIs would stop being selectable')
 if 'if !leftDrawsROIs && left != 25 { // roiSelector' not in rules:
     failures.append('the tool choice no longer names tROISelector; ROIs would stop being selectable')
+repulsor = mouse.split('if tool == .tRepulsor {', 1)[1].split('if tool == .tROISelector {', 1)[0]
+push = repulsor.split('} else {', 1)[1]
+if not 0 <= push.find('guard !roiArray.isEmpty') < push.find('return') < push.find('ViewerUndoQueue.gestureBegan(on: self)') < push.find('Timer.scheduledTimer'):
+    failures.append('the repulsor can start a timer or make an undo entry before dismissing an empty image')
 
 # The sheet that removes a CT table is the reason this matters: it offers the
 # inside/outside choice only when a ROI is selected.

@@ -246,8 +246,8 @@ nonisolated final class ViewerRegistry: Sendable {
     // MARK: - Closing every viewer
 
     /// Closes every displayed viewer, saving the layout first when the
-    /// preference asks for it; `cancelDelayedTiling` drops a tiling scheduled
-    /// after a delay, before and after.
+    /// preference asks for it (ViewerWorkspaceArchiver); `cancelDelayedTiling`
+    /// drops a tiling scheduled after a delay, before and after.
     @MainActor func closeAllWindows(in processGraph: ProcessGraph, cancelDelayedTiling: () -> Void) {
         let started = state.withLock { state in
             if state.isClosingAll { return false }
@@ -261,9 +261,7 @@ nonisolated final class ViewerRegistry: Sendable {
         let viewers = displayedViewers
         let preferences = processGraph.preferences
         if !viewers.isEmpty {
-            if preferences[ViewerPreferences.automaticWorkspaceSave] {
-                ViewerController.saveWindowsState()
-            }
+            ViewerWorkspaceArchiver(processGraph: processGraph).save(for: .automatic)
 
             // The sender was the class, as the former class method sent itself.
             let sender = ViewerController.self

@@ -106,20 +106,32 @@ static NSError *IsiXDCMTKReadReport(NSString *path, DcmFileFormat &file, std::un
 + (NSArray<NSString *> *)referencedImageInstancesOfReportAtPath:(NSString *)path
 {
     NSMutableArray<NSString *> *references = [NSMutableArray array];
+    [self enumerateImageReferencesOfReportAtPath:path usingBlock:^(NSString *uid, NSArray<NSNumber *> *frames) {
+        [references addObject:uid];
+    }];
+    return references;
+}
+
++ (void)enumerateImageReferencesOfReportAtPath:(NSString *)path
+                                   usingBlock:(void (NS_NOESCAPE ^)(NSString *, NSArray<NSNumber *> *))visit
+{
     IsiXDCMTKGuard(NULL, "HorosSRDocument::read", [&]() -> NSError * {
         DcmFileFormat file;
         std::unique_ptr<HorosSRDocument> document;
         if (NSError *failure = IsiXDCMTKReadReport(path, file, document)) return failure;
+        HorosSRTree tree = document->getTree();
         do {
-            if (!document->getTree().currentImageSOPInstanceUID().empty()) {
-                OFString instance = document->getTree().currentImageSOPInstanceUID();
-                if (NSString *uid = [NSString stringWithUTF8String:instance.c_str()])
-                    [references addObject:uid];
-            }
-        } while (document->getTree().iterate());
+            OFString instance = tree.currentImageSOPInstanceUID();
+            if (instance.empty()) continue;
+            NSString *uid = [NSString stringWithUTF8String:instance.c_str()];
+            OFVector<Sint32> numbers;
+            if (!uid || tree.getCurrentContentItem().getImageReference().getFrameList().getItems(numbers).bad()) continue;
+            NSMutableArray<NSNumber *> *frames = [NSMutableArray arrayWithCapacity:numbers.size()];
+            for (Sint32 number : numbers) [frames addObject:@(number)];
+            visit(uid, frames);
+        } while (tree.iterate());
         return nil;
     });
-    return references;
 }
 
 @end
@@ -158,6 +170,7 @@ void IsiXDCMTKReportCall(const char *operation, Body &&body)
 {
     std::unique_ptr<HorosSRDocument> _document;
     std::unique_ptr<DcmFileFormat> _prepared;
+    NSString *_versionDate, *_versionTime, *_versionTimezoneOffset;
 }
 
 - (instancetype)init
@@ -226,10 +239,14 @@ void IsiXDCMTKReportCall(const char *operation, Body &&body)
 
 - (void)addTextWithCode:(NSString *)code scheme:(NSString *)scheme meaning:(NSString *)meaning value:(NSString *)value
 {
+    if (!value.length) return;
     IsiXDCMTKReportCall("HorosSRTree::addContentItem", [&]() {
-        _document->getTree().addContentItem(DSRTypes::RT_contains, DSRTypes::VT_Text, DSRTypes::AM_belowCurrent);
-        _document->getTree().getCurrentContentItem().setConceptName(IsiXDCMTKCodedEntry(code, scheme, meaning));
-        if (value) _document->getTree().getCurrentContentItem().setStringValue(value.UTF8String ?: "");
+        HorosSRTree tree = _document->getTree();
+        if (!tree.addContentItem(DSRTypes::RT_contains, DSRTypes::VT_Text, DSRTypes::AM_belowCurrent)) return;
+        tree.getCurrentContentItem().setConceptName(IsiXDCMTKCodedEntry(code, scheme, meaning));
+        tree.getCurrentContentItem().setStringValue(value.UTF8String ?: "");
+        // A following IMAGE belongs to the same container as the TEXT.
+        tree.goUp();
     });
 }
 
@@ -237,7 +254,7 @@ void IsiXDCMTKReportCall(const char *operation, Body &&body)
                          SOPClass:(NSString *)sopClass instance:(NSString *)instance frames:(NSString *)frames
 {
     IsiXDCMTKReportCall("HorosSRTree::addContentItem", [&]() {
-        _document->getTree().addContentItem(DSRTypes::RT_contains, DSRTypes::VT_Image, DSRTypes::AM_belowCurrent);
+        if (!_document->getTree().addContentItem(DSRTypes::RT_contains, DSRTypes::VT_Image, DSRTypes::AM_belowCurrent)) return;
         _document->getTree().getCurrentContentItem().setConceptName(IsiXDCMTKCodedEntry(code, scheme, meaning));
         HorosSRImageReference reference(OFString(sopClass.UTF8String ?: ""), OFString(instance.UTF8String ?: ""));
         reference.getFrameList().putString(frames.UTF8String);
@@ -358,30 +375,47 @@ void IsiXDCMTKReportCall(const char *operation, Body &&body)
     return value;
 }
 
-- (void)setValue:(const char *)value ofField:(IsiXDCMTKReportField)field
+- (BOOL)setValue:(const char *)value ofField:(IsiXDCMTKReportField)field
 {
+    return [self setValue:value ofField:field check:OFTrue];
+}
+
+- (BOOL)setUncheckedValue:(const char *)value ofField:(IsiXDCMTKReportField)field
+{
+    return [self setValue:value ofField:field check:OFFalse];
+}
+
+- (BOOL)setValue:(const char *)value ofField:(IsiXDCMTKReportField)field check:(OFBool)check
+{
+    BOOL set = NO;
     IsiXDCMTKReportCall("HorosSRDocument::set", [&]() {
         HorosSRDocument &document = *_document;
         const OFString text(value ?: "");
+        const char *name = "read-only field";
+        OFCondition status = EC_IllegalCall;
         switch (field) {
-            case IsiXDCMTKReportFieldAccessionNumber: document.setAccessionNumber(text); break;
-            case IsiXDCMTKReportFieldContentDate: document.setContentDate(text); break;
-            case IsiXDCMTKReportFieldContentTime: document.setContentTime(text); break;
-            case IsiXDCMTKReportFieldInstanceNumber: document.setInstanceNumber(text); break;
-            case IsiXDCMTKReportFieldManufacturer: document.setManufacturer(text); break;
-            case IsiXDCMTKReportFieldPatientID: document.setPatientID(text); break;
-            case IsiXDCMTKReportFieldPatientBirthDate: document.setPatientsBirthDate(text); break;
-            case IsiXDCMTKReportFieldPatientName: document.setPatientsName(text); break;
-            case IsiXDCMTKReportFieldPatientSex: document.setPatientsSex(text); break;
-            case IsiXDCMTKReportFieldReferringPhysicianName: document.setReferringPhysiciansName(text); break;
-            case IsiXDCMTKReportFieldSeriesDescription: document.setSeriesDescription(text); break;
-            case IsiXDCMTKReportFieldSeriesNumber: document.setSeriesNumber(text); break;
-            case IsiXDCMTKReportFieldSpecificCharacterSet: document.setSpecificCharacterSet(text); break;
-            case IsiXDCMTKReportFieldStudyDescription: document.setStudyDescription(text); break;
-            case IsiXDCMTKReportFieldStudyID: document.setStudyID(text); break;
+            case IsiXDCMTKReportFieldAccessionNumber: name = "AccessionNumber"; status = document.setAccessionNumber(text, check); break;
+            case IsiXDCMTKReportFieldContentDate: name = "ContentDate"; status = document.setContentDate(text); break;
+            case IsiXDCMTKReportFieldContentTime: name = "ContentTime"; status = document.setContentTime(text); break;
+            case IsiXDCMTKReportFieldInstanceNumber: name = "InstanceNumber"; status = document.setInstanceNumber(text); break;
+            case IsiXDCMTKReportFieldManufacturer: name = "Manufacturer"; status = document.setManufacturer(text); break;
+            case IsiXDCMTKReportFieldPatientID: name = "PatientID"; status = document.setPatientID(text, check); break;
+            case IsiXDCMTKReportFieldPatientBirthDate: name = "PatientBirthDate"; status = document.setPatientsBirthDate(text); break;
+            case IsiXDCMTKReportFieldPatientName: name = "PatientName"; status = document.setPatientsName(text, check); break;
+            case IsiXDCMTKReportFieldPatientSex: name = "PatientSex"; status = document.setPatientsSex(text); break;
+            case IsiXDCMTKReportFieldReferringPhysicianName: name = "ReferringPhysicianName"; status = document.setReferringPhysiciansName(text, check); break;
+            case IsiXDCMTKReportFieldSeriesDescription: name = "SeriesDescription"; status = document.setSeriesDescription(text); break;
+            case IsiXDCMTKReportFieldSeriesNumber: name = "SeriesNumber"; status = document.setSeriesNumber(text); break;
+            case IsiXDCMTKReportFieldSpecificCharacterSet: name = "SpecificCharacterSet"; status = document.setSpecificCharacterSet(text, check); break;
+            case IsiXDCMTKReportFieldStudyDescription: name = "StudyDescription"; status = document.setStudyDescription(text, check); break;
+            case IsiXDCMTKReportFieldStudyID: name = "StudyID"; status = document.setStudyID(text, check); break;
             default: break;
         }
+        set = status.good();
+        // The value is the patient's: the log has the field and the reason.
+        if (!set) NSLog(@"***** DICOM SR: DCMTK refused the value of %s: %s", name, status.text());
     });
+    return set;
 }
 
 - (BOOL)createNewSeriesInStudy:(NSString *)studyInstanceUID error:(NSError **)error
@@ -390,6 +424,20 @@ void IsiXDCMTKReportCall(const char *operation, Body &&body)
         OFCondition result = _document->createNewSeriesInStudy(studyInstanceUID.UTF8String ?: "");
         return IsiXDCMTKErrorFromCondition(result);
     });
+}
+
+- (BOOL)reviseInstance:(NSError **)error
+{
+    return IsiXDCMTKGuard(error, "HorosSRDocument::reviseInstance", [&]() -> NSError * {
+        return IsiXDCMTKErrorFromCondition(_document->reviseInstance());
+    });
+}
+
+- (void)setVersionDate:(NSString *)date time:(NSString *)time timezoneOffset:(NSString *)timezoneOffset
+{
+    _versionDate = [date copy];
+    _versionTime = [time copy];
+    _versionTimezoneOffset = [timezoneOffset copy];
 }
 
 - (BOOL)prepareFileWithEncapsulatedDocument:(NSData *)encapsulatedDocument seriesInstanceUID:(NSString *)seriesInstanceUID
@@ -411,6 +459,14 @@ void IsiXDCMTKReportCall(const char *operation, Body &&body)
         if (status.bad()) return IsiXDCMTKErrorFromCondition(status);
         status = _document->write(*dataset);
         if (status.bad()) return IsiXDCMTKErrorFromCondition(status);
+        if (_versionDate) {
+            status = dataset->putAndInsertString(DCM_InstanceCreationDate, _versionDate.UTF8String, OFTrue);
+            if (status.good())
+                status = dataset->putAndInsertString(DCM_InstanceCreationTime, _versionTime.UTF8String, OFTrue);
+            if (status.good())
+                status = dataset->putAndInsertString(DCM_TimezoneOffsetFromUTC, _versionTimezoneOffset.UTF8String, OFTrue);
+            if (status.bad()) return IsiXDCMTKErrorFromCondition(status);
+        }
         if (seriesInstanceUID)
             status = dataset->putAndInsertString(DCM_SeriesInstanceUID, seriesInstanceUID.UTF8String, OFTrue);
         if (status.bad()) return IsiXDCMTKErrorFromCondition(status);

@@ -70,18 +70,51 @@ public enum ImageWindow {
     /// The window that shows every value of an image: from its smallest to
     /// its largest, twenty wide when the image is flat; 0...255 for colour.
     public static func full(_ pixels: UnsafePointer<Float>, count: Int, isRGB: Bool) -> (level: Float, width: Float) {
-        var low: Float, high: Float
-        if isRGB {
-            low = 0
-            high = 255
-        } else {
-            low = 0
-            high = 0
-            vDSP_minv(pixels, 1, &low, vDSP_Length(count))
-            vDSP_maxv(pixels, 1, &high, vDSP_Length(count))
-            if low == high { high = low + 20 }
-        }
+        full(isRGB ? (0, 255) : extremes(pixels, count: count))
+    }
+
+    private static let flatWidth: Float = 20
+
+    private static func full(_ extremes: (low: Float, high: Float)) -> (level: Float, width: Float) {
+        let low = extremes.low, high = low == extremes.high ? low + flatWidth : extremes.high
         return (low + (high - low) / 2, high - low)
+    }
+
+    /// The smallest and the largest value of an image of `count` pixels, of those
+    /// that are finite when some are not; zero and zero when none is.
+    public static func extremes(_ pixels: UnsafePointer<Float>, count: Int) -> (low: Float, high: Float) {
+        var low: Float = 0, high: Float = 0
+        vDSP_minv(pixels, 1, &low, vDSP_Length(count))
+        vDSP_maxv(pixels, 1, &high, vDSP_Length(count))
+        // One NaN, as outside the mask of a statistical map, makes both of them NaN.
+        if low.isFinite && high.isFinite { return (low, high) }
+        (low, high) = (.infinity, -.infinity)
+        for i in 0..<max(count, 0) where pixels[i].isFinite {
+            low = min(low, pixels[i])
+            high = max(high, pixels[i])
+        }
+        return low <= high ? (low, high) : (0, 0)
+    }
+
+    /// The window of a series shown with the one `full` makes up for a flat
+    /// image, which says nothing of the others: the full window of the first
+    /// image with more than one value. `extremes` are those of its images; nil
+    /// when the window is another, or no image has a range.
+    public static func inPlaceOfFlat(level: Float, width: Float,
+                                     extremes: some Sequence<(low: Float, high: Float)>) -> (level: Float, width: Float)? {
+        // Reading the images is for this window only. Its width is not exact far from zero.
+        guard abs(width - flatWidth) <= 1 else { return nil }
+        var isOfFlat = false, range: (level: Float, width: Float)?
+        for image in extremes where image.low.isFinite && image.high.isFinite {
+            let window = full(image)
+            if image.low == image.high {
+                isOfFlat = isOfFlat || window == (level, width)
+            } else if range == nil {
+                range = window
+            }
+            if isOfFlat, range != nil { return range }
+        }
+        return nil
     }
 
     /// A float converted to a C `int` the way arm64 converts it: truncated,

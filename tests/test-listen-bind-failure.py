@@ -12,10 +12,16 @@ The line in the log has to name the service, the port and the translated errno
 for each of the three. The person who asked for the service is told once, without
 a modal panel that holds startup, and without the same alert on every
 restart of the listeners. The historical web-portal sentence stays; it gains the port.
+
+The port was put after the first "port" of the translated sentence, which cut the
+word "porta" in Italian and Portuguese. The sentence has a place for it now: the
+compiled helper says it in each of the app's languages, from the app's catalogs.
 """
 from pathlib import Path
 import errno
+import plistlib
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -218,6 +224,11 @@ else:
     driver = r'''
 import Foundation
 
+if CommandLine.arguments.contains("-sentence") {
+    print(ListenBindFailure.webPortalUserMessage(port: 3333))
+    exit(0)
+}
+
 ListenBindFailure.resetUserNoticesForTests()
 
 let used = Int32(48) // EADDRINUSE on Darwin
@@ -277,6 +288,30 @@ print("PASS: service, port and errno; web sentence kept; notice once")
                     failures.append('the listen-bind helper printed nothing useful: %r'
                                     % run.stdout)
 
+                # Beside the binary, the catalogs are those of its main bundle.
+                sentence = 'Cannot start Web Server. TCP/IP port %d is probably already used by another process.'
+                catalogs = sorted((root / 'Horos/Resources').glob('*.lproj/Localizable.strings'))
+                if len(catalogs) != 12:
+                    failures.append('the app has %d catalogs, not 12' % len(catalogs))
+                for catalog in catalogs:
+                    (Path(directory) / catalog.parent.name).mkdir()
+                    shutil.copy(catalog, Path(directory) / catalog.parent.name)
+                for catalog in catalogs:
+                    language = catalog.parent.stem
+                    entry = plistlib.loads(subprocess.run(
+                        ['plutil', '-convert', 'xml1', '-o', '-', str(catalog)],
+                        check=True, capture_output=True).stdout).get(sentence, '')
+                    if entry.count('%') != 1 or entry.count('%d') != 1 or (language != 'en' and entry == sentence):
+                        failures.append('%s: the web portal sentence has no translation with one %%d: %r'
+                                        % (language, entry))
+                        continue
+                    said = subprocess.run([str(binary), '-sentence', 'YES', '-AppleLanguages', '(%s)' % language],
+                                          capture_output=True, text=True).stdout.strip()
+                    if said != entry.replace('%d', '3333'):
+                        failures.append('%s: the web portal says %r' % (language, said))
+                    if language in ('it-IT', 'pt-BR') and 'porta TCP/IP 3333 ' not in said:
+                        failures.append('%s: the port is not after its name: %r' % (language, said))
+
     for sock in held:
         sock.close()
 
@@ -291,5 +326,5 @@ for failure in failures:
 if failures:
     sys.exit(1)
 print('ok: bind failures name the service, the port and errno 48; the web sentence '
-      'keeps its words and gains the port; the user is told once; holding 3333/8080/'
+      'keeps its words and gains the port, in the twelve languages; the user is told once; holding 3333/8080/'
       '11112 produces EADDRINUSE')

@@ -13,7 +13,7 @@
 # PNG, TIFF and JPEG used to come from whatever the Homebrew of the building Mac
 # had installed, found by CMake under /opt/homebrew, so the same commit consumed
 # different versions on different Macs and nothing noticed an upgrade. Here each
-# library is an official bottle fetched by its SHA-256. The installed Homebrew is
+# library comes from a pinned bottle or source archive. The installed Homebrew is
 # never consulted. A bottle with another digest, a library that links something
 # the lock does not declare, or one built for a newer macOS than the deployment
 # target stops the build with the reason.
@@ -337,43 +337,67 @@ bottle_slice() {
     esac
 }
 [ -n "$(entries bottle)" ] || fail "$lock declares no bottle"
-bottles="$(entries bottle | while read -r kind name version tag digest use _; do
+bottles="$( { entries bottle; entries png-source; } | while read -r kind name version tag digest use _; do
     if [ "$(bottle_slice "$tag")" = "$slice" ]; then
         printf '%s %s %s %s %s %s\n' "$kind" "$name" "$version" "$tag" "$digest" "$use"
     fi
 done)"
 [ -n "$bottles" ] || fail "$lock declares no bottle for $slice"
 
-printf '%s\n' "$bottles" | while read -r _ name version tag digest use _; do
+printf '%s\n' "$bottles" | while read -r kind name version tag digest use _; do
     printf '%s' "$digest" | grep -Eq '^[0-9a-f]{64}$' || fail "$name: '$digest' is not a SHA-256"
     case "$use" in link|configure|runtime) ;; *) fail "$name: unknown use '$use'" ;; esac
 
-    bottle="$downloads/$name--$version.$tag.bottle.tar.gz"
-    if [ ! -f "$bottle" ] || [ "$(sha256 "$bottle")" != "$digest" ]; then
-        rm -f "$bottle"
-        # The public bottles need no account; this is the token Homebrew itself
-        # sends. EXTERNAL_INPUTS_MIRROR can point at a copy with the same layout
-        # (file:// works); the digest is checked the same way.
-        repository="$(printf '%s' "$name" | sed 's|@|/|g')"
-        url="${EXTERNAL_INPUTS_MIRROR:-https://ghcr.io/v2/homebrew/core}/$repository/blobs/sha256:$digest"
-        echo "external inputs: fetching $name $version ($tag) from $url"
-        /usr/bin/curl -fsSL --retry 3 --retry-all-errors --connect-timeout 30 --max-time 300 \
-            -H 'Authorization: Bearer QQ==' "$url" -o "$bottle.part" || {
-            rm -f "$bottle.part"
-            fail "could not download $name $version. Place the bottle at $bottle (SHA-256 $digest) to build offline."
-        }
-        found="$(sha256 "$bottle.part")"
-        if [ "$found" != "$digest" ]; then
-            rm -f "$bottle.part"
-            fail "$name $version: downloaded SHA-256 $found, declared $digest"
-        fi
-        mv "$bottle.part" "$bottle"
-    fi
-
     extract="$work/.extract/$name"
     mkdir -p "$extract"
-    tar -xzf "$bottle" -C "$extract"
     keg="$extract/$name/$version"
+    if [ "$kind" = png-source ]; then
+        [ "$name:$tag:$use" = libpng:x86_64:link ] || fail 'unexpected source input'
+        printf '%s' "$version" | grep -Eq '^1\.6\.[0-9]+$' || fail 'invalid libpng version'
+        archive="$downloads/libpng-$version.tar.xz"
+        if [ ! -f "$archive" ] || [ "$(sha256 "$archive")" != "$digest" ]; then
+            [ "$EXTERNAL_INPUTS_OFFLINE" != 1 ] || fail "missing verified $archive"
+            /usr/bin/curl -fsSL --retry 3 --connect-timeout 30 --max-time 300 \
+                "https://downloads.sourceforge.net/project/libpng/libpng16/$version/libpng-$version.tar.xz" \
+                -o "$archive.part" || fail "could not download libpng $version"
+            [ "$(sha256 "$archive.part")" = "$digest" ] || fail 'libpng source digest mismatch'
+            mv "$archive.part" "$archive"
+        fi
+        tar -xf "$archive" -C "$extract"
+        src="$extract/libpng-$version"
+        cmake -S "$src" -B "$extract/build" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+            -DCMAKE_INSTALL_PREFIX="$keg" -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_IGNORE_PREFIX_PATH="/opt/homebrew;/usr/local;/opt/local;/opt/X11" \
+            -DZLIB_ROOT="$(xcrun --sdk macosx --show-sdk-path)/usr" \
+            -DPNG_SHARED=ON -DPNG_STATIC=OFF -DPNG_TESTS=OFF -DPNG_TOOLS=OFF
+        cmake --build "$extract/build" --parallel 2 --target install
+        cp "$src/LICENSE" "$keg/LICENSE"
+    else
+        bottle="$downloads/$name--$version.$tag.bottle.tar.gz"
+        if [ ! -f "$bottle" ] || [ "$(sha256 "$bottle")" != "$digest" ]; then
+            rm -f "$bottle"
+            # The public bottles need no account; this is the token Homebrew itself
+            # sends. EXTERNAL_INPUTS_MIRROR can point at a copy with the same layout
+            # (file:// works); the digest is checked the same way.
+            repository="$(printf '%s' "$name" | sed 's|@|/|g')"
+            url="${EXTERNAL_INPUTS_MIRROR:-https://ghcr.io/v2/homebrew/core}/$repository/blobs/sha256:$digest"
+            echo "external inputs: fetching $name $version ($tag) from $url"
+            /usr/bin/curl -fsSL --retry 3 --retry-all-errors --connect-timeout 30 --max-time 300 \
+                -H 'Authorization: Bearer QQ==' "$url" -o "$bottle.part" || {
+                rm -f "$bottle.part"
+                fail "could not download $name $version. Place the bottle at $bottle (SHA-256 $digest) to build offline."
+            }
+            found="$(sha256 "$bottle.part")"
+            if [ "$found" != "$digest" ]; then
+                rm -f "$bottle.part"
+                fail "$name $version: downloaded SHA-256 $found, declared $digest"
+            fi
+            mv "$bottle.part" "$bottle"
+        fi
+
+        tar -xzf "$bottle" -C "$extract"
+    fi
     [ -d "$keg/lib" ] || fail "$name: the bottle has no $name/$version/lib"
     [ -n "$(find "$keg/lib" -maxdepth 1 -type f -name '*.dylib' -print)" ] ||
         fail "$name: the bottle has no library products"

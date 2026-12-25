@@ -25,10 +25,31 @@ ROOT = Path(__file__).resolve().parents[1]
 # stale one left by an older build is not probed instead of the current one.
 INTERMEDIATES = ("build/Intermediates.noindex/Horos.build/{configuration}/Horos.build/Objects-normal/arm64",
                  "build/Build/Intermediates.noindex/Horos.build/{configuration}/Horos.build/Objects-normal/arm64")
-LOGS = {"Debug": "build/logs/build-and-run.log", "Release": "build/logs/build-release.log"}
+# script/build_release.sh names the log of a package after its architecture, and
+# that of a local App Store build apart. The objects above are arm64 ones.
+LOGS = {"Debug": "build/logs/build-and-run.log", "Release": "build/logs/build-release-arm64.log"}
+STORE_LOG = "build/logs/build-appstore.log"
+ARCHITECTURE = "arm64"
+STORE_DEFINE = "MACAPPSTORE"
+
+
+def refuse_store_build(configuration: str, root: Path = ROOT) -> None:
+    """Raises LookupError when the Release objects are those of a local App Store build.
+
+    Both channels write their objects in the same intermediates, so the last
+    one built says whose they are: a command of the GitHub build beside objects
+    of the other channel would mix the two variants of the code.
+    """
+    store, own = root / STORE_LOG, root / LOGS["Release"]
+    if configuration == "Release" and store.is_file() and (
+            not own.is_file() or store.stat().st_mtime > own.stat().st_mtime):
+        raise LookupError(f"the Release objects are those of the App Store build ({STORE_LOG} is newer than "
+                          f"{LOGS['Release']}); rebuild Release with script/build_release.sh")
 
 
 def app_object(name: str, configuration: str = "Debug", root: Path = ROOT) -> Path | None:
+    """The newest object the build left for `name`, or None; LookupError as `refuse_store_build`."""
+    refuse_store_build(configuration, root)
     found = [root / layout.format(configuration=configuration) / f"{name}.o" for layout in INTERMEDIATES]
     found = [path for path in found if path.is_file()]
     return max(found, key=lambda path: path.stat().st_mtime) if found else None
@@ -36,7 +57,10 @@ def app_object(name: str, configuration: str = "Debug", root: Path = ROOT) -> Pa
 
 def first_app_object(name: str, root: Path = ROOT) -> Path | None:
     for configuration in ("Debug", "Release"):
-        found = app_object(name, configuration, root)
+        try:
+            found = app_object(name, configuration, root)
+        except LookupError:
+            continue
         if found:
             return found
     return None
@@ -139,6 +163,35 @@ def missing_inputs(command: str | list[str], _depth: int = 0) -> list[str]:
     return missing
 
 
+def _settings(argv: list[str], _depth: int = 0) -> list[str]:
+    """The arguments of a command, with those its response files hold in their place."""
+    settings = []
+    for item in argv:
+        response = Path(item[1:]) if item.startswith("@") else None
+        if response and response.is_file() and _depth < 4:
+            settings += _settings(shlex.split(response.read_text(errors="replace")), _depth + 1)
+        else:
+            settings.append(item)
+    return settings
+
+
+def other_variant(command: str, store: bool = False) -> str | None:
+    """Which build other than the probed one a logged command is of; None when it is of none.
+
+    A command that names no architecture is taken for the probed one, and so is
+    one of the App Store build when `store`.
+    """
+    settings = _settings(shlex.split(command))
+    for item, following in zip(settings, settings[1:] + [""]):
+        named = following if item in ("-arch", "-target") else item.removeprefix("--target=") if item.startswith("--target=") else None
+        if named and named.split("-", 1)[0] != ARCHITECTURE:
+            return f"the {named.split('-', 1)[0]} build"
+        defined = following if item == "-D" else item[2:] if item.startswith("-D") else ""
+        if not store and defined.split("=", 1)[0] == STORE_DEFINE:
+            return "the App Store build"
+    return None
+
+
 def compile_command(source_relative: str, configuration: str = "Debug", root: Path = ROOT,
                     log: Path | None = None) -> list[str]:
     """The clang invocation xcodebuild logged for one source file, as argv.
@@ -148,16 +201,30 @@ def compile_command(source_relative: str, configuration: str = "Debug", root: Pa
     so the newest command found may belong to a build that has been cleaned
     since. Each source is tried in turn until one yields a usable command.
 
+    The configuration is not enough to tell a build: the x86_64 package and a
+    local App Store build are Release ones too, and are often the last made.
+    Their commands are passed over, here and in the cache, as the objects a
+    probe links are arm64 ones of the GitHub build; with an App Store build
+    newer than that one, Release is refused (`refuse_store_build`). A `log`
+    given by the caller may be of the App Store build.
+
     Index-store, dependency and diagnostics outputs are dropped so recompiling
     never touches the application's build directory; `-c` and `-o` are left for
     the caller to replace.
     """
     source = str(root / source_relative)
     stale: dict[str, list[str]] = {}
+    others: set[str] = set()
+    if log is None:
+        refuse_store_build(configuration, root)
 
     def usable(commands: list[str]) -> list[str]:
         kept = []
         for command in commands:
+            other = other_variant(command, store=log is not None)
+            if other:
+                others.add(other)
+                continue
             missing = missing_inputs(command)
             if missing:
                 stale[command] = missing
@@ -190,6 +257,10 @@ def compile_command(source_relative: str, configuration: str = "Debug", root: Pa
             example = next(iter(stale.values()))[0]
             raise LookupError(f"every compile command for {source_relative} in {where} names files that no longer "
                               f"exist (for example {example}); rebuild {configuration} to log a current one")
+        if others:
+            again = "script/build_release.sh" if configuration == "Release" else "script/build_and_run.sh"
+            raise LookupError(f"every compile command for {source_relative} in {where} is of "
+                              f"{' or '.join(sorted(others))}; rebuild {configuration} for {ARCHITECTURE} with {again}")
         raise LookupError(f"no compile command for {source_relative} in {where}; build {configuration} first")
     command = candidates[-1]
     argv = shlex.split(command)

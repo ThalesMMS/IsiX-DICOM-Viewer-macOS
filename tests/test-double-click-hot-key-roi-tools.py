@@ -10,10 +10,16 @@ click recorded, and the hot key runs. A ROI drawn further (an angle with its
 second point, a polygon with its points) keeps its double-click, which ends it;
 a double-click on a finished ROI still opens its information; with no action
 for the double-click nothing changes.
+
+A ROI that the first click of a double-click completes (the last point of an
+angle, of a Cobb's Angle or of an axis) takes the second click too: the window
+with its information does not open.
 """
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 
 root = Path(__file__).resolve().parents[1]
 # The mouse buttons are Swift, in DCMView+Mouse.swift.
@@ -64,6 +70,45 @@ undo_queue = root / 'Horos/Sources/ViewerController+UndoQueue.swift'
 if 'removeLastItemFromUndoQueue' not in (root / 'Horos/Sources/ViewerController.h').read_bytes().decode('latin1') and not (
         undo_queue.is_file() and '@objc(removeLastItemFromUndoQueue)\n    func removeLastItemFromUndoQueue()' in undo_queue.read_text()):
     failures.append('the viewer no longer removes its last undo step')
+
+# How a ROI tool counts the clicks: the method itself, with the end of a drawing told as the view tells it.
+editing = (root / 'Horos/Sources/ViewROIEditing.swift').read_text()
+counting = editing[editing.index('    static var drawingEnded'):]
+counting = counting[:counting.index('\n    }\n') + 7]
+if 'clickCount: ViewROIEditing.clickCount(clickCount))' not in view:
+    failures.append('a ROI tool counts the clicks without the drawing they ended')
+if 'drawingEnded = ProcessInfo.processInfo.systemUptime' not in (root / 'Horos/Sources/ViewROIEditing+VolumePath.swift').read_text():
+    failures.append('the end of a drawing is not told')
+# The planes and the curved MPR's views open ROI Info or enlarge at a double-click before the 2D view counts it.
+for name in ('MPRDCMView', 'CPRMPRDCMView', 'CPRStretchedView', 'CPRTransverseView'):
+    if not re.search(r'ViewROIEditing\.clickCount\((?:theEvent|event)\.clickCount\)', (root / f'Horos/Sources/{name}.swift').read_text()):
+        failures.append(f'{name} counts the clicks without the drawing they ended')
+with tempfile.TemporaryDirectory(prefix='horos-roi-clicks-') as folder:
+    source = Path(folder) / 'main.swift'
+    source.write_text('import AppKit\n@MainActor enum Editing {\n' + counting + """}
+// A finished ROI: the second click opens its window.
+precondition(Editing.clickCount(1) == 1 && Editing.clickCount(2) == 2)
+// The first click placed the last point; the second and third do nothing more.
+precondition(Editing.clickCount(1) == 1)
+let wait = NSEvent.doubleClickInterval
+Editing.drawingEnded = 100
+precondition(Editing.clickCount(2, at: 100 + wait * 0.9) == 1 && Editing.clickCount(3, at: 100 + wait * 1.8) == 1)
+// The view was busy when the drawing ended: the second click was made before.
+precondition(Editing.clickCount(2, at: 99.9) == 1)
+// Without a time, the clock is the one the end of a drawing is told in.
+Editing.drawingEnded = ProcessInfo.processInfo.systemUptime
+precondition(Editing.clickCount(2) == 1)
+// Another gesture, whose first click only activated the window of the view.
+Editing.drawingEnded = 100
+precondition(Editing.clickCount(2, at: 100 + wait * 1.1) == 2 && Editing.clickCount(2, at: 160) == 2)
+// The next gesture on that ROI counts again.
+precondition(Editing.clickCount(1) == 1 && Editing.clickCount(2) == 2)
+""")
+    built = subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', str(source), '-o', str(Path(folder) / 'clicks')], capture_output=True, text=True)
+    if built.returncode:
+        failures.append('the click count does not compile: ' + built.stderr[-600:])
+    elif subprocess.run([str(Path(folder) / 'clicks')], capture_output=True).returncode:
+        failures.append('a double-click on the last point still counts as two')
 
 if failures:
     for failure in failures:

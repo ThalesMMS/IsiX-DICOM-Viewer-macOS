@@ -88,6 +88,7 @@ NSString *StubHash(const void *bytes, size_t length);
 @property (readonly) double *orientation;
 - (void)orientationDouble:(double *)c;
 - (float)getPixelValueX:(long)x Y:(long)y NS_SWIFT_NAME(getPixelValueX(_:y:));
+- (void)pixelsWereEdited;
 + (NSPoint)originCorrectedAccordingToOrientation:(DCMPix *)pix NS_SWIFT_NAME(originCorrected(accordingToOrientation:));
 @end
 
@@ -102,13 +103,16 @@ NSString *StubHash(const void *bytes, size_t length);
 - (BOOL)reduceTextureIfPossible;
 - (void)addMarginToBuffer:(int)margin;
 - (void)textureBufferHasChanged;
+- (void)recompute;
 @property (nonatomic, copy) NSString *name;
 @property (retain) NSString *comments;
 @property (nonatomic, setter=setROIMode:) long ROImode;
 @property (nonatomic, setter=setColor:) RGBColor rgbcolor;
 @property double sliceThickness;
 @property (retain) NSMutableArray *points;
+@property (retain) DCMPix *pix;
 @property (readonly) long type;
+- (void)takePixelsOf:(DCMPix *)pix NS_SWIFT_NAME(takePixels(of:));
 - (NSString *)describe;
 @end
 
@@ -126,6 +130,9 @@ NSString *StubHash(const void *bytes, size_t length);
 @property float *volume;
 @property (retain) DCMView *view;
 - (NSMutableArray *)pixList;
+- (NSMutableArray *)pixList:(long)i;
+- (short)maxMovieIndex;
+- (short)curMovieIndex;
 - (float *)volumePtr;
 - (NSMutableArray *)roiList;
 - (DCMView *)imageView;
@@ -191,6 +198,7 @@ NSString *StubHash(const void *bytes, size_t length)
 - (double *)orientation { return _orientation; }
 - (void)orientationDouble:(double *)c { for (int i = 0; i < 9; i++) c[i] = _orientation[i]; }
 - (float)getPixelValueX:(long)x Y:(long)y { return _fImage[y * _pwidth + x]; }
+- (void)pixelsWereEdited {}
 + (NSPoint)originCorrectedAccordingToOrientation:(DCMPix *)pix { return NSMakePoint(pix.originX, pix.originY); }
 - (id)copyWithZone:(NSZone *)zone
 {
@@ -227,13 +235,15 @@ NSString *StubHash(const void *bytes, size_t length)
     if ((self = [super init])) { _type = type; _points = [[NSMutableArray alloc] init]; }
     return self;
 }
-- (void)dealloc { free(_buffer); [_points release]; [_name release]; [_comments release]; [super dealloc]; }
+- (void)dealloc { free(_buffer); [_points release]; [_name release]; [_comments release]; [_pix release]; [super dealloc]; }
 - (int)textureWidth { return _width; }
 - (int)textureHeight { return _height; }
 - (unsigned char *)textureBuffer { return _buffer; }
 - (int)textureUpLeftCornerX { return _x; }
 - (int)textureUpLeftCornerY { return _y; }
 - (void)textureBufferHasChanged { StubRecord(@"ROI %@ texture changed", _name); }
+// Not recorded: the former classes left the statistics of the mask from before the filter.
+- (void)recompute {}
 // The bounding box of the set bytes, as the app's ROI reduces its texture; YES when there is none.
 - (BOOL)reduceTextureIfPossible
 {
@@ -266,6 +276,8 @@ NSString *StubHash(const void *bytes, size_t length)
 - (void)setColor:(RGBColor)colour { _rgbcolor = colour; StubRecord(@"ROI %@ colour %u %u %u", _name, colour.red, colour.green, colour.blue); }
 - (void)setComments:(NSString *)comments { [_comments release]; _comments = [comments copy]; StubRecord(@"ROI %@ comments %@", _name, comments); }
 - (void)setSliceThickness:(double)thickness { _sliceThickness = thickness; StubRecord(@"ROI %@ thickness %.9g", _name, thickness); }
+// test-region-growing-seed-image.py checks what a polygon takes from its image.
+- (void)takePixelsOf:(DCMPix *)pix {}
 - (NSString *)describe
 {
     NSMutableString *text = [NSMutableString stringWithFormat:@"%@ type %ld mode %ld", _name, _type, _ROImode];
@@ -287,6 +299,9 @@ NSString *StubHash(const void *bytes, size_t length)
 
 @implementation ViewerController
 - (NSMutableArray *)pixList { return _pixArray; }
+- (NSMutableArray *)pixList:(long)i { return _pixArray; }
+- (short)maxMovieIndex { return 1; }
+- (short)curMovieIndex { return 0; }
 - (float *)volumePtr { return _volume; }
 - (NSMutableArray *)roiList { return _roiArray; }
 - (DCMView *)imageView { return _view; }
@@ -320,6 +335,8 @@ STUB_HEADERS = ('ViewerController.h', 'ViewerController+CAPI.h', 'DCMPix.h', 'DC
                 'Notifications.h', 'HorosAlertPanel.h', 'options.h', 'OSIVoxel.h', 'AppController.h', 'N2Debug.h')
 
 # The Swift of ITKTransform+Viewer.swift opens a viewer; the probe has none.
+# The merge of the selected brushes is recorded as the selector it was, without
+# an undo step of its own: the segmentation has recorded one. No ROI is locked.
 # ITKTransform reads its preferences through the process graph of
 # PreferencesSource, here the defaults of the probe.
 SWIFT_NO_VIEWER = r'''
@@ -331,10 +348,21 @@ struct PreferencesSource: Sendable {
     let processGraph = ProcessGraph()
     static let process = PreferencesSource()
 }
+@MainActor enum ViewerBrushROIs {
+    static func mergeSelected(in viewer: ViewerController, recordsUndo: Bool = true) -> Set<ObjectIdentifier> {
+        precondition(!recordsUndo)
+        viewer.mergeBrushROI(nil)
+        return []
+    }
+    static func mergeUnlocked(_ rois: [Any], of list: NSMutableArray?, in viewer: ViewerController) -> Set<ObjectIdentifier> {
+        viewer.mergeBrushROI(nil, rois: rois, roiList: list)
+        return []
+    }
+    static func tellNotMerged(_ count: Int) {}
+}
 extension ITKTransform {
-    @objc(createNewViewerWithBuffer:length:resampleOnViewer:rescale:)
-    public func createNewViewer(withBuffer fVolumePtr: UnsafeMutablePointer<Float>?, length: Int,
-                                resampleOnViewer referenceViewer: ViewerController!, rescale: Bool) -> ViewerController! {
+    func createNewViewer(withBuffer fVolumePtr: UnsafeMutablePointer<Float>?, length: Int, resampleOnViewer referenceViewer: ViewerController!,
+                         movingMatrix: (width: Int, height: Int)?) -> ViewerController! {
         free(fVolumePtr)
         return nil
     }

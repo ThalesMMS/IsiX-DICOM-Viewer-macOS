@@ -36,12 +36,10 @@
  ============================================================================*/
 
 // The frameworks a plugin made for Horos or OsiriX names in its load commands
-// (Horos, HorosAPI, OsiriXAPI, OsiriX Headers and HorosDCM) carry only these
-// version numbers: the classes, functions and constants of the plugin API are
-// the application's own, exported by its executable, and a plugin built with
-// -undefined dynamic_lookup finds them there. Horos/Scripts/Horos/API.sh builds
-// this file into each of the five frameworks. C, not Swift: Swift cannot
-// export a global variable under a C symbol name.
+// carry only these version numbers. Plugins built with -undefined dynamic_lookup
+// find the API's classes, functions and constants in the application executable.
+// Horos/Scripts/Horos/API.sh builds this file under each required name.
+// C provides the global variable names expected by the linker.
 
 double HorosAPIVersionNumber = 100;
 const unsigned char HorosAPIVersionString[] = "1.0.0";

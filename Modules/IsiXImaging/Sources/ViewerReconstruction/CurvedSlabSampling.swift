@@ -18,16 +18,20 @@ import Foundation
 /// divides the width evenly: planes exactly that spacing apart covered only
 /// the whole steps that fit, 2.8 mm of a slab of 3 mm at 0.7 mm. A request
 /// that fixes the distance (an export in its own interval) keeps it, and has
-/// the planes that fit in the width.
+/// the planes that fit in the width. A slab no thicker than the finest spacing
+/// is the one plane of the curve, as in the planes of the MPR
+/// (MPRPlaneRules.isSinglePlane): the window opens at that thickness.
 public enum CurvedSlabSampling {
     /// The planes of a slab sampled no coarser than `maximumStep`: as many
-    /// equal steps as cover the whole width, and one plane more. A slab that
-    /// cannot be sampled (no width, no step) is the one plane of the curve.
+    /// equal steps as cover the whole width, and one plane more. A slab no
+    /// thicker than one step, or that cannot be sampled (no width, no step),
+    /// is the one plane of the curve.
     public static func planes(width: Double, maximumStep: Double) -> (count: Int, step: Double) {
         guard width.isFinite, maximumStep.isFinite, width > 0, maximumStep > 0 else {
             return (1, maximumStep.isFinite ? maximumStep : 0)
         }
-        let steps = max(1, (width / maximumStep - 1e-9).rounded(.up))
+        if MPRPlaneRules.isSinglePlane(thickness: width, sampleStep: maximumStep) { return (1, maximumStep) }
+        let steps = (width / maximumStep - 1e-9).rounded(.up)
         guard steps < Double(Int32.max) else { return (1, maximumStep) }
         return (Int(steps) + 1, width / steps)
     }

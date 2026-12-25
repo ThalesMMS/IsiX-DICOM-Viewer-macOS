@@ -83,21 +83,27 @@ public enum PixelValueUnit {
     /// The unit to write beside a value of an image whose rescale type is
     /// `rescaleType`: `suv` once the image is converted to SUV, and nothing,
     /// an empty text, when no unit is known.
-    public static func name(rescaleType: String?, suvConverted: Bool, suv: String = "SUV") -> String {
-        suvConverted ? suv : (rescaleType ?? "")
+    ///
+    /// `calculated` is the unit of an image whose values are no longer those
+    /// the file and the SUV conversion gave: a ratio, a normalized series, a
+    /// map of a plugin. It is empty when such values have none, and nil for
+    /// any other image, a difference of two CTs included.
+    public static func name(rescaleType: String?, suvConverted: Bool, calculated: String? = nil, suv: String = "SUV") -> String {
+        calculated ?? (suvConverted ? suv : (rescaleType ?? ""))
     }
 
     /// The unit as an ROI label writes it right after a value, " HU " or
     /// " SUV ": set off by a space on each side, and only the spaces when no
     /// unit is known, so the value stands alone.
-    public static func labelSuffix(rescaleType: String?, suvConverted: Bool, suv: String = "SUV") -> String {
-        " " + name(rescaleType: rescaleType, suvConverted: suvConverted, suv: suv) + " "
+    public static func labelSuffix(rescaleType: String?, suvConverted: Bool, calculated: String? = nil, suv: String = "SUV") -> String {
+        " " + name(rescaleType: rescaleType, suvConverted: suvConverted, calculated: calculated, suv: suv) + " "
     }
 
     /// Whether the values of an image of `modality` whose rescale type is
     /// `rescaleType` are CT numbers in Hounsfield units, where air is -1000
-    /// and the scanner's table can be told from the patient.
-    public static func isHounsfieldCT(rescaleType: String?, modality: String?) -> Bool {
-        modality == "CT" && rescaleType == hounsfield
+    /// and the scanner's table can be told from the patient. Those of an
+    /// image that was `calculated` are only when that is their unit.
+    public static func isHounsfieldCT(rescaleType: String?, calculated: String? = nil, modality: String?) -> Bool {
+        modality == "CT" && (calculated ?? rescaleType) == hounsfield
     }
 }

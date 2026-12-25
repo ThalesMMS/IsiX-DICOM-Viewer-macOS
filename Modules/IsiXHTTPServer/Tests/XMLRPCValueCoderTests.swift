@@ -94,11 +94,27 @@ struct XMLRPCValueCoderTests {
     }
 
     @Test func escapingKeepsWhatIsNotEscaped() {
-        let lone = NSString(characters: [0x61, 0xD800, 0x26], length: 3)
-        let escaped = XMLRPCEscaping.escaped(lone)
-        #expect(escaped.length == 7)
-        #expect(escaped.character(at: 1) == 0xD800)
         #expect(XMLRPCEscaping.escaped("é João 🩻 &amp;") == "é João 🩻 &amp;amp;")
+        #expect(XMLRPCEscaping.escaped("a\tb\nc\r\nd\u{7F}\u{85}\u{FFFD}") == "a\tb\nc\r\nd\u{7F}\u{85}\u{FFFD}")
+    }
+
+    /// What XML 1.0 forbids goes out as a space, wherever it is in the answer.
+    @Test func charactersXMLForbidsLeaveTheAnswerReadable() throws {
+        let forbidden: [unichar] = [0x00, 0x01, 0x08, 0x0B, 0x0C, 0x0E, 0x1B, 0x1F, 0xFFFE, 0xFFFF, 0xD800, 0xDBFF, 0xDC00, 0xDFFF]
+        for unit in forbidden {
+            let text = NSString(characters: [0x31, unit, 0x26, 0xD83E, 0xDE7B], length: 5)
+            #expect(XMLRPCEscaping.escaped(text) == "1 &amp;🩻", "U+\(String(unit, radix: 16))")
+            for options in [XMLRPCFormatOptions(), .dontSpecifyStringType] {
+                let answer = try XMLRPCValueCoder.response(value: [[text: text]] as NSArray, options: options)
+                let data = try #require(answer.data(using: String.Encoding.utf8.rawValue))
+                let document = try XMLDocument(data: data, options: [])
+                let value = try document.nodes(forXPath: "methodResponse/params/param/value").first
+                #expect(try XMLRPCValueCoder.parse(value) == [["1 &🩻": "1 &🩻"]] as NSArray)
+            }
+        }
+        // Surrogates in the wrong order are two alone; a pair cut at the end is one.
+        #expect(XMLRPCEscaping.escaped(NSString(characters: [0xDE7B, 0xD83E], length: 2)) == "  ")
+        #expect(XMLRPCEscaping.escaped(NSString(characters: [0xD83E, 0xD83E, 0xDE7B], length: 3)) == " 🩻")
     }
 
     @Test func base64IsReadLeniently() {

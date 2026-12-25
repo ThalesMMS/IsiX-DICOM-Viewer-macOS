@@ -55,11 +55,13 @@ public enum StudyMetadataCSV {
 
     /// One field of a CSV row. A value that holds a comma, a quote, a carriage
     /// return or a line feed is quoted, and a quote inside it is doubled.
+    /// Quote # as well so the list reader never treats data as a comment.
     public static func escaped(_ field: String?) -> String {
         let value = field ?? ""
-        let needsQuoting = value.contains(",") || value.contains("\"")
-            || value.contains("\r") || value.contains("\n")
-        guard needsQuoting else { return value }
+        // Swift treats CRLF as one Character. Inspect each scalar instead.
+        guard value.unicodeScalars.contains(where: {
+            $0 == "," || $0 == "\"" || $0 == "\r" || $0 == "\n" || $0 == "#"
+        }) else { return value }
         return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
 
@@ -107,6 +109,14 @@ public enum StudyMetadataCSV {
     public static func cleaned(_ value: String) -> String {
         value.replacingOccurrences(of: "\\", with: "; ")
             .trimmingCharacters(in: CharacterSet(charactersIn: " \0"))
+    }
+
+    /// The modalities of the series of a study as one value of several, each
+    /// once and in alphabetical order, whatever the order of the series; nil
+    /// when none says one.
+    public static func modalities(_ series: [String?]) -> String? {
+        let stated = Set(series.compactMap { $0.map(cleaned) }.filter { !$0.isEmpty })
+        return stated.isEmpty ? nil : stated.sorted().joined(separator: "\\")
     }
 
     /// The studies of the rows, each once, in the order of its first row:

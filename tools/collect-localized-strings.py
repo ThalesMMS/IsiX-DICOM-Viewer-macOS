@@ -17,6 +17,7 @@ TREES = (
     ROOT / "Preference Panes",
     ROOT / "Nitrogen/Sources",
     ROOT / "DICOMPrint",
+    *sorted((ROOT / "Modules").glob("*/Sources")),
 )
 
 # A key may be written in pieces: adjacent literals in Objective-C, which the

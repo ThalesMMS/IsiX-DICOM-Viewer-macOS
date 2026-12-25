@@ -251,6 +251,10 @@ public final class XMLRPCInterface: NSObject, N2XMLRPCConnectionDelegate {
         }
     }
 
+    /// The domain of the error of a call that was carried out and answered
+    /// nothing, the one Swift gives a nil answer: it is not a failure.
+    static let noAnswerDomain = "Foundation._GenericObjCError"
+
     /// A call made in this process: by AppleScript and by horos:// links.
     @objc(methodCall:parameters:error:)
     public func methodCall(_ methodName: String?, parameters: [AnyHashable: Any]?) throws -> Any {
@@ -265,7 +269,7 @@ public final class XMLRPCInterface: NSObject, N2XMLRPCConnectionDelegate {
         // A method that answers nothing (KillOsiriX) fails the call with the
         // error Swift made of the Objective-C method's nil answer for these
         // Swift callers.
-        guard let result else { throw NSError(domain: "Foundation._GenericObjCError", code: 0) }
+        guard let result else { throw NSError(domain: Self.noAnswerDomain, code: 0) }
         return result
     }
 }

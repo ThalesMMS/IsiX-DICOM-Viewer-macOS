@@ -83,6 +83,13 @@ private let toolsMenuIconSize = NSMakeSize(28.0, 28.0)
         if pruning, let menu {
             ContextMenuPruning.hideUnavailableItems(in: menu, groups: [], defaultTarget: viewer)
         }
+        if let menu, viewer.modality() == "MR" {
+            menu.addItem(.separator())
+            let item = menu.addItem(withTitle: "PI-RADS 2.1…", action: #selector(ViewerController.openProstateReport(_:)),
+                                    keyEquivalent: "")
+            item.target = viewer
+            item.representedObject = roi
+        }
         viewer.horos_imageView?.menu = menu
     }
 
@@ -117,7 +124,7 @@ private let toolsMenuIconSize = NSMakeSize(28.0, 28.0)
                 menu.addItem(item)
             }
 
-            add("Remove", #selector(ViewerController.roiContextualMenuActionRemove(_:)))
+            add(NSLocalizedString("Remove", comment: ""), #selector(ViewerController.roiContextualMenuActionRemove(_:)))
             if roi?.type == .tMesure && (roi?.points?.count ?? 0) >= 2 {
                 add(NSLocalizedString("Generate Perpendicular, Parallel and Midpoint", comment: ""),
                     #selector(ViewerController.generateGeometryFromSelectedLine(_:)))
@@ -134,13 +141,11 @@ private let toolsMenuIconSize = NSMakeSize(28.0, 28.0)
         return menu
     }
 
-    /// Remove, in the menu of a ROI: takes the ROI off its image.
+    /// Remove, in the menu of a ROI: removes it as the Delete key does, with
+    /// its undo step, its group, and a length across slices from every slice.
     func removeROI(of source: NSMenuItem?) {
-        let roi = source?.representedObject as? ROI
-        withExtendedLifetime(roi) {
-            roi?.curView?.curRoiList?.remove(roi as Any)
-            NotificationCenter.default.post(name: .OsirixRemoveROI, object: roi)
-        }
+        guard let roi = source?.representedObject as? ROI else { return }
+        roi.curView?.deleteROIs([roi])
     }
 
     /// A hanging protocol of the contextual menu: closes the viewers, forgets
@@ -343,6 +348,9 @@ private let toolsMenuIconSize = NSMakeSize(28.0, 28.0)
             contextualMenu.addItem(item)
         }
 
+        viewer.imageViewsState.mammographyCAD.addCommand(to: contextualMenu, in: viewer)
+        ViewerPresentationStates.process.addCommand(to: contextualMenu, in: viewer)
+
         // The SEG command is supplied by the separately integrated SEG category.
         if viewer.responds(to: #selector(ViewerController.showSEGSurfaces(_:))) {
             let segSurfaces = contextualMenu.addItem(withTitle: NSLocalizedString("SEG Surfaces...", comment: ""),
@@ -382,11 +390,11 @@ private let toolsMenuIconSize = NSMakeSize(28.0, 28.0)
             let movieIndex = Int(viewer.horos_curMovieIndex)
             let image = Int(viewer.horos_imageView?.curImage ?? 0)
             let file = viewer.horos_fileList(at: movieIndex)?.object(at: image) as? DicomImage
-            file?.series?.comment = composedMenuTitle
-
             // The server of the shared database the file is a row of, which the browser may not show, is told the
-            // comment set here, not what the comments panel last held.
+            // comment set here, not what the comments panel last held. It is told before the comment is set, which
+            // saves it: the database reads the one to go back to, should the server not take this one.
             RemoteDicomDatabase.database(of: file)?.object(file, setValue: composedMenuTitle, forKey: "series.comment")
+            file?.series?.comment = composedMenuTitle
 
             graph.processGraph.currentBrowser?.databaseOutline?.reloadData()
 

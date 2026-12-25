@@ -38,7 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
-import AVFoundation
+import IsiXDICOMFile
 import IsiXImaging
 
 /// The messages of a file-format plugin's decoder (PluginFileFormatDecoder),
@@ -68,6 +68,13 @@ extension DCMPix {
     @objc(loadNonDICOMImage)
     public dynamic func loadNonDICOMImage() {
         guard let path = srcFile else { return }
+        // Read again after it was made colour, a grey image is grey: the readers
+        // say only when an image is colour, or a document page. Pixels that a
+        // DICOM reading left before it failed are what that reading said.
+        if horos_fImage == nil {
+            horos_isRGB = false
+            horos_isDocumentPage = false
+        }
         var otherImage: NSImage?
         let fileExtension = (path as NSString).pathExtension.lowercased()
         var customTIFF = false
@@ -100,18 +107,21 @@ extension DCMPix {
             loadFVTiff()
         } else if (fileExtension == "hdr" && FileManager.default.fileExists(atPath: Self.imagePath(path))) || fileExtension == "nii" {
             loadNIfTIOrAnalyze(path, fileExtension: fileExtension)
-        } else if ["jpg", "jp2", "jpeg", "pdf", "pct", "png", "gif"].contains(fileExtension) {
+        } else if ImportFormats.imageExtensions.subtracting(ImportFormats.tiffExtensions).contains(fileExtension) {
+            // The import's own list: a format added to it is one the viewer opens.
             otherImage = NSImage(contentsOfFile: path)
-        } else if ["tiff", "stk", "tif"].contains(fileExtension) {
-            // libtiff for 8-, 16- and 32-bit grey and for every stack of pages; NSImage for the rest.
+        } else if ImportFormats.tiffExtensions.contains(fileExtension) {
+            // Use the same reader for a supported raster whether or not it
+            // happens to have a second page. AppKit only supplies a fallback
+            // for other single-image layouts, never for a missing page.
             if let tif = HorosTIFFOpen(path) {
-                var bits: UInt16 = 0, samples: UInt16 = 0
+                var bits: UInt16 = 0, samples: UInt16 = 1, photometric: UInt16 = 1
                 HorosTIFFGetUInt16(tif, HorosTIFFTagBitsPerSample, &bits)
                 HorosTIFFGetUInt16(tif, HorosTIFFTagSamplesPerPixel, &samples)
-                if (bits == 16 || bits == 32 || bits == 8) && samples == 1 { customTIFF = true }
-                var pages = 1
-                while HorosTIFFReadDirectory(tif) != 0 { pages += 1 }
-                if Int16(truncatingIfNeeded: pages) != 1 { customTIFF = true }
+                HorosTIFFGetUInt16(tif, HorosTIFFTagPhotometric, &photometric)
+                let grey = samples == 1 && (bits == 8 || bits == 16 || bits == 32)
+                let rgb = photometric == 2 && (samples == 3 || samples == 4) && (bits == 8 || bits == 16)
+                customTIFF = grey || rgb || horos_frameNo != 0 || HorosTIFFReadDirectory(tif) != 0
                 HorosTIFFClose(tif)
             }
             if !customTIFF { otherImage = NSImage(contentsOfFile: path) }
@@ -125,8 +135,11 @@ extension DCMPix {
                 if fileExtension == "pdf",
                    let pdf = otherImage.bestRepresentation(for: NSRect(origin: .zero, size: otherImage.size), context: nil, hints: nil) as? NSPDFImageRep {
                     pdf.currentPage = horos_frameNo
+                    // The image keeps the size of the first page, which would
+                    // squeeze a page of another one.
+                    otherImage.size = pdf.size
                 }
-                getData(from: otherImage)
+                if fileExtension != "png" || !loadDeepGrey(otherImage) { getData(from: otherImage) }
             }
         } else if ["mov", "mpg", "mpeg", "avi"].contains(fileExtension) {
             loadMovieFrame(path)
@@ -220,6 +233,13 @@ extension DCMPix {
                 width = reconcile(width, saved: horos_savedWidthInDB, key: "width", sizes: sizes, clampAlways: true) { saved, value in
                     String(format: "******* [[imageObj valueForKey:@'width'] intValue] != width. New: %d / DB: %d", Int32(truncatingIfNeeded: value), saved)
                 }
+                // A place smaller than the image, as in a row that has the size
+                // of another page, takes it whole and in its proportions.
+                if width < image.width || height < image.height {
+                    let scale = Swift.min(Double(width) / Double(image.width), Double(height) / Double(image.height))
+                    width = Swift.min(width, Swift.max(Int((Double(image.width) * scale).rounded()), 1))
+                    height = Swift.min(height, Swift.max(Int((Double(image.height) * scale).rounded()), 1))
+                }
                 horos_width = width
                 horos_height = height
                 storeSizes(sizes)
@@ -234,6 +254,38 @@ extension DCMPix {
                 horos_isRGB = true
                 horos_isDocumentPage = paper != nil
             }
+        }
+    }
+
+    /// The values of a grey picture of more than 8 bits a pixel, as a TIFF of
+    /// them is read: a radiograph of 0 to 4095 drawn as the colour image kept 17
+    /// tones. False when `otherImage` is not one, and nothing was read.
+    private func loadDeepGrey(_ otherImage: NSImage) -> Bool {
+        autoreleasepool {
+            guard let image = otherImage.displayedPixels(), GreyImages.isDeep(image) else { return false }
+            let sizes = NSMutableDictionary()
+            var height = reconcile(image.height, saved: horos_savedHeightInDB, key: "height", sizes: sizes,
+                                   clampAlways: true, message: Self.sizeMessage("height"))
+            var width = reconcile(image.width, saved: horos_savedWidthInDB, key: "width", sizes: sizes,
+                                  clampAlways: true, message: Self.sizeMessage("width"))
+            // As getDataFromNSImage: a smaller place takes the image whole, in its proportions.
+            if width < image.width || height < image.height {
+                let scale = Swift.min(Double(width) / Double(image.width), Double(height) / Double(image.height))
+                width = Swift.min(width, Swift.max(Int((Double(image.width) * scale).rounded()), 1))
+                height = Swift.min(height, Swift.max(Int((Double(image.height) * scale).rounded()), 1))
+            }
+            guard let values = imageBuffer(width * height * 4 + 100)?.assumingMemoryBound(to: Float.self) else { return false }
+            guard GreyImages.draw(image, width: width, height: height, into: values) else {
+                if values != horos_fExternalOwnedImage { free(values) }
+                return false
+            }
+            horos_width = width
+            horos_height = height
+            storeSizes(sizes)
+            horos_fImage = values
+            horos_isRGB = false
+            horos_isDocumentPage = false
+            return true
         }
     }
 
@@ -255,41 +307,21 @@ extension DCMPix {
 
     /// Frame `frameNo` of a movie, decoded to ARGB.
     private func loadMovieFrame(_ path: String) {
-        let asset = AVURLAsset(url: URL(fileURLWithPath: path))
-        let videoTracks = LoadedTracks()
-        let loaded = DispatchSemaphore(value: 0)
-        asset.loadTracks(withMediaType: .video) { tracks, error in
-            if error == nil { videoTracks.tracks = tracks ?? [] }
-            loaded.signal()
-        }
-        loaded.wait()
-        guard let track = videoTracks.tracks.first, let reader = try? AVAssetReader(asset: asset) else { return }
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32ARGB])
-        reader.add(output)
-        reader.startReading()
-        var frame = 0
-        while reader.status == .reading {
-            let sample = output.copyNextSampleBuffer()
-            if frame == horos_frameNo, let sample, let pixels = CMSampleBufferGetImageBuffer(sample) {
-                CVPixelBufferLockBaseAddress(pixels, [])
-                let base = CVPixelBufferGetBaseAddress(pixels)
-                let bytesPerRow = CVPixelBufferGetBytesPerRow(pixels)
-                let w = CVPixelBufferGetWidth(pixels), h = CVPixelBufferGetHeight(pixels)
-                NSLog("Display Frame : %zu %zu %zu", w, h, bytesPerRow)
-                horos_height = h
-                horos_width = w
-                if let argb = imageBuffer(h * w * 4), let base {
-                    for y in 0..<h {
-                        (argb + y * w * 4).copyMemory(from: base + y * bytesPerRow, byteCount: w * 4)
-                    }
-                    horos_fImage = argb.assumingMemoryBound(to: Float.self)
+        guard let picture = MovieFrames.shared.picture(at: horos_frameNo, ofMovieAt: path, key: cacheKey() ?? path) else { return }
+        let w = picture.width, h = picture.height, bytesPerRow = picture.bytesPerRow
+        NSLog("Display Frame : %zu %zu %zu", w, h, bytesPerRow)
+        horos_height = h
+        horos_width = w
+        if let argb = imageBuffer(h * w * 4) {
+            picture.bytes.withUnsafeBytes { bytes in
+                guard let base = bytes.baseAddress else { return }
+                for y in 0..<h {
+                    (argb + y * w * 4).copyMemory(from: base + y * bytesPerRow, byteCount: w * 4)
                 }
-                horos_isRGB = true
-                CVPixelBufferUnlockBaseAddress(pixels, [])
             }
-            if let sample { CMSampleBufferInvalidate(sample) }
-            frame += 1
+            horos_fImage = argb.assumingMemoryBound(to: Float.self)
         }
+        horos_isRGB = true
     }
 
     // MARK: - YBR
@@ -303,155 +335,46 @@ extension DCMPix {
 
     // MARK: - TIFF
 
-    /// Page `directory` of a TIFF through libtiff: 8- and 16-bit grey, 32-bit
-    /// floats scaled onto 0...16000, 8- and 16-bit RGB (planar or not, made grey
-    /// when every pixel is), as 16-bit samples or four bytes a pixel.
+    /// Read every plane of the requested directory before publishing any
+    /// pixels, including when a series volume lends the destination buffer.
     @objc(LoadTiff:)
     public dynamic func loadTiff(_ directory: Int) {
-        horos_isRGB = false
-        guard let path = srcFile, let tif = HorosTIFFOpen(path) else {
-            NSLog("ERROR TIFF UNKNOWN")
-            return
+        guard directory >= 0, let path = srcFile, let tif = HorosTIFFOpen(path) else { return }
+        defer { HorosTIFFClose(tif) }
+        for _ in 0..<directory {
+            guard HorosTIFFReadDirectory(tif) != 0 else { return }
         }
-        var page = 0
-        while page < directory && HorosTIFFReadDirectory(tif) != 0 { page += 1 }
+
+        func field(_ tag: UInt32, fallback: UInt16 = 1) -> UInt16 {
+            var value = fallback
+            HorosTIFFGetUInt16(tif, tag, &value)
+            return value
+        }
         var w: UInt32 = 0, h: UInt32 = 0
-        var bits: UInt16 = 0, samples: UInt16 = 0, dataType: UInt16 = 0, planar: UInt16 = 0, sampleFormat: UInt16 = 1
         HorosTIFFGetUInt32(tif, HorosTIFFTagImageWidth, &w)
         HorosTIFFGetUInt32(tif, HorosTIFFTagImageLength, &h)
-        HorosTIFFGetUInt16(tif, HorosTIFFTagBitsPerSample, &bits)
-        HorosTIFFGetUInt16(tif, HorosTIFFTagSamplesPerPixel, &samples)
-        HorosTIFFGetUInt16(tif, HorosTIFFTagDataType, &dataType)
-        HorosTIFFGetUInt16(tif, HorosTIFFTagPlanarConfig, &planar)
-        HorosTIFFGetUInt16(tif, HorosTIFFTagSampleFormat, &sampleFormat)
-        let rows = Int(Int32(bitPattern: h)), columns = Int(Int32(bitPattern: w))
+        guard let page = TIFFSamples(columns: w, rows: h, orientation: field(HorosTIFFTagOrientation),
+                                     bits: field(HorosTIFFTagBitsPerSample), sampleFormat: field(HorosTIFFTagSampleFormat),
+                                     samples: field(HorosTIFFTagSamplesPerPixel), planar: field(HorosTIFFTagPlanarConfig),
+                                     photometric: field(HorosTIFFTagPhotometric)),
+              let raster = malloc(page.byteCount) else { return }
+        defer { free(raster) }
+        let planeBytes = page.byteCount / page.planes
+        for plane in 0..<page.planes {
+            guard HorosTIFFReadPlane(tif, UInt16(plane), raster + plane * planeBytes, planeBytes) else { return }
+        }
 
         let sizes = NSMutableDictionary()
-        let height = reconcile(rows, saved: horos_savedHeightInDB, key: "height", sizes: sizes, clampAlways: false, message: Self.sizeMessage("height"))
-        horos_height = height
-        let width = reconcile(columns, saved: horos_savedWidthInDB, key: "width", sizes: sizes, clampAlways: false, message: Self.sizeMessage("width"))
+        let height = reconcile(page.height, saved: horos_savedHeightInDB, key: "height", sizes: sizes,
+                               clampAlways: false, message: Self.sizeMessage("height"))
+        let width = reconcile(page.width, saved: horos_savedWidthInDB, key: "width", sizes: sizes,
+                              clampAlways: false, message: Self.sizeMessage("width"))
+        guard width > 0, height > 0, let output = imageBuffer(width * height * 4 + 100) else { return }
+        horos_isRGB = page.convert(raster, into: output, width: width, height: height)
         horos_width = width
+        horos_height = height
+        horos_fImage = output.assumingMemoryBound(to: Float.self)
         storeSizes(sizes)
-
-        var size = (height + 1) * (width + 1)
-        if samples == 3 {
-            horos_isRGB = true
-            size *= 4
-        } else {
-            size *= 2
-        }
-        // Zeroed, and large enough for every page libtiff reads into it (the
-        // page's own size, its scanlines): a part the page does not write was
-        // left as malloc gave it.
-        let scanline = HorosTIFFScanlineSize(tif)
-        let room = Swift.max(size, (rows + 1) * Swift.max(scanline, (columns + 1) * 4), 1)
-        guard let image = calloc(room, 1) else { HorosTIFFClose(tif); return }
-        defer { free(image) }
-        let shorts = image.assumingMemoryBound(to: Int16.self)
-        let bytes = image.assumingMemoryBound(to: UInt8.self)
-        let pixelBytes = height * width * 4
-
-        if bits == 16 {
-            if samples == 3 {
-                if planar == HorosTIFFPlanarConfigSeparate {
-                    HorosTIFFReadRGBAImage(tif, w, h, image.assumingMemoryBound(to: UInt32.self))
-                    _ = TIFFSamples.argbInPlace(rgba: bytes, byteCount: pixelBytes)
-                } else {
-                    let buffer = HorosTIFFMalloc(scanline)
-                    var colour = false
-                    for row in 0..<Swift.max(rows, 0) {
-                        HorosTIFFReadScanline(tif, buffer!, UInt32(row))
-                        let pixels = scanline / 6
-                        if TIFFSamples.argb(rgb16: buffer!.assumingMemoryBound(to: UInt16.self), pixels: pixels,
-                                            into: bytes + row * pixels * 4) { colour = true }
-                    }
-                    HorosTIFFFree(buffer!)
-                    if !colour {
-                        horos_isRGB = false
-                        TIFFSamples.greyInPlace(argb: image, byteCount: pixelBytes)
-                    }
-                }
-            } else {
-                for row in 0..<Swift.max(rows, 0) {
-                    HorosTIFFReadScanline(tif, image + ((row * scanline) / 2) * 2, UInt32(row))
-                }
-            }
-        } else if bits == 8 {
-            if samples == 3 {
-                if planar == HorosTIFFPlanarConfigSeparate {
-                    HorosTIFFReadRGBAImage(tif, w, h, image.assumingMemoryBound(to: UInt32.self))
-                    if !TIFFSamples.argbInPlace(rgba: bytes, byteCount: pixelBytes) {
-                        horos_isRGB = false
-                        TIFFSamples.greyInPlace(argb: image, byteCount: pixelBytes)
-                    }
-                } else {
-                    let buffer = HorosTIFFMalloc(scanline)
-                    var colour = false
-                    for row in 0..<Swift.max(rows, 0) {
-                        HorosTIFFReadScanline(tif, buffer!, UInt32(row))
-                        let pixels = scanline / 3
-                        if TIFFSamples.argb(rgb8: buffer!.assumingMemoryBound(to: UInt8.self), pixels: pixels,
-                                            into: bytes + row * pixels * 4) { colour = true }
-                    }
-                    if !colour {
-                        horos_isRGB = false
-                        TIFFSamples.greyInPlace(argb: image, byteCount: pixelBytes)
-                    }
-                    HorosTIFFFree(buffer!)
-                }
-            } else if samples == 1 {
-                let buffer = HorosTIFFMalloc(scanline)
-                for row in 0..<Swift.max(rows, 0) {
-                    HorosTIFFReadScanline(tif, buffer!, UInt32(row))
-                    TIFFSamples.samples(grey8: buffer!.assumingMemoryBound(to: UInt8.self), count: scanline, into: shorts + row * scanline)
-                }
-                HorosTIFFFree(buffer!)
-            }
-        } else if bits == 32 {
-            var format: UInt16 = 0
-            HorosTIFFGetUInt16(tif, HorosTIFFTagSampleFormat, &format)
-            if format == HorosTIFFSampleFormatIEEEFloat {
-                let buffer = HorosTIFFMalloc(scanline)!
-                let floats = buffer.assumingMemoryBound(to: Float.self)
-                var range = (min: Float.greatestFiniteMagnitude, max: -Float.greatestFiniteMagnitude)
-                for row in 0..<Swift.max(rows, 0) {
-                    if HorosTIFFReadScanline(tif, buffer, UInt32(row)) != 1 { NSLog("ERROR") }
-                    TIFFSamples.fold(floats, count: scanline / 4, into: &range)
-                }
-                for row in 0..<Swift.max(rows, 0) {
-                    if HorosTIFFReadScanline(tif, buffer, UInt32(row)) != 1 { NSLog("ERROR") }
-                    TIFFSamples.samples(float: floats, count: scanline / 4, range: range, into: shorts + (row * scanline) / 4)
-                }
-                HorosTIFFFree(buffer)
-            }
-        }
-
-        let count = height * width
-        if !horos_isRGB {
-            if let values = imageBuffer(count * 4 + 100)?.assumingMemoryBound(to: Float.self) {
-                horos_fImage = values
-                // libtiff answers the data type from the sample format and never
-                // as a signed short: a signed sample says so by its format.
-                if sampleFormat == HorosTIFFSampleFormatSignedInteger
-                    || dataType == HorosTIFFDataTypeSignedShort || dataType == HorosTIFFDataTypeSignedLong {
-                    NonDICOMSamples.floats(signed: shorts, count: count, into: values)
-                } else {
-                    NonDICOMSamples.floats(unsigned: image.assumingMemoryBound(to: UInt16.self), count: count, into: values)
-                }
-            } else {
-                horos_fImage = nil
-                N2LogStackTraceMessage("*** Not enough memory - malloc failed")
-            }
-        } else {
-            if let values = imageBuffer(count * 4 + 100) {
-                horos_fImage = values.assumingMemoryBound(to: Float.self)
-                values.copyMemory(from: image, byteCount: Swift.max(count * 4, 0))
-            } else {
-                horos_fImage = nil
-                N2LogStackTraceMessage("*** Not enough memory - malloc failed")
-            }
-        }
-        HorosTIFFClose(tif)
     }
 
     /// An Olympus FluoView TIFF: the page of this frame and channel, placed by its MM header (micrometres).
@@ -492,15 +415,45 @@ extension DCMPix {
         }
     }
 
+    /// Whether the disk gave everything asked of `file`: an image made of what it
+    /// did give, as when its volume goes away, would be black where it did not.
+    private func wasRead(_ file: NonDICOMFileBytes) -> Bool {
+        if file.readFailed { NSLog("---- %@ cannot be read from its disk", ((srcFile ?? "") as NSString).lastPathComponent) }
+        return !file.readFailed
+    }
+
     // MARK: - LSM
 
+    /// The channel of this image in page `directory` of a compressed LSM, decoded by
+    /// libtiff; nil when the page cannot be decoded or is of an arrangement not read.
+    private func decodedLSMChannel(_ path: String, directory: Int, datatype: Int32) -> Data? {
+        guard let tif = HorosTIFFOpen(path) else { return nil }
+        defer { HorosTIFFClose(tif) }
+        for _ in 0..<directory {
+            guard HorosTIFFReadDirectory(tif) != 0 else { return nil }
+        }
+        var columns: UInt32 = 0, rows: UInt32 = 0
+        var bits: UInt16 = 1, samples: UInt16 = 1, planar: UInt16 = 1
+        HorosTIFFGetUInt32(tif, HorosTIFFTagImageWidth, &columns)
+        HorosTIFFGetUInt32(tif, HorosTIFFTagImageLength, &rows)
+        HorosTIFFGetUInt16(tif, HorosTIFFTagBitsPerSample, &bits)
+        HorosTIFFGetUInt16(tif, HorosTIFFTagSamplesPerPixel, &samples)
+        HorosTIFFGetUInt16(tif, HorosTIFFTagPlanarConfig, &planar)
+        guard let page = LSMImage.CompressedPage(columns: columns, rows: rows, bits: bits, samples: samples, planar: planar,
+                                                 channel: horos_serieNo, datatype: datatype),
+              let plane = malloc(page.planeBytes) else { return nil }
+        defer { free(plane) }
+        guard HorosTIFFReadPlane(tif, page.plane, plane, page.planeBytes) else { return nil }
+        return page.samples(plane, width: horos_width, height: horos_height)
+    }
+
     /// A Zeiss LSM: the frame's directory and channel, its pixels as 8 or 16 bits
-    /// or floats (a compressed 8-bit one through libtiff), the voxel size from CZ_LSMINFO.
+    /// or floats (a compressed one through libtiff), the voxel size from CZ_LSMINFO.
     @objc(LoadLSM)
     public dynamic func loadLSM() {
-        guard let path = srcFile, let data = FileManager.default.contents(atPath: path) else { return }
-        let file = NonDICOMFileBytes(data)
+        guard let path = srcFile, let file = NonDICOMFileBytes(path: path) else { return }
         let layout = LSMImage.layout(file, frame: horos_frameNo, channel: horos_serieNo)
+        guard wasRead(file) else { return }
         if let refusal = layout.refusal {
             NSLog("%@", refusal)
             return
@@ -519,24 +472,36 @@ extension DCMPix {
         guard layout.lsmInfo != 0 else { return }
 
         let info = LSMImage.info(file, at: Int(layout.lsmInfo))
+        var pixels = file, offset = layout.imageOffset
+        if layout.isCompressed {
+            // The strip as it is in the file would be shown as noise.
+            guard let channel = decodedLSMChannel(path, directory: layout.directory, datatype: info.datatype) else {
+                NSLog("---- LSM: the compressed frame %ld of %@ cannot be read", horos_frameNo, (path as NSString).lastPathComponent)
+                return
+            }
+            pixels = NonDICOMFileBytes(channel)
+            offset = 0
+        }
+        let pixelCount = Int(Int32(truncatingIfNeeded: horos_height * horos_width))
+        let stored = LSMImage.pixels(pixels, datatype: info.datatype, at: offset, count: pixelCount)
+        guard wasRead(file) else { return }
         let first = imageBuffer(horos_width * horos_height * 4 + 100)?.assumingMemoryBound(to: Float.self)
         horos_fImage = first
-        let pixelCount = Int(Int32(truncatingIfNeeded: horos_height * horos_width))
-        switch LSMImage.pixels(file, datatype: info.datatype, at: layout.imageOffset, count: pixelCount) {
+        switch stored {
         case .samples(var samples):
-            if info.datatype != 2 && info.datatype != 5 && layout.compression != 0 {
+            if info.datatype != 2 && info.datatype != 5 && layout.compression == 1 {
                 loadTiff(layout.directory)
                 if horos_fImage != first, let first, first != horos_fExternalOwnedImage { free(first) }
                 // A colour page: the channel's bytes (serieNo 0...2).
                 if horos_isRGB && horos_serieNo < 3, let colour = horos_fImage {
                     horos_isRGB = false
                     let argb = UnsafeMutableRawPointer(colour).assumingMemoryBound(to: UInt8.self)
-                    for i in 0..<samples.count { samples[i] = Int16(argb[i * 4 + 1 + horos_serieNo]) }
+                    for i in 0..<samples.count { samples[i] = UInt16(argb[i * 4 + 1 + horos_serieNo]) }
                 }
             }
             if let values = horos_fImage {
                 let count = Swift.min(horos_width * horos_height, samples.count)
-                NonDICOMSamples.floats(signed: samples, count: count, into: values)
+                NonDICOMSamples.floats(unsigned: samples, count: count, into: values)
             }
         case .floats(let floats):
             if let values = horos_fImage { values.update(from: floats, count: floats.count) }
@@ -558,9 +523,9 @@ extension DCMPix {
     /// A Bio-Rad PIC: the frame (8 or 16 bits), the spacing its notes give, the slice corrected by Z_CORRECT_FACTOR.
     @objc(LoadBioradPic)
     public dynamic func loadBioradPic() {
-        guard let path = srcFile, let data = FileManager.default.contents(atPath: path) else { return }
-        let file = NonDICOMFileBytes(data)
+        guard let path = srcFile, let file = NonDICOMFileBytes(path: path) else { return }
         let pic = BioradImage(header: file)
+        guard wasRead(file) else { return }
         let sizes = NSMutableDictionary()
         horos_height = pic.height
         horos_width = reconcile(pic.width, saved: horos_savedWidthInDB, key: "width", sizes: sizes, clampAlways: false,
@@ -572,6 +537,7 @@ extension DCMPix {
         let samples = pic.samples(file, frame: horos_frameNo, width: width, height: height)
 
         let notes = pic.notes(file, width: width, height: height)
+        guard wasRead(file) else { return }
         if let x = notes.pixelSpacingX { horos_pixelSpacingX = x }
         if let y = notes.pixelSpacingY { horos_pixelSpacingY = y }
         if let z = notes.sliceThickness {
@@ -637,16 +603,26 @@ extension DCMPix {
     }
 
     private func loadNIfTI(_ image: UnsafeMutableRawPointer, header: HorosNIfTIHeader, path: String) {
-        let dims = withUnsafeBytes(of: header.dim) { Array($0.bindMemory(to: Int16.self)) }
-        let pixdim = withUnsafeBytes(of: header.pixdim) { Array($0.bindMemory(to: Float.self)) }
+        let dims = header.dimensions
+        // Every volume of the file lies where the first one does.
+        let geometry = header.geometry(HorosNIfTIGetParameters(image),
+                                       slice: VolumeStack(dimensions: dims).slice(ofFrame: horos_frameNo))
         horos_width = Int(dims[1])
         horos_height = Int(dims[2])
-        horos_pixelSpacingX = Double(pixdim[1])
-        horos_pixelSpacingY = Double(pixdim[2])
-        horos_sliceInterval = Double(pixdim[3])
-        horos_sliceThickness = horos_sliceInterval
+        horos_pixelSpacingX = geometry.spacing.x
+        horos_pixelSpacingY = geometry.spacing.y
+        horos_sliceInterval = geometry.interval
+        horos_sliceThickness = geometry.spacing.z
+        if let origin = geometry.origin, var orientation = geometry.orientation {
+            horos_originX = origin.x
+            horos_originY = origin.y
+            horos_originZ = origin.z
+            horos_isOriginDefined = true
+            setOrientationDouble(&orientation)
+            computeSliceLocation()
+        }
 
-        // This frame's slice of the first volume, as nifti1_io reads it: in host order, any layout.
+        // This frame's slice, as nifti1_io reads it: in host order, any layout.
         var voxels: UnsafeMutableRawPointer?
         let count = horos_height * horos_width
         let read = HorosNIfTIReadSlice(image, Int32(truncatingIfNeeded: horos_frameNo), &voxels)
@@ -666,8 +642,10 @@ extension DCMPix {
                 N2LogStackTraceMessage("*** Not enough memory - malloc failed")
             }
         } else if let values = imageBuffer(count * 4 + 100)?.assumingMemoryBound(to: Float.self) {
-            if NIfTIImage.floats(voxels!, datatype: datatype, count: count, into: values) {
-                horos_fImage = values
+            let parameters = HorosNIfTIGetParameters(image)
+            if NIfTIImage.scaledFloats(voxels!, datatype: datatype, count: count,
+                                       slope: parameters.slope, intercept: parameters.intercept, into: values) {
+                takeVolumePixels(values)
             } else {
                 NSLog("---- NIfTI: %@ holds datatype %d, which is not shown", (path as NSString).lastPathComponent, Int32(datatype))
                 if values != horos_fExternalOwnedImage { free(values) }
@@ -676,65 +654,13 @@ extension DCMPix {
             N2LogStackTraceMessage("*** Not enough memory - malloc failed")
         }
         free(voxels)
+    }
 
-        // Placed by the orientation of its i and j axes (qform, else sform); a slice
-        // advances by the spacing between slices.
-        var i: Int32 = 0, j: Int32 = 0, k: Int32 = 0
-        HorosNIfTIOrientation(image, header.qformCode, header.sformCode, &i, &j, &k)
-        let placement = NIfTIImage.placement(i: i, j: j)
-        let advance = Double(horos_frameNo) * horos_sliceInterval
-        switch placement.stackAxis {
-        case 2?:
-            horos_originX = 0
-            horos_originY = 0
-            horos_originZ = advance
-            horos_isOriginDefined = true
-        case 0?:
-            horos_originX = advance
-            horos_originY = 0
-            horos_originZ = 0
-            horos_isOriginDefined = true
-        case 1?:
-            horos_originX = 0
-            horos_originY = advance
-            horos_originZ = 0
-            horos_isOriginDefined = true
-        default:
-            break
-        }
-
-        // The orientation as floats, changed, and set back (-setOrientation: works out the normal).
-        func change(_ edit: (inout [Float]) -> Void) {
-            var orient = (0..<9).map { Float(horos_orientation[$0]) }
-            edit(&orient)
-            setOrientation(&orient)
-        }
-        if placement.secondRowFromThird {
-            change { $0[3] = $0[6]; $0[4] = $0[7]; $0[5] = $0[8] }
-        }
-        for _ in 0..<placement.turns {
-            change { orient in
-                // The third row went through an int.
-                let third = (6..<9).map { Float(NonDICOMSamples.int32(Double(orient[$0]))) }
-                orient[3] = orient[0]; orient[4] = orient[1]; orient[5] = orient[2]
-                orient[0] = third[0]; orient[1] = third[1]; orient[2] = third[2]
-            }
-        }
-        if placement.flipsColumns {
-            change { $0[0] *= -1; $0[1] *= -1; $0[2] *= -1 }
-            horos_sliceInterval = 0
-            var origin = [Float(horos_originX), Float(horos_originY), Float(horos_originZ)]
-            // The subtraction of the product was fused, as the C was compiled.
-            origin[0] = Float(Double(origin[0]).addingProduct(-Double(horos_width), horos_pixelSpacingX))
-            setOrigin(&origin)
-        }
-        if placement.flipsRows {
-            change { $0[3] *= -1; $0[4] *= -1; $0[5] *= -1 }
-            horos_sliceInterval = 0
-            var origin = [Float(horos_originX), Float(horos_originY), Float(horos_originZ)]
-            origin[1] = Float(Double(origin[1]).addingProduct(-Double(horos_height), horos_pixelSpacingY))
-            setOrigin(&origin)
-        }
+    /// The grey pixels of a volume's frame. One the file has no finite value for,
+    /// as outside the mask of a statistical map, is shown and has nothing to measure.
+    private func takeVolumePixels(_ values: UnsafeMutablePointer<Float>) {
+        horos_fImage = values
+        quantitativeFrame = QuantitativeFrame.fillingHoles(in: values, width: horos_width, height: horos_height)
     }
 
     private func loadAnalyze(_ path: String) {
@@ -747,21 +673,29 @@ extension DCMPix {
         horos_pixelSpacingY = Double(header.pixelSpacingY)
         horos_sliceThickness = Double(header.sliceThickness)
         horos_sliceInterval = Double(header.sliceThickness)
-        let frame = AnalyzeImage.frame(horos_frameNo, of: FileManager.default.contents(atPath: imagePath), header: header,
+        let frame = AnalyzeImage.frame(horos_frameNo, ofFileAt: imagePath, header: header,
                                        name: (path as NSString).lastPathComponent)
         for message in frame.messages { NSLog("%@", message) }
         guard let pixels = frame.pixels else { return }
         if let values = imageBuffer(header.width * header.height * 4 + 100)?.assumingMemoryBound(to: Float.self) {
             values.update(from: pixels, count: pixels.count)
-            horos_fImage = values
+            takeVolumePixels(values)
         } else {
             N2LogStackTraceMessage("*** Not enough memory - malloc failed")
         }
     }
 }
 
-/// The tracks the asset's callback gives, read once the semaphore it signals is
-/// passed: the wait orders the write before the read.
-private final class LoadedTracks: @unchecked Sendable {
-    var tracks: [AVAssetTrack] = []
+extension HorosNIfTIHeader {
+    /// `dim`: how many dimensions are in use, then the size of each.
+    var dimensions: [Int16] { withUnsafeBytes(of: dim) { Array($0.bindMemory(to: Int16.self)) } }
+
+    /// Where slice `slice` of a volume lies, by the transforms of `parameters`
+    /// that the header says are there.
+    func geometry(_ parameters: HorosNIfTIParameters, slice: Int) -> NIfTIImage.Geometry {
+        NIfTIImage.geometry(
+            pixdim: SIMD3(pixdim.1, pixdim.2, pixdim.3), units: parameters.spatialUnits, frame: slice,
+            qform: qformCode > 0 ? withUnsafeBytes(of: parameters.qform) { Array($0.bindMemory(to: Float.self)) } : nil,
+            sform: sformCode > 0 ? withUnsafeBytes(of: parameters.sform) { Array($0.bindMemory(to: Float.self)) } : nil)
+    }
 }

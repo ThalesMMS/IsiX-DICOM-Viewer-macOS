@@ -84,17 +84,17 @@ public struct ViewportRestoration: Sendable, Equatable {
         return false
     }
 
-    /// The scale: the image's (0 fits it), else the series' relative to the
-    /// view of `frameSize` as its display style says (none or 0 fits it);
+    /// The scale: the image's (0 fits it), else the series', as its display
+    /// style says for the view of `framing` (none or 0 fits it);
     /// fitted in the preview and when the settings copied to the series do
     /// not restore it.
-    public func scale(image: Float?, series: Float?, displayStyle: Int32?, frameSize: CGSize) -> Scale {
+    public func scale(image: Float?, series: Float?, displayStyle: Int32?, framing: SavedFraming) -> Scale {
         guard !isPreview, (restoresScale && !alwaysFit) || !copiesSettingsInSeries else { return .fit }
         if let image {
             return image != 0 ? .value(image) : .fit
         }
         if !onlyImage, let series, series != 0 {
-            return .value(ViewTransform.restoredScale(series, displayStyle: Int(displayStyle ?? 0), frameSize: frameSize))
+            return .value(framing.scale(series, displayStyle: displayStyle))
         }
         return .fit
     }
@@ -113,14 +113,14 @@ public struct ViewportRestoration: Sendable, Equatable {
         return !isPreview && ((restoresOffset && !alwaysFit) || !copiesSettingsInSeries)
     }
 
-    /// The pan, each coordinate the image's, else the series' (0 when it has
-    /// none) unless only the image counts; nil when a coordinate is missing,
-    /// or infinite.
-    public func origin(image: (x: Float?, y: Float?), series: (x: Float?, y: Float?)) -> CGPoint? {
+    /// The pan, each coordinate the image's, else the series' as its display
+    /// style says for the view of `framing` (0 when it has none) unless only
+    /// the image counts; nil when a coordinate is missing, or infinite.
+    public func origin(image: (x: Float?, y: Float?), series: (x: Float?, y: Float?), displayStyle: Int32?, framing: SavedFraming) -> CGPoint? {
         guard restoresOrigin else { return nil }
         var o = CGPoint(x: CGFloat(Float.infinity), y: CGFloat(Float.infinity))
-        if let x = image.x { o.x = CGFloat(x) } else if !onlyImage { o.x = CGFloat(series.x ?? 0) }
-        if let y = image.y { o.y = CGFloat(y) } else if !onlyImage { o.y = CGFloat(series.y ?? 0) }
+        if let x = image.x { o.x = CGFloat(x) } else if !onlyImage { o.x = CGFloat(framing.offset(series.x ?? 0, displayStyle: displayStyle)) }
+        if let y = image.y { o.y = CGFloat(y) } else if !onlyImage { o.y = CGFloat(framing.offset(series.y ?? 0, displayStyle: displayStyle)) }
         if o.x != CGFloat(Float.infinity) && o.y != CGFloat(Float.infinity) {
             return o
         }

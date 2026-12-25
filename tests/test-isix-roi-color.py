@@ -41,7 +41,7 @@ def extract(text, pattern, what):
 
 
 adapter = ADAPTER.read_text(encoding='utf-8')
-style = extract(adapter, r'^    /// The application keeps each colour component with 16 bits\.\n.*?(?=^    private func snapshot)',
+style = extract(adapter, r'^    /// The application keeps each colour component with 16 bits\.\n.*?(?=^    func snapshot)',
                 'style helpers in IsiXViewerAdapter.swift')
 roi = ROI_SOURCE.read_text(encoding='utf-8')
 setters = [extract(roi, r'^    @objc\(setOpacity:globally:\)\n.*?^    \}\n', 'setOpacity(_:globally:) in ROI.swift'),
@@ -56,7 +56,7 @@ paths = {
     'updateROIs': (r'^    func updateROIs\(.*?^    \}\n', 'Self.applyStyle(color: update.color, opacity: update.opacity, to: item.roi)'),
     'updateROI': (r'^    func updateROI\(_ id: IsiXROIID, _ update: IsiXROIUpdate\) throws -> IsiXROI \{\n.*?^    \}\n',
                   'Self.applyStyle(color: update.color, opacity: update.opacity, to: roi)'),
-    'snapshot': (r'^    private func snapshot\(.*?^    \}\n', 'color: Self.pluginColor(roi.rgbcolor), opacity: Double(roi.opacity)'),
+    'snapshot': (r'^    func snapshot\(.*?^    \}\n', 'color: Self.pluginColor(roi.rgbcolor), opacity: Double(roi.opacity)'),
 }
 for name, (pattern, call) in paths.items():
     body = extract(adapter, pattern, name)

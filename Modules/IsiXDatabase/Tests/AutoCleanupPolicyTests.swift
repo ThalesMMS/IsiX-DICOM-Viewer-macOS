@@ -21,9 +21,9 @@ import IsiXPreferences
 
     /// A study of `patient` that the date rule of `datePreferences` would take.
     private func study(_ id: Int, patient: String? = "A", age: Double = 100, opened: Date? = nil, added: Date?? = .none,
-                       locked: Bool = false, album: Bool = false, comment: String? = nil, comment4: String? = nil) -> CleanupStudyRow {
+                       locked: Bool = false, album: Bool = false, open: Bool = false, work: Bool = false, comment: String? = nil, comment4: String? = nil) -> CleanupStudyRow {
         CleanupStudyRow(id: id, patientUID: patient, date: daysAgo(age), dateOpened: opened, dateAdded: added ?? daysAgo(age),
-                        isLocked: locked, isInAlbum: album, comment: comment, comment4: comment4)
+                        isLocked: locked, isInAlbum: album, isOpen: open, hasUserWork: work, comment: comment, comment4: comment4)
     }
 
     private var datePreferences: AutoCleanupPreferences {
@@ -40,14 +40,41 @@ import IsiXPreferences
     }
 
     private func spaceIDs(_ rows: [CleanupStudyRow], _ preferences: AutoCleanupPreferences = AutoCleanupPreferences()) throws -> [Int] {
-        try AutoCleanupPolicy.spaceCandidates(in: rows, preferences: preferences, now: now).rows.map { $0.id }
+        try AutoCleanupPolicy.spaceCandidates(in: rows, preferences: preferences, now: now).map { $0.id }
     }
 
     // MARK: Date rule
 
+    @Test func onlyActiveRulesUsingOpeningDatesRequireTheSeriesHistory() {
+        var preferences = datePreferences
+        for useOpened in [false, true] {
+            preferences.usesDateOpened = useOpened
+            for mode: Int32 in [0, 1, 2] {
+                preferences.spaceMode = mode
+                #expect(!preferences.needsSeriesOpenings(dateRule: false, spaceRule: false))
+                #expect(preferences.needsSeriesOpenings(dateRule: true, spaceRule: false) == useOpened)
+                #expect(preferences.needsSeriesOpenings(dateRule: false, spaceRule: true) == (mode == 1))
+                #expect(preferences.needsSeriesOpenings(dateRule: true, spaceRule: true) == (useOpened || mode == 1))
+            }
+        }
+    }
+
     @Test func thePatientsLatestStudyDecidesForAllOfThem() throws {
         #expect(try dateIDs([study(0, age: 100), study(1, age: 40)]) == [0, 1])
         #expect(try dateIDs([study(0, age: 100), study(1, age: 10)]) == [])
+    }
+
+    @Test func aStudyOpenInAViewerIsTakenByNoRuleInAnyOrder() throws {
+        // The first in every order: the oldest, added and opened before the other.
+        let rows = [study(0, patient: "A", age: 100, opened: daysAgo(90), open: true), study(1, patient: "A", age: 50, opened: daysAgo(40)), study(2, patient: "B", age: 45, open: true)]
+        #expect(try dateIDs(rows) == [1])
+        for mode: Int32 in [0, 1, 2, 7] {
+            var preferences = AutoCleanupPreferences()
+            preferences.spaceMode = mode
+            #expect(try spaceIDs(rows, preferences) == [1])
+            // Closed, it is the first again.
+            #expect(try spaceIDs([study(0, patient: "A", age: 100, opened: daysAgo(90)), rows[1]], preferences) == [0, 1])
+        }
     }
 
     @Test func patientsAreTheSameWhateverTheCaseAccentsOrWidth() throws {
@@ -367,6 +394,34 @@ import IsiXPreferences
         #expect(try dateIDs(rows, preferences) == [1, 2])
     }
 
+    /// A report, ROIs or key images, whichever it is.
+    @Test func aStudyWithUserWorkStaysOnlyWhenThePreferenceAboutCommentsSaysSo() throws {
+        let rows = [study(0, work: true), study(1), study(2, patient: nil, work: true), study(3, work: true, comment: "keep")]
+        var preferences = datePreferences
+        #expect(try dateIDs(rows, preferences) == [2, 0, 1, 3])
+        #expect(try spaceIDs(rows, preferences) == [0, 1, 2, 3])
+        preferences.keepsStudiesWithComments = true
+        // The rest of its patient goes, as with a locked study.
+        #expect(try dateIDs(rows, preferences) == [1])
+        #expect(try spaceIDs(rows, preferences) == [1])
+    }
+
+    @Test func commentsThatCameInTheFilesKeepNoStudy() throws {
+        var preferences = datePreferences
+        preferences.keepsStudiesWithComments = true
+        func commented(_ id: Int, fromFiles: Bool, work: Bool = false) -> CleanupStudyRow {
+            CleanupStudyRow(id: id, patientUID: "\(id)", date: daysAgo(100), dateOpened: nil, dateAdded: daysAgo(100), isLocked: false, isInAlbum: false,
+                            hasUserWork: work, comment: "portable", comment3: "technician", commentsAreFromFiles: fromFiles)
+        }
+        let rows = [commented(0, fromFiles: true), commented(1, fromFiles: false), commented(2, fromFiles: true, work: true)]
+        #expect(try dateIDs(rows, preferences) == [0])
+        #expect(try spaceIDs(rows, preferences) == [0])
+        // The filter of the date rule still reads them.
+        preferences.commentFilterEnabled = true
+        preferences.commentFilterText = "other"
+        #expect(try dateIDs(rows, preferences) == [])
+    }
+
     @Test func aStudyAddedThisWeekStays() throws {
         #expect(try dateIDs([study(0, added: daysAgo(6.9)), study(1, added: daysAgo(7.1))]) == [1])
     }
@@ -423,20 +478,12 @@ import IsiXPreferences
 
     @Test func theSpaceRuleLeavesLockedStudiesAlbumsAndRecentlyAdded() throws {
         let rows = [study(0, locked: true), study(1, album: true), study(2, added: now.addingTimeInterval(-3600)), study(3)]
-        let found = try AutoCleanupPolicy.spaceCandidates(in: rows, preferences: AutoCleanupPreferences(), now: now)
-        #expect(found.rows.map { $0.id } == [3])
-        #expect(found.leftOutRecentlyAdded)
-    }
-
-    @Test func aStudyLeftOutForAnotherReasonIsNotCountedAsRecentlyAdded() throws {
-        let rows = [study(0, added: now.addingTimeInterval(-3600), locked: true), study(1, added: now.addingTimeInterval(-3600), album: true)]
-        #expect(try !AutoCleanupPolicy.spaceCandidates(in: rows, preferences: AutoCleanupPreferences(), now: now).leftOutRecentlyAdded)
+        #expect(try spaceIDs(rows) == [3])
     }
 
     @Test func aStudyWithNoDateAddedIsRecentForTheSpaceRule() throws {
         let row = CleanupStudyRow(id: 0, patientUID: "A", date: daysAgo(100), dateOpened: nil, dateAdded: nil, isLocked: false, isInAlbum: false)
-        let found = try AutoCleanupPolicy.spaceCandidates(in: [row], preferences: AutoCleanupPreferences(), now: now)
-        #expect(found.rows.isEmpty && found.leftOutRecentlyAdded)
+        #expect(try spaceIDs([row]) == [])
     }
 
     @Test func theSpaceRuleKeepsCommentedStudiesOnlyWhenAsked() throws {
@@ -505,10 +552,105 @@ import IsiXPreferences
         #expect(AutoCleanupPolicy.spaceTrigger(free: 121, requested: 100) == .enough)
     }
 
+    @Test func aCopyThatLeavesLessThanTheLimitIsTold() {
+        let megabyte: UInt64 = 1048576
+        var preferences = AutoCleanupPreferences()
+        preferences.spaceRuleEnabled = true
+        preferences.spaceSizeSetting = 1024
+        func limit(copying copied: UInt64, free: UInt64) -> Int? {
+            AutoCleanupPolicy.thresholdCrossed(byCopying: copied * megabyte, free: free * megabyte, capacity: 100_000 * megabyte, preferences: preferences)
+        }
+        #expect(limit(copying: 976, free: 2000) == nil)
+        #expect(limit(copying: 977, free: 2000) == 1024)
+        // Already below it, or without room for the copy.
+        #expect(limit(copying: 0, free: 1000) == 1024)
+        #expect(limit(copying: 3000, free: 2000) == 1024)
+        // A percentage of the volume.
+        preferences.spaceSizeSetting = -10
+        #expect(limit(copying: 1, free: 10_000) == 10_000)
+        #expect(limit(copying: 1, free: 10_001) == nil)
+        // A setting that means nothing, and the rule off, delete nothing.
+        preferences.spaceSizeSetting = 0
+        #expect(limit(copying: 1, free: 1) == nil)
+        preferences.spaceSizeSetting = 1024
+        preferences.spaceRuleEnabled = false
+        #expect(limit(copying: 977, free: 2000) == nil)
+    }
+
     @Test func theSpaceRuleStopsWithEnoughSpaceOrAtFiftyStudies() {
         #expect(!AutoCleanupPolicy.spaceRuleStops(free: 99, requested: 100, deleted: 49))
         #expect(AutoCleanupPolicy.spaceRuleStops(free: 100, requested: 100, deleted: 1))
         #expect(AutoCleanupPolicy.spaceRuleStops(free: 99, requested: 100, deleted: 50))
+    }
+
+    @Test func onlyAPassWithoutMoreCandidatesAndWithoutTheSpaceLacksThem() {
+        // Nothing was a candidate, or all were deleted.
+        #expect(AutoCleanupPolicy.lacksCandidates(free: 99, requested: 100, stopped: false))
+        // The space came back with the last of them.
+        #expect(!AutoCleanupPolicy.lacksCandidates(free: 100, requested: 100, stopped: false))
+        #expect(!AutoCleanupPolicy.lacksCandidates(free: 500, requested: 100, stopped: false))
+        // The limit of studies, or a deletion that could not be saved.
+        #expect(!AutoCleanupPolicy.lacksCandidates(free: 99, requested: 100, stopped: true))
+    }
+
+    // MARK: Space that does not come back
+
+    @Test func aStudyWithOnlyLinkedFilesIsNoCandidateWhileTheOriginalsStay() throws {
+        func linked(_ id: Int, _ files: CleanupStudyFiles, added: Double = 100) -> CleanupStudyRow {
+            CleanupStudyRow(id: id, patientUID: "A", date: daysAgo(100), dateOpened: nil, dateAdded: daysAgo(added), isLocked: false, isInAlbum: false, files: files)
+        }
+        let rows = [linked(0, .linkedElsewhere), linked(1, .linkedOnDatabaseVolume), linked(2, .inDatabaseFolder)]
+        #expect(try spaceIDs(rows) == [2])
+        // Deleted, the originals only return space to the volume they are on.
+        var preferences = AutoCleanupPreferences()
+        preferences.deletesLinkedOriginals = true
+        #expect(try spaceIDs(rows, preferences) == [1, 2])
+
+        // The date rule is not about space.
+        #expect(try dateIDs(rows) == [0, 1, 2])
+    }
+
+    @Test func aTenthOfWhatTheFilesOccupiedCountsAsReturned() {
+        #expect(SpaceReturns.returnedSpace(occupied: 1000, freeBefore: 5000, freeAfter: 6000))
+        #expect(SpaceReturns.returnedSpace(occupied: 1000, freeBefore: 5000, freeAfter: 5100))
+        #expect(!SpaceReturns.returnedSpace(occupied: 1000, freeBefore: 5000, freeAfter: 5099))
+        #expect(!SpaceReturns.returnedSpace(occupied: 1000, freeBefore: 5000, freeAfter: 5000))
+        #expect(!SpaceReturns.returnedSpace(occupied: 1000, freeBefore: 5000, freeAfter: 4000))
+        #expect(!SpaceReturns.returnedSpace(occupied: 5, freeBefore: 5000, freeAfter: 5000))
+    }
+
+    @Test func threeStudiesInARowWithoutReturnStopTheRule() {
+        var returns = SpaceReturns()
+        for returned in [false, false, true, false, false] {
+            returns.record(returnedSpace: returned, free: 1000)
+            #expect(!returns.stopsRule)
+        }
+        returns.record(returnedSpace: false, free: 1000)
+        #expect(returns.stopsRule)
+    }
+
+    @Test func theStopLastsUntilTheFreeSpaceMovesByATenthOfTheRequest() {
+        let megabyte: UInt64 = 1048576
+        var stopped = SpaceReturns()
+        for _ in 0..<SpaceReturns.maximumWithoutReturn { stopped.record(returnedSpace: false, free: 500 * megabyte) }
+        for free: UInt64 in [401, 500, 599] {
+            #expect(stopped.holdsRule(free: free * megabyte, requested: 1000))
+        }
+        for free: UInt64 in [0, 400, 600, 5000] {
+            #expect(!stopped.holdsRule(free: free * megabyte, requested: 1000))
+            var returns = stopped
+            // Back to where it was, the stop is over: the space did move.
+            let held = [free, 500].map { returns.beginPass(free: $0 * megabyte, requested: 1000) }
+            #expect(held == [false, false])
+            // One more study without return is enough to stop again...
+            returns.record(returnedSpace: false, free: 500 * megabyte)
+            #expect(returns.stopsRule)
+        }
+        // ...and one that returns space starts the count again.
+        let held = stopped.beginPass(free: 600 * megabyte, requested: 1000)
+        for returned in [true, false, false] { stopped.record(returnedSpace: returned, free: 600 * megabyte) }
+        #expect(!held && !stopped.stopsRule)
+        #expect(!SpaceReturns().holdsRule(free: 0, requested: .max))
     }
 
     @Test func logEntriesAreCutOffByTheirOwnDays() {
@@ -519,18 +661,42 @@ import IsiXPreferences
 
     // MARK: Preferences
 
-    @Test func theRetentionPeriodsMustBeMoreThanOneDay() {
+    @Test func logEntriesGoAfterOneDayOrMoreAndNeverWithoutDays() {
         var preferences = AutoCleanupPreferences()
-        preferences.logRetentionDays = 2
-        preferences.producedRetentionDays = 2
-        preferences.openedRetentionDays = 2
-        #expect(preferences.retentionPeriodsAreValid)
-        preferences.openedRetentionDays = 1
-        #expect(!preferences.retentionPeriodsAreValid)
+        for (days, deletes) in [(-1, false), (0, false), (1, true), (7, true)] {
+            preferences.logRetentionDays = days
+            #expect(preferences.deletesOldLogs == deletes)
+        }
+    }
+
+    @Test func onlyThePeriodOfAConditionInUsePausesTheDateRule() {
+        var preferences = AutoCleanupPreferences()
+        preferences.producedRetentionDays = 1
+        #expect(!preferences.runsDateRule && !preferences.pausesDateRule)
+        preferences.dateRuleEnabled = true
+        #expect(!preferences.runsDateRule && !preferences.pausesDateRule)
+
+        // Neither the days of the log entries nor those of the other condition count.
+        for logDays in [0, 1, 7] {
+            preferences.logRetentionDays = logDays
+            for days in [0, 1, 2] {
+                (preferences.usesDateProduced, preferences.usesDateOpened) = (false, true)
+                (preferences.producedRetentionDays, preferences.openedRetentionDays) = (1, days)
+                #expect(preferences.runsDateRule == (days > 1) && preferences.pausesDateRule == (days <= 1))
+
+                (preferences.usesDateProduced, preferences.usesDateOpened) = (true, false)
+                (preferences.producedRetentionDays, preferences.openedRetentionDays) = (days, 1)
+                #expect(preferences.runsDateRule == (days > 1) && preferences.pausesDateRule == (days <= 1))
+
+                (preferences.usesDateProduced, preferences.usesDateOpened) = (true, true)
+                #expect(!preferences.runsDateRule && preferences.pausesDateRule)
+            }
+        }
     }
 
     @Test func theDateRuleNeedsItsSwitchAndACondition() {
         var preferences = AutoCleanupPreferences()
+        preferences.openedRetentionDays = 2
         preferences.usesDateOpened = true
         #expect(!preferences.runsDateRule)
         preferences.dateRuleEnabled = true
@@ -565,5 +731,44 @@ import IsiXPreferences
         defaults.register(defaults: ["AutocleanSpaceMode": ["not", "a", "mode"]])
         preferences = AutoCleanupPreferences(defaults: defaults)
         #expect(preferences.spaceMode == nil)
+    }
+}
+
+@Suite struct CleanupDeletionNoticeTests {
+    private let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+
+    @Test func aPassThatDeletedNothingTellsNothing() {
+        var notice = CleanupDeletionNotice()
+        #expect(notice.take(at: now) == nil)
+        notice.record(deleted: 0)
+        #expect(notice.take(at: now) == nil)
+    }
+
+    @Test func oneNoticeCountsEveryStudyDeletedSinceTheLast() {
+        var notice = CleanupDeletionNotice()
+        notice.record(deleted: 50)
+        notice.record(deleted: 1)
+        #expect(notice.take(at: now) == 51)
+        #expect(notice.take(at: now) == nil)
+        #expect(notice.take(at: now.addingTimeInterval(CleanupDeletionNotice.interval)) == nil)
+    }
+
+    @Test func theBatchesOfAnImportWaitForTheNextNoticeAndNoneIsLost() {
+        var notice = CleanupDeletionNotice()
+        notice.record(deleted: 2)
+        #expect(notice.take(at: now) == 2)
+        for batch in 1...10 {
+            notice.record(deleted: 3)
+            #expect(notice.take(at: now.addingTimeInterval(Double(batch))) == nil)
+        }
+        #expect(notice.take(at: now.addingTimeInterval(CleanupDeletionNotice.interval)) == 30)
+    }
+
+    @Test func aClockSetBackDoesNotHoldTheNotice() {
+        var notice = CleanupDeletionNotice()
+        notice.record(deleted: 1)
+        #expect(notice.take(at: now) == 1)
+        notice.record(deleted: 1)
+        #expect(notice.take(at: now.addingTimeInterval(-86400)) == 1)
     }
 }

@@ -34,8 +34,9 @@ else:
 TELLS = ('showChangedCurvedPath()', 'stenosisTool?.curvedPathDidChange()')
 # A drag in progress, and the tool's own move.
 NOT_A_CHANGE = {'cprViewDidUpdateCurvedPath', 'stenosisMoveTransverseSection'}
-# The private steps of the simplification: their callers show the result once.
-STEPS = {'removeCheapestNode': ('removeNode', 'onSliderMove'), 'restoreLastRemovedNode': ('undoLastNodeRemoval', 'onSliderMove')}
+# The private steps of the simplification, and of the Path Assistant: their callers show the result once.
+STEPS = {'removeCheapestNode': ('removeNode', 'onSliderMove'), 'restoreLastRemovedNode': ('undoLastNodeRemoval', 'onSliderMove'),
+         'installTracedPath': ('assistedCurvedPath',)}
 
 functions = {}
 for match in re.finditer(r'^    (?:[@\w(): ]+ )?func (\w+)\(', source, re.M):

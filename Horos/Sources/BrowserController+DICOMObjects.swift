@@ -76,7 +76,7 @@ extension BrowserController {
             let object = (paths[index] as? String).flatMap { DCMObject.object(contentsOfFile: $0) }
             // One DCMPix goes with an RTSTRUCT.
             let pix = HorosObjCException.synchronized(horos_previewPixThumbnails) { horos_previewPix?.object(at: 0) as? DCMPix }
-            pix?.createROIs(fromRTSTRUCT: object)
+            if RTStructInvitation.isAccepted(for: object, on: pix, asksFirst: false) { pix?.createROIs(fromRTSTRUCT: object) }
         }
     }
 

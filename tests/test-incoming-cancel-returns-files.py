@@ -82,8 +82,8 @@ if SWIFT:
     ingest_source = (root / 'Horos/Sources/DatabaseIngest.swift').read_text()
     check('(addedFiles, unindexedFiles) = ingest.indexReturningIDs(' in scan and 'unindexedPaths: unindexed)' in ingest_source,
           'the pass does not ask -addFilesAtPaths: what it left unindexed')
-    check(re.search(r'if addedFiles == nil \{[^\n]*\n\s*disposal\.returnFilesToIncomingDir\(\(filesArray as\? \[String\]\) \?\? \[\]\)\s*'
-                    r'\} else if unindexedFiles\.count != 0 \{[^\n]*\n\s*disposal\.returnFilesToIncomingDir\(unindexedFiles\)', scan),
+    check(re.search(r'if unindexedFiles\.count != 0 \{\s*disposal\.returnFilesToIncomingDir\(unindexedFiles\)\s*'
+                    r'\} else if addedFiles == nil \{\s*disposal\.returnFilesToIncomingDir\(\(filesArray as\? \[String\]\) \?\? \[\]\)', re.sub(r'//[^\n]*', '', scan)),
           'the pass does not return what was not indexed')
     # The @finally of the Objective-C is the code after the attempt.
     tail = scan[scan.find('// @finally'):]

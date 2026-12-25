@@ -286,10 +286,13 @@ public final class SeriesView: NSView {
         //add views
         else if newSize > currentSize {
             let csis = (imageViews?.lastObject as? DCMView)?.copysettingsinseries ?? false
+            // The new views paint or erase as the brush palette has the others do.
+            let erases = (imageViews?.lastObject as? DCMView)?.eraserFlag ?? false
             var i = Int32(truncatingIfNeeded: imageViews?.count ?? 0)
             while i < rows &* columns {
                 let dcmView = DCMView(frame: bounds, imageRows: rows, imageColumns: columns)
                 dcmView.setCOPYSETTINGSINSERIESdirectly(csis)
+                dcmView.eraserFlag = erases
                 addSubview(dcmView)
                 dcmView.tag = Int(i)
                 dcmViewSetPixels(dcmView, dcmPixList, files: dcmFilesList, rois: dcmRoiList, firstImage: 0, level: listType, reset: true)
@@ -316,6 +319,8 @@ public final class SeriesView: NSView {
 
         imageRowsValue = rows
         imageColumnsValue = columns
+
+        (window?.windowController as? ViewerController)?.sessionGraph?.imageTilingDidChange()
 
         if wasVisible { window?.makeKeyAndOrderFront(self) }
 
@@ -419,9 +424,12 @@ public final class SeriesView: NSView {
 
     @objc(setFlippedData:)
     public func setFlippedData(_ value: Bool) {
+        var changed = false
         for case let view as DCMView in imageViewsStorage ?? [] {
+            changed = changed || view.flippedData != value
             view.flippedData = value
         }
+        if changed { NotificationCenter.default.post(name: ShownSliceNumber.changed, object: self) }
     }
 
     @objc(ActivateBlending:blendingFactor:)

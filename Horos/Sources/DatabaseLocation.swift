@@ -12,6 +12,7 @@
 
 import Foundation
 import IsiXPreferences
+import IsiXStorage
 
 /// Which directory a database lives in, for whatever the user pointed at.
 ///
@@ -123,6 +124,12 @@ public final class DatabaseLocation: NSObject {
         NSLog("Database: %@ is no longer opened as this installation's database", directory)
     }
 
+    /// Whether `directory` is Horos's data directory: by the name it is
+    /// reached by, or by its own when that one is the name of a link to it.
+    private class func isHorosDataDirectory(_ directory: String) -> Bool {
+        return [directory, standardized(directory)].contains { ($0 as NSString).lastPathComponent == horosDataDirectoryName }
+    }
+
     /// The Horos database a path the user chose would open, when this
     /// installation has not adopted it, or `nil`. The caller asks before opening.
     @objc(horosDataDirectoryForChosenPath:)
@@ -132,9 +139,17 @@ public final class DatabaseLocation: NSObject {
 
     class func horosDataDirectory(forChosenPath path: String?, adopted: [String]) -> String? {
         guard let resolved = baseDirectory(forPath: path, horosDataAdopted: { _ in true }),
-              (resolved as NSString).lastPathComponent == horosDataDirectoryName,
+              isHorosDataDirectory(resolved),
               isDirectory(resolved), !isAdopted(resolved, in: adopted) else { return nil }
         return resolved
+    }
+
+    /// The Horos database, not adopted, that opening `path` as it is would
+    /// convert, or `nil`. A folder that only holds one opens a database of this
+    /// application beside it, which needs no question.
+    class func horosDataDirectory(openedAtPath path: String?, adopted: [String] = adoptedHorosDirectories()) -> String? {
+        let opened = baseDirectory(forPath: path, horosDataAdopted: { isAdopted($0, in: adopted) })
+        return horosDataDirectory(forChosenPath: path, adopted: adopted) == opened ? opened : nil
     }
 
     /// The `Horos Data` directories an installation that was already running
@@ -147,7 +162,7 @@ public final class DatabaseLocation: NSObject {
         for path in [location] + sourcePaths.map({ Optional($0) }) {
             guard let path, !path.isEmpty,
                   let resolved = baseDirectory(forPath: path, horosDataAdopted: { _ in true }),
-                  (resolved as NSString).lastPathComponent == horosDataDirectoryName,
+                  isHorosDataDirectory(resolved),
                   !isAdopted(resolved, in: found) else { continue }
             found.append(standardized(resolved))
         }
@@ -193,10 +208,7 @@ public final class DatabaseLocation: NSObject {
     /// the images are when they are kept elsewhere.
     @objc(importFolderForDataDirectory:)
     public class func importFolder(forDataDirectory directory: String) -> String {
-        let pointer = (directory as NSString).appendingPathComponent("DBFOLDER_LOCATION")
-        let elsewhere = (try? String(contentsOfFile: pointer, encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let base = (elsewhere?.isEmpty == false ? elsewhere! : directory)
+        let base = DatabaseVolume.dataFolder(ofDatabaseIn: directory) ?? directory
         return (base as NSString).appendingPathComponent("DATABASE.noindex")
     }
     /// The index, which is what makes a directory recognisable as a database.

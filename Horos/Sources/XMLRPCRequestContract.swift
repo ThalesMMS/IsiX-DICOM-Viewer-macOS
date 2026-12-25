@@ -11,6 +11,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import IsiXHTTPServer
 
 /// A fault, in the sense XML-RPC gives the word: the answer to a request the
 /// server parsed but will not carry out. The specification puts it in the
@@ -46,14 +47,16 @@ public final class XMLRPCFault: NSObject {
     }
 
     static func escaped(_ text: String) -> String {
+        // By scalar: a mark after "&" or "<" makes one Character with it.
+        let text = XMLRPCEscaping.withoutForbiddenCharacters(text as NSString) as String
         var escaped = ""
-        escaped.reserveCapacity(text.count)
-        for character in text {
+        escaped.reserveCapacity(text.utf8.count)
+        for character in text.unicodeScalars {
             switch character {
             case "&": escaped += "&amp;"
             case "<": escaped += "&lt;"
             case ">": escaped += "&gt;"
-            default: escaped.append(character)
+            default: escaped.unicodeScalars.append(character)
             }
         }
         return escaped

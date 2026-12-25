@@ -74,6 +74,16 @@ import Testing
         #expect(StudyStateList.shortcutDigit(at: 0) == nil)
         #expect((1...9).map { StudyStateList.shortcutDigit(at: $0) } == Array(1...9))
         #expect(StudyStateList.shortcutDigit(at: 10) == nil)
+        // The row of digits of a French keyboard, and of an Arabic one, types no digit.
+        let french: [(String, UInt16)] = [("&", 18), ("é", 19), ("\"", 20), ("'", 21), ("(", 23), ("§", 22), ("è", 26), ("!", 28), ("ç", 25)]
+        #expect(french.map { StudyStateList.digit(typed: $0.0, keyCode: $0.1) } == Array(1...9))
+        #expect(StudyStateList.digit(typed: "١", keyCode: 18) == 1)
+        #expect(StudyStateList.digit(typed: "à", keyCode: 29) == 0)
+        // A digit typed wins over the place of its key (the keypad, another layout).
+        #expect(StudyStateList.digit(typed: "7", keyCode: 89) == 7)
+        #expect(StudyStateList.digit(typed: "4", keyCode: 18) == 4)
+        #expect(StudyStateList.digit(typed: "a", keyCode: 0) == nil)
+        #expect(StudyStateList.digit(typed: nil, keyCode: 36) == nil)
     }
 
     @Test func coloursAreKeptAsHex() {

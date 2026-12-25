@@ -22,7 +22,8 @@ same synthetic files, each in its own folder:
   of images in subfolders with index and Finder files, on one with a file that
   is not DICOM, an empty one and a missing one; the DICOMDIR must have the same
   attributes (its own UID and the record offsets that follow its length aside),
-  the errors the same domain, code, description, reason and path;
+  the errors the same domain, code, description, reason and path. The reference
+  failed at the file that is not DICOM; now the DICOMDIR is written without it;
 - structured reports: annotations (new, then rewritten in place), window
   states, a report file, a report URL, ROIs through +archiveROIsAsDICOM:, an
   image that has no file, a study without a UID; the reports must have the same
@@ -34,6 +35,18 @@ same synthetic files, each in its own folder:
   source, from a TIFF and from no source, and the refused layouts; the files
   must have the same attributes (new UIDs and the run's date and time aside)
   and the same pixels.
+
+What the application has written differently on purpose since is stated in
+written_now, attribute by attribute, and required: a report states the offset
+its times are in, the birth date of the image's file instead of the study's
+instant read where the computer is, and an image reference beside its text; the
+date of a report's document in that offset; the first version of the ROIs, when
+they are written over with others; an export has the description it was given,
+where the reference left it empty for a character the file's character set
+lacks, and is then in UTF-8; one that is not its source image in place says that
+it is derived, and writes its Rescale Slope of 1 as 1, not as 1.000000; one
+without a DICOM source dates its study. Beside that, +archiveROIsAsDICOM: answers
+the path of the report it wrote, where the reference answered nothing.
 
 Exit 2 without the Debug bundle (a Release bundle in its place counts as none: see
 DEBUG_ONLY_SYMBOL), a Python with pydicom and numpy (HOROS_PYTHON or the local
@@ -50,6 +63,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -854,13 +868,122 @@ def all_files(folder):
     return sorted(str(p.relative_to(folder)) for p in folder.rglob('*') if p.is_file())
 
 
-def first_difference(old, new):
-    if not isinstance(old, list) or not isinstance(new, list):
-        return 'reference %s, current %s' % (str(old)[:300], str(new)[:300])
-    for a, b in zip(old, new):
-        if a != b:
-            return 'reference %s, current %s' % (a, b)
-    return 'reference has %d elements, current %d' % (len(old), len(new))
+def differences(expected, new):
+    """Every element that is not as expected, by its tag path."""
+    if not isinstance(expected, list) or not isinstance(new, list):
+        return 'expected %s, current %s' % (str(expected)[:300], str(new)[:300])
+    one, other = ({row[0]: row[1:] for row in rows} for rows in (expected, new))
+    found = ['%s expected %s, current %s' % (tag, str(one.get(tag, 'none'))[:200], str(other.get(tag, 'none'))[:200])
+             for tag in sorted(set(one) | set(other)) if one.get(tag) != other.get(tag)]
+    return '; '.join(found) or 'the same elements in another order'
+
+
+# --------------------------------------------- what is written otherwise on purpose
+CONTENT = '(0040,A730)'
+TEXT_VALUE = CONTENT + '[0](0040,A160)'
+IN_FILE_BIRTH_DATE = '19700102'  # PatientBirthDate of the files the generator makes
+# The reports of an image whose file is not there, and the ones with a text.
+WITHOUT_FILE = ('annotations-nofile.dcm', 'rois-loose.dcm')
+WITH_TEXT_AND_IMAGE = ('annotations.dcm', 'annotations-first.dcm', 'annotations-2022.dcm', 'windows.dcm')
+LAYOUT_TEXT = 'Saved viewer layout'
+EXPORT_DESCRIPTION = 'Exported ✓ series'  # what the driver describes each export with
+PREDECESSORS = '(0040,A360)'
+
+
+def content_item(rows, index):
+    """The first content item of a report, as the one at `index`."""
+    start = CONTENT + '[0]'
+    return [[CONTENT + '[%d]' % index + row[0][len(start):], *row[1:]] for row in rows if row[0].startswith(start)]
+
+
+def predecessor(rows):
+    """The Predecessor Documents Sequence of a report written over once, whose
+    other rows are `rows`, and where it goes: the version before, of the same
+    class, series and study. Its instance is none of the UIDs named before."""
+    at = next(i for i, row in enumerate(rows) if row[0] > PREDECESSORS)
+    value = {row[0]: row[2] for row in rows}
+    new = {text for row in rows[:at] if row[1] == 'UI' for text in row[2] if text.startswith('<new ')}
+    assert not any(row[1] == 'UI' and text.startswith('<new ') and text not in new for row in rows[at:] for text in row[2] or []), \
+        'a new UID after the predecessors would be counted again'
+    series = PREDECESSORS + '[0](0008,1115)'
+    instance = series + '[0](0008,1199)'
+    return at, [[PREDECESSORS, 'SQ', None], [series, 'SQ', None], [instance, 'SQ', None],
+                [instance + '[0](0008,1150)', 'UI', value['(0008,0016)']], [instance + '[0](0008,1155)', 'UI', ['<new %d>' % len(new)]],
+                [series + '[0](0020,000E)', 'UI', value['(0020,000E)']], [PREDECESSORS + '[0](0020,000D)', 'UI', value['(0020,000D)']]]
+
+
+def at_offset(day, clock, offset):
+    """A local date and time as they are at `offset` (+hhmm): the same instant."""
+    instant = datetime.strptime(day + clock[:6], '%Y%m%d%H%M%S').astimezone()
+    shown = instant.astimezone(datetime.strptime(offset, '%z').tzinfo)
+    return shown.strftime('%Y%m%d'), shown.strftime('%H%M%S') + clock[6:]
+
+
+def written_now(relative, compared):
+    """The rows the application must write for `relative`: the reference's, with
+    each attribute it writes otherwise on purpose."""
+    kind, name = relative.split('/')[0], Path(relative).name
+    rows = [list(row) for row in compared[relative][0]]
+    if kind == 'export':
+        # No case is its source image in place: a secondary capture, another
+        # matrix or none. The sources have no Image Type to keep values of.
+        assert not any(row[0] == '(0008,0008)' for row in rows), 'the reference wrote an Image Type'
+        at = next(i for i, row in enumerate(rows) if row[0] > '(0008,0008)' and not row[0].startswith('(0002,'))
+        rows.insert(at, ['(0008,0008)', 'CS', ['DERIVED', 'SECONDARY']])
+        for row in rows:
+            if row[0] == '(0028,1053)' and row[2] == ['1.000000']:
+                row[2] = ['1']
+            elif row[0] == '(0008,103E)':
+                # The reference left it empty, or wrote it in UTF-8 in a file that declares no character set.
+                assert row[2] in ([''], [EXPORT_DESCRIPTION]), 'the reference wrote the description %r' % row[2]
+                row[2] = [EXPORT_DESCRIPTION]
+            elif row[0] == '(0008,0005)':
+                # No character set of the sources has the check mark: the other texts are converted.
+                row[2] = ['ISO_IR 192']
+        if not any(row[0] == '(0008,0005)' for row in rows):
+            rows.insert(at, ['(0008,0005)', 'CS', ['ISO_IR 192']])
+        if 'nosource' in name or 'tiff' in name or name.startswith('refused-'):
+            # A header of the exporter's own: the date it gave as that of the
+            # acquisition is also that of the study. The
+            # TIFF has one now, the day its file was made.
+            dates = {row[0]: row[2] for row in (compared[relative][1] if 'tiff' in name else rows)}
+            assert 'tiff' not in name or dates['(0008,0022)'] == ['<today>'], dates
+            now = {'(0008,0020)': dates['(0008,0022)'], '(0008,0022)': dates['(0008,0022)'],
+                   '(0008,0030)': dates['(0008,0032)'], '(0008,0032)': dates['(0008,0032)']}
+            for row in rows:
+                row[2] = now.get(row[0], row[2])
+    if kind == 'sr':
+        # The day of birth is the file's, or the one in the study's patient
+        # identifier, which these studies do not have: never the stored
+        # instant, which read further west is the day before.
+        for row in rows:
+            if row[0] == '(0010,0030)':
+                row[2] = [''] if name in WITHOUT_FILE else [IN_FILE_BIRTH_DATE]
+        if name == 'filereport.dcm':
+            # The document's date was that of the clock of its own day, beside
+            # an offset, of the day of the run, that can be another.
+            offset = next(row[2][0] for row in compared[relative][1] if row[0] == '(0008,0201)')
+            day, clock = (next(row for row in rows if row[0] == tag) for tag in ('(0008,0023)', '(0008,0033)'))
+            (day[2][0], clock[2][0]) = at_offset(day[2][0], clock[2][0], offset)
+        if name == 'rois.dcm':
+            at, version = predecessor(rows)
+            rows[at:at] = version
+        if name in WITH_TEXT_AND_IMAGE:
+            # The reference put the image reference below the text, where a
+            # report cannot have one: the text took its name and no image was
+            # written. They are now both in the root: the text as that of the
+            # report without an image, the image as that of the ROIs' report.
+            assert not any('(0008,1199)' in row[0] for row in rows), 'the reference wrote the image beside the text'
+            text = LAYOUT_TEXT if name == 'windows.dcm' else ''.join(
+                value for row in rows if row[0] == TEXT_VALUE for value in row[2])
+            item = content_item(compared['sr/annotations-nofile.dcm'][0], 0)
+            for row in item:
+                if row[0] == TEXT_VALUE:
+                    row[2] = [text]
+            rows = [row for row in rows if not row[0].startswith(CONTENT)]
+            at = next((i for i, row in enumerate(rows) if row[0] > CONTENT), len(rows))
+            rows[at:at] = [[CONTENT, 'SQ', None]] + item + content_item(compared['sr/rois.dcm'][0], 1)
+    return rows
 
 
 def known_uids(files):
@@ -930,6 +1053,16 @@ def main():
                 old, new = legacy[part].get(case), current[part].get(case)
                 if part == 'dicomdir':
                     old, new = plain(old), plain(new)
+                    if case == 'bad':
+                        if (old or {}).get('written') is not False:
+                            failures.append('the reference took the file that is not DICOM: %s' % json.dumps(old))
+                        old = {'written': True, 'error': None}
+                if part == 'sr' and case.startswith('rois'):
+                    # The reference answered nothing, written or not; now the path says that it was.
+                    if old is not None:
+                        failures.append('the reference answered the ROIs archived: %s' % json.dumps(old))
+                    name = 'rois-loose.dcm' if case == 'rois-loose' else 'rois.dcm'
+                    old = {'s': str(out / 'current/sr' / name)}
                 if old != new:
                     failures.append('%s %s answered differently:\n  reference %s\n  current   %s'
                                     % (part, case, json.dumps(old, ensure_ascii=False)[:1500],
@@ -959,10 +1092,11 @@ def main():
         # What each wrote: the same files, the anonymized ones the same bytes,
         # every DICOM the same attributes.
         old_files, new_files = all_files(out / 'legacy'), all_files(out / 'current')
+        old_files = sorted([*old_files, 'dicomdir/bad/DICOMDIR'])  # the reference failed there
         if old_files != new_files:
             failures.append('the files written differ:\n  reference only %s\n  current only   %s'
                             % (sorted(set(old_files) - set(new_files)), sorted(set(new_files) - set(old_files))))
-        common = [f for f in old_files if f in new_files]
+        common = [f for f in old_files if f in new_files and (out / 'legacy' / f).exists()]
         same_bytes = 0
         for relative in common:
             if relative.startswith('anonymize/') and Path(relative).name.startswith('anon_'):
@@ -983,8 +1117,16 @@ def main():
         kinds = {}
         for relative, (old, new) in sorted(compared.items()):
             kinds[relative.split('/')[0]] = kinds.get(relative.split('/')[0], 0) + 1
+            if isinstance(old, list) and isinstance(new, list):
+                old = written_now(relative, compared)
+            if relative.startswith('sr/') and isinstance(new, list):
+                # An attribute added to a report since: the offset its times are in.
+                offset = [row for row in new if row[0] == '(0008,0201)']
+                if len(offset) != 1 or not re.fullmatch(r"[+-][0-9]{4}", ''.join(offset[0][2])):
+                    failures.append('%s: no Timezone Offset From UTC: %s' % (relative, offset))
+                new = [row for row in new if row[0] != '(0008,0201)']
             if old != new:
-                failures.append('%s: the attributes differ: %s' % (relative, first_difference(old, new)))
+                failures.append('%s: the attributes differ: %s' % (relative, differences(old, new)))
         if same_bytes == 0 or kinds.get('sr', 0) == 0 or kinds.get('export', 0) == 0 or kinds.get('dicomdir', 0) == 0:
             failures.append('too little was written to compare: %d anonymized, %s' % (same_bytes, kinds))
 
@@ -999,7 +1141,7 @@ def main():
             raise SystemExit(1)
         print('PASS: %d anonymized files the same bytes (%d cases with their failures), %d DICOMDIRs, %d reports '
               '(read crosswise by both; %d window-state arrays answered nil by -annotations) and %d exports the same '
-              'attributes, as the Objective-C++ of %s wrote them'
+              'attributes, as the Objective-C++ of %s wrote them but for what written_now states'
               % (same_bytes, len(legacy['anonymize']), kinds.get('dicomdir', 0), kinds.get('sr', 0), allowed,
                  kinds.get('export', 0), reference[:9]))
     finally:

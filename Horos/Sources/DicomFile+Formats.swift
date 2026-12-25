@@ -133,7 +133,7 @@ extension DicomFile {
         // truncated file - an interrupted transfer, a full disk - passed here
         // as a series of dim[3] frames, and opening it crashed the viewer.
         // The voxels have to be there, where nifti1_io reads them.
-        let dimensions = withUnsafeBytes(of: header.dim) { Array($0.bindMemory(to: Int16.self)) }
+        let dimensions = header.dimensions
         let needed = NIfTIImportRules.voxelBytes(dimensions: dimensions, bytesPerVoxel: header.bytesPerVoxel)
         let singleFile = magic.1 == UInt8(ascii: "+")
         let offset = NIfTIImportRules.voxelOffset(header.voxOffset, singleFile: singleFile)
@@ -143,26 +143,32 @@ extension DicomFile {
         } else {
             available = (try? FileManager.default.attributesOfItem(atPath: imagePath) as NSDictionary)?.fileSize() ?? 0
         }
-        if needed == 0 || available < UInt64(bitPattern: offset) &+ needed {
+        let start = UInt64(bitPattern: offset)
+        if needed == 0 || available < start || available - start < needed {
             NSLog("---- NIfTI: %@ describes %llu bytes of voxels from byte %lld and holds %llu; not indexed",
                   (path as NSString).lastPathComponent, needed, offset, available)
             return -1
         }
 
-        let name = ImportedText.cleaned((path as NSString).lastPathComponent as NSString)! as String
         // The study, the series and the image are this file's own: named after the file alone,
         // subject1/brain.nii and subject2/brain.nii were one series.
-        let fileKey = FileIdentity.key(forPath: path)
-        let stem = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
-        serieID = "\(stem)-\(fileKey)"
+        let names = ImportFormats.VolumeNames(storedName: (path as NSString).lastPathComponent, pathKey: FileIdentity.key(forPath: path),
+                                              arrivedAs: NamedFile(path).name)
+        serieID = names.seriesID
         horos_width = Int(header.dim.1)
         horos_height = Int(header.dim.2)
-        horos_numberOfFrames = Int(header.dim.3)
+        let stack = VolumeStack(dimensions: dimensions)
+        horos_numberOfFrames = stack.frames
         horos_numberOfSeries = 1
-        storeElements(studyID: "\(name)-\(fileKey)", study: stem,
+        storeElements(studyID: names.studyID, study: names.title,
                       date: attributes?.object(forKey: FileAttributeKey.creationDate) as? NSDate ?? NSDate(),
-                      modality: "NIfTI", patientID: name, name: name, fileType: "NIfTI")
-        storeSeries(seriesID: serieID ?? "", description: name, sopUID: "\(name)-\(fileKey)", imageID: "\(name)-\(fileKey)")
+                      modality: "NIfTI", patientID: names.patientID, name: names.patientName, fileType: "NIfTI")
+        storeSeries(seriesID: names.seriesID, description: names.title, sopUID: names.imageID, imageID: names.imageID)
+        // The transforms are the library's, which works them out from the file.
+        let image = HorosNIfTIImageRead(path)
+        defer { if let image { HorosNIfTIImageFree(image) } }
+        let parameters = image.map { HorosNIfTIGetParameters($0) } ?? HorosNIfTIParameters()
+        storeStack(stack, sliceLocations: NIfTIImportRules.sliceLocations(of: stack) { header.geometry(parameters, slice: $0) })
         return 0
     }
 
@@ -223,30 +229,7 @@ extension DicomFile {
     }
 
     @objc(PDFImageRep) func pdfImageRep() -> NSPDFImageRep! {
-        let manager = FileManager.default
-        let folder = (manager.tmpDirPath() as NSString).appendingPathComponent("dicomsr_osirix")
-        manager.confirmDirectory(atPath: folder)
-        let fileName = ((horos_filePath ?? "") as NSString).lastPathComponent
-        let htmlpath = ((folder as NSString).appendingPathComponent(fileName) as NSString).appendingPathExtension("xml") ?? ""
-        let resources = Bundle.main.resourcePath ?? ""
-
-        if !manager.fileExists(atPath: htmlpath) {
-            let task = Process()
-            task.environment = ["DCMDICTPATH": (resources as NSString).appendingPathComponent("/dicom.dic")]
-            task.launchPath = (resources as NSString).appendingPathComponent("/dsr2html")
-            task.arguments = ["+X1", "--unknown-relationship", "--ignore-constraints", "--ignore-item-errors",
-                              "--skip-invalid-items", horos_filePath ?? "", htmlpath]
-            var taskError: NSError?
-            if !HorosRunTaskUntilExit(task, 60, &taskError) {
-                NSLog("****** dsr2html failed: %@", taskError?.localizedDescription ?? "(null)")
-            }
-        }
-
-        let pdfPath = (htmlpath as NSString).appendingPathExtension("pdf") ?? ""
-        if !manager.fileExists(atPath: pdfPath),
-           case .failure(let error)? = DecompressService.shared?.updateReportPDF(atPath: htmlpath, timeout: 10) {
-            NSLog("****** Decompress pdfFromURL failed: %@", "\(error)")
-        }
+        guard let pdfPath = StructuredReportRenderer.pdf(for: horos_filePath) else { return nil }
         return (NSData(contentsOfFile: pdfPath) as Data?).flatMap { NSPDFImageRep(data: $0) }
     }
 

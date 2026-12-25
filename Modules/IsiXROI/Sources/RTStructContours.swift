@@ -80,7 +80,7 @@ public enum RTStructContours {
         public let orientation: [Float]
         /// The pixel spacing: across a row (Pixel Spacing's second value), then down a column.
         public let spacingX: Float, spacingY: Float
-        /// How far from the plane a contour's first point may be and lie on it.
+        /// Maximum allowed distance in mm for every vertex.
         public let criterion: Float
 
         /// Nil for a plane whose pixels have no size.
@@ -96,20 +96,43 @@ public enum RTStructContours {
             o.append((-(o[2] * o[4])).addingProduct(o[1], o[5]))
             o.append((-(o[0] * o[5])).addingProduct(o[2], o[3]))
             o.append((-(o[1] * o[3])).addingProduct(o[0], o[4]))
+            let normalLength = (o[6] * o[6] + o[7] * o[7] + o[8] * o[8]).squareRoot()
+            guard normalLength.isFinite, normalLength > 0 else { return nil }
+            for axis in 6...8 { o[axis] /= normalLength }
             orientation = o
             var limit = Float(Double(thickness) * 0.4)
             if limit <= 0 { limit = 0.1 }
             criterion = limit
         }
 
-        /// The image's origin, as the ROI takes it.
-        public var origin: CGPoint { CGPoint(x: CGFloat(x), y: CGFloat(y)) }
+        /// The image's origin as a ROI keeps it: the image position along
+        /// the row and along the column. A ROI pasted or read from a file is
+        /// moved by the difference between two of these.
+        public var origin: CGPoint {
+            let position = [Double(x), Double(y), Double(z)]
+            func along(_ axis: Int) -> Double { (0..<3).reduce(0) { $0 + position[$1] * Double(orientation[axis + $1]) } }
+            return CGPoint(x: along(0), y: along(3))
+        }
 
-        /// Whether a point (patient coordinates, mm) is on this plane: nearer to it than the criterion.
-        public func contains(_ px: Float, _ py: Float, _ pz: Float) -> Bool {
+        private func distance(_ px: Float, _ py: Float, _ pz: Float) -> Float {
             let t0 = px - x, t1 = py - y, t2 = pz - z
-            let distance = abs((t1 * orientation[7]).addingProduct(t0, orientation[6]).addingProduct(t2, orientation[8]))
-            return distance < criterion
+            return abs((t1 * orientation[7]).addingProduct(t0, orientation[6]).addingProduct(t2, orientation[8]))
+        }
+
+        /// Whether a point (patient coordinates, mm) is on this plane.
+        public func contains(_ px: Float, _ py: Float, _ pz: Float) -> Bool {
+            distance(px, py, pz) < criterion
+        }
+
+        /// The farthest vertex determines the fit, independent of winding and starting point.
+        fileprivate func contourDistance(_ coordinates: [Float]) -> Float? {
+            var farthest: Float = 0
+            for i in stride(from: 0, to: coordinates.count, by: 3) {
+                let d = distance(coordinates[i], coordinates[i + 1], coordinates[i + 2])
+                guard d < criterion else { return nil }
+                farthest = max(farthest, d)
+            }
+            return farthest
         }
 
         /// `count` points (x, y, z each in `coordinates`) in the image's pixels, where
@@ -128,6 +151,56 @@ public enum RTStructContours {
             }
             return result
         }
+    }
+
+    /// A referenced image with its position in the original fetch result.
+    public struct Image {
+        public let index: Int
+        public let plane: Plane
+        fileprivate let seriesUID: String
+        fileprivate let frameUID: String?
+        fileprivate let sopUID: String?
+
+        public init(index: Int, plane: Plane, seriesUID: String, frameUID: String?, sopUID: String?) {
+            self.index = index
+            self.plane = plane
+            self.seriesUID = seriesUID
+            self.frameUID = frameUID
+            self.sopUID = sopUID
+        }
+    }
+
+    private struct Stack: Hashable {
+        let seriesUID: String
+        let frameUID: String?
+    }
+
+    /// A contour can explicitly reference several images. Only infer a single
+    /// closest slice per stack when there is no image reference sequence.
+    public static func matchingImages(for coordinates: [Float], in images: [Image],
+                                      frameUID: String?, referencedSOPs: Set<String>?) -> [Image] {
+        guard !coordinates.isEmpty, coordinates.count.isMultiple(of: 3) else { return [] }
+        var explicit: [Image] = []
+        var nearest: [Stack: (image: Image, distance: Float)] = [:]
+        for image in images {
+            if let frameUID, !frameUID.isEmpty, frameUID != image.frameUID { continue }
+            if let referencedSOPs {
+                guard let uid = image.sopUID, referencedSOPs.contains(uid),
+                      image.plane.contourDistance(coordinates) != nil else { continue }
+                explicit.append(image)
+                continue
+            }
+            guard let distance = image.plane.contourDistance(coordinates) else { continue }
+            let stack = Stack(seriesUID: image.seriesUID, frameUID: image.frameUID)
+            if let best = nearest[stack] {
+                // Resolve midpoints consistently even if the database changes its fetch order.
+                if distance > best.distance { continue }
+                if distance == best.distance, (image.sopUID ?? "") >= (best.image.sopUID ?? "") { continue }
+            }
+            nearest[stack] = (image, distance)
+        }
+        if referencedSOPs != nil { return explicit }
+        return nearest.values.map(\.image).sorted { $0.index < $1.index }
     }
 }
 

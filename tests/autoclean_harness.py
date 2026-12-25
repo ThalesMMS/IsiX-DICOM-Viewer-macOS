@@ -6,7 +6,12 @@ the DicomDatabase+Clean.swift of an earlier revision, on real SQLite stores,
 with the real N2ManagedObjectContext (tests/n2_database_harness.py builds
 N2ManagedDatabase into a library) and these stand-ins for the rest of the
 application. Filesystem capacity is injected: `capacityOverride` answers it, or
-`capacityMode`. A driver is Objective-C++ text put after SWIFT_IMPL, with a
+`capacityMode`. `whenJudged` runs as a study is read for the rules, and `logsAsked` is
+what the pass last asked of the log entries, of which there are none. The messages of the alert panels go to `alerts`, in the order they
+show; an alert closes at once. The image keeps
+its path under the name the data model of the application stores it with, because
+the cleanup also asks the store for it. The database is the default one of the
+preferences, to which the rules apply, unless the driver sets `baseDirPath`. A driver is Objective-C++ text put after SWIFT_IMPL, with a
 `void harness_main(int argc, char **argv)`, ending in harness_defaults.OBJC.
 """
 from pathlib import Path
@@ -15,6 +20,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import isix_modules  # noqa: E402
 import n2_database_harness  # noqa: E402
 
 SWIFT_HEADER = r'''
@@ -51,6 +57,15 @@ void _N2LogExceptionImpl(NSException *e, BOOL logStack, const char *pf);
 - (void)exitOperation;
 @end
 #import "N2ManagedDatabase.h"
+// The files that wait in the delete queue: the driver's `queuedFiles`.
+@interface QueuedFiles : NSObject
+@property(class, readonly) NSArray<NSString *> *paths;
+// Those a DICOM send has yet to read: the driver's `filesBeingSent`.
+@property(class, readonly) NSArray<NSString *> *sending;
++ (void)addFile:(NSString *)path NS_SWIFT_NAME(add(_:));
+// Those of `files` that records of the index name: the driver's `stillNamed`, nil when it cannot be asked.
++ (NSSet<NSString *> *)namedAmong:(NSArray<NSString *> *)files NS_SWIFT_NAME(named(among:));
+@end
 @interface DicomStudy : NSManagedObject
 @property(retain) NSNumber *lockedStudy;
 @property(retain) NSString *comment, *comment2, *comment3, *comment4, *name, *studyName, *patientID, *patientUID;
@@ -62,8 +77,10 @@ void _N2LogExceptionImpl(NSException *e, BOOL logStack, const char *pf);
 @end
 @interface DicomSeries : NSManagedObject
 @property(retain) NSSet *images;
+@property(retain) DicomStudy *study;
 @end
 @interface DicomImage : NSManagedObject
+@property(retain) DicomSeries *series;
 - (NSString *)completePath;
 - (void)setCompletePath:(NSString *)completePath;
 - (NSNumber *)inDatabaseFolder;
@@ -72,6 +89,7 @@ void _N2LogExceptionImpl(NSException *e, BOOL logStack, const char *pf);
 @interface DicomDatabase : NSObject { NSRecursiveLock *_cleanLock; BOOL _isLocal; }
 @property(retain) N2ManagedObjectContext *managedObjectContext;
 @property(retain) NSString *dataBaseDirPath;
+@property(retain, nonatomic) NSString *baseDirPath;
 @property(readonly) NSString *sqlFilePath;
 @property BOOL isReadOnly;
 + (NSArray *)allDatabases;
@@ -83,6 +101,7 @@ void _N2LogExceptionImpl(NSException *e, BOOL logStack, const char *pf);
 - (id)privateQueueIndependentDatabase;
 - (void)performBlockAndWait:(void (^)(void))block;
 - (id)studyEntity;
+- (NSEntityDescription *)seriesEntity;
 - (id)logEntryEntity;
 - (NSArray *)objectsForEntity:(id)entity;
 - (NSArray *)objectsForEntity:(id)entity predicate:(NSPredicate *)predicate;
@@ -102,13 +121,23 @@ SWIFT_IMPL = r'''
 #include <errno.h>
 NSString *const _O2AddToDBAnywayNotification=@"refresh1", *const _O2AddToDBAnywayCompleteNotification=@"refresh2", *const OsirixAddToDBNotification=@"refresh3", *const OsirixAddToDBCompleteNotification=@"refresh4";
 static BOOL rejectDeletion, rejectEligibility;
-static int measurements, capacityMode;
+static int measurements, capacityMode, storageWarnings;
 static NSString *fixtureDirectory;
 static NSDictionary *(^capacityOverride)(void);
-static NSMutableArray *deletedStudies;
+static NSMutableArray *deletedStudies, *alerts;
+static NSArray *queuedFiles, *filesBeingSent;
+static NSSet *(^stillNamed)(NSArray *files);
 static NSThread *deletingThread;
+static void (^whenJudged)(void);
+static NSPredicate *logsAsked;
 static void check(BOOL ok, NSString *message) { if (!ok) { NSLog(@"FAIL: %@",message); exit(1); } }
 void _N2LogExceptionImpl(NSException *e, BOOL logStack, const char *pf) { NSLog(@"Exception: %@", e); }
+@implementation QueuedFiles
++ (NSArray<NSString *> *)paths { return queuedFiles ?: @[]; }
++ (NSArray<NSString *> *)sending { return filesBeingSent ?: @[]; }
++ (NSSet<NSString *> *)namedAmong:(NSArray<NSString *> *)files { return stillNamed ? stillNamed(files) : [NSSet set]; }
++ (void)addFile:(NSString *)path { queuedFiles=[[queuedFiles ?: @[] arrayByAddingObject:path] retain]; } // the caller may drain its pool
+@end
 @interface NSFileManager (CapacityFixture)
 - (NSDictionary *)fixtureAttributes:(NSString *)path error:(NSError **)error;
 @end
@@ -118,7 +147,7 @@ void _N2LogExceptionImpl(NSException *e, BOOL logStack, const char *pf) { NSLog(
     measurements++;
     if (capacityOverride) return capacityOverride();
     if (capacityMode==1 && measurements>1) return nil;
-    return @{NSFileSystemSize:@(1000ULL*1024*1024), NSFileSystemFreeSize:@(((capacityMode==2 && measurements>1) || (capacityMode==3 && measurements>2) ? 200ULL:0ULL)*1024*1024)};
+    return @{NSFileSystemSize:@(1000ULL*1024*1024), NSFileSystemFreeSize:@(((capacityMode==2 && measurements>1) || (capacityMode==3 && measurements>3) ? 200ULL:0ULL)*1024*1024)};
 }
 @end
 @implementation AppController
@@ -134,9 +163,9 @@ void _N2LogExceptionImpl(NSException *e, BOOL logStack, const char *pf) { NSLog(
 + (NSInteger)defaultResponse { return HorosAlertDefaultResponse; }
 + (NSInteger)alternateResponse { return HorosAlertAlternateResponse; }
 + (NSInteger)otherResponse { return HorosAlertOtherResponse; }
-+ (NSInteger)runWithTitle:(NSString *)t message:(NSString *)m defaultButton:(NSString *)d alternateButton:(NSString *)a otherButton:(NSString *)o { return NSAlertDefaultReturn; }
++ (NSInteger)runWithTitle:(NSString *)t message:(NSString *)m defaultButton:(NSString *)d alternateButton:(NSString *)a otherButton:(NSString *)o { [alerts addObject:m]; return NSAlertDefaultReturn; }
 + (NSInteger)runInformationalWithTitle:(NSString *)t message:(NSString *)m defaultButton:(NSString *)d alternateButton:(NSString *)a otherButton:(NSString *)o { return NSAlertDefaultReturn; }
-+ (NSInteger)runCriticalWithTitle:(NSString *)t message:(NSString *)m defaultButton:(NSString *)d alternateButton:(NSString *)a otherButton:(NSString *)o { return NSAlertDefaultReturn; }
++ (NSInteger)runCriticalWithTitle:(NSString *)t message:(NSString *)m defaultButton:(NSString *)d alternateButton:(NSString *)a otherButton:(NSString *)o { [alerts addObject:m]; return NSAlertDefaultReturn; }
 @end
 @implementation NSThread (TestOperations)
 - (void)enterOperation {} - (void)enterOperationIgnoringLowerLevels {} - (void)exitOperation {}
@@ -150,6 +179,7 @@ void _N2LogExceptionImpl(NSException *e, BOOL logStack, const char *pf) { NSLog(
 - (NSString *)comment {
     if (rejectEligibility && [self.patientUID isEqual:@"patient0002"])
         [NSException raise:@"FixtureEligibilityFailure" format:@"Cannot evaluate study comments"];
+    if (whenJudged) whenJudged();
     [self willAccessValueForKey:@"comment"];
     NSString *comment=[self primitiveValueForKey:@"comment"];
     [self didAccessValueForKey:@"comment"];
@@ -177,23 +207,23 @@ void _N2LogExceptionImpl(NSException *e, BOOL logStack, const char *pf) { NSLog(
 }
 @end
 @implementation DicomSeries
-@dynamic images;
+@dynamic images, study;
 @end
 @interface DicomImage ()
 @property(retain) NSNumber *inDatabaseFolder;
 @end
 @implementation DicomImage
-@dynamic inDatabaseFolder;
+@dynamic inDatabaseFolder, series;
 - (NSString *)completePath {
-    [self willAccessValueForKey:@"completePath"];
-    NSString *path=[self primitiveValueForKey:@"completePath"];
-    [self didAccessValueForKey:@"completePath"];
+    [self willAccessValueForKey:@"pathString"];
+    NSString *path=[self primitiveValueForKey:@"pathString"];
+    [self didAccessValueForKey:@"pathString"];
     return path.isAbsolutePath ? path : [fixtureDirectory stringByAppendingPathComponent:path];
 }
 - (void)setCompletePath:(NSString *)completePath {
-    [self willChangeValueForKey:@"completePath"];
-    [self setPrimitiveValue:completePath forKey:@"completePath"];
-    [self didChangeValueForKey:@"completePath"];
+    [self willChangeValueForKey:@"pathString"];
+    [self setPrimitiveValue:completePath forKey:@"pathString"];
+    [self didChangeValueForKey:@"pathString"];
 }
 @end
 @interface DicomDatabase (UnderTest)
@@ -205,8 +235,9 @@ void _N2LogExceptionImpl(NSException *e, BOOL logStack, const char *pf) { NSLog(
 - (void)initiateCleanUnlessAlreadyCleaning;
 @end
 @implementation DicomDatabase
-@synthesize managedObjectContext, dataBaseDirPath, isReadOnly;
+@synthesize managedObjectContext, dataBaseDirPath, baseDirPath, isReadOnly;
 - (id)init { if ((self=[super init])) { _cleanLock=[NSRecursiveLock new]; self.isLocal=YES; } return self; }
+- (NSString *)baseDirPath { return baseDirPath ?: @"/Default database/IsiX Data"; } // where SWIFT_MAIN puts the default one
 - (NSString *)sqlFilePath { return self.dataBaseDirPath; }
 + (NSArray *)allDatabases { return @[]; }
 - (BOOL)isLocal { return _isLocal; }
@@ -220,10 +251,11 @@ void _N2LogExceptionImpl(NSException *e, BOOL logStack, const char *pf) { NSLog(
 - (BOOL)tryLock { return [self.managedObjectContext tryLock]; }
 - (void)unlock { [self.managedObjectContext unlock]; }
 - (id)logEntryEntity { return @"LogEntry"; }
-- (NSArray *)objectsForEntity:(id)entity predicate:(NSPredicate *)predicate { return @[]; }
+- (NSArray *)objectsForEntity:(id)entity predicate:(NSPredicate *)predicate { [logsAsked release]; logsAsked=[predicate retain]; return @[]; }
 - (id)studyEntity { return @"Study"; }
+- (NSEntityDescription *)seriesEntity { return self.managedObjectContext.persistentStoreCoordinator.managedObjectModel.entitiesByName[@"Series"]; }
 - (NSArray *)objectsForEntity:(id)entity { return [self.managedObjectContext executeFetchRequest:[NSFetchRequest fetchRequestWithEntityName:entity] error:NULL]; }
-- (void)updateStorageAvailabilityWarning {}
+- (void)updateStorageAvailabilityWarning { storageWarnings++; }
 @end
 @implementation DicomDatabase (SwiftIvars)
 - (NSRecursiveLock *)cleanLock { return _cleanLock; }
@@ -245,11 +277,40 @@ static int remoteSpaceCleans, remoteOldStuffCleans, remoteInitiations;
 SWIFT_MAIN = r'''import Foundation
 enum ProtectedMode { static var isActive: Bool { false }; static func skip(_ what: String) {} }
 extension NotificationCenter { func postNotificationOnMainThread(name: NSString, object: Any?, userInfo: NSDictionary?) { post(name: Notification.Name(name as String), object: object, userInfo: userInfo as? [AnyHashable: Any]) } }
+// The reader of the ROI reports: a file of the driver with this text is a report without ROIs.
+enum DicomFile { static func isEmptiedROIReport(_ path: String) -> Bool { (try? String(contentsOfFile: path, encoding: .utf8)) == "emptied" } }
 final class ProcessGraph: Sendable {
     static let process = ProcessGraph()
     var preferences: UserDefaults { .standard }
     var isSessionInactive: Bool { false }
+    @MainActor var currentBrowser: BrowserStandIn? { BrowserStandIn.shown }
+    var deleteQueue: BrowserStandIn.DeleteQueue? { BrowserStandIn.DeleteQueue() }
 }
+// What the index answers about the files its records name: in the application the enum is with the
+// delete queue, whose test runs it over the data model. No record names a deleted file unless the driver says so.
+enum IndexedDataFiles {
+    static func stillNamed(among files: [String], inDatabaseAt folder: String?) -> Set<String>? { QueuedFiles.named(among: files) }
+}
+// The browser, for its delete queue, which holds the driver's `queuedFiles`: a start of the
+// deletion goes to the driver as a notification.
+@MainActor final class BrowserStandIn {
+    struct DeleteQueue: Sendable {
+        func startDeletion(in folder: @escaping @Sendable () -> String?, report: @escaping @Sendable ([String]) -> Void) {
+            NotificationCenter.default.post(name: Notification.Name("HarnessQueuedDeletion"), object: nil)
+        }
+        func takeBackSavedQueue(in folder: String?) {}
+        func waitingFiles(in folder: String) -> Set<String> { Set(QueuedFiles.paths) }
+        let filesBeingSent: @Sendable () -> Set<String> = { Set(QueuedFiles.sending) }
+        func add(_ file: String, in folder: String?) { QueuedFiles.add(file) }
+    }
+    struct TransferState: Sendable { let deleteQueue = DeleteQueue() }
+    struct Deletion { func showFailures(_ failures: [String]) {} }
+    static let shown = BrowserStandIn()
+    nonisolated let transferState = TransferState()
+    nonisolated var horos_databaseBaseDirPath: String? { nil }
+    let deletion = Deletion()
+}
+func onMainActor(_ body: @escaping @MainActor @Sendable () -> Void) { DispatchQueue.main.async(execute: body) }
 func onMainRunLoop(_ body: @escaping @MainActor @Sendable () -> Void) {
     let mainRunLoop = CFRunLoopGetMain()
     CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) { MainActor.assumeIsolated(body) }
@@ -262,6 +323,8 @@ enum ActivityThread {
         thread.start()
     }
 }
+UserDefaults.standard.set(1, forKey: "DEFAULT_DATABASELOCATION")
+UserDefaults.standard.set("/Default database", forKey: "DEFAULT_DATABASELOCATIONURL")
 '''
 
 # Keeps the scheduler's actor busy, so that a test can see what does not wait for it.
@@ -279,12 +342,18 @@ nonisolated(unsafe) let schedulerReleased = DispatchSemaphore(value: 0)
 @_cdecl("harness_release_scheduler") func releaseScheduler() { schedulerReleased.signal() }
 '''
 
-CURRENT_SOURCES = (ROOT / 'Horos/Sources/DicomDatabase+Clean.swift', ROOT / 'Horos/Sources/DatabaseCleanupService.swift')
+CURRENT_SOURCES = tuple(ROOT / 'Horos/Sources' / name for name in (
+    'DicomDatabase+Clean.swift', 'DatabaseCleanupService.swift', 'StudyContentPredicates.swift',
+    'DatabaseLocation.swift', 'DatabaseLocation+Default.swift', 'StorageLocations+Channel.swift'))
 
 
 def library(folder):
-    """The N2ManagedDatabase library in `folder`/n2, built once per test."""
-    return n2_database_harness.library(Path(folder) / 'n2')
+    """The N2ManagedDatabase library in `folder`/n2, built once per test, with
+    the module that says which folder a database is in."""
+    built, archives = n2_database_harness.library(Path(folder) / 'n2')
+    storage = isix_modules.build_module('IsiXStorage', built / 'modules', ['-target', 'arm64-apple-macos15.0'])
+    # Whole: the linker leaves out a category of a class it knows, as of NSString.
+    return built, archives + ['-Xlinker', '-force_load', '-Xlinker', str(storage)]
 
 
 def compile_objc(folder, driver, library_folder):

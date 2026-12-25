@@ -103,7 +103,11 @@ final class DCMTKSeriesQueryNode: DCMTKQueryNode, @unchecked Sendable {
         childrenLock.lock(); defer { childrenLock.unlock() }
         if childrenStorage == nil { childrenStorage = NSMutableArray() }
         guard let response else { return }
-        childrenStorage?.add(child(DCMTKImageQueryNode.self, from: response))
+        insert(child(DCMTKImageQueryNode.self, from: response))
+    }
+
+    override var duplicateKey: [NSObject]? {
+        ["SERIES" as NSString, (studyInstanceUIDValue ?? "") as NSString, (uidValue ?? "") as NSString]
     }
 
     // MARK: What a DicomSeries answers

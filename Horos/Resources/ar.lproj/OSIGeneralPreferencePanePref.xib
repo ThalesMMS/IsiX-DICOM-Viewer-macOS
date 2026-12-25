@@ -31,7 +31,7 @@
                             <rect key="frame" x="2" y="0.0" width="684" height="69"/>
                             <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
                             <subviews>
-                                <button toolTip="قم بالاتصال بـ IsiX DICOM Viewer والتحقق من أحدث إصدار" id="535">
+                                <button toolTip="يقرأ التفضيلات من هذا العنوان في كل مرة يبدأ فيها IsiX." id="535">
                                     <rect key="frame" x="15" y="43" width="395" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <buttonCell key="cell" type="check" title="مزامنة التفضيلات عند البدء مع عنوان URL هذا:" bezelStyle="regularSquare" imagePosition="left" alignment="left" scrollable="YES" lineBreakMode="clipping" inset="2" id="536">
@@ -149,7 +149,7 @@
                             <rect key="frame" x="2" y="2" width="684" height="37"/>
                             <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
                             <subviews>
-                                <button toolTip="قم بالاتصال بـ IsiX DICOM Viewer والتحقق من أحدث إصدار" id="171">
+                                <button toolTip="يسمح لنافذة البيانات الوصفية بتغيير السمات المخزنة في ملفات DICOM." id="171">
                                     <rect key="frame" x="15" y="11" width="405" height="18"/>
                                     <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMinY="YES"/>
                                     <buttonCell key="cell" type="check" title="السماح بتحرير DICOM. انظر نافذة البيانات الأساسية." bezelStyle="regularSquare" imagePosition="left" alignment="left" scrollable="YES" lineBreakMode="clipping" inset="2" id="184">

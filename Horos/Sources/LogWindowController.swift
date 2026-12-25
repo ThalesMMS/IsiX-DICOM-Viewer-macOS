@@ -121,14 +121,29 @@ public final class LogWindowController: NSWindowController {
             savePanel.nameFieldStringValue = filename
         }
 
-        savePanel.begin { result in
+        savePanel.begin { [weak self] result in
             if result != .OK {
                 return
             }
 
             if let url = savePanel.url {
-                try? csv.write(to: url, atomically: true, encoding: String.Encoding.utf8.rawValue)
+                do {
+                    try csv.write(to: url, atomically: true, encoding: String.Encoding.utf8.rawValue)
+                } catch {
+                    NSLog("---- the network logs were not exported: %@", LogText.error(error))
+                    Self.present(error, over: self?.window)
+                }
             }
+        }
+    }
+
+    /// Says why the file was not written: over the window of the logs, or by
+    /// itself when that was closed while the panel was open.
+    private static func present(_ error: any Error, over window: NSWindow?) {
+        if let window, window.isVisible {
+            NSAlert(error: error).beginSheetModal(for: window)
+        } else {
+            onMainRunLoop { _ = NSAlert(error: error).runModal() }
         }
     }
 

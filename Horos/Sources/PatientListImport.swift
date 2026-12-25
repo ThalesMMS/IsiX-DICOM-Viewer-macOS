@@ -206,34 +206,50 @@ public final class PatientListMatching: NSObject {
     ///
     /// - An identifier equal to a candidate's patient ID decides: every study
     ///   of that patient ID, whatever the name, which is then checked.
+    /// - Patients of different institutions may have the same patient ID. When
+    ///   its studies have different names, only those with the listed name are
+    ///   chosen, none if no name is that one. When they have one name but are
+    ///   stored as several patients, who may be one person with a corrected
+    ///   birth date, they are all kept. Both need confirmation.
     /// - An identifier that no candidate has is not replaced by a name match:
     ///   the name candidates are offered, and the entry is not included
     ///   without confirmation.
     /// - Without an identifier, the name must have the same words as the
     ///   patient's (order and initials aside); several patients of that name
     ///   are never joined, and the entry needs confirmation.
+    ///
+    /// The age and the sex are checked against every chosen study: the
+    /// candidates come in no particular order, and the decision does not depend
+    /// on it.
     @objc public static func decide(entry: PatientListEntry, candidates: [[String: Any]], now: Date) -> PatientListDecision {
         let decision = PatientListDecision()
         if entry.confidence < 0.9 {
             decision.warnings.append(NSLocalizedString("Text recognition was unsure of this line.", comment: "Patient list import"))
         }
         func id(_ c: [String: Any]) -> String { key((c["patientID"] as? String) ?? "") }
+        func name(_ c: [String: Any]) -> Set<String> { words((c["name"] as? String) ?? "") }
+        let wanted = words(entry.name)
         var chosen: [Int] = []
         if let identifier = entry.identifier.map(key), !identifier.isEmpty {
-            chosen = candidates.indices.filter { id(candidates[$0]) == identifier }
-            if chosen.isEmpty {
+            let found = candidates.indices.filter { id(candidates[$0]) == identifier }
+            if found.isEmpty {
                 decision.warnings.append(NSLocalizedString("No local study has this identifier.", comment: "Patient list import"))
             } else {
                 decision.matchedByIdentifier = true
-                let names = Set(chosen.map { words((candidates[$0]["name"] as? String) ?? "") })
-                if !names.contains(words(entry.name)) {
+                let named = found.filter { name(candidates[$0]) == wanted }
+                let names = Set(found.map { name(candidates[$0]) })
+                let patients = Set(found.map { key((candidates[$0]["patientUID"] as? String) ?? "") })
+                chosen = names.count > 1 ? named : found
+                if named.isEmpty {
                     decision.warnings.append(NSLocalizedString("The name differs from the one stored for this identifier.", comment: "Patient list import"))
+                }
+                if names.count > 1 || patients.count > 1 {
+                    decision.warnings.append(NSLocalizedString("Several patients have this identifier.", comment: "Patient list import"))
                 }
             }
         }
-        if chosen.isEmpty {
-            let wanted = words(entry.name)
-            let byName = candidates.indices.filter { !wanted.isEmpty && words((candidates[$0]["name"] as? String) ?? "") == wanted }
+        if !decision.matchedByIdentifier {
+            let byName = candidates.indices.filter { !wanted.isEmpty && name(candidates[$0]) == wanted }
             let patients = Set(byName.map { id(candidates[$0]) + "|" + ((candidates[$0]["patientUID"] as? String) ?? "") })
             if patients.count > 1 {
                 decision.warnings.append(NSLocalizedString("Several patients have this name; none was chosen.", comment: "Patient list import"))
@@ -245,23 +261,25 @@ public final class PatientListMatching: NSObject {
             }
         }
         decision.studies = chosen.map { NSNumber(value: $0) }
-        // Included by itself only when the identifier and the name agree.
-        decision.include = decision.matchedByIdentifier && !chosen.isEmpty && decision.warnings.isEmpty
 
-        if let first = chosen.first {
-            let candidate = candidates[first]
-            if entry.age >= 0, let birth = candidate["dateOfBirth"] as? Date {
-                let years = Calendar(identifier: .gregorian).dateComponents([.year], from: birth, to: now).year ?? -1
-                if years >= 0 && abs(years - entry.age) > 1 {
-                    decision.warnings.append(NSLocalizedString("The age differs from the stored birth date.", comment: "Patient list import"))
-                }
-            } else if entry.age >= 0 {
-                decision.warnings.append(NSLocalizedString("No birth date is stored to check the age.", comment: "Patient list import"))
-            }
-            if let sex = entry.sex, let stored = (candidate["sex"] as? String)?.uppercased().first.map(String.init),
-               stored == "M" || stored == "F", stored != sex {
-                decision.warnings.append(NSLocalizedString("The sex differs from the stored one.", comment: "Patient list import"))
-            }
+        let births = chosen.compactMap { candidates[$0]["dateOfBirth"] as? Date }
+        if entry.age >= 0, births.contains(where: { birth in
+            let years = Calendar(identifier: .gregorian).dateComponents([.year], from: birth, to: now).year ?? -1
+            return years >= 0 && abs(years - entry.age) > 1
+        }) {
+            decision.warnings.append(NSLocalizedString("The age differs from the stored birth date.", comment: "Patient list import"))
+        }
+        if let sex = entry.sex, chosen.contains(where: { index in
+            let stored = (candidates[index]["sex"] as? String)?.uppercased().first.map(String.init)
+            return (stored == "M" || stored == "F") && stored != sex
+        }) {
+            decision.warnings.append(NSLocalizedString("The sex differs from the stored one.", comment: "Patient list import"))
+        }
+        // Included by itself only when the identifier, the name, the age and the sex agree.
+        decision.include = decision.matchedByIdentifier && !chosen.isEmpty && decision.warnings.isEmpty
+        // Said, but no reason to leave out a patient whose identifier and name agree.
+        if entry.age >= 0, !chosen.isEmpty, births.isEmpty {
+            decision.warnings.append(NSLocalizedString("No birth date is stored to check the age.", comment: "Patient list import"))
         }
         return decision
     }

@@ -56,7 +56,8 @@ if "let planeCount = Int(vtk.getCameraCropOrigins(&cropOrigins, normals: &cropNo
     raise AssertionError("cameraWithThumbnail: no longer reads the crop through the adapter")
 steps_source = source_path("FlyThruStepsArrayController").read_text(encoding="utf-8")
 # The IMPORT case runs the loop the check calls.
-if "self.importSteps(stepsXML)" not in steps_source[steps_source.index("case 3: // IMPORT"):]:
+if "self.importFile(url)" not in steps_source[steps_source.index("case 3: // IMPORT"):] \
+        or "self.importSteps(stepsXML)" not in steps_source[steps_source.index("func importFile("):]:
     raise AssertionError("the IMPORT case no longer goes through importSteps")
 
 # Stand-ins for what FlyThruStepsArrayController reaches: the window controller
@@ -75,6 +76,10 @@ import Cocoa
 
 final class FlyThru: NSObject {
     func exportToXML() -> NSMutableDictionary? { return nil }
+}
+
+enum HorosAlertPanel {
+    @discardableResult static func run(title: String?, message: String, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int { 1 }
 }
 
 final class QuietAdapter: FlyThruAdapter {

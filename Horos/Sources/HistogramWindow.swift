@@ -38,6 +38,8 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXImaging
+import IsiXROI
 
 /// Window Controller for histogram display
 ///
@@ -55,7 +57,8 @@ public final class HistoWindow: NSWindowController {
     /// -windowWillClose: autoreleased it.
     @objc(windowWillClose) public private(set) var closing = false
 
-    private var data: UnsafeMutablePointer<Float>?
+    /// The values of the ROI's pixels, as its label measures them.
+    private var data: [Float] = []
     /// The former `float histoData[HISTOSIZE]` instance variable, whose address
     /// the histogram view keeps.
     private let histoData: UnsafeMutablePointer<Float> = {
@@ -63,9 +66,9 @@ public final class HistoWindow: NSWindowController {
         buffer.initialize(repeating: 0, count: Int(HISTOSIZE))
         return buffer
     }()
-    private var maxValue: Float = 0
-    private var minValue: Float = 0
-    private var dataSize = 0
+    private var bins = HistogramBins(from: 0, to: 0, count: Int(HISTOSIZE))
+    /// What the values are of, where the file maps the pixels to them.
+    private var scale: QuantitativeScale?
 
     @IBOutlet var histo: HistoView!
     @IBOutlet var binSlider: NSSlider!
@@ -93,22 +96,11 @@ public final class HistoWindow: NSWindowController {
 
         window?.setFrameAutosaveName("HistogramWindow")
 
-        data = nil
         roi = iroi
-
-        window?.title = String(format: NSLocalizedString("Histogram of '%@' ROI", comment: ""), (roi?.name ?? "(null)") as NSString)
 
         histo?.setCurROI(roi)
 
-        if let data = data { free(data) }
-        data = roi?.dataValues(asFloatPointer: &dataSize)
-
-        let fullwl = roiChartLong(Double(roi?.pix?.fullwl ?? 0))
-        let fullww = roiChartLong(Double(roi?.pix?.fullww ?? 0))
-
-        minValue = Float(fullwl &- fullww / 2)
-        maxValue = Float(fullwl &+ fullww / 2)
-
+        readValues()
         changeBin(binSlider)
 
         let nc = NotificationCenter.default
@@ -131,11 +123,25 @@ public final class HistoWindow: NSWindowController {
     isolated deinit {
         NotificationCenter.default.removeObserver(self)
 
-        if let data = data {
-            free(data)
-        }
-
         histoData.deallocate()
+    }
+
+    /// Reads the values and the range the bins divide: that of the image's
+    /// pixels, or, of values the file maps the pixels to, their own.
+    private func readValues() {
+        let measured = roi?.measuredValues()
+        data = measured?.measured ?? []
+        scale = measured?.quantitative?.scale.flatMap { $0.isMapped ? $0 : nil }
+        histo?.notice = measured?.quantitative?.notice
+
+        let title = String(format: NSLocalizedString("Histogram of '%@' ROI", comment: ""), (roi?.name ?? "(null)") as NSString)
+        window?.title = MeasuredChartText.title(title, scale: scale)
+
+        if scale != nil, let least = data.min(), let greatest = data.max() {
+            bins = HistogramBins(from: least, to: greatest, count: Int(HISTOSIZE))
+        } else {
+            bins = HistogramBins(level: roi?.pix?.fullwl ?? 0, width: roi?.pix?.fullww ?? 0, values: data, count: Int(HISTOSIZE))
+        }
     }
 
     @objc(removeROI:)
@@ -155,55 +161,33 @@ public final class HistoWindow: NSWindowController {
     @objc(roiChange:)
     func roiChange(_ note: NSNotification!) {
         if (note.object as AnyObject?) === roi {
-            if let data = data { free(data) }
-            data = roi?.dataValues(asFloatPointer: &dataSize)
-
-            let fullwl = roiChartLong(Double(roi?.pix?.fullwl ?? 0))
-            let fullww = roiChartLong(Double(roi?.pix?.fullww ?? 0))
-
-            minValue = Float(fullwl &- fullww / 2)
-            maxValue = Float(fullwl &+ fullww / 2)
-
+            readValues()
             changeBin(binSlider)
         }
     }
 
     @IBAction @objc(changeBin:)
     public func changeBin(_ sender: Any!) {
-        var max = 0
-
-        for i in 0..<Int(HISTOSIZE) { histoData[i] = 0 }
-
-        var i = 0
-        while i < dataSize {
-            var dL = roiChartLong(Double(((data![i] - minValue) * Float(HISTOSIZE)) / (maxValue - minValue)))
-
-            if dL < 0 {
-                dL = 0
-            }
-
-            if dL > Int(HISTOSIZE) - 1 {
-                dL = Int(HISTOSIZE) - 1
-            }
-
-            histoData[dL] += 1
-
-            if histoData[dL] > Float(max) {
-                max = roiChartLong(Double(histoData[dL]))
-            }
-            i += 1
-        }
+        let counts = bins.counts(of: data), max = counts.max() ?? 0
+        for (index, count) in counts.enumerated() { histoData[index] = Float(count) }
 
         // [sender intValue] of the bin slider.
         let binValue = (sender as? NSControl)?.intValue ?? 0
 
-        histo?.setRange(roiChartLong(Double(minValue)), roiChartLong(Double(maxValue)))
-        histo?.setMaxValue(Float(max), dataSize)
+        // The whole numbers of -setRange:: say nothing of an SUV or of an ADC.
+        histo?.exact = bins.isWhole ? nil : HistoView.Exact(lower: bins.lower, upper: bins.upper, scale: scale?.text ?? "")
+        histo?.setRange(roiChartLong(Double(bins.lower)), roiChartLong(Double(bins.upper)))
+        histo?.setMaxValue(Float(max), data.count)
         histo?.setData(histoData, Int(HISTOSIZE), Int(binValue))
 
         maxText?.intValue = Int32(truncatingIfNeeded: max)
 
-        binText?.intValue = roiChartInt(Double((Float(binValue) * (maxValue - minValue)) / Float(HISTOSIZE)))
+        let width = (Float(binValue) * (bins.upper - bins.lower)) / Float(HISTOSIZE)
+        if bins.isWhole {
+            binText?.intValue = roiChartInt(Double(width))
+        } else {
+            binText?.stringValue = ChartValueFormat(from: 0, to: width, whole: false).text(width)
+        }
     }
 
     @objc(windowWillClose:)

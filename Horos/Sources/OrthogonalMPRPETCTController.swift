@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXImaging
 
 /// One of the three controllers of the PET-CT fusion window (CT, PET and the
 /// fused PET-CT row): an OrthogonalMPRController that hands its cross, flips
@@ -67,6 +68,31 @@ public final class OrthogonalMPRPETCTController: OrthogonalMPRController {
         super.horosReinit(pixList: pix, files: files, viewerController: vC, blendingController: bC, viewer: newViewer)
 
         isBlending = (bC != nil)
+    }
+
+    /// The fused row draws the images of the row of the CT: its files are that row's too, of the time it shows.
+    public override dynamic func originalDCMFilesList() -> NSMutableArray! {
+        isBlending ? viewerMessages?.CTController?.originalDCMFilesList() : super.originalDCMFilesList()
+    }
+
+    public override dynamic func showViews(_ sender: Any!) {
+        super.showViews(sender)
+        if self === viewerMessages?.PETController { showSlice(nearestTo: viewerMessages?.CTController) }
+    }
+
+    /// Each row opens on the middle of its own stack, which can be a slice away
+    /// from the middle of another whose slices have another thickness. The
+    /// crossing passes on its place in the axial, not the height of the axial.
+    private func showSlice(nearestTo other: OrthogonalMPRPETCTController?) {
+        guard let view = self.originalView(), let images = view.pixList() as? [DCMPix], let shown = other?.originalView()?.curDCM else { return }
+        var cosines = [Double](repeating: 0, count: 9)
+        shown.orientationDouble(&cosines)
+        let slice = OrthogonalCrossing.slice(nearestTo: SIMD3(shown.originX, shown.originY, shown.originZ),
+                                             normal: SIMD3(cosines[6], cosines[7], cosines[8]),
+                                             among: images.map { SIMD3($0.originX, $0.originY, $0.originZ) }, current: view.curImage)
+        guard slice != view.curImage else { return }
+        view.setIndex(slice)
+        self.resliceFromOriginal(view.crossPositionX(), view.crossPositionY())
     }
 
     public override dynamic func setCrossPosition(_ x: Float, _ y: Float, _ sender: Any!) {
@@ -214,13 +240,19 @@ public final class OrthogonalMPRPETCTController: OrthogonalMPRController {
 
         if !isBlending {
             super.reslice(x, y, sender)
+            viewerMessages?.showInFusedRow(self)
         } else {
             let viewer = viewerMessages
             let files = self.originalDCMFilesList() as? [Any]
 
-            originalView?.setPixels(viewer?.CTController?.originalView()?.pixList(), files: files as NSArray?, rois: nil, firstImage: viewer?.CTController?.originalView()?.curImage ?? 0, level: 1, reset: true)
-            xReslicedView?.setPixels(viewer?.CTController?.xReslicedView()?.pixList(), files: files as NSArray?, rois: nil, firstImage: 0, level: 1, reset: true)
-            yReslicedView?.setPixels(viewer?.CTController?.yReslicedView()?.pixList(), files: files as NSArray?, rois: nil, firstImage: 0, level: 1, reset: true)
+            // The images of the CT row, under ROI lists of this row.
+            let images = viewer?.CTController?.originalView()?.pixList()
+
+            // Reset once, when the view opens: a reset takes the window saved with the series, which is the one of the
+            // 2D viewer of the CT, gives it to these images, the CT row's own, and writes it in that viewer again.
+            originalView?.setPixels(images, files: files as NSArray?, rois: ownROILists(for: images), firstImage: viewer?.CTController?.originalView()?.curImage ?? 0, level: 1, reset: !originalOldValues)
+            xReslicedView?.setPixels(viewer?.CTController?.xReslicedView()?.pixList(), files: files as NSArray?, rois: xReslicedView?.dcmRoiList, firstImage: 0, level: 1, reset: !xOldValues)
+            yReslicedView?.setPixels(viewer?.CTController?.yReslicedView()?.pixList(), files: files as NSArray?, rois: yReslicedView?.dcmRoiList, firstImage: 0, level: 1, reset: !yOldValues)
 
             originalView?.blending = viewer?.PETController?.originalView()
             originalView?.setBlendingFactor(blendingFactor)
@@ -245,6 +277,8 @@ public final class OrthogonalMPRPETCTController: OrthogonalMPRController {
             // cross position
             yReslicedView?.setCrossPositionX(viewer?.CTController?.yReslicedView()?.crossPositionX() ?? 0)
             yReslicedView?.setCrossPositionY(viewer?.CTController?.yReslicedView()?.crossPositionY() ?? 0)
+
+            self.loadROIonReslicedViews(cLong(originalView?.crossPositionX() ?? 0), cLong(originalView?.crossPositionY() ?? 0))
         }
 
         if xOldValues {

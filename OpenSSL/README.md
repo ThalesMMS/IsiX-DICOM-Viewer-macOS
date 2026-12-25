@@ -1,8 +1,8 @@
 # OpenSSL used by the Horos build
 
-The build compiles OpenSSL **3.5.9 LTS** from the official release archive
-`openssl-3.5.9.tar.gz`, declared in `Horos/Scripts/external-sources.json` with
-its SHA-256 and the release commit `45e844fa2a14ec92d146bd8f5778ac130b6625fb`.
+The build compiles OpenSSL **3.5.10 LTS** from the official release archive
+`openssl-3.5.10.tar.gz`, declared in `Horos/Scripts/external-sources.json` with
+its SHA-256 and the release commit `938b2b47eb2a7c2d12fd0f23aa14b560249883ca`.
 `Horos/Scripts/OpenSSL/Config.sh` obtains it through
 `Horos/Scripts/external-inputs.sh --source OpenSSL`, which verifies the archive
 and extracts it read-only beside the configuration's outputs.
@@ -12,7 +12,7 @@ libraries and providers, without dynamic modules or engines. The ordinary app
 build does not enable OpenSSL tests. The selected source record is part of the
 OpenSSL and DCMTK configuration hashes, so upgrades invalidate both builds.
 
-Verify the release archive signature (`openssl-3.5.9.tar.gz.asc`) using the
+Verify the release archive signature (`openssl-3.5.10.tar.gz.asc`) using the
 signing certificate published by OpenSSL, primary fingerprint
 `B146647E45A7B33947AB226B2A2C87D161692D40`. The upstream Apache-2.0 license is
 copied unchanged into `Binaries/Splash/OpenSSL-LICENSE.txt` and, with the
@@ -40,5 +40,5 @@ release archive omits, skips static builds. Use this runner for the static
 configuration.
 
 Provenance: [release and support lifecycle](https://www.openssl-library.org/source/),
-[release tag](https://github.com/openssl/openssl/releases/tag/openssl-3.5.9),
+[release tag](https://github.com/openssl/openssl/releases/tag/openssl-3.5.10),
 [signing certificates](https://www.openssl-library.org/source/pubkeys.asc).

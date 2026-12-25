@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>IsiXTotalSegmentator</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.thalesmms.isix.totalsegmentator</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>TotalSegmentator</string>
+	<key>CFBundleGetInfoString</key>
+	<string>Segments CT and MR series on the GPU of this Mac, with models downloaded the first time. Experimental.</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>NSPrincipalClass</key>
+	<string>IsiXTotalSegmentator.TotalSegmentatorPlugin</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>© 2026 Thales Matheus Mendonça Santos. LGPL-3.0-only.</string>
+	<key>IsiXPluginAPIVersion</key>
+	<integer>1</integer>
+	<key>IsiXPluginCapabilities</key>
+	<array>
+		<string>viewer.read</string>
+		<string>viewer.volume</string>
+		<string>viewer.mask</string>
+		<string>dicom.seg</string>
+	</array>
+</dict>
+</plist>

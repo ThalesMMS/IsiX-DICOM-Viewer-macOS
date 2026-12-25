@@ -49,9 +49,29 @@ import Testing
         #expect(asked == 1)
     }
 
+    /// The data folder is a link to another disk: the files are queued under the link, and listed where it leads.
+    @Test func aFileQueuedUnderTheLinkOfTheDataFolderIsTheOneOfItsRecord() {
+        let link = "/home/DATABASE.noindex"
+        let files = [link + "/10000/5.dcm", link + "/10000/6.dcm", "/home/DATABASE.noindex-2/10000/5.dcm"]
+        let spared = DeleteQueueRules.spared(files, dataFolder: data, linkedAs: link) { names in
+            #expect(names == [.number(5), .number(6), .path(files[2])])
+            return [.number(5)]
+        }
+        #expect(spared == [files[0]])
+        #expect(DeleteQueueRules.path(files[1], inDataFolder: data, linkedAs: link) == data + "/10000/6.dcm")
+        #expect(DeleteQueueRules.path(files[2], inDataFolder: data, linkedAs: link) == files[2])
+        #expect(DeleteQueueRules.path(files[0], inDataFolder: link, linkedAs: link) == files[0])
+    }
+
     @Test func aFileQueuedTwiceStaysBothTimes() {
         let spared = DeleteQueueRules.spared(["/db/DATABASE.noindex/10000/5.dcm", "/db/DATABASE.noindex/10000/./5.dcm"], dataFolder: data) { $0 }
         #expect(spared == ["/db/DATABASE.noindex/10000/5.dcm", "/db/DATABASE.noindex/10000/./5.dcm"])
+    }
+
+    @Test func theImageDataOfAnAnalyzeFileStaysWithItsHeader() {
+        let files = ["/elsewhere/kept.hdr", "/elsewhere/kept.img", "/elsewhere/gone.hdr", "/elsewhere/gone.img"]
+        #expect(DeleteQueueRules.spared(files, dataFolder: data) { $0.intersection([.path("/elsewhere/kept.hdr")]) }
+                == ["/elsewhere/kept.hdr", "/elsewhere/kept.img"])
     }
 
     @Test func anEmptyBatchAsksNothing() {

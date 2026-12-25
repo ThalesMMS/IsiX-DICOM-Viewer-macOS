@@ -528,10 +528,13 @@ with tempfile.TemporaryDirectory(prefix='dicomweb-rules-equivalence-') as direct
         ('Client.swift', CLIENT), ('Rules.swift', OLD_RULES),
         ('WADOXML.swift', old('Horos/Sources/WADOXML.swift')),
         ('WADOCredentials.swift', old('Horos/Sources/WADOCredentials.swift')),
-        ('DICOMwebRetrieveRecovery.swift', old('Horos/Sources/DICOMwebRetrieveRecovery.swift')),
+        # The kind of a full disk came later. It ends the retrieve, as a failure of no kind did.
+        ('DICOMwebRetrieveRecovery.swift', old('Horos/Sources/DICOMwebRetrieveRecovery.swift').replace('.redirect, .cancelled:', '.redirect, .cancelled, .diskFull:')),
     ], 'old')
     after = build_and_run(work / 'new', [
         ('Client.swift', CLIENT), ('Rules.swift', NEW_RULES),
+        # No case here is of a sign-in, whose failures the former rules did not tell apart.
+        ('SignIn.swift', 'import Foundation\nenum DICOMwebOIDC { static func isSignInFailure(_ error: NSError) -> Bool { false } }\n'),
         ('WADOXML.swift', (ROOT / 'Horos/Sources/WADOXML.swift').read_text(encoding='utf-8')),
         ('WADOCredentials.swift', (ROOT / 'Horos/Sources/WADOCredentials.swift').read_text(encoding='utf-8')),
         ('DICOMwebRetrieveRecovery.swift', (ROOT / 'Horos/Sources/DICOMwebRetrieveRecovery.swift').read_text(encoding='utf-8')),

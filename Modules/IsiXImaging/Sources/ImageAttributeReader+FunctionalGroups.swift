@@ -57,6 +57,7 @@ extension ImageAttributeReader {
         }
 
         for sequenceItem in items {
+            readFrameLaterality(from: sequenceItem)
             // Repetition time and flip angle, for every frame: acquisition
             // parameters, read as group 0018. The position and orientation
             // loader they were once handed takes none of them.
@@ -67,9 +68,13 @@ extension ImageAttributeReader {
             if let echo = try sequenceItem.firstItem(ofSequence: "MREchoSequence") {
                 try readEcho(from: echo)
             }
+            // The position, when every frame has the same one: a single slice,
+            // or one slice over time. A frame's own, read later, wins.
+            readPlane(ofSequence: "PlanePositionSequence", in: sequenceItem)
             if let planeOrientation = try sequenceItem.firstItem(ofSequence: "PlaneOrientationSequence") {
                 readPlane(from: planeOrientation)
             }
+            readPlane(ofSequence: "PlaneOrientationVolumeSequence", in: sequenceItem)
             if let planePosition = try sequenceItem.firstItem(ofSequence: "PlanePositionVolumeSequence") {
                 readPlane(from: planePosition)
             }
@@ -116,6 +121,15 @@ extension ImageAttributeReader {
         }
     }
 
+    /// The plane in the first item of a sequence of a functional group; nothing
+    /// when there is none. An ultrasound volume states the cosines of its
+    /// frames in Plane Orientation (Volume) Sequence, apart from the position
+    /// (PS 3.3 C.7.6.16.2).
+    private mutating func readPlane(ofSequence name: String, in group: DICOMAttributeSource) {
+        guard case .items(let planes) = group.sequence(named: name), let plane = planes.first else { return }
+        readPlane(from: plane)
+    }
+
     /// An MR echo item: whatever group 0018 attributes it carries, and the
     /// echo time an enhanced object states there, as Effective Echo Time
     /// (PS 3.3 C.8.13.5.2); Echo Time is the attribute of a classic object.
@@ -125,6 +139,18 @@ extension ImageAttributeReader {
         if echo.attributeValue(withName: "EffectiveEchoTime") != nil {
             attributes.acquisition.echoTime = AttributeValueCoercion.stringValue(echo, "EffectiveEchoTime", file: file)
         }
+    }
+
+    /// The side of a paired part an enhanced object states in its frames'
+    /// anatomy (PS 3.3 C.7.6.16.2.8), where a breast tomosynthesis has it and a
+    /// 2D mammogram has Image Laterality: the frame's own over the shared one,
+    /// and either over the object's. Unpaired (U), which a head or an abdomen
+    /// states, names no side and replaces none.
+    mutating func readFrameLaterality(from item: DICOMAttributeSource) {
+        guard case .items(let anatomy) = item.sequence(named: "FrameAnatomySequence"), let first = anatomy.first,
+              let stated = AttributeValueCoercion.stringValue(first, "FrameLaterality", file: file) else { return }
+        let side = stated.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ["R", "L", "B"].contains(side) { attributes.acquisition.laterality = side }
     }
 
     // MARK: - the frame's own functional groups
@@ -157,6 +183,7 @@ extension ImageAttributeReader {
             return
         }
         let item = frames[frame]
+        readFrameLaterality(from: item)
 
         if case .items(let imageType) = item.sequence(named: "ImageType") {
             attributes.acquisition.imageType = imageType.array.componentsJoined(by: "\\")
@@ -185,6 +212,7 @@ extension ImageAttributeReader {
         if let positionVolume = try frameItem(item, "PlanePositionVolumeSequence") {
             readPlane(from: positionVolume)
         }
+        readPlane(ofSequence: "PlaneOrientationVolumeSequence", in: item)
         if let transformation = try frameItem(item, "PixelValueTransformationSequence") {
             try readPixelDescription(from: transformation)
         }

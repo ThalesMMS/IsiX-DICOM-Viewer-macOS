@@ -70,6 +70,19 @@ public final class Camera: NSObject, NSCopying {
     var minCroppingPlanes: Point3D? = Point3D()
     var maxCroppingPlanes: Point3D? = Point3D()
 
+    /// The planes the camera had when it was taken from a view without a crop:
+    /// those of the box around the volume, which cut nothing of it, but cut a
+    /// fused series that is larger. Kept instead of a flag, so that planes given
+    /// to the camera afterwards, in place too, are a crop.
+    private var planesWithoutCrop: NSArray?
+
+    /// Whether the view the camera was taken from had no crop. A camera of a file
+    /// of an earlier version does not say it, and its planes are taken as a crop.
+    var holdsNoCrop: Bool { planesWithoutCrop?.isEqual(_croppingPlanes) ?? false }
+
+    /// The planes the camera has now are not a crop.
+    func markWithoutCrop() { planesWithoutCrop = _croppingPlanes.map { NSArray(array: $0) } }
+
     /// Writes the two corners from the six planes. Who replaces a plane in the
     /// array the camera hands out sends this afterwards.
     func copyCroppingCorners() {
@@ -220,6 +233,7 @@ public final class Camera: NSObject, NSCopying {
         windowCenterX = c?.windowCenterX ?? 0
         windowCenterY = c?.windowCenterY ?? 0
         copyCroppingCorners()
+        if c?.holdsNoCrop ?? false { markWithoutCrop() }
     }
 
     @objc(copyWithZone:)
@@ -285,8 +299,12 @@ public final class Camera: NSObject, NSCopying {
             xml.setObject(representation, forKey: NSString(format: "croppingPlanes %d", i))
             i += 1
         }
+        if holdsNoCrop { xml.setObject("1" as NSString, forKey: "withoutCrop" as NSString) }
 
         xml.setObject(NSString(format: "%f", Double(self.fusionPercentage)), forKey: "fusionPercentage" as NSString)
+        xml.setObject(NSString(format: "%ld", self.movieIndexIn4D), forKey: "movieIndexIn4D" as NSString)
+        xml.setObject(NSString(format: "%f", Double(self.windowCenterX)), forKey: "windowCenterX" as NSString)
+        xml.setObject(NSString(format: "%f", Double(self.windowCenterY)), forKey: "windowCenterY" as NSString)
 
         return xml
     }
@@ -331,6 +349,14 @@ public final class Camera: NSObject, NSCopying {
         wl = Point3D.floatValue(xml?.value(forKey: "wl"))
         ww = Point3D.floatValue(xml?.value(forKey: "ww"))
         fusionPercentage = Point3D.floatValue(xml?.value(forKey: "fusionPercentage"))
+        // Files of earlier versions have none of these three: the first time
+        // of a 4D series and a centred view, as those versions read them. The
+        // time is not held to those of the open series here: VRController
+        // brings it into range when it shows the camera.
+        movieIndexIn4D = (xml?.value(forKey: "movieIndexIn4D") as AnyObject?)?.integerValue ?? 0
+        windowCenterX = Point3D.floatValue(xml?.value(forKey: "windowCenterX"))
+        windowCenterY = Point3D.floatValue(xml?.value(forKey: "windowCenterY"))
         copyCroppingCorners()
+        if Point3D.floatValue(xml?.value(forKey: "withoutCrop")) != 0 { markWithoutCrop() }
     }
 }

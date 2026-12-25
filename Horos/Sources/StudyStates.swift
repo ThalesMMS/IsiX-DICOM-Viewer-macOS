@@ -169,7 +169,7 @@ public final class StudyStates: NSObject {
     @MainActor static func applyShortcut(_ event: NSEvent, in controller: NSWindowController?) -> Bool {
         let flags = event.modifierFlags.intersection([.option, .command, .control, .shift])
         guard flags == .option, let browser = controller as? BrowserController,
-              let digit = event.charactersIgnoringModifiers.flatMap({ Int($0) }),
+              let digit = StudyStateList.digit(typed: event.charactersIgnoringModifiers, keyCode: event.keyCode),
               StudyStateList.shortcutDigit(at: digit) != nil, list.index(ofStored: digit) != nil else { return false }
         apply(digit, toSelectionOf: browser)
         return true
@@ -215,12 +215,12 @@ public final class StudyStates: NSObject {
         case .reportToPDF:
             // Beside the report, which stays the study's report.
             guard let report = study.reportURL, (report as NSString).pathExtension.lowercased() != "pdf", report.hasPrefix("/") else { return }
-            writeReportPDF(of: study, to: ((report as NSString).deletingPathExtension as NSString).appendingPathExtension("pdf"))
+            writeReportPDF(of: study, to: ((report as NSString).deletingPathExtension as NSString).appendingPathExtension("pdf"), in: browser)
         case .saveReportAsPDF:
             guard study.reportURL != nil, let base = browser.database?.dataBaseDirPath else { return }
             let folder = (base as NSString).appendingPathComponent(reportsExportFolderName)
             try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
-            writeReportPDF(of: study, to: (folder as NSString).appendingPathComponent(reportFileName(of: study)))
+            writeReportPDF(of: study, to: (folder as NSString).appendingPathComponent(reportFileName(of: study)), in: browser)
         }
     }
 
@@ -238,10 +238,10 @@ public final class StudyStates: NSObject {
         return name.map { "/:\\\n\r".contains($0) ? "-" : $0 }.reduce(into: "") { $0.append($1) } + ".pdf"
     }
 
-    @MainActor private static func writeReportPDF(of study: DicomStudy, to path: String?) {
+    @MainActor private static func writeReportPDF(of study: DicomStudy, to path: String?, in browser: BrowserController) {
         guard let path else { return }
         do {
-            try study.writeReportPDF(atPath: path)
+            try study.writeReportPDF(atPath: path, fromItsSR: browser.reports.convertsItsSR(of: study))
         } catch {
             let reason = StudyDocumentError.exception(of: error).reason ?? "\(error)"
             PreferencesSource.process.processGraph.userNotifications.post(title: NSLocalizedString("Report Error", comment: ""),

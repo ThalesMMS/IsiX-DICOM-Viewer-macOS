@@ -109,11 +109,14 @@ import IsiXImaging
             offset += sizes[position]
 
             pix.fImage = UnsafeMutableRawPointer(destination).assumingMemoryBound(to: Float.self)
+            pix.freefImage(whenDone: false) // The new volume owns every slice.
+            pix.overlayLayer = source.overlayLayer
             pix.id = position
             pix.tot = kept.count
             // The position and orientation are the slice's own; only the
             // interval to the next kept slice changes.
             pix.sliceInterval = reduction.sliceInterval(original: source.sliceInterval)
+            pix.takeAnnotations(from: source, placed: true, numbered: true)
             pixels.append(pix)
 
             if index < files.count {

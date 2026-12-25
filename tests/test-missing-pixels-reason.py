@@ -39,6 +39,10 @@ assert(MissingPixelsReason.reasonForNonImageStorage(" 1.2.3 ").contains("(1.2.3)
 let unreadable = MissingPixelsReason.reasonForUnreadableFrame()
 assert(!unreadable.isEmpty && unreadable.count < 60, unreadable)
 
+// A slice whose file the shared database's server did not give is not called unreadable.
+let absentFile = MissingPixelsReason.reasonForSharedFileNotDownloaded()
+assert(absentFile.contains("shared database") && absentFile.count < 60, absentFile)
+
 // A whole video in the Pixel Data element that could not be turned into
 // pictures names the transfer syntax, which is what says why.
 let undecodable = MissingPixelsReason.reasonForUndecodableVideoStream("1.2.840.10008.1.2.4.107")
@@ -61,17 +65,20 @@ let short = MissingPixelsReason.reasonForShortFrame(4, of: 8192)
 assert(short.contains("4") && short.contains("8192"), short)
 assert(short.count < 60, short)
 
-assert(Set([absent, unreadable, spectroscopy, undecodable, mismatch, short,
-            MissingPixelsReason.reasonForEmptyFrame(0)]).count == 7,
-       "the seven reasons have to be distinguishable")
+// Pixels of one bit that are compressed or in colour are not drawn as noise.
+let oneBit = MissingPixelsReason.reasonForOneBitPixels()
+assert(oneBit.contains("1-bit") && oneBit.count < 60, oneBit)
 
-print("PASS: seven distinct sentences, short, the SOP class and transfer syntax named, frames from one")
+assert(Set([absent, unreadable, absentFile, spectroscopy, undecodable, mismatch, short, oneBit,
+            MissingPixelsReason.reasonForEmptyFrame(0)]).count == 9,
+       "the nine reasons have to be distinguishable")
+
+print("PASS: nine distinct sentences, short, the SOP class and transfer syntax named, frames from one")
 '''
 
 pix = class_text('DCMPix')
 header = (root / 'Horos/Sources/DCMPix.h').read_bytes().decode('latin1')
-# -drawOrientation: is Swift; it reads DCMPix properties through
-# selectors declared at the top of the file.
+# -drawOrientation: builds the list of notices for this image.
 view = source_text('DCMView+WindowLevel+Coordinates')
 
 assert '@property(copy) NSString *missingPixelsReason;' in header, (
@@ -94,6 +101,12 @@ assert 'reasonForShortFrame' in pix
 empty = pix[pix.index('final func decodedFrame('):]
 empty = empty[:empty.index('\n    }\n')]
 assert 'reasonForEmptyFrame' in empty, 'a frame that decoded to nothing is not named'
+
+# One bit per pixel, compressed or in colour: named, and its bytes not drawn.
+load = pix[pix.index('final func loadFrame('):]
+load = load[:load.index('\n    }\n')]
+assert 'missingPixelsReason = MissingPixelsReason.reasonForOneBitPixels()' in load and (
+    'let pixData = isDrawn ? decodedFrame(imageNb, of: pixelAttr) : nil' in load), 'a 1-bit frame that is not drawn is not named'
 
 # An object with no Pixel Data element at all never entered that branch, so
 # nothing filled fImage: the view kept drawing the previous object's texture
@@ -132,11 +145,11 @@ assert 'reasonForUnreadableFrame' in unreadable, 'an unreadable frame is not nam
 # worth saying about what is on screen.
 # The notices under the top orientation letter are centred, one a line
 # (AnnotationOverlayLayout.orientationCommands).
-drawn = view[view.index('VOI LUT Applied'):]
-drawn = drawn[:drawn.index('// Determine Anterior, Posterior')]
+drawn = view[view.index('@objc(drawOrientation:)'):]
+drawn = drawn[:drawn.index('\n    }\n')]
 assert 'if let missing = self.curDCM?.missingPixelsReason, !missing.isEmpty {\n            notices.append(missing)' in drawn, (
     'the reason is recorded but never drawn')
-assert 'notices: notices)' in view
+assert drawn.index('notices.append(missing)') < drawn.index('layout.orientationCommands(') < drawn.index('notices: notices)')
 layout = (root / 'Modules/IsiXImaging/Sources/Annotations/AnnotationOverlayLayout.swift').read_text()
 assert 'for notice in notices {' in layout and 'alignment: .center))' in layout[layout.index('for notice in notices {'):]
 

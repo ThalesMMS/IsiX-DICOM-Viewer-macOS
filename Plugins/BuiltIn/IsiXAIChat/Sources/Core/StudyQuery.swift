@@ -1,3 +1,13 @@
+//  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS)
+//
+//  This file is free software: you can redistribute it and/or modify it under the
+//  terms of the GNU Lesser General Public License as published by the Free
+//  Software Foundation, version 3 of the License.
+//
+//  It is distributed in the hope that it will be useful, but WITHOUT ANY
+//  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+//  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
+
 import CoreData
 import Foundation
 
@@ -477,12 +487,8 @@ struct PredicateBuilder {
             }
             return compare(target, "==[cd]", value)
         }
-
-        switch op {
-        case .equals:
-            return equals(field, try text(try requireValue(filter, field, op)))
-        case .not_equals:
-            let value = try text(try requireValue(filter, field, op))
+        /// What `equals` does not find, studies without a value included.
+        func differs(_ value: String) -> NSPredicate {
             if field.name == "name" {
                 return negate(field) { equals($0, value) }
             }
@@ -490,6 +496,13 @@ struct PredicateBuilder {
                 return NSCompoundPredicate(andPredicateWithSubpredicates: [negate(field) { compare($0, "==[cd]", value) }, negate(series) { compare($0, "==[cd]", value) }])
             }
             return negate(field) { compare($0, "==[cd]", value) }
+        }
+
+        switch op {
+        case .equals:
+            return equals(field, try text(try requireValue(filter, field, op)))
+        case .not_equals:
+            return differs(try text(try requireValue(filter, field, op)))
         case .contains:
             return compare(field, "CONTAINS[cd]", try text(try requireValue(filter, field, op)))
         case .contains_any:
@@ -514,7 +527,7 @@ struct PredicateBuilder {
             return NSCompoundPredicate(orPredicateWithSubpredicates: values.map { equals(field, $0) })
         case .not_in:
             let values = try requireValues(filter, field, op).map(text)
-            return NSCompoundPredicate(andPredicateWithSubpredicates: values.map { value in negate(field) { compare($0, "==[cd]", value) } })
+            return NSCompoundPredicate(andPredicateWithSubpredicates: values.map(differs))
         case .gt: return compare(field, ">", try text(try requireValue(filter, field, op)))
         case .gte: return compare(field, ">=", try text(try requireValue(filter, field, op)))
         case .lt: return compare(field, "<", try text(try requireValue(filter, field, op)))

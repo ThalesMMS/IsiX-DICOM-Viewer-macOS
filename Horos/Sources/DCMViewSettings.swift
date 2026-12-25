@@ -69,6 +69,12 @@ enum DCMViewSettings {
     static var softwareInterpolation: Bool { display.read { $0.settings.softwareInterpolation } }
     static var independentCRWLWW: Bool { display.read { $0.settings.independentCRWLWW } }
 
+    /// Whether the window of a modality's images is each image's own: the
+    /// IndependentCRWLWW preference and the modality's noPropagateInSeriesFor.
+    static func windowIsOfEachImage(modality: String?) -> Bool {
+        independentCRWLWW && PreferencesSource.process.preferences[ViewerPreferences.noPropagateInSeries(forModality: modality ?? "(null)")]
+    }
+
     /// The hot keys of a dictionary handed in, read once: no caller can change them afterwards.
     static func hotKeyMap(_ dictionary: Any?) -> HotKeyMap? {
         (dictionary as? [String: Any]).map { HotKeyMap(stored: $0) }
@@ -191,8 +197,7 @@ extension DCMView {
     /// IndependentCRWLWW preference and the modality's noPropagateInSeriesFor.
     @objc(noPropagateSettingsInSeriesForModality:)
     public dynamic class func noPropagateSettingsInSeries(forModality m: String!) -> Bool {
-        return DCMViewSettings.independentCRWLWW
-            && PreferencesSource.process.preferences[ViewerPreferences.noPropagateInSeries(forModality: m ?? "(null)")]
+        return DCMViewSettings.windowIsOfEachImage(modality: m)
     }
 
     /// Whether the views answer the synchronization messages; turned back on,

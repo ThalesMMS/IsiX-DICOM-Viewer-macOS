@@ -38,6 +38,8 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXImaging
+import IsiXPreferences
 import PreferencePanes
 
 /// The PET preferences pane.
@@ -61,6 +63,10 @@ public final class OSIPETPreferencePane: NSPreferencePane {
     @IBOutlet var mainWindow: NSWindow?
 
     private var topLevelObjects: NSArray?
+
+    /// The colour tables and the minimum value as the pane showed them when
+    /// it read them; what differs when it is left was changed here.
+    private var valuesAsShown: [String: NSObject] = [:]
 
     /// -[NSPreferencePane init]: no nib, as the inherited initializer did.
     public override init() {
@@ -89,11 +95,20 @@ public final class OSIPETPreferencePane: NSPreferencePane {
     private func willUnselectOnMainActor() {
         mainView.window?.makeFirstResponder(nil)
 
-        let defaults = UserDefaults.standard
-        defaults.set(DefaultCLUTMenu?.title, forKey: "PET Default CLUT")
-        defaults.set(CLUTBlendingMenu?.title, forKey: "PET Blending CLUT")
-        defaults.set(OSIPETPreferencePane.opacityTableName(shownBy: OpacityTableMenu), forKey: "PET Default Opacity Table")
-        defaults.set(Int(minimumValueText?.intValue ?? 0), forKey: "PETMinimumValue")
+        for (key, value) in shownValues where value != valuesAsShown[key] {
+            UserDefaults.standard.set(value, forKey: key)
+        }
+        valuesAsShown = shownValues
+    }
+
+    /// The preferences that are stored when the pane is left, as it shows them.
+    private var shownValues: [String: NSObject] {
+        var values: [String: NSObject] = [:]
+        values["PET Default CLUT"] = DefaultCLUTMenu.map { $0.title as NSString }
+        values["PET Blending CLUT"] = CLUTBlendingMenu.map { $0.title as NSString }
+        values["PET Default Opacity Table"] = OSIPETPreferencePane.opacityTableName(shownBy: OpacityTableMenu) as NSString?
+        values["PETMinimumValue"] = minimumValueText.map { NSNumber(value: $0.intValue) }
+        return values
     }
 
     deinit {
@@ -141,6 +156,18 @@ public final class OSIPETPreferencePane: NSPreferencePane {
     }
 
     private func mainViewDidLoadOnMainActor() {
+        // Not mainView, which is nil without its nib though declared nonnull.
+        if let view = mainWindow?.contentView { PETWindowNumberFormatter.install(in: view) }
+        loadValues()
+    }
+
+    public override func willSelect() {
+        assumeMainActor(self) { $0.loadValues() }
+    }
+
+    /// Shows the preferences and the tables there are now. The pane is made
+    /// once for the whole run, so it reads them each time it is shown.
+    private func loadValues() {
         let defaults = UserDefaults.standard
         minimumValueText?.intValue = Int32(truncatingIfNeeded: defaults.integer(forKey: "PETMinimumValue"))
         WindowingModeMatrix?.selectCell(withTag: defaults.integer(forKey: "PETWindowingMode"))
@@ -158,7 +185,12 @@ public final class OSIPETPreferencePane: NSPreferencePane {
         OSIPETPreferencePane.setTitle(of: CLUTBlendingMenu, defaults.string(forKey: "PET Blending CLUT"))
 
         buildOpacityTableMenu(OpacityTableMenu)
-        OSIPETPreferencePane.show(opacityTable: defaults.string(forKey: "PET Default Opacity Table"), in: OpacityTableMenu)
+        let opacityTable = defaults.string(forKey: "PET Default Opacity Table")
+        OSIPETPreferencePane.show(opacityTable: opacityTable, in: OpacityTableMenu)
+
+        valuesAsShown = shownValues
+        // The linear table named in the words of a language is stored under the name every language reads.
+        if let opacityTable { valuesAsShown["PET Default Opacity Table"] = opacityTable as NSString }
     }
 
     @IBAction @objc(setPETCLUTfor3DMIP:)
@@ -205,5 +237,51 @@ public final class OSIPETPreferencePane: NSPreferencePane {
     /// -[NSPopUpButton setTitle:] with the stored title, nil included, as it was.
     private static func setTitle(of popup: NSPopUpButton?, _ title: String?) {
         _ = popup?.perform(#selector(NSPopUpButton.setTitle(_:)), with: title)
+    }
+}
+
+/// The limits of the default PET window, percentages and SUV: written and read
+/// in the user's region, and stored as numbers. Their fields have no formatter
+/// in the nibs and stored the text typed, which was read up to its decimal
+/// comma; such a text shows the number the viewers read from it.
+final class PETWindowNumberFormatter: Formatter {
+    /// The value bindings of the four fields.
+    private static let keyPaths = Set([ViewerPreferences.petWindowFrom, ViewerPreferences.petWindowTo,
+                                       ViewerPreferences.petWindowFromSUV, ViewerPreferences.petWindowToSUV].map { "values." + $0.name })
+
+    /// Gives a formatter to the fields of `view` bound to those limits. They
+    /// are bound again: a field formats what its binding gives it afterwards.
+    @MainActor static func install(in view: NSView) {
+        for subview in view.subviews { install(in: subview) }
+        guard let field = view as? NSTextField, let binding = field.infoForBinding(.value),
+              let keyPath = binding[.observedKeyPath] as? String, keyPaths.contains(keyPath),
+              let observed = binding[.observedObject] else { return }
+        field.unbind(.value)
+        field.formatter = PETWindowNumberFormatter()
+        field.bind(.value, to: observed, withKeyPath: keyPath, options: binding[.options] as? [NSBindingOption: Any])
+    }
+
+    override func string(for obj: Any?) -> String? {
+        guard let obj else { return nil }
+        let number = NumberFormatter()
+        number.numberStyle = .decimal
+        number.usesGroupingSeparator = false
+        number.maximumFractionDigits = 6
+        return number.string(from: TypedDecimal.reading(obj).value as NSNumber)
+    }
+
+    /// An empty field goes back to the registered value.
+    override func getObjectValue(_ obj: AutoreleasingUnsafeMutablePointer<AnyObject?>?, for string: String,
+                                 errorDescription error: AutoreleasingUnsafeMutablePointer<NSString?>?) -> Bool {
+        if string.allSatisfy(\.isWhitespace) {
+            obj?.pointee = nil
+            return true
+        }
+        guard let number = CalibrationNumber.parse(string, locale: .current) else {
+            error?.pointee = NSLocalizedString("This field must contain a numeric value.", comment: "") as NSString
+            return false
+        }
+        obj?.pointee = number as NSNumber
+        return true
     }
 }

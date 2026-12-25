@@ -48,6 +48,14 @@ import IsiXPreferences
 // browser's -openViewerFromImages:… sends here; the rules are in
 // IsiXImaging (ViewerOpeningRules.swift).
 
+extension ViewerOpeningRequest {
+    /// What is asked now: the command under way in the browser and the key of the last event.
+    @MainActor init(of browser: BrowserController) {
+        self.init(subSelection: browser.horos_openSubSeriesFlag, reparsed: browser.horos_openReparsedSeriesFlag,
+                  option: NSApplication.shared.currentEvent?.modifierFlags.contains(.option) ?? false)
+    }
+}
+
 /// `[[ViewerController alloc] initWithPix: f withFiles: d withVolume: v]`,
 /// given the volume itself (Swift would pass the NSData parameter a copy).
 /// The viewer keeps the reference of the allocation, as the former code
@@ -78,8 +86,10 @@ import IsiXPreferences
 /// What memory reads of a database image.
 nonisolated func memoryImage(_ image: Any?) -> MemoryImage {
     let object = image as AnyObject?
-    func value(_ key: String) -> Int64 { (object?.value(forKey: key) as? NSNumber)?.int64Value ?? 0 }
-    return MemoryImage(width: value("width"), height: value("height"), frames: value("numberOfFrames"), series: value("numberOfSeries"))
+    func value(_ key: String) -> NSNumber? { object?.value(forKey: key) as? NSNumber }
+    return MemoryImage(width: value("width")?.int64Value ?? 0, height: value("height")?.int64Value ?? 0,
+                       frames: value("numberOfFrames")?.int64Value ?? 0, series: value("numberOfSeries")?.int64Value ?? 0,
+                       frameID: value("frameID")?.intValue)
 }
 
 @MainActor
@@ -91,9 +101,39 @@ final class ViewerSeriesLoader {
         self.browser = browser
     }
 
+    /// What the memory of the Mac leaves for the volumes about to open, with
+    /// the volumes of the open viewers counted, each once: `replaced` gives its
+    /// own back when it takes the new series.
+    static func memoryBudget(replacing replaced: ViewerController?) -> ViewerMemoryBudget {
+        var volumes: [ObjectIdentifier: UInt64] = [:]
+        for case let viewer as ViewerController in ViewerController.get2DViewers() ?? [] where viewer !== replaced {
+            for frame in 0..<max(Int(viewer.horos_maxMovieIndex), 0) {
+                guard let volume = viewer.horos_volumeData(at: frame) as? NSData else { continue }
+                volumes[ObjectIdentifier(volume)] = UInt64(volume.length)
+            }
+        }
+        return ViewerMemoryBudget(physicalMemory: ProcessInfo.processInfo.physicalMemory, occupied: volumes.values.reduce(0, +))
+    }
+
+    /// Whether `viewer` shows the series of the `lists` already. It then takes
+    /// them again as their images arrive, up to twice a second, or for its key
+    /// images and back: the user let that series open, and is not asked again.
+    private static func shows(_ lists: [[Any]], in viewer: ViewerController?) -> Bool {
+        guard let viewer else { return false }
+        let shown = Set((0..<max(Int(viewer.horos_maxMovieIndex), 1)).compactMap { time in
+            (viewer.horos_fileList(at: time)?.firstObject as? DicomImage)?.series?.objectID
+        })
+        return lists.allSatisfy { list in
+            guard let series = (list.first as? DicomImage)?.series?.objectID else { return false }
+            return shown.contains(series)
+        }
+    }
+
     /// -computeEnoughMemory:: — whether the lists fit, with a probe of each
-    /// held at once, and the megabytes they need.
-    nonisolated static func enoughMemory(for lists: [[Any]], requiredMegabytes: UnsafeMutablePointer<UInt>?) -> Bool {
+    /// held at once, and in the `budget` if there is one, and the megabytes
+    /// they need.
+    nonisolated static func enoughMemory(for lists: [[Any]], within budget: ViewerMemoryBudget? = nil,
+                                         requiredMegabytes: UnsafeMutablePointer<UInt>?) -> Bool {
         requiredMegabytes?.pointee = 0
         if lists.isEmpty { return true }
         let thread = Thread.current
@@ -105,7 +145,7 @@ final class ViewerSeriesLoader {
         // operation left before the exception goes on, as @finally did.
         let exception = HorosObjCException.caught {
             result = ViewerMemory.enoughMemory(
-                imageCounts: lists.map(\.count), image: { memoryImage(lists[$0][$1]) },
+                imageCounts: lists.map(\.count), within: budget, image: { memoryImage(lists[$0][$1]) },
                 allocate: { bytes in
                     guard let probe = malloc(Int(bytes)) else { return false }
                     probes.append(probe)
@@ -136,9 +176,17 @@ final class ViewerSeriesLoader {
         return result.enough
     }
 
-    /// -openViewerFromImages:movie:viewer:keyImagesOnly:tryToFlipData:.
+    /// Whether the sub-series sheet can show: not over a full-screen window,
+    /// nor twice.
+    private var canShowSubSeriesSheet: Bool {
+        [NSApp.mainWindow, NSApp.keyWindow].allSatisfy { ($0?.level.rawValue ?? 0) <= NSWindow.Level.modalPanel.rawValue }
+            && !browser.horos_subSeriesWindowIsOn && browser.horos_subSeriesWindow != nil
+    }
+
+    /// -openViewerFromImages:movie:viewer:keyImagesOnly:tryToFlipData:. An
+    /// opening that waited gives the `request` it took before.
     func open(_ toOpenArray: [[Any]], movie movieViewer: Bool, viewer: ViewerController?, keyImagesOnly keyImages: Bool,
-              tryToFlipData: Bool) -> ViewerController? {
+              tryToFlipData: Bool, request: ViewerOpeningRequest? = nil) -> ViewerController? {
         if toOpenArray.isEmpty { return nil }
         var toOpenArray = toOpenArray
         let preferences = PreferencesSource.process.preferences
@@ -147,7 +195,7 @@ final class ViewerSeriesLoader {
         // to the end, which every way out of the loading below reaches.
         var listStays: TemporaryPreferenceHolds.Hold?
 
-        var multiFrame = false, preFlippedData = false
+        var preFlippedData = false
         var movieController: ViewerController?
         var createdViewer = viewer
         let previousStudy = viewer?.currentStudy()
@@ -186,16 +234,47 @@ final class ViewerSeriesLoader {
                 }
             }
 
+            // A viewer whose volume another window uses keeps its series: asked
+            // before anything is read, reversed or added to it.
+            if let viewer {
+                let asked = toOpenArray.lazy.compactMap { $0.first as? DicomImage }.first?.series
+                if !viewer.horosSeriesLoad.accepts(asked) {
+                    viewer.horosSeriesLoad.tellSeriesStays()
+                    stop = true
+                    return
+                }
+                // The viewers of another patient close with the change of series.
+                let patient = SeriesLoadRules.Patient(asked?.study)
+                let others = !preferences[ViewerPreferences.onlyDisplayImagesOfSamePatient] ? [] : viewer.sessionGraph.registry.displayedViewers.filter {
+                    $0 !== viewer && SeriesLoadRules.Patient(($0.fileList()?.firstObject as? DicomImage)?.series?.study).isAnother(than: patient)
+                }
+                if !ViewerUnstoredROIs.allowsLeaving([viewer] + others) {
+                    stop = true
+                    return
+                }
+            }
+
             listStays = TemporaryPreferenceHolds.standard.hold(ViewerPreferences.autoHidesMatrix, at: false)
 
+            // What is opened, before the user or the memory leaves images out.
+            let offered = toOpenArray
+            // nil once the user chose what to open, knowing whether it fits.
+            let limit = ViewerSeriesLoader.memoryBudget(replacing: viewer)
+            var budget: ViewerMemoryBudget? = ViewerSeriesLoader.shows(toOpenArray, in: viewer) ? nil : limit
             if !BrowserController.horos_dontShowOpenSubSeries {
-                if (NSApplication.shared.currentEvent?.modifierFlags.contains(.option) ?? false)
-                    || !ViewerSeriesLoader.enoughMemory(for: toOpenArray, requiredMegabytes: nil) || browser.horos_openSubSeriesFlag {
+                // Where the sheet cannot show, a selection that does not fit
+                // is asked about below.
+                if (request ?? ViewerOpeningRequest(of: browser)).choosesImages
+                    || (canShowSubSeriesSheet
+                        && !ViewerSeriesLoader.enoughMemory(for: toOpenArray, within: budget, requiredMegabytes: nil)) {
+                    browser.viewerOpener.subSeriesBudget = limit
+                    defer { browser.viewerOpener.subSeriesBudget = nil }
                     guard let subSeries = browser.openSubSeries(toOpenArray as [Any]) as? [[Any]] else {
                         stop = true
                         return
                     }
                     toOpenArray = subSeries
+                    budget = nil
                 }
             }
 
@@ -210,40 +289,78 @@ final class ViewerSeriesLoader {
 
             //  (2) Compute Required Memory
             let lists = toOpenArray
-            var retrying = false
-            // The blocks of a pass are held together, as the volumes will be.
-            var probes: [UnsafeMutableRawPointer] = []
-            var planned: Result<ViewerMemoryPlan, ViewerMemoryFailure> = .failure(.notEnoughMemory)
-            let planException = HorosObjCException.caught { planned = ViewerMemory.plan(
-                imageCounts: lists.map(\.count), image: { memoryImage(lists[$0][$1]) },
-                visit: { list in
-                    let first = lists[list].first as AnyObject?
-                    first?.setValue(Date(), forKeyPath: "series.dateOpened")
-                    first?.setValue(Date(), forKeyPath: "series.study.dateOpened")
-                },
-                allocate: { block in
-                    defer { retrying = false }
-                    guard let probe = malloc(Int(block) * MemoryLayout<Float>.size + 4096) else {
-                        if retrying { NSLog("Failed to allocate memory for: %lu Mb", (block * UInt(MemoryLayout<Float>.size)) / (1024 * 1024)) }
-                        return false
+            @MainActor func plan(within budget: ViewerMemoryBudget?) -> Result<ViewerMemoryPlan, ViewerMemoryFailure> {
+                var retrying = false
+                // The blocks of a pass are held together, as the volumes will be.
+                var probes: [UnsafeMutableRawPointer] = []
+                var planned: Result<ViewerMemoryPlan, ViewerMemoryFailure> = .failure(.notEnoughMemory)
+                let planException = HorosObjCException.caught { planned = ViewerMemory.plan(
+                    imageCounts: lists.map(\.count), within: budget, image: { memoryImage(lists[$0][$1]) },
+                    visit: { list in
+                        let first = lists[list].first as AnyObject?
+                        first?.setValue(Date(), forKeyPath: "series.dateOpened")
+                        first?.setValue(Date(), forKeyPath: "series.study.dateOpened")
+                    },
+                    allocate: { block in
+                        defer { retrying = false }
+                        guard let probe = malloc(Int(block) * MemoryLayout<Float>.size + 4096) else {
+                            if retrying { NSLog("Failed to allocate memory for: %lu Mb", (block * UInt(MemoryLayout<Float>.size)) / (1024 * 1024)) }
+                            return false
+                        }
+                        probes.append(probe)
+                        return true
+                    },
+                    purge: {
+                        // Try to find the memory...
+                        self.freeMemoryForOpening()
+                        retrying = true
+                    },
+                    passEnded: {
+                        probes.forEach { free($0) }
+                        probes.removeAll()
+                    }) }
+                probes.forEach { free($0) }
+                if let planException { planException.raise() }
+                return planned
+            }
+            var planned = plan(within: budget)
+
+            // What does not fit is thinned only if the user agrees. Past the
+            // budget it can also open whole, as macOS compresses and swaps:
+            // then only an allocation that fails thins it.
+            var result = HorosAlertPanel.defaultResponse
+            asking: while true {
+                switch planned {
+                case .success(let thinned) where thinned.subSampling != 1:
+                    NSLog("Test memory failed -> sub-sampling")
+                    for window in NSApp.windows where window.isMiniaturized {
+                        window.deminiaturize(self)
                     }
-                    probes.append(probe)
-                    return true
-                },
-                purge: {
-                    // Try to find the memory...
-                    self.freeMemoryForOpening()
-                    retrying = true
-                },
-                passEnded: {
-                    probes.forEach { free($0) }
-                    probes.removeAll()
-                }) }
-            probes.forEach { free($0) }
-            if let planException { planException.raise() }
-            let plan = planned
+                    result = HorosAlertPanel.runInformational(title: NSLocalizedString("Memory", comment: ""),
+                                                              message: String(format: NSLocalizedString("There is not enough memory to load all selected images. Load a subset containing 1 in every %ld images?", comment: ""), thinned.subSampling),
+                                                              defaultButton: NSLocalizedString("OK", comment: ""),
+                                                              alternateButton: NSLocalizedString("Cancel", comment: ""),
+                                                              otherButton: budget == nil ? nil : NSLocalizedString("Open Anyway", comment: ""))
+                    guard budget != nil, result == HorosAlertPanel.otherResponse else { break asking }
+                case .failure(.notEnoughMemory) where budget != nil:
+                    guard HorosAlertPanel.runInformational(title: NSLocalizedString("Memory", comment: ""),
+                                                           message: NSLocalizedString("Not enough memory to open the selected images.", comment: ""),
+                                                           defaultButton: NSLocalizedString("Cancel", comment: ""),
+                                                           alternateButton: NSLocalizedString("Open Anyway", comment: ""),
+                                                           otherButton: nil) == HorosAlertPanel.alternateResponse else {
+                        stop = true
+                        return
+                    }
+                default:
+                    break asking
+                }
+                result = HorosAlertPanel.defaultResponse
+                budget = nil
+                planned = plan(within: nil)
+            }
+
             let memory: ViewerMemoryPlan
-            switch plan {
+            switch planned {
             case .success(let planned):
                 memory = planned
             case .failure(.unsafeDimensions):
@@ -259,21 +376,8 @@ final class ViewerSeriesLoader {
                 stop = true
                 return
             }
-            if memory.subSampling != 1 { NSLog("Test memory failed -> sub-sampling") }
             toOpenArray = zip(memory.listIndices, memory.imageIndices).map { list, images in images.map { lists[list][$0] } }
             blocks = memory.blocks
-            multiFrame = memory.multiFrame
-
-            var result = HorosAlertPanel.defaultResponse
-            if memory.subSampling != 1 {
-                for window in NSApp.windows where window.isMiniaturized {
-                    window.deminiaturize(self)
-                }
-                result = HorosAlertPanel.runInformational(title: NSLocalizedString("Memory", comment: ""),
-                                                          message: String(format: NSLocalizedString("There is not enough memory to load all selected images. Load a subset containing 1 in every %ld images?", comment: ""), memory.subSampling),
-                                                          defaultButton: NSLocalizedString("OK", comment: ""),
-                                                          alternateButton: NSLocalizedString("Cancel", comment: ""), otherButton: nil)
-            }
 
             //  (3) Load Images (memory allocation)
             var notEnoughMemory = false
@@ -306,7 +410,7 @@ final class ViewerSeriesLoader {
                 for list in toOpenArray {
                     var list = list
                     var flipped = false
-                    if !multiFrame && tryToFlipData && list.count > 2 {
+                    if tryToFlipData && list.count > 2 {
                         if let exception = HorosObjCException.caught({
                             // The direction of the whole stack, from slice 1 to
                             // the last: the step from slice 1 to 2 rises in a
@@ -348,8 +452,13 @@ final class ViewerSeriesLoader {
                           let pages = UnsafeMutableRawPointer(bitPattern: address) else { continue }
                     let volume = pages.assumingMemoryBound(to: Float.self)
                     let volumeData = NSData(bytesNoCopy: pages, length: length, deallocator: releaseVolumePages)
-                    multiFrame = self.load(loadList, sizes: sizes, into: volume, volumeData: volumeData, multiFrame: multiFrame, movie: movieViewer,
-                                           viewer: viewer, flipped: isFlippedData[x], created: &createdViewer, movieController: &movieController)
+                    guard self.load(loadList, sizes: sizes, into: volume, volumeData: volumeData, movie: movieViewer,
+                                    viewer: viewer, flipped: isFlippedData[x], isPart: Self.isPart(loadList, of: offered),
+                                    created: &createdViewer, movieController: &movieController) else {
+                        // The viewer kept its series: the other lists are not for it either.
+                        stop = true
+                        return
+                    }
                 }
             }
 
@@ -389,6 +498,13 @@ final class ViewerSeriesLoader {
         return createdViewer
     }
 
+    /// Whether `list` is one of the `offered` ones with images left out, by the
+    /// sub-series sheet or for the memory: no image is in two of them.
+    private static func isPart(_ list: [Any], of offered: [[Any]]) -> Bool {
+        guard let first = list.first as AnyObject? else { return false }
+        return offered.contains { $0.count > list.count && $0.contains { $0 as AnyObject === first } }
+    }
+
     /// The first image of a file, for the pre-flip test.
     private func singleImagePix(_ image: Any) -> DCMPix? {
         let o = image as AnyObject
@@ -421,13 +537,15 @@ final class ViewerSeriesLoader {
     }
 
     /// Reads the images of one list into `volume` and shows them: in the
-    /// viewer given or a new 2D viewer, or as a time of the 4D viewer.
-    /// Returns whether the list was one multi-frame file (or an earlier was).
-    private func load(_ loadList: [Any], sizes: [MemoryImage], into volume: UnsafeMutablePointer<Float>, volumeData: NSData, multiFrame: Bool, movie movieViewer: Bool,
-                      viewer: ViewerController?, flipped: Bool, created createdViewer: inout ViewerController?,
+    /// viewer given or a new 2D viewer, or as a time of the 4D viewer. A viewer
+    /// of a list that `isPart` of the images asked for keeps it when others
+    /// arrive. False when the viewer given kept the series it shows, which
+    /// nothing changed.
+    private func load(_ loadList: [Any], sizes: [MemoryImage], into volume: UnsafeMutablePointer<Float>, volumeData: NSData, movie movieViewer: Bool,
+                      viewer: ViewerController?, flipped: Bool, isPart: Bool, created createdViewer: inout ViewerController?,
                       movieController: inout ViewerController?) -> Bool {
-        var multiFrame = multiFrame
-        var mem = 0
+        var mem = 0, taken = true
+        let formerPix = viewer?.horos_pixList(at: 0)
 
         if let first = loadList.first as AnyObject? {
             WindowLayoutManager.shared()?.setCurrentHangingProtocolForModality(first.value(forKeyPath: "series.study.modality") as? String,
@@ -444,42 +562,30 @@ final class ViewerSeriesLoader {
         // shows (a plugin's, the series menu of a viewer of another database).
         func isShared(_ image: AnyObject) -> Bool { RemoteDicomDatabase.database(of: image as? NSManagedObject) != nil }
 
-        if loadList.count == 1, let curFile = loadList[0] as AnyObject?, BrowserObjC.intValue(curFile.value(forKey: "numberOfFrames")) > 1 {
-            multiFrame = true
-            let isBonjour = isShared(curFile)
-            let frames = Int(BrowserObjC.intValue(curFile.value(forKey: "numberOfFrames")))
-            for i in 0..<frames {
-                if let dcmPix = DCMPix(path: curFile.value(forKey: "completePath") as? String, i, frames, volume + mem, i,
-                                       Int(BrowserObjC.intValue(curFile.value(forKeyPath: "series.id"))), isBonjour: isBonjour,
-                                       imageObj: curFile as? NSManagedObject) {
-                    mem += Self.lend(sizes[0], to: dcmPix)
-                    viewerPix.add(dcmPix)
-                    correspondingObjects.add(curFile)
-                }
-            }
-        } else {
-            for (i, image) in loadList.enumerated() {
-                let curFile = image as AnyObject
-                if let dcmPix = DCMPix(path: curFile.value(forKey: "completePath") as? String, i, loadList.count, volume + mem,
-                                       Int(BrowserObjC.intValue(curFile.value(forKey: "frameID"))),
-                                       Int(BrowserObjC.intValue(curFile.value(forKeyPath: "series.id"))), isBonjour: isShared(curFile),
-                                       imageObj: curFile as? NSManagedObject) {
-                    mem += Self.lend(sizes[i], to: dcmPix)
-                    viewerPix.add(dcmPix)
-                    correspondingObjects.add(curFile)
-                } else {
-                    // Not just "not readable": a study imported as links to a
-                    // disc says that when the disc is out, which reads as a
-                    // damaged study rather than a disconnected one.
-                    let reason = MissingFileReason.reason(forPath: curFile.value(forKey: "completePath") as? String,
-                                                               inDatabaseFolder: (curFile.value(forKey: "inDatabaseFolder") as? NSNumber)?.boolValue ?? false)
-                    NSLog("---- %@", reason)
-                    if missingFileReason == nil { missingFileReason = reason }
-                }
+        // Use the same snapshot as the volume allocation. Each decoded
+        // image keeps its source row, even when another list expands a file.
+        let fileFrames = sizes.first?.wholeFileFrames(inListOf: sizes.count)
+        let count = fileFrames.map { Int(max($0, 1)) } ?? loadList.count
+        for i in 0..<count {
+            let row = fileFrames == nil ? i : 0
+            let curFile = loadList[row] as AnyObject
+            let frame = fileFrames == nil ? (sizes[row].frameID ?? 0) : i
+            if let dcmPix = DCMPix(path: curFile.value(forKey: "completePath") as? String, i, count, volume + mem, frame,
+                                   Int(BrowserObjC.intValue(curFile.value(forKeyPath: "series.id"))), isBonjour: isShared(curFile),
+                                   imageObj: curFile as? NSManagedObject) {
+                mem += Self.lend(sizes[row], to: dcmPix)
+                viewerPix.add(dcmPix)
+                correspondingObjects.add(curFile)
+            } else {
+                // A linked image may be on a disconnected volume.
+                let reason = MissingFileReason.reason(forPath: curFile.value(forKey: "completePath") as? String,
+                                                      inDatabaseFolder: (curFile.value(forKey: "inDatabaseFolder") as? NSNumber)?.boolValue ?? false)
+                NSLog("---- %@", reason)
+                if missingFileReason == nil { missingFileReason = reason }
             }
         }
 
-        if viewerPix.count != loadList.count && !multiFrame {
+        if viewerPix.count != count {
             for (i, pix) in viewerPix.enumerated() {
                 (pix as? DCMPix)?.id = i
                 (pix as? DCMPix)?.tot = viewerPix.count
@@ -491,7 +597,7 @@ final class ViewerSeriesLoader {
             } else {
                 _ = HorosAlertPanel.runCritical(title: NSLocalizedString("Not all files available (readable)", comment: ""),
                                                 message: String(format: NSLocalizedString("Not all files are available (readable) in this series.\r%@ are missing.\r\r%@", comment: ""),
-                                                                BrowserObjC.singularPlural(loadList.count - viewerPix.count, NSLocalizedString("file", comment: ""), NSLocalizedString("files", comment: "")),
+                                                                BrowserObjC.singularPlural(count - viewerPix.count, NSLocalizedString("file", comment: ""), NSLocalizedString("files", comment: "")),
                                                                 missingFileReason ?? ""),
                                                 defaultButton: NSLocalizedString("Continue", comment: ""), alternateButton: nil, otherButton: nil)
             }
@@ -506,47 +612,43 @@ final class ViewerSeriesLoader {
         TemporaryPreferenceWork.during(ViewerPreferences.copySettings, at: false) {
             if viewerPix.count > 0 {
                 if !movieViewer {
-                    if multiFrame {
-                        let filesAr = NSMutableArray(capacity: viewerPix.count)
-                        if correspondingObjects.count > 0 {
-                            for _ in 0..<viewerPix.count { filesAr.add(correspondingObjects[0]) }
+                    if let viewer {
+                        ViewerImageViews.givingFiles(to: viewer) {
+                            viewer.horosSeriesLoad.givingList(reversed: flipped) {
+                                changeViewerImageData(viewer, viewerPix, correspondingObjects, volumeData, false)
+                            }
                         }
-                        if let viewer {
-                            // reuse of existing viewer
-                            changeViewerImageData(viewer, viewerPix, filesAr, volumeData, false)
-                            viewer.startLoadImageThread()
-                        } else {
-                            // creation of new viewer
-                            createdViewer = allocateViewer(viewerPix, filesAr, volumeData)
-                            createdViewer?.showWindowTransition()
-                            createdViewer?.startLoadImageThread()
-                        }
+                        taken = viewer.horos_pixList(at: 0) !== formerPix
+                        guard taken else { return }
+                        viewer.startLoadImageThread()
+                        if flipped { viewer.flipDataSeries(browser) }
                     } else {
-                        if let viewer {
-                            // reuse of existing viewer
-                            changeViewerImageData(viewer, viewerPix, NSMutableArray(array: correspondingObjects), volumeData, false)
-                            viewer.startLoadImageThread()
-                            if flipped { viewer.flipDataSeries(browser) }
-                        } else {
-                            // creation of new viewer
-                            createdViewer = allocateViewer(viewerPix, NSMutableArray(array: correspondingObjects), volumeData)
-                            createdViewer?.showWindowTransition()
-                            createdViewer?.startLoadImageThread()
-                            if flipped { createdViewer?.flipDataSeries(browser) }
-                        }
+                        createdViewer = allocateViewer(viewerPix, correspondingObjects, volumeData)
+                        createdViewer?.showWindowTransition()
+                        createdViewer?.startLoadImageThread()
+                        if flipped { createdViewer?.flipDataSeries(browser) }
+                        createdViewer?.horosSeriesLoad.goLevelWithLockedViewer()
                     }
                 } else if let movieController {
-                    addViewerMovieSeries(movieController, viewerPix, NSMutableArray(array: correspondingObjects), volumeData)
+                    addViewerMovieSeries(movieController, viewerPix, correspondingObjects, volumeData)
                 } else if let viewer {
-                    changeViewerImageData(viewer, viewerPix, NSMutableArray(array: correspondingObjects), volumeData, false)
+                    ViewerImageViews.givingFiles(to: viewer) {
+                        changeViewerImageData(viewer, viewerPix, correspondingObjects, volumeData, false)
+                    }
+                    taken = viewer.horos_pixList(at: 0) !== formerPix
+                    guard taken else { return }
                     movieController = viewer
                 } else {
-                    movieController = allocateViewer(viewerPix, NSMutableArray(array: correspondingObjects), volumeData)
+                    movieController = allocateViewer(viewerPix, correspondingObjects, volumeData)
+                    movieController?.horosSeriesLoad.goLevelWithLockedViewer()
+                }
+                if isPart, let shown = movieViewer ? movieController : createdViewer {
+                    ProgressiveRetrieveState.of(shown).keepsPartShown(in: shown)
                 }
             }
         }
         DCMView.setDontListenToSyncMessage(false)
-        return multiFrame
+        return taken
     }
 }
 

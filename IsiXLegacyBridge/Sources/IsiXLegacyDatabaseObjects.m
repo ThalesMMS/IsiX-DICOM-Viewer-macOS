@@ -381,6 +381,51 @@ ISIX_SET(isKeyImage, IsKeyImage)
     return [IsiXLegacyDatabaseObject isixObjectWithRecord: [Bridge() imageWithSOPInstanceUID: uid frame: frame] entity: IsiXLegacyEntityImage];
 }
 
++ (NSArray*) isixImagesOfPhase: (NSArray*) infos
+{
+    NSMutableArray *found = [NSMutableArray arrayWithCapacity: infos.count];
+    BOOL available = [Bridge() isAvailable];
+    // The records of each series read, by SOP Instance UID.
+    NSMutableDictionary<NSString*, NSMutableDictionary<NSString*, NSMutableArray<NSDictionary*>*>*> *read = [NSMutableDictionary dictionary];
+    // The images, and the series without any, a search has not found.
+    NSMutableSet<NSString*> *missing = [NSMutableSet set];
+    for (NSUInteger frame = 0; frame < infos.count; frame++)
+    {
+        IsiXLegacyImageInfo *info = infos[frame] == [NSNull null] ? nil : infos[frame];
+        NSString *uid = info.sopInstanceUID, *series = info.seriesInstanceUID ?: @"";
+        if (!uid || !available)
+        {
+            [found addObject: [NSNull null]];
+            continue;
+        }
+        NSMutableDictionary<NSString*, NSMutableArray<NSDictionary*>*> *images = read[series];
+        if (!images)
+        {
+            read[series] = images = [NSMutableDictionary dictionary];
+            for (NSDictionary *record in series.length ? [Bridge() imagesInSeries: series] : @[])
+            {
+                NSString *key = record[@"sopInstanceUID"];
+                if (!images[key]) images[key] = [NSMutableArray array];
+                [images[key] addObject: record];
+            }
+        }
+        NSDictionary *image = nil;
+        for (NSDictionary *record in images[uid])
+            if ([record[@"frameID"] unsignedIntegerValue] == frame) { image = record; break; }
+        if (!image) image = images[uid].firstObject;
+        // The search by SOP Instance UID reads the whole table of images: for
+        // what its series lacks, and once for a series that is not there at all.
+        NSString *sought = images.count ? uid : series;
+        if (!image && ![missing containsObject: sought])
+        {
+            image = [Bridge() imageWithSOPInstanceUID: uid frame: (NSInteger) frame];
+            if (!image) [missing addObject: sought];
+        }
+        [found addObject: [IsiXLegacyDatabaseObject isixObjectWithRecord: image entity: IsiXLegacyEntityImage] ?: [NSNull null]];
+    }
+    return found;
+}
+
 @end
 
 #pragma mark - DicomAlbum

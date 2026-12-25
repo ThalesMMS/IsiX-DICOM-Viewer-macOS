@@ -39,6 +39,7 @@
 
 import CoreData
 import Foundation
+import IsiXDatabase
 
 // The objects of N2ManagedDatabase (the Objects category of N2ManagedDatabase.h):
 // entities, object IDs, fetches, counts and saves, each on the queue of the
@@ -221,6 +222,20 @@ import Foundation
         NSLog("%@: %@failed: %@", function, entity.map { "entity \($0) " } ?? "", error)
     }
 
+    /// The error of a save whose caller asked for none: the changes stay
+    /// pending, and nothing else says so. Only what was refused is logged, not
+    /// the objects the error describes: their values may name a patient, or be
+    /// a password.
+    private static func logUnreportedSaveError(_ error: NSError) {
+        let several = error.coreDataDetails
+        let refused = (several.isEmpty ? [error] : several).map { error in
+            let attribute = [(error.userInfo[NSValidationObjectErrorKey] as? NSManagedObject)?.entity.name,
+                             error.userInfo[NSValidationKeyErrorKey] as? String].compactMap { $0 }.joined(separator: ".")
+            return "\(error.domain) \(error.code)" + (attribute.isEmpty ? "" : " (\(attribute))")
+        }
+        NSLog("-[N2ManagedDatabase save:]: the changes were not saved: %@", refused.joined(separator: ", "))
+    }
+
     /// The request of -objectsForEntity: and -countObjectsForEntity:, made on
     /// the context's queue: the entity, or the entity of that name, and the
     /// predicate, or one that is always true.
@@ -260,6 +275,9 @@ import Foundation
             } else {
                 N2ManagedDatabaseObjC.log(exception, stack: false, "-[N2ManagedDatabase save:]")
             }
+        }
+        if error == nil, let queueError {
+            N2ManagedDatabase.logUnreportedSaveError(queueError)
         }
         error?.pointee = queueError
         return saved

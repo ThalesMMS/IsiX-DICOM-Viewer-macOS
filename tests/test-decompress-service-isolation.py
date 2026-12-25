@@ -13,10 +13,10 @@ the library loads.
 Through the tests' client (decompress_service.py), which calls the code the
 application calls, in one process:
 
-1. a list to compress with the trigger second converts the first file, fails,
-   says the service ended, and leaves the trigger and the third file as they were;
-2. the validation before importing refuses the trigger alone;
-3. the next list starts the service again and converts the third file;
+1. a list to compress with the trigger second converts both surrounding files,
+   reports the interruption and leaves the trigger as it was;
+2. the validation before importing refuses only a truncated Part 10 object;
+3. the next list starts the service again and converts a fourth file;
 4. the client, standing for the application, ends normally.
 
 And, as a control, the real service converts the same trigger file.
@@ -120,15 +120,19 @@ with tempfile.TemporaryDirectory(prefix='horos-decompress-isolation-') as folder
     sources.mkdir()
     out.mkdir()
     good, trigger, other = sources / 'good.dcm', sources / 'isix-crash-trigger.dcm', sources / 'other.dcm'
-    for index, path in enumerate((good, trigger, other)):
+    following = sources / 'next.dcm'
+    for index, path in enumerate((good, trigger, other, following)):
         synthetic_ct(path, f'1.2.826.0.1.3680043.10.7000.3.{index}'.encode())
-    before = {path: path.read_bytes() for path in (trigger, other)}
+    truncated = sources / 'truncated.dcm'
+    truncated.write_bytes(good.read_bytes()[:134])
+    before = trigger.read_bytes()
 
     result = subprocess.run([str(faulty), str(out), 'SettingsPlist', str(settings), 'isolation',
-                             str(good), str(trigger), str(other)], capture_output=True, text=True, timeout=300)
+                             str(good), str(trigger), str(other), str(following), str(truncated)],
+                            capture_output=True, text=True, timeout=300)
     lines = result.stdout.splitlines()
     print('\n'.join('client: ' + line for line in lines))
-    expected = ['list succeeded=false crashed=true', 'refused=isix-crash-trigger.dcm',
+    expected = ['list succeeded=false crashed=true', 'refused=truncated.dcm',
                 'after succeeded=true crashed=false']
     if result.returncode != 0:
         failures.append(f'the client did not end normally ({result.returncode}): {result.stderr[-600:]}')
@@ -136,11 +140,11 @@ with tempfile.TemporaryDirectory(prefix='horos-decompress-isolation-') as folder
         failures.append(f'expected {expected}, the client said {lines}')
     if 'service ended' not in result.stderr:
         failures.append('the conversion the service did not survive was not reported')
-    if syntax(out / 'good.dcm') != JPEG2000 or (out / 'other.dcm').is_file() and syntax(out / 'other.dcm') != JPEG2000:
+    if not all((out / path.name).is_file() and syntax(out / path.name) == JPEG2000 for path in (good, other)):
         failures.append('the files around the trigger were not converted')
-    if not (out / 'other.dcm').is_file():
+    if not (out / following.name).is_file() or syntax(out / following.name) != JPEG2000:
         failures.append('the service was not started again for the next list')
-    if not trigger.is_file() or trigger.read_bytes() != before[trigger] or (out / trigger.name).exists():
+    if not trigger.is_file() or trigger.read_bytes() != before or (out / trigger.name).exists():
         failures.append('the file that ended the service was moved or changed')
     if list(work.rglob('.horos-*')):
         failures.append('a working file was left behind')

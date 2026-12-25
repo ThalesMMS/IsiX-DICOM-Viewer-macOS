@@ -187,14 +187,16 @@
 static CGImageRef IsiXCreateImage(IsiXLegacyDCMPix *image, float wl, float ww)
 {
     long width = image.pwidth, height = image.pheight;
-    if (width <= 0 || height <= 0 || !image.fImage) return NULL;
+    // Asked once: for a viewer's image each -fImage goes to the session.
+    const float *pixels = image.fImage;
+    if (width <= 0 || height <= 0 || !pixels) return NULL;
     CGColorSpaceRef space;
     NSMutableData *bytes;
     size_t bytesPerPixel;
     CGBitmapInfo info;
     if (image.isRGB)
     {
-        bytes = [NSMutableData dataWithBytes: image.fImage length: width * height * 4];
+        bytes = [NSMutableData dataWithBytes: pixels length: width * height * 4];
         space = CGColorSpaceCreateDeviceRGB();
         bytesPerPixel = 4;
         info = (CGBitmapInfo) kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Big;
@@ -208,7 +210,7 @@ static CGImageRef IsiXCreateImage(IsiXLegacyDCMPix *image, float wl, float ww)
         float low = wl - ww / 2, range = ww > 0 ? ww : 1;
         for (long index = 0; index < width * height; index++)
         {
-            float value = (image.fImage[index] - low) * 255.f / range;
+            float value = (pixels[index] - low) * 255.f / range;
             unsigned char gray = value <= 0 ? 0 : value >= 255 ? 255 : (unsigned char) value;
             rgb[index * 4] = 255;
             rgb[index * 4 + 1] = rgb[index * 4 + 2] = rgb[index * 4 + 3] = gray;

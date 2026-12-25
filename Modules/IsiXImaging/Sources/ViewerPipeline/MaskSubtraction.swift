@@ -150,8 +150,11 @@ public enum MaskSubtraction {
     }
 
     /// The window level and width after a menu item of the subtraction
-    /// sliders, by tag: 37/38/39 level -5 / 128 / +5 ("gamma"), 34/35/36 width
-    /// -5 / 256 / +5 ("zero"); nil for another tag.
+    /// sliders, by tag: 37/38/39 level -5 / 128 / +5, 34/35/36 width -5 / 256 /
+    /// +5; nil for another tag. In a subtracted image (SubtractionSliders) the
+    /// width is the contrast, and the level the brightness, reversed: a higher
+    /// one lowers the zero. Contrast Down, Default and Up are 34, 35 and 36,
+    /// and Brightness Down, Default and Up 39, 38 and 37.
     public static func window(afterSliderTag tag: Int, level: Float, width: Float) -> (level: Float, width: Float)? {
         switch tag {
         case 37: return (level - 5, width)

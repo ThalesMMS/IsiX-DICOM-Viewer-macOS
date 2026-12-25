@@ -310,7 +310,7 @@ prebuilt = sorted(set(re.findall(r'path = "?(Binaries/[^;"]*\.framework)"?;', pr
 if prebuilt:
     failures.append('the project refers to prebuilt frameworks in Binaries/: %s' % ', '.join(prebuilt))
 unzip = (scripts / 'Horos/Unzip.sh').read_text(errors='replace')
-unpacked = re.findall(r'^\s*unzip\b.*\.framework\.zip', unzip, re.M)
+unpacked = re.findall(r'^\s*(?:unzip|expand)\b.*\.framework\.zip', unzip, re.M)
 if unpacked:
     failures.append('Horos/Scripts/Horos/Unzip.sh unpacks prebuilt frameworks: %s' % unpacked)
 

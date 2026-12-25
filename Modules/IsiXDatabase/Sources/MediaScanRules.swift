@@ -51,18 +51,48 @@ public enum MediaScanRules {
     static let skippedExtensions: [String] = ["jpg", "tif", "jpeg", "tiff", "mp4", "mov", "avi",
                                               "html", "doc", "docx", "txt", "exe"]
 
-    /// Whether the scan leaves `path` unopened: a picture, a movie, a document
-    /// or an executable by its extension, anything under a Weasis folder,
-    /// hidden files and the content of a macOS application.
-    public static func skipsWhenScanning(_ path: String) -> Bool {
-        let path = path as NSString
-        let fileExtension = (path.pathExtension as NSString).lowercased
-        if skippedExtensions.contains(where: { (fileExtension as NSString).isEqual(to: $0) }) { return true }
-        let lowercased = path.lowercased as NSString
-        if lowercased.range(of: "/weasis/").location != NSNotFound { return true } // Don't scan Weasis
-        if lowercased.range(of: "/.").location != NSNotFound { return true } // Don't scan hidden files
-        if lowercased.range(of: ".app").location != NSNotFound { return true } // The content of a macOS application
-        return false
+    /// Why the scan leaves a file unopened.
+    public enum SkipRule: Sendable {
+        /// A picture, a movie, a document or an executable, by its extension.
+        case fileType
+        /// Under a Weasis folder.
+        case weasis
+        /// A hidden file, or one in a hidden folder.
+        case hidden
+        /// The content of a macOS application.
+        case application
+    }
+
+    /// The rule that leaves a file unopened; nil when it is read. `relativePath`
+    /// starts below the root of the medium, whose own name decides nothing. A
+    /// folder is judged by its whole name: a patient's may have ".app" inside.
+    public static func skipRule(forFileAt relativePath: String) -> SkipRule? {
+        let fileExtension = lowercasedExtension(relativePath as NSString)
+        if skippedExtensions.contains(where: { fileExtension.isEqual(to: $0) }) { return .fileType }
+        let components = (relativePath as NSString).components(separatedBy: "/") as [NSString]
+        if components.dropLast().contains(where: { ($0.lowercased as NSString).isEqual(to: "weasis") }) { return .weasis }
+        if components.contains(where: { $0.hasPrefix(".") }) { return .hidden }
+        if components.contains(where: { lowercasedExtension($0).isEqual(to: "app") }) { return .application }
+        return nil
+    }
+
+    private static func lowercasedExtension(_ path: NSString) -> NSString {
+        (path.pathExtension as NSString).lowercased as NSString
+    }
+
+    /// The files a scan left unopened, counted by rule for its line of the log.
+    public struct SkippedFiles: Sendable {
+        private var counts: [SkipRule: Int] = [:]
+
+        public init() {}
+
+        public mutating func add(_ rule: SkipRule) { counts[rule, default: 0] += 1 }
+
+        public var summary: String {
+            func count(_ rule: SkipRule) -> Int { counts[rule] ?? 0 }
+            return "not opened: \(count(.application)) in applications, \(count(.hidden)) hidden, "
+                + "\(count(.weasis)) of Weasis, \(count(.fileType)) of other file types"
+        }
     }
 
     /// Whether a file the scan recognised as DICOM is itself a DICOMDIR, which
@@ -86,15 +116,50 @@ public enum MediaScanRules {
         return candidate
     }
 
-    /// The listed path a DICOMDIR reference that does not exist means: the
-    /// first of `paths` equal to it, ignoring case and the extension of both.
-    public static func listedPath(matching path: String, in paths: [String], fileSet: FileSetDirectory? = nil) -> String? {
-        let cut = (path as NSString).deletingPathExtension
-        for listed in paths
-        where ((listed as NSString).deletingPathExtension as NSString).compare(cut, options: .caseInsensitive) == .orderedSame {
-            if fileSet?.contains(listed) ?? true { return listed }
+    /// The files listed on a medium, found by their path whatever its case and
+    /// its extension. Made once for all the references of a DICOMDIR: going
+    /// through the list for each takes a time that grows with its square.
+    public struct ListedFiles {
+        /// The paths of each key, in the order they were listed.
+        private var paths: [String: [String]] = [:]
+
+        public init(_ listed: [String]) {
+            for path in listed { paths[Self.key(path), default: []].append(path) }
         }
-        return nil
+
+        private static func key(_ path: String) -> String {
+            (path as NSString).deletingPathExtension.folding(options: .caseInsensitive, locale: nil)
+        }
+
+        fileprivate func equivalents(of path: String) -> [String] { paths[Self.key(path)] ?? [] }
+    }
+
+    /// The listed path a DICOMDIR reference that does not exist means: the
+    /// first of `files` equal to it, ignoring case and the extension of both.
+    public static func listedPath(matching path: String, in files: ListedFiles, fileSet: FileSetDirectory? = nil) -> String? {
+        files.equivalents(of: path).first { fileSet?.contains($0) ?? true }
+    }
+
+    /// Which of the files a DICOMDIR names are not among those `listed` on the
+    /// medium, each once: neither the path itself nor, ignoring case, the same
+    /// name with or without an extension, or with another. An extension that is
+    /// a number tells one file from the next, as in names made of a UID.
+    public static func missingFiles(named: [String], listed: [String]) -> [String] {
+        func upper(_ path: String) -> String { path.uppercased().trimmingSuffix(".") }
+        func cut(_ path: String) -> String { (path as NSString).deletingPathExtension }
+        func isNumbered(_ path: String) -> Bool {
+            let pathExtension = (path as NSString).pathExtension
+            return !pathExtension.isEmpty && pathExtension.allSatisfy(\.isNumber)
+        }
+        let files = listed.map(upper)
+        let whole = Set(files), bare = Set(files.map(cut)), names = Set(files.filter { !isNumbered($0) }.map(cut))
+        var seen = Set<String>()
+        return named.filter { name in
+            let path = upper(name)
+            guard seen.insert(path).inserted else { return false }
+            return !whole.contains(path) && !bare.contains(path) && !whole.contains(cut(path))
+                && (isNumbered(path) || !names.contains(cut(path)))
+        }
     }
 
     /// Whether the entry at `index` is the only one of its series: no other
@@ -105,6 +170,15 @@ public enum MediaScanRules {
             if let otherID, (otherID as NSString).isEqual(to: seriesID) { return false }
         }
         return true
+    }
+
+    /// Whether the file of the multi-frame entry at `index` is read, instead of
+    /// being indexed as its DICOMDIR record says. The number of frames is
+    /// optional in the record: without one (0) the entry would be one still
+    /// image, however many files its series has. With one, some DICOMDIRs still
+    /// describe a multi-frame file that is alone in its series as one image.
+    public static func readsFile(ofMultiframeEntryAt index: Int, numberOfFrames: Int, seriesIDs: @autoclosure () -> [String?]) -> Bool {
+        numberOfFrames < 1 || isOnlyEntryOfItsSeries(at: index, seriesIDs: seriesIDs())
     }
 
     // MARK: - What the scan does with what it found
@@ -129,19 +203,37 @@ public enum MediaScanRules {
         parsedFiles > entries * 2
     }
 
+    /// What the scan of a medium found on it.
+    public enum MediumContent: Sendable, Equatable {
+        /// Nothing could be read: the App Sandbox keeps the medium from the
+        /// application until the user chooses it in a panel.
+        case notPermitted
+        case withoutImages
+        case withImages
+    }
+
+    /// What a scan that indexed `images` found. A medium the sandbox keeps
+    /// (`isKept`) lists no file, as an empty one does, and is not one.
+    public static func content(isKept: Bool, images: Int) -> MediumContent {
+        if images > 0 { return .withImages }
+        return isKept ? .notPermitted : .withoutImages
+    }
+
     /// Whether the user is asked what to do with the medium.
     public static func asksWhatToDo(mountMode: Int, commandDown: Bool) -> Bool {
         mountMode == askMode || commandDown
     }
 
     /// Whether the medium is ejected after a copy: only a copy that finished,
-    /// only a volume, not a folder expanded from an archive on it.
-    public static func ejectsAfterCopy(isVolume: Bool, ejectPreference: Bool, copyStopped: Bool) -> Bool {
-        isVolume && ejectPreference && !copyStopped
+    /// only a volume, not a folder expanded from an archive on it, and only
+    /// when no file of it was `lost`, damaged or not copied: with the medium
+    /// at hand the user can still try again.
+    public static func ejectsAfterCopy(isVolume: Bool, ejectPreference: Bool, copyStopped: Bool, lostFiles: Int) -> Bool {
+        isVolume && ejectPreference && !copyStopped && lostFiles == 0
     }
 
     /// Whether an import that the user asked to eject its medium does it: a
-    /// copy, without a failure.
+    /// copy, without a file that failed or was refused as damaged.
     public static func ejectsAfterImport(asked: Bool, copied: Bool, failedCopies: Int, ejectPreference: Bool) -> Bool {
         failedCopies == 0 && asked && copied && ejectPreference
     }
@@ -197,9 +289,13 @@ public enum MediaScanRules {
     /// "DICOMMPEG2" for both MPEG-2 syntaxes, Main Level and High Level, which
     /// the viewer decodes neither of; "DICOM" otherwise.
     public static func fileType(forTransferSyntax transferSyntax: String?) -> String {
-        guard let syntax = transferSyntax as NSString? else { return "DICOM" }
-        return syntax.isEqual(to: "1.2.840.10008.1.2.4.100") || syntax.isEqual(to: "1.2.840.10008.1.2.4.101")
-            ? "DICOMMPEG2" : "DICOM"
+        switch transferSyntax {
+        case "1.2.840.10008.1.2.4.100", "1.2.840.10008.1.2.4.101",
+             "1.2.840.10008.1.2.4.100.1", "1.2.840.10008.1.2.4.101.1":
+            return "DICOMMPEG2"
+        default:
+            return "DICOM"
+        }
     }
 
     /// The series ID of an entry, the key the index groups the entries of a
@@ -221,4 +317,8 @@ public enum MediaScanRules {
         guard let seriesNumber else { return grouped }
         return String(format: "%8.8d %@", (seriesNumber as NSString).intValue, grouped ?? "(null)")
     }
+}
+
+private extension String {
+    func trimmingSuffix(_ suffix: String) -> String { hasSuffix(suffix) ? String(dropLast(suffix.count)) : self }
 }

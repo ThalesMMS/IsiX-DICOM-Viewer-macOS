@@ -105,6 +105,17 @@ old_loop = old_query[loop_start:loop_end]
 for needed in ('self.addFilter(of: field, from: instance, to: manager, showError: showError)', 'dates.from, to: dates.to',
                'self.getModalityQueryFilter(instance.object(forKey: "modalityStrings")'):
     assert needed in old_loop, needed
+# One difference is meant: a node applies a time range to each day, so the last
+# hours or minutes that began on an earlier day are asked by day, and the
+# filters themselves have the days without a time (QueryWindowFiltersTests).
+INTENDED = '''
+    nonisolated static func dateAndTimeQueryFilters(tag: Int32, from: Date?, to: Date?) -> (date: QueryFilter?, time: QueryFilter?) {
+        let former = formerDateAndTimeQueryFilters(tag: tag, from: from, to: to)
+        guard (100...300).contains(tag) else { return former }
+        let start = testNow.addingTimeInterval(tag <= 200 ? -3_600 * Double(tag - 100) : -60 * Double(tag - 200))
+        return (former.date, Calendar(identifier: .gregorian).isDate(start, inSameDayAs: testNow) ? former.time : nil)
+    }
+'''
 OLD_CONTROLLER = '''
 final class QueryController: NSObject {
     nonisolated(unsafe) static var testNow = Date()
@@ -112,7 +123,9 @@ final class QueryController: NSObject {
     var currentQueryKey: String?
 ''' + '\n'.join((member(old_core, 'nonisolated static func int32('),
                  member(old_filters, 'nonisolated static func double('),
-                 fixed_now(member(old_filters, 'nonisolated static func dateAndTimeQueryFilters('), 1),
+                 fixed_now(member(old_filters, 'nonisolated static func dateAndTimeQueryFilters('), 1)
+                 .replace('func dateAndTimeQueryFilters(', 'func formerDateAndTimeQueryFilters('),
+                 INTENDED,
                  member(old_filters, 'public nonisolated func getModalityQueryFilter('),
                  member(old_query, 'private nonisolated func addFilter(of field: QueryWindowField'),
                  member(old_query, 'private nonisolated static func presetKey(of field:'))) + '''

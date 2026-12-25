@@ -15,8 +15,17 @@
 /// already in the queue, and nothing says another request will come before the
 /// timer's. One retry is kept per database, however many requests gave way
 /// meanwhile, since one pass takes everything that is queued.
+///
+/// Nor does it give way for ever: a load of a series can take hours when the
+/// server of its images stops answering, and what this Mac receives meanwhile
+/// would reach no database.
 public struct YieldedPasses: Sendable {
+    /// How long, in seconds, the passes over a database go on giving way.
+    public static let longestWait: Double = 60
+
     private var waiting = Set<String>()
+    /// When the passes over each database began to give way.
+    private var since: [String: Double] = [:]
 
     public init() {}
 
@@ -24,6 +33,25 @@ public struct YieldedPasses: Sendable {
     /// True when none was waiting for it: the caller arranges to ask again.
     public mutating func yield(_ identifier: String) -> Bool {
         waiting.insert(identifier).inserted
+    }
+
+    /// Whether the pass over the database named `identifier` still gives way, at
+    /// `now`, in seconds of a clock that only goes forward. False once its passes
+    /// have done so for `longestWait`: this one runs, and the next that finds a
+    /// viewer loading begins a wait of its own.
+    public mutating func mayYield(_ identifier: String, at now: Double) -> Bool {
+        if now - since[identifier, default: now] >= Self.longestWait {
+            since[identifier] = nil
+            return false
+        }
+        if since[identifier] == nil { since[identifier] = now }
+        return true
+    }
+
+    /// Nothing is in the way of the pass over the database named `identifier`:
+    /// it runs, and its wait is over.
+    public mutating func ran(_ identifier: String) {
+        since[identifier] = nil
     }
 
     /// The moment to ask again came: the next pass that gives way waits anew.

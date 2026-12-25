@@ -229,6 +229,15 @@ func spin(until condition: () -> Bool) {
     }
     preconditionFailure("asynchronous consent did not complete")
 }
+/// Whether the main queue and the main actor are served while a loop runs from here, as an alert's does.
+@MainActor func mainQueueIsServed() -> Bool {
+    var block = false, task = false
+    DispatchQueue.main.async { block = true }
+    Task { @MainActor in task = true }
+    let end = Date(timeIntervalSinceNow: 1)
+    while !(block && task) && Date() < end { RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01)) }
+    return block && task
+}
 var asynchronousTestsFinished = false
 Task { @MainActor in
     let started = DispatchSemaphore(value: 0)
@@ -241,6 +250,7 @@ Task { @MainActor in
         return -1743
     }) { error in
         precondition(Thread.isMainThread && error?.code == -1743)
+        precondition(mainQueueIsServed(), "an alert about the refusal would hold the main queue")
         calls += 1; completed = true
     }
     // The native API may take arbitrarily long. AppKit must still be able to
@@ -265,7 +275,7 @@ Task { @MainActor in
     asynchronousTestsFinished = true
 }
 spin { asynchronousTestsFinished }
-print("PASS: blocking consent stays off-main, main events run, duplicate requests are bounded, refusal/retry and synchronous timeout propagate")
+print("PASS: blocking consent stays off-main, main events run during it and during an alert about it, duplicate requests are bounded, refusal/retry and synchronous timeout propagate")
 '''
 with tempfile.TemporaryDirectory(prefix='horos-word-host-') as folder:
     p = Path(folder)
@@ -279,6 +289,6 @@ with tempfile.TemporaryDirectory(prefix='horos-word-host-') as folder:
     subprocess.run([str(p / 'host'), str(p)], check=True)
     (p / 'main.swift').write_text(swift)
     subprocess.run(['xcrun', 'swiftc', '-sanitize=address',
-                    str(root / 'Horos/Sources/WordReportAutomation.swift'), str(p / 'main.swift'),
+                    str(root / 'Horos/Sources/WordReportAutomation.swift'), str(root / 'Horos/Sources/MainActorCallbacks.swift'), str(p / 'main.swift'),
                     '-o', str(p / 'consent')], check=True)
     subprocess.run([str(p / 'consent')], check=True)

@@ -80,60 +80,70 @@ public enum AnalyzeImage {
         public var messages: [String] = []
     }
 
-    /// Frame `frame` of `image` (the `.img`, nil when it could not be read), named `name` in the messages.
-    /// Bytes (2), signed shorts (4) and unsigned 32-bit integers (8) go through a short,
-    /// floats (16) are copied, in the other byte order swapped as the integers are; a frame the file does not hold is not read.
-    public static func frame(_ frame: Int, of image: Data?, header: AnalyzeHeader, name: String) -> Frame {
-        var result = Frame()
-        let width = header.width, height = header.height
-        let count = width * height
-        let data = image ?? Data()
-        let datatype = header.datatype
-        let bytesPerVoxel = datatype == 2 ? 1 : datatype == 4 ? 2 : (datatype == 8 || datatype == 16) ? 4 : 0
-        if bytesPerVoxel != 0 && UInt(bitPattern: data.count) < UInt(bitPattern: (frame + 1) * height * width * bytesPerVoxel) {
-            result.messages.append(String(format: "---- Analyze: %@ is shorter than frame %ld needs", name, frame))
-            return result
+    /// Frame `frame` of the `.img` at `path`, of which only that frame is read:
+    /// the whole file, for each frame of a long series, is the file over and over.
+    public static func frame(_ frame: Int, ofFileAt path: String, header: AnalyzeHeader, name: String) -> Frame {
+        let length = Swift.max(header.width * header.height, 0) * bytesPerVoxel(header.datatype)
+        var data: Data?
+        if length > 0, frame >= 0, let file = FileHandle(forReadingAtPath: path) {
+            defer { try? file.close() }
+            if (try? file.seek(toOffset: UInt64(frame) * UInt64(length))) != nil {
+                data = try? file.read(upToCount: length)
+            }
         }
-        // Every other datatype gave an image of 16-bit samples left as malloc gave
-        // them; it is zero here.
-        var shorts = [Int16](repeating: 0, count: Swift.max(count, 0))
-        let file = NonDICOMFileBytes(data)
+        return self.frame(frame, of: data, startingAt: frame, header: header, name: name)
+    }
+
+    /// Of the datatypes read: unsigned bytes (2), signed 16-bit (4) and 32-bit (8)
+    /// integers, floats (16) and doubles (64); zero for the others.
+    private static func bytesPerVoxel(_ datatype: Int16) -> Int {
         switch datatype {
-        case 2:
-            let start = frame * count
-            for i in 0..<shorts.count { shorts[i] = Int16(file.data[file.data.startIndex + start + i]) }
-        case 4:
-            shorts.withUnsafeMutableBytes { _ = file.read($0.baseAddress!, at: frame * count * 2, count: count * 2) }
-            if header.swapsBytes {
-                for i in 0..<shorts.count { shorts[i] = shorts[i].byteSwapped }
-            }
-        case 8:
-            for i in 0..<shorts.count {
-                let value = file.uint32(at: (frame * count + i) * 4)
-                shorts[i] = Int16(truncatingIfNeeded: header.swapsBytes ? value.byteSwapped : value)
-            }
-        case 16:
-            var floats = [Float](repeating: 0, count: Swift.max(count, 0))
-            floats.withUnsafeMutableBytes { _ = file.read($0.baseAddress!, at: frame * count * 4, count: count * 4) }
-            if header.swapsBytes {
-                for i in 0..<floats.count { floats[i] = Float(bitPattern: floats[i].bitPattern.byteSwapped) }
-            }
-            result.pixels = floats
-            return result
-        case 128:
-            result.messages.append("unsupported... please send me this file")
-        default:
-            break
+        case 2: return 1
+        case 4: return 2
+        case 8, 16: return 4
+        case 64: return 8
+        default: return 0
         }
-        var floats = [Float](repeating: 0, count: shorts.count)
-        shorts.withUnsafeBufferPointer { s in
-            floats.withUnsafeMutableBufferPointer { f in
-                if let source = s.baseAddress, let destination = f.baseAddress {
-                    NonDICOMSamples.floats(signed: source, count: s.count, into: destination)
+    }
+
+    /// Frame `number` of `image` (the `.img` from frame `first` on, nil when it could not be read), named `name` in the messages.
+    /// The voxels are the values of the file as floats, those that are not finite included.
+    /// A frame the file does not hold, or of a datatype that is not read, has no pixels.
+    public static func frame(_ number: Int, of image: Data?, startingAt first: Int = 0, header: AnalyzeHeader, name: String) -> Frame {
+        var result = Frame()
+        let bytesPerVoxel = bytesPerVoxel(header.datatype)
+        guard bytesPerVoxel != 0 else {
+            result.messages.append("---- Analyze: \(name) holds datatype \(header.datatype), which is not shown")
+            return result
+        }
+        let count = header.width * header.height
+        let data = image ?? Data()
+        let frame = number - first
+        if UInt(bitPattern: data.count) < UInt(bitPattern: (frame + 1) * count * bytesPerVoxel) {
+            result.messages.append(String(format: "---- Analyze: %@ is shorter than frame %ld needs", name, number))
+            return result
+        }
+        var pixels = [Float](repeating: 0, count: Swift.max(count, 0))
+        if !pixels.isEmpty {
+            let length = pixels.count * bytesPerVoxel
+            let voxels = UnsafeMutableRawBufferPointer.allocate(byteCount: length, alignment: 8)
+            defer { voxels.deallocate() }
+            NonDICOMFileBytes(data).read(voxels.baseAddress!, at: frame * length, count: length)
+            if header.swapsBytes {
+                switch bytesPerVoxel {
+                case 2: swapBytes(voxels.bindMemory(to: UInt16.self))
+                case 4: swapBytes(voxels.bindMemory(to: UInt32.self))
+                case 8: swapBytes(voxels.bindMemory(to: UInt64.self))
+                default: break
                 }
             }
+            NIfTIImage.floats(voxels.baseAddress!, datatype: header.datatype, count: pixels.count, into: &pixels)
         }
-        result.pixels = floats
+        result.pixels = pixels
         return result
+    }
+
+    private static func swapBytes(_ values: UnsafeMutableBufferPointer<some FixedWidthInteger>) {
+        for i in values.indices { values[i] = values[i].byteSwapped }
     }
 }

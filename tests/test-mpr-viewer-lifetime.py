@@ -5,9 +5,9 @@ Both controllers keep their 2D viewer, and the fused one, in fields they do
 not retain. They close when the viewer announces that it closes, but a
 controller can live on after its own window closed, or miss the announcement,
 and its window can still be asked for a frame. The annotations of a plane then
-ask the window's controller for its viewer, to draw the mark of a series
-corrected for gantry tilt: with the viewer released, the field named freed
-memory and the frame crashed in objc_retain.
+ask the window's controller for what its viewer shows, to draw the mark of a
+series corrected for gantry tilt: with the viewer released, the field named
+freed memory and the frame crashed in objc_retain.
 
 One way there: a scroll of a plane asks the controller for the full
 resolution after a delay, with the plane as the request's object, and the
@@ -28,6 +28,8 @@ NSZombieEnabled:
 - once they are released the controller names neither, and a plane drawn then
   draws its frame without the mark and reaches nothing of them.
 
+The mark is of the slices the controller has, which the viewer owns too.
+
 A control compiles the same code without the line of the viewer's teardown: it
 must crash, or the probe cannot tell.
 
@@ -43,6 +45,9 @@ lines that store the series, what each controller does to forget them and its
 second control forgets the viewers and not their series: reading what it holds
 must crash. The windows also forget the series as they close, since the viewer
 may free it while the controller lives on: a check of the sources.
+
+The curved MPR keeps the 500 pointers to the image lists inside the instance.
+Check the lifetime and size of this field with and without optimization.
 
 `<git revision>` as an optional argument reads the sources of that revision.
 """
@@ -60,6 +65,7 @@ root = Path(__file__).resolve().parents[1]
 revision = sys.argv[1] if len(sys.argv) > 1 else None
 failures = []
 KEEPERS = 'Modules/IsiXImaging/Sources/ViewerWorkspace/UnretainedKeepers.swift'
+INLINE_SLOTS = ('-import-objc-header', str(root / 'Horos/Sources/LegacyPluginIvarStorage.h'))
 
 
 def read(path):
@@ -132,7 +138,6 @@ final class DCMPix: NSObject {}
 /// runtime, as the real viewer's methods do. It owns its series and frees it
 /// as it is released.
 @MainActor final class ViewerController: NSObject {
-    @objc dynamic var tilt: NSNumber? = NSNumber(value: 12.5)
     let series = NSMutableArray(object: DCMPix())
     let files = NSMutableArray(object: NSObject())
     let volume: NSData = NSMutableData(length: 16)!
@@ -150,11 +155,14 @@ final class DCMPix: NSObject {}
 }
 
 @MainActor enum GantryTiltPolicy {
-    static func correctedDegrees(of viewer: ViewerController?) -> NSNumber? { viewer?.tilt }
+    static func correctedDegrees(in window: Window3DController?) -> NSNumber? {
+        (window?.pixList()?.firstObject as? DCMPix) == nil ? nil : 12.5
+    }
 }
 
 class Window3DController: NSWindowController {
     func viewer() -> ViewerController! { nil }
+    func pixList() -> NSMutableArray! { nil }
 }
 
 @MainActor enum UnretainedViewers {
@@ -167,6 +175,7 @@ final class Controller: Window3DController {
     unowned(unsafe) var fileListOfOlderSDK: NSArray?
     unowned(unsafe) var blendingPixListOfOlderSDK: NSMutableArray?, blendingVolumeDataOfOlderSDK: NSData?
     var _curMovieIndex: Int32 = 0
+    var heldSourceSeries: [NSObject]?
 
     /// What the initializer does with the two viewers and the series it is given.
     func open(on viewer: ViewerController!, fused fusedViewer: ViewerController!,
@@ -177,7 +186,7 @@ final class Controller: Window3DController {
 
 @@FORGET@@
 
-    func pixList() -> NSMutableArray! {
+    override func pixList() -> NSMutableArray! {
 @@PIXLIST@@
     }
 
@@ -230,6 +239,7 @@ final class Plane: NSView {
         plane.draw(plane.bounds)
         print("held=\(controller.held)")
     }
+    print("slotBytes=\(MemoryLayout.size(ofValue: controller.pixListStorage))")
     print("open=\(plane.frames) marks=\(plane.marks) released=\((releasedViewer == nil ? 1 : 0) + (releasedFused == nil ? 1 : 0))")
     fflush(stdout)
     print("named=\(controller.named) sdk=\(controller.blendingControllerOfOlderSDK == nil ? 0 : 1)")
@@ -251,7 +261,7 @@ def probe_source(parts):
     return text
 
 
-def run_probe(name, text, tmp):
+def run_probe(name, text, tmp, options=()):
     """(returncode, stdout, stderr), or None if it does not compile."""
     directory = Path(tmp) / name
     directory.mkdir()
@@ -262,7 +272,7 @@ def run_probe(name, text, tmp):
         keepers = ''   # a revision from before the register
     (directory / 'UnretainedKeepers.swift').write_text(keepers)
     binary = directory / 'probe'
-    build = subprocess.run(['xcrun', 'swiftc', '-Onone', '-swift-version', '5', '-suppress-warnings',
+    build = subprocess.run(['xcrun', 'swiftc', '-Onone', '-swift-version', '5', '-suppress-warnings', *options,
                             str(directory / 'UnretainedKeepers.swift'), str(directory / 'main.swift'), '-o', str(binary)],
                            capture_output=True, text=True, timeout=600)
     if build.returncode:
@@ -293,10 +303,10 @@ told = lines(teardown, r'UnretainedViewers\.viewerIsReleased\(ObjectIdentifier\(
 if 'horosTearDown()' not in deinit or 'sessionGraph?.tearDown(self)' not in (body(source('ViewerController+Lifecycle'), r'func horosTearDown\(\)') or ''):
     failures.append('the deinit of ViewerController no longer runs the teardown of its graph; this test needs a new look')
 register = body(window3d, r'@MainActor enum UnretainedViewers')
-tilt_read = re.search(r'GantryTiltPolicy\.correctedDegrees\(of: \(self\.windowController\(\) as\? Window3DController\)\?\.viewer\(\)\)',
+tilt_read = re.search(r'GantryTiltPolicy\.correctedDegrees\(in: self\.windowController\(\) as\? Window3DController\)',
                       annotations)
 if not tilt_read:
-    failures.append('the annotations of a 3D view no longer read the gantry tilt of the viewer of the window\'s '
+    failures.append('the annotations of a 3D view no longer read the gantry tilt of the slices of the window\'s '
                     'controller as this test expects; it needs a new look')
 if register is None:
     failures.append('no register of the 3D windows that keep a viewer unretained')
@@ -323,6 +333,15 @@ with tempfile.TemporaryDirectory() as tmp:
         storage = [declaration(text, field) for field in ('filesListStorage', 'pixListStorage', '_originalPix', 'volumeDataStorage')]
         pattern = r'^(?:private[ \t]+)?struct Unretained<T: AnyObject> \{[^}]*\}'
         unretained = re.search(pattern, text, re.M) or re.search(pattern, shared, re.M)
+        slots = ''
+        options = ()
+        if name == 'CPRController':
+            slot_body = body(shared, r'(?m)^extension IsiXViewerPixListStorage\b')
+            if slot_body is None or 'IsiXViewerPixListStorage' not in (storage[1] or ''):
+                failures.append('CPRController no longer has its inline SDK image lists')
+                continue
+            slots = '\n\nextension IsiXViewerPixListStorage {' + slot_body + '}'
+            options = INLINE_SLOTS
         extension = body(shared, rf'(?m)^extension {name}\b') or ''
         stores = lines(text, r'pixListStorage\[0\]\.object = pix', r'filesListStorage\[0\]\.object = files',
                        r'volumeDataStorage\[0\]\.object = volume', r'_originalPix = pix\?\.lastObject as\? DCMPix',
@@ -369,7 +388,7 @@ with tempfile.TemporaryDirectory() as tmp:
             'FIELDS': indent('\n'.join(line for line in fields + storage if line), 4),
             'NOTES': indent('\n'.join(notes + former)),
             'VIEWER': indent(answer),
-            'UNRETAINED': unretained.group(0).replace('private struct', 'struct'),
+            'UNRETAINED': unretained.group(0).replace('private struct', 'struct') + slots,
             'STORES': indent('\n'.join(stores)),
             'FORGET': '\n'.join(f'    func {method}() {{\n{indent(code)}\n    }}' for method, code in forgetting.items()),
             'PIXLIST': indent(answers_list),
@@ -378,51 +397,57 @@ with tempfile.TemporaryDirectory() as tmp:
         if register is None:
             actual['REGISTER'] = ('    static func note<Window: AnyObject>(_ window: Window, keeps viewer: ViewerController?,\n'
                                   '                                        forget: @escaping @MainActor (Window) -> Void) {}')
-        control = run_probe(f'control-{name}', probe_source(dict(actual, VIEWER_DEINIT='')), tmp)
+        control = run_probe(f'control-{name}', probe_source(dict(actual, VIEWER_DEINIT='')), tmp, options)
         if control is None:
             failures.append(f'{name}: the control probe does not compile')
         elif control[0] == 0 or 'released=2' not in control[1]:
             failures.append(f'{name}: the control, a viewer that tells nobody of its release, did not crash once the '
                             f'plane was drawn ({crash(control)}): the probe cannot tell')
         # The second control forgets the viewers and not their series: the fields that name a viewer are cleared, as
-        # the first check wants, and the series stays.
+        # the first check wants, and the series stays. Reading it crashes: in the plane's draw, which reads the
+        # mark of the images, or in the count of what the controller holds.
         keeping = dict(actual, NOTES=re.sub(r';[ \t]*\$0\.forget\w+\(\)', '; $0.blendingControllerOfOlderSDK = nil',
                                             actual['NOTES']))
-        kept = run_probe(f'control-series-{name}', probe_source(keeping), tmp)
+        kept = run_probe(f'control-series-{name}', probe_source(keeping), tmp, options)
         if kept is None:
             failures.append(f'{name}: the control that keeps the series does not compile')
-        elif kept[0] == 0 or 'late=1' not in kept[1] or 'kept=' in kept[1]:
+        elif kept[0] == 0 or 'released=2' not in kept[1] or 'named=0' not in kept[1] or 'kept=' in kept[1]:
             failures.append(f'{name}: the control that keeps the viewers\' series did not crash reading it once they '
                             f'were released ({crash(kept)}): the probe cannot tell')
-        result = run_probe(f'actual-{name}', probe_source(actual), tmp)
-        if result is None:
-            failures.append(f'{name}: the probe does not compile with the sources\' declarations and code')
-            continue
-        code, stdout, _ = result
-        values = {key: int(value) for key, value in re.findall(r'(\w+)=(-?\d+)', stdout)}
-        if values.get('open') != 1 or values.get('marks') != 1:
-            failures.append(f'{name}: the plane did not draw its frame and the mark while the viewers lived '
-                            f'({stdout.strip() or crash(result)}): the probe cannot tell')
-        elif values.get('released') != 2:
-            failures.append(f'{name}: the stand-ins of the viewers were not released: something keeps them')
-        elif 'late' not in values:
-            failures.append(f'{name}: a plane drawn after its viewer was released reached it ({crash(result)})')
-        elif values.get('held', 0) < 4:
-            failures.append(f'{name} held {values.get("held")} part(s) of the viewers\' series while they lived, where '
-                            'at least the images, the files, the volume and the first image are expected: the probe cannot tell')
-        elif code != 0 or 'kept' not in values:
-            failures.append(f'{name}: reading the series it keeps after its viewers were released reached freed '
-                            f'memory ({crash(result)})')
-        else:
-            if values.get('kept') != 0:
-                failures.append(f'{name} still holds {values.get("kept")} part(s) of its released viewers\' series')
-            if values.get('named') != 0:
-                failures.append(f'{name} still names {values.get("named")} released viewer(s)')
-            if name == 'MPRController' and values.get('sdk') != 0:
-                failures.append(f'{name} still names its released fused viewer in the field of the former interface')
-            if values.get('late') != 1 or values.get('lateMarks') != 0:
-                failures.append(f'{name}: after the release the plane drew {values.get("late")} frame(s) and '
-                                f'{values.get("lateMarks")} mark(s), where one frame without the mark is expected')
+        for mode in (('-Onone', '-O') if slots else ('-Onone',)):
+            build = f'{name} {mode}'
+            result = run_probe(f'actual-{build}', probe_source(actual), tmp, (*options, mode))
+            if result is None:
+                failures.append(f'{build}: the probe does not compile with the sources\' declarations and code')
+                continue
+            code, stdout, _ = result
+            values = {key: int(value) for key, value in re.findall(r'(\w+)=(-?\d+)', stdout)}
+            if values.get('open') != 1 or values.get('marks') != 1:
+                failures.append(f'{build}: the plane did not draw its frame and the mark while the viewers lived '
+                                f'({stdout.strip() or crash(result)}): the probe cannot tell')
+            elif options and values.get('slotBytes') != 500 * 8:
+                failures.append(f'{build}: the images take {values.get("slotBytes")} byte(s) of the instance, where a client '
+                                'indexes 500 pointers')
+            elif values.get('released') != 2:
+                failures.append(f'{build}: the stand-ins of the viewers were not released: something keeps them')
+            elif 'late' not in values:
+                failures.append(f'{build}: a plane drawn after its viewer was released reached it ({crash(result)})')
+            elif values.get('held', 0) < 4:
+                failures.append(f'{build} held {values.get("held")} part(s) of the viewers\' series while they lived, where '
+                                'at least the images, the files, the volume and the first image are expected: the probe cannot tell')
+            elif code != 0 or 'kept' not in values:
+                failures.append(f'{build}: reading the series it keeps after its viewers were released reached freed '
+                                f'memory ({crash(result)})')
+            else:
+                if values.get('kept') != 0:
+                    failures.append(f'{build} still holds {values.get("kept")} part(s) of its released viewers\' series')
+                if values.get('named') != 0:
+                    failures.append(f'{build} still names {values.get("named")} released viewer(s)')
+                if name == 'MPRController' and values.get('sdk') != 0:
+                    failures.append(f'{build} still names its released fused viewer in the field of the former interface')
+                if values.get('late') != 1 or values.get('lateMarks') != 0:
+                    failures.append(f'{build}: after the release the plane drew {values.get("late")} frame(s) and '
+                                    f'{values.get("lateMarks")} mark(s), where one frame without the mark is expected')
 
 if failures:
     print('\n'.join(sorted(set(failures), key=failures.index)), file=sys.stderr)

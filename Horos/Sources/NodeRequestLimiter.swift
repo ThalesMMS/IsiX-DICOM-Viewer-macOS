@@ -12,6 +12,16 @@
 
 import Foundation
 
+/// One who asks a node's limiter for a slot again and again, instead of holding
+/// its thread until there is one: its place among those who wait.
+final class NodeSlotWaiter: Sendable {
+    /// Called when the slot this one waits for may have come, on the thread
+    /// that gave it back and with the limiter locked: it only wakes who waits.
+    let wake: @Sendable () -> Void
+
+    init(wake: @escaping @Sendable () -> Void = {}) { self.wake = wake }
+}
+
 /// How many requests a node is sent at the same time, by every retrieve of
 /// this application together: two retrieves of one node share its limit
 /// instead of each having its own, and another node has a limit of its own.
@@ -21,13 +31,18 @@ import Foundation
 /// other. Each node's limit is its own setting, from 1 to 16
 /// (`NodeRequestLimiter.range`).
 ///
+/// The slots of a node are given in the order they were asked for: a retrieve
+/// that gives one back and asks for another waits behind those that were
+/// waiting. Otherwise it always came first, and a retrieve with requests that
+/// take long kept another of the same node from starting until it ended.
+///
 /// In the automatic mode a node's effective limit, its window, moves between
 /// 1 and the node's limit with what its answers show (`AdaptiveWindow`); in the
 /// fixed mode it is the limit. Either way one window per node, shared by its
 /// retrieves.
 ///
-/// @unchecked Sendable: `active`, `peaks` and `windows` are read and written
-/// only while `condition` is locked.
+/// @unchecked Sendable: `active`, `peaks`, `windows` and `waiting` are read and
+/// written only while `condition` is locked.
 @objc(HorosNodeRequestLimiter)
 public final class NodeRequestLimiter: NSObject, @unchecked Sendable {
     @objc public static let shared = NodeRequestLimiter()
@@ -47,6 +62,8 @@ public final class NodeRequestLimiter: NSObject, @unchecked Sendable {
     private var active: [String: Int] = [:]
     private var peaks: [String: Int] = [:]
     private var windows: [String: AdaptiveWindow] = [:]
+    /// Those who wait for a slot of each node, the first to have asked first.
+    private var waiting: [String: [NodeSlotWaiter]] = [:]
     /// The clock: replaced by tests.
     var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
@@ -90,17 +107,20 @@ public final class NodeRequestLimiter: NSObject, @unchecked Sendable {
     /// not while the node has asked to wait (Retry-After or backoff).
     @objc(acquireNode:limit:adaptive:cancelled:)
     public func acquire(node: String, limit: Int, adaptive: Bool, cancelled: () -> Bool) -> Bool {
+        let waiter = NodeSlotWaiter()
         condition.lock(); defer { condition.unlock() }
-        while !free(node, limit: limit, adaptive: adaptive) {
-            if cancelled() { return false }
+        while !isTurn(of: waiter, node: node, limit: limit, adaptive: adaptive) {
+            if cancelled() { forget(waiter, of: node); return false }
             _ = condition.wait(until: Date().addingTimeInterval(0.05))
         }
-        if cancelled() { return false }
-        take(node)
+        let given = !cancelled()
+        if given { take(node) }
+        forget(waiter, of: node)
+        guard given else { return false }
         return true
     }
 
-    /// Takes a slot if one of `limit` is free, without waiting.
+    /// Takes a slot if one of `limit` is free and nobody waits for it, without waiting.
     @objc(tryAcquireNode:limit:)
     public func tryAcquire(node: String, limit: Int) -> Bool {
         tryAcquire(node: node, limit: limit, adaptive: false)
@@ -108,10 +128,48 @@ public final class NodeRequestLimiter: NSObject, @unchecked Sendable {
 
     @objc(tryAcquireNode:limit:adaptive:)
     public func tryAcquire(node: String, limit: Int, adaptive: Bool) -> Bool {
+        tryAcquire(node: node, limit: limit, adaptive: adaptive, waiter: nil)
+    }
+
+    /// The same for one who asks until it has the slot: when it is not given
+    /// one, `waiter` keeps its place, woken when its turn may have come, until
+    /// it takes a slot or `leave`s.
+    func tryAcquire(node: String, limit: Int, adaptive: Bool, waiter: NodeSlotWaiter?) -> Bool {
         condition.lock(); defer { condition.unlock() }
-        guard free(node, limit: limit, adaptive: adaptive) else { return false }
+        guard isTurn(of: waiter, node: node, limit: limit, adaptive: adaptive) else { return false }
         take(node)
+        if let waiter { forget(waiter, of: node) }
         return true
+    }
+
+    /// `waiter` wants no slot of `node` any more: the ones behind it move up.
+    func leave(node: String, waiter: NodeSlotWaiter) {
+        condition.lock(); defer { condition.unlock() }
+        forget(waiter, of: node)
+    }
+
+    // Called with the condition locked: whether a slot is free and it is the
+    // turn of `waiter`, who otherwise waits behind those already waiting.
+    private func isTurn(of waiter: NodeSlotWaiter?, node: String, limit: Int, adaptive: Bool) -> Bool {
+        let line = waiting[node] ?? []
+        if free(node, limit: limit, adaptive: adaptive), line.first == nil || line.first === waiter { return true }
+        if let waiter, !line.contains(where: { $0 === waiter }) { waiting[node] = line + [waiter] }
+        return false
+    }
+
+    // Called with the condition locked.
+    private func forget(_ waiter: NodeSlotWaiter, of node: String) {
+        guard var line = waiting[node], let place = line.firstIndex(where: { $0 === waiter }) else { return }
+        line.remove(at: place)
+        waiting[node] = line.isEmpty ? nil : line
+        // More than one slot may be free.
+        wakeNext(node)
+    }
+
+    // Called with the condition locked: the first in line looks again.
+    private func wakeNext(_ node: String) {
+        condition.broadcast()
+        waiting[node]?.first?.wake()
     }
 
     // Called with the condition locked: whether a request may start now.
@@ -129,12 +187,13 @@ public final class NodeRequestLimiter: NSObject, @unchecked Sendable {
     }
 
     /// What one request of a node in the automatic mode showed; a node in
-    /// the fixed mode ignores it. `retryAfter` is the answer's Retry-After
-    /// header, if any. Returns the node's window after it.
+    /// the fixed mode ignores it. `latency` is the time to the first byte of
+    /// an answer, 0 when it is not known; `retryAfter` is the answer's
+    /// Retry-After header, if any. Returns the node's window after it.
     @objc(reportNode:outcome:latency:retryAfter:)
     @discardableResult
     public func report(node: String, outcome: RequestOutcome, latency: TimeInterval, retryAfter: String?) -> Int {
-        condition.lock(); defer { condition.broadcast(); condition.unlock() }
+        condition.lock(); defer { wakeNext(node); condition.unlock() }
         guard var window = windows[node] else { return 0 }
         let before = window.size
         window.record(outcome, latency: latency, retryAfter: retryAfter, at: now())
@@ -184,7 +243,7 @@ public final class NodeRequestLimiter: NSObject, @unchecked Sendable {
         condition.lock()
         active[node] = max(0, active[node, default: 0] - 1)
         if active[node] == 0 { active[node] = nil }
-        condition.broadcast()
+        wakeNext(node)
         condition.unlock()
     }
 
@@ -203,7 +262,7 @@ public final class NodeRequestLimiter: NSObject, @unchecked Sendable {
 /// What a request's answer says to the automatic mode.
 @objc(HorosRequestOutcome)
 public enum RequestOutcome: Int {
-    /// Answered: its latency counts.
+    /// Answered: the time it took to begin counts.
     case success
     /// The node said it is busy: HTTP 429 or 503.
     case throttled
@@ -237,10 +296,14 @@ public enum RequestOutcome: Int {
 ///   node wait: a valid Retry-After (seconds or an HTTP date, at most
 ///   `maximumPause`), otherwise 1, 2, 4... seconds with each answer in a row,
 ///   at most `maximumBackoff`;
-/// - a latency of more than `slowFactor` times the best seen takes one off,
-///   at most once per `cooldown`;
-/// - `window` answers in a row, none busy or slow for `cooldown`, add one, up
-///   to the limit: it grows back gradually;
+/// - an answer is slow when its first byte took more than `slowFactor` times
+///   the median of the last `latenciesKept` answers. `slowRun` of them in a
+///   row take one off, at most once per `cooldown`; one by itself changes
+///   nothing. The median follows the node and the network, up and down, where
+///   the best ever seen, once a small object had set it, called every other
+///   answer slow;
+/// - `window` answers, no slow run or busy one among them, add one `cooldown`
+///   after the last decrease, up to the limit: it grows back gradually;
 /// - neutral answers change nothing;
 /// - after `expiry` without a request it starts over.
 struct AdaptiveWindow {
@@ -248,15 +311,19 @@ struct AdaptiveWindow {
     static let maximumPause: TimeInterval = 60
     static let maximumBackoff: TimeInterval = 30
     static let slowFactor = 4.0
+    static let slowRun = 4
+    static let latenciesKept = 32
     static let expiry: TimeInterval = 300
 
     private(set) var ceiling: Int
     private(set) var size: Int
     private(set) var pausedUntil: TimeInterval?
     private var answeredInRow = 0
+    private var slowInRow = 0
     private var busyInRow = 0
     private var lastDecrease: TimeInterval?
-    private var bestLatency: TimeInterval?
+    /// The time to the first byte of the last answers, the latest at the end.
+    private var latencies: [TimeInterval] = []
     private var lastActivity: TimeInterval
 
     init(ceiling: Int, at time: TimeInterval) {
@@ -281,6 +348,7 @@ struct AdaptiveWindow {
             return
         case .throttled, .transient:
             answeredInRow = 0
+            slowInRow = 0
             busyInRow += 1
             if pastCooldown(at: time) { size = max(1, size / 2); lastDecrease = time }
             let wait = Self.retryAfter(retryAfter, at: Date()) ?? min(pow(2, Double(busyInRow - 1)), Self.maximumBackoff)
@@ -288,12 +356,15 @@ struct AdaptiveWindow {
         case .success:
             busyInRow = 0
             if latency > 0 {
-                if let best = bestLatency, latency > best * Self.slowFactor {
+                let slow = !latencies.isEmpty && latency > latencies.sorted()[latencies.count / 2] * Self.slowFactor
+                latencies.append(latency)
+                if latencies.count > Self.latenciesKept { latencies.removeFirst() }
+                slowInRow = slow ? slowInRow + 1 : 0
+                if slowInRow >= Self.slowRun {
                     answeredInRow = 0
                     if pastCooldown(at: time), size > 1 { size -= 1; lastDecrease = time }
-                    return
                 }
-                bestLatency = min(bestLatency ?? latency, latency)
+                if slow { return }
             }
             answeredInRow += 1
             if answeredInRow >= size, size < ceiling, pastCooldown(at: time) {

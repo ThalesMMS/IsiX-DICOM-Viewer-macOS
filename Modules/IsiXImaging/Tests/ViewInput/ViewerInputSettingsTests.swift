@@ -103,11 +103,37 @@ import IsiXPreferences
         #expect(map.command(forTyped: "unknown key") == nil)
     }
 
+    @Test func aKeyPressIsLookedUpAsTypedThenByItsKey() {
+        var stored = storedFactoryHotKeys() ?? [:]
+        let map = HotKeyMap(stored: stored)
+        // As typed: the layouts are not asked.
+        func unasked() -> String? { Issue.record("a layout was asked for a key that was found"); return nil }
+        #expect(map.key(typed: "W", withoutDeadKeys: unasked(), latin: unasked()) == "W")
+        // Russian, Arabic, Korean and Hindi, whose W, Z, M and L are other letters, and the Arabic digits.
+        for (typed, latin) in [("ц", "w"), ("я", "z"), ("ь", "m"), ("д", "l"), ("ص", "w"), ("ئ", "z"), ("ة", "m"), ("م", "l"),
+                               ("ㅈ", "w"), ("ㅋ", "z"), ("ㅡ", "m"), ("ㅣ", "l"), ("ै", "w"), ("१", "1"), ("١", "1")] {
+            #expect(map.key(typed: typed, withoutDeadKeys: typed, latin: latin) == latin)
+        }
+        // A key of the user's own script wins over its place on a Latin keyboard.
+        stored["ц"] = NSNumber(value: 18)
+        let own = HotKeyMap(stored: stored)
+        #expect(own.key(typed: "ц", withoutDeadKeys: "ц", latin: "w").flatMap(own.action(forTyped:)) == 18)
+        // The tilde as a dead key: a spacing or a combining accent, or the plain one.
+        for tilde in ["\u{02DC}", "\u{0303}", "~"] {
+            #expect(map.key(typed: "", withoutDeadKeys: tilde, latin: unasked()).flatMap(map.command(forTyped:)) == .defaultWindowLevel)
+        }
+        // The active layout before the Latin one, and nothing for a key that is none.
+        #expect(map.key(typed: nil, withoutDeadKeys: "z", latin: unasked()) == "z")
+        #expect(map.key(typed: "", withoutDeadKeys: "\u{00B4}", latin: "\u{00B4}") == nil)
+        // A preference may keep an empty key, which no key press is.
+        #expect(HotKeyMap(actions: ["": 13]).key(typed: "", withoutDeadKeys: nil, latin: "") == nil)
+    }
+
     @Test func eachActionOfTheHeader() {
         #expect(ViewerKeyCommand.HotKey(action: 0) == .defaultWindowLevel)
         #expect(ViewerKeyCommand.HotKey(action: 11) == .flipVertical)
         #expect(ViewerKeyCommand.HotKey(action: 12) == .flipHorizontal)
-        for action: Int32 in Array(13...29) + [33, 34, 40] {
+        for action: Int32 in Array(13...29) + [33, 34, 40, 56] {
             #expect(ViewerKeyCommand.HotKey(action: action) == .tool(action: action))
         }
         for action: Int32 in 30...32 { #expect(ViewerKeyCommand.HotKey(action: action) == nil) }
@@ -117,7 +143,7 @@ import IsiXPreferences
         #expect(ViewerKeyCommand.HotKey(action: 49) == .opacityPreset(9))
         #expect(ViewerKeyCommand.HotKey(action: 53) == .reslice(0))
         #expect(ViewerKeyCommand.HotKey(action: 55) == .reslice(2))
-        #expect(ViewerKeyCommand.HotKey(action: 56) == nil)
+        #expect(ViewerKeyCommand.HotKey(action: 57) == nil)
         #expect(ViewerKeyCommand.HotKey(action: -1) == nil)
     }
 

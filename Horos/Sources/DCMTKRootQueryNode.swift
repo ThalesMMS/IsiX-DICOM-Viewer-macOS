@@ -59,6 +59,19 @@ final class DCMTKRootQueryNode: DCMTKQueryNode, @unchecked Sendable {
         return identifier
     }
 
+    /// Under childrenLock, as the children it is said of.
+    private var cutAtLimit: Int?
+    override var cutAt: Int? {
+        childrenLock.lock(); defer { childrenLock.unlock() }
+        return cutAtLimit
+    }
+
+    override func purgeChildren() {
+        childrenLock.lock(); defer { childrenLock.unlock() }
+        cutAtLimit = nil
+        super.purgeChildren()
+    }
+
     override func addChild(_ response: IsiXDCMTKDataset?) {
         childrenLock.lock(); defer { childrenLock.unlock() }
         if childrenStorage == nil { childrenStorage = NSMutableArray() }
@@ -66,36 +79,13 @@ final class DCMTKRootQueryNode: DCMTKQueryNode, @unchecked Sendable {
         let limit = PreferencesSource.process.preferences[NetworkPreferences.maximumNumberOfCFindObjects]
         // At the limit, not past it: the comparison after the fact kept one more.
         if limit > 0 && children.count >= limit {
+            guard cutAtLimit == nil else { return }
+            cutAtLimit = limit
             NSLog("----- C-Find maximumNumberOfCFindObjects reached: %d, %d", Int32(truncatingIfNeeded: children.count),
                   Int32(truncatingIfNeeded: limit))
             return
         }
-        let study = child(DCMTKStudyQueryNode.self, from: response)
-        var alreadyHere = false
-        if PreferencesSource.process.preferences[NetworkPreferences.qrRemoveDuplicateEntries] {
-            for case let existing as DCMTKStudyQueryNode in children
-            where Self.same(existing.studyInstanceUID(), study.studyInstanceUID()) && Self.same(existing.name(), study.name())
-                && Self.same(existing.accessionNumber(), study.accessionNumber())
-                && (existing.numberImages()?.int32Value ?? 0) == (study.numberImages()?.int32Value ?? 0)
-                && Self.same(existing.date(), study.date()) {
-                alreadyHere = true
-            }
-        }
-        if !alreadyHere { children.add(study) }
+        insert(child(DCMTKStudyQueryNode.self, from: response))
         NotificationCenter.default.post(name: NSNotification.Name("realtimeCFindResults"), object: self)
-    }
-}
-
-extension DCMTKQueryNode {
-    /// -isEqualToString: sent to a value that may be nil: false then.
-    static func same(_ first: String?, _ second: String?) -> Bool {
-        guard let first, let second else { return false }
-        return (first as NSString).isEqual(to: second)
-    }
-
-    /// -isEqualToDate: sent to a date that may be nil: false then.
-    static func same(_ first: NSDate?, _ second: NSDate?) -> Bool {
-        guard let first, let second else { return false }
-        return first.isEqual(to: second as Date)
     }
 }

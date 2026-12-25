@@ -62,8 +62,14 @@ public final class StudyNote: NSObject {
 @objc(HorosStudyNoteEditor)
 public final class StudyNoteEditor: NSWindowController, NSWindowDelegate {
 
-    /// The open editors, by the object identifier of their study.
-    private static var editors: [NSManagedObjectID: StudyNoteEditor] = [:]
+    /// Tells the editors apart: a study, in the database it is of.
+    private struct Key: Hashable {
+        let database: ObjectIdentifier?
+        let study: [String]
+    }
+
+    /// The open editors.
+    private static var editors: [Key: StudyNoteEditor] = [:]
 
     /// Quitting from the application menu closes every window, which saves the
     /// notes; a quit that does not (from the Dock, at log out) saves them here.
@@ -71,16 +77,28 @@ public final class StudyNoteEditor: NSWindowController, NSWindowDelegate {
         forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
             // NSApplication posts it on the main thread.
             MainActor.assumeIsolated {
+                quits = true
                 for editor in Array(editors.values) { editor.window?.close() }
             }
         }
 
+    /// Whether the application quits: no window can be opened again.
+    private static var quits = false
+
     private let processGraph: ProcessGraph
-    private let study: DicomStudy
-    private let studyID: NSManagedObjectID
+    private let key: Key
+    private let noted: NotedStudy
+    /// The database of the study, which the editor keeps open to save into;
+    /// nil when it takes no note.
+    private let database: DicomDatabase?
     private let readOnly: Bool
     private let textView: NSTextView
-    private var discard = false
+    /// The note the editor opened with: one left as it was is not written, so
+    /// that it does not undo what was written elsewhere meanwhile.
+    private var openedText: String
+    /// Whether nothing is left to save as the window closes: the note was
+    /// saved, or cancelled.
+    private var settled = false
 
     /// Opens the editor of `study`, or brings forward the one already open.
     @objc(showEditorForStudy:)
@@ -93,23 +111,29 @@ public final class StudyNoteEditor: NSWindowController, NSWindowDelegate {
     /// forward the one already open.
     @discardableResult
     class func showEditor(for study: DicomStudy, processGraph: ProcessGraph) -> StudyNoteEditor {
-        if let open = editors[study.objectID] {
+        if let open = editors[key(of: study)] {
             open.showWindow(nil)
             return open
         }
         _ = terminationObserver
         let editor = StudyNoteEditor(study: study, processGraph: processGraph)
-        editors[editor.studyID] = editor
+        editors[editor.key] = editor
         editor.showWindow(nil)
         return editor
     }
 
+    private static func key(of study: DicomStudy) -> Key {
+        Key(database: study.managedObjectContext.flatMap { DicomDatabase(for: $0) }.map(ObjectIdentifier.init), study: NotedStudy(study).identity)
+    }
+
     private init(study: DicomStudy, processGraph: ProcessGraph) {
         self.processGraph = processGraph
-        self.study = study
-        self.studyID = study.objectID
+        self.key = StudyNoteEditor.key(of: study)
+        self.noted = NotedStudy(study)
+        self.openedText = StudyNote.text(of: study)
         let database = study.managedObjectContext.flatMap { DicomDatabase(for: $0) }
         self.readOnly = database?.isReadOnly ?? true
+        self.database = readOnly ? nil : database
 
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 340),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],
@@ -132,7 +156,7 @@ public final class StudyNoteEditor: NSWindowController, NSWindowDelegate {
         textView.autoresizingMask = [.width]
         textView.isVerticallyResizable = true
         textView.textContainer?.widthTracksTextView = true
-        textView.string = StudyNote.text(of: study)
+        textView.string = openedText
         textView.isEditable = !readOnly
         textView.setAccessibilityLabel(NSLocalizedString("Study note", comment: "the text of the note editor of a study"))
         scrollView.documentView = textView
@@ -190,51 +214,99 @@ public final class StudyNoteEditor: NSWindowController, NSWindowDelegate {
 
     @objc(saveNote:)
     func saveNote(_ sender: Any?) {
-        window?.close() // the note is saved as the window closes
+        guard commit() else { return }
+        settled = true
+        window?.close()
     }
 
     @objc(cancelNote:)
     func cancelNote(_ sender: Any?) {
-        discard = true
+        settled = true
         window?.close()
     }
 
+    /// The window closes once the note is saved; one that could not be keeps
+    /// it open, with the text in it.
+    public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        settled = commit()
+        return settled
+    }
+
     public func windowWillClose(_ notification: Notification) {
-        if !discard { commit() }
-        StudyNoteEditor.editors[studyID] = nil
+        // Closed without being asked, as when the application quits.
+        if !settled { commit() }
+        StudyNoteEditor.editors[key] = nil
     }
 
     /// Stores the text in the study and saves its database, on the main thread,
-    /// in the study's own context. When that fails the text is logged and the
-    /// user is told, rather than the note being lost without a word.
-    private func commit() {
-        guard !readOnly else { return }
+    /// in the context the database has now; answers whether that is done. When
+    /// it fails the text is logged and the user is told, rather than the note
+    /// being lost without a word.
+    @discardableResult
+    private func commit() -> Bool {
+        guard !readOnly else { return true }
         textView.window?.makeFirstResponder(nil) // ends an input still being composed
         let text = textView.string
-        guard let context = study.managedObjectContext, !study.isDeleted else {
-            failed(NSLocalizedString("The study is no longer in the database.", comment: ""), text)
-            return
-        }
-        let database = DicomDatabase(for: context)
-        var saveError: NSError? = nil
-        var saved = true
+        guard StudyNote.storedValue(for: text) != StudyNote.storedValue(for: openedText) else { return true }
+        guard let reason = write(text) else { return true }
+        failed(reason, text)
+        textView.window?.makeFirstResponder(textView)
+        return false
+    }
+
+    /// Writes `text` in the database; answers why it could not.
+    private func write(_ text: String) -> String? {
+        let unknown = NSLocalizedString("unknown error", comment: "")
+        guard let database, let context = database.managedObjectContext else { return unknown }
+        var target: DicomStudy?, former = "", reason: String?
         do {
             try HorosObjCException.perform {
-                guard StudyNote.setText(text, of: self.study) else { return }
-                if let remote = database as? RemoteDicomDatabase {
-                    remote.object(self.study, setValue: StudyNote.storedValue(for: text), forKey: StudyNote.key)
-                } else if let database {
-                    saved = database.save(&saveError) && saveError == nil
+                do { target = try self.noted.study(in: context) } catch {
+                    reason = error.localizedDescription
+                    return
                 }
-                BrowserStudyAnnotations(processGraph: self.processGraph).reloadStudies()
+                guard let study = target else {
+                    reason = NSLocalizedString("The study is no longer in the database.", comment: "")
+                    return
+                }
+                former = StudyNote.text(of: study)
+                guard StudyNote.setText(text, of: study) else { return }
+                if let remote = database as? RemoteDicomDatabase {
+                    let value = StudyNote.storedValue(for: text)
+                    if Self.quits {
+                        remote.object(study, setValue: value, forKey: StudyNote.key)
+                    } else {
+                        // The window closes before the server answers.
+                        remote.object(study, setValue: value, forKey: StudyNote.key) { self.reopen(text, reason: $0) }
+                    }
+                } else {
+                    var saveError: NSError?
+                    if !database.save(&saveError) || saveError != nil { reason = saveError?.localizedDescription ?? unknown }
+                }
             }
         } catch {
-            failed((error as NSError).localizedDescription, text)
-            return
+            reason = error.localizedDescription
         }
-        if !saved {
-            failed(saveError?.localizedDescription ?? NSLocalizedString("unknown error", comment: ""), text)
-        }
+        // A note that was not saved does not stay in the study as if it were:
+        // the next Save would find nothing to write.
+        if reason != nil, let target { StudyNote.setText(former, of: target) }
+        BrowserStudyAnnotations(processGraph: processGraph).reloadStudies()
+        return reason
+    }
+
+    /// The server did not take `text`, after the window closed: the window opens
+    /// again with it, and the reason. One opened for the study meanwhile is the
+    /// one shown, with what was typed in it since.
+    private func reopen(_ text: String, reason: String) {
+        let editor = StudyNoteEditor.editors[key] ?? self
+        if editor.textView.string == editor.openedText { editor.textView.string = text }
+        // The note is again what it was: the next Save has the text to write.
+        if let context = database?.managedObjectContext, let study = try? noted.study(in: context) { editor.openedText = StudyNote.text(of: study) }
+        editor.settled = false
+        StudyNoteEditor.editors[key] = editor
+        editor.showWindow(nil)
+        editor.failed(reason, text)
+        editor.window?.makeFirstResponder(editor.textView)
     }
 
     private func failed(_ reason: String, _ text: String) {
@@ -242,6 +314,40 @@ public final class StudyNoteEditor: NSWindowController, NSWindowDelegate {
         HorosAlertPanel.run(title: NSLocalizedString("Note", comment: "the note of a study"),
                             message: String(format: NSLocalizedString("The note could not be saved: %@", comment: ""), reason),
                             defaultButton: nil, alternateButton: nil, otherButton: nil)
+    }
+}
+
+/// Which study a note is of. The object of the study does not outlive the
+/// context it came from, and a database changes contexts: when it is shown
+/// again, when its index is rebuilt and, a shared one, at each update, whose
+/// index is a new file where not even the object identifier is of use.
+@MainActor private struct NotedStudy {
+    private let studyInstanceUID: String?
+    private let patientUID: String?
+    private let row: NSManagedObjectID
+
+    init(_ study: DicomStudy) {
+        studyInstanceUID = study.studyInstanceUID
+        patientUID = study.patientUID
+        row = study.objectID
+    }
+
+    /// The same for the same study in every context of its database.
+    var identity: [String] {
+        guard let studyInstanceUID, !studyInstanceUID.isEmpty else { return [row.uriRepresentation().absoluteString] }
+        return [studyInstanceUID, patientUID ?? ""]
+    }
+
+    /// The study in `context`; nil when it is no longer there. A database can
+    /// keep two studies of one UID, of different patients, and the note goes
+    /// to no other patient.
+    func study(in context: NSManagedObjectContext) throws -> DicomStudy? {
+        let request = NSFetchRequest<DicomStudy>(entityName: "Study")
+        request.predicate = studyInstanceUID.map { NSPredicate(format: "studyInstanceUID == %@", $0) } ?? NSPredicate(format: "studyInstanceUID == nil")
+        let found = try context.fetch(request)
+        if let same = found.first(where: { $0.objectID == row }) { return same }
+        guard let studyInstanceUID, !studyInstanceUID.isEmpty else { return nil }
+        return found.first { $0.patientUID == patientUID }
     }
 }
 

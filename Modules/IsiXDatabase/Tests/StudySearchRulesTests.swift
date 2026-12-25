@@ -48,7 +48,10 @@ import Testing
         #expect(format(7, "Do") == "name LIKE \"Do\"")
         let all = NSPredicate(format: "(name CONTAINS[cd] %@) OR (patientID CONTAINS[cd] %@) OR (id CONTAINS[cd] %@) OR (comment CONTAINS[cd] %@) OR (comment2 CONTAINS[cd] %@) OR (comment3 CONTAINS[cd] %@) OR (comment4 CONTAINS[cd] %@) OR (studyName CONTAINS[cd] %@) OR (modality CONTAINS[cd] %@) OR (accessionNumber CONTAINS[cd] %@) OR (performingPhysician CONTAINS[cd] %@) OR (referringPhysician CONTAINS[cd] %@) OR (institutionName CONTAINS[cd] %@) OR (note CONTAINS[cd] %@)",
                               argumentArray: Array(repeating: "Doe" as NSString, count: 14))
-        #expect(format(7, "Doe") == all.predicateFormat)
+        #expect(format(7, "Doe") == NSCompoundPredicate(orPredicateWithSubpredicates: [all, name("Doe")!]).predicateFormat)
+        // A name search without conditions, which "***" is, adds no study.
+        let any = StudySearchRules.filterPredicate(searchString: "Doe", searchType: 7) { _ in NSCompoundPredicate(andPredicateWithSubpredicates: []) }
+        #expect(any?.predicateFormat == all.predicateFormat)
         #expect(format(100, "Doe") == nil)
         #expect(format(42, "Doe") == nil)
         #expect(format(1, "") == nil)
@@ -61,6 +64,23 @@ import Testing
         let predicate = StudySearchRules.filterPredicate(searchString: "localiz", searchType: 4, namePredicate: name)
         #expect(predicate?.evaluate(with: ["studyName": "LOCALÍZADOR"]) == true)
         #expect(predicate?.evaluate(with: ["studyName": "Axial"]) == false)
+    }
+
+    /// Typed with the space of a Japanese keyboard, a name no attribute holds
+    /// as typed is found as the name search finds it.
+    @Test func allFieldsFindTheNameAsTheNameSearchDoes() {
+        var record = Dictionary(uniqueKeysWithValues: StudySearchRules.allFieldsAttributes.map { ($0, "") })
+        record["name"] = "山田^太郎"
+        let predicate = StudySearchRules.filterPredicate(searchString: "山田\u{3000}太郎", searchType: 7) { typed in
+            NSCompoundPredicate(andPredicateWithSubpredicates: typed.split(separator: "\u{3000}").map {
+                NSPredicate(format: "name CONTAINS[cd] %@", String($0))
+            })
+        }
+        #expect(predicate?.evaluate(with: record) == true)
+        record["name"] = "山田^花子"
+        #expect(predicate?.evaluate(with: record) == false)
+        record["comment"] = "ref. 山田\u{3000}太郎"
+        #expect(predicate?.evaluate(with: record) == true)
     }
 
     @Test func hiddenSearchText() {

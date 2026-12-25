@@ -44,7 +44,7 @@
 #import "MPRHostMessages.h"
 #import "CPRMPRDCMView.h"
 
-// The state of the CPR views' zoom, which they read and write: C globals,
+// The zoom of the curved MPR window last changed, written for plugins: C globals,
 // because the Horos and OsiriX plugin SDK published them by these names.
 __attribute__((used)) BOOL frameZoomed = NO;
 __attribute__((used)) int splitPosition[3];
@@ -54,7 +54,8 @@ __attribute__((used)) int splitPosition[3];
           dest[1]=v1[2]*v2[0]-v1[0]*v2[2]; \
           dest[2]=v1[0]*v2[1]-v1[1]*v2[0];
 		  
-BOOL arePlanesParallel( float *Pn1, float *Pn2)
+// Nothing in the app calls the two functions; plugins look them up by name.
+__attribute__((used)) BOOL arePlanesParallel( float *Pn1, float *Pn2)
 {
 	float u[ 3];
 	
@@ -72,7 +73,7 @@ BOOL arePlanesParallel( float *Pn1, float *Pn2)
 
 unsigned int minimumStep;
 
-BOOL HorosMPRArePlanesParallel(float *Pn1, float *Pn2)
+__attribute__((used)) BOOL HorosMPRArePlanesParallel(float *Pn1, float *Pn2)
 {
     return arePlanesParallel(Pn1, Pn2);
 }

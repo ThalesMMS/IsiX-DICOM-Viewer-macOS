@@ -41,7 +41,7 @@ import AppKit
 
 // Deleting from the study list is StudyDeletionJob's. The browser keeps the
 // selectors of the former Objective-C methods, as the menus, the keyboard, the
-// toolbar, the scripts, the query window and the plugins send them.
+// toolbar, the scripts and the plugins send them.
 
 extension BrowserController {
 

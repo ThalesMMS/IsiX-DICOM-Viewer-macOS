@@ -9,8 +9,12 @@
 /* Janela. */
 "window.title" = "IsiX Backup";
 "window.destination" = "Destino:";
+"window.database" = "Banco de dados:";
+"window.noDatabase" = "Nenhum banco de dados local está aberto.";
 "window.destinationNote" = "Os destinos são os nós DICOM de Locais do IsiX com Enviar ativado. A verificação também precisa de Consulta/Recuperação.";
 "window.noDestinations" = "Nenhum nó DICOM com Enviar ativado em Locais do IsiX. Adicione um em Configurações › Locais e clique em Atualizar.";
+"window.destinationMissing" = "%@ — indisponível";
+"window.destinationMissingNote" = "O destino %@ não está mais em Locais do IsiX, ou está com Enviar desativado. Nenhum backup é feito até você escolher outro destino aqui, ou restaurar esse em Locais e clicar em Atualizar.";
 "window.refresh" = "Atualizar";
 "window.verification" = "Antes de enviar:";
 "window.verifyAfterSending" = "Conferir o destino depois de enviar cada estudo";
@@ -26,17 +30,19 @@
 "window.skipUnchanged" = "Pular estudos sem alteração desde o último backup aqui";
 "window.forgetHistory" = "Esquecer";
 "window.automatic" = "Automático:";
-"window.schedule" = "Fazer backup de todos os estudos todos os dias às";
+"window.schedule" = "Ativar";
 "window.lastRun" = "Último backup para este destino: %@ — %d enviados, %d pulados, %d com falha.";
+"window.lastRunDatabase" = "Foi do banco de dados “%@”.";
 "window.noLastRun" = "Nenhum backup para este destino ainda.";
 "window.nextRun" = "Próximo backup automático: %@.";
+"window.nextRunDatabase" = "Ele copia o banco de dados “%@”. Para trocar, selecione outro em Fontes, desative e ative de novo o backup automático.";
 "window.noFailures" = "Nenhum estudo com falha.";
 "window.failures" = "%d estudos não puderam ser copiados:";
 "window.column.study" = "Estudo";
 "window.column.attempts" = "Tentativas";
 "window.column.problem" = "Problema";
 
-"verification.studyLevel" = "Pular estudos que o destino já tem";
+"verification.studyLevel" = "Pular estudos de que o destino tem tantas ou mais imagens";
 "verification.seriesLevel" = "Comparar séries e enviar só o que falta";
 "verification.none" = "Enviar todos os estudos";
 
@@ -47,10 +53,12 @@
 "status.paused" = "Pausado. %@";
 "status.stopping" = "Parando depois dos estudos em andamento…";
 "status.historyForgotten" = "Histórico esquecido: o próximo backup para este destino verifica todos os estudos novamente.";
-"status.succeeded" = "Backup concluído: %d estudos enviados, %d pulados (já no destino ou sem alteração).";
+"status.succeeded" = "Backup concluído: %d estudos enviados, %d pulados (o destino tem tantas ou mais imagens, ou nada mudou).";
 "status.finishedWithFailures" = "Backup concluído com falhas: %d enviados, %d pulados, %d com falha.";
 "status.cancelled" = "Backup interrompido: %d de %d estudos processados.";
 "status.stoppedEarly" = "Backup interrompido: %@";
+"status.uncounted" = "O destino aceitou todos os arquivos de %d estudos, mas não informa quantas imagens tem, então a quantidade não foi conferida.";
+"status.leftOut" = "%d estudos ficaram de fora porque outro com os mesmos UIDs entrou no backup; o relatório diz quais.";
 
 /* Alertas. */
 "alert.cannotStart" = "O backup não pode começar";
@@ -63,6 +71,7 @@
 "notice.historyUnreadable" = "O histórico de backups não pôde ser lido e foi reiniciado: o próximo backup incremental confere todos os estudos. O arquivo ilegível foi mantido como %@.";
 "notice.historyNotSaved" = "O histórico de backups não pôde ser salvo: %@";
 "notice.scheduledNotStarted" = "O backup automático não pôde começar: %@";
+"notice.lateBackup" = "O backup automático de %@ não foi feito na hora, porque o IsiX estava fechado ou o Mac em repouso. Ele começou atrasado, em %@.";
 
 /* Armazenamento. */
 "storage.notAPrivateFolder" = "%@ não é uma pasta que o plug-in possa manter privada (é um link ou um arquivo).";
@@ -75,12 +84,15 @@
 
 /* O relatório que Copiar relatório coloca na área de transferência. */
 "report.heading" = "Relatório do IsiX Backup";
+"report.database" = "Banco de dados: %@";
 "report.destination" = "Destino: %@";
 "report.period" = "De %@ a %@ (%@)";
 "report.counts" = "Estudos: %d; enviados: %d; pulados: %d; com falha: %d; não processados: %d.";
 "report.failures" = "Estudos com falha:";
 "report.failureLine" = "- %@ [%@], %d tentativas: %@";
 "report.partialFiles" = "(%d de %d arquivos enviados)";
+"report.leftOut" = "Estudos que ficaram de fora:";
+"report.leftOutStudy" = "%@ [%@], adicionado ao banco em %@, %d imagens, ficou de fora: tem os mesmos UIDs do que foi adicionado em %@, que entrou neste backup, e o destino guarda um arquivo por SOP Instance UID.";
 
 /* Por que um backup não pode começar. */
 "setup.noDestination" = "Escolha um destino primeiro.";
@@ -89,6 +101,8 @@
 "setup.destinationCannotQuery" = "%@ não tem Consulta/Recuperação ativada em Locais do IsiX, e a verificação precisa dela. Ative-a, ou escolha “Enviar todos os estudos” e desmarque a conferência depois de enviar.";
 "setup.noStudies" = "Não há estudo para fazer backup.";
 "setup.alreadyRunning" = "Já há um backup em andamento.";
+"setup.scheduledForAnotherDatabase" = "O backup automático é do banco de dados “%@”, e “%@” é o selecionado em Fontes. Nada foi enviado. Selecione o primeiro para copiá-lo, ou desative e ative de novo o backup automático para copiar o segundo de agora em diante.";
+"setup.scheduleHasNoDatabase" = "O backup automático ainda não está ligado a um banco de dados, e “%@”, o selecionado em Fontes, não é o principal. Nada foi enviado. Desative e ative de novo o backup automático com o banco a copiar selecionado.";
 
 /* Por que um estudo falhou. */
 "failure.partialSend" = "O destino aceitou %d de %d arquivos.";
@@ -96,3 +110,37 @@
 "failure.verifyCount" = "Depois do envio, o destino tem %d das %d instâncias do estudo.";
 "failure.verifyAbsent" = "Depois do envio, o destino não lista o estudo.";
 "failure.studyNotInDatabase" = "O estudo %@ não está mais no banco de dados local.";
+"failure.destinationSilent" = "O destino não respondeu a %d estudos seguidos, e o backup parou. Os estudos que ele não tentou ficam para o próximo backup. A última falha: %@";
+"failure.databaseChanged" = "“%@” não é mais o banco de dados selecionado em Fontes. Selecione-o de novo e reinicie o backup para continuar.";
+"failure.invalidInstance" = "Uma instância está sem arquivo local acessível ou UID.";
+"failure.conflict" = "O mesmo SOP Instance UID identifica arquivos ou séries conflitantes.";
+"failure.emptyFile" = "Um arquivo de origem está vazio.";
+"failure.fileChanged" = "Os arquivos locais mudaram durante a transferência. Confira o estudo antes de tentar novamente.";
+"failure.archive" = "Não foi possível gravar ou verificar uma cópia local compactada.";
+"window.mode" = "Modo de backup";
+"mode.full" = "Completo";
+"mode.incremental" = "Incremental desde o último backup";
+"mode.differential" = "Diferencial desde o último backup completo";
+"window.compressed" = "Guardar cópias locais sem perdas (.dcm.gz)";
+"window.archiveTip" = "Contém dados de pacientes. Os arquivos ficam em IsiXBackup/Compressed até você removê-los.";
+"frequency.daily" = "Diário";
+"frequency.weekly" = "Semanal";
+"frequency.monthly" = "Mensal";
+"frequency.cron" = "Cron";
+"window.cronTip" = "Minuto, hora, dia, mês, dia da semana (0 ou 7 para domingo).";
+"window.invalidCron" = "Sem próxima execução válida. Verifique os cinco campos do cron.";
+"window.export" = "Exportar…";
+"status.rate" = "%d instâncias · %@ · %.2f MB/s · %@ decorridos";
+"export.warning" = "O relatório contém identificadores de estudos. Escolha um local privado.";
+"export.studyUID" = "UID do estudo";
+"export.outcome" = "Resultado";
+"export.attempts" = "Tentativas";
+"export.sentInstances" = "Instâncias enviadas";
+"export.sentBytes" = "Bytes de origem";
+"export.stage" = "Etapa";
+"export.problem" = "Problema";
+"export.finishedAt" = "Fim (UTC)";
+"window.confirmForget" = "Esquecer o histórico de backup deste destino?";
+"window.forgetDetail" = "As referências dos backups incremental e diferencial serão apagadas. As cópias locais compactadas serão mantidas.";
+"window.cancel" = "Cancelar";
+"status.slow" = "Nenhum estudo concluído em 2 min";

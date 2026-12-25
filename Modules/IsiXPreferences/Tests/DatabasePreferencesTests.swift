@@ -88,6 +88,19 @@ import Testing
         #expect(try PropertyListDecoder().decode(DatabaseLocationSetting.self, from: data) == location)
     }
 
+    @Test func anotherDefaultDatabaseIsOpenedByARestart() {
+        let store = MemoryPreferences()
+        #expect(DatabaseReopening(chosen: "/Users/me/Documents/IsiX Data", open: "/Users/me/Documents/IsiX Data", in: store) == nil)
+        #expect(DatabaseReopening(chosen: "/Users/me/Documents/IsiX Data/", open: "/Users/me/Documents/IsiX Data", in: store) == nil)
+        #expect(DatabaseReopening(chosen: nil, open: "/a", in: store) == nil && DatabaseReopening(chosen: "/a", open: nil, in: store) == nil)
+        let other = DatabaseReopening(chosen: "/Volumes/Data/IsiX Data", open: "/Users/me/Documents/IsiX Data", in: store)
+        #expect(other?.chosen == "/Volumes/Data/IsiX Data" && other?.open == "/Users/me/Documents/IsiX Data" && other?.staleArguments == [])
+        // Launched on a location of its own: opened again with it, the application would come back there.
+        let launched = MemoryPreferences(arguments: ["DEFAULT_DATABASELOCATION", "DEFAULT_DATABASELOCATIONURL", "httpWebServer"])
+        #expect(DatabaseReopening(chosen: "/a", open: "/b", in: launched)?.staleArguments == ["DEFAULT_DATABASELOCATION", "DEFAULT_DATABASELOCATIONURL"])
+        #expect(DatabaseReopening(chosen: "/b", open: "/b", in: launched) == nil)
+    }
+
     @Test func anonymizationFieldsKeepTheirForm() throws {
         let birth = Date(timeIntervalSinceReferenceDate: 0)
         let values: [String: Any] = ["PatientsName": "ANONYMOUS", "PatientsBirthDate": birth, "PatientsWeight": NSNumber(value: 70),

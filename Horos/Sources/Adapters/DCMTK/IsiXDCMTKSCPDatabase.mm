@@ -42,7 +42,7 @@ struct IsiXDCMTKSCPDatabaseHandle::State
     /// The move destination of the C-MOVE about to start.
     NSData *moveDestination = nil;
     /// The sub-operations of the current retrieve not yet asked for.
-    int remaining = 0;
+    NSInteger remaining = 0;
     OFFilenameCreator names;
 };
 
@@ -164,10 +164,8 @@ OFCondition IsiXDCMTKSCPDatabaseHandle::startMoveRequest(const char* sopClass, D
         IsiXDCMTKSCPRequestStart start = [state_->database startRetrieveWithSOPClass:IsiXDCMTKString(sopClass)
                                                                            identifier:identifier
                                                                       moveDestination:destination];
-        if (start == IsiXDCMTKSCPRequestStartMatches || start == IsiXDCMTKSCPRequestStartNoMatch ||
-            start == IsiXDCMTKSCPRequestStartFailed) {
-            // What could not be read is nothing to send.
-            state_->remaining = start == IsiXDCMTKSCPRequestStartMatches ? (int)[state_->database retrieveCount] : 0;
+        if (start == IsiXDCMTKSCPRequestStartMatches || start == IsiXDCMTKSCPRequestStartNoMatch) {
+            state_->remaining = start == IsiXDCMTKSCPRequestStartMatches ? [state_->database retrieveCount] : 0;
             return IsiXDCMTKSCPStart(state_->remaining > 0 ? IsiXDCMTKSCPRequestStartMatches : IsiXDCMTKSCPRequestStartNoMatch,
                                      false, status);
         }
@@ -179,37 +177,52 @@ OFCondition IsiXDCMTKSCPDatabaseHandle::nextMoveResponse(char* sopClass, size_t 
                                                          size_t instanceCapacity, char* path, size_t pathCapacity,
                                                          unsigned short* remaining, DcmQueryRetrieveDatabaseStatus* status)
 {
-    if (!sopClass || !sopInstance || !path || classCapacity < DICOM_UI_LENGTH + 1 ||
+    if (!remaining || !status || !sopClass || !sopInstance || !path || classCapacity < DICOM_UI_LENGTH + 1 ||
         instanceCapacity < DICOM_UI_LENGTH + 1 || pathCapacity < MAXPATHLEN + 1)
         return EC_IllegalParameter;
+    sopClass[0] = sopInstance[0] = path[0] = 0;
     if (state_->remaining <= 0) {
+        *remaining = 0;
         status->setStatus(STATUS_Success);
         return EC_Normal;
     }
-    *remaining = (unsigned short)--state_->remaining;
+    --state_->remaining;
+    *remaining = (unsigned short)MIN(state_->remaining, UINT16_MAX);
     status->setStatus(STATUS_Pending);
-    // A path the database cannot give is a sub-operation that fails, as one
-    // that does not load.
+    // A database error ends the request. A pending response with an empty
+    // path consumes one failed instance and leaves the next one available.
     NSString *file = nil;
     OFCondition asked = IsiXDCMTKSCPCall("next retrieve file", NULL, 0, [&]() -> OFCondition {
         file = [state_->database nextRetrievePath];
         return EC_Normal;
     });
-    if (asked.bad() || !file || ![file getFileSystemRepresentation:path maxLength:MAXPATHLEN + 1])
-        return EC_IllegalParameter;
+    if (asked.bad() || !file) {
+        if ([NSThread currentThread].isCancelled || HorosDICOMGlobalAbortRequested()) return cancelMoveRequest(status);
+        status->setStatus(STATUS_MOVE_Failed_UnableToProcess);
+        return IsiXDCMTKSCPDatabaseError;
+    }
     DcmFileFormat fileformat;
-    OFCondition condition = fileformat.loadFile(path);
-    if (condition.good() && !HorosFindSOPClassAndInstanceInDataSet(fileformat.getDataset(),
-            sopClass, DICOM_UI_LENGTH + 1, sopInstance, DICOM_UI_LENGTH + 1))
-        condition = EC_IllegalParameter;
-    return condition;
+    if ([file getFileSystemRepresentation:path maxLength:MAXPATHLEN + 1] &&
+        fileformat.loadFileUntilTag(path, EXS_Unknown, EGL_noChange, DCM_MaxReadLength,
+                                    ERM_autoDetect, DCM_PixelData).good() &&
+        HorosFindSOPClassAndInstanceInDataSet(fileformat.getDataset(), sopClass, classCapacity, sopInstance, instanceCapacity) &&
+        sopClass[0] && sopInstance[0]) return EC_Normal;
+    path[0] = 0;
+    IsiXDCMTKSCPCall("retrieve identity", NULL, 0, [&]() -> OFCondition {
+        NSString *uid = [state_->database respondsToSelector:@selector(retrieveUIDForPath:)]
+            ? [state_->database retrieveUIDForPath:file] : nil;
+        if (!uid.length || ![uid getCString:sopInstance maxLength:instanceCapacity encoding:NSASCIIStringEncoding])
+            HorosGetStringDOElement(fileformat.getDataset(), DCM_SOPInstanceUID, sopInstance, instanceCapacity);
+        return EC_Normal;
+    });
+    return EC_Normal;
 }
 
 OFCondition IsiXDCMTKSCPDatabaseHandle::cancelMoveRequest(DcmQueryRetrieveDatabaseStatus* status)
 {
     // The provider must see a terminal status before deciding whether to start
     // another C-STORE and whether to release its storage association.
-    NSLog(@"---- DICOM retrieve cancellation accepted: %d remaining", state_->remaining);
+    NSLog(@"---- DICOM retrieve cancellation accepted: %ld remaining", (long)state_->remaining);
     IsiXDCMTKSCPCall("retrieve cancellation", NULL, 0, [&]() -> OFCondition {
         [state_->database cancelRetrieve];
         return EC_Normal;
@@ -280,8 +293,11 @@ struct StoreCallbackContext
     DcmQueryRetrieveStoreContext* store;
     T_ASC_Association* association;
     IsiXDCMTKSCPDatabaseHandle* database;
+    DcmFileFormat* streamedFile = nullptr;
     bool aborted = false;
     bool preserveCompletedFile = false;
+    /// When the database is next told that the instance is still arriving.
+    NSTimeInterval nextProgress = NSProcessInfo.processInfo.systemUptime + 1;
 };
 
 NSString *StoreString(const OFString& value)
@@ -305,14 +321,37 @@ void storeCallback(void* data, T_DIMSE_StoreProgress* progress, T_DIMSE_C_StoreR
         }
         return;
     }
-    if (progress->state == DIMSE_StoreEnd && dataset && *dataset && context->getStatus() == STATUS_Success) {
+    // DCMTK calls once for each PDV; once a second is enough to say that a
+    // large instance is still arriving.
+    if (progress->state != DIMSE_StoreEnd && NSProcessInfo.processInfo.systemUptime >= info->nextProgress) {
+        info->nextProgress = NSProcessInfo.processInfo.systemUptime + 1;
+        IsiXDCMTKSCPCall("progress of a C-STORE", NULL, 0, [&]() -> OFCondition {
+            @autoreleasepool {
+                id<IsiXDCMTKSCPDatabase> application = info->database->database();
+                if ([application respondsToSelector:@selector(didReceivePartOfInstance:)])
+                    [application didReceivePartOfInstance:[NSString stringWithUTF8String:request->AffectedSOPInstanceUID] ?: @""];
+            }
+            return EC_Normal;
+        });
+    }
+    DcmDataset* received = dataset ? *dataset : nullptr;
+    if (progress->state == DIMSE_StoreEnd && info->streamedFile && context->getStatus() == STATUS_Success) {
+        // DCMTK closed the file before this callback. Its deferred element
+        // reads leave large pixels on disk while we check identity, content
+        // and the metadata needed by the log and retrieve inventory.
+        if (!path || info->streamedFile->loadFile(path).bad())
+            context->setStatus(STATUS_STORE_Error_CannotUnderstand);
+        else
+            received = info->streamedFile->getDataset();
+    }
+    if (progress->state == DIMSE_StoreEnd && received && context->getStatus() == STATUS_Success) {
         char sopClass[65] = {}, sopInstance[65] = {};
-        if (!HorosFindSOPClassAndInstanceInDataSet(*dataset, sopClass, sizeof(sopClass),
+        if (!HorosFindSOPClassAndInstanceInDataSet(received, sopClass, sizeof(sopClass),
                 sopInstance, sizeof(sopInstance)) || !sopClass[0] || !sopInstance[0])
             context->setStatus(STATUS_STORE_Error_CannotUnderstand);
         // Stored, it would be indexed and counted as received; refused, the
         // retrieve inventory records it and a later retrieve asks again.
-        else if (HorosDataSetLacksDeclaredPixels(*dataset)) {
+        else if (HorosDataSetLacksDeclaredPixels(received)) {
             context->setStatus(STATUS_STORE_Error_DataSetDoesNotMatchSOPClass);
             NSLog(@"Refused %s from %.16s: it declares an image but its Pixel Data is empty",
                   sopInstance, info->association->params->DULparams.callingAPTitle);
@@ -328,9 +367,9 @@ void storeCallback(void* data, T_DIMSE_StoreProgress* progress, T_DIMSE_C_StoreR
         info->preserveCompletedFile = true;
     if (progress->state == DIMSE_StoreEnd) {
         OFString study, series;
-        if (dataset && *dataset) {
-            (*dataset)->findAndGetOFString(DCM_StudyInstanceUID, study);
-            (*dataset)->findAndGetOFString(DCM_SeriesInstanceUID, series);
+        if (received) {
+            received->findAndGetOFString(DCM_StudyInstanceUID, study);
+            received->findAndGetOFString(DCM_SeriesInstanceUID, series);
         }
         IsiXDCMTKSCPCall("end of a C-STORE", NULL, 0, [&]() -> OFCondition {
             [info->database->database() didEndStoreOfInstance:[NSString stringWithUTF8String:request->AffectedSOPInstanceUID] ?: @""
@@ -396,11 +435,17 @@ OFCondition IsiXDCMTKStoreSCP(T_ASC_Association* association, T_DIMSE_C_StoreRQ&
     callback.store = &context;
     callback.association = association;
     callback.database = &database;
+    // The streaming provider writes the source AE title in its Part 10
+    // header. Keep the existing writer for custom headers and conversions.
+    const bool stream = options.bitPreserving_ || (namesSender && !namesCalledTitle && options.useMetaheader_ &&
+        options.writeTransferSyntax_ == EXS_Unknown && !options.ignoreStoreData_);
+    if (stream) callback.streamedFile = &file;
     // Even a refused store must consume the incoming dataset before replying.
     OFCondition result = DIMSE_storeProvider(association, presentationID, &request,
-        options.bitPreserving_ ? path : NULL, options.useMetaheader_,
-        options.bitPreserving_ ? NULL : &dataset, storeCallback, &callback,
+        stream ? path : NULL, options.useMetaheader_,
+        stream ? NULL : &dataset, storeCallback, &callback,
         options.blockMode_, options.dimse_timeout_);
+    if (stream) dataset = file.getDataset();
     if (!options.ignoreStoreData_ && (result.bad() || context.getStatus() != STATUS_Success)) {
         if (!callback.preserveCompletedFile && strcmp(path, NULL_DEVICE_NAME) != 0)
             OFStandard::deleteFile(path);

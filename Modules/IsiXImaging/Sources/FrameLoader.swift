@@ -47,6 +47,10 @@ public struct FrameLayout: Equatable, Sendable {
     /// PALETTE COLOR sets to 8.
     public var bitsAllocated: Int16
     public var bitsStored: Int16
+    /// The bit of the word each sample's most significant bit is stored in,
+    /// for frames that keep the words of the object; nil when it says nothing,
+    /// and for those a codec made, whose samples begin at bit 0.
+    public var highBit: Int16?
     public var isSigned: Bool
     public var slope: Float
     public var offset: Float
@@ -80,8 +84,8 @@ enum FrameLog {
 }
 
 /// Turns one decoded frame into the image's buffer: ARGB bytes for colour,
-/// floating-point values after the modality LUT for grey, with the overlays
-/// drawn in.
+/// floating-point values after the modality LUT for grey. DICOM overlays are
+/// not in it: they are laid over what is shown (`OverlayLayer`).
 ///
 /// The image's buffer is the series' volume when the image is part of one
 /// (`externalImage`), or one this allocates with `malloc` for the image to
@@ -90,11 +94,14 @@ public struct FrameLoader {
     public var layout: FrameLayout
     public var photometry: FramePhotometry
     public var externalImage: UnsafeMutablePointer<Float>?
-    /// Planes to draw into the pixels; empty when overlays are not shown.
-    public var overlays: [OverlayBitmap] = []
     /// The words of a 32-bit frame are integers: Pixel Representation is
     /// present, or the preference says they always are.
     public var thirtyTwoBitWordsAreIntegers = false
+    /// The step of a modality LUT that is a table (`ModalityLUT`), given the
+    /// 16-bit samples of a frame that carries all of them, before the VOI
+    /// LUT's: that one's input is this one's output. It answers whether it put
+    /// that output in their place, which has no rescale of its own.
+    public var modalityLUT: ((UnsafeMutablePointer<UInt16>) -> Bool)?
     /// The VOI LUT step, given the 16-bit samples of a frame that carries all
     /// of them, before the modality LUT. It answers whether it put the
     /// table's output in their place: unsigned values, which the modality LUT
@@ -149,7 +156,11 @@ public struct FrameLoader {
         // either a picture of noise or half a picture, and the length
         // settles it.
         if frame.count >= count &* 6 {
-            if count > 0 { FrameSamples.argb(fromRGB16: frame.base!, into: image, count: count) }
+            if count > 0 {
+                let stored = Int(layout.bitsStored)
+                FrameSamples.argb(fromRGB16: frame.base!, into: image, count: count, bitsStored: stored,
+                                  lowestBit: lowestBit(in: frame, count: count &* 3, bitsStored: stored, wordBits: 16))
+            }
         } else {
             if frame.count < count &* 3 {
                 NSLog("************* [pixData length] < height*width*3")
@@ -162,10 +173,6 @@ public struct FrameLoader {
         // whatever the memory held: that was drawn as a band of colour over
         // the sentence explaining that there is no frame.
         if pixels < count { memset(image + pixels &* 4, 0, (count &- pixels) &* 4) }
-
-        if !overlays.isEmpty {
-            OverlayBurnIn.burn(overlays, intoARGB: image, width: layout.width, height: layout.height)
-        }
         return image.assumingMemoryBound(to: Float.self)
     }
 
@@ -174,18 +181,21 @@ public struct FrameLoader {
     private mutating func loadGrey(_ frame: FrameBytes, scratch: FrameScratch) -> UnsafeMutablePointer<Float>? {
         let count = layout.pixelCount
         let bitsAllocated = photometry.bitsAllocated
+        // The bytes of a whole frame of up to 16 bits; those of one bit are packed eight to a byte.
+        let needed = bitsAllocated == 1 ? (count &+ 7) / 8 : bitsAllocated == 8 ? count : count &* 2
         // The 16-bit samples the conversion reads, when they are not the frame's own bytes.
         var samples: UnsafeMutableRawPointer?
 
-        if layout.isSigned && bitsAllocated != layout.bitsStored && bitsAllocated == 16
-            && layout.bitsStored > 0 && layout.bitsStored < bitsAllocated {
-            // A shift of 16 or more, or a negative one, is not a sign
-            // extension of anything; the attribute reading clamps Bits
-            // Stored so this cannot happen.
+        let stored = layout.bitsStored > 0 && layout.bitsStored <= bitsAllocated ? layout.bitsStored : bitsAllocated
+        if bitsAllocated == 16 && stored < 16 && (layout.isSigned || frame.count >= count &* 2) {
+            // An unsigned short frame can actually contain one byte per
+            // pixel. Keep those bytes intact for the fallback below.
             guard let source = frame.prefix(count &* 2, alignment: 1, scratch: scratch),
-                  let extended = scratch.uninitialized(count &* 2) else { return outOfMemory() }
-            FrameSamples.signExtend(source, into: extended, count: count, bitsStored: Int(layout.bitsStored))
-            samples = extended
+                  let unpacked = scratch.uninitialized(count &* 2) else { return outOfMemory() }
+            // A short frame, padded here, is not the words High Bit speaks of.
+            let lowest = frame.count >= count &* 2 ? lowestBit(in: frame, count: count, bitsStored: Int(stored)) : 0
+            FrameSamples.unpack(source, into: unpacked, count: count, bitsStored: Int(stored), lowestBit: lowest, signed: layout.isSigned)
+            samples = unpacked
         }
 
         if bitsAllocated == 8 {
@@ -197,19 +207,31 @@ public struct FrameLoader {
                 carried = frame.count
             }
             if carried > 0 { FrameSamples.widen(frame.base!, into: widened, count: carried) }
+            if stored < 8 || layout.isSigned {
+                FrameSamples.unpack(widened, into: widened, count: carried, bitsStored: Int(stored),
+                                    lowestBit: lowestBit(in: frame, count: carried, bitsStored: Int(stored)), signed: layout.isSigned)
+            }
             samples = widened
+        }
+
+        if bitsAllocated == 1 {
+            guard let unpacked = scratch.zeroed(count &* 2) else { return outOfMemory() }
+            if frame.count < needed { report(frame.count, of: needed) }
+            if frame.count > 0 { FrameSamples.unpackBits(frame.base!, into: unpacked, count: min(count, frame.count &* 8)) }
+            samples = unpacked
         }
 
         if bitsAllocated == 32 { return loadThirtyTwoBits(frame) }
 
         var holdsTableOutput = false
-        if let voiLUT, frame.count >= count &* 2 {
+        if modalityLUT != nil || voiLUT != nil, frame.count >= needed {
             if samples == nil {
                 guard let copy = scratch.uninitialized(count &* 2) else { return outOfMemory() }
                 frame.copy(count &* 2, into: copy)
                 samples = copy
             }
-            holdsTableOutput = voiLUT(samples!.assumingMemoryBound(to: UInt16.self))
+            let words = samples!.assumingMemoryBound(to: UInt16.self)
+            for step in [modalityLUT, voiLUT] where step?(words) == true { holdsTableOutput = true }
         }
 
         guard let image = allocateImage() else { return outOfMemory() }
@@ -235,8 +257,14 @@ public struct FrameLoader {
                                    slope: holdsTableOutput ? 1 : layout.slope, offset: holdsTableOutput ? 0 : layout.offset, into: image)
         }
 
-        burnGreyOverlays(into: image)
         return image
+    }
+
+    /// `wordBits` is the width of the frame's words where its length settled
+    /// it, and not the object's declaration.
+    private func lowestBit(in frame: FrameBytes, count: Int, bitsStored: Int, wordBits: Int? = nil) -> Int {
+        FrameSamples.lowestBit(of: frame.base, count: count, bitsAllocated: wordBits ?? Int(photometry.bitsAllocated), bitsStored: bitsStored,
+                               highBit: layout.highBit.map { Int($0) }, signed: layout.isSigned)
     }
 
     private mutating func loadThirtyTwoBits(_ frame: FrameBytes) -> UnsafeMutablePointer<Float>? {
@@ -244,17 +272,11 @@ public struct FrameLoader {
         guard let image = allocateImage() else { return outOfMemory() }
         frame.copy(count &* 4, into: image)
         if thirtyTwoBitWordsAreIntegers || layout.slope != 1 || layout.offset != 0 {
-            FrameConversion.integersToFloats(image, count: count, signed: layout.isSigned, slope: layout.slope, offset: layout.offset)
+            FrameConversion.integersToFloats(image, count: count, bitsStored: Int(layout.bitsStored),
+                                             lowestBit: lowestBit(in: frame, count: min(count, frame.count / 4), bitsStored: Int(layout.bitsStored)),
+                                             signed: layout.isSigned, slope: layout.slope, offset: layout.offset)
         }
-        burnGreyOverlays(into: image)
         return image
-    }
-
-    private func burnGreyOverlays(into image: UnsafeMutablePointer<Float>) {
-        guard !overlays.isEmpty else { return }
-        let value = OverlayBurnIn.greyValue(bitsStored: layout.bitsStored, slope: layout.slope, offset: layout.offset,
-                                            inverts: photometry.inverts)
-        OverlayBurnIn.burn(overlays, into: image, width: layout.width, height: layout.height, value: value)
     }
 
     private mutating func outOfMemory() -> UnsafeMutablePointer<Float>? {

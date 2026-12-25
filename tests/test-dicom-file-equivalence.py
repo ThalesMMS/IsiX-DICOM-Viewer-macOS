@@ -217,18 +217,18 @@ def tiff(pages, extra=(), name_digits=None):
     return bytes(data)
 
 
-def fluoview(dimensions, description):
+def fluoview(dimensions, description, pages):
     # The dimensions not listed are unnamed, of size 1: DicomFile.mm read a
     # size of 0 as no series at all, which the import now reads as one
     # position (tests/test-fluoview-unused-dimensions.py), so the two readings
-    # are compared where they agree.
-    header = bytearray(284 + 10 * 104 + 132)
+    # are compared where they agree, in a file with every page it declares.
+    header = bytearray(284 + 10 * 100 + 172)
     for index, (name, size) in enumerate(list(dimensions) + [('', 1)] * (10 - len(dimensions))):
-        at = 284 + 104 * index
+        at = 284 + 100 * index
         header[at:at + len(name)] = name.encode()
         struct.pack_into('<I', header, at + 16, size)
     text = description + b'\0'
-    return tiff([(6, 4)], [(270, 2, len(text), text), (34361, 1, len(header), bytes(header))])
+    return tiff([(6, 4)] * pages, [(270, 2, len(text), text), (34361, 1, len(header), bytes(header))])
 
 
 def biorad(width, height, frames, byte_format=1):
@@ -298,10 +298,10 @@ def generate(folder):
         'fluoview.tif': fluoview([('X', 6), ('Y', 4), ('Z', 3), ('Ch', 2), ('T', 3)],
                                  b'[Acquisition Parameters]\r\nDate=02/29/2024\r\nTime=12:34:56\r\n'
                                  b'[Acquisition Parameters End]\r\n[Description]\r\nA synthetic FluoView file\r\n'
-                                 b'[Description End]\r\n'),
+                                 b'[Description End]\r\n', pages=18),
         'fluoview-iso.tif': fluoview([('X', 6), ('Y', 4), ('Ch', 1)],
                                      b'[Acquisition Parameters]\r\nDate=2024-02-29\r\nTime=12:34:56\r\n'
-                                     b'[Acquisition Parameters End]\r\n'),
+                                     b'[Acquisition Parameters End]\r\n', pages=1),
         'cells21.pic': biorad(8, 6, 3),
         'stack.pic': biorad(4, 4, 2, byte_format=2),
         'empty.pic': biorad(4, 4, 0),
@@ -597,6 +597,15 @@ def compile_reference(work):
     # into the library with it.
     for path in (SOURCE, CATEGORY, DICTIONARY, FLUOVIEW, FLUOVIEW_HEADER, *REFERENCE_HEADERS):
         (sources / Path(path).name).write_bytes(history_reference.show(reference, path))
+    # It advanced from one dimension of the header to the next by their size in
+    # memory, 104 bytes on 64 bits, where the file has 100, and read one image
+    # of any stack: it is built advancing by 100. The counts are checked against
+    # those written too (FLUOVIEW_COUNTS).
+    text = (sources / Path(FLUOVIEW).name).read_bytes()
+    advance = b'data += sizeof(FV_MM_DIM_INFO);'
+    if text.count(advance) != 1:
+        raise SystemExit('FAIL: the reference does not advance from one FluoView dimension to the next as this test expects')
+    (sources / Path(FLUOVIEW).name).write_bytes(text.replace(advance, b'data += 100;'))
     # The calendar helpers the reference called on the Horos class
     # (+dateWithString:calendarFormat:, +:descriptionWithCalendarFormat:, and
     # HorosDateString behind them) left the application with the DCM
@@ -706,6 +715,87 @@ def compile_reference(work):
     return library
 
 
+# Width, height, frames and series written in each FluoView file.
+FLUOVIEW_COUNTS = {'fluoview.tif': [6, 4, 3, 6], 'fluoview-iso.tif': [6, 4, 1, 1]}
+
+
+# What the reader answers otherwise than DicomFile.mm on purpose. Each has to be
+# met, or its exception is taken out:
+# - the page of a PDF, of an encapsulated PDF or of a structured report is
+#   measured as the viewer draws it, at two pixels a point
+#   (tests/test-document-page-size.py), and not at one;
+# - a file with no Study Instance UID says that its study's identifier was made
+#   from the patient's name, so that a correction of the name can keep it;
+# - the comments and the Study ID are read in the character sets of the file
+#   (FreeTextDecodingTests), and not a character a byte;
+# - a NIfTI or Analyze file says where each of its frames lies, by which the 4D
+#   player tells the volumes of a file apart (VolumeFileFramesTests), and all
+#   the volumes are its frames;
+# - the study and the series of such a file have its name, as those of an image
+#   do, and so has the patient an Analyze header does not name
+#   (ImportFormatsTests); the identifiers are as they were.
+CHANGED = {'pages at two pixels a point': 0, 'study identifiers said to be derived': 0,
+           'comments and Study ID in the character set': 0, 'slice locations of NIfTI and Analyze files': 0,
+           'every volume of a NIfTI file': 0, 'the name of a NIfTI or Analyze file': 0}
+# The bytes of the files of generate-character-set-fixture.py. One of the four
+# declares no character set and is read as before.
+CHARACTER_SETS = {'iso-ir-144.dcm': 'iso-8859-5', 'utf-8.dcm': 'utf-8', 'cp1251-said.dcm': 'cp1251'}
+DERIVED_UID_ROOT = '1.2.276.0.7230010.3.1.2.'
+DOCUMENT_CLASSES = ('1.2.840.10008.5.1.4.1.1.104.1', '1.2.840.10008.5.1.4.1.1.88.')
+
+
+# The byte strings of text_cases() the reference left out for one byte that is
+# not in their character set: a kanji cut in two, and Latin-1 said to be UTF-8
+# (DICOMTextDecodingTests has the rule).
+DECODED_NOW = {b'J\x1b$(Dabc\x1b(Bd': 'J\u9067d', b'\xff\xfe\x80': '\xff\xfe\x80'}
+
+
+def expected_now(path, what, old, new):
+    """The reference's reading of `path`, with the changes above where they apply."""
+    if what not in ('init', 'dicomOnly') or not isinstance(old, dict) or not isinstance(new, dict):
+        return old
+    old = json.loads(json.dumps(old))
+    was, now = (old.get('elements', {}), new.get('elements', {})) if what == 'init' else (old, new)
+    if 'studyIDIsDerived' not in was and now.get('studyIDIsDerived', {}).get('n') == '1' and \
+            was.get('studyID', {}).get('s', '').startswith(DERIVED_UID_ROOT):
+        was['studyIDIsDerived'] = now['studyIDIsDerived']
+        CHANGED['study identifiers said to be derived'] += 1
+    if 'sliceLocationArray' not in was and 'sliceLocationArray' in now and was.get('fileType', {}).get('s') in ('NIfTI', 'ANALYZE'):
+        was['sliceLocationArray'] = now['sliceLocationArray']
+        CHANGED['slice locations of NIfTI and Analyze files'] += 1
+        if 'nii-4d' in path:  # three volumes, of which the first one was read
+            if int(now['numberOfFrames']['n']) == 3 * int(was['numberOfFrames']['n']):
+                was['numberOfFrames'] = now['numberOfFrames']
+                if what == 'init':
+                    old['size'][2] *= 3
+                CHANGED['every volume of a NIfTI file'] += 1
+    if was.get('fileType', {}).get('s') in ('NIfTI', 'ANALYZE'):
+        for key in ('studyDescription', 'seriesDescription', 'patientName'):
+            named = key == 'patientName' and was[key].get('s', '').strip()
+            if not named and was[key] != now[key] and now[key].get('s') == Path(path).name:
+                was[key] = now[key]
+                if key == 'patientName':
+                    was['patientUID'] = now['patientUID']
+                CHANGED['the name of a NIfTI or Analyze file'] += 1
+    for key in ('studyComments', 'seriesComments', 'studyNumber'):
+        text, encoding = was.get(key, {}).get('s'), CHARACTER_SETS.get(Path(path).name)
+        if text and encoding and not text.isascii() and text.encode('latin-1').decode(encoding) == now.get(key, {}).get('s'):
+            was[key] = now[key]
+            CHANGED['comments and Study ID in the character set'] += 1
+    if path.endswith('.pdf') or was.get('SOPClassUID', {}).get('s', '').startswith(DOCUMENT_CLASSES):
+        # A page of a fraction of a point was cut to whole ones, and is drawn whole.
+        def doubled(one, two):
+            return one > 1 and 2 * one <= two <= 2 * one + 2
+
+        sides = [(int(was[side]['n']), int(now[side]['n'])) for side in ('width', 'height') if side in was and side in now]
+        if len(sides) == 2 and all(doubled(*side) for side in sides):
+            was['width'], was['height'] = now['width'], now['height']
+            if what == 'init' and all(doubled(*side) for side in zip(old['size'][:2], new['size'][:2])):
+                old['size'][:2] = new['size'][:2]
+            CHANGED['pages at two pixels a point'] += 1
+    return old
+
+
 def describe_difference(path, what, legacy, current):
     return '%s %s:\n  reference %s\n  current   %s' % (path, what, json.dumps(legacy, ensure_ascii=False)[:1500],
                                                      json.dumps(current, ensure_ascii=False)[:1500])
@@ -754,8 +844,23 @@ def main():
                 old, new = legacy['files'][path][what], current['files'][path][what]
                 if what in read and old is not None:
                     read[what] += 1
+                old = expected_now(path, what, old, new)
                 if old != new:
                     failures.append(describe_difference(path or '(empty path)', what, old, new))
+        failures += ['no file shows the change declared here: ' + change for change, met in CHANGED.items() if not met]
+        for path in sorted(current['files']):
+            written = FLUOVIEW_COUNTS.get(Path(path).name)
+            read_size = (current['files'][path]['init'] or {}).get('size')
+            if written and read_size != written:
+                failures.append('%s: %r images, not the %r written' % (path, read_size, written))
+        # Each byte string is read three times: cleaned, as it is, and by the shorter selector.
+        for index, case in enumerate(text_cases()):
+            data = base64.b64decode(case['bytes'])
+            if data in DECODED_NOW:
+                for answer in range(3 * index, 3 * index + 3):
+                    if legacy['text']['decoded'][answer] == {'s': DECODED_NOW[data]}:
+                        failures.append('the reference already read %r as now' % data)
+                    legacy['text']['decoded'][answer] = {'s': DECODED_NOW[data]}
         for what in ('decoded', 'cleaned', 'cleanedC', 'patients', 'localizers'):
             for index, (old, new) in enumerate(zip(legacy['text'][what], current['text'][what])):
                 if old != new:

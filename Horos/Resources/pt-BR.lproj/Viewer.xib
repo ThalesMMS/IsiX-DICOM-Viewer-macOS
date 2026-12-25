@@ -1558,7 +1558,7 @@
                                         <action selector="PagePadCreate:" target="-2" id="1731"/>
                                     </connections>
                                 </menuItem>
-                                <menuItem title="VERIFICAR" tag="1" id="1795">
+                                <menuItem title="DIGITALIZAR" tag="1" id="1795">
                                     <connections>
                                         <action selector="PagePadCreate:" target="-2" id="1796"/>
                                     </connections>

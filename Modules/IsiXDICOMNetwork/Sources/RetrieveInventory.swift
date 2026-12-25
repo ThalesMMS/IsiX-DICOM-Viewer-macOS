@@ -51,26 +51,53 @@ public final class RetrieveInventory: NSObject, Sendable {
     // MARK: Made and ended by the store
 
     /// Inside the store's lock: a new listing for this inventory.
-    func begin(_ listing: RetrieveInventoryRecord) {
-        change { $0.begin(listing) }
+    func begin(_ listing: RetrieveInventoryRecord, endpoint: String) {
+        change {
+            $0.begin(listing)
+            $0.endpoint = endpoint
+        }
     }
 
     var isReceiving: Bool { read { $0.receiving } }
 
     /// The retrieve that began it has ended: it no longer receives, and the
-    /// store forgets it once no retrieve does.
+    /// store forgets it once no retrieve does. What it left out is recorded
+    /// for the study (`IncompleteStudyStore`), whoever asked for the retrieve
+    /// and whether or not it tells its errors.
     @objc public func finish() {
-        change { $0.receivers = max($0.receivers - 1, 0) }
+        let (shortfall, endpoint) = change { state in
+            state.receivers = max(state.receivers - 1, 0)
+            return (state.shortfall, state.endpoint)
+        }
+        if let shortfall, let endpoint {
+            // The manifest is in RetrieveManifests of the database folder.
+            let database = URL(fileURLWithPath: path).deletingLastPathComponent().deletingLastPathComponent().path
+            store.incompleteStudies.record(shortfall, endpoint: endpoint, database: database)
+        }
         store.release(self)
     }
 
     /// A store the listener completed, given to every inventory that receives.
     func storeCompleted(uid: String, status: Int, study: String, series: String) {
         change(saving: false) { state in
-            if state.receiving && state.concerns(uid: uid, status: status, study: study, series: series) {
-                state.record(uid: uid, status: status)
-            }
+            guard state.receiving else { return }
+            let concerned = state.concerns(uid: uid, status: status, study: study, series: series)
+            if concerned { state.record(uid: uid, status: status) }
+            if concerned || state.awaits(uid: uid) { state.receptionActivity += 1 }
         }
+    }
+
+    /// Part of `uid` reached the listener, given to every inventory that receives.
+    func storeProgressed(uid: String) {
+        change(saving: false) { state in
+            if state.receiving && state.awaits(uid: uid) { state.receptionActivity += 1 }
+        }
+    }
+
+    /// The import kept `version` in the place of the report or ROIs `uid`, given
+    /// to every inventory someone holds.
+    func superseded(uid: String, by version: String) {
+        change(saving: false) { $0.recordSuperseded(uid, by: version) }
     }
 
     private static func save(_ state: inout RetrieveInventoryState, to path: String) {
@@ -156,6 +183,13 @@ public final class RetrieveInventory: NSObject, Sendable {
     /// still has to ask for.
     public var unreceivedSeries: [String: [String]] { read { $0.unreceivedSeries } }
 
+    /// What a retrieve asks for at the IMAGE level, a request for each series:
+    /// the listed instances but `uids`, those here and those the peer cannot
+    /// send. Nil without a confirmed listing, which has to be asked for then.
+    public func imageLevelRequests(leavingOut uids: Set<String>) -> [(series: String, instances: [String])]? {
+        read { $0.imageLevelRequests(leavingOut: uids) }
+    }
+
     /// Records the series the node's rules left out of this attempt: the
     /// study is then retrieved but for them, not complete.
     public func exclude(series: [String: [String]]) {
@@ -210,7 +244,8 @@ public final class RetrieveInventory: NSObject, Sendable {
     /// warning that the sub-operations are complete with some failed
     /// (0xB000), the second pass of the same retrieve does not ask for the
     /// instance again. After 0xA702, sub-operations refused for want of
-    /// resources, it does.
+    /// resources, it does; and so it does, whatever the status, for an instance
+    /// refused here, by a full disk for instance, which the peer names as failed too.
     public func recordPeerFailedUID(_ uid: String, requestStatus: UInt? = nil) {
         change(saving: false) { $0.recordPeerFailedUID(uid, requestStatus: requestStatus) }
     }
@@ -262,6 +297,13 @@ public final class RetrieveInventory: NSObject, Sendable {
     /// no association carried to the peer.
     public var answeredOperationCount: Int { read { $0.attemptOperations.count } }
 
+    /// Changes while what was asked for is arriving. A peer need not report
+    /// pending responses, and one large instance can take longer than the
+    /// DICOM timeout: stores in progress count, and so do repeated and refused
+    /// ones, which add nothing to what was received. It only grows, over all
+    /// the attempts; its value means nothing else.
+    public var receptionActivity: Int { read { $0.receptionActivity } }
+
     /// Of what one operation asks the peer for, how much this attempt has
     /// received: [received, asked]. It is the operation's progress when the
     /// peer counts no sub-operations. `requested` names instances; without
@@ -273,6 +315,12 @@ public final class RetrieveInventory: NSObject, Sendable {
 
     /// Expected instances this attempt received that the index does not hold yet.
     @objc public var receivedAwaitingImportCount: Int { read { $0.receivedAwaitingImportCount } }
+
+    /// Whether an instance among `uids`, which the index holds under another
+    /// patient, is one this attempt received and does not find in the index.
+    public func awaitsImport(ofAnyOf uids: Set<String>) -> Bool {
+        read { $0.awaitsImport(ofAnyOf: uids) }
+    }
 
     /// Waits for what this attempt received to be in the index, refreshing the imported identities
     /// with `refresh`. Received files are indexed by the importer's timer, after the transfer has
@@ -312,6 +360,11 @@ public final class RetrieveInventory: NSObject, Sendable {
     @objc public var inventoryConfirmed: Bool { read { $0.inventoryConfirmed } }
     @objc public var expectedCount: Int { read { $0.expectedCount } }
     @objc public var localUniqueCount: Int { read { $0.localUniqueCount } }
+
+    /// The instances here, and with them the listed versions of a report or of
+    /// ROIs whose place one of them took. A node keeps every version it was sent,
+    /// so this is what the count it gives is compared with.
+    public var localCountWithVersions: Int { read { $0.localCountWithVersions } }
 
     /// Whether the retrieve is to be reported incomplete. An inventory left
     /// unconfirmed only because the node does not implement the listing,
@@ -391,6 +444,10 @@ public final class RetrieveInventory: NSObject, Sendable {
     /// what it declared it cannot send, are expected absences, not missing. A
     /// retrieve that is not forced has nothing more to ask for.
     @objc public var isSatisfied: Bool { read { $0.isSatisfied } }
+    /// Whether nothing is left to ask for while the node's rules leave out
+    /// `series`, of those they left out of the last attempt: the study is not
+    /// complete, but a retrieve would bring nothing of it.
+    public func isSatisfied(leavingOut series: Set<String>) -> Bool { read { $0.isSatisfied(leavingOut: series) } }
     /// The absences a satisfied inventory allows: counted without being listed, or not sendable.
     @objc public var expectedAbsenceCount: Int { read { $0.expectedAbsenceCount } }
     @objc public var queriedAt: Date { read { $0.queriedAt } }

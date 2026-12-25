@@ -82,10 +82,9 @@ public final class MenuShortcutPref: NSPreferencePane, NSTableViewDataSource, NS
             propose(nil, forCommand: identifier)
             return
         }
-        let characters = event.charactersIgnoringModifiers ?? ""
-        guard let first = characters.first, first.isASCII, !first.isWhitespace else { return }
+        guard let key = MenuShortcutRules.typedKey(event.charactersIgnoringModifiers) else { return }
         let binding = MenuShortcutCatalog.menuBinding(
-            keyEquivalent: String(first),
+            keyEquivalent: key,
             modifierFlags: event.modifierFlags.rawValue
         )
         propose(binding, forCommand: identifier)
@@ -101,6 +100,8 @@ public final class MenuShortcutPref: NSPreferencePane, NSTableViewDataSource, NS
             assignment: assignment,
             forCommand: identifier,
             currentAssignments: assignments,
+            // Asked now: a plugin may have added a command since the list was made.
+            existingCommands: MenuShortcutCatalog.existingCommandIDs(listed: IsiXPluginHost.shared.assignableCommands(), in: NSApp.mainMenu),
             occupiedMenuShortcuts: occupiedMenuShortcuts(),
             viewerHotKeys: PreferencesSource.process.preferences[ViewerPreferences.hotKeys]?.mapValues(\.object) ?? [:]
         )
@@ -124,17 +125,7 @@ public final class MenuShortcutPref: NSPreferencePane, NSTableViewDataSource, NS
 
     private func reloadCommands() {
         assignments = MenuShortcutCatalog.assignments(from: PreferencesSource.process.preferences)
-        // The commands of the 2D viewer, the reconstructions, the titles of the former plugins, then the
-        // commands of the plugins of the current API.
-        commands = MenuShortcutCatalog.viewerCommands()
-            + MenuShortcutCatalog.assignableCommands(pluginDescriptors: loadedPluginDescriptors())
-            + IsiXPluginHost.shared.shortcutCommands()
-    }
-
-    private func loadedPluginDescriptors() -> [[String: Any]] {
-        guard let manager = NSClassFromString("PluginManager") else { return [] }
-        let dictionary = (manager as AnyObject).perform(NSSelectorFromString("pluginsDict"))?.takeUnretainedValue() as? [AnyHashable: Any]
-        return MenuShortcutCatalog.pluginDescriptors(fromPluginDictionary: dictionary)
+        commands = IsiXPluginHost.shared.assignableCommands()
     }
 
     private func occupiedMenuShortcuts() -> [[String: Any]] {
@@ -223,6 +214,10 @@ public final class MenuShortcutPref: NSPreferencePane, NSTableViewDataSource, NS
         view.addSubview(scroll)
         view.addSubview(status)
         view.addSubview(clear)
+        // The preferences window makes no loop of key views for the pane it shows: without one, nothing
+        // comes after the table and Tab stays in it. The window adds its search field to this one.
+        captureTable.nextKeyView = clear
+        clear.nextKeyView = captureTable
 
         NSLayoutConstraint.activate([
             intro.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
@@ -255,7 +250,20 @@ public final class MenuShortcutPref: NSPreferencePane, NSTableViewDataSource, NS
 private final class ShortcutCaptureTable: NSTableView {
     var onKey: ((NSEvent) -> Void)?
 
+    /// The keys that move through the table and out of it stay the table's.
+    /// Every other one is the panel's, letters too, which the table would
+    /// take to select the row they begin.
     override func keyDown(with event: NSEvent) {
-        onKey?(event)
+        switch event.specialKey {
+        case .upArrow, .downArrow, .leftArrow, .rightArrow, .pageUp, .pageDown, .home, .end:
+            super.keyDown(with: event)
+        // The table itself would edit a cell with Tab, and does nothing with Shift-Tab.
+        case .tab:
+            window?.selectNextKeyView(nil)
+        case .backTab:
+            window?.selectPreviousKeyView(nil)
+        default:
+            onKey?(event)
+        }
     }
 }

@@ -43,7 +43,7 @@ ENTITIES = {
 @end
 @interface DicomStudy : NSManagedObject
 @property (nonatomic, retain) NSSet *series;
-@property (nonatomic, retain) NSString *studyInstanceUID;
+@property (nonatomic, retain) NSString *studyInstanceUID, *patientID, *name, *patientUID;
 @property (nonatomic, retain) NSNumber *stateText;
 @property (nonatomic, retain) NSString *comment;
 - (NSNumber*)rawNoFiles;
@@ -59,7 +59,7 @@ ENTITIES = {
 - (NSNumber*)rawNoFiles { return @(self.images.count); }
 @end
 @implementation DicomStudy
-@dynamic series, studyInstanceUID, stateText, comment;
+@dynamic series, studyInstanceUID, patientID, name, patientUID, stateText, comment;
 - (NSNumber*)rawNoFiles { NSInteger n = 0; for (DicomSeries *s in self.series) n += s.rawNoFiles.integerValue; return @(n); }
 @end
 ''',
@@ -98,6 +98,20 @@ void _N2LogExceptionImpl(NSException* e, BOOL logStack, const char* pf) { NSLog(
 import Foundation
 // The query node is Swift in the application; -objectWithID: answers one as it is.
 @objc(DCMTKQueryNode) class DCMTKQueryNode: NSObject {}
+''',
+    # Left out by build() when the driver brings the real DatabaseNotice.swift.
+    'NoticeStub.swift': '''
+import AppKit
+enum DatabaseNotice {
+    static func openingTrouble(title: String, message: String, critical: Bool = false) {
+        guard Thread.isMainThread else { return }
+        MainActor.assumeIsolated {
+            _ = HorosAlertPanel.runCritical(title: title, message: message, defaultButton: nil, alternateButton: nil, otherButton: nil)
+        }
+    }
+    /// What -save: of DicomDatabase tells, for the tests that compile it over a double.
+    static func saved(_ saved: Bool, by database: N2ManagedDatabase, hadChanges: Bool, reason: String?) {}
+}
 ''',
     'Bridge.h': '#import "N2ManagedDatabase.h"\n#import "HorosObjCException.h"\n#import "HorosAlertPanel.h"\n'
                 '#import "N2Debug.h"\n#import "NSFileManager+N2.h"\n#import "NSException+N2.h"\n#import "Entities.h"\n',
@@ -172,9 +186,11 @@ func model() -> NSManagedObjectModel {
     studySeries.inverseRelationship = seriesStudy; seriesStudy.inverseRelationship = studySeries
     let seriesImages = relation("images", image, many: true), imageSeries = relation("series", series, many: false)
     seriesImages.inverseRelationship = imageSeries; imageSeries.inverseRelationship = seriesImages
-    study.properties = [attribute("studyInstanceUID"), attribute("stateText"), attribute("comment"), studySeries]
+    study.properties = [attribute("studyInstanceUID"), attribute("patientID"), attribute("name"), attribute("patientUID"), attribute("stateText"), attribute("comment"), studySeries]
     series.properties = [attribute("seriesDICOMUID"), attribute("stateText"), attribute("comment"), seriesStudy, seriesImages]
-    image.properties = [attribute("sopInstanceUID"), imageSeries]
+    let madeHere = attribute("generatedByOsiriX"), pathNumber = attribute("pathNumber")
+    madeHere.attributeType = .booleanAttributeType; pathNumber.attributeType = .integer32AttributeType
+    image.properties = [attribute("sopInstanceUID"), madeHere, pathNumber, attribute("pathString"), imageSeries]
     let m = NSManagedObjectModel(); m.entities = [study, series, image]; return m
 }
 let sharedModel = model()
@@ -225,7 +241,7 @@ def prepare(work, revision=None):
     for source in OBJC + ('Nitrogen/Sources/N2ManagedDatabase.h',):
         shutil.copy(ROOT / source, work / Path(source).name)
     objc = [(Path(source).name, False) for source in OBJC]
-    swift = [str(ROOT / source) for source in SWIFT] + [str(work / 'Stubs.swift')]
+    swift = [str(ROOT / source) for source in SWIFT] + [str(work / 'Stubs.swift'), str(work / 'NoticeStub.swift')]
     module = isix_modules.module_flags('IsiXDatabase', work / 'modules')
     return objc + [('HorosObjCException.m', True), ('HorosAlertPanel.m', False), ('stubs.m', True)], swift, module
 
@@ -244,6 +260,8 @@ def build(driver, swift_sources=(), work=None, revision=None, swift_flags=(), ob
     except subprocess.CalledProcessError as error:
         return None, work, 'IsiXDatabase did not compile: %s' % error
     (work / 'main.swift').write_text(MODEL + driver)
+    if 'Horos/Sources/DatabaseNotice.swift' in map(str, swift_sources):
+        swift.remove(str(work / 'NoticeStub.swift'))
     swift += [str(ROOT / source) for source in swift_sources] + [str(work / 'main.swift')]
     objects, error = compile_objc(work, sdk, objc + [('Entities.m', True)], objc_flags)
     if error:

@@ -8,6 +8,7 @@
 //  WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
+import CoreGraphics
 import Foundation
 
 /// Where the annotations of an image view go, and what they say: the lines of
@@ -49,6 +50,10 @@ public struct AnnotationOverlayLayout: Sendable, Equatable {
     public let characterWidth: Double, lineHeight: Double
     /// How far the scroll position preview pushes the top left lines right, in points.
     public let topLeftInset: Double
+    /// What the view draws in its top right corner, in backing pixels from its
+    /// top left one, as the coloured square of a plane; null without it. The
+    /// right lines beside it end before it.
+    public let topRightMark: CGRect
     /// The width the study number box takes from the first top left lines; 0 without a box.
     public let colourBoxSize: Int32
     /// What the lines, the study number box and the letters leave free along
@@ -59,7 +64,7 @@ public struct AnnotationOverlayLayout: Sendable, Equatable {
     public private(set) var orientationDrawn = false
 
     public init(originX: Double, originY: Double, width: Double, height: Double, scale: Float,
-                characterWidth: Double, lineHeight: Double, topLeftInset: Double = 0, colourBoxSize: Int32 = 0,
+                characterWidth: Double, lineHeight: Double, topLeftInset: Double = 0, topRightMark: CGRect = .null, colourBoxSize: Int32 = 0,
                 edgeReserve: Double = 0) {
         self.originX = originX
         self.originY = originY
@@ -69,6 +74,7 @@ public struct AnnotationOverlayLayout: Sendable, Equatable {
         self.characterWidth = characterWidth
         self.lineHeight = lineHeight
         self.topLeftInset = topLeftInset
+        self.topRightMark = topRightMark
         self.colourBoxSize = colourBoxSize
         self.edgeReserve = edgeReserve
     }
@@ -106,6 +112,16 @@ public struct AnnotationOverlayLayout: Sendable, Equatable {
             start.y = start.y &+ increment(of: position)
         }
         return start
+    }
+
+    /// The raster of a line at `x`, whose baseline is at `y`: that of a right
+    /// line beside the mark of the top right corner is as far from the mark as
+    /// the other right lines are from the edge of the view.
+    private func end(ofLineAt x: Int, y: Int, _ alignment: TextAlignment) -> Int {
+        let gap = Double(2 * scale), limit = topRightMark.minX - gap
+        guard alignment == .right, !topRightMark.isNull, Double(x) > limit,
+              Double(y) > topRightMark.minY, Double(y) - lineHeight < topRightMark.maxY + gap else { return x }
+        return Int(cInt32(limit))
     }
 
     /// The edges the left lines start from and the right lines end at; nil in
@@ -167,7 +183,7 @@ public struct AnnotationOverlayLayout: Sendable, Equatable {
                 guard values.shows(token) else { continue }
                 switch AnnotationField(token, patientNamePrefix: patientNamePrefix) {
                 case .plugin:
-                    commands.append(.plugin(x: x, y: y, alignment: alignment))
+                    commands.append(.plugin(x: end(ofLineAt: x, y: y, alignment), y: y, alignment: alignment))
                     y += increment
                 case .orientation:
                     commands.append(.orientation)
@@ -178,7 +194,7 @@ public struct AnnotationOverlayLayout: Sendable, Equatable {
             for text in texts.trimmed where !text.isEmpty {
                 // The first top left lines leave the study number box room.
                 let room = position == "TopLeft" && Float(y &- increment) < Float(colourBoxSize) + 2 * scale + Float(reserve) ? Int(colourBoxSize) : 0
-                commands.append(.text(text, x: x &+ room, y: y, alignment: alignment))
+                commands.append(.text(text, x: end(ofLineAt: x &+ room, y: y, alignment), y: y, alignment: alignment))
                 y += increment
             }
         }
@@ -352,22 +368,35 @@ struct AnnotationLineTexts {
         }
     }
 
+    /// The format of a grey value, with the decimals the reading asks for: the
+    /// translations write it "%2.2f" or, by position, "%3$.2f".
+    private static func grey(_ format: String, _ reading: AnnotationPixelProbe.Reading) -> String {
+        reading.decimals.map { format.replacingOccurrences(of: ".2f", with: ".\($0)f") } ?? format
+    }
+
+    /// Each image has its own: a ratio fused over a PET in SUV is not in SUV.
+    private static func unit(_ reading: AnnotationPixelProbe.Reading) -> String {
+        reading.suvConverted ? "SUV" : reading.unit
+    }
+
     private mutating func appendMouse(_ probe: AnnotationPixelProbe, phrases: AnnotationPhrases) {
-        var unit = probe.image.suvConverted ? "SUV" : ""
         let image = probe.image
         switch image.value {
+        case let .quantitative(text):
+            texts[0] += "X: \(cInt32(Double(image.x))) px Y: \(cInt32(Double(image.y))) px · \(text)"
         case let .colour(red, green, blue):
             texts[0] += String(format: phrases.mouseColour, cInt32(Double(image.x)), cInt32(Double(image.y)), red, green, blue)
         case let .grey(value):
-            texts[0] += String(format: phrases.mouseGrey, cInt32(Double(image.x)), cInt32(Double(image.y)), Double(value), unit)
+            texts[0] += String(format: Self.grey(phrases.mouseGrey, image), cInt32(Double(image.x)), cInt32(Double(image.y)), Double(value), Self.unit(image))
         }
         if let fused = probe.fused {
-            if fused.suvConverted { unit = "SUV" }
             switch fused.value {
+            case let .quantitative(text):
+                texts[1] += "\(phrases.fusedName) · X: \(cInt32(Double(fused.x))) px Y: \(cInt32(Double(fused.y))) px · \(text)"
             case let .colour(red, green, blue):
                 texts[1] += String(format: phrases.fusedColour, cInt32(Double(fused.x)), cInt32(Double(fused.y)), red, green, blue)
             case let .grey(value):
-                texts[1] += String(format: phrases.fusedGrey, cInt32(Double(fused.x)), cInt32(Double(fused.y)), Double(value), unit)
+                texts[1] += String(format: Self.grey(phrases.fusedGrey, fused), cInt32(Double(fused.x)), cInt32(Double(fused.y)), Double(value), Self.unit(fused))
             }
         }
         if let suv = image.suv {
@@ -384,20 +413,19 @@ struct AnnotationLineTexts {
         if let step = position.step {
             let interval = sqrt(step.x * step.x + step.y * step.y + step.z * step.z)
             let vector = (Float(step.x / interval), Float(step.y / interval), Float(step.z / interval))
-            let first = phrases.letters.text(vector, inverted: !flipped)
-            let last = phrases.letters.text(vector, inverted: flipped)
-            // The letters were C strings, shown by their first byte with %c.
-            if let a = first.utf8.first, let b = last.utf8.first, a != 0, b != 0 {
-                let start = Int32(Int8(bitPattern: a)), end = Int32(Int8(bitPattern: b))
+            // The whole term: those of a quadruped's trunk, CD and CR, begin with the same letter.
+            let start = phrases.letters.dominantText(vector, inverted: !flipped)
+            let end = phrases.letters.dominantText(vector, inverted: flipped)
+            if !start.isEmpty && !end.isEmpty {
                 let place = flipped ? Float(UInt(bitPattern: count) &- UInt(bitPattern: current)) / Float(count)
                                     : Float(current) / Float(count)
                 // The float compared with the doubles 0.4 and 0.6, as in C.
                 if Double(place) < 0.4 {
-                    direction = String(format: " %c (%c -> %c)", start, start, end)
+                    direction = " \(start) (\(start) -> \(end))"
                 } else if Double(place) > 0.6 {
-                    direction = String(format: " %c (%c -> %c)", end, start, end)
+                    direction = " \(end) (\(start) -> \(end))"
                 } else {
-                    direction = String(format: " (%c -> %c)", start, end)
+                    direction = " (\(start) -> \(end))"
                 }
             }
         }

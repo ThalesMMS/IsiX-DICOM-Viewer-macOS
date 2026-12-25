@@ -129,9 +129,12 @@ public final class SurgicalProcedureOutline: NSObject {
         return (item as? NSObject)?.value(forKey: key) as? String ?? ""
     }
 
-    /// The patient ID, or the name of a patient who has none.
+    /// The patient ID, or the name of a patient who has none: a study gives it
+    /// as the list shows it, capitalized if the preferences ask, and a report
+    /// as its file has it.
     static func patientKey(of item: Any) -> String {
         let identifier = patientID(of: item)
-        return identifier.isEmpty ? "name:\(patientName(of: item))" : "id:\(identifier)"
+        if !identifier.isEmpty { return "id:\(identifier)" }
+        return "name:" + patientName(of: item).uppercased().split { $0 == "^" || $0 == " " }.joined(separator: " ")
     }
 }

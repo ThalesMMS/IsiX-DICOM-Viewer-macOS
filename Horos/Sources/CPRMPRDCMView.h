@@ -102,9 +102,10 @@ enum _CPRMPRDCMViewCPRType { // more than kinda ridiculous, move this and the eq
 #ifndef NS_SWIFT_UI_ACTOR
 #define NS_SWIFT_UI_ACTOR
 #endif
-// Whether a CPR view fills the window, and the positions of the three splits
-// it restores, shared by the CPR views and read and written on the main
-// thread. C globals (MPRDCMView+CAPI.m), which the Horos and OsiriX plugin SDK
+// Whether a view fills the curved MPR window last changed by a double click,
+// and the positions its three splits go back to; written on the main thread by
+// ReconstructionPaneZoom.swift, where each window keeps its own, and not read by
+// the app. C globals (MPRDCMView+CAPI.m), which the Horos and OsiriX plugin SDK
 // published: plugins built for it look them up by name.
 extern NS_SWIFT_UI_ACTOR BOOL frameZoomed;
 extern NS_SWIFT_UI_ACTOR int splitPosition[3];

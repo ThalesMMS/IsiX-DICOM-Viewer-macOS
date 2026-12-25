@@ -18,8 +18,8 @@ compiled with ibtool and loaded in AppKit. They are checked on an Expanded bar
 that holds them from the start, as the default set does, with the palette open
 over it, and then from a bar that holds none of them, so that the palette draws
 them from its snapshot, and once dragged to the bar. Items are made as
-CPRController makes them: the view's frame as minimum size, and twice its
-width as maximum size for Thick Slab. In each view, every control lies inside
+CPRController makes them: the view's frame as minimum size, and as maximum size
+twice its width for Thick Slab and the same for the 4D Player. In each view, every control lies inside
 the view and every label's ink lies inside the view and inside its own field.
 
 The Axis Colors view was drawn 40 x 40 pt around three 20 pt colour wells,
@@ -58,7 +58,7 @@ LOCALES = ('en',)
 VIEWS = {
     'tbTools': '697', 'tbWLWW': '672', 'tbLOD': '652', 'tbStraightenedCPRAngle': '1163',
     'tbCPRType': '1403', 'tbHighRes': '1449', 'tbPathAssistant': '1465',
-    'tbCPRPathMode': '1440', 'tbViewsPosition': '1430', 'tbThickSlab': '659',
+    'tbCPRPathMode': '1440', 'tbViewsPosition': '1430', 'tbThickSlab': '659', 'tbMovie': '843',
     'tbInterpolationMode': 'ezI-rd-S8b', 'AxisColors': '816',
 }
 
@@ -91,7 +91,7 @@ final class Host: NSObject, NSToolbarDelegate {
         item.paletteLabel = item.label
         item.view = view
         let size = ToolbarPolicy.designedSize(of: view)
-        let maximum = id.rawValue == "tbThickSlab" ? NSSize(width: 2 * size.width, height: size.height) : .zero
+        let maximum = id.rawValue == "tbThickSlab" ? NSSize(width: 2 * size.width, height: size.height) : id.rawValue == "tbMovie" ? size : .zero
         ToolbarPolicy.constrainView(of: item, minimum: size, maximum: maximum)
         return item
     }
@@ -233,7 +233,8 @@ func palette(_ window: NSWindow, _ toolbar: NSToolbar, _ context: String, defaul
                 load(locale, bundle, host)
                 design = host.views.mapValues { $0.frame.size }
                 names = host.views.keys.sorted()
-                for (name, view) in host.views.sorted(by: { $0.key < $1.key }) {
+                // The 4D Player is laid out by frames: its item keeps it at its size, on the bar and in the palette, checked below.
+                for (name, view) in host.views.sorted(by: { $0.key < $1.key }) where name != "tbMovie" {
                     check(close(view.fittingSize, design[name]!),
                           "\(locale) \(name): fitting size \(view.fittingSize), designed \(design[name]!)")
                 }

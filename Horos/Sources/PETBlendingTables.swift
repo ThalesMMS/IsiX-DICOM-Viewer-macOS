@@ -95,4 +95,9 @@ enum PETBlendingTables {
     static var drawFusedSeries: Bool {
         PETBlendingTable.drawsFusedSeries(inPETCLUTMode: PreferencesSource.process.preferences[ViewerPreferences.petCLUTMode])
     }
+
+    /// Whether the fused series that shows `pix` is drawn with these tables.
+    /// They give colours to values: a series in colour has its own, and goes
+    /// only through the table its own viewer was given.
+    static func drawsSeries(of pix: DCMPix?) -> Bool { pix?.isRGB != true && drawFusedSeries }
 }

@@ -108,7 +108,8 @@ extension VRController {
 
     func horosVolumeMetalRender(_ snapshot: NSDictionary, fused: Bool, width: Int, height: Int, imageRegion: [NSNumber],
                                 geometryDepth: Data?, scalarOut: NSMutableData?, forVTK: Bool,
-                                picture: MTLTexture? = nil, masks: [VolumeMaskLayer]? = nil, sample: UInt32 = 0) throws -> NSData {
+                                picture: MTLTexture? = nil, masks: [VolumeMaskLayer]? = nil,
+                                selection: VolumeVisibility? = nil, sample: UInt32 = 0) throws -> NSData {
         let rendererSlot = fused ? VolumeMetalSlots.key(&VolumeMetalSlots.fusedRenderer) : VolumeMetalSlots.key(&VolumeMetalSlots.renderer)
         let uploadedSlot = fused ? VolumeMetalSlots.key(&VolumeMetalSlots.fusedUploaded) : VolumeMetalSlots.key(&VolumeMetalSlots.uploaded)
         var reason = snapshot["error"] as? String
@@ -134,10 +135,17 @@ extension VRController {
                 let slices = volume.length == expected ? volume
                     : NSData(bytesNoCopy: UnsafeMutableRawPointer(mutating: volume.bytes), length: expected, freeWhenDone: false)
                 let transform = snapshot["transform"] as? [NSNumber] ?? []
+                let colour = (snapshot["colourVolume"] as? NSNumber)?.boolValue == true
+                let other = VolumeMetalSlots.get(self, fused ? VolumeMetalSlots.key(&VolumeMetalSlots.renderer)
+                                                             : VolumeMetalSlots.key(&VolumeMetalSlots.fusedRenderer)) as? VolumeRendererBridge
                 do {
-                    if (snapshot["colourVolume"] as? NSNumber)?.boolValue == true {
+                    // Another time of a 4D series: the player comes back to each one.
+                    let held = try renderer.showHeldVolume(of: volume, leaving: VolumeMetalSlots.get(self, uploadedSlot) as? NSData,
+                                                           width: w, height: h, depth: d, transform: transform, colour: colour,
+                                                           limit: renderer.heldVolumesLimit - (other?.volumeBytes ?? 0))
+                    if !held && colour {
                         try renderer.uploadColourVolume(slices, width: w, height: h, depth: d, transform: transform)
-                    } else {
+                    } else if !held {
                         try renderer.uploadVolume(slices, width: w, height: h, depth: d, transform: transform)
                     }
                     VolumeMetalSlots.set(self, uploadedSlot, volume)
@@ -152,8 +160,13 @@ extension VRController {
             func number(_ key: String) -> Double { (snapshot[key] as? NSNumber)?.doubleValue ?? 0 }
             var failure: Error?
             renderer.cinematicSample = sample
+            renderer.shadowStrength = Float(number("shadowStrength"))
+            renderer.interactiveShadows = (snapshot["interactiveShadows"] as? NSNumber)?.boolValue == true
+            defer { renderer.shadowStrength = 0; renderer.interactiveShadows = false }
             renderer.pictureTarget = picture
             renderer.maskLayers = masks
+            renderer.visibility = selection
+            defer { renderer.visibility = nil }
             defer { renderer.cinematicSample = 0; renderer.pictureTarget = nil; renderer.maskLayers = nil }
             do {
                 bytes = try renderer.render(camera: snapshot["camera"] as? [NSNumber] ?? [], near: number("near"), far: number("far"),
@@ -242,7 +255,22 @@ extension VRController {
         return (renderer?.volumeBytes ?? 0) + (fused?.volumeBytes ?? 0)
     }
 
-    /// Drops the GPU volumes; the next render re-uploads.
+    /// The voxels of `images`, a time of the window's series or of the fused
+    /// one, were changed in place: the next renders upload that series again,
+    /// all its times. What changes every time of a series, a filter or a
+    /// conversion of the 2D viewer, tells only of the time the viewer shows.
+    func horosVolumeMetalVoxelsChanged(in images: AnyObject?) {
+        guard let images else { return }
+        if (0..<Int(maxMovieIndex)).contains(where: { pixLists[$0] === images }) {
+            horosVolumeMetalRenderer?.releaseHeldVolumes()
+            VolumeMetalSlots.set(self, VolumeMetalSlots.key(&VolumeMetalSlots.uploaded), nil)
+        } else if let fused = blendingControllerStorage, (0..<Int(fused.maxMovieIndex())).contains(where: { fused.pixList($0) === images }) {
+            (VolumeMetalSlots.get(self, VolumeMetalSlots.key(&VolumeMetalSlots.fusedRenderer)) as? VolumeRendererBridge)?.releaseHeldVolumes()
+            VolumeMetalSlots.set(self, VolumeMetalSlots.key(&VolumeMetalSlots.fusedUploaded), nil)
+        }
+    }
+
+    /// Drops the GPU volumes, those of the times not shown too; the next render re-uploads.
     @objc func horosVolumeMetalRelease() {
         vrView?.cinematic?.invalidate()
         (VolumeMetalSlots.get(self, VolumeMetalSlots.key(&VolumeMetalSlots.renderer)) as? VolumeRendererBridge)?.releaseVolume()

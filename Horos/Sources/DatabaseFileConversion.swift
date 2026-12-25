@@ -58,6 +58,7 @@ import Synchronization
 private final class ConversionChunkResult: @unchecked Sendable {
     var succeeded = false
     var exception: NSException?
+    var interruptedFiles: [String] = []
 }
 
 /// `DatabaseFileConverting` over one database, nil for what asks nothing of a
@@ -72,15 +73,12 @@ struct DatabaseFileConversion: DatabaseFileConverting, @unchecked Sendable {
     private let ingest: DatabaseIngest
     private let queue: ConversionQueue
     private let preferences: UserDefaults
-    private let defaultDatabase: @Sendable () -> DicomDatabase?
 
-    init(database: DicomDatabase?, ingest: DatabaseIngest, queue: ConversionQueue, preferences: UserDefaults,
-         defaultDatabase: @escaping @Sendable () -> DicomDatabase?) {
+    init(database: DicomDatabase?, ingest: DatabaseIngest, queue: ConversionQueue, preferences: UserDefaults) {
         self.database = database
         self.ingest = ingest
         self.queue = queue
         self.preferences = preferences
-        self.defaultDatabase = defaultDatabase
     }
 
     /// Whether compressing an uncompressed file is worth it: an image, not an
@@ -109,6 +107,11 @@ struct DatabaseFileConversion: DatabaseFileConverting, @unchecked Sendable {
     /// from the calling thread, whose progress it reports. False when a chunk
     /// times out, ends the service or fails.
     func convertNow(_ paths: [String], mode: FileConversionMode, into destination: String?) -> Bool {
+        convertNow(paths, mode: mode, into: destination, compression: .preferences, interrupted: { _ in })
+    }
+
+    private func convertNow(_ paths: [String], mode: FileConversionMode, into destination: String?, compression: ConversionCompression,
+                            interrupted: @escaping ([String]) -> Void) -> Bool {
         let thread = Thread.current
         thread.enterOperation()
         defer { thread.exitOperation() }
@@ -123,17 +126,10 @@ struct DatabaseFileConversion: DatabaseFileConverting, @unchecked Sendable {
                                                   : "+[DicomDatabase(DCMTK) decompressDicomFilesAtPaths:intoDirAtPath:]",
                       error.localizedDescription)
             },
-            crashed: { files in
-                guard preferences[DatabasePreferences.deletesListenerFiles] else { return }
-                for path in files {
-                    let errors = defaultDatabase()?.errorsDirPath() ?? ""
-                    try? FileManager.default.moveItem(atPath: path,
-                                                      toPath: (errors as NSString).appendingPathComponent((path as NSString).lastPathComponent))
-                }
-            })
+            crashed: interrupted)
         // The service has no preferences of its own: the conversion reads the
         // application's.
-        let settings = DecompressConversion.settings(from: preferences)
+        let settings = DecompressConversion.settings(from: preferences, compression: compression)
         let moveIfUnreadable = preferences[DatabasePreferences.decompressMovesUnreadableFiles]
         let archiveBudget = ArchiveExpansionBudget.imported(from: preferences)
         return CompressionHelperRun.run(paths, mode: helperMode, destination: destination, environment: environment) {
@@ -142,7 +138,13 @@ struct DatabaseFileConversion: DatabaseFileConverting, @unchecked Sendable {
         }
     }
 
-    func convertInChunks(_ paths: [String], mode: FileConversionMode, into destination: String?) throws {
+    func convertInChunks(_ paths: [String], mode: FileConversionMode, into destination: String?,
+                         compression: ConversionCompression = .preferences) throws {
+        try convertInChunks(paths, mode: mode, into: destination, compression: compression, fromScan: false)
+    }
+
+    fileprivate func convertInChunks(_ paths: [String], mode: FileConversionMode, into destination: String?,
+                                     compression: ConversionCompression, fromScan: Bool) throws {
         var succeeded = true
         let thread = Thread.current
 
@@ -177,7 +179,9 @@ struct DatabaseFileConversion: DatabaseFileConverting, @unchecked Sendable {
                 results.append(result)
                 operationQueue.addOperation {
                     result.exception = HorosObjCException.caught {
-                        result.succeeded = convertNow(chunk, mode: mode, into: destination)
+                        result.succeeded = convertNow(chunk, mode: mode, into: destination, compression: compression) {
+                            result.interruptedFiles.append(contentsOf: $0)
+                        }
                     }
                     chunkEnded.signal()
                 }
@@ -188,6 +192,29 @@ struct DatabaseFileConversion: DatabaseFileConverting, @unchecked Sendable {
                 thread.progress = CGFloat(ended) / CGFloat(results.count)
             }
             operationQueue.waitUntilAllOperationsAreFinished()
+
+            // A service interruption affects other chunks. Retry serially after
+            // all have stopped, and quarantine only a repeat failure from this
+            // database's scan. A selection's original files always stay put.
+            if fromScan, mode == .compress, let destination, let database,
+               let folder = database.decompressionDirPath(), let errors = database.errorsDirPath() {
+                let incoming = URL(fileURLWithPath: folder).standardizedFileURL
+                for path in Set(results.flatMap(\.interruptedFiles)) {
+                    let source = URL(fileURLWithPath: path)
+                    guard source.deletingLastPathComponent().standardizedFileURL.path == incoming.path,
+                          FileManager.default.fileExists(atPath: path) else { continue }
+                    _ = convertNow([path], mode: mode, into: destination, compression: compression) { failed in
+                        guard failed == [path],
+                              let kept = ImportDisposal(database: database).availablePath(inDirectory: errors, name: source.lastPathComponent) else { return }
+                        do {
+                            try FileManager.default.moveItem(atPath: path, toPath: kept)
+                            ImportedArchiveTracker.shared.refused([path])
+                        } catch {
+                            NSLog("---- conversion: quarantine failed (%ld)", (error as NSError).code)
+                        }
+                    }
+                }
+            }
 
             for result in results {
                 // -[NSInvocationOperation result] raised what the chunk raised.
@@ -259,6 +286,10 @@ struct DatabaseFileConversion: DatabaseFileConverting, @unchecked Sendable {
     /// queue of the database's context.
     fileprivate func importFailedFiles(_ files: [String]) {
         guard let database else { return }
+        let unconverted = files.filter { FileManager.default.fileExists(atPath: $0) }
+        // An archive that brought a file follows its copy, which is what goes into
+        // the database and, in a shared one, to the server.
+        var copies: [String: String] = [:]
         let verdict = ConversionImportFallback.recover(
             files: files,
             allocateDestination: {
@@ -267,6 +298,10 @@ struct DatabaseFileConversion: DatabaseFileConverting, @unchecked Sendable {
                     return nil
                 }
                 return destination
+            },
+            copied: { source, copy in
+                copies[source] = copy
+                ImportedArchiveTracker.shared.moved(source, to: copy)
             },
             importFiles: { paths in
                 // One commit for the whole batch; the image records say which
@@ -282,6 +317,10 @@ struct DatabaseFileConversion: DatabaseFileConverting, @unchecked Sendable {
                 }
                 return counts
             })
+        // An original goes only once its copy is in the index; one that is still
+        // here was not imported, and nothing takes it up again.
+        ImportedArchiveTracker.shared.refused(files.filter { FileManager.default.fileExists(atPath: $0) }.map { copies[$0] ?? $0 })
+        ImportedArchiveTracker.shared.accepted(unconverted.map { copies[$0] ?? $0 })
         if !verdict.isEmpty {
             NSLog("---- conversion fallback: %@", verdict)
             Thread.current.status = verdict
@@ -332,9 +371,11 @@ private final class ConversionWorker: ConversionRunning, @unchecked Sendable {
         if let exception = HorosObjCException.caught({
             worker.performBlockAndWait {
                 do {
-                    try conversion.convertInChunks(batch.files, mode: batch.mode, into: batch.destination)
+                    try conversion.convertInChunks(batch.files, mode: batch.mode, into: batch.destination, compression: .preferences,
+                                                   fromScan: batch.isFromScan)
                 } catch {
                     if batch.isFromScan { conversion.importFailedFiles(batch.files) }
+                    ImportFeedback(processGraph: ingest.processGraph).alertIncompleteImport(error.localizedDescription)
                 }
             }
         }) {
@@ -356,7 +397,7 @@ extension DatabaseIngest {
     func fileConversion(of database: DicomDatabase?) -> DatabaseFileConversion {
         let processGraph = processGraph
         return DatabaseFileConversion(database: database, ingest: self, queue: processGraph.conversionQueue,
-                                      preferences: processGraph.preferences, defaultDatabase: { processGraph.defaultDatabase })
+                                      preferences: processGraph.preferences)
     }
 }
 

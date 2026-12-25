@@ -28,6 +28,7 @@
 	<array>
 		<string>viewer.read</string>
 		<string>viewer.write</string>
+		<string>viewer.source</string>
 	</array>
 </dict>
 </plist>

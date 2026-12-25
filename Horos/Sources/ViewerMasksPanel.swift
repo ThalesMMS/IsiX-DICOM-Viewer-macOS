@@ -9,8 +9,11 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import AppKit
+import IsiXDICOMFile
 @_spi(IsiXHost) import IsiXPluginKit
 import IsiXSegmentation
+import IsiXImaging
+import IsiXVolumeRendering
 import os
 
 // The Masks panel of a 2D viewer: the mask layers laid over its series, each
@@ -103,16 +106,28 @@ final class ViewerMasksCommands: NSObject, NSMenuItemValidation {
 /// The Masks panel of one 2D viewer, open while the viewer is; asked again,
 /// the open one comes forward.
 @MainActor
-final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
+final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
     private static var panels: [ObjectIdentifier: ViewerMasksPanel] = [:]
 
     /// Shows the panel of `viewer`, made on the first request.
-    static func show(for viewer: ViewerController) {
+    static func show(for viewer: ViewerController, volume: VRView? = nil, layerID: UUID? = nil, label: Int? = nil) {
         let key = ObjectIdentifier(viewer)
-        let panel = panels[key] ?? ViewerMasksPanel(viewer: viewer)
+        // The panel of a closed viewer may still be saving a layer.
+        let panel = panels[key].flatMap { $0.viewer === viewer ? $0 : nil } ?? ViewerMasksPanel(viewer: viewer)
         panels[key] = panel
+        panel.closed = false
+        panel.volume = volume
+        if let layerID {
+            panel.selectedLayerID = layerID
+            panel.searchField.stringValue = ""
+            panel.groupPopUp.selectItem(at: 0)
+        }
         panel.attach()
         panel.showWindow(nil)
+        if let label, let row = panel.shownLabels.firstIndex(where: { $0.value == label }) {
+            panel.labelsTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            panel.labelsTable.scrollRowToVisible(row)
+        }
     }
 
     private enum Column {
@@ -124,7 +139,7 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
         static let date = "date"
     }
 
-    private weak var viewer: ViewerController?
+    private(set) weak var viewer: ViewerController?
     private let viewerKey: ObjectIdentifier
     private let masks: ViewerMaskLayers
 
@@ -134,15 +149,27 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
     private var segmentationRows: [MaskSegmentationListing.Row] = []
     /// The series the segmentation rows refer to.
     private var listedSeries: String?
+    private weak var listedOwner: DicomSeries?
     /// Counts the listings asked for: only the last one asked is shown.
     private var listings = 0
+    /// The listing that waits for the 4D player to stay on a phase.
+    private var phaseListing: Task<Void, Never>?
     /// While the panel changes the layers itself, what the change tells it
     /// is only taken in: the control the user moves stays as it is.
     private var applying = false
     /// While the tables are filled, their selection is the panel's own.
     private var reloading = false
+    /// The panel was closed and not opened again. It is kept until its job ends.
+    private var closed = false
     private var job: MaskPanelJob?
     private var jobTask: Task<Void, Never>?
+    private var navigation: MaskLabelNavigation?
+    private var lookup: Task<Void, Never>?
+    private var ventricularProfile: VentricularProfile?
+    private var ventricularVolumes: VentricularProfile.Measurements?
+    private var ventricularTask: Task<Void, Never>?
+    private let ventricularSummary = NSTextField(wrappingLabelWithString: "")
+    private weak var marker: MaskLocationMarker?
 
     private let globalEye = NSButton()
     private let globalOpacity = NSSlider(value: 1, minValue: 0, maxValue: 1, target: nil, action: nil)
@@ -154,7 +181,16 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
     private let groupPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     private let showButton = NSButton(title: NSLocalizedString("Show", comment: ""), target: nil, action: nil)
     private let hideButton = NSButton(title: NSLocalizedString("Hide", comment: ""), target: nil, action: nil)
-    private let labelsTable = NSTableView()
+    private let labelsTable = MaskLabelTable()
+    private weak var volume: VRView?
+    private let volumeControls = NSStackView()
+    /// Which visible layers the 3D window does not draw.
+    private let volumeNotice = NSTextField(wrappingLabelWithString: "")
+    private let isolate = NSButton(title: NSLocalizedString("Isolate", comment: "Show just the selected structure or group"), target: nil, action: nil)
+    private let restore = NSButton(title: NSLocalizedString("Restore", comment: ""), target: nil, action: nil)
+    private let brightness = NSSlider(value: 0, minValue: -1, maxValue: 1, target: nil, action: nil)
+    private let contrast = NSSlider(value: 1, minValue: 0, maxValue: 2, target: nil, action: nil)
+    private let hue = NSSlider(value: 0, minValue: -180, maxValue: 180, target: nil, action: nil)
     private let segmentationsTable = NSTableView()
     private let loadButton = NSButton(title: NSLocalizedString("Load", comment: "Masks panel: reads the segmentation series chosen as mask layers of the viewer"),
                                       target: nil, action: nil)
@@ -190,34 +226,69 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
     /// Listens to the viewer's layers and shows them as they are.
     private func attach() {
         masks.changeHandler = { [weak self] closing in self?.masksChanged(closing: closing) }
+        masks.phaseHandler = { [weak self] in self?.phaseShown() }
         refreshSegmentations()
         reloadAll()
     }
 
     private func masksChanged(closing: Bool) {
+        cancelLocation()
         if closing {
-            job?.cancel()
-            jobTask?.cancel()
             close()
             return
         }
         if applying {
             layers = masks.hostLayers
             shownLabels = currentLabels()
+            updateVolumeNotice()
             return
         }
         reloadAll()
     }
 
+    /// The viewer shows another phase, which may be another series: the title
+    /// and the segmentation series listed are those of the phase shown. The
+    /// layers stay, and so do the labels and the one being located, which may
+    /// be what changed the phase.
+    ///
+    /// The 4D player changes the phase many times a second, and each listing
+    /// reads the database on the main thread and the headers off it: it lists
+    /// a phase that stays a moment, and shows no series of another meanwhile.
+    private func phaseShown() {
+        updateTitle()
+        phaseListing?.cancel()
+        phaseListing = nil
+        guard let viewer, viewer.currentImage()?.series !== listedOwner else { return }
+        guard viewer.isPlaying4D() else { return refreshSegmentations() }
+        (listedSeries, listedOwner) = (nil, nil)
+        if !segmentationRows.isEmpty { showSegmentations([]) }
+        phaseListing = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            self?.refreshSegmentations()
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
+        closed = true
+        cancelLocation()
+        phaseListing?.cancel()
+        masks.phaseHandler = nil
+        ventricularTask?.cancel()
+        ventricularProfile = nil
+        ventricularVolumes = nil
+        ventricularSummary.isHidden = true
         masks.changeHandler = nil
         MaskPresentationStore.saveNow()
-        // Let go once the window has closed, unless it was opened again.
-        let key = viewerKey
-        Task { [weak self] in
-            guard let self, Self.panels[key] === self, self.window?.isVisible != true else { return }
-            Self.panels[key] = nil
-        }
+        // Once the window has closed.
+        Task { [weak self] in self?.letGo() }
+    }
+
+    /// Lets the panel go, unless it was opened again or its job goes on: opened
+    /// meanwhile, it shows that job and starts no other.
+    private func letGo() {
+        guard closed, job == nil, Self.panels[viewerKey] === self else { return }
+        Self.panels[viewerKey] = nil
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -227,7 +298,7 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
 
     // MARK: what is shown
 
-    private var selectedLayer: MaskLayer? {
+    var selectedLayer: MaskLayer? {
         guard let id = selectedLayerID else { return nil }
         return layers.first { $0.id == id }
     }
@@ -236,6 +307,10 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
 
     private func currentLabels() -> [MaskLabel] {
         guard let layer = selectedLayer else { return [] }
+        if let profile = ventricularProfile, let group = selectedGroup {
+            let labels = layer.labels.filter { profile.side(of: $0.value).map(Self.sideName) == group }
+            return MaskLabelBrowsing.labels(labels, matching: searchField.stringValue)
+        }
         return MaskLabelBrowsing.labels(layer.labels, matching: searchField.stringValue, group: selectedGroup)
     }
 
@@ -256,7 +331,7 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
         globalOpacity.isEnabled = !layers.isEmpty
         reloadGroups()
         reloadLabels()
-        if masks.shownSeriesInstanceUID != listedSeries {
+        if masks.shownSeriesInstanceUID != listedSeries || viewer?.currentImage()?.series !== listedOwner {
             refreshSegmentations()
         } else {
             markLoadedSeries()
@@ -267,7 +342,9 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
 
     private func reloadGroups() {
         let chosen = selectedGroup
-        let groups = selectedLayer.map { MaskLabelBrowsing.groups(of: $0.labels) } ?? []
+        updateVentricularProfile()
+        let groups = ventricularProfile?.sides.map(Self.sideName)
+            ?? selectedLayer.map { MaskLabelBrowsing.groups(of: $0.labels) } ?? []
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: NSLocalizedString("All", comment: ""), action: nil, keyEquivalent: ""))
         for group in groups {
@@ -285,11 +362,70 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
     }
 
     private func reloadLabels() {
+        cancelLocation()
         shownLabels = currentLabels()
+        labelsTable.deselectAll(nil)
         labelsTable.reloadData()
         searchField.isEnabled = selectedLayer != nil
         showButton.isEnabled = !shownLabels.isEmpty
         hideButton.isEnabled = !shownLabels.isEmpty
+        updateVolumeControls()
+    }
+
+    private var selectedStructure: MaskLabel? {
+        let row = labelsTable.selectedRow
+        return shownLabels.indices.contains(row) ? shownLabels[row] : nil
+    }
+
+    private func updateVolumeNotice() {
+        let leftOut = volume?.window?.isVisible == true ? volume?.structuresLeftOut ?? [] : []
+        volumeNotice.isHidden = leftOut.isEmpty
+        guard !leftOut.isEmpty else { return }
+        volumeNotice.stringValue = String(format: NSLocalizedString("Not shown in Volume Rendering, whose volume does not match: %@", comment: "Masks panel: the names of the visible layers that the 3D window cannot place in its volume"),
+                                          leftOut.map(\.name).formatted(.list(type: .and)))
+    }
+
+    private func updateVolumeControls() {
+        updateVolumeNotice()
+        let active = volume?.window?.isVisible == true && volume?.horosCanDrawFrame == true
+        volumeControls.isHidden = !active
+        isolate.isHidden = !active
+        restore.isHidden = !active
+        guard active, let volume else { return }
+        let selected = selectedStructure
+        let layer = selectedLayer
+        let available = layer?.key.phase == Int(volume.controller()?.curMovieIndex() ?? -1)
+        isolate.isEnabled = available && !shownLabels.isEmpty
+        restore.isEnabled = available
+        let style = layer.flatMap { layer in selected.map { volume.structures.style(layer: layer.id, label: $0.value) } }
+            ?? VolumeStructureStyle()
+        for slider in [brightness, contrast, hue] { slider.isEnabled = available && selected != nil }
+        brightness.doubleValue = style.brightness
+        contrast.doubleValue = style.contrast
+        hue.doubleValue = style.hue
+    }
+
+    @objc private func volumeStyleChanged(_ sender: NSSlider) {
+        guard let volume, volume.horosCanDrawFrame, let layer = selectedLayer, let label = selectedStructure,
+              volume.controller()?.viewer() === viewer, layer.key.phase == Int(volume.controller()?.curMovieIndex() ?? -1),
+              masks.hostLayer(layer.id)?.voxelKey == layer.voxelKey else { return }
+        let style = VolumeStructureStyle(brightness: brightness.doubleValue, contrast: contrast.doubleValue, hue: hue.doubleValue)
+        volume.structures.setStyle(style, layer: layer.id, label: label.value)
+        volume.cinematic?.invalidate()
+        volume.needsDisplay = true
+    }
+
+    @objc private func volumeVisibilityChanged(_ sender: NSButton) {
+        guard let volume, volume.horosCanDrawFrame, let layer = selectedLayer, volume.controller()?.viewer() === viewer,
+              layer.key.phase == Int(volume.controller()?.curMovieIndex() ?? -1), masks.hostLayer(layer.id)?.voxelKey == layer.voxelKey else { return }
+        let chosen = selectedStructure.map { [$0] } ?? shownLabels
+        let filter = sender === isolate ? Set(chosen.map(\.value)) : nil
+        if apply({ try masks.isolateInVolume(layer: layer.id, labels: filter) }) {
+            labelsTable.reloadData()
+            layersTable.reloadData()
+            Self.setEye(globalEye, visible: !masks.masksHidden, toolTip: NSLocalizedString("Show/Hide Masks", comment: ""))
+            updateVolumeControls()
+        }
     }
 
     private func updateTitle() {
@@ -314,11 +450,13 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
         listings += 1
         let listing = listings
         let series = masks.shownSeriesInstanceUID
-        listedSeries = series
-        guard let series else {
+        let owner = viewer?.currentImage()?.series
+        if series != listedSeries || owner !== listedOwner {
+            listedSeries = series
+            listedOwner = owner
             showSegmentations([])
-            return
         }
+        guard let series, let owner else { return }
         Task { [weak self] in
             let found: [IsiXSegmentationSummary]
             do {
@@ -327,7 +465,8 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
                 NSLog("Masks: the segmentations of series %@ could not be listed: %@", series, String(describing: error))
                 found = []
             }
-            guard let self, self.listings == listing else { return }
+            guard let self, self.listings == listing, self.masks.shownSeriesInstanceUID == series,
+                  self.viewer?.currentImage()?.series === owner else { return }
             self.showSegmentations(found.map(Self.row))
         }
     }
@@ -487,6 +626,113 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
 
     @objc private func groupChanged(_ sender: Any?) { reloadLabels() }
 
+    private func cancelLocation() {
+        lookup?.cancel()
+        lookup = nil
+        marker?.removeFromSuperview()
+    }
+
+    @objc private func locateLabel(_ sender: Any?) {
+        let row = labelsTable.clickedRow
+        locateLabel(at: row)
+    }
+
+    private func locateLabel(at row: Int) {
+        cancelLocation()
+        guard shownLabels.indices.contains(row), let layer = selectedLayer,
+              let viewer, !viewer.windowWillClose() else { NSSound.beep(); return }
+        let label = shownLabels[row].value
+        let phase = Int(viewer.curMovieIndex())
+        let cached = navigation
+        let worker = Task.detached(priority: .userInitiated) { () throws -> (MaskLabelNavigation, MaskLabelNavigation.Target?) in
+            let index: MaskLabelNavigation
+            if let cached, cached.matches(layer) { index = cached }
+            else { index = try MaskLabelNavigation(layer: layer) }
+            return (index, try index.target(label: label, layer: layer))
+        }
+        lookup = Task { [weak self] in
+            let result = await withTaskCancellationHandler {
+                try? await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled, let self, let (index, target) = result,
+                  let selectedLayer, index.matches(selectedLayer),
+                  let viewer = self.viewer, Int(viewer.curMovieIndex()) == phase,
+                  !viewer.windowWillClose(), self.shownLabels.contains(where: { $0.value == label }) else { return }
+            self.navigation = index
+            guard let target else { NSSound.beep(); return }
+            if phase != layer.key.phase {
+                guard (0..<Int(viewer.maxMovieIndex())).contains(layer.key.phase) else { NSSound.beep(); return }
+                viewer.setMovieIndex(Int16(layer.key.phase))
+            }
+            if !self.locate(layer: layer, column: target.column, row: target.row, slice: target.slice) {
+                NSSound.beep()
+            }
+        }
+    }
+
+    /// Work in native coordinates, independently of the viewer's scroll direction.
+    /// The pulse is an overlay, so hidden labels stay hidden, even during the jump.
+    @discardableResult
+    func locate(layer: MaskLayer, column: Int, row: Int, slice: Int) -> Bool {
+        guard let viewer, !viewer.windowWillClose(), let image = viewer.imageView(),
+              let current = masks.hostLayer(layer.id), current.voxelRevision == layer.voxelRevision,
+              current.key == layer.key, let laid = masks.navigationImages(layer: layer), laid.images.indices.contains(slice),
+              case let pix = laid.images[slice], case let index = laid.indices[slice],
+              (0..<pix.pwidth).contains(column), (0..<pix.pheight).contains(row) else { return false }
+        let wl = image.curWL, ww = image.curWW
+        ViewerSlices(viewer: viewer).show(index: image.flippedData ? laid.images.count - 1 - index : index, movingOthers: true, displays: false)
+        guard let view = viewer.imageView(), view.curImage == index, view.curDCM === pix else { return false }
+        if view.curWL != wl || view.curWW != ww { view.setWLWW(wl, ww) }
+        let origin = ViewTransform.openingOrigin(content: CGRect(x: column, y: row, width: 1, height: 1),
+                                                 width: pix.pwidth, height: pix.pheight,
+                                                 scale: view.scaleValue, pixelRatio: pix.pixelRatio)
+        view.setOriginX(origin.x, y: origin.y)
+        ViewerFusedPair.frame(with: viewer, fresh: false, leads: true)
+        if let target = layer.patientPosition(column: column, row: row, slice: slice) {
+            for window in NSApp.windows where window.isVisible {
+                if let mpr = window.windowController as? MPRController,
+                   mpr.viewer() === viewer, Int(mpr.curMovieIndex) == layer.key.phase {
+                    mpr.followMaskLocation(target)
+                } else if let ortho = window.windowController as? OrthogonalMPRViewer,
+                          ortho.viewer() === viewer, Int(ortho.curMovieIndex()) == layer.key.phase,
+                          let controller = ortho.controller, controller.originalView()?.curDCM != nil,
+                          controller.xReslicedView()?.curDCM != nil {
+                    controller.move(toAbsolutePosition: [target.x, target.y, target.z].map { NSNumber(value: $0) })
+                }
+            }
+        }
+        marker?.removeFromSuperview()
+        let pulse = MaskLocationMarker(frame: NSRect(x: view.bounds.midX - 18, y: view.bounds.midY - 18, width: 36, height: 36))
+        view.addSubview(pulse)
+        marker = pulse
+        Task { [weak pulse, weak view, weak pix] in
+            for _ in 0..<12 {
+                try? await Task.sleep(for: .milliseconds(75))
+                guard let pulse, pulse.superview != nil else { return }
+                if view?.curDCM !== pix || view?.origin != NSPoint(x: CGFloat(origin.x), y: CGFloat(origin.y)) { break }
+            }
+            pulse?.removeFromSuperview()
+        }
+        return true
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === layersTable.menu else { return }
+        menu.removeAllItems()
+        let row = layersTable.clickedRow
+        if layers.indices.contains(row) {
+            layersTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
+        guard let layer = selectedLayer, let viewer else { return }
+        addPulmonaryActions(to: menu, layer: layer, viewer: viewer)
+        addHepaticAndSpineActions(to: menu, layer: layer, viewer: viewer)
+        addSpineLevels(to: menu, layer: layer)
+        addRegionActions(to: menu, layer: layer)
+        addAortaAction(to: menu, layer: layer)
+    }
+
     /// Shows, or hides, the labels the search and the group list.
     @objc private func showListed(_ sender: Any?) { setListedLabels(visible: true) }
 
@@ -502,7 +748,8 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
     @objc private func loadClicked(_ sender: Any?) {
         let row = segmentationsTable.selectedRow
         guard job == nil, segmentationRows.indices.contains(row), let viewer,
-              let series = masks.shownSeriesInstanceUID else { return }
+              let series = masks.shownSeriesInstanceUID, series == listedSeries,
+              let owner = viewer.currentImage()?.series, owner === listedOwner else { return }
         let chosen = segmentationRows[row]
         guard !chosen.isLoaded else { return }
         let room = MaskLayerStore.maximumLayers - masks.hostLayers.count
@@ -513,37 +760,73 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
             return
         }
         let phase = Int(viewer.curMovieIndex())
+        guard let stack = viewer.pixList(phase) as? [DCMPix], !stack.isEmpty else { return }
         let uid = chosen.seriesInstanceUID
-        run(NSLocalizedString("Loading DICOM SEG…", comment: "Activity: a segmentation series read as mask layers of a 2D viewer"), { [weak self] job in
+        run(.load, named: NSLocalizedString("Loading DICOM SEG…", comment: "Activity: a segmentation series read as mask layers of a 2D viewer"), { [self, weak viewer] job in
+            // A 2D viewer can be reused without closing its window. Reject
+            // stale work even if the new volume has exactly the same shape.
+            // The panel may be closed meanwhile, to see the images: the layers
+            // are laid over them all the same.
+            @MainActor func checkedTarget() throws -> ViewerController {
+                guard let viewer, !viewer.windowWillClose() else { throw CancellationError() }
+                guard masks.shownSeriesInstanceUID == series, viewer.currentImage()?.series === owner,
+                      Int(viewer.curMovieIndex()) == phase, let shown = viewer.pixList(phase) as? [DCMPix],
+                      stack.elementsEqual(shown, by: { $0 === $1 }) else { throw MaskTargetChanged() }
+                return viewer
+            }
+            let destination = try checkedTarget()
             let read = try await IsiXPluginHost.shared.readSegmentation(seriesInstanceUID: uid, ontoSeries: series, phase: phase,
-                                                                        maximumLayers: room, job: job)
-            guard let self else { return }
+                                                                        maximumLayers: room, job: job, viewer: destination)
+            try ViewerMaskLayers.checkCancellation(job: job)
+            _ = try checkedTarget()
             var first: UUID?
-            for draft in read.drafts {
-                let id = try self.masks.add(draft).id.rawValue
-                self.masks.markRead(id, from: uid)
+            for (draft,metadata) in zip(read.drafts,read.metadata) {
+                let id = try masks.add(draft).id.rawValue
+                masks.markRead(id, from: uid, complete: !read.incomplete && read.drafts.count == 1, metadata: metadata)
                 // The labels come back as the user left them.
-                if let layer = self.masks.hostLayer(id) {
+                if let layer = masks.hostLayer(id) {
                     let restored = MaskPresentationStore.restoring(layer.labels, of: uid)
-                    if restored != layer.labels { try self.masks.update(id, labels: restored) }
+                    if restored != layer.labels { try masks.update(id, labels: restored) }
                 }
                 first = first ?? id
             }
-            if let first { self.selectedLayerID = first }
-            self.reloadAll()
+            if let first { selectedLayerID = first }
+            if !closed { reloadAll() }
+            var notices: [String] = []
             if read.incomplete {
-                self.inform(NSLocalizedString("Some segments were not loaded.", comment: "Masks panel: a segmentation needed more mask layers than the viewer had room for"),
-                            NSLocalizedString("They overlap other segments, and the viewer has no room for the layers they need.", comment: "Masks panel: why segments of a segmentation were left out"))
+                notices += [NSLocalizedString("Some segments were not loaded.", comment: "Masks panel: a segmentation needed more mask layers than the viewer had room for"),
+                            NSLocalizedString("They overlap other segments, and the viewer has no room for the layers they need.", comment: "Masks panel: why segments of a segmentation were left out")]
             }
-        }, failed: { [weak self] error in
-            if (error as? IsiXPluginError) == .dimensionMismatch {
-                self?.inform(NSLocalizedString("This segmentation does not lie on the images of this viewer.", comment: "Masks panel: the frames of a segmentation do not match the images of the series shown"),
-                             NSLocalizedString("Its frames do not match the size or the positions of the images the viewer shows.", comment: "Masks panel: why a segmentation could not be loaded"))
+            if read.undeclared > 0 {
+                notices += [NSLocalizedString("Some segments have no name in the file.", comment: "Masks panel: a segmentation holds segments it does not declare, or declares without a name"),
+                            String(format: NSLocalizedString("Segments without a name: %ld. Each one is shown as “Segment” and its number.", comment: "Masks panel: %ld is how many segments of the segmentation just loaded have no name; “Segment” is written so in every language"),
+                                   read.undeclared)]
+            }
+            if let message = notices.first { inform(message, notices.dropFirst().joined(separator: "\n")) }
+        }, failed: { [self] error in
+            if error is MaskTargetChanged {
+                inform(NSLocalizedString("The segmentation was not loaded.", comment: "Masks panel: the viewer shows other images than when the loading started"),
+                       NSLocalizedString("The images of the viewer changed while it was being read. Load it again to see it on the images shown now.", comment: "Masks panel: why a segmentation was not loaded; “it” is the segmentation"))
+            } else if (error as? IsiXPluginError) == .dimensionMismatch {
+                inform(NSLocalizedString("This segmentation does not lie on the images of this viewer.", comment: "Masks panel: the frames of a segmentation do not match the images of the series shown"),
+                       NSLocalizedString("Its frames do not match the size or the positions of the images the viewer shows.", comment: "Masks panel: why a segmentation could not be loaded"))
             } else {
-                self?.inform(NSLocalizedString("The segmentation could not be loaded.", comment: "Masks panel: a segmentation series could not be read as mask layers"),
-                             error.localizedDescription)
+                inform(NSLocalizedString("The segmentation could not be loaded.", comment: "Masks panel: a segmentation series could not be read as mask layers"),
+                       error.localizedDescription)
             }
         })
+    }
+
+    /// Keep the layer and its DICOM source links. Display smoothing and
+    /// opacity apply only to the rendered report.
+    func saveRegionLayer(_ id: UUID) {
+        // A closed panel that is still loading takes its place again, or it would go with the load.
+        if closed, let viewer { Self.show(for: viewer) }
+        guard let index = layers.firstIndex(where: { $0.id == id }) else { return }
+        layersTable.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        guard selectedLayer?.id == id else { return }
+        showWindow(nil)
+        saveClicked(nil)
     }
 
     @objc private func saveClicked(_ sender: Any?) {
@@ -567,30 +850,38 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
     private func save(_ id: UUID, encoding: IsiXSegmentationOptions.Encoding, description: String) {
         let trimmed = description.trimmingCharacters(in: .whitespacesAndNewlines)
         let options = IsiXSegmentationOptions(encoding: encoding, seriesDescription: trimmed.isEmpty ? nil : trimmed)
-        run(NSLocalizedString("Saving as DICOM SEG…", comment: "Activity: a mask layer written as a segmentation series of its study"), { [weak self] job in
-            guard let self else { return }
-            let uid = try await self.masks.save(IsiXMaskLayerID(rawValue: id), as: options, job: job)
+        // The panel stays until the layer is written, also when the viewer closes.
+        run(.save, named: NSLocalizedString("Saving as DICOM SEG…", comment: "Activity: a mask layer written as a segmentation series of its study"), { [self] job in
+            let labels = masks.hostLayer(id)?.labels
+            let uid = try await masks.save(IsiXMaskLayerID(rawValue: id), as: options, job: job)
             // A label map keeps the label values: loaded again, it shows them as they are now.
-            if encoding == .labelMap, let layer = self.masks.hostLayer(id) {
-                MaskPresentationStore.remember(layer.labels, of: uid)
+            if encoding == .labelMap, let labels = masks.hostLayer(id)?.labels ?? labels {
+                MaskPresentationStore.remember(labels, of: uid)
             }
-            self.refreshSegmentations()
-        }, failed: { [weak self] error in
-            self?.inform(NSLocalizedString("The mask could not be saved as DICOM SEG.", comment: "Masks panel: a mask layer could not be saved as a segmentation series"),
-                         error.localizedDescription)
+            if !closed { refreshSegmentations() }
+        }, failed: { [self] error in
+            inform(NSLocalizedString("The mask could not be saved as DICOM SEG.", comment: "Masks panel: a mask layer could not be saved as a segmentation series"),
+                   error.localizedDescription)
         })
     }
 
     /// Runs a load or a save, listed in Activity with its progress and a
     /// Cancel; one at a time.
-    private func run(_ name: String, _ work: @escaping @MainActor @Sendable (MaskJobProgress) async throws -> Void,
+    private func run(_ kind: MaskPanelWork, named name: String, _ work: @escaping @MainActor @Sendable (MaskJobProgress) async throws -> Void,
                      failed: @escaping @MainActor @Sendable (any Error) -> Void) {
         let job = MaskPanelJob()
         self.job = job
+        if kind.stopsWithViewer {
+            masks.closeHandler = { [weak self] in
+                job.cancel()
+                self?.jobTask?.cancel()
+            }
+        }
         spinner.startAnimation(nil)
         updateButtons()
         job.list(named: name) { [weak self] in self?.jobTask?.cancel() }
-        jobTask = Task { [weak self] in
+        // The panel is there until the job ends, closed or not, to tell how it did.
+        jobTask = Task {
             do {
                 try await work(job.progress)
             } catch is CancellationError {
@@ -599,24 +890,32 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
                 failed(error)
             }
             job.finish()
-            guard let self else { return }
+            masks.closeHandler = nil
             self.job = nil
-            self.jobTask = nil
-            self.spinner.stopAnimation(nil)
-            self.updateButtons()
+            jobTask = nil
+            spinner.stopAnimation(nil)
+            updateButtons()
+            letGo()
         }
     }
 
-    /// A sheet on the panel, or on the viewer while the panel is not shown.
+    /// A sheet on the panel, or on the viewer while the panel is not shown;
+    /// an alert of its own once the viewer has closed.
     private func inform(_ message: String, _ information: String) {
-        guard let host = window?.isVisible == true ? window : viewer?.window else {
-            NSLog("Masks: %@ %@", message, information)
-            return
+        if window?.isVisible == true, let window {
+            Self.alert(message, information).beginSheetModal(for: window, completionHandler: nil)
+        } else if let viewer, !viewer.windowWillClose(), let window = viewer.window {
+            Self.alert(message, information).beginSheetModal(for: window, completionHandler: nil)
+        } else {
+            onMainRunLoop { _ = ViewerMasksPanel.alert(message, information).runModal() }
         }
+    }
+
+    private static func alert(_ message: String, _ information: String) -> NSAlert {
         let alert = NSAlert()
         alert.messageText = message
         alert.informativeText = information
-        alert.beginSheetModal(for: host, completionHandler: nil)
+        return alert
     }
 
     // MARK: tables
@@ -635,6 +934,7 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard !reloading else { return }
+        if (notification.object as? NSTableView) === labelsTable { updateVolumeControls() }
         if (notification.object as? NSTableView) === layersTable {
             let row = layersTable.selectedRow
             selectedLayerID = layers.indices.contains(row) ? layers[row].id : nil
@@ -667,6 +967,11 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
         let name = Self.label("\(label.value)  \(label.name)")
         name.toolTip = label.group.map { "\(label.name) — \($0)" } ?? label.name
         let slider = opacitySlider(label.opacity ?? 1, action: #selector(labelOpacityChanged(_:)))
+        if let volumes = ventricularVolumes {
+            let amount = NSTextField(labelWithString: volumes.millilitres[label.value].map(Self.volumeText) ?? "—")
+            amount.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+            return Self.cell([eye, well, name, amount, slider])
+        }
         return Self.cell([eye, well, name, slider])
     }
 
@@ -712,6 +1017,8 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
         let globalRow = Self.row([globalEye, Self.label(NSLocalizedString("Opacity:", comment: "")), globalOpacity])
 
         Self.setUp(layersTable, columns: [(Column.layer, nil, 380)], source: self)
+        layersTable.menu = NSMenu()
+        layersTable.menu?.delegate = self
         layersTable.rowHeight = 24
         let layersScroll = Self.scroll(layersTable)
         layersScroll.heightAnchor.constraint(equalToConstant: 4 * 26 + 4).isActive = true
@@ -736,12 +1043,46 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
         hideButton.target = self
         hideButton.action = #selector(hideListed(_:))
         let filterRow = Self.row([searchField, groupPopUp])
-        let listedRow = Self.row([showButton, hideButton, Self.spacer()])
+        for button in [isolate, restore] {
+            button.target = self
+            button.action = #selector(volumeVisibilityChanged(_:))
+        }
+        isolate.toolTip = NSLocalizedString("Isolate the selected label or all listed labels if none is selected.", comment: "")
+        let listedRow = Self.row([showButton, hideButton, isolate, restore, Self.spacer()])
+        volumeControls.orientation = .horizontal
+        volumeControls.spacing = 6
+        volumeControls.addArrangedSubview(Self.header("VR"))
+        for (slider, symbol, title) in [
+            (brightness, "sun.max", NSLocalizedString("Brightness", comment: "")),
+            (contrast, "circle.lefthalf.filled", NSLocalizedString("Contrast", comment: "")),
+            (hue, "paintpalette", NSLocalizedString("Hue", comment: ""))
+        ] {
+            let icon = NSImageView()
+            icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+            icon.toolTip = title
+            slider.toolTip = title
+            slider.setAccessibilityLabel(title)
+            slider.target = self
+            slider.action = #selector(volumeStyleChanged(_:))
+            volumeControls.addArrangedSubview(icon)
+            volumeControls.addArrangedSubview(slider)
+            if slider !== brightness { slider.widthAnchor.constraint(equalTo: brightness.widthAnchor).isActive = true }
+        }
         Self.setUp(labelsTable, columns: [(Column.label, nil, 380)], source: self)
+        labelsTable.target = self
+        labelsTable.doubleAction = #selector(locateLabel(_:))
+        labelsTable.activate = { [weak self] row in self?.locateLabel(at: row) }
+        labelsTable.toolTip = NSLocalizedString("Go to Slice", comment: "Masks panel")
         labelsTable.rowHeight = 24
         let labelsScroll = Self.scroll(labelsTable)
-        labelsScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 150).isActive = true
+        let preferredHeight = labelsScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 150)
+        preferredHeight.priority = .defaultHigh
+        preferredHeight.isActive = true
         labelsScroll.setContentHuggingPriority(.init(1), for: .vertical)
+        ventricularSummary.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        ventricularSummary.setContentCompressionResistancePriority(.required, for: .vertical)
+        volumeNotice.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        volumeNotice.setContentCompressionResistancePriority(.required, for: .vertical)
 
         Self.setUp(segmentationsTable, columns: [
             (Column.description, NSLocalizedString("Series Description", comment: ""), 160),
@@ -776,7 +1117,7 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
             Self.header(NSLocalizedString("Layers", comment: "Masks panel: the mask layers laid over the series")),
             layersScroll, layerButtons,
             Self.header(NSLocalizedString("Labels", comment: "Masks panel: the labels of the layer chosen")),
-            filterRow, listedRow, labelsScroll,
+            filterRow, listedRow, ventricularSummary, labelsScroll, volumeControls, volumeNotice,
             Self.header(NSLocalizedString("Segmentations of this series", comment: "Masks panel: the segmentation series of the study that refer to the series shown")),
             segmentationsScroll, loadRow,
         ])
@@ -787,6 +1128,7 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
         for view in content.arrangedSubviews {
             view.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -24).isActive = true
         }
+        ventricularSummary.isHidden = true
         panel.contentView = content
     }
 
@@ -925,6 +1267,95 @@ final class ViewerMasksPanel: NSWindowController, NSWindowDelegate, NSTableViewD
     }
 }
 
+// MARK: - CT ventricular volumes
+
+private extension ViewerMasksPanel {
+    static func sideName(_ side: VentricularProfile.Side) -> String {
+        switch side {
+        case .left: NSLocalizedString("Left lateral ventricle", comment: "Ventricular mask")
+        case .right: NSLocalizedString("Right lateral ventricle", comment: "Ventricular mask")
+        case .midline: NSLocalizedString("Midline ventricles", comment: "Third and fourth ventricles")
+        }
+    }
+
+    static func volumeText(_ volume: Double) -> String {
+        volume.formatted(.number.precision(.fractionLength(0...4))) + " mL"
+    }
+
+    func updateVentricularProfile() {
+        let profile = selectedLayer.flatMap { layer in
+            VentricularProfile(layer: layer, modality: masks.navigationImages(layer: layer)?.images.first?.modalityString)
+        }
+        guard profile != ventricularProfile else { return }
+        ventricularTask?.cancel()
+        ventricularVolumes = nil
+        ventricularProfile = profile
+        ventricularSummary.isHidden = true
+        guard let profile, let layer = selectedLayer else { return }
+        ventricularTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let volumes = try? MaskLabelStatistics.ventricles(in: layer, profile: profile)
+            guard !Task.isCancelled else { return }
+            await self?.displayVentricularVolumes(volumes, profile: profile)
+        }
+    }
+
+    func displayVentricularVolumes(_ volumes: VentricularProfile.Measurements?, profile: VentricularProfile) {
+        guard profile == ventricularProfile, !Task.isCancelled,
+              let layer = selectedLayer, let live = masks.hostLayer(layer.id),
+              VentricularProfile(layer: live, modality: masks.navigationImages(layer: live)?.images.first?.modalityString) == profile
+        else { return }
+        ventricularSummary.isHidden = false
+        guard let volumes else {
+            ventricularSummary.stringValue = NSLocalizedString("Check the label map and spacing before measuring.", comment: "Ventricular mask")
+            return
+        }
+        ventricularVolumes = volumes
+        var lines = [VentricularProfile.Side.allCases.compactMap { side -> String? in
+            guard let amount = volumes.millilitres(for: side) else { return nil }
+            return Self.sideName(side) + " " + Self.volumeText(amount)
+        }.joined(separator: " · ")]
+        if let difference = volumes.leftMinusRight {
+            lines.append(NSLocalizedString("Left minus right", comment: "Ventricular mask, difference in volume")
+                         + " " + Self.volumeText(difference))
+        }
+        if !volumes.missing.isEmpty {
+            let numbers = volumes.missing.map(String.init).joined(separator: ", ")
+            lines.append(String(format: NSLocalizedString("Partial volumes. Missing labels %@", comment: "Ventricular mask"), numbers))
+        }
+        if volumes.touchesBoundary {
+            lines.append(NSLocalizedString("Mask at image boundary. Check head coverage.", comment: "Ventricular mask"))
+        }
+        if volumes.checkLaterality {
+            lines.append(NSLocalizedString("Check left and right against patient orientation.", comment: "Ventricular mask"))
+        }
+        ventricularSummary.stringValue = lines.filter { !$0.isEmpty }.joined(separator: "\n")
+        labelsTable.reloadData()
+    }
+}
+
+@MainActor private final class MaskLabelTable: NSTableView {
+    var activate: ((Int) -> Void)?
+    override func keyDown(with event: NSEvent) {
+        if (event.keyCode == 36 || event.keyCode == 76), selectedRow >= 0,
+           event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+            activate?(selectedRow)
+        } else { super.keyDown(with: event) }
+    }
+}
+
+@MainActor private final class MaskLocationMarker: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        let ring = NSBezierPath(ovalIn: bounds.insetBy(dx: 4, dy: 4))
+        NSColor.black.setStroke()
+        ring.lineWidth = 5
+        ring.stroke()
+        NSColor.systemYellow.setStroke()
+        ring.lineWidth = 2.5
+        ring.stroke()
+    }
+}
+
 // MARK: - The sheet of Save as DICOM SEG
 
 /// What the sheet asks before a layer is saved: the encoding, a label map
@@ -1046,5 +1477,238 @@ enum MaskPresentationStore {
         guard saved != changes else { return }
         saved = changes
         PreferencesSource.process.preferences.set(memory.propertyList, forKey: preferenceKey)
+    }
+}
+
+// MARK: - Structured report findings
+
+extension ViewerMasksPanel {
+    /// A report page is a rasterized document. Its contextual menu keeps
+    /// the original group order and does not change the document or the page.
+    static func addFindings(to menu: NSMenu, report: DCMView) {
+        guard report.is2DViewer(), let page = report.curDCM else { return }
+        guard DICOMSOPClass.isStructuredReport(page.sopClassUID) else { return }
+        guard let image = page.imageObj(), let study = image.series?.study?.studyInstanceUID, !study.isEmpty,
+              let instance = image.sopInstanceUID(), !instance.isEmpty, let path = page.srcFile else { return }
+        let findings = ReportSegmentReference.findings(at: URL(fileURLWithPath: path), study: study, instance: instance)
+        guard !findings.isEmpty else { return }
+        let title = NSLocalizedString("Show referenced segment", comment: "")
+        let submenu = NSMenu(title: title)
+        for finding in findings {
+            let action = ReportSegmentAction(report: report, page: page, finding: finding)
+            let item = submenu.addItem(withTitle: finding.title, action: #selector(ReportSegmentAction.show(_:)), keyEquivalent: "")
+            item.target = action
+            item.representedObject = action
+        }
+        menu.insertItem(.separator(), at: 0)
+        menu.insertItem(withTitle: title, action: nil, keyEquivalent: "", at: 0).submenu = submenu
+    }
+
+    fileprivate static func reveal(_ label: Int, in layer: MaskLayer, at target: MaskLabelNavigation.Target,
+                                   viewer: ViewerController) throws {
+        show(for: viewer)
+        guard let panel = panels[ObjectIdentifier(viewer)] else { throw ReportSegmentAction.Failure.changed }
+        panel.selectedLayerID = layer.id
+        panel.searchField.stringValue = ""
+        panel.groupPopUp.selectItem(at: 0)
+        panel.reloadAll()
+        guard let row = panel.shownLabels.firstIndex(where: { $0.value == label }),
+              panel.locate(layer: layer, column: target.column, row: target.row, slice: target.slice)
+        else { throw ReportSegmentAction.Failure.changed }
+        panel.labelsTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        panel.labelsTable.scrollRowToVisible(row)
+    }
+}
+
+@MainActor
+private final class ReportSegmentAction: NSObject {
+    enum Failure: Error { case missing, changed, noRoom }
+    private weak var report: DCMView?
+    private weak var page: DCMPix?
+    private let finding: ReportSegmentReference.Finding
+    private static var generation = 0
+
+    init(report: DCMView, page: DCMPix, finding: ReportSegmentReference.Finding) {
+        self.report = report
+        self.page = page
+        self.finding = finding
+    }
+
+    @objc func show(_ sender: NSMenuItem) {
+        Self.generation &+= 1
+        let generation = Self.generation
+        Task {
+            do {
+                try await open(generation)
+            } catch {
+                guard generation == Self.generation, let window = report?.window else { return }
+                let alert = NSAlert()
+                alert.messageText = NSLocalizedString("Show referenced segment", comment: "")
+                switch error as? Failure {
+                case .changed:
+                    alert.informativeText = NSLocalizedString("The study or source series changed. Select the finding again.", comment: "")
+                case .noRoom:
+                    alert.informativeText = NSLocalizedString("The viewer has no room for another mask layer.", comment: "")
+                default:
+                    alert.informativeText = NSLocalizedString("The segment or source image is missing or ambiguous.", comment: "")
+                }
+                alert.beginSheetModal(for: window, completionHandler: nil)
+            }
+        }
+    }
+
+    private func checkReport(_ generation: Int) throws {
+        guard generation == Self.generation, let page, report?.curDCM === page,
+              let viewer = report?.windowController() as? ViewerController, !viewer.windowWillClose(),
+              page.imageObj()?.isDeleted == false else { throw Failure.changed }
+        // The report can remain visible when the user activates a different
+        // study while the SEG header is being read. Check this before even
+        // opening the source series, as well as after decoding its masks.
+        if let front = NSApp.mainWindow?.windowController as? ViewerController,
+           front !== viewer, front.currentStudy() !== viewer.currentStudy() {
+            throw Failure.changed
+        }
+    }
+
+    private func open(_ generation: Int) async throws {
+        try checkReport(generation)
+        guard let link = finding.reference, let study = page?.imageObj()?.series?.study,
+              let uid = study.studyInstanceUID else { throw Failure.missing }
+        let series = study.series?.allObjects.compactMap { $0 as? DicomSeries } ?? []
+        // A multi-frame object may have many database rows, one per frame.
+        var files: [URL: String] = [:]
+        for candidate in series where candidate.seriesSOPClassUID == link.segment.sopClass {
+            for case let image as DicomImage in candidate.images ?? [] where image.sopInstanceUID() == link.segment.instance {
+                if let path = image.completePathWithNoDownloadAndLocalOnly(), let seriesUID = candidate.seriesDICOMUID {
+                    files[URL(fileURLWithPath: path)] = seriesUID
+                }
+            }
+        }
+        guard files.count == 1, let (file, segmentation) = files.first else { throw Failure.missing }
+        let object = await Task.detached(priority: .userInitiated) {
+            link.object(at: file, study: uid, series: segmentation)
+        }.value
+        try checkReport(generation)
+        guard let object else { throw Failure.missing }
+        let sources = series.filter { !$0.isDeleted && $0.seriesDICOMUID == object.sourceSeries }
+        guard sources.count == 1, let source = sources.first, source.study === study,
+              !source.images.isEmpty, link.source == nil || source.seriesSOPClassUID == link.source?.sopClass
+        else { throw Failure.missing }
+        let open = ViewerController.getDisplayed2DViewers()?.compactMap { $0 as? ViewerController }
+            .filter { $0.currentImage()?.series === source } ?? []
+        guard open.count <= 1 else { throw Failure.missing }
+        let viewer: ViewerController
+        if let existing = open.first {
+            viewer = existing
+        } else {
+            guard let browser = BrowserDatabaseSource.process.processGraph.currentBrowser,
+                  let images = browser.childrenArray(source), !images.isEmpty,
+                  let created = browser.viewerOpener.openViewer([images], movie: false, viewer: nil, keyImagesOnly: false)
+            else { throw Failure.missing }
+            browser.viewerOpener.tileOrShowViewers()
+            viewer = created
+        }
+        let start = Int(viewer.curMovieIndex())
+        func checkSource() throws {
+            try checkReport(generation)
+            guard !viewer.windowWillClose(), !viewer.horos_requestLoadingCancel,
+                  viewer.currentImage()?.series === source, Int(viewer.curMovieIndex()) == start,
+                  viewer.currentStudy() === study else { throw Failure.changed }
+            if let front = NSApp.mainWindow?.windowController as? ViewerController,
+               front !== viewer && front !== report?.windowController() as? ViewerController { throw Failure.changed }
+        }
+        while !viewer.isEverythingLoaded() {
+            try checkSource()
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        try checkSource()
+        var candidates = [Phase]()
+        for phase in 0..<max(1, Int(viewer.maxMovieIndex())) {
+            guard let grid = try? Phase(viewer: viewer, index: phase, source: source, object: object) else { continue }
+            candidates.append(grid)
+        }
+        let phases = candidates
+        let matching = await Task.detached(priority: .userInitiated) {
+            phases.compactMap { phase in
+                link.location(in: object, slices: phase.slices, spacing: phase.spacing).map { (phase, $0) }
+            }
+        }.value
+        try checkSource()
+        guard matching.count == 1, let (phase, location) = matching.first else { throw Failure.missing }
+        let masks = ViewerMaskLayers.of(viewer)
+        let key = MaskVolumeKey(studyInstanceUID: uid, seriesInstanceUID: object.sourceSeries,
+                                frameOfReferenceUID: object.frameOfReference, phase: phase.index)
+        func loaded() -> [MaskLayer] {
+            masks.hostLayers.filter { layer in
+                layer.key == key && layer.segmentationInstanceUID == link.segment.instance &&
+                layer.labels.contains { $0.value == link.number }
+            }
+        }
+        let available = loaded()
+        guard available.count <= 1 else { throw Failure.missing }
+        let existing = available.first
+        let result = try await Task.detached(priority: .userInitiated) { () throws -> (MaskLayer, MaskSegmentationLayer?, MaskLabelNavigation.Target) in
+            let mask: MaskLayer
+            let metadata: MaskSegmentationLayer?
+            if let existing {
+                mask = existing
+                metadata = nil
+            } else {
+                let read = try MaskSegmentationStorage.read(files: [file], name: "", columns: phase.columns,
+                                                            rows: phase.rows, slices: phase.slices)
+                let matches = read.layers.filter { $0.instanceUID == link.segment.instance &&
+                    $0.labels.contains { $0.value == link.number } }
+                guard !read.overlapped, matches.count == 1, let layer = matches.first else { throw Failure.missing }
+                mask = try MaskLayer(name: layer.name, key: key, volume: layer.volume, labels: layer.labels)
+                metadata = layer
+            }
+            let navigation = try MaskLabelNavigation(layer: mask)
+            guard let target = try navigation.target(label: link.number, layer: mask, slice: location.slice)
+            else { throw Failure.missing }
+            return (mask, metadata, target)
+        }.value
+        try checkSource()
+        guard try Phase(viewer: viewer, index: phase.index, source: source, object: object) == phase,
+              loaded().map(\.id) == available.map(\.id) else { throw Failure.changed }
+        let (mask, metadata, target) = result
+        let layer: MaskLayer
+        if let metadata {
+            guard masks.hostLayers.count < MaskLayerStore.maximumLayers else { throw Failure.noRoom }
+            let draft = try ViewerMaskLayers.drafts([metadata], phase: phase.index)[0]
+            let id = try masks.add(draft).id.rawValue
+            masks.markRead(id, from: segmentation, complete: false, metadata: metadata)
+            guard let attached = masks.hostLayer(id) else { throw Failure.changed }
+            layer = attached
+        } else {
+            layer = mask
+        }
+        if phase.index != start { viewer.setMovieIndex(Int16(phase.index)) }
+        viewer.window?.makeKeyAndOrderFront(nil)
+        try ViewerMasksPanel.reveal(link.number, in: layer, at: target, viewer: viewer)
+    }
+
+    private struct Phase: Sendable, Equatable {
+        let index: Int
+        let columns: Int
+        let rows: Int
+        let slices: [MaskSourceSlice]
+        let spacing: SIMD2<Double>
+
+        @MainActor init(viewer: ViewerController, index: Int, source: DicomSeries,
+                        object: ReportSegmentReference.Object) throws {
+            let grid = try ViewerMaskLayers.segmentationTarget(viewer: viewer, phase: index)
+            let pixels = (viewer.pixList(index) ?? []).compactMap { $0 as? DCMPix }
+            guard let first = pixels.first, grid.columns == object.description.columns, grid.rows == object.description.rows,
+                  first.pixelSpacingY > 0, first.pixelSpacingX > 0, pixels.allSatisfy({
+                      $0.imageObj()?.series === source && $0.frameofReferenceUID == object.frameOfReference &&
+                      $0.pwidth == grid.columns && $0.pheight == grid.rows &&
+                      $0.pixelSpacingX == first.pixelSpacingX && $0.pixelSpacingY == first.pixelSpacingY
+                  }) else { throw Failure.missing }
+            self.index = index
+            columns = grid.columns
+            rows = grid.rows
+            slices = grid.slices
+            spacing = SIMD2(first.pixelSpacingY, first.pixelSpacingX)
+        }
     }
 }

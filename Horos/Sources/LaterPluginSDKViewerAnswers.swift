@@ -92,9 +92,33 @@ enum LaterPluginSDKViewerAnswers {
 
     // MARK: The view
 
+    /// The commands of the ROI menu that later headers give the view too. A
+    /// menu asks the view before its window, whose controller does them.
+    private static let windowCommands = ["roiGetInfo:", "roiHistogram:"]
+
+    /// What the window of `view` says of the menu item of one of those
+    /// commands, disabled where its controller does not have it; nil for any
+    /// other item.
+    @MainActor static func windowValidates(_ item: NSMenuItem, of view: DCMView) -> Bool? {
+        guard let action = item.action, windowCommands.contains(NSStringFromSelector(action)) else { return nil }
+        guard let controller = view.windowController() as? NSObject, controller.responds(to: action) else { return false }
+        return (controller as AnyObject).validateMenuItem?(item) ?? true
+    }
+
     private static func view(_ types: Types) -> Int {
         let cls: AnyClass = DCMView.self
         var added = 0
+
+        for command in windowCommands {
+            added += add({ view, sender in
+                let handed = Handed(value: (view, sender))
+                onMainActorSync {
+                    let selector = NSSelectorFromString(command)
+                    guard let controller = handed.value.0.windowController() as? NSObject, controller.responds(to: selector) else { return }
+                    _ = controller.perform(selector, with: handed.value.1)
+                }
+            } as @convention(block) (DCMView, AnyObject?) -> Void, as: "-" + command, to: cls, types)
+        }
 
         // The 2D viewer the view is in, or nil in any other window.
         added += add({ view in

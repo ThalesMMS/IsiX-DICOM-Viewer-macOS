@@ -112,11 +112,20 @@ if 'DICOMCharacterSet.encoding(forDICOMCharacterSet: nil)' not in reader and not
 if 'characterSetWhenAbsent' not in reader:
     failures.append('the second reader in the indexer does not consult the choice')
 
+# The comments, which the application writes in the files too, and the Study ID
+# are texts of the file as the names are (FreeTextDecodingTests has the rule).
+for tag, key in (('studyComments', 'studyComments'), ('imageComments', 'seriesComments')):
+    if not re.search(r'set\(freeText\(DicomFileTag\.%s\), "%s"\)' % (tag, key), reader):
+        failures.append('the %s of a file are not read in its character sets' % key)
+if 'horos_studyIDs = freeText(DicomFileTag.studyID)' not in reader:
+    failures.append('the Study ID of a file is not read in its character sets')
+
 # --- what the table actually answers -------------------------------------------
 if table:
     # The module's table, compiled with a driver that asks it.
     DRIVER = '''
 import Foundation
+import IsiXDICOMFile
 let names = ["ISO_IR 100", "ISO_IR 144", "ISO_IR 192", "WINDOWS-1251",
              "CP1251", "windows-1251", "WINDOWS-1252", "GB18030"]
 for name in names { print("\\(name)\\t\\(DICOMCharacterSet.encoding(forDICOMCharacterSet: name))") }
@@ -130,12 +139,11 @@ print("cp1251\\t\\(CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CF
         main = Path(directory) / 'main.swift'
         main.write_text(DRIVER)
         binary = Path(directory) / 'charset'
-        # With the preferences module it reads the choice through.
-        modules = isix_modules.module_flags('IsiXPreferences', Path(directory) / 'modules')
-        build = subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', *modules, str(CHARACTER_SET), str(main), '-o', str(binary)],
+        modules = isix_modules.module_flags('IsiXDICOMFile', Path(directory) / 'modules')
+        build = subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', str(main), *modules, '-o', str(binary)],
                                capture_output=True, text=True)
         if build.returncode != 0:
-            failures.append('the table does not compile on its own:\n%s' % build.stderr[-1200:])
+            failures.append('the driver of the table does not compile:\n%s' % build.stderr[-1200:])
         else:
             run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=120)
             answers = dict(line.split('\t', 1) for line in run.stdout.splitlines() if '\t' in line)

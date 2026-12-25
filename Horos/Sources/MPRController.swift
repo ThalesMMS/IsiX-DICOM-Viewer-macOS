@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXDICOMFile
 import IsiXImaging
 import IsiXPreferences
 import UniformTypeIdentifiers
@@ -79,6 +80,8 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
     nonisolated static let planesLayoutZoomSync = ForcedPreference(ReconstructionPreferences.syncsZoomLevelMPR, to: true)
     /// Sync Zoom turned on and the end of a pinch bring the planes to one zoom.
     private(set) lazy var zoomSync = MPRZoomSynchronizer(window: self)
+    /// Whether one of the planes fills the window.
+    let paneZoom = ReconstructionPaneZoom()
 
     // MARK: - Outlets
 
@@ -127,6 +130,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
     /// Japanese MPR nibs stay as they are.
     private var seriesPopupView: NSView?
     private var seriesPopup: NSPopUpButton?
+    private var heldSourceSeries: [DicomSeries]?
 
     /// Sync item: the last centre sent, and whether the MPR is moving to
     /// follow a 2D viewer (it does not send that move back).
@@ -146,6 +150,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
     private var redoQueue: NSMutableArray?
     private(set) var pressInPlane = false // A press in a plane under way: see planePressBegan().
     private weak var pressEntry: AnyObject?
+    let roiDeletions = ReconstructionROIDeletions()
 
     /// viewer2D and fusedViewer2D: assigned, not retained; each viewer clears its field as it is released (UnretainedViewers).
     private unowned(unsafe) var viewer2D: ViewerController? = nil
@@ -163,6 +168,9 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
     unowned(unsafe) var _originalPix: DCMPix? = nil
     var volumeDataStorage = [Unretained<NSData>](repeating: Unretained(object: nil), count: Int(MAX4D))
     private var avoidReentry = false
+    /// The plane that had the focus last, which it says itself.
+    weak var lastSelectedPlane: MPRDCMView?
+    private weak var planeFollowedWhileTyping: MPRDCMView?
 
     // Instance variables that only older copies of the headers of the former
     // Horos and OsiriX plugin SDK declare, which a plugin built with one reads
@@ -376,7 +384,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
     @objc public dynamic var curMovieIndex: Int32 {
         get { return _curMovieIndex }
-        set { self.setCurMovieIndexValue(newValue) }
+        set { self.setCurMovieIndexValue(newValue); titleFollows(time: Int(_curMovieIndex)) }
     }
 
     @objc public dynamic var maxMovieIndex: Int32 {
@@ -429,7 +437,11 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
     @objc public dynamic var movieRate: Float {
         get { return _movieRate }
-        set { _movieRate = newValue }
+        set {
+            _movieRate = newValue
+            movieTimer = CinePlayback.updateRate(newValue, timer: movieTimer, target: self,
+                                                 selector: #selector(performMovieAnimation(_:)))
+        }
     }
 
     @objc public dynamic var lowLOD: Bool {
@@ -478,45 +490,30 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
     @objc public dynamic var colorAxis1: NSColor! {
         get { return _colorAxis1 }
         set {
-            _colorAxis1 = newValue
+            _colorAxis1 = ReconstructionAxisColour.chosen(newValue, over: _colorAxis1, axis: 1, in: self.preferenceStore)
             mprView1?.needsDisplay = true
             mprView2?.needsDisplay = true
             mprView3?.needsDisplay = true
-
-            self.preferenceStore.set(Float(_colorAxis1?.redComponent ?? 0), for: ReconstructionPreferences.mprAxis1Red)
-            self.preferenceStore.set(Float(_colorAxis1?.greenComponent ?? 0), for: ReconstructionPreferences.mprAxis1Green)
-            self.preferenceStore.set(Float(_colorAxis1?.blueComponent ?? 0), for: ReconstructionPreferences.mprAxis1Blue)
-            self.preferenceStore.set(Float(_colorAxis1?.alphaComponent ?? 0), for: ReconstructionPreferences.mprAxis1Alpha)
         }
     }
 
     @objc public dynamic var colorAxis2: NSColor! {
         get { return _colorAxis2 }
         set {
-            _colorAxis2 = newValue
+            _colorAxis2 = ReconstructionAxisColour.chosen(newValue, over: _colorAxis2, axis: 2, in: self.preferenceStore)
             mprView1?.needsDisplay = true
             mprView2?.needsDisplay = true
             mprView3?.needsDisplay = true
-
-            self.preferenceStore.set(Float(_colorAxis2?.redComponent ?? 0), for: ReconstructionPreferences.mprAxis2Red)
-            self.preferenceStore.set(Float(_colorAxis2?.greenComponent ?? 0), for: ReconstructionPreferences.mprAxis2Green)
-            self.preferenceStore.set(Float(_colorAxis2?.blueComponent ?? 0), for: ReconstructionPreferences.mprAxis2Blue)
-            self.preferenceStore.set(Float(_colorAxis2?.alphaComponent ?? 0), for: ReconstructionPreferences.mprAxis2Alpha)
         }
     }
 
     @objc public dynamic var colorAxis3: NSColor! {
         get { return _colorAxis3 }
         set {
-            _colorAxis3 = newValue
+            _colorAxis3 = ReconstructionAxisColour.chosen(newValue, over: _colorAxis3, axis: 3, in: self.preferenceStore)
             mprView1?.needsDisplay = true
             mprView2?.needsDisplay = true
             mprView3?.needsDisplay = true
-
-            self.preferenceStore.set(Float(_colorAxis3?.redComponent ?? 0), for: ReconstructionPreferences.mprAxis3Red)
-            self.preferenceStore.set(Float(_colorAxis3?.greenComponent ?? 0), for: ReconstructionPreferences.mprAxis3Green)
-            self.preferenceStore.set(Float(_colorAxis3?.blueComponent ?? 0), for: ReconstructionPreferences.mprAxis3Blue)
-            self.preferenceStore.set(Float(_colorAxis3?.alphaComponent ?? 0), for: ReconstructionPreferences.mprAxis3Alpha)
         }
     }
 
@@ -580,9 +577,12 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
         emptyPix?.originIsFirstPixelCentre = MPRPlaneRules.originIsFirstPixelCentre
         emptyPix?.imageObjectID = oP?.imageObjectID
+        emptyPix?.anatomicalOrientation = DCMPix.orientationOfVolume(viewer()?.pixList(), first: oP)
         emptyPix?.displayInverted = oP?.displayInverted ?? false
         emptyPix?.srcFile = oP?.srcFile
-        emptyPix?.annotationsDictionary = oP?.annotationsDictionary
+        emptyPix?.takeAnnotations(from: oP, placed: false)
+        emptyPix?.takeValueUnit(from: oP)
+        ReconstructionWindowLevel.giveDefaultWindow(of: pixListStorage[0].object?.firstObject as? DCMPix ?? oP, to: emptyPix)
 
         return emptyPix
     }
@@ -603,7 +603,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
         self.isInitializing = true
         self.viewer2D = viewer
-        UnretainedViewers.note(self, keeps: viewer) { $0.viewer2D = nil; $0.forgetViewerSeries() }
+        UnretainedViewers.note(self, keeps: viewer) { $0.viewer2D = nil; if $0.heldSourceSeries == nil { $0.forgetViewerSeries() } }
         self.keptViewerGraph = viewer?.sessionGraph
         self.capturePlaneStateLocation()
 
@@ -844,16 +844,17 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
     private dynamic func delayedFullLODRendering(_ sender: Any?) {
         if self.horos_windowWillClose { return }
 
-        if (hiddenVRView?.lowResLODFactor ?? 0) > 1 || sender != nil {
-            _lowLOD = false
+        // The interaction is over: each one turns its coarser resolution on
+        // itself, and what follows it (a thicker slab, another projection) is
+        // reconstructed in full, for nothing redraws the planes after it.
+        _lowLOD = false
 
+        if (hiddenVRView?.lowResLODFactor ?? 0) > 1 || sender != nil {
             if let view = sender as? MPRDCMView {
                 self.finishScroll(of: view)
             } else {
                 self.updateViewsAccordingToFrame(sender)
             }
-
-            _lowLOD = true
         }
     }
 
@@ -886,23 +887,36 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
         }
 
         let view = win?.firstResponder
+        // A field being typed in ends its edition, with what was typed so
+        // far, when its editor loses the focus: it keeps it, and the plane the
+        // others follow is said instead of selected.
+        let isTyping = (view as? NSText)?.isFieldEditor == true
+        defer { planeFollowedWhileTyping = nil }
 
         if mprView1 !== kept { mprView1?.camera?.forceUpdate = true }
         if mprView2 !== kept { mprView2?.camera?.forceUpdate = true }
         if mprView3 !== kept { mprView3?.camera?.forceUpdate = true }
 
         if let sender = sender {
-            self.window?.makeFirstResponder(sender as? NSResponder)
+            if isTyping {
+                planeFollowedWhileTyping = sender as? MPRDCMView
+            } else {
+                self.window?.makeFirstResponder(sender as? NSResponder)
+            }
             (sender as AnyObject).restoreCamera?()
             (sender as AnyObject).updateViewMPR?()
         } else {
             let selectedView = self.selectedView()
-            self.window?.makeFirstResponder(selectedView)
+            if isTyping {
+                planeFollowedWhileTyping = selectedView
+            } else {
+                self.window?.makeFirstResponder(selectedView)
+            }
             selectedView?.restoreCamera()
             selectedView?.updateViewMPR()
         }
 
-        if let view = view {
+        if let view = view, !isTyping {
             self.window?.makeFirstResponder(view)
         }
 
@@ -923,6 +937,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
     }
 
     public override dynamic func windowDidBecomeKey(_ notification: Notification) {
+        super.windowDidBecomeKey(notification)
         NSLog("MPRController windowDidBecomeKey")
     }
 
@@ -1006,15 +1021,12 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
     }
 
     private func applyViewsPosition() {
+        paneZoom.layoutReplaced()
         var r: NSRect
-        let s = viewer2D?.get3DViewerScreen(viewer2D)
-
-        let portrait: Bool
-        if (s?.frame.size.height ?? 0) > (s?.frame.size.width ?? 0) {
-            portrait = true
-        } else {
-            portrait = false
-        }
+        let shownWindow = self.horos_FullScreenOn ? self.horos_FullScreenWindow : self.window
+        let portrait = MPRPlaneRules.laysOutForPortrait(windowScreen: shownWindow?.screen?.frame.size,
+                                                        viewerScreen: viewer2D?.get3DViewerScreen(viewer2D)?.frame.size,
+                                                        isOpening: isInitializing)
 
         verticalSplit?.translatesAutoresizingMaskIntoConstraints = true
         horizontalSplit?.translatesAutoresizingMaskIntoConstraints = true
@@ -1201,6 +1213,17 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
         return false
     }
 
+    /// The planes and renderer own the old volume through PreviousSeriesHold.
+    /// Keep the series menu anchored to those phases and stop sending point,
+    /// phase or synchronization edits to the viewer taking on a new series.
+    func detachSource(_ source: ViewerController) {
+        guard viewer2D === source else { return }
+        heldSourceSeries = displayedSeries()
+        PatientCrosshairController.shared.clear(owner: self)
+        viewer2D = nil
+        hiddenVRController?.viewer2DStorage = nil
+    }
+
     @objc(CloseViewerNotification:)
     private dynamic func CloseViewerNotification(_ note: Notification!) {
         if PreviousSeriesHold.window(self, keepsSeriesReleasedBy: note) { return }
@@ -1270,13 +1293,15 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
     @objc(propagateWLWW:)
     public dynamic func propagateWLWW(_ sender: MPRDCMView!) {
-        mprView1?.setWLWW(sender?.curWL ?? 0, sender?.curWW ?? 0)
-        mprView2?.setWLWW(sender?.curWL ?? 0, sender?.curWW ?? 0)
-        mprView3?.setWLWW(sender?.curWL ?? 0, sender?.curWW ?? 0)
+        // In volume rendering a plane's window is not the volume's, which its camera holds.
+        guard _clippingRangeMode != 0 else { return }
+        ReconstructionWindowLevel.show(level: sender?.curWL ?? 0, width: sender?.curWW ?? 0, in: [mprView1, mprView2, mprView3])
+    }
 
-        mprView1?.camera?.wl = sender?.curWL ?? 0; mprView1?.camera?.ww = sender?.curWW ?? 0
-        mprView2?.camera?.wl = sender?.curWL ?? 0; mprView2?.camera?.ww = sender?.curWW ?? 0
-        mprView3?.camera?.wl = sender?.curWL ?? 0; mprView3?.camera?.ww = sender?.curWW ?? 0
+    /// Whether the other planes are cut again through the centre of `plane`:
+    /// the one with the focus, or the one an update names while a text field has it.
+    private func leadsOtherPlanes(_ plane: MPRDCMView) -> Bool {
+        plane.isKeyView || plane === planeFollowedWhileTyping
     }
 
     @objc(computeCrossReferenceLines:)
@@ -1290,7 +1315,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
         }
 
         // Center other views on the sender view
-        if let sender = sender, sender.isKeyView == true && avoidReentry == false {
+        if let sender = sender, self.leadsOtherPlanes(sender) && avoidReentry == false {
             avoidReentry = true
 
             var x: Float, y: Float, z: Float
@@ -1507,7 +1532,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
             tag = (((note?.userInfo as NSDictionary?)?.value(forKey: "toolIndex")) as AnyObject?)?.intValue ?? 0
         }
 
-        if tag >= 0 {
+        if tag >= 0 && !ToolModeCapability.needs2DViewer(toolMode: tag) {
             toolsMatrix?.selectCell(withTag: tag)
             let tool = ToolMode(rawValue: Int16(truncatingIfNeeded: Int32(truncatingIfNeeded: tag)))!
             self.setToolIndex(tool)
@@ -1600,25 +1625,21 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
     @IBAction @objc(roiDeleteAll:)
     private dynamic func roiDeleteAll(_ sender: Any!) {
-        self.add(toUndoQueue: "roi")
+        guard let view = self.selectedView() else { return }
 
-        let s = self.selectedView()
+        view.stopROIEditingForce(true)
 
-        s?.stopROIEditingForce(true)
-
-        let roiListCopy = (s?.curRoiList?.copy() as? NSArray) ?? NSArray()
-
-        for case let r as ROI in roiListCopy {
-            viewer2D?.delete(r.parent)
+        roiDeletions.recording(on: view, in: self) {
+            // The points marked are those of the phase the planes show, which need not be the 2D viewer's.
+            ReconstructionPlaneROIs.deleteUnlocked(in: view) { point in viewer2D.map { MPRSourcePoint.remove(point, from: $0, phase: Int(_curMovieIndex)) } }
+            view.planeROIs.removeUnlocked() // Those of the view's other planes do not come back either.
         }
-        s?.planeROIs.removeAll() // All of the view's ROIs: those of its other planes do not come back either.
-        s?.curRoiList?.removeAllObjects()
 
-        s?.setIndex(s?.curImage ?? 0)
+        self.showSeriesPoints()
+    }
 
-        mprView1?.detect2DPointInThisSlice()
-        mprView2?.detect2DPointInThisSlice()
-        mprView3?.detect2DPointInThisSlice()
+    func showSeriesPoints() {
+        for plane in [mprView1, mprView2, mprView3] { plane?.detect2DPointInThisSlice() }
     }
 
     // MARK: - Remembered planes
@@ -1698,8 +1719,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
     @objc(prepareObjectForUndo:)
     public dynamic func prepareObject(forUndo string: String!) -> Any! {
-        // The ROI undo stays disabled, as before.
-
+        // A deletion of ROIs makes its own entry (ReconstructionROIDeletion); no other edit of them has one.
         if string == "mprCamera" {
             let cameras = NSMutableArray()
 
@@ -1713,7 +1733,9 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
             angleMPRs.add(NSNumber(value: mprView2?.angleMPR ?? 0))
             angleMPRs.add(NSNumber(value: mprView3?.angleMPR ?? 0))
 
-            return NSDictionary(objects: [string as Any, cameras, angleMPRs], forKeys: ["type" as NSString, "cameras" as NSString, "angleMPRs" as NSString])
+            // With the thickness of the slab, at the start of which the cameras are.
+            return NSDictionary(objects: [string as Any, cameras, angleMPRs, NSNumber(value: ReconstructionSlab.inCameraUnits(_clippingRangeThickness, self.preferenceStore))],
+                                forKeys: ["type" as NSString, "cameras" as NSString, "angleMPRs" as NSString, "slab" as NSString])
         }
 
         return nil
@@ -1724,17 +1746,19 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
         if (u?.count ?? 0) > 0 {
             let last = u.lastObject as? NSDictionary
             if (last?.object(forKey: "type") as? String) == "mprCamera" {
-                let cameras = last?.object(forKey: "cameras") as? NSArray
-
-                mprView1?.camera = cameras?.object(at: 0) as? Camera
-                mprView2?.camera = cameras?.object(at: 1) as? Camera
-                mprView3?.camera = cameras?.object(at: 2) as? Camera
-
-                let angleMPRs = last?.object(forKey: "angleMPRs") as? NSArray
-
-                mprView1?.angleMPR = (angleMPRs?.object(at: 0) as AnyObject?)?.floatValue ?? 0
-                mprView2?.angleMPR = (angleMPRs?.object(at: 1) as AnyObject?)?.floatValue ?? 0
-                mprView3?.angleMPR = (angleMPRs?.object(at: 2) as AnyObject?)?.floatValue ?? 0
+                let cameras = last?.object(forKey: "cameras") as? [Camera], angleMPRs = last?.object(forKey: "angleMPRs") as? [NSNumber]
+                let slab = ReconstructionSlab.inCameraUnits(_clippingRangeThickness, self.preferenceStore), slabThen = (last?.object(forKey: "slab") as? NSNumber)?.doubleValue ?? slab
+                for (index, plane) in [mprView1, mprView2, mprView3].enumerated() {
+                    plane?.camera = cameras?[index]
+                    // The thickness on screen stays too, about the middle of the slab of that time.
+                    ReconstructionSlab.keepMiddle(of: plane?.camera, from: slabThen, to: slab)
+                    // The phase on screen stays: the entry has that of its time,
+                    // and the hidden view would render the planes in it.
+                    plane?.camera?.movieIndexIn4D = Int(_curMovieIndex)
+                    plane?.angleMPR = angleMPRs?[index].floatValue ?? 0
+                }
+                // The window stays too: the one the projections show, and so does their export, or the volume's.
+                ReconstructionWindowLevel.giveToCameras(of: [mprView1, mprView2, mprView3], inVolumeRendering: _clippingRangeMode == 0)
 
                 self.updateViewsAccordingToFrame(nil)
             }
@@ -1745,6 +1769,10 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
     @IBAction public override dynamic func redo(_ sender: Any!) {
         self.planePressEnded()
+        while let deletion = redoQueue?.lastObject as? ReconstructionROIDeletion {
+            redoQueue?.removeLastObject()
+            if deletion.redo(in: self) { undoQueue?.add(deletion); return }
+        }
         if (redoQueue?.count ?? 0) > 0 {
             let obj = self.prepareObject(forUndo: (redoQueue?.lastObject as? NSDictionary)?.object(forKey: "type") as? String)
 
@@ -1760,6 +1788,10 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
     @IBAction public override dynamic func undo(_ sender: Any!) {
         self.planePressEnded()
+        while let deletion = undoQueue?.lastObject as? ReconstructionROIDeletion {
+            undoQueue?.removeLastObject()
+            if deletion.undo(in: self) { redoQueue?.add(deletion); return }
+        }
         if (undoQueue?.count ?? 0) > 0 {
             let obj = self.prepareObject(forUndo: (undoQueue?.lastObject as? NSDictionary)?.object(forKey: "type") as? String)
 
@@ -1782,9 +1814,12 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
         }
     }
 
-    public override dynamic func add(toUndoQueue string: String!) {
+    public override dynamic func add(toUndoQueue string: String!) { self.pushUndoEntry(self.prepareObject(forUndo: string)) }
+
+    /// An entry on the undo queue, which keeps the last UndoQueueSize (none at 0).
+    func pushUndoEntry(_ entry: Any?) {
         let size = self.preferenceStore[ReconstructionPreferences.undoQueueSize]
-        guard size > 0, let entry = self.prepareObject(forUndo: string) else { return }
+        guard size > 0, let entry else { return }
         undoQueue?.add(entry)
         if (undoQueue?.count ?? 0) > size { undoQueue?.removeObject(at: 0) }
         // Something new to undo: what was undone before it is no longer what a redo would bring back. A press settles it at its end.
@@ -1908,31 +1943,21 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
     @objc(applyWLWWForString:)
     public dynamic func applyWLWW(for menuString: String!) {
         if menuString == NSLocalizedString("Other", comment: "") {
-        } else if menuString == NSLocalizedString("Default WL & WW", comment: "") {
-            let first = pixListStorage[0].object?.object(at: 0) as? DCMPix
-            mprView1?.setWLWW(first?.savedWL ?? 0, first?.savedWW ?? 0)
-            mprView2?.setWLWW(first?.savedWL ?? 0, first?.savedWW ?? 0)
-            mprView3?.setWLWW(first?.savedWL ?? 0, first?.savedWW ?? 0)
-        } else if menuString == NSLocalizedString("Full dynamic", comment: "") {
-            mprView1?.setWLWW(0, 0)
-            mprView2?.setWLWW(0, 0)
-            mprView3?.setWLWW(0, 0)
+        } else if (NSApplication.shared.currentEvent?.modifierFlags ?? []).contains(.shift), ReconstructionWindowLevel.isPreset(menuString) {
+            self.beginDeleteWLWWSheet(forPreset: menuString ?? "")
         } else {
-            if (NSApplication.shared.currentEvent?.modifierFlags ?? []).contains(.shift) {
-                self.beginDeleteWLWWSheet(forPreset: menuString ?? "")
-            } else {
-                let value = ReconstructionPreferences.preset(menuString, of: ImagePresetPreferences.windowLevelPresets, in: self.preferenceStore)
-                let wl = Float(value?.level ?? 0), ww = Float(value?.width ?? 0)
-
-                mprView1?.setWLWW(wl, ww)
-                mprView2?.setWLWW(wl, ww)
-                mprView3?.setWLWW(wl, ww)
-            }
+            self.applyWindow(named: menuString)
         }
 
         self.wlwwPopup()?.menu?.item(at: 0)?.title = menuString ?? ""
 
         curWLWWMenu = menuString
+    }
+
+    /// The window of a name of the WL/WW menu, chosen there or by its hot key in a plane.
+    func applyWindow(named name: String!) {
+        let window = ReconstructionWindowLevel.window(named: name, of: pixListStorage[0].object?.firstObject as? DCMPix, in: self.preferenceStore)
+        ReconstructionWindowLevel.apply(window, inVolumeRendering: _clippingRangeMode == 0, to: [mprView1, mprView2, mprView3])
     }
 
     // MARK: - CLUTs
@@ -1982,9 +2007,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
             mprView2?.setCLUT(nil, nil, nil)
             mprView3?.setCLUT(nil, nil, nil)
 
-            mprView1?.setIndex(mprView1?.curImage ?? 0)
-            mprView2?.setIndex(mprView2?.curImage ?? 0)
-            mprView3?.setIndex(mprView3?.curImage ?? 0)
+            ReconstructionRedraw.redraw([mprView1, mprView2, mprView3])
         }
 
         if str == NSLocalizedString("No CLUT", comment: "") {
@@ -2007,9 +2030,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
                 mprView2?.setCLUT(nil, nil, nil)
                 mprView3?.setCLUT(nil, nil, nil)
 
-                mprView1?.setIndex(mprView1?.curImage ?? 0)
-                mprView2?.setIndex(mprView2?.curImage ?? 0)
-                mprView3?.setIndex(mprView3?.curImage ?? 0)
+                ReconstructionRedraw.redraw([mprView1, mprView2, mprView3])
 
                 if str as NSString !== curCLUTMenu as NSString? {
                     curCLUTMenu = str
@@ -2043,9 +2064,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
                     mprView2?.setCLUT(&red, &green, &blue)
                     mprView3?.setCLUT(&red, &green, &blue)
 
-                    mprView1?.setIndex(mprView1?.curImage ?? 0)
-                    mprView2?.setIndex(mprView2?.curImage ?? 0)
-                    mprView3?.setIndex(mprView3?.curImage ?? 0)
+                    ReconstructionRedraw.redraw([mprView1, mprView2, mprView3])
 
                     if str as NSString !== curCLUTMenu as NSString? {
                         curCLUTMenu = str
@@ -2155,9 +2174,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
             mprView2?.pix?.transferFunction = nil
             mprView3?.pix?.transferFunction = nil
 
-            mprView1?.setIndex(mprView1?.curImage ?? 0)
-            mprView2?.setIndex(mprView2?.curImage ?? 0)
-            mprView3?.setIndex(mprView3?.curImage ?? 0)
+            ReconstructionRedraw.redraw([mprView1, mprView2, mprView3])
         } else {
             if let aOpacity = ReconstructionPreferences.preset(str, of: ImagePresetPreferences.opacityTables, in: self.preferenceStore) {
                 if curOpacityMenu as NSString? !== str as NSString? {
@@ -2175,9 +2192,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
                 mprView3?.pix?.transferFunction = table as Data
             }
 
-            mprView1?.setIndex(mprView1?.curImage ?? 0)
-            mprView2?.setIndex(mprView2?.curImage ?? 0)
-            mprView3?.setIndex(mprView3?.curImage ?? 0)
+            ReconstructionRedraw.redraw([mprView1, mprView2, mprView3])
         }
     }
 
@@ -2219,20 +2234,9 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
             }
         }
 
-        // Correct slice position according to slice center (VR: position is the beginning of the slice)
-        let v = self.selectedView()
-        let position = v?.camera?.position
-        var cos = [Float](repeating: 0, count: 9)
-        v?.pix?.orientation(&cos)
-
-        let halfthicknessChange = Float((Double(previousThickness - _clippingRangeThickness) / 2.0) * Double(self.preferenceStore[VolumeRenderingPreferences.superSampling]))
-
-        v?.camera?.position = Point3D.point(withX: (position?.x ?? 0) + halfthicknessChange * cos[6],
-                                            y: (position?.y ?? 0) + halfthicknessChange * cos[7],
-                                            z: (position?.z ?? 0) + halfthicknessChange * cos[8])
-        v?.camera?.focalPoint = Point3D.point(withX: (v?.camera?.position?.x ?? 0) + cos[6],
-                                              y: (v?.camera?.position?.y ?? 0) + cos[7],
-                                              z: (v?.camera?.position?.z ?? 0) + cos[8])
+        // The three planes, each along its own normal, whichever view has the focus: with a text field in it none would centre the others.
+        let slab = ReconstructionSlab.inCameraUnits(f, self.preferenceStore), previousSlab = ReconstructionSlab.inCameraUnits(previousThickness, self.preferenceStore)
+        for plane in [mprView1, mprView2, mprView3] { ReconstructionSlab.keepMiddle(of: plane?.camera, from: previousSlab, to: slab) }
 
         // Update all views
         mprView1?.restoreCamera()
@@ -2331,6 +2335,8 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
             mprView3?.vrView?.setBlendingWLWW(bpWL, bpWW)
         }
         mprView3?.updateViewMPR(onLoading: isInitializing)
+        // Every projection shows the first plane's window now: so do their cameras.
+        if _clippingRangeMode != 0 { ReconstructionWindowLevel.giveToCameras(of: [mprView1, mprView2, mprView3]) }
     }
 
     // MARK: - Export
@@ -2367,6 +2373,8 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
             v = mprView3
         }
 
+        // Typing in a field of the bar leaves the plane selected before.
+        if v == nil, (win?.firstResponder as? NSText)?.isFieldEditor == true { v = lastSelectedPlane }
         if v == nil { v = mprView3 }
 
         return v
@@ -2423,6 +2431,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
         c1 = mprView1?.camera?.copy() as? Camera
         c2 = mprView2?.camera?.copy() as? Camera
         c3 = mprView3?.camera?.copy() as? Camera
+        let shownPhase = _curMovieIndex
 
         mprView3?.viewExport = -1
         mprView2?.viewExport = -1
@@ -2431,7 +2440,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
         if tag != 0 {
             let savedLOD = _LOD
 
-            let producedFiles = NSMutableArray()
+            let batch = SeriesExportBatch()
 
             // A batch or a rotation moves the plane of the exported view, and
             // -updateViewMPR takes the ROIs out of a view whose plane moves.
@@ -2511,20 +2520,32 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
                 }
             }
 
+            // An image of a series: the file written, or nil, which ends the
+            // series. The user is told once, when it has ended.
+            let writeImage = { () -> String? in
+                if self.dcmFormat != 0 { return (self.curExportView?.vrView as? VRView)?.writeDCMCurrentImage(in16bit: true) }
+                guard let view = self.curExportView else { return nil }
+                return ViewSecondaryCapture(view: view).write(through: view.vrView?.exportDCM, size: resizeImage, views: views as? [Any],
+                                                              viewsRect: viewsRect as? [Any], exportSpacingAndOrigin: true, reportsFailure: false)["file"] as? String
+            }
+
             // CURRENT image only
             if _dcmMode == 1 {
+                let written: [AnyHashable: Any]?
                 if self.dcmFormat != 0 {
                     curExportView?.updateViewMPR(false)
-                    addObject(producedFiles, curExportView?.vrView?.exportDCMCurrentImage())
+                    written = curExportView?.vrView?.exportDCMCurrentImage()
                 } else {
-                    addObject(producedFiles, curExportView?.exportDCMCurrentImage(curExportView?.vrView?.exportDCM, size: resizeImage, views: views as? [Any], viewsRect: viewsRect as? [Any]))
+                    written = curExportView?.exportDCMCurrentImage(curExportView?.vrView?.exportDCM, size: resizeImage, views: views as? [Any], viewsRect: viewsRect as? [Any])
                 }
+                if let file = written?["file"] as? String { batch.take(file) }
             }
             // 4th dimension
             else if _dcmMode == 2 {
                 let progress = Wait(string: NSLocalizedString("Creating series", comment: ""))
                 progress?.showWindow(self)
                 progress?.progress()?.maxValue = Double(_maxMovieIndex + 1)
+                batch.total = Int(_maxMovieIndex) + 1
 
                 curExportView?.vrView?.exportDCM = DICOMExport()
                 curExportView?.vrView?.exportDCM?.setSeriesDescription(self.dcmSeriesName as String?)
@@ -2543,14 +2564,9 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
                         curExportView?.updateViewMPR(false)
                         addObject(qtFileArray, curExportView?.exportNSImageCurrentImage(withSize: resizeImage))
                     } else {
-                        if self.dcmFormat != 0 {
-                            curExportView?.vrView?.setViewSizeToMatrix3DExport()
-                            curExportView?.updateViewMPR(false)
-                            addObject(producedFiles, curExportView?.vrView?.exportDCMCurrentImage())
-                        } else {
-                            curExportView?.updateViewMPR(false)
-                            addObject(producedFiles, curExportView?.exportDCMCurrentImage(curExportView?.vrView?.exportDCM, size: resizeImage, views: views as? [Any], viewsRect: viewsRect as? [Any]))
-                        }
+                        if self.dcmFormat != 0 { curExportView?.vrView?.setViewSizeToMatrix3DExport() }
+                        curExportView?.updateViewMPR(false)
+                        if !batch.take(writeImage()) { break }
                     }
 
                     progress?.increment(by: 1)
@@ -2571,12 +2587,9 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
                 curExportView?.vrView?.exportDCM?.setSeriesNumber(8930 + Window3DController.horos_calendarMinuteOfHourPlusSecondOfMinute())
 
                 if _dcmSeriesMode == 1 { // 3D rotation
-                    if _maxMovieIndex > 0 {
-                        self.dcmNumberOfFrames /= _maxMovieIndex + 1
-                        self.dcmNumberOfFrames *= _maxMovieIndex + 1
-                    }
-
+                    // This sequence rotates a single phase. Its frame count is independent of the cine.
                     progress?.progress()?.maxValue = Double(self.dcmNumberOfFrames)
+                    batch.total = Int(self.dcmNumberOfFrames)
 
                     var i: Int32 = 0
                     while i < self.dcmNumberOfFrames {
@@ -2673,12 +2686,8 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
                         if quicktimeExportMode {
                             addObject(qtFileArray, curExportView?.exportNSImageCurrentImage(withSize: resizeImage))
-                        } else {
-                            if self.dcmFormat != 0 {
-                                addObject(producedFiles, curExportView?.vrView?.exportDCMCurrentImage())
-                            } else {
-                                addObject(producedFiles, curExportView?.exportDCMCurrentImage(curExportView?.vrView?.exportDCM, size: resizeImage, views: views as? [Any], viewsRect: viewsRect as? [Any]))
-                            }
+                        } else if !batch.take(writeImage()) {
+                            break
                         }
 
                         progress?.increment(by: 1)
@@ -2721,6 +2730,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
                     if self.dcmBatchNumberOfFrames < 1 {
                         self.dcmBatchNumberOfFrames = 1
                     }
+                    batch.total = Int(self.dcmBatchNumberOfFrames)
 
                     // The hidden render view has window constraints unrelated to the selected
                     // MPR pane. Keep Current geometry stable while progress pumps AppKit layout.
@@ -2739,12 +2749,8 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
                                 if self.quicktimeExportMode {
                                     addObject(self.qtFileArray, self.curExportView?.exportNSImageCurrentImage(withSize: resizeImage))
-                                } else {
-                                    if self.dcmFormat != 0 {
-                                        addObject(producedFiles, self.curExportView?.vrView?.exportDCMCurrentImage())
-                                    } else {
-                                        addObject(producedFiles, self.curExportView?.exportDCMCurrentImage(self.curExportView?.vrView?.exportDCM, size: resizeImage, views: views as? [Any], viewsRect: viewsRect as? [Any]))
-                                    }
+                                } else if !batch.take(writeImage()) {
+                                    break
                                 }
 
                                 if self._dcmBatchReverse {
@@ -2786,9 +2792,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
             mprView3?.LOD = _LOD
 
             if quicktimeExportMode == false {
-                if producedFiles.count > 0 {
-                    GeneratedSeriesImport.process.add(producedFiles.value(forKey: "file") as? [Any] ?? [])
-                }
+                GeneratedSeriesImport.process.add(batch.filesToImport())
             } else {
                 let mov = QuicktimeExport(selector: self, #selector(image(forFrame:maxFrame:)), qtFileArray?.count ?? 0)
                 mov?.createMovieQTKit(true, false, ((filesListStorage[0].object?.object(at: 0) as AnyObject?)?.value(forKeyPath: "series.study.name") as? String))
@@ -2802,6 +2806,9 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
             self.preferenceStore.set(Int(_dcmMode), for: ReconstructionPreferences.lastMPRExportMode)
 
+            // The export of the 4th dimension leaves its last phase in the
+            // window: the hidden view goes back with it, not on its own.
+            if _curMovieIndex != shownPhase { self.curMovieIndex = shownPhase }
             mprView1?.camera = c1
             mprView2?.camera = c2
             mprView3?.camera = c3
@@ -2842,6 +2849,14 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
     @objc(exportDICOMFile:)
     private dynamic func exportDICOMFile(_ sender: Any!) {
+        self.beginExport(asMovie: false)
+    }
+
+    /// Opens the sheet of the DICOM images or the one of the movie. The mode
+    /// is the action's own, and is set only once a sheet does open: an export
+    /// refused while the source arrives says nothing about the next one.
+    private func beginExport(asMovie: Bool) {
+        guard reconstructionSource?.allowsVolumeOperation() != false else { return }
         if quicktimeWindow?.isVisible ?? false {
             return
         }
@@ -2849,6 +2864,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
             return
         }
 
+        quicktimeExportMode = asMovie
         curExportView = self.selectedView()
 
         if quicktimeExportMode {
@@ -2904,15 +2920,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
     @objc(exportQuicktime:)
     private dynamic func exportQuicktime(_ sender: Any!) {
-        if quicktimeWindow?.isVisible ?? false {
-            return
-        }
-        if dcmWindow?.isVisible ?? false {
-            return
-        }
-
-        quicktimeExportMode = true
-        self.exportDICOMFile(sender)
+        self.beginExport(asMovie: true)
     }
 
     private func displayFromToSlices() {
@@ -2986,8 +2994,8 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
         _dcmInterval = f
 
         if previousDcmInterval != 0 {
-            self.dcmTo = cInt32(Double(roundf((Float(_dcmTo) * previousDcmInterval) / _dcmInterval)))
-            self.dcmFrom = cInt32(Double(roundf((Float(_dcmFrom) * previousDcmInterval) / _dcmInterval)))
+            self.dcmTo = mprInt32(Double(roundf((Float(_dcmTo) * previousDcmInterval) / _dcmInterval)))
+            self.dcmFrom = mprInt32(Double(roundf((Float(_dcmFrom) * previousDcmInterval) / _dcmInterval)))
         }
 
         previousDcmInterval = f
@@ -3018,42 +3026,17 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
                 return
             }
 
-            let im = self.selectedView()?.nsimage(false)
-
-            let representations: [NSImageRep]?
-            let bitmapData: Data?
-
-            representations = im?.representations
-
-            bitmapData = NSBitmapImageRep.representationOfImageReps(in: representations ?? [], using: .jpeg, properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))])
-
-            if let url = panel.url {
-                try? bitmapData?.write(to: url, options: .atomic)
-            }
-
-            if self.preferenceStore[ReconstructionPreferences.opensViewer] {
-                if let url = panel.url {
-                    NSWorkspace.shared.open(url)
-                }
-            }
+            guard let url = panel.url else { return }
+            PictureFileExport.save(self.selectedView()?.nsimage(false), as: .jpeg, to: url,
+                                   opensFile: self.preferenceStore[ReconstructionPreferences.opensViewer])
         }
     }
 
     @objc(export2iPhoto:)
     private dynamic func export2iPhoto(_ sender: Any!) {
-        let im = self.selectedView()?.nsimage(false)
-
-        let representations: [NSImageRep]?
-        let bitmapData: Data?
-
-        representations = im?.representations
-
-        bitmapData = NSBitmapImageRep.representationOfImageReps(in: representations ?? [], using: .jpeg, properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))])
-
-        let path = (browserWindowGraph?.database?.tempDirPath() ?? "") + "IsiX DICOM Viewer.jpg"
-        (bitmapData as NSData?)?.write(toFile: path, atomically: true)
-
-        Photos().importShowingFailure([path])
+        let representations = self.selectedView()?.nsimage(false)?.representations
+        let bitmapData = NSBitmapImageRep.representationOfImageReps(in: representations ?? [], using: .jpeg, properties: [.compressionFactor: NSDecimalNumber(value: Float(0.9))])
+        Photos().importShowingFailure(jpeg: bitmapData, temporaryDirectory: browserWindowGraph?.database?.tempDirPath())
     }
 
     @objc(exportTIFF:)
@@ -3072,17 +3055,9 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
                 return
             }
 
-            let im = self.selectedView()?.nsimage(false)
-
-            if let url = panel.url {
-                try? im?.tiffRepresentation?.write(to: url, options: [])
-            }
-
-            if self.preferenceStore[ReconstructionPreferences.opensViewer] {
-                if let url = panel.url {
-                    NSWorkspace.shared.open(url)
-                }
-            }
+            guard let url = panel.url else { return }
+            PictureFileExport.save(self.selectedView()?.nsimage(false), as: .tiff, to: url,
+                                   opensFile: self.preferenceStore[ReconstructionPreferences.opensViewer])
         }
     }
 
@@ -3124,9 +3099,12 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
             hiddenVRView = nil
             // The window can outlive this controller and still draw its planes: they let go of both now.
             for view in [mprView1, mprView2, mprView3] { view?.detachFromWindowController() }
+            horosMPRDropReslicers()
             // Once closed, the window no longer holds the viewer to its series, which it may free while this controller lives.
             forgetViewerSeries()
             forgetFusedSeries()
+            heldSourceSeries = nil
+            PreviousSeriesHold.release(for: self)
 
             ob?.content = nil // To allow the dealloc of MPRController ! otherwise memory leak
 
@@ -3228,6 +3206,11 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
         self.window?.showsToolbarButton = false
         self.window?.toolbar?.isVisible = true
         ToolbarPolicy.adopt(toolbar: toolbar, in: self.window)
+        // A toolbar saved before the player was a default item gets it once; removed afterwards, it stays removed.
+        if let toolbar {
+            ViewAngleControl.reveal(item: "tbMovie", in: toolbar, after: "tbThickSlab",
+                                    shownKey: ReconstructionPreferences.mprToolbarMovieInserted, in: self.preferenceStore)
+        }
     }
 
     @IBAction @objc(customizeViewerToolBar:)
@@ -3289,6 +3272,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
             viewItem("Tools", tbTools)
         } else if itemIdent.rawValue == "tbMovie" {
             viewItem("4D Player", tbMovie)
+            if willBeInserted { showPlayerItem(toolbarItem) }
         } else if itemIdent.rawValue == "tbShading" {
             let widest = ShadingValuesText.localized(.init(ambient: 0.44, diffuse: 0.44, specular: 0.44, specularPower: 44.44))
             MPRShadingItemLayout.fill(toolbarItem, view: tbShading, check: shadingCheck, values: shadingValues, widestText: widest)
@@ -3364,7 +3348,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
     }
 
     public dynamic func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        return [NSToolbarItem.Identifier("tbTools"), NSToolbarItem.Identifier("tbWLWW"), NSToolbarItem.Identifier("tbThickSlab"), NSToolbarItem.Identifier("tbShading"), .flexibleSpace, NSToolbarItem.Identifier("ViewsPosition"), NSToolbarItem.Identifier("Reset.pdf"), NSToolbarItem.Identifier("Export.icns"), NSToolbarItem.Identifier("BestRendering.pdf"), NSToolbarItem.Identifier("QTExport.pdf"), NSToolbarItem.Identifier("AxisShowHide"), NSToolbarItem.Identifier("MousePositionShowHide"), NSToolbarItem.Identifier("syncZoomLevel")]
+        return [NSToolbarItem.Identifier("tbTools"), NSToolbarItem.Identifier("tbWLWW"), NSToolbarItem.Identifier("tbThickSlab"), NSToolbarItem.Identifier("tbMovie"), NSToolbarItem.Identifier("tbShading"), .flexibleSpace, NSToolbarItem.Identifier("ViewsPosition"), NSToolbarItem.Identifier("Reset.pdf"), NSToolbarItem.Identifier("Export.icns"), NSToolbarItem.Identifier("BestRendering.pdf"), NSToolbarItem.Identifier("QTExport.pdf"), NSToolbarItem.Identifier("AxisShowHide"), NSToolbarItem.Identifier("MousePositionShowHide"), NSToolbarItem.Identifier("syncZoomLevel")]
     }
 
     public dynamic func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -3379,6 +3363,11 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
         }
 
         return array.compactMap { ($0 as? String).map { NSToolbarItem.Identifier($0) } }
+    }
+
+    /// The 4D Player is on the bar of a series of several phases only.
+    private func showPlayerItem(_ item: NSToolbarItem?) {
+        item?.isHidden = !getMovieDataAvailable()
     }
 
     @objc(updateToolbarItems)
@@ -3547,6 +3536,7 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
         self.willChangeValue(forKey: "movieDataAvailable")
         self.didChangeValue(forKey: "movieDataAvailable")
+        showPlayerItem(toolbar?.items.first { $0.itemIdentifier.rawValue == "tbMovie" })
     }
 
     /// -setCurMovieIndex:
@@ -3561,9 +3551,10 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
         _curMovieIndex = m
 
         let first = pixListStorage[Int(_curMovieIndex)].object?.object(at: 0) as? DCMPix
-        mprView1?.pix?.annotationsDictionary = first?.annotationsDictionary
-        mprView2?.pix?.annotationsDictionary = first?.annotationsDictionary
-        mprView3?.pix?.annotationsDictionary = first?.annotationsDictionary
+        mprView1?.pix?.takeAnnotations(from: first, placed: false)
+        mprView2?.pix?.takeAnnotations(from: first, placed: false)
+        mprView3?.pix?.takeAnnotations(from: first, placed: false)
+        for plane in [mprView1, mprView2, mprView3] { plane?.pix?.takeValueUnit(from: first) }
         mprView1?.pix?.annotationsDBFields = first?.annotationsDBFields
         mprView2?.pix?.annotationsDBFields = first?.annotationsDBFields
         mprView3?.pix?.annotationsDBFields = first?.annotationsDBFields
@@ -3581,6 +3572,10 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
         } else {
             mprView1?.vrView?.restoreFullDepthCapture()
         }
+
+        // Before the window is shown there is no plane to draw again: its
+        // opening makes them, of this phase, which the 2D viewer shows.
+        if isInitializing { return }
 
         self.updateViewsAccordingToFrame(nil)
 
@@ -3606,15 +3601,11 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
 
     @objc(performMovieAnimation:)
     private dynamic func performMovieAnimation(_ sender: Any!) {
-        let thisTime = NSDate.timeIntervalSinceReferenceDate
-        var val: Int16
+        guard let timer = sender as? Timer, timer === movieTimer, timer.isValid else { return }
+        lastMovieTime = ProcessInfo.processInfo.systemUptime
+        let val = Int16(truncatingIfNeeded: FourDSeriesGuard.nextIndex(Int(self.curMovieIndex), count: Int(self.maxMovieIndex) + 1))
 
-        if thisTime - lastMovieTime > 1.0 / Double(self.movieRate) {
-            val = Int16(truncatingIfNeeded: FourDSeriesGuard.nextIndex(Int(self.curMovieIndex), count: Int(self.maxMovieIndex) + 1))
-
-            self.curMovieIndex = Int32(val)
-            lastMovieTime = thisTime
-        }
+        self.curMovieIndex = Int32(val)
     }
 
     @objc(playStopButtonString)
@@ -3632,11 +3623,9 @@ public final class MPRController: Window3DController, NSToolbarDelegate, NSSplit
             timer.invalidate()
             movieTimer = nil
         } else {
-            movieTimer = Timer.scheduledTimer(timeInterval: 0, target: self, selector: #selector(performMovieAnimation(_:)), userInfo: nil, repeats: true)
-            RunLoop.current.add(movieTimer!, forMode: .modalPanel)
-            RunLoop.current.add(movieTimer!, forMode: .eventTracking)
-
-            lastMovieTime = NSDate.timeIntervalSinceReferenceDate
+            movieTimer = CinePlayback.playbackTimer(rate: self.movieRate, target: self,
+                                                     selector: #selector(performMovieAnimation(_:)))
+            lastMovieTime = ProcessInfo.processInfo.systemUptime
         }
 
         self.willChangeValue(forKey: "playStopButtonString")
@@ -3655,7 +3644,7 @@ extension MPRController {
     /// (SYNCSERIES) or the slice position (the synchronization mode).
     fileprivate var isSyncOn: Bool {
         if ViewerController.horos_syncButtonBehaviorIsBetweenStudies() {
-            return ViewerController.horos_SYNCSERIES()
+            return ViewerController.horos_SYNCSERIES() && viewer2D?.imageView()?.syncSeriesIndex != -1
         }
         return DCMView.syncro() != Int16(syncroOFF)
     }
@@ -3696,9 +3685,7 @@ extension MPRController {
         return MPRPositionSync.intersection(planes)
     }
 
-    /// Moves of the cross in the key MPR window go to the 2D viewers through
-    /// the patient crosshair they already follow (the 2D and orthogonal MPR
-    /// crosshair tool): each moves to its slice nearest to the point.
+    /// The key MPR cross sends each 2D viewer to its nearest slice via the shared patient crosshair.
     func publishSyncPosition() {
         guard self.isSyncOn, !followingSync, !isInitializing, !self.horos_windowWillClose,
               self.window?.isKeyWindow ?? false, let viewer = viewer2D,
@@ -3709,9 +3696,7 @@ extension MPRController {
         PatientCrosshairController.shared.publish(point, viewer: viewer, owner: self)
     }
 
-    /// Moves the cross to a patient point: every camera shifts by the same
-    /// vector, so the planes keep their orientation. The volume of the hidden
-    /// VR view is in patient millimetres times its factor.
+    /// Shift all cameras equally to preserve plane orientation. VR units are patient mm times the view factor.
     func moveCross(to target: SIMD3<Double>, halfSlice: Double, publish: Bool = false) {
         guard let center = self.crossCenter(),
               MPRPositionSync.shouldFollow(from: center, to: target, halfSlice: halfSlice),
@@ -3741,9 +3726,7 @@ extension MPRController {
         PatientCrosshairController.shared.clear(owner: self)
     }
 
-    /// Whether a 2D viewer shows the volume of this MPR: the 2D viewer's own
-    /// test for reference lines and the crosshair (same frame of reference or
-    /// study, or registered viewers).
+    /// Use the same world as 2D reference lines and crosshairs, including registered viewers.
     private func sharesWorld(with viewer: ViewerController, pix: DCMPix) -> Bool {
         guard let own = viewer2D else { return false }
         if viewer === own || viewer.registeredViewer() === own || own.registeredViewer() === viewer { return true }
@@ -3779,6 +3762,12 @@ extension MPRController {
               ((note?.userInfo?["move"] as? NSNumber)?.boolValue ?? false),
               let viewer = viewer2D, let point = crosshair.point(forViewer: viewer) else { return }
         self.moveCross(to: SIMD3(point.x, point.y, point.z), halfSlice: 0)
+    }
+
+    /// Only follow a mask in the synchronised source viewer and phase.
+    func followMaskLocation(_ patient: SIMD3<Double>) {
+        guard isSyncOn, !followingSync, !isInitializing, !horos_windowWillClose else { return }
+        moveCross(to: patient, halfSlice: 0)
     }
 }
 
@@ -3817,6 +3806,7 @@ extension MPRController: NSMenuDelegate {
 
     /// The series the MPR shows: one per time point of a 4D MPR.
     private func displayedSeries() -> [DicomSeries] {
+        if let heldSourceSeries { return heldSourceSeries }
         guard let viewer = viewer2D else { return [] }
         var result = [DicomSeries]()
         for index in 0..<max(Int(viewer.maxMovieIndex()), 1) {
@@ -3832,12 +3822,7 @@ extension MPRController: NSMenuDelegate {
     /// Series Selection finds them.
     private func patientStudies(of study: DicomStudy) -> [DicomStudy] {
         guard let database = browserWindowGraph?.database else { return [study] }
-        let predicate: NSPredicate
-        if let uid = study.patientUID, !uid.isEmpty, uid != "0" {
-            predicate = NSPredicate(format: "(patientUID BEGINSWITH[cd] %@)", uid)
-        } else {
-            predicate = NSPredicate(format: "(name == %@)", study.name ?? "")
-        }
+        let predicate = PatientStudyOrder.Patient(identifier: study.patientUID, name: study.name).studiesPredicate
         var studies = (database.objects(forEntity: database.studyEntity(), predicate: predicate) as? [DicomStudy]) ?? []
         if !studies.contains(study) { studies.append(study) }
         return studies.sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
@@ -3960,13 +3945,12 @@ extension MPRController: NSMenuDelegate {
 /// VRView adopts HorosMPRVRViewMessages in VRView+CAPI.m, so a VRView that
 /// did not would stop here rather than ignore every message.
 private func messagesView(_ view: Any?) -> (NSView & HorosMPRVRViewMessages)? {
-    guard let view = view else { return nil }
-    return (view as! NSView & HorosMPRVRViewMessages)
+    view.map { $0 as! NSView & HorosMPRVRViewMessages }
 }
 
 /// A float converted to int as the arm64 code of the former C did (fcvtzs):
 /// toward zero, saturated, NaN to 0; a Swift conversion traps instead.
-private func cInt32(_ x: Double) -> Int32 {
+func mprInt32(_ x: Double) -> Int32 {
     if x.isNaN { return 0 }
     if x >= 2147483647.0 { return Int32.max }
     if x <= -2147483648.0 { return Int32.min }

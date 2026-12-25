@@ -48,6 +48,12 @@ Between two such revisions:
   its own layout of version 16, where strings stand in place of its two
   numbers and more values follow than it reads. That reading is not asked.
 
+One measurement changed on purpose since: the area of a polygon is summed in
+double precision from its first vertex, not in single precision from the corner
+of the image, and its last digit may differ. The reference is given that sum
+(see EXACT_AREA in tests/roi_harness.py), so the areas, and what is made of
+them, are still compared to the bit.
+
 On a tree that has not been changed yet the reference is the tree itself, and
 the probe's own expectations - areas, lengths and statistics worked out by hand
 on the synthetic shapes - still have to hold. `<git revision>` as an argument
@@ -113,6 +119,7 @@ PROBE = r'''
 #import "DCMPix.h"
 #import "MyPoint.h"
 // PIX_IVARS
+// EXACT_AREA
 
 // The median as it was measured. The Swift class has it apart from -median,
 // which it answers for the plugins of two SDKs within one part in a million;
@@ -424,6 +431,7 @@ int main( int argc, const char **argv) { @autoreleasepool {
         fwrite( json.bytes, 1, json.length, stdout);
         return 0;
     }
+    expectExactAreaOnReference();
     cases = [NSMutableDictionary dictionary];
     expectations = [NSMutableArray array];
     ProbePix *pix = [ProbePix pixWithSpacing: 0.5];
@@ -587,7 +595,8 @@ def build(revision, folder):
                                          '+ (double)medianOfValues:(const float *)values count:(NSInteger)count;\n@end\n#endif\n')
         pix_flags = ['-include', str(folder / 'median.h')]
         folder = folder / 'harness'
-    return roi_harness.build(revision, folder, PROBE.replace('// PIX_IVARS\n', roi_harness.PIX_IVARS) + harness_defaults.OBJC, config=configuration,
+    return roi_harness.build(revision, folder, PROBE.replace('// PIX_IVARS\n', roi_harness.PIX_IVARS)
+                             .replace('// EXACT_AREA\n', roi_harness.EXACT_AREA) + harness_defaults.OBJC, config=configuration,
                              pix_flags=pix_flags, extra_swift=extra_swift)
 
 

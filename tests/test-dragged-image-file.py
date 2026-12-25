@@ -22,6 +22,20 @@ import Foundation
   precondition(DraggedImageFile.name(study: nil, series: "Axial") == "Axial")
   precondition(DraggedImageFile.name(study: nil, series: nil) == "IsiX DICOM Viewer")
   precondition(DraggedImageFile.name(study: "///", series: "   ") == "IsiX DICOM Viewer")
+
+  // The patient's name is in the file only where the annotations show it.
+  func named(_ patient: String?, _ study: String?, _ series: String?, shown: Bool) -> String {
+    let parts = DraggedImageFile.parts(patient: patient, studyDescription: study, series: series, showsPatientName: shown)
+    return DraggedImageFile.name(study: parts.study, series: parts.series)
+  }
+  precondition(named("DOE JANE", "Brain MRI", "AX T2", shown: true) == "DOE JANE - AX T2")
+  precondition(named("DOE JANE", "Brain MRI", "AX T2", shown: false) == "Brain MRI - AX T2")
+  // A study without a description has that of its series, told once.
+  precondition(named("DOE JANE", "Ax T2", "AX T2 ", shown: false) == "AX T2")
+  precondition(named("DOE JANE", nil, "AX T2", shown: false) == "AX T2")
+  precondition(named("DOE JANE", "Brain MRI", nil, shown: false) == "Brain MRI")
+  precondition(named("DOE JANE", nil, "", shown: false) == "IsiX DICOM Viewer")
+  precondition(named("DOE JANE", nil, nil, shown: true) == "DOE JANE")
   // A very long description cannot overrun the destination's name limit.
   let long = DraggedImageFile.name(study: String(repeating: "A", count: 500),
                                    series: String(repeating: "B", count: 500))
@@ -56,6 +70,17 @@ import Foundation
  }
 }
 '''
+
+# Every view names its pictures by the one rule, asked about the annotations now.
+sources = root / 'Horos/Sources'
+drag = (sources / 'DCMView+DragAndDrop.swift').read_text()
+rule = drag[drag.index('static func parts(of series: DicomSeries?)'):drag.index('extension DCMView:')]
+if 'showsPatientName: AnnotationLevel.currentLevelShowsPatientName)' not in rule:
+    raise SystemExit('FAIL: the name of a dragged picture does not follow the level of the annotations')
+for name, uses in (('DCMView+DragAndDrop', 2), ('VRView+Input', 1), ('SRView+Export', 1)):
+    text = (sources / f'{name}.swift').read_text().replace(rule, '')
+    if text.count('DraggedImageFile.parts(of:') != uses or 'study?.name' in text:
+        raise SystemExit(f'FAIL: {name}.swift names a dragged picture by itself')
 with tempfile.TemporaryDirectory(prefix='horos-drag-name-') as folder:
     p = Path(folder)
     (p / 'test.swift').write_text(code)

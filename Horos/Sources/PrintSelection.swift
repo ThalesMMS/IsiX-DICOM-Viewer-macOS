@@ -41,6 +41,13 @@ import PDFKit
     public var requestedOrientation: String = "asStored"
     public var windowWidth: Double = 0
     public var windowLevel: Double = 0
+    /// Tells the series of one record from that of another.
+    public var seriesInstanceUID: String = ""
+    /// Whether the study's list of series shows this one, or it is a key
+    /// object document, which is printed though the list leaves it out.
+    public var isListed: Bool = true
+    /// Whether the list shows the series, or its images have a size.
+    public var hasPictures: Bool = true
 
     public convenience init(kind: String, seriesSOPClassUID: String, modality: String,
                             seriesName: String, path: String, imageCount: Int,
@@ -82,6 +89,9 @@ import PDFKit
     public var printedDatabaseTable: Bool = false
     public var success: Bool = false
     public var preparedCount: Int = 0
+    /// The series of the selection that are not printed and the user would
+    /// look for: those the list of series shows, and any other with pictures.
+    public var leftOutSeriesCount: Int = 0
 }
 
 @objc(HorosPrintSelection)
@@ -124,10 +134,28 @@ public final class PrintSelection: NSObject {
         if isReport(sopClassUID: sopClassUID, modality: modality) { return true }
         if sopClassUID.isEmpty { return false }
         if isStructuredReport(sopClassUID) { return true }
-        if sopClassUID.hasPrefix("1.2.840.10008.5.1.4.1.1.66") { return false }
-        if sopClassUID.hasPrefix("1.2.840.10008.5.1.4.1.1.11") { return false }
+        // Of the radiotherapy objects, the portal image is a picture.
+        if sopClassUID == rtImageStorage { return true }
+        if belongsToOtherImages(sopClassUID) { return false }
         if sopClassUID.hasPrefix("1.2.840.10008.5.1.4.1.1.481") { return false }
+        // Waveforms, the electrocardiogram among them.
+        if sopClassUID.hasPrefix("1.2.840.10008.5.1.4.1.1.9.") { return false }
         return true
+    }
+
+    private static let rtImageStorage = "1.2.840.10008.5.1.4.1.1.481.1"
+
+    /// The segmentations, registrations and raw data, and the presentation
+    /// states: about pictures that are in other series.
+    private static func belongsToOtherImages(_ sopClassUID: String) -> Bool {
+        sopClassUID.hasPrefix("1.2.840.10008.5.1.4.1.1.66") || sopClassUID.hasPrefix("1.2.840.10008.5.1.4.1.1.11")
+    }
+
+    /// Whether to tell the user that the series of `item` is not printed: not
+    /// for what the application keeps in a study for itself, nor for an object
+    /// about other images, nor for one the list hides that has no picture.
+    private static func isMissed(_ item: PrintRecord) -> Bool {
+        !isAnnotationArchive(item.seriesName) && !belongsToOtherImages(item.seriesSOPClassUID) && (item.isListed || item.hasPictures)
     }
 
     @objc public static func pageTemporaryName(index: Int, patientName: String) -> String {
@@ -161,10 +189,14 @@ public final class PrintSelection: NSObject {
             return job
         }
         var entries: [PrintEntry] = []
-        var seen = Set<String>()
+        var seen = Set<String>(), leftOut = Set<String>()
         for item in items {
-            guard isPrintableSeries(sopClassUID: item.seriesSOPClassUID, modality: item.modality,
+            // What a study has and its list does not show is not asked for:
+            // a private object, for one, which can have nothing to print.
+            guard item.isListed || !item.parentIsStudy,
+                  isPrintableSeries(sopClassUID: item.seriesSOPClassUID, modality: item.modality,
                                     name: item.seriesName, parentIsStudy: item.parentIsStudy) else {
+                if isMissed(item) { leftOut.insert(item.seriesInstanceUID.isEmpty ? item.path : item.seriesInstanceUID) }
                 continue
             }
             let report = isReport(sopClassUID: item.seriesSOPClassUID, modality: item.modality)
@@ -189,6 +221,7 @@ public final class PrintSelection: NSObject {
                 if seen.insert(identity).inserted { entries.append(entry) }
             }
         }
+        job.leftOutSeriesCount = leftOut.count
         if entries.isEmpty {
             job.refusal = emptySelectionRefusal
             job.success = false
@@ -220,7 +253,29 @@ public final class PrintSelection: NSObject {
     }
 
     @objc public static func unreadableEntryRefusal(title: String) -> String {
-        "\"\(title)\" could not be read or does not permit printing. Nothing was printed."
+        String(format: NSLocalizedString("\"%@\" could not be read or does not permit printing. Nothing was printed.", comment: "Print in the database window; %@ is the name of a series"), title)
+    }
+
+    /// The same, when the image says why it has no picture.
+    static func unreadableEntryRefusal(title: String, reason: String) -> String {
+        guard !reason.isEmpty else { return unreadableEntryRefusal(title: title) }
+        return String(format: NSLocalizedString("\"%@\" cannot be printed: %@. Nothing was printed.", comment: "Print in the database window; the name of a series, then why one of its images has no picture, a sentence without its full stop"), title, reason)
+    }
+
+    /// `refusal`, of a job or of its spool, in the language of the application.
+    static func localized(refusal: String) -> String {
+        switch refusal {
+        case emptySelectionRefusal: return NSLocalizedString("No printable images or reports are selected.", comment: "Print in the database window")
+        case cancelledRefusal: return NSLocalizedString("The print job was cancelled.", comment: "Print in the database window")
+        case prepareFailureRefusal: return NSLocalizedString("The selection could not be prepared for printing.", comment: "Print in the database window")
+        default: return refusal
+        }
+    }
+
+    /// What to tell the user before `job` is printed; nil when all is.
+    static func leftOutNotice(for job: PrintJob) -> String? {
+        guard job.leftOutSeriesCount > 0 else { return nil }
+        return String(format: NSLocalizedString("Series left out, which have no images or reports that can be printed: %ld.", comment: "Print in the database window: how many series of the selection are not printed"), job.leftOutSeriesCount)
     }
 
     @objc public static func requiresViewerToSpool() -> Bool { false }
@@ -370,7 +425,7 @@ public final class PrintSelection: NSObject {
                       let data = pagePDF(from: raster, orientation: "asStored"),
                       let document = PDFDocument(data: data), document.allowsPrinting,
                       !document.isLocked, document.pageCount > 0 else {
-                    spool.refusal = unreadableEntryRefusal(title: entry.title)
+                    spool.refusal = unreadableEntryRefusal(title: entry.title, reason: raster?.missingReason ?? "")
                     return false
                 }
                 guard proceed(index) else { return false }
@@ -509,6 +564,8 @@ public final class PrintSelection: NSObject {
     public var image: NSImage?
     public var pixelRatio: Double = 1
     public var missing: Bool = false
+    /// Why it is missing, where the image says so.
+    public var missingReason: String = ""
 
     @objc public static func gray(width: Int, height: Int, value: Int) -> PrintRaster {
         let raster = PrintRaster()

@@ -98,7 +98,119 @@ public final class MyOutlineView: NSOutlineView {
         return true
     }
 
+    // MARK: Control-hover anywhere along a row
+
+    /// Exclude remote query results even when they appear in a local database.
+    private func hasPreview(_ row: Int) -> Bool {
+        guard row >= 0, row < numberOfRows, let item = item(atRow: row) else { return false }
+        return (item is DicomStudy || item is DicomSeries) && browserWindow?.database?.isLocal() == true
+    }
+
+    private var previewArea: NSTrackingArea?
+    private var previewMonitor: Any?
+    private var pendingPreview: Task<Void, Never>?
+    private var pendingRow: Int?
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let previewArea { removeTrackingArea(previewArea); self.previewArea = nil }
+        if let previewMonitor { NSEvent.removeMonitor(previewMonitor); self.previewMonitor = nil }
+        cancelPendingPreview()
+        StudyPreview.dismiss(in: self)
+        guard window != nil else { return }
+        let area = NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInActiveApp, .mouseMoved, .mouseEnteredAndExited],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        previewArea = area
+        // Control may go down after the pointer stops, with focus elsewhere.
+        // Never consume a key, a contextual click or the start of a drag.
+        previewMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel]) { [weak self] event in
+            MainActor.assumeIsolated {
+                if event.type == .flagsChanged {
+                    self?.previewHover(event.modifierFlags)
+                } else if self?.pendingRow != nil {
+                    self?.cancelPendingPreview()
+                }
+            }
+            return event
+        }
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        if event.modifierFlags.contains(.control) { previewHover(event.modifierFlags) }
+    }
+
+    public override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        if event.trackingArea === previewArea { previewHover(event.modifierFlags) }
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        guard event.trackingArea === previewArea else { return }
+        cancelPendingPreview()
+        StudyPreview.leaveRow(in: self)
+    }
+
+    func cancelPendingPreview() {
+        pendingPreview?.cancel()
+        pendingPreview = nil
+        pendingRow = nil
+    }
+
+    func previewRow(at point: NSPoint, flags: NSEvent.ModifierFlags) -> Int? {
+        guard flags.intersection([.control, .shift, .command, .option, .function]) == .control,
+              visibleRect.contains(point) else { return nil }
+        let index = row(at: point)
+        return hasPreview(index) ? index : nil
+    }
+
+    private func previewHover(_ flags: NSEvent.ModifierFlags) {
+        guard NSEvent.pressedMouseButtons == 0, let window, window.isMainWindow || window.isKeyWindow,
+              window.attachedSheet == nil, !isHiddenOrHasHiddenAncestor,
+              let index = previewRow(at: convert(window.mouseLocationOutsideOfEventStream, from: nil), flags: flags) else {
+            cancelPendingPreview()
+            StudyPreview.leaveRow(in: self)
+            return
+        }
+        if pendingRow == index { return }
+        cancelPendingPreview()
+        guard !StudyPreview.isShowing(in: self, at: index) else { return }
+        pendingRow = index
+        pendingPreview = Task { [weak self] in
+            // Skip rows crossed in transit, including the way into the popover.
+            do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+            guard let self else { return }
+            pendingRow = nil
+            guard let window = self.window, window.isVisible, NSApp.isActive, window.attachedSheet == nil,
+                  NSEvent.pressedMouseButtons == 0, let browser = browserWindow?.browser else { return }
+            let here = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            guard previewRow(at: here, flags: NSEvent.modifierFlags) == index,
+                  NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0) == window.windowNumber else { return }
+            StudyPreview.present(in: self, at: index, browser: browser, hover: here)
+        }
+    }
+
+    public override func reloadData() {
+        guard !childrenWait.isWaiting else {
+            childrenWait.hold(once: "reload") { [weak self] in self?.reloadData() }
+            return
+        }
+        StudyPreview.dismiss(in: self)
+        super.reloadData()
+    }
+
+    /// The wait for the series of a study of a node, during which the rows
+    /// stay as they are.
+    let childrenWait = OutlineChildrenWait()
+
     public override func keyDown(with event: NSEvent) {
+        if event.keyCode == 49, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .option,
+           let browser = browserWindow?.browser, hasPreview(selectedRow) {
+            StudyPreview.present(in: self, at: selectedRow, browser: browser)
+            return
+        }
         // Option and a digit: the state of that number, in the database list.
         if StudyStates.applyShortcut(event, in: self.window?.windowController) { return }
         guard let characters = event.characters as NSString?, characters.length > 0 else { return }
@@ -331,7 +443,7 @@ public final class MyOutlineView: NSOutlineView {
                     // A Horos database is opened only after the user has read
                     // what that does to it; importing or cancelling ends here.
                     if ForeignDatabaseChoice.confirmOpening(path: first as String, browserWindow: browserWindow) {
-                        browserWindow?.browser.database = DicomDatabase(atPath: first.deletingLastPathComponent)
+                        if let database = DicomDatabase(atPath: first.deletingLastPathComponent) { browserWindow?.browser.database = database }
                     }
                     done = true
                 }
@@ -339,13 +451,13 @@ public final class MyOutlineView: NSOutlineView {
         }
 
         if !done {
-            if count == 1, let first, first.pathExtension == "sql" { // It's a database file !
-                guard ForeignDatabaseChoice.confirmOpening(path: first as String, browserWindow: browserWindow) else { return }
-                browserWindow?.browser.database = DicomDatabase(atPath: first.deletingLastPathComponent)
+            let paths = (fileArray ?? []).compactMap { $0 as? String }
+            if browserWindow?.browser.droppedFiles.openDatabaseFile(paths) == true { // It's a database file !
+                return
             } else if count == 1, let first, first.pathExtension == "albums" { // It's a database albums file !
                 browserWindow?.browser.addAlbumsFile(first as String)
             } else {
-                browserWindow?.browser.addFilesAndFolder(toDatabase: fileArray as? [Any])
+                browserWindow?.browser.droppedFiles.addInBackground(paths)
             }
         }
     }

@@ -59,10 +59,7 @@ final class ViewerWindowArranger: NSObject {
 
     /// AppKit's own key: windows move with an animation.
     private static let animatesWindowFrames = PreferenceKey<Bool>("NSWindowsSetFrameAnimate")
-    /// Two keys no pane writes, which a user sets by hand: the database's
-    /// screen goes last when there are fewer viewers than screens, and the
-    /// order by study date starts from the earliest study.
-    private static let usesDatabaseScreenLast = PreferenceKey<Bool>("UseDBScreenAtLast")
+    /// The order by study date starts from the earliest study.
     private static let reversesStudyDateOrder = PreferenceKey<Bool>("reversedTileWindowsOrderByStudyDate")
 
     private let processGraph: ProcessGraph
@@ -143,6 +140,7 @@ final class ViewerWindowArranger: NSObject {
         previousScreenOrder = order
         if panelMappingChanged { resetThumbnailsLists() }
         processGraph.currentBrowser?.recoverWindowsAfterScreenChange()
+        processGraph.databaseWindowKeeper.screensChanged()
     }
 
     /// A series list panel for each screen, and one more in case a screen is
@@ -216,7 +214,7 @@ final class ViewerWindowArranger: NSObject {
                 // move - the toolbar needs more than 100 now, and the menu bar is
                 // not 22 - so the room the tiling leaves has to come from the panel
                 // itself, or the windows are laid over the bottom of its labels.
-                screenFrame.size.height -= CGFloat(ToolbarPanelController.exposedHeight())
+                screenFrame.size.height -= CGFloat(ToolbarPanelController.exposedHeight(on: screen))
             }
 
             if preferences[ViewerPreferences.useFloatingThumbnailsList] && preferences[ViewerPreferences.seriesListVisible] {
@@ -230,30 +228,24 @@ final class ViewerWindowArranger: NSObject {
         return screenFrame
     }
 
-    /// The database window's screen, when a screen is reserved for it.
+    /// What the screens are for: the choices of the Windows & Screens pane.
+    private var screenRoles: ScreenRolesStore {
+        ScreenRolesStore(preferences: processGraph.preferences, databaseWindow: databaseWindow())
+    }
+
+    /// The database window's screen, when the viewers leave it to the database.
     func databaseScreen() -> NSScreen? {
-        processGraph.preferences[ViewerPreferences.reserveScreenForDB] ? databaseWindow()?.screen : nil
+        screenRoles.reservedDatabaseScreen()
     }
 
     /// The screens the viewers use, from left to right: those chosen in the
-    /// preferences, or all, without the database's screen when it is
-    /// reserved and another one is left.
+    /// preferences that are connected, or all when none of them is.
     func viewerScreens() -> [NSScreen] {
-        var screens = (processGraph.preferences.screensUsedForViewers() as? [NSScreen]) ?? []
-        if screens.isEmpty {
-            screens = NSScreen.screens
-        }
+        Self.fromLeftToRight(screenRoles.viewerScreens())
+    }
 
-        if processGraph.preferences[ViewerPreferences.reserveScreenForDB], let databaseScreen = databaseWindow()?.screen,
-           screens.contains(where: { $0 === databaseScreen }) && screens.count > 1 {
-            screens.removeAll { $0 === databaseScreen }
-        }
-
-        if screens.isEmpty {
-            screens = NSScreen.screens
-        }
-
-        // Left to right, by their centres.
+    private static func fromLeftToRight(_ screens: [NSScreen]) -> [NSScreen] {
+        // By their centres.
         let centres = screens.map { $0.frame.origin.x + $0.frame.size.width / 2 }
         return ViewerTilingLayout.mergeSorted(Array(screens.indices)) { first, second in
             centres[first] < centres[second] ? .orderedAscending : centres[first] > centres[second] ? .orderedDescending : .orderedSame
@@ -331,12 +323,14 @@ final class ViewerWindowArranger: NSObject {
         }
     }
 
-    /// Closes the viewers, unless a window is in full screen.
-    func closeAllViewers() {
+    /// Closes the viewers, unless a window is in full screen or the user, when
+    /// `asking`, keeps ROIs that would be lost.
+    func closeAllViewers(asking: Bool) {
         for window in NSApp.orderedWindows where window is NSFullScreenWindow {
             NSSound.beep()
             return
         }
+        if asking && !ViewerUnstoredROIs.allowsLeaving(processGraph.viewerRegistry.displayedViewers) { return }
 
         ViewerController.closeAllWindows()
     }
@@ -551,13 +545,7 @@ final class ViewerWindowArranger: NSObject {
     private func place(_ request: Request?, controllers: [NSWindowController], display2DViewerToolbar: Bool) -> ViewerTilingLayout.Arrangement {
         let preferences = processGraph.preferences
 
-        var screens = viewerScreens()
-        if controllers.count < screens.count && preferences[Self.usesDatabaseScreenLast], let databaseScreen = databaseWindow()?.screen {
-            screens.removeAll { $0 === databaseScreen }
-        }
-        if screens.isEmpty {
-            screens = viewerScreens()
-        }
+        let screens = Self.fromLeftToRight(screenRoles.arrangementScreens(windows: controllers.count))
 
         let windowLayout = WindowLayoutManager.shared()
         let options = ViewerTilingLayout.Options(rows: windowLayout?.windowsRows() ?? 0, columns: windowLayout?.windowsColumns() ?? 0,
@@ -586,7 +574,7 @@ final class ViewerWindowArranger: NSObject {
 
         accumulateAnimations = true
         for placement in arrangement.placements {
-            ViewerMessages.setWindowFrame(controllers[placement.viewer], placement.frame)
+            ViewerMessages.setWindowFrame(controllers[placement.viewer], placement.windowFrame)
         }
         if arrangement.fitsNoGrid {
             NSLog("NO tiling")
@@ -614,6 +602,8 @@ final class ViewerWindowArranger: NSObject {
 
     /// The hanging protocol names its series in the order it opens them.
     private static func ordersSeries(_ hangingProtocol: [AnyHashable: Any]?) -> Bool {
+        if let rules = hangingProtocol?[HangingSeriesPlan.preferenceKey] as? [HangingSeriesPlan.Values],
+           rules.contains(where: HangingSeriesPlan.valid) { return true }
         guard let order = hangingProtocol?["SeriesOrder"] as? String else { return false }
         return !order.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }

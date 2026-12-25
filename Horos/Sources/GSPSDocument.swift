@@ -13,6 +13,7 @@
 import Foundation
 import AppKit
 import CoreGraphics
+import IsiXImaging
 
 /// Documented Grayscale Softcopy Presentation State subset (PS 3.3 A.33.1).
 ///
@@ -22,25 +23,31 @@ import CoreGraphics
 ///
 /// Supported modules, applied as view state (never written back into Pixel Data):
 ///   - Presentation State Relationship: Referenced Series / Image Sequence,
-///     `ReferencedSOPInstanceUID` plus optional 1-based `ReferencedFrameNumber`
-///   - Softcopy VOI LUT: Window Center/Width, or a VOI LUT Sequence (the table
-///     wins when both are present, PS 3.3 C.11.2)
+///     `ReferencedSOPInstanceUID` plus optional 1-based `ReferencedFrameNumber`;
+///     a reference with a value that is not a frame number is to no frame
+///   - Softcopy VOI LUT: Window Center/Width
 ///   - Displayed Area: Top Left / Bottom Right Hand Corner (1-based column\row),
 ///     Presentation Size Mode
 ///   - Spatial Transformation: Image Rotation 0/90/180/270, Image Horizontal Flip
-///   - Graphic Annotation: POINT, POLYLINE, CIRCLE, ELLIPSE and text with an
-///     Anchor Point, in PIXEL or DISPLAY units
+///   - Graphic Annotation: POINT, POLYLINE, CIRCLE, ELLIPSE and text at its
+///     Anchor Point, or at the top left hand corner of its Bounding Box when it
+///     has no anchor, in PIXEL or DISPLAY units. The width of the box and the
+///     justification in it are not reproduced
 ///
 /// PIXEL is the stored image matrix, origin at the top-left of pixel (0,0),
 /// first value column, second row — the same space Horos stores ROI vertices in.
-/// DISPLAY is 0...1 inside the applicable displayed-area rectangle.
+/// DISPLAY is 0...1 inside the applicable displayed-area rectangle, from its
+/// top left as shown: after the state's rotation and flip.
 ///
 /// Anything else is listed on `unsupportedFeatures` (an unsupported SOP Class
 /// first, then the rest in alphabetical order) and is not applied:
 /// Color / Pseudo-Color / Blending / XA-XRF Softcopy Presentation States,
 /// shutter, mask, overlay, compound graphics, interpolated/bitmap graphics,
-/// a Presentation LUT other than IDENTITY, and a Modality LUT carried on the
-/// GSPS.
+/// a Presentation LUT other than IDENTITY, a Modality LUT carried on the GSPS,
+/// and a VOI LUT Sequence. Its table is read, and is on `voiLUT` of the image's
+/// presentation, but the viewer has only a window: the item's own Window
+/// Center/Width is applied when it has one, and the image keeps its window
+/// otherwise.
 @objc(HorosGSPSDocument)
 public final class GSPSDocument: NSObject {
 
@@ -53,10 +60,10 @@ public final class GSPSDocument: NSObject {
     @objc public static let documentedSubset = """
         Grayscale Softcopy Presentation State Storage 1.2.840.10008.5.1.4.1.1.11.1
         Matching: ReferencedSOPInstanceUID and optional ReferencedFrameNumber
-        Softcopy VOI LUT: Window Center/Width or VOI LUT Sequence
+        Softcopy VOI LUT: Window Center/Width; a VOI LUT Sequence is flagged and not applied
         Displayed Area: 1-based column\\row corners, SCALE TO FIT / TRUE SIZE / MAGNIFY
         Spatial Transformation: Image Rotation 0/90/180/270, Image Horizontal Flip
-        Graphic Annotation units PIXEL or DISPLAY; types POINT, POLYLINE, CIRCLE, ELLIPSE; text Anchor Point
+        Graphic Annotation units PIXEL or DISPLAY; types POINT, POLYLINE, CIRCLE, ELLIPSE; text Anchor Point or Bounding Box corner
         Unsupported features are flagged and not applied; a missing referenced SOP Instance UID is flagged; Pixel Data is never rewritten
         """
 
@@ -66,7 +73,14 @@ public final class GSPSDocument: NSObject {
     @objc public private(set) var sopInstanceUID = ""
     @objc public private(set) var isSupportedSOPClass = false
     @objc public private(set) var referencedImages: [GSPSImageReference] = []
-    @objc public private(set) var unsupportedFeatures: [String] = []
+    /// In English, as they are logged; `unsupported` has them for the user too.
+    @objc public var unsupportedFeatures: [String] { unsupported.map(\.english) }
+    private(set) var unsupported: [GSPSUnsupportedFeature] = []
+
+    /// Content Label, and Presentation Creation Date and Time as the file writes them.
+    public private(set) var contentLabel = "", creationDate = "", creationTime = ""
+    /// Content Description and Content Creator's Name.
+    public private(set) var contentDescription = "", contentCreator = ""
 
     private var rotationDegrees = 0
     private var horizontalFlip = false
@@ -108,10 +122,16 @@ public final class GSPSDocument: NSObject {
         sopClassUID = GSPSValue.string(dictionary, "SOPClassUID")
         sopInstanceUID = GSPSValue.string(dictionary, "SOPInstanceUID")
         guard !sopClassUID.isEmpty else { return nil }
+        contentLabel = GSPSValue.string(dictionary, "ContentLabel")
+        creationDate = GSPSValue.string(dictionary, "PresentationCreationDate")
+        creationTime = GSPSValue.string(dictionary, "PresentationCreationTime")
+        contentDescription = GSPSValue.string(dictionary, "ContentDescription")
+        // The dictionary of the DICOM reader has the attribute's former name.
+        contentCreator = ["ContentCreatorName", "ContentCreatorsName"].map { GSPSValue.string(dictionary, $0) }.first { !$0.isEmpty } ?? ""
 
         isSupportedSOPClass = (sopClassUID == Self.grayscaleSoftcopySOPClassUID)
         if !isSupportedSOPClass {
-            unsupportedFeatures.append(Self.flagForUnsupportedSOP(sopClassUID))
+            unsupported.append(Self.flagForUnsupportedSOP(sopClassUID))
         }
 
         referencedImages = Self.readReferences(in: dictionary["ReferencedSeriesSequence"])
@@ -121,8 +141,8 @@ public final class GSPSDocument: NSObject {
         voiItems = Self.readVOIItems(dictionary["SoftcopyVOILUTSequence"])
         areaItems = Self.readAreaItems(dictionary["DisplayedAreaSelectionSequence"])
         annotationItems = Self.readAnnotationItems(dictionary["GraphicAnnotationSequence"])
-        unsupportedFeatures.append(contentsOf: Self.scanUnsupported(dictionary))
-        unsupportedFeatures = Self.unique(unsupportedFeatures)
+        unsupported.append(contentsOf: Self.scanUnsupported(dictionary))
+        unsupported = Self.unique(unsupported)
     }
 
     @objc(referencesSOPInstanceUID:frame:)
@@ -134,6 +154,7 @@ public final class GSPSDocument: NSObject {
     public func apply(to images: [GSPSAvailableImage]) -> GSPSApplicationResult {
         let result = GSPSApplicationResult()
         result.unsupportedFeatures = unsupportedFeatures
+        result.localizedUnsupportedFeatures = unsupported.map(\.localized)
         result.pixelFingerprints = images.map { $0.pixelFingerprint }
 
         for image in images {
@@ -191,12 +212,10 @@ public final class GSPSDocument: NSObject {
         presentation.horizontalFlip = horizontalFlip
 
         if let voi = firstApplicable(voiItems, sop: image.sopInstanceUID, frame: frame) {
-            if let table = voi.table {
-                presentation.voiLUT = table
-                presentation.hasVOI = true
-                presentation.windowCenter = table.windowCenter
-                presentation.windowWidth = table.windowWidth
-            } else if let center = voi.windowCenter, let width = voi.windowWidth {
+            // The table's own window is over its output. The image's values
+            // have not been through the table, so it is never set on them.
+            presentation.voiLUT = voi.table
+            if let center = voi.windowCenter, let width = voi.windowWidth {
                 presentation.hasVOI = true
                 presentation.windowCenter = center
                 presentation.windowWidth = width
@@ -207,10 +226,14 @@ public final class GSPSDocument: NSObject {
             presentation.displayedArea = area.resolved(columns: image.columns, rows: image.rows)
         }
 
-        let pixelArea = presentation.displayedArea
+        let area = presentation.displayedArea
             ?? GSPSDisplayedArea.fullImage(columns: image.columns, rows: image.rows)
+        let pixelArea = CGRect(x: area.column, y: area.row, width: area.width, height: area.height)
         for item in annotationItems where item.applies(to: image.sopInstanceUID, frame: frame) {
-            presentation.annotations.append(contentsOf: item.annotations(in: pixelArea, columns: image.columns, rows: image.rows))
+            presentation.annotations.append(contentsOf: item.annotations { point, units in
+                guard units.uppercased() == "DISPLAY" else { return point }
+                return PresentationStateOverlay.pixel(display: point, area: pixelArea, rotation: rotationDegrees, flipped: horizontalFlip)
+            })
         }
         return presentation
     }
@@ -222,18 +245,18 @@ public final class GSPSDocument: NSObject {
         return items.first(where: { $0.references.isEmpty })
     }
 
-    private static func flagForUnsupportedSOP(_ uid: String) -> String {
+    private static func flagForUnsupportedSOP(_ uid: String) -> GSPSUnsupportedFeature {
         switch uid {
         case colorSoftcopySOPClassUID:
-            return "Color Softcopy Presentation State \(uid) is not in the documented GSPS subset"
+            return .outsideSubset("Color Softcopy Presentation State \(uid)")
         case pseudoColorSoftcopySOPClassUID:
-            return "Pseudo-Color Softcopy Presentation State \(uid) is not in the documented GSPS subset"
+            return .outsideSubset("Pseudo-Color Softcopy Presentation State \(uid)")
         case blendingSoftcopySOPClassUID:
-            return "Blending Softcopy Presentation State \(uid) is not in the documented GSPS subset"
+            return .outsideSubset("Blending Softcopy Presentation State \(uid)")
         case xaXrfSoftcopySOPClassUID:
-            return "XA/XRF Grayscale Softcopy Presentation State \(uid) is not in the documented GSPS subset"
+            return .outsideSubset("XA/XRF Grayscale Softcopy Presentation State \(uid)")
         default:
-            return "SOP Class \(uid) is not Grayscale Softcopy Presentation State Storage"
+            return GSPSUnsupportedFeature(uid) { NSLocalizedString("SOP Class %@ is not Grayscale Softcopy Presentation State Storage", bundle: $0, comment: "Notice about a DICOM presentation state; the UID of its class") }
         }
     }
 
@@ -243,9 +266,9 @@ public final class GSPSDocument: NSObject {
         return allowed.contains(turned) ? turned : 0
     }
 
-    private static func unique(_ items: [String]) -> [String] {
+    private static func unique(_ items: [GSPSUnsupportedFeature]) -> [GSPSUnsupportedFeature] {
         var seen = Set<String>()
-        return items.filter { seen.insert($0).inserted }
+        return items.filter { seen.insert($0.english).inserted }
     }
 
     private static func readReferences(in series: Any?) -> [GSPSImageReference] {
@@ -259,10 +282,12 @@ public final class GSPSDocument: NSObject {
             let reference = GSPSImageReference()
             reference.sopInstanceUID = uid
             reference.sopClassUID = GSPSValue.string(item, "ReferencedSOPClassUID")
-            reference.frameNumbers = GSPSValue.ints(item, "ReferencedFrameNumber")
-            if reference.frameNumbers.isEmpty {
-                reference.frameNumbers = GSPSValue.ints(item, "ReferencedFrameNumbers")
+            var frames = GSPSValue.frameNumbers(item["ReferencedFrameNumber"])
+            if frames.isEmpty {
+                frames = GSPSValue.frameNumbers(item["ReferencedFrameNumbers"])
             }
+            reference.namesInvalidFrame = frames.contains(nil)
+            reference.frameNumbers = reference.namesInvalidFrame ? [] : frames.compactMap { $0 }
             return reference
         }
     }
@@ -280,7 +305,9 @@ public final class GSPSDocument: NSObject {
             if let tableItem = GSPSValue.objects(item["VOILUTSequence"]).first {
                 let descriptor = GSPSValue.numbers(tableItem, "LUTDescriptor")
                 let data = tableItem["LUTData"] ?? tableItem["LUTDataUS"] ?? tableItem["LUTDataOW"]
-                voi.table = VOILookupTable(descriptor: descriptor, data: data, signed: false)
+                // The JSON already carries the first mapped value with its sign.
+                let signed = descriptor.count >= 2 && descriptor[1].intValue < 0
+                voi.table = VOILookupTable(descriptor: descriptor, data: data, signed: signed)
             }
             return voi
         }
@@ -313,8 +340,8 @@ public final class GSPSDocument: NSObject {
     /// order: the document arrives as dictionaries keyed by attribute name,
     /// which keep no order of their own, so the list is sorted to come out
     /// the same on every reading.
-    private static func scanUnsupported(_ dictionary: [String: Any]) -> [String] {
-        var flags: [String] = []
+    private static func scanUnsupported(_ dictionary: [String: Any]) -> [GSPSUnsupportedFeature] {
+        var flags: [GSPSUnsupportedFeature] = []
         let keys = [
             "DisplayShutterSequence": "Display Shutter",
             "FrameDisplayShutterSequence": "Frame Display Shutter",
@@ -332,18 +359,27 @@ public final class GSPSDocument: NSObject {
         func walk(_ object: [String: Any]) {
             for (key, value) in object {
                 if let label = keys[key] {
-                    flags.append("\(label) is not in the documented GSPS subset")
+                    flags.append(.outsideSubset(label))
+                }
+                if key == "VOILUTSequence", !GSPSValue.objects(value).isEmpty {
+                    flags.append(GSPSUnsupportedFeature { NSLocalizedString("VOI LUT Sequence is not applied: the images have the window the state also gives, or keep their own", bundle: $0, comment: "Notice about a DICOM presentation state whose contrast is a lookup table, which is not used") })
+                }
+                if key == "ReferencedImageSequence", readImageSequence(value).contains(where: \.namesInvalidFrame) {
+                    flags.append(GSPSUnsupportedFeature { NSLocalizedString("A reference with an invalid frame number is not applied to any frame", bundle: $0, comment: "Notice about a DICOM presentation state: one of its references to images names a frame with a value that is not a frame number") })
+                }
+                if key == "TextObjectSequence", GSPSValue.objects(value).contains(where: { GSPSValue.textPosition($0) == nil }) {
+                    flags.append(GSPSUnsupportedFeature { NSLocalizedString("A text with neither an anchor point nor a bounding box is not shown", bundle: $0, comment: "Notice about a DICOM presentation state: one of its text annotations says nowhere where it goes") })
                 }
                 if key == "PresentationLUTShape" {
                     let shape = GSPSValue.string(object, "PresentationLUTShape").uppercased()
                     if !shape.isEmpty && shape != "IDENTITY" {
-                        flags.append("Presentation LUT Shape \(shape) is not in the documented GSPS subset")
+                        flags.append(.outsideSubset("Presentation LUT Shape \(shape)"))
                     }
                 }
                 if key == "GraphicType" {
                     let type = GSPSValue.string(object, "GraphicType").uppercased()
                     if !type.isEmpty && !supportedGraphicTypes.contains(type) {
-                        flags.append("Graphic Type \(type) is not in the documented GSPS subset")
+                        flags.append(.outsideSubset("Graphic Type \(type)"))
                     }
                 }
                 if let nested = value as? [String: Any] {
@@ -356,7 +392,28 @@ public final class GSPSDocument: NSObject {
             }
         }
         walk(dictionary)
-        return flags.sorted()
+        return flags.sorted { $0.english < $1.english }
+    }
+}
+
+/// Something of a presentation state that is not applied: the line about it in
+/// English, for the log and for who compares it, and in the language of the
+/// application, for an alert.
+struct GSPSUnsupportedFeature {
+    let english: String
+    let localized: String
+
+    /// `line` looks its text up in the bundle it is given; one without strings,
+    /// as that of a system class is, answers the key, which is the English.
+    /// `value` is a term or a UID of DICOM, which has no translation.
+    init(_ value: String? = nil, line: (Bundle) -> String) {
+        func text(_ bundle: Bundle) -> String { value.map { String(format: line(bundle), $0) } ?? line(bundle) }
+        english = text(Bundle(for: NSObject.self))
+        localized = text(.main)
+    }
+
+    static func outsideSubset(_ feature: String) -> GSPSUnsupportedFeature {
+        GSPSUnsupportedFeature(feature) { NSLocalizedString("%@ is not in the documented GSPS subset", bundle: $0, comment: "Notice about a DICOM presentation state: the DICOM name of something in it that is not applied") }
     }
 }
 
@@ -378,10 +435,14 @@ extension GSPSApplicable {
 public final class GSPSImageReference: NSObject {
     @objc public var sopClassUID = ""
     @objc public var sopInstanceUID = ""
+    /// The frames the reference is to; empty for every frame of the object.
     @objc public var frameNumbers: [Int] = []
+    /// A frame number of the file is not one: the reference is to no frame,
+    /// and `frameNumbers`, empty, does not mean every frame.
+    var namesInvalidFrame = false
 
     func matches(sopInstanceUID: String, frame: Int) -> Bool {
-        guard self.sopInstanceUID == sopInstanceUID else { return false }
+        guard self.sopInstanceUID == sopInstanceUID, !namesInvalidFrame else { return false }
         if frameNumbers.isEmpty { return true }
         return frameNumbers.contains(frame)
     }
@@ -447,6 +508,8 @@ public final class GSPSApplicationResult: NSObject {
     @objc public var presentations: [GSPSImagePresentation] = []
     @objc public var missingReferences: [GSPSImageReference] = []
     @objc public var unsupportedFeatures: [String] = []
+    /// The same lines in the language of the application.
+    var localizedUnsupportedFeatures: [String] = []
     @objc public var originalPixelsUnchanged = true
     @objc public var pixelFingerprints: [Data] = []
 }
@@ -494,7 +557,9 @@ private final class GSPSAnnotationItem: GSPSApplicable {
     var graphics: [[String: Any]] = []
     var texts: [[String: Any]] = []
 
-    func annotations(in area: GSPSDisplayedArea, columns: Int, rows: Int) -> [GSPSAnnotation] {
+    /// The annotations of the item, each point put in the image by `pixel`,
+    /// which is given the point and the units it is in.
+    func annotations(at pixel: (_ point: CGPoint, _ units: String) -> CGPoint) -> [GSPSAnnotation] {
         var result: [GSPSAnnotation] = []
         for graphic in graphics {
             let type = GSPSValue.string(graphic, "GraphicType").uppercased()
@@ -503,20 +568,17 @@ private final class GSPSAnnotationItem: GSPSApplicable {
             let data = GSPSValue.doubles(graphic, "GraphicData")
             let annotation = GSPSAnnotation()
             annotation.kind = type
-            annotation.points = GSPSValue.points(data).map { GSPSValue.toPixel($0, units: units, area: area, columns: columns, rows: rows) }
+            annotation.points = GSPSValue.points(data).map { pixel($0, units) }
             if !annotation.points.isEmpty {
                 result.append(annotation)
             }
         }
         for text in texts {
-            let units = GSPSValue.string(text, "AnchorPointAnnotationUnits", "BoundingBoxAnnotationUnits")
-            let anchor = GSPSValue.doubles(text, "AnchorPoint")
+            guard let position = GSPSValue.textPosition(text) else { continue }
             let annotation = GSPSAnnotation()
             annotation.kind = "TEXT"
             annotation.text = GSPSValue.string(text, "UnformattedTextValue")
-            if anchor.count >= 2 {
-                annotation.points = [GSPSValue.toPixel(CGPoint(x: anchor[0], y: anchor[1]), units: units, area: area, columns: columns, rows: rows)]
-            }
+            annotation.points = [pixel(position.point, position.units)]
             result.append(annotation)
         }
         return result
@@ -553,7 +615,24 @@ private enum GSPSValue {
     }
 
     static func ints(_ object: [String: Any], _ key: String) -> [Int] {
-        doubles(object, key).map { Int($0.rounded()) }
+        doubles(object, key).compactMap { Int(exactly: $0.rounded()) }
+    }
+
+    /// The frame numbers an attribute states, nil in the place of a value that
+    /// is not the number of a frame (from 1); empty when it states none.
+    static func frameNumbers(_ value: Any?) -> [Int?] {
+        func frame(_ number: Double) -> Int? {
+            Int(exactly: number.rounded()).flatMap { $0 > 0 ? $0 : nil }
+        }
+        switch value {
+        case nil, is NSNull: return []
+        case let array as [Any]: return array.flatMap { frameNumbers($0) }
+        case let number as NSNumber: return [frame(number.doubleValue)]
+        case let text as String:
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? [] : [Double(trimmed).flatMap(frame)]
+        default: return [nil]
+        }
     }
 
     static func doubles(_ object: [String: Any], _ key: String) -> [Double] {
@@ -582,17 +661,18 @@ private enum GSPSValue {
         return nil
     }
 
-    static func points(_ data: [Double]) -> [CGPoint] {
-        stride(from: 0, to: data.count - 1, by: 2).map { CGPoint(x: data[$0], y: data[$0 + 1]) }
+    /// Where a text object goes, in the units of that position: its anchor
+    /// point, or the top left hand corner of its bounding box without one.
+    /// A text may have either (PS 3.3 C.10.5); nil when it has neither.
+    static func textPosition(_ text: [String: Any]) -> (point: CGPoint, units: String)? {
+        for (key, units) in [("AnchorPoint", "AnchorPointAnnotationUnits"),
+                             ("BoundingBoxTopLeftHandCorner", "BoundingBoxAnnotationUnits")] {
+            if let point = points(doubles(text, key)).first { return (point, string(text, units)) }
+        }
+        return nil
     }
 
-    static func toPixel(_ point: CGPoint, units: String, area: GSPSDisplayedArea, columns: Int, rows: Int) -> CGPoint {
-        if units.uppercased() != "DISPLAY" { return point }
-        let width = Double(area.width > 0 ? area.width : max(columns, 0))
-        let height = Double(area.height > 0 ? area.height : max(rows, 0))
-        return CGPoint(
-            x: Double(area.column) + point.x * width,
-            y: Double(area.row) + point.y * height
-        )
+    static func points(_ data: [Double]) -> [CGPoint] {
+        stride(from: 0, to: data.count - 1, by: 2).map { CGPoint(x: data[$0], y: data[$0 + 1]) }
     }
 }

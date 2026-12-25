@@ -71,6 +71,19 @@ private struct Row {
         #expect(held.last === second)
     }
 
+    /// A command on rows of several databases acts in each, on its own rows.
+    @Test func theRowsOfASelectionAreGroupedByTheirDatabase() {
+        let shown = OpenDatabase("/Horos Data"), chest = OpenDatabase("/Volumes/Chest")
+        let rows = [Row(name: "a", origin: nil), Row(name: "chest 1", origin: chest), Row(name: "b", origin: nil), Row(name: "chest 2", origin: chest)]
+        let groups = FederatedListOrigins.grouped(rows, database: { $0.origin ?? shown })
+        #expect(groups.map(\.rows).map { $0.map(\.name) } == [["a", "b"], ["chest 1", "chest 2"]])
+        #expect(groups.first?.database === shown && groups.last?.database === chest)
+        // One database, one group with every row as it came; a row of none is left out.
+        #expect(FederatedListOrigins.grouped(rows, database: { _ in shown }).map { $0.rows.map(\.name) } == [["a", "chest 1", "b", "chest 2"]])
+        #expect(FederatedListOrigins.grouped(rows, database: \.origin).map { $0.rows.map(\.name) } == [["chest 1", "chest 2"]])
+        #expect(FederatedListOrigins.grouped([Row](), database: \.origin).isEmpty)
+    }
+
     /// The rule holds what it answers: the databases outlive the rows' own
     /// references for as long as the answer is kept.
     @Test func theAnswerHoldsTheDatabases() {

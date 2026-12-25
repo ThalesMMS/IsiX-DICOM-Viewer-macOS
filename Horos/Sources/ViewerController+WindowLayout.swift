@@ -48,16 +48,16 @@ import IsiXPreferences
 // methods, a façade over ViewerWindowPlacement; the windows are arranged by
 // the process's ViewerWindowArranger, and the arithmetic of the frames is
 // IsiXImaging's ViewerWindowFrame.
+//
+// A new viewer loads the supplied slices, files and backing volume. Both
+// families of selectors leave a reference for the window to balance when
+// it closes. Objective-C already returns newWindow::: at +1. The derived
+// map entry point createWindow::: returns at +0, so it keeps that reference
+// explicitly.
 
 public extension ViewerController {
-
-    /// Opens a viewer of the slices `f`, files `d` and volume `v`, starts
-    /// loading its images, gives it `frame` (unless empty) and tiles the
-    /// windows (or brings them on screen) as the preferences ask.
     @objc(newWindow:::frame:)
     class func newWindow(_ f: NSMutableArray!, _ d: NSMutableArray!, _ v: NSData!, frame: NSRect) -> ViewerController! {
-        // [[ViewerController alloc] initWithPix:...]: the +1 of alloc is the
-        // caller's, as before (the viewer releases itself when it closes).
         let viewer = makeViewer(f, d, v)
         ViewerWindowPlacement.show(newViewer: viewer, frame: frame, processGraph: processGraph)
         return viewer
@@ -73,6 +73,13 @@ public extension ViewerController {
         return ViewerController.newWindow(f, d, v)
     }
 
+    @objc(createWindow:::)
+    func createWindow(_ slices: NSMutableArray!, _ files: NSMutableArray!, _ volume: NSData!) -> ViewerController! {
+        guard let viewer = newWindow(slices, files, volume) else { return nil }
+        _ = Unmanaged.passRetained(viewer)
+        return viewer
+    }
+
     @objc(tileWindows)
     func tileWindows() {
         sessionGraph.processGraph.appController?.windowArranger.tileWindows(nil)
@@ -86,13 +93,9 @@ public extension ViewerController {
         ViewerWindowPlacement(viewer: self, processGraph: sessionGraph.processGraph).fillTiling(tag: menu?.selectedTag() ?? 0)
     }
 
-    /// The zoom button: the usable rect of the screen, or back to the standard
-    /// frame from a window that already fills it.
     @objc(windowWillUseStandardFrame:defaultFrame:)
     func windowWillUseStandardFrame(_ sender: NSWindow, defaultFrame newFrame: NSRect) -> NSRect {
-        let zoom = ViewerWindowFrame.standardFrame(current: sender.frame, screen: AppController.usefullRect(for: sender.screen), standard: horos_standardRect)
-        horos_standardRect = zoom.standard
-        return zoom.frame
+        ViewerWindowPlacement.zoomFrame(for: sender, viewer: self)
     }
 
     @objc(setStandardRect:)
@@ -125,6 +128,13 @@ public extension ViewerController {
 @MainActor struct ViewerWindowPlacement {
     let viewer: ViewerController
     let processGraph: ProcessGraph
+
+    /// Toggle the window between its standard frame and the usable screen.
+    static func zoomFrame(for window: NSWindow, viewer: ViewerController) -> NSRect {
+        let zoom = ViewerWindowFrame.standardFrame(current: window.frame, screen: AppController.usefullRect(for: window.screen), standard: viewer.horos_standardRect)
+        viewer.horos_standardRect = zoom.standard
+        return zoom.frame
+    }
 
     /// Shows a new viewer, starts loading its images, gives it `frame`
     /// (unless empty) and tiles the windows, or brings them on screen unless
@@ -161,13 +171,13 @@ public extension ViewerController {
 
         TemporaryPreferenceWork.during(ViewerPreferences.autoTiling, at: false) {
             if displayedViewersCount > places {
-                while registry.displayedViewers.count > places {
-                    let displayed = registry.displayedViewers
-                    if displayed.last !== viewer {
-                        displayed.last?.window?.close()
-                    } else if displayed.first !== viewer {
-                        displayed.first?.window?.close()
-                    }
+                // From the last to the first, this viewer left for the end.
+                var staying = registry.displayedViewers, leaving: [ViewerController] = []
+                while staying.count > max(places, 1) {
+                    leaving.append(staying.last !== viewer ? staying.removeLast() : staying.removeFirst())
+                }
+                if ViewerUnstoredROIs.allowsLeaving(leaving) {
+                    for other in leaving { other.window?.close() }
                 }
             }
 
@@ -185,23 +195,14 @@ public extension ViewerController {
         let browser = processGraph.currentBrowser
         browser?.displayWaitWindowIfNecessary()
 
-        var seriesList: [NSManagedObject] = (viewer.currentStudy()?.imageSeriesContainingPixels(true) ?? []).compactMap { $0 as? NSManagedObject }
-        var index = viewer.horos_imageView?.seriesObj().flatMap { shown in seriesList.firstIndex { $0 === shown } } ?? 0
-
-        // Leaves out the series already displayed.
-        for other in processGraph.viewerRegistry.viewers ?? [] {
-            guard let objectID = other.currentSeries()?.objectID else { continue }
-            if let shown = seriesList.firstIndex(where: { $0.objectID == objectID }) { seriesList.remove(at: shown) }
-        }
-        for _ in 0..<count {
-            var newViewer: ViewerController?
-            if !seriesList.isEmpty {
-                index += 1
-                if index >= seriesList.count { index = 0 }
-
-                newViewer = browser?.loadSeries(seriesList[index], nil, true, keyImagesOnly: false)
-
-                seriesList.remove(at: index)
+        let seriesList: [NSManagedObject] = (viewer.currentStudy()?.imageSeriesContainingPixels(true) ?? []).compactMap { $0 as? NSManagedObject }
+        let displayed = Set((processGraph.viewerRegistry.viewers ?? []).compactMap { $0.currentSeries()?.objectID })
+        let next = ViewerNextSeries.indexes(after: viewer.horos_imageView?.seriesObj()?.objectID, in: seriesList.map { $0.objectID },
+                                            displayed: displayed, count: count)
+        for place in 0..<count {
+            let newViewer: ViewerController?
+            if place < next.count {
+                newViewer = browser?.loadSeries(seriesList[next[place]], nil, true, keyImagesOnly: false)
             } else {
                 newViewer = browser?.loadSeries(viewer.horos_imageView?.seriesObj(), nil, true, keyImagesOnly: false) // Duplicate existing
             }

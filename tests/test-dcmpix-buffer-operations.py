@@ -21,6 +21,17 @@ Objective-C class, kept for each configuration in
 tests/fixtures/dcmpix-buffer-operations-records.json (HOROS_RECORD_GOLDEN=1 on a checkout
 of that class writes them).
 
+Two rules of the SUV changed since, on purpose, and what they change in those
+records is worked out from them (by_the_present_rules); everything else has to
+be identical:
+
+- a dose is corrected for START and ADMIN alone. The pixels of an image with no
+  decay correction, or with one that is not known, refer to a time of each
+  frame that nothing here can tell: it has no corrected dose and no SUV;
+- an image whose corrected dose is not positive has no SUV, a copy of the
+  attributes of another included. With the dose of the other corrected, as
+  loading an image leaves it, the copy has its SUV.
+
 Usage: test-dcmpix-buffer-operations.py [REFERENCE_REVISION]
 """
 from pathlib import Path
@@ -376,6 +387,11 @@ static void suv()
     record( @"suv-factor-and-copy", @{@"applied": @[hf( before), hf( [converted appliedFactorPET2SUV])],
                                       @"copy": @[@(copy.hasSUV), hf( copy.radionuclideTotalDoseCorrected), hf( copy.decayFactor),
                                                  hf( [copy appliedFactorPET2SUV]), hf( copy.patientsWeight), copy.units ?: @""]});
+    // The same once the dose of the source is corrected, as loading leaves it.
+    [converted computeTotalDoseCorrected];
+    [copy copySUVfrom: converted];
+    record( @"suv-copy-of-corrected-dose", @{@"copy": @[@(copy.hasSUV), hf( copy.radionuclideTotalDoseCorrected), hf( copy.decayFactor),
+                                                        hf( [copy appliedFactorPET2SUV]), hf( copy.patientsWeight), copy.units ?: @""]});
 }
 
 int main() { @autoreleasepool {
@@ -436,6 +452,34 @@ def f32(value):
     return struct.unpack('f', struct.pack('f', value))[0]
 
 
+def hexadecimal(value):
+    """A number as the probe prints it (%a)."""
+    digits, exponent = float(value).hex().split('p')
+    return digits.rstrip('0').rstrip('.') + 'p' + exponent
+
+
+# The cases of the probe whose decay correction is neither START nor ADMIN, with the decay factor each is given.
+NOT_CORRECTABLE = {'suv-none': 0, 'suv-no-decay': 1.2, 'suv-other-decay': 1.2}
+
+
+def by_the_present_rules(recorded):
+    """The records of the last Objective-C class as the two rules of the SUV changed since have them."""
+    expected = dict(recorded)
+    for name, factor in NOT_CORRECTABLE.items():
+        given = hexadecimal(f32(factor))
+        # The check leaves the 12345 the probe puts there, and the correction has none to give.
+        expected[name] = {'name': name, 'check': {'hasSUV': False, 'corrected': hexadecimal(12345), 'decayFactor': given},
+                          'corrected': hexadecimal(0), 'decayFactor': given}
+    copied = recorded['suv-factor-and-copy']
+    has_suv, dose, *others = copied['copy']
+    assert has_suv and fl(dose) == 0, 'the recorded copy is not of a dose that was not corrected'
+    expected['suv-factor-and-copy'] = {**copied, 'copy': [False, dose, *others]}
+    # The source of the copy has what the case `start` has to correct its dose.
+    expected['suv-copy-of-corrected-dose'] = {'name': 'suv-copy-of-corrected-dose',
+                                              'copy': [True, recorded['suv-start']['corrected'], *others]}
+    return expected
+
+
 failures = []
 
 
@@ -475,13 +519,16 @@ def check_expectations(records):
     expect(corrected('admin') == 370000000 and fl(records['suv-admin']['decayFactor']) == 1,
            'an ADMIN dose is not the injected dose')
     has = lambda name: records['suv-' + name]['check']['hasSUV']  # noqa: E731
-    expect(has('start') and has('admin') and has('none') and has('counts-philips'), 'an SUV series is not one')
+    expect(has('start') and has('admin') and has('counts-philips'), 'an SUV series is not one')
     expect(not any(has(name) for name in ('start-no-factor', 'start-no-halflife', 'start-no-time', 'counts-no-philips',
-                                         'other-units', 'no-decay', 'other-decay', 'no-dose', 'colour', 'no-units')),
+                                         'other-units', 'none', 'no-decay', 'other-decay', 'no-dose', 'colour', 'no-units')),
            'a series without what SUV needs has SUV')
     copied = records['suv-factor-and-copy']
     expect([fl(v) for v in copied['applied']] == [1.0, 3.5], 'the applied factor is %r' % copied['applied'])
-    expect(copied['copy'][0] and copied['copy'][5] == 'BQML', 'the copy did not carry the SUV: %r' % copied['copy'])
+    expect(not copied['copy'][0], 'the copy of a dose that was not corrected has SUV: %r' % copied['copy'])
+    copied = records['suv-copy-of-corrected-dose']
+    expect(copied['copy'][0] and copied['copy'][5] == 'BQML' and fl(copied['copy'][1]) == corrected('start'),
+           'the copy did not carry the SUV: %r' % copied['copy'])
 
     product = [fl(v) for v in records['arithmetic-multiply-0']['floats']]
     expect(product[1] == f32(f32(-50 + 3 * 37 + 0.25) * f32(400 - 2 * 37 + 0.25)), 'the product is %r' % product[1])
@@ -532,7 +579,7 @@ with tempfile.TemporaryDirectory(prefix='horos-buffer-operations-') as directory
         if swift_class:
             reference = 'the records of the last Objective-C class'
             try:
-                previous = roi_harness.golden(GOLDEN, GOLDEN_CONFIGURATION)
+                previous = by_the_present_rules(roi_harness.golden(GOLDEN, GOLDEN_CONFIGURATION))
             except LookupError as error:
                 print(f'FAIL: {error}')
                 sys.exit(1)
@@ -553,5 +600,5 @@ if failures:
     sys.exit(1)
 if roi_harness.recording_golden():
     roi_harness.golden(GOLDEN, GOLDEN_CONFIGURATION, records)
-print('ok: %d operations%s' % (len(records), ', identical to the Objective-C operations of %s' % reference[:12]
+print('ok: %d operations%s' % (len(records), ', identical to the Objective-C operations of %s but for the changed SUV rules' % reference[:12]
                                 if reference else ' by the Objective-C operations, as expected'))

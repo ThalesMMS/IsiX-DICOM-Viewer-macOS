@@ -21,7 +21,7 @@ import IsiXPluginKit
 /// Tool modes of the legacy ROI types (DCMView.h).
 enum IsiXLegacyToolMode {
     static let line = 5, rectangle = 6, oval = 9, polyline = 10, polygon = 11, angle = 12, text = 13
-    static let point = 19, brush = 20, unknown = -1
+    static let pencil = 15, point = 19, brush = 20, unknown = -1
 
     static func of(_ kind: IsiXROIKind) -> Int {
         switch kind {
@@ -34,7 +34,9 @@ enum IsiXLegacyToolMode {
         case .angle: return angle
         case .text: return text
         case .brush: return brush
-        default: return unknown
+        // By its name, not by the case: a plugin that links the case does not
+        // load in an application from before it.
+        default: return String(describing: kind) == "pencil" ? pencil : unknown
         }
     }
 

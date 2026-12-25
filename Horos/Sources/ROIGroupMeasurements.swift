@@ -11,12 +11,28 @@
 import AppKit
 import IsiXROI
 
+/// An image as a ROI on it is measured. It gives other values when its slab
+/// has other slices, or when it is made colour or grey, and only the view the
+/// user works in is told of that: the others of a divided viewer find it here.
+struct ROIDrawnImage: Equatable {
+    private let image: ObjectIdentifier, pixels: UnsafeMutablePointer<Float>?, isRGB: Bool
+    private let slices: Int16, mode: Int16, direction: Int16
+
+    init?(_ image: DCMPix?) {
+        guard let image else { return nil }
+        self.image = ObjectIdentifier(image)
+        (pixels, isRGB) = (image.horos_fImage, image.horos_isRGB)
+        (slices, mode, direction) = (image.stack, image.stackMode, image.stackDirection)
+    }
+}
+
 extension ROI {
     /// Supply a whole-structure measurement only for this planar draw.
     /// Other views can draw the same ROI using their own image geometry.
     @MainActor func draw(_ scale: Float, in view: DCMView, viewer: ViewerController?) {
         curView = view
         let image = view.curDCM
+        drawnImage = ROIDrawnImage(image)
         if let link = structureLink, let viewer, !hidden, link.showsAxes || isTextualDataDisplayed {
             structureMeasurements = viewer.sessionGraph.structureMeasurements.value(for: link.group(named: name), in: viewer)
         }
@@ -78,6 +94,10 @@ struct ROIGroupSlice: Sendable {
 /// snapshots of a single phase, never an editable ROI or a viewer.
 struct ROIGroupMeasurements: Sendable {
     let volume: Double
+    /// The intervals between two ROIs of the group with slices without any.
+    /// They are left out of the volume, never filled: the slices may have been
+    /// skipped, or the group may be of parts that do not touch.
+    let gapCount: Int
     let diameters: ROIVolumeDiameters?
 
     static func measure(_ slices: [ROIGroupSlice], origins: [SIMD3<Double>]) -> Self {
@@ -91,12 +111,24 @@ struct ROIGroupMeasurements: Sendable {
         let volume = result.map { $0.occupiedPlaneCount >= 2 ? $0.volumeCm3 : 0 } ?? 0
         let sections = slices.compactMap(\.section)
         let diameters = sections.count == slices.count ? ROIVolumeDiameters.measure(sections) : nil
-        return Self(volume: volume, diameters: diameters)
+        return Self(volume: volume, gapCount: result?.gapCount ?? 0, diameters: diameters)
     }
 
+    /// The volume, and whether slices without ROI leave part of the group out
+    /// of it; why there is none, when they leave everything out.
     var volumeText: String? {
-        guard volume.isFinite, volume > 0 else { return nil }
-        return String(format: volume < 10 ? "%.3f cm³" : "%.1f cm³", locale: Locale.current, volume)
+        guard volume.isFinite, volume > 0 else {
+            return gapCount > 0 ? NSLocalizedString("Slices without ROI", comment: "In place of the volume of a ROI group, when every interval between its ROIs has slices without ROI") : nil
+        }
+        let text = String(format: volume < 10 ? "%.3f cm³" : "%.1f cm³", locale: Locale.current, volume)
+        guard gapCount > 0 else { return text }
+        return String(format: NSLocalizedString("%@ (incomplete)", comment: "Volume of a ROI group that has slices without ROI between its ROIs"), text)
+    }
+
+    /// What the volume leaves out; nil when it is of the whole group.
+    var gapText: String? {
+        guard gapCount > 0 else { return nil }
+        return String(format: NSLocalizedString("Intervals left out of the volume because they have slices without ROI: %ld", comment: "ROI Manager, tool tip of the volume of a ROI group"), gapCount)
     }
 
     var dimensionsText: String? {

@@ -40,6 +40,7 @@
 import AppKit
 import UniformTypeIdentifiers
 import IsiXDatabase
+import IsiXDICOMNetwork
 import IsiXPreferences
 
 /// The font of the studies of DICOM nodes.
@@ -114,11 +115,17 @@ private let DISTANTSTUDYFONT = "Helvetica-BoldOblique"
 
     /// What the column `identifier` shows for `item`.
     func objectValue(identifier: String, item: Any?) -> Any? {
+        if identifier == "noFiles", let mark = incompleteMark(of: item) { return IncompleteStudyMarks.shared.count(mark) }
         let preferences = self.preferences
         return StudyListCell.objectValue(identifier: identifier, reportsMode: BrowserController.horos_reportsMode(),
                                          hidePatientName: { preferences[DatabasePreferences.hidesPatientName] },
                                          ageDisplay: { preferences[DatabasePreferences.yearOldDatabaseDisplay] },
                                          row: StudyListRow(item: item, cells: self))
+    }
+
+    /// What a retrieve left out of the study `item`; nil for a whole one.
+    private func incompleteMark(of item: Any?) -> IncompleteStudy.Mark? {
+        IncompleteStudyMarks.shared.mark(ofRow: item, shown: browser.horos_databaseIvar)
     }
 
     /// The date the report plugin chosen in the preferences gives a study.
@@ -140,8 +147,9 @@ private let DISTANTSTUDYFONT = "Helvetica-BoldOblique"
         FederatedStudySearch.listName(name, of: item, shown: browser.horos_databaseIvar)
     }
 
-    /// The tool tip of the recency icon at the start of the name, and the
-    /// retrieve hint of a study of a node.
+    /// The tool tip of the recency icon at the start of the name, that of a
+    /// study a retrieve left incomplete, on its name and its number of images,
+    /// and the retrieve hint of a study of a node.
     func toolTip(column tableColumn: NSTableColumn?, rect: NSRectPointer?, item: Any?, mouseLocation: NSPoint) -> String? {
         if isDistantRow(item) {
             return NSLocalizedString("Double-Click to retrieve", comment: "")
@@ -149,6 +157,10 @@ private let DISTANTSTUDYFONT = "Helvetica-BoldOblique"
 
         var tip: String?
         _ = HorosObjCException.caught({
+            if ["name", "noFiles"].contains(tableColumn?.identifier.rawValue), let mark = self.incompleteMark(of: item) {
+                tip = IncompleteStudyMarks.shared.toolTip(mark)
+                return
+            }
             guard BrowserObjC.literallyEqual(tableColumn?.identifier.rawValue, "name"), let rect else { return }
             let frame = rect.pointee
             let imageFrame = NSRect(x: frame.origin.x, y: frame.origin.y, width: frame.size.height, height: frame.size.height)
@@ -166,7 +178,8 @@ private let DISTANTSTUDYFONT = "Helvetica-BoldOblique"
             let now = Date().timeIntervalSinceReferenceDate
             let acquired = (rowValue(item, "date") as? Date)?.timeIntervalSinceReferenceDate
             let added = (rowValue(item, "dateAdded") as? Date)?.timeIntervalSinceReferenceDate
-            switch StudyListRowStyle.toolTip(now: now, acquired: acquired, added: added) {
+            switch StudyListRowStyle.toolTip(now: now, acquired: acquired, added: added,
+                                             todayStart: BrowserController.horos_startOfTodayReferenceInterval()) {
             case .tenMinutes: tip = NSLocalizedString("Acquired within the last 10 minutes", comment: "")
             case .hour: tip = NSLocalizedString("Acquired within the last hour", comment: "")
             case .fourHours: tip = NSLocalizedString("Acquired within the last 4 hours", comment: "")
@@ -254,9 +267,12 @@ private let DISTANTSTUDYFONT = "Helvetica-BoldOblique"
                     textCell?.backgroundColor = NSColor.unemphasizedSelectedContentBackgroundColor
                 }
 
-                // The icon before the name, as Settings › Database chooses it.
+                // The icon before the name, as Settings › Database chooses it;
+                // that of a study with images missing comes first.
                 let iconMode = StudyListRowStyle.IconMode(stored: preferences[DatabasePreferences.studyNameIcon])
-                if iconMode == .recency {
+                if incompleteMark(of: item) != nil {
+                    theCell?.image = IncompleteStudyMarks.icon
+                } else if iconMode == .recency {
                     let date = rowValue(item, "date") as? Date
                     let recency = StudyListRowStyle.recency(
                         dateSinceNow: date?.timeIntervalSinceNow, date: date?.timeIntervalSinceReferenceDate,

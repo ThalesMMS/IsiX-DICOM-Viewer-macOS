@@ -209,10 +209,14 @@ json.dump(convert(ds), sys.stdout)
         harness_dir.mkdir()
         (harness_dir / 'main.swift').write_text(HARNESS)
         binary = harness_dir / 'gsps-test'
+        # In one module with the overlay it imports in the application.
+        document = harness_dir / 'GSPSDocument.swift'
+        document.write_text((root / 'Horos/Sources/GSPSDocument.swift').read_text().replace('import IsiXImaging\n', ''))
         subprocess.run([
             'xcrun', 'swiftc',
             str(root / 'Horos/Sources/VOILookupTable.swift'),
-            str(root / 'Horos/Sources/GSPSDocument.swift'),
+            str(root / 'Modules/IsiXImaging/Sources/PresentationStateOverlay.swift'),
+            str(document),
             str(harness_dir / 'main.swift'),
             '-o', str(binary),
         ], check=True)

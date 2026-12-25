@@ -96,6 +96,16 @@ public class HorosVolumeLengthROI: ROI {
         coder.encode(_volumeLength)
     }
 
+    /// Without the points, which are where the line last projected, and
+    /// without the payload, whose entries the archive has in an order that
+    /// changes when it is read again: it is compared as a dictionary.
+    override func editedContent() -> Data? {
+        let shown = _points, payload = _volumeLength
+        defer { (_points, _volumeLength) = (shown, payload) }
+        (_points, _volumeLength) = ([], nil)
+        return super.editedContent()
+    }
+
     @discardableResult
     public override func copyROI(with zone: NSZone?) -> ROI? {
         let copy = super.copyROI(with: zone) as? HorosVolumeLengthROI

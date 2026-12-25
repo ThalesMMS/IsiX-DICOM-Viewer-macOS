@@ -26,11 +26,22 @@ struct ROIVolumeJobTests {
         try job.addROI(onImage: 2, area: 1)
         try job.addROI(onImage: 2, area: 1)
         try job.addROI(onImage: 3, area: 1)
-        #expect(!job.hasMissingImage)
+        #expect(job.missingImages.isEmpty)
         try job.addROI(onImage: 5, area: 1)
-        #expect(job.hasMissingImage)
+        #expect(job.missingImages == [4])
         #expect(job.roiCount == 4)
         #expect(job.occupiedImages == [2, 3, 5])
+        try job.addROI(onImage: 9, area: 1)
+        #expect(job.missingImages == [4, 6, 7, 8])
+    }
+
+    @Test func imagesAreListedInRangesOfAFewALine() {
+        #expect(ROIVolumeJob.imageList([4]) == "4")
+        #expect(ROIVolumeJob.imageList([12, 11, 4, 10, 9]) == "4, 9–12")
+        #expect(ROIVolumeJob.imageList(Array(stride(from: 2, through: 18, by: 2))) == "2, 4, 6, 8, 10, 12, 14, 16,\r18")
+        // More than the window has room for.
+        let many = ROIVolumeJob.imageList(Array(stride(from: 2, through: 40, by: 2)))
+        #expect(many == "2, 4, 6, 8, 10, 12, 14, 16,\r18, 20, 22, 24, 26, 28, 30, 32, …")
     }
 
     @Test func aVolumeNeedsTwoPlanesAndNoZero() {

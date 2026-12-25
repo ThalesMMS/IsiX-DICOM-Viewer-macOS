@@ -13,7 +13,7 @@
         </customObject>
         <customObject id="-1" userLabel="First Responder" customClass="FirstResponder"/>
         <customObject id="-3" userLabel="Application" customClass="NSObject"/>
-        <window title="IsiX DICOM Viewer Preferences" allowsToolTipsWhenApplicationIsInactive="NO" autorecalculatesKeyViewLoop="NO" oneShot="NO" visibleAtLaunch="NO" frameAutosaveName="PreferencesWindow" animationBehavior="default" id="19">
+        <window title="IsiX DICOM Viewer の設定" allowsToolTipsWhenApplicationIsInactive="NO" autorecalculatesKeyViewLoop="NO" oneShot="NO" visibleAtLaunch="NO" frameAutosaveName="PreferencesWindow" animationBehavior="default" id="19">
             <windowStyleMask key="styleMask" titled="YES" closable="YES" miniaturizable="YES" unifiedTitleAndToolbar="YES"/>
             <rect key="contentRect" x="114" y="455" width="554" height="432"/>
             <rect key="screenRect" x="0.0" y="0.0" width="2560" height="1417"/>
@@ -29,7 +29,7 @@
             </view>
             <toolbar key="toolbar" implicitIdentifier="95223799-629E-4BA8-B285-ED3A011B2554" autosavesConfiguration="NO" allowsUserCustomization="NO" displayMode="iconOnly" sizeMode="regular" id="600">
                 <allowedToolbarItems>
-                    <toolbarItem implicitItemIdentifier="0B43AA69-31E5-44AA-B706-1735CB33FB64" label="Navigation" paletteLabel="Navigation" id="622">
+                    <toolbarItem implicitItemIdentifier="0B43AA69-31E5-44AA-B706-1735CB33FB64" label="ナビゲーション" paletteLabel="ナビゲーション" id="622">
                         <nil key="toolTip"/>
                         <size key="minSize" width="49" height="25"/>
                         <size key="maxSize" width="53" height="25"/>
@@ -48,7 +48,7 @@
                             </connections>
                         </segmentedControl>
                     </toolbarItem>
-                    <toolbarItem implicitItemIdentifier="23BBC721-B7F6-47DA-B459-270759FABEDD" label="すべて表示" paletteLabel="Show All" id="626">
+                    <toolbarItem implicitItemIdentifier="23BBC721-B7F6-47DA-B459-270759FABEDD" label="すべて表示" paletteLabel="すべて表示" id="626">
                         <nil key="toolTip"/>
                         <size key="minSize" width="116" height="25"/>
                         <size key="maxSize" width="160" height="25"/>

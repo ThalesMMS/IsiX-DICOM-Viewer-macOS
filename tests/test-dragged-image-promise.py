@@ -25,6 +25,14 @@ import Foundation
                "hostile DICOM text leaked into the promised name: \(promise.suggestedFileName)")
   precondition(promise.suggestedFileName.hasSuffix(".jpg"))
   precondition(DraggedImagePromise.promisedContentType == "public.jpeg")
+  // With annotations that hide the patient's name, the promise does not tell it.
+  let parts = DraggedImageFile.parts(patient: "DOE JANE", studyDescription: "Brain MRI", series: "AX T2", showsPatientName: false)
+  let nameless = DraggedImagePromise(tiffData: tiff, study: parts.study, series: parts.series)
+  precondition(nameless.suggestedFileName == "Brain MRI - AX T2.jpg", nameless.suggestedFileName)
+  precondition(nameless.filePromiseProvider(nameless.filePromiseProviderForDragging(), fileNameForType: "public.jpeg")
+               == nameless.suggestedFileName)
+  let unnamed = DraggedImagePromise(tiffData: tiff, study: nil, series: nil)
+  precondition(unnamed.suggestedFileName == "IsiX DICOM Viewer.jpg")
 
   let folder = URL(fileURLWithPath: NSTemporaryDirectory())
       .appendingPathComponent("horos-drag-promise-\(UUID().uuidString)")

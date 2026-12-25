@@ -31,6 +31,7 @@ def text(path):
 
 capture = text('Horos/Sources/VRView+Capture.swift')
 view = text('Horos/Sources/MPRDCMView.swift')
+curved = text('Horos/Sources/CPRMPRDCMView.swift')
 plane = text('Horos/Sources/MPRDCMView+MetalPlane.swift')
 messages = text('Horos/Sources/MPRHostMessages.h')
 update = view[view.index('private dynamic func updateViewMPR(onLoading isLoading: Bool'):view.index('public dynamic func updateViewMPR(onLoading isLoading: Bool)')]
@@ -42,6 +43,11 @@ checks = [
      and '- (BOOL) hasFullDepthPicture;' in messages, 'the renderer says whether it has a picture to read'),
     ('if isLoading == false || _vrView?.hasFullDepthPicture() != true {\n                    _vrView?.render()' in update,
      'a plane VTK draws is rendered first when there is no picture yet, during the opening too'),
+    ('if isLoading == false || _vrView?.hasFullDepthPicture() != true {\n                    _vrView?.render()' in curved,
+     'the curved view also renders the first empty plane'),
+    ('vtk.rayCastImageInfoFused(false).hasReadablePlane' in capture and
+     'guard rayCastImage.hasReadablePlane else { return nil }' in capture,
+     'a non-null buffer with an invalid size or pitch is not a picture'),
     (0 <= render < read, 'the render comes before the reading'),
     (update.count('_vrView?.render()') == 1, 'one render for a plane'),
     ('if let reason, reason != controller?.metalHost.fallbackReason {' in plane and '%{public}@", reason)' in plane,

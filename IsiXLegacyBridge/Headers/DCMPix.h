@@ -82,7 +82,11 @@ ISIX_LEGACY_CLASS(DCMPix)
 - (void) CheckLoad;
 - (void) compute8bitRepresentation;
 
-/// The application's statistics of a ROI of this viewer, measured on this image.
+/// The statistics of a ROI on this image: the application's when the ROI is in
+/// the viewer and the pixels are the application's too. A ROI in no viewer, the
+/// pixels of a copy and those the plugin changed and has not given back yet are
+/// measured by the kit, on the values of getROIValue:::. A ROI that cannot be
+/// measured (no area, no pixel of the image) gives 0 and fails the command.
 - (void) computeROI: (IsiXLegacyROI*) roi :(float *) mean :(float *) total :(float *) dev :(float *) min :(float *) max;
 
 /// The patient coordinates of a pixel position: with pixelCenter (the

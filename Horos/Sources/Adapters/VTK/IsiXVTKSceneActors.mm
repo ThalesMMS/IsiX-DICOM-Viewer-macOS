@@ -651,6 +651,11 @@ static IsiXVTKActor *IsiXVTKMakeActor(NSError **error, const char *operation, Ma
     return made;
 }
 
+- (void)voxelsChanged
+{
+    IsiXVTKSet("voxelsChanged", {_reader}, [&] { _reader->Modified(); });
+}
+
 - (IsiXVTKActor *)outlineWithError:(NSError **)error
 {
     IsiXVTKActor *made = nil;

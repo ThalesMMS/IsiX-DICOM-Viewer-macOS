@@ -70,6 +70,22 @@ struct ROIGroupsTests {
         #expect(ROIGroups.members(of: 0, in: [0, 0]).isEmpty)
     }
 
+    @Test func copiedROIsKeepTheirGroupsUnderNewNumbers() {
+        // Two ROIs of a group, one of none and two of another group.
+        let copied = ROIGroups.renewed([7, 0, 7, 3, 3], now: 812.5)
+        #expect(copied[0] == copied[2] && copied[3] == copied[4])
+        #expect(copied[1] == ROIGroups.ungrouped)
+        #expect(Set(copied).count == 3 && Set(copied).isDisjoint(with: [7, 3]))
+        #expect(ROIGroups.renewed([], now: 812.5).isEmpty)
+    }
+
+    @Test func manyGroupsCopiedAtOnceStayApart() {
+        // A date of today, where numbers a fraction of a microsecond apart are one.
+        let now = 820_000_000.123, groups = [now] + (1...200).map(Double.init)
+        let copied = ROIGroups.renewed(groups, now: now)
+        #expect(Set(copied).count == groups.count && Set(copied).isDisjoint(with: groups))
+    }
+
     @Test func anUngroupedROIGoesToTheFrontOrTheBackAlone() {
         let a = Item(name: "a", group: 0), b = Item(name: "b", group: 0), c = Item(name: "c", group: 0)
         #expect(names(back([a, b, c], a)) == "b c a")
@@ -84,5 +100,39 @@ struct ROIGroupsTests {
         #expect(names(back([g1, x, g2, g3], g2)) == "x g1 g2 g3")
         #expect(names(front([x, g1, g2, g3], g2)) == "g1 g2 g3 x")
         #expect(names(front([g1, x, g1, g2], g2)) == "g1 g2 x")
+    }
+}
+
+/// The ROIs a command reaches past the image shown.
+struct ROICommandReachTests {
+    final class Mark { let name: String; init(_ name: String) { self.name = name } }
+
+    @Test func aSelectionOnTheImageShownAsksNothing() {
+        let a = Mark("a"), b = Mark("b")
+        let reach = ROICommandReach([[], [a, b], []], shown: 1)
+        #expect(reach.shown.map(\.name) == ["a", "b"] && reach.others.isEmpty && !reach.goesPastTheImage)
+        #expect(reach.series.count == 2 && reach.imageCount == 1)
+    }
+
+    @Test func ROIsOfOtherImagesAreCountedWithTheirImages() {
+        let a = Mark("a"), b = Mark("b"), c = Mark("c"), d = Mark("d")
+        let reach = ROICommandReach([[a], [], [b, c], [d]], shown: 2)
+        #expect(reach.shown.map(\.name) == ["b", "c"] && reach.others.map(\.name) == ["a", "d"])
+        #expect(reach.goesPastTheImage && reach.series.count == 4 && reach.imageCount == 3)
+        let hidden = ROICommandReach([[a], []], shown: 1)
+        #expect(hidden.shown.isEmpty && hidden.goesPastTheImage && hidden.imageCount == 1)
+    }
+
+    @Test func aROIShownOnEveryImageIsOne() {
+        let alias = Mark("alias"), other = Mark("other")
+        let alone = ROICommandReach([[alias], [alias], [alias]], shown: 1)
+        #expect(!alone.goesPastTheImage && alone.series.count == 1 && alone.imageCount == 1)
+        let both = ROICommandReach([[alias, other], [alias], [alias]], shown: 1)
+        #expect(both.others.map(\.name) == ["other"] && both.series.count == 2 && both.imageCount == 2)
+    }
+
+    @Test func anImagePastTheListsShowsNone() {
+        #expect(!ROICommandReach<Mark>([], shown: 0).goesPastTheImage)
+        #expect(ROICommandReach([[Mark("a")]], shown: 5).shown.isEmpty)
     }
 }

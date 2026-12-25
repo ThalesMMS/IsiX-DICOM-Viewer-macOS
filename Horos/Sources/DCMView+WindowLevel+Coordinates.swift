@@ -144,6 +144,7 @@ private let annotationPhrases: AnnotationPhrases = {
     phrases.mouseGrey = NSLocalizedString("X: %d px Y: %d px Value: %2.2f %@", comment: "Written over the image.")
     phrases.fusedColour = NSLocalizedString("Fused Image : X: %d px Y: %d px Value: R:%ld G:%ld B:%ld", comment: "Written over the image.")
     phrases.fusedGrey = NSLocalizedString("Fused Image : X: %d px Y: %d px Value: %2.2f %@", comment: "Written over the image.")
+    phrases.fusedName = NSLocalizedString("Fused Image", comment: "Written over the image.")
     phrases.suv = NSLocalizedString("SUV: %.2f", comment: "SUV: Standard Uptake Value. Written over the image.")
     phrases.fusedSUV = NSLocalizedString("SUV (fused image): %.2f", comment: "SUV: Standard Uptake Value. Written over the image.")
     phrases.zoom = NSLocalizedString("Zoom: %0.0f%%", comment: "Written over the image.")
@@ -163,6 +164,14 @@ private let annotationPhrases: AnnotationPhrases = {
                                          inferior: NSLocalizedString("I", comment: "I: Inferior"), superior: NSLocalizedString("S", comment: "S: Superior"))
     return phrases
 }()
+
+extension AnatomicalOrientation {
+    var displayLetters: OrientationLetters { letters(biped: annotationPhrases.letters) }
+
+    var limitation: String? {
+        incomplete ? NSLocalizedString("Quadruped orientation incomplete. Check the anatomical region.", comment: "") : nil
+    }
+}
 
 /// The lines of the annotations of one frame of a view: the fields of each position as the image's dictionary
 /// gives them, then the commands the layout makes of them, each group those of a position, with the signature
@@ -231,6 +240,22 @@ struct AnnotationFrameLines {
     }
 }
 
+/// A plane of the 3D MPR or of the curved MPR, which draws a square of the
+/// colour of its axis in its top right corner, but not in an export.
+@MainActor protocol PlaneColourSquareView: DCMView {}
+
+extension PlaneColourSquareView {
+    /// The side of the square, in backing pixels, whatever the display.
+    static var colourSquareSide: Float { 25 }
+
+    /// The square, from the top left corner of the view, which its texts keep clear of.
+    var colourSquare: CGRect {
+        guard stringID != "export" else { return .null }
+        let side = CGFloat(Self.colourSquareSide)
+        return CGRect(x: horos_drawingFrameRect.width - side, y: 0, width: side, height: side)
+    }
+}
+
 /// What the annotations of a view read from it, field by field, when a field
 /// shown at `level` asks: the mouse value, the window, the image's place in
 /// the series, the slice and the patient's name.
@@ -257,23 +282,33 @@ private struct ViewAnnotationValues: @MainActor AnnotationValueSource {
     func pixelProbe() -> AnnotationPixelProbe? {
         let stringID = view.horos_stringID
         guard (stringID?.length ?? 0) == 0 || (stringID?.isEqual(to: "previewDatabase") ?? false) else { return nil }
+        func monochrome(_ pix: DCMPix?, x: Float, y: Float, value: Float) -> AnnotationPixelProbe.Value {
+            guard let pix, let map = pix.quantitativePlane,
+                  let point = PixelProbe(width: pix.pwidth, height: pix.pheight).pixel(at: CGPoint(x: CGFloat(x), y: CGFloat(y)))
+            else { return .grey(value) }
+            return .quantitative(map.valueText(x: point.x, y: point.y, missing: NSLocalizedString("Not available", comment: ""),
+                                               ambiguous: NSLocalizedString("Ambiguous", comment: "")))
+        }
         let pix = view.curDCM
         let image = AnnotationPixelProbe.Reading(
             x: view.horos_mouseXPos, y: view.horos_mouseYPos,
             value: (pix?.isRGB ?? false) ? .colour(red: view.horos_pixelMouseValueR, green: view.horos_pixelMouseValueG, blue: view.horos_pixelMouseValueB)
-                                         : .grey(view.horos_pixelMouseValue),
-            suvConverted: pix?.suvConverted ?? false,
-            suv: (pix?.displaySUVValue ?? false) && (pix?.hasSUV ?? false) && !(pix?.suvConverted ?? false) ? view.getSUV() : nil)
+                                         : monochrome(pix, x: view.horos_mouseXPos, y: view.horos_mouseYPos, value: view.horos_pixelMouseValue),
+            suvConverted: pix?.valuesAreSUV ?? false,
+            suv: (pix?.displaySUVValue ?? false) && (pix?.hasSUV ?? false) && !(pix?.suvConverted ?? false) ? view.getSUV() : nil,
+            decimals: pix?.valueDecimals, unit: pix?.calculatedUnit ?? "")
         var fused: AnnotationPixelProbe.Reading?
-        if let blending = view.horos_blending {
+        if let blending = view.fusedViewShown {
             let fusedPix = blending.curDCM
             fused = AnnotationPixelProbe.Reading(
                 x: view.horos_blendingMouseXPos, y: view.horos_blendingMouseYPos,
                 value: (fusedPix?.isRGB ?? false) ? .colour(red: view.horos_blendingPixelMouseValueR, green: view.horos_blendingPixelMouseValueG,
                                                             blue: view.horos_blendingPixelMouseValueB)
-                                                  : .grey(view.horos_blendingPixelMouseValue),
-                suvConverted: fusedPix?.suvConverted ?? false,
-                suv: (fusedPix?.displaySUVValue ?? false) && (fusedPix?.hasSUV ?? false) && !(fusedPix?.suvConverted ?? false) ? view.getBlendedSUV() : nil)
+                                                  : monochrome(fusedPix, x: view.horos_blendingMouseXPos, y: view.horos_blendingMouseYPos,
+                                                               value: view.horos_blendingPixelMouseValue),
+                suvConverted: fusedPix?.valuesAreSUV ?? false,
+                suv: (fusedPix?.displaySUVValue ?? false) && (fusedPix?.hasSUV ?? false) && !(fusedPix?.suvConverted ?? false) ? view.getBlendedSUV() : nil,
+                decimals: fusedPix?.valueDecimals, unit: fusedPix?.calculatedUnit ?? "")
         }
         return AnnotationPixelProbe(image: image, fused: fused)
     }
@@ -455,7 +490,9 @@ extension DCMView {
     /// copied into `orientation` as a C string.
     @objc(getOrientationText:::)
     public dynamic func getOrientationText(_ orientation: UnsafeMutablePointer<CChar>!, _ vector: UnsafeMutablePointer<Float>!, _ inv: Bool) {
-        strcpy(orientation, annotationPhrases.letters.text((vector[0], vector[1], vector[2]), inverted: inv))
+        guard let orientation, let vector else { return }
+        let letters = (curDCM?.anatomicalOrientation ?? .biped).displayLetters
+        strcpy(orientation, letters.text((vector[0], vector[1], vector[2]), inverted: inv))
     }
 
     /// The foot of the perpendicular from a point to a plane, and the
@@ -573,7 +610,7 @@ extension DCMView {
 
     /// The orientation letters around the image (AnnotationOverlayLayout), and
     /// under the top one the notices about the image: its laterality, a flip,
-    /// a VOI LUT, why it has no pixels, a series still being received, and the
+    /// its LUTs, why it has no pixels, a series still being received, and the
     /// reference lines of a viewer that is not the key one.
     @objc(drawOrientation:)
     public dynamic func drawOrientation(_ size: NSRect) {
@@ -602,6 +639,13 @@ extension DCMView {
         if self.is2DViewer() && (self.curDCM?.voilutApplied ?? false) {
             notices.append(NSLocalizedString("VOI LUT Applied", comment: "Written over the image, under the top orientation letter"))
         }
+        if self.is2DViewer() && (self.curDCM?.drawsSigmoidWindow ?? false) {
+            notices.append(NSLocalizedString("Sigmoid VOI LUT Function", comment: "Written over the image, under the top orientation letter: the window follows a sigmoid curve, not a straight line"))
+        }
+        // The values shown, and those an ROI measures, are not what the file means.
+        if self.curDCM?.modalityLUTIsUnreadable ?? false {
+            notices.append(NSLocalizedString("Unreadable modality LUT: stored values", comment: "Written over the image, under the top orientation letter: its values are not calibrated"))
+        }
         // An empty frame is otherwise indistinguishable from a dark one, and the
         // only thing that said which it was went to the console.
         if let missing = self.curDCM?.missingPixelsReason, !missing.isEmpty {
@@ -620,14 +664,18 @@ extension DCMView {
             }
         }
 
-        // Determine Anterior, Posterior, Left, Right, Head, Foot
-        // float vectors[ 9];, on the stack.
+        let anatomicalOrientation = curDCM?.anatomicalOrientation ?? .biped
+        if let limitation = anatomicalOrientation.limitation { notices.append(limitation) }
         let commands = withUnsafeTemporaryAllocation(of: Float.self, capacity: 9) { vectorsBuffer in
             vectorsBuffer.initialize(repeating: 0)
             let vectors = vectorsBuffer.baseAddress!
             self.orientationCorrected(toView: vectors)
-            let letters = annotationPhrases.letters
+            let letters = anatomicalOrientation.displayLetters
             let row = (vectors[0], vectors[1], vectors[2]), column = (vectors[3], vectors[4], vectors[5])
+            // A projection has no direction cosines: its file names the sides in words.
+            if let edges = self.curDCM?.projectionLetters(xFlipped: xFlipped, yFlipped: yFlipped, rotation: self.horos_rotation) {
+                return layout.orientationCommands(left: edges.left, right: edges.right, top: edges.top, bottom: edges.bottom, notices: notices)
+            }
             return layout.orientationCommands(left: letters.text(row, inverted: true), right: letters.text(row, inverted: false),
                                               top: letters.text(column, inverted: true), bottom: letters.text(column, inverted: false),
                                               notices: notices)
@@ -736,7 +784,7 @@ extension DCMView {
             let colourBoxSize = AnnotationOverlayLayout.colourBoxSize(scale: sf, drawsBox: seriesNumber > 0)
             var layout = AnnotationOverlayLayout(originX: size.origin.x, originY: size.origin.y, width: size.size.width, height: size.size.height,
                                                  scale: sf, characterWidth: stringSize.width, lineHeight: stringSize.height,
-                                                 topLeftInset: self.horosScrollPreviewAnnotationInset(), colourBoxSize: colourBoxSize, edgeReserve: viewer2D == nil ? 0 : WindowFrameRule.annotationReserve)
+                                                 topLeftInset: self.horosScrollPreviewAnnotationInset(), topRightMark: (self as? any PlaneColourSquareView)?.colourSquare ?? .null, colourBoxSize: colourBoxSize, edgeReserve: viewer2D == nil ? 0 : WindowFrameRule.annotationReserve)
             if colourBoxSize != 0 {
                 let badge = SeriesListIdentification.badge(number: seriesNumber, study: windowStudy)
                 let boxSize = self.convertToBacking(badge.frameSize)
@@ -760,7 +808,10 @@ extension DCMView {
             var lowerLeftTop = Int(layout.start(of: "LowerLeft").y)
             var lowerCorners = LowerCornerText()
             let values = ViewAnnotationValues(view: self, level: annotations)
-            lines.lay(out: layout, fullText: fullText, phrases: annotationPhrases, values: values,
+            // The way the images go is said in the terms of the edges.
+            var phrases = annotationPhrases
+            phrases.letters = (self.curDCM?.anatomicalOrientation ?? .biped).displayLetters
+            lines.lay(out: layout, fullText: fullText, phrases: phrases, values: values,
                       signed: fullText && AnnotationLevel.showsText(level: annotations))
             if !orientationDrawn && lines.asksForOrientation { self.drawOrientation(size); orientationDrawn = true }
             lines.fit(around: self.frameOrientationCommands, layout: layout, font: self.horos_fontGL, scale: sf)
@@ -784,7 +835,7 @@ extension DCMView {
 
             // A 3D view of a series corrected for gantry tilt: above the lower left lines.
             if !self.is2DViewer(), AnnotationLevel.showsText(level: annotations),
-               let degrees = GantryTiltPolicy.correctedDegrees(of: (self.windowController() as? Window3DController)?.viewer()) {
+               let degrees = GantryTiltPolicy.correctedDegrees(in: self.windowController() as? Window3DController) {
                 let label = GantryTiltPolicy.label(degrees: degrees.floatValue)
                 let labelSize = self.convertToBacking(label.frameSize)
                 self.horosDraw(label, bounds: NSMakeRect(size.origin.x + CGFloat(6 * sf), CGFloat(lowerLeftTop) - labelSize.height,

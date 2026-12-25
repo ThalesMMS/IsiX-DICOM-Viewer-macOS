@@ -12,12 +12,22 @@ import AppKit
 import IsiXDICOMNetwork
 import IsiXPreferences
 
+private final class WorklistResultsTable: NSTableView {
+    override func keyDown(with event: NSEvent) {
+        if (event.keyCode == 36 || event.keyCode == 76), selectedRow >= 0 {
+            sendAction(doubleAction, to: target)
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+}
+
 /// Network > Modality Worklist…: the scheduled procedure steps of the nodes
 /// Settings > Locations marks with Worklist, with a mark on each step that has
 /// arrived in the local database.
 ///
 /// The window asks its nodes when it opens, when Refresh is clicked, when the
-/// days asked for change, and every few minutes as Settings > Locations sets
+/// filters change, and every few minutes as Settings > Locations sets
 /// it (ModalityWorklistRefresh). The marks are worked out again when studies
 /// are added to the database. Made in code: one window for the process,
 /// kept after it is closed so that it opens again as it was.
@@ -58,9 +68,10 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
         var width: CGFloat {
             switch self {
             case .received: return 60
-            case .scheduled: return 120
+            case .scheduled: return 150
             case .patientName: return 160
-            case .patientID, .accessionNumber: return 100
+            case .patientID: return 100
+            case .accessionNumber: return 128
             case .modality: return 60
             case .procedure: return 180
             case .station, .node: return 90
@@ -68,16 +79,17 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
         }
     }
 
-    private let table = NSTableView()
-    private let dateWindow = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let refreshButton = NSButton(title: NSLocalizedString("Refresh", comment: ""), target: nil, action: nil)
-    private let spinner = NSProgressIndicator()
+    private let table = WorklistResultsTable()
+    private let filters = ModalityWorklistFilters(frame: .zero)
+    private let scroll = NSScrollView()
+    private let scope = NSTextField(labelWithString: NSLocalizedString("Local filters: receipt, multiple modalities and shifts across dates", comment: "Worklist"))
     private let status = NSTextField(labelWithString: "")
 
     private var procedures: [ScheduledProcedure] = []
     private var matches: [String: WorklistReceivedStudy] = [:]
     private var lastAnswer: ModalityWorklistAnswer?
     private var lastUpdate: Date?
+    private var revision = 0
     private var refreshing = false
     /// A refresh asked for while one runs: it runs when that one ends.
     private var refreshAgain = false
@@ -103,13 +115,18 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
 
     private init(processGraph: ProcessGraph) {
         self.processGraph = processGraph
-        // Wide enough for the nine columns of the list, 996 points with their spacing, inside its margins.
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1030, height: 460),
+        // Wide enough for the nine columns of the list, inside its margins.
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1090, height: 680),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = NSLocalizedString("Modality Worklist", comment: "Title of the Modality Worklist window")
-        window.minSize = NSSize(width: 560, height: 240)
         window.isReleasedWhenClosed = false
         _ = window.setFrameAutosaveName("IsiXModalityWorklistWindow")
+        // Enforce the minimum even for frames saved with the shorter search bar.
+        window.contentMinSize = NSSize(width: 960, height: 640)
+        if let size = window.contentView?.bounds.size {
+            window.setContentSize(NSSize(width: max(size.width, window.contentMinSize.width),
+                                         height: max(size.height, window.contentMinSize.height)))
+        }
         super.init(window: window)
         window.delegate = self
         layOut(in: window.contentView ?? NSView())
@@ -125,34 +142,16 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
 
     private func layOut(in content: NSView) {
         let bounds = content.bounds
-        let label = NSTextField(labelWithString: NSLocalizedString("Scheduled for:", comment: "Modality Worklist window, before the popup of the days asked for"))
-        label.sizeToFit()
-        label.frame.origin = NSPoint(x: 14, y: bounds.maxY - 34 + (22 - label.frame.height) / 2)
-        label.autoresizingMask = [.maxXMargin, .minYMargin]
-
-        dateWindow.addItems(withTitles: [NSLocalizedString("Today", comment: ""),
-                                         NSLocalizedString("Next 7 days", comment: "Modality Worklist window, the steps of today and the six days after"),
-                                         NSLocalizedString("Any date", comment: "")])
-        for (index, item) in dateWindow.itemArray.enumerated() { item.tag = ModalityWorklistQuery.DateWindow.allCases[index].rawValue }
-        dateWindow.sizeToFit()
-        dateWindow.frame = NSRect(x: label.frame.maxX + 6, y: bounds.maxY - 36, width: max(dateWindow.frame.width, 150), height: 26)
-        dateWindow.autoresizingMask = [.maxXMargin, .minYMargin]
-        dateWindow.target = self
-        dateWindow.action = #selector(dateWindowChanged(_:))
-
-        refreshButton.bezelStyle = .rounded
-        refreshButton.sizeToFit()
-        refreshButton.frame = NSRect(x: bounds.maxX - 14 - max(refreshButton.frame.width, 90), y: bounds.maxY - 38,
-                                     width: max(refreshButton.frame.width, 90), height: 30)
-        refreshButton.autoresizingMask = [.minXMargin, .minYMargin]
-        refreshButton.target = self
-        refreshButton.action = #selector(refresh(_:))
-
-        spinner.style = .spinning
-        spinner.controlSize = .small
-        spinner.isDisplayedWhenStopped = false
-        spinner.frame = NSRect(x: refreshButton.frame.minX - 24, y: bounds.maxY - 31, width: 16, height: 16)
-        spinner.autoresizingMask = [.minXMargin, .minYMargin]
+        filters.onQuery = { [weak self] in
+            guard let self else { return }
+            self.lastAnswer = nil
+            self.updateMatches()
+            self.refresh(nil)
+        }
+        filters.onRefresh = { [weak self] in self?.refresh(nil) }
+        filters.onEdit = { [weak self] in self?.editing() }
+        filters.onReceipt = { [weak self] in self?.updateMatches() }
+        window?.initialFirstResponder = filters.search
 
         for column in Column.allCases {
             let tableColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(column.rawValue))
@@ -165,7 +164,7 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
         }
         table.usesAlternatingRowBackgroundColors = true
         table.allowsMultipleSelection = false
-        table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         // A table made in code has 17 points between its columns, and the list was 1108 points wide for the 960
         // of its columns: it has the 3 points of the tables of the nibs.
         table.intercellSpacing = NSSize(width: 3, height: 2)
@@ -180,60 +179,93 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
         table.menu = menu
         table.autosaveName = "IsiXModalityWorklistTable"
         table.autosaveTableColumns = true
-        // The widths of Column are those of short English headers, and the saved ones were left under the
-        // headers of the language of that day: "Accession Number" needs 103 points and has 100, and
-        // "Регистрационный номер" 141. A column whose header needs more takes the room from the columns that
-        // have some to spare, and no column can be made narrower than its header after that.
+        // Respect saved widths while reserving room for translated headers, the sort arrow and the time.
         PaneFit.fitColumns(of: table)
         for column in table.tableColumns where !column.title.isEmpty {
             column.minWidth = max(column.minWidth, ceil(column.headerCell.cellSize.width))
+            if column.identifier.rawValue == Column.accessionNumber.rawValue {
+                column.minWidth += 18
+                column.width = max(column.width, column.minWidth)
+            }
+            if column.identifier.rawValue == Column.scheduled.rawValue {
+                column.minWidth = max(column.minWidth, Column.scheduled.width)
+                column.width = max(column.width, column.minWidth)
+            }
         }
 
-        let scroll = NSScrollView(frame: NSRect(x: 14, y: 36, width: bounds.width - 28, height: bounds.height - 36 - 46))
         scroll.documentView = table
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = true
         scroll.borderType = .bezelBorder
-        scroll.autoresizingMask = [.width, .height]
 
-        status.frame = NSRect(x: 14, y: 10, width: bounds.width - 28, height: 18)
+        status.frame = NSRect(x: 14, y: 23, width: bounds.width - 28, height: 18)
+        scope.frame = NSRect(x: 14, y: 5, width: bounds.width - 28, height: 16)
+        scope.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        scope.textColor = .secondaryLabelColor
+        scope.autoresizingMask = [.width, .maxYMargin]
         status.lineBreakMode = .byTruncatingTail
         status.textColor = .secondaryLabelColor
         status.autoresizingMask = [.width, .maxYMargin]
 
-        for view in [label, dateWindow, spinner, refreshButton, scroll, status] as [NSView] { content.addSubview(view) }
+        for view in [filters, scroll, status, scope] as [NSView] { content.addSubview(view) }
+        layoutResults()
         // Outside a scroll view a list has the margins of one with no border, 29 points where the bordered one it
         // becomes has 9, and as it entered its scroll view its last column gave the difference and the 15 points
         // of a scroller: "Node" had 61 of its 90 points, with room left after it. It takes the room the list has.
         table.sizeLastColumnToFit()
     }
 
+    func windowDidResize(_ notification: Notification) {
+        layoutResults()
+    }
+
+    private func layoutResults() {
+        guard let bounds = window?.contentView?.bounds else { return }
+        let width = bounds.width - 28
+        let height: CGFloat = 270
+        filters.frame = NSRect(x: 14, y: bounds.maxY - height, width: width, height: height)
+        filters.needsLayout = true
+        scroll.frame = NSRect(x: 14, y: 46, width: width, height: max(0, filters.frame.minY - 46))
+    }
+
     // MARK: Refresh
 
-    /// The steps of the worklist nodes, asked again.
+    private func editing() {
+        revision += 1
+        refreshAgain = false
+        lastAnswer = nil
+        updateMatches()
+        showStatus(NSLocalizedString("Press Return or Refresh to search.", comment: "Worklist search"))
+    }
+
+    /// A DIMSE association can block. Coalesce pending requests, reading the
+    /// controls again when the association ends. Never display an older reply.
     @objc func refresh(_ sender: Any?) {
+        revision += 1
+        showStatus(NSLocalizedString("Asking for the worklist…", comment: ""))
         guard !refreshing else {
             refreshAgain = true
             return
         }
         refreshing = true
-        spinner.startAnimation(nil)
-        showStatus(NSLocalizedString("Asking for the worklist…", comment: "Modality Worklist window, while the nodes are asked"))
-        let days = ModalityWorklistQuery.DateWindow(rawValue: dateWindow.selectedTag()) ?? .today
+        filters.spinner.startAnimation(nil)
+        let request = revision
+        let sources = filters.selectedSources()
+        let filter = filters.filter
         Task { [weak self] in
-            let answer = await ModalityWorklistService.refresh(filter: .init(dateWindow: days))
-            self?.finishRefresh(answer)
+            let answer = await ModalityWorklistService.refresh(filter: filter, sources: sources)
+            self?.finishRefresh(answer, request: request)
         }
     }
 
-    private func finishRefresh(_ answer: ModalityWorklistAnswer) {
+    private func finishRefresh(_ answer: ModalityWorklistAnswer, request: Int) {
         refreshing = false
-        spinner.stopAnimation(nil)
-        lastAnswer = answer
-        lastUpdate = Date()
-        procedures = answer.procedures
-        sortProcedures()
-        updateMatches()
+        filters.spinner.stopAnimation(nil)
+        if request == revision {
+            lastAnswer = answer
+            lastUpdate = Date()
+            updateMatches()
+        }
         scheduleTimer()
         if refreshAgain {
             refreshAgain = false
@@ -241,20 +273,40 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
         }
     }
 
-    @objc private func dateWindowChanged(_ sender: Any?) {
-        refresh(sender)
+    /// Always start with the full reply. A newly arrived study can either
+    /// enter or leave the visible rows without another query.
+    private func updateMatches() {
+        let all = lastAnswer?.procedures ?? []
+        let received = ModalityWorklistService.matches(for: all)
+        let receipt = filters.reception
+        let selected = selectedID
+        procedures = all.filter { receipt.includes(received: received[$0.id] != nil) }
+        matches = receipt == .outstanding ? [:] : received
+        reload(selecting: selected)
+        showSummary()
     }
 
-    /// The marks of the steps, read again from the database.
-    private func updateMatches() {
-        matches = ModalityWorklistService.matches(for: procedures)
+    private var selectedID: String? {
+        procedures.indices.contains(table.selectedRow) ? procedures[table.selectedRow].id : nil
+    }
+
+    private func reload(selecting id: String?) {
+        sortProcedures()
         table.reloadData()
-        showSummary()
+        if let id, let index = procedures.firstIndex(where: { $0.id == id }) {
+            table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        } else {
+            table.deselectAll(nil)
+        }
     }
 
     private func showSummary() {
         guard let answer = lastAnswer else { return }
         guard answer.askedNodes > 0 else {
+            if filters.hasSourceSelection {
+                showStatus(NSLocalizedString("Selected sources unavailable. Clear filters or check Locations.", comment: "Worklist"))
+                return
+            }
             showStatus(NSLocalizedString("No DICOM node provides the worklist: check Worklist beside a node in Settings > Locations.",
                                          comment: "Modality Worklist window, no node is marked for the worklist"))
             return
@@ -263,6 +315,9 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
                             procedures.count),
                      String(format: NSLocalizedString("Received: %ld", comment: "Modality Worklist window, number of steps whose study has arrived"),
                             matches.count)]
+        if procedures.isEmpty && answer.failures.count < answer.askedNodes {
+            parts.insert(NSLocalizedString("No matching steps", comment: "Worklist"), at: 0)
+        }
         if let lastUpdate {
             parts.append(String(format: NSLocalizedString("Updated at %@", comment: "Modality Worklist window, time of the last answer"),
                                 DateFormatter.localizedString(from: lastUpdate, dateStyle: .none, timeStyle: .medium)))
@@ -273,7 +328,8 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
             String(format: NSLocalizedString("%1$@ did not answer: %2$@", comment: "Modality Worklist window, a node that failed, and why"),
                    failure.node, reason)
         }
-        let line = parts + answer.failures.map { failed($0, reason: ModalityWorklistStatus.firstSentence(of: $0.reason)) }
+        let failures = answer.failures.map { failed($0, reason: ModalityWorklistStatus.firstSentence(of: $0.reason)) }
+        let line = answer.failures.count == answer.askedNodes ? failures : parts + failures
         let whole = parts + answer.failures.map { failed($0, reason: $0.reason) }
         showStatus(line.joined(separator: "   "), toolTip: whole.joined(separator: "\n"))
     }
@@ -296,7 +352,10 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
         timerInterval = interval
         guard let interval else { return }
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh(nil) }
+            MainActor.assumeIsolated {
+                guard let self, !self.refreshing else { return }
+                self.refresh(nil)
+            }
         }
     }
 
@@ -321,6 +380,8 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
     }
 
     func windowWillClose(_ notification: Notification) {
+        revision += 1
+        refreshAgain = false
         stopObserving()
     }
 
@@ -381,8 +442,7 @@ final class ModalityWorklistWindowController: NSWindowController, NSWindowDelega
     }
 
     func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
-        sortProcedures()
-        tableView.reloadData()
+        reload(selecting: selectedID)
     }
 
     private func text(of procedure: ScheduledProcedure, in column: Column) -> String {

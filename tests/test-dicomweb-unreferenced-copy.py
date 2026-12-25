@@ -302,7 +302,7 @@ check('QueryIdentifiers.instanceListing(series: seriesInstanceUID,\n' in images 
       'a study listing asks each series for the Instance Number')
 check('if let number = image.name(), !number.isEmpty { instance.instanceNumber = number }' in retrieve,
       'each listed instance is given with its Instance Number')
-handler = session[session.index('let handler: (String) -> String? = {'):session.index('let requestFailure = queue.perform(')]
+handler = session[session.index('let handler: (String) -> String? = {'):session.index('requestFailure = queue.perform(')]
 dataset = (root / 'Horos/Sources/Adapters/DCMTK/IsiXDCMTKDataset.mm').read_text()
 check('sources.isEmpty && !wantedSyntax.isEmpty && IsiXDCMTKDataset.isLossyTransferSyntax(' in handler
       and 'DcmXfer(uid.UTF8String ?: "").isPixelDataLossyCompressed()' in dataset,

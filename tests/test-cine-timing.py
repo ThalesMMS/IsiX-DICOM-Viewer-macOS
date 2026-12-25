@@ -10,7 +10,13 @@ reached and then shows it, and gives none to the images that follow until it
 finds one loaded: with a load that never ends and no image loaded it waits a
 second once and then plays at its rate, as it does with its next images loaded.
 
-This isolates scheduling from DICOM decoding, GPU rendering and synchronization.
+Every image the "Browse" player shows sends the other viewers how far it moved,
+looping or bouncing off the ends, in a series shown in either order, so that a
+viewer that follows by relative index stays as many images away as it was. So
+does a jump the user asks for (ViewerSlices, ViewerController+SeriesNavigation),
+and an image shown for a layout, a print or a plugin sends no move.
+
+This isolates scheduling from DICOM decoding and GPU rendering.
 """
 from pathlib import Path
 import math
@@ -102,6 +108,14 @@ for field, body in [('horos_lastTime', slice_start), ('horos_lastTimeFrame', sli
         raise SystemExit(f'the player no longer starts {field} from the uptime')
 initializers = 'v->lastTime=testUptime(); v->lastTimeFrame=testUptime(); v->lastMovieTime=testUptime();'
 
+# The image shown for the user (a ROI or a mask he goes to), or for a layout, a print or a plugin.
+place = method(browse, '    func show(index: Int')
+facades += method(browse, '    @objc(setImageIndex:)')
+for source in ('ROIManagerController.swift', 'ViewerMasksPanel.swift'):
+    text = (root / 'Horos/Sources' / source).read_text(encoding='utf-8')
+    if not re.search(r'ViewerSlices\(viewer: viewer\)\.show\(index: [^\n]*, movingOthers: true[,)]', text) or 'setImageIndex(' in text:
+        raise SystemExit(f'{source} goes to an image without taking the synchronized viewers along')
+
 header = r'''
 #pragma clang diagnostic ignored "-Wnullability-completeness"
 #import <AppKit/AppKit.h>
@@ -119,6 +133,7 @@ double testUptime(void);
 @interface ImageProbe : NSObject
 @property NSInteger curImage;
 @property BOOL flippedData;
+@property NSInteger sent, messages;
 - (void)setIndex:(NSInteger)index;
 - (void)sendSyncMessage:(NSInteger)value;
 - (void)displayIfNeeded;
@@ -144,6 +159,7 @@ NS_SWIFT_UI_ACTOR
 - (void)setMovieIndex:(short)value;
 - (void)propagateSettings;
 - (void)adjustSlider;
+- (short)getNumberOfImages;
 // The accessors of ViewerController+SwiftIvars.h, on the same ivars.
 @property(retain, nullable) NSThread* horos_loadingThread;
 @property(assign) BOOL horos_windowWillClose;
@@ -185,6 +201,8 @@ double testUptime(void) {
 @interface ViewerController (Players)
 - (void)performAnimation:(id)sender;
 - (void)performMovieAnimation:(id)sender;
+- (void)setImageIndex:(NSInteger)index;
+- (void)jumpToImage:(NSInteger)index;
 @end
 @implementation DCMPix
 - (BOOL)isLoaded { return self.loaded; }
@@ -193,7 +211,7 @@ double testUptime(void) {
 @end
 @implementation ImageProbe
 - (void)setIndex:(NSInteger)index { self.curImage=index; }
-- (void)sendSyncMessage:(NSInteger) value {}
+- (void)sendSyncMessage:(NSInteger) value { self.sent=value; self.messages++; }
 - (void)displayIfNeeded {}
 @end
 @implementation ViewerController
@@ -210,6 +228,7 @@ double testUptime(void) {
 - (void)setMovieIndex:(short)value { phaseCount++; }
 - (void)propagateSettings {}
 - (void)adjustSlider { sliceCount++; }
+- (short)getNumberOfImages { return pixList[curMovieIndex].count; }
 - (NSThread*)horos_loadingThread { return loadingThread; }
 - (void)setHoros_loadingThread:(NSThread*)value { loadingThread=value; }
 - (BOOL)horos_windowWillClose { return windowWillClose; }
@@ -252,6 +271,49 @@ static int advancesIn(ViewerController *v, int mode) {
  }
  return (mode ? v->phaseCount : v->sliceCount)-before;
 }
+// The image of a viewer of `count` images that follows by relative index: it moves by what it is sent, around its ends.
+static NSInteger followed(NSInteger image, NSInteger sent, NSInteger count) {
+ return (((image+sent)%count)+count)%count;
+}
+// The "Browse" player over ten images, both ways, and a series of ten and one of twelve that follow it three images away.
+static BOOL browseTakesFollowersAlong(void) {
+ useTestClock=YES; testClock=3000;
+ for (int loops=0; loops<2; loops++) for (int flipped=0; flipped<2; flipped++) for (int direction=-1; direction<2; direction+=2) {
+  ViewerController *v=[ViewerController new];
+  while (v->pixList[0].count<10) { DCMPix *pix=[DCMPix new]; pix.loaded=YES; [v->pixList[0] addObject:pix]; }
+  v->speedSlider.floatValue=20; v->loopButton.state=loops ? NSControlStateValueOn : NSControlStateValueOff;
+  v->direction=direction; v->imageView.flippedData=flipped; v->imageView.curImage=6;
+  INITIALIZERS
+  NSInteger same=9, longer=9, wraps=0, turns=0;
+  for (int frame=1; frame<=25; frame++) {
+   NSInteger before=v->imageView.curImage; float way=v->direction;
+   testClock+=0.06; [v performAnimation:nil];
+   NSInteger now=v->imageView.curImage, sent=v->imageView.sent;
+   // A series shown in reverse stays a frame on the image it turns at.
+   if (v->imageView.messages!=frame || (now==before && v->direction==way) || sent!=now-before) {
+    fprintf(stderr,"FAIL: Browse from image %ld to %ld sends %ld (loops %d, flipped %d)\n",(long)before,(long)now,(long)sent,loops,flipped); return NO;
+   }
+   if (labs(sent)>1) wraps++;
+   if (v->direction!=way) turns++;
+   same=followed(same,sent,10); longer=followed(longer,sent,12);
+   if (same!=(now+3)%10 || longer!=(now+3)%12) {
+    fprintf(stderr,"FAIL: Browse at image %ld has the series that follow at %ld and %ld, not three images away\n",(long)now,(long)same,(long)longer); return NO;
+   }
+  }
+  if (loops ? !(wraps>=2 && turns==0) : !(turns>=2 && wraps==0)) { fprintf(stderr,"FAIL: Browse did not reach the ends (loops %d: %ld wraps, %ld turns)\n",loops,(long)wraps,(long)turns); return NO; }
+ }
+ // The jump to a ROI or a mask takes them along; an image shown for a layout, a print or a plugin does not.
+ for (int flipped=0; flipped<2; flipped++) {
+  ViewerController *v=[ViewerController new];
+  v->imageView.flippedData=flipped; v->imageView.curImage=0;
+  [v jumpToImage:flipped ? 0 : 2];
+  if (v->imageView.curImage!=2 || v->imageView.sent!=2 || v->imageView.messages!=1) { fprintf(stderr,"FAIL: a jump to image %ld sends %ld\n",(long)v->imageView.curImage,(long)v->imageView.sent); return NO; }
+  [v setImageIndex:1];
+  if (v->imageView.curImage!=1 || v->imageView.sent!=0 || v->imageView.messages!=2) { fprintf(stderr,"FAIL: an image placed sends %ld\n",(long)v->imageView.sent); return NO; }
+ }
+ useTestClock=NO;
+ return YES;
+}
 static void runFor(double duration) {
  double end=NSProcessInfo.processInfo.systemUptime+duration;
  while (NSProcessInfo.processInfo.systemUptime < end)
@@ -261,6 +323,7 @@ int main(void) { @autoreleasepool {
  [NSApplication sharedApplication];
  if (!(floor(3.2*20)-1 <= 63 && 63 <= ceil(3.2*20))) return 1;
  if (floor(3.2*20)-1 <= 16 && 16 <= ceil(3.2*20)) return 1;
+ if (!browseTakesFollowersAlong()) return 1;
  for (int mode=0; mode<2; mode++) {
   for (NSNumber *rate in @[@1,@5,@20]) {
    ViewerController *v=[ViewerController new];
@@ -335,7 +398,7 @@ int main(void) { @autoreleasepool {
    return 1;
   }
  }
- NSLog(@"PASS: slice and phase cadence on simulated uptime, playback continues across civil-clock rollback, and a player follows the load of its series without being stopped by it");
+ NSLog(@"PASS: slice and phase cadence on simulated uptime, playback continues across civil-clock rollback, a player follows the load of its series without being stopped by it, and Browse and the jumps send how far they moved");
 } }
 '''.replace('INITIALIZERS', initializers)
 with tempfile.TemporaryDirectory(prefix='horos-cine-timing-') as directory:
@@ -348,7 +411,9 @@ with tempfile.TemporaryDirectory(prefix='horos-cine-timing-') as directory:
                                       '// The view\'s stack, which the player steps from.\n'
                                       'extension ImageProbe {\n    var stackNavigation: StackNavigation { StackNavigation(current: curImage) }\n}\n\n'
                                       'extension ViewerController {\n    var sessionGraph: HarnessGraph! { HarnessGraph() }\n\n'
-                                      + facades + '}\n\n' + shell + callbacks + '}\n')
+                                      + facades
+                                      + '\n    @objc(jumpToImage:) func jump(toImage index: Int) { ViewerSlices(viewer: self).show(index: index, movingOthers: true) }\n}\n\n'
+                                      + '@MainActor struct ViewerSlices {\n    let viewer: ViewerController\n\n' + place + '}\n\n' + shell + callbacks + '}\n')
     subprocess.run(['xcrun','clang','-c','-fobjc-arc','-I',str(path),str(path/'test.m'),'-o',str(path/'test.o')],check=True)
     subprocess.run(['xcrun','swiftc','-parse-as-library',*module_flags('IsiXImaging', path / 'modules'),
                     *module_flags('IsiXPreferences', path / 'modules'),

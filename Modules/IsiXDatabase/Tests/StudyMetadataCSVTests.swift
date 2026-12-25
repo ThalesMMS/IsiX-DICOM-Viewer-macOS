@@ -20,9 +20,21 @@ import IsiXDatabase
         #expect(StudyMetadataCSV.escaped("he said \"twice\"") == "\"he said \"\"twice\"\"\"")
         #expect(StudyMetadataCSV.escaped("one\rtwo") == "\"one\rtwo\"")
         #expect(StudyMetadataCSV.escaped("one\ntwo") == "\"one\ntwo\"")
+        #expect(StudyMetadataCSV.escaped("one\r\ntwo") == "\"one\r\ntwo\"")
         #expect(StudyMetadataCSV.escaped(nil) == "")
         // A tab does not have to be quoted in a CSV.
         #expect(StudyMetadataCSV.escaped("Hospital\tof Tabs") == "Hospital\tof Tabs")
+    }
+
+    @Test func multilineCommentsStayInOneStudyInColumnOrder() {
+        let columns = ["PatientID", "PatientComments", "StudyID"]
+        let rows = StudyMetadataCSV.table(columns: columns, studies: [
+            ["PatientID": "A", "PatientComments": "part1\r\npart2", "StudyID": "1"],
+            ["PatientID": "B", "PatientComments": "a\rb\nc,d\"e", "StudyID": "2"],
+        ])
+        let expected = "PatientID,PatientComments,StudyID,Missing\r\n"
+            + "A,\"part1\r\npart2\",1,\r\nB,\"a\rb\nc,d\"\"e\",2,\r\n"
+        #expect(StudyMetadataCSV.csv(fromRows: rows) == expected)
     }
 
     @Test func rowsAreCRLFSeparatedAndTheFileEndsWithOne() {

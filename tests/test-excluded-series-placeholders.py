@@ -212,13 +212,14 @@ else:
 thumbnails = (root / 'Horos/Sources/O2ViewerThumbnailsMatrix.swift').read_text()
 assert 'O2ViewerThumbnailsMatrixRepresentedObject)?.object is DicomSeries' in thumbnails, 'only a series is dragged'
 
-# The browser's placeholders are its ViewerOpener's; the browser keeps the
+# The browser's placeholders are ExcludedSeriesCells'; the browser keeps the
 # selectors the preview, the viewers and the cells send.
 facade = (root / 'Horos/Sources/BrowserController+ExcludedSeries.swift').read_text()
-assert 'viewerOpener.prepareExcludedSeries(of: item)' in facade and 'viewerOpener.layOutExcludedSeriesCells()' in facade
+assert 'viewerOpener.excludedSeriesCells.prepare(for: item)' in facade and 'viewerOpener.excludedSeriesCells.layOut()' in facade
 browser = (root / 'Horos/Sources/ViewerOpener.swift').read_text()
-assert 'ExcludedSeries.withoutLocalInstances(pending)' in browser and 'compressedSopInstanceUID IN %@' in browser
-assert 'static let firstExcludedSeriesTag = -1000' in browser and 'cell.tag = Self.firstExcludedSeriesTag - k' in browser
+cells = (root / 'Horos/Sources/ExcludedSeriesCells.swift').read_text()
+assert 'ExcludedSeries.withoutLocalInstances(pending)' in cells and 'compressedSopInstanceUID IN %@' in cells
+assert 'static let firstTag = -1000' in cells and 'cell.tag = Self.firstTag - k' in cells
 # Opening takes a series by its cell's tag through IsiXDatabase's
 # ThumbnailCellTag, which names no row for a placeholder's negative tag; a
 # bare `count > tag` lets it through and the array read traps.

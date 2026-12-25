@@ -40,6 +40,21 @@ import Testing
         pixels.withUnsafeMutableBufferPointer { PETSUVConversion.scale($0.baseAddress!, count: -1, by: 2) }
         #expect(pixels == [1.5, -3.75, 3])
     }
+
+    @Test func bodyWeightRequiresFinitePositiveParameters() {
+        let injection = Date(timeIntervalSinceReferenceDate: 0)
+        let acquisition = injection.addingTimeInterval(3600)
+        for invalid: Float in [0, -1, .nan, .infinity, -.infinity] {
+            #expect(!PETSUVConversion.canConvert(isRGB: false, units: "BQML", philipsFactor: 0,
+                radionuclideTotalDoseCorrected: 370000000, patientsWeight: invalid, hasSUV: true))
+            #expect(!PETSUVConversion.canConvert(isRGB: false, units: "CNTS", philipsFactor: invalid,
+                radionuclideTotalDoseCorrected: 370000000, patientsWeight: 70, hasSUV: true))
+            #expect(SUVComputation.correctedDose(decayCorrection: "ADMIN", dose: invalid, halflife: 6586,
+                injection: injection, acquisition: acquisition).dose == 0)
+            #expect(SUVComputation.correctedDose(decayCorrection: "START", dose: 370000000, halflife: invalid,
+                injection: injection, acquisition: acquisition).dose == 0)
+        }
+    }
 }
 
 @Suite struct CalibrationNumberTests {

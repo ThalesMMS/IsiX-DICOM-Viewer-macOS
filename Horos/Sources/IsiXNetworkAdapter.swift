@@ -9,6 +9,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import AppKit
+import IsiXDatabase
 import IsiXDICOMNetwork
 import IsiXHTTPServer
 import IsiXPreferences
@@ -61,8 +62,8 @@ extension IsiXPluginHost: IsiXXMLRPCBackend {
         if !NetworkPreferences.isOn(NetworkPreferences.dicomSendAllowed, in: PreferencesSource.process.preferences, whenAbsent: true) {
             // The plugin is told in the user's language; the log, in English.
             NSLog("IsiX plugin send to %@ refused: DICOM sending is not activated", id)
-            throw IsiXPluginError.networkFailure(NSLocalizedString("DICOM Sending is not activated. Contact your PACS manager for more information about DICOM Send.",
-                                                                   comment: ""))
+            throw IsiXPluginError.sendingDisabled(NSLocalizedString("DICOM Sending is not activated. Contact your PACS manager for more information about DICOM Send.",
+                                                                    comment: ""))
         }
         let entry = try Self.entry(id, for: .send)
         var paths = try onMainActorSync { try self.databaseFilePaths(for: request) }
@@ -97,7 +98,10 @@ extension IsiXPluginHost: IsiXXMLRPCBackend {
         if let logReason {
             NSLog("IsiX plugin send to %@: %ld of %ld files were not sent: %@", id, paths.count - sent, paths.count, logReason)
         }
-        if sent == 0, let reason { throw IsiXPluginError.networkFailure(reason) }
+        // A node that took the association and refused every file answered: the
+        // result says how many failed, and why. One that could not be reached,
+        // or was lost before it took a file, did not.
+        if sent == 0, !store.openedAssociation || !store.report.lastFailureIsFileLevel, let reason { throw IsiXPluginError.networkFailure(reason) }
         return IsiXSendResult(sent: sent, failed: paths.count - sent, failureReason: reason)
     }
 
@@ -108,19 +112,24 @@ extension IsiXPluginHost: IsiXXMLRPCBackend {
         for study in request.studyInstanceUIDs {
             let series = try seriesRecords(inStudy: study)
             guard !series.isEmpty else { throw IsiXPluginError.notFound("study \(study)") }
-            for each in series { images += try self.images(inSeries: each.seriesInstanceUID) }
+            // Several series of the database may share the UID, and its images are read together.
+            var read = Set<String>()
+            for each in series where read.insert(each.seriesInstanceUID).inserted {
+                images += try self.images(inSeries: each.seriesInstanceUID)
+            }
         }
         for series in request.seriesInstanceUIDs {
             let found = try self.images(inSeries: series)
             guard !found.isEmpty else { throw IsiXPluginError.notFound("series \(series)") }
             images += found
         }
+        let named = try self.images(withSOPInstanceUIDs: request.sopInstanceUIDs)
         for sop in request.sopInstanceUIDs {
-            let found = try self.images(withSOPInstanceUID: sop)
-            guard !found.isEmpty else { throw IsiXPluginError.notFound("image \(sop)") }
+            guard let found = named[sop], !found.isEmpty else { throw IsiXPluginError.notFound("image \(sop)") }
             images += found
         }
-        return images.compactMap { $0.file?.path }
+        var listed = Set<String>()
+        return images.compactMap { $0.file?.path }.filter { listed.insert($0).inserted }
     }
 
     // MARK: C-FIND
@@ -152,7 +161,7 @@ extension IsiXPluginHost: IsiXXMLRPCBackend {
         }
         let matches = try PluginCFind.run(entry: entry, abstractSyntax: PluginQueryKeys.abstractSyntax(for: level), identifier: identifier)
         return matches.map { dataset in
-            IsiXQueryMatch(level: query.level, values: CFindKeysCoding.values(of: dataset, keys: keys, encoding: PluginCFind.encoding(of: dataset)))
+            IsiXQueryMatch(level: query.level, values: CFindKeysCoding.values(of: dataset, keys: keys))
         }
     }
 
@@ -216,6 +225,59 @@ extension IsiXPluginHost: IsiXXMLRPCBackend {
         }
         let added = IsiXImagesAdded(images: images.compactMap(Self.image), sopInstanceUIDsByCallingAETitle: byTitle, isComplete: complete)
         for runtime in runtimes { runtime.deliver(.imagesAdded(added)) }
+        if !complete, runtimes.contains(where: { $0.info.capabilities.contains(.databaseArrival) }) {
+            studyArrivals.arrived(Set(images.compactMap { $0.series?.study?.objectID.uriRepresentation().absoluteString }))
+        }
+    }
+
+    /// `studyArrived` for the study the database names `identifier`, unless
+    /// it was deleted, or its database closed, since its last images came.
+    fileprivate func deliverStudyArrived(_ identifier: String) {
+        guard let uri = URL(string: identifier) else { return }
+        for case let database as DicomDatabase in DicomDatabase.allDatabases() ?? [] {
+            guard let context = database.managedObjectContext,
+                  let objectID = context.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: uri),
+                  let study = (try? context.existingObject(with: objectID)) as? DicomStudy, let record = Self.study(study) else { continue }
+            for runtime in runtimes { runtime.deliver(.studyArrived(IsiXStudyArrival(study: record))) }
+            return
+        }
+    }
+}
+
+/// Waits for the studies images arrived for to stop arriving (StudyArrivals),
+/// and has the plugins told of each.
+@MainActor final class StudyArrivalWatch {
+    /// How long until it looks again when an import is under way, in seconds.
+    private static let retryInterval: TimeInterval = 5
+
+    private var arrivals = StudyArrivals()
+    private var waiting: Task<Void, Never>?
+
+    func arrived(_ studies: Set<String>) {
+        arrivals.arrived(studies, at: ProcessInfo.processInfo.systemUptime)
+        wait(atLeast: 0)
+    }
+
+    private func wait(atLeast shortest: TimeInterval) {
+        guard waiting == nil, let end = arrivals.nextEnd(quietPeriod: quietPeriod) else { return }
+        let seconds = max(end - ProcessInfo.processInfo.systemUptime, shortest, 0.1)
+        waiting = Task {
+            try? await Task.sleep(for: .seconds(seconds))
+            waiting = nil
+            let importing = isImporting
+            for study in arrivals.ended(at: ProcessInfo.processInfo.systemUptime, quietPeriod: quietPeriod, importing: importing) {
+                IsiXPluginHost.shared.deliverStudyArrived(study)
+            }
+            wait(atLeast: importing ? Self.retryInterval : 0)
+        }
+    }
+
+    private var quietPeriod: TimeInterval {
+        StudyArrivals.quietPeriod(checkInterval: BrowserDatabaseSource.process.processGraph.preferences[NetworkPreferences.listenerCheckInterval])
+    }
+
+    private var isImporting: Bool {
+        (DicomDatabase.allDatabases() ?? []).contains { DatabaseIngest.process.isImporting(in: $0 as? DicomDatabase) }
     }
 }
 
@@ -314,7 +376,10 @@ enum PluginCFind {
             throw IsiXPluginError.networkFailure(String(format: sentence, called))
         }
         var matches: [IsiXDCMTKDataset] = []
-        let result = association.find(withIdentifier: identifier, abstractSyntax: abstractSyntax) { matches.append($0) }
+        let result = association.find(withIdentifier: identifier, abstractSyntax: abstractSyntax) { match in
+            matches.append(match)
+            return true
+        }
         if let failure = result.condition {
             _ = association.closeTransportConnection()
             NSLog("The C-FIND on %@ failed: %@", called, failure.conditionDescription)
@@ -330,12 +395,5 @@ enum PluginCFind {
             } ?? String(format: NSLocalizedString("%@ answered the C-FIND with %@.", comment: comment), called, result.statusText))
         }
         return matches
-    }
-
-    /// The encoding of a match's text, from its Specific Character Set: the
-    /// first one named, Latin-1 when none is.
-    static func encoding(of dataset: IsiXDCMTKDataset) -> String.Encoding {
-        guard let name = CFindKeysCoding.characterSet(of: dataset) else { return .isoLatin1 }
-        return String.Encoding(rawValue: NSString.encoding(forDICOMCharacterSet: name))
     }
 }

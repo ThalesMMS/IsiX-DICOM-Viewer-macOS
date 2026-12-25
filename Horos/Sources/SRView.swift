@@ -115,6 +115,8 @@ final class SRView: HorosSceneView {
     /// levels for an RGB series.
     var voxels: UnsafeMutablePointer<Float>?
     var greyVoxels: UnsafeMutablePointer<Float>?
+    /// The viewer's voxels of an RGB series, which `greyVoxels` is made from.
+    private var colourVoxels: UnsafeBufferPointer<Float>?
     /// The slices' orientation, nine floats inside the view.
     var _cosines = IsiXSRViewCosines()
     var cosines: [Float] {
@@ -159,6 +161,9 @@ final class SRView: HorosSceneView {
     /// only colour or transparency keeps the geometry.
     private var isoGeometry: [SurfaceGeometryKey?] = [nil, nil]
     private var BisoGeometry: [SurfaceGeometryKey?] = [nil, nil]
+    /// Whether a viewer changed the voxels since the last surface was built
+    /// from them: the source keeps the slices it flipped and resampled.
+    private var voxelsAreStale = false, blendingVoxelsAreStale = false
     /// How long each surface took to build, two intervals inside the view.
     var _isoBuildSeconds = IsiXSRViewBuildSeconds()
     private var isoBuildSeconds: [TimeInterval] {
@@ -183,6 +188,8 @@ final class SRView: HorosSceneView {
     var rotationOrientation = 0
     var exportDCM: DICOMExport?
     var savedViewSizeFrame = NSRect.zero
+    /// What holds the view at the size of the export under way.
+    var matrixExportLayout: VRExportLayout?
     var noWaitDialog = false
     var splash: WaitRendering?
     var _startRenderingTime: NSDate?
@@ -337,6 +344,17 @@ final class SRView: HorosSceneView {
             if let pixList, object === pixList { isoGeometry[i] = nil }
             if let blendingPixList, object === blendingPixList { BisoGeometry[i] = nil }
         }
+        if let pixList, object === pixList { voxelsAreStale = true }
+        if let blendingPixList, object === blendingPixList { blendingVoxelsAreStale = true }
+    }
+
+    /// The grey levels the surfaces of an RGB series are built from, of its
+    /// voxels as they are now.
+    private func updateGreyVoxels() {
+        guard let colourVoxels, let greyVoxels else { return }
+        colourVoxels.withMemoryRebound(to: UInt8.self) { bytes in
+            SurfaceVoxels.greyLevels(argb: bytes, into: UnsafeMutableBufferPointer(start: greyVoxels, count: colourVoxels.count))
+        }
     }
 
     @objc override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -397,13 +415,10 @@ final class SRView: HorosSceneView {
         let count = first.pheight * pix.count * first.pwidth
         if first.isRGB, let rgb = voxels {
             // RGB to grey: surfaces of RGB slices are surfaces of their grey levels.
-            let grey = UnsafeMutablePointer<Float>.allocate(capacity: count)
-            rgb.withMemoryRebound(to: UInt8.self, capacity: count * 4) { bytes in
-                SurfaceVoxels.greyLevels(argb: UnsafeBufferPointer(start: bytes, count: count * 4),
-                                         into: UnsafeMutableBufferPointer(start: grey, count: count))
-            }
-            greyVoxels = grey
-            voxels = grey
+            colourVoxels = UnsafeBufferPointer(start: rgb, count: count)
+            greyVoxels = UnsafeMutablePointer<Float>.allocate(capacity: count)
+            updateGreyVoxels()
+            voxels = greyVoxels
         }
 
         guard let made = try? IsiXVTKIsoSurfaceSource(voxels: voxels!, width: first.pwidth, height: first.pheight, depth: pix.count,
@@ -561,6 +576,11 @@ final class SRView: HorosSceneView {
             return
         }
         let buildStarted = Date.timeIntervalSinceReferenceDate
+        if voxelsAreStale {
+            updateGreyVoxels()
+            source?.voxelsChanged()
+            voxelsAreStale = false
+        }
         guard let built = buildSurface(source, actor: actor, resolution, transparency, r, g, b, isocontour, useDecimate, decimateVal,
                                        useSmooth, smoothVal, first: firstObject, matrix: matrix, delete: deleteActor) else { return }
         iso[actor] = built
@@ -584,6 +604,10 @@ final class SRView: HorosSceneView {
             needsDisplay = true
             NSLog("BLENDING ChangeActor OUT (geometry kept)")
             return
+        }
+        if blendingVoxelsAreStale {
+            blendingSource?.voxelsChanged()
+            blendingVoxelsAreStale = false
         }
         guard let built = buildSurface(blendingSource, actor: actor, resolution, transparency, r, g, b, isocontour, useDecimate,
                                        decimateVal, useSmooth, smoothVal, first: blendingFirstObject, matrix: blendingMatrix,

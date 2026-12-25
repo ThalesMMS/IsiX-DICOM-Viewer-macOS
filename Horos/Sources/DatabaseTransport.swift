@@ -222,8 +222,8 @@ public final class SharedDatabaseCommand: NSObject {
     @objc public static let idempotentCommands: Set<String> = [
         "DBVER", "ISPWD", "AUTHV", "PASWD", "DBSIZ", "DATAB", "VERSI", "GETDI", "MFILE", "DICOM",
     ]
-    /// Mutations: album membership, key images and comments, incoming files.
-    @objc public static let mutatingCommands: Set<String> = ["SETVA", "NEWMS", "DCMSE"]
+    /// Mutations: album membership, key images and comments, a study's patient, images that left a study, incoming files.
+    @objc public static let mutatingCommands: Set<String> = ["SETVA", "ADDAL", "REMAL", "PATNT", "RMIMG", "NEWMS", "DCMSE"]
 
     /// The six-byte command at the head of a request, or nil. An authenticated request
     /// is read past its envelope: a protected database's `DICOM` is still a read.
@@ -250,7 +250,7 @@ public final class SharedDatabaseCommand: NSObject {
     public static func actionRequired(for request: Data) -> String? {
         guard let command = command(in: request), mutatingCommands.contains(command) else { return nil }
         switch command {
-        case "SETVA":
+        case "SETVA", "ADDAL", "REMAL", "PATNT", "RMIMG":
             return NSLocalizedString("The change was not applied to the shared database. Check the other computer and make it again.", comment: "")
         case "NEWMS", "DCMSE":
             return NSLocalizedString("The files were not sent to the shared database. Check the other computer and send them again.", comment: "")

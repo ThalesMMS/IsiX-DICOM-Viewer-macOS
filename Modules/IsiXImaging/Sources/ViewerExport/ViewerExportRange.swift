@@ -122,6 +122,20 @@ public struct ViewerExportRange: Sendable, Equatable {
         flipped ? count &- 1 &- index : index
     }
 
+    /// Whether "ROIs & Key images only" of the DICOM export sheet takes an
+    /// image: a key image, or one with an ROI. The sheet offers the choice when
+    /// it takes at least one image, and the export walks with the same rule.
+    public static func keyImagesAndROIsTake(isKeyImage: Bool, roiCount: Int) -> Bool {
+        isKeyImage || roiCount > 0
+    }
+
+    /// The choice the image export starts from, of the one `remembered` from
+    /// the last export: the image shown instead of the key images in a series
+    /// that has none, whose export would take nothing.
+    public static func startingImageSelection(remembered: Int, hasKeyImages: Bool) -> Int {
+        remembered == ImageSelection.keyImages.rawValue && !hasKeyImages ? ImageSelection.currentImage.rawValue : remembered
+    }
+
     /// The positions an image export takes, in the order the viewer shows
     /// them: the image shown (`current`), every image, or the key images; a
     /// choice the sheet does not have takes every image, as before.

@@ -87,28 +87,7 @@ import IsiXImaging
 
     class func isDICOMFile(_ file: String!, compressed: UnsafeMutablePointer<ObjCBool>!,
                            image: UnsafeMutablePointer<ObjCBool>!, mayTranscode: UnsafeMutablePointer<ObjCBool>!) -> Bool {
-        compressed?.pointee = false
-        image?.pointee = false
-        mayTranscode?.pointee = false
-        // The adapter refuses nil, an empty path and one that has no file
-        // system representation before DCMTK sees it.
-        let probe = IsiXDCMTKFileProbe.inspectFile(atPath: file)
-        guard probe.recognized else {
-            // Only a bounded, valid private UID can need the wrapped-image
-            // fallback. A malformed envelope must not reach another value reader.
-            // A private transfer syntax may wrap an ImageIO document. Preserve
-            // the host's fallback when dcmdata cannot read its dataset; it is
-            // never a codec candidate.
-            if probe.privateTransferSyntax, let file,
-               WrappedImageFragments.isDICOMFileWithPrivateTransferSyntax(atPath: file) {
-                return true
-            }
-            return false
-        }
-        compressed?.pointee = ObjCBool(probe.compressed)
-        image?.pointee = ObjCBool(probe.image)
-        mayTranscode?.pointee = ObjCBool(probe.mayTranscode)
-        return true
+        isDICOMFile(file, compressed: compressed, image: image, mayTranscode: mayTranscode, triage: nil)
     }
 
     class func isDICOMFile(_ file: String!, compressed: UnsafeMutablePointer<ObjCBool>!) -> Bool {
@@ -128,5 +107,33 @@ import IsiXImaging
         guard let file else { return false }
         let zipFilePath = (file as NSString).deletingPathExtension + ".zip"
         return FileManager.default.fileExists(atPath: file) && FileManager.default.fileExists(atPath: zipFilePath)
+    }
+}
+
+extension DicomFile {
+    /// Share the file with the incoming scan so an I/O error in the private
+    /// syntax fallback can be retried before deciding what to discard.
+    static func isDICOMFile(_ file: String?, compressed: UnsafeMutablePointer<ObjCBool>?,
+                            image: UnsafeMutablePointer<ObjCBool>?, mayTranscode: UnsafeMutablePointer<ObjCBool>?,
+                            triage: DICOMTriageFile?) -> Bool {
+        compressed?.pointee = false
+        image?.pointee = false
+        mayTranscode?.pointee = false
+        // The adapter refuses nil, an empty path and one that has no file
+        // system representation before DCMTK sees it.
+        let probe = IsiXDCMTKFileProbe.inspectFile(atPath: file)
+        guard probe.recognized else {
+            // Only a bounded, valid private UID can need the wrapped-image
+            // fallback. A malformed envelope must not reach another value reader.
+            // A private transfer syntax may wrap an ImageIO document. Preserve
+            // the host's fallback when dcmdata cannot read its dataset; it is
+            // never a codec candidate.
+            guard probe.privateTransferSyntax, let file else { return false }
+            return WrappedImageFragments.isDICOMFileWithPrivateTransferSyntax(triage ?? DICOMTriageFile(path: file))
+        }
+        compressed?.pointee = ObjCBool(probe.compressed)
+        image?.pointee = ObjCBool(probe.image)
+        mayTranscode?.pointee = ObjCBool(probe.mayTranscode)
+        return true
     }
 }

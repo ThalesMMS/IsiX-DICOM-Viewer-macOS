@@ -119,8 +119,9 @@ final class UpdateInstaller: NSObject {
         return false
     }
 
-    /// `confirmQuit` asks the application whether it may quit now and prepares
-    /// it to; `quit` then ends it without asking again.
+    /// `confirmQuit` asks the application whether it may quit now, and closes
+    /// nothing: the replacement that follows may be cancelled or fail. `quit`
+    /// then closes what is open and ends it without asking again.
     static func install(_ release: UpdateRelease, confirmQuit: @escaping @MainActor () -> Bool,
                         quit: @escaping @MainActor () -> Void) {
         let destination = Bundle.main.bundleURL.standardizedFileURL

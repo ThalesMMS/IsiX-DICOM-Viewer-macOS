@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXImaging
 import IsiXPreferences
 
 /// Manages the placement of the viewers, mainly through the hanging protocols
@@ -47,12 +48,14 @@ import IsiXPreferences
 /// <Horos/WindowLayoutManager.h> are those of the former class, which is part of
 /// the plugin SDK.
 ///
-/// The former code sent `-intValue`, `-allKeys`, `-objectForKey:`, `-count` and
-/// `-objectAtIndex:` to values read from the defaults without checking their
-/// class. Those values are messaged here the same way, through the Objective-C
-/// runtime, so a value of an unexpected class answers or raises exactly as it
-/// did: inside the former `@try` the exception is logged and nil returned, and
-/// outside it the exception reaches the caller.
+/// Which of the stored protocols a study takes is HangingProtocolChoice
+/// (IsiXImaging). What is stored under a modality and is no list, or in a list
+/// and is no protocol, counts as absent.
+///
+/// The former code sent `-intValue` to the values of a protocol without
+/// checking their class. They are messaged here the same way, through the
+/// Objective-C runtime, so a value of an unexpected class answers or raises
+/// exactly as it did.
 @objc(WindowLayoutManager)
 public final class WindowLayoutManager: NSObject {
     // nonisolated(unsafe): the constant is set once; the manager it holds is
@@ -227,67 +230,31 @@ public final class WindowLayoutManager: NSObject {
 
     @objc(hangingProtocolsForModality:)
     public class func hangingProtocols(forModality modality: String!) -> NSArray! {
-        for hangingModality in storedModalities() {
-            if range(of: hangingModality, in: modality).location != NSNotFound {
-                return unsafeBitCast(storedProtocols(forModality: hangingModality), to: NSArray?.self)
-            }
+        guard let modality else { return nil }
+        let stored = storedProtocols()
+        return HangingProtocolChoice(modalities: modality, description: "", protocols: stored.mapValues(names)).flatMap {
+            stored[$0.modality]
         }
-
-        return nil
     }
 
     @objc(hangingProtocolForModality:description:)
     public class func hangingProtocol(forModality modalities: String!, description: String!) -> NSDictionary! {
+        chosenProtocol(forModality: modalities, description: description)?.hangingProtocol
+    }
+
+    /// The protocol of a study, a copy marked as the default of its modality
+    /// or not, and where it is stored.
+    class func chosenProtocol(forModality modalities: String?, description: String?)
+        -> (hangingProtocol: NSDictionary, choice: HangingProtocolChoice)? {
         // if no modalities set to 1 row and 1 column
-        guard let modalities = modalities else {
-            return nil
-        }
+        guard let modalities else { return nil }
 
-        // Search for a hanging Protocol for the study description in the modality array
-        var hangingProtocolArray: AnyObject? = NSArray()
-        for hangingModality in storedModalities() {
-            if range(of: hangingModality, in: modalities).location != NSNotFound {
-                hangingProtocolArray = storedProtocols(forModality: hangingModality)
-                break
-            }
-        }
-
-        // Messaged as an array whatever it is, as the former code did.
-        let protocols = unsafeBitCast(hangingProtocolArray, to: NSArray?.self)
-        if (protocols?.count ?? 0) > 0, let protocols = protocols {
-            var foundProtocol: NSMutableDictionary?
-            do {
-                try HorosObjCException.perform {
-                    // First one is the default protocol
-                    var found = dictionaryWithDictionary(protocols.object(at: 0) as AnyObject)
-                    found.setValue(NSNumber(value: true), forKey: "isDefaultProtocolForModality")
-
-                    for element in protocols {
-                        let studyDescription = objectForKey("Study Description", in: element as AnyObject)
-                        if let studyDescription = studyDescription, (studyDescription as! NSObjectProtocol).isKind(of: NSString.self) {
-                            let searchRange = range(of: unsafeDowncast(studyDescription, to: NSString.self) as String,
-                                                    in: description, options: [.caseInsensitive, .literal])
-                            if searchRange.location != NSNotFound {
-                                found = dictionaryWithDictionary(element as AnyObject)
-                                found.setValue(NSNumber(value: false), forKey: "isDefaultProtocolForModality")
-
-                                break
-                            }
-                        }
-                    }
-
-                    foundProtocol = found
-                }
-            } catch {
-                if let exception = (error as NSError).userInfo[HorosObjCExceptionKey] as? NSException {
-                    _N2LogExceptionImpl(exception, false, "+[WindowLayoutManager hangingProtocolForModality:description:]")
-                }
-                return nil
-            }
-            return foundProtocol
-        }
-
-        return nil
+        let stored = storedProtocols()
+        guard let choice = HangingProtocolChoice(modalities: modalities, description: description, protocols: stored.mapValues(names)),
+              let list = stored[choice.modality], let original = list.object(at: choice.index) as? NSDictionary else { return nil }
+        let found = NSMutableDictionary(dictionary: original)
+        found.setValue(NSNumber(value: !choice.matchesDescription), forKey: "isDefaultProtocolForModality")
+        return (found, choice)
     }
 
     @objc(setCurrentHangingProtocolForModality:description:)
@@ -311,47 +278,14 @@ public final class WindowLayoutManager: NSObject {
         return unsafeBitCast(object as AnyObject, to: NSNumber.self).int32Value
     }
 
-    /// The keys of HANGINGPROTOCOLS, in the dictionary's order; none when nothing
-    /// is stored. Property-list dictionary keys are strings.
-    private static func storedModalities() -> [String] {
-        guard let stored = storedHangingProtocols() else {
-            return []
-        }
-        return unsafeBitCast(stored as AnyObject, to: NSDictionary.self).allKeys.map { $0 as! String }
+    /// The lists of HANGINGPROTOCOLS by modality, read again each time.
+    private static func storedProtocols() -> [String: NSArray] {
+        let stored = PreferencesSource.process.preferences.object(forKey: ViewerPreferences.hangingProtocols.name) as? [String: Any]
+        return (stored ?? [:]).compactMapValues { $0 as? NSArray }
     }
 
-    /// `[[defaults objectForKey:@"HANGINGPROTOCOLS"] objectForKey:modality]`, read
-    /// again from the defaults as the former code did.
-    private static func storedProtocols(forModality modality: String) -> AnyObject? {
-        guard let stored = storedHangingProtocols() else {
-            return nil
-        }
-        return objectForKey(modality, in: stored as AnyObject)
-    }
-
-    /// HANGINGPROTOCOLS as stored: its keys keep the dictionary's order, and a
-    /// value of another kind raises where the former messages raised.
-    private static func storedHangingProtocols() -> Any? {
-        PreferencesSource.process.preferences.object(forKey: ViewerPreferences.hangingProtocols.name)
-    }
-
-    private static func objectForKey(_ key: String, in dictionary: AnyObject) -> AnyObject? {
-        return unsafeDowncast(dictionary, to: NSDictionary.self).object(forKey: key) as AnyObject?
-    }
-
-    /// `[NSMutableDictionary dictionaryWithDictionary:object]`, whatever the object is.
-    private static func dictionaryWithDictionary(_ object: AnyObject) -> NSMutableDictionary {
-        let selector = NSSelectorFromString("dictionaryWithDictionary:")
-        let factory: AnyObject = NSMutableDictionary.self
-        return factory.perform(selector, with: object).takeUnretainedValue() as! NSMutableDictionary
-    }
-
-    /// `[receiver rangeOfString:string options:options]`; a nil receiver answers
-    /// {0, 0}, as a message to nil did, which counts as found.
-    private static func range(of string: String, in receiver: String?, options: NSString.CompareOptions = []) -> NSRange {
-        guard let receiver = receiver else {
-            return NSRange(location: 0, length: 0)
-        }
-        return (receiver as NSString).range(of: string, options: options)
+    /// The study descriptions the protocols of a list are for.
+    private static func names(of protocols: NSArray) -> [String?] {
+        protocols.map { ($0 as? NSDictionary)?.object(forKey: "Study Description") as? String }
     }
 }

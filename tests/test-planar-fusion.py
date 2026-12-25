@@ -466,6 +466,7 @@ with tempfile.TemporaryDirectory(prefix='horos-planar-fusion-') as name:
                      '-emit-objc-header', '-emit-objc-header-path', str(directory / 'Horos-Swift.h'),
                      '-c', str(directory / 'conversions.swift'), str(root / 'Modules/IsiXImaging/Sources/ViewDrawing/PlanarPresentation.swift'),
                      *sorted(str(f) for f in (root / 'Modules/IsiXImaging/Sources/ViewGeometry').glob('*.swift')),
+                     str(root / 'Modules/IsiXImaging/Sources/Geometry/ImagePlaneCoordinates.swift'),
                      '-o', str(directory / 'conversions.o')],
                     ['xcrun', 'clang', '-fobjc-arc', '-w', '-c', str(directory / 'probe.m'), '-o', str(directory / 'probe.o'),
                      '-I', str(directory)],

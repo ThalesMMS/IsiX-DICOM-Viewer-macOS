@@ -10,7 +10,7 @@ beside a browser that shows a shared one.
   browser shows. A series of the shared study's list, beside a browser on a
   local database, was found nowhere: the drop raised and the series did not
   open, and the reverse too. The rows are now read in the open database whose
-  store holds them (viewerDraggedRow).
+  store holds them (draggedDatabaseRow).
 - The metadata window indexed the files it had edited in the browser's
   database: the edited files of a shared study went into the local database and
   never reached their server, and those of a local study were sent to the
@@ -25,12 +25,13 @@ beside a browser that shows a shared one.
 
 Compiled with doubles of the databases (Core Data in memory, the URI of a row
 resolved as N2ManagedDatabase -objectWithID: resolves it): the real
-viewerDraggedRow(named:shown:open:) finds the row of either database with the
+draggedDatabaseRow(named:shown:open:) finds the row of either database with the
 browser on either, and nothing for a database that is not open; the real
 XMLController.database(ofEdited:image:source:) answers the rows' main
 database; the real XMLController.removeReplacedRows(_:from:browser:) removes
 the rows in their own database, with the viewers of their series closed and the
-series and studies left empty, and lets the browser delete when it shows that
+series and studies left empty, but not a study that keeps an ROI SR, a report
+or its lock, and lets the browser delete, by the same rule, when it shows that
 database. The wiring of performDragOperation: and updateDB:objects: is checked
 in their sources. No app, no network and no DICOM file are needed.
 """
@@ -47,6 +48,9 @@ import private_tmpdir  # noqa: F401  - its own TMPDIR for the tools it runs
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ROOT / 'Horos/Sources'
 SKIPPED = 2
+sys.path.insert(0, str(ROOT / 'tests'))
+from isix_modules import module_flags  # noqa: E402
+
 spec = importlib.util.spec_from_file_location('swift_idiom_indicator', ROOT / 'tools/swift-idiom-indicator.py')
 indicator = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(indicator)
@@ -96,7 +100,7 @@ def source_failures():
         return ['performDragOperation: is missing from ' + DRAG]
     rows = drag[drag.index('databaseObjectXIDsPasteboardTypes()'):]
     rows = indicator.swift_code(rows[:rows.index('} else {')])
-    if 'viewerDraggedRow(named:' not in rows:
+    if 'draggedDatabaseRow(named:' not in rows:
         failures.append("the rows dropped on a viewer are looked up in the browser's database only, not in the database holding them")
     if re.search(r'browserDatabase\s*\n?\s*.*\n?.*\.object\(withID:', rows) or 'database?.object(withID:' in rows:
         failures.append("the rows dropped on a viewer are still asked of the browser's database")
@@ -105,7 +109,7 @@ def source_failures():
     if update is None:
         failures.append('updateDB:objects: is missing from ' + XML)
     else:
-        code = indicator.swift_code(update)
+        code = indicator.swift_code(update + (member(read(XML), '    private func editedDatabase(_ objects: NSArray?) -> DicomDatabase? {') or ''))
         if 'browserDatabase' in code or 'XMLController.database(ofEdited:' not in code or 'in: $0)' not in code:
             failures.append("updateDB:objects: indexes the edited files in the browser's database, not in the database of the rows edited")
         if 'proceedDelete' in code or 'removeReplacedRows(' not in code:
@@ -121,6 +125,7 @@ def source_failures():
 DOUBLES = r'''
 import AppKit
 import CoreData
+import IsiXDatabase
 
 /// What happened: deletions by the browser, viewers closed, placeholders forgotten.
 nonisolated(unsafe) var told: [String] = []
@@ -130,6 +135,7 @@ class DicomDatabase: NSObject {
     var managedObjectContext: NSManagedObjectContext!
     var mainDatabase: Any?
     var dataBaseDirPath: String? { "/db/" + name }
+    var baseDirPath: String? { "/db/" + name }
     required init(_ name: String) { self.name = name }
     func isMainDatabase() -> Bool { mainDatabase == nil }
     /// As N2ManagedDatabase -objectWithID: finds a row: an ID, or a URI of it, through the store coordinator.
@@ -148,7 +154,14 @@ class DicomDatabase: NSObject {
     class func allDatabases() -> [Any]! { open }
 }
 
-final class RemoteDicomDatabase: DicomDatabase {}
+final class RemoteDicomDatabase: DicomDatabase {
+    func hasFiles(of images: [DicomImage]) -> Bool { true }
+    func downloadFiles(of images: [DicomImage]) -> Bool { true }
+}
+@MainActor final class WaitRendering { init?(_ text: String) {}; func showWindow(_ sender: Any?) {}; func close() {} }
+@MainActor enum HorosAlertPanel {
+    @discardableResult static func runCritical(title: String?, message: String, defaultButton: String?, alternateButton: String?, otherButton: String?) -> Int { 1 }
+}
 
 final class N2ManagedObjectContext: NSManagedObjectContext {
     weak var database: DicomDatabase?
@@ -168,6 +181,7 @@ final class DicomImage: NSManagedObject {
 @objc(DicomSeries)
 final class DicomSeries: NSManagedObject {
     @NSManaged var name: String
+    @NSManaged var id: NSNumber!
     @NSManaged var images: Set<AnyHashable>!
     @NSManaged var study: DicomStudy!
     @NSManaged var numberOfImages: NSNumber!
@@ -180,6 +194,8 @@ final class DicomStudy: NSManagedObject {
     @NSManaged var series: NSSet!
     @NSManaged var numberOfImages: NSNumber!
     @NSManaged var modality: String!
+    @NSManaged var reportURL: String!
+    @NSManaged var lockedStudy: NSNumber!
     func imageSeries() -> NSArray! { NSArray(array: (series?.allObjects as? [DicomSeries] ?? []).filter { !$0.isDeleted }) }
     func modalities() -> String! { "CT" }
 }
@@ -191,8 +207,15 @@ struct BrowserDatabaseSource {
 final class BrowserController {
     var database: DicomDatabase?
     init(_ database: DicomDatabase?) { self.database = database }
-    func proceedDelete(_ rows: [Any]!) {
-        told.append("browser deletes " + (rows ?? []).compactMap { ($0 as? DicomImage)?.name }.joined(separator: ","))
+    var deletion: StudyDeletionJob { StudyDeletionJob() }
+}
+
+final class StudyDeletionJob {
+    @discardableResult
+    func proceedDelete(_ rows: [Any]?, tree: NSSet?, leftover: (DicomStudy) -> StudyDeletion.Leftover) -> Bool {
+        let rows = (rows ?? []).compactMap { $0 as? DicomImage }
+        told.append("browser deletes " + rows.map(\.name).joined(separator: ",") + ", study then \(rows.first.map { leftover($0.series.study) } ?? .remove)")
+        return true
     }
 }
 
@@ -221,6 +244,7 @@ final class XMLController {}
 DRIVER = r'''
 import AppKit
 import CoreData
+import IsiXDatabase
 
 func check(_ ok: Bool, _ message: String) { if !ok { print("FAIL: " + message); exit(1) } }
 
@@ -252,10 +276,11 @@ let model: NSManagedObjectModel = {
     imageSeries.inverseRelationship = seriesImages; seriesImages.inverseRelationship = imageSeries
     seriesStudy.inverseRelationship = studySeries; studySeries.inverseRelationship = seriesStudy
     image.properties = [attribute("name", .stringAttributeType), imageSeries]
-    series.properties = [attribute("name", .stringAttributeType), attribute("numberOfImages", .integer32AttributeType),
+    series.properties = [attribute("name", .stringAttributeType), attribute("id", .integer32AttributeType), attribute("numberOfImages", .integer32AttributeType),
                          attribute("thumbnail", .binaryDataAttributeType), seriesImages, seriesStudy]
     study.properties = [attribute("studyInstanceUID", .stringAttributeType), attribute("numberOfImages", .integer32AttributeType),
-                        attribute("modality", .stringAttributeType), studySeries]
+                        attribute("modality", .stringAttributeType), attribute("reportURL", .stringAttributeType),
+                        attribute("lockedStudy", .booleanAttributeType), studySeries]
     let model = NSManagedObjectModel()
     model.entities = [image, series, study]
     return model
@@ -311,16 +336,16 @@ func run() {
     for shown in [local, shared, nil] as [DicomDatabase?] {
         let on = "browser on \(shown?.name ?? "no") database"
         for series in [mine["L2"]!, theirs["S2"]!] {
-            let found = viewerDraggedRow(named: series.xid(), shown: shown, open: DicomDatabase.allDatabases())
+            let found = draggedDatabaseRow(named: series.xid(), shown: shown, open: DicomDatabase.allDatabases())
             check((found as? DicomSeries) === series, "\(on): the dropped series \(series.name) is not found in its own database: \(String(describing: found))")
         }
         let image = images(of: theirs["S2"]!)[1]
-        check((viewerDraggedRow(named: image.xid(), shown: shown, open: DicomDatabase.allDatabases()) as? DicomImage) === image,
+        check((draggedDatabaseRow(named: image.xid(), shown: shown, open: DicomDatabase.allDatabases()) as? DicomImage) === image,
               "\(on): a dropped image of the shared database is not found")
-        check(viewerDraggedRow(named: gone["C1"]!.xid(), shown: shown, open: DicomDatabase.allDatabases()) == nil,
+        check(draggedDatabaseRow(named: gone["C1"]!.xid(), shown: shown, open: DicomDatabase.allDatabases()) == nil,
               "\(on): a row of a database no longer open is found")
     }
-    check(viewerDraggedRow(named: "not-a-store/Series/p1", shown: local, open: DicomDatabase.allDatabases()) == nil, "an identifier of no store is found")
+    check(draggedDatabaseRow(named: "not-a-store/Series/p1", shown: local, open: DicomDatabase.allDatabases()) == nil, "an identifier of no store is found")
 
     // The database the edited files are indexed in: the rows' own one, the browser's for none.
     for browser in [local, shared] {
@@ -357,6 +382,21 @@ func run() {
     check((try! local.managedObjectContext.count(for: NSFetchRequest<NSManagedObject>(entityName: "Image"))) == 3,
           "rows of the local database were touched")
 
+    // A study whose images all left keeps what the list does not show, a report and its lock.
+    for (what, keep) in [("an ROI SR", { _ in }), ("a report", { $0.reportURL = "http://example.invalid/report" }), ("a lock", { $0.lockedStudy = true }),
+                         ("nothing", { _ in })] as [(String, (DicomStudy) -> Void)] {
+        told = []
+        let made = study("4.1", in: shared, series: what == "an ROI SR" ? ["I1": 1, "ROI": 1] : ["I1": 1])
+        let owner = made["I1"]!.study!
+        keep(owner)
+        try! shared.managedObjectContext.save()
+        XMLController.removeReplacedRows(images(of: made["I1"]!), from: shared, browser: BrowserController(local))
+        let stays = what != "nothing"
+        check((owner.managedObjectContext != nil) == stays && (told == ["forget 4.1 in /db/shared"]) != stays, "a study left with \(what) \(stays ? "went" : "stayed"): \(told)")
+        check(what != "an ROI SR" || images(of: made["ROI"]!).count == 1, "the ROI SR went")
+        if stays { shared.managedObjectContext.delete(owner); try! shared.managedObjectContext.save() }
+    }
+
     // Part of a local series, the browser on the shared database: the series keeps its other image and is recounted.
     told = []
     let part = [images(of: mine["L2"]!)[0]]
@@ -370,7 +410,7 @@ func run() {
     // The browser shows the database of the rows: its own deletion, as before.
     told = []
     XMLController.removeReplacedRows(images(of: mine["L1"]!), from: local, browser: BrowserController(local))
-    check(told == ["browser deletes L1-0"], "the browser does not delete the rows of the database it shows: \(told)")
+    check(told == ["browser deletes L1-0, study then recount"], "the browser does not delete the rows of the database it shows: \(told)")
     check(images(of: mine["L1"]!).count == 1, "the rows were removed besides the browser's deletion")
     print("ok")
 }
@@ -384,17 +424,18 @@ def main():
     drag = read(DRAG)
     edited = read(EDITED)
     pieces = {
-        'viewerDraggedRow': member(drag, 'func viewerDraggedRow(named xid: String'),
+        'draggedDatabaseRow': member(drag, 'func draggedDatabaseRow(named xid: String'),
         'database(ofEdited:)': member(edited, '    static func database(ofEdited rows: [Any]?'),
         'removeReplacedRows': with_attributes(edited, '    static func removeReplacedRows('),
+        'delete(_:from:)': member(edited, '    nonisolated static func delete(_ images: [DicomImage]'),
+        'leftover(of:in:)': member(edited, '    private nonisolated static func leftover(of study: DicomStudy'),
     }
     for name, body in pieces.items():
         if body is None:
             failures.append('%s is missing: the rows of a viewer are looked up, indexed or removed in the browser\'s database' % name)
-    deletion = member((ROOT / 'Modules/IsiXDatabase/Sources/StudyListRowRules.swift').read_text(encoding='utf-8'), 'public enum StudyDeletion {')
     source = member(read('BrowserDatabaseSource.swift'), '    func database(of object: NSManagedObject?) -> DicomDatabase? {')
-    if deletion is None or source is None:
-        failures.append('StudyDeletion or BrowserDatabaseSource.database(of:) is missing')
+    if source is None:
+        failures.append('BrowserDatabaseSource.database(of:) is missing')
     if failures:
         for failure in failures:
             print('FAIL:', failure)
@@ -403,15 +444,17 @@ def main():
         print('skipped: needs xcrun (swiftc)', file=sys.stderr)
         return SKIPPED
 
-    code = ('import AppKit\nimport CoreData\n\n' + pieces['viewerDraggedRow'] + '\n\n' + deletion + '\n\n'
+    code = ('import AppKit\nimport CoreData\nimport IsiXDatabase\n\n' + pieces['draggedDatabaseRow'] + '\n\n'
             'extension BrowserDatabaseSource {\n' + source + '\n}\n\n'
-            'extension XMLController {\n' + pieces['database(ofEdited:)'] + '\n\n' + pieces['removeReplacedRows'] + '\n}\n')
+            'extension XMLController {\n' + pieces['database(ofEdited:)'] + '\n\n' + pieces['removeReplacedRows'] + '\n\n'
+            + pieces['delete(_:from:)'] + '\n\n' + pieces['leftover(of:in:)'] + '\n}\n')
     with tempfile.TemporaryDirectory(prefix='horos-viewer-rows-own-database-') as directory:
         work = Path(directory)
         files = {'doubles.swift': DOUBLES, 'pieces.swift': code, 'main.swift': DRIVER}
         for name, text in files.items():
             (work / name).write_text(text, encoding='utf-8')
         built = subprocess.run(['xcrun', 'swiftc', '-suppress-warnings', '-swift-version', '5', '-module-cache-path', str(work / 'cache'),
+                                *module_flags('IsiXDatabase', work / 'modules'),
                                 *(str(work / name) for name in files), '-o', str(work / 'check')],
                                capture_output=True, text=True, timeout=300)
         if built.returncode:

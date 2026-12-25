@@ -64,6 +64,9 @@ public final class EndoscopyVRView: VRView {
 
     @objc(exportDICOMFile:)
     public func exportDICOMFile(_ sender: Any?) {
+        // The window is the endoscopy viewer's; this view's own controller only renders in it.
+        let endoscopy = window?.windowController as? Window3DController
+        guard endoscopy?.reconstructionSource?.allowsVolumeOperation() != false else { return }
         guard let sheet = horosExportDCMWindow else { return }
         window?.beginSheet(sheet, completionHandler: nil)
     }
@@ -80,12 +83,12 @@ public final class EndoscopyVRView: VRView {
 
     // path navigator
     public override func keyDown(with event: NSEvent) {
-        guard let characters = event.characters as NSString?, characters.length > 0 else { return }
-        let c = Int(characters.character(at: 0))
+        // 0 for a dead key: the superclass finds the hot key it may be.
+        let c = Int(event.characters?.utf16.first ?? 0)
         if c == NSUpArrowFunctionKey {
-            NotificationCenter.default.post(name: NSNotification.Name("PathAssistantGoForwardNotification"), object: nil, userInfo: nil)
+            NotificationCenter.default.post(name: NSNotification.Name("PathAssistantGoForwardNotification"), object: self, userInfo: nil)
         } else if c == NSDownArrowFunctionKey {
-            NotificationCenter.default.post(name: NSNotification.Name("PathAssistantGoBackwardNotification"), object: nil, userInfo: nil)
+            NotificationCenter.default.post(name: NSNotification.Name("PathAssistantGoBackwardNotification"), object: self, userInfo: nil)
         } else {
             super.keyDown(with: event)
         }
@@ -96,9 +99,9 @@ public final class EndoscopyVRView: VRView {
     public override func scrollWheel(with event: NSEvent) {
         guard self.preferenceStore[ReconstructionPreferences.pathAssistantUsesScrollWheel] else { return }
         if event.deltaY > 0 {
-            NotificationCenter.default.post(name: NSNotification.Name("PathAssistantGoForwardNotification"), object: nil, userInfo: nil)
+            NotificationCenter.default.post(name: NSNotification.Name("PathAssistantGoForwardNotification"), object: self, userInfo: nil)
         } else if event.deltaY < 0 {
-            NotificationCenter.default.post(name: NSNotification.Name("PathAssistantGoBackwardNotification"), object: nil, userInfo: nil)
+            NotificationCenter.default.post(name: NSNotification.Name("PathAssistantGoBackwardNotification"), object: self, userInfo: nil)
         }
     }
 

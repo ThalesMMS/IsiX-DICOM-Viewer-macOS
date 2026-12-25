@@ -155,17 +155,23 @@ public extension ViewerController {
     }
 
     /// Shows image `index` as the user counts it (clamped to the series), and
-    /// synchronizes the other viewers.
-    func show(index: Int) {
+    /// synchronizes the other viewers. `movingOthers` where the user asked
+    /// this viewer for that image: those that follow by relative index are
+    /// told how far it moved, and go as far. They are told of no move
+    /// otherwise: a restored layout, a print and a plugin place each viewer on
+    /// an image of its own. `displays` false where the caller still frames the
+    /// image: it is drawn once, as the caller leaves it.
+    func show(index: Int, movingOthers: Bool = false, displays: Bool = true) {
         guard let imageView = viewer.horos_imageView else {
             viewer.adjustSlider()
             return
         }
         let image = SliceNavigation.stackImage(forUserIndex: index, count: Int(viewer.getNumberOfImages()), flipped: imageView.flippedData)
+        let previous = imageView.stackNavigation.current
         imageView.setIndex(image)
-        imageView.sendSyncMessage(0)
+        imageView.sendSyncMessage(movingOthers ? imageView.stackNavigation.current - previous : 0)
         viewer.adjustSlider()
-        imageView.displayIfNeeded()
+        if displays { imageView.displayIfNeeded() }
     }
 
     /// Shows `file`, in whichever movie frame has it.

@@ -137,62 +137,67 @@ public extension ViewerController {
         return volumicData
     }
 
+    /// Whether a command that needs every time point to be a volume would find
+    /// one, correcting what it can: for a menu, which only asks. It waits for no
+    /// load, the answer being no until the series is loaded, reads no file and
+    /// changes nothing. `isVolumic` does even when it is not to correct: it
+    /// computes the interval, which may sort the slices, and moves an end slice
+    /// to try it in line.
+    func canBeVolumic() -> Bool {
+        guard viewer.isEverythingLoaded() else { return false }
+        var timePoints: [VolumeEligibility.TimePoint] = []
+        for x in 0..<max(Int(viewer.horos_maxMovieIndex), 0) {
+            let slices = viewer.horos_pixArray(x)
+            // Asked of the stored pixels: fImage would load a slice without any.
+            if slices.contains(where: { $0.horos_fImage == nil }) { return false }
+            timePoints.append(.init(matrices: matrices(ofTimePoint: x, count: slices.count), orientations: slices.map(floatOrientation)))
+        }
+        return VolumeEligibility.canBeVolumic(timePoints)
+    }
+
     /// The checks of one time point: the matrix of every file (a single
-    /// first or last slice of another one is dropped, with `tryToCorrect`),
+    /// first or last slice of another one is dropped, with `tryToCorrect`, and
+    /// the slices left are checked),
     /// then the orientation of every slice, which marks a first or last slice
     /// of another orientation.
     private func scanTimePoint(_ x: Int, volumic: Bool, tryToCorrect: Bool, firstImage: inout Bool, lastImage: inout Bool) -> Bool {
-        var volumicData = volumic
         var slices = viewer.horos_pixArray(x)
+
+        // A slice without pixels, whose file a shared database's server did
+        // not give, has the orientation every image starts with: it is no
+        // scout to correct, and there is nothing in it to blank or to move.
+        if slices.contains(where: { $0.fImage == nil }) { return false }
 
         // Check for non continuous matrix
         var matrices = self.matrices(ofTimePoint: x, count: slices.count)
-        let scan = VolumeEligibility.scanMatrices(matrices)
-        if !scan.consistent { volumicData = false }
-
-        if tryToCorrect, let wrong = scan.droppableSlice {	// First or last image with different matrix
-            let middle = matrices.count / 2
-            drop(wrong, of: slices, files: files(ofTimePoint: x), sliceFloats: Int(matrices.widths[middle]) &* Int(matrices.heights[middle]))
+        var scan = VolumeEligibility.scanMatrices(matrices)
+        if tryToCorrect, scan.droppableSlice != nil, dropEndSlice() {	// First or last image with different matrix
+            // The slices left are what is checked, not those there were.
+            slices = viewer.horos_pixArray(x)
+            matrices = self.matrices(ofTimePoint: x, count: slices.count)
+            scan = VolumeEligibility.scanMatrices(matrices)
         }
 
         // Check for non same orientation
-        slices = viewer.horos_pixArray(x)
-        matrices = self.matrices(ofTimePoint: x, count: slices.count)
-        let orientations = VolumeEligibility.scanOrientations(matrices, orientations: slices.map(floatOrientation), volumic: volumicData)
+        let orientations = VolumeEligibility.scanOrientations(matrices, orientations: slices.map(floatOrientation),
+                                                              volumic: volumic && scan.consistent)
         if orientations.firstSliceOffAxis { firstImage = true }
         if orientations.lastSliceOffAxis { lastImage = true }
         return orientations.volumic
     }
 
-    /// The series without slice `wrong`: copies of the other slices, whose
-    /// pixels are moved into one new volume, shown in place of the old ones.
-    private func drop(_ wrong: Int, of slices: [DCMPix], files: [Any], sliceFloats: Int) {
-        let newSize = sliceFloats &* (slices.count - 1) &* MemoryLayout<Float>.size
-        guard let newVolume = malloc(newSize) else { return }
-        var newPtr = newVolume.assumingMemoryBound(to: Float.self)
-        let newVolumeData = NSData(bytesNoCopy: newVolume, length: newSize, freeWhenDone: true)
-
-        let newPixList = NSMutableArray(), newFileList = NSMutableArray()
-        for n in 0..<min(slices.count, files.count) where n != wrong {
-            guard let newPix = slices[n].copy() as? DCMPix else { continue }
-            memcpy(newPtr, newPix.fImage, sliceFloats * MemoryLayout<Float>.size)
-            newPix.fImage = newPtr
-            newPtr += sliceFloats
-            newPixList.add(newPix)
-            newFileList.add(files[n])
-        }
-
-        viewer.changeImageData(newPixList, newFileList, newVolumeData, false)
-
-        viewer.computeInterval()
-        viewer.setWindowTitle(viewer)
-
-        viewer.horos_imageView?.setIndex(0)
-        viewer.horos_imageView?.sendSyncMessage(0)
-
-        viewer.adjustSlider()
-
-        viewer.horos_postprocessed = true
+    /// Takes the first or last slice of another matrix from every time point,
+    /// with the ROIs of the others kept; false, with the series as it was,
+    /// when the time points do not all have it (4D phases go together, slice by
+    /// slice) or when the viewer cannot change its series, which another window
+    /// uses. The slices left are copies, and the first one is shown.
+    func dropEndSlice() -> Bool {
+        let timePoints = (0..<max(Int(viewer.horos_maxMovieIndex), 0)).map { viewer.horos_pixArray($0) }
+        guard !timePoints.joined().contains(where: { $0.fImage == nil }),
+              let wrong = VolumeEligibility.droppableSlice(ofTimePoints: timePoints.enumerated().map { x, slices in
+                  matrices(ofTimePoint: x, count: slices.count)
+              }) else { return false }
+        return ViewerSortedFrame.leaveOut(slice: wrong, of: viewer)
     }
 
     /// Puts the first (or last) slice of the first time point checked in
@@ -217,6 +222,7 @@ public extension ViewerController {
                 // Correct orientation
                 var orientation = floatOrientation(of: slices[1])
                 var savedOrientation = floatOrientation(of: pix)
+                let savedSides = pix.patientOrientation
                 pix.setOrientation(&orientation)
 
                 var r = false
@@ -232,6 +238,7 @@ public extension ViewerController {
                     var restored = savedOrigin
                     pix.setOrigin(&restored)
                     pix.setOrientation(&savedOrientation)
+                    pix.patientOrientation = savedSides
                 }
 
                 viewer.horos_isDataVolumicIn4DLevel -= 1
@@ -266,6 +273,8 @@ public extension ViewerController {
             let bytes = Int(Int32(truncatingIfNeeded: pix.pwidth &* pix.pheight &* 4))
             memset(pix.fImage, 0, max(bytes, 0))
         }
+        pix.pixelsWereEdited()
+        pix.overlayLayer = nil
         pix.kill8bitsImage()
         viewer.refresh()
         viewer.horos_imageView?.needsDisplay = true

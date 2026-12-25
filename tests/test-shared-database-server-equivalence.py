@@ -22,7 +22,9 @@ Both servers, open and protected by a password, receive the same corpus - every
 command, valid and malformed, whole, cut at chosen boundaries and byte by byte -
 and must give, request by request, the same answer, the same closing of the
 connection and the same changes to the database (what the recorder saw, with
-the scratch folder of each server written the same way).
+the scratch folder of each server written the same way). A request that names an
+object the index does not have is not in the corpus: it was answered as done, and
+is refused (tests/test-shared-database-parser.py).
 
 Exit 2 when either build, or the baseline objects, are missing.
 """
@@ -33,6 +35,7 @@ import os
 import queue
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -87,6 +90,11 @@ def free_port():
         return s.getsockname()[1]
 
 
+# The version of the model, which DBVER answers: a preference the application
+# stores, given to the probe for its process. Without one nothing is answered.
+DATABASE_VERSION = "2.5"
+
+
 class Server:
     def __init__(self, label, scratch, password=None):
         self.scratch = scratch
@@ -95,7 +103,8 @@ class Server:
         env.pop("HOROS_PROBE_PASSWORD", None)
         if password:
             env["HOROS_PROBE_PASSWORD"] = password
-        self.process = subprocess.Popen([str(probes[label]), str(self.port), str(scratch)], stdin=subprocess.PIPE,
+        self.process = subprocess.Popen([str(probes[label]), str(self.port), str(scratch),
+                                         "-DATABASEVERSION", DATABASE_VERSION], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=open(work / f"{label}.log", "ab"), env=env)
         self.events = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
@@ -154,7 +163,9 @@ class Server:
         except (ConnectionRefusedError, BrokenPipeError, ConnectionResetError):
             closed = True
         # A send ordered by DCMSE runs after the answer, on its own thread or queue.
-        events = json.loads(json.dumps(self.drain(0.3)).replace(str(self.scratch), "<scratch>"))
+        # The reads of single objects are left out: a request finds every object it names before it changes any.
+        found = [event for event in self.drain(0.3) if event["event"] != "objectWithID"]
+        events = json.loads(json.dumps(found).replace(str(self.scratch), "<scratch>"))
         return {"response": bytes(response).replace(str(self.scratch).encode(), b"<scratch>").hex(),
                 "closed": closed, "events": events}
 
@@ -188,8 +199,11 @@ def scratch_folder(name):
         "linked": [str(linked / "linked.dcm")],
         "values": {"x-coredata://probe/Study/p2": {"reportURL": str(folder / "REPORTS" / "r.pages")}},
     }))
-    (folder / "Database.sql").write_bytes(b"SQLite format 3\0" + bytes(range(256)) * 4)
-    os.utime(folder / "Database.sql", (1700000000, 1700000000))
+    db = sqlite3.connect(folder / "Database.sql")
+    db.execute("CREATE TABLE images(uid TEXT)")
+    db.close()
+    # Before the last import the recorder gives, whose date every revision answers VERSI with.
+    os.utime(folder / "Database.sql", (978307200, 978307200))
     return folder
 
 
@@ -216,7 +230,6 @@ def corpus(scratch):
         ("SETVA refused key", b"SETVA\0" + text("x-coredata://probe/Study/p1") + text("v") + text("patientID")),
         ("SETVA report name", b"SETVA\0" + text("x-coredata://probe/Study/p1") + text("../../escape.pages") + text("reportURL")),
         ("SETVA report clear", b"SETVA\0" + text("x-coredata://probe/Study/p2") + text(None) + text("reportURL")),
-        ("SETVA missing object", b"SETVA\0" + text(None) + text("v") + text("comment")),
         ("SETVA missing key", b"SETVA\0" + text("o") + text("v") + text(None)),
         ("ADDAL", b"ADDAL\0" + text(album)),
         ("REMAL", b"REMAL\0" + text(album)),
@@ -293,6 +306,13 @@ for password in (None, "synthetic-é"):
         if baseline[name] != candidate.get(name):
             failures.append(name)
             print(f"FAIL: {name} ({'protected' if password else 'open'})\n  baseline:  {baseline[name]}\n  candidate: {candidate.get(name)}")
+    # Both servers are linked with the protocol's rules of this checkout, so a
+    # change of theirs is alike on both sides: the version is held to what the
+    # released clients read, its ASCII.
+    version = candidate["DBVER authorized" if password else "DBVER"].get("response")
+    if version != DATABASE_VERSION.encode("ascii").hex():
+        failures.append("DBVER")
+        print(f"FAIL: DBVER answers {version}, not {DATABASE_VERSION} in ASCII")
     print(f"{'protected' if password else 'open'}: {len(baseline)} exchanges compared")
 
 if failures:

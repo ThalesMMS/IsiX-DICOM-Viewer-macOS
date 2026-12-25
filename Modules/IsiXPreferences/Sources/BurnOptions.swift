@@ -71,10 +71,22 @@ public struct BurnOptions: Sendable, Equatable {
 
     /// The supplementary folder with its tilde expanded, when its path is
     /// longer than one character (UTF-16) and `exists` finds it; nil
-    /// otherwise, and the window then turns the option off in the preferences.
-    public func usableSupplementaryFolder(exists: (String) -> Bool) -> String? {
+    /// otherwise. The option stays as the person left it: a folder on a volume
+    /// that is not mounted now is there again when the volume is.
+    public func usableSupplementaryFolder(exists: (String) -> Bool = BurnOptions.canList(folderAt:)) -> String? {
         guard let path = supplementaryFolderPath, (path as NSString).length > 1 else { return nil }
         let expanded = (path as NSString).expandingTildeInPath
         return exists(expanded) ? expanded : nil
+    }
+
+    /// The supplementary folder is to go on the medium, and cannot.
+    public var lacksSupplementaryFolder: Bool { includesSupplementaryFolder && usableSupplementaryFolder() == nil }
+
+    /// Whether the folder at `path` is there and can be read. The App Sandbox
+    /// can say that a folder is there and still refuse to open it.
+    public static func canList(folderAt path: String) -> Bool {
+        guard let folder = opendir(path) else { return false }
+        closedir(folder)
+        return true
     }
 }

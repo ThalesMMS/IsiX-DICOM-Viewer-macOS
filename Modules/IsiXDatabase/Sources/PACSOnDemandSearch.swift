@@ -140,23 +140,27 @@ extension DistantSearch {
     /// The nodes of `candidates` the comparative searches use, in the order
     /// of `chosen` (each with a "server" holding its "Description" and
     /// "Address"), by their positions; none when a chosen node lacks one of
-    /// them.
-    public static func comparativeNodes(chosen: [PropertyListValue]?,
-                                        candidates: [(description: Any?, address: Any?)]) -> (servers: [Int], incomplete: Bool) {
-        var descriptions: [PropertyListValue] = [], addresses: [PropertyListValue] = []
+    /// them. A node with an identifier, under `identifierKey` in its "server",
+    /// is the candidate with that identifier, whatever its name and address
+    /// are now; any other, and one no candidate has the identifier of, is
+    /// found by its name and address.
+    public static func comparativeNodes(chosen: [PropertyListValue]?, identifierKey: String,
+                                        candidates: [(identifier: Any?, description: Any?, address: Any?)])
+        -> (servers: [Int], incomplete: Bool) {
+        var servers: [Int] = []
         for case .dictionary(let node) in chosen ?? [] {
             guard case .dictionary(let server)? = node["server"] else { continue }
-            if let description = server["Description"] { descriptions.append(description) }
-            if let address = server["Address"] { addresses.append(address) }
-        }
-        if descriptions.count != addresses.count { return ([], true) }
-        var servers: [Int] = []
-        for x in descriptions.indices {
-            for (index, candidate) in candidates.enumerated()
-            where literallySame(descriptions[x].stringValue, candidate.description as? String)
-                && literallySame(addresses[x].stringValue, candidate.address as? String) {
-                servers.append(index)
+            let description = server["Description"], address = server["Address"]
+            if (description == nil) != (address == nil) { return ([], true) }
+            let identifier = server[identifierKey]?.stringValue
+            var found = candidates.indices.filter { literallySame(identifier, candidates[$0].identifier as? String) }
+            if found.isEmpty {
+                found = candidates.indices.filter {
+                    literallySame(description?.stringValue, candidates[$0].description as? String)
+                        && literallySame(address?.stringValue, candidates[$0].address as? String)
+                }
             }
+            servers += found.filter { !servers.contains($0) }
         }
         return (servers, false)
     }
@@ -388,10 +392,10 @@ public actor PACSOnDemandSearch<Nodes: DistantStudyQuerying> {
     /// The history of `patient`: its distant studies merged with `local`, the
     /// latest first. Nil when superseded or no longer shown. `rawFiles` gives
     /// the numbers of images of the local studies at the positions it is
-    /// given, those a distant study of the same UID is compared with.
+    /// given, each with the distant study of the same UID it is compared with.
     public func history(of patient: Nodes.Patient, local: [LocalHistoryStudy], activity: String,
                         inRetrieveQueue: @escaping @Sendable (DistantStudySummary) -> Bool,
-                        rawFiles: @escaping @Sendable ([Int]) async -> [Int: Int32],
+                        rawFiles: @escaping @Sendable ([Int: DistantStudySummary]) async -> [Int: Int32],
                         stillShown: @escaping @Sendable () async -> Bool) async -> PatientHistory? {
         let nodes = self.nodes
         guard let distant = await ask(.history, activity: activity, stillAsked: stillShown, {
@@ -400,8 +404,10 @@ public actor PACSOnDemandSearch<Nodes: DistantStudyQuerying> {
 
         var compared: [Int: Int32] = [:]
         if preferences[WebPortalPreferences.prefersStudyWithMoreImages] {
-            let distantUIDs = distant.map(\.studyInstanceUID)
-            let shared = local.indices.filter { i in distantUIDs.contains { literallySame($0, local[i].studyInstanceUID) } }
+            var shared: [Int: DistantStudySummary] = [:]
+            for i in local.indices {
+                shared[i] = distant.first { literallySame($0.studyInstanceUID, local[i].studyInstanceUID) }
+            }
             if !shared.isEmpty { compared = await rawFiles(shared) }
         }
         return mergedHistory(local: local, distant: distant, inRetrieveQueue: inRetrieveQueue,

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """A plugin's import still says what became of each file, through the single entry.
 
-importFilesNow of IsiXDatabaseAdapter is taken from the checkout as it is and
-compiled with stand-ins of the database and of DatabaseIngest, which indexes what
-it is told to, with the preset of plugins. The files of the plugin are only read,
+importFilesNow of IsiXDatabaseAdapter, what makes its result, and
+PluginFileImport.swift, which copies and indexes, are taken from the checkout as
+they are and compiled with stand-ins of the database and of DatabaseIngest, which
+indexes what it is told to, with the preset of plugins. The files of the plugin are only read,
 and IsiXImportResult must name, file by file: what could not be copied, what the
 database has no room for, and what was copied but not indexed, whose copy goes.
 
@@ -40,8 +41,10 @@ def member(source, signature):
 
 adapter = (root / 'Horos/Sources/IsiXDatabaseAdapter.swift').read_text(encoding='utf-8')
 method = member(adapter, 'func importFilesNow(at urls: [URL]) throws -> IsiXImportResult {')
+result = member(adapter, 'private static func result(of outcome: PluginFileImport.Outcome, in database: DicomDatabase) -> IsiXImportResult {')
 
 STANDINS = r'''
+import CoreData
 import Foundation
 import IsiXContracts
 
@@ -73,6 +76,12 @@ final class DicomImage {
     func completePath() -> String? { path }
 }
 
+/// The identifier of the image of a file.
+final class FileID: NSManagedObjectID, @unchecked Sendable {
+    var path = ""
+    convenience init(path: String) { self.init(); self.path = path }
+}
+
 final class DicomDatabase {
     let folder: String
     var made = 0
@@ -83,7 +92,7 @@ final class DicomDatabase {
         made += 1
         return folder + "/\(made).\(ext)"
     }
-    func object(withID id: Any) -> Any? { id }
+    func object(withID id: Any) -> Any? { (id as? FileID).map { DicomImage(path: $0.path) } }
 }
 
 /// Takes what does not end in "refused"; the options of the call are recorded.
@@ -94,8 +103,17 @@ struct DatabaseIngest {
         asked.append((paths?.count ?? 0, preset.name))
         return (paths as? [String] ?? []).filter { path in
             !(try! String(contentsOfFile: path, encoding: .utf8)).hasPrefix("refused")
-        }.map { DicomImage(path: $0) }
+        }.map { FileID(path: $0) }
     }
+    // Of the import a plugin awaits, which test-plugin-file-import.py runs.
+    func whileAdmitted<Result>(_ body: () -> Result) -> Result? { fatalError() }
+    func indexOnOwnContext(_ paths: [String], preset: IngestPreset, of database: DicomDatabase, finish: (DicomDatabase, [Any]?) -> Void) -> [Any]? { fatalError() }
+}
+enum ActivityThread {
+    static func runUnlisted<T: Sendable>(name: String, _ body: @escaping @Sendable () -> T) async -> T { fatalError() }
+}
+enum HorosObjCException {
+    static func caught(_ body: () -> Void) -> NSException? { fatalError() }
 }
 
 final class Adapter {
@@ -106,6 +124,8 @@ final class Adapter {
     static func seriesUID(_ series: DicomSeriesRecord) -> String? { "series" }
 
     @METHOD@
+
+    @RESULT@
 }
 '''
 
@@ -141,11 +161,11 @@ import Foundation
 with tempfile.TemporaryDirectory(prefix='horos-plugin-import-') as directory:
     folder = Path(directory)
     (folder / 'data').mkdir()
-    (folder / 'adapter.swift').write_text(STANDINS.replace('@METHOD@', method))
+    (folder / 'adapter.swift').write_text(STANDINS.replace('@METHOD@', method).replace('@RESULT@', result))
     (folder / 'driver.swift').write_text(DRIVER)
     built = subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-suppress-warnings', '-module-cache-path', str(folder / 'cache'),
                             *isix_modules.module_flags('IsiXContracts', folder / 'internal'),
-                            str(folder / 'adapter.swift'), str(folder / 'driver.swift'), '-o', str(folder / 'tool')], capture_output=True, text=True)
+                            str(root / 'Horos/Sources/PluginFileImport.swift'), str(folder / 'adapter.swift'), str(folder / 'driver.swift'), '-o', str(folder / 'tool')], capture_output=True, text=True)
     if built.returncode != 0:
         print('FAIL: the method does not compile with its stand-ins\n' + built.stderr[-2500:])
         sys.exit(1)

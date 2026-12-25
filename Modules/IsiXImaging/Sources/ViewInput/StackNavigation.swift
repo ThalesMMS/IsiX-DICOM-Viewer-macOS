@@ -125,7 +125,9 @@ public struct StackNavigation: Sendable, Equatable {
 
     /// Shift and the wheel: whole stacks of `stackSize` images, at least one
     /// stack per event. `change` is the event's delta in images, with its
-    /// sign. Returns the increment the synchronized views are sent.
+    /// sign. Returns the images asked for, which can go past the ends of the
+    /// series: `endWheelStep(count:loops:)` brings the index back.
+    @discardableResult
     public mutating func scrollStacks(_ change: Float, stackSize: Int) -> Int {
         let steps = WheelSteps.stackChange(change)
         let moved = WheelSteps.imageIndex(current, adding: Double(stackSize) * Double(steps))
@@ -134,8 +136,9 @@ public struct StackNavigation: Sendable, Equatable {
     }
 
     /// The wheel alone: a row of tiles per image the event moves by, at least
-    /// one row, exactly one with the ComPACS plugin. Returns the increment the
-    /// synchronized views are sent.
+    /// one row, exactly one with the ComPACS plugin. Returns the images asked
+    /// for, as `scrollStacks(_:stackSize:)` does.
+    @discardableResult
     public mutating func scrollImages(_ change: Float, rows: Int, columns: Int, comPACS: Bool) -> Int {
         let steps = WheelSteps.imageChange(change, comPACS: comPACS)
         let moved = WheelSteps.imageIndex(current, adding: Double(rows) * Double(columns) * Double(steps))

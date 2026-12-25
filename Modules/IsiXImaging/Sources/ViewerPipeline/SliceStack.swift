@@ -201,30 +201,47 @@ public struct SliceStackOrder: Sendable, Equatable {
     /// Positions closer than this along the normal, in mm, are one position.
     public static let positionTolerance = 0.001
 
+    /// Why there is no unique geometric order. Missing planes or uneven
+    /// steps in a sortable stack are a separate spacing question.
+    public enum Uncertainty: Sendable, Equatable {
+        case insufficientGeometry
+        case missingOrientation
+        case inconsistentOrientation
+        case repeatedPosition
+    }
+
     public let arrangement: Arrangement
+    public let uncertainty: Uncertainty?
     /// The last slice lies behind the first along the normal.
     public let descendsOverall: Bool
     /// The mean distance between neighbouring slices once in order: from the
     /// first position to the last, divided by the gaps between them. 0 when
     /// the order is undetermined.
     public let meanInterval3D: Double
+    private let sliceCount: Int
 
     /// `origins` are the x, y, z of each slice and `orientations` its nine
     /// cosines (row, column, normal), in stack order.
     public init(origins: [[Double]], orientations: [[Double]]) {
-        (arrangement, descendsOverall, meanInterval3D) = Self.analyse(origins: origins, orientations: orientations)
+        sliceCount = origins.count
+        (arrangement, descendsOverall, meanInterval3D, uncertainty) = Self.analyse(origins: origins, orientations: orientations)
     }
 
-    private static func analyse(origins: [[Double]], orientations: [[Double]]) -> (Arrangement, Bool, Double) {
-        let undetermined: (Arrangement, Bool, Double) = (.undetermined, false, 0)
+    private static func analyse(origins: [[Double]], orientations: [[Double]]) -> (Arrangement, Bool, Double, Uncertainty?) {
+        let insufficient: (Arrangement, Bool, Double, Uncertainty?) = (.undetermined, false, 0, .insufficientGeometry)
         let count = origins.count
-        guard count >= 2, orientations.count == count, origins.allSatisfy({ $0.count == 3 }),
-              orientations.allSatisfy({ $0.count == 9 && SliceStack.isSameNonZeroOrientation($0, orientations[0]) })
-        else { return undetermined }
+        guard count >= 2, origins.allSatisfy({ $0.count == 3 && $0.allSatisfy(\.isFinite) }) else { return insufficient }
+        guard orientations.count == count,
+              orientations.allSatisfy({ $0.count == 9 && !$0.allSatisfy { $0 == 0 } })
+        else { return (.undetermined, false, 0, .missingOrientation) }
+        guard orientations.allSatisfy({ $0.allSatisfy(\.isFinite) }) else { return insufficient }
+        guard orientations.allSatisfy({ SliceStack.isSameNonZeroOrientation($0, orientations[0]) })
+        else { return (.undetermined, false, 0, .inconsistentOrientation) }
         let n = Array(orientations[0][6...8])
         let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).squareRoot()
-        guard length > 0.5 else { return undetermined }
+        guard length.isFinite && length > 0.5 else { return insufficient }
         let positions = origins.map { ($0[0] * n[0] + $0[1] * n[1] + $0[2] * n[2]) / length }
+        guard positions.allSatisfy(\.isFinite) else { return insufficient }
         let steps = (1..<count).map { positions[$0] - positions[$0 - 1] }
 
         let arrangement: Arrangement
@@ -237,12 +254,14 @@ public struct SliceStackOrder: Sendable, Equatable {
         } else {
             sorted.sort { positions[$0] < positions[$1] }
             guard (1..<count).allSatisfy({ positions[sorted[$0]] - positions[sorted[$0 - 1]] > positionTolerance })
-            else { return undetermined }
+            else { return (.undetermined, false, 0, .repeatedPosition) }
             arrangement = .unordered(order: sorted)
         }
         let low = origins[sorted[0]], high = origins[sorted[count - 1]]
         let dx = high[0] - low[0], dy = high[1] - low[1], dz = high[2] - low[2]
-        return (arrangement, positions[count - 1] < positions[0], (dx * dx + dy * dy + dz * dz).squareRoot() / Double(count - 1))
+        let mean = (dx * dx + dy * dy + dz * dz).squareRoot() / Double(count - 1)
+        guard mean.isFinite else { return insufficient }
+        return (arrangement, positions[count - 1] < positions[0], mean, nil)
     }
 
     /// Whether the stack runs against its normal: from every slice when they
@@ -260,6 +279,20 @@ public struct SliceStackOrder: Sendable, Equatable {
     /// Whether the stack runs one way along the normal, slice after slice.
     public var isMonotonic: Bool {
         arrangement == .ascending || arrangement == .descending
+    }
+
+    /// The interval of a stack in order whose slices have `measured`, the step
+    /// from one slice to the next: the mean one, negative when it descends,
+    /// where the two put the last slice of a volume at another place.
+    ///
+    /// Positions written with few decimals make any one step wrong: 0.75 mm
+    /// apart with one decimal, slices 1 and 2 are 0.7 or 0.8 mm apart, and a
+    /// volume of 400 slices built at that step ends 20 mm off. Exact positions
+    /// keep `measured` as it is, without the noise of a division.
+    public func volumeInterval(measured: Double) -> Double {
+        guard isMonotonic else { return measured }
+        let mean = arrangement == .descending ? -meanInterval3D : meanInterval3D
+        return abs(measured - mean) * Double(sliceCount - 1) > Self.positionTolerance ? mean : measured
     }
 
     /// Where each slice goes once `order` is applied: `inverse(of: order)[order[j]] == j`.

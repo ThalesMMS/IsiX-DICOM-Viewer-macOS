@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """A DICOM whose pixel data is a video stream.
 
-Transfer syntax 1.2.840.10008.1.2.4.102 - MPEG-4 AVC/H.264 High Profile / Level
-4.1 - carries the whole video as one encapsulated fragment, not one fragment per
-frame. The instance is a Video Photographic Image Storage object with
+The default exercises the legacy Annex B input. Use --container mp4 or
+--container mpegts for an AVC container. --fragments above one selects
+the matching fragmentable syntax. MPEG-2 uses 720x576 (Main Level) or
+1280x720 (High Level) at 25 fps. The Video Photographic object carries
 NumberOfFrames, a frame rate in Cine Rate and the usual colour attributes for
 YBR_PARTIAL_420, which is what the standard requires for this syntax.
 
@@ -15,12 +16,12 @@ shows a picture that is visibly wrong rather than one that happens to fit.
 
     python3 tools/generate-mpeg4-fixture.py <empty dir> [--frames 30]
         [--size 320x240] [--rate 15] [--b-frames 0]
-        [--codec h264|hevc] [--truncate-stream N] [--declared-size WxH]
+        [--codec h264|hevc|hevc10|mpeg2|mpeg2-high] [--container raw|mp4|mpegts]
+        [--avc-level 4.1|4.2] [--bd-compatible] [--fragments N]
+        [--truncate-stream N] [--declared-size WxH]
 
-The last three write objects a viewer is meant to refuse rather than draw: a
-codec outside the ones it decodes, a stream cut short, and a header whose frame
-size disagrees with the stream. Each should produce a named reason on an empty
-frame, not a picture of the compressed bytes.
+Use HEVC, a truncated stream or a header size mismatch to check that
+the viewer gives the reason for an empty frame.
 
 Needs ffmpeg for the encoding; everything else is pydicom.
 """
@@ -49,15 +50,30 @@ parser.add_argument('--b-frames', type=int, default=0, dest='b_frames',
                          'not the shown order')
 parser.add_argument('--keyframe-interval', type=int, default=0, dest='keyint',
                     help='defaults to 5 without B pictures and 10 with them')
-parser.add_argument('--codec', choices=('h264', 'hevc', 'hevc10'), default='h264',
+parser.add_argument('--codec', choices=('h264', 'hevc', 'hevc10', 'mpeg2', 'mpeg2-high'), default='h264',
                     help='hevc writes transfer syntax %s and hevc10 writes %s; no viewer '
                          'here decodes either. hevc10 encodes 10-bit, so the declared '
                          'syntax and the stream agree.' % (HEVC_MAIN_51, HEVC_MAIN10_51))
+parser.add_argument('--container', choices=('raw', 'mp4', 'mpegts'), default='raw')
+parser.add_argument('--avc-level', choices=('4.1', '4.2'), default='4.1')
+parser.add_argument('--bd-compatible', action='store_true', help='encode 1280×720 at 24 fps in MPEG-TS')
+parser.add_argument('--fragments', type=int, default=1)
 parser.add_argument('--truncate-stream', type=int, default=0, dest='truncate',
                     help='keep only this many bytes of the encoded stream')
 parser.add_argument('--declared-size', default='', dest='declared',
                     help='write these Columns x Rows instead of the real ones')
 arguments = parser.parse_args()
+if arguments.fragments < 1 or (arguments.codec.startswith('hevc') and arguments.fragments > 1):
+    parser.error('use a positive fragment count and one fragment for HEVC')
+if arguments.codec != 'h264' and (arguments.container != 'raw' or arguments.avc_level != '4.1'):
+    parser.error('--avc-level and --container apply only to H.264')
+if arguments.codec.startswith('mpeg2'):
+    arguments.size = '720x576' if arguments.codec == 'mpeg2' else '1280x720'
+    arguments.rate = 25
+if arguments.bd_compatible:
+    if arguments.codec != 'h264' or arguments.avc_level != '4.1':
+        parser.error('--bd-compatible needs H.264 High Profile Level 4.1')
+    arguments.size, arguments.rate, arguments.container = '1280x720', 24, 'mpegts'
 
 columns, _, rows = arguments.size.partition('x')
 if not rows:
@@ -81,13 +97,26 @@ if any(arguments.destination.iterdir()):
 video = arguments.destination / 'stream.h264'
 # A wedge that moves, with the frame number drawn on it: testsrc2 numbers its
 # frames, so a decoder that hands back the wrong one is visible.
-if arguments.codec == 'h264':
-    encoding = ['-c:v', 'libx264', '-profile:v', 'high', '-level', '4.1',
+if arguments.codec.startswith('mpeg2'):
+    high = arguments.codec == 'mpeg2-high'
+    encoding = ['-c:v', 'mpeg2video', '-profile:v', 'main', '-level:v', 'high' if high else 'main']
+    container = 'mpeg2video'
+    transfer_syntax = '1.2.840.10008.1.2.4.101' if high else '1.2.840.10008.1.2.4.100'
+    method = 'ISO_13818_2'
+    description = 'MPEG-2 MP ' + ('High' if high else 'Main')
+elif arguments.codec == 'h264':
+    encoding = ['-c:v', 'libx264', '-profile:v', 'high', '-level', arguments.avc_level,
                 '-x264-params', 'keyint=%d:min-keyint=%d:scenecut=0%s'
                 % (keyint, keyint, ':b-pyramid=normal' if arguments.b_frames else '')]
-    container = 'h264'
-    transfer_syntax = MPEG4_HIGH_41
+    container = 'h264' if arguments.container == 'raw' else arguments.container
+    transfer_syntax = MPEG4_HIGH_41 if arguments.avc_level == '4.1' else '1.2.840.10008.1.2.4.104'
     method = 'ISO_14496_10'
+    description = f'H.264 HP {arguments.avc_level} {container}'
+    if arguments.bd_compatible:
+        encoding += ['-bluray-compat', '1', '-maxrate', '24000k', '-bufsize', '30000k', '-refs', '3',
+                     '-b-pyramid', 'strict', '-aud', '1']
+        transfer_syntax = '1.2.840.10008.1.2.4.103'
+        description = 'H.264 BD HP 4.1'
 else:
     ten_bit = arguments.codec == 'hevc10'
     encoding = ['-c:v', 'libx265', '-profile:v', 'main10' if ten_bit else 'main',
@@ -97,6 +126,10 @@ else:
     container = 'hevc'
     transfer_syntax = HEVC_MAIN10_51 if ten_bit else HEVC_MAIN_51
     method = 'ISO_23008_2'
+    description = 'H.265 main 10 profile level 5.1' if ten_bit else 'H.265 main profile level 5.1'
+
+if arguments.fragments > 1:
+    transfer_syntax += '.1'
 
 subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi',
                 '-i', f'testsrc2=size={columns}x{rows}:rate={arguments.rate}',
@@ -133,15 +166,12 @@ dataset.StudyID = '95'
 dataset.SeriesNumber = 95
 dataset.InstanceNumber = 1
 dataset.Modality = 'XC'                      # external-camera photography
-dataset.StudyDescription = 'MPEG-4 AVC encapsulated video'
-dataset.SeriesDescription = ('%s, %d frames, %d B pictures%s%s'
-                            % ('H.264 high profile level 4.1' if arguments.codec == 'h264'
-                               else 'H.265 main 10 profile level 5.1'
-                               if arguments.codec == 'hevc10'
-                               else 'H.265 main profile level 5.1',
+dataset.StudyDescription = 'Encapsulated video'
+dataset.SeriesDescription = ('%s, %d frames, %d B%s%s'
+                            % (description,
                                arguments.frames, arguments.b_frames,
-                               ', truncated to %d bytes' % arguments.truncate if arguments.truncate else '',
-                               ', declared %dx%d' % (declared_columns, declared_rows)
+                               ', cut at %d' % arguments.truncate if arguments.truncate else '',
+                               ', header %dx%d' % (declared_columns, declared_rows)
                                if (declared_columns, declared_rows) != (columns, rows) else ''))
 
 dataset.Rows = declared_rows
@@ -161,11 +191,11 @@ dataset.FrameTime = '%.6g' % (1000.0 / arguments.rate)   # DS is 16 characters
 dataset.CineRate = arguments.rate
 dataset.LossyImageCompression = '01'
 dataset.LossyImageCompressionMethod = method
-# One fragment for the whole stream, which is what .102 requires.
-dataset.PixelData = encapsulate([stream], has_bot=False)
+# Offsets are for the whole stream, independent of picture boundaries.
+dataset.PixelData = encapsulate([stream], fragments_per_frame=arguments.fragments, has_bot=False)
 dataset['PixelData'].is_undefined_length = True
 
-path = arguments.destination / ('%s.dcm' % {'h264': 'mpeg4-avc', 'hevc': 'hevc',
+path = arguments.destination / ('%s.dcm' % {'h264': 'mpeg4-avc', 'hevc': 'hevc', 'mpeg2': 'mpeg2', 'mpeg2-high': 'mpeg2-high',
                                             'hevc10': 'hevc-main10'}[arguments.codec])
 dataset.save_as(str(path), enforce_file_format=True)
 video.unlink()

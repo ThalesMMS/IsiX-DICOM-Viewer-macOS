@@ -40,6 +40,8 @@
 import AppKit
 import IsiXDICOMDataset
 import IsiXDICOMFile
+import IsiXImaging
+import IsiXPreferences
 
 // The first half of the "4.5.1.1 Exportation of image produced" block of
 // ViewerController: the sorting of the series, and the actions of the print
@@ -51,6 +53,9 @@ import IsiXDICOMFile
 // slices, the files and the volume to -changeImageData:::: (the first movie
 // frame) and -addMovieSerie::: (the others) as the NSData object itself, so
 // that the slices keep pointing into the very buffer the viewer then owns.
+// Only the order changes: a slice of a file stays one, whose ROIs are saved,
+// and each slice keeps the ROIs it had. The volume check drops an end slice of
+// another matrix the same way (ViewerSortedFrame.leaveOut).
 
 /// `[a compare: b]` of two values of a DICOM attribute, whatever class
 /// answers it (NSNumber, NSString, NSDate...).
@@ -87,12 +92,139 @@ fileprivate func viewerSortedPositions(_ count: Int, by order: (Int, Int) -> Com
     }
 }
 
-/// One movie frame of a sorted series: its slices, its files and the volume
-/// the slices point into.
-fileprivate struct ViewerSortedFrame {
-    var pixes: [DCMPix]
-    var files: [Any]
-    var volume: NSData
+/// One movie frame of a sorted series, or of one without an end slice: its
+/// slices, its files and the volume the slices point into, and the ROIs of
+/// each slice, which stay with it.
+@MainActor struct ViewerSortedFrame {
+    private(set) var pixes: [DCMPix] = []
+    private(set) var files: [Any] = []
+    let volume: NSData
+    /// The new position of each slice, by its old one; 0 for a slice left out.
+    private let places: [Int]
+    private var rois: [[ROI]] = []
+    /// The archive the ROIs of each slice were read from, empty for none.
+    private var readArchives: [Data] = []
+    /// The volume lengths of the time point and their anchors, as
+    /// -restoreVolumeLengthSnapshot:movieIndex: takes them.
+    private let volumeLengths: [AnyHashable: Any]
+
+    /// Movie frame `movieIndex` of `viewer` in `order` (the old position of
+    /// each slice): copies of its slices pointing into a new volume that holds
+    /// their pixels in that order, and its files and ROIs in the same order. A
+    /// slice that is not in `order` is left out, with its ROIs, which are in
+    /// its own report. nil when the volume cannot be made.
+    init?(of viewer: ViewerController, movieIndex: Int, order: [Int]) {
+        // A ROI still being drawn ends first, and goes if it is not valid yet.
+        viewer.horos_imageView?.stopROIEditingForce(true)
+
+        let slices = viewer.horos_pixList(at: movieIndex) as? [DCMPix] ?? []
+        guard let oldFiles = viewer.horos_fileList(at: movieIndex) as? [Any] else { return nil }
+
+        let length = order.count == slices.count ? (viewer.horos_volumeData(at: movieIndex) as? NSData)?.length ?? 0
+            : order.reduce(0) { $0 &+ slices[$1].pwidth &* slices[$1].pheight } &* MemoryLayout<Float>.size
+        guard let rawSeriesData = malloc(length) else { return nil }
+        let seriesData = rawSeriesData.bindMemory(to: Float.self, capacity: length / MemoryLayout<Float>.size)
+        volume = NSData(bytesNoCopy: rawSeriesData, length: length, freeWhenDone: true)
+
+        var places = [Int](repeating: 0, count: slices.count)
+        for (place, slice) in order.enumerated() { places[slice] = place }
+        self.places = places
+        /// Whether `roi` is shown on every image from one that is left out.
+        func leaves(_ roi: ROI) -> Bool {
+            roi.isAliased && !(roi is HorosVolumeLengthROI) && order.count < slices.count && !order.contains(Int(roi.originalIndexForAlias))
+        }
+        volumeLengths = ["rois": viewer.volumeLengthROIs(forMovieIndex: movieIndex) ?? [],
+                         "state": viewer.volumeLengthState(forMovieIndex: movieIndex, create: true)?.copy() ?? [AnyHashable: Any]()]
+        let oldROIs = ViewerROISlices(viewer, movie: movieIndex)
+        let oldArchives = viewer.horos_copyRoiList(at: movieIndex) as? [Any] ?? []
+
+        var target = seriesData
+        for old in order {
+            let pix = slices[old]
+            guard let copy = pix.copy() as? DCMPix else { return nil }
+            // A copy is marked as a reslice, which has no ROIs of its own to
+            // save: this one is still the slice of its file, if it was. One
+            // that was made keeps the name the window title gives it.
+            copy.horos_generated = pix.horos_generated
+            copy.generatedName = pix.generatedName
+
+            // The pixels are its own, and measure what they did.
+            copy.relocatePixels(to: target)
+            memcpy(target, pix.fImage, pix.pwidth &* pix.pheight &* MemoryLayout<Float>.size)
+            target += pix.pwidth &* pix.pheight
+
+            pixes.append(copy)
+            files.append(oldFiles[old])
+            rois.append((oldROIs?.rois(at: old) ?? []).filter { !leaves($0) })
+            readArchives.append(old < oldArchives.count ? oldArchives[old] as? Data ?? Data() : Data())
+        }
+    }
+
+    /// Shows the series of `viewer` without its slice `index`, the same one of
+    /// every time point, with the ROIs and the time point it showed. The series
+    /// is marked as post-processed: it is not all of its files any more. False,
+    /// with the series as it was, when there is no memory for the copy or the
+    /// viewer cannot change series (another window uses its volume).
+    static func leaveOut(slice index: Int, of viewer: ViewerController) -> Bool {
+        let shown = viewer.horos_curMovieIndex
+        var frames: [ViewerSortedFrame] = []
+        for movieIndex in 0..<max(Int(viewer.horos_maxMovieIndex), 0) {
+            let order = (0..<(viewer.horos_pixList(at: movieIndex)?.count ?? 0)).filter { $0 != index }
+            guard let frame = ViewerSortedFrame(of: viewer, movieIndex: movieIndex, order: order) else { return false }
+            frames.append(frame)
+        }
+        guard !frames.isEmpty, viewer.replaceSeries(with: frames, inChosenOrder: ViewerStackArrangement(viewer: viewer).hasChosenOrder) else { return false }
+        viewer.horos_postprocessed = true
+        if shown != 0 { viewer.setMovieIndex(shown) }
+        return true
+    }
+
+    /// Puts the ROIs of the slices back on them, once `viewer` shows them as
+    /// its movie frame `movieIndex`. The change of series saved the ROIs and
+    /// read them again, where they are saved; the very ones the slices had
+    /// take the place of those read, so that none is lost where they are not:
+    /// the preference is off, the slice is a reslice, or the save failed.
+    func restoreROIs(in viewer: ViewerController, movieIndex: Int) {
+        guard let slices = ViewerROISlices(viewer, movie: movieIndex) else { return }
+        for position in 0..<slices.count {
+            guard let list = slices.list(at: position) else { continue }
+            for roi in list { ViewerROIEdits.post(.OsirixRemoveROI, roi) }
+            ROI.releasingAnnounced { list.removeAllObjects() }
+        }
+
+        for (position, kept) in rois.enumerated() { slices.list(at: position)?.addObjects(from: kept) }
+        ViewerStackArrangement(viewer: viewer).moveAliases(frame: movieIndex, to: places)
+        for (position, kept) in rois.enumerated() {
+            for roi in kept {
+                // The slice it had points into the volume let go.
+                let home = roi.isAliased ? Int(roi.originalIndexForAlias) : position
+                roi.pix = pixes[pixes.indices.contains(home) ? home : position]
+                viewer.horos_imageView?.roiSet(roi)
+            }
+        }
+
+        let saves = viewer.sessionGraph.preferences[ROINameCatalog.savesROIs]
+        if let archives = viewer.horos_copyRoiList(at: movieIndex) {
+            for (position, read) in readArchives.enumerated() where position < archives.count {
+                let stored = archives.object(at: position) as? Data ?? Data()
+                archives.replaceObject(at: position, with: (saves && stored != read ? comparison(at: position, stored: stored) : read) as NSData)
+            }
+        }
+        viewer.restoreVolumeLengthSnapshot(volumeLengths, movieIndex: movieIndex)
+    }
+
+    /// What the next save compares the ROIs of the slice at `position` with,
+    /// the report of its image holding `stored` now. The change of series
+    /// saved them, unless the report could not be written; and another viewer
+    /// of the series may have written it since, whose ROIs are not these.
+    private func comparison(at position: Int, stored: Data) -> Data {
+        let current = rois[position].filter { roi in
+            !(roi is HorosVolumeLengthROI) && !roi.isPresentationAnnotation && (!roi.isAliased || Int(roi.originalIndexForAlias) == position)
+        }
+        return GantryTiltROIs.inFilePixels(current, of: pixes[position]) {
+            ViewerROIArchives.comparison(of: current, read: readArchives[position], stored: stored)
+        }
+    }
 }
 
 /// The fusions a sort ends, made again over the new order. -changeImageData::::
@@ -173,12 +305,11 @@ public extension ViewerController {
                 }
                 order = AcquisitionTimeOrdering.orderedIndices(records: records, ascending: ascending).map(\.intValue)
             }
-            guard let frame = sortedFrame(movieIndex, order: order) else { return false }
+            guard let frame = ViewerSortedFrame(of: self, movieIndex: movieIndex, order: order) else { return false }
             frames.append(frame)
         }
 
-        replaceSeries(with: frames)
-        return true
+        return replaceSeries(with: frames, inChosenOrder: true)
     }
 
     /// Sorts every movie frame of the series by the first value of a DICOM
@@ -198,64 +329,46 @@ public extension ViewerController {
                 return value as AnyObject
             }
             let order = viewerSortedPositions(values.count) { viewerSortCompare(values[$0], values[$1]) }
-            guard let frame = sortedFrame(movieIndex, order: order) else { return false }
+            guard let frame = ViewerSortedFrame(of: self, movieIndex: movieIndex, order: order) else { return false }
             frames.append(frame)
         }
 
-        replaceSeries(with: frames)
-        return true
+        return replaceSeries(with: frames, inChosenOrder: true)
     }
 
-    /// Movie frame `movieIndex` in `order` (the old position of each slice):
-    /// copies of its slices pointing into a new volume that holds their pixels
-    /// in that order, and its files in the same order. nil when the volume
-    /// cannot be made.
-    private func sortedFrame(_ movieIndex: Int, order: [Int]) -> ViewerSortedFrame? {
-        let pixes = horos_pixList(at: movieIndex) as? [DCMPix] ?? []
-        guard let files = horos_fileList(at: movieIndex) as? [Any] else { return nil }
-
-        let length = (horos_volumeData(at: movieIndex) as? NSData)?.length ?? 0
-        guard let rawSeriesData = malloc(length) else { return nil }
-        let seriesData = rawSeriesData.bindMemory(to: Float.self, capacity: length / MemoryLayout<Float>.size)
-        let volume = NSData(bytesNoCopy: rawSeriesData, length: length, freeWhenDone: true)
-
-        var frame = ViewerSortedFrame(pixes: [], files: [], volume: volume)
-        var size: Int32 = 0
-        for position in pixes.indices {
-            let old = order[position]
-            let pix = pixes[old]
-            guard let copy = pix.copy() as? DCMPix else { return nil }
-
-            copy.fImage = seriesData + Int(size)
-            memcpy(seriesData + Int(size), pix.fImage, pix.pwidth &* pix.pheight &* MemoryLayout<Float>.size)
-            size = Int32(truncatingIfNeeded: Int(size) &+ pix.pwidth &* pix.pheight)
-
-            frame.pixes.append(copy)
-            frame.files.append(files[old])
-        }
-        return frame
-    }
-
-    /// Replaces the series with the sorted frames, keeps its fusions and shows the
-    /// first image of the order displayed, which -computeInterval may flip.
-    private func replaceSeries(with frames: [ViewerSortedFrame]) {
-        let fusions = ViewerSortFusions(of: self)
+    /// Replaces the series with the sorted frames, keeps its ROIs and fusions and shows the
+    /// first image of the order displayed, which the computation of the interval may flip.
+    /// The slices stay `inChosenOrder`, that of Sort By, until something takes them as a volume.
+    /// False, with the series and its ROIs as they were, when the viewer cannot change series
+    /// (another window uses its volume).
+    fileprivate func replaceSeries(with frames: [ViewerSortedFrame], inChosenOrder: Bool) -> Bool {
+        let fusions = ViewerSortFusions(of: self), wasPostprocessed = horos_postprocessed, movieIndex = horos_curMovieIndex
+        let originals = geometryState.planeChangeOriginals.images(of: horos_pixList(at: 0))
         for (index, frame) in frames.enumerated() {
             let pixes = NSMutableArray(array: frame.pixes), files = NSMutableArray(array: frame.files)
             if index == 0 {
                 viewerChangeImageData(self, pixes, files, frame.volume, false)
+                guard horos_pixList(at: 0) === pixes else {
+                    // The viewer went to its first time point before it refused.
+                    if horos_curMovieIndex != movieIndex { setMovieIndex(movieIndex) }
+                    return false
+                }
             } else {
                 viewerAddMovieSerie(self, pixes, files, frame.volume)
             }
+            frame.restoreROIs(in: self, movieIndex: index)
         }
+        // The slices are those the series had: a series of files stays one.
+        horos_postprocessed = wasPostprocessed
+        geometryState.planeChangeOriginals.keep(originals, of: horos_pixList(at: 0))
 
-        _ = computeInterval()
+        if inChosenOrder { ViewerStackArrangement(viewer: self).keepChosenOrder() }
+        computeIntervalInOrderShown()
         setWindowTitle(self)
 
         fusions.restore()
         setImageIndex(0)
-
-        horos_postprocessed = true
+        return true
     }
 
     // MARK: Printing

@@ -25,7 +25,7 @@ private func formerWindowLevelTitles(_ table: Any?) -> [String] {
 }
 
 @Suite struct ReconstructionPreferencesTests {
-    private let factory = DefaultPreferences.defaults(in: testEnvironment, store: MemoryPreferences())
+    private let factory = DefaultPreferences.defaults(in: testEnvironment)
 
     /// What a user adds through the viewers: a window level, a colour table and an opacity table whose names
     /// sort in the middle of the factory ones, in another case and with accents.

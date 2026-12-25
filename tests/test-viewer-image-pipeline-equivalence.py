@@ -8,15 +8,23 @@ extensions of the class, with their arithmetic in the IsiXImaging module. This
 runs the same scenarios through both and compares everything they produce:
 
 * the resampled series: every new slice's size, numbering, pixel spacing,
-  thickness, ratio and origin (bit for bit), the file each takes, and the bytes
-  of the new volume (float and RGB, XY and Z passes, oblique stacks);
+  thickness, ratio and origin (bit for bit, or against patient coordinates
+  when the slices are resampled too), the file each takes, and the bytes
+  of the new volume (float and RGB, XY and Z passes, oblique stacks). The
+  calibrated regions of an ultrasound, which the Objective-C left behind, are
+  checked apart: a line measures the same in the resampled images;
 * the slice interval: +computeIntervalForDCMPix:And:, -computeIntervalFlipNow:
   over ascending, descending (reversed: the volume's bytes, the slices', files'
   and ROIs' order), tilted, unpositioned, mixed-size and 4D stacks, the
   orientation and its tool, -flipData:::: on both of its paths, the slice
-  interval sheet and its normal;
+  interval sheet and its normal (checked against patient coordinates, as the
+  former sheet advanced along one axis and across time points), and the
+  image a ROI shown on every image belongs to, which the Objective-C lost
+  when it reversed a stack (checked apart);
 * the mask subtraction: the mask each image gets, the range, the pixel shift
-  and its indicator, the sliders, the stack sum and the sharpen filter;
+  and its indicator, the sliders, the stack sum and the sharpen filter. The
+  displayed slice and each movie phase have their own pixel checks, since the
+  old implementation reversed the mask index and forgot phase changes;
 * the window level: the presets, the "Set WL/WW" sheet, the RGB and black and
   white conversions;
 * the colour tables: the bytes of every CLUT handed to the view and the thick
@@ -32,7 +40,8 @@ other side is the current tree: the Swift files with the IsiXImaging module,
 compiled with swiftc, or the Objective-C again if the tree still has it (which
 is how this test ran, and passed, before the conversion). Both run over the
 same stand-ins of DCMPix, DCMView and the viewer's controls, which record what
-they are given; the two records must be identical.
+they are given. The automatic pipeline records must be identical. The manual
+sheet has independent geometry, pixel and file checks in the Swift driver.
 
     python3 tests/test-viewer-image-pipeline-equivalence.py [--reference REV] [--current REV]
 
@@ -42,6 +51,7 @@ against Objective-C run).
 """
 import argparse
 import difflib
+import math
 import re
 import subprocess
 import sys
@@ -82,6 +92,125 @@ import IsiXImaging
 '''
 
 
+# The sheet's spacing goes to the images through this type, which also moves the
+# scale of their ROIs: tests/test-roi-undo-calibration.py runs the real one.
+TYPED_SPACING = b'''import IsiXImaging
+
+@MainActor struct ViewerTypedSpacing {
+    let viewer: ViewerController
+    func apply(_ typed: SliceIntervalCorrection.Sheet, to stacks: [[DCMPix]]) -> Bool {
+        for pix in stacks.joined() {
+            pix.pixelSpacingX = Double(typed.spacingX)
+            pix.pixelSpacingY = Double(typed.spacingY)
+        }
+        return true
+    }
+    func announce(_ changed: Bool) {}
+}
+'''
+
+
+# What a resampling keeps of the series before it, and of its ROIs, has tests of
+# its own (tests/test-roi-autosave.py, tests/test-revert-plane-changed-series.py).
+RESAMPLED_SERIES = b'''import Foundation
+
+@MainActor enum ViewerUnstoredROIs {
+    static func count(in viewer: ViewerController, changingPlane: Bool) -> Int { 0 }
+}
+@MainActor enum ViewerROIAutosave {
+    static func noteCopies(in viewer: ViewerController) {}
+}
+'''
+
+
+# The regions of an ultrasound cine once resampled, which the Objective-C left
+# as they were: the driver finds this class by its name.
+ULTRASOUND = b'''import AppKit
+import IsiXImaging
+
+@objc(HarnessUltrasound) final class HarnessUltrasound: NSObject {
+    /// The tissue, in centimetres, over a strip of seconds and centimetres a second.
+    static func duplex() -> [USRegion] {
+        let tissue = USRegion(), strip = USRegion()
+        (tissue.regionSpatialFormat, tissue.physicalUnitsXDirection, tissue.physicalUnitsYDirection) = (1, 3, 3)
+        (tissue.regionLocationMaxX1, tissue.regionLocationMaxY1) = (39, 19)
+        (tissue.physicalDeltaX, tissue.physicalDeltaY) = (0.02, 0.03)
+        (strip.regionSpatialFormat, strip.physicalUnitsXDirection, strip.physicalUnitsYDirection) = (3, 4, 7)
+        (strip.regionLocationMinY0, strip.regionLocationMaxX1, strip.regionLocationMaxY1) = (20, 39, 31)
+        (strip.physicalDeltaX, strip.physicalDeltaY) = (0.01, -0.5)
+        return [tissue, strip]
+    }
+
+    /// What a line between two points says: the units, and the length along each axis.
+    static func measure(_ a: CGPoint, _ b: CGPoint, in pix: DCMPix) -> [Double] {
+        let regions = (pix.horos_usRegions ?? []).compactMap { $0 as? USRegion }
+        guard let region = USRegion.region(holding: (Int32(a.x), Int32(a.y)), (Int32(b.x), Int32(b.y)), in: regions) else { return [] }
+        return [Double(region.physicalUnitsXDirection), Double(region.physicalUnitsYDirection),
+                (b.x - a.x) * region.physicalDeltaX, (b.y - a.y) * region.physicalDeltaY]
+    }
+
+    @MainActor @objc static func check() {
+        for (x, y) in [(2, 2), (0.5, 0.5), (2, 0.5), (1, 2)] as [(Float, Float)] {
+            let pixels = UnsafeMutablePointer<Float>.allocate(capacity: 3 * 40 * 32)
+            pixels.initialize(repeating: 1, count: 3 * 40 * 32)
+            defer { pixels.deallocate() }
+            // Three frames: two share their regions, the last has none.
+            let regions = duplex(), list = NSMutableArray(array: regions)
+            let frames = (0..<3).map { i -> DCMPix in
+                let pix = DCMPix()
+                (pix.pwidth, pix.pheight, pix.fImage) = (40, 32, pixels + i * 40 * 32)
+                (pix.pixelSpacingX, pix.pixelSpacingY, pix.pixelRatio) = (0.2, 0.3, 1.5)
+                if i < 2 { pix.horos_usRegions = list }
+                return pix
+            }
+            let made = SeriesResampling.resample(frames, files: ["a", "b", "c"], xFactor: x, yFactor: y, zFactor: 1)?.slices ?? []
+            var passed = made.count == 3 && made[2].horos_usRegions == nil
+            let lines = [(CGPoint(x: 4, y: 2), CGPoint(x: 24, y: 18)), (CGPoint(x: 4, y: 22), CGPoint(x: 24, y: 30)), (CGPoint(x: 4, y: 2), CGPoint(x: 24, y: 30))]
+            let place = CGAffineTransform(scaleX: 1 / Double(x), y: 1 / Double(y))
+            for (a, b) in lines {
+                let was = measure(a, b, in: frames[0])
+                for pix in made.prefix(2) {
+                    let now = measure(a.applying(place), b.applying(place), in: pix)
+                    passed = passed && now.count == was.count && zip(now, was).allSatisfy { abs($0 - $1) < 1e-9 }
+                }
+            }
+            // The frames share a region still, not the list; the series they were made from keeps its own.
+            let first = made.first?.horos_usRegions, second = made.dropFirst().first?.horos_usRegions
+            passed = passed && first !== second && first !== list && first?.firstObject as? USRegion === second?.firstObject as? USRegion
+            passed = passed && frames[0].horos_usRegions === list && list.isEqual(to: regions)
+                && zip(regions, duplex()).allSatisfy { $0.toString() == $1.toString() }
+            print("ultrasound \\(passed ? "passed" : "FAILED") \\(x) \\(y)")
+        }
+    }
+}
+'''
+
+
+# Nothing is to be undone here: the states that follow the slices are checked by
+# the tests of the undo.
+UNDO_QUEUE = b'''@MainActor enum ViewerUndoQueue {
+    static func keepingRedo(in viewer: ViewerController, _ change: () -> Void) { change() }
+    static func slicesMoved(in viewer: ViewerController, movie: Int, to places: [Int], _ move: ([[ROI]]) -> Void) {}
+}
+'''
+
+
+# The windows of the views while the subtraction is on: the gamma and the zero
+# it starts with, and the full range the Objective-C ended with. The real type
+# gives back the windows from before: tests/test-subtraction-window.py runs it.
+SUBTRACTION_WINDOW = b'''import AppKit
+
+@MainActor struct SubtractionWindow {
+    func begin(in viewer: ViewerController) { viewer.horos_imageView?.setWLWW(128, 256) }
+    func end(in viewer: ViewerController) { viewer.horos_imageView?.setWLWW(0, 0) }
+}
+@MainActor struct HarnessImageViews { let subtractionWindow = SubtractionWindow() }
+extension ViewerController {
+    @MainActor var imageViewsState: HarnessImageViews { HarnessImageViews() }
+}
+'''
+
+
 def session_sources(revision):
     """The Swift sources of the types the façades reach, with their stand-ins; empty before them."""
     sources = {}
@@ -99,12 +228,49 @@ def session_sources(revision):
         float_value = re.search(r'    static func floatValue\(of value: PropertyListValue\).*?\n    }\n', settings, re.S).group(0)
         sources['DCMViewSettings.swift'] = ('import Foundation\nimport IsiXPreferences\n\nenum DCMViewSettings {\n'
                                             + float_value + '}\n').encode('utf-8')
+    if b'ViewerUnstoredROIs.' in (read(revision, 'Horos/Sources/ViewerController+Resampling.swift') or b''):
+        sources['ResampledSeries.swift'] = RESAMPLED_SERIES
+        sources['HarnessUltrasound.swift'] = ULTRASOUND
     if subtraction is not None:
         sources['MaskSubtractionSession.swift'] = subtraction
+        if b'imageViewsState.subtractionWindow' in subtraction:
+            sources['SubtractionWindow.swift'] = SUBTRACTION_WINDOW
+        # Use the actual switch between movie phases, including its order
+        # relative to setPixels and setIndex. No cine timer or navigator here.
+        movies = read(revision, 'Horos/Sources/ViewerController+FourDNavigation.swift').decode('utf-8')
+        show = re.search(r'    func show\(_ index: Int\) \{.*?\n    }\n', movies, re.S).group(0)
+        select = re.search(r'    @objc\(setMovieIndex:\).*?\n    }\n', movies, re.S).group(0)
+        sources['Movie.swift'] = ('''import AppKit
+import IsiXImaging
+
+struct NavigatorWindowController {
+    static func navigatorWindowController() -> Self? { nil }
+    var navigatorView: Self? { nil }
+    func removeNotificationObserver() {}
+    func addNotificationObserver() {}
+}
+
+// The Masks panel, which hears of the phase shown, is not open here.
+struct ViewerMaskLayers {
+    static func existing(for viewer: ViewerController) -> Self? { nil }
+    var phaseHandler: (() -> Void)? { nil }
+}
+
+extension ViewerController {
+    func showCurrentThumbnail(_ sender: Any?) {}
+''' + select + '''}
+
+@MainActor struct ViewerFrames {
+    let viewer: ViewerController
+''' + show + '}\n').encode('utf-8')
     # The arrangement of the slices along their normal, which -computeIntervalFlipNow: hands a stack to.
     arrangement = read(revision, 'Horos/Sources/ViewerStackArrangement.swift')
     if arrangement is not None:
         sources['ViewerStackArrangement.swift'] = arrangement
+        if b'ViewerUndoQueue.' in arrangement:
+            sources['ViewerUndoQueue.swift'] = UNDO_QUEUE
+    if read(revision, 'Horos/Sources/ViewerTypedSpacing.swift') is not None:
+        sources['ViewerTypedSpacing.swift'] = TYPED_SPACING
     colour_tables = read(revision, 'Horos/Sources/ViewerColourTables.swift')
     if colour_tables is not None:
         text = colour_tables.decode('utf-8')
@@ -114,6 +280,10 @@ def session_sources(revision):
             # The linear opacity table is recognised under the name any language gave it.
             sources['AnyLanguage.swift'] = read(revision, 'Horos/Sources/AnyLanguage.swift')
         sources['PETBlendingTables.swift'] = PET_BLENDING_TABLES
+        # Which window an editor's Render is for, where the revision asks.
+        editor_sheet = read(revision, 'Horos/Sources/TransferEditorSheet.swift')
+        if editor_sheet is not None:
+            sources['TransferEditorSheet.swift'] = editor_sheet
     if sources:
         graph = ['import AppKit', 'import IsiXPreferences', '',
                  '@MainActor final class HarnessSessionGraph {',
@@ -156,7 +326,10 @@ def session_sources(revision):
             # geometry state.
             graph += ['', 'import IsiXImaging', '',
                       'final class HorosThickSlabSlider: NSSlider {', '    var stackScale: StackFusionScale?', '}',
-                      '@MainActor final class HarnessGeometryState {', '    let slabPositions = SlabPositions()', '    var slabRequestMillimetres: Double?', '}',
+                      '@MainActor struct HarnessPlaneChangeOriginals {',
+                      '    func images(of pixels: NSMutableArray?) -> Int { 0 }', '    func keep(_ originals: Int, of pixels: NSMutableArray?) {}', '}',
+                      '@MainActor final class HarnessGeometryState {', '    let slabPositions = SlabPositions()', '    var slabRequestMillimetres: Double?',
+                      '    let planeChangeOriginals = HarnessPlaneChangeOriginals()', '}',
                       '@MainActor private let harnessGeometry = HarnessGeometryState()',
                       'extension ViewerController {',
                       '    @MainActor var geometryState: HarnessGeometryState { harnessGeometry }', '}', '']
@@ -164,7 +337,9 @@ def session_sources(revision):
     return sources
 
 
+SCENARIOS = ('resample', 'interval', 'subtraction', 'window', 'color', 'slab')
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument('--scenario', choices=SCENARIOS, help='run only one pipeline scenario')
 parser.add_argument('--reference')
 parser.add_argument('--current')
 parser.add_argument('--dump', type=Path, help='write the records of both programs to this folder')
@@ -253,8 +428,31 @@ DELIBERATE = [
      "    NSInteger first = MAX(0, MIN(imageView.flippedData ? index - (images - 1 - before) : index - before, total - images));\n"
      "    DCMPix *low = shown[first], *high = shown[first + images - 1], *current = shown[index];\n"
      "    return [NSString localizedStringWithFormat: @\"%.1f mm\", current->sliceThickness + fabs(high->originZ - low->originZ)];\n"),
+    # The views take the gamma and the zero of the subtraction once the images
+    # have their mask, which says that they are not a window to record.
+    ("            [imageView setWLWW:128 :256];\n"
+     "            \n",
+     "            \n"),
+    ("                    [pix setSubtractedfImage:nil :subCtrlMinMax];\n"
+     "            }\n"
+     "        }\n"
+     "        else //without subtraction\n",
+     "                    [pix setSubtractedfImage:nil :subCtrlMinMax];\n"
+     "            }\n"
+     "            [imageView setWLWW:128 :256];\n"
+     "        }\n"
+     "        else //without subtraction\n"),
     # A step of the wheel is as it was: an image, within what the slider and
     # every movie frame allow, wherever the image shown is.
+    # A reset turns the image back before it fits it, not after.
+    ("        [v scaleToFit];\n"
+     "        [v setRotation: 0];\n"
+     "        \n"
+     "        [v setWLWW:[[v curDCM] savedWL]",
+     "        [v setRotation: 0];\n"
+     "        [v scaleToFit];\n"
+     "        \n"
+     "        [v setWLWW:[[v curDCM] savedWL]"),
     # OK in the "Set WL/WW" sheet names the level its fields left, a preset's
     # or «Other», where the menu kept the name of the level before; Cancel
     # leaves the name with the level it restores.
@@ -293,6 +491,7 @@ ivars_header = (read(args.current, IVARS_PATH) or last_ivars or b'').decode('utf
     ((ROOT / IVARS_PATH).read_bytes() if (ROOT / IVARS_PATH).exists() else last_ivars or b'').decode('utf-8')
 IVARS = '''imageView seriesView curMovieIndex maxMovieIndex orientationVector currentOrientationTool originalOrientation
 postprocessed resampleRatio enableSubtraction subCtrlOnOff subCtrlView subCtrlMaskID subCtrlMinMax subCtrlMaskText
+subCtrlMinMaxComputed moviePosSlider
 subCtrlOffset sc1 sc2 sc3 sc4 sc5 sc6 sc7 sc8 sc9 subCtrlSum subCtrlPercent subCtrlSharpenButton stacksFusion
 sliderFusion activatedFusion popFusion curWLWWMenu curCLUTMenu backCurCLUTMenu curOpacityMenu wlwwPopup clutPopup
 OpacityPopup windowWillClose titledGantry titledGantryDegrees orientationMatrix blendingController blendedWindow
@@ -369,6 +568,9 @@ DicomImage *ImageFile(NSDictionary *values);
 
 @interface ROI : NSObject <NSCopying>
 @property(copy) NSString *name;
+@property BOOL isAliased;
+@property int originalIndexForAlias;
+@property BOOL isPresentationAnnotation, _hidden;
 - (void) setOriginAndSpacing :(float) ipixelSpacingx :(float) ipixelSpacingy :(NSPoint) iimageOrigin;
 @end
 
@@ -387,11 +589,17 @@ DicomImage *ImageFile(NSDictionary *values);
 @property(readonly) double *horos_orientation;
 @property(readonly) short stack;
 // An image whose origin is all zeros says nothing of where it is, which is how the Objective-C told.
-@property(readonly) BOOL isOriginDefined;
+@property(readonly) BOOL isOriginDefined, lacksSharedFile;
 @property(copy) NSString *name;
 @property (nonatomic) long pwidth, pheight;
 @property(setter=setfImage:) float* fImage;
+// The same pixels at another address, which the app's DCMPix tells from other pixels.
+- (void) relocatePixelsTo:(float*)address NS_SWIFT_NAME(relocatePixels(to:));
+// The corner texts of a generated slice, which these records do not have.
+- (void) takeAnnotationsFrom:(DCMPix*)source placed:(BOOL)placed NS_SWIFT_NAME(takeAnnotations(from:placed:));
 @property(nonatomic, setter=setRGB:) BOOL isRGB;
+// The calibrated regions of an ultrasound image, which a copy shares.
+@property(nonatomic, retain) NSMutableArray *horos_usRegions;
 @property(nonatomic) double pixelRatio;
 @property double pixelSpacingX, pixelSpacingY;
 @property double sliceThickness;
@@ -399,6 +607,9 @@ DicomImage *ImageFile(NSDictionary *values);
 @property double spacingBetweenSlices;
 @property(readonly) double originX, originY, originZ;
 @property(nonatomic) NSPoint subPixOffset;
+@property(nonatomic) float *subtractedfImage;
+@property(nonatomic) NSPoint horos_subMinMax;
+@property(nonatomic) float horos_subtractedfPercent;
 @property(getter=Tot, setter=setTot:) long Tot;
 @property long frameNo;
 @property(setter=setID:) long ID;
@@ -410,6 +621,7 @@ DicomImage *ImageFile(NSDictionary *values);
 - (void)setOrientation:(float*) c;
 - (void)orientationDouble:(double*) c;
 - (void)setOrigin :(float*) o;
+- (void)setOriginDouble:(double*) o;
 - (void) computeSliceLocation;
 - (void) setArrayPix :(NSArray*) array :(NSInteger) i;
 + (NSPoint) originCorrectedAccordingToOrientation: (DCMPix*) pix1;
@@ -439,6 +651,7 @@ DicomImage *ImageFile(NSDictionary *values);
     short fusionStacks;
 }
 @property BOOL flippedData;
+@property NSInteger rows, columns;
 @property(nonatomic) BOOL whiteBackground;
 @property(readonly) NSMutableArray *dcmPixList;
 @property(readonly) NSInteger curImage;
@@ -476,6 +689,7 @@ DicomImage *ImageFile(NSDictionary *values);
 @interface SeriesView : NSView
 - (NSMutableArray*) imageViews;
 - (void) setFlippedData:(BOOL) value;
+- (void)setPixels:(NSMutableArray*)pixels files:(NSMutableArray*)files rois:(NSMutableArray*)rois firstImage:(NSInteger)firstImage level:(char)level reset:(BOOL)reset;
 @end
 
 @interface ColorTransferView : NSView
@@ -486,6 +700,7 @@ DicomImage *ImageFile(NSDictionary *values);
 
 @interface PluginManager : NSObject
 + (NSMutableDictionary*) plugins;
++ (id)filterInBundle:(NSBundle *)bundle title:(NSString *)title NS_SWIFT_NAME(filter(in:title:));
 + (void) startProtectForCrashWithFilter:(id) filter;
 + (void) endProtectForCrash;
 @end
@@ -696,9 +911,10 @@ CALIBRATION
     p->pixelSpacingX = pixelSpacingX; p->pixelSpacingY = pixelSpacingY; p->pixelRatio = pixelRatio;
     memcpy(p->orientationValues, orientationValues, sizeof orientationValues);
     p->Tot = Tot; p->frameNo = frameNo; p->ID = ID; p->savedWL = savedWL; p->savedWW = savedWW;
+    p.horos_usRegions = self.horos_usRegions;
     return p;
 }
-- (void)dealloc { [_name release]; [_transferFunction release]; [super dealloc]; }
+- (void)dealloc { [_name release]; [_transferFunction release]; [_horos_usRegions release]; [super dealloc]; }
 - (void)orientation:(float*) c { memcpy(c, orientationValues, sizeof orientationValues); }
 - (void)orientationDouble:(double*) c { for (int i = 0; i < 9; i++) c[i] = orientationValues[i]; }
 - (void)setOrientation:(float*) c
@@ -708,6 +924,9 @@ CALIBRATION
 - (void)setOrigin:(float*) o
 { originX = o[0]; originY = o[1]; originZ = o[2];
   RecordLine([NSString stringWithFormat:@"pix %@ setOrigin %@ %@ %@", self.name, BitsF(o[0]), BitsF(o[1]), BitsF(o[2])]); }
+- (void)setOriginDouble:(double*) o
+{ originX = o[0]; originY = o[1]; originZ = o[2];
+  RecordLine([NSString stringWithFormat:@"pix %@ setOriginDouble %@ %@ %@", self.name, BitsD(o[0]), BitsD(o[1]), BitsD(o[2])]); }
 - (void) computeSliceLocation { sliceLocation = originZ; RecordLine([NSString stringWithFormat:@"pix %@ computeSliceLocation", self.name]); }
 - (void) setArrayPix :(NSArray*) array :(NSInteger) i
 { RecordLine([NSString stringWithFormat:@"pix %@ setArrayPix %@ %ld", self.name, ListName(array), (long)i]); }
@@ -721,11 +940,19 @@ CALIBRATION
 - (double) horos_sliceInterval { return sliceInterval; }
 - (double*) horos_orientation { for (int i = 0; i < 9; i++) orientationDoubles[i] = orientationValues[i]; return orientationDoubles; }
 - (short) stack { return 1; }
+- (BOOL) lacksSharedFile { return NO; }
 - (BOOL) isOriginDefined { return originX != 0 || originY != 0 || originZ != 0; }
 - (void) setThickSlabController:(ThickSlabController*) ts { RecordLine([NSString stringWithFormat:@"pix %@ setThickSlabController %@", self.name, ts ? @"set" : @"nil"]); }
 - (void) setFusion:(short) m :(short) s :(short) d { RecordLine([NSString stringWithFormat:@"pix %@ setFusion %d %d %d", self.name, m, s, d]); }
 - (void) setSubtractedfImage:(float*)mask :(NSPoint)smm
-{ RecordLine([NSString stringWithFormat:@"pix %@ setSubtractedfImage %@ %@ %@", self.name, DescribePointer(mask), BitsD(smm.x), BitsD(smm.y)]); }
+{
+    // Compare changes to the mask and its range, ignoring a redundant clear
+    // of an already unmasked image with the same range.
+    if (!mask && !self.subtractedfImage && NSEqualPoints(smm, self.horos_subMinMax)) return;
+    self.subtractedfImage = mask;
+    self.horos_subMinMax = smm;
+    RecordLine([NSString stringWithFormat:@"pix %@ setSubtractedfImage %@ %@ %@", self.name, DescribePointer(mask), BitsD(smm.x), BitsD(smm.y)]);
+}
 - (NSPoint) subMinMax:(float*)input :(float*)sub
 {
     float lo = INFINITY, hi = -INFINITY;
@@ -739,7 +966,7 @@ CALIBRATION
 - (void) maskTime:(float)t { maskTimeValue = t; RecordLine([NSString stringWithFormat:@"pix %@ maskTime %@", self.name, BitsF(t)]); }
 - (float) maskTime { return maskTimeValue; }
 - (void) setSubPixOffset:(NSPoint)o { subPixOffset = o; RecordLine([NSString stringWithFormat:@"pix %@ setSubPixOffset %@ %@", self.name, BitsD(o.x), BitsD(o.y)]); }
-- (void) setSubSlidersPercent: (float) p { RecordLine([NSString stringWithFormat:@"pix %@ setSubSlidersPercent %@", self.name, BitsF(p)]); }
+- (void) setSubSlidersPercent: (float) p { self.horos_subtractedfPercent = p; RecordLine([NSString stringWithFormat:@"pix %@ setSubSlidersPercent %@", self.name, BitsF(p)]); }
 - (void) ConvertToBW:(long) mode { isRGB = NO; RecordLine([NSString stringWithFormat:@"pix %@ ConvertToBW %ld", self.name, mode]); }
 - (void) ConvertToRGB:(long) mode :(long) cwl :(long) cww { isRGB = YES; RecordLine([NSString stringWithFormat:@"pix %@ ConvertToRGB %ld %ld %ld", self.name, mode, cwl, cww]); }
 - (NSObject *) transferTable { return _transferFunction; }
@@ -749,6 +976,8 @@ CALIBRATION
   RecordLine([NSString stringWithFormat:@"pix %@ setTransferFunction %@", self.name, HashBytes(tf.bytes, tf.length)]); }
 - (void) setSliceInterval:(double)v { sliceInterval = v; RecordLine([NSString stringWithFormat:@"pix %@ setSliceInterval %@", self.name, BitsD(v)]); }
 - (void) setfImage:(float *)p { fImage = p; RecordLine([NSString stringWithFormat:@"pix %@ setfImage %@", self.name, DescribePointer(p)]); }
+- (void) relocatePixelsTo:(float*)address { self.fImage = address; }
+- (void) takeAnnotationsFrom:(DCMPix*)source placed:(BOOL)placed {}
 @end
 
 @implementation DCMView
@@ -825,6 +1054,13 @@ CALIBRATION
 
 @implementation SeriesView
 - (NSMutableArray*) imageViews { return [[self.subviews mutableCopy] autorelease]; }
+- (void)setPixels:(NSMutableArray*)pixels files:(NSMutableArray*)files rois:(NSMutableArray*)rois firstImage:(NSInteger)firstImage level:(char)level reset:(BOOL)reset {
+    for (DCMView *view in self.subviews) {
+        [view->dcmPixList release];
+        view->dcmPixList = [pixels retain];
+        view.flippedData = NO;
+    }
+}
 - (void) setFlippedData:(BOOL) value { RecordLine([NSString stringWithFormat:@"seriesView setFlippedData %d", value]);
     for (DCMView *v in self.subviews) v.flippedData = value; }
 @end
@@ -838,6 +1074,7 @@ CALIBRATION
 
 @implementation PluginManager
 + (NSMutableDictionary*) plugins { return nil; }
++ (id)filterInBundle:(NSBundle *)bundle title:(NSString *)title { return nil; }
 + (void) startProtectForCrashWithFilter:(id) filter {}
 + (void) endProtectForCrash {}
 @end
@@ -849,7 +1086,7 @@ CALIBRATION
 @implementation HorosWindowLevelText
 + (NSString*) stringForValue:(double) value { return [NSString stringWithFormat:@"%.4f", value]; }
 + (double) valueFromString:(NSString*) text fallback:(double) fallback { return text.length ? text.doubleValue : fallback; }
-+ (double) widthFromString:(NSString*) text fallback:(double) fallback { double v = text.doubleValue; return text.length && v >= 1 ? v : fallback; }
++ (double) widthFromString:(NSString*) text fallback:(double) fallback { double v = text.length ? text.doubleValue : fallback; return v == 0 ? 1 : v; }
 @end
 
 @implementation HorosGantryTiltPolicy
@@ -884,7 +1121,9 @@ CALIBRATION
 @implementation ViewerController
 - (void) checkEverythingLoaded { RecordLine(@"viewer checkEverythingLoaded"); }
 - (BOOL) isEverythingLoaded { return YES; }
-- (void) computeSubCtrlMinMax { RecordLine(@"viewer computeSubCtrlMinMax"); }
+// The default range is covered with production DCMPix in the arithmetic
+// harness. New masks supply their own measured range, checked below.
+- (void) computeSubCtrlMinMax {}
 - (NSString *) subtractionUnavailableReason { return @"Synthetic reason"; }
 - (void)checkView:(NSView *)aView :(BOOL) on { RecordLine([NSString stringWithFormat:@"viewer checkView %d", on]); }
 - (void) setWindowTitle:(id) sender { RecordLine(@"viewer setWindowTitle"); }
@@ -956,6 +1195,11 @@ class HorosCellSlider: NSSlider {
     var isTrackingMouse: Bool { false }
 }
 
+/// The viewer has no bone removal tool cell, so the toolbar update returns immediately.
+@MainActor enum ViewerBoneRemoval {
+    static func updateButton(in viewer: ViewerController) {}
+}
+
 @objc(OpacityTransferView)
 public final class OpacityTransferView: NSView {
     let points = NSMutableArray()
@@ -976,6 +1220,11 @@ extension DCMView {
     @objc(cleanedOutDcmPixArray:)
     public class func cleanedOutDcmPixArray(_ input: NSArray!) -> NSArray! { return input }
 }
+
+extension DCMPix {
+    /// The menu gives the window with its fraction; the record keeps the whole numbers of the selector.
+    func convertToRGB(mode: Int, level: Float, window: Float) { convert(toRGB: mode, Int(level), Int(window)) }
+}
 '''
 
 PIPELINE_H = r'''
@@ -994,6 +1243,7 @@ PIPELINE_H = r'''
 - (IBAction) setAxialOrientation:(id) sender;
 - (IBAction) subCtrlOnOff:(id) sender;
 - (IBAction) subCtrlNewMask:(id) sender;
+- (void) setMovieIndex:(short) index;
 - (IBAction) subCtrlOffset:(id) sender;
 - (IBAction) subCtrlSliders:(id) sender;
 - (int) threeTestsFivePosibilities: (int) f;
@@ -1231,26 +1481,89 @@ static NSMatrix *Cells(int count)
 }
 static NSButton *Sender(NSInteger tag) { NSButton *b = [[[NSButton alloc] init] autorelease]; b.tag = tag; return b; }
 
-static void ThicknessSheet(void)
+static void ThicknessSheet(int movies, BOOL oblique, double interval)
 {
-    R(@"== thickness sheet");
-    ViewerController *v = Viewer(@[Stack(@"sheet", 4, 3, 2, AXIAL, 1, 0, NO, NULL), Stack(@"sheet4D", 4, 3, 2, AXIAL, 1, 0, NO, NULL)], nil);
-    v->customInterval = Field(@"2.75"); v->customXSpacing = Field(@"0.6"); v->customYSpacing = Field(@"0.8");
+    NSMutableArray *stacks = [NSMutableArray array];
+    float *buffers[2], original[2][24];
+    for (int m = 0; m < movies; m++) {
+        [stacks addObject:Stack([NSString stringWithFormat:@"sheet%d", m], 4, 3, 2, AXIAL, 1, 0, NO, &buffers[m])];
+        for (int i = 0; i < 24; i++) buffers[m][i] += 100 * m;
+        memcpy(original[m], buffers[m], sizeof original[m]);
+    }
+    ViewerController *v = Viewer(stacks, nil);
+    NSArray *pix[2], *files[2];
+    for (int m = 0; m < movies; m++) {
+        pix[m] = [v->pixList[m] copy];
+        files[m] = [v->fileList[m] copy];
+    }
+    v->customInterval = Field(@(interval).stringValue); v->customXSpacing = Field(@"0.6"); v->customYSpacing = Field(@"0.8");
     v->customVectors = Cells(9); v->customOrigin = Cells(3);
-    const char *vectors[9] = {"0.8", "0.6", "0", "-0.36", "0.48", "0.8", "0", "0", "0"};
-    for (int i = 0; i < 9; i++) [[v->customVectors cellWithTag:i] setStringValue:@(vectors[i])];
-    const char *origin[3] = {"-12.5", "4.25", "100.125"};
-    for (int i = 0; i < 3; i++) [[v->customOrigin cellWithTag:i] setStringValue:@(origin[i])];
+    const float tilted[9] = {0.8, 0.6, 0, -0.36, 0.48, 0.8, 0.48, -0.64, 0.6};
+    const float *axes = oblique ? tilted : AXIAL;
+    for (int i = 0; i < 6; i++) [[v->customVectors cellWithTag:i] setFloatValue:axes[i]];
+    const double origin[3] = {-12.5, 4.25, 100.125};
+    for (int i = 0; i < 3; i++) [[v->customOrigin cellWithTag:i] setDoubleValue:origin[i]];
     [v updateZVector:nil];
-    R(@"normal %@ %@ %@", BitsF([[v->customVectors cellWithTag:6] floatValue]), BitsF([[v->customVectors cellWithTag:7] floatValue]), BitsF([[v->customVectors cellWithTag:8] floatValue]));
-    [v endThicknessInterval:Sender(1)];
-    State(v, @"thickness");
-    v->customXSpacing = Field(@"-1");
-    [v endThicknessInterval:Sender(1)];
+    for (int i = 6; i < 9; i++)
+        NSCAssert(fabs([[v->customVectors cellWithTag:i] doubleValue] - axes[i]) < 1e-6, @"wrong normal");
+    // The two invalid submissions must leave the first result untouched.
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (attempt == 1) {
+            [[v->customOrigin cellWithTag:0] setDoubleValue:80];
+            v->customXSpacing = Field(@"-1");
+        }
+        if (attempt == 2) {
+            v->customXSpacing = Field(@"1");
+            for (int i = 3; i < 6; i++) [[v->customVectors cellWithTag:i] setFloatValue:axes[i - 3]];
+        }
+        [v endThicknessInterval:Sender(1)];
+        for (int m = 0; m < movies; m++) {
+            NSCAssert(v->pixList[m].count == 4 && v->fileList[m].count == 4, @"frame changed");
+            NSCAssert(memcmp(original[m], buffers[m], sizeof original[m]) == 0, @"pixel values changed");
+            for (int j = 0; j < 4; j++) {
+                DCMPix *p = v->pixList[m][j];
+                NSCAssert(p == pix[m][j] && p.fImage == buffers[m] + j * 6 && v->fileList[m][j] == files[m][j], @"slice order changed");
+                NSCAssert(p.sliceInterval == interval && fabs(p.pixelSpacingX - 0.6) < 1e-6 &&
+                          fabs(p.pixelSpacingY - 0.8) < 1e-6 && fabs(p.pixelRatio - 4.0 / 3.0) < 1e-6, @"wrong spacing");
+                const double point[] = {p.originX, p.originY, p.originZ};
+                for (int i = 0; i < 3; i++)
+                    NSCAssert(fabs(point[i] - origin[i] - j * interval * axes[6 + i]) < 1e-5, @"wrong origin");
+                for (int i = 0; i < 9; i++)
+                    NSCAssert(fabs(p->orientationValues[i] - axes[i]) < 1e-6, @"wrong orientation");
+            }
+        }
+    }
     [v setAxialOrientation:nil];
-    NSMutableString *s = [NSMutableString string];
-    for (int i = 0; i < 9; i++) [s appendFormat:@" %@", [[v->customVectors cellWithTag:i] stringValue]];
-    R(@"axial%@", s);
+    for (int i = 0; i < 9; i++) NSCAssert([[v->customVectors cellWithTag:i] floatValue] == AXIAL[i], @"wrong axial reset");
+    R(@"sheet passed %d %d %g", movies, oblique, interval);
+}
+
+// A ROI shown on every image knows by its position the one it was drawn on: it
+// follows that image when a descending stack is reversed, or one out of order sorted.
+static void Aliases(int movies, BOOL interleaved)
+{
+    NSMutableArray *stacks = [NSMutableArray array];
+    for (int m = 0; m < movies; m++) {
+        [stacks addObject:Stack([NSString stringWithFormat:@"alias%d.", m], 6, 3, 2, AXIAL, -2, 0, NO, NULL)];
+        const double positions[] = {0, 3, 1, 4, 2, 5};
+        if (interleaved) for (int i = 0; i < 6; i++) ((DCMPix *)stacks[m][i])->originZ = 2 * positions[i];
+    }
+    ViewerController *v = Viewer(stacks, nil);
+    ROI *aliases[2];
+    DCMPix *homes[2];
+    for (int m = 0; m < movies; m++) {
+        aliases[m] = [ROI new];
+        aliases[m].isAliased = YES;
+        aliases[m].originalIndexForAlias = 1 + m;
+        homes[m] = v->pixList[m][1 + m];
+        for (NSMutableArray *slice in v->roiList[m]) [slice addObject:aliases[m]];
+    }
+    [v computeIntervalFlipNow:@YES];
+    for (int m = 0; m < movies; m++) {
+        NSCAssert([v->pixList[m] indexOfObjectIdenticalTo:homes[m]] != 1 + m, @"the stack was not reordered");
+        NSCAssert(v->pixList[m][aliases[m].originalIndexForAlias] == homes[m], @"the ROI belongs to another image");
+    }
+    R(@"alias passed %d %d", movies, interleaved);
 }
 
 static void Subtraction(void)
@@ -1292,15 +1605,91 @@ static void Subtraction(void)
     states(@"menu off");
     [v subCtrlOnOff:Sender(0)];
     states(@"menu on");
-    v->imageView.flippedData = YES;
-    v->imageView->curImage = 0;
-    [v subCtrlNewMask:nil];
-    states(@"flipped mask");
+    // Reversed playback and movie changes have independent checks below.
     for (int f = -4; f <= 4; f++) R(@"index %d %d", f, [v threeTestsFivePosibilities:f]);
     for (int code = -1; code <= 26; code++) { [v offsetMatrixSetting:code]; states([NSString stringWithFormat:@"code %d", code]); }
     v->enableSubtraction = NO;
     [v subCtrlOnOff:Sender(15)];
     states(@"disabled");
+}
+
+// The displayed frame identifies the physical source even in reversed order.
+// Distinct slopes, times and dimensions make a stale phase observable.
+static void SubtractionMasks(void)
+{
+    ViewerController *v = Viewer(@[Stack(@"phaseA", 4, 64, 64, AXIAL, 1, 0, NO, NULL),
+                                   Stack(@"phaseB", 4, 64, 64, AXIAL, 1, 0, NO, NULL),
+                                   Stack(@"short", 2, 32, 24, AXIAL, 1, 0, NO, NULL)], nil);
+    for (int t = 0; t < 3; t++) {
+        long i = 0;
+        for (DCMPix *p in v->pixList[t]) {
+            [p fImageTime:100 * t + i];
+            for (long j = 0; j < p.pwidth * p.pheight; j++) p.fImage[j] = 64 * t + 10 * (t + 1) * i + j % 53;
+            i++;
+        }
+    }
+    DCMView *view = v->imageView;
+    v->enableSubtraction = YES;
+    v->subCtrlOnOff = Sender(15);
+    [v->subCtrlOnOff setButtonType:NSButtonTypePushOnPushOff];
+    v->subCtrlMaskText = Field(@"");
+    v->subCtrlSum = [NSSlider new];
+    v->subCtrlSum.floatValue = 1;
+    v->subCtrlPercent = [NSSlider new];
+    v->subCtrlPercent.floatValue = 1;
+    void (^check)(int, long, NSPoint) = ^(int t, long index, NSPoint shift) {
+        NSArray *phase = v->pixList[t];
+        DCMPix *source = phase[index];
+        NSPoint range = NSMakePoint(-10 * (t + 1) * index, 10 * (t + 1) * ((long)phase.count - 1 - index));
+        NSCAssert(v->curMovieIndex == t && view.dcmPixList == phase && v->subCtrlOnOff.state == NSControlStateValueOn, @"phase or button");
+        NSCAssert(v->subCtrlMaskID == index && v->subCtrlMaskText.integerValue == index + 1, @"mask selection");
+        NSCAssert(NSEqualPoints(v->subCtrlMinMax, range), @"phase range");
+        for (DCMPix *p in phase) {
+            NSCAssert(p.subtractedfImage == source.fImage && p.maskID == index && p.maskTime == 100 * t + index, @"foreign mask");
+            NSCAssert(NSEqualPoints(p.horos_subMinMax, range) && NSEqualPoints(p.subPixOffset, shift), @"range or shift");
+        }
+        for (long j = 0; j < source.pwidth * source.pheight; j++) {
+            NSCAssert(source.fImage[j] == 64 * t + 10 * (t + 1) * index + j % 53, @"source changed");
+            NSCAssert(source.fImage[j] - source.subtractedfImage[j] == 0, @"nonzero residual");
+        }
+        R(@"mask passed %d %ld", t, index);
+    };
+    void (^off)(void) = ^{
+        NSCAssert(v->subCtrlOnOff.state == NSControlStateValueOff, @"subtraction still on");
+        for (int t = 0; t < 3; t++) for (DCMPix *p in v->pixList[t]) NSCAssert(!p.subtractedfImage, @"stale mask");
+        R(@"clear passed");
+    };
+    for (int pass = 0; pass < 3; pass++) {
+        view.flippedData = pass == 1;
+        for (int i = 0; i < 4; i++) {
+            [view setIndex:i];
+            [view harnessShow:view.dcmPixList[i]];
+            [v subCtrlNewMask:nil];
+            NSCAssert(view.curImage == i && view.curDCM == v->pixList[0][i], @"moved away from the selected frame");
+            check(0, i, NSZeroPoint);
+        }
+        [v subCtrlOffset:Sender(6)]; check(0, 3, NSMakePoint(1, 0));
+        [v subCtrlOffset:Sender(5)]; check(0, 3, NSZeroPoint);
+        [v subCtrlOnOff:Sender(0)]; off();
+    }
+    [view setIndex:1];
+    [v subCtrlNewMask:nil]; check(0, 1, NSZeroPoint);
+    [v subCtrlOffset:Sender(6)];
+    [v setMovieIndex:1]; check(1, 1, NSMakePoint(1, 0));
+    [v subCtrlOffset:Sender(5)];
+    [v setMovieIndex:2]; check(2, 1, NSZeroPoint);
+    [v setMovieIndex:0]; check(0, 1, NSZeroPoint);
+    [v setMovieIndex:1]; check(1, 1, NSZeroPoint);
+    [v subCtrlOnOff:Sender(0)]; off();
+    [v setMovieIndex:0]; off();
+    [v setMovieIndex:1];
+    [view setIndex:3];
+    [v subCtrlNewMask:nil]; check(1, 3, NSZeroPoint);
+    [v setMovieIndex:0]; check(0, 3, NSZeroPoint);
+    [view setIndex:0];
+    [v setMovieIndex:2]; off();
+    NSCAssert(v->subCtrlMaskID == 1 && v->subCtrlMaskText.integerValue == 2, @"no valid default after short phase");
+    [v setMovieIndex:1]; off();
 }
 
 static void WindowLevel(void)
@@ -1459,8 +1848,19 @@ int main(int argc, char **argv) { @autoreleasepool {
         Resample(@"oblique", 7, 12, 9, OBLIQUE, 1.3, NO, 1.3, 1.5f, 1.25f, 0.75f);
         Resample(@"sagittal", 5, 6, 8, SAGITTAL, -2.2, NO, 2.2, 0.75f, 2, 1.5f);
     }
-    if (argc < 2 || !strcmp(argv[1], "interval")) { Intervals(); ThicknessSheet(); }
+    if (argc >= 2 && !strcmp(argv[1], "ultrasound")) [NSClassFromString(@"HarnessUltrasound") performSelector:@selector(check)];
+    if (argc < 2 || !strcmp(argv[1], "interval")) Intervals();
+    if (argc >= 2 && !strcmp(argv[1], "sheet")) {
+        for (int m = 1; m <= 2; m++) for (int oblique = 0; oblique <= 1; oblique++) {
+            ThicknessSheet(m, oblique, 2.75);
+            ThicknessSheet(m, oblique, -2.75);
+        }
+    }
+    if (argc >= 2 && !strcmp(argv[1], "aliases")) {
+        for (int m = 1; m <= 2; m++) for (int interleaved = 0; interleaved <= 1; interleaved++) Aliases(m, interleaved);
+    }
     if (argc < 2 || !strcmp(argv[1], "subtraction")) Subtraction();
+    if (argc >= 2 && !strcmp(argv[1], "masks")) SubtractionMasks();
     if (argc < 2 || !strcmp(argv[1], "window")) WindowLevel();
     if (argc < 2 || !strcmp(argv[1], "color")) ColorTables();
     if (argc < 2 || !strcmp(argv[1], "slab")) ThickSlab();
@@ -1475,7 +1875,6 @@ static float deg2rad = M_PI/180.0;
 @implementation ViewerController (Pipeline)
 '''
 
-SCENARIOS = ('resample', 'interval', 'subtraction', 'window', 'color', 'slab')
 COMMON_FLAGS = ['-fno-objc-arc', '-fobjc-exceptions', '-w', '-I', '.', '-iquote', '.']
 
 
@@ -1483,6 +1882,59 @@ def run(command, cwd):
     built = subprocess.run(command, cwd=cwd, capture_output=True, text=True)
     if built.returncode:
         sys.exit('FAIL: %s\n%s' % (' '.join(map(str, command[:3])), (built.stdout + built.stderr)[-6000:]))
+
+
+def checked_origins(lines, check):
+    """Compare the origins of the stacks resampled along Z against their physical grid.
+
+    The Objective-C took the thickness for the depth of a voxel, and the factor
+    for the step of a count that is rounded. The scaling fits all the source
+    slices in the new ones: new slice k is around source slice
+    (k + 1/2) * source / new - 1/2, and half a pixel further along each row and
+    column when these double. Keep every other field in the byte comparison,
+    including the volume hashes. Both the setter and the final slice must report
+    the expected position.
+    """
+    c, s = math.cos(0.35), math.sin(0.35)
+    axial = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    # The directions of rows, columns and slices, the step, the source and new counts, and the factors along the rows and columns.
+    stacks = {'xyz': (axial, 1.5, 9, 5, 2, 2), 'z': (axial, 2, 6, 12, 1, 1), 'rgb': (axial, 1, 4, 2, 2, 2),
+              'oblique': (((1, 0, 0), (0, c, s), (0, -s, c)), 1.3, 7, 9, 1.5, 1.25),
+              'sagittal': (((0, 1, 0), (0, 0, -1), (1, 0, 0)), -2.2, 5, 3, 0.75, 2)}
+
+    def grid(directions, step, source, new, x_factor, y_factor):
+        def at(k):
+            moved = (0.7 * (x_factor - 1) / 2, 0.9 * (y_factor - 1) / 2, step * ((k + 0.5) * source / new - 0.5))
+            return tuple(start + sum(along * direction[i] for along, direction in zip(moved, directions))
+                         for i, start in enumerate((-50, 20.5, 7.25)))
+        return at
+
+    grids = {name: (grid(*stack), stack[3]) for name, stack in stacks.items()}
+    counts = {name: {'setOrigin': 0, 'origin': 0} for name in grids}
+    compared = []
+    name = None
+    for line in lines:
+        if line.startswith('== resample '):
+            name = line.split()[-1]
+        if name in grids:
+            for label in counts[name]:
+                before, sep, after = line.partition(' ' + label + ' ')
+                if not sep:
+                    continue
+                fields = after.split()
+                k = counts[name][label]
+                counts[name][label] += 1
+                if check:
+                    expected = grids[name][0](k)
+                    actual = tuple(map(float.fromhex, fields[:3]))
+                    if not math.dist(actual, expected) < 0.00003:
+                        failures.append(f'{name} {label} {k}: {actual} instead of {expected}')
+                line = before + sep + ' '.join(['<patient coordinates>', *fields[3:]])
+        compared.append(line)
+    for name, (_, size) in grids.items():
+        if counts[name] != {'setOrigin': size, 'origin': size}:
+            failures.append(f'Incomplete resampled geometry for {name}: {counts[name]}')
+    return compared
 
 
 def build(folder, name, objc_region, swift_sources, module):
@@ -1565,7 +2017,31 @@ with tempfile.TemporaryDirectory(prefix='horos-pipeline-equivalence-') as work:
         sources.update(session_sources(args.current))
         current_program = build(work, 'pipeline-current', None, sources, module_sources(args.current))
         kind = 'Swift'
-    for scenario in SCENARIOS:
+    selected = (args.scenario,) if args.scenario else SCENARIOS
+    if 'resample' in selected and not current_is_objc:
+        ultrasound = subprocess.run([str(current_program), 'ultrasound'], capture_output=True, text=True, timeout=300)
+        if ultrasound.returncode or ultrasound.stdout.count('ultrasound passed ') != 4:
+            failures.append('ultrasound regions: exit %d\n%s' % (ultrasound.returncode, (ultrasound.stdout + ultrasound.stderr)[-3000:]))
+        else:
+            print('ultrasound: lines on the tissue and on the strip measure the same, halved, doubled and by another factor along each axis')
+    if 'subtraction' in selected and not current_is_objc:
+        masks = subprocess.run([str(current_program), 'masks'], capture_output=True, text=True, timeout=300)
+        if masks.returncode or masks.stdout.count('mask passed ') != 25 or masks.stdout.count('clear passed') != 7:
+            failures.append('XA masks: exit %d\n%s' % (masks.returncode, (masks.stdout + masks.stderr)[-3000:]))
+        else:
+            print('XA masks: 25 selections and shifts, 7 clears, both orders and three phases including a shorter phase')
+    if 'interval' in selected and not current_is_objc:
+        sheet = subprocess.run([str(current_program), 'sheet'], capture_output=True, text=True, timeout=300)
+        if sheet.returncode or sheet.stdout.count('sheet passed ') != 8 or sheet.stdout.count('alert critical') != 16:
+            failures.append('manual slice geometry: exit %d\n%s' % (sheet.returncode, (sheet.stdout + sheet.stderr)[-3000:]))
+        else:
+            print('sheet: 8 axial and oblique stacks, both directions, one and two time points, 16 rejected edits')
+        aliases = subprocess.run([str(current_program), 'aliases'], capture_output=True, text=True, timeout=300)
+        if aliases.returncode or aliases.stdout.count('alias passed ') != 4:
+            failures.append('ROIs shown on every image: exit %d\n%s' % (aliases.returncode, (aliases.stdout + aliases.stderr)[-3000:]))
+        else:
+            print('aliases: a ROI shown on every image keeps its image, stacks reversed and sorted, one and two time points')
+    for scenario in selected:
         outputs = []
         for program in (reference_program, current_program):
             ran = subprocess.run([str(program), scenario], capture_output=True, text=True, timeout=300)
@@ -1581,6 +2057,9 @@ with tempfile.TemporaryDirectory(prefix='horos-pipeline-equivalence-') as work:
             failures.append('%s: the reference did not finish' % scenario)
         if any(failure.startswith(tuple('%s %s:' % (p.name, scenario) for p in (reference_program, current_program))) for failure in failures):
             continue
+        if scenario == 'resample' and not current_is_objc:
+            reference_lines = checked_origins(reference_lines, check=False)
+            current_lines = checked_origins(current_lines, check=True)
         if reference_lines != current_lines:
             diff = list(difflib.unified_diff(reference_lines, current_lines, 'Objective-C (%s)' % reference, kind, lineterm='', n=2))
             failures.append('%s: the %s differs from the Objective-C:\n%s' % (scenario, kind, '\n'.join(diff[:60])))
@@ -1595,4 +2074,4 @@ with tempfile.TemporaryDirectory(prefix='horos-pipeline-equivalence-') as work:
 if failures:
     print('FAIL:\n' + '\n\n'.join(failures))
     sys.exit(1)
-print('PASS: the image pipeline is identical to the Objective-C in every scenario')
+print('PASS: the selected image pipeline checks passed')

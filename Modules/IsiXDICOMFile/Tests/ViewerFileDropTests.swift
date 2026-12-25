@@ -20,7 +20,7 @@ import Testing
     @Test func picturesBecomeASeriesInEveryWindow() {
         for window in windows {
             #expect(Drop.decision(for: ["/a/photo.jpg"], optionPressed: false, in: window) == .newSeries)
-            #expect(Drop.decision(for: ["/a/photo.jpg", "/a/shot.PNG", "/a/scan.tiff"], optionPressed: false, in: window) == .newSeries)
+            #expect(Drop.decision(for: ["/a/photo.jpg", "/a/shot.PNG", "/a/scan.tiff", "/a/IMG_0001.HEIC"], optionPressed: false, in: window) == .newSeries)
         }
     }
 
@@ -33,6 +33,7 @@ import Testing
 
     @Test func optionKeepsTheLayerROIOfThe2DViewerOnly() {
         #expect(Drop.decision(for: ["/a/photo.jpg", "/a/shot.png"], optionPressed: true, in: .viewer2D) == .layerROI)
+        #expect(Drop.decision(for: ["/a/IMG_0001.HEIC"], optionPressed: true, in: .viewer2D) == .layerROI)
         #expect(Drop.decision(for: ["/a/letter.pdf"], optionPressed: true, in: .viewer2D) == .layerROI)
         // No other window lays a picture on its image.
         #expect(Drop.decision(for: ["/a/photo.jpg"], optionPressed: true, in: .reconstruction) == .newSeries)

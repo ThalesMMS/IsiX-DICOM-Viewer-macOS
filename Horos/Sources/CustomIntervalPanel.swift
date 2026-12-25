@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
+import IsiXDatabase
 import IsiXPreferences
 
 /// The panel of the browser's custom date interval (timeIntervalType 100).
@@ -195,10 +196,7 @@ public final class CustomIntervalPanel: NSWindowController, NSWindowDelegate {
             if processGraph.preferences[NetworkPreferences.customIntervalWithHoursAndMinutes] && processGraph.preferences[NetworkPreferences.betweenDatesMode] {
                 fromDateValue = date
             } else {
-                fromDateValue = date.flatMap { date -> Date? in
-                    let components = Calendar.current.dateComponents([.year, .month, .day], from: date)
-                    return Calendar.current.date(from: components)
-                }
+                fromDateValue = date.map { StudyDateInterval.startOfDay(of: $0, calendar: .current) }
 
                 if !processGraph.preferences[NetworkPreferences.betweenDatesMode] {
                     self.toDate = date
@@ -220,15 +218,7 @@ public final class CustomIntervalPanel: NSWindowController, NSWindowDelegate {
             if processGraph.preferences[NetworkPreferences.customIntervalWithHoursAndMinutes] && processGraph.preferences[NetworkPreferences.betweenDatesMode] {
                 toDateValue = date
             } else {
-                toDateValue = date.flatMap { date -> Date? in
-                    var components = Calendar.current.dateComponents([.year, .month, .day], from: date)
-
-                    components.hour = 23
-                    components.minute = 59
-                    components.second = 59
-
-                    return Calendar.current.date(from: components)
-                }
+                toDateValue = date.map { StudyDateInterval.endOfDay(of: $0, calendar: .current) }
             }
 
             if window?.isVisible == true {

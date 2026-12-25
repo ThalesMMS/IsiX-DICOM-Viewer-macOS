@@ -180,15 +180,8 @@ extension VRView: NSPasteboardItemDataProvider {
 
         guard let pasteLocation = urlRef else { return }
         let firstObject = horos_firstObject
-        let series = firstObject?.imageObj()?.series
-        var description = series?.name
-        if (description as NSString?)?.length ?? 0 == 0 {
-            description = series?.seriesDescription
-        }
-
-        // Study and series descriptions are free text from the DICOM data,
-        // so they cannot become a path component unexamined.
-        let name = DraggedImageFile.name(study: series?.study?.name, series: description)
+        let parts = DraggedImageFile.parts(of: firstObject?.imageObj()?.series)
+        let name = DraggedImageFile.name(study: parts.study, series: parts.series)
         let url = DraggedImageFile.url(in: pasteLocation as URL, name: name, pathExtension: "jpg")
 
         var mf: UInt = 0

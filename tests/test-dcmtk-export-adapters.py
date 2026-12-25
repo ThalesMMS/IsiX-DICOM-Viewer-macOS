@@ -9,7 +9,9 @@ headers carry no C++ type:
   facts of a selected tag, a replacement encoded in its character set, the
   replacement itself and the verified copy written beside it;
 - IsiXDCMTKDicomDir: the files of an export folder and the DICOMDIR written
-  for them, with the series icons;
+  for them, with the series icons: classes withdrawn from the standard are in
+  it, and a private class or a file that is not DICOM is left out and answered,
+  unless nothing remains;
 - IsiXDCMTKStructuredReport: a report read, assembled and written, through
   HorosStructuredReportBridge;
 - IsiXDCMTKFile and IsiXDCMTKItem: what the export does to a dataset (empty
@@ -24,6 +26,7 @@ exception (operator new throws std::bad_alloc inside DCMTK), and checks that
 each one is an NSError or a refusal and not a terminated process, and that the
 next call works.
 """
+import re
 import subprocess
 import sys
 import tempfile
@@ -85,11 +88,11 @@ static bool refusedByDCMTK(NSError *error)
     return [error.domain isEqualToString:IsiXDCMTKErrorDomain] && error.code != IsiXDCMTKErrorCodeException;
 }
 
-static void writeImage(NSString *path, const char *instance, const char *series)
+static void writeImage(NSString *path, const char *instance, const char *series, const char *sopClass = UID_CTImageStorage)
 {
     DcmFileFormat file;
     DcmDataset *d = file.getDataset();
-    d->putAndInsertString(DCM_SOPClassUID, UID_CTImageStorage);
+    d->putAndInsertString(DCM_SOPClassUID, sopClass);
     d->putAndInsertString(DCM_SOPInstanceUID, instance);
     d->putAndInsertString(DCM_StudyInstanceUID, "1.2.826.0.1.3680043.10.543.1488.1");
     d->putAndInsertString(DCM_SeriesInstanceUID, series);
@@ -126,6 +129,31 @@ static OFString valueOf(NSString *path, const DcmTagKey &key)
     OFString value;
     if (file.loadFile(path.fileSystemRepresentation).good()) file.getDataset()->findAndGetOFStringArray(key, value);
     return value;
+}
+
+// A report with a text item for each code, its root and items as an SR has them.
+static void writeReport(NSString *path, const char *description, const char *codes[][3], int count)
+{
+    DcmFileFormat file;
+    DcmDataset *d = file.getDataset();
+    d->putAndInsertString(DCM_SOPClassUID, UID_BasicTextSRStorage);
+    d->putAndInsertString(DCM_SOPInstanceUID, "1.2.826.0.1.3680043.10.543.1488.20");
+    d->putAndInsertString(DCM_StudyInstanceUID, "1.2.826.0.1.3680043.10.543.1488.21");
+    d->putAndInsertString(DCM_SeriesInstanceUID, "1.2.826.0.1.3680043.10.543.1488.22");
+    d->putAndInsertString(DCM_SpecificCharacterSet, "ISO_IR 192");
+    d->putAndInsertString(DCM_Modality, "SR");
+    d->putAndInsertString(DCM_SeriesDescription, description);
+    d->putAndInsertString(DCM_PatientName, "DOE^JANE");
+    for (int i = 0; i < count; i++) {
+        DcmItem *item = NULL, *name = NULL;
+        d->findOrCreateSequenceItem(DCM_ContentSequence, item, -2);
+        item->putAndInsertString(DCM_ValueType, "TEXT");
+        item->findOrCreateSequenceItem(DCM_ConceptNameCodeSequence, name, -2);
+        name->putAndInsertString(DCM_CodeValue, codes[i][0]);
+        name->putAndInsertString(DCM_CodingSchemeDesignator, codes[i][1]);
+        item->putAndInsertString(DCM_TextValue, codes[i][2]);
+    }
+    file.saveFile(path.fileSystemRepresentation, EXS_LittleEndianExplicit);
 }
 
 static NSData *utf8(NSString *text) { return [text dataUsingEncoding:NSUTF8StringEncoding]; }
@@ -204,6 +232,32 @@ int main(int argc, char **argv)
         check([[IsiXDCMTKAnonymizationFile stagedFileAtPath:at(@"anon/IM1")] recordShape],
               "anonymization: the next file reads");
 
+        // The record in a surgical report leaves it; the rest of its text, and
+        // an item of another scheme under the same code, stay.
+        const char *codes[][3] = {{"OPERATION", "99HOROS", "Nephrectomy"},
+                                  {"RECORDJSON", "99HOROS", "{\"eventID\":\"1\",\"matchedBirthDate\":7,\"sourcePatientName\":\"DOE^JANE\",\"sourcePatientID\":\"ID-4242\",\"sourceFile\":\"/Users/dr/log.csv\"}"},
+                                  {"RECORDJSON", "99OTHER", "Third party"}};
+        writeReport(at(@"anon/SR1"), "Horos Surgical Procedure SR", codes, 3);
+        IsiXDCMTKAnonymizationFile *surgical = [IsiXDCMTKAnonymizationFile stagedFileAtPath:at(@"anon/SR1")];
+        check([surgical recordShape] && [surgical removeContentItemsWithCode:@"RECORDJSON" scheme:@"99HOROS"] &&
+              [surgical applyReplacement:IsiXDCMTKSelectedReplacementPutIntoExisting toTag:0x00100010 value:utf8(@"ANON")] &&
+              [surgical recordShape] &&
+              [surgical writeVerifiedCopyToPath:at(@"anon/anon_SR1") temporaryTemplate:@".horos-anonymized-XXXXXX"
+                                   storageClass:@UID_BasicTextSRStorage instance:@"1.2.826.0.1.3680043.10.543.1488.20"],
+              "anonymization: a surgical report is written without its record");
+        NSData *before = [NSData dataWithContentsOfFile:at(@"anon/SR1")], *after = [NSData dataWithContentsOfFile:at(@"anon/anon_SR1")];
+        bool gone = after != nil, there = true;
+        for (NSString *text in @[@"DOE^JANE", @"ID-4242", @"matchedBirthDate", @"/Users/dr/log.csv"]) {
+            there = there && [before rangeOfData:utf8(text) options:0 range:NSMakeRange(0, before.length)].location != NSNotFound;
+            gone = gone && [after rangeOfData:utf8(text) options:0 range:NSMakeRange(0, after.length)].location == NSNotFound;
+        }
+        check(there && gone, "anonymization: who the patient was is at no level of the output");
+        bool kept = after != nil;
+        for (NSString *text in @[@"Nephrectomy", @"Third party"])
+            kept = kept && [after rangeOfData:utf8(text) options:0 range:NSMakeRange(0, after.length)].location != NSNotFound;
+        check(kept, "anonymization: the other items of the report stay");
+        check([staged removeContentItemsWithCode:@"RECORDJSON" scheme:@"99HOROS"], "anonymization: a file without content has nothing to remove");
+
         // ---- IsiXDCMTKDicomDir
         [manager createDirectoryAtPath:at(@"burn/IMAGES") withIntermediateDirectories:YES attributes:nil error:NULL];
         writeImage(at(@"burn/IMAGES/IM1"), "1.2.826.0.1.3680043.10.543.1488.11", "1.2.826.0.1.3680043.10.543.1488.3");
@@ -218,16 +272,40 @@ int main(int argc, char **argv)
         check(records.count == 2 && [records[0] icon] != nil && [[records[0] values][@0x00100010] isEqual:[@"ADAPTER^TEST" dataUsingEncoding:NSASCIIStringEncoding]],
               "dicomdir: its two records read back, with the series icon");
         [@"not DICOM" writeToFile:at(@"burn/IMAGES/TEXT") atomically:YES encoding:NSUTF8StringEncoding error:NULL];
-        error = nil;
-        check(![IsiXDCMTKDicomDir writeDicomDirAtPath:at(@"burn/DICOMDIR2") folder:at(@"burn")
-                                        relativePaths:@[@"IMAGES/IM1", @"IMAGES/TEXT"] error:&error] &&
-              refusedByDCMTK(error) && [error.localizedDescription hasPrefix:@"Couldn't add IMAGES/TEXT to DICOMDIR: "],
-              "dicomdir: a file it cannot take is DCMTK's NSError, named as the export logs it");
+        writeImage(at(@"burn/IMAGES/OLDUS"), "1.2.826.0.1.3680043.10.543.1488.13", "1.2.826.0.1.3680043.10.543.1488.5",
+                   "1.2.840.10008.5.1.4.1.1.6");
+        writeImage(at(@"burn/IMAGES/PRIVATE"), "1.2.826.0.1.3680043.10.543.1488.14", "1.2.826.0.1.3680043.10.543.1488.6",
+                   "1.3.12.2.1107.5.9.1");
+        // The files the DICOMDIR of `files` lists, and those answered as left out.
+        NSArray *(^index)(NSArray *, NSArray **) = ^NSArray *(NSArray *files, NSArray **refused) {
+            NSError *failure = nil;
+            NSString *path = at(@"burn/DICOMDIR2");
+            [manager removeItemAtPath:path error:NULL];
+            NSDictionary *left = [IsiXDCMTKDicomDir writeDicomDirAtPath:path folder:at(@"burn") relativePaths:files error:&failure];
+            if (!left) { *refused = nil; return failure ? @[failure] : nil; }
+            for (NSString *name in left) printf("  %s: %s\n", name.UTF8String, [left[name] UTF8String]);
+            *refused = [left.allKeys sortedArrayUsingSelector:@selector(compare:)];
+            NSMutableArray *names = [NSMutableArray array];
+            for (IsiXDCMTKDirectoryRecord *record in [IsiXDCMTKDicomDir fileRecordsOfDicomDirAtPath:path tags:@[@0x00041500] error:NULL])
+                [names addObject:[[NSString alloc] initWithData:record.values[@0x00041500] encoding:NSASCIIStringEncoding]];
+            return [names sortedArrayUsingSelector:@selector(compare:)];
+        };
+        NSArray *refused = nil, *indexed = index(@[@"IMAGES/IM1", @"IMAGES/OLDUS"], &refused);
+        check([indexed isEqual:@[@"IMAGES\\IM1", @"IMAGES\\OLDUS"]] && [refused isEqual:@[]],
+              "dicomdir: an ultrasound of the former class is listed beside a CT");
+        indexed = index(@[@"IMAGES/PRIVATE", @"IMAGES/IM1", @"IMAGES/TEXT"], &refused);
+        check([indexed isEqual:@[@"IMAGES\\IM1"]] && [refused isEqual:@[@"IMAGES/PRIVATE", @"IMAGES/TEXT"]],
+              "dicomdir: a private class and a file that is not DICOM are left out, and answered");
+        indexed = index(@[@"IMAGES/PRIVATE", @"IMAGES/TEXT"], &refused);
+        error = [indexed.firstObject isKindOfClass:NSError.class] ? indexed.firstObject : nil;
+        check(!refused && refusedByDCMTK(error) && [error.localizedDescription hasPrefix:@"Couldn't add IMAGES/TEXT to DICOMDIR: "] &&
+              ![manager fileExistsAtPath:at(@"burn/DICOMDIR2")],
+              "dicomdir: with no file it can take, DCMTK's NSError, named as the export logs it");
         printf("  %s\n", error.localizedDescription.UTF8String);
         error = nil;
         failNew = true;
         BOOL burnt = [IsiXDCMTKDicomDir writeDicomDirAtPath:at(@"burn/DICOMDIR3") folder:at(@"burn")
-                                              relativePaths:@[@"IMAGES/IM1"] error:&error];
+                                              relativePaths:@[@"IMAGES/IM1"] error:&error] != nil;
         failNew = false;
         check(!burnt && thrown(error) && error.userInfo[IsiXDCMTKConditionTextKey] != nil,
               "dicomdir: std::bad_alloc while writing is an NSError with the exception's text");
@@ -271,6 +349,63 @@ int main(int argc, char **argv)
                   isEqualToData:[@"1.2.826.0.1.3680043.10.543.1488.11" dataUsingEncoding:NSASCIIStringEncoding]] &&
               [[IsiXDCMTKStructuredReport archivedDataOfFileAtPath:at(@"report.dcm")] isEqualToData:archive],
               "report: its image reference and archive");
+        // A saved layout writes TEXT first, then IMAGE. Both are children
+        // of the root, including when replacing the tree of an existing SR.
+        NSData *seriesUID = [read valueOfField:IsiXDCMTKReportFieldSeriesInstanceUID];
+        [read clearTree];
+        [read addRootContainerWithCode:@"1" scheme:@"99HUG" meaning:@"Windows State"];
+        [read addTextWithCode:@"CODE_01" scheme:@"99_OFFIS_DCMTK" meaning:@"Description" value:@LAYOUT_DESCRIPTION];
+        [read addTextWithCode:@"CODE_02" scheme:@"99_OFFIS_DCMTK" meaning:@"Optional" value:nil];
+        [read addTextWithCode:@"CODE_03" scheme:@"99_OFFIS_DCMTK" meaning:@"Optional" value:@""];
+        [read addImageReferenceWithCode:@"IHE.10" scheme:@"99HUG" meaning:@"Image Reference"
+                               SOPClass:@UID_CTImageStorage instance:@"1.2.826.0.1.3680043.10.543.1488.12" frames:@"1"];
+        NSData *layout = utf8(@"layout B");
+        NSString *layoutPath = at(@"report.dcm");
+        check([read prepareFileWithEncapsulatedDocument:layout seriesInstanceUID:nil error:&error] &&
+              [read writePreparedFileAtomicallyToPath:layoutPath], "report: a replacement layout is written");
+        IsiXDCMTKStructuredReport *replacement = [IsiXDCMTKStructuredReport new];
+        check([replacement readFileAtPath:layoutPath loaded:NULL encapsulatedDocument:&encapsulated] &&
+              [encapsulated isEqual:layout] && [[replacement valueOfField:IsiXDCMTKReportFieldSeriesInstanceUID] isEqual:seriesUID] &&
+              [[replacement referencedInstanceOfItemWithCode:@"IHE.10" scheme:@"99HUG" meaning:@"Image Reference"]
+               isEqual:utf8(@"1.2.826.0.1.3680043.10.543.1488.12")],
+              "report: DCMTK reads the updated layout with its series, archive and image");
+        DcmFileFormat saved;
+        DcmSequenceOfItems *items = nullptr;
+        OFString text;
+        check(saved.loadFile(layoutPath.fileSystemRepresentation).good() &&
+              saved.getDataset()->findAndGetSequence(DCM_ContentSequence, items).good() && items && items->card() == 2 &&
+              items->getItem(0)->findAndGetOFStringArray(DCM_TextValue, text).good() && text == LAYOUT_DESCRIPTION &&
+              items->getItem(1)->tagExists(DCM_ReferencedSOPSequence),
+              "report: layout TEXT and IMAGE are siblings without empty text items");
+        // The layout was read back and written again: its instance UID and the
+        // creation date of its first version are kept, unless the version says its own.
+        OFString firstDate, firstTime, firstInstance, date, time, offset, instance;
+        saved.getDataset()->findAndGetOFString(DCM_InstanceCreationDate, firstDate);
+        saved.getDataset()->findAndGetOFString(DCM_InstanceCreationTime, firstTime);
+        saved.getDataset()->findAndGetOFString(DCM_SOPInstanceUID, firstInstance);
+        IsiXDCMTKStructuredReport *version = [IsiXDCMTKStructuredReport new];
+        check([version readFileAtPath:layoutPath loaded:NULL encapsulatedDocument:NULL], "report: read to write a version");
+        for (NSString *stated in @[@"20260102", @"20260103"]) {
+            [version setVersionDate:stated time:@"030405.678901" timezoneOffset:@"-0300"];
+            DcmFileFormat written;
+            check([version prepareFileWithEncapsulatedDocument:layout seriesInstanceUID:nil error:&error] &&
+                  [version writePreparedFileAtomicallyToPath:at(@"version.dcm")] &&
+                  written.loadFile(at(@"version.dcm").fileSystemRepresentation).good() &&
+                  written.getDataset()->findAndGetOFString(DCM_InstanceCreationDate, date).good() && date == stated.UTF8String &&
+                  written.getDataset()->findAndGetOFString(DCM_InstanceCreationTime, time).good() && time == "030405.678901" &&
+                  written.getDataset()->findAndGetOFString(DCM_TimezoneOffsetFromUTC, offset).good() && offset == "-0300" &&
+                  written.getDataset()->findAndGetOFString(DCM_SOPInstanceUID, instance).good() && instance == firstInstance &&
+                  !firstInstance.empty(), "report: a version says when it was written and keeps its instance UID");
+        }
+        IsiXDCMTKStructuredReport *unstated = [IsiXDCMTKStructuredReport new];
+        DcmFileFormat again;
+        check([unstated readFileAtPath:layoutPath loaded:NULL encapsulatedDocument:NULL] &&
+              [unstated prepareFileWithEncapsulatedDocument:layout seriesInstanceUID:nil error:&error] &&
+              [unstated writePreparedFileAtomicallyToPath:at(@"version.dcm")] &&
+              again.loadFile(at(@"version.dcm").fileSystemRepresentation).good() &&
+              again.getDataset()->findAndGetOFString(DCM_InstanceCreationDate, date).good() && date == firstDate &&
+              again.getDataset()->findAndGetOFString(DCM_InstanceCreationTime, time).good() && time == firstTime && !firstTime.empty(),
+              "report: without one, the creation date of the first version stays");
         loaded = YES;
         check(![[IsiXDCMTKStructuredReport new] readFileAtPath:at(@"text.dcm") loaded:&loaded encapsulatedDocument:NULL] &&
               !loaded && [IsiXDCMTKStructuredReport archivedDataOfFileAtPath:at(@"text.dcm")] == nil,
@@ -330,7 +465,11 @@ int main(int argc, char **argv)
 
 with tempfile.TemporaryDirectory(prefix='isix-dcmtk-export-adapters-') as directory:
     work = Path(directory)
-    (work / 'driver.mm').write_text(DRIVER)
+    annotation = (ROOT / 'Horos/Sources/SRAnnotation.swift').read_text(encoding='utf-8')
+    layout = annotation.split('init!(windowsState ', 1)[1].split('\n    }', 1)[0]
+    description = re.search(r'addText\(.*?value:\s*("[^"]+")\)', layout, re.S)
+    assert description, 'the layout description has no TextValue'
+    (work / 'driver.mm').write_text(DRIVER.replace('LAYOUT_DESCRIPTION', description[1]))
     (work / 'files').mkdir()
     common = ['xcrun', 'clang++', '-std=gnu++17', '-w', '-mmacosx-version-min=15.0', '-I' + str(work),
               '-I' + str(ADAPTERS), *openjpeg]

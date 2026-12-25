@@ -22,9 +22,11 @@ A backup is usually renamed to say what it is, so those last two are the ordinar
 cases, not the exotic ones.
 """
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+import isix_modules
 import process_graph_stand_in  # the source reads the preferences through the process graph
 
 root = Path(__file__).resolve().parents[1]
@@ -168,6 +170,20 @@ emit("ask-two", horos(twoHolder.path))
 emit("ask-isis", horos(isisHolder.path))
 emit("ask-empty", horos(empty.path))
 emit("ask-nil", horos(nil))
+// Nor does the name of a link: it leads where it leads. One to a database of
+// this application asks nothing, and one adopted is not asked about again.
+let links = directory(root.appendingPathComponent("Links"))
+func link(_ name: String, to target: URL) -> URL {
+    let link = links.appendingPathComponent(name)
+    try! manager.createSymbolicLink(at: link, withDestinationURL: target)
+    return link
+}
+let linkToHoros = link("Archive", to: data), linkToOwn = link("Mine", to: current)
+emit("ask-link", horos(linkToHoros.path))
+emit("ask-link-index", horos(linkToHoros.appendingPathComponent("Database.sql").path))
+emit("ask-link-adopted", horos(linkToHoros.path, [data.path]))
+emit("ask-link-own", horos(linkToOwn.path))
+emit("ask-link-named-horos", horos(link("Horos Data", to: renamed).path))
 // An installation that was already running keeps the Horos databases it opens:
 // its location, by folder or in Documents, and its local sources.
 func inUse(_ mode: Int, _ url: String?, _ sources: [String], _ documents: String) -> String {
@@ -176,6 +192,7 @@ func inUse(_ mode: Int, _ url: String?, _ sources: [String], _ documents: String
 }
 emit("in-use-documents", inUse(0, nil, [], holder.path))
 emit("in-use-folder", inUse(1, holder.path, [], empty.path))
+emit("in-use-link", inUse(1, linkToHoros.path, [], empty.path))
 emit("in-use-own", inUse(1, currentHolder.path, [], empty.path))
 emit("in-use-sources", inUse(1, currentHolder.path, [isisHolder.path, mixedHolder.path, holder.path, holder.path], empty.path))
 // Recorded once, in the preferences, and read back by the resolution.
@@ -237,7 +254,8 @@ else:
             (Path(directory) / 'main.swift').write_text(DRIVER)
             binary = Path(directory) / 'location'
             built = subprocess.run(['xcrun', '--sdk', 'macosx', 'swiftc', '-o', str(binary),
-                                    *process_graph_stand_in.swift_flags(Path(directory) / 'isix'), str(location), str(Path(directory) / 'main.swift')],
+                                    *process_graph_stand_in.swift_flags(Path(directory) / 'isix'),
+                                    *isix_modules.module_flags('IsiXStorage', Path(directory) / 'isix'), str(location), str(Path(directory) / 'main.swift')],
                                    capture_output=True, text=True)
             if built.returncode != 0:
                 failures.append('the location resolver does not compile:\n%s' % built.stderr[-1500:])
@@ -306,6 +324,12 @@ if results:
         # the two that used to build an empty database, or throw
         'renamed': 'Other Backup/Renamed Data',
         'renamed-index': 'Other Backup/Renamed Data',
+        'ask-link': 'Links/Archive',
+        'ask-link-index': 'Links/Archive',
+        'ask-link-adopted': 'nil',
+        'ask-link-own': 'nil',
+        'ask-link-named-horos': 'Links/Horos Data',
+        'in-use-link': 'Moved Backup/Horos Data',
         'nil-in': 'nil', 'holds-nil': 'no',
         'holds-data': 'yes',
         'holds-renamed': 'yes',
@@ -328,6 +352,24 @@ if 'database location:' not in window:
                     'one that was meant looks identical to one that was reopened')
 if 'pathHoldsExistingDatabase' not in window:
     failures.append('opening an existing database and creating a new one are reported the same')
+
+# --- one reading of the file that says where the images are, and a database with
+#     an index whose image folder is gone is refused before anything is made -----
+for path in sorted((root / 'Horos/Sources').glob('*.swift')) + [root / 'Modules/IsiXDatabase/Sources/IndexWithdrawal.swift']:
+    text = path.read_text(errors='replace')
+    if 'ingPathComponent("DBFOLDER_LOCATION")' in text or 'appending(basePath, "DBFOLDER_LOCATION")' in text:
+        failures.append('%s reads DBFOLDER_LOCATION itself, not through DatabaseVolume.dataFolder(ofDatabaseIn:)' % path.name)
+at = database.find('override init?(path p: String!, context c: NSManagedObjectContext!')
+steps = [database.find(step, at) for step in (
+    'dataBasePath = hold.dataFolder(ofDatabaseIn: basePath, mustBeThere: main == nil && !isNewFile) ?? basePath',
+    'if hold.isRefused { return nil }', 'self.finishOpening(')]
+if at < 0 or -1 in steps or steps != sorted(steps):
+    failures.append('a database with an index opens, and makes its folders, without the folder of its images')
+# Refused, the default database is nil while the application stays up: nobody takes it for granted.
+for path in sorted((root / 'Horos/Sources').glob('*.swift')):
+    for number, line in enumerate(path.read_text(errors='replace').splitlines(), 1):
+        if re.search(r'DicomDatabase\.(default|activeLocal)\(\)[.!]|: String = ICloudDriveDetector\.databasePath\(\)', line.split('//', 1)[0]):
+            failures.append('%s:%d ends the application when the default database could not be opened' % (path.name, number))
 
 for failure in failures:
     print('FAIL: %s' % failure)

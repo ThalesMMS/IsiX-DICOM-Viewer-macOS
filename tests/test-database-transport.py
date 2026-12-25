@@ -213,7 +213,7 @@ case "classification":
         expect(SharedDatabaseCommand.isRetryable(request(read)), "\(read) is a read and may be sent again")
         expect(SharedDatabaseCommand.actionRequired(for: request(read)) == nil, "\(read) needs no operator action")
     }
-    for mutation in ["SETVA", "NEWMS", "DCMSE"] {
+    for mutation in ["SETVA", "ADDAL", "REMAL", "PATNT", "RMIMG", "NEWMS", "DCMSE"] {
         expect(!SharedDatabaseCommand.isRetryable(request(mutation)), "\(mutation) changes the other side and must not be replayed")
         expect(SharedDatabaseCommand.actionRequired(for: request(mutation))?.isEmpty == false, "\(mutation) tells the operator what to do")
     }
@@ -224,7 +224,7 @@ case "classification":
         expect(SharedDatabaseCommand.command(in: wrapped) == read, "the command of an authenticated \(read) is \(read)")
         expect(SharedDatabaseCommand.isRetryable(wrapped), "an authenticated \(read) is a read and may be sent again")
     }
-    for mutation in ["SETVA", "NEWMS", "DCMSE"] {
+    for mutation in ["SETVA", "ADDAL", "REMAL", "PATNT", "RMIMG", "NEWMS", "DCMSE"] {
         let wrapped = SharedDatabaseAuthorization.authenticatedRequest(request(mutation), password: "synthetic")!
         expect(!SharedDatabaseCommand.isRetryable(wrapped), "an authenticated \(mutation) must not be replayed")
         expect(SharedDatabaseCommand.actionRequired(for: wrapped)?.isEmpty == false, "an authenticated \(mutation) tells the operator what to do")

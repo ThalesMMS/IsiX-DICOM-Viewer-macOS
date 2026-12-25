@@ -11,7 +11,10 @@ per burst and only while something is live; and the operator's image is found
 again by SOP instance and frame after an out-of-order reload. A study item
 keeps its own count when the viewer reloads one of its series, and follows
 what is indexed after its transfer ended. Counts are of SOP instances, never of
-the frames the index holds for a multiframe object.
+the frames the index holds for a multiframe object. A transfer nobody
+double-clicked has a session from its first request: it says that the study is
+arriving, waits to open nothing, hurries no import, becomes the session of a
+double click made meanwhile, and once it ends stays only when images are missing.
 """
 from pathlib import Path
 import subprocess
@@ -211,6 +214,132 @@ viewing.transferEnded(studyUID: multi, seriesUID: "", cancelled: false, received
                       inventoryConfirmed: true, localCount: 14, at: 610)
 let whole = viewing.state(studyUID: multi, seriesUID: "")!
 expect(whole.phase == .complete && whole.localCount == 14, "14 of 14 is complete and counts 14, not 21")
+
+// A completed study cannot retroactively change a volume that was built
+// from a smaller set, or pixels replaced under an existing SOP.
+typealias Source = ReconstructionSourceStatus
+expect(Source.status(nil, changed: false, wasTracked: false) == .local, "ordinary local series")
+expect(Source.status(nil, changed: false, wasTracked: true) == .unverified, "expired inventory")
+expect(Source.status(receiving, changed: false, wasTracked: true) == .receiving, "receiving preview")
+expect(Source.status(failed, changed: false, wasTracked: true) == .interrupted, "interrupted preview")
+expect(Source.status(unverified, changed: false, wasTracked: true) == .unverified, "unknown inventory")
+expect(Source.status(whole, changed: false, wasTracked: true) == .complete, "confirmed multiframe set")
+expect(Source.status(whole, changed: true, wasTracked: true) == .stale, "late arrivals invalidate the consumed set")
+expect(Source.local.permitsWholeVolume && Source.complete.permitsWholeVolume, "usable complete or local source")
+for status in [Source.receiving, .unverified, .interrupted, .stale] {
+    expect(!status.permitsWholeVolume && !status.message.isEmpty, "partial status must be visible")
+}
+
+// 11. A transfer nobody double-clicked: a plain Retrieve, the history, a link.
+let plain = "11.1"
+func phase(_ study: String, _ series: String = "") -> RetrieveViewingPhase? { viewing.state(studyUID: study, seriesUID: series)?.phase }
+func finish(_ study: String, _ series: String = "", settles: Bool = false, cancelled: Bool = false, expected: Int, failed: Int = 0,
+            confirmed: Bool = true, local: Int, at now: TimeInterval) {
+    viewing.transferFinished(studyUID: study, seriesUID: series, settles: settles, resumes: settles && cancelled, cancelled: cancelled, expected: expected, failed: failed,
+                             inventoryConfirmed: confirmed, localCount: local, at: now)
+}
+func settle(_ study: String, _ series: String = "", cancelled: Bool, expected: Int, local: Int, at now: TimeInterval) {
+    viewing.transferEnded(studyUID: study, seriesUID: series, cancelled: cancelled, received: local, expected: expected, failed: 0,
+                          inventoryConfirmed: true, localCount: local, at: now)
+}
+viewing.transferBegan(studyUID: plain, seriesUID: "", at: 700)
+let arriving = viewing.state(studyUID: plain, seriesUID: "11.1.1")!
+expect(arriving.phase == .receiving && arriving.isPartial && !arriving.opensViewer, "a series of a study arriving by itself says so")
+expect(arriving.overlayText(showing: { 3 }) == "Receiving: 3 instances available, transfer in progress", "before any count, what the viewer shows: \(arriving.overlayText(showing: { 3 }))")
+expect(!viewing.isPending(studyUID: plain, seriesUID: "") && !viewing.concernsPending(studyUIDs: [plain]) && !viewing.pendingStudyUIDs.contains(plain),
+       "it waits to open nothing")
+expect(!viewing.importNudgeWanted(studyUID: plain, at: 1000), "a study nobody looks at hurries no import")
+viewing.expectedCount(studyUID: plain, seriesUID: "", expected: 400)
+viewing.importedCountChanged(studyUID: plain, seriesUID: "", localCount: 60)
+expect(viewing.state(studyUID: plain, seriesUID: "")!.overlayText(showing: { 3 }) == "Receiving: 60 of 400 instances available, transfer in progress", "its counts")
+expect(Source.status(viewing.state(studyUID: plain, seriesUID: ""), changed: false, wasTracked: false) == .receiving, "a reconstruction of it is a preview")
+finish(plain, expected: 400, local: 60, at: 710)
+expect(phase(plain) == .interrupted && viewing.state(studyUID: plain, seriesUID: "")!.overlayText.contains("Transfer interrupted: 60 of 400"), "ended short, it stays")
+viewing.importedCountChanged(studyUID: plain, seriesUID: "", localCount: 400)
+expect(phase(plain) == nil, "the rest indexed later: nothing left to say")
+viewing.transferBegan(studyUID: plain, seriesUID: "", at: 720)
+finish(plain, expected: 400, local: 400, at: 730)
+expect(phase(plain) == nil, "ended whole, it is forgotten")
+viewing.transferBegan(studyUID: plain, seriesUID: "", at: 740)
+finish(plain, expected: 0, confirmed: false, local: 12, at: 750)
+expect(phase(plain) == nil, "ended with nothing to compare with, it is forgotten")
+viewing.transferBegan(studyUID: plain, seriesUID: "", at: 760)
+finish(plain, cancelled: true, expected: 0, confirmed: false, local: 12, at: 770)
+expect(phase(plain) == .interrupted, "stopped, it stays")
+
+// Double-clicked meanwhile: it opens one viewer, and the click that found the
+// study in transfer does not end what is under way.
+let promoted = "11.2"
+viewing.transferBegan(studyUID: promoted, seriesUID: "", at: 800)
+expect(viewing.begin(studyUID: promoted, seriesUID: "", at: 801), "a double click takes the session over")
+expect(!viewing.begin(studyUID: promoted, seriesUID: "", at: 802), "once")
+settle(promoted, cancelled: false, expected: 400, local: 0, at: 802)
+expect(viewing.isPending(studyUID: promoted, seriesUID: "") && viewing.concernsPending(studyUIDs: [promoted]), "it waits for its first image")
+expect(viewing.importNudgeWanted(studyUID: promoted, at: 1010), "which is imported at once")
+viewing.viewerOpened(studyUID: promoted, seriesUID: "", localCount: 1, at: 803)
+expect(!viewing.isPending(studyUID: promoted, seriesUID: "") && phase(promoted) == .receiving, "opened, and still arriving")
+finish(promoted, expected: 400, local: 400, at: 810)
+expect(phase(promoted) == .complete, "it ends as a double click does")
+
+// Two transfers of one study: the last one ends the session.
+let twice = "11.3"
+viewing.transferBegan(studyUID: twice, seriesUID: "", at: 820)
+viewing.transferBegan(studyUID: twice, seriesUID: "", at: 821)
+finish(twice, cancelled: true, expected: 10, local: 4, at: 822)
+expect(phase(twice) == .receiving, "the other one goes on")
+finish(twice, expected: 10, local: 10, at: 823)
+expect(phase(twice) == nil, "and ends it")
+
+// The Query window settles what it asked for: a double click is ended by
+// that, and so is a retrieve stopped, which may have yielded to resume.
+let window = "11.4"
+_ = viewing.begin(studyUID: window, seriesUID: "", at: 830)
+viewing.transferBegan(studyUID: window, seriesUID: "", at: 831)
+finish(window, settles: true, expected: 10, local: 10, at: 832)
+expect(viewing.isPending(studyUID: window, seriesUID: ""), "the last images may still have to open the viewer")
+settle(window, cancelled: false, expected: 10, local: 10, at: 833)
+expect(phase(window) == .complete, "settled")
+let resumes = "11.5"
+viewing.transferBegan(studyUID: resumes, seriesUID: "", at: 840)
+finish(resumes, settles: true, cancelled: true, expected: 10, local: 4, at: 841)
+expect(phase(resumes) == .receiving, "one that yielded is to resume")
+viewing.transferBegan(studyUID: resumes, seriesUID: "", at: 842)
+finish(resumes, settles: true, cancelled: true, expected: 10, local: 6, at: 843)
+settle(resumes, cancelled: true, expected: 10, local: 6, at: 844)
+expect(phase(resumes) == .interrupted, "stopped by the user, it is interrupted")
+
+// A series and its study.
+let owner = "11.6", part = "11.6.1"
+viewing.transferBegan(studyUID: owner, seriesUID: "", at: 850)
+finish(owner, expected: 400, local: 60, at: 851)
+viewing.transferBegan(studyUID: owner, seriesUID: part, at: 852)
+finish(owner, part, expected: 20, local: 20, at: 853)
+expect(phase(owner, part) == .complete && phase(owner, "11.6.2") == .interrupted, "the series brought by itself is whole, the others are not")
+settle(owner, "11.6.3", cancelled: true, expected: 20, local: 0, at: 854)
+expect(viewing.state(studyUID: owner, seriesUID: "")!.localCount == 60, "the end of a series without a session is not its study's")
+viewing.transferBegan(studyUID: owner, seriesUID: "11.6.2", at: 855)
+finish(owner, "11.6.2", expected: 20, local: 5, at: 856)
+viewing.transferBegan(studyUID: owner, seriesUID: "", at: 857)
+expect(phase(owner, "11.6.2") == .receiving, "the study is asked for again: what a series lacked no longer answers for it")
+finish(owner, expected: 400, local: 400, at: 858)
+expect(phase(owner, "11.6.2") == nil && phase(owner) == nil, "all of it is here")
+
+// The node listed 400 and cannot send two: whole with 398.
+let absent = "11.7"
+viewing.transferBegan(studyUID: absent, seriesUID: "", at: 860)
+viewing.expectedCount(studyUID: absent, seriesUID: "", expected: 400)
+finish(absent, expected: 398, local: 398, at: 861)
+expect(phase(absent) == nil, "what the node cannot send is no interruption")
+// A retrieve refused later says nothing of what an earlier one brought whole.
+_ = viewing.begin(studyUID: absent, seriesUID: "", at: 870)
+settle(absent, cancelled: false, expected: 398, local: 398, at: 871)
+settle(absent, cancelled: true, expected: 398, local: 398, at: 872)
+expect(phase(absent) == .complete, "refused, it interrupts nothing that had ended")
+// One that ended short is whole once a confirmed listing finds it so.
+_ = viewing.begin(studyUID: absent, seriesUID: "", at: 880)
+settle(absent, cancelled: true, expected: 398, local: 60, at: 881)
+settle(absent, cancelled: false, expected: 398, local: 398, at: 882)
+expect(phase(absent) == .complete, "asked for again and found whole")
 
 print("ok: retrieve-and-view state, coalescing and selection preservation")
 '''

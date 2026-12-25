@@ -116,6 +116,44 @@ import Testing
         #expect(AlbumCatalog<Int>.modifiedDefaultPredicate(nil) == nil)
     }
 
+    @Test func defaultAlbumsMatchWholeModalityCodesWithinTheirDay() throws {
+        let zone = try #require(TimeZone(secondsFromGMT: 0))
+        let today = NSDate(timeIntervalSinceReferenceDate: 86400)
+        let yesterday = today.addingTimeInterval(-86400)
+        let defaults = AlbumCatalog<Int>.defaultAlbums
+        for (day, inside, outside) in [("Today", today, yesterday), ("Yesterday", yesterday, today)] {
+            for code in ["CT", "US", "MR", "MG", "CR", "XA", "RF"] {
+                let stored = try #require(defaults.first { $0.name == "\(day) \(code)" }?.predicate)
+                let filter = AlbumCatalog<Int>.predicate(forSmartAlbumFilter: stored, now: today, start: today, timeZone: zone)
+                func matches(_ value: String, on date: NSDate) -> Bool {
+                    filter.evaluate(with: ["modality": value, "date": date.addingTimeInterval(60)] as [String: Any])
+                }
+                #expect(matches(code, on: inside))
+                #expect(matches("\(code)\\PT", on: inside))
+                #expect(matches("PT\\\(code.lowercased())\\NM", on: inside))
+                #expect(matches("PT\\\(code)", on: inside))
+                #expect(!matches("IV\(code)", on: inside))
+                #expect(!matches("OPT\\O\(code)", on: inside))
+                #expect(!matches("\(code)Z", on: inside))
+                #expect(!matches(code, on: outside))
+            }
+        }
+    }
+
+    @Test func onlyUneditedNamedModalityDefaultsAreUpgraded() throws {
+        typealias Catalog = AlbumCatalog<Int>
+        let old = "(modality CONTAINS[cd] 'CT') AND (date >= $NSDATE_TODAY)"
+        let updated = try #require(Catalog.defaultAlbums.first { $0.name == "Today CT" }?.predicate)
+        let names: (String) -> Set<String> = { $0 == "Today CT" ? ["TC de hoje"] : [] }
+        #expect(Catalog.modifiedDefaultPredicate(old, smartAlbumName: "Today CT") == updated)
+        #expect(Catalog.modifiedDefaultPredicate(old, smartAlbumName: "TC de hoje", names: names) == updated)
+        #expect(Catalog.modifiedDefaultPredicate(updated, smartAlbumName: "Today CT") == nil)
+        #expect(Catalog.modifiedDefaultPredicate(old, smartAlbumName: "My filter") == nil)
+        #expect(Catalog.modifiedDefaultPredicate(old, smartAlbumName: "Yesterday CT") == nil)
+        #expect(Catalog.modifiedDefaultPredicate(old, smartAlbumName: nil) == nil)
+        #expect(Catalog.modifiedDefaultPredicate(old + " AND comment != NIL", smartAlbumName: "Today CT") == nil)
+    }
+
     @Test func aSmartAlbumRetrievesByItselfWhenItsEntrySaysSo() {
         let entries: [PropertyListValue] = [
             .dictionary(["name": .string("Today CT"), "autoretrieve": .boolean(true)]),
@@ -186,6 +224,11 @@ import Testing
         #expect(AlbumsFileEntry(propertyList: ["smartAlbum": "YES"])?.isSmart == true)
         #expect(AlbumsFileEntry(propertyList: ["smartAlbum": "0"])?.isSmart == false)
         #expect(AlbumsFileEntry(propertyList: "an album") == nil)
+
+        // A list of something else is no albums file; an empty one has no albums.
+        #expect(AlbumsFileEntry.entries(ofPropertyList: ["Teaching", ["title": "a playlist"]]) == nil)
+        #expect(AlbumsFileEntry.entries(ofPropertyList: ["Teaching", ["name": "CT"]])?.map(\.name) == ["CT"])
+        #expect(AlbumsFileEntry.entries(ofPropertyList: [Any]()) == [])
     }
 
     @Test func anEntryFindsItsAlbumOnceAndByWhatItHolds() {

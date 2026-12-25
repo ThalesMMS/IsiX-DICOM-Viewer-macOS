@@ -12,6 +12,7 @@
 
 import AppKit
 import IsiXPreferences
+import IsiXStorage
 import Synchronization
 
 /// Chooses a storage location before the first database is opened. Existing
@@ -82,7 +83,7 @@ public final class DatabaseFirstUse: NSObject {
     static func explanation(documents: URL, horosDatabase: String?) -> String {
         var text = String(format: NSLocalizedString("IsiX DICOM Viewer stores its index and imported images in an IsiX Data folder. This folder grows as you import studies.\n\nDocuments: %@\n\nYou can choose another folder or drive. Choosing a location does not move or duplicate existing data. Change it later in Settings > Database.", comment: "First use storage explanation"), documents.path)
         if let horosDatabase {
-            text += "\n\n" + String(format: NSLocalizedString("A Horos database was found at %@. It was not opened or changed: IsiX DICOM Viewer keeps a database of its own.\n\nTo bring its studies over, choose File > Import > Import Studies from Horos or OsiriX… once this step is done. The import takes the studies the Horos database lists, with their albums, comments and states, leaves out the files of studies deleted in Horos, and asks whether to copy the files or only link to them.", comment: "First use, Horos database left alone"), horosDatabase)
+            text += "\n\n" + String(format: NSLocalizedString("A Horos database was found at %@. It was not opened or changed: IsiX DICOM Viewer keeps a database of its own.\n\nTo bring its studies over, choose File > Import > Import Studies from Horos or OsiriX… once this step is done. The import takes the studies the Horos database lists, with their albums, comments, states and locks, leaves out the files of studies deleted in Horos, and asks whether to copy the files or only link to them.", comment: "First use, Horos database left alone"), horosDatabase)
         }
         return text
     }
@@ -143,6 +144,72 @@ public final class DatabaseFirstUse: NSObject {
         return chosen
     }
 
+    /// The folder the user picks for the database, or nil: the panel was
+    /// cancelled, or the folder cannot keep a database, which was said, or
+    /// holds a Horos database the user leaves alone. Nothing of the location
+    /// is stored. `remembers` keeps the access to the folder of the panel.
+    @MainActor static func pickFolder(startingAt folder: URL, defaults: UserDefaults, remembers: (URL) -> Bool = { _ in true }) -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = NSLocalizedString("Choose database folder", comment: "First use")
+        panel.message = NSLocalizedString("Select a folder for IsiX Data, or select an existing database to reopen it. No data will be moved or copied.", comment: "First use")
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = folder
+        guard panel.runModal() == .OK, let selected = panel.url, remembers(selected) else { return nil }
+        // A Horos database is opened only once the user has read what
+        // that does to it. Importing keeps it as it is and puts this
+        // application's database beside it.
+        guard let horos = DatabaseLocation.horosDataDirectory(
+            forChosenPath: selected.path, adopted: DatabaseLocation.adoptedHorosDirectories(defaults)) else {
+            return canKeepDatabase(inFolder: selected.path) ? selected : nil
+        }
+        let decision = ForeignDatabaseChoice.ask(horosDirectory: horos)
+        guard decision != .cancel else { return nil }
+        // Opened, it is the Horos directory itself, which a folder
+        // also holding a database of this application would hide;
+        // imported, this application's database goes beside it.
+        let location = decision == .open ? horos : (horos as NSString).deletingLastPathComponent
+        guard canKeepDatabase(inFolder: location) else { return nil }
+        _ = ForeignDatabaseChoice.apply(decision, horosDirectory: horos, defaults: defaults,
+                                        startImport: { ForeignDatabaseChoice.importAfterSetup($0) })
+        return URL(fileURLWithPath: location)
+    }
+
+    /// Whether the database chosen as `folder`, there already or to be made,
+    /// can be kept there. If not, says why; the caller stores nothing.
+    @MainActor static func canKeepDatabase(inFolder folder: String) -> Bool {
+        guard let refusal = DatabaseLocationCheck.refusal(ofDatabaseIn: DatabaseLocation.baseDirectory(forPath: folder) ?? folder) else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = NSLocalizedString("The database cannot be kept in this folder", comment: "Choosing where the database is stored: title")
+        switch refusal {
+        case .occupied(let path):
+            alert.informativeText = String(format: NSLocalizedString("A file is in the place of the folder of the database: %@\n\nThe location of the database was not changed. Choose another folder.", comment: "Choosing where the database is stored; the path of the file"), path)
+        case .notWritable(let path, let reason):
+            alert.informativeText = String(format: NSLocalizedString("New files cannot be written in %@: %@\n\nThe location of the database was not changed. Choose another folder.", comment: "Choosing where the database is stored; the folder, then the reason the system gives"), path, reason)
+        }
+        alert.addButton(withTitle: NSLocalizedString("OK", comment: ""))
+        alert.runModal()
+        NSLog("Database: %@ refused as the location of the database: %@", folder, String(describing: refusal))
+        return false
+    }
+
+    /// Whether to go on with a folder that a cloud provider may synchronize:
+    /// asked only for one of these.
+    @MainActor static func acceptsCloudFolder(_ location: URL) -> Bool {
+        guard CloudFileAccess.providerName(forPath: location.path) != nil else { return true }
+        let warn = NSAlert()
+        warn.messageText = NSLocalizedString(
+            "Cloud storage is not validated for an active database",
+            comment: "First use cloud warning")
+        warn.informativeText = CloudFileAccess.activeDatabaseWarning(forPath: location.path)
+        warn.addButton(withTitle: NSLocalizedString("Choose a different folder", comment: "First use"))
+        warn.addButton(withTitle: NSLocalizedString("Continue anyway", comment: "First use"))
+        return warn.runModal() != .alertFirstButtonReturn
+    }
+
     @MainActor static func chooseLocation(defaults: UserDefaults, documents: URL) -> Bool {
         while true {
             let alert = NSAlert()
@@ -161,43 +228,12 @@ public final class DatabaseFirstUse: NSObject {
             }
             var location = documents
             if response == .alertSecondButtonReturn {
-                let panel = NSOpenPanel()
-                panel.title = NSLocalizedString("Choose database folder", comment: "First use")
-                panel.message = NSLocalizedString("Select a folder for IsiX Data, or select an existing database to reopen it. No data will be moved or copied.", comment: "First use")
-                panel.canChooseFiles = false
-                panel.canChooseDirectories = true
-                panel.canCreateDirectories = true
-                panel.allowsMultipleSelection = false
-                panel.directoryURL = documents
-                guard panel.runModal() == .OK, let selected = panel.url else { continue }
-                location = selected
-                // A Horos database is opened only once the user has read what
-                // that does to it. Importing keeps it as it is and puts this
-                // application's database beside it.
-                if let horos = DatabaseLocation.horosDataDirectory(
-                    forChosenPath: selected.path, adopted: DatabaseLocation.adoptedHorosDirectories(defaults)) {
-                    let decision = ForeignDatabaseChoice.ask(horosDirectory: horos)
-                    let open = ForeignDatabaseChoice.apply(decision, horosDirectory: horos, defaults: defaults,
-                                                           startImport: { ForeignDatabaseChoice.importAfterSetup($0) })
-                    if decision == .cancel { continue }
-                    // Opened, it is the Horos directory itself, which a folder
-                    // also holding a database of this application would hide;
-                    // imported, this application's database goes beside it.
-                    location = URL(fileURLWithPath: open ? horos : (horos as NSString).deletingLastPathComponent)
-                }
+                guard let chosen = pickFolder(startingAt: documents, defaults: defaults) else { continue }
+                location = chosen
             }
-            if CloudFileAccess.providerName(forPath: location.path) != nil {
-                let warn = NSAlert()
-                warn.messageText = NSLocalizedString(
-                    "Cloud storage is not validated for an active database",
-                    comment: "First use cloud warning")
-                warn.informativeText = CloudFileAccess.activeDatabaseWarning(forPath: location.path)
-                warn.addButton(withTitle: NSLocalizedString("Choose a different folder", comment: "First use"))
-                warn.addButton(withTitle: NSLocalizedString("Continue anyway", comment: "First use"))
-                if warn.runModal() == .alertFirstButtonReturn {
-                    continue
-                }
-            }
+            // A folder picked was looked at before anything was done about a Horos database in it.
+            if response != .alertSecondButtonReturn, !canKeepDatabase(inFolder: location.path) { continue }
+            guard acceptsCloudFolder(location) else { continue }
             // Store Documents explicitly too: subsequent launches reopen the
             // same selected folder through the existing location contract.
             defaults.set(.folder(location.path), for: DatabasePreferences.defaultLocation)
@@ -258,6 +294,7 @@ public final class DatabaseFirstUse: NSObject {
         alert.messageText = NSLocalizedString("IsiX DICOM Viewer is using the Horos database", comment: "Installation on the Horos database")
         let reason = upgrade
             ? String(format: NSLocalizedString("%@ is the database of Horos, and this version of IsiX DICOM Viewer is about to upgrade it to a newer format. Horos will then no longer open it, and the two applications working on one database can damage it.", comment: "Installation on the Horos database"), horosDirectory)
+                + "\n\n" + NSLocalizedString("Upgrading a large database can take several minutes.", comment: "Before opening a Horos database")
             : String(format: NSLocalizedString("%@ is the database of Horos. An upgrade of its format by IsiX DICOM Viewer can leave Horos unable to open it, and the two applications working on one database can damage it.", comment: "Installation on the Horos database"), horosDirectory)
         alert.informativeText = reason + "\n\n" + NSLocalizedString("Move to IsiX Data opens a database of IsiX DICOM Viewer beside it and imports its studies. The Horos database is left as it is.", comment: "Installation on the Horos database")
         alert.addButton(withTitle: NSLocalizedString("Move to IsiX Data", comment: "Installation on the Horos database"))

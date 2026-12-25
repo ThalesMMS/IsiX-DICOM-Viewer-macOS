@@ -119,6 +119,15 @@ public struct StudyStateList: Sendable, Equatable {
         (1...9).contains(index) ? index : nil
     }
 
+    /// The digit of a key press: the one it types, or, where the row of digits
+    /// types something else (accented letters, or the digits of another
+    /// script), the one of the key's place in that row.
+    public static func digit(typed: String?, keyCode: UInt16) -> Int? {
+        if let digit = typed.flatMap({ Int($0) }) { return digit }
+        // The virtual key codes of 0 to 9, which are not in order.
+        return [29, 18, 19, 20, 21, 23, 22, 26, 28, 25].firstIndex(of: keyCode)
+    }
+
     // MARK: - Editing
 
     public var canAppend: Bool { states.count < Self.maximumCount }

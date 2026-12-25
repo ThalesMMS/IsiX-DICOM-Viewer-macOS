@@ -38,7 +38,6 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import AppKit
-import IsiXImaging
 import IsiXVolumeRendering
 import IsiXPreferences
 
@@ -69,7 +68,8 @@ extension VRView {
 
         var center: [Float] = [Float(x), Float(y), Float(z)]
         horos_point3DPositionsArray.add(NSValue(bytes: &center, objCType: "[3f]"))
-        horos_point3DRadiusArray.add(NSNumber(value: radius * horos_superSampling))
+        // As set3DPointAtIndex:Radius: keeps it: the sphere alone is in the volume's scale.
+        horos_point3DRadiusArray.add(NSNumber(value: radius))
         horos_point3DColorsArray.add(NSColor(calibratedRed: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: 1.0))
 
         add3DPointActor(sphereActor)
@@ -115,7 +115,8 @@ extension VRView {
     /// The first voxel along the ray under (x, y), in the view's pixels, whose
     /// opacities add up to `maxOpacity` (the brightest one in a MIP), and at
     /// least `minValue` when it is not 0: its indices, its position in
-    /// millimetres and its value.
+    /// millimetres and its value, that of its brightest component in an RGB
+    /// series.
     @objc(get3DPixelUnder2DPositionX:Y:pixel:position:value:maxOpacity:minValue:)
     func get3DPixelUnder2DPositionX(_ x: Float, y: Float, pixel pix: UnsafeMutablePointer<Int>!,
                                     position: UnsafeMutablePointer<Float>!, value val: UnsafeMutablePointer<Float>!,
@@ -132,7 +133,7 @@ extension VRView {
         worldPointClicked[2] /= factor
 
         // transform matrix
-        let transform = vtk.userTransformFused(false)
+        guard let transform = vtk.userTransformFused(false) else { return false }
 
         // camera view plane normal
         var cameraViewPlaneNormal = [Double](repeating: 0, count: 3)
@@ -144,27 +145,6 @@ extension VRView {
         cameraPosition[0] /= factor
         cameraPosition[1] /= factor
         cameraPosition[2] /= factor
-
-        var o = [Float](repeating: 0, count: 9)
-        firstObject.orientation(&o)
-
-        let normal = cameraViewPlaneNormal
-        func projected(_ a: Int) -> Double {
-            (normal[1] * Double(o[a + 1])).addingProduct(normal[0], Double(o[a])).addingProduct(normal[2], Double(o[a + 2]))
-        }
-        let cameraProjObj = [projected(0), projected(3), projected(6)]
-
-        let stackOrientation: Int, stackMax: Int
-        if abs(cameraProjObj[0]) > abs(cameraProjObj[1]) && abs(cameraProjObj[0]) > abs(cameraProjObj[2]) {
-            stackOrientation = 0
-            stackMax = Int(firstObject.pwidth)
-        } else if abs(cameraProjObj[1]) > abs(cameraProjObj[0]) && abs(cameraProjObj[1]) > abs(cameraProjObj[2]) {
-            stackOrientation = 1
-            stackMax = Int(firstObject.pheight)
-        } else {
-            stackOrientation = 2
-            stackMax = curPixList.count
-        }
 
         if vtk.cameraParallelProjection {
             cameraPosition[0] = worldPointClicked[0] + cameraViewPlaneNormal[0]
@@ -186,104 +166,72 @@ extension VRView {
         volumePosition[1] /= factor
         volumePosition[2] /= factor
 
-        let direction = point1[stackOrientation] - point2[stackOrientation] < 0
-
-        var pointFound = false
-        var opacitySum: Float = 0.0
-        var maxValue = -Float.greatestFiniteMagnitude
+        var cosines = [Float](repeating: 0, count: 9)
+        firstObject.orientation(&cosines)
+        let stack = VolumeSurfacePick.Stack(cosines: cosines,
+                                            spacing: [firstObject.pixelSpacingX, firstObject.pixelSpacingY, firstObject.sliceInterval],
+                                            size: [Int(firstObject.pwidth), Int(firstObject.pheight), curPixList.count],
+                                            position: volumePosition, flipped: horos_needToFlip,
+                                            croppingPlanes: drawnCrop(depth: curPixList.count))
         let maximumIntensity = vtk.volumeBlendModeIsMaximumIntensity
-        let pixelSpacingX = firstObject.pixelSpacingX, pixelSpacingY = firstObject.pixelSpacingY
-        let sliceInterval = firstObject.sliceInterval
-        let width = Int(firstObject.pwidth), height = Int(firstObject.pheight)
-        let superSampling = Double(horos_superSampling), offset = horos_OFFSET16, valueFactor = horos_valueFactor
+        // A structure hidden in the volume is not drawn; a projection hides none.
+        let shown = renderingMode == 0 ? structures.selection?.bytes : nil
+        let voxels = stack.size[0] * stack.size[1] * stack.size[2]
+        let offset = horos_OFFSET16, valueFactor = horos_valueFactor, isRGB = horos_isRGB
 
-        var p = 0
-        while p < stackMax {
-            defer { p += 1 }
-            let n = direction ? p : (stackMax - 1) - p
+        let hit = VolumeSurfacePick(stack: stack, viewNormal: cameraViewPlaneNormal, from: point1, to: point2)
+            .hit(maximumIntensity: maximumIntensity, maxOpacity: maxOpacity, minValue: minValue, opacityScale: Double(horos_superSampling),
+                 toPatient: { point in
+                     var result: [Float] = [0, 0, 0]
+                     transform.transformFloatPoint(point, into: &result)
+                     return result
+                 }, toVolume: { point in
+                     var result: [Float] = [0, 0, 0]
+                     transform.inverseTransformFloatPoint(point, into: &result)
+                     return result
+                 }, sample: { voxel in
+                     if let shown, shown.count == voxels {
+                         // Of the volume, whichever way the images are listed.
+                         let slice = stack.flipped ? stack.size[2] - 1 - voxel[2] : voxel[2]
+                         if shown[shown.startIndex + voxel[0] + stack.size[0] * (voxel[1] + stack.size[1] * slice)] == 0 { return nil }
+                     }
+                     guard let currentDCMPix = curPixList[voxel[2]] as? DCMPix, let imageBuffer = currentDCMPix.fImage else { return nil }
+                     let index = voxel[0] + voxel[1] * Int(currentDCMPix.pwidth)
+                     if isRGB {
+                         let colour = VolumeColourVoxel(argb: imageBuffer, at: index)
+                         return VolumeSurfacePick.Sample(value: Float(colour.brightest), opacity: maximumIntensity ? 0
+                             : colour.opacity { vtk.opacity(at: $0) })
+                     }
+                     let value = imageBuffer[index]
+                     return VolumeSurfacePick.Sample(value: value, opacity: maximumIntensity ? 0
+                         : vtk.opacity(at: Double((value + offset) * valueFactor)))
+                 })
+        guard let hit else { return false }
 
-            var currentPoint: [Float] = [0, 0, 0]
-            let planeVector: [Float]
-            switch stackOrientation {
-            case 0:
-                currentPoint[0] = Float(Double(n) * pixelSpacingX)
-                planeVector = [o[0], o[1], o[2]]
-            case 1:
-                currentPoint[1] = Float(Double(n) * pixelSpacingY)
-                planeVector = [o[3], o[4], o[5]]
-            default:
-                currentPoint[2] = Float(Double(n) * sliceInterval)
-                planeVector = [o[6], o[7], o[8]]
-            }
-
-            currentPoint[0] = Float(Double(currentPoint[0]) + volumePosition[0])
-            currentPoint[1] = Float(Double(currentPoint[1]) + volumePosition[1])
-            currentPoint[2] = Float(Double(currentPoint[2]) + volumePosition[2])
-
-            let untransformed = currentPoint
-            transform?.transformFloatPoint(untransformed, into: &currentPoint)
-
-            var resultPt: [Float] = [0, 0, 0]
-            guard PlaneGeometry.segmentPlane(point2, point1, normal: planeVector, point: currentPoint, result: &resultPt) != 0 else {
-                continue
-            }
-
-            // Convert this 3D point to 2D point projected in the plane
-            var tempPoint3D: [Float] = [0, 0, 0]
-            transform?.inverseTransformFloatPoint(resultPt, into: &tempPoint3D)
-
-            tempPoint3D[0] = Float(Double(tempPoint3D[0]) - volumePosition[0])
-            tempPoint3D[1] = Float(Double(tempPoint3D[1]) - volumePosition[1])
-            tempPoint3D[2] = Float(Double(tempPoint3D[2]) - volumePosition[2])
-
-            tempPoint3D[0] = Float(Double(tempPoint3D[0]) / pixelSpacingX)
-            tempPoint3D[1] = Float(Double(tempPoint3D[1]) / pixelSpacingY)
-            tempPoint3D[2] = Float(Double(tempPoint3D[2]) / sliceInterval)
-
-            // convert to long
-            var ptInt = [CConversion.long(Double(tempPoint3D[0]) + 0.5),
-                         CConversion.long(Double(tempPoint3D[1]) + 0.5),
-                         CConversion.long(Double(tempPoint3D[2]) + 0.5)]
-
-            if horos_needToFlip {
-                ptInt[2] = curPixList.count - ptInt[2] - 1
-            }
-
-            guard ptInt[0] >= 0 && ptInt[0] < width && ptInt[1] >= 0 && ptInt[1] < height
-                    && ptInt[2] >= 0 && ptInt[2] < curPixList.count,
-                  let currentDCMPix = curPixList[ptInt[2]] as? DCMPix,
-                  let imageBuffer = currentDCMPix.fImage else { continue }
-            let currentPointValue = imageBuffer[ptInt[0] + ptInt[1] * Int(currentDCMPix.pwidth)]
-
-            if !maximumIntensity {
-                // Volume Rendering Mode
-                let opacity = vtk.opacity(at: Double((currentPointValue + offset) * valueFactor))
-                opacitySum = Float(Double(opacitySum).addingProduct(opacity, superSampling))
-
-                if minValue != 0 {
-                    pointFound = currentPointValue >= minValue
-                    pointFound = pointFound && opacitySum >= maxOpacity
-                } else {
-                    pointFound = opacitySum >= maxOpacity
-                }
-
-                if pointFound {
-                    val.pointee = currentPointValue
-                    pix[0] = ptInt[0]; pix[1] = ptInt[1]; pix[2] = ptInt[2]
-                    position[0] = resultPt[0]; position[1] = resultPt[1]; position[2] = resultPt[2]
-                    p = stackMax    // stop the loop
-                }
-            } else if currentPointValue > maxValue {
-                pointFound = minValue != 0 ? currentPointValue >= minValue : true
-
-                maxValue = currentPointValue
-                val.pointee = currentPointValue
-                pix[0] = ptInt[0]; pix[1] = ptInt[1]; pix[2] = ptInt[2]
-                position[0] = resultPt[0]; position[1] = resultPt[1]; position[2] = resultPt[2]
-            }
+        val.pointee = hit.value
+        for i in 0..<3 {
+            pix[i] = hit.voxel[i]
+            position[i] = hit.position[i]
         }
+        return true
+    }
 
-        return pointFound
+    /// The colour at the indices get3DPixelUnder2DPositionX gives, in an RGB series.
+    func colourVoxel(at pixel: [Int]) -> VolumeColourVoxel? {
+        guard horos_isRGB, let images = horos_controller?.curPixList(), pixel[2] < images.count,
+              let image = images[pixel[2]] as? DCMPix, let argb = image.fImage else { return nil }
+        return VolumeColourVoxel(argb: argb, at: pixel[0] + pixel[1] * Int(image.pwidth))
+    }
+
+    /// The planes the volume was last drawn cropped by, in its voxels: those
+    /// its renderer clips the rays against.
+    private func drawnCrop(depth: Int) -> [Float] {
+        let scene = horosVTKScene(fused: false)
+        var sampling = IsiXVTKVolumeSampling()
+        guard let firstObject = horos_firstObject, (try? scene.readSampling(&sampling)) != nil,
+              let planes = try? Self.cuttingPlanes(scene, sampling: sampling, width: Int(firstObject.pwidth),
+                                                   height: Int(firstObject.pheight), depth: depth).get() else { return [] }
+        return planes
     }
 
     @objc(throw3DPointOnSurface::)
@@ -293,14 +241,20 @@ extension VRView {
         var value: Float = 0
 
         if get3DPixelUnder2DPositionX(Float(x), y: Float(y), pixel: &pix, position: &pos, value: &value) {
-            add3DPoint(Double(pos[0]), Double(pos[1]), Double(pos[2]))
-
             var rgb = RGBColor()
             rgb.red = UInt16(truncatingIfNeeded: CConversion.int(Double(horos_point3DDefaultColorRed) * 65535.0))
             rgb.green = UInt16(truncatingIfNeeded: CConversion.int(Double(horos_point3DDefaultColorGreen) * 65535.0))
             rgb.blue = UInt16(truncatingIfNeeded: CConversion.int(Double(horos_point3DDefaultColorBlue) * 65535.0))
 
-            horos_controller?.add2DPoint(Float(pix[0]), Float(pix[1]), Float(pix[2]), &pos, rgb)
+            // The sphere and the point ROI of the 2D viewer are one point, at the
+            // same index of the view's lists and of the controller's: a place the
+            // viewer's images do not reach gets neither.
+            if let controller = horos_controller, controller.viewer2D() != nil,
+               !controller.add2DPoint(Float(pix[0]), Float(pix[1]), Float(pix[2]), &pos, rgb) {
+                NSSound.beep()
+                return
+            }
+            add3DPoint(Double(pos[0]), Double(pos[1]), Double(pos[2]))
         }
     }
 
@@ -443,8 +397,10 @@ extension VRView {
     func set3DPointAt(_ index: UInt32, color: NSColor) {
         let index = Int(index)
         if let actor = (horos_point3DActorArray[index] as? NSValue)?.pointerValue {
-            horos_vtk.setPointActor(actor, red: Double(color.redComponent), green: Double(color.greenComponent),
-                                    blue: Double(color.blueComponent))
+            // The colour well gives grey, CMYK and named colours too, whose
+            // red, green and blue NSColor refuses with an exception.
+            let rgb = SRController.surfaceRGB(color)
+            horos_vtk.setPointActor(actor, red: Double(rgb.red), green: Double(rgb.green), blue: Double(rgb.blue))
         }
         horos_point3DColorsArray.removeObject(at: index)
         horos_point3DColorsArray.insert(color, at: index)

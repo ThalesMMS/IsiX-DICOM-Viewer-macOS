@@ -9,6 +9,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import IsiXPreferences
 
 /// The listener's AE title: how it is checked before the listener starts, and
 /// how the title an association calls is compared with it.
@@ -162,7 +163,7 @@ public enum ListenerAcceptance {
 
     /// Whether a command is answered: C-GET only when the "activateCGETSCP"
     /// preference is on and C-FIND only when "activateCFINDSCP" is; the
-    /// others always. One that is not answered ends the association.
+    /// others always. One that is not answered is refused with a DICOM failure.
     public static func answers(_ command: ListenerCommand, findEnabled: Bool, getEnabled: Bool) -> Bool {
         switch command {
         case .get: return getEnabled
@@ -170,6 +171,56 @@ public enum ListenerAcceptance {
         case .echo, .store, .move: return true
         }
     }
+
+    /// Whether `command` is answered to the peer at the numeric address
+    /// `peerAddress`. What reads the database, C-FIND, C-MOVE and C-GET, is
+    /// answered to this Mac and to whom `scope` says; C-ECHO and C-STORE are
+    /// answered to any peer, as a node that sends here what a C-MOVE asked it
+    /// for may do so from any address. The AE title a peer calls itself by is
+    /// not looked at: it is a text the peer chooses.
+    ///
+    /// `nodeAddresses` gives the addresses (host names or numeric) of the
+    /// nodes of Locations, without those only found through Bonjour. The
+    /// numeric ones are compared before a name is resolved, which may wait for
+    /// the name service. A peer whose address is not known, or is not a
+    /// numeric one, is a peer none of them says: a name would be the peer's
+    /// own word.
+    public static func answers(_ command: ListenerCommand, peerAddress: String?, scope: ListenerQueryScope,
+                               isThisMac: (String) -> Bool = { HostAddresses.isThisMac($0) },
+                               isOnLocalNetwork: (String) -> Bool, nodeAddresses: () -> [String],
+                               resolve: (String) -> [String] = HostAddresses.resolve) -> Bool {
+        switch command {
+        case .echo, .store: return true
+        case .find, .move, .get: break
+        }
+        if scope == .anyAddress { return true }
+        guard let peerAddress, let peer = HostAddresses.numeric(peerAddress) else { return false }
+        if isThisMac(peerAddress) { return true }
+        if scope == .localNetwork { return isOnLocalNetwork(peerAddress) }
+        let nodes = nodeAddresses()
+        return nodes.contains { HostAddresses.numeric($0) == peer }
+            || nodes.contains { HostAddresses.numeric($0) == nil && HostAddresses.numericAddresses(of: $0, resolve: resolve).contains(peer) }
+    }
+
+    /// What the log says of a command that is not answered because its switch
+    /// is off.
+    public static func turnedOffLogLine(_ command: ListenerCommand, peerAddress: String?) -> String {
+        "DICOM listener: \(command.name) from \(peerText(peerAddress)) refused: it is turned off in Preferences > Listener"
+    }
+
+    /// What the log says of a command that `scope` does not answer to the peer
+    /// at `peerAddress`: the address to register, or why it is not local.
+    public static func unansweredLogLine(_ command: ListenerCommand, peerAddress: String?, scope: ListenerQueryScope) -> String {
+        let reason = scope == .localNetwork ? "the address is not on the local network"
+                                            : "no active DICOM node of Preferences > Locations has that address"
+        return "DICOM listener: \(command.name) from \(peerText(peerAddress)) refused: \(reason) "
+            + "(Preferences > Listener > Answer queries from)"
+    }
+}
+
+/// How a line of the log names a peer.
+private func peerText(_ address: String?) -> String {
+    address.flatMap { $0.isEmpty ? nil : $0 } ?? "an unknown address"
 }
 
 /// Where the listener sends what a C-MOVE asks for.
@@ -197,7 +248,9 @@ public enum MoveDestinationRule {
         public var isAmbiguous: Bool { nodesWithTitle > 1 }
     }
 
-    /// The node the move destination `title` names. The node whose AE title is
+    /// The node the move destination `title` names, among the nodes of
+    /// Locations: the caller leaves out those only found through Bonjour,
+    /// whose title is their own word. The node whose AE title is
     /// `title`. When more than one has it, the first of them whose address
     /// (`addresses`, a host name or a numeric address) is an address of
     /// `peerAddress`, the peer that asked, or else the first of them: the
@@ -225,6 +278,16 @@ public enum MoveDestinationRule {
         return Choice(index: atPeer ?? first, nodesWithTitle: withTitle.count, isAtPeerAddress: atPeer != nil)
     }
 
+    /// What the log says of a move destination no node of Locations has: the
+    /// C-MOVE ends with "Move Destination unknown", and nothing is sent. The
+    /// title is the peer's text: it is quoted without control characters, at
+    /// most 64 characters of it.
+    public static func unknownLogLine(title: String, peerAddress: String?) -> String {
+        let shown = String(String.UnicodeScalarView(title.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.prefix(64)))
+        return "DICOM listener: C-MOVE from \(peerText(peerAddress)) refused: no active DICOM node of Preferences > Locations "
+            + "has the AE title or the name \"\(shown)\" (a node only found through Bonjour is not a destination)"
+    }
+
     /// What the log says of a move destination that more than one node has
     /// as its AE title: how many have it, the address of the peer that asked,
     /// and the node the C-MOVE goes to (its name, host and port). Nil when the
@@ -232,11 +295,10 @@ public enum MoveDestinationRule {
     public static func ambiguityLogLine(title: String, choice: Choice, peerAddress: String?,
                                         nodeName: String?, host: String, port: Int) -> String? {
         guard choice.isAmbiguous else { return nil }
-        let peer = peerAddress.flatMap { $0.isEmpty ? nil : $0 } ?? "an unknown address"
         let used = choice.isAtPeerAddress ? "sent to the node at that address"
                                           : "no node with that title is at that address, sent to the first"
         return "DICOM listener: C-MOVE destination \"\(title)\" is the AE title of \(choice.nodesWithTitle) nodes; "
-            + "the peer that asked is at \(peer); \(used): \"\(nodeName ?? "")\" \(host):\(port)"
+            + "the peer that asked is at \(peerText(peerAddress)); \(used): \"\(nodeName ?? "")\" \(host):\(port)"
     }
 }
 

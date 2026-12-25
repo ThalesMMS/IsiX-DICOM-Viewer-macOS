@@ -14,6 +14,9 @@ import AppKit
 final class ViewerSeriesListState: @unchecked Sendable {
     /// The pending scroll of the other viewers' lists after this one's scrolled.
     var scrollSyncTimer: Timer?
+    /// The pane of the split view the list was placed in last. Kept here and
+    /// not by the presenter, which is made again for each call.
+    weak var dock: NSView?
 }
 
 extension ViewerController {
@@ -52,5 +55,9 @@ extension ViewerController {
     var horos_scrollSyncTimer: Timer? {
         get { seriesListState.scrollSyncTimer }
         set { seriesListState.scrollSyncTimer = newValue }
+    }
+    var horos_seriesListDock: NSView? {
+        get { seriesListState.dock }
+        set { seriesListState.dock = newValue }
     }
 }

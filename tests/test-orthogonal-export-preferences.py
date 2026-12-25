@@ -23,7 +23,9 @@ graphics without bars, the bars being hidden for the process only and the
 level of annotations left as the user's wherever the preference is read, so
 that the views of another viewer never change nor are drawn again; afterwards
 the views of the export are as before, also when the capture raised, and the
-exception reaches the caller. The capture of the endoscopy's planes, which
+exception reaches the caller. A view of the orthogonal MPR alone is written with
+the thickness, the location and the position of the slab it is shown through,
+and the views side by side with none. The capture of the endoscopy's planes, which
 keeps the user's bars, goes through the same type.
 
 The text of these captures and of the web portal's, which turns smart cropping
@@ -128,6 +130,8 @@ class DCMView: NSView {
     /// The display preferences every view draws with.
     static func setDefaults() { CLUTBARS = Int32(truncatingIfNeeded: controlled[ViewerPreferences.clutBars]) }
 
+    /// The origin of the image shown, which the capture gives.
+    static let origin: [Float] = [1, 2, 3]
     func getWLWW(_ level: UnsafeMutablePointer<Float>, _ width: UnsafeMutablePointer<Float>) { level.pointee = 40; width.pointee = 400 }
     func orientationCorrected(toView orientation: UnsafeMutablePointer<Float>) {}
 
@@ -159,8 +163,10 @@ class DCMView: NSView {
     func getRawPixelsViewWidth(_ width: UnsafeMutablePointer<Int>, height: UnsafeMutablePointer<Int>, spp: UnsafeMutablePointer<Int>,
                                bpp: UnsafeMutablePointer<Int>, screenCapture: Bool, force8bits: Bool, removeGraphical: Bool, squarePixels: Bool,
                                allowSmartCropping: Bool, origin: UnsafeMutablePointer<Float>, spacing: UnsafeMutablePointer<Float>,
-                               offset: UnsafeMutablePointer<Int32>, isSigned: UnsafeMutablePointer<ObjCBool>) -> UnsafeMutablePointer<UInt8>? {
-        captured([self], width, height, spp, bpp)
+                               offset: UnsafeMutablePointer<Int32>, isSigned: UnsafeMutablePointer<ObjCBool>,
+                               sampleScale: CaptureSampleScale) -> UnsafeMutablePointer<UInt8>? {
+        for axis in 0..<3 { origin[axis] = DCMView.origin[axis] }
+        return captured([self], width, height, spp, bpp)
     }
 }
 
@@ -185,16 +191,36 @@ final class ViewerController {
     func imageView() -> DCMView? { nil }
 }
 
+/// The scale a capture leaves for the export, whose samples here have none.
+final class CaptureSampleScale {
+    let slope: Float = 1, valuesAreSUV = false
+    init(source: DCMPix?) {}
+}
+
+/// The slab a view is shown through: its middle is 10 mm from the image shown, along each axis.
+enum SyncedSlab {
+    static func place(_ origin: inout [Float], of view: DCMView?) -> (thickness: Double, location: Float) {
+        for axis in 0..<3 { origin[axis] += 10 }
+        return (20.5, 42)
+    }
+}
+
+/// What the last export wrote of the place of its picture.
+struct Written: Equatable { var thickness: Double?, location: Float?, position: [Float]? }
+nonisolated(unsafe) var written = Written()
+
 final class DICOMExport {
+    var valuesAreSUV = false
+    func setUnit(of shown: [DCMPix?]) {}
     func setSourceFile(_ path: String?) {}
     func setSeriesDescription(_ description: String?) {}
     func setSlope(_ slope: Float) {}
-    func setDefaultWWWL(_ width: Int, _ level: Int) {}
+    func setDefaultWindow(width: Float, level: Float) {}
     func setPixelSpacing(_ x: Float, _ y: Float) {}
-    func setSliceThickness(_ thickness: Double) {}
-    func setSlicePosition(_ position: Float) {}
+    func setSliceThickness(_ thickness: Double) { written.thickness = thickness }
+    func setSlicePosition(_ position: Float) { written.location = position }
     func setOrientation(_ orientation: UnsafeMutablePointer<Float>) {}
-    func setPosition(_ position: UnsafeMutablePointer<Float>) {}
+    func setPosition(_ position: UnsafeMutablePointer<Float>) { written.position = (0..<3).map { position[$0] } }
     func setPixelData(_ data: UnsafeMutablePointer<UInt8>, samplesPerPixel: Int32, bitsPerSample: Int32, width: Int, height: Int) -> Int { 0 }
     func setSigned(_ signed: Bool) {}
     func setOffset(_ offset: Int32) {}
@@ -215,10 +241,9 @@ final class OrthogonalFusionSlice {
     var origin: [NSNumber] = [], spacing: [NSNumber] = [], orientation: [NSNumber] = []
     var pixelRGB = Data()
 }
-func HorosFusionLayerFromView(_ view: DCMView?) -> FusionLayer? { nil }
-func HorosPETFusionLUT() -> Data { Data() }
+func HorosFusionLayersShown(in view: DCMView?) -> (image: FusionLayer, fused: FusionLayer?)? { nil }
 enum OrthogonalFusionSliceExport {
-    static func slice(fromPrimary: FusionLayer, secondary: FusionLayer?, lut: Data, blendingFactor: Double, instanceNumber: Int) -> OrthogonalFusionSlice? { nil }
+    static func slice(showing image: FusionLayer, under fused: FusionLayer?) -> OrthogonalFusionSlice? { nil }
 }
 
 func addObject(_ array: NSMutableArray?, _ object: Any?) { if let object { array?.add(object) } }
@@ -289,7 +314,7 @@ for (kept, launched) in [(true, false), (false, false), (true, true), (false, tr
         before = stored()
         let what = "\(viewerName), \(result.rawValue), all views \(allViews), stored \(kept), level given at launch \(launched), level \(level), bars \(bars)"
         check(keys.allSatisfy { (before[$0] != nil) == kept }, "the case is set up: " + what)
-        outcome = result; seen = []; alerts = 0
+        outcome = result; seen = []; alerts = 0; written = Written()
 
         // A viewer that is not the one exporting: its views are not the export's.
         others = [DCMView(), DCMView()]
@@ -312,6 +337,12 @@ for (kept, launched) in [(true, false), (false, false), (true, true), (false, tr
 
         check((raised != nil) == (result == .raised) && (file?["file"] as? String == "/exported.dcm") == (result == .written)
               && alerts == (result == .unwritten ? 1 : 0), "the export ends as the case says: raised \(raised != nil), file \(file != nil), alerts \(alerts): " + what)
+
+        // A view of the MPR alone is written in the plane of its slab; the views side by side lie in none.
+        if viewerName == "orthogonal MPR" && result == .written {
+            check(written == (allViews ? Written() : Written(thickness: 20.5, location: 42, position: [11, 12, 13])),
+                  "the picture says the place of the slab of its view: \(written): " + what)
+        }
 
         // While it works, the views of the export draw the graphics alone, without bars.
         check(seen.count == 1, "one capture is made: \(seen.count): " + what)

@@ -40,7 +40,6 @@
 import Cocoa
 import IsiXInstallation
 import IsiXPreferences
-import Synchronization
 
 /// The preferences as the application starts with them: the factory settings
 /// registered beneath the user's own, the offer to reset them all, and the
@@ -64,7 +63,10 @@ enum ApplicationPreferencesSetup {
         #if !DEBUG
         LayoutDebuggingDefaults.adoptForThisProcessOnly(false)
         #else
-        LayoutDebuggingDefaults.adoptForThisProcessOnly(true)
+        // On macOS 27 the visualizer can crash AppKit at quit after a
+        // preferences search. Keep constraint logging and explicit launch
+        // arguments available without creating the overlay by default.
+        LayoutDebuggingDefaults.adoptForThisProcessOnly(ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27)
         #endif
         if let layoutDebugging = LayoutDebuggingDefaults.reportForCurrentProcess() {
             NSLog("%@", layoutDebugging as NSString)
@@ -82,13 +84,13 @@ enum ApplicationPreferencesSetup {
             let result = HorosAlertPanel.runInformational(title: NSLocalizedString("Reset Preferences", comment: ""), message: NSLocalizedString("Are you sure you want to reset ALL preferences of IsiX DICOM Viewer? All the preferences will be reseted to their default values.", comment: ""), defaultButton: NSLocalizedString("Cancel", comment: ""), alternateButton: NSLocalizedString("OK", comment: ""), otherButton: nil)
 
             if result == HorosAlertPanel.alternateResponse {
-                for key in preferences.dictionaryRepresentation().keys {
-                    preferences.removeObject(forKey: key)
-                }
+                PreferenceTransfer.reset(preferences)
                 preferences.synchronize()
             }
         }
 
+        // First: what the steps below store marks an installation as launched.
+        migrateListenerQueryScope()
         LaunchPreferenceMigrations.applyFixedValues(in: preferences)
         LaunchPreferenceMigrations.migrateAutoClean(in: preferences)
         // Before a database is opened: the studies it holds were added before.
@@ -111,13 +113,26 @@ enum ApplicationPreferencesSetup {
         #endif
         DatabaseFirstUse.prepare(alternateDefault: alternateDatabaseDefault, currentDatabaseVersion: CurrentDatabaseVersion)
 
-        giveForThisLaunch(LaunchPreferenceMigrations.copyDefaultDatabaseLocation(in: preferences))
+        launchOnlyValues.give(LaunchPreferenceMigrations.copyDefaultDatabaseLocation(in: preferences))
         #if MACAPPSTORE
         let defaultDatabasePath = NSLocalizedString("(Application storage)", comment: "")
         #else
         let defaultDatabasePath = NSLocalizedString("(Current User Documents folder)", comment: "")
         #endif
         LaunchPreferenceMigrations.applySessionValues(in: preferences, defaultDatabasePath: defaultDatabasePath)
+    }
+
+    /// Whose queries the DICOM listener answers, stored the first time a launch
+    /// finds no choice: the nodes of Locations for a new installation, any
+    /// address, as before, for one that had launched (ListenerQueryScopeMigration).
+    /// Only the user's own values count, as in `migrateLinkSupport`.
+    private static func migrateListenerQueryScope() {
+        let stored = Bundle.main.bundleIdentifier.flatMap { preferences.persistentDomain(forName: $0) } ?? [:]
+        guard let scope = ListenerQueryScopeMigration.scope(toStoreIn: stored) else { return }
+        preferences.set(scope.rawValue, for: NetworkPreferences.listenerQueryScope)
+        if scope == .anyAddress {
+            NSLog("DICOM listener: this installation answered the queries of any address, and keeps answering them (Preferences > Listener > Answer queries from)")
+        }
     }
 
     /// Who the XML-RPC server answers, in the one key later versions keep it
@@ -143,33 +158,31 @@ enum ApplicationPreferencesSetup {
     /// The default database is the one opened: the one chosen at first use,
     /// and the one the database window opens as it is made.
     static func useDefaultDatabaseLocation() {
-        giveForThisLaunch(LaunchPreferenceMigrations.copyDefaultDatabaseLocation(in: preferences))
+        launchOnlyValues.give(LaunchPreferenceMigrations.copyDefaultDatabaseLocation(in: preferences))
     }
 
     /// The database of the Documents folder, when the location to open cannot
-    /// be reached: stored as the location from now on, or for this launch
-    /// alone when the launch was given its location. Asked by the launch and
-    /// by +[DicomDatabase defaultBaseDirPath], from whichever thread.
+    /// be reached: for this launch alone, the stored location staying as it is.
+    /// Asked by the launch and by +[DicomDatabase defaultBaseDirPath], from
+    /// whichever thread.
     nonisolated static func fallBackToDocumentsDatabase() {
-        giveForThisLaunch(LaunchPreferenceMigrations.fallBackToDocumentsDatabase(in: preferences))
-    }
-
-    /// One merge into the argument domain at a time: each reads the domain
-    /// and sets it back whole.
-    nonisolated private static let argumentDomainMerge = Mutex(())
-
-    /// The location this launch opens without storing it, when it was given
-    /// a default alone or Documents stands in for a location it was given:
-    /// merged into the argument domain, which lives as long as the process.
-    /// Replacing that domain would drop the arguments the launch was given.
-    nonisolated private static func giveForThisLaunch(_ values: [String: Any]) {
-        guard !values.isEmpty else { return }
-        argumentDomainMerge.withLock { _ in
-            var arguments = preferences.volatileDomain(forName: UserDefaults.argumentDomain)
-            arguments.merge(values) { _, given in given }
-            preferences.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+        if preferences[DatabasePreferences.erasesEntireDatabaseAtStartup] {
+            NSLog("******** the configured database, in %@, is not available: the erasing of the entire database at each startup is suspended for this launch, and the database of the Documents folder is kept",
+                  (preferences[DatabasePreferences.location].folder ?? "(null)") as NSString)
         }
+        launchOnlyValues.lend(LaunchPreferenceMigrations.fallBackToDocumentsDatabase())
     }
+
+    /// The user is about to choose a database location: Documents no longer
+    /// stands in for one that could not be reached, and would hide the choice.
+    /// The erasing at startup stays suspended: this start is over.
+    static func endDocumentsStandIn() {
+        launchOnlyValues.takeBack([DatabasePreferences.databaseLocation.name, DatabasePreferences.defaultDatabaseLocation.name])
+    }
+
+    /// The location this launch opens without storing it, when it was given a
+    /// default alone or Documents stands in for one out of reach.
+    nonisolated private static let launchOnlyValues = LaunchOnlyValues(in: preferences)
 
     /// The presets of the virtual endoscopy, once the plugins are loaded.
     static func addPresets() {
@@ -177,8 +190,8 @@ enum ApplicationPreferencesSetup {
     }
 
     /// As the launch finishes: the remembered sources in temporary places are
-    /// forgotten, the time zone of the first launch is kept, and the copy
-    /// "if on CD" becomes the copy that asks.
+    /// forgotten, as is the last query of the Query window, the time zone of the
+    /// first launch is kept, and the copy "if on CD" becomes the copy that asks.
     static func migrateAtLaunch() {
         // One rule, in SourceLocation, says where the system empties folders on
         // its own: macOS puts the per-user temporary directory under
@@ -187,6 +200,7 @@ enum ApplicationPreferencesSetup {
         for dropped in LaunchPreferenceMigrations.forgetTemporarySources(in: preferences, isTemporary: { SourceLocation.isTemporaryLocation($0) }) {
             NSLog("---- sources: forgetting %@; it is in a temporary location, not a database to come back to", dropped as NSString)
         }
+        LaunchPreferenceMigrations.forgetLastQuery(in: preferences)
         LaunchPreferenceMigrations.recordTimeZone(in: preferences, secondsFromGMT: NSTimeZone.local.secondsFromGMT())
         LaunchPreferenceMigrations.migrateCopyToDatabaseMode(in: preferences)
     }

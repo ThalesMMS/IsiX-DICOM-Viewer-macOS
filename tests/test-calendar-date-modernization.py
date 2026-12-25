@@ -185,6 +185,20 @@ check(DICOMCalendarDate(string: "20261004256015", calendarFormat: "%Y%m%d%H%M%S"
 let dicomdirTime = NSDate.date(withYYYYMMDD: "20261004", hhmmss: "103015.123456") as? Date
 check(dicomdirTime != nil && abs(dicomdirTime!.timeIntervalSince(wholeSeconds) - 0.123456) < 1e-6, "DICOMDIR fractional time")
 check(NSDate.date(withYYYYMMDD: "20261004", hhmmss: "103015") as? Date == wholeSeconds, "DICOMDIR whole seconds")
+// The two readers of the app agree on the days and the hours the clock skipped,
+// and on what is no day and no time.
+for (zone, day, time) in [("America/Sao_Paulo", "19851102", "003000"), ("Europe/Rome", "19790527", "001500"), ("America/New_York", "20240310", "023000")] {
+    NSTimeZone.default = TimeZone(identifier: zone)!
+    let dayRead = NSDate.date(withYYYYMMDD: day as NSString, hhmmss: nil) as? Date
+    check(dayRead != nil && dayRead == DICOMCalendarDate.dicomDate(day) as Date?, "\(day) by both readers in \(zone)")
+    check(HorosDateString(dayRead, "%Y%m%d") == day, "\(day) keeps its day in \(zone)")
+    let timeRead = NSDate.date(withYYYYMMDD: day as NSString, hhmmss: time as NSString) as? Date
+    check(timeRead != nil && timeRead == studyInstant(day, time), "\(day) \(time) by both readers in \(zone)")
+    if zone == "America/New_York" { check(HorosDateString(timeRead, "%Y%m%d%H%M%S") == "20240310033000", "02:30 is read as 03:30") }
+    check(NSDate.date(withYYYYMMDD: "20230231", hhmmss: nil) == nil && DICOMCalendarDate.dicomDate("20230231") == nil, "20230231 is no day")
+    check(NSDate.date(withYYYYMMDD: "20240229", hhmmss: "251010") == nil && studyInstant("20240229", "251010") == nil, "25 is no hour")
+}
+NSTimeZone.default = TimeZone(identifier: "America/New_York")!
 var years = 0, months = 0, days = 0
 HorosDicomStudyYearsMonthsDays(parsed("20250301120000") as Date, parsed("20240229120000") as Date, &years, &months, &days)
 check(years == 1 && months == 0 && days == 1, "age calculation at leap year boundary")

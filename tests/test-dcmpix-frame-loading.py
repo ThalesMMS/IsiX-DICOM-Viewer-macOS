@@ -3,8 +3,7 @@
 
 The frame loading of `-[DCMPix loadDICOMWithDCMTK]` - the photometric
 interpretation, the sign extension of 12-bit samples, 8 to 16 bits, RGB to
-ARGB, the modality LUT to float, 32-bit integers, overlays burnt in, short and
-empty frames and an object without Pixel Data - moved from DCMPix.m to the
+ARGB, the modality LUT to float, 32-bit integers, short and empty frames and an object without Pixel Data - moved from DCMPix.m to the
 IsiXImaging module, with DCMPix delegating to it. The decoders stay where
 they are: the module is handed the frame they decoded.
 
@@ -87,11 +86,23 @@ def frames(*hexes, syntax=None):
 N = W * H
 GREY12 = ramp(N, 0, 97, 4096)
 SIGNED12 = [v & 0x0FFF for v in ramp(N, -2048, 89, 4096)]
+VOI_BYTES = ramp(N, 0, 37, 256)
+VOI_CHECKSUM = 0
+for sample in VOI_BYTES:
+    VOI_CHECKSUM = (VOI_CHECKSUM * 31 + sample) & 0xFFFFFFFFFFFFFFFF
+COLOUR_WITH_WINDOW = {
+    'window-rgb': {'PhotometricInterpretation': 'RGB', 'SamplesperPixel': 3},
+    'window-ybr': {'PhotometricInterpretation': 'YBR_FULL', 'SamplesperPixel': 3},
+    'window-palette': {'PhotometricInterpretation': 'PALETTE COLOR', 'SamplesperPixel': 1},
+}
+PALETTE_HALF = ramp(N // 2 * 3, 2, 5, 256) + [0] * (N // 2 * 3)
 FIXTURES = [
     fixture('ct-unsigned', {'PhotometricInterpretation': 'MONOCHROME2', 'SamplesperPixel': 1, 'PixelData': frames(u16(GREY12))},
             bitsStored=12, slope=1, offset=-1024, savedWL=40, savedWW=400),
     fixture('ct-signed-12', {'PhotometricInterpretation': 'MONOCHROME2', 'PixelData': frames(u16(SIGNED12))},
             bitsStored=12, isSigned=True, slope=1, offset=0),
+    fixture('high-bit-15', {'PhotometricInterpretation': 'MONOCHROME2', 'HighBit': 15, 'PixelData': frames(u16([v << 4 for v in GREY12]))},
+            bitsStored=12, offset=-1024),
     fixture('ct-signed-16', {'PhotometricInterpretation': 'MONOCHROME2', 'PixelData': frames(s16([v - 30000 for v in ramp(N, 0, 1201, 60000)]))},
             isSigned=True, slope=0.5, offset=-10.25),
     fixture('mr-rescale', {'PhotometricInterpretation': 'MONOCHROME2', 'PixelData': frames(u16(ramp(N, 3, 1013, 65536)))},
@@ -114,14 +125,28 @@ FIXTURES = [
     fixture('rgb-888-short', {'PhotometricInterpretation': 'RGB', 'SamplesperPixel': 3, 'PixelData': frames(pack('B', ramp(N * 3 - 11, 1, 7, 256)))},
             bitsAllocated=8, bitsStored=8),
     fixture('rgb-16', {'PhotometricInterpretation': 'RGB', 'SamplesperPixel': 3, 'PixelData': frames(u16(ramp(N * 3, 300, 911, 65536)))}),
+    fixture('rgb-12', {'PhotometricInterpretation': 'RGB', 'SamplesperPixel': 3, 'PixelData': frames(u16(ramp(N * 3, 300, 911, 4096)))},
+            bitsStored=12),
     fixture('rgb-16-short', {'PhotometricInterpretation': 'RGB', 'SamplesperPixel': 3,
                              'PixelData': frames(u16(ramp(N * 3, 300, 911, 65536)) + '00' * 0)}, h=H + 1),
     fixture('ybr', {'PhotometricInterpretation': 'YBR_FULL_422', 'SamplesperPixel': 3, 'PixelData': frames(pack('B', ramp(N * 3, 9, 13, 256)))},
             bitsAllocated=8, bitsStored=8, planar=1),
     fixture('palette', {'PhotometricInterpretation': 'PALETTE COLOR', 'SamplesperPixel': 1, 'PixelData': frames(pack('B', ramp(N * 3, 2, 5, 256)))}),
+    # The parser looks the indices up into a whole frame, black past the last of them.
+    fixture('palette-short', {'PhotometricInterpretation': 'PALETTE COLOR', 'SamplesperPixel': 1,
+                              'PixelData': dict(frames(pack('B', PALETTE_HALF)), shortIndices=[N // 2, N])}, bitsAllocated=8, bitsStored=8),
+    fixture('palette-empty', {'PhotometricInterpretation': 'PALETTE COLOR', 'SamplesperPixel': 1,
+                              'PixelData': dict(frames('00' * (N * 3)), shortIndices=[0, N])}, bitsAllocated=8, bitsStored=8),
     fixture('rgb-says-one-sample', {'PhotometricInterpretation': 'RGB', 'SamplesperPixel': 1, 'PixelData': frames(u16(GREY12))}),
     fixture('no-photometric', {'SamplesperPixel': 1, 'PixelData': frames(u16(GREY12))}),
     fixture('no-photometric-no-samples', {'PixelData': frames(u16(GREY12))}),
+    # A window is for grey values: what the object states of a colour frame is
+    # dropped, and what a header that contradicts itself states of a grey one kept.
+    *[fixture(name, dict(dataset, PixelData=frames(pack('B', ramp(N * 3, 1, 7, 256)))), bitsAllocated=8, bitsStored=8, savedWL=40, savedWW=400)
+      for name, dataset in COLOUR_WITH_WINDOW.items()],
+    fixture('window-rgb-one-sample', {'PhotometricInterpretation': 'RGB', 'SamplesperPixel': 1, 'PixelData': frames(u16(GREY12))},
+            savedWL=40, savedWW=400),
+    fixture('window-monochrome1', {'PhotometricInterpretation': 'MONOCHROME1', 'PixelData': frames(u16(GREY12))}, savedWL=40, savedWW=400),
     fixture('int32-signed', {'PhotometricInterpretation': 'MONOCHROME2', 'PixelRepresentation': 1,
                              'PixelData': frames(pack('i', [v - 4000000 for v in ramp(N, 0, 170001, 8000000)]))},
             bitsAllocated=32, bitsStored=32, isSigned=True, slope=0.001, offset=-3),
@@ -158,7 +183,7 @@ FIXTURES = [
     fixture('voi-lut', {'PhotometricInterpretation': 'MONOCHROME2', 'PixelData': frames(u16(GREY12))}, bitsStored=12, globals_={'voiLUT': True}),
     fixture('voi-lut-signed', {'PhotometricInterpretation': 'MONOCHROME2', 'PixelData': frames(u16(SIGNED12))}, bitsStored=12, isSigned=True,
             globals_={'voiLUT': True}),
-    fixture('voi-lut-8', {'PhotometricInterpretation': 'MONOCHROME2', 'PixelData': frames(pack('B', ramp(N, 0, 37, 256)))},
+    fixture('voi-lut-8', {'PhotometricInterpretation': 'MONOCHROME2', 'PixelData': frames(pack('B', VOI_BYTES))},
             bitsAllocated=8, bitsStored=8, globals_={'voiLUT': True}),
     fixture('voi-lut-short', {'PhotometricInterpretation': 'MONOCHROME2', 'PixelData': frames(u16(GREY12[:-3]))}, globals_={'voiLUT': True}),
     fixture('misaligned-ct', {'PhotometricInterpretation': 'MONOCHROME2', 'PixelData': dict(frames(u16(GREY12)), misaligned=True)},
@@ -202,11 +227,29 @@ FIXTURES = [
 # The fixtures whose Objective-C result depended on memory past the frame.
 UNDEFINED_BEFORE = {'int32-short', 'int32-empty'}
 
+def hexf(v):
+    text = float.hex(float(v))
+    mantissa, exponent = text.split('p')
+    if '.' in mantissa:
+        mantissa = mantissa.rstrip('0').rstrip('.')
+    return mantissa + 'p' + exponent
+
+
+def single(v):
+    return struct.unpack('f', struct.pack('f', float(v)))[0]
+
+
 # Where this checkout corrects the Objective-C loading on purpose: the fields
 # allowed to differ, each with a check of the reference's value and this
 # checkout's; the reference has to show the fault the case covers. The log of
 # a corrected fixture may differ as well.
 CORRECTED = {
+    # The full byte frame used to skip VOI because the length check counted
+    # the two bytes per sample after widening, rather than the one on disk.
+    'voi-lut-8': {
+        'buffer': lambda old, new: old == [hexf(v) for v in VOI_BYTES] and new == [hexf(v ^ 5) for v in VOI_BYTES],
+        'voi': lambda old, new: old == [] and new == [VOI_CHECKSUM],
+    },
     # The frame index was copied into a short: frame 32 768 was asked for as
     # -32 768, which the decoder has not, and the frame was shown empty.
     'frame-32768': {
@@ -214,6 +257,62 @@ CORRECTED = {
         'reason': lambda old, new: old == 'empty frame -32768' and new is None,
     },
 }
+
+# A colour of more than eight bits was shown by its low byte, which begins
+# again every 256 levels; it is shown by its most significant one.
+RGB16 = ramp(N * 3, 300, 911, 65536)
+RGB12 = ramp(N * 3, 300, 911, 4096)
+
+
+def argb(samples, shift):
+    return ''.join('ff%02x%02x%02x' % tuple(v >> shift & 0xFF for v in samples[3 * i:3 * i + 3]) for i in range(N))
+
+
+for name, samples, shift in (('rgb-16', RGB16, 8), ('misaligned-rgb-16', RGB16, 8), ('rgb-12', RGB12, 4)):
+    CORRECTED[name] = {'buffer': lambda old, new, samples=samples, shift=shift: old == argb(samples, 0) and new == argb(samples, shift)}
+
+# A palette frame with fewer indices than pixels was black past them, or all of
+# it, and nothing said so.
+CORRECTED['palette-short'] = {'reason': lambda old, new: old is None and new == 'short %d of %d' % (N // 2, N)}
+CORRECTED['palette-empty'] = {'reason': lambda old, new: old is None and new == 'empty frame 0'}
+
+# High Bit was not read: samples stored in the high part of their words were
+# shown as the whole words.
+CORRECTED['high-bit-15'] = {
+    'buffer': lambda old, new: old == [hexf(v * 16 - 1024) for v in GREY12] and new == [hexf(v - 1024) for v in GREY12],
+}
+
+# The window a colour object states was given to each of its channels.
+for name in COLOUR_WITH_WINDOW:
+    CORRECTED[name] = {'flags': lambda old, new: old[6:] == [hexf(40), hexf(400)] and new == old[:6] + [hexf(0), hexf(0)],
+                       'replacedWindow': lambda old, new: old is None and new == [hexf(40), hexf(400)]}
+
+
+def overlaid(plain, places, value):
+    """`plain`, one item a pixel, with `value` at each (x, y) of `places`."""
+    pixels = list(plain)
+    for x, y in places:
+        pixels[y * W + x] = value
+    return pixels
+
+
+# The overlays were written in the image's own samples, at the top of the
+# stored range, and measured there as tissue. The image holds the values of the
+# file now, and the overlays are a layer over it (OverlayLayer).
+OVERLAID = {
+    'overlay-grey': ([hexf(single(v * 2 - 7)) for v in GREY12], [(2, 1), (3, 2), (5, 3), (7, 5)], hexf(4096 * 2 - 7)),
+    'overlay-inverse': ([hexf(v - 9) for v in GREY12], [(0, 1)], hexf(-9)),
+    'overlay-rgb': (['ff%02x%02x%02x' % tuple(ramp(N * 3, 1, 7, 256)[3 * i:3 * i + 3]) for i in range(N)], [(2, 1), (3, 1), (2, 2)], 'ffffffff'),
+}
+
+
+def values_of_the_file(plain, places, value):
+    joined = (lambda pixels: ''.join(pixels)) if value == 'ffffffff' else list
+    return {'buffer': lambda old, new: old == joined(overlaid(plain, places, value)) and new == joined(plain)}
+
+
+for name, case in OVERLAID.items():
+    CORRECTED[name] = values_of_the_file(*case)
 
 failures = []
 
@@ -233,18 +332,6 @@ def state(states, name):
     return next(s['state'] for s in states if s['fixture'] == name)
 
 
-def hexf(v):
-    text = float.hex(float(v))
-    mantissa, exponent = text.split('p')
-    if '.' in mantissa:
-        mantissa = mantissa.rstrip('0').rstrip('.')
-    return mantissa + 'p' + exponent
-
-
-def single(v):
-    return struct.unpack('f', struct.pack('f', float(v)))[0]
-
-
 def expect(condition, message):
     if not condition:
         failures.append(message)
@@ -254,6 +341,9 @@ def check_expectations(states, delegates):
     ct = state(states, 'ct-unsigned')
     expect(ct['buffer'] == [hexf(v - 1024) for v in GREY12], 'the unsigned CT is %r' % ct['buffer'][:4])
     expect(ct['flags'][:2] == [0, 0] and ct['flags'][6:] == [hexf(40), hexf(400)], 'the CT flags are %r' % ct['flags'])
+    if delegates:
+        high = state(states, 'high-bit-15')
+        expect(high['buffer'] == ct['buffer'], 'the CT stored in the high bits is %r' % high['buffer'][:4])
     signed = state(states, 'ct-signed-12')
     expect(signed['buffer'] == [hexf(v - 4096 if v >= 2048 else v) for v in SIGNED12], 'the 12-bit signed CT is %r' % signed['buffer'][:4])
     mono1 = state(states, 'monochrome1')
@@ -271,13 +361,28 @@ def check_expectations(states, delegates):
     source = ramp(N * 3, 1, 7, 256)
     expect(rgb['flags'][0] == 1 and rgb['buffer'] == ''.join('ff%02x%02x%02x' % tuple(source[3 * i:3 * i + 3]) for i in range(N)),
            'the RGB frame is %r' % rgb['buffer'][:24])
-    rgb16 = state(states, 'rgb-16')
-    source = ramp(N * 3, 300, 911, 65536)
-    expect(rgb16['buffer'] == ''.join('ff%02x%02x%02x' % tuple(v & 0xFF for v in source[3 * i:3 * i + 3]) for i in range(N)),
-           'the 16-bit RGB frame is %r' % rgb16['buffer'][:24])
+    for name, samples, shift in (('rgb-16', RGB16, 8), ('rgb-12', RGB12, 4)):
+        expect(state(states, name)['buffer'] == argb(samples, shift if delegates else 0),
+               'the %s frame is %r' % (name, state(states, name)['buffer'][:24]))
     expect(state(states, 'ybr')['flags'][5] == 0, 'YBR kept its planar configuration')
     expect(state(states, 'palette')['flags'][0] == 1 and state(states, 'palette')['flags'][2] == 8, 'a palette frame is not colour')
+    expect(state(states, 'palette')['reason'] is None, 'a whole palette frame is called %r' % state(states, 'palette')['reason'])
+    if delegates:
+        for name, samples, reason in (('palette-short', PALETTE_HALF, 'short %d of %d' % (N // 2, N)), ('palette-empty', [0] * (N * 3), 'empty frame 0')):
+            palette = state(states, name)
+            expect(palette['flags'][0] == 1 and palette['buffer'] == argb(samples, 0) and palette['reason'] == reason,
+                   '%s is %r %r %r' % (name, palette['flags'][0], palette['buffer'][:24], palette['reason']))
     expect(state(states, 'rgb-says-one-sample')['flags'][0] == 0, 'one sample per pixel was read as colour')
+    if delegates:
+        for name in COLOUR_WITH_WINDOW:
+            colour = state(states, name)
+            expect(colour['flags'][0] == 1 and colour['flags'][6:] == [hexf(0), hexf(0)] and colour['buffer'] == rgb['buffer'],
+                   '%s is shown through the window of its header: %r' % (name, colour['flags']))
+            expect(colour.get('replacedWindow') == [hexf(40), hexf(400)], '%s does not say which window of its file was left out' % name)
+    for name in ('window-rgb-one-sample', 'window-monochrome1'):
+        grey = state(states, name)
+        expect('replacedWindow' not in grey, '%s says its window was left out' % name)
+        expect(grey['flags'][0] == 0 and grey['flags'][6:] == [hexf(40), hexf(400)], '%s lost its window: %r' % (name, grey['flags']))
     int32 = state(states, 'int32-signed')
     expect(int32['buffer'] == [hexf(single(v * single(0.001) - 3)) for v in [v - 4000000 for v in ramp(N, 0, 170001, 8000000)]], 'the 32-bit integers are %r'
            % int32['buffer'][:3])
@@ -287,15 +392,17 @@ def check_expectations(states, delegates):
            'an empty frame is not empty and named')
     expect(state(states, 'video-undecodable')['reason'] == 'the video stream cannot be decoded', 'an undecodable video was not named')
     expect(state(states, 'external-grey')['external'] and state(states, 'external-rgb')['external'], 'the series buffer was not used')
-    overlay = state(states, 'overlay-grey')
-    top = single(single(4096 * 2) - 7)
-    expect(overlay['buffer'][1 * W + 2] == hexf(top) and overlay['buffer'][2 * W + 3] == hexf(top) and overlay['buffer'][5 * W + 7] == hexf(top),
-           'the overlay is not burnt in: %r' % overlay['buffer'][W:2 * W])
-    expect(state(states, 'overlay-inverse')['buffer'][W] == hexf(-9), 'an inverted overlay is not at the offset')
+    for name, (plain, _, value) in OVERLAID.items():
+        expect(state(states, name)['buffer'] == (''.join(plain) if value == 'ffffffff' else plain),
+               '%s: the image does not hold the values of the file: %r' % (name, state(states, name)['buffer'][W:2 * W]))
     expect(state(states, 'overlay-off')['buffer'][0] == hexf(GREY12[0]), 'overlays were burnt in when turned off')
     expect(len(state(states, 'voi-lut')['voi']) == 1 and state(states, 'voi-lut')['buffer'][0] == hexf(GREY12[0] ^ 5),
            'the VOI LUT step did not run on the samples')
     expect(state(states, 'voi-lut-short')['voi'] == [], 'the VOI LUT ran on a short frame')
+    if delegates:
+        byte_frame = state(states, 'voi-lut-8')
+        expect(byte_frame['voi'] == [VOI_CHECKSUM] and byte_frame['buffer'] == [hexf(v ^ 5) for v in VOI_BYTES],
+               'the VOI LUT did not run on the widened byte frame')
     expect(state(states, 'rtdose')['originZ'] == hexf(-28.0), 'the RT dose frame is at %r' % state(states, 'rtdose')['originZ'])
     expect(state(states, 'rtdose-missing-offset')['raised'] == 'NSRangeException', 'a missing grid offset did not raise')
     expect(state(states, 'photometric-number')['raised'] == 'NSInvalidArgumentException', 'a photometric number did not raise')
@@ -358,15 +465,15 @@ with tempfile.TemporaryDirectory(prefix='horos-dcmpix-frames-') as directory:
             if new['fixture'] in UNDEFINED_BEFORE:
                 continue
             corrected = CORRECTED.get(new['fixture'], {})
-            differing = sorted(k for k in new['state'] if new['state'][k] != before['state'][k] and k not in corrected)
+            differing = sorted(k for k in new['state'] if new['state'][k] != before['state'].get(k) and k not in corrected)
             if differing:
                 failures.append('%s differs from %s in %s: %r against %r' % (
                     new['fixture'], reference[:12], differing,
                     {k: str(new['state'][k])[:300] for k in differing}, {k: str(before['state'][k])[:300] for k in differing}))
             for key, check in corrected.items():
-                if not check(before['state'][key], new['state'][key]):
+                if not check(before['state'].get(key), new['state'].get(key)):
                     failures.append('%s: the correction of %s does not hold against %s: %s, then %s' % (
-                        new['fixture'], key, reference[:12], str(before['state'][key])[:200], str(new['state'][key])[:200]))
+                        new['fixture'], key, reference[:12], str(before['state'].get(key))[:200], str(new['state'].get(key))[:200]))
         if len(states) != len(old_states):
             failures.append('%d states against %d' % (len(states), len(old_states)))
         logs, old_logs = without_corrected(logs), without_corrected(old_logs)

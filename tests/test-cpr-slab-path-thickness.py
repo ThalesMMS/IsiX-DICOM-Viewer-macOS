@@ -42,6 +42,22 @@ does a later call that brings back the path shown; a Reset (the toolbar's
 -showWindow:) that changed the path can still be undone, and the edits after
 the opening undo one at a time.
 
+An entry of the queue has every path of the window with its name, not only the
+one shown: an edit undone after another path was chosen went on under the name
+of that one, and Reset or Load Path threw away the paths the file did not
+have, which no undo brought back. They, New Path, Rename, Delete Path and the
+choice of a path each leave one entry; a file that lacks a name of the window
+is asked about first, and a Reset without a file leaves the paths alone.
+Vessel Analysis, which takes the path shown off the screen for new points,
+gives them a path of their own: they went on under the name of the path shown
+last, and a path chosen before a point was marked left that one empty.
+Load Path or a file dropped that is refused, and a Save Path that fails, say
+why, and change nothing; the opening, Reset, the close of the window and the
+selectors plug-ins call say nothing.
+The file is the one of the database the window opened in: a change of
+database, which lets go of the browser's before it closes the viewers, closed
+the window with no file to write to, and the paths traced were lost.
+
 A press in a plane put the planes' cameras on the undo queue as it began,
 whatever it did: a click that added a node left the cameras and the path, so
 each node took two Cmd-Z, one of which changed nothing, and a click that
@@ -70,6 +86,18 @@ or rolled 1° about their aim, the camera moving less than half a point,
 still leave one.
 What the plane's mouse down, mouse up and scrollWheel send the window is
 read from CPRMPRDCMView.swift.
+
+A move undone in another phase of a 4D series leaves the phase shown: the
+cameras of its entry take it, for the hidden view that renders the planes
+takes its phase from them. One undone or done again with another thickness of
+the slab leaves the thickness shown, about the middle of the slab of its time.
+
+A scroll over the curved view or over a section, and a drag of the slider of
+the angle, changed the path and left an entry at each event: one scroll took
+the whole queue, and the nodes added before could not be undone. Each leaves
+one entry now, the path before it, and an event that changes nothing leaves
+none and keeps the redo queue. The wheel of the three views is compiled from
+their sources.
 
 CPRCurvedPath is compiled as it is, with Nitrogen's N3BezierPath,
 HorosObjCException, CPRCenterlineImport and the rules of the slab's scale and
@@ -165,6 +193,8 @@ SWIFT_SOURCES = [
 RULES = [
     'Modules/IsiXImaging/Sources/ViewerReconstruction/ThickSlabSliderScale.swift',
     'Modules/IsiXImaging/Sources/ViewerReconstruction/SlabThicknessText.swift',
+    'Modules/IsiXImaging/Sources/ViewerReconstruction/UndoStepRun.swift',
+    'Modules/IsiXImaging/Sources/ViewerReconstruction/MPRPlaneRules.swift',
 ]
 HEADERS = [
     'Horos/Sources/CPRCurvedPath.h',
@@ -251,8 +281,10 @@ final class DCMPix {
     var pwidth = 0, pheight = 0
     var pixelSpacingX = 0.0, pixelSpacingY = 0.0, sliceInterval = 0.0, sliceThickness = 0.0
 }
+%(slab)s
 enum VolumeRenderingPreferences { static let superSampling = PreferenceKey<Float>(value: 1) }
-final class PreferenceStoreStandIn {
+protocol PreferenceStore { subscript<Value>(key: PreferenceKey<Value>) -> Value { get } }
+final class PreferenceStoreStandIn: PreferenceStore {
     subscript<Value>(key: PreferenceKey<Value>) -> Value { return key.value }
 }
 
@@ -267,7 +299,7 @@ final class Camera: NSObject, NSCopying {
     var focalPoint: Point3D? = Point3D(0, 0, 1)
     var viewUp: Point3D? = Point3D(0, 1, 0)
     var viewAngle: Float = 30, eyeAngle: Float = 2, parallelScale: Float = 120
-    var clippingRangeNear: Float = 0.5, clippingRangeFar: Float = 600, wl: Float = 40, ww: Float = 400
+    var clippingRangeNear: Float = 0.5, clippingRangeFar: Float = 600, wl: Float = 40, ww: Float = 400, movieIndexIn4D = 0
     func copy(with zone: NSZone? = nil) -> Any {
         let camera = Camera()
         camera.position = position.map { Point3D($0.x, $0.y, $0.z) }
@@ -275,9 +307,18 @@ final class Camera: NSObject, NSCopying {
         camera.viewUp = viewUp.map { Point3D($0.x, $0.y, $0.z) }
         (camera.viewAngle, camera.eyeAngle, camera.parallelScale) = (viewAngle, eyeAngle, parallelScale)
         (camera.clippingRangeNear, camera.clippingRangeFar, camera.wl, camera.ww) = (clippingRangeNear, clippingRangeFar, wl, ww)
+        camera.movieIndexIn4D = movieIndexIn4D
         return camera
     }
 }
+
+/// The deletions of ROIs, which tests/test-mpr-roi-deletion-undo.py runs.
+final class ReconstructionROIDeletion {
+    func undo(in window: Any) -> Bool { false }
+    func redo(in window: Any) -> Bool { false }
+}
+/// The windows of the planes and their cameras: tests/test-mpr-window-level-cameras.py runs them.
+enum ReconstructionWindowLevel { static func giveToCameras(of planes: [Any?]) {}; static func giveToCameras(of planes: [Any?], inVolumeRendering: Bool) {} }
 
 final class PixStandIn {
     func orientation(_ o: UnsafeMutablePointer<Float>) {
@@ -345,6 +386,48 @@ enum NSSound {
 
 %(curvedPathSet)s
 
+/// An event of the wheel over the curved view or over a section.
+struct WheelEvent {
+    var deltaY: CGFloat, modifierFlags: NSEvent.ModifierFlags = [], timestamp: TimeInterval
+}
+private func cMIN(_ a: CGFloat, _ b: CGFloat) -> CGFloat { return a < b ? a : b }
+private func cMAX(_ a: CGFloat, _ b: CGFloat) -> CGFloat { return a > b ? a : b }
+
+/// A view that shows the path in a picture, with the wheel of the class it is named for.
+class PictureStandIn: PathViewStandIn {
+    weak var cprController: CPRController?
+    var cprWindowController: CPRController? { cprController }
+    var _delegate: CPRController? { cprController }
+    let curDCM: DCMPix? = nil
+    var requests = 0
+    init(_ window: CPRController) { super.init(); cprController = window; curvedPath = window.curvedPath }
+    func _setNeedsNewRequest() { requests += 1 }
+    func _sendWillEditCurvedPath() { cprController?.cprViewWillEditCurvedPath(self) }
+    func _sendDidEditCurvedPath() { cprController?.cprViewDidEditCurvedPath(self) }
+    func _pushBezierPath(_ distance: CGFloat) { _curvedPath?.moveNode(at: 0, to: N3VectorMake(0, 0, distance)) }
+    func scrollWheel(with theEvent: WheelEvent) {}
+}
+final class StraightenedStandIn: PictureStandIn {
+    override func scrollWheel(with theEvent: WheelEvent)
+%(straightenedWheel)s
+    func _wheelStep(_ adjustment: CurvedPathAdjustment, _ event: WheelEvent, _ change: () -> Void)
+%(straightenedStep)s
+}
+final class StretchedStandIn: PictureStandIn {
+    override func scrollWheel(with theEvent: WheelEvent)
+%(stretchedWheel)s
+    func _wheelStep(_ adjustment: CurvedPathAdjustment, _ event: WheelEvent, _ change: () -> Void)
+%(stretchedStep)s
+}
+final class SectionStandIn: PictureStandIn {
+    override func scrollWheel(with theEvent: WheelEvent)
+%(sectionWheel)s
+    func _wheelStep(_ adjustment: CurvedPathAdjustment, _ event: WheelEvent, _ change: () -> Void)
+%(sectionStep)s
+}
+
+%(fileProblem)s
+
 /// The window's paths, with the reading and the writing of their file as they are.
 final class CurvedPathLibrary {
     weak var controller: CPRController?
@@ -359,11 +442,66 @@ final class CurvedPathLibrary {
     static func path(from archive: Data) -> CPRCurvedPath?
 %(libraryPath)s
 
-    func save(toFile file: String?)
+    @discardableResult func save(toFile file: String?)%(saveResult)s
 %(librarySave)s
+
+    func savePaths(to file: String)
+%(savePaths)s
+
+    func importCenterline(fromFile file: String?) -> CurvedPathFileProblem?
+%(libraryImport)s
+
+    /// The sheets the window showed.
+    var told: [String] = []
+    func tell(_ title: String, _ reason: String) { told.append(title + ": " + reason) }
 
     func load(fromFile file: String?) -> Bool
 %(libraryLoad)s
+
+    typealias FilePaths = (paths: CurvedPathSet, shown: CPRCurvedPath)
+    static func read(_ file: String?) -> FilePaths?
+%(libraryRead)s
+
+    func storeShown()
+%(storeShown)s
+
+    func keepForUndo()
+%(keepForUndo)s
+
+    func bringBack(_ kept: CurvedPathSet)
+%(bringBack)s
+
+    func replacePaths(withFile file: String?) -> Bool
+%(replacePaths)s
+
+    func open(_ file: String)
+%(libraryOpen)s
+
+    func show(_ read: FilePaths)
+%(libraryShow)s
+
+    var shownPathName: String { paths.current?.name ?? "" }
+    func showPath(at index: Int)
+%(showPath)s
+
+    func addPath(named name: String)
+%(addPath)s
+
+    func renameShownPath(to name: String)
+%(renameShownPath)s
+
+    func beginPath()
+%(beginPath)s
+
+    func deleteShown(_ sender: Any?)
+%(deleteShown)s
+
+    /// The question before a file's paths go in place of the window's, answered with `replaces`.
+    var asked: [[String]] = [], replaces = true
+    func askToRemove(_ names: [String], then replace: @escaping () -> Void) {
+        asked.append(names)
+        if replaces { replace() }
+    }
 }
 
 /// The CPRController state the pieces read, with its methods as they are.
@@ -372,6 +510,9 @@ final class CPRController: NSObject {
 
     func showLoadedPath(_ newCurvedPath: CPRCurvedPath)
 %(showLoadedPath)s
+
+    func shows(_ path: CPRCurvedPath) -> Bool
+%(shows)s
 
     var _curvedPath: CPRCurvedPath? = CPRCurvedPath()
     var _clippingRangeThickness: Float = 0
@@ -383,6 +524,7 @@ final class CPRController: NSObject {
     var pressInPlane: (cameras: Any?, pathEntry: AnyObject?)?
     weak var queueTopAtPress: AnyObject?
     var wheelRun: (plane: CPRMPRDCMView, entry: AnyObject?)?
+    var pathSteps = UndoStepRun<CurvedPathAdjustment>()
     /// The redraws in full detail, by the plane each was for.
     var fullDetailRedraws: [CPRMPRDCMView] = []
     @objc func delayedFullLODRendering(_ sender: Any!) {
@@ -390,6 +532,7 @@ final class CPRController: NSObject {
         if let plane = sender as? CPRMPRDCMView { fullDetailRedraws.append(plane) }
     }
     var _clippingRangeMode: Int32 = 1 // MIP, as the window opens.
+    var _curMovieIndex: Int32 = 0
     var _delegateCurveViewDebuggingStorage: NSMutableArray?
     var isInitializing = false
     var thickSlabThinEnd = 1.0
@@ -491,6 +634,12 @@ final class CPRController: NSObject {
     func pushUndoEntry(_ entry: Any?)
 %(pushUndoEntry)s
 
+    func keepPathForUndo() -> AnyObject?
+%(keepPathForUndo)s
+
+    func setStraightenedCPRAngleValue(_ newAngle: Double)
+%(setStraightenedCPRAngleValue)s
+
     func planePressBegan()
 %(planePressBegan)s
 
@@ -521,6 +670,9 @@ final class CPRController: NSObject {
     func importPatientSpaceCenterline(fromFile path: String!) -> Bool
 %(importPatientSpaceCenterline)s
 
+    func showImportedCenterline(_ path: CPRCurvedPath)
+%(showImportedCenterline)s
+
     func restoreCurvedPath(savedIn file: String?)
 %(restoreCurvedPath)s
 
@@ -542,7 +694,28 @@ final class CPRController: NSObject {
     func cprViewDidEditCurvedPath(_ CPRMPRDCMView: Any!)
 %(cprViewDidEditCurvedPath)s
 
-    /// Vessel Analysis, off here: an edit of the path traces nothing.
+    /// The database the browser shows, asked for the folder of the path files.
+    final class Database { let folder: String; init(_ folder: String) { self.folder = folder }; func statesDirPath() -> String? { folder } }
+    final class Graph { var database: Database? }
+    static let browser = Graph()
+    var browserWindowGraph: Graph? { Self.browser }
+    func uniqueFilenameOfFirstFile() -> CVarArg { "1.2.840.1.dcm" as NSString }
+    var seriesPathFile: String?
+    func savedCurvedPathFile() -> String?
+%(savedCurvedPathFile)s
+
+    /// What the end of -showWindow: and the start of -windowWillClose: do with that file.
+    func opens()
+%(opening)s
+    func closes()
+%(closing)s
+
+    struct VesselAnalysisTrigger {}
+    var vesselAnalysis: VesselAnalysisTrigger?
+    func beginVesselAnalysis()
+%(beginVesselAnalysis)s
+
+    /// An edit of the path traces nothing here.
     func traceIfVesselAnalysisAsks() {}
 }
 
@@ -841,7 +1014,9 @@ ends: do {
 
 reopened: do {
     let window = openWindow()
+    window.curvedPathCreationMode = true
     window.loadBezierPathFromFile(thick)
+    expect(!window.curvedPathCreationMode, "loading a complete curve left the next click in drawing mode")
     shows(window, 100, "a reopened window whose path was saved at 100 mm")
     drawsShownSlab(window, "a reopened window whose path was saved at 100 mm")
     expect(window._curvedPath?.nodes.count == 3, "the reopened path has \(window._curvedPath?.nodes.count ?? 0) nodes, not 3")
@@ -920,6 +1095,242 @@ reset: do {
     drawsShownSlab(window, "the undo of a Reset")
 }
 
+/// The window with LAD (5 nodes), LCx (2) and RCA (3), the last one shown, each drawn after New Path.
+func threeVessels(saved file: String? = nil) -> CPRController {
+    let window = openWindow(saved: file), library = window.pathLibrary
+    for (name, vessel) in [("LAD", lad), ("LCx", lcx), ("RCA", rca)] {
+        library.addPath(named: name)
+        for node in vessel { drawNode(window, node, in: window.mprView2) }
+    }
+    return window
+}
+func line(_ count: Int, from x: CGFloat) -> [N3Vector] { return (0..<count).map { N3VectorMake(x + 10 * CGFloat($0), 3 * CGFloat($0 % 2), 2) } }
+let lad = line(5, from: 0), lcx = line(2, from: 100), rca = line(3, from: 200)
+
+/// The paths by name with the first place and the count of their nodes, the one shown as it is on the screen and marked.
+func vessels(_ window: CPRController) -> [String] {
+    let paths = window.pathLibrary.paths
+    return paths.entries.indices.map { index in
+        let shown = index == paths.selected
+        let path = shown ? window._curvedPath : CurvedPathLibrary.path(from: paths.entries[index].path)
+        let first = (path?.nodes.firstObject as? NSValue)?.n3VectorValue().x
+        return "\(paths.entries[index].name)\(shown ? "*" : ""): \(path?.nodes.count ?? -1) from \(first.map { String(Int($0)) } ?? "-")"
+    }
+}
+func expectVessels(_ window: CPRController, _ expected: [String], _ what: String) {
+    expect(vessels(window) == expected, "\(what): the paths are \(vessels(window)), not \(expected)")
+}
+let images = series(sliceInterval: 0.625, sliceThickness: 0.625, pixel: 1, volume: 282)
+
+/// Another path chosen, added, renamed or deleted, and a file loaded: one Cmd-Z brings back every path under its name.
+otherPathsUndone: do {
+    let window = threeVessels(saved: thick), library = window.pathLibrary
+    let all = ["Path: 3 from 0", "LAD: 5 from 0", "LCx: 2 from 100", "RCA*: 3 from 200"]
+    expectVessels(window, all, "three vessels drawn")
+    // Reset, Load Path and a file dropped, with a file of one path.
+    for (what, replace) in [("Reset", { show(window, series: images, saved: thick) }), ("Load Path", { library.open(thick) })] {
+        library.asked = []
+        library.replaces = false
+        let before = entries(window).count
+        replace()
+        expectVessels(window, all, "\(what) that the user did not confirm")
+        expect(library.asked == [["LAD", "LCx", "RCA"]], "\(what) asked about \(library.asked), not about the three vessels the file does not have")
+        expect(entries(window).count == before, "\(what) that the user did not confirm left something to undo")
+        library.replaces = true
+        replace()
+        expectVessels(window, ["Path*: 3 from 0"], what)
+        window.undo(nil)
+        expectVessels(window, all, "the Cmd-Z of \(what)")
+        window.redo(nil)
+        expectVessels(window, ["Path*: 3 from 0"], "the Cmd-Shift-Z of \(what)")
+        window.undo(nil)
+        expectVessels(window, all, "the second Cmd-Z of \(what)")
+    }
+    // A Reset without a file leaves the path shown, and what is stored next is not an empty path.
+    show(window, series: images, saved: nil)
+    show(window, series: images, saved: folder.appendingPathComponent("none").path)
+    expectVessels(window, all, "a Reset without a saved file")
+    library.showPath(at: 1)
+    expectVessels(window, ["Path: 3 from 0", "LAD*: 5 from 0", "LCx: 2 from 100", "RCA: 3 from 200"], "LAD chosen after a Reset without a saved file")
+    // An edit of LAD, then RCA: the undos go back to LAD and leave RCA alone.
+    drawNode(window, N3VectorMake(50, 9, 9), in: window.mprView1)
+    library.showPath(at: 3)
+    window.undo(nil)
+    window.undo(nil)
+    expectVessels(window, ["Path: 3 from 0", "LAD*: 5 from 0", "LCx: 2 from 100", "RCA: 3 from 200"], "the edit of LAD undone from RCA")
+    window.redo(nil)
+    window.redo(nil)
+    expectVessels(window, ["Path: 3 from 0", "LAD: 6 from 0", "LCx: 2 from 100", "RCA*: 3 from 200"], "the edit of LAD and the choice of RCA redone")
+    // The file has them all: nothing to ask, and one path deleted comes back with its name.
+    let file = folder.appendingPathComponent("CPR-vessels").path
+    window.saveBezierPathToFile(file)
+    library.asked = []
+    let kept = entries(window).count
+    show(window, series: images, saved: file)
+    expect(library.asked.isEmpty && entries(window).count == kept, "a Reset to the paths shown asked about \(library.asked) or left something to undo")
+    library.deleteShown(nil)
+    expectVessels(window, ["Path: 3 from 0", "LAD: 6 from 0", "LCx*: 2 from 100"], "RCA deleted")
+    window.undo(nil)
+    expectVessels(window, ["Path: 3 from 0", "LAD: 6 from 0", "LCx: 2 from 100", "RCA*: 3 from 200"], "the Cmd-Z of Delete Path")
+    library.renameShownPath(to: "PDA")
+    window.undo(nil)
+    expect(library.shownPathName == "RCA", "the Cmd-Z of Rename left the name \(library.shownPathName)")
+}
+
+newPathUndone: do {
+    let window = openWindow()
+    window.pathLibrary.addPath(named: "LAD")
+    for node in lad { drawNode(window, node, in: window.mprView2) }
+    window.pathLibrary.addPath(named: "LCx")
+    window.undo(nil)
+    expectVessels(window, ["LAD*: 5 from 0"], "New Path given up with Cmd-Z")
+    let beeps = NSSound.beeps
+    let reopened = openWindow(saved: { let file = folder.appendingPathComponent("CPR-lad").path; window.saveBezierPathToFile(file); return file }())
+    reopened.undo(nil)
+    expect(NSSound.beeps == beeps + 1 && vessels(reopened) == ["LAD*: 5 from 0"], "a window reopened with a named path has something to undo, or lost it: \(vessels(reopened))")
+    // A path drawn over by the points of a text comes back too.
+    let packed = rca.flatMap { [NSNumber(value: Double($0.x)), NSNumber(value: Double($0.y)), NSNumber(value: Double($0.z))] }
+    let text = folder.appendingPathComponent("rca.xyz")
+    try? CPRCenterlineImport.patientSpaceText(from: packed).write(to: text, atomically: true, encoding: .utf8)
+    reopened.pathLibrary.open(text.path)
+    expectVessels(reopened, ["LAD*: 3 from 200"], "the points of a text loaded")
+    reopened.undo(nil)
+    expectVessels(reopened, ["LAD*: 5 from 0"], "the Cmd-Z of the points of a text")
+}
+
+/// Vessel Analysis in a window with paths kept: its points go to a path of their own.
+vesselAnalysisKeepsThePaths: do {
+    let file = folder.appendingPathComponent("CPR-tree").path, again = folder.appendingPathComponent("CPR-tree-2").path
+    threeVessels().saveBezierPathToFile(file)
+    let all = ["LAD: 5 from 0", "LCx: 2 from 100", "RCA*: 3 from 200"]
+    /// The window of the series, begun in Vessel Analysis.
+    func begun(_ file: String) -> CPRController { let window = openWindow(saved: file); window.beginVesselAnalysis(); return window }
+    /// What a window opened next shows, after `window` closed.
+    func reopened(_ window: CPRController) -> [String] { window.saveBezierPathToFile(again); return vessels(openWindow(saved: again)) }
+    let other = line(4, from: 300)
+
+    var window = begun(file)
+    expectVessels(window, ["LAD: 5 from 0", "LCx: 2 from 100", "RCA: 3 from 200", "LM*: 0 from -"], "Vessel Analysis begun")
+    expect(reopened(window) == all, "Vessel Analysis closed with no point marked keeps \(reopened(window)), not \(all)")
+    window.undo(nil)
+    expectVessels(window, all, "the Cmd-Z right after Vessel Analysis began")
+    window.redo(nil)
+    for node in other { drawNode(window, node, in: window.mprView1) }
+    expect(reopened(window) == ["LAD: 5 from 0", "LCx: 2 from 100", "RCA: 3 from 200", "LM*: 4 from 300"], "another vessel traced keeps \(reopened(window))")
+    // A Reset asks about the vessel just traced, which the file does not have, and not about one without a point.
+    window.pathLibrary.replaces = false
+    show(window, series: images, saved: file)
+    expect(window.pathLibrary.asked == [["LM"]], "a Reset after another vessel was traced asked about \(window.pathLibrary.asked)")
+    expectVessels(window, ["LAD: 5 from 0", "LCx: 2 from 100", "RCA: 3 from 200", "LM*: 4 from 300"], "the vessel traced, kept at a Reset")
+    window = begun(file)
+    show(window, series: images, saved: file)
+    expect(window.pathLibrary.asked.isEmpty && vessels(window) == all, "a Reset with no point marked asked about \(window.pathLibrary.asked) or left \(vessels(window))")
+    // Another path, or a new one, before a point is marked.
+    window = begun(file)
+    window.pathLibrary.showPath(at: 0)
+    expect(reopened(window) == ["LAD*: 5 from 0", "LCx: 2 from 100", "RCA: 3 from 200"], "LAD chosen before a point is marked keeps \(reopened(window))")
+    window = begun(file)
+    window.pathLibrary.addPath(named: "LM")
+    for node in other { drawNode(window, node, in: window.mprView1) }
+    expect(reopened(window) == ["LAD: 5 from 0", "LCx: 2 from 100", "RCA: 3 from 200", "LM*: 4 from 300"], "New Path before a point is marked keeps \(reopened(window))")
+    // The one path without a name: kept until a new one is marked, and replaced by it.
+    window = begun(thick)
+    expect(reopened(window) == ["Path*: 3 from 0"], "Vessel Analysis over the one path keeps \(reopened(window))")
+    window.pathLibrary.showPath(at: 0)
+    expectVessels(window, ["Path*: 3 from 0"], "the one path chosen again")
+    window.undo(nil)
+    window.undo(nil)
+    expectVessels(window, ["Path*: 3 from 0"], "the Cmd-Z of Vessel Analysis over the one path")
+    window.beginVesselAnalysis()
+    for node in other { drawNode(window, node, in: window.mprView1) }
+    expect(reopened(window) == ["Path*: 4 from 300"], "a path marked over the one path keeps \(reopened(window))")
+}
+
+/// A file that is not taken is told, with the reason, and leaves the paths as they are; one that cannot be written too.
+refusedFiles: do {
+    let window = threeVessels(), library = window.pathLibrary
+    let all = vessels(window), kept = entries(window).count
+    window.saveBezierPathToFile(folder.appendingPathComponent("whole.curvedPath").path)
+    let whole = (try? Data(contentsOf: folder.appendingPathComponent("whole.curvedPath"))) ?? Data()
+    let unchanged = "\n\nThe path of this window was not changed."
+    for (name, data, reason) in [
+        ("cm.csv", Data("# units=cm\n0 0 0\n1 0 0\n1 1 0\n".utf8), "Its coordinates are not in millimeters.\nLine 1: # units=cm"),
+        ("voxel.txt", Data("x y z\n# space=voxel\n0 0 0\n1 0 0\n1 1 0\n".utf8), "Its coordinates are not those of the patient: they are in voxels or pixels, or in a space that is not known.\nLine 2: # space=voxel"),
+        ("index.csv", Data("id;x;y;z\n1;0;0;0\n".utf8), "One of its lines does not begin with the three coordinates of a point: x, y and z.\nLine 1: id;x;y;z"),
+        ("two.xyz", Data("0 0 0\n10 0 0\n".utf8), "A path needs at least 3 points in different places."),
+        ("inf.xyz", Data("0 0 0\n10 inf 0\n10 8 4\n".utf8), "One of its coordinates is not a finite number."),
+        ("cut.curvedPath", whole.prefix(whole.count / 2), "The file is damaged, or is not a path file."),
+    ] {
+        let file = folder.appendingPathComponent(name)
+        try? data.write(to: file)
+        library.told = []
+        library.open(file.path)
+        expect(library.told == ["The path was not loaded: " + reason + unchanged], "\(name) is told as \(library.told)")
+        expect(vessels(window) == all && entries(window).count == kept, "\(name), refused, changed the paths to \(vessels(window)) or left something to undo")
+        // What a plug-in, the opening and Reset read is told nowhere.
+        library.told = []
+        window.loadBezierPathFromFile(file.path)
+        show(window, series: images, saved: file.path)
+        expect(library.told.isEmpty && vessels(window) == all, "\(name) read without a command of the user told \(library.told)")
+    }
+    library.open(folder.appendingPathComponent("missing.csv").path)
+    expect(library.told.count == 1 && library.told[0].contains("missing.csv"), "a file that is not there is told as \(library.told)")
+
+    // A folder without permission to write, and one that is not there (a volume taken away).
+    let locked = folder.appendingPathComponent("locked")
+    try? FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o555])
+    for file in [locked.appendingPathComponent("vessels.curvedPath"), folder.appendingPathComponent("gone/vessels.curvedPath")] {
+        library.told = []
+        window.saveBezierPathToFile(file.path)
+        expect(library.told.isEmpty, "the window that closes told \(library.told)")
+        library.savePaths(to: file.path)
+        expect(library.told.count == 1 && library.told[0].hasPrefix("The path was not saved: "), "a path that was not saved is told as \(library.told)")
+        expect(!FileManager.default.fileExists(atPath: file.path) && (try? FileManager.default.contentsOfDirectory(atPath: locked.path)) == [], "a save that failed left a file")
+    }
+    library.told = []
+    library.savePaths(to: folder.appendingPathComponent("saved.curvedPath").path)
+    library.open(folder.appendingPathComponent("saved.curvedPath").path)
+    expect(library.told.isEmpty && vessels(window) == all, "a path saved and loaded told \(library.told)")
+}
+
+/// The paths are kept in the database of their series, also when the browser changes to another with the window open:
+/// it lets go of the first before it closes the viewers, and shows the next one after.
+databaseChanged: do {
+    let first = CPRController.Database(folder.appendingPathComponent("first/3DSTATE").path), other = CPRController.Database(folder.appendingPathComponent("other/3DSTATE").path)
+    func opened() -> CPRController {
+        let window = CPRController()
+        window.vr.clippingRangeThickness = 1
+        window.isInitializing = true
+        for _ in 0..<3 { window.openSlab(of: images); window.opens(); window.isInitializing = false }
+        return window
+    }
+    func files(_ database: CPRController.Database) -> [String] { (try? FileManager.default.contentsOfDirectory(atPath: database.folder)) ?? [] }
+    CPRController.browser.database = first
+    var window = opened()
+    for node in lad { drawNode(window, node, in: window.mprView2) }
+    CPRController.browser.database = nil
+    window.closes()
+    CPRController.browser.database = other
+    expect(files(first) == ["CPR-1.2.840.1.dcm"] && files(other).isEmpty, "a change of database left \(files(first)) in the database of the series and \(files(other)) in the next")
+    window = opened()
+    expect(nodeCount(window) == 0, "the series of another database opened with \(nodeCount(window)) nodes")
+    CPRController.browser.database = first
+    window.closes()
+    expect(files(other) == ["CPR-1.2.840.1.dcm"], "the paths of the second database went elsewhere")
+    window = opened()
+    expectVessels(window, ["Path*: 5 from 0"], "back in the first database")
+    // The usual close, and one in Vessel Analysis with no point marked.
+    drawNode(window, N3VectorMake(60, 0, 0), in: window.mprView2)
+    window.closes()
+    window = opened()
+    expect(nodeCount(window) == 6 && window.undoQueue?.count == 0, "the usual close kept \(nodeCount(window)) nodes, not 6")
+    window.beginVesselAnalysis()
+    CPRController.browser.database = nil
+    window.closes()
+    CPRController.browser.database = first
+    expect(nodeCount(opened()) == 6, "Vessel Analysis with no point marked, closed by a change of database, lost the path")
+}
+
 assistant: do {
     let window = openWindow()
     window.loadBezierPathFromFile(thick)
@@ -928,6 +1339,30 @@ assistant: do {
     drawsShownSlab(window, "the Path Assistant at 100 mm")
     window.setClippingRangeThicknessInMm(40)
     drawsShownSlab(window, "the slab set to 40 mm after the Path Assistant")
+}
+
+standaloneCurveEdit: do {
+    let window = openWindow()
+    window.curvedPathCreationMode = true
+    window.cprViewDidEditCurvedPath(nil)
+    expect(window.curvedPathCreationMode, "an empty path ended drawing mode")
+    for node in nodes.prefix(3) { drawNode(window, node, in: window.mprView1) }
+    window.setClippingRangeThicknessInMm(10)
+    let original = window._curvedPath
+    window.curvedPathCreationMode = true
+    window.cprViewDidEditCurvedPath(nil)
+    expect(!window.curvedPathCreationMode, "a restored path remained in drawing mode")
+    expect(window._curvedPath === original && nodeCount(window) == 3, "publishing without a sender replaced the path")
+    drawsShownSlab(window, "publishing without a sender")
+    window.cprViewWillEditCurvedPath(window.mprView1)
+    window.curvedPathCreationMode = true
+    window.cprViewDidEditCurvedPath(nil)
+    expect(window.curvedPathCreationMode, "a publication ended another view's drawing mode")
+    window.cprViewDidEditCurvedPath(window.mprView2)
+    expect(window.delegateCurveViewDebugging().count == 1, "a standalone update ended another view's edit")
+    window.cprViewDidEditCurvedPath(window.mprView1)
+    expect(window.delegateCurveViewDebugging().count == 0 && nodeCount(window) == 3, "lost nodes or left pending edits")
+    drawsShownSlab(window, "a standalone update during a paired edit")
 }
 
 installedByAView: do {
@@ -1032,6 +1467,29 @@ camerasMoved: do {
     expect(nodeCount(window) == 1, "the Cmd-Z of a rotation left \(nodeCount(window)) nodes, not the 1 added before")
     window.redo(nil)
     expect(viewUp(window) != before && window.mprView1?.angleMPR == 30, "the Cmd-Shift-Z of a rotation left the planes as before it")
+    // Undone in another phase of a 4D series, the phase shown stays: the hidden view takes its own from the cameras.
+    window._curMovieIndex = 2
+    window.undo(nil)
+    let phases = [window.mprView1, window.mprView2, window.mprView3].map { $0?.camera?.movieIndexIn4D ?? -1 }
+    expect(viewUp(window) == before && phases == [2, 2, 2], "the Cmd-Z of a rotation made in another phase left the cameras in \(phases), not in the phase shown")
+    window._curMovieIndex = 0
+    window.redo(nil)
+    // The cameras are at the start of the slab: undone and done again with a slab of another thickness, the planes have the middle of theirs.
+    func middles(_ window: CPRController) -> [Float] {
+        [window.mprView1, window.mprView2, window.mprView3].map { plane in
+            guard let position = plane?.camera?.position, let aim = plane?.camera?.focalPoint else { return .nan }
+            return position.z + (aim.z > position.z ? 1 : -1) * window.clippingRangeThickness / 2
+        }
+    }
+    let thickness = window.clippingRangeThickness, rotated = middles(window)
+    window.clippingRangeThickness = thickness + 40
+    window.undo(nil)
+    expect(zip(middles(window), rotated).allSatisfy { abs($0 - $1) < 0.001 },
+           "the Cmd-Z of a rotation after a thicker slab left the middles of the planes at \(middles(window)), not at \(rotated)")
+    window.redo(nil)
+    window.clippingRangeThickness = thickness
+    expect(zip(middles(window), rotated).allSatisfy { abs($0 - $1) < 0.001 },
+           "the Cmd-Shift-Z of a rotation after a thicker slab left the middles of the planes at \(middles(window)), not at \(rotated)")
     let kept = entries(window)
     press(window) {}
     expect(entries(window) == kept, "a click that changed nothing left \(entries(window)) to undo, not \(kept)")
@@ -1076,6 +1534,72 @@ wheelRun: do {
     wheelStep(window); scroll(window)
     expect(entries(window) == ["mprCamera", "mprCamera", "mprCamera", "mprCamera", "mprCamera"],
            "a wheel step after a press that zoomed left \(entries(window)) to undo, not the zoom's entry and a run's")
+}
+
+// A scroll over the curved view or over a section changes the path at each of
+// its events, and a drag of the slider of the angle at each value: each leaves
+// one entry, the path before it. An entry per event took all the queue, and
+// the nodes added before could not be undone.
+pathScroll: do {
+    typealias Wheel = (name: String, view: (CPRController) -> PictureStandIn, modifiers: [NSEvent.ModifierFlags])
+    let wheels: [Wheel] = [("straightened", StraightenedStandIn.init, [[], .option, .command]),
+                           ("stretched", StretchedStandIn.init, [[], .option, .command, .control]),
+                           ("section", SectionStandIn.init, [[], .command])]
+    func state(_ window: CPRController) -> [CGFloat] {
+        let path = window._curvedPath!
+        return [path.angle, path.transverseSectionPosition, path.transverseSectionSpacing] + (path.nodes as! [NSValue]).map { $0.n3VectorValue().z }
+    }
+    for wheel in wheels {
+        for modifiers in wheel.modifiers {
+            let window = openWindow(), what = "a scroll over the \(wheel.name) view with the keys \(modifiers.rawValue)"
+            for node in nodes { clickNode(window, node, in: window.mprView1) }
+            let before = entries(window), view = wheel.view(window), started = state(window)
+            func event(_ delta: CGFloat, _ time: TimeInterval) { view.scrollWheel(with: WheelEvent(deltaY: delta, modifierFlags: modifiers, timestamp: time)) }
+            window.redoQueue?.add(["type": "curvedPath"])
+            for _ in 0..<3 { event(0, 1) }
+            expect(entries(window) == before && window.redoQueue?.count == 1, "\(what) that changes nothing left \(entries(window).count - before.count) entries more to undo and \(window.redoQueue?.count ?? -1) to redo")
+            for i in 0..<40 { event(1, 1 + Double(i) * 0.02) }
+            expect(entries(window).count == before.count + 1, "\(what), of 40 events, left \(entries(window).count - before.count) entries, not one")
+            expect(state(window) != started && view.requests == 40, "\(what) changed nothing")
+            window.undo(nil)
+            expect(zip(state(window), started).allSatisfy { abs($0 - $1) < 1e-9 }, "the Cmd-Z of \(what) left \(state(window)), not \(started)")
+            window.undo(nil)
+            expect(nodeCount(window) == nodes.count - 1, "the Cmd-Z after that of \(what) left \(nodeCount(window)) nodes, not one less")
+        }
+    }
+
+    // Two scrolls with a node added in between, then a pause and another view.
+    let window = openWindow()
+    for node in nodes.prefix(3) { clickNode(window, node, in: window.mprView1) }
+    let before = entries(window).count, first = SectionStandIn(window), second = SectionStandIn(window)
+    func scroll(_ view: PictureStandIn, _ times: ClosedRange<Int>) {
+        view.curvedPath = window.curvedPath
+        for i in times { view.scrollWheel(with: WheelEvent(deltaY: 1, timestamp: Double(i) * 0.02)) }
+    }
+    scroll(first, 1...5)
+    clickNode(window, nodes[3], in: window.mprView1)
+    scroll(first, 6...10)
+    expect(entries(window).count == before + 3, "two scrolls and a node between them left \(entries(window).count - before) entries, not three")
+    scroll(first, 30...35)
+    scroll(second, 36...40)
+    expect(entries(window).count == before + 5, "a scroll after a pause and one over another section left \(entries(window).count - before - 3) entries, not two")
+
+    // At the end of the path the section goes no further.
+    window.redoQueue?.add(["type": "curvedPath"])
+    window._curvedPath?.transverseSectionPosition = 1
+    scroll(second, 100...110)
+    expect(entries(window).count == before + 5 && window.redoQueue?.count == 1, "a scroll at the end of the path left an entry to undo, or emptied the redo queue")
+
+    // The slider of the angle, dragged twice.
+    let dragged = entries(window).count, straight = state(window)
+    for drag in 0..<2 {
+        for value in 1...30 { window.setStraightenedCPRAngleValue(Double(value + drag * 30)) }
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+    }
+    expect(entries(window).count == dragged + 2, "two drags of the slider of the angle left \(entries(window).count - dragged) entries, not two")
+    window.undo(nil)
+    window.undo(nil)
+    expect(zip(state(window), straight).allSatisfy { abs($0 - $1) < 1e-9 }, "the Cmd-Z of the drags of the slider left \(state(window)), not \(straight)")
 }
 
 // Something new to undo empties the redo queue: after an undo, a redo
@@ -1263,6 +1787,7 @@ for name, signature in [('debugAssert', 'private func debugAssert('),
                         ('redo', 'override dynamic func redo('),
                         ('saveBezierPathToFile', 'public dynamic func saveBezierPathToFile('),
                         ('loadBezierPathFromFile', 'public dynamic func loadBezierPathFromFile('),
+                        ('beginVesselAnalysis', 'public dynamic func beginVesselAnalysis('),
                         ('importPatientSpaceCenterline', 'public dynamic func importPatientSpaceCenterline(fromFile'),
                         ('delegateCurveViewDebugging', 'private func delegateCurveViewDebugging('),
                         ('sameNodes', 'private static func sameNodes('),
@@ -1279,9 +1804,27 @@ for name, text, signature, former in [('showLoadedPath', controller, 'func showL
                                       ('libraryArchive', library, 'private static func archive(', '{ nil }'),
                                       ('libraryPath', library, 'private static func path(from', '{ nil }'),
                                       ('librarySave', library, 'func save(toFile', '{}'),
-                                      ('libraryLoad', library, 'func load(fromFile', '{ false }')]:
+                                      ('libraryLoad', library, 'func load(fromFile', '{ false }'),
+                                      ('savePaths', library, 'func savePaths(', '{ save(toFile: file) }'),
+                                      ('libraryImport', library, 'func importCenterline(', '{ nil }'),
+                                      ('showImportedCenterline', controller, 'func showImportedCenterline(', '{}'),
+                                      ('libraryRead', library, 'private static func read(', '{ nil }'),
+                                      ('storeShown', library, 'private func storeShown(', '{}'),
+                                      ('keepForUndo', library, 'private func keepForUndo(', '{}'),
+                                      ('bringBack', library, 'func bringBack(', '{}'),
+                                      ('replacePaths', library, 'func replacePaths(withFile', '{ load(fromFile: file) }'),
+                                      ('libraryOpen', library, 'func open(', '{ controller?.loadBezierPathFromFile(file) }'),
+                                      ('libraryShow', library, 'private func show(_ read', '{}'),
+                                      ('showPath', library, 'public func showPath(at', '{}'),
+                                      ('addPath', library, 'public func addPath(named', '{}'),
+                                      ('renameShownPath', library, 'public func renameShownPath(to', '{}'),
+                                      ('deleteShown', library, 'public func deleteShown(', '{}'),
+                                      ('beginPath', library, 'func beginPath(', '{}'),
+                                      ('shows', controller, 'func shows(', '{ false }')]:
     PIECES[name] = block(text, signature) or former
     check(revision or PIECES[name] != former, f'no {signature.strip("(")}')
+PIECES['saveResult'] = ' -> (any Error)?' if 'func save(toFile file: String?) -> (any Error)?' in library else ' '
+PIECES['fileProblem'] = 'enum CurvedPathFileProblem ' + (block(library, 'enum CurvedPathFileProblem') or '{}')
 PIECES['curvedPathSet'] = '' if not library else re.sub(r'^import Foundation$', '', source(
     'Modules/IsiXImaging/Sources/ViewerReconstruction/CurvedPathSet.swift').decode('utf-8'), flags=re.M)
 if not PIECES['curvedPathSet']:
@@ -1289,7 +1832,9 @@ if not PIECES['curvedPathSet']:
 # The pieces of the undo queue that -undo:, -redo: and the planes' presses
 # share; a revision without them ran no press through them.
 for name, signature in [('applyLastEntry', 'private func apply(lastEntryOf queue:'),
-                        ('pushUndoEntry', 'private func pushUndoEntry('),
+                        ('pushUndoEntry', 'func pushUndoEntry('),
+                        ('keepPathForUndo', 'private func keepPathForUndo('),
+                        ('setStraightenedCPRAngleValue', 'private func setStraightenedCPRAngleValue('),
                         ('planePressBegan', 'func planePressBegan('),
                         ('planePressEnded', 'func planePressEnded('),
                         ('planeWheelStep', 'func planeWheelStep('),
@@ -1299,6 +1844,12 @@ for name, signature in [('applyLastEntry', 'private func apply(lastEntryOf queue
                         ('showChangedCurvedPath', 'private func showChangedCurvedPath(')]:
     PIECES[name] = block(controller, signature)
     check(revision or bool(PIECES[name]), f'CPRController.swift: no {signature.strip("(")}')
+# The wheel over the curved view and the sections, whose steps change the path.
+for name, path in [('straightened', 'CPRStraightenedView'), ('stretched', 'CPRStretchedView'), ('section', 'CPRTransverseView')]:
+    text = code(source(f'Horos/Sources/{path}.swift').decode('utf-8')).replace('cMin(', 'cMIN(').replace('cMax(', 'cMAX(')
+    PIECES[name + 'Wheel'] = block(text, 'func scrollWheel(with theEvent: NSEvent)')
+    PIECES[name + 'Step'] = block(text, 'private func _wheelStep(').replace('CurvedPath?(self)', 'CurvedPath(self)')
+    check(revision or PIECES[name + 'Wheel'] and PIECES[name + 'Step'], f'{path}.swift: no steps of the wheel')
 # What a plane's mouse down sends its window as a single click begins, and
 # its mouse up: the press's undo messages.
 view = code(source('Horos/Sources/CPRMPRDCMView.swift').decode('utf-8'))
@@ -1322,10 +1873,18 @@ check(revision or (len(began) == 1 and began[0] < mouse_down.find('self.mouseOnL
 ended = [found.start() for found in PRESS.finditer(mouse_up)]
 check(revision or (len(ended) == 1 and mouse_up[:ended[0]].count('{') - mouse_up[:ended[0]].count('}') == 1),
       "a plane's mouse up does not end the press whatever the click did")
+# Moving the cross draws the plane at its lowest detail: each way out of the
+# method draws it again in full, or the plane clicked stays blurred and the
+# first click of a ROI on it is lost with the change of its size.
+crossing = controller[controller.index('func cprView(_ CPRMPRDCMView: CPRMPRDCMView!, setCrossCenter'):]
+crossing = crossing[:crossing.index('\n    }\n')]
+check(revision or 'defer { self.delayedFullLODRendering(CPRMPRDCMView) }' in crossing.partition('return')[0],
+      'the cross moves to a node and the plane stays at its lowest detail')
 check(revision or re.search(r'func delayedFullLODRendering\(_ sender: Any!\) \{\s*wheelRun = nil', controller),
       'the redraw in full detail does not end the run of wheel steps')
 # The window's extension for its slab.
 host = code(source('Horos/Sources/ThickSlabSliderHost.swift').decode('utf-8'))
+PIECES['slab'] = re.sub(r'(?m)^import \w+\n', '', (root / 'Horos/Sources/ReconstructionSlab.swift').read_text(encoding='utf-8'))
 for name, signature in [('curvedPathSlabThickness', 'func curvedPathSlabThickness('),
                         ('slabVolumeMaximum', 'static func slabVolumeMaximum('),
                         ('slabThinEnd', 'static func slabThinEnd('),
@@ -1366,10 +1925,17 @@ FORMER = {
 show_window = block(controller, 'override dynamic func showWindow(')
 PIECES['restoreCurvedPath'] = block(controller, 'private func restoreCurvedPath(')
 check(revision or bool(PIECES['restoreCurvedPath']), 'CPRController.swift: no restoreCurvedPath')
-restored = show_window.find('self.restoreCurvedPath(savedIn: savedCurvedPathFile())')
+restored = show_window.find('self.restoreCurvedPath(savedIn: seriesPathFile)')
 check(revision or 0 <= restored < show_window.find('self.isInitializing = false'),
       '-showWindow: does not restore the saved path through restoreCurvedPath(savedIn:) before the opening ends')
 check(revision or 'loadBezierPathFromFile' not in show_window, '-showWindow: loads the saved path itself')
+# The last lines of the opening, and the first of the close, which read and write the path file of the series.
+PIECES['opening'] = '{' + show_window[show_window.rfind('NormalPosition.rawValue)') + len('NormalPosition.rawValue)'):show_window.find('self.isInitializing = false')] + '}'
+close_window = block(controller, 'override dynamic func windowWillClose(')
+saved_from, saved_to = close_window.find('=== self.window {') + len('=== self.window {'), close_window.find('stenosisTool?.setActive(false)')
+check('self.saveBezierPathToFile(path)' in close_window[saved_from:saved_to], '-windowWillClose: does not write the paths first')
+PIECES['closing'] = '{' + close_window[saved_from:saved_to] + '}'
+PIECES['savedCurvedPathFile'] = block(controller, 'private func savedCurvedPathFile(')
 # The file's slab is kept within the slider's ends, which -showWindow: sets,
 # through the opening the MPR shares, before it restores the path; the
 # stand-in's show() does likewise.
@@ -1419,9 +1985,10 @@ if 0 <= cleared < loaded:
 
 # The Path Assistant makes its path anew and hands it to -setCurvedPath:.
 assisted = block(controller, 'func assistedCurvedPath(')
-made = assisted.find('let newCP = CPRCurvedPath()')
-installed = assisted.find('self.curvedPath = newCP')
-check(0 <= made < installed, 'the Path Assistant does not hand its new path to -setCurvedPath:')
+if 'self.installTracedPath(' in assisted:
+    assisted += block(controller, 'func installTracedPath(')
+made = re.search(r'let (\w+) = CPRCurvedPath\(\)', assisted)
+check(made and assisted.find(f'self.curvedPath = {made.group(1)}\n') > made.start(), 'the Path Assistant does not hand its new path to -setCurvedPath:')
 check('thickness' not in assisted, 'the Path Assistant sets a slab of its own')
 # Nothing else replaces the window's path: the window's first path, made before
 # -showWindow: sets the slab, and the copy -setCurvedPath: keeps.

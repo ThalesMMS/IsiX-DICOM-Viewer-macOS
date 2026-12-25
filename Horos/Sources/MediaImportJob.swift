@@ -59,8 +59,10 @@ import Synchronization
 
 /// How an import ended.
 struct MediaImportOutcome: Sendable {
-    /// The calling thread was cancelled: not everything it was given was taken.
+    /// The import was cancelled or the index could not be committed.
     let stopped: Bool
+    /// The files that could not be copied, and those refused as damaged.
+    var lostFiles = 0
 }
 
 /// What the import read of the browser before it began, so that a choice the
@@ -70,6 +72,8 @@ private struct MediaImportDestination: Sendable {
     var browser: BrowserController?
     /// The album the browser shows, when it shows the database of the import.
     var album: NSManagedObjectID?
+    /// The name of that album.
+    var albumName: String?
 }
 
 /// The destination, read on the main thread as soon as the import starts. The
@@ -126,7 +130,9 @@ private final class MediaImportTally: Sendable {
     struct Counts {
         var copied = 0
         var indexed = 0
-        /// The files the validation before importing refused, as the user gave them.
+        var indexingFailed = false
+        /// The damaged files, which the validation before importing or the
+        /// indexing refused, as the user gave them.
         var refusedSources: [String] = []
         var studySelected = false
     }
@@ -152,6 +158,7 @@ private struct MediaImportIndexer: @unchecked Sendable {
     func index(_ batch: MediaImportBatch) {
         ingest.asPartOfAdmittedImport {
             if let exception = HorosObjCException.caught({ indexRaising(batch) }) {
+                tally.counts.withLock { $0.indexingFailed = true }
                 DicomDatabaseObjC.log(exception, stack: true, "-[DicomDatabase copyFilesThread:]_block_invoke")
             }
         }
@@ -176,7 +183,11 @@ private struct MediaImportIndexer: @unchecked Sendable {
         thread.status = NSLocalizedString("Validating the files...", comment: "")
         if MediaScanRules.validatesBeforeIndexing(preference: ingest.processGraph.preferences[DatabasePreferences.validateFilesBeforeImporting],
                                                   mountedVolume: request.mountedVolume) { // mountedVolume : it's too slow to test the files now from a CD
+            // A missing delimiter can make the preflight decoder reject the
+            // entire dataset. Let the indexer attempt its stricter recovery
+            // (including full frame decoding) before disposing of that input.
             let refused = (DicomDatabase.filesRefused(byValidation: batch.files) ?? []).compactMap { $0 as? String }
+                .filter { !DICOMTriageFile(path: $0).hasRepairableOpenJPEG }
             if !refused.isEmpty {
                 let refusedSet = NSSet(array: refused)
                 acceptedFiles = batch.files.filter { !refusedSet.contains($0) }
@@ -206,13 +217,19 @@ private struct MediaImportIndexer: @unchecked Sendable {
 
         let shown = destination.value()
         var ran = false
-        let indexed = ingest.indexOnOwnContext(acceptedFiles, preset: request.preset, of: database) { worker, objectIDs in
+        let refusals = ImportRefusals(considered: acceptedFiles.count, sources: batch.sources)
+        let indexed = ingest.indexOnOwnContext(acceptedFiles, preset: request.preset, of: database, refusals: refusals) { worker, objectIDs in
             ran = true
             if let album = shown.album {
-                add(objectIDs, toAlbum: album, in: worker)
+                add(objectIDs, toAlbum: album, named: shown.albumName, in: worker)
             }
         } ?? []
+        tally.counts.withLock { $0.refusedSources += refusals.damagedFiles }
         strikeOut(batch, ran: ran)
+        guard ran else {
+            tally.counts.withLock { $0.indexingFailed = true }
+            return
+        }
 
         let selecting = tally.counts.withLock { counts in
             counts.indexed += indexed.count
@@ -240,20 +257,25 @@ private struct MediaImportIndexer: @unchecked Sendable {
         }
     }
 
-    /// Adds the studies of the images to the album, on the queue of `worker`.
-    private func add(_ objectIDs: [Any]?, toAlbum albumID: NSManagedObjectID, in worker: DicomDatabase) {
-        let album = worker.object(withID: albumID) as? NSManagedObject
-        let studies = album?.mutableSetValue(forKey: "studies")
-
-        var change = false
-        for case let mobject as NSManagedObject in worker.objects(withIDs: objectIDs) ?? [] {
-            if let s = mobject.value(forKeyPath: "series.study"), studies?.contains(s) == false {
-                change = true
-                studies?.add(s)
-            }
+    /// Adds the studies of the images to the album, on the queue of `worker`;
+    /// not to a smart one, which shows what its filter finds.
+    private func add(_ objectIDs: [Any]?, toAlbum albumID: NSManagedObjectID, named name: String?, in worker: DicomDatabase) {
+        let studies = Set((worker.objects(withIDs: objectIDs) ?? []).compactMap { ($0 as? DicomImage)?.series?.study })
+        guard worker.isLocal() else {
+            // A shared database tells its server, whose index takes the place of
+            // this one, and its album, at the next update. One may have come since
+            // the import began, where the identifier read then is of no album: the
+            // album goes by its name.
+            guard let name, let album = CoreDataAlbumStore(database: worker).sharedAlbum(named: name, creating: false) else { return }
+            let held = Set((album.studies ?? []).compactMap { $0 as? DicomStudy })
+            let missing = Array(studies.subtracting(held))
+            guard !missing.isEmpty else { return }
+            worker.addStudies(missing, to: album)
+            _ = worker.save()
+            return
         }
-
-        if change {
+        guard let album = worker.object(withID: albumID) as? NSManagedObject else { return }
+        if AlbumStudies.add(Array(studies), to: album) {
             _ = worker.save()
         }
     }
@@ -268,6 +290,9 @@ struct MediaImportJob: @unchecked Sendable {
     let database: DicomDatabase
     let request: MediaImportRequest
     let ingest: DatabaseIngest
+    /// The damaged files the scan of the medium left out of the request, for
+    /// the one notice at the end; none when the user was told already.
+    var damagedOnMedium: [String] = []
 
     /// Quitting refuses it or cancels it, and waits for its batches too.
     @discardableResult
@@ -297,7 +322,13 @@ struct MediaImportJob: @unchecked Sendable {
             var failedCopies = 0
             var firstFailure: String?
             var deliveredBatches = 0
+            // The files of a medium read where they are that did not open.
+            let unread = ImportRefusals(considered: request.files.count)
             let filesInput = request.orderedFiles // sorting the array should make the data access faster on optical media
+            // One import, however many batches: what they refuse adds up.
+            let pass = UUID()
+            if !filesInput.isEmpty { database.importFeedbackLog.importBegins(pass) }
+            defer { database.importFeedbackLog.importEnds(pass) }
             // The headers being imported, to know which .img files come with one.
             var inputHeaders = Set<String>()
             for path in filesInput where ((path as NSString).pathExtension as NSString).lowercased == "hdr" {
@@ -309,10 +340,13 @@ struct MediaImportJob: @unchecked Sendable {
                 if Thread.current.isCancelled { break }
 
                 let stop: Bool = autoreleasepool {
-                    var cancelled = false
+                    var stopped = false
+                    // Kept out of what an exception ends: the files copied before
+                    // it are in the database folder, and are indexed all the same.
+                    var copiedFiles: [String] = []
+                    var sourceOfCopy: [String: String] = [:]
+                    let firstOfPass = i
                     if let exception = HorosObjCException.caught({
-                        var copiedFiles: [String] = []
-                        var sourceOfCopy: [String: String] = [:]
                         var lastGUIUpdate: TimeInterval = 0
                         let twentySeconds = Date.timeIntervalSinceReferenceDate + 5 // actually fiveSeconds
 
@@ -339,7 +373,20 @@ struct MediaImportJob: @unchecked Sendable {
 
                                 let fileExtension = DataFileExtension.forImportedFile(pathExtension: (srcPath as NSString).pathExtension, isDICOM: false)
 
-                                var dstPath = database.uniquePathForNewDataFile(withExtension: fileExtension)
+                                // Without a place for this file there is none for the next
+                                // ones: the disk of the database is gone, or may not be
+                                // written. The copy ends here, and says how much is left.
+                                var dstPath: String?
+                                let refusal = HorosObjCException.caught { dstPath = database.uniquePathForNewDataFile(withExtension: fileExtension) }
+                                guard dstPath != nil else {
+                                    failedCopies += filesInput.count - i
+                                    if firstFailure == nil {
+                                        firstFailure = refusal?.reason ?? NSLocalizedString("The file could not be copied.", comment: "")
+                                    }
+                                    NSLog("(copyFilesThread): no place in the database folder for a new file: %@", firstFailure ?? "")
+                                    stopped = true
+                                    break
+                                }
 
                                 if let exception = HorosObjCException.caught({
                                     HorosObjCException.synchronized(BrowserController.horos_oneCopyAtATimeLock()) {
@@ -369,6 +416,11 @@ struct MediaImportJob: @unchecked Sendable {
                                                 }
                                             }
                                             dstPath = copied
+                                            // Only its name identifies a file that is not DICOM: the
+                                            // number it has now joined photos of different patients.
+                                            if (copied as NSString).pathExtension != "dcm" {
+                                                ImportedFileNames.remember(ImportedFileOrigin(path: srcPath, importedBy: pass.uuidString), forPath: copied)
+                                            }
 
                                             copiedFiles.append(copied)
                                             sourceOfCopy[copied] = srcPath
@@ -381,12 +433,16 @@ struct MediaImportJob: @unchecked Sendable {
                                 if FileManager.default.fileExists(atPath: srcPath) {
                                     if mountedVolume {
                                         if let exception = HorosObjCException.caught({
-                                            if DicomFile(srcPath) != nil { // Pre-load for CD/DVD in cache
+                                            // Keep a recoverable input in the batch when
+                                            // the medium's cache warm-up rejects its header.
+                                            // A movie has none, and reading it would decode it.
+                                            if DicomFile.isMovieFile(srcPath) || DicomFile(srcPath) != nil || DICOMTriageFile(path: srcPath).hasRepairableOpenJPEG {
                                                 copiedFiles.append(srcPath)
                                             } else {
-                                                NSLog("**** DicomFile *curFile = nil")
+                                                unread.refuse(srcPath)
                                             }
                                         }) {
+                                            unread.refuse(srcPath)
                                             DicomDatabaseObjC.log(exception, stack: true, "-[DicomDatabase copyFilesThread:]")
                                         }
                                     } else {
@@ -396,6 +452,8 @@ struct MediaImportJob: @unchecked Sendable {
                                         }
                                         copiedFiles.append(srcPath)
                                     }
+                                } else if mountedVolume {
+                                    unread.refuse(srcPath)
                                 }
                             }
 
@@ -404,22 +462,26 @@ struct MediaImportJob: @unchecked Sendable {
                             }
                             i += 1
                         }
-
-                        if !copiedFiles.isEmpty {
-                            deliveredBatches += 1
-                            // Written down before anything can cut the import
-                            // short between the copy and the index.
-                            let recorded = journal?.record(copiedFiles, preset: presetName)
-                            lane.deliver(MediaImportBatch(files: copiedFiles, sources: sourceOfCopy, recorded: recorded))
-                        }
-
-                        if Thread.current.isCancelled {
-                            cancelled = true
-                        }
                     }) {
                         DicomDatabaseObjC.log(exception, stack: true, "-[DicomDatabase copyFilesThread:]")
+                        // The next pass begins with the file that raised. One that
+                        // raises again there is left out: no file is tried for ever.
+                        if i == firstOfPass {
+                            failedCopies += 1
+                            if firstFailure == nil { firstFailure = exception.reason }
+                            i += 1
+                        }
                     }
-                    return cancelled
+
+                    if !copiedFiles.isEmpty {
+                        deliveredBatches += 1
+                        // Written down before anything can cut the import
+                        // short between the copy and the index.
+                        let recorded = journal?.record(copiedFiles, preset: presetName)
+                        lane.deliver(MediaImportBatch(files: copiedFiles, sources: sourceOfCopy, recorded: recorded))
+                    }
+
+                    return stopped || Thread.current.isCancelled
                 }
                 if stop { break }
             }
@@ -447,28 +509,43 @@ struct MediaImportJob: @unchecked Sendable {
                                                         failedCopies: failedCopies, firstFailure: firstFailure))
             }
 
-            // Refused by the validation before importing: how many, why, and the
-            // first of them, so that the user knows which files are missing.
-            let refusedSources = counts.refusedSources
+            // Damaged files, refused by the validation before importing or by the
+            // indexing: how many, and the first of them, so that the user knows
+            // which are missing. Their number is not the difference between the
+            // files copied and the images indexed: a multiframe file has many.
+            if unread.count != 0 { NSLog("(copyFilesThread): %@", unread.summary) }
+            let damaged = unread.damagedFiles + counts.refusedSources
+            let refusedSources = damagedOnMedium + damaged
             if !refusedSources.isEmpty {
-                NSLog("(copyFilesThread): %lu file(s) refused by the validation before importing: %@", UInt(refusedSources.count), refusedSources)
+                NSLog("(copyFilesThread): %lu damaged file(s) refused: %@", UInt(refusedSources.count), refusedSources)
             }
 
-            if let message = ImportShortfall.alertMessage(
-                failedCopies: failedCopies, firstFailure: firstFailure, refusedFiles: refusedSources,
-                copyFailed: NSLocalizedString("%lu file(s) could not be copied and were not indexed. Source files were preserved.\n\n%@\n\nFor OneDrive or another cloud provider, make the files available offline and retry. Also check access permissions and free disk space.", comment: ""),
-                oneRefused: NSLocalizedString("1 file was not imported: the validation before importing found it damaged or unreadable.", comment: ""),
-                manyRefused: NSLocalizedString("%lu files were not imported: the validation before importing found them damaged or unreadable.", comment: "")) {
-                ImportFeedback(processGraph: ingest.processGraph).alertIncompleteImport(message)
+            Self.alertShortfall(failedCopies: failedCopies, firstFailure: firstFailure, refusedSources: refusedSources, ingest: ingest)
+
+            if counts.indexingFailed {
+                ImportFeedback(processGraph: ingest.processGraph).alertIncompleteImport(
+                    NSLocalizedString("The database index could not be saved. Check disk space and write access. Keep the original files.", comment: ""))
+                return MediaImportOutcome(stopped: true)
             }
 
-            if MediaScanRules.ejectsAfterImport(asked: request.ejectCDDVD, copied: copyFiles, failedCopies: failedCopies,
+            if MediaScanRules.ejectsAfterImport(asked: request.ejectCDDVD, copied: copyFiles, failedCopies: failedCopies + damaged.count,
                                                 ejectPreference: ingest.processGraph.preferences[DatabasePreferences.ejectsMedia]),
                let first = filesInput.first {
                 _ = NSWorkspace.shared.unmountAndEjectDevice(atPath: first)
             }
 
-            return MediaImportOutcome(stopped: Thread.current.isCancelled)
+            return MediaImportOutcome(stopped: Thread.current.isCancelled, lostFiles: failedCopies + damaged.count)
+        }
+    }
+
+    /// Says what an import did not take, when it left something out.
+    static func alertShortfall(failedCopies: Int, firstFailure: String?, refusedSources: [String], ingest: DatabaseIngest) {
+        if let message = ImportShortfall.alertMessage(
+            failedCopies: failedCopies, firstFailure: firstFailure, refusedFiles: refusedSources,
+            copyFailed: NSLocalizedString("%lu file(s) could not be copied and were not indexed. Source files were preserved.\n\n%@\n\nFor OneDrive or another cloud provider, make the files available offline and retry. Also check access permissions and free disk space.", comment: ""),
+            oneRefused: NSLocalizedString("1 file was not imported: it is damaged or could not be read.", comment: "Import incomplete alert, followed by the file"),
+            manyRefused: NSLocalizedString("%lu files were not imported: they are damaged or could not be read.", comment: "Import incomplete alert, followed by the first of the files")) {
+            ImportFeedback(processGraph: ingest.processGraph).alertIncompleteImport(message)
         }
     }
 
@@ -480,7 +557,8 @@ struct MediaImportJob: @unchecked Sendable {
             let main = job.database.isMainDatabase() ? job.database : job.database.mainDatabase as? DicomDatabase
             let showsIt = job.request.addToAlbum && browser?.database === main
             return MediaImportDestination(browser: job.request.selectStudy ? browser : nil,
-                                          album: showsIt ? browser?.currentAlbumID(main) : nil)
+                                          album: showsIt ? browser?.currentAlbumID(main) : nil,
+                                          albumName: showsIt ? browser?.selectedAlbumName : nil)
         }
     }
 }

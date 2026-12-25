@@ -24,35 +24,74 @@ public enum ModalityWorklistQuery {
     static let scheduledStationName = DICOMTag(0x0040, 0x0010)
 
     /// The days of the scheduled procedure steps asked for.
-    public enum DateWindow: Int, CaseIterable, Sendable {
-        /// The steps scheduled for today.
-        case today = 0
-        /// Today and the six days after it.
-        case nextSevenDays = 1
-        /// Every step the node has, whatever its date.
-        case anyDate = 2
+    public enum DateWindow: Equatable, Sendable {
+        case today, tomorrow, nextSevenDays, anyDate
+        case specific(Date), range(Date, Date)
 
         /// The first and last day of the window, nil for no date matching.
         public func days(around now: Date, calendar: Calendar = .current) -> (from: Date, to: Date)? {
             switch self {
             case .today: return (now, now)
+            case .tomorrow:
+                let next = calendar.date(byAdding: .day, value: 1, to: now) ?? now
+                return (next, next)
             case .nextSevenDays: return (now, calendar.date(byAdding: .day, value: 6, to: now) ?? now)
             case .anyDate: return nil
+            case .specific(let day): return (day, day)
+            case .range(let start, let end): return (min(start, end), max(start, end))
             }
         }
     }
 
-    /// What the window filters on: the days, and optionally a modality and the
-    /// AE title of the scheduled station. Blank texts do not filter.
+    public enum SearchField: Int, Sendable {
+        case patientName, patientID, accessionNumber, procedure
+    }
+
+    public enum Period: Int, Sendable {
+        case all, morning, afternoon
+
+        var timeRange: String {
+            switch self {
+            case .all: return ""
+            case .morning: return "000000-115959.999999"
+            case .afternoon: return "120000-"
+            }
+        }
+
+        func includes(_ time: String) -> Bool {
+            guard self != .all else { return true }
+            guard let hour = DICOMDateTime.time(time)?.hour else { return false }
+            return self == .morning ? hour < 12 : hour >= 12
+        }
+    }
+
+    /// Arrival is a property of the local database and can change between queries.
+    public enum Receipt: Int, Sendable {
+        case all, received, outstanding
+
+        public func includes(received: Bool) -> Bool {
+            self == .all || (self == .received) == received
+        }
+    }
+
     public struct Filter: Equatable, Sendable {
         public var dateWindow: DateWindow
-        public var modality: String?
+        public var modalities: Set<String>
         public var stationAETitle: String?
+        public var field: SearchField = .patientName
+        public var text = ""
+        public var period: Period = .all
 
         public init(dateWindow: DateWindow = .today, modality: String? = nil, stationAETitle: String? = nil) {
             self.dateWindow = dateWindow
-            self.modality = modality
+            self.modalities = Set([nonBlank(modality)].compactMap { $0 })
             self.stationAETitle = stationAETitle
+        }
+
+        /// Multiple modalities are alternatives. Check the shift on every
+        /// day separately, excluding steps with unknown times from either shift.
+        public func includes(_ step: ScheduledProcedure) -> Bool {
+            (modalities.isEmpty || modalities.contains(step.modality)) && period.includes(step.startTime)
         }
     }
 
@@ -61,9 +100,22 @@ public enum ModalityWorklistQuery {
     public static func keys(for filter: Filter, now: Date = Date(), calendar: Calendar = .current)
         throws(PluginQueryKeys.Failure) -> [PluginQueryKeys.Key] {
         let days = filter.dateWindow.days(around: now, calendar: calendar)
+        let text = nonBlank(filter.text)
+        let contains = text.map { "*" + $0 + "*" }
         var keys = try PluginQueryKeys.identifier(level: .worklist, filters: .init(
-            modality: nonBlank(filter.modality), dateFrom: days?.from, dateTo: days?.to,
+            patientName: filter.field == .patientName ? contains?.replacingOccurrences(of: " ", with: "*") : nil,
+            patientID: filter.field == .patientID ? text : nil,
+            accessionNumber: filter.field == .accessionNumber ? text : nil,
+            modality: filter.modalities.count == 1 ? filter.modalities.first : nil,
+            description: filter.field == .procedure ? contains : nil,
+            dateFrom: days?.from, dateTo: days?.to,
             scheduledStationAETitle: nonBlank(filter.stationAETitle)))
+        // A combined DA/TM range spanning several dates can mean one
+        // continuous interval. Send TM only for a single scheduled day.
+        if let days, calendar.isDate(days.from, inSameDayAs: days.to),
+           let index = keys.firstIndex(where: { $0.tag == PluginQueryKeys.scheduledStartTime }) {
+            keys[index].value = filter.period.timeRange
+        }
         keys.append(.init(scheduledStationName, "ScheduledStationName", inScheduledStep: true))
         return keys
     }
@@ -83,6 +135,33 @@ public enum ModalityWorklistQuery {
     public static func name(of node: DICOMNode) -> String {
         let description = node.nodeDescription?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return description.isEmpty ? (node.aeTitle ?? "") : description
+    }
+
+    /// A label can be shared by several locations. Keep selections tied
+    /// to the endpoint even when Locations is reordered or edited.
+    private static func endpoint(of node: DICOMNode) -> String {
+        "\(node.aeTitle ?? "")@\(node.address ?? ""):\(node.port)"
+    }
+
+    public struct Source: Sendable, Identifiable {
+        public let node: DICOMNode
+        public let name: String
+        public var id: String { endpoint(of: node) }
+
+        public func isSelected(in selection: Set<String>) -> Bool {
+            selection.isEmpty || selection.contains(id)
+        }
+    }
+
+    public static func sources(_ entries: [DICOMNode]) -> [Source] {
+        var seen = Set<String>()
+        let unique = nodes(entries).filter { seen.insert(endpoint(of: $0)).inserted }
+        let groups = Dictionary(grouping: unique, by: name(of:))
+        return unique.map { node in
+            let label = name(of: node)
+            let title = groups[label]?.count == 1 && !label.isEmpty ? label : "\(label) (\(endpoint(of: node)))"
+            return Source(node: node, name: title)
+        }
     }
 
     private static func nonBlank(_ text: String?) -> String? {
@@ -193,14 +272,19 @@ public struct ScheduledProcedure: Equatable, Hashable, Sendable, Identifiable {
 /// The reading of DICOM dates (DA, YYYYMMDD) and times (TM, HH, HHMM or HHMMSS
 /// with an optional fraction) of a worklist answer.
 enum DICOMDateTime {
+    /// The midnight `text` starts at in `calendar`'s time zone. A DICOM date is
+    /// Gregorian whatever calendar the user has, whose years, months and days
+    /// are others.
     static func day(_ text: String, calendar: Calendar) -> Date? {
         let digits = text.trimmingCharacters(in: .whitespaces)
         guard digits.count == 8, digits.allSatisfy(\.isASCII), let year = Int(digits.prefix(4)),
               let month = Int(digits.dropFirst(4).prefix(2)), let day = Int(digits.suffix(2)),
               (1...12).contains(month), (1...31).contains(day) else { return nil }
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
         let components = DateComponents(year: year, month: month, day: day)
-        guard let date = calendar.date(from: components),
-              calendar.component(.day, from: date) == day, calendar.component(.month, from: date) == month else { return nil }
+        guard let date = gregorian.date(from: components),
+              gregorian.component(.day, from: date) == day, gregorian.component(.month, from: date) == month else { return nil }
         return date
     }
 
@@ -275,8 +359,9 @@ public enum ModalityWorklistMatching {
     /// - The Accession Number identifies the order; a study with the same
     ///   number but another patient's ID is a different order of another
     ///   information system, not this one.
-    /// - The Patient ID alone matches only a study made on the scheduled day,
-    ///   since a patient has studies on other days too.
+    /// - The Patient ID alone can match a study on the scheduled day when
+    ///   either side lacks an Accession Number. Two distinct orders can be
+    ///   scheduled for the same patient that day.
     ///
     /// The surest match wins. Among studies found the same way (an order
     /// filled by two studies, a patient with two studies on the day), it is
@@ -298,7 +383,8 @@ public enum ModalityWorklistMatching {
             } else if !procedure.accessionNumber.isEmpty && study.accessionNumber == procedure.accessionNumber
                         && (procedure.patientID.isEmpty || study.patientID.isEmpty || study.patientID == procedure.patientID) {
                 found = .accessionNumber
-            } else if !procedure.patientID.isEmpty && study.patientID == procedure.patientID,
+            } else if (procedure.accessionNumber.isEmpty || study.accessionNumber.isEmpty),
+                      !procedure.patientID.isEmpty && study.patientID == procedure.patientID,
                       let day, let date = study.date, calendar.isDate(date, inSameDayAs: day) {
                 found = .patientIDOnScheduledDay
             }

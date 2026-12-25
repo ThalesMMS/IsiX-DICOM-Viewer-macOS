@@ -40,6 +40,7 @@
 import AppKit
 import IsiXDatabase
 import IsiXPreferences
+import IsiXStorage
 import Synchronization
 
 // The Sources list of the database window. What it lists and how it follows
@@ -243,7 +244,7 @@ public final class BrowserSourcesHelper: NSObject, @MainActor HorosBonjourBrowse
 
     @objc(tableView:validateDrop:proposedRow:proposedDropOperation:)
     public func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation operation: NSTableView.DropOperation) -> NSDragOperation {
-        sourceList?.validateDrop(on: tableView, proposedRow: row, operation: operation) ?? []
+        sourceList?.validateDrop(info, on: tableView, proposedRow: row, operation: operation) ?? []
     }
 
     @objc(tableView:acceptDrop:row:dropOperation:)
@@ -268,7 +269,9 @@ public final class DefaultLocalDatabaseNodeIdentifier: LocalDatabaseNodeIdentifi
     @MainActor
     public class func identifier() -> DefaultLocalDatabaseNodeIdentifier! {
         if _identifier == nil {
-            _identifier = self.localDatabaseNodeIdentifier(withPath: DicomDatabase.default().baseDirPath) as? DefaultLocalDatabaseNodeIdentifier
+            // Listed also while it is not open, as when the folder of its images is not there.
+            let folder = DicomDatabase.default()?.baseDirPath ?? (DicomDatabase.defaultBaseDirPath() as NSString?)?.resolvingSymlinksAndAliases()
+            _identifier = self.localDatabaseNodeIdentifier(withPath: folder) as? DefaultLocalDatabaseNodeIdentifier
         }
         return _identifier
     }
@@ -317,9 +320,18 @@ public final class MountedDatabaseNodeIdentifier: LocalDatabaseNodeIdentifier {
     // Every stored property is an optional or a scalar, valid as the zeroed
     // memory +alloc hands over.
     private var _database: DicomDatabase?
+    /// The index the scan makes of the volume, in a temporary folder; nil for
+    /// one with a database of its own, which is read in place.
+    var scannedDatabase: DicomDatabase? { _database }
     /// The thread that scans the volume, while it runs.
     private let scanThread = Mutex<Thread?>(nil)
     private var _unmountButton: NSButton?
+    /// Whether the volume was about to be unmounted while its scan ran, which stopped it.
+    @MainActor private(set) var wasInterrupted = false
+    /// The volume was not read, because the App Sandbox keeps it from the
+    /// application until the user gives the access in a panel.
+    var awaitsAccess: Bool { keptBySandbox.load(ordering: .relaxed) }
+    private let keptBySandbox = Atomic<Bool>(false)
 
     /// The list that shows the volume, which the scan tells what it found;
     /// set by the list right after it makes the volume, before the scan
@@ -335,7 +347,12 @@ public final class MountedDatabaseNodeIdentifier: LocalDatabaseNodeIdentifier {
     public override init() {
         super.init()
         // Made on the main thread: by the sources list, when it sees a volume.
-        _unmountButton = assumeMainActor(self) { node -> NSButton in
+        _unmountButton = makeUnmountButton()
+    }
+
+    /// The eject button of the row, on the main thread.
+    private func makeUnmountButton() -> NSButton {
+        assumeMainActor(self) { node -> NSButton in
             let unmountButton = NSButton(frame: NSMakeRect(0, 0, 14, 14))
             unmountButton.image = NSImage(named: "Eject_gray")
             unmountButton.image?.size = NSMakeSize(10, 11)
@@ -358,14 +375,31 @@ public final class MountedDatabaseNodeIdentifier: LocalDatabaseNodeIdentifier {
     // (DataNodeIdentifier.h), so no trapping stub is generated for it here: the
     // factory's call reaches the Objective-C implementation, which sends -init.
 
-    /// Unmounts and ejects the device, off the main thread: a busy disc can
-    /// take seconds to answer.
+    /// Unmounts and ejects the device. One that stays mounted, as while another
+    /// application uses a file of it, is said, and its row goes back to what it was.
     @objc(_eject:)
     func _eject(_ sender: Any?) {
-        let url = URL(fileURLWithPath: devicePath ?? "")
-        ActivityThread.startUnlisted(name: "Eject") { _ in
-            try? NSWorkspace.shared.unmountAndEjectDevice(at: url)
+        let volume = ScannedVolume(node: self)
+        // First what was annotated on it, which goes with it.
+        onMainActor {
+            let goesNow = volume.node.sourceList?.discAnnotations.mayEject(volume.node) { volume.node.eject() }
+            if goesNow != false { volume.node.eject() }
         }
+    }
+
+    private func eject() {
+        let volume = ScannedVolume(node: self)
+        VolumeEjection.start(volumeAtPath: devicePath ?? "") {
+            volume.node.ejectionRefused()
+        }
+    }
+
+    /// The volume stays: the row has its button again, which went when the system
+    /// said that the volume was about to go, and a scan stopped then starts over.
+    @MainActor private func ejectionRefused() {
+        if _unmountButton == nil { _unmountButton = makeUnmountButton() }
+        sourceList?.volumeStays(self)
+        VolumeEjection.tellRefusal(ofVolumeNamed: self.description ?? devicePath ?? "")
     }
 
     @objc(initiateVolumeScan)
@@ -411,7 +445,9 @@ public final class MountedDatabaseNodeIdentifier: LocalDatabaseNodeIdentifier {
                 thread.name = NSLocalizedString("Scanning disc...", comment: "")
                 ThreadsManager.default().addThreadAndStart(thread)
 
-                let scanSelectsIt = database?.scan(atPath: self.devicePath) ?? false
+                // One the App Sandbox keeps would list no file, as an empty one.
+                let isKept = SandboxFileAccess.isKept(self.devicePath ?? "")
+                let scanSelectsIt = isKept ? false : database?.scan(atPath: self.devicePath) ?? false
                 var imageCount = 0
                 N2ManagedObjectContextPerformAndWait(database?.managedObjectContext) {
                     imageCount = database?.objects(forEntity: database?.imageEntity())?.count ?? 0
@@ -419,9 +455,17 @@ public final class MountedDatabaseNodeIdentifier: LocalDatabaseNodeIdentifier {
 
                 // The list and what it shows are the main thread's: this thread scans the disc.
                 let volume = ScannedVolume(node: self)
-                if imageCount == 0 {
+                switch MediaScanRules.content(isKept: isKept, images: imageCount) {
+                case .notPermitted:
+                    keptBySandbox.store(true, ordering: .relaxed)
+                    // A question: from the run loop, not inside the main queue.
+                    onMainRunLoop { volume.node.sourceList?.askForAccess(to: volume.node) }
+                    return
+                case .withoutImages:
                     onMainActor { volume.node.sourceList?.volumeScanFoundNothing(volume.node) }
                     return
+                case .withImages:
+                    break
                 }
 
                 let preferences = PreferencesSource.process.preferences
@@ -465,8 +509,9 @@ public final class MountedDatabaseNodeIdentifier: LocalDatabaseNodeIdentifier {
         var scan = true
         var path: String? = nil
 
-        // Does it contain a data folder?
-        if let devicePath, DatabaseLocation.existingDataDirectory(inFolder: devicePath) != nil {
+        // Does it contain a data folder? One the App Sandbox keeps does not open,
+        // and is asked for by the scan, as any other medium is.
+        if let devicePath, DatabaseLocation.existingDataDirectory(inFolder: devicePath) != nil, !SandboxFileAccess.isKept(devicePath) {
             path = devicePath
             scan = false
         }
@@ -510,6 +555,7 @@ public final class MountedDatabaseNodeIdentifier: LocalDatabaseNodeIdentifier {
 
         // The sources table asks while it draws, on the main thread.
         let devicePath = self.devicePath, detected = self.detected, unmountButton = _unmountButton
+        let awaitsAccess = self.awaitsAccess
         MainActor.assumeIsolated {
             let im = NSWorkspace.shared.icon(forFile: devicePath ?? "")
             im.size = im.sizeByScalingProportionally(toSize: cell.image != nil ? cell.image!.size : NSMakeSize(16, 16))
@@ -517,6 +563,11 @@ public final class MountedDatabaseNodeIdentifier: LocalDatabaseNodeIdentifier {
 
             if !detected {
                 cell.textColor = NSColor.gray
+            }
+            if awaitsAccess {
+                cell.rightText = NSLocalizedString("No permission", comment: "App Store edition: beside the name of a mounted disc that was not read, in the Sources list") as NSString
+                // The tooltip has the reason too; the name is only here.
+                cell.rightTextYields = true
             }
 
             if let unmountButton {
@@ -526,7 +577,8 @@ public final class MountedDatabaseNodeIdentifier: LocalDatabaseNodeIdentifier {
     }
 
     public override func toolTip() -> String! {
-        return self.devicePath
+        guard awaitsAccess, let devicePath else { return self.devicePath }
+        return devicePath + "\n" + NSLocalizedString("This disk was not read: IsiX DICOM Viewer has no permission to read it. Click it to give the permission.", comment: "App Store edition: tooltip of a mounted disc in the Sources list")
     }
 
     public override func isReadOnly() -> Bool {
@@ -541,10 +593,14 @@ public final class MountedDatabaseNodeIdentifier: LocalDatabaseNodeIdentifier {
     /// The volume is going: its scan stops, and its row and eject button go.
     @objc(willUnmount)
     public func willUnmount() {
-        DCMPix.purgeCachedDictionaries()
-        scanThread.withLock { $0?.cancel() }
+        DCMPix.purgeCachedFiles(ofVolumeAt: devicePath)
+        let wasScanning = scanThread.withLock { thread in
+            thread?.cancel()
+            return thread != nil
+        }
 
         let volume = ScannedVolume(node: self)
+        if wasScanning { onMainActor { volume.node.wasInterrupted = true } }
         onMainActor { volume.node.sourceList?.redraw() }
 
         if let button = _unmountButton { onMainActor { button.removeFromSuperview() } }

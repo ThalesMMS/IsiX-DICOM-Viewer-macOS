@@ -107,4 +107,21 @@ public enum ROISeriesTransfer {
                           width: max(abs(vx.x), abs(vy.x)), height: max(abs(vx.y), abs(vy.y)))
         }
     }
+
+    /// What of a ROI says where it is: its points, or the position of its
+    /// rectangle and, but for a single position, its opposite corner.
+    public static func outline(points: [NSPoint], rect: NSRect, kind: RectKind) -> [NSPoint] {
+        switch kind {
+        case .pointsOnly: return points
+        case .point: return [rect.origin]
+        case .centreAndRadii, .cornerAndExtent:
+            return [rect.origin, NSPoint(x: rect.origin.x + rect.size.width, y: rect.origin.y + rect.size.height)]
+        }
+    }
+
+    /// Whether two outlines on one image are the same, within a tenth of a
+    /// pixel: an archive keeps the coordinates of a ROI in single precision.
+    public static func isSamePlace(_ a: [NSPoint], _ b: [NSPoint]) -> Bool {
+        !a.isEmpty && a.count == b.count && zip(a, b).allSatisfy { abs($0.x - $1.x) <= 0.1 && abs($0.y - $1.y) <= 0.1 }
+    }
 }

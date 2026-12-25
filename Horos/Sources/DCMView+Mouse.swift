@@ -53,6 +53,36 @@ import IsiXROI
 // (ROIEditingSession, ROIRepulsor); the ROI notifications go through
 // ROIEventEmitter.
 
+/// The Control-click a plugin took when its menu was asked for: the mouse down
+/// AppKit sends for want of a menu is the same event, already given to it.
+@MainActor private var controlClickTakenByPlugin: NSEvent?
+
+/// The undo step of a gesture in a view that may edit its ROIs: the 2D viewer
+/// keeps it only if they changed, one for all the points of a contour, and so
+/// does a window of the orthogonal MPR. The 3D MPR and the curved MPR keep what
+/// a gesture deleted.
+extension ViewerUndoQueue {
+    static func gestureBegan(on view: DCMView) {
+        if let viewer = view.windowController() as? ViewerController {
+            gestureBegan(in: viewer, drawing: view.horos_drawingROI ? view.horos_curROI : nil)
+        } else if let window = ReconstructionROIUndo.of(view) {
+            window.gestureBegan(on: view)
+        } else {
+            ReconstructionROIDeletions.began(on: view)
+            inputMessages(view.windowController())?.inputAddToUndoQueue("roi")
+        }
+    }
+
+    static func gestureEnded(on view: DCMView) {
+        guard let viewer = view.windowController() as? ViewerController else {
+            ReconstructionROIUndo.of(view)?.gestureEnded(on: view)
+            ReconstructionROIDeletions.ended(on: view)
+            return
+        }
+        gestureEnded(in: viewer, drawing: view.horos_drawingROI ? view.horos_curROI : nil)
+    }
+}
+
 extension DCMView {
 
     // MARK: - Mouse buttons
@@ -82,7 +112,9 @@ extension DCMView {
     public override dynamic func mouseDown(with event: NSEvent) {
         self.cancelOpeningScaleToFitForInteraction()
         if self.shouldIgnoreHiddenCursorEvent(event) { return }
-        if self.event(toPlugins: event) { return }
+        let takenAsMenu = event === controlClickTakenByPlugin
+        controlClickTakenByPlugin = nil
+        if takenAsMenu || self.event(toPlugins: event) { return }
 
         self.horos_currentMouseEventTool = ToolMode(rawValue: -1)!
 
@@ -138,8 +170,6 @@ extension DCMView {
     /// The body of -mouseDown: with images, under the draw lock. A double-click
     /// a hot key takes goes no further.
     private func mouseDownWithImages(_ event: NSEvent) {
-        let wc = inputMessages(self.windowController())
-
         self.deleteLens()
 
         self.erase2DPointMarker()
@@ -230,8 +260,6 @@ extension DCMView {
         if tool == .tRepulsor {
             self.deleteMouseDownTimer()
 
-            wc?.inputAddToUndoQueue("roi")
-
             let tempPt = self.convert(fromNSView2GL: self.convert(eventLocation, from: nil))
 
             if self.anyROI(at: tempPt) {
@@ -239,14 +267,6 @@ extension DCMView {
                 tool = .tPencil
                 self.horos_repulsorROIEdition = true
             } else {
-                self.deleteMouseDownTimer()
-                let timer = Timer.scheduledTimer(timeInterval: 0.05, target: self, selector: NSSelectorFromString("setAlphaRepulsor:"),
-                                                 userInfo: event, repeats: true)
-                self.horos_repulsorColorTimer = timer
-                self.horos_repulsorAlpha = 0.1
-                self.horos_repulsorAlphaSign = 1.0
-                self.horos_repulsorRadius = 0
-
                 let pixSpacingRatio = ViewInput.pixelRatio(spacingX: self.pixelSpacingX, spacingY: self.pixelSpacingY)
 
                 let selected = ViewROIEditing.rois(self.selectedROIs())
@@ -264,13 +284,19 @@ extension DCMView {
                 let pushedROIs = roiArray.filter(pushed).map { ViewROIEditing.points($0.points) }
 
                 let distance = ViewInput.repulsorDistance(firstROI: firstROI, pushedROIs: pushedROIs, click: tempPt, pixelRatio: pixSpacingRatio)
-                self.horos_repulsorRadius = ViewInput.repulsorRadius(distance: distance, imageWidth: self.curDCM.pwidth)
-
-                if roiArray.count == 0 || distance == 0 {
+                // A modal alert can consume the mouse-up that stops the timer.
+                guard !roiArray.isEmpty, distance != 0 else {
                     _ = HorosAlertPanel.runCritical(title: NSLocalizedString("Repulsor", comment: ""),
                                                 message: NSLocalizedString("The Repulsor tool works only if ROIs (Length ROI, Opened and Closed Polygon ROI and Pencil ROI) are on the image.", comment: ""),
                                                 defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+                    return
                 }
+                ViewerUndoQueue.gestureBegan(on: self)
+                self.horos_repulsorRadius = ViewInput.repulsorRadius(distance: distance, imageWidth: self.curDCM.pwidth)
+                self.horos_repulsorAlpha = 0.1
+                self.horos_repulsorAlphaSign = 1.0
+                self.horos_repulsorColorTimer = Timer.scheduledTimer(timeInterval: 0.05, target: self,
+                    selector: NSSelectorFromString("setAlphaRepulsor:"), userInfo: event, repeats: true)
             }
         }
 
@@ -309,10 +335,10 @@ extension DCMView {
         if usesROI {
             self.horos_mouseDraggedForROIUndo = !menuHit
             if !menuHit {
-                wc?.inputAddToUndoQueue("roi")
+                ViewerUndoQueue.gestureBegan(on: self)
             }
 
-            if let e = HorosObjCException.caught({ self.mouseDownWithROITool(tool, event: event, clickCount: clickCount) }) {
+            if let e = HorosObjCException.caught({ self.mouseDownWithROITool(tool, event: event, clickCount: ViewROIEditing.clickCount(clickCount)) }) {
                 NSLog("**** mouseDown ROI : %@", e)
             }
         }
@@ -364,8 +390,19 @@ extension DCMView {
 
         // The ROI under the click: its handles first, then anywhere on it.
         let flags = event.modifierFlags
+        // Generated lines share endpoints with their landmarks. A point drag
+        // starts on the landmark itself, even under its label. During a guided
+        // sequence only an existing point of that sequence can take the click.
+        let pointClick = tool == .t2DPoint && event.type == .leftMouseDown
+        let placing = pointClick ? ViewerMSKMeasurements.shared.placing(in: self) : nil
+        let landmark = pointClick ? rois.firstIndex { roi in
+            guard let link = roi.mskLink, link.role == .landmark, placing == nil || placing == link.session else { return false }
+            return roi.click(inROI: tempPt, halfWidth, halfHeight, self.horos_scaleValue, false) != 0
+        } : nil
         let click = ViewROIEditing.session(rois).toolClick(shift: flags.contains(.shift), command: flags.contains(.command)) { index, handles in
-            rois[index].click(inROI: tempPt, halfWidth, halfHeight, self.horos_scaleValue, handles) != 0
+            if let landmark { return landmark == index }
+            if placing != nil { return false }
+            return rois[index].click(inROI: tempPt, halfWidth, halfHeight, self.horos_scaleValue, handles) != 0
         }
 
         if click.deselectsTarget, let target = click.target {
@@ -388,7 +425,7 @@ extension DCMView {
 
                 wc?.inputBringToFrontROI(roi)
 
-                var roiVal = roi.click(inROI: tempPt, halfWidth, halfHeight, self.horos_scaleValue, true)
+                var roiVal = roi.click(inROI: tempPt, halfWidth, halfHeight, self.horos_scaleValue, landmark == nil)
                 if roiVal == Int(ROI_sleep) {
                     roiVal = roi.click(inROI: tempPt, halfWidth, halfHeight, self.horos_scaleValue, false)
                 }
@@ -455,13 +492,7 @@ extension DCMView {
                     }
 
                     if let roiName {
-                        var names: [String] = []
-                        for slice in self.horos_dcmRoiList ?? [] {
-                            for case let existingROI as ROI in (slice as? [Any]) ?? [] {
-                                if let name = existingROI.name { names.append(name) }
-                            }
-                        }
-                        aNewROI.name = ROIName.availableName(from: roiName, existingNames: names)
+                        aNewROI.name = ROIName.availableName(from: roiName, existingNames: ViewROIEditing.namesInUse(around: self))
                     }
 
                     // A numbered contour may belong to an object outlined on a
@@ -495,6 +526,9 @@ extension DCMView {
                         ROIEventEmitter.selected(aNewROI)
                     }
 
+                    if tool == .t2DPoint, event.type == .leftMouseDown {
+                        ViewerMSKMeasurements.shared.bindNewPoint(aNewROI, in: self)
+                    }
                     ROIEventEmitter.added(aNewROI, to: self, slice: Int32(self.horos_curImage))
                 }
             }
@@ -524,6 +558,8 @@ extension DCMView {
 
     @objc(mouseUp:)
     public override dynamic func mouseUp(with event: NSEvent) {
+        // Last, once the ROIs ended their drag, and on every way out.
+        defer { ViewerUndoQueue.gestureEnded(on: self) }
         if self.horos_lengthClickEvent != nil { self.finishLengthClick(event); return }
         if self.shouldIgnoreHiddenCursorEvent(event) { return }
         if self.event(toPlugins: event) { return }
@@ -733,6 +769,7 @@ extension DCMView {
 
     @objc(rightMouseUp:)
     public override dynamic func rightMouseUp(with event: NSEvent) {
+        ViewerUndoQueue.gestureEnded(on: self)
         if self.event(toPlugins: event) { return }
 
         self.horos_mouseDragging = false
@@ -751,14 +788,7 @@ extension DCMView {
             }
 
             if clickCount == 1 {
-                if self.is2DViewer() {
-                    let roi = self.click(inROI: self.convert(fromNSView2GL: self.convert(event.locationInWindow, from: nil)))
-                    if let roi {
-                        inputMessages(self.windowController())?.inputComputeContextualMenu(for: roi)
-                    } else {
-                        inputMessages(self.windowController())?.inputComputeContextualMenu()
-                    }
-                }
+                if self.is2DViewer() { self.computeContextualMenu(at: event) }
 
                 if let menu = self.menu(for: event) {
                     NSMenu.popUpContextMenu(menu, with: event, for: self)
@@ -801,6 +831,17 @@ extension DCMView {
 
     // MARK: - Contextual menu
 
+    /// Has the 2D viewer build the menu of the point clicked, of the ROI there
+    /// or of the image, and give it to its current image view, this one.
+    private func computeContextualMenu(at event: NSEvent) {
+        let viewer = inputMessages(self.windowController())
+        if let roi = self.click(inROI: self.convert(fromNSView2GL: self.convert(event.locationInWindow, from: nil))) {
+            viewer?.inputComputeContextualMenu(for: roi)
+        } else {
+            viewer?.inputComputeContextualMenu()
+        }
+    }
+
     /// The view's menu, with the ROI labels when the image has ROIs; none
     /// when a plugin takes the mouse or with Control-Option, which windows
     /// the blended image.
@@ -811,10 +852,24 @@ extension DCMView {
         self.horos_contextualMenuInWindowPosX = Float(contextualMenuWhere.x)
         self.horos_contextualMenuInWindowPosY = Float(contextualMenuWhere.y)
         if theEvent.modifierFlags.contains(.control) && theEvent.modifierFlags.contains(.option) { return nil }
+        // AppKit asks for the menu of a Control-click with the press of the left
+        // button, and sends no right button events: the menu in the view is the
+        // one of the last right click, or none.
+        if theEvent.type == .leftMouseDown && theEvent.modifierFlags.contains(.control) && self.is2DViewer() {
+            if self.event(toPlugins: theEvent) {
+                controlClickTakenByPlugin = theEvent
+                return nil
+            }
+            self.window?.makeKeyAndOrderFront(self)
+            self.window?.makeFirstResponder(self)
+            self.sendSyncMessage(0)
+            self.computeContextualMenu(at: theEvent)
+        }
         let menu = self.menu?.copy() as? NSMenu
         // A copy has no delegate: the view's menu may have one that prepares it
         // each time it opens.
         menu?.delegate = self.menu?.delegate
+        if let menu { ViewerMasksPanel.addFindings(to: menu, report: self) }
         if (self.horos_curRoiList?.count ?? 0) > 0, let menu {
             menu.addItem(NSMenuItem.separator())
             let labels = menu.addItem(withTitle: NSLocalizedString("ROI Labels...", comment: ""),

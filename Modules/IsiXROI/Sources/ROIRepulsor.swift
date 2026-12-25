@@ -51,7 +51,7 @@ public struct ROIRepulsor: Sendable, Equatable {
     public var center: CGPoint
     /// Its radius, in pixels.
     public var radius: Int32
-    /// The ratio the rows are scaled by (ViewInput's repulsor ratio).
+    /// The height of a row in column widths (ViewInput's repulsor ratio).
     public var pixelRatio: Float
     /// The view's scale: the spacing kept between the points follows it.
     public var scale: Float
@@ -95,9 +95,11 @@ public struct ROIRepulsor: Sendable, Equatable {
         let maxD = Float(50.0 / Double(scale))
         let maxN = Float(10.0 * Double(scale))
         let radius = Float(self.radius)
-        let area = NSMakeRect(center.x - CGFloat(self.radius), center.y - CGFloat(self.radius),
-                              CGFloat(Double(self.radius) * 2.0), CGFloat(Double(self.radius) * 2.0))
         let ratio = CGFloat(pixelRatio)
+        // The radius is in column widths: over the rows it spans radius / ratio.
+        let rows = CGFloat(self.radius) / ratio
+        let area = NSMakeRect(center.x - CGFloat(self.radius), center.y - rows,
+                              CGFloat(Double(self.radius) * 2.0), rows * 2.0)
         let wraps = type == Self.closedPolygon || type == Self.pencil
 
         var points = original
@@ -112,8 +114,10 @@ public struct ROIRepulsor: Sendable, Equatable {
                 let d = Float(sqrt(Double(dx * dx + dy * dy)))
 
                 if d < radius {
-                    let moveX = dx / d * radius - dx
-                    let moveY = dy / d * radius - dy
+                    // To the edge along the line from the centre, back in rows
+                    // for y. A point on the centre has no line: it goes along x.
+                    let moveX = d == 0 ? radius : dx / d * radius - dx
+                    let moveY = d == 0 ? 0 : (dy / d * radius - dy) / pixelRatio
                     if type == Self.point2D {
                         edits.append(.moveRect(dx: moveX, dy: moveY))
                     } else {
@@ -122,8 +126,8 @@ public struct ROIRepulsor: Sendable, Equatable {
                         points[Int(j)].y += CGFloat(moveY)
                     }
 
-                    pt.x += CGFloat(dx / d * radius - dx)
-                    pt.y += CGFloat(dy / d * radius - dy)
+                    pt.x += CGFloat(moveX)
+                    pt.y += CGFloat(moveY)
 
                     for delta: Int32 in -1...1 {
                         var k = j + delta

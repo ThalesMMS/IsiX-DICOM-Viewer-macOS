@@ -11,18 +11,26 @@ when it was a shared one: with the browser on a local database, the server's
 rows kept the former comment and status, which the next update of the index
 then brought back to the viewer.
 
-The real StudyAnnotationEditor.swift, the real comment action of
+The status is written when it is chosen, in the pop-up or with a hot key (both
+reach -setStatusValue:): it used to wait for the close of the viewer, and a
+change of series, which forgets the pending status first, also when it is then
+refused, lost it.
+
+The real StudyAnnotationEditor.swift, the real status methods of
+ViewerController+CommentsStatus.swift, the real comment action of
 ViewerContextualMenuBuilder.swift (`contextualMenuEvent(_:in:)`) and, once it
 exists, the real RemoteDicomDatabase.database(of:) of RemoteDicomDatabase.swift
 are compiled against doubles of the viewer, the browser, the databases and their
 contexts. It is checked that, with the browser on the local database and on the
 shared one, each of the four writes sends one SETVA to the shared database of
-the image, with the key path and the value written locally; that an image of an
+the image, with the key path and the value written locally, before it is written:
+the setter saves it, and the former value, which the shared database goes back to
+when the server does not take the new one, is gone then; that an image of an
 independent database of the shared one is told through the main database; and
 that an image of a local database, or of no database, sends nothing, even while
 the browser shows the shared database. It is also checked that the key images
-ask the same RemoteDicomDatabase.database(of:). No app, no network and no DICOM
-file are needed.
+ask the same RemoteDicomDatabase.database(of:), and tell it before they mark. No
+app, no network and no DICOM file are needed.
 """
 from pathlib import Path
 import importlib.util
@@ -67,12 +75,20 @@ class DicomDatabase {
 
 /// What the servers were told: database, image, key path, value.
 nonisolated(unsafe) var told: [String] = []
+/// The value the image had here when each was told.
+nonisolated(unsafe) var formers: [String] = []
 
 final class RemoteDicomDatabase: DicomDatabase {
     let name: String
     init(_ name: String) { self.name = name }
     func object(_ object: NSManagedObject?, setValue value: Any?, forKey key: String?) {
         told.append("\(name) \((object as? DicomImage)?.name ?? "nil") \(key ?? "nil") = \(value.map { "\($0)" } ?? "nil")")
+        let series = (object as? DicomImage)?.series
+        switch key {
+        case "series.comment": formers.append(series?.comment ?? "nil")
+        case "series.study.comment": formers.append(series?.study?.comment ?? "nil")
+        default: formers.append(series?.study?.stateText?.stringValue ?? "nil")
+        }
     }
 }
 
@@ -99,6 +115,7 @@ final class DicomStudy {
 
 final class DCMView {
     var curImage = 0
+    var needsDisplay = false
 }
 
 extension NSWindow {
@@ -134,7 +151,12 @@ final class ProcessGraph {
     var horos_StatusPopup: NSPopUpButton?
     var horos_statusValueToApply: Int32 = -1
     func horos_fileList(at index: Int) -> NSMutableArray? { files }
-    func buildMatrixPreview(_ update: Bool) {}
+    func buildMatrixPreview(_ update: Bool) { refreshed.append("thumbnails") }
+    /// What was brought up to date beside the comment and the status.
+    var refreshed: [String] = []
+    func adjustKeyImage() { refreshed.append("box") }
+    struct KeyImages { let viewer: ViewerController; @MainActor func refreshStrip() { viewer.refreshed.append("strip") } }
+    var keyImageActions: KeyImages { KeyImages(viewer: self) }
     func horosLoadViewerPanels() {}
 }
 
@@ -200,7 +222,7 @@ func run() {
 
     /// The four writes of the viewer on `file`, and what the servers were told.
     func writes(_ file: DicomImage, _ tag: String) -> [String] {
-        told = []
+        (told, formers) = ([], [])
         viewer.files = [file]
         viewer.horos_CommentsEditField?.stringValue = "series " + tag
         viewer.endSetComments(tag: 1)
@@ -208,9 +230,21 @@ func run() {
         viewer.horos_CommentsEditField?.stringValue = "study " + tag
         viewer.endSetComments(tag: 2)
         check(file.series?.study?.comment == "study " + tag, "the comments sheet did not write the study comment")
-        viewer.horos_statusValueToApply = 2
-        viewer.studyAnnotations.applyStatus()
-        check(file.series?.study?.stateText == 2, "the status pop-up did not write the study's status")
+        let popup = NSPopUpButton()
+        popup.addItem(withTitle: "dictated")
+        popup.lastItem?.tag = 2
+        popup.select(popup.lastItem)
+        viewer.setStatus(popup)
+        // What a change of series does before it looks at the new series.
+        viewer.horos_statusValueToApply = -1
+        check(file.series?.study?.stateText == 2, "the status chosen in the pop-up is lost when the series changes")
+        // The next series is of another study; then the viewer closes.
+        let next = image("next", nil)
+        viewer.setStatusValue(2)
+        viewer.files = [next]
+        viewer.applyStatusValue()
+        check(next.series?.study?.stateText == nil, "the status chosen for a study was written to the next one shown")
+        viewer.files = [file]
         let root = NSMenu(title: "Root"), lung = NSMenu(title: "Lung")
         let item = lung.addItem(withTitle: "Nodule " + tag, action: nil, keyEquivalent: "")
         root.addItem(withTitle: "Lung", action: nil, keyEquivalent: "").submenu = lung
@@ -221,7 +255,8 @@ func run() {
 
     func expected(_ name: String, _ tag: String) -> [String] {
         ["shared \(name) series.comment = series \(tag)", "shared \(name) series.study.comment = study \(tag)",
-         "shared \(name) series.study.stateText = 2", "shared \(name) series.comment = Lung: Nodule \(tag)"]
+         "shared \(name) series.study.stateText = 2", "shared \(name) series.study.stateText = 2",
+         "shared \(name) series.comment = Lung: Nodule \(tag)"]
     }
 
     // The browser shows the local database, a viewer an image of the shared one: the server is told each write.
@@ -229,6 +264,8 @@ func run() {
     let remote = image("remote", shared.managedObjectContext)
     let sent = writes(remote, "a")
     check(sent == expected("remote", "a"), "browser on the local database: the server was not told the viewer's writes: \(sent)")
+
+    check(formers == ["nil", "nil", "nil", "2", "series a"], "the shared database was told a value after it was written here, and cannot go back to the former one: \(formers)")
 
     // The browser shows the shared database: the same.
     graph.currentBrowser?.database = shared
@@ -240,6 +277,28 @@ func run() {
     independent.mainDatabase = shared
     let sentIndependent = writes(image("independent", independent.managedObjectContext), "c")
     check(sentIndependent == expected("independent", "c"), "an image of an independent database was not told through the main database: \(sentIndependent)")
+
+    // The server did not take the last ones: the values went back in the index, and the window shows them.
+    let back = image("back", shared.managedObjectContext), states = NSPopUpButton()
+    for tag in 0...2 { states.addItem(withTitle: "\(tag)"); states.lastItem?.tag = tag }
+    (viewer.files, viewer.horos_StatusPopup) = ([back], states)
+    viewer.horos_CommentsEditField?.stringValue = "not taken"
+    viewer.endSetComments(tag: 1)
+    viewer.setStatusValue(2)
+    check(viewer.horos_CommentsField?.title == "not taken" && states.selectedTag() == 2, "the window does not show what was written")
+    back.series?.comment = nil
+    back.series?.study?.comment = "of the study"
+    back.series?.study?.stateText = 1
+    viewer.refreshed = []
+    viewer.studyAnnotations.showStored()
+    check(viewer.horos_CommentsField?.title == "of the study" && states.selectedTag() == 1, "after the values went back the window shows \(viewer.horos_CommentsField?.title ?? "nil"), \(states.selectedTag())")
+    check(viewer.refreshed == ["box", "strip", "thumbnails"] && viewer.horos_imageView?.needsDisplay == true, "the key images shown are not brought up to date: \(viewer.refreshed)")
+    back.series?.study?.comment = nil
+    viewer.studyAnnotations.showStored()
+    check(viewer.horos_CommentsField?.title == "Add a comment", "a comment that went back to none stays on the button")
+    viewer.files = []
+    viewer.studyAnnotations.showStored()
+    viewer.horos_StatusPopup = nil
 
     // An image of a local database, and one of no database, while the browser shows the shared one: no request.
     let sentLocal = writes(image("local", local.managedObjectContext), "d")
@@ -270,6 +329,10 @@ def main():
         asked = indicator.swift_code(member(keys, 'func remoteDatabase(of file: NSManagedObject?) -> RemoteDicomDatabase? {'))
         if 'RemoteDicomDatabase.database(of: file)' not in asked:
             failures.append('the key images do not ask RemoteDicomDatabase.database(of:) for the shared database of a file')
+        for action in ('checkBoxChanged', 'markImagesWithROIs', 'markEveryImage'):
+            marking = indicator.swift_code(member(keys, f'func {action}('))
+            if not 0 <= marking.find('browser.remoteDatabase(of: file)?.object(file, setValue:') < marking.find('Self.setMark('):
+                failures.append(f'{action} marks before the shared database is told, which cannot go back to the former mark then')
     if shutil.which('xcrun') is None:
         for failure in failures:
             print('FAIL:', failure)
@@ -283,7 +346,8 @@ def main():
     action = member(menus, 'func contextualMenuEvent(_ sender: Any?, in viewer: ViewerController) {')
     builder = ('import AppKit\n\n@MainActor struct ViewerContextualMenuBuilder {\n    private let graph: ViewerSessionGraph\n'
                '    init(_ graph: ViewerSessionGraph) { self.graph = graph }\n\n    ' + action + '\n}\n'
-               '\nextension ViewerController {\n    func endSetComments(tag: Int) { studyAnnotations.endComments(tag: tag) }\n}\n')
+               '\nextension ViewerController {\n    func endSetComments(tag: Int) { studyAnnotations.endComments(tag: tag) }\n    '
+               + '\n    '.join(member(façade, 'func %s' % name) for name in ('applyStatusValue()', 'setStatusValue(', 'setStatus(')) + '\n}\n')
     # The base has no RemoteDicomDatabase.database(of:): its routes compile without it.
     shared = ('import CoreData\n\nextension RemoteDicomDatabase {\n    ' + member(remote, row) + '\n}\n') if row in remote else ''
 

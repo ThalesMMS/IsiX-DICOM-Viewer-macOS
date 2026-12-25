@@ -134,6 +134,16 @@ final class DCMPix: NSObject {
     var horos_imageObjectID: NSManagedObjectID!
 }
 
+/// What the user is told of a conversion that is not made.
+struct RTStructConversionReport {
+    enum Failure { case sharedDatabase, failed }
+    var failure: Failure?
+}
+nonisolated(unsafe) var refusals = 0
+extension DCMPix {
+    static func tell(_ report: RTStructConversionReport) { if report.failure == .sharedDatabase { refusals += 1 } }
+}
+
 /// The conversion, which DCMPix+RTStruct.swift runs inside the database it is given.
 nonisolated(unsafe) var converted = DispatchSemaphore(value: 0)
 extension DCMPix {
@@ -284,7 +294,9 @@ func run() {
 
         check(structureSet(of: pix(of: mine)) == ["convert in local on a private queue"],
               "\(on): the RT structure set of a local image is not converted in its database: \(told)")
+        refusals = 0
         check(structureSet(of: pix(of: remote)).isEmpty, "\(on): the RT structure set of a shared image is not refused: \(told)")
+        check(refusals == 1, "\(on): the user is not told that the RT structure set of a shared image is refused")
         let rowless = structureSet(of: pix(of: nil))
         check(browser === local ? rowless == ["convert in local on a private queue"] : rowless.isEmpty,
               "\(on): the RT structure set of a DCMPix without a row does not follow the browser's database: \(rowless)")

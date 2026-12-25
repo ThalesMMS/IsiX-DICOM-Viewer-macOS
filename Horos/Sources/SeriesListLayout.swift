@@ -111,6 +111,8 @@ public final class SeriesListLayout: NSObject {
         scrollView.autoresizingMask = [.width, .height]
         scrollView.isHidden = false
         dock.isHidden = floating || !visible
+        // Only the dock is ever hidden: an image pane once taken for it shows again.
+        image.isHidden = false
         let thickness: CGFloat = floating || !visible ? 0 : thumbnailWidth
         if placement.isHorizontalStrip {
             dock.setFrameSize(NSSize(width: splitView.bounds.width, height: thickness))

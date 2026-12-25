@@ -63,9 +63,9 @@ final class StoreAssociation {
         self.store = store
     }
 
-    /// Makes the association for files of the storage SOP classes `classes`
-    /// and asks the node for it.
-    func open(classes: [String], network: StoreNetworkSyntax) throws -> IsiXDCMTKAssociation {
+    /// Makes the association for files of the storage SOP classes `classes`,
+    /// the videos among them `videos`, and asks the node for it.
+    func open(classes: [String], videos: [StoragePresentationPlan.Video], network: StoreNetworkSyntax) throws -> IsiXDCMTKAssociation {
         let preferences = PreferencesSource.process.preferences
         let timeout = Int32(truncatingIfNeeded: max(preferences[NetworkPreferences.dicomTimeout], 2))
         let parameters = IsiXDCMTKAssociationParameters()
@@ -80,7 +80,7 @@ final class StoreAssociation {
         parameters.dumpsDatasets = preferences[NetworkPreferences.dumpsDICOMDatasets]
         parameters.consoleApplication = "storescu"
 
-        switch StoragePresentationPlan.contexts(preferredTransferSyntax: network.transferSyntax, required: classes,
+        switch StoragePresentationPlan.contexts(preferredTransferSyntax: network.transferSyntax, required: classes, videos: videos,
                                                 optional: IsiXDCMTKUIDs.shortStorageSOPClasses) {
         case .success(let contexts):
             parameters.presentationContexts = contexts.map {
@@ -116,6 +116,7 @@ final class StoreAssociation {
             let diagnosis = NetworkDiagnosis.diagnoseFailure(toHost: store.hostname ?? "", port: Int(store.port), condition: condition)
             throw StoreSendFailure(category: .store, reason: diagnosis.localizedSentence, logReason: diagnosis.sentence)
         }
+        store.openedAssociation = true
         if made.acceptedPresentationContextCount == 0 {
             storeSCUDiagnostic("No Acceptable Presentation Contexts")
             throw StoreSendFailure(category: .store,

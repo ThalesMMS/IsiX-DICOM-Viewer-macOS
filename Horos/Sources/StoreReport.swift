@@ -39,6 +39,9 @@ public final class StoreReport: NSObject {
         case withoutIdentity
         case notStorage(sopClassUID: String)
         case noPresentationContext(sopClassUID: String, transferSyntax: String)
+        case onlyLossyContext(sopClassUID: String, transferSyntax: String)
+        case unconvertible(transferSyntax: String)
+        case withoutCopy(reason: String)
         case rejected(statusText: String)
         case transportFailure(reason: String)
 
@@ -57,10 +60,11 @@ public final class StoreReport: NSObject {
         }
 
         /// Whether the file may arrive on another try: the node refused it,
-        /// which a node short of room or busy does, or the connection lost it.
+        /// which a node short of room or busy does, the connection lost it, or
+        /// the disk of its converted copy was full or gone.
         var retriable: Bool {
             switch self {
-            case .rejected, .transportFailure: return true
+            case .withoutCopy, .rejected, .transportFailure: return true
             default: return false
             }
         }
@@ -102,6 +106,29 @@ public final class StoreReport: NSObject {
                                                      transferSyntax: transferSyntax)))
     }
 
+    /// The node takes the class only in a lossy syntax, which would change
+    /// the values the file's pixels stand for.
+    @objc(recordOnlyLossyContextPath:sopClassUID:transferSyntax:)
+    public dynamic func recordOnlyLossyContext(path: String, sopClassUID: String, transferSyntax: String) {
+        entries.append((path, .onlyLossyContext(sopClassUID: sopClassUID, transferSyntax: transferSyntax)))
+    }
+
+    /// The node takes the class of the file but not in the syntax it is held
+    /// in, `transferSyntax`, and the file could not be converted: a video, or a
+    /// compressed image whose stream does not decode.
+    @objc(recordUnconvertiblePath:transferSyntax:)
+    public dynamic func recordUnconvertible(path: String, transferSyntax: String) {
+        entries.append((path, .unconvertible(transferSyntax: transferSyntax)))
+    }
+
+    /// The file had to be converted for the node and the converted copy could
+    /// not be written: no temporary folder could be made for it, or the disk
+    /// was full or went.
+    @objc(recordPathWithoutCopy:reason:)
+    public dynamic func recordWithoutCopy(path: String, reason: String) {
+        entries.append((path, .withoutCopy(reason: reason)))
+    }
+
     @objc(recordRejectedPath:statusText:)
     public dynamic func recordRejected(path: String, statusText: String) {
         entries.append((path, .rejected(statusText: statusText)))
@@ -130,14 +157,24 @@ public final class StoreReport: NSObject {
 
     /// The files of `files` a new try of the send may deliver, in their
     /// order: those not reached, and those the node refused or lost on the
-    /// way. A file that could not be read, has no identity, is no storage
-    /// object or found no presentation context would fail the same way again.
+    /// way or whose copy could not be written. A file that could not be read, has
+    /// no identity, is no storage object, found no presentation context or could
+    /// not be converted would fail the same way again.
     func filesToTryAgain(of files: [String]) -> [String] {
         var settled = Set<String>()
         for entry in entries where entry.outcome.succeeded || !entry.outcome.retriable {
             settled.insert(entry.path)
         }
         return files.filter { !settled.contains($0) }
+    }
+
+    /// The report of the files a new try leaves out (`filesToTryAgain(of:)`):
+    /// those that arrived and those that would fail the same way again. Nil
+    /// when none of them failed.
+    func settled() -> StoreReport? {
+        let settled = StoreReport()
+        settled.entries = entries.filter { $0.outcome.succeeded || !$0.outcome.retriable }
+        return settled.isComplete ? nil : settled
     }
 
     /// One line naming how many failed and of what kind, so a user who reads
@@ -167,6 +204,15 @@ public final class StoreReport: NSObject {
         }
         count("%ld the node accepted no presentation context") {
             if case .noPresentationContext = $0 { return true }
+            if case .onlyLossyContext = $0 { return true }
+            return false
+        }
+        count("%ld could not be converted for the node") {
+            if case .unconvertible = $0 { return true }
+            return false
+        }
+        count("%ld the converted copy could not be written") {
+            if case .withoutCopy = $0 { return true }
             return false
         }
         count("%ld the node refused the C-STORE") {
@@ -260,6 +306,13 @@ public final class StoreReport: NSObject {
         case .noPresentationContext(let sopClassUID, let transferSyntax):
             return say("%@: the node accepted no presentation context for %@ in %@. The association is up — a successful C-ECHO says nothing about which SOP classes and transfer syntaxes it will take.",
                        sopClassUID, transferSyntax)
+        case .onlyLossyContext(let sopClassUID, let transferSyntax):
+            return say("%@: not sent, because the node takes %@ only in %@, whose lossy compression would change the segment numbers or measurements its pixels hold. Choose an uncompressed or lossless transfer syntax for this node.",
+                       sopClassUID, transferSyntax)
+        case .unconvertible(let transferSyntax):
+            return say("%@: not sent, because it is in %@ and could not be converted to a transfer syntax the node accepts.", transferSyntax)
+        case .withoutCopy(let reason):
+            return say("%@: not sent, because it has to be converted for this node and the converted copy could not be written to a temporary folder — %@.", reason)
         case .rejected(let statusText):
             return say("%@: the node answered the C-STORE with %@.", statusText)
         case .transportFailure(let reason):

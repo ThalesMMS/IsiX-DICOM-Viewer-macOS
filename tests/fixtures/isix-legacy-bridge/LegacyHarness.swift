@@ -42,7 +42,17 @@ final class FakeViewer: IsiXViewerBackend {
     /// The masks of the brush ROIs a plugin made.
     var masks: [IsiXROIID: IsiXROIMask] = [:]
     var level = IsiXWindowLevel(center: 40, width: 400)
+    /// What a calibration changes.
+    var columnSpacing = 0.5, rowSpacing = 0.75, left = -10.0
+    /// The acquired image shown at each place of the stack.
+    var order: [Int]
     var commits = 0
+    /// The times of the series, all of the same images.
+    var phases = 1
+    /// The application takes no new ROI.
+    var refusesROIs = false
+    /// How many images were asked for their ROIs.
+    var roiReads = 0
     unowned let host: FakeHost
 
     init(host: FakeHost, columns: Int = 6, rows: Int = 4, slices: [[Float]], current: Int = 0) {
@@ -51,6 +61,7 @@ final class FakeViewer: IsiXViewerBackend {
         self.rows = rows
         self.slices = slices
         self.tokens = Array(repeating: 1, count: slices.count)
+        self.order = Array(slices.indices)
         self.current = current
     }
 
@@ -59,15 +70,29 @@ final class FakeViewer: IsiXViewerBackend {
     }
 
     func geometry(_ slice: Int) -> IsiXImageGeometry {
-        IsiXImageGeometry(columns: columns, rows: rows, columnSpacing: 0.5, rowSpacing: 0.75,
-                          imagePosition: IsiXVector3(x: -10, y: 20, z: 30 + 2 * Double(slice)),
+        IsiXImageGeometry(columns: columns, rows: rows, columnSpacing: columnSpacing, rowSpacing: rowSpacing,
+                          imagePosition: IsiXVector3(x: left, y: 20, z: 30 + 2 * Double(order[slice])),
                           rowDirection: IsiXVector3(x: 1, y: 0, z: 0), columnDirection: IsiXVector3(x: 0, y: 1, z: 0),
-                          sliceThickness: 2, sliceInterval: 2, sliceLocation: 2 * Double(slice))
+                          sliceThickness: 2, sliceInterval: 2, sliceLocation: 2 * Double(order[slice]))
+    }
+
+    /// The user calibrates the series: nothing is announced.
+    func calibrate(columnSpacing: Double, rowSpacing: Double, left: Double) {
+        (self.columnSpacing, self.rowSpacing, self.left) = (columnSpacing, rowSpacing, left)
+    }
+
+    /// The stack turned, as a reconstruction does to a descending one: images
+    /// and ROIs change places, and nothing is announced.
+    func turnStack() {
+        slices.reverse()
+        order.reverse()
+        tokens = tokens.map { $0 + 1 }
+        for index in stored.indices { stored[index].slice = slices.count - 1 - stored[index].slice }
     }
 
     private func slice(_ slice: Int?, _ phase: Int?) throws -> Int {
         guard isOpen else { throw IsiXPluginError.viewerClosed }
-        if let phase, phase != 0 { throw IsiXPluginError.phaseOutOfRange(phase) }
+        if let phase, !(0..<phases).contains(phase) { throw IsiXPluginError.phaseOutOfRange(phase) }
         let s = slice ?? current
         guard slices.indices.contains(s) else { throw IsiXPluginError.sliceOutOfRange(s) }
         return s
@@ -75,7 +100,7 @@ final class FakeViewer: IsiXViewerBackend {
 
     func seriesSummary() throws -> IsiXSeriesSummary {
         _ = try slice(nil, nil)
-        return IsiXSeriesSummary(sliceCount: slices.count, phaseCount: 1, currentSlice: current, currentPhase: 0,
+        return IsiXSeriesSummary(sliceCount: slices.count, phaseCount: phases, currentSlice: current, currentPhase: 0,
                                  studyInstanceUID: "1.2.3", seriesInstanceUID: "1.2.3.4", seriesDescription: "Synthetic", modality: "MR")
     }
 
@@ -85,7 +110,7 @@ final class FakeViewer: IsiXViewerBackend {
     func image(slice value: Int?, phase: Int?) throws -> IsiXImage {
         let s = try slice(value, phase)
         return IsiXImage(version: IsiXImageVersion(viewer: viewerID, slice: s, phase: 0, token: tokens[s]), geometry: geometry(s),
-                         attributes: IsiXImageAttributes(modality: "MR", sopInstanceUID: "1.2.3.4.\(s)", echoTime: 20),
+                         attributes: IsiXImageAttributes(modality: "MR", sopInstanceUID: "1.2.3.4.\(order[s])", echoTime: 20),
                          pixels: .float32(try IsiXPixelBuffer(width: columns, height: rows, samples: slices[s])))
     }
 
@@ -104,7 +129,8 @@ final class FakeViewer: IsiXViewerBackend {
 
     func rois(slice value: Int?, phase: Int?) throws -> [IsiXROI] {
         let s = try slice(value, phase)
-        return stored.filter { $0.slice == s }
+        roiReads += 1
+        return stored.filter { $0.slice == s && $0.phase == phase ?? 0 }
     }
 
     private func check(_ kind: IsiXROIKind, _ points: [IsiXPixelPoint]) throws {
@@ -119,6 +145,7 @@ final class FakeViewer: IsiXViewerBackend {
 
     func addROI(_ draft: IsiXROIDraft) throws -> IsiXROI {
         let s = try slice(draft.slice, draft.phase)
+        if refusesROIs { throw IsiXPluginError.hostFailure("No ROI is taken.") }
         if draft.kind == .brush {
             guard let mask = draft.mask, mask.count > 0 else { throw IsiXPluginError.invalidROI("mask") }
             let roi = IsiXROI(id: IsiXROIID(rawValue: UUID()), kind: .brush, name: draft.name ?? "", comment: "",
@@ -130,17 +157,17 @@ final class FakeViewer: IsiXViewerBackend {
         try check(draft.kind, draft.points)
         let g = geometry(s)
         let roi = IsiXROI(id: IsiXROIID(rawValue: UUID()), kind: draft.kind, name: draft.name ?? "", comment: "",
-                          slice: s, phase: 0, points: draft.points, patientPoints: draft.points.map { g.patientPoint(of: $0) })
+                          slice: s, phase: draft.phase ?? 0, points: draft.points, patientPoints: draft.points.map { g.patientPoint(of: $0) })
         stored.append(roi)
         return roi
     }
 
     /// Puts a ROI in the viewer as the user would draw it.
     @discardableResult
-    func draw(_ kind: IsiXROIKind, _ points: [IsiXPixelPoint], slice: Int, name: String, selected: Bool = false,
+    func draw(_ kind: IsiXROIKind, _ points: [IsiXPixelPoint], slice: Int, phase: Int = 0, name: String, selected: Bool = false,
               showsTextBox: Bool = true) -> IsiXROI {
         let g = geometry(slice)
-        let roi = IsiXROI(id: IsiXROIID(rawValue: UUID()), kind: kind, name: name, comment: "", slice: slice, phase: 0,
+        let roi = IsiXROI(id: IsiXROIID(rawValue: UUID()), kind: kind, name: name, comment: "", slice: slice, phase: phase,
                           points: points, patientPoints: points.map { g.patientPoint(of: $0) }, isSelected: selected, showsTextBox: showsTextBox)
         stored.append(roi)
         return roi
@@ -174,20 +201,31 @@ final class FakeViewer: IsiXViewerBackend {
         stored.removeAll { $0.id == id }
     }
 
+    /// The polygons that were rectangles: the application does not smooth them.
+    var straight = Set<IsiXROIID>()
+
+    /// In mm², for the ROIs a ported plugin asks the application about.
+    private func area(of roi: IsiXROI) -> Double? {
+        if let mask = masks[roi.id] { return Double(mask.count) * columnSpacing * rowSpacing }
+        guard straight.contains(roi.id) else { return nil }
+        let corners = roi.points, next = corners.dropFirst() + corners.prefix(1)
+        return abs(zip(corners, next).reduce(0) { $0 + $1.0.x * $1.1.y - $1.1.x * $1.0.y }) / 2 * columnSpacing * rowSpacing
+    }
+
     /// The mean of the pixels whose centres lie in the rectangle's bounding box.
     func statistics(of id: IsiXROIID) throws -> IsiXROIStatistics {
         _ = try slice(nil, nil)
         guard let roi = stored.first(where: { $0.id == id }) else { throw IsiXPluginError.roiNotFound }
         let xs = roi.points.map(\.x), ys = roi.points.map(\.y)
         var values: [Double] = []
-        for r in 0..<rows where Double(r) >= ys.min()! && Double(r) <= ys.max()! {
+        for r in 0..<rows where !ys.isEmpty && Double(r) >= ys.min()! && Double(r) <= ys.max()! {
             for c in 0..<columns where Double(c) >= xs.min()! && Double(c) <= xs.max()! {
                 values.append(Double(slices[roi.slice][r * columns + c]))
             }
         }
         let mean = values.isEmpty ? 0 : values.reduce(0, +) / Double(values.count)
         return IsiXROIStatistics(mean: mean, standardDeviation: 0, minimum: values.min() ?? 0, maximum: values.max() ?? 0,
-                                 sum: values.reduce(0, +), area: nil, length: nil)
+                                 sum: values.reduce(0, +), area: area(of: roi), length: nil)
     }
 
     func setNeedsDisplay() {}
@@ -195,11 +233,13 @@ final class FakeViewer: IsiXViewerBackend {
     func openDerivedSeries(_ series: IsiXDerivedSeries) throws -> any IsiXViewerBackend {
         let viewer = FakeViewer(host: host, columns: columns, rows: rows, slices: series.images.map { $0.pixels.samples })
         viewer.derivedFrom = series.images.map(\.sourceSlice)
+        viewer.keepsUnit = series.valueUnit == .source
         host.viewers.append(viewer)
         return viewer
     }
 
     var derivedFrom: [Int] = []
+    var keepsUnit = false
 }
 
 @MainActor
@@ -274,6 +314,30 @@ func views(in view: NSView?) -> [NSView] {
     return [view] + view.subviews.flatMap { views(in: $0) }
 }
 
+/// The ROIs of a viewer, one at the start, after each way the probe has to
+/// move it (KitProbeFilter.m): what failed, and the time, image and ROI of each.
+@MainActor
+func moves(_ runtime: IsiXPluginRuntime, host: FakeHost) -> [[String]] {
+    (0..<13).map { way in
+        let viewer = FakeViewer(host: host, slices: FakeViewer.series(sliceCount: 3), current: 0)
+        viewer.phases = way >= 10 ? 2 : 1
+        host.viewers = [viewer]
+        let corners = [IsiXPixelPoint(x: 1, y: 1), IsiXPixelPoint(x: 4, y: 3)]
+        // One the user painted, whose mask the kit does not read, cannot be made again.
+        let painted = way == 9 || way == 12
+        var drawn: IsiXROI?
+        if way != 7 {
+            drawn = viewer.draw(painted ? .brush : .rectangle, painted ? [] : corners, slice: way < 6 && way % 2 == 1 ? 1 : 2,
+                                phase: way == 11 ? 1 : 0, name: "moved")
+        }
+        viewer.refusesROIs = way == 8
+        var failure = ""
+        do { try runtime.run(commandID: runtime.commands[3].id) } catch { failure = message(error) }
+        return [failure] + viewer.stored.sorted { ($0.phase, $0.slice) < ($1.phase, $1.slice) }
+            .map { "\($0.phase):\($0.slice) \(describe($0))" + ($0.id == drawn?.id ? " kept" : "") }
+    }
+}
+
 @MainActor
 func run() -> [String: Any] {
     _ = NSApplication.shared
@@ -292,6 +356,7 @@ func run() -> [String: Any] {
             if host.viewers.count == 2 {
                 let made = host.viewers[1]
                 output["derivedFrom"] = made.derivedFrom
+                output["derivedKeepsUnit"] = made.keepsUnit
                 // The plugin's formula: slice z times slice z + n/2, over the
                 // first slice's full window width, each image scaled to the
                 // series' maximum, with the maxima kept as whole numbers.
@@ -472,6 +537,52 @@ func run() -> [String: Any] {
             output["othersUnchanged"] = viewer.slices[0] == FakeViewer.series(sliceCount: 3)[0] && viewer.slices[2] == FakeViewer.series(sliceCount: 3)[2]
             output["level"] = [viewer.level.center, viewer.level.width]
             output["roisLeft"] = viewer.stored.map(describe)
+            // The second command, as the user leaves the viewer between one run and the next.
+            func readAgain() {
+                do { try runtime.run(commandID: runtime.commands[1].id) } catch { output["runError"] = message(error) }
+            }
+            viewer.draw(.rectangle, [IsiXPixelPoint(x: 0, y: 0), IsiXPixelPoint(x: 4, y: 2)], slice: 0, name: "kept")
+            readAgain()
+            readAgain()
+            viewer.calibrate(columnSpacing: 1, rowSpacing: 1.5, left: -20)
+            readAgain()
+            viewer.turnStack()
+            readAgain()
+            // Outlines drawn in a larger viewer, each with the area the viewer shows.
+            let outlines = FakeViewer(host: host, columns: 160, rows: 100, slices: FakeViewer.series(sliceCount: 1, columns: 160, rows: 100))
+            for (kind, name, count, turn) in [(.polygon, "polygon", 8, 1), (.polyline, "polyline", 6, 0.75), (.pencil, "pencil", 40, 1)]
+                as [(IsiXROIKind, String, Int, Double)] {
+                outlines.draw(kind, (0..<count).map { i in
+                    let angle = 2 * Double.pi * turn * Double(i) / Double(count)
+                    return IsiXPixelPoint(x: 80 + 60 * cos(angle), y: 50 + 28 * sin(angle))
+                }, slice: 0, name: name)
+            }
+            let turned = outlines.draw(.polygon, [(40, 40), (52, 56), (44, 62), (32, 46)].map { IsiXPixelPoint(x: $0.0, y: $0.1) }, slice: 0, name: "turned")
+            outlines.straight = [turned.id]
+            let painted = outlines.draw(.brush, [], slice: 0, name: "painted")
+            outlines.masks[painted.id] = try! IsiXROIMask(width: 3, height: 3, column: 5, row: 5, values: [0, 1, 0, 1, 1, 1, 0, 1, 1])
+            host.viewers = [outlines]
+            readAgain()
+            output["unmeasurable"] = (0..<3).map { _ -> String in
+                do { try runtime.run(commandID: runtime.commands[2].id); return "" } catch { return message(error) }
+            }
+            output["moves"] = moves(runtime, host: host)
+            // The ROIs of a long series image by image; then the application adds one, and tells nobody.
+            let long = FakeViewer(host: host, slices: FakeViewer.series(sliceCount: 500))
+            host.viewers = [long]
+            do { try runtime.run(commandID: runtime.commands[4].id) } catch { output["runError"] = message(error) }
+            output["loopReads"] = long.roiReads
+            long.draw(.rectangle, [IsiXPixelPoint(x: 0, y: 0), IsiXPixelPoint(x: 4, y: 2)], slice: 300, name: "added later")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            // The user filters an image a window of the plugin has read, then clicks in it twice.
+            let filtered = FakeViewer(host: host, slices: FakeViewer.series(sliceCount: 2))
+            host.viewers = [filtered]
+            do { try runtime.run(commandID: runtime.commands[5].id) } catch { output["runError"] = message(error) }
+            filtered.slices[0] = filtered.slices[0].map { _ in 500 }
+            filtered.tokens[0] += 1
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            output["filtered"] = ["commits": filtered.commits, "first": Double(filtered.slices[0][0]),
+                                  "others": Set(filtered.slices[0].dropFirst()).map { Double($0) }] as [String: Any]
         }
         // Each kit class is named after the plugin in the runtime.
         output["kitClass"] = NSClassFromString("IsiXLegacy\(name)_ViewerController") != nil

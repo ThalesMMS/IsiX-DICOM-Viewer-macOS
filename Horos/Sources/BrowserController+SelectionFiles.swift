@@ -60,13 +60,71 @@ nonisolated private func isType(_ object: Any?, _ type: String) -> Bool {
     return BrowserObjC.literallyEqual((object as AnyObject?)?.value(forKey: "type") as? String, type)
 }
 
-/// [array addObject: object], which raises for nil.
-nonisolated private func addObject(_ array: NSMutableArray, _ object: Any?) {
-    guard let object else {
-        NSException(name: .invalidArgumentException, reason: "*** -[__NSArrayM insertObject:atIndex:]: object cannot be nil", userInfo: nil).raise()
-        return
+/// The files of images selected in the shared database that a window shows, or
+/// in the local databases a search brought rows of.
+struct ShownDatabaseFiles: SelectionFileSource {
+    let database: DicomDatabase?
+
+    func path(of image: Any) -> String? {
+        (image as? DicomImage)?.completePath()
     }
-    array.add(object)
+
+    func file(of image: Any) -> String? {
+        DatabaseImageFiles.localFile(of: image as? NSManagedObject, in: FederatedStudySearch.database(of: image, shown: database), maxFiles: BONJOURPACKETS)
+    }
+
+    func isAnswering() -> Bool {
+        (database as? RemoteDicomDatabase)?.fetchDatabaseVersion() != nil
+    }
+}
+
+/// The images of rows of the study list.
+@MainActor enum SelectedRowImages {
+    /// Adds the images of `rows`, studies and series, to `images`, and the
+    /// rows' objects to `tree`. A study gives its images and loses its "No
+    /// Autodeletion" series once it has some. A study without any image gives
+    /// none and stays: this answers exports and routing too, and only "Delete"
+    /// deletes it, after its questions.
+    static func gather(_ rows: [NSManagedObject], images correspondingManagedObjects: NSMutableArray, tree treeManagedObjects: NSMutableSet,
+                       onlyImages: Bool, browser: BrowserController) {
+        for curObj in rows {
+            if isType(curObj, "Series") {
+                autoreleasepool {
+                    correspondingManagedObjects.addObjects(from: browser.imagesArray(curObj, onlyImages: onlyImages) ?? [])
+                }
+            }
+
+            if isType(curObj, "Study") {
+                autoreleasepool {
+                    let seriesArray = browser.childrenArray(curObj, onlyImages: onlyImages) ?? []
+                    var totImage: Int32 = 0
+                    var dontDelete: NSManagedObject?
+
+                    for obj in seriesArray {
+                        let imagesArray = browser.imagesArray(obj, onlyImages: onlyImages) ?? []
+                        totImage = totImage &+ Int32(truncatingIfNeeded: imagesArray.count)
+                        correspondingManagedObjects.addObjects(from: imagesArray)
+
+                        let series = obj as AnyObject
+                        if SelectionImages.isNoAutodeletionSeries(name: series.value(forKey: "name") as? String,
+                                                                  id: BrowserObjC.intValue(series.value(forKey: "id"))) {
+                            dontDelete = obj as? NSManagedObject
+                        }
+                    }
+
+                    if SelectionImages.losesNoAutodeletionSeries(imageCount: Int(totImage), hasNoAutodeletionSeries: dontDelete != nil),
+                       let dontDelete { // there are images, remove the "No Autodeletion" series
+                        // In its own context: a search may have brought the row from another database.
+                        dontDelete.managedObjectContext?.delete(dontDelete)
+                    }
+                }
+            }
+
+            if !curObj.isDeleted {
+                treeManagedObjects.add(curObj)
+            }
+        }
+    }
 }
 
 extension BrowserController {
@@ -181,10 +239,9 @@ extension BrowserController {
 
     /// The files of the rows selected in the outline, their image objects in
     /// `correspondingManagedObjects` and the rows' objects in
-    /// `treeManagedObjects`. A selected study gives its images and loses its
-    /// "No Autodeletion" series once it has some; asked for every object, an
-    /// empty study without that series is deleted. The files of a remote
-    /// database are downloaded first. The last selection of images is
+    /// `treeManagedObjects` (SelectedRowImages). The files of a remote database
+    /// are downloaded first; the images of those that cannot be are left out,
+    /// and the person is told. The last selection of images that was whole is
     /// remembered and answered again while the rows stay the same.
     @discardableResult
     @objc(filesForDatabaseOutlineSelection:treeObjects:onlyImages:)
@@ -206,78 +263,24 @@ extension BrowserController {
         let context = database?.managedObjectContext
         let correspondingManagedObjects = correspondingManagedObjects ?? NSMutableArray()
         let treeManagedObjects = treeManagedObjects ?? NSMutableSet()
+        var isWhole = false, missing = 0
 
         N2ManagedObjectContextPerformAndWait(context) {
             if let raised = HorosObjCException.caught({
-                for row in rowEnumerator {
-                    guard let curObj = databaseOutline?.item(atRow: row) as? NSManagedObject else { continue } // not a distant study
-
-                    if isType(curObj, "Series") {
-                        autoreleasepool {
-                            correspondingManagedObjects.addObjects(from: self.imagesArray(curObj, onlyImages: onlyImages) ?? [])
-                        }
-                    }
-
-                    if isType(curObj, "Study") {
-                        autoreleasepool {
-                            let seriesArray = self.childrenArray(curObj, onlyImages: onlyImages) ?? []
-                            var totImage: Int32 = 0
-                            var dontDelete: NSManagedObject?
-
-                            for obj in seriesArray {
-                                let imagesArray = self.imagesArray(obj, onlyImages: onlyImages) ?? []
-                                totImage = totImage &+ Int32(truncatingIfNeeded: imagesArray.count)
-                                correspondingManagedObjects.addObjects(from: imagesArray)
-
-                                let series = obj as AnyObject
-                                if SelectionImages.isNoAutodeletionSeries(name: series.value(forKey: "name") as? String,
-                                                                          id: BrowserObjC.intValue(series.value(forKey: "id"))) {
-                                    dontDelete = obj as? NSManagedObject
-                                }
-                            }
-
-                            let cleanup = SelectionImages.studyCleanup(imageCount: Int(totImage), hasNoAutodeletionSeries: dontDelete != nil,
-                                                                       onlyImages: onlyImages)
-                            if cleanup.deleteSeries, let dontDelete { // there are images, remove the "No Autodeletion" series
-                                context?.delete(dontDelete)
-                            }
-                            if cleanup.deleteStudy { // We don't want empty studies, unless the "No Autodeletion" series is there...
-                                context?.delete(curObj)
-                            }
-                        }
-                    }
-
-                    if !curObj.isDeleted {
-                        treeManagedObjects.add(curObj)
-                    }
-                }
+                // Without the distant studies.
+                SelectedRowImages.gather(rowEnumerator.compactMap { databaseOutline?.item(atRow: $0) as? NSManagedObject }, images: correspondingManagedObjects,
+                                         tree: treeManagedObjects, onlyImages: onlyImages, browser: self)
 
                 correspondingManagedObjects.removeDuplicatedObjects()
 
                 if database?.isLocal() != true {
-                    let splash = Wait(string: NSLocalizedString("Downloading files...", comment: ""))
-                    splash?.showWindow(self)
-                    splash?.setCancel(true)
-                    splash?.progress()?.maxValue = Double(correspondingManagedObjects.count)
-
-                    for obj in correspondingManagedObjects {
-                        if splash?.aborted() != true {
-                            autoreleasepool {
-                                let p = self.getLocalDCMPath(obj as? NSManagedObject, BONJOURPACKETS)
-                                addObject(selectedFiles, p)
-                                splash?.increment(by: 1)
-                            }
-                        }
-                    }
-
-                    if splash?.aborted() == true {
-                        selectedFiles.removeAllObjects()
-                        correspondingManagedObjects.removeAllObjects()
-                    }
-
-                    splash?.close()
+                    let downloaded = SelectionDownload.run(correspondingManagedObjects as [AnyObject], from: ShownDatabaseFiles(database: database), sender: self)
+                    correspondingManagedObjects.setArray(downloaded.images)
+                    selectedFiles.addObjects(from: downloaded.files)
+                    (isWhole, missing) = (downloaded.isWhole, downloaded.missing.count)
                 } else {
                     selectedFiles.addObjects(from: (correspondingManagedObjects.value(forKey: "completePath") as? [Any]) ?? [])
+                    isWhole = true
                 }
 
                 if correspondingManagedObjects.count != selectedFiles.count {
@@ -291,11 +294,15 @@ extension BrowserController {
         }
 
         if onlyImages {
-            horos_cachedFilesForDatabaseOutlineSelectionIndex = databaseOutline?.selectedRowIndexes
-            horos_cachedFilesForDatabaseOutlineSelectionSelectedFiles = selectedFiles.mutableCopy() as? NSMutableArray
-            horos_cachedFilesForDatabaseOutlineSelectionTreeObjects = treeManagedObjects.mutableCopy() as? NSMutableSet
-            horos_cachedFilesForDatabaseOutlineSelectionCorrespondingObjects = correspondingManagedObjects.mutableCopy() as? NSMutableArray
+            // One cancelled, or with files missing, is not remembered: the same
+            // command would find nothing, or the same files missing, until the
+            // selection changed.
+            horos_cachedFilesForDatabaseOutlineSelectionIndex = isWhole ? databaseOutline?.selectedRowIndexes : nil
+            horos_cachedFilesForDatabaseOutlineSelectionSelectedFiles = isWhole ? selectedFiles.mutableCopy() as? NSMutableArray : nil
+            horos_cachedFilesForDatabaseOutlineSelectionTreeObjects = isWhole ? treeManagedObjects.mutableCopy() as? NSMutableSet : nil
+            horos_cachedFilesForDatabaseOutlineSelectionCorrespondingObjects = isWhole ? correspondingManagedObjects.mutableCopy() as? NSMutableArray : nil
         }
+        SelectionDownload.tellMissing(missing)
 
         return selectedFiles
     }
@@ -330,11 +337,11 @@ extension BrowserController {
         } else {
             let flags = NSApplication.shared.currentEvent?.modifierFlags ?? []
             if flags.contains(.option) {
-                horos_ROIsAndKeyImagesButtonAvailable = (keyImages(nil) as NSArray?)?.count ?? 0 != 0
+                horos_ROIsAndKeyImagesButtonAvailable = markedImages.hasKeyImages(nil)
             } else if flags.contains(.shift) {
-                horos_ROIsAndKeyImagesButtonAvailable = (roiImages(nil) as NSArray?)?.count ?? 0 != 0
+                horos_ROIsAndKeyImagesButtonAvailable = markedImages.hasROIImages(nil)
             } else {
-                horos_ROIsAndKeyImagesButtonAvailable = (roisAndKeyImages(nil) as NSArray?)?.count ?? 0 != 0
+                horos_ROIsAndKeyImagesButtonAvailable = markedImages.hasROIsOrKeyImages(nil)
             }
         }
     }

@@ -63,6 +63,65 @@ check(stack.count == 6 && stack[2].map(\.slice) == [2, 8, 14], "a stack of three
 check(S.slices(origins: Array(origins.prefix(7))) == .failure(.unpairedPositions), "a position with one image is refused")
 check(S.template(of: [0, 500, 1000]) == 2, "the header comes from the highest b-value")
 
+// The actual coordinates of each acquisition matter, even with equal dimensions.
+func plane(_ file: String, _ z: Double, _ b: Double?, reference: String = "1.2.3",
+           spacing: SIMD2<Double> = [1, 1], row: SIMD3<Double> = [1, 0, 0],
+           column: SIMD3<Double> = [0, 1, 0], width: Int = 64, height: Int = 64) -> S.Plane {
+    S.Plane(file: file, frame: 0, bValue: b, reference: reference, origin: [0, 0, z],
+            row: row, column: column, spacing: spacing, width: width, height: height)
+}
+func refused(_ movies: [[S.Plane]], _ expected: S.Refusal, _ message: String) {
+    guard case .failure(let reason) = S.series(movies), reason == expected else {
+        print("FAIL: " + message)
+        exit(1)
+    }
+}
+let low = [plane("A", 0, 0), plane("B", 5, 0)]
+let high = [plane("C", 0, 1000), plane("D", 5, 1000)]
+let signals: [String: Float] = ["A": 1000, "B": 2000, "C": 500, "D": 250]
+func fitted(_ series: S.Series) throws -> [String: UInt16] {
+    var fitted = [String: UInt16]()
+    for slice in series.slices {
+        let images = slice.map { series[$0] }
+        let inputs = images.map { S.Acquisition(bValue: $0.bValue!, samples: [signals[$0.file]!]) }
+        let result = try S.image(of: inputs, pixels: 1, at: 2000).get()
+        let template = images[S.template(of: inputs.map(\.bValue))!].file
+        fitted[template] = S.stored(result, slope: 1)[0]
+    }
+    return fitted
+}
+let aligned = try S.series([low, high]).get()
+let reversed = try S.series([low, high.reversed()]).get()
+let atPrompt = try S.series([low + high]).get()
+let afterPrompt = try S.series([(low + high).reversed()]).get()
+check(aligned.frameBValues == [0, 1000] && aligned.matches(reversed), "a movie can reverse its slice order")
+check(atPrompt.frameBValues == nil && atPrompt.matches(afterPrompt), "a single stack can reverse during the dialog")
+for series in [aligned, reversed, atPrompt, afterPrompt] {
+    check(try fitted(series) == ["C": 250, "D": 31], "a fitted signal lost its template after sorting")
+}
+let replaced = try S.series([[low[0], low[1], high[0], plane("E", 5, 1000)]]).get()
+let changed = try S.series([[low[0], low[1], high[0], plane("D", 5, 500)]]).get()
+check(!atPrompt.matches(replaced) && !atPrompt.matches(changed), "a changed instance or b-value went unnoticed")
+check(!aligned.matches(try S.series([high, low]).get()), "a manual entry must stay with its movie")
+refused([low, [high[1], plane("E", 10, 1000)]], .unpairedPositions, "shifted movie")
+refused([low, [high[0]]], .unpairedPositions, "short movie")
+refused([low, high + [plane("E", 10, 1000)]], .unpairedPositions, "long movie")
+refused([low, [high[0], plane("E", 0, 1000)]], .unpairedPositions, "duplicate positions")
+refused([low, [high[0], plane("D", 5, 500)]], .inconsistentBValues, "mixed b-values")
+refused([low, [high[0], plane("D", 5, nil)]], .inconsistentBValues, "partly missing b-values")
+let manual = try S.series([low, [plane("C", 0, nil), plane("D", 5, nil)]]).get()
+check(manual.frameBValues == [0, nil], "manual entry for a movie with no b-values")
+for bad in [plane("D", 5, 1000, reference: ""), plane("D", 5, 1000, reference: "1.2.4"),
+            plane("D", 5, 1000, spacing: [1, 2]), plane("D", 5, 1000, spacing: [0, 1]),
+            plane("D", 5, 1000, row: [0, 1, 0], column: [-1, 0, 0]),
+            plane("D", 5, 1000, row: [0, 1, 0]), plane("D", .nan, 1000)] {
+    refused([low, [high[0], bad]], .incompatibleGeometry, "incompatible last slice of a movie")
+    refused([low + [high[0], bad]], .incompatibleGeometry, "incompatible last slice of a stack")
+}
+for bad in [plane("D", 5, 1000, width: 32), plane("D", 5, 1000, height: Int.max)] {
+    refused([low, [high[0], bad]], .sizeMismatch, "inconsistent dimensions")
+}
+
 // The dialog.
 check(S.bValues(in: "0, 500, 1000") ?? [] == [0, 500, 1000], "b-values read")
 check(S.bValues(in: "0, ?, 1000") == nil && S.bValue(in: "-5") == nil && S.bValue(in: "1600") == 1600, "b-values refused")
@@ -75,6 +134,17 @@ check(S.sequenceName("*ep_b1000t", at: 1600) == "*ep_b1600t" && S.sequenceName("
 // Storage: whole numbers with a slope of 1 for usual signals.
 check(S.storedSlope(maximum: 383) == 1 && S.stored([40.76, 382.89, 0], slope: 1) == [41, 383, 0], "stored pixels")
 check(S.storedSlope(maximum: 200000) == 10, "values beyond 16 bits are scaled")
+let extreme = try S.image(of: [.init(bValue: 1000, samples: [100]), .init(bValue: 1100, samples: [1])],
+                          pixels: 1, at: 0).get()
+check(extreme[0].isFinite && extreme[0] > 1e21 && S.storage(maximum: extreme[0]) == nil,
+      "extrapolation beyond the window range must fail before writing")
+check(S.image(of: [.init(bValue: 1000, samples: [100]), .init(bValue: 1001, samples: [1])],
+              pixels: 1, at: 0) == .failure(.outOfRange), "a nonfinite fit must not be exported as zero")
+check(S.storage(maximum: 0)?.window == 1 && S.storage(maximum: 250)?.window == 250 &&
+      S.storage(maximum: 200000)?.slope == 10, "normal storage and display windows")
+check(S.storage(maximum: .nan) == nil && S.storage(maximum: .infinity) == nil &&
+      S.storage(maximum: Float(Int32.max)) == nil && S.storage(maximum: Float(Int32.max).nextDown) != nil,
+      "the writer's signed 32-bit window must never wrap")
 print("PASS: synthetic b-value, slices, dialog numbers and storage")
 '''
 
@@ -92,9 +162,11 @@ for needle, why in (
     ('@IBAction @objc(exportSyntheticDWI:)', 'is the menu action'),
     ('NSApp.mainWindow?.windowController as? ViewerController', 'runs on the 2D viewer whose window is the main one'),
     ('exportMenu?.items.first { $0.action == #selector(exportSyntheticDWI(_:)) }?.target = shared', 'takes the menu item as its target'),
-    ('SyntheticDiffusion.slices(movieCount: movieCount, sliceCount: sliceCount)', 'reads a 4D viewer one b-value per frame'),
-    ('SyntheticDiffusion.slices(origins: origins)', 'pairs the images of a single stack by position'),
-    ('BValueSplit.bValue(BValueSplit.tags.map', 'reads the b-values where Split Series by b-value reads them'),
+    ('SyntheticDiffusion.series(movies)', 'validates and pairs the images by patient position'),
+    ('pix.imageObjectID == file.objectID', 'reads the b-value of the image whose pixels are fitted'),
+    ('current.matches(source)', 'rechecks the series after the sheet closes'),
+    ('SyntheticDiffusion.storage(maximum: maximum)', 'checks the display range before creating any files'),
+    ('DiffusionHeaders.bValue(of: header, frame: pix.frameNo)', 'reads the b-values where Split Series by b-value reads them'),
     ('SyntheticDiffusion.image(of: acquisitions', 'fits each slice with the rule of IsiXImaging'),
     ('alert.beginSheetModal(for: window)', 'asks on a sheet of the viewer'),
     ('processGraph.preferences.set(request.target, for: ViewerPreferences.syntheticDWIBValue)', 'remembers the b-value asked for'),

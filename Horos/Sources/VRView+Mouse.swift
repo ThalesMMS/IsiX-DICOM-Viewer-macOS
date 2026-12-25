@@ -139,15 +139,11 @@ extension VRView {
                     sc = [Float](repeating: .nan, count: 3)
                 }
 
-                let dict: [String: Any] = ["x": NSNumber(value: CConversion.int(sc[0])), "y": NSNumber(value: CConversion.int(sc[1])),
-                                           "z": NSNumber(value: CConversion.int(sc[2]))]
-                NotificationCenter.default.post(name: .OsirixDisplay3dPoint, object: horos_pixList, userInfo: dict)
+                showIn2D(CConversion.int(sc[0]), CConversion.int(sc[1]), CConversion.int(sc[2]), of: horos_controller?.imagesShownIn2D())
             } else {
                 if get3DPixelUnder2DPositionX(Float(mouseLocStart.x), y: Float(mouseLocStart.y), pixel: &pix, position: &pos, value: &value) {
-                    let dict: [String: Any] = ["x": NSNumber(value: Int32(truncatingIfNeeded: pix[0])),
-                                               "y": NSNumber(value: Int32(truncatingIfNeeded: pix[1])),
-                                               "z": NSNumber(value: Int32(truncatingIfNeeded: pix[2]))]
-                    NotificationCenter.default.post(name: .OsirixDisplay3dPoint, object: horos_pixList, userInfo: dict)
+                    showIn2D(Int32(truncatingIfNeeded: pix[0]), Int32(truncatingIfNeeded: pix[1]), Int32(truncatingIfNeeded: pix[2]),
+                             of: horos_controller?.imagesShownIn2D())
                 }
             }
             drawLock?.unlock()
@@ -255,6 +251,7 @@ extension VRView {
                 deleteMouseDownTimer()
 
                 vtk.hideOval()
+                invalidateOvalStatistics()
                 horos_Oval2DRadius = 0
 
                 if horos_bestRenderingWasGenerated {
@@ -475,8 +472,8 @@ extension VRView {
                                    unsafeBitCast(controller?.sliceNumber2DPointsArray?.object(at: selected) as AnyObject,
                                                  to: NSNumber.self).int32Value]
 
-                        let dict: [String: Any] = ["x": NSNumber(value: pix[0]), "y": NSNumber(value: pix[1]), "z": NSNumber(value: pix[2])]
-                        NotificationCenter.default.post(name: .OsirixDisplay3dPoint, object: horos_pixList, userInfo: dict)
+                        // The slice is of the images the 2D viewer shows, other ones than the window's after a change of plane.
+                        showIn2D(pix[0], pix[1], pix[2], of: controller?.viewer2D()?.pixList())
                     }
                 }
             } else if tool == .tBonesRemoval {
@@ -494,128 +491,54 @@ extension VRView {
         drawLock?.unlock()
     }
 
-    /// The bone removal of a click: a region grown from the dense voxel under
-    /// the click, dilated and eroded, set to -1000 in every frame of the series.
-    private func removeBones(at theEvent: NSEvent) {
-        NSLog("**** Bone Removal Start")
-        // enable Undo
-        let controller = horos_controller
-        controller?.prepareUndo()
-        NSLog("**** Undo")
+    /// Sends the windows that show `images` to the voxel (x, y) of their slice z.
+    private func showIn2D(_ x: Int32, _ y: Int32, _ z: Int32, of images: AnyObject?) {
+        let point: [String: Any] = ["x": NSNumber(value: x), "y": NSNumber(value: y), "z": NSNumber(value: z)]
+        NotificationCenter.default.post(name: .OsirixDisplay3dPoint, object: images ?? horos_pixList, userInfo: point)
+    }
 
+    /// The bone removal of a click: what is connected to the dense voxel under
+    /// the click, with its margins, set to air in every time of the window's
+    /// own volume. The 2D viewer can show another plane or series by now.
+    private func removeBones(at theEvent: NSEvent) {
         // clicked point (2D coordinate)
         horos_mouseLocStart = VRInteractionGeometry.backingPoint(theEvent.locationInWindow, in: self)
 
         var pix = [Int](repeating: 0, count: 3)
         var pos = [Float](repeating: 0, count: 3), value: Float = 0
         let preferences = processGraph.preferences
-        let minValue = Float(Double(preferences[VolumeRenderingPreferences.vrGrowingRegionValue])
-                             - Double(preferences[VolumeRenderingPreferences.vrGrowingRegionInterval]) / 3.0)
+        let regionValue = Double(preferences[VolumeRenderingPreferences.vrGrowingRegionValue])
+        let interval = Double(preferences[VolumeRenderingPreferences.vrGrowingRegionInterval])
+        let lower = Float(regionValue - interval / 2.0), upper = Float(regionValue + interval / 2.0)
 
-        if get3DPixelUnder2DPositionX(Float(horos_mouseLocStart.x), y: Float(horos_mouseLocStart.y), pixel: &pix, position: &pos,
-                                      value: &value, maxOpacity: 1.1, minValue: minValue) {
+        var removed = false
+        var failure = NSLocalizedString("Failed to detect a high density voxel to start growing region.", comment: "")
+        if let controller = horos_controller, lower <= upper,
+           get3DPixelUnder2DPositionX(Float(horos_mouseLocStart.x), y: Float(horos_mouseLocStart.y), pixel: &pix, position: &pos,
+                                      value: &value, maxOpacity: 1.1, minValue: Float(regionValue - interval / 3.0)) {
             let waiting = WaitRendering(NSLocalizedString("Applying Bone Removal...", comment: ""))
             waiting?.showWindow(self)
-
-            var roiList: [[String: Any]] = []
-
-            NSLog("ITKSegmentation3D")
-
-            let viewer = controller?.viewer2D()
-            let savedMovieIndex = Int(viewer?.curMovieIndex() ?? 0)
-
-            var m = 0
-            while m < Int(viewer?.maxMovieIndex() ?? 0) {
-                viewer?.setMovieIndex(Int16(truncatingIfNeeded: m))
-                viewer?.imageView()?.setIndex(pix[2]) // set the DCMview on the good slice
-
-                let seedPoint = NSPoint(x: pix[0], y: pix[1])
-
-                let itkSegmentation = ITKSegmentation3D(viewer?.pixList(), viewer?.volumePtr(), -1)
-
-                let interval = Double(preferences[VolumeRenderingPreferences.vrGrowingRegionInterval])
-                let regionValue = Double(preferences[VolumeRenderingPreferences.vrGrowingRegionValue])
-                itkSegmentation?.regionGrowing3D(viewer, // source viewer
-                                                 nil, // destination viewer = nil means we don't want a new serie
-                                                 -1, // slice = -1 means 3D region growing
-                                                 seedPoint, // startingPoint
-                                                 1, // algorithmNumber, 1 = threshold connected with low & up threshold
-                                                 [NSNumber(value: Float(regionValue - interval / 2.0)),
-                                                  NSNumber(value: Float(regionValue + interval / 2.0))], // algo parameters
-                                                 false, // setIn
-                                                 0.0, // inValue
-                                                 false, // setOut
-                                                 0.0, // outValue
-                                                 ToolMode(rawValue: 0)!, // roiType
-                                                 0, // roiResolution
-                                                 "BoneRemovalAlgorithmROIUniqueName", // newname (I tried to make it unique ;o)
-                                                 false) // merge with existing ROIs?
-
-                // find all ROIs with name = BoneRemoval
-                let rois = viewer?.rois(withName: "BoneRemovalAlgorithmROIUniqueName") ?? []
-
-                // As +dictionaryWithObjectsAndKeys: built them: a nil value ends the list.
-                var d: [[String: Any]] = []
-                for r in rois {
-                    let roi = unsafeBitCast(r as AnyObject, to: ROI.self)
-                    var entry: [String: Any] = ["roi": roi]
-                    if let curPix = roi.pix { entry["curPix"] = curPix }
-                    d.append(entry)
-                }
-
-                roiList = d
-
-                // Dilatation
-                let roiObjects = roiList.compactMap { $0["roi"] }
-                viewer?.applyMorphology(roiObjects, action: "dilate", radius: CTBoneRemoval.dilation, sendNotification: false)
-                viewer?.applyMorphology(roiObjects, action: "erode", radius: CTBoneRemoval.erosion, sendNotification: false)
-
-                let addition = false
-
-                // Bone Removal
-                let nsnewValue = NSNumber(value: CTBoneRemoval.air)
-                let nsminValue = NSNumber(value: -Float.greatestFiniteMagnitude)
-                let nsmaxValue = NSNumber(value: Float.greatestFiniteMagnitude)
-                let nsoutside = NSNumber(value: false)
-                let nsaddition = NSNumber(value: addition)
-                var roiToProceed: [[String: Any]] = []
-
-                for rr in roiList {
-                    var entry: [String: Any] = ["roi": rr["roi"] as Any]
-                    if let curPix = rr["curPix"] {
-                        entry.merge(["curPix": curPix, "action": "setPixelRoi", "newValue": nsnewValue, "minValue": nsminValue,
-                                     "maxValue": nsmaxValue, "outside": nsoutside, "addition": nsaddition]) { $1 }
-                    }
-                    roiToProceed.append(entry)
-                }
-
-                viewer?.roiSetStartScheduler(NSMutableArray(array: roiToProceed))
-                controller?.horosVolumeMetalRelease()
-
-                NSLog("**** Set Pixels")
-
-                // Update 3D image
-                horos_data8IsCurrent = false
-
-                m += 1
+            do {
+                removed = try VRBoneRemoval.remove(from: controller, seed: SIMD3(pix[0], pix[1], pix[2]), range: lower...upper, sender: self)
+            } catch {
+                NSLog("Bone removal failed: %@", String(describing: error))
+                failure = NSLocalizedString("Check the series geometry and selection.", comment: "")
             }
-
-            viewer?.setMovieIndex(Int16(truncatingIfNeeded: savedMovieIndex))
-
-            needsDisplay = true
-
             waiting?.close()
-
-            viewer?.roiIntDeleteAllROIs(withSameName: "BoneRemovalAlgorithmROIUniqueName")
-
-            viewer?.needsDisplayUpdate()
-        } else {
-            _ = HorosAlertPanel.run(title: NSLocalizedString("Bone Removing", comment: ""),
-                                    message: NSLocalizedString("Failed to detect a high density voxel to start growing region.", comment: ""),
-                                    defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
         }
 
-        NSLog("**** Bone Removal End")
+        guard removed else {
+            _ = HorosAlertPanel.run(title: NSLocalizedString("Bone Removing", comment: ""), message: failure,
+                                    defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+            return
+        }
+
+        // Update 3D image
+        horos_controller?.horosVolumeMetalRelease()
+        horos_data8IsCurrent = false
+        invalidateOvalStatistics()
+        needsDisplay = true
+        horos_controller?.viewer2D()?.needsDisplayUpdate()
     }
 
     // MARK: - Drag
@@ -978,6 +901,14 @@ extension VRView {
     }
 
     public override func rightMouseDragged(with theEvent: NSEvent) {
+        // A press with a modifier key began that key's tool, whose drag is the
+        // left button's; that one sends the zoom's here.
+        if horos__tool != .tZoom && !horos_resizeFrame {
+            if theEvent.deltaX != 0 || theEvent.deltaY != 0 { deleteRightMouseDownTimer() }
+            mouseDragged(with: theEvent)
+            return
+        }
+
         if eventToPlugins(theEvent) { return }
 
         horos_hasChanged = true
@@ -1032,7 +963,15 @@ extension VRView {
 
         let drawLock = VRView.horos_drawLock
         drawLock?.lock()
+        endTool(theEvent)
+        drawLock?.unlock()
+        selectStructure(with: theEvent)
+    }
 
+    /// The end of the tool a press began, whichever button it was: the volume
+    /// goes back to its own sampling, the camera's movement ends and the image
+    /// is drawn again.
+    private func endTool(_ theEvent: NSEvent) {
         let vtk = horos_vtk
         let LOD = horos_LOD
         vtk.setVolumeMinimumImageSampleDistance(LOD)
@@ -1094,8 +1033,6 @@ extension VRView {
         }
 
         horos_bestRenderingWasGenerated = false
-
-        drawLock?.unlock()
     }
 
     @objc(zoomMouseUp:)
@@ -1154,6 +1091,8 @@ extension VRView {
 
         if horos__tool == .tZoom {
             zoomMouseUp(theEvent)
+        } else {
+            endTool(theEvent)
         }
 
         drawLock?.unlock()

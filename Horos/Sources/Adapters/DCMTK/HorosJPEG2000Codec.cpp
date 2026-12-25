@@ -519,6 +519,9 @@ public:
                 quality = static_cast<const HorosJPEG2000RepresentationParameter*>(toRepParam)->quality();
             if (syntax_ == EXS_JPEG2000LosslessOnly) quality = 0;
             const int rate = HorosJPEG2000RateForQuality(quality, info.rows, info.columns);
+            // These pixels are the numbers of the colours of a table: a small
+            // change of one is another colour, not a similar one.
+            if (rate > 0 && info.photometric == "PALETTE COLOR") return EC_CannotChangeRepresentation;
 
             // OW pixel data is in host order; 8-bit samples are bytes in file order.
             const Uint8* bytes = reinterpret_cast<const Uint8*>(pixelData);

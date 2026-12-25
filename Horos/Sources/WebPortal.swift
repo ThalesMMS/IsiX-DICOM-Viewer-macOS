@@ -38,14 +38,33 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Cocoa
+import IsiXHTTPServer
 import IsiXKeychain
 import IsiXPreferences
 import IsiXStorage
+import Security
 import Synchronization
 
 /// What a caught NSException (or another error) prints as with %@.
 fileprivate func webPortalCaught(_ error: Error) -> NSObject {
     return ((error as NSError).userInfo[HorosObjCExceptionKey] as? NSObject) ?? (error as NSError)
+}
+
+extension PortalCertificateManager.Problem {
+    var notice: String {
+        switch self {
+        case .unavailable:
+            return NSLocalizedString("Check the Keychain label and permission to use the private key.", comment: "Portal HTTPS")
+        case .invalid:
+            return NSLocalizedString("Check the portal hostname, TLS server usage and certificate chain.", comment: "Portal HTTPS")
+        case .clock:
+            return NSLocalizedString("Check the clock and the certificate validity dates.", comment: "Portal HTTPS")
+        case .renewal:
+            return NSLocalizedString("Renew the portal certificate. It expires within 30 days or has expired.", comment: "Portal HTTPS")
+        case .activation:
+            return NSLocalizedString("Check the HTTPS port. The new certificate could not be activated.", comment: "Portal HTTPS")
+        }
+    }
 }
 
 /// The HTTP server of a portal: the SDK's HTTPServer, which listens through
@@ -61,12 +80,102 @@ public final class WebPortalServer: HTTPServer, @unchecked Sendable {
     /// it. Weak here, so a reference never dangles.
     @objc public internal(set) weak var portal: WebPortal!
 
+    /// The run loops of its connection threads and how many connections each
+    /// has, read and changed inside `withRunLoops`: the portal's arrays while
+    /// this is its server, and still this server's once there is another.
+    let runLoops = NSMutableArray(capacity: Int(THREAD_POOL_SIZE))
+    let runLoopsLoad = NSMutableArray(capacity: Int(THREAD_POOL_SIZE))
+
+    #if DEBUG
+    /// Loopback acceptance uses a disposable database, issuer and file Keychain
+    /// together. An invalid fixture must never fall through to the login Keychain.
+    private final class Fixture: @unchecked Sendable {
+        let keychain: SecKeychain
+        let anchor: SecCertificate
+        init?(folder: String) {
+            typealias Open = @convention(c) (UnsafePointer<CChar>, UnsafeMutablePointer<SecKeychain?>) -> OSStatus
+            let open = unsafeBitCast(dlsym(UnsafeMutableRawPointer(bitPattern: -2), "SecKeychainOpen"), to: Open.self)
+            var kc: SecKeychain?
+            guard open(folder + "/portal.keychain-db", &kc) == errSecSuccess, let kc,
+                  let data = FileManager.default.contents(atPath: folder + "/issuer.der"),
+                  let root = SecCertificateCreateWithData(nil, data as CFData) else { return nil }
+            keychain = kc
+            anchor = root
+        }
+    }
+    private static let fixture: Fixture? = {
+        guard Bundle.main.bundleIdentifier?.hasSuffix(".local-development") == true,
+              let directory = ProcessInfo.processInfo.environment["ISIX_PORTAL_TEST_DIRECTORY"] else { return nil }
+        guard let fixture = Fixture(folder: directory) else { fatalError("Missing isolated portal credentials") }
+        return fixture
+    }()
+    #endif
+
+    static let secondFactor: PortalSecondFactor = {
+        #if DEBUG
+        if let fixture { return PortalSecondFactor(keychain: fixture.keychain) }
+        #endif
+        return PortalSecondFactor.shared
+    }()
+
+    private let certificateCheck = Mutex(false)
+    private var lastProblem: PortalCertificateManager.Problem?
+    func requestCertificateCheck() { certificateCheck.withLock { $0 = true } }
+
+    private lazy var certificates: PortalCertificateManager = {
+        #if DEBUG
+        if let fixture = Self.fixture {
+            return PortalCertificateManager(keychain: fixture.keychain, anchors: [fixture.anchor])
+        }
+        #endif
+        return PortalCertificateManager(requestRenewal: {
+            DistributedNotificationCenter.default().postNotificationName(Notification.Name("org.isix.WebPortal.renew"),
+                                                                        object: nil, userInfo: nil, deliverImmediately: true)
+        })
+    }()
+
+    /// The web server thread is the only writer of the listener. Periodic
+    /// checks use wall time, including the time spent asleep.
+    func refreshCertificate() -> Bool {
+        if certificateCheck.withLock({ flag in defer { flag = false }; return flag }) { certificates.invalidate() }
+        let preferences = PreferencesSource.process.preferences
+        let label = preferences[WebPortalPreferences.managedCertificateLabel] ?? ""
+        let address = preferences[WebPortalPreferences.address] ?? ""
+        let host = URLComponents(string: address.contains("://") ? address : "https://" + address)?.host ?? ""
+        let ready = certificates.refresh(label: label, host: host, manual: {
+            #if DEBUG
+            if Self.fixture != nil { return nil }
+            #endif
+            return KeychainIdentities.preferredIdentity(forName: KeychainIdentities.portalName)
+                ?? WebServerIdentity.identityAndChain(createIfMissing: label.isEmpty)?.identity
+        }) { identity, chain in
+            let current = HTTPServerTLSIdentity(identity: identity, chain: chain)
+            if let listener = self.listener {
+                try listener.replaceIdentity(current)
+            } else {
+                self.tlsIdentity = current
+            }
+        }
+        let problem = PortalCertificateManager.status.problem
+        if let problem, lastProblem != problem {
+            ApplicationNetworkNotices.process.notify(title: "IsiX · HTTPS", description: problem.notice, name: "PortalCertificate")
+        }
+        lastProblem = problem
+        return ready
+    }
+
     public override init() {
         super.init()
         setConnectionClass(WebPortalConnection.self)
-        // The portal's connections outlive a stop and its listener outlives
-        // the server, as they have since the portal listens through SwiftNIO.
-        endsWhatItStarted = false
+    }
+
+    /// Nobody reads the portal once it is switched off: a connection still
+    /// open is closed at once, a download under way included.
+    @discardableResult
+    public override func stop() -> Bool {
+        super.stop()
+        dropConnections()
+        return true
     }
 
     /// The run loop of a new connection, which the server is asked for as the
@@ -77,13 +186,29 @@ public final class WebPortalServer: HTTPServer, @unchecked Sendable {
         // The pool's threads start with the listener; a connection that comes
         // in the first instants waits for their run loops, up to two seconds.
         var waited = 0
-        var candidate = runLoopForNewConnection()
-        while candidate == nil && waited < 200 {
+        var full = false
+        func choose() -> RunLoop? {
+            var candidate: RunLoop?
+            withRunLoops {
+                let loads = self.runLoopsLoad as? [NSNumber] ?? []
+                full = loads.reduce(0) { $0 + $1.intValue } >= HTTPServerLimits.portalConnectionLimit
+                if !full { candidate = self.runLoopForNewConnection() }
+            }
+            return candidate
+        }
+        var candidate = choose()
+        while !full && candidate == nil && waited < 200 {
             usleep(10_000)
             waited += 1
-            candidate = runLoopForNewConnection()
+            candidate = choose()
         }
         return candidate
+    }
+
+    /// Runs `body` with the lock of the server's thread pool, which is on the
+    /// array of its run loops.
+    func withRunLoops(_ body: () -> Void) {
+        HorosObjCException.synchronized(runLoops, body)
     }
 
     /// The run loop a new connection runs on: the one of the portal's thread
@@ -93,25 +218,25 @@ public final class WebPortalServer: HTTPServer, @unchecked Sendable {
         var mLoop: RunLoop? = nil
         var mLoad: UInt32 = 0
 
-        HorosObjCException.synchronized(portal?.runLoops) {
-            let count = min(Int(THREAD_POOL_SIZE), self.portal?.runLoops?.count ?? 0)
+        withRunLoops {
+            let count = min(Int(THREAD_POOL_SIZE), self.runLoops.count)
             guard count > 0 else { return }
-            mLoop = self.portal?.runLoops?.object(at: 0) as? RunLoop
-            mLoad = (self.portal?.runLoopsLoad?.object(at: 0) as? NSNumber)?.uint32Value ?? 0
+            mLoop = self.runLoops.object(at: 0) as? RunLoop
+            mLoad = (self.runLoopsLoad.object(at: 0) as? NSNumber)?.uint32Value ?? 0
 
             var i: UInt32 = 1
             while i < UInt32(count) {
-                let iLoad = (self.portal?.runLoopsLoad?.object(at: Int(i)) as? NSNumber)?.uint32Value ?? 0
+                let iLoad = (self.runLoopsLoad.object(at: Int(i)) as? NSNumber)?.uint32Value ?? 0
 
                 if iLoad < mLoad {
                     m = i
-                    mLoop = self.portal?.runLoops?.object(at: Int(i)) as? RunLoop
+                    mLoop = self.runLoops.object(at: Int(i)) as? RunLoop
                     mLoad = iLoad
                 }
                 i += 1
             }
 
-            self.portal?.runLoopsLoad?.replaceObject(at: Int(m), with: NSNumber(value: mLoad &+ 1))
+            self.runLoopsLoad.replaceObject(at: Int(m), with: NSNumber(value: mLoad &+ 1))
         }
         return mLoop
     }
@@ -121,12 +246,12 @@ public final class WebPortalServer: HTTPServer, @unchecked Sendable {
     public override func connectionDidDie(_ notification: Notification!) {
         if let connection = notification?.object as? HTTPConnection, holds(connection),
            let runLoop = connection.socket?.runLoop {
-            HorosObjCException.synchronized(portal?.runLoops) {
-                let runLoopIndex = self.portal?.runLoops?.index(of: runLoop) ?? NSNotFound
+            withRunLoops {
+                let runLoopIndex = self.runLoops.index(of: runLoop)
 
-                if runLoopIndex != NSNotFound && runLoopIndex < (self.portal?.runLoopsLoad?.count ?? 0) {
-                    let runLoopLoad = (self.portal?.runLoopsLoad?.object(at: runLoopIndex) as? NSNumber)?.uint32Value ?? 0
-                    self.portal?.runLoopsLoad?.replaceObject(at: runLoopIndex, with: NSNumber(value: runLoopLoad &- 1))
+                if runLoopIndex != NSNotFound && runLoopIndex < self.runLoopsLoad.count {
+                    let runLoopLoad = (self.runLoopsLoad.object(at: runLoopIndex) as? NSNumber)?.uint32Value ?? 0
+                    self.runLoopsLoad.replaceObject(at: runLoopIndex, with: NSNumber(value: runLoopLoad &- 1))
                 }
             }
         }
@@ -291,7 +416,7 @@ public final class WebPortal: NSObject {
         // Asked for before the lock: opening the database may notify observers
         // that ask for the portals.
         let dicomDatabase = DicomDatabase.default()
-        return instances.withLock { instances -> SharedPortal? in
+        let portal = instances.withLock { instances -> SharedPortal? in
             guard let path = instances.databasePath else { return nil }
 
             if instances.defaultPortal == nil {
@@ -299,7 +424,17 @@ public final class WebPortal: NSObject {
             }
 
             return instances.defaultPortal
-        }?.portal
+        }
+        if let portal {
+            // The accounts of former versions, once each. Every one takes a
+            // tenth of a second, which the launch does not wait for.
+            ActivityThread.startUnlisted(name: "WebPortal account passwords") { _ in
+                let accounts = portal.portal.database?.privateQueueIndependentDatabase() as? WebPortalDatabase
+                if let context = accounts?.managedObjectContext { WebPortalUser.convertFormerPasswords(in: context) }
+                withExtendedLifetime(accounts) {}
+            }
+        }
+        return portal?.portal
     }
 
     /// A nib binding can make the default portal while the first-use choice
@@ -327,6 +462,27 @@ public final class WebPortal: NSObject {
         }?.portal
     }
 
+    /// The accounts, to be read and changed on this thread, and the database
+    /// their portal shows, when there is a portal. None is made for this: the
+    /// file is opened alone, or nothing is, when no account was ever made.
+    class func accountsInUse() -> (accounts: WebPortalDatabase, served: DicomDatabase?)? {
+        if let portal = instances.withLock({ $0.defaultPortal })?.portal, let database = portal.database {
+            return (database.privateQueueIndependentDatabase() as? WebPortalDatabase).map { ($0, portal.dicomDatabase) }
+        }
+        guard let path = self.accountsPath(), FileManager.default.fileExists(atPath: path) else { return nil }
+        return WebPortalDatabase(path: path).map { ($0, nil) }
+    }
+
+    /// The file of the accounts. A message to the class, which +initialize gives
+    /// the path before the first one: a database that opens may ask for it first.
+    @objc dynamic class func accountsPath() -> String? {
+        instances.withLock { $0.databasePath }
+    }
+
+    /// Whether this is the portal that only answers WADO: nobody signs in to
+    /// it, and it knows no session of the other one.
+    var isWADOOnly: Bool { WebPortal.instances.withLock { $0.wadoOnlyPortal?.portal === self } }
+
     // MARK: Instance
 
     // The header of an older Horos and OsiriX plugin SDK declared the portal's
@@ -341,6 +497,8 @@ public final class WebPortal: NSObject {
     @objc public private(set) var database: WebPortalDatabase!
     @objc public private(set) var dicomDatabase: DicomDatabase!
     @objc public private(set) var cache: NSMutableDictionary!
+    /// The images drawn for WADO requests, shared by the connections.
+    let wadoImages = WADOImageCache()
 
     /// The DICOM database to read on this thread: the portal's own on the main
     /// thread; the web connection's, inside its queue, while a connection
@@ -352,9 +510,16 @@ public final class WebPortal: NSObject {
         }
         if let database = Thread.current.threadDictionary[WebPortalConnection.threadDicomDatabaseKey] as? DicomDatabase,
            (database.mainDatabase as AnyObject?) === dicomDatabase {
-            return database
+            return Self.isIndexReplaced(under: database) ? nil : database
         }
         return dicomDatabase?.privateQueueIndependentDatabase() as? DicomDatabase
+    }
+
+    /// Whether a rebuild replaced the index `database` has open. Nothing is read
+    /// from it then: it opens the new file by its path, where the identifiers of
+    /// the pages already sent name the studies of other patients.
+    static func isIndexReplaced(under database: DicomDatabase) -> Bool {
+        database.databaseWriterGate.isRetired(database.managedObjectContext?.persistentStoreCoordinator)
     }
 
     /// The portal database to read on this thread, as `threadDicomDatabase()`.
@@ -448,10 +613,12 @@ public final class WebPortal: NSObject {
     /// the header that followed no longer declared and the portal does not
     /// keep. Nil.
     var seriesForUsersCache: NSMutableDictionary?
-    /// Guards the start of a server: a server is being started and none of
+    /// Guards the starts and the stops: a server is being started and none of
     /// its connection threads has yet marked the portal as accepting.
-    private let startLock = NSLock()
+    private let startLock = NSRecursiveLock()
     private var serverStarting = false
+    /// The last run started, which may have ended.
+    private var run: ServerRun?
 
     @objc(initWithDatabase:dicomDatabase:)
     public init(database db: WebPortalDatabase!, dicomDatabase dd: DicomDatabase!) {
@@ -468,10 +635,11 @@ public final class WebPortal: NSObject {
         self.cache = NSMutableDictionary()
         self.locks = NSMutableDictionary()
 
-        // -deleteTemporaryUsers: is in WebPortal+Email+Log.
-        temporaryUsersTimer = Timer.scheduledTimer(timeInterval: 60, target: self, selector: #selector(WebPortal.deleteTemporaryUsers(_:)), userInfo: nil, repeats: true)
+        startTimers()
 
         preferredLocalizations = Bundle.main.preferredLocalizations as NSArray
+
+        NotificationCenter.default.addObserver(self, selector: #selector(accountsDidSave(_:)), name: .NSManagedObjectContextDidSave, object: nil)
     }
 
     @objc(initWithDatabaseAtPath:dicomDatabase:)
@@ -530,84 +698,191 @@ public final class WebPortal: NSObject {
         temporaryUsersTimer = nil
     }
 
+    /// Starts the timers a stop ended: the deletion of the temporary users and
+    /// the notifications.
+    private func startTimers() {
+        if temporaryUsersTimer == nil {
+            // -deleteTemporaryUsers: is in WebPortal+Email+Log.
+            temporaryUsersTimer = Timer.scheduledTimer(timeInterval: 60, target: self, selector: #selector(WebPortal.deleteTemporaryUsers(_:)), userInfo: nil, repeats: true)
+        }
+        if notificationsTimer == nil {
+            scheduleNotifications()
+        }
+    }
+
+    /// One run of the server, from a start to the stop that ends it. Its
+    /// threads work on it: the portal's `server`, `runLoops` and the like are
+    /// those of the next run as soon as there is one.
+    ///
+    /// `@unchecked Sendable`: what changes is behind its lock; the threads are
+    /// added inside the server's `withRunLoops`.
+    final class ServerRun: @unchecked Sendable {
+        let server: WebPortalServer
+        let usesSSL: Bool
+        let httpThreads = NSMutableArray(capacity: Int(THREAD_POOL_SIZE))
+        /// The port of the run before this one: empty once that run has closed it.
+        let previousPort: DispatchGroup?
+        /// Holds one entry until this run closes its port.
+        let port = DispatchGroup()
+
+        private let lock = NSLock()
+        private var isOver = false
+        private var isPoolOver = false
+        private var hasLeftPort = false
+        private var serverLoop: CFRunLoop?
+
+        init(server: WebPortalServer, usesSSL: Bool, after previousPort: DispatchGroup?) {
+            self.server = server
+            self.usesSSL = usesSSL
+            self.previousPort = previousPort
+            port.enter()
+        }
+
+        var isEnding: Bool { lock.withLock { isOver } }
+        var isPoolEnding: Bool { lock.withLock { isPoolOver } }
+
+        /// The current thread is the one that opens and closes the port.
+        func adoptServerThread() {
+            let loop = CFRunLoopGetCurrent()
+            lock.withLock { serverLoop = loop }
+        }
+
+        /// Asks the run to end and does not wait: its server thread closes the
+        /// port and the connections.
+        func end() {
+            let loop = lock.withLock { () -> CFRunLoop? in
+                isOver = true
+                return serverLoop
+            }
+            if let loop { HTTPServerWorker(runLoop: loop).finish() }
+        }
+
+        /// The port is closed, or will not be opened: the next run may open it.
+        func leavePort() {
+            let leaves = lock.withLock { () -> Bool in
+                defer { hasLeftPort = true }
+                return !hasLeftPort
+            }
+            if leaves { port.leave() }
+        }
+
+        /// Ends the connection threads. One that has yet to join the pool
+        /// finds it over.
+        func endPool() {
+            server.withRunLoops {
+                lock.withLock { isPoolOver = true }
+                for case let loop as RunLoop in server.runLoops {
+                    HTTPServerWorker(runLoop: loop.getCFRunLoop()).finish()
+                }
+            }
+        }
+    }
+
+    /// Closes the server and opens another with the port and the protocol of
+    /// the links as they are now. The new one waits for the port on its own thread.
     @objc(restartIfRunning)
     public func restartIfRunning() {
-        if isAcceptingConnections {
-            NSLog("----- cannot restart web server -> you have to restart Horos")
-            //		[self stopAcceptingConnections];
-            //		[self startAcceptingConnections];
-        }
+        startLock.lock()
+        defer { startLock.unlock() }
+        guard isAcceptingConnections || serverStarting else { return }
+        stopAcceptingConnections()
+        startAcceptingConnections()
     }
 
     /// This is the main thread for the socket connections, then, the
     /// connections are distributed in our thread pool.
     @objc(startServerThread)
     public func startServerThread() {
+        if let run { serve(run) }
+    }
+
+    /// The server thread of `run`, for as long as the run lasts.
+    private func serve(_ run: ServerRun) {
         autoreleasepool {
             Thread.current.name = "WebPortal server thread"
+            run.adoptServerThread()
+            // Keeps the run loop waiting, whatever else it has.
+            RunLoop.current.add(Timer(fire: Date.distantFuture, interval: 0, repeats: false) { _ in }, forMode: .default)
 
-            // Start threads
-            // Each connection thread runs a run loop of its own, which serves
-            // the connections handed to it: real threads.
-            let portal = SharedPortal(portal: self)
-            var i: UInt32 = 0
-            while i < UInt32(THREAD_POOL_SIZE) {
-                let index = i
-                ActivityThread.startUnlisted(name: "WebPortal connection thread") { _ in
-                    portal.portal.connectionsThread(NSNumber(value: index))
-                }
-                i += 1
-            }
+            // The run before this one may still have the port.
+            run.previousPort?.wait()
 
-            // A message to a nil server answered NO, with no error.
-            var err: Error? = nil
-            var started = false
-            if let server = server {
-                do {
-                    if self.usesSSL {
-                        // HTTPS presents the Keychain identity, made the first
-                        // time it is needed; without one the portal does not
-                        // fall back to plain HTTP.
-                        guard let identity = WebServerIdentity.identityAndChain() else {
-                            NSLog("Exception: [WebPortal startAcceptingConnectionsThread:] HTTPS is on and no certificate could be read or created in the keychain")
-                            return
-                        }
-                        server.tlsIdentity = HTTPServerTLSIdentity(identity: identity.identity, chain: identity.chain)
+            if !run.isEnding {
+                // Start threads
+                // Each connection thread runs a run loop of its own, which serves
+                // the connections handed to it: real threads.
+                let portal = SharedPortal(portal: self)
+                for _ in 0..<THREAD_POOL_SIZE {
+                    ActivityThread.startUnlisted(name: "WebPortal connection thread") { _ in
+                        portal.portal.connectionsThread(run)
                     }
-                    try server.start()
-                    started = true
-                } catch {
-                    err = error
+                }
+                openPort(of: run)
+
+                let checkTimer = run.server.tlsIdentity == nil ? nil :
+                    Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in
+                        _ = run.server.refreshCertificate()
+                    }
+                defer { checkTimer?.invalidate() }
+                while !run.isEnding && !Thread.current.isCancelled {
+                    autoreleasepool {
+                        do {
+                            try HorosObjCException.perform {
+                                _ = RunLoop.current.run(mode: .default, before: Date.distantFuture)
+                            }
+                        } catch {
+                            if let e = (error as NSError).userInfo[HorosObjCExceptionKey] as? NSException {
+                                _N2LogExceptionImpl(e, true, "-[WebPortal startServerThread]")
+                            }
+                        }
+                    }
                 }
             }
-            if !started {
-                var bindErrno = (err as? HTTPServerListener.BindFailure)?.errnoCode ?? 0
+
+            _ = run.server.stop()
+            run.leavePort()
+
+            // Each connection ends on its own thread, after the page it may be
+            // making; the threads end after the last one.
+            while run.server.numberOfHTTPConnections() > 0 {
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            run.endPool()
+
+            NSLog("[WebPortal startServerThread:] finishing")
+        }
+    }
+
+    /// Opens the port of `run`, or says why it did not open.
+    private func openPort(of run: ServerRun) {
+        if run.usesSSL {
+            // Wait for provisioning without ever binding in HTTP.
+            while !run.server.refreshCertificate() {
+                if run.isEnding || Thread.current.isCancelled { return }
+                _ = RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 5))
+            }
+        }
+        // The system may take a moment to give up the port the run before
+        // this one has just closed.
+        let patience = Date(timeIntervalSinceNow: run.previousPort == nil ? 0 : 5)
+        while !run.isEnding {
+            do {
+                try run.server.start()
+                return
+            } catch {
+                var bindErrno = (error as? HTTPServerListener.BindFailure)?.errnoCode ?? 0
+                if bindErrno == EADDRINUSE && Date() < patience {
+                    Thread.sleep(forTimeInterval: 0.1)
+                    continue
+                }
                 if bindErrno == 0 {
                     bindErrno = errno
                 }
-                NSLog("Exception: [WebPortal startAcceptingConnectionsThread:] %@", err.map { String(describing: $0) as NSString } ?? ("(null)" as NSString))
+                NSLog("Exception: [WebPortal startAcceptingConnectionsThread:] %@", String(describing: error) as NSString)
                 ApplicationNetworkNotices.process.listenBindFailed(service: ListenBindFailure.webPortalService,
-                                                                    port: self.portNumber, errno: bindErrno)
+                                                                    port: Int(run.server.port()), errno: bindErrno)
                 return
             }
-
-            while !Thread.current.isCancelled {
-                autoreleasepool {
-                    do {
-                        try HorosObjCException.perform {
-                            _ = RunLoop.current.run(mode: .default, before: Date.distantFuture)
-                        }
-                    } catch {
-                        if let e = (error as NSError).userInfo[HorosObjCExceptionKey] as? NSException {
-                            _N2LogExceptionImpl(e, true, "-[WebPortal startServerThread]")
-                        }
-                    }
-                }
-            }
-
-            _ = server?.stop()
-
-            NSLog("[WebPortal startServerThread:] finishing")
         }
     }
 
@@ -618,74 +893,81 @@ public final class WebPortal: NSObject {
         // server, which took the arrays of the first and could not bind its
         // port: one start at a time, until a thread marks the portal.
         startLock.lock()
-        let start = !isAcceptingConnections && !serverStarting
-        if start {
-            serverStarting = true
-        }
-        startLock.unlock()
+        defer { startLock.unlock() }
+        guard !isAcceptingConnections && !serverStarting else { return }
+        serverStarting = true
 
-        if start {
-            do {
-                try HorosObjCException.perform {
-                    // Initialize an array to reference all the threads
-                    self.runLoops = NSMutableArray(capacity: Int(THREAD_POOL_SIZE))
+        do {
+            try HorosObjCException.perform {
+                let server = WebPortalServer()
+                server.portal = self
 
-                    // Initialize an array to hold the number of connections being processed for each thread
-                    self.runLoopsLoad = NSMutableArray(capacity: Int(THREAD_POOL_SIZE))
-
-                    self.httpThreads = NSMutableArray(capacity: Int(THREAD_POOL_SIZE))
-
-                    let server = WebPortalServer()
-                    self.server = server
-                    server.portal = self
-
-                    if self.usesSSL {
-                        server.setType("_https._tcp.")
-                    } else {
-                        server.setType("_http._tcp.")
-                    }
-
-                    server.setTXTRecord(["ServerType": "OsiriX"])
-                    server.setPort(UInt16(truncatingIfNeeded: self.portNumber))
-
-                    // The server's run loop serves its listener: a thread of its own.
-                    let portal = SharedPortal(portal: self)
-                    self.serverThread = ActivityThread.startUnlisted(name: "WebPortal server thread") { _ in
-                        portal.portal.startServerThread()
-                    }
+                let usesSSL = self.usesSSL
+                if usesSSL {
+                    server.setType("_https._tcp.")
+                } else {
+                    server.setType("_http._tcp.")
                 }
-            } catch {
-                NSLog("Exception: [WebPortal startAcceptingConnections] %@", webPortalCaught(error))
-                // No thread will mark the portal: a later start may try again.
-                startLock.lock()
-                serverStarting = false
-                startLock.unlock()
+
+                server.setTXTRecord(["ServerType": "OsiriX"])
+                #if DEBUG
+                // The loopback-only validation listener has no network service.
+                if Bundle.main.bundleIdentifier?.hasSuffix(".local-development") == true,
+                   ProcessInfo.processInfo.environment["ISIX_PORTAL_TEST_DIRECTORY"] != nil {
+                    server.setType(nil)
+                }
+                #endif
+                server.setPort(UInt16(truncatingIfNeeded: self.portNumber))
+
+                let run = ServerRun(server: server, usesSSL: usesSSL, after: self.run?.port)
+                self.server = server
+                self.runLoops = server.runLoops
+                self.runLoopsLoad = server.runLoopsLoad
+                self.httpThreads = run.httpThreads
+                self.run = run
+
+                // The server's run loop serves its listener: a thread of its own.
+                let portal = SharedPortal(portal: self)
+                self.serverThread = ActivityThread.startUnlisted(name: "WebPortal server thread") { _ in
+                    portal.portal.serve(run)
+                }
+                self.startTimers()
             }
+        } catch {
+            NSLog("Exception: [WebPortal startAcceptingConnections] %@", webPortalCaught(error))
+            // No thread will mark the portal: a later start may try again.
+            serverStarting = false
         }
     }
 
+    /// One thread of the pool of a run of the server, `obj`; of the last one
+    /// started when it is anything else.
     @objc(connectionsThread:)
     public func connectionsThread(_ obj: Any?) {
+        guard let run = (obj as? ServerRun) ?? self.run else { return }
         autoreleasepool {
             Thread.current.name = "WebPortal connection thread"
 
             do {
                 try HorosObjCException.perform {
-                    HorosObjCException.synchronized(self.runLoops) {
-                        self.runLoops?.add(RunLoop.current)
-                        self.runLoopsLoad?.add(NSNumber(value: UInt32(0)))
-                        self.httpThreads?.add(Thread.current)
+                    run.server.withRunLoops {
+                        run.server.runLoops.add(RunLoop.current)
+                        run.server.runLoopsLoad.add(NSNumber(value: UInt32(0)))
+                        run.httpThreads.add(Thread.current)
                     }
 
                     self.startLock.lock()
-                    self.isAcceptingConnections = true
-                    self.serverStarting = false
+                    // Not once a stop, or another start, came first.
+                    if self.run === run && self.serverStarting {
+                        self.isAcceptingConnections = true
+                        self.serverStarting = false
+                    }
                     self.startLock.unlock()
                     // A timer that never fires keeps the run loop running. It
                     // used to target -ignore:, which nobody implements; it has
                     // nothing to call now.
                     RunLoop.current.add(Timer(fire: Date.distantFuture, interval: 0, repeats: false) { _ in }, forMode: .default)
-                    while !Thread.current.isCancelled {
+                    while !run.isPoolEnding && !Thread.current.isCancelled {
                         autoreleasepool {
                             _ = RunLoop.current.run(mode: .default, before: Date.distantFuture)
                         }
@@ -698,30 +980,17 @@ public final class WebPortal: NSObject {
         }
     }
 
+    /// Closes the port, withdraws the Bonjour service and closes the
+    /// connections, on the server's thread: the caller does not wait.
     @objc(stopAcceptingConnections)
     public func stopAcceptingConnections() {
-        if isAcceptingConnections {
-            isAcceptingConnections = false
-            //		@try
-            //		{
-            //			[serverThread cancel];
-            //			[NSThread sleepForTimeInterval: 5];
-            //
-            //			for( NSThread *thread in httpThreads)
-            //				[thread cancel];
-            //
-            //		} @catch (NSException* e) {
-            //			NSLog(@"Exception: [WebPortal stopAcceptingConnections] %@", e);
-            //		}
-
-            notificationsTimer?.invalidate()
-            notificationsTimer = nil
-
-            temporaryUsersTimer?.invalidate()
-            temporaryUsersTimer = nil
-
-            NSLog("----- cannot stop web server -> you have to restart Horos")
-        }
+        startLock.lock()
+        defer { startLock.unlock() }
+        guard isAcceptingConnections || serverStarting else { return }
+        isAcceptingConnections = false
+        serverStarting = false
+        invalidateTimers()
+        run?.end()
     }
 
     @objc(dataForPath:)
@@ -778,6 +1047,12 @@ public final class WebPortal: NSObject {
 
     @objc(stringForPath:)
     public func string(forPath file: String!) -> String! {
+        // Once, with the includes in place: a form may begin in one file and
+        // have its fields in another.
+        return template(forPath: file).map(PortalFormFields.completing)
+    }
+
+    private func template(forPath file: String!) -> String? {
         guard let data = self.data(forPath: file) else {
             NSLog("Warning: [WebPortal stringForPath] is returning NULL for %@", file.map { $0 as NSString } ?? "(null)")
             return nil
@@ -794,7 +1069,7 @@ public final class WebPortal: NSObject {
             let rangeEnd = html.range(of: "%", options: .literal, range: NSRange(location: range.location + range.length, length: html.length - (range.location + range.length)))
             let replaceFilename = html.substring(with: NSRange(location: range.location + range.length, length: rangeEnd.location - (range.location + range.length)))
             let replaceFilepath = (file as NSString?)?.stringByComposingPath(with: replaceFilename as NSString)
-            html.replaceCharacters(in: NSRange(location: range.location, length: rangeEnd.location + rangeEnd.length - range.location), with: self.string(forPath: replaceFilepath.map { $0 as String }) ?? "")
+            html.replaceCharacters(in: NSRange(location: range.location, length: rangeEnd.location + rangeEnd.length - range.location), with: self.template(forPath: replaceFilepath.map { $0 as String }) ?? "")
         }
 
         return html as String
@@ -851,20 +1126,101 @@ public final class WebPortal: NSObject {
 
     // MARK: Sessions
 
+    let passwordResetLinks = PortalResetLinks()
+    // The SDK still exposes the array. Cookie lookup uses this index under
+    // the same lock, without scanning the whole array for every request.
+    private var sessionsByID: [String: WebPortalSession] = [:]
+    private var nextSessionSweep = Date.distantPast
+
+    private func expired(_ session: WebPortalSession, at now: Date, timeout: TimeInterval) -> Bool {
+        guard let last = session.object(forKey: SessionLastActivityDateKey) as? Date else { return false }
+        let elapsed = now.timeIntervalSince(last)
+        return elapsed < 0 || elapsed > timeout
+    }
+
+    /// Caller holds sessionsArrayLock. Remove idle anonymous sessions too.
+    private func sweepSessions(at now: Date, timeout: TimeInterval) {
+        guard !(now < nextSessionSweep) || nextSessionSweep.timeIntervalSince(now) > 60 else { return }
+        nextSessionSweep = now.addingTimeInterval(60)
+        let stale = NSMutableIndexSet()
+        for (index, value) in sessions.enumerated() {
+            guard let session = value as? WebPortalSession, expired(session, at: now, timeout: timeout) else { continue }
+            if let sid = session.sid { sessionsByID[sid] = nil }
+            stale.add(index)
+        }
+        sessions.removeObjects(at: stale as IndexSet)
+    }
+
+    private var sessionTimeout: TimeInterval {
+        Double(PreferencesSource.process.preferences[NetworkPreferences.webServerTimeOut])
+    }
+
+    func retireSession(_ session: WebPortalSession?) {
+        guard let session else { return }
+        sessionsArrayLock?.lock()
+        defer { sessionsArrayLock?.unlock() }
+        if let sid = session.sid { sessionsByID[sid] = nil }
+        sessions.removeObject(identicalTo: session)
+    }
+
+    /// The session a WADO request belongs to, by the token of its address. To
+    /// ask for images is to use the session, as a click in a page is.
+    func session(forWADOToken token: String?) -> WebPortalSession? {
+        guard let token, !token.isEmpty else { return nil }
+        let timeout = sessionTimeout
+        sessionsArrayLock?.lock()
+        defer { sessionsArrayLock?.unlock() }
+        let now = Date()
+        sweepSessions(at: now, timeout: timeout)
+        let session = sessionsByID.values.first {
+            !expired($0, at: now, timeout: timeout) && ($0.wadoToken == token || $0.containsToken(token))
+        }
+        session?.setObject(now, forKey: SessionLastActivityDateKey)
+        return session
+    }
+
+    /// Recovery also retires browser cookies and link tokens issued before
+    /// enrollment. They must stay unusable if policy later returns to a
+    /// password-only login, where there is no second factor to validate.
+    func revokeSessions(forAccount account: URL) {
+        sessionsArrayLock?.lock()
+        defer { sessionsArrayLock?.unlock() }
+        for index in (0..<sessions.count).reversed() {
+            guard let session = sessions[index] as? WebPortalSession,
+                  let id = session.object(forKey: SessionUserIDKey) as? NSManagedObjectID,
+                  id.uriRepresentation() == account else { continue }
+            if let sid = session.sid { sessionsByID[sid] = nil }
+            sessions.removeObject(at: index)
+        }
+    }
+
+    /// A context was saved, on any thread. An account whose deletion it saved
+    /// (the administration page, the end of a temporary account, the
+    /// Web Server settings) loses its sessions and their link tokens.
+    @objc func accountsDidSave(_ notification: Notification) {
+        guard let deleted = notification.userInfo?[NSDeletedObjectsKey] as? Set<NSManagedObject> else { return }
+        for case let account as WebPortalUser in deleted {
+            revokeSessions(forAccount: account.objectID.uriRepresentation())
+        }
+    }
+
     @objc(sessionForId:)
     public func session(forId sid: String!) -> WebPortalSession! {
+        guard let sid else { return nil }
+        let timeout = sessionTimeout
         sessionsArrayLock?.lock()
-        var session: WebPortalSession? = nil
-
-        for isession in sessions {
-            guard let isession = isession as? WebPortalSession else { continue }
-            if let sid = sid, (isession.sid as NSString?)?.isEqual(to: sid) ?? false {
-                session = isession
-                break
-            }
+        defer { sessionsArrayLock?.unlock() }
+        // A simultaneous reader may have advanced the last activity while
+        // we waited. Take all registry timestamps under the same lock.
+        let now = Date()
+        sweepSessions(at: now, timeout: timeout)
+        guard let session = sessionsByID[sid] else { return nil }
+        if expired(session, at: now, timeout: timeout) {
+            sessionsByID[sid] = nil
+            sessions.removeObject(identicalTo: session)
+            return nil
         }
-
-        sessionsArrayLock?.unlock()
+        session.setObject(now, forKey: SessionLastActivityDateKey)
         return session
     }
 
@@ -875,11 +1231,15 @@ public final class WebPortal: NSObject {
 
     @objc(sessionForUsername:token:doConsume:)
     public func session(forUsername username: String!, token: String!, doConsume: Bool) -> Any! {
+        let timeout = sessionTimeout
         sessionsArrayLock?.lock()
+        defer { sessionsArrayLock?.unlock() }
+        let now = Date()
+        sweepSessions(at: now, timeout: timeout)
         var session: WebPortalSession? = nil
 
         for isession in sessions {
-            guard let isession = isession as? WebPortalSession else { continue }
+            guard let isession = isession as? WebPortalSession, !expired(isession, at: now, timeout: timeout) else { continue }
             let sameName = username.map { ((isession.object(forKey: SessionUsernameKey) as? NSString)?.isEqual(to: $0)) ?? false } ?? false
             if doConsume {
                 if sameName && isession.consumeToken(token) {
@@ -893,18 +1253,24 @@ public final class WebPortal: NSObject {
                 }
             }
         }
-        sessionsArrayLock?.unlock()
+        session?.setObject(now, forKey: SessionLastActivityDateKey)
         return session
     }
 
     @objc(addSession:)
     public func addSession(_ sid: String!) -> WebPortalSession! {
         let session: WebPortalSession = WebPortalSession(id: sid)
-
+        let timeout = sessionTimeout
         sessionsArrayLock?.lock()
+        defer { sessionsArrayLock?.unlock() }
+        let now = Date()
+        session.setObject(now, forKey: SessionLastActivityDateKey)
+        sweepSessions(at: now, timeout: timeout)
+        if let sid {
+            if let existing = sessionsByID[sid] { return existing }
+            sessionsByID[sid] = session
+        }
         sessions.add(session)
-        sessionsArrayLock?.unlock()
-
         return session
     }
 
@@ -935,26 +1301,24 @@ public final class WebPortal: NSObject {
     private func setNotificationsEnabledValue(_ flag: Bool) {
         if self.notificationsEnabled != flag {
             _notificationsEnabled = flag
-            if !flag {
-                notificationsTimer?.invalidate()
-                notificationsTimer = nil
-            } else if self.notificationsInterval > 0 {
-                notificationsTimer = Timer.scheduledTimer(timeInterval: TimeInterval(self.notificationsInterval * 60), target: self, selector: #selector(notificationsTimerCallback(_:)), userInfo: nil, repeats: true)
-            }
+            scheduleNotifications()
         }
     }
 
     private func setNotificationsIntervalValue(_ value: Int) {
         if self.notificationsInterval != value {
             _notificationsInterval = value
-            if self.notificationsEnabled {
-                notificationsTimer?.invalidate()
-                notificationsTimer = nil
+            scheduleNotifications()
+        }
+    }
 
-                if self.notificationsInterval > 0 {
-                    notificationsTimer = Timer.scheduledTimer(timeInterval: TimeInterval(self.notificationsInterval * 60), target: self, selector: #selector(notificationsTimerCallback(_:)), userInfo: nil, repeats: true)
-                }
-            }
+    /// The timer of the notifications as their switch and interval are now:
+    /// none when they are off.
+    private func scheduleNotifications() {
+        notificationsTimer?.invalidate()
+        notificationsTimer = nil
+        if notificationsEnabled && notificationsInterval > 0 {
+            notificationsTimer = Timer.scheduledTimer(timeInterval: TimeInterval(self.notificationsInterval * 60), target: self, selector: #selector(notificationsTimerCallback(_:)), userInfo: nil, repeats: true)
         }
     }
 

@@ -124,11 +124,60 @@ private func longer() -> [String: Any] { preset(Array(0..<300), Array(0..<300).r
                     let offset = FusionBlend.mergeOffset(image: .init(origin: image.0, rotation: image.1, xFlipped: image.2, yFlipped: image.3),
                                                          fused: .init(origin: fused.0, rotation: fused.1, xFlipped: fused.2, yFlipped: fused.3),
                                                          scaleRatio: scaleRatio, deg2rad: deg2rad)
+                    // The former order, the mirrors before the turn, is another place for a view mirrored one way and turned.
+                    if [image, fused].contains(where: { $0.2 != $0.3 && $0.1 != 0 }) { continue }
                     let former = formerMergeOffset(image: image, fused: fused, scaleRatio: scaleRatio, deg2rad: deg2rad)
                     #expect(offset.x.bitPattern == former.x.bitPattern && offset.y.bitPattern == former.y.bitPattern)
                 }
             }
         }
+    }
+
+    /// The way between the centres of the two images as their views draw them.
+    @Test func theFusedImageIsMergedWhereTheViewsShowIt() {
+        let deg2rad = Double.pi / 180, size = CGSize(width: 1000, height: 800), scale: Float = 0.5
+        func centre(_ placement: FusionBlend.Placement) -> CGPoint {
+            let viewport = ViewportState(scale: scale, origin: placement.origin, rotation: placement.rotation,
+                                         xFlipped: placement.xFlipped, yFlipped: placement.yFlipped)
+            return ViewTransform.imageToView(CGPoint(x: 256, y: 200), viewport: viewport, drawingSize: size,
+                                             image: .init(width: 512, height: 400, pixelRatio: 1), deg2rad: deg2rad)
+        }
+        for rotation: Float in [0, 30, 90, 180, 270] {
+            for (xFlipped, yFlipped) in [(false, false), (true, false), (false, true), (true, true)] {
+                let image = FusionBlend.Placement(origin: CGPoint(x: 40, y: -25), rotation: rotation, xFlipped: xFlipped, yFlipped: yFlipped)
+                let fused = FusionBlend.Placement(origin: CGPoint(x: 300, y: 80), rotation: rotation, xFlipped: xFlipped, yFlipped: yFlipped)
+                let offset = FusionBlend.mergeOffset(image: image, fused: fused, scaleRatio: 1 / scale, deg2rad: deg2rad)
+                let shown = CGPoint(x: (centre(fused).x - centre(image).x) / CGFloat(scale), y: (centre(fused).y - centre(image).y) / CGFloat(scale))
+                #expect(abs(offset.x - shown.x) < 0.01 && abs(offset.y - shown.y) < 0.01,
+                        "\(rotation) degrees, \(xFlipped) \(yFlipped): \(offset), shown at \(shown)")
+            }
+        }
+    }
+
+    @Test func onlyImagesOfOneScaleAreMergedByTheirValues() {
+        func shares(_ image: (String?, String?), _ fused: (String?, String?)) -> Bool {
+            FusionBlend.sharesScale(modality: image.0, unit: image.1, fusedModality: fused.0, fusedUnit: fused.1)
+        }
+        #expect(shares(("CR", nil), ("CR", nil)) && shares(("CT", "HU"), ("CT", "HU")))
+        #expect(!shares(("CT", "HU"), ("PT", "SUV")) && !shares(("MR", nil), ("NM", nil)) && !shares(("PT", "BQML"), ("PT", "SUV")))
+        #expect(shares((nil, nil), ("CT", "HU")) && shares(("CT", ""), ("CT", "HU")))
+    }
+
+    @Test func thePictureHoldsTheImageAndAllOfTheFusedOne() {
+        func area(_ image: CGSize, _ fused: CGSize, _ pixel: (CGPoint) -> CGPoint) -> CGRect {
+            FusionBlend.pictureArea(image: image, fused: fused, topLeft: pixel(.zero), topRight: pixel(CGPoint(x: image.width, y: 0)),
+                                    bottomLeft: pixel(CGPoint(x: 0, y: image.height)))
+        }
+        let ct = CGSize(width: 512, height: 400), pet = CGSize(width: 128, height: 128)
+        // A PET of pixels four times as large, centred over the image: past its top and bottom.
+        #expect(area(ct, pet) { CGPoint(x: $0.x / 4, y: ($0.y + 56) / 4) } == CGRect(x: 0, y: -56, width: 512, height: 512))
+        // Inside the image, and of its size but for the noise of the conversions: the image.
+        #expect(area(ct, pet) { CGPoint(x: $0.x - 100, y: $0.y - 90) } == CGRect(x: 0, y: 0, width: 512, height: 400))
+        #expect(area(ct, ct) { CGPoint(x: $0.x + 1e-4, y: $0.y - 1e-4) } == CGRect(x: 0, y: 0, width: 512, height: 400))
+        // A quarter turn beside it: fused x along the image's y.
+        #expect(area(ct, CGSize(width: 400, height: 100)) { CGPoint(x: $0.y, y: 612 - $0.x) } == CGRect(x: 0, y: 0, width: 612, height: 400))
+        // Nothing to place: the image.
+        #expect(area(ct, pet) { _ in .zero } == CGRect(x: 0, y: 0, width: 512, height: 400))
     }
 
     @Test func petBlendingTableAsComputedBefore() {

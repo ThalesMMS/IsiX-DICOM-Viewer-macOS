@@ -103,6 +103,8 @@ for source, needle, what in (
         (command, 'HorosAlertPanel.runInformational(', 'the import is not asked for'),
         (command, 'importFilesFromIncomingDirLock', 'the import does not wait for the incoming import'),
         (command, 'search.stillUnindexed(', 'the files are not checked again before the import'),
+        (command, 'indexed: indexed, waiting: filesToDelete(of: searched)', 'the search offers the files of deleted exams'),
+        (command, 'indexed: before, waiting: filesToDelete(of: searched)', 'the import takes the files of exams deleted since the search'),
         (command, 'ingest.indexOnOwnContext(still, preset: .rebuild,', 'the import does not go through the single entry'),
         (command, 'ingest.whileAdmitted', 'quitting does not know of the import'),
         (command, 'IndexRebuildsUnderWay.shared.isEmpty', 'the command is offered during a rebuild'),

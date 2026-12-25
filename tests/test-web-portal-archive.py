@@ -4,6 +4,11 @@
 Three parts: the Swift decision compiled and asked directly, the archive command
 the application runs checked against /usr/bin/unzip on synthetic DICOM files, and
 a scan of the two routes that download one.
+
+An account whose archives are encrypted got them with the text the portal keeps
+in the place of every password, ten asterisks: its own password did not open
+them, and anyone could. Each download has a password of its own now, which a
+page shows before the file is sent; WADO has no such page and is refused.
 """
 from pathlib import Path
 import hashlib
@@ -13,12 +18,15 @@ import subprocess
 import sys
 import tempfile
 
+import isix_modules
+
 root = Path(__file__).resolve().parents[1]
 failures = []
 
 # ------------------------------------------------------------------ the Swift
 main = r'''
 import Foundation
+import IsiXHTTPServer
 
 var failures = 0
 func check(_ condition: Bool, _ what: String) {
@@ -94,6 +102,36 @@ let quoted = format.standard.contentDisposition(forStudyName: "a\"b")
 check(!quoted.dropFirst("attachment; filename=\"".count).dropLast().contains("\""),
       "no quote survives into the header: \(quoted)")
 
+// An account whose archives are encrypted: a page with a password, whose link has the file.
+let passwords = PortalArchivePasswords()
+func answer(_ parameters: [String: String], _ account: String = "ann") -> (password: String?, page: String) {
+    switch WebPortalEncryptedArchive.answer(to: parameters, account: account, passwords: passwords) {
+    case .archive(let password): return (password, "")
+    case .page(let page): return (nil, page)
+    }
+}
+func part(_ page: String, _ start: String, _ end: String) -> String {
+    page.components(separatedBy: start).dropFirst().first?.components(separatedBy: end).first ?? ""
+}
+/// What the browser sends when the link of the page is followed.
+func followed(_ page: String) -> [String: String] {
+    let address = part(page, "<a href=\"", "\"").replacingOccurrences(of: "&amp;", with: "&")
+    let items = URLComponents(string: address, encodingInvalidCharacters: false)?.queryItems ?? []
+    return Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value ?? "") })
+}
+let asked = ["xid": "ABC/Study/p1 \"><b>&x=1", "archive": "zip"]
+let first = answer(asked), second = answer(asked)
+let shown = part(first.page, "<code>", "</code>")
+check(first.password == nil && shown.count == 19 && !shown.contains("*"), "the first request shows a password: \(shown)")
+check(!first.page.contains("<b>") && !part(first.page, "<a href=\"", "\"").contains(shown), "the page has neither the address as it came nor the password in its link")
+let link = followed(first.page)
+check(link["xid"] == asked["xid"] && link["archive"] == "zip", "the link asks for the same archive: \(link)")
+check(answer(link).password == shown && answer(link).password == shown, "the link has the file, which the password shown opens")
+check(answer(followed(second.page)).password == part(second.page, "<code>", "</code>") && part(second.page, "<code>", "</code>") != shown, "each download has a password of its own")
+check(answer(link, "bob").password == nil && answer(link.merging(["xid": "other"]) { $1 }).password == nil, "a link is good for one account and one archive")
+check(part(answer(link.merging(["archiveCode": "0"]) { $1 }).page, "<code>", "</code>").count == 19, "a link that is no longer good shows another password")
+check(WebPortalEncryptedArchive.pageHeaders["Cache-Control"] == "no-store", "the page is kept by no cache")
+
 if failures > 0 { print("\(failures) failure(s)"); exit(1) }
 print("ok")
 '''
@@ -103,6 +141,7 @@ with tempfile.TemporaryDirectory() as directory:
     (path / 'main.swift').write_text(main)
     build = subprocess.run(['xcrun', 'swiftc',
                             str(root / 'Horos/Sources/WebPortalArchiveFormat.swift'),
+                            *isix_modules.module_flags('IsiXHTTPServer', path / 'modules'),
                             str(path / 'main.swift'), '-o', str(path / 'test')],
                            capture_output=True, text=True)
     if build.returncode != 0:
@@ -114,21 +153,17 @@ with tempfile.TemporaryDirectory() as directory:
 
 # ------------------------------------------------- the archive the app makes
 #
-# The command comes out of the browser's ZIP export: +encryptFiles:inZIPFile:password:
-# (BrowserController+ZIPExport.swift) hands the files to the export's flat archive
-# (DICOMFolderExport.swift), which IsiXDatabase's ProtectedZipArchiver makes with the
-# arguments of ZipCommand, so this checks what the application runs, not a
-# command written here.
-facade = (root / 'Horos/Sources/BrowserController+ZIPExport.swift').read_text()
-export = (root / 'Horos/Sources/DICOMFolderExport.swift').read_text()
+# Both routes hand the files to the flat archive of IsiXDatabase's
+# ProtectedZipArchiver, which runs zip with the arguments of ZipCommand, so this
+# checks what the application runs, not a command written here.
+portal_data = (root / 'Horos/Sources/WebPortalConnection+Data.swift').read_text()
 zip_export = (root / 'Modules/IsiXDatabase/Sources/ProtectedZipArchiver.swift').read_text()
 rules = (root / 'Modules/IsiXDatabase/Sources/ExportRules.swift').read_text()
-# The unencrypted branch: the encrypted one differs only by -e (the password
-# is typed on zip's terminal, never an argument).
-command = re.search(r'func flatArguments\(encrypted: Bool, archive: String, files: \[String\]\) -> \[String\] \{\s*'
-                    r'\(encrypted \? \["-q"[^\]]*?, archive\] : \[("-q"[^\]]*?), archive\]\) \+ files', rules)
+# An archive with a password is made without zip.
+command = re.search(r'func flatArguments\(archive: String, files: \[String\]\) -> \[String\] \{\s*'
+                    r'\[("-q"[^\]]*?), archive\] \+ files', rules)
 if (not command or 'run(ZipCommand.flatArguments(' not in zip_export
-        or 'DICOMFolderExport.archiveFlat(' not in facade or 'ProtectedZipArchiver().archiveFlat(' not in export):
+        or 'ProtectedZipArchiver().archiveFlat(' not in portal_data):
     failures.append('the web portal\'s zip command changed shape; this test is stale')
 else:
     arguments = [part.strip().strip('"') for part in command.group(1).split(',')]
@@ -201,8 +236,21 @@ for route, marker in (('WADO', 'This is a \'special case\''), ('processZip', 'fu
         failures.append('%s does not send the format\'s content type' % route)
     if 'Content-Disposition' not in body:
         failures.append('%s does not send a file name' % route)
+    if 'self.archivedFiles(' not in body:
+        failures.append('%s does not refuse an archive that was not made whole' % route)
     if 'osirixzip' in body:
         failures.append('%s still hardcodes the legacy extension' % route)
+
+# What the portal keeps in the place of a password encrypts nothing.
+if re.search(r'(user|account)\??\.password\b', data):
+    failures.append('a route takes the password of an account, which the portal does not have')
+zip_route = data[data.index('func processZip()'):]
+zip_route = zip_route[:zip_route.index('\n    }\n')]
+if not 0 < zip_route.find('WebPortalEncryptedArchive.answer(') < zip_route.find('self.archivedFiles(of: images, at: destFile, password: password)'):
+    failures.append('an account whose archives are encrypted gets one without having been shown its password')
+wado = data[data.index('func wadoPage()'):]
+if not 0 < wado.find('WebPortalEncryptedArchive.refusal') < wado.find('self.archivedFiles('):
+    failures.append('WADO sends an account an archive whose password it cannot show')
 
 for failure in failures:
     print('FAIL: %s' % failure)

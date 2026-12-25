@@ -57,7 +57,7 @@ private enum PreviousBurnReading {
 }
 
 @Suite(.serialized) struct ApplicationPreferencesTests {
-    private let factory = DefaultPreferences.defaults(in: testEnvironment, store: MemoryPreferences()) as? [String: Any] ?? [:]
+    private let factory = DefaultPreferences.defaults(in: testEnvironment) as? [String: Any] ?? [:]
 
     /// What a person may have stored: the forms the window's bindings write,
     /// the text forms of older versions, and numbers where a switch is read.
@@ -125,6 +125,25 @@ private enum PreviousBurnReading {
             #expect(options.usableSupplementaryFolder(exists: exists) == PreviousBurnReading.supplementaryFolder(path, exists: exists),
                     "\(path ?? "nil")")
         }
+    }
+
+    @Test func aFolderThatIsNotThereIsMissedOnlyWhenItWasAskedFor() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = MemoryPreferences(["BurnSupplementaryFolder": true, "SupplementaryBurnPath": folder.path], registered: factory)
+        #expect(!BurnOptions(store).lacksSupplementaryFolder)
+        #expect(BurnOptions(store).usableSupplementaryFolder() == folder.path)
+
+        // There, and not readable, as the App Sandbox leaves a folder.
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: folder.path)
+        #expect(BurnOptions(store).lacksSupplementaryFolder)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        try FileManager.default.removeItem(at: folder)
+        #expect(BurnOptions(store).lacksSupplementaryFolder)
+        var options = BurnOptions(store)
+        options.includesSupplementaryFolder = false
+        #expect(!options.lacksSupplementaryFolder)
     }
 
     @Test func theExportFolderFieldsReadAsThePanelReadThem() {

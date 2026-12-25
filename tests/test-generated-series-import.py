@@ -113,7 +113,10 @@ nonisolated(unsafe) var journal: [String] = []
 
 final class DicomImage: NSObject {
     var key: NSNumber?
-    func setIsKey(_ value: NSNumber!) { key = value; journal.append("mark") }
+    static func setIsKey(_ value: NSNumber?, of images: [DicomImage]) {
+        for image in images { image.key = value }
+        journal.append("mark \(images.count)")
+    }
 }
 class DicomDatabase: NSObject {
     var folder = "/browser"
@@ -177,11 +180,11 @@ import Foundation
         series.add(["a"], marksKeyImages: false)
         expect(["index generated 1 whole", "send 2"], "an export that never marked its images marked them")
         series.add(["a"])
-        expect(["index generated 1 whole", "send 2", "mark", "mark"], "the send comes first, then the mark")
+        expect(["index generated 1 whole", "send 2", "mark 2"], "the send comes first, then the mark")
         let local = graph.browser?.database
         graph.browser?.database = RemoteDicomDatabase()
         series.add(["a"])
-        expect(["index generated 1 whole", "send 2", "mark", "mark", "remote 2"], "a shared database is not told of the marks after they are made")
+        expect(["index generated 1 whole", "send 2", "mark 2", "remote 2"], "a shared database is not told of the marks after they are made")
         graph.browser?.database = local
         series.add([])
         expect([], "nothing to index")

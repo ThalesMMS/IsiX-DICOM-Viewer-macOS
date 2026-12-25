@@ -60,6 +60,10 @@ ALLOWED = {
     'A Horos database was found at %@.': 'the other application',
     'This folder holds a Horos database': 'the other application',
     '%@ is a database made by Horos.': 'the other application',
+    # The status of a search over the sources says which databases were left out, and why.
+    ' / Not searched: %@ (Horos database: choose it in Sources to open it first)': 'the other application',
+    # A request of another program to open one is refused, and says why.
+    '"%@" is a database made by Horos, and opening it here upgrades it.': 'the other application',
     # An installation still opening the Horos database is recommended a database of its own.
     'IsiX DICOM Viewer is using the Horos database': 'the other application',
     '%@ is the database of Horos': 'the other application',
@@ -182,12 +186,14 @@ for path in localized:
 
 # --- About pages --------------------------------------------------------------------
 splash = root / 'Binaries/Splash'
+# The credits that came with the source this application was made from, by whose they are.
+HEADINGS_ALLOWED = {'licenses.html': {'Historical acknowledgments from Horos'}}
 for gone in ('partners.html', 'images/horos-logo.png', 'images/purview-logo.png'):
     report(not (splash / gone).exists(), 'Splash/%s is still distributed' % gone)
 for name in ('about.html', 'releasenotes.html', 'licenses.html'):
     page = (splash / name).read_text(encoding='utf-8')
     for heading in re.findall(r'<(?:title|h1|h2)>(.*?)</(?:title|h1|h2)>', page, re.S):
-        report(not BRAND.search(heading), 'Splash/%s heading: %r' % (name, heading[:80]))
+        report(not BRAND.search(heading) or heading in HEADINGS_ALLOWED.get(name, ()), 'Splash/%s heading: %r' % (name, heading[:80]))
     for image in re.findall(r'<img[^>]*src="([^"]*)"', page):
         report((splash / image).exists() and not BRAND.search(image) and 'horos' not in image.lower(),
                'Splash/%s shows %s' % (name, image))

@@ -49,6 +49,48 @@ import Testing
         for i in 1..<regular.count { #expect(abs(regular[i] - regular[i - 1] - 1.25) < 1e-9) }
     }
 
+    @Test func movieFramesFillTheirOwnGapsOnTheSameGrid() throws {
+        let first: [Double] = [10, 15, 25, 30]
+        let firstPlan = try #require(filled(SliceGapFill.plan(positions: first)))
+        let target = positions(firstPlan, first).map { SIMD3(0, 0, $0) }
+        #expect(target.map(\.z) == [10, 15, 20, 25, 30])
+        let phases: [[Double]] = [first, [10, 20, 25, 30], [10, 15, 20, 25, 30]]
+        for (index, phase) in phases.enumerated() {
+            let origins = phase.map { SIMD3(0, 0, $0) }
+            let plan = try #require(SliceGapFill.plan(matching: target, origins: origins, normal: SIMD3(0, 0, 1),
+                                                      tolerance: SliceStackOrder.positionTolerance))
+            #expect(plan.slices.map { SliceGapFill.origin(of: $0, origins: origins) } == target)
+            let expectedMissing = [2, 1, -1][index]
+            let source = phase.map { Float((index + 1) * 100) + Float($0) }
+            var volume = [Float](repeating: .nan, count: target.count)
+            plan.fillVolume(source: source, sliceFloatCount: 1, into: &volume, fillValue: -1024)
+            for (j, slice) in plan.slices.enumerated() {
+                if j == expectedMissing {
+                    #expect(slice.isEmpty)
+                    #expect(volume[j] == -1024)
+                } else {
+                    let original = try #require(phase.firstIndex(of: target[j].z))
+                    #expect(slice == .original(original))
+                    #expect(volume[j] == source[original])
+                }
+            }
+        }
+    }
+
+    @Test func movieFramesMustMatchEveryPatientPosition() {
+        let target = [10.0, 15, 20, 25, 30].map { SIMD3(0, 0, $0) }
+        func matches(_ z: [Double], x: Double = 0) -> Bool {
+            SliceGapFill.plan(matching: target, origins: z.map { SIMD3(x, 0, $0) }, normal: SIMD3(0, 0, 1),
+                              tolerance: SliceStackOrder.positionTolerance) != nil
+        }
+        #expect(!matches([10, 20, 25]))
+        #expect(!matches([10, 20, 22.5, 25, 30]))
+        #expect(!matches([30, 25, 15, 10]))
+        #expect(!matches([11, 16, 26, 31]))
+        #expect(!matches([10, 15, 25, 30], x: 1))
+        #expect(matches([10, 15, 25, 30], x: 0.0001))
+    }
+
     @Test func aWideGapGetsAllItsMissingSlices() throws {
         // Three slices missing in one place, two in another.
         let original = stack(40, missing: [10, 11, 12, 30, 31])

@@ -128,8 +128,8 @@ check(detector.count('self.relaunch(databaseMoved: false)') == 2 and detector.co
 # on to the request. Nothing restarts, and the XML-RPC server is left alone.
 handler = source_text('ExternalRequestHandler')
 branch = handler[handler.index('if !preferences[NetworkPreferences.linkSchemeSupport] {'):]
-branch = branch[:branch.index('        if let methodName = invocation.methodName')]
-declined = 'guard result == HorosAlertPanel.alternateResponse else {'
+branch = branch[:branch.index('        carryOut(invocation)\n')]
+declined = 'guard accepted else {'
 turned_on = 'preferences.set(true, for: NetworkPreferences.linkSchemeSupport)'
 saved = 'processGraph.preferences.synchronize()'
 check(declined in branch and turned_on in branch and saved in branch

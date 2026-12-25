@@ -14,9 +14,9 @@ The reference is DefaultsOsiriX.m of the last revision that has it, compiled
 with clang as Xcode compiled it (manual retain and release), with stand-ins for
 the headers it imports: the constants it read from them are taken from the same
 revision. Both probes run beside copies of the application's colour tables and
-default annotations, which they look up in their main bundle, and with a
-super-sampling above the default in their argument domain, so that neither
-writes one into its preferences. A key the application dropped on purpose
+default annotations, which they look up in their main bundle. The reference has
+a super-sampling above the default in its argument domain, as it writes the
+default over a lower one. A key the application dropped on purpose
 since that revision (DROPPED, with its reason) is taken out of the reference,
 and one it added since (ADDED, with its reason) out of what it registers,
 whatever the type it is registered with: text, a Boolean, an integer or a real
@@ -47,10 +47,12 @@ SOURCE = 'Horos/Sources/DefaultsOsiriX.m'
 VARIANTS = [('application', ['-DOSIRIX_VIEWER'], 'true', 'false'),
             ('application, App Store', ['-DOSIRIX_VIEWER', '-DMACAPPSTORE'], 'true', 'true'),
             ('Decompress helper', ['-DOSIRIX_LIGHT', '-DDECOMPRESS_APP'], 'false', 'false')]
-ARGUMENTS = ['-superSampling', '9']
+REFERENCE_ARGUMENTS = ['-superSampling', '9']
 # Keys DefaultsOsiriX.m registered that the application dropped on purpose
 # since, with the reason. They are taken out of the reference before comparing.
 DROPPED = {
+    'displayCobbAngle': 'the old toolbar switch was retired and cannot opt a user into length comparisons',
+    'PreciseMouseForMeasuringAndZoom': 'measurement and zoom sensitivity have separate switches',
     'dontDeleteStudiesIfInAlbum': 'the automatic cleanup never read it: studies in an album are always kept',
     'SeriesListIdentificationMode': 'the series are identified in one way now: the study by its colour, the series by its number',
 }
@@ -60,6 +62,11 @@ DROPPED = {
 # SCALAR is what one of them may be registered as.
 SCALAR = r'(?:<string>[^<]*</string>|<string/>|<(?:true|false)/>|<integer>-?\d+</integer>|<real>[^<]*</real>)'
 ADDED = {
+    'ROILengthAngles': 'the independent choice to compare length measurements with the first line',
+    'PreciseMouseForMeasuring': 'reduced mouse sensitivity while measuring',
+    'PreciseMouseForZoom': 'reduced mouse sensitivity while zooming',
+    'SendRetryOnFailure': 'retry files that failed to arrive from the Send sheet',
+    'studyListNameIcon': 'the optional unread marker in the study list',
     'ModalityWorklistRefreshMinutes': 'the Modality Worklist window, which that revision did not have',
     'ArchiveExpansionLimitMegabytes': 'the most megabytes one import expands out of ZIP archives, a limit made since',
     'ArchiveExpansionLimitFiles': 'the most files one import expands out of ZIP archives, a limit made since',
@@ -73,12 +80,15 @@ ADDED = {
     'InvertsDocumentPagesInDarkMode': 'the choice of whether PDF pages and rendered structured reports are shown inverted in Dark Mode, made since',
     'PreviousExamReference': 'the choice of what a previous exam is compared with, the database or the open viewers, made since',
     'PreviousExamColoursLoneWindow': 'the choice of whether a viewer alone on screen has the colours of a previous exam, made since',
+    'ListenerQueryScope': 'whose queries and retrieves the DICOM listener answers, a choice made since; that revision answered any address',
     'LinkSchemeSupport': 'the switch of the isix://, horos:// and osirix:// links, which that revision turned on with the XML-RPC server',
 }
 
 # Keys whose registered value the application changed on purpose since, with
 # the value it registers now and the reason. The reference is given that value.
 CHANGED = {
+    'checkForUpdatesPlugins': ('1', 'check for updates in the plugin catalog by default'),
+    'LAST_3D_PRESET': ('Soft Tissue CT', 'the name of the group of presets, which that revision misspelt'),
     'httpXMLRPCServerAccessScope': ('0', 'the XML-RPC server answers this Mac only until told otherwise; it answered any address'),
 }
 
@@ -186,9 +196,9 @@ with tempfile.TemporaryDirectory(prefix='horos-default-preferences-') as name:
         probe = bin / ('reference-' + re.sub(r'\W+', '-', label))
         compile_checked(['xcrun', 'clang', '-fno-objc-arc', '-w', '-I', str(old), *flags, str(old / 'DefaultsOsiriX.m'),
                          str(old / 'standins.m'), str(old / 'dump.m'), *frameworks, '-o', str(probe)])
-        reference_xml = run([str(probe), *ARGUMENTS], bin)
+        reference_xml = run([str(probe), *REFERENCE_ARGUMENTS], bin)
         for key in DROPPED:
-            reference_xml = re.sub(r'\n\t<key>%s</key>\n\t(?:<(?:true|false)/>|<integer>-?\d+</integer>)' % re.escape(key), '', reference_xml)
+            reference_xml = re.sub(r'\n\t<key>%s</key>\n\t%s(?=\n)' % (re.escape(key), SCALAR), '', reference_xml)
         for key, (value, _) in CHANGED.items():
             reference_xml, count = re.subn(r'(\n\t<key>%s</key>\n\t<string>)[^<]*(</string>)' % re.escape(key),
                                            lambda match: match[1] + value + match[2], reference_xml)
@@ -214,7 +224,7 @@ with tempfile.TemporaryDirectory(prefix='horos-default-preferences-') as name:
 
     failed = False
     for label, flags, viewer, store in VARIANTS:
-        current = run([str(swift_probe), viewer, store, *ARGUMENTS], bin)
+        current = run([str(swift_probe), viewer, store], bin)
         for key in ADDED:
             current, count = re.subn(r'\n\t<key>%s</key>\n\t%s(?=\n)' % (re.escape(key), SCALAR), '', current)
             if count != 1 and label.startswith('application'):

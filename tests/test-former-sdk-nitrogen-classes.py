@@ -255,6 +255,47 @@ static void otherAreas(NSMutableDictionary *results)
         NOTE(([NSString stringWithFormat:@"waveform.8 bits as %s", laws[i]]), waveformNumbers(values, count));
     }
 
+    // A plugin can pass the OB value as stored or omit its final padding byte.
+    uint8_t group[] = {4, 10, 35, 1, 20, 32, 3, 15, 38, 0, 0};
+    for (size_t length = 9; length <= 10; length++) {
+        DCMWaveformSequence *odd = [waveform newSequence];
+        [odd setNumberOfWaveformChannels:3]; [odd setNumberOfWaveformSamples:3]; [odd setWaveformBitsAllocated:8];
+        [odd setWaveformSampleInterpretationCS:"UB"]; [odd setWaveformData:group length:length];
+        DCMWaveformChannelDefinition *a = [odd newChannelDefinition], *b = [odd newChannelDefinition], *c = [odd newChannelDefinition];
+        count = 0;
+        values = [odd getValues:&count];
+        NOTE(([NSString stringWithFormat:@"waveform.odd group %zu bytes", length]),
+             ([NSString stringWithFormat:@"%@ count %lu, %@, %@, %@", waveformNumbers(values, count), (unsigned long)count,
+               waveformRange(a), waveformRange(b), waveformRange(c)]));
+    }
+
+    DCMWaveformSequence *audio = [waveform newSequence];
+    [audio setNumberOfWaveformChannels:1]; [audio setNumberOfWaveformSamples:3]; [audio setWaveformBitsAllocated:8];
+    [audio setWaveformSampleInterpretationCS:"MB"];
+    uint8_t sound[] = {0x00, 0x80, 0xFF, 0x00};
+    [audio setWaveformData:sound length:sizeof(sound)];
+    count = 0;
+    values = [audio getValues:&count];
+    NOTE(@"waveform.padded mu-law", waveformNumbers(values, count));
+
+    // A failed conversion must leave the count untouched and allow another read.
+    DCMWaveformSequence *invalid = [waveform newSequence];
+    [invalid setNumberOfWaveformChannels:1]; [invalid setNumberOfWaveformSamples:9]; [invalid setWaveformBitsAllocated:8];
+    [invalid setWaveformSampleInterpretationCS:"UB"];
+    count = 99;
+    [invalid setWaveformData:group length:8];
+    NOTE(@"waveform.truncated", yes([invalid getValues:&count] == NULL && count == 99));
+    [invalid setWaveformData:group length:11];
+    NOTE(@"waveform.extra bytes", yes([invalid getValues:&count] == NULL && count == 99));
+    group[9] = 1;
+    [invalid setWaveformData:group length:10];
+    NOTE(@"waveform.nonzero pad", yes([invalid getValues:&count] == NULL && count == 99));
+    [invalid setNumberOfWaveformSamples:2];
+    [invalid setWaveformData:sound + 1 length:3];
+    NOTE(@"waveform.padded even length", yes([invalid getValues:&count] == NULL && count == 99));
+    [invalid setNumberOfWaveformSamples:1]; [invalid setWaveformBitsAllocated:16]; [invalid setWaveformSampleInterpretationCS:"SS"];
+    NOTE(@"waveform.padded 16 bits", yes([invalid getValues:&count] == NULL && count == 99));
+
     [first setWaveformChannelNumber:-3]; [first setChannelLabel:@"I"]; [first setChannelStatusCS:"TEST DATA"]; [first setChannelSensitivity:0.5];
     [first setChannelDerivationDescription:@"derived"]; [first setWaveformBitsStored:12]; [first setNotchFilterBandwidth:3];
     [first setChannelSensitivityCorrectionFactor:1.25]; [first setChannelBaseline:2]; [first setChannelTimeSkew:3]; [first setChannelSampleSkew:4];
@@ -311,6 +352,14 @@ EXPECTED_OTHER_AREAS = {
     'waveform.8 bits as AB': '-5504 848 5504 -848',
     # A 16 bit interpretation of samples of 8 bits would read past the data.
     'waveform.8 bits as US': 'NULL',
+    'waveform.odd group 9 bytes': '4 10 35 1 20 32 3 15 38 count 9, 1 to 4, 10 to 20, 32 to 38',
+    'waveform.odd group 10 bytes': '4 10 35 1 20 32 3 15 38 count 9, 1 to 4, 10 to 20, 32 to 38',
+    'waveform.padded mu-law': '-32124 32124 0',
+    'waveform.truncated': 'YES',
+    'waveform.extra bytes': 'YES',
+    'waveform.nonzero pad': 'YES',
+    'waveform.padded even length': 'YES',
+    'waveform.padded 16 bits': 'YES',
     'waveform.definition values': '-3 I 1 0.5 derived 12 3 1.25 2 3 4 5 6 7 8 -1 to 1',
     'waveform.code sequence values': '5.6.3-9-1 SCPECG 1.3 Lead I 3001 1.2.3 1 86400 1 172800 1.2.3.4',
     'waveform.code sequence unset': '(null) 0 0',

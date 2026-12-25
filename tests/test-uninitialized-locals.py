@@ -30,11 +30,11 @@ def source(name):
 pix = source('Horos/Sources/DCMPix.m') if (root / 'Horos/Sources/DCMPix.m').is_file() else class_text('DCMPix')
 orientation = re.search(r'int\s+icod\s*(=[^;]*)?,\s*jcod\s*(=[^;]*)?,\s*kcod\s*(=[^;]*)?;', pix)
 if not orientation and 'loadNonDICOMImage' in pix:
-    # DCMPix reads NIfTI in Swift, where a local cannot be read unset; the codes
-    # still start at 0, outside the 1..6 the library returns.
+    # The affine reader must not use either matrix when the two codes are zero.
     swift = source('Horos/Sources/DCMPix+NonDICOM.swift')
-    if 'var i: Int32 = 0, j: Int32 = 0, k: Int32 = 0\n        HorosNIfTIOrientation(' not in swift:
-        failures.append('the NIfTI orientation codes do not start outside the 1..6 the library returns')
+    for form in ('qform', 'sform'):
+        if not re.search(rf'{form}: (?:header\.)?{form}Code > 0 \? .* : nil', swift):
+            failures.append(f'the NIfTI reader uses an undeclared {form}')
 elif not orientation:
     failures.append('the NIfTI orientation codes are gone from DCMPix.m')
 elif not all(orientation.group(i) for i in (1, 2, 3)):

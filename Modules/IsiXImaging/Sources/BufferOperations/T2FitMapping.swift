@@ -83,10 +83,20 @@ public enum T2FitMapping {
         }
     }
 
+    /// A movie index identifies an echo only when every frame covers the
+    /// same slice positions in the same order.
+    public static func groups(movieOrigins: [[SIMD3<Double>]]) -> [[Coordinate]] {
+        guard let first = movieOrigins.first else { return [] }
+        for frame in movieOrigins.dropFirst() {
+            guard frame.count == first.count,
+                  zip(first, frame).allSatisfy({ sameOrigin($0, $1) }) else { return [] }
+        }
+        return groups(movieCount: movieOrigins.count, sliceCount: first.count)
+    }
+
     /// The echoes of a single stack, by the images' origins (equal within
-    /// 1e-4 mm on each axis), in the order each position first appears. When
-    /// any position has a single image, the stack is not a set of echoes per
-    /// slice, and the whole stack is one slice's echoes.
+    /// 1e-4 mm on each axis), in the order each position first appears.
+    /// Keep incomplete positions separate so the fit can refuse the series.
     public static func groups(origins: [SIMD3<Double>]) -> [[Coordinate]] {
         var groups: [[Coordinate]] = []
         for (index, origin) in origins.enumerated() {
@@ -96,9 +106,6 @@ public enum T2FitMapping {
             } else {
                 groups.append([coordinate])
             }
-        }
-        if groups.contains(where: { $0.count < 2 }) {
-            return [origins.indices.map { Coordinate(movie: 0, slice: $0) }]
         }
         return groups
     }
@@ -117,6 +124,9 @@ public enum T2FitMapping {
         let (width, height) = size
         guard width > 0, height > 0 else {
             return .refused(code: 3, reason: emptySeriesReason)
+        }
+        guard groups.allSatisfy({ $0.count >= 2 }) else {
+            return .refused(code: 1, reason: "T2 Fit Map needs at least two echoes.")
         }
         let pixels = width * height
 

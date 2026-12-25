@@ -65,9 +65,10 @@ public extension ViewerController {
         sessionGraph.colourTables.applyColourTable(str, in: self)
     }
 
-    /// The CLUT editor changed its table: shown at once.
+    /// The CLUT editor of this window changed its table: shown at once.
     @objc(CLUTChanged:)
     func clutChanged(_ note: Notification!) {
+        guard TransferEditorSheet.shows(note?.object, in: window) else { return }
         sessionGraph.colourTables.colourTableEdited(note?.object as? ColorTransferView, in: self)
     }
 
@@ -99,10 +100,11 @@ public extension ViewerController {
 
     // MARK: - Opacity tables of the thick slab
 
-    /// The opacity editor changed its table: applied to the thick slab and to
-    /// every slice.
+    /// The opacity editor of this window changed its table: applied to the
+    /// thick slab and to every slice.
     @objc(OpacityChanged:)
     func opacityChanged(_ note: Notification!) {
+        guard TransferEditorSheet.shows(note?.object, in: window) else { return }
         sessionGraph.colourTables.opacityTableEdited(note?.object as? OpacityTransferView, in: self)
     }
 

@@ -500,38 +500,25 @@ extension DCMView {
     /// times larger. The brush and text have no outline to follow.
     @objc(horosROISegmentsForMagnifierSide:cursor:magnification:)
     public dynamic func horosROISegments(forMagnifierSide side: Int, cursor: NSPoint, magnification: Float) -> [Any]! {
-        let sf = Float(self.window?.backingScaleFactor ?? 0)
-        var segments: [Any] = []
-        for case let r as ROI in self.horos_curRoiList ?? [] {
-            if r.type == .tPlain || r.type == .tText || r.type == .tLayerROI || r.hidden {
-                continue
-            }
-            let points = (r.splinePoints(self.horos_scaleValue) as NSArray?) ?? []
-            if points.count < 2 {
-                continue
-            }
-            let closed = r.roImode != Int(ROI_drawing) && (r.type == .tROI || r.type == .tOval || r.type == .tCPolygon || r.type == .tPencil)
-            let color = r.rgbcolor
-            let red = NSNumber(value: Int32(color.red >> 8)), green = NSNumber(value: Int32(color.green >> 8)), blue = NSNumber(value: Int32(color.blue >> 8))
-            let thickness = r.thickness
-            let width = NSNumber(value: (1.0 < thickness ? thickness : 1.0) * sf)
+        ViewROIOverlay(view: self).magnifierSegments(side: side, cursor: cursor, magnification: magnification)
+    }
 
-            var vertices: [NSPoint] = []
-            vertices.reserveCapacity(points.count + 1)
-            for case let p as MyPoint in points {
-                let v = self.convert(fromGL2NSView: p.point)
-                vertices.append(DrawingGeometry.magnifierPoint(v, cursor: cursor, side: side, magnification: magnification, scale: sf))
-            }
-            if closed, let first = vertices.first {
-                vertices.append(first)
-            }
-            for i in stride(from: 1, to: vertices.count, by: 1) {
-                let a = vertices[i - 1], b = vertices[i]
-                segments.append([NSNumber(value: Double(a.x)), NSNumber(value: Double(a.y)), NSNumber(value: Double(b.x)), NSNumber(value: Double(b.y)),
-                                 red, green, blue, width])
+    private func drawMammographyCAD(_ viewer: ViewerController) {
+        guard let pix = curDCM else { return }
+        let lines = viewer.imageViewsState.mammographyCAD.segments(in: self)
+        guard !lines.isEmpty else { return }
+        ROICanvas.current?.pushAttributes()
+        roiColor3f(1, 0.75, 0)
+        roiLineWidth(Float(2 * (window?.backingScaleFactor ?? 1)))
+        roiBegin(GL_LINES)
+        for (a, b) in lines {
+            for p in [a, b] {
+                roiVertex2f((Float(p.x) - Float(pix.pwidth) / 2) * horos_scaleValue,
+                            (Float(p.y) - Float(pix.pheight) / 2) * horos_scaleValue)
             }
         }
-        return segments
+        roiEnd()
+        ROICanvas.current?.popAttributes()
     }
 
     @objc(horosHideCursorForMagnifier:)
@@ -607,45 +594,21 @@ extension DCMView {
         let shown = settings.whileMeasuring && self.horosPlacingROIPoint()
             && !self.horosShiftHidesMeasurementMagnifier(with: NSEvent.modifierFlags)
             && self.horosDrawSquareMagnifier(inCorner: corner)
+        if !shown { self.planarHostState.lensRenderer = nil }
         self.horosHideCursor(forMagnifier: shown && !corner)
     }
 
     /// The lens of the Shift key: the same square magnifier, where the preference puts it.
     @objc(drawMagnifyingLens)
     public dynamic func drawMagnifyingLens() {
-        self.horosDrawSquareMagnifier(inCorner: PreferencesSource.process.preferences[ViewerPreferences.magnifyingLensInCorner])
+        let corner = PreferencesSource.process.preferences[ViewerPreferences.magnifyingLensInCorner]
+        if !self.horosDrawSquareMagnifier(inCorner: corner) { self.planarHostState.lensRenderer = nil }
     }
 
     // MARK: - Pending length
 
     public func drawPendingLength() {
-        guard let first = self.horos_lengthFirstEndpoint as NSDictionary? else { return }
-        let pix = self.curDCM
-        let point: NSPoint
-        if let patientPoint = first.object(forKey: "point") {
-            if !HorosVolumeLengthROI.validGeometry(pix) { return }
-            point = HorosVolumeLengthROI.projectPoint(patientPoint as? [Any], pix: pix, depth: nil)
-        } else {
-            // Without patient geometry the point exists on its own image only.
-            let sameImage = (first.object(forKey: "imageIndex") as? NSObject)?.isEqual(NSNumber(value: self.curImage)) ?? false
-            let sameReference = (first.object(forKey: "reference") as? NSObject)?.isEqual(HorosVolumeLengthROI.reference(for: pix)) ?? false
-            if !sameImage || !sameReference { return }
-            point = (first.object(forKey: "imagePoint") as? NSValue)?.pointValue ?? .zero
-        }
-        guard let marker = self.horos_lengthPendingMarker else { return }
-        marker.curView = self
-        marker.pix = pix
-        marker.rect = NSMakeRect(point.x, point.y, 0, 0)
-        marker.name = ViewROIEditing.lengthWaitsForThinSlices(firstImage: first.object(forKey: "imageIndex"), firstReference: first.object(forKey: "reference"), image: self.curImage, pix: pix) ?
-            NSLocalizedString("Length: return to thin slices to place the second point", comment: "") :
-            NSLocalizedString("Length: select the second point (Esc to cancel)", comment: "")
-        marker.draw(self.horos_scaleValue, Float(Double(pix?.pwidth ?? 0) / 2.0), Float(Double(pix?.pheight ?? 0) / 2.0),
-                       Float(pix?.pixelSpacingX ?? 0), Float(pix?.pixelSpacingY ?? 0))
-        marker.textualBoxLine6 = nil
-        marker.textualBoxLine5 = nil
-        marker.textualBoxLine4 = nil
-        marker.textualBoxLine3 = nil
-        marker.textualBoxLine2 = nil
+        ViewROIOverlay(view: self).drawPendingLength()
     }
 
     @objc(showCompleteROILabels:)
@@ -672,15 +635,7 @@ extension DCMView {
         let factor = Double(self.window?.backingScaleFactor ?? 0)
 
         if Double(self.horos_previousScalingFactor) != factor && factor != 0 {
-            let previous = Double(self.horos_previousScalingFactor)
-            if previous != 0 {
-                self.viewport.scale = Float(Double(self.horos_scaleValue) * (factor / previous))
-                var origin = self.horos_origin
-                origin.x *= CGFloat(factor / previous)
-                origin.y *= CGFloat(factor / previous)
-                self.viewport.origin = origin
-            }
-            self.horos_previousScalingFactor = Float(factor)
+            self.followBackingScale(factor)
 
             DCMView.purgeStringTextureCache()
 
@@ -941,7 +896,7 @@ extension DCMView {
             var bred: UnsafeMutablePointer<UInt8>? = nil, bgreen: UnsafeMutablePointer<UInt8>? = nil, bblue: UnsafeMutablePointer<UInt8>? = nil
             var bwl: Float = 0, bww: Float = 0
 
-            if PETBlendingTables.drawFusedSeries {
+            if PETBlendingTables.drawsSeries(of: blending.curDCM) {
                 if !PETBlendingTables.isComputed {
                     DCMView.computePETBlendingCLUT()
                 }
@@ -956,8 +911,8 @@ extension DCMView {
             blending.getWLWW(&bwl, &bww)
             if blending.curDCM?.displayInverted ?? false { bww = -bww }
 
-            // The labels take the image's window width to choose their decimals.
-            PlanarFrameGraphics.drawCLUTBar(red: bred, green: bgreen, blue: bblue, fused: true, level: bwl, width: bww, precise: curWW < 50,
+            // The decimals of the labels are those of the fused series' own window, whose width is negative when it is drawn inverted.
+            PlanarFrameGraphics.drawCLUTBar(red: bred, green: bgreen, blue: bblue, fused: true, level: bwl, width: bww, precise: abs(bww) < 50,
                                             size: size, scale: CGFloat(sf), in: self)
         }
     }
@@ -1000,6 +955,8 @@ extension DCMView {
 
     @objc(drawFrame:)
     public dynamic func drawFrame(_ aRect: NSRect) {
+        ViewROIEditing.drawingDepth += 1
+        defer { ViewROIEditing.drawingDepth -= 1 }
         let clutBars = Int(CLUTBARS), annotations = Int(self.horos_annotationType)
         var preparedROILabels = false
         var frontMost = false
@@ -1091,7 +1048,7 @@ extension DCMView {
                     if is2DViewer { drawROI = viewer?.roiLock()?.try() ?? false } else { drawROI = true }
 
                     if drawROI && AnnotationLevel.shows(.rois, level: annotations) {
-                        let resetData = self.horos_imageColumns > 1 || self.horos_imageRows > 1 // For alias ROIs
+                        let divided = self.horos_imageColumns > 1 || self.horos_imageRows > 1 // A ROI on several images is measured in each view
 
                         self.horos_rectArray = NSMutableArray(capacity: self.horos_curRoiList?.count ?? 0)
 
@@ -1103,7 +1060,7 @@ extension DCMView {
                         while i >= 0 {
                             // If we are not in the main thread (iChat), we want to be sure to keep our ROIs
                             if let r = list?.object(at: i) as? ROI {
-                                if resetData { r.recompute() }
+                                if divided && (r.isAliased || r.drawnImage != ROIDrawnImage(self.curDCM)) { r.recompute() }
                                 r.draw(self.horos_scaleValue, in: self, viewer: is2DViewer ? viewer : nil)
                             }
                             i -= 1
@@ -1119,6 +1076,10 @@ extension DCMView {
                     }
 
                     if drawROI && is2DViewer { viewer?.roiLock()?.unlock() }
+
+                    if is2DViewer, let viewer, AnnotationLevel.shows(.rois, level: annotations) {
+                        self.drawMammographyCAD(viewer)
+                    }
 
                     // Draw 2D point cross (used when double-click in 3D panel)
                     // BLUE CROSS
@@ -1320,5 +1281,87 @@ extension DCMView {
     // The picture is uploaded when it is drawn: nothing is kept to load.
     @objc(loadTextures)
     public dynamic func loadTextures() {
+    }
+}
+
+/// Projects ROI outlines and the pending length marker into the current view.
+@MainActor private struct ViewROIOverlay {
+    let view: DCMView
+
+    func magnifierSegments(side: Int, cursor: NSPoint, magnification: Float) -> [Any] {
+        let sf = Float(view.window?.backingScaleFactor ?? 0)
+        func mapped(_ point: CGPoint) -> CGPoint {
+            DrawingGeometry.magnifierPoint(view.convert(fromGL2NSView: point), cursor: cursor, side: side,
+                                            magnification: magnification, scale: sf)
+        }
+
+        var segments: [Any] = []
+        for case let r as ROI in view.horos_curRoiList ?? [] {
+            if r.type == .tPlain || r.type == .tText || r.type == .tLayerROI || r.hidden {
+                continue
+            }
+            let points = (r.splinePoints(view.horos_scaleValue) as NSArray?) ?? []
+            if points.count < 2 {
+                continue
+            }
+            let closed = r.roImode != Int(ROI_drawing) && (r.type == .tROI || r.type == .tOval || r.type == .tCPolygon || r.type == .tPencil)
+            let color = r.rgbcolor
+            let red = NSNumber(value: Int32(color.red >> 8)), green = NSNumber(value: Int32(color.green >> 8)), blue = NSNumber(value: Int32(color.blue >> 8))
+            let thickness = r.thickness
+            let width = NSNumber(value: (1.0 < thickness ? thickness : 1.0) * sf)
+
+            var vertices: [NSPoint] = []
+            vertices.reserveCapacity(points.count + 1)
+            for case let p as MyPoint in points {
+                vertices.append(mapped(p.point))
+            }
+            if closed, let first = vertices.first {
+                vertices.append(first)
+            }
+            for i in stride(from: 1, to: vertices.count, by: 1) {
+                let a = vertices[i - 1], b = vertices[i]
+                segments.append([NSNumber(value: Double(a.x)), NSNumber(value: Double(a.y)), NSNumber(value: Double(b.x)), NSNumber(value: Double(b.y)),
+                                 red, green, blue, width])
+            }
+        }
+        if AnnotationLevel.shows(.rois, level: Int(view.horos_annotationType)),
+           let viewer = view.windowController() as? ViewerController {
+            for (start, end) in viewer.imageViewsState.mammographyCAD.segments(in: view) {
+                let a = mapped(start), b = mapped(end)
+                segments.append([a.x, a.y, b.x, b.y, 255, 191, 0, 2 * CGFloat(sf)] as [CGFloat])
+            }
+        }
+        return segments
+    }
+
+    func drawPendingLength() {
+        guard let first = view.horos_lengthFirstEndpoint as NSDictionary? else { return }
+        let pix = view.curDCM
+        let point: NSPoint
+        if let patientPoint = first.object(forKey: "point") {
+            if !HorosVolumeLengthROI.validGeometry(pix) { return }
+            point = HorosVolumeLengthROI.projectPoint(patientPoint as? [Any], pix: pix, depth: nil)
+        } else {
+            // Without patient geometry the point exists on its own image only.
+            let sameImage = (first.object(forKey: "imageIndex") as? NSObject)?.isEqual(NSNumber(value: view.curImage)) ?? false
+            let sameReference = (first.object(forKey: "reference") as? NSObject)?.isEqual(HorosVolumeLengthROI.reference(for: pix)) ?? false
+            if !sameImage || !sameReference { return }
+            point = (first.object(forKey: "imagePoint") as? NSValue)?.pointValue ?? .zero
+        }
+        guard let marker = view.horos_lengthPendingMarker else { return }
+        marker.curView = view
+        marker.pix = pix
+        marker.rect = NSMakeRect(point.x, point.y, 0, 0)
+        marker.name = ViewROIEditing.lengthWaitsForThinSlices(firstImage: first.object(forKey: "imageIndex"),
+                                                             firstReference: first.object(forKey: "reference"), image: view.curImage, pix: pix) ?
+            NSLocalizedString("Length: return to thin slices to place the second point", comment: "") :
+            NSLocalizedString("Length: select the second point (Esc to cancel)", comment: "")
+        marker.draw(view.horos_scaleValue, Float(Double(pix?.pwidth ?? 0) / 2.0), Float(Double(pix?.pheight ?? 0) / 2.0),
+                    Float(pix?.pixelSpacingX ?? 0), Float(pix?.pixelSpacingY ?? 0))
+        marker.textualBoxLine6 = nil
+        marker.textualBoxLine5 = nil
+        marker.textualBoxLine4 = nil
+        marker.textualBoxLine3 = nil
+        marker.textualBoxLine2 = nil
     }
 }

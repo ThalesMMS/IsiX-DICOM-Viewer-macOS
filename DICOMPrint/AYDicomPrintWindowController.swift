@@ -279,18 +279,6 @@ private func aySetObject(_ dictionary: Any?, _ object: Any, _ key: String) {
     _ = dictionary.perform(#selector(NSMutableDictionary.setObject(_:forKey:)), with: object, with: key)
 }
 
-/// C's int division and remainder, without Swift's trap: arm64 gives 0 for a
-/// division by zero, and the dividend for its remainder.
-private func ayDivide(_ a: Int32, _ b: Int32) -> Int32 {
-    if b == 0 { return 0 }
-    if b == -1 { return 0 &- a }
-    return a / b
-}
-
-private func ayRemainder(_ a: Int32, _ b: Int32) -> Int32 {
-    return a &- ayDivide(a, b) &* b
-}
-
 /// Window Controller for DICOM printing.
 ///
 /// Implemented in Swift: the Objective-C name, the selectors and
@@ -330,6 +318,8 @@ public final class AYDicomPrintWindowController: NSWindowController, NSWindowDel
 
     private var windowFrameToRestore = NSRect.zero
     private var scaleFitToRestore = false
+    /// The image the viewer showed when the window opened.
+    private var imageToRestore: Int?
 
     /// `+tagForKey:array:size:` of the former class, which took a C array.
     private static func tag(forKey v: Any?, array: [String]) -> String {
@@ -344,9 +334,14 @@ public final class AYDicomPrintWindowController: NSWindowController, NSWindowDel
         return "0"
     }
 
+    /// The printers of the preferences, which the nib's array controller shows.
+    private class var configuredPrinters: NSArray? {
+        return UserDefaults.standard.array(forKey: "AYDicomPrinter") as NSArray?
+    }
+
     @objc public class func updateAllPreferencesFormat() {
         var updated = false
-        let printers = (UserDefaults.standard.array(forKey: "AYDicomPrinter") as NSArray?)?.mutableCopy() as? NSMutableArray
+        let printers = configuredPrinters?.mutableCopy() as? NSMutableArray
 
         var i = 0
         while i < (printers?.count ?? 0) {
@@ -397,6 +392,13 @@ public final class AYDicomPrintWindowController: NSWindowController, NSWindowDel
     private func setUp() {
         AYDicomPrintWindowController.updateAllPreferencesFormat()
 
+        // Without a printer there is nothing to open: the user is told before
+        // the viewer is resized and the others leave the screen.
+        if (AYDicomPrintWindowController.configuredPrinters?.count ?? 0) == 0 {
+            tellNoPrinters()
+            return
+        }
+
         // fetch current viewer
         m_CurrentViewer = self._currentViewer()
 
@@ -405,6 +407,7 @@ public final class AYDicomPrintWindowController: NSWindowController, NSWindowDel
         m_PrinterOffImage = NSImage(named: "away")
 
         windowFrameToRestore = NSMakeRect(0, 0, 0, 0)
+        imageToRestore = m_CurrentViewer?.imageView()?.curImage
         scaleFitToRestore = m_CurrentViewer?.imageView()?.isScaledFit() ?? false
 
         if UserDefaults.standard.bool(forKey: "SquareWindowForPrinting") {
@@ -432,6 +435,10 @@ public final class AYDicomPrintWindowController: NSWindowController, NSWindowDel
 
         self.window?.center()
     }
+
+    private func tellNoPrinters() {
+        _ = HorosAlertPanel.run(title: NSLocalizedString("DICOM Print", comment: ""), message: NSLocalizedString("No DICOM printers were found, please add a dicom printer in the preferences.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+    }
     //
     //- (void) windowWillClose: (NSNotification*) n
     //{
@@ -456,7 +463,8 @@ public final class AYDicomPrintWindowController: NSWindowController, NSWindowDel
 
             // show dialog if no printers are configured OR open modal print dialog
             if (printers?.count ?? 0) == 0 {
-                _ = HorosAlertPanel.run(title: NSLocalizedString("DICOM Print", comment: ""), message: NSLocalizedString("No DICOM printers were found, please add a dicom printer in the preferences.", comment: ""), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: nil, otherButton: nil)
+                tellNoPrinters()
+                self.restoreViewers()
                 self.close()
                 return
             }
@@ -513,7 +521,15 @@ public final class AYDicomPrintWindowController: NSWindowController, NSWindowDel
     @IBAction public func cancel(_ sender: Any?) {
         NSApp.stopModal()
 
+        self.restoreViewers()
 
+        self.close()
+    }
+
+    /// Takes back what the window did to the viewers: the size of the one that
+    /// prints, the image it shows, which follows the sliders of the first and
+    /// last images, and the others off the screen.
+    private func restoreViewers() {
         if UserDefaults.standard.bool(forKey: "SquareWindowForPrinting") && NSIsEmptyRect(windowFrameToRestore) == false {
             // Off while the window is resized, without writing it to the preferences.
             let alwaysScaleToFit = TemporaryPreference(ViewerPreferences.alwaysScaleToFit)
@@ -526,16 +542,26 @@ public final class AYDicomPrintWindowController: NSWindowController, NSWindowDel
             alwaysScaleToFit.restore()
         }
 
+        if let imageView = m_CurrentViewer?.imageView(), let image = imageToRestore, image != imageView.curImage {
+            imageView.setIndex(image)
+            imageView.sendSyncMessage(0)
+            m_CurrentViewer?.adjustSlider()
+        }
+
         for case let v as ViewerController in ViewerController.get2DViewers() ?? NSMutableArray() {
             v.window?.orderFront(self)
         }
 
         m_CurrentViewer?.window?.makeKeyAndOrderFront(self)
-
-        self.close()
     }
 
     @IBAction public func printImages(_ sender: Any?) {
+        // The value still being typed in a field counts, for the number of pages asked about too.
+        if self.window?.endFieldEditing() == false { return }
+
+        // The orientation, or the printer, may have changed since the format was chosen for the images.
+        self.setPages(self)
+
         if (m_pages?.intValue ?? 0) > 10 && (m_ImageSelection?.selectedCell()?.tag ?? 0) == eAllImages {
             if HorosAlertPanel.runInformational(title: NSLocalizedString("DICOM Print", comment: ""), message: String(format: NSLocalizedString("Are you really sure you want to print %d pages?", comment: ""), m_pages?.intValue ?? 0), defaultButton: NSLocalizedString("OK", comment: ""), alternateButton: NSLocalizedString("Cancel", comment: ""), otherButton: nil) != HorosAlertPanel.defaultResponse { return }
         }
@@ -591,6 +617,23 @@ public final class AYDicomPrintWindowController: NSWindowController, NSWindowDel
         }
     }
 
+    private var seriesRange: DICOMPrintRange {
+        DICOMPrintRange(from: entireSeriesFrom?.intValue ?? 1, to: entireSeriesTo?.intValue ?? 1,
+                        interval: entireSeriesInterval?.intValue ?? 1)
+    }
+
+    func printOptions(columns: Int32, rows: Int32) -> NSDictionary {
+        let selection = seriesRange
+        return [
+            "columns": NSNumber(value: columns),
+            "rows": NSNumber(value: rows),
+            "mode": NSNumber(value: Int32(truncatingIfNeeded: m_ImageSelection?.selectedCell()?.tag ?? 0)),
+            "from": NSNumber(value: selection.indices.lowerBound),
+            "to": NSNumber(value: selection.indices.upperBound),
+            "interval": NSNumber(value: selection.interval),
+        ]
+    }
+
     @IBAction public func setPages(_ sender: Any?) {
         var no_of_images: Int32 = 0
 
@@ -599,8 +642,6 @@ public final class AYDicomPrintWindowController: NSWindowController, NSWindowDel
         if formatPopUp?.menu?.item(withTag: Int(ayIntValue(dict, "imageDisplayFormatTag"))) == nil {
             aySetObject((m_PrinterController?.selectedObjects as NSArray?)?.object(at: 0), "0", "imageDisplayFormat")
         }
-
-        var ipp = ayTag(imageDisplayFormatNumbers, dict, "imageDisplayFormatTag")
 
         let mode = m_ImageSelection?.selectedCell()?.tag ?? 0
         if mode == eAllImages {
@@ -611,21 +652,7 @@ public final class AYDicomPrintWindowController: NSWindowController, NSWindowDel
             if source === entireSeriesToText { entireSeriesTo?.intValue = entireSeriesToText?.intValue ?? 0 }
             if source === entireSeriesFromText { entireSeriesFrom?.intValue = entireSeriesFromText?.intValue ?? 0 }
 
-            var from = (entireSeriesFrom?.intValue ?? 0) &- 1
-            var to = entireSeriesTo?.intValue ?? 0
-
-            if from >= to {
-                to = entireSeriesFrom?.intValue ?? 0
-                from = (entireSeriesTo?.intValue ?? 0) &- 1
-            }
-
-            var i = from
-            while i < to {
-                no_of_images += 1
-                i &+= entireSeriesInterval?.intValue ?? 0
-            }
-
-    //		no_of_images = (to - from) / [entireSeriesInterval intValue];
+            no_of_images = seriesRange.imageCount
         } else if mode == eCurrentImage { no_of_images = 1 }
         else if mode == eKeyImages {
             let fileList = m_CurrentViewer?.fileList() as NSArray?
@@ -641,29 +668,20 @@ public final class AYDicomPrintWindowController: NSWindowController, NSWindowDel
         }
 
         if UserDefaults.standard.bool(forKey: "autoAdjustPrintingFormat") {
-            var index = 0, no: Int32
-            repeat {
-                no = imageDisplayFormatNumbers[formatPopUp?.menu?.item(at: index)?.tag ?? 0]
-                index += 1
-            } while no_of_images > no && index < (formatPopUp?.menu?.numberOfItems ?? 0)
-
-            let currentPrinter = (m_PrinterController?.selectedObjects as NSArray?)?.object(at: 0)
-
-            if no == 2 {
-                if ayTag(filmOrientationTag, dict, "filmOrientationTag").uppercased() == "PORTRAIT" {
-                    aySetObject(currentPrinter, "1", "imageDisplayFormatTag")
-                } else {
-                    aySetObject(currentPrinter, "2", "imageDisplayFormatTag")
-                }
-            } else {
-                aySetObject(currentPrinter, String(format: "%d", Int32(truncatingIfNeeded: index) &- 1), "imageDisplayFormatTag")
-                ipp = ayTag(imageDisplayFormatNumbers, dict, "imageDisplayFormatTag")
+            // The items' tags are the indexes of the tables.
+            let offered = (formatPopUp?.menu?.items ?? []).map {
+                DICOMPrintFormat(tag: $0.tag, rows: imageDisplayFormatRows[$0.tag], columns: imageDisplayFormatColumns[$0.tag])
+            }
+            let landscape = ayIntValue(dict, "filmOrientationTag") != 0
+            if let format = DICOMPrintFormat.automatic(for: no_of_images, among: offered, landscape: landscape) {
+                aySetObject((m_PrinterController?.selectedObjects as NSArray?)?.object(at: 0), String(format.tag), "imageDisplayFormatTag")
             }
         }
 
-        if no_of_images == 0 { m_pages?.intValue = 1 }
-        else if ayRemainder(no_of_images, ipp) == 0 { m_pages?.intValue = ayDivide(no_of_images, ipp) }
-        else { m_pages?.intValue = 1 &+ ayDivide(no_of_images, ipp) }
+        // Counted with the format in force now, which may just have changed.
+        let format = DICOMPrintFormat(tag: Int(ayIntValue(dict, "imageDisplayFormatTag")), rows: ayTag(imageDisplayFormatRows, dict, "imageDisplayFormatTag"),
+                                      columns: ayTag(imageDisplayFormatColumns, dict, "imageDisplayFormatTag"))
+        m_pages?.intValue = format.filmCount(for: no_of_images)
     }
 
     @IBAction public func setExportMode(_ sender: Any?) {
@@ -803,60 +821,42 @@ public final class AYDicomPrintWindowController: NSWindowController, NSWindowDel
 
                 let ipp = ayTag(imageDisplayFormatNumbers, dict, "imageDisplayFormatTag")
 
-                var from = (entireSeriesFrom?.intValue ?? 0) &- 1
-                var to = entireSeriesTo?.intValue ?? 0
+                let options = printOptions(columns: columns, rows: rows)
 
-                if to < from {
-                    to = entireSeriesFrom?.intValue ?? 0
-                    from = (entireSeriesTo?.intValue ?? 0) &- 1
-                }
-
-                if from < 0 { from = 0 }
-                if to == from { to = from &+ 1 }
-
-                let options: NSDictionary = [
-                    "columns": NSNumber(value: columns),
-                    "rows": NSNumber(value: rows),
-                    "mode": NSNumber(value: Int32(truncatingIfNeeded: m_ImageSelection?.selectedCell()?.tag ?? 0)),
-                    "from": NSNumber(value: from),
-                    "to": NSNumber(value: to),
-                    "interval": NSNumber(value: entireSeriesInterval?.intValue ?? 0),
-                ]
-
-                // DCMTK command-line apps only support grayscale. +TODO+ add support for color, requires extending DCMTK commands.
+                // Collect images for printing, in grayscale: the DCMTK tools that
+                // print send no color. A printer saved with the color option of
+                // former versions keeps the value, which nothing reads.
                 //
-                var colorPrint = ayIntValue(dict, "colorPrint") != 0
-                if colorPrint {
-                    colorPrint = false
-                }
-
-                // Collect images for printing
-                //
+                // The film has the annotations the viewer shows, unless the user
+                // takes them off in the preview.
+                let annotated = Int(m_CurrentViewer?.imageView()?.annotationType ?? 0) != annotNone
                 let dicomConverter = AYNSImageToDicom()
                 dicomConverter.prepareForDCMTK = true
-                var images = dicomConverter.dicomFileList(forViewer: m_CurrentViewer, destinationPath: printJobDir, options: options, asColorPrint: colorPrint, withAnnotations: false)
+                // The pictures of the preview stay in the job's folder: in memory
+                // those of a long series would be gigabytes.
+                dicomConverter.captures = try? DICOMPrintCaptures(directory: URL(fileURLWithPath: printJobDir).appendingPathComponent("preview"))
+                var images: NSArray? = dicomConverter.captures == nil ? nil : dicomConverter.dicomFileList(forViewer: m_CurrentViewer, destinationPath: printJobDir, options: options, asColorPrint: false, withAnnotations: annotated)
 
-                if (images?.count ?? 0) > 0 {
+                if let captures = dicomConverter.captures, let files = images as? [String], !files.isEmpty {
                     self.closeSheet(self)
-                    let preview = DICOMPrintPreview(images: (dicomConverter.previewImages as? [NSImage]) ?? [], annotatedImages: (dicomConverter.annotatedPreviewImages as? [NSImage]) ?? [], columns: Int(columns), rows: Int(rows), filmSize: filmSize as String, landscape: ayIntValue(dict, "filmOrientationTag") != 0)
-                    let edited = preview.runModal()
-                    if edited == nil {
+                    let preview = DICOMPrintPreview(captures: captures, annotated: annotated, columns: Int(columns), rows: Int(rows), filmSize: filmSize as String, landscape: ayIntValue(dict, "filmOrientationTag") != 0)
+                    guard let edits = preview.run() else {
                         try? fileManager.removeItem(atPath: printJobDir)
                         return
                     }
                     if let sheet = m_ProgressSheet, let window = self.window {
                         window.beginSheet(sheet) { [self] _ in withExtendedLifetime(self) {} }
                     }
-                    let sourceFiles = images
-                    var written: NSArray? = nil
+                    var written: [String]? = nil
                     do {
                         try HorosObjCException.perform {
-                            written = dicomConverter.writePreviewImages(edited as NSArray?, sourceFiles: sourceFiles, destinationPath: printJobDir)
+                            written = dicomConverter.writeCaptures(edits, sourceFiles: files, destinationPath: printJobDir)
                         }
                     } catch {
                         written = nil
                     }
-                    images = written
+                    images = written as NSArray?
+                    captures.removeFiles()
                 }
 
                 // check, if images were collected

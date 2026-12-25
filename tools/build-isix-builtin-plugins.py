@@ -28,12 +28,14 @@ was built from, and link the framework's own binary, so that a symbol the
 binary lacks fails the build. --arch defaults to the architectures of the kit's
 binary: universal when it has both.
 
-A plugin whose build is more than its Swift (an engine of its own, Metal, a
-Swift package) is not copied: its line names its repository, the revision the
-package carries and the script of that repository that builds it, and its
-folder holds ORIGIN.md alone. The tool checks the repository out at that
-revision, with the submodules it pins, under build/builtin-plugins/<folder>,
-and runs the script there:
+A plugin whose build needs a separate engine, Metal or a Swift package
+names its repository, the revision the package carries and the script that
+builds it. The tool checks out that revision, including pinned submodules,
+under build/builtin-plugins/<folder>. For TotalSegmentator it verifies the
+local adapters against ORIGIN.md and applies them to a disposable copy.
+For AnySeg it stages the package and build script with private MLX class
+names so both plugins can be active in one application.
+It then runs the repository's script in the resulting source tree:
 
     <script> --sdk <SDK folder> --arch arm64|x86_64|universal --output <folder>
              --build-dir <folder> --sign IDENTITY [--dsyms FOLDER]
@@ -157,11 +159,61 @@ def fetch(entry, work):
     return checkout
 
 
+def isolate_anyseg(checkout, scratch):
+    """Give the statically linked engine its own Swift and Objective-C class names."""
+    staged = Path(scratch) / 'sources'
+    shutil.copytree(checkout, staged, ignore=shutil.ignore_patterns('.git', '.build', 'build', '.swiftpm'))
+    manifest = staged / 'Package.swift'
+    script = staged / 'script/build.py'
+    # SwiftPM rewrites module references in the engine. The C target has two
+    # Objective-C classes of its own, including the generated resource finder.
+    for path, original, replacement in [
+        (manifest, '.product(name: "MLX", package: "mlx-swift")',
+         '.product(name: "MLX", package: "mlx-swift", moduleAliases: ["MLX": "IsiXAnySegMLX"])'),
+        (script, "'AnySegEngine', 'MLX', 'Cmlx'", "'AnySegEngine', 'IsiXAnySegMLX', 'Cmlx'"),
+        (script, "'EXCLUDED_SOURCE_FILE_NAMES=*_nax.cpp',",
+         "'EXCLUDED_SOURCE_FILE_NAMES=*_nax.cpp',\n"
+         "                 'OTHER_CFLAGS=$(inherited) -DCmlx=IsiXAnySegCmlx "
+         "-Dmlx_swift_Cmlx_SWIFTPM_MODULE_BUNDLER_FINDER=IsiXAnySegBundleFinder',"),
+    ]:
+        text = path.read_text(encoding='utf-8')
+        if text.count(original) != 1:
+            raise SystemExit(f'{path}: review MLX class isolation for the new build configuration')
+        path.write_text(text.replace(original, replacement), encoding='utf-8')
+    return staged
+
+
+def build_sources(entry, checkout, scratch):
+    """Adapt the local mask workflow in a disposable tree, leaving the pinned engine intact."""
+    if entry['folder'] == 'AnySeg':
+        return isolate_anyseg(checkout, scratch)
+    if entry['folder'] != 'TotalSegmentator':
+        return checkout
+    folder = BUILT_IN / entry['folder']
+    origin = (folder / 'ORIGIN.md').read_text(encoding='utf-8')
+    listed = {path: digest for digest, path in re.findall(r'^([0-9a-f]{64})  (Plugin/\S+)$', origin, re.M)}
+    adapters = folder / 'Plugin'
+    present = {}
+    for path in adapters.rglob('*'):
+        if path.is_symlink():
+            raise SystemExit(f'{path}: local plugin sources must not contain symbolic links')
+        if path.is_file():
+            name = path.relative_to(folder).as_posix()
+            present[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if not listed or present != listed or f'| Revision | `{entry["revision"]}` ' not in origin:
+        raise SystemExit(f'{folder}: local plugin sources or revision do not match ORIGIN.md')
+    staged = Path(scratch) / 'sources'
+    shutil.copytree(checkout, staged, ignore=shutil.ignore_patterns('.git', '.build', 'build'))
+    shutil.copytree(adapters, staged / 'Plugin', dirs_exist_ok=True)
+    return staged
+
+
 def build_fetched(entry, sdk, output, arch, identity, dsyms, platform):
     """Checks out a fetched plugin and builds it with its own script into `output`; returns the bundle."""
     work = WORK / entry['folder']
     checkout = fetch(entry, work)
     with tempfile.TemporaryDirectory(prefix='isix-builtin-fetched-') as scratch:
+        checkout = build_sources(entry, checkout, scratch)
         made = Path(scratch) / 'products'
         command = [sys.executable, str(checkout / entry['script']), '--sdk', str(Path(sdk).resolve()), '--arch', arch,
                    '--output', str(made), '--build-dir', str(work / 'build'), '--sign', identity,

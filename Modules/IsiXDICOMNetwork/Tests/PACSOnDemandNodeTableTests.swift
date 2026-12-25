@@ -9,6 +9,7 @@
 //  A PARTICULAR PURPOSE. See the GNU Lesser General Public License for details.
 
 import Foundation
+import IsiXPreferences
 import Testing
 @testable import IsiXDICOMNetwork
 
@@ -46,6 +47,22 @@ struct PACSOnDemandNodeTableTests {
                 == [.listed(saved: 0, server: 1), .listed(saved: 1, server: 0), .offered(server: 2)])
         #expect(rows([], [main, archive]) == [.offered(server: 0), .offered(server: 1)])
         #expect(rows([], []).isEmpty)
+    }
+
+    /// The row says that the node is missing, and is saved as it was chosen.
+    @Test func anUnlistedNodeIsNamedAsMissingAndSavedAsItWas() {
+        let saved = entry(for: server("Main PACS", "MAIN", "10.0.0.5"))
+        var row = PACSOnDemandNodeTable.unlistedRow(saved) { "Missing: " + $0 }
+        #expect(row["name"] as? String == "Missing: Main PACS")
+        #expect(row["AETitle"] as? String == "MAIN" && row["AddressAndPort"] as? String == "10.0.0.5:104" && row["activated"] as? Bool == true)
+        #expect(PropertyListValue(PACSOnDemandNodeTable.saving(row)) == PropertyListValue(saved))
+        // Unticked and ticked again in the table.
+        row["activated"] = NSNumber(value: true)
+        #expect(PropertyListValue(PACSOnDemandNodeTable.saving(row)) == PropertyListValue(saved))
+        // The row of a listed node is what is saved; an entry of its node alone has a name too.
+        #expect(PropertyListValue(PACSOnDemandNodeTable.saving(saved)) == PropertyListValue(saved))
+        let bare = PACSOnDemandNodeTable.unlistedRow(["activated": true, "server": ["Description": "Cloud"]]) { "Missing: " + $0 }
+        #expect(bare["name"] as? String == "Missing: Cloud")
     }
 
     /// A node turned off in Locations, renamed there, or found on the network

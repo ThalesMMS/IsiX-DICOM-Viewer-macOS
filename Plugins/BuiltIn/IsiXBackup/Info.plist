@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.0.0</string>
+	<string>2.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>NSPrincipalClass</key>
@@ -31,7 +31,10 @@
 	<key>IsiXPluginCapabilities</key>
 	<array>
 		<string>database.read</string>
+		<string>database.identity</string>
+		<string>database.record</string>
 		<string>network.send</string>
+		<string>network.disabled</string>
 		<string>network.query</string>
 	</array>
 </dict>

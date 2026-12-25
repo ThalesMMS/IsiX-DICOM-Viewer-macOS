@@ -1,18 +1,66 @@
 #!/usr/bin/env python3
-"""Exercise the Swift export layout with real AppKit constraints and controlled scales."""
+"""Exercise the Swift export layout with real AppKit constraints and controlled scales.
+
+The surface rendering's view, which its nib pins to the four edges of the window,
+goes through the two methods of SRView+Camera.swift that begin and end an export."""
 from pathlib import Path
 import re, subprocess, tempfile, sys
 root=Path(__file__).resolve().parents[1]
 code=r'''
 import AppKit
-final class ScaledView: NSView {
+class ScaledView: NSView {
     var scale: CGFloat = 1
     override func convertFromBacking(_ size: NSSize) -> NSSize {
         NSSize(width: size.width / scale, height: size.height / scale)
     }
 }
+enum ReconstructionPreferences { static let exportMatrixFor3D = 0 }
+struct ProcessGraph { struct Preferences { var option = 0; subscript(_ key: Int) -> Int { option } }; var preferences = Preferences() }
+/// SRView as far as the size of an export goes: each frame is drawn after the layout.
+final class SurfaceView: ScaledView {
+    var processGraph = ProcessGraph()
+    var savedViewSizeFrame = NSRect.zero
+    var matrixExportLayout: VRExportLayout?
+    var drawn: [NSSize] = []
+    override func display() {
+        superview?.needsLayout = true
+        superview?.layoutSubtreeIfNeeded()
+        drawn.append(NSSize(width: frame.width * scale, height: frame.height * scale))
+    }
+}
+extension SurfaceView {
+SURFACE_METHODS}
+@MainActor func checkSurfaceView() {
+    for scale: CGFloat in [1, 2] {
+        for (option, pixels) in [(0, nil), (1, 512), (2, 768)] as [(Int, CGFloat?)] {
+            let root = NSView(frame: NSRect(x: 0, y: 0, width: 1000, height: 800))
+            let view = SurfaceView(frame: root.bounds)
+            view.scale = scale
+            view.processGraph.preferences.option = option
+            view.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(view)
+            let edges = [view.topAnchor.constraint(equalTo: root.topAnchor), view.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+                         view.leadingAnchor.constraint(equalTo: root.leadingAnchor), view.trailingAnchor.constraint(equalTo: root.trailingAnchor)]
+            NSLayoutConstraint.activate(edges)
+            root.layoutSubtreeIfNeeded()
+            // Twice, the second begun without the end of the first.
+            view.setViewSizeToMatrix3DExport()
+            view.setViewSizeToMatrix3DExport()
+            for _ in 0..<3 { view.display() }
+            let wanted = pixels.map { NSSize(width: $0, height: $0) } ?? NSSize(width: 1000 * scale, height: 800 * scale)
+            precondition(view.drawn == Array(repeating: wanted, count: 5), "a surface export of \(wanted) at \(scale)x draws \(view.drawn)")
+            view.restoreViewSizeAfterMatrix3DExport()
+            precondition(view.frame == root.bounds && edges.allSatisfy { $0.isActive } && !view.translatesAutoresizingMaskIntoConstraints,
+                         "the surface view does not get its place back")
+            root.setFrameSize(NSSize(width: 700, height: 500))
+            root.layoutSubtreeIfNeeded()
+            precondition(view.frame == root.bounds, "the surface view no longer follows its window")
+        }
+    }
+}
 @main struct Test {
     static func main() {
+        checkSurfaceView()
         _ = NSApplication.shared
         precondition(HorosCheckVRImageDrawing(), "Production VR image drawing must be opaque and fill the nil-image background")
         for scale: CGFloat in [1, 2] {
@@ -55,10 +103,15 @@ final class ScaledView: NSView {
                 precondition(view.frame == before)
             }
         }
-        print("PASS: production VR drawing is opaque with nil-image black background; Current and 512/768 pixel targets at controlled 1x/2x scales survive AppKit layout and restore frame, constraints and autoresizing")
+        print("PASS: production VR drawing is opaque with nil-image black background; Current and 512/768 pixel targets at controlled 1x/2x scales survive AppKit layout, in the surface view too, and restore frame, constraints and autoresizing")
     }
 }
 '''
+camera=(root/'Horos/Sources/SRView+Camera.swift').read_text(encoding='utf-8')
+def surface_method(name):
+ start=camera.index('    @objc func '+name)
+ return camera[start:camera.index('\n    }\n',start)+7]
+code=code.replace('SURFACE_METHODS',surface_method('setViewSizeToMatrix3DExport()')+surface_method('restoreViewSizeAfterMatrix3DExport()'))
 def objc_method(source, signature):
  start=source.index(signature)
  masked=re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', lambda match: ' ' * len(match.group()), source, flags=re.S)

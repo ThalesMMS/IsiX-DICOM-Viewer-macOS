@@ -162,7 +162,7 @@ if bridge is None:
                                ('? Double(Float(sampling.sampleDistance) / factor())', fused, 'the fused mapper\'s step'),
                                ('"scalarBackground": horosIsBlendingRGB ? NSNumber(value: Int32(-1)) : fused["background"]', fused,
                                 'the value a missed ray reads back'),
-                               ('"mode": NSNumber(value: renderingMode)', fused, 'the view\'s mode')]:
+                               ('"mode": NSNumber(value: rayCastMode(renderingMode, of: horos_blendingFirstObject))', fused, 'the view\'s mode')]:
         if needle not in where:
             failures.append('the fused snapshot does not carry ' + why)
     for needle, why in [('let rendererSlot = fused ? VolumeMetalSlots.key(&VolumeMetalSlots.fusedRenderer) : VolumeMetalSlots.key(&VolumeMetalSlots.renderer)',

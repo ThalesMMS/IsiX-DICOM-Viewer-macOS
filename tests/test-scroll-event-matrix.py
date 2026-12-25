@@ -46,7 +46,7 @@ adjust = thick[a:thick.index('    /// The thick slab\'s on/off button', a)]
 # made over the preferences of the viewer's graph: the standard ones here.
 if 'ViewerThickSlab(' in adjust:
     a = thick.index('    func adjust(bySteps steps: Int) {')
-    # The double of the viewer is not main-actor isolated: neither are these.
+    # Keep the scale calculation and view access on the UI actor, as in the app.
     # The scale of the slab at the image a view shows, which the steps and the
     # thickness ask, with the positions it keeps: over the doubles' images,
     # which hold their origin, orientation, location, thickness and interval
@@ -55,7 +55,7 @@ if 'ViewerThickSlab(' in adjust:
     scale = thick[b:thick.index('    /// What the slider asks for now', b)]
     b = thick.index('/// Where the images of a viewer\'s lists stand along the normal')
     positions = thick[b:]
-    slab = ('struct ViewerThickSlab {\n    let viewer: ViewerController\n    let preferences: any PreferenceStore\n\n'
+    slab = ('@MainActor struct ViewerThickSlab {\n    let viewer: ViewerController\n    let preferences: any PreferenceStore\n\n'
             + thick[a:thick.index('    /// Fuses `stacks` slices in every movie', a)] + scale + '}\n' + positions +
             'final class HarnessSessionGraph {\n    var preferences: any PreferenceStore { UserDefaults.standard }\n}\n'
             'final class HarnessGeometryState {\n    let slabPositions = SlabPositions()\n    var slabRequestMillimetres: Double?\n}\n'
@@ -102,8 +102,8 @@ typealias HorosVolumeLengthROI = NSObject
     @objc(windowController) func draggingWindowController() -> AnyObject?
     @objc(adjustSlider) func draggingAdjustSlider()
 }
-''' + messages + helpers + object_helper + 'extension DCMView {\n' + stack + drag + thickness + wheel + '}\n' + show + \
-    'extension ViewerController {\n' + movies + adjust + '}\n' + slab
+''' + messages + helpers + object_helper + '@MainActor extension DCMView {\n' + stack + drag + thickness + wheel + '}\n' + show + \
+    '@MainActor extension ViewerController {\n' + movies + adjust + '}\n' + slab
 bridge = r'''
 #import <AppKit/AppKit.h>
 @class ViewerController, DCMView;
@@ -440,6 +440,29 @@ int main(){@autoreleasepool{
  v->blendingView=[NSObject new];e.flags|=NSEventModifierFlagCommand;
  [v scrollWheel:(NSEvent*)e];check(v->blendingFactor!=0 && c.curMovieIndex==1 && v->curImage==10 && c.projections==calls);
  e.flags=NSEventModifierFlagShift;[v scrollWheel:(NSEvent*)e];check(v->curImage==13 && v->openingFitPending);
+ // A wheel with clicks turned with Shift held, as the system delivers it: horizontal, with no vertical part. Shift
+ // steps one stack and Option+Shift one phase, both ways, natural scrolling or not and with the zoom by horizontal
+ // scroll on or off, which the turn never changes.
+ v->blendingView=nil;e.dy=0;
+ for(int zoom=0;zoom<2;zoom++)for(int natural=0;natural<2;natural++)for(int turn=-1;turn<=1;turn+=2){
+  [defaults setBool:zoom forKey:@"ZoomWithHorizonScroll"];
+  e.precise=NO;e.inverted=natural;e.scrollY=0;e.dx=2.5*turn*(natural?-1:1);
+  float scale=v->scaleValue;NSPoint place=v->origin;v->openingFitPending=YES;
+  v->curImage=10;c.curMovieIndex=1;e.flags=NSEventModifierFlagShift;
+  [v scrollWheel:(NSEvent*)e];check(v->curImage==10-3*turn && v->syncDelta==-3*turn && c.curMovieIndex==1);
+  v->curImage=10;e.flags=NSEventModifierFlagOption|NSEventModifierFlagShift;
+  [v scrollWheel:(NSEvent*)e];check(c.curMovieIndex==1-turn && v->curImage==10);
+  check(v->scaleValue==scale && v->origin.x==place.x && v->openingFitPending);
+  // The same deltas in points are a trackpad's: a horizontal scroll stays one, with Shift too.
+  e.precise=YES;e.flags=NSEventModifierFlagShift;c.curMovieIndex=1;
+  [v scrollWheel:(NSEvent*)e];check(v->curImage==10 && c.curMovieIndex==1 && (v->scaleValue!=scale)==(zoom==1));
+  v->scaleValue=scale;v->origin=place;
+ }
+ // Command alone with the wheel, which stays vertical, still moves neither the images nor the phase.
+ [defaults setBool:NO forKey:@"ZoomWithHorizonScroll"];
+ e.precise=NO;e.inverted=NO;e.dx=0;e.scrollY=-2.5;v->curImage=13;c.curMovieIndex=1;v->openingFitPending=YES;
+ e.flags=NSEventModifierFlagCommand;[v scrollWheel:(NSEvent*)e];check(v->curImage==13 && c.curMovieIndex==1);
+ NSLog(@"PASS: Shift and Option+Shift with a wheel that has clicks step a stack and a phase, and never zoom");
  // A horizontal gesture cancels only when it actually changes the zoom.
  e.flags=0;e.dx=2;e.dy=e.scrollY=0;v->consumeSlabScrollTail=NO;
  [defaults setBool:NO forKey:@"ZoomWithHorizonScroll"];

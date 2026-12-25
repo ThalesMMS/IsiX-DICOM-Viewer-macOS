@@ -38,6 +38,7 @@
 //  Copyright (c) 2026 Thales Matheus M Santos (ThalesMMS) — modifications in this fork
 
 import Foundation
+import IsiXContracts
 
 /// The browser's time interval filter: the study dates it keeps.
 ///
@@ -107,6 +108,21 @@ public enum StudyDateInterval {
         }
     }
 
+    /// The first moment of the day of `date`, where a custom interval without
+    /// hours and minutes starts. Neither end is made of a year, a month and a
+    /// day read from the date: the years of the Japanese calendar start again
+    /// with each era, and a year without its era is one of the present era's.
+    public static func startOfDay(of date: Date, calendar: Calendar) -> Date {
+        calendar.startOfDay(for: date)
+    }
+
+    /// 23:59:59 of the day of `date`, where such an interval ends: the first
+    /// one, on a day whose last hour comes twice.
+    public static func endOfDay(of date: Date, calendar: Calendar) -> Date {
+        let start = calendar.startOfDay(for: date)
+        return calendar.date(bySettingHour: 23, minute: 59, second: 59, of: start) ?? start.addingTimeInterval(24 * 60 * 60 - 1)
+    }
+
     /// Whether the PACS On-Demand nodes must be asked again for an interval:
     /// the start differs from the one last asked (an interval without a start
     /// always does), or it has an end that differs from the last one asked.
@@ -125,10 +141,11 @@ public enum StudySearchRules {
     /// two characters.
     public static let modalitySearchType = 5
 
-    /// A search of three characters or more, or two for a modality. `length`
-    /// counts UTF-16 code units, as the field's string does.
-    public static func queriesDistantNodes(searchLength length: Int, searchType: Int) -> Bool {
-        return length > 2 || (length >= 2 && searchType == modalitySearchType)
+    /// A search of enough characters to narrow a query (`DistantSearchText`),
+    /// or of two for a modality.
+    public static func queriesDistantNodes(searchText text: String?, searchType: Int) -> Bool {
+        guard let text else { return false }
+        return DistantSearchText.isEnough(text) || (searchType == modalitySearchType && DistantSearchText.count(text) >= 2)
     }
 
     /// The items of the search field's menu, by their tag (the browser's
@@ -187,8 +204,9 @@ public enum StudySearchRules {
     /// The predicate of the study list for the search field's string, nil
     /// for none (no string, the advanced search, a tag the menu does not
     /// have). The patient's name is matched by `namePredicate`, which knows
-    /// the names that sound alike; "All fields" matches only the name with
-    /// fewer than three characters.
+    /// its words and the names that sound alike; "All fields" matches only the
+    /// name with fewer than three characters, and with more the name so or any
+    /// attribute that holds the string.
     public static func filterPredicate(searchString: String?, searchType: Int,
                                        namePredicate: (String) -> NSPredicate?) -> NSPredicate? {
         guard let searchString, let field = field(searchType: searchType, searchString: searchString) else { return nil }
@@ -199,7 +217,10 @@ public enum StudySearchRules {
         case .allFields:
             guard string.length >= 3 else { return namePredicate(searchString) }
             let format = allFieldsAttributes.map { "(\($0) CONTAINS[cd] %@)" }.joined(separator: " OR ")
-            return NSPredicate(format: format, argumentArray: Array(repeating: string, count: allFieldsAttributes.count))
+            let holds = NSPredicate(format: format, argumentArray: Array(repeating: string, count: allFieldsAttributes.count))
+            // A string of only `*` narrows no name: it would match every study.
+            guard let name = namePredicate(searchString), (name as? NSCompoundPredicate)?.subpredicates.isEmpty != true else { return holds }
+            return NSCompoundPredicate(orPredicateWithSubpredicates: [holds, name])
         case .advanced:
             return nil
         default:

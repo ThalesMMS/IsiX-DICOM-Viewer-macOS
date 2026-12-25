@@ -113,6 +113,28 @@ import Testing
         ])
     }
 
+    @Test func tiledWindowsShareRoundedColumnEdges() {
+        for (x, width, count) in [(23, 1801, 2), (119, 1257, 2), (-1824, 1801, 2), (-1801, 1801, 3), (0, 1801, 6)] {
+            var layout = Layout()
+            let row = CGRect(x: x, y: 1117, width: width, height: 968)
+            let screen = Layout.Screen(visibleFrame: row, gridRect: row, rowRect: row)
+            let viewers = (0..<count).map { Self.viewer(CGFloat($0 * 300), 1117) }
+            let result = layout.arrange(viewers, on: [screen], request: Layout.Request(rows: 1), options: Self.options())
+            let frames = result.placements.map(\.windowFrame)
+            #expect(frames.count == count)
+            #expect(frames.first?.minX == row.minX)
+            #expect(frames.last?.maxX == row.maxX)
+            for (left, right) in zip(frames, frames.dropFirst()) {
+                #expect(left.maxX == right.minX)
+                #expect(abs(left.width - right.width) <= 1)
+            }
+            for frame in frames {
+                #expect(frame == frame.integral)
+                #expect(row.contains(frame))
+            }
+        }
+    }
+
     @Test func hangingProtocolGrid() {
         var layout = Layout()
         let viewers = (0..<6).map { Self.viewer(CGFloat($0 % 3) * 600, $0 < 3 ? 600 : 0) }
@@ -130,6 +152,110 @@ import Testing
         var fewer = Layout()
         _ = fewer.arrange(Array(viewers.prefix(2)), on: [Self.wide], request: nil, options: options)
         #expect(fewer.lastRows == 1 && fewer.lastColumns == 2)
+    }
+
+    /// `count` screens side by side, of the size of a landscape or a portrait monitor.
+    static func screens(_ count: Int, portrait: Bool) -> [Layout.Screen] {
+        let size = portrait ? CGSize(width: 1200, height: 1600) : CGSize(width: 1920, height: 1080)
+        return (0..<count).map { index in
+            let area = CGRect(origin: CGPoint(x: size.width * CGFloat(index), y: 0), size: size)
+            return Layout.Screen(visibleFrame: area, gridRect: area, rowRect: area)
+        }
+    }
+
+    /// The rows and columns of windows on each screen, which none of them
+    /// leaves and where no two of them overlap.
+    static func gridOfEachScreen(_ placements: [Layout.Placement], _ screens: [Layout.Screen]) -> [[Int]] {
+        for (index, placement) in placements.enumerated() {
+            let frame = placement.frame.insetBy(dx: 1, dy: 1)
+            #expect(screens.contains { $0.visibleFrame.contains(frame) })
+            #expect(!placements[(index + 1)...].contains { $0.frame.insetBy(dx: 1, dy: 1).intersects(frame) })
+        }
+        return screens.map { screen in
+            let frames = placements.map(\.frame).filter { screen.visibleFrame.contains(CGPoint(x: $0.midX, y: $0.midY)) }
+            return [Set(frames.map(\.minY)).count, Set(frames.map(\.minX)).count, frames.count]
+        }
+    }
+
+    @Test(arguments: [2, 3], [false, true])
+    func aFullHangingProtocolShowsItsGridOnEachScreen(count: Int, portrait: Bool) {
+        let screens = Self.screens(count, portrait: portrait)
+        for rows in 1...4 {
+            for columns in 1...4 {
+                let viewers = (0..<rows * columns * count).map { Self.viewer(CGFloat($0) * 10, 0) }
+                let expected = Array(repeating: [rows, columns, rows * columns], count: count)
+                // The protocol shown, and the one a sender asks for.
+                var shown = Layout(), asked = Layout()
+                let options = Self.options(rows: Int32(rows), columns: Int32(columns), hangingProtocol: true)
+                let request = Layout.Request(protocolRows: Int32(rows), protocolColumns: Int32(columns))
+                #expect(Self.gridOfEachScreen(shown.arrange(viewers, on: screens, request: nil, options: options).placements, screens) == expected)
+                #expect(Self.gridOfEachScreen(asked.arrange(viewers, on: screens, request: request, options: Self.options()).placements, screens)
+                        == expected)
+            }
+        }
+    }
+
+    @Test func aHangingProtocolNotFullSharesTheScreens() {
+        func viewersOfEachScreen(_ viewerCount: Int, rows: Int32, columns: Int32, screens count: Int) -> [Int] {
+            var layout = Layout()
+            let screens = Self.screens(count, portrait: false)
+            let result = layout.arrange((0..<viewerCount).map { Self.viewer(CGFloat($0) * 10, 0) }, on: screens, request: nil,
+                                        options: Self.options(rows: rows, columns: columns, hangingProtocol: true))
+            #expect(result.placements.count == viewerCount)
+            return Self.gridOfEachScreen(result.placements, screens).map { $0[2] }
+        }
+        #expect(viewersOfEachScreen(5, rows: 1, columns: 3, screens: 2) == [3, 2])
+        #expect(viewersOfEachScreen(5, rows: 1, columns: 4, screens: 3) == [2, 2, 1])
+        #expect(viewersOfEachScreen(9, rows: 2, columns: 4, screens: 2) == [5, 4])
+        #expect(viewersOfEachScreen(13, rows: 2, columns: 4, screens: 3) == [5, 4, 4])
+        // More viewers than the protocol holds: the grid grows.
+        #expect(viewersOfEachScreen(9, rows: 1, columns: 4, screens: 2) == [5, 4])
+
+        // The studies on their screens: one fills the protocol's row, the other has one viewer.
+        var layout = Layout()
+        let screens = Self.screens(2, portrait: false)
+        let viewers = (0..<5).map { Self.viewer(CGFloat($0) * 10, 0, study: $0 < 4 ? "A" : "B") }
+        let result = layout.arrange(viewers, on: screens, request: nil,
+                                    options: Self.options(rows: 1, columns: 4, hangingProtocol: true, keepStudies: true))
+        #expect(Self.gridOfEachScreen(result.placements, screens) == [[1, 4, 4], [1, 1, 1]])
+    }
+
+    @Test(arguments: 1...6)
+    func noWindowCoversAnotherOrLeavesItsScreen(count: Int) {
+        let screens = Self.screens(count, portrait: false)
+        for viewerCount in 1...16 {
+            var layout = Layout()
+            let result = layout.arrange((0..<viewerCount).map { Self.viewer(CGFloat($0) * 10, 0) }, on: screens, request: nil,
+                                        options: Self.options())
+            #expect(result.placements.count == viewerCount)
+            let grids = Self.gridOfEachScreen(result.placements, screens)
+            guard layout.lastRows == 1, viewerCount > count else { continue }
+            // One row: the screens differ by one window at most, and each is filled.
+            let windows = grids.map { $0[2] }
+            #expect(windows == windows.sorted(by: >) && windows[0] - windows[count - 1] <= 1)
+            for (screen, windowCount) in zip(screens, windows) {
+                let widths = result.placements.map(\.frame).filter { screen.visibleFrame.contains(CGPoint(x: $0.midX, y: $0.midY)) }.map(\.width)
+                #expect(widths.count == windowCount && abs(widths.reduce(0, +) - screen.rowRect.width) < 0.001)
+            }
+        }
+    }
+
+    @Test func theLastViewerTakesTheSizeOfItsOwnScreen() {
+        let areas = [CGRect(x: 0, y: 0, width: 1920, height: 1055), CGRect(x: 1920, y: 0, width: 2560, height: 1415),
+                     CGRect(x: 4480, y: 100, width: 1512, height: 945)]
+        let screens = areas.map { Layout.Screen(visibleFrame: $0, gridRect: $0, rowRect: $0) }
+        var layout = Layout()
+        let result = layout.arrange((0..<4).map { Self.viewer(CGFloat($0) * 10, 0) }, on: screens, request: nil, options: Self.options())
+        #expect(result.placements.map(\.frame) == [CGRect(x: 0, y: 0, width: 960, height: 1055), CGRect(x: 960, y: 0, width: 960, height: 1055),
+                                                   areas[1], areas[2]])
+    }
+
+    @Test func moreColumnsThanViewersStillUseBothScreens() {
+        var layout = Layout()
+        let viewers = (0..<3).map { Self.viewer(CGFloat($0) * 10, 0) }
+        let result = layout.arrange(viewers, on: [Self.wide, Self.right], request: Layout.Request(columns: 5), options: Self.options())
+        #expect(result.placements.map(\.frame) == [CGRect(x: 0, y: 0, width: 960, height: 1055), CGRect(x: 960, y: 0, width: 960, height: 1055),
+                                                   Self.right.rowRect])
     }
 
     @Test func anAddedViewerTakesTheNewColumn() {

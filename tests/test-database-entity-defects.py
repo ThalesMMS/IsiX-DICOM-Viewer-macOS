@@ -40,6 +40,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import isix_modules
 from sources import class_text
 
 root = Path(__file__).resolve().parents[1]
@@ -142,13 +143,15 @@ default:
         steps = [['xcrun', 'swiftc', '-suppress-warnings', str(source), '-o', binary]]
         if 'RestrictedUnarchiver' in ''.join(helpers):
             # The ROI helpers decode through the restricted unarchiver,
-            # which catches NSUnarchiver's exceptions with HorosObjCException.
+            # which catches NSUnarchiver's exceptions with HorosObjCException
+            # and walks the archive first with IsiXROI's TypedStreamWalker.
             for name in ('RestrictedUnarchiver.swift', 'HorosObjCException.h', 'HorosObjCException.m'):
                 (Path(folder) / name).write_text(read('Horos/Sources/' + name), encoding='utf-8')
             (Path(folder) / 'bridge.h').write_text('#import "HorosObjCException.h"\n')
             steps = [['xcrun', 'clang', '-c', '-fobjc-exceptions', str(Path(folder) / 'HorosObjCException.m'),
                       '-o', str(Path(folder) / 'HorosObjCException.o')],
-                     ['xcrun', 'swiftc', '-suppress-warnings', '-import-objc-header', str(Path(folder) / 'bridge.h'),
+                     ['xcrun', 'swiftc', '-suppress-warnings', *isix_modules.module_flags('IsiXROI', Path(folder) / 'modules'),
+                      '-import-objc-header', str(Path(folder) / 'bridge.h'),
                       str(source), str(Path(folder) / 'RestrictedUnarchiver.swift'),
                       str(Path(folder) / 'HorosObjCException.o'), '-o', binary]]
         expected = {

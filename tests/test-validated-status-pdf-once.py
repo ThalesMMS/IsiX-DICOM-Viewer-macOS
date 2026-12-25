@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """A study's status made validated writes its report's DICOM PDF once, not each time it is set.
 
-A 2D viewer writes the status chosen in its pop-up (-applyStatusValue) each time it
-closes or changes series, also after the status was already applied, and choosing
-the status shown sets it again. The setter of DicomStudy.stateText
+A 2D viewer writes the status when it is chosen, in its pop-up or with a hot key
+(-setStatusValue:), a plugin may have it written again (-applyStatusValue), and
+choosing the status shown sets it again. The setter of DicomStudy.stateText
 (Horos/Sources/DicomStudy.swift), which every route reaches, makes the DICOM PDF of
 the report only when the status changes to validated (4), as the rule
 ValidatedReportPDF of IsiXDatabase says.
@@ -12,7 +12,7 @@ The real setter and the real rule are compiled as they are against doubles of wh
 the setter calls (the preferences, the database, the DICOM files' update, the PDF
 and the annotations SR, counted) over a Core Data store in memory, and driven:
 
-- 0 -> 4 makes one PDF; 4 again, twice (the viewer's apply, then its close),
+- 0 -> 4 makes one PDF; 4 again, twice (chosen again, then applied again),
   makes none;
 - 4 -> 2 -> 4 makes one more; none (nil) -> 4 also makes one;
 - a study first seen validated makes none when set validated again;
@@ -20,8 +20,9 @@ and the annotations SR, counted) over a Core Data store in memory, and driven:
 - with the status written in the DICOM files, they are updated only on a change,
   and the annotations SR is written only on a change, as before.
 
-The viewer still applies its status through the setter, at its close and at a
-change of series (ViewerSeriesLoad.finalize, StudyAnnotationEditor.applyStatus).
+The viewer writes its status through the setter as soon as it is chosen, before a
+change of series forgets it (ViewerSeriesLoad.show), and still applies one left
+pending at its close (ViewerSeriesLoad.finalize, StudyAnnotationEditor.applyStatus).
 No app, no DICOM file and no network are needed.
 """
 import private_tmpdir  # noqa: F401  - its own TMPDIR for the tools it runs
@@ -69,6 +70,11 @@ if '$0?.series?.study?.stateText = status' not in apply_status:
 load = indicator.swift_code((SOURCES / 'ViewerSeriesLoad.swift').read_text(encoding='utf-8'))
 if 'viewer.applyStatusValue()' not in member(load, 'func finalize(viewerStays: Bool)'):
     failures.append('the viewer no longer applies its status when it closes or changes series')
+
+viewer = indicator.swift_code((SOURCES / 'ViewerController+CommentsStatus.swift').read_text(encoding='utf-8'))
+if [line.strip() for line in member(viewer, 'func setStatusValue(').splitlines()[1:-1]] != [
+        'horos_statusValueToApply = v', 'applyStatusValue()', 'horos_statusValueToApply = -1']:
+    failures.append('the status chosen is not written at once, once: a change of series forgets it, or the close applies it again')
 
 if shutil.which('xcrun') is None:
     for failure in failures:
@@ -133,10 +139,13 @@ func dicomStudyModifyDictionary(_ files: Any?, _ field: String, _ value: Any?) -
 }
 func dicomStudySingularPluralCount(_ count: Int, _ singular: String, _ plural: String) -> String { "\(count) \(plural)" }
 
+/// The study has files of the database, which take the state.
+enum DicomImage { static func databaseFiles(of images: [Any]?) -> [String] { images.map { _ in ["1.dcm"] } ?? [] } }
+
 @objc(DicomStudy) final class DicomStudy: NSManagedObject {
     var hasDICOM: NSNumber! { NSNumber(value: studyHasDICOM) }
     var reportURL: String! { studyReport }
-    func paths() -> NSSet! { NSSet() }
+    func images() -> NSSet! { NSSet() }
     @objc func dcmodifyThread(_ dict: NSDictionary!) {}
     func archiveValidatedReportAsDICOMPDF() { pdfs += 1 }
     func archiveAnnotationsAsDICOMSR() { annotationSRs += 1 }
@@ -180,8 +189,8 @@ func reset() {
     studyHasDICOM = true; studyReport = "REPORTS/report.rtf"; generatesPDF = true; savesStatusInFiles = false
 }
 
-// validated from another status: one PDF; the same status again (the viewer's
-// -applyStatusValue, then its close) makes none
+// validated from another status: one PDF; the same status again (chosen again,
+// then applied again) makes none
 reset()
 let study = newStudy(0)
 set(study, 4)

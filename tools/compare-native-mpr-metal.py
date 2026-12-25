@@ -100,7 +100,7 @@ def oracle_numpy(view, background):
     col = numpy.asarray(c[3:6]) * sp
     normal = numpy.cross(row, col); normal /= numpy.linalg.norm(normal)
     thickness, step = view['sliceThickness'], min(sx, sy, dz)
-    count = max(2, int(numpy.ceil(thickness / step - 1e-9)) + 1) if thickness > 0 else 1
+    count = max(2, int(numpy.ceil(thickness / step - 1e-9)) + 1) if thickness > step * 1.001 else 1
     slab = normal * (thickness / (count - 1)) if count > 1 else numpy.zeros(3)
     centre = origin[None, None, :] + xs[..., None] * row[None, None, :] + ys[..., None] * col[None, None, :]
     inverse = numpy.linalg.inv(numpy.asarray(transform, dtype=numpy.float64))

@@ -90,3 +90,50 @@ struct RGBAToARGBTests {
         #expect(argb == [4, 1, 2, 3, 8, 5, 6, 7])
     }
 }
+
+/// The table an object carries as its modality transformation.
+struct ModalityLUTTests {
+    private let table = FakeDataset(["LUTDescriptor": [4096, 0, 16], "ModalityLUTType": "OD"])
+    private static let radiograph = "1.2.840.10008.5.1.4.1.1.1", angiogram = "1.2.840.10008.5.1.4.1.1.12.1"
+    private static let fluoroscopy = "1.2.840.10008.5.1.4.1.1.12.2"
+
+    private func isApplied(_ values: [String: Any] = [:], sopClassUID: String?, slope: Float = 1, offset: Float = 0) -> Bool {
+        let dataset = FakeDataset(values, sequences: ["ModalityLUTSequence": [table]])
+        return ModalityLUT.item(of: dataset, sopClassUID: sopClassUID, slope: slope, offset: offset) === table
+    }
+
+    @Test func theTableStandsInPlaceOfARescale() {
+        #expect(isApplied(sopClassUID: Self.radiograph) && isApplied(sopClassUID: nil))
+        #expect(!isApplied(sopClassUID: Self.radiograph, slope: 2) && !isApplied(sopClassUID: Self.radiograph, offset: -1024))
+        #expect(ModalityLUT.item(of: FakeDataset(), sopClassUID: nil, slope: 1, offset: 0) == nil)
+        #expect(ModalityLUT.item(of: FakeDataset(sequences: ["ModalityLUTSequence": []]), sopClassUID: nil, slope: 1, offset: 0) == nil)
+    }
+
+    /// There it gives back the intensity of the beam: it is not how the image is shown.
+    @Test func theTableOfAnAngiogramInItsDisplaySpaceIsNotApplied() {
+        for sopClass in [Self.angiogram, Self.fluoroscopy] {
+            #expect(!isApplied(["PixelIntensityRelationship": "LOG"], sopClassUID: sopClass))
+            #expect(!isApplied(["PixelIntensityRelationship": "DISP"], sopClassUID: sopClass))
+            #expect(isApplied(["PixelIntensityRelationship": "LIN"], sopClassUID: sopClass) && isApplied(sopClassUID: sopClass))
+        }
+        #expect(isApplied(["PixelIntensityRelationship": "LOG"], sopClassUID: Self.radiograph))
+    }
+
+    @Test func itsTypeIsTheUnitOfItsOutput() {
+        for (type, unit) in [("OD", "OD"), ("HU", "HU"), ("US", "")] {
+            #expect(ModalityLUT.unit(of: FakeDataset(["ModalityLUTType": type])) == unit)
+        }
+        #expect(ModalityLUT.unit(of: FakeDataset()) == "")
+    }
+
+    @Test func aStoredValueTakesItsEntry() {
+        func mapped(_ lut: ModalityLUT, _ stored: [Int], signed: Bool) -> [UInt16]? {
+            var samples = stored.map { UInt16(truncatingIfNeeded: $0) }
+            let applied = samples.withUnsafeMutableBufferPointer { lut.apply(to: $0.baseAddress!, count: $0.count, signed: signed) }
+            return applied ? samples : nil
+        }
+        let lut = ModalityLUT(firstMapped: -1, entries: [100, 40000, 300], unit: "")
+        #expect(mapped(lut, [-5, -1, 0, 1, 9], signed: true) == [100, 100, 40000, 300, 300])
+        #expect(mapped(ModalityLUT(firstMapped: 0, entries: [], unit: ""), [7], signed: false) == nil)
+    }
+}

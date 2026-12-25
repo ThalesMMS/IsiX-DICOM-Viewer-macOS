@@ -81,7 +81,7 @@ if driver.exists() and implementation.exists() and header.exists() and resolver.
             # What the process compiles, before any overlay. This is the
             # measurement itself, not an assumption read from the source
             # tree.
-            if answers.get('builtin DCMTK') != '3.7.0+':
+            if answers.get('builtin DCMTK') != '3.7.1+':
                 failures.append('the driver did not link the pinned current dictionary')
             if answers.get('builtin DCMDICTPATH') != '(unset)':
                 failures.append('DCMDICTPATH is set in this process; the measurement would not '

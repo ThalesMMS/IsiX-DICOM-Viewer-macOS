@@ -15,7 +15,7 @@ import Testing
 /// The marks of a change of the preferences, over the factory settings as the
 /// application registers them.
 @Suite struct PreferenceChangeTests {
-    private let factory = DefaultPreferences.defaults(in: testEnvironment, store: MemoryPreferences()) as? [String: Any] ?? [:]
+    private let factory = DefaultPreferences.defaults(in: testEnvironment) as? [String: Any] ?? [:]
 
     private func change(_ before: [String: Any?], _ after: [String: Any?]) -> PreferenceChange? {
         var previous = factory, current = factory
@@ -52,6 +52,18 @@ import Testing
         #expect(marks == PreferenceChange())
     }
 
+    @Test func theFieldsOfThePatientsIdentifierAreARule() throws {
+        var expected = PreferenceChange()
+        expected.patientUIDFields = true
+        for (key, version) in [("UsePatientBirthDateForUID", "2.0 - 0 - 1 - 1"), ("UsePatientIDForUID", "2.0 - 1 - 0 - 1"),
+                               ("UsePatientNameForUID", "2.0 - 1 - 1 - 0")] {
+            #expect(try #require(change([:], [key: false])) == expected, "\(key)")
+            #expect(try #require(change([:], [key: true])) == PreferenceChange(), "\(key) written as it is registered")
+            // The text the databases have kept in their metadata since the first version of the rule.
+            #expect(DatabasePreferences.patientUIDVersion(in: MemoryPreferences([key: false], registered: factory)) == version)
+        }
+    }
+
     @Test func eachKeyMarksWhatItAsksFor() throws {
         func marks(_ key: String, _ before: Any?, _ after: Any?) throws -> PreferenceChange {
             try #require(change([key: before], [key: after]), "\(key)")
@@ -63,11 +75,13 @@ import Testing
         expected.seriesListVisible = true
         #expect(try marks("SeriesListVisible", "1", 0) == expected)
         expected = PreferenceChange()
-        expected.viewerReload = true
-        #expect(try marks("DisplayDICOMOverlays", "1", "0") == expected)
-        expected = PreferenceChange()
         expected.viewerRedraw = true
+        // A layer over the picture: nothing is read again, nor the window of any image set.
+        #expect(try marks("DisplayDICOMOverlays", "1", "0") == expected)
         #expect(try marks("ShowPreviousExamLabel", true, false) == expected)
+        #expect(try marks("DisplayCrossReferenceLines", "1", false) == expected)
+        #expect(try marks("DisplayCrossReferenceLines", false, true) == expected)
+        #expect(try marks("DisplayCrossReferenceLines", "1", true) == PreferenceChange())
         // Registered on: document pages are inverted in Dark Mode until it is turned off.
         #expect(try marks("InvertsDocumentPagesInDarkMode", "1", false) == expected)
         #expect(try marks("InvertsDocumentPagesInDarkMode", 0, true) == expected)
@@ -89,7 +103,7 @@ import Testing
 
         expected = PreferenceChange()
         expected.viewerRefresh = true
-        for key in ["ROIPRIMARYMEASUREMENTONLY", "ROILabelShowArea", "ROILabelShowWH", "ROILabelShowMean", "ROILabelShowSDev",
+        for key in ["ROIPRIMARYMEASUREMENTONLY", "ROILengthAngles", "ROILabelShowArea", "ROILabelShowWH", "ROILabelShowMean", "ROILabelShowSDev",
                     "ROILabelShowSum", "ROILabelShowMedian", "ROILabelShowMin", "ROILabelShowMax", "ROITEXTIFSELECTED"] {
             let before = Bool.reading(factory[key])
             #expect(try marks(key, before, !before) == expected, "\(key)")
@@ -128,9 +142,13 @@ import Testing
         expected = PreferenceChange()
         expected.listenerRestart = true
         for (key, before, after) in [("httpXMLRPCServer", "0", 1), ("httpXMLRPCServerPort", "8080", 8081), ("httpXMLRPCServerHTTPS", "0", true),
-                                     ("httpWebServer", "0", 1), ("httpWebServerPort", "3333", "3334"), ("encryptedWebServer", nil, true),
                                      ("LISTENERCHECKINTERVAL", "15", 30), ("addNewIncomingFilesToDefaultDBOnly", nil, 1)] as [(String, Any?, Any?)] {
             #expect(try marks(key, before, after) == expected, "\(key)")
+        }
+        // The web server is stopped, started and restarted at once.
+        for (key, before, after) in [("httpWebServer", "0", 1), ("httpWebServer", 1, 0), ("httpWebServerPort", "3333", "3334"),
+                                     ("encryptedWebServer", nil, true)] as [(String, Any?, Any?)] {
+            #expect(try marks(key, before, after) == PreferenceChange(), "\(key)")
         }
     }
 

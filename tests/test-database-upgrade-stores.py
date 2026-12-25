@@ -52,6 +52,11 @@ negative control.
 7. The activity history was not copied, in any model. It is now, in batches, with
    every attribute of every entry. Copied from the revision before the type, the
    same stores keep the orphans and lose the history.
+8. A disk without room left the studies after that point out of the index, listed
+   as corrupted, or started a rebuild that needs the same disk. On small volumes of
+   HFS+ and APFS, with no room before the upgrade starts or none from the middle of
+   it on, the index and its version stay as they were, nothing is rebuilt, the alert
+   gives the cause, and the next opening upgrades.
 """
 import json
 from pathlib import Path
@@ -62,6 +67,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / 'tests'))
+from disk_images import small_volume  # noqa: E402
 from isix_modules import former_models, module_flags, revision_before  # noqa: E402
 
 revision = sys.argv[1] if len(sys.argv) > 1 else None
@@ -331,12 +337,28 @@ enum HorosAlertPanel {
     }
 }
 
+/// The window of the progress; tests/test-database-opening-upgrade.py is about it.
+final class ThreadModalForWindowController: Sendable {
+    let window: NSWindow? = nil
+    init(thread: Thread, window: NSWindow?) {}
+    func invalidate() {}
+    func serve(during work: @escaping () -> Void) {
+        nonisolated(unsafe) let work = work
+        let ended = DispatchSemaphore(value: 0)
+        Thread { work(); ended.signal() }.start()
+        ended.wait()
+    }
+}
+
 extension Thread {
+    func modalForWindowController() -> ThreadModalForWindowController? { return nil }
     func enterOperation() {}
     func exitOperation() {}
     var status: String? { get { nil } set {} }
-    var progress: CGFloat { get { 0 } set {} }
+    var progress: CGFloat { get { 0 } set { onProgress(newValue) } }
 }
+/// Runs as the upgrade copies each study.
+nonisolated(unsafe) var onProgress: (CGFloat) -> Void = { _ in }
 
 extension NSException {
     @discardableResult func printStackTrace() -> String { return "" }
@@ -810,6 +832,65 @@ for version in ["1.1", "1.5", "2.0", "2.1", "2.2", "2.3"] {
 }
 """
 
+# A disk that has no room when the upgrade starts, and one that fills in the
+# middle of it, on the volumes of the arguments. Only for the upgrade that is a type.
+STORAGE_DRIVER = r"""
+/// Takes the space the volume has free but `keeping` bytes.
+func fillDisk(_ volume: String, keeping: Int) {
+    let path = (volume as NSString).appendingPathComponent("filler")
+    let filler = open(path, O_WRONLY | O_CREAT, 0o600)
+    for size in [65536, 4096, 512] {
+        let block = [UInt8](repeating: 7, count: size)
+        while write(filler, block, size) == size {}
+    }
+    if keeping > 0 { ftruncate(filler, lseek(filler, 0, SEEK_END) - off_t(keeping)) }
+    fsync(filler)
+    close(filler)
+}
+
+func upgradeOnOpening(_ label: String, _ path: String) {
+    let index = (path as NSString).appendingPathComponent("Database.sql")
+    let before = FileManager.default.contents(atPath: index)
+    alerts = []
+    alertMessages = []
+    let database = DicomDatabase(base: path, model: current)
+    let upgraded = DatabaseModelUpgrade(database: database, processGraph: ProcessGraph()).upgradeBeforeOpening(indexPath: index)
+    emit("\(label).upgraded", "\(upgraded)")
+    emit("\(label).rebuilds", "\(database.rebuilds)")
+    emit("\(label).alerts", alerts.joined(separator: ";"))
+    emit("\(label).said", alertMessages.joined(separator: " // "))
+    emit("\(label).files", files(path))
+    emit("\(label).same", FileManager.default.contents(atPath: index) == before ? "yes" : "no")
+    emit("\(label).version", (try? String(contentsOfFile: database.modelVersionFilePath(), encoding: .utf8)) ?? "none")
+}
+
+for volume in arguments.dropFirst(4) {
+    let label = "storage.\((volume as NSString).lastPathComponent)"
+    let path = (volume as NSString).appendingPathComponent("base")
+    try! FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+    formerIndex(path, studies: 1500)
+    try! Data("2.4".utf8).write(to: URL(fileURLWithPath: (path as NSString).appendingPathComponent("DB_VERSION")))
+
+    // Room for a part of the index only: nothing is written.
+    fillDisk(volume, keeping: 200_000)
+    upgradeOnOpening("\(label).short", path)
+    try! FileManager.default.removeItem(atPath: (volume as NSString).appendingPathComponent("filler"))
+
+    // Room at first, and none once the copy is under way.
+    onProgress = { progress in
+        guard progress > 0.3 else { return }
+        onProgress = { _ in }
+        fillDisk(volume, keeping: 0)
+    }
+    upgradeOnOpening("\(label).fills", path)
+    onProgress = { _ in }
+    try! FileManager.default.removeItem(atPath: (volume as NSString).appendingPathComponent("filler"))
+
+    // With the room back, the next opening upgrades it.
+    upgradeOnOpening("\(label).again", path)
+}
+"""
+
 MEASURE_DRIVER = r"""
 import CoreData
 import IsiXDatabase
@@ -941,13 +1022,13 @@ extension DicomDatabase {
     return 'import AppKit\nimport CoreData\n\n' + helpers + '\nextension DicomDatabase {\n' + method + '\n}\n'
 
 
-def run_upgrade(source, label, directory, momd, models):
-    """What the upgrade of `source` leaves in new stores, as {key: value}."""
+def run_upgrade(source, label, directory, momd, models, volumes=()):
+    """What the upgrade of `source` leaves in new stores, as {key: value}, and on `volumes` that fill."""
     folder = directory / label
     folder.mkdir()
     (folder / 'doubles.swift').write_text(UPGRADE_DOUBLES)
     (folder / 'upgrade.swift').write_text(upgrade_sources(source, label))
-    (folder / 'main.swift').write_text(UPGRADE_DRIVER)
+    (folder / 'main.swift').write_text(UPGRADE_DRIVER + (STORAGE_DRIVER if volumes else ''))
     (folder / 'try.h').write_text(TRY_HEADER)
     (folder / 'try.m').write_text(TRY_SOURCE)
     subprocess.run(['xcrun', 'clang', '-c', '-fobjc-arc', '-o', str(folder / 'try.o'), str(folder / 'try.m')], check=True, capture_output=True)
@@ -964,7 +1045,8 @@ def run_upgrade(source, label, directory, momd, models):
         return {}
     stores = folder / 'stores'
     stores.mkdir()
-    run = subprocess.run([str(binary), str(momd), str(models / 'OsiriXDB_Previous_DataModel2.4.mom'), str(stores)], capture_output=True, text=True, cwd=folder, timeout=180)
+    run = subprocess.run([str(binary), str(momd), str(models / 'OsiriXDB_Previous_DataModel2.4.mom'), str(stores), *map(str, volumes)],
+                         capture_output=True, text=True, cwd=folder, timeout=300)
     if run.returncode != 0:
         failures.append('the upgrade of %s failed: %s' % (label, (run.stderr or run.stdout)[-1500:]))
     return dict(line.split('\t', 1) for line in run.stdout.splitlines() if '\t' in line)
@@ -1009,14 +1091,17 @@ if not revision:
             before_the_type = revision_before(root, SOURCE)
             shown = subprocess.run(['git', '-C', str(root), 'show', f'{before_the_type}:{FORMER_SOURCE}'], capture_output=True) if before_the_type else None
             models = former_models(directory / 'former-models')
-            now = run_upgrade(text, 'now', directory, momd, models)
+            with small_volume(directory, 'HFS+') as hfs, small_volume(directory, 'APFS') as apfs:
+                now = run_upgrade(text, 'now', directory, momd, models, (hfs, apfs))
             compared = shown is not None and shown.returncode == 0
             if compared:
                 then = run_upgrade(shown.stdout.decode('utf-8'), 'before', directory, momd, models)
                 # The stores of 2.4: the former ones differ on purpose, and are
                 # what that revision loses.
                 # What 'losses.' measures is what that revision got wrong.
-                for key in sorted(key for key in set(now) | set(then) if not key.startswith(('former.', 'losses.')) and not key.endswith('.written')):
+                # The upgrade now records the version itself, with the files.
+                then = {key: value if not key.endswith('.files') or 'Database-Old-' not in value else 'DB_VERSION,' + value for key, value in then.items()}
+                for key in sorted(key for key in set(now) | set(then) if not key.startswith(('former.', 'losses.', 'storage.')) and not key.endswith('.written')):
                     if key.endswith('.values'):
                         compare_values('the upgrade changed, %s' % key, json.loads(now.get(key, '{}')), json.loads(then.get(key, '{}')))
                     elif now.get(key) != then.get(key):
@@ -1041,7 +1126,7 @@ if not revision:
 
             for version in ('1.1', '1.5', '2.0', '2.1', '2.2', '2.3'):
                 label = 'former.%s.' % version
-                former = {'result': 'true', 'rebuilds': '0', 'alerts': '', 'files': 'Database-Old-PreviousVersion.sql,Database.sql',
+                former = {'result': 'true', 'rebuilds': '0', 'alerts': '', 'files': 'DB_VERSION,Database-Old-PreviousVersion.sql,Database.sql',
                           'Study': '3', 'Series': '6', 'Image': '18', 'Album': '2'}
                 if version in ('2.2', '2.3'):
                     former.update({'layouts': '1.2.826.0.1.0 2;1.2.826.0.1.1 2;none', 'locked': '1;0;1'})
@@ -1068,7 +1153,7 @@ if not revision:
 
             expected = {
                 'good.result': 'true', 'good.rebuilds': '0', 'good.alerts': '',
-                'good.files': 'Database-Old-PreviousVersion.sql,Database.sql',
+                'good.files': 'DB_VERSION,Database-Old-PreviousVersion.sql,Database.sql',
                 'good.Study': '230', 'good.Series': '460', 'good.Image': '1380', 'good.Album': '4',
                 'hundred.Study': '100', 'hundred.Series': '200', 'hundred.Image': '600',
                 'empty.result': 'true', 'empty.Study': '0', 'empty.Album': '4',
@@ -1079,6 +1164,7 @@ if not revision:
                 'losses.partial.Study': '5', 'losses.partial.Series': '9', 'losses.partial.Image': '26',
                 'losses.partial.orphan.series': '0', 'losses.partial.orphan.images': '0',
                 'losses.partial.said': 'The upgrade encountered 1 errors. These corrupted studies have been removed: Study.name.4'
+                                       '||The previous index, which still has them, was kept as: %s'
                                        '||The upgrade could not copy some series or images. These studies stay in the database without them, and their files were not removed: '
                                        'Study.name.1 (1 series, 0 images), Study.name.2 (0 series, 1 images)',
                 'losses.kept.result': 'true', 'losses.kept.alerts': 'Database Upgrade', 'losses.kept.Study': '3', 'losses.kept.Series': '6', 'losses.kept.Image': '17',
@@ -1087,6 +1173,19 @@ if not revision:
                                     'Study.name.2 (0 series, 1 images)',
                 'losses.history.result': 'true', 'losses.history.alerts': '', 'losses.history.entries': '1203', 'losses.history.same': 'yes',
             }
+            expected['losses.partial.said'] %= directory / 'now/stores/losses/Database-Old-PreviousVersion.sql'
+            # A full disk leaves the index and its version, rebuilds nothing and is the
+            # cause the alert gives; with room again, the next opening upgrades.
+            for volume in ('hfs', 'apfs'):
+                for moment in ('short', 'fills'):
+                    label = 'storage.%s.%s.' % (volume, moment)
+                    expected.update({label + 'upgraded': 'false', label + 'rebuilds': '0', label + 'alerts': 'Database Update', label + 'same': 'yes',
+                                     label + 'version': '2.4', label + 'files': 'DB_VERSION,Database.sql'})
+                    if 'does not have enough free space' not in now.get(label + 'said', ''):
+                        failures.append('%ssaid: %r does not give the cause' % (label, now.get(label + 'said')))
+                label = 'storage.%s.again.' % volume
+                expected.update({label + 'upgraded': 'true', label + 'alerts': '', label + 'version': '2.6',
+                                 label + 'files': 'DB_VERSION,Database-Old-PreviousVersion.sql,Database.sql'})
             for key, want in expected.items():
                 if now.get(key) != want:
                     failures.append('%s: %r, expected %r' % (key, now.get(key), want))

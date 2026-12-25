@@ -28,6 +28,7 @@ import threading
 from pathlib import Path
 
 from pydicom.dataset import Dataset
+from pydicom.multival import MultiValue
 from pydicom.sequence import Sequence
 from pydicom.uid import generate_uid
 from pynetdicom import AE, ALL_TRANSFER_SYNTAXES, evt
@@ -37,6 +38,7 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument('evidence', type=Path, help='directory for the steps and the queries')
 parser.add_argument('--port', type=int, default=11198)
 parser.add_argument('--aetitle', default='MWLFIX')
+parser.add_argument('--shift', action='store_true', help='add an ultrasound scheduled for this afternoon')
 arguments = parser.parse_args()
 arguments.evidence.mkdir(parents=True, exist_ok=True)
 
@@ -65,6 +67,10 @@ STEPS = [
      'ScheduledStationAETitle': 'DX1', 'ScheduledStationName': 'DX ROOM', 'Date': day(10), 'Time': '113000',
      'Description': 'DX CHEST', 'StepID': 'SPS5', 'RequestedProcedureID': 'RP5'},
 ]
+if arguments.shift:
+    STEPS.append({'PatientName': 'MWL^SIGMA', 'PatientID': 'MWL-P6', 'AccessionNumber': 'MWL-A6', 'Modality': 'US',
+                  'ScheduledStationAETitle': 'US1', 'ScheduledStationName': 'US ROOM', 'Date': day(0), 'Time': '143000',
+                  'Description': 'US THYROID', 'StepID': 'SPS6', 'RequestedProcedureID': 'RP6'})
 for step in STEPS:
     step['StudyInstanceUID'] = generate_uid()
 
@@ -80,7 +86,8 @@ def values(element):
         return [[{item_element.keyword or str(item_element.tag): values(item_element) for item_element in item}
                  for item in element.value]]
     value = element.value
-    if isinstance(value, (str, bytes)) or not hasattr(value, '__iter__'):
+    # PersonName is iterable, but represents one value, not one per character.
+    if not isinstance(value, MultiValue):
         return [str(value)]
     return [str(one) for one in value]
 
@@ -120,6 +127,10 @@ def matches(step, query):
         if not text_matches(step['ScheduledStationAETitle'], first(item, 'ScheduledStationAETitle')):
             return False
         if not date_matches(step['Date'], first(item, 'ScheduledProcedureStepStartDate')):
+            return False
+        if not date_matches(step['Time'].ljust(6, '0'), first(item, 'ScheduledProcedureStepStartTime')):
+            return False
+        if not text_matches(step['Description'] + ' STEP', first(item, 'ScheduledProcedureStepDescription')):
             return False
     return True
 

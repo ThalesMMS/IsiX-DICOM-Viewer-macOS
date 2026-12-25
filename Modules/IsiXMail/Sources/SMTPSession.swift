@@ -46,7 +46,8 @@ public enum SMTPTLSMode: Int, Sendable {
     /// Never: a server that waits for a TLS handshake before greeting fails.
     case none = 0
     /// STARTTLS when the server offers it, plain text otherwise; TLS from the
-    /// first byte when the server does not greet within a second.
+    /// first byte when the server does not greet within a second, on a port
+    /// where it may wait for the handshake (`SMTPTimeouts`).
     case ifPossible = 1
     /// As ifPossible, but a server that greets without offering STARTTLS is
     /// an error.
@@ -75,20 +76,58 @@ public struct SMTPMessage: Equatable, Sendable {
     /// HTML, sent base64-encoded as text/html in UTF-8.
     public var body: String?
     public var headers: [SMTPHeaderField]
+    /// When the message was written, and what tells it from every other. They
+    /// belong to the message: it has the same ones on every port it is tried on.
+    public var date: Date
+    public var identifier: String
 
-    public init(sender: SMTPAddress, recipients: [SMTPAddress], subject: String?, body: String?, headers: [SMTPHeaderField] = []) {
+    public init(sender: SMTPAddress, recipients: [SMTPAddress], subject: String?, body: String?, headers: [SMTPHeaderField] = [],
+                date: Date = Date(), identifier: String = UUID().uuidString) {
         self.sender = sender
         self.recipients = recipients
         self.subject = subject
         self.body = body
         self.headers = headers
+        self.date = date
+        self.identifier = identifier
     }
 
     /// The fields the client writes itself, which a caller's header cannot replace.
     static let reservedHeaders: Set<String> = ["from", "to", "subject", "mime-version", "content-type", "content-transfer-encoding"]
 
+    /// The Date field RFC 5322 requires: English names, the Gregorian calendar
+    /// and the offset from UTC in digits, whatever this computer's settings.
+    static func dateText(_ date: Date, timeZone: TimeZone = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss Z"
+        return formatter.string(from: date)
+    }
+
+    /// The Message-ID: the identifier at the sender's domain, or at
+    /// "localhost" when the address has none a Message-ID can carry.
+    var messageID: String {
+        let domain = sender.email.split(separator: "@", omittingEmptySubsequences: false).dropFirst().last ?? ""
+        let isPlain = domain.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || ".-[]:".contains($0)) }
+        return "<\(identifier)@\(domain.isEmpty || !isPlain ? "localhost" : domain)>"
+    }
+
+    /// Whether the caller gives this field itself.
+    private func hasHeader(_ name: String) -> Bool {
+        headers.contains { if case let .field(given, _) = $0 { given.lowercased() == name } else { false } }
+    }
+
+    /// The addresses are written as they are in the commands and the headers:
+    /// one made without `SMTPAddress.split` may still hold a line break.
+    func checkAddresses() throws(SMTPError) {
+        for address in [sender] + recipients where SMTPAddress.hasControlCharacters(address.email) { throw .invalidAddress }
+    }
+
     /// The lines of the DATA section, up to the "." that ends it.
     func dataLines() throws(SMTPError) -> [String] {
+        try checkAddresses()
         var lines: [String] = []
         if let name = sender.name {
             lines.append("From: =?UTF-8?B?\(base64(name))?= <\(sender.email)>")
@@ -103,6 +142,9 @@ public struct SMTPMessage: Equatable, Sendable {
         lines.append("Mime-Version: 1.0")
         lines.append("Content-Type: text/html; charset=\"UTF-8\"")
         lines.append("Content-Transfer-Encoding: base64")
+        // Not among the reserved fields: a caller that gives its own keeps it.
+        if !hasHeader("date") { lines.append("Date: " + SMTPMessage.dateText(date)) }
+        if !hasHeader("message-id") { lines.append("Message-ID: " + messageID) }
         for header in headers {
             switch header {
             case let .field(name, value):
@@ -190,6 +232,9 @@ public struct SMTPSession: Sendable {
 
     public private(set) var status = Status.initial
     private var mechanism: AuthMechanism?
+    /// What is left to answer to the challenges of AUTH LOGIN: the user name,
+    /// then the password.
+    private var loginAnswers: [String] = []
     /// The mechanisms the server's EHLO listed on its AUTH line.
     public private(set) var authMechanisms: [String]?
     public private(set) var canStartTLS = false
@@ -197,6 +242,10 @@ public struct SMTPSession: Sendable {
     /// The server accepted the message.
     public private(set) var succeeded = false
     private var pendingRecipients = 0
+    /// The lines of the message were sent, with the "." that ends them.
+    public private(set) var hasSentMessage = false
+    /// The text of the lines of the reply being read, until its last one.
+    private var replyText: [String] = []
 
     public init(tlsMode: SMTPTLSMode, credentials: Credentials?, hostname: String, message: SMTPMessage) {
         self.tlsMode = tlsMode
@@ -210,19 +259,46 @@ public struct SMTPSession: Sendable {
         mechanism = nil
     }
 
-    /// The server has said nothing for a second since the connection opened:
-    /// it waits for a TLS handshake (as on port 465), which is started if
-    /// TLS is allowed.
+    /// The server has said nothing since the connection opened, on a port
+    /// where it may wait for a TLS handshake (as on port 465): the handshake
+    /// is started if TLS is allowed.
     public mutating func serverStayedSilent() throws(SMTPError) -> [Action] {
         guard tlsMode != .none else { throw .stalledWithoutTLS }
         isTLS = true
         return [.startTLS]
     }
 
-    /// What to do on a line the server sent.
+    /// What to do on a line the server sent: nothing until the last line of
+    /// its reply. "220-", "220-" and "220 " are one greeting, answered once.
     public mutating func receive(_ line: String?) throws(SMTPError) -> [Action] {
-        let reply = try SMTPReplyLine.parse(line)
-        return try handle(reply)
+        let line = try SMTPReplyLine.parse(line)
+        if status == .ehlo, line.code == 250, let text = line.text {
+            readCapability(text)
+        }
+        if let text = line.text { replyText.append(text) }
+        guard !line.continues else { return [] }
+        let text = replyText.isEmpty ? nil : replyText.joined(separator: " ")
+        replyText = []
+        return try handle(line.code, text)
+    }
+
+    /// Each line of the reply to EHLO, the last one too, can name a capability.
+    private mutating func readCapability(_ text: String) {
+        let name: Substring
+        let value: Substring?
+        if let space = text.firstIndex(where: { $0 == " " || $0 == "\t" }) {
+            name = text[..<space]
+            value = text[text.index(after: space)...]
+        } else {
+            name = Substring(text)
+            value = nil
+        }
+        if name == "AUTH" {
+            authMechanisms = value.map { String($0).components(separatedBy: .whitespaces) }
+        }
+        if name == "STARTTLS" {
+            canStartTLS = true
+        }
     }
 
     private mutating func ehlo() -> [Action] {
@@ -230,13 +306,14 @@ public struct SMTPSession: Sendable {
         return [.send("EHLO " + hostname)]
     }
 
-    private mutating func mail() -> [Action] {
+    private mutating func mail() throws(SMTPError) -> [Action] {
+        try message.checkAddresses()
         moveTo(.mail)
         return [.send("MAIL FROM: <\(message.sender.email)>")]
     }
 
     private mutating func authenticate() throws(SMTPError) -> [Action] {
-        guard let credentials else { return mail() }
+        guard let credentials else { return try mail() }
         let modes = authMechanisms ?? []
         moveTo(.auth)
         if modes.contains("CRAM-MD5") {
@@ -248,15 +325,16 @@ public struct SMTPSession: Sendable {
             return [.send("AUTH PLAIN " + base64("\(username)\0\(username)\0\(credentials.password)"))]
         } else if modes.contains("LOGIN") {
             mechanism = .login
+            loginAnswers = [credentials.username, credentials.password]
             return [.send("AUTH LOGIN")]
         }
         throw .noSupportedAuthentication
     }
 
-    private mutating func handle(_ reply: SMTPReplyLine) throws(SMTPError) -> [Action] {
-        let code = reply.code
+    /// What to do on a whole reply; `text` is that of all its lines.
+    private mutating func handle(_ code: Int, _ text: String?) throws(SMTPError) -> [Action] {
         if code >= 500 {
-            throw .serverError(code: code, message: reply.text)
+            throw .serverError(code: code, message: text)
         }
 
         switch (status, code) {
@@ -268,28 +346,6 @@ public struct SMTPSession: Sendable {
             return [.send("HELO " + hostname)]
 
         case (.helo, 250), (.ehlo, 250):
-            if status == .ehlo, let text = reply.text {
-                let name: Substring
-                let value: Substring?
-                if let space = text.firstIndex(where: { $0 == " " || $0 == "\t" }) {
-                    name = text[..<space]
-                    value = text[text.index(after: space)...]
-                } else {
-                    name = Substring(text)
-                    value = nil
-                }
-                if name == "AUTH" {
-                    authMechanisms = value.map { String($0).components(separatedBy: .whitespaces) }
-                }
-                if name == "STARTTLS" {
-                    canStartTLS = true
-                }
-            }
-            // The last EHLO line can name a capability too: read every line
-            // before acting.
-            if reply.continues {
-                return []
-            }
             if !isTLS && tlsMode != .none {
                 if canStartTLS {
                     moveTo(.startTLS)
@@ -307,22 +363,15 @@ public struct SMTPSession: Sendable {
             return [.startTLS] + ehlo()
 
         case (.auth, 235) where mechanism != nil:
-            return mail()
+            return try mail()
 
-        case (.auth, 334) where mechanism == .login:
-            switch SMTPSession.decodedChallenge(reply.text) {
-            case "Username:":
-                return [.send(base64(credentials?.username ?? ""))]
-            case "Password:":
-                return [.send(base64(credentials?.password ?? ""))]
-            default:
-                // Any other challenge went on to the message, as the C switch
-                // fell through to 235.
-                return mail()
-            }
+        // The order of the challenges is fixed, their text is the server's
+        // own. A third one is an error, as any reply without a step is.
+        case (.auth, 334) where mechanism == .login && !loginAnswers.isEmpty:
+            return [.send(base64(loginAnswers.removeFirst()))]
 
         case (.auth, 334) where mechanism == .cramMD5:
-            let challenge = SMTPSession.decodedChallenge(reply.text)
+            let challenge = SMTPSession.decodedChallenge(text)
             let username = credentials?.username ?? ""
             let digest = SMTPSession.cramMD5(challenge: challenge, secret: credentials?.password ?? "")
             return [.send(base64("\(username) \(digest)"))]
@@ -340,7 +389,9 @@ public struct SMTPSession: Sendable {
             moveTo(.rcpt)
             return actions
 
-        case (.rcpt, 250):
+        // 251: the server takes the message and forwards it. 252: it takes it
+        // without a word on the address.
+        case (.rcpt, 250), (.rcpt, 251), (.rcpt, 252):
             pendingRecipients -= 1
             if pendingRecipients == 0 {
                 moveTo(.data)
@@ -348,10 +399,12 @@ public struct SMTPSession: Sendable {
             }
             return []
 
-        case (.data, 354):
-            return try message.dataLines().map { .send($0) }
+        case (.data, 354) where !hasSentMessage:
+            let lines = try message.dataLines()
+            hasSentMessage = true
+            return lines.map { .send($0) }
 
-        case (.data, 250):
+        case (.data, 250) where hasSentMessage:
             succeeded = true
             moveTo(.quit)
             return [.send("QUIT")]

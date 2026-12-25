@@ -27,6 +27,7 @@ from pathlib import Path
 
 import numpy
 from pydicom.dataset import Dataset, FileMetaDataset
+from pydicom.encaps import encapsulate
 from pydicom.uid import (CTImageStorage, ExplicitVRLittleEndian, MRImageStorage,
                          UltrasoundImageStorage, UltrasoundMultiFrameImageStorage,
                          generate_uid)
@@ -52,6 +53,8 @@ parser.add_argument('--fail-status', type=lambda v: int(v, 0), default=0xC000,
 parser.add_argument('--first-size', type=int, default=32)
 parser.add_argument('--instance-delay', type=float, default=0)
 parser.add_argument('--stall-after', type=int, default=-1, help='ignore cancellation and pause 30s after this many objects')
+parser.add_argument('--resume-flag', type=Path, help='resume a stalled transfer when this file appears')
+parser.add_argument('--regular-ct', action='store_true', help='serve one regular CT with axial geometry and uniform dimensions')
 parser.add_argument('--fail-image-query', action='store_true', help='refuse IMAGE inventory queries while allowing retrieval')
 parser.add_argument('--refuse-listing', action='store_true',
                     help='refuse the SERIES and IMAGE queries (0xA900), as a node that answers the STUDY level alone, '
@@ -72,6 +75,9 @@ parser.add_argument('--siemens-volume', action='store_true',
 parser.add_argument('--non-image', action='store_true',
                     help='also serve 2 Raw Data and 2 Spatial Registration objects without pixel data, in two '
                          'series of their own, as some vendor workstations leave beside a CT')
+parser.add_argument('--video', action='store_true',
+                    help='also serve a Video Endoscopic Image in MPEG-4 (1.2.840.10008.1.2.4.102), which this node '
+                         'takes a context for in that syntax alone, as one that converts no video')
 parser.add_argument('--phantom-series', action='store_true',
                     help='also answer a series that counts 1 instance and lists none at the IMAGE level, and count it '
                          'in the study, as some peers do for an empty OT series')
@@ -122,6 +128,9 @@ PLAN = [
     ('US', UltrasoundMultiFrameImageStorage, 4, 8),
 ]
 PLAN += [('CT', CTImageStorage, 1, 1)] * (arguments.instances - len(PLAN))
+if arguments.regular_ct:
+    PLAN = [('CT', CTImageStorage, 1, 1)] * arguments.instances
+    FRAME_OF_REFERENCE = generate_uid()
 SERIES = {}
 
 
@@ -146,6 +155,16 @@ def instance(number, modality, sop_class, series_number, frames):
     dataset.SeriesNumber = series_number
     dataset.InstanceNumber = number
     dataset.Rows = dataset.Columns = arguments.first_size if number == 1 else 32
+    if arguments.regular_ct:
+        dataset.Rows = dataset.Columns = arguments.first_size
+        dataset.ImageOrientationPatient = [1, 0, 0, 0, 1, 0]
+        dataset.ImagePositionPatient = [0, 0, number - 1]
+        dataset.FrameOfReferenceUID = FRAME_OF_REFERENCE
+        dataset.SliceLocation = number - 1
+        dataset.PixelSpacing = [1, 1]
+        dataset.SliceThickness = dataset.SpacingBetweenSlices = 1
+        dataset.RescaleSlope, dataset.RescaleIntercept = 1, 0
+        dataset.WindowCenter, dataset.WindowWidth = 16, 32
     dataset.BitsAllocated = 8 if modality == 'US' else 16
     dataset.BitsStored = dataset.BitsAllocated
     dataset.HighBit = dataset.BitsStored - 1
@@ -195,6 +214,18 @@ if arguments.non_image:
     INSTANCES += [non_image(first, RAW_DATA, 90, 'CT', 'Bodyruler'), non_image(first + 1, RAW_DATA, 90, 'CT', 'Bodyruler'),
                   non_image(first + 2, SPATIAL_REGISTRATION, 91, 'REG', 'DataMapper'),
                   non_image(first + 3, SPATIAL_REGISTRATION, 91, 'REG', 'DataMapper')]
+VIDEO_CLASS, VIDEO_SYNTAX = '1.2.840.10008.5.1.4.1.1.77.1.1.1', '1.2.840.10008.1.2.4.102'
+if arguments.video:
+    video = instance(len(INSTANCES) + 1, 'ES', VIDEO_CLASS, 5, 1)
+    video.NumberOfFrames = 2
+    video.BitsAllocated = video.BitsStored = 8
+    video.HighBit, video.SamplesPerPixel, video.PlanarConfiguration = 7, 3, 0
+    video.PhotometricInterpretation = 'YBR_PARTIAL_420'
+    # The stream is not decoded by the retrieve: any bytes stand for it.
+    video.PixelData = encapsulate([bytes(range(256)) * 64])
+    video['PixelData'].is_undefined_length = True
+    video.file_meta.TransferSyntaxUID = VIDEO_SYNTAX
+    INSTANCES.append(video)
 PHANTOM_SERIES = generate_uid()
 FAILING = {int(value) for value in arguments.fail_instance}
 if arguments.export:
@@ -345,7 +376,7 @@ def on_find(event):
         answer.StudyDate = '20260101'
         answer.StudyTime = '120000'
         answer.AccessionNumber = 'CGET27'
-        answer.ModalitiesInStudy = ['CT', 'MR', 'US']
+        answer.ModalitiesInStudy = ['CT'] if arguments.regular_ct else ['CT', 'MR', 'US']
         answer.NumberOfStudyRelatedInstances = len(INSTANCES) + (1 if arguments.phantom_series else 0)
         answer.NumberOfStudyRelatedSeries = len(SERIES) + (1 if arguments.phantom_series else 0)
         answer.StudyID = '27'
@@ -405,7 +436,10 @@ def on_get(event):
     try:
         yield len(matching)
         for offset, dataset in enumerate(matching):
-            if offset == arguments.stall_after: time.sleep(30)
+            if offset == arguments.stall_after:
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline and not (arguments.resume_flag and arguments.resume_flag.exists()):
+                    time.sleep(0.1)
             deadline = time.monotonic() + arguments.instance_delay
             cancelled = False
             while time.monotonic() < deadline:
@@ -500,7 +534,8 @@ for model in (StudyRootQueryRetrieveInformationModelGet,
 # association still succeeds and every sub-operation fails, which looks exactly
 # like a broken requestor and is not one.
 for sop_class in STORAGE_CLASSES:
-    ae.add_supported_context(sop_class, ALL_TRANSFER_SYNTAXES, scu_role=False, scp_role=True)
+    ae.add_supported_context(sop_class, [VIDEO_SYNTAX] if sop_class == VIDEO_CLASS else ALL_TRANSFER_SYNTAXES,
+                             scu_role=False, scp_role=True)
 
 print('study %s' % STUDY)
 print('patient %s / %s' % (PATIENT_NAME, PATIENT_ID))

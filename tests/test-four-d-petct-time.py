@@ -6,6 +6,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import four_d_window_probe
 import sources
 
 root = Path(__file__).resolve().parents[1]
@@ -83,8 +84,10 @@ check('horos_fileList(at: 0)' not in open_petct,
 check('horos_pixList(at: time)' in open_petct and 'horos_fileList(at: time)' in open_petct
       and 'horos_volumeData(at: time)' in open_petct and 'OrthogonalMPRPETCTViewer(pixList: pix, files, volume,' in open_petct,
       'pixList, fileList and volumeData must share the wrapped time')
-check('findViewer(nibName: "PETCT", pixList: viewer.horos_pixList(at: 0))' in open_petct,
-      'FindViewer may still identify the series by pixList[0]')
+check('windowOnAnyFrame(nibName: "PETCT")' in open_petct,
+      'the window already open must be looked for in every time of the series')
+check('made?.opened(onMovieFrame: time)' in open_petct, 'the window must be told the time it opens on')
+failures += four_d_window_probe.run('OrthogonalMPRPETCTViewer')
 
 # ActivateBlending: is ViewerFusion's (ViewerController+Blending.swift keeps
 # the selector); its body, under the reentry guard, is activateBlendingInside.

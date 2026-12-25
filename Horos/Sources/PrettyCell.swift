@@ -60,6 +60,9 @@ fileprivate func retainShared(_ copied: AnyObject?, _ original: AnyObject?) {
 @objc(PrettyCell)
 public final class PrettyCell: NSButtonCell {
     @objc public var rightText: NSString?
+    /// Whether the title comes first: the text on the right then has only the
+    /// width the title leaves, shortened, or is left out when that is little.
+    var rightTextYields = false
     @objc public private(set) var rightSubviews: NSMutableArray?
     @objc public var textColor: NSColor?
 
@@ -174,14 +177,21 @@ public final class PrettyCell: NSButtonCell {
             let attributes = (self.attributedTitle.attributes(at: 0, effectiveRange: nil) as NSDictionary).mutableCopy() as! NSMutableDictionary
             let rightAlignmentParagraphStyle = NSParagraphStyle.default.mutableCopy() as! NSMutableParagraphStyle
             rightAlignmentParagraphStyle.alignment = .right
+            if rightTextYields { rightAlignmentParagraphStyle.lineBreakMode = .byTruncatingTail }
             attributes.setObject(rightAlignmentParagraphStyle, forKey: NSAttributedString.Key.paragraphStyle.rawValue as NSString)
 
-            frame.origin.y += 2
-            rightText.draw(in: frame, withAttributes: attributes as? [NSAttributedString.Key: Any])
-            frame.origin.y -= 2
-
-            let w = rightText.size(withAttributes: attributes as? [NSAttributedString.Key: Any]).width
-            frame.size.width -= w + spacer
+            var w = rightText.size(withAttributes: attributes as? [NSAttributedString.Key: Any]).width
+            var place = frame.offsetBy(dx: 0, dy: 2)
+            if rightTextYields {
+                // The cell insets the title a little inside its frame.
+                let left = frame.width - ceil(title.size().width) - 4 * spacer
+                w = left < 30 ? 0 : min(ceil(w) + 1, left)
+                place = NSRect(x: place.maxX - w, y: place.minY, width: w, height: place.height)
+            }
+            if w > 0 {
+                rightText.draw(in: place, withAttributes: attributes as? [NSAttributedString.Key: Any])
+                frame.size.width -= w + spacer
+            }
         }
 
         frame.origin.x += spacer

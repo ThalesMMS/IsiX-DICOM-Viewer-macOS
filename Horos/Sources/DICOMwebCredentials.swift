@@ -350,15 +350,15 @@ public final class DICOMwebCredentials: NSObject {
     // MARK: Client certificates
 
     /// The certificates with a private key in the user's keychains, by name,
-    /// each with the persistent reference a node keeps. Only references are
-    /// read; no private key is touched.
-    public static func clientIdentities() -> [(name: String, reference: Data)] {
+    /// each with the persistent reference a node keeps. Two may have one name.
+    /// Only references and certificates are read; no private key is touched.
+    public static func clientIdentities() -> [(name: String, reference: Data, certificate: SecCertificate)] {
         let query: [String: Any] = [kSecClass as String: kSecClassIdentity, kSecMatchLimit as String: kSecMatchLimitAll,
                                     kSecReturnRef as String: true, kSecReturnPersistentRef as String: true]
         var result: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
               let items = result as? [[String: Any]] else { return [] }
-        var found: [(name: String, reference: Data)] = []
+        var found: [(name: String, reference: Data, certificate: SecCertificate)] = []
         for item in items {
             guard let reference = item[kSecValuePersistentRef as String] as? Data,
                   let value = item[kSecValueRef as String], CFGetTypeID(value as CFTypeRef) == SecIdentityGetTypeID()
@@ -366,7 +366,7 @@ public final class DICOMwebCredentials: NSObject {
             var certificate: SecCertificate?
             guard SecIdentityCopyCertificate(value as! SecIdentity, &certificate) == errSecSuccess, let certificate else { continue }
             let name = (SecCertificateCopySubjectSummary(certificate) as String?) ?? "?"
-            if !found.contains(where: { $0.reference == reference }) { found.append((name, reference)) }
+            if !found.contains(where: { $0.reference == reference }) { found.append((name, reference, certificate)) }
         }
         return found.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
@@ -436,19 +436,19 @@ extension DICOMwebCredentials.Backend {
             query[kSecValueData as String] = data
             query[kSecAttrGeneric as String] = generic
             query[kSecAttrSynchronizable as String] = false
-            let status = SecItemAdd(query as CFDictionary, nil)
+            let status = ApplicationPasswordItems.add(query)
             guard status == errSecSuccess else { throw DICOMwebCredentials.failure(status) }
         },
         update: { identifier, data, generic in
             var changes: [String: Any] = [kSecAttrGeneric as String: generic]
             if let data = data { changes[kSecValueData as String] = data }
-            let status = SecItemUpdate(key(identifier) as CFDictionary, changes as CFDictionary)
+            let status = ApplicationPasswordItems.update(key(identifier), changes)
             if status == errSecItemNotFound { return false }
             guard status == errSecSuccess else { throw DICOMwebCredentials.failure(status) }
             return true
         },
         delete: { identifier in
-            let status = SecItemDelete(key(identifier) as CFDictionary)
+            let status = ApplicationPasswordItems.delete(key(identifier))
             guard status == errSecSuccess || status == errSecItemNotFound else { throw DICOMwebCredentials.failure(status) }
         }) }
 }

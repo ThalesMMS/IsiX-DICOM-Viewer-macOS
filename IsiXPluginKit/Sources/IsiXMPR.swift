@@ -141,6 +141,54 @@ enum MPRHandler: Sendable {
     case overlay(UUID, Int, @MainActor (IsiXMPRPlane, CGContext) -> Void)
 }
 
+/// Separate from the v1 viewer backend so older hosts need no new witness.
+@_spi(IsiXHost) @MainActor public protocol IsiXCurvedMPRBackend: AnyObject {
+    func openCurvedMPR(studyInstanceUID: String, seriesInstanceUID: String, phase: Int,
+                       geometry: [IsiXImageGeometry], patientPoints: [IsiXVector3]) throws
+}
+
+@objc(IsiXCurvedMPRBridgeV1)
+@MainActor private final class CurvedMPRBridge: NSObject {
+    @objc static func openCurve(_ request: NSMutableDictionary) {
+        guard let context = request["context"] as? IsiXPluginContext,
+              let viewer = request["viewer"] as? IsiXViewer else { return }
+        do {
+            try context.requireActive()
+            for capability: IsiXCapability in [.viewerRead, .viewerMPR, .viewerMPRDrive] {
+                try context.requireCapability(capability)
+            }
+            guard let backend = context.host.viewer(withID: viewer.id) else { throw IsiXPluginError.viewerClosed }
+            guard let provider = backend as? any IsiXCurvedMPRBackend else { return }
+            request["supported"] = true
+            if request["query"] as? Bool == true { return }
+            guard let study = request["study"] as? String, IsiXDatabase.isValidUID(study),
+                  let series = request["series"] as? String, IsiXDatabase.isValidUID(series),
+                  let phase = request["phase"] as? Int,
+                  let geometry = request["geometry"] as? [IsiXImageGeometry],
+                  let points = request["points"] as? [IsiXVector3],
+                  let first = geometry.first, let last = geometry.last, geometry.count > 1,
+                  first.rows > 0, first.columns > 0, first.rowSpacing > 0, first.columnSpacing > 0,
+                  points.count >= 3, Set(points).count == points.count else {
+                throw IsiXPluginError.invalidValue("Specify a volume and at least three distinct patient points.")
+            }
+            let depth = first.distanceFromPlane(last.imagePosition)
+            let tolerance = 1e-6
+            guard depth.isFinite, abs(depth) > tolerance, points.allSatisfy({ point in
+                let pixel = first.pixelPoint(of: point)
+                let position = first.distanceFromPlane(point) / depth
+                return point.length.isFinite && pixel.x >= -tolerance && pixel.x <= Double(first.columns - 1) + tolerance
+                    && pixel.y >= -tolerance && pixel.y <= Double(first.rows - 1) + tolerance
+                    && position >= -tolerance && position <= 1 + tolerance
+            }) else { throw IsiXPluginError.invalidValue("The centerline must stay inside the source volume.") }
+            try provider.openCurvedMPR(studyInstanceUID: study, seriesInstanceUID: series, phase: phase,
+                                       geometry: geometry, patientPoints: points)
+            request["opened"] = true
+        } catch {
+            request["error"] = error
+        }
+    }
+}
+
 extension IsiXPluginContext {
     private func checkMPR() throws {
         try requireActive()
@@ -151,6 +199,44 @@ extension IsiXPluginContext {
     public func mprWindows() throws -> [IsiXMPRWindow] {
         try checkMPR()
         return host.mprWindows().map { IsiXMPRWindow($0, context: self) }
+    }
+
+    /// Tests the host endpoint and permissions. The source and any existing
+    /// path are checked again when opening the reconstruction.
+    @_alwaysEmitIntoClient
+    public func canOpenCurvedMPR(in viewer: IsiXViewer) -> Bool {
+        guard let entry = NSClassFromString("IsiXCurvedMPRBridgeV1") else { return false }
+        let method = NSSelectorFromString("openCurve:")
+        guard (entry as AnyObject).responds(to: method) else { return false }
+        let request = NSMutableDictionary()
+        request["context"] = self
+        request["viewer"] = viewer
+        request["query"] = true
+        _ = (entry as AnyObject).perform(method, with: request)
+        return request["supported"] as? Bool == true
+    }
+
+    /// Opens a reviewed centerline in patient millimetres. Supply the geometry
+    /// of every source slice in viewer order for the specified zero-based phase.
+    /// An existing path is never replaced. Requires viewer read, MPR and MPR
+    /// drive permissions. Returns false when the host lacks this endpoint.
+    @_alwaysEmitIntoClient
+    public func openCurvedMPR(in viewer: IsiXViewer, studyInstanceUID: String, seriesInstanceUID: String,
+                              phase: Int, geometry: [IsiXImageGeometry], patientPoints: [IsiXVector3]) throws -> Bool {
+        guard let entry = NSClassFromString("IsiXCurvedMPRBridgeV1") else { return false }
+        let method = NSSelectorFromString("openCurve:")
+        guard (entry as AnyObject).responds(to: method) else { return false }
+        let request = NSMutableDictionary()
+        request["context"] = self
+        request["viewer"] = viewer
+        request["study"] = studyInstanceUID
+        request["series"] = seriesInstanceUID
+        request["phase"] = phase
+        request["geometry"] = geometry
+        request["points"] = patientPoints
+        _ = (entry as AnyObject).perform(method, with: request)
+        if let error = request["error"] as? Error { throw error }
+        return request["opened"] as? Bool == true
     }
 
     public func observeMPR(_ handler: @escaping @MainActor (IsiXMPREvent) -> Void) throws -> IsiXObservation {

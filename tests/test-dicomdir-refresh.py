@@ -3,21 +3,19 @@
 
 The DICOM export is Swift (DICOMFolderExport.swift): its DICOMDIR stage runs
 here as it is, through the browser's horos_createDicomDir(atDir:)
-(BrowserController+StateAccess.swift) and HorosBrowserCreateDicomDir of
-BrowserController+CAPI.m, against a recording DicomDir.
+(BrowserController+StateAccess.swift), against a recording DicomDir. The files a
+DICOMDIR does not list are gathered over the folders of the patients.
 """
 from pathlib import Path
 import subprocess,tempfile,sys
 root=Path(__file__).resolve().parents[1]
 s=(root/'Horos/Sources/DICOMFolderExport.swift').read_text()
-a=s.index('        if addDICOMDIR && !exportAborted {');b=s.index('\n        #endif',a)
+a=s.index('        if addDICOMDIR && !exportAborted {');b=s.index('        // The images are exported even if a DICOMDIR',a)
 c=s.index('func objcReportedError(')
 reported=s[c:s.index('\n}\n',c)+len('\n}\n')]
-m=(root/'Horos/Sources/BrowserController+CAPI.m').read_bytes().decode('latin1')
-d=m.index('BOOL HorosBrowserCreateDicomDir(');wrapper=m[d:m.index('\n}\n',d)+3]
 access=(root/'Horos/Sources/BrowserController+StateAccess.swift').read_text()
-f=access.index('    nonisolated static func horos_createDicomDir(');g=access.index('    nonisolated private static var unexplainedFailure')
-swift_wrapper=access[f:access.index('\n    }\n',f)+len('\n    }\n')]+access[g:access.index('\n    }\n',g)+len('\n    }\n')]
+f=access.index('    nonisolated static func horos_createDicomDir(')
+swift_wrapper=access[f:access.index('\n    }\n',f)+len('\n    }\n')]
 bridge=r'''
 #import <Foundation/Foundation.h>
 NS_ASSUME_NONNULL_BEGIN
@@ -25,11 +23,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property(copy, nullable) NSString *status;
 @end
 @interface DicomDir:NSObject
-+ (BOOL)createDicomDirAtDir:(NSString*)path error:(NSError**)error;
++ (nullable NSDictionary<NSString*, NSString*>*)indexFolder:(NSString*)path error:(NSError**)error NS_SWIFT_NAME(index(folder:));
 @end
 @interface BrowserController:NSObject
 @end
-BOOL HorosBrowserCreateDicomDir(NSString* _Nullable path, NSError* _Nullable * _Nullable error);
 extern int attempts, fail;
 NS_ASSUME_NONNULL_END
 '''
@@ -41,12 +38,11 @@ int attempts,fail;
 - (NSString*)status{return @"";}
 @end
 @implementation DicomDir
-+ (BOOL)createDicomDirAtDir:(NSString*)path error:(NSError**)error {attempts++;if(fail)*error=[NSError errorWithDomain:@"test" code:1 userInfo:nil];return !fail;}
++ (NSDictionary*)indexFolder:(NSString*)path error:(NSError**)error {attempts++;if(fail)*error=[NSError errorWithDomain:@"test" code:1 userInfo:nil];return fail ? nil : @{@"S1/1/PRIVATE": @"refused"};}
 @end
 @implementation BrowserController
 @end
-WRAPPER
-'''.replace('WRAPPER',wrapper)
+'''
 code=r'''
 import Foundation
 var alerts = 0
@@ -59,11 +55,18 @@ enum DICOMFolderExport {
  static func incompleteExportError(reason: String?) -> NSError { NSError(domain: "incomplete", code: 1) }
  static func run(_ path: String, enabled addDICOMDIR: Bool) -> Bool {
   var exportAborted = false
+  func fail(_ error: NSError) { exportAborted = true; Self.presentError(error) }
+  var unlisted = Set<String>()
   // The folders the export gave its patients, each once however many images it has.
   let patientFolders = [(path as NSString).appendingPathComponent("A"), (path as NSString).appendingPathComponent("B")]
+  func index() {
   #if !OSIRIX_LIGHT
 BODY
   #endif
+  }
+  index()
+  let expected = Set(patientFolders.map { $0 + "/S1/1/PRIVATE" })
+  if unlisted != (exportAborted || !addDICOMDIR ? [] : expected) { print("FAIL: the files that are not listed: \(unlisted)"); exit(1) }
   return exportAborted
  }
 }

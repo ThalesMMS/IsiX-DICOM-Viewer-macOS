@@ -127,9 +127,7 @@ extension BrowserController {
         guard stillAsked() else { return }
         NSLog("Search For %@: %@", BrowserController.string(forSearchType: searchType) ?? "", LogText.shape(of: searchString)) // typed: a name, an identifier
 
-        let length = (searchString as NSString?)?.length ?? 0
-        let fieldLength = (horos_searchString as NSString?)?.length ?? 0
-        guard length > 2 || (fieldLength >= 2 && horos_searchType == Int32(StudySearchRules.modalitySearchType)) else { return }
+        guard StudySearchRules.queriesDistantNodes(searchText: searchString, searchType: Int(searchType)) else { return }
 
         let activity = String(format: NSLocalizedString("Search %@: %@", comment: ""),
                               BrowserController.string(forSearchType: searchType) ?? "", searchString ?? "(null)")
